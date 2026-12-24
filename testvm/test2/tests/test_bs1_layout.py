@@ -572,6 +572,49 @@ class Older(Compare):
         got[0]["mount"]["options"] = "rw"
         self.differs(src, dst, "storage.backup_sources.3.mount.options")
 
+    def test_a_key_file_with_a_link(self):
+        """Which luksFormat made a header (judge.py's own rule), and where the
+        link on a crypttab key file's path leads: a dump of 2026-12-23 has
+        neither, and is told by the first."""
+        src, dst = self.restored("debian13-hostile", "2026-12-23T20:00:00Z")
+        src.update(keyboard=dst["keyboard"], time=dst["time"])
+        src["storage"]["sys_tz_minuteswest"] = -60
+        for d in (src, dst):
+            for b in d["storage"]["btrfs"]:
+                b.setdefault("top_level", None)
+        link = {"key_file_resolved": "/root/disk.key", "key_file_regular": True}
+        dst["storage"]["crypttab"][0].update(link)
+        said = self.LACKS + "crypttab.key_file_resolved /root/disk.key; crypttab.key_file_regular true"
+        self.same(src, dst, said)
+        header = [next(p["content"] for p in disk(d)["partitions"] if p["name"] == "vda2") for d in (src, dst)]
+        self.assertEqual([c["type"] for c in header], ["crypto_LUKS"] * 2)
+        header[1]["format_id"] = "b" * 16
+        # Dumped days later by the same old bko-holt; then by one of today's.
+        src["generated"] = "2026-12-30T00:00:00Z"
+        self.assertIn("format_id", self.same(src, dst, self.LACKS))
+        header[0]["format_id"] = "a" * 16
+        self.differs(src, dst, "storage.crypttab.0.key_file_resolved", "storage.crypttab.0.key_file_regular")
+
+    def test_what_a_disk_holds_itself(self):
+        """A FAT on the disk itself, an MBR with nothing but its code: a dump of
+        2026-12-23 has neither's field, and is told by tool.features."""
+        src, dst = self.restored("debian13-hostile", "2026-12-23T20:00:00Z")
+        src.update(keyboard=dst["keyboard"], time=dst["time"])
+        src["storage"]["sys_tz_minuteswest"] = -60
+        for d in (src, dst):
+            for b in d["storage"]["btrfs"]:
+                b.setdefault("top_level", None)
+        dst["tool"]["features"] = ["whole_disk_content"]
+        disk(dst)["partition_table"]["whole_disk"] = True
+        disk(dst)["boot_code"]["code_b64"] = "AA=="
+        said = "tool.features; partition_table.whole_disk true; boot_code.code_b64 AA=="
+        self.same(src, dst, self.LACKS + said)
+        # Dumped days later by the same old bko-holt; then by one of today's.
+        src["generated"] = "2026-12-30T00:00:00Z"
+        self.same(src, dst, self.LACKS + said)
+        src["tool"]["features"] = ["whole_disk_content"]
+        self.differs(src, dst, "storage.disks.0.partition_table.whole_disk", "storage.disks.0.boot_code.code_b64")
+
     def test_every_section_is_named(self):
         """A section the dump gains goes into ADDED with its day, or a restore of
         every older backup shows it as a difference in each of its fields."""

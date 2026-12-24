@@ -292,6 +292,30 @@ pub(crate) fn redacted(text: &str, spans: Vec<(usize, usize)>) -> Cow<'_, str> {
     Cow::Owned(out + &text[done..])
 }
 
+/// What FIND finds in TEXT, looked through a piece at a time, each with half
+/// as much again on both sides: FIND may take the square of a text's length,
+/// and a log, or one line in it, has megabytes.  What is longer than that
+/// half, 8 KB, may be found in part only.
+pub(crate) fn in_pieces(
+    text: &str,
+    find: impl Fn(&str) -> Vec<(usize, usize)>,
+) -> Vec<(usize, usize)> {
+    const PIECE: usize = 16384;
+    let cut = |k| (k..text.len()).find(|&k| text.is_char_boundary(k));
+    let cut = |k| cut(k).unwrap_or(text.len());
+    let mut all = Vec::new();
+    let mut from = 0;
+    while from < text.len() {
+        let to = cut(from + PIECE);
+        let first = cut(from.saturating_sub(PIECE / 2));
+        let found = find(&text[first..cut(to + PIECE / 2)]).into_iter();
+        let found = found.map(|(a, b)| (first + a, first + b));
+        all.extend(found.filter(|(a, _)| (from..to).contains(a)));
+        from = to;
+    }
+    all
+}
+
 /// Whether REPO has `REDACTED` for its password, as a run's record has it:
 /// it isn't the address the run was given.  By where a password begins only:
 /// the `@` after it may be hidden with it (`https://nas:80OO/r?password=p@ss`).

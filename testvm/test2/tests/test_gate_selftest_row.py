@@ -129,23 +129,19 @@ class CutOff(unittest.TestCase):
     """A self-test that is stopped at its limit: its log and its row say which test files it waited for,
     and which had died."""
 
-    # t2's own self-test over four test files, two at once, the biggest first: one dies, one leaves a child that
-    # holds its output, one hangs and one waits for its turn.  This t2 takes the limit's TERM as badly as it
-    # can: it ends the files first, and t2 lives to tell of all four.
+    # t2's own self-test over five test files, two at once, the biggest first: one is done, one dies, one leaves a
+    # child that holds its output, one hangs and one waits for its turn.
     REAL = {
         "testvm/test2/t2": f"""import os, signal, sys, time
 sys.path[:0] = [{HERE!r}]
 import test_selftest
 t2, record = test_selftest.t2, os.environ["T2_SELFTEST_TESTS"]
-def term(*_):
-    while open(record).read().count('"exit"') < 4:
-        time.sleep(0.02)
-    os._exit(1)
-signal.signal(signal.SIGTERM, term)
-t2.CHECKOUT, t2.UNIT_DIRS, t2.UNIT_SERIAL = os.getcwd(), (os.path.join(os.getcwd(), "tests"),), ()
+#LATE
+t2.CHECKOUT, t2.UNIT_DIRS, t2.UNIT_SERIAL, t2.UNIT_FILES = os.getcwd(), (os.path.join(os.getcwd(), "tests"),), (), ()
 os.environ["T2_SELFTEST_JOBS"] = "2"
 sys.exit(t2.cmd_self_test([]))
 """,
+        "tests/test_0_done.py": "import unittest\nclass T(unittest.TestCase):\n    def test_a(self):\n        pass\n" + "#" * 5000,
         "tests/test_1_dies.py": """import os, time, unittest
 class T(unittest.TestCase):
     def test_dies(self):
@@ -165,14 +161,24 @@ class T(unittest.TestCase):
         time.sleep(600)
 """ + "#" * 2000,
         "tests/test_4_waits.py": "import unittest\nclass T(unittest.TestCase):\n    def test_a(self):\n        pass\n"}
+    # A t2 that takes the limit's TERM as badly as it can, in #LATE's place: its own handler never comes to it (t2's
+    # stop()), the TERM ends the files first, and t2 lives to tell of all five.
+    LATE = """def term(*_):
+    while open(record).read().count('"exit"') < 5:
+        time.sleep(0.02)
+    os._exit(1)
+signal.signal(signal.SIGTERM, term)
+own = signal.signal
+signal.signal = lambda s, h: None if s == signal.SIGTERM else own(s, h)
+"""
 
-    def test_the_real_thing(self):
-        """gate.run_selftest and HostIO.local with their real processes, but the limit comes when the record says
-        that the files are where this test wants them, and the gate's clock is then put to it: nothing here is a
-        matter of how busy the machine is."""
+    def cut_off(self, t2_):
+        """gate.run_selftest and HostIO.local with their real processes, T2_ for t2, but the limit comes when the
+        record says that the files are where this test wants them, and the gate's clock is then put to it: nothing
+        here is a matter of how busy the machine is.  (the row's fails, the log, {file: exit} of the record)"""
         top = tempfile.mkdtemp(prefix="t2-selftest-cut-")
         self.addCleanup(shutil.rmtree, top, True)
-        for p, body in self.REAL.items():
+        for p, body in dict(self.REAL, **{"testvm/test2/t2": t2_}).items():
             world.write(top, p, body)
         clock, ahead, record = time.monotonic, [0], []
         asked = [clock()]
@@ -189,8 +195,9 @@ class T(unittest.TestCase):
             def communicate(self, input=None, timeout=None):
                 if timeout != gate.SELFTEST_S:      # (after the TERM, local's minute till a KILL)
                     return super().communicate(input, 300)
-                # how many files, the first's start and exit, the second's start and results, the third's start
-                while len(lines()) < 6 and self.poll() is None and clock() < asked[-1] + 300:
+                # how many files, the first's start, results and exit, the second's start and exit, the third's start
+                # and results, the fourth's start
+                while len(lines()) < 9 and self.poll() is None and clock() < asked[-1] + 300:
                     time.sleep(0.02)
                 ahead[0] = asked[-1] + timeout - clock()
                 raise subprocess.TimeoutExpired(self.args, timeout)
@@ -206,16 +213,37 @@ class T(unittest.TestCase):
         env.checkout = top
         with mock.patch.object(gate, "time", mock.Mock(wraps=time, monotonic=monotonic)):
             o = gate.run_selftest(env, 1)
-        want = (rf"timed out after {gate.SELFTEST_S} s; 1 of 4 test files done; waited for test_2_left\.py \(\d+ s; results in, not gone\), "
+        want = (rf"timed out after {gate.SELFTEST_S} s; 2 of 5 test files done; waited for test_2_left\.py \(\d+ s; results in, not gone\), "
                 r"test_3_hangs\.py \(\d+ s\); died: test_1_dies\.py \(exit 9\)")
-        self.assertEqual((o.verdict, len(o.fails)), ("FAIL", 1), o.fails)
-        self.assertRegex(o.fails[0], rf"^t2-self-test: exit 124: {want}$")
+        self.assertEqual(o.verdict, "FAIL")
+        self.assertRegex(o.fails[0], rf"^t2-self-test: exit 124: {want} \| ")
         with open(os.path.join(o.logs[len("mac:"):], "t2-self-test.log"), encoding="utf-8") as f:
-            self.assertRegex(f.read(), rf"^exit 124\n{want}\n$")
-        exits = {r["file"]: r["exit"] for r in map(json.loads, lines()) if "exit" in r}
+            log = f.read()
+        self.assertRegex(log, rf"^exit 124\n{want}\n")
+        # t2 has said of each file as it ended how it did
+        self.assertRegex(log, r"(?m)^     ok .* test_0_done\.py$")
+        self.assertRegex(log, r"(?m)^     FAIL .* test_1_dies\.py: exit 9$")
+        return o.fails, log, {r["file"]: r["exit"] for r in map(json.loads, lines()) if "exit" in r}
+
+    def test_the_real_thing(self):
+        """t2 stops the unit tests itself at the TERM, and says which files still ran."""
+        fails, log, exits = self.cut_off(self.REAL["testvm/test2/t2"])
+        self.assertRegex(fails[0], r" \| self-test: FAILED$")
+        self.assertEqual(fails[1:], ["test_1_dies.py: exit 9, no test named"])
+        self.assertRegex(log, r"(?m)^FAIL unit tests: stopped after [\d.]+ s; still running: .*test_3_hangs\.py \(\d+ s\)")
+        # what it stops itself, it writes no exit of: the TERM may end the child that holds test_2_left.py's output,
+        # and the last file start in its place, a moment before t2 has it (the row is the same)
+        self.assertIn(exits.pop("test_2_left.py", None), (None, 0))
+        self.assertIn(exits.pop("test_4_waits.py", None), (None, 0))
+        self.assertEqual(exits, {"test_0_done.py": 0, "test_1_dies.py": 9})
+
+    def test_the_real_thing_told_late(self):
+        """The row goes by the record as it stood at the limit, whatever t2 has told of since."""
+        fails, _, exits = self.cut_off(self.REAL["testvm/test2/t2"].replace("#LATE\n", self.LATE))
+        self.assertIn("test_1_dies.py: exit 9, no test named", fails[1:])
         # its results are in before its Python has shut down: the TERM may still find it (the row is the same)
         self.assertIn(exits.pop("test_2_left.py"), (0, -signal.SIGTERM))
-        self.assertEqual(exits, {"test_1_dies.py": 9, "test_3_hangs.py": -signal.SIGTERM, "test_4_waits.py": 0})
+        self.assertEqual(exits, {"test_0_done.py": 0, "test_1_dies.py": 9, "test_3_hangs.py": -signal.SIGTERM, "test_4_waits.py": 0})
 
     def test_every_state(self):
         for lines, want in (({}, sj.WAITS),
@@ -371,6 +399,12 @@ FAIL unit tests (tests/test_*.py, testvm/og2/tests/test_*.py) (940.2 s): FAILED 
             o = self.tell((1, text), (1, "ok   queue\nFAIL README.md estimates for 76 guests\nself-test: FAILED\n"))
             self.assertEqual((o.verdict, o.fails), ("FAIL", want))
         self.assertEqual(o.needs, {"t2-self-test": "FAIL", "drive-self-test": "FAIL"})
+
+    def test_a_file_of_no_tests_dir_is_named(self):
+        """t2's UNIT_FILES (judge-test.py), by its path."""
+        fail = "     FAIL    12.0 s testvm/holttest1d/judge-test.py: exit 1\n"
+        o = self.tell((1, self.THEN.replace("FAIL unit tests", fail + "FAIL unit tests", 1)), (0, "self-test: all ok\n"))
+        self.assertIn("testvm/holttest1d/judge-test.py: exit 1, no test named", o.fails)
 
     def test_a_run_cut_off_says_so_and_what_had_failed(self):
         o = self.tell((124, "     FAIL    63.4 s test_batch_e2e.py: exit 1\n"), (0, "self-test: all ok\n"))

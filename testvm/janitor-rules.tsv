@@ -52,7 +52,6 @@
 {HOME}/backotter-work/holt-bin	infra	-	keep	-
 {HOME}/backotter-work/cmp-bin	infra	-	keep	-
 {HOME}/backotter-work/backup-bin	infra	-	keep	-	*	bko-backup's bundle (stick/img-refresh-backup.sh)
-{HOME}/backotter-work/bundle-check/*	record	days=60,newest=6	archive-then-delete	results	*	backup-bundle-check.sh's runs: bko-backup's tarballs proved on a guest
 {HOME}/backotter-work/backup-release	infra	-	keep	-	*	bko-backup's release tarballs (stick/backup-tarball.sh)
 {HOME}/backotter-work/img-media	infra	-	keep	-
 {HOME}/backotter-work/tools	infra	-	keep	-
@@ -77,6 +76,7 @@
 {HOME}/backotter-work/og2-local/*	cache	days=2	delete	-	*	OG2_LOCAL: og2's overlaid copies and cargo dirs of by-hand builds
 
 # ---- records: a run's evidence, archived after 7 days (2 for a passed run's), a BackShot2 case kept while it FAILs
+{HOME}/backotter-work/bundle-check/*	record	days=60,newest=6	archive-then-delete	results	*	backup-bundle-check.sh's runs: bko-backup's tarballs proved on a guest
 /bkoscratch/backshot2/*-t[0-9]/*	record	days=2,faildays=7,fails	archive-then-delete	results	*	a case's kept dir (disks, logs); PASS 2 days, FIXED or FAIL 7, a FAIL then on as triage
 /bkoscratch/holttest1d/cmp-r10*	record	days=14	archive-then-delete	results	*	R10's comparison on debian13-hostile-l2 (~/backotter-work/r10-r11-cmp/R10.md, 2026-12-23): BASE and FIX bko-holt in cmp-r10/{base,fix}/linux, the runs cmp-r10-{base,fix} and their logs in cmp-r10-logs; the builds wait for runs that may come days later, and the runs stay until the user has approved the verdicts (above holttest1d/*'s 2 or 7 days)
 /bkoscratch/holttest1d/cmp-r11*	record	days=14	archive-then-delete	results	*	R11's comparison on debian13-zfs (~/backotter-work/r10-r11-cmp/R11.md, 2026-12-23): BASE and FIX bko-holt in cmp-r11/{base,fix}/linux, the runs cmp-r11{a,c,s}-{base,fix} and their logs; BASE's planned failures and FIX's R11-C refusal stay until the user has approved the verdicts (above holttest1d/*'s 2 or 7 days)

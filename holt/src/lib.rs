@@ -7,6 +7,10 @@
 
 #![cfg_attr(not(test), warn(clippy::unwrap_used, clippy::expect_used))]
 
+// First: its macros stand in for std's in every module after it.
+#[macro_use]
+pub mod print;
+
 pub(crate) mod abroot;
 pub(crate) mod arch;
 pub(crate) mod blockdev;
@@ -24,6 +28,7 @@ pub(crate) mod efi;
 pub mod fatfs;
 pub mod json;
 pub(crate) mod keyboard;
+pub mod keylink;
 pub mod load;
 pub(crate) mod lukscopy;
 pub mod luksfetch;
@@ -67,8 +72,10 @@ pub mod tinyhat;
 pub(crate) mod transactional;
 pub(crate) mod truenas;
 pub(crate) mod tz;
+pub(crate) mod wholedisk;
 pub mod xfslog;
 pub(crate) mod zfs_be;
+pub(crate) mod zfs_text;
 pub(crate) mod zfsbootmenu;
 pub mod zimaos;
 
@@ -159,7 +166,9 @@ pub fn choose_disks(
 /// # Errors
 ///
 /// Why the system can't be dumped: --only-disk off Linux and FreeBSD, an
-/// unsupported system, or what the report found a backup can't follow.
+/// unsupported system, what the report found a backup can't follow, or the
+/// stop signal that ended it (`report::build_with`), which the caller ends
+/// by (`sys::end_if_stopped`).
 pub fn dump_with(
     sys: &sys::Sys,
     disks: &DiskChoice,
@@ -194,7 +203,7 @@ pub fn dump_with(
     }
     osrel::check_supported(os.as_ref())?;
     osrel::check_slackware_current_machine(os.as_ref(), &arch::machine(sys))?;
-    let v = report::build_with(sys, os.as_ref(), &timestamp(), only, &disks.exclude, luks);
+    let v = report::build_with(sys, os.as_ref(), &timestamp(), only, &disks.exclude, luks)?;
     // What the report found that a backup can't follow (Solus's ESP, not
     // mounted: report::refusal).
     match snapcore::refusal(&v)
@@ -284,8 +293,23 @@ impl DumpError {
 /// # Errors
 ///
 /// As `bko-holt dump` refuses: the exit status, the message, and whether
-/// it prints its usage or how to report a bug after (`DumpError`).
+/// it prints its usage or how to report a bug after (`DumpError`).  Also
+/// when a stop signal came while it had LVs active (`dump_with`): the caller
+/// ends by it (`sys::stop_signal`).
 pub fn dump_layout(req: &DumpRequest) -> Result<String, DumpError> {
+    dump_layout_warned(req, &mut Vec::new())
+}
+
+/// `dump_layout`, with what the dump warned of put in WARNED, a refused
+/// dump's too.
+///
+/// # Errors
+///
+/// As `dump_layout`'s.
+pub fn dump_layout_warned(
+    req: &DumpRequest,
+    warned: &mut Vec<String>,
+) -> Result<String, DumpError> {
     if req.keyboard_desktop && !req.disks.is_empty() {
         // The systems --disk describes get no keyboard section.
         return Err(DumpError::new(
@@ -356,8 +380,9 @@ pub fn dump_layout(req: &DumpRequest) -> Result<String, DumpError> {
         dump_with(&sys, &chosen, &req.luks)
     } else {
         other::offline::report(&sys, &req.disks, &timestamp())
-    }
-    .map_err(|e| DumpError::new(3, e, false, true))?;
+    };
+    *warned = sys.warnings();
+    let report = report.map_err(|e| DumpError::new(3, e, false, true))?;
     let text = if req.compact {
         report.compact() + "\n"
     } else {

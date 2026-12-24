@@ -38,6 +38,7 @@ impl MbrPart {
 #[derive(Debug, Clone, PartialEq)]
 pub struct Mbr {
     pub disk_signature: u32,
+    /// Empty where LBA 0 couldn't be read (`read_table`, of a GPT disk).
     pub boot_code: Vec<u8>,
     pub parts: Vec<MbrPart>,
     pub problems: Vec<String>,
@@ -413,11 +414,19 @@ pub fn read_table(src: &dyn ByteSource, ss: u64) -> Option<Table> {
     // MBR at all, as blkid does not, so the report shows it.
     if protective || mbr.is_none() {
         if let Some(gpt) = read_gpt(src, ss) {
-            let pmbr = mbr.unwrap_or(Mbr {
-                disk_signature: 0,
-                boot_code: vec![0; 440],
-                parts: vec![],
-                problems: vec!["no protective MBR".into()],
+            let pmbr = mbr.unwrap_or_else(|| {
+                let unread = src.read_at(0, 512).len() < 512;
+                let (boot_code, why) = if unread {
+                    (vec![], "LBA 0 can't be read")
+                } else {
+                    (vec![0; 440], "no protective MBR")
+                };
+                Mbr {
+                    disk_signature: 0,
+                    boot_code,
+                    parts: vec![],
+                    problems: vec![why.into()],
+                }
             });
             return Some(Table::Gpt { pmbr, gpt });
         }
@@ -450,6 +459,46 @@ pub enum Unshown {
     Lost,
     /// Not known: the disk can't be opened or read.
     Unreadable,
+}
+
+/// Whether SRC, a disk with sectors of SS where no GPT is found (`unshown`'s
+/// `Lost`), may have one all the same: a sector that a copy's header or
+/// entries would be in can't be read.  (For sectors of another size too, as
+/// `unshown` looks for those.)
+pub(crate) fn gpt_unread(src: &dyn ByteSource, ss: u64) -> bool {
+    // Past the disk's end is nothing to read.
+    let unread = |at: Option<u64>, len: u64| {
+        at.is_some_and(|at| {
+            at.checked_add(len).is_some_and(|end| end <= src.size())
+                && src.read_exact_at(at, len as usize).is_none()
+        })
+    };
+    let copy = |ss: u64, lba: u64| {
+        let at = lba.checked_mul(ss);
+        if unread(at, ss) {
+            return (true, None);
+        }
+        let header = at.and_then(|at| parse_header(&src.read_at(at, ss as usize), ss as usize));
+        // A header that is right, whose entries can't be read.
+        let header = header.filter(|h| h.crc_ok);
+        let entries = header.as_ref().is_some_and(|h| {
+            h.entry_count <= MAX_ENTRIES
+                && h.entry_size <= 4096
+                && unread(
+                    h.entries_lba.checked_mul(ss),
+                    u64::from(h.entry_count) * u64::from(h.entry_size),
+                )
+        });
+        (entries, header.map(|h| h.alternate_lba))
+    };
+    [ss, 512, 4096].into_iter().any(|ss| {
+        let Some(last) = src.size().checked_div(ss).and_then(|n| n.checked_sub(1)) else {
+            return false;
+        };
+        // Where `read_gpt` looks for the backup.
+        let (primary, alternate) = copy(ss, 1);
+        primary || copy(ss, alternate.filter(|a| *a > 1).unwrap_or(last)).0
+    })
 }
 
 /// Why the kernel shows no partition of the disk SRC (SIZE bytes, sectors
@@ -713,11 +762,20 @@ fn mbr_part_obj(p: &MbrPart, ss: u64, sig: u32) -> Obj {
 /// which load writes back with the rest of the entry (audit cmds-4, fit-1:
 /// load/biosboot.rs `hybrid_mbr`).  A plain one is sfdisk's to write.
 fn pmbr_part_json(p: &MbrPart, ss: u64, sig: u32, plain: bool) -> Value {
-    let hex = |b: &[u8]| b.iter().map(|x| format!("{x:02x}")).collect::<String>();
     let o = mbr_part_obj(p, ss, sig);
     if plain {
         return o.build();
     }
+    with_chs(o, p)
+}
+
+/// The MBR entry P with its CHS bytes, for load to write back as it is.
+pub(crate) fn entry_json(p: &MbrPart, ss: u64, sig: u32) -> Value {
+    with_chs(mbr_part_obj(p, ss, sig), p)
+}
+
+fn with_chs(o: Obj, p: &MbrPart) -> Value {
+    let hex = |b: &[u8]| b.iter().map(|x| format!("{x:02x}")).collect::<String>();
     o.set("chs_start", hex(&p.chs[..3]))
         .set("chs_end", hex(&p.chs[3..]))
         .build()

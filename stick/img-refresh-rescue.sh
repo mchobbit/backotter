@@ -8,7 +8,7 @@
 # bko-rescue (default /bkoscratch/rescue-build/bin, build-holt.sh's default
 # HOLT_OUT), to RESCUE_BIN/PLATFORM/bko-rescue (default BKO_WORK/rescue-bin)
 # by temp name and rename, and writes RESCUE_BIN/PLATFORM/COMMIT: COMMIT's 40
-# hex, the commit the binary was built from (production's set: checked, below).
+# hex, the commit the binary was built from (checked, below).
 # Nothing else writes that file.
 # Then it writes RESCUE_BIN/SHA256SUMS anew, by temp name and rename: a
 # "SHA256  PLATFORM/bko-rescue" line for every PLATFORM/bko-rescue there,
@@ -22,6 +22,15 @@
 # written: there, against RESCUE_BUILD/SHA256SUMS when that has its line, and
 # its header test passed (build-holt.sh's PLATFORM/bko-rescue.abi.txt beside
 # it says "abi: ok" and no "abi: FAIL"; build-holt.sh exits 3 otherwise).
+# And the build's own record, PLATFORM/bko-rescue.built, must name COMMIT and
+# the binary's sha256: COMMIT is compared with what was built, never taken on
+# trust.  bko-rescue's own tests must have passed at COMMIT too, in the
+# linux or linux-arm64 build there (its record's "tests=ok N") and failed in
+# neither, whichever PLATFORMs are asked for.  For production's set (below) a
+# build of another commit from the same sources counts as well.  So the builds
+# come from
+#   git archive COMMIT rescue holt/src/json.rs holt/src/bip39-english.txt testvm/rescue
+# and one built elsewhere is copied with its .abi.txt, .built and .code.
 # Each copy must be the binary that was checked before it is renamed into place:
 # a build can land in RESCUE_BUILD while this one waits for another refresh.
 # COMMIT goes before the new binary lands and comes back after it: a refresh
@@ -44,8 +53,9 @@
 # with the binary's own sha256).  No git is needed here for it, an uncommitted
 # edit is no commit's, and a build made at another commit counts where the
 # sources are the same.  No record, or another's, refuses the refresh.
-# RESCUE_UNTESTED=1 does without both, and says so (the user's override only).
-# A staging set, and a world of BKO_WORK's (rg's), needs neither.
+# RESCUE_UNTESTED=1 does without both, and says so (the user's override only),
+# not without the build's own record and tests.  A staging set, and a world of
+# BKO_WORK's (rg's), needs neither.
 #
 # Staging: RESCUE_BIN names another directory (a staging set, say, while the
 # real one must not move).  Writing the real set (BKO_WORK/rescue-bin, under
@@ -68,6 +78,8 @@ W=${BKO_WORK:-/home/m/backotter-work}
 I=${BKO_IMG_DIR:-$W/images}
 SRC=${RESCUE_BUILD:-/bkoscratch/rescue-build/bin}
 DST=${RESCUE_BIN:-$W/rescue-bin}
+record() { sed -n "s/^$2=//p" "$1" 2>/dev/null | head -n 1; }   # FILE KEY: a .built's value
+tree="(build-holt.sh HOLT_CRATE=rescue) from: git archive $COMMIT rescue holt/src/json.rs holt/src/bip39-english.txt testvm/rescue"
 same_dir() { local a b; a=$(stat -Lc %d:%i -- "$1" 2>/dev/null) && b=$(stat -Lc %d:%i -- "$2" 2>/dev/null) && [[ $a == "$b" ]]; }
 # is_dir A B: A and B are the same directory, by device and inode when A is there, else by path.
 is_dir() { if [[ -d $1 ]]; then same_dir "$1" "$2"; else [[ $(realpath -m -- "$1") == "$(realpath -m -- "$2")" ]]; fi; }
@@ -85,6 +97,22 @@ if [[ $real == yes && -d $I ]]; then   # (C10: a round's lock, shared and held t
     exec {rl}>>"$I/.round.lock" || die "can't open $I/.round.lock"
     flock -n -s "$rl" || die "image round $(head -n 1 "$I/.round.lock" 2>/dev/null | cut -c1-120) holds this host ($I/.round.lock): wait for it to end, or stop it"
 fi
+# Production's set: COMMIT's bko-rescue passed its own tests (gate:rescue); CODE, the digest of its sources.
+code=
+if [[ $prod == yes && ${RESCUE_UNTESTED:-} == 1 ]]; then
+    echo "img-refresh-rescue: RESCUE_UNTESTED=1: ${COMMIT:0:7}'s bko-rescue goes on the next images without gate:rescue's PASS, and these builds' sources unchecked: only their own records say that they are ${COMMIT:0:7}'s" >&2
+elif [[ $prod == yes ]]; then
+    pass=${RESCUE_PASS:-}
+    if [[ -z $pass ]]; then
+        ask=$(dirname "$0")/../testvm/test2/gate/rescue-pass
+        pass=$("$ask" "$COMMIT") ||
+            die "no gate:rescue PASS for ${COMMIT:0:7}'s bko-rescue (above): run t2 GateTest2 rescue at that commit; on a build host, give what 'testvm/test2/gate/rescue-pass $COMMIT' prints on the controller as RESCUE_PASS"
+    fi
+    [[ $pass =~ ^$COMMIT:([a-z0-9-]+-[0-9]{8}T[0-9]{6}Z-[0-9a-f]{8}):([0-9a-f]{64})$ ]] ||
+        die "RESCUE_PASS is no PASS for ${COMMIT:0:7}: '${pass:0:160}' (testvm/test2/gate/rescue-pass $COMMIT prints COMMIT:ROW:CODE)"
+    code=${BASH_REMATCH[2]}
+    echo "gate:rescue: PASS for ${COMMIT:0:7}'s bko-rescue, row ${BASH_REMATCH[1]}"
+fi
 declare -A sum=()   # each source's, as checked
 for p; do
     [[ " $ALL " == *" $p "* ]] || die "PLATFORM: one of $ALL, not '$p'"
@@ -100,36 +128,38 @@ for p; do
     if grep -q '^abi: FAIL' "$a" || ! grep -q '^abi: ok' "$a"; then
         die "$f's header test didn't pass ($a): $(grep -m 1 '^abi: FAIL' "$a" || echo 'no "abi: ok" line')"
     fi
+    b=$f.built
+    [[ -f $b ]] || die "no $b: nothing says which commit $f was built from: build $p again $tree"
+    [[ $(record "$b" sha256) == "${sum[$p]}" ]] || die "$f isn't the binary its build recorded ($b): build $p again $tree"
+    if [[ -n $code ]]; then   # its sources, by the digest build-holt.sh took of the tree it built
+        is="" of=""
+        again="build it from that commit's (git archive $COMMIT rescue holt/src/json.rs holt/src/bip39-english.txt testvm/rescue, unpacked into an empty HOLT_SRC, then HOLT_CRATE=rescue build-holt.sh --reserved RUN $p: docs/design/rescue-tui.md, \"The first image round after this\", step 4) and run this again"
+        [[ -f $f.code ]] || die "no $f.code, so nothing says that $f is from ${COMMIT:0:7}'s sources: $again"
+        read -r is of <"$f.code"
+        [[ $of == "${sum[$p]}" ]] || die "$f.code is another binary's than $f, so nothing says that this one is from ${COMMIT:0:7}'s sources: $again"
+        [[ $is == "$code" ]] || die "$f was built from other sources than ${COMMIT:0:7}'s (digest ${is:0:12}, not ${code:0:12}): $again"
+    else                      # its commit, by its own record
+        [[ $(record "$b" commit) != unknown ]] || die "$f was built from an unknown commit ($b): a checkout's tree, or one of a commit too old to have rescue/COMMIT (then take a later COMMIT, a descendant of holt-bin's): build $p again $tree"
+        [[ $(record "$b" commit) == "$COMMIT" ]] || die "$f was built from commit $(record "$b" commit), not $COMMIT ($b): build $p again $tree"
+    fi
     if [[ $real == yes && -d $I ]]; then   # (held to the end of this script: no build starts under the copy)
         exec {lk}>>"$I/.lock-$p" || die "can't open $I/.lock-$p"
         flock -n "$lk" || die "a build of $p is under way ($I/.lock-$p is held)"
     fi
 done
-# Production's set: COMMIT's bko-rescue passed its own tests (gate:rescue).
-if [[ $prod == yes && ${RESCUE_UNTESTED:-} == 1 ]]; then
-    echo "img-refresh-rescue: RESCUE_UNTESTED=1: ${COMMIT:0:7}'s bko-rescue goes on the next images without gate:rescue's PASS, and unchecked that these builds are ${COMMIT:0:7}'s" >&2
-elif [[ $prod == yes ]]; then
-    pass=${RESCUE_PASS:-}
-    if [[ -z $pass ]]; then
-        ask=$(dirname "$0")/../testvm/test2/gate/rescue-pass
-        pass=$("$ask" "$COMMIT") ||
-            die "no gate:rescue PASS for ${COMMIT:0:7}'s bko-rescue (above): run t2 GateTest2 rescue at that commit; on a build host, give what 'testvm/test2/gate/rescue-pass $COMMIT' prints on the controller as RESCUE_PASS"
+tested=
+for q in linux linux-arm64; do
+    b=$SRC/$q/bko-rescue.built
+    t=$(record "$b" tests)
+    if [[ $(record "$b" commit) == "$COMMIT" ]]; then
+        [[ $t != FAIL ]] || die "bko-rescue's own tests failed at $COMMIT, in the $q build ($b; build-holt.sh's test.log names them)"
+    else   # (another commit's: the same sources' count, a failure of it doesn't)
+        [[ -n $code && $(head -c 64 "$SRC/$q/bko-rescue.code" 2>/dev/null) == "$code" ]] || continue
     fi
-    [[ $pass =~ ^$COMMIT:([a-z0-9-]+-[0-9]{8}T[0-9]{6}Z-[0-9a-f]{8}):([0-9a-f]{64})$ ]] ||
-        die "RESCUE_PASS is no PASS for ${COMMIT:0:7}: '${pass:0:160}' (testvm/test2/gate/rescue-pass $COMMIT prints COMMIT:ROW:CODE)"
-    code=${BASH_REMATCH[2]}
-    echo "gate:rescue: PASS for ${COMMIT:0:7}'s bko-rescue, row ${BASH_REMATCH[1]}"
-    # Each build is of those sources, by what build-holt.sh recorded beside it.
-    for p; do
-        f=$SRC/$p/bko-rescue is="" of=""
-        again="build it from that commit's (git archive $COMMIT rescue holt/src/json.rs, unpacked into an empty HOLT_SRC, then HOLT_CRATE=rescue build-holt.sh --reserved RUN $p: docs/design/rescue-tui.md, \"The first image round after this\", step 4) and run this again"
-        [[ -f $f.code ]] || die "no $f.code, so nothing says that $f is from ${COMMIT:0:7}'s sources: $again"
-        read -r is of <"$f.code"
-        [[ $of == "${sum[$p]}" ]] || die "$f.code is another binary's than $f, so nothing says that this one is from ${COMMIT:0:7}'s sources: $again"
-        [[ $is == "$code" ]] || die "$f was built from other sources than ${COMMIT:0:7}'s (digest ${is:0:12}, not ${code:0:12}): $again"
-    done
-    echo "built from ${COMMIT:0:7}'s sources, ${code:0:12}: $*"
-fi
+    [[ $t != "ok "* ]] || tested=$q
+done
+[[ -n $tested ]] || die "bko-rescue's own tests have not passed at $COMMIT: no linux or linux-arm64 build in $SRC says so (tests=ok in its bko-rescue.built; now: linux \"$(record "$SRC/linux/bko-rescue.built" tests)\", linux-arm64 \"$(record "$SRC/linux-arm64/bko-rescue.built" tests)\"): build one $tree"
+[[ -z $code ]] || echo "built from ${COMMIT:0:7}'s sources, ${code:0:12}: $*"
 # The set's SHA256SUMS: held from here to the end (a second refresh waits), gone until rewritten.
 mkdir -p "$DST" && exec {sl}<"$DST" || die "can't open $DST"
 flock -w 300 "$sl" || die "another refresh holds $DST"

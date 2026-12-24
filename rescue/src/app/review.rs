@@ -55,6 +55,7 @@ use super::disks::{disk_name, role, serial_of};
 use super::holt_args::{Load, Stage};
 use super::keyboard;
 use super::plan::{self, gb, pct, Key, Plan};
+use super::repo::Snap;
 use super::strings as s;
 use super::sys;
 use super::{App, Go, Step, B_KEYBOARD};
@@ -638,7 +639,8 @@ impl App {
         // The stick's name for it (`Debian 13`), else the plan's.
         let os = self.chosen().and_then(|m| m.os.clone()).or_else(|| p.os_name.clone()).map(|x| Clean::line(&x, 64).as_str().to_string());
         let size = bytes.map(gb);
-        let mut text = s::review_head(&host, os.as_deref(), &when, size.as_deref(), p.same_machine);
+        let mark = self.snaps.iter().find(|x| Some(&x.id) == self.snap.as_ref()).and_then(Snap::mark);
+        let mut text = s::review_head(&host, os.as_deref(), mark, &when, size.as_deref(), p.same_machine);
         let mut plain = text.clone();
         plain.push('\n');
         plain.push_str(s::NOTHING_CHANGED);
@@ -914,12 +916,14 @@ impl App {
             let was = p.reformat.iter().find(|r| r.mount == *m).map(|r| fs_name(&r.kind)).unwrap_or_default();
             v.push(s::made_as(Clean::line(m, 64).as_str(), &fs_name(t), &was));
         }
-        // An old pool's device is erased, and a disk here; the rest come
-        // back empty.
-        let (pools, empty): (Vec<&String>, Vec<&String>) = self.accept_empty.iter().partition(|d| self.accept_empty_pools.contains(d));
+        // An old pool's device is erased, and a disk here, a boot area not
+        // restored; the rest come back empty.
+        let (boot, rest): (Vec<&String>, Vec<&String>) = self.accept_empty.iter().partition(|d| self.accept_empty_boot.iter().any(|b| b.0 == **d));
+        let (pools, empty): (Vec<&String>, Vec<&String>) = rest.into_iter().partition(|d| self.accept_empty_pools.contains(d));
         v.extend(pools.iter().map(|d| s::pool_is_erased(Clean::line(d, cap::LINE).as_str())));
         let (here, empty): (Vec<&String>, Vec<&String>) = empty.into_iter().partition(|d| d.starts_with("/dev/"));
         v.extend(here.iter().map(|d| s::is_erased(Clean::line(d, cap::LINE).as_str())));
+        v.extend(boot.iter().map(|d| s::boot_area_change(Clean::line(d, cap::LINE).as_str())));
         match empty.as_slice() {
             a if a.len() > 2 => v.push(s::come_back_empty(a.len(), a.iter().all(|x| x.contains('/')))),
             a => v.extend(a.iter().map(|lv| s::comes_back_empty(Clean::line(lv, cap::LINE).as_str()))),
@@ -945,8 +949,10 @@ impl App {
     /// code has (holt-json.md, "Plan problems").
     pub(crate) fn review_problem(&mut self, ui: &mut dyn Ui, x: &plan::Problem) -> Go {
         let first_key = Step::Passphrase(0);
-        // One LV at a time, its own words, and its own yes or no.
-        let lv = x.lv.clone().filter(|_| x.code == "lv_unread");
+        // One LV at a time, its own words, and its own yes or no: one whose
+        // content the dump couldn't read, or a raw one with no image in the
+        // backup (a raw partition's problem names no `lv`).
+        let lv = x.lv.clone().filter(|_| matches!(x.code.as_str(), "lv_unread" | "raw_image_missing"));
         // The old disks that hold none of the backup: left out on a yes.
         let out = Some(x.disks.clone()).filter(|d| x.code == plan::NOT_IN_BACKUP && !d.is_empty());
         // A filesystem whose files aren't in the backup (its only copy, or
@@ -968,10 +974,11 @@ impl App {
             return g;
         }
         let fixes = match x.code.as_str() {
-            "lv_unread" if lv.is_some() => vec![(s::BTN_ACCEPT_EMPTY.to_string(), Go::Swap(Step::Review))],
+            "lv_unread" | "raw_image_missing" if lv.is_some() => vec![(s::BTN_ACCEPT_EMPTY.to_string(), Go::Swap(Step::Review))],
             "only_copy" if fs.is_some() => vec![(s::BTN_ERASE_ONLY_COPY.to_string(), Go::Swap(Step::Review))],
             "fs_unrecognised" | "zfs_not_imported" if fs.is_some() => vec![(s::BTN_ACCEPT_EMPTY.to_string(), Go::Swap(Step::Review))],
             "zfs_stale_pool" if fs.is_some() => vec![(s::BTN_ERASE_ONLY_COPY.to_string(), Go::Swap(Step::Review))],
+            plan::BOOT_AREA_MISSING if fs.is_some() => vec![(s::BTN_WITHOUT_BOOT_AREA.to_string(), Go::Swap(Step::Review))],
             plan::LUKS_UNREAD if luks.is_some() => vec![(s::BTN_LUKS_DEFAULTS.to_string(), Go::Swap(Step::Review))],
             plan::NOT_IN_BACKUP if out.is_some() => vec![(s::BTN_TO_LEAVE_OUT.to_string(), Go::Swap(Step::Review))],
             // holt-json.md, "Plan problems": a disk's, or a plan that
@@ -989,7 +996,9 @@ impl App {
             title: s::REVIEW_PROBLEM_TITLE.to_string(),
             what: s::review_problem_what(Clean::line(&x.text, cap::PROBLEM).as_str()),
             why: if plan::ERASE_CODES.contains(&x.code.as_str()) { s::ERASE_PROBLEM_WHY.to_string() } else { s::REVIEW_PROBLEM_WHY.to_string() },
-            todo: if lv.is_some() {
+            todo: if lv.is_some() && x.code == "raw_image_missing" {
+                s::RAW_MISSING_TODO
+            } else if lv.is_some() {
                 s::LV_UNREAD_TODO
             } else if out.is_some() {
                 s::LEAVE_OUT_TODO
@@ -997,12 +1006,20 @@ impl App {
                 s::LEFT_OUT_TODO
             } else if luks.is_some() {
                 s::LUKS_UNREAD_TODO
+            } else if fs.is_some() && x.unread.is_some() {
+                s::UNREAD_TODO
+            } else if fs.is_some() && x.seed_of.is_some() {
+                s::ONLY_COPY_SEED_TODO
             } else if fs.is_some() && x.code == "only_copy" {
                 s::ONLY_COPY_TODO
             } else if fs.is_some() && x.code == "zfs_stale_pool" {
                 s::ZFS_STALE_POOL_TODO
             } else if fs.is_some() && x.code == "zfs_not_imported" {
                 s::ZFS_NOT_IMPORTED_TODO
+            } else if fs.is_some() && x.code == plan::BOOT_AREA_MISSING && x.why.as_deref() == Some("too_big") {
+                s::BOOT_AREA_TOO_BIG_TODO
+            } else if fs.is_some() && x.code == plan::BOOT_AREA_MISSING {
+                s::BOOT_AREA_TODO
             } else if fs.is_some() {
                 s::FS_UNRECOGNISED_TODO
             } else {
@@ -1019,7 +1036,13 @@ impl App {
         }
         match (go, lv, out, fs) {
             (Go::Swap(Step::Review), Some(lv), _, _) => {
-                let text = s::accept_empty(Clean::line(&lv, cap::LINE).as_str());
+                let name = Clean::line(&lv, cap::LINE);
+                let text = if x.code == "raw_image_missing" {
+                    let mount = x.mount.as_deref().map(|m| Clean::line(m, 64).as_str().to_string()).filter(|m| !m.is_empty());
+                    s::raw_missing(name.as_str(), mount.as_deref())
+                } else {
+                    s::accept_empty(name.as_str())
+                };
                 self.accept_empty(ui, lv, s::ACCEPT_EMPTY_TITLE, &text, s::BTN_LEAVE_EMPTY)
             }
             // Review plans again either way.
@@ -1036,6 +1059,13 @@ impl App {
                     }
                     return g;
                 }
+                if x.code == plan::BOOT_AREA_MISSING {
+                    let g = self.accept_empty(ui, dev.clone(), title, &text, yes);
+                    if self.accept_empty.contains(&dev) {
+                        self.accept_empty_boot.push((dev, x.again.clone()));
+                    }
+                    return g;
+                }
                 self.accept_empty(ui, dev, title, &text, yes)
             }
             (g, _, _, _) => g,
@@ -1043,7 +1073,7 @@ impl App {
     }
 
     /// The question for `only_copy`'s, `fs_unrecognised`'s,
-    /// `zfs_stale_pool`'s or `zfs_not_imported`'s DEV
+    /// `zfs_stale_pool`'s, `zfs_not_imported`'s or `boot_area_missing`'s DEV
     /// (`plan::ACCEPT_EMPTY_CODES`): its title, its
     /// text (the device, what is on it and where, as the refusal names
     /// them, and what a yes loses), and its yes.
@@ -1065,6 +1095,14 @@ impl App {
         if let Some(things) = x.left_out.as_deref().filter(|_| x.code == "only_copy") {
             let things = Clean::line(things, cap::PROBLEM);
             (s::LEFT_OUT_TITLE, s::left_out(things.as_str(), &disk().unwrap_or(dev)), s::BTN_ERASE_IT)
+        } else if let Some(why) = &x.unread {
+            let why = Clean::line(why, cap::LINE).as_str().to_string();
+            let pool = (x.code == "zfs_stale_pool").then(|| s::old_pool(word(&x.pool).as_deref(), word(&x.guid).as_deref()));
+            (s::UNREAD_TITLE, s::unread(&dev, ty.as_deref(), mount.as_deref(), disk().as_deref(), &why, pool.as_deref()), s::BTN_ERASE_IT)
+        } else if x.code == "only_copy" && x.undated {
+            (s::ONLY_COPY_TITLE, s::only_copy_undated(&dev, ty.as_deref(), mount.as_deref(), disk().as_deref()), s::BTN_ERASE_IT)
+        } else if x.seed_of.is_some() {
+            (s::ONLY_COPY_SEED_TITLE, s::only_copy_seed(&dev), s::BTN_ERASE_IT)
         } else if x.code == "only_copy" {
             (s::ONLY_COPY_TITLE, s::only_copy(&dev, ty.as_deref(), mount.as_deref(), disk().as_deref()), s::BTN_ERASE_IT)
         } else if x.code == "zfs_not_imported" {
@@ -1073,6 +1111,10 @@ impl App {
             let within = x.container.as_deref().map(|c| s::stale_pool_container(c, word(&x.container_at).as_deref()));
             let text = s::zfs_stale_pool(&dev, word(&x.pool).as_deref(), word(&x.guid).as_deref(), word(&x.live_guid).as_deref(), disk().as_deref(), within.as_deref());
             (s::ZFS_STALE_POOL_TITLE, text, s::BTN_ERASE_IT)
+        } else if x.code == plan::BOOT_AREA_MISSING {
+            let again = x.again.as_deref().map(|a| Clean::line(a, cap::PROBLEM).as_str().to_string());
+            let text = s::boot_area(&dev, x.what.as_deref().unwrap_or(""), x.why.as_deref() == Some("too_big"), x.boots.as_deref().unwrap_or(""), x.loader, again.as_deref());
+            (s::BOOT_AREA_TITLE, text, s::BTN_YES_GO_ON)
         } else {
             (s::FS_UNRECOGNISED_TITLE, s::fs_unrecognised(&dev, ty.as_deref(), mount.as_deref(), x.by.as_deref() == Some("fstab")), s::BTN_LEAVE_EMPTY)
         }
@@ -1118,6 +1160,7 @@ impl App {
                 // of it goes, and Review asks again about what is left.
                 self.accept_empty.clear();
                 self.accept_empty_pools.clear();
+                self.accept_empty_boot.clear();
                 self.accept_luks_defaults.clear();
                 // What will be written changed: the serials go.
                 self.serials.clear();

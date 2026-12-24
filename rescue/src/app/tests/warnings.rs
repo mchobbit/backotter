@@ -239,7 +239,7 @@ fn a_run_missed_between_two_followed_ones_counts_too() {
         let mut t = restore_t("app-rec-goon", false);
         let d = follow::open(&t, 4, &["restore"], &follow::left(2));
         let more = format!("{}{}", follow::left(0), follow::OWNER);
-        follow::after(&t, 1, move |seen| {
+        follow::after(&t, 2, move |seen| {
             boot_run(&d, missed);
             follow::run_of(&d, next, 6402, &["close"], &more, seen);
         });

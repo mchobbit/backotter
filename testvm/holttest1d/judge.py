@@ -199,7 +199,7 @@ def load_json(path):
 # they may differ.
 IGNORED = [
     (r"^generated$", "when the dump was made"),
-    (r"^tool\.version$", "the bko-holt build"),
+    (r"^tool\.(version$|features\.)", "the bko-holt build"),
     (r"(^|\.)(used_bytes|available_bytes|free_blocks|free_inodes|bytes_used)$", "usage changes as the machine runs"),
     (r"(^|\.)(mkfs_time|creation_time|update_time|generation|events)$", "when a filesystem or array was made or last written"),
     (r"^storage\.btrfs\.\d+\.(subvolumes\.\d+|default_subvolume)\.gen$", "a btrfs subvolume's last-written generation"),
@@ -214,6 +214,7 @@ IGNORED = [
     (r"(^|\.)state$", "a mounted filesystem's clean flag"),
     (r"(^|\.)(last_mounted_on)$", "ext4 records where it was last mounted; the restore mounted it under /mnt/bko-target"),
     (r"^warnings$", "compared separately"),
+    (r"^restore_refused(\.|$)", "the warnings that say load refuses the dump, again"),
     (r"(^|\.)(sync_action|degraded)$", "md's background state"),
     (r"^storage\.loop_devices\.", "loop devices are attached at run time (snaps), in no fixed order"),
     (r"^storage\.mounts\.\d+\.(devno|size_bytes)$", "a mount's device number and size are the running system's (ZFS's change at each boot)"),
@@ -2970,6 +2971,77 @@ def dm_by_name(d):
     return d
 
 
+# A zvol's kernel name (zdN) or its partition's (zdNpM), bare or under /dev,
+# the whole of a string.
+ZD_NAME = re.compile(r"(/dev/)?(zd\d+)(?:p(\d+))?")
+# storage's records of a configuration file: their words are the file's, but
+# for the devices the dump found a line to name.
+CONF_FILES = ("fstab", "vfstab", "crypttab", "dmcrypt", "mdadm_conf")
+CONF_FOUND = ("resolves_to", "ambiguous")
+
+
+def zvol_names(d):
+    """{zdN: its dataset} of the dump's zvols (storage.disks), by udev's
+    /dev/zvol/DATASET link, as load finds them."""
+    out = {}
+    for x in (d.get("storage") or {}).get("disks") or []:
+        ds = next((v[len("/dev/zvol/"):] for v in x.get("links") or [] if isinstance(v, str) and v.startswith("/dev/zvol/")), None)
+        if ds and re.fullmatch(r"zd\d+", x.get("name") or ""):
+            out[x["name"]] = ds
+    return out
+
+
+def zvols_by_link(src, dst):
+    """A zvol's kernel number (zdN) is the order its pool's zvols came up in
+    at this import: it changes from one import of a pool to the next (R11-A,
+    2026-12-23: rpool/r11/thinafter was zd0 on the source, zd48 restored),
+    and load doesn't choose it.  So where the two dumps number their zvols
+    differently, a zvol is compared with the one of its dataset, by the
+    /dev/zvol/DATASET link: storage.disks has the zvols after the other
+    disks, first those both dumps have, in the order of their datasets, then
+    those only one has (each a DIFF); a zdN is called zvol:DATASET and
+    /dev/zdN /dev/zvol/DATASET wherever storage names it (a partition's
+    zdNpM: ...-partM; the words of CONF_FILES stay the file's), and its
+    device number is that name's.  Its by-diskseq link is main's to ignore,
+    as any disk's.  Which zvols there are, their sizes, block sizes and
+    contents, and what is on them, stay compared.  Changes SRC and DST; the
+    note, or None when their numbers agree or they share no zvol."""
+    ns, nd = zvol_names(src), zvol_names(dst)
+    both = set(ns.values()) & set(nd.values())
+    if ns == nd or not both:
+        return None
+    for d, names in ((src, ns), (dst, nd)):
+        def named(v):
+            m = ZD_NAME.fullmatch(v)
+            ds = names.get(m.group(2)) if m else None
+            if ds is None:
+                return v
+            return ("/dev/zvol/" if m.group(1) else "zvol:") + ds + (f"-part{m.group(3)}" if m.group(3) else "")
+
+        def walk(v, conf):
+            if isinstance(v, dict):
+                return {(k if conf else named(k)): walk(x, conf and k not in CONF_FOUND) for k, x in v.items()}
+            if isinstance(v, list):
+                return [walk(x, conf) for x in v]
+            return named(v) if isinstance(v, str) and not conf else v
+
+        def place(x):
+            ds = names.get(x.get("name"))
+            if ds in both:
+                return 1, ds
+            return (2, ds or x["name"]) if re.fullmatch(r"zd\d+", x.get("name") or "") else (0, "")
+
+        st = d["storage"]
+        st["disks"].sort(key=place)
+        for x in st["disks"]:
+            for y in [x] + (x.get("partitions") or []) if x.get("name") in names else []:
+                y["devno"] = f"<{named(y['name'])}'s>"
+        d["storage"] = {k: walk(x, k in CONF_FILES) for k, x in st.items()}
+    rs, rd = {v: k for k, v in ns.items()}, {v: k for k, v in nd.items()}
+    return ("zvols compared by their /dev/zvol links: their zdN differ ("
+            + ", ".join(f"{ds} {rs.get(ds, 'none')} -> {rd.get(ds, 'none')}" for ds in sorted(set(rs) | set(rd)) if rs.get(ds) != rd.get(ds)) + ")")
+
+
 def lvcreate_made(d):
     """The LVs load makes anew by lvcreate, which vgcfgrestore can't
     (docs/design/vanillaos.md, V3): each thin pool, its data and metadata
@@ -5395,6 +5467,63 @@ def judge_qubes_check(src_path, dst_path):
     sys.exit(1 if bad else 0)
 
 
+def cmdline_newline(src, dst):
+    """bko-holt before 6b752c0d kept /proc/cmdline's trailing newline: on
+    boot.cmdline.words's last word, the storage value picked from it
+    (resume_offset "N\\n") and boot.ostree.karg.  Trailing blanks under
+    boot.cmdline and boot.ostree are dropped on both sides.  What the
+    newline hid is filled in from the other side, only where it agrees: a
+    bare last word (`ro\\n`) older holt couldn't pick into storage, when the
+    other side's words have it and its storage holds it as ""; and an
+    ostree= karg older holt couldn't resolve (stateroot, booted_deployment
+    and that deployment's booted null or false), when the other side's
+    karg is the same.  The note, or None when neither dump had a newline."""
+    def rstrip(v):
+        if isinstance(v, str):
+            return v.rstrip()
+        if isinstance(v, list):
+            return [rstrip(x) for x in v]
+        if isinstance(v, dict):
+            return {k: rstrip(x) for k, x in v.items()}
+        return v
+    old = {}
+    for side, d in (("source", src), ("restored", dst)):
+        boot = d.get("boot")
+        for k in ("cmdline", "ostree") if isinstance(boot, dict) else ():
+            new = rstrip(boot.get(k))
+            if new != boot.get(k):
+                old[side, k] = boot[k]
+                boot[k] = new
+    if not old:
+        return None
+    filled = []
+    for (side, k), was in old.items():
+        mine, theirs = (src, dst) if side == "source" else (dst, src)
+        me, them = mine["boot"][k], (theirs.get("boot") or {}).get(k)
+        if not (isinstance(me, dict) and isinstance(them, dict)):
+            continue
+        if k == "cmdline":
+            words = was.get("words")
+            last = words[-1] if isinstance(words, list) and words and isinstance(words[-1], str) else ""
+            st, ts = me.get("storage"), them.get("storage")
+            w = last.rstrip()
+            if (w and w != last and "=" not in w and isinstance(st, dict) and w not in st
+                    and isinstance(ts, dict) and ts.get(w) == "" and w in (them.get("words") or [])):
+                st[w] = ""
+                filled.append(f"{side} boot.cmdline.storage.{w}")
+        elif (isinstance(was.get("karg"), str) and was["karg"] != me.get("karg") and me.get("karg") == them.get("karg")
+              and me.get("stateroot") is None and me.get("booted_deployment") is None
+              and them.get("stateroot") is not None and them.get("booted_deployment") is not None):
+            me["stateroot"], me["booted_deployment"] = them["stateroot"], them["booted_deployment"]
+            for dep in me.get("deployments") or []:
+                if isinstance(dep, dict) and dep.get("path") == them["booted_deployment"] and dep.get("booted") is False:
+                    dep["booted"] = True
+            filled.append(f"{side} boot.ostree's booted deployment")
+    return ("/proc/cmdline's trailing newline (older bko-holt's dump) dropped from the "
+            + " and ".join(sorted({f"{side} boot.{k}" for side, k in old}))
+            + (f"; filled in from the other dump: {', '.join(filled)}" if filled else ""))
+
+
 def main():
     if sys.argv[1] == "esp":
         judge_esp(sys.argv[2])
@@ -5477,11 +5606,18 @@ def main():
     src = btrfs_by_path(md_by_name(illumos_normalise(load_json(sys.argv[1]))))
     dst = btrfs_by_path(md_by_name(illumos_normalise(load_json(sys.argv[2]))))
     illumos_clones(src, dst)
+    nl = cmdline_newline(src, dst)
+    if nl:
+        print(nl)
     # The same device-mapper devices numbered in another order: by name.
     ns, nd = dm_names(src), dm_names(dst)
     if ns != nd and sorted(ns.values()) == sorted(nd.values()):
         src, dst = dm_by_name(src), dm_by_name(dst)
         print(f"device-mapper devices compared by name: their dm-N differ ({', '.join(f'{v} {k}' for k, v in sorted(ns.items()) if nd.get(k) != v)} on the source)")
+    # The same zvols numbered in another order: by their datasets.
+    zv = zvols_by_link(src, dst)
+    if zv:
+        print(zv)
     tu_bad, tu_notes = transactional_judge(src, dst)
     so_bad, so_notes = steamos_dump_judge(src, dst, preboot, disk)
     rf_bad, rf_notes = reformat_expect(src, dst, reforms) if reforms else ([], [])
@@ -5567,6 +5703,7 @@ def main():
 # t2-only-end
     port_moves = set()
     geli = geli_records(src)
+    luks_kept = {h.get("device") for h in ((src.get("storage") or {}).get("luks_headers") or []) if isinstance(h, dict)}
     for k in sorted(set(a) | set(b)):
         if a.get(k, "<absent>") == b.get(k, "<absent>"):
             continue
@@ -5576,6 +5713,13 @@ def main():
         if not why and luks_at:
             why = luks_defaults_why(k, luks_at)
 # t2-only-end
+        # A LUKS header's format_id (probe/luks.rs: a hash of the salt
+        # luksFormat wrote once) names the luksFormat that made it: load's
+        # makes another, so it is compared only for a header the source's
+        # dump kept (storage.luks_headers), which load puts back as it was.
+        fid = k[: -len(".content.format_id")] + ".name" if k.endswith(".content.format_id") else None
+        if not why and fid in a and a[fid] not in luks_kept:
+            why = "which luksFormat made a LUKS header (a hash of its salt, probe/luks.rs): load's luksFormat makes another; a header the dump kept comes back with the source's (compared)"
         # GELI's provsize is its consumer's size: it may differ where the
         # partition's own size does, which is compared (or allowed) itself.
         gh = next((h for h, r in geli if k in (r + ".provsize", r + ".provsize_bytes")), None)

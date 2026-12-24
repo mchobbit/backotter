@@ -1093,10 +1093,17 @@ pub fn backup_name(secs: i64) -> String {
 
 /// The snapshot tags backups.txt adds to a line (bko-store's `LEFT_OUT`):
 /// a folder left out, a partition left empty, files that couldn't be read,
-/// an array or a pool with a member missing.  This tool gives the first and
-/// the third; the others are of bko-stick-backup's snapshots, in the same
-/// repository.
-const LINE_TAGS: [&str; 4] = ["excluded:", "left-empty:", "partial:", "degraded:"];
+/// an array or a pool with a member missing, what a restore will do.  This
+/// tool gives the first and the third; the others are of bko-stick-backup's
+/// snapshots, in the same repository.
+const LINE_TAGS: [&str; 6] = [
+    "excluded:",
+    "left-empty:",
+    "partial:",
+    "degraded:",
+    "restore-refused",
+    "restore-asks",
+];
 
 /// Whether C is white space as Python's `str.isspace` (bko-store's `\s`)
 /// has it: Unicode's, and the four ASCII separators.
@@ -1105,13 +1112,14 @@ fn py_space(c: char) -> bool {
 }
 
 /// backups.txt (bko-store's `backups-txt`, each snapshot's own hostname):
-/// six comment lines, then one line a snapshot, oldest first (by its
+/// nine comment lines, then one line a snapshot, oldest first (by its
 /// time to the second, then ID, as bko-store sorts), its name, `checked`
 /// or `unchecked`, its hostname (white space as `_`, none `-`), its ID's
 /// first 8 digits, and those of its tags that are `LINE_TAGS`, in their
 /// own order.
 pub fn backups_txt(snaps: &[Snapshot]) -> String {
-    let mut order: Vec<&Snapshot> = snaps.iter().collect();
+    // Without a raw volume's image that isn't merged into its backup yet.
+    let mut order: Vec<&Snapshot> = snaps.iter().filter(|s| s.label != "bko-raw").collect();
     order.sort_by(|a, b| a.utc.0.cmp(&b.utc.0).then_with(|| a.id.cmp(&b.id)));
     let mut out = String::from(
         "# BackOtter: this computer's backups, oldest first.  \"checked\": its\n\
@@ -1119,7 +1127,10 @@ pub fn backups_txt(snaps: &[Snapshot]) -> String {
          # partial:N: N paths couldn't be read whole; degraded:NAME: the array or\n\
          # pool NAME was backed up with a member missing; left-empty:NAME: the\n\
          # partition NAME was left empty (a restore makes it again, empty).\n\
-         # name  check  computer  snapshot  [what it left out]\n",
+         # excluded:NAME: the folder or volume NAME was left out; restore-refused:\n\
+         # a restore will refuse the backup as it is; restore-asks: a restore will\n\
+         # need a decision.\n\
+         # name  check  computer  snapshot  [what it left out, and what a restore will do]\n",
     );
     for s in order {
         let host = if s.hostname.is_empty() {
@@ -1524,12 +1535,15 @@ mod tests {
              # partial:N: N paths couldn't be read whole; degraded:NAME: the array or\n\
              # pool NAME was backed up with a member missing; left-empty:NAME: the\n\
              # partition NAME was left empty (a restore makes it again, empty).\n\
-             # name  check  computer  snapshot  [what it left out]\n\
+             # excluded:NAME: the folder or volume NAME was left out; restore-refused:\n\
+             # a restore will refuse the backup as it is; restore-asks: a restore will\n\
+             # need a decision.\n\
+             # name  check  computer  snapshot  [what it left out, and what a restore will do]\n\
              bko2612152359  checked  -  cccccccc  excluded:/b  left-empty:sda4  degraded:md0\n\
              bko2612160002  unchecked  love_lace_x  aaaaaaaa  partial:3  excluded:/srv/a\n\
              bko2612160002  checked  lovelace  bbbbbbbb\n"
         );
-        assert_eq!(backups_txt(&[]).lines().count(), 6);
+        assert_eq!(backups_txt(&[]).lines().count(), 9);
     }
 
     fn layout() -> Value {

@@ -100,6 +100,17 @@ pub(super) fn problems(
     out
 }
 
+/// Whether P asks about something on a target that ASKED (`problems`') asks
+/// about as a whole, or that --accept-empty names: one question for a disk.
+pub(super) fn asks_for(layout: &Layout, opts: &Options, asked: &[Problem], p: &Problem) -> bool {
+    let of_target = matches!(p.code, ProblemCode::OnlyCopy | ProblemCode::ZfsStalePool);
+    let Some(t) = p.str_field("target").filter(|_| of_target) else {
+        return false;
+    };
+    let named = || said(layout).is_some() && opts.accept_empty.contains(&format!("/dev/{t}"));
+    asked.iter().any(|a| a.str_field("target") == Some(t)) || named()
+}
+
 /// The plan's note of what LAYOUT lists.
 pub(super) fn note(layout: &Layout) -> Option<String> {
     let things = said(layout)?;
@@ -136,5 +147,33 @@ mod tests {
         assert_eq!(said(&list(2)).unwrap(), "/data, /data");
         let ten = said(&list(10)).unwrap();
         assert!(ten.ends_with("/data and 2 more") && ten.matches("/data").count() == 8);
+    }
+
+    /// A target that is asked about, or accepted, as a whole isn't asked
+    /// about again; another target is, and so is everything without a list.
+    #[test]
+    fn one_question_for_a_disk() {
+        let layout = |list: &str| {
+            let text = format!(
+                r#"{{"format": "bko-holt", "schema": 1, "os": {{"id": "debian", "version_id": "13"}}, "storage": {{"disks": [], "left_out": [{list}]}}}}"#
+            );
+            Layout::from_json(crate::json::parse(&text).unwrap()).unwrap()
+        };
+        let (with, without) = (layout(r#""/data""#), layout(""));
+        let on = |code: ProblemCode, t: &str| Problem::new(code, "x").with("dev", "sda5").with("target", t);
+        let whole = [on(ProblemCode::OnlyCopy, "vdb")];
+        let none = Options::new("");
+        let mut accepted = Options::new("");
+        accepted.accept_empty.push("/dev/vdb".into());
+        for code in [ProblemCode::OnlyCopy, ProblemCode::ZfsStalePool] {
+            let (b, c) = (on(code, "vdb"), on(code, "vdc"));
+            assert!(asks_for(&with, &none, &whole, &b));
+            assert!(asks_for(&with, &accepted, &[], &b));
+            assert!(!asks_for(&with, &none, &[], &b));
+            assert!(!asks_for(&with, &accepted, &whole, &c));
+            assert!(!asks_for(&without, &accepted, &[], &b));
+        }
+        let other = on(ProblemCode::BootAreaMissing, "vdb");
+        assert!(!asks_for(&with, &accepted, &whole, &other));
     }
 }

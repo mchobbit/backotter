@@ -526,7 +526,7 @@ fn an_open_bko_rescues_runs_followed_under_the_pipe() {
     let make = || {
         let t = restore_t("app-rec-goon", false);
         let d = follow::open(&t, 4, &["restore"], &follow::left(1));
-        follow::after(&t, 9, move |seen| follow::run_of(&d, 5, 6401, &["close"], &format!(r#","steps_left":0,"done":["restore"],"skipped":[]{}"#, follow::OWNER), seen));
+        follow::after(&t, 10, move |seen| follow::run_of(&d, 5, 6401, &["close"], &format!(r#","steps_left":0,"done":["restore"],"skipped":[]{}"#, follow::OWNER), seen));
         t
     };
     // The wait ends by itself, and so does the run.

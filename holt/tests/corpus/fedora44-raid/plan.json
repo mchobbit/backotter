@@ -1871,12 +1871,12 @@
       "argv": [
         "sh",
         "-c",
-        "[ -e /dev/md/label1 ] || { for m in /dev/sdq2 /dev/sdr2; do b=$(basename \"$(readlink -f \"$m\")\"); for h in /sys/class/block/\"$b\"/holders/md*; do [ -e \"$h\" ] || continue; mdadm --stop \"/dev/${h##*/}\" || exit; done; done; mdadm --assemble /dev/md/label1 --run --uuid=bc000000:00004000:80000000:00000006 /dev/sdq2 /dev/sdr2 || exit; }; n=$(basename \"$(readlink -f /dev/md/label1)\"); for m in /dev/sdq2 /dev/sdr2; do b=$(basename \"$(readlink -f \"$m\")\"); [ -e /sys/class/block/\"$b\"/holders/\"$n\" ] || { echo \"/dev/md/label1 is open, but not on $m (another disk's, or opened without it): left alone; close it, then run open again\" >&2; exit 1; }; done"
+        "held() { n=$(basename \"$(readlink -f /dev/md/label1)\"); k=0; out=; for m in /dev/sdq2 /dev/sdr2; do b=$(basename \"$(readlink -f \"$m\")\"); if [ -e /sys/class/block/\"$b\"/holders/\"${n:--}\" ]; then k=$((k + 1)); else out=\"$out $m\"; fi; done; }; set --; for m in /dev/sdq2 /dev/sdr2; do mdadm --examine --export \"$m\" 2>/dev/null | grep -qx MD_UUID=bc000000:00004000:80000000:00000006 && set -- \"$@\" \"$m\"; done; [ $# -gt 0 ] || { echo \"/dev/md/label1: none of its members is there: nothing opened\" >&2; exit 1; }; held; if [ ! -e /dev/md/label1 ] || { [ $k -gt 0 ] && [ $k -lt $# ]; }; then for m in \"$@\"; do b=$(basename \"$(readlink -f \"$m\")\"); for h in /sys/class/block/\"$b\"/holders/md*; do [ -e \"$h\" ] || continue; mdadm --stop \"/dev/${h##*/}\" || { echo \"close what is on /dev/${h##*/}, then run open again\" >&2; exit 1; }; done; done; mdadm --assemble /dev/md/label1 --run --uuid=bc000000:00004000:80000000:00000006 \"$@\" || exit; held; fi; [ $k -gt 0 ] && { [ -z \"$out\" ] || [ \"$(ls /sys/class/block/\"$n\"/slaves | wc -l)\" -eq $k ]; } || { echo \"/dev/md/label1 is open, but not on$out (another disk's): left alone; close it, then run open again\" >&2; exit 1; }; for m in $out; do echo \"warning: /dev/md/label1 runs without $m, which isn't one of its members any more, or missed what was written to the others: mdadm --zero-superblock $m, then mdadm /dev/md/label1 --add $m, copies it all there again\" >&2; done"
       ],
       "env": [
         ["LC_ALL", "C"]
       ],
-      "why": "md array md126: assembled from its members as they are, nothing made (unless /dev/md/label1 is there already); then each member must be in it",
+      "why": "md array md126: assembled from its members as they are, nothing made (unless /dev/md/label1 is there already, on all of them); one that is behind the others, or isn't its own any more, is left out and named",
       "path": null,
       "dev": null,
       "stdin": null,
@@ -1916,12 +1916,12 @@
       "argv": [
         "sh",
         "-c",
-        "[ -e /dev/md/boot ] || { for m in /dev/sdq1 /dev/sdr1; do b=$(basename \"$(readlink -f \"$m\")\"); for h in /sys/class/block/\"$b\"/holders/md*; do [ -e \"$h\" ] || continue; mdadm --stop \"/dev/${h##*/}\" || exit; done; done; mdadm --assemble /dev/md/boot --run --uuid=bc000000:00004000:80000000:00000003 /dev/sdq1 /dev/sdr1 || exit; }; n=$(basename \"$(readlink -f /dev/md/boot)\"); for m in /dev/sdq1 /dev/sdr1; do b=$(basename \"$(readlink -f \"$m\")\"); [ -e /sys/class/block/\"$b\"/holders/\"$n\" ] || { echo \"/dev/md/boot is open, but not on $m (another disk's, or opened without it): left alone; close it, then run open again\" >&2; exit 1; }; done"
+        "held() { n=$(basename \"$(readlink -f /dev/md/boot)\"); k=0; out=; for m in /dev/sdq1 /dev/sdr1; do b=$(basename \"$(readlink -f \"$m\")\"); if [ -e /sys/class/block/\"$b\"/holders/\"${n:--}\" ]; then k=$((k + 1)); else out=\"$out $m\"; fi; done; }; set --; for m in /dev/sdq1 /dev/sdr1; do mdadm --examine --export \"$m\" 2>/dev/null | grep -qx MD_UUID=bc000000:00004000:80000000:00000003 && set -- \"$@\" \"$m\"; done; [ $# -gt 0 ] || { echo \"/dev/md/boot: none of its members is there: nothing opened\" >&2; exit 1; }; held; if [ ! -e /dev/md/boot ] || { [ $k -gt 0 ] && [ $k -lt $# ]; }; then for m in \"$@\"; do b=$(basename \"$(readlink -f \"$m\")\"); for h in /sys/class/block/\"$b\"/holders/md*; do [ -e \"$h\" ] || continue; mdadm --stop \"/dev/${h##*/}\" || { echo \"close what is on /dev/${h##*/}, then run open again\" >&2; exit 1; }; done; done; mdadm --assemble /dev/md/boot --run --uuid=bc000000:00004000:80000000:00000003 \"$@\" || exit; held; fi; [ $k -gt 0 ] && { [ -z \"$out\" ] || [ \"$(ls /sys/class/block/\"$n\"/slaves | wc -l)\" -eq $k ]; } || { echo \"/dev/md/boot is open, but not on$out (another disk's): left alone; close it, then run open again\" >&2; exit 1; }; for m in $out; do echo \"warning: /dev/md/boot runs without $m, which isn't one of its members any more, or missed what was written to the others: mdadm --zero-superblock $m, then mdadm /dev/md/boot --add $m, copies it all there again\" >&2; done"
       ],
       "env": [
         ["LC_ALL", "C"]
       ],
-      "why": "md array md127: assembled from its members as they are, nothing made (unless /dev/md/boot is there already); then each member must be in it",
+      "why": "md array md127: assembled from its members as they are, nothing made (unless /dev/md/boot is there already, on all of them); one that is behind the others, or isn't its own any more, is left out and named",
       "path": null,
       "dev": null,
       "stdin": null,

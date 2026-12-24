@@ -2924,9 +2924,10 @@ tests/tree_root.rs).*  Where this spec left it open:
   ESP or a cloned ext4, isn't); a btrfs's seed device, which has a UUID of
   its own, is one of the btrfs built on it (`storage.btrfs`'s `seeds`), so
   it is covered with that one, and what a setup from before said of it
-  takes nothing out; but a seed that load makes by itself (fstab or the
-  boot configuration names it; bko-holt's `load::seed_devices`), or with
-  nothing covered built on it, is asked about like any other (QA 66); a
+  takes nothing out; one with nothing covered built on it is asked about
+  like any other (QA 66).  Load asks before it leaves such a seed empty,
+  which setup and each run say, and refuses one that fstab or the boot
+  configuration names, at which setup stops; a
   mounted file system every mount of which
   is under another file system's at the same path is refused; a LUKS
   container, md member or LVM physical volume nothing is open on is

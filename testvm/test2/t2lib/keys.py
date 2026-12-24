@@ -635,9 +635,11 @@ RESCUE_SCOPE = ("rescue", "holt/src/json.rs")       # what build-holt.sh's HOLT_
 
 def rescue_code_paths(paths):
     """The paths bko-rescue is built from: rescue/** less its target directories, tests/, abi/ (the header
-    test), *.md and .gitignore, and the file of holt/ it compiles in."""
+    test), *.md, .gitignore and COMMIT (which git archive fills in, so a build's tree never has git's own),
+    and the file of holt/ it compiles in."""
     return sorted(p for p in paths if p == RESCUE_SCOPE[1] or p.startswith("rescue/") and not p.startswith(
-        ("rescue/target/", "rescue/target-", "rescue/tests/", "rescue/abi/")) and not p.endswith((".md", "/.gitignore")))
+        ("rescue/target/", "rescue/target-", "rescue/tests/", "rescue/abi/")) and not p.endswith((".md", "/.gitignore"))
+                  and p != "rescue/COMMIT")
 
 
 def rescue_code(src):

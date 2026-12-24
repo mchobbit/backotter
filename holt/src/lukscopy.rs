@@ -668,8 +668,8 @@ pub(crate) fn opens_otherwise(e: &Value) -> bool {
 /// an open LUKS2 mapping on it with that copy's UUID proves the container,
 /// whatever its start is taken for now.  Any other open LUKS mapping on a
 /// device not known for a container is said too: load can't make what it
-/// sits on.  ELSEWHERE: the mappings whose header is kept elsewhere, with it
-/// (`header_elsewhere`).
+/// sits on, and refuses the dump (`Sys::warn_refused`).  ELSEWHERE: the
+/// mappings whose header is kept elsewhere, with it (`header_elsewhere`).
 pub(crate) fn warn_bad_copies(sys: &Sys, sections: &[&[Value]], in_use: &[&str], elsewhere: &[(String, String)]) {
     if !sys.privileged {
         return;
@@ -729,9 +729,9 @@ pub(crate) fn warn_bad_copies(sys: &Sys, sections: &[&[Value]], in_use: &[&str],
                 |o| format!("takes {n} for something else ({o}, by what is at its start now)"),
             );
             if let Some((mapping, header)) = kept {
-                sys.warn(format!(
+                sys.warn_refused(format!(
                     "{n}: the container on it ({mapping}, open) has its LUKS header elsewhere (header={header}), and this dump {taken}: bko-holt load doesn't make such a container, so it can't restore this dump. The files mounted from it are backed up as usual"
-                ));
+                ), None);
             } else if let (true, Some(("first", what))) = (proven, copy) {
                 // (luksDump refuses a start with another signature, repair
                 // doesn't.)
@@ -739,7 +739,7 @@ pub(crate) fn warn_bad_copies(sys: &Sys, sections: &[&[Value]], in_use: &[&str],
                 let lost = format!("This dump {taken}, so bko-holt load can't restore it");
                 if let (Some(&at), "unreadable") = (bad, what) {
                     let error = read_error(&node, at, true);
-                    sys.warn(format!("{n}: the first copy of its LUKS2 header can't be read ({is}): {error}. {lost}"));
+                    sys.warn_refused(format!("{n}: the first copy of its LUKS2 header can't be read ({is}): {error}. {lost}"), None);
                     return;
                 }
                 let how = if other.is_some() { "repair" } else { "luksDump" };
@@ -748,9 +748,9 @@ pub(crate) fn warn_bad_copies(sys: &Sys, sections: &[&[Value]], in_use: &[&str],
                 } else {
                     ""
                 };
-                sys.warn(format!(
+                sys.warn_refused(format!(
                     "{n}: the first copy of its LUKS2 header is gone (cryptsetup uses the second one; {is}): the disk may be failing, or something wrote there. {lost}: repair the header (`cryptsetup {how} {node}` as root writes the first copy anew from the second), then dump and back up again.{never} But don't repair it if you open it with a header kept elsewhere (cryptsetup's --header): the copy on {node} is then an old one, and a repair would write over the start of the device"
-                ));
+                ), None);
             } else if let Some(m) = mapped.first() {
                 let by = m.get_str("name").unwrap_or_default();
                 let kind = m.str_at(&["dm", "crypt_type"]).unwrap_or("LUKS");
@@ -759,9 +759,9 @@ pub(crate) fn warn_bad_copies(sys: &Sys, sections: &[&[Value]], in_use: &[&str],
                     (_, Some(at)) => format!("the disk has a read error at its start, at byte {at}, and no whole header of that mapping's could be read"),
                     _ => "no whole header of that mapping's is at its start: it is damaged or written over, both copies of a LUKS2 one, or it is kept elsewhere (cryptsetup's --header)".to_string(),
                 };
-                sys.warn(format!(
+                sys.warn_refused(format!(
                     "{n}: a {kind} mapping ({by}) is open on it, but this dump {taken}, so bko-holt load can't restore this dump: {why}. Keep the mapping open, as it may not open again: copy its data elsewhere first, then what can still be read of the header (the start of {node}), before anything is tried on it"
-                ));
+                ), None);
             } else if let (Some(&at), Some((_, "unreadable")), true) = (bad, copy, on.is_empty() && other.is_none()) {
                 sys.warn(format!(
                     "{n}: the disk has a read error at its start, at byte {at}: it is failing, replace it. Nothing is recognised on {n}, but the second copy of a LUKS2 header is there: it may be a container whose first copy can't be read, or that copy a leftover of one the device held before. As a container: {}. Don't run cryptsetup commands on {node} without that --header: they can overwrite its start",
@@ -1200,6 +1200,18 @@ mod tests {
         assert_eq!(look(&sys, "/dev/vda6").unwrap().copies, Copies::Bad("first", "damaged"));
     }
 
+    /// SYS's warnings; those that say load can't restore the dump are the
+    /// layout's `restore_refused` too, with no option that answers them, so
+    /// that a stick backup doesn't end as good (stick-backup.md).
+    fn said(sys: &Sys) -> Vec<String> {
+        let w = sys.warnings();
+        let lost: Vec<&str> = w.iter().map(String::as_str).filter(|x| x.contains("can't restore")).collect();
+        let r = sys.restore_refused().unwrap_or_default();
+        assert_eq!(r.iter().filter_map(|x| x.get_str("text")).collect::<Vec<_>>(), lost);
+        assert!(r.iter().all(|x| x.get("accept").is_some_and(Value::is_null)), "{r:?}");
+        w
+    }
+
     /// An open LUKS2 mapping with the second copy's UUID proves the
     /// container whose first copy is gone; no other holder does.
     #[test]
@@ -1214,7 +1226,7 @@ mod tests {
             .unwrap();
             let sys = Sys::new(t.root(), Box::new(FakeRunner::default()), true);
             warn_bad_copies(&sys, &[v.as_array().unwrap()], &[], &[]);
-            sys.warnings()
+            said(&sys)
         };
         let warned = |kind: &str, uuid: &str| warned_as(r#""content":null"#, kind, uuid);
         let w = warned("LUKS2", U);
@@ -1313,7 +1325,7 @@ mod tests {
                 sys.luks_looks.borrow_mut().insert("/dev/vda3".into(), l);
             }
             warn_bad_copies(&sys, &[v.as_array().unwrap()], &[], &[]);
-            sys.warnings()
+            said(&sys)
         };
         let look = |s| Looked { shown: s, copies: Copies::Unknown, no_copy: None, cached_only: false };
         for kind in ["LUKS1", "LUKS2"] {

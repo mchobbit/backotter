@@ -88,6 +88,7 @@
     "holt/src/bip39-english.txt",
     "holt/src/stick.rs",
     "holt/tests/rest-addresses.txt",
+    "holt/src/report/zfs.rs",
     "tree:holt/tests/corpus/**/plan.json",
     "tree:holt/tests/fixtures/**/*-json/*.json",
     "tree:testvm/rescue/**"
@@ -106,7 +107,7 @@
      "need": true
     }
    ],
-   "notes": "rescue/README.md, abi/ and .gitignore are read by no step (tests/test_gate_rescue.py checks that every other file of rescue/ is an input). holt/src/json.rs is compiled in (#[path]); bip39-english.txt and stick.rs are compared with bko-rescue's own; rest-addresses.txt holds the rest-server addresses that it and bko-backup's setup take; the corpus' plans and the fixtures' *-json documents are what demo-test.py's holt_schema.py reads under holt/tests. Measured on clementi, idle, 2026-12-23: 329 s, its RAM directory 0.23 GiB at its peak; the timeout leaves every terminal test its own 600 s"
+   "notes": "rescue/README.md, COMMIT (git archive writes the commit into it for build-holt.sh), abi/ and .gitignore are read by no step (tests/test_gate_rescue.py checks that every other file of rescue/ is an input). holt/src/json.rs is compiled in (#[path]); bip39-english.txt and stick.rs are compared with bko-rescue's own; report/zfs.rs's limit on a zfs walk with report-bug's; rest-addresses.txt holds the rest-server addresses that it and bko-backup's setup take; the corpus' plans and the fixtures' *-json documents are what demo-test.py's holt_schema.py reads under holt/tests. Measured on clementi, idle, 2026-12-23: 329 s, its RAM directory 0.23 GiB at its peak; the timeout leaves every terminal test its own 600 s"
   },
   "holt-root": {
    "part": "fast",
@@ -681,7 +682,7 @@
     "t2-self-test",
     "drive-self-test"
    ],
-   "notes": "Its key is every file that git has in testvm/, stick/ and holt/ (test_gate_selftest_key.py fails for one it lacks): the self-tests' code, the specs they read, the unit tests and their fixtures (which leakscan scans), and what those tests open or run, whose words and functions they hold to each other (script audit issue 17). They name most scripts by a bare name or by parts, and test_secureboot_reads reads each file of testvm/ and stick/, so no list of what they name was whole. A directory is one tree: input (keys.py): a file added there grows no row (a row holds at most 64 KiB), and a new directory in testvm/ needs its line here. The layer runs on the controller alone, so one run too many costs no host anything, though the controller 14 to 18 minutes when it is busy (the Mac, December 2026; past 90, gate.SELFTEST_S, it is ended). No pattern takes og2's build output, which git ignores (targets/Cargo.lock, targets/target, fuzz/target): a build is no edit. holt/** is gate:holt's too, by file. Not keyed: the files of docs/, rescue/ and rescue-gui/ that a few of the tests read, which are outside what a cell's key takes from a checkout (t2lib SCOPE)",
+   "notes": "Its key is every file that git has in testvm/, stick/ and holt/ (test_gate_selftest_key.py fails for one it lacks): the self-tests' code, the specs they read, the unit tests and their fixtures (which leakscan scans), and what those tests open or run, whose words and functions they hold to each other (script audit issue 17). They name most scripts by a bare name or by parts, and test_secureboot_reads reads each file of testvm/ and stick/, so no list of what they name was whole. A directory is one tree: input (keys.py): a file added there grows no row (a row holds at most 64 KiB), and a new directory in testvm/ needs its line here. The layer runs on the controller alone, so one run too many costs no host anything, though the controller 14 to 18 minutes when it is busy (the Mac, December 2026; past 90, gate.SELFTEST_S, it is ended). The self-test runs the unit tests of testvm/backshot2, og2, realworld, store, rescuegrind and ottergrind too (t2 UNIT_DIRS), and judge.py's (UNIT_FILES). No pattern takes og2's build output, which git ignores (targets/Cargo.lock, targets/target, fuzz/target): a build is no edit. holt/** is gate:holt's too, by file. Not keyed: the files of docs/, rescue/ and rescue-gui/ that a few of the tests read, which are outside what a cell's key takes from a checkout (t2lib SCOPE)",
    "harness": [
     "testvm/test2/t2",
     "testvm/test2/t2-host",

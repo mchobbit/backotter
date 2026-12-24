@@ -445,6 +445,12 @@ fn stopped(h: &dyn Host) -> Result<(), Stop> {
     }
 }
 
+/// Why the dump gave no layout, E: a signal, or what it says.
+fn dump_failed(h: &dyn Host, e: &bko_holt::DumpError) -> Stop {
+    let stop = |()| decide::dump_stop(e.code, &e.message);
+    stopped(h).map_or_else(|s| s, stop)
+}
+
 fn failed(code: &'static str, e: impl std::fmt::Display) -> Stop {
     Stop::new(Exit::Failed, code, e.to_string())
 }
@@ -1011,9 +1017,7 @@ fn steps(h: &mut dyn Host, o: Options, rep: &mut Report, ctx: &mut Ctx) -> Resul
         ..Default::default()
     };
     rep.say("reading the layout (bko-holt dump)");
-    let text = h
-        .dump(&req)
-        .map_err(|e| decide::dump_stop(e.code, &e.message))?;
+    let text = h.dump(&req).map_err(|e| dump_failed(h, &e))?;
     let layout = bko_holt::json::parse(&text)
         .map_err(|e| failed("dump_failed", format!("the dump: {e:?}")))?;
     let snapshot_root = h
@@ -1372,9 +1376,7 @@ fn busy_again(h: &mut dyn Host, when: &str) -> Result<(), Stop> {
 
 /// A dump's layout, for a comparison.
 fn dump_shape(h: &mut dyn Host, req: &bko_holt::DumpRequest) -> Result<snap::shape::Shape, Stop> {
-    let text = h
-        .dump(req)
-        .map_err(|e| decide::dump_stop(e.code, &e.message))?;
+    let text = h.dump(req).map_err(|e| dump_failed(h, &e))?;
     let v = bko_holt::json::parse(&text)
         .map_err(|e| failed("dump_failed", format!("the dump: {e:?}")))?;
     Ok(snap::shape::shape(&v))

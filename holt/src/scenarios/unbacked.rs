@@ -16,6 +16,7 @@ use crate::load::codes::{NoteCode, Problem, ProblemCode};
 use crate::load::commands::{self, Built};
 use crate::load::layout::Layout;
 use crate::load::target::{self, Mapping};
+use crate::load::unbacked::dump_warning;
 use crate::load::{Options, Parsed, parse_args};
 use crate::sys::{FakeRunner, Sys};
 use crate::testutil::Tree;
@@ -165,6 +166,61 @@ fn an_unmounted_esp_is_said_where_fstab_has_it_at_boot() {
     }
 }
 
+/// The same with something else mounted at /boot, so that this dump may have
+/// another ESP: said as any other filesystem.
+#[test]
+fn an_unmounted_esp_is_said_where_another_is_mounted_at_boot() {
+    let t = limine_fallback(true);
+    let fstab = "UUID=10111213-1415-1617-1819-1a1b1c1d1e1f / ext4 defaults 0 1\nPARTUUID=1b5f04ed-e731-4ac6-933e-83ff25657722 /boot vfat umask=0077 0 2\n";
+    t.file("/etc/fstab", fstab);
+    let mounts =
+        "26 1 254:2 / / rw shared:1 - ext4 /dev/vda2 rw\n27 26 0:50 / /boot rw - tmpfs tmpfs rw\n";
+    t.file("/proc/self/mountinfo", mounts);
+    let v = run(&t, true, FakeRunner::default());
+    let w = warned(&v, "vda1");
+    let what = "vda1 holds vfat";
+    let how =
+        " that nothing had mounted (fstab's line for /boot): no backup of files has what is on it";
+    assert!(
+        w.len() == 1 && w[0].starts_with(what) && w[0].contains(how),
+        "{w:?}"
+    );
+}
+
+/// Another system's ESP, on a disk of its own, that fstab has at /boot and
+/// nothing had mounted, beside a system whose backup is its own tree: said
+/// once, as any other filesystem there, and not that the dump has no ESP or
+/// that mounting this one helps.
+#[test]
+fn another_systems_esp_at_boot_is_said_once_beside_an_own_tree() {
+    let mut img = mbr_disk(&crate::probe::fat::sample::fat16(20_000, 7, "OLD"));
+    img[446 + 4] = 0xef;
+    for line in ["/boot vfat", "/boot/ auto"] {
+        for kde in [true, false] {
+            let t = if kde {
+                kdelinux_tree(true)
+            } else {
+                ubuntu_core::snapcore_tree(false)
+            };
+            t.disk("sdk", "8:160", &img, 512)
+                .partition("sdk", "sdk1", "8:161", 1, START, SECTORS, &img);
+            let fstab = std::fs::read_to_string(t.p("/etc/fstab")).unwrap_or_default();
+            t.file(
+                "/etc/fstab",
+                format!("{fstab}/dev/sdk1 {line} noauto 0 2\n"),
+            );
+            let v = if kde {
+                run(&t, true, kdelinux_runner())
+            } else {
+                ubuntu_core::snapcore_run(&ubuntu_core::snapcore_sys(&t, ""))
+            };
+            let w = warned(&v, "sdk1");
+            let what = "sdk1 holds vfat \"OLD\" that nothing had mounted (fstab's line for /boot, noauto): no backup of files has what is on it";
+            assert!(w.len() == 1 && w[0].starts_with(what), "{line}: {w:#?}");
+        }
+    }
+}
+
 /// An ext4 /boot in a partition of the ESP's type (parted's `boot` flag on
 /// a GPT gives it that), unmounted when the dump was made: said as any
 /// other filesystem, by the dump and by load.
@@ -276,6 +332,17 @@ fn leave_out_disk_on_kde_linux() {
     let t = kdelinux_tree(true);
     add_data_disk(&t, "/var/mnt/data");
     let v = run(&t, true, kdelinux_runner());
+    // The dump says it too, with the flag, and marks it as refused.
+    let refused = arr(&v, &["restore_refused"]);
+    assert_eq!(refused.len(), 1, "{refused:?}");
+    assert_eq!(refused[0].get_str("accept"), Some("--leave-out-disk"));
+    assert!(
+        refused[0].get_str("text").is_some_and(|x| x
+            .starts_with("KDE Linux: nothing of the backup's tree is on sdk (")
+            && x.contains("refuses this layout unless given --leave-out-disk sdk;")
+            && x.ends_with("--only-disk nvme0n1")),
+        "{refused:?}"
+    );
     let all = planned_on(&v, "nvme0n1");
     assert!(
         all.problems
@@ -301,6 +368,26 @@ fn leave_out_disk_on_kde_linux() {
     assert!(left.problems.is_empty(), "{:?}", left.problems);
     assert_eq!(left.disks.len(), 1);
     assert!(left.layout.disk("sdk").is_none());
+    assert_eq!(dump_warning(&left.layout.v), None);
+    // A ZFS pool's vdev can't be left out, so no option answers it.
+    let mut zfs = v.clone();
+    let Some(Value::Arr(disks)) = zfs.at_mut(&["storage", "disks"]) else {
+        unreachable!()
+    };
+    let sdk = disks
+        .iter_mut()
+        .find(|d| d.get_str("name") == Some("sdk"))
+        .unwrap();
+    let Some(Value::Arr(parts)) = sdk.get_mut("partitions") else {
+        unreachable!()
+    };
+    parts[0].put(
+        "content",
+        crate::json::parse(r#"{"type":"zfs_member"}"#).unwrap(),
+    );
+    let (text, accept) = dump_warning(&zfs).unwrap();
+    assert_eq!(accept, None);
+    assert!(text.contains("refuses this layout; dump again"), "{text}");
     let b = plan_system_only(&left.layout);
     assert!(
         !b.problems.iter().any(|p| p.contains("sdk")),
@@ -491,7 +578,9 @@ fn r2stacks_3_the_only_copy_of_an_unmounted_filesystem_is_not_erased() {
     let v0 = run(&src0, true, FakeRunner::default());
     let t = rescue_of(&src0, "rescue-only-copy-used", &img0);
     assert_eq!(only_copy(&v0, &t, &[]).len(), 1);
-    let t = rescue_of(&src0, "rescue-only-copy-emptier", &mbr_disk(&data_ext4(0, 16000)));
+    let mut fresh = data_ext4(MKFS, 16000);
+    fresh[1024 + 16..1024 + 20].copy_from_slice(&(8192u32 - 12).to_le_bytes());
+    let t = rescue_of(&src0, "rescue-only-copy-emptier", &mbr_disk(&fresh));
     assert!(only_copy(&v0, &t, &[]).is_empty());
 
     // This session's partition stage wrote vdc: load's own.
@@ -600,4 +689,1267 @@ fn a_target_that_isnt_blank_is_asked_about_where_something_was_left_out() {
         t.file(&target::table_record(tgt), &target::table_record_text(&l, d, on, &sys));
     }
     assert_eq!(on(&v, &t, &[]), [""; 0]);
+}
+
+// ---- rank 6: only_copy for closed containers and for filesystems on md
+// or LUKS (audit crypto-1; list A item 8, A27's md and LUKS exclusions) --
+
+/// What a probe of IMG finds first, as the dump writes a device's content.
+fn probed(img: &[u8]) -> Value {
+    crate::probe::probe_all(&crate::bytes::MemSource(img.to_vec()))
+        .first()
+        .unwrap_or_else(|| panic!("nothing probed"))
+        .to_json()
+}
+
+/// The `only_copy` problems of a plan of V on T (`only_copy`'s targets and
+/// --erase, with EXTRA), and whether --accept-empty DEV (when EXTRA gives
+/// it) named something the plan knows.
+fn only_copy_of(v: &Value, t: &Tree, extra: &[&str], dev: &str) -> Vec<Problem> {
+    let l = Layout::from_json(v.clone()).unwrap();
+    let mut a: Vec<String> = [
+        "/run/x/l.json",
+        "--map",
+        "sda=vdb",
+        "--map",
+        "sdk=vdc",
+        "--erase",
+        "/dev/vdb",
+        "--erase",
+        "/dev/vdc",
+    ]
+    .iter()
+    .map(ToString::to_string)
+    .collect();
+    a.extend(extra.iter().map(ToString::to_string));
+    let Ok(Parsed::Run(o)) = parse_args(&a) else {
+        unreachable!()
+    };
+    let sys = Sys::new(t.root(), Box::new(FakeRunner::default()), true);
+    let p = crate::load::plan::check(&l, &o, &sys);
+    let bad = format!("--accept-empty {dev}: not");
+    assert!(
+        !p.problems.iter().any(|x| x.text.starts_with(&bad)),
+        "{:?}",
+        p.problems
+    );
+    p.problems
+        .0
+        .into_iter()
+        .filter(|x| x.code == ProblemCode::OnlyCopy)
+        .collect()
+}
+
+/// A source whose sdk1 holds IMG (a container's first bytes), dumped.
+fn container_source(name: &str, img: &[u8], crypttab: &str) -> (Tree, Value) {
+    let src = machine(name, "", "");
+    let disk = mbr_disk(img);
+    src.disk("sdk", "8:160", &disk, 512)
+        .partition("sdk", "sdk1", "8:161", 1, START, SECTORS, &disk);
+    if !crypttab.is_empty() {
+        src.file("/etc/crypttab", crypttab);
+    }
+    let v = run(&src, true, FakeRunner::default());
+    (src, v)
+}
+
+/// A LUKS2 header of UUID, its binary header's salt all SALT (0: none, a
+/// header from before `format_id`'s probe can't be told from one).
+fn luks_salted(uuid: &str, salt: u8) -> Vec<u8> {
+    let mut img = crate::probe::luks::sample::luks2(uuid, "");
+    img[104..168].fill(salt);
+    img
+}
+
+/// An md 1.2 member's superblock (8 MiB, its data 1 MiB in), made at
+/// CREATED (a creation time).
+fn md_member(created: u64) -> Vec<u8> {
+    let mut img = crate::probe::md::sample::v1(8 * MIB, 4096, "old:9", 1, 0, 0);
+    img[4096 + 64..4096 + 72].copy_from_slice(&created.to_le_bytes());
+    img
+}
+
+const LUKS_U: &str = "5ca1ab1e-0000-4000-8000-0000000000c1";
+
+/// crypto-1: a LUKS container on sdk1 that crypttab opens `noauto` and was
+/// closed when the dump was made.  Load makes sdk1 anew with nothing on it,
+/// not even the header, so in place (its target holds the container as the
+/// dump found it) the plan refuses, `only_copy`, naming it, the container
+/// and the way on (`--accept-empty sdk1`, which the frontends' buttons
+/// pass); the note stays.  Not refused: a blank target, another
+/// container there (another UUID, or the same UUID made by another
+/// luksFormat), this session's own table there, a run whose partition stage
+/// doesn't run (`--only format` makes nothing on it either).
+#[test]
+fn crypto_1_a_closed_luks_containers_only_copy_is_not_erased() {
+    let img = luks_salted(LUKS_U, 0x5a);
+    let tab = format!("cold UUID={LUKS_U} none luks,noauto\n");
+    let (src, v) = container_source("only-copy-closed-luks", &img, &tab);
+    let c = arr(&v, &["storage", "disks"])
+        .iter()
+        .find(|d| d.get_str("name") == Some("sdk"))
+        .and_then(|d| d.at(&["partitions"]))
+        .and_then(Value::as_array)
+        .and_then(|p| p.first())
+        .and_then(|p| p.get("content"))
+        .cloned()
+        .unwrap();
+    assert_eq!(c.get_str("type"), Some("crypto_LUKS"));
+    assert!(c.get_str("format_id").is_some(), "{c:?}");
+
+    let t = rescue_of(&src, "rescue-closed-luks", &mbr_disk(&img));
+    let p = only_copy_of(&v, &t, &[], "sdk1");
+    assert_eq!(p.len(), 1, "{p:?}");
+    let f = |k: &str| p[0].str_field(k).map(str::to_string);
+    assert_eq!(
+        (f("dev"), f("target"), f("type"), f("mount")),
+        (
+            Some("sdk1".into()),
+            Some("vdc".into()),
+            Some("crypto_LUKS".into()),
+            Some(String::new())
+        )
+    );
+    assert_eq!(
+        (f("container"), f("container_at")),
+        (Some("crypto_LUKS".into()), Some("vdc1".into()))
+    );
+    for w in [
+        &format!("sdk1: it holds a LUKS container (crypttab's cold) (UUID {LUKS_U}) that was closed when the dump was made, and it is on /dev/vdc1 right now, as the dump found it"),
+        "this is its only copy",
+        "not even the LUKS header",
+        "cryptsetup open",
+        "before restoring onto /dev/vdc",
+        "--accept-empty sdk1",
+    ] {
+        assert!(p[0].text.contains(w), "{w:?}: {}", p[0].text);
+    }
+    // The way through (a plan as before); runs that don't wipe.
+    assert!(only_copy_of(&v, &t, &["--accept-empty", "sdk1"], "sdk1").is_empty());
+    assert!(only_copy_of(&v, &t, &["--only", "mount"], "sdk1").is_empty());
+    assert!(only_copy_of(&v, &t, &["--only", "format"], "sdk1").is_empty());
+    // Blank; another container; the same UUID by another luksFormat.
+    for (name, img) in [
+        ("rescue-closed-luks-blank", vec![0u8; 72 * MIB]),
+        (
+            "rescue-closed-luks-other",
+            mbr_disk(&luks_salted("5ca1ab1e-0000-4000-8000-0000000000c2", 0x5a)),
+        ),
+        ("rescue-closed-luks-again", mbr_disk(&luks_salted(LUKS_U, 0x5b))),
+    ] {
+        let t = rescue_of(&src, name, &img);
+        assert!(only_copy_of(&v, &t, &[], "sdk1").is_empty(), "{name}");
+    }
+    // This session's partition stage wrote vdc.
+    let t = rescue_of(&src, "rescue-closed-luks-recorded", &mbr_disk(&img));
+    record_tables(&v, &t);
+    assert!(only_copy_of(&v, &t, &[], "sdk1").is_empty());
+    // The note is still there, and the plan without --erase's in-place
+    // target is the blank one's.
+    let b = planned(&v);
+    assert!(
+        b.notes.iter().any(|n| n.starts_with("sdk1: it holds a LUKS container (crypttab's cold) that was closed")),
+        "{:?}",
+        b.notes
+    );
+}
+
+/// The partition records this session's partition stage would leave on T
+/// for V's disks (`only_copy`'s mapping): load's own tables there.
+fn record_tables(v: &Value, t: &Tree) {
+    let l = Layout::from_json(v.clone()).unwrap();
+    let Ok(Parsed::Run(o)) = parse_args(&[
+        "/run/x/l.json".to_string(),
+        "--map".into(),
+        "sda=vdb".into(),
+        "--map".into(),
+        "sdk=vdc".into(),
+    ]) else {
+        unreachable!()
+    };
+    let sys = Sys::new(t.root(), Box::new(FakeRunner::default()), true);
+    for (path, text) in crate::load::target::prepare(&l, &o, &sys).mapping.records {
+        if path.ends_with("/vdc") {
+            t.file(&path, text);
+        }
+    }
+}
+
+/// List A item 8: sdk1 is a member of an md array that wasn't running when
+/// the dump was made (none of the dump's arrays has it).  Load makes sdk1
+/// anew with nothing on it, which the plan now says (a note), and in place
+/// (its target holds that member, made at the same time) refuses,
+/// `only_copy`.  Not refused: a member made at another time there (an
+/// earlier restore's `mdadm --create`), a blank target.
+#[test]
+fn an_unassembled_md_members_only_copy_is_not_erased() {
+    const MADE: u64 = 1_765_000_000;
+    let img = md_member(MADE);
+    let (src, v) = container_source("only-copy-closed-md", &img, "");
+    let b = planned(&v);
+    let said: Vec<&String> = b.notes.iter().filter(|n| n.starts_with("sdk1: it is a member of an md array \"old:9\"")).collect();
+    assert_eq!(said.len(), 1, "{:?}", b.notes);
+    assert!(said[0].contains("wasn't running when the dump was made") && said[0].contains("mdadm --assemble"), "{}", said[0]);
+
+    let t = rescue_of(&src, "rescue-closed-md", &mbr_disk(&img));
+    let p = only_copy_of(&v, &t, &[], "sdk1");
+    assert_eq!(p.len(), 1, "{p:?}");
+    assert_eq!(
+        (p[0].str_field("dev"), p[0].str_field("type"), p[0].str_field("container_at")),
+        (Some("sdk1"), Some("linux_raid_member"), Some("vdc1"))
+    );
+    for w in [
+        "sdk1: it is a member of an md array \"old:9\"",
+        "that wasn't running when the dump was made, and it is on /dev/vdc1 right now, as the dump found it",
+        "not even the md superblock",
+        "mdadm --assemble",
+        "--accept-empty sdk1",
+    ] {
+        assert!(p[0].text.contains(w), "{w:?}: {}", p[0].text);
+    }
+    assert!(only_copy_of(&v, &t, &["--accept-empty", "sdk1"], "sdk1").is_empty());
+    for (name, img) in [
+        ("rescue-closed-md-blank", vec![0u8; 72 * MIB]),
+        ("rescue-closed-md-again", mbr_disk(&md_member(MADE + 86_400))),
+    ] {
+        let t = rescue_of(&src, name, &img);
+        assert!(only_copy_of(&v, &t, &[], "sdk1").is_empty(), "{name}");
+    }
+}
+
+/// Review of rank 6: sdk1 is a member of an md array that was running when
+/// the dump was made, degraded, without it (removed, or kicked out at
+/// assembly): no array lists it as a slave, but one has its array UUID.  It
+/// holds a stale copy of what that array has, which the backup has, so it
+/// isn't the only copy: no `only_copy` in place, and no note that the array
+/// wasn't running (as before rank 6).
+#[test]
+fn a_member_kicked_out_of_a_running_md_array_is_not_an_only_copy() {
+    const MADE: u64 = 1_765_000_000;
+    let img = md_member(MADE);
+    let (src, v0) = container_source("only-copy-kicked-md", &img, "");
+    let member_uuid = arr(&v0, &["storage", "disks"])
+        .iter()
+        .find(|d| d.get_str("name") == Some("sdk"))
+        .and_then(|d| d.at(&["partitions"]))
+        .and_then(Value::as_array)
+        .and_then(|p| p.first())
+        .and_then(|p| p.at(&["content", "uuid"]))
+        .and_then(Value::as_str)
+        .unwrap()
+        .replace('-', "");
+    // mdadm's form of the array's UUID, as the dump's md_arrays has it.
+    let mdadm_uuid = (0..4)
+        .map(|i| &member_uuid[i * 8..i * 8 + 8])
+        .collect::<Vec<_>>()
+        .join(":");
+    let fs = probed(&data_ext4(1_765_000_100, 100));
+    let mut v = over_sdk1(&v0, "md9", true, "", &fs);
+    for a in v
+        .at_mut(&["storage", "md_arrays"])
+        .and_then(Value::as_array_mut)
+        .unwrap()
+        .iter_mut()
+    {
+        a.put("slaves", vec![Value::from("sdz1")]);
+        a.at_mut(&["md"]).unwrap().put("uuid", mdadm_uuid.as_str());
+        a.at_mut(&["md"]).unwrap().put(
+            "members",
+            crate::json::parse(r#"[{"device": "sdz1", "slot": "0", "state": "in_sync"}]"#).unwrap(),
+        );
+        a.put("content", Value::Null);
+    }
+    let b = planned(&v);
+    assert!(
+        !b.notes.iter().any(|n| n.starts_with("sdk1: it is a member of an md array")),
+        "{:?}",
+        b.notes
+    );
+    let t = rescue_of(&src, "rescue-kicked-md", &mbr_disk(&img));
+    assert!(only_copy_of(&v, &t, &[], "sdk1").is_empty());
+    // The same member with no array of its UUID running: refused, as
+    // `an_unassembled_md_members_only_copy_is_not_erased` has it.
+    assert_eq!(only_copy_of(&v0, &t, &[], "sdk1").len(), 1);
+}
+
+/// V with a device NAME put over sdk1 (an md array, or a dm device of
+/// TARGET), holding CONTENT and mounted nowhere, sdk1 its slave.
+fn over_sdk1(v: &Value, name: &str, md: bool, target: &str, content: &Value) -> Value {
+    let mut v = v.clone();
+    let mut e = crate::json::parse(&format!(
+        r#"{{"name": "{name}", "path": "/dev/{name}", "kind": "{}", "size_bytes": 7340032, "holders": [], "slaves": ["sdk1"], "partition_table": null, "partitions": [], "mounted_at": []}}"#,
+        if md { "md" } else { "dm" }
+    ))
+    .unwrap();
+    if md {
+        e.put(
+            "md",
+            crate::json::parse(
+                r#"{"level": "raid1", "raid_disks": 1, "metadata_version": "1.2", "members": [{"device": "sdk1", "slot": "0", "state": "in_sync"}]}"#,
+            )
+            .unwrap(),
+        );
+    } else {
+        e.put(
+            "dm",
+            crate::json::parse(&format!(r#"{{"dm_name": "old", "target": "{target}"}}"#)).unwrap(),
+        );
+    }
+    e.put("content", content.clone());
+    let sect = if md { "md_arrays" } else { "dm_devices" };
+    if v.at(&["storage", sect]).and_then(Value::as_array).is_none() {
+        v.get_mut("storage").unwrap().put(sect, Vec::<Value>::new());
+    }
+    v.at_mut(&["storage", sect])
+        .and_then(Value::as_array_mut)
+        .unwrap()
+        .push(e);
+    v
+}
+
+/// List A item 8, A27's md and LUKS exclusions: an ext4 mounted nowhere at
+/// dump time on an md array (md9) or in an open LUKS container (dm-9) over
+/// sdk1.  Format makes it anew, so in place, where the target holds the
+/// container under it as the dump found it, the plan refuses (`only_copy`,
+/// its `dev` the filesystem's device, with `container`, `container_at`).
+/// Not refused: that container made again by an earlier restore (an md
+/// member made at another time, a LUKS header from another luksFormat), a
+/// LUKS header the dump kept (luksHeaderRestore puts the same one back) or
+/// one from a dump that doesn't say which luksFormat made it, an LV (LVM
+/// over sdk1), a blank target, `--accept-empty DEV`.
+#[test]
+fn a27_an_unmounted_filesystem_on_md_or_luks_is_not_erased_in_place() {
+    const MADE: u64 = 1_765_000_000;
+    let fs = probed(&data_ext4(1_765_000_100, 100));
+    assert_eq!(fs.get_str("type"), Some("ext4"));
+
+    // md.
+    let md_img = md_member(MADE);
+    let (src, v0) = container_source("only-copy-on-md", &md_img, "");
+    let v = over_sdk1(&v0, "md9", true, "", &fs);
+    let b = planned(&v);
+    assert!(
+        b.coded_notes().iter().any(|n| n.code == NoteCode::NotRestored && n.text.starts_with("md9: WARNING")),
+        "{:?}",
+        b.notes
+    );
+    assert!(!b.notes.iter().any(|n| n.starts_with("sdk1: it is a member")), "{:?}", b.notes);
+    let t = rescue_of(&src, "rescue-on-md", &mbr_disk(&md_img));
+    let p = only_copy_of(&v, &t, &[], "md9");
+    assert_eq!(p.len(), 1, "{p:?}");
+    let f = |k: &str| p[0].str_field(k).map(str::to_string);
+    assert_eq!(
+        (f("dev"), f("target"), f("type"), f("container"), f("container_at")),
+        (
+            Some("md9".into()),
+            Some("vdc".into()),
+            Some("ext4".into()),
+            Some("linux_raid_member".into()),
+            Some("vdc1".into())
+        )
+    );
+    for w in [
+        "md9: its ext4 \"data\" is on md9, over the md array member sdk1",
+        "which is on /dev/vdc1 right now, as the dump found it",
+        "mounted nowhere when the dump was made",
+        "only copy",
+        "--accept-empty md9",
+    ] {
+        assert!(p[0].text.contains(w), "{w:?}: {}", p[0].text);
+    }
+    assert!(only_copy_of(&v, &t, &["--accept-empty", "md9"], "md9").is_empty());
+    for (name, img) in [
+        ("rescue-on-md-blank", vec![0u8; 72 * MIB]),
+        ("rescue-on-md-again", mbr_disk(&md_member(MADE + 86_400))),
+    ] {
+        let t = rescue_of(&src, name, &img);
+        assert!(only_copy_of(&v, &t, &[], "md9").is_empty(), "{name}");
+    }
+
+    // LUKS.
+    let luks = luks_salted(LUKS_U, 0x5a);
+    let (src, v0) = container_source("only-copy-in-luks", &luks, "");
+    let v = over_sdk1(&v0, "dm-9", false, "crypt", &fs);
+    let t = rescue_of(&src, "rescue-in-luks", &mbr_disk(&luks));
+    let p = only_copy_of(&v, &t, &[], "dm-9");
+    assert_eq!(p.len(), 1, "{p:?}");
+    assert_eq!(
+        (p[0].str_field("dev"), p[0].str_field("container"), p[0].str_field("container_at")),
+        (Some("dm-9"), Some("crypto_LUKS"), Some("vdc1"))
+    );
+    assert!(
+        p[0].text.contains(&format!("dm-9: its ext4 \"data\" is on dm-9, over the LUKS container sdk1 (UUID {LUKS_U}), which is on /dev/vdc1 right now")),
+        "{}",
+        p[0].text
+    );
+    assert!(only_copy_of(&v, &t, &["--accept-empty", "dm-9"], "dm-9").is_empty());
+    // An earlier restore's container (another luksFormat), a blank target.
+    for (name, img) in [
+        ("rescue-in-luks-blank", vec![0u8; 72 * MIB]),
+        ("rescue-in-luks-again", mbr_disk(&luks_salted(LUKS_U, 0x5b))),
+    ] {
+        let t = rescue_of(&src, name, &img);
+        assert!(only_copy_of(&v, &t, &[], "dm-9").is_empty(), "{name}");
+    }
+    // A header the dump kept.
+    let mut kept = v.clone();
+    kept.get_mut("storage").unwrap().put(
+        "luks_headers",
+        vec![crate::json::Obj::new().set("device", "sdk1").set("file", "sdk1.luks").build()],
+    );
+    assert!(only_copy_of(&kept, &t, &[], "dm-9").is_empty());
+    // A dump that doesn't say which luksFormat made it.
+    let bare = luks_salted(LUKS_U, 0);
+    let (src0, v0) = container_source("only-copy-in-luks-bare", &bare, "");
+    let vb = over_sdk1(&v0, "dm-9", false, "crypt", &fs);
+    let t = rescue_of(&src0, "rescue-in-luks-bare", &mbr_disk(&bare));
+    assert!(only_copy_of(&vb, &t, &[], "dm-9").is_empty());
+
+    // An LV over sdk1: vgcfgrestore puts it back; the note alone.
+    let pv = crate::json::parse(
+        r#"{"type": "LVM2_member", "usage": "raid", "uuid": "bkoLVM-0000-0000-0000-0000-0000-0000aa", "label": null, "version": "LVM2 001"}"#,
+    )
+    .unwrap();
+    let mut vl = over_sdk1(&v0, "dm-9", false, "lvm", &fs);
+    for d in vl
+        .at_mut(&["storage", "disks"])
+        .and_then(Value::as_array_mut)
+        .unwrap()
+        .iter_mut()
+        .filter(|d| d.get_str("name") == Some("sdk"))
+    {
+        d.at_mut(&["partitions"])
+            .and_then(Value::as_array_mut)
+            .unwrap()[0]
+            .put("content", pv.clone());
+    }
+    let t = rescue_of(&src0, "rescue-on-lv", &mbr_disk(&bare));
+    assert!(only_copy_of(&vl, &t, &[], "dm-9").is_empty());
+}
+
+/// crypto-1 on md: a LUKS container on an md array (md9 over sdk1) that
+/// was closed when the dump was made.  The partition stage zeroes the
+/// members' first 4 MiB, the array's data 1 MiB in, and with it the
+/// header: refused in place where the member is the dump's.  Its data 5
+/// MiB in, the header is left (assemble makes the array again over it):
+/// not refused.
+#[test]
+fn crypto_1_a_closed_luks_container_on_md_is_not_erased_unasked() {
+    const MADE: u64 = 1_765_000_000;
+    let md_img = md_member(MADE);
+    let (src, v0) = container_source("only-copy-closed-on-md", &md_img, "");
+    let luks = probed(&luks_salted(LUKS_U, 0x5a));
+    let at = |v: &Value, off: u64| {
+        let mut v = over_sdk1(v, "md9", true, "", &luks);
+        for d in v
+            .at_mut(&["storage", "disks"])
+            .and_then(Value::as_array_mut)
+            .unwrap()
+            .iter_mut()
+            .filter(|d| d.get_str("name") == Some("sdk"))
+        {
+            d.at_mut(&["partitions"])
+                .and_then(Value::as_array_mut)
+                .unwrap()[0]
+                .get_mut("content")
+                .unwrap()
+                .put("data_offset_bytes", off);
+        }
+        v
+    };
+    let t = rescue_of(&src, "rescue-closed-on-md", &mbr_disk(&md_img));
+    let v = at(&v0, 1 << 20);
+    let p = only_copy_of(&v, &t, &[], "md9");
+    assert_eq!(p.len(), 1, "{p:?}");
+    assert_eq!(
+        (p[0].str_field("dev"), p[0].str_field("type"), p[0].str_field("container"), p[0].str_field("container_at")),
+        (Some("md9"), Some("crypto_LUKS"), Some("linux_raid_member"), Some("vdc1"))
+    );
+    assert!(
+        p[0].text.contains("md9: it holds a LUKS container")
+            && p[0].text.contains("and the md array member sdk1 (UUID ")
+            && p[0].text.contains("under it is on /dev/vdc1 right now"),
+        "{}",
+        p[0].text
+    );
+    assert!(only_copy_of(&v, &t, &["--accept-empty", "md9"], "md9").is_empty());
+    assert!(only_copy_of(&at(&v0, 5 << 20), &t, &[], "md9").is_empty());
+}
+
+/// Rank 6's containers with fix 11's unread case (the user's decisions,
+/// 2026-12-22): where no target holds the container and its place on its
+/// own source disk's target can't be read (the block with its header or
+/// superblock fails), it isn't known whether it is still there, so the
+/// plan refuses as well, `unread` (why) in place of `container_at`.  A
+/// closed LUKS container, an unassembled md member, an ext4 mounted
+/// nowhere in a LUKS container.  `--accept-empty DEV` goes on; a target
+/// whose serial shows it is another disk isn't asked about.
+#[test]
+fn a_container_whose_place_cant_be_read_is_asked_about() {
+    // A closed LUKS container on sdk1.
+    let img = luks_salted(LUKS_U, 0x5a);
+    let tab = format!("cold UUID={LUKS_U} none luks,noauto\n");
+    let (src, v) = container_source("only-copy-closed-luks-unread", &img, &tab);
+    let t = rescue_of(&src, "rescue-closed-luks-unread", &mbr_disk(&img));
+    crate::bytes::fail_read(&t.p("/dev/vdc1"), 0);
+    let p = only_copy_of(&v, &t, &[], "sdk1");
+    assert_eq!(p.len(), 1, "{p:?}");
+    let f = |k: &str| p[0].str_field(k).map(str::to_string);
+    assert_eq!(
+        (f("dev"), f("target"), f("type"), f("mount")),
+        (
+            Some("sdk1".into()),
+            Some("vdc".into()),
+            Some("crypto_LUKS".into()),
+            Some(String::new())
+        )
+    );
+    assert_eq!(
+        (f("container"), f("container_at")),
+        (Some("crypto_LUKS".into()), None)
+    );
+    let unread = f("unread").unwrap();
+    assert!(unread.starts_with("vdc1 can't be read at byte 0 ("), "{unread}");
+    for w in [
+        &format!("sdk1: it holds a LUKS container (crypttab's cold) (UUID {LUKS_U}) that was closed when the dump was made, and vdc1 can't be read at byte 0 ("),
+        "so it isn't known whether it is still on /dev/vdc;",
+        "this may be its only copy",
+        "not even the LUKS header",
+        "copy off what can still be read of /dev/vdc",
+        "--accept-empty sdk1",
+    ] {
+        assert!(p[0].text.contains(w), "{w:?}: {}", p[0].text);
+    }
+    assert!(only_copy_of(&v, &t, &["--accept-empty", "sdk1"], "sdk1").is_empty());
+    assert!(only_copy_of(&v, &t, &["--only", "format"], "sdk1").is_empty());
+    // Both disks have a serial: another one is another disk.
+    let mut named = v.clone();
+    for d in named
+        .at_mut(&["storage", "disks"])
+        .and_then(Value::as_array_mut)
+        .unwrap()
+        .iter_mut()
+        .filter(|d| d.get_str("name") == Some("sdk"))
+    {
+        d.put("serial", "OLD-1");
+    }
+    t.file("/sys/block/vdc/serial", "NEW-1\n");
+    assert!(only_copy_of(&named, &t, &[], "sdk1").is_empty());
+    t.file("/sys/block/vdc/serial", "OLD-1\n");
+    assert_eq!(only_copy_of(&named, &t, &[], "sdk1").len(), 1);
+
+    // An md member of no running array, its superblock 4 KiB in.
+    let md_img = md_member(1_765_000_000);
+    let (src, v) = container_source("only-copy-closed-md-unread", &md_img, "");
+    let t = rescue_of(&src, "rescue-closed-md-unread", &mbr_disk(&md_img));
+    crate::bytes::fail_read(&t.p("/dev/vdc1"), 4096);
+    let p = only_copy_of(&v, &t, &[], "sdk1");
+    assert_eq!(p.len(), 1, "{p:?}");
+    assert_eq!(
+        (p[0].str_field("type"), p[0].str_field("container"), p[0].str_field("container_at")),
+        (Some("linux_raid_member"), Some("linux_raid_member"), None)
+    );
+    assert!(
+        p[0].str_field("unread").is_some_and(|u| u.starts_with("vdc1 can't be read at byte ")),
+        "{p:?}"
+    );
+    assert!(
+        p[0].text.contains("that wasn't running when the dump was made, and vdc1 can't be read")
+            && p[0].text.contains("so it isn't known whether it is still on /dev/vdc;"),
+        "{}",
+        p[0].text
+    );
+    assert!(only_copy_of(&v, &t, &["--accept-empty", "sdk1"], "sdk1").is_empty());
+
+    // An ext4 mounted nowhere in an open LUKS container (dm-9) over sdk1.
+    let fs = probed(&data_ext4(1_765_000_100, 100));
+    let (src, v0) = container_source("only-copy-in-luks-unread", &img, "");
+    let v = over_sdk1(&v0, "dm-9", false, "crypt", &fs);
+    let t = rescue_of(&src, "rescue-in-luks-unread", &mbr_disk(&img));
+    crate::bytes::fail_read(&t.p("/dev/vdc1"), 0);
+    let p = only_copy_of(&v, &t, &[], "dm-9");
+    assert_eq!(p.len(), 1, "{p:?}");
+    let f = |k: &str| p[0].str_field(k).map(str::to_string);
+    assert_eq!(
+        (f("dev"), f("target"), f("type"), f("container"), f("container_at")),
+        (
+            Some("dm-9".into()),
+            Some("vdc".into()),
+            Some("ext4".into()),
+            Some("crypto_LUKS".into()),
+            None
+        )
+    );
+    assert!(f("unread").is_some_and(|u| u.starts_with("vdc1 can't be read at byte 0 (")), "{p:?}");
+    for w in [
+        "dm-9: vdc1 can't be read at byte 0 (",
+        &format!("so it isn't known whether the LUKS container sdk1 (UUID {LUKS_U}) under its ext4 \"data\" is still on /dev/vdc;"),
+        "mounted nowhere when the dump was made",
+        "this may be its only copy",
+        "--accept-empty dm-9",
+    ] {
+        assert!(p[0].text.contains(w), "{w:?}: {}", p[0].text);
+    }
+    assert!(only_copy_of(&v, &t, &["--accept-empty", "dm-9"], "dm-9").is_empty());
+}
+
+/// Off Linux a disk or partition has no node in /dev by the scan's name as
+/// a rule (NetBSD's ld3 is /dev/rld3d): a closed container there, on a Linux
+/// disk beside the system's own, goes by what the scan read.  A blank target
+/// isn't one that can't be read; on its own disk, or where another source
+/// disk goes now, it is the only copy; where the scan couldn't read, it is
+/// asked about.
+#[test]
+fn a_closed_container_is_found_where_devices_have_no_node() {
+    use crate::load::{target, unbacked};
+    use crate::other::Family;
+    let luks = luks_salted(LUKS_U, 0x5a);
+    let md = md_member(1_765_000_000);
+    for (what, img, ty) in [
+        ("luks", &luks, "crypto_LUKS"),
+        ("md", &md, "linux_raid_member"),
+    ] {
+        let (src, v) = container_source(&format!("closed-{what}-no-node"), img, "");
+        let l = Layout::from_json(v).unwrap();
+        // DATA on vdc, sdk's target, or with MOVED sda's.
+        let look = |data: &[u8], moved: bool, unread: bool| -> Vec<Vec<Problem>> {
+            let t = rescue_of(&src, &format!("rescue-{what}-no-node"), data);
+            let maps = if moved {
+                ["sda=vdc", "sdk=vdb"]
+            } else {
+                ["sda=vdb", "sdk=vdc"]
+            };
+            let a = ["l.json", "--map", maps[0], "--map", maps[1]];
+            let a = a
+                .into_iter()
+                .chain(["--erase", "/dev/vdb", "--erase", "/dev/vdc"]);
+            let a: Vec<String> = a.map(ToString::to_string).collect();
+            let Ok(Parsed::Run(o)) = parse_args(&a) else {
+                unreachable!()
+            };
+            let sys = Sys::new(t.root(), Box::new(FakeRunner::default()), true);
+            let mut p = target::prepare(&l, &o, &sys);
+            let built = commands::build(&p.layout, &o, &p.mapping);
+            assert_eq!(built.closed, ["sdk1"]);
+            for d in ["vdb", "vdb1", "vdc", "vdc1"] {
+                let _ = std::fs::remove_file(t.p(&format!("/dev/{d}")));
+            }
+            if unread {
+                let mut disks = p.system.disks.iter_mut();
+                let d = disks.find(|d| d.b.name == "vdc").unwrap();
+                d.signatures.clear();
+                d.unread = Some("vdc can't be read at byte 0 (test)".into());
+            }
+            let families = [
+                Family::NetBsd,
+                Family::OpenBsd,
+                Family::Illumos,
+                Family::Haiku,
+            ];
+            families
+                .into_iter()
+                .map(|f| {
+                    let (s, m) = (&p.system, &p.mapping);
+                    unbacked::only_copy_problems(Some(f), &p.layout, &o, &sys, s, m, &built)
+                })
+                .collect()
+        };
+        let disk = mbr_disk(img);
+        // (Where it is looked for doesn't depend on the type.)
+        let all = ty == "crypto_LUKS";
+        for moved in if all { &[false, true][..] } else { &[false] } {
+            for p in look(&disk, *moved, false) {
+                assert_eq!(p.len(), 1, "{what} {moved}: {p:?}");
+                let f = |k: &str| p[0].str_field(k);
+                assert_eq!(
+                    [
+                        f("dev"),
+                        f("target"),
+                        f("container"),
+                        f("container_at"),
+                        f("unread")
+                    ],
+                    [Some("sdk1"), Some("vdc"), Some(ty), Some("vdc1"), None]
+                );
+                assert!(
+                    p[0].text
+                        .contains("and it is on vdc1 right now, as the dump found it")
+                        && p[0].text.contains("this is its only copy"),
+                    "{}",
+                    p[0].text
+                );
+            }
+        }
+        // Another container of the type there.
+        let other = if all {
+            luks_salted("5ca1ab1e-0000-4000-8000-0000000000c2", 0x5a)
+        } else {
+            let mut m = md.clone();
+            m[4096 + 16..4096 + 32].fill(0x77);
+            m
+        };
+        for p in look(&mbr_disk(&other), false, false) {
+            assert!(p.is_empty(), "{what}, another: {p:?}");
+        }
+        if !all {
+            continue;
+        }
+        for p in look(&vec![0u8; 72 * MIB], false, false) {
+            assert!(p.is_empty(), "{what}, blank: {p:?}");
+        }
+        for p in look(&disk, false, true) {
+            assert_eq!(p.len(), 1, "{what}, unread: {p:?}");
+            assert_eq!(
+                (p[0].str_field("container_at"), p[0].str_field("unread")),
+                (None, Some("vdc can't be read at byte 0 (test)"))
+            );
+        }
+    }
+}
+
+/// The kernel's names have moved since the dump: the disk with the only
+/// copy is the target of the other source disk, and is wiped all the same.
+/// What can't be read there isn't asked about.  Of two clones, the one that
+/// is there is, unless it was mounted at the dump (so it is backed up); of a
+/// btrfs on two disks, the one of them that is there, and once.
+#[test]
+fn the_only_copy_on_another_source_disks_target_is_not_erased() {
+    let src = machine("unbacked-moved", "", "");
+    let img = mbr_disk(&data_ext4(1_765_000_000, 100));
+    src.disk("sdk", "8:160", &img, 512)
+        .partition("sdk", "sdk1", "8:161", 1, START, SECTORS, &img);
+    let v = run(&src, true, FakeRunner::default());
+    // vdb, sda's target, was sdk; vdc, sdk's, was sda.
+    let sda = std::fs::read(src.p("/dev/sda")).unwrap();
+    let t = rescue_of(&src, "rescue-moved", &sda);
+    t.disk("vdb", "253:16", &img, 512)
+        .partition("vdb", "vdb1", "253:17", 1, START, SECTORS, &img);
+    let p = only_copy(&v, &t, &[]);
+    assert_eq!(p.len(), 1, "{p:?}");
+    assert_eq!(
+        (p[0].str_field("dev"), p[0].str_field("target")),
+        (Some("sdk1"), Some("vdb"))
+    );
+    for w in [
+        "sdk1: its ext4 \"data\" is on /dev/vdb1 right now, as the dump found it",
+        "before restoring onto /dev/vdb,",
+    ] {
+        assert!(p[0].text.contains(w), "{w:?}: {}", p[0].text);
+    }
+    assert!(only_copy(&v, &t, &["--accept-empty", "sdk1"]).is_empty());
+    crate::bytes::fail_read(&t.p("/dev/vdb1"), 0);
+    assert!(only_copy(&v, &t, &[]).is_empty(), "unread");
+    // sdk's own target can't be read: found on the other, it isn't asked
+    // about as unread too.
+    let t = rescue_of(&src, "rescue-moved-unread", &sda);
+    t.disk("vdb", "253:16", &img, 512)
+        .partition("vdb", "vdb1", "253:17", 1, START, SECTORS, &img);
+    let asked = |t: &Tree| {
+        let p = only_copy(&v, t, &[]);
+        assert_eq!(p.len(), 1, "{p:?}");
+        let target = p[0].str_field("target").unwrap().to_string();
+        (target, p[0].str_field("unread").is_some())
+    };
+    crate::bytes::fail_read(&t.p("/dev/vdc1"), 0);
+    assert_eq!(asked(&t), ("vdb".to_string(), false));
+    crate::bytes::fail_read(&t.p("/dev/vdb1"), 0);
+    assert_eq!(asked(&t), ("vdc".to_string(), true));
+
+    // sdl a clone of sdk, and the only one of the two that is there.
+    src.disk("sdl", "8:176", &img, 512)
+        .partition("sdl", "sdl1", "8:177", 1, START, SECTORS, &img);
+    let v = run(&src, true, FakeRunner::default());
+    let t = rescue_of(&src, "rescue-clone", &vec![0u8; 72 * MIB]);
+    t.disk("vdd", "253:48", &img, 512)
+        .partition("vdd", "vdd1", "253:49", 1, START, SECTORS, &img);
+    let sdl = ["--map", "sdl=vdd", "--erase", "/dev/vdd"];
+    let p = only_copy(&v, &t, &sdl);
+    assert_eq!(p.len(), 1, "{p:?}");
+    assert_eq!(p[0].str_field("dev"), Some("sdl1"));
+    let src = machine(
+        "unbacked-clone-mounted",
+        "",
+        "24 22 8:177 / /mnt/data rw,relatime shared:3 - ext4 /dev/sdl1 rw\n",
+    );
+    for (disk, major) in [("sdk", 160), ("sdl", 176)] {
+        let (part, dev) = (format!("{disk}1"), format!("8:{}", major + 1));
+        src.disk(disk, &format!("8:{major}"), &img, 512)
+            .partition(disk, &part, &dev, 1, START, SECTORS, &img);
+    }
+    let v = run(&src, true, FakeRunner::default());
+    assert!(only_copy(&v, &t, &sdl).is_empty());
+
+    // A btrfs on sdk1 and sdl1, sdk replaced.
+    let src = machine("unbacked-btrfs-two", "", "");
+    let of = |id: u8| {
+        let mut b = crate::probe::btrfs::sample::image("data", 0x1);
+        b[0x10088] = 2;
+        b[0x100c9] = id;
+        b[0x1010b] = 0xd0 + id;
+        mbr_disk(&b)
+    };
+    for (disk, major, id) in [("sdk", 160, 1), ("sdl", 176, 2)] {
+        let (part, dev, img) = (format!("{disk}1"), format!("8:{}", major + 1), of(id));
+        src.disk(disk, &format!("8:{major}"), &img, 512)
+            .partition(disk, &part, &dev, 1, START, SECTORS, &img);
+    }
+    let v = run(&src, true, FakeRunner::default());
+    let t = rescue_of(&src, "rescue-btrfs-two", &vec![0u8; 72 * MIB]);
+    t.disk("vdd", "253:48", &of(2), 512).partition(
+        "vdd",
+        "vdd1",
+        "253:49",
+        1,
+        START,
+        SECTORS,
+        &of(2),
+    );
+    let p = only_copy(&v, &t, &sdl);
+    assert_eq!(p.len(), 1, "{p:?}");
+    assert_eq!(
+        (p[0].str_field("dev"), p[0].str_field("target")),
+        (Some("sdl1"), Some("vdd"))
+    );
+}
+
+/// An only copy that uses less than at the dump (a file on it was deleted
+/// since) is asked about (`undated`), unless it holds no more than mkfs
+/// puts there: an ext or XFS by the inodes in use, however much space its
+/// log takes (an ext with a creation time and no log to replay).  A btrfs
+/// always: its superblock doesn't tell small files from the subvolumes an
+/// earlier restore made.  `--accept-empty` answers it.
+#[test]
+fn an_only_copy_that_uses_less_now_is_asked_about_unless_empty() {
+    // (creation time, blocks free, inodes in use)
+    let ext = |mkfs: u32, free: u32, used: u32| {
+        let mut e = data_ext4(mkfs, free);
+        e[1024 + 16..1024 + 20].copy_from_slice(&(8192 - used).to_le_bytes());
+        e
+    };
+    let mut unclean = ext(1_766_000_000, 16000, 12);
+    unclean[1024 + 96] |= 0x04;
+    let xfs = |free: u64, used: u64| {
+        let mut x = crate::probe::xfs::sample::image("data");
+        x[128..136].copy_from_slice(&64u64.to_be_bytes());
+        x[136..144].copy_from_slice(&(64 - used).to_be_bytes());
+        x[144..152].copy_from_slice(&free.to_be_bytes());
+        x
+    };
+    // (nodes in use, generation)
+    let btrfs = |nodes: u64, generation: u64| {
+        let mut b = crate::probe::btrfs::sample::image("data", 0x1);
+        b[0x10048..0x10050].copy_from_slice(&generation.to_le_bytes());
+        b[0x10078..0x10080].copy_from_slice(&(nodes * 16384).to_le_bytes());
+        b
+    };
+    let cases = [
+        (
+            "ext4",
+            ext(0, 100, 500),
+            vec![
+                (ext(0, 101, 499), true),
+                (ext(1_766_000_000, 16000, 13), true),
+                (ext(1_766_000_000, 16000, 12), false),
+                (ext(0, 16000, 12), true),
+                (unclean, true),
+            ],
+        ),
+        (
+            "xfs",
+            xfs(1000, 40),
+            vec![
+                (xfs(1001, 39), true),
+                (xfs(200_000, 4), true),
+                (xfs(200_000, 3), false),
+            ],
+        ),
+        (
+            "btrfs",
+            btrfs(900, 40),
+            vec![
+                (btrfs(899, 41), true),
+                // An earlier restore's: with five subvolumes, with small
+                // files (inside the nodes) since, as mkfs made it.
+                (btrfs(15, 14), true),
+                (btrfs(9, 11), true),
+                (btrfs(9, 8), true),
+            ],
+        ),
+    ];
+    for (ty, then, now) in cases {
+        let src = machine(&format!("unbacked-less-{ty}"), "", "");
+        let img = mbr_disk(&then);
+        src.disk("sdk", "8:160", &img, 512)
+            .partition("sdk", "sdk1", "8:161", 1, START, SECTORS, &img);
+        let v = run(&src, true, FakeRunner::default());
+        for (i, (fs, asked)) in now.iter().enumerate() {
+            let t = rescue_of(&src, &format!("rescue-less-{ty}-{i}"), &mbr_disk(fs));
+            let p = only_copy(&v, &t, &[]);
+            assert_eq!(p.len(), usize::from(*asked), "{ty} {i}: {p:?}");
+            if let Some(p) = p.first() {
+                assert_eq!(p.str_field("type"), Some(ty));
+                assert!(p.text.contains("it can't be told whether"), "{}", p.text);
+                assert_eq!(p.field("undated"), Some(&Value::from(true)));
+            }
+            assert!(only_copy(&v, &t, &["--accept-empty", "sdk1"]).is_empty());
+        }
+    }
+}
+
+/// Where the only copy would be can't be read: not known isn't "not there",
+/// so the plan refuses (`only_copy` with `unread`), saying which device and
+/// why, with the same way on.  Not for a bad sector elsewhere (the
+/// filesystem is still recognised, or its place is all read, and blank), a
+/// disk whose serial says it is another one, nor a run that wipes nothing.
+#[test]
+fn the_only_copy_on_a_disk_that_cant_be_read_is_asked_about() {
+    let src = machine("unbacked-unread", "", "");
+    let img = mbr_disk(&data_ext4(1_765_000_000, 100));
+    src.disk("sdk", "8:160", &img, 512)
+        .partition("sdk", "sdk1", "8:161", 1, START, SECTORS, &img);
+    let v = run(&src, true, FakeRunner::default());
+    let bad = |t: &Tree, dev: &str, at: u64| crate::bytes::fail_read(&t.p(dev), at);
+
+    // The partition's superblock is in a sector that can't be read.
+    let t = rescue_of(&src, "rescue-unread-part", &img);
+    bad(&t, "/dev/vdc1", 1024);
+    let p = only_copy(&v, &t, &[]);
+    assert_eq!(p.len(), 1, "{p:?}");
+    let unread = p[0].str_field("unread").unwrap();
+    assert!(
+        unread.starts_with("vdc1 can't be read at byte 0 ("),
+        "{unread}"
+    );
+    let f = |k: &str| p[0].str_field(k).map(str::to_string);
+    assert_eq!(
+        (f("dev"), f("target"), f("type"), f("undated")),
+        (
+            Some("sdk1".into()),
+            Some("vdc".into()),
+            Some("ext4".into()),
+            None
+        )
+    );
+    for w in [
+        "sdk1: vdc1 can't be read at byte 0 (",
+        "so it isn't known whether its ext4 \"data\" is still on /dev/vdc;",
+        "mounted nowhere when the dump was made",
+        "this may be its only copy",
+        "--accept-empty sdk1",
+    ] {
+        assert!(p[0].text.contains(w), "{w:?}: {}", p[0].text);
+    }
+    assert!(only_copy(&v, &t, &["--accept-empty", "sdk1"]).is_empty());
+    assert!(only_copy(&v, &t, &["--only", "mount"]).is_empty());
+    assert_eq!(only_copy(&v, &t, &["--only", "format"]).len(), 1);
+
+    // Both disks have a serial: another one is another disk, whatever is
+    // on it; the same one may be the source's.
+    let mut named = v.clone();
+    let disks = named
+        .at_mut(&["storage", "disks"])
+        .and_then(Value::as_array_mut);
+    for d in disks.unwrap() {
+        if d.get_str("name") == Some("sdk") {
+            d.put("serial", "OLD-1");
+        }
+    }
+    t.file("/sys/block/vdc/serial", "NEW-1\n");
+    assert!(only_copy(&named, &t, &[]).is_empty());
+    t.file("/sys/block/vdc/serial", "OLD-1\n");
+    assert_eq!(only_copy(&named, &t, &[]).len(), 1);
+
+    // The whole disk can't be read, so nothing says what partitions it has.
+    for gone in [false, true] {
+        let t = rescue_of(
+            &src,
+            &format!("rescue-unread-disk-{gone}"),
+            &vec![0u8; 72 * MIB],
+        );
+        if gone {
+            std::fs::remove_file(t.p("/dev/vdc")).unwrap();
+        } else {
+            bad(&t, "/dev/vdc", 0);
+        }
+        let p = only_copy(&v, &t, &[]);
+        assert_eq!(p.len(), 1, "{gone}: {p:?}");
+        let why = if gone {
+            "vdc can't be opened ("
+        } else {
+            "vdc can't be read at byte 0 ("
+        };
+        assert!(
+            p[0].str_field("unread").unwrap().starts_with(why),
+            "{:?}",
+            p[0]
+        );
+    }
+
+    // It is recognised all the same: as before, with no `unread`.
+    let t = rescue_of(&src, "rescue-unread-elsewhere", &img);
+    bad(&t, "/dev/vdc1", 65_536);
+    bad(&t, "/dev/vdc", 0);
+    let p = only_copy(&v, &t, &[]);
+    assert_eq!(p.len(), 1, "{p:?}");
+    assert!(
+        p[0].text
+            .contains("is on /dev/vdc1 right now, as the dump found it"),
+        "{}",
+        p[0].text
+    );
+    assert_eq!(p[0].str_field("unread"), None);
+    // Its place is all read, and blank; the bad sector is the disk's, or
+    // another partition's.
+    let blank = mbr_disk(&vec![0u8; 4096]);
+    let t = rescue_of(&src, "rescue-unread-blank", &blank);
+    t.partition("vdc", "vdc2", "253:34", 2, START + SECTORS, 2048, &blank);
+    bad(&t, "/dev/vdc", 65_536);
+    bad(&t, "/dev/vdc2", 0);
+    assert!(only_copy(&v, &t, &[]).is_empty());
+}
+
+/// The only copy is on the disk itself, beside what is left of an older GPT
+/// that lists nothing (`wholedisk`): a place there that can't be read is asked
+/// about too, whatever table the disk has.  The dump says what it couldn't
+/// read there, as of a disk with no table.
+#[test]
+fn the_only_copy_over_an_old_table_that_cant_be_read_is_asked_about() {
+    use crate::parttable::build::{GptSpec, write_gpt};
+    let mut img = vec![0u8; 72 * MIB];
+    let guid = "11111111-2222-3333-4444-555555555555";
+    write_gpt(
+        &mut img,
+        512,
+        &GptSpec {
+            disk_guid: guid,
+            parts: vec![],
+        },
+    );
+    img[512..1024].fill(0);
+    let fs = crate::probe::btrfs::sample::image("data", 0x1);
+    super::put(&mut img, 128, &fs[0x10000..0x11000]);
+    let blank = vec![0u8; 72 * MIB];
+    let src = machine("unbacked-unread-itself", "", "");
+    src.disk("sdk", "8:160", &img, 512);
+    let v = run(&src, true, FakeRunner::default());
+    let sdk = Layout::from_json(v.clone()).unwrap();
+    let sdk = sdk.disk("sdk").unwrap();
+    assert!(sdk.table.is_none() && sdk.content.get_str("type") == Some("btrfs"));
+
+    let t = rescue_of(&src, "rescue-itself", &blank);
+    t.file("/dev/vdc", &img);
+    let p = only_copy(&v, &t, &[]);
+    assert_eq!(p.len(), 1, "{p:?}");
+    assert_eq!(p[0].str_field("unread"), None);
+    assert!(p[0].text.contains("is on /dev/vdc right now"), "{p:?}");
+    crate::bytes::fail_read(&t.p("/dev/vdc"), 65_536);
+    let p = only_copy(&v, &t, &[]);
+    assert_eq!(p.len(), 1, "{p:?}");
+    let unread = p[0].str_field("unread").unwrap();
+    assert!(unread.starts_with("vdc can't be read at byte 65536 ("), "{unread}");
+    // Another disk's there, all read.
+    let t = rescue_of(&src, "rescue-itself-blank", &blank);
+    assert!(only_copy(&v, &t, &[]).is_empty());
+
+    crate::bytes::fail_read(&src.p("/dev/sdk"), 65_536);
+    let w = super::warning_texts(&run(&src, true, FakeRunner::default()));
+    let w: Vec<&String> = w.iter().filter(|w| w.starts_with("/dev/sdk: ")).collect();
+    assert_eq!(w.len(), 1, "{w:?}");
+    assert!(w[0].contains("can't be read at byte 65536 ("), "{w:?}");
+}
+
+/// The disk's table can't all be read, so this system may not show the
+/// partition the only copy is on: a GPT whose start is bad (its backup is
+/// still read, but Linux makes no partitions from it), a logical partition
+/// whose link is.  Asked about, by what the scan of the table met, or by the
+/// table alone where it names the partition.  One that is read, and names no
+/// such partition, says it isn't there.
+#[test]
+fn the_only_copy_behind_a_table_that_cant_be_read_is_asked_about() {
+    use crate::parttable::build::{GptSpec, mbr_entry, write_gpt};
+    let fs = data_ext4(1_765_000_000, 100);
+    let unread = |v: &Value, t: &Tree| -> Vec<String> {
+        let p = only_copy(v, t, &[]);
+        p.iter()
+            .map(|x| x.str_field("unread").unwrap_or("not unread").to_string())
+            .collect()
+    };
+
+    let mut gpt = vec![0u8; 72 * MIB];
+    write_gpt(
+        &mut gpt,
+        512,
+        &GptSpec {
+            disk_guid: "11111111-2222-3333-4444-555555555555",
+            parts: vec![(
+                "0fc63daf-8483-4772-8e79-3d69d8477de4",
+                "aaaaaaaa-0000-0000-0000-000000000001",
+                START,
+                START + SECTORS - 1,
+                0,
+                "data",
+            )],
+        },
+    );
+    super::put(&mut gpt, START as usize, &fs);
+    let src = machine("unbacked-unread-gpt", "", "");
+    src.disk("sdk", "8:160", &gpt, 512)
+        .partition("sdk", "sdk1", "8:161", 1, START, SECTORS, &gpt);
+    let v = run(&src, true, FakeRunner::default());
+    // vdc with no partitions: its first block (MBR and header), then the
+    // second (the entries).
+    const LISTED: &str = "vdc's table lists a partition there that this system doesn't show";
+    let blank = vec![0u8; 72 * MIB];
+    for at in [0, 4096] {
+        let t = rescue_of(&src, &format!("rescue-unread-gpt-{at}"), &blank);
+        t.file("/dev/vdc", &gpt);
+        assert_eq!(unread(&v, &t), [LISTED], "{at}: all read");
+        crate::bytes::fail_read(&t.p("/dev/vdc"), at);
+        let u = unread(&v, &t);
+        assert_eq!(u.len(), 1, "{at}: {u:?}");
+        assert!(
+            u[0].starts_with(&format!("vdc can't be read at byte {at} (")),
+            "{u:?}"
+        );
+    }
+
+    // Another table, with one partition, elsewhere: nothing is there, unless
+    // that one can't be read.
+    let mut other = vec![0u8; 72 * MIB];
+    mbr_entry(&mut other[..512], 0, 0, 0x83, 4096, 131_072);
+    let t = rescue_of(&src, "rescue-unread-elsewhere", &blank);
+    t.file("/dev/vdc", &other)
+        .partition("vdc", "vdc1", "253:33", 1, 4096, SECTORS, &other);
+    assert!(unread(&v, &t).is_empty(), "elsewhere");
+    crate::bytes::fail_read(&t.p("/dev/vdc1"), 0);
+    let u = unread(&v, &t);
+    assert_eq!(u.len(), 1, "{u:?}");
+    assert!(u[0].starts_with("vdc1 can't be read at byte 0 ("), "{u:?}");
+
+    // A logical partition: sdk5, in the extended sdk1; vdc's kernel shows
+    // vdc1 alone.
+    const LINK: usize = 2048;
+    let mut mbr = vec![0u8; 72 * MIB];
+    mbr_entry(&mut mbr[..512], 0, 0, 0x05, LINK as u32, 140_000);
+    mbr_entry(
+        &mut mbr[LINK * 512..][..512],
+        0,
+        0,
+        0x83,
+        2048,
+        SECTORS as u32,
+    );
+    super::put(&mut mbr, LINK + 2048, &fs);
+    // (An old btrfs of the whole disk, still recognised, is no answer.)
+    let old = crate::probe::btrfs::sample::image("old", 0x1);
+    super::put(&mut mbr, 128, &old[0x10000..0x11000]);
+    let src = machine("unbacked-unread-ebr", "", "");
+    src.disk("sdk", "8:160", &mbr, 512)
+        .partition("sdk", "sdk1", "8:161", 1, LINK as u64, 2, &mbr)
+        .partition("sdk", "sdk5", "8:165", 5, LINK as u64 + 2048, SECTORS, &mbr);
+    let v = run(&src, true, FakeRunner::default());
+    let t = rescue_of(&src, "rescue-unread-ebr", &blank);
+    t.file("/dev/vdc", &mbr)
+        .partition("vdc", "vdc1", "253:33", 1, LINK as u64, 2, &mbr);
+    assert_eq!(unread(&v, &t), [LISTED], "all read");
+    crate::bytes::fail_read(&t.p("/dev/vdc"), LINK as u64 * 512);
+    let u = unread(&v, &t);
+    assert_eq!(u.len(), 1, "{u:?}");
+    assert!(
+        u[0].starts_with("vdc can't be read at byte 1048576 ("),
+        "{u:?}"
+    );
+
+    // Sectors of 4096 bytes: the table counts in those, the kernel in 512.
+    let mut big = vec![0u8; 72 * MIB];
+    write_gpt(
+        &mut big,
+        4096,
+        &GptSpec {
+            disk_guid: "11111111-2222-3333-4444-555555555555",
+            parts: vec![(
+                "0fc63daf-8483-4772-8e79-3d69d8477de4",
+                "aaaaaaaa-0000-0000-0000-000000000001",
+                START / 8,
+                (START + SECTORS) / 8 - 1,
+                0,
+                "data",
+            )],
+        },
+    );
+    super::put(&mut big, START as usize, &fs);
+    let src = machine("unbacked-unread-4k", "", "");
+    src.disk("sdk", "8:160", &big, 4096)
+        .partition("sdk", "sdk1", "8:161", 1, START, SECTORS, &big);
+    let v = run(&src, true, FakeRunner::default());
+    let t = rescue_of(&src, "rescue-unread-4k", &blank);
+    t.disk("vdc", "253:32", &big, 4096);
+    assert_eq!(unread(&v, &t), [LISTED]);
+    // Shown, and blank: it isn't there, whatever else can't be read.
+    t.partition("vdc", "vdc1", "253:33", 1, START, SECTORS, &blank)
+        .partition("vdc", "vdc2", "253:34", 2, START + SECTORS, 2048, &blank);
+    crate::bytes::fail_read(&t.p("/dev/vdc2"), 0);
+    assert!(unread(&v, &t).is_empty(), "shown");
+    crate::bytes::fail_read(&t.p("/dev/vdc1"), 0);
+    assert_eq!(unread(&v, &t).len(), 1);
+
+    // On the whole disk, with no table.
+    let src = machine("unbacked-unread-whole", "", "");
+    let mut whole = fs.clone();
+    whole.resize(72 * MIB, 0);
+    src.disk("sdk", "8:160", &whole, 512);
+    let v = run(&src, true, FakeRunner::default());
+    let t = rescue_of(&src, "rescue-unread-whole", &blank);
+    assert!(unread(&v, &t).is_empty(), "blank");
+    crate::bytes::fail_read(&t.p("/dev/vdc"), 0);
+    let u = unread(&v, &t);
+    assert_eq!(u.len(), 1, "{u:?}");
+    assert!(u[0].starts_with("vdc can't be read at byte 0 ("), "{u:?}");
+}
+
+/// A filesystem of the only copy's type and UUID, whose figures don't say
+/// whether an earlier restore made it (a FAT has no creation time, and its
+/// space used isn't read): asked about too (`undated`), as one that may be
+/// the only copy.  Not where another UUID is there, or nothing.
+#[test]
+fn an_only_copy_that_cant_be_told_from_a_restores_own_is_asked_about() {
+    let fat = |id: u32| {
+        mbr_disk(&crate::probe::fat::sample::fat32(
+            SECTORS as u32,
+            id,
+            "DATA",
+        ))
+    };
+    let src = machine("unbacked-undated", "", "");
+    let img = fat(0x1234_5678);
+    src.disk("sdk", "8:160", &img, 512)
+        .partition("sdk", "sdk1", "8:161", 1, START, SECTORS, &img);
+    let v = run(&src, true, FakeRunner::default());
+    let t = rescue_of(&src, "rescue-undated", &img);
+    let p = only_copy(&v, &t, &[]);
+    assert_eq!(p.len(), 1, "{p:?}");
+    assert_eq!(p[0].str_field("type"), Some("vfat"));
+    assert_eq!(p[0].str_field("unread"), None);
+    assert!(
+        p[0].fields
+            .iter()
+            .any(|(k, x)| *k == "undated" && *x == Value::from(true)),
+        "{p:?}"
+    );
+    for w in [
+        "sdk1: its vfat \"DATA\" is on /dev/vdc1 right now, and it can't be told whether",
+        "an earlier restore made anew",
+        "this may be its only copy",
+        "--accept-empty sdk1",
+    ] {
+        assert!(p[0].text.contains(w), "{w:?}: {}", p[0].text);
+    }
+    assert!(only_copy(&v, &t, &["--accept-empty", "sdk1"]).is_empty());
+    for (name, img) in [
+        ("rescue-undated-other", fat(0x8765_4321)),
+        ("rescue-undated-blank", vec![0u8; 72 * MIB]),
+    ] {
+        let t = rescue_of(&src, name, &img);
+        assert!(only_copy(&v, &t, &[]).is_empty(), "{name}");
+    }
 }

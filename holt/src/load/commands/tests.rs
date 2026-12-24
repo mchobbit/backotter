@@ -2289,7 +2289,7 @@ fn a_crypttab_name_device_mapper_escapes_is_its_mappings_node() {
         let boot = runs(&b, Stage::Boot);
         assert!(
             boot.iter().any(|c| c.contains("cryptsetup luksAddKey ")
-                && c.contains("/mnt/bko-target/etc/keys/root.key")),
+                && c.contains(" key-path /mnt/bko-target /etc/keys/root.key)")),
             "{boot:#?}"
         );
         // Opened again, unless its node is there; closed by crypttab's name.
@@ -2333,6 +2333,169 @@ fn a_crypttab_name_device_mapper_escapes_is_its_mappings_node() {
         assert_eq!(b.keys.len(), 1, "{:?}", b.keys);
         assert_eq!(b.keys[0].kind, "luks_kept_header");
         assert_eq!(b.keys[0].provides, ["dm-1"], "{name}");
+    }
+}
+
+/// A pool or dataset has a name ZFS gives, a dataset's mount point and a
+/// ZFS backup source stay under the target, and a zvol's node under
+/// /dev/zvol: anything else is a problem, so nothing is wiped.  Blanks,
+/// quotes and other letters in a mount point are the source's and stay.
+#[test]
+fn zfs_names_and_mount_points_stay_in_their_place() {
+    let corpus = |name: &str| {
+        std::fs::read_to_string(format!(
+            "{}/tests/corpus/{name}/src.json",
+            env!("CARGO_MANIFEST_DIR")
+        ))
+        .unwrap()
+    };
+    let ours = |b: &Built| -> Vec<String> {
+        b.problems
+            .iter()
+            .filter(|p| {
+                p.contains("not a name ZFS")
+                    || p.contains("isn't a safe")
+                    || p.contains("not a device under /dev/zvol")
+            })
+            .cloned()
+            .collect()
+    };
+    let ubuntu = corpus("ubuntu26-zfs");
+    assert!(ours(&built_from(&ubuntu, &[])).is_empty());
+    // Pools and datasets.
+    for bad in ["-x", "1pool", "a@b", "a\\nb", "..", "\u{e9}"] {
+        let j = ubuntu.replace(r#""name": "rpool""#, &format!(r#""name": "{bad}""#));
+        let p = ours(&built_from(&j, &[]));
+        assert!(
+            p.iter().any(|p| p.starts_with("ZFS pool "))
+                && p.iter().any(|p| p.starts_with("ZFS dataset ")),
+            "{bad}: {p:?}"
+        );
+    }
+    let var = r#""name": "rpool/ROOT/ubuntu_atq8qv/var""#;
+    let ds = |to: &str| ubuntu.replacen(var, &format!(r#""name": "{to}""#), 1);
+    assert_eq!(ubuntu.matches(var).count(), 1);
+    for (to, n) in [
+        ("rpool/my data", 0),
+        ("rpool/-x", 0),
+        ("rpool/../x", 1),
+        ("rpool//x", 1),
+        ("rpool/a'b", 1),
+    ] {
+        let p = ours(&built_from(&ds(to), &[]));
+        assert_eq!(p.len(), n, "{to}: {p:?}");
+    }
+    let bootfs = r#""bootfs": "-""#;
+    assert!(ubuntu.contains(bootfs), "the corpus changed");
+    for (to, n) in [("rpool/ROOT/a b", 0), ("", 0), ("rpool/../x", 1)] {
+        let j = ubuntu.replacen(bootfs, &format!(r#""bootfs": "{to}""#), 1);
+        let p = ours(&built_from(&j, &[]));
+        assert_eq!(p.len(), n, "{to}: {p:?}");
+    }
+    // Mount points: the column, and the property the new dataset gets.
+    let word = |mp: &str| {
+        let mp = Value::Str(mp.into()).compact();
+        format!(r#""mountpoint": {{"value": {mp}, "source": "local"}}"#)
+    };
+    let set = |col: &str, props: &str| {
+        let mut v = crate::json::parse(&ubuntu).unwrap();
+        let Some(Value::Arr(a)) = v.at_mut(&["storage", "zfs", "tools", "datasets"]) else {
+            unreachable!()
+        };
+        let d = a
+            .iter_mut()
+            .find(|d| d.get_str("name") == Some("rpool/ROOT/ubuntu_atq8qv/var"))
+            .unwrap();
+        *d.at_mut(&["mountpoint"]).unwrap() = Value::Str(col.into());
+        *d.at_mut(&["properties"]).unwrap() = crate::json::parse(&format!("{{{props}}}")).unwrap();
+        ours(&built_from(&v.pretty(), &[]))
+    };
+    for good in [
+        "none",
+        "legacy",
+        "-",
+        "/srv/my data",
+        "/srv/it's",
+        "/srv/M\u{fc}sik",
+        "/srv/a..b/...",
+    ] {
+        assert_eq!(set(good, &word(good)), Vec::<String>::new(), "{good}");
+    }
+    let bad = "/srv/../../x";
+    for (col, props) in [
+        (bad, word("/srv")),
+        ("/srv", word(bad)),
+        (bad, word(bad)),
+        // Whichever way the property comes into `zfs create`'s words.
+        ("/srv", format!("{}, {}", word("/srv"), word(bad))),
+        ("/srv", format!(r#""mountpoint={bad}": {{"value": ""}}"#)),
+    ] {
+        let p = set(col, &props);
+        assert!(
+            p.len() == 1 && p[0].contains("ubuntu_atq8qv/var: its mount point"),
+            "{p:?}"
+        );
+    }
+    // A zvol's link, which would be the node mkfs and cryptsetup write to;
+    // udev has `+` for a blank there.
+    let zvol = corpus("bs1-ubuntu2610-zfsenc");
+    let link = r#""/dev/zvol/rpool/keystore""#;
+    assert!(zvol.contains(link));
+    assert!(ours(&built_from(&zvol, &[])).is_empty());
+    let p = ours(&built_from(
+        &zvol.replace(link, r#""/dev/zvol/rpool/../../sda""#),
+        &[],
+    ));
+    assert!(
+        p.len() == 1 && p[0].contains("not a device under /dev/zvol"),
+        "{p:?}"
+    );
+    let p = ours(&built_from(
+        &zvol.replace(link, r#""/dev/zvol/rpool/my+keystore""#),
+        &[],
+    ));
+    assert!(p.is_empty(), "{p:?}");
+    // Backup sources: a boot environment's (its dataset's name too) and a
+    // legacy dataset's.
+    let truenas = corpus("truenas25");
+    assert!(ours(&built_from(&truenas, &[])).is_empty());
+    let dev = r#""device": "boot-pool/ROOT/25.10.6/usr""#;
+    assert_eq!(truenas.matches(dev).count(), 1);
+    let p = ours(&built_from(&truenas.replace(dev, r#""device": "-x""#), &[]));
+    assert!(
+        p.len() == 1 && p[0].starts_with("ZFS dataset \"-x\": "),
+        "{p:?}"
+    );
+    for (from, to) in [
+        (
+            r#""path": "/run/bko-be/25.10.6/usr""#,
+            r#""path": "/run/bko-be/../../x""#,
+        ),
+        (r#""path": "/boot/grub""#, r#""path": "/../boot/grub""#),
+    ] {
+        assert_eq!(truenas.matches(from).count(), 1, "{from}");
+        let p = ours(&built_from(&truenas.replace(from, to), &[]));
+        assert!(
+            p.len() == 1 && p[0].starts_with("the backup source "),
+            "{from}: {p:?}"
+        );
+    }
+}
+
+/// A pool's ID in the layout goes into zpool's argv: one that isn't a
+/// number is none, so the pool gets a new one, said in a note.
+#[test]
+fn a_pool_id_that_is_no_number_is_none() {
+    let v = |t: &str| crate::json::parse(t).unwrap();
+    assert_eq!(
+        guid_text(Some(&v(r#""18446744073709551615""#))).as_deref(),
+        Some("18446744073709551615")
+    );
+    assert_eq!(guid_text(Some(&v("777"))).as_deref(), Some("777"));
+    for none in [
+        r#""""#, r#""-""#, r#""-x""#, r#""77a""#, r#"" 7""#, "null", "-7",
+    ] {
+        assert_eq!(guid_text(Some(&v(none))), None, "{none}");
     }
 }
 
@@ -2461,6 +2624,349 @@ fn mkfs_xfs_small_ones_behind_the_test_variables() {
         crate::load::jsonout::program_of(&cmd).as_deref(),
         Some("mkfs.xfs")
     );
+}
+
+/// One allocation group bigger than its filesystem (`xfs_group_past_fs`,
+/// the user's decision of 2026-12-23) is made the filesystem's size:
+/// agsize= is size=, to the byte, behind fstests' variables as every XFS of
+/// one group is (mkfs.xfs 6.13.0 refuses one group without them, whatever
+/// its log: "Filesystem must have at least 2 superblocks for redundancy!").
+/// More groups than one, or none named, keep the dump's AG size (sizes.rs
+/// refuses them), and an XFS of more groups is made as before.
+#[test]
+fn mkfs_xfs_makes_one_group_bigger_than_its_filesystem_its_size() {
+    // chimera's 13 GiB root as COUNT groups of AG blocks each.
+    let xfs = |count: &str, ag: u64| {
+        crate::json::parse(&format!(
+            r#"{{"block_size":4096,"blocks":3407616,"ag_count":{count},"ag_blocks":{ag},"log_blocks":16384,"stripe_unit":0,"stripe_width":0}}"#
+        ))
+        .unwrap()
+    };
+    let env = ["env", "TEST_DIR=1", "TEST_DEV=1", "QA_CHECK_FS=xfs", "mkfs.xfs"];
+    let data = |a: &[String]| {
+        let i = a.iter().position(|w| w == "-d").expect("-d");
+        a[i + 1].clone()
+    };
+    // One group of 14 GiB: made one of the filesystem's 13 GiB, exactly.
+    let past = xfs("1", 3_670_016);
+    assert_eq!(xfs_group_past_fs(&past), Some((3_670_016, 3_407_616, 4096)));
+    let a = mkfs_xfs("/dev/x", &past, None);
+    assert_eq!(a[..5], env, "{a:?}");
+    assert_eq!(data(&a), "size=13957595136,agsize=13957595136");
+    // So it is the command of one group the filesystem's own size; a
+    // count spelled as text is the same count.
+    assert_eq!(xfs_group_past_fs(&xfs("1", 3_407_616)), None);
+    assert_eq!(mkfs_xfs("/dev/x", &xfs("1", 3_407_616), None), a);
+    assert_eq!(mkfs_xfs("/dev/x", &xfs(r#""1""#, 3_670_016), None), a);
+    // Its log elsewhere: one group still needs the variables.
+    assert_eq!(mkfs_xfs("/dev/x", &past, Some("/dev/y"))[..5], env);
+    // More groups than one, or none named: the dump's AG size, unclamped.
+    for count in ["4", "null"] {
+        let c = xfs(count, 3_670_016);
+        assert_eq!(xfs_group_past_fs(&c), None, "{count}");
+        assert_eq!(data(&mkfs_xfs("/dev/x", &c, None)), "size=13957595136,agsize=15032385536", "{count}");
+    }
+    // Its own four groups: as before, without the variables.
+    let a = mkfs_xfs("/dev/x", &xfs("4", 851_904), None);
+    assert_eq!(a[0], "mkfs.xfs", "{a:?}");
+    assert_eq!(data(&a), "size=13957595136,agsize=3489398784");
+    // agcount=1 alone (no sizes) is one group too; agcount=8 isn't.
+    let one = crate::json::parse(r#"{"block_size":4096,"ag_count":1}"#).unwrap();
+    let a = mkfs_xfs("/dev/x", &one, None);
+    assert!(a[..5] == env && data(&a) == "agcount=1", "{a:?}");
+}
+
+/// tests/fixtures/chimera-xfs-ag-past-fs.json: chimera's dump (the corpus's)
+/// with its root XFS, vda3, one 14 GiB allocation group over its 13 GiB, as
+/// a superblock whose dblocks was written smaller by hand gives it.  It is
+/// no problem; its plan makes the group the filesystem's size, with a note
+/// that names the source's 14 GiB, and is otherwise the plan of the same
+/// XFS as one group of its own size.  As four groups, or none named, it is
+/// refused as before.
+#[test]
+fn an_xfs_group_bigger_than_its_filesystem_is_made_its_size() {
+    let past = include_str!("../../../tests/fixtures/chimera-xfs-ag-past-fs.json");
+    let ag = r#""ag_blocks": 3670016"#;
+    assert_eq!(past.matches(ag).count(), 1);
+    assert!(crate::load::sizes::problems(&crate::json::parse(past).unwrap()).is_empty());
+    let b = built_from(past, &[]);
+    assert!(b.problems.is_empty(), "{:?}", b.problems);
+    let format = text(b.stage(Stage::Format));
+    let mkfs: Vec<&str> = format.lines().filter(|l| l.contains("mkfs.xfs")).collect();
+    assert_eq!(mkfs.len(), 1, "{format}");
+    assert!(
+        mkfs[0].starts_with("env TEST_DIR=1 TEST_DEV=1 QA_CHECK_FS=xfs mkfs.xfs ")
+            && mkfs[0].contains(" -d size=13957595136,agsize=13957595136 ")
+            && mkfs[0].ends_with(" /dev/vdb3"),
+        "{}",
+        mkfs[0]
+    );
+    let note = "vda3: its XFS is one allocation group of 14 GiB (3670016 blocks) in the dump, more than the filesystem itself, 13 GiB (3407616 blocks); mkfs.xfs makes no group bigger than its filesystem, so the group is made 13 GiB: the restored XFS's ag_blocks is 3407616, not the source's 3670016";
+    assert_eq!(b.notes.iter().filter(|n| *n == note).count(), 1, "{:?}", b.notes);
+    // One group the filesystem's own size: every stage the same, and the
+    // notes but that one.
+    let own = built_from(&past.replacen(ag, r#""ag_blocks": 3407616"#, 1), &[]);
+    let all = |b: &Built| b.stages.iter().map(|(s, c)| format!("{s:?}\n{}", text(c))).collect::<String>();
+    assert_eq!(all(&own), all(&b));
+    let others: Vec<&String> = b.notes.iter().filter(|n| *n != note).collect();
+    assert_eq!(own.notes.iter().collect::<Vec<_>>(), others);
+    // Four groups (chimera's own count), or none named: refused as before.
+    for count in [r#""ag_count": 4"#, r#""ag_count": null"#] {
+        let v = crate::json::parse(&past.replacen(r#""ag_count": 1"#, count, 1)).unwrap();
+        let p = crate::load::sizes::problems(&v);
+        assert_eq!(p.len(), 1, "{count}: {p:?}");
+        assert!(
+            p[0].starts_with("vda3: the dump's xfs has ag_blocks 3670016, more than its blocks 3407616: mkfs.xfs makes no such XFS"),
+            "{count}: {}",
+            p[0]
+        );
+    }
+}
+
+/// One group bigger than its filesystem is made its size only up to 1 TiB
+/// (`XFS_AG_MAX_BYTES`; F1 of the review of a2d4dc7c5): past it the
+/// superblock is damaged (the kernel's check refuses it), and mkfs.xfs
+/// would refuse the agsize after the wipe once the filesystem is 1 TiB or
+/// more.  Within it the filesystem, smaller, is an agsize mkfs.xfs takes:
+/// (2^40 - 1) >> the block size's log at most.
+#[test]
+fn an_xfs_group_past_1_tib_isnt_made_its_filesystems_size() {
+    let xfs = |b: u64, n: u64, ag: u64| {
+        crate::json::parse(&format!(
+            r#"{{"block_size":{b},"blocks":{n},"ag_count":1,"ag_blocks":{ag},"log_blocks":16384}}"#
+        ))
+        .unwrap()
+    };
+    let data = |a: &[String]| {
+        let i = a.iter().position(|w| w == "-d").expect("-d");
+        a[i + 1].clone()
+    };
+    for b in [1024, 4096, 65536] {
+        let tib = (1u64 << 40) / b;
+        // A group of 1 TiB exactly, over a filesystem a block short of it.
+        let c = xfs(b, tib - 1, tib);
+        assert_eq!(xfs_group_past_fs(&c), Some((tib, tib - 1, b)), "{b}");
+        assert_eq!(xfs_made(&c), Some(XfsMade { groups: 1, blocks: tib - 1, ag: tib - 1 }), "{b}");
+        let size = (tib - 1) * b;
+        assert_eq!(data(&mkfs_xfs("/dev/x", &c, None)), format!("size={size},agsize={size}"), "{b}");
+        // A block more: past 1 TiB, damaged, not made.
+        assert_eq!(xfs_group_past_fs(&xfs(b, tib - 1, tib + 1)), None, "{b}");
+        assert_eq!(xfs_made(&xfs(b, tib - 1, tib + 1)), None, "{b}");
+        // The two the review names: a filesystem of 1 TiB or more, and a
+        // 2 TiB group over 32 MiB.
+        assert_eq!(xfs_group_past_fs(&xfs(b, tib, tib + 256)), None, "{b}");
+        assert_eq!(xfs_group_past_fs(&xfs(b, (32 << 20) / b, 2 * tib)), None, "{b}");
+    }
+    // The most a superblock's be32 gives, at 4 KiB: 16 TiB.
+    assert_eq!(xfs_group_past_fs(&xfs(4096, 8192, u64::from(u32::MAX))), None);
+    // Not one either where the block size is past every product.
+    assert_eq!(xfs_group_past_fs(&xfs(u64::MAX, 1, 2)), None);
+}
+
+/// What mkfs.xfs makes of size= and agsize= (`xfs_made`; F3 of the review
+/// of a2d4dc7c5): a last group under 16 MiB, as `xfs_growfs` leaves, is left
+/// out, with its blocks (mkfs.xfs 6.13.0 and 6.18.0, at 1, 4 and 64 KiB).
+/// So one whole group and such a stub is one group, which mkfs.xfs makes
+/// only behind fstests' variables ("Filesystem must have at least 2
+/// superblocks for redundancy!" without them, after the wipe, for 1034 MiB
+/// in 1 GiB groups with a 64 MiB log): `mkfs_xfs` sets them only for its
+/// size or log, as before, and `xfs_one_group_left` names the rest, which
+/// the plan refuses.
+#[test]
+fn mkfs_xfs_leaves_out_a_last_group_under_16_mib_as_mkfs_xfs_does() {
+    let with_log = |n: u64, ag: u64, log: u64| {
+        crate::json::parse(&format!(
+            r#"{{"block_size":4096,"blocks":{n},"ag_count":{},"ag_blocks":{ag},"log_blocks":{log},"stripe_unit":0,"stripe_width":0}}"#,
+            n.div_ceil(ag)
+        ))
+        .unwrap()
+    };
+    let xfs = |n: u64, ag: u64| with_log(n, ag, 16384);
+    let made = |groups, blocks, ag| Some(XfsMade { groups, blocks, ag });
+    let gib = 262_144; // 1 GiB of 4 KiB blocks
+    // 1034 MiB: one group of 1024 MiB, which mkfs.xfs refuses without the
+    // variables, and nothing here sets them.
+    let one = xfs(gib + 2560, gib);
+    assert_eq!(xfs_made(&one), made(1, gib, gib));
+    assert_eq!(mkfs_xfs("/dev/x", &one, None)[0], "mkfs.xfs");
+    assert_eq!(xfs_one_group_left(&one, None), made(1, gib, gib));
+    // Its log on a device of its own: the same.
+    assert_eq!(xfs_one_group_left(&one, Some("/dev/y")), made(1, gib, gib));
+    // A log under 64 MiB sets them, and mkfs.xfs makes the one group.
+    let small = with_log(gib + 2560, gib, 2560);
+    let cmd = mkfs_xfs("/dev/x", &small, None);
+    assert_eq!(cmd[..5], ["env", "TEST_DIR=1", "TEST_DEV=1", "QA_CHECK_FS=xfs", "mkfs.xfs"], "{cmd:?}");
+    assert_eq!(xfs_one_group_left(&small, None), None);
+    // 2058 MiB: two of 1 GiB, 2048 MiB, made as before (no variables).
+    let two = xfs(2 * gib + 2560, gib);
+    assert_eq!(xfs_made(&two), made(2, 2 * gib, gib));
+    assert_eq!(mkfs_xfs("/dev/x", &two, None)[0], "mkfs.xfs");
+    assert_eq!(xfs_one_group_left(&two, None), None);
+    // 16 MiB exactly is a group; a block less isn't.
+    assert_eq!(xfs_made(&xfs(gib + 4096, gib)), made(2, gib + 4096, gib));
+    assert_eq!(xfs_made(&xfs(gib + 4095, gib)), made(1, gib, gib));
+    assert_eq!(mkfs_xfs("/dev/x", &xfs(gib + 4096, gib), None)[0], "mkfs.xfs");
+    assert_eq!(xfs_one_group_left(&xfs(gib + 4096, gib), None), None);
+    // One group bigger than its filesystem is made its size, behind them.
+    assert_eq!(xfs_one_group_left(&with_log(gib, 2 * gib, 16384), None), None);
+    // Whole groups, and the least growfs leaves (64 blocks).
+    assert_eq!(xfs_made(&xfs(4 * gib, gib)), made(4, 4 * gib, gib));
+    assert_eq!(xfs_made(&xfs(3 * gib + 64, gib)), made(3, 3 * gib, gib));
+    // At 1 KiB, 16 MiB is 16384 blocks.
+    let kib = |n: u64| crate::json::parse(&format!(r#"{{"block_size":1024,"blocks":{n},"ag_blocks":1048576}}"#)).unwrap();
+    assert_eq!(xfs_made(&kib(1_064_959)), made(1, 1_048_576, 1_048_576));
+    assert_eq!(xfs_made(&kib(1_064_960)), made(2, 1_064_960, 1_048_576));
+    // One group past its filesystem: made the filesystem's size.
+    let past = crate::json::parse(r#"{"block_size":4096,"blocks":4096,"ag_count":1,"ag_blocks":8192}"#).unwrap();
+    assert_eq!(xfs_made(&past), made(1, 4096, 4096));
+    // Nothing known of what mkfs.xfs makes: no sizes, or a group past more
+    // than one.
+    for c in [
+        r#"{"block_size":4096,"ag_count":1}"#,
+        r#"{"block_size":4096,"blocks":4096}"#,
+        r#"{"block_size":0,"blocks":4096,"ag_blocks":4096}"#,
+        r#"{"block_size":4096,"blocks":4096,"ag_count":2,"ag_blocks":8192}"#,
+    ] {
+        assert_eq!(xfs_made(&crate::json::parse(c).unwrap()), None, "{c}");
+    }
+}
+
+/// 300 MiB is mkfs.xfs's least for the size it makes, without the last group
+/// that it leaves out (F3 of 904f1d11's review): 305 MiB in groups of 99 MiB
+/// is 297 MiB, made behind fstests' variables, and 313 MiB, 303 of them
+/// made, without.  One group left of 296 MiB is made behind them too, no
+/// longer refused; one of 300 MiB is as before.
+#[test]
+fn an_xfs_that_falls_under_300_mib_gets_fstests_variables() {
+    let mib = 256; // of 4 KiB blocks
+    for (blocks, ag, made, env, refused) in [
+        (305 * mib, 99 * mib, 297 * mib, true, false),
+        (313 * mib, 101 * mib, 303 * mib, false, false),
+        (310 * mib, 100 * mib, 300 * mib, false, false),
+        (299 * mib, 75 * mib, 299 * mib, true, false),
+        (304 * mib, 296 * mib, 296 * mib, true, false),
+        (308 * mib, 300 * mib, 300 * mib, false, true),
+    ] {
+        let c = crate::json::parse(&format!(
+            r#"{{"block_size":4096,"blocks":{blocks},"ag_count":{},"ag_blocks":{ag},"log_blocks":16384,"stripe_unit":0,"stripe_width":0}}"#,
+            u64::div_ceil(blocks, ag)
+        ))
+        .unwrap();
+        assert_eq!(xfs_made(&c).map(|m| m.blocks), Some(made), "{blocks}/{ag}");
+        for logdev in [None, Some("/dev/y")] {
+            let cmd = mkfs_xfs("/dev/x", &c, logdev);
+            assert_eq!(cmd[..4] == XFS_TEST_ENV, env, "{blocks}/{ag}: {cmd:?}");
+            // The dump's size: mkfs.xfs leaves the group out itself.
+            assert!(cmd.join(" ").contains(&format!(" -d size={},agsize={}", blocks * 4096, ag * 4096)), "{cmd:?}");
+            assert_eq!(xfs_one_group_left(&c, logdev).is_some(), refused, "{blocks}/{ag}");
+        }
+    }
+}
+
+/// The room mkfs.xfs leaves an internal log (`xfs_log_room`; F2 of the
+/// review of a2d4dc7c5), against the figures mkfs.xfs 6.13.0 and 6.18.0
+/// gave (dry runs, and real runs for the short last group): the most each
+/// took, one more refused.
+#[test]
+fn xfs_log_room_is_mkfs_xfs_own() {
+    let room = |b: u64, sect: u64, inode: u64, feats: &str, n: u64, ag: u64, su: u64| {
+        let c = crate::json::parse(&format!(
+            r#"{{"block_size":{b},"sector_size":{sect},"inode_size":{inode},"blocks":{n},"ag_blocks":{ag},"stripe_unit":{su},"stripe_width":{},"features":[{feats}]}}"#,
+            2 * su
+        ))
+        .unwrap();
+        xfs_log_room(&c).expect("a room")
+    };
+    let v5 = r#""crc","finobt","reflink","sparse""#;
+    let rmap = r#""crc","finobt","rmapbt","reflink","sparse""#;
+    // One group of 16 MiB at 4 KiB, its log in group 0: "internal log size
+    // 4060 too large, must be less than 4053".
+    let r = room(4096, 512, 512, v5, 4096, 4096, 0);
+    assert_eq!((r.group, r.group_blocks, r.room), (0, 4096, 4053));
+    assert_eq!(room(4096, 512, 512, rmap, 4096, 4096, 0).room, 4052);
+    // A 1 MiB stripe unit: twice it for the root inode chunk ("must be less
+    // than 3573"); 256 KiB, 128 blocks of a 64 MiB group.
+    assert_eq!(room(4096, 512, 512, v5, 4096, 4096, 256).room, 3573);
+    assert_eq!(room(4096, 512, 512, v5, 16384, 16384, 64).room, 16245);
+    // 4 KiB sectors: 3 blocks more of headers ("max log size 4082" before
+    // the root chunk's 32).
+    assert_eq!(room(4096, 4096, 512, v5, 4096, 4096, 0).room, 4050);
+    // Bigger inodes, a bigger root chunk: 1024 and 2048 bytes in 32 MiB.
+    assert_eq!(room(4096, 512, 1024, v5, 8192, 8192, 0).room, 8117);
+    assert_eq!(room(4096, 512, 2048, v5, 8192, 8192, 0).room, 8053);
+    // In group 1 of 3 (64 MiB groups) or 2 of 4: no root chunk.
+    let r = room(4096, 512, 512, v5, 3 * 16384, 16384, 0);
+    assert_eq!((r.group, r.group_blocks, r.room, r.fits), (1, 16384, 16373, 16378));
+    assert_eq!(room(4096, 512, 512, rmap, 4 * 16384, 16384, 0).room, 16372);
+    // v4 (no crc): 256-byte inodes by default, and no btree roots more.
+    let v4 = |b: u64, n: u64, ag: u64| {
+        xfs_log_room(&crate::json::parse(&format!(r#"{{"block_size":{b},"blocks":{n},"ag_blocks":{ag}}}"#)).unwrap()).expect("a room").room
+    };
+    assert_eq!(v4(4096, 4096, 4096), 4071);
+    assert_eq!(v4(4096, 2 * 16384, 16384), 16375);
+    assert_eq!(v4(1024, 16384, 16384), 16310);
+    // 64 KiB blocks: 64 inodes of 1024 bytes are a block.
+    assert_eq!(room(65536, 512, 1024, r#""crc""#, 4096, 4096, 0).room, 4083);
+    assert_eq!(room(65536, 512, 1024, r#""crc""#, 3 * 4096, 4096, 0).room, 4087);
+    // The short last group of two holds the log: past its headers, 6
+    // blocks here (7 with rmapbt), mkfs.xfs fails writing it ("Metadata
+    // corruption detected ... xfs_agf").
+    let r = room(4096, 512, 512, v5, 16384 + 5120, 16384, 0);
+    assert_eq!((r.group, r.group_blocks, r.room, r.fits), (1, 5120, 16373, 5114));
+    assert_eq!(room(4096, 512, 512, rmap, 8192 + 4096, 8192, 0).fits, 4089);
+    // A group mkfs.xfs rounds to the stripe unit isn't the one it makes.
+    let c = crate::json::parse(r#"{"block_size":4096,"blocks":36000,"ag_blocks":12000,"stripe_unit":64,"stripe_width":128}"#).unwrap();
+    assert_eq!(xfs_log_room(&c), None);
+}
+
+/// tests/fixtures/chimera-xfs-ag-past-fs.json's root XFS, vda3 (13 GiB,
+/// 3407616 blocks), as one or two whole groups and a 10 MiB group after
+/// them, as `xfs_growfs` leaves it (F3 of the review of a2d4dc7c5): the plan
+/// says mkfs.xfs leaves that group out.  The one whole group left mkfs.xfs
+/// makes only behind fstests' variables: where its log under 64 MiB sets
+/// them, the plan says so; where nothing does, mkfs.xfs would refuse it
+/// after the wipe, and the plan refuses it (`xfs_short_last_group`).
+#[test]
+fn an_xfs_last_group_under_16_mib_is_said_to_be_left_out_or_refused() {
+    let past = include_str!("../../../tests/fixtures/chimera-xfs-ag-past-fs.json");
+    let with = |count: u64, ag: u64, log: u64| {
+        past.replacen(r#""ag_count": 1"#, &format!(r#""ag_count": {count}"#), 1)
+            .replacen(r#""ag_blocks": 3670016"#, &format!(r#""ag_blocks": {ag}"#), 1)
+            .replacen(r#""log_blocks": 16384"#, &format!(r#""log_blocks": {log}"#), 1)
+    };
+    let stub = "vda3: its XFS ends in an allocation group of 10 MiB (2560 blocks), under the 16 MiB mkfs.xfs makes a group of (xfs_growfs leaves one, growing or shrinking a filesystem in place); mkfs.xfs leaves it out";
+    for (count, ag, log, env, note) in [
+        (2, 3_405_056, 2560, true, "so the restored XFS is 13 GiB (3405056 blocks) in one group, not the source's 13 GiB (3407616 blocks) in 2 groups"),
+        (3, 1_702_528, 16384, false, "so the restored XFS is 13 GiB (3405056 blocks) in 2 groups, not the source's 13 GiB (3407616 blocks) in 3 groups"),
+    ] {
+        let json = with(count, ag, log);
+        assert!(crate::load::sizes::problems(&crate::json::parse(&json).unwrap()).is_empty(), "{count}");
+        let b = built_from(&json, &[]);
+        assert!(b.problems.is_empty(), "{count}: {:?}", b.problems);
+        let note = format!("{stub}, {note}");
+        assert_eq!(b.notes.iter().filter(|n| **n == note).count(), 1, "{count}: {:?}", b.notes);
+        let format = text(b.stage(Stage::Format));
+        let mkfs: Vec<&str> = format.lines().filter(|l| l.contains("mkfs.xfs")).collect();
+        assert_eq!(mkfs.len(), 1, "{format}");
+        assert_eq!(mkfs[0].starts_with("env TEST_DIR=1 TEST_DEV=1 QA_CHECK_FS=xfs mkfs.xfs "), env, "{}", mkfs[0]);
+        // The dump's size: mkfs.xfs leaves the group out itself.
+        assert!(mkfs[0].contains(&format!(" -d size=13957595136,agsize={} ", ag * 4096)), "{}", mkfs[0]);
+    }
+    // One whole group left, and its 64 MiB log sets no variables.
+    let b = built_from(&with(2, 3_405_056, 16384), &[]);
+    let coded = b.coded_problems();
+    let refused: Vec<_> = coded.iter().collect();
+    assert_eq!(refused.len(), 1, "{:?}", b.problems);
+    assert_eq!((refused[0].code, refused[0].str_field("what")), (ProblemCode::Unsupported, Some("xfs_short_last_group")));
+    assert_eq!(
+        refused[0].text,
+        format!("{stub}, and refuses the one group of 13 GiB (3405056 blocks) left (\"Filesystem must have at least 2 superblocks for redundancy!\") once the disk is wiped: bko-holt load can't make this XFS, so it can't restore this filesystem")
+    );
+    assert!(!b.notes.iter().any(|n| n.contains("mkfs.xfs leaves it out")), "{:?}", b.notes);
+    // A last group of 16 MiB is made: no note.
+    let b = built_from(&with(3, (3_407_616 - 4096) / 2, 16384), &[]);
+    assert!(b.problems.is_empty(), "{:?}", b.problems);
+    assert!(!b.notes.iter().any(|n| n.contains("mkfs.xfs leaves it out")), "{:?}", b.notes);
 }
 
 /// PCLinuxOS's ESP (mkfs.vfat of dosfstools 3.0.28) has a FAT of 571
@@ -2671,6 +3177,56 @@ fn mkfs_fat_unaligned_takes_the_sources_geometry() {
         mkfs_fat("/dev/vdb1", &crate::json::parse(&aligned).unwrap()).join(" "),
         "mkfs.fat -F 32 -i A99CC32B -S 512 -s 8 -f 2 -R 32 -h 4096 -g 16/32 -M 0xf8 /dev/vdb1"
     );
+}
+
+/// The review of the whole-disk FAT (V1, 2026-12-23): a FAT on a whole disk
+/// is told its size in KiB, and mkfs.fat 4.2 adds the disk's own odd
+/// 512-byte sector to it (and, without `-a`, rounds down to whole tracks),
+/// so the size it is told comes out as the source's `total_sectors` on
+/// that disk, never past it.  Rounded up (as before), a FAT of 1000003
+/// sectors made with `-a` came out 1000005 on a disk of 1000003.  Where no
+/// size can give the count, the plan says so.  The sizes and what
+/// dosfstools 4.2 makes of them were checked on image files on Bigfoot.
+#[test]
+fn mkfs_fat_on_a_whole_disk_has_the_sources_count() {
+    let kib = |total: u64, fat: u64, geo: &str, disk: Option<u64>| {
+        let c = format!(
+            r#"{{"fat_bits":32,"bytes_per_sector":512,"sectors_per_cluster":8,"fats":2,"fat_sectors":{fat},"reserved_sectors":32,"hidden_sectors":0,"total_sectors":{total}{geo},"mbr":{{"disk_signature":"5a3cf017","entries":[]}}}}"#
+        );
+        let c = crate::json::parse(&c).unwrap();
+        mkfs_fat_on("/dev/sdr", &c, disk.map(|d| d * 512)).map(|a| {
+            assert_eq!(a[..2], ["mkfs.fat", "-I"], "{a:?}");
+            let at = a.iter().position(|x| x == "/dev/sdr").unwrap();
+            assert_eq!(a.len(), at + 2, "{a:?}");
+            a[at + 1].parse::<u64>().unwrap()
+        })
+    };
+    let geo = r#","heads":16,"sectors_per_track":63"#;
+    // Unaligned (-a, its FAT no whole clusters): nothing rounded.  1000003
+    // sectors: 500001 KiB and the disk's odd sector, on a disk with one.
+    for disk in [None, Some(1_000_003), Some(2_000_001)] {
+        assert_eq!(kib(1_000_003, 1023, geo, disk), Ok(500_001), "{disk:?}");
+    }
+    assert_eq!(kib(1_000_004, 1023, geo, Some(2_000_000)), Ok(500_002));
+    // On a disk with no odd sector it is 1000002 or 1000004, never 1000003.
+    let e = kib(1_000_003, 1023, geo, Some(2_000_000)).unwrap_err();
+    assert!(e.contains("1000002 or 1000004 sectors, not 1000003"), "{e}");
+    assert!(kib(1_000_004, 1023, geo, Some(2_000_001)).is_err());
+    // Aligned, of whole 63-sector tracks: one sector more where the disk
+    // has no odd one, which mkfs.fat rounds off again.
+    assert_eq!(kib(999_999, 1024, geo, Some(999_999)), Ok(499_999));
+    assert_eq!(kib(999_999, 1024, geo, Some(2_000_000)), Ok(500_000));
+    assert_eq!(kib(999_999, 1024, geo, Some(2_000_001)), Ok(499_999));
+    // A prime count, no geometry in the dump: 1 sector to a track, which
+    // rounds nothing off.
+    assert_eq!(kib(1_000_003, 1024, "", Some(1_000_003)), Ok(500_001));
+    assert!(kib(1_000_003, 1024, "", Some(2_000_000)).is_err());
+    // A disk smaller than the FAT.
+    assert!(kib(1_000_003, 1023, geo, Some(999_999)).is_err());
+    // A FAT in a partition is told no size.
+    let part = r#"{"fat_bits":32,"bytes_per_sector":512,"sectors_per_cluster":8,"fat_sectors":1023,"total_sectors":1000003}"#;
+    let a = mkfs_fat_on("/dev/sdr1", &crate::json::parse(part).unwrap(), Some(1 << 40)).unwrap();
+    assert_eq!(a.last().map(String::as_str), Some("/dev/sdr1"));
 }
 
 /// OG4 C-LOAD (H7-09's -M, Linux): a FAT's media byte other than 0xf8 goes
@@ -5533,7 +6089,7 @@ fn btrfs_unlisted_subvolumes_from_its_mounts() {
     );
     assert_eq!(f.matches("btrfs subvolume create").count(), 2, "{f}");
     let n = b.notes.join("\n");
-    assert!(n.contains("doesn't list its subvolumes (its dump couldn't run btrfs); made are those its mounts name, home, nix"), "{n}");
+    assert!(n.contains("doesn't list its subvolumes (its dump couldn't read them); made are those its mounts name, home, nix"), "{n}");
     // A layout that lists none (an empty list) makes none.
     let b = built_from(&nixos_top_level("[]"), &[]);
     assert!(!text(b.stage(Stage::Format)).contains("subvolume create"));
@@ -7479,6 +8035,9 @@ fn leap16_uefi_grub_through_shim() {
     let entry = r#"{"number": "0001", "description": "opensuse-secureboot", "file": "\\EFI\\opensuse\\shim.efi", "partition": {"device": "vda1"}}"#;
     let j = sample::bios_mbr()
         .replace(r#""id": "debian", "version_id": "13""#, r#""id": "opensuse-leap", "version_id": "16.1""#)
+        // This bko-holt's dump: its package list is the source's own
+        // (`foreign_package_list`).
+        .replace(r#""boot": {"#, r#""boot": {"package_db": "rpm", "#)
         .replace(r#""firmware": {"mode": "bios"}"#, r#""firmware": {"mode": "uefi"}"#)
         .replace(r#""loader": {"name": "grub", "firmware": "bios", "via_shim": false}"#, r#""loader": {"name": "grub", "firmware": "uefi", "via_shim": true}"#)
         .replace(r#""efi": null,"#, &format!(r#""efi": {{"entries": [{entry}], "boot_current": "0001", "boot_order": ["0001"]}}, "esps": [],"#))
@@ -7545,6 +8104,7 @@ fn leap16_uefi_grub_through_shim() {
         note_codes: vec![],
         closers: vec![],
         openers: vec![],
+        undo: vec![],
         kept: vec![],
         pools: vec![],
         filesystems: vec![],
@@ -7571,8 +8131,8 @@ fn leap16_uefi_grub_through_shim() {
         zfs_stale: vec![],
         md_left_out: vec![],
         unbacked: vec![],
+        closed: vec![],
         noauto_btrfs: BTreeMap::new(),
-        btrfs_left_out: BTreeMap::new(),
         left_empty_paths: vec![],
     };
     assert_eq!(b.bootloader_id(), "opensuse");
@@ -7632,6 +8192,9 @@ fn almalinux10_uefi_grub_through_shim() {
     let entry = r#"{"number": "0002", "description": "AlmaLinux", "file": "\\EFI\\almalinux\\shimx64.efi", "partition": {"device": "vda1"}}"#;
     let j = sample::bios_mbr()
         .replace(r#""id": "debian", "version_id": "13""#, r#""id": "almalinux", "version_id": "10.3""#)
+        // This bko-holt's dump: its package list is the source's own
+        // (`foreign_package_list`).
+        .replace(r#""boot": {"#, r#""boot": {"package_db": "rpm", "#)
         .replace(r#""firmware": {"mode": "bios"}"#, r#""firmware": {"mode": "uefi"}"#)
         .replace(r#""loader": {"name": "grub", "firmware": "bios", "via_shim": false}"#, r#""loader": {"name": "grub", "firmware": "uefi", "via_shim": true}"#)
         .replace(r#""efi": null,"#, &format!(r#""efi": {{"entries": [{entry}], "boot_current": "0002", "boot_order": ["0002"]}}, "esps": [],"#))
@@ -7877,6 +8440,344 @@ fn debian_grub_removable_script_runs() {
         std::fs::read_to_string(format!("{t}/grubx64.efi")).unwrap(),
         "grub\n"
     );
+}
+
+/// zfs-vdev-devid (docs/design/zfs-vdev-devid.md): which pools are
+/// imported again by a scan.  A source vdev with a `devid` or `phys_path`
+/// (a non-empty string), in its labels' tree or in `zpool status -j`'s,
+/// at any depth (a mirror's children): yes; none, or null or empty: no.
+#[test]
+fn zfs_records_dev_strs_decides_from_the_dump() {
+    let p = |j: &str| crate::json::parse(j).unwrap();
+    let label = |vdev: &str| p(&format!(r#"{{"name":"tank","top_level_vdevs":[{vdev}]}}"#));
+    let none = p(r#"{"name":"tank","vdevs":{"vdevs":{"tank":{"vdevs":{"/dev/vda3":{"path":"/dev/vda3"}}}}}}"#);
+    let cases: [(Option<Value>, &Value, bool); 9] = [
+        (None, &none, false),
+        (Some(label(r#"{"type":"disk","path":"/dev/vda3"}"#)), &none, false),
+        (Some(label(r#"{"type":"disk","path":"/dev/vda3","devid":null,"phys_path":null}"#)), &none, false),
+        (Some(label(r#"{"type":"disk","path":"/dev/vda3","devid":"","phys_path":""}"#)), &none, false),
+        (Some(label(r#"{"type":"disk","path":"/dev/mapper/v","devid":"dm-uuid-CRYPT-LUKS2-a-v"}"#)), &none, true),
+        (Some(label(r#"{"type":"disk","path":"/dev/mapper/v","phys_path":"/dev/disk/by-uuid/7"}"#)), &none, true),
+        (
+            Some(label(r#"{"type":"mirror","children":[{"type":"disk","path":"/dev/vda3"},{"type":"disk","path":"/dev/vdb3","devid":"ata-X-part3"}]}"#)),
+            &none,
+            true,
+        ),
+        (None, &p(r#"{"name":"tank","vdevs":{"vdevs":{"tank":{"vdevs":{"/dev/vda3":{"path":"/dev/vda3","phys_path":"pci-0000:00:05.0"}}}}}}"#), true),
+        (None, &p(r#"{"name":"tank","vdevs":{"vdevs":{"tank":{"vdevs":{"/dev/vda3":{"path":"/dev/vda3","devid":null}}}},"spares":null}}"#), false),
+    ];
+    for (i, (l, pool, want)) in cases.iter().enumerate() {
+        assert_eq!(records_dev_strs(l.as_ref(), pool), *want, "case {i}");
+    }
+}
+
+/// V (a dump) with DEVID and PHYS set on its pool labels' first top-level
+/// vdev of pool POOL (at PATH below it: a mirror's child), and on the
+/// matching leaf in `zpool status -j`'s tree.
+fn with_dev_strs(v: &mut Value, pool: &str, path: &[&str], devid: &str, phys: &str) {
+    let labels = at_mut(v, &["storage", "zfs", "pools_from_labels"]);
+    let Value::Arr(ls) = labels else { panic!() };
+    let l = ls
+        .iter_mut()
+        .find(|l| l.get("name").and_then(Value::as_str) == Some(pool))
+        .unwrap();
+    let leaf = at_mut(l, &[&["top_level_vdevs", "0"][..], path].concat());
+    let Value::Obj(o) = leaf else { panic!() };
+    o.retain(|(k, _)| k != "devid" && k != "phys_path");
+    o.push(("devid".into(), devid.into()));
+    o.push(("phys_path".into(), phys.into()));
+}
+
+/// zfs-vdev-devid: on Linux, a pool whose source vdevs record a `devid` or
+/// `phys_path` is, after its reguid and its own dataset's unmount, exported
+/// (udev shown its devices again, settled) and imported again by a scan
+/// of its own devices, as open imports it (by its GUID, -N, cachefile=none,
+/// under the source's hostid, F6): a cache-file import (the restored
+/// system's first) never writes them.  The rest of the plan as before; a
+/// pool without them, or FreeBSD's, as before.
+#[test]
+fn zfs_pool_with_source_devids_is_imported_again_by_a_scan() {
+    let j = std::fs::read_to_string(concat!(
+        env!("CARGO_MANIFEST_DIR"),
+        "/tests/corpus/debian13-zfs/src.json"
+    ))
+    .unwrap();
+    let src = crate::json::parse(&j).unwrap();
+    let h = src
+        .at(&["storage", "zfs", "pools_from_labels", "0", "hostid"])
+        .and_then(Value::as_u64)
+        .unwrap();
+    let g = src
+        .at(&["storage", "zfs", "pools_from_labels", "0", "pool_guid"])
+        .and_then(Value::as_str)
+        .unwrap()
+        .to_string();
+    let before = built_from(&j, &[]);
+    let asm0 = text(before.stage(Stage::Assemble));
+    assert!(!asm0.contains("zpool export") && !asm0.contains("zpool import"), "{asm0}");
+    let mut v = src.clone();
+    with_dev_strs(&mut v, "rpool", &[], "virtio-bkodisk-part3", "virtio-pci-0000:00:05.0");
+    let b = built_from(&v.compact(), &[]);
+    let asm = text(b.stage(Stage::Assemble));
+    let lines: Vec<&str> = asm.lines().collect();
+    let at = |w: &str| lines.iter().position(|l| l.contains(w)).unwrap_or_else(|| panic!("{w}: {asm}"));
+    let (reguid, unmount, export, import) = (
+        at(&format!("zpool reguid -g {g} rpool")),
+        at("zfs unmount"),
+        at("zpool export rpool"),
+        at("zpool import "),
+    );
+    assert!(reguid < unmount && unmount < export && export < import, "{asm}");
+    let ex = lines[export];
+    assert!(ex.contains("until udevadm settle; zpool export rpool; do"), "{ex}");
+    assert!(ex.contains("; udevadm trigger --action=change /dev/vdb3 || echo \"warning: udevadm trigger failed"), "{ex}");
+    assert!(ex.ends_with("; udevadm settle || echo \"warning: udevadm settle failed, so the pool'\\''s vdevs may get no devid or phys_path\" >&2'"), "{ex}");
+    let im = lines[import];
+    assert!(
+        im.contains(&format!("zpool import -f -N -o cachefile=none -R /mnt/bko-target -d /dev/vdb3 {g} 9>&-")),
+        "{im}"
+    );
+    assert!(im.starts_with("sh -c 'zpool list -H -o name rpool >/dev/null 2>&1 && exit 0; ho=; pb() { "), "{im}");
+    assert!(im.contains(&format!("{{ echo {h} > /sys/module/spl/parameters/spl_hostid; }}")), "{im}");
+    assert!(asm.contains("# ZFS pool rpool: imported again by a scan of its own devices, nothing mounted, so that its vdevs' labels and the restored zpool.cache record their devid and phys_path"), "{asm}");
+    assert!(b.stage(Stage::Assemble).iter().filter(|c| c.warns).count() >= 3);
+    // The same import as open's, why aside.
+    let open = text(b.stage(Stage::Open));
+    assert!(open.lines().any(|l| l == im), "{open}\n{im}");
+    // Nothing else changed: the plan is the one before, with the two steps.
+    let strip = |cs: &[Cmd]| -> Vec<String> {
+        cs.iter()
+            .map(Cmd::shell)
+            .filter(|c| !c.contains("zpool export rpool") && !c.contains("zpool import "))
+            .collect()
+    };
+    for st in [Stage::Partition, Stage::Assemble, Stage::Format, Stage::Mount, Stage::Boot, Stage::Close, Stage::Open] {
+        assert_eq!(strip(before.stage(st)), strip(b.stage(st)), "{st:?}");
+    }
+    assert_eq!(b.stage(Stage::Assemble).len(), before.stage(Stage::Assemble).len() + 2);
+    // FreeBSD: no rescan (its ZFS writes no such strings this way).
+    let mut f = v.clone();
+    if let Value::Obj(o) = at_mut(&mut f, &["os"]) {
+        o.retain(|(k, _)| k != "family");
+        o.push(("family".into(), "freebsd".into()));
+    }
+    let fb = text(built_from(&f.compact(), &[]).stage(Stage::Assemble));
+    assert!(!fb.contains("zpool export") && !fb.contains("zpool import"), "{fb}");
+}
+
+/// zfs-vdev-devid with more than one pool (Ubuntu's bpool and rpool): only
+/// the pool whose source vdevs record them is imported again; and with a
+/// mirror whose root is an encryption root (ubuntu26-zfsmirror): each of
+/// its devices shown to udev and named to the import, and its key loaded
+/// again after, before the datasets below it are made.
+#[test]
+fn zfs_rescan_is_per_pool_and_loads_the_roots_key() {
+    let j = std::fs::read_to_string(concat!(
+        env!("CARGO_MANIFEST_DIR"),
+        "/tests/corpus/ubuntu26-zfs/src.json"
+    ))
+    .unwrap();
+    let mut v = crate::json::parse(&j).unwrap();
+    with_dev_strs(&mut v, "rpool", &[], "", "/dev/disk/by-uuid/1");
+    let asm = text(built_from(&v.compact(), &[]).stage(Stage::Assemble));
+    assert!(asm.contains("zpool export rpool;"), "{asm}");
+    assert!(!asm.contains("zpool export bpool"), "{asm}");
+    assert_eq!(asm.matches("zpool import ").count(), 1, "{asm}");
+    assert!(asm.contains(" -d /dev/vdb4 "), "{asm}");
+    assert!(!asm.contains(" -d /dev/vdb2 "), "{asm}");
+
+    let mut v = crate::json::parse(&zfsmirror_json()).unwrap();
+    with_dev_strs(&mut v, "rpool", &["children", "1"], "virtio-b-part3", "");
+    let b = zfsmirror_built(&v.compact(), &[("vda", "sdq"), ("vdb", "sdr")]);
+    let asm = text(b.stage(Stage::Assemble));
+    let lines: Vec<&str> = asm.lines().collect();
+    let at = |w: &str| lines.iter().position(|l| l.contains(w)).unwrap_or_else(|| panic!("{w}: {asm}"));
+    let (export, import, key) = (at("zpool export rpool"), at("zpool import "), at("zfs load-key -L "));
+    assert!(lines[export].contains("udevadm trigger --action=change /dev/sdq3 /dev/sdr3 ||"), "{}", lines[export]);
+    assert!(lines[import].contains(" -d /dev/sdq3 -d /dev/sdr3 "), "{}", lines[import]);
+    assert!(export < import && import < key, "{asm}");
+    assert!(lines[key].contains(&format!("keystatus rpool)\" = available ] || zfs load-key -L file://{RUN_DIR}/keys/rpool rpool")), "{}", lines[key]);
+    // Before any dataset below the root is made.
+    let first_child = at("zfs create ");
+    assert!(key < first_child, "{asm}");
+}
+
+/// zfs-vdev-devid review: the rescan's first step fails only when the
+/// export does.  udev's trigger and settle after it (udevadm missing, or
+/// its queue busy past settle's timeout) are warnings, so an exported pool
+/// always goes on to the import; an export that keeps failing (busy) ends
+/// the step 1, after settled_loop's tries, the pool still imported.
+#[test]
+fn zfs_rescan_export_step_fails_only_on_the_export() {
+    let mut v = corpus_dump("debian13-zfs");
+    with_dev_strs(&mut v, "rpool", &[], "virtio-bkodisk-part3", "");
+    let b = built_from(&v.compact(), &[]);
+    let script = b
+        .stage(Stage::Assemble)
+        .iter()
+        .find(|c| c.argv.len() == 3 && c.argv[2].contains("zpool export rpool"))
+        .map(|c| c.argv[2].clone())
+        .unwrap();
+    let t = crate::testutil::TempDir::new("zfs-rescan-export");
+    let (r, tmp) = (t.path().join("root"), t.path().join("tmp"));
+    std::fs::create_dir_all(&r).unwrap();
+    let log = t.path().join("calls");
+    let rec = |ret: &str| format!("echo \"$(basename \"$0\") $*\" >> {}; {ret}", log.display());
+    // udevadm fails every time (settle and trigger); the export works.
+    let udev_fails = fakes(
+        t.path(),
+        &[("udevadm", rec("exit 1")), ("zpool", rec("exit 0")), ("sleep", ":".into())],
+    );
+    for sh in shells() {
+        let _ = std::fs::remove_file(&log);
+        let o = run_script_in(&sh, &script, &udev_fails, &r, &tmp, None);
+        let err = String::from_utf8_lossy(&o.stderr);
+        assert!(o.status.success(), "{sh:?}: {err}");
+        assert!(err.contains("warning: udevadm trigger failed"), "{sh:?}: {err}");
+        assert!(err.contains("warning: udevadm settle failed"), "{sh:?}: {err}");
+        let calls = std::fs::read_to_string(&log).unwrap();
+        assert_eq!(calls.matches("zpool export rpool").count(), 1, "{calls}");
+        assert!(calls.trim_end().ends_with("udevadm settle"), "{calls}");
+    }
+    // The export fails every try: the step fails, and runs no udev step after.
+    let busy = fakes(
+        t.path(),
+        &[("udevadm", rec("exit 0")), ("zpool", rec("exit 1")), ("sleep", ":".into())],
+    );
+    let _ = std::fs::remove_file(&log);
+    let o = run_script(&script, &busy, &r, &tmp, None);
+    assert_eq!(o.status.code(), Some(1));
+    let calls = std::fs::read_to_string(&log).unwrap();
+    assert_eq!(calls.matches("zpool export rpool").count(), 5, "{calls}");
+    assert!(!calls.contains("udevadm trigger"), "{calls}");
+}
+
+/// zfs-vdev-devid review, the rescan's import in its other forms: (a) a
+/// pool renamed here (the system load runs on has an rpool) is imported
+/// as `-t GUID HERE`, its root's key loaded under HERE, and both come
+/// before the `zfs set mountpoint=/NAME HERE` of a pool whose own
+/// mountpoint isn't local; (b) with no pool GUID in the dump it is imported
+/// by its name; (c) with no source hostid, with no F6 wrapper.
+#[test]
+fn zfs_rescan_import_renamed_no_guid_no_hostid() {
+    let lines_of = |b: &Built| text(b.stage(Stage::Assemble));
+    let find = |asm: &str, w: &str| -> usize {
+        asm.lines().position(|l| l.contains(w)).unwrap_or_else(|| panic!("{w}: {asm}"))
+    };
+    // (a)
+    let mut v = crate::json::parse(&zfsmirror_json()).unwrap();
+    with_dev_strs(&mut v, "rpool", &[], "virtio-a-part3", "");
+    let g = v
+        .at(&["storage", "zfs", "pools_from_labels", "0", "pool_guid"])
+        .and_then(Value::as_str)
+        .unwrap()
+        .to_string();
+    if let Value::Arr(ds) = at_mut(&mut v, &["storage", "zfs", "tools", "datasets"]) {
+        let root = ds
+            .iter_mut()
+            .find(|d| d.get("name").and_then(Value::as_str) == Some("rpool"))
+            .unwrap();
+        *at_mut(root, &["properties", "mountpoint", "source"]) = "default".into();
+    }
+    let l = Layout::from_json(v).unwrap();
+    let Ok(crate::load::Parsed::Run(o)) = crate::load::parse_args(&["l.json".to_string()]) else {
+        unreachable!()
+    };
+    let m = Mapping {
+        pairs: vec![("vda".into(), "sdq".into()), ("vdb".into(), "sdr".into())],
+        pool_names: vec![("rpool".into(), "rpool_bko".into())],
+        ..Mapping::default()
+    };
+    let b = build(&l, &o, &m);
+    let asm = lines_of(&b);
+    let (export, import, key, set_mp) = (
+        find(&asm, "zpool export rpool_bko;"),
+        find(&asm, "zpool import "),
+        find(&asm, "zfs load-key -L "),
+        find(&asm, "zfs set mountpoint=/rpool rpool_bko"),
+    );
+    assert!(export < import && import < key && key < set_mp, "{asm}");
+    let al: Vec<&str> = asm.lines().collect();
+    assert!(al[import].starts_with("sh -c 'zpool list -H -o name rpool_bko >/dev/null 2>&1 && exit 0; "), "{}", al[import]);
+    assert!(al[import].contains(&format!(" -d /dev/sdq3 -d /dev/sdr3 -t {g} rpool_bko 9>&-")), "{}", al[import]);
+    assert!(al[key].ends_with(&format!("zfs load-key -L file://{RUN_DIR}/keys/rpool rpool_bko'")), "{}", al[key]);
+    assert!(!asm.contains("zpool export rpool;") && !asm.contains(" rpool'\n"), "{asm}");
+
+    // (b) and (c), on debian13-zfs.
+    let base = || {
+        let mut v = corpus_dump("debian13-zfs");
+        with_dev_strs(&mut v, "rpool", &[], "virtio-bkodisk-part3", "");
+        v
+    };
+    let import_of = |v: &Value| -> String {
+        let asm = lines_of(&built_from(&v.compact(), &[]));
+        asm.lines()
+            .find(|l| l.contains("zpool import "))
+            .unwrap_or_else(|| panic!("{asm}"))
+            .to_string()
+    };
+    let mut no_guid = base();
+    if let Value::Obj(o) = at_mut(&mut no_guid, &["storage", "zfs", "pools_from_labels", "0"]) {
+        o.retain(|(k, _)| k != "pool_guid");
+    }
+    if let Value::Obj(o) = at_mut(&mut no_guid, &["storage", "zfs", "tools", "imported_pools", "0", "properties"]) {
+        o.retain(|(k, _)| k != "guid");
+    }
+    let asm = lines_of(&built_from(&no_guid.compact(), &[]));
+    assert!(!asm.contains("zpool reguid"), "{asm}");
+    let im = import_of(&no_guid);
+    assert!(im.contains(" -d /dev/vdb3 rpool 9>&-"), "{im}");
+    assert!(im.contains("/sys/module/spl/parameters/spl_hostid"), "{im}");
+
+    let mut no_hostid = base();
+    without_label_hostid(&mut no_hostid);
+    let g = no_hostid
+        .at(&["storage", "zfs", "pools_from_labels", "0", "pool_guid"])
+        .and_then(Value::as_str)
+        .unwrap()
+        .to_string();
+    assert_eq!(
+        import_of(&no_hostid),
+        format!("sh -c 'zpool list -H -o name rpool >/dev/null 2>&1 || zpool import -f -N -o cachefile=none -R /mnt/bko-target -d /dev/vdb3 {g}'")
+    );
+}
+
+/// zfs-vdev-devid review: a pool's spare or cache device is shown to udev
+/// and named to the import with its other devices.  (A file vdev isn't
+/// planned at all: `leaf` refuses a path that isn't a layout device.)
+#[test]
+fn zfs_rescan_names_spare_and_cache_devices() {
+    for k in ["spares", "l2cache"] {
+        let mut v = corpus_value("proxmox9-mirror");
+        without_label_hostid(&mut v);
+        let pool = at_mut(&mut v, &["storage", "zfs", "tools", "imported_pools", "0", "vdevs"]);
+        *at_mut(pool, &["vdevs", "rpool", "vdevs"]) = crate::json::parse(
+            r#"{"/dev/vda3": {"name": "/dev/vda3", "vdev_type": "disk", "path": "/dev/vda3", "devid": "virtio-a-part3"}}"#,
+        )
+        .unwrap();
+        *at_mut(pool, &[k]) = crate::json::parse(&format!("{{{}}}", leaf3("vdb"))).unwrap();
+        let b = zfsmirror_built(&v.compact(), &[("vda", "vda"), ("vdb", "vdb")]);
+        assert!(b.problems.is_empty(), "{k}: {:?}", b.problems);
+        let asm = text(b.stage(Stage::Assemble));
+        let ex = asm.lines().find(|l| l.contains("zpool export rpool;")).unwrap_or_else(|| panic!("{k}: {asm}"));
+        assert!(ex.contains("udevadm trigger --action=change /dev/vda3 /dev/vdb3 ||"), "{k}: {ex}");
+        let im = asm.lines().find(|l| l.contains("zpool import ")).unwrap();
+        assert!(im.contains(" -d /dev/vda3 -d /dev/vdb3 "), "{k}: {im}");
+    }
+}
+
+/// zfs-vdev-devid review: illumos' dumps record devid and phys_path, but
+/// its load makes no rescan (illumos' ZFS writes them at its own import).
+#[test]
+fn zfs_rescan_not_on_illumos() {
+    let v = corpus_dump("omnios58");
+    let pool = v.at(&["storage", "zfs", "tools", "imported_pools", "0"]).unwrap();
+    let labels = v.at(&["storage", "zfs", "pools_from_labels", "0"]);
+    assert!(records_dev_strs(labels, pool));
+    let b = zfsmirror_built(&v.compact(), &[("c3t0d0", "sdq")]);
+    let asm = text(b.stage(Stage::Assemble));
+    assert!(asm.contains("zpool create "), "{asm}");
+    assert!(!asm.contains("zpool export") && !asm.contains("zpool import"), "{asm}");
 }
 
 /// The value at PATH (keys and indexes) in V.
@@ -9905,6 +10806,9 @@ fn arch_and_fedora_boot_tools() {
             r#""id": "debian", "version_id": "13""#,
             r#""id": "fedora", "version_id": "44""#,
         )
+        // This bko-holt's dump: its package list is the source's own
+        // (`foreign_package_list`).
+        .replace(r#""boot": {"#, r#""boot": {"package_db": "rpm", "#)
         .replace(
             r#""efi": null,"#,
             r#""efi": null, "initramfs": {"generator": "dracut"},"#,
@@ -9986,6 +10890,9 @@ fn dracut_root_gets_the_source_atime_options() {
     let with = |opts: &str, generator: &str| {
         sample::bios_mbr()
             .replace(r#""id": "debian", "version_id": "13""#, r#""id": "fedora", "version_id": "44""#)
+            // This bko-holt's dump: its package list is the source's own
+            // (`foreign_package_list`).
+            .replace(r#""boot": {"#, r#""boot": {"package_db": "rpm", "#)
             .replace(r#""efi": null,"#, &format!(r#""efi": null, "initramfs": {{"generator": "{generator}"}},"#))
             .replace(r#""grub": {"debconf""#, r#""grub": {"dir": "/boot/grub2", "debconf""#)
             .replace(r#""mounts": [],"#, &format!(r#""mounts": [{{"target": "/", "source": "/dev/vda3", "fstype": "btrfs", "root": "/@rootfs", "options": "{opts}", "super_options": "rw,space_cache=v2,subvolid=256,subvol=/@rootfs"}}],"#))
@@ -10180,6 +11087,7 @@ fn zfs_create_time_properties() {
         note_codes: vec![],
         closers: vec![],
         openers: vec![],
+        undo: vec![],
         kept: vec![],
         pools: vec![],
         filesystems: vec![],
@@ -10206,8 +11114,8 @@ fn zfs_create_time_properties() {
         zfs_stale: vec![],
         md_left_out: vec![],
         unbacked: vec![],
+        closed: vec![],
         noauto_btrfs: BTreeMap::new(),
-        btrfs_left_out: BTreeMap::new(),
         left_empty_paths: vec![],
     };
     let props = b.ds_props(&ds, false);
@@ -11187,6 +12095,7 @@ fn vg_plan_fitted(vg: &Value, fitted: &[&str]) -> (Vec<String>, Vec<Cmd>) {
         note_codes: vec![],
         closers: vec![],
         openers: vec![],
+        undo: vec![],
         kept: vec![],
         pools: vec![],
         filesystems: vec![],
@@ -11213,8 +12122,8 @@ fn vg_plan_fitted(vg: &Value, fitted: &[&str]) -> (Vec<String>, Vec<Cmd>) {
         zfs_stale: vec![],
         md_left_out: vec![],
         unbacked: vec![],
+        closed: vec![],
         noauto_btrfs: BTreeMap::new(),
-        btrfs_left_out: BTreeMap::new(),
         left_empty_paths: vec![],
     };
     let mut out = vec![];
@@ -11232,21 +12141,21 @@ fn vg_plan_fitted(vg: &Value, fitted: &[&str]) -> (Vec<String>, Vec<Cmd>) {
 #[test]
 fn vg_text() {
     let vg = crate::json::parse(
-        r#"{"name": "vg0", "id": "AAAA", "seqno": 3, "format": "lvm2", "status": ["READ", "WRITE"], "flags": [], "extent_size_bytes": 4194304,
+        r#"{"name": "vg0", "id": "AAAAAA-AAAA-AAAA-AAAA-AAAA-AAAA-AAAAAA", "seqno": 3, "format": "lvm2", "status": ["READ", "WRITE"], "flags": [], "extent_size_bytes": 4194304,
                 "max_lv": 0, "max_pv": 0, "metadata_copies": 0,
-                "physical_volumes": [{"name": "pv0", "id": "PPPP", "device_hint": "/dev/md0", "dev_size_bytes": 1073741824, "pe_start_bytes": 1048576, "pe_count": 255, "status": ["ALLOCATABLE"]}],
-                "logical_volumes": [{"name": "root", "id": "LLLL", "status": ["READ", "WRITE", "VISIBLE"], "flags": [], "creation_host": "h", "creation_time": 1700000000,
+                "physical_volumes": [{"name": "pv0", "id": "PPPPPP-PPPP-PPPP-PPPP-PPPP-PPPP-PPPPPP", "device_hint": "/dev/md0", "dev_size_bytes": 1073741824, "pe_start_bytes": 1048576, "pe_count": 255, "status": ["ALLOCATABLE"]}],
+                "logical_volumes": [{"name": "root", "id": "LLLLLL-LLLL-LLLL-LLLL-LLLL-LLLL-LLLLLL", "status": ["READ", "WRITE", "VISIBLE"], "flags": [], "creation_host": "h", "creation_time": 1700000000,
                   "segments": [{"start_extent": 0, "extent_count": 100, "type": "striped", "stripe_count": 1, "stripes": ["pv0", 0]}]}]}"#,
     )
     .unwrap();
     let t = vg_metadata(&vg).unwrap();
     assert!(
-        t.starts_with("vg0 {\n\tid = \"AAAA\"\n\tseqno = 3\n"),
+        t.starts_with("vg0 {\n\tid = \"AAAAAA-AAAA-AAAA-AAAA-AAAA-AAAA-AAAAAA\"\n\tseqno = 3\n"),
         "{t}"
     );
     assert!(t.contains("\textent_size = 8192\n"), "{t}");
     assert!(
-        t.contains("\t\tpv0 {\n\t\t\tid = \"PPPP\"\n\t\t\tdevice = \"/dev/md0\"\n"),
+        t.contains("\t\tpv0 {\n\t\t\tid = \"PPPPPP-PPPP-PPPP-PPPP-PPPP-PPPP-PPPPPP\"\n\t\t\tdevice = \"/dev/md0\"\n"),
         "{t}"
     );
     assert!(
@@ -11284,7 +12193,7 @@ fn vg_text() {
         }
     );
     let rt = vg_metadata(&ro_skip).unwrap();
-    assert!(rt.contains("\t\troot {\n\t\t\tid = \"LLLL\"\n\t\t\tstatus = [\"READ\", \"WRITE\", \"VISIBLE\"]\n\t\t\tflags = []\n"), "{rt}");
+    assert!(rt.contains("\t\troot {\n\t\t\tid = \"LLLLLL-LLLL-LLLL-LLLL-LLLL-LLLL-LLLLLL\"\n\t\t\tstatus = [\"READ\", \"WRITE\", \"VISIBLE\"]\n\t\t\tflags = []\n"), "{rt}");
     assert!(!rt.contains("ACTIVATION_SKIP"), "{rt}");
     // ... and close sets both again, before the group's vgchange -an
     // (closers run last first).
@@ -11338,7 +12247,7 @@ fn vg_text() {
         tt.contains("\tflags = []\n\ttags = [\"site.lab\"]\n\textent_size = 8192\n"),
         "{tt}"
     );
-    assert!(tt.contains("\t\troot {\n\t\t\tid = \"LLLL\"\n\t\t\tstatus = [\"READ\", \"WRITE\", \"VISIBLE\"]\n\t\t\tflags = []\n\t\t\ttags = [\"nobara.rollback.reserve\", \"b\"]\n"), "{tt}");
+    assert!(tt.contains("\t\troot {\n\t\t\tid = \"LLLLLL-LLLL-LLLL-LLLL-LLLL-LLLL-LLLLLL\"\n\t\t\tstatus = [\"READ\", \"WRITE\", \"VISIBLE\"]\n\t\t\tflags = []\n\t\t\ttags = [\"nobara.rollback.reserve\", \"b\"]\n"), "{tt}");
     assert_eq!(
         tt.replace("\ttags = [\"site.lab\"]\n", "")
             .replace("\t\t\ttags = [\"nobara.rollback.reserve\", \"b\"]\n", ""),
@@ -11370,17 +12279,17 @@ fn vg_restored_at_the_source_seqno() {
     };
     let written = |vg: &Value| written_fitted(vg, &[]);
     let vg = crate::json::parse(
-        r#"{"name": "vg0", "id": "AAAA", "seqno": 3, "format": "lvm2", "status": ["READ", "WRITE"], "flags": [], "extent_size_bytes": 4194304,
+        r#"{"name": "vg0", "id": "AAAAAA-AAAA-AAAA-AAAA-AAAA-AAAA-AAAAAA", "seqno": 3, "format": "lvm2", "status": ["READ", "WRITE"], "flags": [], "extent_size_bytes": 4194304,
                 "max_lv": 0, "max_pv": 0, "metadata_copies": 0,
-                "physical_volumes": [{"name": "pv0", "id": "PPPP", "device_hint": "/dev/md0", "dev_size_bytes": 1073741824, "pe_start_bytes": 1048576, "pe_count": 255, "status": ["ALLOCATABLE"]}],
-                "logical_volumes": [{"name": "root", "id": "LLLL", "status": ["READ", "WRITE", "VISIBLE"], "flags": [], "creation_host": "h", "creation_time": 1700000000,
+                "physical_volumes": [{"name": "pv0", "id": "PPPPPP-PPPP-PPPP-PPPP-PPPP-PPPP-PPPPPP", "device_hint": "/dev/md0", "dev_size_bytes": 1073741824, "pe_start_bytes": 1048576, "pe_count": 255, "status": ["ALLOCATABLE"]}],
+                "logical_volumes": [{"name": "root", "id": "LLLLLL-LLLL-LLLL-LLLL-LLLL-LLLL-LLLLLL", "status": ["READ", "WRITE", "VISIBLE"], "flags": [], "creation_host": "h", "creation_time": 1700000000,
                   "segments": [{"start_extent": 0, "extent_count": 100, "type": "striped", "stripe_count": 1, "stripes": ["pv0", 0]}]}]}"#,
     )
     .unwrap();
     // vgcfgrestore alone: 2 + 1.
     let t = written(&vg);
     assert!(
-        t.starts_with("vg0 {\n\tid = \"AAAA\"\n\tseqno = 2\n"),
+        t.starts_with("vg0 {\n\tid = \"AAAAAA-AAAA-AAAA-AAAA-AAAA-AAAA-AAAAAA\"\n\tseqno = 2\n"),
         "{t}"
     );
     assert_eq!(t, vg_metadata_at(&vg, 2).unwrap());
@@ -11762,6 +12671,38 @@ fn thin_pool_left_to_lvcreate() {
     assert_eq!(lvm_size(19 << 30), "19456m");
     assert_eq!(lvm_size(64 << 10), "64k");
     assert_eq!(lvm_size(1536), "3s");
+}
+
+/// An ID LVM wouldn't read back is refused at plan time, by what it is of
+/// (pvcreate and vgcfgrestore run after the wipe): the group's, a PV's, an
+/// LV's.  LVM's own `!` and `#` pass.
+#[test]
+fn an_id_lvm_refuses_is_refused_at_plan_time() {
+    let vg = crate::json::parse(
+        r#"{"name": "vg0", "id": "AAAAAA-AAAA-AAAA-AAAA-AAAA-AAAA-AAAAAA", "seqno": 3, "format": "lvm2", "status": ["READ", "WRITE"], "flags": [], "extent_size_bytes": 4194304,
+                "max_lv": 0, "max_pv": 0, "metadata_copies": 0,
+                "physical_volumes": [{"name": "pv0", "id": "PPPPPP-PPPP-PPPP-PPPP-PPPP-PPPP-PPPPPP", "device": "vda2", "dev_size_bytes": 1073741824, "pe_start_bytes": 1048576, "pe_count": 255, "status": ["ALLOCATABLE"]}],
+                "logical_volumes": [{"name": "root", "id": "LLLLLL-LLLL-LLLL-LLLL-LLLL-LLLL-LLLLLL", "status": ["READ", "WRITE", "VISIBLE"], "flags": [],
+                  "segments": [{"start_extent": 0, "extent_count": 100, "type": "striped", "stripe_count": 1, "stripes": ["pv0", 0]}]}]}"#,
+    )
+    .unwrap()
+    .compact();
+    let with = |id: &str, to: &str| {
+        let changed = vg.replacen(id, to, 1);
+        assert_ne!(changed, vg, "{id}");
+        vg_metadata(&crate::json::parse(&changed).unwrap())
+    };
+    for (id, what) in [
+        ("AAAAAA-AAAA-AAAA-AAAA-AAAA-AAAA-AAAAAA", "its"),
+        ("PPPPPP-PPPP-PPPP-PPPP-PPPP-PPPP-PPPPPP", "PV pv0's"),
+        ("LLLLLL-LLLL-LLLL-LLLL-LLLL-LLLL-LLLLLL", "LV root's"),
+    ] {
+        assert!(with(id, "Ab0!9z-####-0000-0000-0000-0000-000000").is_ok(), "{what}");
+        for bad in ["", "not-an-id"] {
+            let e = with(id, bad).unwrap_err();
+            assert!(e.starts_with(&format!("{what} ID {bad:?} isn't one LVM takes")), "{e}");
+        }
+    }
 }
 
 /// Refused, each by name: external origins, a snapshot of an LV not
@@ -12523,6 +13464,328 @@ fn shell_heredoc_and_hostile_targets_are_quoted() {
     assert!(safe_target_subpath("/boot/efi"));
 }
 
+/// `Cmd::script`'s values reach its text as "$1", "$2" and "$@" as they are,
+/// run from its argv and from the line the plan shows.
+#[test]
+fn a_fixed_script_reads_its_values_as_arguments() {
+    let c = Cmd::script("printf '%s|' \"$2\" \"$@\"", &[ODD, "", "-n", "a\\nb\nc"]);
+    assert_eq!(c.argv[..2], ["sh", "-c"]);
+    let want = format!("|{ODD}||-n|a\\nb\nc|");
+    let shown = c.shell();
+    for argv in [
+        c.argv.iter().map(String::as_str).collect::<Vec<_>>(),
+        vec!["sh", "-c", &shown],
+    ] {
+        let o = std::process::Command::new(argv[0])
+            .args(&argv[1..])
+            .output()
+            .unwrap();
+        assert_eq!(String::from_utf8_lossy(&o.stdout), want, "{argv:?}");
+    }
+}
+
+/// A name with a blank and what counts to sh inside '...' or "...", but a
+/// backslash (which can't be in a directory's name on the ESP, as the dump
+/// has it).  `shell_quote` and `dq_escape` both change it, so a script that
+/// holds it as it is put it in unquoted.
+const ODD: &str = "o'd \"$x`y";
+
+/// S as it stands inside a JSON string.
+fn in_json(s: &str) -> String {
+    s.replace('\\', "\\\\").replace('"', "\\\"")
+}
+
+/// The corpus's dump GUEST with OLD, wherever it stands in the text, made
+/// NEW, JSON too (`ODD` in it, `in_json`).
+fn renamed(guest: &str, old: &[&str], new: &str) -> String {
+    let mut j = std::fs::read_to_string(format!(
+        "{}/tests/corpus/{guest}/src.json",
+        env!("CARGO_MANIFEST_DIR")
+    ))
+    .unwrap();
+    for o in old {
+        assert!(j.contains(o), "{guest}: {o}");
+        j = j.replace(o, new);
+    }
+    j
+}
+
+/// The plan of dump J with ARGS, each of its disks on a target of its own.
+fn built_on_all(j: &str, args: &[&str]) -> Built {
+    let l = Layout::from_json(crate::json::parse(j).unwrap()).unwrap();
+    let mut a = vec!["l.json".to_string()];
+    a.extend(args.iter().map(ToString::to_string));
+    let crate::load::Parsed::Run(o) = crate::load::parse_args(&a).unwrap() else {
+        unreachable!()
+    };
+    let m = Mapping {
+        pairs: l
+            .disks
+            .iter()
+            .zip('q'..)
+            .map(|(d, c)| (d.name.clone(), format!("sd{c}")))
+            .collect(),
+        ..Mapping::default()
+    };
+    build(&l, &o, &m)
+}
+
+/// B's scripts of every stage: the shell, and the text after its -c, in a
+/// chroot or not.
+fn scripts(b: &Built) -> Vec<(Stage, String, String)> {
+    Stage::ALL
+        .into_iter()
+        .flat_map(|st| b.stage(st).iter().map(move |c| (st, c)))
+        .filter_map(|(st, c)| {
+            let at = c.argv.windows(2).position(|w| {
+                matches!(w[0].as_str(), "sh" | "bash" | "/bin/sh") && w[1] == "-c"
+            })?;
+            Some((st, c.argv[at].clone(), c.argv.get(at + 2)?.clone()))
+        })
+        .collect()
+}
+
+/// The one of B's scripts that holds PART.
+fn script_with(b: &Built, part: &str) -> String {
+    let mut found = scripts(b).into_iter().filter(|(_, _, s)| s.contains(part));
+    let one = found.next().unwrap_or_else(|| panic!("no script with {part}")).2;
+    assert!(found.next().is_none(), "{part}: two scripts");
+    one
+}
+
+/// A name of the source's that sh would read something into (a mount
+/// point's, crypttab's, an md array's, a directory's on the ESP) stands in
+/// every script quoted, and each script that has it is one its shell can
+/// read.
+#[test]
+fn odd_names_are_quoted_in_every_script() {
+    let odd = in_json(ODD);
+    for (guest, old, new, args) in [
+        ("elementary8-luks", &["EFI/ubuntu", "EFI\\\\ubuntu"][..], format!("EFI/{odd}"), &["--removable"][..]),
+        ("elementary8-luks", &["cryptdata"], odd.clone(), &[]),
+        ("debian13-stack", &["md1_crypt"], odd.clone(), &[]),
+        ("debian13-stack", &["\"devname\": \"0\""], format!("\"devname\": \"{odd}\""), &[]),
+        ("debian13-stack", &["/srv"], format!("/{odd}"), &[]),
+        ("anduinos2", &["/home"], format!("/{odd}"), &[]),
+    ] {
+        let b = built_on_all(&renamed(guest, old, &new), args);
+        let mut held = 0;
+        for (st, sh, s) in scripts(&b) {
+            assert!(!s.contains(ODD), "{guest} {old:?}, {}: unquoted: {s}", st.name());
+            // As `shell_quote` writes it, or `dq_escape`.
+            if !s.contains("o'\\''d \"$x`y") && !s.contains("o'd \\\"\\$x\\`y") {
+                continue;
+            }
+            held += 1;
+            let ok = std::process::Command::new(&sh)
+                .args(["-n", "-c", &s])
+                .status()
+                .unwrap()
+                .success();
+            assert!(ok, "{guest} {old:?}, {}: syntax: {s}", st.name());
+        }
+        assert!(held > 0, "{guest} {old:?}: in no script");
+    }
+}
+
+/// The messages in scripts that name a directory on the ESP, the archiver,
+/// or a disk say the name as it is, whatever is in it, and the check they
+/// belong to still fails with its own status.
+#[test]
+fn odd_names_are_shown_as_they_are() {
+    let dir = crate::testutil::TempDir::new("oddnames");
+    let tmp = dir.path().join("tmp");
+    let run = |s: &str, bin: &str| {
+        let o = run_script(s, bin, dir.path(), &tmp, None);
+        (o.status.code(), String::from_utf8_lossy(&o.stderr).into_owned())
+    };
+
+    // --removable: a grub-install that writes nothing.
+    let j = renamed("elementary8-luks", &["EFI/ubuntu", "EFI\\\\ubuntu"], &format!("EFI/{}", in_json(ODD)));
+    let s = script_with(&built_on_all(&j, &["--removable"]), "--removable: ");
+    let bin = fakes(dir.path(), &[("chroot", "case $* in *--help) echo --no-extra-removable ;; esac".into())]);
+    assert_eq!(
+        run(&s.replace("/mnt/bko-target", &format!("{}/t", dir.path().display())), &bin),
+        (Some(1), format!("--removable: EFI/BOOT/BOOTX64.EFI is not a copy of EFI/{ODD}/shimx64.efi or grubx64.efi after grub-install\n"))
+    );
+
+    // The archiver's options: one that has none of them.  (dash's echo
+    // would end the message at \c.)
+    let odd = format!("{ODD}\\cz");
+    let bin = fakes(dir.path(), &[(&odd, "echo Usage".into())]);
+    let arch = format!("{bin}/{odd}");
+    let b = built_on_all(
+        &renamed("anduinos2", &[], ""),
+        &["--repo", "/srv/r", "--archiver", &arch],
+    );
+    // (exec.rs tells the step by these words.)
+    let s = script_with(&b, " restore --help > ");
+    std::fs::create_dir_all(dir.path().join("run")).unwrap();
+    assert_eq!(
+        run(&s.replace(RUN_DIR, &format!("{}/run", dir.path().display())), &bin),
+        (Some(1), format!("{arch} has no restore --exact, which this layout's btrfs needs: use rustic-bko 0.11.4+backotter.11 or newer\n"))
+    );
+
+    // open's look at the LV's size: another size there.
+    let b = built_on_all(
+        &sample::fittable_lvm(false).replace("vda", &in_json(&odd)),
+        &["--fit", &format!("{odd}=fill")],
+    );
+    let s = script_with(&b, "the table there is this layout's");
+    let bin = fakes(dir.path(), &[("lvs", "echo '  5'".into())]);
+    let (code, said) = run(&s, &bin);
+    assert_eq!(code, Some(1), "{said}");
+    assert!(
+        said.starts_with(&format!("{odd} -> /dev/sdq: the table there is this layout's, and vg0/root is 5 bytes there, this plan makes it "))
+            && said.contains(&format!(": --fit {odd}=fill-lv made it; run the stages with the fit that wrote it, or --erase /dev/sdq to start again\n")),
+        "{said}"
+    );
+}
+
+/// How many `sh -c` scripts each source file puts together from values, from
+/// before `Cmd::script`: each value in one is quoted there by hand, or isn't.
+/// A number may fall, never rise (one of commands.rs's is `Cmd::script`
+/// itself, exec.rs's only tells such a step).  commands.rs's two and
+/// geli.rs's one more since: the restored key file's and GELI setkey's
+/// scripts behind a link (keylink.rs), made beside this list, not after it.
+/// So with open.rs's one more: an md array opened without a member that is
+/// behind (`without_some`).
+const HAND_QUOTED_SCRIPTS: &[(&str, usize)] = &[
+    ("load/abroot.rs", 1),
+    ("load/biosboot.rs", 1),
+    ("load/commands.rs", 52),
+    ("load/deepin.rs", 1),
+    ("load/easyos.rs", 5),
+    ("load/espdir.rs", 3),
+    ("load/exec.rs", 1),
+    ("load/kdelinux.rs", 1),
+    ("load/keptwipe.rs", 1),
+    ("load/kernelfs.rs", 1),
+    ("load/mkinitfs.rs", 1),
+    ("load/open.rs", 9),
+    ("load/ostree.rs", 1),
+    ("load/peppermint.rs", 1),
+    ("load/puppy.rs", 1),
+    ("load/qubes.rs", 3),
+    ("load/rawvol.rs", 5),
+    ("load/rewrite.rs", 2),
+    ("load/snapcore.rs", 2),
+    ("load/steamos.rs", 1),
+    ("load/tinyhat.rs", 2),
+    ("load/transactional.rs", 4),
+    ("load/truenas.rs", 2),
+    ("load/zfs_be.rs", 4),
+    ("load/zfsbootmenu.rs", 1),
+    ("load/zimaos.rs", 1),
+    ("other/geli.rs", 5),
+    ("other/load.rs", 17),
+    ("other/softraid.rs", 4),
+];
+
+/// A new step that needs a shell has a fixed text, a literal or a constant,
+/// and its values as "$1", "$2": `Cmd::script`.
+#[test]
+fn no_new_hand_quoted_scripts() {
+    fn files(dir: &std::path::Path, out: &mut Vec<std::path::PathBuf>) {
+        for e in std::fs::read_dir(dir).unwrap().flatten() {
+            let (p, name) = (e.path(), e.file_name());
+            let name = name.to_str().unwrap();
+            if p.is_dir() {
+                if !["scenarios", "tests"].contains(&name) {
+                    files(&p, out);
+                }
+            } else if name.ends_with(".rs")
+                && !name.ends_with("tests.rs")
+                && !["testutil.rs", "scenarios.rs"].contains(&name)
+            {
+                out.push(p);
+            }
+        }
+    }
+    // The scripts in TEXT, a source file's: an argument -c (or -ec) soon
+    // after a shell's name, however the two are put together, and after it
+    // no literal and no constant.
+    fn hand_quoted(text: &str) -> usize {
+        // (A test module may be `pub(crate)`, for others' tests: geli.rs's.)
+        let code: String = text
+            .split("\nmod tests {")
+            .next()
+            .unwrap_or_default()
+            .split("\npub(crate) mod tests {")
+            .next()
+            .unwrap_or_default()
+            .lines()
+            .filter(|l| !l.trim_start().starts_with("//"))
+            .flat_map(|l| l.chars().filter(char::is_ascii_graphic))
+            .collect();
+        code.match_indices("\"-")
+            .filter(|(at, _)| {
+                let Some((option, mut after)) = code[at + 2..].split_once('"') else {
+                    return false;
+                };
+                let before = &code[at.saturating_sub(60)..*at];
+                if !option.ends_with('c')
+                    || !option.bytes().all(|b| b.is_ascii_lowercase())
+                    || !["\"sh\"", "/sh\"", "\"bash\"", "/bash\"", "\"dash\""]
+                        .iter()
+                        .any(|sh| before.contains(sh))
+                {
+                    return false;
+                }
+                while let Some(a) = [
+                    ".into()", ".to_string()", ".to_owned()", ",", "&", ")", "]", ".arg(", ".args(",
+                ]
+                .iter()
+                .find_map(|x| after.strip_prefix(x))
+                {
+                    after = a;
+                }
+                let path = after
+                    .split(|c: char| !(c.is_ascii_alphanumeric() || c == '_' || c == ':'))
+                    .next()
+                    .unwrap_or_default();
+                let name = path.rsplit(':').next().unwrap_or_default();
+                let constant = name.starts_with(|c: char| c.is_ascii_uppercase())
+                    && !name.bytes().any(|b| b.is_ascii_lowercase());
+                let literal = ["\"", "r\"", "r#"].iter().any(|q| after.starts_with(q));
+                !constant && !literal
+            })
+            .count()
+    }
+    for (n, code) in [
+        (1, "Cmd::new(&[\"sh\", \"-c\", &format!(\"rm {f}\")])"),
+        (1, "vec![\"chroot\".into(), t, \"bash\".into(),\n    \"-ec\".into(), script]"),
+        (1, "a.push(\"sh\".to_string()); a.push(\"-c\".to_string()); a.push(text);"),
+        (1, "Command::new(\"/bin/sh\").env(\"A\", a).arg(\"-c\").arg(&script)"),
+        (0, "Cmd::new(&[\"chroot\", t, \"sh\", \"-c\", super::ONE_IMAGE, \"sh\", k])"),
+        (0, "Cmd::new(&[\"sh\", \"-c\", \"exec \\\"$@\\\"\", \"sh\", k])"),
+        (0, "Cmd::new(&[\"stat\", \"-c\", &format])"),
+        (0, "// Cmd::new(&[\"sh\", \"-c\", &script])"),
+    ] {
+        assert_eq!(hand_quoted(code), n, "{code}");
+    }
+    let src = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("src");
+    let mut all = Vec::new();
+    files(&src, &mut all);
+    let mut bad = Vec::new();
+    for p in all {
+        let n = hand_quoted(&std::fs::read_to_string(&p).unwrap());
+        let name = p.strip_prefix(&src).unwrap().to_str().unwrap();
+        let was = HAND_QUOTED_SCRIPTS
+            .iter()
+            .find(|(f, _)| *f == name)
+            .map_or(0, |(_, n)| *n);
+        if n > was {
+            bad.push(format!("src/{name}: {n}, {was} before"));
+        }
+    }
+    assert!(
+        bad.is_empty(),
+        "`sh -c` scripts put together from values: give a new one a fixed text and its values as \"$1\", \"$2\" (Cmd::script, load/commands.rs)\n{}",
+        bad.join("\n")
+    );
+}
+
 /// c1-holt-d13stack-esp (OtterGrind1 20261208): a source with two ESPs,
 /// /boot/efi and a copy at /boot/efi2 (debian13-stack), lists them in the
 /// dump in its mount order, which its boot decides: /boot/efi2 first
@@ -12877,6 +14140,9 @@ fn lv_ends_by_segment_and_stripe() {
             {"extent_count": 5, "stripes": ["pv0", 20]}]},
           {"name": "striped", "segments": [{"extent_count": 8, "stripes": ["pv0", 30, "pv1", 0]}]},
           {"name": "small", "segments": [{"extent_count": 1, "stripes": ["pv0", 40]}]},
+          {"name": "grown", "segments": [
+            {"extent_count": 1, "stripes": ["pv0", 41]},
+            {"extent_count": 9, "stripes": ["pv0", 50]}]},
           {"name": "elsewhere", "segments": [{"extent_count": 8, "stripes": ["pv1", 9]}]},
           {"name": "damaged", "segments": [
             {"extent_count": 8, "stripes": ["pv0", 18446744073709551615]},
@@ -12887,17 +14153,20 @@ fn lv_ends_by_segment_and_stripe() {
     let pv = crate::json::parse(r#"{"name": "pv0", "pe_start_bytes": 1048576}"#).unwrap();
     let e = |n: &str, o: u64, l: u64| (n.to_string(), o * M, l * M);
     assert_eq!(
-        lv_ends(&vg, &pv),
+        lv_ends(&vg, &pv, KEPT_HEAD),
         [
             e("two", 1, 8),
             e("two", 1 + 25 * 4 - 1, 1),
             e("striped", 1 + 30 * 4, 8),
             e("striped", 1 + 34 * 4 - 1, 1),
             e("small", 1 + 40 * 4, 4),
+            e("grown", 1 + 41 * 4, 4),
+            e("grown", 1 + 50 * 4, 4),
+            e("grown", 1 + 59 * 4 - 1, 1),
         ]
     );
     let no_start = crate::json::parse(r#"{"name": "pv0"}"#).unwrap();
-    assert!(lv_ends(&vg, &no_start).is_empty());
+    assert!(lv_ends(&vg, &no_start, KEPT_HEAD).is_empty());
     let dd = |o, l| zero_at("/dev/x", o, l).argv[3..6].join(" ");
     assert_eq!(dd(17 * M, 8 * M), "bs=1048576 seek=17 count=8");
     assert_eq!(dd(M + 4096, M), "bs=4096 seek=257 count=256");
@@ -13631,7 +14900,6 @@ fn a_single_disk_beside_a_group_stays_its_own_vdev() {
 /// reserves the whole volume.  It must be made with -s, or with
 /// refreservation=none.
 #[test]
-#[ignore = "cmds-6: a sparse zvol is made with a reservation"]
 fn a_sparse_zvol_is_made_sparse() {
     let create = |v: &Value| {
         let b = built_from(&v.compact(), &[]);
@@ -14151,7 +15419,6 @@ fn lvm_devices_file_is_the_restored_one_after_a_boot_stage_run_again() {
 /// GRUB's boot.img and core in both MBRs).  The partition stage blanks disk
 /// 2's MBR: it must get boot code again, or a note must say it gets none.
 #[test]
-#[ignore = "cmds2-6: judged intended; the test wants a note (or deletion)"]
 fn a_mirror_disk_that_held_grub_but_debconf_omits_is_not_left_blank_unsaid() {
     let j = zfsmirror_json();
     let both = r#""grub-pc/install_devices": "/dev/vda, /dev/vdb""#;
@@ -15453,6 +16720,163 @@ fn refind_reformats_with_a_driver_or_a_note() {
     );
 }
 
+/// rEFInd, --reformat and an ESP list cut short (audit list A item 13):
+/// with no FROM or TO driver listed and no kernel on the ESP, a drivers
+/// directory the dump didn't list whole (`truncated_drivers`), or an old
+/// dump's list of 500 files or more with no `truncated` key, refuses
+/// (`refind_reads`); a list cut elsewhere, a TO driver listed, or kernels
+/// on the ESP decide as before.
+#[test]
+fn refind_reformat_refuses_when_a_drivers_directory_was_cut() {
+    let j = std::fs::read_to_string(concat!(
+        env!("CARGO_MANIFEST_DIR"),
+        "/tests/corpus/pikaos4/src.json"
+    ))
+    .unwrap();
+    // No driver for ext4 listed: as an old dump of the D2b shape (a big
+    // theme ahead of EFI/BOOT/drivers_x64) left it.
+    let blind = j.replace("ext4_x64.efi", "hfs_x64.efi");
+    let work = |v: &Value, to: &str| {
+        crate::load::reformat::work_out(v, &[("/boot".into(), to.into())])
+    };
+    let refusal = |r: &crate::load::reformat::Reformat| {
+        r.problems
+            .iter()
+            .find(|p| {
+                p.fields
+                    .iter()
+                    .any(|(k, x)| k == "reason" && x.as_str() == Some("refind_reads"))
+            })
+            .map(|p| (p.code, p.text.clone()))
+    };
+    // CONTENTS's keys set to EXTRA's, and its files to N filler ones more.
+    let with = |base: &str, extra: &[(&str, &str)], n: usize| {
+        let mut v = crate::json::parse(base).unwrap();
+        let c = v.at_mut(&["boot", "esps", "0", "contents"]).unwrap();
+        if let Value::Obj(o) = c {
+            for (k, x) in extra {
+                o.retain(|(key, _)| key != k);
+                o.push(((*k).to_string(), crate::json::parse(x).unwrap()));
+            }
+        }
+        let files = c.at_mut(&["files"]).and_then(Value::as_array_mut).unwrap();
+        for i in 0..n {
+            files.push(
+                crate::json::parse(&format!(
+                    r#"{{"path": "EFI/BOOT/themes/big/icons/os_{i}.png", "size": 1}}"#
+                ))
+                .unwrap(),
+            );
+        }
+        v
+    };
+    let listed = crate::json::parse(&blind)
+        .unwrap()
+        .at(&["boot", "esps", "0", "contents", "files"])
+        .and_then(Value::as_array)
+        .map_or(0, Vec::len);
+    assert!(listed < 500);
+    let cut = r#"["EFI/refind/drivers_x64"]"#;
+
+    // A new dump that cut EFI/refind/drivers_x64: refused, by name.
+    for to in ["xfs", "btrfs"] {
+        let v = with(&blind, &[("truncated", "true"), ("truncated_drivers", cut)], 0);
+        let r = work(&v, to);
+        let (code, text) = refusal(&r).unwrap_or_else(|| panic!("{to}: {:?} {:?}", r.problems, r.notes));
+        assert_eq!(code, ProblemCode::ReformatRefused);
+        assert!(
+            text.contains("leaves out files of EFI/refind/drivers_x64")
+                && text.contains("restore without this --reformat"),
+            "{text}"
+        );
+        assert!(r.changes.is_empty());
+    }
+    // An old dump (no `truncated` key) of 500 files or more: refused,
+    // dump again; of fewer: the note as before.
+    let r = work(&with(&blind, &[], 500 - listed), "xfs");
+    let (_, text) = refusal(&r).unwrap_or_else(|| panic!("{:?}", r.notes));
+    assert!(text.contains("stops at 500 files") && text.contains("dump the source again"), "{text}");
+    let r = work(&with(&blind, &[], 499 - listed), "xfs");
+    assert!(refusal(&r).is_none(), "{:?}", r.problems);
+    assert!(r.notes.iter().any(|n| n.text.contains("the ESP has no ext4 driver and no xfs driver")));
+    // Flagged truncated without the directories: as an old dump.
+    let r = work(&with(&blind, &[("truncated", "true")], 0), "xfs");
+    assert!(refusal(&r).is_some_and(|(_, t)| t.contains("stops at 500 files")));
+    // Cut, but no drivers directory among it, or not cut at all (500
+    // files and `truncated` false): the note as before.
+    for extra in [
+        &[("truncated", "true"), ("truncated_drivers", "[]")][..],
+        &[("truncated", "false")][..],
+    ] {
+        let r = work(&with(&blind, extra, 500 - listed), "xfs");
+        assert!(refusal(&r).is_none(), "{extra:?}: {:?}", r.problems);
+        assert!(r.notes.iter().any(|n| n.text.contains("the ESP has no ext4 driver and no xfs driver")));
+    }
+    // A TO driver listed: let through, cut or not.
+    let btrfs = blind.replace(
+        r#""path": "EFI/refind/drivers_x64/hfs_x64.efi""#,
+        r#""path": "EFI/refind/drivers_x64/hfs_x64.efi"}, {"path": "EFI/BOOT/drivers_x64/btrfs_x64.efi""#,
+    );
+    let r = work(&with(&btrfs, &[("truncated", "true"), ("truncated_drivers", cut)], 0), "btrfs");
+    assert!(refusal(&r).is_none() && r.changes.len() == 1, "{:?}", r.problems);
+    // Kernels on the ESP: rEFInd may boot those; the note as before.
+    let kernel = blind.replace(
+        r#""path": "EFI/refind/drivers_x64/hfs_x64.efi""#,
+        r#""path": "EFI/refind/drivers_x64/hfs_x64.efi"}, {"path": "EFI/pika/vmlinuz-6.19""#,
+    );
+    let r = work(&with(&kernel, &[("truncated", "true"), ("truncated_drivers", cut)], 0), "xfs");
+    assert!(refusal(&r).is_none(), "{:?}", r.problems);
+    assert!(r.notes.iter().any(|n| n.text.contains("the ESP holds kernels of its own")));
+    // The FROM driver listed: the refusal it always was.
+    let v = with(&j, &[("truncated", "true"), ("truncated_drivers", cut)], 0);
+    let (_, text) = refusal(&work(&v, "xfs")).unwrap();
+    assert!(text.contains("with the ESP's ext4 driver"), "{text}");
+}
+
+/// The dump of a D2b ESP (list A item 13: a 900-icon theme in EFI/BOOT
+/// named to sort ahead of its drivers_x64, ext4 drivers in both rEFInd
+/// copies) put in pikaos4's dump: the drivers are listed, so --reformat
+/// /boot=xfs is refused for the ext4 driver; without them on the ESP
+/// at all the note stays.
+#[test]
+fn refind_reformat_of_a_large_theme_esp_dump() {
+    use crate::testutil::Tree;
+    let j = std::fs::read_to_string(concat!(
+        env!("CARGO_MANIFEST_DIR"),
+        "/tests/corpus/pikaos4/src.json"
+    ))
+    .unwrap();
+    for drivers in [true, false] {
+        let t = Tree::new("refind-d2b");
+        for d in ["/esp/EFI/BOOT", "/esp/EFI/refind"] {
+            t.file(&format!("{d}/refind.conf"), "timeout 5\n");
+            if drivers {
+                t.file(&format!("{d}/drivers_x64/ext4_x64.efi"), vec![4u8; 40]);
+            }
+        }
+        t.file("/esp/EFI/BOOT/BOOTX64.EFI", vec![1u8; 30])
+            .file("/esp/EFI/refind/refind_x64.efi", vec![1u8; 30]);
+        for i in 0..900 {
+            t.file(&format!("/esp/EFI/BOOT/0big/icons/os_{i:04}.png"), "i");
+        }
+        let s = crate::sys::Sys::new(t.root(), Box::new(crate::sys::FakeRunner::default()), false);
+        let inv = crate::boot::esp_inventory(&s, "/esp");
+        assert_eq!(inv.get("truncated").and_then(Value::as_bool), Some(true));
+        let mut v = crate::json::parse(&j).unwrap();
+        *v.at_mut(&["boot", "esps", "0", "contents"]).unwrap() = inv;
+        let r = crate::load::reformat::work_out(&v, &[("/boot".into(), "xfs".into())]);
+        let refused = r.problems.iter().any(|p| {
+            p.fields
+                .iter()
+                .any(|(k, x)| k == "reason" && x.as_str() == Some("refind_reads"))
+        });
+        assert_eq!(refused, drivers, "{:?} {:?}", r.problems, r.notes);
+        if !drivers {
+            assert!(r.notes.iter().any(|n| n.text.contains("the ESP has no ext4 driver and no xfs driver")));
+        }
+    }
+}
+
 /// The hibernation note is for a swap file with resume_offset= only: a
 /// swap file without it (neon24's /swapfile) says nothing (audit rewrite-5).
 #[test]
@@ -15483,6 +16907,37 @@ fn no_hibernation_note_without_resume_offset() {
         b.notes
     );
     assert!(b.problems.is_empty(), "{:?}", b.problems);
+}
+
+/// A dump by older holt kept /proc/cmdline's trailing newline on its last
+/// word, so `storage.resume_offset` could read "1625636\n": the hibernation
+/// note trims it and reads as it does for a fresh dump, with no line break.
+#[test]
+fn hibernation_note_trims_an_old_dumps_resume_offset_newline() {
+    let omarchy = std::fs::read_to_string(concat!(
+        env!("CARGO_MANIFEST_DIR"),
+        "/tests/corpus/omarchy/src.json"
+    ))
+    .unwrap();
+    let fresh = r#""resume_offset": "1625636""#;
+    assert!(omarchy.contains(fresh));
+    let old = omarchy.replace(fresh, r#""resume_offset": "1625636\n""#);
+    assert_ne!(old, omarchy);
+    let note = |j: &str| {
+        let b = built_from(j, &["--repo", "/r", "--snapshot", "latest:/mnt/src"]);
+        assert!(b.problems.is_empty(), "{:?}", b.problems);
+        b.notes
+            .into_iter()
+            .find(|n| n.starts_with("hibernation:"))
+            .expect("a hibernation note")
+    };
+    let (old_note, fresh_note) = (note(&old), note(&omarchy));
+    assert!(!old_note.contains('\n'), "{old_note:?}");
+    assert!(
+        old_note.contains("(/swap/swapfile; resume_offset=1625636 on its kernel command line)"),
+        "{old_note:?}"
+    );
+    assert_eq!(old_note, fresh_note);
 }
 
 /// Audit rewrite-5: the restore writes the swap file anew, so it is at
@@ -15600,7 +17055,6 @@ fn add_dataset(v: &mut Value, like: &str, edits: &str, props: &str) {
 /// booted one is default.  The backup holds default's files, so default
 /// alone is mounted at the target's / (or the plan is refused).
 #[test]
-#[ignore = "zfs-1: two ZFS boot environments are mounted at /"]
 fn audit_zfs1_only_the_booted_be_is_mounted_at_the_root() {
     let new = "zroot/ROOT/14.5-RELEASE_2026-11-06_085140";
     let pairs = [("vtbd0", "vtbd1")];
@@ -15634,8 +17088,13 @@ fn audit_zfs1_only_the_booted_be_is_mounted_at_the_root() {
         .map(str::to_string)
         .collect();
     let refused = b.problems.iter().any(|p| p.contains(new));
+    // The new BE has no backup source (FreeBSD's have none), so it comes
+    // back empty: the bootfs must be the booted one, or the machine
+    // doesn't boot.
     assert!(
-        refused || at_root(&b) == ["zroot/ROOT/default"],
+        refused
+            || at_root(&b) == ["zroot/ROOT/default"]
+                && set == ["zpool set bootfs=zroot/ROOT/default zroot"],
         "mounted at /, each over the one before: {:?}; then {set:?}; problems {:?}",
         at_root(&b),
         b.problems
@@ -15647,7 +17106,6 @@ fn audit_zfs1_only_the_booted_be_is_mounted_at_the_root() {
 /// no ancestor of it.  It comes back encrypted (or the plan is refused),
 /// never as a plain dataset that the restore writes in clear.
 #[test]
-#[ignore = "zfs-2: an encrypted clone is restored in clear"]
 fn audit_zfs2_a_clone_of_an_encrypted_dataset() {
     let mut v = zfs_corpus_json("debian13-zfs");
     add_dataset(
@@ -15691,7 +17149,6 @@ fn audit_zfs2_a_clone_of_an_encrypted_dataset() {
 /// refreservation at its default, none, so `zfs get -s local` doesn't list
 /// it.  It comes back sparse: made with -s or refreservation=none.
 #[test]
-#[ignore = "zfs-4: a sparse volume is made with a reservation"]
 fn audit_zfs4_a_sparse_zvol_stays_sparse() {
     let zvol = "rpool/data/vm-100-disk-0";
     let mut v = zfs_corpus_json("proxmox9");
@@ -15976,70 +17433,910 @@ fn a_passphrase_keyslot_beside_a_crypttab_key_file_is_not_dropped_silently() {
     );
 }
 
-/// crypto-3: the keyslot a new passphrase gets.  GRUB reading / through the
-/// container needs a PBKDF2 one (the source's GRUB opened it by its second,
-/// argon2id first); and a cheap PBKDF2 key-file slot listed first mustn't
-/// set a typed passphrase's cost.
-#[test]
-#[ignore = "crypto-3: GRUB-opened LUKS2 gets a keyslot GRUB cannot open"]
-fn a_new_passphrases_keyslot_takes_a_pbkdf_that_fits_its_use() {
-    const PBKDF2: &str = r#"{"id": "1", "type": "luks2", "key_bits": 512, "kdf": "pbkdf2", "kdf_hash": "sha256", "kdf_iterations": 2000000}"#;
-    let layout = |slots: &str, key: Option<&str>, grub: bool| {
-        let t = swapped(
-            &sample::luks_keyfile(),
-            r#""label": null, "version": "2"}, "x""#,
-            &format!(r#""label": null, "version": "2", "keyslots": [{slots}], "tokens": []}}, "x""#),
-        );
-        // / holds /boot: no file system of its own for it.
-        let t = swapped(
-            &t,
-            r#",
+/// A LUKS2 root (holding /boot) with keyslots SLOTS, crypttab's key file
+/// KEY (or none: a typed passphrase).  GRUB: the version of the source's
+/// grub2-common ("" for none recorded), with GRUB_ENABLE_CRYPTODISK=y; None
+/// when GRUB doesn't read /boot through it.
+fn grub_luks_layout(slots: &str, key: Option<&str>, grub: Option<&str>) -> String {
+    let t = swapped(
+        &sample::luks_keyfile(),
+        r#""label": null, "version": "2"}, "x""#,
+        &format!(r#""label": null, "version": "2", "keyslots": [{slots}], "tokens": []}}, "x""#),
+    );
+    // / holds /boot: no file system of its own for it.
+    let t = swapped(
+        &t,
+        r#",
       {"spec": "UUID=0b0e2c6e-1111-4222-8333-444455556666", "file": "/boot", "type": "ext4", "options": "defaults", "freq": 0, "passno": 2, "resolves_to": "vda1"}"#,
-            "",
-        );
-        let t = swapped(
-            &t,
-            r#""mounts": []"#,
-            r#""mounts": [{"target": "/", "source": "/dev/mapper/cryptroot", "device": "dm-1", "fstype": "btrfs", "size_bytes": 14178844672, "used_bytes": 2147483648}]"#,
-        );
-        let t = match key {
-            Some(_) => t,
-            None => swapped(&t, r#""key_file": "/etc/keys/root.key""#, r#""key_file": null"#),
-        };
-        if grub {
-            swapped(
-                &t,
-                r#""grub": {"debconf""#,
-                r#""grub": {"default_grub": {"GRUB_ENABLE_CRYPTODISK": "y"}, "debconf""#,
-            )
-        } else {
-            t
-        }
+        "",
+    );
+    let t = swapped(
+        &t,
+        r#""mounts": []"#,
+        r#""mounts": [{"target": "/", "source": "/dev/mapper/cryptroot", "device": "dm-1", "fstype": "btrfs", "size_bytes": 14178844672, "used_bytes": 2147483648}]"#,
+    );
+    let t = match key {
+        Some(_) => t,
+        None => swapped(&t, r#""key_file": "/etc/keys/root.key""#, r#""key_file": null"#),
     };
-    let passphrase = |b: &Built| {
-        let c = typed_keyslots(b, "/dev/vdb3");
-        assert_eq!(c.len(), 1, "{}", every_command(b));
-        c[0].shell()
+    let packages = match grub {
+        None => return t,
+        Some("") => String::new(),
+        Some(v) => format!(r#""packages": {{"grub2-common": "{v}"}}, "#),
     };
+    swapped(
+        &t,
+        r#""grub": {"debconf""#,
+        &format!(r#"{packages}"grub": {{"default_grub": {{"GRUB_ENABLE_CRYPTODISK": "y"}}, "debconf""#),
+    )
+}
+
+/// GRUB's versions: Debian 13's, which opens PBKDF2 keyslots only, and
+/// Ubuntu 26.04's, which opens argon2 ones too.
+const GRUB_212: Option<&str> = Some("2.12-9+deb13u4");
+const GRUB_214: Option<&str> = Some("2.14-2ubuntu2.1");
+
+const PBKDF2_SLOT1: &str = r#"{"id": "1", "type": "luks2", "key_bits": 512, "kdf": "pbkdf2", "kdf_hash": "sha256", "kdf_iterations": 2000000}"#;
+
+/// The one command that sets a typed passphrase on the test root's
+/// container (`typed_keyslots`).
+fn root_passphrase(b: &Built) -> String {
+    let c = typed_keyslots(b, "/dev/vdb3");
+    assert_eq!(c.len(), 1, "{}", every_command(b));
+    c[0].shell()
+}
+
+/// crypto-3: GRUB reading /boot through the container needs a PBKDF2
+/// keyslot for the new passphrase (the source's GRUB opened it by its
+/// second, argon2id first): the cost of the strongest untokened PBKDF2 one
+/// (the user's decision, 2026-12-21); with none, PBKDF2 benchmarked, and a
+/// note.  Without GRUB, the first untokened keyslot's, as before (A29).
+/// GRUB 2.12 throughout, which opens no argon2 keyslot.
+#[test]
+fn a_new_passphrases_keyslot_takes_a_pbkdf_that_fits_its_use() {
     let mut wrong = Vec::new();
-    let grub_slots = format!("{ARGON2_SLOT0}, {PBKDF2}");
+    let weak = PBKDF2_SLOT1
+        .replace(r#""id": "1""#, r#""id": "2""#)
+        .replace("2000000", "500000");
+    let grub_slots = format!("{ARGON2_SLOT0}, {weak}, {PBKDF2_SLOT1}");
     for (what, key) in [("key file", Some("/etc/keys/root.key")), ("typed", None)] {
-        let b = built_from(&layout(&grub_slots, key, true), &[]);
-        let c = passphrase(&b);
-        if !c.contains("--pbkdf=pbkdf2") && b.problems.is_empty() {
+        let b = built_from(&grub_luks_layout(&grub_slots, key, GRUB_212), &[]);
+        let c = root_passphrase(&b);
+        let strongest = ["--pbkdf=pbkdf2 ", "--pbkdf-force-iterations=2000000 ", "--hash=sha256 "];
+        if !strongest.iter().all(|x| c.contains(x)) && b.problems.is_empty() {
             wrong.push(format!("GRUB's passphrase ({what}), no problem: {c}"));
         }
     }
-    let cheap = PBKDF2
+    // No PBKDF2 keyslot: PBKDF2 still, benchmarked, and a note.
+    let b = built_from(&grub_luks_layout(ARGON2_SLOT0, None, GRUB_212), &[]);
+    let c = root_passphrase(&b);
+    if !c.contains("--pbkdf=pbkdf2 ") || c.contains("--pbkdf-force-iterations") || c.contains("argon2") {
+        wrong.push(format!("GRUB's passphrase, no PBKDF2 keyslot: {c}"));
+    }
+    if !b.notes.iter().any(|n| n.contains("no PBKDF2 keyslot")) {
+        wrong.push(format!("no note: {:?}", b.notes));
+    }
+    // GRUB not reading it: the first untokened keyslot's, as before.
+    let b = built_from(&grub_luks_layout(&grub_slots, None, None), &[]);
+    let c = root_passphrase(&b);
+    if !c.contains("--pbkdf=argon2id ") {
+        wrong.push(format!("not GRUB's: {c}"));
+    }
+    assert!(wrong.is_empty(), "{wrong:#?}");
+}
+
+/// The LuksPbkdf notes of B.
+fn pbkdf_notes(b: &Built) -> Vec<String> {
+    b.coded_notes().iter().filter(|n| n.code == NoteCode::LuksPbkdf).map(|n| n.text.clone()).collect()
+}
+
+/// A LUKS2 keyslot ID as a dump gives it: argon2id at COST KiB of memory,
+/// or PBKDF2 sha256 at COST iterations.
+fn keyslot(id: u32, kdf: &str, cost: u64) -> String {
+    let c = match kdf {
+        "pbkdf2" => format!(r#""kdf_hash": "sha256", "kdf_iterations": {cost}"#),
+        _ => format!(r#""kdf_time": 4, "kdf_memory": {cost}, "kdf_cpus": 4"#),
+    };
+    format!(r#"{{"id": "{id}", "type": "luks2", "key_bits": 512, "kdf": "{kdf}", {c}}}"#)
+}
+
+/// JSON with crypttab's options for the test root OPTIONS.
+fn with_tab_options(json: &str, options: &[&str]) -> String {
+    let mut v = crate::json::parse(json).unwrap();
+    v.at_mut(&["storage", "crypttab", "0"])
+        .unwrap()
+        .put("options", Value::Arr(options.iter().map(|o| Value::from(*o)).collect()));
+    v.compact()
+}
+
+/// What the new passphrase's keyslot of the test root gets from GRUB's
+/// passphrase choice: PBKDF2 sha256 at Some(iterations), or None when they
+/// are benchmarked; the notes are LuksPbkdf's.  Panics on any other cost.
+fn grub_passphrase_cost(b: &Built) -> (Option<u64>, Vec<String>) {
+    assert!(b.problems.is_empty(), "{:?}", b.problems);
+    let c = root_passphrase(b);
+    assert!(c.contains("--pbkdf=pbkdf2 ") && !c.contains("argon2"), "{c}");
+    let n = c
+        .split(' ')
+        .find_map(|w| w.strip_prefix("--pbkdf-force-iterations="))
+        .map(|n| n.parse().unwrap());
+    // (With no PBKDF2 keyslot left to go by, none is said: the test root's
+    // volume key digest records none.)
+    assert!(c.contains("--hash=sha256 ") || (n.is_none() && !c.contains("--hash=")), "{c}");
+    (n, pbkdf_notes(b))
+}
+
+/// crypto-3 with a GRUB that may open argon2 keyslots (2.14 on, or its
+/// version not in the dump): with an argon2 keyslot no token names beside
+/// PBKDF2 ones, the passphrase's own may be the argon2 one and the PBKDF2
+/// ones key files' at any cost, so none is copied: PBKDF2 benchmarked here,
+/// and a note says why.  58d3a190's review (F-R1: debian13-hostile-l2
+/// without its slot 2) and 2918d3ef8's: crypttab's key file alone; a second
+/// key file beside it; a key file crypttab doesn't name.  The key file's
+/// own keyslot keeps its cost.
+#[test]
+fn a_grub_that_opens_argon2_leaves_mixed_keyslots_costs_alone() {
+    let argon = keyslot(0, "argon2id", 262_144);
+    let tab = Some("/etc/keys/root.key");
+    let mut wrong = Vec::new();
+    for grub in [GRUB_214, Some("")] {
+        for (what, slots, key, named) in [
+            ("one key file", vec![keyslot(1, "pbkdf2", 100_000)], tab, "keyslot 1 (PBKDF2)"),
+            // The stronger is the key file's, or an old key file's cheap one.
+            (
+                "two key files",
+                vec![keyslot(1, "pbkdf2", 100_000), keyslot(2, "pbkdf2", 1000)],
+                tab,
+                "keyslots 1, 2 (PBKDF2)",
+            ),
+            // The initramfs's own (/etc/cryptsetup-keys.d, rd.luks.key=).
+            ("no key file crypttab names", vec![keyslot(1, "pbkdf2", 1000)], None, "keyslot 1 (PBKDF2)"),
+        ] {
+            let slots = format!("{argon}, {}", slots.join(", "));
+            let b = built_from(&grub_luks_layout(&slots, key, grub), &[]);
+            let (cost, notes) = grub_passphrase_cost(&b);
+            let grub_said = if grub == Some("") { "GRUB (its version isn't in the dump) may open argon2" } else { "GRUB (2.14-2ubuntu2.1) may open argon2" };
+            if cost.is_some()
+                || notes.len() != 1
+                || !["keyslot 0 (argon2)", named, grub_said, "benchmarked here"].iter().all(|x| notes[0].contains(x))
+            {
+                wrong.push(format!("{what}, GRUB {grub:?}: {cost:?}, {notes:?}"));
+            }
+            if key.is_none() {
+                continue;
+            }
+            // The key file's own keyslot (the boot stage's), and the
+            // passphrase given instead of asked for.
+            let boot = boot_key_adds(&b).join("\n");
+            if !boot.contains(&format!("luksAddKey --key-file={RUN_DIR}/keys/cryptroot --pbkdf=pbkdf2 --pbkdf-force-iterations=100000 ")) {
+                wrong.push(format!("{what}, GRUB {grub:?}: the key file's keyslot\n{boot}"));
+            }
+            let b = built_from(&grub_luks_layout(&slots, key, grub), &["--key-file", "cryptroot=/k/pw"]);
+            let f = luks_format_of(&b).join(" ");
+            if !(f.contains("--key-file=/k/pw") && f.contains("--pbkdf=pbkdf2") && !f.contains("--pbkdf-force-iterations"))
+                || pbkdf_notes(&b).len() != 1
+            {
+                wrong.push(format!("{what}, GRUB {grub:?}, given: {f}, {:?}", pbkdf_notes(&b)));
+            }
+        }
+        // PBKDF2 alone: GRUB's passphrase opened one of them.
+        let two = format!("{}, {}", keyslot(0, "pbkdf2", 400_000), keyslot(1, "pbkdf2", 100_000));
+        let got = grub_passphrase_cost(&built_from(&grub_luks_layout(&two, tab, grub), &[]));
+        if got != (Some(400_000), vec![]) {
+            wrong.push(format!("PBKDF2 alone, GRUB {grub:?}: {got:?}"));
+        }
+    }
+    assert!(wrong.is_empty(), "{wrong:#?}");
+}
+
+/// crypto-3 with a GRUB before 2.14, which opens no argon2 keyslot: the
+/// passphrase it asked for opened a PBKDF2 one, so a lone one is copied and
+/// no note written, though a key file's keyslot isn't known (2918d3ef8's
+/// review: slot 0 the passphrase's, slot 1 crypttab's key file's, argon2id
+/// as cryptsetup's luksAddKey makes it); of more, the strongest, as before
+/// (debian13-hostile-l2, whose GRUB is this one: its slot 2).
+#[test]
+fn a_grub_before_2_14_opened_a_pbkdf2_keyslot() {
+    let tab = Some("/etc/keys/root.key");
+    let l2 = format!("{}, {}, {}", keyslot(0, "argon2id", 262_144), keyslot(1, "pbkdf2", 100_000), keyslot(2, "pbkdf2", 400_000));
+    for (what, slots, key) in [
+        ("the key file's argon2id", format!("{}, {}", keyslot(0, "pbkdf2", 400_000), keyslot(1, "argon2id", 1_048_576)), tab),
+        ("the argon2id one first", format!("{}, {}", keyslot(0, "argon2id", 1_048_576), keyslot(1, "pbkdf2", 400_000)), None),
+        ("l2", l2, tab),
+    ] {
+        let b = built_from(&grub_luks_layout(&slots, key, GRUB_212), &[]);
+        assert_eq!(grub_passphrase_cost(&b), (Some(400_000), vec![]), "{what}");
+    }
+}
+
+/// crypttab's `key-slot=1` says which keyslot its key file opens, so that
+/// one isn't GRUB's passphrase's: the other's cost is copied, and no note is
+/// written, whatever kind the key file's is; with no PBKDF2 one left, PBKDF2
+/// benchmarked, and a note that says so.  With both kinds left and a GRUB
+/// that may open argon2 keyslots, nothing is copied, and the note names those
+/// left alone.  The one keyslot of a container is copied still.
+#[test]
+fn crypttab_key_slot_places_a_grub_containers_keys() {
+    let tab = Some("/etc/keys/root.key");
+    let (pass, argon) = (keyslot(0, "pbkdf2", 500_000), keyslot(0, "argon2id", 262_144));
+    for grub in [GRUB_212, GRUB_214, Some("")] {
+        let cost = |slots: &[&str], key, options: &[&str]| {
+            let t = with_tab_options(&grub_luks_layout(&slots.join(", "), key, grub), options);
+            grub_passphrase_cost(&built_from(&t, &[]))
+        };
+        let pinned = ["luks", "key-slot=1"];
+        assert_eq!(cost(&[&pass, &keyslot(1, "argon2id", 1_048_576)], tab, &pinned), (Some(500_000), vec![]), "{grub:?}");
+        assert_eq!(cost(&[&pass, &keyslot(1, "pbkdf2", 100_000)], tab, &pinned), (Some(500_000), vec![]), "{grub:?}");
+        let (n, notes) = cost(&[&argon, &keyslot(1, "pbkdf2", 1000)], tab, &pinned);
+        assert!(n.is_none() && notes.len() == 1 && notes[0].contains("no PBKDF2 keyslot of the passphrase's") && !notes[0].contains("doesn't say"), "{grub:?}: {n:?}, {notes:?}");
+        assert_eq!(cost(&[&keyslot(1, "pbkdf2", 400_000)], tab, &pinned), (Some(400_000), vec![]), "{grub:?}");
+        let (n, notes) = cost(&[&argon, &keyslot(1, "pbkdf2", 1000), &keyslot(2, "pbkdf2", 400_000)], tab, &pinned);
+        if grub == GRUB_212 {
+            assert_eq!((n, notes), (Some(400_000), vec![]));
+        } else {
+            assert!(n.is_none() && notes.len() == 1 && notes[0].contains("keyslot 0 (argon2), and keyslot 2 (PBKDF2)"), "{grub:?}: {n:?}, {notes:?}");
+        }
+    }
+}
+
+/// `key-slot=1` with no key file in crypttab isn't the typed passphrase's
+/// keyslot for that (2fce673ca's review, K1): systemd tries
+/// /etc/cryptsetup-keys.d/NAME.key in it by itself, and Debian passes it to
+/// a keyscript's key.  A GRUB that may open argon2 keyslots, with an argon2
+/// one beside it: PBKDF2 benchmarked, however many iterations keyslot 1 has,
+/// and a note.  An earlier GRUB's passphrase did open a PBKDF2 one.
+#[test]
+fn a_key_slot_without_a_key_file_isnt_taken_for_the_typed_passphrases() {
+    for options in [&["luks", "key-slot=1"][..], &["luks", "keyscript=/usr/local/sbin/usbkey", "keyslot=1"]] {
+        for iterations in [1000, 400_000] {
+            let slots = format!("{}, {}", keyslot(0, "argon2id", 1_048_576), keyslot(1, "pbkdf2", iterations));
+            let cost = |grub| grub_passphrase_cost(&built_from(&with_tab_options(&grub_luks_layout(&slots, None, grub), options), &[]));
+            for grub in [GRUB_214, Some("")] {
+                let (n, notes) = cost(grub);
+                assert!(
+                    n.is_none()
+                        && notes.len() == 1
+                        && ["keyslot 0 (argon2)", "keyslot 1 (PBKDF2)", "benchmarked here"].iter().all(|x| notes[0].contains(x)),
+                    "{options:?}, GRUB {grub:?}: {n:?}, {notes:?}"
+                );
+            }
+            assert_eq!(cost(GRUB_212), (Some(iterations), vec![]), "{options:?}");
+        }
+    }
+}
+
+/// A key file the dump found opening the container (`content.key_files`,
+/// where crypttab gives none), with its keyslot: left out of the choice, so
+/// no PBKDF2 keyslot of the passphrase's is left; with none, the choice is
+/// as without the record.  The argon2 one a key file's: the PBKDF2 one is
+/// the passphrase's, and its cost is copied, whatever GRUB opens.
+#[test]
+fn a_recorded_key_files_keyslot_isnt_a_grub_passphrases() {
+    let two = format!("{}, {}", keyslot(0, "argon2id", 262_144), keyslot(1, "pbkdf2", 100_000));
+    for (grub, slot, cost, says) in [
+        (GRUB_212, "1", None, "no PBKDF2 keyslot of the passphrase's"),
+        (GRUB_214, "1", None, "no PBKDF2 keyslot of the passphrase's"),
+        (GRUB_212, "0", Some(100_000), ""),
+        (GRUB_214, "0", Some(100_000), ""),
+        (GRUB_212, "null", Some(100_000), ""),
+        (GRUB_214, "null", None, "keyslot 1 (PBKDF2)"),
+    ] {
+        let mut v = crate::json::parse(&grub_luks_layout(&two, None, grub)).unwrap();
+        v.at_mut(&["storage", "disks", "0", "partitions", "2", "content"])
+            .unwrap()
+            .put("key_files", crate::json::parse(&format!(r#"[{{"key_file": "/crypto_keyfile.bin", "slot": {slot}}}]"#)).unwrap());
+        let (n, notes) = grub_passphrase_cost(&built_from(&v.compact(), &[]));
+        assert_eq!((n, notes.len()), (cost, usize::from(cost.is_none())), "{grub:?}, slot {slot}: {notes:?}");
+        assert!(notes.iter().all(|x| x.contains(says)), "{grub:?}, slot {slot}: {notes:?}");
+    }
+}
+
+/// PBKDF2 keyslots of several hashes, where the key file's isn't known
+/// (58d3a190c's review, K2): the strongest one's sha512 may be a key file's,
+/// and GRUB not open the new passphrase's keyslot by it.  Neither its hash
+/// nor any iterations are copied, whatever GRUB's version, a `key-slot=`
+/// with no key file in crypttab or the volume key digest's hash: PBKDF2
+/// benchmarked with sha256, and a note that says why.  The key file's own
+/// keyslot keeps the source's cost.  With one hash only, that one is copied.
+#[test]
+fn pbkdf2_keyslots_of_several_hashes_lend_a_grub_passphrase_none() {
+    let sha512 = |k: String| k.replace(r#""sha256""#, r#""sha512""#);
+    let tab = Some("/etc/keys/root.key");
+    let (pass, file) = (keyslot(0, "pbkdf2", 400_000), sha512(keyslot(1, "pbkdf2", 2_000_000)));
+    let two = format!("{pass}, {file}");
+    let mut wrong = Vec::new();
+    for grub in [GRUB_212, GRUB_214, Some("")] {
+        for digest in ["sha256", "sha512"] {
+            for (key, options) in [(tab, &["luks"][..]), (None, &["luks"]), (None, &["luks", "key-slot=1"])] {
+                let t = swapped(
+                    &with_tab_options(&grub_luks_layout(&two, key, grub), options),
+                    r#""tokens":[]"#,
+                    &format!(r#""tokens":[],"digest_hashes":["{digest}"]"#),
+                );
+                let b = built_from(&t, &[]);
+                let (cost, c, notes) = (grub_passphrase_cost(&b).0, root_passphrase(&b), pbkdf_notes(&b));
+                if cost.is_some()
+                    || c.contains("sha512")
+                    || notes.len() != 1
+                    || !["(keyslot 0 sha256, keyslot 1 sha512)", "gets PBKDF2 with sha256", "benchmarked here"].iter().all(|x| notes[0].contains(x))
+                    || notes[0].contains("argon2")
+                {
+                    wrong.push(format!("GRUB {grub:?}, digest {digest}, {key:?} {options:?}: {c}\n{notes:?}"));
+                }
+            }
+        }
+        // The key file's own keyslot, in the boot stage.
+        let b = built_from(&with_tab_options(&grub_luks_layout(&two, tab, grub), &["luks", "key-slot=1"]), &[]);
+        let boot = boot_key_adds(&b).join("\n");
+        if !boot.contains("--pbkdf=pbkdf2 --pbkdf-force-iterations=2000000 --hash=sha512") {
+            wrong.push(format!("GRUB {grub:?}: the key file's keyslot\n{boot}"));
+        }
+        // One hash, GRUB's passphrase's whichever it opened: copied.
+        let one = format!("{}, {file}", sha512(pass.clone()));
+        let b = built_from(&grub_luks_layout(&one, tab, grub), &[]);
+        let c = root_passphrase(&b);
+        if !(c.contains("--pbkdf-force-iterations=2000000 --hash=sha512 ") && pbkdf_notes(&b).is_empty()) {
+            wrong.push(format!("GRUB {grub:?}, sha512 alone: {c}"));
+        }
+    }
+    // An argon2 keyslot beside them, which GRUB 2.14 may open: both said.
+    let three = format!("{two}, {}", keyslot(2, "argon2id", 262_144));
+    for (grub, argon2) in [(GRUB_212, false), (GRUB_214, true)] {
+        let (cost, notes) = grub_passphrase_cost(&built_from(&grub_luks_layout(&three, tab, grub), &[]));
+        let said = notes.len() == 1 && notes[0].contains("keyslot 1 sha512") && notes[0].contains("keyslot 2 (argon2)") == argon2;
+        if cost.is_some() || !said {
+            wrong.push(format!("three, GRUB {grub:?}: {cost:?} {notes:?}"));
+        }
+    }
+    assert!(wrong.is_empty(), "{wrong:#?}");
+}
+
+/// Where the dump (`content.key_files`) or crypttab (its key file and
+/// `key-slot=`) says which keyslot is the key file's, it puts the
+/// passphrase's in no doubt (8aa4dbe21's review, finding 2), fewer PBKDF2
+/// iterations of the same hash or an argon2 one: the other PBKDF2 keyslot's
+/// hash and iterations are copied with no note, whatever GRUB's version, and
+/// the key file's own keyslot keeps its own.
+#[test]
+fn a_placed_key_files_keyslot_puts_a_grub_passphrases_in_no_doubt() {
+    let mut wrong = Vec::new();
+    for (file, its) in [
+        (keyslot(1, "pbkdf2", 1000), ["--pbkdf=pbkdf2", "--pbkdf-force-iterations=1000", "--hash=sha256"]),
+        (keyslot(1, "argon2id", 1_048_576), ["--pbkdf=argon2id", "--pbkdf-memory=1048576", "--pbkdf-force-iterations=4"]),
+    ] {
+        let slots = format!("{}, {file}", keyslot(0, "pbkdf2", 400_000));
+        for grub in [GRUB_212, GRUB_214, Some("")] {
+            let pinned = with_tab_options(&grub_luks_layout(&slots, Some("/etc/keys/root.key"), grub), &["luks", "key-slot=1"]);
+            let mut recorded = crate::json::parse(&grub_luks_layout(&slots, None, grub)).unwrap();
+            recorded
+                .at_mut(&["storage", "disks", "0", "partitions", "2", "content"])
+                .unwrap()
+                .put("key_files", crate::json::parse(r#"[{"key_file": "/crypto_keyfile.bin", "slot": 1}]"#).unwrap());
+            for (what, t) in [("crypttab", pinned), ("the dump", recorded.compact())] {
+                let b = built_from(&t, &[]);
+                let got = grub_passphrase_cost(&b);
+                if got != (Some(400_000), vec![]) {
+                    wrong.push(format!("{what}, GRUB {grub:?}, {its:?}: {got:?}"));
+                }
+                let boot = boot_key_adds(&b).join("\n");
+                if !its.iter().all(|o| boot.contains(&format!("{o} "))) {
+                    wrong.push(format!("{what}, GRUB {grub:?}: the key file's keyslot isn't at {its:?}\n{boot}"));
+                }
+            }
+        }
+    }
+    assert!(wrong.is_empty(), "{wrong:#?}");
+}
+
+/// A key file can hold the typed passphrase itself, so its keyslot, left out
+/// as the dump or crypttab says, may be GRUB's passphrase's still (8aa4dbe21's
+/// review, finding 3).  With more than twice the iterations of the strongest
+/// PBKDF2 one left, that one may be another key's: nothing is copied, and a
+/// note says why, whatever GRUB's version.  With twice as many or fewer, the
+/// one left is copied, no note: two
+/// benchmarked on one machine differ by chance (F1 of 904f1d11's review:
+/// 2011023 beside the passphrase's 1923992).
+#[test]
+fn a_key_files_stronger_keyslot_leaves_the_cost_of_a_weaker_one_alone() {
+    let p = |i, n| keyslot(i, "pbkdf2", n);
+    let more = |a: &str, b: &str| vec![format!("{a}, left out as a key file's"), format!("has more than twice the iterations of {b}, the most of the others"), "benchmarked here".into()];
+    let first = more("keyslot 0 (400000 iterations)", "keyslot 1 (1000 iterations)");
+    let mut wrong = Vec::new();
+    // (the keyslots, the key file's in 0; what is copied; what a note says)
+    for (slots, cost, says) in [
+        (vec![p(0, 400_000), p(1, 1000)], None, first),
+        (
+            vec![p(0, 400_000), p(1, 1000), p(2, 199_999)],
+            None,
+            more("keyslot 0 (400000 iterations)", "keyslot 2 (199999 iterations)"),
+        ),
+        (vec![p(0, 400_000), p(1, 1000), p(2, 200_000)], Some(200_000), vec![]),
+        (vec![p(0, 2_011_023), p(1, 1_923_992)], Some(1_923_992), vec![]),
+        (vec![p(0, 1000), p(1, 400_000)], Some(400_000), vec![]),
+    ] {
+        let slots = slots.join(", ");
+        for grub in [GRUB_212, GRUB_214, Some("")] {
+            let pinned = with_tab_options(&grub_luks_layout(&slots, Some("/etc/keys/root.key"), grub), &["luks", "key-slot=0"]);
+            let mut recorded = crate::json::parse(&grub_luks_layout(&slots, None, grub)).unwrap();
+            recorded
+                .at_mut(&["storage", "disks", "0", "partitions", "2", "content"])
+                .unwrap()
+                .put("key_files", crate::json::parse(r#"[{"key_file": "/crypto_keyfile.bin", "slot": 0}]"#).unwrap());
+            for (what, t) in [("crypttab", pinned), ("the dump", recorded.compact())] {
+                let (got, notes) = grub_passphrase_cost(&built_from(&t, &[]));
+                if got != cost || notes.len() != usize::from(cost.is_none()) || !says.iter().all(|x| notes[0].contains(x)) {
+                    wrong.push(format!("{what}, GRUB {grub:?}, {slots}: {got:?}, {notes:?}"));
+                }
+            }
+        }
+    }
+    assert!(wrong.is_empty(), "{wrong:#?}");
+}
+
+/// The key file whose keyslot was left out may hold the typed passphrase
+/// itself, so another hash there puts the one that would be copied in doubt,
+/// however many iterations either has (2a2d402a's review, findings 2 and 3):
+/// counts of two hashes don't compare, and GRUB may know only one of the two.
+/// Nothing is copied: sha256 benchmarked, and a note says why, whatever
+/// GRUB's version and the volume key digest's hash.  Its argon2 keyslot does
+/// so too, where the source's GRUB may open argon2 and the hash to copy is
+/// neither sha256 nor the digest's: the digest's then, which GRUB checked.
+/// One that is the digest's is copied, as GRUB knows it (bc3342b1's review,
+/// finding 1).  Its own keyslot, in the boot stage, keeps the source's cost.
+#[test]
+fn a_key_files_keyslot_of_another_hash_puts_a_grub_passphrases_cost_in_doubt() {
+    let p = |i, n, hash: &str| keyslot(i, "pbkdf2", n).replace("sha256", hash);
+    let argon = keyslot(1, "argon2id", 1_048_576);
+    let mut wrong = Vec::new();
+    for digest in ["sha256", "sha512"] {
+        for grub in [GRUB_212, GRUB_214, Some("")] {
+            // (the passphrase's keyslot, the key file's; the new one's
+            // iterations and hash; what a note says)
+            let other = |f: &str, k: &str| Some(format!("keyslot 1 ({f}), left out as a key file's (as the dump found, or crypttab's key-slot= says), has another hash than keyslot 0 ({k}), whose cost would be copied"));
+            let mut cases = vec![
+                (p(0, 150_000, "sha512"), p(1, 300_000, "sha256"), None, "sha256", other("sha256", "sha512")),
+                (p(0, 2_122_622, "sha512"), p(1, 6_689_480, "sha256"), None, "sha256", other("sha256", "sha512")),
+                (p(0, 400_000, "sha512"), p(1, 1000, "sha256"), None, "sha256", other("sha256", "sha512")),
+                (p(0, 1_000_000, "sha256"), p(1, 1_900_000, "sha512"), None, "sha256", other("sha512", "sha256")),
+                (p(0, 400_000, "sha256"), p(1, 2_000_000, "sha512"), None, "sha256", other("sha512", "sha256")),
+                (p(0, 2_000_000, "sha256"), p(1, 1000, "sha512"), None, "sha256", other("sha512", "sha256")),
+                // One hash, whichever: copied.
+                (p(0, 400_000, "sha512"), p(1, 400_000, "sha512"), Some(400_000), "sha512", None),
+                (p(0, 400_000, "sha256"), argon.clone(), Some(400_000), "sha256", None),
+            ];
+            cases.push(if grub == GRUB_212 || digest == "sha512" {
+                (p(0, 400_000, "sha512"), argon.clone(), Some(400_000), "sha512", None)
+            } else {
+                (p(0, 400_000, "sha512"), argon.clone(), None, digest, Some("GRUB may not know the hash of keyslot 0 (sha512), whose cost would be copied".into()))
+            });
+            for (pass, file, cost, hash, says) in cases {
+                let slots = format!("{pass}, {file}");
+                let f = crate::json::parse(&file).unwrap();
+                let own = match f.get_u64_lenient("kdf_iterations") {
+                    Some(n) => vec![format!("--pbkdf-force-iterations={n} "), format!("--hash={} ", f.get_str("kdf_hash").unwrap())],
+                    None => vec!["--pbkdf=argon2id ".into(), "--pbkdf-memory=1048576 ".into()],
+                };
+                let digests = |t: &str| swapped(t, r#""tokens":[]"#, &format!(r#""tokens":[],"digest_hashes":["{digest}"]"#));
+                let pinned = with_tab_options(&grub_luks_layout(&slots, Some("/etc/keys/root.key"), grub), &["luks", "key-slot=1"]);
+                let mut recorded = crate::json::parse(&grub_luks_layout(&slots, None, grub)).unwrap();
+                recorded
+                    .at_mut(&["storage", "disks", "0", "partitions", "2", "content"])
+                    .unwrap()
+                    .put("key_files", crate::json::parse(r#"[{"key_file": "/crypto_keyfile.bin", "slot": 1}]"#).unwrap());
+                for (what, t) in [("crypttab", pinned), ("the dump", recorded.compact())] {
+                    let b = built_from(&digests(&t), &[]);
+                    assert!(b.problems.is_empty(), "{:?}", b.problems);
+                    let (c, notes) = (root_passphrase(&b), pbkdf_notes(&b));
+                    let its = cost.map_or(String::new(), |n| format!("--pbkdf-force-iterations={n} "));
+                    let noted = match &says {
+                        None => notes.is_empty(),
+                        Some(x) => notes.len() == 1 && notes[0].contains(x) && notes[0].contains(&format!("gets PBKDF2 with {hash}, which GRUB opens")),
+                    };
+                    let boot = boot_key_adds(&b).join("\n");
+                    if !(c.contains("--pbkdf=pbkdf2 ")
+                        && c.contains(&its)
+                        && c.contains("--pbkdf-force-iterations") == cost.is_some()
+                        && c.contains(&format!("--hash={hash} "))
+                        && noted
+                        && own.iter().all(|o| boot.contains(o)))
+                    {
+                        wrong.push(format!("{what}, GRUB {grub:?}, digest {digest}, {slots}: {c}\n{notes:?}\n{boot}"));
+                    }
+                }
+            }
+        }
+    }
+    assert!(wrong.is_empty(), "{wrong:#?}");
+}
+
+/// Nothing copied, but the PBKDF2 keyslots the passphrase may have opened all
+/// have one hash: the new keyslot gets that one, not the volume key digest's,
+/// which none of them has (F6 of 904f1d11's review: both sha256 beside a
+/// sha512 digest).  Not where an argon2 keyslot may be the passphrase's and
+/// the PBKDF2 ones, a key file's all, have a hash that GRUB may not know: the
+/// digest's then, which it checked, as with no PBKDF2 keyslot of the
+/// passphrase's at all.  The note names the hash, whichever it is.
+#[test]
+fn a_benchmarked_grub_passphrase_gets_the_hash_its_keyslots_agree_on() {
+    let p = |i, n, hash: &str| keyslot(i, "pbkdf2", n).replace("sha256", hash);
+    let argon = keyslot(0, "argon2id", 262_144);
+    let mut wrong = Vec::new();
+    // (the keyslots, the key file's in 1; GRUB; the digest's hash; the new
+    // keyslot's)
+    for (slots, grub, digest, hash) in [
+        (vec![p(0, 1000, "sha256"), p(1, 400_000, "sha256")], GRUB_212, "sha512", "sha256"),
+        (vec![p(0, 1000, "sha256"), p(1, 400_000, "sha256")], GRUB_214, "sha512", "sha256"),
+        (vec![p(0, 1000, "sha512"), p(1, 400_000, "sha512")], GRUB_214, "sha256", "sha512"),
+        (vec![p(0, 1000, "sha512"), p(1, 400_000, "sha256")], GRUB_214, "sha512", "sha256"),
+        (vec![argon.clone(), p(1, 1000, "sha256"), p(2, 1000, "sha256")], GRUB_214, "sha512", "sha256"),
+        (vec![argon.clone(), p(1, 1000, "sha256"), p(2, 1000, "sha512")], GRUB_214, "sha256", "sha256"),
+        (vec![argon.clone(), p(1, 1000, "sha256")], GRUB_212, "sha512", "sha512"),
+    ] {
+        let t = swapped(
+            &with_tab_options(&grub_luks_layout(&slots.join(", "), Some("/etc/keys/root.key"), grub), &["luks", "key-slot=1"]),
+            r#""tokens":[]"#,
+            &format!(r#""tokens":[],"digest_hashes":["{digest}"]"#),
+        );
+        let b = built_from(&t, &[]);
+        let (c, notes) = (root_passphrase(&b), pbkdf_notes(&b));
+        if !(c.contains("--pbkdf=pbkdf2 ")
+            && !c.contains("--pbkdf-force-iterations")
+            && c.matches("--hash=").count() == 1
+            && c.contains(&format!("--hash={hash} "))
+            && notes.len() == 1
+            && notes[0].contains(&format!("gets PBKDF2 with {hash}, which GRUB opens")))
+        {
+            wrong.push(format!("GRUB {grub:?}, digest {digest}, {slots:?}: {c}\n{notes:?}"));
+        }
+    }
+    assert!(wrong.is_empty(), "{wrong:#?}");
+}
+
+/// Nothing copied, the container keeps the volume key's size still: a
+/// keyslot's that may be the passphrase's (the first), not the dump's first
+/// one's, which can be unbound, its key of another size (bc3342b1's review,
+/// finding 3).  With none that may be the passphrase's, the dump's first.  A
+/// key luksFormat refuses (OPAL's, the cipher's and the drive's together) is
+/// looked for in the same keyslot, before the wipe.
+#[test]
+fn a_container_whose_cost_isnt_copied_keeps_the_passphrases_keyslots_key_size() {
+    let bits = |k: String, n: u32| swapped(&k, r#""key_bits": 512"#, &format!(r#""key_bits": {n}"#));
+    let sha512 = |k: String| swapped(&k, r#""sha256""#, r#""sha512""#);
+    let (p, a) = (|i, n| keyslot(i, "pbkdf2", n), |i| keyslot(i, "argon2id", 262_144));
+    let unbound = || bits(p(0, 1000), 256);
+    let tpm = |i: &str| format!(r#"{{"id": "0", "type": "systemd-tpm2", "keyslots": [{i}]}}"#);
+    let deepin = r#", {"id": "1", "type": "usec-full-crypt", "keyslots": ["1"]}"#;
+    let plan = |slots: &[String], tokens: &str, grub, segment: &str| {
+        let mut v = crate::json::parse(&grub_luks_layout(&slots.join(", "), None, grub)).unwrap();
+        let c = v.at_mut(&["storage", "disks", "0", "partitions", "2", "content"]).unwrap();
+        c.put("tokens", crate::json::parse(&format!("[{tokens}]")).unwrap());
+        c.put("key_files", crate::json::parse(r#"[{"key_file": "/crypto_keyfile.bin", "slot": 2}]"#).unwrap());
+        if !segment.is_empty() {
+            c.put("segments", crate::json::parse(&format!("[{segment}]")).unwrap());
+        }
+        built_from(&v.compact(), &[])
+    };
+    let mut wrong = Vec::new();
+    // (the keyslots, a TPM's in 0 and a key file's in 2; the tokens; GRUB; the
+    // key size; whether a cost is copied)
+    for (slots, tokens, grub, size, copied) in [
+        (vec![unbound(), p(1, 400_000), sha512(p(2, 400_000))], tpm(r#""0""#), GRUB_212, 512, false),
+        (vec![unbound(), p(1, 1000), p(2, 400_000)], tpm(r#""0""#), GRUB_212, 512, false),
+        (vec![unbound(), a(1)], tpm(r#""0""#), GRUB_212, 512, false),
+        (vec![unbound(), a(1), p(3, 400_000)], tpm(r#""0""#), GRUB_214, 512, false),
+        (vec![unbound(), a(1), p(3, 400_000)], tpm(r#""0""#) + deepin, GRUB_212, 512, false),
+        (vec![unbound(), p(1, 400_000)], tpm(r#""0""#), GRUB_212, 512, true),
+        (vec![unbound(), p(1, 400_000)], tpm(r#""0", "1""#), GRUB_212, 256, false),
+    ] {
+        let b = plan(&slots, &tokens, grub, "");
+        assert!(b.problems.is_empty(), "{:?}", b.problems);
+        let c = luks_format_of(&b).join(" ");
+        if !c.contains(&format!("--key-size={size} ")) || c.matches("--key-size=").count() != 1 || pbkdf_notes(&b).is_empty() != copied {
+            wrong.push(format!("GRUB {grub:?}, {tokens}, {slots:?}: {c}\n{:?}", pbkdf_notes(&b)));
+        }
+    }
+    assert!(wrong.is_empty(), "{wrong:#?}");
+    let opal = r#"{"id": "0", "type": "hw-opal-crypt", "offset": "16777216", "size": "dynamic", "encryption": "aes-xts-plain64", "sector_size": 512}"#;
+    let slots = [unbound(), bits(p(1, 400_000), 768), sha512(p(2, 400_000))];
+    let codes: Vec<ProblemCode> = plan(&slots, &tpm(r#""0""#), GRUB_212, opal).coded_problems().0.iter().map(|p| p.code).collect();
+    assert_eq!(codes, [ProblemCode::OpalKeySize]);
+}
+
+/// An argon2 keyslot left out as a key file's may be the typed passphrase's
+/// still, when the key file holds it and GRUB opens argon2 keyslots: the
+/// PBKDF2 one left lends its cost as ever, but a count too low for a
+/// passphrase gets a note (F7 of 904f1d11's review: 1000).  None with a GRUB
+/// before 2.14, whose passphrase opened a PBKDF2 one, nor for a count a
+/// benchmark may have given, nor with no argon2 keyslot left out.
+#[test]
+fn a_weak_cost_beside_a_key_files_argon2_keyslot_gets_a_note() {
+    let argon = keyslot(1, "argon2id", 1_048_576);
+    let mut wrong = Vec::new();
+    for (n, file, grub, noted) in [
+        (1000, &argon, GRUB_214, true),
+        (1000, &argon, Some(""), true),
+        (99_999, &argon, GRUB_214, true),
+        (100_000, &argon, GRUB_214, false),
+        (2_000_000, &argon, GRUB_214, false),
+        (1000, &argon, GRUB_212, false),
+        (1000, &keyslot(1, "pbkdf2", 1000), GRUB_214, false),
+    ] {
+        let slots = format!("{}, {file}", keyslot(0, "pbkdf2", n));
+        let pinned = with_tab_options(&grub_luks_layout(&slots, Some("/etc/keys/root.key"), grub), &["luks", "key-slot=1"]);
+        let mut recorded = crate::json::parse(&grub_luks_layout(&slots, None, grub)).unwrap();
+        recorded
+            .at_mut(&["storage", "disks", "0", "partitions", "2", "content"])
+            .unwrap()
+            .put("key_files", crate::json::parse(r#"[{"key_file": "/crypto_keyfile.bin", "slot": 1}]"#).unwrap());
+        for (what, t) in [("crypttab", pinned), ("the dump", recorded.compact())] {
+            let (cost, notes) = grub_passphrase_cost(&built_from(&t, &[]));
+            let said = [
+                format!("the cost of the source's keyslot 0, {n} iterations of PBKDF2"),
+                "keyslot 1 (argon2), left out as a key file's".into(),
+                "cryptsetup luksConvertKey --pbkdf=pbkdf2".into(),
+            ];
+            if cost != Some(n) || notes.len() != usize::from(noted) || !notes.iter().all(|x| said.iter().all(|y| x.contains(y))) {
+                wrong.push(format!("{what}, GRUB {grub:?}, {slots}: {cost:?}, {notes:?}"));
+            }
+        }
+    }
+    assert!(wrong.is_empty(), "{wrong:#?}");
+}
+
+/// The keyslot deepin's usec-full-crypt token names is the typed passphrase's
+/// (the user's decision, 2026-12-14), so where GRUB reads /boot through the
+/// container its PBKDF2 cost and hash are copied, no note, whatever the
+/// others are and whatever GRUB opens: a cheap one, a key file's with more
+/// iterations or another hash, an argon2 one.  An argon2 one's cost is none
+/// for PBKDF2, and no other keyslot's is taken for it: benchmarked, and a
+/// note names it, as for any passphrase known to be argon2, by a GRUB that
+/// opened it (2.14) or can't have (2.12).  (2a2d402a's review, finding 1:
+/// every keyslot a token names was left out.)
+#[test]
+fn deepins_token_says_which_keyslot_is_a_grub_passphrases() {
+    let sha512 = |k: String| k.replace(r#""sha256""#, r#""sha512""#);
+    let p = |i, n| keyslot(i, "pbkdf2", n);
+    let a = |i| keyslot(i, "argon2id", 262_144);
+    let mut wrong = Vec::new();
+    // (the keyslots, deepin's first; its iterations and hash, or none)
+    for (slots, cost) in [
+        (vec![p(0, 2_000_000)], Some((2_000_000, "sha256"))),
+        (vec![p(0, 2_000_000), p(1, 1000)], Some((2_000_000, "sha256"))),
+        (vec![p(0, 1000), p(1, 2_000_000)], Some((1000, "sha256"))),
+        (vec![p(0, 400_000), sha512(p(1, 2_000_000))], Some((400_000, "sha256"))),
+        (vec![sha512(p(0, 400_000)), p(1, 2_000_000)], Some((400_000, "sha512"))),
+        (vec![p(0, 1000), a(1)], Some((1000, "sha256"))),
+        (vec![sha512(p(0, 1000)), a(1)], Some((1000, "sha512"))),
+        (vec![a(0), p(1, 1000)], None),
+        (vec![a(0), p(1, 2_000_000)], None),
+        (vec![a(0), a(1)], None),
+        (vec![a(0)], None),
+    ] {
+        let slots = slots.join(", ");
+        for grub in [GRUB_212, GRUB_214, Some("")] {
+            let deepin = |t: String| {
+                swapped(&t, r#""tokens":[]"#, r#""tokens":[{"id":"0","type":"usec-full-crypt","keyslots":["0"]}],"digest_hashes":["sha256"]"#)
+            };
+            let tab = |options: &[&str]| deepin(with_tab_options(&grub_luks_layout(&slots, Some("/etc/keys/root.key"), grub), options));
+            let mut recorded = crate::json::parse(&grub_luks_layout(&slots, None, grub)).unwrap();
+            recorded
+                .at_mut(&["storage", "disks", "0", "partitions", "2", "content"])
+                .unwrap()
+                .put("key_files", crate::json::parse(r#"[{"key_file": "/crypto_keyfile.bin", "slot": 1}]"#).unwrap());
+            for (what, t) in [
+                ("no key file", deepin(with_tab_options(&grub_luks_layout(&slots, None, grub), &["luks"]))),
+                ("crypttab's", tab(&["luks"])),
+                ("crypttab's in 1", tab(&["luks", "key-slot=1"])),
+                ("crypttab's in 0", tab(&["luks", "key-slot=0"])),
+                ("the dump's", deepin(recorded.compact())),
+            ] {
+                let b = built_from(&t, &[]);
+                assert!(b.problems.is_empty(), "{:?}", b.problems);
+                let (c, notes) = (root_passphrase(&b), pbkdf_notes(&b));
+                let ok = match cost {
+                    Some((n, h)) => c.contains(&format!("--pbkdf=pbkdf2 --pbkdf-force-iterations={n} --hash={h} ")) && notes.is_empty(),
+                    None => {
+                        c.contains("--pbkdf=pbkdf2 ")
+                            && c.contains("--hash=sha256 ")
+                            && !c.contains("iterations")
+                            && notes.len() == 1
+                            && ["keyslot 0, the passphrase's as deepin's usec-full-crypt token says, is argon2id", "benchmarked here"].iter().all(|x| notes[0].contains(x))
+                    }
+                };
+                if !ok {
+                    wrong.push(format!("{what}, GRUB {grub:?}, {slots}: {c}\n{notes:?}"));
+                }
+            }
+        }
+    }
+    assert!(wrong.is_empty(), "{wrong:#?}");
+}
+
+/// `luks_grub_passphrase_keyslot`: the strongest PBKDF2 keyslot; with a GRUB
+/// that may open argon2 ones, none beside an argon2 one (both kinds' ids).
+/// Tokens' and reencrypt keyslots aren't the passphrase's, nor one left out
+/// of the view as a key file's, of either kind, unless it is a PBKDF2 one of
+/// another hash or with more than twice the iterations, or an argon2 one that
+/// GRUB may open beside another hash than sha256 and the volume key digest's.
+#[test]
+fn luks_grub_passphrase_keyslot_leaves_pbkdf2_beside_argon2_to_doubt() {
+    let c = |slots: &[&String], tokens: &str| {
+        let slots: Vec<&str> = slots.iter().map(|s| s.as_str()).collect();
+        crate::json::parse(&format!(r#"{{"keyslots": [{}], "tokens": [{tokens}]}}"#, slots.join(", "))).unwrap()
+    };
+    // (The keyslot copied, or the reasons for none, each by its first words.)
+    let id_of = |c: &Value, view: &Value, argon2: bool| {
+        luks_grub_passphrase_keyslot(c, view, argon2.then_some("2.14-1"))
+            .map(|k| k.get_str("id").unwrap().to_string())
+            .map_err(|d| {
+                let said = |w: &String| {
+                    let w = w.replace(&format!("{KEY_FILES}, "), "");
+                    // (Each reason's own part: from the first to the second.)
+                    [
+                        ("so it may be ", " a key file's"),
+                        ("the same hash (", ")"),
+                        ("", ", the most of the others"),
+                        ("", ", whose cost would be copied: "),
+                        ("", " the passphrase opened"),
+                        ("the source has ", " of the passphrase's"),
+                    ]
+                    .iter()
+                    .find_map(|(a, z)| Some(w.split_once(a)?.1.split_once(z)?.0.to_string()))
+                    .unwrap_or_else(|| panic!("{w}"))
+                };
+                d.why.iter().map(said).collect::<Vec<_>>()
+            })
+    };
+    let id = |c: Value, argon2| id_of(&c, &c, argon2);
+    let one = |i: &str| Ok(i.to_string());
+    let doubt = |a: &str, p: &str| Err(vec![format!("keyslot {a} (argon2), and {p} (PBKDF2)")]);
+    let none = || Err(vec!["no PBKDF2 keyslot".to_string()]);
+    let stronger = |f: &str, n: u64, p: &str, m: u64| format!("keyslot {f} ({n} iterations), has more than twice the iterations of keyslot {p} ({m} iterations)");
+    let (a0, p1, p2) = (keyslot(0, "argon2id", 262_144), keyslot(1, "pbkdf2", 100_000), keyslot(2, "pbkdf2", 400_000));
+    let i0 = keyslot(0, "argon2i", 262_144);
+    assert_eq!(id(c(&[&a0, &p1], ""), false), one("1"));
+    assert_eq!(id(c(&[&a0, &p1], ""), true), doubt("0", "keyslot 1"));
+    assert_eq!(id(c(&[&i0, &p1], ""), true), doubt("0", "keyslot 1"));
+    assert_eq!(id(c(&[&a0, &p1, &p2], ""), true), doubt("0", "keyslots 1, 2"));
+    assert_eq!(id(c(&[&a0, &p1, &p2], ""), false), one("2"));
+    // One of them left out as a key file's: the argon2 one, no doubt; a
+    // weaker PBKDF2 one, the others' as if it weren't there; one more than
+    // twice as strong, none is copied, unless the others are in doubt without
+    // it.
+    let all = c(&[&a0, &p1, &p2], "");
+    assert_eq!(id_of(&all, &c(&[&p1, &p2], ""), true), one("2"));
+    assert_eq!(id_of(&all, &c(&[&a0, &p2], ""), false), one("2"));
+    assert_eq!(id_of(&all, &c(&[&a0, &p2], ""), true), doubt("0", "keyslot 2"));
+    assert_eq!(id_of(&all, &c(&[&a0, &p1], ""), false), Err(vec![stronger("2", 400_000, "1", 100_000)]));
+    assert_eq!(id_of(&all, &c(&[&a0, &p1], ""), true), doubt("0", "keyslot 1"));
+    assert_eq!(id_of(&all, &c(&[&a0], ""), true), none());
+    // Twice the iterations are no more than twice; a crafted dump's count
+    // doubles past none.
+    for (file, pass, copied) in [(200_000, 100_000, true), (200_001, 100_000, false), (u64::MAX, u64::MAX / 2 + 1, true), (u64::MAX, 1, false)] {
+        let (p1, p2) = (keyslot(1, "pbkdf2", pass), keyslot(2, "pbkdf2", file));
+        let got = id_of(&c(&[&p1, &p2], ""), &c(&[&p1], ""), false);
+        assert_eq!(got, if copied { one("1") } else { Err(vec![stronger("2", file, "1", pass)]) }, "{file}, {pass}");
+    }
+    // One kind alone: no doubt.  The first of two as strong.
+    assert_eq!(id(c(&[&p2, &p1], ""), true), one("2"));
+    assert_eq!(id(c(&[&p1, &keyslot(3, "pbkdf2", 100_000)], ""), true), one("1"));
+    assert_eq!(id(c(&[&a0], ""), true), none());
+    assert_eq!(id(c(&[&a0], ""), false), none());
+    // A token's keyslot (of either kind) isn't the passphrase's.
+    let tpm = |i: u32| format!(r#"{{"id": "0", "type": "systemd-tpm2", "keyslots": ["{i}"]}}"#);
+    assert_eq!(id(c(&[&a0, &p1, &p2], &tpm(2)), true), doubt("0", "keyslot 1"));
+    assert_eq!(id(c(&[&a0, &p1, &p2], &tpm(0)), true), one("2"));
+    // deepin's names the passphrase's: that one alone counts, of either kind.
+    // Not when a TPM's names it too, or deepin's names two.
+    let deepin = |i: &str| format!(r#"{{"id": "1", "type": "usec-full-crypt", "keyslots": [{i}]}}"#);
+    for argon2 in [false, true] {
+        assert_eq!(id(c(&[&a0, &p1, &p2], &deepin(r#""1""#)), argon2), one("1"));
+        assert_eq!(id_of(&c(&[&a0, &p1, &p2], &deepin(r#""1""#)), &c(&[&a0, &p2], ""), argon2), one("1"));
+        assert_eq!(id(c(&[&a0, &p1, &p2], &deepin(r#""0""#)), argon2), none());
+        assert_eq!(id(c(&[&p1, &p2], &format!("{}, {}", deepin(r#""1""#), tpm(1))), argon2), one("2"));
+        assert_eq!(id(c(&[&p1, &p2, &keyslot(3, "pbkdf2", 1000)], &deepin(r#""1", "2""#)), argon2), one("3"));
+    }
+    // A reencrypt keyslot is no passphrase's: not counted.
+    let re = r#"{"id": "3", "type": "reencrypt", "kdf": "pbkdf2", "kdf_iterations": 900000}"#.to_string();
+    assert_eq!(id(c(&[&a0, &p1, &re], ""), true), doubt("0", "keyslot 1"));
+    assert_eq!(id(c(&[&a0, &p1, &re], ""), false), one("1"));
+    // Several hashes among the PBKDF2 ones the passphrase may have opened:
+    // none.  Not a token's, nor a reencrypt one's (its hash isn't recorded
+    // here).
+    let s2 = keyslot(2, "pbkdf2", 400_000).replace("sha256", "sha512");
+    let two = c(&[&a0, &p1, &s2], "");
+    let words = || Err(vec!["keyslot 1 sha256, keyslot 2 sha512".to_string()]);
+    assert_eq!(id_of(&two, &two, false), words());
+    assert_eq!(id(c(&[&a0, &p1, &s2], &tpm(2)), false), one("1"));
+    // Nor one of another hash left out as a key file's, stronger or weaker;
+    // one more than twice as strong of the same hash is a reason of its own.
+    let other = |f: &str, p: &str| format!("keyslot {f}, has another hash than keyslot {p}");
+    assert_eq!(id_of(&two, &c(&[&a0, &p1], ""), false), Err(vec![other("2 (sha512)", "1 (sha256)")]));
+    assert_eq!(id_of(&two, &c(&[&a0, &s2], ""), false), Err(vec![other("1 (sha256)", "2 (sha512)")]));
+    let p3 = keyslot(3, "pbkdf2", 1000);
+    assert_eq!(
+        id_of(&c(&[&p1, &s2, &p3], ""), &c(&[&p3], ""), false),
+        Err(vec![other("2 (sha512)", "3 (sha256)"), stronger("1", 100_000, "3", 1000)])
+    );
+    // They aren't weighed where those left are in doubt without them.
+    assert_eq!(id_of(&two, &c(&[&a0, &s2], ""), true), doubt("0", "keyslot 2"));
+    assert_eq!(id_of(&c(&[&p1, &s2, &p3], ""), &c(&[&s2, &p3], ""), false), Err(vec!["keyslot 2 sha512, keyslot 3 sha256".into()]));
+    // An argon2 one left out: only with a GRUB that may open it, beside
+    // another hash than sha256; no PBKDF2 one of sha256 left out with it.
+    let argon = || Err(vec!["keyslot 0 (argon2), may be the one".to_string()]);
+    assert_eq!(id_of(&c(&[&a0, &s2], ""), &c(&[&s2], ""), true), argon());
+    assert_eq!(id_of(&c(&[&a0, &s2], ""), &c(&[&s2], ""), false), one("2"));
+    assert_eq!(id_of(&c(&[&a0, &p1], ""), &c(&[&p1], ""), true), one("1"));
+    assert_eq!(id_of(&two, &c(&[&s2], ""), true), Err(vec![other("1 (sha256)", "2 (sha512)")]));
+    // (A hash the dump doesn't record is the digest's, which GRUB checked.)
+    let n2 = s2.replace(r#""kdf_hash": "sha512", "#, "");
+    assert_eq!(id_of(&c(&[&a0, &n2], ""), &c(&[&n2], ""), true), one("2"));
+    // Nor beside a recorded one that is the digest's.
+    for (digest, want) in [("sha512", one("2")), ("sha256", argon())] {
+        let mut all = c(&[&a0, &s2], "");
+        all.put("digest_hashes", Value::Arr(vec![digest.into()]));
+        assert_eq!(id_of(&all, &c(&[&s2], ""), true), want, "{digest}");
+    }
+}
+
+/// Whether GRUB may open argon2 keyslots: from 2.14 on (2.13, its
+/// development version, may), by the version of a package that is GRUB's
+/// own, or LoaderInfo's when that is later; unknown, it may, a LoaderInfo
+/// alone telling nothing of an earlier one (a patched build says it too).
+#[test]
+fn grubs_version_says_whether_it_opens_argon2() {
+    let two = format!("{}, {}", keyslot(0, "argon2id", 262_144), keyslot(1, "pbkdf2", 100_000));
+    let copied = |packages: &str, info: Option<&str>| {
+        let mut v = crate::json::parse(&grub_luks_layout(&two, None, Some(""))).unwrap();
+        let boot = v.at_mut(&["boot"]).unwrap();
+        boot.put("packages", crate::json::parse(packages).unwrap());
+        if let Some(i) = info {
+            let efi = format!(r#"{{"loader_interface": {{"loader_info": "{i}"}}}}"#);
+            boot.put("efi", crate::json::parse(&efi).unwrap());
+        }
+        let (n, notes) = grub_passphrase_cost(&built_from(&v.compact(), &[]));
+        assert_eq!(notes.len(), usize::from(n.is_none()), "{packages} {info:?}: {notes:?}");
+        n == Some(100_000)
+    };
+    for (old, packages, info) in [
+        (true, r#"{"grub2-common": "2.12-9+deb13u4", "grub-efi-amd64-signed": "1+2.12+9+deb13u4"}"#, None),
+        (true, r#"{"grub-pc": "2.06-13+deb12u2"}"#, None),
+        (true, r#"{"grub": "2:2.12-3"}"#, Some("GRUB 2.12")),
+        (true, r#"{"grub": "2.12_2"}"#, Some("rEFInd 0.14.2")),
+        (true, r#"{"grub2-tools": "2.12-66.fc44"}"#, None),
+        (false, r#"{"grub2-common": "2.14-160100.3.3"}"#, None),
+        (false, r#"{"grub": "2:2.16-1"}"#, None),
+        (false, r#"{"grub-common": "2.13-1"}"#, None),
+        (false, r#"{"grub": "r1234.abcdef-1"}"#, None),
+        // The ESP's GRUB is newer than the package.
+        (false, r#"{"grub": "2:2.12-3"}"#, Some("GRUB 2.14")),
+        // No package whose version is GRUB's own.
+        (false, r#"{"anduinos-grub": "2.0.5+repack1-2+resolute"}"#, None),
+        (false, r#"{"grub-btrfs": "4.14-1", "grub-efi-amd64-signed": "1+2.12+9+deb13u4"}"#, None),
+        (false, "{}", None),
+        (false, "{}", Some("GRUB 2.12")),
+    ] {
+        assert_eq!(copied(packages, info), old, "{packages} {info:?}");
+    }
+}
+
+/// crypto-3's other half (rank 10, A29 concern 3): a cheap PBKDF2 key-file
+/// keyslot listed first sets a typed passphrase's cost when GRUB doesn't
+/// read the container.  The user kept the first untokened keyslot's cost
+/// for those (2026-12-21).
+#[test]
+#[ignore = "crypto-3: rank 10's narrowing not taken, the user kept the first untokened keyslot for containers GRUB doesn't read"]
+fn a_typed_passphrase_doesnt_take_a_cheap_first_keyslots_cost() {
+    let cheap = PBKDF2_SLOT1
         .replace(r#""id": "1""#, r#""id": "0""#)
         .replace("2000000", "1000");
     let slow = ARGON2_SLOT0.replace(r#""id": "0""#, r#""id": "1""#);
-    let b = built_from(&layout(&format!("{cheap}, {slow}"), None, false), &[]);
-    let c = passphrase(&b);
-    if c.contains("--pbkdf-force-iterations=1000 ") {
-        wrong.push(format!("a typed passphrase at 1000 PBKDF2 iterations: {c}"));
-    }
-    assert!(wrong.is_empty(), "{wrong:#?}");
+    let b = built_from(&grub_luks_layout(&format!("{cheap}, {slow}"), None, None), &[]);
+    let c = root_passphrase(&b);
+    assert!(
+        !c.contains("--pbkdf-force-iterations=1000 "),
+        "a typed passphrase at 1000 PBKDF2 iterations: {c}"
+    );
 }
 
 /// crypto-5: crypttab's `key-slot=` has cryptsetup try that slot alone, so
@@ -16091,6 +18388,62 @@ fn boot_key_adds(b: &Built) -> Vec<String> {
         .filter(|s| s.contains("luksAddKey"))
         .cloned()
         .collect()
+}
+
+/// The temporary key's removal (`temp_key_removal`, both kinds of boot
+/// key step that make it) under sh with a fake cryptsetup: with the key
+/// gone, no cryptsetup, exit 0 as before, and one `warning:` line naming
+/// the device and how to find and remove the leftover keyslot by hand;
+/// with the key there (and opening the device), luksRemoveKey and no
+/// warning.
+#[test]
+fn temp_key_removal_warns_when_the_temporary_key_is_gone() {
+    use std::os::unix::fs::PermissionsExt;
+    let d = crate::testutil::TempDir::new("temp-key-removal");
+    let log = d.path().join("log");
+    let fake = d.path().join("cryptsetup");
+    std::fs::write(&fake, format!("#!/bin/sh\necho \"cryptsetup $*\" >> {}\nexit 0\n", log.display())).unwrap();
+    std::fs::set_permissions(&fake, std::fs::Permissions::from_mode(0o755)).unwrap();
+    let tmp = d.path().join("keys/cryptdata").to_string_lossy().into_owned();
+    let script = temp_key_removal(&tmp, "cryptdata", "/dev/vdb3", "/mnt/bko-target", "/crypto_keyfile.bin", " --keyfile-offset=512 --keyfile-size=4096");
+    let run = || {
+        std::process::Command::new("sh")
+            .args(["-c", &script])
+            .env("PATH", format!("{}:/usr/bin:/bin", d.path().display()))
+            .output()
+            .unwrap()
+    };
+    let o = run();
+    let err = String::from_utf8_lossy(&o.stderr).into_owned();
+    assert_eq!(o.status.code(), Some(0), "{err}");
+    assert!(!log.exists(), "no cryptsetup: {}", std::fs::read_to_string(&log).unwrap_or_default());
+    let w: Vec<&str> = err.lines().filter(|l| l.contains("warning:")).collect();
+    assert_eq!(w, [temp_key_gone_text(&tmp, "cryptdata", "/dev/vdb3", "/mnt/bko-target", "/crypto_keyfile.bin", " --keyfile-offset=512 --keyfile-size=4096")], "{err}");
+    // The restored key file's keyslot (GRUB's cryptodisk, the encrypt
+    // hook, crypttab unlock with it) and a token's are named to keep, the
+    // key file tested with crypttab's slice, so a passphrase-only test
+    // can't make either look like the leftover one.
+    for part in [
+        "warning: cryptdata: the temporary key ",
+        "its keyslot on /dev/vdb3, if one is left, was not removed",
+        "cryptsetup luksDump /dev/vdb3",
+        "cryptsetup open --test-passphrase --key-slot=N /dev/vdb3",
+        "cryptsetup open --test-passphrase --key-slot=N --key-file=/mnt/bko-target/crypto_keyfile.bin --keyfile-offset=512 --keyfile-size=4096 /dev/vdb3 whether the restored key file /crypto_keyfile.bin does",
+        "Keep the keyslot of the restored key file: the restored system unlocks /dev/vdb3 with it.",
+        "every keyslot the Tokens section of luksDump names (systemd-tpm2, systemd-fido2, clevis)",
+        "cryptsetup luksKillSlot /dev/vdb3 N, giving a key that opens another keyslot (the passphrase it asks for, or --key-file=FILE)",
+        "Never remove the last keyslot a key you have opens.",
+    ] {
+        assert!(w[0].contains(part), "{part}: {}", w[0]);
+    }
+    std::fs::create_dir_all(d.path().join("keys")).unwrap();
+    std::fs::write(&tmp, b"k").unwrap();
+    let o = run();
+    let err = String::from_utf8_lossy(&o.stderr).into_owned();
+    assert_eq!(o.status.code(), Some(0), "{err}");
+    assert!(err.is_empty(), "{err}");
+    let ran = std::fs::read_to_string(&log).unwrap();
+    assert!(ran.ends_with(&format!("cryptsetup luksRemoveKey /dev/vdb3 {tmp}\n")), "{ran}");
 }
 
 /// crypto-5, what each key gets: with a key file, the key file's
@@ -16145,7 +18498,10 @@ fn crypttab_key_slot_goes_to_the_key_crypttab_opens_with() {
     for (opts, noted) in [(&["luks"][..], false), (&["luks", "key-slot=32"][..], true)] {
         for k in [key, None] {
             let b = built_from(&data_luks("", k, opts), &[]);
-            let all = every_command(&b);
+            // The temporary key's removal says how to test a key against
+            // one keyslot (--key-slot=N) should that key be gone
+            // (temp_key_gone_text): no keyslot option on any cryptsetup.
+            let all = every_command(&b).replace("--key-slot=N ", "");
             assert!(!all.contains("key-slot"), "{opts:?} {k:?}: {all}");
             assert_eq!(
                 b.notes.iter().any(|n| n.contains("key-slot=32")),
@@ -16155,6 +18511,500 @@ fn crypttab_key_slot_goes_to_the_key_crypttab_opens_with() {
             );
         }
     }
+}
+
+/// A link refusal's text with crypttab's key-slot=N names the keyslot
+/// the format stage put its key in (luksFormat's --key-slot=M) as the one
+/// a temporary key is in (crate::keylink's refused_text works M out
+/// on its own): with the temporary key alone (`Kept::Temp`) and beside
+/// GRUB's passphrase (`Kept::TempOr`), for N 0 and not 0; and only if the
+/// format stage had no --key-file, whose key M would hold instead.
+#[test]
+fn a_key_slot_refusal_names_the_format_stage_keyslot() {
+    let key = Some("/etc/keys/data.key");
+    let cryptodisk = |opt: &str| {
+        let t = swapped(
+            &sample::luks_keyfile(),
+            r#""key_file": "/etc/keys/root.key", "options": ["luks"]"#,
+            &format!(r#""key_file": "/etc/keys/root.key", "options": ["luks", "{opt}"]"#),
+        );
+        let t = swapped(
+            &t,
+            r#",
+      {"spec": "UUID=0b0e2c6e-1111-4222-8333-444455556666", "file": "/boot", "type": "ext4", "options": "defaults", "freq": 0, "passno": 2, "resolves_to": "vda1"}"#,
+            "",
+        );
+        let t = swapped(
+            &t,
+            r#""mounts": []"#,
+            r#""mounts": [{"target": "/", "source": "/dev/mapper/cryptroot", "device": "dm-1", "fstype": "btrfs", "size_bytes": 14178844672, "used_bytes": 2147483648}]"#,
+        );
+        swapped(
+            &t,
+            r#""grub": {"debconf""#,
+            r#""grub": {"default_grub": {"GRUB_ENABLE_CRYPTODISK": "y"}, "debconf""#,
+        )
+    };
+    for n in [0u64, 1, 2] {
+        let opt = format!("key-slot={n}");
+        for (kind, layout, dev, grub) in [
+            ("temporary key", data_luks("", key, &["luks", &opt]), "/dev/vdb2", false),
+            ("GRUB's cryptodisk", cryptodisk(&opt), "/dev/vdb3", true),
+        ] {
+            let tag = format!("{kind}, {opt}");
+            let b = built_from(&layout, &[]);
+            assert!(b.problems.is_empty(), "{tag}: {:?}", b.problems);
+            let f = luks_format_of(&b);
+            let m: Vec<&String> = f.iter().filter(|a| a.starts_with("--key-slot=")).collect();
+            assert_eq!(m.len(), 1, "{tag}: {f:?}");
+            let m = m[0].trim_start_matches("--key-slot=");
+            assert_ne!(m, n.to_string(), "{tag}: {f:?}");
+            let adds = boot_key_adds(&b);
+            assert_eq!(adds.len(), 1, "{tag}: {adds:#?}");
+            // The temporary key's removal, its own step or the end of the
+            // one that adds the key file's keyslot (GRUB's cryptodisk):
+            // a key step that `warns`, so the terminal has its warning
+            // should the temporary key be gone (temp_key_removal).
+            let removals: Vec<&Cmd> = b
+                .stage(Stage::Boot)
+                .iter()
+                .filter(|c| c.argv.last().is_some_and(|s| s.contains("luksRemoveKey")))
+                .collect();
+            assert_eq!(removals.len(), 1, "{tag}: {removals:#?}");
+            assert!(removals[0].warns && removals[0].key_step, "{tag}: {:?}", removals[0]);
+            assert_eq!(
+                adds[0].contains("else leave --key-file=OLD out and type the passphrase GRUB asks for"),
+                grub,
+                "{tag}: {}",
+                adds[0]
+            );
+            assert!(
+                adds[0].contains(&format!(
+                    "; if the format stage had no --key-file, that boot stage also removes its temporary key from keyslot {m} while this run still has the key, else (a reboot since) the key stays in keyslot {m}: remove it then (cryptsetup luksKillSlot --key-file=FILE {dev} {m})"
+                )) && adds[0].matches("luksKillSlot --key-file=FILE").count() == 1,
+                "{tag}: {}",
+                adds[0]
+            );
+        }
+    }
+}
+
+/// The boot stage's --key-file key step as the plan writes it, run by sh
+/// with a fake bko-holt (`BKO_HOLT`, as exec gives a key step) and
+/// cryptsetup (crate::keylink::or_fail, `Kept::Given`).  Crypttab's key
+/// file refused with no link on its path (3) fails the step, no key
+/// tested, nothing labelled a warning.  Refused with a link (4), it gets
+/// no keyslot and a warning once --key-file's key opens the container;
+/// with crypttab's key-slot=0 only if it opens keyslot 0, the one the
+/// restored boot tries, which the format stage left free for the key file
+/// (`crypttab_key_slot_goes_to_the_key_crypttab_opens_with`): an empty
+/// keyslot 0 fails the step, nothing changed.  Resolved, the key file's
+/// keyslot is added beside --key-file's, in keyslot 0 with key-slot=0.
+#[test]
+fn a_key_file_key_step_under_sh() {
+    let key = Some("/etc/keys/data.key");
+    let d = crate::testutil::TempDir::new("load-key-file-step-sh");
+    let log = d.path().join("log");
+    let bin = fakes(
+        d.path(),
+        &[
+            (
+                "cryptsetup",
+                format!(
+                    "echo \"cryptsetup $*\" >> {}; case \"$*\" in *--test-passphrase*--key-slot=*--key-file=/root/pass*) exit \"${{OPENS#*:}}\" ;; *--test-passphrase*--key-file=/root/pass*) exit \"${{OPENS%%:*}}\" ;; *--test-passphrase*) exit 2 ;; esac; exit 0",
+                    log.display()
+                ),
+            ),
+            (
+                "holt",
+                "[ \"$CODE\" = 0 ] && { echo /t/root/k; exit 0; }; o=2; p=; for a; do case $a in --warn) p='warning: ' ;; --why-on-stdout) o=1 ;; esac; done; echo \"${p}bko-holt key-path: /etc/keys/data.key: $WHY\" >&$o; exit \"$CODE\"".into(),
+            ),
+        ],
+    );
+    let holt = format!("{bin}/holt");
+    let step = |opts: &[&str]| {
+        let b = built_from(&data_luks("", key, opts), &["--key-file", "data=/root/pass"]);
+        assert!(b.problems.is_empty(), "{:?}", b.problems);
+        let adds: Vec<&Cmd> = b
+            .stage(Stage::Boot)
+            .iter()
+            .filter(|c| c.key_step && c.argv.last().is_some_and(|s| s.contains("luksAddKey")))
+            .collect();
+        assert_eq!(adds.len(), 1, "{adds:#?}");
+        assert!(adds[0].warns, "{:?}", adds[0]);
+        adds[0].argv.last().unwrap().clone()
+    };
+    // OPENS: --key-file's test exits it, or, OPENS being A:B, A, and B
+    // when one keyslot alone is asked.
+    let sh = |script: &str, code: u8, opens: &str| {
+        let _ = std::fs::remove_file(&log);
+        let o = std::process::Command::new("/bin/sh")
+            .args(["-c", script])
+            .env("BKO_HOLT", &holt)
+            .env("CODE", code.to_string())
+            .env("WHY", if code == 4 { "leads to /gone, dangling" } else { "not in the restored tree" })
+            .env("OPENS", opens)
+            .env("PATH", format!("{bin}:/usr/bin:/bin"))
+            .output()
+            .unwrap();
+        (
+            o.status.code(),
+            String::from_utf8_lossy(&o.stderr).into_owned(),
+            std::fs::read_to_string(&log).unwrap_or_default(),
+        )
+    };
+    for (opts, slot) in [(&["luks"][..], None), (&["luks", "key-slot=0"][..], Some(0))] {
+        let script = step(opts);
+        let tag = format!("{opts:?}");
+        // No link: fails, no key tested, no `warning`.
+        let (code, err, calls) = sh(&script, 3, "0");
+        assert_eq!(code, Some(3), "{tag}: {err}");
+        assert!(
+            err.starts_with("bko-holt key-path: /etc/keys/data.key: not in the restored tree\n")
+                && err.contains("put /etc/keys/data.key back in the restored tree")
+                && !err.contains("warning"),
+            "{tag}: {err}"
+        );
+        assert_eq!(calls, "", "{tag}");
+        // A link, --key-file's key opening it (in keyslot 0 with
+        // key-slot=0): a warning, no keyslot added.
+        let (code, err, calls) = sh(&script, 4, "0");
+        assert_eq!(code, Some(0), "{tag}: {err}");
+        let tested = match slot {
+            // Any keyslot first, then keyslot N alone.
+            Some(n) => format!("cryptsetup open --test-passphrase --key-file=/root/pass /dev/vdb2\ncryptsetup open --test-passphrase --key-slot={n} --key-file=/root/pass /dev/vdb2"),
+            None => "cryptsetup open --test-passphrase --key-file=/root/pass /dev/vdb2".into(),
+        };
+        assert!(
+            err.starts_with("warning: bko-holt key-path: /etc/keys/data.key: leads to /gone, dangling\n")
+                && err.contains("warning: data: the restored key file /etc/keys/data.key has a symbolic link on its path"),
+            "{tag}: {err}"
+        );
+        assert_eq!(calls.trim_end(), tested, "{tag}");
+        // ... not opening it (key-slot=0: it opens another keyslot, and
+        // keyslot 0 is empty, exit 1, as the format stage left it): fails,
+        // nothing changed, no `warning`.
+        let (code, err, calls) = sh(&script, 4, if slot.is_some() { "0:1" } else { "2" });
+        assert_eq!(code, Some(4), "{tag}: {err}");
+        assert!(
+            err.starts_with("bko-holt key-path: /etc/keys/data.key: leads to /gone, dangling\n")
+                && !err.contains("warning")
+                && !calls.contains("luksAddKey"),
+            "{tag}: {err}{calls}"
+        );
+        if slot.is_some() {
+            assert!(
+                err.contains("Nor does --key-file's key open keyslot 0 of /dev/vdb2")
+                    && err.contains("cryptsetup luksAddKey --key-slot=0 --key-file=OLD /dev/vdb2 FILE"),
+                "{err}"
+            );
+            // --key-file unreadable (exit 1 on any keyslot): cryptsetup's
+            // own exit, keyslot 0 never asked, not that it doesn't open it.
+            let (code, err, calls) = sh(&script, 4, "1");
+            assert_eq!(code, Some(1), "{tag}: {err}");
+            assert!(
+                err.contains("cryptsetup open --test-passphrase on /dev/vdb2: exit 1")
+                    && !err.contains("Nor does")
+                    && !err.contains("warning")
+                    && !calls.contains("--key-slot=")
+                    && !calls.contains("luksAddKey"),
+                "{tag}: {err}{calls}"
+            );
+        } else {
+            assert!(err.contains("Nor does --key-file's key open /dev/vdb2:"), "{err}");
+        }
+        // Resolved: the key file's keyslot beside --key-file's.
+        let (code, err, calls) = sh(&script, 0, "0");
+        assert_eq!(code, Some(0), "{tag}: {err}");
+        let add = calls.lines().find(|l| l.contains("luksAddKey")).unwrap_or_default();
+        assert!(
+            add.starts_with("cryptsetup luksAddKey --key-file=/root/pass ")
+                && add.ends_with(" /dev/vdb2 /t/root/k")
+                && add.contains("--key-slot=0") == slot.is_some(),
+            "{tag}: {calls}"
+        );
+    }
+}
+
+/// The boot stage's --key-file key step after a format stage that had no
+/// --key-file (the container made with a temporary key,
+/// `RUN_DIR/keys/data`), run by sh with a fake bko-holt and a fake
+/// cryptsetup that keeps which keys open the device
+/// (commands::given_temp_key_removal).  The temporary key there: once the
+/// restored key file's keyslot is in place, and the key file (in keyslot
+/// 0 with crypttab's key-slot=0) is shown to open the device right
+/// before, its keyslot is removed, and the key file and --key-file's key
+/// are then shown to open the device.  Gone (a format stage with
+/// --key-file, or a reboot): nothing removed, no word, the cryptsetup
+/// commands as before.  Holding --key-file's bytes, or no longer opening
+/// the device (a run again): nothing removed.  A key that no longer opens
+/// after the removal fails the step, saying so.  The key file refused
+/// for a link: the temporary key goes once --key-file's key opens the
+/// device, which it must still do after.  Never a removal after a
+/// luksAddKey that failed (--key-file's key opening no keyslot, the plain
+/// mixed case; crypttab's keyslot N taken): the step ends with its
+/// status, the temporary key's keyslot kept.  The key file not opening
+/// the device right before: nothing removed, the step fails.  A
+/// luksRemoveKey that fails, or a test of the temporary key that fails
+/// other than by not opening: the step fails there, nothing after.
+#[test]
+fn a_key_file_key_step_removes_the_format_stages_temporary_key() {
+    let key = Some("/etc/keys/data.key");
+    let d = crate::testutil::TempDir::new("load-key-file-step-tmp");
+    let dir = d.path().display().to_string();
+    let log = format!("{dir}/log");
+    let (tmp, given) = (format!("{dir}/tmp"), format!("{dir}/pass"));
+    // State: `added` once luksAddKey ran, `removed` once luksRemoveKey did.
+    // The temporary key opens until removed; --key-file's key always,
+    // unless BREAK=g after the removal, or BREAK=G (never); the key file
+    // once added, unless BREAK=k after the removal, or BREAK=K (never).
+    // FAILADD=N: luksAddKey exits N, adding nothing; FAILRM: luksRemoveKey
+    // exits 1, removing nothing; TMPERR=N: the temporary key's test exits N.
+    let bin = fakes(
+        d.path(),
+        &[
+            (
+                "cryptsetup",
+                format!(
+                    "echo \"cryptsetup $*\" >> {log}; case \"$*\" in *luksAddKey*) [ -n \"$FAILADD\" ] && exit \"$FAILADD\"; touch {dir}/added ;; *luksRemoveKey*) [ -n \"$FAILRM\" ] && exit 1; touch {dir}/removed ;; *--test-passphrase*--key-file={tmp}\\ *) [ -n \"$TMPERR\" ] && exit \"$TMPERR\"; [ -e {dir}/removed ] && exit 2; exit 0 ;; *--test-passphrase*--key-file={given}\\ *) [ \"$BREAK\" = G ] && exit 2; [ -e {dir}/removed ] && [ \"$BREAK\" = g ] && exit 2; exit 0 ;; *--test-passphrase*) [ -e {dir}/added ] || exit 2; [ \"$BREAK\" = K ] && exit 2; [ -e {dir}/removed ] && [ \"$BREAK\" = k ] && exit 2; exit 0 ;; esac; exit 0"
+                ),
+            ),
+            (
+                "holt",
+                "[ \"$CODE\" = 0 ] && { echo /t/root/k; exit 0; }; echo 'bko-holt key-path: /etc/keys/data.key: leads to /gone, dangling'; exit \"$CODE\"".into(),
+            ),
+            // CMPERR=N: cmp exits N (127: no cmp, 2: a file it can't read).
+            ("cmp", "[ -n \"$CMPERR\" ] && exit \"$CMPERR\"; exec /usr/bin/cmp \"$@\"".into()),
+        ],
+    );
+    let holt = format!("{bin}/holt");
+    let step = |opts: &[&str]| {
+        let b = built_from(&data_luks("", key, opts), &["--key-file", "data=/root/pass"]);
+        assert!(b.problems.is_empty(), "{:?}", b.problems);
+        let adds: Vec<&Cmd> = b
+            .stage(Stage::Boot)
+            .iter()
+            .filter(|c| c.key_step && c.argv.last().is_some_and(|s| s.contains("luksAddKey")))
+            .collect();
+        assert_eq!(adds.len(), 1, "{adds:#?}");
+        // One step: the temporary key goes inside it, not in a step of
+        // its own.
+        assert_eq!(b.stage(Stage::Boot).iter().filter(|c| c.key_step).count(), 1);
+        adds[0]
+            .argv
+            .last()
+            .unwrap()
+            .replace(&format!("{RUN_DIR}/keys/data"), &tmp)
+            .replace("/root/pass", &given)
+    };
+    // TMP: the temporary key's bytes, or none; ENV: the fake's switches
+    // (FAILADD, FAILRM, TMPERR).
+    let sh_env = |script: &str, code: u8, tmp_key: Option<&str>, brk: &str, env: &[(&str, &str)]| {
+        for f in ["log", "added", "removed", "tmp"] {
+            let _ = std::fs::remove_file(format!("{dir}/{f}"));
+        }
+        std::fs::write(&given, "the passphrase").unwrap();
+        if let Some(b) = tmp_key {
+            std::fs::write(&tmp, b).unwrap();
+        }
+        let mut c = std::process::Command::new("/bin/sh");
+        c.args(["-c", script])
+            .env("BKO_HOLT", &holt)
+            .env("CODE", code.to_string())
+            .env("BREAK", brk)
+            .env("PATH", format!("{bin}:/usr/bin:/bin"));
+        for v in ["FAILADD", "FAILRM", "TMPERR", "CMPERR"] {
+            c.env_remove(v);
+        }
+        for (n, v) in env {
+            c.env(n, v);
+        }
+        let o = c.output().unwrap();
+        (
+            o.status.code(),
+            String::from_utf8_lossy(&o.stderr).into_owned(),
+            std::fs::read_to_string(&log).unwrap_or_default(),
+        )
+    };
+    let sh = |script: &str, code: u8, tmp_key: Option<&str>, brk: &str| sh_env(script, code, tmp_key, brk, &[]);
+    for (opts, slot) in [(&["luks"][..], ""), (&["luks", "key-slot=0"][..], " --key-slot=0")] {
+        let script = step(opts);
+        let tag = format!("{opts:?}");
+        // The temporary key there: added, the key file tested, removed,
+        // both keys still open.
+        let (code, err, calls) = sh(&script, 0, Some("random"), "");
+        assert_eq!(code, Some(0), "{tag}: {err}");
+        assert!(err.is_empty(), "{tag}: {err}");
+        let want = [
+            format!("cryptsetup open --test-passphrase{slot} --key-file=/t/root/k /dev/vdb2"),
+            format!("cryptsetup luksAddKey --key-file={given} "),
+            format!("cryptsetup open --test-passphrase --key-file={tmp} /dev/vdb2"),
+            format!("cryptsetup open --test-passphrase --key-file={given} /dev/vdb2"),
+            format!("cryptsetup open --test-passphrase{slot} --key-file=/t/root/k /dev/vdb2"),
+            format!("cryptsetup luksRemoveKey /dev/vdb2 {tmp}"),
+            format!("cryptsetup open --test-passphrase{slot} --key-file=/t/root/k /dev/vdb2"),
+            format!("cryptsetup open --test-passphrase --key-file={given} /dev/vdb2"),
+        ];
+        let lines: Vec<&str> = calls.lines().collect();
+        assert_eq!(lines.len(), want.len(), "{tag}: {calls}");
+        for (l, w) in lines.iter().zip(&want) {
+            assert!(l.starts_with(w.as_str()), "{tag}: {l:?} is not {w:?}: {calls}");
+        }
+        assert!(lines[1].contains(&format!("{slot} /dev/vdb2 /t/root/k")) || slot.is_empty(), "{tag}: {calls}");
+        // No temporary key (a format stage with --key-file, or a reboot
+        // since): the key file's keyslot alone, silent, as before.
+        let (code, err, calls) = sh(&script, 0, None, "");
+        assert_eq!(code, Some(0), "{tag}: {err}");
+        assert!(err.is_empty(), "{tag}: {err}");
+        assert_eq!(calls.lines().count(), 2, "{tag}: {calls}");
+        assert!(calls.contains("luksAddKey") && !calls.contains("luksRemoveKey") && !calls.contains(&tmp), "{tag}: {calls}");
+        // --key-file holding the temporary key's bytes: its keyslot is
+        // --key-file's, kept.
+        let (code, err, calls) = sh(&script, 0, Some("the passphrase"), "");
+        assert_eq!(code, Some(0), "{tag}: {err}");
+        assert!(!calls.contains("luksRemoveKey") && !calls.contains(&tmp), "{tag}: {calls}");
+        // cmp failing (none on PATH, a file it can't read): nothing
+        // proves --key-file's key isn't the temporary key, so its keyslot
+        // stays, with a warning, the step going on.  With the temporary
+        // key the only keyslot --key-file's key opens, a removal would
+        // leave none of its own.
+        for (cmp_err, bytes) in [("127", "the passphrase"), ("2", "random")] {
+            let (code, err, calls) = sh_env(&script, 0, Some(bytes), "", &[("CMPERR", cmp_err)]);
+            assert_eq!(code, Some(0), "{tag}, CMPERR={cmp_err}: {err}");
+            assert!(!calls.contains("luksRemoveKey") && !calls.contains(&tmp), "{tag}, CMPERR={cmp_err}: {calls}");
+            assert!(
+                err.starts_with(&format!("warning: data: cmp could not compare --key-file's key with the temporary key {tmp} (exit {cmp_err}), so the temporary key's keyslot on /dev/vdb2"))
+                    && err.contains("Never remove the last keyslot a key you have opens."),
+                "{tag}, CMPERR={cmp_err}: {err}"
+            );
+        }
+        // The key file no longer opening it after the removal: the step
+        // fails, saying so.
+        let (code, err, calls) = sh(&script, 0, Some("random"), "k");
+        assert_eq!(code, Some(1), "{tag}: {err}");
+        assert!(
+            calls.contains("luksRemoveKey")
+                && err.contains(&format!("data: the temporary key {tmp}'s keyslot on /dev/vdb2 was removed"))
+                && err.contains("but then the restored key file /etc/keys/data.key no longer opened /dev/vdb2")
+                && err.contains("cryptsetup luksDump /dev/vdb2"),
+            "{tag}: {err}"
+        );
+        // ... nor --key-file's key, which opened it before.
+        let (code, err, _) = sh(&script, 0, Some("random"), "g");
+        assert_eq!(code, Some(1), "{tag}: {err}");
+        assert!(err.contains("but then --key-file's key no longer opened /dev/vdb2"), "{tag}: {err}");
+        // luksAddKey failing: --key-file's key opening no keyslot (the
+        // plain mixed case: the temporary key the only keyslot, exit 2),
+        // or crypttab's keyslot N taken (exit 1).  The step ends there,
+        // with its status: no luksRemoveKey, after the luksAddKey only a
+        // test of --key-file's key, the temporary key's keyslot kept.
+        // --key-file's key not opening the device is said in words, and
+        // the temporary key's keyslot kept while the run has it (and only
+        // then); a key that opens it, cryptsetup's own word alone.
+        for (fail, brk, tmp_key) in [("2", "G", Some("random")), ("2", "G", None), ("1", "", Some("random"))] {
+            let (code, err, calls) = sh_env(&script, 0, tmp_key, brk, &[("FAILADD", fail)]);
+            let tag = format!("{tag}, FAILADD={fail}, BREAK={brk}, tmp {}", tmp_key.is_some());
+            assert_eq!(code.map(|c| c.to_string()).as_deref(), Some(fail), "{tag}: {err}");
+            assert!(!calls.contains("luksRemoveKey"), "{tag}: {calls}");
+            let lines: Vec<&str> = calls.trim_end().lines().collect();
+            assert!(lines.len() >= 2 && lines[lines.len() - 2].contains("luksAddKey"), "{tag}: {calls}");
+            assert!(lines[lines.len() - 1].starts_with(&format!("cryptsetup open --test-passphrase --key-file={given} /dev/vdb2")), "{tag}: {calls}");
+            assert!(!std::path::Path::new(&format!("{dir}/removed")).exists(), "{tag}");
+            let said = "data: --key-file's key does not open /dev/vdb2, so no keyslot of the restored key file /etc/keys/data.key was added and none removed. Give --key-file data=FILE with a key that opens /dev/vdb2, or run the boot stage again without --key-file, before rebooting";
+            let kept = format!("data: the temporary key {tmp}'s keyslot on /dev/vdb2 (a format stage without --key-file made /dev/vdb2 with it) stays");
+            if brk == "G" {
+                assert!(err.contains(said), "{tag}: {err}");
+                assert_eq!(err.contains(&kept), tmp_key.is_some(), "{tag}: {err}");
+            } else {
+                assert!(err.is_empty(), "{tag}: {err}");
+            }
+        }
+        // The key file not opening the device right before the removal
+        // (its keyslot "added", or found, but it doesn't open): nothing
+        // removed, the step fails, saying so.
+        let (code, err, calls) = sh(&script, 0, Some("random"), "K");
+        assert_eq!(code, Some(1), "{tag}: {err}");
+        assert!(!calls.contains("luksRemoveKey"), "{tag}: {calls}");
+        assert!(
+            err.contains("data: the restored key file /etc/keys/data.key does not open /dev/vdb2, so no keyslot was removed: the temporary key")
+                && err.contains("on /dev/vdb2 (a format stage without --key-file made /dev/vdb2 with it) stays."),
+            "{tag}: {err}"
+        );
+        // luksRemoveKey failing: the step fails with its status, no test
+        // after it.
+        let (code, err, calls) = sh_env(&script, 0, Some("random"), "", &[("FAILRM", "1")]);
+        assert_eq!(code, Some(1), "{tag}: {err}");
+        assert!(calls.trim_end().lines().last().is_some_and(|l| l.contains("luksRemoveKey")), "{tag}: {calls}");
+        // The temporary key's test failing other than by not opening (no
+        // memory for argon2): the step fails with that status, nothing
+        // removed.
+        let (code, err, calls) = sh_env(&script, 0, Some("random"), "", &[("TMPERR", "5")]);
+        assert_eq!(code, Some(5), "{tag}: {err}");
+        assert!(!calls.contains("luksRemoveKey") && err.contains("exit 5"), "{tag}: {calls}\n{err}");
+        // The key file refused for a link, --key-file's key opening it
+        // (keyslot 0 with key-slot=0): a warning, no keyslot of the key
+        // file, the temporary key removed once --key-file's key opens it
+        // right before, --key-file's key still opening after.
+        let (code, err, calls) = sh(&script, 4, Some("random"), "");
+        assert_eq!(code, Some(0), "{tag}: {err}");
+        assert!(err.contains("warning: data: the restored key file /etc/keys/data.key has a symbolic link"), "{tag}: {err}");
+        assert!(!calls.contains("luksAddKey"), "{tag}: {calls}");
+        let last: Vec<&str> = calls.lines().rev().take(4).collect();
+        assert_eq!(
+            last,
+            [
+                format!("cryptsetup open --test-passphrase{slot} --key-file={given} /dev/vdb2"),
+                format!("cryptsetup luksRemoveKey /dev/vdb2 {tmp}"),
+                format!("cryptsetup open --test-passphrase{slot} --key-file={given} /dev/vdb2"),
+                format!("cryptsetup open --test-passphrase --key-file={tmp} /dev/vdb2"),
+            ],
+            "{tag}: {calls}"
+        );
+        // ... --key-file's key no longer opening it after: fails loudly.
+        let (code, err, _) = sh(&script, 4, Some("random"), "g");
+        assert_eq!(code, Some(1), "{tag}: {err}");
+        assert!(err.contains("but then --key-file's key no longer opened /dev/vdb2"), "{tag}: {err}");
+        // ... --key-file's key opening nothing: the refusal, nothing
+        // removed.
+        let (code, _, calls) = sh(&script, 4, Some("random"), "G");
+        assert_eq!(code, Some(4), "{tag}");
+        assert!(!calls.contains("luksRemoveKey"), "{tag}: {calls}");
+        // ... luksRemoveKey failing: the step fails.
+        let (code, _, calls) = sh_env(&script, 4, Some("random"), "", &[("FAILRM", "1")]);
+        assert_eq!(code, Some(1), "{tag}");
+        assert!(calls.trim_end().lines().last().is_some_and(|l| l.contains("luksRemoveKey")), "{tag}: {calls}");
+        // ... cmp failing, --key-file's key a copy of the temporary key
+        // (its only keyslot): nothing removed, a warning, the step going
+        // on.
+        let (code, err, calls) = sh_env(&script, 4, Some("the passphrase"), "", &[("CMPERR", "127")]);
+        assert_eq!(code, Some(0), "{tag}: {err}");
+        assert!(!calls.contains("luksRemoveKey") && !calls.contains(&tmp), "{tag}: {calls}");
+        assert!(err.contains(&format!("warning: data: cmp could not compare --key-file's key with the temporary key {tmp} (exit 127)")), "{tag}: {err}");
+        // ... no temporary key: the warning, nothing removed.
+        let (code, _, calls) = sh(&script, 4, None, "");
+        assert_eq!(code, Some(0), "{tag}");
+        assert!(!calls.contains("luksRemoveKey") && !calls.contains(&tmp), "{tag}: {calls}");
+    }
+    // Run again after the removal (the temporary key's file still there,
+    // its keyslot gone): nothing removed twice.
+    let script = step(&["luks"]);
+    let (code, err, _) = sh(&script, 0, Some("random"), "");
+    assert_eq!(code, Some(0), "{err}");
+    let _ = std::fs::remove_file(&log);
+    let o = std::process::Command::new("/bin/sh")
+        .args(["-c", &script])
+        .env("BKO_HOLT", &holt)
+        .env("CODE", "0")
+        .env("BREAK", "")
+        .env("PATH", format!("{bin}:/usr/bin:/bin"))
+        .output()
+        .unwrap();
+    let calls = std::fs::read_to_string(&log).unwrap_or_default();
+    assert_eq!(o.status.code(), Some(0));
+    assert!(
+        !calls.contains("luksRemoveKey") && !calls.contains("luksAddKey") && calls.contains(&format!("--key-file={tmp} ")),
+        "{calls}"
+    );
 }
 
 /// crypto-keyslot-pbkdf-cost: the restored key file's keyslot costs what
@@ -16180,7 +19030,7 @@ fn the_restored_key_files_keyslot_costs_what_the_sources_did() {
         assert!(b.problems.is_empty(), "{extra:?}: {:?}", b.problems);
         let adds = boot_key_adds(&b);
         assert_eq!(adds.len(), 1, "{extra:?}: {adds:#?}");
-        assert!(adds[0].contains(&format!(" {COST} /dev/vdb2 /mnt/bko-target/etc/keys/data.key")), "{extra:?}: {}", adds[0]);
+        assert!(adds[0].contains(&format!(" {COST} /dev/vdb2 \"$k\"")), "{extra:?}: {}", adds[0]);
     }
     // key-slot=1: keyslot 1's own cost; keyslot 0's with key-slot=0.
     let two = header(&format!("{SMALL}, {big}"), "");
@@ -16542,6 +19392,52 @@ fn partition_content<'a>(v: &'a mut Value, name: &str) -> &'a mut Value {
         .unwrap_or_else(|| panic!("the corpus changed, no {name}"))
 }
 
+/// Numbers no dump holds, in a damaged or edited layout: a problem that
+/// names the place, before anything is written.
+#[test]
+fn numbers_no_source_has_are_problems() {
+    let raid = |n: Value| {
+        let mut v = corpus_dump("rocky10-raid5");
+        let md = v.at_mut(&["storage", "md_arrays", "1", "md"]).unwrap();
+        md.put("raid_disks", n);
+        built_pairs(
+            &v.compact(),
+            &[("vda", "/dev/sdq"), ("vdb", "/dev/sdr"), ("vdc", "/dev/sds")],
+        )
+    };
+    let said = |b: &Built, what: &str| b.problems.iter().filter(|p| p.contains(what)).count();
+    assert_eq!(said(&raid(Value::from(1920u64)), "raid_disks"), 0);
+    for n in [1921, u64::from(u32::MAX), 1 << 62] {
+        let b = raid(Value::from(n));
+        assert_eq!(said(&b, &format!("the layout gives it {n} devices (raid_disks), more than the 1920")), 1, "{:?}", b.problems);
+        // Numbers may come as strings.
+        assert_eq!(said(&raid(Value::from(n.to_string())), "raid_disks"), 1);
+    }
+
+    for ty in ["ext2", "ext3", "ext4", "xfs", "nilfs2", "btrfs"] {
+        let field = if ty == "btrfs" { "sector_size" } else { "block_size" };
+        let with = |bs: u64, sectors: u64| {
+            let v = crate::json::parse(&format!(
+                r#"{{"format": "bko-holt", "schema": 1, "privileged": true, "host": {{"hostname": "t"}},
+                     "os": {{"id": "debian", "version_id": "13"}}, "storage": {{"disks": [{{"name": "vda", "kind": "disk",
+                       "size_bytes": 1073741824, "logical_sector_size": 512, "partition_table": {{"type": "dos", "disk_signature": "0x00c0ffee"}},
+                       "partitions": [{{"name": "vda1", "number": 1, "start_lba": 2048, "sectors": {sectors}, "type": "0x83",
+                         "content": {{"type": "{ty}", "uuid": "11111111-2222-4333-8444-555555555555", "{field}": {bs}, "features": []}}}}],
+                       "content": null}}]}}}}"#
+            ))
+            .unwrap();
+            built_pairs(&v.compact(), &[("vda", "/dev/sdq")])
+        };
+        let zero = format!("vda1: the layout gives its {ty} a block size of 0");
+        let b = with(0, 2_095_104);
+        assert_eq!(said(&b, &zero), 1, "{:?}", b.problems);
+        assert_eq!(said(&with(4096, 2_095_104), " of 0"), 0);
+        // On a disk of the source's own size, which no fit looks at.
+        let b = with(4096, 0);
+        assert_eq!(said(&b, "vda: the layout gives partition 1 a size of 0"), 1, "{:?}", b.problems);
+    }
+}
+
 /// Whether a problem or a note of B holds `said`.
 fn told(b: &Built, said: impl Fn(&str) -> bool) -> bool {
     b.problems.iter().chain(&b.notes).any(|m| said(m))
@@ -16804,7 +19700,6 @@ fn audit_r2fields6_quota_limits_are_not_lost_silently() {
 /// r2fields-7: a V4 XFS without projid32bit and an asciici (case-folding)
 /// XFS are asked of mkfs.xfs, whose own choice is otherwise the opposite.
 #[test]
-#[ignore = "r2fields-7: an old V4 XFS is made with different mkfs defaults"]
 fn audit_r2fields7_mkfs_xfs_names_projid16_and_asciici() {
     let cmd = |c: &str| mkfs_xfs("/dev/x", &crate::json::parse(c).unwrap(), None).join(" ");
     let mut wrong = Vec::new();
@@ -16823,6 +19718,48 @@ fn audit_r2fields7_mkfs_xfs_names_projid16_and_asciici() {
         wrong.push(format!("asciici isn't asked for: {ci}"));
     }
     assert!(wrong.is_empty(), "{wrong:#?}");
+    // A V5 one has projid32bit always (mkfs.xfs refuses it off with crc),
+    // and a V4 one with it isn't asked anything new.
+    assert!(!ci.contains("projid32bit"), "{ci}");
+    let v4_32 = cmd(
+        r#"{"block_size":4096,"version_flags":["attr","morebits"],"features":["lazysbcount","attr2","projid32bit"]}"#,
+    );
+    assert!(
+        v4_32.contains("crc=0") && !v4_32.contains("projid32bit"),
+        "{v4_32}"
+    );
+    assert!(!v4_32.contains("version=ci"), "{v4_32}");
+}
+
+/// cmds-5 and cmds-8: an ext4's uninit_bg (e2fsprogs 1.42's default) is
+/// asked of mke2fs, but not beside metadata_csum, where mke2fs leaves it
+/// off; and its errors behaviour other than continue (mke2fs's own) is
+/// set (-e).  A continue one's words are as before.
+#[test]
+fn mke2fs_keeps_uninit_bg_and_the_errors_behaviour() {
+    let cmd = |c: &str| mke2fs("/dev/x", &crate::json::parse(c).unwrap()).join(" ");
+    let old = cmd(
+        r#"{"type":"ext4","features":["has_journal","extent","uninit_bg"],"errors_behavior":"remount-ro"}"#,
+    );
+    assert!(
+        old.contains(" -O none,has_journal,extent,uninit_bg "),
+        "{old}"
+    );
+    assert!(old.contains(" -e remount-ro "), "{old}");
+    let csum = cmd(
+        r#"{"type":"ext4","features":["has_journal","uninit_bg","metadata_csum"],"errors_behavior":"panic"}"#,
+    );
+    assert!(
+        csum.contains(" -O none,has_journal,metadata_csum "),
+        "{csum}"
+    );
+    assert!(csum.contains(" -e panic "), "{csum}");
+    for e in ["continue", "unknown"] {
+        let plain = cmd(&format!(
+            r#"{{"type":"ext4","features":["has_journal"],"errors_behavior":"{e}"}}"#
+        ));
+        assert_eq!(plain, "mke2fs -F -q -t ext4 -O none,has_journal /dev/x");
+    }
 }
 
 /// r2fields-8: Debian on BIOS with GRUB in the root partition (debconf's
@@ -17276,6 +20213,60 @@ esac"#
     gone("busy-rpool");
     let (ok, err, _) = close();
     assert!(ok && closed(), "the pool no longer busy: {err}");
+}
+
+/// What assemble made comes down again for its next attempt (`Undo`), each
+/// by its own command, and a group's physical volumes lose their labels:
+/// arrays, a container in one, a group in that; a pool; `FreeBSD`'s GELI
+/// provider under one.
+#[test]
+fn what_assemble_makes_comes_down_again() {
+    let undo = |guest: &str, pairs: &[(&str, &str)]| -> Vec<String> {
+        let l = Layout::from_json(crate::json::parse(&corpus_json(guest)).unwrap()).unwrap();
+        let o = match crate::load::parse_args(&["l.json".into()]).unwrap() {
+            crate::load::Parsed::Run(o) => o,
+            _ => unreachable!(),
+        };
+        let pairs = pairs.iter().map(|(a, b)| ((*a).into(), (*b).into()));
+        let m = Mapping {
+            pairs: pairs.collect(),
+            ..Mapping::default()
+        };
+        let all = build(&l, &o, &m).undo;
+        // (In a script that asks first whether it's there, and tries again.)
+        let runs = |c: &Cmd| {
+            let all = c.argv.join(" ");
+            let script = all.strip_prefix("sh -c ").unwrap_or(&all);
+            let first = script.split("; do ").next().unwrap();
+            first.rsplit("; ").next().unwrap().to_string()
+        };
+        all.iter()
+            .map(|u| {
+                let wipe: String = u.wipe.iter().map(|c| format!(", {}", runs(c))).collect();
+                format!("{}: {}{wipe}", u.nodes.join(" "), runs(&u.close))
+            })
+            .collect()
+    };
+    assert_eq!(
+        undo("debian13-stack", &[("vda", "vdc"), ("vdb", "vdd")]),
+        [
+            "/dev/md/0: mdadm --stop /dev/md/0",
+            "/dev/md/1: mdadm --stop /dev/md/1",
+            "/dev/mapper/md1_crypt: cryptsetup close md1_crypt",
+            "/dev/mapper/host--1--vg-root /dev/mapper/host--1--vg-srv /dev/mapper/host--1--vg-swap_1: vgchange --devicesfile '' --devices /dev/mapper/md1_crypt --activate n host-1-vg, wipefs --all --types LVM2_member /dev/mapper/md1_crypt",
+        ]
+    );
+    assert_eq!(
+        undo("debian13-zfs", &[("vda", "vdb")]),
+        ["rpool: zpool export rpool"]
+    );
+    assert_eq!(
+        undo("freebsd15-geli", &[("vtbd0", "vtbd1")]),
+        [
+            "/dev/vtbd1p3.eli: geli detach /dev/vtbd1p3.eli",
+            "zroot: zpool export zroot"
+        ]
+    );
 }
 
 /// r2rerun-1 on md, LUKS and LVM (open-findings-A 2): debian13-stack's
@@ -18227,6 +21218,50 @@ fn a_kept_header_of_unread_metadata_needs_its_file() {
     }
 }
 
+/// J20: a kept header is hashed by the SHA-256 the dump kept, which its
+/// file is checked against, not by where the file is.  Planned from two
+/// directories (two temp trees, two bko-rescue sessions), the step that
+/// runs names the file in each, and `plan_sha256` is the same; another
+/// header, another hash.
+#[test]
+fn a_kept_header_is_hashed_by_its_sha256_not_its_path() {
+    let read = r#", "header_size": 16384, "keyslots_size": "8355840", "segments": [{"id": "0", "type": "crypt", "offset": "8388608", "size": "dynamic", "encryption": "aes-xts-plain64", "sector_size": 512, "integrity": null}], "keyslots": [], "tokens": [], "config_flags": []"#;
+    let (one, two) = (crate::testutil::TempDir::new("kept-hash-1"), crate::testutil::TempDir::new("kept-hash-2"));
+    let system = crate::load::target::System { disks: Vec::new(), mounts: Vec::new(), pools: Vec::new(), pvs: Vec::new(), devs: Vec::new(), swaps: Vec::new() };
+    let sys = crate::sys::Sys::new(one.path(), Box::new(crate::sys::FakeRunner::default()), true);
+    // The plan of the header BYTES kept in DIR: its hash, and its
+    // luksHeaderRestore.
+    let plan = |dir: &std::path::Path, bytes: &[u8]| {
+        let d = dir.to_str().unwrap();
+        let b = built_completed(&data_luks_kept(read, dir, bytes, false), &["--luks-header-dir", d, "--key-file", "data=/k/pw"]);
+        assert!(b.problems.is_empty(), "{:?}", b.problems);
+        let restore = b
+            .stages
+            .iter()
+            .flat_map(|(_, c)| c)
+            .find(|c| c.argv.get(1).is_some_and(|a| a == "luksHeaderRestore"))
+            .cloned()
+            .unwrap_or_else(|| panic!("no luksHeaderRestore: {}", every_command(&b)));
+        (crate::load::jsonout::plan_sha256(&b, &Mapping::default(), &system, &sys), restore)
+    };
+    let file = crate::luksheader::sample::backup(DATA_UUID, &kept_json(), true);
+    let (h1, r1) = plan(one.path(), &file);
+    let (h2, r2) = plan(two.path(), &file);
+    // What runs reads the file where it is.
+    for (r, dir) in [(&r1, &one), (&r2, &two)] {
+        let at = format!("{}/luks2-header-{DATA_UUID}.img", dir.path().display());
+        assert_eq!(r.argv, ["cryptsetup", "luksHeaderRestore", "--batch-mode", "/dev/vdb2", "--header-backup-file", at.as_str()]);
+    }
+    // The hash takes the header the dump kept.
+    let sha = format!("sha256:{}", crate::bytes::sha256_hex(&file));
+    assert_eq!(r1.planned_argv.as_ref().and_then(|a| a.last()), Some(&sha));
+    assert_eq!(r1.planned_argv, r2.planned_argv);
+    assert_eq!(h1, h2);
+    // Another header (its first copy's metadata damaged): another hash.
+    let other = crate::luksheader::sample::backup(DATA_UUID, &kept_json(), false);
+    assert_ne!(plan(two.path(), &other).0, h1);
+}
+
 /// The kept file's own metadata can't be read either: the coded refusal,
 /// which the flag turns into a container made anew, the header not written
 /// back.
@@ -18489,14 +21524,33 @@ fn an_unread_container_grub_opens_gets_pbkdf2() {
             .map(str::to_string)
             .collect();
         assert_eq!(slots.len(), pbkdf2, "{what}: {}", every_command(&b));
+        // The unread branch alone adds it: once a line, and with no
+        // crypto-3 note (that one says no PBKDF2 keyslot was found, and
+        // none was read).
+        for l in &slots {
+            assert_eq!(l.matches("--pbkdf=pbkdf2").count(), 1, "{what}: {l}");
+        }
+        let pbkdf_notes: Vec<String> =
+            b.coded_notes().iter().filter(|n| n.code == NoteCode::LuksPbkdf).map(|n| n.text.clone()).collect();
+        assert_eq!(pbkdf_notes.len(), 0, "{what}: {pbkdf_notes:?}");
         let (p, n) = luks_unread_of(&b);
         assert!(p.is_empty(), "{what}: {p:?}");
         assert_eq!(n[0].text.contains("GRUB before 2.14 opens no other"), pbkdf2 > 0, "{what}: {}", n[0].text);
     }
-    // Its metadata read, the source's own PBKDF, as ever.
+    // Its metadata read, GRUB reading /boot through it: PBKDF2 (crypto-3),
+    // this source having no PBKDF2 keyslot to take the cost of, so
+    // benchmarked here, with the one crypto-3 note; the rest as the
+    // source's own.  /boot outside it: the source's own PBKDF, as ever.
     let mut read = v.clone();
     read.at_mut(&["storage", "mounts"]).unwrap().as_array_mut().unwrap().retain(|m| m.get_str("target") != Some("/boot"));
-    assert_eq!(luks_format_of(&built_from(&read.compact(), &[])), luks_format_of(&built_from(&v.compact(), &[])));
+    let (grub, outside) = (built_from(&read.compact(), &[]), built_from(&v.compact(), &[]));
+    let split = |b: &Built| -> (Vec<String>, Vec<String>) { luks_format_of(b).into_iter().partition(|a| a.starts_with("--pbkdf")) };
+    let ((gp, grest), (op, orest)) = (split(&grub), split(&outside));
+    assert_eq!(gp, ["--pbkdf=pbkdf2"], "{:?}", luks_format_of(&grub));
+    assert_eq!(grest, orest);
+    assert!(op.contains(&"--pbkdf=argon2id".to_string()), "{op:?}");
+    let pbkdf_notes = |b: &Built| b.coded_notes().iter().filter(|n| n.code == NoteCode::LuksPbkdf).count();
+    assert_eq!((pbkdf_notes(&grub), pbkdf_notes(&outside)), (1, 0));
 }
 
 /// Ubuntu Core and GNOME OS, their kept headers' both copies unreadable: the
@@ -18649,6 +21703,51 @@ fn an_opal_kept_headers_refusal_says_what_to_do() {
             }
         }
     }
+}
+
+/// A LUKS header's UUID is raw text, which cryptsetup checks only when it
+/// writes one: where load makes the container, one it would refuse after
+/// the wipe is refused in the plan.  A container load doesn't make (closed
+/// when the dump was made) or whose kept header is written back passes, and
+/// so does a UUID in capitals.
+#[test]
+fn a_luks_uuid_cryptsetup_refuses_is_refused_at_plan_time() {
+    let extra = ["--key-file", "data=/k/pw"];
+    let open = data_luks("", None, &["luks"]);
+    for bad in ["not-a-uuid", ""] {
+        let b = built_from(&open.replace(DATA_UUID, bad), &extra);
+        let p = b.coded_problems().0;
+        assert_eq!(p.len(), 1, "{bad:?}: {:?}", b.problems);
+        assert_eq!(p[0].code.as_str(), "layout_inconsistent", "{}", p[0].text);
+        let dev = p[0].fields.iter().find(|(k, _)| k == "dev").map(|(_, v)| v.clone());
+        assert_eq!(dev.as_ref().and_then(|v| v.as_str()), Some("vda2"));
+        for want in ["vda2: ", &format!("the UUID {bad:?}"), "after the disk is wiped", "--keep-luks-header vda2"] {
+            assert!(p[0].text.contains(want), "{want}: {}", p[0].text);
+        }
+        assert!(!every_command(&b).contains("--uuid="), "{bad:?}");
+    }
+    let capitals = built_from(&open.replace(DATA_UUID, &DATA_UUID.to_uppercase()), &extra);
+    assert!(capitals.problems.is_empty(), "{:?}", capitals.problems);
+
+    let closed = swapped(&sample::bios_mbr(), BIOS_SWAP_FSTAB, "");
+    let closed = swapped(&closed, BIOS_SWAP, &data_content("")).replace(DATA_UUID, "not-a-uuid");
+    let b = built_from(&closed, &[]);
+    assert!(b.problems.is_empty(), "{:?}", b.problems);
+    assert!(b.notes.iter().any(|n| n.contains("was closed")), "{:?}", b.notes);
+
+    let t = crate::testutil::TempDir::new("kept-odd-uuid");
+    let dir = t.path().to_str().unwrap().to_string();
+    let file = crate::luksheader::sample::backup("not-a-uuid", &kept_json(), true);
+    let read = r#", "header_size": 16384, "keyslots_size": "8355840", "segments": [{"id": "0", "type": "crypt", "offset": "8388608", "size": "dynamic", "encryption": "aes-xts-plain64", "sector_size": 512, "integrity": null}], "keyslots": [], "tokens": [], "config_flags": []"#;
+    let kept = data_luks_kept(read, t.path(), &file, false).replace(DATA_UUID, "not-a-uuid");
+    std::fs::rename(
+        t.path().join(format!("luks2-header-{DATA_UUID}.img")),
+        t.path().join("luks2-header-not-a-uuid.img"),
+    )
+    .unwrap();
+    let b = built_completed(&kept, &["--luks-header-dir", &dir, "--key-file", "data=/k/pw"]);
+    assert!(b.problems.is_empty(), "{:?}", b.problems);
+    assert!(every_command(&b).contains("luksHeaderRestore"));
 }
 
 /// `data_luks`'s container with one segment of type KIND and cipher CIPHER,
@@ -20125,6 +23224,431 @@ fn a_panicking_ext_is_mounted_for_the_restore_with_errors_remount_ro() {
     }
 }
 
+/// r2bugreport-4: an old dump (no `boot.package_db`) of an rpm-family
+/// system whose package list has none of the names an rpm database of the
+/// family records (read from dpkg's or pacman's database, installed beside
+/// rpm's) is refused before anything is written.  The corpus's own dumps,
+/// an old dump of a machine whose kernel flavour the list didn't record
+/// then (openSUSE's kernel-default-base or kernel-longterm, EL's
+/// kernel-64k-core, Mageia's kernel-linus-latest), the same dump made by
+/// this bko-holt, and PCLinuxOS's are not.
+#[test]
+fn an_old_dumps_foreign_package_list_is_refused() {
+    const WHY: &str = "the dump's package list (boot.packages) has none of the packages ";
+    let read = |g: &str| {
+        crate::json::parse(
+            &std::fs::read_to_string(format!(
+                "{}/tests/corpus/{g}/src.json",
+                env!("CARGO_MANIFEST_DIR")
+            ))
+            .unwrap(),
+        )
+        .unwrap()
+    };
+    let why = |v: &Value| {
+        built_from(&v.compact(), &[])
+            .problems
+            .into_iter()
+            .filter(|p| p.starts_with(WHY))
+            .collect::<Vec<_>>()
+    };
+    let with = |v: &Value, names: &[&str]| {
+        let mut v = v.clone();
+        let mut o = crate::json::Obj::new();
+        for n in names {
+            o = o.set(n, "1-1");
+        }
+        v.at_mut(&["boot"]).unwrap().put("packages", o.build());
+        v
+    };
+    let without = |v: &Value, names: &[&str]| {
+        let mut v = v.clone();
+        if let Some(Value::Obj(o)) = v.at_mut(&["boot", "packages"]) {
+            o.retain(|(k, _)| !names.contains(&k.as_str()));
+        }
+        v
+    };
+    let kernels = [
+        "kernel-core",
+        "kernel-modules",
+        "kernel-default",
+        "kernel-desktop-latest",
+    ];
+    for (g, flavour) in [
+        ("fedora44-uefi", "kernel-rt-core"),
+        ("rocky10", "kernel-64k-core"),
+        ("leap16", "kernel-default-base"),
+        ("tumbleweed", "kernel-longterm"),
+        ("mageia10", "kernel-linus-latest"),
+    ] {
+        let v = read(g);
+        assert_eq!(why(&v), Vec::<String>::new(), "{g}");
+        // No name, under a generator still named (no dump wrote that: the
+        // next test has the empty list as they did), or pacman's (Arch's
+        // names): none of rpm's.
+        for foreign in [&[][..], &["grub", "linux", "mkinitcpio", "e2fsprogs"][..]] {
+            let w = why(&with(&v, foreign));
+            assert_eq!(w.len(), 1, "{g} {foreign:?}: {w:?}");
+            assert!(w[0].contains("dracut"), "{g}: {w:?}");
+        }
+        // An old dump of a machine with another kernel flavour: its list,
+        // which didn't record that kernel then, is rpm's all the same.
+        assert_eq!(why(&without(&v, &kernels)), Vec::<String>::new(), "{g}");
+        let mut other = without(&v, &kernels);
+        other
+            .at_mut(&["boot", "packages"])
+            .unwrap()
+            .put(flavour, "1-1");
+        assert_eq!(why(&other), Vec::<String>::new(), "{g} {flavour}");
+        assert_eq!(
+            why(&with(&v, &[flavour])),
+            Vec::<String>::new(),
+            "{g} {flavour}"
+        );
+        // The same empty list from this bko-holt's dump, which says where
+        // it came from: the source's own.
+        let mut new = with(&v, &[]);
+        new.at_mut(&["boot"]).unwrap().put("package_db", "rpm");
+        assert_eq!(why(&new), Vec::<String>::new(), "{g}");
+    }
+    // Every kernel flavour of the family is a name the list records now.
+    for k in [
+        "kernel-core",
+        "kernel-64k-core",
+        "kernel-rt-core",
+        "kernel-debug-core",
+        "kernel-modules",
+        "kernel-default",
+        "kernel-default-base",
+        "kernel-longterm",
+        "kernel-64kb",
+        "kernel-rt",
+        "kernel-kvmsmall",
+        "kernel-desktop-latest",
+        "kernel-server-latest",
+        "kernel-linus-latest",
+    ] {
+        assert!(crate::boot::PACKAGES.contains(&k), "{k}");
+    }
+    // PCLinuxOS's old dumps are left out; ostree and transactional systems
+    // remake no initramfs.
+    for g in ["pclinuxos", "kinoite44", "microos"] {
+        let v = read(g);
+        assert_eq!(why(&with(&v, &[])), Vec::<String>::new(), "{g}");
+    }
+}
+
+/// 06.4 (the user, 2026-12-22) for the dumps r2bugreport-4 guards: an old
+/// dump (no `boot.package_db`) whose package list is empty, because `rpm -qa`
+/// failed or an empty dpkg database was read before rpm's, plans as with its
+/// list, with dracut assumed and a note that says so.  Still refused, with
+/// nothing assumed: the empty list of a source that had an update-initramfs
+/// (Debian's tool would remake the images), another package manager's names
+/// with the generator they gave, and a new dump that couldn't read rpm's
+/// database and found no generator's program.
+#[test]
+fn an_old_dumps_empty_package_list_gets_dracut() {
+    const NOTE: &str = "WARNING: the backup's package list is empty: the initramfs is made again with dracut, this system's own tool; if the source had no dracut, the boot stage fails";
+    const FOREIGN: &str = "the dump's package list (boot.packages) has none of the packages ";
+    let plan = |v: &Value| built_from(&v.compact(), &[]);
+    let stages = |b: &Built| {
+        b.stages
+            .iter()
+            .map(|(s, c)| format!("{s:?}\n{}", text(c)))
+            .collect::<Vec<_>>()
+    };
+    let sorted = |mut n: Vec<String>| {
+        n.sort();
+        n
+    };
+    // V's dump as one of then with the package names NAMES, which gave it
+    // GENERATOR; its loader is known without a package.
+    let old = |v: &Value, names: &[&str], generator: Option<&str>| {
+        let mut v = v.clone();
+        let mut list = crate::json::Obj::new();
+        for n in names {
+            list = list.set(n, "1-1");
+        }
+        let boot = v.at_mut(&["boot"]).unwrap();
+        if let Value::Obj(o) = &mut *boot {
+            o.retain(|(k, _)| k != "package_db");
+        }
+        boot.put("packages", list.build());
+        boot.at_mut(&["initramfs"])
+            .unwrap()
+            .put("generator", generator.map_or(Value::Null, Value::from));
+        boot.at_mut(&["loader"])
+            .unwrap()
+            .put("package", Value::Null);
+        v
+    };
+    for g in [
+        "fedora44-uefi",
+        "rocky10",
+        "leap16",
+        "tumbleweed",
+        "mageia10",
+    ] {
+        let v = corpus_value(g);
+        let listed = plan(&v);
+        assert_eq!(listed.problems, Vec::<String>::new(), "{g}");
+        assert!(
+            text(listed.stage(Stage::Boot)).contains("dracut --force"),
+            "{g}"
+        );
+        let mut notes = listed.notes.clone();
+        notes.push(NOTE.to_string());
+
+        let empty = old(&v, &[], None);
+        // The same from a dump that has `package_db`, made before a failed
+        // `rpm -qa` left the list out.
+        let mut with_db = empty.clone();
+        with_db.at_mut(&["boot"]).unwrap().put("package_db", "rpm");
+        for (what, v) in [("old", &empty), ("with package_db", &with_db)] {
+            let b = plan(v);
+            assert_eq!(b.problems, Vec::<String>::new(), "{g}, {what}");
+            assert_eq!(stages(&b), stages(&listed), "{g}, {what}");
+            assert_eq!(
+                sorted(b.notes.clone()),
+                sorted(notes.clone()),
+                "{g}, {what}"
+            );
+        }
+
+        let refused = |v: &Value, why: &str| {
+            let b = plan(v);
+            assert_eq!(b.problems.len(), 1, "{g}: {:?}", b.problems);
+            assert!(b.problems[0].contains(why), "{g}: {:?}", b.problems);
+            assert!(!b.notes.iter().any(|n| n == NOTE), "{g}: {:?}", b.notes);
+            let boot = text(b.stage(Stage::Boot));
+            for tool in ["dracut --force", "update-initramfs", "mkinitcpio"] {
+                assert!(!boot.contains(tool), "{g}, {why}: {tool} in {boot}");
+            }
+        };
+        let mut debians_tool = empty.clone();
+        debians_tool
+            .at_mut(&["boot", "initramfs"])
+            .unwrap()
+            .put("update_initramfs", true);
+        refused(&debians_tool, FOREIGN);
+        for (names, generator) in [
+            (&["e2fsprogs"][..], None),
+            (
+                &["grub-common", "initramfs-tools", "linux-image-amd64"][..],
+                Some("initramfs-tools"),
+            ),
+            (
+                &["grub", "linux", "mkinitcpio", "e2fsprogs"][..],
+                Some("mkinitcpio"),
+            ),
+        ] {
+            refused(&old(&v, names, generator), FOREIGN);
+        }
+        let mut unread = with_db.clone();
+        let boot = unread.at_mut(&["boot"]).unwrap();
+        if let Value::Obj(o) = &mut *boot {
+            o.retain(|(k, _)| k != "packages");
+        }
+        boot.put("packages_error", "`rpm -qa` failed");
+        refused(
+            &unread,
+            "(the dump couldn't read the package list: `rpm -qa` failed)",
+        );
+    }
+}
+
+/// void-zbm's dump edited by EDIT: (the datasets the mount stage mounts at
+/// the target's `/`, in order; the format stage's `zpool set bootfs=`
+/// lines; the build).
+fn void_zbm_roots(guest: &str, edit: &dyn Fn(&mut Value)) -> (Vec<String>, Vec<String>, Built) {
+    let mut v = zfs_corpus_json(guest);
+    edit(&mut v);
+    let b = zfsmirror_built(&v.compact(), &[("vda", "vdb")]);
+    let roots = b
+        .stage(Stage::Mount)
+        .iter()
+        .filter(|c| c.argv.starts_with(&["zfs".into(), "mount".into()]))
+        .map(|c| c.argv.last().unwrap().clone())
+        .filter(|d| d.starts_with("zroot/ROOT/"))
+        .collect();
+    let set = text(b.stage(Stage::Format))
+        .lines()
+        .filter(|l| l.starts_with("zpool set bootfs="))
+        .map(str::to_string)
+        .collect();
+    (roots, set, b)
+}
+
+/// The pool's bootfs set to the BE ZFSBootMenu didn't boot (void-zbm's
+/// void-6.18, `zpool set bootfs` or the menu's default).
+fn bootfs_is_the_other(v: &mut Value) {
+    v.at_mut(&[
+        "storage",
+        "zfs",
+        "tools",
+        "imported_pools",
+        "0",
+        "properties",
+    ])
+    .unwrap()
+    .put("bootfs", "zroot/ROOT/void-6.18");
+}
+
+/// The dump's backup source for DS left out (it had none).
+fn no_source_for(v: &mut Value, ds: &str) {
+    v.at_mut(&["storage", "backup_sources"])
+        .and_then(Value::as_array_mut)
+        .unwrap()
+        .retain(|b| b.get_str("source") != Some(ds));
+}
+
+/// Linux (zfs-1): a bootfs BE that the backup has no files for (no backup
+/// source: its key wasn't loaded, ZFSBootMenu hides it, an older dump) is
+/// neither mounted over the booted root nor left the bootfs, which would be
+/// an empty dataset; the booted root is the bootfs, and a note says so.
+#[test]
+fn an_unbacked_bootfs_be_is_not_mounted_at_the_root() {
+    let other = "zroot/ROOT/void-6.18";
+    let booted = vec!["zroot/ROOT/void".to_string()];
+    let set_booted = vec!["zpool set bootfs=zroot/ROOT/void zroot".to_string()];
+    let said = |b: &Built| {
+        b.notes.iter().any(|n| {
+            n.starts_with(&format!(
+                "ZFS pool zroot: its bootfs {other} isn't the booted root (zroot/ROOT/void)"
+            ))
+        })
+    };
+    // No source of its own.
+    let (roots, set, b) = void_zbm_roots("void-zbm", &|v| {
+        bootfs_is_the_other(v);
+        no_source_for(v, other);
+    });
+    assert_eq!((&roots, &set), (&booted, &set_booted));
+    assert!(said(&b), "{:?}", b.notes);
+    assert!(b.problems.is_empty(), "{:?}", b.problems);
+    // Locked: an encryption root of its own whose key wasn't loaded.
+    let (roots, set, b) = void_zbm_roots("void-zbm-enc", &|v| {
+        bootfs_is_the_other(v);
+        let d = dataset_mut(v, other);
+        d.put("keystatus", "unavailable");
+        d.put("encryptionroot", other);
+        no_source_for(v, other);
+    });
+    assert_eq!((&roots, &set), (&booted, &set_booted));
+    assert!(said(&b), "{:?}", b.notes);
+    // ZFSBootMenu's org.zfsbootmenu:active=off: no BE, so no source.
+    let (roots, set, b) = void_zbm_roots("void-zbm", &|v| {
+        bootfs_is_the_other(v);
+        let d = dataset_mut(v, other);
+        let mut p = d.get("properties").cloned().unwrap();
+        p.put(
+            "org.zfsbootmenu:active",
+            crate::json::parse(r#"{"value": "off", "source": "local"}"#).unwrap(),
+        );
+        d.put("properties", p);
+        no_source_for(v, other);
+    });
+    assert_eq!((&roots, &set), (&booted, &set_booted));
+    assert!(said(&b), "{:?}", b.notes);
+}
+
+/// Linux (zfs-1's second trigger): a BE mounted elsewhere when the dump was
+/// made (`mount -t zfs -o zfsutil`) says mounted=yes, so the dump takes it
+/// for a booted one and gives it no source.  Only the mount table's `/` is
+/// mounted at the target's root, whichever is the bootfs.
+#[test]
+fn a_be_mounted_elsewhere_at_dump_is_not_mounted_at_the_root() {
+    let other = "zroot/ROOT/void-6.18";
+    let booted = vec!["zroot/ROOT/void".to_string()];
+    let set_booted = vec!["zpool set bootfs=zroot/ROOT/void zroot".to_string()];
+    for bootfs_other in [false, true] {
+        let (roots, set, b) = void_zbm_roots("void-zbm", &|v| {
+            if bootfs_other {
+                bootfs_is_the_other(v);
+            }
+            dataset_mut(v, other).put("mounted", "yes");
+            no_source_for(v, other);
+        });
+        assert_eq!((&roots, &set), (&booted, &set_booted), "{bootfs_other}");
+        assert!(
+            b.notes.iter().any(|n| n.starts_with(&format!(
+                "ZFS: {other} (mountpoint /) isn't mounted for the restore: {other} isn't the booted root (zroot/ROOT/void)"
+            ))),
+            "{:?}",
+            b.notes
+        );
+        assert!(b.problems.is_empty(), "{:?}", b.problems);
+    }
+}
+
+/// zfs-1's descendants: a child of a BE that isn't the booted root, here
+/// one mounted elsewhere at dump time (no source), whose mountpoint (/var,
+/// canmount=on) is the booted root's child's too, is made but not mounted
+/// (mounted, it would cover the booted one's /var and take its files),
+/// with a note; the booted root's own child is mounted.
+#[test]
+fn a_child_of_a_be_that_isnt_booted_is_not_mounted() {
+    let other = "zroot/ROOT/void-6.18";
+    let (mounted, _, b) = void_zbm_roots("void-zbm", &|v| {
+        dataset_mut(v, other).put("mounted", "yes");
+        no_source_for(v, other);
+        add_dataset(
+            v,
+            "zroot/home",
+            r#"{"name": "zroot/ROOT/void/var", "mountpoint": "/var", "canmount": "on", "mounted": "yes"}"#,
+            "{}",
+        );
+        add_dataset(
+            v,
+            "zroot/home",
+            r#"{"name": "zroot/ROOT/void-6.18/var", "mountpoint": "/var", "canmount": "on", "mounted": "no"}"#,
+            "{}",
+        );
+    });
+    assert_eq!(mounted, ["zroot/ROOT/void", "zroot/ROOT/void/var"]);
+    making(&b, "zroot/ROOT/void-6.18/var");
+    assert!(
+        b.notes.iter().any(|n| n.starts_with(&format!(
+            "ZFS: {other}/var (mountpoint /var) isn't mounted for the restore: {other} isn't the booted root (zroot/ROOT/void)"
+        ))),
+        "{:?}",
+        b.notes
+    );
+    assert!(b.problems.is_empty(), "{:?}", b.problems);
+}
+
+/// The neighbours zfs-1's fix must not move: a bootfs BE that has its own
+/// backup source stays the bootfs, restored where the backup mounted it
+/// (not at `/`), with no note; void-zbm as dumped mounts the booted root
+/// alone and keeps it the bootfs.
+#[test]
+fn a_backed_up_bootfs_be_stays_the_bootfs() {
+    let (roots, set, b) = void_zbm_roots("void-zbm", &bootfs_is_the_other);
+    assert_eq!(roots, ["zroot/ROOT/void"]);
+    assert_eq!(set, ["zpool set bootfs=zroot/ROOT/void-6.18 zroot"]);
+    assert!(
+        text(b.stage(Stage::Mount)).contains(
+            "mount -t zfs -o zfsutil zroot/ROOT/void-6.18 /mnt/bko-target/run/bko-be/void-6.18\n"
+        ),
+        "{}",
+        text(b.stage(Stage::Mount))
+    );
+    assert!(
+        !b.notes.iter().any(|n| n.contains("isn't the booted root")),
+        "{:?}",
+        b.notes
+    );
+    assert!(b.problems.is_empty(), "{:?}", b.problems);
+    let (roots, set, b) = void_zbm_roots("void-zbm", &|_| {});
+    assert_eq!(roots, ["zroot/ROOT/void"]);
+    assert_eq!(set, ["zpool set bootfs=zroot/ROOT/void zroot"]);
+    assert!(
+        !b.notes.iter().any(|n| n.contains("isn't the booted root")),
+        "{:?}",
+        b.notes
+    );
+}
+
 /// fstab's `X-mount.subdir=` (or `X-mount.idmap=`): the restore's mount
 /// would leave it out with libmount's other X-* options, and the backup's
 /// files under that mount point would go back at the filesystem's root:
@@ -20146,4 +23670,33 @@ fn fstab_view_options_are_a_problem() {
     );
     assert!(!text(b.stage(Stage::Mount)).contains("X-mount"));
     assert!(built_from(&j, &[]).problems.is_empty());
+}
+
+/// A volume group load can't count (sizes.rs `vg_impossible`), or one
+/// whose PV doesn't say where its extents start, is refused by
+/// `vg_metadata` with the field named, before any command is made: never a
+/// size of 0 or a wrapped one in the group's metadata (the review of og2
+/// 322f48a8244e45ed's fix).
+#[test]
+fn volume_group_sizes_that_cannot_be_are_refused() {
+    let vg = crate::probe::lvm::sample::thin_vg().compact();
+    let v = |vg: &str| crate::json::parse(vg).unwrap();
+    assert!(vg_metadata(&v(&vg)).is_ok());
+    // VG with its first K set TO.
+    let set = |k: &str, to: &str| {
+        let key = format!("\"{k}\":");
+        let at = vg.find(&key).unwrap() + key.len();
+        let end = at + vg[at..].find([',', '}']).unwrap();
+        format!("{}{to}{}", &vg[..at], &vg[end..])
+    };
+    let no_ext = v(&set("extent_size_bytes", "null"));
+    assert_eq!(vg_metadata(&no_ext).unwrap_err(), "no extent size");
+    let e = thin_of(&no_ext).unwrap_err();
+    assert!(e.contains("extent size (extent_size_bytes), so the size of "), "{e}");
+    let no_start = v(&set("pe_start_bytes", "null"));
+    let e = vg_metadata(&no_start).unwrap_err();
+    assert!(e.starts_with("the dump doesn't give where ") && e.ends_with("'s extents start (pe_start_bytes)"), "{e}");
+    assert!(thin_of(&no_start).is_ok());
+    let e = vg_metadata(&v(&set("pe_count", &u64::MAX.to_string()))).unwrap_err();
+    assert!(e.contains("pe_count of ") && e.contains(" past 2^64 bytes"), "{e}");
 }

@@ -16,15 +16,13 @@
 //! their contents are never read here, logged or printed.
 
 pub mod close;
-pub mod halves;
 pub mod host;
-mod logged;
 pub mod open;
 pub mod parse;
 pub mod state;
 mod systemid;
 #[cfg(test)]
-pub(crate) mod tests;
+mod tests;
 pub mod view;
 
 use crate::json::{Obj, Value};
@@ -60,8 +58,9 @@ activated read-only (thin pools by hand, with the pool's read_only feature);
 pools are imported readonly=on; filesystems are mounted ro with no log
 replay (ext noload, XFS norecovery, btrfs rescue=nologreplay).  A journal or
 log that needs replaying, a LUKS volume only a TPM2, FIDO2 or clevis token
-opens, an array that needs --force, or a filesystem the installed system
-doesn't mount stops it, and everything opened is closed again.
+opens, an array that needs --force, a filesystem the installed system
+doesn't mount, or its fstab, crypttab or mdadm.conf that can't be read
+stops it, and everything opened is closed again.
 
 close: closes what open opened, last first (unmount, export, deactivate,
 stop, close), and sets the disks read-write again last; idempotent.
@@ -79,10 +78,13 @@ stop, close), and sets the disks read-write again last; idempotent.
                    first, then the one that last opened something, then the
                    rest, so one passphrase everywhere needs one file
   --altroot DIR    where the installed system is mounted (default
-                   /mnt/bko-src): an empty directory, not a mount point
+                   /mnt/bko-src): an empty directory, not a mount point,
+                   given by its real path
   --allow-uncovered
                    list a filesystem the installed system doesn't mount
-                   instead of stopping (it isn't backed up)
+                   instead of stopping (it isn't backed up); go on without
+                   an fstab (deepin's aside), crypttab or mdadm.conf that
+                   can't be read
   --json           one bko-holt-source document on standard output
                    (docs/design/holt-json.md)
   -h, --help       show this help

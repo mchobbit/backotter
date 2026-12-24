@@ -79,7 +79,8 @@ fn id(c: char) -> String {
 /// second, one before 1970; hostnames with white space Python's `\s`
 /// and Rust's both take (and a zero-width space neither does), none, and
 /// a missing one; tags null, `excluded:`, `partial:`, and those that
-/// bko-stick-backup alone gives.
+/// bko-stick-backup alone gives; and its image of a raw volume, which isn't
+/// a backup of its own.
 fn snapshots_json() -> String {
     format!(
         r#"[{{"group_key": {{"hostname": "lovelace", "label": "", "paths": ["/"]}}, "snapshots": [
@@ -93,7 +94,8 @@ fn snapshots_json() -> String {
   {{"id": "{d}", "time": "2026-12-31T23:59:59-05:00", "tree": "t", "paths": ["/"], "hostname": "x", "tags": null,
     "original": "{e}"}}
 ]}},
-{{"id": "{f}", "time": "2026-11-01T12:00:00+00:00", "tree": "t", "paths": ["/"], "tags": ["bko-unchecked"]}}
+{{"id": "{f}", "time": "2026-11-01T12:00:00+00:00", "tree": "t", "paths": ["/"], "tags": ["bko-unchecked", "restore-refused", "restore-asks"]}},
+{{"id": "{g}", "time": "2026-11-01T12:00:01+00:00", "tree": "t", "paths": ["/"], "label": "bko-raw", "tags": ["bko-unchecked"]}}
 ]"#,
         a = id('a'),
         b = id('b'),
@@ -102,6 +104,7 @@ fn snapshots_json() -> String {
         d = id('d'),
         e = id('e'),
         f = id('f'),
+        g = "1".repeat(64),
     )
 }
 
@@ -120,7 +123,7 @@ fn backups_txt_against_bko_store() {
     assert_eq!(code, 0);
     let theirs = std::fs::read_to_string(&out).unwrap();
     let snaps = parse::snapshots(&text).unwrap();
-    assert_eq!(snaps.len(), 6);
+    assert_eq!(snaps.len(), 7);
     let ours = store::backups_txt(&snaps);
     eprintln!("bko-store's backups.txt:\n{theirs}bko-backup's:\n{ours}");
     assert_eq!(ours, theirs);

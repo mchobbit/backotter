@@ -10,8 +10,12 @@ As built, beside the spec:
   (stick-restore-boot.md), its machine `backotter/machines/<id>`; nothing
   reads its snapshot any more.
 - `store.json` carries `"format": "backotter-store"`.  `backups.txt` lines
-  are `bkoYYMMDDHHMM  checked|unchecked  HOST  ID8  [excluded:...]`, oldest
-  first, rewritten from the repository at each run's end.
+  are `bkoYYMMDDHHMM  checked|unchecked  HOST  ID8  [TAGS]`, oldest first,
+  rewritten from the repository at each run's end.  TAGS are the snapshot's
+  own of what it lacks: `excluded:NAME` (a folder's path, or a volume
+  VG/LV), `partial:N`, `degraded:NAME`, `restore-refused`, `restore-asks`
+  (stick-backup.md).  `machine-info` counts a checked backup with one of
+  them, but `excluded:` a path, in `checked_partial`, never in `checked`.
 - `<install-id>` folders keep their names; system.json's
   `machine.install_id` is a UUID (holt reads only UUIDs): the folder's own
   when it is one, `root-<uuid>`'s uuid, else a uuid5 of the folder name
@@ -20,7 +24,9 @@ As built, beside the spec:
   store.json, backups.txt, open question 46's IDs, and `scan --json` for
   bko-rescue.
 - The scan (bko-rescue, Type a location): `bko-store scan --json` mounts each
-  filesystem read-only with no log replayed, lists `backotter/` stores (and
+  filesystem read-only with no log replayed (an ext, XFS or F2FS through a
+  read-only loop device, as ext4 can write to one mounted `ro,noload`),
+  lists `backotter/` stores (and
   an old stick's `backups/machines/`), and leaves mounted only those that
   hold one (a btrfs on several devices once; a btrfs seed device with
   the btrfs built on it, whose backups are the newer ones, and by itself
@@ -54,9 +60,16 @@ As built, beside the spec:
   `layout.json`, and bko-rescue reads every snapshot not of `/` as
   bko-stick-restore does (`ID:PATH`, the folder's saved layout, no
   headers), whatever the folder's layout.  A snapshot with no one path
-  (none, or several) can't be chosen on Which backup?.  Tests: bko-rescue's app/tests/found.rs
+  (none, or several) can't be chosen on Which backup?, but for one that
+  bko-stick-backup merged (2026-12-22): `/` and, beside it, only
+  `/run/bko-esp`, `/run/bko-be` (stick-backup.md, stick-stacks.md) or
+  paths at or below `/.bko-holt` (raw volumes' images).  That one is of
+  `/`, and goes to load by its ID.  Such parts without `/`, and any
+  snapshot labelled `bko-raw`, are what a stopped backup left: not a
+  backup, so not listed (its part of `/` alone is, as unchecked), nor by
+  bko-stick-restore.  Tests: bko-rescue's app/tests/found.rs
   (a Gigastone-shaped folder, its files compared before and after),
-  app/scan.rs, and test_stick_backup_store.py.
+  app/scan.rs, test_stick_backup_store.py and test_stick_restore_stacks.py.
 
 ## Decision
 
@@ -83,6 +96,7 @@ against well over 100.
     repo/                          the restic/rustic repository
     backups.txt                    plain text, one line per snapshot (see below)
     README.txt                     hostname, OS, disks, how to restore this machine
+    raw-stored.tsv                 what the raw volumes' images took (stick-backup.md, "Raw volumes"), if any
     logs/<UTC stamp>/              each run's logs
 ```
 

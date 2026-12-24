@@ -748,8 +748,9 @@ Tests set all of them; `t2 ledger seed-current` refuses the default MAC_ROOT.
 
 ## Tests
 
-    testvm/test2/t2 self-test        every tests/test_*.py and testvm/backshot2/tests/test_*.py (t2
-                                     UNIT_DIRS, one pool), drive.py --self-test, check-manifests.py
+    testvm/test2/t2 self-test        every tests/test_*.py, those of testvm/{backshot2,og2,realworld,
+                                     store,rescuegrind,ottergrind}/tests and judge-test.py (t2
+                                     UNIT_DIRS and UNIT_FILES, one pool), drive.py --self-test, check-manifests.py
                                      over stic's manifests (and --strict-watch) and the holt, gate,
                                      guest and img specs, leakscan over the corpus, the fixtures and
                                      guest/*.json and img/*.json, and the class table's check
@@ -767,21 +768,27 @@ many at once as the machine has CPUs less two, or as this process may use when t
 another number, never more than the CPUs.  `UNIT_FIRST`'s files (t2), the longest, start first,
 then the biggest.  BackShot2's test files share the cases they draw, 300 for each corpus dump,
 through a directory of the run's own (`BS2_TEST_CASES`, backshot2/tests/corpus_cases.py `once()`).
+Each file's time (and CPU time) is printed as it ends, a failing one's last 30 lines with it.
 A whole run took 14 to 18 minutes on the Mac, busy with other sessions (23 December 2026; up
-to 64 before that, 6 at once).  gate:selftest ends one that takes over 90 (`gate.SELFTEST_S`); its
-row and `t2-self-test.log` then say how many test files were done, which it waited for, the
-longest first (one that hangs, or, on a machine too slow, those of the last minutes), and which died
+to 64 before that, 6 at once).  gate:selftest ends one that takes over 90 (`gate.SELFTEST_S`), with
+a TERM to its whole process group: `t2-self-test.log` then has all it had said, and which files still
+ran.  The log and the row say how many test files were done, which it waited for, the longest
+first (one that hangs, or, on a machine too slow, those of the last minutes), and which died
 before that.  "results in, not gone" is a file whose tests have ended but whose process hasn't, or left
 a child that holds its output.  Where more ran or died than the row has room for, `tests.jsonl` beside
 the log has them all.
+A Ctrl-C stops it at once: nothing more starts, and the files still running end with it.
 The tests in `UNIT_SERIAL` (t2) leave the pool and run after it, alone: test_plan.Performance,
 whose 2 s plan limits took 2.49 s beside the other files and 1.56 s alone (~6 s).  Since
 2026-11-19 its timings are the best of up to 3 (2.03 s alone on a Mac busy with other work),
 and the 12-commit one's scaling is a count of its git runs, with a limit of 4 s of CPU for
 gross slowdowns.  Nothing runs twice: a file that fails, in the pool or alone, fails the
 self-test (a FAIL that passes again is a FLAKY-FAIL).
-Its line is the one unittest would print for them all ("OK (skipped=N)", "FAILED (failures=F, ...)"); a failing
-file's last 30 lines follow.
+Since 2026-12-22 the pool also has realworld's, store's, rescuegrind's and ottergrind's tests and
+judge-test.py; a guest added to the specs then needs `testvm/rescuegrind/l2.py list --write`
+in the same commit, or test_l2.py fails.  rescue-gui/'s tests are not in it.
+Its line is the one unittest would print for them all ("OK (skipped=N)", "FAILED (failures=F, ...)"); the failing
+files' names follow.
 The steps after the unit tests (drive.py --self-test, the check-manifests.py runs, the leak
 scans) run side by side too, as many at once, their lines printed in their order: one after
 another, after the unit tests, they took the self-test past its caller's 1200 s on Bigfoot

@@ -109,6 +109,8 @@ pub(super) enum Values {
 ///   mount's options scrubbed as mount options (`scrub_mount_lines`);
 /// - a URL's password, `SCHEME://USER:PASS@`, as `REDACTED`
 ///   (`load::plan::text_repo_redacted`, ext-audit 006);
+/// - dracut's iSCSI password, `netroot=iscsi:USER:PASS@`, and curlftpfs's,
+///   `curlftpfs#USER:PASS@`, as `PASSWORD_MARK` (`scrub_logins`);
 /// - the value of a `KEYS` item as `PASSWORD_MARK`: `KEY=VALUE`,
 ///   `--KEY VALUE`, `"KEY": "VALUE"`, a line's `KEY: VALUE` (`COLON_KEYS`),
 ///   and a user name's password in a list of options (`USER_KEYS`).
@@ -128,14 +130,65 @@ pub fn scrub_passwords(s: &str) -> Cow<'_, str> {
 pub(super) fn scrub_secrets_as(s: &str, mode: Values) -> Cow<'_, str> {
     let m = scrub_mount_lines(s);
     let u = crate::load::plan::text_repo_redacted(&m);
-    let k = scrub_keys(&u, mode);
+    let logins = scrub_logins(&u);
+    let k = scrub_keys(&logins, mode);
     if matches!(
-        (&m, &u, &k),
-        (Cow::Borrowed(_), Cow::Borrowed(_), Cow::Borrowed(_))
+        (&m, &u, &logins, &k),
+        (
+            Cow::Borrowed(_),
+            Cow::Borrowed(_),
+            Cow::Borrowed(_),
+            Cow::Borrowed(_)
+        )
     ) {
         return Cow::Borrowed(s);
     }
     Cow::Owned(k.into_owned())
+}
+
+/// S with the password as `PASSWORD_MARK` in the two logins that are no
+/// URL's: an iSCSI root's on a kernel command line,
+/// `netroot=iscsi:USER:PASS[:USER:PASS]@SERVER:...`, in quotes or not, and
+/// fstab's `curlftpfs#USER:PASS@HOST`.
+fn scrub_logins(s: &str) -> Cow<'_, str> {
+    const BEFORE: [&str; 5] = [
+        "root=iscsi:",
+        "root=\"iscsi:",
+        "root='iscsi:",
+        "root=\\\"iscsi:",
+        "curlftpfs#",
+    ];
+    let mut starts: Vec<usize> = BEFORE
+        .iter()
+        .flat_map(|pre| s.match_indices(pre).map(|(i, _)| i + pre.len()))
+        .collect();
+    starts.sort_unstable();
+    let mut out = String::new();
+    let mut copied = 0;
+    for st in starts {
+        // curlftpfs's as a URL's: to the folder (`curlftpfs#ftp://...` is
+        // one, hidden already).
+        let share = s[..st].ends_with('#');
+        let word = s[st..]
+            .split(|c: char| c.is_whitespace() || c == '"' || share && c == '/')
+            .next()
+            .unwrap_or("");
+        let Some((login, _)) = word.rsplit_once('@') else {
+            continue;
+        };
+        if let (true, Some((user, pass))) = (st >= copied, login.split_once(':')) {
+            if !pass.is_empty() {
+                out.push_str(&s[copied..=st + user.len()]);
+                out.push_str(PASSWORD_MARK);
+                copied = st + login.len();
+            }
+        }
+    }
+    if copied == 0 {
+        return Cow::Borrowed(s);
+    }
+    out.push_str(&s[copied..]);
+    Cow::Owned(out)
 }
 
 /// V with every secret hidden, for a JSON document load prints or logs
@@ -289,8 +342,8 @@ pub(crate) fn with_items(
 }
 
 /// Whether a key may start at I in B: not inside a word or a path; after
-/// `_`, after `--` (not `-` alone), and after a JSON string's `\n`, `\t`
-/// and `\r` it may.
+/// `_`, after `--` (not `-` alone), after a JSON string's `\n`, `\t` and
+/// `\r`, and after dracut's `rd.iscsi.`, `rd.iscsi.in.` and `cifs` it may.
 fn key_starts(b: &[u8], i: usize) -> bool {
     let Some(&p) = i.checked_sub(1).and_then(|j| b.get(j)) else {
         return true;
@@ -300,6 +353,8 @@ fn key_starts(b: &[u8], i: usize) -> bool {
         b'_' => true,
         b'-' => at(2) == Some(b'-'),
         b'n' | b't' | b'r' => at(2) == Some(b'\\'),
+        b'.' => b[..i].ends_with(b"rd.iscsi.") || b[..i].ends_with(b"rd.iscsi.in."),
+        b's' => b[..i].ends_with(b"cifs") && at(5).is_none_or(|c| !c.is_ascii_alphanumeric()),
         c => !(c.is_ascii_alphanumeric() || c == b'.' || c == b'/'),
     }
 }

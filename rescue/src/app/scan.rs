@@ -27,8 +27,11 @@
 //! snapshot newer than it is unchecked; with no README.txt every one; with
 //! no usable ID the newest).  Nothing there is moved, tagged or written.
 //!
-//! No program (an image from before it) or a scan that fails: nothing is
-//! listed, and typing is all there is, as before.  The scan is Linux's.
+//! No program (an image from before it): nothing is listed, and typing is
+//! all there is, as before.  A scan that fails lists nothing too, but Type
+//! a location says so and why, and < Look again > scans once more; the
+//! same with nothing found, when the scan names filesystems it couldn't
+//! look in (its `skipped`).  The scan is Linux's.
 //!
 //! A typed address may name a machine's folder in a store
 //! (`.../backotter/machines/ID`, as README.txt and the store's own
@@ -202,7 +205,7 @@ pub fn release_cmd(prog: &Path, keep: Option<&str>) -> Cmd {
 
 /// The stores of a `bko-store-scan` document, in its order, each with its
 /// machines (a store with none is left out).  Anything it can't read is an
-/// error: the caller lists nothing.
+/// error: the caller lists nothing, and says why.
 pub fn read(v: &Value) -> Result<Vec<Store>, String> {
     if v.get_str("format") != Some(FORMAT) {
         return Err(format!("not a {FORMAT} document"));

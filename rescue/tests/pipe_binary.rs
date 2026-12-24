@@ -9,6 +9,7 @@
 
 use std::fs;
 use std::io::{BufRead as _, BufReader, Read as _, Write as _};
+use std::os::unix::ffi::OsStrExt as _;
 use std::os::unix::fs::PermissionsExt as _;
 use std::os::unix::process::ExitStatusExt as _;
 use std::path::{Path, PathBuf};
@@ -83,6 +84,9 @@ impl Run {
             .arg(f.join("fake-rustic-bko"))
             .env_clear()
             .env("LANG", "C.UTF-8")
+            // Not UTF-8, as in a directory of an old disk: every child's
+            // environment is made with it here.
+            .env("PWD", std::ffi::OsStr::from_bytes(b"/mnt/B\xfcro"))
             .env("PATH", path)
             .env("BKO_RESCUE_RUN_DIR", &run_dir)
             .env("FAKE_BKO_HOLT_SCENARIO", f.join("scenarios/app-dry"))
@@ -171,6 +175,25 @@ impl Drop for Run {
         let _ = self.child.kill();
         let _ = self.child.wait();
         let _ = fs::remove_dir_all(&self.dir);
+    }
+}
+
+#[test]
+fn an_odd_argument_and_a_gone_terminal_end_in_no_panic() {
+    let exe = env!("CARGO_BIN_EXE_bko-rescue");
+    let o = Command::new(exe).arg("--holt").arg(std::ffi::OsStr::from_bytes(b"/mnt/B\xfcro/bko-holt")).output().unwrap();
+    let e = String::from_utf8(o.stderr).unwrap();
+    assert_eq!(o.status.code(), Some(2), "{e}");
+    assert!(e.starts_with("bko-rescue: /mnt/B?ro/bko-holt: not UTF-8 text\nusage: bko-rescue"), "{e}");
+    // Standard output and error on a stream whose reader has gone.
+    for (args, code) in [(&["--version"][..], 0), (&["--frobnicate"], 2)] {
+        let gone = || {
+            let (ours, theirs) = std::os::unix::net::UnixStream::pair().unwrap();
+            drop(theirs);
+            std::os::fd::OwnedFd::from(ours)
+        };
+        let s = Command::new(exe).args(args).stdout(gone()).stderr(gone()).status().unwrap();
+        assert_eq!(s.code(), Some(code), "{args:?}");
     }
 }
 

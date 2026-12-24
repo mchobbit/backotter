@@ -173,8 +173,10 @@ pub fn stored(layout: &Value, setup: &Setup<'_>) -> Value {
     let refused = load::refusals_warned(&l);
     let mut over = load::refusals_warned(layout);
     over.retain(|w| !refused.contains(w));
-    drop_from(&mut l, &["warnings"], &|w| {
-        w.as_str().is_some_and(|w| over.iter().any(|o| o == w))
+    let is_over = |w: Option<&str>| w.is_some_and(|w| over.iter().any(|o| o == w));
+    drop_from(&mut l, &["warnings"], &|w| is_over(w.as_str()));
+    drop_from(&mut l, &["restore_refused"], &|r| {
+        is_over(r.get_str("text"))
     });
     l
 }
@@ -1046,17 +1048,20 @@ mod tests {
             r#"{{"type": "btrfs", "usage": "filesystem", "uuid": "{fsid}", "num_devices": {count},
                 "device": {{"uuid": "d-{n}", "devid": {n}}}}}"#
         );
-        (PARTS, part(dev, DATA, &content, ""))
+        // (Load makes none on less than 109 MiB.)
+        let d = part(dev, DATA, &content, "");
+        (
+            PARTS,
+            d.replace(r#""size_bytes": 32768"#, r#""size_bytes": 268435456"#),
+        )
     }
 
-    /// What the dump says of that file system, on DEV and on SEEDS: a number,
-    /// a file system and its device.
-    fn btrfs_entry(fsid: &str, dev: &str, seeds: &[(u32, &str, &str)]) -> Item {
+    /// What the dump says of that file system, on DEV and built on SEEDS: a
+    /// file system and its device each.
+    fn btrfs_entry(fsid: &str, dev: &str, seeds: &[(&str, &str)]) -> Item {
         let seeds: Vec<String> = seeds
             .iter()
-            .map(|(n, uuid, dev)| {
-                format!(r#"{{"devid": {n}, "uuid": "{uuid}", "device": "{dev}"}}"#)
-            })
+            .map(|(uuid, dev)| format!(r#"{{"uuid": "{uuid}", "device": "{dev}"}}"#))
             .collect();
         let seeds = match seeds[..] {
             [] => String::new(),
@@ -1072,19 +1077,19 @@ mod tests {
     /// QA 66: a seed device (`btrfstune -S 1`) keeps the UUID of its own
     /// btrfs, and is a device of the one that was built on it: with that one
     /// in the backup setup doesn't ask about it, and a setup that did took
-    /// nothing from the backup.  One with nothing built on it that is in the
-    /// backup is something of its own, and so is one that fstab mounts by
-    /// itself: load makes that again, empty.
+    /// nothing from the backup.  The restore asks, as the seed comes back
+    /// empty, and is refused where fstab names it: setup says so.  One with
+    /// nothing built on it that is in the backup is something of its own.
     #[test]
     fn the_seed_device_of_a_btrfs() {
         let chain = |up_to: u32| -> Vec<Item> {
             let all = [
-                (1, "f-1", "vda21"),
-                (2, "f-2", "vda22"),
-                (3, "f-3", "vda23"),
+                ("5eed0000-0000-4000-8000-000000000001", "vda21"),
+                ("5eed0000-0000-4000-8000-000000000002", "vda22"),
+                ("5eed0000-0000-4000-8000-000000000003", "vda23"),
             ];
             let of = |n: u32| {
-                let (_, fsid, dev) = all[n as usize - 1];
+                let (fsid, dev) = all[n as usize - 1];
                 [
                     btrfs_on(20 + n, fsid, n, n),
                     btrfs_entry(fsid, dev, &all[..n as usize - 1]),
@@ -1103,21 +1108,26 @@ mod tests {
             }
             items.extend(mounted(dev, &format!("/dev/{dev}"), "btrfs", to));
         };
-        let uuid = |n: u32| LeftOutId::Uuid(format!("f-{n}"));
-        // How many, those mounted, whether fstab has the first, those asked
-        // about.
-        for (count, used, line, asked) in [
-            (1, &[][..], false, &[1][..]),
-            (2, &[2], false, &[]),
-            (2, &[], false, &[1, 2]),
-            (2, &[1], false, &[2]),
-            (2, &[2], true, &[1]),
-            (3, &[3], false, &[]),
-            (3, &[2], false, &[3]),
+        let uuid = |n: u32| LeftOutId::Uuid(format!("5eed0000-0000-4000-8000-00000000000{n}"));
+        let asks = Some(restorable::ASKED);
+        // How many, those mounted, whether fstab has the first, those setup
+        // asks about, and what load says then.
+        for (count, used, line, asked, says) in [
+            (1, &[][..], false, &[1][..], None),
+            (2, &[2], false, &[], asks),
+            (2, &[], false, &[1, 2], None),
+            (2, &[1], false, &[2], None),
+            (2, &[2], true, &[], Some("load_refuses")),
+            (3, &[3], false, &[], asks),
+            (3, &[2], false, &[3], asks),
         ] {
             let mut items = chain(count);
             if line {
-                items.push(fstab("UUID=f-1", "/golden", r#""vda21""#));
+                items.push(fstab(
+                    "UUID=5eed0000-0000-4000-8000-000000000001",
+                    "/golden",
+                    r#""vda21""#,
+                ));
             }
             for n in used {
                 mount(&mut items, &format!("vda2{n}"), &format!("/srv{n}"));
@@ -1147,15 +1157,9 @@ mod tests {
             let left = |t: &&String| t.contains("left out by setup");
             assert_eq!(p.said.iter().filter(left).count(), asked.len(), "{case}");
             let mut kept = stored(&l, &setup);
-            // Load makes the one in the backup on all its devices.
-            let made = Layout::from_json(kept.clone()).unwrap();
-            for n in used {
-                let is = |f: &&Value| f.get_str("uuid") == Some(&format!("f-{n}"));
-                let f = made.arr(BTRFS).iter().find(is).unwrap();
-                let on = (1..=*n).filter(|n| !asked.contains(n));
-                let on: Vec<Value> = on.map(|n| Value::from(format!("vda2{n}"))).collect();
-                assert_eq!(f.arr_at(&["devices"]), on, "{case}");
-            }
+            let of = restorable::refused(&l, &coverage::devices(&l), &setup).list;
+            let codes: BTreeSet<&str> = of.iter().map(|(code, _)| *code).collect();
+            assert_eq!(codes, says.into_iter().collect(), "{case}: {of:?}");
             let want: Vec<String> = asked.iter().map(|n| format!("vda2{n}")).collect();
             assert_eq!(marked(&mut kept), want, "{case}");
         }

@@ -128,10 +128,12 @@ def _test_sha(r, plat):
     return v[7:] if str(v).startswith("sha256:") else None
 
 
-def proven(rows, plat, sha):
+def proven(rows, plat, sha, release=False):
     """(ok, why): whether the test image SHA of PLAT passed its proof (C4).  A valid, committed
     img:PLAT run row of that image, PASS, whose panel passed or wasn't needed (storage pieces
-    unchanged, or no panel for the platform), and no failing row of it since."""
+    unchanged, or no panel for the platform), and no failing row of it since.  RELEASE
+    (img_publish.py): the panel, its restore test, must have passed on this image; not needed
+    is enough for a parent, never for a release (test2.md: "A release requires the panel")."""
     if not sha:
         return False, "its test image's SHA-256 is not known"
     mine = sorted((r for r in rows or () if r.get("cell") == f"img:{plat}" and r.get("valid") is True
@@ -153,12 +155,14 @@ def proven(rows, plat, sha):
         res = p.get("result")
         # (A row that records no panel at all proves nothing about it: "not needed" is
         # ImgTest2's own verdict, result "none" with needed false.)
-        if res == "pass" or (res == "none" and p.get("needed") is False):
+        skipped = res == "none" and p.get("needed") is False
+        if res == "pass" or (skipped and not release):
             good = r
         elif good is None:
-            why = f"its +img panel is {res or 'not recorded'}"
+            why = ("its restore test (the +img panel) was skipped as not needed, and a release needs it passed"
+                   if skipped else f"its +img panel is {res or 'not recorded'}")
     if good is not None:
-        return True, f"ImgTest2 PASS {good.get('t')} ({good.get('host')})"
+        return True, f"ImgTest2 PASS {good.get('t')} ({good.get('host')})" + (", its +img panel passed" if release else "")
     return False, why or "no ImgTest2 PASS of it"
 
 

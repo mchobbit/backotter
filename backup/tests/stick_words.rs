@@ -24,7 +24,7 @@ fn taken(names: &[&str]) -> Option<String> {
     let script = Path::new(env!("CARGO_MANIFEST_DIR"))
         .join("../stick/layer/usr/local/bin/bko-stick-restore");
     let text = std::fs::read_to_string(script).unwrap();
-    let from = text.find("\nwhile [[ $# -gt 0 ]]; do\n").unwrap();
+    let from = text.find("\nLAYOUT_NAME=").unwrap();
     let end = text[from..].find("\ndone\n").unwrap();
     let run = format!(
         r#"set -uo pipefail
@@ -49,7 +49,7 @@ fn accept_empty_takes_a_layout_name_or_a_disk_here() {
     let all = names.join("\n") + "\n";
     assert_eq!(taken(&names), Some(all.clone()));
     assert_eq!(taken(&[names, names].concat()), Some(all));
-    for bad in ["", "-x", "a b", "/dev/sda1", "/dev/nvme0n1p2", "a/b/c"] {
+    for bad in ["", "-x", "a b", "/dev/sda1", "/dev/nvme0n1p2", "a//b"] {
         assert_eq!(taken(&[bad]), None, "{bad:?}");
     }
 }

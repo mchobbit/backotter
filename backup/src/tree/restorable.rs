@@ -30,7 +30,8 @@ const ANSWERED: &[ProblemCode] = &[
 ];
 
 /// The code of what a restore only asks about, `--accept-empty` the answer:
-/// an LV the dump couldn't activate, which setup can't leave out.
+/// an LV the dump couldn't activate, which setup can't leave out, and the
+/// seed device of a btrfs, all of whose files are in the backup.
 pub const ASKED: &str = "load_asks";
 
 const MOVE: &str = "move its files to a file system it can make";
@@ -48,7 +49,12 @@ pub fn warnings(layout: &Value) -> Vec<String> {
 /// How many problems load finds in kept layout L, but for the `ANSWERED` and
 /// what it only asks about.
 pub(super) fn refusals(l: &Value) -> usize {
-    let only_asks = |c| matches!(c, ProblemCode::FsUnrecognised | ProblemCode::LvUnread);
+    let only_asks = |c| {
+        matches!(
+            c,
+            ProblemCode::FsUnrecognised | ProblemCode::LvUnread | ProblemCode::OnlyCopy
+        )
+    };
     let refused = |p: &&Problem| !ANSWERED.contains(&p.code) && !only_asks(p.code);
     problems(l).iter().filter(refused).count()
 }
@@ -82,7 +88,9 @@ pub fn refused(layout: &Value, devs: &[Dev], setup: &Setup<'_>) -> Refusals {
                 MOVE,
                 coverage::way_out(d, devs),
             ),
-            None if p.code == ProblemCode::LvUnread => r.add(ASKED, refused_for(&p.text)),
+            None if matches!(p.code, ProblemCode::LvUnread | ProblemCode::OnlyCopy) => {
+                r.add(ASKED, refused_for(&p.text));
+            }
             None => {
                 let on = blamed(&p.text, devs, &left_out);
                 if on.is_empty() {

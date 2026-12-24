@@ -104,22 +104,26 @@ clean() {
 # (Signals ignored first: a second one must not cut the rm.)
 finish() { trap '' TERM INT HUP; clean; exit "$1"; }
 one() {  # P or P@SHA256 (a refresh)
-    local p=${1%%@*} d t rc rcf env=() me=$BASHPID rf=() bv
+    local p=${1%%@*} d t rc rcf env=() me=$BASHPID rf=() bv lp
     [[ $1 != *@* ]] || rf=(--refresh-from "${1#*@}")
     d=$(size "$p") t=$RAM/img-$RUN-$p
     mountpoint -q "$RAM" || { echo "img-lanes: no RAM disk at $RAM" >&2; return 1; }
     # (No -p, and no rm first: another start of this RUN's directory is never this lane's.)
     mkdir "$t" || { echo "img-lanes: can't make $t: this RUN's $p is running, or was cut short" >&2; return 1; }
     tmp=$t pf=$I/.peak-$p.$$
+    # (find -lname reads a pattern: BKO_LANES_RAM's own [, ], *, ? and \ as they are.)
+    lp=$(printf '%s\n' "$tmp" | sed 's/[][*?\\]/\\&/g')
     for v in S ISO SL BKO_WORK BKO_IMG_DIR BKO_HOLT_BIN BKO_BIN BKO_IMG_COMPRESS BKO_IMG_RETAIN BKO_DIGEST_CACHE \
              BKO_RESCUE_BIN BKO_PLAN_BKO_BIN BKO_PLAN_HOLT_BIN BKO_PLAN_RESCUE_BIN; do [[ -z ${!v:-} ]] || env+=("$v=${!v}"); done
     bv=BKO_PLAN_BUILDER_$p; [[ -z ${!bv:-} ]] || env+=("BKO_PLAN_BUILDER=${!bv}")
     ( set +e; m=0
       while [[ ! -e $pf.done ]] && kill -0 "$me" 2>/dev/null; do
           k=$(du -sxk "$tmp" 2>/dev/null | cut -f1); k=${k:-0}
-          for f in /proc/[0-9]*/fd/*; do
-              [[ $(readlink "$f" 2>/dev/null) == "$tmp/"*" (deleted)" ]] && k=$((k + $(stat -L -c %b "$f" 2>/dev/null || echo 0) / 2))
-          done
+          # The deleted files still open there.  (One find: a readlink for every fd of the
+          # host, thousands on a busy one, took a minute a round.)
+          while read -r f; do
+              k=$((k + $(stat -L -c %b "$f" 2>/dev/null || echo 0) / 2))
+          done < <(find /proc/[0-9]*/fd -maxdepth 1 -lname "$lp/* (deleted)" 2>/dev/null)
           ((k > m)) && { m=$k; echo "$m" >"$pf"; }
           sleep 5
       done ) </dev/null >/dev/null 2>&1 &

@@ -119,7 +119,8 @@ pub(crate) fn read(sys: &Sys, fstab: &Value, btrfs: &Value) -> Option<Value> {
             .copied()
     };
     let booted_sub = sub(&booted)?;
-    if booted_sub.get("readonly").and_then(Value::as_bool) != Some(true) {
+    // Null: it couldn't be read, and what's above says enough.
+    if booted_sub.get("readonly").and_then(Value::as_bool) == Some(false) {
         return None;
     }
     let default_path = fs
@@ -141,7 +142,7 @@ pub(crate) fn read(sys: &Sys, fstab: &Value, btrfs: &Value) -> Option<Value> {
         "directory"
     };
     if etc == "overlay" {
-        sys.warn("transactional-update: /etc is an overlay (a system from before transactional-update 5.0): bko-holt load restores only systems whose /etc is a subvolume in each snapshot; `transactional-update migrate-etc` or a fresh install moves it");
+        sys.warn_refused("transactional-update: /etc is an overlay (a system from before transactional-update 5.0): bko-holt load restores only systems whose /etc is a subvolume in each snapshot; `transactional-update migrate-etc` or a fresh install moves it", None);
     }
     let tu = sys.read(TU_STATE).map(|t| {
         let mut o = Obj::new();
@@ -193,7 +194,11 @@ pub(crate) fn read(sys: &Sys, fstab: &Value, btrfs: &Value) -> Option<Value> {
             "default",
             default_path.as_deref().map(|d| slot(d, default_id)),
         )
-        .set("pending_update", pending)
+        .set(
+            "pending_update",
+            // Null: the default couldn't be read.
+            (fs.get("default_subvolume") != Some(&Value::Null)).then_some(pending),
+        )
         .set("etc", etc)
         .set(
             "loader_mode",
@@ -275,6 +280,23 @@ pub(crate) mod tests {
 
     fn j(s: &str) -> Value {
         crate::json::parse(s).unwrap()
+    }
+
+    /// The booted slot's read-only flag that couldn't be read (null) doesn't
+    /// make it another system; one that is writable does.
+    #[test]
+    fn a_slot_whose_flag_wasnt_read_is_still_one() {
+        let t = guest();
+        let with = |flag: &str| {
+            let b = btrfs((269, "@/.snapshots/2/snapshot"));
+            let ro = r#"2/snapshot", "readonly": true"#;
+            assert_eq!(b.matches(ro).count(), 1);
+            let b = b.replace(ro, &format!(r#"2/snapshot", "readonly": {flag}"#));
+            read(&sys(&t), &j(FSTAB), &j(&b))
+        };
+        assert!(with("true").is_some());
+        assert_eq!(with("null"), with("true"));
+        assert!(with("false").is_none());
     }
 
     #[test]

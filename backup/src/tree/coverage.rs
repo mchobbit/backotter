@@ -38,7 +38,6 @@ use super::sources::{LabelPool, label_pools, layout_pools, pool_of};
 use super::{Entry, Hint, Origin, Refusals, Setup, blank, exact, path_ok};
 use crate::config::{LeftOut, LeftOutId};
 use bko_holt::json::Value;
-use bko_holt::load;
 use bko_holt::parttable;
 use bko_holt::report::{human, system_mount};
 use std::collections::{BTreeMap, BTreeSet};
@@ -136,7 +135,6 @@ pub fn devices(layout: &Value) -> Vec<Dev> {
         .collect();
     let pools = label_pools(layout);
     let units = units(layout, &pools);
-    let seeds = load::seed_devices(layout);
     let all = each(layout);
     let disks = layout.arr_at(&["storage", "disks"]);
     let one = |(d, whole): &(&Value, &Value)| -> Option<Dev> {
@@ -178,10 +176,14 @@ pub fn devices(layout: &Value) -> Vec<Dev> {
                 .at(&["content", "num_devices"])
                 .or_else(|| d.at(&["content", "nr_devices"]))
                 .and_then(Value::as_u64),
-            seed_of: seeds
+            seed_of: layout
+                .arr_at(&["storage", "btrfs"])
                 .iter()
-                .filter(|(n, _)| d.get_str("name") == Some(n))
-                .map(|(_, u)| u.clone())
+                .filter(|f| {
+                    let mut seeds = f.arr_at(&["seeds"]).iter();
+                    seeds.any(|x| x.get_str("device") == d.get_str("name"))
+                })
+                .filter_map(|f| f.get_str("uuid").map(str::to_string))
                 .collect(),
             partuuid: s(&["uuid"]),
             needed: needed.get(d.get_str("name")?).cloned(),

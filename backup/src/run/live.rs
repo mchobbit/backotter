@@ -462,7 +462,12 @@ impl Host for System {
     }
 
     fn dump(&mut self, req: &bko_holt::DumpRequest) -> Result<String, bko_holt::DumpError> {
-        bko_holt::dump_layout(req)
+        let text = bko_holt::dump_layout(req);
+        // One held back while LVs were active, which ended the dump.
+        if bko_holt::sys::stop_signal().is_some() {
+            STOP.store(true, Ordering::SeqCst);
+        }
+        text
     }
 
     fn special(&self) -> special::Live {

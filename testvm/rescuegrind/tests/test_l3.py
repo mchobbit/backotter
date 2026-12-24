@@ -69,8 +69,8 @@ class Lists(unittest.TestCase):
     def test_cases_are_the_scripts(self):
         self.assertEqual(list(l3.STICK_CASES), sbq.ALL)
         self.assertEqual(list(l3.STACK_CASES), list(sbq.STACK_CASES))
-        self.assertEqual(len(l3.ALL_CASES), 42)
-        self.assertEqual(sorted(l3.ALL_CASES, key=lambda c: int(c[1:])), [f"Q{i}" for i in range(1, 43)])
+        self.assertEqual(len(l3.ALL_CASES), 44)
+        self.assertEqual(sorted(l3.ALL_CASES, key=lambda c: int(c[1:])), [f"Q{i}" for i in range(1, 45)])
 
     def test_console_cases_come_early(self):
         # (CLAUDE.md: runs that need a typed passphrase or a console go first in a series)

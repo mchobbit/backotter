@@ -295,12 +295,13 @@ on the hosts; full commands in each script's header):
   root, then fstab's options less the writing and control ones plus
   `ro,rescue=nologreplay`.  Close: umount, `btrfs device scan --forget`.
 - **ZFS:** `zpool import -f -N -o readonly=on -R /mnt/bko-src -d DEV...
-  POOL` (internal devices only); `zfs load-key` (void: `-L
+  ID` (internal devices only; refused while a pool of that name is
+  imported here already); `zfs load-key` (void: `-L
   file:///run/...`, its keylocation is inside the encrypted root; Ubuntu:
   `cryptsetup open --readonly` of the keystore zvol, ext4 `ro,noload` on
   /run/keystore/rpool, then `zfs load-key`); `zfs mount` the root, then
   canmount=on datasets parents first, in path order with fstab's lines.  Close: keystore umount and close,
-  `zpool export`.
+  `zpool export`, only while the pool of that name has the ID imported.
 - **Mounts:** ext `ro,noload` (after `dumpe2fs`: no needs_recovery), XFS
   `ro,norecovery` (after `xfs_logprint -t`: clean), btrfs
   `ro,rescue=nologreplay`, vfat `ro`.  Internal = every disk under it
@@ -353,8 +354,8 @@ on the hosts; full commands in each script's header):
   multi-device btrfs is in scope (D2).
 - Take LUKS names from crypttab, else `cryptdm=`, `rd.luks.name=`,
   `luks.name=`, Arch's `cryptdevice=` (grub defaults, kernel cmdline,
-  /etc/default/limine, loader entries, grub.cfg; for the volume `/` is
-  on limine.conf too), else `luks-<UUID>`; alpine has no crypttab.
+  loader entries, grub.cfg; for the volume `/` is on Limine's files
+  too), else `luks-<UUID>`; alpine has no crypttab.
   `cryptdevice=` and `cryptroot=` may give the device by any tag or path,
   and mean the volume `/` is on.
   Reopening costs 2-3 s of KDF a LUKS2 volume; the key stays in RAM.
@@ -412,6 +413,10 @@ on the hosts; full commands in each script's header):
   unmounted ESP copies and ABRoot's `init` are mounted and backed up;
   ABRoot's future root and ZFS noauto boot environments (void-zbm-enc's
   `void-6.18`) are named in run.log like D8.
+- Since 2026-12-22 the backup also holds the layout's own `backup_sources`
+  against what is open (bko-store `gaps`): one that isn't, and that the opener
+  didn't name, is on the confirm screen and in the last line (stick-backup.md,
+  "Raw volumes").
 - D2 gap: a plain partition fstab needs, on the missing disk
   (debian13-stack drop 0: /boot/efi, not nofail).  stack.sh warns and
   skips it when an array is degraded; decide.
@@ -454,13 +459,16 @@ Where it departs from the plan:
 - A filesystem on the disks that the installed system doesn't mount
   stops the open (`uncovered`) unless `--allow-uncovered`, which lists it
   in `unmounted` instead.
+- An fstab, crypttab or mdadm.conf that is there but can't be read stops it
+  too (`config_unreadable`); with `--allow-uncovered` it counts as empty, and
+  a note says so.  Unsaid, an all-btrfs machine's /home would only be listed
+  as not mounted.  deepin's fstab stops it either way.
 - Refusals are the `bko-holt-source` document itself (`ok` false,
   `refused`, exit 1), not a `bko-holt-error`; bad arguments and
   `not_root` (new) are `bko-holt-error`, exit 2.
 - Refused for now: a partial VG (`vg_partial`), a multi-device btrfs with
-  a device missing, a seed's too, two built on one seed (`btrfs_unhandled`:
-  Linux mounts one at a time; one whose seeds are all here is opened, and
-  the seed counts as mounted with it, QA 66), IMSM and DDF md containers (`md_unhandled`).  A stale
+  a device missing, one built on a seed, here or not (`btrfs_unhandled`: the
+  layout can't record it), IMSM and DDF md containers (`md_unhandled`).  A stale
   md member (fewer events) is left out and named in `degraded`.
 - D3 is checked up front for every ext3/4, XFS and btrfs on the stack,
   mounted or not; D5 for LUKS2 from `luksDump --dump-json-metadata`, for
@@ -474,53 +482,24 @@ Where it departs from the plan:
   mdadm, which removes them, assembles from the disk itself.  blkid gives
   the disk `linux_raid_member` and leaves its table out (util-linux 2.41.5
   on image files, GPT and MBR).
-- Two or more disks of such an array are refused (`md_unhandled`,
-  `source/halves.rs`), alike or not, before anything is opened: load makes
-  no partitions in an array (`md_partitions`), but one disk has all of
-  them, and of its backup load makes a plain disk with the same
-  partitions, UUIDs and files (seen on real arrays).  So is a data array
-  beside a system disk.  `--allow-uncovered` lists the other disk of that
-  one instead, but not of an array that any part of the system's root is
-  on: a device of its btrfs or a seed device under that, a disk that its
-  LV is on, or a device of its ZFS pool.
-- Those are disks whose superblocks name one array and that have a file
-  system in common, at the same place, however much else differs (swap
-  space doesn't count); and a spare, or a disk that is still being rebuilt
-  (not one that is only marked as written to, as after a power cut), with
-  the other's table or none that can be read.  A disk that lost its table
-  is looked at where the others have their partitions.  An MBR whose last
-  partition ends past the array can be the array's, as the kernel cuts it
-  short there; a GPT that was written for the whole disk can't.  A 0.90
-  superblock that is where the last partition's own would be is the disk's
-  if it is for more than that partition has.
-- The refusal names a disk to back up from only where all that tells agrees
-  that the array went on with it and without the others: it has more
-  events, it no longer lists them and they still list it, and of the file
-  systems that they have in common some were written to later on it and
-  none on another.  An ext tells when in its superblock, an XFS in its log,
-  at whose end the inodes it changed last are, with their times
-  (`source/logged.rs`); in LVM each of them does; and an XFS and a btrfs
-  count what was written.  A disk that is a spare, still being rebuilt or
-  not reached yet by a sync from the first one, or that lists bad blocks,
-  is never the one: the refusal says so, and names the other, unless
-  something tells that it is the older one, or nothing that they have in
-  common tells.  Either will do, if the machine runs on the array, where
-  events, lists, times and counts are the same and no sync is left to do.
-  Else (nothing but LUKS in common, a clock that was set back, RAID given
-  up, a power cut) it can't be told: back up from the disk that the machine
-  runs on now.  Each of these also names the running system as another way.
-  (By reckoning, 15 ms to get to a place and 7 to read a MiB, a hard disk
-  with 100 logical volumes takes no more than some eight seconds to tell.)
-- One of its disks alone is opened as the disk it looks like.  So is any
-  that an older array left its superblock on (`parted mklabel` leaves a
-  0.90 one): by itself no disk tells which it is.  A note names the array
-  and when the superblock was last written, and says that if the machine
-  does run on that array, the backup is of one half, maybe an old one,
-  which load restores as a plain disk.  It adds what else is known: that the
-  disk is a spare, an unfinished copy (with metadata 0.90 a spare may be
-  one) or one with bad blocks, and that the array went on without it, if
-  another disk that is opened says so.  Two such disks with nothing in
-  common, so with uses of their own, aren't refused for it.
+- Two or more whole disks whose md superblocks name one such RAID1, by its
+  UUID, are refused together (`md_unhandled`) before anything is opened,
+  with `--allow-uncovered` too: one may be out of date, and load makes no
+  partitions in an array (`md_partitions`).  What is on them isn't
+  compared, and none is named as the one to take: the way is to back up
+  the running system, or, if that no longer starts, to connect only the one
+  known to be current.  So are disks that have long been used by themselves
+  and still have the old array's superblock, as `parted mklabel` leaves a
+  0.90 one; backing up the running system works there too.
+- A disk counts for that where it shows partitions, or did until its array
+  was stopped.  Beside such a one a disk with nothing on it counts too, as
+  it may have lost its table; one with a file system of its own doesn't, as
+  the array went on with that and without partitions.
+- One of its disks alone is opened as the disk it looks like, with a note
+  that names the array and when the superblock was last written, and says
+  that if the machine does run on that array, the backup is of one half,
+  maybe an old or incomplete one, which load restores as a plain disk (with
+  the same partitions, UUIDs and files, seen on real arrays).
 - An array that ran and was stopped leaves its disks without partitions.
   One of them alone is refused until its table is read again
   (`partitions_unread`, which says how).  Where the installed system's
@@ -577,9 +556,9 @@ Review fixes (2026-12-08, after f676ca61's two reviews):
 - A disk with a partition table and none of its partitions is refused
   (`partitions_unread`): nothing on it would be opened or named.  Not one
   that holds something as a whole (FAT, a RAID or pool member), nor one
-  whose table is empty; but a RAID member that can be a half of a RAID1
-  that is partitioned inside is, until its table is read again.  All the
-  disk's paths are named at once.
+  whose table is empty; but one disk of a RAID1 that is partitioned inside
+  is, until its table is read again.  All the disk's paths are named at
+  once.
 - A GPT the kernel doesn't take (`parttable::unshown`) is named by what is
   wrong: its primary copy damaged and the backup good (`partx -u DISK` shows
   the partitions with nothing written), made for another sector size (a dock)
@@ -608,64 +587,20 @@ Review fixes (2026-12-08, after f676ca61's two reviews):
   the tree has as it is, or a share (GlusterFS, Ceph, 9p, ...).
 - `source open` and `close` hold a lock (`source.json.lock`) for their
   whole run; one meeting the other's is `busy`.
-- Names: unless crypttab names every LUKS volume, each otherwise, and the
-  one `/` is on by a tag, the installed system's /boot, /efi and
-  /boot/efi are probed for
-  loader entries, grub.cfg and limine.conf (Limine's lines don't choose
-  the btrfs root).  Under a wrong name another disk's files are backed
-  up as the machine's: a volume gets only a name that is certain, and
-  else stays `luks-<UUID>`.  The volume `/` is on, known by where `/`
-  was found, has fstab's name for `/`, if that is no LV that `/` is on
-  as well (a btrfs on both).  Where fstab has a tag there, it
-  is called as crypttab has it by a tag, then as the configuration has
-  (grub's defaults, /etc/kernel/cmdline, /etc/default/limine), then an
-  entry or Limine's line that boots it, then crypttab by /dev/sda2, and
-  a comment last; crypttab by /dev/sda2 goes before the entries where a
-  line that boots the system has no name for it, or none was read.  Such
-  a line
-  has its UUID, or is `cryptdevice=` or `cryptroot=` with any tag or
-  path of its, as these open no other volume: the kernel numbers
-  /dev/sda2 as it finds the disks, on the stick maybe in another order.
-  One whose `root=` is /dev/mapper/NAME doesn't boot the system where it
-  calls the volume `/` is on otherwise, nor does one with its `root=` on
-  a seed device of the root's btrfs.  /etc/default/limine isn't read
-  at boot and may be left over: it doesn't give a volume here a name that
-  an entry or a comment has for another, or crypttab for a disk that is
-  gone, nor one where the entries that boot the system have another.
-  `rd.luks.uuid=` and `luks.uuid=` open a volume and don't name it: by
-  them it is `luks-<UUID>`, unless crypttab, by /dev/sda2 too, or a line
-  with its UUID has a name for it.  One that crypttab has for another
-  volume here isn't its where only a comment has it; nor is one that
-  fstab mounts as another filesystem than `/`'s, where crypttab or a line
-  that counts has it for another here, or it is the `luks-<UUID>` of one.
-  No other volume gets that name, whatever crypttab or an old entry has.
-  Another is called as crypttab has it, else as the configuration has,
-  but for a line that has that name for one here: it is of other days.
-  An entry may be old, or another system's: its name counts only where
-  neither crypttab nor the configuration has it for another volume, nor
-  an earlier line another for this one; a comment's and Limine's, never.
-  Where the configuration has no command line, a name that every entry
-  booting the system has, and no file for another volume here, counts as
-  the configuration's, also against crypttab's line for a disk that is
-  gone.  Where crypttab has a name for a volume here and the
-  configuration, or an entry that boots the system, has it by UUID for
-  another here that crypttab doesn't name, or where two here have the tag
-  on crypttab's line, one may be an old disk, and the open is refused
-  (`names_differ`).  So it is with a name that fstab uses, where the
-  configuration has it for one and an entry that boots the system for
-  another (one of Limine's where that is /etc/default/limine), or where
-  one of the two is the volume `/` is on and no line with that `root=`
-  names it so.  Where the files call two volumes here alike, or one
-  that fstab mounts otherwise than it is called, some are of other days:
-  another volume than the root's then gets no name of crypttab's or an
-  entry's that may be of those (by /dev/sdb1; one that crypttab or a line
-  that boots the system, or without a configuration any file, has for a
-  volume that isn't here as well), and what fstab needs is refused as
-  missing.
-  One name never goes to two: a system copied to
-  another disk keeps its names, so where `luks-<UUID>` is another
-  volume's, or may be, the one with that UUID is opened as
-  `bko-luks-<UUID>`.
+- Names: a LUKS volume has crypttab's, else that of the first line with
+  its UUID, in grub's defaults, /etc/kernel/cmdline, grub.cfg or a loader
+  entry.  The installed system's /boot, /efi and /boot/efi are probed for
+  the last two only where the root leaves a volume without a name.
+- The volume `/` is on, if it is only one and has no name then, gets the
+  first of these that no other volume here has: its name by UUID in
+  Limine's files (/etc/default/limine, limine.conf); fstab's for `/`, if
+  that is no LV and `/` lies on the volume itself; the name in
+  `cryptdevice=` or `cryptroot=` with any tag or link of its; the same with
+  /dev/sda2, if it is that partition of its disk: the kernel numbers the
+  disks as it finds them, on the stick maybe in another order.  None of
+  these names another volume.  One without a name is `luks-<UUID>`.
+- Two volumes that would have one name are refused (`names_differ`): one
+  may be an old disk's, whose files would be backed up as the machine's.
 - Roots: a btrfs root inside another (nspawn, containers) is content; with
   several ZFS boot environments at `/` and no bootfs, the canmount=on one;
   other boot environments' children are left unmounted and listed.
@@ -963,6 +898,8 @@ it, python) does the layout work.  In the order the restore runs:
 - **PARTIAL and degraded marks.**  The list and the newest backup's line say
   "degraded source: NAME" for a `degraded:NAME` tag and "PARTIAL: N file(s)
   missing" for `partial:N`; the confirm screen and RESULT say it again.
+  `restore-refused` and `restore-asks` are said in the list (stick-backup.md,
+  "What the dump warns of").
 - **D2, a degraded source.**  The opener's document comes from the snapshot
   (/.bko-holt/source-open.json; absent is fine).  `bko-stick-stacks heal`
   writes two layouts.  The healthy one adds a disk for each missing member: a

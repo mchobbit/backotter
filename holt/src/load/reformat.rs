@@ -592,14 +592,57 @@ fn refind_driver(path: &str, ty: &str) -> bool {
         && (stem == ty || stem.split_once('_').is_some_and(|(t, _)| t == ty))
 }
 
+/// What a dump's ESP file lists left out of rEFInd's drivers.
+#[derive(Debug, PartialEq)]
+enum Unlisted {
+    /// These `drivers*` directories (`truncated_drivers`), not listed whole.
+    Dirs(Vec<String>),
+    /// Not known: a list of `ESP_INVENTORY_CAP` files or more from a dump
+    /// older than the `truncated` flag (it walked EFI/ in name order and
+    /// stopped there, so a large theme in EFI/BOOT could hide
+    /// EFI/refind's drivers), or one flagged without the directories.
+    Unknown,
+}
+
+/// Whether the dump's ESP lists (`boot.esps[].contents`, esp_inventory's)
+/// left out any of a `drivers*` directory's files; None when every one is
+/// listed whole, as far as the dump says.
+fn refind_drivers_unlisted(v: &Value) -> Option<Unlisted> {
+    let mut dirs: Vec<String> = Vec::new();
+    let mut unknown = false;
+    for c in arr(v, &["boot", "esps"])
+        .iter()
+        .filter_map(|e| e.get("contents"))
+        .filter(|c| !c.is_null())
+    {
+        match c.get("truncated").and_then(Value::as_bool) {
+            Some(false) => {}
+            Some(true) => match c.get("truncated_drivers").and_then(Value::as_array) {
+                Some(d) => dirs.extend(d.iter().filter_map(Value::as_str).map(str::to_string)),
+                None => unknown = true,
+            },
+            None => unknown |= arr(c, &["files"]).len() >= crate::boot::ESP_INVENTORY_CAP,
+        }
+    }
+    if unknown {
+        Some(Unlisted::Unknown)
+    } else if dirs.is_empty() {
+        None
+    } else {
+        Some(Unlisted::Dirs(dirs))
+    }
+}
+
 /// rEFInd and --reformat of the filesystem on SRC (type FROM) to TO, when
 /// rEFInd reads the kernels from it (/boot on it, or no /boot of its own and
 /// it holds /): it reads them through an EFI driver on the ESP, which the
 /// restore brings back as it was, and it has none for XFS at all (audit
 /// rewrite-3).  Err with the refusal: the ESPs the dump lists have a FROM
-/// driver and no TO one.  Ok with a note: the dump lists no ESP's files, or
-/// no FROM driver either (rEFInd reads it some other way), so whether it
-/// reads TO isn't known.
+/// driver and no TO one, or no TO one listed and a `drivers*` directory not
+/// listed whole (or maybe not, in a dump older than the `truncated` flag),
+/// and no kernels on the ESP either way.  Ok with a note: the dump lists
+/// no ESP's files, or no FROM driver either (rEFInd reads it some other
+/// way), so whether it reads TO isn't known.
 fn refind_reads(
     v: &Value,
     src: &str,
@@ -638,13 +681,27 @@ fn refind_reads(
     }
     // Kernels on the ESP itself (a hook's copies, unified kernel images):
     // rEFInd may boot those, which no driver reads; said, not refused.
-    let esp_kernels = files.iter().any(|p| {
-        let l = p.to_ascii_lowercase();
-        l.rsplit('/').next().is_some_and(|f| f.starts_with("vmlinuz"))
-            || l.starts_with("efi/linux/")
-    });
+    let esp_kernels = files.iter().any(|p| crate::boot::is_esp_kernel(p));
     if has(from) && !esp_kernels {
         return Err(format!("{what}: rEFInd reads the kernels from it with the ESP's {from} driver, and the ESP has no {to} driver{}, so it wouldn't find them", if to == "xfs" { " (rEFInd has none for XFS)" } else { "" }));
+    }
+    // A drivers directory the dump didn't list whole: whether it has a
+    // FROM driver and no TO one isn't known, and that unknown refuses
+    // (audit list A item 13).
+    if !esp_kernels {
+        if let Some(cut) = refind_drivers_unlisted(v) {
+            let (why, way) = match cut {
+                Unlisted::Dirs(d) => (
+                    format!("leaves out files of {}", d.join(", ")),
+                    "restore without this --reformat",
+                ),
+                Unlisted::Unknown => (
+                    format!("stops at {} files, and the bko-holt that made it didn't say what it left out", crate::boot::ESP_INVENTORY_CAP),
+                    "dump the source again with this bko-holt, or restore without this --reformat",
+                ),
+            };
+            return Err(format!("{what}: rEFInd reads the kernels from it through an EFI driver on the ESP, and the dump's list of the ESP's files {why}, so whether the ESP has a driver for {from} and none for {to} isn't known{}; {way}", if to == "xfs" { " (rEFInd has none for XFS)" } else { "" }));
+        }
     }
     if esp_kernels {
         return Ok(Some(format!("{what}: rEFInd may read the kernels from it, and the ESP has no {to} driver (EFI/refind/drivers_*/; rEFInd has none for XFS); the ESP holds kernels of its own, which rEFInd boots without one: if it boots the ones on {} instead, the restored system won't boot", if on("/boot").is_some() { "/boot" } else { "/" })));
@@ -672,16 +729,11 @@ fn layout_refusal(v: &Value) -> Option<Problem> {
             "--reformat is for Linux sources only".into(),
         ));
     }
-    own_tools(v).map(|o| refused("own_tools", None, None, format!("--reformat isn't built for {o}: its fstab and boot configuration come from its own tools, which load's boot stage doesn't rewrite")))
-}
-
-/// The system of layout V, where its own tools write its fstab and boot
-/// configuration: its boot stage isn't the one that runs `bko-holt
-/// rewrite`, and it keeps what names its filesystems elsewhere (ostree's
-/// and `ABRoot`'s own configuration, NixOS's and Guix's in the store).
-pub(crate) fn own_tools(v: &Value) -> Option<String> {
+    // Their boot stages aren't the one that runs `bko-holt rewrite`, and
+    // each keeps what names its filesystems elsewhere: ostree's and ABRoot's
+    // own configuration, NixOS's and Guix's in the store.
     let id = v.at(&["os", "id"]).and_then(Value::as_str);
-    if crate::load::deepin::of(v).is_some() {
+    let other = if crate::load::deepin::of(v).is_some() {
         Some("deepin".to_string())
     } else if crate::load::ostree::of(v).is_some() {
         Some("an ostree system".to_string())
@@ -703,7 +755,8 @@ pub(crate) fn own_tools(v: &Value) -> Option<String> {
         Some("EasyOS".to_string())
     } else {
         crate::store::system(id).map(|st| st.name.to_string())
-    }
+    };
+    other.map(|o| refused("own_tools", None, None, format!("--reformat isn't built for {o}: its fstab and boot configuration come from its own tools, which load's boot stage doesn't rewrite")))
 }
 
 /// Why / can't be made another type on layout V for what boots it (WHAT,
@@ -922,38 +975,14 @@ fn validate_entry<'a>(
             ),
         ));
     }
-    if from == "btrfs" && arr(&fs, &["devices"]).len() > 1 {
+    // (The seeds it is built on with them.)
+    let on = arr(&fs, &["devices"]).len() + arr(&fs, &["seeds"]).len();
+    if from == "btrfs" && on > 1 {
         return Err(refused(
             "multi_device",
             Some(mount),
             Some(to),
-            format!(
-                "{what}: btrfs {uuid} is on {} devices; --reformat takes a btrfs on one",
-                arr(&fs, &["devices"]).len()
-            ),
-        ));
-    }
-    // On or under a seed device (seeds.rs); whether its files fit the one
-    // device it has here, the plan counts (`apply`).
-    if let Some(on_it) = super::seeds::mounted_on(v, mount, &uuid) {
-        return Err(refused(
-            "other",
-            Some(mount),
-            Some(to),
-            format!(
-                "{what}: fstab's line for {mount} names the seed device {}, where the source had btrfs {on_it} mounted, which is built on it; give that line UUID={on_it} on the source, then dump and back up again",
-                find_device(v, &src).map_or_else(|| src.clone(), super::sizes::named)
-            ),
-        ));
-    }
-    if super::seeds::seed_boots(v, &fs).is_some() {
-        return Err(refused(
-            "other",
-            Some(mount),
-            Some(to),
-            format!(
-                "{what}: the boot configuration names the seed device that btrfs {uuid} was built on, which a restore doesn't make"
-            ),
+            format!("{what}: btrfs {uuid} is on {on} devices; --reformat takes a btrfs on one"),
         ));
     }
     Ok(Named {
@@ -1500,20 +1529,23 @@ fn change_notes(v: &Value, c: &Change, notes: &mut Notes) {
     notes.extend(n);
 }
 
-/// What --reformat changes, worked out from the source's layout.
+/// What --reformat changes, worked out from the source's layout, with its
+/// storage.btrfs as load makes it (`layout::btrfs_load_makes`: a raw
+/// snapshot's entry, a thin pool's own devices out), whether V is the dump
+/// as read (load, rewrite) or a `Layout`'s (the --json plan's trials).
 pub fn work_out(v: &Value, reformats: &[(String, String)]) -> Reformat {
     let mut r = Reformat::default();
     if reformats.is_empty() {
         return r;
     }
+    let mut taken = v.clone();
+    super::layout::btrfs_load_makes(&mut taken);
+    let v = &taken;
     r.mount_points = shared::backup_mount_points(v);
     if let Some(p) = layout_refusal(v) {
         r.problems.push(p);
         return r;
     }
-    let mounts: Vec<&str> = reformats.iter().map(|r| r.0.as_str()).collect();
-    let apart = super::seeds::apart(v, &mounts);
-    let v = apart.as_ref().unwrap_or(v);
     let packages = v.at(&["boot", "packages"]);
     let kernel = oldest_kernel(v);
     for (mount, to) in reformats {
@@ -1578,18 +1610,10 @@ fn content(c: &Change) -> Value {
 /// The layout every stage works from: each change's device holds its new
 /// filesystem, its btrfs entry is gone, its fstab entry is rewritten and its
 /// folded mounts are out, `covering` too.  R's problems and notes go in as
-/// `load_reformat.{problems,notes}`, for the plan, and what it is to count
-/// for a btrfs that had more devices (`btrfs_short`, seeds.rs).
+/// `load_reformat.{problems,notes`}, for the plan.  Its storage.btrfs is as
+/// load makes it (`work_out`'s).
 pub fn apply(mut v: Value, r: &Reformat) -> Value {
-    let mounts: Vec<&str> = r.changes.iter().map(|c| c.mount.as_str()).collect();
-    if let Some(a) = super::seeds::apart(&v, &mounts) {
-        v = a;
-    }
-    let short: Vec<Value> = r
-        .changes
-        .iter()
-        .filter_map(|c| super::seeds::reformatted(&v, c))
-        .collect();
+    super::layout::btrfs_load_makes(&mut v);
     for c in &r.changes {
         for_each_device_mut(&mut v, |d| {
             if d.get("name").and_then(Value::as_str) == Some(c.src.as_str()) {
@@ -1634,7 +1658,6 @@ pub fn apply(mut v: Value, r: &Reformat) -> Value {
             .set("problems", problems)
             .set("notes", notes)
             .set("restore_globs", r.restore_globs())
-            .set("btrfs_short", short)
             .build(),
     );
     v

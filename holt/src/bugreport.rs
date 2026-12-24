@@ -49,18 +49,21 @@ an issue at https://github.com/mchobbit/backotter/issues :
     file, the last plan and status documents and its own log
 
 GitHub issues are public, so by default every hostname, machine-id, UUID,
-serial number, label, user name (from /home paths and Ubuntu's USERDATA
-datasets, in the dump, the logs and the error output alike), key-file path,
-MAC address, repository (its server, with the names in its certificate,
-its login name and folder too), password-file and ssh-key path gets a
-pseudonym (host-1, label2, bc000000-...-0003), the same one everywhere in
-the file, so references still resolve.  A repository's name that is one of
-the report's own words too (a login restic, a folder partitions) stays
-where it is that word.  Sizes, offsets, feature flags, types and the
-device topology stay as they are.  It prints what it redacted, what it
-kept, and the file's path.  Read the file before you attach it: it is
-plain text, and a user name that is in no home directory's path (the
-\"by USER\" of restic's lock message) stays as it is.  The value of a
+serial number, label, user name (from /home and /run/media paths and
+Ubuntu's USERDATA datasets, in the dump, the logs and the error output
+alike), key-file path, MAC address, e-mail address, IP address, repository
+(its server, with the names in its certificate, its login name and folder
+too), password-file and ssh-key path gets a pseudonym (host-1, label2,
+bc000000-...-0003), the same one everywhere in the file, so references
+still resolve.  So do the server and the login name in a network mount, a
+URL, USER@HOST:/PATH and restic's and ssh's messages.  A repository's name
+that is one of the report's own words too (a login restic, a folder
+partitions) stays where it is that word.  Sizes, offsets, feature flags,
+types and the device topology stay as they are.  It prints what it
+redacted, what it kept, what still looks like an e-mail or IP address, and
+the file's path.  Read the file before you attach it: it is plain text, and
+a name with nothing around it to say what it is (a person's in a comment)
+stays as it is (--strip-file replaces it).  The value of a
 password=, password2=, pass=, pass2=, passwd=, passphrase= or secret=
 item (LILO's lilo.conf, a mount's options; also as --KEY VALUE and
 \"KEY\": \"VALUE\") and a URL's password are <password> or REDACTED
@@ -1391,14 +1394,27 @@ fn learn_text_flags(c: &mut Collector, text: &str) {
 
 /// What report-bug learns from an attached file's TEXT (`--attach`): the
 /// text, the flags' values in it, and each bko-holt document or event in
-/// it, its argument lists' too.
-pub fn learn_attachment(c: &mut Collector, text: &str) {
-    learn_text_flags(c, text);
-    c.learn_text(text);
+/// it, its argument lists' too.  The end of it that the report keeps.
+pub fn learn_attachment(c: &mut Collector, text: &str) -> String {
+    let kept = learn_kept(c, text);
     for v in attached_values(text) {
         learn_argv_values(c, &v);
         c.learn(&v);
     }
+    kept
+}
+
+/// Learns the names in TEXT, a file's, and gives the end of it that the
+/// report keeps (`LOG_LINES`).
+fn learn_kept(c: &mut Collector, text: &str) -> String {
+    learn_text_flags(c, text);
+    let kept = tail(text, LOG_LINES);
+    if kept != text {
+        c.learn_cut(text);
+    }
+    c.learn_text(&kept);
+    learn_certificates(c, text);
+    kept
 }
 
 /// The `--no-redact` report's first line: every Kind the redaction would
@@ -1412,6 +1428,20 @@ fn not_redacted_line() -> String {
     format!(
         "NOT redacted: it holds this machine's {}, as they are.\n",
         kinds.join(", ")
+    )
+}
+
+/// The line for the terminal, never the file, that names the addresses still
+/// in the report's TEXT (`redact::leftovers`): none when there are none.
+fn left_line(text: &str) -> String {
+    let left = crate::redact::leftovers(text);
+    if left.is_empty() {
+        return String::new();
+    }
+    format!(
+        "Still in the file: {}{}\n  These look like e-mail or IP addresses: look at them before you post it.\n",
+        left.iter().take(8).cloned().collect::<Vec<_>>().join(", "),
+        if left.len() > 8 { ", ..." } else { "" }
     )
 }
 
@@ -1511,7 +1541,10 @@ pub fn build(sys: &Sys, a: &Args, now: &str) -> Bundle {
     let own = crate::dump(sys);
     match &own {
         Ok(v) => c.learn(v),
-        Err(e) => notes.push(format!("bko-holt dump of this system failed: {e}")),
+        Err(e) => {
+            crate::sys::end_if_stopped(&format!("bko-holt report-bug: {e}"));
+            notes.push(format!("bko-holt dump of this system failed: {e}"));
+        }
     }
     if let Some((_, v, _)) = &layout {
         c.learn(v);
@@ -1541,10 +1574,8 @@ pub fn build(sys: &Sys, a: &Args, now: &str) -> Bundle {
     for p in log_paths {
         if let Some(t) = sys.read(&p) {
             let t = c.passwords().hide_all(&t);
-            learn_text_flags(&mut c, &t);
-            c.learn_text(&t);
-            learn_certificates(&mut c, &t);
-            logs.push((p, hide_refused(&tail(&t, LOG_LINES))));
+            let kept = learn_kept(&mut c, &t);
+            logs.push((p, hide_refused(&kept)));
         }
     }
     let mut saved: Vec<(String, String)> = Vec::new();
@@ -1553,10 +1584,8 @@ pub fn build(sys: &Sys, a: &Args, now: &str) -> Bundle {
             Ok(b) => {
                 let t = c.passwords().hide_all(&String::from_utf8_lossy(&b));
                 c.learn_text(p);
-                learn_text_flags(&mut c, &t);
-                c.learn_text(&t);
-                learn_certificates(&mut c, &t);
-                saved.push((p.clone(), hide_refused(&tail(&t, LOG_LINES))));
+                let kept = learn_kept(&mut c, &t);
+                saved.push((p.clone(), hide_refused(&kept)));
             }
             Err(e) => notes.push(format!("--stderr {p}: {e}")),
         }
@@ -1567,9 +1596,8 @@ pub fn build(sys: &Sys, a: &Args, now: &str) -> Bundle {
             Ok(b) => {
                 let t = c.passwords().hide_all(&String::from_utf8_lossy(&b));
                 c.learn_text(p);
-                learn_attachment(&mut c, &t);
-                learn_certificates(&mut c, &t);
-                attached.push((p.clone(), hide_refused(&tail(&t, LOG_LINES))));
+                let kept = learn_attachment(&mut c, &t);
+                attached.push((p.clone(), hide_refused(&kept)));
             }
             Err(e) => notes.push(format!("--attach {p}: {e}")),
         }
@@ -1609,7 +1637,7 @@ pub fn build(sys: &Sys, a: &Args, now: &str) -> Bundle {
         let red = r.value(v);
         let red_text = red.pretty();
         let ro = redacted_opts(o, &r);
-        let (code, out, err) = load::run(&ro, &red_text, sys);
+        let (code, out, err) = load::run_or_panicked(&ro, &red_text, sys);
         let mut body = format!(
             "bko-holt load {} -- exit {code}\n",
             plan_args(&args_hidden(&shown))
@@ -1621,7 +1649,7 @@ pub fn build(sys: &Sys, a: &Args, now: &str) -> Bundle {
         let (code0, out0, err0) = if a.no_redact {
             (code, out.clone(), err.clone())
         } else {
-            load::run(o, text, sys)
+            load::run_or_panicked(o, text, sys)
         };
         if a.no_redact {
             body += &(out + &err);
@@ -1656,7 +1684,9 @@ pub fn build(sys: &Sys, a: &Args, now: &str) -> Bundle {
         // as --map instead.
         let mut how = String::new();
         if so.maps.is_empty() && !a.no_redact {
-            so.maps = load::disk_pairs(o, text, sys)
+            // (Where this panics, the plan above has, and says why.)
+            so.maps = load::caught(|| load::disk_pairs(o, text, sys))
+                .unwrap_or_default()
                 .into_iter()
                 .map(|(src, t)| (r.text(&src), t))
                 .collect();
@@ -1671,7 +1701,7 @@ pub fn build(sys: &Sys, a: &Args, now: &str) -> Bundle {
                 );
             }
         }
-        let (code, out, err) = load::run(&so, &red_text, sys);
+        let (code, out, err) = load::run_or_panicked(&so, &red_text, sys);
         parts.push(Part {
             title: "status of the target disks (--only status)".into(),
             body: Body::Text(format!("exit {code}\n{how}{out}{err}")),
@@ -1751,7 +1781,7 @@ pub fn build(sys: &Sys, a: &Args, now: &str) -> Bundle {
     } else {
         // The originals, for the terminal only: still never a repository
         // URL's password (ext-audit 006).
-        r.without_passwords(&r.summary(true))
+        r.without_passwords(&(r.summary(true) + &left_line(&text)))
     };
     let notes = notes.iter().map(|n| r.without_passwords(n)).collect();
     Bundle {
@@ -1834,7 +1864,8 @@ impl std::error::Error for CheckPlanError {}
 /// of the redacted dump, with the pseudonyms mapped back, is the plan of the
 /// original, byte for byte, Problems and exit status too; the redacted dump
 /// maps back to the original; and no identifier is left in the redacted
-/// dump or its plan.  Returns the number of identifiers and plan lines.
+/// dump or its plan, nor anything shaped like an e-mail or IP address,
+/// learned or not.  Returns the number of identifiers and plan lines.
 ///
 /// # Errors
 ///
@@ -1863,7 +1894,8 @@ pub fn check_plan(layout_text: &str) -> Result<(usize, usize), CheckPlanError> {
         );
     }
     let rtext = rv.pretty();
-    let leaks = r.leaks(&rtext);
+    let mut leaks = r.leaks(&rtext);
+    leaks.extend(crate::redact::leftovers(&rtext));
     if !leaks.is_empty() {
         return fail(
             F::LeftInDump,
@@ -2010,7 +2042,14 @@ pub fn check_plan(layout_text: &str) -> Result<(usize, usize), CheckPlanError> {
             format!("the plan of the redacted dump differs: {what}"),
         );
     }
-    let leaks = r.leaks(&(red.1.clone() + &red.2));
+    let mut rplan = red.1.clone() + &red.2;
+    // The steps that run bko-holt itself name it by its path: a developer's
+    // is in their home directory, and their login name may be the dump's.
+    if let Ok(exe) = std::env::current_exe() {
+        rplan = rplan.replace(&*exe.to_string_lossy(), "bko-holt");
+    }
+    let mut leaks = r.leaks(&rplan);
+    leaks.extend(crate::redact::leftovers(&rplan));
     if !leaks.is_empty() {
         return fail(
             F::LeftInPlan,
@@ -2470,6 +2509,49 @@ mod tests {
         assert!(!b.text.contains("==== redaction"));
     }
 
+    /// A run whose plan panics, and panics again here: the report is made
+    /// all the same, with the panic's words where the plan would be.
+    #[test]
+    fn a_plan_that_panics_is_in_the_report() {
+        /// Panics at what only a load run asks.
+        struct Panics;
+        impl crate::sys::Runner for Panics {
+            fn run(&self, prog: &str, args: &[&str]) -> Option<String> {
+                assert!(
+                    prog != "zpool" || args != ["list", "-H", "-o", "name,altroot"],
+                    "no slot 7 on alice-pc"
+                );
+                None
+            }
+        }
+        let t = Tree::new("report-bug-panic");
+        t.debian13();
+        let layout = load::layout::sample::bios_mbr().replace("\"deb13\"", "\"alice-pc\"");
+        t.file("/srv/l/layout.json", &layout);
+        let v = load_run_record(
+            &s(&["layout.json"]),
+            load::EXIT_PANIC,
+            "bko-holt load: internal error, the run ended here: no slot 7 on alice-pc\n",
+            "/srv/l",
+            None,
+        );
+        t.file(&format!("{RUN_DIR}/{LAST_RUN}"), v.pretty());
+        let sys = Sys::new(t.root(), Box::new(Panics), true);
+        let b = build(&sys, &Args::default(), "2026-11-07T03:42:00Z");
+        let part = |title: &str| {
+            let at = b.text.find(title).unwrap_or_else(|| panic!("no {title:?} in:\n{}", b.text));
+            b.text[at..].split("\n==== ").next().unwrap().to_string()
+        };
+        let why = "bko-holt load: internal error, the run ended here: no slot 7 on host-1\n";
+        assert!(part("==== last bko-holt load run").contains(why), "{}", b.text);
+        let plan = part("==== plan for that run");
+        assert!(plan.contains("-- exit 101\n") && plan.contains(why), "{plan}");
+        let status = part("==== status of the target disks");
+        assert!(status.contains("exit 101\n") && status.contains(why), "{status}");
+        assert!(b.text.contains("==== layout: ") && b.text.ends_with("==== end\n"));
+        assert!(!b.text.contains("alice-pc"), "{}", b.text);
+    }
+
     /// The archiver thread cap the last run took from its own environment
     /// (last-load.json's `archiver_threads_env`) is in the report's plan
     /// of it, report-bug's own environment aside; an `--archiver-threads`
@@ -2879,7 +2961,7 @@ mod tests {
             "help's placeholder is kept: {txt}"
         );
         assert!(
-            txt.contains("REDACTED1") && txt.contains("REDACTED5"),
+            txt.contains("REDACTED1") && txt.contains("REDACTED4") && txt.contains("REDACTED6"),
             "{txt}"
         );
     }
@@ -4468,6 +4550,13 @@ mod tests {
             assert!(!b.terminal.contains("s3cret"), "{}", b.terminal);
             if no_redact {
                 assert!(b.text.contains("https://zelda:REDACTED@nas.example.org:8000/zelda/config"), "{}", b.text);
+            } else {
+                // The login name and the server, which only this text names.
+                assert!(
+                    !b.text.contains("zelda") && !b.text.contains("nas.example.org"),
+                    "{}",
+                    b.text
+                );
             }
         }
     }
@@ -4520,11 +4609,23 @@ mod tests {
             };
             let b = build(&sys, &a, "2026-12-14T12:00:00Z");
             // The control: fstab's lines are in the report, a network mount's
-            // type, source and mount point kept, its options left out.
+            // type, source and mount point kept, its options left out.  The
+            // source's server is a pseudonym in a redacted one.
+            assert_eq!(b.text.contains("//nas/"), no_redact, "{}", b.text);
+            assert_eq!(b.text.contains("10.0.0.5"), no_redact, "{}", b.text);
+            let server = |s: &str| {
+                if no_redact {
+                    s.to_string()
+                } else {
+                    s.replace("//nas/", "//host1/")
+                        .replace("10.0.0.5", "address1")
+                }
+            };
             for (spec, file, ty) in [
                 ("//nas/s0", "/mnt/a", "cifs"),
                 ("10.0.0.5:6789:/", "/mnt/d", "ceph"),
             ] {
+                let spec = server(spec);
                 let entry = format!(
                     "\"spec\": \"{spec}\",\n        \"file\": \"{file}\",\n        \"type\": \"{ty}\",\n        \"options\": \"<mount-options>\""
                 );
@@ -4566,8 +4667,9 @@ mod tests {
                 "41 1 0:51 / /mnt/d <mount-options> shared:9 - ceph 10.0.0.5:6789:/ <mount-options>\n",
                 "/srv/enc /mnt/g fuse.gocryptfs pass=<password>,secret=<password>,allow_other 0 0\n",
             ] {
+                let line = server(line);
                 assert!(
-                    b.text.contains(line),
+                    b.text.contains(&line),
                     "--no-redact {no_redact}: {line}\n{}",
                     b.text
                 );
@@ -4587,6 +4689,212 @@ mod tests {
                 lines.join("\n")
             );
         }
+    }
+
+    /// An e-mail address, an IP address and a server that no field of the
+    /// dump names go from every part of the report: mdadm.conf's MAILADDR,
+    /// load's log, --stderr's text (restic's lock message) and --attach's.
+    /// The repository's server goes without its `rest:` too, as restic's
+    /// errors name it.  Nothing is said to be left; --no-redact says
+    /// nothing of it either.
+    #[test]
+    fn addresses_and_servers_reach_no_report() {
+        let t = Tree::new("report-bug-addresses");
+        t.debian13();
+        let said = "Fatal: Head \"http://tower:8000/config\": dial tcp 203.0.113.9:8000: refused\n\
+                    dial tcp: lookup tower on 198.51.100.7:53: no such host\n\
+                    repository is already locked by PID 4711 on oldbox by ganon (UID 1000, GID 1000)\n";
+        t.file("/proc/self/mountinfo", "")
+            .file("/proc/swaps", "Filename\tType\tSize\tUsed\tPriority\n")
+            .file("/etc/mdadm/mdadm.conf", "MAILADDR zelda@example.org\n")
+            .file("/root/err.txt", said)
+            .file(
+                "/root/notes.txt",
+                "To: link@example.net\nssh ganon@198.51.100.7\n",
+            );
+        let last = Obj::new()
+            .set(
+                "args",
+                Value::Arr(
+                    s(&["l.json", "--repo", "rest:http://tower:8000/"])
+                        .into_iter()
+                        .map(Value::Str)
+                        .collect(),
+                ),
+            )
+            .set("exit", 1u64)
+            .set(
+                "stderr",
+                "rustic: http://tower:8000/keys: 401, ask zelda@example.org\n",
+            )
+            .build();
+        t.file(&format!("{RUN_DIR}/{LAST_RUN}"), last.pretty());
+        let sys = Sys::new(t.root(), Box::new(FakeRunner::default()), true);
+        let names = [
+            "zelda",
+            "example.org",
+            "example.net",
+            "link@",
+            "tower",
+            "oldbox",
+            "ganon",
+            "203.0.113.9",
+            "198.51.100.7",
+        ];
+        for no_redact in [false, true] {
+            let path = |f: &str| vec![t.root().join(f).display().to_string()];
+            let b = build(
+                &sys,
+                &Args {
+                    no_redact,
+                    stderr: path("root/err.txt"),
+                    attach: path("root/notes.txt"),
+                    ..Args::default()
+                },
+                "2026-12-22T12:00:00Z",
+            );
+            let left: Vec<_> = names.iter().filter(|n| b.text.contains(**n)).collect();
+            assert_eq!(
+                left.len(),
+                if no_redact { names.len() } else { 0 },
+                "{left:?} in:\n{}",
+                b.text
+            );
+            assert!(!b.terminal.contains("Still in the file"), "{}", b.terminal);
+            assert_eq!(
+                b.terminal.contains("zelda@example.org -> address"),
+                !no_redact,
+                "{}",
+                b.terminal
+            );
+        }
+    }
+
+    /// A password with an '@' in it (a URL's, a mount option's, LILO's) is
+    /// no address or login name to name on the terminal; nor is what
+    /// stands in its place.
+    #[test]
+    fn passwords_are_no_names() {
+        let d = crate::json::parse(
+            r#"{"os": {"id": "debian"}, "boot": {"lilo": {"options": ["password=my ab@cd.example"]}},
+                "storage": {"fstab": [{"spec": "//nas/a", "file": "/mnt/a", "type": "cifs", "options": "username=u,password=ef@gh.example"}]}}"#,
+        )
+        .unwrap();
+        let mut c = Collector::new();
+        c.learn(&d);
+        for repo in [
+            "rest:https://zelda:s3cret@nas.example.org/x",
+            "sftp://ganon:pwpw@tower:/r",
+            "rest:https://zelda:pa ss@nas.example.org/r",
+        ] {
+            learn_flag(&mut c, "--repo", repo);
+        }
+        c.learn_text(
+            "get https://zelda:t0ken@github.com/x\n{\"password\": \"ij\\\"kl@mn.example\"}\n",
+        );
+        let r = c.seal();
+        let shown: Vec<&str> = r
+            .entries
+            .iter()
+            .filter(|e| !matches!(e.kind, crate::redact::Kind::Secret))
+            .map(|e| e.original.as_str())
+            .collect();
+        for name in ["zelda", "ganon", "tower", "nas.example.org"] {
+            assert!(shown.contains(&name), "{name}: {shown:?}");
+        }
+        for part in [
+            "ab@", "cd.ex", "ef@", "gh.ex", "s3cret", "pwpw", "ss@", "t0ken", "kl@", "mn.ex",
+            "REDACTED",
+        ] {
+            assert!(!shown.iter().any(|x| x.contains(part)), "{part}: {shown:?}");
+        }
+        // The terminal's list (`build`) has the repositories, no password.
+        let shown = load::plan::text_repo_redacted(&r.summary(true)).into_owned();
+        for part in ["s3cret", "pwpw", "pa ss"] {
+            assert!(!shown.contains(part), "{part} in:\n{shown}");
+        }
+        assert!(
+            shown.contains("rest:https://zelda:REDACTED@nas.example.org/r -> "),
+            "{shown}"
+        );
+        assert_eq!(
+            r.text("sftp://ganon:pwpw@tower:/r https://zelda:x@github.com/y")
+                .matches("REDACTED")
+                .count(),
+            2
+        );
+    }
+
+    /// Of a long log only what the report keeps is searched for addresses;
+    /// a name its start alone says to be one is still replaced in the rest,
+    /// as is the server of a --repo there.
+    #[test]
+    fn a_long_logs_start_still_says_names() {
+        let t = Tree::new("report-bug-long-log");
+        t.debian13();
+        let start = "lstat /home/zelda/x: denied, client 203.0.113.9\nrustic-bko --repo rest:http://tower:8000/ check\n";
+        let end = "user zelda is unknown to http://tower:8000/keys, client 198.51.100.7\n";
+        t.file("/proc/self/mountinfo", "")
+            .file("/proc/swaps", "Filename\tType\tSize\tUsed\tPriority\n")
+            .file(
+                "/root/long.txt",
+                [start, &"line\n".repeat(LOG_LINES), end].concat(),
+            );
+        let sys = Sys::new(t.root(), Box::new(FakeRunner::default()), true);
+        let a = Args {
+            stderr: vec![t.root().join("root/long.txt").display().to_string()],
+            ..Args::default()
+        };
+        let b = build(&sys, &a, "2026-12-22T12:00:00Z");
+        assert!(b.text.contains("earlier lines left out") && b.text.contains("is unknown to"));
+        for gone in ["zelda", "tower", "198.51.100.7"] {
+            assert!(!b.text.contains(gone), "{gone} in:\n{}", b.text);
+        }
+        assert!(
+            b.terminal.contains("198.51.100.7 -> ") && !b.terminal.contains("203.0.113.9"),
+            "{}",
+            b.terminal
+        );
+    }
+
+    /// An address still in the finished text is named on the terminal, each
+    /// once and no more than eight.
+    #[test]
+    fn what_is_left_is_named_on_the_terminal() {
+        assert_eq!(
+            left_line("host-1 address1 getty@tty1.service 2.8.6.2\n"),
+            ""
+        );
+        let l = left_line("a zelda@example.org b\nzelda@example.org 203.0.113.9:22\n");
+        assert!(
+            l.starts_with("Still in the file: zelda@example.org, 203.0.113.9\n"),
+            "{l}"
+        );
+        let many: String = (0..9).map(|i| format!("u{i}@example.org\n")).collect();
+        let l = left_line(&many);
+        assert!(
+            l.contains("u7@example.org, ...\n") && !l.contains("u8@"),
+            "{l}"
+        );
+    }
+
+    /// `check_plan` refuses a dump whose redaction leaves an address: here
+    /// in a field of os-release, which are kept as they are.
+    #[test]
+    fn an_address_left_in_a_dump_is_a_failure() {
+        let mut d = crate::json::parse(&load::layout::sample::bios_mbr()).unwrap();
+        let Value::Obj(kv) = &mut d else { panic!() };
+        for (k, v) in kv.iter_mut() {
+            if let (true, Value::Obj(os)) = (k == "os", v) {
+                os.push((
+                    "support".to_string(),
+                    Value::Str("zelda@example.org".to_string()),
+                ));
+            }
+        }
+        let e = check_plan(&d.pretty()).unwrap_err();
+        assert!(matches!(e.kind, CheckPlanFailure::LeftInDump), "{e}");
+        assert!(e.to_string().contains("zelda@example.org"), "{e}");
     }
 
     /// A --stderr or --attach file over `STDERR_TAIL_MAX`: the line its cut

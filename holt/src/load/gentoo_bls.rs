@@ -92,7 +92,7 @@ impl Builder<'_> {
             return None;
         }
         Some(
-            Cmd::new(&["sh", "-c", BOOTCTL_KEEP_ETC, "sh", t])
+            Cmd::script(BOOTCTL_KEEP_ETC, &[t])
                 .why("bootctl install, with /etc/kernel/entry-token as the source had it (bootctl writes the entry token there)"),
         )
     }

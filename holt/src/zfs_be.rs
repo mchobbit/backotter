@@ -385,11 +385,74 @@ fn zfs_mounts(storage: &Value) -> Vec<(String, String)> {
 
 /// The dataset an illumos `storage`'s system is booted from: mnttab's `/`.
 pub(crate) fn illumos_root(storage: &Value) -> Option<String> {
+    mounted_root(storage)
+}
+
+/// The ZFS dataset `storage`'s mount table has at `/` (the booted root),
+/// whatever the `mounted` column says of the others: a BE mounted
+/// elsewhere (`bectl mount`, `mount -t zfs -o zfsutil`) says yes too.
+pub(crate) fn mounted_root(storage: &Value) -> Option<String> {
     zfs_mounts(storage)
         .into_iter()
         .rev()
         .find(|(_, at)| at == "/")
         .map(|(ds, _)| ds)
+}
+
+/// ROOT's pool (ROOT the dataset mounted at `/`, with mountpoint `/`), if
+/// its bootfs is another dataset, not ROOT's ancestor, that RESTORED says
+/// has no files of its own in the backup (no backup source): it would come
+/// back empty, so load makes ROOT the bootfs (audit zfs-1).  Not
+/// `TrueNAS`'s pool, which has its own warning and refusal
+/// (`bootfs_not_booted`).  (pool, bootfs)
+pub(crate) fn bootfs_unbacked(
+    tools: &Value,
+    root: &str,
+    restored: &dyn Fn(&str) -> bool,
+) -> Option<(String, String)> {
+    let pool = root.split('/').next().unwrap_or(root);
+    if pool == TRUENAS_POOL {
+        return None;
+    }
+    let root_mp = tools
+        .get("datasets")
+        .and_then(Value::as_array)
+        .into_iter()
+        .flatten()
+        .find(|d| s(d, "name").as_deref() == Some(root))
+        .and_then(|d| s(d, "mountpoint"));
+    if root_mp.as_deref() != Some("/") {
+        return None;
+    }
+    let bootfs = tools
+        .get("imported_pools")
+        .and_then(Value::as_array)
+        .into_iter()
+        .flatten()
+        .find(|p| s(p, "name").as_deref() == Some(pool))?
+        .at(&["properties", "bootfs"])
+        .and_then(Value::as_str)
+        .filter(|b| !matches!(*b, "-" | ""))?
+        .to_string();
+    if bootfs == root || root.starts_with(&format!("{bootfs}/")) || restored(&bootfs) {
+        return None;
+    }
+    Some((pool.to_string(), bootfs))
+}
+
+/// The dump's warning for `bootfs_unbacked`, SRC the backup sources
+/// (Linux): load restores a BE through its own only, one a backup mounts
+/// under `BE_DIR` (no `from`: `load::zfs_be`'s `find_be_mounts`), not
+/// through a mount the running system has.
+pub(crate) fn bootfs_warning(tools: &Value, root: &str, src: &[BackupSource]) -> Option<String> {
+    let restored = |b: &str| {
+        src.iter()
+            .any(|x| x.source == b && x.from.is_none() && x.path.starts_with(&format!("{BE_DIR}/")))
+    };
+    let (pool, bootfs) = bootfs_unbacked(tools, root, &restored)?;
+    Some(format!(
+        "ZFS pool {pool}: its bootfs is {bootfs}, but the booted root is {root}, and a backup has no source for {bootfs}: bko-holt load makes {root} the bootfs and {bootfs} comes back empty; boot {bootfs} (or load its key) and dump again to keep it the bootfs"
+    ))
 }
 
 /// Whether PATH is illumos' BE directory or under it.
@@ -505,6 +568,20 @@ pub(crate) fn bootfs_not_booted(bes: &[BootEnv]) -> Vec<(String, String)> {
         }
     }
     out
+}
+
+/// `backup_sources`' warnings that say load refuses the dump: one for each
+/// of `bootfs_not_booted`.
+pub(crate) fn bootfs_refusals(bes: &[BootEnv]) -> Vec<String> {
+    bootfs_not_booted(bes)
+        .into_iter()
+        .map(|(bootfs, booted)| {
+            let pool = bootfs.split('/').next().unwrap_or("");
+            format!(
+                "ZFS pool {pool}: its bootfs is {bootfs}, but the booted boot environment is {booted}: a backup has no source for {bootfs}, and bko-holt load refuses this dump; boot {bootfs} (or `zpool set bootfs={booted} {pool}`) and dump again"
+            )
+        })
+        .collect()
 }
 
 /// The dump's side, on the system FAM (None: Linux): every BE, the backup
@@ -640,13 +717,7 @@ pub(crate) fn shadowed(be: &BootEnv) -> Vec<(String, String)> {
 /// bootfs that isn't the booted BE.  No two places nest (`build`).
 pub(crate) fn backup_sources(bes: &[BootEnv]) -> (Vec<BackupSource>, Vec<String>) {
     let mut out = Vec::new();
-    let mut warnings = Vec::new();
-    for (bootfs, booted) in bootfs_not_booted(bes) {
-        let pool = bootfs.split('/').next().unwrap_or("");
-        warnings.push(format!(
-            "ZFS pool {pool}: its bootfs is {bootfs}, but the booted boot environment is {booted}: a backup has no source for {bootfs}, and bko-holt load refuses this dump; boot {bootfs} (or `zpool set bootfs={booted} {pool}`) and dump again"
-        ));
-    }
+    let mut warnings = bootfs_refusals(bes);
     for be in bes.iter().filter(|b| b.inactive()) {
         if be.locked {
             warnings.push(format!(
@@ -720,6 +791,88 @@ mod tests {
             .set("imported_pools", pools)
             .set("datasets", datasets)
             .build()
+    }
+
+    /// The dump's warning where the bootfs isn't the booted root and has no
+    /// source of its own under /run/bko-be (audit zfs-1); none where it has
+    /// one, where it is the root or the root's ancestor, where the root's
+    /// mountpoint isn't `/`, and on `TrueNAS`'s pool (warned of already).
+    #[test]
+    fn a_bootfs_without_a_source_is_warned_of() {
+        let t = |bootfs: &str, root_mp: &str| {
+            tools(
+                &[("zroot", bootfs)],
+                vec![
+                    ds("zroot", "none", "off", "no", &[]),
+                    ds("zroot/ROOT", "none", "off", "no", &[]),
+                    ds("zroot/ROOT/void", root_mp, "noauto", "yes", &[]),
+                    ds("zroot/ROOT/void-old", "/", "noauto", "no", &[]),
+                ],
+            )
+        };
+        let src = |path: &str| BackupSource {
+            path: path.into(),
+            from: None,
+            device: None,
+            fstype: "zfs".into(),
+            source: "zroot/ROOT/void-old".into(),
+            subvol: None,
+            mount: None,
+            note: None,
+        };
+        let w = bootfs_warning(&t("zroot/ROOT/void-old", "/"), "zroot/ROOT/void", &[]).unwrap();
+        assert!(
+            w.starts_with("ZFS pool zroot: its bootfs is zroot/ROOT/void-old, but the booted root is zroot/ROOT/void, and a backup has no source for zroot/ROOT/void-old: bko-holt load makes zroot/ROOT/void the bootfs"),
+            "{w}"
+        );
+        // A source elsewhere than /run/bko-be, or one of a mount the
+        // running system has (a `from`), isn't one load restores it by.
+        let mut mounted = src("/run/bko-be/void-old");
+        mounted.from = Some("/run/bko-be/void-old".into());
+        assert!(
+            bootfs_warning(
+                &t("zroot/ROOT/void-old", "/"),
+                "zroot/ROOT/void",
+                &[mounted]
+            )
+            .is_some()
+        );
+        assert!(
+            bootfs_warning(
+                &t("zroot/ROOT/void-old", "/"),
+                "zroot/ROOT/void",
+                &[src("/mnt/old")]
+            )
+            .is_some()
+        );
+        for (tl, root, s) in [
+            (
+                t("zroot/ROOT/void-old", "/"),
+                "zroot/ROOT/void",
+                vec![src("/run/bko-be/void-old")],
+            ),
+            (t("zroot/ROOT/void", "/"), "zroot/ROOT/void", vec![]),
+            (t("zroot/ROOT", "/"), "zroot/ROOT/void", vec![]),
+            (
+                t("zroot/ROOT/void-old", "legacy"),
+                "zroot/ROOT/void",
+                vec![],
+            ),
+            (t("-", "/"), "zroot/ROOT/void", vec![]),
+        ] {
+            assert_eq!(bootfs_warning(&tl, root, &s), None, "{tl:?}");
+        }
+        let truenas = tools(
+            &[(TRUENAS_POOL, "boot-pool/ROOT/25.10.0")],
+            vec![
+                ds("boot-pool/ROOT/25.10.0", "/", "noauto", "no", &[]),
+                ds("boot-pool/ROOT/25.10.1", "/", "noauto", "yes", &[]),
+            ],
+        );
+        assert_eq!(
+            bootfs_warning(&truenas, "boot-pool/ROOT/25.10.1", &[]),
+            None
+        );
     }
 
     /// `ZFSBootMenu`'s rule: mountpoint=/ and not mounted, wherever it is;

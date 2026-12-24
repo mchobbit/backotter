@@ -380,6 +380,22 @@ class Plans(unittest.TestCase):
         self.assertEqual(self.shape("md11s", ("vdc", "vdd"), rc=0)[-1], "RESULT: PASS")
         self.assertEqual(self.shape("md11s", ("vdc", "vdd"))[-1], "RESULT: FAIL (1 FAIL)")
 
+    def test_what_is_on_the_disk_itself(self):
+        c = {"type": "xfs", "uuid": "7d15-1", "label": "wd-xfs"}
+        itself = {"partition_table": None, "content": c, "partitions": []}
+        mk = ["mkfs.xfs", "-f", "-m", "crc=1,uuid=7d15-1", "-L", "wd-xfs", "/dev/vdc"]
+        def judged(argv, **kw):
+            self.shape("xfs", rc=0, **kw)
+            w(f"{self.d}/fix/xfs-plan.json", {"problems": [], "stages": [{"name": "format", "commands": [{"argv": x} for x in argv]}]})
+            return wd.judge(self.d)[0][-1]
+        self.assertEqual(judged([mk], fix=itself), "RESULT: PASS")
+        self.assertEqual(judged([], fix=itself), "RESULT: FAIL (1 FAIL)")
+        self.assertEqual(judged([mk[:4] + mk[6:]], fix=itself), "RESULT: FAIL (1 FAIL)")
+        self.assertEqual(judged([["sfdisk", "/dev/vdc"], mk], fix=itself), "RESULT: FAIL (1 FAIL)")
+        self.assertEqual(judged([mk], fix=itself, warnings=["vdc: xfs is on it"]), "RESULT: FAIL (1 FAIL)")
+        # As BASE has it: refused, with the old table.
+        self.assertNotEqual(self.shape("xfs")[-1], "RESULT: PASS")
+
     def test_the_halves_of_an_array_that_does_not_run(self):
         says = ["vdc: linux_raid_member is on it: this dump has linux_raid_member and not the table, nor the array, which isn't running"]
         half = {"partition_table": None, "content": {"type": "linux_raid_member"}}

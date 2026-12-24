@@ -766,7 +766,7 @@ pub(crate) mod tests {
     #[test]
     fn a_physical_volume_no_lv_is_on() {
         const VGS: &[&str] = &["storage", "lvm", "volume_groups"];
-        let pv = r#"[{"name": "pv1", "id": "pv-1", "device_hint": "/dev/vdb", "dev_size_bytes": 8589934592,
+        let pv = r#"[{"name": "pv1", "id": "aaaaaa-0000-0000-0000-0000-0000-000001", "device_hint": "/dev/vdb", "dev_size_bytes": 8589934592,
                       "pe_start_bytes": 1048576, "pe_count": 2047, "status": ["ALLOCATABLE"], "device": "vdb"}]"#;
         // Nothing is open on it (sysfs, checked with LVM 2.03.31).
         let with_vdb = || {
@@ -777,7 +777,7 @@ pub(crate) mod tests {
                 r#"[{"name": "vdb", "path": "/dev/vdb", "kind": "disk", "size_bytes": 8589934592,
                      "logical_sector_size": 512, "links": [], "holders": [], "slaves": [], "mounted_at": [],
                      "partition_table": null, "partitions": [],
-                     "content": {"type": "LVM2_member", "usage": "raid", "uuid": "pv-1"}}]"#,
+                     "content": {"type": "LVM2_member", "usage": "raid", "uuid": "aaaaaa-0000-0000-0000-0000-0000-000001"}}]"#,
             );
             l
         };
@@ -790,7 +790,7 @@ pub(crate) mod tests {
         // An LV that isn't active.
         let lv = |name: &str, areas: &str| {
             format!(
-                r#"[{{"name": "{name}", "id": "lv-9", "status": ["READ", "WRITE"], "flags": [], "size_bytes": 4194304,
+                r#"[{{"name": "{name}", "id": "aaaaaa-0000-0000-0000-0000-0000-000009", "status": ["READ", "WRITE"], "flags": [], "size_bytes": 4194304,
                      "segments": [{{"start_extent": 0, "extent_count": 1, {areas}}}], "active_device": null}}]"#
             )
         };
@@ -803,7 +803,7 @@ pub(crate) mod tests {
         }
         let mut closed = with_vdb();
         let vg = format!(
-            r#"[{{"name": "vg1", "id": "vg-1", "physical_volumes": {pv}, "logical_volumes": []}}]"#
+            r#"[{{"name": "vg1", "id": "aaaaaa-0000-0000-0000-0000-0000-00000a", "physical_volumes": {pv}, "logical_volumes": []}}]"#
         );
         add(&mut closed, VGS, &vg);
         let moving = r#""type": "mirror", "mirror_count": 2, "mirrors": ["pv0", 0, "pv1", 0]"#;
@@ -814,7 +814,10 @@ pub(crate) mod tests {
         ] {
             let items = uncovered(&l, &NONE).unwrap();
             assert_eq!(items.len(), 1, "{items:?}");
-            assert_eq!(items[0].id, LeftOutId::Uuid("pv-1".into()));
+            assert_eq!(
+                items[0].id,
+                LeftOutId::Uuid("aaaaaa-0000-0000-0000-0000-0000-000001".into())
+            );
             assert!(
                 items[0].why.starts_with("LVM physical volume vdb"),
                 "{items:?}"
@@ -1079,14 +1082,14 @@ pub(crate) mod tests {
             let disk = format!(
                 r#"[{{"name": "vdb", "path": "/dev/vdb", "kind": "disk", "size_bytes": 8589934592, "logical_sector_size": 512,
                      "links": [], "holders": {holders}, "slaves": [], "mounted_at": [], "partition_table": null, "partitions": [],
-                     "content": {{"type": "LVM2_member", "usage": "raid", "uuid": "pv-1"}}}}]"#
+                     "content": {{"type": "LVM2_member", "usage": "raid", "uuid": "aaaaaa-0000-0000-0000-0000-0000-000001"}}}}]"#
             );
             add(&mut l, &["storage", "disks"], &disk);
             let active = if open { r#""dm-9""# } else { "null" };
             let vg = format!(
-                r#"[{{"name": "vg1", "id": "vg-1", "extent_size_bytes": 4194304, "status": ["RESIZEABLE", "READ", "WRITE"], "seqno": 4,
-                     "physical_volumes": [{{"name": "pv0", "id": "pv-1", "device_hint": "/dev/vdb", {PV}, "device": "vdb"}}{second}],
-                     "logical_volumes": [{{"name": "old", "id": "lv-9", "status": ["READ", "WRITE", "VISIBLE"], "flags": [], "size_bytes": 4194304,
+                r#"[{{"name": "vg1", "id": "aaaaaa-0000-0000-0000-0000-0000-00000a", "extent_size_bytes": 4194304, "status": ["RESIZEABLE", "READ", "WRITE"], "seqno": 4,
+                     "physical_volumes": [{{"name": "pv0", "id": "aaaaaa-0000-0000-0000-0000-0000-000001", "device_hint": "/dev/vdb", {PV}, "device": "vdb"}}{second}],
+                     "logical_volumes": [{{"name": "old", "id": "aaaaaa-0000-0000-0000-0000-0000-000009", "status": ["READ", "WRITE", "VISIBLE"], "flags": [], "size_bytes": 4194304,
                        "segments": [{{"start_extent": 0, "extent_count": 1, {segment}}}], "active_device": {active}}}]}}]"#
             );
             add(&mut l, VGS, &vg);
@@ -1102,7 +1105,7 @@ pub(crate) mod tests {
         };
         let plain = plan(&corpus("gentoo"), &NONE).unwrap();
         let missing = format!(
-            r#", {{"name": "pv1", "id": "pv-2", "device_hint": "/dev/vdc", {PV}, "device": null}}"#
+            r#", {{"name": "pv1", "id": "aaaaaa-0000-0000-0000-0000-0000-000002", "device_hint": "/dev/vdc", {PV}, "device": null}}"#
         );
         let on_pv0 = r#""type": "striped", "stripe_count": 1, "stripes": ["pv0", 0]"#;
         let mut wrong = Vec::new();
@@ -1126,7 +1129,10 @@ pub(crate) mod tests {
                 target_uuid: None,
             };
             assert_eq!(lo.len(), 1, "{lo:?}");
-            assert_eq!(lo[0].id, LeftOutId::Uuid("pv-1".into()));
+            assert_eq!(
+                lo[0].id,
+                LeftOutId::Uuid("aaaaaa-0000-0000-0000-0000-0000-000001".into())
+            );
             match plan_restorable(&l, &view) {
                 Ok(p) => assert_eq!(p.entries, plain.entries, "{segment}"),
                 Err(e) => wrong.push(format!("{segment}: {}", e.text)),
@@ -1156,12 +1162,12 @@ pub(crate) mod tests {
             let mut l = corpus("gentoo");
             let disk = r#"[{"name": "vdb", "path": "/dev/vdb", "kind": "disk", "size_bytes": 8589934592, "logical_sector_size": 512,
                  "links": [], "holders": ["dm-9"], "slaves": [], "mounted_at": [], "partition_table": null, "partitions": [],
-                 "content": {"type": "LVM2_member", "usage": "raid", "uuid": "pv-1"}}]"#;
+                 "content": {"type": "LVM2_member", "usage": "raid", "uuid": "aaaaaa-0000-0000-0000-0000-0000-000001"}}]"#;
             add(&mut l, &["storage", "disks"], disk);
             let vg = format!(
-                r#"[{{"name": "vg1", "id": "vg-1", "extent_size_bytes": 4194304, "status": ["RESIZEABLE", "READ", "WRITE"], "seqno": 4,
-                     "physical_volumes": [{{"name": "pv0", "id": "pv-1", "device_hint": "/dev/vdb", {PV}, "device": "vdb"}}{second}],
-                     "logical_volumes": [{{"name": "old", "id": "lv-9", "status": ["READ", "WRITE", "VISIBLE"], "flags": [], "size_bytes": 4194304,
+                r#"[{{"name": "vg1", "id": "aaaaaa-0000-0000-0000-0000-0000-00000a", "extent_size_bytes": 4194304, "status": ["RESIZEABLE", "READ", "WRITE"], "seqno": 4,
+                     "physical_volumes": [{{"name": "pv0", "id": "aaaaaa-0000-0000-0000-0000-0000-000001", "device_hint": "/dev/vdb", {PV}, "device": "vdb"}}{second}],
+                     "logical_volumes": [{{"name": "old", "id": "aaaaaa-0000-0000-0000-0000-0000-000009", "status": ["READ", "WRITE", "VISIBLE"], "flags": [], "size_bytes": 4194304,
                        "segments": [{{"start_extent": 0, "extent_count": 1, "type": "striped", "stripe_count": 1, "stripes": ["pv0", 0]}}], "active_device": "dm-9"}}]}}]"#
             );
             add(&mut l, &["storage", "lvm", "volume_groups"], &vg);
@@ -1174,7 +1180,7 @@ pub(crate) mod tests {
             l
         };
         let missing = format!(
-            r#", {{"name": "pv1", "id": "pv-2", "device_hint": "/dev/vdc", {PV}, "device": null}}"#
+            r#", {{"name": "pv1", "id": "aaaaaa-0000-0000-0000-0000-0000-000002", "device_hint": "/dev/vdc", {PV}, "device": null}}"#
         );
         let lost = "volume group vg1: its PV pv1 is on no device of the dump";
         for (second, mounted) in [
@@ -1405,7 +1411,7 @@ pub(crate) mod tests {
         };
         let bitlocker = |dev| table(dev, "eb58902d4656452d46532d0002080000");
         let grub = "eb639000000000000000000000000000";
-        let luks = r#"{"type": "crypto_LUKS", "usage": "crypto", "uuid": "l-1"}"#;
+        let luks = r#"{"type": "crypto_LUKS", "usage": "crypto", "uuid": "0c0c0c0c-0000-4000-8000-000000000001"}"#;
         let md = r#"{"type": "linux_raid_member", "usage": "raid", "uuid": "md-1"}"#;
         let empty = "nothing bko-holt recognises is on it and nothing mounts it: not in the backup, and a restore makes it empty";
         for (list, held, dev, said) in [
@@ -1415,7 +1421,7 @@ pub(crate) mod tests {
                 volume(
                     "dm-7",
                     "/dev/mapper/private",
-                    r#", "dm": {"dm_name": "private", "target": "crypt", "luks_uuid": "l-1"}"#,
+                    r#", "dm": {"dm_name": "private", "target": "crypt", "luks_uuid": "0c0c0c0c-0000-4000-8000-000000000001"}"#,
                 ),
                 format!("dm-7 (/dev/mapper/private, 1 MiB): {empty}"),
             ),

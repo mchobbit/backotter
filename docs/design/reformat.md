@@ -54,14 +54,7 @@ In:
 Out, refused by `plan` with a reason:
 
 - a btrfs filesystem on more than one device (its RAID profile has no
-  equivalent).  One that had more devices, and has one here, is
-  converted (`load/seeds.rs`, 2026-12-24): one with a device missing, and
-  one built on a seed device, whose files go to its own device alone.  The
-  seed's is left empty, unless something else needs that a btrfs of its own,
-  and fstab's line that named the seed names the new one.  `plan` refuses
-  with the numbers (`data_wont_fit`) where the files, 5% and 16 MiB don't
-  fit the one device; where the backup leaves out some of its subvolumes,
-  that is a WARNING;
+  equivalent);
 - a filesystem on ZFS, or one of the other systems' (UFS, HAMMER2, BFS);
 - the ESP, and swap: they stay what they were;
 - a filesystem the boot loader reads, unless the target type is one that
@@ -73,7 +66,18 @@ Out, refused by `plan` with a reason:
   filesystem it reads them from (`/boot`, or `/` with no `/boot`) is refused
   (`refind_reads`) when the dump's ESP inventory has a driver for its type
   and none for the new one, and only noted when the dump lists no ESP files
-  or no driver for either (audit rewrite-3);
+  or no driver for either (audit rewrite-3).  The inventory lists about
+  500 files of an ESP: what the old walk listed (it stops at the first
+  directory it starts with 500 listed), and on top the `drivers*`
+  directories' and loader/entries' files and the ESP's own kernels it
+  missed, and says `truncated` (with `truncated_drivers`, the drivers
+  directories not listed whole) when it leaves any file out, a non-empty
+  directory deeper than it walks included, however short the list
+  (`truncated: false` alone on a list of 500 or more that left nothing out;
+  neither key otherwise, as in older dumps); with no driver for either type
+  listed and no kernel on the ESP, a drivers directory not listed whole, or
+  a dump older than the flag that lists 500 files or more, is refused too
+  (`refind_reads`; audit list A item 13);
 - hibernation into a swap file on the reformatted filesystem: the file would
   move, and `resume_offset=` with it.  A swap file elsewhere, or a swap
   partition, is fine.  Onto btrfs a swap file on the reformatted

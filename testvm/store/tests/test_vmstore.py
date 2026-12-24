@@ -3122,11 +3122,12 @@ class TestBigfootHealth(StoreTest):
 
     def test_timeout_keeps_what_the_probe_said(self):
         # zpool list says SUSPENDED, then zpool status hangs: the verdict names both.
+        # (4 s: less than the step's own timeout, enough for the first answer on a busy machine.)
         with mock.patch.dict(os.environ, {"FAKE_ZPOOL_HEALTH": "SUSPENDED", "FAKE_ZPOOL_STATUS_SLEEP": "20"}), \
-                mock.patch.object(vs, "BF_PROBE_TIMEOUT", 1):
+                mock.patch.object(vs, "BF_PROBE_TIMEOUT", 4):
             ok, reasons, d = vs.bigfoot_health(vs.Config())
         self.assertFalse(ok)
-        self.assertEqual(reasons, ["Bigfoot did not answer within 1s", "pool DantePool is SUSPENDED"])
+        self.assertEqual(reasons, ["Bigfoot did not answer within 4s", "pool DantePool is SUSPENDED"])
         self.assertEqual((d["health"], d["warnings"]), ("SUSPENDED", []))
         # A step's own timeout is said as one.
         ok, reasons, _ = vs.parse_health("@@ list\n@@ rc 124\n@@ end\n", "DantePool", None)
@@ -3209,7 +3210,8 @@ class TestBigfootGate(StoreTest):
         for env, why in (({"FAKE_ZPOOL_HEALTH": "SUSPENDED"}, "pool DantePool is SUSPENDED"),
                          ({"FAKE_ZPOOL_SCAN": "scrub in progress since today"}, "a scrub is in progress"),
                          ({"FAKE_ZPOOL_SLEEP": "20"}, "did not answer within 1s")):
-            with mock.patch.dict(os.environ, env), mock.patch.object(vs, "BF_PROBE_TIMEOUT", 1), \
+            limit = 1 if "FAKE_ZPOOL_SLEEP" in env else vs.BF_PROBE_TIMEOUT
+            with mock.patch.dict(os.environ, env), mock.patch.object(vs, "BF_PROBE_TIMEOUT", limit), \
                     mock.patch.object(vs, "bigfoot_listing", side_effect=AssertionError("listed")) as bl:
                 rc, _, err = self.run_vs("push", "--now")
             self.assertEqual(rc, 1, err)

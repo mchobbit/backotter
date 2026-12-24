@@ -32,7 +32,9 @@ shapes; SHAPES below):
     first and last MiB of each target); what it refuses, and whatever it
     restores where it doesn't, are NOTE lines.
   wd-V, plans alone: SHAPES' third column.  "same": the dump has of the disk
-    what BASE's has; "refused": plan and partition stage, nothing written.
+    what BASE's has; "refused": plan and partition stage, nothing written;
+    "made": the dump has no table and what is on the disk, with no warning,
+    and the plan makes that with the source's UUID and label, and no table.
 """
 
 from __future__ import annotations
@@ -76,7 +78,7 @@ SHAPES = {
     "fatgrow": ("vfat", r"unsupported ", "refused:mkfs.fat 4.2 sizes a FAT in KiB"),
     "p1": ("btrfs", None, "same warns:btrfs is on {d} itself too"),
     "swap64": ("swap", None, "same"),
-    "xfs": ("xfs", r"fs_unrecognised .*/srv/wd-xfs", "same refused"),
+    "xfs": ("xfs", r"fs_unrecognised .*/srv/wd-xfs", "ok made"),
     "copy": ("btrfs", None, "same warns:btrfs is on {d} itself too"),
     "fatidle": ("vfat", r"unsupported ", "ok warns:older GPT lists 1 partition"),
     # (Its old GPT is whole but for the protective MBR, and stays in the dump, as before.)
@@ -578,6 +580,15 @@ def judge_plan_only(R, v, out, sides, shape, disks):
             s.check(prc == 4 and (not refused.group(1) or any(refused.group(1) in p for p in probs)), f"the plan refuses: exit {prc}" + (f", \"{refused.group(1)}\"" if refused.group(1) else ""))
         elif ok:
             s.check(prc == 0, f"the plan is ok: exit {prc}")
+        if "made" in text.split():
+            judge_dump(R, s, dumps[x], [(shape, disks)])
+            judge_plan(R, s, None, plan, [(shape, disks)])
+            for n in disks:
+                c = disk_of(dumps[x], n).get("content") or {}
+                mk = [" ".join(a) for a in plan_steps(plan, f"/dev/{n}") if any(y == f"mkfs.{SHAPES[shape][0]}" for y in a)]
+                ids = [str(c.get(k)) for k in ("uuid", "label")]
+                s.check(len(mk) == 1 and all(c.get(k) for k in ("uuid", "label")) and all(y in mk[0] for y in ids),
+                        f"{n}: one mkfs.{SHAPES[shape][0]}, with the dump's UUID and label ({', '.join(ids)})")
         if warns:
             w = warns.group(1).format(d=disks[0])
             hits = [t for t in warnings_of(dumps[x], disks[0]) if w in t]

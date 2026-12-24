@@ -335,6 +335,204 @@ fn r2stacks_1_a_dump_naming_a_member_as_the_pv_is_restored_onto_the_array() {
     }
 }
 
+// audit 20261221, untrusted-parsers-1: names that read as numbers
+
+/// The dump of `base` with a VG on sdb1 whose one mounted LV (/srv) is its
+/// `root`, METADATA the VG's text, and the LV's dm name DM.
+fn vg_on_sdb1(metadata: &str, dm: &str) -> Value {
+    let t = base();
+    add_disk(
+        &t,
+        "sdb",
+        16,
+        super::LINUX,
+        &lvm::sample::pv_with(512, 1 << 20, metadata),
+    );
+    t.disk("dm-0", "253:0", &data_ext4(), 512)
+        .file("/sys/block/dm-0/dm/name", format!("{dm}\n"))
+        .file(
+            "/sys/block/dm-0/dm/uuid",
+            "LVM-Yb3kFa0Pz1AbCdEfGhIjKlMnOpQrStUvr00t00aaaabbbbccccddddeeeeffffff\n",
+        )
+        .file("/sys/block/dm-0/slaves/sdb1", "")
+        .file("/sys/block/sdb/sdb1/holders/dm-0", "")
+        .symlink(&format!("/dev/mapper/{dm}"), "../dm-0");
+    also(
+        &t,
+        &format!("28 26 253:0 / /srv rw,relatime shared:3 - ext4 /dev/mapper/{dm} rw\n"),
+        &format!("/dev/mapper/{dm} /srv ext4 defaults 0 2\n"),
+    );
+    run(&t, true, FakeRunner::default())
+}
+
+const VG_PAIRS: [(&str, &str); 2] = [("nvme1n1", "nvme9n1"), ("sdb", "sdx")];
+
+/// VG 2024 with LV 100 is in the dump, with no warning, and load makes it.
+#[test]
+fn a_vg_and_lv_named_as_numbers_are_dumped_and_made() {
+    let mut text = lvm::sample::METADATA
+        .replacen("vg0 {", "2024 {", 1)
+        .replace("\nroot {", "\n100 {");
+    // Its one LV: swap_1 isn't active here.
+    let (from, to) = (
+        text.find("\nswap_1 {").unwrap(),
+        text.find("\n}\n\n}\n# Generated").unwrap(),
+    );
+    text.replace_range(from..to, "");
+    let v = vg_on_sdb1(&text, "2024-100");
+    let vg = v.at(&["storage", "lvm", "volume_groups", "0"]).unwrap();
+    assert_eq!(s(vg, &["name"]), "2024");
+    assert_eq!(s(vg, &["logical_volumes", "0", "name"]), "100");
+    assert_eq!(s(vg, &["logical_volumes", "0", "active_device"]), "dm-0");
+    assert_eq!(s(vg, &["physical_volumes", "0", "device"]), "sdb1");
+    assert_eq!(unread_warnings(&v), Vec::<String>::new());
+    let b = plan(&v, &VG_PAIRS);
+    assert!(b.problems.is_empty(), "{:?}", b.problems);
+    assert_eq!(cmds(&b, Stage::Assemble, "pvcreate").count(), 1);
+    assert!(
+        cmds(&b, Stage::Format, "mke2fs")
+            .chain(cmds(&b, Stage::Format, "mkfs.ext4"))
+            .any(|c| c.argv.iter().any(|a| a.contains("2024"))),
+        "{:?}",
+        b.stage(Stage::Format)
+    );
+}
+
+/// The dump's warnings of LVM metadata that can't be read.
+fn unread_warnings(v: &Value) -> Vec<String> {
+    let mut w = warnings(v);
+    w.retain(|w| w.contains("LVM metadata"));
+    w
+}
+
+/// METADATA with a syntax error.
+fn bad_metadata() -> String {
+    lvm::sample::METADATA.replacen("seqno = 4", "seqno 4", 1)
+}
+
+/// A PV whose metadata can't be read: the dump warns, and load's refusal
+/// names the cause, once.  So does its refusal of a dump made before number
+/// names were read, whose `metadata_error` is the only trace of the group.
+#[test]
+fn a_vg_whose_metadata_cant_be_read_is_warned_of_and_named_at_load() {
+    let v = vg_on_sdb1(&bad_metadata(), "vg0-root");
+    let w = unread_warnings(&v);
+    assert_eq!(w.len(), 1, "{w:?}");
+    assert!(
+        w[0].starts_with(
+            "sdb1: its LVM metadata can't be read (expected '=' or '{' after seqno), so the volume group on it isn't in the dump"
+        ) && w[0].contains("backed up as usual"),
+        "{w:?}"
+    );
+    let old = crate::json::parse(&v.compact().replace(
+        "expected '=' or '{' after seqno",
+        "expected a name, found Num(UInt(100))",
+    ))
+    .unwrap();
+    for (v, why) in [
+        (&v, "expected '=' or '{' after seqno"),
+        (&old, "expected a name, found Num(UInt(100))"),
+    ] {
+        let b = plan(v, &VG_PAIRS);
+        assert!(
+            b.problems
+                .contains(&"dm-0 holds ext4, but nothing in this layout makes dm-0".to_string()),
+            "{:?}",
+            b.problems
+        );
+        let named: Vec<&String> = b
+            .problems
+            .iter()
+            .filter(|p| p.contains("the dump couldn't read the LVM metadata"))
+            .collect();
+        assert_eq!(named.len(), 1, "{:?}", b.problems);
+        assert!(
+            named[0].starts_with(&format!(
+                "volume group vg0 isn't in this layout: the dump couldn't read the LVM metadata on sdb1 ({why});"
+            )) && named[0].contains("/etc/lvm/backup"),
+            "{named:?}"
+        );
+    }
+}
+
+/// The same PV with no LV of it active: the dump says that nothing on it is
+/// backed up, and load refuses no more than it did.
+#[test]
+fn an_unread_pv_that_nothing_uses_is_no_refusal() {
+    let t = base();
+    let pv = lvm::sample::pv_with(512, 1 << 20, &bad_metadata());
+    add_disk(&t, "sdb", 16, super::LINUX, &pv);
+    let v = run(&t, true, FakeRunner::default());
+    let w = unread_warnings(&v);
+    assert_eq!(w.len(), 1, "{w:?}");
+    assert!(
+        w[0].starts_with("sdb1: ")
+            && w[0].contains("nothing on it is backed up")
+            && !w[0].contains("as usual"),
+        "{w:?}"
+    );
+    let b = plan(&v, &VG_PAIRS);
+    assert!(b.problems.is_empty(), "{:?}", b.problems);
+}
+
+/// Another PV of the group, on sdc1, gives it: no warning.
+#[test]
+fn a_vg_that_another_pv_gives_is_not_warned_of() {
+    let good = lvm::sample::METADATA.replacen(
+        "physical_volumes {\n",
+        "physical_volumes {\n\npv1 {\nid = \"Zz7n2m-aaaa-bbbb-cccc-dddd-eeee-ffffff\"\npe_start = 2048\npe_count = 1\n}\n",
+        1,
+    );
+    let t = base();
+    let bad = lvm::sample::pv_with(512, 1 << 20, &bad_metadata());
+    add_disk(&t, "sdb", 16, super::LINUX, &bad);
+    let mut pv1 = lvm::sample::pv_with(512, 1 << 20, &good);
+    pv1[512 + 32..512 + 64].copy_from_slice(b"Zz7n2maaaabbbbccccddddeeeeffffff");
+    add_disk(&t, "sdc", 32, super::LINUX, &pv1);
+    let v = run(&t, true, FakeRunner::default());
+    let vg = v.at(&["storage", "lvm", "volume_groups", "0"]).unwrap();
+    assert_eq!(
+        ["0", "1"].map(|i| s(vg, &["physical_volumes", i, "device"])),
+        ["sdc1", "sdb1"]
+    );
+    assert_eq!(unread_warnings(&v), Vec::<String>::new());
+}
+
+/// A LUKS container on an LV of the missing group: assemble's refusal says
+/// the cause too.
+#[test]
+fn a_container_on_a_vg_that_cant_be_read_names_it_at_load() {
+    const LUKS_UUID: &str = "a3a3a3a3-0000-4000-8000-000000000003";
+    let v = vg_on_sdb1(&bad_metadata(), "vg0-root");
+    let t = v.compact().replacen(
+        r#""dm_devices":["#,
+        &format!(
+            r#""dm_devices":[{{"name":"dm-1","slaves":["dm-0"],"dm":{{"dm_name":"c","target":"crypt","crypt_type":"LUKS2","luks_uuid":"{LUKS_UUID}"}},"content":null}},"#
+        ),
+        1,
+    );
+    let mut v = crate::json::parse(&t).unwrap();
+    let dm0 = v
+        .at_mut(&["storage", "dm_devices", "1", "content"])
+        .unwrap();
+    *dm0 = crate::json::parse(&format!(
+        r#"{{"type":"crypto_LUKS","usage":"crypto","version":"2","uuid":"{LUKS_UUID}"}}"#
+    ))
+    .unwrap();
+    let b = plan(&v, &VG_PAIRS);
+    for want in [
+        " sits on dm-0, which nothing in this layout makes",
+        "volume group vg0 isn't in this layout: the dump couldn't read the LVM metadata on sdb1",
+    ] {
+        assert_eq!(
+            b.problems.iter().filter(|p| p.contains(want)).count(),
+            1,
+            "{want}: {:?}",
+            b.problems
+        );
+    }
+}
+
 // r2stacks-2
 
 /// An NTFS or exFAT boot sector: as much of a volume as the probe reads.

@@ -7,7 +7,7 @@
   │   - disk serials and WWIDs                                               │  
   │   - the UUIDs and GUIDs of disks, partitions and filesystems             │  
   │   - partition and filesystem labels                                      │  
-  │   - user names, and the MAC addresses of network ports                   │  
+  │   - user names, and MAC, IP and e-mail addresses                         │  
   │   - ZFS GUIDs, hostids, disk signatures and FAT serials                  │  
   │   - the backup's address and key-file paths                              │  
   │ Neither report holds a password, a passphrase or a key.                  │  
@@ -61,7 +61,7 @@ s 0;40
   |   - disk serials and WWIDs                                               |  
   |   - the UUIDs and GUIDs of disks, partitions and filesystems             |  
   |   - partition and filesystem labels                                      |  
-  |   - user names, and the MAC addresses of network ports                   |  
+  |   - user names, and MAC, IP and e-mail addresses                         |  
   |   - ZFS GUIDs, hostids, disk signatures and FAT serials                  |  
   |   - the backup's address and key-file paths                              |  
   | Neither report holds a password, a passphrase or a key.                  |  

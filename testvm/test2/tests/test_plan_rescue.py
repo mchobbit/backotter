@@ -320,14 +320,24 @@ class RescueBehind(T.WorldCase):
 
     def test_what_is_no_change_of_the_program_says_nothing(self):
         self.w.edit("rescue/Cargo.toml", '[package]\nname = "bko-rescue"\nversion = "0.1.0"\n')
-        base = self.change(self.MAIN, text="fn main() { a() }\n")
+        base = self.change(self.MAIN, text="fn main() { a() }\n#[cfg(test)]\nmod tests;\n")
         for rel, text in (("rescue/README.md", "x"), ("rescue/tests/t.rs", "x"), ("rescue/abi/abi.c", "x"), ("rescue/.gitignore", "x"),
-                          (self.MAIN, "// what it does\nfn main() { a() }\n#[cfg(test)]\nmod tests { fn t() {} }\n"),
+                          ("rescue/src/tests.rs", "mod pipe;\n"), ("rescue/src/tests/pipe.rs", "fn t() {}\n"),    # (files of tests alone)
+                          (self.MAIN, "// what it does\nfn main() { a() }\n#[cfg(test)]\nmod tests;\n#[cfg(test)]\nmod more { fn t() {} }\n"),
                           ("rescue/Cargo.toml", '[package]\nname = "bko-rescue"\nversion = "0.1.1"\n')):
             self.change(rel, text=text)
             self.assertEqual(self.notes(self.plan((), facts=self.w.facts(rescue_commit=base))), [], rel)
-        self.change(self.MAIN, text="fn main() { a(); b() }\n")
-        self.assertEqual(len(self.notes(self.plan((), facts=self.w.facts(rescue_commit=base)))), 1)
+        self.change("rescue/src/tests.rs", text="mod pipe;\nfn u() {}\n")
+        bad = self.ran("FAIL")      # (a commit of tests alone keeps no failed cell from running, either)
+        self.assertEqual(T.st(self.plan([bad], facts=self.w.facts(rescue_commit=base)), bad["cell"]), ("due", "failed"))
+        self.change(self.MAIN, text="fn main() { a(); b() }\n#[cfg(test)]\nmod tests;\n")
+        n = self.notes(self.plan((), facts=self.w.facts(rescue_commit=base)))
+        self.assertEqual(len(n), 1)
+        self.assertIn(self.MAIN, n[0])
+        self.assertNotIn("rescue/src/tests", n[0])
+        # a test file that the program takes in is no test file
+        self.change(self.MAIN, text="fn main() { a() }\nmod tests;\n")
+        self.assertIn("rescue/src/tests.rs", self.notes(self.plan((), facts=self.w.facts(rescue_commit=base)))[0])
         # a rescue-bin newer than the checkout isn't behind it
         newer = self.w.head()
         self.w.reset(base)

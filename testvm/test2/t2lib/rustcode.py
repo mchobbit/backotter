@@ -4,7 +4,8 @@ bko-holt's CODE (keys.holt_code) is over its files' bytes, and stays so: it name
 (HOST_ROOT/holt-bin/CODE, the image rule), and a build's bytes do move with a comment, as each
 panic names the line it came from.  This module answers the question a change of CODE raises
 (plan.py's holt_code_rule): did anything a release build compiles change?  unshipped() names the
-changed files that hold no such change, by comparing what shipped() leaves of each.
+changed files that hold no such change, by comparing what shipped() leaves of each.  plan.py asks
+it of bko-rescue's sources too (rescue_behind).
 
 Left out:
 - comments, and doc comments outside macros (rustc makes attributes of them, which only a derive
@@ -61,7 +62,9 @@ HEAD = re.compile(r"->|=>|[()\[\]{};<>]")
 MOD = re.compile(r"mod\s+(?:r\#)?(\w+)\s*([;{])")
 INCLUDE = re.compile(r"\binclude_(?:str|bytes)\b(?:\s*!\s*([(\[{]))?")
 # What makes every file count, whole: a source position read, or a name for it this module doesn't follow.
-NEVER = re.compile(r"""\b(?:line|column|dbg|include)\s*!(?!=) | \b(?:Location|track_caller)\b | \$\w+\s*!(?!=)
+# (Location: std::panic's, by its path or its caller(); a type of the crate's own may have the name.)
+NEVER = re.compile(r"""\b(?:line|column|dbg|include)\s*!(?!=) | \btrack_caller\b | \bLocation\s*::\s*caller\b | \$\w+\s*!(?!=)
+                       | \bpanic\s*(?:\bas\b | ::\s*(?:Location\b | \{[^;]*?\bLocation\b))
                        | \buse\s[^;]*?\b(?:line|column|dbg|include\w*)\s+as\b | \#\s*!\s*\[[^\]]*\bfeature\s*\(""", re.X)
 # A file with none of these holds nothing brings() looks for, wherever comments stand: it isn't lexed.
 WORTH = re.compile(r"""\bmod\b(?!\s+(?:r\#)?\w+\s*\{) | \b(?:include_str|include_bytes|macro_rules|Location|track_caller)\b
@@ -309,10 +312,11 @@ def _brings(data):
 
 
 class Crate:
-    """holt/ at one tree: FILES its repo paths, READ(path) a file's bytes or None."""
+    """A crate at one tree: FILES its repo paths, READ(path) a file's bytes or None; TOP its directory,
+    ALSO what it compiles in from outside that."""
 
-    def __init__(self, files, read):
-        self.files, self.read = {p for p in files if p.startswith(TOP)}, read
+    def __init__(self, files, read, top=TOP, also=()):
+        self.files, self.read, self.top = {p for p in files if p.startswith(top) or p in also}, read, top
         self.ships, self.tests = set(), set()
         self._bytes, self._shipped = {}, {}
 
@@ -333,25 +337,26 @@ class Crate:
 
     def manifest(self):
         """Why Cargo.toml lets nothing be left out, or None; else roots: the crate's root files."""
+        top, name = self.top, self.top[:-1]
         try:
             import tomllib          # (Python 3.11)
-            toml = tomllib.loads(self.bytes(TOP + "Cargo.toml").decode("utf-8"))
+            toml = tomllib.loads(self.bytes(top + "Cargo.toml").decode("utf-8"))
         except (ImportError, ValueError):
-            return "holt/Cargo.toml can't be read here"
+            return f"{top}Cargo.toml can't be read here"
         for t in [toml] + list((toml.get("target") or {}).values()):
             for k in ("dependencies", "build-dependencies", "dev-dependencies"):
                 if t.get(k):
-                    return f"holt/Cargo.toml has {k}: their macros can read what a comment says"
+                    return f"{top}Cargo.toml has {k}: their macros can read what a comment says"
         lib = toml.get("lib") or {}
         if re.search("proc[-_]macro", str(lib)):
-            return "holt's library is a macro library"
-        if TOP + "build.rs" in self.files or (toml.get("package") or {}).get("build"):
-            return "holt has a build script, which can read any file"
-        self.roots = {TOP + p for p in ("src/lib.rs", "src/main.rs")}
-        self.roots |= {TOP + x["path"] for x in [lib] + list(toml.get("bin") or ()) if x.get("path")}
-        self.roots |= {p for p in self.files if re.match(re.escape(TOP) + r"src/bin/([^/]+|[^/]+/main)\.rs\Z", p)}
+            return f"{name}'s library is a macro library"
+        if top + "build.rs" in self.files or (toml.get("package") or {}).get("build"):
+            return f"{name} has a build script, which can read any file"
+        self.roots = {top + p for p in ("src/lib.rs", "src/main.rs")}
+        self.roots |= {top + x["path"] for x in [lib] + list(toml.get("bin") or ()) if x.get("path")}
+        self.roots |= {p for p in self.files if re.match(re.escape(top) + r"src/bin/([^/]+|[^/]+/main)\.rs\Z", p)}
         self.roots &= self.files
-        return None if self.roots else "holt has no crate root"
+        return None if self.roots else f"{name} has no crate root"
 
     def walk(self):
         """Follow every `mod NAME;` from the roots.  ships: the files a release build compiles,

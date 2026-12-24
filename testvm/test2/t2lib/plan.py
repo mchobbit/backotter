@@ -1566,11 +1566,12 @@ class Planner:
         if rc not in self._behind:
             self._behind[rc] = None
             if rc and git.rev(rc):
-                def program(rev, p):
-                    b = git.show(rev, p)
-                    s = rustcode.shipped(b) if b is not None and p.endswith(".rs") else None
-                    return b if s is None else s
-                paths = [p for p in keys.rescue_code_paths(git.names(rc, head, keys.RESCUE_SCOPE)) if program(rc, p) != program(head, p)]
+                def crate(rev):
+                    src = keys.GitSource(self.ctx.checkout, rev, scope=keys.RESCUE_SCOPE)
+                    return rustcode.Crate(src.files(), src.read, "rescue/", keys.RESCUE_SCOPE[1:])
+                paths = keys.rescue_code_paths(git.names(rc, head, keys.RESCUE_SCOPE))
+                same = rustcode.unshipped(crate(rc), crate(head), paths) if paths else {}
+                paths = [p for p in paths if p not in same]
                 if not carry.version_only_files(paths, lambda p: git.show(rc, p), lambda p: git.show(head, p))[0]:
                     n = int(git.run("rev-list", "--count", f"{rc}..{head}", "--", *paths).stdout)
                     if n:

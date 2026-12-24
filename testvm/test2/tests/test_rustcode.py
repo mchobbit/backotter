@@ -216,6 +216,8 @@ class Files(unittest.TestCase):
         self.assertTrue(crate({"src/other.rs": ""}).whole)
         for text in ('fn f() { p(line!()) }', 'fn f() { p(column ! ()) }', 'fn f() { dbg!(1); }', 'fn f() { m!(std::line!()) }',
                      'fn f() { p(line/* x */!()) }', 'fn f() { p(line // x\n // y\n !()) }', 'use std::{line as l};', 'use std::panic::Location;', '#[track_caller] fn f() {}',
+                     'use std::{fmt, panic::{self, Location}};', 'fn f() { p(std::panic::Location::caller()) }', 'use std::panic as p; use p::Location as L;',
+                     'use x::*; fn f() { p(Location :: caller()) }',
                      '#![feature(macro_attr)]', 'include!("a.rs");', 'macro_rules! m { ($n:ident) => { $n!() } }',
                      'macro_rules! m { derive() ($($t:tt)*) => {} }', 'macro_rules! m { () => {}; attr(x) ($($t:tt)*) => {} }',
                      'mod gone;', 'mod /* x */ gone;', 'm! { mod a; }', 'macro_rules! m { ($n:ident) => { mod $n; } }',
@@ -233,6 +235,7 @@ class Files(unittest.TestCase):
     def test_what_only_looks_like_it(self):
         for text in ("fn f() { if line != 3 { g(line as usize) } }", "fn feature(line: u8) { column(line); }", "// line!() Location\n",
                      'const A: &str = "include!(x) dbg!() mod x;";', "#[cfg(test)] mod t { fn f() { dbg!(1); include!(\"x\"); } }",
+                     "use std::panic; use x::Location; enum Step { Location } fn f() -> Step { Step::Location }",
                      "#[derive(Debug)] struct S; macro_rules! m { () => { #[derive(Debug)] struct T; } }", "mod t { fn include() {} }"):
             with self.subTest(text):
                 self.assertIsNone(crate({"src/lib.rs": text}).whole)
@@ -284,6 +287,19 @@ class Files(unittest.TestCase):
         for p in rs:
             if c.kind(p) == "code":
                 self.assertIsNotNone(c.shipped(p), p)
+
+    def test_rescue_as_it_is(self):
+        """bko-rescue's sources, as plan.py's rescue_behind reads them."""
+        src = keys.TreeSource(REPO, scope=keys.RESCUE_SCOPE)
+        c = rustcode.Crate(src.files(), src.read, "rescue/", keys.RESCUE_SCOPE[1:])
+        self.assertIsNone(c.whole, "from now on every edit of rescue/ counts as a change of bko-rescue, a test's too")
+        rs = [p for p in keys.rescue_code_paths(src.files()) if p.endswith(".rs")]
+        self.assertEqual([p for p in rs if c.kind(p) == "whole"], [])
+        self.assertEqual({p: c.kind(p) for p in ("rescue/src/main.rs", "holt/src/json.rs", "rescue/src/testkit.rs", "rescue/src/app/tests.rs",
+                                                 "rescue/src/app/tests/pipe.rs", "rescue/src/pipe/tests.rs", "rescue/src/bip39-english.txt")},
+                         {"rescue/src/main.rs": "code", "holt/src/json.rs": "code", "rescue/src/testkit.rs": "code",
+                          "rescue/src/app/tests.rs": "test", "rescue/src/app/tests/pipe.rs": "test", "rescue/src/pipe/tests.rs": "test",
+                          "rescue/src/bip39-english.txt": "whole"})
 
 
 HOLT = "HoltTest2 plan"

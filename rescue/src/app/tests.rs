@@ -601,6 +601,11 @@ impl Fake {
         for x in a.iter_mut().filter(|x| *x == "--repo-file") {
             *x = "--repo".into();
         }
+        // And with sdb2 as what `problems` is about.
+        let about = self.seen.borrow().problems.and_then(|p| crate::json::parse(p).ok()?.get_str("dev").map(str::to_string));
+        for x in a.iter_mut().filter(|x| about.as_deref().is_some_and(|d| x.as_str() == d)) {
+            *x = "sdb2".into();
+        }
         self.call(&a)
     }
 
@@ -3370,21 +3375,41 @@ fn a_pool_not_in_the_backup_comes_back_empty_on_a_yes() {
 /// it says so, not that nothing had it mounted.
 #[test]
 fn what_setup_left_out_is_erased_only_on_a_yes() {
-    left_out_question(
+    let q = left_out_question(
         r#"{"code": "only_copy", "text": "sdb2: its ntfs is on /dev/sdb2 right now", "dev": "sdb2", "target": "sdb", "type": "ntfs", "mount": "", "by": "setup"}"#,
-        "sdb2 (ntfs)",
-        false,
-    );
-    // Several of one pool.
-    left_out_question(
-        r#"{"code": "only_copy", "text": "sdb2: it is on /dev/sdb2 right now", "dev": "sdb2", "target": "sdb", "type": "", "mount": "", "by": "setup", "more": 7}"#,
         "sdb2",
-        true,
     );
+    let says = "was left out of the backup by bko-backup, and what is on the WDC WD20EFRX-68EUZN0 (sdb) right now may be its only copy.";
+    assert!(q.contains(&format!("sdb2 (ntfs) {says}")), "{q}");
+    assert!(q.contains("sdb2 comes back EMPTY") && q.contains("Erase it and restore sdb2 empty?"), "{q}");
+    let more = "The same goes for 7 more of its pool's datasets.";
+    assert!(!q.contains(more), "{q}");
+    // Several of one pool.
+    let q = left_out_question(
+        r#"{"code": "only_copy", "text": "my tank/old: it is on /dev/sdb2 right now", "dev": "my tank/old", "target": "sdb", "type": "zfs", "mount": "/old", "by": "setup", "more": 7}"#,
+        "my tank/old",
+    );
+    assert!(q.contains(&format!("my tank/old (zfs, /old) {says}")) && q.contains(more), "{q}");
 }
 
-/// The question for PROBLEM, about sdb2, called WHAT, and MORE of its pool.
-fn left_out_question(problem: &'static str, what: &str, more: bool) {
+/// And for what else no backup has on such a disk (by `found`): it is named
+/// by its place now, and doesn't come back at all.
+#[test]
+fn what_no_backup_has_is_erased_only_on_a_yes() {
+    for (ty, what) in [("ext4", " (ext4)"), ("", "")] {
+        let problem = format!(
+            r#"{{"code": "only_copy", "text": "/dev/sdb2: the backup doesn't have what is there", "dev": "/dev/sdb2", "target": "sdb", "type": "{ty}", "mount": "", "by": "found"}}"#
+        );
+        let q = left_out_question(problem.leak(), "/dev/sdb2");
+        let says = format!(
+            "/dev/sdb2, on the WDC WD20EFRX-68EUZN0 (sdb), holds something that the backup doesn't have{what}, and this may be its only copy."
+        );
+        assert!(q.contains(&says) && q.contains("Erase what is on /dev/sdb2?") && !q.contains("EMPTY"), "{q}");
+    }
+}
+
+/// The question for PROBLEM, about DEV, answered no, then yes.
+fn left_out_question(problem: &'static str, dev: &str) -> String {
     let mut t = disks_t("app-lovelace-stale-pool", false);
     t.seen.borrow_mut().problems = Some(problem);
     let pass = b"two words".to_vec();
@@ -3400,11 +3425,13 @@ fn left_out_question(problem: &'static str, what: &str, more: bool) {
     let help = ui.flat("Problem: the plan has a problem", 0);
     assert!(help.contains("< It may be erased >") && help.contains("Else stop here, and copy off what it holds."), "{help}");
     let q = ui.flat("Erase its only copy?", 0);
-    assert!(q.contains(&format!("{what} was left out of the backup by bko-backup, and what is on the WDC WD20EFRX-68EUZN0 (sdb) right now may be its only copy.")), "{q}");
-    assert!(q.contains("sdb2 comes back EMPTY") && q.contains("Erase it and restore sdb2 empty?"), "{q}");
-    assert_eq!(q.contains("The same goes for 7 more of its pool's datasets."), more, "{q}");
     assert!(q.contains("< Yes, erase it >") && q.contains("Enter: No | Esc: no") && !q.contains("mounted nowhere"), "{q}");
-    assert_eq!(only_run(&t).accept_empty, ["sdb2"]);
+    assert_eq!(only_run(&t).accept_empty, [dev]);
+    let last = ui.flat("Ready to restore", ui.titles().iter().filter(|x| *x == "Ready to restore").count() - 1);
+    let here = dev.starts_with("/dev/");
+    let says = if here { "is erased: what is on it isn't in the backup." } else { "comes back empty: its content isn't in the backup." };
+    assert!(last.contains(&format!("{dev} {says}")) && !last.contains("Problem:"), "{last}");
+    q
 }
 
 /// The same for an old pool in a LUKS container on that disk

@@ -315,7 +315,8 @@ pub struct Problem {
     pub os: Option<String>,
     /// `only_copy`'s, `fs_unrecognised`'s, `zfs_stale_pool`'s and
     /// `zfs_not_imported`'s (`ACCEPT_EMPTY_CODES`): the device, as
-    /// `--accept-empty` takes it (`sda3`, `VG/LV`).
+    /// `--accept-empty` takes it (`sda3`, `VG/LV`; `/dev/sda3` for what is
+    /// there now).
     pub dev: Option<String>,
     /// Theirs too: the mount point (`only_copy`: fstab's, or empty;
     /// `fs_unrecognised`: the first it is named for).
@@ -323,7 +324,7 @@ pub struct Problem {
     /// Theirs too: the filesystem's type (json `type`).
     pub fstype: Option<String>,
     /// `fs_unrecognised`'s: what names it (`fstab`, `mounted`,
-    /// `backup_sources`).  `only_copy`'s: `setup`, or none.
+    /// `backup_sources`).  `only_copy`'s: `setup`, `found`, or none.
     pub by: Option<String>,
     /// `only_copy`'s, `by` `setup`: how many other datasets of the pool of
     /// `dev`, one itself, it is about too.

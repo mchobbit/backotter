@@ -1228,6 +1228,10 @@ pub fn made_as(m: &str, to: &str, was: &str) -> String {
 pub fn pool_is_erased(dev: &str) -> String {
     format!("{dev} is erased: the old pool on it isn't in the backup.")
 }
+/// The same for what else is at AT now (`/dev/sda3`), no part of the backup.
+pub fn is_erased(at: &str) -> String {
+    format!("{at} is erased: what is on it isn't in the backup.")
+}
 pub fn comes_back_empty(lv: &str) -> String {
     format!("{lv} comes back empty: its content isn't in the backup.")
 }
@@ -1286,14 +1290,29 @@ pub fn only_copy(dev: &str, ty: Option<&str>, mount: Option<&str>, disk: Option<
 /// The same for what bko-backup left out (`by`: `setup`), which
 /// something may have had mounted; MORE others of its pool with it.
 pub const LEFT_OUT_TODO: &str = "If you can do without what is on it, let the restore erase it.  Else stop here, and copy off what it holds.";
-pub fn left_out(dev: &str, ty: Option<&str>, disk: Option<&str>, more: Option<u64>) -> String {
-    let what = ty.map(|t| format!(" ({t})")).unwrap_or_default();
+pub fn left_out(dev: &str, ty: Option<&str>, mount: Option<&str>, disk: Option<&str>, more: Option<u64>) -> String {
+    let what = match (ty, mount) {
+        (Some(t), Some(m)) => format!(" ({t}, {m})"),
+        (Some(x), None) | (None, Some(x)) => format!(" ({x})"),
+        (None, None) => String::new(),
+    };
     let on = disk.map(|d| format!(" on {d}")).unwrap_or_default();
     let more = more.map(|n| format!("  The same goes for {n} more of its pool's datasets.")).unwrap_or_default();
     format!(
         "{dev}{what} was left out of the backup by bko-backup, and what is{on} right now may be its only copy.\n\n\
          If you go on, the restore erases it, and {dev} comes back EMPTY.{more}  Nothing can give back what it holds after that.  To keep it, say No and copy it off first.\n\n\
          Erase it and restore {dev} empty?"
+    )
+}
+/// And for what else no backup has there (`by`: `found`): DEV is where it
+/// is now, `/dev/sda3`.
+pub fn not_in_backup(dev: &str, ty: Option<&str>, disk: Option<&str>) -> String {
+    let what = ty.map(|t| format!(" ({t})")).unwrap_or_default();
+    let on = disk.map(|d| format!(", on {d},")).unwrap_or_default();
+    format!(
+        "{dev}{on} holds something that the backup doesn't have{what}, and this may be its only copy.\n\n\
+         If you go on, the restore erases it.  Nothing can give back what it holds after that.  To keep it, say No and copy it off first.\n\n\
+         Erase what is on {dev}?"
     )
 }
 pub const BTN_ERASE_IT: &str = "Yes, erase it";
@@ -2103,8 +2122,10 @@ mod tests {
             leave_out(None, &["Old disk 2".to_string(), "Old disk 3".to_string(), "Old disk 4".to_string()]),
             only_copy("sdb2", Some("ext4"), Some("/data"), Some("the WDC WD20EFRX-68EUZN0 (sdb)")),
             only_copy("sdb2", None, None, None),
-            left_out("tank/old", Some("ntfs"), Some("the WDC WD20EFRX-68EUZN0 (sdb)"), Some(1)),
-            left_out("sdb2", None, None, None),
+            left_out("tank/old", Some("zfs"), Some("/tank/old"), Some("the WDC WD20EFRX-68EUZN0 (sdb)"), Some(1)),
+            left_out("sdb2", None, None, None, None),
+            not_in_backup("/dev/sdb2", Some("ext4"), Some("the WDC WD20EFRX-68EUZN0 (sdb)")),
+            not_in_backup("/dev/sdb2", None, None),
             fs_unrecognised("sd0d", Some("gefs"), Some("/data"), true),
             fs_unrecognised("vg/x", None, None, false),
             zfs_stale_pool("vdb1", Some("rpool"), Some("900"), Some("777"), Some("the WDC WD20EFRX-68EUZN0 (sdb)"), None),

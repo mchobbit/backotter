@@ -830,9 +830,12 @@ impl App {
             let was = p.reformat.iter().find(|r| r.mount == *m).map(|r| fs_name(&r.kind)).unwrap_or_default();
             v.push(s::made_as(Clean::line(m, 64).as_str(), &fs_name(t), &was));
         }
-        // An old pool's device is erased; the rest come back empty.
+        // An old pool's device is erased, and what the backup doesn't know;
+        // the rest come back empty.
         let (pools, empty): (Vec<&String>, Vec<&String>) = self.accept_empty.iter().partition(|d| self.accept_empty_pools.contains(d));
         v.extend(pools.iter().map(|d| s::pool_is_erased(Clean::line(d, cap::LINE).as_str())));
+        let (here, empty): (Vec<&String>, Vec<&String>) = empty.into_iter().partition(|d| d.starts_with("/dev/"));
+        v.extend(here.iter().map(|d| s::is_erased(Clean::line(d, cap::LINE).as_str())));
         match empty.as_slice() {
             a if a.len() > 2 => v.push(s::come_back_empty(a.len(), a.iter().all(|x| x.contains('/')))),
             a => v.extend(a.iter().map(|lv| s::comes_back_empty(Clean::line(lv, cap::LINE).as_str()))),
@@ -896,7 +899,7 @@ impl App {
                 s::LV_UNREAD_TODO
             } else if out.is_some() {
                 s::LEAVE_OUT_TODO
-            } else if fs.is_some() && x.code == "only_copy" && x.by.as_deref() == Some("setup") {
+            } else if fs.is_some() && x.code == "only_copy" && matches!(x.by.as_deref(), Some("setup" | "found")) {
                 s::LEFT_OUT_TODO
             } else if fs.is_some() && x.code == "only_copy" {
                 s::ONLY_COPY_TODO
@@ -960,7 +963,9 @@ impl App {
         };
         let word = |v: &Option<String>| v.as_deref().map(|v| Clean::line(v, 64).as_str().to_string()).filter(|v| !v.is_empty());
         if x.code == "only_copy" && x.by.as_deref() == Some("setup") {
-            (s::ONLY_COPY_TITLE, s::left_out(&dev, ty.as_deref(), disk().as_deref(), x.more), s::BTN_ERASE_IT)
+            (s::ONLY_COPY_TITLE, s::left_out(&dev, ty.as_deref(), mount.as_deref(), disk().as_deref(), x.more), s::BTN_ERASE_IT)
+        } else if x.code == "only_copy" && x.by.as_deref() == Some("found") {
+            (s::ONLY_COPY_TITLE, s::not_in_backup(&dev, ty.as_deref(), disk().as_deref()), s::BTN_ERASE_IT)
         } else if x.code == "only_copy" {
             (s::ONLY_COPY_TITLE, s::only_copy(&dev, ty.as_deref(), mount.as_deref(), disk().as_deref()), s::BTN_ERASE_IT)
         } else if x.code == "zfs_not_imported" {

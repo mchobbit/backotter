@@ -18,6 +18,54 @@ fn function(name: &str) -> String {
     text[from..from + end + 3].to_string()
 }
 
+/// What the script takes of `--accept-empty` for each of NAMES, one a line;
+/// None where it prints its usage.
+fn taken(names: &[&str]) -> Option<String> {
+    let script = Path::new(env!("CARGO_MANIFEST_DIR"))
+        .join("../stick/layer/usr/local/bin/bko-stick-restore");
+    let text = std::fs::read_to_string(script).unwrap();
+    let from = text.find("\nwhile [[ $# -gt 0 ]]; do\n").unwrap();
+    let end = text[from..].find("\ndone\n").unwrap();
+    let run = format!(
+        r#"set -uo pipefail
+ACCEPT=()
+usage() {{ exit 1; }}{}
+printf '%s\n' "${{ACCEPT[@]}}""#,
+        &text[from..from + end + 6]
+    );
+    let args = names.iter().flat_map(|n| ["--accept-empty", n]);
+    let out = Command::new("bash")
+        .args(["-c", &run, "bash"])
+        .args(args)
+        .output()
+        .expect("bash runs (this test needs it)");
+    let taken = || String::from_utf8(out.stdout).unwrap();
+    out.status.success().then(taken)
+}
+
+#[test]
+fn accept_empty_takes_every_name_a_plan_has() {
+    let names = [
+        "my tank/x",
+        "tank/x",
+        "tank/ x",
+        "tank/a:b/-c",
+        "zfs:tank/x",
+        "vg0/root",
+        "mapper/vault of Zoë",
+        "mapper/a#b=c'd\"e$f*",
+        "md/data",
+        "/dev/vda3",
+        "/dev/vda:2048",
+    ];
+    let all = names.join("\n") + "\n";
+    assert_eq!(taken(&names), Some(all.clone()));
+    assert_eq!(taken(&[names, names].concat()), Some(all));
+    for bad in ["", "-x", "tank/a\nb"] {
+        assert_eq!(taken(&[bad]), None, "{bad:?}");
+    }
+}
+
 /// Its line for `--accept-empty DEV` where load's plan has PROBLEM.
 fn words(dev: &str, problem: &str) -> String {
     let dir = std::env::temp_dir().join(format!("bkob-words-{}", std::process::id()));
@@ -103,6 +151,26 @@ fn each_refusal_accept_empty_answers_has_its_own_words() {
         words("tank/old", &several),
         words("tank/old", left) + "  The same goes for 7 more of its pool's datasets."
     );
+    let known = left
+        .replace(r#""type": """#, r#""type": "zfs""#)
+        .replace(r#""mount": """#, r#""mount": "/old""#);
+    assert_eq!(
+        words("tank/old", &known),
+        words("tank/old", left).replacen("tank/old", "tank/old (zfs, /old)", 1)
+    );
+    // What else no backup has there.
+    for (ty, what) in [("ext4", " (ext4)"), ("", "")] {
+        let p = format!(
+            r#"{{"code": "only_copy", "dev": "/dev/sda3", "target": "sda", "type": "{ty}", "mount": "", "by": "found"}}"#
+        );
+        assert_eq!(
+            words("/dev/sda3", &p),
+            format!(
+                "/dev/sda3 holds something the backup doesn't have{what}, and this may be its \
+                 only copy.  The restore erases it: what it holds is lost."
+            )
+        );
+    }
     // A pool that wasn't imported, its name and GUID where the plan has them.
     let end = "wasn't imported when the backup was made, so the backup has none of its data.  \
                It isn't made again: sda4 and whatever else it is on come back EMPTY, and what \

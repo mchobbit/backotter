@@ -45,12 +45,14 @@
 #   --passphrase-file FILE  a passphrase, from a file in RAM (no final
 #                         newline), tried for every encrypted volume before
 #                         asking: for test benches.  One or more, in order
-#   --accept-empty DEV    as bko-holt load's: DEV (its name in the backup's
-#                         layout, sda3, an LV as VG/LV, or a ZFS dataset)
-#                         comes back EMPTY instead of the plan refusing it.
+#   --accept-empty DEV    as bko-holt load's: DEV, as the plan's refusal names
+#                         it (sda3, an LV as VG/LV, mapper/vault, a ZFS
+#                         dataset, or /dev/sda3 for what is there now), comes
+#                         back EMPTY instead of the plan refusing it.
 #                         For the refusals that name it: a filesystem mounted
-#                         nowhere when the backup was made, or what
-#                         bko-backup left out, whose only copy is on
+#                         nowhere when the backup was made, what bko-backup
+#                         left out, or what else no backup has on the disk
+#                         that was on, whose only copy is on
 #                         a disk this restore erases (only_copy); one
 #                         bko-holt recognises nothing on (fs_unrecognised,
 #                         never /); an LV that wasn't active (lv_unread); an
@@ -166,10 +168,12 @@ while [[ $# -gt 0 ]]; do
         --key-file) [[ $# -ge 2 && $2 =~ ^[^=]+=/ ]] || usage; KEYS+=("$2"); shift 2 ;;
         --passphrase-file) [[ $# -ge 2 && $2 == /* ]] || usage; PPF+=("$2"); shift 2 ;;
         --accept-empty)
-            # As bko-holt load takes it: a layout name, VG/LV or a dataset.
-            accept='^[A-Za-z0-9._+][A-Za-z0-9._+: -]*(/[A-Za-z0-9._+:-][A-Za-z0-9._+: -]*)*$'
-            [[ $# -ge 2 && $2 =~ $accept ]] || usage
-            [[ " ${ACCEPT[*]-} " == *" $2 "* ]] || ACCEPT+=("$2")
+            # Any name that bko-holt load's plan gives; load checks it.
+            [[ $# -ge 2 && -n $2 && $2 != -* && $2 != *[[:cntrl:]]* ]] || usage
+            for x in ${ACCEPT[@]+"${ACCEPT[@]}"}; do
+                [[ $x != "$2" ]] || { shift 2; continue 2; }
+            done
+            ACCEPT+=("$2")
             shift 2
             ;;
         --dry-run) DRY=yes; shift ;;
@@ -609,9 +613,13 @@ for p in (d.get("problems") if isinstance(d, dict) else None) or []:
         what = " (%s%s)" % (ty or "a filesystem", ", listed in fstab for " + mount if mount else "") if ty or mount else ""
         on = " on /dev/" + c(p.get("target"), 32) if c(p.get("target"), 32) else " on a disk this restore erases"
         if p.get("by") == "setup":
+            what = " (%s)" % ", ".join(x for x in (ty, mount) if x) if ty or mount else ""
             said[dev] = "%s%s was left out of the backup by bko-backup, and what is%s now may be its only copy.  The restore erases it: %s comes back EMPTY, and what it holds is lost." % (dev, what, on, dev)
             if isinstance(p.get("more"), int):
                 said[dev] += "  The same goes for %d more of its pool'"'"'s datasets." % p["more"]
+            continue
+        if p.get("by") == "found":
+            said[dev] = "%s holds something the backup doesn'"'"'t have%s, and this may be its only copy.  The restore erases it: what it holds is lost." % (dev, " (%s)" % ty if ty else "")
             continue
         said[dev] = "%s%s is%s now, and that is its only copy: it was mounted nowhere when the backup was made, so the backup has none of its files.  The restore erases it and makes it anew, EMPTY: its files are lost." % (dev, what, on)
     elif code == "fs_unrecognised":
@@ -2070,7 +2078,11 @@ STEP="waiting for confirmation"
     done
     for x in ${ACC_WORDS[@]+"${ACC_WORDS[@]}"}; do
         echo
-        echo "Comes back EMPTY (--accept-empty): $x"
+        case $x in
+            # (What is on a disk here, no part of the backup.)
+            /dev/*) echo "Erased (--accept-empty): $x" ;;
+            *) echo "Comes back EMPTY (--accept-empty): $x" ;;
+        esac
     done
     echo
     echo "What goes onto them (bko-holt load's plan):"

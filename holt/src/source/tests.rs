@@ -281,6 +281,9 @@ impl Fake {
                 });
                 Out::text("")
             }
+            "zpool" if w("list") && w("guid") => {
+                Out::fail(1, &format!("cannot open '{}': no such pool", argv[argv.len() - 1]))
+            }
             "blockdev" if w("--getro") => Out::text("1\n"),
             // Each PV the filter takes, in no VG LVM passes over.
             "pvs" if w("--foreign") => {
@@ -2826,6 +2829,12 @@ fn the_close_exports_only_the_pool_it_opened() {
     assert_eq!(c, 1);
     assert!(v.compact().contains("gives no ID for the pool rpool"), "{}", v.pretty());
     assert!(!f.called("zpool export") && !f.called("blockdev --setrw"));
+    // Nor when zpool can't say at all: that isn't "no such pool".
+    let f = f.exact(&key(own), Out::fail(1, "internal error: failed to initialize ZFS library"));
+    let (c, v) = super::close(&f, STATE);
+    assert_eq!(c, 1, "{}", v.pretty());
+    assert!(v.compact().contains("whether the pool rpool is still imported"), "{}", v.pretty());
+    assert!(!f.called("blockdev --setrw") && f.files.borrow().contains_key(STATE));
     let f = f.text(own, "888\n");
     let (c, v) = super::close(&f, STATE);
     assert_eq!(c, 0, "{}", v.pretty());

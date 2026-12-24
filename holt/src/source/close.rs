@@ -101,7 +101,14 @@ pub fn undo(h: &dyn Host, step: &Step) -> Result<(), String> {
             loop {
                 let here = h.run(&["zpool", "list", "-H", "-o", "guid", pool]);
                 if !here.ok() {
-                    return Ok(());
+                    // Any other failure doesn't say that it is gone.
+                    if here.stderr.contains("no such pool") {
+                        return Ok(());
+                    }
+                    return Err(format!(
+                        "zpool list: {}: whether the pool {pool} is still imported can't be told",
+                        here.why()
+                    ));
                 }
                 // zpool exports by name only: another pool of that name (the
                 // rescue system's own) isn't the one opened here.

@@ -8067,6 +8067,7 @@ fn leap16_uefi_grub_through_shim() {
     };
     let b = Builder {
         layout: &l,
+        dumped: &l,
         opts: &o,
         names: Names {
             layout: &l,
@@ -8110,6 +8111,11 @@ fn leap16_uefi_grub_through_shim() {
         closed: vec![],
         noauto_btrfs: BTreeMap::new(),
         left_empty_paths: vec![],
+        hidden: crate::covered::Hidden::default(),
+        moved: vec![],
+        moved_globs: vec![],
+        moved_dirs: vec![],
+        last: crate::load::landing::Last::default(),
     };
     assert_eq!(b.bootloader_id(), "opensuse");
     assert_eq!(
@@ -11050,6 +11056,7 @@ fn zfs_create_time_properties() {
     let m = Mapping::default();
     let mut b = Builder {
         layout: &l,
+        dumped: &l,
         opts: &o,
         names: Names {
             layout: &l,
@@ -11093,6 +11100,11 @@ fn zfs_create_time_properties() {
         closed: vec![],
         noauto_btrfs: BTreeMap::new(),
         left_empty_paths: vec![],
+        hidden: crate::covered::Hidden::default(),
+        moved: vec![],
+        moved_globs: vec![],
+        moved_dirs: vec![],
+        last: crate::load::landing::Last::default(),
     };
     let props = b.ds_props(&ds, false);
     assert!(
@@ -12036,6 +12048,7 @@ fn vg_plan_fitted(vg: &Value, fitted: &[&str]) -> (Vec<String>, Vec<Cmd>) {
     };
     let mut b = Builder {
         layout: &l,
+        dumped: &l,
         opts: &o,
         names: Names {
             layout: &l,
@@ -12079,6 +12092,11 @@ fn vg_plan_fitted(vg: &Value, fitted: &[&str]) -> (Vec<String>, Vec<Cmd>) {
         closed: vec![],
         noauto_btrfs: BTreeMap::new(),
         left_empty_paths: vec![],
+        hidden: crate::covered::Hidden::default(),
+        moved: vec![],
+        moved_globs: vec![],
+        moved_dirs: vec![],
+        last: crate::load::landing::Last::default(),
     };
     let mut out = vec![];
     b.vg(vg, &mut out);

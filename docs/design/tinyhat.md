@@ -584,7 +584,8 @@ bko-holt's dump for Tiny Hat, live and offline (`dump --disk`); uncommitted.
   else a vfat `ro` hint).
 - **Refusal codes:** `iso`, `machine_save_file`, `no_thdata`,
   `persist_not_thdata`, `arch` (aarch64, rpi4, no `arch.cfg`), `duplicate`,
-  `layout`, `boot_unread`, `data_unread`, `os_release`. **Warnings:**
+  `layout`, `boot_unread`, `data_unread`, `os_release`, `covered` (since
+  2026-12-24: another disk mounted over one of the three). **Warnings:**
   `pacman_locked`, `persist_low_free` (< 5 %), `other_mount`, `upper_in_ram`,
   `machine_mode`, `i686_offline` (offline i686 accepted as data, with
   `os.machine=i686`, for TH9), `no_current_root`.

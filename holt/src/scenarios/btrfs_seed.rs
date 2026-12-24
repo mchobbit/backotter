@@ -4,7 +4,7 @@
 
 use super::{MIB, arr, bios_btrfs, bios_btrfs_runner, corpus_dump, run, s, set_at, u};
 use crate::json::Value;
-use crate::load::codes::ProblemCode;
+use crate::load::codes::{NoteCode, ProblemCode};
 use crate::load::commands::{self, Built};
 use crate::load::layout::Layout;
 use crate::load::plan::Planned;
@@ -380,6 +380,117 @@ fn a_seed_on_the_sources_own_disk_is_not_erased_unasked() {
     let v = run(&t, true, runner());
     assert_eq!(asked(&v, &t, &[]), ["vdc", "vdd"]);
     assert_eq!(asked(&v, &t, &["--accept-empty", "vdd"]), ["vdc"]);
+}
+
+/// Another mount hid the btrfs that is built on a seed: a backup has none of
+/// its files, so neither the dump nor the plan says that it has them, or that
+/// they go to the added drive.  Each of the two devices is asked about once,
+/// and the hidden one keeps its own note beside the seed's.
+#[test]
+fn a_hidden_btrfs_on_a_seed_is_in_no_backup() {
+    let t = sprouted(60 * MIB);
+    let was = std::fs::read_to_string(t.p("/proc/self/mountinfo")).unwrap();
+    t.file(
+        "/proc/self/mountinfo",
+        was + "90 44 0:90 / /srv rw,relatime shared:90 - tmpfs tmpfs rw,size=1024k\n",
+    );
+    let v = run(&t, true, runner());
+    let w = warnings(&v);
+    let line: Vec<&&str> = w.iter().filter(|w| w.contains("seed device")).collect();
+    assert_eq!(
+        line,
+        [&format!("btrfs {SPROUT}, mounted at /srv, is built on the seed device vdc (btrfs {SEED}): a restore doesn't make that again, and stops before it wipes anything; to avoid that, unmount what hides it and take the seed out (btrfs device remove /dev/vdc /srv) and back up again").as_str()]
+    );
+    let hides = |w: &&&str| w.starts_with("vdd holds btrfs \"seedy\" that is mounted at /srv but");
+    assert_eq!(w.iter().filter(hides).count(), 1, "{w:#?}");
+
+    let why = "it was hidden when the dump was made, mounted at /srv, with a tmpfs mounted over it, so no backup of files has what is on it";
+    let asked = |args: &[&str]| -> Vec<(String, bool)> {
+        let p = in_place(&v, &t, args).problems;
+        let of = p.iter().filter(|p| p.code == ProblemCode::OnlyCopy);
+        of.map(|p| {
+            assert_eq!(p.str_field("why"), Some("hidden"), "{}", p.text);
+            assert_eq!(p.str_field("way"), Some("unmount what hides it"));
+            assert!(p.text.contains(why), "{}", p.text);
+            assert!(!p.text.contains("all its files would go"), "{}", p.text);
+            let dev = p.str_field("dev").unwrap().to_string();
+            (dev, p.str_field("seed_of") == Some(SPROUT))
+        })
+        .collect()
+    };
+    let (seed, sprout) = (("vdc".to_string(), true), ("vdd".to_string(), false));
+    assert_eq!(asked(&[]), [seed.clone(), sprout.clone()]);
+    assert_eq!(asked(&["--accept-empty", "vdc"]), [sprout]);
+    assert_eq!(asked(&["--accept-empty", "vdd"]), [seed]);
+
+    let b = yes(&v, &[]);
+    assert_eq!(b.problems, Vec::<String>::new());
+    let of = |dev: &str| -> Vec<(Option<&str>, &str)> {
+        let its = b.note_codes.iter();
+        let its = its.filter(|n| n.str_field("device") == Some(dev));
+        its.map(|n| (n.str_field("what"), n.text.as_str()))
+            .collect()
+    };
+    assert_eq!(
+        of("vdc"),
+        [(
+            Some("btrfs_seed"),
+            format!("btrfs {SPROUT}: WARNING: it was built on the seed device vdc, which comes back EMPTY, without its label; this one is made on vdd alone; its files: {why}: the source's files take 60 MiB (copies not counted), and it has 400 MiB").as_str()
+        )]
+    );
+    let its: Vec<_> = of("vdd").iter().map(|n| n.0).collect();
+    assert_eq!(its, [Some("covered")]);
+}
+
+/// A btrfs that is a seed itself, with nothing built on it, and that another
+/// mount hid: that it is made as an ordinary btrfs doesn't stand for what is
+/// said, and refused, of one that no backup has.
+#[test]
+fn a_hidden_seed_is_asked_about_as_any_filesystem() {
+    let t = machine(
+        &(mount("vdc", "/srv")
+            + "90 44 0:90 / /srv rw,relatime shared:90 - tmpfs tmpfs rw,size=1024k\n"),
+        "LABEL=seedy /srv btrfs defaults 0 0\n",
+    );
+    disk(&t, "vdc", DISK, &device(SEED, 1, 1, 40 * MIB, true));
+    disk(&t, "vdd", DISK, &[]);
+    in_sysfs(&t, SEED, &["vdc"]);
+    let v = run(&t, true, runner());
+    let b = plan(&v, &[]);
+    let of = b.note_codes.iter();
+    let of = of.filter(|n| n.str_field("device") == Some("vdc"));
+    let of: Vec<_> = of.map(|n| n.str_field("what").unwrap()).collect();
+    assert_eq!(of, ["btrfs_seed", "covered"], "{:#?}", b.notes);
+    let p = in_place(&v, &t, &[]).problems;
+    let p: Vec<_> = p
+        .iter()
+        .filter(|p| p.code == ProblemCode::OnlyCopy)
+        .collect();
+    assert_eq!(p.len(), 1, "{p:#?}");
+    assert_eq!(p[0].str_field("dev"), Some("vdc"));
+    assert_eq!(p[0].str_field("why"), Some("hidden"));
+}
+
+/// The files of a btrfs on a seed go back onto it, at the place where it was
+/// mounted: the last look at the plan has nothing to say of either device.
+/// Without fstab's line they go to another place, which is said.
+#[test]
+fn the_files_of_a_btrfs_on_a_seed_are_not_said_to_be_astray() {
+    let v = run(&sprouted(60 * MIB), true, runner());
+    let b = yes(&v, &[]);
+    assert_eq!(b.problems, Vec::<String>::new());
+    let of = b.note_codes.iter();
+    let of: Vec<_> = of
+        .filter(|n| n.code == NoteCode::NotRestored)
+        .map(|n| (n.str_field("device"), n.str_field("what")))
+        .collect();
+    assert_eq!(of, [(Some("vdc"), Some("btrfs_seed"))], "{:#?}", b.notes);
+    // Without fstab's line it isn't mounted, and its files go to /'s own.
+    let t = sprouted(60 * MIB);
+    let was = std::fs::read_to_string(t.p("/etc/fstab")).unwrap();
+    t.file("/etc/fstab", was.replace("LABEL=seedy", "#"));
+    let b = yes(&run(&t, true, runner()), &[]);
+    assert_eq!(at_srv(&b).len(), 1, "{:#?}", b.notes);
 }
 
 /// Where something of the source needs the seed with its files, it can't

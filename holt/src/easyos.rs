@@ -118,6 +118,9 @@ pub mod code {
     pub const NOT_EXT4: &str = "not_ext4";
     /// The partition is another system's installed root.
     pub const INSTALLED_ROOT: &str = "installed_root";
+    /// Live: another disk is mounted over one of the two partitions, where
+    /// the backup reads it (`crate::covered`).
+    pub const COVERED: &str = "covered";
 
     /// Warnings.
     pub const OTHER_MOUNT: &str = "other_mount";
@@ -1139,6 +1142,7 @@ pub struct LiveInput<'a> {
     pub mounts: &'a [Mount],
     /// The generic `backup_sources`, for the warning about what isn't in the tree.
     pub sources: &'a [BackupSource],
+    pub own: &'a crate::covered::OwnPlaces<'a>,
 }
 
 /// The overlay mounted at `/`'s upper directory, from its options.
@@ -1183,6 +1187,18 @@ pub fn live(sys: &Sys, i: &LiveInput<'_>) -> Option<Dump> {
             said.warn(sys, code::WKG_DEV, format!("EasyOS: PUPSTATE's WKG_DEV is {dev}, but the partition with wkg_uuid= is {}", name(&f.wkg)));
         }
     }
+    // Another disk over one of the two: refused before it is read there.
+    if let Some((f, at)) = found.as_ref().and_then(|f| Some((f, wkg_at(&f.wkg)?))) {
+        let sources = sources_of(f, &at, true);
+        let hidden = i.own.refusals("EasyOS", &sources);
+        if !hidden.is_empty() {
+            for r in hidden {
+                said.refuse(code::COVERED, r);
+            }
+            let o = Obj::new().set("live", true);
+            return Some(finish(o, &said, sources, Vec::new(), None, None));
+        }
+    }
     // The overlay's upper must be the session on the working partition:
     // in zram mode it is zram's, the session a lower layer.
     if let Some(f) = &found {
@@ -1207,6 +1223,7 @@ pub fn live(sys: &Sys, i: &LiveInput<'_>) -> Option<Dump> {
         .sources
         .iter()
         .filter(|x| x.device.as_ref().is_none_or(|dv| !d.devices.contains(dv)))
+        .filter(|x| !i.own.hides(&x.path))
         .collect();
     for x in &others {
         sys.warn(format!("EasyOS: {} ({}) is not in the backup tree, which is the working partition and the FAT only (docs/design/easyos.md); its files are not backed up", x.path, x.device.as_deref().unwrap_or(&x.source)));

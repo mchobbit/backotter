@@ -104,6 +104,9 @@ pub mod code {
     /// FrugalPup's shim, which the NVRAM entry load makes boots (the
     /// user's decision, 2026-12-12: refused, not warned).
     pub const NO_SHIM: &str = "no_shim";
+    /// Live: another disk is mounted over one of the two partitions, where
+    /// the backup reads it (`crate::covered`).
+    pub const COVERED: &str = "covered";
 
     /// Warnings.
     pub const OTHER_MOUNT: &str = "other_mount";
@@ -1070,6 +1073,7 @@ pub struct LiveInput<'a> {
     pub disks: &'a [Value],
     /// The generic `backup_sources`, for the warning about what isn't in the tree.
     pub sources: &'a [BackupSource],
+    pub own: &'a crate::covered::OwnPlaces<'a>,
 }
 
 /// boot.puppy of a running Puppy (/etc/rc.d/PUPSTATE is there), None for
@@ -1097,6 +1101,18 @@ pub fn live(sys: &Sys, i: &LiveInput<'_>) -> Option<Dump> {
             None
         }
     };
+    // Another disk over one of the two: refused before it is read there.
+    if let Some(f) = &found {
+        let sources = sources_of(f, true);
+        let hidden = i.own.refusals("Puppy", &sources);
+        if !hidden.is_empty() {
+            for r in hidden {
+                said.refuse(code::COVERED, r);
+            }
+            let o = Obj::new().set("live", true);
+            return Some(finish(o, &said, sources, Vec::new(), None, None));
+        }
+    }
     // The overlay `/` itself is never a source (mounts.rs skips it): what
     // it shows is the partition's sfs files under the save folder's upper.
     let m = Seen {
@@ -1111,6 +1127,7 @@ pub fn live(sys: &Sys, i: &LiveInput<'_>) -> Option<Dump> {
         .sources
         .iter()
         .filter(|x| x.device.as_ref().is_none_or(|dv| !d.devices.contains(dv)))
+        .filter(|x| !i.own.hides(&x.path))
         .collect();
     for x in &others {
         sys.warn(format!("Puppy: {} ({}) is not in the backup tree, which is the frugal install's partition and the ESP only (docs/design/puppy.md); its files are not backed up", x.path, x.device.as_deref().unwrap_or(&x.source)));

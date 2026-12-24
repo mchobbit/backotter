@@ -1176,7 +1176,7 @@ fn check_listed(
     problems.extend(missing_tools(sys, &built));
     // A filesystem mounted nowhere at the dump, its only copy on a target
     // this run wipes (load/unbacked.rs, audit r2stacks-3).
-    problems.extend(super::unbacked::only_copy_problems(
+    let only = super::unbacked::only_copy_problems(
         crate::other::Family::current(),
         layout,
         opts,
@@ -1184,7 +1184,9 @@ fn check_listed(
         &system,
         &mapping,
         &built,
-    ));
+    );
+    problems.retain(|p| !super::apart::said_by(p, &only));
+    problems.extend(only);
     // A same-named stale ZFS pool's label on a target this run wipes
     // (load/unbacked.rs, audit list A entry 6).
     problems.extend(super::unbacked::stale_pool_problems(

@@ -890,6 +890,7 @@ pub fn frame(
     if let Some(w) = crate::load::layout::impossible_numbers(&out) {
         sys.warn_refused(format!("{w}; bko-holt load refuses this layout"), None);
     }
+    crate::report::idle_pool_warnings(sys, Some(fam), &out);
     out.put("warnings", sys.warnings());
     if let Some(r) = sys.restore_refused() {
         out.put("restore_refused", r);

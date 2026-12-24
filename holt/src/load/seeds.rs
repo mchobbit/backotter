@@ -9,7 +9,9 @@
 //! stops at it, whatever the target: `--accept-empty A` puts all its files
 //! on B alone, and A comes back an empty btrfs without its label, which B's
 //! has too.  Where something of the source names A there is no yes: it would
-//! find the empty one.
+//! find the empty one.  Where the backup hasn't the files of B either, or
+//! not all of them (another mount hid it, or it is beside an own tree), the
+//! same question says that instead (`sprout_lost`).
 //!
 //! What has fewer devices is made on those that are here, with profiles that
 //! they allow, and the plan warns with the numbers.
@@ -19,12 +21,25 @@ use super::codes::{Note, NoteCode, Problem, ProblemCode};
 use super::commands::Builder;
 use super::layout::{btrfs_all_raw, find_device, for_each_device_mut, raw_device_names};
 use super::sizes::named;
+use super::unbacked::{names_of, source_devices};
+use crate::covered;
 use crate::json::Value;
 use crate::report::human;
 
 /// The smallest device mkfs.btrfs 7.3 makes a btrfs on with its data once
 /// and its metadata twice (dup).
 const LEAST: u64 = 109 << 20;
+
+/// The notes' `what` for a seed device.
+pub(super) const WHAT: &str = "btrfs_seed";
+
+/// Why no backup has the files of a btrfs built on a seed device, or not all
+/// of them: `only_copy`'s `why` and `way`, and that why within a sentence.
+struct Lost {
+    lack: &'static str,
+    way: Option<String>,
+    why: String,
+}
 
 fn s(v: &Value, k: &str) -> Option<String> {
     v.get(k).and_then(Value::as_str).map(str::to_string)
@@ -202,6 +217,40 @@ pub(super) fn lowered(mut fs: Value, c: &Value) -> (Value, String) {
 }
 
 impl Builder<'_> {
+    /// What no backup has of the btrfs on DEVS, which is built on the seed
+    /// devices UNDER.  None: a backup has its files.
+    fn sprout_lost(&self, devs: &[String], under: &[(String, String)]) -> Option<Lost> {
+        let v = &self.layout.v;
+        if let Some(x) = devs.iter().find_map(|d| self.hidden_on(d)) {
+            return Some(Lost {
+                lack: x.lack.as_str(),
+                way: x.way,
+                why: x.why,
+            });
+        }
+        v.at(&["storage", "backup_sources"])?;
+        let read = source_devices(self.layout);
+        // (An older kernel names the mount by the seed.)
+        let mut all = devs.iter().chain(under.iter().map(|(_, d)| d));
+        if all.any(|d| read.contains(d)) || self.read_as_cover(devs) {
+            return None;
+        }
+        let (lack, is) = covered::tree_of(v).map_or_else(
+            || ("left_out", "it isn't among what the backup reads".into()),
+            |(os, tree)| {
+                (
+                    "own_tree",
+                    format!("the backup of {os} is its own tree, {tree}"),
+                )
+            },
+        );
+        Some(Lost {
+            lack,
+            way: None,
+            why: format!("{is}, so no backup of files has what is on it"),
+        })
+    }
+
     /// The plan's problem or note for each btrfs built on a seed device, and
     /// for each with fewer devices here than it had.
     pub(crate) fn btrfs_seeds(&mut self) {
@@ -228,7 +277,7 @@ impl Builder<'_> {
             let not_restored = |dev: &str, text: String| {
                 Note::new(NoteCode::NotRestored, text)
                     .with("device", dev)
-                    .with("what", "btrfs_seed")
+                    .with("what", WHAT)
             };
             if c.get("seeding").and_then(Value::as_bool) == Some(true) && !is_seed(v, &devs[0]) {
                 notes.push(not_restored(&devs[0], format!("btrfs {id} ({on}) was a seed device, which Linux mounts read-only: it's made as an ordinary btrfs, which it mounts writable unless fstab says ro (btrfstune -S 1, with it unmounted, makes it a seed again)")));
@@ -248,19 +297,62 @@ impl Builder<'_> {
             if let Some(n) = n.filter(|_| under.is_empty()) {
                 notes.push(format!("btrfs {id}: WARNING: it had {n} devices, and the dump has {} of them ({on}): the rest was missing, or is a seed device, which an older bko-holt's dump doesn't say; it's made on what is here alone: {numbers}{profiles}", devs.len()).into());
             }
+            let lost = self
+                .sprout_lost(&devs, &under)
+                .filter(|_| !under.is_empty());
             for (seed, dev) in &under {
                 let is = format!(
                     "btrfs {id} ({on}) is built on the seed device {} (btrfs {seed}), which a restore doesn't make again",
                     said(dev)
                 );
                 if raw.contains(dev) {
-                    notes.push(format!("btrfs {id}: WARNING: it was built on the seed device {}, which comes back as it was, from its image; this one is made on {on} alone, with all the files: {numbers}{profiles}", said(dev)).into());
+                    let with = lost
+                        .as_ref()
+                        .map_or(", with all the files".to_string(), |l| {
+                            format!("; its files: {}", l.why)
+                        });
+                    notes.push(format!("btrfs {id}: WARNING: it was built on the seed device {}, which comes back as it was, from its image; this one is made on {on} alone{with}: {numbers}{profiles}", said(dev)).into());
                 } else if let Some(why) = needed(v, seed, dev) {
-                    problems.push(Problem::new(ProblemCode::Unsupported, format!("{is}, and which can't come back empty: {why}; on the source, change that and take the seed out (btrfs device remove, on the mounted btrfs), then dump and back up again; without the source, the files are in the backup, to be restored by hand")).with("what", "btrfs_seed"));
-                } else if makes && !self.opts.accept_empty.contains(dev) {
-                    problems.push(Problem::new(ProblemCode::OnlyCopy, format!("{is}: all its files would go to {on} alone ({numbers}), {dev} would come back EMPTY, without its label, and what was changed or deleted since {dev} became a seed is on {dev} alone, which a restore onto the source's own disk erases; on the source, take the seed out (btrfs device remove, on the mounted btrfs), then dump and back up again, or give --accept-empty {dev} to restore it so")).with("dev", dev.as_str()).with("type", "btrfs").with("seed_of", id.as_str()));
+                    let files = lost.as_ref().map_or(
+                        "without the source, the files are in the backup, to be restored by hand"
+                            .to_string(),
+                        |l| format!("its files: {}", l.why),
+                    );
+                    problems.push(Problem::new(ProblemCode::Unsupported, format!("{is}, and which can't come back empty: {why}; on the source, change that and take the seed out (btrfs device remove, on the mounted btrfs), then dump and back up again; {files}")).with("what", WHAT));
+                } else if makes
+                    && !names_of(self.layout, dev)
+                        .iter()
+                        .any(|n| self.opts.accept_empty.contains(n))
+                {
+                    let text = match &lost {
+                        None => format!(
+                            "{is}: all its files would go to {on} alone ({numbers}), {dev} would come back EMPTY, without its label, and what was changed or deleted since {dev} became a seed is on {dev} alone, which a restore onto the source's own disk erases; on the source, take the seed out (btrfs device remove, on the mounted btrfs), then dump and back up again, or give --accept-empty {dev} to restore it so"
+                        ),
+                        Some(l) => {
+                            let first = l
+                                .way
+                                .as_deref()
+                                .unwrap_or("back it up another way (or copy off what it holds)");
+                            format!(
+                                "{is}; {}: {dev} would come back EMPTY, without its label, and a restore onto the source's own disk erases what is on it; on the source, {first} and take the seed out (btrfs device remove, on the mounted btrfs), then dump and back up again, or give --accept-empty {dev} to restore it so",
+                                l.why
+                            )
+                        }
+                    };
+                    let mut p = Problem::new(ProblemCode::OnlyCopy, text)
+                        .with("dev", dev.as_str())
+                        .with("type", "btrfs")
+                        .with("seed_of", id.as_str());
+                    if let Some(l) = &lost {
+                        p = p.with("why", l.lack).with("way", l.way.clone());
+                    }
+                    problems.push(p);
                 } else {
-                    notes.push(not_restored(dev, format!("btrfs {id}: WARNING: it was built on the seed device {}, which comes back EMPTY, without its label; all the files go to {on} alone: {numbers}{profiles}", said(dev))));
+                    let files = lost.as_ref().map_or_else(
+                        || format!("all the files go to {on} alone"),
+                        |l| format!("this one is made on {on} alone; its files: {}", l.why),
+                    );
+                    notes.push(not_restored(dev, format!("btrfs {id}: WARNING: it was built on the seed device {}, which comes back EMPTY, without its label; {files}: {numbers}{profiles}", said(dev))));
                 }
             }
             let mixed = strs(c, &["features"]).iter().any(|f| f == "mixed_groups");

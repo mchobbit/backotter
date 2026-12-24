@@ -764,11 +764,15 @@ fn map_disks(layout: &Layout, opts: &Options, system: &System, sys: &Sys) -> Map
     }
     for d in &layout.disks {
         if !d.used {
+            let holds = match super::apart::on_disk(layout, &d.name) {
+                Some(what) => format!("{what}, and a restore makes nothing of it"),
+                None => "nothing".into(),
+            };
             m.notes.push(
                 Note::new(
                     NoteCode::SourceEmpty,
                     format!(
-                        "source disk {} holds nothing; it needs no target",
+                        "source disk {} holds {holds}; it needs no target",
                         d.describe()
                     ),
                 )

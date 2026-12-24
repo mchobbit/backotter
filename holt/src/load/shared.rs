@@ -236,7 +236,7 @@ pub fn let_through_in_order(excluded: &[String], let_through: Vec<String>) -> Ve
 }
 
 /// The path a glob line names: without its `!` and its `/**`.
-fn glob_path(g: &str) -> &str {
+pub(crate) fn glob_path(g: &str) -> &str {
     let p = g.strip_prefix('!').unwrap_or(g);
     p.strip_suffix("/**").unwrap_or(p)
 }

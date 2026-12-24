@@ -878,7 +878,6 @@ pub fn report_only(
         ),
         &out_pools,
     );
-    crate::report::unimported_pool_warnings(sys, &zfs, &[], &[], true);
     let storage = Obj::new()
         .set("disks", disks_json)
         .set("mounts", mounts_json)

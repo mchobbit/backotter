@@ -41,6 +41,21 @@ const TN_CLONED: [&str; 5] = ["audit", "data", "home", "root", "var/log"];
 /// The datasets of a BE that are readonly=on (its root among them, "").
 const TN_RO: [&str; 4] = ["", "conf", "opt", "usr"];
 
+/// The mount table MI with each mount on the one at the nearest directory
+/// above its place, as the kernel has them (not all on /).
+fn on_the_nearest(mi: &str) -> String {
+    let fields = |l: &str| l.split(' ').map(str::to_string).collect::<Vec<_>>();
+    let mut all: Vec<Vec<String>> = mi.lines().map(fields).collect();
+    let at: Vec<(String, String)> = all.iter().map(|m| (m[4].clone(), m[0].clone())).collect();
+    for m in &mut all {
+        let above = at.iter().filter(|(p, _)| crate::mounts::below(p, &m[4]));
+        if let Some((_, id)) = above.max_by_key(|(p, _)| p.len()) {
+            m[1].clone_from(id);
+        }
+    }
+    all.iter().map(|m| m.join(" ") + "\n").collect()
+}
+
 /// `TrueNAS` CE 25.10 as its installer and two updates leave it
 /// (docs/design/truenas.md): Debian 12's os-release, /etc/version, the
 /// middleware's marks; on each boot disk a BIOS boot partition, an ESP
@@ -279,7 +294,7 @@ pub(super) fn truenas(mirror: bool) -> (Tree, FakeRunner) {
         .file("/etc/version", format!("{active}\n"))
         .file("/data/freenas-v1.db", "SQLite format 3\0")
         .file("/usr/local/bin/truenas-grub.py", "#!/usr/bin/python3\n")
-        .file("/proc/self/mountinfo", mi)
+        .file("/proc/self/mountinfo", on_the_nearest(&mi))
         .file("/etc/fstab", "boot-pool/grub\t/boot/grub\tzfs\trelatime,defaults\t0\t0\ntmpfs\t/run/lock\ttmpfs\tdefaults\t0\t0\n")
         .file("/etc/hostid", [0x78u8, 0x56, 0x34, 0x12])
         .file(&format!("/boot/vmlinuz-{TN_KV}"), "k")

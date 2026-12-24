@@ -92,6 +92,47 @@ const PROBERS: &[Prober] = &[
     xfs::external_log,
 ];
 
+/// Whether TY, blkid's name (udev's `ID_FS_TYPE`), is of something that a
+/// prober here looks for.
+fn knows(ty: &str) -> bool {
+    const TYPES: [&str; 27] = [
+        "linux_raid_member",
+        "crypto_LUKS",
+        "DM_verity_hash",
+        "LVM2_member",
+        "zfs_member",
+        "xfs",
+        "ext2",
+        "ext3",
+        "ext4",
+        "jbd",
+        "btrfs",
+        "bcache",
+        "bcachefs",
+        "f2fs",
+        "nilfs2",
+        "jfs",
+        "ufs",
+        "hammer2",
+        "befs",
+        "erofs",
+        "vfat",
+        "ntfs",
+        "exfat",
+        "iso9660",
+        "swap",
+        "swsuspend",
+        "xfs_external_log",
+    ];
+    TYPES.contains(&ty)
+}
+
+/// TY, udev's `ID_FS_TYPE` of a device, if it names something that no prober
+/// here looks for.  (Not a multipath disk's: what is on that is on the map.)
+pub(crate) fn only_udevs(ty: Option<&str>) -> Option<&str> {
+    ty.filter(|t| !t.is_empty() && !knows(t) && *t != "mpath_member")
+}
+
 /// Every signature on the device, most significant first.
 pub fn probe_all(src: &dyn ByteSource) -> Vec<Content> {
     if src.size() == 0 {
@@ -159,6 +200,8 @@ mod tests {
             ),
         ];
         for (want, img) in cases {
+            // (Those two blkid has no name for.)
+            assert_eq!(knows(want), !matches!(want, "redoxfs" | "geli"), "{want}");
             let found = probe_all(&MemSource(img));
             let kinds: Vec<&str> = found.iter().map(|c| c.kind.as_str()).collect();
             assert_eq!(kinds, vec![want]);

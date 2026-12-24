@@ -73,6 +73,11 @@ pub const COMMANDS_MAX: usize = 20_000;
 /// Review").
 pub const SERIAL_TAIL: usize = 6;
 
+/// `only_copy`'s way to keep the files, its phrase as the plan has it.
+fn way_of(x: &plan::Problem) -> Option<String> {
+    x.way.as_deref().map(|w| Clean::line(w, cap::LINE).as_str().to_string())
+}
+
 fn o(s: &str) -> Clean {
     Clean::ours(s)
 }
@@ -914,12 +919,19 @@ impl App {
             let was = p.reformat.iter().find(|r| r.mount == *m).map(|r| fs_name(&r.kind)).unwrap_or_default();
             v.push(s::made_as(Clean::line(m, 64).as_str(), &fs_name(t), &was));
         }
-        // An old pool's device is erased, a boot area not restored; the
-        // rest come back empty.
+        // An old pool's device is erased, a boot area not restored; some come
+        // back without what the backup lacks; the rest come back empty.
         let (boot, rest): (Vec<&String>, Vec<&String>) = self.accept_empty.iter().partition(|d| self.accept_empty_boot.iter().any(|b| b.0 == **d));
-        let (pools, empty): (Vec<&String>, Vec<&String>) = rest.into_iter().partition(|d| self.accept_empty_pools.contains(d));
+        let (pools, rest): (Vec<&String>, Vec<&String>) = rest.into_iter().partition(|d| self.accept_empty_pools.contains(d));
+        let (seeds, rest): (Vec<&String>, Vec<&String>) = rest.into_iter().partition(|d| self.accept_empty_seeds.contains(d));
+        let (part, empty): (Vec<&String>, Vec<&String>) = rest.into_iter().partition(|d| self.accept_empty_part.contains(d));
         v.extend(pools.iter().map(|d| s::pool_is_erased(Clean::line(d, cap::LINE).as_str())));
         v.extend(boot.iter().map(|d| s::boot_area_change(Clean::line(d, cap::LINE).as_str())));
+        v.extend(seeds.iter().map(|d| s::seed_comes_back_empty(Clean::line(d, cap::LINE).as_str())));
+        match part.as_slice() {
+            a if a.len() > 2 => v.push(s::come_back_without(a.len())),
+            a => v.extend(a.iter().map(|d| s::comes_back_without(Clean::line(d, cap::LINE).as_str()))),
+        }
         match empty.as_slice() {
             a if a.len() > 2 => v.push(s::come_back_empty(a.len(), a.iter().all(|x| x.contains('/')))),
             a => v.extend(a.iter().map(|lv| s::comes_back_empty(Clean::line(lv, cap::LINE).as_str()))),
@@ -930,7 +942,7 @@ impl App {
                 Some(i) => format!("Old disk {} ({})", i + 1, disk_name(p.disks[i].source.model.as_deref(), &p.disks[i].source.name)),
                 None => Clean::line(d, NODE_MAX).as_str().to_string(),
             };
-            v.push(s::left_out_change(&name));
+            v.push(s::left_out_change(&name, self.images_on(std::slice::from_ref(d)).as_deref()));
         }
         if !self.keys.is_empty() && self.status.as_ref().is_none_or(|st| !st.work_found()) {
             v.push(s::CHANGE_PASSPHRASE.to_string());
@@ -949,7 +961,8 @@ impl App {
         // content the dump couldn't read, or a raw one with no image in the
         // backup (a raw partition's problem names no `lv`).
         let lv = x.lv.clone().filter(|_| matches!(x.code.as_str(), "lv_unread" | "raw_image_missing"));
-        // The old disks that hold none of the backup: left out on a yes.
+        let lack = plan::Lack::of(x);
+        // The old disks with none of the backup's files: left out on a yes.
         let out = Some(x.disks.clone()).filter(|d| x.code == plan::NOT_IN_BACKUP && !d.is_empty());
         // A filesystem whose files aren't in the backup (its only copy, or
         // nothing bko-holt recognises), or an old pool no backup has: empty
@@ -968,6 +981,9 @@ impl App {
             let g = self.bystander_problem(ui, x);
             self.serials.clear();
             return g;
+        }
+        if out.is_some() {
+            self.know_images(x);
         }
         let fixes = match x.code.as_str() {
             "lv_unread" | "raw_image_missing" if lv.is_some() => vec![(s::BTN_ACCEPT_EMPTY.to_string(), Go::Swap(Step::Review))],
@@ -993,31 +1009,30 @@ impl App {
             what: s::review_problem_what(Clean::line(&x.text, cap::PROBLEM).as_str()),
             why: if plan::ERASE_CODES.contains(&x.code.as_str()) { s::ERASE_PROBLEM_WHY.to_string() } else { s::REVIEW_PROBLEM_WHY.to_string() },
             todo: if lv.is_some() && x.code == "raw_image_missing" {
-                s::RAW_MISSING_TODO
+                s::RAW_MISSING_TODO.to_string()
             } else if lv.is_some() {
-                s::LV_UNREAD_TODO
+                s::LV_UNREAD_TODO.to_string()
             } else if out.is_some() {
-                s::LEAVE_OUT_TODO
+                if x.images.is_empty() { s::LEAVE_OUT_TODO } else { s::LEAVE_OUT_IMAGES_TODO }.to_string()
             } else if luks.is_some() {
-                s::LUKS_UNREAD_TODO
+                s::LUKS_UNREAD_TODO.to_string()
             } else if fs.is_some() && x.unread.is_some() {
-                s::UNREAD_TODO
+                s::UNREAD_TODO.to_string()
             } else if fs.is_some() && x.seed_of.is_some() {
-                s::ONLY_COPY_SEED_TODO
+                s::only_copy_seed_todo(x.why.is_some())
             } else if fs.is_some() && x.code == "only_copy" {
-                s::ONLY_COPY_TODO
+                s::only_copy_todo(lack, way_of(x).as_deref())
             } else if fs.is_some() && x.code == "zfs_stale_pool" {
-                s::ZFS_STALE_POOL_TODO
+                s::ZFS_STALE_POOL_TODO.to_string()
             } else if fs.is_some() && x.code == plan::BOOT_AREA_MISSING && x.why.as_deref() == Some("too_big") {
-                s::BOOT_AREA_TOO_BIG_TODO
+                s::BOOT_AREA_TOO_BIG_TODO.to_string()
             } else if fs.is_some() && x.code == plan::BOOT_AREA_MISSING {
-                s::BOOT_AREA_TODO
+                s::BOOT_AREA_TODO.to_string()
             } else if fs.is_some() {
-                s::FS_UNRECOGNISED_TODO
+                s::FS_UNRECOGNISED_TODO.to_string()
             } else {
-                s::REVIEW_PROBLEM_TODO
-            }
-            .to_string(),
+                s::REVIEW_PROBLEM_TODO.to_string()
+            },
             fixes,
             again: true,
             back: None,
@@ -1048,6 +1063,21 @@ impl App {
                     let g = self.accept_empty(ui, dev.clone(), title, &text, yes);
                     if self.accept_empty.contains(&dev) {
                         self.accept_empty_pools.push(dev);
+                    }
+                    return g;
+                }
+                // (Its device is empty, whatever the backup has.)
+                if x.seed_of.is_some() {
+                    let g = self.accept_empty(ui, dev.clone(), title, &text, yes);
+                    if x.why.is_none() && self.accept_empty.contains(&dev) {
+                        self.accept_empty_seeds.push(dev);
+                    }
+                    return g;
+                }
+                if x.code == "only_copy" && !lack.empties() {
+                    let g = self.accept_empty(ui, dev.clone(), title, &text, yes);
+                    if self.accept_empty.contains(&dev) {
+                        self.accept_empty_part.push(dev);
                     }
                     return g;
                 }
@@ -1083,16 +1113,17 @@ impl App {
             })
         };
         let word = |v: &Option<String>| v.as_deref().map(|v| Clean::line(v, 64).as_str().to_string()).filter(|v| !v.is_empty());
+        let lack = plan::Lack::of(x);
         if let Some(why) = &x.unread {
             let why = Clean::line(why, cap::LINE).as_str().to_string();
             let pool = (x.code == "zfs_stale_pool").then(|| s::old_pool(word(&x.pool).as_deref(), word(&x.guid).as_deref()));
-            (s::UNREAD_TITLE, s::unread(&dev, ty.as_deref(), mount.as_deref(), disk().as_deref(), &why, pool.as_deref()), s::BTN_ERASE_IT)
-        } else if x.code == "only_copy" && x.undated {
-            (s::ONLY_COPY_TITLE, s::only_copy_undated(&dev, ty.as_deref(), mount.as_deref(), disk().as_deref()), s::BTN_ERASE_IT)
+            (s::UNREAD_TITLE, s::unread(lack, &dev, ty.as_deref(), mount.as_deref(), disk().as_deref(), &why, pool.as_deref()), s::BTN_ERASE_IT)
         } else if x.seed_of.is_some() {
-            (s::ONLY_COPY_SEED_TITLE, s::only_copy_seed(&dev), s::BTN_ERASE_IT)
+            (s::ONLY_COPY_SEED_TITLE, s::only_copy_seed(x.why.is_some().then_some(lack), &dev, way_of(x).as_deref()), s::BTN_ERASE_IT)
         } else if x.code == "only_copy" {
-            (s::ONLY_COPY_TITLE, s::only_copy(&dev, ty.as_deref(), mount.as_deref(), disk().as_deref()), s::BTN_ERASE_IT)
+            let words = if x.undated { s::only_copy_undated } else { s::only_copy };
+            let text = words(lack, &dev, ty.as_deref(), mount.as_deref(), disk().as_deref(), way_of(x).as_deref());
+            (s::only_copy_title(lack), text, s::BTN_ERASE_IT)
         } else if x.code == "zfs_stale_pool" {
             let within = x.container.as_deref().map(|c| s::stale_pool_container(c, word(&x.container_at).as_deref()));
             let text = s::zfs_stale_pool(&dev, word(&x.pool).as_deref(), word(&x.guid).as_deref(), word(&x.live_guid).as_deref(), disk().as_deref(), within.as_deref());
@@ -1106,7 +1137,22 @@ impl App {
         }
     }
 
-    /// Whether the old disks DISKS, which hold none of the backup
+    /// Keep what X, `plan::NOT_IN_BACKUP`, says of the images on its disks.
+    pub(crate) fn know_images(&mut self, x: &plan::Problem) {
+        self.leave_out_images.retain(|i| !x.images.iter().any(|n| n.name == i.name));
+        self.leave_out_images.extend(x.images.iter().cloned());
+    }
+
+    /// The names of what the backup has images of on the old disks DISKS;
+    /// None: of nothing there.  (An image whose name is missing: an empty
+    /// list, so that it is still said.)
+    fn images_on(&self, disks: &[String]) -> Option<Vec<String>> {
+        let on: Vec<&plan::Image> = self.leave_out_images.iter().filter(|i| i.disks.iter().any(|d| disks.contains(d))).collect();
+        let named = on.iter().filter(|i| !i.name.is_empty()).map(|i| Clean::line(&i.name, cap::LINE).as_str().to_string());
+        (!on.is_empty()).then(|| named.collect())
+    }
+
+    /// Whether the old disks DISKS, of which the backup has no files
     /// (`plan::NOT_IN_BACKUP`, audit 2026-12-14 A6), are left out of the
     /// restore: asked on its own, the focus on No, Esc No.  Ok(true): left
     /// out (`--leave-out-disk` on every load from now on; their choices on
@@ -1123,7 +1169,7 @@ impl App {
             })
             .collect();
         let os = os.map(|x| Clean::line(x, 32).as_str().to_string());
-        let text = s::leave_out(os.as_deref(), &named);
+        let text = s::leave_out(os.as_deref(), &named, self.images_on(disks).as_deref());
         let mut q = Question::new(Chrome::ours(screen, s::LEAVE_OUT_TITLE), Clean::text(&text, cap::PROBLEM));
         q.yes = o(s::BTN_LEAVE_OUT);
         q.no = o(s::BTN_DONT);
@@ -1146,6 +1192,8 @@ impl App {
                 // of it goes, and Review asks again about what is left.
                 self.accept_empty.clear();
                 self.accept_empty_pools.clear();
+                self.accept_empty_part.clear();
+                self.accept_empty_seeds.clear();
                 self.accept_empty_boot.clear();
                 self.accept_luks_defaults.clear();
                 // What will be written changed: the serials go.

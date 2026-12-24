@@ -19,7 +19,7 @@ use crate::testutil::Tree;
 /// efi-systab.  illumos' own report reads it (`crate::other::illumos`), not
 /// Linux's: a `FakeRunner` answers diskinfo, prtconf, zpool, zfs, beadm and
 /// bootadm.
-fn openindiana(uefi: bool) -> (Tree, FakeRunner) {
+pub(super) fn openindiana(uefi: bool) -> (Tree, FakeRunner) {
     const SOLARIS_ZFS: &str = "6a898cc3-1dd2-11b2-99a6-080020736631";
     const SOLARIS_RESERVED: &str = "6a945a3b-1dd2-11b2-99a6-080020736631";
     const NONE: &str = "00000000-0000-0000-0000-000000000000";

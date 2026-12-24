@@ -369,8 +369,8 @@ hand, then `--only boot`.
   holds itself").
 - `content` is parsed from the superblocks: ext2/3/4 (feature names as
   dumpe2fs prints them, and the RAID stride and stripe width), XFS (as
-  mkfs.xfs/xfs_db name them, and external log devices), btrfs, FAT, exFAT,
-  NTFS, JFS, ISO9660, swap (and hibernation images), LUKS1/2 (cipher, sector
+  mkfs.xfs/xfs_db name them, when it was made, and external log devices),
+  btrfs, FAT, exFAT, NTFS, JFS, ISO9660, swap (and hibernation images), LUKS1/2 (cipher, sector
   size, KDF, data offset; never salts or digests), LVM PVs, md 0.90/1.x
   members, ZFS vdevs.
 - `storage.lvm`: each volume group from its PVs' metadata (extents, PVs,
@@ -386,9 +386,26 @@ hand, then `--only boot`.
   locally), features, the whole vdev tree (log, cache, spare, special and
   dedup vdevs too) and datasets with every local and received property;
   each imported pool's `size`, `allocated` and `free` in bytes (RT10m).
+  A pool of the labels that isn't imported is in no backup, and `load`
+  refuses the dump: `dump` warns of it, with its devices and disks, what
+  else uses or may use them, and the ways out: import it, without mounting
+  it at first (or back it up another way, where a backup of the system
+  hasn't a pool's files or `load` can't make it there again), leave its
+  disks out, or clear its labels, each only where nothing is lost by it
+  (`src/report/zfs.rs` `idle_pool_warnings`).  A device that the pool lost
+  and that holds something else now may still have its labels at the end
+  (`mke2fs` leaves them there): imported, the pool would take it back and
+  write over that, so what is there is to be saved first.  It is known by
+  those labels, as the pool's others name only the top-level vdev they are
+  of, and a former cache or spare device's doesn't say whose it was.  A pool
+  with an imported one's name is said with the same care, to be imported
+  under another.
 - `storage.btrfs`: per filesystem its devices, allocation profiles,
   features, subvolumes (read-only flag and properties), the default
-  subvolume, and quotas with their qgroups.  Single-device filesystems
+  subvolume, and quotas with their qgroups.  A top level that is mounted,
+  but hidden there by another mount, `dump` reads through a read-only mount
+  of its own, and says whether it has files outside its subvolumes
+  (`top_level.own_files`), as no backup has those.  Single-device filesystems
   with one fsid, each directly on a disk or partition (SteamOS's two rootfs
   from one image, a cloned partition or disk), are one entry each, and
   `load` refuses two of them: dump again with `--exclude-disk` naming a
@@ -415,7 +432,27 @@ hand, then `--only boot`.
   kernel's, memory's, the automounter's (autofs) or a nullfs, null or
   lofs mount off Linux.  A mount that is a
   directory of another mount of the same filesystem (a bind) says which
-  (`alias_of`).  An fstab
+  (`alias_of`).  On Linux a mount that another one hides, mounted over it
+  or over a directory above it, says which (`covered_by`: its `target`,
+  `source`, `fstype`, `device`, null where the dump has none, `root`, a
+  btrfs's `subvol`, and `seen` where a backup has files of it all the same:
+  `part` of them, some of its `subvolumes`, or `all`, as it was read at
+  another place, where `load` puts them back).  Where it hasn't all of them
+  `dump` warns of it, and `load` says what comes back, and refuses to erase
+  the only copy, on the source's own disk, unless `--accept-empty` names it
+  (`src/covered.rs`, `src/load/covered.rs`).  Of two mounts at one place
+  each has `covered_by`: null for the one that was seen, `seen` `all` for a
+  hidden one that loses nothing.  Where no other mount has it, one that was
+  seen, and mounted elsewhere too, has null if the order of the mounts makes
+  it look hidden (as `mount --move` can).  `covered_by_recorded`, beside
+  `mounts` in `storage`, is true in every Linux dump that has looked for such
+  mounts: one without `covered_by` there wasn't hidden, or nothing is lost by
+  it.  Of an older dump, which has neither (before 2026-12-24),
+  `load` takes the later one to have been on top, and says so ("as far as
+  this older dump shows").  Where the backup is the system's own
+  partitions (KDE Linux, Tiny Hat, Puppy, EasyOS, Ubuntu Core, ZimaOS,
+  SteamOS), `dump` refuses (exit 3) when another disk is mounted over one of
+  them: the backup would have that disk's files as the system's.  An fstab
   or crypttab tag (`LABEL=`, `PARTLABEL=`, `UUID=`, `PARTUUID=`), or
   udev's /dev/disk/by-label (by-partlabel, by-uuid, by-partuuid) link of
   one, that two or more filesystems or partitions hold names the one the
@@ -485,6 +522,8 @@ hand, then `--only boot`.
   each at the path fstab mounts it (`path`) and where the running system
   has it (`from`), aliases left out; `storage.physical_root` is the one at
   `/`.  On ostree `/` is read from /sysroot and `/home` from /var/home.
+  A mount that another one hides isn't one: its files can't be read there
+  (older dumps than 2026-12-24 have it all the same).
   A raw volume or partition is one of them too (`fstype` `raw`, no `from`):
   its bytes as a sparse image at `path`, which the backup makes; a raw
   volume's SHA-256 may go beside it (`path` and `.sha256`, as `sha256sum`
@@ -523,7 +562,29 @@ hand, then `--only boot`.
   refuses a layout with an LV nothing read unless `--accept-empty VG/LV`
   lets it come back empty.
   A guest's volume group straight on an active LV, with no LV of its own
-  active, makes that LV raw too.
+  active, makes that LV raw too.  On a system whose backup is its own
+  partitions (KDE Linux, Tiny Hat, Puppy, EasyOS, Ubuntu Core), such an image
+  is all that a backup has of a data disk: where a filesystem was mounted
+  beside the LV, `load` refuses that disk, as it would come back empty, until
+  `--leave-out-disk` names it; the image isn't written then
+  (`src/load/unbacked.rs`).  A partition of your own on the system's disk
+  (KDE Linux, Tiny Hat, Ubuntu Core) isn't in the backup either, mounted or
+  not: it comes back empty, `dump` warns of it, and `load` refuses to erase it
+  on the source's own disk unless `--accept-empty` names it, whatever its type
+  (another system's ESP too, one in LUKS, on LVM or on md, and a LUKS
+  container that wasn't open); there it takes the partition's name too, or
+  that of a container, LV or array on it, for all that is on that.  A
+  filesystem there of a type that `load` can't make (UFS, erofs) is refused on
+  any disk, as on other systems, and `--accept-empty` lets it be left empty.  What
+  nothing here recognises (BitLocker, ReiserFS, HFS+) has `unrecognised` in
+  its entry then, with the name udev or its mount has for it (`type`, or
+  null), which a blank partition hasn't.  (A partition of swap's or a reserved
+  type has it only where udev names what is there; closed LUKS on one is
+  refused too, unless crypttab opens it for swap.)  Beside SteamOS's `load`
+  only warns of one, and refuses a type that it can't make (`src/load/apart.rs`).  On any system a whole disk without
+  a partition table has `unrecognised` too, where udev names what is on it:
+  `dump` warns that no backup has that, and a restore needs no target for the
+  disk, so it doesn't erase it.
 - `boot`: which loader boots the machine and why (`loader.evidence`), the
   UEFI boot entries with device paths decoded, tied to partitions and kept
   raw (`load_option_hex`), the ESPs' files, GRUB's config, grubenv,
@@ -625,6 +686,27 @@ filesystem) is left as before; one it writes but makes no filesystem on
 directory, or a btrfs subvolume the dump doesn't list, gets a note; a
 filesystem mounted whole at two paths is restored at the one that holds
 its files only, the other left out of the restore (`src/load/unlisted.rs`).
+
+A filesystem that another mount hid at one place (a second disk mounted
+over /srv, with fstab's line for the first at /srv/data), but that was
+mounted at another one too, where the backup read it, is mounted at that
+one for the restore, and at its hidden place what was seen there, whatever
+fstab has at the two: every file goes back onto the filesystem that it
+came from.  The restored fstab stays the source's, so the restored system
+mounts it where fstab says.  Where the boot stage needs what fstab has at
+the hidden place (/boot, an ESP, /usr, /etc), that is mounted there too,
+with its own files.  What was seen there is left out of the restore then,
+and a WARNING names the disk that comes back without it, and says how to
+have it there again.  One that --reformat makes another type is mounted
+only where fstab has it: a note says what goes where, and how to have its
+own files on it again (`src/load/elsewhere.rs`).
+
+When the plan is done, `load` has a last look at it: at each place where the
+backup has files of a filesystem that the format stage makes anew, and at where
+the restore puts those.  Where they go back onto it from none of these places,
+or go onto another one, a WARNING says so, unless another note does, with where
+they are in the backup; nothing in the plan changes for it
+(`src/load/landing.rs`).
 
 On an ostree system (a dump with `boot.ostree`) the tree is fstab's, as on
 any other: the physical root at the target, with /boot, the ESP, /home and

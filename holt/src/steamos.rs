@@ -694,9 +694,15 @@ fn active(sys: &Sys, unit: &str) -> bool {
 }
 
 /// boot.steamos for a running `SteamOS` system: OS is os-release's ID, DISKS
-/// the dump's.  None when this isn't `SteamOS`, or `/` isn't on rootfs-A or
-/// rootfs-B (said).
-pub(crate) fn read(sys: &Sys, os: Option<&str>, disks: &[Value]) -> Option<Dump> {
+/// the dump's; OWN tells whether another disk is over one of the eight, which
+/// refuses the dump (`refusal`).  None when this isn't `SteamOS`, or `/` isn't
+/// on rootfs-A or rootfs-B (said).
+pub(crate) fn read(
+    sys: &Sys,
+    os: Option<&str>,
+    disks: &[Value],
+    own: &crate::covered::OwnPlaces<'_>,
+) -> Option<Dump> {
     if os != Some(OS_ID) {
         return None;
     }
@@ -826,7 +832,7 @@ pub(crate) fn read(sys: &Sys, os: Option<&str>, disks: &[Value]) -> Option<Dump>
         .set("sync_trigger_slot", sync.filter(|t| !t.is_empty()))
         .set("rauc_active", rauc)
         .set("atomupd_active", atomupd);
-    let json = Obj::new()
+    let mut json = Obj::new()
         .set("self", slf.as_str())
         .set("other", oth)
         .set("roles", roles.iter().map(Role::json).collect::<Vec<_>>())
@@ -882,6 +888,10 @@ pub(crate) fn read(sys: &Sys, os: Option<&str>, disks: &[Value]) -> Option<Dump>
         })
         .collect();
     sources.sort_by(|a, b| a.path.cmp(&b.path));
+    let refusals = own.refusals("SteamOS", &sources);
+    if !refusals.is_empty() {
+        json.put("refusals", refusals);
+    }
     Some(Dump {
         json,
         sources,
@@ -1021,6 +1031,17 @@ fn read_slot<'a>(
         profiles,
         top_level,
     }
+}
+
+/// Why a dump can't be used, when it's `SteamOS`'s and refused.
+pub(crate) fn refusal(v: &Value) -> Option<String> {
+    let r: Vec<&str> = v
+        .at(&["boot", "steamos", "refusals"])
+        .and_then(Value::as_array)?
+        .iter()
+        .filter_map(Value::as_str)
+        .collect();
+    (!r.is_empty()).then(|| r.join("; "))
 }
 
 /// BOOT (the dump's boot section) with boot.steamos in it and the other

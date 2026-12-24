@@ -1075,11 +1075,7 @@ pub fn plan_doc(
             .map(|d| {
                 let largest = super::fit::largest(v, &d.name).map(|(name, _, bytes)| {
                     let at = super::fit::mount_of(v, &name);
-                    let used_bytes = layout
-                        .arr(&["storage", "mounts"])
-                        .iter()
-                        .find(|m| at.is_some() && m.get_str("target") == at.as_deref())
-                        .and_then(|m| m.get_u64("used_bytes"))
+                    let used_bytes = super::fit::used_at_mount(v, &name)
                         .or_else(|| super::fit::used_beyond_mounts(v, &name));
                     Obj::new()
                         .set("partition", name.as_str())
@@ -1896,6 +1892,41 @@ mod tests {
             .iter()
             .filter_map(|p| p.get_str("code").map(str::to_string))
             .collect()
+    }
+
+    /// The largest partition's mount and space in use are those of a place where
+    /// it was seen.  Where another mount hid it, the dump has the size of that:
+    /// hidden everywhere, how full it was isn't known.
+    #[test]
+    fn the_largest_partition_isnt_as_full_as_what_hid_it() {
+        let t = rescue("json-hidden");
+        let sys = sys_of(&t);
+        let mount = |at: &str, used: u64, over: &str| {
+            let of = r#""source": "/dev/vda3", "device": "vda3", "fstype": "btrfs", "root": "/""#;
+            format!(
+                r#"{{"target": "{at}", {of}, "size_bytes": 14178844672, "used_bytes": {used}{over}}}"#
+            )
+        };
+        let over = r#", "covered_by": {"target": "/a", "source": "/dev/x1", "fstype": "ext4", "device": null, "root": "/", "seen": "all"}"#;
+        let largest = |mounts: &[String]| {
+            let dump = sample::fittable();
+            let (before, rest) = dump.split_once("\"mounts\": [").unwrap();
+            let (_, after) = rest.split_once(']').unwrap();
+            let mounts = mounts.join(", ");
+            let dump = format!("{before}\"backup_sources\": [], \"mounts\": [{mounts}]{after}");
+            let (_, doc, _) = plan(&dump, &["--map", "vda=vdb", "--json"], &sys);
+            let of = doc.arr_at(&["disks"])[0].at(&["source", "largest"]);
+            let of = of.unwrap();
+            let at = of.get_str("mount").map(str::to_string);
+            (at, of.get_u64("used_bytes"))
+        };
+        let (hidden, seen) = (mount("/a", 7, over), mount("/mnt/b", 9, ""));
+        for mounts in [[hidden.clone(), seen.clone()], [seen, hidden.clone()]] {
+            assert_eq!(largest(&mounts), (Some("/mnt/b".to_string()), Some(9)));
+        }
+        assert_eq!(largest(&[hidden]), (Some("/a".to_string()), None));
+        let told = largest(&[mount("/a", 7, "")]);
+        assert_eq!(told, (Some("/a".to_string()), Some(7)));
     }
 
     /// Every field of the plan document, in the spec's order, and what text

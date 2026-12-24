@@ -509,7 +509,17 @@ fn btrfs_mounts_under_another_mount() {
             .dir("/srv")
             .dir("/opt")
             .file("/etc/one", "");
-        let mut r = super::bios_btrfs_runner().with("btrfs qgroup show -p -r -e --raw /", qgroups);
+        // (dump's own mount of a top level that another hides.)
+        let own = "/run/bko-holt/btrfs-b0b1b2b3-b4b5-b6b7-b8b9-babbbcbdbebf";
+        let mut r = super::bios_btrfs_runner()
+            .with("btrfs qgroup show -p -r -e --raw /", qgroups)
+            .with(
+                &format!("mount -t btrfs -o ro,noexec,nodev,nosuid,subvolid=5 /dev/vda6 {own}"),
+                "",
+            )
+            .with(&format!("umount {own}"), "")
+            .with(&format!("btrfs property get -t s {own}"), "ro=false\n")
+            .with(&format!("btrfs property get -t i {own}"), "");
         for (at, name) in [("/srv", "@upper"), ("/opt", "@rootfs")] {
             r = r
                 .with(

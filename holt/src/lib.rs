@@ -18,6 +18,7 @@ pub(crate) mod boot;
 pub(crate) mod bootcode;
 pub mod bugreport;
 pub mod bytes;
+pub(crate) mod covered;
 // D9 (RustAudit1): the parsers fed truncated and bit-flipped samples.
 #[cfg(test)]
 mod d9;
@@ -211,6 +212,7 @@ pub fn dump_with(
         .or_else(|| zimaos::refusal(&v))
         .or_else(|| easyos::refusal(&v))
         .or_else(|| sysupdate::refusal(&v))
+        .or_else(|| steamos::refusal(&v))
         .or_else(|| deepin::refusal(&v))
         .or_else(|| report::refusal(&v))
         .or_else(|| sys.source().and_then(|s| report::tree_bes_refusal(s, &v)))

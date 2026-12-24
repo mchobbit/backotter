@@ -768,7 +768,8 @@ adopts), into `runs/t2g-S/gate/selftest/early.json`, and the gate child takes it
 attempt 1 when its tree is that one (path and digest), else runs it as before.  A run that
 stops meanwhile keeps nothing, and a gate child that never runs leaves no tree.
 P2's run in a synthetic world (`tests/fixtures/p2/world.py`: a temporary checkout
-with every cell, fixture forks for BKO_GIT, both hosts' facts and seeded rows).
+with every cell, estimates of its own, fixture forks for BKO_GIT, both hosts' facts and
+seeded rows).
 `T2_GOLDEN=bless` rewrites the plan form's golden files in
 `tests/fixtures/p2/golden/`.
 

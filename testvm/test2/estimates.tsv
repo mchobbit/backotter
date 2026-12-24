@@ -212,7 +212,7 @@ gate	gate:loop:linux@chopin	0.00	1800	0.05	-	test2.md GateTest2 Cost: slow part 
 gate	gate:loop:linux@cinqcent	0.00	1800	0.05	-	test2.md GateTest2 Cost: slow part ~30-35 min per host
 gate	gate:loop:sparse@chopin	0.00	900	0.05	-	cheap.md (a): sparse-rt.sh 10-20 min per filesystem (est.)
 gate	gate:loop:sparse@cinqcent	0.00	900	0.05	-	cheap.md (a): sparse-rt.sh 10-20 min per filesystem (est.)
-gate	gate:selftest	0.00	60	0.00	-	t2 self-test and drive.py --self-test: about a minute (est.)
+gate	gate:selftest	0.00	960	0.00	-	the Mac, busy, 2026-12-23: 822 to 1,107 s (t2 self-test, six runs at 16 test files at once)
 guest	guest:aerynos	1.80	108	0.00	-	test2.md GuestTest2 Cost: 1.26 + ~0.5 for checks
 guest	guest:alpine324	1.80	108	0.00	-	test2.md GuestTest2 Cost: 1.26 + ~0.5 for checks
 guest	guest:alpine325	3.30	198	0.00	-	as guest:alpine324 (1.8) + 1.5 for a new guest's smoke backup, until measured

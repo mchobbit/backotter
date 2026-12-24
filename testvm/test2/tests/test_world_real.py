@@ -1,24 +1,33 @@
 """The synthetic world of tests/fixtures/p2/world.py copies files of the real tree (REAL), for the
-planner's tests to run on the real policy and estimates.  An edit of one moves no cell's key there:
-test_report.py's goldens hold those keys, and gate-nothing-due.json was blessed again 26 times in
-five weeks for an edit of classes.json and nothing else.  No host."""
+planner's tests to run on the real policy.  An edit of one moves no cell's key there: test_report.py's
+goldens hold those keys, and gate-nothing-due.json was blessed again 26 times in five weeks for an
+edit of classes.json and nothing else.  Nor does another figure in the real tree (FIGURES) change a
+golden: the world's estimates are its own, and the real ones are held here.  No host."""
 
 import json
 import os
+import re
 import shutil
 import sys
 import tempfile
 import unittest
+from unittest import mock
 
 HERE = os.path.dirname(os.path.abspath(__file__))
 # (the farm these tests model, not the live table: test_plan.py says why)
 os.environ.setdefault("BKO_HOSTS_JSON", os.path.join(HERE, "farm", "hosts.json"))
 sys.path.insert(0, os.path.dirname(HERE))
+sys.path.insert(0, HERE)
 sys.path.insert(0, os.path.join(HERE, "fixtures", "p2"))
 
+import test_report             # noqa: E402 - its goldens
 import world                   # noqa: E402
+from t2lib import estimates, plan   # noqa: E402
 
+REPO = os.path.dirname(os.path.dirname(os.path.dirname(HERE)))
 CLASSES = "testvm/test2/classes.json"
+FIGURES = {"testvm/test2/estimates.tsv": r"(?m)(?<=\t)[\d.]+(?=\t|$)", "testvm/holttest1d/ram-sizes.tsv": r"(?m)(?<=\t)[\d.]+(?=\t|$)",
+           "testvm/stictest1/README.md": r"(?<=[a-z0-9] )\d+(?=[,.]\s)"}      # (its estimates: "arch 137, ...")
 WORDS = ("GateTest2 plan", "SticTest2 rel4 plan", "HoltTest2 plan", "GuestTest2 plan", "ImgTest2 plan")
 
 
@@ -50,6 +59,40 @@ class RealFiles(unittest.TestCase):
         after = self.keys()
         self.assertEqual(sorted(c for c in before if after.get(c) != before[c]), [])
         self.assertEqual(sorted(after), sorted(before))
+
+    def test_other_figures_change_no_golden(self):
+        """test_report's goldens hold in a world made of a tree whose every estimate and RAM size is another."""
+        d = tempfile.mkdtemp(prefix="t2-world-wt-")
+        self.addCleanup(shutil.rmtree, d, True)
+        for rel in sorted({*world.REAL, *FIGURES}):
+            os.makedirs(os.path.dirname(os.path.join(d, rel)), exist_ok=True)
+            shutil.copy(os.path.join(REPO, rel), os.path.join(d, rel))
+        for rel, figure in FIGURES.items():
+            with open(os.path.join(REPO, rel), encoding="utf-8") as f:
+                text, n = re.subn(figure, lambda m: f"{float(m[0]) * 1.13 + 1:.{len(m[0].partition('.')[2])}f}", f.read())
+            self.assertGreater(n, 80, rel)
+            world.write(d, rel, text)
+        for g in world.stic_guests():
+            world.write(d, f"testvm/stictest1/{g}/check.sh", "")
+        res = unittest.TestResult()
+        with mock.patch.object(world, "WT", d), mock.patch.object(test_report, "BLESS", False):
+            unittest.defaultTestLoader.loadTestsFromTestCase(test_report.Golden).run(res)
+        self.assertGreater(res.testsRun, 5)
+        self.assertEqual([str(t) for t, _ in res.failures + res.errors], [])
+
+
+class RealEstimates(unittest.TestCase):
+    def test_every_cell_has_one(self):
+        """A row in the real estimates.tsv, or for a SticTest check the README's figure: else its estimate is
+        the default, 5 gm.  The slow gate layers have rows for world.HOSTS only.  (The goldens showed a cell
+        without one while the world had the real file.)"""
+        ctx = plan.Ctx(REPO, hosts=list(world.HOSTS), facts={}, ledger=[], copy_preview={"id": "x", "dirty": {}, "commit": None}, options={})
+        names = plan.known_names(ctx)
+        cells = [f"{fam}:{n}" for fam in ("gate", "stic", "guest", "img") for n in names[fam] if n.partition("@")[2] in ("", *world.HOSTS)] \
+            + [f"holt:{g}" for g in names["holt"]["sources"]] + [f"holt:{g}+{v}" for v, gs in names["holt"]["variants"].items() for g in gs]
+        est = estimates.Estimator({}, estimates.load_tsv(estimates.default_tsv_path(REPO)), ctx.drive.readme_estimates())
+        self.assertGreater(len(cells), 350)
+        self.assertEqual([c for c in cells if est.cell(c)["src"] == "default"], [])
 
 
 if __name__ == "__main__":

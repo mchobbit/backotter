@@ -3192,7 +3192,7 @@ mod tests {
             // Nor where a step writes it to a file.
             let mut cmd = Cmd::write_file("/run/bko-holt/a.sh", format!("-r '{repo}'"));
             cmd.repo = Some(repo.into());
-            let shown = shown.replace("<password>", "REDACTED:r");
+            let shown = shown.replace("<password>", "REDACTED");
             let json = cmd_json(&cmd);
             assert_eq!(json.get_str("stdin"), Some(&*format!("-r {shown}")));
         }

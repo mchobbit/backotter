@@ -7399,7 +7399,7 @@ fn no_step_shows_the_repositorys_password() {
         ),
         (
             "rclone::smb,host=hyrule,pass=Tr1f@0rce w1sdom:castle",
-            "rclone::smb,host=hyrule,pass=REDACTED:castle",
+            "rclone::smb,host=hyrule,pass=REDACTED",
         ),
     ];
     let dump = |guest: &str| {

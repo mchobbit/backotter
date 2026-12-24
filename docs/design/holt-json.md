@@ -2026,28 +2026,25 @@ in the environment, in a document or in an event.  Only their paths do.
    shell's `'...'`, a JSON string of either) ends at its closing quote,
    so a password typed with a space or a quote in it is redacted whole.
    So is one with a `/`, `#` or `?` in it, where a URL's server part
-   ends, and its start where Go says what is wrong with it (`invalid
-   port ":…" after host`, `invalid URL escape "%…"`; review of QA 30).
-   Where no quotes say where such a URL ends (an archiver's error), all
-   that may be its password goes, to the last `@` in the line.  Load's own
-   lines don't depend on that: an address load knows (`--repo`'s value
-   among the arguments, in a step's command and in its reason) is redacted
-   by itself before it goes into one, whatever its form.  Only what is
-   shown is: the archiver is given it as it is, and `plan_sha256` is of
-   that.
-   A mistyped port with no `@` after it is no password, and stays
-   (`https://nas:80OO/castle`); so do a remote's or a bucket's name and
-   folder (`rclone:gdrive:me@home`, `b2:bucket:me@home`), which have none
-   but in an rclone remote's options (`pass=`, a URL's).
-   An argument that is an address, however
-   mistyped (`res:https://`), is redacted whole in `last-load.json`, as
-   is one in several arguments (a password with a space, no quotes around
-   it): to the last `@` that may end its password, in `https://nas:80/a@b`
-   too, which may be a server, its port and a folder, and which load's
-   output has as given.  So is, in the archiver's errors there, what it
-   took for the server and the folder of a password with an `@` and then
-   a `/` in it (`lookup ss: no such host` for `p@ss/w0rd`).  The whole
-   rule is in one place, `redact/address.rs`.
+   ends: all from its first `:` to the last `@` before the URL's end goes,
+   and what Go says is wrong with it (`invalid port ":…" after host`,
+   `invalid URL escape "%…"`; review of QA 30).  With no quotes a URL ends
+   at white space.  Load's own lines don't depend on that: an address load
+   knows (`--repo`'s value among the arguments, in a step's command and in
+   its reason) is redacted by itself before it goes into one, and in an
+   archiver's words its password goes wherever it stands as in the address
+   (`:PASSWORD@`; `plan::KNOWN`).
+   Only what is shown is: the archiver is given it as it is, and
+   `plan_sha256` is of that.
+   The rule for an address load knows is in `redact/address.rs` and guesses
+   nothing: from the `:` after the login name to the last `@`, and from a
+   `pass=` or `secret=` in it to its end.  So a folder with an `@` after a
+   port goes too (`https://nas:80/me@home` is `https://nas:REDACTED@home`);
+   a remote's or a bucket's name and folder (`rclone:gdrive:me@home`,
+   `b2:bucket:me@home`) and `sftp:HOST:/me@home` stay.  `last-load.json`
+   has the run's arguments and its error output so.  Of arguments load
+   refuses it, and load's message, have the flags' names and the .json
+   layout only: any other may be a password.
    The plan text mode prints has it `REDACTED` too: whoever runs its
    commands by hand puts it back.
 10. **Core dumps:** under `--json` bko-holt sets `RLIMIT_CORE` to 0 for
@@ -3438,33 +3435,16 @@ once.
   with more columns), each list of options (`a=b,c`) is.  load's own
   output and log hide the same (Common rules).
 - The password in an address among the reported run's own arguments is
-  `REDACTED` wherever the report, its summary or its notes have it,
-  `--no-redact` or not (`redact::Passwords`; review of QA 30).  It is
-  found by its place, after the login name and before the server, after
-  its option's name for an rclone remote's (`pass=`), and wherever the
-  address stands as it was given; and
-  never replaced as a word: one that is a word of the report's too would
-  be told by the gaps.  So is its start, as far as it is named, where a
-  URL's server part, or what Go quotes of a URL, ends at
-  a `/`, `#` or `?`: the archivers and ssh then take the login name for
-  the server, and digits for its port (`connect to host USER port 1234`).
-  An address that can be read in two ways (`https://nas:80/a@b`: a login
-  and its password, or a server, its port and a folder) is read in both,
-  and the summary doesn't print what that teaches.  `--repo`'s value may
-  lack its scheme, or a slash of it (`zelda:PASSWORD@hyrule:/castle`,
-  `https:/zelda:...`).  In the `command:` line and the plan's, the value
-  of a flag load doesn't know (`-p PASSWORD`) and a second layout file are
-  `REDACTED`, unless it is a `.json` file, a device or an address with its
-  scheme; so are they where load refuses them.
-- A repository's login name, server or folder, or a relative key file's
-  name, that is a word of bko-holt's help or of the dump's is replaced
-  only where it stands as that (`restic@`, `//repo.`, `'storage'`,
-  `--ssh-key disk`; review of QA 30): `restic-bko`, `--repo` and the JSON
-  keys stay.  Those three do too for an sftp repository's login name and
-  server, a log's `OPENDAL_USER=restic` among them, which are replaced
-  wherever else they are a word (`authentication failures for restic`).
-  The names a certificate error lists (`valid for A, not B`) are
-  hostnames, the server's own.
+  `REDACTED` in the report, `--no-redact` or not, by the rule for an
+  address load knows ("Secrets", above; `redact::address::Known`): in what
+  the run said, wherever it stands as in its address (`:PASSWORD@`), never
+  as a word, as one that is a word of the report's too would be told by the
+  gaps.  So an archiver may still name a piece of a password it took for a
+  server (`lookup ss: no such host` for `p@ss/w0rd`), and in a file of
+  another run's (`--attach`, `--stderr`) a password with a space, or in an
+  address without `://`, isn't seen.  The `command:` line of a run whose
+  arguments load refused has the flags' names and the .json layout only, and
+  the report no plan of it.
 
 ## What each screen needs, and where it comes from
 

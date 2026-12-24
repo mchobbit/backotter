@@ -133,9 +133,9 @@ CL8 first.
     source's own disk) is a plan problem, `only_copy`, unless
     `--accept-empty DEV` names it (`only_copy_problems`); since 2026-12-24
     so is one that another mount hid, and on KDE Linux, Tiny Hat and Ubuntu
-    Core a mounted partition of the user's own on the system's disk.
-    One that an earlier restore made there isn't refused where something
-    tells it from the dump's own (its creation time, a btrfs's
+    Core a mounted partition of the user's own on the system's disk, of any
+    type.  One that an earlier restore made there isn't refused where
+    something tells it from the dump's own (its creation time, a btrfs's
     generation), however much space each uses.
   - zvols: "made empty; archivers back up files, not zvols", a note
     (`load/commands.rs:5016-5030`, `make_dataset`).

@@ -18,7 +18,7 @@
 //!     (the user's calls), one that was mounted but that another mount hid,
 //!     or whose rest no backup has (its note is load/covered.rs's), and on
 //!     KDE Linux, Tiny Hat and Ubuntu Core one on the system's own disk that
-//!     was mounted outside its tree (`extra_partition`);
+//!     was mounted outside its tree, whatever its type (`extra_partition`);
 //!   - an exported ZFS pool under an imported pool's name but with another
 //!     GUID (nothing restores it, commands.rs's WARNING note): where a
 //!     target this run wipes holds its label right now, or, for a pool on
@@ -39,7 +39,8 @@
 //! another mount hid, mounted but not read, is load/covered.rs's.  An ESP is
 //! left to the boot stage, which puts the boot loader back into it (an
 //! unmounted one is the rule on Proxmox, `TrueNAS` and a mirror's other
-//! ESPs); an fstab one that wasn't mounted is said by the dump.
+//! ESPs), but for another system's beside an own tree (`extra_esp`); an
+//! fstab one that wasn't mounted is said by the dump.
 
 use super::codes::{Note, NoteCode, Problem, ProblemCode};
 use super::commands::{Builder, Built};
@@ -132,7 +133,7 @@ pub(crate) fn outside(layout: &Layout) -> Vec<String> {
     let devs = source_devices(layout);
     let files = tree_devices(layout);
     let of_tree = |d: &str| !holds_no_source(layout, &files, d);
-    let lost = mounted_outside(layout);
+    let lost = mounted_outside(layout, false);
     let empty = |d: &str| {
         let d = [d.to_string()];
         holds_no_source(layout, &devs, &d[0])
@@ -223,9 +224,9 @@ fn in_an_image(layout: &Layout, raw: &[String], dev: &str, depth: usize) -> bool
 /// The filesystems that were mounted when an own-tree system's dump was made
 /// but that no source of the backup is on: the devices of each (a btrfs's
 /// all), and where it was mounted.  Not one that was read at the tree's own
-/// place (load/covered.rs), or that is inside a raw volume's image, nor an ESP
-/// (the module doc).
-fn mounted_outside(layout: &Layout) -> Vec<(Vec<String>, Vec<String>)> {
+/// place (load/covered.rs), or that is inside a raw volume's image; an ESP
+/// only with ESPS (the module doc).
+fn mounted_outside(layout: &Layout, esps: bool) -> Vec<(Vec<String>, Vec<String>)> {
     let v = &layout.v;
     let sources = source_devices(layout);
     let raw = raw_volumes(layout);
@@ -240,7 +241,7 @@ fn mounted_outside(layout: &Layout) -> Vec<(Vec<String>, Vec<String>)> {
         if devs.iter().any(|d| sources.contains(d))
             || hidden.has_read(v, &devs)
             || devs.iter().all(|d| in_an_image(layout, &raw, d, 0))
-            || crate::covered::is_esp(v, e)
+            || (crate::covered::is_esp(v, e) && !esps)
         {
             continue;
         }
@@ -252,19 +253,38 @@ fn mounted_outside(layout: &Layout) -> Vec<(Vec<String>, Vec<String>)> {
     out
 }
 
+/// Whether SRC is a disk or partition of the disk that the tree of a system is
+/// on that has partitions of the user's own beside it (`TAKES_EXTRA`).
+fn beside_the_tree(layout: &Layout, src: &str) -> bool {
+    own_tree(&layout.v).is_some_and(|(os, _)| TAKES_EXTRA.contains(&os))
+        && disk_of(layout, src)
+            .is_some_and(|d| !holds_no_source(layout, &tree_devices(layout), &d.name))
+}
+
 /// Where SRC was mounted when the dump was made, if it is a partition of the
-/// user's own on the disk of a system that has some beside its tree's
-/// (`TAKES_EXTRA`): no backup of that system ever has its files.
+/// user's own on the system's disk (`beside_the_tree`): no backup of that
+/// system ever has its files.
 fn extra_partition(layout: &Layout, src: &str) -> Option<Vec<String>> {
-    let takes = own_tree(&layout.v).is_some_and(|(os, _)| TAKES_EXTRA.contains(&os));
-    let disk = disk_of(layout, src).filter(|_| takes)?;
-    if holds_no_source(layout, &tree_devices(layout), &disk.name) {
+    let esp = layout.device(src).is_some_and(is_esp);
+    if !beside_the_tree(layout, src) || (esp && !extra_esp(layout, src)) {
         return None;
     }
-    let mut outside = mounted_outside(layout).into_iter();
+    let mut outside = mounted_outside(layout, true).into_iter();
     outside
         .find(|(on, _)| on.iter().any(|d| d == src))
         .map(|(_, at)| at)
+}
+
+/// Whether SRC is an ESP beside the system's own on its disk
+/// (`beside_the_tree`), mounted or not: another system's, which the boot stage
+/// puts nothing back into.
+fn extra_esp(layout: &Layout, src: &str) -> bool {
+    let esp = |x: &str| layout.device(x).is_some_and(is_esp);
+    let own = source_devices(layout);
+    esp(src)
+        && beside_the_tree(layout, src)
+        && !own.iter().any(|x| x == src)
+        && own.iter().any(|x| esp(x))
 }
 
 /// The LV that SRC is, as VG/LV; None: it isn't one.
@@ -300,6 +320,8 @@ const LEFT_EMPTY: [&str; 2] = ["ntfs", "exfat"];
 const FOUND: &str = ", as the dump found it";
 /// It may be that one, or one that an earlier restore made in its place.
 const UNSURE: &str = " (or one that a restore has made there since: it doesn't show which)";
+/// It is a FAT beside an own tree, where a restore puts nothing.
+const WITH_FILES: &str = ", with files on it";
 
 /// What `only_copy` says of the filesystem C of the dump, of type TY and
 /// missing from the backup as LACK says, where DEV holds one of its type and
@@ -316,7 +338,7 @@ const UNSURE: &str = " (or one that a restore has made there since: it doesn't s
 ///     one;
 ///   - bcachefs: its internal UUID, which format can't choose;
 ///   - NTFS and exFAT: load makes none;
-///   - FAT: nothing, but one without files holds nothing to lose.
+///   - FAT: nothing, but one that load made beside an own tree has no files.
 ///
 /// Where that can't tell, it is taken for C, and the text says so.  Of one
 /// that was mounted nowhere, only an ext, XFS or btrfs: the note alone says
@@ -355,6 +377,7 @@ fn as_dumped(
         "ntfs" | "exfat" => Some(FOUND),
         "vfat" | "msdos" => match crate::fatfs::Volume::open(dev).and_then(|v| v.read_dir(None)) {
             Ok(files) if files.is_empty() => None,
+            Ok(_) if lack == Lack::OwnTree => Some(WITH_FILES),
             _ => Some(UNSURE),
         },
         "f2fs" | "nilfs2" | "jfs" => Some(UNSURE),
@@ -452,14 +475,19 @@ impl Unbacked {
             }
             None => (String::new(), String::new()),
         };
+        // (Mounted, one beside an own tree is in no backup either: `extra`.)
+        let tree = own_tree(&layout.v);
+        let and = tree.map_or_else(String::new, |(os, tree)| {
+            format!(", and the backup of {os} is its own tree, {tree}")
+        });
         Self {
             dev: src.to_string(),
             mount,
             lack: Lack::Unmounted,
             why: format!(
-                "it was mounted nowhere when the dump was made{line}, so no backup of files has what is on it: this is its only copy, and the restore would erase it and make it anew, EMPTY"
+                "it was mounted nowhere when the dump was made{line}{and}, so no backup of files has what is on it: this is its only copy, and the restore would erase it and make it anew, EMPTY"
             ),
-            way: Some("mount it".to_string()),
+            way: tree.is_none().then(|| "mount it".to_string()),
             accepted: "with it made anew empty",
         }
     }
@@ -470,16 +498,27 @@ impl Unbacked {
         let (os, tree) = own_tree(&layout.v).unwrap_or_default();
         let mut fstab = layout.arr(&["storage", "fstab"]).iter();
         let line = fstab.find(|e| s(e, "resolves_to").as_deref() == Some(src));
+        let ty = layout.content(src).and_then(|c| s(c, "type"));
+        let (then, accepted) = if ty.is_some_and(|t| LEFT_EMPTY.contains(&t.as_str())) {
+            ("leave its partition EMPTY", "with its partition left empty")
+        } else if extra_esp(layout, src) {
+            (
+                "make it anew, EMPTY, so that a system that starts from it wouldn't any more",
+                "with it made anew empty",
+            )
+        } else {
+            ("make it anew, EMPTY", "with it made anew empty")
+        };
         Self {
             dev: src.to_string(),
             mount: line.and_then(|e| s(e, "file")).unwrap_or_default(),
             lack: Lack::OwnTree,
             why: format!(
-                "the backup of {os} is its own tree, {tree}, so no backup of files has what is on it, though it was mounted at {} when the dump was made: this is its only copy, and the restore would erase it and make it anew, EMPTY",
+                "the backup of {os} is its own tree, {tree}, so no backup of files has what is on it, though it was mounted at {} when the dump was made: this is its only copy, and the restore would erase it and {then}",
                 at.join(", ")
             ),
             way: None,
-            accepted: "with it made anew empty",
+            accepted,
         }
     }
 }
@@ -550,8 +589,6 @@ pub(crate) fn only_copy_problems(
             Lack::Unmounted => " and",
             _ => ", then dump and",
         };
-        // (Mounted, one beside an own tree is in no backup either: `extra`.)
-        let helps = x.lack != Lack::Unmounted || own_tree(&layout.v).is_none();
         let todo = match &x.way {
             Some(way) => format!(
                 "{way}{then} back up again (or copy off what it holds) before restoring onto {on}, or give --accept-empty {src} to restore {accepted}"
@@ -574,7 +611,7 @@ pub(crate) fn only_copy_problems(
             .with("type", ty.as_str())
             .with("mount", x.mount.as_str())
             .with("why", x.lack.as_str())
-            .with("way", x.way.clone().filter(|_| helps)),
+            .with("way", x.way.clone()),
         );
     }
     out
@@ -889,15 +926,15 @@ impl Builder<'_> {
         self.layout.content(dev).is_some_and(|c| {
             let ty = s(c, "type").unwrap_or_default();
             let left = LEFT_EMPTY.contains(&ty.as_str());
+            let extra = || extra_partition(self.layout, dev).is_some();
             let hidden = || {
                 (left || FILLED.contains(&ty.as_str()))
                     && disk_of(self.layout, dev).is_some()
                     && self.is_hidden(dev)
             };
             self.unbacked(dev, c)
-                .is_some_and(|(_, _, mounted)| {
-                    !mounted || extra_partition(self.layout, dev).is_some()
-                })
+                .is_some_and(|(_, _, mounted)| !mounted || extra())
+                || (left && extra())
                 || hidden()
         })
     }
@@ -966,7 +1003,7 @@ impl Builder<'_> {
         } else {
             ("their", "their targets", "the disks")
         };
-        let mut lost = mounted_outside(self.layout);
+        let mut lost = mounted_outside(self.layout, false);
         lost.retain(|(on, _)| self.layout.on_disks(&on[0], &names, 0));
         let lost: Vec<String> = lost
             .iter()
@@ -1022,12 +1059,13 @@ impl Builder<'_> {
         // starts at its start) is what holds the files, as the dump has it.
         // An ESP: the boot stage puts the boot loader back into it
         // (Proxmox's, TrueNAS's, a mirror's other ESPs are mounted nowhere
-        // as a rule).
+        // as a rule), but not into another system's beside an own tree.
         let held = d
             .get("holders")
             .and_then(Value::as_array)
             .is_some_and(|a| !a.is_empty());
-        if held || d.get("esp_image").is_some() || is_esp(d) {
+        let left_to_boot = is_esp(d) && !extra_esp(self.layout, src);
+        if held || d.get("esp_image").is_some() || left_to_boot {
             return None;
         }
         let mounted_at = |n: &str| -> Option<Vec<String>> {
@@ -1112,8 +1150,14 @@ impl Builder<'_> {
     /// A WARNING note, `not_restored`, for SRC (content C) when `unbacked`
     /// finds no backup source has it.  Format comes here for each device of
     /// a btrfs of several: a mounted one with an LV among them is said once,
-    /// the others named.
+    /// the others named.  Of an NTFS or exFAT format says it itself.
     pub(crate) fn unbacked_note(&mut self, src: &str, c: &Value) {
+        if s(c, "type").is_some_and(|t| LEFT_EMPTY.contains(&t.as_str())) {
+            if let Some(at) = extra_partition(self.layout, src) {
+                self.unbacked.push(Unbacked::extra(self.layout, src, &at));
+            }
+            return;
+        }
         let Some((devs, at, mounted)) = self.unbacked(src, c) else {
             return;
         };
@@ -1145,14 +1189,25 @@ impl Builder<'_> {
             .filter(|e| s(e, "resolves_to").is_some_and(|r| devs.contains(&r)))
             .filter_map(|e| Some((s(e, "file")?, s(e, "options").unwrap_or_default())))
             .collect();
-        let (why, what, how) = match own_tree(&self.layout.v) {
-            Some((os, tree)) if mounted => (
+        // (Mounted, it would be in no backup of such a system either.)
+        let own = own_tree(&self.layout.v);
+        let (and, how) = match own {
+            Some((os, tree)) => (
+                format!("the backup of {os} is its own tree, {tree}"),
+                "back it up another way",
+            ),
+            None => (
+                String::new(),
+                "mount it and back up again (or back it up another way)",
+            ),
+        };
+        let (why, what) = match own {
+            Some(_) if mounted => (
                 format!(
-                    "it was mounted at {} when the dump was made, but the backup of {os} is its own tree, {tree}",
+                    "it was mounted at {} when the dump was made, but {and}",
                     at.join(", ")
                 ),
                 "not_in_tree",
-                "back it up another way",
             ),
             _ => {
                 let line = match fstab.first() {
@@ -1169,12 +1224,17 @@ impl Builder<'_> {
                     }
                     None => String::new(),
                 };
+                let and = own.map_or_else(String::new, |_| format!(", and {and}"));
                 (
-                    format!("it was mounted nowhere when the dump was made{line}"),
+                    format!("it was mounted nowhere when the dump was made{line}{and}"),
                     "unmounted_fs",
-                    "mount it and back up again (or back it up another way)",
                 )
             }
+        };
+        let if_used = if extra_esp(self.layout, src) {
+            "if another system starts from it"
+        } else {
+            "if it holds data"
         };
         let lost = if mounted {
             extra_partition(self.layout, src).map(|at| Unbacked::extra(self.layout, src, &at))
@@ -1185,7 +1245,7 @@ impl Builder<'_> {
             self.unbacked.extend(lost);
         }
         let text = format!(
-            "{shown}: WARNING: its {ty}{label}{too} is made anew, EMPTY: {why}, so no backup of files has what was on it, and whatever the target holds there is erased; if it holds data, {how} before restoring onto that disk"
+            "{shown}: WARNING: its {ty}{label}{too} is made anew, EMPTY: {why}, so no backup of files has what was on it, and whatever the target holds there is erased; {if_used}, {how} before restoring onto that disk"
         );
         let mut n = Note::new(NoteCode::NotRestored, text)
             .with("device", src)

@@ -480,22 +480,39 @@ fn a_mounted_lv_outside_an_own_tree_is_said_to_come_back_empty() {
     }
 }
 
-/// Of one that was mounted nowhere the words are as they were.
+/// One that was mounted nowhere is to be mounted, but on a system whose backup
+/// is its own tree: that would have none of its files either.
 #[test]
 fn an_unmounted_filesystem_is_to_be_mounted() {
     let kde = kdelinux::kdelinux_tree(true);
     let deb = machine("not-in-backup-unmounted", "", "");
-    for (t, r, disk) in [
-        (kde, kdelinux::kdelinux_runner(), "nvme0n1"),
-        (deb, FakeRunner::default(), "sda"),
+    let tree =
+        ", and the backup of KDE Linux is its own tree, the btrfs top level and the ESP only";
+    for (t, r, disk, and, way) in [
+        (
+            kde,
+            kdelinux::kdelinux_runner(),
+            "nvme0n1",
+            tree,
+            "back it up another way",
+        ),
+        (
+            deb,
+            FakeRunner::default(),
+            "sda",
+            "",
+            "mount it and back up again (or back it up another way)",
+        ),
     ] {
         data_disk(&t, "sdk", (8, 160), &mbr_disk(&ext4(0x33, "old")));
         let b = planned_on(&run(&t, true, r), disk);
         let n = not_restored(&b);
         assert_eq!(n.len(), 1, "{disk}: {:?}", b.notes);
         assert_eq!(n[0].str_field("what"), Some("unmounted_fs"), "{disk}");
-        let way = "; if it holds data, mount it and back up again (or back it up another way) before restoring onto that disk";
-        assert!(n[0].text.ends_with(way), "{disk}: {}", n[0].text);
+        let says = format!(
+            ": it was mounted nowhere when the dump was made{and}, so no backup of files has what was on it, and whatever the target holds there is erased; if it holds data, {way} before restoring onto that disk"
+        );
+        assert!(n[0].text.ends_with(&says), "{disk}: {}", n[0].text);
     }
 }
 
@@ -3845,9 +3862,10 @@ fn fat_with(files: &[Node]) -> Vec<u8> {
 }
 
 /// What `only_copy` says of a filesystem that a target holds: that it is the
-/// dump's, or that it may be.
+/// dump's, that it may be, and that it is a FAT with files on it.
 const FOUND: &str = ", as the dump found it";
 const UNSURE: &str = " (or one that a restore has made there since: it doesn't show which)";
+const WITH_FILES: &str = ", with files on it";
 
 /// A filesystem as the dump found it and as a target holds it: the type it is
 /// mounted as, the two, a field that an older dump doesn't have, and what is
@@ -4263,8 +4281,141 @@ fn an_extra_partition_on_the_systems_disk_is_refused_in_place() {
     }
 }
 
-/// One that wasn't mounted is refused as it was, and one that a share hid as
-/// the extra partition it is.  A data disk's is left out with its disk
+/// One of any type, and another system's ESP: refused where the target holds
+/// the dump's own, or a FAT with files on it, in words for what becomes of it.
+/// An empty FAT and one that a restore has made since keep their note alone.
+#[test]
+fn an_extra_partition_of_any_type_is_refused_in_place() {
+    const EMPTY: &str = "make it anew, EMPTY; ";
+    const ESP_EMPTY: &str =
+        "make it anew, EMPTY, so that a system that starts from it wouldn't any more; ";
+    const LEFT: &str = "leave its partition EMPTY; ";
+    // The filesystem's type, what is on it at the dump and at the restore, what
+    // is said of it (none: it isn't refused), and what becomes of it.
+    type Case<'a> = (&'a str, Vec<u8>, Vec<u8>, Option<&'a str>, &'a str);
+    let made = 1_765_000_000;
+    let (xfs, btrfs) = (|used| xfs_of(made, used), btrfs_of);
+    let files = || fat_with(&[file("a.txt", "mine")]);
+    let none = || fat_with(&[]);
+    let plain: Vec<Case<'_>> = vec![
+        ("xfs", xfs(900), xfs(800), Some(FOUND), EMPTY),
+        (
+            "btrfs",
+            btrfs(51234, 9000),
+            btrfs(51240, 8000),
+            Some(FOUND),
+            EMPTY,
+        ),
+        ("btrfs", btrfs(51234, 9000), btrfs(9, 9000), None, EMPTY),
+        ("ntfs3", ntfs(), ntfs(), Some(FOUND), LEFT),
+        ("exfat", exfat(), exfat(), Some(FOUND), LEFT),
+        ("vfat", files(), files(), Some(WITH_FILES), EMPTY),
+        ("vfat", files(), none(), None, EMPTY),
+    ];
+    let esps: Vec<Case<'_>> = vec![
+        ("vfat", files(), files(), Some(WITH_FILES), ESP_EMPTY),
+        ("vfat", files(), none(), None, ESP_EMPTY),
+    ];
+    for (ty, cases) in [(LINUX, plain), (crate::parttable::ESP, esps)] {
+        for (os, disk, t) in that_take_extra() {
+            let dev = extra_of(&t, disk, Some("/media/mine"), [ty, "ext4"], &cases[0].1);
+            let n = dev.trim_start_matches(disk).trim_start_matches('p');
+            let mi = std::fs::read_to_string(t.p("/proc/self/mountinfo")).unwrap();
+            let disks = [(disk, "vdc")];
+            let (on, args) = (itself(&t, &disks), in_place(&disks));
+            for (i, (fs, was, now, says, then)) in cases.iter().enumerate() {
+                let what = format!("{os}: {fs} {i}");
+                let line = |ty: &str| format!("- {ty} /dev/{dev} ");
+                t.file("/proc/self/mountinfo", mi.replace(&line("ext4"), &line(fs)));
+                std::fs::write(t.p(&format!("/dev/{dev}")), was).unwrap();
+                let v = dump_of_os(os, &t);
+                assert_eq!(dump_refused(&v), None, "{what}");
+                std::fs::write(on.p(&format!("/dev/vdc{n}")), now).unwrap();
+                let p = only_copies(&v, &on, &args, &[]);
+                assert_eq!(p.len(), usize::from(says.is_some()), "{what}: {p:?}");
+                for (p, says) in p.iter().zip(says) {
+                    let is = format!(
+                        " is on /dev/vdc{n} right now{says}, but the backup of {os} is its own tree, "
+                    );
+                    let then = format!(
+                        "though it was mounted at /media/mine when the dump was made: this is its only copy, and the restore would erase it and {then}back it up another way"
+                    );
+                    let starts = p.text.starts_with(&format!("{dev}: its "));
+                    assert!(starts && p.text.contains(&is), "{what}: {}", p.text);
+                    assert!(p.text.contains(&then), "{what}: {}", p.text);
+                    assert_eq!(why_and_way(p), ("own_tree", None), "{what}");
+                    let field = p.str_field("dev").zip(p.str_field("target"));
+                    assert_eq!(field, Some((dev.as_str(), "vdc")), "{what}");
+                    let given = problems(&v, &on, &args, &["--accept-empty", &dev]);
+                    assert!(
+                        !given.iter().any(|p| p.text.contains(&dev)),
+                        "{what}: {given:?}"
+                    );
+                }
+                // The note, on any disk.
+                let layout = Layout::from_json(v).unwrap();
+                let notes = plan_on(&layout, &disks).notes;
+                let of_it = |n: &&String| n.starts_with(&format!("{dev}: "));
+                let notes: Vec<&String> = notes.iter().filter(of_it).collect();
+                assert_eq!(notes.len(), 1, "{what}: {notes:?}");
+                let ends = match (*then, ty) {
+                    (LEFT, _) => "isn't restored by BackOtter; the partition is left empty",
+                    (_, LINUX) => {
+                        "is erased; if it holds data, back it up another way before restoring onto that disk"
+                    }
+                    _ => {
+                        "is erased; if another system starts from it, back it up another way before restoring onto that disk"
+                    }
+                };
+                assert!(notes[0].ends_with(ends), "{what}: {}", notes[0]);
+            }
+        }
+    }
+}
+
+/// Another system's ESP that wasn't mounted has the note, as the boot stage
+/// puts nothing back into it.  It is another's where the backup has an ESP of
+/// that disk: the system's own has no such note.
+#[test]
+fn another_systems_esp_is_said_to_come_back_empty() {
+    for (os, disk, t) in that_take_extra() {
+        let fs = fat_with(&[file("a.txt", "mine")]);
+        let dev = extra_of(&t, disk, None, [crate::parttable::ESP, "vfat"], &fs);
+        let mut v = dump_of_os(os, &t);
+        let disks = [(disk, "vdc")];
+        let p = only_copies(&v, &itself(&t, &disks), &in_place(&disks), &[]);
+        assert_eq!(p.len(), 0, "{os}: {p:?}");
+        let notes = |v: &Value| {
+            let layout = Layout::from_json(v.clone()).unwrap();
+            not_restored(&plan_on(&layout, &disks))
+        };
+        let all = notes(&v);
+        assert_eq!(whats(&all), [("unmounted_fs", dev.as_str())], "{os}");
+        let (_, tree) = crate::load::unbacked::own_tree(&v).unwrap();
+        assert_eq!(
+            all[0].text,
+            format!(
+                "{dev}: WARNING: its vfat \"OLD\" is made anew, EMPTY: it was mounted nowhere when the dump was made, and the backup of {os} is its own tree, {tree}, so no backup of files has what was on it, and whatever the target holds there is erased; if another system starts from it, back it up another way before restoring onto that disk"
+            )
+        );
+        let esps: Vec<String> = Layout::from_json(v.clone())
+            .unwrap()
+            .disks
+            .iter()
+            .flat_map(|d| &d.parts)
+            .filter(|p| [crate::parttable::ESP, "0xef"].contains(&p.ptype.as_str()))
+            .map(|p| p.name.clone())
+            .collect();
+        let Some(Value::Arr(own)) = v.at_mut(&["storage", "backup_sources"]) else {
+            panic!()
+        };
+        own.retain(|b| !esps.iter().any(|e| b.get_str("device") == Some(e)));
+        assert!(!whats(&notes(&v)).contains(&("unmounted_fs", &dev)), "{os}");
+    }
+}
+
+/// One that wasn't mounted is refused too, in words that don't say to mount it
+/// and back up again, and one that a share hid as the extra partition it is.  A data disk's is left out with its disk
 /// (`disk_not_in_backup`).  One mounted at a place of the tree's own was read
 /// there: it isn't refused, but the system's partition under it is.
 /// `SteamOS` keeps its warning, and the dump refuses the disk of the others.
@@ -4284,11 +4435,24 @@ fn an_extra_partition_is_refused_for_what_it_is() {
             assert_eq!(why_and_way(&p), ("unmounted", None), "{os}");
         }
         let p = of(&v, &t, disk);
+        let (_, tree) = crate::load::unbacked::own_tree(&v).unwrap();
+        let but = format!(
+            "it was mounted nowhere when the dump was made, and the backup of {os} is its own tree, {tree}, so no backup of files has what "
+        );
         assert!(
             p.len() == 1
                 && p[0].starts_with(&format!("{dev}: its ext4 \"mine\" is on /dev/vdc"))
-                && p[0].contains(" but it was mounted nowhere when the dump was made, so no backup of files has what is on it: this is its only copy, and the restore would erase it and make it anew, EMPTY; mount it and back up again (or copy off what it holds) before restoring onto /dev/vdc, or give --accept-empty "),
+                && p[0].ends_with(&format!(" right now, as the dump found it, but {but}is on it: this is its only copy, and the restore would erase it and make it anew, EMPTY; back it up another way (or copy off what it holds), then give --accept-empty {dev} to restore onto /dev/vdc with it made anew empty")),
             "{os}: {p:?}"
+        );
+        let layout = Layout::from_json(v).unwrap();
+        let notes = not_restored(&plan_on(&layout, &disks));
+        assert_eq!(whats(&notes), [("unmounted_fs", dev.as_str())], "{os}");
+        assert_eq!(
+            notes[0].text,
+            format!(
+                "{dev}: WARNING: its ext4 \"mine\" is made anew, EMPTY: {but}was on it, and whatever the target holds there is erased; if it holds data, back it up another way before restoring onto that disk"
+            )
         );
     }
     for (os, disk, t) in that_take_extra() {

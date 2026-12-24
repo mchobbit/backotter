@@ -188,7 +188,7 @@ impl BlockDev {
     }
 }
 
-fn kind_of(name: &str) -> Kind {
+pub(crate) fn kind_of(name: &str) -> Kind {
     let prefix = |p: &str| {
         name.starts_with(p)
             && name[p.len()..]

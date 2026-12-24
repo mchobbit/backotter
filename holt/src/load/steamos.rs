@@ -683,7 +683,11 @@ impl Builder<'_> {
             system.push(d.name.clone());
             for p in d.parts.iter().filter(|p| !roles.contains(&p.name)) {
                 // The verity ones are refused above.
-                if let Some(ty) = s(&p.content, "type").filter(|ty| ty != "swap") {
+                let unknown = || super::apart::unknown(self.layout, &p.name);
+                if let Some(ty) = s(&p.content, "type")
+                    .or_else(unknown)
+                    .filter(|ty| ty != "swap")
+                {
                     parts.push(format!("{} ({ty})", p.name));
                 }
             }

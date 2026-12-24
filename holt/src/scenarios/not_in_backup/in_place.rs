@@ -24,8 +24,11 @@ fn started_from(t: &Tree, partuuid: &str) {
 const KDES_ESP: &str = "1b5f04ed-e731-4ac6-933e-83ff25657722";
 const MINE: &str = "5a5a5a5a-1111-4222-8333-444455556666";
 
+/// The UUID of a LUKS container there.
+pub(super) const ID: &str = "5d1e0000-0000-4000-8000-00000000abcd";
+
 /// The warnings of dump V that are about DEV.
-fn warned(v: &Value, dev: &str) -> Vec<String> {
+pub(super) fn warned(v: &Value, dev: &str) -> Vec<String> {
     let mut w = warning_texts(v);
     w.retain(|w| w.contains(dev));
     w
@@ -450,7 +453,6 @@ fn kde_linuxs_esp_is_the_one_its_loader_was_started_from() {
 /// target, or remade there with another UUID, nothing is refused.
 #[test]
 fn a_partition_in_luks_beside_an_own_tree_is_refused_by_its_container() {
-    const ID: &str = "5d1e0000-0000-4000-8000-00000000abcd";
     let header = |id: &str| crate::probe::luks::sample::luks2(id, "");
     let mut inside = vec![0u8; 64 * MIB];
     put(&mut inside, 0, &ext4(0x66, "mine"));

@@ -1,0 +1,500 @@
+// ---- what load makes nothing of beside an own tree (load/apart.rs) ----
+//
+// The fourth review of 2026-12-24: beside KDE Linux's, Tiny Hat's or Ubuntu
+// Core's tree a partition that no probe knows (BitLocker, ReiserFS, HFS+), or
+// a LUKS container that nothing had opened, was erased in place with exit 0,
+// and the dump hadn't a word of it.
+
+use super::in_place::{ID, warned};
+use super::*;
+use crate::load::{EXIT_OK, EXIT_PLAN_PROBLEMS};
+use crate::parttable::BIOS_BOOT;
+use crate::probe::{luks, md, misc};
+
+const BASIC: &str = "ebd0a0a2-b9e5-4433-87c0-68b6b72699c7";
+const HFS: &str = "48465300-0000-11aa-aa11-00306543ecac";
+/// What the text says of one that is known by more than its place.
+const FOUND: &str = ", as the dump found it";
+
+/// The start of a BitLocker volume, of a ReiserFS and of an HFS+.
+fn bitlocker() -> Vec<u8> {
+    let mut b = vec![0u8; 512];
+    b[..11].copy_from_slice(b"\xeb\x58\x90-FVE-FS-");
+    b[510..].copy_from_slice(&[0x55, 0xaa]);
+    b
+}
+
+fn reiserfs() -> Vec<u8> {
+    let mut b = vec![0u8; 0x1003d];
+    b[0x10034..].copy_from_slice(b"ReIsEr2Fs");
+    b
+}
+
+fn hfsplus() -> Vec<u8> {
+    let mut b = vec![0u8; 1028];
+    b[1024..].copy_from_slice(&[b'H', b'+', 0, 4]);
+    b
+}
+
+/// udev's record that partition DEV of DISK holds TYPE.
+fn udev_says(t: &Tree, disk: &str, dev: &str, ty: &str) {
+    let nr = std::fs::read_to_string(t.p(&format!("/sys/block/{disk}/{dev}/dev"))).unwrap();
+    let data = format!("/run/udev/data/b{}", nr.trim());
+    t.file(&data, format!("E:ID_FS_TYPE={ty}\n"));
+}
+
+/// The entry of partition DEV in dump V.
+fn entry<'v>(v: &'v Value, dev: &str) -> &'v Value {
+    let mut parts = v.arr_at(&["storage", "disks"]).iter();
+    parts
+        .find_map(|d| {
+            let mut parts = d.arr_at(&["partitions"]).iter();
+            parts.find(|p| p.get_str("name") == Some(dev))
+        })
+        .unwrap()
+}
+
+/// The notes of `load` in plan B that are about DEV.
+fn noted(v: &Value, on: &Tree, args: &[String], dev: &str) -> Vec<String> {
+    let args: Vec<&str> = args.iter().map(String::as_str).collect();
+    let (_, text) = load(v, on, &args);
+    let of = |l: &&str| l.contains(&format!("- {dev}: ")) && !l.contains("right now");
+    let l = text.lines().filter(of);
+    l.map(|l| l.trim_start_matches(['#', ' ', '-']).to_string())
+        .collect()
+}
+
+/// The number of partition DEV of DISK.
+fn number<'d>(dev: &'d str, disk: &str) -> &'d str {
+    dev.trim_start_matches(disk).trim_start_matches('p')
+}
+
+/// Whatever load makes nothing of there: the dump warns of it, load refuses to
+/// erase it where it is, `--accept-empty` goes on, and on another disk load
+/// says that it comes back empty.
+#[test]
+fn a_partition_that_load_leaves_empty_beside_an_own_tree_is_refused_in_place() {
+    // What it is, by udev; the partition's type and what is on it.
+    type Case<'a> = (&'a str, &'a str, Vec<u8>);
+    // What the dump says it holds, what a target holds and what the note says
+    // that it held; why nothing had read it.
+    type Said<'a> = (&'a str, &'a str, &'a str, &'a str);
+    const NOWHERE: &str = "it was mounted nowhere when the dump was made";
+    let erofs = || misc::sample::erofs(16, 12, "e");
+    let raid = || md::sample::v1(64 * MIB, 4096, "nas:0", 1, 0, 0);
+    let named = |n: &str| {
+        (
+            format!("{n} that nothing had mounted"),
+            format!("something that bko-holt doesn't recognise ({n}, by the dump) is on"),
+        )
+    };
+    let (bl, hp) = (named("BitLocker"), named("hfsplus"));
+    let cases: [(Case<'_>, Said<'_>); 7] = [
+        (
+            ("BitLocker", BASIC, bitlocker()),
+            (&bl.0, &bl.1, "BitLocker", NOWHERE),
+        ),
+        (
+            ("hfsplus", HFS, hfsplus()),
+            (&hp.0, &hp.1, "hfsplus", NOWHERE),
+        ),
+        (
+            ("", LINUX, reiserfs()),
+            (
+                "something that bko-holt doesn't recognise and that nothing had mounted",
+                "something that bko-holt doesn't recognise is on",
+                "something that bko-holt doesn't recognise",
+                NOWHERE,
+            ),
+        ),
+        (
+            ("crypto_LUKS", LINUX, luks::sample::luks2(ID, "")),
+            (
+                "a LUKS container that wasn't open",
+                "its LUKS container is on",
+                "",
+                "it wasn't open when the dump was made",
+            ),
+        ),
+        (
+            ("linux_raid_member", LINUX, raid()),
+            (
+                "a member of an md array that wasn't running",
+                "its member of an md array is on",
+                "a member of an md array",
+                "its array wasn't running when the dump was made",
+            ),
+        ),
+        (
+            ("ufs", LINUX, ufs::sample::image("u")),
+            (
+                "ufs that nothing had mounted",
+                "its ufs is on",
+                "ufs",
+                NOWHERE,
+            ),
+        ),
+        (
+            ("erofs", LINUX, erofs()),
+            (
+                "erofs that nothing had mounted",
+                "its erofs is on",
+                "erofs",
+                NOWHERE,
+            ),
+        ),
+    ];
+    for ((what, ty, fs), (holds, there, held, why)) in cases {
+        let unknown = there.starts_with("something");
+        for (os, disk, t) in that_take_extra() {
+            let dev = extra_of(&t, disk, None, [ty, ""], &fs);
+            if !what.is_empty() {
+                udev_says(&t, disk, &dev, what);
+            }
+            let v = dump_of_os(os, &t);
+            assert_eq!(dump_refused(&v), None, "{os} {what}");
+            let (_, tree) = crate::load::unbacked::own_tree(&v).unwrap();
+            let own = format!("the backup of {os} is its own tree, {tree}");
+            assert_eq!(
+                warned(&v, &dev),
+                [format!(
+                    "{dev} holds {holds}: no backup of files has what is on it, and a restore leaves its partition empty; if it holds data, back it up another way ({own})"
+                )]
+            );
+            let is = entry(&v, &dev).get("unrecognised");
+            let is = is.map(|u| u.get_str("type").unwrap_or_default());
+            assert_eq!(is, unknown.then_some(what), "{os}");
+
+            let n = number(&dev, disk);
+            let disks = [(disk, "vdc")];
+            let (on, args) = (itself(&t, &disks), in_place(&disks));
+            let p = only_copies(&v, &on, &args, &[]);
+            assert_eq!(p.len(), 1, "{os} {what}: {p:?}");
+            let is = if unknown { "" } else { FOUND };
+            assert_eq!(
+                p[0].text,
+                format!(
+                    "{dev}: {there} /dev/vdc{n} right now{is}, but {why}, and {own}, so no backup of files has what is on it: this is its only copy, and the restore would erase it and leave its partition EMPTY; back it up another way (or copy off what it holds), then give --accept-empty {dev} to restore onto /dev/vdc with its partition left empty"
+                )
+            );
+            assert_eq!(why_and_way(&p[0]), ("unmounted", None), "{os} {what}");
+            assert_eq!(p[0].str_field("type"), Some(what), "{os}");
+            let accept = ["--accept-empty", dev.as_str()];
+            let given = problems(&v, &on, &args, &accept);
+            assert!(!given.iter().any(|p| p.text.contains(&dev)), "{given:?}");
+            if os == "KDE Linux" {
+                let args: Vec<&str> = args.iter().map(String::as_str).collect();
+                assert_eq!(load(&v, &on, &args).0, EXIT_PLAN_PROBLEMS, "{what}");
+                let (code, text) = load(&v, &on, &[&args[..], &accept].concat());
+                assert_eq!(code, EXIT_OK, "{what}: {text}");
+            }
+
+            // Another disk: the note alone.
+            let blank = rescue(&["vdc"]);
+            let map = ["--map".to_string(), format!("{disk}=vdc")];
+            assert_eq!(only_copies(&v, &blank, &map, &[]).len(), 0, "{os} {what}");
+            let given = problems(&v, &blank, &map, &accept);
+            assert!(!given.iter().any(|p| p.text.contains(&dev)), "{given:?}");
+            let notes = noted(&v, &blank, &map, &dev);
+            if held.is_empty() {
+                assert_eq!(notes.len(), 1, "{os}: {notes:?}");
+                let todo = format!("; back it up another way ({own})");
+                assert!(notes[0].ends_with(&todo), "{notes:?}");
+            } else {
+                assert_eq!(
+                    notes,
+                    [format!(
+                        "{dev}: WARNING: it held {held}, and comes back EMPTY: {why}, and {own}, so no backup of files has what was on it, and whatever the target holds there is erased; if it holds data, back it up another way before restoring onto that disk"
+                    )]
+                );
+            }
+
+            // As a restore left it, or with something else made there since.
+            if os != "KDE Linux" && !what.is_empty() {
+                continue;
+            }
+            let at = on.p(&format!("/dev/vdc{n}"));
+            for now in [vec![0u8; 64 * MIB], ext4(0x77, "since")] {
+                std::fs::write(&at, now).unwrap();
+                assert_eq!(only_copies(&v, &on, &args, &[]).len(), 0, "{os} {what}");
+            }
+        }
+    }
+}
+
+/// One that was mounted has its warning as left out of the tree, and load says
+/// where.
+#[test]
+fn a_mounted_partition_of_an_unknown_type_beside_an_own_tree_is_refused_in_place() {
+    for (os, disk, t) in that_take_extra() {
+        let at = Some("/media/mine");
+        let dev = extra_of(&t, disk, at, [LINUX, "hfsplus"], &hfsplus());
+        let v = dump_of_os(os, &t);
+        let said = warned(&v, &dev);
+        assert!(
+            said.len() == 1 && said[0].contains("/media/mine"),
+            "{os}: {said:?}"
+        );
+        let (_, tree) = crate::load::unbacked::own_tree(&v).unwrap();
+        let own = format!("the backup of {os} is its own tree, {tree}");
+        let n = number(&dev, disk);
+        let disks = [(disk, "vdc")];
+        let (on, args) = (itself(&t, &disks), in_place(&disks));
+        let p = only_copies(&v, &on, &args, &[]);
+        assert_eq!(p.len(), 1, "{os}: {p:?}");
+        assert_eq!(
+            p[0].text,
+            format!(
+                "{dev}: something that bko-holt doesn't recognise (hfsplus, by the dump) is on /dev/vdc{n} right now, but {own}, so no backup of files has what is on it, though it was mounted at /media/mine when the dump was made: this is its only copy, and the restore would erase it and leave its partition EMPTY; back it up another way (or copy off what it holds), then give --accept-empty {dev} to restore onto /dev/vdc with its partition left empty"
+            )
+        );
+        assert_eq!(why_and_way(&p[0]), ("own_tree", None), "{os}");
+        let accept = ["--accept-empty", dev.as_str()];
+        let given = problems(&v, &on, &args, &accept);
+        assert!(!given.iter().any(|p| p.text.contains(&dev)), "{given:?}");
+        let map = ["--map".to_string(), format!("{disk}=vdc")];
+        assert_eq!(
+            noted(&v, &rescue(&["vdc"]), &map, &dev),
+            [format!(
+                "{dev}: WARNING: it held hfsplus, and comes back EMPTY: it was mounted at /media/mine when the dump was made, but {own}, so no backup of files has what was on it, and whatever the target holds there is erased; if it holds data, back it up another way before restoring onto that disk"
+            )]
+        );
+    }
+}
+
+/// A dump from before it said what no probe knows: load looks at the target,
+/// so it is refused in place all the same; onto another disk nothing tells it
+/// from a blank one.
+#[test]
+fn an_older_dumps_unknown_partition_is_seen_on_the_target() {
+    for (os, disk, t) in that_take_extra() {
+        let dev = extra_of(&t, disk, None, [BASIC, ""], &bitlocker());
+        let mut v = dump_of_os(os, &t);
+        let all = v.compact();
+        let old = all.replace(r#","unrecognised":{"type":null}"#, "");
+        assert_ne!(old, all, "{os}");
+        v = crate::json::parse(&old).unwrap();
+        let disks = [(disk, "vdc")];
+        let (on, args) = (itself(&t, &disks), in_place(&disks));
+        let p = only_copies(&v, &on, &args, &[]);
+        assert_eq!(p.len(), 1, "{os}: {p:?}");
+        let n = number(&dev, disk);
+        let start =
+            format!("{dev}: something that bko-holt doesn't recognise is on /dev/vdc{n} right now");
+        assert!(p[0].text.starts_with(&start), "{os}: {p:?}");
+        let accept = ["--accept-empty", dev.as_str()];
+        let given = problems(&v, &on, &args, &accept);
+        assert!(!given.iter().any(|p| p.text.contains(&dev)), "{given:?}");
+        let map = ["--map".to_string(), format!("{disk}=vdc")];
+        let blank = rescue(&["vdc"]);
+        let given = problems(&v, &blank, &map, &[]);
+        assert!(!given.iter().any(|p| p.text.contains(&dev)), "{given:?}");
+        assert_eq!(noted(&v, &blank, &map, &dev), Vec::<String>::new());
+    }
+}
+
+/// A partition that is blank, or there for something else, is as it was: no
+/// word of it in the dump or the plan.
+#[test]
+fn a_blank_or_reserved_partition_beside_an_own_tree_is_not_said() {
+    let junk = vec![0x5au8; 64 << 10];
+    let erased = vec![0xffu8; usize::try_from(SECTORS).unwrap() * 512];
+    let cases: [(&str, &str, &[u8]); 9] = [
+        ("blank", LINUX, &[]),
+        ("erased flash", LINUX, &erased),
+        ("blank basic data", BASIC, &[]),
+        (
+            "Microsoft reserved",
+            "e3c9e316-0b5c-4db8-817d-f92df00215ae",
+            &junk,
+        ),
+        ("BIOS boot", BIOS_BOOT, &junk),
+        ("PReP", "9e1a2d38-c612-4316-aa26-8b49521e5a8b", &junk),
+        ("swap", "0657fd6d-a4ab-43c4-84e5-0933c84b4f4f", &junk),
+        ("verity", "2c7357ed-ebd2-46d9-aec1-23d437ec2bf5", &junk),
+        (
+            "verity signature",
+            "e7bb33fb-06cf-4e81-8273-e543b413e2e2",
+            &junk,
+        ),
+    ];
+    for (what, ty, on) in cases {
+        for (os, disk, t) in that_take_extra() {
+            // (An MBR has none of those types.)
+            if os == "Tiny Hat" && on.len() == junk.len() {
+                continue;
+            }
+            let dev = extra_of(&t, disk, None, [ty, ""], on);
+            let v = dump_of_os(os, &t);
+            assert_eq!(warned(&v, &dev), Vec::<String>::new(), "{os} {what}");
+            assert!(!v.compact().contains("unrecognised"), "{os} {what}");
+            let disks = [(disk, "vdc")];
+            let (it, args) = (itself(&t, &disks), in_place(&disks));
+            let given = problems(&v, &it, &args, &[]);
+            assert!(!given.iter().any(|p| p.text.contains(&dev)), "{given:?}");
+            assert_eq!(noted(&v, &it, &args, &dev), Vec::<String>::new());
+        }
+    }
+}
+
+/// The recorded machines of these systems have no such partition: nothing new
+/// is said of them, their BIOS boot partition with its code included.
+#[test]
+fn no_recorded_own_tree_machine_has_a_partition_load_leaves_empty() {
+    let mut n = 0;
+    for name in recorded() {
+        let layout = Layout::from_json(crate::scenarios::corpus_dump(&name)).unwrap();
+        assert_eq!(crate::load::apart::all(&layout), [], "{name}");
+        n += usize::from(crate::load::unbacked::has_extra(&layout.v).is_some());
+    }
+    assert!(n >= 5, "{n}");
+}
+
+/// What is in an open LUKS container there, and isn't known either, is known on
+/// a target by the container.
+#[test]
+fn an_unknown_filesystem_in_luks_beside_an_own_tree_is_refused_by_its_container() {
+    for (os, disk, t) in that_take_extra() {
+        let dev = extra_of(&t, disk, None, [LINUX, ""], &luks::sample::luks2(ID, ""));
+        let dm = format!("CRYPT-LUKS2-{}-mine", ID.replace('-', ""));
+        let mut inside = vec![0u8; 48 * MIB];
+        put(&mut inside, 0, &reiserfs());
+        mapped(&t, 40, ["mine", &dm, &dev], &inside);
+        t.file(&format!("/sys/block/{disk}/{dev}/holders/dm-40"), "");
+        let v = dump_of_os(os, &t);
+        let (_, tree) = crate::load::unbacked::own_tree(&v).unwrap();
+        let own = format!("the backup of {os} is its own tree, {tree}");
+        assert_eq!(
+            warned(&v, "dm-40"),
+            [format!(
+                "dm-40 (mine) holds something that bko-holt doesn't recognise and that nothing had mounted: no backup of files has what is on it, and a restore leaves its partition empty; if it holds data, back it up another way ({own})"
+            )]
+        );
+        let disks = [(disk, "vdc")];
+        let (on, args) = (itself(&t, &disks), in_place(&disks));
+        let p = only_copies(&v, &on, &args, &[]);
+        assert_eq!(p.len(), 1, "{os}: {p:?}");
+        let n = number(&dev, disk);
+        let start = format!(
+            "dm-40: something that bko-holt doesn't recognise is on /dev/vdc{n} right now, in LUKS (or one that a restore has made there since: it doesn't show which), but it was mounted nowhere"
+        );
+        assert!(p[0].text.starts_with(&start), "{os}: {p:?}");
+        let given = problems(&v, &on, &args, &["--accept-empty", "dm-40"]);
+        assert!(!given.iter().any(|p| p.text.contains("dm-40")), "{given:?}");
+        let blank = rescue(&["vdc"]);
+        assert_eq!(only_copies(&v, &blank, &args, &[]).len(), 0, "{os}");
+    }
+}
+
+/// An array that udev has begun with the one member that is here, but that
+/// isn't running, reads as little as none.
+#[test]
+fn a_member_of_an_md_array_that_did_not_start_is_not_held() {
+    let raid = md::sample::v1(64 * MIB, 4096, "nas:0", 1, 0, 0);
+    // (One that didn't start has no size.)
+    let running = ext4(0x55, "raid");
+    for (state, size, refused) in [("inactive", 0, 1), ("clean", running.len(), 0)] {
+        for (os, disk, t) in that_take_extra() {
+            let dev = extra_of(&t, disk, None, [LINUX, ""], &raid);
+            array(&t, "1.2", &[], &running[..size]);
+            t.file("/sys/block/md0/md/array_state", format!("{state}\n"))
+                .file(&format!("/sys/block/md0/md/dev-{dev}/slot"), "0\n")
+                .file(&format!("/sys/block/md0/slaves/{dev}"), "")
+                .file(&format!("/sys/block/{disk}/{dev}/holders/md0"), "");
+            let v = dump_of_os(os, &t);
+            let n = warned(&v, "holds a member of an md array that wasn't running");
+            assert_eq!(n.len(), refused, "{os} {state}: {n:?}");
+            let disks = [(disk, "vdc")];
+            let p = only_copies(&v, &itself(&t, &disks), &in_place(&disks), &[]);
+            assert_eq!(p.len(), refused, "{os} {state}: {p:?}");
+        }
+    }
+}
+
+/// `SteamOS` has its warnings for any of them, and no refusal (the user's
+/// call); they don't say to mount it, which gets it into no backup.
+#[test]
+fn a_partition_beside_steamos_is_warned_of_whatever_it_holds() {
+    let own = "the backup of SteamOS is its own tree, the eight SteamOS partitions only";
+    let cases: [(&str, Vec<u8>, &str, &str); 4] = [
+        (
+            "BitLocker",
+            bitlocker(),
+            "BitLocker that nothing had mounted",
+            "a restore leaves its partition empty",
+        ),
+        (
+            "crypto_LUKS",
+            luks::sample::luks2(ID, ""),
+            "a LUKS container that wasn't open",
+            "a restore leaves its partition empty",
+        ),
+        (
+            "ufs",
+            ufs::sample::image("u"),
+            "ufs that nothing had mounted",
+            "a restore leaves its partition empty",
+        ),
+        (
+            "ext4",
+            ext4(0x66, "mine"),
+            "ext4 \"mine\" that nothing had mounted",
+            "a restore makes it anew, empty",
+        ),
+    ];
+    for (what, fs, holds, then) in cases {
+        let t = own_machine("SteamOS");
+        let dev = extra_of(&t, "vda", None, [LINUX, ""], &fs);
+        udev_says(&t, "vda", &dev, what);
+        let v = own_dump("SteamOS", &t, &[]).unwrap();
+        assert_eq!(
+            warned(&v, &dev),
+            [format!(
+                "{dev} holds {holds}: no backup of files has what is on it, and {then}; if it holds data, back it up another way ({own})"
+            )]
+        );
+        let disks = [("vda", "vdc")];
+        let (on, args) = (itself(&t, &disks), in_place(&disks));
+        let given = problems(&v, &on, &args, &[]);
+        assert!(!given.iter().any(|p| p.text.contains(&dev)), "{given:?}");
+        let args: Vec<&str> = args.iter().map(String::as_str).collect();
+        let (_, text) = load(&v, &on, &args);
+        let note =
+            format!("SteamOS: WARNING: {dev} ({what}) of the system's disk is not in the backup");
+        assert!(text.contains(&note), "{what}: {text}");
+        assert!(!text.contains("cryptsetup open"), "{what}: {text}");
+    }
+    // A blank one is as it was.
+    let t = own_machine("SteamOS");
+    let dev = extra_of(&t, "vda", None, [LINUX, ""], &[]);
+    let v = own_dump("SteamOS", &t, &[]).unwrap();
+    assert_eq!(warned(&v, &dev), Vec::<String>::new());
+    assert!(!v.compact().contains("unrecognised"));
+}
+
+/// Elsewhere all is as it was: the dump has no word on one that no probe knows,
+/// and load's note is the one it had.
+#[test]
+fn an_unknown_partition_of_an_ordinary_system_is_said_as_before() {
+    for (fs, said) in [
+        (
+            bitlocker(),
+            "sdk1: nothing bko-holt recognises is on it and nothing the dump ties to it mounts it: it comes back as an empty partition",
+        ),
+        (
+            luks::sample::luks2(ID, ""),
+            "; open it (cryptsetup open), then dump and back up again, or back it up another way",
+        ),
+    ] {
+        let t = machine("not-in-backup-apart", "", "");
+        data_disk(&t, "sdk", (8, 160), &mbr_disk(&fs));
+        udev_says(&t, "sdk", "sdk1", "BitLocker");
+        let v = run(&t, true, FakeRunner::default());
+        assert_eq!(warned(&v, "sdk1"), Vec::<String>::new());
+        assert!(!v.compact().contains("unrecognised"));
+        let disks = [("sda", "vdc"), ("sdk", "vdd")];
+        let (on, args) = (itself(&t, &disks), in_place(&disks));
+        let notes = noted(&v, &on, &args, "sdk1");
+        assert!(notes.len() == 1 && notes[0].ends_with(said), "{notes:?}");
+    }
+}

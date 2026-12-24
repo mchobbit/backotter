@@ -725,6 +725,7 @@ impl Builder<'_> {
                 ));
             }
         }
+        self.apart_notes();
         // (Names no disk being restored here has aren't called wrong.)
         let known: Vec<&str> = all.iter().map(|n| n.name.as_str()).collect();
         let devs: Vec<&str> = all.iter().map(|n| n.dev.as_str()).collect();

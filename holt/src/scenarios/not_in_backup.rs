@@ -34,6 +34,7 @@ use crate::sys::{FakeRunner, Sys};
 use crate::testutil::Tree;
 use std::fmt::Write as _;
 
+mod apart;
 mod boot;
 mod in_place;
 mod lost_halves;

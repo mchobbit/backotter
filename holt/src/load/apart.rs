@@ -1,0 +1,429 @@
+//! What load makes nothing of beside an own tree: a partition of the user's
+//! own on the system's disk of KDE Linux, Tiny Hat, Ubuntu Core or `SteamOS`
+//! that holds what no probe knows (`BitLocker`, `ReiserFS`, HFS+), a LUKS
+//! container that wasn't open, a member of an md array that wasn't running, or
+//! a filesystem of another system (UFS, erofs).  A restore leaves its
+//! partition empty, and no backup of such a system ever has what is on it.
+//! `dump` warns of each, and `load` notes it; where the target of a restore
+//! holds it right now, load refuses the plan (load/unbacked.rs
+//! `only_copy_problems`) unless `--accept-empty` names it, but for `SteamOS`'s
+//! (the user's calls of 2026-12-24).
+//!
+//! What no probe knows has no `content` in the dump, and neither has a blank
+//! partition, so the dump says which it is (`unrecognised`).  A target load
+//! looks at itself, as a dump older than that doesn't say it: what an earlier
+//! restore made there is blank, as the partition stage clears it.
+//!
+//! Nothing is said of a partition that is there for something else (`quiet`),
+//! or that is the system's own.
+
+use super::codes::{Note, NoteCode};
+use super::commands::{Builder, ZERO_HEAD, ZERO_TAIL};
+use super::layout::{Disk, Layout, Part};
+use super::target::TargetDisk;
+use super::unbacked::{self, FILLED, LEFT_EMPTY, Unbacked};
+use crate::bytes::ByteSource;
+use crate::json::{Obj, Value};
+use crate::mounts::FstabEntry;
+use crate::parttable::Table;
+use crate::sys::Sys;
+
+/// What such a partition holds.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) enum Holds {
+    /// What no probe knows, and the name udev or its mount has for it.
+    Unknown(Option<String>),
+    /// A LUKS container that wasn't open.
+    Luks,
+    /// A member of an md array that wasn't running.
+    Md,
+    /// Something of this type, which load doesn't make on Linux.
+    Other(String),
+}
+
+impl Holds {
+    /// Its type as `only_copy` has it: empty where it has no name.
+    pub(crate) fn kind(&self) -> &str {
+        match self {
+            Self::Unknown(name) => name.as_deref().unwrap_or_default(),
+            Self::Luks => "crypto_LUKS",
+            Self::Md => "linux_raid_member",
+            Self::Other(ty) => ty,
+        }
+    }
+
+    /// It, within a sentence.
+    fn named(&self) -> String {
+        match self {
+            Self::Unknown(None) => "something that bko-holt doesn't recognise".into(),
+            Self::Luks => "a LUKS container".into(),
+            Self::Md => "a member of an md array".into(),
+            Self::Unknown(Some(name)) | Self::Other(name) => name.clone(),
+        }
+    }
+
+    /// It is on AT, a device of a target, right now, with what IS says of it:
+    /// within a sentence.
+    pub(crate) fn on(&self, at: &str, is: &str) -> String {
+        match self {
+            // (Not looked for there by its name.)
+            Self::Unknown(name) => {
+                let by = name.as_ref().map(|n| format!(" ({n}, by the dump)"));
+                let by = by.unwrap_or_default();
+                format!("something that bko-holt doesn't recognise{by} is on {at} right now{is}")
+            }
+            Self::Luks => format!("its LUKS container is on {at} right now{is}"),
+            Self::Md => format!("its member of an md array is on {at} right now{is}"),
+            Self::Other(ty) => format!("its {ty} is on {at} right now{is}"),
+        }
+    }
+
+    /// Why nothing had read it when the dump was made, though no mount says
+    /// so: within a sentence on it.
+    pub(crate) fn unread(&self) -> &'static str {
+        match self {
+            Self::Unknown(_) | Self::Other(_) => "it was mounted nowhere when the dump was made",
+            Self::Luks => "it wasn't open when the dump was made",
+            Self::Md => "its array wasn't running when the dump was made",
+        }
+    }
+}
+
+/// Such a partition, or one in LUKS on it.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) struct Apart {
+    /// Its source name.
+    pub(crate) dev: String,
+    pub(crate) holds: Holds,
+    /// Where it was mounted when the dump was made; empty: nowhere.
+    pub(crate) at: Vec<String>,
+    /// The dump saw something on it.  (One that has no `unrecognised` may be
+    /// blank, or of an older dump.)
+    pub(crate) seen: bool,
+}
+
+/// Whether partition type TY (GPT's, or MBR's as "0x82") is one with nothing
+/// of the user's to lose: BIOS boot, PReP, Microsoft's and Linux's reserved,
+/// swap, and the hashes and signatures of a verity partition.
+fn quiet(ty: &str) -> bool {
+    const TYPES: [&str; 7] = [
+        crate::parttable::BIOS_BOOT,
+        "9e1a2d38-c612-4316-aa26-8b49521e5a8b",
+        "e3c9e316-0b5c-4db8-817d-f92df00215ae",
+        "8da63339-0007-60c0-c436-083ac8230908",
+        "0657fd6d-a4ab-43c4-84e5-0933c84b4f4f",
+        "0x82",
+        "0x41",
+    ];
+    let ty = ty.to_ascii_lowercase();
+    let of = |name: &str, arch: &str| crate::sysupdate::dps_type(name, arch);
+    TYPES.contains(&ty.as_str())
+        || ["x86-64", "arm64"].iter().any(|arch| {
+            [
+                "root-verity",
+                "root-verity-sig",
+                "usr-verity",
+                "usr-verity-sig",
+            ]
+            .iter()
+            .any(|name| of(name, arch).as_deref() == Some(ty.as_str()))
+        })
+}
+
+/// The system's own partitions, by what the dump has of Tiny Hat's and Ubuntu
+/// Core's.  (One that a source of the backup is on is known by that.)
+fn own(v: &Value) -> Vec<&str> {
+    let of = |os: &str| v.arr_at(&["boot", os, "partitions"]).iter();
+    of("tinyhat")
+        .chain(of("snapcore"))
+        .filter_map(|p| p.get_str("device"))
+        .collect()
+}
+
+/// What device N of LAYOUT holds, if load makes nothing of it, and whether the
+/// dump saw something there.
+fn holds(layout: &Layout, n: &str) -> Option<(Holds, bool)> {
+    let d = layout.device(n)?;
+    let set = |k: &str| d.get(k).is_some_and(|x| !x.is_null());
+    if set("raw_partition") || set("raw_volume") || d.str_at(&["dm", "lv_layer"]).is_some() {
+        return None;
+    }
+    let Some(ty) = d.str_at(&["content", "type"]) else {
+        let mut mounts = layout.arr(&["storage", "mounts"]).iter();
+        let mount = mounts.find(|m| m.get_str("device") == Some(n));
+        // (A FUSE filesystem's says nothing of what it is.)
+        let mount = mount.and_then(|m| m.get_str("fstype"));
+        let mount = mount.filter(|t| !t.starts_with("fuse"));
+        let name = d.str_at(&["unrecognised", "type"]).or(mount);
+        let seen = set("unrecognised") || mount.is_some();
+        return Some((Holds::Unknown(name.map(str::to_string)), seen));
+    };
+    let of = match ty {
+        "crypto_LUKS" => Holds::Luks,
+        "linux_raid_member" => Holds::Md,
+        // Said elsewhere (an LV that wasn't active, a pool that wasn't
+        // imported, bcache), or with no files of its own.
+        "LVM2_member" | "zfs_member" | "bcache" | "swap" | "swsuspend" | "xfs_external_log"
+        | "jbd" | "DM_verity_hash" => return None,
+        // (udev's word alone, in a dump made without root.)
+        _ if d.str_at(&["content", "source"]) == Some("udev")
+            && !FILLED.contains(&ty)
+            && !LEFT_EMPTY.contains(&ty) =>
+        {
+            Holds::Unknown(Some(ty.to_string()))
+        }
+        _ if FILLED.contains(&ty) || LEFT_EMPTY.contains(&ty) => return None,
+        _ => Holds::Other(ty.to_string()),
+    };
+    Some((of, true))
+}
+
+/// Every such partition of LAYOUT, and what is in LUKS on one.
+pub(crate) fn all(layout: &Layout) -> Vec<Apart> {
+    if unbacked::has_extra(&layout.v).is_none() {
+        return Vec::new();
+    }
+    let own = own(&layout.v);
+    let parts = layout.disks.iter().flat_map(|d| &d.parts);
+    let parts = parts.filter(|p| !p.extended && !quiet(&p.ptype));
+    let over = ["md_arrays", "dm_devices"].into_iter();
+    let over = over.flat_map(|k| layout.arr(&["storage", k]));
+    parts
+        .map(|p| p.name.as_str())
+        .chain(over.filter_map(|d| d.get_str("name")))
+        .filter(|n| !own.contains(n))
+        .filter_map(|n| {
+            let (holds, seen) = holds(layout, n)?;
+            let dev = n.to_string();
+            let at = unbacked::extra_at(layout, n)?;
+            Some(Apart {
+                dev,
+                holds,
+                at,
+                seen,
+            })
+        })
+        .collect()
+}
+
+/// What the dump saw on partition N of `SteamOS`'s disk that no probe knows.
+pub(crate) fn unknown(layout: &Layout, n: &str) -> Option<String> {
+    let mut all = all(layout).into_iter();
+    let it = all.find(|a| a.dev == n && a.seen && matches!(a.holds, Holds::Unknown(_)));
+    it.map(|a| a.holds.named())
+}
+
+/// Whether load leaves device N empty, as one of those.
+pub(crate) fn left_empty(layout: &Layout, n: &str) -> bool {
+    all(layout).iter().any(|a| a.dev == n)
+}
+
+/// Whether DEV has nothing but zeroes (or an erased flash's ones) where the
+/// partition stage clears a new partition, or can't be read there.
+fn blank(dev: &dyn ByteSource) -> bool {
+    const STEP: u64 = 64 << 10;
+    let size = dev.size();
+    let head = 0..size.min(ZERO_HEAD);
+    let tail = size.saturating_sub(ZERO_TAIL).max(head.end)..size;
+    let same = |of: u8| {
+        [&head, &tail].into_iter().all(|r| {
+            let mut at = r
+                .clone()
+                .step_by(usize::try_from(STEP).unwrap_or(usize::MAX));
+            at.all(|o| {
+                let n = usize::try_from(STEP.min(r.end - o)).unwrap_or_default();
+                dev.read_at(o, n).iter().all(|b| *b == of)
+            })
+        })
+    };
+    same(0) || same(0xff)
+}
+
+/// The partition of target T that is P of disk D of the source: in a GPT by
+/// its PARTUUID, in an MBR by where it starts, where the disk has the same
+/// identifier.
+fn same_partition<'t>(
+    d: &Disk,
+    p: &Part,
+    t: &'t TargetDisk,
+) -> Option<&'t crate::blockdev::BlockDev> {
+    let n = match t.table.as_ref()? {
+        Table::Gpt { gpt, .. } => {
+            let is = |u: &str| p.uuid.as_deref().is_some_and(|x| x.eq_ignore_ascii_case(u));
+            gpt.parts.iter().find(|g| is(&g.uuid))?.number
+        }
+        mbr @ Table::Mbr(m) => {
+            let id = super::target::table_id(mbr);
+            let same = d.table.as_ref().and_then(|t| t.id.as_deref());
+            let same = same.is_some_and(|x| x.eq_ignore_ascii_case(&id));
+            // (An identifier of 0 is none: then by the whole table.)
+            if !same || (m.disk_signature == 0 && !super::target::partition_done(d, t)) {
+                return None;
+            }
+            let mut there = mbr.extents().into_iter();
+            there.find(|(_, start, _)| *start == p.start_lba)?.0
+        }
+    };
+    t.parts.iter().find(|b| b.partition_number == Some(n))
+}
+
+/// The device of target T that holds right now what partition P of disk D held
+/// when the dump was made (HOLDS).  What no probe knows is known by its
+/// partition alone: there is something in it that no probe knows still.
+pub(crate) fn found(
+    sys: &Sys,
+    t: &TargetDisk,
+    d: &Disk,
+    p: &Part,
+    holds: &Holds,
+) -> Option<String> {
+    let same = same_partition(d, p, t);
+    let id = |v: &Value| v.get_str("uuid").map(str::to_ascii_lowercase);
+    let made = |v: &Value| v.get("creation_time").and_then(Value::as_u64);
+    let is_it = |b: &&crate::blockdev::BlockDev| {
+        let here = same.is_some_and(|s| s.name == b.name);
+        let Some(f) = sys.open_dev(&b.dev_path()) else {
+            return false;
+        };
+        let on = crate::probe::probe_all(&f);
+        if matches!(holds, Holds::Unknown(_)) {
+            return here && on.is_empty() && !blank(&f);
+        }
+        let mut on = on.iter().filter(|x| x.kind == holds.kind());
+        on.any(|x| {
+            let x = x.to_json();
+            match (id(&p.content), id(&x)) {
+                (Some(was), Some(is)) => {
+                    let (then, now) = (made(&p.content), made(&x));
+                    was == is && (then.is_none() || now.is_none() || then == now)
+                }
+                _ => here,
+            }
+        })
+    };
+    let mut on = std::iter::once(&t.b).chain(t.parts.iter());
+    on.find(is_it).map(crate::blockdev::BlockDev::dev_path)
+}
+
+/// How a device is called in the dump of T: its name, and the one it was opened
+/// under.
+fn shown(layout: &Layout, n: &str) -> String {
+    let d = layout.device(n);
+    match d.and_then(|d| d.str_at(&["dm", "dm_name"])) {
+        Some(m) if m != n => format!("{n} ({m})"),
+        _ => n.to_string(),
+    }
+}
+
+/// `dump`'s part.  LAYOUT is what it has so far, and DEVS its lists of the
+/// devices in there; DEV gives a device's path and udev's name for what is on
+/// it.  Each device beside the tree with something that no probe knows gets
+/// that name in DEVS (`unrecognised`).  What to warn of: each of `all` that
+/// nothing had mounted.  (One that was mounted has its warning, as left out of
+/// the tree.)  FSTAB: its lines, and the device of each.
+pub(crate) fn dumped(
+    sys: &Sys,
+    layout: &Layout,
+    devs: &mut [&mut Vec<Value>],
+    dev: &dyn Fn(&str) -> Option<(String, Option<String>)>,
+    fstab: &[(&FstabEntry, Option<String>)],
+) -> Vec<String> {
+    let Some((os, tree)) = unbacked::has_extra(&layout.v) else {
+        return Vec::new();
+    };
+    let mut out = Vec::new();
+    for mut a in all(layout) {
+        if let Holds::Unknown(name) = &mut a.holds {
+            if layout.content(&a.dev).is_none() {
+                let Some((path, by_udev)) = dev(&a.dev) else {
+                    continue;
+                };
+                if sys.open_dev(&path).is_none_or(|f| blank(&f)) {
+                    continue;
+                }
+                *name = by_udev.or(name.take());
+                let is = Obj::new().set("type", name.clone()).build();
+                if let Some(d) = devs.iter_mut().find_map(|l| entry(l, &a.dev)) {
+                    d.put("unrecognised", is);
+                }
+            }
+        }
+        if !a.at.is_empty() {
+            continue;
+        }
+        let line = fstab.iter().find(|(_, d)| d.as_deref() == Some(&a.dev));
+        let how = line.map_or(String::new(), |(e, _)| {
+            let noauto = e.options.split(',').any(|o| o == "noauto");
+            let noauto = if noauto { ", noauto" } else { "" };
+            format!(" (fstab's line for {}{noauto})", e.file)
+        });
+        let idle = match &a.holds {
+            Holds::Unknown(None) => " and that nothing had mounted",
+            Holds::Unknown(_) | Holds::Other(_) => " that nothing had mounted",
+            Holds::Luks => " that wasn't open",
+            Holds::Md => " that wasn't running",
+        };
+        out.push(format!(
+            "{} holds {}{idle}{how}: no backup of files has what is on it, and a restore leaves its partition empty; if it holds data, back it up another way (the backup of {os} is its own tree, {tree})",
+            shown(layout, &a.dev),
+            a.holds.named()
+        ));
+    }
+    out
+}
+
+/// The entry of device N in LIST, a disk's partition too.
+fn entry<'v>(list: &'v mut [Value], n: &str) -> Option<&'v mut Value> {
+    for d in list {
+        if d.get_str("name") == Some(n) {
+            return Some(d);
+        }
+        if let Some(Value::Arr(parts)) = d.at_mut(&["partitions"]) {
+            let p = parts.iter_mut().find(|p| p.get_str("name") == Some(n));
+            if p.is_some() {
+                return p;
+            }
+        }
+    }
+    None
+}
+
+impl Builder<'_> {
+    /// A WARNING note, `not_restored`, for each of `all` that the dump saw
+    /// something on: it comes back empty (`closed_luks_note` has a LUKS
+    /// container's, load/steamos.rs `SteamOS`'s); and each of them for
+    /// `only_copy_problems`, which looks at the target.
+    pub(crate) fn apart_notes(&mut self) {
+        let Some((os, tree)) = unbacked::own_tree(&self.layout.v) else {
+            return;
+        };
+        for a in all(self.layout) {
+            let part = self.layout.disks.iter().flat_map(|d| &d.parts);
+            let part = part.map(|p| &p.name).any(|n| *n == a.dev);
+            // (What is in LUKS can't be seen on a target.)
+            if self.names.dev(&a.dev).is_none() || !(a.seen || part) {
+                continue;
+            }
+            let lost = Unbacked::apart(self.layout, &a);
+            self.unbacked.push(lost);
+            if !a.seen || a.holds == Holds::Luks {
+                continue;
+            }
+            let own = format!("the backup of {os} is its own tree, {tree}");
+            let (why, what) = if a.at.is_empty() {
+                (format!("{}, and {own}", a.holds.unread()), "unmounted_fs")
+            } else {
+                let at = a.at.join(", ");
+                let why = format!("it was mounted at {at} when the dump was made, but {own}");
+                (why, "not_in_tree")
+            };
+            let text = format!(
+                "{}: WARNING: it held {}, and comes back EMPTY: {why}, so no backup of files has what was on it, and whatever the target holds there is erased; if it holds data, back it up another way before restoring onto that disk",
+                shown(self.layout, &a.dev),
+                a.holds.named()
+            );
+            let n = Note::new(NoteCode::NotRestored, text);
+            self.coded_note(n.with("device", a.dev.as_str()).with("what", what));
+        }
+    }
+}

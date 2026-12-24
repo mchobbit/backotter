@@ -514,7 +514,11 @@ hand, then `--only boot`.
   (KDE Linux, Tiny Hat, Ubuntu Core) isn't in the backup either, mounted or
   not: it comes back empty, `dump` warns of it, and `load` refuses to erase it
   on the source's own disk unless `--accept-empty` names it, whatever its type
-  (another system's ESP too, and one in LUKS).
+  (another system's ESP too, one in LUKS, and a LUKS container that wasn't
+  open).  What nothing here recognises (BitLocker, ReiserFS, HFS+) has
+  `unrecognised` in its entry then, with the name udev or its mount has for it
+  (`type`, or null), which a blank partition hasn't.  Beside SteamOS's `load`
+  only warns of one (`src/load/apart.rs`).
 - `boot`: which loader boots the machine and why (`loader.evidence`), the
   UEFI boot entries with device paths decoded, tied to partitions and kept
   raw (`load_option_hex`), the ESPs' files, GRUB's config, grubenv,

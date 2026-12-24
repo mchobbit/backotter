@@ -13,6 +13,7 @@
 //! administrator: `--through mount`, restore by hand, then `--only boot`.
 
 pub mod abroot;
+pub(crate) mod apart;
 pub mod archcap;
 pub mod archprofile;
 pub mod atimesback;

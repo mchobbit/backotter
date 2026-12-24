@@ -2347,7 +2347,8 @@ fn trigger_automounts(sys: &Sys, devs: &[Dev]) -> Vec<Mount> {
 /// ESPs, and load's boot stage puts the boot loader back into it.
 /// BESIDE (`beside_own_tree`): a partition of the user's own there is said
 /// whatever it holds, NTFS, exFAT or another system's ESP too, and mounting it
-/// doesn't get it into the backup.
+/// doesn't get it into the backup.  What load makes nothing of there is
+/// load/apart.rs's (`dumped`).
 fn warn_unmounted(
     sys: &Sys,
     sections: &[&[Value]],
@@ -2474,9 +2475,9 @@ fn said(sys: &Sys, ty: &str, file: &str, options: &[&str]) -> bool {
 }
 
 /// What a dump has so far of a system whose disk may have partitions of the
-/// user's own beside its tree (KDE Linux, Tiny Hat, Ubuntu Core; BOOT is its
-/// part of `boot`), with its STORAGE, for load to tell those by.  None where
-/// load doesn't take such a dump.
+/// user's own beside its tree (KDE Linux, Tiny Hat, Ubuntu Core, `SteamOS`;
+/// BOOT is its part of `boot`), with its STORAGE, for load to tell those by.
+/// None where load doesn't take such a dump.
 fn beside_own_tree(
     sys: &Sys,
     os: Option<&OsRelease>,
@@ -3606,22 +3607,23 @@ pub fn build_with(
         }
     }
     let kdelinux = sysupdate.as_ref().filter(|d| d.kdelinux.is_some());
-    let beside = (kdelinux.is_some() || tinyhat.is_some() || snapcore.is_some())
-        .then(|| {
-            let boot = crate::snapcore::add_to_boot(Obj::new().build(), snapcore.as_ref());
-            let boot = crate::tinyhat::add_to_boot(boot, tinyhat.as_ref());
-            let boot = crate::sysupdate::add_to_boot(boot, kdelinux);
-            let from: Vec<Value> = sources.iter().map(BackupSource::to_json).collect();
-            let storage = Obj::new()
-                .set("disks", disks.clone())
-                .set("md_arrays", md.clone())
-                .set("dm_devices", dm.clone())
-                .set("lvm", lvm.clone())
-                .set("mounts", mounts_json.clone())
-                .set("backup_sources", from);
-            beside_own_tree(sys, os, boot, storage)
-        })
-        .flatten();
+    let extra = kdelinux.is_some() || tinyhat.is_some() || snapcore.is_some() || steamos.is_some();
+    let beside = extra.then(|| {
+        let boot = crate::snapcore::add_to_boot(Obj::new().build(), snapcore.as_ref());
+        let boot = crate::tinyhat::add_to_boot(boot, tinyhat.as_ref());
+        let boot = crate::sysupdate::add_to_boot(boot, kdelinux);
+        let boot = crate::steamos::add_to_boot(boot, steamos.as_ref());
+        let from: Vec<Value> = sources.iter().map(BackupSource::to_json).collect();
+        let storage = Obj::new()
+            .set("disks", disks.clone())
+            .set("md_arrays", md.clone())
+            .set("dm_devices", dm.clone())
+            .set("lvm", lvm.clone())
+            .set("mounts", mounts_json.clone())
+            .set("backup_sources", from);
+        beside_own_tree(sys, os, boot, storage)
+    });
+    let beside = beside.flatten();
     warn_unmounted(
         sys,
         &[&disks, &md, &dm],
@@ -3629,6 +3631,17 @@ pub fn build_with(
         &fstab_resolved,
         beside.as_ref(),
     );
+    if let Some(l) = &beside {
+        let dev = |n: &str| {
+            let d = ctx.devs.iter().find(|d| d.b.name == n)?;
+            let by_udev = d.b.udev.get("ID_FS_TYPE").map(str::to_string);
+            Some((d.b.dev_path(), by_udev))
+        };
+        let lists = &mut [&mut disks, &mut md, &mut dm];
+        for w in crate::load::apart::dumped(sys, l, lists, &dev, &fstab_resolved) {
+            sys.warn(w);
+        }
+    }
     warn_unbuildable(sys, &[&disks, &md, &dm], &luks_headers);
     let crypttab: Value = match sys.read("/etc/crypttab") {
         Some(t) => Value::Arr(

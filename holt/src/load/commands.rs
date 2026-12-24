@@ -7423,11 +7423,16 @@ impl Builder<'_> {
             }
         }
         let mut on = OnMark::at(out.len());
+        let empty = super::apart::all(self.layout);
         for (src, c) in self.leaves() {
             on.next(&mut out, self.disks_under(&src));
             let ty = s(&c, "type").unwrap_or_default();
             if MADE_BY_ASSEMBLE.contains(&ty.as_str()) {
                 self.closed_lv_note(&src, &ty);
+                continue;
+            }
+            // (`apart_notes` has said so.)
+            if empty.iter().any(|a| a.dev == src) {
                 continue;
             }
             // A raw volume (load/rawvol.rs) gets its bytes in the restore

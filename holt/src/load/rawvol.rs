@@ -1021,8 +1021,18 @@ impl Builder<'_> {
             ),
             None => (String::new(), String::new()),
         };
+        // (Opened, no backup of such a system has it either.)
+        let todo = match crate::covered::tree_of(&self.layout.v) {
+            Some((os, tree)) => {
+                format!("back it up another way (the backup of {os} is its own tree, {tree})")
+            }
+            None => {
+                "open it (cryptsetup open), then dump and back up again, or back it up another way"
+                    .into()
+            }
+        };
         self.notes.push(format!(
-            "{src}: it holds a LUKS container{named} that was closed when the dump was made, so the dump couldn't see inside it and no backup of files has what is in it: load makes {src} anew with nothing on it, not even the LUKS header, so the container and its content don't come back{line}; open it (cryptsetup open), then dump and back up again, or back it up another way"
+            "{src}: it holds a LUKS container{named} that was closed when the dump was made, so the dump couldn't see inside it and no backup of files has what is in it: load makes {src} anew with nothing on it, not even the LUKS header, so the container and its content don't come back{line}; {todo}"
         ));
     }
 

@@ -912,9 +912,12 @@ impl App {
             let was = p.reformat.iter().find(|r| r.mount == *m).map(|r| fs_name(&r.kind)).unwrap_or_default();
             v.push(s::made_as(Clean::line(m, 64).as_str(), &fs_name(t), &was));
         }
-        // An old pool's device is erased; the rest come back empty.
-        let (pools, empty): (Vec<&String>, Vec<&String>) = self.accept_empty.iter().partition(|d| self.accept_empty_pools.contains(d));
+        // An old pool's device and a seed device are erased; the rest come
+        // back empty.
+        let (pools, rest): (Vec<&String>, Vec<&String>) = self.accept_empty.iter().partition(|d| self.accept_empty_pools.contains(d));
+        let (seeds, empty): (Vec<&String>, Vec<&String>) = rest.into_iter().partition(|d| self.accept_empty_seeds.contains(d));
         v.extend(pools.iter().map(|d| s::pool_is_erased(Clean::line(d, cap::LINE).as_str())));
+        v.extend(seeds.iter().map(|d| s::seed_is_erased(Clean::line(d, cap::LINE).as_str())));
         match empty.as_slice() {
             a if a.len() > 2 => v.push(s::come_back_empty(a.len(), a.iter().all(|x| x.contains('/')))),
             a => v.extend(a.iter().map(|lv| s::comes_back_empty(Clean::line(lv, cap::LINE).as_str()))),
@@ -990,6 +993,8 @@ impl App {
                 s::LEAVE_OUT_TODO
             } else if luks.is_some() {
                 s::LUKS_UNREAD_TODO
+            } else if fs.is_some() && x.seed_of.is_some() {
+                s::ONLY_COPY_SEED_TODO
             } else if fs.is_some() && x.code == "only_copy" {
                 s::ONLY_COPY_TODO
             } else if fs.is_some() && x.code == "zfs_stale_pool" {
@@ -1027,6 +1032,13 @@ impl App {
                     }
                     return g;
                 }
+                if x.seed_of.is_some() && !self.accept_empty_seeds.contains(&dev) {
+                    let g = self.accept_empty(ui, dev.clone(), title, &text, yes);
+                    if self.accept_empty.contains(&dev) {
+                        self.accept_empty_seeds.push(dev);
+                    }
+                    return g;
+                }
                 self.accept_empty(ui, dev, title, &text, yes)
             }
             (g, _, _, _) => g,
@@ -1051,7 +1063,9 @@ impl App {
                     .unwrap_or_else(|| format!("/dev/{}", Clean::line(t, NODE_MAX).as_str()))
             })
         };
-        if x.code == "only_copy" {
+        if x.seed_of.is_some() {
+            (s::ONLY_COPY_TITLE, s::only_copy_seed(&dev, disk().as_deref()), s::BTN_ERASE_IT)
+        } else if x.code == "only_copy" {
             (s::ONLY_COPY_TITLE, s::only_copy(&dev, ty.as_deref(), mount.as_deref(), disk().as_deref()), s::BTN_ERASE_IT)
         } else if x.code == "zfs_stale_pool" {
             let word = |v: &Option<String>| v.as_deref().map(|v| Clean::line(v, 64).as_str().to_string()).filter(|v| !v.is_empty());
@@ -1103,6 +1117,7 @@ impl App {
                 // of it goes, and Review asks again about what is left.
                 self.accept_empty.clear();
                 self.accept_empty_pools.clear();
+                self.accept_empty_seeds.clear();
                 self.accept_luks_defaults.clear();
                 // What will be written changed: the serials go.
                 self.serials.clear();

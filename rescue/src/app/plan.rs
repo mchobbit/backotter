@@ -328,6 +328,9 @@ pub struct Problem {
     pub mount: Option<String>,
     /// Theirs too: the filesystem's type (json `type`).
     pub fstype: Option<String>,
+    /// `only_copy`'s, for a btrfs's seed device: the UUID of the btrfs built
+    /// on it, which has its files in the backup.
+    pub seed_of: Option<String>,
     /// `fs_unrecognised`'s: what names it (`fstab`, `mounted`,
     /// `backup_sources`).
     pub by: Option<String>,
@@ -361,6 +364,7 @@ fn problem(p: &Value) -> Problem {
         accept: p.get_bool("accept"),
         mount: st(p, "mount"),
         fstype: st(p, "type"),
+        seed_of: st(p, "seed_of"),
         by: st(p, "by"),
         pool: st(p, "pool"),
         guid: st(p, "guid"),

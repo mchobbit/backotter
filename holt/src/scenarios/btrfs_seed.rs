@@ -1495,11 +1495,105 @@ fn in_place(v: &Value, t: &Tree, extra: &[&str]) -> Planned {
     p
 }
 
+const ERASE: [&str; 6] = [
+    "--erase", "/dev/vda", "--erase", "/dev/vdc", "--erase", "/dev/vdd",
+];
+
 /// The devices of P's problems of CODE.
 fn devs_of(p: &Planned, code: ProblemCode) -> Vec<&str> {
     let of = p.problems.iter().filter(|x| x.code == code);
     of.map(|x| x.str_field("dev").or(x.str_field("disk")).unwrap())
         .collect()
+}
+
+/// The seed on the source's own disk has what the btrfs built on it changed
+/// or deleted since, which no backup has: a restore there asks before it
+/// erases it, whether it makes one btrfs of both or the seed's again.  Not
+/// where another disk, or a btrfs made since, is in its place.
+#[test]
+fn the_seed_on_the_sources_own_disk_is_not_erased_unasked() {
+    let golden = format!("UUID={SEED} /golden btrfs ro,noauto 0 0\n");
+    for more in ["", &golden] {
+        let t = sprouted(60 * MIB);
+        let was = std::fs::read_to_string(t.root().join("etc/fstab")).unwrap();
+        t.file("/etc/fstab", was + more);
+        let v = run(&t, true, runner());
+        let asks = |extra: &[&str]| {
+            let p = in_place(&v, &t, &[&ERASE[..], extra].concat());
+            let mut of = p.problems.0.into_iter();
+            of.find(|x| x.code == ProblemCode::OnlyCopy)
+        };
+        for extra in [&[][..], &["--through", "close"], &["--only", "format"]] {
+            let Some(p) = asks(extra) else {
+                panic!("{more:?} {extra:?}: erased unasked")
+            };
+            let line = if more.is_empty() {
+                ""
+            } else {
+                " (fstab's line for /golden, noauto)"
+            };
+            assert_eq!(
+                p.text,
+                format!(
+                    "vdc: its btrfs \"seedy\", the seed device that btrfs {SPROUT} is built on, is on /dev/vdc right now, as the dump found it{line}: the backup has the files as btrfs {SPROUT} shows them, not what that one has changed or deleted since, which is on the seed alone, and the restore would erase it; copy off what you need of it before restoring onto /dev/vdc, or give --accept-empty vdc to restore with the seed erased"
+                )
+            );
+            let f = |k: &str| p.str_field(k);
+            let at = if more.is_empty() { "" } else { "/golden" };
+            assert_eq!(
+                [f("dev"), f("target"), f("type"), f("mount"), f("seed_of")],
+                ["vdc", "vdc", "btrfs", at, SPROUT].map(Some)
+            );
+        }
+        for extra in [&["--accept-empty", "vdc"][..], &["--only", "mount"]] {
+            assert!(asks(extra).is_none(), "{more:?} {extra:?}");
+        }
+        // As --reformat makes ext4 of the other, and the seed's stays empty.
+        assert!(asks(&["--reformat", "/srv=ext4"]).is_some(), "{more:?}");
+        // Another disk; a btrfs an earlier restore made there, still empty.
+        let again = if more.is_empty() { SPROUT } else { SEED };
+        for now in [vec![0; 1 << 20], device(again, 1, 1, MIB, false)] {
+            disk(&t, "vdc", DISK, &now);
+            assert!(asks(&[]).is_none(), "{more:?}");
+        }
+    }
+}
+
+/// Mounted nowhere, neither has its files in a backup: both are asked for,
+/// each by its own device.
+#[test]
+fn an_unmounted_btrfs_on_a_seed_on_the_sources_own_disks() {
+    let t = sprouted(60 * MIB);
+    let mut v = run(&t, true, runner());
+    // As a dump has it whose source hadn't mounted it.
+    entry_mut(&mut v, SPROUT).put("mounted", false);
+    for list in ["mounts", "backup_sources"] {
+        let Some(Value::Arr(a)) = v.at_mut(&["storage", list]) else {
+            panic!("no {list}")
+        };
+        a.retain(|x| s(x, &["device"]) != "vdd");
+    }
+    crate::load::layout::for_each_device_mut(&mut v, |d| {
+        if s(d, &["name"]) == "vdd" {
+            d.put("mounted_at", Vec::<Value>::new());
+        }
+    });
+    let p = in_place(&v, &t, &ERASE);
+    assert_eq!(devs_of(&p, ProblemCode::OnlyCopy), ["vdd", "vdc"]);
+    for x in p
+        .problems
+        .iter()
+        .filter(|x| x.code == ProblemCode::OnlyCopy)
+    {
+        assert!(
+            x.text.contains("no backup of files has what is on it") && x.field("seed_of").is_none(),
+            "{x:?}"
+        );
+    }
+    for (one, left) in [("vdc", "vdd"), ("vdd", "vdc")] {
+        let p = in_place(&v, &t, &[&ERASE[..], &["--accept-empty", one]].concat());
+        assert_eq!(devs_of(&p, ProblemCode::OnlyCopy), [left]);
+    }
 }
 
 /// The stages that make no table or filesystem take the source's own disks

@@ -3465,6 +3465,36 @@ fn a_filesystem_not_in_the_backup_comes_back_empty_on_a_yes() {
     ui.golden("Problem: the plan has a problem", 0, "help-only-copy");
 }
 
+/// The same for a btrfs's seed device (`only_copy` with `seed_of`, QA 66):
+/// the backup has the files, as the btrfs built on it shows them, so
+/// neither the question nor Review says that it has none or that the device
+/// comes back empty.
+#[test]
+fn a_seed_device_is_erased_only_on_a_yes() {
+    let mut t = disks_t("app-lovelace-only-copy", false);
+    t.seen.borrow_mut().review_plan = Some(|_, p| p.replace(r#""code": "only_copy","#, r#""code": "only_copy", "seed_of": "FS1","#));
+    let pass = b"two words".to_vec();
+    let serials = || Serials(vec!["F3A9C1".into(), "XK7HPL".into()]);
+    let mut ui = Shots::new(script(&[
+        &to_disks(),
+        &[Pick(0), Pick(0), Pick(0), P, B(B_DONE), P, P, Secrets(vec![pass.clone(), pass.clone()]), P, P],
+        &[serials(), B(20), Reply::Yes],
+        &[P, serials(), B(20), Reply::Yes],
+        &[P, serials(), P, Reply::Quit],
+    ]));
+    assert_eq!(t.app.run(&mut ui), Exit::Quit);
+    ui.done();
+    let help = ui.flat("Problem: the plan has a problem", 0);
+    assert!(help.contains("If you can do without what only this seed device has, let the restore erase it.") && help.contains("< It may be erased >"), "{help}");
+    let q = ui.flat("Erase its only copy?", 0);
+    assert!(q.contains("sdb2 is on the WDC WD20EFRX-68EUZN0 (sdb) right now.  It is a seed device: another btrfs is built on it."), "{q}");
+    assert!(q.contains("The backup has the files as that btrfs shows them, not what was changed or deleted there since: only sdb2 has that."), "{q}");
+    assert!(q.contains("Erase sdb2?") && !q.contains("EMPTY") && q.contains("Enter: No | Esc: no"), "{q}");
+    assert_eq!(t.app.accept_empty, ["sdb2", "sda4"]);
+    let last = ui.flat("Ready to restore", 2);
+    assert!(last.contains("sdb2 is erased: what only this seed device had isn't in the backup.") && !last.contains("sdb2 comes back empty") && last.contains("sda4 comes back empty"), "{last}");
+}
+
 /// `/` on a filesystem bko-holt recognises nothing on: no flag takes it,
 /// so its problem offers no way through.
 #[test]
@@ -3626,12 +3656,13 @@ fn leaving_a_disk_out_forgets_what_was_accepted() {
         let mut t = disks_t("app-lovelace-leave-out", false);
         t.app.accept_empty = vec!["sdb1".into(), "dm-3".into()];
         t.app.accept_empty_pools = vec!["dm-3".into()];
+        t.app.accept_empty_seeds = vec!["sdb1".into()];
         t.app.accept_luks_defaults = vec!["sdb2".into()];
         let mut ui = Shots::new(script(&[&[if yes { Reply::Yes } else { Reply::No }]]));
         assert_eq!(t.app.leave_out_question(&mut ui, "Review", None, &["sdb".to_string()]).ok(), Some(yes));
         ui.done();
-        let left = [&t.app.accept_empty, &t.app.accept_empty_pools, &t.app.accept_luks_defaults].map(Vec::len);
-        assert_eq!(left, if yes { [0, 0, 0] } else { [2, 1, 1] });
+        let left = [&t.app.accept_empty, &t.app.accept_empty_pools, &t.app.accept_empty_seeds, &t.app.accept_luks_defaults].map(Vec::len);
+        assert_eq!(left, if yes { [0, 0, 0, 0] } else { [2, 1, 1, 1] });
     }
 }
 

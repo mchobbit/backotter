@@ -444,7 +444,9 @@ keeps today's behaviour.
   refuses (its `dev`), a disk that has a GPT and is named as a whole
   included: it gets no filesystem and no mount; that disk's table and its
   partitions are made all the same.  It also names an
-  `only_copy` refusal's `dev`: made anew, empty; and a `zfs_stale_pool`
+  `only_copy` refusal's `dev`: made anew, empty (a btrfs's seed device:
+  erased, and made as the plan's `btrfs_seed` note says); and a
+  `zfs_stale_pool`
   refusal's `dev`: erased by the partition stage, as before the refusal
   (audit 2026-12-14 list A, entry 6).  bko-rescue passes it for an
   `fs_unrecognised`, `only_copy` or `zfs_stale_pool` refusal's `dev` the
@@ -2126,7 +2128,7 @@ lists every one.
 | `opal_key_size` | commands.rs `luks` (`opal_key_too_big`): a LUKS2 container assemble would make anew that the cipher and the drive (OPAL) encrypt together (a `hw-opal-crypt` segment), whose recorded key is both keys', more than the cipher takes (768 bits for XTS's 512 and the drive's 256): luksFormat would refuse it after the wipe | `dev`, `key_bits` | report |
 | `luks_inline_integrity` | commands.rs `luks` (`inline_integrity_refused`): a LUKS2 container assemble would make anew that has inline integrity (the requirement `inline-hw-tags`, cryptsetup 2.8), whose cipher works only with integrity (`aes-gcm-random`), or whose recorded key has the integrity's key in it and is more than the cipher takes (768 bits for XTS's 512 and HMAC-SHA256's 256): luksFormat without integrity would refuse it after the wipe | `dev` | report |
 | `fs_unrecognised` | unrecognised.rs `unrecognised_problems`: a device with nothing recognised on it (`content` null) that fstab, the mounts or `backup_sources` name, on a disk being restored, or a whole disk with no partition table (which gets no target), or (2026-12-22) a whole disk with a GPT, of which a dump has the table alone (it gets its target): one with something made over an older table, or a partitioned one that a line of fstab names by mistake; not for a `noauto` line, and `nofail` spares only a disk with no table | `dev` (the device or `VG/LV`, as `--accept-empty` takes it), `mount`, `type`, `by` (`fstab`, `mounted`, `backup_sources`) | report, or the shell: `--accept-empty` with `dev` (never for `/`): bko-rescue's < It may come back empty > asks about that `dev` alone, the focus on No; bko-stick-restore `--accept-empty DEV` |
-| `only_copy` | unbacked.rs `only_copy_problems` (audit r2stacks-3): a filesystem format makes anew that was mounted nowhere when the dump was made (the `not_restored` note's `unmounted_fs`) is on a target this run wipes or formats right now, as the dump found it (its type and UUID, and an ext's creation time or a used space at least the dump's): the source's own disk restored in place, where it is the only copy; not on a target this session's partition stage wrote | `dev` (the source device, as `--accept-empty` takes it), `target`, `type`, `mount` (fstab's mount point, or empty) | the shell: mount it and back up again, or `--accept-empty` with `dev` on an explicit yes: bko-rescue's < It may be erased > asks about that `dev` alone ("Erase its only copy?", the focus on No); bko-stick-restore `--accept-empty DEV` |
+| `only_copy` | unbacked.rs `only_copy_problems` (audit r2stacks-3): a filesystem format makes anew that was mounted nowhere when the dump was made (the `not_restored` note's `unmounted_fs`) is on a target this run wipes or formats right now, as the dump found it (its type and UUID, and an ext's creation time or a used space at least the dump's): the source's own disk restored in place, where it is the only copy; not on a target this session's partition stage wrote.  Also a btrfs's seed device there that wasn't mounted by itself (QA 66): the backup has the files as the btrfs built on it shows them, not what that one changed or deleted since | `dev` (the source device, as `--accept-empty` takes it), `target`, `type`, `mount` (fstab's mount point, or empty), `seed_of` (only for a seed device: the UUID of the btrfs built on it, whose files are in the backup) | the shell: mount it and back up again, or `--accept-empty` with `dev` on an explicit yes: bko-rescue's < It may be erased > asks about that `dev` alone ("Erase its only copy?", the focus on No); bko-stick-restore `--accept-empty DEV` |
 | `zfs_stale_pool` | unbacked.rs `stale_pool_problems` (audit 2026-12-14 list A, entry 6; FIXES A14, Batch 3 concern 2): an exported pool with an imported pool's name but another GUID (the WARNING note "isn't the imported POOL ... but another pool of that name"; nothing restores it, no backup has it) holds its label right now on a target this run's partition stage wipes: the source's own disk restored in place with `--erase`, which would erase that pool and end with exit 0; for a pool on LUKS or md (review-today P-5, `stacked_stale_problem`), the target holds right now the container under it whose wipe erases it (the same type and UUID, an md member's creation time too): a LUKS container load formats anew (also under LVM or md), or the members of an md array whose data begins in the first 4 MiB and ends in the last 1 MiB of each (so the stage zeroes all four labels; for a pool on a partition of the array, md9p1 as ZFS makes it on an md device given whole, the array's table goes with its front, and load makes no partitions inside an md array); not an LV on a plain PV, a LUKS2 header the dump kept, or an md array whose data begins past 4 MiB (they are put back where they were, the pool's front labels kept); not on a blank target or one holding something else (the note alone), not on a target this session's partition stage wrote, not on a run whose partition stage doesn't run | `dev` (the source device, as `--accept-empty` takes it: for a pool on LUKS or md, the device-mapper or md device the pool is on, or the array's partition), `target`, `pool` (its name, the imported pool's too), `guid` (the stale pool's), `live_guid` (the imported pool's); for a pool on LUKS or md, `container` (`crypto_LUKS` or `linux_raid_member`, the container found) and `container_at` (the target's device that holds it, kernel name) | the shell: import it under another name (`zpool import GUID NEWNAME`) and dump and back up again, or restore onto another disk, or `zpool labelclear` it; or `--accept-empty` with `dev` on an explicit yes, which erases it as before: bko-rescue's < It may be erased > asks about that `dev` alone ("Erase an old pool?", naming the disk it is on, `pool` and both GUIDs, the focus on No); bko-stick-restore `--accept-empty DEV` |
 | `disk_not_in_backup` | unbacked.rs `other_disk_problems` (audit 2026-12-14 A6: KDE Linux, Tiny Hat, Puppy, EasyOS, Ubuntu Core) and load/steamos.rs `steamos_layout_problems`: a system whose backup is its own tree only, and a used disk of the layout that holds none of that tree, so a restore would erase its target and leave it empty; one problem for all such disks (coded 2026-12-18; `other` before) | `disks` (the layout's disks, as `--leave-out-disk` takes them), `system` (the disks that hold the tree, as `dump --only-disk` takes them), `os` (`KDE Linux`, `Tiny Hat`, `Puppy`, `EasyOS`, `Ubuntu Core`, `SteamOS`) | Disks (asked once, before a target is chosen) or Review: `--leave-out-disk` with each of `disks`, on an explicit yes (No is the default); else dump again with `--only-disk` |
 | `raw_image_missing` | rawlist.rs `check`: `--repo`'s snapshot, listed before anything is written, doesn't hold a raw volume's or raw partition's image as the plan needs it | `path` (the image; null: all of them), `why` (`missing`, `size`, `unlisted`: the listing failed); with `size`, `have_bytes` and `need_bytes` | another snapshot, or report |
@@ -2939,16 +2941,16 @@ One line of `warnings` says it, and what no backup has: what was changed or
 deleted of the seed's since.
 
 load's layout (`load/seeds.rs` `merged`) has the seed's devices in the
-entry's `devices`, and what they were in `merged_seeds`.  An fstab line
-for a seed's device has the btrfs's own in `resolves_to` (on the
-source's own disks the seed's would mount the seed) and the seed's in
-`resolves_was`.  A line that names the seed by its UUID, where
-`storage.mounts` has the new btrfs mounted, has the new one's in `spec`
-there and the seed's in `spec_was`; the boot stage changes the restored
-fstab so (`bko-holt rewrite --fstab-uuid OLD=NEW`). `--reformat` takes
-the seeds' out of `devices` again (`apart`): they hold nothing then,
-`emptied_seeds` has what they were, and a line that named one by its
-device gets the new one's UUID too.
+entry's `devices`, and what they were, `content` included, in
+`merged_seeds`.  An fstab line for a seed's device has the btrfs's own
+in `resolves_to` (on the source's own disks the seed's would mount the
+seed) and the seed's in `resolves_was`.  A line that names the seed by
+its UUID, where `storage.mounts` has the new btrfs mounted, has the new
+one's in `spec` there and the seed's in `spec_was`; the boot stage
+changes the restored fstab so (`bko-holt rewrite --fstab-uuid OLD=NEW`).
+`--reformat` takes the seeds' out of `devices` again (`apart`): they
+hold nothing then, `emptied_seeds` has what they were, and a line that
+named one by its device gets the new one's UUID too.
 
 ### Schema
 

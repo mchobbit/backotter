@@ -224,6 +224,17 @@ pub(crate) fn built_on(v: &Value, seed: &str) -> Vec<String> {
         .collect()
 }
 
+/// A seed device as the dump found it, whatever `merged` or `apart` made of
+/// it since: the restore erases it, and it alone has what a btrfs built on
+/// it changed or deleted.
+pub(super) struct Seed {
+    pub(super) dev: String,
+    pub(super) content: Value,
+    /// The btrfs built on it: the first one's UUID, and every one's devices.
+    pub(super) on_it: String,
+    pub(super) devs: Vec<String>,
+}
+
 /// The UUIDs of the layout V's seeds that `merged` or `apart` made something
 /// else of: the source's own disks have them.
 pub(super) fn were(v: &Value) -> Vec<String> {
@@ -242,6 +253,39 @@ pub(super) fn by_its_own(fs: &Value) -> Vec<String> {
     let mut devs = strs(fs, "devices");
     devs.sort_by_key(|d| theirs.contains(&Some(d.clone())));
     devs
+}
+
+/// The seed devices of the layout V that weren't mounted by themselves.
+pub(super) fn as_found(v: &Value) -> Vec<Seed> {
+    let mut out: Vec<Seed> = Vec::new();
+    for fs in v.arr_at(&["storage", "btrfs"]) {
+        for x in ["seeds", "merged_seeds", "emptied_seeds"]
+            .iter()
+            .flat_map(|k| fs.arr_at(&[k]))
+        {
+            let (Some(id), Some(dev)) = (s(x, "uuid"), s(x, "device")) else {
+                continue;
+            };
+            let was = x.get("content");
+            let was = was.or_else(|| find_device(v, &dev)?.get("content"));
+            let Some(content) = was.filter(|c| uuid(c).eq_ignore_ascii_case(&id)) else {
+                continue;
+            };
+            if mounted(v, &id) {
+                continue;
+            }
+            match out.iter_mut().find(|y| y.dev == dev) {
+                Some(y) => y.devs.extend(strs(fs, "devices")),
+                None => out.push(Seed {
+                    dev,
+                    content: content.clone(),
+                    on_it: uuid(fs),
+                    devs: strs(fs, "devices"),
+                }),
+            }
+        }
+    }
+    out
 }
 
 /// The btrfs of the layout V that stay by themselves, by UUID, each seed
@@ -297,9 +341,9 @@ fn staying(v: &Value) -> BTreeMap<String, String> {
 
 /// The layout V with each seed that needn't stay by itself (`staying`) made
 /// one of the devices of the btrfs built on it, as an ordinary btrfs has
-/// them: the restore makes that.  `merged_seeds` keeps what they were.  A
-/// layout with none, or done already, stays as it is, but for its
-/// `mounted_lines`.
+/// them: the restore makes that.  `merged_seeds` keeps what they were, their
+/// content too (`as_found`).  A layout with none, or done already, stays as
+/// it is, but for its `mounted_lines`.
 pub(crate) fn merged(v: &mut Value) {
     mounted_lines(v);
     let fss = v.arr_at(&["storage", "btrfs"]).to_vec();
@@ -318,7 +362,7 @@ pub(crate) fn merged(v: &mut Value) {
             gone.push(me);
             continue;
         }
-        let (kept, taken): (Vec<Value>, Vec<Value>) =
+        let (kept, mut taken): (Vec<Value>, Vec<Value>) =
             fs.arr_at(&["seeds"]).iter().cloned().partition(|x| {
                 s(x, "uuid").is_none_or(|u| stay.contains_key(&u.to_ascii_lowercase()))
             });
@@ -329,6 +373,10 @@ pub(crate) fn merged(v: &mut Value) {
             .unwrap_or(Value::Null);
         let theirs: Vec<String> = taken.iter().filter_map(|x| s(x, "device")).collect();
         if !theirs.is_empty() {
+            for x in &mut taken {
+                let was = s(x, "device").and_then(|d| find_device(v, &d)?.get("content").cloned());
+                x.put("content", was.unwrap_or(Value::Null));
+            }
             for_each_device_mut(v, |d| {
                 if s(d, "name").is_some_and(|n| theirs.contains(&n)) {
                     if let Some(c) = d.get_mut("content") {

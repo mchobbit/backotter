@@ -14,7 +14,9 @@
 //!     format); one mounted nowhere that a target this run wipes holds
 //!     right now as the dump found it (the source's own disk: its only
 //!     copy), a plan problem, `only_copy`, unless `--accept-empty` names it
-//!     (`only_copy_problems`, audit r2stacks-3);
+//!     (`only_copy_problems`, audit r2stacks-3).  So is a btrfs's seed
+//!     device there: the backup has the files as the btrfs built on it shows
+//!     them, not what that one changed or deleted since;
 //!   - an exported ZFS pool under an imported pool's name but with another
 //!     GUID (nothing restores it, commands.rs's WARNING note): where a
 //!     target this run wipes holds its label right now, or, for a pool on
@@ -152,11 +154,22 @@ fn holding(sys: &Sys, t: &TargetDisk, c: &Value) -> Option<String> {
         .map(BlockDev::dev_path)
 }
 
+/// The seed devices that `only_copy_problems` asks about; none on `SteamOS`,
+/// as for `unbacked`.
+fn seeds(layout: &Layout) -> Vec<super::seeds::Seed> {
+    if super::steamos::of(&layout.v).is_some() {
+        return Vec::new();
+    }
+    super::seeds::as_found(&layout.v)
+}
+
 /// A plan problem, `only_copy`, for each filesystem format makes anew that
 /// was mounted nowhere when the dump was made (BUILT's `unbacked`), when the
 /// target this run wipes or formats holds it right now as the dump found
 /// it: the source's own disk, restored in place, where it is the only copy
-/// (no backup of files has it).  The restore would erase it and report
+/// (no backup of files has it), and for each seed device there
+/// (`seeds::as_found`), which alone has what the btrfs built on it changed
+/// or deleted, whatever is made of it.  The restore would erase it and report
 /// success (audit r2stacks-3: a data partition back with 0 of its files; a
 /// noauto /boot back without its kernels, stopping at `grub>`).  Not where
 /// the target is blank or holds something else (new disks, or the old one
@@ -173,17 +186,25 @@ pub(crate) fn only_copy_problems(
     built: &Built,
 ) -> Vec<Problem> {
     let mut out = Vec::new();
-    if built.unbacked.is_empty()
+    let seeds = seeds(layout);
+    if built.unbacked.is_empty() && seeds.is_empty()
         || !(super::target::partition_runs(layout, opts, system, sys, mapping)
             || opts.only == Some(Stage::Format))
     {
         return out;
     }
-    for src in &built.unbacked {
+    let backed = source_devices(layout);
+    let other = built.unbacked.iter();
+    let other = other.filter(|x| !seeds.iter().any(|y| y.dev == **x));
+    let other = other.filter_map(|x| Some((x, layout.content(x)?, None)));
+    for (src, c, seed) in other.chain(seeds.iter().map(|x| (&x.dev, &x.content, Some(x)))) {
         if opts.accept_empty.contains(src) {
             continue;
         }
-        let Some(c) = layout.content(src) else { continue };
+        // What is built on it, where the backup has that one's files.
+        let on_it = seed
+            .filter(|x| x.devs.iter().any(|d| backed.contains(d)))
+            .map(|x| &x.on_it);
         // The source disk it is on, and that disk's target.
         let Some(d) = layout
             .disks
@@ -207,6 +228,8 @@ pub(crate) fn only_copy_problems(
             .arr(&["storage", "fstab"])
             .iter()
             .find(|e| s(e, "resolves_to").as_deref() == Some(src.as_str()))
+            // (One that is made a device of the other has that one's lines.)
+            .filter(|_| layout.content(src).and_then(|x| s(x, "uuid")) == s(c, "uuid"))
             .and_then(|e| Some((s(e, "file")?, s(e, "options").unwrap_or_default())))
         {
             Some((file, o)) => {
@@ -219,19 +242,25 @@ pub(crate) fn only_copy_problems(
             }
             None => (String::new(), String::new()),
         };
-        out.push(
-            Problem::new(
-                ProblemCode::OnlyCopy,
-                format!(
-                    "{src}: its {ty}{label} is on {at} right now, as the dump found it, but it was mounted nowhere when the dump was made{line}, so no backup of files has what is on it: this is its only copy, and the restore would erase it and make it anew, EMPTY; mount it and back up again (or copy off what it holds) before restoring onto {}, or give --accept-empty {src} to restore with it made anew empty",
-                    t.path()
-                ),
-            )
+        let text = match on_it {
+            None => format!(
+                "{src}: its {ty}{label} is on {at} right now, as the dump found it, but it was mounted nowhere when the dump was made{line}, so no backup of files has what is on it: this is its only copy, and the restore would erase it and make it anew, EMPTY; mount it and back up again (or copy off what it holds) before restoring onto {}, or give --accept-empty {src} to restore with it made anew empty",
+                t.path()
+            ),
+            Some(u) => format!(
+                "{src}: its {ty}{label}, the seed device that btrfs {u} is built on, is on {at} right now, as the dump found it{line}: the backup has the files as btrfs {u} shows them, not what that one has changed or deleted since, which is on the seed alone, and the restore would erase it; copy off what you need of it before restoring onto {}, or give --accept-empty {src} to restore with the seed erased",
+                t.path()
+            ),
+        };
+        let mut p = Problem::new(ProblemCode::OnlyCopy, text)
             .with("dev", src.as_str())
             .with("target", t.b.name.as_str())
             .with("type", ty.as_str())
-            .with("mount", mount.as_str()),
-        );
+            .with("mount", mount.as_str());
+        if let Some(u) = on_it {
+            p = p.with("seed_of", u.as_str());
+        }
+        out.push(p);
     }
     out
 }
@@ -539,11 +568,13 @@ fn stacked_stale_problem(
 
 impl Builder<'_> {
     /// Whether --accept-empty's DEV names a filesystem format makes anew
-    /// that was mounted nowhere when the dump was made (`only_copy`'s).
+    /// that was mounted nowhere when the dump was made, or a seed device
+    /// (`only_copy`'s).
     pub(crate) fn accepts_unbacked(&self, dev: &str) -> bool {
-        self.layout
-            .content(dev)
-            .is_some_and(|c| self.unbacked(dev, c).is_some_and(|(_, _, mounted)| !mounted))
+        self.layout.content(dev).is_some_and(|c| {
+            self.unbacked(dev, c)
+                .is_some_and(|(_, _, mounted)| !mounted)
+        }) || seeds(self.layout).iter().any(|x| x.dev == dev)
     }
 
     /// On an own-tree system, a plan problem for each used disk that holds
@@ -648,7 +679,8 @@ impl Builder<'_> {
             );
         }
         // A seed device that stays by itself: the backup of what is built on
-        // it has its files, and `btrfs_seeds` says what it is made as.
+        // it has its files, and `btrfs_seeds` says what it is made as
+        // (`only_copy_problems` asks before it is erased).
         let on_it = uuid
             .filter(|_| ty == "btrfs")
             .map_or_else(Vec::new, |u| super::seeds::built_on(&self.layout.v, &u));

@@ -484,7 +484,9 @@ Rebuilds the disks LAYOUT.json (from `bko-holt dump`) describes, in stages:
                     mounted nowhere when the dump was made, so not in the
                     backup, whose only copy a target holds now (the
                     source's own disk): made anew, empty, rather than being
-                    a problem.  Or a device of an exported ZFS pool with an
+                    a problem.  Or a btrfs's seed device there, which alone
+                    has what the btrfs built on it changed or deleted:
+                    erased, rather than being a problem.  Or a device of an exported ZFS pool with an
                     imported pool's name but another GUID (not in the
                     backup) whose label a target this run wipes holds now:
                     erased with the rest, rather than being a problem

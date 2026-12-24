@@ -4712,21 +4712,20 @@ fn thousands_of_mounts_are_no_matter() {
     assert!(took < 20, "{took} s, not one or two");
 }
 
-/// fstab has the hidden one at another place, where the restore mounts it:
-/// it gets what was seen there, not what was seen in its place.
+/// fstab has the hidden one at another place, where nothing was mounted: it isn't
+/// mounted there for the restore, and what the backup has there, the root's own,
+/// goes back into the root.
 #[test]
-fn a_hidden_disk_gets_what_was_at_fstabs_place_for_it() {
+fn a_hidden_disk_gets_nothing_of_what_was_at_fstabs_place_for_it() {
     let t = two_disks();
     let v = hidden_dump(&t, &fstab_line(0x33, "/data"), &format!("{OLD}{NEW}"), &[]);
     let b = planned(&v);
-    assert_eq!(places(&b)[1..], ["sdr1 /data", "sds1 /srv"]);
+    assert_eq!(places(&b)[1..], ["sds1 /srv"]);
     let n = hidden_notes(&b);
-    let by = "/dev/sdl1 (ext4 \"new\") mounted over it";
-    let says = gets_files("/srv", by, ONE).replace(
-        "mounts it at /srv, and what the backup has under /srv, the files that were seen in its place, goes",
-        "mounts it at /data, and what the backup has under /data, the files that were seen there without it, goes",
-    );
-    assert_eq!((n.len(), &n[0].text), (1, &says));
+    let start = "sdk1: WARNING: its ext4 \"old\" is made anew, EMPTY: it was mounted at /srv, with ";
+    assert!(n.len() == 1 && n[0].text.starts_with(start), "{n:?}");
+    let says = "fstab's /data (sdk1) wasn't mounted when the source was dumped: the backup has none of its files, so it is made empty and not mounted for the restore; what the backup has under /data is the filesystem below's own, and goes back there; the restored system mounts sdk1 there, as fstab says, and those files are then below it, on sda1";
+    assert!(b.notes.iter().any(|n| n == says), "{:#?}", b.notes);
 }
 
 /// An overlay whose layers are directories in the disk that it hides shows

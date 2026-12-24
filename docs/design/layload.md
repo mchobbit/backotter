@@ -484,13 +484,22 @@ cover (audit cmds2-1, cmds2-7; load/unlisted.rs):
   in a Note: its files go into the filesystem below.  The ESP a running
   system's dump has at /efi or /boot with no fstab line (gpt-auto's) is
   left as before, with a Note (stick-stacks.md D9).
-- A `noauto` line (without `x-systemd.automount`) that the source hadn't
-  mounted when it was dumped (no mount and no backup source at its path)
-  has none of its files in the backup: what the backup has there is the
-  filesystem below's.  It isn't mounted, with a Note.  /boot, what is
-  below it, /efi and an ESP are mounted all the same, since the boot stage
-  writes there, with a Note that the backup has none of their files.  A
-  dump without backup sources can't tell, and mounts it.
+- A line (without `x-systemd.automount`) at whose path nothing was mounted
+  when the source was dumped (no mount and no backup source there): what the
+  backup has at that path is the filesystem below's.  The line's own isn't
+  mounted there, or it would get those files, over its own of the same
+  names, and the one below would lose them.  It gets its files where it was
+  read, if it was, and a Note says so, and that the restored system mounts it
+  there again over those below.  Mounted all the same:
+  - a `noauto` line at /boot, below it, at /efi or of an ESP, since the boot
+    stage writes there, with a Note that the backup has none of their files;
+  - a line without `noauto` there, and at another place that the boot stage
+    needs (`BOOT` in load/elsewhere.rs: /etc, /usr but not /usr/local,
+    /nix/store ...), unless its filesystem (of a btrfs that subvolume) was read
+    elsewhere;
+  - any line of a dump without backup sources, which can't tell, and one
+    without `noauto` where none is of `/`, on ostree, on a system whose
+    backup is its own tree, and off Linux.
 
 A btrfs whose superblock has `compress_zstd` while no compression property
 and no fstab `compress` option says so is mounted with

@@ -1312,7 +1312,7 @@ pub fn build(layout: &Layout, opts: &Options, mapping: &Mapping) -> Built {
         md_left_out: vec![],
         unbacked: vec![],
         closed: vec![],
-        noauto_btrfs: BTreeMap::new(),
+        unmounted: vec![],
         left_empty_paths: vec![],
         hidden,
         moved: moved.unwrap_or_default(),
@@ -1526,11 +1526,9 @@ pub(crate) struct Builder<'a> {
     pub(crate) unbacked: Vec<super::unbacked::Unbacked>,
     /// Built's `closed`.
     pub(crate) closed: Vec<String>,
-    /// btrfs subvolumes on a noauto fstab line the source hadn't mounted,
-    /// by that line's mount point: the subvolume and where the backup has
-    /// its files, through another mount of the same btrfs (`btrfs_plans`,
-    /// for load/unlisted.rs's note).
-    pub(crate) noauto_btrfs: BTreeMap<String, (String, String)>,
+    /// The fstab lines whose place had nothing mounted when the source was
+    /// dumped, and that aren't mounted for the restore (load/unlisted.rs).
+    pub(crate) unmounted: Vec<super::unlisted::UnmountedLine>,
     /// The fstab mount points (as in the restored system) on an NTFS or
     /// exFAT the format stage leaves empty, not mounted: the restore leaves
     /// out what the backup has under them (`left_empty_globs`).
@@ -9526,7 +9524,7 @@ impl Builder<'_> {
                 .and_then(Value::as_u64)
                 .unwrap_or(5);
             let mut mounts = Vec::new();
-            // The noauto lines the source hadn't mounted, which the mount
+            // The lines whose place had nothing mounted, which the mount
             // stage doesn't mount either (load/unlisted.rs): no mount
             // point of the backup's.  Their subvolumes are planned where
             // another mount shows them (the top level's at /mnt/pool), as
@@ -9543,7 +9541,7 @@ impl Builder<'_> {
                     continue;
                 };
                 let skip = s(e, "resolves_to").is_some_and(|r| {
-                    self.noauto_unmounted_kind(e, &target, &r) == Some(false)
+                    self.unmounted_kind(e, &target, &r) == Some(false)
                 });
                 // fstab's \040 decoded, as libmount does (audit records-2).
                 let o = crate::mounts::unescape(&s(e, "options").unwrap_or_default());
@@ -9680,8 +9678,9 @@ impl Builder<'_> {
             // load/unlisted.rs), nor one that holds subvolumes the backup
             // has (openSUSE's @, all of whose content is @/home, @/var...;
             // a container with files of its own besides is left out too,
-            // since the layout doesn't tell), nor a noauto line's, whose
-            // own note says it's made empty (`noauto_unmounted`).
+            // since the layout doesn't tell), nor that of a line that
+            // isn't mounted, whose own note says it's made empty
+            // (`line_unmounted`).
             let read: BTreeSet<String> = self
                 .layout
                 .arr(&["storage", "backup_sources"])
@@ -9742,22 +9741,6 @@ impl Builder<'_> {
                 self.notes.push(format!(
                     "btrfs {uuid}: the source ran from nobara-updater's recovery root .nobara-updater/{job}/root (at /), restored there: its entry nobara-recovery-{job} boots it{others_empty}"
                 ));
-            }
-            for u in unmounted {
-                let at = u.target.trim_end_matches('/');
-                let at = if at.is_empty() { "/" } else { at };
-                // One a mount stage's mount shows at its own target (an
-                // fstab line's, or a mount by no fstab line that
-                // `unlisted_btrfs` added: @data by hand at /data): its
-                // files come back there.
-                if let Some(m) = mounts.iter().find(|m| m.subvol == u.subvol) {
-                    let via = m.target.clone();
-                    self.noauto_btrfs.insert(at.to_string(), (u.subvol, via));
-                    continue;
-                }
-                if let Some(via) = crate::load::shared::backup_path(&mounts, &others, &u.subvol) {
-                    self.noauto_btrfs.insert(at.to_string(), (u.subvol, via));
-                }
             }
             let mut plan = crate::load::shared::plan_among(&subs, &mounts, &others);
             // (Not where the backup has other files at its own mount:
@@ -10671,11 +10654,15 @@ impl Builder<'_> {
             // `--only mount`) is mounted as found, as it always was, and the
             // backup's files under it go back into it
             // (`Mapping::windows_found`).
+            let is_unmounted = self.unmounted_kind(e, &file, &src) == Some(false);
             if let Some(fs) = self.left_empty(&src) {
                 if self.names.mapping.windows_found.contains(&src) {
-                    self.notes.push(format!(
-                        "fstab's {file} ({ty}) is on {src}, whose {fs} is on {dev} already, which this run doesn't partition: mounted for the restore as found, so what the backup has under {file} is restored into it"
-                    ));
+                    // (`line_unmounted` says it of one that isn't mounted.)
+                    if !is_unmounted {
+                        self.notes.push(format!(
+                            "fstab's {file} ({ty}) is on {src}, whose {fs} is on {dev} already, which this run doesn't partition: mounted for the restore as found, so what the backup has under {file} is restored into it"
+                        ));
+                    }
                 } else {
                     // Said once the tree's mount points are all known.
                     left_empty.push((e.clone(), file.clone(), ty.clone(), src.clone(), fs));
@@ -10712,9 +10699,17 @@ impl Builder<'_> {
                 ));
                 continue;
             }
-            // A noauto line the source hadn't mounted: not in the backup
-            // (load/unlisted.rs).
-            if self.noauto_unmounted(e, &file, &src) {
+            // Nothing was mounted there when the source was dumped: the
+            // backup has the files of what is below (load/unlisted.rs).
+            if self.line_unmounted(e, &file, &src) {
+                // (Whether it is mounted or not, a line that the dump misread
+                // is refused.)
+                if !super::unlisted::has_option(e, "noauto") {
+                    let options = s(e, "options").unwrap_or_default();
+                    self.view_problem(&file, &crate::mounts::unescape(&options));
+                    self.fstab_type_problem(&file, &ty, &src);
+                    self.mount_point_problem(&file, &src);
+                }
                 continue;
             }
             if fell_back {
@@ -11077,6 +11072,7 @@ impl Builder<'_> {
             }
         }
         self.moved_notes(&ms);
+        self.line_notes(&ms);
         ms.sort_by(|a, b| {
             let depth = |p: &str| if p == "/" { 0 } else { p.matches('/').count() };
             depth(&a.0).cmp(&depth(&b.0)).then(a.0.cmp(&b.0))

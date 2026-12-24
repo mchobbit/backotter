@@ -31,7 +31,7 @@
 //! contents are left out of the restore, as the btrfs aliases' are, and
 //! the restored system mounts it again where it wants it.  (Of one that
 //! another mount hid at one of the two see load/elsewhere.rs.)  An fstab line
-//! that mounts it elsewhere but wasn't mounted when backed up (noauto)
+//! that mounts it elsewhere but wasn't mounted when backed up
 //! holds none of its files: it isn't mounted for the restore (below,
 //! audit cmds2-7), its files come back through the mount by hand, and
 //! what the backup has under that line's path goes back on the filesystem
@@ -65,19 +65,24 @@
 //! `source open` mounts.)  One a dump made in an opened source marks
 //! `gpt_auto` is load/espdir.rs's, mounted before.
 //!
-//! The other way (audit cmds2-7): a `noauto` fstab line the source hadn't
-//! mounted when it was dumped (nothing in storage.mounts or the backup
-//! sources at its path) has no files in the backup: what the backup has
-//! under its path is the filesystem below's own.  It isn't mounted for the
-//! restore, so those go back where the source had them; a note says it
-//! comes back empty.  /boot, the ESPs and what is below /boot are mounted
-//! all the same (the boot stage writes the loader there), with a note that
-//! the backup has none of their files.  A dump without backup sources (an
-//! older one) can't tell: mounted, as before.
+//! The other way (audit cmds2-7): an fstab line at whose place nothing was
+//! mounted when the source was dumped (nothing in storage.mounts or the
+//! backup sources), as it is `noauto`, or was unmounted, or names a disk that
+//! was mounted elsewhere.  What the backup has at that place is the filesystem
+//! below's own.  Mounted there for the restore, the line's filesystem got
+//! those files, over its own of the same names, and the one below lost them (a
+//! guest, 2026-12-24).  So it isn't mounted there: the files go back where the
+//! source had them, the line's filesystem gets its own at the place where it was
+//! read, if it was, and a note says so, and what the restored system then mounts
+//! over what.  Mounted all the same are `noauto` lines at /boot and below, and
+//! the ESPs, where the boot stage writes the loader, with a note; and, as the
+//! dump doesn't tell of files at their places, of the lines without `noauto`
+//! those that `needs_line` has.  A dump without backup sources (an older one)
+//! can't tell: mounted, as before.
 
 use super::commands::{Builder, Cmd, safe_target_subpath};
 use super::elsewhere::skips;
-use super::landing::{Dir, Landing, There, Told};
+use super::landing::{Dir, Goes, Landing, There, Told};
 use super::shared::{self, glob_literal, under_dir};
 use crate::covered::{self, Seen};
 use crate::json::Value;
@@ -280,6 +285,62 @@ enum Left {
     Said(String),
 }
 
+/// A line of fstab that isn't mounted for the restore, as nothing was mounted
+/// at its place when the source was dumped (`Builder::unmounted_kind`).
+#[derive(Debug)]
+pub(crate) struct UnmountedLine {
+    at: String,
+    src: String,
+    /// The subvolume, of a btrfs.
+    subvol: Option<String>,
+    noauto: bool,
+    /// Its note as the mount stage first had it.
+    note: String,
+}
+
+/// What its note says of a filesystem that the backup has no files of.
+const NONE: &str =
+    ": the backup has none of its files, so it is made empty and not mounted for the restore";
+
+impl UnmountedLine {
+    /// Its note, with what becomes of its FILES, and of what the backup has at
+    /// its place (GOES).
+    fn text(&self, files: &str, goes: &str) -> String {
+        let Self { at, src, .. } = self;
+        let is = if self.noauto { "is noauto and " } else { "" };
+        let subvol = self.subvol.iter().filter(|sv| !sv.is_empty());
+        let subvol: String = subvol.map(|sv| format!(", btrfs subvolume {sv}")).collect();
+        format!(
+            "fstab's {at} ({src}{subvol}) {is}wasn't mounted when the source was dumped{files}; {goes}"
+        )
+    }
+
+    /// What it says of what the backup has at its place, of what is below that.
+    fn goes_back(&self) -> String {
+        let at = &self.at;
+        format!("what the backup has under {at} is the filesystem below's own, and goes back there")
+    }
+}
+
+/// What such a note says of a filesystem whose files come back at VIA, where the
+/// source had it mounted BY_HAND or by another line.
+fn back_through(via: &str, by_hand: bool) -> String {
+    let had = if by_hand {
+        "the source had it mounted with no fstab line and "
+    } else {
+        ""
+    };
+    format!(
+        ", so it isn't mounted for the restore: its files come back through {via}, where {had}the backup has them"
+    )
+}
+
+/// Whether E, a line of fstab, has the OPTION.
+pub(super) fn has_option(e: &Value, option: &str) -> bool {
+    let all = e.get_str("options").unwrap_or_default();
+    all.split(',').any(|o| o == option)
+}
+
 /// What becomes of a btrfs `Unlisted` (`btrfs_plans` decides, the mount
 /// stage acts).
 #[derive(Debug, Clone, PartialEq)]
@@ -298,17 +359,17 @@ pub(crate) enum BtrfsWay {
 }
 
 impl Builder<'_> {
-    /// Fstab entry E at FILE, on SRC (a source name): whether it is a
-    /// `noauto` line (no x-systemd.automount, which the restored system
-    /// mounts at the first access) that the source hadn't mounted when it
-    /// was dumped: `Some(true)` for /boot, the ESPs and what is below /boot,
-    /// mounted for the restore all the same, `Some(false)` for the rest,
-    /// not mounted for the restore.  Says nothing (`noauto_unmounted`
-    /// does): `btrfs_plans` asks it too.
-    pub(crate) fn noauto_unmounted_kind(&self, e: &Value, file: &str, src: &str) -> Option<bool> {
-        let opts = s(e, "options").unwrap_or_default();
-        let opts: Vec<&str> = opts.split(',').collect();
-        if !opts.contains(&"noauto") || opts.contains(&"x-systemd.automount") {
+    /// Fstab entry E at FILE, on SRC (a source name): whether nothing was
+    /// mounted there when the source was dumped, though fstab has it (no
+    /// x-systemd.automount, which the system mounts at the first access).
+    /// `Some(false)`: so it isn't mounted for the restore either, as what the
+    /// backup has there is the filesystem below's.  `Some(true)`: a `noauto`
+    /// line at /boot or below, or an ESP's, mounted for the restore all the
+    /// same, with a note.  None for any other line, one that isn't `noauto`
+    /// included where the restore needs what it mounts (`needs_line`).  Says
+    /// nothing (`line_unmounted` does): `btrfs_plans` asks it too.
+    pub(crate) fn unmounted_kind(&self, e: &Value, file: &str, src: &str) -> Option<bool> {
+        if has_option(e, "x-systemd.automount") {
             return None;
         }
         let sources = self
@@ -332,37 +393,83 @@ impl Builder<'_> {
             .arr(&["boot", "esps"])
             .iter()
             .any(|x| s(x, "device").as_deref() == Some(src));
-        Some(at == "/boot" || at.starts_with("/boot/") || at == "/efi" || esp)
+        let boot = esp || under_dir(&at, "/boot") || at == "/efi";
+        if !has_option(e, "noauto") && (boot || self.needs_line(e, &at, src)) {
+            return None;
+        }
+        Some(boot)
     }
 
-    /// `noauto_unmounted_kind`, said in a note; true when the line isn't
-    /// mounted for the restore.  A btrfs subvolume that another mount of
-    /// the same btrfs shows (its top level at /mnt/pool, say) is in the
-    /// backup there, and the note says where (`btrfs_plans`).
-    pub(crate) fn noauto_unmounted(&mut self, e: &Value, file: &str, src: &str) -> bool {
-        let Some(anyway) = self.noauto_unmounted_kind(e, file, src) else {
+    /// Whether E, a line of fstab for SRC at AT, where nothing was mounted, is
+    /// mounted for the restore all the same: on a system whose tree isn't
+    /// fstab's; where the dump doesn't say that the backup has `/`; an ESP; where
+    /// one that comes back at another place was hidden (load/elsewhere.rs), but by
+    /// nothing that the backup has there; and where the boot stage needs what is
+    /// there, unless that was read at another place, as then it comes back from
+    /// that.
+    fn needs_line(&self, e: &Value, at: &str, src: &str) -> bool {
+        let v = &self.layout.v;
+        let mut sources = v.arr_at(&["storage", "backup_sources"]).iter();
+        let is_root = |b: &Value| b.get_str("path") == Some("/") && b.get_str("from").is_some();
+        let device = super::layout::find_device(v, src);
+        let entries = self.dumped.arr(&["storage", "mounts"]);
+        let of = |e: &Value, k: &str| trim(e.get_str(k).unwrap_or_default());
+        let is_above = |c: &covered::Cover| {
+            let is_it = |e: &Value| of(e, "target") == c.target && of(e, "source") == c.source;
+            c.target != at && entries.iter().any(is_it)
+        };
+        let mut hidden = self.moved.iter();
+        let is_unread = hidden
+            .any(|m| of(&entries[m.mount], "target") == at && !m.by.as_ref().is_some_and(is_above));
+        self.fam.is_some()
+            || is_unread
+            || !follows_mounts(v)
+            || at == "/"
+            || !sources.any(is_root)
+            || device.is_some_and(super::unbacked::is_esp)
+            || super::elsewhere::for_the_boot(v, at) && !self.is_read(e, src)
+    }
+
+    /// Whether the backup was read from the filesystem on SRC, of a btrfs from
+    /// the subvolume that E, a line of fstab, mounts of it.
+    fn is_read(&self, e: &Value, src: &str) -> bool {
+        let v = &self.layout.v;
+        let entries = v.arr_at(&["storage", "mounts"]);
+        let on = self.fs_on(src);
+        let sources = v.arr_at(&["storage", "backup_sources"]).iter();
+        let whole = sources.filter_map(|b| {
+            let seen = self.hidden.seen_at(entries, b.get_str("from")?)?;
+            let is_it = self.fs_of(seen) == on && covered::directory(seen).is_empty();
+            is_it.then(|| shared::Mount {
+                target: trim(b.get_str("path").unwrap_or_default()),
+                subvol: covered::subvol(seen).unwrap_or_default(),
+            })
+        });
+        let whole: Vec<shared::Mount> = whole.collect();
+        let subvol = self.line_subvol(e, src).unwrap_or_default();
+        whole.iter().any(|m| m.subvol == subvol)
+            || shared::backup_path(&whole, &shared::backup_mount_points(v), &subvol).is_some()
+    }
+
+    /// The subvolume that E, a line of fstab for SRC, mounts, if that is a btrfs
+    /// ("": the top level).
+    fn line_subvol(&self, e: &Value, src: &str) -> Option<String> {
+        let is_btrfs = self.layout.content(src)?.get_str("type") == Some("btrfs");
+        let options = crate::mounts::unescape(e.get_str("options").unwrap_or_default());
+        is_btrfs.then(|| covered::subvol_by(&self.layout.v, src, &options))
+    }
+
+    /// `unmounted_kind`, said in a note; true when the line isn't mounted for
+    /// the restore.
+    pub(crate) fn line_unmounted(&mut self, e: &Value, file: &str, src: &str) -> bool {
+        let Some(anyway) = self.unmounted_kind(e, file, src) else {
             return false;
         };
         let at = trim(file);
-        // The same filesystem mounted by no fstab line elsewhere (by hand
-        // at /mnt/debian), which the mount stage mounts (`unlisted_mounts`):
-        // its files come back there, not empty.
-        let by_hand = self
-            .unlisted_sources()
-            .into_iter()
-            .find(|u| {
-                u.device == src
-                    && u.fstype != "btrfs"
-                    && u.whole()
-                    && safe_target_subpath(&u.path)
-                    && self.unlisted_made(u).is_some()
-                    && self.unlisted_hidden(u).is_none()
-            })
-            .map(|u| u.path);
         if anyway {
             // Mounted at both (`unlisted_unheld` says so and leaves this
             // line's directory out): not made empty.
-            self.notes.push(match &by_hand {
+            self.notes.push(match self.by_hand(src) {
                 Some(via) => format!(
                     "fstab's {at} ({src}) is noauto and wasn't mounted when the source was dumped; mounted for the restore all the same, since the boot stage writes there: its files come back through {via}, where the source had it mounted with no fstab line and the backup has them"
                 ),
@@ -372,22 +479,97 @@ impl Builder<'_> {
             });
             return false;
         }
-        if let Some((subvol, via)) = self.noauto_btrfs.get(&at).cloned() {
-            self.notes.push(format!(
-                "fstab's {at} ({src}, btrfs subvolume {subvol}) is noauto and wasn't mounted when the source was dumped, so it isn't mounted for the restore: its files come back through {via}, where the backup has them; what the backup has under {at} is the filesystem below's own, and goes back there"
-            ));
-            return true;
-        }
-        if let Some(via) = by_hand {
-            self.notes.push(format!(
-                "fstab's {at} ({src}) is noauto and wasn't mounted when the source was dumped, so it isn't mounted for the restore: its files come back through {via}, where the source had it mounted with no fstab line and the backup has them; what the backup has under {at} is the filesystem below's own, and goes back there"
-            ));
-            return true;
-        }
-        self.notes.push(format!(
-            "fstab's {at} ({src}) is noauto and wasn't mounted when the source was dumped: the backup has none of its files, so it is made empty and not mounted for the restore; what the backup has under {at} is the filesystem below's own, and goes back there"
-        ));
+        let mut line = UnmountedLine {
+            at,
+            src: src.to_string(),
+            subvol: self.line_subvol(e, src),
+            noauto: has_option(e, "noauto"),
+            note: String::new(),
+        };
+        // (`line_notes` corrects it, once the mount stage is known.)
+        let files = self.by_hand(src).map(|via| back_through(&via, true));
+        line.note = line.text(files.as_deref().unwrap_or(NONE), &line.goes_back());
+        self.notes.push(line.note.clone());
+        self.unmounted.push(line);
         true
+    }
+
+    /// Where the source had the filesystem on SRC mounted by no fstab line, at a
+    /// place where the mount stage mounts it (`unlisted_mounts`): its files come
+    /// back there.
+    fn by_hand(&self, src: &str) -> Option<String> {
+        let mut all = self.unlisted_sources().into_iter();
+        let one = all.find(|u| {
+            u.device == src
+                && u.fstype != "btrfs"
+                && u.whole()
+                && safe_target_subpath(&u.path)
+                && self.unlisted_made(u).is_some()
+                && self.unlisted_hidden(u).is_none()
+        });
+        one.map(|u| u.path)
+    }
+
+    /// Corrects `line_unmounted`'s notes, now that MS, the mount stage's mounts,
+    /// say what comes back where: where the files of that filesystem do, which
+    /// may have been read at another place; and, of a line that the restored
+    /// system mounts by itself, what is then below it.
+    pub(crate) fn line_notes(&mut self, ms: &[(String, Cmd)]) {
+        // (Other systems' mounts tell nothing of that.)
+        if self.fam.is_some() || self.unmounted.is_empty() {
+            return;
+        }
+        let landing = self.landing(ms, &self.tree_globs(ms));
+        for line in &self.unmounted {
+            let now = self.line_note(line, &landing);
+            if let Some(n) = self.notes.iter_mut().find(|n| **n == line.note) {
+                *n = now;
+            }
+        }
+    }
+
+    /// The note of LINE, by LANDING.
+    fn line_note(&self, line: &UnmountedLine, landing: &Landing<'_>) -> String {
+        let UnmountedLine { at, src, .. } = line;
+        let dir = self.dir_on(src, line.subvol.as_deref());
+        let files = match landing.home(&dir) {
+            Some(p) => back_through(&p, self.by_hand(src).as_ref() == Some(&p)),
+            // (Other notes say what becomes of them.)
+            None if landing.has_part_of(&dir) => ", so it isn't mounted for the restore".into(),
+            None if self.left_empty(src).is_some() => {
+                ": the backup has none of its files, and it isn't mounted for the restore, which leaves it as it is".into()
+            }
+            None => NONE.into(),
+        };
+        let on = match landing.goes(at) {
+            Goes::On(q, Some(_)) if landing.is_home(at) => q,
+            _ => {
+                let goes = self.goes_where(landing, at);
+                return line.text(&files, &format!("what the backup has under {at} {goes}"));
+            }
+        };
+        if line.noauto {
+            return line.text(&files, &line.goes_back());
+        }
+        let below = landing.made_at(on);
+        let name = self.name_of(below);
+        let mut lines = self.layout.arr(&["storage", "fstab"]).iter();
+        let is_mounted = on == "/"
+            || lines.any(|l| {
+                l.get_str("file").map(trim).as_deref() == Some(on)
+                    && !has_option(l, "noauto")
+                    && covered::names(&self.layout.v, l, below)
+            });
+        let then = if is_mounted {
+            format!("those files are then below it, on {name}")
+        } else {
+            format!("those files are on {name}, which it doesn't mount at {on} by itself")
+        };
+        let goes = format!(
+            "{}; the restored system mounts {src} there, as fstab says, and {then}",
+            line.goes_back()
+        );
+        line.text(&files, &goes)
     }
 
     /// Whether this layout's tree is fstab's (`fstab_tree`).
@@ -837,7 +1019,7 @@ impl Builder<'_> {
     /// U, WHAT the filesystem it is, mounted by an fstab line at OTHER too,
     /// where it wasn't mounted when backed up (noauto, and mounted for the
     /// restore all the same: /boot, an ESP, below /boot, or a dump without
-    /// backup sources; `noauto_unmounted`; a btrfs's, `BtrfsWay::Unheld`):
+    /// backup sources; `line_unmounted`; a btrfs's, `BtrfsWay::Unheld`):
     /// the backup has its files at U's path, and at OTHER the directory of
     /// the filesystem below, or what was mounted there instead, which isn't
     /// its root.  Mounted at both; OTHER's directory left out of the restore,

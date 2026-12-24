@@ -677,6 +677,23 @@ impl Case {
         out
     }
 
+    /// The disks of LINES that get what the backup has at their places from what is
+    /// below, as nothing was mounted there: not where the boot may need them.
+    fn on_the_wrong_disk(&self, lines: &[Line], was: &Table) -> Vec<String> {
+        let is_boots = |at: &str| is_under(at, "/boot") || is_under(at, "/usr");
+        let is_free = |l: &&Line| was.0.iter().all(|m| m.at != l.at) && !is_boots(l.at);
+        let mut out = Vec::new();
+        for l in lines.iter().filter(is_free) {
+            for (p, x) in self.places.iter().filter(|(p, _)| is_under(p, l.at)) {
+                let gets = x.onto.as_ref().is_some_and(|(_, on)| *on == l.files);
+                if gets && x.source != l.files && !x.is_back() {
+                    out.push(format!("{:?} gets {:?}, seen at {p}", l.files, x.files));
+                }
+            }
+        }
+        out
+    }
+
     /// What the notes say that isn't so.
     fn untrue(&self) -> Vec<String> {
         let mut out = Vec::new();
@@ -846,7 +863,7 @@ fn what_goes_by_an_older_dumps_order_says_so() {
     let t = machine();
     let fstab = [
         "tmpfs /mnt/y tmpfs defaults 0 0\n".to_string(),
-        subvol_line("/@b", "/srv"),
+        subvol_line("/@b", "/boot/srv"),
         fstab_line(0x66, "/home/data"),
     ];
     let mounts = [
@@ -883,7 +900,8 @@ fn what_goes_by_an_older_dumps_order_says_so() {
 
 /// Over random layouts: no filesystem ends up without files that the backup has
 /// of it, or with another's, but a note says so, and no note says what isn't so.
-/// One that was hidden, but seen at a second place, has its own files back.
+/// One that was hidden, but seen at a second place, has its own files back.  And
+/// where nothing was mounted at fstab's place for one, it gets no others' there.
 #[test]
 fn no_file_goes_elsewhere_in_silence() {
     let t = machine();
@@ -896,7 +914,8 @@ fn no_file_goes_elsewhere_in_silence() {
         let b = planned_with(&v, &["--repo", "/r"]);
         let case = Case::new(&lines, &was, &v, &b);
         let lost = case.not_as_it_was(&lines, &was);
-        let faults = [case.unsaid(), case.untrue(), lost].concat();
+        let wrong = case.on_the_wrong_disk(&lines, &was);
+        let faults = [case.unsaid(), case.untrue(), lost, wrong].concat();
         assert!(faults.is_empty(), "{}", shown(i, &faults, &fstab, &was, &b));
         let is_astray = |n: &String| n.contains(" is made anew, but what the backup has of it ");
         warned += usize::from(b.notes.iter().any(is_astray));
@@ -979,7 +998,7 @@ const NO_SHARE: &str = "nas:/export/srv /srv/data nfs4 noauto 0 0\n";
 fn files_that_dont_come_back_are_said() {
     let t = machine();
     let (k, h) = (|at| fstab_line(0x66, at), |at| subvol_line("/@h", at));
-    let again = "/srv/data/deep/@h";
+    let again = "/boot/data/deep/@h";
     for (layout, subject, places) in [
         // Below what it hid, which is mounted there again.
         (
@@ -987,16 +1006,16 @@ fn files_that_dont_come_back_are_said() {
             SECOND,
             "under /srv/data (if anything) goes onto sdk1".to_string(),
         ),
-        // Below the place of one that wasn't mounted.
+        // Below the place of one that wasn't mounted, and that the boot needs.
         (
-            (k("/srv/data"), &[('b', "/@a", "/srv")]),
+            (k("/usr/lib/d"), &[('b', "/@a", "/usr/lib")]),
             SUBVOL_A,
-            "under /srv/data (if anything) goes onto sdk1".to_string(),
+            "under /usr/lib/d (if anything) goes onto sdk1".to_string(),
         ),
         (
-            (h("/srv/data"), &[('b', "/@a", "/srv")]),
+            (h("/usr/lib/d"), &[('b', "/@a", "/usr/lib")]),
             SUBVOL_A,
-            "under /srv/data (if anything) goes onto subvolume @h of sdn1".to_string(),
+            "under /usr/lib/d (if anything) goes onto subvolume @h of sdn1".to_string(),
         ),
         // Only a directory of it was seen.
         (
@@ -1043,24 +1062,25 @@ fn files_that_dont_come_back_are_said() {
             SECOND,
             "under /boot/data (if anything) goes into another directory of it".to_string(),
         ),
-        // The subvolume that fstab has there was seen in the whole btrfs only.
+        // The subvolume that fstab has there was seen in the whole btrfs only: it is
+        // mounted there all the same, below /boot.
         (
-            (h("/srv/data"), &[('b', "/", "/mnt/top")]),
+            (h("/boot/data"), &[('b', "/", "/mnt/top")]),
             TOP,
             "under /mnt/top/@h (if anything) is left out of the restore".to_string(),
         ),
         (
-            (h("/srv/data"), &[('b', "/", "/srv")]),
+            (h("/boot/data"), &[('b', "/", "/boot")]),
             TOP,
-            "under /srv/@h (if anything) is left out of the restore, and under /srv/data (if anything) goes onto subvolume @h of sdn1".to_string(),
+            "under /boot/@h (if anything) is left out of the restore, and under /boot/data (if anything) goes onto subvolume @h of sdn1".to_string(),
         ),
         (
-            (h("/srv/data"), &[('b', "/", "/srv/data/deep")]),
+            (h("/boot/data"), &[('b', "/", "/boot/data/deep")]),
             TOP,
             format!("under {again} (if anything; except {again}/deep, which is back) is left out of the restore"),
         ),
         (
-            (h("/srv/data"), &[('b', "/", "/srv/data/deep"), ('l', "/", "/srv/data/k")]),
+            (h("/boot/data"), &[('b', "/", "/boot/data/deep"), ('l', "/", "/boot/data/k")]),
             TOP,
             format!("under {again} (if anything; except {again}/deep and 1 more, which are back) is left out of the restore"),
         ),
@@ -1074,53 +1094,212 @@ fn files_that_dont_come_back_are_said() {
 }
 
 /// fstab has sdk1, or a subvolume, at /srv/data, where nothing was mounted, and
-/// sdl1 was mounted by hand at /srv, with files of its own in data/.  Those go onto
-/// what fstab has there, whether that was mounted elsewhere or nowhere: a WARNING
-/// says so.
+/// what is below that has files of its own there.  Those go back into it, and not
+/// onto what fstab has there, which has its own back from where it was read: every
+/// file that the backup has is where it was (a guest, 2026-12-24: 17 files of one
+/// disk were on the other, over 8 of its own).
 #[test]
-fn files_at_an_unmounted_fstab_place_are_said() {
+fn files_at_an_unmounted_fstab_place_go_back() {
     let t = machine();
-    let astray = |what: &str, goes: &str| {
+    let (k, l) = (|at| fstab_line(0x66, at), |at| fstab_line(0x44, at));
+    let not_mounted = |line: &str| {
+        format!("fstab's /srv/data ({line}) wasn't mounted when the source was dumped")
+    };
+    let through = |at: &str| {
+        format!(", so it isn't mounted for the restore: its files come back through {at}, where ")
+    };
+    const HAD: &str = "the source had it mounted with no fstab line and ";
+    const NONE: &str =
+        ": the backup has none of its files, so it is made empty and not mounted for the restore; ";
+    const HAS: &str = "the backup has them; ";
+    let back = |disk: &str, then: &str| {
         format!(
-            "{what} is made anew, but what the backup has of it {goes}; to have that on it again, restore it there by hand afterwards"
+            "what the backup has under /srv/data is the filesystem below's own, and goes back there; the restored system mounts {disk} there, as fstab says, and those files are {then}"
         )
     };
-    let onto = |to: &str| {
-        astray(
-            SECOND,
-            &format!("under /srv/data (if anything) goes onto {to}"),
-        )
-    };
+    let by_itself = "on sdl1, which it doesn't mount at /srv by itself";
     let over = ('l', "/", "/srv");
-    let left_out = "under /mnt/old/@a (if anything) is left out of the restore";
-    for (fstab, mounts, says) in [
-        // It was mounted elsewhere, and has its own files back from there.
+    for (fstab, mounts, at, says) in [
+        // It was mounted elsewhere, by hand or by another line.
         (
-            fstab_line(0x66, "/srv/data"),
+            k("/srv/data"),
             &[over, ('k', "/", "/mnt/old")][..],
-            vec![onto("sdk1")],
+            &["sdr1 /mnt/old", "sds1 /srv"][..],
+            not_mounted("sdk1") + &through("/mnt/old") + HAD + HAS + &back("sdk1", by_itself),
         ),
-        // The subvolume was seen in the whole btrfs, and doesn't get its own back.
+        (
+            k("/srv/data") + &k("/mnt/old"),
+            &[over, ('k', "/", "/mnt/old")],
+            &["sdr1 /mnt/old", "sds1 /srv"],
+            not_mounted("sdk1") + &through("/mnt/old") + HAS + &back("sdk1", by_itself),
+        ),
+        // What is below has a line of its own.
+        (
+            l("/srv") + &k("/srv/data"),
+            &[over, ('k', "/", "/mnt/old")],
+            &["sdr1 /mnt/old", "sds1 /srv"],
+            not_mounted("sdk1")
+                + &through("/mnt/old")
+                + HAD
+                + HAS
+                + &back("sdk1", "then below it, on sdl1"),
+        ),
+        // Or is the root.
+        (
+            k("/srv/data"),
+            &[('k', "/", "/mnt/old")],
+            &["sdr1 /mnt/old"],
+            not_mounted("sdk1")
+                + &through("/mnt/old")
+                + HAD
+                + HAS
+                + &back("sdk1", "then below it, on sda1"),
+        ),
+        // It was mounted nowhere.
+        (
+            l("/srv") + &k("/srv/data"),
+            &[over],
+            &["sds1 /srv"],
+            not_mounted("sdk1") + NONE + &back("sdk1", "then below it, on sdl1"),
+        ),
+        // The subvolume was seen by itself, or in the whole btrfs.
+        (
+            subvol_line("/@a", "/srv/data"),
+            &[over, ('b', "/@a", "/mnt/old")],
+            &["sds1 /srv", "sdu1 /mnt/old"],
+            not_mounted("sdn1, btrfs subvolume @a")
+                + &through("/mnt/old")
+                + HAS
+                + &back("sdn1", by_itself),
+        ),
         (
             subvol_line("/@a", "/srv/data"),
             &[over, ('b', "/", "/mnt/old")],
-            vec![onto("subvolume @a of sdn1"), astray(TOP, left_out)],
+            &["sds1 /srv", "sdu1 /mnt/old"],
+            not_mounted("sdn1, btrfs subvolume @a")
+                + &through("/mnt/old/@a")
+                + HAS
+                + &back("sdn1", by_itself),
         ),
-        // It was mounted nowhere.
-        (fstab_line(0x66, "/srv/data"), &[over], vec![onto("sdk1")]),
+        // Another subvolume of its own btrfs is below.
+        (
+            subvol_line("/@b", "/srv") + &subvol_line("/@a", "/srv/data"),
+            &[('b', "/@b", "/srv"), ('b', "/@a", "/mnt/old")],
+            &["sdu1 /mnt/old", "sdu1 /srv"],
+            not_mounted("sdn1, btrfs subvolume @a")
+                + &through("/mnt/old")
+                + HAS
+                + &back("sdn1", "then below it, on subvolume @b of sdn1"),
+        ),
+        // The place where it was read is one that the boot needs, by its line, but
+        // it was read at another.
+        (
+            k("/usr/share/data"),
+            &[('k', "/", "/mnt/old")],
+            &["sdr1 /mnt/old"],
+            String::new(),
+        ),
+        // A disk was hidden at the place by what is seen there.
+        (
+            fstab_line(0x55, "/srv/data"),
+            &[('k', "/", "/srv/data"), over, ('k', "/", "/mnt/old")],
+            &["sdr1 /mnt/old", "sds1 /srv"],
+            not_mounted("sdm1") + NONE + &back("sdm1", by_itself),
+        ),
     ] {
-        let v = dump_with(&t, &(fstab, mounts));
-        // As a real machine's dump has it, with the sizes of the filesystems.
-        let mut sized = v.clone();
-        for_mounts(&mut sized, |e| {
-            e.push(("size_bytes".into(), Value::from(60_u64 << 20)));
-            e.push(("used_bytes".into(), Value::from(1_u64 << 20)));
-        });
-        for v in [v, sized] {
-            let b = planned(&v);
-            assert!(b.problems.is_empty(), "{:?}", b.problems);
-            assert_eq!(last_notes(&b), says, "{mounts:?}{:#?}", b.notes);
+        let mut was = Table::new();
+        for (fs, dir, at) in mounts {
+            was.mount((*fs, (*dir).to_string()), at);
         }
+        let v = dump_of(&t, &fstab, &was);
+        // As a real machine's dump has it, with the sizes of the filesystems; they
+        // may be much smaller than their partitions.
+        let sizes = |mib: u64| {
+            let mut v = v.clone();
+            for_mounts(&mut v, |e| {
+                e.push(("size_bytes".into(), Value::from(mib << 20)));
+                e.push(("used_bytes".into(), Value::from(1_u64 << 20)));
+            });
+            v
+        };
+        for v in [v.clone(), sizes(60), sizes(3)] {
+            let b = planned_with(&v, &["--repo", "/r"]);
+            assert!(b.problems.is_empty(), "{:?}", b.problems);
+            let mut made = places(&b)[1..].to_vec();
+            made.sort();
+            assert_eq!(made, at, "{fstab}{mounts:?}");
+            let case = Case::new(&[], &was, &v, &b);
+            let mixed: Vec<(&str, char)> = case.mixed().collect();
+            assert!(
+                case.lost().is_empty() && mixed.is_empty(),
+                "{fstab}{mounts:?}{:?}{mixed:?}",
+                case.lost()
+            );
+            assert!(last_notes(&b).is_empty(), "{:#?}", b.notes);
+            assert!(
+                says.is_empty() || b.notes.contains(&says),
+                "{says}{:#?}",
+                b.notes
+            );
+        }
+    }
+}
+
+/// Such a line is mounted for the restore all the same where the boot needs what
+/// it mounts and that was read nowhere else, and where the system itself mounts it
+/// at the first access; and where the dump doesn't tell what was at its place.
+#[test]
+fn what_the_boot_needs_is_mounted_though_it_was_not() {
+    let t = machine();
+    let line = |at: &str, options: &str| fstab_line(0x66, at).replace("defaults", options);
+    let (kept, left) = (true, false);
+    for (fstab, mounts, is_mounted) in [
+        (line("/usr", "defaults"), &[][..], kept),
+        (line("/etc/app", "nofail"), &[], kept),
+        (line("/usr/local", "defaults"), &[], left),
+        (line("/usr", "defaults"), &[('k', "/", "/mnt/old")], left),
+        (line("/boot", "defaults"), &[('k', "/", "/mnt/old")], kept),
+        (line("/boot/data", "defaults"), &[], kept),
+        (line("/srv", "x-systemd.automount"), &[], kept),
+        (line("/srv", "noauto,x-systemd.automount"), &[], kept),
+        (line("/srv", "nofail"), &[], left),
+        (
+            subvol_line("/@a", "/usr"),
+            &[('b', "/@b", "/mnt/old")],
+            kept,
+        ),
+        (
+            subvol_line("/@a", "/usr"),
+            &[('b', "/@a", "/mnt/old")],
+            left,
+        ),
+        (subvol_line("/@a", "/usr"), &[('b', "/", "/mnt/old")], left),
+        // Nothing of the backup's is there: a memory filesystem was over it.
+        (
+            line("/srv", "defaults"),
+            &[
+                ('l', "/", "/srv"),
+                ('t', "/", "/srv"),
+                ('l', "/", "/mnt/new"),
+            ],
+            kept,
+        ),
+    ] {
+        let at = fstab.split(' ').nth(1).unwrap();
+        let is_at = |b: &Built| {
+            let all = places(b);
+            all.iter()
+                .any(|p| p.split_once(' ').is_some_and(|(_, p)| p == at))
+        };
+        let v = dump_with(&t, &(fstab.clone(), mounts));
+        assert_eq!(is_at(&planned(&v)), is_mounted, "{fstab}{mounts:?}");
+        // An older layout has no backup sources, or none for /.
+        let mut v = v;
+        let Some(Value::Arr(all)) = v.at_mut(&["storage", "backup_sources"]) else {
+            panic!("no backup sources");
+        };
+        all.retain(|s| s.get_str("path") != Some("/"));
+        assert!(is_at(&planned(&v)), "{fstab}{mounts:?}");
     }
 }
 
@@ -1169,13 +1348,13 @@ fn sizes_leave_nothing_open_in_a_new_dump() {
         // A share was mounted where fstab has a disk, or above.
         (k("/srv"), &[('n', "/", "/srv")][..], vec![theirs(FIRST, "/srv")]),
         (
-            k("/srv/data"),
-            &[('n', "/", "/srv")],
-            vec![theirs(FIRST, "/srv/data (if anything)")],
+            k("/boot/data"),
+            &[('n', "/", "/boot")],
+            vec![theirs(FIRST, "/boot/data (if anything)")],
         ),
         // The whole btrfs was, and one of its subvolumes has a line.
         (
-            h("/srv/data"),
+            h("/boot/data"),
             &[('b', "/", "/mnt/x")],
             vec![astray(
                 TOP,
@@ -1251,35 +1430,39 @@ fn what_was_at_an_unread_fstab_place_is_said_as_it_was() {
     let first = "30 22 8:161 / /srv rw - ext4 /dev/sdk1 rw\n";
     let second = "32 22 8:161 / /mnt/k rw - ext4 /dev/sdk1 rw\n";
     let bind = "30 22 8:161 /sub /srv rw - ext4 /dev/sdk1 rw\n";
-    let fstab = format!(
-        "UUID={} / ext4 errors=remount-ro 0 1\n{}",
-        uuid(0x11),
-        fstab_line(0x66, "/srv")
-    );
     let not_there = "though it wasn't mounted there when backed up";
     let of_it = "though only a directory of it was mounted there when backed up";
-    for (at_srv, was, below) in [
+    for (place, mounted, was, below) in [
         (
+            "/srv",
             format!("{first}{overlay}"),
             "where another mount hid it when backed up",
             "what was mounted over it",
         ),
-        (bind.to_string(), of_it, "that directory"),
+        ("/srv", bind.to_string(), of_it, "that directory"),
         (
+            // (Mounted all the same: the boot needs it.)
+            "/boot/srv",
             String::new(),
             not_there,
             "the directory of the filesystem below",
         ),
     ] {
-        t.file("/etc/fstab", fstab.clone());
-        t.file("/proc/self/mountinfo", format!("{root}{at_srv}{second}"));
+        let line = fstab_line(0x66, place);
+        let top = uuid(0x11);
+        t.file(
+            "/etc/fstab",
+            format!("UUID={top} / ext4 errors=remount-ro 0 1\n{line}"),
+        );
+        t.file("/proc/self/mountinfo", format!("{root}{mounted}{second}"));
         let b = planned(&dump(&t, FakeRunner::default(), &[]));
-        let is_it = |n: &&String| n.starts_with("the ext4 on sdk1 is mounted at /srv ");
+        let start = format!("the ext4 on sdk1 is mounted at {place} ");
+        let is_it = |n: &&String| n.starts_with(&start);
         let n = b.notes.iter().find(is_it);
-        let n = n.unwrap_or_else(|| panic!("{at_srv}{:#?}", b.notes));
+        let n = n.unwrap_or_else(|| panic!("{mounted}{:#?}", b.notes));
         for part in [
-            format!(" at /srv by an fstab line, {was}, and was mounted at /mnt/k by none: "),
-            format!("; the backup's /srv itself ({below}) is left out, "),
+            format!(" at {place} by an fstab line, {was}, and was mounted at /mnt/k by none: "),
+            format!("; the backup's {place} itself ({below}) is left out, "),
         ] {
             assert!(n.contains(&part), "{n}");
         }
@@ -1308,9 +1491,9 @@ fn others_files_on_a_filesystem_are_said() {
             "under /srv, of nas:/export/srv (nfs4)",
         ),
         (
-            (k("/srv/data"), &[('n', "/", "/srv")]),
+            (k("/boot/data"), &[('n', "/", "/boot")]),
             FIRST,
-            "under /srv/data (if anything), of nas:/export/srv (nfs4)",
+            "under /boot/data (if anything), of nas:/export/srv (nfs4)",
         ),
         (
             (subvol_line("/@h", "/srv/data"), &[('n', "/", "/srv/data")]),
@@ -1473,7 +1656,9 @@ fn one_that_gets_others_files_isnt_called_empty() {
     for (layout, subject, is_empty) in [
         // It wasn't mounted, and another was, there or above.
         ((k("/srv"), &[('l', "/", "/srv")][..]), FIRST, false),
-        ((k("/srv/data"), &[('l', "/", "/srv")]), FIRST, false),
+        ((k("/boot/data"), &[('l', "/", "/boot")]), FIRST, false),
+        // (The files at a place where nothing was mounted go back below it.)
+        ((k("/srv/data"), &[('l', "/", "/srv")]), FIRST, true),
         // It was hidden at its place, and from above as well.
         (
             (

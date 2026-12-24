@@ -484,7 +484,7 @@ hibernation images are unencrypted.
     the backup having none of their files (…): PATHS`, a covered one with
     where it lies and the mount that covers it. Not one the backup read
     through a mount of its own (by hand at its own path, load/unlisted.rs),
-    nor a noauto line's (its own note says so), nor one holding subvolumes
+    nor that of a line that isn't mounted (its own note says so), nor one holding subvolumes
     the backup has (openSUSE's `@`, so the golden plans are unchanged; one
     that also holds files of its own is left out too, the layout can't
     tell). Its restore output is unchanged. Unit tests:

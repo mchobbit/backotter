@@ -393,6 +393,13 @@ impl<'v> Landing<'v> {
         views.find(|x| self.is_back(dir, &x.goes)).map(|x| x.at)
     }
 
+    /// Whether the backup has files of DIR, or of a directory below it.
+    pub(super) fn has_part_of(&self, dir: &Dir) -> bool {
+        let places = self.of.get(&dir.fs).into_iter().flatten();
+        let mut shown = places.filter_map(|p| self.places.get(p)?.as_ref());
+        shown.any(|place| under_dir(&place.dir.path, &dir.path)) || !self.views(dir).is_empty()
+    }
+
     /// Whether X's directory was there: a mount showed it.  (One below may not
     /// be, or have no files.)
     fn has_any(&self, x: &View<'_>) -> bool {

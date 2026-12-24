@@ -746,8 +746,11 @@ then the biggest.  BackShot2's test files share the cases they draw, 300 for eac
 through a directory of the run's own (`BS2_TEST_CASES`, backshot2/tests/corpus_cases.py `once()`).
 A whole run took 14 to 18 minutes on the Mac, busy with other sessions (23 December 2026; up
 to 64 before that, 6 at once).  gate:selftest ends one that takes over 90 (`gate.SELFTEST_S`); its
-row and `t2-self-test.log` then say how many test files were done, which had no result yet, the
-longest first (one that hangs, or, on a machine too slow, those of the last minutes), and which died.
+row and `t2-self-test.log` then say how many test files were done, which it waited for, the
+longest first (one that hangs, or, on a machine too slow, those of the last minutes), and which died
+before that.  "results in, not gone" is a file whose tests have ended but whose process hasn't, or left
+a child that holds its output.  Where more ran or died than the row has room for, `tests.jsonl` beside
+the log has them all.
 The tests in `UNIT_SERIAL` (t2) leave the pool and run after it, alone: test_plan.Performance,
 whose 2 s plan limits took 2.49 s beside the other files and 1.56 s alone (~6 s).  Since
 2026-11-19 its timings are the best of up to 3 (2.03 s alone on a Mac busy with other work),

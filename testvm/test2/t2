@@ -727,7 +727,7 @@ import atexit, collections, json, os, time
 to, r = os.environ.pop("T2_SELFTEST_TESTS", None), None
 def tell(**line):
     fd = os.open(to, os.O_WRONLY | os.O_APPEND | os.O_CREAT, 0o644)
-    os.write(fd, (json.dumps(dict(line, dir=tests, file=name, mode=mode)) + "\n").encode())
+    os.write(fd, (json.dumps(dict(line, dir=tests, file=name, mode=mode, at=time.time())) + "\n").encode())
     os.close(fd)
 def record(pid=os.getpid()):
     if to and r is not None and os.getpid() == pid:
@@ -847,7 +847,7 @@ def unit_tests(py, env, tests=None, jobs=None, serial=None):
     def note(**line):     # (gate:selftest's, for a run that is cut off)
         if env.get("T2_SELFTEST_TESTS"):
             with open(env["T2_SELFTEST_TESTS"], "a", encoding="utf-8") as f:
-                f.write(json.dumps(line) + "\n")
+                f.write(json.dumps(dict(line, at=time.time())) + "\n")
 
     def one(d, name, mode, label, sel):
         tmp = tempfile.mkdtemp(prefix="t2-selftest-" + name[:-3] + "-")

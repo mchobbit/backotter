@@ -3618,6 +3618,60 @@ fn a_seed_that_boots_beside_a_btrfs_built_on_it_is_two_roots() {
     }
 }
 
+/// Linux doesn't mount a seed beside the btrfs built on it: an fstab line
+/// for it is refused before it is tried, by what is the matter.
+#[test]
+fn an_fstab_line_for_the_seed_itself_is_refused_for_that() {
+    // The other is the root, whose machine never mounts both.
+    let lines = "UUID=FS1 / btrfs subvol=root 0 0\nUUID=BOOT /boot ext4 defaults 1 2\nUUID=SEED /home btrfs ro,noauto,nofail 0 0\n";
+    // The other is nothing's.
+    let data = "UUID=BOOT / ext4 defaults 0 1\nUUID=SEED /data btrfs ro 0 0\n";
+    for (at, way) in [
+        ("/home", "take that line out of fstab in the installed system"),
+        ("/data", "leave the disk of btrfs FS1 out (--disk with the others only), or disconnect it"),
+    ] {
+        let go = |o: &Opts| {
+            let mut f = seeded_fake(lines);
+            if at == "/data" {
+                let root = [
+                    ("etc/fstab", data),
+                    ("etc/os-release", "ID=debian\n"),
+                    ("data/.k", ""),
+                ];
+                f = f.content("/dev/vda1", &root);
+                let its = f.content.get_mut("/dev/vda2").unwrap();
+                its.retain(|p, _| !p.contains("/etc/"));
+            }
+            let (c, v) = open(&f, o);
+            (f, c, v)
+        };
+        let (f, c, v) = go(&opts(&["vda"], &[]));
+        assert_eq!(c, 1, "{at}: {}", v.pretty());
+        let (code, text) = refusal(&v);
+        assert_eq!(code, "btrfs_unhandled", "{at}: {text}");
+        assert_eq!(
+            text,
+            format!(
+                "fstab: {at} is btrfs SEED (/dev/vda3), the seed device that btrfs FS1 (/dev/vda2) is built on, and Linux mounts only one of the two at a time: not opened; {way}, or go on without what is on {at} (--allow-uncovered), and try again"
+            )
+        );
+        assert!(!f.called(&format!("/dev/vda3 {ALT}{at}")), "{at}");
+        all_closed(&f, &["/dev/vda"]);
+
+        let (f, c, v) = go(&any_uncovered());
+        ok_or_show(c, &v, &f);
+        let un = v.get_arr("unmounted").unwrap();
+        let one = un.iter().find(|u| u.get_str("name") == Some("/dev/vda3"));
+        let why = one.and_then(|u| u.get_str("why")).unwrap_or_default();
+        assert!(
+            why.starts_with(&format!("fstab: {at} is btrfs SEED")) && why.ends_with("not backed up"),
+            "{at}: {}",
+            v.pretty()
+        );
+        assert_eq!(super::close(&f, STATE).0, 0);
+    }
+}
+
 #[test]
 fn a_btrfs_built_on_a_seed_device_that_isnt_here_is_refused_for_that() {
     // FS1 on /dev/vda3 with DEVS in its chunk tree, the first HERE of them

@@ -2928,6 +2928,37 @@ impl<'a> Opener<'a> {
         self.btrfs.iter().any(|f| f.seeds.contains(&d.name))
     }
 
+    /// Why D, which FSTAB mounts at FILE, can't be mounted there, and what
+    /// to do, where it is a seed device that another btrfs here is built on:
+    /// the kernel takes one of the two at a time.  ROOT and FSTAB say
+    /// whether the installed system uses the other.
+    fn seed_line(&self, d: &Dev, file: &str, root: &Root, fstab: &str) -> Option<(String, String)> {
+        let f = self.btrfs.iter().find(|f| f.seeds.contains(&d.name))?;
+        let its = |u: &str| u.eq_ignore_ascii_case(&f.uuid);
+        let used = matches!(&root.at, RootAt::Btrfs { uuid, .. } if its(uuid))
+            || crate::mounts::parse_fstab(fstab)
+                .iter()
+                .any(|e| self.resolve_spec(&e.spec).is_some_and(|x| its(&x.uuid)));
+        let way = if used {
+            "take that line out of fstab in the installed system".to_string()
+        } else {
+            format!(
+                "leave the disk of btrfs {} out (--disk with the others only), or disconnect it",
+                f.uuid
+            )
+        };
+        Some((
+            format!(
+                "fstab: {file} is btrfs {} ({}), the seed device that btrfs {} ({}) is built on, and Linux mounts only one of the two at a time",
+                d.uuid,
+                d.name,
+                f.uuid,
+                f.members.join(", ")
+            ),
+            way,
+        ))
+    }
+
     fn btrfs_layer(&mut self) -> R<()> {
         let members: Vec<(String, String)> = self
             .devs
@@ -5321,6 +5352,24 @@ impl<'a> Opener<'a> {
                 continue;
             }
             self.check_internal(&d.name)?;
+            if let Some((why, way)) = self.seed_line(&d, &e.file, root, &text) {
+                if !self.o.allow_uncovered {
+                    return refuse_dev(
+                        "btrfs_unhandled",
+                        &d.name,
+                        format!("{why}: not opened; {way}, or go on without what is on {} (--allow-uncovered), and try again", e.file),
+                    );
+                }
+                self.unmounted.push(
+                    Obj::new()
+                        .set("kind", "filesystem")
+                        .set("name", d.name.as_str())
+                        .set("fstype", d.fstype.as_str())
+                        .set("why", format!("{why}: not backed up"))
+                        .build(),
+                );
+                continue;
+            }
             let fstype = if e.vfstype == "auto" {
                 d.fstype.clone()
             } else {

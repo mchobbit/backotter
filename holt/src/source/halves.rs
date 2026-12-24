@@ -15,8 +15,9 @@
     clippy::unwrap_used
 )]
 
-use super::samples::{MORE, places, volumes, xfs_first};
-use crate::bytes::{ByteSource, OffsetSource, be16, be32, be64, le32, le64, u8_at};
+use super::logged::Log;
+use super::samples::{MORE, UNSEEN, places, volumes, xfs_first};
+use crate::bytes::{ByteSource, OffsetSource, be16, be64, le32, le64, u8_at};
 use crate::parttable::{Table, read_table};
 use crate::probe::md::{Member, member};
 use crate::probe::{Content, probe_all};
@@ -77,8 +78,8 @@ enum At {
 
 /// When C, a file system on PART or what holds some, says that it was last
 /// written to, by the clock, in seconds since 1970: an ext in its superblock,
-/// an XFS by when the first inodes of each of its allocation groups changed,
-/// among them its root directory's and some of those in it.
+/// an XFS by when the last inodes in its log changed, and the first ones of
+/// each of its allocation groups, among them its root directory's.
 fn when(part: &dyn ByteSource, c: &Content) -> Option<u64> {
     match c.kind.as_str() {
         "ext2" | "ext3" | "ext4" => {
@@ -101,7 +102,9 @@ fn when(part: &dyn ByteSource, c: &Content) -> Option<u64> {
                     at >> 32
                 }
             });
-            changed.max()
+            changed
+                .max()
+                .max(Log::read(part).and_then(|log| log.when()))
         }
         "LVM2_member" => {
             let all = volumes(part)?;
@@ -155,49 +158,9 @@ fn written(part: &dyn ByteSource, c: &Content) -> Option<(Vec<u8>, Option<At>)> 
 /// An XFS's superblock and the end of what its log holds, and how far the log
 /// has come.  None for one whose log is on another device.
 fn xfs(part: &dyn ByteSource) -> Option<(Vec<u8>, u64)> {
-    let mut wrote = part.read_exact_at(0, 512)?;
-    let block = u64::from(be32(&wrote, 4));
-    let start = be64(&wrote, 48);
-    let ag_bits = u32::from(u8_at(&wrote, 124));
-    let ag = start.checked_shr(ag_bits)?;
-    let in_ag = start.checked_sub(ag.checked_shl(ag_bits)?)?;
-    let log = (ag.checked_mul(u64::from(be32(&wrote, 84)))?)
-        .checked_add(in_ag)?
-        .checked_mul(block)?;
-    let len = u64::from(be32(&wrote, 96)).checked_mul(block)?;
-    // The log is a ring of 512-byte blocks.  Each starts with the number of
-    // the round it was written in, a record's first one with a magic number
-    // before that: the newest ends where the number drops.
-    let n = len.checked_div(512).filter(|&n| n > 1 && start > 0)?;
-    let at = |i: u64| i.checked_mul(512)?.checked_add(log);
-    let round = |i: u64| {
-        let b = part.read_exact_at(at(i)?, 8)?;
-        let first = be32(&b, 0);
-        Some(if first == 0xfeed_babe {
-            be32(&b, 4)
-        } else {
-            first
-        })
-    };
-    let newest = round(0)?;
-    let (mut from, mut end) = (0u64, n.checked_sub(1)?);
-    if round(end)? == newest {
-        end = n;
-    } else {
-        while from.checked_add(1)? < end {
-            let mid = from.midpoint(end);
-            if round(mid)? == newest {
-                from = mid;
-            } else {
-                end = mid;
-            }
-        }
-    }
-    let back = end.min(128);
-    let bytes = usize::try_from(back.checked_mul(512)?).ok()?;
-    wrote.extend(part.read_exact_at(at(end.checked_sub(back)?)?, bytes)?);
-    let come = u64::from(newest).checked_mul(n)?.checked_add(end)?;
-    Some((wrote, come))
+    let log = Log::read(part)?;
+    let wrote = [part.read_exact_at(0, 512)?, log.last(128)?].concat();
+    Some((wrote, log.come()?))
 }
 
 /// The partitions in TABLE of the disk SRC, with sectors of SS bytes.
@@ -510,13 +473,9 @@ fn alike(on: &[&Disk], open: &impl Fn(&str) -> Option<Source>) -> Result<String,
         };
         // (What each says of where its files are.)
         let mut each = disks.iter().map(places);
-        let Some(places) = each.next().flatten() else {
-            return Err(format!(
-                "{} can't be compared, as where its files are can't be seen",
-                p.says()
-            ));
-        };
-        if each.any(|other| other.as_ref() != Some(&places)) {
+        let places = each.next().unwrap_or(Err(UNSEEN));
+        let places = places.map_err(|why| format!("{} can't be compared, as {why}", p.says()))?;
+        if each.any(|other| other.as_ref() != Ok(&places)) {
             return Err(format!("{} isn't the same on them", p.says()));
         }
         for &(at, len) in &places {
@@ -682,6 +641,7 @@ pub fn spare_note(d: &Disk) -> String {
 
 #[cfg(test)]
 mod tests {
+    use super::super::logged::sample::{inode, record};
     use super::super::samples::sample::{Big, ext4, xfs};
     use super::*;
     use crate::bytes::MemSource;
@@ -1068,12 +1028,21 @@ mod tests {
             }
         };
         since(&ext4, 1024 + 48, &|at| at.to_le_bytes().to_vec());
+        // Of an XFS, that of the last inode in its log.
+        let log = record(3, 32 << 10, &inode(7, [5, 4, 6]));
+        let mut logged = xfs_image(3, 100);
+        logged[(32 + 98) * 512..][..1024].copy_from_slice(&log);
+        // (After a header, two of the operations' and another region.)
+        let ctime = (32 + 99) * 512 + 12 + 56 + 12 + 48;
+        since(&logged, ctime, &|at| at.to_le_bytes().to_vec());
         // In a logical volume.
-        let mut pv = lvm::sample::pv_with(512, 1 << 20, &one_lv());
-        pv[1 << 20..][..ext4.len()].copy_from_slice(&ext4);
-        since(&pv, (1 << 20) + 1024 + 48, &|at| at.to_le_bytes().to_vec());
-        // Of an XFS, the change time of one of a group's first inodes, which
-        // the only block of their tree names.
+        for (fs, at) in [(&ext4, 1024 + 48), (&logged, ctime)] {
+            let mut pv = lvm::sample::pv_with(512, 1 << 20, &one_lv());
+            pv[1 << 20..][..fs.len()].copy_from_slice(fs);
+            since(&pv, (1 << 20) + at, &|at| at.to_le_bytes().to_vec());
+        }
+        // And the change time of one of a group's first inodes, which the only
+        // block of their tree names.
         let mut xfs = xfs_image(3, 100);
         xfs.resize((544 + 64) * 512, 0);
         let (tree, inode) = (3 * 4096, (544 + 63) * 512);

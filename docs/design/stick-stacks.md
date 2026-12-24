@@ -488,9 +488,10 @@ Where it departs from the plan:
 - An array is written to last of all when its machine stops.  So one with a
   file system that says it was written to later isn't what the machine runs
   on, even where its disks are alike, one copied onto the other since: an
-  ext says so in its superblock, an XFS in the change times of the first
-  inodes of its allocation groups, over which it spreads its directories,
-  and in LVM each of them does.
+  ext says so in its superblock, an XFS in its log, at whose end the inodes
+  it changed last are, with their times (`source/logged.rs`), and in the
+  change times of the first inodes of its allocation groups, and in LVM each
+  of them does.
 - What a mount writes is at the start of a partition, so a half that was
   copied onto the other has it too, wherever the copy stopped or left a
   part out.  So the disks themselves are compared as well
@@ -510,7 +511,10 @@ Where it departs from the plan:
   an ext with `meta_bg` are.  Evenly spread places miss most of what a
   copy left out there (on real arrays of 1 TB, 16 of 23 such copies of a
   LUKS partition in which few files had changed), so one that is too big
-  to compare whole isn't certain, and its array isn't opened.
+  to compare whole isn't certain, and its array isn't opened.  Nor is a big
+  XFS whose log has no inode, as `xfs_repair -L` leaves it, or one that
+  nothing was ever put in: a half that was in use since, and copied but for
+  some new files, would be taken for the array.
 - Of a FAT only what is in use is compared: systemd-boot writes a random
   seed on one disk alone, and the system then a new one elsewhere.  Swap
   isn't compared, nor what isn't known (GRUB's BIOS boot partition is

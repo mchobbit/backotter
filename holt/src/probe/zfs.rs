@@ -34,7 +34,8 @@ pub fn label_offsets(size: u64) -> Vec<u64> {
 pub(crate) fn labels_of(src: &dyn ByteSource, pool: u64) -> Vec<(bool, u64)> {
     let offsets = label_offsets(src.size()).into_iter().enumerate();
     let labels = offsets.filter_map(|(i, off)| {
-        let v = unpack(&src.read_at(off + NVLIST_OFFSET, NVLIST_SIZE)).ok()?;
+        let at = off.checked_add(NVLIST_OFFSET)?;
+        let v = unpack(&src.read_at(at, NVLIST_SIZE)).ok()?;
         let of = |k: &str| v.get(k).and_then(Value::as_u64);
         (of("pool_guid") == Some(pool)).then_some((i < 2, of("guid")?))
     });

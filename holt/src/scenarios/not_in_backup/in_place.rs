@@ -203,7 +203,7 @@ fn the_systems_own_esp_is_never_another_systems() {
             if loader {
                 started_from(&t, KDES_ESP);
             }
-            let media = Some("/media/OTHER").filter(|_| other.contains("mounted"));
+            let media = other.contains("mounted").then_some("/media/OTHER");
             if other.starts_with("beside") {
                 extra_of(&t, "nvme0n1", media, [ESP, "vfat"], &files);
             } else if other != "none" {
@@ -292,19 +292,19 @@ fn a_reformat_of_a_filesystem_in_no_backup_is_refused_all_the_same() {
             let t = machine("not-in-backup-reformat", "", "");
             data_disk(&t, "sdk", (8, 160), &mbr_disk(&fs));
             data_disk(&t, "sdl", (8, 176), &mbr_disk(&ext4(0x44, "new")));
-            let f = "/var/lib/dpkg/status";
-            let mut s = std::fs::read_to_string(t.p(f)).unwrap_or_default();
-            for (p, v) in [
+            let status = "/var/lib/dpkg/status";
+            let mut all = std::fs::read_to_string(t.p(status)).unwrap_or_default();
+            for (name, version) in [
                 ("e2fsprogs", "1.47.2-3"),
                 ("xfsprogs", "6.13.0-2"),
                 ("btrfs-progs", "6.14-1"),
             ] {
                 let _ = write!(
-                    s,
-                    "\nPackage: {p}\nStatus: install ok installed\nArchitecture: amd64\nVersion: {v}\n"
+                    all,
+                    "\nPackage: {name}\nStatus: install ok installed\nArchitecture: amd64\nVersion: {version}\n"
                 );
             }
-            t.file(f, s);
+            t.file(status, all);
             let sys = Sys::new(t.root(), Box::new(FakeRunner::default()), true);
             let f = sys.open_dev("/dev/sdk1").unwrap();
             let mut on_it = crate::probe::probe_all(&f).into_iter();

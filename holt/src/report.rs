@@ -2427,19 +2427,7 @@ fn warn_unmounted(
             .iter()
             .find(|(_, r)| r.as_deref() == Some(n.as_str()))
             .map(|(e, _)| (e.file.as_str(), e.options.split(',').collect::<Vec<_>>()));
-        // An automount: trigger_automounts listed it, and said so if it
-        // stayed unmounted.
-        if line
-            .as_ref()
-            .is_some_and(|(_, o)| o.contains(&"x-systemd.automount"))
-        {
-            continue;
-        }
-        if line.as_ref().is_some_and(|(f, _)| {
-            ty == "vfat"
-                && (matches!(*f, "/efi" | "/boot/efi")
-                    || (*f == "/boot" && crate::boot::is_gentoo(sys)))
-        }) {
+        if line.as_ref().is_some_and(|(f, o)| said(sys, &ty, f, o)) {
             continue;
         }
         let how = match &line {
@@ -2454,13 +2442,9 @@ fn warn_unmounted(
             Some(m) if m != n => format!("{n} ({m})"),
             _ => n,
         };
-        if let Some((anew, todo)) = extra {
-            sys.warn(format!(
-                "{n} holds {ty}{label} that nothing had mounted{how}: no backup of files has what is on it, and {anew}; {todo}"
-            ));
-            continue;
-        }
-        let anew = if in_md.iter().any(|p| std::ptr::eq(*p, x)) {
+        let anew = if let Some((anew, _)) = extra {
+            anew
+        } else if in_md.iter().any(|p| std::ptr::eq(*p, x)) {
             "a restore doesn't make it (bko-holt load makes no partitions inside an md array)"
         } else if line.is_none() && under_mbr.iter().any(|d| std::ptr::eq(*d, x)) {
             // Mounted, a backup source or held, it was passed over above.
@@ -2468,10 +2452,25 @@ fn warn_unmounted(
         } else {
             "a restore makes it anew, empty"
         };
+        let todo = extra.map_or_else(
+            || "if it holds data, mount it and dump and back up again, or back it up another way".into(),
+            |(_, todo)| todo,
+        );
         sys.warn(format!(
-            "{n} holds {ty}{label} that nothing had mounted{how}: no backup of files has what is on it, and {anew}; if it holds data, mount it and dump and back up again, or back it up another way"
+            "{n} holds {ty}{label} that nothing had mounted{how}: no backup of files has what is on it, and {anew}; {todo}"
         ));
     }
+}
+
+/// Whether the dump says elsewhere that an unmounted filesystem of type TY,
+/// for which fstab has a line (FILE, OPTIONS), isn't in the backup.
+fn said(sys: &Sys, ty: &str, file: &str, options: &[&str]) -> bool {
+    // An automount: trigger_automounts listed it, and said so if it stayed
+    // unmounted.
+    options.contains(&"x-systemd.automount")
+        || (ty == "vfat"
+            && (matches!(file, "/efi" | "/boot/efi")
+                || (file == "/boot" && crate::boot::is_gentoo(sys))))
 }
 
 /// What a dump has so far of a system whose disk may have partitions of the

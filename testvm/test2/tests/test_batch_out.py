@@ -6,6 +6,7 @@ fixture batch dir.  The retry shapes of §6.5 too."""
 import io
 import json
 import os
+import re
 import shutil
 import subprocess
 import sys
@@ -25,6 +26,7 @@ from t2lib import batch as B          # noqa: E402
 from t2lib import batchfile as bf     # noqa: E402
 from t2lib import batchout as bo      # noqa: E402
 from t2lib import batchreport as br   # noqa: E402
+from t2lib import guest               # noqa: E402
 from t2lib import ledger              # noqa: E402
 
 
@@ -302,6 +304,22 @@ class Report(unittest.TestCase):
         text = br.render_analyse(rep, "", "bt-X")
         self.assertIn("None: no new `fail` group that ran.", text)
         self.assertIn("- (farm, 3 cell(s) share it) `t2 batch log bt-X 003-t2-guesttest2:guest:h0", text)
+
+    def test_the_command_for_such_a_cell_shows_what_failed(self):
+        """Also when the cell's newest row is a rerun with only new log lines left: what failed is then in the run's first
+        attempt, as many rows back as a guest gets attempts."""
+        d = tempfile.mkdtemp(prefix="t2-batch-out-")
+        self.addCleanup(shutil.rmtree, d, True)
+        os.makedirs(os.path.join(d, "ledger"))
+        with open(os.path.join(d, "ledger", "chopin.jsonl"), "wb") as f:
+            for n in range(1, guest.MAX_ATTEMPTS + 1):
+                f.write(ledger.encode(row("guest:w", "FAIL", attempt=n, fails=["try: exit 1"] if n == 1 else ["logs: 2 lines not yet accepted"],
+                                          t=f"2026-11-15T04:{n}0:00Z")))
+        rep = br.report(self.META, [], [self.cell("guest:w", "FAIL", "fail", "FAIL, to be classed: x (t2 guest-lines t2v-x)", host="-")], None)
+        args = re.search(r"`t2 (ledger show [^|`]*) \| jq -c '\[\.run, \.attempt, \.fails\]'`", br.render_analyse(rep, "", "bt-X")).group(1)
+        r = subprocess.run([sys.executable, "-B", os.path.join(T2, "t2"), *args.replace("CELL", "guest:w").split()], capture_output=True,
+                           text=True, env=dict(os.environ, T2_MAC_ROOT=d), timeout=120)
+        self.assertIn(["try: exit 1"], [json.loads(x)["fails"] for x in r.stdout.splitlines()], r.stderr)
 
     def test_analyse(self):
         rows = [dict(r, **{"class": "fail", "since": "new"}) for r in self.rows(25, 1)]

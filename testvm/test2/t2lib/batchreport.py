@@ -422,8 +422,11 @@ def render_analyse(rep, procedure, bid):
     if len(ran) > LOG_GROUPS:
         L.append(f"- and {len(ran) - LOG_GROUPS} more new `fail` groups: report the biggest ten, say there are more")
     if waiting:
+        # (three rows: a guest gets that many attempts in a run, and the last may have nothing but new log lines left)
         L.append(f"- no log for {_names(waiting)}: planned, not run.  Each failed in an earlier run and waits to be "
-                 "classed: `t2 ledger show --cell CELL --last 1 --json | jq .fails` says what failed")
+                 "classed: `t2 ledger show --cell CELL --last 3 --json | jq -c '[.run, .attempt, .fails]'` says what failed, "
+                 "the newest row last.  Where that one is attempt 2 or 3 and has only `logs:`, what failed is in an earlier "
+                 "attempt of the same run")
     # §7.1 step 3: a farm group's log only when three or more cells share its reason head, or
     # when the farm cells outnumber the fail cells; §7.2: the ten logs are shared with step 2's.
     fail_cells = sum(g["count"] for g in gs if g["class"] == "fail")

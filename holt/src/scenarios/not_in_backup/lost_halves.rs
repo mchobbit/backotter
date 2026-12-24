@@ -318,7 +318,7 @@ fn the_disk_under_a_pools_device_is_not_a_lost_one() {
     let vdev = zfs::pack::vdev(64 * MIB, &pool("tank", 888, 1, "sdk1"));
     let mut img = mbr_disk(&vdev);
     img.truncate(usize::try_from(START).unwrap() * 512 + vdev.len());
-    let labels = crate::probe::zfs::labels_of(&crate::bytes::MemSource(img.clone()));
+    let labels = zfs::labels_of(&crate::bytes::MemSource(img.clone()));
     assert_eq!(labels.len(), 2, "{labels:?}");
     let t = machine("not-in-backup-idle-under", "", "");
     data_disk(&t, "sdk", (8, 160), &img);

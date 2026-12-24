@@ -913,11 +913,11 @@ impl Here<'_> {
         }
         if self.fam == Some(Family::OpenBsd) {
             let remade = self.remade(p);
-            if !remade.is_empty() {
-                ways.push(self.not_yet(p, &remade, new));
+            ways.push(if remade.is_empty() {
+                "this system has no ZFS: if it holds data, save that on one that has; if it isn't wanted, clear its labels there (`zpool labelclear -f DEVICE`), and dump again".into()
             } else {
-                ways.push("this system has no ZFS: if it holds data, save that on one that has; if it isn't wanted, clear its labels there (`zpool labelclear -f DEVICE`), and dump again".into());
-            }
+                self.not_yet(p, &remade, new)
+            });
             return (ways, it);
         }
         if disks.iter().any(|d| self.zvol(d).is_some()) {

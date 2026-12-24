@@ -1780,8 +1780,9 @@ clonezilla-lessons.md's CL8).  Root and Linux only (else exit 2,
   `--allow-uncovered` lists it in `unmounted` instead), `command_failed`,
   `log_replay` (D3:
   an ext3/4 journal needing recovery, a dirty XFS log, a btrfs log tree),
-  `log_unknown`, `btrfs_missing_device`, `btrfs_unhandled` (built on a
-  seed device, which the layout doesn't record), `btrfs_copies` (two devices with
+  `log_unknown`, `btrfs_missing_device` (a seed device it is built on
+  too), `btrfs_unhandled` (two built on one seed device, of which Linux
+  mounts one at a time), `btrfs_copies` (two devices with
   one filesystem's UUID and the same device ID, or one that can't be
   read: a copy, one disk by two paths, or an LV and its snapshot),
   `no_root`, `two_roots`,

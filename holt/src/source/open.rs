@@ -200,6 +200,8 @@ pub struct Root {
 struct BtrfsFs {
     uuid: String,
     members: Vec<String>,
+    /// The seed devices it is built on, each of a btrfs of its own.
+    seeds: Vec<String>,
     top: Option<String>,
     subvols: Vec<parse::Subvol>,
 }
@@ -2912,28 +2914,18 @@ impl<'a> Opener<'a> {
         parse::btrfs_seed_devs(&self.cmd(&argv).stdout, parse::btrfs_devid(&dump.stdout))
     }
 
-    /// The seed device ID of the btrfs UUID as the installed system can tell
-    /// it, where the stick's name for it may be another disk's: with its
-    /// disk's serial when it is one of MEMBERS.
-    fn seed_words(&self, id: u64, uuid: &str, members: &[(String, String)]) -> String {
-        let is = |m: &str| {
-            let dump = self.cmd(&["btrfs", "inspect-internal", "dump-super", m]);
-            parse::btrfs_devid(&dump.stdout) == Some(id)
-        };
-        let serial = members
-            .iter()
-            .find(|x| x.1 == uuid && is(&x.0))
-            .and_then(|x| {
-                self.devs.iter().find(|d| {
-                    d.ty == "disk"
-                        && Self::subtree(&self.devs, &d.name)
-                            .iter()
-                            .any(|k| k.name == x.0)
-                })
-            })
-            .and_then(|d| self.serials(d).into_iter().next());
-        let serial = serial.map_or_else(String::new, |s| format!(", disk serial {s}"));
-        format!("devid {id}, btrfs {uuid}{serial}")
+    /// Whether D is a device of the btrfs UUID, one of its seeds or its own.
+    fn of_btrfs(&self, d: &Dev, uuid: &str) -> bool {
+        d.uuid == uuid
+            || self
+                .btrfs
+                .iter()
+                .any(|f| f.uuid == uuid && f.seeds.contains(&d.name))
+    }
+
+    /// Whether another btrfs that was opened is built on D's.
+    fn is_seed(&self, d: &Dev) -> bool {
+        self.btrfs.iter().any(|f| f.seeds.contains(&d.name))
     }
 
     fn btrfs_layer(&mut self) -> R<()> {
@@ -2986,7 +2978,7 @@ impl<'a> Opener<'a> {
         for (m, _) in &members {
             self.must("command_failed", &["btrfs", "device", "scan", m])?;
         }
-        for (m, uuid, _, sb) in supers {
+        for (m, uuid, _, sb) in &supers {
             if sb.log_root != 0 {
                 return refuse_dev(
                     "log_replay",
@@ -2997,40 +2989,55 @@ impl<'a> Opener<'a> {
                     ),
                 );
             }
-            let here = members.iter().filter(|x| x.1 == *uuid).count();
+            let mut here = members.iter().filter(|x| x.1 == **uuid).count();
+            let mut on = Vec::new();
             if sb.num_devices > here as u64 {
-                // A seed device counts, under a UUID of its own.  If this
-                // btrfs is itself a seed of another one here, that is the
-                // one the system mounts, and it counts them all.
-                let mut built = (m, uuid, self.btrfs_seeds(m, &members));
-                for (x, u) in &members {
-                    let seeds = self.btrfs_seeds(x, &members);
-                    if seeds.iter().any(|s| s.1 == *built.1) {
-                        built = (x, u, seeds);
+                // A seed device counts, under a UUID of its own.
+                let part = |(i, u): &(u64, String)| {
+                    supers
+                        .iter()
+                        .find(|(_, x, id, _)| *x == u && *id == Some(*i))
+                        .map(|x| x.0.clone())
+                };
+                let seeds = self.btrfs_seeds(m, &members);
+                on = seeds.iter().filter_map(part).collect();
+                here += on.len();
+                // If this btrfs is itself a seed of another one here, that
+                // is the one the system mounts, and it counts them all.
+                let mut built = (*m, *uuid, seeds);
+                if on.len() < built.2.len() {
+                    for (x, u) in &members {
+                        let seeds = self.btrfs_seeds(x, &members);
+                        if seeds.iter().any(|s| s.1 == *built.1) {
+                            built = (x, u, seeds);
+                        }
                     }
                 }
-                let (dev, fs, seeds) = built;
+                let (dev, fs, mut seeds) = built;
+                seeds.retain(|s| part(s).is_none());
                 if !seeds.is_empty() {
                     let ids: Vec<String> = seeds.iter().map(|s| s.0.to_string()).collect();
                     let named: Vec<String> = seeds
                         .iter()
-                        .map(|(i, u)| self.seed_words(*i, u, &members))
+                        .map(|(i, u)| format!("devid {i}, btrfs {u}"))
                         .collect();
-                    let (on, them) = if seeds.len() == 1 {
-                        ("a seed device", "the seed")
+                    let (a, them) = if seeds.len() == 1 {
+                        ("a seed device that isn't here", "it")
                     } else {
-                        ("seed devices", "the seeds")
+                        ("seed devices that aren't here", "them")
                     };
                     return refuse_dev(
-                        "btrfs_unhandled",
+                        "btrfs_missing_device",
                         dev,
                         format!(
-                            "btrfs {fs} is built on {on} ({}), which a restore can't make again: not opened; in the installed system, take {them} out of it (btrfs device remove {} MOUNTPOINT), and try again",
+                            "btrfs {fs} is built on {a} ({}): not opened; connect {them} (and name the disk with --disk), or in the installed system take {them} out of that btrfs (btrfs device remove {} MOUNTPOINT), and try again",
                             named.join("; "),
                             ids.join(" ")
                         ),
                     );
                 }
+            }
+            if sb.num_devices > here as u64 {
                 return refuse_dev(
                     "btrfs_missing_device",
                     m,
@@ -3040,14 +3047,37 @@ impl<'a> Opener<'a> {
                     ),
                 );
             }
-            match self.btrfs.iter_mut().find(|f| f.uuid == *uuid) {
-                Some(f) => f.members.push(m.clone()),
+            match self.btrfs.iter_mut().find(|f| f.uuid == **uuid) {
+                Some(f) => f.members.push((*m).clone()),
                 None => self.btrfs.push(BtrfsFs {
-                    uuid: uuid.clone(),
-                    members: vec![m.clone()],
+                    uuid: (*uuid).clone(),
+                    members: vec![(*m).clone()],
+                    seeds: on,
                     top: None,
                     subvols: Vec::new(),
                 }),
+            }
+        }
+        // A seed's files are those of the btrfs built on it, and the kernel
+        // doesn't mount it beside that one.
+        let seeds: Vec<String> = self.btrfs.iter().flat_map(|f| f.seeds.clone()).collect();
+        self.btrfs
+            .retain(|f| !f.members.iter().any(|m| seeds.contains(m)));
+        for (i, f) in self.btrfs.iter().enumerate() {
+            let on = |g: &&BtrfsFs| g.seeds.iter().any(|s| f.seeds.contains(s));
+            if let Some(g) = self.btrfs[..i].iter().find(on) {
+                return refuse_dev(
+                    "btrfs_unhandled",
+                    &f.members[0],
+                    format!(
+                        "btrfs {} ({}) and btrfs {} ({}) are built on one seed device ({}), and Linux mounts only one of them at a time: not opened; leave the disk of the one that the installed system doesn't use out (--disk with the others only), or disconnect it, and try again",
+                        g.uuid,
+                        g.members.join(", "),
+                        f.uuid,
+                        f.members.join(", "),
+                        f.seeds.join(", ")
+                    ),
+                );
             }
         }
         self.opened.push(
@@ -4370,7 +4400,7 @@ impl<'a> Opener<'a> {
     fn holds_root(&self, d: &Dev) -> bool {
         match self.mounted.as_ref().map(|r| &r.at) {
             Some(RootAt::Dev { dev, .. }) => d.name == *dev,
-            Some(RootAt::Btrfs { uuid, .. }) => d.fstype == "btrfs" && d.uuid == *uuid,
+            Some(RootAt::Btrfs { uuid, .. }) => d.fstype == "btrfs" && self.of_btrfs(d, uuid),
             Some(RootAt::Zfs { dataset, .. }) => {
                 d.fstype == "zfs_member" && dataset.split('/').next() == Some(d.label.as_str())
             }
@@ -4560,17 +4590,18 @@ impl<'a> Opener<'a> {
             Some((key.to_string(), v.to_string()))
         };
         let by = |k: &str, v: &str| -> Option<Dev> {
-            devs.iter()
-                .find(|d| {
-                    let f = match k {
-                        "UUID" => &d.uuid,
-                        "LABEL" => &d.label,
-                        "PARTUUID" => &d.partuuid,
-                        _ => &d.partlabel,
-                    };
-                    !f.is_empty() && (f == v || (k.contains("UUID") && f.eq_ignore_ascii_case(v)))
-                })
-                .cloned()
+            let mut all = devs.iter().filter(|d| {
+                let f = match k {
+                    "UUID" => &d.uuid,
+                    "LABEL" => &d.label,
+                    "PARTUUID" => &d.partuuid,
+                    _ => &d.partlabel,
+                };
+                !f.is_empty() && (f == v || (k.contains("UUID") && f.eq_ignore_ascii_case(v)))
+            });
+            // (A btrfs has the label of the seed it is built on.)
+            let first = all.clone().next();
+            all.find(|d| !self.is_seed(d)).or(first).cloned()
         };
         for k in ["UUID", "LABEL", "PARTUUID", "PARTLABEL"] {
             if let Some((k, v)) = tag(k) {
@@ -5592,7 +5623,7 @@ impl<'a> Opener<'a> {
                         m.fstype == "btrfs"
                             && self
                                 .resolve_spec(&m.source)
-                                .is_some_and(|x| x.uuid == d.uuid)
+                                .is_some_and(|x| self.of_btrfs(d, &x.uuid))
                     } else {
                         m.source == d.name
                             || m.devno == d.majmin

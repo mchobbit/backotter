@@ -460,8 +460,21 @@ impl<'a> Source<'a> {
         if !its.is_empty() {
             return its;
         }
-        let all = self.devs.iter();
-        all.filter(|d| same(content(d.d), x)).collect()
+        let members = self.members(x);
+        let is = |d: &&Dev<'_>| same(content(d.d), x) || members.contains(&d.name);
+        self.devs.iter().filter(is).collect()
+    }
+
+    /// The members of the array that X is one of.  (A dump has no content for
+    /// one that is a disk with a GPT.)
+    fn members(&self, x: &Value) -> Vec<&str> {
+        let id = x.get_str("mdadm_uuid");
+        let arrays = self.layout.arr(&["storage", "md_arrays"]).iter();
+        arrays
+            .filter(|a| id.is_some() && a.str_at(&["md", "uuid"]) == id)
+            .flat_map(|a| a.arr_at(&["slaves"]))
+            .filter_map(Value::as_str)
+            .collect()
     }
 
     /// What was left out in or on D that isn't there any more once D is

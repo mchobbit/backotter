@@ -24,6 +24,7 @@ module's RunState as ctx.run):
 
 import errno
 import fcntl
+import fnmatch
 import importlib
 import json
 import os
@@ -35,7 +36,8 @@ import time
 
 from . import HARD, harness_stop, harness_stop_line
 from . import copies, hostrun, host_root as default_host_root, keys, ledger, mac_root as default_mac_root, notify
-from . import utc_now
+from . import hosts as hosts_table
+from . import parse_utc, utc_now
 from . import plan as planmod
 from . import report
 
@@ -195,7 +197,7 @@ def read_json(path, default=None):
 # that needs the whole family (ImgTest2's panel, BkoTest2, SweepTest2, GuestTest2 update) still
 # takes it exclusive, which waits out (refuses on) every shared holder.
 CELL_LOCKED = ("holt",)
-IMG_UNIT = "+img"     # every +img cell's second unit: the pins (HOST_ROOT/img-pin/P) are one per platform
+IMG_UNIT = "+img"     # every +img and +rescue cell's second unit: the pins (HOST_ROOT/img-pin/P) are one per platform
 
 
 def pid_alive(pid):
@@ -340,8 +342,8 @@ def unit_file(unit):
 
 
 def cell_units(cell):
-    """The lock units of CELL: itself, and a +img cell IMG_UNIT too."""
-    return [cell, IMG_UNIT] if cell.endswith("+img") else [cell]
+    """The lock units of CELL: itself, and a +img or +rescue cell IMG_UNIT too."""
+    return [cell, IMG_UNIT] if cell.endswith(("+img", "+rescue")) else [cell]
 
 
 class CellLocks:
@@ -642,7 +644,7 @@ def run_hosts(run, mac_root=None):
 def running_cells(family, mac_root=None, exclude=()):
     """{cell: run} of the live runs of FAMILY, less EXCLUDE's (R21: plan shows them as running
     RUN; a CELL_LOCKED family's run plans them not-runnable).  A CELL_LOCKED family's held units
-    count, IMG_UNIT among them (the plan reads it for every +img cell), and the due cells of a run
+    count, IMG_UNIT among them (the plan reads it for every +img and +rescue cell), and the due cells of a run
     holding the family's lock exclusive."""
     lk = FamilyLock(family, mac_root)
     out = {}
@@ -1273,7 +1275,7 @@ class StopEngine:
     """Runners feed it each cell's result as it lands:
 
         feed({cell, family, part ("fast"/"slow" for gate layers, else None), verdict, class,
-              needs {need: v}, os, host, flake, net, host_lost})
+              needs {need: v}, os, host, flake, net, host_lost, first})
                                                                net: a harness result stalled on the
                                                                network, the family's own stop at
                                                                harness_max, never the run-wide count;
@@ -1283,6 +1285,8 @@ class StopEngine:
                                                                rule (the runner requeues it once);
                                                                lost_again: why it was lost on a second
                                                                host after that requeue: it counts
+                                                               first: why a FAIL of it stops what
+                                                               hasn't started (Planner.first_wave)
         feed_seen(host, seen)                                  a look at HOST (HostWatch.feed): the host
                                                                rule's holds; a hold that lasts is stop-starts
         feed_host(host, swap_out_bytes=..., ours_bytes=..., allowed=..., kept=...)
@@ -1397,6 +1401,10 @@ class StopEngine:
             if not self.stop_starts:
                 self.stop_starts = True
                 out = self._worse(out, self._stop("stop-starts", f"slow gate {res.get('cell')} {verdict}"))
+        elif res.get("first") and verdict in FAILING and klass != "known-flake" and not self.stop_starts:
+            self.stop_starts = True
+            out = self._worse(out, self._stop("stop-starts", f"first wave: {res.get('cell')} {verdict} ({res['first']}): "
+                                                             "the cells not started stay due"))
         if klass in ("harness", "lost") and res.get("lost_again") and verdict not in FAILING:
             # its host went away under it again, on another host than the first time (the runner
             # requeues once): two hosts lost under one cell is the cell's as much as theirs, so it
@@ -1648,11 +1656,20 @@ def driver_id(cell):
 
 # --- the run's state, for the runners -------------------------------------------------------------
 
-def prev_needs_of(pc, host, rows):
+# The checks a PASS may lack though the cell's last one made them, {CELL or a pattern: {NEED: why}}
+# under "cells": a check that went for a good reason is accepted here (README, "A check that went").
+NEEDS_GONE = "testvm/test2/needs-gone.json"
+# What no PASS is asked for again: HoltTest's lines on a by-hand run's preparation (HT_PREP), and
+# the need of the second row ImgTest2 writes once an image's panel ran.
+UNMISSED = re.compile(r"other:source-(prepared-by|rebooted-after)-|panel\Z")
+
+
+def prev_needs_of(pc, host, rows, gone=None):
     """The needs a cell's newest valid PASS run row passed, while the row's own check and judge
     are the cell's now; else None (a resumed plan.json has no pc.res, so it says None too).
     Not its LIMITs: some checks print one only when the guest shows the condition, and a
-    limit that stopped applying has lost nothing."""
+    limit that stopped applying has lost nothing.  Nor UNMISSED's, nor the ones GONE
+    (needs-gone.json's cells) accepts for the cell."""
     now = getattr(getattr(pc, "res", None) or {}, "get", lambda _h: None)(host)
     now = getattr(now, "groups", None) or {}
     found = [r for r in rows or () if r.get("cell") == pc.cell and r.get("kind") == "run"
@@ -1661,7 +1678,8 @@ def prev_needs_of(pc, host, rows):
     g = (best or {}).get("groups") or {}
     if not (best and now and all(g.get(x) == now.get(x) for x in ("harness", "judge"))):
         return None
-    return sorted(n for n, v in best["needs"].items() if v != "LIMIT")
+    ok = {n for pat, needs in (gone or {}).items() if fnmatch.fnmatchcase(pc.cell, pat) for n in needs}
+    return sorted(n for n, v in best["needs"].items() if v != "LIMIT" and n not in ok and not UNMISSED.match(n))
 
 
 class RunState:
@@ -1670,7 +1688,7 @@ class RunState:
         run, word, family, mac_dir (MAC_ROOT/runs/RUN), host_root, hosts
         copy           {host: {id, path, commit, dirty}} once lifecycle step 5 made it
         stops          the StopEngine
-        flakes         flakes.json's entries; limits: limits.json
+        flakes         flakes.json's entries; limits: limits.json; needs_gone: needs-gone.json's cells
         write_cells(plan, attempt=1, name="cells.json", reruns=None)   R1's step 6, on every host
         replan(facts, ledger_rows)   R1's step 5a: (plan, added, dropped) after a build
         cell_locks     a holt run's own CellLocks (the re-plan holds what it adds), else None
@@ -1703,6 +1721,7 @@ class RunState:
         if isinstance(self.flakes, dict):
             self.flakes = self.flakes.get("flakes") or []
         self.limits = read_json(os.path.join(ctx.checkout, "testvm", "test2", d, "limits.json"), {}) or {}
+        self.needs_gone = (read_json(os.path.join(ctx.checkout, NEEDS_GONE), {}) or {}).get("cells") or {}
         self._log = log
         os.makedirs(self.mac_dir, exist_ok=True)
         notify.begun(run, word.word)
@@ -1758,12 +1777,14 @@ class RunState:
                    "attempt": int((rr or {}).get("attempt") or attempt),
                    "rerun_of": (rr or {}).get("rerun_of"), "flake": (rr or {}).get("flake"),
                    "limits_classed": limits_classed(pc.cell, self.limits, rows) if pc.family == "stic" else []}
-            if pc.family == "stic":
-                ent["prev_needs"] = prev_needs_of(pc, host, rows)
+            if pc.family in ("stic", "holt"):
+                ent["prev_needs"] = prev_needs_of(pc, host, rows, self.needs_gone)
             if rr and rr.get("rule"):
                 ent["rule"] = rr["rule"]
             if rr and rr.get("rerun_why"):   # (HoltTest2's rescuer-made: not after a FAIL)
                 ent["rerun_why"] = rr["rerun_why"]
+            if rr and rr.get("first_fails"):   # attempt 1's, which a FLAKY-FAIL row keeps
+                ent["first_fails"] = list(rr["first_fails"])[:20]
             out["cells"][driver_id(pc.cell)] = ent
         return out
 
@@ -2119,8 +2140,11 @@ def lifecycle(word, ctx, mac_root=None, host_root=None, out=print, pull=None, sh
         plan = shared.plan if shared is not None and shared.plan is not None else planmod.make(word, ctx)
         miss = (plan.set or {}).get("missing_on")
         if miss:
+            # (built again there it could be another build: its forks' HEADs have moved on)
+            has = [h for h in hosts_table.names(role="build", arch="amd64") if h in ctx.facts and h not in miss]
             out(f"t2: {plan.set['dir']} isn't on {', '.join(miss)}: a ROUND must be on every host in use "
-                "(stick/build-round.sh ROUND, or --hosts)")
+                f"(stick/build-round.sh --dist-only --hosts {has[0] if has else 'HOST'} --dist-hosts {','.join(miss)} "
+                f"{plan.set['round']} copies it from a host that has it; or --hosts)")
             return EXIT_REFUSED
         run = new_run_id(fam, stamp=shared.stamp if shared is not None else None,
                          suffix=shared.suffix if shared is not None else None)
@@ -2148,13 +2172,15 @@ def lifecycle(word, ctx, mac_root=None, host_root=None, out=print, pull=None, sh
             rows = derived_rows(plan, run, word, ctx, notes=notes)
             write_derived(rows, mac_root)
             out(report.nothing_due_line(plan).rstrip() + (f"; {len(rows)} carried row(s) written" if rows else ""))
-            for n in notes[:10]:
+            for n in notes[:10] + [n for n in plan.notes if n.startswith((report.STANDS, "bko-rescue "))]:
                 out("note: " + n)
             for pc in plan.by_status("to-class"):
                 out(f"to-class: {pc.cell}: " + "; ".join(pc.reasons))
             for pc in nr:
                 if getattr(pc, "refused", False):
                     out(f"refused: {pc.cell}: " + "; ".join(pc.reasons))
+            if plan.header.get("fresh"):
+                out(plan.header["fresh"])
             if shared is None:
                 out(report.sweep_line(ctx.classes.get("policy"), last_sweep(mac_root), ctx.now))
             return plan_exit(plan, EXIT_OK)
@@ -2368,13 +2394,14 @@ def _is_default_root(mac_root=None):
 
 def last_sweep(mac_root=None):
     """The newest complete SweepTest2's sweep.json, with "first_t" (the first complete one's t),
-    or None.  An incomplete sweep doesn't count."""
+    or None.  An incomplete sweep doesn't count: one later than that is under "tried", its
+    sweep.json (alone, with no "t", when none ever was complete)."""
     d = runs_dir(mac_root)
     try:
         names = sorted(n for n in os.listdir(d) if n.startswith("t2w-"))
     except OSError:
         return None
-    done = []
+    done, tried = [], None
     real = _is_default_root(mac_root)
     for n in names:
         doc = read_json(os.path.join(d, n, "sweep.json"))
@@ -2385,10 +2412,33 @@ def last_sweep(mac_root=None):
             if isinstance(hs, list) and set(planmod.DEFAULT_HOSTS) - set(hs):   # a --hosts subset is no sweep
                 continue
             done.append(doc)
+            tried = None
+        elif isinstance(doc, dict) and doc.get("complete") is False and doc.get("t") and not (real and doc.get("universe")):
+            tried = doc
     if not done:
-        return None
+        return {"tried": tried} if tried else None
     done.sort(key=lambda x: str(x.get("t")))
-    return dict(done[-1], first_t=done[0].get("t"))
+    return dict(done[-1], first_t=done[0].get("t"), **({"tried": tried} if tried else {}))
+
+
+def open_sweep(mac_root=None, policy=None, now=None):
+    """The sweep SweepTest2 rest goes on with: {"run", "t" (when its first part ended), "parts" (the
+    stamps that have its results), "round"}.  Refused unless the newest sweep ended incomplete
+    and its first part did at most policy.sweep.days ago: by then its results are as old as
+    another sweep's would be due, and a new one starts."""
+    last = last_sweep(mac_root) or {}
+    doc = last.get("tried")
+    if not doc:
+        raise Refused("SweepTest2 rest: " + (f"the last sweep ({last.get('run')}) is complete" if last.get("t") else
+                                             "no SweepTest2 has run") + ": there is no rest of one to run")
+    days = float(((policy or {}).get("sweep") or {}).get("days", 7))
+    t = parse_utc(doc["t"])
+    if t is None or (now or time.time()) - t > days * 86400:
+        raise Refused(f"SweepTest2 rest: the last sweep ({doc.get('run')}) is from {str(doc['t'])[:10]}, and one stays open for "
+                      f"{days:g} days (policy.sweep.days): its results are stale. Run SweepTest2")
+    conductor = read_json(os.path.join(run_dir(doc["run"], mac_root), "bko.json"), {}) or {}
+    return {"run": doc["run"], "t": doc["t"], "parts": list(doc.get("parts") or []) + [doc["stamp"]],
+            "round": (conductor.get("word") or {}).get("round")}
 
 
 def adopt_inputs(saved, fresh):

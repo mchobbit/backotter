@@ -2522,16 +2522,25 @@ unlock_mode() {
         return 0
     fi
     if ! fam=$(luks_rec family); then
-        # No record (bs1-adopt never ran here, or its record is gone): a
-        # volume this boot's journal shows opened by its TPM2 token
-        # (unlock_how T: a sysupdate image's root, GNOME OS on x13,
-        # 2026-12-18) still opened with no one typing; any other was typed.
-        # Own only if every volume was.
-        for n in $names; do
-            how=$(unlock_how "$n" T)
-            lines+="  $n $how"$'\n'
-            [[ $how != own ]] || tpm+=" $n"
-        done
+        # No record (bs1-adopt never ran here, or its record is gone).  On a
+        # sysupdate image (is_sysupdate: GNOME OS on x13, 2026-12-18), where
+        # lk_sysupdate and lk_kdelinux would record it own, a volume this
+        # boot's journal shows opened by its TPM2 token (unlock_how T) still
+        # opened with no one typing; any other was typed.  Own only if every
+        # volume was.  On any other system every volume is typed, as before:
+        # bko-holt dump keeps a LUKS2 header by default only for GNOME OS's
+        # root and Ubuntu Core's (holt/src/report.rs, want_luks); elsewhere
+        # load makes each volume a new header, without the token, and the
+        # restored system's first boot asks.
+        if is_sysupdate; then
+            for n in $names; do
+                how=$(unlock_how "$n" T)
+                lines+="  $n $how"$'\n'
+                [[ $how != own ]] || tpm+=" $n"
+            done
+        else
+            for n in $names; do lines+="  $n typed"$'\n'; done
+        fi
         if [[ -n $tpm && $lines != *" typed"$'\n'* ]]; then
             echo "own: every volume opens with no one typing (by its TPM2 token at this boot:$tpm; no $LUKS_REC, which bs1-adopt writes)"
         else

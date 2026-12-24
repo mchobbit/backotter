@@ -142,8 +142,9 @@ from one testbed (README, "The server on Bigfoot") will be slower with three.
 
 - **Library row, A:** `backshot1 cycle L 1 --erase-serial SERIAL --hold`
   from the installed system (cycle mode), or the same steps one by one
-  (steps mode: attended rows, ostree and ABRoot, and a lane starting from its
-  stick after a park). That is `to-stick`, `plan`, `phase2 L`, `reboot`,
+  (steps mode: attended rows, ostree and ABRoot, a run whose baseline says
+  attended though nobody types, which cycle refuses, and a lane starting
+  from its stick after a park). That is `to-stick`, `plan`, `phase2 L`, `reboot`,
   `wait-host`, `hold on`, `verify L`. L's snapshot is
   `latest:/mnt/bs1-src`; its repository is the imported one on the REST
   server (`repo-url`). bs1-restore always passes `--erase`, so A also tests
@@ -209,7 +210,10 @@ Per row, rows.json's `unlock` says which way:
   adopt).
 - `own`: LUKS that opens by itself, with no drive and no one typing: GNOME
   OS's root by its TPM2 token (`lib-gnomeos-x13`; bs1-common's `unlock_mode`
-  says `own`). The label stays the testbed's own.
+  says `own`). The label stays the testbed's own. That row is steps mode:
+  its run was backed up before `unlock_mode` said `own` with no luks-unlock
+  record (2026-12-23), so its `baseline/unlock.txt` says attended, which
+  cycle refuses.
 - `none`: no LUKS.
 
 Family G (Guix) is the one row that reads the key at GRUB as well; if GRUB
@@ -262,7 +266,7 @@ NAME, "serial": SERIAL}}, "rows": [ROW...]}`. A row:
 | `unlock` | `none` \| `drive` \| `own` \| `attended` \| `mybig512-label` | above |
 | `prompts` | int | passphrase prompts per typed boot (attended rows) |
 | `first_boot_typed` | bool (bootstrap) | the install's first boot asks before adopt |
-| `mode` | `cycle` \| `steps` | steps: attended, ostree, ABRoot |
+| `mode` | `cycle` \| `steps` | steps: attended, ostree, ABRoot, a baseline that says attended (cycle refuses it) |
 | `halves` | list | library `["A","B"]`; bootstrap `["I","R"]` or `["I","R","B"]` |
 | `import` | `copy` \| `none` (library) | copy: bs1-import-library brings it to the store; none: on the store already, record by `save-run` from the testbed's drive |
 | `extra_checks` | list of ids | `xcheck` ids, below |
@@ -364,8 +368,8 @@ many rows of each lane need a person.
   boot); then deepin (its own run, drive unlock; its rollback entry, typed
   and then a question to leave alone, isn't booted), SteamOS (its own run,
   no LUKS; its other slot isn't booted: `reboot-other` is no driver step),
-  GNOME OS (its own run, its TPM2 token unlocks: unlock `own`; the older slot
-  isn't booted),
+  GNOME OS (its own run, its TPM2 token unlocks: unlock `own`; steps mode, as
+  its baseline says attended; the older slot isn't booted),
   NixOS LUKS, Debian 13,
   CachyOS ZFS, Fedora 44, Ubuntu 24.04, Zorin, BigLinux; Alpine ext4 last.
 - **g3:** AlmaLinux, CentOS, Ultramarine, Nobara (each typed at its first boot
@@ -788,6 +792,12 @@ refused; env `BS1_STATE`, `BS1_RESTORE_LIMIT=90`):
      `where` says rescue), `plan`, `phase2`, `reboot`, `wait-host`, `hold
      on`, `verify` (ostree's and ABRoot's boot check is the `check-boot`
      extra check).
+   - A cycle half whose run's record on the controller (A's library run;
+     B's phase 1 run, which phase 1 saves there) has a `baseline/unlock.txt`
+     that says attended parks at `A.cycle` or `B.cycle` before cycle runs:
+     cycle refuses that run ("restore it by hand"), and the row's mode
+     should be steps (its unlock attended too if someone types). That was
+     lib-gnomeos-x13's case (2026-12-23).
    - After every `reboot`/`restart` into a system whose boot is typed (an
      attended row's restored boot, a bootstrap's first boot), the driver runs
      `wait-host` with `BS1_WAIT_HOST=5400` and, if the system hasn't

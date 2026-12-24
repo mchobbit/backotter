@@ -4,6 +4,7 @@ shell tests need bash 4 with realpath and timeout (the test hosts')."""
 
 import json
 import os
+import re
 import shutil
 import struct
 import subprocess
@@ -36,6 +37,39 @@ def modern_bash():   # (test_holt's)
             if subprocess.run([b, "-c", "type timeout realpath"], capture_output=True).returncode == 0:
                 return b
     return None
+
+
+RUST = re.compile(r'( *)(?:#\[(test|path = "(.+)")\]|(?:pub(?:\([^)]+\))? )?(?:mod (\w+)(;| \{)|fn (\w+)))')
+
+
+def rust_tests(path, mod=(), below=None):
+    """The #[test] functions of the crate or module (MOD) in PATH, as its test binary names them, read
+    from the sources: what is in an inline module, rustfmt's indentation says.  BELOW: the directory
+    of its own modules' files."""
+    below = below or os.path.dirname(path)
+    names, inline, test, named = set(), [], False, None
+    with open(path, encoding="utf-8") as f:
+        for m in filter(None, map(RUST.match, f)):
+            indent, attr, at, name, body, fn = m.groups()
+            if attr:
+                test, named = test or attr == "test", at or named
+                continue
+            if fn and not test:
+                continue
+            inline = [i for i in inline if i[0] < len(indent)]
+            here = [*mod, *(n for _, n in inline)]
+            if fn:
+                names.add("::".join([*here, fn]))
+                test = False
+            elif body == ";":
+                own = os.path.join(below, *(n for _, n in inline), name)
+                files = [os.path.join(os.path.dirname(path), named)] if named else [own + ".rs", os.path.join(own, "mod.rs")]
+                child = next(c for c in files if os.path.exists(c))
+                names |= rust_tests(child, (*here, name), os.path.dirname(child) if named else own)
+                named = None
+            else:
+                inline.append((len(indent), name))
+    return names
 
 
 def elf(path, interp="/libexec/ld-elf.so.1", needed=("libc.so.7",), rpath=None, flags_1=0x8000001,
@@ -282,14 +316,25 @@ class E2Judges(unittest.TestCase):
                     g.write(text + ("\ntest result: ok. 1 passed; 0 failed\n" if text and b not in cut else ""))
         return d
 
+    def accept(self, text):
+        """holt-e2-accepted.md is TEXT for this test."""
+        from unittest import mock
+        with open(self.p("accepted.md"), "w") as f:
+            f.write(text)
+        m = mock.patch.object(holt_e2, "ACCEPTED", self.p("accepted.md"))
+        m.start()
+        self.addCleanup(m.stop)
+
     def test_tests_cross_against_native(self):
+        self.accept("# t\n\n## linux: freebsd openbsd\n\nIt assumes Linux.\n\n- lib-bko_holt b\n")
         n = self.results("n", {"lib-bko_holt": (101, "test a ... ok\ntest b ... FAILED\ntest c ... ignored\n"),
                                "test-cli": (0, "test d ... ok\n")})
         x = self.results("x", {"lib-bko_holt": (101, "test a ... ok\ntest b ... FAILED\ntest c ... ignored\n"),
                                "test-cli": (0, "test d ... ok\n")})
         rc, out = self.run_cmd(["tests", n, x, "freebsd"])
         self.assertEqual(rc, 0, out)
-        self.assertIn("1 fail natively too", out)
+        self.assertTrue(out.endswith("E2 step 2 freebsd: PASS, 4 tests; 1 accepted failures (accepted.md)\n"), out)
+        self.assertNotIn("note", out)
         x2 = self.results("x2", {"lib-bko_holt": (101, "test a ... FAILED\ntest b ... FAILED\n"),
                                  "test-cli": (0, "test d ... ok\n")})
         rc, out = self.run_cmd(["tests", n, x2, "freebsd"])
@@ -326,6 +371,100 @@ class E2Judges(unittest.TestCase):
         rc, out = self.run_cmd(["tests", n, xc, "openbsd"])
         self.assertEqual(rc, 1, out)
         self.assertIn("the cross-built (exit 124) run didn't finish", out)
+
+    def test_a_failure_the_list_does_not_name(self):
+        # (script audit issue 29: whatever the native build shared was accepted unseen, some 150 a system)
+        self.accept("# t\n\n## linux: freebsd netbsd\n\nIt assumes Linux.\n\n- lib-bko_holt b\n"
+                    "\n## elsewhere: netbsd\n\nIt has no such tool.\n\n- lib-bko_holt c\n")
+        said = ("\nfailures:\n\n---- b stdout ----\n\nthread 'b' (7) panicked at src/b.rs:1:2:\nno\n"
+                "\n---- c stdout ----\n\nthread 'c' (8) panicked at src/c.rs:30:5:\nassertion failed: here\n")
+        log = "test a ... ok\ntest b ... FAILED\ntest c ... FAILED\n" + said
+        n = self.results("n", {"lib-bko_holt": (101, log)})
+        x = self.results("x", {"lib-bko_holt": (101, log)})
+        rc, out = self.run_cmd(["tests", n, x, "freebsd"])
+        self.assertEqual(rc, 1, out)
+        self.assertIn("DIFF lib-bko_holt c: FAILED natively and cross-built, not in accepted.md: "
+                      "src/c.rs:30:5: assertion failed: here\n", out)
+        self.assertEqual(out.splitlines()[-1],
+                         "E2 step 2 freebsd: FAIL (1: lib-bko_holt c), 3 tests; 1 accepted failures (accepted.md)")
+        rc, out = self.run_cmd(["tests", n, x, "netbsd"])
+        self.assertEqual((rc, out.splitlines()[-1]),
+                         (0, "E2 step 2 netbsd: PASS, 3 tests; 2 accepted failures (accepted.md)"))
+        # On one side alone, and in a binary only the cross build has.
+        ok = self.results("ok", {"lib-bko_holt": (101, "test a ... ok\ntest b ... FAILED\ntest c ... ok\n")})
+        rc, out = self.run_cmd(["tests", n, ok, "freebsd"])
+        self.assertEqual(rc, 1, out)
+        self.assertIn("DIFF lib-bko_holt c: FAILED natively, not in accepted.md: src/c.rs:30:5: ", out)
+        rc, out = self.run_cmd(["tests", ok, n, "netbsd"])
+        self.assertEqual(rc, 1, "listed, but it passes natively")
+        self.assertIn("DIFF lib-bko_holt c: ok natively, FAILED cross-built", out)
+        more = self.results("more", {"lib-bko_holt": (101, log), "test-new": (101, "test z ... FAILED\n")})
+        rc, out = self.run_cmd(["tests", n, more, "netbsd"])
+        self.assertEqual(rc, 1, out)
+        self.assertIn("note test-new: no native one", out)
+        self.assertIn("DIFF test-new z: FAILED cross-built, not in accepted.md: no panic in its output", out)
+
+    def test_a_listed_test_that_no_longer_fails_is_a_note(self):
+        self.accept("# t\n\n## linux: illumos\n\nIt assumes Linux.\n\n- lib-bko_holt a\n- lib-bko_holt b\n"
+                    "- lib-bko_holt c\n- lib-bko_holt gone\n- test-old x\n"
+                    "\n## fault: illumos (suspected defect)\n\nIt does that wrong.\n\n- lib-bko_holt d\n")
+        log = "test a ... ok\ntest b ... FAILED\ntest c ... ignored\ntest d ... FAILED\n"
+        n, x = (self.results(d, {"lib-bko_holt": (101, log)}) for d in ("n", "x"))
+        rc, out = self.run_cmd(["tests", n, x, "illumos"])
+        self.assertEqual(rc, 0, out)
+        self.assertEqual([ln for ln in out.splitlines() if ln.startswith("note ")],
+                         ["note lib-bko_holt a: passes; accepted.md lists it (linux)",
+                          "note lib-bko_holt c: is ignored; accepted.md lists it (linux)",
+                          "note lib-bko_holt gone: isn't there; accepted.md lists it (linux)",
+                          "note test-old: no such test binary; accepted.md lists tests of it"])
+        self.assertEqual(out.splitlines()[-1], "E2 step 2 illumos: PASS, 4 tests; 2 accepted failures "
+                         "(accepted.md), 1 of them suspected defects")
+
+    def test_the_list_of_accepted_failures_has_its_form(self):
+        n = self.results("n", {"lib-bko_holt": (0, "test a ... ok\n")})
+        g = "# t\n\n## g: freebsd\n\nWhy.\n\n- lib-bko_holt b\n"
+        self.accept(g)
+        self.assertEqual(self.run_cmd(["tests", n, n, "freebsd"])[0], 0)
+        for name, text, line in (
+                ("no reason", "# t\n\n## g: freebsd\n\n- lib-bko_holt b\n", 5),
+                ("no group", "# t\n\n- lib-bko_holt b\n", 3),
+                ("no system", "# t\n\n## g\n\nWhy.\n\n- lib-bko_holt b\n", 3),
+                ("an unknown system", g + "\n## h: freebsd plan9\n\nWhy.\n", 9),
+                ("a group twice", g + "\n## g: netbsd\n\nWhy.\n", 9),
+                ("a test twice", g + "\n## h: freebsd\n\nWhy.\n\n- lib-bko_holt b\n", 13),
+                ("no binary", g + "- b\n", 8)):
+            self.accept(text)
+            rc, out = self.run_cmd(["tests", n, n, "freebsd"])
+            self.assertEqual(rc, 1, (name, out))
+            self.assertTrue(out.startswith(f"E2 step 2 freebsd: FAIL (accepted.md: line {line}: "), (name, out))
+        self.accept(g)
+        rc, out = self.run_cmd(["tests", n, n, "linux"])
+        self.assertEqual((rc, out), (1, "E2 step 2 linux: FAIL (accepted.md: no system 'linux' in it)\n"))
+        os.remove(self.p("accepted.md"))
+        self.assertIn("E2 step 2 freebsd: FAIL (accepted.md: ", self.run_cmd(["tests", n, n, "freebsd"])[1])
+
+    def test_the_repository_s_accepted_failures(self):
+        for plat in sorted(holt_e2.TEST_PLATFORMS):
+            acc, _ = holt_e2.accepted(plat)
+            self.assertGreater(len(acc), 100, plat)
+            for b, t in acc:
+                self.assertRegex(b, r"^(lib|bin|test)-[a-z0-9_-]+$")
+                self.assertRegex(t, r"^[a-z0-9_]+(::[a-z0-9_]+)*$")
+
+    @unittest.skipUnless(os.path.isdir(os.path.join(WT, "holt", "src")), "no bko-holt sources beside this testvm")
+    def test_each_accepted_failure_is_one_of_holt_s_tests(self):
+        # One renamed or moved since is a new failure to the next reference run, which FAILs on it.
+        listed = sorted({test for plat in holt_e2.TEST_PLATFORMS for test in holt_e2.accepted(plat)[0]})
+        have, gone = {}, []
+        for b, t in listed:
+            if b not in have:
+                kind, name = b.split("-", 1)
+                root = {"lib-bko_holt": "src/lib.rs", "bin-bko-holt": "src/main.rs"}.get(b, f"src/bin/{name}.rs" if kind == "bin" else f"tests/{name}.rs")
+                root = os.path.join(WT, "holt", root)
+                have[b] = rust_tests(root) if os.path.exists(root) else set()
+            if t not in have[b]:
+                gone.append(f"{b} {t}")
+        self.assertEqual(gone, [], "holt-e2-accepted.md lists tests that bko-holt no longer has: give each its new name, or take it out")
 
     def test_tests_read_across_a_child_s_stray_output(self):
         # e2b (illumos, 2026-12-19): a child cat's stderr between "test NAME ... " and "ok"

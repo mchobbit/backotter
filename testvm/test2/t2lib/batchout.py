@@ -209,8 +209,9 @@ def want_pull(root=None):
     return B.real_root(root)
 
 
-def ledger_rows(hosts=(), root=None, pull=None, log=None):
-    """The Mac's merged ledger rows, pulled from HOSTS first when PULL (default want_pull())."""
+def ledger_rows(hosts=(), root=None, pull=None, log=None, facts=()):
+    """The Mac's merged ledger rows, pulled from HOSTS first when PULL (default want_pull());
+    BackShot2's, 19 in 20 of them, only when one of FACTS' entries ran it."""
     from . import ledger
     if (want_pull(root) if pull is None else pull) and hosts:
         try:
@@ -222,7 +223,7 @@ def ledger_rows(hosts=(), root=None, pull=None, log=None):
             if log:
                 log(f"ledger pull failed ({type(ex).__name__}: {ex}): the mirrors as last pulled")
     try:
-        return ledger.view(root, fill_wear=False).rows
+        return ledger.view(root, fill_wear=False, bs2=any(f.get("kind") == "bs2" for f in facts)).rows
     except Exception:   # noqa: BLE001 - no ledger: the tools' own records only
         return []
 
@@ -436,7 +437,7 @@ def build(bdir, root=None, fetch=True, prev=None, log=None, pull=None, fetcher=f
     """summary.tsv (and the fetched logs, the prev file): (rows, report data)."""
     doc = read_json(os.path.join(bdir, "batch.json"), {}) or {}
     facts = entry_facts(bdir, root)
-    led = rows_in if rows_in is not None else ledger_rows(doc.get("hosts") or [], root, pull, log)
+    led = rows_in if rows_in is not None else ledger_rows(doc.get("hosts") or [], root, pull, log, facts)
     rows = br.summary_rows(facts, led)
     from . import batchfile as bf
     mode = bf.Batch.from_json(doc["batch"]).settings.get("log-fetch") or "non-pass"
@@ -486,7 +487,7 @@ def entry_summary(bdir, eid, root=None, hosts=(), pull=None, status=None):
     for f in facts:
         if status:
             f["status"] = status
-    rows = br.summary_rows(facts, ledger_rows(hosts, root, pull))
+    rows = br.summary_rows(facts, ledger_rows(hosts, root, pull, facts=facts))
     for r in rows:
         r.pop("_logs", None)
     return rows

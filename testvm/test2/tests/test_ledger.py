@@ -16,6 +16,7 @@ import tempfile
 import types
 import unittest
 from contextlib import redirect_stderr, redirect_stdout
+from unittest import mock
 
 HERE = os.path.dirname(os.path.abspath(__file__))
 TEST2 = os.path.dirname(HERE)
@@ -68,6 +69,13 @@ def run_row(i=0, **over):
          "wall_s": 480, "wear": {"stic:t2s-20261108T0315-4f2a:debian13": None}}
     r.update(over)
     return r
+
+
+def bs2_row(i=0, **over):
+    """A BackShot2 tier 0 row, as testvm/backshot2/bs2lib/ledger.py makes them."""
+    return run_row(i, **dict({"origin": f"bs2:bs2a-20261216-0354-t0:c{i}:t0", "family": "bs2", "cell": f"bs2:debian13/{i:016x}@t0",
+                              "run": "bs2a-20261216-0354-t0", "rule": "bs2", "commit": None, "committed": False, "wear": {},
+                              "extra": {"case": f"c{i}", "tier": 0}}, **over))
 
 
 class Schema(unittest.TestCase):
@@ -294,6 +302,57 @@ class Files(unittest.TestCase):
         self.assertEqual(ledger.append(p, [r3]), [(r3["id"], True)])
         self.assertEqual([r["id"] for r in ledger.read(p).rows], [first["id"], fail["id"], other["id"], r3["id"]])
 
+    def test_a_batch_reads_the_file_once(self):
+        # BackShot2 appends up to 1,000 rows at once, and each was looked for in the whole file (312 MB on
+        # chopin) under the lock, while any other writer gives up after 30 s (script audit issue 37).
+        p = os.path.join(tmpdir("u12-batch"), "l.jsonl")
+        there = [ledger.complete(run_row(i), host="chopin") for i in range(60)]
+        ledger.append(p, there)
+        size, read, synced = os.path.getsize(p), [], []
+        pread, fsync = os.pread, os.fsync
+        batch = [ledger.complete(run_row(i), host="chopin") for i in range(40, 100)]
+        with mock.patch.object(os, "pread", lambda fd, n, at: read.append(n) or pread(fd, n, at)), \
+                mock.patch.object(os, "fsync", lambda fd: synced.append(fd) or fsync(fd)):
+            res = ledger.append(p, batch)
+        self.assertEqual(res, [(r["id"], False) for r in there[40:]] + [(r["id"], True) for r in batch[20:]])
+        self.assertLessEqual(sum(read), size + 1)   # (and its last byte)
+        self.assertEqual(len(synced), 1)
+        self.assertEqual(ledger.read(p).rows, there + batch[20:])
+
+    def test_a_batch_of_every_sort(self):
+        # New, there already, twice in the batch, and the torn last line's (a whole row without its
+        # newline), which isn't the batch's first.
+        p = os.path.join(tmpdir("u12-sorts"), "l.jsonl")
+        there = [ledger.complete(run_row(i), host="chopin") for i in range(2)]
+        torn = ledger.complete(run_row(5), host="chopin")
+        ledger.append(p, there)
+        with open(p, "ab") as f:
+            f.write(ledger.encode(torn)[:-1])
+        b = [ledger.complete(run_row(i, note="again"), host="chopin") for i in (2, 0, 5, 3, 2)]
+        self.assertEqual(ledger.append(p, b), [(b[0]["id"], True), (there[0]["id"], False), (torn["id"], False),
+                                               (b[3]["id"], True), (b[0]["id"], False)])
+        rd = ledger.read(p)
+        self.assertEqual((rd.rows, rd.bad, rd.torn), (there + [torn, b[0], b[3]], 0, False))
+        self.assertEqual(ledger.append(p, []), [])
+
+    def test_only_a_rows_own_origin_counts(self):
+        # One in another row's text, or under a key of that name inside it, isn't its origin; a bad line's
+        # doesn't count; and of two rows with the same one, the first's id comes back.
+        p = os.path.join(tmpdir("u12-own"), "l.jsonl")
+        o = 'stic:"a\\b","origin":"x":\u00e9\n'
+        text = ledger.complete(run_row(0, note='"origin":' + json.dumps(o), extra={"origin": o, "was": {"origin": o}}), host="chopin")
+        bad = dict(ledger.complete(run_row(1, origin=o), host="chopin"), c="0" * 16)
+        os.makedirs(os.path.dirname(p), exist_ok=True)
+        with open(p, "wb") as f:
+            f.write(ledger.encode(text) + ledger.encode(bad))
+        a, b = ledger.complete(run_row(1, origin=o), host="chopin"), ledger.complete(run_row(2), host="chopin")
+        self.assertEqual(ledger.append(p, [a, b]), [(a["id"], True), (b["id"], True)])
+        with open(p, "ab") as f:
+            f.write(ledger.encode(ledger.complete(run_row(3, origin=o), host="chopin")))
+        for batch in ([run_row(4, origin=o)], [run_row(4, origin=o), run_row(2), run_row(0)]):   # (alone, and among others)
+            res = ledger.append(p, [ledger.complete(r, host="chopin") for r in batch])
+            self.assertEqual(res, [(a["id"], False), (b["id"], False), (text["id"], False)][:len(batch)])
+
     def test_concurrency_8x500(self):
         d = tmpdir("u12-conc")
         res = ledger.selftest_concurrency(os.path.join(d, "l.jsonl"), 8, 500)
@@ -382,8 +441,11 @@ class Merge(unittest.TestCase):
         self.assertEqual((rec["mode"], rec["rows"]), ("incr", 4), rec)
         with open(os.path.join(mac, "ledger", "local.jsonl"), "rb") as f:
             self.assertTrue(f.read().endswith(b"\n"))
+        st = os.stat(os.path.join(mac, "ledger", "local.jsonl"))
         rec = ledger.pull_one("local", mac, hroot)
         self.assertEqual((rec["mode"], rec["rows"]), ("incr", 4))
+        now = os.stat(os.path.join(mac, "ledger", "local.jsonl"))   # nothing new: 300 MB aren't written again
+        self.assertEqual((now.st_ino, now.st_mtime_ns), (st.st_ino, st.st_mtime_ns))
         # the host's file loses rows (rewritten): they stay, in local.lost.jsonl, with a warning
         os.unlink(hf)
         ledger.append(hf, [rows[3]])
@@ -465,6 +527,7 @@ class Merge(unittest.TestCase):
         mac, hroot = tmpdir("pull-none-mac"), tmpdir("pull-none-host")
         rec = ledger.pull_one("local", mac, hroot)
         self.assertEqual((rec["ok"], rec["mode"], rec["rows"]), (True, "none", 0))
+        self.assertTrue(os.path.exists(os.path.join(mac, "ledger", "local.jsonl")))   # (a mirror, if empty: pulled from now on)
         self.assertFalse(os.path.exists(os.path.join(hroot, "ledger")))   # the pull wrote nothing there
 
     def test_wear_fill(self):
@@ -504,6 +567,119 @@ class Merge(unittest.TestCase):
         again = ledger.fill_wear("local", mac, jobs_log=os.path.join(FX, "jobs.log"), now=later)
         self.assertEqual(again["asked"], 0)                             # final: not asked again
         self.assertEqual(len(ledger.view(mac, fill_wear=False).rows), 3)
+
+
+class WithoutBackShot2(unittest.TestCase):
+    """BackShot2's rows are 19 in 20 of the ledger's, and no planner reads them: view() leaves them out,
+    unparsed, unless asked, and parses a line once a process (script audit issue 37)."""
+
+    def mac(self, name, **files):
+        """A Mac root whose ledger files (mac, chopin, chopin_lost...) hold FILES' lines or rows."""
+        root = tmpdir(name)
+        os.makedirs(os.path.join(root, "ledger"))
+        for n, rows in files.items():
+            with open(os.path.join(root, "ledger", n.replace("_", ".") + ".jsonl"), "wb") as f:
+                f.write(b"".join(r if isinstance(r, bytes) else ledger.encode(r) for r in rows))
+        return root
+
+    def view(self, root, **kw):
+        """(view(), how many lines it parsed)."""
+        n, real = [], ledger.parse_line
+        with mock.patch.object(ledger, "parse_line", lambda b: n.append(1) or real(b)):
+            v = ledger.view(root, **kw)
+        return v, len(n)
+
+    def rows(self, n, make=run_row, first=0, **over):
+        return [ledger.complete(make(i, t=f"2026-12-23T00:{i:02d}:00Z", **over), host="chopin") for i in range(first, first + n)]
+
+    def test_left_out_unless_asked_for(self):
+        # In whichever file: chopin.lost.jsonl holds 14,478 of them, and RescueGrind1 seeds its world's
+        # mac.jsonl with every row there is.
+        a, b, c = self.rows(3), self.rows(2, first=10), self.rows(1, first=20)
+        x, y, z = self.rows(4, bs2_row, 30), self.rows(2, bs2_row, 40), self.rows(1, bs2_row, 50)
+        root = self.mac("bs2-out", mac=a + x, chopin=y + b, chopin_lost=[z[0], c[0], y[0]])
+        v, n = self.view(root)
+        self.assertEqual((v.rows, n), (a + b + c, 6))
+        self.assertEqual((v.files, v.bad), (["mac.jsonl", "chopin.jsonl", "chopin.lost.jsonl"],
+                                            {"mac.jsonl": 0, "chopin.jsonl": 0, "chopin.lost.jsonl": 0}))
+        self.assertEqual(ledger.view(root, bs2=True).rows, a + b + c + x + y + z)
+        self.assertEqual(len(ledger.read(os.path.join(root, "ledger", "mac.jsonl")).rows), 7)   # one file: every row
+
+    def test_told_by_its_family_alone(self):
+        # A row of another family that speaks of BackShot2 stays; a BackShot2 row goes in any key order and
+        # spacing; and what isn't a whole row counts as read() counts it.
+        ours = [ledger.complete(run_row(1, note='"family":"bs2"', reasons=['"cell":"bs2:debian13/0@t0"'],
+                                        extra={"family": "bs2", "cell": "bs2:debian13/0@t0", "was": {"family": "bs2"}}), host="chopin"),
+                ledger.complete(run_row(2, family="og2", cell="og2:bs2", origin="bs2:r:c1:t0"), host="chopin")]
+        r = self.rows(3, bs2_row)
+        spaced = json.dumps(r[0]).encode() + b"\n"
+        turned = json.dumps(dict(reversed(r[1].items())), separators=(",", ":")).encode() + b"\n"
+        torn, line = ledger.encode(r[2]), ledger.encode(ours[0])
+        lines = [spaced, ours[0], turned, r[2], torn[:200] + b"\n", b"\n", b"not json\n", line[:-9] + b"}\n", ours[1], torn[:300]]
+        root = self.mac("bs2-family", chopin=lines)
+        whole = ledger.read(os.path.join(root, "ledger", "chopin.jsonl"))
+        self.assertEqual([x["family"] for x in whole.rows], ["bs2", "stic", "bs2", "bs2", "og2"])
+        got = ledger.read_without_bs2(os.path.join(root, "ledger", "chopin.jsonl"))
+        self.assertEqual(got.rows, ours)
+        self.assertEqual((got.bad, got.torn, got.size), (whole.bad, whole.torn, whole.size))
+        self.assertEqual((got.bad, got.torn), (3, True))
+
+    def test_a_line_still_being_written_is_no_line(self):
+        # The file is read while a writer appends to it: what comes after a last line without its newline is
+        # that line's rest, not a bad line.
+        rows = self.rows(2)
+        line = ledger.encode(rows[1])
+
+        class Growing(io.BytesIO):
+            def __iter__(self):
+                return iter([ledger.encode(rows[0]), line[:99], line[99:]])
+        with mock.patch.object(ledger, "open", lambda *a: Growing(), create=True):
+            got = ledger.read_without_bs2("mac.jsonl")
+        self.assertEqual((got.rows, got.bad, got.torn), (rows[:1], 0, True))
+
+    def test_a_line_is_parsed_once(self):
+        # SticTest2 loads the view every 30 s.  Pulls replace a mirror whole, and a host's file can lose
+        # rows or be another one: what is parsed is what is new, and what is given is what is there.
+        rows = self.rows(5)
+        root = self.mac("bs2-once", chopin=rows[:3] + self.rows(9, bs2_row, 30), cage=rows[3:4])
+        path = os.path.join(root, "ledger", "chopin.jsonl")
+
+        def there():
+            return [r for r in ledger.view(root, bs2=True).rows if r["family"] != "bs2"]
+        for want in (4, 0):
+            v, n = self.view(root)
+            self.assertEqual((v.rows, n), (rows[:4], want))
+        with open(path, "ab") as f:                                       # grown
+            f.write(ledger.encode(rows[4]))
+        self.assertEqual((self.view(root)[1], ledger.view(root).rows), (1, rows))
+        os.replace(shutil.copy(path, path + ".tmp"), path)                # a pull's new file, the same rows
+        self.assertEqual((self.view(root)[1], ledger.view(root).rows), (0, rows))
+        other = ledger.complete(dict(rows[0], verdict="FAIL", **{"class": "fail"}))
+        with open(path, "rb") as f:                                       # another file: one row changed, as long
+            data = f.read()
+        self.assertEqual((other["id"], len(ledger.encode(other))), (rows[0]["id"], len(ledger.encode(rows[0]))))
+        with open(path, "wb") as f:
+            f.write(data.replace(ledger.encode(rows[0]), ledger.encode(other)))
+        self.assertEqual((self.view(root)[1], ledger.view(root).rows), (1, [other] + rows[1:]))
+        with open(path, "wb") as f:                                       # shrunk, in another order
+            f.write(ledger.encode(rows[2]) + ledger.encode(rows[1]))
+        self.assertEqual((self.view(root)[1], ledger.view(root).rows), (0, rows[1:4]))
+        self.assertEqual(ledger.view(root).rows, there())
+
+    def test_the_rows_are_the_callers_own(self):
+        # A caller's change, and the wear a view fills in from the pulls' cache, stay out of the next view's.
+        tag = "stic:t2s-20261108T0315-4f2a:debian13"
+        rows = self.rows(2)
+        root = self.mac("bs2-own", chopin=rows)
+        cache = os.path.join(root, "ledger", "wear-chopin.json")
+        for gb in (7, 8):
+            with open(cache, "w") as f:
+                json.dump({"rows": {rows[0]["id"]: {"wear": {tag: gb}}}}, f)
+            v = ledger.view(root)
+            self.assertEqual([r["wear"] for r in v.rows], [{tag: gb}, {tag: None}])
+            v.rows[1]["verdict"] = "FAIL"
+            del v.rows[1]["note"]
+            self.assertEqual(ledger.view(root, fill_wear=False).rows, rows)
 
 
 def load_t2host():

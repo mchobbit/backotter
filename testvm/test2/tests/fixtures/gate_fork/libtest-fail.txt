@@ -1,0 +1,39 @@
+
+running 5 tests
+test chatty ... ok
+test fails_after_a_word ... FAILED
+test left_out ... ignored
+test quiet ... ok
+test says_skipped ... ok
+
+successes:
+
+---- chatty stdout ----
+max_idle 1, 8 threads: 220 reopened
+
+---- says_skipped stdout ----
+skipped: needs root, to mount a file system
+
+
+successes:
+    chatty
+    quiet
+    says_skipped
+
+failures:
+
+---- fails_after_a_word stdout ----
+skipped: not really
+
+thread 'fails_after_a_word' (177563628) panicked at t.rs:8:60:
+assertion `left == right` failed: one is not two
+  left: 1
+ right: 2
+note: run with `RUST_BACKTRACE=1` environment variable to display a backtrace
+
+
+failures:
+    fails_after_a_word
+
+test result: FAILED. 3 passed; 1 failed; 1 ignored; 0 measured; 0 filtered out; finished in 0.00s
+

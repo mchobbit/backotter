@@ -26,7 +26,7 @@ The flow (2.2):
      cached by path, size, mtime and inode); then every key again.  Without it
      such a guest's rows could never be valid.
   2. cells.json on every host (R1 6), each host's planned keys in it.
-  3. The fast archiver gate (gate:fork:*, gate:fork-root:restic, gate:bin:*)
+  3. The fast archiver gate (gate:fork:*, gate:fork-root:*, gate:bin:*)
      when the gate plan has any of them due: a failure starts no guest, and a
      gate that can't be loaded or planned refuses the run (exit 2).  As a
      SweepTest2 child (options.gate_fresh) every layer is due, fresh: a layer
@@ -95,6 +95,7 @@ import time
 
 from . import harness_stop, mac_root, utc_now
 from . import facts as factsmod
+from . import report
 
 DRIVE = os.path.join("testvm", "stictest1", "drive.py")
 POLL = 30
@@ -671,7 +672,7 @@ class SticRun:
                     if rr is None:
                         continue
                     cells[guest_of(pc.cell)] = self.entry(pc, h, int(rr.get("attempt") or 2), {
-                        k: v for k, v in rr.items() if k in ("rerun_of", "flake", "rule", "reasons", "rerun_why")})
+                        k: v for k, v in rr.items() if k in ("rerun_of", "flake", "rule", "reasons", "rerun_why", "first_fails")})
                 elif pc.status == "due":
                     cells[guest_of(pc.cell)] = self.entry(pc, h)
             doc = {"v": 1, "run": self.info["id"], "word": self.info["word"], "family": "stic", "attempt": attempt,
@@ -866,6 +867,9 @@ class SticRun:
             gp = self._gp
             if gp is None:
                 gp = self._gp = gate.gate_plan(gctx) if hasattr(gate, "gate_plan") else None
+                self.state["gate_notes"] = report.class_lines(gp) if getattr(gp, "cells", None) else []
+                for n in self.state["gate_notes"]:
+                    self.log("gate: " + n)
         except Exception as e:   # noqa: BLE001 - a gate that can't be planned refuses the run
             return False, f"the {part} archiver gate can't be planned: {type(e).__name__}: {cut(e, 200)}"
         if gp is None:
@@ -1269,7 +1273,7 @@ class SticRun:
 
     # -- 5. reruns and fan-out --
     def reruns(self, rows1):
-        """cells-r2.json's cells: {cell: {attempt, rerun_of, flake, rule, reasons}}: the FAILs
+        """cells-r2.json's cells: {cell: {attempt, rerun_of, flake, first_fails, rule, reasons}}: the FAILs
         again (attempt 2, with the known flake rows_stic matched over attempt 1's full FAIL
         lines and run.out: the row's extra.flake), and the members of a representative whose
         attempt 1 FAILed (fanout:CLASS, attempt 1), a known flake or not: a run has one
@@ -1280,8 +1284,8 @@ class SticRun:
                 if r.get("verdict") not in RERUN_VERDICTS:
                     continue
                 fl = (r.get("extra") or {}).get("flake")
-                out[r["cell"]] = {"attempt": 2, "rerun_of": r["id"], "flake": fl, "rule": "rerun",
-                                  "reasons": [f"attempt 1 {r['verdict']} (row {r['id']})"
+                out[r["cell"]] = {"attempt": 2, "rerun_of": r["id"], "flake": fl, "first_fails": list(r.get("fails") or []),
+                                  "rule": "rerun", "reasons": [f"attempt 1 {r['verdict']} (row {r['id']})"
                                               + (" (a known flake)" if fl else "")]}
         for r in rows1.values():   # (judged again: one that landed before its host went away is host-lost now)
             if r.get("verdict") in INCONCLUSIVE and r.get("id"):
@@ -1478,7 +1482,7 @@ class SticRun:
         # (a gate layer that didn't pass stopped the run, but a host-lost slow one stops nothing: it fails here)
         bad += [f"{c.get('cell')} {c.get('verdict')} (host lost)" for c in st.get("gate_cells") or []
                 if c.get("host_lost") and c.get("verdict") not in ("PASS", None)]
-        notes = list(notes)
+        notes = list(notes) + ["gate: " + n for n in st.get("gate_notes") or []]
         by_cell = {}
         for x, (rid, _) in zip(derived, ids):
             by_cell.setdefault(x["cell"], []).append((x, rid))

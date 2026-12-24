@@ -1,0 +1,288 @@
+"""gate:selftest's row (script audit issue 21): the failing tests and steps by name, the skips and
+the unusual ones by reason, the controller that ran it; and its key, which holds the controller's
+platform, so that one controller's PASS or FAIL is no other's."""
+
+import json
+import os
+import shutil
+import sys
+import tempfile
+import unittest
+from types import SimpleNamespace
+from unittest import mock
+
+HERE = os.path.dirname(os.path.abspath(__file__))
+sys.path.insert(0, os.path.dirname(HERE))
+sys.path.insert(0, HERE)
+sys.path.insert(0, os.path.join(HERE, "fixtures", "p2"))
+
+import world  # noqa: E402
+from t2lib import gate, keys, ledger, mac_ledger_file  # noqa: E402
+from t2lib import gate_judge_selftest as sj  # noqa: E402
+import test_gate as tg  # noqa: E402 - its fakes
+import test_selftest  # noqa: E402 - t2, loaded
+
+t2 = test_selftest.t2
+CELL = "gate:selftest"
+
+FILES = {
+    "test_bad.py": '''import os, unittest
+class T(unittest.TestCase):
+    def test_fails(self):
+        self.assertEqual(1, 2)
+    def test_errs(self):
+        raise ValueError("boom")
+    def test_subs(self):
+        for n in range(3):
+            with self.subTest(n=n):
+                self.assertEqual(n, 1)
+    @unittest.expectedFailure
+    def test_works_again(self):
+        pass
+class U(unittest.TestCase):
+    @classmethod
+    def setUpClass(cls):
+        raise OSError("no room")
+    def test_never(self):
+        pass
+''',
+    "test_dies.py": '''import os, unittest
+class T(unittest.TestCase):
+    def test_dies(self):
+        os._exit(9)
+''',
+    "test_gone.py": "import no_such_module\n",
+    "test_ok.py": '''import os, sys, unittest
+class T(unittest.TestCase):
+    def test_a_runs_children(self):
+        self.assertNotIn("T2_SELFTEST_TESTS", os.environ)
+        pid = os.fork()
+        if pid == 0:
+            sys.exit(0)         # (its exit writes no record of its own)
+        os.waitpid(pid, 0)
+    @unittest.skip("needs flock and bash 4")
+    def test_b(self):
+        pass
+    @unittest.skip("no zstd")
+    def test_c(self):
+        pass
+    def test_d(self):
+        self.skipTest("no zstd")
+''',
+}
+
+
+def setUpModule():
+    tg.setUpModule()
+
+
+def tearDownModule():
+    tg.tearDownModule()
+
+
+class Record(unittest.TestCase):
+    """What t2's unit runner writes for T2_SELFTEST_TESTS, and what the row makes of it."""
+
+    @classmethod
+    def setUpClass(cls):
+        d = tempfile.mkdtemp(prefix="t2-selftest-row-")
+        cls.addClassCleanup(shutil.rmtree, d, True)
+        for n, body in FILES.items():
+            with open(os.path.join(d, n), "w", encoding="utf-8") as f:
+                f.write(body)
+        to = os.path.join(d, "tests.jsonl")
+        cls.res = t2.unit_tests(sys.executable, dict(os.environ, T2_SELFTEST_TESTS=to), tests=d, jobs=2, serial=("test_ok.T.test_d",))
+        with open(to, encoding="utf-8") as f:
+            cls.recs = sj.records(f.read())
+
+    def test_a_line_per_file_that_told_its_results(self):
+        self.assertEqual([(n, rc) for n, rc, _, _ in self.res],
+                         [("test_bad.py", 1), ("test_dies.py", 9), ("test_gone.py", 1), ("test_ok.py", 0), ("test_ok.py (alone: test_ok.T.test_d)", 0)])
+        by = {(r["file"], r["mode"]): r for r in self.recs}
+        self.assertEqual((len(self.recs), sorted(by)), (4, [("test_bad.py", "pool"), ("test_gone.py", "pool"), ("test_ok.py", "alone"), ("test_ok.py", "pool")]))
+        self.assertEqual((by["test_ok.py", "pool"]["run"], by["test_ok.py", "pool"]["skipped"]), (3, {"needs flock and bash 4": 1, "no zstd": 1}))
+        self.assertEqual(by["test_ok.py", "alone"]["skipped"], {"no zstd": 1})
+
+    def test_the_failures_by_name(self):
+        self.assertEqual(sorted(sj.failed_tests(self.recs)), [
+            "ERROR: setUpClass (test_bad.U)", "ERROR: test_bad.T.test_errs", "ERROR: unittest.loader._FailedTest.test_gone",
+            "FAIL: test_bad.T.test_fails", "FAIL: test_bad.T.test_subs (n=0) and 1 more of its subtests",
+            "UNEXPECTED SUCCESS: test_bad.T.test_works_again"])
+
+    def test_no_variable_no_record(self):
+        with tempfile.TemporaryDirectory() as d:
+            with open(os.path.join(d, "test_ok.py"), "w", encoding="utf-8") as f:
+                f.write(FILES["test_ok.py"])
+            env = {k: v for k, v in os.environ.items() if k != "T2_SELFTEST_TESTS"}
+            self.assertEqual([r[1] for r in t2.unit_tests(sys.executable, env, tests=d)], [0])
+            self.assertEqual(os.listdir(d), ["test_ok.py"])
+
+
+class Tell(unittest.TestCase):
+    """The row's fails, extra.selftest and note, from the record and the self-tests' output."""
+
+    RECS = [{"file": "test_batch_e2e.py", "mode": "pool", "run": 12, "failures": ["test_batch_e2e.E2E.test_term"], "errors": [], "skipped": {}},
+            {"file": "test_plan.py", "mode": "alone", "run": 2, "failures": ["test_plan.Performance.test_rows"], "skipped": {}},
+            {"file": "test_img.py", "mode": "pool", "run": 90, "failures": [], "skipped": {"needs flock and bash 4": 21, "needs bash": 2, "OG2_CARGO=1: real cargo builds": 7}}]
+    STEPS = """FAIL leakscan (a) over tests/fixtures (host names allowed) (0.1 s): leakscan.py: 4 finding(s) in 193 file(s), 1 host string(s)
+     testvm/test2/tests/fixtures/x: 1: ip
+ok   classes.json
+self-test: FAILED
+"""
+    NOW = """FAIL unit tests (tests/test_*.py, testvm/og2/tests/test_*.py) (940.2 s): FAILED (failures=2, errors=1, skipped=30)
+     test_batch_e2e.py: exit 1
+     FAIL: test_term (test_batch_e2e.E2E.test_term)
+     FAILED (failures=1)
+     testvm/og2/tests/test_og2_dies.py: exit -9
+     .....
+     test_plan.py (alone: test_plan.Performance): exit 1
+     FAIL: test_rows (test_plan.Performance.test_rows)
+""" + STEPS
+    # each file as it ends (origin/og2/20261223)
+    THEN = """     the unit tests' files, 8 at once, each as it ends
+     ok       1.2 s (CPU 0.9 s) test_img.py
+     FAIL    63.4 s (CPU 9.1 s) test_batch_e2e.py: exit 1
+       FAIL: test_term (test_batch_e2e.E2E.test_term)
+     FAIL     4.4 s testvm/og2/tests/test_og2_dies.py: exit -9
+       .....
+     FAIL     6.0 s (CPU 5.9 s) test_plan.py (alone: test_plan.Performance): exit 1
+FAIL unit tests (tests/test_*.py, testvm/og2/tests/test_*.py) (940.2 s): FAILED (failures=2, errors=1, skipped=30)
+     test_batch_e2e.py: exit 1 (its output is above)
+     testvm/og2/tests/test_og2_dies.py: exit -9 (its output is above)
+     test_plan.py (alone: test_plan.Performance): exit 1 (its output is above)
+""" + STEPS
+
+    def tell(self, *results, recs=RECS, system="Darwin"):
+        res = dict(zip(("t2-self-test", "drive-self-test"), results))
+        return sj.tell(gate.selftest_outcome(res), res, recs, system)
+
+    def test_the_failed_tests_files_and_steps(self):
+        want = ["FAIL: test_batch_e2e.E2E.test_term", "FAIL: test_plan.Performance.test_rows",
+                "testvm/og2/tests/test_og2_dies.py: exit -9, no test named",
+                "leakscan (a) over tests/fixtures (host names allowed): leakscan.py: 4 finding(s) in 193 file(s), 1 host string(s)",
+                "README.md estimates for 76 guests"]
+        for text in (self.NOW, self.THEN):
+            o = self.tell((1, text), (1, "ok   queue\nFAIL README.md estimates for 76 guests\nself-test: FAILED\n"))
+            self.assertEqual((o.verdict, o.fails), ("FAIL", want))
+        self.assertEqual(o.needs, {"t2-self-test": "FAIL", "drive-self-test": "FAIL"})
+
+    def test_a_run_cut_off_says_so_and_what_had_failed(self):
+        o = self.tell((124, "     FAIL    63.4 s test_batch_e2e.py: exit 1\n"), (0, "self-test: all ok\n"))
+        self.assertEqual(len(o.fails), 3)
+        self.assertRegex(o.fails[0], "^t2-self-test: exit 124: ")
+        self.assertEqual(o.fails[1:], ["FAIL: test_batch_e2e.E2E.test_term", "FAIL: test_plan.Performance.test_rows"])
+        # nothing named: the output's end, as before; and a self-test that isn't there
+        o = self.tell((1, "Traceback\nImportError: x\n"), (None, "no drive.py"), recs=[])
+        self.assertEqual(o.fails, ["t2-self-test: exit 1: Traceback | ImportError: x", "drive-self-test: not run: no drive.py"])
+
+    def test_more_failures_than_a_row_holds(self):
+        recs = [{"file": "test_x.py", "mode": "pool", "run": 30, "failures": [f"test_x.C.test_{n:02}" for n in range(30)], "skipped": {}}]
+        o = self.tell((1, "     test_x.py: exit 1\n"), (0, ""), recs=recs)
+        self.assertEqual((len(o.fails), o.fails[0], o.fails[-2:]),
+                         (20, "FAIL: test_x.C.test_00", ["FAIL: test_x.C.test_18", "and 11 more: extra.selftest.fails"]))
+        self.assertEqual((len(o.extra["selftest"]["fails"]), o.extra["selftest"]["fails"][-1]), (30, "FAIL: test_x.C.test_29"))
+
+    def test_the_skips(self):
+        """Counted; one that the platform doesn't explain is named, in the row's note too."""
+        o = self.tell((0, "self-test: all ok\n"), (0, "self-test: all ok\n"))
+        self.assertEqual(o.verdict, "PASS")
+        self.assertEqual(o.extra["selftest"], {"tests": 104, "skipped": 30, "unusual": {"needs bash": 2}})
+        self.assertEqual(o.note, "unusual skips: 2 tests: needs bash (2)")
+        o = self.tell((0, ""), (0, ""), system="Linux")
+        self.assertEqual(o.extra["selftest"]["unusual"], {"needs flock and bash 4": 21, "needs bash": 2})
+        o = self.tell((0, ""), (0, ""), recs=self.RECS[:2])
+        self.assertEqual((o.extra["selftest"], o.note), ({"tests": 14, "skipped": 0}, None))
+
+
+class Row(unittest.TestCase):
+    """run_selftest's ledger row, and its line in the log and the report."""
+
+    def test_the_real_tests_reasons(self):
+        """As the Mac's run of 23 December had them: what a Mac hasn't is expected, not what it could have."""
+        odd = lambda system, *why: list(sj.unusual_skips([{"skipped": dict.fromkeys(why, 1)}], system))
+        self.assertEqual(odd("Darwin", "no realpath -m (GNU coreutils) here", "no whiteout can be made here", "haiku refreshes now",
+                             "FreeBSD has no /run fallback", "needs sgdisk, dosfstools, mtools and e2fsprogs (the farm hosts)"), [])
+        could = ["first_boot_busy needs GNU stat (-c %Y) (on a Mac, Homebrew's coreutils)", "no bko-rescue built (rescue/target)"]
+        self.assertEqual(odd("Darwin", *could), could)
+        self.assertEqual(odd("Linux", "no flock here", "FreeBSD has no /run fallback", "an aarch64 machine would build"), ["no flock here"])
+
+    def test_it_names_the_tests_the_skips_and_the_controller(self):
+        class IO(tg.FakeIO):
+            def local(self, argv, cwd=None, env=None, timeout=None):
+                if argv[-1] != "self-test":
+                    return 0, "self-test: all ok\n"
+                with open(env["T2_SELFTEST_TESTS"], "a", encoding="utf-8") as f:
+                    f.write("".join(json.dumps(r) + "\n" for r in Tell.RECS) + '{"torn')
+                return 1, Tell.NOW
+        env, _ = tg.env_with(IO(), [CELL])
+        lines = []
+        with mock.patch.object(env, "log", lines.append), mock.patch("platform.system", return_value="Darwin"):
+            env.plan_cell(CELL).key = gate.measure(env, "mac", CELL, gate.measure_opts(env, CELL))["key"]
+            entry = gate.run_one(env, CELL, lambda a: gate.run_selftest(env, a))
+            here = sj.controller()
+        rows = [r for r in ledger.read(mac_ledger_file()).rows if r["id"] in entry["rows"]]
+        self.assertEqual([r["verdict"] for r in rows], ["FAIL", "FAIL"])
+        for r in rows:
+            self.assertEqual(r["fails"][:2], ["FAIL: test_batch_e2e.E2E.test_term", "FAIL: test_plan.Performance.test_rows"])
+            self.assertEqual(r["extra"]["selftest"], {"tests": 104, "skipped": 30, "unusual": {"needs bash": 2}})
+            self.assertEqual(r["host"], "mac")
+            self.assertEqual(r["meta"]["controller"], here)
+            self.assertEqual(r["inputs"]["host"], {"controller": "ver:" + here["platform"]})
+        self.assertTrue(any("attempt 1 FAIL: FAIL: test_batch_e2e.E2E.test_term" in x for x in lines), lines)
+        self.assertEqual(entry["reasons"][0], "unusual skips: 2 tests: needs bash (2)")
+
+    def test_a_run_beside_the_children_keeps_its_record(self):
+        """early_selftest's results are taken by the gate child: from the same directory."""
+        class IO(tg.FakeIO):
+            def local(self, argv, cwd=None, env=None, timeout=None):
+                if argv[-1] == "self-test":
+                    with open(env["T2_SELFTEST_TESTS"], "a", encoding="utf-8") as f:
+                        f.write(json.dumps(Tell.RECS[0]) + "\n")
+                    return 1, "     test_batch_e2e.py: exit 1\n"
+                return 0, "ok"
+        with tempfile.TemporaryDirectory() as d:
+            for _ in range(2):      # (a directory used before: its old record goes)
+                res = gate.selftest_results(tg.REPO, d, IO())
+            with open(os.path.join(d, gate.TESTS), encoding="utf-8") as f:
+                self.assertEqual(sj.records(f.read()), Tell.RECS[:1])
+            self.assertEqual(sorted(os.listdir(d)), [gate.TESTS])
+            self.assertEqual(res["t2-self-test"][0], 1)
+
+
+class TwoControllers(unittest.TestCase):
+    """The key has the controller's platform: rows of both in one ledger (merge-controller-state)
+    each answer for their own, whichever is newer, and the cell isn't due again on either."""
+
+    @classmethod
+    def setUpClass(cls):
+        cls.tmp = tempfile.mkdtemp(prefix="t2-selftest-row-")
+        cls.addClassCleanup(shutil.rmtree, cls.tmp, True)
+        cls.w = world.World(cls.tmp)
+        p = os.path.join("testvm", "test2", "gate", "layers.json")
+        with open(os.path.join(cls.w.repo, p), encoding="utf-8") as f:
+            spec = json.load(f)
+        with open(os.path.join(tg.REPO, p), encoding="utf-8") as f:
+            real = json.load(f)["layers"]["selftest"]
+        spec[next(k for k in ("entries", "layers") if k in spec)]["selftest"]["host"] = real["host"]
+        cls.w.edit(p, json.dumps(spec), commit=True)
+
+    def on(self, system, rows=()):
+        with mock.patch.object(keys, "platform", SimpleNamespace(system=lambda: system, machine=lambda: "arm64")):
+            return self.w.plan("GateTest2 plan", rows).cell(CELL)
+
+    def test_each_answers_for_its_own(self):
+        mac, linux = self.on("Darwin"), self.on("Linux")
+        self.assertNotEqual(mac.key, linux.key)
+        theirs = self.w.row(linux, "mac", age_h=3)
+        there = self.on("Darwin", [theirs])
+        self.assertEqual((there.status, there.rule), ("due", "changed:host"))
+        self.assertRegex(" ".join(there.reasons), "controller")
+        ours, again = self.w.row(mac, "mac", age_h=2), self.w.row(linux, "mac", age_h=1)
+        for rows in ([theirs, ours], [theirs, ours, again], [theirs, ours, self.w.row(linux, "mac", "FAIL", age_h=1)]):
+            self.assertEqual(self.on("Darwin", rows).status, "current")
+        self.assertEqual(self.on("Linux", rows).status, "due")          # its own FAIL
+        self.assertEqual(self.on("Linux", [theirs, ours, again]).status, "current")
+
+
+if __name__ == "__main__":
+    unittest.main()

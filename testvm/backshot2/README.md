@@ -387,6 +387,8 @@ isn't set.  An unknown `BS2_WORD` writes none (with a note), even with
 `BS2_LEDGER=1`.  `BS2_NO_LEDGER` always wins: no rows, no note (the
 leftovers set and shrink set it).  The ledger is append-only, so stray rows
 can't be removed later.  The PASS skip (`done()`) reads the ledger as before.
+Test2's planners never read these rows: `ledger.view()` gives them only when
+asked (`bs2=True`).
 
 Unit tests: `python3 -m unittest discover -s testvm/backshot2/tests`
 (~80 s: the smoke test draws 300 cases from each Linux corpus dump).
@@ -923,7 +925,11 @@ otherwise finish early (`bs2 BackShot2 mint22 mx25 neon24 ...`) takes them.
    /bkoscratch") on sparse files in RAM, read back, and compared with the layout.
    A mismatch is classified by running the generator's own command for the
    same values: if that matches, load's command is wrong (FAIL); if not, the
-   model is (INVALID).
+   model is (INVALID).  Each sfdisk script is held to the table of the disk
+   the plan maps to its target, on a file of that target's size (until
+   2026-12-23 to the first disk's, whatever its own: wrong on every source
+   with several disks); one for no mapped disk, or a table sfdisk doesn't
+   read back as JSON, is HARNESS.
 3. **Tier 1** (tier 0 passes only): HoltTest1's four phases through ht1.sh,
    with the edits applied to the source's dump (the preparation's: "What a
    case reuses"), content planted read-write in an overlay of the source
@@ -934,7 +940,9 @@ otherwise finish early (`bs2 BackShot2 mint22 mx25 neon24 ...`) takes them.
    names began (`== P`) and ended (its row in `logs/phases.tsv`); short of
    that the case is HARNESS, "phase P never ran (log ends: ...)": bash
    abandons ht1.sh's whole phase loop on an expansion error in a hook, and
-   ht1.sh then says PASS for phases it never ran (bs2a-20261114-0655).  A
+   ht1.sh then said PASS for phases it never ran (bs2a-20261114-0655;
+   since 2026-12-23 ht1-lib.sh says a FAIL for them, `the run ended after 2
+   of its 4 phases …`, which is the same HARNESS here).  A
    preparation's run (`bs2-host source`) is held to the same.
 4. **Tier 2** (UEFI sources, cases that touch an ESP or the NVRAM): tier 1
    with one OVMF variable store for the rescuer and the restored boot, and

@@ -28,7 +28,7 @@ sys.path.insert(0, T2)
 sys.path.insert(0, HERE)
 
 from t2lib import hostjob, img, run as runmod, tool_img  # noqa: E402
-import test_img_inputs as TI  # noqa: E402  (stub_zoo: boot-modes.sh's zoo)
+import test_img_inputs as TI  # noqa: E402  (stub_zoo: boot-modes.sh's zoo; BUILD_STUB, stub_pair: img-one.sh's)
 
 FX = os.path.join(HERE, "fixtures", "img")
 _SAVED, _TMP = {}, None
@@ -615,6 +615,20 @@ class Pin(unittest.TestCase):
             wr(os.path.join(self.images, "linux", "rel.img"), "release\n")
         return self.pin("linux", mounts=tool_img.parse_mountinfo("1 0 1:1 / / rw - x y z\n"), xorriso=self.fake_xorriso(release, test))
 
+    def test_the_pair_check_of_this_very_test_image(self):
+        """What img-one.sh's provenance says of the release image, when it is of the image pinned (docs/design/img-speed.md, C2)."""
+        mounts = tool_img.parse_mountinfo("1 0 1:1 / / rw - x y z\n")
+        self.assertNotIn("pair", self.pin(mounts=mounts))       # (no provenance)
+        pair = {"platform": "netbsd", "release_sha256": "9" * 64, "test_sha256": sha_text(self.IMG), "entries": 5,
+                "differs": ["root:/boot.cfg"]}
+        want = {k: pair[k] for k in ("release_sha256", "test_sha256", "differs")}
+        for got, says in ((pair, want), (None, None), (dict(pair, test_sha256="8" * 64), None)):
+            wr(os.path.join(self.images, "netbsd", "provenance.json"), json.dumps({"schema": 1, "pair": got}))
+            r = self.pin(mounts=mounts)
+            self.assertEqual((r["ok"], r["how"], r.get("pair")), (True, "current", says))
+        wr(os.path.join(self.images, "netbsd", "provenance.json"), json.dumps({"schema": 1}))       # (from before the check)
+        self.assertNotIn("pair", self.pin(mounts=mounts))
+
     def test_release_same(self):
         t = "aaa  ./casper/a.squashfs\nbbb  ./boot/grub/grub.cfg\n"
         r = self.linux(t, t.replace("bbb", "ccc"))
@@ -905,6 +919,34 @@ class Flow(unittest.TestCase):
         self.assertIn("boot.sh", job)
         self.assertEqual(len(io.started), 1)
 
+    def test_a_bko_rescue_no_run_tested_is_said(self):
+        """docs/design/rescue-tui.md, "The +rescue cells": an image let by with a gap of plan.py's
+        judge_rescue says it in its row (refuse:bko-rescue SKIP, never PASS, when no run drove that
+        binary at all) and in the report's line; one with neither says nothing of it."""
+        no_pair = "not tested with its image's own bko-holt"
+        for state, gap, need in (("untested", "untested at its digest", "SKIP"), ("real", no_pair, "PASS"), ("real", None, "PASS")):
+            pc = PC("img:netbsd")
+            pc.binaries["bko-rescue"] = dict({"state": state, "why": "w"}, **({"gap": gap} if gap else {}))
+            self.setUp()       # (a run dir of its own)
+            io = IO({1: passing()}, manifest())
+            res = self.go([pc], io, rows=[passrow(manifest(), cell="img:netbsd")])
+            r = io.rows[0]
+            self.assertEqual((res["exit"], r["verdict"], r["needs"]["refuse:bko-rescue"], r["extra"]["refuse"]["bko-rescue"]),
+                             (0, "PASS", need, state))
+            for text in (r["note"] or "", res["blocks"][0]):
+                self.assertEqual("bko-rescue" in text, bool(gap), text)
+                self.assertIn(f"bko-rescue {gap}" if gap else "", text)
+        # where the hosts' images differ, the row has its own host's
+        pc = PC("img:netbsd")
+        old = {"state": "untested", "gap": "untested at its digest"}
+        pc.binaries["bko-rescue"] = dict(old, hosts={"chopin": {"state": "real"}, "cinqcent": old})
+        self.setUp()
+        io = IO({1: passing()}, manifest())
+        res = self.go([pc], io, rows=[passrow(manifest(), cell="img:netbsd")])
+        r = io.rows[0]
+        self.assertEqual((res["cells"][0]["host"], r["needs"]["refuse:bko-rescue"], r["extra"]["refuse"]["bko-rescue"]), ("chopin", "PASS", "real"))
+        self.assertNotIn("bko-rescue", (r["note"] or "") + res["blocks"][0])
+
     def test_the_console_notes_reach_the_row_and_the_report(self):
         res1 = dict(passing(), bios=(0, Parse.NOTED))
         io = IO({1: res1}, manifest())
@@ -968,6 +1010,27 @@ class Flow(unittest.TestCase):
         self.assertEqual(res["exit"], 0)
         self.assertEqual(res["cells"][0]["rows"], ["id1", "id2"])
         self.assertEqual(res["blocks"][0], "img:netbsd   boot PASS   panel 1/1 PASS (no earlier panel)    release build not tested")
+
+    def test_the_release_image_is_one_build_with_the_tested_one(self):
+        """The row's note, its release_tested and the report's line, by the pin's `pair`; without one they are as before."""
+        T, separate = "d" * 64, "release-same: separate builds; release build not tested"
+        for pair, note, line in (
+                ({"release_sha256": T, "test_sha256": T, "differs": []},
+                 "release-same: one build with the release image, the same bytes", "one build with the release image, the same bytes"),
+                ({"release_sha256": "9" * 64, "test_sha256": T, "differs": ["root:/boot.cfg"]},
+                 "release-same: one build with the release image, but for /boot.cfg",
+                 "one build with the release image, but for /boot.cfg"),
+                (None, separate, "release build not tested")):
+            with self.subTest(pair=pair):
+                self.setUp()        # (a run of its own)
+                pin = {"ok": True, "sha256": T, "how": "link", "stale": [], "bins": BINS}
+                io = IO({1: passing()}, manifest(), pins={"netbsd": dict(pin, **({"pair": pair} if pair else {}))})
+                res = self.go([PC("img:netbsd")], io, panel=lambda cells: {c: "PASS" for c in cells})
+                self.assertEqual(len(io.rows), 2)
+                for r in io.rows:
+                    self.assertIn(note, r["note"])
+                    self.assertEqual((r["needs"]["release-same"], r["extra"]["release_tested"]), ("SKIP", bool(pair)))
+                self.assertEqual(res["blocks"][0], "img:netbsd   boot PASS   panel 1/1 PASS (no earlier panel)    " + line)
 
     def test_a_panel_that_fails(self):
         io = IO({1: passing()}, manifest())
@@ -1443,14 +1506,14 @@ class ImgOne(unittest.TestCase):
         # (every image carries bko-rescue: img-one.sh refuses a rescue-bin without it)
         wr(os.path.join(self.w, "rescue-bin", "netbsd", "bko-rescue"), "rescue\n", 0o755)
         wr(os.path.join(self.w, "rescue-bin", "netbsd", "COMMIT"), self.commit + "\n")
-        wr(os.path.join(self.s, "make-img-bsd.sh"),
-           '#!/bin/sh\nif [ "$1" = --test ]; then d=$3; else d=$2; fi\necho image >"$d/x.img"\necho "Wrote $d/x.img"\n', 0o755)
+        wr(os.path.join(self.s, "make-img-bsd.sh"), TI.BUILD_STUB, 0o755)
         wr(os.path.join(self.s, "boot-test.py"), "print('  ok   tools  all')\n")
         wr(os.path.join(self.s, "compress-images.sh"), "#!/bin/sh\nexit 0\n", 0o755)
         # The digests and the provenance (I1) are the real ones', and so is the boot runner (I6).
         for f in ("img_inputs.py", "img-inputs.tsv", "img-swap.tsv", "boot-modes.sh"):
             shutil.copy2(os.path.join(WT, "stick", f), os.path.join(self.s, f))
         TI.stub_zoo(self.s)
+        TI.stub_pair(self.s)
         wr(os.path.join(self.path, "flock"), "#!/bin/sh\nexit 0\n", 0o755)
 
     def run_one(self, env=None):
@@ -1849,6 +1912,75 @@ class Refresh(unittest.TestCase):
     def test_another_codes_build_info_refuses(self):
         self.build_info(self.NEW[:7], code="d" * 64)
         self.assert_refused(self.run_it(), "BUILD-INFO names code dddddddddddd, not cccccccccccc")
+
+    def lines(self, first, own):
+        """BUILD-INFO as HoltTest2 writes it since builds carry their commit: the first
+        line naming FIRST ('?' when the builds' commits differ), netbsd's its own OWN."""
+        wr(os.path.join(self.src, "BUILD-INFO"),
+           f"bko-holt code {self.CODE} (holt {first}), HoltTest2's builds (testvm/test2/t2lib/holt.py)\n"
+           f"sha256 {'1' * 64} bko-holt rustc 1.92 host chopin time 0 run r0 commit eeeeeee.dirty\n"
+           f"sha256 {hashlib.sha256(b'new').hexdigest()} netbsd/bko-holt rustc 1.92 (x 2026-01-01) host cage time 0 run r1 commit {own}\n")
+
+    def test_each_platforms_own_line_names_its_commit(self):
+        # Audit F19 review 2: the first line says '?' (or .dirty) once one build came
+        # from another commit or a dirty tree, and no run of HoltTest2 at that CODE
+        # rebuilds it: the platforms refreshed are taken by their own lines.
+        self.lines(self.NEW[:7], self.NEW[:7] + ".dirty")
+        self.assert_refused(self.run_it(), "netbsd: ")
+        self.assertIn("was built from a dirty tree, holt bbbbbbb.dirty", self.run_it().stderr)
+        self.lines(self.NEW[:7], "?")
+        self.assertIn("was built from an unknown commit", self.run_it().stderr)
+        self.lines(self.NEW[:7], self.OLD[:7])
+        self.assertIn(f"was built from holt {self.OLD[:7]}, not {self.NEW[:7]}", self.run_it().stderr)
+        self.lines("?.dirty", self.NEW[:7])
+        r = self.run_it()
+        self.assertEqual(r.returncode, 0, r.stderr)
+        self.assertEqual((rd(os.path.join(self.d, "bko-holt")), rd(os.path.join(self.d, "COMMIT"))), ("new\n", self.NEW + "\n"))
+
+    def git(self, repo, *args):
+        e = dict(os.environ, GIT_AUTHOR_NAME="t", GIT_AUTHOR_EMAIL="t@t", GIT_COMMITTER_NAME="t",
+                 GIT_COMMITTER_EMAIL="t@t", GIT_CONFIG_GLOBAL=os.devnull, GIT_CONFIG_NOSYSTEM="1")
+        return subprocess.run(["git", "-C", repo] + list(args), env=e, capture_output=True, text=True, check=True).stdout.strip()
+
+    def test_a_build_of_an_earlier_commit_with_the_same_code_is_taken(self):
+        # A Mac run built linux at m1; Bigfoot's round at b1 (only testvm/ and holt's
+        # *.md and tests/ changed since: the same CODE) reuses it: taken for b1, said;
+        # never once bko-holt's code differs.
+        repo = os.path.join(self.t, "repo")
+        os.makedirs(os.path.join(repo, "stick"))
+        shutil.copy(os.path.join(WT, "stick", "img-refresh-holt.sh"), os.path.join(repo, "stick"))
+        self.git(repo, "init", "-q")
+        wr(os.path.join(repo, "holt", "src", "main.rs"), "fn main() {}\n")
+        wr(os.path.join(repo, "holt", "README.md"), "a\n")
+        wr(os.path.join(repo, "testvm", "x"), "1\n")
+        self.git(repo, "add", "-A")
+        self.git(repo, "commit", "-qm", "m1")
+        m1 = self.git(repo, "rev-parse", "HEAD")
+        for f, text in (("testvm/x", "2\n"), ("holt/README.md", "b\n"), ("holt/tests/t.rs", "#[test] fn t() {}\n")):
+            wr(os.path.join(repo, f), text)
+        self.git(repo, "add", "-A")
+        self.git(repo, "commit", "-qm", "b1")
+        b1 = self.git(repo, "rev-parse", "HEAD")
+        wr(os.path.join(repo, "holt", "src", "main.rs"), "fn main() { () }\n")
+        self.git(repo, "commit", "-qam", "b2")
+        b2 = self.git(repo, "rev-parse", "HEAD")
+        self.lines("?", m1[:7])
+        e = dict(os.environ, BKO_WORK=self.w, T2_HOST_ROOT=self.hr, PATH=self.stubs + ":" + os.environ["PATH"])
+        go = lambda commit: subprocess.run([BASH, os.path.join(repo, "stick", "img-refresh-holt.sh"), commit, self.CODE, "netbsd"],
+                                           env=e, capture_output=True, text=True)
+        r = go(b2)
+        self.assertEqual(r.returncode, 2, r.stdout + r.stderr)
+        self.assertIn(f"netbsd: {self.src} was built from holt {m1[:7]}, not {b2[:7]}, and bko-holt's code differs", r.stderr)
+        self.assertEqual(rd(os.path.join(self.d, "COMMIT")), self.OLD + "\n")
+        r = go("f" * 40)
+        self.assertIn("doesn't know both to compare their bko-holt code", r.stderr)
+        r = go(b1)
+        self.assertEqual(r.returncode, 0, r.stdout + r.stderr)
+        self.assertIn(f"netbsd: built from holt {m1[:7]}, whose bko-holt code is {b1[:7]}'s", r.stdout)
+        self.assertEqual((rd(os.path.join(self.d, "bko-holt")), rd(os.path.join(self.d, "COMMIT"))), ("new\n", b1 + "\n"))
+        # A dirty build is never taken so: its tree wasn't m1's.
+        self.lines("?", m1[:7] + ".dirty")
+        self.assertIn("was built from a dirty tree", go(b1).stderr)
 
     def test_a_binary_that_changed_after_the_check_is_not_installed(self):
         # (cp's stub copies something else: a build that landed between check and copy.)

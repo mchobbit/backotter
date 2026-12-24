@@ -41,7 +41,9 @@
 #                         Only for one that holds nothing to keep (never
 #                         formatted, a leftover); a volume not opened (plain
 #                         dm-crypt, VeraCrypt) would be lost.  Said in the
-#                         log, the README and the last line it prints
+#                         log, the README, the last line it prints and the
+#                         snapshot's tags (left-empty:NAME, NAME its kernel
+#                         name, sda3), which a restore shows
 #   --leave-out VG/LV     leaves a raw volume (below) out of the backup: a
 #                         restore gives it back EMPTY, and the run ends PARTIAL
 #   --try-anyway          goes ahead, without a terminal, when the estimate says
@@ -123,7 +125,7 @@
 set -uo pipefail
 export LC_ALL=C PATH=/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin
 
-CFG=/mnt/bko-config SRC=/mnt/bko-src BK=/mnt/bko-stick-backup
+CFG=/mnt/bko-config SRC=/mnt/bko-src BK=/mnt/bko-stick-backup BY_ID=/dev/disk/by-id
 RUN=/run/backotter BIN=$RUN/bin STAMP=$(date -u +%Y%m%d-%H%M%S)
 WORK=$RUN/stick-backup/$STAMP       # RAM: the log until partition 4 is up, the layout, the saved table
 LOGDIR=$WORK LOG=/dev/null STEP=starting RESULT=FAIL REASON= THIS=bko-stick-backup
@@ -143,9 +145,10 @@ GIB=1073741824
 RAWS=() RAW_ALL=0 RAW_NEW=0 LEAVE=() LEFT=() GAPS=() RAW_DIRTY=no SYSFS=/sys
 declare -A RAW_NEED=()              # raw volume or partition -> "ROOM NEW"
 EXCL=() PREV=() CAND_DONE=no LEAVE_EMPTY=() LEFT_EMPTY=()
-# refuse_unmounted's words on how past a partition with no filesystem.
-LEAVE_EMPTY_HINT="if it holds nothing to keep (never formatted, a leftover), --leave-empty backs up the rest, and a restore makes the partition again with nothing in it:"
-KEYS=() STACKED=no HDR_DIR= HDR_FILES=() DEGRADED=() PARTIAL=0 LEFT_OUT=0 PARTIAL_UNNAMED=no   # stick-stacks.md: the opener's run
+# refuse_unmounted's words on how past a partition with no filesystem (the
+# option is typed: the menu's backup takes none).
+LEAVE_EMPTY_HINT="if it holds nothing to keep (never formatted, a leftover), this backs up the rest when typed in the stick's Shell (menu item 1), and a restore makes the partition again with nothing in it: bko-stick-backup --leave-empty"
+KEYS=() STACKED=no HDR_DIR= HDR_FILES=() DEGRADED=() PARTIAL=0 LEFT_OUT=0 NO_IGNORE=0 PARTIAL_UNNAMED=no   # stick-stacks.md: the opener's run
 RESTORE=   # refused or asks: what the layout's own warnings say a restore will do (warnings.txt)
 # ESP_COPIES: where source open mounted the ESPs nothing mounts, on the stick
 # (backed up as /run/bko-esp, E2); SNAPOPTS: the snapshot's --host and --tag
@@ -324,8 +327,9 @@ old_is_moved() {
 # the rustic_core fork's warnings that count toward exit 3 (its
 # backend/ignore/mapper.rs and osattrs.rs): "ignoring extended attribute NAME
 # of PATH: ..." (an SELinux label or an ACL among them), "ignoring error
-# obtaining xargs: Error getting xattrs for `"PATH"`: ...", "ignoring file
-# flags of PATH: ..." and "ignoring attributes of PATH: ..."; WHY "saved
+# obtaining xargs: Error getting xattrs for `"PATH"`: ..." (not one the fork
+# leaves out of exit 3: a PermissionDenied on a directory above the tree),
+# "ignoring file flags of PATH: ..." and "ignoring attributes of PATH: ..."; WHY "saved
 # without its metadata: ..."; and its ignore.rs's "DIR: NAMES not read (a
 # path of PATH_MAX bytes or more), so what it excludes is backed up" (WHY
 # "saved without its ignore file: ...": what that excludes is in the
@@ -424,6 +428,11 @@ for line in open(sys.argv[1], encoding="utf-8", errors="replace"):
     elif xargs.search(line):
         m = xargs.search(line)
         path, why = rust_str(m.group(1)), "saved without its metadata: its extended attributes couldn'"'"'t be listed: " + io_words(m.group(2))
+        # A directory above the tree backed up (/mnt, of /mnt/bko-src) that
+        # refused the listing: the fork leaves it out of exit 3 (mapper.rs,
+        # above && xattr_list_refused), and it is no path of the backup.
+        if "kind: PermissionDenied" in m.group(2) and src.startswith(path.rstrip("/") + "/"):
+            continue
     elif flags.search(line):
         m = flags.search(line)
         pw = split(m.group(2))
@@ -739,21 +748,34 @@ raw_stream() {
 }
 
 # partial_words: what a PARTIAL backup lacks, in words: of the $PARTIAL
-# paths not read whole, those left out aren't in it; the rest are, without
-# some of their metadata (unreadable_list).  PARTIAL_UNNAMED: rustic-bko said
-# so (exit 3) but its log names nothing unreadable_list knows.
+# paths not read whole (unreadable_list), the $LEFT_OUT left out aren't in
+# it; the $NO_IGNORE folders saved without their ignore file alone are in it
+# whole, and what it would exclude too; the rest are in it without some of
+# their metadata (an extended attribute, such as an SELinux label or an ACL;
+# flags; all of it), each as listed.  PARTIAL_UNNAMED: rustic-bko said so
+# (exit 3) but its log names nothing unreadable_list knows.
 partial_words() {
-    local meta=$((PARTIAL - LEFT_OUT)) w
-    w="$PARTIAL path(s) couldn't be read whole"
+    local ign=${NO_IGNORE:-0} meta w i x=() in="in the backup"
+    meta=$((PARTIAL - LEFT_OUT - ign))
     if [[ $PARTIAL_UNNAMED == yes ]]; then
         echo "rustic-bko couldn't read everything whole, and its log doesn't say what in words this knows (see rustic-bko's backup log): something may be missing from the backup, or saved without its metadata"
-    elif [[ $meta -eq 0 ]]; then
-        echo "$w, and are NOT in the backup"
-    elif [[ $LEFT_OUT -eq 0 ]]; then
-        echo "$w: they are in the backup WITHOUT their metadata (owner, mode, times, attributes)"
-    else
-        echo "$w: $LEFT_OUT are NOT in the backup, $meta are in it WITHOUT their metadata"
+        return
+    elif [[ $LEFT_OUT -eq $PARTIAL ]]; then
+        echo "$PARTIAL path(s) couldn't be read whole, and are NOT in the backup"
+        return
     fi
+    if [[ $LEFT_OUT -eq 0 && $ign -eq 0 ]]; then
+        x=("they are in the backup WITHOUT some of their metadata (as listed: an extended attribute, such as an SELinux label or an ACL; flags; or all of it)")
+    elif [[ $LEFT_OUT -eq 0 && $meta -eq 0 ]]; then
+        x=("they are folders whose ignore file couldn't be read (a path of PATH_MAX bytes or more): they are in the backup whole, and what that file excludes is too")
+    else    # (the backup named once, "it" after)
+        [[ $LEFT_OUT -eq 0 ]] || { x+=("$LEFT_OUT are NOT $in"); in="in it"; }
+        [[ $meta -eq 0 ]] || { x+=("$meta are $in WITHOUT some of their metadata"); in="in it"; }
+        [[ $ign -eq 0 ]] || x+=("$ign are $in whole, but their ignore file couldn't be read (what it excludes is in it too)")
+    fi
+    w="$PARTIAL path(s) couldn't be read whole: ${x[0]}"
+    for ((i = 1; i < ${#x[@]}; i++)); do w+=", ${x[i]}"; done
+    echo "$w"
 }
 
 # partial_list FILE WHERE: unreadable_list's FILE, said in its two sections,
@@ -961,6 +983,59 @@ excl_bytes() {
     echo "$n"
 }
 
+# disk_by_id DISK [DIR]: DISK's most stable /dev/disk/by-id link (DIR, else $BY_ID), as
+# bko-holt's plan names a target (load/target.rs by_id): its WWN's first,
+# then one its serial names, then any other link of the whole disk; nothing
+# when udev gave it none.  A kernel name can change from boot to boot (a
+# second NVMe disk added), a by-id name follows the disk.
+disk_by_id() {
+    local d=$1 dir=${2:-$BY_ID} sn l n r wwn= ser= any=
+    sn=$(lsblk -dno SERIAL "/dev/$d" 2>/dev/null | tr -d '[:space:]')
+    for l in "$dir"/*; do
+        n=${l##*/}
+        [[ -L $l && $n != *-part* ]] || continue
+        r=$(readlink -f "$l") || continue
+        [[ ${r##*/} == "$d" ]] || continue
+        if [[ $n == wwn-* ]]; then
+            [[ -n $wwn ]] || wwn=$l
+        elif [[ -n $sn && $n == *"$sn"* ]]; then
+            [[ -n $ser ]] || ser=$l
+        else
+            [[ -n $any ]] || any=$l
+        fi
+    done
+    echo "${wwn:-${ser:-$any}}"
+}
+
+# readme_load: README.txt's bko-holt load lines, each internal disk by its
+# /dev/disk/by-id name (disk_by_id), so that load writes the disk that was
+# backed up, whatever the kernel names it then; and each disk's serial
+# beside its name.  ONLY_DISK: --only-disk too.  A volume left out (LEFT)
+# gets the --accept-empty load asks for.
+readme_load() {
+    local d e id sn line
+    echo "     bko-holt load /run/bko/layout.json \\"
+    for d in "${INTERNAL[@]}"; do
+        id=$(disk_by_id "$d")
+        line="       --map $d=${id:-/dev/$d} --erase ${id:-/dev/$d}"
+        [[ $ONLY_DISK != yes ]] || line+=" --only-disk ${id:-$d}"
+        echo "$line \\"
+    done
+    for e in ${LEFT[@]+"${LEFT[@]}"}; do echo "       --accept-empty ${e%%$'\t'*} \\"; done
+    echo "       --repo \$M/repo --password-file /run/pw --snapshot $SNAP_ID \\"
+    echo "       --archiver rustic-bko"
+    echo "     The disks, by serial (the plan lists each target's: check them before --commit):"
+    for d in "${INTERNAL[@]}"; do
+        id=$(disk_by_id "$d")
+        sn=$(lsblk -dno SERIAL "/dev/$d" 2>/dev/null | tr -dc '[:print:]')
+        if [[ -n $id ]]; then
+            echo "       $d, serial ${sn:-none}: $id"
+        else
+            echo "       $d, serial ${sn:-none}: no /dev/disk/by-id name, so /dev/$d, its name at the backup, which can change: check the serial"
+        fi
+    done
+}
+
 # "/home (6.0 GiB) and /srv (2.1 GiB)"
 excl_text() {
     local p t=
@@ -1099,7 +1174,7 @@ finish() {
             if [[ $PARTIAL_UNNAMED == yes ]]; then
                 echo "not read whole: $PARTIAL: not named (rustic-backup.log.gz)"
             elif [[ $PARTIAL -gt 0 ]]; then
-                echo "not read whole: $PARTIAL: $LEFT_OUT left out, $((PARTIAL - LEFT_OUT)) without their metadata (unreadable.txt)"
+                echo "not read whole: $PARTIAL: $LEFT_OUT left out, $((PARTIAL - LEFT_OUT - NO_IGNORE)) without some of their metadata, $NO_IGNORE without their ignore file (unreadable.txt)"
             fi
             for tg in "${DEGRADED[@]}"; do echo "$tg"; done
             [[ -z $RESTORE ]] || { echo "restore-$RESTORE"; restore_whys; }
@@ -1179,7 +1254,9 @@ finish() {
     [[ $RESULT != PARTIAL || -z ${ZFS_LOST:-} ]] || echo "A restore will refuse this backup as it is (why is above and in the log)."
     case $RESULT in
         PASS)
-            if [[ ${#EXCL[@]} -gt 0 ]]; then
+            if [[ ${#EXCL[@]} -gt 0 && ${#LEFT_EMPTY[@]} -gt 0 ]]; then
+                echo "Done, but $(excl_text) $([[ ${#EXCL[@]} -gt 1 ]] && echo were || echo was) NOT backed up (back it up separately), and $(empty_text) $([[ ${#LEFT_EMPTY[@]} -gt 1 ]] && echo were || echo was) NOT backed up (--leave-empty: a restore makes it again with nothing restored in it)."
+            elif [[ ${#EXCL[@]} -gt 0 ]]; then
                 echo "Done, but $(excl_text) $([[ ${#EXCL[@]} -gt 1 ]] && echo were || echo was) NOT backed up.  Back it up separately."
             elif [[ ${#LEFT_EMPTY[@]} -gt 0 ]]; then
                 echo "Done, but $(empty_text) $([[ ${#LEFT_EMPTY[@]} -gt 1 ]] && echo were || echo was) NOT backed up (--leave-empty): a restore makes it again with nothing restored in it."
@@ -1434,6 +1511,11 @@ else
             # open mounts it read-only (D9), the rest as before.
             STACK_WHAT="an ESP the installed system never mounts ($UNMOUNTED_ESPS)"
             say "the internal disks hold $STACK_WHAT, which it boots from: bko-holt source open opens them read-only and mounts it too, as on stacked disks"
+            # Source open passes over a partition with no filesystem signature
+            # in silence: refused here first, as refuse_unmounted does (F3),
+            # while the installed system is mounted (its crypttab says which
+            # are a random key's).
+            refuse_nosig "$THIS backs up only what the installed system mounts"
             release_src
             run umount -R "$SRC" || die "can't unmount $SRC for bko-holt source open"
             open_stacked
@@ -2111,6 +2193,12 @@ fi
 # lists, for a restore of a degraded source) go in from RAM beside
 # system.json: never into the tree, which is read-only.
 for tg in "${DEGRADED[@]}" ${RESTORE:+"restore-$RESTORE"}; do opts+=(--tag "$tg"); SNAPOPTS+=(--tag "$tg"); done
+# A partition left empty (--leave-empty) too, by its kernel name (the
+# layout's name for it): the restore's menu and confirm screen show it.
+for p in ${LEFT_EMPTY[@]+"${LEFT_EMPTY[@]}"}; do
+    opts+=(--tag "left-empty:${p#/dev/}")
+    SNAPOPTS+=(--tag "left-empty:${p#/dev/}")
+done
 if [[ $STACKED == yes ]]; then
     for f in "${HDR_FILES[@]}"; do opts+=(--add-file "/.bko-holt/luks-headers/$f=$HDR_DIR/$f"); done
     opts+=(--add-file "/.bko-holt/source-open.json=$SRC_DOC")
@@ -2212,10 +2300,12 @@ if [[ $UNREADABLE == yes ]]; then
         unreadable_list "$RUN/log/backup-esp.log" "$SNAP_ID" "$ESP_COPIES" /run/bko-esp >>"$WORK/unreadable.txt" 2>>"$LOG"
     [[ $BE_UNREADABLE == no ]] ||
         unreadable_list "$RUN/log/backup-be.log" "$SNAP_ID" "$BE_COPIES" /run/bko-be >>"$WORK/unreadable.txt" 2>>"$LOG"
-    say "$(wc -l <"$WORK/unreadable.txt") path(s) left out or saved without their metadata"
+    say "$(wc -l <"$WORK/unreadable.txt") path(s) left out or saved without some of their metadata"
     cat "$WORK/unreadable.txt" >>"$LOG"
     PARTIAL=$(wc -l <"$WORK/unreadable.txt")
     LEFT_OUT=$(grep -c $'\tleft out: ' "$WORK/unreadable.txt")
+    # (In it whole, less a folder's ignore file: nothing is missing.)
+    NO_IGNORE=$(awk -F '\t' '$2 ~ /^saved without its ignore file: / && $2 !~ /saved without its metadata/ { n++ } END { print n + 0 }' "$WORK/unreadable.txt")
     # Exit 3 with nothing the list knows: one path, said as unnamed (it may be
     # left out, or lack its metadata).
     [[ $PARTIAL -gt 0 ]] || PARTIAL=1 LEFT_OUT=0 PARTIAL_UNNAMED=yes
@@ -2356,17 +2446,7 @@ fi
     echo "     put the password in a file in RAM, e.g. /run/pw, then"
     echo "     mkdir -m 700 /run/bko; bko-holt snapshot-layout /run/bko/layout.json \\"
     echo "       --repo \$M/repo --password-file /run/pw --snapshot $SNAP_ID"
-    load="     bko-holt load /run/bko/layout.json"
-    for d in "${INTERNAL[@]}"; do load+=" --map $d=/dev/$d --erase /dev/$d"; done
-    for e in "${LEFT[@]}"; do load+=" --accept-empty ${e%%$'\t'*}"; done
-    echo "$load \\"
-    if [[ $ONLY_DISK == yes ]]; then
-        only="      "
-        for d in "${INTERNAL[@]}"; do only+=" --only-disk $d"; done
-        echo "$only \\"
-    fi
-    echo "       --repo \$M/repo --password-file /run/pw --snapshot $SNAP_ID \\"
-    echo "       --archiver rustic-bko"
+    readme_load
     if [[ $STACKED == yes ]]; then
         echo "     Encrypted volumes: add --key-file NAME=FILE for each (its passphrase in a"
         echo "     file in RAM, no final newline; NAME its UUID, crypttab name or dataset)."

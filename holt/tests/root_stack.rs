@@ -1,15 +1,17 @@
 //! Root-only end-to-end tests that build real storage stacks with the
 //! system's own tools and check the dump against those tools.  They change
 //! the running system (loop devices, md arrays, dm devices, a ZFS pool), so
-//! they're #[ignore]d: run them as root in a throwaway Debian 13 guest, a
+//! they're #[ignore]d: GateTest2's gate:holt-root runs them, as root in a
+//! throwaway guest (testvm/test2/gate/holt-root.sh).  By hand: a
 //! `vm-run --snapshot --memory 3072` of testvm's debian13-zfs (debian13 has
 //! no ZFS).  Build on the host (`cargo test --release --no-run --test
 //! root_stack`), copy both the test binary (`target/release/deps/root_stack`-*)
 //! and target/release/bko-holt into the guest (`BKO_HOLT_BIN` points at the
 //! copy; without it the tests look for the build host's path), and run:
 //!
-//!     BKO_HOLT_BIN=/root/bko-holt ./root_stack-* --ignored --test-threads 1
+//!     BKO_HOLT_NEED_ROOT=1 BKO_HOLT_BIN=/root/bko-holt ./root_stack-* --ignored --test-threads 1
 //!
+//! (Without `BKO_HOLT_NEED_ROOT`, a run that isn't root's skips them.)
 //! Needs mdadm, cryptsetup, lvm2, xfsprogs, dosfstools (the ESP) and, for
 //! the ZFS test, zfsutils-linux.  Everything they create is torn down again,
 //! also on failure.
@@ -17,6 +19,9 @@
 use bko_holt::json::{self, Value};
 use std::path::PathBuf;
 use std::process::Command;
+
+#[path = "common/skip.rs"]
+mod skip;
 
 const PATH: &str = "/usr/sbin:/usr/bin:/sbin:/bin";
 
@@ -58,7 +63,7 @@ fn dump() -> Value {
 
 fn as_root() -> bool {
     if bko_holt::sys::euid() != 0 {
-        eprintln!("SKIP: needs root");
+        skip::skip_unless(skip::NEED_ROOT, "not root");
         return false;
     }
     true
@@ -120,7 +125,7 @@ impl Drop for Cleanup {
 }
 
 #[test]
-#[ignore]
+#[ignore = "root only: loop devices, md, LUKS, LVM, ext4 and XFS"]
 fn md_luks_lvm_stack() {
     if !as_root() {
         return;
@@ -256,10 +261,13 @@ fn md_luks_lvm_stack() {
 }
 
 #[test]
-#[ignore]
+#[ignore = "root only: loop devices and a ZFS pool"]
 fn zfs_mirror_pool() {
-    if !as_root() || !std::path::Path::new("/usr/sbin/zpool").exists() {
-        eprintln!("SKIP: needs root and zfsutils-linux");
+    if !as_root() {
+        return;
+    }
+    if !std::path::Path::new("/usr/sbin/zpool").exists() {
+        skip::skip_unless(skip::NEED_ROOT, "no /usr/sbin/zpool (zfsutils-linux)");
         return;
     }
     let dir = PathBuf::from(format!("/var/tmp/bko-holt-zfs-{}", std::process::id()));

@@ -3205,7 +3205,7 @@ mod tests {
         let rc =
             unsafe { linux::lsetxattr(c.as_ptr(), name.as_ptr(), v.as_ptr().cast(), v.len(), 0) };
         if rc != 0 {
-            eprintln!("skipped: user.* xattrs: {}", io::Error::last_os_error());
+            crate::skip::skip(&format!("user.* xattrs: {}", io::Error::last_os_error()));
             return;
         }
         assert_eq!(get_xattr_named(&f, name).unwrap(), Some(v));
@@ -3231,6 +3231,7 @@ mod tests {
         use std::os::unix::fs::MetadataExt;
         let dev = Path::new("/dev");
         let Ok(top) = std::fs::symlink_metadata(dev) else {
+            crate::skip::skip("no /dev here");
             return;
         };
         let mounts: Vec<PathBuf> = ["pts", "shm", "mqueue", "hugepages"]
@@ -3241,7 +3242,7 @@ mod tests {
             })
             .collect();
         if mounts.is_empty() {
-            eprintln!("skipped: no mount below /dev");
+            crate::skip::skip("no mount below /dev");
             return;
         }
         let read = std::cell::RefCell::new(Vec::new());

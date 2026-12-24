@@ -8,5 +8,6 @@ class-pending: stic:freebsd15-geli, stic:ghostbsd26-zfs, stic:hardenedbsd15-zfs 
 class-pending: stic:ghostbsd26, stic:hardenedbsd15 (B3, covered if stic:freebsd15-ufs passes)
 carried: stic:aeon, stic:aerynos, stic:alpine324, stic:alpine325, stic:alpinebsd, stic:anduinos2, stic:arch, stic:artix-dinit and 71 more (carry:affected-v1: affected.sh says freebsd)
 current: 0
+fresh: 0 of 88 checks have no PASS by a run of their own in 14 days; the oldest is stic:freebsd15's, 2 days ago
 sweep: SweepTest2 never ran, due now
 plan only: nothing started, nothing written

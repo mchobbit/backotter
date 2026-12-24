@@ -208,7 +208,7 @@ class BuildRoundFourHosts(unittest.TestCase):
 
     def files_of(self, host):
         t = self.w.read(host, f"{self.b}/build-{host}.files") or ""
-        return sorted(l for l in t.split("\n") if l.strip())
+        return sorted(l for l in t.split("\n") if l.endswith("-bko"))   # (not the commit files beside them)
 
     def test_all_four_build_and_all_four_end_with_the_round(self):
         r = self.br("--hosts", "all", "r3")
@@ -224,7 +224,7 @@ class BuildRoundFourHosts(unittest.TestCase):
         # the collector holds the whole round, and so does every other build host
         self.assertEqual(self.w.read("chopin", f"{self.b}/build-hosts"), "chopin\ncinqcent\ncopland\ncage\n")
         sums = self.w.read("chopin", f"{self.b}/SHA256SUMS")
-        self.assertEqual(sorted(l.split("  ")[1] for l in sums.splitlines()),
+        self.assertEqual(sorted(l.split("  ")[1] for l in sums.splitlines() if l.endswith("-bko")),
                          sorted("./" + f for f in every))
         for h in ("cinqcent", "copland", "cage"):
             self.assertEqual(self.w.read(h, f"{self.b}/SHA256SUMS"), sums, h)

@@ -154,15 +154,12 @@ class BuildSh(unittest.TestCase):
         self.assertTrue(f.refresh_ready(STICK)["freebsd"])
 
 
-STUB = B.STUB.replace("\nd=$2\n", "\nd=$2 P=$1\n", 1).replace("/netbsd/", "/$P/")
-
-
 class FreebsdImgOne(T.ImgOne):
     """img-one.sh --refresh-from P freebsd, with the stub make-img-bsd.sh and the builder's stub ssh."""
 
     def setUp(self):
         super().setUp()
-        wr(os.path.join(self.w, "stick", "make-img-bsd.sh"), STUB, 0o755)
+        wr(os.path.join(self.w, "stick", "make-img-bsd.sh"), B.STUB, 0o755)
         wr(os.path.join(self.path, "mv"), '#!/bin/sh\nif [ "$1" = -t ]; then d=$2; shift 2; set -- "$@" "$d"; fi\n'
                                           'exec /bin/mv "$@"\n', 0o755)
         if not shutil.which("sha256sum"):
@@ -201,11 +198,12 @@ class FreebsdImgOne(T.ImgOne):
         self.assertEqual(p["base"]["inputs"]["builder"], a["base"]["inputs"]["builder"])
         self.assertIn("refresh check: release:", res)
         self.assertEqual(set(p["room"]), {"release", "test"})
-        # The builder as for a full build: its fingerprint, then each image from its own parent.
+        # The builder as for a full build: its fingerprint, then the release image from the parent's.
         self.assertTrue(os.path.isfile(os.path.join(self.w, "vms", "freebsd15-builder", "fingerprint")))
-        calls = rd(self.calls).splitlines()[-2:]
-        self.assertEqual(calls, [f"make-img-bsd t=0 parent={pd}/{a['release']['file']} tp={pd}/os-tree.txt",
-                                 f"make-img-bsd t=1 parent={pd}/{a['test']['file']} tp={pd}/test/os-tree.txt"])
+        self.assertEqual(rd(self.calls).splitlines()[1:],
+                         [f"make-img-bsd t=0 parent={pd}/{a['release']['file']} tp={pd}/os-tree.txt"])
+        self.assertEqual((p["pair"]["test_sha256"], p["pair"]["differs"]),
+                         (p["test"]["sha256"], ["root:/boot/loader.conf"]))
 
     def test_binaries_that_dont_fit_in_the_vm_exit_6(self):
         a = self.full()

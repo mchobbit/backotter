@@ -2589,7 +2589,7 @@ mod tests {
                 .is_ok_and(|s| s.success())
         };
         if !set("y") {
-            eprintln!("skipped: no setfattr, or no user.* xattrs here");
+            crate::skip::skip("no setfattr, or no user.* xattrs here");
             return;
         }
         assert!(is_opaque(&d));

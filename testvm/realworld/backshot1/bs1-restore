@@ -61,6 +61,15 @@
 # shellcheck disable=SC1091
 . "$(dirname "$(readlink -f "$0")")/bs1-common"
 
+# The strict comparison (README.md, "Before the first boot: the strict
+# comparison"): the restored tree against the baseline's manifest, with
+# nothing excused that a boot may change.  note: what it finds is printed and
+# kept (strict.txt), and stops nothing here, nor does it if it can't be made;
+# it has never run on a real machine.  bs1-verify fails on what it found
+# restored wrong.  check: either one fails the restore, before the boot
+# loader is redone.
+STRICT=note
+
 ERASE= PLAN_ONLY=no DETACH=no RUN_NAME= WIPED=no LOAD_WIPES=no
 ARGS=() REFORMAT=()
 FIT=
@@ -685,11 +694,12 @@ fi
 
 step "comparing the restored files with the backup"
 # Content and existence only.  --metadata also compares ctime, inode and link
-# count, which no restored file can match; bs1-verify's manifest checks modes,
-# owners and mtimes.  Rustic can't compare device nodes, so calls them all M;
-# and some versions count the top directory as added, with no line of its own
-# (0.11.4+backotter.11 doesn't): an added entry without a "+ NAME" line is
-# taken for it, once.  (Symlinks went uncounted before: no space before its colon.)
+# count, which no restored file can match; the strict comparison below, and
+# bs1-verify's after a boot, check modes, owners and mtimes.  Rustic can't
+# compare device nodes, so calls them all M; and some versions count the top
+# directory as added, with no line of its own (0.11.4+backotter.11 doesn't): an
+# added entry without a "+ NAME" line is taken for it, once.  (Symlinks went
+# uncounted before: no space before its colon.)
 #
 # It reads every file, which would change nearly every atime; the boot stage
 # would then put each one back with a touch of its own, for a quarter of an hour.
@@ -712,6 +722,15 @@ done <<<"$target_mounts"
 fi
 "${RUSTIC[@]}" diff "latest:$SNAP" /mnt/bko-target >"$ATTEMPT/diff.txt" 2>&1
 rc=$?
+# The strict comparison's manifest of the tree, now, as it reads every file too.
+strict_skip='' strict_left=()
+if [[ ${#REFORMAT[@]} -gt 0 ]]; then
+    strict_skip="--reformat: another filesystem can't have all of the old one's metadata"
+elif [[ ! -s $RUN/baseline/manifest.tsv ]]; then
+    strict_skip="the run has no baseline/manifest.tsv"
+elif [[ $rc -eq 0 ]]; then
+    run python3 "$HERE/bs1-manifest" /mnt/bko-target "$ATTEMPT/manifest-restored.tsv" || rm -f "$ATTEMPT/manifest-restored.tsv"
+fi
 if [[ -n $FREEBSD ]]; then
     while read -r m opts; do
         [[ -n $m ]] || continue
@@ -807,6 +826,7 @@ if [[ -n $puppy_work ]]; then
     if [[ $work_gone -gt 0 ]]; then
         changes=$((changes - work_gone))
         say "$work_gone of the diff's removals are under Puppy's /$puppy_work, which load restores empty (overlayfs's scratch), not differences"
+        strict_left+=(--without "$puppy_work" "overlayfs's scratch, restored empty")
     fi
 fi
 # EasyOS (docs/design/easyos.md): load restores the session's
@@ -831,6 +851,7 @@ if [[ -n ${eo_at:-} ]]; then
     if [[ $work_gone -gt 0 ]]; then
         changes=$((changes - work_gone))
         say "$work_gone of the diff's removals are under EasyOS's /$eo_work, which load restores empty (overlayfs's work directory), not differences"
+        strict_left+=(--without "$eo_work" "overlayfs's work directory, restored empty")
     fi
     for eo_flag in "- .fsckme.flg removed" "M .XLOADED true written false"; do
         read -r eo_mark eo_name eo_did <<<"$eo_flag"
@@ -838,6 +859,7 @@ if [[ -n ${eo_at:-} ]]; then
             easyos_flag_said "/mnt/bko-target$eo_at" "${eo_dir:-.}" "$eo_name $eo_did"; then
             changes=$((changes - 1))
             say "EasyOS's running flag /${eo_at#/}/${eo_dir:+$eo_dir/}$eo_name: $eo_did by load (its log says; a clean shutdown's), not a difference"
+            strict_left+=(--without "${eo_at#/}/${eo_dir:+$eo_dir/}$eo_name" "a running flag, which load reset")
         fi
     done
     if [[ $eo_lf == no ]] && [[ -e /mnt/bko-target$eo_at/lost+found || -L /mnt/bko-target$eo_at/lost+found ]]; then
@@ -877,10 +899,46 @@ if [[ -d $bedir && ! -L $bedir ]] &&
     if [[ $be_add -gt 0 && $be_add -eq $be_all ]]; then
         changes=$((changes - be_add))
         say "$be_add empty directories under /run/bko-be are bko-holt load's mount points for a second boot environment, not differences"
+        strict_left+=(--without run/bko-be "load's mount points for a second boot environment, and what is mounted there")
     fi
 fi
 say "differences: $changes (the list is in diff.txt)"
 [[ $changes -eq 0 ]] || die "$changes files differ from the backup after the restore"
+
+step "comparing the restored tree with the baseline, before its first boot"
+# bs1-verify's comes after a boot, and has to excuse what a boot may change.
+# The baseline is from the running source, just before the backup: the
+# snapshot's own metadata, on stdin, tells what changed in between from what
+# came back wrong (bs1-manifest, strict).
+strict_rc=0
+if [[ -n $strict_skip ]]; then
+    strict_out="left out ($strict_skip)"
+elif [[ ! -s $ATTEMPT/manifest-restored.tsv ]]; then
+    strict_rc=2 strict_out="couldn't be made: no manifest of the restored tree"
+else
+    # (timeout: a repository on the network can go away now, and nothing
+    # after this reads it.)
+    timeout 600 "${RUSTIC[@]}" ls --json --long --recursive "latest:$SNAP" </dev/null 2>>"$ATTEMPT/strict.err" |
+        python3 "$HERE/bs1-manifest" --strict "$RUN/baseline/manifest.tsv" "$ATTEMPT/manifest-restored.tsv" --layout "$RUN/layout.json" \
+            ${strict_left[@]+"${strict_left[@]}"} >"$ATTEMPT/strict.txt" 2>>"$ATTEMPT/strict.err"
+    strict_rc=${PIPESTATUS[1]}
+    head -n 40 "$ATTEMPT/strict.txt" | tee -a "$LOG"
+    # (Where nothing differs the listing isn't read, which rustic-bko complains of.)
+    [[ $strict_rc -eq 0 ]] || tail -n 10 "$ATTEMPT/strict.err" | tee -a "$LOG"
+    n=$(sed -n 's/^differences: //p' "$ATTEMPT/strict.txt")
+    case $strict_rc:$n in
+        0:0) strict_out="no differences"; rm -f "$ATTEMPT/manifest-restored.tsv" ;;
+        1:[1-9]*) strict_out="$n differences (strict.txt, manifest-restored.tsv)" ;;
+        *) strict_rc=2 strict_out="couldn't be made (strict.err)" ;;
+    esac
+fi
+strict_out="the strict comparison, before the first boot: $strict_out"
+if [[ $strict_rc -ne 0 ]]; then
+    [[ $STRICT != check ]] || die "$strict_out"
+    strict_out+="; a note, which stops nothing"
+fi
+say "$strict_out"
+echo "$strict_out" >>"$ATTEMPT/strict.txt"      # bs1-verify's to read
 
 step "redoing the boot loader"
 must "${LOAD[@]}" --through close --commit
@@ -956,5 +1014,6 @@ if layout_is_uefi "$RUN/layout.json"; then
     fi
     run efibootmgr -v
 fi
+say "$strict_out"
 date -u >"$ATTEMPT/RESTORED"
 sync

@@ -340,6 +340,74 @@ fn a_timeout_and_an_unusable_address_are_named_too() {
     assert!(ui.flat(s::WHICH_TITLE, 0).contains("babbage: their address on this disk can't be used (place)."), "{}", ui.flat(s::WHICH_TITLE, 0));
 }
 
+/// The store's two machines, at addresses that can't be used where
+/// UNUSABLE says (lovelace's, babbage's).
+fn unusable(lovelace: bool, babbage: bool) -> String {
+    let mut doc = scan_doc(None);
+    if lovelace {
+        doc = doc.replace(&format!("machines/{ID}/repo\""), &format!("machines/{ID} x/repo\""));
+        assert!(doc.contains(" x/repo"));
+    }
+    if babbage {
+        doc = doc.replace("machines/babbage-1/repo\"", "machines/babbage 1/repo\"");
+        assert!(doc.contains("babbage 1/repo"));
+    }
+    doc
+}
+
+/// Audit 2026-12-23 F13, review: no machine's address can be used, so the
+/// password was tried on none: no try counted, the password kept, and
+/// Which machine? names each (none to choose), never a wrong password.
+#[test]
+fn no_address_that_can_be_used_is_no_wrong_password() {
+    let mut t = scanning(unusable(true, true), vec![]);
+    let mut ui = Shots::new(script(&[&start(), &[P, Pick(0), Sec(PASSWORD.to_vec()), Pick(0), Back, Reply::Quit]]));
+    assert_eq!(t.app.run(&mut ui), Exit::Quit);
+    ui.done();
+    assert_eq!(ui.titles(), [s::LOCATION_TITLE, s::PASSWORD_TITLE, s::WHICH_TITLE, s::WHICH_TITLE, s::PASSWORD_TITLE], "{:?}", ui.titles());
+    assert!(ran(&t).iter().all(|l| !l.contains("rustic-bko")), "tried on none: {:?}", ran(&t));
+    assert_eq!(t.app.tries, 0);
+    let which = ui.flat(s::WHICH_TITLE, 0);
+    assert!(which.contains(&s::which_store_none_text(false, &["lovelace", "babbage"])), "{which}");
+    assert!(which.contains("lovelace: their address on this disk can't be used (place).") && which.contains("babbage: their address"), "{which}");
+    // OK on a row that can't be chosen: why, and Which machine? again.
+    assert_eq!(t.app.store_failed.len(), 2);
+    let again = ui.flat(s::PASSWORD_TITLE, 1);
+    assert!(again.contains(s::PASSWORD_KEPT) && !again.contains("Tries so far"), "the password kept, no try: {again}");
+}
+
+/// One machine says the password isn't theirs, the other's address can't
+/// be used: a try counted (the password wiped), and Which machine? names
+/// the other.
+#[test]
+fn a_wrong_password_beside_an_unusable_address_names_it() {
+    let mut t = scanning(unusable(false, true), vec![(format!("machines/{ID}/repo"), None)]);
+    let mut ui = Shots::new(script(&[&start(), &[P, Pick(0), Sec(PASSWORD.to_vec()), P, Back, Reply::Quit]]));
+    assert_eq!(t.app.run(&mut ui), Exit::Quit);
+    ui.done();
+    assert_eq!(ui.titles(), [s::LOCATION_TITLE, s::PASSWORD_TITLE, s::WHICH_TITLE, s::PASSWORD_TITLE], "{:?}", ui.titles());
+    assert_eq!(t.app.tries, 1);
+    let which = ui.flat(s::WHICH_TITLE, 0);
+    assert!(which.contains(&s::which_store_none_text(true, &["babbage"])), "{which}");
+    assert!(ui.text(s::WHICH_TITLE, 0).contains("( ) babbage   couldn't be read (place)"), "{}", ui.text(s::WHICH_TITLE, 0));
+    assert!(ui.flat(s::PASSWORD_TITLE, 1).contains("Tries so far: 1"), "{}", ui.flat(s::PASSWORD_TITLE, 1));
+}
+
+/// Audit 2026-12-23 F13, review: one column for the names of those opened
+/// and those that couldn't be read, however long.
+#[test]
+fn which_machine_lines_up_a_longer_failed_name() {
+    let doc = unusable(false, true).replace(r#""hostname":"babbage""#, r#""hostname":"babbage-analytical""#);
+    let mut t = scanning(doc, lovelace_only());
+    let mut ui = Shots::new(script(&[&start(), &[P, Pick(0), Sec(PASSWORD.to_vec()), P, P, Reply::Quit]]));
+    assert_eq!(t.app.run(&mut ui), Exit::Quit);
+    let w = ui.text(s::WHICH_TITLE, 0);
+    let row = |k: &str| w.lines().find(|l| l.contains(k)).unwrap_or_else(|| panic!("{k}: {w}")).to_string();
+    let (a, b) = (row("( ) lovelace"), row("( ) babbage-analytical"));
+    assert_eq!(a.find("14 backups"), b.find("couldn't be read"), "{w}");
+    assert!(b.contains("babbage-analytical   couldn't be read (place)"), "{w}");
+}
+
 #[test]
 fn a_password_no_machine_takes_is_asked_again() {
     let mut t = scanning(scan_doc(None), vec![(format!("machines/{ID}/repo"), None), ("machines/babbage-1/repo".into(), None)]);

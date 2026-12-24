@@ -18,9 +18,11 @@
 #                 info.txt; build.tsv (PKG RC) and build-PKG.log; run.tsv
 #                 (PKG RC SECS; RC 1 a test failed, else its binary's
 #                 status) and run-PKG.log (the test binaries' -test.v
-#                 output); skips.tsv (PKG TEST MESSAGE: the m run's skips,
-#                 from fork-tests.sh's test.json of the same commit, when
-#                 there); cleanup.txt (what was left mounted or attached)
+#                 output); skips.tsv (PKG TEST MESSAGE SUBTEST: the m run's
+#                 skips, from fork-tests.sh's test.json of the same commit,
+#                 when there; a skipped subtest under its top-level test,
+#                 which go test passes); cleanup.txt (what was left mounted
+#                 or attached)
 #   --ram DIR     the reserved RAM directory (default /mnt/bko-ram/t2g-forkroot-PID):
 #                 the test binaries, TMPDIR and HOME of the root run; made
 #                 here and removed at the end, however the run ends
@@ -38,9 +40,10 @@
 # (/bkoscratch/tools/arch-root, or $BKO_ARCH_ROOT).
 # Afterwards what the tests left mounted under the RAM directory is unmounted
 # and the loop devices whose backing file is there are detached, by path,
-# never by name; cleanup.txt and the output say what.  t2lib/gate.py judges
-# the logs: one need per listed test (PASS, FAIL, or SKIP with the test's
-# reason) and root-list (no unreviewed root skip in skips.tsv).
+# never by name; cleanup.txt and the output say what.  t2lib/gate_judge_fork.py
+# judges the logs: one need per listed test (PASS, or FAIL: a test that was
+# skipped, or a subtest of which was, didn't run in full) and root-list (no
+# unreviewed root skip in skips.tsv).
 #
 # Exit: 0 when it ran to its end (the logs say how the tests went), 2 when
 # it refused (no tree, no go, no sudo -n, no list).
@@ -160,7 +163,8 @@ for p in $pkgs; do
 done
 
 # The m run's skips of the same commit (fork-tests.sh's test.json), for the
-# root-list need: top-level tests only, one line each.
+# root-list need: one line each, a subtest's under its top-level test.  Of a long
+# message its end is kept: the reason comes last, after what the test logged.
 tj=$HOME/backotter-work/bko-audit/fork/restic-${commit:0:12}/test.json
 if [[ -f $tj ]] && grep -qx "commit=$commit" "$(dirname "$tj")/info.txt" 2>/dev/null; then
     python3 -I - "$tj" >"$out/skips.tsv" <<'EOF'
@@ -174,7 +178,7 @@ for line in open(sys.argv[1], errors="replace"):
     except ValueError:
         continue
     pkg, test = e.get("Package") or "", e.get("Test") or ""
-    if not test or "/" in test:
+    if not test:
         continue
     k = (pkg.replace("github.com/restic/restic/", ""), test)
     if e.get("Action") == "output":
@@ -182,8 +186,9 @@ for line in open(sys.argv[1], errors="replace"):
     elif e.get("Action") == "skip":
         skips.add(k)
 for k in sorted(skips):
-    msg = " | ".join(l.strip() for l in out[k] if l.strip() and not l.startswith(("=== ", "--- ")))
-    print("%s\t%s\t%s" % (k[0], k[1], msg.replace("\t", " ")[:300]))
+    msg = " | ".join(l.strip() for l in out[k] if l.strip() and not l.lstrip().startswith(("=== ", "--- ")))
+    top, _, sub = k[1].partition("/")
+    print("%s\t%s\t%s\t%s" % (k[0], top, msg.replace("\t", " ")[-300:], sub))
 EOF
 else
     echo "no m run of restic $commit here ($tj): root-list not checked" >"$out/skips.none"

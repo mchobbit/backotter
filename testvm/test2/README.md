@@ -14,15 +14,17 @@ Check `t2 batch status` before starting heavy work: a running batch holds whole 
 
 | Word | What it runs | When nothing changed |
 |---|---|---|
-| `GateTest2 [ROUND] [LAYER...] [stale]` | the due gate layers (no VMs) | prints one line: nothing due |
+| `GateTest2 [ROUND] [LAYER...] [stale]` | the due gate layers (no VMs but gate:holt-root's) | prints one line: nothing due |
 | `GateTest2All [ROUND]` | every layer, fresh | runs them all anyway |
 | `SticTest2 [ROUND] [GUEST...] [stale]` | the due SticTest checks on ROUND's binaries | one line |
 | `SticTest2All [ROUND]` | all 47 checks, fresh (SticTest1's scope) | runs them all anyway |
-| `HoltTest2 [GUEST[+VARIANT]...] [stale] [+bigger] [+oneshot] [+degraded] [+img] [+reformat]` | the due HoltTest cells | one line |
+| `HoltTest2 [GUEST[+VARIANT]...] [stale] [+bigger] [+oneshot] [+degraded] [+img] [+rescue] [+json] [+reformat]` | the due HoltTest cells | one line |
 | `HoltTest2 G+reformat-TYPE`, `HoltTest2 +reformat` | the `load --reformat /=TYPE` round trips (classes.json `holt.variants`: 7 cells, one per boot family), fresh; `+reformat` alone: all of them | runs them anyway |
 | `HoltTest2X [X...]`, X in D A M U Z F C V BSD H I G Obscure | that family's guests, fresh (HoltTest1's letters) | runs them anyway |
-| `HoltTest2All` | all 116 sources and their 11 variant cells, fresh (no `+img` cells) | runs them all anyway |
+| `HoltTest2All` | all 116 sources and their 27 variant cells (7 of them `+reformat`, 7 `+rescue`, 2 `+json`), fresh (no `+img` cells) | runs them all anyway |
 | `HoltTest2 G+img`, `HoltTest2 +img` | those cells fresh, a real rescue image as rescuer; `+img` alone: all 19 | runs them anyway |
+| `HoltTest2 G+rescue` | bko-rescue restoring on the serial console of a real rescue image (docs/design/rescue-tui.md, "The +rescue cells": debian13, freebsd15, netbsd11, openbsd8, dragonfly6, omnios60, haiku6), fresh | runs them anyway |
+| `HoltTest2 G+json` | the rebuild and the verify again with `load --json`, held to the text run (docs/design/rescue-tui.md, "The +json cells": debian13-stack, freebsd15-geli), fresh | runs them anyway |
 | `GuestTest2 [GUEST...] [stale]` | the due guests, or those guests fresh: identity, image checks, a `--try` in RAM, the checks after it, the log sweep | the guests whose last `--try` is over 7 days old; else one line |
 | `GuestTest2All` | the graded audit: all 119 guests fresh, sha256 identity | runs them all anyway |
 | `GuestTest2 update [GUEST...]` | the real update round (merges; sculpt2610 by `testvm/sculpt-update`); never with `stale` or All | a bare round needs a `--try` PASS within 7 days (not sculpt2610, which has no `--try`) |
@@ -30,6 +32,7 @@ Check `t2 batch status` before starting heavy work: a running batch holds whole 
 | `ImgTest2All [release]` | every current image, its panel included | runs them all anyway |
 | `BkoTest2 [ROUND] [stale]` | every family's due cells in one queue; names and All are refused | one line per family (GuestTest2's 7-day `--try`s aside) |
 | `SweepTest2 [ROUND]` | every All form but ImgTest2's, fresh; names, `stale` and All are refused | runs them all anyway |
+| `SweepTest2 rest` | what an unfinished last sweep lacks ("A sweep that didn't finish"); a ROUND is refused | a finished one, or one begun over 7 days ago: refused |
 
 A guest registered before its first run is in a family's All only where its
 cells don't need a run's output: `aeon` (docs/design/aeon.md, A3) is a SticTest2
@@ -66,7 +69,9 @@ its rows count only where the binaries are equal (R14).
   together have what every unit needs); the run's private copy is made first on the builders `--hosts` leaves out, and
   the round is copied to the other `--hosts` with `build-round.sh
   --dist-hosts`; a round already built that a `--hosts` host lacks is copied there
-  (`--dist-only`).  HoltTest2 builds bko-holt only on the big build-role hosts among
+  (`--dist-only`).  A round's name is one build's: build-round.sh refuses one that a host
+  holds from other commits (`--replace` deletes them there), and names the hosts that
+  still do.  HoltTest2 builds bko-holt only on the big build-role hosts among
   `--hosts` (chopin and cinqcent: a small host has no room for a holt build beside the
   run's own cells; refused, with the reason, when there is something to build and none) and
   ships it to every `--hosts` host; `T2_HOLT_SHIP=known` also ships it to every enabled
@@ -79,11 +84,13 @@ its rows count only where the binaries are equal (R14).
   its digest (`ImgTest2` names the binary and the command: every cell whose newest row at
   that digest failed, at once, and for a bko-holt of another holt code than the checkout's,
   which no HoltTest2 run here can test, the `stick/img-refresh-holt.sh` and `img-lanes.sh`
-  rebuild with the checkout's code, after its HoltTest2 run when it has no PASS; a bare run
+  rebuild with the checkout's code, after its HoltTest2 run when it has no PASS; a
+  bko-rescue's PASS is a `+rescue` cell's; a bare run
   runs its other due images first, then exits 2), freebsd15-ufs
   (the FreeBSD rescuer) as a HoltTest source,
-  unknown names, a ROUND missing on a host in use, a second run of a family while
-  one runs (its run id, PID and start are named).
+  unknown names, a ROUND missing on a host in use, a round whose binaries differ between
+  the hosts in use (`Planner.one_build`; the hosts and each build's commits are named), a
+  second run of a family while one runs (its run id, PID and start are named).
 
 Examples:
 
@@ -116,6 +123,9 @@ runnable; testvm/HOSTS.md has the table and how a host joins), `--json` (the pla
 JSON), `--universe CELL,...` (test only: the word's cells cut down to these).  Every
 plan and run pulls the `--hosts` and every host with a mirror in `MAC_ROOT/ledger`,
 since the merged view reads them all; a mirror that wasn't refreshed is said so.
+BackShot2's rows (`bs2:` cells, 19 in 20 of the files') are left out of that view, since
+no planner reads them: a plan's "ledger N rows" doesn't count them, and whoever needs them
+asks (`ledger.view(bs2=True)`: `t2 ledger show`, and `t2 batch`'s summary of a BackShot2 entry).
 
 Exit codes: 0 PASS, nothing due, or a plan printed; 1 a FAIL or FLAKY-FAIL, a `to-class`
 cell, an owed or failed panel (ImgTest2; with `release`, any panel cell without a PASS), or a
@@ -172,6 +182,14 @@ For each cell, in order (`t2lib/plan.py`):
    `canary:plumbing`; the others wait, `awaiting-canaries`, until every runnable
    canary passed with it, `canary-verified`), or the host versions changed (a canary
    is due, `canary:host`; the others are soft-stale).  Else it is current.
+   A FAIL or FLAKY-FAIL at another key since its last PASS makes a stic or holt guest run itself
+   too (`failed`), whatever changed since, until a run of its own passes: no class or carried
+   PASS answers it, at today's key either.  (Its own PASS at today's key does: the change that
+   failed is gone again.)  Left out are a failure that isn't valid and committed, one that waits
+   to be classed (`to-class`), a known flake (`stic/flakes.json`) and a HoltTest1 or SticTest1
+   run by hand (`Planner.failed_since`, since 2026-12-23).  The same holds for a small host's loops
+   (GateTest2, below).  The other families' and layers' cells look only at today's keys and the last
+   PASS's.
 3. No PASS ever: due (`new`, `holt:new` with every variant of a new guest; a PASS
    at its key from an uncommitted copy shows as `pass-uncommitted`).
 4. Changed since its last PASS: its family's rule selects it (below), or a
@@ -191,8 +209,13 @@ others are class-pending, and get a `class` row when it passes, or run themselve
 (`fanout:B2`) when it fails.
 
 **HoltTest2.** bko-holt keys as `code:CODE`, built or not.  A version-only holt
-change is carried; a change only to `holt.plan_visible` (commands.rs, commands/tests.rs,
-scenarios.rs, scenarios/*.rs) runs the
+change is carried, and so is one of comments and test code alone (`carry:same-code`,
+since 2026-12-23): CODE names a build, so it moves with every byte of holt/, but a
+release build then compiles the same program, except for the line numbers in panic
+messages.  `t2lib/rustcode.py` says what of a file it leaves out; whatever it can't read
+for sure counts, and so do the usage texts, by which the stick's scripts and BackShot1's
+choose options.  Beside a change of the program such files decide nothing.  A change only
+to `holt.plan_visible` (commands.rs, commands/tests.rs, scenarios.rs, scenarios/*.rs) runs the
 guests whose golden plan changed, their variants when the diff touches partition,
 assemble or close, and the degraded cells, and carries the rest (`carry:plan-diff`);
 before the plan diff is known (no blessed plan change, no gate:holt row at the
@@ -205,7 +228,68 @@ follows `policy.judge_change`.  A `+reformat-TYPE` cell (ht1.sh's `HT_VARIANT=re
 plain cell does, since load's reformat and the boot stage's rewriting show in no plan; its
 own golden plan (`holt/tests/corpus/GUEST/plan+reformat-TYPE.txt`), else its guest's, decides
 a plan-visible change.  ht1.sh's lines for it are `# t2-only: reformat-*` blocks, which only
-those cells key (`keys.only_text`): a change to them re-keys no other cell.
+those cells key (`keys.only_text`): a change to them re-keys no other cell.  A `+rescue` cell
+(`HT_VARIANT=rescue`, since 2026-12-23) keys the next image's two binaries, the host's
+rescue-bin's bko-rescue by its sha256 and CODE's bko-holt, and goes only to a host that has
+the first and the platform's image.  It runs only two that an image round would ship together
+(`stick/img_round.py`'s `rescue_check`): while rescue-bin is behind holt/ it is not runnable
+(`refresh rescue-bin first`), which fails and stops nothing, and a note in the plan and the
+report names it.  Any code change makes it due (`holt:pair`), as ImgTest2 wants a PASS of an
+image's own two; a new image alone leaves it soft-stale.  All seven take ~62 gm; SweepTest2
+has none of them (`holt.rescue.in_sweep`).  A `+json` cell (`HT_VARIANT=json`, since
+2026-12-23; docs/design/rescue-tui.md, "The +json cells": debian13-stack, freebsd15-geli)
+follows its guest's golden plan after a code change, as `+bigger` does, and runs too
+(`holt:protocol`) when git can't show the change or it is of load --json's own files
+(`holt.json.protocol`: json.rs and load's jsonout.rs, exec.rs, codes.rs, plan.rs, status.rs).
+Both take ~12 gm; SweepTest2 has neither.
+
+**GateTest2.** Any changed input selects a layer.  The two loop layers are a cell per host,
+but the small hosts all run the same share with the same inputs, so at one key one of them
+runs it for the others (`one_per_class` in layers.json, `gate.class_hosts`; since 2026-12-23).
+The newest valid committed PASS at the key on any of them stands for the rest
+(`gate.class_pass`): their cells are current, with `cage's PASS stands: ID` in the reasons and
+a line in the notes, and no row is written for a host that didn't run.  No failure is hidden:
+a PASS counts only when its run began after every FAIL and FLAKY-FAIL at the key, on whichever
+of the hosts, was written, and a host that failed runs it again itself (`failed`) while the
+others wait: its own failure stands at any key, whatever changed since and whoever passed, until
+a run of its own passes.  Once that rerun hasn't passed either (at whatever key), the failure may
+be the host's own: one of the others runs it beside it (`Planner.failed_again`), so each turns
+green by a run of its own while that host keeps failing.  Of several due at one key the plan picks one
+(`gate.class_place`): one with room for it now (cmp-run.sh `--free`, in the facts) before one
+where it would wait; the others are class-pending (`covered if gate:loop:linux@cage passes`).
+Two runs on one controller wait for each other's layer at one key, when they are of one commit,
+dirty files and bko-bin set: another's PASS could not be taken (below).  A host whose inputs
+differ, or that never passed the layer (nobody waits for that one's run), runs it itself, and
+so does every host for a fresh word (`GateTest2All`, SweepTest2, a layer named).  Chopin and
+Cinqcent run their own shares, as before, with torture.sh's big file at its full 1 GiB; a
+small host's is 128 MiB (loop.sh's TORTURE_BIG_MB, in its info.txt as `torture_big_mb`).
+
+As a run starts any gate layer, with its lock held, it reads the host's ledger again (all the
+class's, for the loops of the small hosts, a host outside `--hosts` too: through the copy that the
+other run of this tree has there) and takes a PASS that another run got since this
+run's plan was made, instead of running the layer (`gate.passed_since`; outcome adopted, the
+row's ID in the reasons and the report; since 2026-12-23).  It takes only a valid PASS at the
+planned key, from this run's commit and dirty files, on this run's bko-bin set where the layer
+tests one, whose run began after every failure at the key was written; a fresh word's cells
+always run.  `T2_GATE_ADOPT=0` in the shell that starts t2 turns it off.
+
+The loops also check that an upgrade keeps deduplicating (SPEC3 2's snapshot identity): each
+tool's new build and an old one must cut every file into the same blobs.  loop.sh takes the old
+one from the host, per tool (`old_build`): the newest from before the one under test that isn't
+the same binary, of the sets bko-bin has been (`bko-bin`, Chopin's `bko-bin.prev-*`), else of the
+host's rounds.  The row's `meta.loop` has the sha256 of both (`new`, `old`, the old one's path
+too).  A host with none has a SKIP need for it (`sparse-xfs/old-restic`), which isn't counted as
+a PASS and fails nothing; the row's note and the report's line say so (`no older restic-bko on
+cage: snapshot identity SKIP`).  The new rustic against the new restic is compared every time.
+
+gate:selftest's row names every test that failed (`FAIL: test_x.C.test_y`, from the line that each
+test file's process leaves in the run's `gate/selftest/tests.jsonl`), each test file that died and
+each step that failed.  `extra.selftest` counts the tests and the skips; a skip that the platform
+doesn't explain (`gate_judge_selftest.KNOWN`; "needs bash" on a Mac without Homebrew's) is there by
+reason, and the note and the report's line begin with it (`unusual skips: ...`).  The row's host is
+`mac` on every controller; `meta.controller` has the real name, platform and Python.  The platform
+is in the key too (`host/controller`): a PASS on Bigfoot isn't the Mac's, nor is a FAIL, and in a
+ledger with both (merge-controller-state) each controller's own row at its own key stands.
 
 **The carry rule** (`t2lib/carry.py`), for each changed binary: version-only (the
 forks' diff changes only `*.md` and version lines), affected-v1
@@ -219,9 +303,11 @@ source commits didn't is never carried, but under dfly-image.
 `stic.classes`, `stic.alone`, `stic.canaries` (9, one per run style),
 `holt.families` (decision 11; devuan6 in none), `holt.family_variants`,
 `holt.variants`, `holt.pins`, `holt.uefi` (R17: a UEFI source keys only on hosts with
-rescuer-uefi.qcow2), `holt.canaries`, `holt.rescuer_panel`, `holt.rustic_panel`,
+rescuer-uefi.qcow2), `holt.canaries`, `holt.first_wave` (the stop rules, below),
+`holt.rescuer_panel`, `holt.rustic_panel`,
 `holt.plan_visible`, `holt.img_panel` (ImgTest2's panel: the `+img` guests per image, and a
-`blocked` reason where one can't pass), `guest.canaries` (GuestTest2's, after a plumbing or
+`blocked` reason where one can't pass), `holt.rescue` (the `+rescue` cells: the day from which an
+image needs one), `holt.json` (the `+json` cells: the bko-holt files that make them due), `guest.canaries` (GuestTest2's, after a plumbing or
 host change), and `policy`: `judge_change`, `beside`, `budget` (warn only
 while `bind_from` is null or a later date; it binds from that date), `stop`, `sweep` (due every 7 days until
 `shadow_days` after the first complete SweepTest2, then every 14), `guest` (`run`: the 7-day `--try`, RAM sizes,
@@ -240,6 +326,23 @@ its line (an empty `guests`, or no file, holds nothing); `t2 self-test` checks t
 Since 2026-11-18 it holds slackware15 and slackware15-uefi: another session's guests, in
 progress, whose HoltTest2 FAILs made stop-os linux skip the other Linux cells (HoltTest2All
 t2h-20261118T1218-0d2f lost 12); remove them when their corpus dumps and fixes land.
+
+## A check that went: needs-gone.json
+
+A run can pass with less checked than before: a check that no longer finds what it looks at
+says nothing.  So a stic, holt or img run that passes without a check its cell's newest valid
+PASS made, at the same harness and judge, is no PASS (`run.prev_needs_of`; `prev_needs` in
+cells.json).  SticTest2 FAILs the need; HoltTest2 and ImgTest2 (since 2026-12-23) write a
+HARNESS row with the names in `extra.needs_gone`, and the report says them.  It stays so until
+the check is back, its harness or judge changed (an edited check may drop one), or
+`needs-gone.json` accepts it: `{"v": 1, "cells": {CELL: {NEED: WHY}}}`, CELL a cell or a
+pattern (`holt:*`).  Delete an entry once its cells passed without the check.  Never missed: a
+LIMIT (some appear only when the guest shows the condition), HoltTest's lines on a by-hand
+run's preparation (`HT_PREP`) and ImgTest2's `panel`.  The file is in no key.
+
+HoltTest's own `note: harness:` lines, a check it couldn't make though nothing failed (an old
+boot environment that doesn't come up on the source, say), go into the row
+(`extra.harness_notes`) and the report too; the run may still pass.
 
 ## Estimates: estimates.tsv
 
@@ -272,7 +375,7 @@ round adds `-rN`.  Locks: a word takes its family's, ImgTest2 `img` and `holt` (
 is a HoltTest2 run), and BkoTest2, SweepTest2 and `GuestTest2 update` `bko` and every
 family's (the update round also refuses while any Test2 run is unfinished).  A HoltTest2
 word's own run (since 2026-11-18) takes `holt` shared and then its due cells
-(`MAC_ROOT/runs/.lock-holt.d/u-CELL`, a `+img` cell also `u-+img`: the pins are one per
+(`MAC_ROOT/runs/.lock-holt.d/u-CELL`, a `+img` or `+rescue` cell also `u-+img`: the pins are one per
 platform), so holt runs over other cells go side by side: a cell another live run holds is
 planned not-runnable, "running in RUN" (a named word with nothing else due refuses), a run
 that loses a cell to one planning at the same moment plans again, and a re-plan holds what it
@@ -280,6 +383,14 @@ adds.  The words that take `holt` whole (ImgTest2, the composites, the update ro
 still refused while any holt run holds it.  One run at a time builds and ships a bko-holt
 CODE (`.lock-holt-bin-CODE16`, waited for, not refused).  `t2 batch` still runs its holt
 entries one at a time.
+
+What a family's report says of the runs before it (`report.flip_notes` and `recurring`): each
+cell whose verdict isn't the one another run got at the same key, with what the failing one
+failed with (the newest row still decides the cell; of a guest cell only a PASS after a FAIL,
+its key not holding the guest's own state), and each failure text (sums, numbers and times
+aside) that had failed on the same guest in another run of the last 30 days, with a PASS in
+between.  A FLAKY-FAIL's row keeps its first attempt's `fails` (GuestTest2's doesn't yet; the
+report reads them from that attempt's row).
 
 A held lock refuses (exit 2, "another FAMILY run holds its lock: run RUN, pid P, started T"):
 nothing ran, and nothing is queued.  `--lock-wait T` (`t2 WORD ... --lock-wait 2h`, `t2 resume
@@ -312,6 +423,50 @@ refused for want of it says `t2: no Mac tree: ...`); a resume reuses it while it
 unchanged (`MAC_ROOT/runs/RUN/mac-tree.json`), else makes it again; a later run removes the
 trees of runs that ended without removing theirs (not live, over 2 days old).  While a run
 is on, `git worktree list` shows its tree.
+
+rescue/ and gate:rescue.  A private copy holds testvm/, stick/ and holt/ (`SCOPE`), not
+rescue/, so an edit there makes no new copy and no row uncommitted.  gate:rescue, bko-rescue's
+own tests (`gate/rescue-test.sh`, judged by `t2lib/gate_judge_rescue.py`), reads rescue/ as the
+copies' commit has it (`COMMIT_SCOPE`): the plan keys it from there (`keys.CheckoutSource`) and
+the runner puts that commit's rescue/ into the host's copy (`gate.put_committed`, a `git archive`,
+so never rescue/target).  It tests committed sources only: with uncommitted files in rescue/ the
+plan says they are not tested.  GateTest2 and SweepTest2 run it; SticTest2's and HoltTest2's gate
+steps don't.  `gate/rescue-pass COMMIT` prints its PASS for a commit, one with every file the layer is
+keyed on as that commit has it, which `stick/img-refresh-rescue.sh` asks for before it writes
+production's rescue-bin.
+
+What gate:holt leaves unchecked.  One of holt's tests that returns early (not root, no tool, no
+file) passes and says so on standard error, and an `#[ignore]`d one gives its reason
+(holt/README.md).  `t2lib/gate_judge_holt.py` reads both from cargo test's output.  A test that
+checked nothing FAILs the layer (its need `skips`) unless `SKIPS_OK` names it; both lists go into
+the row (`extra.skipped`, `extra.ignored`), their counts into the report, with what is new since
+the layer's last PASS (in HoltTest2's report, whose fast gate it is, in short with the cell's
+reasons).  docs/design/holt-json.md, which `the_spec_lists_every_code` compares holt's codes with,
+is COMMIT_SCOPE's too: the copies' commit's is put into the copy, and
+`BKO_HOLT_NEED_SPEC=1` fails the test without it.  With `holt/src/load/codes.rs` uncommitted, which
+a commit's protocol can't have yet, that test is left out, the report says so and the row doesn't
+count (`valid: false`).
+
+An ignored test must hide nothing either.  One whose reason is a bug's (`ID: WHY`) pins that bug: it
+fails until the bug is fixed.  The step `pinned` runs these alone, and the need `pinned` FAILs when
+one passes (the bug is fixed: its `#[ignore]` and its ledger row go; or the test is too lax), when
+one has no result, when its ID has no open row with that test in docs/audit-ledger.md
+(COMMIT_SCOPE's, like the protocol; OtterGrind2's keys have an input under holt/tests/fixtures/og2
+instead), and when an ignored test gives none of the known reasons.  With uncommitted files in
+holt/ an ID without a row is no failure, but the row doesn't count.  `tests/test_gate_holt_pins.py`
+compares the ledger with the `#[ignore]`s both ways.
+
+gate:holt-root.  The tests ignored as `root only: ...` build md, LUKS, LVM, btrfs, overlayfs and ZFS on
+loop devices of the running system.  `gate/holt-root.sh` builds them as m, finds them by that
+reason, so that a new one needs no list, adds `kernel_flags_cleared_as_root`, which gate:holt
+lets check nothing, and runs them as root in a debian13-zfs guest that is thrown away (`vm-run
+--ram`, 3 GiB), with `BKO_HOLT_NEED_ROOT=1`.  `t2lib/gate_judge_holt_root.py` wants each to have
+passed, with no line that it checked nothing.  The guest gets the tools it lacks (mdadm,
+cryptsetup-bin, lvm2, xfsprogs, btrfs-progs, dosfstools) from Debian's mirror with apt-get: when
+that fails, as without a network, or the guest doesn't boot or goes away, the layer is HARNESS,
+neither PASS nor FAIL.  It is keyed on all of holt/, and costs one host 78 s (cage, idle,
+2026-12-23) and 0.8 GiB of its RAM disk.  GateTest2 and SweepTest2 run it, HoltTest2's fast
+gate doesn't.
 
 Unfinished runs and leftovers.  A run that began host work (a `cells-HOST.json`) and
 has no report.txt, changed in the last 12 hours, and holds no lock refuses a new run of its family:
@@ -365,8 +520,11 @@ apart).  A big layer that came in behind the checks waited past cmp-run.sh's BAC
 (30 min) and then held the host for itself: in t2s-20261118T1651-0bf1 gate:loop:linux@chopin
 (13.7 GiB) waited behind qubes43's 16 GiB check, and Chopin ran that one check from 17:27 to
 18:41Z while two others waited 74 min.  First in the line, the layer has its room and the
-checks backfill beside it.  The stop rules are as before: a failed fast gate still starts
-no guest.
+checks backfill beside it.  On a host whose ceiling is under the two loops' reservations
+together (every small one), loop:sparse goes into the line only once loop:linux there has
+ended (`gate.followers`, since 2026-12-23): it can't run beside it, and in the line it held
+the host for itself after those 30 min.  The stop rules are as before: a failed fast gate
+still starts no guest.
 
 GuestTest2's pool starts its guests longest estimated wall first (the plan's estimate: the
 median of the last PASS-like rows, else estimates.tsv; ties in the plan's order), so the
@@ -393,6 +551,14 @@ policy.stop.write_budget_x x budget.run_gb) start nothing new.
 `--harness-stop N` (or `T2_HARNESS_STOP=N`) on a word or `t2 resume`: N harness-class results
 stop the run in place of policy.stop.harness_results, for every family and a composite's children,
 entering no key; run.log and the report say `harness stop: N (override; policy P)`.
+HoltTest2's first wave (`holt.first_wave`, since 2026-12-23): with 20 cells or more due by
+`holt:code`, `holt.canaries` and the due cells that failed last start first (the others fill
+the free slots at once: a wave that passes loses no time), and a FAIL of one starts nothing
+new.  What hasn't started stays due: the fix makes all of it due again anyway.  A cell that
+failed before stops nothing where one more FAIL says nothing of the change: at a key it
+failed at (so the same word again runs the rest), after a rerun that passed, once more than
+2 runs (`fails`) have FAILed since its last PASS, or a `+rescue` cell's, which may be
+bko-rescue's own.  The plan's `first wave` note names them all.
 The swap rule is per host (run.py's `HostHolds`, since 2026-11-18): a host whose swap-out
 over the last 10 min is over 1 GiB is held, and only it: nothing new starts there, its
 running jobs go on, and its queued cells go to the other hosts that can take them under
@@ -466,9 +632,28 @@ report's budget line still give the true total, the line adding how much of it w
 
 The report has a line per cell (ran or skipped, verdict, rule, why, gm, GB, host,
 row), the stops, the rows written, budget warnings (2 GB per host for this run's jobs
-by their wear tags; 50 GB per host for the day's Test2 rows plus this run's), the sweep
-line, and last the wear line per host and disk (diskstats window, our jobs by wear tag, today by SMART;
+by their wear tags; 50 GB per host for the day's Test2 rows plus this run's), the fresh and
+sweep lines, and last the wear line per host and disk (diskstats window, our jobs by wear tag, today by SMART;
 never a serial).
+
+### A sweep that didn't finish
+
+Every plan and report ends with two lines on what the keys can't say.  `fresh:` counts the
+family's cells with no PASS by a run of their own in the last 14 days (`policy.sweep.then_days`),
+whatever that run's rule: a valid, committed `run` row, not a carried or class one, for those ran
+nothing.  It names the cell whose last such PASS is the oldest.  `sweep:` says when SweepTest2
+last finished, and of a later one that didn't when that was and which cells it left without a
+result.
+
+`t2 SweepTest2 rest` finishes that sweep: it runs, fresh and at the sweep's round, the cells of
+the All forms that no part of it gave a decisive row (PASS, FAIL or FLAKY-FAIL), a guest added
+since included, and nothing else (but its children's gate steps, which run what is due, as a bare
+word's do).  A part's results stand though files changed since, as they do within a sweep: what a
+change made due is the bare words' business.  A family All run by hand is no part of a sweep.
+A sweep stays open for 7 days (`policy.sweep.days`) from the end of its first part; after that its
+results are stale, `rest` is refused and a new one starts.  A `rest` that stops can be finished in
+the same way within those days.  Once finished the sweep counts as run when its first part ended,
+not later.
 
 ### Notification
 
@@ -578,4 +763,9 @@ speaks for the current generation, else the generation; a new generation at the 
 fingerprint is soft-stale and runs no canary, and the first plan after a fingerprint
 appears writes `carry:fingerprint` rows.  An image is due when its binaries moved
 (`img:new`) or its panel is owed (`img:panel-owed`); a harness change alone is soft-stale.
+Its bko-rescue is held to a PASS at its sha256 as the others are, since 2026-12-23, by its
+platform's `+rescue` cell with the image's own bko-holt.  Where that can't be asked (an image
+built before `holt.rescue.images_from`, a platform with no such cell) the image runs, and the
+plan, its row (`refuse:bko-rescue` SKIP) and the report say `bko-rescue untested at its digest`,
+or that its PASS was with another bko-holt.
 Guest and img cells need a PASS at every reachable host's key.

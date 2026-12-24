@@ -4,12 +4,12 @@
   t2 WORD [ARG...] [plan] [--json] [--hosts H,H] [--universe CELL,...]
         GateTest2 [ROUND] [LAYER...] [stale] [plan]       GateTest2All [ROUND] [plan]
         SticTest2 [ROUND] [GUEST...] [stale] [plan]       SticTest2All [ROUND] [plan]
-        HoltTest2 [GUEST[+VARIANT]...] [stale] [plan] [+bigger] [+oneshot] [+degraded] [+img] [--holt-bin DIR]
+        HoltTest2 [GUEST[+VARIANT]...] [stale] [plan] [+bigger] [+oneshot] [+degraded] [+img] [+rescue] [+json] [--holt-bin DIR]
         HoltTest2X [X...] for X in D A M U Z F C V BSD H I G Obscure ARM  HoltTest2All [plan]
         GuestTest2 [GUEST...] [stale] [plan]              GuestTest2All [plan]
         GuestTest2 update [GUEST...] [plan]               the real update round
         ImgTest2 [PLAT...] [release] [stale] [plan]       ImgTest2All [release] [plan]
-        BkoTest2 [ROUND] [stale] [plan]                   SweepTest2 [ROUND] [plan]
+        BkoTest2 [ROUND] [stale] [plan]                   SweepTest2 [ROUND | rest] [plan]
         (--universe is test-only: it cuts the word's cells down to those named)
         --harness-stop N (or T2_HARNESS_STOP=N): N harness-class results stop the run, in place
         of classes.json's policy.stop.harness_results, for every family and composite child; it
@@ -367,7 +367,7 @@ def cmd_ledger(argv):
             last = 0
         if last < 1:
             raise Usage(f"--last takes a number of rows, 1 or more, not {opts['--last']}")
-    v = ledger.view()
+    v = ledger.view(bs2=not opts.get("--cell") or opts["--cell"].startswith("bs2:"))
     rows = [r for r in v.rows if not opts.get("--cell") or r.get("cell") == opts["--cell"]]
     if last:
         rows = rows[-last:]
@@ -638,7 +638,8 @@ def seed_rows(p, ctx, perturb=None, ages=None):
 def seed_img_rows(p, ctx):
     """Synthetic PASS rows that pass ImgTest2's refusal for the plan's images (contract 2): each
     of an image's binaries, at its digest, on its platform's cheapest cell (a stic cell for an
-    archiver, a holt cell for bko-holt).  No img: row: the image itself stays to be tested."""
+    archiver, a holt cell for bko-holt, a +rescue one for bko-rescue with its bko-holt).  No img:
+    row: the image itself stays to be tested."""
     pl = planmod.Planner(p.word, ctx)
     stamp = time.strftime("%Y%m%dT%H%M%SZ", time.gmtime())
     run, pv, out, seen = f"seed-{stamp}", ctx.copy_preview or {}, [], set()
@@ -653,6 +654,8 @@ def seed_img_rows(p, ctx):
                 if cell:
                     osn = "omnios" if plat == "illumos" and cell.startswith("stic:") else plat
                     cells.setdefault(cell, {})[f"{osn}/{name}"] = "sha256:" + hexd
+                    if name == "bko-rescue" and bins.get("bko-holt"):
+                        cells[cell][f"{plat}/bko-holt"] = "sha256:" + bins["bko-holt"]
             for cell, b in sorted(cells.items()):
                 k = canonical([cell, b])
                 if k in seen:
@@ -716,6 +719,18 @@ for s in (signal.SIGHUP, signal.SIGQUIT, signal.SIGTERM):
     signal.signal(s, signal.SIG_DFL)
 signal.signal(signal.SIGINT, signal.default_int_handler)
 tests, name, mode, sel = sys.argv[1], sys.argv[2], sys.argv[3], sys.argv[4:]
+# With T2_SELFTEST_TESTS (a file: gate:selftest's), a line of JSON there at the end: which of these
+# tests failed, and why others were skipped.  Out of the environment: a test's own runs aren't these.
+import atexit, collections, json, os
+to, r = os.environ.pop("T2_SELFTEST_TESTS", None), None
+def record(pid=os.getpid()):
+    if to and r is not None and os.getpid() == pid:
+        bad = {k: [t.id() for t, *_ in getattr(r, k)] for k in ("failures", "errors")}
+        bad["unexpected"] = [t.id() for t in r.unexpectedSuccesses]
+        line = dict(bad, dir=tests, file=name, mode=mode, run=r.testsRun, skipped=collections.Counter(str(w) for _, w in r.skipped))
+        fd = os.open(to, os.O_WRONLY | os.O_APPEND | os.O_CREAT, 0o644)
+        os.write(fd, (json.dumps(line) + "\n").encode())
+atexit.register(record)
 def flat(s):
     for t in s:
         if isinstance(t, unittest.TestSuite):

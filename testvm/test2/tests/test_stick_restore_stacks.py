@@ -1061,7 +1061,7 @@ class Ask(unittest.TestCase):
         text = SCRIPT.read_text()
         self.funcs = "".join(function(text, n) for n in (
             "key_test", "new_keyfile", "key_note", "key_bytes", "key_old", "key_given", "key_new", "ask_keys",
-            "token_words", "snap_text", "snapshot_list"))
+            "token_words", "printable", "snap_text", "part_info", "snapshot_list"))
         for h in ("h1", "h2"):
             (t / f"{h}.img").write_text("header")
             (t / f"{h}.img.pass").write_text(OLD)
@@ -1213,6 +1213,49 @@ hsize() {{ echo "$1 B"; }}
         self.assertEqual(r.stderr, "")
         got = [(x.split("\t")[0], x.split("\t")[5]) for x in r.stdout.splitlines()]
         self.assertEqual(got, [("0", "/"), ("1", "/"), ("2", "/mnt/bko-src"), ("3", "-"), ("4", "/run/bko-espx"), ("5", "/home")])
+
+    def test_snap_text_names_a_partition_left_empty(self):
+        # bko-stick-backup --leave-empty's tag (audit 2026-12-23 review, c979130b).
+        r = self.run_bash('snap_text 100 "left-empty:sda3,excluded:/srv"')
+        self.assertEqual(r.stdout.strip(), "(100 B, left empty: sda3, left out: /srv)")
+
+    def test_part_info_finds_each_partition_by_its_name(self):
+        lay = {"storage": {"disks": [
+            {"name": "sda", "logical_sector_size": 512, "partitions": [
+                {"name": "sda1", "number": 1, "sectors": 2048},
+                {"name": "sda3", "number": 3, "size_bytes": 1048576}]},
+            {"name": "nvme0n1", "partitions": [{"name": "nvme0n1p2", "number": 2, "sectors": 4096}]}]}}
+        (self.t / "layout.json").write_text(json.dumps(lay))
+        r = self.run_bash(f'part_info {self.t}/layout.json sda3 nvme0n1p2 sdz9; echo "NONE=$(part_info {self.t}/layout.json)"')
+        self.assertEqual(r.stdout.splitlines(), ["sda3\tsda\t3\t1048576", "nvme0n1p2\tnvme0n1\t2\t2097152",
+                                                 "sdz9\t-\t-\t0", "NONE="], r.stderr)
+
+    def test_the_confirm_screen_says_where_each_partition_left_empty_comes_back(self):
+        text = SCRIPT.read_text()
+        i = text.index("EMPTIED_WORDS=()\n")
+        end = 'done < <(part_info "$LAYOUT" ${EMPTIED[@]+"${EMPTIED[@]}"})\n'
+        block = text[i:text.index(end, i) + len(end)]
+        lay = {"storage": {"disks": [
+            {"name": "sda", "partitions": [{"name": "sda3", "number": 3, "size_bytes": 1048576}]},
+            {"name": "sdb", "partitions": [{"name": "sdb1", "number": 1, "size_bytes": 512}]},
+            {"name": "nvme0n1", "partitions": [{"name": "nvme0n1p2", "number": 2, "sectors": 4096}]}]}}
+        (self.t / "layout.json").write_text(json.dumps(lay))
+        r = self.run_bash(f"LAYOUT={self.t}/layout.json EMPTIED=(sda3 nvme0n1p2 sdz9 sdb1) SRCS=(sda nvme0n1) "
+                          f"TARGETS=(vdb nvme2n1)\n{block}" + 'printf "%s\\n" "${EMPTIED_WORDS[@]}"')
+        self.assertEqual(r.stdout.splitlines(), [
+            "The backup left its partition sda3 (1048576 B) empty (bko-stick-backup --leave-empty): /dev/vdb3 is made again with nothing restored in it.",
+            "The backup left its partition nvme0n1p2 (2097152 B) empty (bko-stick-backup --leave-empty): /dev/nvme2n1p2 is made again with nothing restored in it.",
+            "The backup left its partition sdz9 empty (bko-stick-backup --leave-empty): its layout names no such partition; nothing is restored in it.",
+            "The backup left its partition sdb1 (512 B) empty (bko-stick-backup --leave-empty): its disk sdb isn't restored.",
+        ], r.stderr)
+        # None left empty: no line, and no python run.
+        r = self.run_bash(f"LAYOUT={self.t}/nothing.json EMPTIED=() SRCS=(sda) TARGETS=(vdb)\n{block}" + 'echo "N=${#EMPTIED_WORDS[@]}"')
+        self.assertEqual(r.stdout.strip(), "N=0", r.stderr)
+        # The notice before the disks are chosen, and the confirm screen's lines.
+        self.assertIn('say "This backup left the partition $(printable "$p") empty (bko-stick-backup --leave-empty): '
+                      'it comes back with nothing restored in it."', text)
+        self.assertIn('for x in ${EMPTIED_WORDS[@]+"${EMPTIED_WORDS[@]}"}; do echo "$x"; done', text)
+        self.assertLess(text.index("\naccept_empty_words\n"), i)
 
     def test_token_words_luks1(self):
         r = self.run_bash('token_words cryptold luks1-keyslots:2 no')

@@ -123,3 +123,4 @@ that the diff, reversed, still applies).  OG2-12 (`ottergrind2.js`, docs) calls 
    gate:selftest's harness (`tree:testvm/og2/tests/*.py`), which is a layers.json edit. Proposed:
    decision 4's selftest harness lines go with the FAMILIES commit in Phase 2 (they re-key
    gate:selftest only, as decision 4 says); OG2-16 stays the only place new gate layers appear.
+   (Its `rescue` layer went in ahead of it, 2026-12-23, by the user's word.)

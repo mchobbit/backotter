@@ -1,7 +1,9 @@
 #!/usr/bin/env bash
 # The self-test of prep/fault-rpm.sh, prep/fault-btrfs.sh and the generated
 # prep/fault-microos-m1.sh and -m2.sh (the fault preps of the fsmeta/judge
-# comparisons, 2026-12-23), and their generator:
+# comparisons, 2026-12-23), and their generator; prep/fault-xfs-shrink.sh
+# (XFS-SHRINK's, which partitions, makes and shrinks a real XFS in a VM) is
+# only parsed here:
 #
 #   fault-prep-test.sh           no VM, no root, any host (the Mac too)
 #   fault-prep-test.sh --regen   writes prep/fault-microos-m1.sh and -m2.sh
@@ -79,7 +81,7 @@ for s in m1 m2; do
     fi
     chk "prep/fault-microos-$s.sh is current (--regen writes it)" cmp -s <(gen_microos $s "$P/microos-tu.sh" "$P/fault-btrfs.sh") "$P/fault-microos-$s.sh"
 done
-for f in fault-rpm fault-btrfs fault-microos-m1 fault-microos-m2; do
+for f in fault-rpm fault-btrfs fault-microos-m1 fault-microos-m2 fault-xfs-shrink; do
     chk "prep/$f.sh parses (sh -n)" sh -n "$P/$f.sh"
     ! command -v dash >/dev/null || chk "prep/$f.sh parses (dash -n)" dash -n "$P/$f.sh"
 done

@@ -158,7 +158,7 @@ line("FAIL" if why else "PASS", "the two tools' snapshots are node-identical",
      "; ".join(why)[:900] if why else f"{n} nodes at and below the backed-up path and the 4 above it (/mnt, the source's root, up1, up1/up2), identical")
 # Backup leaves the source alone.
 sa = js("src-after.cmp.json") or {}
-d = sa.get("differences", {})
+d = sa.get("differences", "no comparison (src-after.cmp.json)")
 line("FAIL" if d else "PASS", "backup leaves the source's metadata (atimes) alone", json.dumps(d)[:600] if d else "identical before and after both backups")
 # Restore over existing.
 bad = []

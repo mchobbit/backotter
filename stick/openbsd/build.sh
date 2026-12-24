@@ -251,8 +251,8 @@ fsck_clean() {
 # and a new DUID (D2): in the disklabel (the label editor's i, its other
 # lines checked to be the parent's) and in /etc/fstab, which mounts the root by
 # it, rewritten in place.  The MBR, the ESP and the boot code stay as they
-# are; the host writes config.img into its partition.  The release and the
-# test copy are each refreshed from their own parent, so TEST plays no part.
+# are; the host writes config.img into its partition.  Only the release image
+# is refreshed (the test copy is a copy of it), so TEST plays no part.
 refresh() {
     for f in backotter.json bko-holt refresh-lib.sh; do
         [ -e "in/$f" ] || die "no in/$f"

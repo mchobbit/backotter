@@ -133,6 +133,12 @@ What the script does:
   guest's own disk image.
 - It prints one line per checklist item: `PASS need: detail`, `FAIL need: detail`,
   or `LIMIT need: reason` (an OS or file system limit documented in BACKOTTER.md).
+- It judges only what the step it judges wrote. A recorder's or a comparison's
+  output goes before the step that writes it (or has a name of its own), and
+  one that isn't there, or whose tool ended with an error, is a FAIL that says
+  so (of `harness`, or of the need it was for), never a PASS. A list of faults
+  fetched from the guest ends with a line the check looks for: lost or cut
+  short, it would name no fault. testvm/test2/tests/test_stic_records.py.
 - It writes results.json and logs to `~/backotter-work/stictest1/GUEST/logs/`,
   outside the synced tree, or to `$STC_LOGS` if it is set. `$STC_LOGS`
   replaces that one guest's logs directory, so set it per guest. Most also

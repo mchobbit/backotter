@@ -110,11 +110,34 @@ class Dirty(stacks.LibBase):
         self.assertIn("WENT ON", self.dirty("vfat", rc=1))
 
 
+# findmnt -F T/src/etc/fstab -enPo SOURCE,TARGET,FSTYPE,OPTIONS and -nPo SOURCE,
+# as util-linux writes them: T/fstab's "SOURCE TARGET FSTYPE OPTIONS [SPEC]"
+# lines (fstab's \040 for a blank), SOURCE "-" for a tag no device here has
+# (-e evaluates it to nothing), SPEC the line's own device (default SOURCE);
+# -P's \xNN for ", \, $, ` and what isn't printable.
+FAKE_FSTAB = r"""
+import re, sys
+t, mode = sys.argv[1], sys.argv[2]
+def p(v):
+    v = re.sub(r"\\([0-7]{3})", lambda m: chr(int(m.group(1), 8)), v)
+    return "".join("\\x%02x" % ord(c) if c in '"\\$`' or not c.isprintable() else c for c in v)
+for line in open(t + "/fstab"):
+    f = line.split()
+    if not f:
+        continue
+    src, spec = f[0], (f[4] if len(f) > 4 else f[0])
+    if mode == "-nPo":
+        print('SOURCE="%s"' % p(spec))
+    else:
+        print('SOURCE="%s" TARGET="%s" FSTYPE="%s" OPTIONS="%s"' % ("" if src == "-" else p(src), p(f[1]), p(f[2]), p(f[3])))
+"""
+
+
 class Fakes(stacks.LibBase):
     """lsblk, findmnt, mount, umount, blockdev and dumpe2fs as files say:
     T/fstype ("DEV FSTYPE"), T/parent ("DEV DISK"), T/fstab ("SOURCE TARGET
-    FSTYPE OPTIONS", findmnt -F's evaluated lines), T/mounts ("DEV DIR" for
-    each mount); each mount's line, and whether DEV was read-only then
+    FSTYPE OPTIONS [SPEC]", findmnt -F's lines: FAKE_FSTAB), T/mounts ("DEV
+    DIR" for each mount); each mount's line, and whether DEV was read-only then
     (blockdev's flag), in T/calls."""
 
     def setUp(self):
@@ -142,11 +165,15 @@ esac
 case "$1 $2" in
 "-rn -S") grep -q "^$3 " {t}/mounts ;;
 "-rn -o") [[ "$3 $4" == "TARGET -S" ]] && awk -v d="$5" '$1 == d {{ print $2 }}' {t}/mounts ;;
-"-F {t}/src/etc/fstab") [[ $4 == *OPTIONS ]] && cat {t}/fstab || cut -d' ' -f1-3 {t}/fstab ;;
+"-F {t}/src/etc/fstab") case "$3 $4" in
+    "-enPo SOURCE,TARGET,FSTYPE,OPTIONS" | "-nPo SOURCE") exec python3 {t}/fake-fstab.py {t} "$3" ;;
+    *) exit 1 ;;
+    esac ;;
 "-R -nro") awk -v d="$4" '$2 == d || index($2, d "/") == 1 {{ print $1 }}' {t}/mounts ;;
 *) exit 1 ;;
 esac
 """)
+        (t / "fake-fstab.py").write_text(FAKE_FSTAB)
         exe(t / "bin" / "mount", f"""#!/bin/bash
 dev=${{@: -2:1}} dir=${{@: -1}}
 f={t}/ro/${{dev//\\//_}}
@@ -194,6 +221,13 @@ class ReadOnly(Fakes):
         (self.t / "src" / "etc" / "fstab").write_text("# the fake findmnt reads T/fstab\n")
         self.put("fstab", *fstab)
         return self.run_bash('INTERNAL=(vda)\nmount_installed /dev/vda2\necho "RO=$(cat $RUN/ro-parts)"\n' + more)
+
+    @unittest.skipUnless(BLK, "needs a block device's path (only fakes touch it)")
+    def test_a_mount_point_with_a_blank_is_mounted(self):
+        (self.t / "src" / "mnt" / "my disk").mkdir(parents=True)
+        r = self.mounted([f"{BLK} /mnt/my\\040disk vfat umask=0077"])
+        self.assertIn("REASON=\n", r.stdout, r.stdout + r.stderr)
+        self.assertTrue(self.calls()[-1].endswith(f"{BLK} {self.t}/src/mnt/my disk RO"), self.calls())
 
     @unittest.skipUnless(BLK, "needs a block device's path (only fakes touch it)")
     def test_mount_installed_sets_each_device_read_only_first(self):
@@ -291,6 +325,86 @@ class MissingDevice(Fakes):
                 out = self.mount(f"/dev/mapper/home /home ext4 {opts}")
                 self.assertIn("WENT ON", out)
                 self.assertIn("fstab: not mounting /home", out)
+
+    def test_a_tag_no_device_has_is_a_device_not_here(self):
+        # Audit 2026-12-23 review (278e1742): findmnt -e leaves SOURCE empty for a
+        # UUID=, LABEL=, PARTUUID= or PARTLABEL= no device here has; -r wrote it
+        # as nothing, and read took the mount point for the device: a nofail USB
+        # disk's line stopped every plain backup.
+        out = self.mount("- /mnt/usbbackup ext4 defaults,nofail UUID=0a0b-usb")
+        self.assertIn("WENT ON", out)
+        self.assertIn("fstab: not mounting /mnt/usbbackup (UUID=0a0b-usb isn't here; the installed system doesn't "
+                      "need it to boot: defaults,nofail)", out)
+        self.put("mounts")
+        out = self.mount("- /data xfs defaults LABEL=data")
+        self.assertIn("REASON=fstab: /data's device LABEL=data isn't here", out)
+        self.assertNotIn("WENT ON", out)
+
+    def test_a_stale_swap_tag_goes_on(self):
+        out = self.mount("- none swap sw UUID=0000-gone", "- none swap sw PARTLABEL=swap2")
+        self.assertIn("WENT ON", out)
+        self.assertIn("fstab: not mounting none (swap)", out)
+        self.assertNotIn("can't find the device", out)
+
+    def test_a_random_key_tmp_goes_on(self):
+        # A /tmp the installed system keys afresh from /dev/urandom at each boot
+        # is never opened on the stick, and holds nothing to back up (its
+        # partition is refuse_unmounted's, random_key_dev).
+        tab = "ctmp PARTUUID=0a1b2c3d-03 /dev/urandom tmp,cipher=aes-xts-plain64\nhome PARTUUID=0a1b2c3d-04 none luks\n"
+        stacks_put(self.t / "src", {"etc/crypttab": tab})
+        out = self.mount("/dev/mapper/ctmp /tmp ext4 defaults")
+        self.assertIn("WENT ON", out)
+        self.assertIn("fstab: not mounting /tmp (/dev/mapper/ctmp: a mapping made anew from a random key at each boot "
+                      "(the installed system's crypttab): nothing to back up)", out)
+        # A passphrase's (luks, not opened here) still stops it.
+        self.put("mounts")
+        out = self.mount("/dev/mapper/home /home ext4 defaults")
+        self.assertIn("REASON=fstab: /home's device /dev/mapper/home isn't here", out)
+        # OpenRC's dmcrypt (Gentoo, Alpine, Artix), by udev's name too.
+        (self.t / "src" / "etc" / "crypttab").unlink()
+        stacks_put(self.t / "src", {"etc/conf.d/dmcrypt": "target=crypt-tmp\nsource='/dev/vda5'\noptions='-c aes -d /dev/urandom'\n"})
+        self.put("mounts")
+        out = self.mount("/dev/disk/by-id/dm-name-crypt-tmp /tmp ext4 defaults")
+        self.assertIn("WENT ON", out)
+        self.assertIn("(its /etc/conf.d/dmcrypt): nothing to back up)", out)
+
+    def test_an_fstab_findmnt_cant_write_so_stops_it(self):
+        self.put("fstype", "/dev/vda2 ext4")
+        (self.t / "src" / "etc").mkdir(exist_ok=True)
+        (self.t / "src" / "etc" / "fstab").write_text("# the fake findmnt reads T/fstab\n")
+        self.put("fstab", "/dev/vda3 /home ext4 defaults")
+        (self.t / "fake-fstab.py").write_text('import sys\nprint(\'SOURCE="/dev/vda3" TARGET="/home"\')\n')
+        out = self.run_bash('INTERNAL=(vda)\nmount_installed /dev/vda2\necho WENT ON').stdout
+        self.assertIn(f"REASON=fstab: findmnt -F {self.t}/src/etc/fstab -P gave a line bko-stick-backup can't read", out)
+        self.assertNotIn("WENT ON", out)
+
+
+@unittest.skipUnless(BASH, "needs bash")
+class FstabLines(Fakes):
+    """fstab_lines: findmnt -P's fields, an empty one kept, each line's own
+    device beside the one here, one mount point before those under it."""
+
+    def lines(self, *fstab):
+        (self.t / "src" / "etc").mkdir(exist_ok=True)
+        (self.t / "src" / "etc" / "fstab").write_text("# the fake findmnt reads T/fstab\n")
+        self.put("fstab", *fstab)
+        r = self.run_bash('fstab_lines "$SRC/etc/fstab" | tr "\\037" "|"')
+        return r.stdout.split("REASON=")[0].splitlines()
+
+    def test_fields(self):
+        self.assertEqual(self.lines("/dev/vda3 /boot/efi vfat umask=0077 PARTUUID=0a-01",
+                                    "- /mnt/x ext4 defaults,nofail UUID=1",
+                                    "/dev/vda2 /boot ext4 defaults UUID=2"), [
+            "/boot|/dev/vda2|UUID=2|ext4|defaults",
+            "/boot/efi|/dev/vda3|PARTUUID=0a-01|vfat|umask=0077",
+            "/mnt/x||UUID=1|ext4|defaults,nofail"])
+        self.assertEqual(self.lines(), [])
+
+    def test_escapes_kept_for_printf(self):
+        # A blank in a mount point (fstab's \040) is as it is in -P; a quote,
+        # a backslash or a $ is \xNN, which mount_installed's printf %b undoes.
+        out = self.lines('/dev/vda3 /srv/my\\040disk ext4 defaults', '/dev/vda4 /srv/a"$b ext4 x')
+        self.assertEqual(out, ["/srv/a\\x22\\x24b|/dev/vda4|/dev/vda4|ext4|x", "/srv/my disk|/dev/vda3|/dev/vda3|ext4|defaults"])
 
 
 @unittest.skipUnless(BASH, "needs bash")
@@ -415,6 +529,48 @@ echo "${{m:-$2}}"
                 out = self.refuse(["/dev/vda1 - " + pt, "/dev/vda2 ext4 x"], [self.src("/dev/vda2")])
                 self.assertIn("WENT ON", out)
 
+    def test_a_type_that_holds_no_filesystem_is_said(self):
+        out = self.refuse(["/dev/vda1 - 21686148-6449-6E6F-744E-656564454649", "/dev/vda2 ext4 x", "/dev/vda5 - 0x5"],
+                          [self.src("/dev/vda2")])
+        self.assertIn("WENT ON", out)
+        self.assertIn("/dev/vda1: no filesystem, as its type (BIOS boot, 21686148-6449-6e6f-744e-656564454649) holds "
+                      "none: nothing to back up", out)
+        self.assertIn("/dev/vda5: no filesystem, as its type (an extended partition's container, 0x5) holds none", out)
+
+    def test_refuse_nosig_alone_for_the_e6_path(self):
+        # E6 (an ESP the installed system never mounts): bko-holt source open
+        # passes over a partition with no signature in silence, so the run
+        # checks those first, while the installed system is mounted; a
+        # filesystem it doesn't mount is source open's to refuse.
+        parts = ["/dev/vda1 vfat c12a7328-f81f-11d2-ba4b-00a0c93ec93b", "/dev/vda2 ext4 x", "/dev/vda3 - 0x83",
+                 "/dev/vda4 ext4 x"]
+        self.put("parts", *parts)
+        r = self.run_bash('INTERNAL=(vda)\nrefuse_nosig "WHY"\necho WENT ON')
+        self.assertIn("REASON=/dev/vda3 holds no filesystem", r.stdout)
+        self.assertIn("; WHY", r.stdout)
+        self.assertNotIn("WENT ON", r.stdout)
+        self.put("parts", *(parts[:2] + parts[3:]))
+        r = self.run_bash('INTERNAL=(vda)\nLEAVE_EMPTY=()\nrefuse_nosig "WHY"\necho WENT ON')
+        self.assertIn("WENT ON", r.stdout, r.stdout + r.stderr)
+        text = stacks.SCRIPT.read_text()
+        i = text.index("        if unmounted_esps; then\n")
+        e6 = text[i:text.index("            open_stacked\n", i)]
+        self.assertIn('refuse_nosig "$THIS backs up only what the installed system mounts"\n            release_src', e6)
+
+    def test_the_hint_says_where_to_type_it(self):
+        # Audit 2026-12-23 review: the console's backup (menu item 5, the boot
+        # entry's run) takes no options; --leave-empty is typed in its Shell.
+        text = stacks.SCRIPT.read_text()
+        self.assertIn('LEAVE_EMPTY_HINT="if it holds nothing to keep (never formatted, a leftover), this backs up the '
+                      'rest when typed in the stick\'s Shell (menu item 1), and a restore makes the partition again '
+                      'with nothing in it: bko-stick-backup --leave-empty"', text)
+        console = (stacks.BIN.parent.parent / "lib" / "backotter" / "console").read_text()
+        self.assertIn('echo "  1) Shell"', console)
+        self.assertIn("1) bash --login ;;", console)
+        # Tagged left-empty:NAME, the kernel's name, beside excluded: and degraded:.
+        self.assertIn('for p in ${LEFT_EMPTY[@]+"${LEFT_EMPTY[@]}"}; do\n    opts+=(--tag "left-empty:${p#/dev/}")\n'
+                      '    SNAPOPTS+=(--tag "left-empty:${p#/dev/}")\ndone\n', text)
+
     def test_the_user_may_leave_one_empty(self):
         parts = ["/dev/vda2 ext4 x", "/dev/vda3 - 0x83", "/dev/vda4 - 0x83"]
         hint = 'LEAVE_EMPTY_HINT="if so, --leave-empty:"\n'
@@ -429,6 +585,34 @@ echo "${{m:-$2}}"
         out = self.refuse(["/dev/vda2 ext4 x", "/dev/vda3 ext4 x"], [self.src("/dev/vda2")],
                           more="LEAVE_EMPTY=(/dev/vda3)\n")
         self.assertIn("REASON=/dev/vda3 (ext4) isn't mounted by the installed system", out)
+
+
+@unittest.skipUnless(BASH, "needs bash")
+class LastLine(stacks.LibBase):
+    """The PASS line names what wasn't backed up: a folder excluded and a
+    partition left empty, both when both (audit 2026-12-23 review)."""
+
+    def last(self, excl, empty):
+        text = stacks.SCRIPT.read_text()
+        i = text.index("        PASS)\n            if [[ ${#EXCL[@]} -gt 0 && ${#LEFT_EMPTY[@]} -gt 0 ]]; then")
+        block = text[text.index("            if", i):text.index("            [[ $POWEROFF == yes ]]", i)]
+        fns = stacks.function(text, "excl_text")
+        exe(self.t / "bin" / "lsblk", '#!/bin/bash\necho 4294967296\n')
+        r = self.run_bash(fns + f"EXCL=({excl}) LEFT_EMPTY=({empty}) GAPS=()\n{block}")
+        return r.stdout.split("REASON=")[0].strip()
+
+    def test_both(self):
+        out = self.last("/home", "/dev/vda3")
+        self.assertIn("Done, but /home", out)
+        self.assertIn("NOT backed up (back it up separately), and /dev/vda3 (4.0 GiB) was NOT backed up "
+                      "(--leave-empty: a restore makes it again with nothing restored in it).", out)
+
+    def test_each_alone(self):
+        self.assertIn("NOT backed up.  Back it up separately.", self.last("/home", ""))
+        self.assertNotIn("vda3", self.last("/home", ""))
+        self.assertEqual(self.last("", "/dev/vda3 /dev/vda4"), "Done, but /dev/vda3 (4.0 GiB) and /dev/vda4 (4.0 GiB) were "
+                         "NOT backed up (--leave-empty): a restore makes it again with nothing restored in it.")
+        self.assertEqual(self.last("", ""), "Done: the backup is checked.  You can shut down and remove the stick.")
 
 
 @unittest.skipUnless(BASH, "needs bash")

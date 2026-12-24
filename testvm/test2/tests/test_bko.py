@@ -834,7 +834,7 @@ class TestSweep(Base):
         run, sw = self.sweep_doc()
         self.assertFalse(sw["complete"])
         self.assertTrue(any(want in m for m in sw["missing"]), sw["missing"])
-        self.assertIsNone(runmod.last_sweep(self.w.mac))     # an incomplete sweep doesn't count
+        self.assertIsNone(runmod.last_sweep(self.w.mac).get("t"))     # an incomplete sweep doesn't count
         return sw
 
     def test_incomplete_for_each_stop_kind(self):
@@ -1318,7 +1318,7 @@ class TestFixes(Base):
         sw = runmod.read_json(os.path.join(self.w.mac, "runs", run, "sweep.json"))
         self.assertFalse(sw["complete"])
         self.assertTrue(any("holt:debian12" in m for m in sw["missing"]), sw["missing"])
-        self.assertIsNone(runmod.last_sweep(self.w.mac))
+        self.assertIsNone(runmod.last_sweep(self.w.mac).get("t"))
 
     def test_a_report_without_a_stop_but_an_unrun_cell_isnt_0(self):
         run, doc = self.crash("BkoTest2 rel4", {"holt": self.dies_after_plan("holt")})

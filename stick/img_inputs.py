@@ -1119,11 +1119,14 @@ def provenance(a):
                   "test_image_id": (pv.get("test") or {}).get("image_id"),
                   "provenance_sha256": sha256_file(ppath), "mode": pv.get("mode"),
                   "built": pv.get("built")}
+    # img-one.sh's pair check (img_pair.py): what the release image and the test copy differ in, by their
+    # SHA-256.  Null: not checked, which img_publish.py refuses.
+    pair = read_json(os.path.join(d, "pair.json"))
     doc = {
         "schema": SCHEMA, "platform": a.platform, "mode": mode,
         "built": {"host": socket.gethostname().split(".")[0], "when": when, "run": a.run or None,
                   "stick_commit": commit, "stick_dirty": dirty},
-        "release": release, "test": test,
+        "release": release, "test": test, "pair": pair,
         "base": {"digest": now["base"]["digest"], "inputs": now["base"]["inputs"],
                  "os_epoch": epoch, "os_manifest": manifest,
                  "trees": trees},

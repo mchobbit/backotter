@@ -691,7 +691,7 @@ const COLUMNS: [&str; 17] = [
 ];
 
 #[test]
-#[ignore]
+#[ignore = "needs BKO_HOLT_CORPUS_RAW and BKO_HOLT_CORPUS_OUT"]
 fn corpus_build() {
     let (Some(raw), Some(out)) = (
         std::env::var_os("BKO_HOLT_CORPUS_RAW"),

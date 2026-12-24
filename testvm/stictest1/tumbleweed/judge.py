@@ -117,7 +117,7 @@ line("FAIL" if status.get("nodes") != "0" or n < 50 else "PASS", "the two tools'
      ("; ".join(x.strip()[:300] for x in nd.splitlines())[:1200] if status.get("nodes") != "0" else f"{n} nodes at and below the backed-up path, identical") if n >= 50 else f"only {n} nodes decoded: {rd('nodes-restic.err')[:300]}")
 # Backup leaves the source alone.
 sa = js("src-after.cmp.json") or {}
-d = sa.get("differences", {})
+d = sa.get("differences", "no comparison (src-after.cmp.json)")
 line("FAIL" if d else "PASS", "backup leaves the source's metadata (atimes) alone", json.dumps(d)[:600] if d else "identical before and after both backups")
 # Restore over existing.
 bad = []
@@ -151,6 +151,7 @@ if FS == "btrfs":
         for l in rd(f"{d}.btrfs").splitlines():
             f = l.split()
             if f and sb.get(f[0]) != f[1:]: bad.append(f"{NAMES[d]}: {f[0]} {f[1:]} (source {sb.get(f[0])})")
+        if len(rd(f"{d}.btrfs").splitlines()) < len(sb): bad.append(f"{NAMES[d]}: no full listing")
     if not sb: bad.append("no source listing")
     line("FAIL" if bad else "PASS", "btrfs per-file options: compression property (zstd, zstd:5, lzo, zlib, dir inheritance), c, m, C (nocow, dir inheritance)",
          "; ".join(bad)[:900] if bad else f"{len(sb)} files: flags and btrfs.compression as the source's in 4 directions ({', '.join(k + '=' + '/'.join(v) for k, v in list(sb.items())[:5])}...)")

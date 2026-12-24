@@ -652,15 +652,17 @@ for h in json.loads(read("layout.json")).get("storage", {}).get("luks_headers") 
 if not os.path.exists(os.path.join(sys.argv[1], sys.argv[2])):
     read("baseline/manifest.tsv")' "$1" "$LEFT_OUT" 2>&1
 }
-# save_run RUN [QUIET]: copy runs/RUN, but its restores and any repository, to
-# SAVED/RUN.  In a subshell: it sets the umask and a trap, and dies.  Over
+# save_run RUN [QUIET]: copy runs/RUN, but any repository and its restores, to
+# SAVED/RUN; of a restore, only its strict.txt, which no later boot or run
+# could make again.  Over a copy that is the same, those it hasn't are added.
+# In a subshell: it sets the umask and a trap, and dies.  Over
 # BS1_SAVE_LIMIT MiB (512; the largest by 2026-12-13, Bazzite's, is 328, nearly
 # all manifest.tsv, which verify needs and a restore doesn't), without
 # baseline's files of 1 MiB or more (exit 94, and LEFT_OUT in the copy).  The
 # list is whole before tar has it: find's failure alone is no copy.  QUIET:
 # no word on a run that needs none (exit 95).  No single quote in what goes to on_drive.
 save_run() {
-    local run=$1 limit=${BS1_SAVE_LIMIT:-512} cmd why other st=(0 0)
+    local run=$1 limit=${BS1_SAVE_LIMIT:-512} cmd why other f st=(0 0)
     run_name "$run"
     [[ $limit =~ ^[1-9][0-9]*$ ]] || die "BS1_SAVE_LIMIT is MiB, not \"$limit\""
     umask 077
@@ -679,7 +681,8 @@ save_run() {
             l=\$(rec \\( ! -path \"./baseline/*\" -o -size -2048 \\) -print) || exit 1
             ok=94
         fi
-        printf \"%s\\n\" \"\$l\" | tar -cf - -T - || exit 1
+        { printf \"%s\\n\" \"\$l\"
+          for s in ./restores/*/strict.txt; do [ ! -f \"\$s\" ] || echo \"\$s\"; done; } | tar -cf - -T - || exit 1
         exit \$ok"
     on_drive "$cmd" </dev/null | tar -xf - -C "$part" 2>"$STATE/save-run.err" || st=("${PIPESTATUS[@]}")
     if [[ ${st[0]} -eq 95 ]]; then
@@ -697,7 +700,13 @@ save_run() {
         echo "backshot1: $run has no baseline/unlock.txt (a backup older than unlocking from the drive, or it is lost): cycle won't take it" >&2
     { find "$part" -type d -exec chmod 700 {} + && find "$part" -type f -exec chmod 600 {} +; } || die "can't set the modes in $part"
     if [[ -e $SAVED/$run ]]; then
-        if diff -r "$part" "$SAVED/$run" >/dev/null 2>&1; then
+        if diff -r -x restores "$part" "$SAVED/$run" >/dev/null 2>&1; then
+            for f in "$part"/restores/*/strict.txt; do
+                f=${f#"$part/"}
+                [[ -f $part/$f && ! -e $SAVED/$run/$f ]] || continue
+                { mkdir -p "$SAVED/$run/${f%/*}" && mv "$part/$f" "$SAVED/$run/$f"; } || die "can't add $f to $SAVED/$run"
+                echo "backshot1: $f added to $run's record" >&2
+            done
             echo "backshot1: $run's record is saved already, the same: $SAVED/$run" >&2
             return 0
         fi
@@ -730,7 +739,8 @@ UNSAVED="If phase 1 passes, its record isn't saved here (with a network reposito
 # put_run RUN: SAVED/RUN back on the drive, whole or not at all: unpacked
 # beside its place, and moved there only once both ends of the stream are
 # known to have finished.  A tar that gets a cut stream, or one whose sender
-# skipped a file, can end well.
+# skipped a file, can end well.  Not its restores' strict.txt: on the drive, a
+# directory in restores/ says that one was made (bs1-list, bs1-verify).
 put_run() {
     local run=$1 why cmd st=(0 0)
     run_name "$run"
@@ -740,7 +750,7 @@ put_run() {
         [ ! -e \"\$r\" ] || exit 98
         umask 077; rm -rf \"\$t\"
         mkdir -p \"\$t\" && tar -xof - -C \"\$t\" && sync || { rm -rf \"\$t\"; exit 1; }"
-    COPYFILE_DISABLE=1 tar -cf - -C "$SAVED/$run" . | on_drive "$cmd" || st=("${PIPESTATUS[@]}")
+    COPYFILE_DISABLE=1 tar -cf - --exclude ./restores -C "$SAVED/$run" . | on_drive "$cmd" || st=("${PIPESTATUS[@]}")
     [[ ${st[1]} -ne 98 ]] || die "the drive has runs/$run already: nothing done"
     if [[ ${st[0]} -ne 0 || ${st[1]} -ne 0 ]]; then
         # The drive's side takes its own failure away, and the next put-run
@@ -952,7 +962,8 @@ stage_tree() {
     mkdir -p "$t/bin" "$t/runs" "$t/keys"
     chmod 700 "$t/keys"
     cp "$here"/bs1-{common,common-freebsd,lane,backup,restore,verify,manifest,ostree,abroot,steamos,sysupdate,adopt,luks,unlock-key,list,to-stick,efi,hold,xcheck,zimaos,tools,tools-check} "$here/bs1-deepin" "$here/../../ostree_paths.py" "$t/"
-    cp "$here/../../holttest1d/judge.py" "$t/"     # bs1-manifest's, on KDE Linux (kdelinux_path)
+    cp "$here/bs1-layout" "$t/"         # bs1-verify's layout comparison
+    cp "$here/../../holttest1d/judge.py" "$t/"     # bs1-layout's; and bs1-manifest's, on KDE Linux (kdelinux_path)
     cp "$here/bs1-rustic" "$t/"         # a network repository's archiver
     [[ -z $STICK_SWITCH ]] || cp "$here/bs1-stick-switch" "$t/"
     cp "$conf" "$t/bs1.conf"
@@ -1025,7 +1036,7 @@ tar_tree() {
 # (test_bs1_drive_check.py compares them).
 stage_list() {
     local kind=$1 tools=$2 b
-    local s=(common backup restore verify manifest ostree abroot steamos sysupdate adopt luks unlock-key list to-stick efi hold xcheck zimaos deepin rustic)
+    local s=(common backup restore verify manifest ostree abroot steamos sysupdate adopt luks unlock-key list to-stick efi hold xcheck zimaos deepin layout rustic)
     [[ $kind == scp ]] || s+=(common-freebsd lane tools tools-check)
     [[ -z $STICK_SWITCH && $kind != all ]] || s+=(stick-switch)
     for b in "${s[@]}"; do echo "bs1-$b $here/bs1-$b"; done
@@ -1818,10 +1829,11 @@ stage)
     on_host "mkdir -p '$d/backshot1/bin' '$d/backshot1/runs' '$d/backshot1/keys'; chmod 700 '$d/backshot1/keys'; rm -f '$d/backshot1/SHA256SUMS'"
     scp -q "${OPTS[@]}" "$here"/bs1-{common,backup,restore,verify,manifest,ostree,abroot,steamos,sysupdate,adopt,luks,unlock-key,list,to-stick,efi,hold,xcheck,zimaos} "root@$HOST:$d/backshot1/"
     scp -q "${OPTS[@]}" "$here/bs1-deepin" "root@$HOST:$d/backshot1/"   # deepin 25's records and checks (not in the list above: each rehearsal has a copy of it)
+    scp -q "${OPTS[@]}" "$here/bs1-layout" "root@$HOST:$d/backshot1/"   # bs1-verify's layout comparison
     scp -q "${OPTS[@]}" "$here/bs1-rustic" "root@$HOST:$d/backshot1/"   # a network repository's archiver
     [[ -z $STICK_SWITCH ]] || scp -q "${OPTS[@]}" "$here/bs1-stick-switch" "root@$HOST:$d/backshot1/"
     scp -q "${OPTS[@]}" "$here/../../ostree_paths.py" "root@$HOST:$d/backshot1/"   # bs1-manifest's and bs1-ostree's
-    scp -q "${OPTS[@]}" "$here/../../holttest1d/judge.py" "root@$HOST:$d/backshot1/"   # bs1-manifest's, on KDE Linux
+    scp -q "${OPTS[@]}" "$here/../../holttest1d/judge.py" "root@$HOST:$d/backshot1/"   # bs1-layout's; and bs1-manifest's, on KDE Linux
     scp -q "${OPTS[@]}" "$conf" "root@$HOST:$d/backshot1/bs1.conf"
     scp -q "${OPTS[@]}" "$tools/bko-holt" "$tools/rustic-bko" "root@$HOST:$d/backshot1/bin/"
     scp -q "${OPTS[@]}" "$KEYS/id_ed25519.pub" "root@$HOST:$d/backshot1/keys/authorized_keys"

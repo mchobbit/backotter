@@ -197,10 +197,14 @@ holt	holt:pclinuxos-bios+reformat-ext4	6.93	416	0.00	17.24	pclinuxos.md PC6: cho
 holt	holt:debian13-stack+degraded	4.65	279	0.00	-	test2.md HoltTest2All: degraded x 4.65 (r3all's mean per guest)
 holt	holt:ubuntu26-raid+degraded	4.65	279	0.00	-	test2.md HoltTest2All: degraded x 4.65 (r3all's mean per guest)
 gate	gate:holt	0.00	360	0.00	-	contract 4 T3.1 (6 min)
+gate	gate:rescue	0.00	330	0.00	-	clementi, idle, 2026-12-23: 329 s (rescue-test.sh by hand)
+gate	gate:holt-root	0.00	80	0.00	-	cage, idle, 2026-12-23: 78 s (holt-root.sh by hand), its guest up for 40 of them
 gate	gate:fork:restic	0.00	530	0.50	-	cheap.md (a): 97 s warm, 8.8 min for new trees; T3.3a <= 1.0 GB
 gate	gate:fork:rustic_core	0.00	530	0.50	-	cheap.md (a): 8.8 min for new trees; T3.3b <= 1.5 GB for two
 gate	gate:fork:rustic	0.00	530	0.50	-	cheap.md (a): 8.8 min for new trees; T3.3b <= 1.5 GB for two
 gate	gate:fork-root:restic	0.00	120	0.00	-	cheap.md (d) F: about 2 min warm
+gate	gate:fork-root:rustic_core	0.00	60	0.00	-	clementi, 2026-12-23: 4 s after fork:rustic_core's run there; a cold build adds about 200 s
+gate	gate:fork-race:restic	0.00	130	0.50	-	cage, 2026-12-23: 123 s with nothing of the race build cached
 gate	gate:bin:abi	0.00	30	0.00	-	cheap.md (d) I: seconds
 gate	gate:bin:static	0.00	30	0.00	-	cheap.md (d) I: seconds
 gate	gate:bin:version	0.00	60	0.00	-	cheap.md (d) I: seconds
@@ -354,6 +358,15 @@ holt	holt:dragonfly6+img	15.38	922	0.00	-	test2.md ImgTest2 Cost: the panel's fi
 holt	holt:omnios60+img	5.62	337	0.00	-	test2.md ImgTest2 Cost: the panel's figure
 holt	holt:oi2610+img	5.63	338	0.00	-	openindiana.md: as holt:omnios58+img (the panel's figure), until measured (est.)
 holt	holt:haiku6+img	3.35	201	0.00	-	test2.md ImgTest2 Cost: the panel's figure
+holt	holt:debian13+rescue	2.42	145	0.00	-	peaks.tsv: debian13-rescue PASS, run bb12c on chopin, 12-22
+holt	holt:freebsd15+rescue	6.33	380	0.00	-	peaks.tsv: freebsd15-rescue PASS, run rt16a on cinqcent, 12-20
+holt	holt:netbsd11+rescue	5.05	303	0.00	-	peaks.tsv: netbsd11-rescue PASS, run rt16a on chopin, 12-20
+holt	holt:openbsd8+rescue	4.73	284	0.00	-	peaks.tsv: openbsd8-rescue PASS, run rt16a on cage, 12-20
+holt	holt:dragonfly6+rescue	16.80	1008	0.00	-	peaks.tsv: dragonfly6-rescue PASS, run rt16a on clementi, 12-20
+holt	holt:omnios60+rescue	21.43	1286	0.00	-	peaks.tsv: omnios60-rescue PASS, run rt16a on cinqcent, 12-20
+holt	holt:haiku6+rescue	5.18	311	0.00	-	peaks.tsv: haiku6-rescue PASS, run rt21a on cinqcent, 12-20
+holt	holt:debian13-stack+json	5.05	303	0.00	6.10	peaks.tsv and the ledger: debian13-stack-json PASS, run rt10jr2 on chopin, 11-24; gb_disk its RAM-disk peak
+holt	holt:freebsd15-geli+json	7.32	439	0.00	1.70	peaks.tsv and the ledger: freebsd15-geli-json PASS, run rt10jr2 on cinqcent, 11-24; gb_disk its RAM-disk peak
 holt	holt:endeavouros	4.00	240	0.00	-	contract: about one Linux source, 11-09
 holt	holt:endeavouros-grub	4.00	240	0.00	-	contract: about one Linux source, 11-09
 holt	holt:manjaro	4.00	240	0.00	-	contract: about one Linux source, 11-09

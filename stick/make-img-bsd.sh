@@ -59,7 +59,9 @@
 #                   assemble also backotter.json and config.img (marker.py's),
 #                   and refresh-lib.sh (from stick/bsd/), which room and
 #                   refresh source.  TEST=1 in its environment for --test
-#                   (shorter boot menus).
+#                   (shorter boot menus), an image built by hand for
+#                   boot-test.py: img-one.sh's test copy is made from the
+#                   release image instead (stick/img_pair.py).
 #   checks.sh, config-checks.sh
 #                   boot-test.py --platform PLATFORM's checks.
 #
@@ -84,7 +86,7 @@
 # VM is up and once the image is out, and a different one refuses the build.
 # fetch's MEDIA go to img-media/PLATFORM/MEDIA (the base digest's media).  With
 # BKO_TREE_OUT, `build.sh list`'s tar becomes that file, the tree listing
-# (img_inputs.py tree-list); a listing that fails is said, and the image stands.
+# (img_inputs.py tree-list); a listing that fails or is empty fails the build.
 #
 # With BKO_ROOM_OUT, `build.sh room`'s line becomes that file, a JSON object
 # (free_kib, total_kib, bins_kib: provenance's room); a full build whose free
@@ -370,8 +372,8 @@ if [[ -n ${BKO_TREE_OUT:-} ]]; then
         mv "$BKO_TREE_OUT.part" "$BKO_TREE_OUT"
         echo "Listed $(wc -l <"$BKO_TREE_OUT") entries of the image's file systems in $BKO_TREE_OUT"
     else
-        rm -f "$BKO_TREE_OUT.part"
-        echo "make-img-bsd: the image's tree listing failed (build.sh list); the image stands" >&2
+        rm -f "$BKO_TREE_OUT.part" "$OUT_IMG.part"
+        die "the image's tree listing failed (build.sh list)"
     fi
 fi
 ssh_vm "rm -rf $rdir"

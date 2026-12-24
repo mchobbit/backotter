@@ -22,7 +22,8 @@
 # and HT_BULK (globs in R a pass deletes) and HT_ZIP (files in R a pass
 # compresses) before ht_begin.
 # It may define ht_release (its own mounts), which ht_end calls before the
-# lib releases the rest.  The calls, in order: ht_paths; the driver's own
+# lib releases the rest, and harness (bad, for a FAIL that is the harness's),
+# which ht_harness calls.  The calls, in order: ht_paths; the driver's own
 # refusals; ht_require; ht_seed PATTERN...; ht_begin; ht_rustic_take PLAT; the
 # header say; ht_manifest [FILE...]; for each phase ht_phase_start P, phase_P,
 # ht_phase_end P; ht_summary; the RESULT say and the exit.  The lib sets R, K,
@@ -49,7 +50,8 @@
 # or refuse; 0: /bkoscratch), HT_CLEAN (0: leave R as it is), HT_RESERVE_PID
 # (the ledger PID of a reservation that outlives the run, read instead of the
 # ancestors'), HT_KEEP, HT_RUSTIC, HT_ROUND, HT_BKO_BIN, HT_FAIL_AT (a test
-# hook: a FAIL after that phase), HT_STALL_MIN (minutes of no progress that
+# hook: a FAIL after that phase), HT_OVERLAP (0: the parts of a phase that can
+# run at once run in turn: ht_overlap), HT_STALL_MIN (minutes of no progress that
 # stop a stage; 0: never; unset: ht_stall_sec's defaults; a run's Test2 row
 # with it set doesn't count); tests only: HT_WORK, HT_RECORDS, HT_LIMIT_KIB
 # (the use past which a run in RAM is stopped), HT_FREE_KIB (the RAM disk's
@@ -92,10 +94,11 @@ HT_LOCKS=/run/lock/bko-ht1                        # run locks: on neither disk, 
 HT_LIB=$(realpath "${BASH_SOURCE[0]}")
 HT_NAME='^[A-Za-z0-9][A-Za-z0-9._-]*$'            # RUN and GV: plain names (R and K are deleted and moved)
 HT_UINT='^(0|[1-9][0-9]*)$'                       # a number as the env gives it: no leading zero (bash reads 08 as octal)
-HT_STARTED=0 HT_MADE_R=0 HT_SUMMED=0 HT_SAMPLER="" HT_LOCKER="" HT_SIG="" HT_NOTE="" HT_SEEDED="" HT_ROTATED="" HT_SEED_NEW=0
+HT_STARTED=0 HT_MADE_R=0 HT_SUMMED=0 HT_SAMPLER="" HT_LOCKER="" HT_BESIDE="" HT_SIG="" HT_NOTE="" HT_SEEDED="" HT_ROTATED="" HT_SEED_NEW=0
 HT_FD1="" HT_FD2=""
 HT_WHERE=""   # the phase the run is in or after, for ht_end's FAIL line
 HT_PHASE=""   # the phase the run is in, for ht_stage
+HT_RAN=0      # how many of PHASES have ended, for ht_summary
 HT_PEAK=0 HT_PEAK_ANON=- HT_CG="" HT_T0=0 HT_P0=0 HT_PLAT=linux HT_RESERVE_ROW=""
 HT_RUSTIC_REC="" HT_RUSTIC_SRC="" HT_RUSTIC_SHA="" HT_MODE="" RESERVED=0
 HT_BULK=() HT_ZIP=()
@@ -220,6 +223,10 @@ ht_reserve_row() {
 ht_reserved_gib() {  # the DISK GiB of that row, else 0
     local r; r=$(ht_reserve_row)
     if [[ -n $r ]]; then echo "${r#* }"; else echo 0; fi
+}
+ht_reserved_mem() {  # the MEM of that row in KiB, else nothing
+    local r; r=$(ht_reserve_row)
+    [[ -z $r ]] || awk -v p="${r%% *}" '$1 == p { printf "%d", $3 * 1048576; exit }' "$HT_LEDGER" 2>/dev/null
 }
 
 # R, K, RESERVED and the mode; nothing is made yet.  Refused here too: a PORT
@@ -802,6 +809,83 @@ ht_desc() {  # PID [SKIP...]
 }
 ht_mounting() { tr '\0' ' ' 2>/dev/null <"/proc/$1/cmdline" | grep -qE '(^|/)vm-u?mount '; }   # PID: a vm-mount or vm-umount
 
+# Two parts of a phase at once (ht1.sh's: the restored disk's record beside
+# its boot, the source's record beside its backup).  ht_overlap says whether
+# this run has the room, in the report too; ht_beside starts a part in the
+# background; ht_join waits for it and counts its FAILs, before anything needs
+# what it made.  Its lines go into the report as it says them, among the other
+# part's.
+#
+# ht_overlap WHAT KIB: true when the run's own reservation holds the KIB of
+# memory that both need at once, and a CPU is free for the part beside (python3,
+# one thread: cmp-run.sh reserves no CPUs).  No reservation, no KIB (not
+# measured) or HT_OVERLAP=0: in turn, as every run was until 2026-12-23.
+ht_overlap() {
+    local m why="" l=0 n
+    m=$(ht_reserved_mem); n=$(nproc 2>/dev/null) || n=1
+    read -r l _ 2>/dev/null </proc/loadavg
+    if [[ ${HT_OVERLAP:-1} == 0 ]]; then why="HT_OVERLAP=0"
+    elif [[ ! $2 =~ ^[1-9][0-9]*$ ]]; then why="what it needs of memory isn't known"
+    elif [[ ! $m =~ ^[1-9][0-9]*$ ]]; then why="no reservation to hold both"
+    elif (($2 > m)); then why="both need $(ht_gib "$2") GiB of memory, $(ht_gib "$m") GiB reserved"
+    elif ! ht_ge "$n" "$(awk -v l="$l" 'BEGIN { print l + 1 }')"; then why="no CPU free: load $l on $n CPUs"
+    fi
+    if [[ -n $why ]]; then say "overlap: $1: no, in turn ($why)"; return 1; fi
+    say "overlap: $1: yes ($(ht_gib "$2") GiB of memory for both, $(ht_gib "$m") GiB reserved; load $l on $n CPUs)"
+}
+# ht_beside FUNC [ARG...]: one part at a time.  At its end, however it comes to
+# it, it leaves in R/.ht/beside FUNC's status ("cut" when FUNC never returned),
+# its FAILs, how many of them are the harness's, and the first one's reason.
+# A TERM (ht_beside_stop's, the sampler's) ends it once the command it is in
+# has ended: a vm-mount or vm-umount at work finishes first.
+ht_beside() {
+    rm -f "$R/.ht/beside"
+    (
+        rc=cut fails=0 hfails=0 HARNESS_WHY=""
+        trap 'echo "$rc $fails $hfails $HARNESS_WHY" >"$R/.ht/beside"' EXIT
+        trap 'trap "" TERM; exit 143' TERM
+        "$@"; rc=$?
+    ) &
+    HT_BESIDE=$!
+}
+# Waits for the part, takes its counts over and returns FUNC's status.  A part
+# that was cut short (a shell error in it, a KILL) made some of its checks at
+# best: a FAIL of the harness's.
+ht_join() {
+    [[ -n $HT_BESIDE ]] || return 0
+    local rc
+    wait "$HT_BESIDE"; rc=$?
+    HT_BESIDE=""
+    ht_beside_counts && return "$HT_BESIDE_RC"
+    ht_harness "the part of the $HT_PHASE phase that ran beside the other ended early, exit $rc: a shell error in it (the run's log)"
+    return 1
+}
+ht_beside_counts() {
+    local f=0 h=0 why=""
+    HT_BESIDE_RC=cut
+    read -r HT_BESIDE_RC f h why 2>/dev/null <"$R/.ht/beside"
+    fails=$((fails + f)) hfails=$((${hfails:-0} + h)); [[ -n ${HARNESS_WHY:-} ]] || HARNESS_WHY=$why
+    [[ $HT_BESIDE_RC != cut ]]
+}
+# ht_end's, for a run that ends with a part still running.  What the part runs
+# goes too, but a vm-mount or vm-umount at work, which it waits for (ht_desc),
+# as the driver does for one of its own.
+ht_beside_stop() {
+    [[ -n $HT_BESIDE ]] || return 0
+    local p=$HT_BESIDE c at
+    HT_BESIDE=""
+    while ht_live "$p"; do
+        # shellcheck disable=SC2046  # PIDs
+        kill -TERM "$p" $(ht_desc "$p") 2>/dev/null
+        at=""; for c in $(ht_tree "$p"); do ! ht_mounting "$c" || at=1; done
+        [[ -n $at ]] || { ht_stop "$p" "the part beside"; break; }
+        sleep 1
+    done
+    wait "$p" 2>/dev/null
+    ht_beside_counts
+    return 0
+}
+
 ht_phase_start() {  # P
     HT_STARTED=1 HT_P0=$(date +%s) HT_WHERE="in its $1 phase" HT_PHASE=$1
     ht_stage "$1"
@@ -810,6 +894,7 @@ ht_phase_start() {  # P
 
 ht_phase_end() {  # P: its row in logs/phases.tsv
     local p=$1 k a m=0 ma=0 t=$R/logs/phases.tsv
+    ht_join   # (one a phase left running)
     HT_WHERE="after its $p phase"
     [[ ${HT_FAIL_AT:-} == "$p" ]] && bad "HT_FAIL_AT=$p: a test hook (no check failed)"
     read -r k a < <(ht_measure)
@@ -822,13 +907,27 @@ ht_phase_end() {  # P: its row in logs/phases.tsv
     [[ -s $t ]] || printf 'phase\tstart_utc\tseconds\tpeak_disk_kib\tpeak_anon_kib\treserved_gib\tmode\tfails\n' >"$t"
     printf '%s\t%s\t%s\t%s\t%s\t%s\t%s\t%s\n' "$p" "$(date -u -d "@$HT_P0" +%FT%TZ)" "$(($(date +%s) - HT_P0))" \
         "$m" "$ma" "$RESERVED" "$HT_MODE" "$fails" >>"$t"
+    HT_RAN=$((HT_RAN + 1))
 }
 
-# The run's peaks, before its RESULT line.  Use past the reservation stops a
-# run in RAM (the sampler), but the line itself is no check.
+ht_harness() { if declare -F harness >/dev/null; then harness "$1"; else bad "$1"; fi; }   # WHY (bs2-offline.sh has no harness)
+
+# Before the run's RESULT line: whether its phases all ended, then its peaks
+# (use past the reservation stops a run in RAM, the sampler, but the line
+# itself is no check).
+# In a script, an arithmetic or expansion error in a function (a $((...)) over
+# a command's empty answer, a "bad substitution") ends the whole command bash
+# runs at its top level: for a phase the driver's loop over them all, and the
+# driver goes on after it with no FAIL said.  That was a PASS for phases that
+# never ran (bs2a-20261114-0655; freebsd15's first rescue run), so with no
+# FAIL said and phases left, the run is a harness failure.
 ht_summary() {
     local over="" mem
+    ht_join   # (a shell error's: the phase never got to its own)
     : >"$R/.ht/summed"   # (the sampler stops nothing after this)
+    if ((fails == 0 && HT_RAN < ${#PHASES[@]})); then   # (the words of the drivers' own guard, HT_VARIANT=rescue's)
+        ht_harness "the run ended after $HT_RAN of its ${#PHASES[@]} phases (${PHASES[*]}), with no FAIL said: a shell error in the ${PHASES[HT_RAN]} phase (the run's log)"
+    fi
     [[ ! -e $R/.ht/lowfree ]] || ht_note "the RAM disk had under 1 GiB free; this run was within its reservation"
     [[ -z $HT_NOTE ]] || { say "note: $HT_NOTE"; HT_NOTE=""; }   # any added after the manifest's
     if [[ $HT_PEAK_ANON == - ]]; then mem="memory: not measured (no reservation's scope)"
@@ -1227,6 +1326,7 @@ ht_end() {  # RC
         exec {HT_FD1}>&- {HT_FD2}>&-; HT_FD1="" HT_FD2=""
     fi
     [[ -z $HT_SAMPLER ]] || { ht_stop "$HT_SAMPLER" "the sampler"; HT_SAMPLER=""; }
+    ht_beside_stop
     # (A phase cut short has its peak in the files only.)
     read -r m 2>/dev/null <"$R/.ht/peak"; [[ $m =~ ^[0-9]+$ ]] && ((m > HT_PEAK)) && HT_PEAK=$m
     m=""; read -r m 2>/dev/null <"$R/.ht/peak-anon"

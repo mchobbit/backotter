@@ -801,10 +801,10 @@ mod tests {
         );
         let set = std::process::Command::new("python3").args(["-c", "import os, sys; os.setxattr(sys.argv[1], 'user.bko_test', b'system_u:object_r:var_log_t:s0')", log.as_str()]).output().unwrap();
         if !set.status.success() {
-            eprintln!(
-                "SKIP: no user xattrs here: {}",
+            crate::skip::skip(&format!(
+                "no user xattrs here: {}",
                 String::from_utf8_lossy(&set.stderr)
-            );
+            ));
             return;
         }
         let out = py(&log);
@@ -865,10 +865,10 @@ mod tests {
             &src,
         ]);
         if !set.status.success() {
-            eprintln!(
-                "SKIP: no user xattrs here: {}",
+            crate::skip::skip(&format!(
+                "no user xattrs here: {}",
                 String::from_utf8_lossy(&set.stderr)
-            );
+            ));
             return;
         }
         let label = |top: &str| {

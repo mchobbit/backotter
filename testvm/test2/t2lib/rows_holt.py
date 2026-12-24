@@ -17,6 +17,8 @@ inputs from the tree the run ran from and this host's facts (keys.measure
 over testvm/test2/holt/spec.json).  It writes nothing.
 
 A run with no T2_CELLS is a HoltTest1 run: rule test1, no planned key.
+A +rescue run's row (HT_VARIANT=rescue, plain mode) names the bko-rescue and bko-holt that
+were on the rescue image as the run drove it (logs/rescue-image.txt), wherever they came from.
 holt.run writes the rows of runs that got none (a refusal before ht_begin, a
 killed or swept run: R7) with backfill_row().
 
@@ -28,7 +30,9 @@ Verdicts and classes (for the stop rules):
                        rescuer (rerun_why rescuer-made: a PASS that couldn't count, not a FAIL),
                        or that its host went away under attempt 1 (rerun_why host-lost: run.HostWatch)
     FAIL, fail         a check failed
-    HARNESS, harness   refused (exit 2), stopped over its reservation before its RESULT line, no RESULT line
+    HARNESS, harness   refused (exit 2), stopped over its reservation before its RESULT line, no RESULT line,
+                       RESULT: PASS without every phase asked for begun and ended (phase_gaps), or
+                       without a check the cell's last PASS made (T2_CELLS's prev_needs: run.prev_needs_of)
     LOST, lost         swept (the run died), ended by a signal, its records not copied to K
 """
 
@@ -53,7 +57,7 @@ SPEC = "testvm/test2/holt/spec.json"
 HOLT_BIN = "/bkoscratch/holttest1d/bin"
 RESCUERS = "/bkoscratch/holttest1d/rescuer"
 DRIVERS = {"ht1.sh": "linux", "ht1-bsd.sh": "bsd", "ht1-offline.sh": "offline"}
-VARIANTS = ("bigger", "oneshot", "degraded", "img", "smaller", "fitbigger", "nearfull", "refuse")
+VARIANTS = ("bigger", "oneshot", "degraded", "img", "rescue", "json", "smaller", "fitbigger", "nearfull", "refuse")
 # ht1.sh's HT_VARIANT=reformat-TYPE (HoltTest2's +reformat-TYPE cells): HT_REFORMAT=/=TYPE.
 REFORMAT_SUFFIX = re.compile(r"(.+)-(reformat-[a-z0-9]+)\Z")
 # HoltTest1's refusal variants (ht1.sh, ht1-offline.sh): source and rebuild are the whole run.
@@ -217,13 +221,20 @@ def parse_phases(text):
 # Check names, from the PASS and FAIL lines the drivers print (ht1.sh, ht1-bsd.sh,
 # ht1-offline.sh, and ht1-lib.sh's own): first match wins.
 NEEDS = [
+    # HT_VARIANT=rescue's own (first: a FAIL of bko-rescue's quotes whatever its screen said).
+    (r"^bko-rescue( \(| over the serial console)", "bko-rescue"),
+    (r"^config partition: ", "rescue-config"),
+    (r"^rescue image: ", "rescue-image"),
+    # HT_VARIANT=json's second pass, whose "json: load restore: ..." isn't the text run's stage.
+    (r"^json: ", "json"),
+    (r"status after bko-rescue's restore", "status:rescue"),
     (r"source boots", "source-boots"),
     (r"source's arrays degraded|no array of the source is degraded", "source-degraded"),
     (r"dump (on the live source|of the source's disks)", "source-dump"),
     (r"(the source mounted read-only|mount the source|the mount script|the source's pool \S+ imported)", "backup-mount"),
     (r"rustic-bko backup", "backup"),
     (r"(fsmeta record of the source|the listing of the source's files)", "source-record"),
-    (r"(rescuer up|rescuer boots$|rescuer setup|the rescuer's restart|no rescuer with the backup)", "rescuer"),
+    (r"(rescuer up|rescuer boots($|: )|rescuer setup|the rescuer's restart|no rescuer with the backup)", "rescuer"),
     (r"load refuse-nomap", "refuse-nomap"),
     (r"load refuse-root", "refuse-root"),
     (r"load refuse-decoy", "refuse-decoy"),
@@ -267,10 +278,14 @@ def need_of(text):
 
 
 def parse_report(text):
-    """report.txt: {needs, counts, fails, result, start, notes, header, phases (the ones asked for)}."""
-    needs, counts, fails, notes = {}, {"PASS": 0, "FAIL": 0, "LIMIT": 0}, [], []
+    """report.txt: {needs, counts, fails, result, start, notes, header, phases (the ones asked for),
+    began (the ones with an "== P" line)}."""
+    needs, counts, fails, notes, began = {}, {"PASS": 0, "FAIL": 0, "LIMIT": 0}, [], [], []
     result = start = header = phases = None
-    for line in (text or "").splitlines():
+    lines = (text or "").splitlines()
+    # (From its last header on: ht1-bsd.sh adds a rerun in K, HT_RAM=0, to the attempt's before it.)
+    heads = [i for i, line in enumerate(lines) if line.startswith("HoltTest1 ")]
+    for line in lines[heads[-1] if heads else 0:]:
         if line.startswith("HoltTest1 ") and header is None:
             header = line
             m = re.search(r", (\d{4}-\d\d-\d\dT\d\d:\d\d:\d\dZ), phases: (.*)$", line)
@@ -284,16 +299,40 @@ def parse_report(text):
                 needs[n] = v
             if v == "FAIL" and len(fails) < MAX_FAILS:
                 fails.append(_cut(rest))
+        elif line.startswith("== "):
+            began.append(re.match(r"\w*", line[3:]).group(0))
         elif line.startswith("RESULT: "):
             result = line
         elif line.startswith("note: "):
             notes.append(line[6:])
     return {"needs": needs, "counts": counts, "fails": fails, "result": result, "start": start,
-            "notes": notes, "header": header, "phases": phases}
+            "notes": notes, "header": header, "phases": phases, "began": began}
 
 
-def classify(rep, kept, rc, code, attempt=1, flake=False, refused=False, lost=False, rerun_why=None):
-    """(verdict, class, why) of a run (see the module's docstring)."""
+def phase_gaps(rep, phases):
+    """Why a RESULT: PASS isn't one: the phases REP (parse_report()'s) was asked for that never began
+    (no "== P" line) or never ended (no row of this run's in PHASES, parse_phases()'), or None.  A shell
+    error in a phase (a $((...)) over a command's empty answer, say) ends the driver's whole loop over
+    its phases, and the driver goes on after it with no FAIL said: ht1-lib.sh's ht_summary says one
+    then, and this holds a run without it.  (BackShot2's own: testvm/backshot2/bs2lib/tier1.py phase_gaps.)"""
+    asked, began = rep["phases"], list(rep["began"])
+    if not asked:
+        return None   # (unknown: build() makes the row invalid)
+    # (A run from source has a phases.tsv of its own; a rerun of later phases in K, HT_RAM=0, adds its
+    # rows to the attempt's before it.)
+    ended = [p["phase"] for p in phases if asked[0] == "source" or (p["start_utc"] or "") >= rep["start"]]
+    gaps = []
+    for p in asked:   # (a phase asked for twice ran twice)
+        if p not in began or p not in ended:
+            gaps.append(f"phase {p} never {'ran' if p not in began else 'ended'}")
+        for had in (began, ended):
+            if p in had:
+                had.remove(p)
+    return "RESULT: PASS, but " + "; ".join(gaps) if gaps else None
+
+
+def classify(rep, kept, rc, code, attempt=1, flake=False, refused=False, lost=False, rerun_why=None, gaps=None):
+    """(verdict, class, why) of a run (see the module's docstring); GAPS: phase_gaps()'s."""
     if refused:
         return "HARNESS", "harness", "refused before any phase"
     if lost:
@@ -303,6 +342,8 @@ def classify(rep, kept, rc, code, attempt=1, flake=False, refused=False, lost=Fa
     if kept.startswith("swept:"):
         return "LOST", "lost", "the run died: swept (" + _cut(kept, 120) + ")"
     if result == "RESULT: PASS" and code == 0:
+        if gaps:
+            return "HARNESS", "harness", gaps
         # (A run stopped over its reservation only after its RESULT line keeps that verdict,
         # as ht_end says: every check ran.  The overrun is a note.)
         late = ("overran its reservation after its RESULT line: " + _cut(kept.partition("harness: ")[2], 120)) \
@@ -525,6 +566,11 @@ def _set_facts(setdir):
     return {"sums": sums, "digests": digests, "build_info": _first_line(os.path.join(setdir, "BUILD-INFO"))}
 
 
+def _on_image(entry):
+    """The cell boots the pinned rescue image (+img, +rescue): its facts have facts.images."""
+    return bool(entry.get("bins_from_image")) or "@image" in (entry.get("rescuer") or [])
+
+
 def _dir_digest(path):
     """dir: of a host directory (keys.py's form), or None when it isn't there."""
     if not os.path.isdir(path):
@@ -549,8 +595,9 @@ def local_facts(work, hroot, guests, sets, entry, shared=()):
     cache = _imgsum_cache(hroot)
     f = {"host": _host(), "t": _now(), "versions": _versions(), "guests": {}, "sets": {},
          "rescuers": {"images": {}, "bin": {}}, "plumbing": {}, "host_inputs": {}}
-    if entry.get("bins_from_image"):
+    if _on_image(entry):
         f["images"] = _facts.images_part(os.environ.get("T2_IMAGES") or os.path.join(work, "images"), hroot)
+        f["rescue_bin"] = _facts.rescue_bin(work)
     for g in guests:
         gf = guest_facts(work, g, cache)
         if gf is not None:
@@ -589,7 +636,7 @@ def host_facts(hostctx, work, hroot, guests, sets, entry, shared):
     """This host's facts: the host context's (P1's probe), else local_facts()."""
     want = {"guests": sorted(guests), "sets": sorted(x for x in sets if x), "plumbing": sorted(shared),
             "host_inputs": sorted((i["path"] if isinstance(i, dict) else i) for i in (entry.get("host_inputs") or []))}
-    if entry.get("bins_from_image"):
+    if _on_image(entry):
         want["images"] = True
     for attr in ("facts", "get_facts"):
         v = getattr(hostctx, attr, None)
@@ -667,6 +714,26 @@ def holt_used(man, plat, holt_file, holt_bin):
     return None
 
 
+def rescue_drove(text):
+    """What was on the rescue image as a +rescue run drove its bko-rescue: {"bko-rescue": sha256,
+    "bko-holt": sha256, "version": bko-rescue's} from logs/rescue-image.txt's lines from its "now:"
+    one on (ht1.sh's are sha256sum's, ht1-bsd.sh's "PATH HEX"); {} for a run that ended before."""
+    lines = (text or "").splitlines()
+    at = next((i for i, x in enumerate(lines) if x.startswith("now: ")), None)
+    if at is None:
+        return {}
+    out = {"version": lines[at][len("now: "):].strip()}
+    for line in lines[at + 1:]:
+        f = line.split()
+        if len(f) != 2:
+            continue
+        hexd, path = f if re.fullmatch(r"[0-9a-f]{64}", f[0]) else (f[1], f[0])
+        name = os.path.basename(path)
+        if name in ("bko-rescue", "bko-holt") and re.fullmatch(r"[0-9a-f]{64}", hexd):
+            out[name] = hexd
+    return out
+
+
 def _rustic_commits(setdir, plat):
     """meta.bin's commit lines for PLAT/rustic-bko (R2: never keyed)."""
     out = {}
@@ -734,7 +801,9 @@ def build(argv, hostctx=None):
     rustic_src = (man["rustic"] or {}).get("src")
     set_name, set_dir = _set_of(rustic_src, work)
     is_img = variant == "img"   # the image's own binaries: facts.images, by bins_from_image
-    loose_rustic = not is_img and (env.get("HT_RUSTIC") or ("no set" in ((man["rustic"] or {}).get("id") or "")))
+    is_rescue = variant == "rescue"   # the pinned image, its own rustic-bko, another bko-rescue and bko-holt
+    loose_rustic = not (is_img or is_rescue) \
+        and (env.get("HT_RUSTIC") or ("no set" in ((man["rustic"] or {}).get("id") or "")))
     rescuer_guests = [x for x in (entry.get("rescuer") or []) if isinstance(x, str) and not x.startswith(("@", "bin/"))
                       and not x.endswith((".qcow2", ".img", ".raw"))]
     shared = [x for x in (sf.data.get("plumbing") or []) if isinstance(x, str) and x.startswith("shared:")] if sf else []
@@ -779,6 +848,20 @@ def build(argv, hostctx=None):
         opts["holt_sha256"] = {plat: used} if used else {}
         if not used and not a.refused and not a.lost:
             unmeasured.append("no bko-holt sha256 in logs/manifest.txt")
+
+    # +rescue: the bko-rescue the run drove, by the image's own word; in a run that ended before it,
+    # the one it was to put there (the manifest's).  A refusal's: the host's rescue-bin's, as planned.
+    rescue = None
+    if is_rescue and man["driver"]:
+        drove = rescue_drove(_read(os.path.join(kdir, "logs", "rescue-image.txt")) if kdir else None)
+        rfile = env.get("HT_RESCUE_BIN") or next((p for p in man["sha256"] if p.endswith("/bko-rescue")), None)
+        rsha = drove.get("bko-rescue") or man["sha256"].get(rfile)
+        opts["rescue_sha256"] = {plat: rsha} if rsha else {}
+        rescue = {"sha256": rsha, "version": drove.get("version"), "src": rfile, "ui": "plain"}
+        if rep["result"] == "RESULT: PASS" and not drove.get("bko-rescue"):
+            unmeasured.append("no bko-rescue sha256 in logs/rescue-image.txt")
+        if used and drove.get("bko-holt", used) != used:
+            unmeasured.append(f"the image ran bko-holt {drove['bko-holt'][:12]}, not the run's {used[:12]}")
 
     try:
         m = _keys.measure(cell, src, facts, specs, opts)
@@ -835,11 +918,17 @@ def build(argv, hostctx=None):
 
     # Verdict, needs.
     verdict, klass, why = classify(rep, kept, a.rc, a.code, attempt, bool((ce or {}).get("flake")),
-                                   a.refused, a.lost, (ce or {}).get("rerun_why"))
+                                   a.refused, a.lost, (ce or {}).get("rerun_why"), phase_gaps(rep, phases))
     # The one-time rescuer copies this run made (ht1-bsd.sh's note): the plan keyed them
     # missing, so holt.run reruns the cell at their sums.
     made = [m.group(1) for m in (re.match(r"made the one-time rescuer (/\S+)", n) for n in rep["notes"]) if m]
     needs = {} if (a.refused or a.lost) else rep["needs"]
+    # A check the cell's last PASS made and this run says nothing about: what it guards went unchecked.
+    gone = sorted(set((ce or {}).get("prev_needs") or ()) - set(needs)) if verdict == "PASS" else []
+    if gone:
+        verdict, klass = "HARNESS", "harness"
+        why = "; ".join(x for x in ("no verdict for checks its last PASS made: " + ", ".join(gone[:5])
+                                    + (f", and {len(gone) - 5} more" if len(gone) > 5 else ""), why) if x)
     if verdict in ("HARNESS", "LOST") and not a.refused and not a.lost:
         needs = dict(needs, harness="FAIL")
 
@@ -933,7 +1022,8 @@ def build(argv, hostctx=None):
         "class": klass,
         "needs": needs,
         "counts": rep["counts"],
-        "fails": rep["fails"],
+        # (a FLAKY-FAIL's: what attempt 1 failed with, as this run failed nothing)
+        "fails": rep["fails"] or list((ce or {}).get("first_fails") or ()) if verdict == "FLAKY-FAIL" else rep["fails"],
         "gm": round(wall / 60.0, 2),
         "wall_s": wall,
         "waits_s": 0,
@@ -959,7 +1049,8 @@ def build(argv, hostctx=None):
             "rescuer": {p: im.get("sha256_file") for p, im in man["images"].items() if "/vms/" not in p},
             "round": env.get("HT_ROUND"),
             "facts": facts_by,
-            **({"img": _img_meta(plat, facts, hroot, t2_run)} if is_img else {}),
+            **({"img": _img_meta(plat, facts, hroot, t2_run)} if is_img or is_rescue else {}),
+            **({"rescue": rescue} if rescue else {}),
             "tree": man["tree"],
             "version": man["version"],
             "dumps": dumps,
@@ -981,6 +1072,12 @@ def build(argv, hostctx=None):
         row["extra"]["rerun_why"] = ce["rerun_why"]
     if made:
         row["extra"]["rescuer_made"] = made
+    if gone:
+        row["extra"]["needs_gone"] = gone[:MAX_FAILS]
+    # (ht1's "note: harness:" lines: a check it couldn't make, though nothing failed)
+    said = [_cut(n[len("harness: "):]) for n in rep["notes"] if n.startswith("harness: ")]
+    if said:
+        row["extra"]["harness_notes"] = said[:MAX_FAILS]
     # The --reserve D its run ran under (the manifest's "reserved", ht1-queue.sh's; report.py
     # notes a RAM peak over it).  M isn't in the manifest.
     if re.fullmatch(r"[0-9]+(?:[.][0-9]+)?", str(man["reserved"] or "")):
@@ -997,7 +1094,7 @@ def rescuer_name(path):
 
 
 def _img_meta(plat, facts, hroot, t2_run):
-    """meta.img of a +img row: the pinned image's sha256 and, for a panel of ImgTest2 (run
+    """meta.img of a +img or +rescue row: the pinned image's sha256 and, for a panel of ImgTest2 (run
     t2h-STAMP-img), the kernel of that run's boot-test manifest (HOST_ROOT/runs/t2i-STAMP/img/PLAT)."""
     pin = (((facts.get("images") or {}).get(plat) or {}).get("pin") or {})
     kernel = None

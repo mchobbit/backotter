@@ -23,7 +23,9 @@ the copy on each host, write_cells(), replan(), the StopEngine).  In order:
      copied to the hosts that lack it (scp, host to host; through the Mac if that
      fails) and checked by its sha256, never written over one that is there; then
      each host's CODE/SHA256SUMS, CODE/BUILD-INFO and CODE/build-PLAT.json are
-     written for the builds it holds: on every host of --hosts, and best effort
+     written for the builds it holds (BUILD-INFO naming the commit each was built
+     from, its build-PLAT.json's commit and dirty, never that of a later run that
+     only reuses it): on every host of --hosts, and best effort
      on the other default hosts (ctx.options holt_ship or T2_HOLT_SHIP "known":
      on every known host, the small ones too).  ctx.options["holt_bin"]
      (--holt-bin DIR) tests a ready set instead.  A failed build other than linux's
@@ -36,6 +38,8 @@ the copy on each host, write_cells(), replan(), the StopEngine).  In order:
   0. +img cells (ImgTest2's panel) run on the pinned rescue image's own binaries: no CODE
      build for them, and no fast gate when they are all there is.  The pin of their
      platforms (`t2-host tool img pin P...`) is made on each host before the image sums.
+     +rescue cells boot the pin too, but the image gets CODE's bko-holt and rescue-bin's
+     bko-rescue: they have the build and the gate, as a plain cell.
   1a. Image sums: a due cell's guest with no generation, or one-time rescuer copy
      with no .sha256, gets its sum cached by `t2-host imgsum` on each host that may
      run it (contract 1.4), and ctx.facts get it, so the re-plan keys it as the
@@ -47,9 +51,10 @@ the copy on each host, write_cells(), replan(), the StopEngine).  In order:
   3. cells.json on every host (RunState.write_cells, the rekeyed plan: R1).
   4. The queue: the due cells' GVs as todo lines on the queue host's (queue_host: the
      run's default host first, then hosts.tie_key's order, kept in holt.json: F15)
-     /bkoscratch/holttest1d/queue/RUN/todo, canaries first, then the guests whose
-     golden plan changed, then the rest, each part biggest first
-     (ht1-queue.sh --order), its +img lines among themselves longest first
+     /bkoscratch/holttest1d/queue/RUN/todo, canaries and the plan's first wave first
+     (Planner.first_wave), then the guests whose golden plan changed, then the rest,
+     each part biggest first
+     (ht1-queue.sh --order), its +img and +rescue lines among themselves longest first
      (img_longest_first); a runner on every host from the copy, as m,
      detached (BASEPORT 2600, MAXJOBS the host's holt_jobs in testvm/hosts.json, 3 by
      default; the others with QHOST the queue host),
@@ -67,7 +72,8 @@ the copy on each host, write_cells(), replan(), the StopEngine).  In order:
      (1800 s; 0: no rule) has hung, as copland's did on 2026-11-27: the queue's stop is
      touched on its host alone and a problem names it (idle_check).  Every new done row's ledger row
      feeds the stop rules (stop-os OS takes that OS's lines out of the todo, an
-     offline guest being an OS of its own; stop-starts, stop-family and stop-run
+     offline guest being an OS of its own; stop-starts, a FAIL of the first wave
+     among them, stop-family and stop-run
      touch /bkoscratch/holttest1d/queue/RUN/stop on every host, the file ht1-queue.sh
      reads; not HOST_ROOT/runs/RUN/stop).  Ctrl-C, TERM or HUP on the Mac's t2 (in the
      main thread: a composite's child has its guards) writes that stop too, its line
@@ -214,6 +220,12 @@ def is_img(cell):
     return cell.endswith("+img")
 
 
+def on_pin(cell):
+    """A +img or +rescue cell: the pinned rescue image rebuilds (a +rescue one with this run's
+    bko-holt and rescue-bin's bko-rescue put on it)."""
+    return cell.endswith(("+img", "+rescue"))
+
+
 def spec_of(ctx):
     sf = ctx.specs.get("holt") if getattr(ctx, "specs", None) is not None else None
     return sf
@@ -317,14 +329,14 @@ def holt_build_hosts(hosts, table=None):
     return [h for h in hosts if h in role]
 
 
-def order_groups(pcs):
-    """The due cells in three parts: the canaries (canary:plumbing, canary:host), the guests
-    whose golden plan changed (holt:plan-diff, holt:variants), the rest.  ht1-queue.sh
-    --order then puts each part biggest first."""
+def order_groups(pcs, wave=()):
+    """The due cells in three parts: the canaries (canary:plumbing, canary:host) and the first
+    wave (WAVE: Planner.first_wave's cells), the guests whose golden plan changed (holt:plan-diff,
+    holt:variants), the rest.  ht1-queue.sh --order then puts each part biggest first."""
     first, diff, rest = [], [], []
     for pc in pcs:
         rule = pc.rule or ""
-        if rule.startswith("canary:"):
+        if rule.startswith("canary:") or pc.cell in wave:
             first.append(pc.cell)
         elif rule in ("holt:plan-diff", "holt:variants") or any("holt:plan-diff" in r for r in pc.reasons or ()):
             diff.append(pc.cell)
@@ -334,12 +346,12 @@ def order_groups(pcs):
 
 
 def img_longest_first(lines, walls):
-    """LINES (ht1-queue.sh's order: biggest D first) with their +img lines, among themselves,
-    longest estimated wall first (WALLS: {line: wall_s}), in the places the +img lines held:
-    the other lines keep theirs.  A +img line has a small D and runs in a RAM slot only, so
+    """LINES (ht1-queue.sh's order: biggest D first) with their +img and +rescue lines, among
+    themselves, longest estimated wall first (WALLS: {line: wall_s}), in the places those lines
+    held: the other lines keep theirs.  Such a line has a small D and runs in a RAM slot only, so
     the D order put the panel's longest line (dragonfly6+img, 16 gm, a D of 3) last, and a
     panel spread over six hosts ended a line's length after the rest (img-speed.md §10, I9)."""
-    at = [i for i, x in enumerate(lines) if x.endswith("+img")]
+    at = [i for i, x in enumerate(lines) if on_pin(x)]
     img = sorted((lines[i] for i in at), key=lambda x: -(walls.get(x) or 0))   # (stable: ties keep the D order)
     out = list(lines)
     for i, x in zip(at, img):
@@ -382,16 +394,46 @@ def reserve_gib(peaks_kib):
     return max(1.0, math.ceil(g * 10) / 10.0)
 
 
-def build_info_text(code, commit, dirty, infos, run):
-    """CODE/BUILD-INFO: a first line naming the code, then one line per platform built
-    (facts_host.py's build_info_sums() reads its sha256s, R26)."""
-    c = (commit or "?")[:7] + (".dirty" if dirty else "")
-    out = [f"bko-holt code {code} (holt {c}), HoltTest2's builds (testvm/test2/t2lib/holt.py)"]
+# The paths besides bko-holt's code (keys.holt_code_paths, CODE's) that a build reads:
+# the scripts that make it (build-holt.sh, holt-cross.sh's check build).
+BUILD_TOOLS = ("testvm/holttest1d/build-holt.sh", "testvm/holttest1d/holt-cross.sh")
+
+
+def build_reads(paths):
+    """Of PATHS (a copy's dirty ones), those a build of bko-holt reads: its code (what
+    CODE covers) and BUILD_TOOLS."""
+    paths = sorted(paths)
+    return sorted(set(keys.holt_code_paths(paths)) | {p for p in paths if p in BUILD_TOOLS})
+
+
+def short_commit(commit, dirty):
+    """'6fff54b' or '6fff54b.dirty' ('?' for no commit), as BUILD-INFO names one."""
+    return (commit or "?")[:7] + (".dirty" if dirty else "")
+
+
+def build_info_text(code, commit, dirty, infos, run, origins=None):
+    """CODE/BUILD-INFO: a first line naming the code and the commit its builds were made
+    from, then one line per platform built (facts_host.py's build_info_sums() reads its
+    sha256s, R26).  ORIGINS {plat: (commit, dirty)}: each build's own commit, said on its
+    line (img-refresh-holt.sh checks a platform's by it); when given, the first line names
+    theirs (COMMIT and DIRTY are then unused): the one they share, else '?', and .dirty if
+    any is (what a line without a commit, from before builds carried one, goes by)."""
+    if origins:
+        shorts = {short_commit(c, False) for c, _ in origins.values()}
+        commit = shorts.pop() if len(shorts) == 1 else "?"
+        dirty = any(d for _, d in origins.values())
+    out = [f"bko-holt code {code} (holt {short_commit(commit, dirty)}), HoltTest2's builds (testvm/test2/t2lib/holt.py)"]
     for plat in sorted(infos):
         i = infos[plat]
-        out.append(f"sha256 {i['sha256']} {holt_rel(plat)} rustc {' '.join(str(i.get('rustc') or '?').split())}"
-                   f" host {i.get('host') or '?'} time {i.get('time') or '?'} run {i.get('run') or run}")
+        line = (f"sha256 {i['sha256']} {holt_rel(plat)} rustc {' '.join(str(i.get('rustc') or '?').split())}"
+                f" host {i.get('host') or '?'} time {i.get('time') or '?'} run {i.get('run') or run}")
+        if origins and plat in origins:
+            line += f" commit {short_commit(*origins[plat])}"
+        out.append(line)
     return "\n".join(out) + "\n"
+
+
+BUILD_INFO_HEAD = re.compile(r"^bko-holt code ([0-9a-f]{64}) \(holt ([0-9a-f]{7}|\?)(\.dirty)?\)")
 
 
 def sha256sums_text(infos):
@@ -1040,8 +1082,7 @@ class Runner:
                 have[h].add(p)
                 good[p].append(h)
                 self.log(f"bko-holt {p}: copied from {good[p][0]} to {h}, sha256 {want[:12]} checked")
-        commit = (self.ctx.copy_preview or {}).get("commit") or self.ctx.head
-        dirty = (self.ctx.copy_preview or {}).get("dirty")
+        commit, dirty = self.origin()
         for h in self.hosts:
             self.write_code_files(h, hd, self.infos_on(h, hd, infos, plats, good), commit, dirty)
         # The other test hosts get the builds too (the contract's scp to the other host,
@@ -1229,10 +1270,29 @@ class Runner:
                 if (p in plats and h in good.get(p, ())) or
                 (p not in plats and self.remote.exists(h, os.path.join(hd, holt_rel(p))))}
 
+    def origin(self):
+        """(commit, dirty) of this run's copy: what a build it makes is built from, dirty
+        when a path the build reads is (build_reads): bko-holt's code, the files CODE
+        covers, or the build's own script.  An uncommitted file elsewhere (another
+        session's testvm/ or stick/ work in a shared checkout) makes no build dirty, nor
+        a reused build's refresh refused for good (img-refresh-holt.sh)."""
+        pv = self.ctx.copy_preview or {}
+        return pv.get("commit") or self.ctx.head, bool(build_reads(pv.get("dirty") or ()))
+
     def write_code_files(self, h, hd, infos, commit, dirty):
         """CODE/SHA256SUMS, CODE/BUILD-INFO and CODE/build-PLAT.json on host H, for the
-        builds it holds (INFOS)."""
-        bi = build_info_text(self.code, commit, dirty, infos, self.run_id)
+        builds it holds (INFOS).  BUILD-INFO names the commit each build was made from
+        (its build-PLAT.json's commit and dirty): a run that only reuses builds already
+        there doesn't make them its own (img-refresh-holt.sh checks each one's line).  A
+        build from before builds carried a commit keeps what H's BUILD-INFO said of it;
+        with nothing said, COMMIT and DIRTY (this run's)."""
+        old = BUILD_INFO_HEAD.match(self.remote.read(h, os.path.join(hd, "BUILD-INFO")) or "")
+        fallback = (commit, bool(dirty))
+        if old and old.group(1) == self.code:
+            fallback = (None if old.group(2) == "?" else old.group(2), bool(old.group(3)))
+        origins = {p: ((i["commit"], bool(i.get("dirty"))) if i.get("commit") else fallback)
+                   for p, i in infos.items()}
+        bi = build_info_text(self.code, commit, dirty, infos, self.run_id, origins)
         for name, text in (("SHA256SUMS", sha256sums_text(infos)), ("BUILD-INFO", bi)):
             if self.remote.read(h, os.path.join(hd, name)) != text:
                 self.remote.write(h, os.path.join(hd, name), text)
@@ -1328,6 +1388,10 @@ class Runner:
                             b["why"] = "no info.json from the build"
                         else:
                             b["info"]["run"] = self.run_id
+                            # (The commit this run built from: BUILD-INFO names the
+                            # builder's, never a later run's that only reuses it.)
+                            b["info"].setdefault("commit", self.origin()[0])
+                            b["info"].setdefault("dirty", self.origin()[1])
                     self.state.save()
                     self.log(f"bko-holt {p} on {b['host']}: exit {b['rc']}")
                     continue
@@ -1430,15 +1494,15 @@ class Runner:
                 self.notes.append(f"{h}: t2-host imgsum gave no sum for {', '.join(miss[:5])}")
         return added
 
-    # --- 0. the pins of +img cells ---------------------------------------------------------------------
+    # --- 0. the pins of +img and +rescue cells ---------------------------------------------------------
     def ensure_pins(self, pcs):
-        """The rescue image pinned on each host that may run a +img cell, as ensure_imgsums
-        does the sums: HoltTest2 G+img works alone, and the re-plan keys what the jobs will
-        boot.  A host where the pin was refused keeps the cell out of its queue
-        (self.pin_bad), and a cell no host can pin says why."""
+        """The rescue image pinned on each host that may run a +img or +rescue cell, as
+        ensure_imgsums does the sums: HoltTest2 G+img works alone, and the re-plan keys what the
+        jobs will boot.  A host where the pin was refused keeps the cell out of its queue
+        (self.pin_bad: its line, not its guest's others), and a cell no host can pin says why."""
         wanted = {}
         for pc in pcs:
-            if is_img(pc.cell):
+            if on_pin(pc.cell):
                 for h in self.hosts:
                     if not getattr(pc, "keys", None) or h in pc.keys:
                         wanted.setdefault(h, set()).add(plat_of(self.sf, pc.cell))
@@ -1465,7 +1529,7 @@ class Runner:
                 self.notes.append(f"{h}: {p}'s rescue image isn't usable here: {why}")
         self.pin_bad = {}
         for h, by in fails.items():
-            self.pin_bad[h] = sorted({base_guest(pc.cell) for pc in pcs if is_img(pc.cell)
+            self.pin_bad[h] = sorted({todo_line(pc.cell) for pc in pcs if on_pin(pc.cell)
                                       and plat_of(self.sf, pc.cell) in by})
         self.state["pin_bad"] = self.pin_bad
 
@@ -1603,11 +1667,12 @@ class Runner:
         if not q.get("todo_written"):
             lines = []
             walls = {todo_line(pc.cell): (getattr(pc, "est", None) or {}).get("wall_s") for pc in pcs}
-            for part in order_groups(pcs):
+            wave = getattr(self.plan, "first", None) or {}
+            for part in order_groups(pcs, wave):
                 lines += img_longest_first(self.remote.order(self.qhost, self.tool(self.qhost, "ht1-queue.sh"),
                                                              [todo_line(c) for c in part]), walls)
             self.remote.write(self.qhost, f"{QUEUE}/{qrun}/todo", "".join(x + "\n" for x in lines))
-            q.update(todo=lines, todo_written=utc_now())
+            q.update(todo=lines, todo_written=utc_now(), first=dict(wave))
             q.setdefault("runners", {})
             self.state.save()
         q.setdefault("runners", {})
@@ -1792,7 +1857,8 @@ class Runner:
     def feed(self, row, host):
         res = {"cell": row.get("cell"), "family": "holt", "part": None, "verdict": row.get("verdict"),
                "class": row.get("class"), "needs": row.get("needs") or {}, "os": os_of(self.sf, row.get("cell") or ""),
-               "host": host, "flake": row.get("class") == "known-flake", "start": row.get("start"), "end": row.get("t")}
+               "host": host, "flake": row.get("class") == "known-flake", "start": row.get("start"), "end": row.get("t"),
+               "first": self.first_why(row)}
         try:
             res["host_lost"] = self.judge_lost(row, host)
         except Exception:   # noqa: BLE001 - a rule that can't be asked: the row counts as it would
@@ -1801,6 +1867,13 @@ class Runner:
             return self.rs.stops.feed(res)
         except Exception:   # a stop engine that fails stops nothing
             return "ok"
+
+    def first_why(self, row):
+        """Why a FAIL of ROW's cell stops what hasn't started, or None: by the plan's first wave
+        as its queue's todo was made."""
+        o = (row.get("origin") or "").split(":")        # ht1:QRUN:GV:ATTEMPT
+        q = (self.state["queues"] or {}).get(o[1] if len(o) > 1 else None) or {}
+        return (q.get("first") or {}).get(row.get("cell"))
 
     def act(self, qrun, what):
         """A stop rule's answer for queue QRUN."""
@@ -2322,9 +2395,9 @@ class Runner:
                 self.stops.append("stop-family: " + why)
                 return self.result(start, pcs, exit_=1)
             self.replan()
-            # (A re-plan can add +img cells: their pins, then their sums.)
+            # (A re-plan can add +img and +rescue cells: their pins, then their sums.)
             first = {pc.cell for pc in pcs}
-            if any(is_img(pc.cell) and pc.cell not in first for pc in self.due()):
+            if any(on_pin(pc.cell) and pc.cell not in first for pc in self.due()):
                 self.ensure_pins(self.due())
             # (Cells the re-plan added may need image sums of their own: then once more.)
             if self.ensure_imgsums(self.due()):
@@ -2381,7 +2454,7 @@ class Runner:
             reruns = {}
             for cell, (host, gv) in failed.items():
                 r1 = self.rows.get(f"ht1:{q1}:{gv}:1") or {}
-                reruns[cell] = {"attempt": 2, "rerun_of": r1.get("id"), "flake": None}
+                reruns[cell] = {"attempt": 2, "rerun_of": r1.get("id"), "flake": None, "first_fails": r1.get("fails")}
                 if cell in made:
                     reruns[cell]["rerun_why"] = "rescuer-made"
                 elif cell in hlost:

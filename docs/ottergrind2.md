@@ -620,11 +620,12 @@ chopin. **Done 2026-12-21** (the user's OK): the pid was not running;
    with its freeze and REPORT.md. Done when the report has its verdict and
    data table; then the spec rev sets `max_bundles`, the small-bundle limits
    and S1's lanes. A failed verdict stops milestone 1's farm work.
-10. OG2-16 (built after OG2-15a): the `rescue` and `og2:replay` gate layers
-    in layers.json on the branch. `og2:replay` also runs the
+10. OG2-16 (built after OG2-15a): the `og2:replay` gate layer in
+    layers.json on the branch (the `rescue` layer is in it since
+    2026-12-23). `og2:replay` also runs the
     fixtures only a fuzz build shows, in the fuzz build (user, 2026-12-22;
-    spec decision 21). Each FAILs in a plant copy; a GateTest2
-    run of the two PASSes on the head; `t2 self-test` stays green.
+    spec decision 21). Each of the two FAILs in a plant copy; a GateTest2
+    run of them PASSes on the head; `t2 self-test` stays green.
 
 ### 5. Milestone 1: S2, S4a, OG2-11b
 

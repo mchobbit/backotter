@@ -169,7 +169,7 @@ class AnyDisk(unittest.TestCase):
         text = SCRIPT.read_text()
         self.funcs = "".join(function(text, n) for n in (
             "fs_opts", "scan_backups", "bk_disks", "choose_backup", "machine_dir", "machine_layout", "layout_info",
-            "printable", "serials_of", "serial_disk", "made_elsewhere", "matches", "src_words", "machine_rest", "machine_id",
+            "printable", "serials_of", "serial_hits", "serial_disk", "made_elsewhere", "matches", "src_words", "machine_rest", "machine_id",
             "machine_text"))
         self.funcs += re.search(r"^stamp_text\(\) \{.*\}\n", text, re.M).group(0)
         # The stick (sdb): partition 4 a btrfs with the marker, two machines,
@@ -398,6 +398,24 @@ trap 'echo "TO_MENU=$TO_MENU"' EXIT
         self.assertNotIn("HIT=sda", r.stdout)
         self.assertIn("NONE-W1", out, "W1 is no disk's now")
         self.assertIn("ONE=sda", out, "one disk with it: that disk")
+
+    def test_serial_hits_names_every_disk_with_it(self):
+        # (bko-stick-restore's disk question tells none from several: audit
+        # 2026-12-23 review, F1.)
+        pre = self.twin_serial()
+        r = self.run_bash(pre + 'echo "TWO=$(serial_hits S1 | paste -sd, -)"; echo "NO=$(serial_hits W1 | paste -sd, -)"')
+        self.assertIn("TWO=sda,sdd", r.stdout.split(), r.stdout + r.stderr)
+        self.assertIn("NO=", r.stdout.split())
+
+    def test_the_disk_question_names_the_disks_that_share_a_serial(self):
+        # The text of the mapping loop: several with the serial are named, not
+        # "isn't in this PC".
+        text = SCRIPT.read_text()
+        i = text.index('elif [[ ${#twins[@]} -gt 1 ]]; then')
+        self.assertIn('may be any of the ${#twins[@]} disks here with that serial (${twins[*]})', text[i:i + 400])
+        j = text.index('while IFS= read -r d; do twins+=("/dev/$d"); done < <(serial_hits "$serial")')
+        self.assertLess(j, i)
+        self.assertIn('if [[ $serial != - && -z ${OPT_MAP[$name]+x} ]]; then', text[j - 120:j])
 
     def test_a_twin_serial_is_no_match_and_no_default(self):
         pre = self.twin_serial()

@@ -268,6 +268,10 @@ pub struct App {
     /// password): each one's index, bko's name for why (`repo_error`) and
     /// its words, for Which machine? (audit 2026-12-23 F13).
     pub(crate) store_failed: Vec<(usize, &'static str, &'static str)>,
+    /// Whether one of the store's machines said the password isn't
+    /// theirs, on its last try (open_store): Which machine? says so when
+    /// it opened none.
+    pub(crate) store_wrong: bool,
     /// The device of the store chosen when the stores were released
     /// (`release_stores`): chosen again in the list looked for anew.
     pub(crate) rescan_pick: Option<String>,
@@ -458,6 +462,7 @@ impl App {
             store_machine: None,
             opened: Vec::new(),
             store_failed: Vec::new(),
+            store_wrong: false,
             rescan_pick: None,
             location: None,
             host: None,
@@ -989,6 +994,7 @@ impl App {
         self.store_machine = None;
         self.opened.clear();
         self.store_failed.clear();
+        self.store_wrong = false;
     }
 
     /// To Repository, or to Network first when the server can't be
@@ -1552,9 +1558,12 @@ impl App {
     /// couldn't be read (repo_error, repo_unreachable, a timeout, an
     /// address that can't be used) is listed there too, with why, never
     /// passed over in silence (audit 2026-12-23 F13).  It opens none: a
-    /// wrong password (a try counted) when every one said so, else the
-    /// first other failure's help.  An old stick's folder's backups are
-    /// marked as its README.txt says (scan.rs).
+    /// wrong password (a try counted) when every one said so; the first
+    /// failure's help when one couldn't be read; else, when only addresses
+    /// that can't be used are left (the password tried on none of them),
+    /// Which machine? naming each, none to choose, a try counted only if
+    /// another said the password isn't theirs.  An old stick's folder's
+    /// backups are marked as its README.txt says (scan.rs).
     fn open_store(&mut self, ui: &mut dyn Ui, t: &Target) -> Go {
         let Some(st) = self.store.clone() else { return Go::Stay };
         if self.rustic.is_none() {
@@ -1570,6 +1579,7 @@ impl App {
         self.host = None;
         self.opened.clear();
         self.store_failed.clear();
+        self.store_wrong = false;
         let disk = Clean::line(&st.disk, cap::LINE);
         let mut failed: Option<(Code, Target, Option<String>)> = None;
         for (j, f) in st.machines.iter().enumerate() {
@@ -1584,7 +1594,10 @@ impl App {
                 Err(g) => return g,
             };
             match repo::classify(&out) {
-                Some(Code::WrongPassword) => continue,
+                Some(Code::WrongPassword) => {
+                    self.store_wrong = true;
+                    continue;
+                }
                 Some(code) => {
                     self.store_failed.push(store_why(j, code, &out, None));
                     failed.get_or_insert((code, mt, None));
@@ -1618,6 +1631,15 @@ impl App {
         if self.opened.is_empty() {
             return match failed {
                 Some((code, mt, why)) if code != Code::WrongPassword => self.problem(ui, Problem::repo(code, &mt, why)),
+                // Only addresses that can't be used beside any that said
+                // the password isn't theirs: never a wrong password unless
+                // one said so (audit 2026-12-23 F13, review).
+                _ if !self.store_failed.is_empty() => {
+                    if self.store_wrong {
+                        self.wrong_password();
+                    }
+                    Go::To(Step::Which)
+                }
                 _ => self.repo_failed(ui, Code::WrongPassword, t),
             };
         }
@@ -1651,20 +1673,23 @@ impl App {
 
     fn repo_failed(&mut self, ui: &mut dyn Ui, code: Code, t: &Target) -> Go {
         if code == Code::WrongPassword {
-            if self.step == Step::Recovery {
-                self.recovery_note = Some(s::RECOVERY_NOT_IT.to_string());
-                if let Some(p) = self.password.take() {
-                    sys::wipe_file(&p);
-                }
-                return Go::Stay;
-            }
-            self.tries += 1;
-            if let Some(p) = self.password.take() {
-                sys::wipe_file(&p);
-            }
+            self.wrong_password();
             return Go::Stay;
         }
         self.problem(ui, Problem::repo(code, t, None))
+    }
+
+    /// A password (or recovery key) that isn't the backups': a try
+    /// counted (the key's own note), the password's file wiped.
+    fn wrong_password(&mut self) {
+        if self.step == Step::Recovery {
+            self.recovery_note = Some(s::RECOVERY_NOT_IT.to_string());
+        } else {
+            self.tries += 1;
+        }
+        if let Some(p) = self.password.take() {
+            sys::wipe_file(&p);
+        }
     }
 
     /// An sftp login that failed: its help says why, from ssh's words.  A
@@ -1944,7 +1969,11 @@ impl App {
     fn which_store(&mut self, ui: &mut dyn Ui) -> Go {
         let Some(st) = self.store.clone() else { return Go::Back };
         let names: Vec<Clean> = self.opened.iter().map(|(j, _, _)| st.machines.get(*j).map(scan::Found::name).unwrap_or_default()).collect();
-        let w = names.iter().map(Clean::width).max().unwrap_or(0) + 3;
+        // The machines whose backups couldn't be read: after them, each
+        // with why, never chosen (audit 2026-12-23 F13).  One column for
+        // both lists' names.
+        let failed: Vec<(Clean, &str, &str)> = self.store_failed.iter().map(|(j, code, words)| (st.machines.get(*j).map(scan::Found::name).unwrap_or_default(), *code, *words)).collect();
+        let w = names.iter().chain(failed.iter().map(|(c, _, _)| c)).map(Clean::width).max().unwrap_or(0) + 3;
         let items: Vec<Clean> = self
             .opened
             .iter()
@@ -1956,10 +1985,6 @@ impl App {
             })
             .collect();
         let mut items = items;
-        // The machines whose backups couldn't be read: after them, each
-        // with why, never chosen (audit 2026-12-23 F13).
-        let failed: Vec<(Clean, &str, &str)> = self.store_failed.iter().map(|(j, code, words)| (st.machines.get(*j).map(scan::Found::name).unwrap_or_default(), *code, *words)).collect();
-        let w = failed.iter().map(|(c, _, _)| c.width() + 3).fold(w, usize::max);
         let mut blocked = Vec::new();
         let mut after = Vec::new();
         for (c, code, words) in &failed {
@@ -1972,7 +1997,11 @@ impl App {
             s::which_store_text(self.opened.len())
         } else {
             let names: Vec<&str> = failed.iter().map(|(c, _, _)| c.as_str()).collect();
-            s::which_store_failed_text(self.opened.len(), &names)
+            if self.opened.is_empty() {
+                s::which_store_none_text(self.store_wrong, &names)
+            } else {
+                s::which_store_failed_text(self.opened.len(), &names)
+            }
         };
         let mut r = Radio::new(Chrome::ours(s::SCR_MACHINE, s::WHICH_TITLE), o(&text), items, None);
         r.none = o(s::WHICH_PICK_FIRST);

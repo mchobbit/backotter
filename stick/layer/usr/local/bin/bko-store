@@ -406,29 +406,34 @@ def backup_name(s):
 
 
 # The tags that say what a snapshot left out (backups.txt's last column):
-# a folder's contents (excluded:PATH), a raw volume (excluded:VG/LV), N paths
-# not read whole (partial:N, bko-stick-backup's unreadable files), an array
-# or pool backed up with a member missing (degraded:NAME), and what its
-# layout's own warnings say of a restore: refused as it is (restore-refused),
-# or with a decision to make (restore-asks).
-LEFT_OUT = ("excluded:", "partial:", "degraded:", "restore-refused", "restore-asks")
+# a folder's contents (excluded:PATH), a raw volume (excluded:VG/LV), a
+# partition left empty by choice (left-empty:NAME, bko-stick-backup
+# --leave-empty), N paths not read whole (partial:N, bko-stick-backup's
+# unreadable files), an array or pool backed up with a member missing
+# (degraded:NAME), and what its layout's own warnings say of a restore:
+# refused as it is (restore-refused), or with a decision to make
+# (restore-asks).
+LEFT_OUT = ("excluded:", "left-empty:", "partial:", "degraded:", "restore-refused", "restore-asks")
 
 
 def not_whole(tag):
     """Whether a "checked" backup with TAG is checked, but not whole: each of
     LEFT_OUT but a path's (a folder left out by choice, a file system that
-    wasn't open on the stick).  Such a run of bko-stick-backup ends PASS, one
-    with the others PARTIAL, or with a warning (a degraded source)."""
-    return tag.startswith(LEFT_OUT) and not tag.startswith("excluded:/")
+    wasn't open on the stick) and a partition's left empty by choice.  Such a
+    run of bko-stick-backup ends PASS, one with the others PARTIAL, or with a
+    warning (a degraded source)."""
+    return tag.startswith(LEFT_OUT) and not tag.startswith(("excluded:/", "left-empty:"))
 
 
 def backups_txt(snaps_path, out, hostname=None):
     lines = ["# BackOtter: this computer's backups, oldest first.  \"checked\": its",
              "# read-back check passed.  The repository wins where this file differs.",
              "# partial:N: N paths couldn't be read whole; degraded:NAME: the array or",
-             "# pool NAME was backed up with a member missing; excluded:NAME: the folder",
-             "# or volume NAME was left out; restore-refused: a restore will refuse the",
-             "# backup as it is; restore-asks: a restore will need a decision.",
+             "# pool NAME was backed up with a member missing; left-empty:NAME: the",
+             "# partition NAME was left empty (a restore makes it again, empty).",
+             "# excluded:NAME: the folder or volume NAME was left out; restore-refused:",
+             "# a restore will refuse the backup as it is; restore-asks: a restore will",
+             "# need a decision.",
              "# name  check  computer  snapshot  [what it left out, and what a restore will do]"]
     for s in snapshots(snaps_path):
         if s.get("label") == RAW_LABEL:

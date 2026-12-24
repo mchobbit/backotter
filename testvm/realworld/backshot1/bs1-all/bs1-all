@@ -536,6 +536,18 @@ def has_record(serial, run):
     return (record_dir(serial, run) / "layout.json").is_file()
 
 
+def attended_baseline(serial, run):
+    """The first line of RUN's baseline/unlock.txt in the controller's record when it says attended
+    (someone types at the restored system's boot), which `backshot1 cycle` refuses before anything
+    changes; else None (another mode, or no unlock.txt: save-run and bs1-import-library say that)."""
+    try:
+        with open(record_dir(serial, run) / "baseline" / "unlock.txt", errors="replace") as f:
+            first = f.readline().strip()
+    except OSError:
+        return None
+    return first if first.split(":", 1)[0] == "attended" else None
+
+
 # ---------------------------------------------------------------- a run's state
 
 class Run:
@@ -1227,6 +1239,19 @@ class Lane:
             self.must("hold", ["on"])
             self.verify(row, run)
         else:
+            # cycle refuses a run whose baseline says attended, before anything changes, with "restore
+            # it by hand", which a cycle row (its unlock says nobody types) belies: lib-gnomeos-x13's run
+            # was backed up before unlock_mode knew its TPM2 token (2026-12-23).  Parked here, saying
+            # what to change, by the controller's record of RUN; with no unlock.txt there, cycle's
+            # own check stands.
+            first = attended_baseline(self.serial, run)
+            if first is not None:
+                why = (f"{run}'s baseline/unlock.txt says \"{first[:160]}\", which backshot1 cycle refuses: "
+                       f"set the row's mode to steps in rows.json (its unlock to attended too if someone types "
+                       f"at the restored boot), then requeue it")
+                if not self.dry:
+                    raise Park(f"{self.half}.cycle", "-", why)
+                self.say(f"    {self.half}.cycle: PARKED: {why}")
             r = self.do("cycle", [run, "1", "--erase-serial", self.serial, "--hold", *lw])
             if r["rc"] != 0:
                 if r.get("failed_at") == "verify" and self.known(row, self.half):

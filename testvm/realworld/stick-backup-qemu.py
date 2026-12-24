@@ -1515,7 +1515,11 @@ def first_run_checks(vm: VM, res: Results, case: str, out: str) -> None:
     # README.txt's restore command: --only-disk exactly when the stick's bko-holt load takes it.
     m = re.search(r"^holt-only-disk=(\d+)$", r.stdout, re.M)
     takes = m is not None and m.group(1) != "0"
-    readme = re.search(r"--only-disk nvme0n1 ", r.stdout) is not None
+    # The disk by its /dev/disk/by-id name, or nvme0n1 where udev gave it none (F9).
+    readme = re.search(r"--only-disk (?:nvme0n1|/dev/disk/by-id/\S+) ", r.stdout) is not None
+    res.check(case, re.search(r"^ +--map nvme0n1=(?:/dev/disk/by-id/\S+|/dev/nvme0n1) --erase ", r.stdout, re.M)
+              is not None and re.search(r"^ +nvme0n1, serial ", r.stdout, re.M) is not None,
+              "README.txt's load names the disk by its by-id name, its serial beside it")
     res.check(case, m is not None and readme == takes,
               f"README.txt {'has' if readme else 'has no'} --only-disk; the stick's bko-holt load "
               f"{'takes' if takes else 'has no'} it")

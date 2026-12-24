@@ -1501,7 +1501,7 @@ mod tests {
             .stderr(Stdio::null())
             .status();
         if !able.is_ok_and(|s| s.success()) {
-            eprintln!("no user namespaces here: skipped");
+            crate::skip::skip("no user namespaces here");
             return;
         }
         let dir = crate::testutil::TempDir::new("kernelfs-hang");

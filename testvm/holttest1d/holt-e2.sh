@@ -25,7 +25,7 @@
 #           and built natively there by the guest's own Rust (cargo test --no-run), each
 #           test binary run as root with --test-threads=2; holt_e2.py tests compares
 #           them (OUT/cross/ and OUT/native/: tests.tsv NAME RC SECS, NAME.log, NAME.err)
-#           OUT/step2.txt
+#           and accepts no failure that holt-e2-accepted.md doesn't name  OUT/step2.txt
 # The guest: a throwaway (-snapshot) copy of the image the VM build builds in,
 # WORK/vms-bko-build/VM-rust.qcow2 (the test guest freebsd14, netbsd11 or openbsd8 with Rust
 # and a C compiler), else of the test guest (dragonfly6 and omnios60, which have no build

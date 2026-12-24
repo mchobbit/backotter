@@ -15342,20 +15342,28 @@ impl Builder<'_> {
             })
     }
 
-    /// UEFI entry E's dos disk signature (HD(N,MBR,SIGNATURE,...)) and the
-    /// layout disks with a dos table of that signature; None for an entry
-    /// not on a dos table.  The signature may be zero, and more than one
-    /// disk may have it (a table copied with `sfdisk -d | sfdisk`).
-    fn dos_disks_of_entry(&self, e: &Value) -> Option<(u32, Vec<String>)> {
-        if e.at(&["partition", "table"]).and_then(Value::as_str) != Some("dos") {
+    /// The note of UEFI entry E (DESC) on a dos table, HD(N,MBR,SIGNATURE,
+    /// START,SIZE), when the dump ties no partition to it: it isn't
+    /// recreated, said rather than dropped unseen.  None for an entry not
+    /// on a dos table, or on no disk being restored: one on a disk the
+    /// restore leaves alone is made nowhere and unsaid (`efi_entries`), as
+    /// one on no disk of the layout's.  The signature may be zero, and more
+    /// than one disk may have it (a table copied with `sfdisk -d | sfdisk`);
+    /// the entry is on those of them whose partition fits it best
+    /// (`entry_part`), or may be on any of them where none has it.
+    fn untied_dos_entry(&self, e: &Value, desc: &str) -> Option<String> {
+        let p = e.get("partition")?;
+        if p.get("table").and_then(Value::as_str) != Some("dos") {
             return None;
         }
-        let sig = e
-            .at(&["partition", "uuid"])
+        let file = s(e, "file")?;
+        let n = num(p, "number")?;
+        let sig = p
+            .get("uuid")
             .and_then(Value::as_str)
             .and_then(|u| u32::from_str_radix(u, 16).ok())?;
         let id = format!("0x{sig:08x}");
-        let on = self
+        let sharing: Vec<&Disk> = self
             .layout
             .disks
             .iter()
@@ -15364,9 +15372,51 @@ impl Builder<'_> {
                     t.kind == TableKind::Mbr && t.id.as_deref() == Some(id.as_str())
                 })
             })
-            .map(|d| d.name.clone())
             .collect();
-        Some((sig, on))
+        let fit = |d: &Disk| d.parts.iter().map(|x| entry_part(p, n, x)).max();
+        let best = sharing.iter().filter_map(|d| fit(d)).max().unwrap_or(0);
+        let on: Vec<&str> = sharing
+            .iter()
+            .filter(|d| fit(d).unwrap_or(0) == best)
+            .map(|d| d.name.as_str())
+            .collect();
+        if !on.iter().any(|d| self.names.mapping.target_of(d).is_some()) {
+            return None;
+        }
+        let list = on.join(" and ");
+        let at = match (on.as_slice(), sig) {
+            ([d], 0) => format!("partition {n} of a dos table with a zero signature, as {d} has"),
+            (_, 0) => format!("partition {n} of a dos table with a zero signature, as {list} have"),
+            ([d], _) => format!("partition {n} of {d}'s dos table"),
+            _ => {
+                format!("partition {n} of a dos table with the signature {id}, which {list} share")
+            }
+        };
+        let others: Vec<&str> = sharing
+            .iter()
+            .map(|d| d.name.as_str())
+            .filter(|d| !on.contains(d))
+            .collect();
+        // A logical one first: it would stop the entry with any signature.
+        let why = if n > 4 {
+            "efibootmgr can't name that partition".to_string()
+        } else if sig == 0 {
+            "a zero signature doesn't say which disk the firmware is to look on".to_string()
+        } else if best == 0 {
+            "the dump has no such partition".to_string()
+        } else if on.len() > 1 {
+            "which of them it names isn't known".to_string()
+        } else if others.is_empty() {
+            "the dump ties no partition to it".to_string()
+        } else {
+            format!(
+                "its signature is on {} too, so the dump ties no partition to it",
+                others.join(" and ")
+            )
+        };
+        Some(format!(
+            "UEFI entry {desc:?} ({file}, {at}) isn't recreated: {why}. Unless the restored ESP has a loader at the fallback path (EFI/BOOT), firmware with other NVRAM (a new board, a reset) finds nothing to boot: make the entry by hand after the restore (efibootmgr --create), or install the loader with --removable"
+        ))
     }
 
     /// The source's boot entries on the restored disks, created in reverse
@@ -15438,25 +15488,13 @@ impl Builder<'_> {
                     .and_then(Value::as_str)
                     .or(lost.as_deref()),
             ) else {
-                // An entry on one of the layout's dos disks whose partition
+                // An entry on a dos disk being restored whose partition
                 // isn't known is said, not dropped unseen: a logical one
                 // (efibootmgr makes MBR entries for partitions 1-4 only), or
                 // one whose signature names no one disk (zero, or shared by
                 // two of the layout's dos disks).
-                if let (Some(file), Some(n), Some((sig, disks))) = (
-                    s(e, "file"),
-                    e.at(&["partition", "number"]).and_then(Value::as_u64),
-                    self.dos_disks_of_entry(e),
-                ) {
-                    let why = match disks.as_slice() {
-                        [] => None,
-                        _ if sig == 0 => Some(format!("partition {n} of a dos table with a zero signature, as {} has) isn't recreated: a zero signature doesn't say which disk the firmware is to look on", disks.join(" and "))),
-                        [disk] => Some(format!("partition {n} of {disk}'s dos table) isn't recreated: efibootmgr can't name that partition")),
-                        _ => Some(format!("partition {n} of a dos table with the signature 0x{sig:08x}, which {} share) isn't recreated: which of them it names isn't known", disks.join(" and "))),
-                    };
-                    if let Some(why) = why {
-                        self.notes.push(format!("UEFI entry {desc:?} ({file}, {why}. Unless the restored ESP has a loader at the fallback path (EFI/BOOT), firmware with other NVRAM (a new board, a reset) finds nothing to boot: make the entry by hand after the restore (efibootmgr --create), or install the loader with --removable"));
-                    }
+                if let Some(note) = self.untied_dos_entry(e, &desc) {
+                    self.notes.push(note);
                 }
                 continue;
             };
@@ -16000,6 +16038,29 @@ pub(crate) fn efi_dedupe(dev: &str, part: u32, loader: &str) -> Cmd {
     Cmd::new(&[exe.as_str(), "efi-dedupe", dev, &part.to_string(), loader])
         .why("NVRAM's entries for this partition and loader, from an earlier restore here, deleted")
         .warns()
+}
+
+/// How well X fits the partition a UEFI entry's HD(N,MBR,SIGNATURE,START,
+/// SIZE) names (P its `partition`): 2 at START for SIZE sectors, where the
+/// entry gives them, and numbered N; 1 numbered N alone, as layout.rs ties
+/// a primary one for an older dump; 0 not at all.  A logical one is known
+/// by where it is alone where the entry says: the firmware's and the
+/// kernel's numbers of those needn't agree.
+fn entry_part(p: &Value, n: u64, x: &Part) -> u8 {
+    let (start, sectors) = (
+        num(p, "start_lba").filter(|&v| v != 0),
+        num(p, "sectors").filter(|&v| v != 0),
+    );
+    let given = start.is_some() || sectors.is_some();
+    let placed =
+        given && start.is_none_or(|a| x.start_lba == a) && sectors.is_none_or(|z| x.sectors == z);
+    let numbered = u64::from(x.number) == n;
+    match (placed, numbered) {
+        (true, true) => 2,
+        (true, false) if n > 4 => 2,
+        (false, true) if n <= 4 || !given => 1,
+        _ => 0,
+    }
 }
 
 /// A UEFI entry's optional data (the bytes after its device path).

@@ -633,7 +633,7 @@ python3 testvm/holttest1d/judge.py $K/dumps/src.json $K/dumps/dst.json
     rewritten by load's one `grub-install --bootloader-id=tuxedo --no-nvram`,
     which on Ubuntu's 2.12 is expected to renew the fallback too (if it
     doesn't, those three stay identical, which passes as well). The rule
-    `^boot/efi[^/]*/EFI(/|$)` excuses content, times and new files only.
+    `esp_stage` excuses times, and the restored packages' bytes, only.
     Contents should be byte-identical (no shim or GRUB upgrade since the
     install), so only mtimes move;
   - `var/lib/initramfs-tools`, `var/log/bko-holt`, `/boot` and `var/log`'s
@@ -645,9 +645,9 @@ python3 testvm/holttest1d/judge.py $K/dumps/src.json $K/dumps/dst.json
     appear in a `boot stage` line, and is identical, times included;
   - the GRUB theme in the ESP's `tuxedo/` (outside `EFI/`): identical;
   - `EFI/BOOT` holds the source's four names and `EFI/tuxedo` its five,
-    and there is no `EFI/ubuntu` or other new loader directory. The EFI rule
-    would excuse a new file as "extra", so check the `boot stage` lines and
-    `load.log`;
+    and there is no `EFI/ubuntu` or other new loader directory (a DIFF since
+    2026-12-23). A new loader in those two is excused as "extra", so check
+    the `boot stage` lines and `load.log`;
   - `/etc` (crypttab, fstab, `grub.d/90-tuxedo.cfg`,
     `initramfs-tools/conf.d/01-tuxedo` without its final newline): as the
     source's.

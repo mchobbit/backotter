@@ -59,11 +59,11 @@ makes is judged by `judge.py` and `fsmeta.py`.
 
 | # | Fact | Cite |
 |---|---|---|
-| 2.1 | `img-one.sh [--refresh-from PARENT] PLATFORM` builds the release image into `images/P/` and a `--test` copy into `images/P/test/`, moving the old set to `prev-STAMP` | stick/img-one.sh:2-8 |
+| 2.1 | `img-one.sh [--refresh-from PARENT] PLATFORM` builds the release image into `images/P/` and its test copy into `images/P/test/`, moving the old set to `prev-STAMP`. Since 2026-12-23 the copy is made from the release image, or on Linux packed from the same layer with `--test`, and the two are held to be one build (img-speed.md C2) | stick/img-one.sh:2-12 |
 | 2.2 | Its paths come from the environment: `BKO_WORK`, `BKO_IMG_DIR` (default `BKO_WORK/images`), `S` (the stick/ to build with), `BKO_HOLT_BIN`, `BKO_RESCUE_BIN`. It refuses a test `T2_HOST_ROOT` with the real images dir | stick/img-one.sh:27-33, :105-111 |
 | 2.3 | A build holds `images/.lock-PLATFORM`; the FreeBSD builder's `.vm-update.lock` is held while it runs | stick/img-one.sh:35-36, :78-82 |
 | 2.4 | `--test` makes the serial-console entry the default, 3 s timeout | stick/make-img.sh:72 |
-| 2.5 | Measured on Chopin: release builds 1.1-7.3 min, test builds 0.1-7.7 min, boot tests 0.8-3.0 min a platform; compression 37 of 93 image-minutes. illumos full build 18-22 min elsewhere. Refresh units with boot tests 2.8-6.8 min | docs/design/img-speed.md:130-145, :719-722, :830-832 |
+| 2.5 | Measured on Chopin: release builds 1.1-7.3 min, test builds 0.1-7.7 min (since 2026-12-23 only Linux's, 0.1), boot tests 0.8-3.0 min a platform; compression 37 of 93 image-minutes. illumos full build 18-22 min elsewhere. Refresh units with boot tests 2.8-6.8 min | docs/design/img-speed.md:130-145, :719-722, :830-832 |
 | 2.6 | Every platform's build.sh has a refresh. A refresh swaps only binaries, the marker and id sites, against a parent of the same base within the OS cadence; anything else needs a full build | stick/img-one.sh:10-26; stick/*/build.sh `refresh)` |
 | 2.7 | Builds are not byte-reproducible. `img-digest.sh` gives input digests (base, bins, tests), not output bytes | img-speed.md:828-829, :2290; stick/img-digest.sh:2-5 |
 | 2.8 | ImgTest2 modes: linux bios, uefi, uefi-secureboot, cdrom, uefi-toram, uefi-toram-repo; the other six bios and uefi. img-one's own boot tests run 8 Linux modes (adds uefi-2stick, bios-2stick) | testvm/test2/img/spec.json:29-38; img-one.sh:96-97 |
@@ -259,6 +259,9 @@ img-one.sh runs with `BKO_WORK`, `BKO_IMG_DIR`, `BKO_HOLT_BIN`,
 `BKO_RESCUE_BIN` and `S` pointing there (2.2). Its `images/.lock-P` is the
 grind's, so it never blocks the farm's pins. The FreeBSD builder's lock is
 shared (2.3): a grind FreeBSD build waits for, and delays, any real one.
+Since 2026-12-23 that builder is on two hosts only (testvm/HOSTS.md): `rg
+build freebsd` on another is refused at once (exit 2), and
+`testvm/pick-host --all --guest freebsd15-builder` names the two.
 
 As built (RG1-1, from the code): the links are read only but for what
 every real build writes there too. Through `vms/`, a FreeBSD build holds
@@ -365,8 +368,8 @@ As OtterGrind1's (docs/ottergrind1.md:223-229), plus:
   platforms the fix touches and the cells it makes due;
 - holt tests by `testvm/holt-warm test TAG`, TAG `<claim label>-rg1-N`
   (CLAUDE.md:136); rescue tests by `cargo test` in a warm dir on a build
-  host under `cmp-run.sh --reserve`, until OG2-16's `rescue` gate layer
-  exists;
+  host under `cmp-run.sh --reserve` (GateTest2's `rescue` layer, since
+  2026-12-23, tests committed sources only);
 - a fix that changes restore output: not made; a user item;
 - a fork bug: a user item (no fork commits from the second controller).
 

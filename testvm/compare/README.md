@@ -21,7 +21,7 @@ Here, in `testvm/compare/`:
 | Script | What it does |
 |---|---|
 | `compare.py` | Back up and restore a Linux guest's whole disk with each tool, and compare (see its header); beside other sessions' runs on one host, even of the same guest, give it `COMPARE_NAME` (the prefix of its mount points, pool, md and LUKS names, and work directory `compare/NAME/GUEST`), `COMPARE_PORT` (its boots' SSH port) and, if you like, `COMPARE_NBD` (the nbd devices it may take) |
-| `fs_roundtrip.py` | Round trip of `torture.sh`'s files on one kind of Linux file system, made on the host with every feature they need (bcachefs only where there is a `mkfs.bcachefs`; `zfs-ds`: file systems in an existing pool); `torture.sh`'s socket must be in neither tool's snapshot and absent after every restore, unmentioned, exit 0 (both tools skip sockets, SPEC3 1) |
+| `fs_roundtrip.py` | Round trip of `torture.sh`'s files on one kind of Linux file system, made on the host with every feature they need (bcachefs only where there is a `mkfs.bcachefs`; `zfs-ds`: file systems in an existing pool): each tool backs them up once and restores both backups; `torture.sh`'s socket must be in neither tool's snapshot and absent after every restore, unmentioned, exit 0 (both tools skip sockets, SPEC3 1) |
 | `zfs-guest-rt.sh GUEST [PORT] [FSTYPE...]` | `fs_roundtrip.py`'s ZFS round trips (`zfs`, `zfs-ds`) inside a throwaway copy of ubuntu24 or ubuntu26-zfsmirror (encrypted, mirrored root pool; it types the passphrase), or of proxmox9 or proxmox9-mirror (Proxmox VE 9's own ZFS 2.4 and `-pve` kernel, `rpool` plain or mirrored; not run yet, and not in run-all.sh's default round, whose `ZFS_GUESTS` adds one), with the guest's own ZFS: DOS flags, xattrs, ACLs, project IDs; and `sparse-rt.sh` in a directory of the root pool (`sparse`; with `OLD_RESTIC` and `OLD_RUSTIC`, the round before's binaries, SPEC3 2's snapshot identity too) |
 | `torture.sh`, `fsmeta.py` | Hard-to-preserve files, and recording and comparing metadata, for the Linux checks |
 | `sparse-rt.sh RESTIC RUSTIC [OLD_RESTIC OLD_RUSTIC]` | Sparse files of known layouts (holes at the start, middle and end, data at EOF, 4 KiB and 64 KiB holes, all hole, all data, written zeros, a `posix_fallocate`d file, unwritten and not marked, and a 20 GiB file with 200 MiB of data in 100 extents) backed up and restored in all four directions; per file: the contents, the unix.sparse mark against S3, st_blocks against SPEC3 3 as revised (a marked file: no more than the source's where its holes are B-aligned, never more than source + one block per blob, both plus the metadata the restored file has beyond the source's, e.g. XFS extent-tree blocks, reported; an unmarked one: dense, not sparse by S3's own rule), the SEEK_DATA/SEEK_HOLE maps; the bytes read (`/proc/PID/io` rchar and read_bytes) and wall time of each backup, the wall time of each restore and the sync after it; a socket in the tree, which must be in no snapshot, absent after every restore, unmentioned (SPEC3 1); with the OLD binaries, SPEC3 2's snapshot identity (every file's content blob IDs the same as the old build's, in one repository), and their restores of the new snapshots beside the new ones (st_blocks and times, not a check).  On Linux as root on a file system it makes (`SPARSE_FS`: ext4, xfs, btrfs, zfs with `SPARSE_ZFS_OPTS` for `zpool create`, tmpfs); in a guest in a directory (below) |
@@ -101,7 +101,9 @@ table; an agent reads only the rows that failed, and their logs:
 The `EXPECT_*` line is the last line `stick/build-round.sh` prints (the
 Mac's HEADs); without it run-all.sh refuses, as it does for binaries that
 aren't those commits or don't agree with each other, and without `OLD_BIN`
-(`OLD_BIN=none`: no SPEC3 2 identity, a note).  The platforms, their steps
+(`OLD_BIN=none`: SPEC3 2's identity isn't checked against old builds, a
+note, and SKIP rows on linux and sparse; the new rustic is still compared
+with the new restic there).  The platforms, their steps
 and ports (`PORT_BASE` + 10-19): Chopin zfsguests, dragonfly; Cinqcent
 freebsd, netbsd, openbsd_illumos (where their rustic-bko is built), at most
 three guests there (`MAX_GUESTS`), in slots its builds take too, counting
@@ -124,8 +126,8 @@ first of the host's `slot_range` (2800 Copland, 3000 Cage, 3100 Czerny,
 That profile duplicates part of the big hosts' file systems.  With a 10 GiB
 RAM disk (cmp-run.sh's ceiling, which `cmp-run.sh --ceiling` prints, is
 9.0 10.1 on Copland and Cage), one fs_roundtrip.py and one sparse-rt.sh run
-at a time there (`JOBS_CAP` 1): two fs_roundtrip.py peak at 12.2 GiB in RAM,
-one at about 6.1.
+at a time there (`JOBS_CAP` 1): one fs_roundtrip.py peaks at about 4.1 GiB in
+RAM (6.1 until 2026-12-23, with a repository per direction), two at twice that.
 
 `SPLIT=all` (or `SPLIT=H,H`) deals one round over the hosts instead, each
 step to one host, by capability and never by name or class
@@ -203,6 +205,12 @@ doesn't name; an arm64 host named gets only `bin/linux-arm64/`), checked there w
 `SHA256SUMS`; `--dist-only` copies a round built before.  The default is
 none (the other build hosts get the round either way).  The shared sets (bko-bin, cmp-bin, holt-bin) go to the hosts with
 `testvm/promote-bins.sh` (testvm/HOSTS.md).
+A ROUND names one build on every host.  One that a host of the round already
+holds from other commits is refused before anything is built or copied, with
+the host and the commits named; `--replace` deletes that build there first.
+The same commits again are the same round, so it can be resumed, and a
+platform, arm64 or a host added.  The round ends by naming every other
+enabled host that still holds another build of its name.
 
     stick/build-round.sh 10                    # host builds release, guest builds FAST
     BKO_PROFILE=fast stick/build-round.sh 10b  # a fix round: no fat LTO on the host either

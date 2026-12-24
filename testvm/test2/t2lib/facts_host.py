@@ -28,7 +28,10 @@ facts to the end of its fan-out, docs/design/img-speed.md C10), and the name and
 holder wrote; placement keeps the img cells and +img lines waiting while one does (§10).
 preflight.ram.ceiling is [DISK, MEM] GiB, the most one cmp-run.sh --reserve can ever get
 here (WORK/cmp-run.sh's ceiling(), run as it is), or null: placement leaves a cell off a
-host whose ceiling its reservation exceeds (facts.ceiling reads it).  caps is what else
+host whose ceiling its reservation exceeds (facts.ceiling reads it).  preflight.ram.room
+([DISK, MEM]) and .waiting are cmp-run.sh --free's: the room a new --reserve gets now, behind
+the jobs in line, and how many those are; the gate runs a layer that one host of a class runs
+for the others where there is most (facts.room reads them).  caps is what else
 placement checks (plan.Planner.fit_capabilities): zfs, OpenZFS's zpool is installed
 (vm-mount mounts a ZFS source with it); holt_rescuer, HoltTest's rescuer/rescuer.qcow2 is
 there; holt_debs, its bin/ has the debs ht1.sh copies into the rescuer; bcachefs and
@@ -274,6 +277,25 @@ def ceiling(work, mounted):
         return None
 
 
+def room(work, mounted):
+    """{"room": [DISK, MEM], "waiting": N}: what the host's cmp-run.sh --free says (it writes
+    nothing): the room a new --reserve would get now, its line "after", and the jobs in line.
+    {} when it says neither: not known."""
+    script = os.path.join(work, "cmp-run.sh")
+    if not mounted or not os.path.isfile(script):
+        return {}
+    try:
+        p = subprocess.run(["bash", script, "--free"], capture_output=True, timeout=5, stdin=subprocess.DEVNULL)
+    except (OSError, subprocess.TimeoutExpired):
+        return {}
+    t = p.stdout.decode("utf-8", "replace")
+    after = re.search(r"^after (\d+\.?\d*) (\d+\.?\d*)$", t, re.M)
+    waiting = re.search(r"^waiting (\d+)$", t, re.M)
+    if p.returncode != 0 or not after or not waiting:
+        return {}
+    return {"room": [float(after.group(1)), float(after.group(2))], "waiting": int(waiting.group(1))}
+
+
 def preflight(user, work=None):
     p = {}
     tctl, nvme = None, {}
@@ -295,6 +317,7 @@ def preflight(user, work=None):
     p["ram"] = {"mounted": mounted, "size": size, "free": free,
                 "reserve_rows": rows(R("/mnt/bko-ram/.reserve")), "wait_rows": rows(R("/mnt/bko-ram/.reserve.wait")),
                 "ceiling": ceiling(work, mounted) if work else None}
+    p["ram"].update(room(work, mounted) if work else {})
     mi = meminfo()
     p["mem_available_kib"] = mi.get("MemAvailable")
     p["swap_used_kib"] = (mi["SwapTotal"] - mi["SwapFree"]) if "SwapTotal" in mi and "SwapFree" in mi else None
@@ -336,9 +359,20 @@ def sums_file(path):
     return out
 
 
+def arm64_sums(d):
+    """{OS/FILE: hex} of set D's *-arm64 directories, from the SHA256SUMS in each, on an arm64
+    host: all that one holds of a set, with none at its top (stick/build-round.sh).  Elsewhere {}:
+    a set without its top SHA256SUMS isn't whole."""
+    out = {}
+    for p in glob.glob(os.path.join(d, "*-arm64", "SHA256SUMS")) if machine() == "aarch64" else ():
+        osd = os.path.basename(os.path.dirname(p))
+        out.update((f"{osd}/{n}", h) for n, h in sums_file(p).items())
+    return out
+
+
 def set_dir(work, name):
     for d in (os.path.join(work, name, "bin"), os.path.join(work, name), name):
-        if os.path.isfile(os.path.join(d, "SHA256SUMS")):
+        if os.path.isfile(os.path.join(d, "SHA256SUMS")) or arm64_sums(d):
             return d
     return None
 
@@ -361,8 +395,8 @@ def one_set(work, name):
     d = set_dir(work, name)
     if d is None:
         return None
-    s = {"path": d, "sums": sums_file(os.path.join(d, "SHA256SUMS")), "commits": {}, "digests": {},
-         "digest_texts": {}, "build_info": first_line(os.path.join(d, "BUILD-INFO"))}
+    s = {"path": d, "sums": sums_file(os.path.join(d, "SHA256SUMS")) or arm64_sums(d),
+         "commits": {}, "digests": {}, "digest_texts": {}, "build_info": first_line(os.path.join(d, "BUILD-INFO"))}
     for osd in sorted(os.listdir(d)):
         od = os.path.join(d, osd)
         if not os.path.isdir(od):

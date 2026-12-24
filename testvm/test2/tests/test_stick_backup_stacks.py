@@ -290,9 +290,10 @@ class Unreadable(LibBase):
             2026-12-23T10:00:02 [WARN] - error: scan {s}/srv/big: Input/output error (os error 5)
             """), ["/srv/big\tleft out: Input/output error (os error 5)"])
 
-    def words(self, partial, left, unnamed="no"):
+    def words(self, partial, left, unnamed="no", ign=None):
         fn = function(SCRIPT.read_text(), "partial_words")
-        r = self.run_bash(fn + f"PARTIAL={partial} LEFT_OUT={left} PARTIAL_UNNAMED={unnamed}; partial_words")
+        n = "" if ign is None else f" NO_IGNORE={ign}"
+        r = self.run_bash(fn + f"PARTIAL={partial} LEFT_OUT={left}{n} PARTIAL_UNNAMED={unnamed}; partial_words")
         return r.stdout.split("REASON=")[0].strip()
 
     def test_unnamed_is_not_said_left_out(self):
@@ -327,10 +328,66 @@ class Unreadable(LibBase):
 
     def test_partial_words(self):
         self.assertEqual(self.words(2, 2), "2 path(s) couldn't be read whole, and are NOT in the backup")
+        # (Audit 2026-12-23 review: "some of", as listed: an extended attribute
+        # lost is no owner, mode or times lost.)
         self.assertEqual(self.words(1, 0), "1 path(s) couldn't be read whole: they are in the backup WITHOUT "
-                                           "their metadata (owner, mode, times, attributes)")
+                                           "some of their metadata (as listed: an extended attribute, such as an "
+                                           "SELinux label or an ACL; flags; or all of it)")
         self.assertEqual(self.words(3, 1), "3 path(s) couldn't be read whole: 1 are NOT in the backup, "
-                                           "2 are in it WITHOUT their metadata")
+                                           "2 are in it WITHOUT some of their metadata")
+        self.assertEqual(self.words(3, 1, ign=0), self.words(3, 1))
+
+    def test_partial_words_an_ignore_file_not_read_lost_nothing(self):
+        # The fork's PATH_MAX warning (ignore.rs): the folder is in the backup
+        # whole, and what its ignore file excludes is in it too.
+        self.assertEqual(self.words(1, 0, ign=1), "1 path(s) couldn't be read whole: they are folders whose ignore "
+                                                  "file couldn't be read (a path of PATH_MAX bytes or more): they are "
+                                                  "in the backup whole, and what that file excludes is too")
+        self.assertEqual(self.words(4, 1, ign=1), "4 path(s) couldn't be read whole: 1 are NOT in the backup, 2 are "
+                                                  "in it WITHOUT some of their metadata, 1 are in it whole, but their "
+                                                  "ignore file couldn't be read (what it excludes is in it too)")
+        self.assertEqual(self.words(2, 0, ign=1), "2 path(s) couldn't be read whole: 1 are in the backup WITHOUT some "
+                                                  "of their metadata, 1 are in it whole, but their ignore file couldn't "
+                                                  "be read (what it excludes is in it too)")
+        self.assertEqual(self.words(3, 1, ign=2), "3 path(s) couldn't be read whole: 1 are NOT in the backup, 2 are in "
+                                                  "it whole, but their ignore file couldn't be read (what it excludes is "
+                                                  "in it too)")
+
+    def test_the_ignore_only_rows_are_counted_apart(self):
+        # NO_IGNORE: the rows that lost only their ignore file (a row that
+        # lost metadata too counts as metadata).
+        text = SCRIPT.read_text()
+        line = re.search(r"^    NO_IGNORE=\$\(awk .*$", text, re.M).group(0)
+        f = self.t / "work" / "unreadable.txt"
+        f.parent.mkdir(exist_ok=True)
+        f.write_text("/a\tsaved without its ignore file: .ignore not read\n"
+                     "/b\tsaved without its ignore file: .ignore not read; saved without its metadata: x\n"
+                     "/c\tsaved without its metadata: y; saved without its ignore file: z\n"
+                     "/d\tleft out: e\n/e\tsaved without its ignore file: .gitignore not read\n")
+        r = self.run_bash(line.strip() + '\necho "N=$NO_IGNORE"')
+        self.assertIn("N=2\n", r.stdout, r.stderr)
+        self.assertIn('"not read whole: $PARTIAL: $LEFT_OUT left out, $((PARTIAL - LEFT_OUT - NO_IGNORE)) without some '
+                      'of their metadata, $NO_IGNORE without their ignore file (unreadable.txt)"', text)
+
+    def test_a_refused_listing_above_the_tree_isnt_counted(self):
+        # The fork leaves out of exit 3 a PermissionDenied listing the
+        # extended attributes of a directory above the tree (mapper.rs: above
+        # && xattr_list_refused), as restic does: it is no path of the backup,
+        # and partial:N doesn't count it (audit 2026-12-23 review).
+        s = self.t / "src"
+        pd = '`Os { code: 13, kind: PermissionDenied, message: "Permission denied" }`'
+        io = '`Os { code: 5, kind: Uncategorized, message: "Input/output error" }`'
+        xa = "[WARN] - ignoring error obtaining xargs: Error getting xattrs for"
+        self.assertEqual(self.listed(f"""\
+            2026-12-23T10:00:01 {xa} `"{self.t}"`: {pd}
+            2026-12-23T10:00:01 {xa} `"/"`: {pd}
+            2026-12-23T10:00:02 {xa} `"{s}"`: {pd}
+            2026-12-23T10:00:03 {xa} `"{s}/etc"`: {pd}
+            2026-12-23T10:00:04 {xa} `"{self.t}"`: {io}
+            """), [
+            "/\tsaved without its metadata: its extended attributes couldn't be listed: Permission denied",
+            "/etc\tsaved without its metadata: its extended attributes couldn't be listed: Permission denied",
+            f"{self.t}\tsaved without its metadata: its extended attributes couldn't be listed: Input/output error"])
 
     def warned(self, lines, snippet):
         (self.t / "work" / "warnings.txt").write_text("".join("\t".join(x) + "\n" for x in lines))
@@ -624,6 +681,57 @@ class RestoreFinds(unittest.TestCase):
         self.assertEqual(self.layout_of(("20261201-000000", "PASS"), ("20261205-000000", "PARTIAL"),
                                         ("20261209-000000", "FAIL")), "logs/20261205-000000/layout.json")
         self.assertEqual(self.layout_of(("20261211-000000", "FAIL")), "layout.json")
+
+
+@unittest.skipUnless(BASH, "needs bash")
+class ReadmeLoad(LibBase):
+    """F9: README.txt's restore command names each disk by its /dev/disk/by-id
+    link, never by the kernel name it had at the backup, its serial beside it."""
+
+    def readme(self, only_disk="no"):
+        t = self.t
+        dev, byid = t / "dev", t / "by-id"
+        dev.mkdir()
+        byid.mkdir()
+        for n in ("nvme0n1", "nvme1n1", "nvme0n1p1", "vda"):
+            (dev / n).write_text("")
+        for link, to in (("nvme-eui.0025385", "nvme0n1"), ("nvme-Samsung_990_S7KGNU0X123", "nvme0n1"),
+                         ("nvme-Samsung_990_S7KGNU0X123-part1", "nvme0n1p1"), ("wwn-0x5002538e", "nvme1n1"),
+                         ("nvme-WD_SN770_22X9", "nvme1n1")):
+            os.symlink(dev / to, byid / link)
+        exe(t / "bin" / "lsblk", textwrap.dedent("""\
+            #!/bin/bash
+            case ${@: -1} in
+                */nvme0n1) echo "S7KGNU0X123" ;;
+                */nvme1n1) echo "22X9" ;;
+                *) echo "" ;;
+            esac
+            """))
+        s = SCRIPT.read_text()
+        fn = function(s, "disk_by_id") + function(s, "readme_load")
+        r = self.run_bash(fn + f"BY_ID={byid} INTERNAL=(nvme0n1 nvme1n1 vda) ONLY_DISK={only_disk} SNAP_ID=abc; readme_load")
+        self.assertEqual(r.returncode, 0, r.stderr)
+        return r.stdout.split("REASON=")[0], byid
+
+    def test_by_id_with_the_serial_beside_it(self):
+        out, b = self.readme()
+        self.assertIn(f"--map nvme0n1={b}/nvme-Samsung_990_S7KGNU0X123 --erase {b}/nvme-Samsung_990_S7KGNU0X123 \\\n", out)
+        self.assertIn(f"--map nvme1n1={b}/wwn-0x5002538e --erase {b}/wwn-0x5002538e \\\n", out)  # the WWN first
+        self.assertIn(f"nvme0n1, serial S7KGNU0X123: {b}/nvme-Samsung_990_S7KGNU0X123\n", out)
+        self.assertIn(f"nvme1n1, serial 22X9: {b}/wwn-0x5002538e\n", out)
+        # No by-id link at all: the kernel name, said as one that can change.
+        self.assertIn("--map vda=/dev/vda --erase /dev/vda \\\n", out)
+        self.assertIn("vda, serial none: no /dev/disk/by-id name", out)
+        self.assertNotIn("--only-disk", out)
+        self.assertNotIn("--map nvme0n1=/dev/nvme0n1", out)
+
+    def test_only_disk_by_id_too(self):
+        out, b = self.readme("yes")
+        self.assertIn(f"--erase {b}/nvme-Samsung_990_S7KGNU0X123 --only-disk {b}/nvme-Samsung_990_S7KGNU0X123 \\\n", out)
+        self.assertIn("--erase /dev/vda --only-disk vda \\\n", out)
+
+    def test_the_readme_runs_it(self):
+        self.assertIn("\n    readme_load\n", SCRIPT.read_text())
 
 
 @unittest.skipUnless(BASH, "needs bash")

@@ -147,7 +147,7 @@ class Golden(unittest.TestCase):
         # has no facts for (world.HOSTS is two of the six since 2026-11-19), as a default
         # host left out of --hosts always gets, three at most (render_plan's cap).
         off = [h for h in t2lib.DEFAULT_HOSTS if h not in world.HOSTS]
-        self.assertEqual(p.render().count("\n"), 2 + min(len(off), 3))
+        self.assertEqual(p.render().count("\n"), 3 + min(len(off), 3))     # (its own line, fresh and sweep)
 
 
 class Report(unittest.TestCase):
@@ -234,6 +234,15 @@ class Report(unittest.TestCase):
         self.assertTrue(lines[-1].startswith("cinqcent nvme0n1 (WD_Blue_SN770)"))
         self.assertIn("sweep: SweepTest2 never ran, due now", text)
         self.assertNotRegex(text, r"serial")
+
+    def test_a_bko_rescue_no_run_tested_is_a_note(self):
+        """The plan's note of an image whose bko-rescue has no PASS at its digest is the report's too."""
+        gap = "bko-rescue untested at its digest: img:linux's 3f6a01d2c4b5 (no holt:debian13+rescue PASS at it)"
+        p = plan.Plan(argparse.Namespace(text="ImgTest2", word="ImgTest2", sweep=False, update=False), "img")
+        p.notes = [gap, "the plan's own"]
+        text = report.render_report(dict(self.RR, word="ImgTest2", family="img"), p, [], {"budget": {"run_gb": 2}}, now=1794182400)
+        self.assertIn(f"\nnote: {gap}\n", text)
+        self.assertNotIn("the plan's own", text)
 
 
 class ReserveNotes(unittest.TestCase):
@@ -666,8 +675,8 @@ class Runs(unittest.TestCase):
         self.assertEqual(rs.cells_doc(plan, "cinqcent")["cells"]["x"]["prev_needs"], ["b"])
         rs.ctx.ledger[0]["groups"] = dict(g, harness="edited")      # an edited check may change its needs
         self.assertIsNone(rs.cells_doc(plan, "cinqcent")["cells"]["x"]["prev_needs"])
-        hp = argparse.Namespace(cells=[argparse.Namespace(**dict(vars(pc), cell="holt:x", family="holt"))])
-        self.assertNotIn("prev_needs", rs.cells_doc(hp, "cinqcent")["cells"]["x"])
+        gp = argparse.Namespace(cells=[argparse.Namespace(**dict(vars(pc), cell="gate:x", family="gate"))])
+        self.assertNotIn("prev_needs", rs.cells_doc(gp, "cinqcent")["cells"]["x"])     # (holt's: test_needs_gone.py)
 
     def test_leftovers(self):
         rid = "t2s-20261101T0000-dead"

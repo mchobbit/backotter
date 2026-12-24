@@ -28,6 +28,8 @@ loader isn't signed.
   version (from `zfs.ko`) and its feature list
   (`/usr/share/zfs/compatibility.d/openzfs-X.Y`) from it; `assemble`, in the
   same directory, makes the image from that `root/`.
+- `boot-tail.release`, `boot-tail.test`: the end of `loader.conf` in the
+  release image and in its test copy (below).
 - `checks.sh`, `config-checks.sh`: `boot-test.py --platform freebsd`'s checks.
 
 ## The image
@@ -74,11 +76,15 @@ What changes from the memstick:
   primary console, which gets rc's output and prompts (single-user mode,
   fsck), and the loader menu shows there only (and on serial only through
   the firmware's console redirection), as with the Linux image's default
-  entry.  `--test` images name `comconsole` in `console=`, which makes serial
+  entry.  The test copy names `comconsole` in `console=`, which makes serial
   primary and puts the loader menu there too, as the Linux image's `--test`
   makes its serial entry the default; `console=` lists the screen as both
   `vidconsole` (the BIOS loader's name) and `efi` (the UEFI loader's).  A
-  10-second menu, 3 for `--test`.  The memstick's "Installer" branding is
+  10-second menu, 3 in the test copy.  Those lines are the file's end,
+  `boot-tail.release`: `../img-one.sh` makes the test copy from the release
+  image by writing `boot-tail.test` over it (`../img_pair.py`; the two are as
+  long as each other), and nothing else differs.  `--test` builds such an image
+  by hand.  The memstick's "Installer" branding is
   gone.  `kern.geom.raid.enable="0"` keeps graid from tasting the machine's
   disks at boot, which would start their RAID volumes and rebuild a dirty
   one (`../../docs/design/ro-boot-other.md`); `sysctl
@@ -111,7 +117,7 @@ What changes from the memstick:
   hangs the same way, and 128 KiB isn't small enough; 64 KiB
   (`kern.maxphys="65536"`) would do.  On EHCI it reads the stick fine, so
   `boot-test.py` gives FreeBSD an EHCI controller (`USB_CONTROLLER`) and
-  `--test` images keep FreeBSD's default, as real sticks do.
+  the test copies keep FreeBSD's default, as real sticks do.
 - **Typing into the serial console.**  FreeBSD's `sh` edits lines (libedit)
   on a terminal and mangles long lines typed fast, and the serial driver
   holds only 384 bytes while the system is busy, dropping the rest.

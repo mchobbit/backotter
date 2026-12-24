@@ -260,6 +260,21 @@ class Churn(unittest.TestCase):
         self.assertEqual(got.get("unexpected"), ["etc/rc.conf"])
         self.assertNotIn("usr/bin/true", sum(got.values(), []))
 
+    def test_no_list_takes_a_mode_that_moved(self):
+        # As the comparison has it: only bs1-manifest's META_EXPECTED does.
+        user = "var/lib/AccountsService/users/me"
+        old = {MF.FREEBSD_SOURCE: row(), "var/run/utx.active": row(mode="0o100644"), "var/run/dmesg.boot": row(mode="0o100644"),
+               user: row(mode="0o100644")}
+        new = {MF.FREEBSD_SOURCE: row(), "var/run/utx.active": row(mode="0o100666"), "var/run/dmesg.boot": row(mode="0o100600", mtime="2"),
+               user: row(mode="0o100600")}
+        self.assertEqual(Q.churn(MF, old, new), {"unexpected": ["var/run/dmesg.boot", "var/run/utx.active"], "general": [user]})
+
+    def test_gone(self):
+        # A system's own list takes what it removes; of the rest, GONE.
+        old = {MF.FREEBSD_SOURCE: row(), "var/run/bs1-cron/7": row(), "var/tmp/x": row(), "var/db/dhcpcd/x": row()}
+        self.assertEqual(Q.churn(MF, old, {MF.FREEBSD_SOURCE: row()}),
+                         {"var/run/*": ["var/run/bs1-cron/7"], "general": ["var/tmp/x"], "unexpected": ["var/db/dhcpcd/x"]})
+
     def test_the_boot_pool_layout(self):
         # F11's first round: the kernel and /boot's files under bootpool/,
         # the GELI metadata backup written again by load.

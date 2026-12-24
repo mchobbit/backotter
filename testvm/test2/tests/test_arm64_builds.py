@@ -262,25 +262,29 @@ sums() {
     true
 }
 [[ " ${args[*]} " == *" --dry-run "* ]] && exit 0
+# rec DIR: the commit file of its restic-bko, as the real part leaves it
+rec() { echo "$RESTIC_COMMIT (from src/restic)" > "$b/$1/restic-commit"; }
 case $mode in
   chopin)
     : > "$b/build-chopin.tsv"; : > "$b/build-chopin.files"
     if [[ ,$a, == *,amd64,* ]]; then
-        mkdir -p "$b/linux" && echo "restic-bko amd64" > "$b/linux/restic-bko"
+        mkdir -p "$b/linux" && echo "restic-bko amd64" > "$b/linux/restic-bko" && rec linux
         printf 'chopin\trestic-bko\tlinux\tbuilt\t1\t1111\td0\n' >> "$b/build-chopin.tsv"
-        echo linux/restic-bko >> "$b/build-chopin.files"
+        printf 'linux/restic-%s\n' bko commit >> "$b/build-chopin.files"
     fi
-    mkdir -p "$b/linux-arm64" && echo "restic-bko arm64" > "$b/linux-arm64/restic-bko"
+    mkdir -p "$b/linux-arm64" && echo "restic-bko arm64" > "$b/linux-arm64/restic-bko" && rec linux-arm64
     printf 'chopin\trestic-bko\tlinux-arm64\tbuilt\t1\taaaa\td1\nchopin\trustic-bko\tlinux-arm64\tcheck-built\t9\t%s\td2\n' \
         "${FAKE_RUSTIC_CHECK:-bbbb}" >> "$b/build-chopin.tsv"
-    echo linux-arm64/restic-bko >> "$b/build-chopin.files"
+    printf 'linux-arm64/restic-%s\n' bko commit >> "$b/build-chopin.files"
     sums
     ;;
   cinqcent)
     printf 'cinqcent\trestic-bko\tlinux-arm64\tcheck-built\t1\t%s\td1\n' "${FAKE_RESTIC_CHECK:-aaaa}" > "$b/build-cinqcent.tsv"
     : > "$b/build-cinqcent.files"; sums ;;
   bigfoot)
-    mkdir -p "$b/linux-arm64" && echo "rustic-bko arm64" > "$b/linux-arm64/rustic-bko" && echo c > "$b/linux-arm64/rustic-commit"
+    mkdir -p "$b/linux-arm64" && echo "rustic-bko arm64" > "$b/linux-arm64/rustic-bko"
+    printf '%s (local, unpushed, from src/rustic)\nrustic_core %s (local, unpushed, from src/rustic_core)\n' \
+        "$RUSTIC_COMMIT" "$RUSTIC_CORE_COMMIT" > "$b/linux-arm64/rustic-commit"
     printf 'bigfoot\trustic-bko\tlinux-arm64\tbuilt\t9\tbbbb\td3\n' > "$b/build-bigfoot.tsv"
     printf 'linux-arm64/rustic-bko\nlinux-arm64/rustic-commit\n' > "$b/build-bigfoot.files" ;;
   sums) sums ;;
@@ -349,14 +353,15 @@ class BuildRoundArm64(unittest.TestCase):
         self.assertEqual(self.w.read("cinqcent", f"{self.b}/SHA256SUMS"), self.w.read("chopin", f"{self.b}/SHA256SUMS"))
         self.assertIn("./linux-arm64/rustic-bko", self.w.read("chopin", f"{self.b}/SHA256SUMS"))
         arm = self.w.read("chopin", f"{self.b}/linux-arm64/SHA256SUMS")
-        self.assertEqual([l.split("  ")[1] for l in arm.splitlines()], ["./restic-bko", "./rustic-bko", "./rustic-commit"])
+        self.assertEqual([l.split("  ")[1] for l in arm.splitlines()],
+                         ["./restic-bko", "./restic-commit", "./rustic-bko", "./rustic-commit"])
         for h in ("cinqcent", "bigfoot"):
             self.assertEqual(self.w.read(h, f"{self.b}/linux-arm64/SHA256SUMS"), arm, h)
         # bigfoot: bin/linux-arm64/ whole, and nothing else of the round's
         self.assertEqual(self.w.read("bigfoot", f"{self.b}/linux-arm64/restic-bko"), "restic-bko arm64\n")
         self.assertEqual(sorted(os.listdir(os.path.join(self.w.home("bigfoot"), self.b))),
                          ["build-bigfoot.files", "build-bigfoot.tsv", "linux-arm64"])
-        self.assertIn("bigfoot: " + self.b + "/{linux-arm64} copied from chopin (its arm64 binaries only), 3 sums checked",
+        self.assertIn("bigfoot: " + self.b + "/{linux-arm64} copied from chopin (its arm64 binaries only), 4 sums checked",
                       r.stdout)
         # the table has the three hosts' rows; the cross-checks match
         self.assertIn("bigfoot\trustic-bko\tlinux-arm64\tbuilt", r.stdout)
@@ -380,7 +385,7 @@ class BuildRoundArm64(unittest.TestCase):
         self.assertIn("roundr2's arm64 directories not copied back to bigfoot (the build failed)", r.stdout)
         self.assertIn("roundr2 not copied to cinqcent cage (the build failed)", r.stdout)
         self.assertFalse(os.path.exists(os.path.join(self.w.home("bigfoot"), self.b, "linux-arm64", "restic-bko")))
-        self.assertFalse(os.path.exists(self.w.home("cage")))
+        self.assertTrue(self.w.untouched("cage"))
 
     def test_rustics_cross_arch_difference_is_said_and_fails_nothing(self):
         # Bigfoot's native build and Chopin's cross build can't be the same bytes (cargo hashes
@@ -447,8 +452,12 @@ class DistArm64(unittest.TestCase):
         b = f"{W}/roundr1/bin"
         self.w.put("chopin", f"{b}/linux-arm64/restic-bko", "restic arm64\n", 0o755)
         self.w.put("chopin", f"{b}/linux-arm64/rustic-bko", "rustic arm64\n", 0o755)
+        RD.round_bin(self.w)   # the amd64 files
+        for c in ("restic-commit", "rustic-commit"):   # (the same commits')
+            self.w.put("chopin", f"{b}/linux-arm64/{c}", self.w.read("chopin", f"{b}/linux/{c}"))
         self.w.put("chopin", f"{b}/linux-arm64/SHA256SUMS", self.w.sums("chopin", f"{b}/linux-arm64"))
-        return RD.round_bin(self.w)   # the amd64 files, and the SHA256SUMS of all
+        self.w.put("chopin", f"{b}/SHA256SUMS", self.w.sums("chopin", b))   # of all
+        return b
 
     def test_an_arm64_host_gets_only_the_arm64_directories(self):
         b = self.arm_round()
@@ -456,8 +465,9 @@ class DistArm64(unittest.TestCase):
         self.assertEqual(r.returncode, 0, r.stdout + r.stderr)
         self.assertEqual(self.w.files("cage", b), self.w.files("chopin", b))
         self.assertEqual(sorted(self.w.files("bigfoot", b)),
-                         ["linux-arm64/SHA256SUMS", "linux-arm64/restic-bko", "linux-arm64/rustic-bko"])
-        self.assertIn(f"bigfoot: {b}/{{linux-arm64}} copied from chopin (its arm64 binaries only), 2 sums checked there",
+                         ["linux-arm64/SHA256SUMS", "linux-arm64/restic-bko", "linux-arm64/restic-commit",
+                          "linux-arm64/rustic-bko", "linux-arm64/rustic-commit"])
+        self.assertIn(f"bigfoot: {b}/{{linux-arm64}} copied from chopin (its arm64 binaries only), 4 sums checked there",
                       r.stdout)
         self.assertTrue(os.access(os.path.join(self.w.home("bigfoot"), b, "linux-arm64", "restic-bko"), os.X_OK))
 
@@ -468,7 +478,7 @@ class DistArm64(unittest.TestCase):
         self.assertIn("bigfoot: would copy backotter-work/roundr1/bin's arm64 directories from chopin", r.stdout)
         r = self.br("--dist-only", "--dry-run", "--dist-hosts", "all", "r1")
         self.assertNotIn("bigfoot", r.stdout)   # all: the amd64 hosts, as A1 made it
-        self.assertFalse(os.path.exists(self.w.home("bigfoot")))
+        self.assertTrue(self.w.untouched("bigfoot"))
 
     def test_a_round_without_arm64(self):
         b = RD.round_bin(self.w)

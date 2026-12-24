@@ -1091,7 +1091,7 @@ mod tests {
         // As mke2fs makes it: removed, the mark consumed.
         mk("/a", 0o700);
         let Some((ok, _, err)) = as_root(&with_mark("/a")) else {
-            eprintln!("no user namespaces here: lost_found_only_mke2fs_empty_one skipped");
+            crate::skip::skip("no user namespaces here");
             return;
         };
         assert!(ok && err.is_empty(), "{err}");
@@ -1145,7 +1145,7 @@ mod tests {
         t.file("/run/mark", "/dev/vdb2\n");
         // Mount: removed, mark gone.
         let Some((ok, _, err)) = ns(&lost_found_cmd(&root, &mark)) else {
-            eprintln!("no user namespaces here: lost_found_resume_keeps_the_restored_one skipped");
+            crate::skip::skip("no user namespaces here");
             return;
         };
         assert!(ok && err.is_empty() && !lf.exists() && !t.p("/run/mark").exists(), "{err}");

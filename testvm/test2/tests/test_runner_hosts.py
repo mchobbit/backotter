@@ -389,6 +389,7 @@ class QueueCantWhy(unittest.TestCase):
         w = f"no {self.w}/vms/freebsd15-ufs/*.qcow2 here (rescuer of freebsd14)"
         self.assertEqual(self.why("freebsd14"), w)
         self.assertEqual(self.why("freebsd14+img"), w)
+        self.assertEqual(self.why("freebsd14+rescue"), w)
         self.assertEqual(self.why("netbsd10"), f"no {self.w}/vms/netbsd11/*.qcow2 here (rescuer of netbsd10)")
         self.assertEqual(self.why("haiku6"), f"no {self.w}/vms/haiku6/*.qcow2 here")   # its own image first
         self.assertIsNone(self.why("debian13"))   # a Linux line has none
@@ -420,6 +421,7 @@ class QueueCantWhy(unittest.TestCase):
         self.assertEqual(self.why("debian13"), f"no rescuer {self.l}/rescuer/rescuer.qcow2 here")
         self.assertEqual(self.why("redox"), f"no rescuer {self.l}/rescuer/rescuer.qcow2 here")   # ht1-offline.sh's too
         self.assertIsNone(self.why("debian13+img"))   # the pinned image is its rescuer
+        self.assertIsNone(self.why("debian13+rescue"))
         self.assertIsNone(self.why("freebsd15"))      # rescued by a BSD guest
         # (a UEFI guest too, the UEFI rescuer there: ht1.sh asks for the plain one before it picks)
         g = os.path.join(self.w, "vms", "pop24")
@@ -432,6 +434,7 @@ class QueueCantWhy(unittest.TestCase):
         self.assertEqual(self.why("debian13"), f"no f2fs-tools and jfsutils debs in {self.l}/bin here")
         self.assertIsNone(self.why("redox"))          # ht1-offline.sh copies no debs
         self.assertIsNone(self.why("debian13+img"))
+        self.assertIsNone(self.why("debian13+rescue"))
 
     def test_pclinuxos_bios(self):
         """pclinuxos-bios's rebuild boots the UEFI rescuer's kernel (ht1.sh's RKERN, which refuses
@@ -675,6 +678,8 @@ class QueueLaunchPlace(unittest.TestCase):
         line over the ceiling under --reserve 0 M as before 2026-11-23."""
         job, _, _ = self.launch("debian13+img=15%4", after="2.0 21.2")
         self.assertEqual(job, f"HT_RAM=1 WEAR_TAG=ht1:r1:debian13-img HT_VARIANT=img --reserve 15 4 {self.JOB} debian13 r1")
+        job, _, _ = self.launch("debian13+rescue=15%4", after="2.0 21.2")
+        self.assertEqual(job, f"HT_RAM=1 WEAR_TAG=ht1:r1:debian13-rescue HT_VARIANT=rescue --reserve 15 4 {self.JOB} debian13 r1")
         job, last, said = self.launch("vanilla3+img=30%4")
         self.assertIsNone(job, "cant_why's: back to the others")
         self.assertEqual(said, ["BACK vanilla3+img=30%4: not started here: over"])

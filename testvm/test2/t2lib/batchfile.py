@@ -721,7 +721,8 @@ def effective_args(entry, settings, known=None):
     if known is not None:
         from . import words
         try:
-            rnd = words.parse(argv, known).round
+            w = words.parse(argv, known)
+            rnd = w.round or w.rest     # (SweepTest2 rest: the last sweep's)
         except words.Refused:
             return list(entry.args)
     elif entry.family in ("bko", "sweep"):

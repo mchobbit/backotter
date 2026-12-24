@@ -136,7 +136,8 @@ architectures, each takes only the hosts it can use:
   stick/deal-units.py. `--split legacy` is the old fixed chopin/cinqcent
   split, and takes those two alone). The round's collector is the host
   pick-host ranks first among `--hosts` (`--collector` names one; `--split
-  legacy` keeps Chopin). `--dist-hosts all`
+  legacy` keeps Chopin). It ends by asking every enabled host, arm64 ones
+  included, for another build under the round's name. `--dist-hosts all`
   means every amd64 host. An arm64 host named in `--dist-hosts` gets only the
   round's arm64 directories (`bin/linux-arm64/`, with its own SHA256SUMS),
   never an amd64 binary. `--arch arm64` adds the first host with the
@@ -175,9 +176,9 @@ build role; so do the small hosts since 2026-11-14, but only a big one builds
 bko-holt (any build host may be promote-bins.sh's `--from` since 2026-11-27). Only Chopin has the fleet role (since 2026-11-13). Cinqcent is a
 cache host with every guest: most of its `vms/` entries are links into its
 vm-store cache (cap 150G, floor 50G), and the rest are full folders: the
-guests whose disks back kept qcow2 overlays outside `vms/`, the 21 versions
-published 2026-11-13 (relinked once Bigfoot has them), and
-freebsd15-builder (a link to imgbuild). A publish reaches its links itself:
+guests whose disks back kept qcow2 overlays outside `vms/`, and the 21
+versions published 2026-11-13 (relinked once Bigfoot has them). A publish
+reaches its links itself:
 Chopin's `vm-store publish` runs `vm-store link` on each cache host for the
 guests it moved, and `vm-store status --farm` on Chopin shows any host left
 behind. vm-update doesn't reach them, and link never replaces a full
@@ -195,6 +196,15 @@ the CN600's mkfs options; rsync -aHAXS, checksum compare 0 differences;
 fstab backup `/etc/fstab.bak-20261128-sk900`). The CN600 sits in a USB
 enclosure, relabelled `cinq-fast-us`, and nothing mounts it; the cache's
 cap and floor are unchanged.
+
+**The FreeBSD image builder**, `vms/freebsd15-builder` (a link to
+`/bkoscratch/imgbuild/vms`, about 60 GiB), is kept on two hosts only since
+2026-12-23 (the user): Chopin, the image round's reference, and Czerny. The
+one record of them is `BUILDER_HOSTS` in `stick/img_seed.py`. On the other
+hosts the link dangles, which is as it should be: an image round deals its
+FreeBSD unit to one of the two, `rg build freebsd` refuses any other host, and
+`testvm/pick-host --all --guest freebsd15-builder` names them. To have it on
+another host again: `stick/img-seed.sh --builder HOST`, that host named alone.
 
 vm-update updates every guest it can reach over SSH. Sculpt OS
 (`sculpt2610`) has no sshd: its `no-ssh` makes vm-update refuse it, and
@@ -458,7 +468,9 @@ each of these is decided per cell, from the host's facts, not from its name:
   (`--reserve 13 5`) and
   ubuntu26-zfsmirror (23 GiB). The gate's per-host loop cells are the
   exception: they run on a small host too, with that class's smaller
-  `host_reserve` (`loop:linux` 8.5 4, `loop:sparse` 6 4);
+  `host_reserve` (`loop:linux` 8.5 4, `loop:sparse` 6 4), and at one key one
+  small host runs each for them all (testvm/test2/README.md, "How a plan
+  decides");
 - the holt pins in `classes.json`: openbsd8 on Chopin, and dragonfly6 and redox
   on Cinqcent. The redox tools are also on Cage and Copland, but not on Chopin.
 - UEFI holt sources, which run only where `rescuer-uefi.qcow2` exists (Chopin,
@@ -574,6 +586,30 @@ other sessions' runs.
      zfs-dkms zfsutils-linux` (ZFS from trixie contrib, built by DKMS against
      the running kernel's headers; check `modprobe zfs`). bcachefs-tools and
      ufsutils aren't packaged for trixie.
+   - Two of the stock udev rules masked, so that the host never assembles or
+     activates a guest's RAID or LVM by itself (vm-mount, compare.py and the
+     guest builders do that explicitly, and an array or group the host took
+     first makes their disks busy): `for r in 64-md-raid-assembly 69-lvm; do
+     sudo ln -sfn /dev/null /etc/udev/rules.d/$r.rules; done; sudo udevadm
+     control --reload`, while no guest disk is attached. Leave 55-dm, 56-lvm,
+     60-persistent-storage-dm and 63-md-raid-arrays alone: they make the
+     `/dev/VG`, `/dev/mapper` and `/dev/md` names the scripts use. No
+     initramfs rebuild is needed. Not for a host whose own disks are on LVM or
+     md. Cinqcent since 2026-11-07, the other five since 2026-12-23. Keep
+     vm-mount's and vm-umount's undo of what a host activated: a reinstalled
+     host has the stock rules until this step.
+   - DNS: the router first, then two public servers, in
+     `/etc/NetworkManager/conf.d/90-bko-dns.conf` (`[global-dns]`
+     `options=timeout:2,attempts:2`; `[global-dns-domain-*]`
+     `servers=192.168.68.1,8.8.8.8,1.1.1.1`), then `sudo nmcli general reload`.
+     The router's DHCP gives 8.8.8.8 alone, so one server that didn't answer
+     stopped name lookups on every host. A slirp guest asks the first server
+     only. All six hosts since 2026-12-23.
+   - CPU clock: no boost (`/etc/tmpfiles.d/bko-no-boost.conf`: `w
+     /sys/devices/system/cpu/cpufreq/boost - - - - 0`). Measured 2026-12-23 at
+     base clock with every thread on `openssl speed rsa4096`: Cage and Czerny
+     85-86 C within a minute, Clementi 91 C after 34 s, so the Ryzen 7 255 boxes
+     have no room for it either.
    - python3-virt-firmware (`virt-fw-vars`), for `vm-run --mok`: the guests
      whose `vm-run-options` enroll a MOK (anduinos2, solus49) don't boot
      without it. Choubox lacked it at its join (GuestTest2All
@@ -678,9 +714,10 @@ other sessions' runs.
      Without it `caps.netbsd_build` is false.
    - `bash stick/zig-tools.sh --install` as `m` on the host (zig and
      cargo-zigbuild for arm64 builds).
-   - `stick/img-seed.sh --check NAME`, then `stick/img-seed.sh --media
-     --builder NAME` from the Mac (docs/design/img-speed.md §5.1): the Linux
-     image's slim and ISO, img-media, and vms/freebsd15-builder.
+   - `stick/img-seed.sh --check NAME`, then `stick/img-seed.sh --media NAME`
+     from the Mac (docs/design/img-speed.md §5.1): the Linux image's slim and
+     ISO, and img-media. No `--builder`: Chopin and Czerny alone keep
+     vms/freebsd15-builder ("Big and small hosts" above).
 7. **Binaries.** First run `testvm/promote-bins.sh --dry-run NAME`, then
    `testvm/promote-bins.sh NAME`. This copies bko-bin, cmp-bin and holt-bin
    from Chopin, each file checked by sha256. Then, for each round still in use,
@@ -694,7 +731,8 @@ other sessions' runs.
    `testvm/compare/cmp-run.sh --ceiling` prints the expected `DISK MEM`.
 9. **Trial runs.** Run GateTest2 (the HostTest2 layers) and one representative
    per family with `--hosts` naming the new host. For a small host, these are
-   the cells that fit it.
+   the cells that fit it. It runs the gate's two loops itself this once: the
+   other small hosts' PASSes stand for it only after a PASS of its own.
 10. **Join the defaults.** Set `"default": true` in hosts.json, then update
     what counts the default hosts: `tests/test_hosts.py`,
     `tests/test_gate_hosts.py`, `tests/test_host_table.py`,

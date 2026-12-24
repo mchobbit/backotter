@@ -820,18 +820,52 @@ cargo test
   every `*.json`).
 - `tests/root_stack.rs` (ignored by default): builds md RAID1 + LUKS2 + LVM
   + ext4/XFS and a ZFS mirror on loop devices and checks the dump against
-  mdadm, cryptsetup, lvs and zpool.  It changes the running system, so run
-  it as root in a throwaway guest, a `vm-run --snapshot --memory 3072` of
-  testvm's debian13-zfs, with the test binary and `bko-holt` copied in and
-  mdadm, cryptsetup, lvm2, xfsprogs and dosfstools installed (last passed
-  2026-11-07, bko-holt 0.2.3):
+  mdadm, cryptsetup, lvs and zpool.  It changes the running system, so it
+  runs as root in a throwaway guest: GateTest2's layer gate:holt-root does
+  that (`testvm/test2/gate/holt-root.sh`).  By hand, a `vm-run --snapshot
+  --memory 3072` of testvm's debian13-zfs, with the test binary and
+  `bko-holt` copied in and mdadm, cryptsetup, lvm2, xfsprogs and dosfstools
+  installed:
 
   ```
-  BKO_HOLT_BIN=/root/bko-holt ./root_stack-* --ignored --test-threads 1
+  BKO_HOLT_NEED_ROOT=1 BKO_HOLT_BIN=/root/bko-holt ./root_stack-* --ignored --test-threads 1
   ```
 
   `BKO_HOLT_BIN` also lets `tests/cli.rs` and `tests/load_cli.rs` run
   outside the build tree.
+- `tests/suite.rs`: the suite itself.  Every ignored test says why, in one
+  of these forms: `ID: ...`, an open bug it pins (`docs/audit-ledger.md`'s
+  id, or OtterGrind2's `og2 KEY`), so it fails until the bug is fixed, and
+  then loses its `#[ignore]` (GateTest2 runs these too, and FAILs when one
+  passes or its id has no open row there); `root only: ...`; `needs BKO_...`
+  or `run by ...`, run by hand.  `cargo test --test suite -- --show-output`
+  lists them, each with its kind, name, file and reason.
+
+A test that can check nothing where it runs (not root, a tool or a file that
+isn't there) passes, but says so in one line on standard error, which cargo
+shows whatever the test's result (`tests/common/skip.rs`):
+
+```
+BKO-HOLT-TEST-SKIPPED: load::codes::tests::the_spec_lists_every_code: .../docs/design/holt-json.md isn't here
+```
+
+A gate that has what a test needs makes that a failure:
+`BKO_HOLT_NEED_SPEC=1` says docs/design/holt-json.md is there
+(`the_spec_lists_every_code`), `BKO_HOLT_NEED_ROOT=1` that the tests run as
+root with what the root-only ones need (`kernel_flags_cleared_as_root` of
+`src/load/unflag.rs`, which isn't ignored, needs inode flags on `$TMPDIR`'s
+filesystem).  The root-only ones, for a throwaway guest (`--ignored
+--test-threads 1`; gate:holt-root runs them all, and that one):
+
+| test | needs, beside mount, losetup and udevadm |
+|---|---|
+| `md_luks_lvm_stack` (`tests/root_stack.rs`) | sfdisk, mdadm, cryptsetup, lvm2, dosfstools, e2fsprogs, xfsprogs; md, dm-crypt; 2 GiB in /var/tmp (sparse) |
+| `zfs_mirror_pool` (`tests/root_stack.rs`) | zfsutils-linux and the zfs module; 1 GiB in /var/tmp (sparse) |
+| `mdsb::tests::superblock_read_past_the_cache` | nothing more |
+| `ovlorigin::tests::decodes_on_the_lower` | `$TMPDIR` on a filesystem with file handles (ext4, btrfs, XFS) |
+| `ovlorigin::tests::open_tree_sees_beneath` | the same |
+| `ovlorigin::tests::restored_btrfs_end_to_end` | btrfs-progs, e2fsprogs; btrfs, overlay; 384 MiB in `$TMPDIR` |
+| `scenarios::zimaos::zimaos_check_past_the_disks_cache` | blockdev |
 
 `BKO_HOLT_TEST_TMP` moves the tests' scratch files (default `$TMPDIR`);
 `SOURCE_DATE_EPOCH` fixes the report's timestamp.

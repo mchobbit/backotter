@@ -202,7 +202,8 @@ physical testbeds.
      controller pids, each matched to its lock file) so the freeze has the
      farm.
    - **Classify** (light model): read each run's rows. A run that stopped
-     early (harness stop, host loss): rerun only its unfinished cells by name
+     early (harness stop, host loss; not HoltTest2's `first wave`, whose rest
+     waits for the fix): rerun only its unfinished cells by name
      from loop-wt with `--harness-stop 4`, before the cutoff, and wait. Every
      non-PASS row (FAIL, FLAKY-FAIL, HARNESS, LOST, invalid, stop) gets a
      kind: bug, flake, lines-only, harness, upstream, infra. Auto-accept a
@@ -240,7 +241,8 @@ physical testbeds.
    for committers, up to 60 min for live runs). On a branch, merge
    `origin/main` once more first (clean merges only). On the main machine, if the
    round committed to the forks, build a new unpromoted bin round
-   (stick/build-round.sh) and sweep on it. sync-hosts.sh, reproject,
+   (stick/build-round.sh, with a ROUND name of its own: one a host holds from
+   other commits is refused) and sweep on it. sync-hosts.sh, reproject,
    `checkout --detach` loop-wt. Start BkoTest2All with the policy harness stop
    (no `--harness-stop 4`); it must end by report_by minus 2 h (drop
    ImgTest2All first if not). Logs `freeze-<family>.log`, pidfile

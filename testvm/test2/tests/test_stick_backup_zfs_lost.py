@@ -20,7 +20,7 @@ HEALTHY = [
 # what a restore refuses by itself, so that these run there too.)
 FINISH = """RAW_DIRTY=no LEFT=() GAPS=() LEFT_EMPTY=() PARTIAL_UNNAMED=no RESTORE=
 OWN_MNT=no S0_PENDING=no HDR_DIR= STICK= PW= PW_OURS=no POWEROFF=yes EXCL=() DEGRADED=() STACKED=no
-SNAP_ID=abc SNAP_CHECKED=yes PARTIAL=0 LEFT_OUT=0 NAME=BKOBACKUP STAMP=s MDIR= WROTE=yes
+SNAP_ID=abc SNAP_CHECKED=yes PARTIAL=0 LEFT_OUT=0 NO_IGNORE=0 NAME=BKOBACKUP STAMP=s MDIR= WROTE=yes
 sync() { :; }
 systemctl() { echo "systemctl $*"; }
 """

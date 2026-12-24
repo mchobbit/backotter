@@ -1,5 +1,6 @@
 #!/usr/bin/env python3
-"""cmp-rig.py's self-test: its judges on records made up here, no VM.  Anywhere:
+"""cmp-rig.py's self-test: its judges on records made up here, and cmp-loop.sh's
+rescuer boots (r_up) with a fake ssh; no VM.  Anywhere:
 
   python3 testvm/holttest1d/cmp-rig-test.py
 """
@@ -11,6 +12,8 @@ import importlib.util
 import io
 import json
 import os
+import re
+import subprocess
 import tempfile
 import unittest
 
@@ -296,6 +299,33 @@ class TestBlkdebug(unittest.TestCase):
             lines, rc, last = verdict(rig.judge_blkdebug, t)
             self.assertEqual(rc, 1)
             self.assertTrue(last.startswith("RESULT: HARNESS"))
+
+
+class TestRescuerBoots(unittest.TestCase):
+    """cmp-loop.sh's r_up: /mnt a private mount of its own in the source boot alone (B6-X.1);
+    the rebuild and verify boots keep the rescuer's own propagation, so that load's mounts
+    and close's cleanup of their copies in the services' namespaces are as on a rescuer."""
+
+    def boot(self, name):
+        with open(os.path.join(HERE, "cmp-loop.sh"), encoding="utf-8") as f:
+            body = re.search(r"^r_up\(\) {.*?^}\n", f.read(), re.M | re.S).group(0)
+        script = ('set -uo pipefail\nWORK=$1 OUT=$1 PORT=1 RESCUER=/r T=/t\n'
+                  "qemu_pid() { :; }; ss() { :; }; qemu-img() { :; }; chmod() { :; }; setsid() { :; }\n"
+                  "sleep() { :; }; say() { :; }; harness() { echo \"HARNESS $*\"; }; r_down() { :; }\n"
+                  "sshk() { [[ $* == true ]] || printf 'ssh %s\\n' \"$*\"; }\n"
+                  + body + f'r_up {name} "$WORK/a.raw" "$WORK/b.raw"; echo rc=$?\n')
+        with tempfile.TemporaryDirectory() as work:
+            os.mkdir(os.path.join(work, "logs"))
+            r = subprocess.run(["bash", "-c", script, "x", work], capture_output=True, text=True, timeout=60)
+        self.assertEqual(r.stderr, "", r)
+        return r.stdout
+
+    def test_private_in_the_source_boot_alone(self):
+        share = "mkdir -p /mnt/share && mount -t 9p -o trans=virtio,version=9p2000.L,ro bkoshare /mnt/share"
+        self.assertEqual(self.boot("source"),
+                         f"ssh mount --bind /mnt /mnt && mount --make-private /mnt && {share}\nrc=0\n")
+        for name in ("rebuild-A", "rebuild-B", "verify-A"):
+            self.assertEqual(self.boot(name), f"ssh {share}\nrc=0\n", name)
 
 
 class TestMain(unittest.TestCase):

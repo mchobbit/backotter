@@ -1,13 +1,15 @@
 """F14's tests (docs/design/img-speed.md §12 F14): testvm/holt-warm, the warm bko-holt build dirs
 on any build host (chosen by pick-host --reserve 2 4, recorded per tag), and
-testvm/holt-warm-host.sh, its host side: the warm cargo test, and the prune of stale tags (only
-cargo's target dirs, or --whole tags, and never a tag in use, open or locked).
+testvm/holt-warm-host.sh, its host side: the warm cargo test, and the prune of stale tags and, over
+--cap GIB, of those idle longest (only cargo's target dirs, or --whole tags, and never a tag in use,
+open, locked or named on a command line), which holt-warm test starts by itself.
 
 No host, no ssh: ssh, rsync, pick-host, cmp-run.sh, rustup and cargo are stand-ins that work in a
 temporary directory.  Run from the worktree: python3 -m unittest discover testvm/test2/tests.
 """
 
 import os
+import re
 import shutil
 import subprocess
 import tempfile
@@ -49,32 +51,50 @@ def age(top, days):
         os.utime(d, (t, t))
 
 
-def tag(root, name, target="target", src=True, days=10):
-    """A tag ROOT/NAME: src/holt, a log, and a cargo target dir named TARGET (None: none), all
-    DAYS days old."""
+def tag(root, name, target="target", src=True, days=10, kib=4):
+    """A tag ROOT/NAME: src/holt, a log, and a cargo target dir named TARGET (None: none) with a
+    binary of KIB KiB, all DAYS days old."""
     t = os.path.join(root, name)
     if src:
         wr(os.path.join(t, "src", "holt", "Cargo.toml"), "[package]\n")
     wr(os.path.join(t, "test.log"), "ok\n")
     if target:
         wr(os.path.join(t, target, "CACHEDIR.TAG"), SIG)
-        wr(os.path.join(t, target, "debug", "bko-holt"), "x" * 4096)
+        wr(os.path.join(t, target, "debug", "bko-holt"), "x" * 1024 * kib)
     age(t, days)
     return t
 
 
-class Prune(unittest.TestCase):
-    """holt-warm-host.sh prune ROOT DAYS: a stale tag loses its cargo target dirs, and only those."""
+class HostPrune(unittest.TestCase):
+    """What the tests of holt-warm-host.sh prune share: a root in a temporary directory, its last
+    name its own (the prune goes by ROOT's last name/TAG when it looks for a tag in open files and
+    command lines, and other sessions run these tests on this machine too), and a bin/ of
+    stand-ins first on PATH.  Its nice runs the command as it is: a busy Mac starves nice -n 19."""
 
     def setUp(self):
-        self.t = tempfile.mkdtemp(prefix="holt-warm-")
+        self.t = os.path.realpath(tempfile.mkdtemp(prefix="holt-warm-"))
         self.addCleanup(shutil.rmtree, self.t, True)
-        self.root = os.path.join(self.t, "holt-warm")
+        self.root = os.path.join(self.t, "warm" + os.path.basename(self.t)[len("holt-warm"):])
         os.makedirs(self.root)
+        self.bin = os.path.join(self.t, "bin")
+        self.stand_in("nice", 'shift 2; exec "$@"')
+        self.env = dict(os.environ, PATH=self.bin + os.pathsep + os.environ["PATH"])
 
-    def prune(self, *args, days="7", env=None):
-        return subprocess.run(["bash", HOST_SH, "prune", self.root, days, *args],
-                              capture_output=True, text=True, timeout=60, env=env)
+    def stand_in(self, name, body):
+        """NAME on PATH is a script of BODY; $REAL in it is the real one."""
+        wr(os.path.join(self.bin, name), f'#!/bin/bash\nREAL="{shutil.which(name)}"\n{body}\n', 0o755)
+
+    def prune(self, *args, days="7", root=None):
+        return subprocess.run(["bash", HOST_SH, "prune", root or self.root, days, *args],
+                              capture_output=True, text=True, timeout=120, env=self.env)
+
+    def warm(self, name, target="target"):
+        """Tag NAME still has its cargo target dir."""
+        return os.path.isfile(os.path.join(self.root, name, target, "CACHEDIR.TAG"))
+
+
+class Prune(HostPrune):
+    """holt-warm-host.sh prune ROOT DAYS: a stale tag loses its cargo target dirs, and only those."""
 
     def test_stale_tag_loses_its_target_only(self):
         t = tag(self.root, "old", target="target")
@@ -115,6 +135,7 @@ class Prune(unittest.TestCase):
     def test_tag_that_is_a_target_dir_goes(self):
         t = os.path.join(self.root, "a6gp")
         wr(os.path.join(t, "CACHEDIR.TAG"), SIG)
+        wr(os.path.join(t, "x86_64-unknown-linux-musl", "CACHEDIR.TAG"), SIG)
         wr(os.path.join(t, "debug", "x"), "x")
         age(t, 10)
         r = self.prune()
@@ -170,14 +191,12 @@ class Prune(unittest.TestCase):
         # c6 gate:selftest: one readlink per process and per fd took 40 s on the controller (523
         # processes, 8393 fds), longer than test_tag_with_a_process_in_it_kept's sleep 30 lived.
         t = tag(self.root, "running")
-        bin_ = os.path.join(self.t, "bin")
         n = os.path.join(self.t, "readlink.n")
-        wr(os.path.join(bin_, "readlink"),
-           f'#!/bin/sh\necho x >>"{n}"\nexec "{shutil.which("readlink")}" "$@"\n', 0o755)
+        self.stand_in("readlink", f'echo x >>"{n}"; exec "$REAL" "$@"')
         p = subprocess.Popen(["sleep", "300"], cwd=os.path.join(t, "src", "holt"))
         self.addCleanup(p.wait)
         self.addCleanup(p.kill)
-        r = self.prune(env=dict(os.environ, PATH=bin_ + os.pathsep + os.environ["PATH"]))
+        r = self.prune()
         self.assertIn("keep running: a process has it open", r.stdout)
         self.assertLessEqual(len(rd(n).splitlines()), 10)
 
@@ -259,7 +278,8 @@ class HostTest(unittest.TestCase):
 
 class Mac(unittest.TestCase):
     """testvm/holt-warm on the Mac: the host is pick-host --reserve 2 4's, recorded per tag; test
-    syncs the tree and runs the host side under cmp-run.sh --reserve 2 4; prune runs on each host."""
+    syncs the tree, starts the host's prune to the cap (off here, but in the tests of it) and runs
+    the host side under cmp-run.sh --reserve 2 4; prune runs on each host."""
 
     def setUp(self):
         self.t = os.path.realpath(tempfile.mkdtemp(prefix="holt-warm-"))
@@ -283,6 +303,7 @@ class Mac(unittest.TestCase):
         wr(os.path.join(self.bin, "rsync"),
            "#!/bin/bash\na=()\nfor x; do case $x in *:/*) x=/${x#*:/} ;; esac; a+=(\"$x\"); done\n"
            f"echo \"rsync ${{a[*]}}\" >>{self.calls}\nexec /usr/bin/rsync \"${{a[@]}}\"\n", 0o755)
+        wr(os.path.join(self.bin, "nice"), '#!/bin/sh\nshift 2\nexec "$@"\n', 0o755)   # (HostPrune)
         self.pick = os.path.join(self.t, "pick-host")
         wr(self.pick, f"#!/bin/sh\necho \"pick $*\" >>{self.calls}\necho ${{PICKED:-m@copland.local}}\n", 0o755)
         self.cmp = os.path.join(self.t, "cmp-run.sh")
@@ -292,7 +313,7 @@ class Mac(unittest.TestCase):
         cb = os.path.join(self.home, ".cargo", "bin")
         wr(os.path.join(cb, "rustup"), "#!/bin/sh\necho rustc\n", 0o755)
         wr(os.path.join(cb, "cargo"), f"#!/bin/sh\necho \"cargo $* in $(pwd -P)\" >>{self.calls}\n", 0o755)
-        self.root = os.path.join(self.t, "hostroot")
+        self.root = os.path.join(self.t, "host" + os.path.basename(self.t))   # (its own: HostPrune)
         self.state = os.path.join(self.t, "state")
         self.ram = os.path.join(self.t, "ram")
         os.makedirs(self.ram)
@@ -302,7 +323,9 @@ class Mac(unittest.TestCase):
                    BKO_PICK_HOST=self.pick, BKO_CMP_RUN=self.cmp, BKO_HOLT_WARM_ROOT=self.root,
                    BKO_HOLT_WARM_STATE=self.state, BKO_HOLT_WARM_TMP=self.ram,
                    BKO_TESTVM=os.path.join(self.t, "no-testvm"),
-                   BKO_HOSTS_JSON=HOSTS_JSON, **extra)
+                   BKO_HOSTS_JSON=HOSTS_JSON, BKO_HOLT_WARM_CAP="0")
+        env.update(extra)
+        env = {k: v for k, v in env.items() if v is not None}
         return subprocess.run(["bash", os.path.join(self.repo, "testvm", "holt-warm"), *args], env=env,
                               capture_output=True, text=True, timeout=60)
 
@@ -415,6 +438,103 @@ class Mac(unittest.TestCase):
         r = self.hw("test", "f14")
         self.assertEqual(r.returncode, 101)
 
+    def pruned(self):
+        """The log of the prune a test started in the background, once that has ended."""
+        log = os.path.join(self.root, ".prune.log")
+        for _ in range(600):
+            text = rd(log) if os.path.exists(log) else ""
+            if re.search(r"(?m)^freed \d+ KiB$", text):
+                return text
+            time.sleep(0.1)
+        self.fail("the prune hasn't ended: " + text)
+
+    def test_test_keeps_the_host_within_the_cap(self):
+        for name, days in (("f14", 30), ("old", 20), ("used", 0)):
+            tag(self.root, name, days=days)
+        r = self.hw("test", "f14", BKO_HOLT_WARM_CAP="0.000001")
+        self.assertEqual(r.returncode, 0, r.stderr)
+        log = self.pruned()
+        self.assertRegex(log, r"(?m)^== 20\d\d-\d\d-\d\dT\d\d:\d\d:\d\dZ for the test of f14$")
+        self.assertRegex(log, r"(?m)^prune old: old/target \(\d+ KiB\), idle 480 h$")
+        self.assertRegex(log, r"(?m)^over the cap still, ")
+        self.assertEqual([os.path.isdir(os.path.join(self.root, x, "target")) for x in ("f14", "old", "used")],
+                         [True, False, True], log)
+        self.assertTrue(os.path.isdir(os.path.join(self.root, "old", "src")))
+        c = self.calls_()
+        self.assertIn("cmp --reserve 2 4 tag=holt-warm:f14", c)
+        self.assertIn(f"cargo test --offline in {self.root}/f14/src/holt", c)
+
+    def test_cap_from_the_environment(self):
+        """80 GiB unless BKO_HOLT_WARM_CAP says otherwise; 0 starts no prune, and what is no
+        number is refused before any host is asked."""
+        r = self.hw("test", "f14", BKO_HOLT_WARM_CAP=None)
+        self.assertEqual(r.returncode, 0, r.stderr)
+        self.assertIn(f"{self.root} holds 0.0 GiB, the cap is 80 GiB\n", self.pruned())
+        os.unlink(os.path.join(self.root, ".prune.log"))
+        for off in ("0", "0.0"):
+            self.assertEqual(self.hw("test", "f14", BKO_HOLT_WARM_CAP=off).returncode, 0)
+        os.unlink(self.calls)
+        for bad in ("lots", "-1", "80G"):
+            r = self.hw("test", "f14", BKO_HOLT_WARM_CAP=bad)
+            self.assertEqual((r.returncode, self.calls_()), (2, []), bad)
+            self.assertIn("bad BKO_HOLT_WARM_CAP", r.stderr)
+        self.assertFalse(os.path.exists(os.path.join(self.root, ".prune.log")))
+
+    def test_test_neither_waits_for_the_prune_nor_fails_by_it(self):
+        gate = os.path.join(self.t, "gate")
+        wr(gate, "")
+        self.addCleanup(self.pruned)
+        self.addCleanup(lambda: os.path.exists(gate) and os.unlink(gate))
+        # A du that says nothing for as long as the gate is there, and then fails.
+        wr(os.path.join(self.bin, "du"), f'#!/bin/sh\nwhile [ -e "{gate}" ]; do sleep 0.1; done\nexit 3\n', 0o755)
+        tag(self.root, "old")
+        r = self.hw("test", "f14", "--", "--lib", BKO_HOLT_WARM_CAP="0.000001")
+        self.assertEqual(r.returncode, 0, r.stderr)
+        self.assertIn(f"cargo test --offline --lib in {self.root}/f14/src/holt", self.calls_())
+        self.assertNotIn("freed", rd(os.path.join(self.root, ".prune.log")), "the prune isn't at its du any more")
+        os.unlink(gate)
+        self.assertIn(f"can't tell what {self.root} holds", self.pruned())
+        self.assertTrue(os.path.isdir(os.path.join(self.root, "old", "target")))
+
+    def test_test_runs_when_no_prune_can_start(self):
+        """Not even its log can be written, and the host side of it is broken."""
+        os.makedirs(os.path.join(self.root, ".prune.log"))
+        r = self.hw("test", "f14", BKO_HOLT_WARM_CAP="80")
+        self.assertEqual(r.returncode, 0, r.stderr)
+        host = os.path.join(self.repo, "testvm", "holt-warm-host.sh")
+        text = rd(host)
+        self.assertEqual(text.count("\ndo_cap() {\n"), 1)
+        wr(host, text.replace("\ndo_cap() {\n", "\ndo_cap() {\n    exit 1\n"))
+        r = self.hw("test", "f14", BKO_HOLT_WARM_CAP="80")
+        self.assertEqual(r.returncode, 0, r.stderr)
+        self.assertEqual(len([x for x in self.calls_() if x.startswith("cargo test ")]), 2)
+
+    def test_prune_log_starts_anew_at_1_mib(self):
+        log = os.path.join(self.root, ".prune.log")
+        wr(log, "x" * 1023 * 1024 + "\n")
+        self.assertEqual(self.hw("test", "f14", BKO_HOLT_WARM_CAP="80").returncode, 0)
+        self.assertTrue(self.pruned().startswith("xxx"))
+        wr(log, "x" * 1025 * 1024 + "\n")
+        self.assertEqual(self.hw("test", "f14", BKO_HOLT_WARM_CAP="80").returncode, 0)
+        self.assertTrue(self.pruned().startswith("== "))
+        self.assertTrue(rd(log + ".1").startswith("xxx"))
+
+    def test_prune_to_a_cap(self):
+        for name, days in (("old", 20), ("mid", 5), ("new", 0)):
+            tag(self.root, name, days=days)
+        r = self.hw("prune", "--host", "m@chopin.local", "--cap", "0.000001", "--dry-run")
+        self.assertEqual(r.returncode, 0, r.stderr)
+        self.assertRegex(r.stdout, r"would prune old: old/target .*, idle 480 h\nwould prune mid: mid/target ")
+        r = self.hw("prune", "--host", "m@chopin.local", "--cap", "80")   # the cap alone: no 7 days' rule
+        self.assertEqual(r.returncode, 0, r.stderr)
+        self.assertIn("freed 0 KiB", r.stdout)
+        r = self.hw("prune", "--host", "m@chopin.local", "--cap", "80", "--days", "7")
+        self.assertIn("prune old: old/target", r.stdout)
+        r = self.hw("prune", "--host", "m@chopin.local", "--cap", "0.000001")
+        self.assertRegex(r.stdout, r"(?s)prune mid: mid/target .*\nfreed [1-9]\d* KiB\n$")
+        self.assertEqual([os.path.isdir(os.path.join(self.root, x, "target")) for x in ("old", "mid", "new")],
+                         [False, False, True])
+
     def test_prune_on_named_hosts(self):
         t = tag(self.root, "old")
         r = self.hw("prune", "--host", "m@chopin.local", "--days", "7")
@@ -435,6 +555,8 @@ class Mac(unittest.TestCase):
     def test_prune_bad_usage(self):
         self.assertEqual(self.hw("prune", "--days", "0").returncode, 2)
         self.assertEqual(self.hw("prune", "--bogus").returncode, 2)
+        self.assertEqual(self.hw("prune", "--cap").returncode, 2)
+        self.assertEqual(self.hw("prune", "--cap", "lots").returncode, 2)
 
 
 if __name__ == "__main__":

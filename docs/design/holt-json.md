@@ -2095,7 +2095,7 @@ lists every one.
 | `plan_changed` | new, `--expect-plan` (J20): the run's `plan_sha256` isn't the one given | `expected`, `got`, `targets` (the disks whose identity moved) | back to Disks: a new plan and Review |
 | `archiver_missing` | plan.rs `archiver_problem` | `program` | report |
 | `archiver_not_bko` | plan.rs `archiver_problem`; `archiver_lacks`: its `restore --help` lacks an option the restore stage gives it | `program`, `version` | report |
-| `tool_missing` | plan.rs `missing_tools` | `program`, `stage` | report (a newer image) |
+| `tool_missing` | plan.rs `missing_tools`: a step's program, or, for a run whose partition stage runs, one that only the `sh -c` text of a step of its stages runs (load/shtools.rs), unless the step does without it (`Cmd::may_lack`) | `program`, `stage` | report (a newer image) |
 | `tool_failed` | plan.rs `failing_tools`: a tool the assemble stage needs is installed but doesn't work here, asked twice before the partition stage wipes anything: `lvm version` where that stage makes volume groups (or `lvm segtypes`, where it makes a thin pool), `zpool upgrade -v` where it makes pools (on Linux after `modprobe zfs`, where the module isn't loaded).  Only for a run whose partition stage runs; no option goes on, as for `tool_missing` (the user's decision, 2026-12-22) | `program`, `command` | report (a newer image) |
 | `lvm_too_old` | plan.rs `lvm_problem` | `version` | a newer image |
 | `thin_unsupported` | plan.rs `thin_problems` | `why` | a newer image |

@@ -45,9 +45,19 @@ pub fn on_path(sys: &Sys, prog: &str) -> bool {
     find(sys, prog).is_some()
 }
 
+/// Where a script finds PROGRAM: there too where only the caller's PATH,
+/// which a step's shell has, leads to it.
+fn on_shells_path(sys: &Sys, prog: &str) -> bool {
+    on_path(sys, prog)
+        || std::env::var_os("PATH").is_some_and(|p| {
+            std::env::split_paths(&p).any(|d| sys.is_file(&d.join(prog).to_string_lossy()))
+        })
+}
+
 /// The programs each stage runs here (not inside the restored system's
-/// chroot, whose own tools are restored with it).
-fn missing_tools(sys: &Sys, built: &Built) -> Vec<Problem> {
+/// chroot, whose own tools are restored with it): each step's own, and, of
+/// the stages SCRIPTS, those its script can't do without (load/shtools.rs).
+fn missing_tools(sys: &Sys, built: &Built, scripts: &[Stage]) -> Vec<Problem> {
     let mut out: Vec<Problem> = Vec::new();
     for (stage, cmds) in &built.stages {
         // The wipe after boot's key steps is bko-holt's own (exec.rs).
@@ -58,7 +68,18 @@ fn missing_tools(sys: &Sys, built: &Built) -> Vec<Problem> {
                 .then(|| super::jsonout::program_of(c))
                 .flatten();
             let prog = behind.as_ref().unwrap_or(&c.argv[0]);
-            if !on_path(sys, prog) && !out.iter().any(|m| m.starts_with(&format!("{prog} "))) {
+            let mut missing: Vec<String> = Vec::new();
+            if !on_path(sys, prog) {
+                missing.push(prog.clone());
+            }
+            if scripts.contains(stage) {
+                let needed = super::shtools::needed(c).into_iter();
+                missing.extend(needed.filter(|p| !on_shells_path(sys, p)));
+            }
+            for prog in missing {
+                if out.iter().any(|m| m.starts_with(&format!("{prog} "))) {
+                    continue;
+                }
                 out.push(
                     Problem::new(
                         ProblemCode::ToolMissing,
@@ -1039,7 +1060,16 @@ fn check_listed(
             .and_then(|exe| archiver_lacks(sys, opts, exe, &built)),
     );
     problems.extend(raw_problems);
-    problems.extend(missing_tools(sys, &built));
+    // What only a script runs, for a run that wipes the targets, in the
+    // stages it runs (a plan: all of them): with the disks erased already, a
+    // stage run on its own goes on as far as it can.
+    let wipes = sys.privileged && target::partition_runs(layout, opts, &system, sys, &mapping);
+    let scripts = match opts.stages() {
+        _ if !wipes => Vec::new(),
+        run if run.iter().any(|s| s.writes()) => run,
+        _ => Stage::WRITING.to_vec(),
+    };
+    problems.extend(missing_tools(sys, &built, &scripts));
     // A filesystem mounted nowhere at the dump, its only copy on a target
     // this run wipes (load/unbacked.rs, audit r2stacks-3).
     problems.extend(super::unbacked::only_copy_problems(
@@ -1063,7 +1093,7 @@ fn check_listed(
         &built,
     ));
     // Before zpool is asked for its features: this loads its module.
-    if sys.privileged && target::partition_runs(layout, opts, &system, sys, &mapping) {
+    if wipes {
         problems.extend(failing_tools(sys, &built));
     }
     problems.extend(lvm_problem(sys, layout));
@@ -2792,6 +2822,40 @@ Options:
             (p[0].code, p[0].str_field("file")),
             (C::ZfsCompatMissing, Some("/etc/zfs/theirs"))
         );
+    }
+
+    /// A-MAJ-14: `blockdev` runs only inside the partition stage's
+    /// `sh -c`, after `wipefs` and a `dd`, and `gzip` only in the restore
+    /// stage's last step: without one, the plan has to say so, not the step.
+    #[test]
+    fn a_tool_only_a_script_runs_is_missed_first() {
+        let t = tree();
+        let missing = |a: &[&str]| -> Vec<String> {
+            let runner = FakeRunner::default()
+                .with("/usr/sbin/rustic-bko --version", "rustic 0.11.4+backotter.4\n");
+            let s = Sys::new(t.root(), Box::new(runner), true);
+            let p = check(&layout(), &opts(&[&["--map", "vda=vdb", "--repo", "/srv/r"], a].concat()), &s);
+            p.problems
+                .iter()
+                .filter(|p| p.code == ProblemCode::ToolMissing)
+                .map(ToString::to_string)
+                .collect()
+        };
+        assert_eq!(missing(&[]), [""; 0]);
+        for p in ["blockdev", "gzip"] {
+            std::fs::remove_file(t.p(&format!("/usr/bin/{p}"))).unwrap();
+        }
+        let blockdev = "blockdev isn't installed here (the partition stage runs it)";
+        let gzip = "gzip isn't installed here (the restore stage runs it)";
+        assert_eq!(missing(&[]), [blockdev, gzip]);
+        assert_eq!(missing(&["--through", "close"]), [blockdev, gzip]);
+        // Not a stage this run runs, or nothing is wiped.
+        assert_eq!(missing(&["--through", "mount"]), [blockdev]);
+        assert_eq!(missing(&["--only", "close"]), [""; 0]);
+        assert_eq!(missing(&["--only", "restore"]), [""; 0]);
+        // One its script does without (the closing's `if mountpoint -q`).
+        std::fs::remove_file(t.p("/usr/bin/mountpoint")).unwrap();
+        assert_eq!(missing(&[]), [blockdev, gzip]);
     }
 
     #[test]

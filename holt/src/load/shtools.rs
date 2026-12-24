@@ -1,0 +1,529 @@
+//! The programs a step's `sh -c` text runs, for the plan's tool check
+//! (plan.rs `missing_tools`): one that isn't installed showed only when its
+//! step ran, once the disks were erased (audit A-MAJ-14).
+//!
+//! The text itself is read (`Reader`), so no step lists what it runs.  A
+//! command in it must be one of `BUILTINS` or `TOOLS`, bko-holt, the
+//! archiver or a function of its own: a debug build (every test) stops at a
+//! step with any other (`assert_declared`).  So a new tool gets its name in
+//! `TOOLS`, and a step that does without one says so (`Cmd::may_lack`).
+
+use super::commands::Cmd;
+
+/// What load's shells have themselves (dash, bash, ash, the BSDs' and
+/// illumos's sh).
+const BUILTINS: &[&str] = &[
+    ".", ":", "[", "break", "cd", "command", "continue", "echo", "exit", "false", "printf", "pwd",
+    "read", "return", "set", "shift", "test", "trap", "true", "umask",
+];
+
+/// The programs load's scripts run on this system.
+pub(crate) const TOOLS: &[&str] = &[
+    "/usr/gnu/bin/stat",
+    "/usr/gnu/bin/touch",
+    "awk",
+    "basename",
+    "bioctl",
+    "blockdev",
+    "btrfs",
+    "cat",
+    "chmod",
+    "chroot",
+    "cmp",
+    "comm",
+    "cp",
+    "cryptsetup",
+    "cut",
+    "dd",
+    "dirname",
+    "disklabel",
+    "diskinfo",
+    "dkctl",
+    "fdisk",
+    "find",
+    "findmnt",
+    "flock",
+    "fstat",
+    "geli",
+    "gpart",
+    "grep",
+    "grub-bios-setup",
+    "gzip",
+    "head",
+    "installboot",
+    "ln",
+    "ls",
+    "lvchange",
+    "lvcreate",
+    "lvresize",
+    "lvs",
+    "mdadm",
+    "mkdir",
+    "mktemp",
+    "modprobe",
+    "mount",
+    "mountpoint",
+    "mv",
+    "nsenter",
+    "od",
+    "readlink",
+    "realpath",
+    "redoxfs",
+    "rm",
+    "rmdir",
+    "sed",
+    "sfdisk",
+    "sha256sum",
+    "sleep",
+    "sort",
+    "stat",
+    "stty",
+    "sync",
+    "sysctl",
+    "tail",
+    "touch",
+    "tr",
+    "udevadm",
+    "umount",
+    "vgchange",
+    "vgs",
+    "wc",
+    "zfs",
+    "zpool",
+];
+
+/// The other words in a command's place: the restored system's ld.so
+/// (transactional.rs), and bko-holt as the key steps call it.
+const VARIABLES: &[&str] = &["$l", "\"$l\"", "\"${BKO_HOLT:-bko-holt}\""];
+
+/// A script's own arguments, as a command of it.
+const ARGS: &str = "\"$@\"";
+
+/// The tools C's scripts can't do without, each once.
+pub(crate) fn needed(c: &Cmd) -> Vec<String> {
+    let mut out: Vec<String> = Vec::new();
+    for p in programs(c) {
+        let tool = TOOLS.contains(&p.as_str()) && !c.may_lack.contains(&p.as_str());
+        if tool && !out.contains(&p) {
+            out.push(p);
+        }
+    }
+    out
+}
+
+/// Stops at a step whose script runs what `TOOLS` doesn't name.
+#[cfg(debug_assertions)]
+pub(crate) fn assert_declared(c: &Cmd, archiver: &str) {
+    let exe = std::env::current_exe().unwrap_or_default();
+    for p in programs(c) {
+        assert!(
+            [BUILTINS, TOOLS, VARIABLES].iter().any(|k| k.contains(&p.as_str()))
+                || p == archiver
+                || exe == std::path::Path::new(&p),
+            "`{p}` in a step's script: name it in load/shtools.rs TOOLS, so that a plan says when it isn't installed: {:?}",
+            c.argv
+        );
+    }
+}
+
+/// The commands of the scripts C gives a shell on this system: not of
+/// what runs in the restored one (`chroot`'s), and not C's own program.
+fn programs(c: &Cmd) -> Vec<String> {
+    let mut out = Vec::new();
+    in_argv(&c.argv, &mut out);
+    if !out.is_empty() {
+        out.remove(0);
+    }
+    out
+}
+
+/// ARGV's program, then those of the script it gives a shell, itself or
+/// behind it (`unshare ... sh -c TEXT`), and of the command that script
+/// runs as its `"$@"`.
+fn in_argv(argv: &[String], out: &mut Vec<String>) {
+    let Some(prog) = argv.first() else {
+        return;
+    };
+    out.push(prog.clone());
+    let here = argv.iter().position(|a| a == "chroot").unwrap_or(argv.len());
+    let shell = |w: &[String]| {
+        (w[1] == "-c" || w[1] == "-ec") && ["sh", "bash", "/bin/sh"].contains(&w[0].as_str())
+    };
+    let Some(at) = argv[..here].windows(2).position(shell) else {
+        return;
+    };
+    let mut r = Reader::default();
+    r.read(argv.get(at + 2).map_or("", String::as_str));
+    for w in r.words {
+        if w == ARGS {
+            // Behind what the script takes off them first (a disk, the
+            // target), the chroot's is the only command.
+            let args = argv.get(at + 4..).unwrap_or_default();
+            let from = args.iter().position(|a| a == "chroot").unwrap_or(0);
+            in_argv(&args[from..], out);
+        } else if !r.functions.contains(&w) {
+            out.push(w);
+        }
+    }
+}
+
+/// Reads a script for the words in a command's place, as much of the
+/// shell's grammar as load's scripts have.  Anything odd ends the reading or
+/// gives a word that no script may name, never a panic.
+#[derive(Default)]
+struct Reader {
+    text: Vec<char>,
+    at: usize,
+    words: Vec<String>,
+    functions: Vec<String>,
+    /// The here-documents begun on this line: their end's words.
+    here: Vec<String>,
+}
+
+impl Reader {
+    fn read(&mut self, script: &str) {
+        let (text, at) = (std::mem::take(&mut self.text), self.at);
+        self.text = script.chars().collect();
+        self.at = 0;
+        self.list();
+        (self.text, self.at) = (text, at);
+    }
+
+    fn peek(&self, n: usize) -> char {
+        self.text.get(self.at + n).copied().unwrap_or('\0')
+    }
+
+    fn on(&self, s: &str) -> bool {
+        s.chars().enumerate().all(|(n, c)| self.peek(n) == c)
+    }
+
+    /// Commands up to the text's end, or past the `)` that ends them.
+    fn list(&mut self) {
+        // Whether the next word is a command's, and whether it is a
+        // redirection's file.
+        let (mut command, mut file) = (true, false);
+        while self.at < self.text.len() {
+            match self.peek(0) {
+                ' ' | '\t' => self.at += 1,
+                '#' => {
+                    while self.at < self.text.len() && self.peek(0) != '\n' {
+                        self.at += 1;
+                    }
+                }
+                '\n' => {
+                    self.at += 1;
+                    self.skip_here();
+                    command = true;
+                }
+                ';' if self.on(";;") => {
+                    self.at += 2;
+                    command = self.pattern();
+                }
+                ';' | '&' | '|' => {
+                    self.at += 1;
+                    command = true;
+                }
+                ')' => {
+                    self.at += 1;
+                    return;
+                }
+                '(' => {
+                    self.at += 1;
+                    self.list();
+                    command = false;
+                }
+                '<' | '>' if self.peek(1) == '(' => {
+                    self.at += 2;
+                    self.list();
+                    file = false;
+                }
+                '<' if self.on("<<") => {
+                    self.at += 2;
+                    while matches!(self.peek(0), '-' | ' ') {
+                        self.at += 1;
+                    }
+                    let end = self.word();
+                    let end = literal(&end).unwrap_or(end);
+                    self.here.push(end);
+                }
+                '<' | '>' => {
+                    self.at += 1;
+                    while matches!(self.peek(0), '<' | '>' | '&' | '|') {
+                        self.at += 1;
+                    }
+                    file = true;
+                }
+                _ => {
+                    let w = self.word();
+                    let fd = w.chars().all(|c| c.is_ascii_digit())
+                        && matches!(self.peek(0), '<' | '>');
+                    if fd {
+                        continue;
+                    }
+                    if std::mem::take(&mut file) || !command {
+                        continue;
+                    }
+                    command = self.command(w);
+                }
+            }
+        }
+    }
+
+    /// W, in a command's place: whether the next word is in one still.
+    fn command(&mut self, w: String) -> bool {
+        if self.on("()") {
+            self.at += 2;
+            self.functions.push(w);
+            return true;
+        }
+        match w.as_str() {
+            "if" | "then" | "else" | "elif" | "while" | "until" | "do" | "!" | "{" | "exec" => true,
+            "fi" | "done" | "esac" | "}" => false,
+            "for" => {
+                while self.at < self.text.len() && !matches!(self.peek(0), ';' | '\n') {
+                    if matches!(self.peek(0), ' ' | '\t') {
+                        self.at += 1;
+                    } else {
+                        self.word();
+                    }
+                }
+                false
+            }
+            "case" => {
+                self.blanks();
+                self.word();
+                self.blanks();
+                self.word();
+                self.pattern()
+            }
+            "trap" => {
+                self.blanks();
+                let code = self.word();
+                if let Some(q) = code.chars().next().filter(|q| matches!(q, '"' | '\'')) {
+                    let code = code.trim_matches(q).replace("\\\"", "\"");
+                    self.read(&code);
+                }
+                self.words.push(w);
+                false
+            }
+            _ if assignment(&w) => true,
+            _ => {
+                self.words.push(literal(&w).unwrap_or(w));
+                false
+            }
+        }
+    }
+
+    fn blanks(&mut self) {
+        while matches!(self.peek(0), ' ' | '\t' | '\n') {
+            self.at += 1;
+        }
+    }
+
+    /// Past a case's next pattern and its `)` (true), or its `esac`.
+    fn pattern(&mut self) -> bool {
+        self.blanks();
+        if self.on("esac") {
+            self.at += 4;
+            return false;
+        }
+        while self.at < self.text.len() && self.peek(0) != ')' {
+            if matches!(self.peek(0), ' ' | '|' | '(') {
+                self.at += 1;
+            } else {
+                self.word();
+            }
+        }
+        self.at += 1;
+        true
+    }
+
+    /// The next word as it is written, its quotes with it; the commands of
+    /// its `$(...)`s are read.
+    fn word(&mut self) -> String {
+        let from = self.at;
+        while self.at < self.text.len() {
+            match self.peek(0) {
+                ' ' | '\t' | '\n' | ';' | '&' | '|' | '(' | ')' | '<' | '>' => break,
+                '\'' => self.single(),
+                '"' => {
+                    self.at += 1;
+                    while self.at < self.text.len() && self.peek(0) != '"' {
+                        if self.on("$'") {
+                            self.at += 1;
+                        }
+                        self.expansion();
+                    }
+                    self.at += 1;
+                }
+                _ => self.expansion(),
+            }
+        }
+        // Never a word of nothing where it began: the reading goes on.
+        if self.at == from {
+            self.at += 1;
+        }
+        self.text[from.min(self.text.len())..self.at.min(self.text.len())]
+            .iter()
+            .collect()
+    }
+
+    /// Past a '...'.
+    fn single(&mut self) {
+        self.at += 1;
+        while self.at < self.text.len() && self.peek(0) != '\'' {
+            self.at += 1;
+        }
+        self.at += 1;
+    }
+
+    /// Past one character, an escaped one, or a whole `$(...)`, `$((...))`,
+    /// `${...}` or `$'...'`.
+    fn expansion(&mut self) {
+        if self.on("\\") {
+            self.at += 2;
+        } else if self.on("$((") {
+            let mut depth = 0;
+            self.at += 1;
+            while self.at < self.text.len() {
+                match self.peek(0) {
+                    '(' => depth += 1,
+                    ')' => depth -= 1,
+                    _ => {}
+                }
+                self.at += 1;
+                if depth == 0 {
+                    break;
+                }
+            }
+        } else if self.on("$(") {
+            self.at += 2;
+            self.list();
+        } else if self.on("${") {
+            self.at += 2;
+            while self.at < self.text.len() && self.peek(0) != '}' {
+                match self.peek(0) {
+                    '"' => self.at += 1,
+                    '\'' => self.single(),
+                    _ => self.expansion(),
+                }
+            }
+            self.at += 1;
+        } else if self.on("$'") {
+            self.at += 1;
+            self.single();
+        } else {
+            self.at += 1;
+        }
+    }
+
+    /// Past the here-documents the line just ended began.
+    fn skip_here(&mut self) {
+        for end in std::mem::take(&mut self.here) {
+            while self.at < self.text.len() {
+                let line: String = self.text[self.at..]
+                    .iter()
+                    .take_while(|c| **c != '\n')
+                    .collect();
+                self.at += line.chars().count() + 1;
+                if line.trim_start_matches('\t') == end {
+                    break;
+                }
+            }
+        }
+    }
+}
+
+/// Whether W is `NAME=...`.
+fn assignment(w: &str) -> bool {
+    w.split_once('=').is_some_and(|(n, _)| {
+        !n.is_empty()
+            && !n.starts_with(|c: char| c.is_ascii_digit())
+            && n.chars().all(|c| c.is_ascii_alphanumeric() || c == '_')
+    })
+}
+
+/// The word W as the shell passes it on, its quotes gone; None when that
+/// depends on a variable or a command.
+fn literal(w: &str) -> Option<String> {
+    let mut out = String::new();
+    let (mut single, mut double, mut cs) = (false, false, w.chars());
+    while let Some(c) = cs.next() {
+        match c {
+            '\'' if !double => single = !single,
+            _ if single => out.push(c),
+            '$' | '`' => return None,
+            '"' => double = !double,
+            '\\' => out.extend(cs.next()),
+            _ => out.push(c),
+        }
+    }
+    Some(out)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn of(script: &str) -> Vec<String> {
+        programs(&Cmd::new(&["sh", "-c", script]))
+    }
+
+    #[test]
+    fn a_scripts_commands() {
+        for (script, want) in [
+            ("a 'b; c' \"d; e\" f\\;g", "a"),
+            ("a | b && c || d; e & f\ng", "a b c d e f g"),
+            ("X=1 Y=$(a b) c x=$(d)", "a c d"),
+            ("[ \"$(a x | b)\" = \"$((c - 1))\" ] || { d; }", "[ a b d"),
+            ("if a; then b; elif ! c; then d; else e; fi; f", "a b c d e f"),
+            ("until a; b; do c; done <\"$f\" >&2 2>/dev/null; d", "a b c d"),
+            ("for i in a \"$(b)\" 'c'; do d; done", "b d"),
+            ("case $(a) in x|y) b;; 'z z') c ;; *) d; esac; e", "a b c d e"),
+            ("f() { a; }; f; b", "a b"),
+            ("trap 'a \"$x\"' EXIT; exec b", "a trap b"),
+            ("a <<E\nb\nE\nc # d; e", "a c"),
+            ("a <(b | c) > d; (e; f)", "a b c e f"),
+            ("a \"${x:-$(b)}\" ${y#*$'\\t'} \"it's\"; c", "a b c"),
+            ("chroot /t sh -c 'a; b' && c", "chroot c"),
+            ("'a' b; \"$l\" c; /usr/gnu/bin/stat d", "a \"$l\" /usr/gnu/bin/stat"),
+        ] {
+            assert_eq!(of(script).join(" "), want, "{script}");
+        }
+        // Text no shell takes is read to its end all the same.
+        for odd in ["'", "\"$(", "case x in", "${", "a <<", ")", "for", "\\"] {
+            of(odd);
+        }
+    }
+
+    #[test]
+    fn a_scripts_arguments() {
+        let c = Cmd::script("d=$1; shift; blockdev \"$d\"; \"$@\"", &["/dev/vda", "chroot", "/t", "grub-install"]);
+        assert_eq!(programs(&c), ["shift", "blockdev", "chroot"]);
+        let c = Cmd::script("\"$@\" 2>e; cat e", &["rustic-bko", "restore"]);
+        assert_eq!(programs(&c), ["rustic-bko", "cat"]);
+        // Behind another program, and in the restored system.
+        let c = Cmd::new(&["unshare", "--mount", "sh", "-c", "mount x && exec chroot /t a"]);
+        assert_eq!(programs(&c), ["mount", "chroot"]);
+        let c = Cmd::new(&["chroot", "/t", "sh", "-c", "a; b"]);
+        assert!(programs(&c).is_empty());
+        assert!(programs(&Cmd::new(&["cp", "sh", "-c"])).is_empty());
+    }
+
+    #[test]
+    fn needed_tools() {
+        let c = Cmd::new(&["sh", "-c", "flock 9; modprobe zfs; zpool list; zpool create x"]);
+        assert_eq!(needed(&c), ["flock", "modprobe", "zpool"]);
+        assert_eq!(needed(&c.may_lack(&["flock", "modprobe"])), ["zpool"]);
+    }
+
+    /// What every test that plans a step does: a tool nobody named in
+    /// `TOOLS` stops it.
+    #[test]
+    #[should_panic(expected = "`newtool` in a step's script")]
+    fn a_tool_nobody_declared() {
+        let ok = Cmd::new(&["sh", "-c", "dd if=/x; rustic-bko dump; \"$l\" y"]);
+        assert_declared(&ok, "rustic-bko");
+        assert_declared(&Cmd::new(&["sh", "-c", "dd if=/x && newtool -f"]), "rustic-bko");
+    }
+}

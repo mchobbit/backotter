@@ -1294,7 +1294,8 @@ impl Builder<'_> {
                         format!("{srcs}: /boot's GELI metadata backup (geli init -B, the boot-pool layout's), written again for the new provider (the restored one is the old provider's)")
                     } else {
                         format!("{srcs}: /boot's GELI metadata backups (geli init -B, the boot-pool layout's), written again for the new providers (the restored ones are the old providers'), every one before any old name goes")
-                    }),
+                    })
+                    .may_lack(&["realpath"]),
             );
         }
         out

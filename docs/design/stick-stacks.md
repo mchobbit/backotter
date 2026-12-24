@@ -484,26 +484,33 @@ Where it departs from the plan:
   short there; a GPT that was written for the whole disk can't.  A 0.90
   superblock that is where the last partition's own would be is the disk's
   if it is for more than that partition has.
-- The refusal names the disk to back up from: the one written to last, by
-  the clock where the file systems tell (an ext in its superblock, an XFS
-  in its log, at whose end the inodes it changed last are, with their
-  times, `source/logged.rs`; in LVM each of them), and else by what a
-  btrfs, or an XFS whose log has no inode, counts.  That is to be checked,
-  as it says only which has more commits.  Else either will do if the
-  machine runs on the array and that last ran on both, and if not it is
-  the one the machine runs on.  Never one that is still being rebuilt, or
-  that a sync still copies the first disk to.  Where the last of one
-  partition is on one disk and that of another on the other, only the
-  running system has all of it.  (By reckoning, 15 ms to get to a place
-  and 7 to read a MiB, a hard disk with 100 logical volumes takes no more
-  than some eight seconds to tell.)
+- The refusal names a disk to back up from only where all that tells agrees
+  that the array went on with it and without the others: it has more
+  events, it no longer lists them and they still list it, and of the file
+  systems that they have in common some were written to later on it and
+  none on another.  An ext tells when in its superblock, an XFS in its log,
+  at whose end the inodes it changed last are, with their times
+  (`source/logged.rs`); in LVM each of them does; and an XFS and a btrfs
+  count what was written.  A disk that is a spare, still being rebuilt or
+  not reached yet by a sync from the first one, or that lists bad blocks,
+  is never the one: the refusal says so, and names the other if nothing
+  tells against that.  Either will do, if the machine runs on the array,
+  where events, lists, times and counts are the same and no sync is left to
+  do.  Else (LUKS, a clock that was set back, RAID given up, a power cut)
+  it can't be told: back up from the disk that the machine runs on now.
+  Each of these also names the running system as another way.  (By
+  reckoning, 15 ms to get to a place and 7 to read a MiB, a hard disk with
+  100 logical volumes takes no more than some eight seconds to tell.)
 - One of its disks alone is opened as the disk it looks like.  So is any
   that an older array left its superblock on (`parted mklabel` leaves a
   0.90 one): by itself no disk tells which it is.  A note names the array
   and when the superblock was last written, and says that if the machine
   does run on that array, the backup is of one half, maybe an old one,
-  which load restores as a plain disk.  Two such disks with nothing in
-  common, so with uses of their own, aren't refused for it.
+  which load restores as a plain disk; that the disk is a spare, an
+  unfinished copy (with metadata 0.90 a spare may be one) or one with bad
+  blocks; and that the array went on without it, if another disk that is
+  opened says that.  Two such disks with nothing in common, so with uses of
+  their own, aren't refused for it.
 - An array that ran and was stopped leaves its disks without partitions.
   One of them alone is refused until its table is read again
   (`partitions_unread`, which says how).  Where the installed system's

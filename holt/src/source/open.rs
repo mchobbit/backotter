@@ -979,22 +979,21 @@ impl<'a> Opener<'a> {
                 let has = |set: &[&Disk], d: &Disk| set.iter().any(|x| x.dev == d.dev);
                 let sets = halves::sets(&self.marked);
                 let set = sets.iter().find(|set| has(set, a) && has(set, b))?;
-                return Some(halves::words(set, true));
+                return Some(halves::words(set));
             }
             // The other may be a half that lost its superblock.
             (Some(a), None) => (a, y),
             (None, Some(a)) => (a, x),
             (None, None) => return None,
         };
-        let src = self.h.direct(&other.name).filter(|_| a.half())?;
-        Some(a.words_without(&other.name, &*src, self.sector_size(other)))
+        a.half().then(|| a.words_without(&other.name))
     }
 
     /// The same of X and Y with a system each: one that left the array.
     fn own_halves(&self, x: &Dev, y: &Dev) -> Option<halves::Words> {
         let (a, b) = (self.mark(x)?, self.mark(y)?);
         let one = a.md.uuid == b.md.uuid && !a.same(b) && (a.half() || b.half());
-        one.then(|| halves::words(&[a, b], false))
+        one.then(|| halves::own_words(a, b))
     }
 
     fn mark(&self, d: &Dev) -> Option<&Disk> {
@@ -1202,7 +1201,7 @@ impl<'a> Opener<'a> {
                 continue;
             };
             if !d.children.is_empty() {
-                self.note(halves::note(&m));
+                self.note(halves::note(&m, &self.marked));
             } else if m.half() && matches!(self.unshown(&d), Some((Unshown::Unread(_), _))) {
                 // (Its array was stopped: that doesn't bring them back.)
                 self.check_table(&d, &[])?;
@@ -1220,7 +1219,7 @@ impl<'a> Opener<'a> {
             return Ok(());
         }
         let says = |set: &Vec<&Disk>| {
-            let words = halves::words(set, true);
+            let words = halves::words(set);
             format!("{}: {}", words.why, words.way)
         };
         let devs: Vec<&str> = sets.iter().flatten().map(|d| d.dev.as_str()).collect();

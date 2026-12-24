@@ -104,8 +104,12 @@ pub struct Member {
     /// Whether the disk is still being rebuilt.  (With metadata 0.90 it is a
     /// spare until that is done.)
     pub rebuilding: bool,
-    /// Whether no sync of the array is left to do.
-    pub in_sync: bool,
+    /// How far a sync has come, which copies the array's first disk to the
+    /// others: `u64::MAX` when none is left to do.  0 says no more than that
+    /// the array was being written to.
+    pub synced: u64,
+    /// Whether it lists bad blocks, to which a write failed.
+    bad_blocks: bool,
     /// Where the array's data is on the disk.
     data: Range<u64>,
 }
@@ -175,9 +179,10 @@ impl Member {
                 .zip(roles.map(|role| u32::from(le16(role, 0))))
                 .filter(|(_, role)| *role < 0xff00)
                 .collect(),
-            // The feature bit for that, and how far a sync has come.
+            // (The feature bits for these.)
             rebuilding: le32(b, 8) & 2 != 0,
-            in_sync: le64(b, 208) == u64::MAX,
+            synced: le64(b, 208),
+            bad_blocks: le32(b, 8) & 8 != 0,
             data: start..start.saturating_add(sectors(80)),
         }
     }
@@ -199,7 +204,11 @@ impl Member {
                 .map(|d| (le32(d, 0), le32(d, 12)))
                 .collect(),
             rebuilding: false,
-            in_sync: le32(b, 132) & 1 == 1,
+            synced: match le32(b, 132) & 1 {
+                1 => u64::MAX,
+                _ => u64::from(le32(b, 172)),
+            },
+            bad_blocks: false,
             data: 0..size_090(b),
         }
     }
@@ -209,12 +218,26 @@ impl Member {
         self.ran_on.contains_key(&self.number)
     }
 
-    /// Whether the disk is sure to have all of the array: a rebuild and a
-    /// sync, which is from the first disk to the others, copy it there still.
-    pub fn whole(&self) -> bool {
-        let first = self.ran_on.iter().min_by_key(|(_, place)| **place);
-        let first = first.is_some_and(|(number, _)| *number == self.number);
-        self.active() && !self.rebuilding && (self.in_sync || first)
+    /// What the disk is to its array, if that isn't one with all of it.
+    pub fn lacks(&self) -> Option<&'static str> {
+        let first = self.ran_on.get(&self.number) == self.ran_on.values().min();
+        if !self.active() {
+            return Some(match self.version {
+                "0.90" => "a spare or an unfinished copy",
+                _ => "a spare",
+            });
+        }
+        if self.rebuilding || (!first && (1..u64::MAX).contains(&self.synced)) {
+            return Some("an unfinished copy");
+        }
+        self.bad_blocks.then_some("a disk with bad blocks")
+    }
+
+    /// Whether the array went on with this disk and without D's, by what both
+    /// say.
+    pub fn outlived(&self, d: &Self) -> bool {
+        let on = |a: &Self, b: &Self| a.ran_on.contains_key(&b.number);
+        self.events > d.events && on(d, self) && !on(self, d)
     }
 
     /// The array, for people.
@@ -750,18 +773,36 @@ mod tests {
             assert_eq!((m.number, m.events), (2, 40), "{v}");
             assert_eq!(m.updated, u64::from(sample::UPDATED), "{v}");
             assert_eq!(m.ran_on, BTreeMap::from([(0, 0), (2, 1)]), "{v}");
-            assert!(m.active() && m.whole(), "{v}");
+            assert!(m.active() && m.lacks().is_none(), "{v}");
             let spare = of(v, 1, &|_| ());
-            assert!(!spare.active() && !spare.whole(), "{v}");
-            // A sync that isn't done, from the first disk.
-            let sync = |sb: &mut [u8]| match v {
-                "1.0" => sb[208..216].fill(0),
-                _ => sb[132] = 0,
+            let is = match v {
+                "1.0" => "a spare",
+                _ => "a spare or an unfinished copy",
             };
-            assert!(of(v, 0, &sync).whole() && !of(v, 2, &sync).whole(), "{v}");
+            assert!(!spare.active() && spare.lacks() == Some(is), "{v}");
+            // A sync from the first disk that isn't done; and none, but for
+            // what was being written.
+            let sync = |to: u8| {
+                move |sb: &mut [u8]| {
+                    if v == "1.0" {
+                        sb[208..216].copy_from_slice(&[0, 0, to, 0, 0, 0, 0, 0]);
+                    } else {
+                        (sb[132], sb[174]) = (0, to);
+                    }
+                }
+            };
+            for (no, to, lacks) in [
+                (0, 1, None),
+                (2, 1, Some("an unfinished copy")),
+                (2, 0, None),
+            ] {
+                assert_eq!(of(v, no, &sync(to)).lacks(), lacks, "{v}: {no}, {to}");
+            }
         }
-        let rebuilt = of("1.0", 0, &|sb| sb[8] |= 2);
-        assert!(rebuilt.active() && !rebuilt.whole());
+        let bits = |bits: u8| of("1.0", 0, &|sb| sb[8] |= bits);
+        assert_eq!(bits(8).lacks(), Some("a disk with bad blocks"));
+        let rebuilt = bits(2 | 8);
+        assert!(rebuilt.active() && rebuilt.lacks() == Some("an unfinished copy"));
         let uuid = "30313233:34353637:38393a3b:3c3d3e3f";
         let says = format!("md array host:0, metadata 1.0, UUID {uuid}");
         assert_eq!(rebuilt.array(), says);

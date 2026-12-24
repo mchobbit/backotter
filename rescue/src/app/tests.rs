@@ -3724,6 +3724,69 @@ fn a_seed_device_comes_back_empty_only_on_a_yes() {
     assert!(last.contains("sdb2 comes back empty: its files go to the drive that was added to it."), "{last}");
 }
 
+/// Several btrfs on one seed device (`seed_of` names each) are one problem and
+/// one yes: the words are of all of them, and where the backup hasn't the files
+/// of one, never that they go to the added drives, or that it has none.
+#[test]
+fn a_seed_device_of_several_is_asked_about_for_all_of_them() {
+    let cases: [(fn(&mut Value), &str, &[&str], &str); 2] = [
+        (
+            |p| {
+                if p.get_str("code") == Some("only_copy") {
+                    p.put("seed_of", "FS1 FS2");
+                }
+            },
+            "It can put all the files of each on the drive that was added for it, and leave this one empty.",
+            &[
+                "several btrfs are built on it, and the restore can't build those again.",
+                "all the files of each go to the drive that was added for it, which must have room for them, and sdb2 comes back EMPTY, without its label.",
+                "The backup has the files as each of them shows them.",
+            ],
+            "sdb2 comes back empty: its files go to the drives that were added to it.",
+        ),
+        (
+            |p| {
+                if p.get_str("code") == Some("only_copy") {
+                    p.put("seed_of", "FS1 FS2");
+                    p.put("why", "hidden");
+                    p.put("way", "unmount what hides it");
+                }
+            },
+            "It can leave this one empty, but the backup doesn't have all the files.",
+            &[
+                "several btrfs are built on it, and the restore can't build those again.",
+                "The backup has none of its files, or not all of them.",
+                "this may be the only copy of those it doesn't have.",
+                "say No and copy off what it holds, or back it up another way.",
+            ],
+            "sdb2 comes back empty: its content isn't in the backup.",
+        ),
+    ];
+    for (problem, todo, says, change) in cases {
+        let mut t = disks_t("app-lovelace-only-copy", false);
+        t.seen.borrow_mut().problem = Some(problem);
+        let pass = b"two words".to_vec();
+        let serials = || Serials(vec!["F3A9C1".into(), "XK7HPL".into()]);
+        let mut ui = Shots::new(script(&[
+            &to_disks(),
+            &[Pick(0), Pick(0), Pick(0), P, B(B_DONE), P, P, Secrets(vec![pass.clone(), pass.clone()]), P, P],
+            &[serials(), B(20), Reply::Yes],
+            &[P, serials(), B(20), Reply::Yes],
+            &[P, serials(), P, Reply::Quit],
+        ]));
+        assert_eq!(t.app.run(&mut ui), Exit::Quit);
+        ui.done();
+        let help = one_spaced(&ui.whole("Problem: the plan has a problem", 0));
+        assert!(help.contains("Several btrfs are built on this seed device") && help.contains(todo), "{help}");
+        let q = one_spaced(&ui.flat("Leave the seed device empty?", 0));
+        for says in says {
+            assert!(q.contains(says), "{says:?}: {q}");
+        }
+        let last = ui.flat("Ready to restore", 2);
+        assert!(last.contains(change), "{last}");
+    }
+}
+
 /// The same where the backup hasn't the files of what is built on it either, or
 /// not all of them (`why`): never that they go to the added drive, and how to
 /// keep them.  On a No nothing is accepted.

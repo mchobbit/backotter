@@ -11,7 +11,8 @@
 //! has too.  Where something of the source names A there is no yes: it would
 //! find the empty one.  Where the backup hasn't the files of B either, or
 //! not all of them (another mount hid it, or it is beside an own tree), the
-//! same question says that instead (`sprout_lost`).
+//! same question says that instead (`sprout_lost`).  A seed device that
+//! several are built on is one question, which says it of each.
 //!
 //! What has fewer devices is made on those that are here, with profiles that
 //! they allow, and the plan warns with the numbers.
@@ -35,10 +36,83 @@ pub(super) const WHAT: &str = "btrfs_seed";
 
 /// Why no backup has the files of a btrfs built on a seed device, or not all
 /// of them: `only_copy`'s `why` and `way`, and that why within a sentence.
+#[derive(Clone)]
 struct Lost {
     lack: &'static str,
     way: Option<String>,
     why: String,
+}
+
+/// A btrfs built on a seed device, as the question about that device says it.
+#[derive(Clone)]
+struct Sprout {
+    id: String,
+    /// Its own devices.
+    on: String,
+    numbers: String,
+    lost: Option<Lost>,
+}
+
+/// What to do first for the next backup to have the files.
+fn first(l: &Lost) -> &str {
+    l.way
+        .as_deref()
+        .unwrap_or("back it up another way (or copy off what it holds)")
+}
+
+/// The question about the seed device DEV (SAID in full) of the btrfs SEED,
+/// which comes back empty: one, whatever is built on it (ALL, not empty), as
+/// one yes is for all of it.  Its `why` and `way` are the first's whose files
+/// no backup has, or not all of them.
+fn question(dev: &str, said: &str, seed: &str, all: &[Sprout]) -> Problem {
+    let text = match all {
+        [x] => {
+            let (id, on, numbers) = (&x.id, &x.on, &x.numbers);
+            let is = format!(
+                "btrfs {id} ({on}) is built on the seed device {said} (btrfs {seed}), which a restore doesn't make again"
+            );
+            match &x.lost {
+                None => format!(
+                    "{is}: all its files would go to {on} alone ({numbers}), {dev} would come back EMPTY, without its label, and what was changed or deleted since {dev} became a seed is on {dev} alone, which a restore onto the source's own disk erases; on the source, take the seed out (btrfs device remove, on the mounted btrfs), then dump and back up again, or give --accept-empty {dev} to restore it so"
+                ),
+                Some(l) => format!(
+                    "{is}; {}: {dev} would come back EMPTY, without its label, and a restore onto the source's own disk erases what is on it; on the source, {} and take the seed out (btrfs device remove, on the mounted btrfs), then dump and back up again, or give --accept-empty {dev} to restore it so",
+                    l.why,
+                    first(l)
+                ),
+            }
+        }
+        _ => {
+            let names: Vec<String> = all
+                .iter()
+                .map(|x| format!("btrfs {} ({})", x.id, x.on))
+                .collect();
+            let each: Vec<String> = all
+                .iter()
+                .map(|x| match &x.lost {
+                    None => format!(
+                        "{}: all its files would go to {} alone ({})",
+                        x.id, x.on, x.numbers
+                    ),
+                    Some(l) => format!("{}: {} (on the source, {})", x.id, l.why, first(l)),
+                })
+                .collect();
+            format!(
+                "{} are built on the seed device {said} (btrfs {seed}), which a restore doesn't make again; {}; {dev} would come back EMPTY, without its label, and a restore onto the source's own disk erases what is on it, also what was changed or deleted since it became a seed; on the source, take the seed out (btrfs device remove, on each mounted btrfs), then dump and back up again, or give --accept-empty {dev} to restore it so",
+                names.join(" and "),
+                each.join("; ")
+            )
+        }
+    };
+    let ids: Vec<&str> = all.iter().map(|x| x.id.as_str()).collect();
+    let p = Problem::new(ProblemCode::OnlyCopy, text)
+        .with("dev", dev)
+        .with("type", "btrfs")
+        .with("seed_of", ids.join(" "));
+    match all.iter().find_map(|x| x.lost.as_ref()) {
+        Some(l) => p.with("why", l.lack).with("way", l.way.clone()),
+        None => p,
+    }
 }
 
 fn s(v: &Value, k: &str) -> Option<String> {
@@ -264,6 +338,8 @@ impl Builder<'_> {
         });
         let raw = raw_device_names(v);
         let (mut problems, mut notes) = (Vec::new(), Vec::new());
+        // The seed devices to ask about, each with what is built on it.
+        let mut asked: Vec<(String, String, Vec<Sprout>)> = Vec::new();
         for fs in v.arr_at(&["storage", "btrfs"]) {
             let devs = strs(fs, &["devices"]);
             // (Load makes none that is on raw volumes alone.)
@@ -324,29 +400,16 @@ impl Builder<'_> {
                         .iter()
                         .any(|n| self.opts.accept_empty.contains(n))
                 {
-                    let text = match &lost {
-                        None => format!(
-                            "{is}: all its files would go to {on} alone ({numbers}), {dev} would come back EMPTY, without its label, and what was changed or deleted since {dev} became a seed is on {dev} alone, which a restore onto the source's own disk erases; on the source, take the seed out (btrfs device remove, on the mounted btrfs), then dump and back up again, or give --accept-empty {dev} to restore it so"
-                        ),
-                        Some(l) => {
-                            let first = l
-                                .way
-                                .as_deref()
-                                .unwrap_or("back it up another way (or copy off what it holds)");
-                            format!(
-                                "{is}; {}: {dev} would come back EMPTY, without its label, and a restore onto the source's own disk erases what is on it; on the source, {first} and take the seed out (btrfs device remove, on the mounted btrfs), then dump and back up again, or give --accept-empty {dev} to restore it so",
-                                l.why
-                            )
-                        }
+                    let x = Sprout {
+                        id: id.clone(),
+                        on: on.clone(),
+                        numbers: numbers.clone(),
+                        lost: lost.clone(),
                     };
-                    let mut p = Problem::new(ProblemCode::OnlyCopy, text)
-                        .with("dev", dev.as_str())
-                        .with("type", "btrfs")
-                        .with("seed_of", id.as_str());
-                    if let Some(l) = &lost {
-                        p = p.with("why", l.lack).with("way", l.way.clone());
+                    match asked.iter_mut().find(|a| a.0 == *dev) {
+                        Some(a) => a.2.push(x),
+                        None => asked.push((dev.clone(), seed.clone(), vec![x])),
                     }
-                    problems.push(p);
                 } else {
                     let files = lost.as_ref().map_or_else(
                         || format!("all the files go to {on} alone"),
@@ -360,6 +423,11 @@ impl Builder<'_> {
                 problems.push(Problem::new(ProblemCode::Unsupported, format!("btrfs {id} ({on}): it's made on fewer devices than it had, and mkfs.btrfs takes none of {}, under {}: restore onto a bigger one (--fit), or take the device out on the source and back up again", human(*small), human(LEAST))).with("what", "btrfs_device_too_small"));
             }
         }
+        let ask = asked.iter().map(|(dev, seed, all)| {
+            let said = find_device(v, dev).map_or_else(|| dev.clone(), named);
+            question(dev, &said, seed, all)
+        });
+        let problems: Vec<Problem> = ask.chain(problems).collect();
         for p in problems {
             self.coded(p);
         }

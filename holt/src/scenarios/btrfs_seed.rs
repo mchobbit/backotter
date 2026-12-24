@@ -566,12 +566,10 @@ fn a_seed_that_something_names_is_refused() {
     check(&v, "the source had it mounted by itself");
 }
 
-/// Two btrfs on one seed, and one on a seed of two: a question for each, one
-/// yes for each device.
-#[test]
-fn several_btrfs_on_seeds() {
+/// Two btrfs on the seed vdc, mounted at /srv and /srv2, with MOUNTS more.
+fn two_sprouts(mounts: &str) -> Tree {
     let t = machine(
-        &(mount("vdd", "/srv") + &mount("vde", "/srv2")),
+        &(mount("vdd", "/srv") + &mount("vde", "/srv2") + mounts),
         &format!("UUID={SPROUT} /srv btrfs defaults 0 0\nUUID={OTHER} /srv2 btrfs defaults 0 0\n"),
     );
     disk(&t, "vdc", DISK, &device(SEED, 1, 1, 40 * MIB, true));
@@ -579,8 +577,74 @@ fn several_btrfs_on_seeds() {
     disk(&t, "vde", DISK, &device(OTHER, 2, 2, 70 * MIB, false));
     in_sysfs(&t, SPROUT, &["vdc", "vdd"]);
     in_sysfs(&t, OTHER, &["vdc", "vde"]);
-    let v = run(&t, true, runner());
-    assert_eq!(plan(&v, &[]).problems.len(), 2);
+    t
+}
+
+/// The one yes for a seed device is for all that is built on it, so there is
+/// one question, which names each of them, and says of each whose files no
+/// backup has that they are in none: whichever it is.
+#[test]
+fn one_question_for_a_seed_of_several() {
+    let over = |n: u32, at: &str| {
+        format!(
+            "{n} {} 0:{n} / {at} rw,relatime shared:{n} - tmpfs tmpfs rw,size=1024k\n",
+            40 + at.len()
+        )
+    };
+    let numbers = |mib: u32| {
+        format!("the source's files take {mib} MiB (copies not counted), and it has 400 MiB")
+    };
+    let gone = |at: &str| {
+        format!(
+            "it was hidden when the dump was made, mounted at {at}, with a tmpfs mounted over it, so no backup of files has what is on it (on the source, unmount what hides it)"
+        )
+    };
+    let has =
+        |on: &str, mib: u32| format!("all its files would go to {on} alone ({})", numbers(mib));
+    for (mounts, first, second) in [
+        (String::new(), has("vdd", 60), has("vde", 70)),
+        (over(90, "/srv"), gone("/srv"), has("vde", 70)),
+        (over(90, "/srv2"), has("vdd", 60), gone("/srv2")),
+        (
+            over(90, "/srv") + &over(91, "/srv2"),
+            gone("/srv"),
+            gone("/srv2"),
+        ),
+    ] {
+        let v = run(&two_sprouts(&mounts), true, runner());
+        let b = plan(&v, &[]);
+        let coded = b.coded_problems();
+        let all: Vec<_> = coded.iter().collect();
+        assert_eq!(all.len(), 1, "{:#?}", b.problems);
+        let p = all[0];
+        let mut each = [(SPROUT, "vdd", first), (OTHER, "vde", second)];
+        each.sort_by_key(|x| p.text.find(x.0));
+        let [(a, a_on, a_is), (b_id, b_on, b_is)] = &each;
+        assert_eq!(
+            p.text,
+            format!(
+                "btrfs {a} ({a_on}) and btrfs {b_id} ({b_on}) are built on the seed device vdc (btrfs {SEED}), which a restore doesn't make again; {a}: {a_is}; {b_id}: {b_is}; vdc would come back EMPTY, without its label, and a restore onto the source's own disk erases what is on it, also what was changed or deleted since it became a seed; on the source, take the seed out (btrfs device remove, on each mounted btrfs), then dump and back up again, or give --accept-empty vdc to restore it so"
+            )
+        );
+        assert_eq!(p.code, ProblemCode::OnlyCopy);
+        assert_eq!(p.str_field("dev"), Some("vdc"));
+        assert_eq!(p.str_field("seed_of"), Some(format!("{a} {b_id}").as_str()));
+        let hidden = !mounts.is_empty();
+        assert_eq!(p.str_field("why"), hidden.then_some("hidden"));
+        assert_eq!(
+            p.str_field("way"),
+            hidden.then_some("unmount what hides it")
+        );
+        assert_eq!(yes(&v, &[]).problems, Vec::<String>::new());
+    }
+}
+
+/// Two btrfs on one seed are one question, one on a seed of two is one for
+/// each device: a yes for each device.
+#[test]
+fn several_btrfs_on_seeds() {
+    let v = run(&two_sprouts(""), true, runner());
+    assert_eq!(plan(&v, &[]).problems.len(), 1);
     let b = yes(&v, &[]);
     assert_eq!(b.problems, Vec::<String>::new());
     assert!(mkfs(&b, SPROUT)[0].ends_with(" /dev/vtd"));

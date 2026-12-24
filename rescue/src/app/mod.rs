@@ -357,8 +357,8 @@ pub struct App {
     /// their place (`only_copy`, plan.rs `Lack::empties`): not empty then.
     pub(crate) accept_empty_part: Vec<String>,
     /// And the seed devices (`only_copy`'s `seed_of`) whose files the backup
-    /// has, by the btrfs built on them.
-    pub(crate) accept_empty_seeds: Vec<String>,
+    /// has, by the btrfs built on them, each with whether those are several.
+    pub(crate) accept_empty_seeds: Vec<(String, bool)>,
     /// Those of them that are a boot area (`boot_area_missing`), each with
     /// what is left to do about it: Review and Done say so.
     pub(crate) accept_empty_boot: Vec<(String, Option<String>)>,

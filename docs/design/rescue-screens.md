@@ -2299,7 +2299,9 @@ The codes come from two places.  bko-holt's are for `holt-json.md` (D12):
   reason, with `undated` it says that an earlier restore may have made
   what is there.  With `seed_of`, a btrfs's seed device, it is "Leave the
   seed device empty?": the files are in the backup, and go to the drive
-  that was added.  A yes
+  that was added; where it names several btrfs, the words are of all of
+  them, and with `why` those of one this doesn't know, as it may be of one
+  of them only.  A yes
   passes `--accept-empty DEV` from then on; Review plans again and lists
   it under Changes.  `only_copy`'s `why` (2026-12-24, plan.rs `Lack`) says
   why the backup hasn't the files, and chooses the words of the question,

@@ -1582,6 +1582,24 @@ for x in ${{ACC_WORDS[@]+"${{ACC_WORDS[@]}}"}}; do echo "WORDS=$x"; done
             self.assertIn("Comes back EMPTY (--accept-empty): vdc is a seed device", r.stdout)
             self.assertIn("--accept-empty: restoring with vdc EMPTY, the files on them lost\n", (self.t / "work" / "run.log").read_text())
 
+    def test_a_seed_device_of_several(self):
+        """seed_of names each btrfs built on it: one line and one yes for all,
+        and with why, which may be of one only, no word that all their files
+        are in the backup, or that none is."""
+        seed = {"code": "only_copy", "text": "x", "dev": "vdc", "type": "btrfs", "seed_of": "aa85a81f-bb6b-4fdb-84eb-b84cab324975 5d1f3c62-0b7a-4a1e-9f0e-6c2d9b1a7e44"}
+        then = "accept_empty_words; accept_empty_screen; accept_empty_confirm"
+        for more, words, asked in (
+            ({}, "vdc is a seed device: several btrfs are built on it, and the restore does not build those again.  All the files of each go to the drive that was added for it, which must have room for them, and vdc comes back EMPTY.  What was changed or deleted since is on vdc alone: on the old disk itself, the restore erases it.",
+             "with the seed device vdc EMPTY, its files on the drives that were added"),
+            ({"why": "hidden", "way": "unmount what hides it"}, "vdc is a seed device: several btrfs are built on it, and the restore does not build those again: vdc comes back EMPTY.  The backup has none of its files, or not all of them.  On the old disk itself, the restore erases vdc, and this may be the only copy of those it doesn't have: copy off what it holds first.",
+             "with vdc EMPTY, the files on them lost"),
+        ):
+            self.plan({**seed, **more})
+            r = self.run_bash(["vdc"], "y\n", then=then)
+            self.assertEqual(self.words(r), [words], r.stdout + r.stderr)
+            self.assertIn(f"Comes back EMPTY (--accept-empty): {words}\n", r.stdout)
+            self.assertIn(f"answer: y\n--accept-empty: restoring {asked}\n", (self.t / "work" / "run.log").read_text())
+
     def test_an_old_pool_in_plain_words(self):
         """zfs_stale_pool (audit 2026-12-14 list A, entry 6; A14): its dev,
         target, pool and both GUIDs."""

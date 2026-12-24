@@ -923,11 +923,11 @@ impl App {
         // back without what the backup lacks; the rest come back empty.
         let (boot, rest): (Vec<&String>, Vec<&String>) = self.accept_empty.iter().partition(|d| self.accept_empty_boot.iter().any(|b| b.0 == **d));
         let (pools, rest): (Vec<&String>, Vec<&String>) = rest.into_iter().partition(|d| self.accept_empty_pools.contains(d));
-        let (seeds, rest): (Vec<&String>, Vec<&String>) = rest.into_iter().partition(|d| self.accept_empty_seeds.contains(d));
+        let (seeds, rest): (Vec<&String>, Vec<&String>) = rest.into_iter().partition(|d| self.accept_empty_seeds.iter().any(|x| x.0 == **d));
         let (part, empty): (Vec<&String>, Vec<&String>) = rest.into_iter().partition(|d| self.accept_empty_part.contains(d));
         v.extend(pools.iter().map(|d| s::pool_is_erased(Clean::line(d, cap::LINE).as_str())));
         v.extend(boot.iter().map(|d| s::boot_area_change(Clean::line(d, cap::LINE).as_str())));
-        v.extend(seeds.iter().map(|d| s::seed_comes_back_empty(Clean::line(d, cap::LINE).as_str())));
+        v.extend(seeds.iter().map(|d| s::seed_comes_back_empty(Clean::line(d, cap::LINE).as_str(), self.accept_empty_seeds.contains(&((*d).clone(), true)))));
         match part.as_slice() {
             a if a.len() > 2 => v.push(s::come_back_without(a.len())),
             a => v.extend(a.iter().map(|d| s::comes_back_without(Clean::line(d, cap::LINE).as_str()))),
@@ -1019,7 +1019,7 @@ impl App {
             } else if fs.is_some() && x.unread.is_some() {
                 s::UNREAD_TODO.to_string()
             } else if fs.is_some() && x.seed_of.is_some() {
-                s::only_copy_seed_todo(x.why.is_some())
+                s::only_copy_seed_todo(x.why.is_some(), x.seed_of_several())
             } else if fs.is_some() && x.code == "only_copy" {
                 s::only_copy_todo(lack, way_of(x).as_deref())
             } else if fs.is_some() && x.code == "zfs_stale_pool" {
@@ -1070,7 +1070,7 @@ impl App {
                 if x.seed_of.is_some() {
                     let g = self.accept_empty(ui, dev.clone(), title, &text, yes);
                     if x.why.is_none() && self.accept_empty.contains(&dev) {
-                        self.accept_empty_seeds.push(dev);
+                        self.accept_empty_seeds.push((dev, x.seed_of_several()));
                     }
                     return g;
                 }
@@ -1119,7 +1119,10 @@ impl App {
             let pool = (x.code == "zfs_stale_pool").then(|| s::old_pool(word(&x.pool).as_deref(), word(&x.guid).as_deref()));
             (s::UNREAD_TITLE, s::unread(lack, &dev, ty.as_deref(), mount.as_deref(), disk().as_deref(), &why, pool.as_deref()), s::BTN_ERASE_IT)
         } else if x.seed_of.is_some() {
-            (s::ONLY_COPY_SEED_TITLE, s::only_copy_seed(x.why.is_some().then_some(lack), &dev, way_of(x).as_deref()), s::BTN_ERASE_IT)
+            // (Its `why` may be of one of several only: the words true of any.)
+            let several = x.seed_of_several();
+            let lack = x.why.as_ref().map(|_| if several { plan::Lack::Unknown } else { lack });
+            (s::ONLY_COPY_SEED_TITLE, s::only_copy_seed(lack, several, &dev, way_of(x).as_deref()), s::BTN_ERASE_IT)
         } else if x.code == "only_copy" {
             let words = if x.undated { s::only_copy_undated } else { s::only_copy };
             let text = words(lack, &dev, ty.as_deref(), mount.as_deref(), disk().as_deref(), way_of(x).as_deref());

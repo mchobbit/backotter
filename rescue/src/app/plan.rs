@@ -119,6 +119,14 @@ pub enum Lack {
     Unknown,
 }
 
+impl Problem {
+    /// Whether several btrfs are built on this seed device: its `why`, where it
+    /// has one, may be of some of them only.
+    pub fn seed_of_several(&self) -> bool {
+        self.seed_of.as_deref().is_some_and(|s| s.split_whitespace().count() > 1)
+    }
+}
+
 impl Lack {
     /// (A bko-holt that says no `why` is from before it refused the others.)
     pub fn of(p: &Problem) -> Lack {
@@ -394,7 +402,8 @@ pub struct Problem {
     /// within a sentence; None: nothing simple.
     pub way: Option<String>,
     /// `only_copy`'s, for a btrfs's seed device: the UUID of the btrfs built
-    /// on it, which has its files in the backup.
+    /// on it, which has its files in the backup; of several, each, with a
+    /// space between (`seed_of_several`).
     pub seed_of: Option<String>,
     /// `fs_unrecognised`'s: what names it (`fstab`, `mounted`,
     /// `backup_sources`).

@@ -3060,7 +3060,7 @@ vm_up() { echo up >> "$R/calls"; cp "$R/default" "$R/booted"; rm -f "$R/next"; }
 vm_wait() { :; }
 gvars() { VFW=(); }
 bootstate() { echo running; }
-eval "$(sed -n '/^kdelinux_oneshot() {/,/^}$/p; /^kdelinux_source() {/,/^}$/p; /^kdelinux_judge_boot() {/,/^}$/p; /^kdelinux_verify() {/,/^}$/p' "$HERE/ht1.sh")"
+eval "$(sed -n '/^bootstate_known() {/,/^}$/p; /^kdelinux_oneshot() {/,/^}$/p; /^kdelinux_source() {/,/^}$/p; /^kdelinux_judge_boot() {/,/^}$/p; /^kdelinux_verify() {/,/^}$/p' "$HERE/ht1.sh")"
 "$3"; echo "rc $? fails $fails" >> "$R/report.txt"
 '''
 
@@ -3450,7 +3450,7 @@ vm_up() { echo up >> "$R/calls"; cp "$R/default" "$R/booted"; rm -f "$R/next"; }
 vm_wait() { :; }
 gvars() { VFW=(); }
 bootstate() { echo running; }
-eval "$(sed -n '/^GNOMEOS_PROMPT=/p; /^gnomeos_is() {/p; /^gnomeos_sb_words() {/,/^}$/p; /^gnomeos_oneshot() {/,/^}$/p; /^gnomeos_tpm() {/,/^}$/p; /^gnomeos_source() {/,/^}$/p; /^gnomeos_judge_boot() {/,/^}$/p; /^gnomeos_cell_c() {/,/^}$/p; /^gnomeos_load_check() {/,/^}$/p; /^gnomeos_verify() {/,/^}$/p' "$HERE/ht1.sh")"
+eval "$(sed -n '/^bootstate_known() {/,/^}$/p; /^GNOMEOS_PROMPT=/p; /^gnomeos_is() {/p; /^gnomeos_sb_words() {/,/^}$/p; /^gnomeos_oneshot() {/,/^}$/p; /^gnomeos_tpm() {/,/^}$/p; /^gnomeos_source() {/,/^}$/p; /^gnomeos_judge_boot() {/,/^}$/p; /^gnomeos_cell_c() {/,/^}$/p; /^gnomeos_load_check() {/,/^}$/p; /^gnomeos_verify() {/,/^}$/p' "$HERE/ht1.sh")"
 "$3"; echo "rc $? fails $fails" >> "$R/report.txt"
 '''
 
@@ -7867,7 +7867,7 @@ sshk() { shift; echo "ssh $*" >> "$R/calls"; [[ $1 != STATE ]] || cat "$R/state-
 vm_reboot() { echo "reboot ${2:-}" >> "$R/calls"; [[ -z ${NO_BOOT:-} ]] || return 1
     [[ -n ${IGNORE_OTHER:-} ]] || { if grep -q A "$R/booted"; then echo B; else echo A; fi > "$R/b"; mv "$R/b" "$R/booted"; }; }
 bootstate() { echo running; }
-eval "$(sed -n '/^steamos_is() {/p; /^steamos_state() {/p; /^bootstate_same() {/,/^}$/p' "$HERE/ht1.sh")"
+eval "$(sed -n '/^bootstate_known() {/,/^}$/p; /^steamos_is() {/p; /^steamos_state() {/p; /^bootstate_same() {/,/^}$/p' "$HERE/ht1.sh")"
 eval "$(for f in reboot_other source judge_boot bootstate verify; do sed -n "/^steamos_$f() {/,/^}$/p" "$HERE/ht1.sh"; done)"
 "$3"; echo "rc $? fails $fails" >> "$R/report.txt"
 '''

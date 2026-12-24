@@ -390,10 +390,10 @@ hand, then `--only boot`.
   `source`, `fstype`, `device`, null where the dump has none, `root`, a
   btrfs's `subvol`, and `seen` where a backup has files of it all the same:
   `part` of them, some of its `subvolumes`, or `all`, as it was read at
-  another place).  Where it hasn't all of them `dump` warns of it, and
-  `load` says what comes back, and refuses to erase the only copy, on the
-  source's own disk, unless `--accept-empty` names it (`src/covered.rs`,
-  `src/load/covered.rs`).  Of two mounts at one place
+  another place, where `load` puts them back).  Where it hasn't all of them
+  `dump` warns of it, and `load` says what comes back, and refuses to erase
+  the only copy, on the source's own disk, unless `--accept-empty` names it
+  (`src/covered.rs`, `src/load/covered.rs`).  Of two mounts at one place
   each has `covered_by`: null for the one that was seen, `seen` `all` for a
   hidden one that loses nothing.  Where the backup is the system's own
   partitions (KDE Linux, Tiny Hat, Puppy, EasyOS, Ubuntu Core, ZimaOS,
@@ -597,6 +597,16 @@ filesystem) is left as before; one it writes but makes no filesystem on
 directory, or a btrfs subvolume the dump doesn't list, gets a note; a
 filesystem mounted whole at two paths is restored at the one that holds
 its files only, the other left out of the restore (`src/load/unlisted.rs`).
+
+A filesystem that another mount hid at one place (a second disk mounted
+over /srv, with fstab's line for the first at /srv/data), but that was
+mounted at another one too, where the backup read it, is mounted at that
+one for the restore, and at its hidden place what was seen there, whatever
+fstab has at the two: every file goes back onto the filesystem that it
+came from.  The restored fstab stays the source's, so the restored system
+mounts it where fstab says.  Not at a place that the boot stage needs as
+fstab has it (/boot, /efi, /etc, /usr, /var and the like), nor one that
+--reformat makes another type (`src/load/elsewhere.rs`).
 
 On an ostree system (a dump with `boot.ostree`) the tree is fstab's, as on
 any other: the physical root at the target, with /boot, the ESP, /home and

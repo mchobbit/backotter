@@ -102,6 +102,29 @@ impl Cover {
         }
     }
 
+    /// E, an entry of `storage.mounts`, over a mount that was read at another
+    /// place too.
+    pub(crate) fn by(e: &Value) -> Self {
+        let s = |k: &str| e.get_str(k).unwrap_or_default().to_string();
+        Self {
+            target: s("target"),
+            source: s("source"),
+            fstype: s("fstype"),
+            device: e.get_str("device").map(str::to_string),
+            root: s("root"),
+            subvol: subvol(e).map(|sv| format!("/{sv}")),
+            seen: Seen::All,
+        }
+    }
+
+    /// Whether it is a view of the directory AT that it is mounted on, which
+    /// shows what was mounted there before (a bindfs of /srv on /srv).
+    pub(crate) fn is_view_of(&self, at: &str) -> bool {
+        [&self.target, &self.source]
+            .iter()
+            .all(|p| trim(p) == trim(at))
+    }
+
     fn to_json(&self) -> Value {
         let word = Seen::WORDS.iter().find(|(s, _)| *s == self.seen);
         Obj::new()
@@ -868,7 +891,7 @@ fn disks_of(all: &[BlockDev], name: &str) -> Vec<String> {
 /// A warning for each filesystem of dump V that was mounted, but hidden, so
 /// that files of it are in no backup (`find`), and `covered_by`, what hides
 /// it, in the entries of its mounts, also where its files are read at another
-/// place.  Of two mounts at one place each entry
+/// place: load restores it from there.  Of two mounts at one place each entry
 /// has it, null for one that is seen, so that load needn't guess which was on
 /// top.  MOUNTS are those of `storage.mounts`, in its order, of ALL the
 /// system's.  None for what the dump is refused for (OWN).
@@ -940,6 +963,9 @@ pub(crate) struct Hidden {
     /// By mount point, the place there of the one that was seen at it; None
     /// where the dump can't tell which of two that is.
     seen: BTreeMap<String, Option<usize>>,
+    /// The dump is an older one, which records none: they are told by the
+    /// order of its mounts.
+    pub guessed: bool,
 }
 
 impl Hidden {
@@ -957,15 +983,16 @@ impl Hidden {
         let entries = v.arr_at(&["storage", "mounts"]);
         let told = entries.iter().any(|e| e.get("covered_by").is_some());
         let places = places(entries);
-        let found = if told || places.values().all(|n| *n < 2) {
-            let by = |e: &Value| Cover::from_json(e.get("covered_by")?);
-            let all = entries.iter().enumerate();
-            all.filter_map(|(i, e)| Some((i, by(e)?))).collect()
-        } else {
+        let guessed = !told && places.values().any(|n| *n > 1);
+        let found = if guessed {
             let all = by_order(entries);
             let mounts: Vec<&Mount> = all.iter().collect();
             let shared = |at: &str| places.get(at).is_some_and(|n| *n > 1);
             find(v, &all, &mounts, shared)
+        } else {
+            let by = |e: &Value| Cover::from_json(e.get("covered_by")?);
+            let all = entries.iter().enumerate();
+            all.filter_map(|(i, e)| Some((i, by(e)?))).collect()
         };
         let mut seen = BTreeMap::new();
         let mut hidden = found.iter().map(|(i, _)| *i).peekable();
@@ -975,7 +1002,30 @@ impl Hidden {
                 *one = one.filter(|x| *x == i);
             }
         }
-        Self { found, seen }
+        Self {
+            found,
+            seen,
+            guessed,
+        }
+    }
+
+    /// Records them in V, a copy of their dump, where that is an older one: so
+    /// they stay known when it loses some of its mounts (`again`).
+    pub(crate) fn record(&self, v: &mut Value) {
+        if let (true, Some(Value::Arr(entries))) = (self.guessed, v.at_mut(&["storage", "mounts"]))
+        {
+            for (i, c) in &self.found {
+                entries[*i].put("covered_by", c.to_json());
+            }
+        }
+    }
+
+    /// Those of V, such a copy.
+    pub(crate) fn again(&self, v: &Value) -> Self {
+        Self {
+            guessed: self.guessed,
+            ..Self::of(v)
+        }
     }
 
     /// Whether a filesystem on DEVS was the one seen where dump V's backup

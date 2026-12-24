@@ -29,7 +29,9 @@
 //! A filesystem mounted whole at two paths is restored at the first only
 //! (an fstab one before any other, else the first by path): the second's
 //! contents are left out of the restore, as the btrfs aliases' are, and
-//! the restored system mounts it again where it wants it.  An fstab line
+//! the restored system mounts it again where it wants it.  (One that
+//! another mount hid at one of the two is mounted at the other:
+//! load/elsewhere.rs.)  An fstab line
 //! that mounts it elsewhere but wasn't mounted when backed up (noauto)
 //! holds none of its files: it isn't mounted for the restore (below,
 //! audit cmds2-7), its files come back through the mount by hand, and
@@ -74,6 +76,7 @@
 //! older one) can't tell: mounted, as before.
 
 use super::commands::{Builder, Cmd, safe_target_subpath};
+use super::elsewhere::skips;
 use super::shared::{self, glob_literal, under_dir};
 use crate::covered::Seen;
 use crate::json::Value;
@@ -409,6 +412,7 @@ impl Builder<'_> {
             .layout
             .arr(&["storage", "fstab"])
             .iter()
+            .filter(|e| !skips(e))
             .filter_map(|e| s(e, "file"))
             .filter(|f| f.starts_with('/'))
             .map(|f| trim(&f))
@@ -496,6 +500,7 @@ impl Builder<'_> {
                 self.layout
                     .arr(&["storage", "fstab"])
                     .iter()
+                    .filter(|e| !skips(e))
                     .filter_map(|e| s(e, "file")),
             )
             .filter(|p| p.starts_with('/'))
@@ -662,10 +667,14 @@ impl Builder<'_> {
             let why = self
                 .unlisted_hidden(u)
                 .unwrap_or_else(|| "so that its files go back on it".into());
-            self.notes.push(format!(
-                "{what} was mounted at {} when backed up, though fstab has no line for it: mounted there for the restore{ro}, {why}; the restored fstab doesn't list it, as the source's didn't",
-                u.path
-            ));
+            // (load/elsewhere.rs says it of one with a line for the place where
+            // it was hidden.)
+            if !self.is_moved(&u.device, u.subvol.as_deref()) {
+                self.notes.push(format!(
+                    "{what} was mounted at {} when backed up, though fstab has no line for it: mounted there for the restore{ro}, {why}; the restored fstab doesn't list it, as the source's didn't",
+                    u.path
+                ));
+            }
             let dir = format!("{t}{}", u.path);
             let c = Cmd::new(&["mount", "-t", &ty, "-o", &opts, &dev, &dir]);
             ms.push((
@@ -767,7 +776,8 @@ impl Builder<'_> {
                 continue;
             };
             let file = trim(&file);
-            if !have.contains(&file)
+            if skips(e)
+                || !have.contains(&file)
                 || matches!(s(e, "type").as_deref(), Some("btrfs" | "swap" | "zfs"))
                 || out.iter().any(|(_, p, _)| *p == file)
             {

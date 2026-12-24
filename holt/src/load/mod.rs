@@ -24,6 +24,7 @@ pub(crate) mod covered;
 pub mod deepin;
 pub mod dmcrypt;
 pub mod efidedupe;
+pub(crate) mod elsewhere;
 pub mod espdir;
 pub mod exec;
 pub mod fatset;

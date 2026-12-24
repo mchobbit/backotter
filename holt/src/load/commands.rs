@@ -1043,6 +1043,11 @@ impl NotMade {
 }
 
 pub fn build(layout: &Layout, opts: &Options, mapping: &Mapping) -> Built {
+    // A filesystem that was hidden where fstab has it, but read at another
+    // place, comes back there (load/elsewhere.rs).
+    let mut hidden = crate::covered::Hidden::of(&layout.v);
+    let (settled, moved) = super::elsewhere::settle(layout, &mut hidden).unzip();
+    let layout = settled.as_ref().unwrap_or(layout);
     let mut b = Builder {
         layout,
         opts,
@@ -1085,7 +1090,9 @@ pub fn build(layout: &Layout, opts: &Options, mapping: &Mapping) -> Built {
         unbacked: vec![],
         noauto_btrfs: BTreeMap::new(),
         left_empty_paths: vec![],
-        hidden: crate::covered::Hidden::of(&layout.v),
+        hidden,
+        moved: moved.unwrap_or_default(),
+        moved_globs: vec![],
     };
     b.be_mounts = b.find_be_mounts();
     b.be_restored = b.find_restored_bes();
@@ -1291,6 +1298,11 @@ pub(crate) struct Builder<'a> {
     pub(crate) left_empty_paths: Vec<String>,
     /// The mounts of the dump that others hid (load/covered.rs).
     pub(crate) hidden: crate::covered::Hidden,
+    /// Those that come back at another place (load/elsewhere.rs).
+    pub(crate) moved: Vec<super::elsewhere::Moved>,
+    /// The restore's exclusions for what was seen in their place, and goes
+    /// back nowhere.
+    pub(crate) moved_globs: Vec<String>,
 }
 
 /// Marks the steps OUT[FROM..] that nothing marked yet as made on DISKS
@@ -8438,6 +8450,7 @@ impl Builder<'_> {
             for e in self.layout.arr(&["storage", "fstab"]) {
                 if s(e, "type").as_deref() != Some("btrfs")
                     || !s(e, "resolves_to").is_some_and(|r| devs.contains(&r))
+                    || super::elsewhere::skips(e)
                 {
                     continue;
                 }
@@ -9318,7 +9331,7 @@ impl Builder<'_> {
         for e in fstab {
             let file = s(e, "file").unwrap_or_default();
             let ty = s(e, "type").unwrap_or_default();
-            if ty == "swap" || !file.starts_with('/') {
+            if ty == "swap" || !file.starts_with('/') || super::elsewhere::skips(e) {
                 continue;
             }
             if !safe_target_subpath(&file) {
@@ -9727,6 +9740,7 @@ impl Builder<'_> {
         // on a filesystem load makes again (load/unlisted.rs): mounted
         // there, so that its files go back on it.
         self.unlisted_mounts(&mut ms);
+        self.moved_notes(&ms);
         ms.sort_by(|a, b| {
             let depth = |p: &str| if p == "/" { 0 } else { p.matches('/').count() };
             depth(&a.0).cmp(&depth(&b.0)).then(a.0.cmp(&b.0))
@@ -9753,6 +9767,7 @@ impl Builder<'_> {
             self.problems
                 .push("nothing in fstab or the ZFS datasets mounts /".into());
         }
+        let moved_dirs = self.moved_dirs(&ms);
         let mut out = Vec::new();
         for (p, mut c) in ms {
             let dir = if p == "/" {
@@ -9766,6 +9781,9 @@ impl Builder<'_> {
                 out.push(Cmd::new(&["mkdir", "-p", &dir]));
             }
             out.push(c);
+            for (_, d) in moved_dirs.iter().filter(|(on, _)| *on == p) {
+                out.push(Cmd::new(&["mkdir", "-p", d]).why("fstab's place for a filesystem that was hidden there: what is mounted above it here hides the directory, so the backup hasn't it"));
+            }
             // Tiny Hat's TINYHAT: no reserve on this mount (load/tinyhat.rs).
             if tinyhat.is_some() && p == crate::tinyhat::BOOT_AT {
                 out.push(super::tinyhat::no_reserve(&dir));
@@ -9811,6 +9829,12 @@ impl Builder<'_> {
                 self.unlisted_globs
                     .iter()
                     .map(|g| Cmd::note(format!("leave out {} too (a filesystem mounted at two paths, its files restored at the other: the plan's notes say which)", g.trim_start_matches('!')))),
+            );
+            // What was seen where another was hidden (load/elsewhere.rs).
+            v.extend(
+                self.moved_globs
+                    .iter()
+                    .map(|g| Cmd::note(format!("leave out {} too (it hid a filesystem that is restored at another place, and goes back nowhere: the plan's notes say which)", g.trim_start_matches('!')))),
             );
             return v;
         };
@@ -9941,8 +9965,9 @@ impl Builder<'_> {
         }
         let be_globs = self.be_globs();
         let bes = !be_globs.is_empty();
-        // A filesystem's second mount point (load/unlisted.rs).
-        let twice_globs = self.unlisted_globs.clone();
+        // A filesystem's second mount point (load/unlisted.rs), and what was
+        // seen where one was hidden (load/elsewhere.rs).
+        let twice_globs = [&self.unlisted_globs[..], &self.moved_globs].concat();
         let only_twice = !twice_globs.is_empty()
             && globs.is_empty()
             && pool_globs.is_empty()
@@ -10062,8 +10087,18 @@ impl Builder<'_> {
                 format!("left out of the restore: {bko_why}")
             } else {
                 let twice_why = "what a filesystem mounted at two paths has at the one that doesn't hold its files (restored at the other)";
-                let base = if only_twice {
+                let moved_why = "what was seen where another mount hid a filesystem that is restored at its other place, and goes back nowhere";
+                let twice_why = match (self.unlisted_globs.is_empty(), self.moved_globs.is_empty())
+                {
+                    (_, true) => twice_why.to_string(),
+                    (true, false) => moved_why.to_string(),
+                    (false, false) => format!("{twice_why}; and {moved_why}"),
+                };
+                let only_these = format!("left out of the restore: {twice_why}");
+                let base = if only_twice && self.moved_globs.is_empty() {
                     "left out of the restore: what a filesystem mounted at two paths has at the one that doesn't hold its files (restored at the other; this one stays an empty directory)"
+                } else if only_twice {
+                    &only_these
                 } else if only_puppy && easyos_scratch {
                     "left out of the restore: what EasyOS's .session/tempwork has (overlayfs's work directory, which it wants empty at mount; the directory itself restored)"
                 } else if only_puppy {

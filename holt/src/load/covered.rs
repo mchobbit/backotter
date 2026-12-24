@@ -14,6 +14,9 @@
 //!     for the restore.  What was on it goes onto what is mounted there, or
 //!     into the directory, and it comes back empty itself.
 //!
+//! One that was hidden at one place, but read at another, is neither: it is
+//! mounted where it was read, and gets its own files (load/elsewhere.rs).
+//!
 //! Of two lines for one place the later one is on top, as when the restored
 //! system boots; a ZFS dataset with that mountpoint is mounted after fstab's
 //! lines.  One hidden below a directory that was covered (/srv/data, by a
@@ -36,6 +39,7 @@
 
 use super::codes::{Note, NoteCode};
 use super::commands::{Builder, Cmd};
+use super::elsewhere::skips;
 use super::shared::{glob_literal, under_dir};
 use super::unbacked::{Lack, Unbacked};
 use crate::covered::{self, Cover, Seen, trim};
@@ -162,7 +166,7 @@ impl Builder<'_> {
     /// Whether C, a command of the mount stage, mounts the filesystem of E
     /// (of a btrfs, the same subvolume, or its place where --reformat left
     /// it that one mount).
-    fn mounts_it(&self, c: &Cmd, e: &Value) -> bool {
+    pub(super) fn mounts_it(&self, c: &Cmd, e: &Value) -> bool {
         let Some((what, opts, at)) = mounted(c) else {
             return false;
         };
@@ -188,7 +192,7 @@ impl Builder<'_> {
     /// What C, a command of the mount stage, mounts, by its name on the
     /// source: a ZFS dataset, or a device, and of a btrfs its subvolume.
     /// None: load can't tell that here.
-    fn mounts_what(&self, c: &Cmd) -> Option<(String, Option<&str>)> {
+    pub(super) fn mounts_what(&self, c: &Cmd) -> Option<(String, Option<&str>)> {
         let v = &self.layout.v;
         let (what, opts, _) = mounted(c)?;
         let mut sets = v.arr_at(&["storage", "zfs", "tools", "datasets"]).iter();
@@ -236,7 +240,7 @@ impl Builder<'_> {
 
     /// The same, named within a sentence; by its source where that is on
     /// none of the dump's disks (a share).
-    fn named(&self, e: &Value) -> String {
+    pub(super) fn named(&self, e: &Value) -> String {
         let of = |k: &str| e.get_str(k).unwrap_or_default();
         match self.subject(e) {
             (ds, what) if of("fstype") == "zfs" => format!("{what} {ds}"),
@@ -454,7 +458,7 @@ impl Builder<'_> {
 
     /// Whether the restore leaves out what the backup has under P: with
     /// --pools, a left-out disk's; what is restored at another place.
-    fn left_out(&self, p: &str) -> bool {
+    pub(super) fn left_out(&self, p: &str) -> bool {
         let pools = self.layout.arr(&["storage", "zfs", "left_out_paths"]);
         let mut pools = pools.iter().filter_map(Value::as_str);
         let here = format!("!{}", glob_literal(p));
@@ -579,7 +583,7 @@ impl Builder<'_> {
         let gnome = super::gnomeos::of(v).is_some();
         let fstab = v.arr_at(&["storage", "fstab"]);
         let line = |p: &Place<'_>, of: &dyn Fn(&Value) -> bool| {
-            let mut lines = fstab.iter().filter(|_| !gnome);
+            let mut lines = fstab.iter().filter(|l| !gnome && !skips(l));
             lines.any(|l| l.get_str("file").map(trim) == Some(p.path) && of(l))
         };
         // (Else load/unlisted.rs says why nothing is mounted there, and GNOME

@@ -2345,11 +2345,15 @@ fn trigger_automounts(sys: &Sys, devs: &[Dev]) -> Vec<Mount> {
 /// fstab vfat /efi or /boot/efi was said already, above; an ESP that
 /// nothing mounts is the rule on Proxmox, `TrueNAS` and a mirror's other
 /// ESPs, and load's boot stage puts the boot loader back into it.
+/// BESIDE (`beside_own_tree`): a partition of the user's own there is said
+/// whatever it holds, NTFS, exFAT or another system's ESP too, and mounting it
+/// doesn't get it into the backup.
 fn warn_unmounted(
     sys: &Sys,
     sections: &[&[Value]],
     sources: &[BackupSource],
     fstab: &[(&mounts::FstabEntry, Option<String>)],
+    beside: Option<&crate::load::layout::Layout>,
 ) {
     use crate::load::unbacked::FILLED;
     let st = |v: &Value, path: &[&str]| v.at(path).and_then(Value::as_str).map(str::to_string);
@@ -2398,10 +2402,13 @@ fn warn_unmounted(
         .filter_map(|x| st(x, &["content", "uuid"]))
         .collect();
     for x in all.iter().copied() {
-        let Some(ty) = st(x, &["content", "type"]).filter(|t| FILLED.contains(&t.as_str())) else {
+        let n = name(x);
+        let extra = beside.and_then(|l| crate::load::unbacked::extra_unmounted(l, &n));
+        let Some(ty) =
+            st(x, &["content", "type"]).filter(|t| extra.is_some() || FILLED.contains(&t.as_str()))
+        else {
             continue;
         };
-        let n = name(x);
         let held = x
             .get("holders")
             .and_then(Value::as_array)
@@ -2410,7 +2417,7 @@ fn warn_unmounted(
             || mounted(x)
             || source_devs.contains(&n.as_str())
             || x.get("raw_partition").is_some()
-            || crate::load::unbacked::is_esp(x)
+            || (crate::load::unbacked::is_esp(x) && extra.is_none())
             || st(x, &["dm", "target"]).as_deref() == Some("lvm")
             || (ty == "btrfs" && st(x, &["content", "uuid"]).is_some_and(|u| covered.contains(&u)))
         {
@@ -2447,6 +2454,12 @@ fn warn_unmounted(
             Some(m) if m != n => format!("{n} ({m})"),
             _ => n,
         };
+        if let Some((anew, todo)) = extra {
+            sys.warn(format!(
+                "{n} holds {ty}{label} that nothing had mounted{how}: no backup of files has what is on it, and {anew}; {todo}"
+            ));
+            continue;
+        }
         let anew = if in_md.iter().any(|p| std::ptr::eq(*p, x)) {
             "a restore doesn't make it (bko-holt load makes no partitions inside an md array)"
         } else if line.is_none() && under_mbr.iter().any(|d| std::ptr::eq(*d, x)) {
@@ -2459,6 +2472,32 @@ fn warn_unmounted(
             "{n} holds {ty}{label} that nothing had mounted{how}: no backup of files has what is on it, and {anew}; if it holds data, mount it and dump and back up again, or back it up another way"
         ));
     }
+}
+
+/// What a dump has so far of a system whose disk may have partitions of the
+/// user's own beside its tree (KDE Linux, Tiny Hat, Ubuntu Core; BOOT is its
+/// part of `boot`), with its STORAGE, for load to tell those by.  None where
+/// load doesn't take such a dump.
+fn beside_own_tree(
+    sys: &Sys,
+    os: Option<&OsRelease>,
+    boot: Value,
+    storage: Obj,
+) -> Option<crate::load::layout::Layout> {
+    let mut boot = boot;
+    let from = Obj::new().set(
+        "loader_device_partuuid",
+        crate::efi::loader_device_partuuid(sys),
+    );
+    boot.put("efi", Obj::new().set("loader_interface", from).build());
+    let v = Obj::new()
+        .set("format", FORMAT)
+        .set("schema", SCHEMA)
+        .set("os", crate::osrel::to_json(sys, os))
+        .set("storage", storage)
+        .set("boot", boot)
+        .build();
+    crate::load::layout::Layout::from_json(v).ok()
 }
 
 /// Each stack the dump records that bko-holt load can't make, and so
@@ -3561,7 +3600,30 @@ pub fn build_with(
             sys.warn(format!("ostree: {why}, so backup_sources has no `/`, storage.physical_root is null and boot.ostree read {}", crate::ostree::SYSROOT));
         }
     }
-    warn_unmounted(sys, &[&disks, &md, &dm], &sources, &fstab_resolved);
+    let kdelinux = sysupdate.as_ref().filter(|d| d.kdelinux.is_some());
+    let beside = (kdelinux.is_some() || tinyhat.is_some() || snapcore.is_some())
+        .then(|| {
+            let boot = crate::snapcore::add_to_boot(Obj::new().build(), snapcore.as_ref());
+            let boot = crate::tinyhat::add_to_boot(boot, tinyhat.as_ref());
+            let boot = crate::sysupdate::add_to_boot(boot, kdelinux);
+            let from: Vec<Value> = sources.iter().map(BackupSource::to_json).collect();
+            let storage = Obj::new()
+                .set("disks", disks.clone())
+                .set("md_arrays", md.clone())
+                .set("dm_devices", dm.clone())
+                .set("lvm", lvm.clone())
+                .set("mounts", mounts_json.clone())
+                .set("backup_sources", from);
+            beside_own_tree(sys, os, boot, storage)
+        })
+        .flatten();
+    warn_unmounted(
+        sys,
+        &[&disks, &md, &dm],
+        &sources,
+        &fstab_resolved,
+        beside.as_ref(),
+    );
     warn_unbuildable(sys, &[&disks, &md, &dm], &luks_headers);
     let crypttab: Value = match sys.read("/etc/crypttab") {
         Some(t) => Value::Arr(

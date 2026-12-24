@@ -1,0 +1,250 @@
+// ---- what a restore in place would erase the only copy of ----
+//
+// The third review of 2026-12-24: the partitions of the user's own beside KDE
+// Linux's, Tiny Hat's and Ubuntu Core's tree that nothing had mounted, and
+// what tells the dump's own filesystem on a target from one that a restore
+// made there since (load/unbacked.rs).
+
+use super::*;
+use crate::load::{EXIT_OK, EXIT_PLAN_PROBLEMS};
+use crate::parttable::ESP;
+
+/// What stands for the loader's word on where it was started from, in KDE
+/// Linux's EFI variables: PARTUUID.
+fn started_from(t: &Tree, partuuid: &str) {
+    let mut b = vec![6u8, 0, 0, 0];
+    for u in partuuid.to_uppercase().encode_utf16().chain([0]) {
+        b.extend(u.to_le_bytes());
+    }
+    let name = "LoaderDevicePartUUID-4a67b082-0a4c-41cf-b6c7-440b29bb8c4f";
+    t.file(&format!("/sys/firmware/efi/efivars/{name}"), b);
+}
+
+/// The PARTUUID of KDE Linux's own ESP.
+const KDES_ESP: &str = "1b5f04ed-e731-4ac6-933e-83ff25657722";
+
+/// The warnings of dump V that are about DEV.
+fn warned(v: &Value, dev: &str) -> Vec<String> {
+    let mut w = warning_texts(v);
+    w.retain(|w| w.contains(dev));
+    w
+}
+
+/// Beside KDE Linux's, Tiny Hat's or Ubuntu Core's tree, one that nothing had
+/// mounted is in no backup either, whatever it holds: the dump says so, a
+/// restore in place is refused, and `--accept-empty` goes on.  Neither says to
+/// mount it, which gets it into no backup.
+#[test]
+fn an_unmounted_partition_beside_an_own_tree_is_refused_whatever_it_holds() {
+    const EMPTY: [&str; 3] = [
+        "a restore makes it anew, empty; if it holds data",
+        "make it anew, EMPTY",
+        "with it made anew empty",
+    ];
+    const LEFT: [&str; 3] = [
+        "a restore leaves its partition empty; if it holds data",
+        "leave its partition EMPTY",
+        "with its partition left empty",
+    ];
+    const OTHERS: [&str; 3] = [
+        "a restore makes it anew, empty; if another system starts from it",
+        "make it anew, EMPTY, so that a system that starts from it wouldn't any more",
+        "with it made anew empty",
+    ];
+    // Its name and label, the partition's type, what is on it, whether that is
+    // known to be the dump's, and what is said of it.
+    type Case<'a> = (&'a str, &'a str, Vec<u8>, &'a str, [&'a str; 3]);
+    let files = || fat_with(&[file("a.txt", "mine")]);
+    let bcachefs = || bcachefs::sample::image("old", 0);
+    // (Of 64 MiB, not the sample's 13 GiB.)
+    let f2fs = || {
+        let mut fs = f2fs::sample::image("old", 0);
+        fs[1024 + 36..][..8].copy_from_slice(&16_384u64.to_le_bytes());
+        fs
+    };
+    let cases: [Case<'_>; 9] = [
+        ("ext4 \"mine\"", LINUX, ext4(0x66, "mine"), FOUND, EMPTY),
+        (
+            "xfs \"old\"",
+            LINUX,
+            xfs_of(1_765_000_000, 900),
+            FOUND,
+            EMPTY,
+        ),
+        ("btrfs \"old\"", LINUX, btrfs_of(51234, 9000), FOUND, EMPTY),
+        ("f2fs \"old\"", LINUX, f2fs(), UNSURE, EMPTY),
+        ("bcachefs \"old\"", LINUX, bcachefs(), FOUND, EMPTY),
+        ("ntfs", LINUX, ntfs(), FOUND, LEFT),
+        ("exfat", LINUX, exfat(), FOUND, LEFT),
+        ("vfat \"OLD\"", LINUX, files(), WITH_FILES, EMPTY),
+        ("vfat \"OLD\"", ESP, files(), WITH_FILES, OTHERS),
+    ];
+    for (what, ty, fs, is, [warns, then, accepted]) in cases {
+        for (os, disk, t) in that_take_extra() {
+            let dev = extra_of(&t, disk, None, [ty, ""], &fs);
+            let n = dev.trim_start_matches(disk).trim_start_matches('p');
+            let v = dump_of_os(os, &t);
+            assert_eq!(dump_refused(&v), None, "{os} {what}");
+            let (_, tree) = crate::load::unbacked::own_tree(&v).unwrap();
+            assert_eq!(
+                warned(&v, &dev),
+                [format!(
+                    "{dev} holds {what} that nothing had mounted: no backup of files has what is on it, and {warns}, back it up another way (the backup of {os} is its own tree, {tree})"
+                )]
+            );
+            let disks = [(disk, "vdc")];
+            let (on, args) = (itself(&t, &disks), in_place(&disks));
+            let p = only_copies(&v, &on, &args, &[]);
+            assert_eq!(p.len(), 1, "{os} {what}: {p:?}");
+            assert_eq!(
+                p[0].text,
+                format!(
+                    "{dev}: its {what} is on /dev/vdc{n} right now{is}, but it was mounted nowhere when the dump was made, and the backup of {os} is its own tree, {tree}, so no backup of files has what is on it: this is its only copy, and the restore would erase it and {then}; back it up another way (or copy off what it holds), then give --accept-empty {dev} to restore onto /dev/vdc {accepted}"
+                )
+            );
+            assert_eq!(why_and_way(&p[0]), ("unmounted", None), "{os} {what}");
+            let accept = ["--accept-empty", dev.as_str()];
+            let given = problems(&v, &on, &args, &accept);
+            assert!(!given.iter().any(|p| p.text.contains(&dev)), "{given:?}");
+            // (The rescue system here has no mkfs for those two.)
+            let makes = !["f2fs", "bcachefs"].iter().any(|ty| what.starts_with(ty));
+            if os == "KDE Linux" && makes {
+                let args: Vec<&str> = args.iter().map(String::as_str).collect();
+                assert_eq!(load(&v, &on, &args).0, EXIT_PLAN_PROBLEMS, "{what}");
+                let (code, text) = load(&v, &on, &[&args[..], &accept].concat());
+                assert_eq!(code, EXIT_OK, "{what}: {text}");
+            }
+            // On another disk the note alone, and the option is taken there.
+            let blank = rescue(&["vdc"]);
+            let map = ["--map".to_string(), format!("{disk}=vdc")];
+            assert_eq!(only_copies(&v, &blank, &map, &[]).len(), 0, "{os} {what}");
+            let given = problems(&v, &blank, &map, &accept);
+            assert!(!given.iter().any(|p| p.text.contains(&dev)), "{given:?}");
+        }
+    }
+}
+
+/// An unmounted FAT beside the tree that has no files on it, as load leaves
+/// one, isn't refused, nor is a target that holds something else there.
+#[test]
+fn an_unmounted_fat_without_files_beside_an_own_tree_is_not_refused() {
+    let files = fat_with(&[file("a.txt", "mine")]);
+    for ty in [LINUX, ESP] {
+        for (os, disk, t) in that_take_extra() {
+            let dev = extra_of(&t, disk, None, [ty, ""], &files);
+            let n = dev.trim_start_matches(disk).trim_start_matches('p');
+            let v = dump_of_os(os, &t);
+            let disks = [(disk, "vdc")];
+            let (on, args) = (itself(&t, &disks), in_place(&disks));
+            assert_eq!(only_copies(&v, &on, &args, &[]).len(), 1, "{os} {ty}");
+            for now in [fat_with(&[]), ntfs()] {
+                std::fs::write(on.p(&format!("/dev/vdc{n}")), now).unwrap();
+                assert_eq!(only_copies(&v, &on, &args, &[]).len(), 0, "{os} {ty}");
+            }
+        }
+    }
+}
+
+/// On an ordinary system an unmounted NTFS is left as it was: the plan's note
+/// says that its partition is left empty, and nothing else is said of it.
+#[test]
+fn an_unmounted_ntfs_elsewhere_is_said_by_the_plan_alone() {
+    let t = machine("not-in-backup-ntfs", "", "");
+    data_disk(&t, "sdk", (8, 160), &mbr_disk(&ntfs()));
+    let v = run(&t, true, FakeRunner::default());
+    assert_eq!(warned(&v, "sdk1"), Vec::<String>::new());
+    let disks = [("sda", "vdc"), ("sdk", "vdd")];
+    let (on, args) = (itself(&t, &disks), in_place(&disks));
+    assert_eq!(only_copies(&v, &on, &args, &[]).len(), 0);
+    let p = problems(&v, &on, &args, &["--accept-empty", "sdk1"]);
+    assert!(
+        p.iter()
+            .any(|p| p.text.starts_with("--accept-empty sdk1: "))
+    );
+    let notes = planned(&v).notes;
+    let notes: Vec<&String> = notes.iter().filter(|n| n.starts_with("sdk1")).collect();
+    assert_eq!(
+        notes,
+        ["sdk1: ntfs isn't restored by BackOtter; the partition is left empty"]
+    );
+}
+
+/// The system's own ESP isn't taken for another's, wherever it is mounted, or
+/// if it isn't, and whatever else is: a mounted ESP is then the one that the
+/// dump took for the system's.  Nothing is said to come back empty of it, by
+/// the dump or by load, and it isn't refused.
+#[test]
+fn the_systems_own_esp_is_never_another_systems() {
+    let files = fat_with(&[file("a.txt", "mine")]);
+    for (at, loader) in [
+        (Some("/boot"), false),
+        (Some("/efi"), false),
+        (Some("/boot/efi"), false),
+        (None, false),
+        (None, true),
+    ] {
+        // Another on the same disk, mounted or not, or on another disk.
+        for other in ["none", "beside", "beside, mounted", "elsewhere, mounted"] {
+            let t = kdelinux::kdelinux_tree(true);
+            let mi = std::fs::read_to_string(t.p("/proc/self/mountinfo")).unwrap();
+            let of_esp = |l: &&str| l.contains(" /boot ") && l.contains(" vfat ");
+            let esp = mi.lines().find(of_esp).unwrap();
+            let line = at.map(|at| esp.replace(" /boot ", &format!(" {at} ")));
+            t.file(
+                "/proc/self/mountinfo",
+                mi.replace(esp, &line.unwrap_or_default()),
+            );
+            if let Some(at) = at.filter(|at| *at != "/boot") {
+                std::fs::rename(t.p("/boot"), t.p("/was")).unwrap();
+                std::fs::create_dir_all(t.p("/boot")).unwrap();
+                std::fs::rename(t.p("/was"), t.p(at)).unwrap();
+            }
+            if loader {
+                started_from(&t, KDES_ESP);
+            }
+            let media = Some("/media/OTHER").filter(|_| other.contains("mounted"));
+            if other.starts_with("beside") {
+                extra_of(&t, "nvme0n1", media, [ESP, "vfat"], &files);
+            } else if other != "none" {
+                let mut img = mbr_disk(&files);
+                img[446 + 4] = 0xef;
+                data_disk(&t, "sdk", (8, 160), &img);
+                mounted(&t, "970 1 8:161 / /media/OTHER rw - vfat /dev/sdk1 rw");
+            }
+            let what = format!("own at {at:?}, loader {loader}, other {other}");
+            let v = match own_dump("KDE Linux", &t, &[]) {
+                Ok(v) => v,
+                Err(e) => {
+                    assert!(
+                        at.is_none() && e.contains("no ESP is mounted"),
+                        "{what}: {e}"
+                    );
+                    continue;
+                }
+            };
+            let own = |w: &String| w.starts_with("nvme0n1p1 ") || w.starts_with("nvme0n1p1: ");
+            assert!(!warning_texts(&v).iter().any(own), "{what}: {v:?}");
+            let disks = [("nvme0n1", "vdc")];
+            let (on, args) = (itself(&t, &disks), in_place(&disks));
+            let p = problems(&v, &on, &args, &["--leave-out-disk", "sdk"]);
+            assert!(!p.iter().any(|p| own(&p.text)), "{what}: {p:?}");
+            let layout = Layout::from_json(v.clone()).unwrap();
+            let notes = not_restored(&plan_on(&layout, &disks));
+            let of: Vec<&str> = whats(&notes).into_iter().map(|(_, d)| d).collect();
+            assert!(!of.contains(&"nvme0n1p1"), "{what}: {of:?}");
+            // The other one beside it is, once the system's own is known.
+            let known = at.is_some() || loader;
+            if other == "beside" && known {
+                assert_eq!(only_copies(&v, &on, &args, &[]).len(), 1, "{what}");
+            }
+        }
+    }
+    for (os, disk, t) in that_take_extra() {
+        let v = dump_of_os(os, &t);
+        let disks = [(disk, "vdc")];
+        let p = only_copies(&v, &itself(&t, &disks), &in_place(&disks), &[]);
+        assert_eq!(p.len(), 0, "{os}: {p:?}");
+        let notes = plan_on(&Layout::from_json(v).unwrap(), &disks);
+        assert_eq!(whats(&not_restored(&notes)), [], "{os}");
+    }
+}

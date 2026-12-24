@@ -35,6 +35,7 @@ use crate::testutil::Tree;
 use std::fmt::Write as _;
 
 mod boot;
+mod in_place;
 mod net;
 
 /// The plan's notes that a filesystem comes back with nothing in it
@@ -5542,8 +5543,8 @@ fn an_extra_partition_of_any_type_is_refused_in_place() {
 }
 
 /// Another system's ESP that wasn't mounted has the note, as the boot stage
-/// puts nothing back into it.  It is another's where the backup has an ESP of
-/// that disk: the system's own has no such note.
+/// puts nothing back into it, and is refused in place.  It is another's where
+/// the backup has an ESP of that disk: the system's own has no such note.
 #[test]
 fn another_systems_esp_is_said_to_come_back_empty() {
     for (os, disk, t) in that_take_extra() {
@@ -5551,8 +5552,11 @@ fn another_systems_esp_is_said_to_come_back_empty() {
         let dev = extra_of(&t, disk, None, [crate::parttable::ESP, "vfat"], &fs);
         let mut v = dump_of_os(os, &t);
         let disks = [(disk, "vdc")];
-        let p = only_copies(&v, &itself(&t, &disks), &in_place(&disks), &[]);
-        assert_eq!(p.len(), 0, "{os}: {p:?}");
+        let refused = |v: &Value| {
+            let p = only_copies(v, &itself(&t, &disks), &in_place(&disks), &[]);
+            p.len()
+        };
+        assert_eq!(refused(&v), 1, "{os}");
         let notes = |v: &Value| {
             let layout = Layout::from_json(v.clone()).unwrap();
             not_restored(&plan_on(&layout, &disks))
@@ -5579,6 +5583,7 @@ fn another_systems_esp_is_said_to_come_back_empty() {
         };
         own.retain(|b| !esps.iter().any(|e| b.get_str("device") == Some(e)));
         assert!(!whats(&notes(&v)).contains(&("unmounted_fs", &dev)), "{os}");
+        assert_eq!(refused(&v), 0, "{os}");
     }
 }
 

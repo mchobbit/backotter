@@ -891,54 +891,45 @@ pub fn mdadm_conf_arrays(text: &str) -> Vec<(String, String)> {
         .collect()
 }
 
-/// The name the kernel command line TEXT gives the LUKS volume UUID: the
-/// first of `cmdline_luks_names`.
+/// The name the kernel command line TEXT (a file of them: grub's
+/// defaults, /etc/kernel/cmdline, a loader entry, grub.cfg) gives the LUKS
+/// volume UUID: `rd.luks.name=UUID=NAME`, `luks.name=UUID=NAME`,
+/// `cryptdevice=UUID=UUID:NAME`, or `cryptdm=NAME` beside
+/// `cryptroot=UUID=UUID`.
 pub fn cmdline_luks_name(text: &str, uuid: &str) -> Option<String> {
-    let mut names = cmdline_luks_names(text).into_iter();
-    names.find(|(u, _)| *u == norm_uuid(uuid)).map(|(_, n)| n)
-}
-
-/// The (UUID, NAME) of each LUKS volume that the kernel command line TEXT
-/// (a file of them: grub's defaults, /etc/kernel/cmdline, a loader entry,
-/// grub.cfg) names by its UUID: `rd.luks.name=UUID=NAME`,
-/// `luks.name=UUID=NAME`, `cryptdevice=UUID=UUID:NAME`, or `cryptdm=NAME`
-/// beside `cryptroot=UUID=UUID`.
-pub fn cmdline_luks_names(text: &str) -> Vec<(String, String)> {
-    let mut out: Vec<(String, String)> = Vec::new();
-    let mut add = |uuid: &str, name: &str| {
-        if !uuid.is_empty() && !name.is_empty() {
-            out.push((norm_uuid(uuid), name.to_string()));
-        }
-    };
-    for w in text.split(|c: char| c.is_whitespace() || c == '"' || c == '\'') {
+    let words: Vec<&str> = text
+        .split(|c: char| c.is_whitespace() || c == '"' || c == '\'')
+        .filter(|w| !w.is_empty())
+        .collect();
+    let same = |u: &str| norm_uuid(u) == norm_uuid(uuid);
+    for w in &words {
         for key in ["rd.luks.name=", "luks.name="] {
             if let Some((u, n)) = w.strip_prefix(key).and_then(|r| r.split_once('=')) {
-                add(u, n);
+                if same(u) && !n.is_empty() {
+                    return Some(n.to_string());
+                }
             }
         }
         if let Some(rest) = w.strip_prefix("cryptdevice=UUID=") {
             let mut p = rest.split(':');
             if let (Some(u), Some(n)) = (p.next(), p.next()) {
-                add(u, n);
+                if same(u) && !n.is_empty() {
+                    return Some(n.to_string());
+                }
             }
         }
     }
-    // Alpine's `cryptdm=` is for the `cryptroot=` on its line; one by itself
-    // (GRUB's two variables) for a line that has none.
-    let text = text.replace("\\\n", " ");
-    let value = |l: &str, key: &str| {
-        l.split(|c: char| c.is_whitespace() || c == '"' || c == '\'')
-            .find_map(|w| w.strip_prefix(key).map(str::to_string))
-    };
-    let name = |l: &str| value(l, "cryptdm=").filter(|n| !n.is_empty());
-    let alone = |l: &&str| value(l, "cryptroot=").is_none();
-    let alone = text.lines().filter(alone).find_map(name);
-    let own = |l: &str| Some((value(l, "cryptroot=UUID=")?, name(l)));
-    let (named, bare): (Vec<_>, Vec<_>) = text.lines().filter_map(own).partition(|x| x.1.is_some());
-    for (u, n) in named.into_iter().chain(bare) {
-        add(&u, &n.or_else(|| alone.clone()).unwrap_or_default());
+    let root = words
+        .iter()
+        .any(|w| w.strip_prefix("cryptroot=UUID=").is_some_and(same));
+    if root {
+        return words
+            .iter()
+            .find_map(|w| w.strip_prefix("cryptdm="))
+            .filter(|n| !n.is_empty())
+            .map(str::to_string);
     }
-    out
+    None
 }
 
 /// TEXT, a file of kernel command lines, without its comments: from a `#`
@@ -957,33 +948,6 @@ pub fn uncommented(text: &str) -> String {
         out.push('\n');
     }
     out
-}
-
-/// The kernel command lines in TEXT, a file of GRUB's or systemd-boot's
-/// entries, without its comments: a loader entry's `options` are one, and
-/// each line of grub.cfg is.
-pub fn boot_lines(text: &str) -> Vec<String> {
-    let text = uncommented(text).replace("\\\n", " ");
-    let options = |l: &str| {
-        let l = l.trim_start().strip_prefix("options")?;
-        l.starts_with(char::is_whitespace).then(|| l.to_string())
-    };
-    let options: Vec<String> = text.lines().filter_map(options).collect();
-    if options.is_empty() {
-        return text.lines().map(str::to_string).collect();
-    }
-    vec![options.concat()]
-}
-
-/// Whether the kernel command line TEXT opens the LUKS volume UUID without
-/// a name (`rd.luks.uuid=UUID`, `luks.uuid=UUID`), so as `luks-UUID`.
-/// dracut takes that name too, and a UUID's first characters.
-pub fn cmdline_luks_unnamed(text: &str, uuid: &str) -> bool {
-    text.split(|c: char| c.is_whitespace() || c == '"' || c == '\'')
-        .map(|w| w.strip_prefix("rd.").unwrap_or(w))
-        .filter_map(|w| w.strip_prefix("luks.uuid="))
-        .map(|u| norm_uuid(u.strip_prefix("luks-").unwrap_or(u)))
-        .any(|u| !u.is_empty() && norm_uuid(uuid).starts_with(&u))
 }
 
 /// The (DEVICE, NAME) of each `cryptdevice=DEVICE:NAME[:OPTIONS]` (Arch's
@@ -1461,25 +1425,6 @@ mod tests {
         let alpine = format!("default_kernel_opts=\"cryptroot=UUID={u} cryptdm=lukscrypt\"");
         assert_eq!(cmdline_luks_name(&alpine, u).as_deref(), Some("lukscrypt"));
         assert_eq!(cmdline_luks_name(&alpine, "ffff"), None);
-        // Its cryptdm= is on its line, which may go on in the next, or alone
-        // on one: not another cryptroot='s.
-        for (text, name) in [
-            (
-                format!("cryptroot=PARTUUID=p cryptdm=a\n{alpine}"),
-                Some("lukscrypt"),
-            ),
-            (
-                format!("cryptroot=PARTUUID=p cryptdm=a\ncryptroot=UUID={u}"),
-                None,
-            ),
-            (
-                format!("X='cryptroot=UUID={u} \\\n cryptdm=b'\nY='cryptdm=c'"),
-                Some("b"),
-            ),
-            (format!("X='cryptdm=b'\nY='cryptroot=UUID={u}'"), Some("b")),
-        ] {
-            assert_eq!(cmdline_luks_name(&text, u).as_deref(), name, "{text}");
-        }
         let text = format!(
             "# {arch}\nroot=/dev/sda2 # {alpine}\nid=a#b cryptdevice=/dev/sda2:a:discard cryptdevice=LABEL=x\ncryptroot=PARTUUID=p-1 cryptdm=b\ncryptroot=/dev/sda3\ncryptdm=c cryptdevice=:d cryptdevice=/dev/sda4:\n"
         );
@@ -1495,49 +1440,8 @@ mod tests {
             cmdline_crypt_root("X='cryptroot=/dev/sda2 \\\n cryptdm=a'"),
             [pair("/dev/sda2", "a")]
         );
-        // All the names of a text, a name without a volume or a volume without
-        // a name left out.
-        let v = "0a1b2c3d-0000-4000-8000-000000000002";
-        let many = format!(
-            "rd.luks.name={v}=home luks.name={u}=root cryptdevice=UUID={u}:old\nrd.luks.name==x cryptdevice=UUID={v}:\ncryptroot=UUID={v} cryptdm=c"
-        );
-        let (first, second) = (norm_uuid(u), norm_uuid(v));
-        assert_eq!(
-            cmdline_luks_names(&many),
-            [
-                pair(&second, "home"),
-                pair(&first, "root"),
-                pair(&first, "old"),
-                pair(&second, "c")
-            ]
-        );
-        // A line's own cryptdm= comes before one that is by itself.
-        let alone = format!("cryptdm=a\ncryptroot=UUID={u}\ncryptroot=UUID={u} cryptdm=b\n");
-        assert_eq!(
-            cmdline_luks_names(&alone),
-            [pair(&first, "b"), pair(&first, "a")]
-        );
-        // A loader entry is one command line; of grub.cfg each line is one.
-        let entry =
-            "title A\n#options x\nlinux /v\noptions a=1 \\\n b=2\n\toptions c=3 # d\noptionse f\n";
-        let words = |l: &String| l.split_whitespace().collect::<Vec<_>>().join(" ");
-        let lines = |text: &str| boot_lines(text).iter().map(words).collect::<Vec<_>>();
-        assert_eq!(lines(entry), ["a=1 b=2 c=3"]);
-        assert_eq!(
-            lines("menuentry 'A' {\n\tlinux /v a=1\n#\tlinux /v b=2\n}\n"),
-            ["menuentry 'A' {", "linux /v a=1", "", "}"]
-        );
         let root = cmdline_root("root=/dev/sda2 cryptroot=x \"root=UUID=F\" ro");
         assert_eq!(root.as_deref(), Some("UUID=F"));
-        for (line, unnamed) in [
-            (format!("quiet rd.luks.uuid={u}"), true),
-            (format!("luks.uuid=luks-{}", u.to_uppercase()), true),
-            (format!("rd.luks.uuid={}", &u[..6]), true),
-            (format!("rd.luks.name={u}=root"), false),
-            ("rd.luks.uuid= rd.luks.uuid=0b".to_string(), false),
-        ] {
-            assert_eq!(cmdline_luks_unnamed(&line, u), unnamed, "{line}");
-        }
     }
 
     #[test]

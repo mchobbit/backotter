@@ -296,94 +296,6 @@ struct LuksOpen {
     dev: String,
     name: String,
     uuid: String,
-    /// `luks-UUID`: its name when the installed system's isn't known.
-    own: String,
-}
-
-/// What the installed system's files say of its LUKS volumes' names.
-struct Said {
-    /// The open volumes `/` is on, each with its device.
-    roots: Vec<(LuksOpen, Dev)>,
-    fstab: Vec<crate::mounts::FstabEntry>,
-    /// fstab's device for `/`, if that is a mapping, no LV that is here, and
-    /// `/` is on one of ROOTS itself.
-    slash: Option<String>,
-    /// crypttab's lines, and its name for each volume here, by UUID: the
-    /// last line's.
-    crypttab: Vec<crate::mounts::CrypttabEntry>,
-    mapped: BTreeMap<String, String>,
-    /// The files with kernel command lines, comments and all, but Limine's.
-    files: Vec<String>,
-    /// The command lines, without the comments: the configuration's, those of
-    /// GRUB's and systemd-boot's entries, and of Limine's.
-    conf: Vec<String>,
-    entries: Vec<String>,
-    limine: Vec<String>,
-    /// /etc/default/limine, of which limine.conf is made.  CONF has it too,
-    /// without the names in it that are in doubt.
-    default: Option<String>,
-}
-
-impl Said {
-    /// Whether fstab uses the mapping NAME.
-    fn uses(&self, name: &str) -> bool {
-        self.fstab.iter().any(|e| e.spec == Opener::node(name))
-    }
-
-    /// Whether fstab has it on a line that the system waits for.
-    fn waits(&self, name: &str) -> bool {
-        let auto = |o: &str| !o.split(',').any(|o| matches!(o, "nofail" | "noauto"));
-        let node = Opener::node(name);
-        let mut lines = self.fstab.iter().filter(|e| e.spec == node);
-        lines.any(|e| auto(&e.options))
-    }
-
-    /// Whether fstab mounts it elsewhere, and as another filesystem than `/`'s:
-    /// only two that are btrfs may be the same.
-    fn other_fs(&self, name: &str) -> bool {
-        let node = Opener::node(name);
-        let slash = self.fstab.iter().find(|e| e.file == "/");
-        let btrfs = slash.is_none_or(|s| matches!(s.vfstype.as_str(), "btrfs" | "auto"));
-        let mut lines = self
-            .fstab
-            .iter()
-            .filter(|e| e.spec == node && e.file != "/");
-        lines.any(|e| e.vfstype != "auto" && (e.vfstype != "btrfs" || !btrfs))
-    }
-
-    /// Whether fstab has it for `/`.
-    fn is_slash(&self, name: &str) -> bool {
-        self.slash.as_ref() == Some(&Opener::node(name))
-    }
-
-    /// Whether `/` is on the LUKS volume UUID.
-    fn on_root(&self, uuid: &str) -> bool {
-        self.roots.iter().any(|(l, _)| l.uuid == uuid)
-    }
-
-    /// Whether crypttab has NAME for another LUKS volume here than UUID.
-    fn maps_other(&self, name: &str, uuid: &str) -> bool {
-        self.mapped.iter().any(|(u, n)| u != uuid && n == name)
-    }
-
-    /// The first name that a file gives the LUKS volume UUID, be it in a
-    /// comment.
-    fn first(&self, uuid: &str) -> Option<String> {
-        let name = |t: &String| parse::cmdline_luks_name(t, uuid);
-        let mut names = self.files.iter().filter_map(name);
-        names.find(|n| Opener::usable(n))
-    }
-
-    /// What the LUKS volume UUID is called: crypttab's name, else the first
-    /// that a file gives it.
-    fn called(&self, uuid: &str) -> Option<String> {
-        self.mapped.get(uuid).cloned().or_else(|| self.first(uuid))
-    }
-
-    /// Whether the configuration has the system's kernel command line.
-    fn configured(&self) -> bool {
-        self.conf.iter().any(|t| Opener::boot_line(t))
-    }
 }
 
 pub struct Opener<'a> {
@@ -409,9 +321,6 @@ pub struct Opener<'a> {
     mounted: Option<Root>,
     names_md: BTreeMap<String, String>,
     names_luks: BTreeMap<String, String>,
-    /// What the LUKS volumes are called at first sight, by UUID, by what was
-    /// read on the first pass (`mixed`).
-    names_seen: Option<BTreeMap<String, String>>,
     last_key: Option<usize>,
     pub opened: Vec<Value>,
     pub degraded: Vec<Value>,
@@ -454,7 +363,6 @@ impl<'a> Opener<'a> {
             mounted: None,
             names_md: BTreeMap::new(),
             names_luks: BTreeMap::new(),
-            names_seen: None,
             last_key: None,
             opened: Vec::new(),
             degraded: Vec::new(),
@@ -1782,9 +1690,9 @@ impl<'a> Opener<'a> {
             ];
             if let Some(l) = self.luks_open.iter().find(|l| l.name == name) {
                 return refuse(
-                    "luks_unhandled",
+                    "names_differ",
                     format!(
-                        "{} and {} would both be opened as {name}, a name from the installed system's crypttab or kernel command line: not opened; take one of them away and try again",
+                        "{} and {} would both be opened as {name}, by the installed system's crypttab or kernel command line: not opened; leave the disk that isn't the system's out (--disk with the others only), or correct that file, and try again",
                         l.dev, d.name
                     ),
                 );
@@ -1795,7 +1703,6 @@ impl<'a> Opener<'a> {
                 dev: d.name.clone(),
                 name: name.clone(),
                 uuid: norm_uuid(&uuid),
-                own: format!("luks-{uuid}"),
             });
             self.opened.push(
                 Obj::new()
@@ -4343,27 +4250,18 @@ impl<'a> Opener<'a> {
     }
 
     /// The kernel command lines the installed system at DIR keeps in
-    /// itself: its configuration's, and those in a /boot of its own.
+    /// itself: grub's defaults, /etc/kernel/cmdline, and a /boot of its
+    /// own (loader entries, grub.cfg).
     fn own_boot_texts(&self, dir: &str) -> Vec<String> {
-        let mut out = self.config_texts(dir);
-        out.extend(self.own_entries(dir));
-        out
-    }
-
-    /// Those of its configuration: grub's defaults, /etc/kernel/cmdline.
-    fn config_texts(&self, dir: &str) -> Vec<String> {
-        ["etc/default/grub", "etc/kernel/cmdline"]
-            .iter()
-            .filter_map(|f| self.read_in(dir, f))
-            .collect()
-    }
-
-    /// Those in a /boot of its own: grub.cfg, loader entries.
-    fn own_entries(&self, dir: &str) -> Vec<String> {
-        let mut files: Vec<String> = ["boot/grub/grub.cfg", "boot/grub2/grub.cfg"]
-            .iter()
-            .map(ToString::to_string)
-            .collect();
+        let mut files: Vec<String> = [
+            "etc/default/grub",
+            "etc/kernel/cmdline",
+            "boot/grub/grub.cfg",
+            "boot/grub2/grub.cfg",
+        ]
+        .iter()
+        .map(ToString::to_string)
+        .collect();
         if let Some(d) = self.in_root(dir, "boot/loader/entries") {
             for f in self.h.list(&d) {
                 if std::path::Path::new(&f)
@@ -4708,10 +4606,8 @@ impl<'a> Opener<'a> {
             }
         }
         let crypttab = self.read_in(&alt, "etc/crypttab").unwrap_or_default();
-        let crypttab = crate::mounts::parse_crypttab(&crypttab);
-        let mut mapped = BTreeMap::new();
-        for e in &crypttab {
-            if Self::random_key(e) {
+        for e in crate::mounts::parse_crypttab(&crypttab) {
+            if matches!(e.key.as_str(), "/dev/urandom" | "/dev/random") {
                 self.note(format!(
                     "crypttab: {} is plain dm-crypt with a random key (swap): left closed",
                     e.name
@@ -4726,7 +4622,7 @@ impl<'a> Opener<'a> {
             }
             self.kernel_name_note(&format!("crypttab: {}", e.name), &e.device, &d);
             if Self::usable(&e.name) {
-                mapped.insert(norm_uuid(&d.uuid), e.name.clone());
+                self.names_luks.insert(norm_uuid(&d.uuid), e.name.clone());
             } else {
                 self.note(format!(
                     "crypttab names a mapping {:?}, which can't be used",
@@ -4734,24 +4630,48 @@ impl<'a> Opener<'a> {
                 ));
             }
         }
-        self.names_luks = self.luks_names(crypttab, mapped)?;
+        let mut texts: Vec<String> = self.own_boot_texts(&alt);
+        let limine = self.read_in(&alt, "etc/default/limine");
+        let mut limine: Vec<String> = limine.iter().map(|t| parse::uncommented(t)).collect();
+        limine.extend(self.limine_texts(&alt, "boot/"));
+        let unnamed = |s: &Self| {
+            s.luks_open
+                .iter()
+                .any(|l| !s.names_luks.contains_key(&l.uuid) && !l.name.starts_with("keystore-"))
+        };
+        for pass in 0..2 {
+            if pass == 1 {
+                if !unnamed(self) {
+                    break;
+                }
+                // systemd-boot's entries are on the ESP or XBOOTLDR, grub's
+                // config on /boot: separate filesystems, not mounted yet.
+                let (more, its) = self.boot_texts()?;
+                texts.extend(more);
+                limine.extend(its);
+            }
+            for l in self.luks_open.clone() {
+                if self.names_luks.contains_key(&l.uuid) || l.name.starts_with("keystore-") {
+                    continue;
+                }
+                if let Some(n) = texts
+                    .iter()
+                    .find_map(|t| parse::cmdline_luks_name(t, &l.uuid).filter(|n| Self::usable(n)))
+                {
+                    self.names_luks.insert(l.uuid.clone(), n);
+                }
+            }
+        }
+        self.name_root(&texts, &limine);
         let md = self
             .md_open
             .iter()
             .any(|m| self.names_md.get(&m.uuid).is_some_and(|n| *n != m.dev));
-        // (One without a name is `luks-UUID`, also if it had another name by
-        // what was read before.)
         let luks = self
             .luks_open
             .iter()
-            .any(|l| *self.names_luks.get(&l.uuid).unwrap_or(&l.own) != l.name);
+            .any(|l| self.names_luks.get(&l.uuid).is_some_and(|n| *n != l.name));
         Ok(md || luks)
-    }
-
-    /// Whether crypttab's line E is plain dm-crypt with a random key: swap,
-    /// not a LUKS volume.
-    fn random_key(e: &crate::mounts::CrypttabEntry) -> bool {
-        matches!(e.key.as_str(), "/dev/urandom" | "/dev/random")
     }
 
     /// Whether the installed system's NAME for a LUKS volume's mapping is
@@ -4761,810 +4681,65 @@ impl<'a> Opener<'a> {
         safe_luks_name(name) && !name.contains('\u{fffd}')
     }
 
-    /// The names to open the LUKS volumes under, by UUID: CRYPTTAB's, which
-    /// MAPPED has for each volume here, and the kernel command lines'.  One
-    /// that isn't certain is left out, and its volume stays `luks-UUID`:
-    /// under a wrong one, another disk's files are backed up as the
-    /// machine's.
-    fn luks_names(
-        &mut self,
-        crypttab: Vec<crate::mounts::CrypttabEntry>,
-        mapped: BTreeMap<String, String>,
-    ) -> R<BTreeMap<String, String>> {
-        let said = self.luks_said(crypttab, mapped)?;
-        let names = self.names_by(&said, false)?;
-        let seen = |l: &LuksOpen| {
-            let name = said.called(&l.uuid).unwrap_or_else(|| l.own.clone());
-            (l.uuid.clone(), name)
+    /// Names the LUKS volume `/` is on, if that is one and has no name yet:
+    /// as Limine's lines (LIMINE) have it by its UUID, else as fstab has it
+    /// for `/`, else as Arch's or Alpine's hook does, there or in TEXTS, which
+    /// opens this volume and no other.  A name that another volume here has
+    /// isn't this one's.  Without one it stays `luks-UUID`, on the second pass
+    /// too.
+    fn name_root(&mut self, texts: &[String], limine: &[String]) {
+        let Some(root) = &self.mounted else {
+            return;
         };
-        let seen: BTreeMap<_, _> = self.luks_open.iter().map(seen).collect();
-        // (What is on an encrypted /boot is read on the second pass only.)
-        let before = self.names_seen.get_or_insert_with(|| seen.clone());
-        if *before != seen || self.mixed(&said, &names) {
-            return self.names_by(&said, true);
-        }
-        Ok(names)
-    }
-
-    /// `luks_names` by what the files say.  MIXED: they are of different days,
-    /// and what may be of the old ones doesn't count.
-    fn names_by(&self, said: &Said, mixed: bool) -> R<BTreeMap<String, String>> {
-        let mut names = BTreeMap::new();
-        // What the volume `/` is on is called, and fstab's name for `/`, are
-        // no other volume's, whatever crypttab or an old entry has.
-        let mut taken: Vec<String> = Vec::new();
-        for (l, dev) in &said.roots {
-            if !said.mapped.contains_key(&l.uuid) {
-                taken.extend(said.first(&l.uuid));
-            }
-            if let Some(n) = self.root_name(said, l, dev) {
-                taken.push(n.clone());
-                names.insert(l.uuid.clone(), n);
-            }
-        }
-        self.one_volume_a_name(said, &names)?;
-        // Nor is the `luks-UUID` of one that nothing calls otherwise, but
-        // where crypttab has it by a tag.
-        let nameless = |n: &String, l: &LuksOpen| {
-            let mut others = self.luks_open.iter().filter(|o| o.uuid != l.uuid);
-            others.any(|o| o.own == *n && said.called(&o.uuid).is_none())
+        let on = |l: &&LuksOpen| {
+            let mut within = Self::subtree(&self.devs, &l.dev).into_iter();
+            within.any(|d| self.is_on(root, d))
         };
-        let mut doubtful = Vec::new();
-        for l in self.luks_open.iter().filter(|l| !said.on_root(&l.uuid)) {
-            let [tagged, _] = self.crypttab_names(said, &l.uuid);
-            let free = |n: &String| {
-                !taken.contains(n) && !said.is_slash(n) && (tagged.contains(n) || !nameless(n, l))
-            };
-            if let Some(n) = self.other_name(said, &taken, l, mixed).filter(free) {
-                if self.doubtful(said, &taken, l, &n, mixed) {
-                    doubtful.push(l.uuid.clone());
-                }
-                names.insert(l.uuid.clone(), n);
-            }
-        }
-        // Nor has any that two volumes would have, or one in doubt.
-        let given: Vec<String> = names.values().cloned().collect();
-        let one = |n: &String| given.iter().filter(|g| *g == n).count() < 2;
-        names.retain(|u, n| one(n) && !doubtful.contains(u));
-        // A volume without a name isn't opened under one of another's.
-        let left = |l: &&LuksOpen| !names.contains_key(&l.uuid);
-        let left: Vec<&LuksOpen> = self.luks_open.iter().filter(left).collect();
-        let rootless = left.iter().any(|l| said.on_root(&l.uuid));
-        for l in left {
-            let owns = |d: &Dev| self.owns(said, l, d, rootless);
-            let others = said.uses(&l.own) && !self.luks_dev(l).is_some_and(owns);
-            if others || given.contains(&l.own) {
-                names.insert(l.uuid.clone(), format!("bko-{}", l.own));
-            }
-        }
-        Ok(names)
-    }
-
-    /// Refuses where crypttab has a name for one LUKS volume here and a live
-    /// line has it, by UUID, for another, or where a tag in crypttab is on two:
-    /// one may be an old disk, and nothing says which.  So it is with a name
-    /// that fstab uses, where two have it by live lines, or one of them is what
-    /// `/` is on, unless a line with that root has it (`its_line`).  ROOTS has
-    /// the names of those `/` is on, which no other volume gets.
-    fn one_volume_a_name(&self, said: &Said, roots: &BTreeMap<String, String>) -> R<()> {
-        let with_dev = |l| self.luks_dev(l).map(|d| (l, d));
-        let open: Vec<(&LuksOpen, &Dev)> = self.luks_open.iter().filter_map(with_dev).collect();
-        let one = |name: &str, two: &[String]| {
-            if two.len() < 2 {
-                return Ok(());
-            }
-            refuse(
-                "names_differ",
-                format!(
-                    "{} LUKS volumes here are called {name}: {}; leave out the disk that isn't the system's any more (--disk), or shut down and disconnect it",
-                    two.len(),
-                    two.join(", "),
-                ),
-            )
+        let mut on = self.luks_open.iter().filter(on);
+        let (Some(l), None) = (on.next(), on.next()) else {
+            return;
         };
-        for e in &said.crypttab {
-            let uuid = self.luks_at(&e.device).unwrap_or_default();
-            if said.mapped.get(&uuid) != Some(&e.name) || roots.values().any(|n| *n == e.name) {
-                continue;
-            }
-            let line = format!("in crypttab ({} {})", e.name, e.device);
-            let mut two = Vec::new();
-            for (l, d) in &open {
-                let by = if l.uuid == uuid || self.shared(&e.device) && self.is_at(&e.device, d) {
-                    Some(line.clone())
-                } else if said.on_root(&uuid) {
-                    None
-                } else {
-                    self.also_called(said, roots, l, &e.name)
-                };
-                two.extend(by.map(|by| format!("{} {by}", d.name)));
-            }
-            one(&e.name, &two)?;
-        }
-        let conf = said.conf.iter().chain(&said.default);
-        let conf = conf.flat_map(|t| parse::cmdline_luks_names(t));
-        let mut names: BTreeSet<String> = conf.map(|x| x.1).collect();
-        let tab = said
-            .roots
-            .iter()
-            .filter_map(|(l, _)| said.mapped.get(&l.uuid));
-        names.extend(tab.chain(roots.values()).cloned());
-        let sure = |n: &String| roots.values().any(|r| r == n) && self.its_line(said, n);
-        names.retain(|n| said.uses(n) && !said.is_slash(n) && !sure(n));
-        for name in &names {
-            let by = |(l, d): &(&LuksOpen, &Dev)| self.used_as(said, roots, l, d, name);
-            one(name, &open.iter().filter_map(by).collect::<Vec<_>>())?;
-        }
-        Ok(())
-    }
-
-    /// Whether a live line has NAME for the volume `/` is on, with its `root=`
-    /// on that.
-    fn its_line(&self, said: &Said, name: &str) -> bool {
-        let mut lines = said.conf.iter().chain(self.boot_entries(said));
-        lines.any(|t| {
-            let root = parse::cmdline_root(t).unwrap_or_default();
-            let at = self.resolve_spec(&root);
-            let gives = |(l, d): &(LuksOpen, Dev)| {
-                let names = self.line_names(said, t, l, d);
-                names[..3].iter().flatten().any(|n| n == name)
-            };
-            (root == Self::node(name) || at.is_some_and(|d| self.boots_from(&d)))
-                && said.roots.iter().any(gives)
-        })
-    }
-
-    /// The LUKS volume L on DEV with what gives it NAME, which fstab uses: a
-    /// live line; crypttab by a tag, for what `/` is on, or if that has NAME
-    /// too; or that it is the one `/` is on, which has it in ROOTS.
-    fn used_as(
-        &self,
-        said: &Said,
-        roots: &BTreeMap<String, String>,
-        l: &LuksOpen,
-        dev: &Dev,
-        name: &str,
-    ) -> Option<String> {
-        let is = |n: Option<&String>| n.is_some_and(|n| n == name);
-        let its = said.on_root(&l.uuid);
-        let tab = |e: &&crate::mounts::CrypttabEntry| {
-            e.name == name
-                && !(its && Self::numbered(&e.device))
-                && self.luks_at(&e.device).as_ref() == Some(&l.uuid)
+        let dev = self.dev(&l.dev);
+        let Some(dev) = dev.filter(|_| !self.names_luks.contains_key(&l.uuid)) else {
+            return;
         };
-        let tab = said.crypttab.iter().find(tab);
-        let tab = tab
-            .filter(|_| is(said.mapped.get(&l.uuid)) && (its || roots.values().any(|n| n == name)));
-        if let Some(e) = tab {
-            return Some(format!("{} in crypttab ({name} {})", dev.name, e.device));
-        }
-        let lines = self.live_lines(said, roots, l, name);
-        if let Some(t) = lines.into_iter().find(|t| !Self::its_root(t, name)) {
-            let word = Self::word(t, &l.uuid, name);
-            return Some(format!("{} on the kernel command line ({word})", dev.name));
-        }
-        is(roots.get(&l.uuid)).then(|| format!("{}, which / is on", dev.name))
-    }
-
-    /// What gives the LUKS volume L the name NAME as well, which crypttab has
-    /// for another here: a live line.  For one that `/` is on, which has no
-    /// sure name in ROOTS, crypttab does, by a kernel's name, or its UUID,
-    /// unless fstab mounts NAME: then it is the other's.
-    fn also_called(
-        &self,
-        said: &Said,
-        roots: &BTreeMap<String, String>,
-        l: &LuksOpen,
-        name: &str,
-    ) -> Option<String> {
-        if !said.on_root(&l.uuid) {
-            let word = self.live_word(said, roots, l, name)?;
-            return Some(format!("on the kernel command line ({word})"));
-        }
-        if roots.get(&l.uuid).is_some_and(|n| *n != l.own) || said.uses(name) {
-            return None;
-        }
-        let dev = &self.luks_dev(l)?.name;
-        let [_, numbered] = self.crypttab_names(said, &l.uuid);
-        if numbered.iter().any(|n| n == name) {
-            return Some(format!("in crypttab ({name} {dev})"));
-        }
-        (l.own == name).then(|| "by its UUID".to_string())
-    }
-
-    /// The word of a live kernel command line that gives the LUKS volume L
-    /// NAME, by its UUID, where crypttab has none for L but the one of what
-    /// `/` is on (in ROOTS).  An entry's counts where the configuration
-    /// doesn't name L, or the first of the files that does, by a comment too,
-    /// has NAME.  Limine's does in the second case; else where the entries are
-    /// all there is (`only_entries`), /etc/default/limine has NAME for L too,
-    /// crypttab has L as what `/` is on, or NAME is that one's.
-    fn live_word(
-        &self,
-        said: &Said,
-        roots: &BTreeMap<String, String>,
-        l: &LuksOpen,
-        name: &str,
-    ) -> Option<String> {
-        let lines = self.live_lines(said, roots, l, name);
-        lines.first().map(|t| Self::word(t, &l.uuid, name))
-    }
-
-    /// The word of LINE that gives the LUKS volume UUID the name NAME.
-    fn word(line: &str, uuid: &str, name: &str) -> String {
-        let mut words = line.split(|c: char| c.is_whitespace() || c == '"' || c == '\'');
-        let word = words.find(|w| Self::gives(w, uuid, name));
-        word.map_or(format!("cryptdm={name}"), str::to_string)
-    }
-
-    /// Whether LINE gives the LUKS volume UUID the name NAME, by its UUID.
-    fn gives(line: &str, uuid: &str, name: &str) -> bool {
-        let names = parse::cmdline_luks_names(line);
-        names.iter().any(|(u, n)| u == uuid && n == name)
-    }
-
-    /// The live kernel command lines of `live_word`.
-    fn live_lines<'s>(
-        &self,
-        said: &'s Said,
-        roots: &BTreeMap<String, String>,
-        l: &LuksOpen,
-        name: &str,
-    ) -> Vec<&'s String> {
-        let its = said.on_root(&l.uuid);
-        let root_s = |n: &str| !its && roots.values().any(|r| r == n);
-        let mapped = said.mapped.get(&l.uuid);
-        if mapped.is_some_and(|n| !root_s(n)) {
-            return Vec::new();
-        }
-        let named = |t: &String| {
-            let names = parse::cmdline_luks_names(t);
-            names.iter().any(|(u, n)| *u == l.uuid && !root_s(n)) && self.boots(said, t)
-        };
-        let first = said.first(&l.uuid).as_deref() == Some(name);
-        let mut lines: Vec<&String> = said.conf.iter().collect();
-        if first || !said.conf.iter().any(named) {
-            lines.extend(said.entries.iter().filter(|t| self.boots(said, t)));
-            let default = said.default.as_ref();
-            if first
-                || mapped.is_some()
-                || root_s(name)
-                || default.is_some_and(|t| Self::gives(t, &l.uuid, name))
-                || self.only_entries(said, &l.uuid, name)
-            {
-                lines.extend(said.limine.iter().filter(|t| self.boots(said, t)));
-            }
-        }
-        lines.retain(|t| Self::gives(t, &l.uuid, name));
-        lines
-    }
-
-    /// Whether the kernel command line LINE has NAME for the volume of its own
-    /// `/`.
-    fn its_root(line: &str, name: &str) -> bool {
-        let hooks = parse::cmdline_crypt_root(line);
-        parse::cmdline_root(line).is_some_and(|r| r == Self::node(name))
-            || hooks.iter().any(|h| h.1 == name)
-    }
-
-    /// Whether the kernel command lines are in the entries only, and each that
-    /// boots the installed system, Limine's too, has NAME for the LUKS volume
-    /// UUID, and no file has it for another here.
-    fn only_entries(&self, said: &Said, uuid: &str, name: &str) -> bool {
-        let gives = |t: &String, u: &str| {
-            let names = parse::cmdline_luks_names(t);
-            names.iter().any(|x| x.0 == u && x.1 == name)
-        };
-        let ours = self.boot_entries(said);
-        let mut files = said.files.iter().chain(&said.limine);
-        let others = self.luks_open.iter().filter(|l| l.uuid != uuid);
-        let others: Vec<&LuksOpen> = others.collect();
-        !ours.is_empty()
-            && ours.iter().all(|t| gives(t, uuid))
-            && !said.configured()
-            && !files.any(|t| others.iter().any(|l| gives(t, &l.uuid)))
-    }
-
-    /// The kernel command lines of the entries, Limine's too, that boot the
-    /// installed system.
-    fn boot_entries<'s>(&self, said: &'s Said) -> Vec<&'s String> {
-        let lines = said.entries.iter().chain(&said.limine);
-        let ours = |t: &&String| Self::boot_line(t) && self.boots(said, t);
-        lines.filter(ours).collect()
-    }
-
-    /// Whether LINE is a kernel command line with a root or a LUKS volume.
-    fn boot_line(line: &str) -> bool {
-        let root = parse::cmdline_root(line).unwrap_or_default();
-        let keys = ["rd.luks.", "luks.", "cryptdevice=", "cryptroot="];
-        let mut words = line.split(|c: char| c.is_whitespace() || c == '"' || c == '\'');
-        root.starts_with("/dev/")
-            || root.contains('=')
-            || words.any(|w| keys.iter().any(|k| w.starts_with(k)))
-    }
-
-    /// What the installed system's files say of the names, with CRYPTTAB's
-    /// lines and MAPPED.
-    fn luks_said(
-        &mut self,
-        crypttab: Vec<crate::mounts::CrypttabEntry>,
-        mapped: BTreeMap<String, String>,
-    ) -> R<Said> {
-        let alt = self.o.altroot.clone();
-        let fstab = self.mounted.as_ref().map(|r| self.fstab_text(r));
-        let fstab = crate::mounts::parse_fstab(&fstab.unwrap_or_default());
-        let roots = self.root_volumes();
-        let on_it = |(l, _): &(LuksOpen, Dev)| {
-            let map = self.dev(&Self::node(&l.name));
-            map.is_some_and(|d| self.holds_root(d))
-        };
-        // (`/` may be on an LV as well: its btrfs has another device there.)
-        let lv = |spec: &str| self.dev(spec).is_some_and(|d| d.ty != "crypt");
-        let slash = fstab
-            .iter()
-            .find(|e| e.file == "/" && e.spec.starts_with("/dev/mapper/"))
-            .filter(|e| !lv(&e.spec) && roots.iter().any(on_it));
-        let mut said = Said {
-            slash: slash.map(|e| e.spec.clone()),
-            fstab,
-            files: self.config_texts(&alt),
-            conf: Vec::new(),
-            entries: self.own_entries(&alt),
-            limine: self.limine_texts(&alt, "boot/"),
-            default: self.read_in(&alt, "etc/default/limine"),
-            roots,
-            crypttab,
-            mapped,
-        };
-        said.conf = said.files.iter().map(|t| parse::uncommented(t)).collect();
-        // The rest is read unless crypttab has the volume `/` is on by a tag,
-        // and a line for each other, and no name for two.
-        let sure = |l: &LuksOpen| {
-            let [tagged, numbered] = self.crypttab_names(&said, &l.uuid);
-            !tagged.is_empty() || !said.on_root(&l.uuid) && !numbered.is_empty()
-        };
-        let tab: BTreeSet<&String> = said.mapped.values().collect();
-        if !self.luks_open.iter().all(sure) || tab.len() < said.mapped.len() {
-            // systemd-boot's entries are on the ESP or XBOOTLDR, grub's
-            // config on /boot: separate filesystems, not mounted yet.
-            let (texts, limine) = self.boot_texts()?;
-            said.entries.extend(texts);
-            said.limine.extend(limine);
-        }
-        said.files.extend(said.entries.iter().cloned());
-        let lines = said.entries.iter().flat_map(|t| parse::boot_lines(t));
-        said.entries = lines.collect();
-        said.default = said.default.map(|t| parse::uncommented(&t));
-        if let Some(mut line) = said.default.clone() {
-            for (uuid, name) in parse::cmdline_luks_names(&line) {
-                if self.left_over(&said, &uuid, &name) {
-                    line = line.replace(&Self::word(&line, &uuid, &name), "");
-                }
-            }
-            said.conf.push(line);
-        }
-        Ok(said)
-    }
-
-    /// Whether NAME, which /etc/default/limine has for the LUKS volume UUID,
-    /// one that is here, may be left over: that file isn't read at boot.  An
-    /// entry or a comment has it for another, or crypttab for one that isn't
-    /// here; or the entries that boot the system and name this one have
-    /// another.
-    fn left_over(&self, said: &Said, uuid: &str, name: &str) -> bool {
-        let names = |t: &String| parse::cmdline_luks_names(t);
-        let other = |t: &String| names(t).iter().any(|(u, n)| u != uuid && n == name);
-        let ours = self.boot_entries(said);
-        let its = ours.iter().flat_map(|t| names(t)).filter(|x| x.0 == uuid);
-        let its: Vec<String> = its.map(|x| x.1).collect();
-        self.luks_open.iter().any(|l| l.uuid == uuid)
-            && (ours.iter().any(|t| other(t))
-                || !its.is_empty() && its.iter().all(|n| n != name)
-                || said.files.iter().any(other) && !said.conf.iter().any(other)
-                || !self.gone(said, name).is_empty())
-    }
-
-    /// The node of the mapping NAME.
-    fn node(name: &str) -> String {
-        format!("/dev/mapper/{}", dm_escaped(name))
-    }
-
-    /// Whether SPEC is a name by which the kernel found a disk or a
-    /// partition, `/dev/sda2`: another may have it on the next start.
-    fn numbered(spec: &str) -> bool {
-        spec.strip_prefix("/dev/").is_some_and(|k| !k.contains('/'))
-    }
-
-    /// The UUID of the LUKS volume here that SPEC in crypttab names.
-    fn luks_at(&self, spec: &str) -> Option<String> {
-        let dev = self.resolve_spec(spec);
-        dev.filter(|d| d.fstype == "crypto_LUKS")
-            .map(|d| norm_uuid(&d.uuid))
-    }
-
-    /// Whether SPEC, a tag or a link in crypttab, is on two LUKS volumes here.
-    fn shared(&self, spec: &str) -> bool {
-        let luks = self.devs.iter().filter(|d| d.fstype == "crypto_LUKS");
-        !Self::numbered(spec) && luks.filter(|d| self.is_at(spec, d)).count() > 1
-    }
-
-    /// crypttab's names for the LUKS volume UUID, the last line first: by a
-    /// tag or a link that only it has, and by a kernel's name.
-    fn crypttab_names(&self, said: &Said, uuid: &str) -> [Vec<String>; 2] {
-        let mut out = [Vec::new(), Vec::new()];
-        for e in said.crypttab.iter().rev() {
-            if Self::usable(&e.name)
-                && !Self::random_key(e)
-                && self.luks_at(&e.device).as_deref() == Some(uuid)
-                && !self.shared(&e.device)
-            {
-                out[usize::from(Self::numbered(&e.device))].push(e.name.clone());
-            }
-        }
-        out
-    }
-
-    /// The names that the kernel command line LINE gives the LUKS volume L on
-    /// DEV, which `/` is on: by its UUID; by another tag or a link that only
-    /// it has, and `luks-UUID`, if its `root=` is that; by what may be
-    /// another's too; and `luks-UUID`, if LINE opens it without a name.
-    fn line_names(&self, said: &Said, line: &str, l: &LuksOpen, dev: &Dev) -> [Vec<String>; 4] {
-        let mut out = [Vec::new(), Vec::new(), Vec::new(), Vec::new()];
-        for (uuid, name) in parse::cmdline_luks_names(line) {
-            if uuid == l.uuid {
-                out[0].push(name);
-            }
-        }
-        // Arch's and Alpine's hooks open this volume and no other (as load
-        // has it, `encrypt_hook_key`); of two that `/` is on, one, and which
-        // isn't said.
-        for (spec, name) in parse::cmdline_crypt_root(line) {
-            if said.roots.len() > 1 {
-                break;
-            }
-            if !Self::numbered(&spec) && self.may_be(&spec, dev) {
-                out[1].push(name);
-            } else if self.matches(&spec, dev) {
-                out[2].push(name);
-            }
-        }
-        if line.contains(&Self::node(&l.own)) {
-            out[1].push(l.own.clone());
-        }
-        if parse::cmdline_luks_unnamed(line, &l.uuid) {
-            out[3].push(l.own.clone());
-        }
-        out.map(|mut names| {
-            names.retain(|n| Self::usable(n));
-            names
-        })
-    }
-
-    /// The name of the LUKS volume L on DEV, which `/` is on: fstab's for
-    /// `/`.  Where that is a tag, the surest there is: the initramfs opens L,
-    /// so crypttab may have a line of other days.  First crypttab's by a tag,
-    /// and the configuration's by L's UUID; `luks-UUID`, if fstab uses it;
-    /// crypttab's by a kernel's name, if a command line has it too; and the
-    /// configuration's by another tag.  A line that boots the system without
-    /// a name for L leaves it to crypttab: next is that one's by a kernel's
-    /// name, unless something has it for another.  Where a line opens L
-    /// without a name, an entry's by L's UUID, or `luks-UUID`.  Then the
-    /// configuration's by a path, if an entry has it too, and that of the
-    /// first of the files, if a command line has it; any line's that crypttab
-    /// has for no other volume; one that crypttab has for another here, if it
-    /// is the configuration's by a path, with its `root=` on it, or an
-    /// entry's by a tag; and a comment's last, if crypttab has it for no
-    /// other here.  None that fstab mounts as another filesystem than `/`, if
-    /// crypttab or a live line has it for another here, or it is the
-    /// `luks-UUID` of one.
-    fn root_name(&self, said: &Said, l: &LuksOpen, dev: &Dev) -> Option<String> {
-        let names = |t: &String| self.line_names(said, t, l, dev);
-        let ours = |lines: &[String]| -> Vec<[Vec<String>; 4]> {
-            let lines = lines.iter().filter(|t| self.boots(said, t));
-            lines.map(names).collect()
-        };
-        let conf = ours(&said.conf);
-        let (entries, limine) = (ours(&said.entries), ours(&said.limine));
-        let by = |lines: &[&Vec<[Vec<String>; 4]>], how: usize| -> Vec<String> {
-            let all = lines.iter().flat_map(|x| x.iter());
-            all.flat_map(|names| names[how].clone()).collect()
-        };
-        let told = [by(&[&entries], 0), by(&[&entries, &limine], 1)].concat();
-        let maybe = [by(&[&limine], 0), by(&[&conf, &entries, &limine], 2)].concat();
-        let live = [told.clone(), maybe].concat();
-        let by_uuid = by(&[&entries], 0);
-        let unnamed = by(&[&conf, &entries, &limine], 3);
-        let [tagged, numbered] = self.crypttab_names(said, &l.uuid);
-        let first = said.first(&l.uuid);
-        let own = said.waits(&l.own) && self.owns(said, l, dev, false);
-        let own = own.then(|| l.own.clone());
-        let lives = |n: &&String| live.contains(n);
-        let [sure, likely, numbers] = [0, 1, 2].map(|how| by(&[&conf], how));
-        let mut paths = numbers.clone();
-        let root = said.conf.iter().filter_map(|t| parse::cmdline_root(t));
-        let root: Vec<String> = root.collect();
-        paths.retain(|n| root.contains(&Self::node(n)));
-        // crypttab has it for one that isn't here: L, if a kernel's name may
-        // be L's.
-        let away = |n: &&String| !self.gone(said, n).iter().all(|d| self.may_be(d, dev));
-        let free = |n: &&String| !said.maps_other(n, &l.uuid) && !away(n);
-        // A line that has no name for L leaves it to crypttab.
-        let silent = |t: &&String| names(t)[..3].iter().all(Vec::is_empty);
-        let ours = self.boot_entries(said);
-        let silent = !unnamed.is_empty() || ours.is_empty() || ours.iter().any(silent);
-        // One that opens L has the name for another.
-        let theirs = |n: &&String| {
-            let lines = said.conf.iter().chain(&said.entries).chain(&said.limine);
-            let mut lines = lines.filter(|t| names(t).iter().any(|x| !x.is_empty()));
-            let other = |(u, x): &(String, String)| *u != l.uuid && x == *n;
-            lines.any(|t| parse::cmdline_luks_names(t).iter().any(other))
-        };
-        let tab = numbered
-            .iter()
-            .filter(|n| silent && !said.uses(n) && !said.maps_other(n, &l.uuid) && !theirs(n));
-        let named = by_uuid.iter().filter(free);
-        let named = named.filter(|_| !unnamed.is_empty());
-        let others = |n: &&String| {
-            let mut others = self.luks_open.iter().filter(|o| o.uuid != l.uuid);
-            let live = |o| self.live_word(said, &BTreeMap::new(), o, n).is_some();
-            said.other_fs(n)
-                && !said.is_slash(n)
-                && (said.maps_other(n, &l.uuid) || others.any(|o| o.own == **n || live(o)))
-        };
-        // The configuration's, by a path, that an entry has too.
-        let by_path = by(&[&entries, &limine], 2);
-        let both = numbers.iter().filter(|n| by_path.contains(n));
-        let mut all = tagged
-            .iter()
-            .chain(&sure)
-            .chain(&own)
-            .chain(numbered.iter().filter(lives))
-            .chain(&likely)
-            .chain(tab)
-            .chain(named)
-            .chain(&unnamed)
-            .chain(both)
-            .chain(first.iter().filter(lives))
-            .chain(live.iter().chain(&numbered).filter(free))
-            .chain(paths.iter().chain(&told).filter(|n| !away(n)))
-            .chain(first.iter().filter(|n| !said.maps_other(n, &l.uuid)))
-            .filter(|n| !others(n));
-        if let Some(slash) = &said.slash {
-            let on_it = all.clone().find(|n| said.is_slash(n));
-            if on_it.is_some() || said.roots.len() == 1 {
-                let name = slash.strip_prefix("/dev/mapper/").map(str::to_string);
-                return on_it.cloned().or(name).filter(|n| Self::usable(n));
-            }
-        }
-        all.next().cloned()
-    }
-
-    /// The devices of crypttab's lines for NAME that aren't here.
-    fn gone<'s>(&self, said: &'s Said, name: &str) -> Vec<&'s String> {
-        let lines = said.crypttab.iter().filter(|e| e.name == name);
-        let devs = lines.map(|e| &e.device);
-        devs.filter(|d| self.luks_at(d).is_none()).collect()
-    }
-
-    /// Whether the name `luks-UUID`, which fstab uses, is that of the LUKS
-    /// volume L on DEV: a system copied to another disk keeps its names.  It
-    /// isn't, where crypttab or a command line has it for another volume, or
-    /// crypttab has another for L.  It may not be, where a file calls L
-    /// otherwise, if crypttab has it for one that isn't here, or if the
-    /// volume `/` is on has no name (ROOTLESS).
-    fn owns(&self, said: &Said, l: &LuksOpen, dev: &Dev, rootless: bool) -> bool {
-        let gone = self.gone(said, &l.own);
-        let others = |t: &String| {
-            let names = parse::cmdline_luks_names(t);
-            names.iter().any(|(u, n)| *u != l.uuid && *n == l.own)
-        };
-        let mut lines = said.conf.iter().chain(&said.entries).chain(&said.limine);
-        let called = said.first(&l.uuid).is_some_and(|n| n != l.own);
-        !said.mapped.contains_key(&l.uuid)
-            && !said.maps_other(&l.own, &l.uuid)
-            && gone.iter().all(|d| self.may_be(d, dev))
-            && !lines.any(others)
-            && (!called || !rootless && gone.is_empty())
-    }
-
-    /// Whether the files are of different days.  At first sight a LUKS volume
-    /// is called as crypttab has it, else as the first file has.  If two here
-    /// are called the same, as with an old disk of the system's, or one that
-    /// NAMES has otherwise is of another type than fstab has for that, or is
-    /// waited for by its name in NAMES, some of the files are old.
-    fn mixed(&self, said: &Said, names: &BTreeMap<String, String>) -> bool {
-        let lines = |name: &String| {
-            let node = Self::node(name);
-            let lines = said.fstab.iter().filter(|e| e.file != "/");
-            lines.filter(move |e| e.spec == node)
-        };
-        let auto = |o: &str| !o.split(',').any(|o| matches!(o, "nofail" | "noauto"));
-        let mut seen = BTreeSet::new();
-        self.luks_open.iter().any(|l| {
-            let name = names.get(&l.uuid).unwrap_or(&l.own);
-            let first = said.called(&l.uuid).unwrap_or_else(|| l.own.clone());
-            let fs = self.dev(&Self::node(&l.name)).map(|d| &d.fstype);
-            let other = |t: &String| t != "auto" && fs != Some(t);
-            *name != first
-                && (lines(name).any(|e| auto(&e.options))
-                    || lines(&first).any(|e| other(&e.vfstype)))
-                || !seen.insert(first)
-        })
-    }
-
-    /// Whether NAME, crypttab's for the LUKS volume L, which `/` isn't on, may
-    /// be another's.  It may, if L has it by a kernel's name, and one that
-    /// fstab uses by a tag.  Where the files are MIXED, crypttab may be old:
-    /// L may have NAME by a kernel's name; crypttab or a line that boots the
-    /// system may have it for one that isn't here as well; crypttab may have
-    /// a name of the volume `/` is on, which are in TAKEN, for another, and
-    /// no file a name for one of those here; or any file has NAME for
-    /// another, here or not, and there is no configuration.
-    fn doubtful(
-        &self,
-        said: &Said,
-        taken: &[String],
-        l: &LuksOpen,
-        name: &str,
-        mixed: bool,
-    ) -> bool {
-        if said.mapped.get(&l.uuid).is_none_or(|n| n != name) {
-            return false;
-        }
-        let [tagged, _] = self.crypttab_names(said, &l.uuid);
-        let number = !tagged.iter().any(|n| n == name);
-        let slash = |n: &String| taken.contains(n) || said.is_slash(n);
-        if number && tagged.iter().any(|n| said.uses(n) && !slash(n)) {
-            return true;
-        }
-        let gives = |t: &String, to: &dyn Fn(&str) -> bool| {
-            let names = parse::cmdline_luks_names(t);
-            names.iter().any(|(u, n)| n == name && to(u))
-        };
-        let here = |u: &str| self.luks_open.iter().any(|o| o.uuid == u);
-        let data = |o: &&LuksOpen| o.uuid != l.uuid && !said.on_root(&o.uuid);
-        let others: Vec<&LuksOpen> = self.luks_open.iter().filter(data).collect();
-        let mut live = self.boot_entries(said).into_iter().chain(&said.conf);
-        let mut files = said.files.iter().chain(&said.limine);
-        mixed
-            && (number
-                || !self.gone(said, name).is_empty()
-                || live.any(|t| gives(t, &|u| !here(u)))
-                || others.iter().any(|o| said.called(&o.uuid).is_none())
-                    && others
-                        .iter()
-                        .any(|o| said.mapped.get(&o.uuid).is_some_and(slash))
-                || !said.configured() && files.any(|t| gives(t, &|u| u != l.uuid)))
-    }
-
-    /// The number of the partition that the LUKS volume L is on.
-    fn part(&self, l: &LuksOpen) -> Option<u32> {
-        parse::partition_number(&self.luks_dev(l)?.kname)
-    }
-
-    /// The name of the LUKS volume L, which `/` isn't on: crypttab's, else
-    /// that of a line of the configuration.  An entry may be of other days or
-    /// another system's: its name counts only where nothing is against it,
-    /// and a comment's never.  MIXED: the files are of different days.
-    fn other_name(
-        &self,
-        said: &Said,
-        taken: &[String],
-        l: &LuksOpen,
-        mixed: bool,
-    ) -> Option<String> {
-        if let Some(n) = said.mapped.get(&l.uuid) {
-            return Some(n.clone());
-        }
-        let names = |t: &String| {
-            let mut names = parse::cmdline_luks_names(t);
-            names.retain(|(_, n)| Self::usable(n));
-            names
-        };
-        // (Nor is a line of this system what calls another volume here as the
-        // one `/` is on.)
-        let data = |u: &String| !said.on_root(u) && self.luks_open.iter().any(|o| o.uuid == *u);
-        let old = |t: &&String| names(t).iter().any(|(u, n)| taken.contains(n) && data(u));
-        let conf = said.conf.iter().filter(|t| self.boots(said, t) && !old(t));
-        let conf: Vec<(String, String)> = conf.flat_map(names).collect();
-        let sure = conf.iter().find(|x| x.0 == l.uuid).map(|x| x.1.clone());
-        let first = said.first(&l.uuid);
-        let tab = |n: &String| -> Vec<&crate::mounts::CrypttabEntry> {
-            said.crypttab.iter().filter(|e| e.name == *n).collect()
-        };
-        // Entries that agree are the configuration, but where the files are
-        // MIXED, or crypttab has the name by a number that isn't this one's,
-        // or, with one entry only, that another may have had.
-        let dev = self.luks_dev(l)?;
-        let only = |n: &String| {
-            let mut numbers = tab(n);
-            numbers.retain(|e| Self::numbered(&e.device));
-            let its = |o: &LuksOpen| o.uuid == l.uuid || said.on_root(&o.uuid);
-            let mut others = self.luks_open.iter().filter(|o| !its(o));
-            self.only_entries(said, &l.uuid, n)
-                && numbers.iter().all(|e| self.may_be(&e.device, dev))
-                && (numbers.is_empty()
-                    || self.boot_entries(said).len() > 1
-                    || !others.any(|o| self.part(o) == self.part(l)))
-        };
-        let sure = sure.or_else(|| first.clone().filter(|n| !mixed && only(n)));
-        // Against a name: the configuration has it for another volume, which
-        // crypttab doesn't call otherwise; or crypttab has it for another, be
-        // that here or, if the name isn't the configuration's, not.
-        let theirs = |n: &String| {
-            let other = |u: &String| *u != l.uuid && !said.mapped.contains_key(u);
-            conf.iter().any(|(u, c)| c == n && other(u))
-        };
-        if sure.is_some() {
-            let gone = |n: &String| tab(n).iter().all(|e| self.luks_at(&e.device).is_none());
-            return sure.filter(|n| gone(n) && !theirs(n));
-        }
-        let (mut all, mut found) = (Vec::new(), Vec::new());
-        for t in &said.entries {
-            // What another system calls the volume of its own `/` is
-            // nothing to this one.
-            for (_, n) in names(t).into_iter().filter(|x| x.0 == l.uuid) {
-                if !Self::its_root(t, &n) {
-                    found.push(n.clone());
-                }
-                all.push(n);
-            }
-        }
-        // Where they differ, the name stands only if the first file has it;
-        // and where the files are MIXED, only if every entry has it, and no
-        // file for another, be that here or not.
-        let differ = all.iter().any(|n| *n != all[0]);
-        let another = |n: &String| {
-            let other = |t: &String| names(t).iter().any(|(u, c)| *u != l.uuid && c == n);
-            said.files.iter().any(other)
-        };
-        let good = |n: &String| {
-            !theirs(n)
-                && tab(n).is_empty()
-                && (!differ || first.as_ref() == Some(n))
-                && (!mixed || self.only_entries(said, &l.uuid, n) && !another(n))
-        };
-        found.into_iter().find(good)
-    }
-
-    /// Whether the kernel command line LINE may boot the installed system: its
-    /// `root=` isn't on another volume, or a mapping that isn't what it calls
-    /// the one `/` is on.  A seed of the root's btrfs is another volume.
-    fn boots(&self, said: &Said, line: &str) -> bool {
-        let root = parse::cmdline_root(line).unwrap_or_default();
-        let (its, others): (Vec<_>, Vec<_>) = parse::cmdline_luks_names(line)
+        let itself = |c: &String| self.dev(c).is_some_and(|d| self.is_on(root, d));
+        // (An LV may be another device of the root's btrfs.)
+        let slash = crate::mounts::parse_fstab(&self.fstab_text(root))
             .into_iter()
-            .partition(|(_, n)| Self::node(n) == root);
-        if !its.is_empty() {
-            let seed = |l: &LuksOpen| {
-                let map = self.dev(&Self::node(&l.name));
-                map.is_some_and(|d| self.is_seed(d))
-            };
-            let mut roots = said.roots.iter().filter(|(l, _)| !seed(l));
-            return roots.any(|(l, _)| its.iter().any(|x| x.0 == l.uuid));
-        }
-        let tags = ["UUID=", "LABEL=", "PARTUUID=", "PARTLABEL="];
-        let tagged = tags.iter().any(|k| root.starts_with(k));
-        let otherwise =
-            root.starts_with("/dev/mapper/") && others.iter().any(|(uuid, _)| said.on_root(uuid));
-        // (A LUKS volume may have that name from the first reading.)
-        let ours = self.luks_open.iter().any(|l| Self::node(&l.name) == root);
-        !tagged && !otherwise
-            || !ours
-                && self
-                    .resolve_spec(&root)
-                    .is_some_and(|d| self.boots_from(&d))
-    }
-
-    /// Whether `/` is on D itself, with no layer between.
-    fn holds_root(&self, d: &Dev) -> bool {
-        self.mounted.as_ref().is_some_and(|r| self.is_on(r, d))
-    }
-
-    /// Whether the installed system boots with its `root=` on D: `/` is on D
-    /// itself, and D is no seed of its btrfs, which Linux mounts by itself.
-    fn boots_from(&self, d: &Dev) -> bool {
-        self.holds_root(d) && !self.is_seed(d)
+            .find(|e| e.file == "/")
+            .filter(|_| dev.children.iter().any(itself))
+            .filter(|e| self.dev(&e.spec).is_none_or(|d| d.ty == "crypt"))
+            .and_then(|e| e.spec.strip_prefix("/dev/mapper/").map(str::to_string));
+        // The kernel may find the disks in another order here: of its
+        // /dev/sda2 only the partition's number counts, and after any tag.
+        let rank = |spec: &str| match spec.strip_prefix("/dev/") {
+            Some(k) if !k.contains('/') => {
+                (parse::partition_number(k) == parse::partition_number(&dev.kname)).then_some(1)
+            }
+            _ => self.is_at(spec, dev).then_some(0),
+        };
+        let mut hooks: Vec<(u8, String)> = texts
+            .iter()
+            .map(|t| parse::uncommented(t))
+            .chain(limine.iter().cloned())
+            .flat_map(|t| parse::cmdline_crypt_root(&t))
+            .filter_map(|(spec, name)| Some((rank(&spec)?, name)))
+            .collect();
+        hooks.sort_by_key(|h| h.0);
+        let others = |n: &String| {
+            let mut others = self.luks_open.iter().filter(|o| o.uuid != l.uuid);
+            others.any(|o| self.names_luks.get(&o.uuid).unwrap_or(&o.name) == n)
+        };
+        let name = limine
+            .iter()
+            .filter_map(|t| parse::cmdline_luks_name(t, &l.uuid))
+            .chain(slash)
+            .chain(hooks.into_iter().map(|h| h.1))
+            .find(|n| Self::usable(n) && !others(n))
+            .unwrap_or_else(|| l.name.clone());
+        let uuid = l.uuid.clone();
+        self.names_luks.insert(uuid, name);
     }
 
     /// Whether ROOT is on D itself, with no layer between: D may be any device
@@ -5579,49 +4754,10 @@ impl<'a> Opener<'a> {
         }
     }
 
-    /// The device of the open LUKS volume L.
-    fn luks_dev(&self, l: &LuksOpen) -> Option<&Dev> {
-        let map = Self::node(&l.name);
-        self.devs.iter().find(|d| d.children.contains(&map))
-    }
-
-    /// The LUKS volumes `/` is on, each with its device.
-    fn root_volumes(&self) -> Vec<(LuksOpen, Dev)> {
-        let on = |l: &LuksOpen| {
-            let dev = self.luks_dev(l)?;
-            Self::subtree(&self.devs, &Self::node(&l.name))
-                .into_iter()
-                .any(|d| self.holds_root(d))
-                .then(|| (l.clone(), dev.clone()))
-        };
-        self.luks_open.iter().filter_map(on).collect()
-    }
-
-    /// Whether SPEC, on the kernel command line or in crypttab, may be the
-    /// LUKS volume on DEV.  The kernel numbers /dev/sda2 and its like as it
-    /// finds the disks, here maybe in another order: only the partition's
-    /// number is the same.  A tag, a link or an LV's path has to be DEV's,
-    /// and no other LUKS volume's.
-    fn may_be(&self, spec: &str, dev: &Dev) -> bool {
-        if let Some(k) = spec.strip_prefix("/dev/").filter(|k| !k.contains('/')) {
-            return parse::partition_number(k) == parse::partition_number(&dev.kname);
-        }
-        self.devs
-            .iter()
-            .filter(|d| d.fstype == "crypto_LUKS")
-            .all(|d| self.is_at(spec, d) == (d.name == dev.name))
-    }
-
     /// Whether SPEC is a name of DEV's, be it another's too.
     fn is_at(&self, spec: &str, dev: &Dev) -> bool {
         self.resolve_among(std::slice::from_ref(dev), spec)
             .is_some_and(|d| d.name == dev.name)
-    }
-
-    /// Whether SPEC may be DEV's, be it another volume's as well: the
-    /// partition table of a copied disk has the same tags.
-    fn matches(&self, spec: &str, dev: &Dev) -> bool {
-        self.may_be(spec, dev) || self.is_at(spec, dev)
     }
 
     /// The kernel command lines on the installed system's /boot, /efi and

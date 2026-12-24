@@ -24,7 +24,7 @@ pub mod parse;
 pub mod state;
 mod systemid;
 #[cfg(test)]
-pub(crate) mod tests;
+mod tests;
 pub mod view;
 
 use crate::json::{Obj, Value};

@@ -447,8 +447,11 @@ hand, then `--only boot`.
   has any (Linux, since 2026-12-24): the mounts of a memory filesystem or an
   overlay, which `mounts` doesn't list, over a directory with files that
   another mount shows, as a btrfs's top level does (`target`, `source`,
-  `fstype`, and `seen_at`, where the backup has those files).  `load` restores
-  them from there into the directory.  Not those at /dev, /proc, /sys and /run,
+  `fstype`, and `seen_at`, where a backup of all that is mounted has those
+  files).  `load` restores them from there into the directory, and leaves out
+  what the backup has at the place itself; its restore stage asks the backup
+  first, and where that has no files at `seen_at` (that mount was left out of
+  it), restores the place as the backup has it, and warns.  Not those at /dev, /proc, /sys and /run,
   nor an overlay with layers in that directory.  Where the backup is the system's own
   partitions (KDE Linux, Tiny Hat, Puppy, EasyOS, Ubuntu Core, ZimaOS,
   SteamOS), `dump` refuses (exit 3) when another disk is mounted over one of

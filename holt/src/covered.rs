@@ -1090,10 +1090,12 @@ fn mounted_over(sys: &Sys, all: &[Mount], v: &Value) -> Vec<Value> {
     out
 }
 
-/// Where dump V has such mounts.
-pub(crate) fn places_over(v: &Value) -> impl Iterator<Item = &str> {
+/// Where dump V has such mounts, and where the files below each are.
+pub(crate) fn places_over(v: &Value) -> Vec<(String, String)> {
     let all = v.arr_at(&["storage", MOUNTED_OVER]).iter();
-    all.filter_map(|m| m.get_str("target")).map(trim)
+    let of = |m: &Value, k: &str| m.get_str(k).map(|p| trim(p).to_string());
+    all.filter_map(|m| Some((of(m, "target")?, of(m, "seen_at").unwrap_or_default())))
+        .collect()
 }
 
 /// In `storage`, true: the dump has looked for hidden mounts (`warn`), so that

@@ -360,7 +360,10 @@ impl<'t> Backup<'t> {
         Self {
             was,
             sources: sources.map(str::to_string).collect(),
-            over: crate::covered::places_over(v).map(str::to_string).collect(),
+            over: crate::covered::places_over(v)
+                .into_iter()
+                .map(|(p, _)| p)
+                .collect(),
             is_older: crate::covered::is_older(v),
         }
     }
@@ -481,16 +484,30 @@ fn restored(v: &Value, b: &Built) -> Table {
 }
 
 /// What the restore of plan B lets through and leaves out, but for the backup
-/// tool's own files.
+/// tool's own files, of a backup that has files wherever the plan asks.
 pub(super) fn globs(b: &Built) -> Vec<String> {
+    globs_by(b, "echo f")
+}
+
+/// The same of a backup that the archiver SCRIPT lists.
+fn globs_by(b: &Built, script: &str) -> Vec<String> {
+    use crate::load::commands::tests::fakes;
+    use crate::load::secondview::tests::asked;
+    let stage = b.stage(Stage::Restore);
+    let is_ask = |c: &&Cmd| c.argv.get(2).is_some_and(|s| s.contains("/restore.ls "));
+    let asks: Vec<&Cmd> = stage.iter().filter(is_ask).collect();
     let mut out = Vec::new();
-    for c in b.stage(Stage::Restore) {
+    for c in stage {
         let file = c.write.as_ref().filter(|w| w.ends_with("restore.globs"));
-        let lines = file
-            .and(c.stdin.as_ref())
-            .into_iter()
-            .flat_map(|s| s.lines());
-        out.extend(lines.map(str::to_string));
+        let mut lines = file.and(c.stdin.clone()).unwrap_or_default();
+        if file.is_some() && !asks.is_empty() {
+            let t = crate::testutil::TempDir::new("asked-globs");
+            let bin = fakes(t.path(), &[("rustic-bko", script.into())]);
+            let (now, last) = asked(t.path(), &lines, &asks, &bin);
+            assert!(last.status.success(), "{last:?}");
+            lines = now;
+        }
+        out.extend(lines.lines().map(str::to_string));
         let its = c.argv.windows(2).filter(|a| a[0] == "--glob");
         out.extend(its.map(|a| a[1].clone()));
     }
@@ -980,7 +997,7 @@ fn no_file_under_a_memory_filesystem_is_lost_in_silence() {
         let case = Case::new(&lines, &was, &v, &b);
         let faults = [case.unsaid(), case.untrue()].concat();
         assert!(faults.is_empty(), "{}", shown(i, &faults, &fstab, &was, &b));
-        under += usize::from(crate::covered::places_over(&v).next().is_some());
+        under += usize::from(!crate::covered::places_over(&v).is_empty());
     }
     assert!(under > 10, "{under} states with files under such a one");
 }
@@ -1064,6 +1081,13 @@ fn files_under_a_memory_filesystem_come_back() {
             }
             assert!(is.is_none() || at(through[2]) > at("!/mnt/top/@a/**"));
             assert!(is.is_none() || globs[..3] == ["**", through[0], through[1]]);
+            // Without that mount in the backup, what it has at the place is.
+            let none = "case $* in *:/) ;; *) exit 1;; esac";
+            let old = globs_by(&b, none);
+            assert!(!old.contains(&through[0].into()), "{over}{old:?}");
+            assert!(is.is_none() || old == [&globs[..1], &old[1..]].concat());
+            assert_eq!(globs.len() > old.len(), is.is_some());
+            assert!(old.iter().all(|g| globs.contains(g)), "{globs:?} {old:?}");
             // What was mounted below is restored.
             for g in ["/srv/data/k", "/srv/data/k/**"] {
                 let is_below = is.is_some() && over.contains("/srv/data/k ");
@@ -1072,7 +1096,7 @@ fn files_under_a_memory_filesystem_come_back() {
             let says = is.map(|ty| {
                 let a = if ty == "overlay" { "an" } else { "a" };
                 format!(
-                    "{a} {ty} was mounted at /srv/data when the source was dumped, over a directory with files: those are restored into it from where the backup has them, /mnt/top/@a/data, and what the backup has at /srv/data itself is left out"
+                    "{a} {ty} was mounted at /srv/data when the source was dumped, over a directory with files: if the backup has files at /mnt/top/@a/data, they are restored into it from there, and what the backup has at /srv/data itself is left out; if not, /srv/data comes back as the backup has it (the restore stage asks the backup, and says so)"
                 )
             });
             let said = b
@@ -1101,9 +1125,61 @@ fn files_under_a_memory_filesystem_that_dont_come_back_are_said() {
     ];
     let b = plan_of(&t, &(fstab_line(0x66, "/srv"), &mounts));
     let text = format!(
-        "{FIRST} is made anew, but what the backup has of it under /mnt/y/data (if anything) is left out of the restore; to have that on it again, restore it there by hand afterwards"
+        "{FIRST} is made anew, but what the backup has of it under /mnt/y/data (if anything) is left out of the restore (what it has at /srv/data goes into that directory instead: if nothing was mounted there in the tree that was backed up, those are the same files, and nothing is missing); to have that on it again, restore it there by hand afterwards"
     );
     assert_eq!(last_notes(&b), [text], "{:#?}", b.notes);
+    // Nor where the btrfs that shows them comes back as an ext4, without its top
+    // level's view: what is at the place itself does.
+    let t = machine();
+    reformat_tools(&t);
+    t.file("/srv/k/@a/data/f", "");
+    let mounts = [
+        ('b', "/@a", "/srv"),
+        ('b', "/", "/srv/k"),
+        ('t', "/", "/srv/data"),
+    ];
+    let lines = subvol_line("/@a", "/srv") + &subvol_line("/", "/srv/k");
+    let v = dump_with(&t, &(lines, &mounts));
+    let b = planned_with(&reformatted(v, "/srv", "ext4"), &["--repo", "/r"]);
+    assert!(b.problems.is_empty(), "{:?}", b.problems);
+    let notes = last_notes(&b);
+    let its = notes.iter().find(|n| n.contains(" under /srv/k/@a/data "));
+    let says =
+        " is left out of the restore (what it has at /srv/data goes into that directory instead: ";
+    assert!(its.is_some_and(|n| n.contains(says)), "{:#?}", b.notes);
+    assert!(!globs(&b).contains(&"!/srv/data".into()));
+}
+
+/// Of two mounts that show the files under a memory filesystem the restore takes
+/// one, which the backup is asked for: a link restored twice is an error.
+#[test]
+fn files_under_a_memory_filesystem_come_back_once() {
+    let t = machine();
+    t.file("/mnt/x/@a/data/f", "").file("/mnt/y/@a/data/f", "");
+    let mounts = [
+        ('b', "/@a", "/srv"),
+        ('b', "/", "/mnt/x"),
+        ('b', "/", "/mnt/y"),
+        ('t', "/", "/srv/data"),
+    ];
+    let v = dump_with(&t, &(subvol_line("/@a", "/srv"), &mounts));
+    let all = v.arr_at(&["storage", crate::covered::MOUNTED_OVER]);
+    let from = all[0].get_str("seen_at").unwrap();
+    let b = planned_with(&v, &["--repo", "/r"]);
+    let globs = globs(&b);
+    let shown = |g: &&String| g.ends_with("/@a/data/**") && !g.starts_with('!');
+    let shown: Vec<&String> = globs.iter().filter(shown).collect();
+    assert_eq!(shown, [&format!("{from}/**")], "{globs:?}");
+    assert!(b.notes.iter().any(|n| n.contains(&format!(" at {from}, "))));
+    // By hand it is as in a restore by load.
+    let b = planned_with(&v, &[]);
+    let asks = format!("if the backup has files at {from}, restore those into /srv/data, ");
+    let is_it = |c: &Cmd| c.why.as_ref().is_some_and(|w| w.contains(&asks));
+    assert!(
+        b.stage(Stage::Restore).iter().any(is_it),
+        "{:?}",
+        b.stage(Stage::Restore)
+    );
 }
 
 /// A layout: fstab's lines after the root's, and what was mounted, one after the

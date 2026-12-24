@@ -4,6 +4,7 @@
 //! main restore leaves out, and the IDs they get.  Pure: the commands are
 //! commands.rs's.
 
+use super::secondview::Over;
 use std::collections::{BTreeMap, BTreeSet};
 
 /// A subvolume, as the layout lists it.
@@ -183,9 +184,25 @@ impl Plan {
     /// root): each one directly on an aliased subvolume's mount (no other
     /// mount between) is one.  A glob without `!` means every path must be
     /// let through by one: the caller puts `**` first.
-    pub fn alias_mount_point_globs(&self, mount_points: &[String]) -> Vec<String> {
-        bare_mount_points(self.alias_mounts.iter(), mount_points)
-            .iter()
+    ///
+    /// So do the places OVER, with where the dump saw the files of each: of more
+    /// aliases that show one, a single one is let through (`view`), as the same
+    /// files restored twice fail on a symlink.
+    pub fn alias_mount_point_globs(
+        &self,
+        mount_points: &[String],
+        over: &[(String, String)],
+    ) -> Vec<String> {
+        let places = over.iter().map(|(p, _)| p.clone());
+        let all: Vec<String> = mount_points.iter().cloned().chain(places).collect();
+        let mut bare = bare_mount_points(self.alias_mounts.iter(), &all);
+        for (p, seen_at) in over.iter().filter(|(p, _)| !mount_points.contains(p)) {
+            if let Some(one) = self.view(p, seen_at, &bare) {
+                let others: Vec<String> = self.views(p).filter(|v| *v != one).collect();
+                bare.retain(|b| !others.contains(b));
+            }
+        }
+        bare.iter()
             .flat_map(|p| {
                 let g = glob_literal(p);
                 [g.clone(), format!("{g}/**")]
@@ -193,31 +210,46 @@ impl Plan {
             .collect()
     }
 
-    /// The globs for the places OVER of `covered::mounted_over` whose files come
-    /// back through an alias (`alias_mount_point_globs`), to go before all others:
-    /// what the backup has at such a place itself is left out, its directory with
-    /// it.  It may be of the memory filesystem that was seen there, or be the same
-    /// files a second time.  But what was mounted below it (one of MOUNT_POINTS)
-    /// is restored all the same.
-    pub fn over_globs(&self, over: &[String], mount_points: &[String]) -> Vec<String> {
-        let through = bare_mount_points(self.alias_mounts.iter(), &[mount_points, over].concat());
-        let is_shown = |p: &&String| {
-            let mut all = self.alias_mounts.iter().filter(|(_, at)| under_dir(p, at));
-            all.any(|(alias, at)| {
-                let rest = p[at.trim_end_matches('/').len()..].trim_start_matches('/');
-                through.contains(&join(alias, rest))
-            })
-        };
-        let mut out = Vec::new();
-        for p in over.iter().filter(is_shown) {
+    /// Where the aliases show the directory at P.
+    fn views<'a>(&'a self, p: &'a str) -> impl Iterator<Item = String> + 'a {
+        let its = self.alias_mounts.iter().filter(|(_, at)| under_dir(p, at));
+        its.map(|(alias, at)| {
+            let rest = p[at.trim_end_matches('/').len()..].trim_start_matches('/');
+            join(alias, rest)
+        })
+    }
+
+    /// The one of them, among BARE (`bare_mount_points`), that P's files come back
+    /// from: SEEN_AT, where the dump saw them, if it is one.
+    fn view(&self, p: &str, seen_at: &str, bare: &BTreeSet<String>) -> Option<String> {
+        let mut all: Vec<String> = self.views(p).filter(|v| bare.contains(v)).collect();
+        let i = all.iter().position(|v| v == seen_at).unwrap_or(0);
+        (i < all.len()).then(|| all.swap_remove(i))
+    }
+
+    /// Those of the places OVER of `covered::mounted_over`, with where the dump saw
+    /// the files of each, whose files come back through an alias
+    /// (`alias_mount_point_globs`), if the backup has them there.  Then what it has
+    /// at such a place itself is left out, its directory with it, by globs that go
+    /// before all others.  It may be of the memory filesystem that was seen there,
+    /// or be the same files a second time.  But what was mounted below it (one of
+    /// MOUNT_POINTS) is restored all the same.
+    pub(crate) fn over(&self, over: &[(String, String)], mount_points: &[String]) -> Vec<Over> {
+        let places = over.iter().map(|(p, _)| p.clone());
+        let all: Vec<String> = mount_points.iter().cloned().chain(places).collect();
+        let bare = bare_mount_points(self.alias_mounts.iter(), &all);
+        let one = |(p, seen_at): &(String, String)| {
+            let from = self.view(p, seen_at, &bare)?;
             let g = glob_literal(p);
-            out.extend([format!("!{g}"), format!("!{g}/**")]);
+            let mut globs = vec![format!("!{g}"), format!("!{g}/**")];
             for below in below_alias(p, mount_points) {
                 let g = glob_literal(below);
-                out.extend([g.clone(), format!("{g}/**")]);
+                globs.extend([g.clone(), format!("{g}/**")]);
             }
-        }
-        out
+            let at = p.clone();
+            Some(Over { at, from, globs })
+        };
+        over.iter().filter_map(one).collect()
     }
 
     /// The same directories, as plain paths, of the aliases that lie below
@@ -1351,7 +1383,7 @@ mod tests {
         .map(String::from)
         .to_vec();
         assert_eq!(
-            p.alias_mount_point_globs(&mps),
+            p.alias_mount_point_globs(&mps, &[]),
             [
                 "/.snapshots/1/snapshot/.snapshots",
                 "/.snapshots/1/snapshot/.snapshots/**",
@@ -1376,13 +1408,13 @@ mod tests {
         };
         assert_eq!(
             p.looped_mount_points(&mps),
-            bare(p.alias_mount_point_globs(&mps))
+            bare(p.alias_mount_point_globs(&mps, &[]))
         );
         // Nothing the aliases' exclusions leave out lies below them here.
-        assert!(excluded_again(&p.globs(), &p.alias_mount_point_globs(&mps)).is_empty());
+        assert!(excluded_again(&p.globs(), &p.alias_mount_point_globs(&mps, &[])).is_empty());
         // No alias, nothing let through.
         let flat = plan(&suse(&[]), &[m("/", "@"), m("/home", "@/home")]);
-        assert!(flat.alias_mount_point_globs(&mps).is_empty());
+        assert!(flat.alias_mount_point_globs(&mps, &[]).is_empty());
         assert!(flat.looped_mount_points(&mps).is_empty());
         // The top level mounted: / and /home show again under it; each
         // alias's own mount points, escaped.
@@ -1392,7 +1424,7 @@ mod tests {
             .map(String::from)
             .to_vec();
         assert_eq!(
-            p.alias_mount_point_globs(&mps),
+            p.alias_mount_point_globs(&mps, &[]),
             [
                 "/mnt/top/@/home",
                 "/mnt/top/@/home/**",
@@ -1419,7 +1451,7 @@ mod tests {
         ];
         let p = plan(&[], &ms);
         let mps: Vec<String> = ["/", "/.snapshots", "/mnt/top"].map(String::from).to_vec();
-        let lets = p.alias_mount_point_globs(&mps);
+        let lets = p.alias_mount_point_globs(&mps, &[]);
         assert_eq!(
             lets,
             [
@@ -1458,7 +1490,7 @@ mod tests {
             .to_vec();
         let mut globs = vec!["**".to_string()];
         globs.extend(p.globs());
-        let ordered = let_through_in_order(&globs, p.alias_mount_point_globs(&mps));
+        let ordered = let_through_in_order(&globs, p.alias_mount_point_globs(&mps, &[]));
         assert_eq!(
             ordered,
             [

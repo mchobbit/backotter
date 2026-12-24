@@ -32,7 +32,8 @@ use super::commands::{Builder, Cmd};
 use super::covered::{as_shown, mounted};
 use super::elsewhere::{in_doubt, over};
 use super::layout::all_devices;
-use super::shared::{Plan, backup_mount_points, glob_literal, let_through_in_order, under_dir};
+use super::secondview::{self, Over};
+use super::shared::{Plan, backup_mount_points, let_through_in_order, under_dir};
 use super::unlisted::{Twice, follows_mounts};
 use crate::covered::{self, Hidden, trim};
 use crate::json::{Obj, Value};
@@ -535,18 +536,18 @@ impl<'a> Builder<'a> {
     /// What the restore leaves out of the tree, by what is known when MS, the
     /// mount stage's mounts, are: `restore`'s globs up to its scratch ones, in
     /// their order.
+    /// (Those of `over` as if the backup has all of that.)
     pub(super) fn tree_globs(&self, ms: &[(String, Cmd)]) -> Vec<String> {
-        let over = covered::places_over(&self.layout.v).map(str::to_string);
+        let over = covered::places_over(&self.layout.v);
         let made: Vec<String> = ms.iter().map(|(p, _)| p.clone()).collect();
-        let at: Vec<String> = made.iter().cloned().chain(over).collect();
         let mut globs: Vec<String> = self.btrfs.values().flat_map(Plan::globs).collect();
         let through = self.btrfs.values();
         let through = through
-            .flat_map(|p| p.alias_mount_point_globs(&at))
+            .flat_map(|p| p.alias_mount_point_globs(&made, &over))
             .collect();
         let through = let_through_in_order(&globs, through);
         globs.extend(through);
-        globs.splice(0..0, self.over_globs(&made));
+        globs.splice(0..0, secondview::globs_of(&self.over(&made)));
         globs.extend(self.left_out_pool_globs());
         globs.extend(self.left_empty_globs());
         let reformat = self.layout.arr(&["load_reformat", "restore_globs"]).iter();
@@ -555,18 +556,18 @@ impl<'a> Builder<'a> {
         globs
     }
 
-    /// `Plan::over_globs`, with MADE, the mount stage's mount points.
-    pub(super) fn over_globs(&self, made: &[String]) -> Vec<String> {
+    /// `Plan::over`, with MADE, the mount stage's mount points.
+    pub(super) fn over(&self, made: &[String]) -> Vec<Over> {
         let v = &self.layout.v;
-        let over: Vec<String> = covered::places_over(v).map(str::to_string).collect();
+        let over = covered::places_over(v);
         let all: BTreeSet<String> = backup_mount_points(v)
             .into_iter()
             .chain(made.iter().cloned())
-            .filter(|p| !over.contains(p))
+            .filter(|p| !over.iter().any(|(at, _)| at == p))
             .collect();
         let all: Vec<String> = all.into_iter().collect();
         let plans = self.btrfs.values();
-        plans.flat_map(|p| p.over_globs(&over, &all)).collect()
+        plans.flat_map(|p| p.over(&over, &all)).collect()
     }
 
     /// Notes on the files that were under a memory filesystem or an overlay, and
@@ -576,22 +577,20 @@ impl<'a> Builder<'a> {
         if self.fam.is_some() || all.is_empty() {
             return;
         }
-        let globs = self.tree_globs(ms);
-        let landing = self.landing(ms, &globs);
-        let is_out = |p: &str| globs.contains(&format!("!{}", glob_literal(p)));
+        let landing = self.landing(ms, &self.tree_globs(ms));
+        let made: Vec<String> = ms.iter().map(|(p, _)| p.clone()).collect();
+        let over = self.over(&made);
         let note = |m: &Value| {
             let of = |k: &str| m.get_str(k).unwrap_or_default();
-            let (at, seen_at) = (trim(of("target")), of("seen_at"));
-            let is_back = is_out(at) && landing.is_home(seen_at);
-            is_back.then(|| {
-                let what = match of("fstype") {
-                    ty @ ("overlay" | "efivarfs") => format!("an {ty}"),
-                    ty => format!("a {ty}"),
-                };
-                format!(
-                    "{what} was mounted at {at} when the source was dumped, over a directory with files: those are restored into it from where the backup has them, {seen_at}, and what the backup has at {at} itself is left out"
-                )
-            })
+            let its = over.iter().find(|o| o.at == trim(of("target")));
+            let Over { at, from, .. } = its.filter(|o| landing.is_home(&o.from))?;
+            let what = match of("fstype") {
+                ty @ ("overlay" | "efivarfs") => format!("an {ty}"),
+                ty => format!("a {ty}"),
+            };
+            Some(format!(
+                "{what} was mounted at {at} when the source was dumped, over a directory with files: if the backup has files at {from}, they are restored into it from there, and what the backup has at {at} itself is left out; if not, {at} comes back as the backup has it (the restore stage asks the backup, and says so)"
+            ))
         };
         let notes: Vec<String> = all.iter().filter_map(note).collect();
         self.notes.extend(notes);
@@ -691,11 +690,12 @@ impl<'a> Builder<'a> {
             e.get_str("device").is_none() && e.get("alias_of").is_none() && !is_disk
         };
         let listed: HashSet<(&str, &str)> = entries.iter().map(|e| (at(e), of(e))).collect();
+        let memory = covered::places_over(&layout.v);
         let covers = known.found.iter().map(|(_, c)| c);
         let covers = covers.chain(self.moved.iter().filter_map(|m| m.by.as_ref()));
         let covers = covers.filter(|c| !listed.contains(&(&c.target, &c.source)));
         let covers = covers.map(|c| (&c.target[..], true));
-        let covers = covers.chain(covered::places_over(&layout.v).map(|p| (p, true)));
+        let covers = covers.chain(memory.iter().map(|(p, _)| (&p[..], true)));
         // (Of what is on none of its disks, a share's directory say, no dump
         // records what hid it.  The order tells that.)
         let is_under = |e: &Value| {
@@ -984,7 +984,8 @@ impl<'a> Builder<'a> {
                     }
                     _ => self.goes_where(landing, &x.at),
                 };
-                format!("under {}{remarks} {goes}", x.at)
+                let instead = self.instead(landing, x);
+                format!("under {}{remarks} {goes}{instead}", x.at)
             };
             let places: Vec<String> = places.iter().map(place).collect();
             let (shown, what) = self.subject(e);
@@ -996,6 +997,23 @@ impl<'a> Builder<'a> {
             self.covered_coded(e, "astray", text)
         };
         all.into_iter().map(note).collect()
+    }
+
+    /// What a note adds of the files of X where a memory filesystem or an overlay
+    /// was over their directory: what the backup has at that place goes there, and
+    /// that is the same files where the backup is of a copy of the tree on which
+    /// nothing was mounted.
+    fn instead(&self, landing: &Landing<'_>, x: &View<'_>) -> String {
+        let all = covered::places_over(&self.layout.v);
+        let mut its = all.iter().filter(|(_, seen)| under_dir(&x.at, seen));
+        let its = its.find_map(|(at, seen)| {
+            let place = join(at, from(&x.at, seen));
+            landing
+                .is_back(&x.dir, &landing.goes(&place))
+                .then_some(place)
+        });
+        its.map(|at| format!(" (what it has at {at} goes into that directory instead: if nothing was mounted there in the tree that was backed up, those are the same files, and nothing is missing)"))
+            .unwrap_or_default()
     }
 
     /// The notes of the filesystems that get others' files, but for those of

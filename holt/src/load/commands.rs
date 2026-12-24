@@ -9790,16 +9790,13 @@ impl Builder<'_> {
     }
 
     /// Every mount the mount stage makes, as a path of the restored system
-    /// (`/` for the root), and what else was mounted over files of the backup's
-    /// (`covered::mounted_over`): where a btrfs alias shows the directory below.
+    /// (`/` for the root).
     fn tree_mount_points(&self) -> Vec<String> {
-        let made = self
-            .mount_points
+        self.mount_points
             .iter()
             .filter_map(|d| d.strip_prefix(self.opts.target.as_str()))
-            .map(|r| if r.is_empty() { "/".to_string() } else { r.to_string() });
-        let over = crate::covered::places_over(&self.layout.v);
-        made.chain(over.map(str::to_string)).collect()
+            .map(|r| if r.is_empty() { "/".to_string() } else { r.to_string() })
+            .collect()
     }
 
     /// The directories, as paths in the target, that the atimes' listing has
@@ -9808,7 +9805,10 @@ impl Builder<'_> {
     /// (`ro_shared`: no atime can be put back there).
     fn atime_dirs(&self) -> Vec<String> {
         let (t, ro) = (&self.opts.target, self.ro_shared());
-        let mount_points = self.tree_mount_points();
+        // (And what a memory filesystem was over: load/secondview.rs.)
+        let over = crate::covered::places_over(&self.layout.v).into_iter();
+        let mut mount_points = self.tree_mount_points();
+        mount_points.extend(over.map(|(p, _)| p));
         self.btrfs
             .values()
             .flat_map(|p| p.looped_mount_points(&mount_points))
@@ -11168,6 +11168,14 @@ impl Builder<'_> {
                     None => format!("but restore {g} (what was mounted there goes back onto that)"),
                 })
             }));
+            // What was under a memory filesystem or an overlay.
+            let made: Vec<String> = self.last.mounts.iter().map(|(p, _)| p.clone()).collect();
+            v.extend(self.over(&made).iter().map(|o| {
+                Cmd::note(format!(
+                    "if the backup has files at {}, restore those into {}, and leave out what it has at {} itself (a memory filesystem or an overlay was mounted over them there)",
+                    o.from, o.at, o.at
+                ))
+            }));
             return v;
         };
         // rustic-bko's empty profile (archprofile.rs), in every archiver
@@ -11221,11 +11229,13 @@ impl Builder<'_> {
         // /usr/local, which only the alias shows), right after the
         // aliases' exclusions, so that what --pools, --reformat and the
         // rest leave out after them stays out.
-        let mount_points = self.tree_mount_points();
+        // (And what a memory filesystem was over: load/secondview.rs.)
+        let made = self.tree_mount_points();
+        let over_places = crate::covered::places_over(&self.layout.v);
         let alias_mps: Vec<String> = self
             .btrfs
             .values()
-            .flat_map(|p| p.alias_mount_point_globs(&mount_points))
+            .flat_map(|p| p.alias_mount_point_globs(&made, &over_places))
             .collect();
         let alias_mps_any = !alias_mps.is_empty();
         // What the aliases' and shared snapshots' exclusions leave out below
@@ -11242,11 +11252,7 @@ impl Builder<'_> {
                 .any(|g| !g.starts_with('!'));
         let ordered = super::shared::let_through_in_order(&globs, alias_mps);
         globs.extend(ordered);
-        // What is seen where a memory filesystem was over such a directory.
-        let made: Vec<String> = self.last.mounts.iter().map(|(p, _)| p.clone()).collect();
-        let over_globs = self.over_globs(&made);
-        let over_left_out = !over_globs.is_empty();
-        globs.splice(0..0, over_globs);
+        let over = self.over(&made);
         let mut pool_globs = self.left_out_pool_globs();
         let pools_left_out = !pool_globs.is_empty();
         // What the backup has under an NTFS or exFAT left empty and not
@@ -11333,7 +11339,11 @@ impl Builder<'_> {
         globs.extend(pool_globs);
         globs.extend(reformat_globs);
         globs.extend(twice_globs);
-        debug_assert_eq!(globs, self.last.globs, "load/landing.rs goes by these");
+        debug_assert_eq!(
+            super::secondview::globs_of(&over).chain(globs.iter().cloned()).collect::<Vec<_>>(),
+            self.last.globs,
+            "load/landing.rs goes by these"
+        );
         globs.extend(raw_globs);
         globs.extend(puppy_globs);
         // ZimaOS (load/zimaos.rs), live: p7's work_etc restored empty.
@@ -11416,7 +11426,7 @@ impl Builder<'_> {
                 a.extend(["--glob".into(), g.clone()]);
             }
         } else {
-            let file = format!("{RUN_DIR}/restore.globs");
+            let file = super::secondview::glob_file();
             if !run_dir_made {
                 pre.push(Cmd::new(&["mkdir", "-p", "-m", "700", RUN_DIR]));
             }
@@ -11483,20 +11493,15 @@ impl Builder<'_> {
                 } else {
                     ""
                 };
-                let over = if over_left_out {
-                    "; what the backup has where a memory filesystem or an overlay was mounted over a directory with files, which come back into it from there"
-                } else {
-                    ""
-                };
                 let windows = if windows_left_out && !only_pools {
                     "; the files under the NTFS and exFAT mount points, whose partitions the format stage leaves empty"
                 } else {
                     ""
                 };
                 if twice_any && !only_twice {
-                    format!("{base}{below}{over}{windows}; and {twice_why}; and {bko_why}")
+                    format!("{base}{below}{windows}; and {twice_why}; and {bko_why}")
                 } else {
-                    format!("{base}{below}{over}{windows}; and {bko_why}")
+                    format!("{base}{below}{windows}; and {bko_why}")
                 }
             };
             let why = if zimaos_any {
@@ -11509,6 +11514,10 @@ impl Builder<'_> {
             pre.push(
                 Cmd::write_file(&file, globs.iter().map(|g| format!("{g}\n")).collect()).why(why),
             );
+            // What was under a memory filesystem or an overlay: where the backup
+            // has that, the file gets more globs.
+            let ask = |o| super::secondview::ask(o, &dump_prefix, &self.opts.archiver, &self.opts.snapshot);
+            pre.extend(over.iter().rev().map(ask));
             a.extend(["--glob-file".into(), file]);
         }
         a.extend([self.opts.snapshot.clone(), self.opts.target.clone()]);

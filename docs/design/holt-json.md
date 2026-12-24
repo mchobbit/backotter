@@ -259,7 +259,12 @@ Read from the code, so the protocol is built on what's there.
 - `storage.mounted_over` (2026-12-24, Linux only, left out where empty): the
   mounts that no backup reads (a tmpfs, an overlay), over a directory whose
   files another mount shows: `target`, `source`, `fstype`, `seen_at`
-  (holt/README.md).
+  (holt/README.md).  For each that `load` restores from there, the restore stage
+  has an `archiver` command before the restore's own, which lists `seen_at` in the
+  snapshot and changes `restore.globs` if it has files (load/secondview.rs).  Where
+  it has none, a `warning` event says so (`source` `cmd`).  A dry run doesn't run
+  it (it is one of `not_run`): its figures are of a backup without those files at
+  `seen_at`.
 - No keyboard: nothing in `holt/src` reads `vconsole.conf`,
   `/etc/default/keyboard` or any keymap file.  (Since RT10l the dump's
   `keyboard` section: `src/keyboard.rs`.)

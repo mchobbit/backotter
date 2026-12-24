@@ -355,7 +355,11 @@ live on.
   `thin-pool` segment type, `thin_check` or dm-thin-pool.  So is a pool
   made smaller than the data or metadata its source had in use
   (`data_used_bytes`, `metadata_used_bytes`): that, not the sum of the thin
-  LVs' virtual sizes, is the fit.
+  LVs' virtual sizes, is the fit.  One thin LV alone may be bigger than its
+  pool.  The pool's own devices (`_tdata`, `_tmeta`, `-tpool`, the pool LV and
+  the sub-LVs under them) show the superblock of the thin LV written first
+  into the pool; load makes nothing from that, and holds it to no size.  Each
+  thin LV is held to its own.
   Thin snapshots (Qubes OS's revisions, docs/design/qubes.md) aren't made
   here but by `restore`, each once its origin's content is there:
   `lvcreate --snapshot` in origin order, resized where its size isn't its
@@ -394,8 +398,9 @@ live on.
   volumes are made, and the plan says so.
   What is on one is held to no mkfs's rules, since load makes nothing there,
   but a filesystem bigger than the volume is a plan problem, as on every
-  device (`load/sizes.rs`, which says what else load makes nothing of): the
-  dump is inconsistent then, and says so in its `restore_refused`.
+  device but a thin pool's own (`load/sizes.rs`, which says what else load
+  makes nothing of): the dump is inconsistent then, and says so in its
+  `restore_refused`.
   With `--repo`, `plan` and every run with a stage up to `restore` first
   list the snapshot's `/.bko-holt` (`load/rawlist.rs`: one `ls` of that
   directory alone, rustic's or restic's): a raw volume's or raw partition's

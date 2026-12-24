@@ -2634,6 +2634,131 @@ fn a_raid1_thin_pools_images_are_no_btrfs_devices() {
     assert!(p.iter().any(|x| **x == *want), "{p:#?}");
 }
 
+/// A pool that promises more than it has: vm-pool, of 34.5 GiB, its first
+/// write the btrfs on a thin origin of 40 GiB.  The pool's own devices show
+/// that btrfs, its raid1 data's images too, and its _tmeta an old one.  The
+/// dump said of each that load refuses the layout, as the btrfs is bigger than
+/// the device; it says the same now as where they show nothing, and load makes
+/// the pool and the thin LV with their own sizes and the btrfs on the LV.  The
+/// thin LV itself, smaller than its btrfs, is marked as ever.
+#[test]
+fn a_thin_lv_bigger_than_its_pool_is_no_mark() {
+    const SIZE: u64 = 40 << 30;
+    let origin = "vm-fedora-44-xfce-private-1794670063-back";
+    let snap = "vm-fedora-44-xfce-private";
+    let mut img = crate::probe::btrfs::sample::image("", 0);
+    // (The superblock's total_bytes, and its device item's.)
+    for at in [0x10070, 0x100d1] {
+        img[at..at + 8].copy_from_slice(&SIZE.to_le_bytes());
+    }
+    let mut vg = super::qubes_vg_text();
+    for lv in [origin, snap] {
+        let at = vg.find(&format!("\n{lv} {{")).unwrap();
+        let (before, after) = vg.split_at(at);
+        vg = before.to_string() + &after.replacen("extent_count = 512", "extent_count = 10240", 1);
+    }
+    // The dump with the btrfs on the pool's devices, or nothing there, and the
+    // origin and its snapshot of LV bytes; the pool's devices, and the two.
+    let dump = |shown: bool, lv: u64| {
+        let (t, r, o, sn, mut pool) = btrfs_on_thin_origin_tree(true);
+        let show = if shown {
+            img.clone()
+        } else {
+            vec![0u8; img.len()]
+        };
+        let size = |d: &str, bytes: u64| {
+            t.file(
+                &format!("/sys/block/{d}/size"),
+                format!("{}\n", bytes / 512),
+            );
+        };
+        t.file("/dev/dm-0", lvm::sample::pv_with(512, 1 << 20, &vg));
+        pool.extend(raid1_under(&t, &pool[0], "vm-pool_tdata", 61, &show).0);
+        for d in &pool {
+            t.file(&format!("/dev/{d}"), &show);
+            size(d, 8827 << 22);
+        }
+        t.file("/dev/dm-6", &show);
+        size("dm-6", 9 << 22);
+        pool.push("dm-6".into());
+        for d in [&o, &sn] {
+            t.file(&format!("/dev/{d}"), &img);
+            size(d, lv);
+        }
+        let sys = Sys::new(t.root(), Box::new(r), true);
+        let os = crate::osrel::read(&sys);
+        let v = crate::report::build(&sys, os.as_ref(), "2026-12-24T00:00:00Z");
+        (v, pool, [o, sn])
+    };
+    // The devices V is marked for as smaller than what is on them; load
+    // refuses it for the same.
+    let small = |v: &Value| -> Vec<String> {
+        let taken = Layout::from_json(v.clone()).unwrap();
+        let load: Vec<String> = crate::load::sizes::problems(&taken.v)
+            .iter()
+            .map(|p| {
+                format!(
+                    "{}; bko-holt load refuses this layout; its files are backed up as usual",
+                    p.text
+                )
+            })
+            .collect();
+        let marks: Vec<String> = arr(v, &["restore_refused"])
+            .iter()
+            .map(|m| s(m, &["text"]).to_string())
+            .filter(|m| m.contains(" bytes), bigger than "))
+            .collect();
+        assert_eq!(marks, load);
+        let dev = |m: &String| m.split([' ', ':']).next().unwrap().to_string();
+        marks.iter().map(dev).collect()
+    };
+    let (v, pool, lvs) = dump(true, SIZE);
+    assert_eq!(pool.len(), 6);
+    for d in &pool {
+        let x = dm_entry(&v, d);
+        let on = x
+            .at(&["content", "device", "total_bytes"])
+            .and_then(Value::as_u64);
+        assert!(
+            on == Some(SIZE) && x.get("size_bytes").and_then(Value::as_u64) < on,
+            "{x:?}"
+        );
+    }
+    let (bare, ..) = dump(false, SIZE);
+    assert_eq!(warning_texts(&v), warning_texts(&bare));
+    // (The samples on the machine's other LVs are bigger than those.)
+    let others = small(&v);
+    assert_eq!(others, small(&bare));
+    assert!(
+        !pool.iter().chain(&lvs).any(|d| others.contains(d)),
+        "{others:?}"
+    );
+
+    let b = qubes_plan(&loadable(&v));
+    btrfs_origin_plan_ok(&b, "over-provisioned");
+    let made: Vec<String> = b
+        .stage(Stage::Assemble)
+        .iter()
+        .map(|c| c.argv.join(" "))
+        .collect();
+    for want in [
+        " --type thin-pool -n vm-pool -L 35308m --poolmetadatasize 36m ".to_string(),
+        format!(" --type thin -V 40960m -n {origin} --thinpool vm-pool qubes_dom0"),
+    ] {
+        assert!(
+            made.iter().any(|l| l.contains(&want)),
+            "no{want}: {made:#?}"
+        );
+    }
+
+    let (cut, _, lvs) = dump(true, SIZE - 4096);
+    let mut want = [others, lvs.to_vec()].concat();
+    let mut got = small(&cut);
+    want.sort_unstable();
+    got.sort_unstable();
+    assert_eq!(got, want);
+}
+
 /// A btrfs (fsid c0c1...cf) on `r1`, a raid1 LV of `qubes_tree`'s VG in no
 /// thin pool, its raid1 images (`raid1_under`, from dm-FIRST on) under it,
 /// mounted at /r1 and named in fstab by UUID.  The fsid, the LV's dm name

@@ -4,7 +4,9 @@
 //! the rest.  An XFS mkfs.xfs makes none like and numbers no device has are
 //! planned as any other content there, to the last word, and nothing computes
 //! with them.  Only a filesystem bigger than its device is refused there, as
-//! on any other device: the dump is inconsistent.
+//! on any other device: the dump is inconsistent.  Not even that on a thin
+//! pool's own devices: what they show is a thin LV's, which may be bigger than
+//! the pool.
 
 mod common;
 
@@ -204,7 +206,9 @@ fn what_load_doesnt_make_is_held_to_its_devices_size_alone() {
             );
         }
         // Bigger than any disk of these, and than any there is: refused, for
-        // that alone, whatever else is wrong with it; also with a fit.
+        // that alone, whatever else is wrong with it; also with a fit.  But on
+        // a thin pool's data, planned as what fits.
+        let pool = what == "a thin pool's data";
         for c in odd.iter().chain([&fits]) {
             for (n, says) in [
                 (1 << 44, "is 16 TiB (17592186044416 bytes), bigger than "),
@@ -213,6 +217,11 @@ fn what_load_doesnt_make_is_held_to_its_devices_size_alone() {
                 let big = with(&place, &sized(c, n));
                 for extra in [&[][..], &["--fit-largest", "50"]] {
                     let (code, text) = plan(&big, 100, extra);
+                    if pool {
+                        let same = plan(&with(&place, &fits), 100, extra);
+                        assert_eq!((code, text), same, "{} of {n} {extra:?}", c.compact());
+                        continue;
+                    }
                     let p = problems(&text);
                     assert!(
                         code == 4 && p.len() == 1 && p[0].contains(says),
@@ -249,6 +258,189 @@ fn what_load_doesnt_make_is_held_to_its_devices_size_alone() {
     ] {
         let (got, text) = plan(&with(&place, c), 100, &[]);
         assert!(got == code && text.contains(says), "{got}\n{text}");
+    }
+}
+
+/// A stored dump of a rig: thin LV rawvg/thin and its snapshot rawvg/snap in
+/// a pool of 600 MiB, both LVs here of 2 GiB, with what is on the first of
+/// them as big.  It was the first write into the pool, whose own devices (its
+/// _tdata, its -tpool and the pool LV) show it.
+fn over_provisioned(file: &str) -> Value {
+    const SIZE: u64 = 2 << 30;
+    let mut v = stored(file);
+    for i in 0..v.arr_at(&["storage", "dm_devices"]).len() {
+        let i = i.to_string();
+        let at = ["storage", "dm_devices", &i];
+        let d = v.at(&at).unwrap().clone();
+        let thin = ["thin", "snap"]
+            .iter()
+            .any(|n| d.str_at(&["dm", "lv"]) == Some(n));
+        if thin {
+            put(&mut v, &at, "size_bytes", SIZE.into());
+        }
+        let mut c = d.get("content").cloned().unwrap_or(Value::Null);
+        match c.get_str("type") {
+            Some("btrfs") => {
+                c.put("total_bytes", SIZE);
+                put(&mut c, &["device"], "total_bytes", SIZE.into());
+            }
+            Some("crypto_LUKS") => {
+                let payload = (SIZE - (16 << 20)).to_string();
+                put(&mut c, &["segments", "0"], "size", payload.as_str().into());
+            }
+            _ => continue,
+        }
+        put(&mut v, &at, "content", c);
+    }
+    let vgs = ["storage", "lvm", "volume_groups"];
+    let g = v
+        .arr_at(&vgs)
+        .iter()
+        .position(|g| g.get_str("name") == Some("rawvg"));
+    let g = g.unwrap().to_string();
+    let lvs = [&vgs[..], &[&g, "logical_volumes"]].concat();
+    for (i, lv) in v.arr_at(&lvs).to_vec().iter().enumerate() {
+        if ["thin", "snap"].contains(&lv.get_str("name").unwrap()) {
+            let i = i.to_string();
+            let at = [&lvs[..], &[&i]].concat();
+            put(&mut v, &at, "size_bytes", SIZE.into());
+            let segment = [&at[..], &["segments", "0"]].concat();
+            put(&mut v, &segment, "extent_count", (SIZE >> 22).into());
+        }
+    }
+    v
+}
+
+/// A pool that promises more than it has, its first thin LV bigger than the
+/// pool is: the pool is made with its own size and that LV with its own, and
+/// what was on the LV goes on the LV: files, a LUKS container, or its bytes.
+/// What the pool's devices show changes no word of the plan.  An LV smaller
+/// than what is on it is refused as ever.
+#[test]
+fn a_thin_lv_bigger_than_its_pool_is_planned() {
+    // (That older dump took fstab's /srv for the snapshot.)
+    let mut files = over_provisioned("fixtures/thin-btrfs-older.json");
+    let srv = index(&files, "fstab", &|e| e.get_str("file") == Some("/srv"));
+    put(
+        &mut files,
+        &["storage", "fstab", &srv],
+        "resolves_to",
+        "dm-5".into(),
+    );
+    // (And this one the LV for a raw volume, under the open container.)
+    let mut raw = over_provisioned("fixtures/thin-luks-older.json");
+    let thin = index(&raw, "dm_devices", &|d| d.get_str("name") == Some("dm-5"));
+    let thin = ["storage", "dm_devices", &thin];
+    let mut luks = raw.clone();
+    put(&mut luks, &thin, "raw_volume", Value::Null);
+    // The same machine with the container closed.
+    put(&mut raw, &thin, "holders", Value::Arr(Vec::new()));
+    for (list, key, gone) in [
+        ("dm_devices", "name", "dm-6"),
+        ("mounts", "target", "/data"),
+        ("fstab", "file", "/data"),
+        ("crypttab", "name", "data"),
+        ("backup_sources", "path", "/data"),
+    ] {
+        let Some(Value::Arr(l)) = raw.at_mut(&["storage", list]) else {
+            panic!("no {list}")
+        };
+        let n = l.len();
+        l.retain(|x| x.get_str(key) != Some(gone));
+        assert_eq!(l.len() + 1, n, "{list}");
+    }
+    let (lv, inside) = ("/dev/mapper/rawvg-thin", "/dev/mapper/data");
+    for (what, v, on_lv) in [
+        (
+            "files",
+            files,
+            vec![
+                ("mkfs.btrfs ", lv),
+                ("mount -t btrfs ", " /mnt/bko-target/srv"),
+            ],
+        ),
+        (
+            "LUKS",
+            luks,
+            vec![
+                ("cryptsetup ", lv),
+                ("mke2fs ", inside),
+                ("mount -t ext4 ", " /mnt/bko-target/data"),
+            ],
+        ),
+        (
+            "raw",
+            raw,
+            vec![(
+                "sh -c ",
+                "raw-write --size 2147483648 --chunk 65536 /dev/mapper/rawvg-thin;",
+            )],
+        ),
+    ] {
+        let own = |d: &Value| {
+            matches!(
+                d.str_at(&["dm", "lv_layer"]),
+                Some("tdata" | "tpool" | "pool")
+            )
+        };
+        let mut bare = v.clone();
+        let mut shown = 0;
+        if let Some(Value::Arr(dms)) = bare.at_mut(&["storage", "dm_devices"]) {
+            for d in dms.iter_mut().filter(|d| own(d)) {
+                assert_eq!(d.get("size_bytes").and_then(Value::as_u64), Some(600 << 20));
+                shown += usize::from(d.get("content").is_some_and(|c| !c.is_null()));
+                d.put("content", Value::Null);
+            }
+        }
+        assert_eq!(shown, 3, "{what}");
+        for (pct, extra) in [(100, &[][..]), (150, &["--fit-largest", "50"])] {
+            let (code, text) = plan(&v.pretty(), pct, extra);
+            assert_eq!(code, 0, "{what} {extra:?}: {text}");
+            assert_eq!(text, plan(&bare.pretty(), pct, extra).1, "{what} {extra:?}");
+            let has = |start: &str, part: &str| {
+                text.lines()
+                    .any(|l| l.starts_with(start) && l.contains(part))
+            };
+            for (start, part) in [
+                (
+                    "lvcreate ",
+                    " --type thin-pool -n pool -L 600m --poolmetadatasize 4m ",
+                ),
+                (
+                    "lvcreate ",
+                    " --type thin -V 2048m -n thin --thinpool pool rawvg",
+                ),
+            ]
+            .iter()
+            .chain(&on_lv)
+            {
+                assert!(
+                    has(start, part),
+                    "{what} {extra:?}: no {start}{part} in\n{text}"
+                );
+            }
+            // (The harness's own lines, comments, name every node there is.)
+            let mut steps = text.lines().filter(|l| !l.starts_with('#'));
+            assert!(
+                !steps.any(|l| l.contains("/dev/mapper/rawvg-pool")),
+                "{what} {extra:?}: {text}"
+            );
+        }
+        // The thin LV cut short.
+        let mut short = v.clone();
+        let i = index(&v, "dm_devices", &|d| d.get_str("name") == Some("dm-5"));
+        put(
+            &mut short,
+            &["storage", "dm_devices", &i],
+            "size_bytes",
+            (1u64 << 30).into(),
+        );
+        let (code, text) = plan(&short.pretty(), 100, &[]);
+        let p = problems(&text);
+        assert!(
+            code == 4 && p.len() == 1 && p[0].starts_with("dm-5 (rawvg-thin): the dump's "),
+            "{what}: {code} {p:?}"
+        );
     }
 }
 

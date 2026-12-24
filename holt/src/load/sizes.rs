@@ -16,7 +16,8 @@
 //! Smaller than its device is normal and never said.  What the dump gives
 //! no size for (UFS, ZFS, bcachefs, an LVM PV) isn't checked.  What load
 //! doesn't make (`unmade`: a guest's filesystem in a raw volume, say) is held
-//! to its device too, but not to what a mkfs makes.
+//! to its device too, but not to what a mkfs makes.  What a thin pool's own
+//! devices show isn't theirs (`on_pools`), and is held to neither.
 
 use super::codes::{Problem, ProblemCode};
 use crate::json::Value;
@@ -332,8 +333,9 @@ pub(crate) fn past_target(
 }
 
 /// Every device of the dump holding a filesystem (or swap, a LUKS container
-/// or an md member) bigger than itself, whether load makes that or not, or an
-/// XFS that load makes and `xfs_counts` refuses.
+/// or an md member) bigger than itself, whether load makes that or not (but
+/// not one that a thin pool's own device shows: `on_pools`), or an XFS that
+/// load makes and `xfs_counts` refuses.
 pub fn problems(v: &Value) -> Vec<Problem> {
     let mut out = Vec::new();
     each_refusal(v, &mut |dev, text| {
@@ -355,23 +357,40 @@ pub(crate) fn warn(sys: &crate::sys::Sys, out: &Value) {
 /// Calls F with each device of the dump V that load refuses V for, and why:
 /// `problems` and `warn`, one check for both.
 fn each_refusal(v: &Value, f: &mut dyn FnMut(&str, String)) {
-    let none = unmade(v);
+    let (none, pools) = (unmade(v), on_pools(v));
+    let one_of = |l: &[&Value], c: &Value| l.iter().any(|n| std::ptr::eq(*n, c));
     each_device(v, &mut |dev, size, c| {
         let Some(c) = c.filter(|c| !c.is_null()) else {
             return;
         };
-        let made = !none.iter().any(|n| std::ptr::eq(*n, c));
-        let counts = xfs_counts(dev, c).filter(|_| made);
-        for text in counts.into_iter().chain(past_device(dev, size, c)) {
+        let counts = xfs_counts(dev, c).filter(|_| !one_of(&none, c));
+        let past = past_device(dev, size, c).filter(|_| !one_of(&pools, c));
+        for text in counts.into_iter().chain(past) {
             f(dev, text);
         }
     });
 }
 
+/// What the dump V has on its thin pools' own devices (layout.rs
+/// `thin_pool_own`: a pool's `_tdata` and `_tmeta`, its `-tpool`, the pool LV
+/// and the sub-LVs under them).  The start of a pool's data is the chunk
+/// written first into it, so they show the superblock of the thin LV that was
+/// written first; that one is bigger than all of them in a pool that promises
+/// more than it has, as thin pools do.  Nothing is wrong with such a dump, and
+/// load makes nothing there: the thin LV is an entry of its own, held to its
+/// own size.
+fn on_pools(v: &Value) -> Vec<&Value> {
+    let dms = v.arr_at(&["storage", "dm_devices"]).iter();
+    dms.filter(|d| super::layout::thin_pool_own(v, d))
+        .filter_map(|d| d.get("content"))
+        .collect()
+}
+
 /// The contents in the dump V that load doesn't make, so that nothing a mkfs
 /// asks of one is asked of them, nor that their numbers are ones a device has
 /// (layout.rs `impossible_numbers`); only that each fits its device
-/// (`past_device`).  commands.rs `format` passes over each:
+/// (`past_device`), but for a thin pool's.  commands.rs `format` passes over
+/// each:
 /// - What comes back as the bytes it was, whatever they are: a raw volume's
 ///   and a raw partition's.
 /// - What a ZFS volume holds, or its partitions (a virtual machine's disk):
@@ -382,8 +401,7 @@ fn each_refusal(v: &Value, f: &mut dyn FnMut(&str, String)) {
 ///   the FAT of an unmounted ESP, written as it was (`esp_image`).
 /// - The leftover on a whole disk under an MBR table
 ///   (`Builder::leftover_under_table`).
-/// - What a thin pool's own devices show, a thin LV's (layout.rs
-///   `thin_pool_own`).
+/// - What a thin pool's own devices show, a thin LV's (`on_pools`).
 /// - What crypttab makes anew at each boot (`Layout::random_key_crypt`), and
 ///   GNOME OS's /usr, a dm-verity device over raw partitions.
 pub(super) fn unmade(v: &Value) -> Vec<&Value> {
@@ -398,7 +416,7 @@ pub(super) fn unmade(v: &Value) -> Vec<&Value> {
     };
     let fam = crate::other::Family::of_layout(v);
     let passed = |c: &Value, imaged| super::commands::passed_over(c, fam, imaged);
-    let mut out: Vec<&Value> = Vec::new();
+    let mut out = on_pools(v);
     each_device(v, &mut |_, _, c| out.extend(c.filter(|c| passed(c, false))));
     for d in v.arr_at(&["storage", "disks"]) {
         let zvol = crate::rawpart::unmapped_kind(d);
@@ -426,11 +444,7 @@ pub(super) fn unmade(v: &Value) -> Vec<&Value> {
     };
     for d in dms {
         let raw = set(d, "raw_volume");
-        if raw
-            || super::layout::thin_pool_own(v, d)
-            || at_boot(d)
-            || gnomeos && at(d, "target", "verity")
-        {
+        if raw || at_boot(d) || gnomeos && at(d, "target", "verity") {
             out.extend(d.get("content"));
         }
         if raw {
@@ -962,7 +976,8 @@ mod tests {
 
     /// What load doesn't make (`unmade`) is held to its device's size alone,
     /// as any other: an XFS not to what mkfs.xfs makes, and numbers in it that
-    /// no device has don't refuse the layout, but for the size they say.
+    /// no device has don't refuse the layout, but for the size they say (what
+    /// a thin pool's data shows, not for that either).
     /// Beside each, the same on the same device, but one that load does make.
     #[test]
     fn what_load_doesnt_make_is_held_to_its_devices_size_alone() {
@@ -1015,7 +1030,8 @@ mod tests {
                     assert_eq!(p.len(), size + mkfs, "{what}: {c}: {p:?}");
                     (size == 1, mkfs == 1, crate::load::layout::impossible_numbers(v).is_some())
                 };
-                assert_eq!(judged(&v(&unmade)), (*big, false, false), "{what}: {c}");
+                let big_there = *big && what != "a thin pool's data";
+                assert_eq!(judged(&v(&unmade)), (big_there, false, false), "{what}: {c}");
                 assert_eq!(judged(&v(&made)), (*big, *odd, *past), "{what}, made: {c}");
             }
         }
@@ -1042,6 +1058,75 @@ mod tests {
                     (n, made),
                     "{c}{more}{os}"
                 );
+            }
+        }
+    }
+
+    /// A thin pool's own devices show the thin LV written first into it, which
+    /// is bigger than the pool where the pool promises more than it has: they
+    /// are held to no size, by load, by the dump's marks or by what dump asks
+    /// load of a disk's older table (trial.rs).  That is its _tdata, _tmeta,
+    /// -tpool and the pool LV, and the raid1 images under them.  The thin LV
+    /// itself is held to its own size, and so is every other LV.
+    #[test]
+    fn a_thin_pools_own_devices_are_held_to_no_size() {
+        // Name, LV, layer, holders and GiB of vg0's: raid1 images under the
+        // pool's data and under an LV in no pool, the pool's devices, a thin LV
+        // and a thick snapshot's hidden origin.
+        let stack = |thin: u64| {
+            [
+                ("dm-0", "pool_tdata_rimage_0", "", "dm-2", 1, true),
+                ("dm-1", "pool_tmeta", "tmeta", "dm-3", 1, true),
+                ("dm-2", "pool_tdata", "tdata", "dm-3", 1, true),
+                ("dm-3", "pool-tpool", "tpool", "dm-4", 1, true),
+                ("dm-4", "pool", "pool", "", 1, true),
+                ("dm-5", "thin", "", "", thin, false),
+                ("dm-6", "r_rimage_0", "", "dm-7", 1, false),
+                ("dm-7", "r", "", "", 1, false),
+                ("dm-8", "data-real", "real", "dm-9", 1, false),
+            ]
+        };
+        const G: u64 = 1 << 30;
+        let kinds = [
+            format!(r#"{{"type": "ext4", "block_size": 4096, "blocks": {0}, "size_bytes": {1}}}"#, 2 * G / 4096, 2 * G),
+            format!(r#"{{"type": "xfs", "block_size": 4096, "blocks": {0}, "size_bytes": {1}, "ag_count": 4, "ag_blocks": {2}, "log_blocks": 2560, "log_internal": true}}"#, 2 * G / 4096, 2 * G, G / 8192),
+            format!(r#"{{"type": "btrfs", "total_bytes": {0}, "num_devices": 1, "device": {{"devid": 1, "total_bytes": {0}}}}}"#, 2 * G),
+            format!(r#"{{"type": "swap", "version": "1", "size_bytes": {}}}"#, 2 * G),
+            format!(r#"{{"type": "crypto_LUKS", "segments": [{{"offset": "16777216", "size": "{}"}}]}}"#, 2 * G - (16 << 20)),
+            format!(r#"{{"type": "linux_raid_member", "metadata": "1.2", "data_offset_bytes": 1048576, "data_size_bytes": {}}}"#, 2 * G - M),
+        ];
+        for c in &kinds {
+            for (thin, pool_alone) in [(2, true), (2, false), (1, false)] {
+                let (mut dms, mut want) = (Vec::new(), Vec::new());
+                for (name, lv, layer, holder, gib, own) in stack(thin) {
+                    if pool_alone && !own && name != "dm-5" {
+                        continue;
+                    }
+                    let q = |s: &str| if s.is_empty() { String::new() } else { format!("\"{s}\"") };
+                    let layer = if layer.is_empty() { "null".into() } else { q(layer) };
+                    dms.push(format!(
+                        r#"{{"name": "{name}", "size_bytes": {}, "holders": [{}], "content": {c}, "dm": {{"dm_name": "vg0-{lv}", "target": "lvm", "vg": "vg0", "lv": "{lv}", "lv_layer": {layer}}}}}"#,
+                        gib * G,
+                        q(holder)
+                    ));
+                    if !own && gib < 2 {
+                        want.push(format!("{name} (vg0-{lv})"));
+                    }
+                }
+                let v = parse(&format!(r#"{{"storage": {{"disks": [], "dm_devices": [{}]}}}}"#, dms.join(", "))).unwrap();
+                let p = problems(&v);
+                let got: Vec<&str> = p.iter().filter_map(|p| p.str_field("dev")).collect();
+                assert_eq!(got, want, "{thin} GiB, {c}");
+                assert!(p.iter().all(|p| p.contains(", bigger than ")), "{p:?}");
+                let t = crate::testutil::Tree::new("sizes-thin-pool");
+                let s = crate::sys::Sys::new(t.root(), Box::new(crate::sys::FakeRunner::default()), true);
+                warn(&s, &v);
+                assert_eq!(s.restore_refused().map_or(0, |r| r.len()), want.len(), "{thin} GiB, {c}");
+                if pool_alone {
+                    // (A made-up LV: load has nothing that makes it.)
+                    let said = crate::load::trial::says(v.get("storage").unwrap().clone()).unwrap();
+                    assert!(!said.refuses.iter().any(|r| r.contains(", bigger than ")), "{c}: {said:?}");
+                }
             }
         }
     }

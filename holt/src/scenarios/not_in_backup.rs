@@ -832,6 +832,43 @@ fn a_filesystem_inside_a_raw_volume_is_in_its_image() {
     }
 }
 
+/// An imported ZFS pool on a raw volume of a data disk, which load refuses:
+/// where that disk is refused until it is left out, the dump says that alone,
+/// and with the disk left out load has nothing against the pool.  Else it says
+/// to export the pool, as no backup of an own tree has its files but in the
+/// volume's image.
+#[test]
+fn a_pool_on_a_raw_volume_beside_an_own_tree_is_said_once() {
+    let json = |t: &str| crate::json::parse(t).unwrap();
+    for at_media in [true, false] {
+        let t = kdelinux::kdelinux_tree(true);
+        share_disk(&t, at_media);
+        let mut v = run(&t, true, kdelinux::kdelinux_runner());
+        let dms = v.at_mut(&["storage", "dm_devices"]).and_then(Value::as_array_mut);
+        let blob = dms.unwrap().iter_mut().find(|d| d.get_str("name") == Some("dm-20"));
+        set_in(blob.unwrap(), &["raw_volume", "why"], Value::from("the origin of thin snapshots"));
+        let labels = r#"[{"name": "tank", "pool_guid": "777", "member_devices": ["dm-20"]}]"#;
+        let tank = r#"[{"name": "tank", "properties": {"guid": "777"}, "vdevs": {"vdevs": {"tank": {"name": "tank", "vdev_type": "root", "vdevs": {"/dev/mapper/nas-blob": {"name": "/dev/mapper/nas-blob", "vdev_type": "disk", "path": "/dev/mapper/nas-blob"}}}}}}]"#;
+        let zfs = format!(r#"{{"pools_from_labels": {labels}, "tools": {{"imported_pools": {tank}, "datasets": []}}}}"#);
+        v.at_mut(&["storage"]).unwrap().put("zfs", json(&zfs));
+        let on_raw = |b: &Built| b.problems.iter().filter(|p| p.contains("load makes ZFS pool tank on it")).count();
+        let b = planned_on(&v, "nvme0n1");
+        assert_eq!((on_raw(&b), refused_disks(&b).len()), (1, usize::from(at_media)));
+        let said = crate::load::rawvol::dump_warnings(&v);
+        if at_media {
+            assert_eq!(said, Vec::<String>::new());
+            let (text, accept) = crate::load::unbacked::dump_warning(&v).unwrap();
+            assert_eq!(accept, Some("--leave-out-disk"), "{text}");
+            let left = Layout::from_json(v).unwrap().leave_out_disks(&["sdk".to_string()]);
+            assert!(left.problems.is_empty(), "{:?}", left.problems);
+            assert_eq!(on_raw(&plan_on(&left.layout, &[("nvme0n1", "vdb")])), 0);
+        } else {
+            let says = "bko-holt load refuses this layout; if the system can do without the pool, export it (`zpool export tank`) until the backup is made, which then has it in the volume's image (the backup of KDE Linux is its own tree, the btrfs top level and the ESP only, and has none of the pool's files), or, if it can't, remove the thin snapshots of nas/blob (lvremove), if nothing needs them; then dump and back up again";
+            assert!(said.len() == 1 && said[0].ends_with(says), "{said:?}");
+        }
+    }
+}
+
 /// Where no way out of a refusal would be left, or nothing is lost, there is
 /// none: a volume group that is on the system's own disk too, a dump that
 /// refused and so has no tree, and a filesystem that was read in the place of

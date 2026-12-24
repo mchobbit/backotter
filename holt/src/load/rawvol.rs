@@ -11,8 +11,8 @@
 
 use super::codes::{Problem, ProblemCode};
 use super::commands::{
-    Builder, Cmd, LabelPool, Thin, ThinLv, ThinPool, ZERO_HEAD, ZERO_TAIL, guid_text, label_pool,
-    lvm_argv, lvm_size, no_autoactivation, pool_devices, thin_of, zero, zero_disk,
+    Builder, Cmd, LabelPool, Thin, ThinLv, ThinPool, ZERO_HEAD, ZERO_TAIL, label_pool, lvm_argv,
+    lvm_size, no_autoactivation, pool_devices, thin_of, zero, zero_disk,
 };
 use super::layout::Layout;
 use super::unbacked::Unbacked;
@@ -1620,13 +1620,24 @@ impl Layout {
     }
 }
 
+/// What makes LV FULL, raw for WHY as its thin snapshots or its origin make it
+/// so, one that a pool can be on; None for any other WHY.
+pub(crate) fn not_thin(full: &str, why: &str) -> Option<String> {
+    if let Some(origin) = why.strip_prefix("a thin snapshot of ") {
+        return Some(format!("remove {origin} and any thin snapshots of {full} (lvremove), if nothing needs them"));
+    }
+    (why == "the origin of thin snapshots").then(|| format!("remove the thin snapshots of {full} (lvremove), if nothing needs them"))
+}
+
 /// `dump`'s warnings for the report V of what `Builder::raw_stack_problems`
 /// refuses it for of ZFS, asked of the same two lists, for a backup that has
 /// the volumes' images: each with what gives a dump that load takes.  Not of
-/// a pool that isn't imported, which the dump says already
-/// (`report::unimported_pool_warnings`), but of one with an imported pool's
-/// name.  Only a snapshot of a device the pool is known to have is said to
-/// be a copy to remove: any other volume may be the only one with its data.
+/// a pool that isn't imported, one with an imported pool's name too, which the
+/// dump says already (`report::idle_pool_warnings`).  Only a snapshot of a
+/// device the pool is known to have is said to be a copy to remove: any other
+/// volume may be the only one with its data.  Nor of one on a disk that load
+/// refuses until it is left out, which the dump says too
+/// (`unbacked::without_outside`).
 pub(crate) fn dump_warnings(v: &Value) -> Vec<String> {
     let mut out = Vec::new();
     if v.arr_at(&["storage", "zfs", "pools_from_labels"]).is_empty() {
@@ -1635,6 +1646,8 @@ pub(crate) fn dump_warnings(v: &Value) -> Vec<String> {
     let Ok(l) = Layout::from_json(v.clone()) else {
         return out;
     };
+    let l = super::unbacked::without_outside(&l).unwrap_or(l);
+    let tree = crate::covered::tree_of(v);
     let pool = |p: &Value| format!("ZFS pool {}", s(p, "name").unwrap_or_default());
     let dm = l.arr(&["storage", "dm_devices"]);
     let zfs = l.v.at(&["storage", "zfs"]).unwrap_or(&Value::Null);
@@ -1664,15 +1677,10 @@ pub(crate) fn dump_warnings(v: &Value) -> Vec<String> {
             let refuses = "so load would take the volume for a part of it: bko-holt load refuses this layout";
             // (By the labels' GUID: another imported pool may have the name.)
             let p = match label_pool(label, imported) {
-                LabelPool::NotImported => continue,
+                LabelPool::NotImported | LabelPool::Namesake(_) => continue,
                 LabelPool::Imported => imported.iter().find(|p| matches!(label_pool(label, std::slice::from_ref(*p)), LabelPool::Imported)),
                 LabelPool::Aux => {
                     out.push(format!("the labels on {raw}, are a hot spare's or a cache device's, so load would take the volume for a part of a pool: bko-holt load refuses this layout; take it out of its pool (`zpool remove`), if it is in one, and clear its labels (`zpool labelclear`); then dump and back up again"));
-                    continue;
-                }
-                LabelPool::Namesake(_) => {
-                    let guid = guid_text(label.get("pool_guid")).unwrap_or_default();
-                    out.push(format!("the labels on {raw}, are of another {what} (GUID {guid}) than the imported one, {refuses}; if it holds data, import it under another name (`zpool import {guid} NEWNAME`); if it is an old install's leftover, clear its labels (`zpool labelclear`); then dump and back up again"));
                     continue;
                 }
             };
@@ -1692,19 +1700,15 @@ pub(crate) fn dump_warnings(v: &Value) -> Vec<String> {
                 });
                 continue;
             }
-            let fix = if let Some(origin) = why.strip_prefix("a thin snapshot of ") {
-                format!("remove {origin} and any thin snapshots of {full} (lvremove), if nothing needs them")
-            } else if why == "the origin of thin snapshots" {
-                format!("remove the thin snapshots of {full} (lvremove), if nothing needs them")
-            } else {
-                format!("take {full} out of the pool (`zpool replace` or `zpool detach`)")
+            let fix = not_thin(&full, why).unwrap_or_else(|| format!("take {full} out of the pool (`zpool replace` or `zpool detach`)"));
+            let export = format!("if the system can do without the pool, export it (`zpool export {n}`) until the backup is made, which then has it in the volume's image");
+            let ways = match tree {
+                _ if !whole => fix,
+                None => format!("{fix}, or, {export}"),
+                // (That has none of its files otherwise.)
+                Some((os, tree)) => format!("{export} (the backup of {os} is its own tree, {tree}, and has none of the pool's files), or, if it can't, {fix}"),
             };
-            let export = if whole {
-                format!(", or, if the system can do without the pool, export it (`zpool export {n}`) until the backup is made, which then has it in the volume's image")
-            } else {
-                String::new()
-            };
-            out.push(format!("{what} is on {raw}, whose image would be written over the pool load makes there: bko-holt load refuses this layout; {fix}{export}; then dump and back up again"));
+            out.push(format!("{what} is on {raw}, whose image would be written over the pool load makes there: bko-holt load refuses this layout; {ways}; then dump and back up again"));
         }
     }
     out

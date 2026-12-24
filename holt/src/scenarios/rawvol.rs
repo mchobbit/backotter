@@ -3920,8 +3920,35 @@ fn the_dump_says_load_refuses_a_pool_on_a_raw_volume() {
             .with("zpool status -j --json-int -P tank", on_sdq1);
         (t, r)
     };
+    // One warning has all of it, the refusal too, and what to do about the
+    // volume once the pool is imported.
+    let off = format!("remove the thin snapshots of {} (lvremove), if nothing needs them (load refuses a pool on such a volume), then dump and back up again", lvs[0]);
+    let once = |v: &Value, says: &[&str]| {
+        let mut texts = said(v);
+        assert_eq!(texts.len(), 1, "{texts:#?}");
+        let text = texts.remove(0);
+        for x in says.iter().chain([&off.as_str()]) {
+            assert!(text.contains(x), "{x}: {text}");
+        }
+        assert_eq!(text.matches("lvremove").count(), 1, "{text}");
+        let others = |w: &&String| w.contains("tank") && **w != text;
+        assert_eq!(warning_texts(v).iter().filter(others).count(), 0);
+        text
+    };
     let (t, r) = namesake();
-    each_said(&run(&t, true, r), &["GUID 777", "zpool import 777 NEWNAME", "zpool labelclear"]);
+    let v = run(&t, true, r);
+    assert_eq!(refused(&v).iter().filter(|p| p.contains("raw volume")).count(), 2);
+    let text = once(&v, &["GUID 777", "`zpool import -N 777 NEWNAME`", "zpool labelclear"]);
+    let too = " too, taken as raw, which load would take for a part of the imported one: bko-holt load refuses this dump as it stands; ";
+    let on = text.split_once("its labels are on ").and_then(|(_, x)| x.split_once(too)).unwrap().0;
+    assert!(lvs.iter().all(|lv| on.split(", ").any(|x| x == lv)), "{text}");
+    assert!(!text.contains("load makes nothing on it"), "{text}");
+    // No pool of that name is imported.
+    let (t, r) = two();
+    let info = std::fs::read_to_string(t.p("/proc/self/mountinfo")).unwrap();
+    t.file("/proc/self/mountinfo", info.lines().filter(|l| !l.contains(" zfs ")).map(|l| format!("{l}\n")).collect::<String>());
+    let v = run(&t, true, r.with("zpool list -H -o name", ""));
+    once(&v, &["ZFS pool tank (GUID 777) on ", "isn't imported", "`zpool import -N 777`"]);
     // Its labels cleared.
     let (t, r) = namesake();
     for lv in [origin, snap, plain] {

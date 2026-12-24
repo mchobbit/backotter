@@ -782,7 +782,8 @@ pub fn zfs_section(
 /// a restore would say so.  Whether zpool answers or not, and one exported or
 /// destroyed too, as load doesn't look at the label's state.  FAM is the
 /// system, None for Linux.  One with an imported pool's name has a warning of
-/// its own (`Here::stale_pool`), which is no refusal.
+/// its own (`Here::stale_pool`), which is a refusal only where a part of it is
+/// on a raw volume.
 ///
 /// What it advises must lose nothing when it is followed to the letter:
 ///
@@ -836,13 +837,15 @@ pub(crate) fn idle_pool_warnings(sys: &Sys, fam: Option<Family>, v: &Value) {
                 Vec::new()
             },
         });
-        let raw = |n: &&str| {
-            let r = here.dev(n).and_then(|d| d.get("raw_volume"));
-            r.is_some_and(|r| !r.is_null())
-        };
+        let raw = |n: &&str| here.raw(n).is_some();
         match &stale {
             Some(live) if on.is_empty() || !on.iter().all(raw) => {
-                sys.warn(here.stale_pool(p, live));
+                let text = here.stale_pool(p, live);
+                if on.iter().any(raw) {
+                    sys.warn_refused(text, None);
+                } else {
+                    sys.warn(text);
+                }
             }
             Some(_) => {}
             None if here.unknown() => sys.warn_refused(here.unknown_pool(p), None),
@@ -1053,11 +1056,20 @@ impl Here<'_> {
                 disks.push(d);
             }
         }
+        // (`Builder::raw_stack_problems`, which goes by the name.)
+        let raw: Vec<String> = all.iter().filter_map(|n| Some(self.raw(n)?.0)).collect();
+        let refuses = (!raw.is_empty()).then(|| {
+            format!(
+                "its labels are on {} too, taken as raw, which load would take for a part of the imported one: bko-holt load refuses this dump as it stands",
+                raw.join(", ")
+            )
+        });
         if !used.is_empty() {
             let who = format!("{} (GUID {guid})", shown(name));
             let isnt = format!(
-                "it has the imported {}'s name but isn't it (GUID {live}), and a restore makes nothing of it",
-                shown(name)
+                "it has the imported {}'s name but isn't it (GUID {live}), and {}",
+                shown(name),
+                refuses.as_deref().unwrap_or("a restore makes nothing of it")
             );
             return self.reused(&who, &on, &used, &disks, &isnt);
         }
@@ -1067,8 +1079,9 @@ impl Here<'_> {
             all.join(", ")
         };
         let (ways, _) = self.to_keep(p, &on, &disks, Some("NEWNAME"));
+        let then = refuses.unwrap_or_else(|| "load makes nothing on it, and refuses to restore in place onto a disk that holds it unless --accept-empty names its device".into());
         format!(
-            "ZFS: an exported ZFS pool {name} (GUID {guid}, on {all}) has the imported {name}'s name but isn't it (GUID {live}): it isn't imported, so nothing reads it and it isn't in the backup; load makes nothing on it, and refuses to restore in place onto a disk that holds it unless --accept-empty names its device; {}; if it is an old install's leftover, clear its labels (`zpool labelclear`)",
+            "ZFS: an exported ZFS pool {name} (GUID {guid}, on {all}) has the imported {name}'s name but isn't it (GUID {live}): it isn't imported, so nothing reads it and it isn't in the backup; {then}; {}; if it is an old install's leftover, clear its labels (`zpool labelclear`)",
             ways.join("; ")
         )
     }
@@ -1148,7 +1161,7 @@ impl Here<'_> {
             }
             ways.push(match self.in_vain(on) {
                 _ if !remade.is_empty() => format!("{after}{}", self.not_yet(p, &remade, new)),
-                None => format!("{after}{}", self.import(p, new)),
+                None => format!("{after}{}", self.import(p, on, new)),
                 Some(why) => {
                     let want = if p.get_u64("state") == Some(2) {
                         "if what was in it is wanted"
@@ -1182,11 +1195,20 @@ impl Here<'_> {
     /// Whether load makes device N again, so that a pool can be on it
     /// (load/commands.rs `assemble`): not a partition of an md array or of a
     /// mapped device, nor a mapped device that is no LV and no LUKS container.
+    /// Nor on an LV that stays a raw volume with a pool on it: not one that
+    /// only wasn't active, or whose thin snapshots can go (`import`).
     fn makes(&self, n: &str) -> bool {
         let of = |k: &str| self.v.arr_at(&["storage", k]).iter();
         let is = |d: &Value| d.get_str("name") == Some(n);
         let mut stacks = of("md_arrays").chain(of("dm_devices"));
         if stacks.any(|d| d.arr_at(&["partitions"]).iter().any(is)) {
+            return false;
+        }
+        let stays_raw = self.raw(n).is_some_and(|(full, why)| {
+            !why.starts_with(crate::qubes::WAS_INACTIVE)
+                && crate::load::rawvol::not_thin(&full, why).is_none()
+        });
+        if stays_raw {
             return false;
         }
         let mapped = of("dm_devices").find(|d| is(d));
@@ -1527,8 +1549,10 @@ impl Here<'_> {
     /// this system's.  A device that it has lost stays in its config, by the
     /// path it was at, which may be another filesystem's now: load would make
     /// both there, or refuse a device that it doesn't know.
+    /// Those of ON that are raw volumes as they have thin snapshots: load
+    /// refuses the pool there (`rawvol::dump_warnings`).
     /// NEW: the name to import it under, where it can't have its own.
-    fn import(&self, p: &Value, new: Option<&str>) -> String {
+    fn import(&self, p: &Value, on: &[&str], new: Option<&str>) -> String {
         let want = if p.get_u64("state") == Some(2) {
             "to have it back"
         } else {
@@ -1566,6 +1590,17 @@ impl Here<'_> {
                     "{mend}{word} what it has lost, which `zpool status` shows as UNAVAIL ({}), ",
                     how.join(", ")
                 );
+            }
+        }
+        let raw: Vec<(String, &str)> = on.iter().filter_map(|n| self.raw(n)).collect();
+        for (full, why) in &raw {
+            // (A snapshot of another of them goes with that one's.)
+            let origin = why.strip_prefix("a thin snapshot of ");
+            if raw.iter().any(|(o, _)| Some(o.as_str()) == origin) {
+                continue;
+            }
+            if let Some(how) = crate::load::rawvol::not_thin(full, why) {
+                mend = format!("{mend}{how} (load refuses a pool on such a volume), ");
             }
         }
         format!(
@@ -1985,6 +2020,17 @@ impl Here<'_> {
                 .chain(d.arr_at(&["label_partitions"]))
         })
         .find(|d| d.get_str("name") == Some(n))
+    }
+
+    /// Device N as VG/LV and why it is a raw volume, if it is one.
+    fn raw(&self, n: &str) -> Option<(String, &str)> {
+        let d = self.dev(n)?;
+        let raw = d.get("raw_volume").filter(|r| !r.is_null())?;
+        let lv = match (d.str_at(&["dm", "vg"]), d.str_at(&["dm", "lv"])) {
+            (Some(vg), Some(lv)) => format!("{vg}/{lv}"),
+            _ => n.to_string(),
+        };
+        Some((lv, raw.get_str("why").unwrap_or_default()))
     }
 
     /// The whole disks that device N is on.

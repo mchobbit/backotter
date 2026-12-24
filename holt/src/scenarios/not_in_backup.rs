@@ -2735,6 +2735,9 @@ fn claimed(v: &Value) -> Value {
 /// V as a bko-holt wrote it that didn't record what hides a mount.
 fn unrecorded(v: &Value) -> Value {
     let mut v = claimed(v);
+    if let Some(Value::Obj(storage)) = v.at_mut(&["storage"]) {
+        storage.retain(|(k, _)| k != crate::covered::RECORDED);
+    }
     if let Some(Value::Arr(mounts)) = v.at_mut(&["storage", "mounts"]) {
         for m in mounts {
             if let Value::Obj(o) = m {

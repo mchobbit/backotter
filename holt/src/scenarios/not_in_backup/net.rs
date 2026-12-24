@@ -355,11 +355,10 @@ impl<'t> Backup<'t> {
     fn of(v: &Value, was: &'t Table) -> Self {
         let sources = v.arr_at(&["storage", "backup_sources"]).iter();
         let sources = sources.filter_map(|s| s.get_str("from"));
-        let mut mounts = v.arr_at(&["storage", "mounts"]).iter();
         Self {
             was,
             sources: sources.map(str::to_string).collect(),
-            is_older: mounts.all(|e| e.get("covered_by").is_none()),
+            is_older: crate::covered::is_older(v),
         }
     }
 
@@ -901,6 +900,23 @@ fn no_file_goes_elsewhere_in_silence() {
         assert!(faults.is_empty(), "{}", shown(i, &faults, &fstab, &was, &b));
         let is_astray = |n: &String| n.contains(" is made anew, but what the backup has of it ");
         warned += usize::from(b.notes.iter().any(is_astray));
+        // The sizes of the filesystems, whatever they are, change none of it.
+        if i % 5 == 1 {
+            let sizes = [
+                ("sdk1", 5),
+                ("sdl1", 9_000_000),
+                ("sdm1", 60),
+                ("sdn1", 1),
+                ("nfs4", 7),
+            ];
+            let of = |v: &Value| last_notes(&planned_with(v, &["--repo", "/r"]));
+            assert_eq!(
+                of(&sized(&v, &sizes)),
+                of(&v),
+                "{}",
+                shown(i, &[], &fstab, &was, &b)
+            );
+        }
         // An older dump leaves some of that open, and shows no memory filesystem,
         // nor that one was moved.  What the last look says of the rest is so.
         if i % 5 == 0 && was.is_in_order() && was.0.iter().all(|m| m.files.0 != 't') {
@@ -1106,6 +1122,96 @@ fn files_at_an_unmounted_fstab_place_are_said() {
             assert_eq!(last_notes(&b), says, "{mounts:?}{:#?}", b.notes);
         }
     }
+}
+
+/// V with a size for each entry of `storage.mounts` but the root's that OF has
+/// one of, in MiB: by its device, or its type where it has none.
+fn sized(v: &Value, of: &[(&str, u64)]) -> Value {
+    let mut v = v.clone();
+    for_mounts(&mut v, |e| {
+        let e_of = |k: &str| e.iter().find(|(x, _)| x == k).and_then(|(_, x)| x.as_str());
+        let name = e_of("device").or(e_of("fstype")).unwrap_or_default();
+        let size = of.iter().find(|(x, _)| *x == name).map(|(_, n)| n << 20);
+        if let Some(size) = size {
+            e.push(("size_bytes".into(), Value::from(size)));
+            e.push(("used_bytes".into(), Value::from(1_u64 << 20)));
+        }
+    });
+    v
+}
+
+/// A new dump that has nothing hidden says so (`covered_by_recorded`): the size of
+/// a filesystem that takes up little of its partition, or of a share, which has
+/// none, leaves nothing open.
+#[test]
+fn sizes_leave_nothing_open_in_a_new_dump() {
+    let t = machine();
+    let disk = |at| fstab_line(0x66, at);
+    let sizes = [
+        ("sda1", 60),
+        ("sdk1", 20),
+        ("sdl1", 20),
+        ("sdn1", 5),
+        ("nfs4", 9_000_000),
+    ];
+    let astray = |what: &str, goes: &str| {
+        format!(
+            "{what} is made anew, but what the backup has of it {goes}; to have that on it again, restore it there by hand afterwards"
+        )
+    };
+    let theirs = |what: &str, at: &str| {
+        format!(
+            "{what} gets files that aren't its own: what the backup has under {at}, of nas:/export/srv (nfs4), goes onto it"
+        )
+    };
+    let tmpfs = "tmpfs /srv tmpfs noauto 0 0\n".to_string();
+    for (fstab, mounts, says) in [
+        // A share was mounted where fstab has a disk, or above.
+        (disk("/srv"), &[('n', "/", "/srv")][..], vec![theirs(FIRST, "/srv")]),
+        (
+            disk("/srv/data"),
+            &[('n', "/", "/srv")],
+            vec![theirs(FIRST, "/srv/data (if anything)")],
+        ),
+        // The whole btrfs was, and one of its subvolumes has a line.
+        (
+            subvol_line("/@h", "/srv/data"),
+            &[('b', "/", "/mnt/x")],
+            vec![astray(
+                TOP,
+                "under /mnt/x/@h (if anything) is left out of the restore",
+            )],
+        ),
+        // A disk was, twice, once where fstab has a memory filesystem.
+        (
+            tmpfs,
+            &[('k', "/", "/mnt/y"), ('k', "/", "/srv")],
+            vec!["sda1: WARNING: its ext4 gets files that aren't its own: what the backup has under /srv, of the ext4 \"first\" on sdk1, goes onto it".to_string()],
+        ),
+    ] {
+        let v = dump_with(&t, &(fstab, mounts));
+        let recorded = v.at(&["storage", "covered_by_recorded"]);
+        assert_eq!(recorded, Some(&Value::from(true)));
+        for v in [&v, &sized(&v, &sizes)] {
+            let b = planned(v);
+            assert!(b.problems.is_empty(), "{:?}", b.problems);
+            assert_eq!(last_notes(&b), says, "{mounts:?}{:#?}", b.notes);
+        }
+    }
+}
+
+/// Nor does the size of a share in an older one: there is no device to hold it
+/// against.
+#[test]
+fn a_shares_size_leaves_nothing_open_in_an_older_dump() {
+    let t = machine();
+    let layout = (fstab_line(0x66, "/srv"), &[('n', "/", "/srv")][..]);
+    let v = dump_with(&t, &layout);
+    let says = last_notes(&planned(&v));
+    assert_eq!(says.len(), 1, "{says:?}");
+    let older = unrecorded(&sized(&v, &[("nfs4", 9_000_000)]));
+    assert!(crate::covered::is_older(&older));
+    assert_eq!(last_notes(&planned(&older)), says);
 }
 
 /// What the backup has of one filesystem, or of a share, goes onto another that

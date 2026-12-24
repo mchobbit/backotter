@@ -400,7 +400,10 @@ hand, then `--only boot`.
   each has `covered_by`: null for the one that was seen, `seen` `all` for a
   hidden one that loses nothing.  Where no other mount has it, one that was
   seen, and mounted elsewhere too, has null if the order of the mounts makes
-  it look hidden (as `mount --move` can).  Of a dump older than that (2026-12-24)
+  it look hidden (as `mount --move` can).  `covered_by_recorded`, beside
+  `mounts` in `storage`, is true in every Linux dump that has looked for such
+  mounts: one without `covered_by` there wasn't hidden, or nothing is lost by
+  it.  Of an older dump, which has neither (before 2026-12-24),
   `load` takes the later one to have been on top, and says so ("as far as
   this older dump shows").  Where the backup is the system's own
   partitions (KDE Linux, Tiny Hat, Puppy, EasyOS, Ubuntu Core, ZimaOS,

@@ -331,7 +331,7 @@ fn guess(v: &Value, hidden: &Hidden) -> Vec<Found> {
     let entries = v.arr_at(&["storage", "mounts"]);
     let sources = v.arr_at(&["storage", "backup_sources"]);
     let mut out = Vec::new();
-    if entries.iter().any(|e| e.get("covered_by").is_some()) {
+    if !covered::is_older(v) {
         return out;
     }
     let is_one = |i: usize, e: &Value| {
@@ -411,10 +411,16 @@ fn looks_more_like(e: &Value, its: &Value, other: &Value) -> bool {
 
 /// Whether what was seen at E's place, an entry of dump V's `storage.mounts`,
 /// can be the filesystem on its device, by the size: that takes up most of it (a
-/// btrfs that keeps copies, a part).  None: the dump doesn't say.
+/// btrfs that keeps copies, a part).  None: the dump doesn't say, or has no
+/// device for it (a share, a ZFS dataset).
 fn fits(v: &Value, e: &Value) -> Option<bool> {
-    let devices = covered::devices(v, e).into_iter();
-    let rooms = devices.map(|d| find_device(v, d)?.get_u64("size_bytes"));
+    let devices = covered::devices(v, e);
+    if devices.is_empty() {
+        return None;
+    }
+    let rooms = devices
+        .into_iter()
+        .map(|d| find_device(v, d)?.get_u64("size_bytes"));
     let room: u64 = rooms.sum::<Option<u64>>()?;
     let part = if e.get_str("fstype") == Some("btrfs") {
         8

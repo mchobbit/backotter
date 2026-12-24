@@ -250,6 +250,11 @@ Read from the code, so the protocol is built on what's there.
   (statvfs, `df -Pk` on 32-bit).  The BSDs, illumos and Haiku record mounts
   with no size (`holt/src/other/`).  ZFS pool `allocated`/`free` are left
   out.  fit falls back to an ext superblock's free blocks.
+- `storage.covered_by_recorded` (2026-12-24, Linux only): true, in every dump
+  that has looked for mounts that another one hides (`covered_by` in the
+  entries of `storage.mounts`, holt/README.md).  `load` takes a dump with
+  neither for an older one, which doesn't tell what was hidden, and goes by the
+  order and the sizes of its mounts.
 - No keyboard: nothing in `holt/src` reads `vconsole.conf`,
   `/etc/default/keyboard` or any keymap file.  (Since RT10l the dump's
   `keyboard` section: `src/keyboard.rs`.)

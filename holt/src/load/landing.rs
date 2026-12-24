@@ -18,8 +18,8 @@
 //!     doesn't list (a memory filesystem), or that is no source of the backup (a
 //!     bind mount).  But the backup doesn't have there what that was over;
 //!   - of a mount that looks hidden by its place in the order, or by its size,
-//!     where the dump records of none what hid it, or that nothing did (an older
-//!     one does so);
+//!     where the dump is an older one, which doesn't record what hid any
+//!     (`covered::is_older`);
 //!   - of files in a directory that the system itself mounts something on, by
 //!     fstab: such a mount point is empty as a rule (`bare`).  But what was
 //!     mounted by hand over a directory above may have had files at its place.
@@ -593,7 +593,7 @@ impl<'a> Builder<'a> {
         let hidden = known.found.iter().map(|(i, _)| *i).chain(moved());
         let hidden: HashSet<&str> = hidden.map(|i| at(&entries[i])).collect();
         // (Nor does it tell of all that something may have hidden.)
-        let is_older = entries.iter().all(|e| e.get("covered_by").is_none());
+        let is_older = covered::is_older(&layout.v);
         let is_unsure = |e: &Value| {
             let i = entries.iter().position(|x| std::ptr::eq(x, e));
             let i = i.filter(|_| is_older && e.get_str("target") != Some("/"));

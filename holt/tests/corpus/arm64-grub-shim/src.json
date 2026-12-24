@@ -309,7 +309,8 @@
       }
     ],
     "crypttab": null,
-    "mdadm_conf": null
+    "mdadm_conf": null,
+    "covered_by_recorded": true
   },
   "boot": {
     "loader": {

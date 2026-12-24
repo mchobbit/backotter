@@ -81,18 +81,12 @@ fn run_cmd(c: &Cmd, log: &mut Option<std::fs::File>, sys: &Sys) -> Result<Vec<St
     if let Some(path) = &c.write {
         return write_file(path, c.stdin.as_deref().unwrap_or(""), c.private).map(|()| Vec::new());
     }
-    let read = || {
-        Aside::new(|mut p: Box<dyn Read + Send>| {
-            let mut b = Vec::new();
-            let _ = p.read_to_end(&mut b);
-            b
-        })
-    };
+    let (tx, rx) = std::sync::mpsc::channel::<Piece>();
     let no_thread = |e| no_thread(&c.argv[0], &e);
     let (feeder, out_r, err_r) = (
         feed(c).map_err(no_thread)?,
-        read().map_err(no_thread)?,
-        read().map_err(no_thread)?,
+        reader(false, tx.clone()).map_err(no_thread)?,
+        reader(true, tx).map_err(no_thread)?,
     );
     // A SIGTERM or SIGHUP to bko-holt from here on waits for the command
     // (crate::sys::catch_term_signals): passed on to it, then its masters
@@ -128,17 +122,47 @@ fn run_cmd(c: &Cmd, log: &mut Option<std::fs::File>, sys: &Sys) -> Result<Vec<St
         }
     };
     let feeder = feeder.map(|f| f.with(child.child.stdin.take()));
-    let out_r = out_r.with(child.child.stdout.take().map(|p| Box::new(p) as Box<dyn Read + Send>));
-    let err_r = err_r.with(child.child.stderr.take().map(|p| Box::new(p) as Box<dyn Read + Send>));
-    let waited = wait_passing_term(&mut child.child);
+    out_r.with(child.child.stdout.take());
+    err_r.with(child.child.stderr.take());
+    // Its standard output and error, and how many of the two are open.
+    let mut got = [Vec::new(), Vec::new()];
+    let mut open = got.len();
+    let mut silence = Silence::new();
+    let waited = wait_passing_term(&mut child.child, &mut || {
+        for (is_err, piece) in rx.try_iter() {
+            silence.broken();
+            match piece {
+                Some(p) => got[usize::from(is_err)].extend(p),
+                None => open -= 1,
+            }
+        }
+        if let Some(secs) = silence.due() {
+            let text = silent_text(c, secs);
+            log_line(log, &text);
+            eprintln!("bko-holt load: {text}");
+        }
+    });
     // Stopped: bko-holt dies here, its output unread (an orphan of the
     // command's may hold its pipes).
     term_stop(log, masters);
     let status = waited.map_err(|e| format!("{}: {e}", c.argv[0]))?;
+    let ended = Instant::now();
+    while open > 0 && !drained(ended, &silence) {
+        match rx.recv_timeout(DRAIN_POLL) {
+            Ok((is_err, Some(p))) => {
+                silence.broken();
+                got[usize::from(is_err)].extend(p);
+            }
+            Ok((_, None)) => open -= 1,
+            Err(std::sync::mpsc::RecvTimeoutError::Timeout) => {}
+            Err(std::sync::mpsc::RecvTimeoutError::Disconnected) => break,
+        }
+    }
+    let [stdout, stderr] = got;
     let out = std::process::Output {
         status,
-        stdout: out_r.join().ok().flatten().unwrap_or_default(),
-        stderr: err_r.join().ok().flatten().unwrap_or_default(),
+        stdout,
+        stderr,
     };
     let unfed = fed_error(feeder);
     log_line(log, &String::from_utf8_lossy(&out.stdout));
@@ -201,10 +225,77 @@ impl Drop for Running {
 /// before it gets SIGKILL.
 const TERM_GRACE: Duration = Duration::from_secs(10);
 
-/// Waits for CHILD, `run_cmd`'s command.  A SIGTERM or SIGHUP bko-holt took
-/// meanwhile (crate::sys::catch_term_signals) goes on to CHILD (alone: it
-/// shares bko-holt's process group), and SIGKILL after `TERM_GRACE`.
-fn wait_passing_term(child: &mut std::process::Child) -> std::io::Result<std::process::ExitStatus> {
+/// How long the pipes of a step that has ended are read on while nothing
+/// comes: what it wrote is in them by then, and what still holds one open is
+/// a program it left running (LVM's dmeventd, a FUSE driver), whose end
+/// load would wait for forever.
+const DRAIN: Duration = Duration::from_secs(3);
+
+/// The same, of a program that keeps writing.
+const DRAIN_MOST: Duration = Duration::from_secs(60);
+
+/// One wait for a step's output.
+const DRAIN_POLL: Duration = Duration::from_millis(100);
+
+/// Whether the pipes of a step that ENDED then are read enough.
+fn drained(ended: Instant, silence: &Silence) -> bool {
+    let t = ended.elapsed();
+    (t >= DRAIN && silence.since.elapsed() >= DRAIN) || t >= DRAIN_MOST
+}
+
+/// How long a step is without output before load says so, and each time as
+/// long again after that (5, 10, 20, 40 minutes...).
+const SILENT: Duration = Duration::from_secs(if cfg!(test) { 3 } else { 300 });
+
+/// How long a running step has written nothing.
+struct Silence {
+    since: Instant,
+    next: Duration,
+}
+
+impl Silence {
+    fn new() -> Self {
+        Self {
+            since: Instant::now(),
+            next: SILENT,
+        }
+    }
+
+    /// It wrote something.
+    fn broken(&mut self) {
+        *self = Self::new();
+    }
+
+    /// Its seconds, when it is time to say so.
+    fn due(&mut self) -> Option<u64> {
+        let t = self.since.elapsed();
+        (t >= self.next).then(|| {
+            self.next *= 2;
+            t.as_secs()
+        })
+    }
+}
+
+/// What load says of step C, SECS without output.  Nothing is wrong with it
+/// for that, and nothing is done to it.
+fn silent_text(c: &Cmd, secs: u64) -> String {
+    let what = c.why.clone().unwrap_or_else(|| c.argv.join(" "));
+    let what = plan::text_repo_redacted(what.lines().next().unwrap_or_default());
+    format!(
+        "no output for {} minutes, still running (a copy, a mkfs or a dd can be silent for hours): {}",
+        secs / 60,
+        jsonout::clipped(&what, 200)
+    )
+}
+
+/// Waits for CHILD, `run_cmd`'s command, with TICK at each look.  A SIGTERM
+/// or SIGHUP bko-holt took meanwhile (crate::sys::catch_term_signals) goes
+/// on to CHILD (alone: it shares bko-holt's process group), and SIGKILL
+/// after `TERM_GRACE`.
+fn wait_passing_term(
+    child: &mut std::process::Child,
+    tick: &mut dyn FnMut(),
+) -> std::io::Result<std::process::ExitStatus> {
     let pid = i32::try_from(child.id()).unwrap_or(0);
     let mut passed: Option<Instant> = None;
     let mut nap = Duration::from_millis(1);
@@ -224,6 +315,7 @@ fn wait_passing_term(child: &mut std::process::Child) -> std::io::Result<std::pr
                 _ => {}
             }
         }
+        tick();
         std::thread::sleep(nap);
         nap = (nap * 2).min(Duration::from_millis(10));
     }
@@ -584,11 +676,21 @@ fn logged_shell(c: &Cmd) -> String {
     }
 }
 
-/// One line of a child's output, from its standard output (false) or
-/// error (true); None at the end of that stream.
+/// A child's output as it comes, a line or a piece of one, from its
+/// standard output (false) or error (true); None at the end of that stream.
 type Piece = (bool, Option<Vec<u8>>);
 
-/// Reads what it is given a line at a time into TX, then says it ended.
+/// The line PIECE ends, of the stream whose unfinished line is REST; at the
+/// stream's end, what is left of one.
+fn line_of(rest: &mut Vec<u8>, piece: Option<Vec<u8>>) -> Option<Vec<u8>> {
+    let end = piece.is_none();
+    rest.extend(piece.unwrap_or_default());
+    (!rest.is_empty() && (end || rest.ends_with(b"\n"))).then(|| std::mem::take(rest))
+}
+
+/// Reads what it is given into TX, never more than a line at a time, then
+/// says it ended.  It reads on with nobody there to take it: a program a
+/// step left running would die of its next write.
 fn reader<R: Read + Send + 'static>(
     is_err: bool,
     tx: std::sync::mpsc::Sender<Piece>,
@@ -596,15 +698,17 @@ fn reader<R: Read + Send + 'static>(
     Aside::new(move |r: R| {
         let mut r = std::io::BufReader::new(r);
         loop {
-            let mut buf = Vec::new();
-            match r.read_until(b'\n', &mut buf) {
-                Ok(0) | Err(_) => break,
-                Ok(_) => {
-                    if tx.send((is_err, Some(buf))).is_err() {
-                        return;
-                    }
+            let n = match r.fill_buf() {
+                Ok([]) => break,
+                Ok(b) => {
+                    let n = b.iter().position(|c| *c == b'\n').map_or(b.len(), |i| i + 1);
+                    let _ = tx.send((is_err, Some(b[..n].to_vec())));
+                    n
                 }
-            }
+                Err(e) if e.kind() == std::io::ErrorKind::Interrupted => 0,
+                Err(_) => break,
+            };
+            r.consume(n);
         }
         let _ = tx.send((is_err, None));
     })
@@ -736,9 +840,15 @@ fn run_cmd_json_out(
     let target = if own_group { -pgid } else { pgid };
     hook::note(|h| h.child = (pgid > 0).then_some(target));
     let feeder = feeder.map(|f| f.with(child.stdin.take()));
-    let readers = [out_r.with(child.stdout.take()), err_r.with(child.stderr.take())];
+    out_r.with(child.stdout.take());
+    err_r.with(child.stderr.take());
     let stage = at.stage.name();
-    let mut open = readers.len();
+    // Each stream's line not ended yet, and how many of the two are open.
+    let mut rest = [Vec::new(), Vec::new()];
+    let mut open = rest.len();
+    // When the child was seen to have ended.
+    let mut ended: Option<Instant> = None;
+    let mut silence = Silence::new();
     // Standard output's lines in order, each marked when it is one of the
     // archiver's status lines; standard error as it came.
     let mut stdout: Vec<(Vec<u8>, bool)> = Vec::new();
@@ -767,8 +877,17 @@ fn run_cmd_json_out(
         );
     };
     while open > 0 {
-        match rx.recv_timeout(Duration::from_millis(100)) {
-            Ok((false, Some(l))) => {
+        let line = match rx.recv_timeout(DRAIN_POLL) {
+            Ok((is_err, p)) => {
+                silence.broken();
+                open -= usize::from(p.is_none());
+                line_of(&mut rest[usize::from(is_err)], p).map(|l| (is_err, l))
+            }
+            Err(std::sync::mpsc::RecvTimeoutError::Timeout) => None,
+            Err(std::sync::mpsc::RecvTimeoutError::Disconnected) => break,
+        };
+        match line {
+            Some((false, l)) => {
                 let st = if c.archiver {
                     jsonout::archiver_status(&String::from_utf8_lossy(&l))
                 } else {
@@ -784,7 +903,7 @@ fn run_cmd_json_out(
                 }
                 stdout.push((l, st.is_some()));
             }
-            Ok((true, Some(l))) => {
+            Some((true, l)) => {
                 if c.archiver {
                     if let Some((text, item)) =
                         jsonout::archiver_warning(&err_redacted(&l))
@@ -803,9 +922,7 @@ fn run_cmd_json_out(
                 }
                 stderr.extend_from_slice(&l);
             }
-            Ok((_, None)) => open -= 1,
-            Err(std::sync::mpsc::RecvTimeoutError::Timeout) => {}
-            Err(std::sync::mpsc::RecvTimeoutError::Disconnected) => break,
+            None => {}
         }
         if let Some(p) = pending {
             if sent.is_none_or(|t| t.elapsed() >= progress_every(t0.elapsed())) {
@@ -817,7 +934,7 @@ fn run_cmd_json_out(
         // To the archiver's own process group (or the archiver alone, in
         // load's group), never load's: load, which takes SIGINT as a stop
         // under --json, never gets this one.
-        if ev.stop_asked() && c.archiver && !signalled && pgid > 0 {
+        if ev.stop_asked() && c.archiver && !signalled && pgid > 0 && ended.is_none() {
             signalled = crate::sys::send_signal(target, crate::sys::SIGINT);
             let whom = if own_group {
                 "the archiver's process group"
@@ -826,10 +943,31 @@ fn run_cmd_json_out(
             };
             log_line(log, &format!("STOPPING: SIGINT to {whom} {pgid}"));
         }
+        if let Some(t) = ended {
+            // (SIGINT ends an archiver's shell at once, and the archiver
+            // when it has cleaned up: one still there is waited for.)
+            let cleaning_up = signalled && crate::sys::send_signal(target, 0);
+            if !cleaning_up && drained(t, &silence) {
+                break;
+            }
+        } else if let Ok(Some(_)) = child.try_wait() {
+            // (Its group's number may be another's from here on.)
+            hook::note(|h| h.child = None);
+            ended = Some(Instant::now());
+        } else if let Some(secs) = silence.due() {
+            log_line(log, &silent_text(c, secs));
+            ev.emit(
+                jsonout::event("silent")
+                    .set("stage", stage)
+                    .set("n", at.n)
+                    .set("secs", secs)
+                    .build(),
+            );
+        }
     }
-    for r in readers {
-        let _ = r.join();
-    }
+    let [out_rest, err_rest] = rest;
+    stdout.push((out_rest, false));
+    stderr.extend(err_rest);
     let waited = child.wait();
     hook::note(|h| h.child = None);
     let status = waited.map_err(|e| StepFail::of_text(format!("{prog}: {e}")))?;
@@ -6907,6 +7045,120 @@ mod tests {
         assert_eq!(r, Ok(vec!["b: warning: w".to_string()]));
         let (r, _, _) = stream(&t, &Cmd::new(&["/nonexistent/program"]), &|_| false);
         assert!(r.unwrap_err().text.starts_with("/nonexistent/program: "));
+    }
+
+    /// C run in both modes: its result, the log and the events (text
+    /// mode's: none).
+    fn both_modes(t: &Tree, c: &Cmd) -> [(Result<Vec<String>, String>, String, Vec<Value>); 2] {
+        let path = t.p("/both.log");
+        let mut log = Some(std::fs::File::create(&path).unwrap());
+        let text = run_cmd(c, &mut log, &Sys::host());
+        drop(log);
+        let text_log = std::fs::read_to_string(&path).unwrap();
+        let (r, evs, log) = stream(t, c, &|_| false);
+        [(text, text_log, Vec::new()), (r.map_err(|f| f.text), log, evs)]
+    }
+
+    /// A-MAJ-32, R-5: a program a step leaves running, with the step's
+    /// output pipes open, doesn't hold the restore.  What the step wrote is
+    /// all there, an unfinished line too, and its failure is its own.
+    #[test]
+    fn a_program_left_running_does_not_hold_the_run() {
+        let t = Tree::new("load-exec-daemon");
+        let ok = Cmd::new(&["sh", "-c", "sleep 40 & echo out; echo err >&2; printf 'last words'"]);
+        let bad = Cmd::new(&["sh", "-c", "sleep 40 & echo why >&2; exit 3"]);
+        let t0 = Instant::now();
+        for (r, log, _) in both_modes(&t, &ok) {
+            assert_eq!(r, Ok(Vec::new()));
+            assert!(log.contains("\nout\nlast words\nerr\n"), "{log}");
+        }
+        for (r, _, _) in both_modes(&t, &bad) {
+            assert_eq!(r, Err("sh failed (exit status: 3):\n    why".to_string()));
+        }
+        assert!(t0.elapsed() < Duration::from_secs(30), "{:?}", t0.elapsed());
+    }
+
+    /// And such a program goes on: its next write doesn't end it.
+    #[test]
+    fn a_program_left_running_can_write_on() {
+        let t = Tree::new("load-exec-daemon-writes");
+        for mode in 0..2 {
+            let mark = t.p(&format!("/alive{mode}"));
+            let script = format!("(sleep 5; echo late; : > {}) & exit 0", mark.display());
+            let c = Cmd::new(&["sh", "-c", &script]);
+            if mode == 0 {
+                assert_eq!(run_cmd(&c, &mut None, &Sys::host()), Ok(Vec::new()));
+            } else {
+                assert_eq!(stream(&t, &c, &|_| false).0, Ok(Vec::new()));
+            }
+            assert!(!mark.exists());
+            let t0 = Instant::now();
+            while !mark.exists() && t0.elapsed() < Duration::from_secs(20) {
+                std::thread::sleep(Duration::from_millis(50));
+            }
+            assert!(mark.exists());
+        }
+    }
+
+    /// An archiver told to stop, whose shell the same SIGINT ended, is
+    /// waited for while it cleans up, however silent.
+    #[test]
+    fn a_stopped_archiver_is_waited_for() {
+        let t = Tree::new("load-exec-stop-slow");
+        let (fake, mark) = (t.p("/slow-archiver"), t.p("/cleaned-up"));
+        std::fs::write(
+            &fake,
+            format!(
+                "trap 'sleep 5; : > {}; exit 130' INT\necho up >&2\nwhile :; do sleep 0.1; done\n",
+                mark.display()
+            ),
+        )
+        .unwrap();
+        let c = Cmd::new(&["sh", "-c", &format!("sh {}; echo after $?", fake.display())]).archiver();
+        let t0 = Instant::now();
+        let (r, _, log) = stream(&t, &c, &|_| t0.elapsed() > Duration::from_secs(1));
+        assert!(r.unwrap_err().stopped, "{log}");
+        assert!(mark.exists(), "{log}");
+    }
+
+    /// But not a program outside its process group that holds its pipes: one
+    /// the archiver left running (`ssh`'s master) doesn't hold the stop.
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn a_stop_is_not_held_by_a_program_left_running() {
+        let t = Tree::new("load-exec-stop-daemon");
+        let c = Cmd::new(&["sh", "-c", "setsid sleep 40 & while :; do sleep 0.1; done"]).archiver();
+        let t0 = Instant::now();
+        let (r, _, log) = stream(&t, &c, &|_| t0.elapsed() > Duration::from_secs(1));
+        assert!(r.unwrap_err().stopped, "{log}");
+        assert!(t0.elapsed() < Duration::from_secs(30), "{:?}", t0.elapsed());
+    }
+
+    /// R-5: a step long without output (`SILENT`, here 3 s) is said to be
+    /// running, and left to run; one that writes isn't spoken of.
+    #[test]
+    fn a_silent_step_is_said_to_run() {
+        let t = Tree::new("load-exec-silent");
+        let c = Cmd::new(&["sh", "-c", "sleep 7; echo done"]).why("the big copy");
+        for (r, log, evs) in both_modes(&t, &c) {
+            assert_eq!(r, Ok(Vec::new()));
+            assert!(
+                log.contains("still running (a copy, a mkfs or a dd can be silent for hours): the big copy\n")
+                    && log.contains("\ndone\n"),
+                "{log}"
+            );
+            assert!(evs.iter().all(|e| e.get_str("event") == Some("silent")
+                && e.get_str("stage") == Some("restore")
+                && e.get_u64("n") == Some(3)
+                && e.get_u64("secs") >= Some(3)));
+        }
+        let (_, evs, _) = stream(&t, &c, &|_| false);
+        assert!(!evs.is_empty());
+        let c = Cmd::new(&["sh", "-c", "i=0; while [ $i -lt 20 ]; do sleep 0.2; echo $i; i=$((i+1)); done"]);
+        for (r, log, evs) in both_modes(&t, &c) {
+            assert_eq!(r, Ok(Vec::new()));
+            assert!(!log.contains("still running") && evs.is_empty(), "{log}");
+        }
     }
 
     /// Under --json a private write's text never reaches the log: its size

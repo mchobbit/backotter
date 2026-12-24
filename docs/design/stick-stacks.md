@@ -467,9 +467,8 @@ Where it departs from the plan:
   `refused`, exit 1), not a `bko-holt-error`; bad arguments and
   `not_root` (new) are `bko-holt-error`, exit 2.
 - Refused for now: a partial VG (`vg_partial`), a multi-device btrfs with
-  a device missing, a seed's too, two built on one seed (`btrfs_unhandled`:
-  Linux mounts one at a time; one whose seeds are all here is opened, and
-  the seed counts as mounted with it, QA 66), IMSM and DDF md containers (`md_unhandled`).  A stale
+  a device missing, one built on a seed, here or not (`btrfs_unhandled`: the
+  layout can't record it), IMSM and DDF md containers (`md_unhandled`).  A stale
   md member (fewer events) is left out and named in `degraded`.
 - D3 is checked up front for every ext3/4, XFS and btrfs on the stack,
   mounted or not; D5 for LUKS2 from `luksDump --dump-json-metadata`, for
@@ -490,8 +489,8 @@ Where it departs from the plan:
   partitions, UUIDs and files (seen on real arrays).  So is a data array
   beside a system disk.  `--allow-uncovered` lists the other disk of that
   one instead, but not of an array that any part of the system's root is
-  on: a device of its btrfs or a seed device under that, a disk that its
-  LV is on, or a device of its ZFS pool.
+  on: a device of its btrfs, a disk that its LV is on, or a device of its
+  ZFS pool.
 - Those are disks whose superblocks name one array and that have a file
   system in common, at the same place, however much else differs (swap
   space doesn't count); and a spare, or a disk that is still being rebuilt
@@ -636,8 +635,7 @@ Review fixes (2026-12-08, after f676ca61's two reviews):
   path of its, as these open no other volume: the kernel numbers
   /dev/sda2 as it finds the disks, on the stick maybe in another order.
   One whose `root=` is /dev/mapper/NAME doesn't boot the system where it
-  calls the volume `/` is on otherwise, nor does one with its `root=` on
-  a seed device of the root's btrfs.  /etc/default/limine isn't read
+  calls the volume `/` is on otherwise.  /etc/default/limine isn't read
   at boot and may be left over: it doesn't give a volume here a name that
   an entry or a comment has for another, or crypttab for a disk that is
   gone, nor one where the entries that boot the system have another.

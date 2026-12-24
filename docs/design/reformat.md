@@ -54,14 +54,7 @@ In:
 Out, refused by `plan` with a reason:
 
 - a btrfs filesystem on more than one device (its RAID profile has no
-  equivalent).  One that had more devices, and has one here, is
-  converted (`load/seeds.rs`, 2026-12-24): one with a device missing, and
-  one built on a seed device, whose files go to its own device alone.  The
-  seed's is left empty, unless something else needs that a btrfs of its own,
-  and fstab's line that named the seed names the new one.  `plan` refuses
-  with the numbers (`data_wont_fit`) where the files, 5% and 16 MiB don't
-  fit the one device; where the backup leaves out some of its subvolumes,
-  that is a WARNING;
+  equivalent);
 - a filesystem on ZFS, or one of the other systems' (UFS, HAMMER2, BFS);
 - the ESP, and swap: they stay what they were;
 - a filesystem the boot loader reads, unless the target type is one that

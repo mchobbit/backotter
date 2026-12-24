@@ -1131,13 +1131,14 @@ fn stacked_stale_problem(
 
 impl Builder<'_> {
     /// Whether --accept-empty's DEV names a filesystem format makes anew
-    /// that was mounted nowhere when the dump was made, or a container the
-    /// dump found closed (`only_copy`'s).
+    /// that was mounted nowhere when the dump was made, a container the dump
+    /// found closed, or a btrfs's seed device (`only_copy`'s).
     pub(crate) fn accepts_unbacked(&self, dev: &str) -> bool {
         self.layout
             .content(dev)
             .is_some_and(|c| self.unbacked(dev, c).is_some_and(|(_, _, mounted)| !mounted))
             || self.closed_container(dev)
+            || super::seeds::is_seed(&self.layout.v, dev)
     }
 
     /// Whether SRC, a disk, partition or md array load makes, holds a
@@ -1287,15 +1288,7 @@ impl Builder<'_> {
                     .filter(|x| x != src),
             );
         }
-        // A seed device that stays by itself: the backup of what is built on
-        // it has its files, and `btrfs_seeds` says what it is made as.
-        let on_it = uuid
-            .filter(|_| ty == "btrfs")
-            .map_or_else(Vec::new, |u| super::seeds::built_on(&self.layout.v, &u));
-        if source_devices(self.layout)
-            .iter()
-            .any(|x| devs.contains(x) || on_it.contains(x))
-        {
+        if source_devices(self.layout).iter().any(|x| devs.contains(x)) {
             return None;
         }
         let mounted = devs

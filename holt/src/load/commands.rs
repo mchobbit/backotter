@@ -1500,7 +1500,6 @@ pub fn build(layout: &Layout, opts: &Options, mapping: &Mapping) -> Built {
         unbacked: vec![],
         closed: vec![],
         noauto_btrfs: BTreeMap::new(),
-        btrfs_left_out: BTreeMap::new(),
         left_empty_paths: vec![],
     };
     b.be_mounts = b.find_be_mounts();
@@ -1714,9 +1713,6 @@ pub(crate) struct Builder<'a> {
     /// its files, through another mount of the same btrfs (`btrfs_plans`,
     /// for load/unlisted.rs's note).
     pub(crate) noauto_btrfs: BTreeMap<String, (String, String)>,
-    /// How many subvolumes of each btrfs (its UUID) the backup has none of
-    /// (`btrfs_plans`), for whether its files fit (load/seeds.rs).
-    pub(crate) btrfs_left_out: BTreeMap<String, usize>,
     /// The fstab mount points (as in the restored system) on an NTFS or
     /// exFAT the format stage leaves empty, not mounted: the restore leaves
     /// out what the backup has under them (`left_empty_globs`).
@@ -8835,8 +8831,11 @@ impl Builder<'_> {
                 }
                 continue;
             };
-            self.unmounted_lv_note(&src, &c);
-            self.unbacked_note(&src, &c);
+            // (A seed device's files are in the backup: `btrfs_seeds`.)
+            if !super::seeds::is_seed(&self.layout.v, &src) {
+                self.unmounted_lv_note(&src, &c);
+                self.unbacked_note(&src, &c);
+            }
             let why = format!(
                 "{src}: {ty}{}",
                 s(&c, "label")
@@ -8998,7 +8997,7 @@ impl Builder<'_> {
                         .find(|f| s(f, "uuid").as_deref() == Some(uuid.as_str()))
                         .cloned()
                         .unwrap_or(Value::Null);
-                    let fs = self.btrfs_made(fs, &c);
+                    let (fs, _) = super::seeds::lowered(fs, &c);
                     let mut members: Vec<(u64, String, Option<Value>)> = vec![];
                     for m in fs
                         .get("devices")
@@ -9998,7 +9997,6 @@ impl Builder<'_> {
                     }
                 }
             }
-            let mut left_out = nm.len();
             if !nm.is_empty() {
                 subs.retain(|x| !nm.iter().any(|(p, _, _)| *p == x.path));
                 self.not_made.insert(
@@ -10046,12 +10044,6 @@ impl Builder<'_> {
                     },
                 )
                 .collect();
-            left_out += empty.len();
-            left_out += subs
-                .iter()
-                .filter(|x| unmounted.iter().any(|u| u.subvol == x.path) && !backed(&x.path))
-                .count();
-            self.btrfs_left_out.insert(uuid.clone(), left_out);
             if !empty.is_empty() {
                 let (s_, verb, its, it) = if empty.len() == 1 {
                     ("", "is", "its", "it")
@@ -13765,11 +13757,8 @@ impl Builder<'_> {
     /// files that name the old filesystems, before the initramfs and the
     /// loader are made from them; with CHECK, at the end, the initramfs read
     /// back for the new type's module, and what's left of the old type listed.
-    /// Before, for fstab's lines by a seed's UUID too (seeds.rs).
     fn rewrite_cmd(&self, check: bool) -> Option<Cmd> {
-        let mut seeds = super::seeds::renamed(&self.layout.v);
-        seeds.retain(|_| !check);
-        if self.opts.reformats.is_empty() && seeds.is_empty() {
+        if self.opts.reformats.is_empty() {
             return None;
         }
         let exe = std::env::current_exe()
@@ -13783,17 +13772,11 @@ impl Builder<'_> {
         if check {
             a.push("--check".into());
         }
-        for (old, new, _) in &seeds {
-            a.push("--fstab-uuid".into());
-            a.push(format!("{old}={new}"));
-        }
         for (m, ty) in &self.opts.reformats {
             a.push("--reformat".into());
             a.push(format!("{m}={ty}"));
         }
-        let why = if self.opts.reformats.is_empty() {
-            "fstab's lines by a seed device's UUID get that of the btrfs made of it"
-        } else if check {
+        let why = if check {
             "--reformat: the initramfs has the new type's module; what's left of the old type, listed"
         } else {
             "--reformat: fstab and the kernel command lines for the new filesystem"

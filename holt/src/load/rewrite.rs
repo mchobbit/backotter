@@ -1,10 +1,6 @@
-//! `bko-holt rewrite LAYOUT TARGET [--check] [--fstab-uuid OLD=NEW]...
-//! [--reformat MOUNT=TYPE]...` (not in the usage: run by load's boot stage,
-//! for --reformat as docs/design/reformat.md says).
-//!
-//! --fstab-uuid: the restored fstab's lines that name the filesystem OLD by
-//! its UUID, or are of OLD itself (/dev/sdb), name NEW by its UUID: a seed
-//! device's and the btrfs made of it (seeds.rs).
+//! `bko-holt rewrite LAYOUT TARGET [--check] --reformat MOUNT=TYPE...` (not
+//! in the usage: run by load's boot stage for --reformat, as
+//! docs/design/reformat.md says).
 //!
 //! Without --check: the restored system under TARGET has its files that
 //! name the old filesystems rewritten, each a small, exact edit, logged as
@@ -228,30 +224,6 @@ fn fstab_by(text: &str, c: &Change, auto: bool) -> Result<String, String> {
         return Err(format!("no {} line for {f} in it", c.from));
     }
     Ok(out)
-}
-
-/// The UUID fstab's SPEC names a filesystem by, if it does.
-pub(crate) fn by_uuid(spec: &str) -> Option<&str> {
-    ["UUID=", "/dev/disk/by-uuid/"]
-        .iter()
-        .find_map(|p| spec.strip_prefix(p))
-        .map(|u| u.trim_matches(['"', '\'']))
-}
-
-/// fstab with NEW for OLD in the lines that name the filesystem with that
-/// UUID by it, and UUID=NEW in those whose device is OLD.  All else stays
-/// byte for byte.
-pub fn fstab_uuid(text: &str, old: &str, new: &str) -> String {
-    text.split_inclusive('\n')
-        .map(|line| {
-            let spec = line.split_ascii_whitespace().next().unwrap_or_default();
-            match by_uuid(spec) {
-                Some(u) if u.eq_ignore_ascii_case(old) => line.replacen(u, new, 1),
-                None if spec == old => line.replacen(spec, &format!("UUID={new}"), 1),
-                _ => line.to_string(),
-            }
-        })
-        .collect()
 }
 
 /// A BLS entry: its `options` lines through `cmdline()`.
@@ -2124,31 +2096,19 @@ impl Run<'_> {
 }
 
 pub fn main(args: &[String]) -> u8 {
-    let usage = "usage: bko-holt rewrite LAYOUT TARGET [--check] [--fstab-uuid OLD=NEW]... [--reformat MOUNT=TYPE]...";
+    let usage = "usage: bko-holt rewrite LAYOUT TARGET [--check] --reformat MOUNT=TYPE...";
     let (mut pos, mut check, mut reformats) = (Vec::new(), false, Vec::new());
-    let mut uuids = Vec::new();
     let mut it = args.iter();
     while let Some(a) = it.next() {
         match a.as_str() {
             "--check" => check = true,
-            "--reformat" | "--fstab-uuid" => {
-                // (OLD may have a `=` of its own: PARTUUID=...)
-                let split = if a == "--reformat" {
-                    str::split_once
-                } else {
-                    str::rsplit_once
-                };
-                let Some((x, y)) = it.next().and_then(|v| split(v, '=')) else {
+            "--reformat" => match it.next().and_then(|v| v.split_once('=')) {
+                Some((m, t)) => reformats.push((m.to_string(), t.to_string())),
+                None => {
                     eprintln!("{usage}");
                     return 2;
-                };
-                let pair = (x.to_string(), y.to_string());
-                if a == "--reformat" {
-                    reformats.push(pair);
-                } else {
-                    uuids.push(pair);
                 }
-            }
+            },
             s => pos.push(s.to_string()),
         }
     }
@@ -2167,9 +2127,6 @@ pub fn main(args: &[String]) -> u8 {
                 return 2;
             }
         };
-    // As `load::run` has it.
-    let mut layout = layout;
-    super::seeds::merged(&mut layout);
     let r = reformat::work_out(&layout, &reformats);
     if !r.problems.is_empty() {
         for p in &r.problems {
@@ -2189,10 +2146,6 @@ pub fn main(args: &[String]) -> u8 {
         log: String::new(),
         errors: Vec::new(),
     };
-    for (old, new) in uuids.iter().filter(|_| !check) {
-        let fstab = run.at("/etc/fstab");
-        run.edit(&fstab, |t| Ok(fstab_uuid(t, old, new)));
-    }
     for c in &r.changes {
         if check {
             run.check_initramfs(c, &layout);
@@ -2250,55 +2203,6 @@ UUID=1b64a017-659b-4484-bf36-b97f639c3c35 /home          btrfs   subvol=/@home,n
 UUID=1b64a017-659b-4484-bf36-b97f639c3c35 /var/cache     btrfs   subvol=/@cache,noatime,compress=zstd 0 0\n\
 UUID=1b64a017-659b-4484-bf36-b97f639c3c35 /var/log       btrfs   subvol=/@log,noatime,compress=zstd 0 0\n\
 tmpfs                                     /tmp           tmpfs   defaults,noatime,mode=1777 0 0\n";
-
-    /// A seed's UUID in fstab becomes that of the btrfs made of it: in the
-    /// lines that name it, however they do, and nowhere else.
-    #[test]
-    fn fstab_lines_by_another_uuid() {
-        const OLD: &str = "2b26e02d-a977-465f-a82e-3a8bd167787b";
-        const NEW: &str = "aa85a81f-bb6b-4fdb-84eb-b84cab324975";
-        let of = |u: &str| {
-            format!(
-                "# UUID={OLD} was /srv\n\
-\tUUID={u}  /srv\tbtrfs  defaults 0 0 # {OLD}\n\
-UUID=\"{u}\" /a btrfs subvol=a 0 0\n\
-/dev/disk/by-uuid/{u} /b\\040c btrfs ro 0 0\n\
-PARTUUID={OLD} /d ext4 defaults 0 2\n\
-LABEL=seedy /e btrfs noauto 0 0\n\
-UUID={u} /f btrfs x-systemd.requires={OLD} 0 0"
-            )
-        };
-        assert_eq!(fstab_uuid(&of(OLD), OLD, NEW), of(NEW));
-        let upper = of(&OLD.to_uppercase());
-        assert_eq!(fstab_uuid(&upper, OLD, NEW), of(NEW));
-        // Run again: as it is.
-        assert_eq!(fstab_uuid(&of(NEW), OLD, NEW), of(NEW));
-        let dev = |x: &str| format!("# /dev/vdc\n {x}\t/srv btrfs ro 0 0\n/dev/vdc1 /b ext4 ro\n");
-        for old in ["/dev/vdc", "PARTUUID=1c2d-01"] {
-            let by = format!("UUID={NEW}");
-            assert_eq!(fstab_uuid(&dev(old), old, NEW), dev(&by));
-            assert_eq!(fstab_uuid(&dev(&by), old, NEW), dev(&by));
-        }
-
-        let d = crate::testutil::TempDir::new("holt-fstab-uuid");
-        let at = |f: &str| d.path().join(f).to_string_lossy().into_owned();
-        std::fs::create_dir_all(at("t/etc")).unwrap();
-        std::fs::write(at("l.json"), "{}").unwrap();
-        std::fs::write(at("t/etc/fstab"), of(OLD)).unwrap();
-        let go = |more: &[&str]| {
-            let mut a = vec![at("l.json"), at("t")];
-            a.extend(["--fstab-uuid".to_string(), format!("{OLD}={NEW}")]);
-            a.extend(more.iter().map(ToString::to_string));
-            main(&a)
-        };
-        let text = || std::fs::read_to_string(at("t/etc/fstab")).unwrap();
-        assert_eq!((go(&["--check"]), text()), (0, of(OLD)));
-        assert_eq!((go(&[]), text()), (0, of(NEW)));
-        assert_eq!((go(&[]), text()), (0, of(NEW)));
-        // A restore of the data disks alone has no fstab.
-        std::fs::remove_file(at("t/etc/fstab")).unwrap();
-        assert_eq!(go(&[]), 0);
-    }
 
     #[test]
     fn fstab_of_endeavouros() {

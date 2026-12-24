@@ -2192,6 +2192,122 @@ fn a_btrfs_on_a_mounted_thin_origin_keeps_its_snapshot_raw() {
     assert!(p.contains(&twins), "{p:#?}");
 }
 
+/// A btrfs mounted at /srv whose seed device is a thin snapshot: that is a
+/// raw volume, so the seed comes back as it was, from its image, and the
+/// btrfs is made on its own LV.  Nothing to ask or to warn of in the dump.
+#[test]
+fn a_btrfs_on_a_seed_that_is_a_raw_volume() {
+    use super::btrfs_seed::{SEED, SPROUT, device_of};
+    let node = |lv: &str| format!("/dev/mapper/qubes_dom0-{}", lv.replace('-', "--"));
+    let snap = "vm-fedora-44-xfce-private";
+    let (t, r) = host();
+    let (sd, on) = (dm_of(snap), dm_of(VAULT));
+    let old = std::fs::read_to_string(t.p("/proc/self/mountinfo")).unwrap();
+    let seed = device_of(2048 * MIB, SEED, 1, 1, 40 * MIB, true);
+    let sprout = device_of(2048 * MIB, SPROUT, 2, 2, 60 * MIB, false);
+    t.file(&format!("/dev/{sd}"), &seed)
+        .file(&format!("/dev/{on}"), &sprout)
+        .file(&format!("/sys/fs/btrfs/{SPROUT}/devices/{sd}"), "")
+        .file(&format!("/sys/fs/btrfs/{SPROUT}/devices/{on}"), "")
+        .file(&format!("/sys/block/{on}/size"), format!("{}\n", 4 * MIB))
+        .dir("/srv")
+        .file(
+            "/proc/self/mountinfo",
+            format!(
+                "{old}30 26 0:52 / /srv rw,relatime shared:5 - btrfs {} rw,subvol=/\n",
+                node(VAULT)
+            ),
+        );
+    let fstab = std::fs::read_to_string(t.p("/etc/fstab")).unwrap_or_default();
+    t.file(
+        "/etc/fstab",
+        format!("{fstab}UUID={SPROUT} /srv btrfs defaults 0 0\n"),
+    );
+    let v = run(&t, true, r);
+    assert!(raw_lvs(&v).iter().any(|l| l == snap));
+    let fs = arr(&v, &["storage", "btrfs"]).iter();
+    let has: Vec<String> = fs
+        .filter_map(|f| f.get("seeds").map(Value::compact))
+        .collect();
+    assert_eq!(has, [format!(r#"[{{"uuid":"{SEED}","device":"{sd}"}}]"#)]);
+    let w = warning_texts(&v);
+    assert!(!w.iter().any(|w| w.contains("seed device")), "{w:#?}");
+    let b = qubes_plan(&loadable(&v));
+    assert!(b.problems.is_empty(), "{:#?}", b.problems);
+    let n: Vec<_> = b.notes.iter().filter(|n| n.contains("seed")).collect();
+    assert!(
+        n.len() == 1 && n[0].contains("which comes back as it was, from its image"),
+        "{n:#?}"
+    );
+    let all: Vec<String> = Stage::WRITING
+        .into_iter()
+        .flat_map(|st| b.stage(st))
+        .map(|c| c.argv.join(" "))
+        .collect();
+    let mkfs: Vec<_> = all.iter().filter(|l| l.starts_with("mkfs.btrfs")).collect();
+    assert!(
+        mkfs.len() == 1
+            && mkfs[0].contains(SPROUT)
+            && mkfs[0].ends_with(&format!(" {}", node(VAULT))),
+        "{mkfs:#?}"
+    );
+    let image = format!(" {}; ", node(snap));
+    assert!(
+        all.iter()
+            .any(|l| l.contains("raw-write") && l.contains(&image)),
+        "{all:#?}"
+    );
+}
+
+/// A btrfs on raw volumes alone isn't made by load, so none of the plan's
+/// words for one with fewer devices, too small or a seed are for it.
+#[test]
+fn a_btrfs_on_raw_volumes_is_not_judged_as_made() {
+    use super::btrfs_seed::{OTHER, SEED, SPROUT, device_of};
+    let (one, two) = ("vm-fedora-44-xfce-private", "vm-debian-13-xfce-private");
+    let quiet = |imgs: &[(&str, Vec<u8>)], mib: usize, seeds: bool| {
+        let (t, r) = host();
+        for (lv, img) in imgs {
+            t.file(&format!("/dev/{}", dm_of(lv)), img);
+        }
+        let mut v = run(&t, true, r);
+        for (lv, _) in imgs {
+            assert!(raw_lvs(&v).iter().any(|l| l == lv), "{lv}");
+            let mut all = arr(&v, &["storage", "dm_devices"]).iter();
+            let i = all.position(|d| s(d, &["name"]) == dm_of(lv)).unwrap();
+            let at = ["storage", "dm_devices", &i.to_string(), "size_bytes"];
+            set_in(&mut v, &at, Value::Int((mib * MIB) as i64));
+        }
+        if seeds {
+            let mut all = arr(&v, &["storage", "btrfs"]).iter();
+            let i = all.position(|f| s(f, &["uuid"]) == SPROUT).unwrap();
+            let on = format!(r#"[{{"uuid":"{SEED}","device":"{}"}}]"#, dm_of(one));
+            let Some(Value::Arr(a)) = v.at_mut(&["storage", "btrfs"]) else {
+                unreachable!()
+            };
+            a[i].put("seeds", crate::json::parse(&on).unwrap());
+        }
+        let b = qubes_plan(&loadable(&v));
+        assert!(b.problems.is_empty(), "{:#?}", b.problems);
+        let of = |n: &&String| {
+            [SEED, SPROUT, OTHER].iter().any(|u| n.contains(u)) || n.contains("seed device")
+        };
+        let n: Vec<_> = b.notes.iter().filter(of).collect();
+        assert!(n.is_empty(), "{n:#?}");
+    };
+    for mib in [64, 2048] {
+        let dev = |fsid, id, n, seed| device_of(mib * MIB, fsid, id, n, 9 * MIB, seed);
+        quiet(&[(one, dev(OTHER, 1, 2, false))], mib, false);
+        quiet(&[(one, dev(SEED, 1, 1, true))], mib, false);
+        let both = [
+            (one, dev(SEED, 1, 1, true)),
+            (two, dev(SPROUT, 2, 2, false)),
+        ];
+        quiet(&both, mib, false);
+        quiet(&both, mib, true);
+    }
+}
+
 /// audit b1 btrfs-thin rerun: fstab mounts the btrfs on the thin origin by
 /// its UUID, which the idle thin snapshot holds too, and udev's by-uuid
 /// link points to the snapshot (its activation, the dump's own, came

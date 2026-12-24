@@ -497,7 +497,9 @@ Rebuilds the disks LAYOUT.json (from `bko-holt dump`) describes, in stages:
                     mounted nowhere when the dump was made, so not in the
                     backup, whose only copy a target holds now (the
                     source's own disk): made anew, empty, rather than being
-                    a problem.  Or a device of an exported ZFS pool with an
+                    a problem.  Or the seed device a btrfs is built on: it
+                    comes back empty, and all the files go to the btrfs's
+                    own device.  Or a device of an exported ZFS pool with an
                     imported pool's name but another GUID (not in the
                     backup) whose label a target this run wipes holds now:
                     erased with the rest, rather than being a problem.  Or a
@@ -1209,10 +1211,6 @@ fn run_raw(opts: &Options, layout_text: &str, sys: &Sys) -> (u8, String, String)
             );
         }
     };
-    // A btrfs on seed devices: every stage works from the one a restore makes
-    // of it (seeds.rs), --reformat, which takes some apart again, too.
-    let mut json = json;
-    seeds::merged(&mut json);
     // --reformat: every stage works from the edited layout (reformat.rs).
     let json = if opts.reformats.is_empty() {
         json

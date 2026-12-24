@@ -2297,7 +2297,9 @@ The codes come from two places.  bko-holt's are for `holt-json.md` (D12):
   `only_copy` can't say that it is there (2026-12-22), nor does the
   question: with `unread` it is "Erase what can't be read?" and gives the
   reason, with `undated` it says that an earlier restore may have made
-  what is there.  A yes
+  what is there.  With `seed_of`, a btrfs's seed device, it is "Leave the
+  seed device empty?": the files are in the backup, and go to the drive
+  that was added.  A yes
   passes `--accept-empty DEV` from then on; Review plans again and lists
   it under Changes.  No fix for an `fs_unrecognised` whose `mount` is
   `/`, which bko-holt can't leave out, nor for a `dev` already accepted.

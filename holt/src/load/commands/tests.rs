@@ -8108,7 +8108,6 @@ fn leap16_uefi_grub_through_shim() {
         unbacked: vec![],
         closed: vec![],
         noauto_btrfs: BTreeMap::new(),
-        btrfs_left_out: BTreeMap::new(),
         left_empty_paths: vec![],
     };
     assert_eq!(b.bootloader_id(), "opensuse");
@@ -11091,7 +11090,6 @@ fn zfs_create_time_properties() {
         unbacked: vec![],
         closed: vec![],
         noauto_btrfs: BTreeMap::new(),
-        btrfs_left_out: BTreeMap::new(),
         left_empty_paths: vec![],
     };
     let props = b.ds_props(&ds, false);
@@ -12077,7 +12075,6 @@ fn vg_plan_fitted(vg: &Value, fitted: &[&str]) -> (Vec<String>, Vec<Cmd>) {
         unbacked: vec![],
         closed: vec![],
         noauto_btrfs: BTreeMap::new(),
-        btrfs_left_out: BTreeMap::new(),
         left_empty_paths: vec![],
     };
     let mut out = vec![];

@@ -226,8 +226,9 @@ pub(crate) struct LostPv {
     /// The PV's name in the group's metadata; or, where the dump has none
     /// of the group's PVs and so not the group, its LVs' devices.
     pv: Result<String, Vec<String>>,
-    /// The disks with a GPT and no partition it may be on.
-    disks: Vec<String>,
+    /// The disks and md arrays with a GPT and no partition it may be on, each
+    /// with what it is ("disk", "array").
+    on: Vec<(String, &'static str)>,
     /// An LV of the group is on them, rather than the size LVM has for the
     /// PV being theirs.
     sure: bool,
@@ -251,18 +252,25 @@ impl LostPv {
         let gone = format!(
             "attach the disk it is on, or, if that is gone for good, take it out of the group on the source (`vgreduce --removemissing {g}`)"
         );
-        if self.disks.is_empty() {
+        if self.on.is_empty() {
             return gone;
         }
-        let clear: Vec<String> = self.disks.iter().map(|d| clear_table(d, "disk")).collect();
+        let clear: Vec<String> = self.on.iter().map(|(d, t)| clear_table(d, t)).collect();
+        // "the disk sdb or sdc", "the disk sdb or the array md0".
+        let of = |thing: &str| {
+            let on = self.on.iter().filter(|(_, t)| *t == thing);
+            let on: Vec<&str> = on.map(|(d, _)| d.as_str()).collect();
+            (!on.is_empty()).then(|| format!("the {thing} {}", on.join(" or ")))
+        };
+        let on: Vec<String> = ["disk", "array"].into_iter().filter_map(of).collect();
         let (is, or) = if self.sure {
             ("is", String::new())
         } else {
             ("may be", format!("; or, if it isn't there, {gone}"))
         };
         format!(
-            "it {is} on the disk {}, which has a GPT with no partition, an older one's remains, so the dump has that table and not the PV: {}{or}",
-            self.disks.join(" or "),
+            "it {is} on {}, which has a GPT with no partition, an older one's remains, so the dump has that table and not the PV: {}{or}",
+            on.join(" or "),
             clear.join("; or ")
         )
     }
@@ -272,11 +280,13 @@ impl LostPv {
 /// a group in a raw volume, whose bytes come back with it: load asks
 /// `Builder::in_raw_volumes`.
 pub(crate) fn lost_pvs(v: &Value) -> Vec<LostPv> {
-    let disks = arr(v, &["storage", "disks"]);
+    let disks = arr(v, &["storage", "disks"]).iter().map(|d| (d, "disk"));
+    let arrays = arr(v, &["storage", "md_arrays"]).iter();
+    let wholes: Vec<(&Value, &'static str)> = disks.chain(arrays.map(|d| (d, "array"))).collect();
     let dms = arr(v, &["storage", "dm_devices"]);
     let vgs = arr(v, &["storage", "lvm", "volume_groups"]);
-    let table_only = |d: &&Value| {
-        s(d, "kind").is_none_or(|k| k == "disk")
+    let table_only = |d: &Value| {
+        s(d, "kind").is_none_or(|k| matches!(k, "disk" | "md"))
             && d.at(&["partition_table", "type"]).and_then(Value::as_str) == Some("gpt")
             && d.get("content").is_none_or(Value::is_null)
             && arr(d, &["partitions"]).is_empty()
@@ -290,10 +300,10 @@ pub(crate) fn lost_pvs(v: &Value) -> Vec<LostPv> {
         let mut lvs = dms.iter().filter(|d| of(d).as_deref() == Some(vg));
         lvs.any(|d| arr(d, &["slaves"]).iter().any(|x| x.as_str() == Some(disk)))
     };
-    let names = |f: &dyn Fn(&Value, &str) -> bool| -> Vec<String> {
-        let fit = disks.iter().filter(table_only);
-        let fit = fit.filter_map(|d| s(d, "name").filter(|n| f(d, n)));
-        fit.map(str::to_string).collect()
+    let names = |f: &dyn Fn(&Value, &str) -> bool| -> Vec<(String, &'static str)> {
+        let fit = wholes.iter().filter(|(d, _)| table_only(d));
+        let fit = fit.filter_map(|(d, t)| Some((s(d, "name").filter(|n| f(d, n))?, *t)));
+        fit.map(|(n, t)| (n.to_string(), t)).collect()
     };
     let mut out = Vec::new();
     for vg in vgs {
@@ -306,7 +316,7 @@ pub(crate) fn lost_pvs(v: &Value) -> Vec<LostPv> {
             let mut on = names(&|_, n| under(name, n));
             let size = pv.get_u64_lenient("dev_size_bytes");
             let same = |d: &Value| size.is_some() && d.get_u64_lenient("size_bytes") == size;
-            let sized = names(&|d, n| same(d) && (on.is_empty() || on.iter().any(|x| x == n)));
+            let sized = names(&|d, n| same(d) && (on.is_empty() || on.iter().any(|x| x.0 == n)));
             let sure = !on.is_empty();
             if !sized.is_empty() {
                 on = sized;
@@ -314,7 +324,7 @@ pub(crate) fn lost_pvs(v: &Value) -> Vec<LostPv> {
             out.push(LostPv {
                 vg: name.to_string(),
                 pv: Ok(s(pv, "name").unwrap_or("(unnamed)").to_string()),
-                disks: on,
+                on,
                 sure,
             });
         }
@@ -332,7 +342,7 @@ pub(crate) fn lost_pvs(v: &Value) -> Vec<LostPv> {
             None => out.push(LostPv {
                 vg,
                 pv: Err(vec![lv]),
-                disks: on,
+                on,
                 sure: true,
             }),
         }
@@ -340,9 +350,10 @@ pub(crate) fn lost_pvs(v: &Value) -> Vec<LostPv> {
     out
 }
 
-/// The disks `lost_pvs` names.
+/// The disks and md arrays `lost_pvs` names.
 pub(crate) fn disks_of_lost_pvs(v: &Value) -> Vec<String> {
-    lost_pvs(v).into_iter().flat_map(|p| p.disks).collect()
+    let on = lost_pvs(v).into_iter().flat_map(|p| p.on);
+    on.map(|(n, _)| n).collect()
 }
 
 /// `dump`'s warnings for the report V.
@@ -386,7 +397,7 @@ impl Builder<'_> {
                         "{}, so load can't make the group again: the restore would stop there with the disks wiped; {}; then dump and back up again{}",
                         p.says(),
                         p.way(),
-                        if p.disks.is_empty() { "" } else { newer(&self.layout.v) }
+                        if p.on.is_empty() { "" } else { newer(&self.layout.v) }
                     ),
                 )
                 .with("vg", vg),

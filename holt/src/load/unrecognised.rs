@@ -61,6 +61,8 @@ pub(crate) struct Named {
     /// A GELI provider that wasn't attached at dump time: what is on it
     /// isn't known.
     pub detached: bool,
+    /// An md array, not a disk (told apart only with `gpt`).
+    pub array: bool,
 }
 
 impl Named {
@@ -72,6 +74,20 @@ impl Named {
     /// A healthy partitioned disk, as far as the dump shows.
     fn partitioned(&self) -> bool {
         self.parts && self.unmounted
+    }
+
+    /// What to do about a `partitioned` one.
+    fn partitioned_fix(&self) -> &'static str {
+        if self.array {
+            NAME_NO_ARRAY
+        } else {
+            NAME_THE_PARTITION
+        }
+    }
+
+    /// What messages call it, with a `gpt`.
+    fn thing(&self) -> &'static str {
+        if self.array { "array" } else { "disk" }
     }
 
     /// "fstab mounts /data (ffs) from it".
@@ -86,7 +102,11 @@ impl Named {
 
     /// What the dump lacks.
     fn lacks(&self) -> &'static str {
-        if self.partitioned() {
+        if self.array && self.partitioned() {
+            "it has a GPT with partitions, and a dump looks for no filesystem on such an array itself"
+        } else if self.array && self.gpt {
+            "it has a GPT, an older one's remains most likely, so the dump has that table and nothing of what is on the array itself"
+        } else if self.partitioned() {
             "it has a GPT with partitions, and a dump looks for no filesystem on such a disk itself"
         } else if self.gpt {
             "it has a GPT, an older one's remains most likely, so the dump has that table and nothing of what is on the disk itself"
@@ -95,6 +115,10 @@ impl Named {
         }
     }
 }
+
+/// What to do about a `partitioned` array: load makes no partitions in one
+/// (`Builder::md_partitions`), so naming one of them is no way out.
+const NAME_NO_ARRAY: &str = "take the line out if it is left over, or, if there is a filesystem on the array itself, move its files to one on a disk's partition";
 
 /// What to do about a `partitioned` one.
 const NAME_THE_PARTITION: &str = "name the partition in that line if one is meant, take the line out if it is left over, or, if there is a filesystem on the disk itself, move its files to one on a partition";
@@ -206,16 +230,16 @@ fn blank(d: &Value, whole: bool) -> bool {
         && d.at(&["dm", "crypt_type"]).and_then(Value::as_str) != Some("PLAIN")
 }
 
-/// Whether the whole disk D has a GPT and nothing recognised on itself,
-/// which is what a dump has of a filesystem made over an older GPT whose
-/// backup copy is still there (`report::examine` looks for none on a GPT
-/// disk).  With partitions in the table (shown by the kernel still: a btrfs
+/// Whether the whole disk or md array D has a GPT and nothing recognised on
+/// itself, which is what a dump has of a filesystem made over an older GPT
+/// whose backup copy is still there (`report::examine` looks for none on a
+/// GPT disk).  With partitions in the table (shown by the kernel still: a btrfs
 /// leaves the primary copy alone) on Linux only, where a mount's device is
 /// the one it names.
 fn under_gpt(d: &Value, linux: bool) -> bool {
     let none = |k: &str| (arr(d, &[k])).is_empty();
     d.get("content").is_some_and(Value::is_null)
-        && s(d, "kind").is_none_or(|k| k == "disk")
+        && s(d, "kind").is_none_or(|k| matches!(k, "disk" | "md"))
         && !crate::rawpart::unmapped_kind(d)
         && d.at(&["partition_table", "type"]).and_then(Value::as_str) == Some("gpt")
         && (linux || none("partitions") && none("label_partitions"))
@@ -268,7 +292,9 @@ pub(crate) fn named(v: &Value) -> Vec<Named> {
         let whole = arr(v, &["storage", "disks"])
             .iter()
             .any(|x| s(x, "name") == Some(dev));
-        let gpt = whole && !gnome && device_in(v, dev).is_some_and(|d| under_gpt(d, linux));
+        let array = is_array(v, dev);
+        let gpt =
+            (whole || array) && !gnome && device_in(v, dev).is_some_and(|d| under_gpt(d, linux));
         let Some(d) = device_in(v, dev).filter(|d| gpt || blank(d, whole)) else {
             return;
         };
@@ -282,7 +308,7 @@ pub(crate) fn named(v: &Value) -> Vec<Named> {
         } else {
             has_option(e, &["noauto", "nofail"])
         };
-        if whole && by == By::Fstab && skipped {
+        if (whole || gpt) && by == By::Fstab && skipped {
             return;
         }
         if let Some(n) = out.iter_mut().find(|n| n.dev == dev) {
@@ -306,6 +332,7 @@ pub(crate) fn named(v: &Value) -> Vec<Named> {
                     .any(|k| !arr(d, &[k]).is_empty()),
             unmounted: by == By::Fstab,
             detached: d.get("attached").and_then(Value::as_bool) == Some(false),
+            array: gpt && array,
         });
     };
     for e in arr(v, &["storage", "fstab"]) {
@@ -464,6 +491,12 @@ pub(crate) fn unused(v: &Value) -> Vec<Unused> {
     out
 }
 
+/// Whether DEV is an md array of V.
+fn is_array(v: &Value, dev: &str) -> bool {
+    let arrays = arr(v, &["storage", "md_arrays"]);
+    arrays.iter().any(|a| s(a, "name") == Some(dev))
+}
+
 /// Whether DEV is a partition of an md array, which load never makes: its
 /// `md_partitions` decides about it, and `--accept-empty` answers nothing.
 fn on_md(v: &Value, dev: &str) -> bool {
@@ -560,15 +593,16 @@ pub(crate) fn dump_warnings(v: &Value) -> Vec<(String, Option<&'static str>)> {
                 return (text, accept);
             }
             let fix = if n.partitioned() {
-                NAME_THE_PARTITION.to_string()
+                n.partitioned_fix().to_string()
             } else if n.gpt {
                 // (Not to clear a table whose partitions may be in use.)
                 let clear = if n.parts {
                     String::new()
                 } else {
-                    format!("{}, or ", super::unmakeable::clear_table(&n.dev, "disk"))
+                    format!("{}, or ", super::unmakeable::clear_table(&n.dev, n.thing()))
                 };
-                format!("{clear}move those files to a filesystem on a partition")
+                let to = if n.array { "a disk's" } else { "a" };
+                format!("{clear}move those files to a filesystem on {to} partition")
             } else {
                 "move those files to a filesystem it can make".to_string()
             };
@@ -646,13 +680,15 @@ fn mkswap_names(spec: &str) -> String {
 }
 
 impl Builder<'_> {
-    /// A note for each whole disk being restored that was swap and has a
-    /// GPT with no partition: the dump has that table alone (`under_gpt`),
-    /// so the disk comes back as no swap.
+    /// A note for each whole disk and md array being restored that was swap
+    /// and has a GPT with no partition: the dump has that table alone
+    /// (`under_gpt`), so it comes back as no swap.
     fn swap_under_gpt(&mut self) {
         let v = &self.layout.v;
         let mut notes = Vec::new();
-        for d in arr(v, &["storage", "disks"]) {
+        let disks = arr(v, &["storage", "disks"]).iter().map(|d| (d, "disk"));
+        let arrays = arr(v, &["storage", "md_arrays"]).iter();
+        for (d, thing) in disks.chain(arrays.map(|d| (d, "array"))) {
             let Some(n) = s(d, "name").filter(|n| self.names.dev(n).is_some()) else {
                 continue;
             };
@@ -686,8 +722,9 @@ impl Builder<'_> {
             // with -f, the backup GPT at the disk's end), so the line would
             // name nothing still.
             let id = spec.map_or(String::new(), mkswap_names);
+            let dev = thing.to_uppercase();
             notes.push(format!(
-                "{n}: it was swap on the disk itself, over a GPT with no partition, so the dump has that table and not the swap: it comes back as no swap{names}: make it again before booting the restored system (`wipefs -a DISK`, which clears the table that mkswap alone leaves, then `mkswap {id}DISK`), or take its line out if it has one"
+                "{n}: it was swap on the {thing} itself, over a GPT with no partition, so the dump has that table and not the swap: it comes back as no swap{names}: make it again before booting the restored system (`wipefs -a {dev}`, which clears the table that mkswap alone leaves, then `mkswap {id}{dev}`), or take its line out if it has one"
             ));
         }
         self.notes.extend(notes);
@@ -727,7 +764,9 @@ impl Builder<'_> {
                 self.accepted.extend(asked);
                 self.unmade.insert(n.dev.clone());
                 let at = n.mounts.join(", ");
-                let line = if n.partitioned() {
+                let line = if n.array && n.partitioned() {
+                    "; the restored fstab still names it, so take the line out before booting the restored system".to_string()
+                } else if n.partitioned() {
                     "; the restored fstab still names it, so name the partition in that line (or take the line out) before booting the restored system".to_string()
                 } else if in_fstab {
                     format!(
@@ -754,7 +793,8 @@ impl Builder<'_> {
                 "; / can't be left out, so no flag allows this: move the system to a filesystem bko-holt load can make, then dump and back up again".to_string()
             } else if n.partitioned() {
                 format!(
-                    "; {NAME_THE_PARTITION}, then dump and back up again, or give --accept-empty {} to restore without that mount",
+                    "; {}, then dump and back up again, or give --accept-empty {} to restore without that mount",
+                    n.partitioned_fix(),
                     n.name
                 )
             } else {

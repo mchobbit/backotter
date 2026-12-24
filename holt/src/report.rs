@@ -2199,16 +2199,15 @@ fn warn_unshown(sys: &Sys, ctx: &Ctx<'_>) -> Vec<String> {
 /// the table gone the dump would have it, and load would refuse the layout.
 const CANT_MAKE: &str = "bko-holt load can't make that again: if anything on it is wanted, copy it to a filesystem that load makes";
 
-/// A warning for each disk that holds something as a whole under a GPT with
-/// no partition, an older one's remains most likely: OUT, the report, has
-/// that table alone (`examine`).  What is mounted from such a disk is
+/// A warning for each disk or md array that holds something as a whole under
+/// a GPT with no partition, an older one's remains most likely: OUT, the
+/// report, has that table alone (`examine`).  What is mounted from such a one is
 /// `unrecognised::named`'s to say, and a volume group's PV
 /// `unmakeable::lost_pvs`'.  (Not of an md member: its array is in
 /// the report and is made again, or `wholedisk` says that it isn't.  Nor of
 /// what an array that isn't started holds: started, it explains what is there.
-/// Nor of SAID, which `warn_unshown` has.)  Of an md array, only where a ZFS
-/// pool has it or may have it: `wholedisk::beside` leaves a pool's device to
-/// this one, whatever it is, and what else is on an array to `warn_unshown`.
+/// Nor of SAID, which `warn_unshown` has: what is in no use beside partitions
+/// that aren't shown, but for a pool's, `wholedisk::beside`.)
 fn warn_over_gpt(sys: &Sys, ctx: &Ctx<'_>, out: &Value, said: &[String]) {
     let named = crate::load::unrecognised::named(out);
     let pvs = crate::load::unmakeable::disks_of_lost_pvs(out);
@@ -2240,9 +2239,6 @@ fn warn_over_gpt(sys: &Sys, ctx: &Ctx<'_>, out: &Value, said: &[String]) {
             continue;
         }
         let pool = crate::wholedisk::in_pool(sys, d, &found);
-        if d.b.kind == Kind::Md && pool == Ok(None) {
-            continue;
-        }
         let thing = crate::wholedisk::thing(d);
         let at = ctx.mounts_of(sys, d);
         let at: Vec<&str> = at.iter().map(|m| m.target.as_str()).collect();

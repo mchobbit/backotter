@@ -1185,6 +1185,277 @@ fn a_pool_on_an_array_under_a_kept_table() {
     assert!(of(&w, "md0").is_empty(), "{w:?}");
 }
 
+/// What dump and load say of `sdb`, or of the array that has the same on it:
+/// the dump's warnings of it, which of them are refusals and what answers
+/// those, and the plan's problems and notes that name it; in the words for a
+/// disk.
+fn said_of(v: &Value, name: &str) -> Vec<String> {
+    let mut out = Vec::new();
+    let marks = refusals(v);
+    for w in warning_texts(v) {
+        let mark = marks.iter().find(|m| m.0 == w).map(|m| m.1.as_deref());
+        out.push(format!("dump, refused {mark:?}: {w}"));
+    }
+    let b = planned(v);
+    out.extend(
+        b.coded_problems()
+            .0
+            .iter()
+            .map(|p| format!("{:?}: {}", p.code, p.text)),
+    );
+    out.extend(b.notes.iter().map(|n| format!("note: {n}")));
+    // (Of the boot code in its MBR, load has a note for a disk alone.)
+    let its = |w: &String| w.contains(name) && !w.starts_with("note: BIOS GRUB: ");
+    let own = |w: &str| {
+        w.replace(name, "sdb")
+            .replace("the array md0", "the disk sdb")
+            .replace("array", "disk")
+            .replace("ARRAY", "DISK")
+            .replace("on a disk's partition", "on a partition")
+    };
+    out.iter().filter(|w| its(w)).map(|w| own(w)).collect()
+}
+
+/// An md array that is in use as something itself (mounted, swap, a PV) under
+/// a GPT that the dump keeps is warned of, marked and refused before the wipe,
+/// as a plain disk with the same on it; and so is what is on it in no use.
+#[test]
+fn an_array_under_a_kept_gpt_is_as_a_disk() {
+    let grub = |mut img: Vec<u8>| {
+        img[..440].copy_from_slice(&crate::bootcode::samples::grub2_boot_img(1)[..440]);
+        img[510..512].copy_from_slice(&[0x55, 0xaa]);
+        img
+    };
+    let on = |fs: &[u8], parts| {
+        let mut img = damaged(gpt(parts));
+        for (to, from) in img.iter_mut().zip(fs).skip(1024) {
+            *to |= from;
+        }
+        grub(img)
+    };
+    let ext = ext4(0x33, "data");
+    let mounted = "23 22 NO / /srv rw - ext4 /dev/DEV rw\n";
+    let fstab = "/dev/DEV /srv ext4 defaults 0 2\n";
+    let swaps = "Filename\tType\tSize\tUsed\tPriority\n/dev/DEV partition 8188 0 -2\n";
+    let refused = "it has a GPT, an older one's remains most likely, so the dump has that table and nothing of what is on the disk itself";
+    let idle = "is on the disk itself (not mounted), over a GPT with no partition here";
+    // What is on it, fstab, the mounts, the swaps, whether an LV is on it;
+    // words that are said, and whether the plan is refused.
+    let cases: Vec<(&str, Vec<u8>, &str, &str, &str, bool, &str, bool)> = vec![
+        (
+            "mounted, one listed",
+            on(&ext, 1),
+            fstab,
+            mounted,
+            "",
+            false,
+            refused,
+            true,
+        ),
+        (
+            "mounted, none listed",
+            on(&ext, 0),
+            fstab,
+            mounted,
+            "",
+            false,
+            refused,
+            true,
+        ),
+        (
+            "mounted, not in fstab",
+            on(&ext, 1),
+            "",
+            mounted,
+            "",
+            false,
+            refused,
+            true,
+        ),
+        (
+            "in fstab alone",
+            on(&ext, 0),
+            fstab,
+            "",
+            "",
+            false,
+            refused,
+            true,
+        ),
+        (
+            "nofail",
+            on(&ext, 0),
+            "/dev/DEV /srv ext4 nofail 0 2\n",
+            "",
+            "",
+            false,
+            refused,
+            true,
+        ),
+        (
+            "noauto",
+            on(&ext, 0),
+            "/dev/DEV /srv ext4 noauto 0 2\n",
+            "",
+            "",
+            false,
+            idle,
+            false,
+        ),
+        (
+            "swap",
+            on(&misc::sample::swap(2048, ""), 0),
+            "/dev/DEV none swap sw 0 0\n",
+            "",
+            swaps,
+            false,
+            "it comes back as no swap",
+            false,
+        ),
+        ("in no use", on(&ext, 0), "", "", "", false, idle, false),
+        (
+            "in no use, a good GPT",
+            old_btrfs(gpt(0)),
+            "",
+            "",
+            "",
+            false,
+            idle,
+            false,
+        ),
+        (
+            "a volume group's",
+            on(&lvm::sample::pv(512, 1 << 20), 0),
+            "/dev/mapper/vg0-root /srv ext4 defaults 0 2\n",
+            "23 22 253:0 / /srv rw - ext4 /dev/mapper/vg0-root rw\n",
+            "",
+            true,
+            "volume group vg0 (dm-0) isn't in the dump, nor is the PV it is on",
+            true,
+        ),
+    ];
+    for (what, img, fstab, mounts, swaps, lv, said, refuses) in &cases {
+        let dump = |dev: &str| {
+            let no = if dev == "md0" { "9:0" } else { "8:16" };
+            let own = |s: &str| s.replace("DEV", dev).replace("NO", no);
+            let t = machine("wholeitself-asdisk", &own(fstab), &own(mounts));
+            if dev == "md0" {
+                for (n, no) in [("sdb", "8:16"), ("sdc", "8:32")] {
+                    t.disk(n, no, &md_at(vec![0u8; SIZE], 4096), 512);
+                }
+                array(&t, "md0", "1.2", Some(img), &["sdb", "sdc"]);
+                t.file("/sys/block/md0/size", "16384\n");
+            } else {
+                t.disk("sdb", "8:16", img, 512);
+            }
+            if !swaps.is_empty() {
+                t.file("/proc/swaps", own(swaps));
+            }
+            if *lv {
+                t.disk("dm-0", "253:0", &ext, 512)
+                    .symlink("/dev/mapper/vg0-root", "../dm-0")
+                    .file("/sys/block/dm-0/dm/name", "vg0-root\n")
+                    .file(
+                        "/sys/block/dm-0/dm/uuid",
+                        format!("LVM-{}{}\n", "a".repeat(32), "b".repeat(32)),
+                    )
+                    .file(&format!("/sys/block/dm-0/slaves/{dev}"), "")
+                    .file(&format!("/sys/block/{dev}/holders/dm-0"), "");
+            }
+            run(&t, true, FakeRunner::default())
+        };
+        let (disk, array) = (dump("sdb"), dump("md0"));
+        let md = array.at(&["storage", "md_arrays", "0"]).unwrap();
+        let table = md.at(&["partition_table", "type"]);
+        assert_eq!(table, Some(&Value::from("gpt")), "{what}");
+        assert_eq!(md.get("content"), Some(&Value::Null), "{what}");
+        let of_array = said_of(&array, "md0");
+        assert_eq!(of_array, said_of(&disk, "sdb"), "{what}");
+        let has = of_array.iter().any(|w| w.contains(said));
+        assert!(has, "{what}: {of_array:#?}");
+        let b = planned(&array);
+        assert_eq!(!b.problems.is_empty(), *refuses, "{what}: {:?}", b.problems);
+        assert_eq!(!refusals(&array).is_empty(), *refuses, "{what}");
+        // --accept-empty takes the array's name, and leaves out its mount.
+        if *said == refused {
+            let args = ["l.json", "--accept-empty", "md0"].map(String::from);
+            let Ok(Parsed::Run(o)) = parse_args(&args) else {
+                panic!()
+            };
+            let l = Layout::from_json(array.clone()).unwrap();
+            let pairs = ["sda", "sdb", "sdc"].map(String::from);
+            let to = ["sdq", "sdr", "sds"].map(String::from);
+            let map = Mapping {
+                pairs: pairs.into_iter().zip(to).collect(),
+                ..Mapping::default()
+            };
+            let b = crate::load::commands::build(&l, &o, &map);
+            assert_eq!(b.problems, [""; 0], "{what}");
+            assert_eq!(on_md(&b), [""; 0], "{what}");
+        }
+    }
+}
+
+/// B's mounts of an md array.
+fn on_md(b: &Built) -> Vec<String> {
+    on(b, Stage::Mount, "/dev/md")
+}
+
+/// A healthy md array has nothing said of it that wasn't: a filesystem on it,
+/// partitions in it that are in use, or a new GPT with nothing in it.
+#[test]
+fn a_healthy_array_is_as_before() {
+    let mut parted = gpt(1);
+    let fs = ext4(0x33, "data");
+    parted[2048 * 512..2048 * 512 + fs.len()].copy_from_slice(&fs);
+    let mut plain = vec![0u8; SIZE];
+    plain[..fs.len()].copy_from_slice(&fs);
+    for (what, img, part, fstab, mounts, said) in [
+        (
+            "a filesystem",
+            &plain,
+            false,
+            "/dev/md0 /srv ext4 defaults 0 2\n",
+            "23 22 9:0 / /srv rw - ext4 /dev/md0 rw\n",
+            0,
+        ),
+        // (That its partitions don't come back was said before.)
+        (
+            "a partition",
+            &parted,
+            true,
+            "/dev/md0p1 /srv ext4 defaults 0 2\n",
+            "23 22 259:0 / /srv rw - ext4 /dev/md0p1 rw\n",
+            1,
+        ),
+        ("a partition in no use", &parted, true, "", "", 0),
+        ("a new GPT", &gpt(0), false, "", "", 0),
+    ] {
+        let t = machine("wholeitself-healthy", fstab, mounts);
+        for (n, no) in [("sdb", "8:16"), ("sdc", "8:32")] {
+            t.disk(n, no, &md_at(vec![0u8; SIZE], 4096), 512);
+        }
+        array(&t, "md0", "1.2", Some(img), &["sdb", "sdc"]);
+        t.file("/sys/block/md0/size", "16384\n");
+        if part {
+            t.partition("md0", "md0p1", "259:0", 1, 2048, 2048, &fs);
+        }
+        let v = run(&t, true, FakeRunner::default());
+        let w = warning_texts(&v);
+        let w: Vec<&String> = w.iter().filter(|w| w.contains("md0")).collect();
+        let was = w
+            .iter()
+            .filter(|w| w.contains("has a partition table, and its partitions"));
+        assert_eq!(was.count(), said, "{what}: {w:?}");
+        let other = w.iter().filter(|w| {
+            w.contains("GPT") || w.contains("is on the array itself") || w.contains("the table")
+        });
+        assert_eq!(other.count(), 0, "{what}: {w:?}");
+        assert_eq!(refusals(&v).len(), said, "{what}");
+        assert_eq!(planned(&v).problems.len(), said, "{what}");
+    }
+}
+
 /// What is said of an array calls it one, not a disk, in all of its words.
 #[test]
 fn an_array_is_not_called_a_disk() {

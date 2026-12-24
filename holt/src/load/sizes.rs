@@ -14,7 +14,8 @@
 //! entry holds it: inside LUKS, LVM or md that's the mapping's dm or md
 //! device, smaller than the partition under it, and a zvol's its volsize.
 //! Smaller than its device is normal and never said.  What the dump gives
-//! no size for (UFS, ZFS, bcachefs, an LVM PV) isn't checked.
+//! no size for (UFS, ZFS, bcachefs, an LVM PV) isn't checked, nor is what
+//! load doesn't make (`unmade`): a guest's filesystem in a raw volume, say.
 
 use super::codes::{Problem, ProblemCode};
 use crate::json::Value;
@@ -340,7 +341,8 @@ pub(crate) fn past_target(
 }
 
 /// Every device of the dump holding a filesystem (or swap, a LUKS container
-/// or an md member) bigger than itself, or an XFS `xfs_counts` refuses.
+/// or an md member) bigger than itself, or an XFS `xfs_counts` refuses, but
+/// for what load doesn't make (`unmade`).
 pub fn problems(v: &Value) -> Vec<Problem> {
     let mut out = Vec::new();
     each_content(v, &mut |dev, size, c| check(&mut out, dev, size, c));
@@ -359,9 +361,90 @@ pub(crate) fn warn(sys: &crate::sys::Sys, out: &Value) {
     });
 }
 
+/// The contents in the dump V that load doesn't make, so that nothing a mkfs
+/// asks of one is asked of them, nor that it fits its device.  commands.rs
+/// `format` passes over each:
+/// - What comes back as the bytes it was, whatever they are: a raw volume's
+///   and a raw partition's.
+/// - What a ZFS volume holds, or its partitions (a virtual machine's disk):
+///   the volume comes back empty.  Not a LUKS container on the volume
+///   itself, say (Ubuntu's keystore), which assemble makes.
+/// - What it makes nothing of for its kind (`passed_over`): NTFS and exFAT,
+///   whose device comes back empty, swap on a system other than Linux, and
+///   the FAT of an unmounted ESP, written as it was (`esp_image`).
+/// - The leftover on a whole disk under an MBR table
+///   (`Builder::leftover_under_table`).
+/// - What a thin pool's own devices show, a thin LV's (layout.rs
+///   `thin_pool_own`).
+/// - What crypttab makes anew at each boot (`Layout::random_key_crypt`), and
+///   GNOME OS's /usr, a dm-verity device over raw partitions.
+pub(super) fn unmade(v: &Value) -> Vec<&Value> {
+    let set = |x: &Value, k: &str| x.get(k).is_some_and(|r| !r.is_null());
+    fn parts(d: &Value) -> impl Iterator<Item = &Value> {
+        let of = |k: &str| d.arr_at(&[k]).iter();
+        of("partitions").chain(of("label_partitions"))
+    }
+    let assembled = |c: &Value| {
+        let ty = c.get_str("type").unwrap_or("");
+        super::commands::MADE_BY_ASSEMBLE.contains(&ty)
+    };
+    let fam = crate::other::Family::of_layout(v);
+    let passed = |c: &Value, imaged| super::commands::passed_over(c, fam, imaged);
+    let mut out: Vec<&Value> = Vec::new();
+    each_device(v, &mut |_, _, c| out.extend(c.filter(|c| passed(c, false))));
+    for d in v.arr_at(&["storage", "disks"]) {
+        let zvol = crate::rawpart::unmapped_kind(d);
+        let own = d.get("content").filter(|c| !c.is_null() && !assembled(c));
+        let left = |d: &Value| {
+            super::layout::disk_in(d)
+                .is_ok_and(|d| super::commands::Builder::leftover_under_table(v, &d))
+        };
+        out.extend(own.filter(|_| zvol || left(d)));
+        for p in parts(d) {
+            let bytes = zvol || set(p, "raw_partition");
+            let imaged = p.get("esp_image").is_some();
+            out.extend(p.get("content").filter(|c| bytes || passed(c, imaged)));
+        }
+    }
+    let dms = v.arr_at(&["storage", "dm_devices"]);
+    let at = |d: &Value, k: &str, x: &str| d.str_at(&["dm", k]) == Some(x);
+    let gnomeos = super::gnomeos::of(v).is_some();
+    // (Only a layout can say it, and few dumps have such a device.)
+    let plain = dms.iter().any(|d| at(d, "crypt_type", "PLAIN"));
+    let layout = plain.then(|| super::layout::Layout { v: v.clone(), disks: Vec::new() });
+    let at_boot = |d: &Value| {
+        let name = d.get_str("name").unwrap_or("");
+        layout.as_ref().is_some_and(|l| l.random_key_crypt(name).is_some())
+    };
+    for d in dms {
+        let raw = set(d, "raw_volume");
+        if raw
+            || super::layout::thin_pool_own(v, d)
+            || at_boot(d)
+            || gnomeos && at(d, "target", "verity")
+        {
+            out.extend(d.get("content"));
+        }
+        if raw {
+            out.extend(parts(d).filter_map(|p| p.get("content")));
+        }
+    }
+    out
+}
+
 /// Calls F with every device of the dump V that `problems` looks at: its
-/// name, its size and what it holds.
+/// name, its size and what it holds, if load makes that (`unmade`).
 fn each_content(v: &Value, f: &mut dyn FnMut(&str, Option<u64>, Option<&Value>)) {
+    let none = unmade(v);
+    each_device(v, &mut |dev, size, c| {
+        if !c.is_some_and(|c| none.iter().any(|n| std::ptr::eq(*n, c))) {
+            f(dev, size, c);
+        }
+    });
+}
+
+/// `each_content`, whether load makes what the device holds or not.
+fn each_device<'a>(v: &'a Value, f: &mut dyn FnMut(&str, Option<u64>, Option<&'a Value>)) {
     for sect in ["disks", "md_arrays", "dm_devices", "softraid_volumes"] {
         for d in v
             .at(&["storage", sect])
@@ -376,7 +459,7 @@ fn each_content(v: &Value, f: &mut dyn FnMut(&str, Option<u64>, Option<&Value>))
             let name = named(d);
             f(&name, u(d, "size_bytes"), d.get("content"));
             // A GELI provider (FreeBSD's): its content against its provsize.
-            let geli = |f: &mut dyn FnMut(&str, Option<u64>, Option<&Value>), p: &Value| {
+            let geli = |f: &mut dyn FnMut(&str, Option<u64>, Option<&'a Value>), p: &'a Value| {
                 if let Some(g) = p.get("geli").filter(|g| !g.is_null()) {
                     let prov = g.get("provider").and_then(Value::as_str).map_or_else(
                         || {
@@ -476,7 +559,8 @@ mod tests {
         assert_eq!(problems(&v(512, 4096)).len(), 1);
     }
 
-    /// Every sized kind, each bigger than its 28 MiB partition.
+    /// Every sized kind that load makes, each bigger than its 28 MiB
+    /// partition.
     #[test]
     fn every_kind_with_a_size() {
         let big = 30 * M;
@@ -516,14 +600,6 @@ mod tests {
             (
                 format!(r#"{{"type": "nilfs2", "size_bytes": {big}}}"#),
                 "nilfs2 is 30 MiB",
-            ),
-            (
-                format!(r#"{{"type": "ntfs", "size_bytes": {big}}}"#),
-                "ntfs is 30 MiB",
-            ),
-            (
-                format!(r#"{{"type": "exfat", "size_bytes": {big}}}"#),
-                "exfat is 30 MiB",
             ),
             (
                 format!(
@@ -622,13 +698,14 @@ mod tests {
         );
     }
 
-    /// md arrays and zvols are held to their own size; a GELI provider's
-    /// content to its provsize.
+    /// md arrays and zvols are held to their own size (a zvol only for what
+    /// load makes on it, a LUKS container); a GELI provider's content to its
+    /// provsize.
     #[test]
     fn md_zvol_and_geli() {
         let v = parse(&format!(
             r#"{{"storage": {{
-                "disks": [{{"name": "zd0", "size_bytes": {}, "links": ["/dev/zvol/rpool/swap"], "content": {{"type": "swap", "version": "1", "size_bytes": {}}}, "partitions": []}},
+                "disks": [{{"name": "zd0", "size_bytes": {}, "links": ["/dev/zvol/rpool/keystore"], "content": {{"type": "crypto_LUKS", "segments": [{{"offset": "{}", "size": "dynamic"}}]}}, "partitions": []}},
                           {{"name": "vtbd0", "size_bytes": {}, "logical_sector_size": 512, "content": null, "partitions": [
                              {{"name": "vtbd0p2", "size_bytes": {}, "content": null, "geli": {{"provider": "vtbd0p2.eli", "provsize": {}, "content": {}}}}}]}}],
                 "md_arrays": [{{"name": "md0", "kind": "md", "size_bytes": {}, "content": {}, "partitions": []}}]}}}}"#,
@@ -645,7 +722,7 @@ mod tests {
         let p = problems(&v);
         assert_eq!(p.len(), 2, "{p:?}");
         assert!(
-            p[0].starts_with("zd0: the dump's swap is 9 MiB"),
+            p[0].starts_with("zd0: the dump's LUKS container (payload at 9 MiB) is 9 MiB"),
             "{}",
             p[0]
         );
@@ -830,30 +907,37 @@ mod tests {
     }
 
     /// The dump marks every XFS that `problems` refuses for its log or its
-    /// counts, wherever it is, in a leftover under an MBR table or a raw
-    /// volume too, and nothing else (F4 of 904f1d11's review).
+    /// counts, and nothing else (F4 of 904f1d11's review): not one in a raw
+    /// volume or a leftover under an MBR table, which load doesn't make
+    /// (finding 2 of d6823d906's).
     #[test]
     fn an_xfs_load_refuses_is_marked_in_the_dump() {
         let xfs = |log: u64, more: &str| {
             format!(r#"{{"type": "xfs", "block_size": 4096, "blocks": 262144, "ag_count": 4, "ag_blocks": 65536, "log_blocks": {log}, "log_internal": true{more}}}"#)
         };
         let (big, fits) = (xfs(65530, ""), xfs(16384, ""));
-        let v = |disk: &str, part: &str, dm: &str| {
+        let v = |disk: &str, part: &str, dm: &str, fstab: &str| {
             parse(&format!(
                 r#"{{"storage": {{"disks": [{{"name": "sda", "size_bytes": 4294967296, "logical_sector_size": 512, "partition_table": {{"type": "dos"}}, "content": {disk},
-                    "partitions": [{part}]}}], "md_arrays": [], "dm_devices": [{dm}]}}}}"#
+                    "partitions": [{part}]}}], "md_arrays": [], "dm_devices": [{dm}], "fstab": [{fstab}]}}}}"#
             ))
             .unwrap()
         };
-        let part = |c: &str| format!(r#"{{"name": "sda1", "size_bytes": 2147483648, "content": {c}}}"#);
+        let part = |c: &str| format!(r#"{{"name": "sda1", "number": 1, "type": "0x83", "start_lba": 2048, "size_bytes": 2147483648, "content": {c}}}"#);
         let geli = format!(r#"{{"name": "sda2", "size_bytes": 2147483648, "content": null, "geli": {{"provider": "sda2.eli", "provsize": 2147483136, "content": {big}}}}}"#);
         let dm = |c: &str, more: &str| format!(r#"{{"name": "dm-0", "size_bytes": 2147483648, "content": {c}{more}}}"#);
+        let raw = dm(&big, r#", "raw_volume": {"image": "x"}"#);
         for (what, v, n) in [
-            ("a partition", v("null", &part(&big), ""), 1),
-            ("a leftover, a partition, GELI, a raw volume", v(&big, &format!("{}, {geli}", part(&big)), &dm(&big, r#", "raw_volume": {"image": "x"}"#)), 4),
-            ("a stripe width", v("null", &part(&xfs(16384, r#", "stripe_unit": 16, "stripe_width": 24"#)), ""), 1),
-            ("an external log", v("null", &part(&big.replace("true", "false")), ""), 0),
-            ("one that fits", v(&fits, &part(&fits), &dm(&fits, "")), 0),
+            ("a partition", v("null", &part(&big), "", ""), 1),
+            ("a partition, GELI, an LV", v("null", &format!("{}, {geli}", part(&big)), &dm(&big, ""), ""), 3),
+            ("a raw volume", v("null", &part(&fits), &raw, ""), 0),
+            ("a leftover", v(&big, &part(&fits), "", ""), 0),
+            // fstab names the whole disk: load makes what is on it.
+            ("no leftover", v(&big, &part(&fits), "", r#"{"file": "/x", "resolves_to": "sda"}"#), 1),
+            ("a leftover and a raw volume beside a partition", v(&big, &part(&big), &raw, ""), 1),
+            ("a stripe width", v("null", &part(&xfs(16384, r#", "stripe_unit": 16, "stripe_width": 24"#)), "", ""), 1),
+            ("an external log", v("null", &part(&big.replace("true", "false")), "", ""), 0),
+            ("one that fits", v(&fits, &part(&fits), &dm(&fits, ""), ""), 0),
         ] {
             let t = crate::testutil::Tree::new("sizes-warn");
             let s = crate::sys::Sys::new(t.root(), Box::new(crate::sys::FakeRunner::default()), true);
@@ -865,8 +949,80 @@ mod tests {
             assert_eq!((marks.len(), &marks), (n, &load), "{what}");
         }
         // One bigger than its device is refused, and not marked here.
-        let small = v("null", &part(&fits).replace("2147483648", "536870912"), "");
+        let small = v("null", &part(&fits).replace("2147483648", "536870912"), "", "");
         assert_eq!(problems(&small).len(), 1);
+    }
+
+    /// What load doesn't make is held to nothing (`unmade`): neither to its
+    /// device's size nor, an XFS, to what mkfs.xfs makes, and numbers in it
+    /// that no device has don't refuse the layout.  Beside each, the same on
+    /// the same device, but one that load does make.
+    #[test]
+    fn what_load_doesnt_make_isnt_judged() {
+        let disks = |d: &str| format!(r#""disks": [{d}]"#);
+        let dms = |d: &str| disks("") + &format!(r#", "dm_devices": [{d}]"#);
+        let part = |more: &str| disks(&format!(r#"{{"name": "sda", "size_bytes": 1073741824, "content": null, "partition_table": {{"type": "gpt"}}, "partitions": [{{"name": "sda1", "size_bytes": 536870912, "content": C{more}}}]}}"#));
+        let mbr = disks(r#"{"name": "sda", "size_bytes": 536870912, "content": C, "partition_table": {"type": "dos"}, "partitions": [{"name": "sda1", "number": 1, "type": "0x83", "start_lba": 2048, "sectors": 2048, "content": null}]}"#);
+        let mounted = format!(r#"{mbr}, "mounts": [{{"device": "sda", "target": "/x"}}]"#);
+        let zd = |link: &str, own: &str, part: &str| disks(&format!(r#"{{"name": "zd0", "size_bytes": 536870912, "links": ["{link}"], "content": {own}, "partitions": [{{"name": "zd0p1", "size_bytes": 536870912, "content": {part}}}]}}"#));
+        let lv = |more: &str| dms(&format!(r#"{{"name": "dm-0", "size_bytes": 536870912, "content": C{more}}}"#));
+        let crypt = |key: &str| lv(r#", "dm": {"dm_name": "tmp", "target": "crypt", "crypt_type": "PLAIN"}"#) + &format!(r#", "crypttab": [{{"name": "tmp", "key_file": "{key}", "options": ["plain", "tmp=xfs"]}}]"#);
+        let verity = r#", "dm": {"dm_name": "usr", "target": "verity", "crypt_type": "VERITY"}"#;
+        let layer = |l: &str| lv(&format!(r#", "dm": {{"target": "lvm", "vg": "g", "lv": "p", "lv_layer": "{l}"}}"#));
+        let zvol = "/dev/zvol/tank/vm";
+        let gnomeos = r#", "boot": {"sysupdate": {"gnomeos": {}}}"#;
+        let xfs = |blocks: u64, log: u64| format!(r#"{{"type": "xfs", "block_size": 4096, "blocks": {blocks}, "ag_count": 4, "ag_blocks": {}, "log_blocks": {log}, "log_internal": true}}"#, blocks / 4);
+        let contents = [
+            // A log mkfs.xfs has no room for, a filesystem of 1 GiB, and of
+            // more bytes than there are.
+            xfs(65536, 16380),
+            xfs(262_144, 2560),
+            r#"{"type": "ext4", "block_size": 4096, "blocks": 262144}"#.to_string(),
+            xfs(1 << 60, 2560),
+        ];
+        for (what, unmade, made, boot) in [
+            ("a raw volume", lv(r#", "raw_volume": {"image": "x"}"#), lv(r#", "raw_volume": null"#), ""),
+            ("a raw partition", part(r#", "raw_partition": {"image": "x"}"#), part(""), ""),
+            ("a zvol", zd(zvol, "C", "null"), zd("/dev/x", "C", "null"), ""),
+            ("a zvol's partition", zd(zvol, "null", "C"), zd("/dev/x", "null", "C"), ""),
+            ("a leftover", mbr, mounted, ""),
+            ("a thin pool's data", layer("tdata"), layer("real"), ""),
+            ("crypttab's /tmp", crypt("/dev/urandom"), crypt("/etc/key"), ""),
+            ("GNOME OS's /usr", lv(verity), lv(""), gnomeos),
+        ] {
+            for c in &contents {
+                let v = |at: &str| parse(&format!(r#"{{"storage": {{{}}}{boot}}}"#, at.replace('C', c))).unwrap();
+                let judged = |v: &Value| {
+                    let t = crate::testutil::Tree::new("sizes-unmade");
+                    let s = crate::sys::Sys::new(t.root(), Box::new(crate::sys::FakeRunner::default()), true);
+                    warn(&s, v);
+                    let past = crate::load::layout::impossible_numbers(v);
+                    (problems(v).len(), s.warnings().len(), past.is_some())
+                };
+                assert_eq!(judged(&v(&unmade)), (0, 0, false), "{what}: {c}");
+                let (refused, marked, past) = judged(&v(&made));
+                assert!(refused == 1 && marked == usize::from(c.contains("16380")) && past == c.contains(&(1u64 << 60).to_string()), "{what}, made: {c}: {refused} {marked} {past}");
+            }
+        }
+        // What format makes nothing of for its kind: NTFS and exFAT, swap on
+        // a system other than Linux, and the FAT of an ESP kept as bytes
+        // (over which it makes any other filesystem the dump found there).
+        let esp = r#", "esp_image": []"#;
+        let freebsd = r#", "os": {"family": "freebsd"}"#;
+        let swap = r#"{"type": "swap", "size_bytes": 1073741824}"#;
+        let fat = r#"{"type": "vfat", "size_bytes": 1073741824}"#;
+        for (c, more, os, n) in [
+            (r#"{"type": "ntfs", "size_bytes": 1073741824}"#, "", "", 0),
+            (r#"{"type": "exfat", "size_bytes": 1152921504606846976}"#, "", "", 0),
+            (swap, "", "", 1),
+            (swap, "", freebsd, 0),
+            (fat, "", "", 1),
+            (fat, esp, "", 0),
+            (contents[1].as_str(), esp, freebsd, 1),
+        ] {
+            let v = parse(&format!(r#"{{"storage": {{{}}}{os}}}"#, part(more).replace('C', c))).unwrap();
+            assert_eq!((problems(&v).len(), crate::load::layout::impossible_numbers(&v)), (n, None), "{c}{more}{os}");
+        }
     }
 
     /// An internal log more than mkfs.xfs makes room for in the group it

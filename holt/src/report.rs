@@ -2635,8 +2635,14 @@ fn warn_unbuildable(
 ) {
     let st = |v: &Value, path: &[&str]| v.at(path).and_then(Value::as_str).map(str::to_string);
     let mut all: Vec<&Value> = Vec::new();
+    // What load doesn't make (load/sizes.rs `unmade`): what a ZFS volume and
+    // its partitions hold, which come back empty, and what a raw volume and
+    // its partitions do, whose bytes come back as they are.
+    let set = |x: &Value, k: &str| x.get(k).is_some_and(|r| !r.is_null());
+    let mut unmade: Vec<&Value> = Vec::new();
     for sec in sections {
         for x in *sec {
+            let at = all.len();
             all.push(x);
             all.extend(
                 x.get("partitions")
@@ -2644,6 +2650,9 @@ fn warn_unbuildable(
                     .into_iter()
                     .flatten(),
             );
+            if crate::rawpart::unmapped_kind(x) || set(x, "raw_volume") {
+                unmade.extend(&all[at..]);
+            }
         }
     }
     let metas: Vec<String> = all
@@ -2672,8 +2681,13 @@ fn warn_unbuildable(
             )
             && unused(x)
     };
-    // A raw volume's bytes come back as they are, whatever they hold.
-    let raw = |x: &Value| x.get("raw_volume").is_some_and(|r| !r.is_null());
+    // Nor a raw partition's, bytes too, and what a thin pool's own devices
+    // show is a thin LV's.
+    let named = |n: &str| all.iter().copied().find(|d| d.get_str("name") == Some(n));
+    unmade.extend(all.iter().copied().filter(|x| {
+        set(x, "raw_partition") || probe::lvm::thin_pool_own_in(x, &named)
+    }));
+    let unmade = |x: &Value| unmade.iter().any(|u| std::ptr::eq(*u, x));
     for x in all.iter().copied() {
         let n = st(x, &["name"]).unwrap_or_default();
         if let Some(meta) =
@@ -2695,7 +2709,7 @@ fn warn_unbuildable(
             );
         }
         match st(x, &["content", "type"]).as_deref() {
-            Some("bcache" | "xfs") if leftover(x) || raw(x) => {}
+            Some("bcache" | "xfs") if leftover(x) || unmade(x) => {}
             Some("bcache") => sys.warn_refused(
                 format!(
                     "{n} is a bcache {} device (the block-layer cache, not bcachefs): bko-holt load can't make bcache, and refuses to restore this layout; the files on it are backed up as usual",
@@ -6012,6 +6026,28 @@ mod tests {
                 [],
                 "{content}"
             );
+            // Nor on a partition of the raw volume, a guest's disk.
+            let guest = |raw: &str| {
+                format!(r#"[{{"name":"dm-3"{raw},"partitions":[{{"name":"dm-4","content":{content}}}]}}]"#)
+            };
+            assert_eq!(marks("[]", &guest("")), [None], "{content}");
+            assert_eq!(marks("[]", &guest(r#","raw_volume":{"why":"x"}"#)), [], "{content}");
+            // Nor is one marked on the other devices load makes nothing on:
+            // a raw partition, a ZFS volume, its partition, a thin pool's
+            // own device.
+            let raw = part.replacen("\"content\"", r#""raw_partition":{"image":"x"},"content""#, 1);
+            assert_eq!(marks(&raw, "[]"), [], "{content}");
+            let zvol = r#""name":"zd0","links":["/dev/zvol/tank/vm"]"#;
+            for d in [
+                part.replacen(r#""name":"sda""#, zvol, 1),
+                format!(r#"[{{{zvol},"content":{content}}}]"#),
+            ] {
+                assert_eq!(marks(&d, "[]"), [], "{d}");
+            }
+            for (layer, want) in [("tdata", vec![]), ("real", vec![None])] {
+                let d = lv(&format!(r#","dm":{{"target":"linear","vg":"g","lv_layer":"{layer}"}}"#));
+                assert_eq!(marks("[]", &d), want, "{d}");
+            }
         }
     }
 

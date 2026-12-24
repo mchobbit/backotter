@@ -8147,6 +8147,20 @@ pub(crate) const MADE_BY_ASSEMBLE: [&str; 6] = [
     "geli",
 ];
 
+/// Whether `format` makes nothing of a content for its kind alone, on a
+/// system of the family FAM (none: Linux): NTFS and exFAT, whose device it
+/// leaves empty; swap on a system other than Linux, which needs no format;
+/// and a FAT whose bytes the partition stage has written (IMAGED: its
+/// partition's `esp_image`).
+pub(super) fn passed_over(c: &Value, fam: Option<crate::other::Family>, imaged: bool) -> bool {
+    match maker("", c, fam) {
+        Ok(Maker::LeftEmpty) => true,
+        Ok(Maker::Swap) => fam.is_some_and(|f| !f.on_linux()),
+        Ok(Maker::Fat) => imaged,
+        _ => false,
+    }
+}
+
 /// What format makes a content with (`maker`), and what of it.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum Maker {
@@ -8285,7 +8299,7 @@ impl Builder<'_> {
             if self.names.mapping.target_of(&d.name).is_none() {
                 continue;
             }
-            if !d.content.is_null() && !self.leftover_under_table(d) {
+            if !d.content.is_null() && !Self::leftover_under_table(&self.layout.v, d) {
                 out.push((d.name.clone(), d.content.clone()));
                 out.extend(crate::other::geli::inner_leaf(self.layout, &d.name));
             }
@@ -8336,17 +8350,17 @@ impl Builder<'_> {
         out
     }
 
-    /// Whether disk D's own content is a leftover under its partition table
-    /// (`probe-1`): a filesystem made on the whole disk before an MBR table
-    /// was written over it by a tool that didn't wipe (a scripted sfdisk),
-    /// whose superblock past sector 0 is still there.  The kernel made
-    /// partitions from the table, and nothing mounts or reads the whole
-    /// disk, so the table is what the disk holds: making that filesystem
-    /// on the whole target would wipe the table the partition stage has
-    /// just written.  (A FAT on the whole disk reads as a table with no
-    /// partitions, and stays.)  Members and containers, which assemble
-    /// judges, are left as they are.
-    fn leftover_under_table(&self, d: &Disk) -> bool {
+    /// Whether the own content of disk D of layout V is a leftover under its
+    /// partition table (`probe-1`): a filesystem made on the whole disk
+    /// before an MBR table was written over it by a tool that didn't wipe (a
+    /// scripted sfdisk), whose superblock past sector 0 is still there.  The
+    /// kernel made partitions from the table, and nothing mounts or reads the
+    /// whole disk, so the table is what the disk holds: making that
+    /// filesystem on the whole target would wipe the table the partition
+    /// stage has just written.  (A FAT on the whole disk reads as a table
+    /// with no partitions, and stays.)  Members and containers, which
+    /// assemble judges, are left as they are.
+    pub(super) fn leftover_under_table(v: &Value, d: &Disk) -> bool {
         if d.content.is_null()
             || MADE_BY_ASSEMBLE.contains(&s(&d.content, "type").unwrap_or_default().as_str())
             || d.parts.is_empty()
@@ -8355,8 +8369,7 @@ impl Builder<'_> {
             return false;
         }
         let names = |list: &str, key: &str| {
-            self.layout
-                .arr(&["storage", list])
+            v.arr_at(&["storage", list])
                 .iter()
                 .any(|e| e.get(key).and_then(Value::as_str) == Some(d.name.as_str()))
         };
@@ -8375,7 +8388,9 @@ impl Builder<'_> {
         let mut out = Vec::new();
         let mut btrfs_done: Vec<String> = Vec::new();
         for d in &self.layout.disks {
-            if self.names.mapping.target_of(&d.name).is_some() && self.leftover_under_table(d) {
+            if self.names.mapping.target_of(&d.name).is_some()
+                && Self::leftover_under_table(&self.layout.v, d)
+            {
                 self.notes.push(format!(
                     "{}: the {}{} signature on the whole disk is a leftover under its partition table (nothing mounts the whole disk): it isn't made; its partitions are",
                     d.name,

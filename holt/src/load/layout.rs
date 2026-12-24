@@ -193,6 +193,44 @@ fn part(v: &Value, sector: u64) -> Option<Part> {
     })
 }
 
+/// Disk D of a dump (its JSON), as load takes it; Err where its table is
+/// none load can make.
+pub(crate) fn disk_in(d: &Value) -> Result<Disk, String> {
+    let sector = d
+        .get_u64_lenient("logical_sector_size")
+        .unwrap_or(512)
+        .max(512);
+    let tv = d.get("partition_table").cloned().unwrap_or(Value::Null);
+    let table = table(&tv);
+    if !tv.is_null() && table.is_none() {
+        let t = tv.get("type").and_then(Value::as_str).unwrap_or("?");
+        return Err(format!(
+            "{}: partition table type {t:?} isn't one bko-holt load can make",
+            s(d, "name").unwrap_or_default()
+        ));
+    }
+    let parts: Vec<Part> = d
+        .get("partitions")
+        .and_then(Value::as_array)
+        .into_iter()
+        .flatten()
+        .filter_map(|p| part(p, sector))
+        .collect();
+    let content = d.get("content").cloned().unwrap_or(Value::Null);
+    Ok(Disk {
+        name: s(d, "name").unwrap_or_default(),
+        size_bytes: d.get_u64_lenient("size_bytes").unwrap_or(0),
+        sector_size: sector,
+        model: s(d, "model"),
+        serial: s(d, "serial"),
+        wwid: s(d, "wwid"),
+        used: table.is_some() || !content.is_null(),
+        table,
+        parts,
+        content,
+    })
+}
+
 /// The most a size or a place on a device may be in a layout, in bytes: 64
 /// PiB, past any device's, and little enough that a sum of a few of them, or
 /// a hundred of one, fits in 64 bits.  Past any disk or array made, and
@@ -207,10 +245,14 @@ const MOST_BYTES: u128 = 1 << 56;
 /// named NAME) gives in bytes, sectors, blocks or extents that no device
 /// has, as said to the user: none of load's products and sums of them wraps
 /// where this is None.  UNITS: the sector and the extent size of what X is
-/// in.
-fn impossible_size(x: &Value, name: &str, units: (u64, u64)) -> Option<String> {
+/// in.  UNMADE: the contents that load makes nothing of, and so counts
+/// nothing of, which aren't looked into (sizes.rs `unmade`).
+fn impossible_size(x: &Value, name: &str, units: (u64, u64), unmade: &[&Value]) -> Option<String> {
+    if unmade.iter().any(|c| std::ptr::eq(*c, x)) {
+        return None;
+    }
     let kv = match x {
-        Value::Arr(a) => return a.iter().find_map(|x| impossible_size(x, name, units)),
+        Value::Arr(a) => return a.iter().find_map(|x| impossible_size(x, name, units, unmade)),
         Value::Obj(kv) => kv,
         _ => return None,
     };
@@ -256,7 +298,7 @@ fn impossible_size(x: &Value, name: &str, units: (u64, u64)) -> Option<String> {
         ));
     }
     kv.iter()
-        .find_map(|(_, x)| impossible_size(x, name, (sector, extent)))
+        .find_map(|(_, x)| impossible_size(x, name, (sector, extent), unmade))
 }
 
 /// The most a btrfs subvolume's ID may be in a layout: a btrfs counts them
@@ -284,10 +326,11 @@ fn impossible_subvolume_id(v: &Value) -> Option<String> {
 /// `impossible_subvolume_id`), as said to the user: load refuses V for it,
 /// and dump says so at its end.
 pub(crate) fn impossible_numbers(v: &Value) -> Option<String> {
+    let unmade = super::sizes::unmade(v);
     // (Not the mounts': a network filesystem may say it has any size.)
     ["disks", "md_arrays", "dm_devices", "softraid_volumes", "lvm"]
         .iter()
-        .find_map(|sect| impossible_size(v.at(&["storage", sect])?, sect, (512, 1)))
+        .find_map(|sect| impossible_size(v.at(&["storage", sect])?, sect, (512, 1), &unmade))
         .or_else(|| impossible_subvolume_id(v))
 }
 
@@ -904,39 +947,7 @@ impl Layout {
             if crate::rawpart::unmapped_kind(d) {
                 continue;
             }
-            let sector = d
-                .get_u64_lenient("logical_sector_size")
-                .unwrap_or(512)
-                .max(512);
-            let tv = d.get("partition_table").cloned().unwrap_or(Value::Null);
-            let table = table(&tv);
-            if !tv.is_null() && table.is_none() {
-                let t = tv.get("type").and_then(Value::as_str).unwrap_or("?");
-                return Err(format!(
-                    "{}: partition table type {t:?} isn't one bko-holt load can make",
-                    s(d, "name").unwrap_or_default()
-                ));
-            }
-            let parts: Vec<Part> = d
-                .get("partitions")
-                .and_then(Value::as_array)
-                .into_iter()
-                .flatten()
-                .filter_map(|p| part(p, sector))
-                .collect();
-            let content = d.get("content").cloned().unwrap_or(Value::Null);
-            disks.push(Disk {
-                name: s(d, "name").unwrap_or_default(),
-                size_bytes: d.get_u64_lenient("size_bytes").unwrap_or(0),
-                sector_size: sector,
-                model: s(d, "model"),
-                serial: s(d, "serial"),
-                wwid: s(d, "wwid"),
-                used: table.is_some() || !content.is_null(),
-                table,
-                parts,
-                content,
-            });
+            disks.push(disk_in(d)?);
         }
         pv_on_md_member(&mut v);
         btrfs_load_makes(&mut v);

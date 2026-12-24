@@ -178,7 +178,8 @@ For each cell, in order (`t2lib/plan.py`):
    `fresh:variant:V`, `fresh:All`).
 2. Rows at its current key: the newest FAIL or FLAKY-FAIL makes it due (`failed`).
    Otherwise its newest PASS there stands, unless a file no spec names changed
-   since (`changed:unmapped`), the plumbing changed (a canary is due,
+   since (`changed:unmapped`; gate:selftest's key, which has nearly every script
+   for its unit tests, names none here), the plumbing changed (a canary is due,
    `canary:plumbing`; the others wait, `awaiting-canaries`, until every runnable
    canary passed with it, `canary-verified`), or the host versions changed (a canary
    is due, `canary:host`; the others are soft-stale).  Else it is current.

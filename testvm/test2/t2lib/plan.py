@@ -2153,6 +2153,9 @@ class Planner:
     # --- unmapped paths (R5 (a)) ---
 
     def named_paths(self):
+        """The repo files a cell's spec names: one that changes is that key's business.  All but
+        gate:selftest's: it runs the unit tests alone and has nearly every script in its key for
+        them (gate/layers.json), so a new one that no other cell lists would pass for named."""
         if self._named is None:
             named = set()
             for fam in ("stic", "holt", "gate", "guest", "img"):
@@ -2165,6 +2168,8 @@ class Planner:
                         cells += [f"holt:{g}+{var}" for g in gs]
                     cells += self.img_cells()
                 for c in cells:
+                    if c == "gate:selftest":
+                        continue
                     try:
                         r = keys.resolve(c, self.ctx.src, {}, self.ctx.specs,
                                          {"set": "x", "rustic_set": "x", "gitrepos": self.gitrepos()})

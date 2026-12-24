@@ -4985,10 +4985,10 @@ impl Builder<'_> {
             // file's cost guard the typed passphrase.  Nor with PBKDF2
             // keyslots of several hashes left: the strongest may be a key
             // file's, and its hash one GRUB doesn't load.  Nor when the
-            // keyslot left out has more iterations than the strongest left:
-            // the key file may hold the typed passphrase itself.  With
-            // nothing to copy, PBKDF2 still, benchmarked here, and a note
-            // says so.
+            // keyslot left out has more than twice the iterations of the
+            // strongest left (`KEY_FILE_KEYSLOT_MARGIN`): the key file may
+            // hold the typed passphrase itself.  With nothing to copy,
+            // PBKDF2 still, benchmarked here, and a note says so.
             let grub = self.grub_reads_boot_through(&name);
             let file_slot = if grub { self.crypttab_key_file_slot(&open_as, &c) } else { None };
             let view = self.passphrase_cost_view(&name, &c, file_slot);
@@ -5054,7 +5054,7 @@ impl Builder<'_> {
                     }
                     if !d.stronger.is_empty() {
                         why.push(format!(
-                            "{}, left out as a key file's (as the dump found, or crypttab's key-slot= says), {} more iterations than {}, the most of the others: the key file may hold the typed passphrase itself, and the others be other keys', whose cost may be far below what a typed passphrase needs and isn't copied",
+                            "{}, left out as a key file's (as the dump found, or crypttab's key-slot= says), {} more than twice the iterations of {}, the most of the others: the key file may hold the typed passphrase itself, and the others be other keys', whose cost may be far below what a typed passphrase needs and isn't copied",
                             d.stronger.join(", "),
                             if d.stronger.len() == 1 { "has" } else { "have" },
                             d.strongest
@@ -16433,6 +16433,14 @@ fn keyslots_called(ids: &[String]) -> String {
     format!("keyslot{} {}", if ids.len() == 1 { "" } else { "s" }, ids.join(", "))
 }
 
+/// How many times the iterations of the keyslot whose cost a new passphrase
+/// would get a key file's PBKDF2 keyslot may have before that cost is in
+/// doubt (`luks_grub_passphrase_keyslot`).  cryptsetup takes a keyslot's
+/// count from a benchmark of the machine as it is just then, so two made
+/// alike on one machine differ by chance (2011023 and 1923992, say): that
+/// says nothing of whose they are.
+const KEY_FILE_KEYSLOT_MARGIN: u64 = 2;
+
 /// Why `luks_grub_passphrase_keyslot` copies no keyslot's cost.
 #[derive(Debug, Clone, PartialEq)]
 pub(crate) struct KeyslotDoubt {
@@ -16444,9 +16452,10 @@ pub(crate) struct KeyslotDoubt {
     /// Each PBKDF2 keyslot and its hash, in words ("keyslot 1 sha512"), when
     /// they don't all have the same; else empty.
     hashes: Vec<String>,
-    /// The PBKDF2 keyslots left out as key files' that have more iterations
-    /// than the one whose cost would be copied else, each with its own
-    /// ("keyslot 0 (400000 iterations)").
+    /// The PBKDF2 keyslots left out as key files' that have more than
+    /// `KEY_FILE_KEYSLOT_MARGIN` times the iterations of the one whose cost
+    /// would be copied else, each with its own ("keyslot 0 (400000
+    /// iterations)").
     stronger: Vec<String>,
     /// That one, in the same words.
     strongest: String,
@@ -16467,9 +16476,10 @@ pub(crate) struct KeyslotDoubt {
 /// keyslots of several hashes in VIEW: the one with the most iterations may
 /// be a key file's, and GRUB may not open a keyslot by its hash.  And Err
 /// when a PBKDF2 keyslot of C, the whole LUKS2 content, that VIEW leaves out
-/// has more iterations than the one it would be: a key file can hold the
-/// typed passphrase itself, the keyslots left then being other keys', at any
-/// cost.  Its hash counts among the several then.
+/// has more than twice the iterations of the one it would be
+/// (`KEY_FILE_KEYSLOT_MARGIN`): a key file can hold the typed passphrase
+/// itself, the keyslots left then being other keys', at any cost.  Its hash
+/// counts among the several then.
 pub(crate) fn luks_grub_passphrase_keyslot(
     c: &Value,
     view: &Value,
@@ -16498,7 +16508,8 @@ pub(crate) fn luks_grub_passphrase_keyslot(
     let its = |k: &Value| num(k, "kdf_iterations");
     let copied = costly.is_empty() && !several(&left);
     let mut stronger = of(c, pbkdf2);
-    stronger.retain(|k| copied && !left.contains(k) && its(strongest).is_some_and(|m| its(k).is_some_and(|n| n > m)));
+    let margin = its(strongest).map(|m| m.saturating_mul(KEY_FILE_KEYSLOT_MARGIN));
+    stronger.retain(|k| copied && !left.contains(k) && margin.is_some_and(|m| its(k).is_some_and(|n| n > m)));
     if copied && stronger.is_empty() {
         return Ok(strongest.clone());
     }

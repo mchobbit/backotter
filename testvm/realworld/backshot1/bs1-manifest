@@ -287,8 +287,9 @@ EXPECTED = [
 # For an entry the restored system lacks, this list stands in for EXPECTED,
 # which would excuse a /var/lib/NetworkManager or a crontab that never came
 # back (expected).  It has all that the 122 pairs of manifests kept lacked
-# (see META_EXPECTED) and that the systems' own lists don't take, and what
-# those programs also remove.
+# (see META_EXPECTED) and that the systems' own lists don't take, what the
+# other runs' counts and baselines show was gone, and what those programs
+# also remove.
 GONE = [
     # Temporary files, locks and caches.
     "tmp/*", "var/tmp/*", "var/lock/*", "var/cache/*", "root/.cache/*", "home/*/.cache/*", "var/lib/*/.cache/*",
@@ -315,8 +316,14 @@ GONE = [
     # notifications, removed with the last one.
     "home/*/.local/share/gvfs-metadata/*.log", "root/.local/share/gvfs-metadata/*.log", "var/lib/*/.local/share/gvfs-metadata/*.log",
     "home/*/.local/share/gnome-shell/notifications",
-    # What an Electron program keeps for one run (pearOS's installer).
+    # What an Electron program (pearOS's installer) or Steam's browser keeps
+    # for one run.  Steam's copy of its container's runtime, under a new
+    # random name at each start, the last one's removed: 8727 paths
+    # (steamos-3.9.8-20261215-064141).  A game's runtime
+    # (steamapps/common/SteamLinuxRuntime_*) comes with the same tool; no run
+    # had one yet.
     "home/*/.config/*/blob_storage/*", "home/*/.config/*/GPUPersistentCache/*",
+    "home/*/.local/share/Steam/config/htmlcache/*/blob_storage/*", "home/*/.local/share/Steam/*/var/tmp-*",
     # flatpak's lock and unfinished downloads, and the work directories of
     # the overlays of podman's containers, which the kernel empties.
     "home/*/.local/share/flatpak/repo-lock", "home/*/.local/share/flatpak/repo/tmp/*", "home/*/.local/share/flatpak/repo/state/*",
@@ -1968,10 +1975,9 @@ STEAMOS_KEPT = ["efi/EFI/steamos/grubx64.efi", "efi/EFI/steamos/grub.cfg", "efi/
 # (by a rename, so its directory changes too, or is made).
 # The swap files are home's.  3.9.5's kdumpst-init builds its initramfs
 # under the offload at every boot (What S1 found).  The Steam client's own
-# churn under home/USER/.local/share/Steam is home/*/.local/share/*'s; its
-# ~/.steam is here, and the rest of it is listed from the A100's first run
-# (S10).  The other slot's var: its own boot's churn, after an other-slot
-# boot.
+# churn under home/USER/.local/share/Steam is home/*/.local/share/*'s, and
+# what it removes there GONE's; its ~/.steam is here.  The other slot's var:
+# its own boot's churn, after an other-slot boot.
 STEAMOS_EXPECTED = ["etc/steamos-atomupd", "etc/steamos-atomupd/remote-info.conf",
                     "home/swapfile", "home/hibernation.swapfile", "home/.hibernation.metadata",
                     "var/kdumpst/*", "home/*/.steam/*",

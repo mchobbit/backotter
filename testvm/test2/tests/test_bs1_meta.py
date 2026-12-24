@@ -37,6 +37,7 @@ M = load("bs1_manifest_under_test_meta", BS1 / "bs1-manifest")
 LABEL, ACL, DEFAULT = "security.selinux", "system.posix_acl_access", "system.posix_acl_default"
 FILE, DIR, LINK = "0o100644", "0o40755", "0o120777"
 THEN, LATER = "1790000000000000000", "1790000100000000000"
+STEAM = "home/deck/.local/share/Steam/"
 
 
 def label(typ, user="system_u"):
@@ -345,6 +346,9 @@ class Gone(Case):
                     "home/m/.local/share/keyrings/login.keyring", "home/m/.local/share/flatpak/app/org.x/current", "home/m/.bash_history", "root/.config/x", "root/.ssh/known_hosts",
                     "etc/NetworkManager/system-connections/wifi.nmconnection", "etc/cups/printers.conf", "etc/ssh/ssh_host_rsa_key", "etc/resolv.conf", "etc/selinux/x/active/y",
                     "boot/grub/grub.cfg", "boot/grub/x86_64-efi/core.efi", "boot/initramfs-6.18.40.img", "boot/loader/entries/x.conf", "boot/efi/EFI/debian/shimx64.efi",
+                    # What else Steam has there, its container's runtime too.
+                    STEAM + "steam.sh", STEAM + "userdata/1/config/localconfig.vdf", STEAM + "config/htmlcache/Default/Cookies", STEAM + "steamapps/common/game/x",
+                    STEAM + "steamrt64/pv-runtime/steam-runtime-steamrt/var", STEAM + "steamrt64/pv-runtime/steam-runtime-steamrt/var/.ref",
                     "swapfile", "var/snap/x/1/y", "usr/bin/x"):
             with self.subTest(rel=rel):
                 self.lacks(rel, 1)
@@ -356,8 +360,10 @@ class Gone(Case):
                     "var/lib/lightdm/.local/share/gvfs-metadata/root-1be0d2a1.log", "home/default/.config/pearOS NiceC0re Installer/blob_storage/9ab6140f",
                     "home/m/.local/share/flatpak/repo/tmp/staging-e8e23e72/x", "home/m/.local/share/gnome-shell/notifications", "var/lib/chrony/192.0.2.1.nts",
                     "var/lib/sudo/ts/1000", "var/vlogs/x", "boot/grub/grub-btrfs.cfg", "boot/grub/locale/en_AU.mo", "boot/grub2/i386-pc/pkcs1_v15.mod",
+                    STEAM + "steamrt64/pv-runtime/steam-runtime-steamrt/var/tmp-FWNC03", STEAM + "steamrt64/pv-runtime/steam-runtime-steamrt/var/tmp-FWNC03/usr/bin/x",
+                    STEAM + "config/htmlcache/Default/blob_storage/e21819ab-b720-439e-835d-066a619730e3",
                     # Not seen, but surely removed.
-                    "var/lib/x/db.sqlite-wal", "home/m/.config/x/y.db-journal", "usr/lib/sysimage/rpm/rpmdb.sqlite-shm", "var/log/syslog.7", "var/log/apt/term.log.12.gz",
+                    STEAM + "steamapps/common/SteamLinuxRuntime_sniper/var/tmp-ABCDEF/x", "var/lib/x/db.sqlite-wal", "home/m/.config/x/y.db-journal", "usr/lib/sysimage/rpm/rpmdb.sqlite-shm", "var/log/syslog.7", "var/log/apt/term.log.12.gz",
                     "var/log/dnf.log-20261101", "var/log/journal/32984b89bf5845c38eff22b4f43d5b3c/system@00065a.journal", "var/log/journal/32984b89/user-1000@1-2.journal~",
                     "var/crash/_usr_bin_x.0.crash", "var/spool/cups/d00001-001", "etc/cups/ppd/HP.ppd", "var/backups/dpkg.status.6.gz", "boot/efi/loader/entries/x+3.conf", "swapfile/2"):
             with self.subTest(rel=rel):

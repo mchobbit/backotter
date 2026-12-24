@@ -11,8 +11,8 @@
 
 use super::codes::{Problem, ProblemCode};
 use super::commands::{
-    Builder, Cmd, LabelPool, Thin, ThinLv, ThinPool, ZERO_HEAD, ZERO_TAIL, label_pool, lvm_argv,
-    lvm_size, no_autoactivation, pool_devices, thin_of, unimported_pools, zero, zero_disk,
+    Builder, Cmd, LabelPool, Thin, ThinLv, ThinPool, ZERO_HEAD, ZERO_TAIL, guid_text, label_pool,
+    lvm_argv, lvm_size, no_autoactivation, pool_devices, thin_of, zero, zero_disk,
 };
 use super::layout::Layout;
 use super::{RUN_DIR, Stage, shell_quote};
@@ -1601,7 +1601,9 @@ impl Layout {
 /// refuses it for of ZFS, asked of the same two lists, for a backup that has
 /// the volumes' images: each with what gives a dump that load takes.  Not of
 /// a pool that isn't imported, which the dump says already
-/// (`report::unimported_pool_warnings`).
+/// (`report::unimported_pool_warnings`), but of one with an imported pool's
+/// name.  Only a snapshot of a device the pool is known to have is said to
+/// be a copy to remove: any other volume may be the only one with its data.
 pub(crate) fn dump_warnings(v: &Value) -> Vec<String> {
     let mut out = Vec::new();
     if v.arr_at(&["storage", "zfs", "pools_from_labels"]).is_empty() {
@@ -1613,8 +1615,14 @@ pub(crate) fn dump_warnings(v: &Value) -> Vec<String> {
     let pool = |p: &Value| format!("ZFS pool {}", s(p, "name").unwrap_or_default());
     let dm = l.arr(&["storage", "dm_devices"]);
     let zfs = l.v.at(&["storage", "zfs"]).unwrap_or(&Value::Null);
-    let said: Vec<String> = unimported_pools(zfs, dm).into_iter().map(pool).collect();
+    let labels = zfs.arr_at(&["pools_from_labels"]);
     let imported = zfs.arr_at(&["tools", "imported_pools"]);
+    // The LV that the thin LV FULL is a snapshot of, and its device.
+    let origin_of = |full: &str| {
+        let d = dm.iter().find(|d| raw_lv(d).as_deref() == Some(full))?;
+        let o = d.at(&["raw_volume", "why"])?.as_str()?.strip_prefix("a thin snapshot of ")?;
+        Some((o.to_string(), s(dm.iter().find(|d| raw_lv(d).as_deref() == Some(o))?, "name")?))
+    };
     for d in l.raw_dms() {
         let Some(full) = raw_lv(&d) else { continue };
         let name = s(&d, "name").unwrap_or_default();
@@ -1622,13 +1630,43 @@ pub(crate) fn dump_warnings(v: &Value) -> Vec<String> {
         let partly = l.made_on_raw(&name).into_iter().map(|x| (x, false));
         let whole = l.imported_on_raw(&name).into_iter().map(|x| (x, true));
         for ((what, under), whole) in partly.chain(whole) {
-            if !matches!(under, RawUnder::Zfs) || said.contains(&what) {
+            if !matches!(under, RawUnder::Zfs) {
                 continue;
             }
-            let on = |p: &&Value| pool(p) == what && pool_devices(&l, p).0.contains(&name);
-            // (A thin snapshot of a device has its labels.)
-            if !imported.iter().any(|p| on(&p)) {
-                out.push(format!("{what} isn't on {full}, a raw volume ({why}), but its labels are, so load would take the volume for a part of it: bko-holt load refuses this layout; remove {full} (lvremove), if nothing needs it; then dump and back up again"));
+            let has = |x: &&Value| x.arr_at(&["member_devices"]).iter().any(|m| m.as_str() == Some(&name));
+            let Some(label) = labels.iter().find(|x| pool(x) == what && has(x)) else {
+                continue;
+            };
+            let raw = format!("{full}, a raw volume ({why})");
+            let refuses = "so load would take the volume for a part of it: bko-holt load refuses this layout";
+            // (By the labels' GUID: another imported pool may have the name.)
+            let p = match label_pool(label, imported) {
+                LabelPool::NotImported => continue,
+                LabelPool::Imported => imported.iter().find(|p| matches!(label_pool(label, std::slice::from_ref(*p)), LabelPool::Imported)),
+                LabelPool::Aux => {
+                    out.push(format!("the labels on {raw}, are a hot spare's or a cache device's, so load would take the volume for a part of a pool: bko-holt load refuses this layout; take it out of its pool (`zpool remove`), if it is in one, and clear its labels (`zpool labelclear`); then dump and back up again"));
+                    continue;
+                }
+                LabelPool::Namesake(_) => {
+                    let guid = guid_text(label.get("pool_guid")).unwrap_or_default();
+                    out.push(format!("the labels on {raw}, are of another {what} (GUID {guid}) than the imported one, {refuses}; if it holds data, import it under another name (`zpool import {guid} NEWNAME`); if it is an old install's leftover, clear its labels (`zpool labelclear`); then dump and back up again"));
+                    continue;
+                }
+            };
+            let Some(p) = p else { continue };
+            let what = pool(p);
+            let n = s(p, "name").unwrap_or_default();
+            let (devs, unknown) = pool_devices(&l, p);
+            if !devs.contains(&name) {
+                let origins = std::iter::successors(origin_of(&full), |(o, _)| origin_of(o));
+                let copy = origins.take(dm.len()).any(|(_, d)| devs.contains(&d));
+                out.push(if devs.is_empty() && unknown.is_empty() {
+                    format!("the dump doesn't know the devices of {what}, but its labels are on {raw}, {refuses}; make `zpool status -P {n}` work; then dump and back up again")
+                } else if copy {
+                    format!("{what} isn't on {raw}, but its labels are, {refuses}; remove {full} (lvremove), if nothing needs it; then dump and back up again")
+                } else {
+                    format!("the dump doesn't show {what} on {raw}, but its labels are, {refuses}; see what it is (`zpool status -P {n}`) before you change it")
+                });
                 continue;
             }
             let fix = if let Some(origin) = why.strip_prefix("a thin snapshot of ") {
@@ -1638,10 +1676,12 @@ pub(crate) fn dump_warnings(v: &Value) -> Vec<String> {
             } else {
                 format!("take {full} out of the pool (`zpool replace` or `zpool detach`)")
             };
-            let export = what.strip_prefix("ZFS pool ").filter(|_| whole).map_or(String::new(), |n| {
+            let export = if whole {
                 format!(", or, if the system can do without the pool, export it (`zpool export {n}`) until the backup is made, which then has it in the volume's image")
-            });
-            out.push(format!("{what} is on {full}, a raw volume ({why}), whose image would be written over the pool load makes there: bko-holt load refuses this layout; {fix}{export}; then dump and back up again"));
+            } else {
+                String::new()
+            };
+            out.push(format!("{what} is on {raw}, whose image would be written over the pool load makes there: bko-holt load refuses this layout; {fix}{export}; then dump and back up again"));
         }
     }
     out

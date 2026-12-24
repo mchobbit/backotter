@@ -3764,4 +3764,68 @@ fn the_dump_says_load_refuses_a_pool_on_a_raw_volume() {
     no_snapshot(&t);
     let v = run(&t, true, r);
     assert_eq!((said(&v), refused(&v)), (vec![], vec![]));
+
+    // Not the snapshot of a device the pool is known to have: nothing is to
+    // be removed.  Without the pool's vdev tree the dump can't tell.
+    let lvs = [origin, snap].map(|lv| format!("qubes_dom0/{lv}"));
+    let each_said = |v: &Value, says: &[&str]| {
+        assert_eq!(refused(v).iter().filter(|p| p.contains("raw volume")).count(), 2);
+        let texts: Vec<String> = said(v).into_iter().filter(|t| t.contains("a raw volume (")).collect();
+        for full in &lvs {
+            let on = format!("on {full}, a raw volume (");
+            assert!(texts.iter().any(|t| t.contains(&on) && says.iter().all(|x| t.contains(x))), "{texts:#?}");
+        }
+        assert!(texts.len() == 2 && !texts.iter().any(|t| t.contains("lvremove")), "{texts:#?}");
+    };
+    let (t, r) = two();
+    let r = r.with("zpool status -j --json-int -P tank", "").with("zpool status -P tank", "");
+    each_said(&run(&t, true, r), &["make `zpool status -P tank` work; then dump"]);
+
+    // The labels are of an exported pool with the name of the imported one.
+    let on_sdq1 = r#"{"pools": {"tank": {"name": "tank", "state": "ONLINE", "vdevs": {"tank": {"name": "tank", "vdev_type": "root", "vdevs": {"/dev/sdq1": {"name": "/dev/sdq1", "vdev_type": "disk", "path": "/dev/sdq1"}}}}}}}"#;
+    let namesake = || {
+        let (t, r) = two();
+        let r = r
+            .with("zpool get -H -p -o property,value,source all tank", "guid\t999\t-\nashift\t12\tlocal\n")
+            .with("zpool status -j --json-int -P tank", on_sdq1);
+        (t, r)
+    };
+    let (t, r) = namesake();
+    each_said(&run(&t, true, r), &["GUID 777", "zpool import 777 NEWNAME", "zpool labelclear"]);
+    // Its labels cleared.
+    let (t, r) = namesake();
+    for lv in [origin, snap, plain] {
+        t.file(&format!("/dev/{}", dm_of(lv)), ext4_with("", "9b0e5c11-0000-4000-8000-0000000001ff"));
+    }
+    let v = run(&t, true, r);
+    assert!(!said(&v).iter().chain(&refused(&v)).any(|x| x.contains("raw volume")));
+    // Imported as new: it is said of that pool, whatever name the snapshot's
+    // labels still have.
+    let (t, r) = namesake();
+    let status = two().1.answers["zpool status -j --json-int -P tank"].replace("\"tank\"", "\"new\"");
+    let r = r
+        .with("zpool list -H -o name", "tank\nnew\n")
+        .with("zpool get -H -p -o property,value,source all new", "guid\t777\t-\nashift\t12\tlocal\n")
+        .with("zpool status -j --json-int -P new", &status);
+    let v = run(&t, true, r);
+    let marks: Vec<String> = refusals(&v).into_iter().map(|(t, _)| t).filter(|t| t.contains("a raw volume (")).collect();
+    let has = |x: String| marks.iter().any(|t| t.contains(&x));
+    assert!(marks.len() == 2 && has(format!("ZFS pool new is on {}, a raw volume (the origin", lvs[0])), "{marks:#?}");
+    assert!(has(format!("ZFS pool new isn't on {}, a raw", lvs[1])) && has(format!("remove {} (lvremove)", lvs[1])), "{marks:#?}");
+
+    // The pool, by its tree, is on neither.
+    let (t, r) = two();
+    let v = run(&t, true, r.with("zpool status -j --json-int -P tank", on_sdq1));
+    each_said(&v, &["see what it is (`zpool status -P tank`) before you change it"]);
+
+    // A hot spare's labels, which name no pool.
+    let (t, r) = two();
+    for lv in [origin, snap, plain] {
+        let cfg = crate::json::parse(r#"{"version": 5000, "state": 3, "guid": 5}"#).unwrap();
+        t.file(&format!("/dev/{}", dm_of(lv)), crate::probe::zfs::pack::vdev(2 * MIB, &cfg));
+    }
+    let v = run(&t, true, r);
+    let marks: Vec<String> = refusals(&v).into_iter().map(|(t, _)| t).filter(|t| t.contains("a raw volume (")).collect();
+    assert_eq!(qubes_plan(&loadable(&v)).problems.iter().filter(|p| p.contains("load makes ZFS pool")).count(), 2);
+    assert!(marks.len() == 2 && marks.iter().all(|t| t.contains("are a hot spare's or a cache device's") && !t.contains("lvremove")), "{marks:#?}");
 }

@@ -359,6 +359,10 @@ fn r2stacks_3_the_only_copy_of_an_unmounted_filesystem_is_not_erased() {
             Some(String::new())
         )
     );
+    assert_eq!(
+        (f("why"), f("way")),
+        (Some("unmounted".into()), Some("mount it".into()))
+    );
     for w in [
         "sdk1: its ext4 \"data\" is on /dev/vdc1 right now, as the dump found it",
         "mounted nowhere when the dump was made",

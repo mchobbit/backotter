@@ -37,7 +37,7 @@
 use super::codes::{Note, NoteCode};
 use super::commands::{Builder, Cmd};
 use super::shared::{glob_literal, under_dir};
-use super::unbacked::Unbacked;
+use super::unbacked::{Lack, Unbacked};
 use crate::covered::{self, Cover, Seen, trim};
 use crate::json::Value;
 use crate::mounts::below;
@@ -326,17 +326,26 @@ impl Builder<'_> {
         let fstab = v.arr_at(&["storage", "fstab"]);
         let line = |(e, _): &(&Value, &Cover)| fstab.iter().find(|l| covered::names(v, l, e));
         let line = all.iter().find_map(line);
+        // (Of the whole filesystem: NONE is of what was hidden.)
+        let devs = covered::devices(v, all[0].0);
+        let part = all.iter().any(|(_, c)| c.seen != Seen::Nothing);
+        let lack = if part || self.hidden.has_any(v, &devs) {
+            Lack::HiddenPart
+        } else {
+            Lack::Hidden
+        };
         Unbacked {
             dev,
             mount: line
                 .and_then(|l| l.get_str("file"))
                 .unwrap_or_default()
                 .to_string(),
+            lack,
             why: format!(
                 "{}, so {none}, and the restore would erase it and make it anew without those files",
                 hidden.join(", and ")
             ),
-            way: way.map(|w| format!("{w}, then dump and back up again")),
+            way,
             accepted: "without them",
         }
     }

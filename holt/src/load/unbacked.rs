@@ -47,7 +47,7 @@ use super::layout::{Disk, Layout};
 use super::target::{Mapping, System, TargetDisk};
 use super::{Options, Stage};
 use crate::blockdev::BlockDev;
-use crate::json::Value;
+use crate::json::{Obj, Value};
 use crate::sys::Sys;
 
 fn s(v: &Value, k: &str) -> Option<String> {
@@ -179,6 +179,21 @@ fn raw_images_on(layout: &Layout, disks: &[String]) -> Option<(String, bool)> {
     }
 }
 
+/// `disk_not_in_backup`'s `images`: what the backup has an image of on DISKS,
+/// each with those of them that it is on.  With them left out no such image is
+/// written.
+pub(crate) fn images_on(layout: &Layout, disks: &[String]) -> Value {
+    let sources = layout.arr(&["storage", "backup_sources"]).iter();
+    let raw = sources.filter(|b| b.get_str("fstype") == Some("raw"));
+    let images = raw.filter_map(|b| s(b, "device")).filter_map(|dev| {
+        let mut on = disks.to_vec();
+        on.retain(|d| layout.on_disks(&dev, std::slice::from_ref(d), 0));
+        let name = lv_name(layout, &dev).unwrap_or(dev);
+        (!on.is_empty()).then(|| Obj::new().set("name", name).set("disks", on).build())
+    });
+    Value::Arr(images.collect())
+}
+
 /// What `--leave-out-disk` DISK says of the images that the backup has of raw
 /// volumes on it.
 pub(crate) fn images_stay(layout: &Layout, disk: &str) -> String {
@@ -302,6 +317,34 @@ fn holding(sys: &Sys, t: &TargetDisk, c: &Value) -> Option<String> {
         .map(BlockDev::dev_path)
 }
 
+/// Why no backup has the files of a filesystem, or not all of them:
+/// `only_copy`'s `why`, by which bko-rescue and bko-stick-restore choose what
+/// they say before it is erased.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Lack {
+    /// It was mounted nowhere: the backup has none of them.
+    Unmounted,
+    /// Another mount hid it: the backup has none of them.
+    Hidden,
+    /// Another mount hid it, or subvolumes of it, but the backup has others of
+    /// its files.
+    HiddenPart,
+    /// It isn't of the system's own tree, which is all that a backup of that
+    /// system ever has.
+    OwnTree,
+}
+
+impl Lack {
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Self::Unmounted => "unmounted",
+            Self::Hidden => "hidden",
+            Self::HiddenPart => "hidden_part",
+            Self::OwnTree => "own_tree",
+        }
+    }
+}
+
 /// A filesystem format makes anew though no backup has its files, or not all
 /// of them: what `only_copy_problems` says where a target holds it.
 #[derive(Debug, Clone)]
@@ -310,10 +353,12 @@ pub struct Unbacked {
     pub dev: String,
     /// Fstab's mount point for it; empty: it has none.
     pub mount: String,
+    pub lack: Lack,
     /// Within a sentence: why they are in no backup, and what the restore
     /// would do to them.
     pub why: String,
-    /// How to have them in the next backup; None: there is no simple way.
+    /// Within a sentence: what to do for the next backup to have them; None:
+    /// there is no simple way.
     pub way: Option<String>,
     /// How `--accept-empty` DEV has it restored.
     pub accepted: &'static str,
@@ -340,10 +385,11 @@ impl Unbacked {
         Self {
             dev: src.to_string(),
             mount,
+            lack: Lack::Unmounted,
             why: format!(
                 "it was mounted nowhere when the dump was made{line}, so no backup of files has what is on it: this is its only copy, and the restore would erase it and make it anew, EMPTY"
             ),
-            way: Some("mount it and back up again".to_string()),
+            way: Some("mount it".to_string()),
             accepted: "with it made anew empty",
         }
     }
@@ -357,6 +403,7 @@ impl Unbacked {
         Self {
             dev: src.to_string(),
             mount: line.and_then(|e| s(e, "file")).unwrap_or_default(),
+            lack: Lack::OwnTree,
             why: format!(
                 "the backup of {os} is its own tree, {tree}, so no backup of files has what is on it, though it was mounted at {} when the dump was made: this is its only copy, and the restore would erase it and make it anew, EMPTY",
                 at.join(", ")
@@ -425,9 +472,15 @@ pub(crate) fn only_copy_problems(
             .map(|l| format!(" \"{l}\""))
             .unwrap_or_default();
         let (on, accepted) = (t.path(), x.accepted);
+        let then = match x.lack {
+            Lack::Unmounted => " and",
+            _ => ", then dump and",
+        };
+        // (Mounted, one beside an own tree is in no backup either: `extra`.)
+        let helps = x.lack != Lack::Unmounted || own_tree(&layout.v).is_none();
         let todo = match &x.way {
             Some(way) => format!(
-                "{way} (or copy off what it holds) before restoring onto {on}, or give --accept-empty {src} to restore {accepted}"
+                "{way}{then} back up again (or copy off what it holds) before restoring onto {on}, or give --accept-empty {src} to restore {accepted}"
             ),
             // (A new backup hasn't it either, so that it is refused again.)
             None => format!(
@@ -445,7 +498,9 @@ pub(crate) fn only_copy_problems(
             .with("dev", src.as_str())
             .with("target", t.b.name.as_str())
             .with("type", ty.as_str())
-            .with("mount", x.mount.as_str()),
+            .with("mount", x.mount.as_str())
+            .with("why", x.lack.as_str())
+            .with("way", x.way.clone().filter(|_| helps)),
         );
     }
     out
@@ -828,11 +883,13 @@ impl Builder<'_> {
         };
         // `disks`: what --leave-out-disk takes, one a disk (bko-rescue's
         // offer to leave them out, holt-json.md "Plan problems").
+        let images = images_on(self.layout, &out);
         self.coded(
             Problem::new(ProblemCode::DiskNotInBackup, text)
                 .with("disks", names)
                 .with("system", system)
-                .with("os", os),
+                .with("os", os)
+                .with("images", images),
         );
     }
 

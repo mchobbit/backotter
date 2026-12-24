@@ -957,6 +957,20 @@ impl Hidden {
             .any(|d| devs.iter().any(|x| x == d))
     }
 
+    /// Whether dump V's backup has files of a filesystem on DEVS: one of its
+    /// sources was read from it, or is a part of it that the backup mounts
+    /// itself.
+    pub(crate) fn has_any(&self, v: &Value, devs: &[&str]) -> bool {
+        let itself = |b: &Value| {
+            b.get_str("from").is_none()
+                && b.get("mount").is_some_and(|m| !m.is_null())
+                && b.get_str("device").is_some_and(|d| devs.contains(&d))
+        };
+        let names: Vec<String> = devs.iter().map(ToString::to_string).collect();
+        let sources = v.arr_at(&["storage", "backup_sources"]);
+        self.has_read(v, &names) || sources.iter().any(itself)
+    }
+
     /// The mount of ENTRIES (`storage.mounts`) that was seen at the mount
     /// point AT; None: none of them was (a memory filesystem, or what is
     /// mounted above AT), or the dump can't tell which.

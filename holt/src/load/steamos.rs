@@ -695,11 +695,14 @@ impl Builder<'_> {
             let text = format!("SteamOS: the dump has {} too, which isn't the system's disk: its files aren't in the backup (the eight SteamOS partitions only), so a restore would erase its target and leave it empty; to leave it out (no target, nothing erased or written there), give load --leave-out-disk {}; or dump again with --only-disk {}", what.join("; "), names.join(" --leave-out-disk "), system.join(" --only-disk "));
             // Coded as the own-tree systems' (load/unbacked.rs
             // `other_disk_problems`): bko-rescue offers to leave them out.
+            let out: Vec<String> = others.iter().map(|(n, _)| n.clone()).collect();
+            let images = super::unbacked::images_on(self.layout, &out);
             self.coded(
                 super::codes::Problem::new(super::codes::ProblemCode::DiskNotInBackup, text)
                     .with("disks", names)
                     .with("system", system.clone())
-                    .with("os", "SteamOS"),
+                    .with("os", "SteamOS")
+                    .with("images", images),
             );
         }
         if !parts.is_empty() {

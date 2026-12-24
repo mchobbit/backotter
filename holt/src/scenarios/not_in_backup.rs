@@ -188,6 +188,14 @@ fn only_copies(v: &Value, t: &Tree, args: &[String], more: &[&str]) -> Vec<Probl
     p
 }
 
+/// What P, one of those, has for a reader: why no backup has the files, and
+/// what to do for the next one to have them (null: nothing simple).
+fn why_and_way(p: &Problem) -> (&str, Option<&str>) {
+    let way = p.field("way").unwrap();
+    assert!(way.is_null() || way.as_str().is_some(), "{way:?}");
+    (p.str_field("why").unwrap(), way.as_str())
+}
+
 /// `bko-holt load` of V, the whole command, on rescue system T: its exit
 /// status and what it prints.
 fn load(v: &Value, t: &Tree, args: &[&str]) -> (u8, String) {
@@ -348,6 +356,24 @@ fn disks_in(p: &Problem, k: &str) -> Vec<String> {
         .collect()
 }
 
+/// What P, one of those, says that the backup has images of: each one's name,
+/// and the disks that it is on.
+fn images_in(p: &Problem) -> Vec<(String, Vec<String>)> {
+    let all = p.field("images").and_then(Value::as_array).unwrap();
+    all.iter()
+        .map(|i| {
+            let on = i.arr_at(&["disks"]).iter().filter_map(Value::as_str);
+            let on = on.map(str::to_string).collect();
+            (i.get_str("name").unwrap().to_string(), on)
+        })
+        .collect()
+}
+
+/// `images_in`'s for one image, NAME, on DISK.
+fn one_image(name: &str, disk: &str) -> Vec<(String, Vec<String>)> {
+    vec![(name.to_string(), vec![disk.to_string()])]
+}
+
 /// The plan of layout L, the disks it has a target for as PAIRS says.
 fn plan_on(l: &Layout, pairs: &[(&str, &str)]) -> Built {
     let Ok(Parsed::Run(o)) = parse_args(&["/run/x/l.json".to_string()]) else {
@@ -418,6 +444,7 @@ fn a_mounted_lv_outside_an_own_tree_is_said_to_come_back_empty() {
         assert_eq!(disks_in(&refused[0], "disks"), ["sdk"], "{os}");
         assert_eq!(disks_in(&refused[0], "system"), [*disk], "{os}");
         assert_eq!(refused[0].str_field("os"), Some(*os));
+        assert_eq!(images_in(&refused[0]), one_image("nas/blob", "sdk"));
         let rest = |b: &Built| {
             let mut all = b.coded_problems().0;
             all.retain(|p| p.code != ProblemCode::DiskNotInBackup);
@@ -540,6 +567,8 @@ fn data_disks_that_go_together_are_refused_together() {
         assert_eq!(p.len(), 1, "{on}: {p:?}");
         assert_eq!(disks_in(&p[0], "disks"), ["sdk", "sdl"], "{on}");
         assert_eq!(disks_in(&p[0], "system"), ["nvme0n1"], "{on}");
+        // (Of the two, the one that it is on.)
+        assert_eq!(images_in(&p[0]), one_image("nas/blob", "sdk"), "{on}");
         assert_eq!(
             p[0].text,
             "KDE Linux: the dump has sdk (72 MiB); sdl (72 MiB) too, of which the backup has only the image of the raw volume nas/blob: their files aren't in the backup (the btrfs top level and the ESP only), so a restore would erase their targets and write nothing back but that image, and the ext4 \"share\" on nas/share, which was mounted at /media/share, would come back EMPTY; to leave the disks out (no target, nothing erased or written there, so not that image either), give load --leave-out-disk sdk --leave-out-disk sdl",
@@ -660,8 +689,38 @@ fn a_data_disk_with_a_raw_volume_is_refused_for_what_was_mounted() {
         if let [p] = &p[..] {
             assert_eq!(disks_in(p, "disks"), disks, "{what}");
             assert!(p.text.contains(says), "{what}: {}", p.text);
+            let images: Vec<String> = images_in(p).into_iter().map(|(n, _)| n).collect();
+            let has = |n: &str, end: &str| p.text.contains(&format!("{n}{end}"));
+            let named = |n: &&str| has(n, ": ") || has(n, ", ");
+            let of_text: Vec<&str> = ["nas/blob", "nas/more"].into_iter().filter(named).collect();
+            assert_eq!(images, of_text, "{what}");
         }
     }
+}
+
+/// `SteamOS` refuses any second disk, and names the images that the backup has
+/// of what is on it as the others do: a raw volume's, and a raw partition's
+/// (another system's /usr).
+#[test]
+fn steamos_names_the_images_of_a_disk_to_leave_out() {
+    const USR: &str = "8484680c-9521-48c6-9c11-b0720656f69e";
+    const ID: &str = "7a7a7a7a-1111-4222-8333-444455556666";
+    let st = steamos::Steam::default();
+    let t = steamos::steamos_tree(st);
+    lvm_disk(&t, &[]);
+    let mut img = vec![0u8; 8 * MIB];
+    let parts = vec![(USR, ID, 2048, 4095, 0, "usr")];
+    let disk_guid = "7b7b7b7b-1111-4222-8333-444455556666";
+    write_gpt(&mut img, 512, &GptSpec { disk_guid, parts });
+    img[MIB..MIB + 10].copy_from_slice(b"some bytes");
+    t.disk("sdl", "8:176", &img, 512)
+        .partition("sdl", "sdl1", "8:177", 1, 2048, 2048, &img);
+    let v = run(&t, true, steamos::steamos_runner(st));
+    let p = refused_disks(&planned(&v));
+    assert_eq!(p.len(), 1, "{p:?}");
+    assert_eq!(disks_in(&p[0], "disks"), ["sdk", "sdl"]);
+    let both = [one_image("nas/blob", "sdk"), one_image("sdl1", "sdl")].concat();
+    assert_eq!(images_in(&p[0]), both);
 }
 
 /// Where no way out of a refusal would be left, or nothing is lost, there is
@@ -3269,6 +3328,8 @@ fn restored_in_place_a_hidden_filesystem_is_refused() {
             args.extend(["--accept-empty".to_string(), "sdl1".to_string()]);
         }
         let p = only_copies(&v, &on, &args, &[]);
+        let told = Some(way).filter(|w| !w.is_empty());
+        assert_eq!(why_and_way(&p[0]), ("hidden", told), "{fstab}{mounts}");
         let way = if way.is_empty() {
             "back it up another way (or copy off what it holds), then give --accept-empty sdk1 to restore onto /dev/vdd without them".to_string()
         } else {
@@ -3360,11 +3421,12 @@ fn a_hidden_btrfs_is_refused_in_place_with_all_that_was_hidden() {
         over(26),
     ];
     let disks = [("vda", "vdc"), ("sdk", "vdd")];
-    for (mounts, list, says) in [
-        (&top[..], &["@rootfs"][..], None),
+    for (mounts, list, told, says) in [
+        (&top[..], &["@rootfs"][..], None, None),
         (
             &top,
             &["@rootfs", "@old"],
+            Some(ONE),
             Some(format!(
                 "it was hidden when the dump was made, mounted at /mnt, {BY} it, so a backup of files has only part of what is on it: this is the only copy of the rest, and the restore would erase it and make it anew without those files; {ONE}, then dump and back up again (or copy off what it holds) before restoring onto /dev/vdc, or give --accept-empty vda6 to restore without them"
             )),
@@ -3372,6 +3434,7 @@ fn a_hidden_btrfs_is_refused_in_place_with_all_that_was_hidden() {
         (
             &two,
             &["@rootfs", "@old", "@media"],
+            None,
             Some(format!(
                 "its subvolume @old was hidden when the dump was made, mounted at /mnt/old, {BY} /mnt, and so was its subvolume @media, mounted at /mnt/media, {BY} /mnt, so no backup of files has what is on those: this is its only copy, and the restore would erase it and make it anew without those files; back it up another way (or copy off what it holds), then give --accept-empty vda6 to restore onto /dev/vdc without them"
             )),
@@ -3385,10 +3448,12 @@ fn a_hidden_btrfs_is_refused_in_place_with_all_that_was_hidden() {
         let all = "btrfs subvolume list -a -p -u -q /";
         let r = super::bios_btrfs_runner().with(all, &subvolume_list(list));
         let v = run(&t, true, r);
-        let said: Vec<String> = only_copies(&v, &itself(&t, &disks), &in_place(&disks), &[])
-            .into_iter()
-            .map(|p| p.text)
-            .collect();
+        let said = only_copies(&v, &itself(&t, &disks), &in_place(&disks), &[]);
+        // (The backup has @rootfs, though nothing of what was hidden.)
+        for p in &said {
+            assert_eq!(why_and_way(p), ("hidden_part", told), "{mounts:?}");
+        }
+        let said: Vec<String> = said.into_iter().map(|p| p.text).collect();
         let whole = says.map(|s| {
             format!("vda6: its btrfs is on /dev/vdc6 right now, as the dump found it, but {s}")
         });
@@ -3418,9 +3483,61 @@ fn a_hidden_btrfs_is_refused_in_place_with_all_that_was_hidden() {
         p.map(|p| p.str_field("dev").unwrap().to_string()).collect()
     };
     assert_eq!(devs(&[]), ["sdk1", "sdl1"]);
+    for p in only_copies(&v, &on, &args, &[]) {
+        assert_eq!(why_and_way(&p), ("hidden", Some(ONE)), "{p:?}");
+    }
     assert_eq!(devs(&["--accept-empty", "sdk1"]), ["sdl1"]);
     let both = ["--accept-empty", "sdk1", "--accept-empty", "sdl1"];
     assert_eq!(devs(&both).len(), 0);
+}
+
+/// `only_copy`'s `why` is of the whole filesystem: `hidden` only where the
+/// backup has none of its files, whatever of it was hidden.
+#[test]
+fn a_hidden_filesystem_that_the_backup_has_some_of_is_said_to_be_that() {
+    let t = two_disks();
+    let disks = [("sda", "vdc"), ("sdk", "vdd"), ("sdl", "vde")];
+    let args = in_place(&disks);
+    let why = |v: &Value, on: &Tree| -> Vec<String> {
+        let p = only_copies(v, on, &args, &[]).into_iter();
+        p.map(|p| why_and_way(&p).0.to_string()).collect()
+    };
+    let on = itself(&t, &disks);
+    let same = format!("{OLD}{NEW}");
+    let mut v = hidden_dump(&t, "", &same, &[]);
+    assert_eq!(why(&v, &on), ["hidden"]);
+    // Read by the backup itself, which mounts it for that.
+    let Some(Value::Arr(sources)) = v.at_mut(&["storage", "backup_sources"]) else {
+        panic!()
+    };
+    let own = r#"{"path": "/old", "from": null, "device": "sdk1", "fstype": "ext4", "source": "/dev/sdk1", "subvol": null, "mount": {"device": "/dev/sdk1", "fstype": "ext4", "options": "ro"}}"#;
+    sources.push(crate::json::parse(own).unwrap());
+    assert_eq!(why(&v, &on), ["hidden_part"]);
+    // One directory of it is what covers it, so the backup has that; mounted
+    // by hand elsewhere, it is no backup source.
+    let over = "24 23 8:161 /sub /srv rw - ext4 /dev/sdk1 rw\n";
+    let sdl1 = "26 22 8:177 / /new rw - ext4 /dev/sdl1 rw\n";
+    for (mounts, says) in [
+        (format!("{OLD}{over}{sdl1}"), "hidden_part"),
+        (format!("{same}{}", old_at("/sub", "/zzz")), "hidden"),
+    ] {
+        let v = hidden_dump(&t, "", &mounts, &[]);
+        assert_eq!(why(&v, &on), [says], "{mounts}");
+    }
+    // A btrfs with one subvolume mounted, and that hidden; then another too.
+    data_disk(&t, "sdk", (8, 160), &mbr_disk(&btrfs_of_two(1)));
+    let on = itself(&t, &disks);
+    let sv = |id: u32, sv: &str, at: &str| {
+        format!("{id} 22 0:77 /{sv} {at} rw - btrfs /dev/sdk1 rw,subvolid={id},subvol=/{sv}\n")
+    };
+    let hid = sv(23, "@data", "/srv") + NEW;
+    for (mounts, says) in [
+        (hid.clone(), "hidden"),
+        (hid + &sv(27, "@more", "/more"), "hidden_part"),
+    ] {
+        let v = hidden_dump(&t, "", &mounts, &[]);
+        assert_eq!(why(&v, &on), [says], "{mounts}");
+    }
 }
 
 /// A partition of an own tree that another disk hid, in a dump made before
@@ -3444,6 +3561,7 @@ fn an_own_trees_hidden_partition_is_refused_in_place() {
         let p = only_copies(&v, &on, &args, &[]);
         assert_eq!(p.len(), 1, "{dev}: {p:?}");
         assert_eq!(p[0].str_field("dev"), Some(dev));
+        assert_eq!(why_and_way(&p[0]), ("hidden", Some(UNMOUNT)), "{dev}");
         let says = format!(
             "it was hidden when the dump was made, mounted at {at}, with /dev/sdk1 (ext4 \"stick\") mounted over it, so no backup of files has what is on it: this is its only copy, and the restore would erase it and make it anew without those files; {UNMOUNT}, then dump and back up again (or copy off what it holds) before restoring onto /dev/vdc, or give --accept-empty {dev} to restore without them"
         );
@@ -3523,6 +3641,7 @@ fn an_extra_partition_on_the_systems_disk_is_refused_in_place() {
             ["dev", "target", "type", "mount"].map(field),
             [&dev, "vdc", "ext4", ""]
         );
+        assert_eq!(why_and_way(&p[0]), ("own_tree", None), "{os}");
         let accept = ["--accept-empty", dev.as_str()];
         let texts = |p: Vec<Problem>| -> Vec<String> { p.into_iter().map(|p| p.text).collect() };
         let mut other = problems(&v, &on, &args, &[]);
@@ -3572,7 +3691,13 @@ fn an_extra_partition_is_refused_for_what_it_is() {
     };
     for (os, disk, t) in that_take_extra() {
         let dev = extra(&t, disk, None);
-        let p = of(&dump_of_os(os, &t), &t, disk);
+        let v = dump_of_os(os, &t);
+        // (Mounted, it is the extra partition: no way to have it backed up.)
+        let disks = [(disk, "vdc")];
+        for p in only_copies(&v, &itself(&t, &disks), &in_place(&disks), &[]) {
+            assert_eq!(why_and_way(&p), ("unmounted", None), "{os}");
+        }
+        let p = of(&v, &t, disk);
         assert!(
             p.len() == 1
                 && p[0].starts_with(&format!("{dev}: its ext4 \"mine\" is on /dev/vdc"))

@@ -84,15 +84,19 @@ class RealFiles(unittest.TestCase):
 class RealEstimates(unittest.TestCase):
     def test_every_cell_has_one(self):
         """A row in the real estimates.tsv, or for a SticTest check the README's figure: else its estimate is
-        the default, 5 gm.  The slow gate layers have rows for world.HOSTS only.  (The goldens showed a cell
-        without one while the world had the real file.)"""
+        the default, 5 gm.  The slow gate layers have rows for world.HOSTS only.  And every row has its figures:
+        what isn't a number ("-", "1,80") is read as 0, and the cell planned as the cheapest.  (The goldens showed
+        both while the world had the real file.)"""
         ctx = plan.Ctx(REPO, hosts=list(world.HOSTS), facts={}, ledger=[], copy_preview={"id": "x", "dirty": {}, "commit": None}, options={})
         names = plan.known_names(ctx)
         cells = [f"{fam}:{n}" for fam in ("gate", "stic", "guest", "img") for n in names[fam] if n.partition("@")[2] in ("", *world.HOSTS)] \
             + [f"holt:{g}" for g in names["holt"]["sources"]] + [f"holt:{g}+{v}" for v, gs in names["holt"]["variants"].items() for g in gs]
-        est = estimates.Estimator({}, estimates.load_tsv(estimates.default_tsv_path(REPO)), ctx.drive.readme_estimates())
+        tsv = estimates.load_tsv(estimates.default_tsv_path(REPO))
+        est = estimates.Estimator({}, tsv, ctx.drive.readme_estimates())
         self.assertGreater(len(cells), 350)
         self.assertEqual([c for c in cells if est.cell(c)["src"] == "default"], [])
+        self.assertEqual([c for c in sorted({*cells, *tsv}) if not est.cell(c)["wall_s"] > 0
+                          or not (est.cell(c)["gm"] > 0 or c.startswith("gate:"))], [])      # (a gate layer runs no VM: 0 gm)
 
 
 if __name__ == "__main__":

@@ -749,8 +749,8 @@ Each file's time (and CPU time) is printed as it ends, a failing one's last 30 l
 A whole run took 14 to 18 minutes on the Mac, busy with other sessions (23 December 2026; up
 to 64 before that, 6 at once).  gate:selftest ends one that takes over 90 (`gate.SELFTEST_S`), with
 a TERM to its whole process group: `t2-self-test.log` then has all it had said, and which files still
-ran; the log and the row say how many test files were done and which had no result yet, the longest
-first: one that hangs, or, on a machine too slow, those of the last minutes.
+ran; the log and the row say how many test files were done, which had no result yet, the longest
+first (one that hangs, or, on a machine too slow, those of the last minutes), and which died.
 A Ctrl-C stops it at once: nothing more starts, and the files still running end with it.
 The tests in `UNIT_SERIAL` (t2) leave the pool and run after it, alone: test_plan.Performance,
 whose 2 s plan limits took 2.49 s beside the other files and 1.56 s alone (~6 s).  Since

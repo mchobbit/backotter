@@ -1,10 +1,10 @@
 --- a/holt/src/load/exec.rs
 +++ b/holt/src/load/exec.rs
-@@ -1809,6 +1809,7 @@
+@@ -1974,6 +1974,7 @@
              let _ = std::fs::remove_file(sys.p(&status::keys_done_marker()));
              // The copy begins: not complete until the stage's end (J10).
              let _ = std::fs::remove_file(sys.p(&status::restore_done_marker()));
 +            let _ = write_mark(sys, &status::restore_done_marker(), &status::copy_mark_text(layout, &p.mapping, snap.as_deref())); // OG2-PLANT: done before the copy
-             if let Err(e) = write_records(sys, &copy_marks(snap.as_deref())) {
+             forget_copy(sys, &p);
+             if let Err(e) = write_records(sys, &copy_marks(false, snap.as_deref())) {
                  if opts.json {
-                     log_line(&mut log, &format!("FAILED: {e}"));

@@ -592,7 +592,9 @@ Built on the Mac 2026-12-09; run in QEMU on two farm hosts 2026-12-10 to
   destroyed ones too: the warning says to import it, or to leave its disks
   out (`--exclude-disk`) or clear its labels.  So too an imported pool on an
   LV the dump takes as a raw volume, a thin snapshot or the origin of one
-  (load/rawvol.rs `dump_warnings`).  Also a filesystem bigger than
+  (load/rawvol.rs `dump_warnings`), and, on FreeBSD with `--only-disk` or
+  `--exclude-disk`, one with a device on a disk left out (other/freebsd.rs
+  `warn_split_pools`).  Also a filesystem bigger than
   its device (not what a thin pool's own devices show, a thin LV's), and an
   XFS whose internal log or geometry mkfs.xfs won't make (load/sizes.rs, one
   check for the dump and load).

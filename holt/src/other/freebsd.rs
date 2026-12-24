@@ -527,9 +527,16 @@ fn on_kept_disk(
     let Some((_, vdevs)) = pools.into_iter().find(|(n, _)| n == pool) else {
         return Some(false);
     };
+    let on = disks_of(sys, &vdevs, seen);
+    (!on.is_empty()).then(|| on.iter().any(|d| only.contains(d)))
+}
+
+/// The disks VDEVS (`zpool status -P`'s paths) stand on, by the GEOM tree,
+/// else by the labels of SEEN.
+fn disks_of(sys: &Sys, vdevs: &[String], seen: &[ReadDisk]) -> Vec<String> {
     let geom = geom_disks(&sys.ask("sysctl", &["-n", "kern.geom.conftxt"]).unwrap_or_default());
     let mut on: Vec<String> = Vec::new();
-    for v in &vdevs {
+    for v in vdevs {
         let p = v.strip_prefix("/dev/").unwrap_or(v);
         match geom.iter().find(|(n, _)| n == p) {
             Some((_, disks)) => on.extend(disks.iter().cloned()),
@@ -540,7 +547,39 @@ fn on_kept_disk(
             ),
         }
     }
-    (!on.is_empty()).then(|| on.iter().any(|d| only.contains(d)))
+    on
+}
+
+/// Warns of each imported pool of the dump (its OS and STORAGE) with a vdev
+/// on a disk of LEFT_OUT that load refuses the dump for, as it has no such
+/// device (`unknown_vdevs`, load's own check).
+fn warn_split_pools(sys: &Sys, os: Value, storage: Value, seen: &[ReadDisk], left_out: &[String]) {
+    let v = Obj::new()
+        .set("format", crate::report::FORMAT)
+        .set("schema", crate::report::SCHEMA)
+        .set("os", os)
+        .set("storage", storage);
+    let Ok(l) = crate::load::layout::Layout::from_json(v.build()) else {
+        return;
+    };
+    for p in l.v.arr_at(&["storage", "zfs", "tools", "imported_pools"]) {
+        let (mut vdevs, mut disks) = (Vec::new(), Vec::new());
+        for x in crate::load::commands::unknown_vdevs(&l, p) {
+            let mut on = disks_of(sys, std::slice::from_ref(&x), seen);
+            on.retain(|d| left_out.contains(d));
+            if !on.is_empty() {
+                vdevs.push(x);
+            }
+            disks.extend(on);
+        }
+        if vdevs.is_empty() {
+            continue;
+        }
+        disks.sort();
+        disks.dedup();
+        let (n, disks) = (p.get_str("name").unwrap_or("?"), disks.join(" and "));
+        sys.warn_refused(format!("ZFS: the pool {n} is in this dump, but its {} is on {disks}, left out of this dump: bko-holt load refuses this layout; dump with {disks} too, or, if the system can do without the pool, export it (`zpool export {n}`) and leave out every disk it is on (it isn't in the backup then); then back up again", vdevs.join(", ")), None);
+    }
 }
 
 pub fn report(
@@ -983,6 +1022,9 @@ pub fn report_only(
                 })
                 .collect::<Vec<_>>(),
         );
+    if !left_out.is_empty() {
+        warn_split_pools(sys, super::os_json(sys, fam, os), storage.clone().build(), &seen, &left_out);
+    }
     let mut evidence = vec![format!(
         "machdep.bootmethod says {}",
         firmware.to_uppercase()

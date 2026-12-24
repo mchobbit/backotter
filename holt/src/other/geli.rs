@@ -2093,6 +2093,63 @@ pub(crate) mod tests {
         }
     }
 
+    /// A pool with devices both on a disk of the dump and on one left out:
+    /// load refuses it for those the dump doesn't have, and the dump says so,
+    /// by load's own word: a pool in GELI there or on a plain partition, a
+    /// mirror's half or a log.  Nothing is said where load has them all: with
+    /// both disks in the dump, or the pool exported and all its disks left out.
+    #[test]
+    fn a_pool_partly_on_a_left_out_disk_is_said() {
+        let vdev = |path: &str| format!(r#""{path}": {{"name": "{path}", "vdev_type": "disk", "path": "{path}"}}"#);
+        // The pool's data on DATA, its log on LOG; imported or not.
+        let dump = |data: &[&str], log: &[&str], imported: bool, only: &[&str]| {
+            let (t, r) = two_zroots();
+            let join = |d: &[&str]| d.iter().map(|p| vdev(p)).collect::<Vec<_>>().join(", ");
+            let json = format!(r#"{{"pools": {{"zroot": {{"vdevs": {{"zroot": {{"vdevs": {{{}}}}}}}, "logs": {{{}}}}}}}}}"#, join(data), join(log));
+            let lines = |d: &[&str]| d.iter().map(|p| format!("\t  {p}   ONLINE  0 0 0\n")).collect::<String>();
+            let text = format!("  pool: zroot\n state: ONLINE\nconfig:\n\n\tNAME STATE READ WRITE CKSUM\n\tzroot ONLINE 0 0 0\n{}\tlogs\n{}\nerrors: No known data errors\n", lines(data), lines(log));
+            let mut r = r
+                .with("mount -p", "/dev/vtbd0p2\t/\tufs\trw\t1 1\nzroot/usr/home\t/usr/home\tzfs\trw\t0 0\n")
+                .with("zpool status -j --json-int -P zroot", &json)
+                .with("zpool status -P", &text);
+            if !imported {
+                r = r
+                    .with("mount -p", "/dev/vtbd0p2\t/\tufs\trw\t1 1\n")
+                    .with("zpool list -H -o name", "")
+                    .with("zpool status -P", "no pools available\n");
+            }
+            let sys = Sys::new(t.root(), Box::new(r), true);
+            let os = crate::osrel::parse("ID=freebsd\nVERSION_ID=\"15.1\"\n");
+            let only: Vec<String> = only.iter().map(ToString::to_string).collect();
+            let v = freebsd::report_only(&sys, super::super::Family::FreeBsd, Some(&os), "x", &only);
+            let marks: Vec<String> = v.arr_at(&["restore_refused"]).iter().filter_map(|m| m.get_str("text")).filter(|m| m.contains("left out of this dump")).map(str::to_string).collect();
+            let l = crate::load::layout::Layout::from_json(v).unwrap();
+            let Ok(crate::load::Parsed::Run(o)) = crate::load::parse_args(&["l.json".to_string()]) else { unreachable!() };
+            let pairs = l.disks.iter().map(|d| (d.name.clone(), d.name.clone())).collect();
+            let b = crate::load::commands::build(&l, &o, &crate::load::target::Mapping { pairs, ..Default::default() });
+            let refused: Vec<String> = b.problems.into_iter().filter(|p| p.starts_with("ZFS vdev ")).collect();
+            (marks, refused)
+        };
+        let (eli, p1) = ("/dev/vtbd0p3.eli", "/dev/vtbd1p1");
+        let said = |vdev: &str, disk: &str| {
+            (
+                vec![format!("ZFS: the pool zroot is in this dump, but its {vdev} is on {disk}, left out of this dump: bko-holt load refuses this layout; dump with {disk} too, or, if the system can do without the pool, export it (`zpool export zroot`) and leave out every disk it is on (it isn't in the backup then); then back up again")],
+                vec![format!("ZFS vdev {vdev} isn't a device the layout knows")],
+            )
+        };
+        assert_eq!(dump(&[eli, p1], &[], true, &["vtbd0"]), said(p1, "vtbd1"));
+        assert_eq!(dump(&[eli], &[p1], true, &["vtbd0"]), said(p1, "vtbd1"));
+        // Its label on a plain partition of the disk kept.
+        assert_eq!(dump(&[eli, p1], &[], true, &["vtbd1"]), said(eli, "vtbd0"));
+        // All of it on the disk left out, inside GELI.
+        assert_eq!(dump(&[eli], &[], true, &["vtbd1"]), said(eli, "vtbd0"));
+        let none = (vec![], vec![]);
+        assert_eq!(dump(&[eli, p1], &[], true, &[]), none);
+        assert_eq!(dump(&[eli, p1], &[], true, &["vtbd0", "vtbd1"]), none);
+        assert_eq!(dump(&[eli], &[], true, &["vtbd0"]), none);
+        assert_eq!(dump(&[eli], &[], false, &["vtbd1"]), none);
+    }
+
     /// The pool of a disk left out has no say in whether load refuses the
     /// dump, which has nothing of it (F5 of 904f1d11's review): an encrypted
     /// clone outside its encryption root, a `zpool status` or `zpool get`

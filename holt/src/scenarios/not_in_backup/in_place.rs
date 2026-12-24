@@ -248,3 +248,100 @@ fn the_systems_own_esp_is_never_another_systems() {
         assert_eq!(whats(&not_restored(&notes)), [], "{os}");
     }
 }
+
+/// `--reformat` of a filesystem that no backup has, hidden or unmounted: the
+/// disk holds what the dump found until it is formatted, so it is refused as
+/// without the option, in the same words.  One that such a restore made there
+/// is another type, and isn't.
+#[test]
+fn a_reformat_of_a_filesystem_in_no_backup_is_refused_all_the_same() {
+    const OLD_AT_SRV: &str = "23 22 8:161 / /srv rw - TYPE /dev/sdk1 rw\n";
+    let disks = [("sda", "vdc"), ("sdk", "vdd"), ("sdl", "vde")];
+    let args = in_place(&disks);
+    let types: [(&str, Vec<u8>, [&str; 2]); 3] = [
+        ("ext4", ext4(0x33, "old"), ["xfs", "btrfs"]),
+        ("xfs", xfs_of(1_765_000_000, 900), ["ext4", "btrfs"]),
+        ("btrfs", btrfs_of(51234, 9000), ["ext4", "xfs"]),
+    ];
+    for (ty, fs, to) in types {
+        for hidden in [true, false] {
+            let t = machine("not-in-backup-reformat", "", "");
+            data_disk(&t, "sdk", (8, 160), &mbr_disk(&fs));
+            data_disk(&t, "sdl", (8, 176), &mbr_disk(&ext4(0x44, "new")));
+            let f = "/var/lib/dpkg/status";
+            let mut s = std::fs::read_to_string(t.p(f)).unwrap_or_default();
+            for (p, v) in [
+                ("e2fsprogs", "1.47.2-3"),
+                ("xfsprogs", "6.13.0-2"),
+                ("btrfs-progs", "6.14-1"),
+            ] {
+                let _ = write!(
+                    s,
+                    "\nPackage: {p}\nStatus: install ok installed\nArchitecture: amd64\nVersion: {v}\n"
+                );
+            }
+            t.file(f, s);
+            let sys = Sys::new(t.root(), Box::new(FakeRunner::default()), true);
+            let f = sys.open_dev("/dev/sdk1").unwrap();
+            let mut on_it = crate::probe::probe_all(&f).into_iter();
+            let id = on_it.find(|x| x.kind == ty).unwrap().uuid.unwrap();
+            let (opts, mounts) = if hidden {
+                (
+                    "defaults",
+                    format!("{}{NEW}", OLD_AT_SRV.replace("TYPE", ty)),
+                )
+            } else {
+                (
+                    "noauto",
+                    NEW.replace("/srv", "/new").replace("24 23", "24 22"),
+                )
+            };
+            let fstab = format!("UUID={id} /srv {ty} {opts} 0 2\n");
+            let v = hidden_dump(&t, &fstab, &mounts, &[]);
+            let on = itself(&t, &disks);
+            let plain = only_copies(&v, &on, &args, &[]);
+            assert_eq!(plain.len(), 1, "{ty} {hidden}: {plain:?}");
+            assert!(
+                plain[0]
+                    .text
+                    .starts_with(&format!("sdk1: its {ty} \"old\" "))
+            );
+            for to in to {
+                let what = format!("{ty} to {to}, hidden: {hidden}");
+                let new = format!("/srv={to}");
+                let more = ["--reformat", new.as_str()];
+                let p = problems(&v, &on, &args, &more);
+                assert_eq!(p.len(), 1, "{what}: {p:?}");
+                assert_eq!(p[0].text, plain[0].text, "{what}");
+                assert_eq!(
+                    p[0].to_json().compact(),
+                    plain[0].to_json().compact(),
+                    "{what}"
+                );
+                let accept = [&more[..], &["--accept-empty", "sdk1"]].concat();
+                assert_eq!(problems(&v, &on, &args, &accept).len(), 0, "{what}");
+                let blank = rescue(&["vdc", "vdd", "vde"]);
+                assert_eq!(only_copies(&v, &blank, &args, &more).len(), 0, "{what}");
+            }
+            // The note says what it was, not what it becomes.
+            let all: Vec<&str> = args.iter().map(String::as_str).collect();
+            let more = [
+                "--reformat",
+                &format!("/srv={}", to[0]),
+                "--accept-empty",
+                "sdk1",
+            ];
+            let (code, text) = load(&v, &on, &[&all[..], &more].concat());
+            assert_eq!(code, EXIT_OK, "{ty} {hidden}: {text}");
+            let said = format!("sdk1: WARNING: its {ty} \"old\" is made anew");
+            assert!(text.contains(&said), "{ty} {hidden}: {text}");
+            // Restored so before: the new type is what the target holds.
+            if ty == "ext4" {
+                let made = xfs_of(1_766_000_000, 900);
+                std::fs::write(on.p("/dev/vdd1"), made).unwrap();
+                let more = ["--reformat", "/srv=xfs"];
+                assert_eq!(only_copies(&v, &on, &args, &more).len(), 0);
+            }
+        }
+    }
+}

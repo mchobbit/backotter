@@ -1421,11 +1421,16 @@ fn content(c: &Change) -> Value {
 /// The layout every stage works from: each change's device holds its new
 /// filesystem, its btrfs entry is gone, its fstab entry is rewritten and its
 /// folded mounts are out.  R's problems and notes go in as
-/// `load_reformat.{problems,notes`}, for the plan.
+/// `load_reformat.{problems,notes`}, for the plan, and what the dump has of
+/// each filesystem it changes as `load_reformat.was` (`dumped_content`).
 pub fn apply(mut v: Value, r: &Reformat) -> Value {
+    let mut was = Obj::new().build();
     for c in &r.changes {
         for_each_device_mut(&mut v, |d| {
             if d.get("name").and_then(Value::as_str) == Some(c.src.as_str()) {
+                if let Some(old) = d.get("content") {
+                    was.put(&c.src, old.clone());
+                }
                 d.put("content", content(c));
             }
         });
@@ -1466,9 +1471,20 @@ pub fn apply(mut v: Value, r: &Reformat) -> Value {
             .set("problems", problems)
             .set("notes", notes)
             .set("restore_globs", r.restore_globs())
+            .set("was", was)
             .build(),
     );
     v
+}
+
+/// What the dump found on the device DEV of LAYOUT, which --reformat may have
+/// edited: a disk has that until it is formatted, not what --reformat makes.
+pub(crate) fn dumped_content<'a>(
+    layout: &'a crate::load::layout::Layout,
+    dev: &str,
+) -> Option<&'a Value> {
+    let was = layout.v.at(&["load_reformat", "was", dev]);
+    was.or_else(|| layout.content(dev))
 }
 
 /// LAYOUT as the stages work from it with OPTS's --reformats: edited once

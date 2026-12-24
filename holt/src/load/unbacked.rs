@@ -643,7 +643,11 @@ pub(crate) fn only_copy_problems(
         if opts.accept_empty.contains(src) {
             continue;
         }
-        let Some(c) = layout.content(src) else { continue };
+        // (As the dump has it, not as --reformat makes it: that is what the
+        // target still holds.)
+        let Some(c) = super::reformat::dumped_content(layout, src) else {
+            continue;
+        };
         let ty = s(c, "type").unwrap_or_default();
         // (Format makes nothing on it.)
         if !wipes && LEFT_EMPTY.contains(&ty.as_str()) {
@@ -1262,6 +1266,7 @@ impl Builder<'_> {
         } else {
             String::new()
         };
+        let c = super::reformat::dumped_content(self.layout, src).unwrap_or(c);
         let ty = s(c, "type").unwrap_or_default();
         let label = s(c, "label")
             .map(|l| format!(" \"{l}\""))

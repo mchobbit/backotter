@@ -3672,6 +3672,54 @@ fn an_fstab_line_for_the_seed_itself_is_refused_for_that() {
     }
 }
 
+/// A device taken out of a btrfs that is built on a seed, back in the
+/// machine: the kernel goes by the newest and passes it over, whichever
+/// comes first.
+#[test]
+fn a_device_taken_out_of_a_btrfs_on_a_seed_is_passed_over() {
+    let lines = "UUID=FS1 / btrfs subvol=root 0 0\nUUID=BOOT /boot ext4 defaults 1 2\n";
+    let three: &[(u32, &str)] = &[(1, "SEED"), (2, "FS1"), (3, "FS1")];
+    // (/dev/vda0 comes first, and its own tree may be overwritten.)
+    for (dev, tree_read) in [
+        ("/dev/vda4", true),
+        ("/dev/vda4", false),
+        ("/dev/vda0", true),
+        ("/dev/vda0", false),
+    ] {
+        let mut names = vec![dev, "/dev/vda2", "/dev/vda3"];
+        names.sort_unstable();
+        let mut disk = n("/dev/vda", "disk", "").kid(n("/dev/vda1", "part", "ext4").uuid("BOOT"));
+        for d in &names {
+            let of = if *d == "/dev/vda3" { "SEED" } else { "FS1" };
+            disk = disk.kid(n(d, "part", "btrfs").uuid(of));
+        }
+        let t = tree(&[disk]);
+        let two = &three[..2];
+        let mut f = seeded_devs(
+            seeded_fake(lines),
+            &names,
+            &[
+                (dev, "FS1", 3, 19, three),
+                ("/dev/vda2", "FS1", 2, 23, two),
+                ("/dev/vda3", "SEED", 1, 10, &three[..1]),
+            ],
+        )
+        .exact(&lsblk_key(&[]), Out::text(&t))
+        .exact(&lsblk_key(&["/dev/vda"]), Out::text(&t));
+        if !tree_read {
+            f = f.text(&tree_of(dev, &names), "");
+        }
+        let (c, v) = open(&f, &any_uncovered());
+        ok_or_show(c, &v, &f);
+        assert!(!f.called("top-SEED"), "{dev}");
+        assert!(
+            f.called(&format!("subvolid=5 /dev/vda2 {WORK}/top-FS1")),
+            "{dev}"
+        );
+        assert_eq!(super::close(&f, STATE).0, 0);
+    }
+}
+
 #[test]
 fn a_btrfs_built_on_a_seed_device_that_isnt_here_is_refused_for_that() {
     // FS1 on /dev/vda3 with DEVS in its chunk tree, the first HERE of them

@@ -2904,14 +2904,48 @@ impl<'a> Opener<'a> {
     /// which may be on a seed that isn't here, and then shows nothing.  Only
     /// MEMBERS (device, UUID) are looked at (`--noscan`).
     fn btrfs_seeds(&self, m: &str, members: &[(String, String)]) -> Vec<(u64, String)> {
+        let (tree, id) = self.btrfs_chunk_tree(m, members);
+        parse::btrfs_seed_devs(&tree, id)
+    }
+
+    /// The chunk tree itself, "" where it can't be read, and M's own ID.
+    fn btrfs_chunk_tree(&self, m: &str, members: &[(String, String)]) -> (String, Option<u64>) {
         let dump = self.cmd(&["btrfs", "inspect-internal", "dump-super", m]);
         let Some(root) = parse::btrfs_chunk_root(&dump.stdout) else {
-            return Vec::new();
+            return (String::new(), None);
         };
         let mut argv = vec!["btrfs", "inspect-internal", "dump-tree", "--noscan"];
         argv.extend(["--follow", "-b", root, m]);
         argv.extend(members.iter().map(|x| x.0.as_str()).filter(|x| *x != m));
-        parse::btrfs_seed_devs(&self.cmd(&argv).stdout, parse::btrfs_devid(&dump.stdout))
+        (self.cmd(&argv).stdout, parse::btrfs_devid(&dump.stdout))
+    }
+
+    /// With a seed device among MEMBERS (device, UUID): each device that its
+    /// btrfs's newest one, by GENERATIONS, has no more in its chunk tree.
+    /// One that was taken out of a btrfs and is back keeps its superblock;
+    /// the kernel goes by the newest, and passes it over.
+    fn btrfs_taken_out(
+        &self,
+        members: &[(String, String)],
+        generations: &BTreeMap<String, u64>,
+    ) -> Vec<String> {
+        let mut out = Vec::new();
+        for (m, uuid) in members {
+            let its = members.iter().filter(|x| x.1 == *uuid);
+            let newest = its.max_by_key(|x| generations.get(&x.0));
+            let Some((new, _)) = newest.filter(|x| generations.get(&x.0) > generations.get(m))
+            else {
+                continue;
+            };
+            let (tree, _) = self.btrfs_chunk_tree(new, members);
+            let devs = parse::btrfs_chunk_devs(&tree);
+            let dump = self.cmd(&["btrfs", "inspect-internal", "dump-super", m]);
+            let id = parse::btrfs_devid(&dump.stdout);
+            if !devs.is_empty() && id.is_some_and(|i| devs.iter().all(|d| d.0 != i)) {
+                out.push(m.clone());
+            }
+        }
+        out
     }
 
     /// Whether D is a device of the btrfs UUID, one of its seeds or its own.
@@ -2973,6 +3007,7 @@ impl<'a> Opener<'a> {
         // at before it is told of them.
         let mut supers: Vec<(&String, &String, Option<u64>, crate::rolog::BtrfsSuper)> = Vec::new();
         let mut marked = Vec::new();
+        let mut generations: BTreeMap<String, u64> = BTreeMap::new();
         for (m, uuid) in &members {
             let out = self.cmd(&["btrfs", "inspect-internal", "dump-super", m]);
             let Some(sb) = crate::rolog::parse_dump_super(&out.stdout) else {
@@ -2985,6 +3020,7 @@ impl<'a> Opener<'a> {
             if parse::btrfs_seeding(&out.stdout) {
                 marked.push(m.clone());
             }
+            generations.extend(parse::btrfs_generation(&out.stdout).map(|g| (m.clone(), g)));
             let id = parse::btrfs_devid(&out.stdout);
             if let Some((a, _, i, _)) = supers
                 .iter()
@@ -3013,6 +3049,12 @@ impl<'a> Opener<'a> {
         for (m, _) in &members {
             self.must("command_failed", &["btrfs", "device", "scan", m])?;
         }
+        let taken_out = if marked.is_empty() {
+            Vec::new()
+        } else {
+            self.btrfs_taken_out(&members, &generations)
+        };
+        supers.sort_by_key(|s| taken_out.contains(s.0));
         for (m, uuid, _, sb) in &supers {
             if sb.log_root != 0 {
                 return refuse_dev(
@@ -3024,7 +3066,14 @@ impl<'a> Opener<'a> {
                     ),
                 );
             }
-            let mut here = members.iter().filter(|x| x.1 == **uuid).count();
+            // (After its btrfs's others: that is there.)
+            if taken_out.contains(m) {
+                let its = self.btrfs.iter_mut().filter(|f| f.uuid == **uuid);
+                its.for_each(|f| f.members.push((*m).clone()));
+                continue;
+            }
+            let own = members.iter().filter(|x| x.1 == **uuid);
+            let mut here = own.filter(|x| !taken_out.contains(&x.0)).count();
             let mut on = Vec::new();
             if sb.num_devices > here as u64 {
                 // A seed device counts, under a UUID of its own.

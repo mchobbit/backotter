@@ -345,6 +345,14 @@ pub fn btrfs_devid(out: &str) -> Option<u64> {
     })
 }
 
+/// Its generation, in the same output: how new its superblock is.
+pub fn btrfs_generation(out: &str) -> Option<u64> {
+    out.lines().find_map(|l| {
+        let mut w = l.split_whitespace();
+        (w.next()? == "generation").then(|| w.next()?.parse().ok())?
+    })
+}
+
 /// Whether its flags, in the same output, mark the btrfs as a seed device
 /// (`btrfstune -S 1`).
 pub fn btrfs_seeding(out: &str) -> bool {

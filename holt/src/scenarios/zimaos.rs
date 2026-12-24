@@ -1776,6 +1776,42 @@ fn zimaos_load_other_disk() {
     }
 }
 
+/// A data disk with what load can't make on itself, or what it can, over what
+/// is left of an older table, in use or not: --leave-out-disk leaves it out,
+/// and the plan is that of a dump without it (join review, finding 2).
+#[test]
+fn zimaos_data_disk_over_an_older_table() {
+    use super::wholeitself::{all_over, lost};
+    let erofs = crate::probe::misc::sample::erofs(2048, 12, "e");
+    let ext4 = super::audit_probe::ext4(0x33, "share");
+    let alone = plan_of(&live_dump(), &[]);
+    for (kind, fs) in [("erofs", erofs), ("ext4", ext4)] {
+        for img in [all_over(&fs, 0), all_over(&fs, 1), lost(512, &fs)] {
+            for mounted in [false, true] {
+                let t = live_tree(false);
+                t.disk("sdk", "8:160", &img, 512);
+                if mounted {
+                    let at = format!("90 1 8:160 / /media/data rw - {kind} /dev/sdk rw\n");
+                    t.file("/proc/self/mountinfo", mountinfo("ro,relatime") + &at);
+                }
+                let (v, r) = live_run(&t);
+                assert_eq!(r, None, "{kind}");
+                let b = super::audit_r2bugreport::planned_on(&v, "vda");
+                assert_eq!(other_disks(&b).len(), 1, "{kind}: {:?}", b.problems);
+                let l = crate::load::layout::Layout::from_json(v).unwrap();
+                let left = l.leave_out_disks(&["sdk".to_string()]);
+                assert_eq!(left.problems, [""; 0], "{kind}");
+                let b = plan_of(&left.layout.v, &[]);
+                assert_eq!(
+                    (&b.problems, &b.notes, &b.stages),
+                    (&alone.problems, &alone.notes, &alone.stages),
+                    "{kind}, mounted: {mounted}"
+                );
+            }
+        }
+    }
+}
+
 /// A data disk with LVM: vg0's `root` is a mounted ext4, and its `swap_1`,
 /// which holds nothing known, a raw volume: one of the backup's sources.  The
 /// disk is refused all the same, and can be left out.

@@ -56,7 +56,7 @@ fn over(fs: &[u8], parts: usize) -> Vec<u8> {
 }
 
 /// A disk with a protective MBR and no GPT, FS from its byte AT.
-fn lost(at: usize, fs: &[u8]) -> Vec<u8> {
+pub(super) fn lost(at: usize, fs: &[u8]) -> Vec<u8> {
     let mut img = vec![0u8; SIZE];
     if let Some(fs) = fs.get(at..) {
         img[at..at + fs.len()].copy_from_slice(fs);
@@ -1823,7 +1823,7 @@ fn unmade() -> Vec<(&'static str, Vec<u8>, &'static str, &'static str)> {
 
 /// FS over the start of an older GPT with PARTS partitions, and what FS has
 /// further on where that GPT has nothing.
-fn all_over(fs: &[u8], parts: usize) -> Vec<u8> {
+pub(super) fn all_over(fs: &[u8], parts: usize) -> Vec<u8> {
     let mut img = over(&fs[..fs.len().min(34 * 512)], parts);
     for (to, from) in img.iter_mut().zip(fs).skip(34 * 512) {
         *to |= from;

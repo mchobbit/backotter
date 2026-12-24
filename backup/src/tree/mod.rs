@@ -1236,6 +1236,79 @@ pub(crate) mod tests {
         assert_eq!(wrong, Vec::<String>::new());
     }
 
+    /// Load makes a volume group that is open whatever of it is in the
+    /// backup, and can't with a disk of it missing: a restore would stop at
+    /// it with the disks wiped.  Setup stops, with that LV mounted or left
+    /// out, and each run says it.
+    #[test]
+    fn an_open_group_with_a_disk_missing() {
+        const DM: &[&str] = &["storage", "dm_devices"];
+        const PV: &str = r#""dev_size_bytes": 8589934592, "pe_start_bytes": 1048576, "pe_count": 2047, "status": ["ALLOCATABLE"]"#;
+        let group = |second: &str| {
+            let mut l = corpus("gentoo");
+            let disk = r#"[{"name": "vdb", "path": "/dev/vdb", "kind": "disk", "size_bytes": 8589934592, "logical_sector_size": 512,
+                 "links": [], "holders": ["dm-9"], "slaves": [], "mounted_at": [], "partition_table": null, "partitions": [],
+                 "content": {"type": "LVM2_member", "usage": "raid", "uuid": "pv-1"}}]"#;
+            add(&mut l, &["storage", "disks"], disk);
+            let vg = format!(
+                r#"[{{"name": "vg1", "id": "vg-1", "extent_size_bytes": 4194304, "status": ["RESIZEABLE", "READ", "WRITE"], "seqno": 4,
+                     "physical_volumes": [{{"name": "pv0", "id": "pv-1", "device_hint": "/dev/vdb", {PV}, "device": "vdb"}}{second}],
+                     "logical_volumes": [{{"name": "old", "id": "lv-9", "status": ["READ", "WRITE", "VISIBLE"], "flags": [], "size_bytes": 4194304,
+                       "segments": [{{"start_extent": 0, "extent_count": 1, "type": "striped", "stripe_count": 1, "stripes": ["pv0", 0]}}], "active_device": "dm-9"}}]}}]"#
+            );
+            add(&mut l, &["storage", "lvm", "volume_groups"], &vg);
+            let lv = format!(
+                r#"[{{"name": "dm-9", "path": "/dev/dm-9", "links": ["/dev/vg1/old"], "size_bytes": 4194304, "slaves": ["vdb"], "holders": [],
+                     "mounted_at": [], "dm": {{"dm_name": "vg1-old", "target": "lvm", "vg": "vg1", "lv": "old"}}, "content": {}}}]"#,
+                fs("ext4", "e-9")
+            );
+            add(&mut l, DM, &lv);
+            l
+        };
+        let missing = format!(
+            r#", {{"name": "pv1", "id": "pv-2", "device_hint": "/dev/vdc", {PV}, "device": null}}"#
+        );
+        let lost = "volume group vg1: its PV pv1 is on no device of the dump";
+        for (second, mounted) in [
+            (missing.as_str(), true),
+            (missing.as_str(), false),
+            ("", true),
+            ("", false),
+        ] {
+            let case = format!("{second}, mounted: {mounted}");
+            let mut l = group(second);
+            if mounted {
+                system_mounts(&mut l, "dm-9", "ext4", "/srv");
+                let mut dms = l
+                    .at_mut(DM)
+                    .and_then(Value::as_array_mut)
+                    .unwrap()
+                    .iter_mut();
+                let lv = dms.find(|d| d.get_str("name") == Some("dm-9")).unwrap();
+                lv.put("mounted_at", Value::Arr(vec!["/srv".into()]));
+            }
+            // As the dump warns of it.
+            l.put("warnings", bko_holt::load::refusals_warned(&l));
+            let lo = leave_all_out(&l);
+            assert_eq!(lo.len(), usize::from(!mounted), "{case}: {lo:?}");
+            let view = Setup {
+                left_out: &lo,
+                target_uuid: None,
+            };
+            let stopped = plan_restorable(&l, &view).err().map(|s| s.text);
+            let gone = !second.is_empty();
+            assert_eq!(stopped.is_some(), gone, "{case}: {stopped:?}");
+            assert!(stopped.is_none_or(|t| t.contains(lost)), "{case}");
+            let said = plan(&l, &view).unwrap().said;
+            let of = said.iter().filter(|t| t.contains(lost)).count();
+            // (By the dump and by load, each in its own words.)
+            assert_eq!(of, 2 * usize::from(gone), "{case}: {said:?}");
+            let kept = stored::stored(&l, &view);
+            let warned = restorable::warnings(&kept);
+            assert_eq!(warned.len(), usize::from(gone), "{case}: {warned:?}");
+        }
+    }
+
     /// QA 9: an LV the dump couldn't activate stops neither setup nor a run:
     /// setup has no way to leave it out, and a restore takes the backup with
     /// `--accept-empty`.  Both say so.

@@ -2965,7 +2965,13 @@ tests/tree_root.rs).*  Where this spec left it open:
   bs1-common's list of types), through every stack; a file system another
   device of which is covered is covered only for a multi-device btrfs or
   bcachefs, each device its own (a copy with the same UUID, a mirrored
-  ESP or a cloned ext4, isn't); a mounted file system every mount of which
+  ESP or a cloned ext4, isn't); a btrfs's seed device, which has a UUID of
+  its own, is one of the btrfs built on it (`storage.btrfs`'s `seeds`), so
+  it is covered with that one, and what a setup from before said of it
+  takes nothing out; but a seed that load makes by itself (fstab or the
+  boot configuration names it; bko-holt's `load::seed_devices`), or with
+  nothing covered built on it, is asked about like any other (QA 66); a
+  mounted file system every mount of which
   is under another file system's at the same path is refused; a LUKS
   container, md member or LVM physical volume nothing is open on is
   refused (its file systems were never probed), but not a PV of an open VG

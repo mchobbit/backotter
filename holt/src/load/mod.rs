@@ -1278,6 +1278,12 @@ pub fn refusals_warned(v: &crate::json::Value) -> Vec<String> {
     unrecognised::dump_warnings(v)
 }
 
+/// The seed devices in the report V that are devices of a btrfs built on
+/// them, by name, each with that one's UUID (load/seeds.rs).
+pub fn seed_devices(v: &crate::json::Value) -> Vec<(String, String)> {
+    seeds::devices(v)
+}
+
 /// The suffix `report-bug` gives a boot-area or ESP image's key when it
 /// leaves the image out of a report (`KEY_omitted`: its size and CRC-32).
 pub const OMITTED: &str = "_omitted";

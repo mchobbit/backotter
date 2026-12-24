@@ -6,8 +6,9 @@
 //!   tree, or left out on purpose by the dump: Ubuntu's ZFS keystore) and
 //!   not only under another file system's mount at the same path, is a
 //!   hint's device, is another device of a file system that is (a btrfs
-//!   or bcachefs over several; a copy with the same UUID isn't), or is
-//!   left out by setup (by UUID, or by its partition's PARTUUID);
+//!   or bcachefs over several, a btrfs's seed device; a copy with the same
+//!   UUID isn't), or is left out by setup (by UUID, or by its partition's
+//!   PARTUUID);
 //!   bs1-common's `check_coverage`, widened from its list of types to
 //!   every device the dump probed as a file system;
 //! - every LUKS container, md member and LVM physical volume is open (a
@@ -37,6 +38,7 @@ use super::sources::{LabelPool, label_pools, layout_pools, pool_of};
 use super::{Entry, Hint, Origin, Refusals, Setup, blank, exact, path_ok};
 use crate::config::{LeftOut, LeftOutId};
 use bko_holt::json::Value;
+use bko_holt::load;
 use bko_holt::parttable;
 use bko_holt::report::{human, system_mount};
 use std::collections::{BTreeMap, BTreeSet};
@@ -70,6 +72,9 @@ pub struct Dev {
     /// devices the file system has.
     pub member: Option<String>,
     pub members: Option<u64>,
+    /// The btrfs that are built on it, a seed device, by UUID: it is a device
+    /// of theirs too, with a UUID of its own.
+    pub seed_of: Vec<String>,
     /// A partition's PARTUUID.
     pub partuuid: Option<String>,
     /// Why the system needs it though nothing may have it mounted
@@ -134,6 +139,7 @@ pub fn devices(layout: &Value) -> Vec<Dev> {
         .collect();
     let pools = label_pools(layout);
     let units = units(layout, &pools);
+    let seeds = load::seed_devices(layout);
     let all = each(layout);
     let disks = layout.arr_at(&["storage", "disks"]);
     let one = |(d, whole): &(&Value, &Value)| -> Option<Dev> {
@@ -174,6 +180,11 @@ pub fn devices(layout: &Value) -> Vec<Dev> {
                 .at(&["content", "num_devices"])
                 .or_else(|| d.at(&["content", "nr_devices"]))
                 .and_then(Value::as_u64),
+            seed_of: seeds
+                .iter()
+                .filter(|(n, _)| d.get_str("name") == Some(n))
+                .map(|(_, u)| u.clone())
+                .collect(),
             partuuid: s(&["uuid"]),
             needed: needed.get(d.get_str("name")?).cloned(),
             fstab: fstab_path(layout, d.get_str("name")?),
@@ -530,7 +541,7 @@ pub fn left_out(devs: &[Dev], setup: &Setup<'_>) -> BTreeSet<String> {
     loop {
         let stays = |o: &&Dev| !out.contains(&o.name);
         let needs = |o: &Dev, d: &Dev| {
-            o.on.contains(&d.name) || o.with.contains(&d.name) || same_fs_other_device(o, d)
+            o.on.contains(&d.name) || o.with.contains(&d.name) || device_of(d, o)
         };
         let needed: Vec<String> = devs
             .iter()
@@ -729,6 +740,15 @@ fn same_fs_other_device(a: &Dev, b: &Dev) -> bool {
         && matches!((&a.member, &b.member), (Some(x), Some(y)) if x != y)
 }
 
+/// Whether D is another device of the file system on O: `same_fs_other_device`,
+/// or a seed device that O's btrfs is built on.  That one hasn't all its files
+/// without D; D's own, from before, is there without O.
+fn device_of(d: &Dev, o: &Dev) -> bool {
+    let built = |u: &String| d.seed_of.iter().any(|s| same_uuid(s, u));
+    same_fs_other_device(d, o)
+        || o.fstype.as_deref() == Some("btrfs") && o.uuid.as_ref().is_some_and(built)
+}
+
 /// Whether D is a disk of firmware RAID.
 pub(super) fn raid_member(d: &str, devs: &[Dev]) -> bool {
     devs.iter()
@@ -745,7 +765,7 @@ pub(super) fn raid_member(d: &str, devs: &[Dev]) -> bool {
 /// Why setup can't leave it out: the system needs it, or it has no name of
 /// its own that lasts.
 pub(super) fn way_out(d: &Dev, devs: &[Dev]) -> Result<LeftOut, String> {
-    let same = |o: &Dev| o.name == d.name || same_fs_other_device(o, d);
+    let same = |o: &Dev| o.name == d.name || device_of(d, o);
     if let Some(why) = devs
         .iter()
         .filter(|o| same(o))
@@ -872,7 +892,7 @@ pub fn filesystems(
             }
             continue;
         }
-        if covered.iter().any(|c| same_fs_other_device(d, c)) {
+        if covered.iter().any(|c| device_of(d, c)) {
             continue;
         }
         if left_out.contains(&d.name) {

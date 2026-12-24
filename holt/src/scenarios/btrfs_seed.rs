@@ -473,6 +473,55 @@ fn a_seed_that_fstab_mounts_too() {
     );
 }
 
+/// bko-backup asks about a btrfs that its backup has no files of.  A seed's
+/// come with those of what is built on it, unless the restore makes the seed
+/// by itself.
+#[test]
+fn the_seed_devices_a_backup_has_all_of() {
+    let of = |v: &Value| crate::load::seed_devices(v);
+    let own = |v: &Value| mkfs(&plan(v, &[]), SEED).len();
+    let v = run(&sprouted(60 * MIB), true, runner());
+    assert_eq!(of(&v), [("vdc".to_string(), SPROUT.to_string())]);
+    assert_eq!(own(&v), 0);
+    // An old dump's line by the label both have doesn't name the seed.
+    let mut label = v.clone();
+    fstab_line(&mut label, "/srv").put("resolves_to", "vdc");
+    assert_eq!((of(&label), own(&label)), (of(&v), 0));
+
+    let mut by_line = v.clone();
+    let mut line = fstab_line(&mut by_line, "/srv").clone();
+    line.put("spec", format!("UUID={SEED}"));
+    line.put("file", "/golden");
+    line.put("resolves_to", "vdc");
+    line.put("ambiguous", Value::Null);
+    let Some(Value::Arr(lines)) = by_line.at_mut(&["storage", "fstab"]) else {
+        unreachable!()
+    };
+    lines.push(line);
+    let mut mounted = v.clone();
+    entry_mut(&mut mounted, SEED).put("mounted", true);
+    let mut booted = v.clone();
+    set_at(
+        &mut booted,
+        &["boot", "cmdline"],
+        format!("root=UUID={SEED} ro").as_str().into(),
+    );
+    let mut elsewhere = v.clone();
+    let seeds = entry_mut(&mut elsewhere, SPROUT).get_mut("seeds");
+    let Some(Value::Arr(seeds)) = seeds else {
+        unreachable!()
+    };
+    seeds[0].put("device", Value::Null);
+    for (v, what) in [
+        (by_line, "fstab"),
+        (mounted, "mounted"),
+        (booted, "boot"),
+        (elsewhere, "not in the dump"),
+    ] {
+        assert_eq!((of(&v), own(&v)), (Vec::new(), 1), "{what}");
+    }
+}
+
 /// The commands of B's boot stage that run `bko-holt rewrite`, from its
 /// first option on.
 fn rewrites(b: &Built) -> Vec<String> {

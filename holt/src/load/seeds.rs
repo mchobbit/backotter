@@ -209,6 +209,26 @@ pub(crate) fn built_on(v: &Value, seed: &str) -> Vec<String> {
         .collect()
 }
 
+/// The seed devices of the report V, by name, each with the UUID of a btrfs
+/// that is built on it: with that one's files a backup has what is on them.
+/// Not those of a seed that is `needed` by itself, which a restore makes
+/// anew for its own files.
+pub(super) fn devices(v: &Value) -> Vec<(String, String)> {
+    let fss = v.arr_at(&["storage", "btrfs"]);
+    if fss.iter().all(|f| seeds(f, "seeds").is_empty()) {
+        return Vec::new();
+    }
+    let mut v = v.clone();
+    mounted_lines(&mut v);
+    let on = |f: &Value| -> Vec<(String, String)> {
+        let its = seeds(f, "seeds").into_iter();
+        its.filter(|(u, _)| needed(&v, u).is_none())
+            .filter_map(|(_, dev)| Some((dev?, uuid(f))))
+            .collect()
+    };
+    fss.iter().flat_map(on).collect()
+}
+
 /// The btrfs of the layout V that stay by themselves, by UUID, each seed
 /// among them with why: those no other is built on, the seeds `needed`, and
 /// those that more than one of all these is built on.

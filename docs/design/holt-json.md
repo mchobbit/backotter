@@ -2980,6 +2980,9 @@ the boot stage changes the restored fstab so (`bko-holt rewrite
 again (`apart`): they hold nothing then, `emptied_seeds` has what they were,
 and a line that named one by its device gets the new one's UUID too.
 
+bko-backup takes a seed for a device of what is built on it, but for one
+that load makes by itself (`load::seed_devices`).
+
 ### Schema
 
 The dump stays `bko-holt` schema 1: the sections are new keys, which

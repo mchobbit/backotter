@@ -1135,8 +1135,132 @@ mod tests {
                 let set = |d: &Value| d.get(k).is_some_and(|t| !t.is_null());
                 disks.map(set).collect::<Vec<_>>()
             };
-            assert_eq!(has("partition_table"), [stays, true]);
-            assert_eq!(has("left_out_table"), [!stays, false]);
+            assert_eq!(has("partition_table"), [stays, true], "{ty}");
+            assert_eq!(has("left_out_table"), [!stays, false], "{ty}");
+            // Load then makes nothing on it.
+            let given = Layout::from_json(kept).unwrap();
+            assert_eq!(given.disk("sdb").unwrap().used, stays, "{ty}");
+        }
+    }
+
+    /// The btrfs device DEV, numbered N, of the COUNT of the file system FSID.
+    fn btrfs_on(dev: u32, fsid: &str, n: u32, count: u32) -> Item {
+        let content = format!(
+            r#"{{"type": "btrfs", "usage": "filesystem", "uuid": "{fsid}", "num_devices": {count},
+                "device": {{"uuid": "d-{n}", "devid": {n}}}}}"#
+        );
+        (PARTS, part(dev, DATA, &content, ""))
+    }
+
+    /// What the dump says of that file system, on DEV and on SEEDS: a number,
+    /// a file system and its device.
+    fn btrfs_entry(fsid: &str, dev: &str, seeds: &[(u32, &str, &str)]) -> Item {
+        let seeds: Vec<String> = seeds
+            .iter()
+            .map(|(n, uuid, dev)| {
+                format!(r#"{{"devid": {n}, "uuid": "{uuid}", "device": "{dev}"}}"#)
+            })
+            .collect();
+        let seeds = match seeds[..] {
+            [] => String::new(),
+            _ => format!(r#""seeds": [{}], "#, seeds.join(",")),
+        };
+        let entry = format!(
+            r#"{{"uuid": "{fsid}", "label": null, "devices": ["{dev}"], {seeds}"mounted": false,
+                "mounted_subvolumes": [], "subvolumes": null}}"#
+        );
+        (BTRFS, entry)
+    }
+
+    /// QA 66: a seed device (`btrfstune -S 1`) keeps the UUID of its own
+    /// btrfs, and is a device of the one that was built on it: with that one
+    /// in the backup setup doesn't ask about it, and a setup that did took
+    /// nothing from the backup.  One with nothing built on it that is in the
+    /// backup is something of its own, and so is one that fstab mounts by
+    /// itself: load makes that again, empty.
+    #[test]
+    fn the_seed_device_of_a_btrfs() {
+        let chain = |up_to: u32| -> Vec<Item> {
+            let all = [
+                (1, "f-1", "vda21"),
+                (2, "f-2", "vda22"),
+                (3, "f-3", "vda23"),
+            ];
+            let of = |n: u32| {
+                let (_, fsid, dev) = all[n as usize - 1];
+                [
+                    btrfs_on(20 + n, fsid, n, n),
+                    btrfs_entry(fsid, dev, &all[..n as usize - 1]),
+                ]
+            };
+            (1..=up_to).flat_map(of).collect()
+        };
+        let mount = |items: &mut Vec<Item>, dev: &str, to: &str| {
+            for (_, x) in items.iter_mut() {
+                if x.contains(&format!(r#""name": "{dev}""#)) {
+                    *x = at(x, to);
+                }
+                if x.contains(&format!(r#""devices": ["{dev}"]"#)) {
+                    *x = x.replace(r#""mounted": false"#, r#""mounted": true"#);
+                }
+            }
+            items.extend(mounted(dev, &format!("/dev/{dev}"), "btrfs", to));
+        };
+        let uuid = |n: u32| LeftOutId::Uuid(format!("f-{n}"));
+        // How many, those mounted, whether fstab has the first, those asked
+        // about.
+        for (count, used, line, asked) in [
+            (1, &[][..], false, &[1][..]),
+            (2, &[2], false, &[]),
+            (2, &[], false, &[1, 2]),
+            (2, &[1], false, &[2]),
+            (2, &[2], true, &[1]),
+            (3, &[3], false, &[]),
+            (3, &[2], false, &[3]),
+        ] {
+            let mut items = chain(count);
+            if line {
+                items.push(fstab("UUID=f-1", "/golden", r#""vda21""#));
+            }
+            for n in used {
+                mount(&mut items, &format!("vda2{n}"), &format!("/srv{n}"));
+            }
+            let l = with(&items, &[]);
+            let case = format!("{count} devices, mounted {used:?}, in fstab: {line}");
+            let ids: Vec<LeftOutId> = uncovered(&l, &NONE)
+                .unwrap()
+                .into_iter()
+                .map(|i| i.id)
+                .collect();
+            let want: Vec<LeftOutId> = asked.iter().map(|n| uuid(*n)).collect();
+            assert_eq!(ids, want, "{case}");
+            // All of them named, as by a setup that asked about each.
+            let left_out: Vec<LeftOut> = (1..=count)
+                .filter(|n| !used.contains(n))
+                .map(|n| LeftOut {
+                    id: uuid(n),
+                    path: None,
+                })
+                .collect();
+            let setup = Setup {
+                left_out: &left_out,
+                target_uuid: None,
+            };
+            let p = plan(&l, &setup).unwrap();
+            let left = |t: &&String| t.contains("left out by setup");
+            assert_eq!(p.said.iter().filter(left).count(), asked.len(), "{case}");
+            let mut kept = stored(&l, &setup);
+            // Load makes the one in the backup on all its devices.
+            let made = Layout::from_json(kept.clone()).unwrap();
+            for n in used {
+                let is = |f: &&Value| f.get_str("uuid") == Some(&format!("f-{n}"));
+                let f = made.arr(BTRFS).iter().find(is).unwrap();
+                let on = (1..=*n).filter(|n| !asked.contains(n));
+                let on: Vec<Value> = on.map(|n| Value::from(format!("vda2{n}"))).collect();
+                assert_eq!(f.arr_at(&["devices"]), on, "{case}");
+            }
+            let want: Vec<String> = asked.iter().map(|n| format!("vda2{n}")).collect();
+            assert_eq!(marked(&mut kept), want, "{case}");
         }
     }
 

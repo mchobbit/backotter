@@ -335,6 +335,51 @@ fn what_was_mounted_below_such_a_place_is_let_through() {
     assert!(b.notes.iter().any(|n| n.ends_with(says)), "{:#?}", b.notes);
 }
 
+/// One that fstab has below such a place, but that wasn't mounted there when backed
+/// up, is mounted there too.  What the backup has in that directory is left out
+/// with the rest, unless it is of another that was mounted there.
+#[test]
+fn one_that_fstab_has_below_such_a_place_is_mounted_there_too() {
+    let t = machine();
+    let fstab = fstab_line(0x66, "/boot") + &fstab_line(0x55, "/boot/x");
+    let mounts = [
+        ('k', "/", "/boot"),
+        ('l', "/", "/boot"),
+        ('k', "/", "/mnt/x"),
+        ('m', "/", "/mnt/y"),
+        ('n', "/", "/boot/x"),
+    ];
+    let out = "is left out, so that it doesn't stand for the filesystem's root";
+    let share = format!(
+        "(nas:/export/srv (nfs4) was mounted there) {out}, but files in it, if the backup has any, go onto the ext4 on sdm1"
+    );
+    let all = [
+        "**",
+        "!/boot/x",
+        "!/boot/**",
+        "!/boot",
+        "/boot/x/**",
+        "/boot/x",
+        "!/boot/x",
+    ];
+    for (n, itself, left) in [
+        (
+            4,
+            format!("(the directory of the filesystem below) {out}"),
+            &all[1..4],
+        ),
+        (5, share, &all),
+    ] {
+        let b = plan(&dump_with(&t, &(fstab.clone(), &mounts[..n])));
+        let shown = ["/boot sdr1", "/boot/x sdt1", "/mnt/x sdr1", "/mnt/y sdt1"];
+        assert_eq!(mounts_of(&b), shown);
+        assert_eq!(globs(&b), left);
+        let itself = format!("; the backup's /boot/x itself {itself}");
+        let is_said = b.notes.iter().any(|n| n.ends_with(&itself));
+        assert!(is_said, "{:#?}", b.notes);
+    }
+}
+
 /// The system's ESP is mounted where fstab has it, and at one of the usual places
 /// without a line too, with its own files.  Anywhere else it is a disk like any
 /// other.
@@ -633,6 +678,9 @@ fn one_isnt_left_to_a_mount_that_was_another_subvolumes() {
         let back = back_at("/mnt/y", what, "/srv", by, "goes back onto sdm1");
         assert_eq!(moved_notes(&b), [back]);
         assert_eq!(warnings_of(&b), [says]);
+        let out = "; the backup's /boot itself (the btrfs \"old\" on sdn1 was mounted there) is left out, so that it doesn't stand for the filesystem's root, but files in it, if the backup has any, go onto the btrfs on sdn1";
+        let is_out = b.notes.iter().any(|n| n.ends_with(out));
+        assert_eq!(is_out, glob == "!/boot", "{:#?}", b.notes);
     }
 }
 

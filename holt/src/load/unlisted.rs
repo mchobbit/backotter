@@ -37,7 +37,8 @@
 //! what the backup has under that line's path goes back on the filesystem
 //! below; one at /boot, an ESP or below /boot, mounted all the same, is
 //! mounted at both (with the options of the mount by hand, which the
-//! first of the two sets), and that line's directory is left out.  A
+//! first of the two sets), and that line's directory is left out, but not
+//! what the backup has in it, which goes onto the filesystem too.  A
 //! btrfs subvolume reached at its own path through a mounted parent
 //! subvolume (`MicroOS`'s /etc) needs no mount
 //! of its own; one reached at another path through one mounted when
@@ -717,7 +718,13 @@ impl Builder<'_> {
             for other in &others {
                 // (load/elsewhere.rs says it of one that was hidden there.)
                 if !self.stays_at(other) {
-                    self.unlisted_unheld(u, &what, other, same);
+                    let last = ms.iter().rfind(|(p, _)| trim(p) == *other);
+                    let onto = if last.is_none_or(|(_, c)| c.argv.contains(&dev)) {
+                        &what
+                    } else {
+                        "what another fstab line mounts over it"
+                    };
+                    self.unlisted_unheld(u, &what, other, same, onto);
                 }
                 if same {
                     Self::unlisted_same_options(ms, other, &ty, &opts);
@@ -831,19 +838,31 @@ impl Builder<'_> {
     /// where it wasn't mounted when backed up (noauto, and mounted for the
     /// restore all the same: /boot, an ESP, below /boot, or a dump without
     /// backup sources; `noauto_unmounted`; a btrfs's, `BtrfsWay::Unheld`):
-    /// the backup has its files at U's path, and at OTHER only the
-    /// directory of the filesystem below, which isn't its root.  Mounted at both; OTHER's
-    /// directory left out of the restore, so that its metadata isn't put
-    /// on the filesystem's root.  SAME: OTHER's mount takes U's options
-    /// (`unlisted_same_options`).
-    fn unlisted_unheld(&mut self, u: &Unlisted, what: &str, other: &str, same: bool) {
+    /// the backup has its files at U's path, and at OTHER the directory of
+    /// the filesystem below, or what was mounted there instead, which isn't
+    /// its root.  Mounted at both; OTHER's directory left out of the restore,
+    /// so that its metadata isn't put on the filesystem's root, but no files
+    /// in it: they go ONTO what is mounted there.  SAME: OTHER's mount takes U's
+    /// options (`unlisted_same_options`).
+    fn unlisted_unheld(&mut self, u: &Unlisted, what: &str, other: &str, same: bool, onto: &str) {
         let opts = if same {
             format!(" (with the options of its mount at {})", u.path)
         } else {
             String::new()
         };
+        let mounts = self.layout.arr(&["storage", "mounts"]);
+        let seen = self.hidden.seen_at(mounts, other);
+        let below = match seen {
+            Some(e) => format!("{} was mounted there", self.named(e)),
+            None => "the directory of the filesystem below".into(),
+        };
+        let files = if seen.is_none() && self.is_left_out_below(other) {
+            String::new()
+        } else {
+            format!(", but files in it, if the backup has any, go onto {onto}")
+        };
         self.notes.push(format!(
-            "{what} is mounted at {other} by an fstab line, though it wasn't mounted there when backed up, and was mounted at {} by none: mounted at both for the restore{opts}, its files restored at {}; the backup's {other} (the directory of the filesystem below) is left out, so that it doesn't stand for the filesystem's root",
+            "{what} is mounted at {other} by an fstab line, though it wasn't mounted there when backed up, and was mounted at {} by none: mounted at both for the restore{opts}, its files restored at {}; the backup's {other} itself ({below}) is left out, so that it doesn't stand for the filesystem's root{files}",
             u.path, u.path
         ));
         self.unlisted_globs

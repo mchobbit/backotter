@@ -719,6 +719,14 @@ impl Case {
         if let Some(p) = at.filter(|p| !is_back(p)) {
             return Some(format!("not at {p}"));
         }
+        let itself = between(note, "; the backup's ", " itself (");
+        if let Some(x) = itself.and_then(|p| self.places.get(p)) {
+            let onto = x.onto.as_ref().and_then(|(to, _)| device(to.0));
+            let end = onto.map_or("filesystem's root".to_string(), |d| format!(" on {d}"));
+            if !note.ends_with(&end) {
+                return Some(format!("the files in it go onto {onto:?}"));
+            }
+        }
         let (astray, mixed) = (
             "is made anew, but what the ",
             "gets files that aren't its own",

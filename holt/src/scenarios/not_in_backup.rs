@@ -17,7 +17,8 @@
 use super::audit_probe::{SECTORS, START, ext4, machine, mbr_disk, planned, uuid};
 use super::audit_r2bugreport::planned_on;
 use super::{
-    MIB, easyos, kdelinux, puppy, put, run, set_in, tinyhat, ubuntu_core, warning_texts, zimaos,
+    MIB, easyos, kdelinux, puppy, put, run, set_in, steamos, tinyhat, ubuntu_core, warning_texts,
+    zimaos,
 };
 use crate::json::Value;
 use crate::load::codes::{Note, NoteCode, Problem, ProblemCode};
@@ -3422,41 +3423,24 @@ fn a_hidden_btrfs_is_refused_in_place_with_all_that_was_hidden() {
     assert_eq!(devs(&both).len(), 0);
 }
 
-/// A partition of an own tree that another disk hid, in a dump that has that:
-/// its files are in no backup, so it is refused in place as well, on `SteamOS`
-/// too.  A data disk there isn't (it is `disk_not_in_backup`'s).
+/// A partition of an own tree that another disk hid, in a dump made before
+/// that refused it: its files are in no backup, so it is refused in place as
+/// well, on `SteamOS` too.  A data disk there isn't (it is
+/// `disk_not_in_backup`'s).
 #[test]
 fn an_own_trees_hidden_partition_is_refused_in_place() {
-    let st = super::steamos::Steam::default();
-    let (steam, kde) = (
-        super::steamos::steamos_tree(st),
-        kdelinux::kdelinux_tree(true),
-    );
-    for (t, r, disk, dev, at) in [
-        (
-            &steam,
-            super::steamos::steamos_runner(st),
-            "vda",
-            "vda8",
-            "/home",
-        ),
-        (
-            &kde,
-            kdelinux::kdelinux_runner(),
-            "nvme0n1",
-            "nvme0n1p2",
-            "/system",
-        ),
+    for (os, disk, dev, at) in [
+        ("SteamOS", "vda", "vda8", "/home"),
+        ("KDE Linux", "nvme0n1", "nvme0n1p2", "/system"),
     ] {
-        cover_own_data(t);
-        let v = run(t, true, r);
+        let (t, v) = dumped_over_own_data(os, at);
         let disks = [
             (disk, "vdc"),
             ("sdk", "vdd"),
             ("sdl", "vde"),
             ("sdm", "vdf"),
         ];
-        let (on, args) = (itself(t, &disks), in_place(&disks));
+        let (on, args) = (itself(&t, &disks), in_place(&disks));
         let p = only_copies(&v, &on, &args, &[]);
         assert_eq!(p.len(), 1, "{dev}: {p:?}");
         assert_eq!(p[0].str_field("dev"), Some(dev));
@@ -3476,7 +3460,6 @@ fn an_own_trees_hidden_partition_is_refused_in_place() {
     }
 }
 
-/// KDE Linux, Tiny Hat and Ubuntu Core, whose disk may have partitions of the
 /// user's own beside the system's: each one's name, disk and tree.
 fn that_take_extra() -> [(&'static str, &'static str, Tree); 3] {
     let th = tinyhat::live_tree(&tinyhat::Th::default());
@@ -3630,10 +3613,10 @@ fn an_extra_partition_is_refused_for_what_it_is() {
         "{p:?}"
     );
 
-    let st = super::steamos::Steam::default();
-    let t = super::steamos::steamos_tree(st);
+    let st = steamos::Steam::default();
+    let t = steamos::steamos_tree(st);
     let dev = extra(&t, "vda", Some("/media/mine"));
-    let v = run(&t, true, super::steamos::steamos_runner(st));
+    let v = run(&t, true, steamos::steamos_runner(st));
     assert_eq!(of(&v, &t, "vda"), Vec::<String>::new());
     let warned =
         format!("SteamOS: WARNING: {dev} (ext4) of the system's disk is not in the backup");
@@ -4290,71 +4273,404 @@ fn a_hidden_zfs_dataset_is_said() {
     }
 }
 
-/// Where the systems whose backup is their own tree have their data, on a
-/// partition of its own.
-const OWN_DATA: [&str; 7] = [
-    "/system",
-    "/persist",
-    "/initrd/mnt/dev_save",
-    "/mnt/vda2",
-    "/run/mnt/data",
-    "/var/lib/casaos_data",
-    "/home",
+/// The seven systems whose backup is their own partitions, and where each has
+/// its data, on one of them.
+const OWN_DATA: [(&str, &str); 7] = [
+    ("KDE Linux", "/system"),
+    ("Tiny Hat", "/persist"),
+    ("Puppy", "/initrd/mnt/dev_save"),
+    ("EasyOS", "/mnt/vda2"),
+    ("Ubuntu Core", "/run/mnt/data"),
+    ("ZimaOS", "/var/lib/casaos_data"),
+    ("SteamOS", "/home"),
 ];
 
-/// On T, such a system: sdk1 over its data, and sdm1 over sdl1 at
-/// /media/disk.
-fn cover_own_data(t: &Tree) {
-    let mi = std::fs::read_to_string(t.p("/proc/self/mountinfo")).unwrap();
-    let (id, at) = OWN_DATA
-        .iter()
-        .find_map(|at| {
-            let mut on = mi.lines().filter(|l| l.split(' ').nth(4) == Some(at));
-            Some((on.next_back()?.split(' ').next()?, at))
-        })
-        .unwrap();
-    data_disk(t, "sdk", (8, 160), &mbr_disk(&ext4(0x33, "stick")));
-    data_disk(t, "sdl", (8, 176), &mbr_disk(&ext4(0x44, "old")));
-    data_disk(t, "sdm", (8, 192), &mbr_disk(&ext4(0x55, "new")));
-    mounted(t, &format!("990 {id} 8:161 / {at} rw - ext4 /dev/sdk1 rw"));
-    mounted(t, "991 1 8:177 / /media/disk rw - ext4 /dev/sdl1 rw");
-    mounted(t, "992 991 8:193 / /media/disk rw - ext4 /dev/sdm1 rw");
+/// A machine of OS, one of those.
+fn own_machine(os: &str) -> Tree {
+    match os {
+        "KDE Linux" => kdelinux::kdelinux_tree(true),
+        "Tiny Hat" => tinyhat::live_tree(&tinyhat::Th::default()),
+        "Puppy" => puppy::live_tree(12, false),
+        "EasyOS" => easyos::live_tree(false, Some("0")),
+        "Ubuntu Core" => ubuntu_core::snapcore_tree(false),
+        "ZimaOS" => zimaos::live_tree(false),
+        _ => steamos::steamos_tree(steamos::Steam::default()),
+    }
 }
 
-/// On the seven systems whose backup is their own partitions: one of those
-/// under another disk is said, as the backup reads that disk's files in its
-/// place, and so is a data disk under another.  Nothing refuses the dump for
-/// it that didn't before, and load has one note for each filesystem: what it
-/// says of any data disk (`not_in_tree`) stays as it was.
-#[test]
-fn an_own_trees_partition_under_a_data_disk_is_said() {
-    let mut all: Vec<(&str, Value)> = own_trees(&cover_own_data)
-        .into_iter()
-        .map(|(os, _, v)| (os, v))
-        .collect();
-    let st = super::steamos::Steam::default();
-    let t = super::steamos::steamos_tree(st);
-    cover_own_data(&t);
-    let v = run(&t, true, super::steamos::steamos_runner(st));
-    all.push(("SteamOS", v));
-    for (os, v) in &all {
-        let said = hidden_warnings(v);
-        assert_eq!(said.len(), 2, "{os}: {said:?}");
-        let (own, data) = if said[0].starts_with("sdl1 ") {
-            (&said[1], &said[0])
+/// `bko-holt dump` on T, a machine of OS, without the disks OUT: the dump, or
+/// why it is refused (exit 3).  (Not where that is only that the inode flags
+/// of `EasyOS`'s folders can't be read off Linux.)
+fn own_dump(os: &str, t: &Tree, out: &[&str]) -> Result<Value, String> {
+    let runner = match os {
+        "KDE Linux" => kdelinux::kdelinux_runner(),
+        "Tiny Hat" => tinyhat::runner("/dev/vda2", "/dev/vda3"),
+        "SteamOS" => steamos::steamos_runner(steamos::Steam::default()),
+        _ => FakeRunner::default(),
+    };
+    let sys = if os == "Ubuntu Core" {
+        ubuntu_core::snapcore_sys(t, "")
+    } else {
+        Sys::new(t.root(), Box::new(runner), true)
+    };
+    let out: Vec<String> = out.iter().map(ToString::to_string).collect();
+    let disks = crate::choose_disks(&sys, &[], &out).unwrap();
+    let v = crate::dump_with(&sys, &disks, &crate::luksheader::Options::default());
+    v.or_else(|e| {
+        let flags = e.contains("inode flags are read only on Linux");
+        if flags && !cfg!(target_os = "linux") {
+            Ok(easyos::live_run(t).0)
         } else {
-            (&said[0], &said[1])
-        };
-        assert!(
-            own.contains(" but hidden there by /dev/sdk1 (ext4 \"stick\"), which is mounted over it: a backup of files reads that instead, and none has what is on it, and a restore won't bring it back; unmount what hides it, then dump and back up again"),
-            "{os}: {own}"
+            Err(e)
+        }
+    })
+}
+
+/// One more mount of T, at AT, on the one that is seen at ON: ROOT of the
+/// device numbered NR, SOURCE with the filesystem FSTYPE.
+fn mount_on(t: &Tree, on: &str, at: &str, [nr, root, fstype, source]: [&str; 4]) {
+    let mi = std::fs::read_to_string(t.p("/proc/self/mountinfo")).unwrap();
+    let field = |l: &str, n: usize| l.split(' ').nth(n).map(str::to_string);
+    let mut there = mi.lines().rev();
+    let there = there.find(|l| field(l, 4).as_deref() == Some(on)).unwrap();
+    let id = 900 + mi.lines().count();
+    mounted(
+        t,
+        &format!(
+            "{id} {} {nr} {root} {at} rw - {fstype} {source} rw",
+            field(there, 0).unwrap()
+        ),
+    );
+}
+
+/// The one partition of the disk sdk, an ext4, as a mount.
+const STICK: [&str; 4] = ["8:161", "/", "ext4", "/dev/sdk1"];
+
+/// A machine of OS with that disk.
+fn with_stick(os: &str) -> Tree {
+    let t = own_machine(os);
+    data_disk(&t, "sdk", (8, 160), &mbr_disk(&ext4(0x33, "stick")));
+    t
+}
+
+/// That disk mounted over what T has at AT, of which nothing is seen there
+/// then.
+fn cover(t: &Tree, at: &str) {
+    mount_on(t, at, at, STICK);
+    let _ = std::fs::remove_dir_all(t.p(at));
+    t.file(&format!("{at}/film.mkv"), "x");
+}
+
+/// Why the dump of OS is refused: DEV, which holds WHAT and is mounted at AT,
+/// is hidden there by BY, mounted at OVER.
+fn refused_for(os: &str, [dev, what, at]: [&str; 3], by: &str, over: &str) -> String {
+    let source = by.split(' ').next().unwrap();
+    let it = if over == at { "it" } else { over };
+    format!(
+        "{os}: {dev} holds {what} that is mounted at {at} but hidden there by {by}, which is mounted over {it}: a backup would have that disk's files as the system's own, and none of what is on {dev}; unmount {source} from {over}, then dump and back up while it is unmounted (no backup of {os} has what is on {source}: back that up another way)"
+    )
+}
+
+/// Another disk mounted over one of the own partitions of such a system,
+/// whichever of them it is: the backup would have that disk's files as the
+/// system's, so the dump is refused (the user, 2026-12-24).  That is all that
+/// is said of it, nor is anything said to be missing that is only hidden.
+#[test]
+fn another_disk_over_an_own_trees_partition_refuses_the_dump() {
+    let mut seen = Vec::new();
+    for (os, _) in OWN_DATA {
+        let v = own_dump(os, &own_machine(os), &[]).unwrap();
+        for s in v.arr_at(&["storage", "backup_sources"]) {
+            let (Some(dev), Some(at)) = (s.get_str("device"), s.get_str("from")) else {
+                continue;
+            };
+            if at == "/" {
+                continue;
+            }
+            let content = crate::load::layout::find_device(&v, dev).unwrap();
+            let label = content.str_at(&["content", "label"]);
+            let what = format!(
+                "{}{}",
+                content.str_at(&["content", "type"]).unwrap(),
+                label.map(|l| format!(" \"{l}\"")).unwrap_or_default()
+            );
+            let t = with_stick(os);
+            cover(&t, at);
+            assert_eq!(
+                own_dump(os, &t, &[]).unwrap_err(),
+                refused_for(os, [dev, &what, at], "/dev/sdk1 (ext4 \"stick\")", at)
+            );
+            seen.push(format!("{os} {dev} {at}"));
+        }
+    }
+    let all = [
+        "KDE Linux nvme0n1p2 /system",
+        "KDE Linux nvme0n1p1 /boot",
+        "Tiny Hat vda3 /persist",
+        "Tiny Hat vda1 /media/vda1",
+        "Puppy vda2 /initrd/mnt/dev_save",
+        "EasyOS vda2 /mnt/vda2",
+        "Ubuntu Core vda2 /run/mnt/ubuntu-seed",
+        "Ubuntu Core vda3 /run/mnt/ubuntu-boot",
+        "Ubuntu Core vda4 /run/mnt/ubuntu-save",
+        "Ubuntu Core vda5 /run/mnt/data",
+        "ZimaOS vda7 /mnt/overlay",
+        "ZimaOS vda8 /var/lib/casaos_data",
+        "SteamOS vda2 /efi",
+        "SteamOS vda1 /esp",
+        "SteamOS vda8 /home",
+        "SteamOS vda6 /var",
+    ];
+    assert_eq!(seen, all);
+    let covered = |os: &str| {
+        let t = with_stick(os);
+        let at = OWN_DATA.iter().find(|x| x.0 == os).unwrap().1;
+        cover(&t, at);
+        t
+    };
+    let th = run(
+        &covered("Tiny Hat"),
+        true,
+        tinyhat::runner("/dev/vda2", "/dev/vda3"),
+    );
+    for (key, v) in [
+        ("tinyhat", th),
+        ("puppy", puppy::live_run(&covered("Puppy")).0),
+        ("easyos", easyos::live_run(&covered("EasyOS")).0),
+        ("zimaos", zimaos::live_run(&covered("ZimaOS")).0),
+    ] {
+        let codes = v.at(&["boot", key, "refusal_codes"]).unwrap();
+        assert_eq!(codes.compact(), "[\"covered\"]", "{key}");
+        assert_eq!(hidden_warnings(&v).len(), 0, "{key}");
+    }
+}
+
+/// However the other disk has the filesystem: on LVM, LUKS or md, a btrfs
+/// (whose mounts have no device number of the disk's), only a directory of
+/// it, over a folder above, over something else that hid the partition
+/// already, and on a disk that the dump is to leave out.
+#[test]
+fn whatever_another_disk_has_over_an_own_trees_partition_refuses_the_dump() {
+    let home = ["vda8", "ext4 \"home\"", "/home"];
+    let over_home = |t: &Tree, m: [&str; 4], by: &str| {
+        mount_on(t, "/home", "/home", m);
+        assert_eq!(
+            own_dump("SteamOS", t, &[]).unwrap_err(),
+            refused_for("SteamOS", home, by, "/home")
         );
-        assert!(
-            data.starts_with("sdl1 holds ext4 \"old\" that is mounted at /media/disk but hidden there by /dev/sdm1 (ext4 \"new\"), which is mounted over it: no backup of files has what is on it, and a restore won't bring it back; if it holds data, back it up another way (the backup of ")
-                && data.contains(&format!("(the backup of {os} is its own tree, ")),
-            "{os}: {data}"
+    };
+    let t = own_machine("SteamOS");
+    share_disk(&t, false);
+    let lv = ["251:21", "/", "ext4", "/dev/mapper/nas-share"];
+    over_home(&t, lv, "/dev/mapper/nas-share (ext4 \"share\")");
+
+    let t = with_stick("SteamOS");
+    t.disk("dm-30", "251:30", &ext4(0x44, "secret"), 512)
+        .file("/sys/block/dm-30/dm/name", "secret\n")
+        .file(
+            "/sys/block/dm-30/dm/uuid",
+            "CRYPT-LUKS2-33333333333333333333333333333333-secret\n",
         );
-        let plan = planned(v);
+    stacked(&t, "sdk1", "dm-30");
+    let luks = ["251:30", "/", "ext4", "/dev/mapper/secret"];
+    over_home(&t, luks, "/dev/mapper/secret (ext4 \"secret\")");
+
+    let t = with_stick("SteamOS");
+    data_disk(&t, "sdl", (8, 176), &mbr_disk(&ext4(0x44, "old")));
+    array(&t, "1.2", &["sdk1", "sdl1"], &ext4(0x55, "array"));
+    let md = ["9:0", "/", "ext4", "/dev/md0"];
+    over_home(&t, md, "/dev/md0 (ext4 \"array\")");
+
+    let t = with_stick("SteamOS");
+    let directory = ["8:161", "/deck", "ext4", "/dev/sdk1"];
+    let by = "/dev/sdk1 (ext4 \"stick\", only its directory /deck)";
+    over_home(&t, directory, by);
+
+    let t = with_stick("SteamOS");
+    mount_on(&t, "/home", "/home", ["0:91", "/", "tmpfs", "tmpfs"]);
+    over_home(&t, STICK, "/dev/sdk1 (ext4 \"stick\")");
+
+    let system = ["nvme0n1p2", "btrfs", "/system"];
+    let t = own_machine("KDE Linux");
+    let pool = btrfs::sample::image("pool", 0x1 | 0x20 | 0x40 | 0x100 | 0x200);
+    data_disk(&t, "sdk", (8, 160), &mbr_disk(&pool));
+    let btrfs = ["0:95", "/", "btrfs", "/dev/sdk1"];
+    mount_on(&t, "/system", "/system", btrfs);
+    assert_eq!(
+        own_dump("KDE Linux", &t, &[]).unwrap_err(),
+        refused_for("KDE Linux", system, "/dev/sdk1 (btrfs \"pool\")", "/system")
+    );
+
+    let t = with_stick("EasyOS");
+    mount_on(&t, "/mnt/vda2", "/mnt/vda2", STICK);
+    let own = ["vda2", "ext4 \"easyos2\"", "/mnt/vda2"];
+    assert_eq!(
+        own_dump("EasyOS", &t, &["sdk"]).unwrap_err(),
+        refused_for("EasyOS", own, "/dev/sdk1 (ext4)", "/mnt/vda2")
+    );
+
+    let t = with_stick("Puppy");
+    mount_on(&t, "/", "/initrd/mnt", STICK);
+    let own = ["vda2", "ext4", "/initrd/mnt/dev_save"];
+    assert_eq!(
+        own_dump("Puppy", &t, &[]).unwrap_err(),
+        refused_for("Puppy", own, "/dev/sdk1 (ext4 \"stick\")", "/initrd/mnt")
+    );
+}
+
+/// Of two ESPs at one place KDE Linux's is the one on its own disk, whichever
+/// comes first by name: under the other it refuses the dump, over it not.
+#[test]
+fn kde_linux_knows_its_own_esp_from_another_disks() {
+    let own_line = |t: &Tree| -> String {
+        let mi = std::fs::read_to_string(t.p("/proc/self/mountinfo")).unwrap();
+        let mut esp = mi
+            .lines()
+            .filter(|l| l.contains(" /boot ") && l.contains("vfat"));
+        esp.next().unwrap().to_string()
+    };
+    let with_esp = || {
+        let t = own_machine("KDE Linux");
+        let mut img = mbr_disk(&fat::sample::fat32(131_072, 7, "OTHER"));
+        img[446 + 4] = 0xef;
+        data_disk(&t, "hda", (3, 0), &img);
+        t
+    };
+    let other = ["3:1", "/", "vfat", "/dev/hda1"];
+    let t = with_esp();
+    mount_on(&t, "/boot", "/boot", other);
+    let own = ["nvme0n1p1", "vfat", "/boot"];
+    assert_eq!(
+        own_dump("KDE Linux", &t, &[]).unwrap_err(),
+        refused_for("KDE Linux", own, "/dev/hda1 (vfat \"OTHER\")", "/boot")
+    );
+
+    let t = with_esp();
+    let line = own_line(&t);
+    let mi = t.p("/proc/self/mountinfo");
+    let all = std::fs::read_to_string(&mi).unwrap();
+    std::fs::write(&mi, all.replace(&format!("{line}\n"), "")).unwrap();
+    mount_on(&t, "/boot", "/boot", other);
+    let all = std::fs::read_to_string(&mi).unwrap();
+    let below = all.lines().next_back().unwrap().split(' ').next().unwrap();
+    let mut on_top: Vec<&str> = line.split(' ').collect();
+    on_top[1] = below;
+    mounted(&t, &on_top.join(" "));
+    let v = own_dump("KDE Linux", &t, &[]).unwrap();
+    let esp = v.at(&["boot", "sysupdate", "kdelinux", "esp"]).unwrap();
+    assert_eq!(esp.get_str("device"), Some("nvme0n1p1"));
+    let mut sources = v.arr_at(&["storage", "backup_sources"]).iter();
+    let esp = sources
+        .find(|s| s.get_str("from") == Some("/boot"))
+        .unwrap();
+    assert_eq!(esp.get_str("device"), Some("nvme0n1p1"));
+}
+
+/// Nothing else refuses the dump: not a disk mounted at a folder below, nor a
+/// share over the partition, nor, on `SteamOS`, whatever isn't another disk.
+/// The warning says what is lost, and nothing says that what hides it, which
+/// the backup reads, isn't in the backup.
+#[test]
+fn what_else_is_over_an_own_trees_partition_only_warns() {
+    let outside = |v: &Value, at: &str| {
+        let is = |w: &&String| w.contains(&format!(": {at} (")) && w.contains(" is not in the ");
+        warning_texts(v).iter().filter(is).count()
+    };
+    for (os, at) in OWN_DATA {
+        let t = with_stick(os);
+        let below = format!("{at}/games");
+        mount_on(&t, at, &below, STICK);
+        let v = own_dump(os, &t, &[]).unwrap();
+        assert_eq!(hidden_warnings(&v).len(), 0, "{os}");
+        assert_eq!(outside(&v, &below), 1, "{os}");
+
+        let t = own_machine(os);
+        let share = ["0:90", "/", "nfs4", "nas:/export/x"];
+        mount_on(&t, at, at, share);
+        let v = own_dump(os, &t, &[]).unwrap();
+        let w = hidden_warnings(&v);
+        let says = format!(
+            " that is mounted at {at} but hidden there by nas:/export/x (nfs4), which is mounted over it: a backup of files reads that instead, and none has what is on it, and a restore won't bring it back; unmount what hides it, then dump and back up again"
+        );
+        assert!(w.len() == 1 && w[0].contains(&says), "{os}: {w:?}");
+        assert_eq!(outside(&v, at), 0, "{os}");
+    }
+
+    let over_home = |t: &Tree, m: [&str; 4], warned: usize| {
+        mount_on(t, "/home", "/home", m);
+        let v = own_dump("SteamOS", t, &[]).unwrap();
+        let w = hidden_warnings(&v);
+        assert_eq!(w.len(), warned, "{m:?}: {w:?}");
+        assert_eq!(outside(&v, "/home"), 0, "{m:?}");
+    };
+    for (m, warned) in [
+        (["0:91", "/", "tmpfs", "tmpfs"], 1),
+        (["0:92", "/", "overlay", "overlay"], 1),
+        (["0:93", "/", "zfs", "tank/home"], 1),
+        // Itself, whole or not.
+        (["254:8", "/", "ext4", "/dev/vda8"], 0),
+        (["254:8", "/deck", "ext4", "/dev/vda8"], 1),
+    ] {
+        over_home(&own_machine("SteamOS"), m, warned);
+    }
+    // Mounted once more, on top of the disk: what is lost is the disk's.
+    let t = with_stick("SteamOS");
+    mount_on(&t, "/home", "/home", STICK);
+    over_home(&t, ["254:8", "/", "ext4", "/dev/vda8"], 1);
+    let t = own_machine("SteamOS");
+    t.disk("loop9", "7:9", &ext4(0x44, "file"), 512)
+        .file("/sys/block/loop9/loop/backing_file", "/var/x.img\n");
+    over_home(&t, ["7:9", "/", "ext4", "/dev/loop9"], 1);
+    let t = own_machine("SteamOS");
+    let mine = format!("/dev/{}", extra(&t, "vda", None));
+    over_home(&t, ["254:9", "/", "ext4", &mine], 1);
+}
+
+/// A machine of OS, and its dump as one made before 2026-12-24 is, which
+/// nothing refused: the disk of `with_stick` mounted over the system's own
+/// data at AT, and sdm1 over sdl1 at /media/disk.
+fn dumped_over_own_data(os: &str, at: &str) -> (Tree, Value) {
+    let t = with_stick(os);
+    data_disk(&t, "sdl", (8, 176), &mbr_disk(&ext4(0x44, "old")));
+    data_disk(&t, "sdm", (8, 192), &mbr_disk(&ext4(0x55, "new")));
+    mounted(&t, "991 1 8:177 / /media/disk rw - ext4 /dev/sdl1 rw");
+    mounted(&t, "992 991 8:193 / /media/disk rw - ext4 /dev/sdm1 rw");
+    mounted(&t, "993 1 8:161 / /media/stick rw - ext4 /dev/sdk1 rw");
+    let v = own_dump(os, &t, &[]).unwrap().compact();
+    let v = v.replace("\"/media/stick\"", &format!("\"{at}\""));
+    let mut v = crate::json::parse(&v).unwrap();
+    let Some(Value::Arr(mounts)) = v.at_mut(&["storage", "mounts"]) else {
+        panic!("{os}: no mounts")
+    };
+    let by = crate::json::Obj::new()
+        .set("target", at)
+        .set("source", "/dev/sdk1")
+        .set("fstype", "ext4")
+        .set("device", "sdk1")
+        .set("root", "/");
+    let mut two = mounts
+        .iter_mut()
+        .filter(|m| m.get_str("target") == Some(at));
+    two.next().unwrap().put("covered_by", by.build());
+    two.next().unwrap().put("covered_by", Value::Null);
+    (t, v)
+}
+
+/// Load of such a dump has one note for each filesystem, and refuses nothing
+/// for them that it didn't: what it says of any data disk (`not_in_tree`)
+/// stays as it was.
+#[test]
+fn an_older_dump_with_a_disk_over_an_own_trees_partition_is_said_by_load() {
+    for (os, at) in OWN_DATA {
+        let (_, v) = dumped_over_own_data(os, at);
+        let said = hidden_warnings(&v);
+        assert!(
+            said.len() == 1
+                && said[0].starts_with("sdl1 holds ext4 \"old\" that is mounted at /media/disk but hidden there by /dev/sdm1 (ext4 \"new\"), which is mounted over it: no backup of files has what is on it, and a restore won't bring it back; if it holds data, back it up another way (the backup of ")
+                && said[0].contains(&format!("(the backup of {os} is its own tree, ")),
+            "{os}: {said:?}"
+        );
+        let plan = planned(&v);
         let n = not_restored(&plan);
         let of = |what: &str| -> Vec<&str> {
             n.iter()
@@ -4364,7 +4680,7 @@ fn an_own_trees_partition_under_a_data_disk_is_said() {
         };
         assert_eq!(of("covering"), ["sdk1"], "{os}: {n:?}");
         let covered = of("covered");
-        if *os == "SteamOS" {
+        if os == "SteamOS" {
             assert_eq!(covered, ["vda8", "sdl1"], "{os}: {n:?}");
             assert_eq!(n.len(), 3, "{os}: {n:?}");
         } else {
@@ -4393,7 +4709,7 @@ fn an_own_trees_partition_under_a_data_disk_is_said() {
             "{os}: {}",
             by.text
         );
-        assert!(same_plan(&plan, &planned(&unmentioned(v))), "{os}");
+        assert!(same_plan(&plan, &planned(&unmentioned(&v))), "{os}");
     }
 }
 

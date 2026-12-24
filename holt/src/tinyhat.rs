@@ -104,6 +104,9 @@ pub mod code {
     /// The squashfs's os-release isn't Tiny Hat's (1.0.6 and older have
     /// none), or couldn't be read.
     pub const OS_RELEASE: &str = "os_release";
+    /// Live: another disk is mounted over one of its partitions, where the
+    /// backup reads it (`crate::covered`).
+    pub const COVERED: &str = "covered";
 
     /// Warnings.
     pub const PACMAN_LOCKED: &str = "pacman_locked";
@@ -1210,6 +1213,7 @@ pub struct LiveInput<'a> {
     pub mounts: &'a [Mount],
     /// The generic `backup_sources`, for the warning about what isn't in the tree.
     pub sources: &'a [BackupSource],
+    pub own: &'a crate::covered::OwnPlaces<'a>,
 }
 
 /// boot.tinyhat of a running Tiny Hat (os-release's ID=tinyhat), None
@@ -1241,6 +1245,18 @@ pub fn live(sys: &Sys, i: &LiveInput<'_>) -> Option<Dump> {
         ));
     }
     let found = find(i.disks, &mut said);
+    // Another disk over one of the three: refused before it is read there.
+    if let Some(f) = &found {
+        let sources = sources_of(f, true, &Logs::default());
+        let hidden = i.own.refusals("Tiny Hat", &sources);
+        if !hidden.is_empty() {
+            for r in hidden {
+                said.refuse(code::COVERED, r);
+            }
+            let o = Obj::new().set("live", true);
+            return Some(finish(o, &said, sources, Vec::new(), None, None));
+        }
+    }
     let lower = i.loops.iter().find_map(|l| {
         s(l, &["backing_file"])
             .filter(|b| b.trim_end_matches(" (deleted)").ends_with("root.sfs"))
@@ -1258,6 +1274,7 @@ pub fn live(sys: &Sys, i: &LiveInput<'_>) -> Option<Dump> {
         .sources
         .iter()
         .filter(|x| x.device.as_ref().is_none_or(|dv| !d.devices.contains(dv)))
+        .filter(|x| !i.own.hides(&x.path))
         .collect();
     for x in &others {
         sys.warn(format!("Tiny Hat: {} ({}) is not in the backup tree, which is the three Tiny Hat partitions only (TINYHAT, the ESP, THDATA; docs/design/tinyhat.md); its files are not backed up", x.path, x.device.as_deref().unwrap_or(&x.source)));

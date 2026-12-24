@@ -7,6 +7,11 @@
 //! (load/covered.rs).  `storage.backup_sources` goes by path, and doesn't
 //! tell.
 //!
+//! On a system whose backup is its own partitions, one of those under another
+//! disk is more than a loss: the backup would have that disk's files as the
+//! system's.  There the system's module refuses the dump (`OwnPlaces`), and
+//! nothing more is said of it here.
+//!
 //! Nothing is said, as nothing is lost, of
 //!   - one that is seen all the same, at another place or in what covers it:
 //!     a bind of the same tree, systemd-sysext's overlay on a /usr of its own
@@ -25,10 +30,13 @@
 //!     the dump alone (bko-stick-lib `chroot_dump`), and off again when the
 //!     backup reads it.
 
+use crate::blockdev::{self, BlockDev, Kind};
 use crate::json::{Obj, Value};
 use crate::load::layout::find_device;
 use crate::mounts::{self, Mount};
+use crate::report::BackupSource;
 use crate::sys::Sys;
+use std::cell::RefCell;
 use std::collections::{BTreeMap, HashMap};
 
 /// What of a hidden mount's files a backup has all the same.
@@ -117,6 +125,12 @@ impl Cover {
     /// Its name in a message: the source, with its type, its label in dump
     /// V and, where it isn't a whole filesystem, what of it is mounted.
     pub(crate) fn name(&self, v: &Value) -> String {
+        let dev = self.device.as_deref().and_then(|d| find_device(v, d));
+        self.named(&dev.map(label).unwrap_or_default())
+    }
+
+    /// `name`, with its label as `label` writes it.
+    fn named(&self, label: &str) -> String {
         if self.source == self.fstype {
             let an = if self.fstype.starts_with(['a', 'e', 'i', 'o', 'u']) {
                 "an"
@@ -125,8 +139,6 @@ impl Cover {
             };
             return format!("{an} {}", self.fstype);
         }
-        let dev = self.device.as_deref().and_then(|d| find_device(v, d));
-        let label = dev.map(label).unwrap_or_default();
         let part = part(&self.fstype, &self.root, self.subvol.as_deref())
             .map(|p| format!(", {p}"))
             .unwrap_or_default();
@@ -671,17 +683,177 @@ pub(crate) fn directory(e: &Value) -> String {
     }
 }
 
+/// The places where a backup reads the partitions of a system whose backup is
+/// its own tree, and what is mounted over them.  Another disk there would be
+/// backed up as the system: its module asks `refusals`, or `refusal`, before
+/// it reads anything there, and refuses the dump (the user, 2026-12-24).
+pub struct OwnPlaces<'a> {
+    sys: &'a Sys,
+    /// All the system's mounts.
+    mounts: &'a [Mount],
+    /// The dump's device that a mount is of.
+    device: &'a dyn Fn(&Mount) -> Option<String>,
+    /// The label of one of the dump's devices.
+    label: &'a dyn Fn(&str) -> Option<String>,
+    /// Those asked for that are hidden.
+    hidden: RefCell<Vec<OwnHidden>>,
+}
+
+/// A partition of an own tree that another mount hides at its place.
+struct OwnHidden {
+    dev: String,
+    at: String,
+    /// Where what hides it is mounted.
+    by: String,
+    /// It is another disk's.
+    refused: bool,
+}
+
+impl<'a> OwnPlaces<'a> {
+    pub(crate) fn new(
+        sys: &'a Sys,
+        mounts: &'a [Mount],
+        device: &'a dyn Fn(&Mount) -> Option<String>,
+        label: &'a dyn Fn(&str) -> Option<String>,
+    ) -> Self {
+        let hidden = RefCell::default();
+        Self {
+            sys,
+            mounts,
+            device,
+            label,
+            hidden,
+        }
+    }
+
+    /// `refusal` of each of SOURCES, those of OS's own tree.
+    pub(crate) fn refusals(&self, os: &str, sources: &[BackupSource]) -> Vec<String> {
+        let mut out = Vec::new();
+        for s in sources {
+            if let (Some(dev), Some(at)) = (&s.device, &s.from) {
+                out.extend(self.refusal(os, dev, at));
+            }
+        }
+        out
+    }
+
+    /// Why the dump of OS is refused, whose backup reads its own partition DEV
+    /// at AT: a filesystem of another disk is mounted over it there.  None
+    /// where DEV is seen at AT, and where something else hides it (a memory
+    /// filesystem, an overlay, a share, a ZFS dataset, a file, another
+    /// partition of the same disk): `warn` says what is lost by that.
+    pub(crate) fn refusal(&self, os: &str, dev: &str, at: &str) -> Option<String> {
+        let mut hidden = None;
+        for m in self.mounts.iter().filter(|m| m.target == at) {
+            if (self.device)(m).as_deref() == Some(dev) {
+                // (Mounted twice, it may be seen all the same.)
+                hidden = Some((m, mounts::covered_by(self.mounts, m)?));
+            }
+        }
+        let (m, c) = hidden?;
+        // (All the disks: this dump may leave out the one that hides it.)
+        let all = blockdev::scan(self.sys);
+        let own = disks_of(&all, dev);
+        let by = crate::report::devices_of(self.sys, &all, c);
+        let mut by = by.iter().flat_map(|d| disks_of(&all, d));
+        let another = by.any(|d| !own.contains(&d));
+        self.hidden.borrow_mut().push(OwnHidden {
+            dev: dev.to_string(),
+            at: at.to_string(),
+            by: c.target.clone(),
+            refused: another,
+        });
+        if !another {
+            return None;
+        }
+        let label = |d: &str| {
+            let label = (self.label)(d).filter(|l| !l.is_empty());
+            label.map(|l| format!(" \"{l}\"")).unwrap_or_default()
+        };
+        let mapped = all.iter().find(|b| b.name == dev);
+        let shown = match mapped.and_then(|b| b.dm_name.as_deref()) {
+            Some(n) if n != dev => format!("{dev} ({n})"),
+            _ => dev.to_string(),
+        };
+        let device = (self.device)(c);
+        let cover = Cover::of(c, device.as_deref(), Seen::Nothing);
+        Some(format!(
+            "{os}: {shown} holds {}{} that is mounted at {at} but hidden there by {}, which is mounted over {}: a backup would have that disk's files as the system's own, and none of what is on {dev}; unmount {by} from {}, then dump and back up while it is unmounted (no backup of {os} has what is on {by}: back that up another way)",
+            m.fstype,
+            label(dev),
+            cover.named(&device.map(|d| label(&d)).unwrap_or_default()),
+            cover.over(at),
+            c.target,
+            by = c.source,
+        ))
+    }
+
+    /// The first of PLACES, devices and where each is mounted; of several at
+    /// that place, the one on a disk of the system's own device DEV.
+    pub(crate) fn beside<'b>(
+        &self,
+        dev: &str,
+        places: &'b [(String, String)],
+    ) -> Option<&'b (String, String)> {
+        let first = places.first()?;
+        let there: Vec<_> = places.iter().filter(|p| p.1 == first.1).collect();
+        if there.len() == 1 {
+            return Some(first);
+        }
+        let all = blockdev::scan(self.sys);
+        let own = disks_of(&all, dev);
+        let mut there = there.into_iter();
+        let beside = there.find(|p| disks_of(&all, &p.0).iter().any(|d| own.contains(d)));
+        beside.or(Some(first))
+    }
+
+    /// Whether one of the tree's partitions is hidden at AT, its own place:
+    /// what is seen there is read by a backup, though it isn't of the tree.
+    pub(crate) fn hides(&self, at: &str) -> bool {
+        self.hidden
+            .borrow()
+            .iter()
+            .any(|h| h.at == at && h.by == at)
+    }
+
+    /// Whether the dump is refused for E, an entry of `storage.mounts`.
+    fn refuses(&self, e: &Value) -> bool {
+        self.hidden.borrow().iter().any(|h| {
+            h.refused && e.get_str("device") == Some(&h.dev) && e.get_str("target") == Some(&h.at)
+        })
+    }
+}
+
+/// The disks that the block device NAME, one of ALL, is on: none for a file, a
+/// memory disk or a CD.
+fn disks_of(all: &[BlockDev], name: &str) -> Vec<String> {
+    let mut on = crate::load::release::bases(all, name);
+    on.retain(|n| {
+        let mut b = all.iter().filter(|b| b.name == *n);
+        b.any(|b| matches!(b.kind, Kind::Disk | Kind::Nbd))
+    });
+    on
+}
+
 /// A warning for each filesystem of dump V that was mounted, but hidden, so
 /// that files of it are in no backup (`find`), and `covered_by`, what hides
 /// it, in the entries of its mounts.  Of two mounts at one place each entry
 /// has it, null for one that is seen, so that load needn't guess which was on
 /// top.  MOUNTS are those of `storage.mounts`, in its order, of ALL the
-/// system's.
-pub(crate) fn warn(sys: &Sys, all: &[Mount], mounts: &[&Mount], v: &mut Value) {
+/// system's.  None for what the dump is refused for (OWN).
+pub(crate) fn warn(
+    sys: &Sys,
+    all: &[Mount],
+    mounts: &[&Mount],
+    own: &OwnPlaces<'_>,
+    v: &mut Value,
+) {
     let found = find(v, all, mounts, |_| true);
     let entries = v.arr_at(&["storage", "mounts"]);
     for group in groups(entries, &found) {
-        sys.warn(text(v, &group));
+        if !group.iter().any(|(e, _)| own.refuses(e)) {
+            sys.warn(text(v, &group));
+        }
     }
     let mut found: BTreeMap<usize, Cover> = found.into_iter().collect();
     let places = places(entries);

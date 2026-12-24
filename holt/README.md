@@ -392,7 +392,10 @@ hand, then `--only boot`.
   to erase the only copy, on the source's own disk, unless `--accept-empty`
   names it (`src/covered.rs`, `src/load/covered.rs`).  Of two mounts at one
   place each has `covered_by`: null for the one that was seen, `seen` `all`
-  for a hidden one that loses nothing.  An fstab
+  for a hidden one that loses nothing.  Where the backup is the system's own
+  partitions (KDE Linux, Tiny Hat, Puppy, EasyOS, Ubuntu Core, ZimaOS,
+  SteamOS), `dump` refuses (exit 3) when another disk is mounted over one of
+  them: the backup would have that disk's files as the system's.  An fstab
   or crypttab tag (`LABEL=`, `PARTLABEL=`, `UUID=`, `PARTUUID=`), or
   udev's /dev/disk/by-label (by-partlabel, by-uuid, by-partuuid) link of
   one, that two or more filesystems or partitions hold names the one the

@@ -629,7 +629,8 @@ noted; 7 is moot after step 0):
   dump is made with `--only-disk`). `--leave-out-disk` works on ZimaOS since
   2026-12-23: before, the problem named it and load refused it. A disk with
   a ZFS pool's vdev can't be left out, on ZimaOS as on the other systems
-  (steamos.md).
+  (steamos.md). Mounted over p7 or p8 itself, a data disk refuses the live
+  dump (`covered`, since 2026-12-24).
 
 ## Open questions
 

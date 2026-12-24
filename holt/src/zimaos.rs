@@ -168,6 +168,9 @@ pub mod code {
     pub const OVERLAY_NOT_MOUNTED: &str = "overlay_not_mounted";
     /// Live: p8 isn't at `/var/lib/casaos_data`.
     pub const DATA_NOT_MOUNTED: &str = "data_not_mounted";
+    /// Live: another disk is mounted over p7 or p8, where the backup reads it
+    /// (`crate::covered`).
+    pub const COVERED: &str = "covered";
     /// p1 or its grubenv can't be read.
     pub const GRUBENV: &str = "grubenv";
     /// Offline: the slot's squashfs has no os-release that could be read.
@@ -1070,6 +1073,7 @@ pub struct LiveInput<'a> {
     pub mounts: &'a [Mount],
     /// The generic `backup_sources`, for the warning about what isn't in the tree.
     pub sources: &'a [BackupSource],
+    pub own: &'a crate::covered::OwnPlaces<'a>,
 }
 
 /// What `live_pre` found of a running `ZimaOS`, before its raw partitions
@@ -1094,19 +1098,21 @@ impl LivePre {
 /// boot.zimaos of a running `ZimaOS` (os-release's ID), None for any other
 /// system: `live_pre` of DISKS (not yet marked), then `live_with`.
 pub fn live(sys: &Sys, i: &LiveInput<'_>) -> Option<Dump> {
-    live_pre(sys, i.os_id, i.disks, i.mounts).map(|p| live_with(sys, p, i))
+    live_pre(sys, i.os_id, i.disks, i.mounts, i.own).map(|p| live_with(sys, p, i))
 }
 
 /// The refusals of a running `ZimaOS` (os-release's ID OS_ID; None for
 /// any other system), all of them made before its raw partitions are
 /// marked (`crate::report` marks them only when there are none, as
 /// `offline` does): the layout, how the eight are in use, the slot, where
-/// p7 and p8 are mounted, p1 and its grubenv.
+/// p7 and p8 are mounted (OWN: and that no other disk is over them), p1 and
+/// its grubenv.
 pub fn live_pre(
     sys: &Sys,
     os_id: Option<&str>,
     disks: &[Value],
     mounts: &[Mount],
+    own: &crate::covered::OwnPlaces<'_>,
 ) -> Option<LivePre> {
     if os_id != Some(OS_ID) {
         return None;
@@ -1169,13 +1175,26 @@ pub fn live_pre(
         ),
         _ => {}
     }
-    let overlay_there = root_at(mounts, &f.parts[6], OVERLAY_AT);
+    let mut overlay_there = root_at(mounts, &f.parts[6], OVERLAY_AT);
     if !overlay_there {
         said.refuse(code::OVERLAY_NOT_MOUNTED, format!("ZimaOS: p7 ({}, {}) isn't mounted at {OVERLAY_AT}, where ZimaOS's init mounts it: not a running ZimaOS as this module knows it", name(&f.parts[6]), NAMES[6]));
     }
-    let data_there = root_at(mounts, &f.parts[7], DATA_AT);
+    let mut data_there = root_at(mounts, &f.parts[7], DATA_AT);
     if !data_there {
         said.refuse(code::DATA_NOT_MOUNTED, format!("ZimaOS: p8 ({}, {}) isn't mounted at {DATA_AT}, where ZimaOS mounts it: not a running ZimaOS as this module knows it", name(&f.parts[7]), NAMES[7]));
+    }
+    // Another disk over one of them: refused, and not read there.
+    for (there, p, at) in [
+        (&mut overlay_there, &f.parts[6], OVERLAY_AT),
+        (&mut data_there, &f.parts[7], DATA_AT),
+    ] {
+        if !*there {
+            continue;
+        }
+        if let Some(r) = own.refusal("ZimaOS", &name(p), at) {
+            said.refuse(code::COVERED, r);
+            *there = false;
+        }
     }
     let boot = boot_read(sys, &f.disk, &f.parts[0]);
     check_boot(sys, &boot, &mut said);
@@ -1232,6 +1251,7 @@ pub fn live_with(sys: &Sys, pre: LivePre, i: &LiveInput<'_>) -> Dump {
         .sources
         .iter()
         .filter(|x| x.device.as_ref().is_none_or(|d| !devices.contains(d)))
+        .filter(|x| !i.own.hides(&x.path))
     {
         said.warn(sys, code::OTHER_MOUNT, format!("ZimaOS: {} ({}) is not in the backup tree, which is p7 at {OVERLAY_AT}, p8 at {DATA_AT} and the raw partitions only (docs/design/zimaos.md); its files are not backed up", x.path, x.device.as_deref().unwrap_or(&x.source)));
     }

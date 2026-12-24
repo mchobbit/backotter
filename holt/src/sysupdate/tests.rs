@@ -191,6 +191,7 @@ fn kde_input_read(t: &Tree, mountinfo: &str, esp: bool) -> Option<Dump> {
             xbootldr: None,
             parts: Vec::new(),
             device: &device,
+            own: None,
             image_file: &backing,
             entry_selected: Some(format!("kde-linux_{V2}.efi")),
             gnome: gnomeos::Facts::default(),
@@ -785,6 +786,7 @@ fn partition_targets_and_usrhash() {
             xbootldr: None,
             parts,
             device: &none,
+            own: None,
             image_file: &none,
             entry_selected: None,
             gnome: gnomeos::Facts::default(),
@@ -1116,6 +1118,7 @@ impl GnomeCase {
                 xbootldr: None,
                 parts: self.parts.clone(),
                 device: &device,
+                own: None,
                 image_file: &none,
                 entry_selected: Some("gnomeos_51.1-66.efi".into()),
                 gnome: gnomeos::Facts {

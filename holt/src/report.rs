@@ -1631,17 +1631,7 @@ pub fn needed_by_system(sys: &Sys, disks: &[String], swap: bool) -> Vec<(String,
             }
             continue;
         }
-        // By its device number; a btrfs mount's is anonymous (0:N), so by
-        // its source.
-        let dev = all
-            .iter()
-            .find(|b| b.devno == m.devno)
-            .map(|b| b.name.clone())
-            .or_else(|| {
-                // bcachefs names every device: /dev/sda2:/dev/sdb2.
-                (m.source.starts_with("/dev/") && !(m.fstype == "bcachefs" && m.source.contains(':')))
-                    .then(|| crate::load::target::resolve_name(sys, &m.source))
-            });
+        let dev = device_of(sys, &all, m);
         if let Some(d) = &dev {
             add(on(d), &format!("{} is mounted from {d}", m.target));
         }
@@ -1701,6 +1691,28 @@ pub fn needed_by_system(sys: &Sys, disks: &[String], swap: bool) -> Vec<(String,
         }
     }
     out
+}
+
+/// The device (kernel name) of mount M among ALL the block devices: by its
+/// device number; a btrfs mount's is anonymous (0:N), so by its source.
+fn device_of(sys: &Sys, all: &[BlockDev], m: &Mount) -> Option<String> {
+    let b = all.iter().find(|b| b.devno == m.devno);
+    b.map(|b| b.name.clone()).or_else(|| {
+        // bcachefs names every device: /dev/sda2:/dev/sdb2.
+        (m.source.starts_with("/dev/") && !(m.fstype == "bcachefs" && m.source.contains(':')))
+            .then(|| crate::load::target::resolve_name(sys, &m.source))
+    })
+}
+
+/// `device_of`, and the others of a filesystem on several (`multi_device`).
+pub(crate) fn devices_of(sys: &Sys, all: &[BlockDev], m: &Mount) -> Vec<String> {
+    let dev = device_of(sys, all, m);
+    let several = multi_device(sys, m, dev.clone());
+    if several.is_empty() {
+        dev.into_iter().collect()
+    } else {
+        several
+    }
 }
 
 /// Every device (kernel name) of mount M when it is a btrfs or a bcachefs,
@@ -3063,9 +3075,24 @@ pub fn build_with(
     let mut raw_sources = crate::qubes::raw_volumes(&mut dm, &lvm, qubes.as_ref(), &activated.lvs);
     let inactive = crate::qubes::inactive_lvs(&lvm, &dm, qubes.as_ref(), dom0);
     crate::qubes::warn_inactive(sys, &inactive, &activated);
+    let mount_dev = |m: &Mount| {
+        ctx.by_devno(&m.devno)
+            .map(|d| d.b.name.clone())
+            .or_else(|| ctx.resolve(sys, &m.source))
+    };
+    // Whether another disk is over a partition that the backup of a system of
+    // its own tree reads (crate::covered): that system's module refuses it.
+    let label = |name: &str| ctx.dev(name).and_then(Dev::fs_label);
+    let own_places = crate::covered::OwnPlaces::new(sys, &mountinfo, &mount_dev, &label);
     // ZimaOS (crate::zimaos): its refusals, all made before its raw
     // partitions are marked; None for any other system.
-    let zimaos_pre = crate::zimaos::live_pre(sys, os.and_then(|o| o.get("ID")), &disks, &mountinfo);
+    let zimaos_pre = crate::zimaos::live_pre(
+        sys,
+        os.and_then(|o| o.get("ID")),
+        &disks,
+        &mountinfo,
+        &own_places,
+    );
     // Raw GPT partitions (crate::rawpart, docs/design/gnome-os.md GN3): by
     // the rule the system's detection chooses.
     raw_sources.extend(match os.and_then(|o| o.get("ID")) {
@@ -3082,11 +3109,6 @@ pub fn build_with(
     });
     let other = section(&[Kind::Zram, Kind::Rom, Kind::Floppy], &|_| None);
 
-    let mount_dev = |m: &Mount| {
-        ctx.by_devno(&m.devno)
-            .map(|d| d.b.name.clone())
-            .or_else(|| ctx.resolve(sys, &m.source))
-    };
     // A raw partition mounted itself (read-only, or it wouldn't be one) is
     // backed up as its image, not as its files: no layout mount.
     let raw_parts: Vec<&str> = disks
@@ -3271,12 +3293,11 @@ pub fn build_with(
     // SteamOS (crate::steamos): the backup's tree is its eight partitions at
     // post-install's paths, the other slot's three with the read-only mount
     // a backup makes for them; nothing else (an SD card's mount is said).
-    let steamos = crate::steamos::read(sys, os.and_then(|o| o.get("ID")), &disks);
+    let steamos = crate::steamos::read(sys, os.and_then(|o| o.get("ID")), &disks, &own_places);
     if let Some(st) = &steamos {
-        for s in sources
-            .iter()
-            .filter(|s| s.device.as_ref().is_none_or(|d| !st.devices.contains(d)))
-        {
+        for s in sources.iter().filter(|s| {
+            s.device.as_ref().is_none_or(|d| !st.devices.contains(d)) && !own_places.hides(&s.path)
+        }) {
             sys.warn(format!(
                 "SteamOS: {} ({}) is not in the backup tree, which is the eight SteamOS partitions only (docs/design/steamos.md); its files are not backed up",
                 s.path,
@@ -3289,7 +3310,7 @@ pub fn build_with(
     // partitions at snap-bootstrap's mount points, nothing else (not the
     // base snap at `/`, nor its bind mounts); its LUKS2 headers are kept.
     let mut snapcore = (os.and_then(|o| o.get("ID")) == Some(crate::snapcore::OS_ID))
-        .then(|| crate::snapcore::read(sys, &disks, &dm));
+        .then(|| crate::snapcore::read(sys, &disks, &dm, &own_places));
     if let Some(sc) = &snapcore {
         // Every other filesystem on a block device (a data disk, a .mount
         // unit's), as the other own-tree systems say it: not the base and
@@ -3304,7 +3325,11 @@ pub fn build_with(
             let Some(d) = s.device.as_deref() else {
                 continue;
             };
-            if tree.contains(&d) || d.starts_with("loop") || said.contains(&d) {
+            if tree.contains(&d)
+                || d.starts_with("loop")
+                || said.contains(&d)
+                || own_places.hides(&s.path)
+            {
                 continue;
             }
             said.push(d);
@@ -3325,6 +3350,7 @@ pub fn build_with(
             loops: &loops,
             mounts: &mountinfo,
             sources: &sources,
+            own: &own_places,
         },
     );
     if let Some(th) = &tinyhat {
@@ -3338,6 +3364,7 @@ pub fn build_with(
         &crate::puppy::LiveInput {
             disks: &disks,
             sources: &sources,
+            own: &own_places,
         },
     );
     if let Some(p) = &puppy {
@@ -3355,6 +3382,7 @@ pub fn build_with(
                 disks: &disks,
                 mounts: &mountinfo,
                 sources: &sources,
+                own: &own_places,
             },
         )
     });
@@ -3369,6 +3397,7 @@ pub fn build_with(
             disks: &disks,
             mounts: &mountinfo,
             sources: &sources,
+            own: &own_places,
         },
     );
     if let Some(e) = &easyos {
@@ -3405,6 +3434,7 @@ pub fn build_with(
                 xbootldr,
                 parts,
                 device: &mount_dev,
+                own: Some(&own_places),
                 image_file: &image,
                 entry_selected: crate::efi::loader_entry_selected(sys),
                 gnome: crate::sysupdate::gnomeos::Facts {
@@ -3425,6 +3455,7 @@ pub fn build_with(
                 s.device
                     .as_ref()
                     .is_none_or(|d| !k.tree_devices.contains(d))
+                    && !own_places.hides(&s.path)
             }) {
                 sys.warn(format!(
                     "KDE Linux: {} ({}) is not in the backup tree, which is the btrfs top level and the ESP only (docs/design/kde-linux.md); its files are not backed up",
@@ -3809,7 +3840,7 @@ pub fn build_with(
         sys.warn(w);
     }
     idle_pool_warnings(sys, None, &out);
-    crate::covered::warn(sys, &mountinfo, &layout_mounts, &mut out);
+    crate::covered::warn(sys, &mountinfo, &layout_mounts, &own_places, &mut out);
     out.put("warnings", sys.warnings());
     out
 }

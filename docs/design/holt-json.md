@@ -2101,7 +2101,9 @@ LV that was mounted nowhere is still `other`; load/unbacked.rs.  And
 `covered`, a filesystem that another mount hid when the dump was made, over
 it at its mount point or over a directory above that: no backup of files
 has its files, or not all of them; where the restore mounts it, it gets the
-files that the backup has at that place instead.  `covering`, a filesystem
+files that the backup has at that place instead (one of an own tree's
+partitions, SteamOS's too, that another disk hid is in older dumps only: since
+2026-12-24 the dump is refused, exit 3).  `covering`, a filesystem
 that the backup was read from, where the restore mounts another at the
 place (the one that it hid, or a third, as fstab says) or nothing: its own
 files don't go back on it, and it comes back empty.  `device` is a ZFS

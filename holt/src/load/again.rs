@@ -6,7 +6,10 @@
 
 use super::exec::run_with;
 use super::layout::{Layout, sample};
-use super::{EXIT_FAILED, EXIT_OK, EXIT_PLAN_PROBLEMS, Options, Parsed, parse_args, status};
+use super::{
+    EXIT_FAILED, EXIT_OK, EXIT_PLAN_PROBLEMS, Options, Parsed, RUN_DIR, parse_args, status,
+};
+use crate::bugreport;
 use crate::json::Value;
 use crate::sys::{Runner, Sys};
 use crate::testutil::Tree;
@@ -972,5 +975,61 @@ fn what_latest_is_may_not_be_known() {
         r.ok(&"", &["--only", "restore", "--commit"]);
         let (code, text, _) = r.go(A, &through);
         assert_eq!(code, EXIT_PLAN_PROBLEMS, "{text}");
+    }
+}
+
+/// report-bug plans the last run by its record, which has `REDACTED` for the
+/// password in the repository's address (QA 30).  No archiver is asked with
+/// that which backup `latest` is, and the report says that it isn't known.
+#[test]
+fn a_report_asks_no_archiver_without_the_password() {
+    for (name, repo, hidden) in [
+        ("again-report", "rest:https://hyrule/castle", false),
+        (
+            "again-report-hidden",
+            "rest:https://zelda:Tr1f0rce@hyrule/castle",
+            true,
+        ),
+    ] {
+        let r = Rescue::plain(name);
+        let restore = ["--through", "restore", "--commit"];
+        r.ok(A, &[&ERASE[..], &restore].concat());
+        r.says.borrow_mut().answer = Ok(listing(B));
+        r.t.file("/srv/l/layout.json", r.lay.v.compact());
+        let args = [
+            "layout.json",
+            "--map",
+            "vda=vdb",
+            "--repo",
+            repo,
+            "--password-file",
+            "/k/pw",
+            "--through",
+            "close",
+            "--commit",
+        ]
+        .map(String::from);
+        let run = bugreport::load_run_record(&args, EXIT_FAILED, "", "/srv/l", None);
+        let last = format!("{RUN_DIR}/{}", bugreport::LAST_RUN);
+        r.t.file(&last, run.pretty());
+        let a = bugreport::Args::default();
+        let report = bugreport::build(&r.s, &a, "2026-12-24T02:00:00Z").text;
+        let there = "this session's copy there is of snapshot 3a91f0c2";
+        let (asked, row) = if hidden {
+            let why = "the repository's address here has REDACTED for its password";
+            (
+                vec![],
+                format!(
+                    "\nrestore    done           ({there}, and whether latest is that one isn't known ({why}))\n"
+                ),
+            )
+        } else {
+            (
+                vec![ASKED.replace("/srv/r", repo)],
+                format!("\nrestore    partly         ({there})\n"),
+            )
+        };
+        assert_eq!(r.says.borrow().asked, asked, "{report}");
+        assert!(report.contains(&row), "{report}");
     }
 }

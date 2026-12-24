@@ -214,6 +214,13 @@ pub(crate) fn redacted(text: &str, mut spans: Vec<(usize, usize)>) -> Cow<'_, st
     Cow::Owned(out + &text[done..])
 }
 
+/// Whether REPO has `REDACTED` for its password, as a run's record has it:
+/// it isn't the address the run was given.
+pub(crate) fn is_hidden(repo: &str) -> bool {
+    let all = addresses(repo);
+    all.iter().any(|a| a.password == Some("REDACTED"))
+}
+
 /// Whether an address begins in TEXT, by a scheme we know and its `://`.
 pub(crate) fn begins_in(text: &str) -> bool {
     text.match_indices("://").any(|(k, _)| {

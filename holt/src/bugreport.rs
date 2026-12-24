@@ -408,7 +408,7 @@ pub fn record_load_run(args: &[String], exit: u8, stderr: &str) {
 /// thread cap `BKO_ARCHIVER_THREADS` named in the run's environment
 /// (load/archcap.rs), as `archiver_threads_env`, so that report-bug's plan
 /// of the run has it whatever report-bug's own environment says.
-fn load_run_record(
+pub(crate) fn load_run_record(
     args: &[String],
     exit: u8,
     stderr: &str,
@@ -3307,6 +3307,23 @@ mod tests {
             }
         }
         all
+    }
+
+    /// Where a run's record hides an address's password, load can tell, so
+    /// that no archiver is asked with it (QA 3); not of the address itself.
+    #[test]
+    fn a_recorded_address_says_its_password_is_hidden() {
+        let mut all = addresses_with_passwords();
+        // Maybe one with none: the record has `nas:REDACTED@b`.
+        all.push("rest:https://nas:80/a@b".into());
+        for repo in all {
+            let v = load_run_record(&ways_to_give(&repo)[0], 1, "", "/srv/l", None);
+            let shown = v.arr_at(&["args"])[4].as_str().unwrap();
+            let hides = shown != repo;
+            assert_eq!(hides, repo.contains("0rce") || repo.contains("80/a"));
+            assert_eq!(address::is_hidden(shown), hides, "{shown:?}");
+            assert!(!address::is_hidden(&repo), "{repo:?}");
+        }
     }
 
     /// The ways to give load the repository REPO, three of them mistyped.

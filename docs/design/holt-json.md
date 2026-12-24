@@ -2121,7 +2121,9 @@ feature table bko-holt can read, so `zfs_feature_unknown` wasn't checked),
 `driver`, `memory` or `trial`; `kernel_cannot_mount` couldn't be checked),
 `raw_images_unchecked` (a plan that would have the archiver ask for the
 password, so `raw_image_missing` wasn't checked; in `--json` documents
-too since GN8, as the plain plan has it. Where the plain plan lists the
+too since GN8, as the plain plan has it; in the plain plan alone, one
+whose repository's address has `REDACTED` for its password, as
+report-bug's plan of a recorded run. Where the plain plan lists the
 images but `--json` doesn't (a password variable set, or one in the repo
 URL beside `--password-file`), the document's `text` still lacks the
 listing; those documents are refused by `password_needed` or
@@ -2620,7 +2622,9 @@ the rigs see nothing new.
   snapshot.  A run with an ID never asks, nor one that copies nothing.
   Where the archiver doesn't say (it fails, an older one, an answer load
   can't read; one that would ask for the password in a run without
-  `--commit`; a password from a pipe, read only once, which the copy needs),
+  `--commit`; in such a run, an address with `REDACTED` for its password,
+  which it isn't asked with: report-bug's plan and status of a recorded run
+  have that; a password from a pipe, read only once, which the copy needs),
   the restore runs all the same: the mark names the word (an ID it named
   already stays), a word and an ID count as one snapshot, as the same word
   twice does, and two words that differ as two.  The run says so: a WARNING

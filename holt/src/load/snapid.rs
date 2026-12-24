@@ -87,6 +87,9 @@ fn ask(word: &str, opts: &Options, sys: &Sys, tty: bool) -> Result<String, Strin
     if asks && !opts.commit {
         return Err("the archiver would ask for the password: give --password-file".into());
     }
+    if let Some(why) = rawlist::hidden(opts, repo) {
+        return Err(why.into());
+    }
     // A pipe gives the password once (`--password-file <(...)`, or restic-bko's
     // standard input), and the copy needs it.
     if asks && !tty {
@@ -257,9 +260,11 @@ mod tests {
             "/usr/sbin/restic-bko --repo /srv/r --password-file /k/pw snapshots --json latest";
         assert_eq!(q, [(restic.to_string(), false)]);
         // Its error, without the repository's password.
-        let e = "rustic-bko exited 1: rest:https://u:hunter2@h/r: refused";
-        let (_, a) = asked(&pw, Err(e));
-        assert_eq!(a, Err(e.replace("hunter2", "REDACTED")));
+        for secret in ["hunter2", "hunt/er2"] {
+            let e = format!("rustic-bko exited 1: rest:https://u:{secret}@h/r: refused");
+            let (_, a) = asked(&pw, Err(&e));
+            assert_eq!(a, Err(e.replace(secret, "REDACTED")));
+        }
     }
 
     /// Not asked: for an ID, in a run that copies nothing, or where that
@@ -289,6 +294,18 @@ mod tests {
         let asks = "the archiver would ask for the password: give --password-file";
         let (q, named) = asked(&["--only", "status"], Ok(&one));
         assert_eq!((q, named), (vec![], Err(asks.to_string())));
+        // With the address of a run's record (QA 30), nothing written.
+        let hidden = ["--repo", "rest:https://zelda:REDACTED@hyrule/castle"];
+        let why = "the repository's address here has REDACTED for its password";
+        for a in [["--only", "status"], ["--through", "close"]] {
+            let (q, named) = asked(&[&pw[..], &hidden, &a].concat(), Ok(&one));
+            assert_eq!((q, named), (vec![], Err(why.to_string())), "{a:?}");
+        }
+        let (q, named) = asked(
+            &[&pw[..], &hidden, &["--through", "close", "--commit"]].concat(),
+            Ok(&one),
+        );
+        assert_eq!((q.len(), named), (1, Ok(ID.to_string())));
         let once = "--password-file /dev/fd/63 can be read only once";
         let a = [
             "--password-file",

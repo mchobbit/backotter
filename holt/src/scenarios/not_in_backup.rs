@@ -730,6 +730,71 @@ fn steamos_names_the_images_of_a_disk_to_leave_out() {
     assert_eq!(images_in(&p[0]), both);
 }
 
+/// A raw volume that is a virtual machine's disk, with a partition that kpartx
+/// mapped and that was mounted: its files are in the image that the backup
+/// has, however many devices are between, so its disk isn't refused for them.
+/// They aren't where one of the devices under it is something else.
+#[test]
+fn a_filesystem_inside_a_raw_volume_is_in_its_image() {
+    type Case<'a> = (&'a str, &'a dyn Fn(&Tree), Option<&'a str>);
+    let guest = ext4(0x71, "guest");
+    let dm = |t: &Tree, n: u32, on: &str| {
+        let (name, uuid) = (format!("nas-blob{n}"), format!("part{n}-LVM-nas-blob"));
+        mapped(t, n, [&name, &uuid, on], &guest);
+    };
+    let at = |t: &Tree, n: u32| {
+        let line = format!("91 1 251:{n} / /mnt/guest rw - ext4 /dev/mapper/nas-blob{n} rw");
+        mounted(t, &line);
+    };
+    let says = ", and the ext4 \"guest\" on dm-30, which was mounted at /mnt/guest, would come back EMPTY; ";
+    let cases: [Case<'_>; 4] = [
+        (
+            "its partition",
+            &|t| {
+                dm(t, 30, "dm-20");
+                at(t, 30);
+            },
+            None,
+        ),
+        (
+            "a device on that",
+            &|t| {
+                dm(t, 30, "dm-20");
+                dm(t, 31, "dm-30");
+                at(t, 31);
+            },
+            None,
+        ),
+        (
+            "one that is half of it",
+            &|t| {
+                dm(t, 30, "dm-20");
+                stacked(t, "sdk1", "dm-30");
+                at(t, 30);
+            },
+            Some(says),
+        ),
+        (
+            "one beside it",
+            &|t| {
+                dm(t, 30, "sdk1");
+                at(t, 30);
+            },
+            Some(says),
+        ),
+    ];
+    for (what, add, refused) in cases {
+        let t = kdelinux::kdelinux_tree(true);
+        lvm_disk(&t, &[]);
+        add(&t);
+        let v = run(&t, true, kdelinux::kdelinux_runner());
+        let p = refused_disks(&planned_on(&v, "nvme0n1"));
+        assert_eq!(p.len(), usize::from(refused.is_some()), "{what}: {p:?}");
+        let (p, says) = (p.first(), refused.unwrap_or_default());
+        assert!(p.is_none_or(|p| p.text.contains(says)), "{what}: {p:?}");
+    }
+}
+
 /// Where no way out of a refusal would be left, or nothing is lost, there is
 /// none: a volume group that is on the system's own disk too, a dump that
 /// refused and so has no tree, and a filesystem that was read in the place of

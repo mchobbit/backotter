@@ -204,13 +204,26 @@ pub(crate) fn images_stay(layout: &Layout, disk: &str) -> String {
     }
 }
 
+/// Whether DEV lies on raw volumes alone (RAW), however many layers up, as a
+/// partition of one that kpartx maps does: it is in the images that the backup
+/// has of them.
+fn in_an_image(layout: &Layout, raw: &[String], dev: &str, depth: usize) -> bool {
+    let under = layout.slaves(dev);
+    raw.iter().any(|r| r == dev)
+        || (depth < 8
+            && !under.is_empty()
+            && under.iter().all(|x| in_an_image(layout, raw, x, depth + 1)))
+}
+
 /// The filesystems that were mounted when an own-tree system's dump was made
 /// but that no source of the backup is on: the devices of each (a btrfs's
 /// all), and where it was mounted.  Not one that was read at the tree's own
-/// place (load/covered.rs), nor an ESP (the module doc).
+/// place (load/covered.rs), or that is inside a raw volume's image, nor an ESP
+/// (the module doc).
 fn mounted_outside(layout: &Layout) -> Vec<(Vec<String>, Vec<String>)> {
     let v = &layout.v;
     let sources = source_devices(layout);
+    let raw = raw_volumes(layout);
     let hidden = crate::covered::Hidden::of(v);
     let mut out: Vec<(Vec<String>, Vec<String>)> = Vec::new();
     for e in layout.arr(&["storage", "mounts"]) {
@@ -221,6 +234,7 @@ fn mounted_outside(layout: &Layout) -> Vec<(Vec<String>, Vec<String>)> {
         };
         if devs.iter().any(|d| sources.contains(d))
             || hidden.has_read(v, &devs)
+            || devs.iter().all(|d| in_an_image(layout, &raw, d, 0))
             || crate::covered::is_esp(v, e)
         {
             continue;

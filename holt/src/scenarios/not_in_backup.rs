@@ -728,6 +728,10 @@ fn steamos_names_the_images_of_a_disk_to_leave_out() {
     assert_eq!(disks_in(&p[0], "disks"), ["sdk", "sdl"]);
     let both = [one_image("nas/blob", "sdk"), one_image("sdl1", "sdl")].concat();
     assert_eq!(images_in(&p[0]), both);
+    assert_eq!(
+        p[0].text,
+        "SteamOS: the dump has sdk (72 MiB); sdl (8 MiB) too, of which the backup has only the images of the raw volume nas/blob and the raw partition sdl1: their files aren't in the backup (the eight SteamOS partitions only), so a restore would erase their targets and write nothing back but those images; to leave the disks out (no target, nothing erased or written there, so not those images either), give load --leave-out-disk sdk --leave-out-disk sdl"
+    );
 }
 
 /// A raw volume that is a virtual machine's disk, with a partition that kpartx

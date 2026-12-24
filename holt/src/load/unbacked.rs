@@ -163,20 +163,24 @@ fn raw_volumes(layout: &Layout) -> Vec<String> {
     all.filter(raw).filter_map(|d| s(d, "name")).collect()
 }
 
-/// The images that the backup has of raw volumes on DISKS, within a sentence,
-/// and whether they are several; None: it has none.
+/// The images that the backup has of raw volumes and raw partitions on DISKS,
+/// within a sentence, and whether they are several; None: it has none.
 fn raw_images_on(layout: &Layout, disks: &[String]) -> Option<(String, bool)> {
-    let mut raw = raw_volumes(layout);
-    raw.retain(|d| layout.on_disks(d, disks, 0));
-    let raw: Vec<String> = raw.iter().filter_map(|d| lv_name(layout, d)).collect();
-    match &raw[..] {
+    let on = |d: &String| layout.on_disks(d, disks, 0);
+    let volumes = raw_volumes(layout).into_iter().filter(on);
+    let volumes: Vec<String> = volumes.filter_map(|d| lv_name(layout, &d)).collect();
+    let parts = crate::rawpart::of_layout(&layout.v).into_iter();
+    let parts: Vec<String> = parts.map(|(name, _, _)| name).filter(on).collect();
+    let named = |what: &str, all: &[String]| match all {
         [] => None,
-        [one] => Some((format!("image of the raw volume {one}"), false)),
-        _ => Some((
-            format!("images of the raw volumes {}", raw.join(", ")),
-            true,
-        )),
-    }
+        [one] => Some(format!("raw {what} {one}")),
+        _ => Some(format!("raw {what}s {}", all.join(", "))),
+    };
+    let of = [named("volume", &volumes), named("partition", &parts)];
+    let of: Vec<String> = of.into_iter().flatten().collect();
+    let many = volumes.len() + parts.len() > 1;
+    let s = if many { "s" } else { "" };
+    (!of.is_empty()).then(|| (format!("image{s} of the {}", of.join(" and the ")), many))
 }
 
 /// `disk_not_in_backup`'s `images`: what the backup has an image of on DISKS,
@@ -194,8 +198,8 @@ pub(crate) fn images_on(layout: &Layout, disks: &[String]) -> Value {
     Value::Arr(images.collect())
 }
 
-/// What `--leave-out-disk` DISK says of the images that the backup has of raw
-/// volumes on it.
+/// What `--leave-out-disk` DISK says of the images that the backup has of what
+/// is on it.
 pub(crate) fn images_stay(layout: &Layout, disk: &str) -> String {
     match raw_images_on(layout, &[disk.to_string()]) {
         None => String::new(),
@@ -862,49 +866,63 @@ impl Builder<'_> {
         if others.is_empty() || system.is_empty() {
             return;
         }
-        let names: Vec<&str> = others.iter().map(|(n, _)| n.as_str()).collect();
-        let what: Vec<&str> = others.iter().map(|(_, d)| d.as_str()).collect();
-        let what = what.join("; ");
-        let without = names.join(" --leave-out-disk ");
-        let text = match raw_images_on(self.layout, &out) {
-            None => format!(
-                "{os}: the dump has {what} too, which holds nothing of the backup's tree: its files aren't in the backup ({tree}), so a restore would erase its target and leave it empty; to leave it out (no target, nothing erased or written there), give load --leave-out-disk {without}; or dump again with --only-disk {}",
+        let text = self.images_text(os, tree, &others).unwrap_or_else(|| {
+            let what: Vec<&str> = others.iter().map(|(_, d)| d.as_str()).collect();
+            format!(
+                "{os}: the dump has {} too, which holds nothing of the backup's tree: its files aren't in the backup ({tree}), so a restore would erase its target and leave it empty; to leave it out (no target, nothing erased or written there), give load --leave-out-disk {}; or dump again with --only-disk {}",
+                what.join("; "),
+                out.join(" --leave-out-disk "),
                 system.join(" --only-disk ")
-            ),
-            // (dump --only-disk refuses to leave out a volume group in use.)
-            Some((images, many)) => {
-                let that = if many { "those images" } else { "that image" };
-                let (its, targets, disks) = if others.len() == 1 {
-                    ("its", "its target", "the disk")
-                } else {
-                    ("their", "their targets", "the disks")
-                };
-                let mut lost = mounted_outside(self.layout);
-                lost.retain(|(on, _)| self.layout.on_disks(&on[0], &out, 0));
-                let lost: Vec<String> = lost
-                    .iter()
-                    .map(|(on, at)| self.lost_mount(on, at))
-                    .collect();
-                let empty = if lost.is_empty() {
-                    String::new()
-                } else {
-                    format!(", and {}, would come back EMPTY", lost.join(", and "))
-                };
-                format!(
-                    "{os}: the dump has {what} too, of which the backup has only the {images}: {its} files aren't in the backup ({tree}), so a restore would erase {targets} and write nothing back but {that}{empty}; to leave {disks} out (no target, nothing erased or written there, so not {that} either), give load --leave-out-disk {without}"
-                )
-            }
-        };
+            )
+        });
         // `disks`: what --leave-out-disk takes, one a disk (bko-rescue's
         // offer to leave them out, holt-json.md "Plan problems").
         let images = images_on(self.layout, &out);
         self.coded(
             Problem::new(ProblemCode::DiskNotInBackup, text)
-                .with("disks", names)
+                .with("disks", out)
                 .with("system", system)
                 .with("os", os)
                 .with("images", images),
         );
+    }
+
+    /// What `disk_not_in_backup` says of OTHERS, disks that system OS's backup,
+    /// TREE, has only images of (each one's name, and its description): those
+    /// images, and what would come back empty beside them.  None: the backup
+    /// has no image of what is on them.
+    pub(crate) fn images_text(
+        &self,
+        os: &str,
+        tree: &str,
+        others: &[(String, String)],
+    ) -> Option<String> {
+        let names: Vec<String> = others.iter().map(|(n, _)| n.clone()).collect();
+        let what: Vec<&str> = others.iter().map(|(_, d)| d.as_str()).collect();
+        let (images, many) = raw_images_on(self.layout, &names)?;
+        let that = if many { "those images" } else { "that image" };
+        let (its, targets, disks) = if others.len() == 1 {
+            ("its", "its target", "the disk")
+        } else {
+            ("their", "their targets", "the disks")
+        };
+        let mut lost = mounted_outside(self.layout);
+        lost.retain(|(on, _)| self.layout.on_disks(&on[0], &names, 0));
+        let lost: Vec<String> = lost
+            .iter()
+            .map(|(on, at)| self.lost_mount(on, at))
+            .collect();
+        let empty = if lost.is_empty() {
+            String::new()
+        } else {
+            format!(", and {}, would come back EMPTY", lost.join(", and "))
+        };
+        // (dump --only-disk refuses to leave out a volume group in use.)
+        Some(format!(
+            "{os}: the dump has {} too, of which the backup has only the {images}: {its} files aren't in the backup ({tree}), so a restore would erase {targets} and write nothing back but {that}{empty}; to leave {disks} out (no target, nothing erased or written there, so not {that} either), give load --leave-out-disk {}",
+            what.join("; "),
+            names.join(" --leave-out-disk ")
+        ))
     }
 
     /// The filesystem on the devices ON that was mounted at each of AT

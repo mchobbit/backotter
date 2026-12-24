@@ -690,13 +690,13 @@ impl Builder<'_> {
         }
         // The user's call (2026-12-03): offered, never done by itself.
         if !others.is_empty() && !system.is_empty() {
-            let names: Vec<&str> = others.iter().map(|(n, _)| n.as_str()).collect();
+            let names: Vec<String> = others.iter().map(|(n, _)| n.clone()).collect();
             let what: Vec<&str> = others.iter().map(|(_, d)| d.as_str()).collect();
-            let text = format!("SteamOS: the dump has {} too, which isn't the system's disk: its files aren't in the backup (the eight SteamOS partitions only), so a restore would erase its target and leave it empty; to leave it out (no target, nothing erased or written there), give load --leave-out-disk {}; or dump again with --only-disk {}", what.join("; "), names.join(" --leave-out-disk "), system.join(" --only-disk "));
+            let text = self.images_text("SteamOS", "the eight SteamOS partitions only", &others);
+            let text = text.unwrap_or_else(|| format!("SteamOS: the dump has {} too, which isn't the system's disk: its files aren't in the backup (the eight SteamOS partitions only), so a restore would erase its target and leave it empty; to leave it out (no target, nothing erased or written there), give load --leave-out-disk {}; or dump again with --only-disk {}", what.join("; "), names.join(" --leave-out-disk "), system.join(" --only-disk ")));
             // Coded as the own-tree systems' (load/unbacked.rs
             // `other_disk_problems`): bko-rescue offers to leave them out.
-            let out: Vec<String> = others.iter().map(|(n, _)| n.clone()).collect();
-            let images = super::unbacked::images_on(self.layout, &out);
+            let images = super::unbacked::images_on(self.layout, &names);
             self.coded(
                 super::codes::Problem::new(super::codes::ProblemCode::DiskNotInBackup, text)
                     .with("disks", names)

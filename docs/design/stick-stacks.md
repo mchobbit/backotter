@@ -631,7 +631,11 @@ Review fixes (2026-12-08, after f676ca61's two reviews):
   neither crypttab (but for a `nofail` line) nor the configuration has
   it for another volume, nor an earlier line another for this one; a
   comment's, only where crypttab has a mapping of that name as well;
-  Limine's, never.  One name never goes to two: a system copied to
+  Limine's, never.  Where crypttab has a name for a volume here and the
+  configuration, or an entry that boots the system, has it by UUID for
+  another here that crypttab doesn't name, or where two here have the tag
+  on crypttab's line, one may be an old disk, and the open is refused
+  (`names_differ`).  One name never goes to two: a system copied to
   another disk keeps its names, so where `luks-<UUID>` is another
   volume's, or may be, the one with that UUID is opened as
   `bko-luks-<UUID>`.

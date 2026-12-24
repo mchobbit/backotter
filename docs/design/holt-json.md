@@ -1802,7 +1802,10 @@ clonezilla-lessons.md's CL8).  Root and Linux only (else exit 2,
   too, and none names that btrfs),
   `puppy_frugal` (no installed root but a Puppy Linux frugal install:
   read it with `dump --disk`), `easyos_wkg` (no installed root but
-  EasyOS's working partition: read it with `dump --disk`), `mount_failed`, `close_failed`, `names_differ`, `not_internal`,
+  EasyOS's working partition: read it with `dump --disk`), `mount_failed`, `close_failed`,
+  `names_differ` (two LUKS volumes here would have one name, by crypttab
+  and a kernel command line or by a tag that both have; or the names
+  differ still after opening again), `not_internal`,
   `fstab_device_missing`, `target_unsafe`, `fs_unhandled` (an fstab type
   other than ext2/3/4, XFS, btrfs, vfat; `--allow-uncovered` lists it in
   `unmounted` instead), `uncovered` (a filesystem on

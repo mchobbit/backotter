@@ -461,6 +461,46 @@ pub enum Unshown {
     Unreadable,
 }
 
+/// Whether SRC, a disk with sectors of SS where no GPT is found (`unshown`'s
+/// `Lost`), may have one all the same: a sector that a copy's header or
+/// entries would be in can't be read.  (For sectors of another size too, as
+/// `unshown` looks for those.)
+pub(crate) fn gpt_unread(src: &dyn ByteSource, ss: u64) -> bool {
+    // Past the disk's end is nothing to read.
+    let unread = |at: Option<u64>, len: u64| {
+        at.is_some_and(|at| {
+            at.checked_add(len).is_some_and(|end| end <= src.size())
+                && src.read_exact_at(at, len as usize).is_none()
+        })
+    };
+    let copy = |ss: u64, lba: u64| {
+        let at = lba.checked_mul(ss);
+        if unread(at, ss) {
+            return (true, None);
+        }
+        let header = at.and_then(|at| parse_header(&src.read_at(at, ss as usize), ss as usize));
+        // A header that is right, whose entries can't be read.
+        let header = header.filter(|h| h.crc_ok);
+        let entries = header.as_ref().is_some_and(|h| {
+            h.entry_count <= MAX_ENTRIES
+                && h.entry_size <= 4096
+                && unread(
+                    h.entries_lba.checked_mul(ss),
+                    u64::from(h.entry_count) * u64::from(h.entry_size),
+                )
+        });
+        (entries, header.map(|h| h.alternate_lba))
+    };
+    [ss, 512, 4096].into_iter().any(|ss| {
+        let Some(last) = src.size().checked_div(ss).and_then(|n| n.checked_sub(1)) else {
+            return false;
+        };
+        // Where `read_gpt` looks for the backup.
+        let (primary, alternate) = copy(ss, 1);
+        primary || copy(ss, alternate.filter(|a| *a > 1).unwrap_or(last)).0
+    })
+}
+
 /// Why the kernel shows no partition of the disk SRC (SIZE bytes, sectors
 /// of SS), which is asked only where it shows none, and how many the table
 /// has (0 where that can't be read).  None for no table, one with nothing in

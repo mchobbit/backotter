@@ -97,6 +97,8 @@ struct M<'a> {
     swap: bool,
     /// The dm UUID of dm-0, which holds sdb (an LV, a LUKS container open).
     dm: Option<&'a str>,
+    /// A byte of sdb whose block of 4 KiB can't be read.
+    bad: Option<u64>,
 }
 
 fn m(img: &[u8]) -> M<'_> {
@@ -108,6 +110,7 @@ fn m(img: &[u8]) -> M<'_> {
         udev: "",
         swap: false,
         dm: None,
+        bad: None,
     }
 }
 
@@ -131,6 +134,9 @@ impl M<'_> {
                 "/proc/swaps",
                 "Filename\tType\tSize\tUsed\tPriority\n/dev/sdb partition 8188 0 -2\n",
             );
+        }
+        if let Some(at) = self.bad {
+            crate::bytes::fail_read(&t.p("/dev/sdb"), at);
         }
         run(&t, true, FakeRunner::default())
     }
@@ -1589,6 +1595,53 @@ fn what_load_cant_make_keeps_the_table() {
     assert!(!planned(&old).problems[0].contains(NEWER));
     let old = m(&lost(512, &ext4(0x33, "data"))).before();
     assert!(planned(&old).problems[0].ends_with(NEWER));
+}
+
+/// A GPT's copy that can't be read isn't one that is absent: under a
+/// protective MBR, over a disk in no use, the table stays, refused and
+/// marked, as before `wholedisk`.  In use, what is in use is what is there,
+/// as over a copy that can be read and lists partitions.
+#[test]
+fn a_gpt_copy_that_cant_be_read_may_be_there() {
+    let btr = "23 22 0:55 / /srv rw - btrfs /dev/sdb rw\n";
+    let ext = "23 22 8:16 / /srv rw - ext4 /dev/sdb rw\n";
+    // The primary gone, the protective MBR there.
+    let gone = |img: Vec<u8>| {
+        let mut img = damaged(img);
+        img[..512].copy_from_slice(&gpt(0)[..512]);
+        img
+    };
+    let old = gone(old_btrfs(gpt(2)));
+    let new = gone(all_over(&ext4(0x33, "data"), 2));
+    let end = SIZE as u64;
+    // The backup's header and its entries (in the block of 4 KiB before).
+    for at in [end - 512, end - 33 * 512, end - 4096 - 512] {
+        for (kind, img, mounts) in [("btrfs", &old, btr), ("ext4", &new, ext)] {
+            let idle = M {
+                bad: Some(at),
+                ..m(img)
+            };
+            let v = idle.dump();
+            assert_eq!(text(&v), text(&idle.before()), "{kind}, {at}");
+            let d = sdb(&v);
+            assert_eq!(
+                d.at(&["partition_table", "type"]).and_then(Value::as_str),
+                Some("dos"),
+                "{kind}, {at}"
+            );
+            let table = "sdb: its table in the dump is an MBR with no partition";
+            assert_eq!(refusals_of(&v, table), 1, "{kind}, {at}");
+            let b = planned(&v);
+            assert!(
+                b.problems.iter().any(|p| p.starts_with(table)),
+                "{kind}, {at}: {:?}",
+                b.problems
+            );
+            itself(&M { mounts, ..idle }.dump(), kind);
+        }
+    }
+    // Every sector read, and no copy there: what is on the disk is taken.
+    itself(&m(&lost(512, &ext4(0x33, "data"))).dump(), "ext4");
 }
 
 /// A mounted bcachefs on two whole disks, over older GPTs: the mount names

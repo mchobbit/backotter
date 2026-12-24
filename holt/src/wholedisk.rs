@@ -284,7 +284,9 @@ fn content(sys: &Sys, devs: &[Dev], d: &Dev, src: &dyn ByteSource) -> Option<(Ve
             true
         }
         Table::Gpt { .. } => true,
-        // The protective MBR a GPT left, no copy of which is there.
+        // The protective MBR a GPT left, no copy of which is there: one that
+        // can't be read may be, and list partitions, so on a disk in no use,
+        // what is there may be older than they are.
         Table::Mbr(m) => {
             !m.parts.is_empty()
                 && m.parts.iter().all(|p| p.ptype == 0xee)
@@ -292,6 +294,7 @@ fn content(sys: &Sys, devs: &[Dev], d: &Dev, src: &dyn ByteSource) -> Option<(Ve
                     parttable::unshown(src, d.ss(), d.b.size_bytes),
                     Some((Unshown::Lost, _))
                 )
+                && !(used.is_empty() && parttable::gpt_unread(src, d.ss()))
         }
     };
     // A boot loader there, or code nothing names, would be lost; a LUKS

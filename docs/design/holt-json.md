@@ -2948,6 +2948,10 @@ not the content.  Now:
     has neither them nor what is on the disk itself, and how to get either
     (of a disk with a good GPT too, whose partitions the kernel doesn't show,
     and of an md array);
+  - the disk is in no use, under a protective MBR alone, and a sector that a
+    copy of the GPT would be in can't be read: that GPT may be there, and list
+    partitions (2026-12-24).  Refused, and marked, as before.  (In use, what
+    is in use is what the disk holds, as over a copy that can be read);
   - sector 0 has boot code (a LUKS header, an XFS's superblock (the user's
     decision, 2026-12-24) or an md 1.1 one there, in a sector with no 0x55AA
     at its end, is none);

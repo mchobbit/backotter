@@ -705,7 +705,8 @@ pub struct Built {
     /// them (audit cmds-1).
     pub md_left_out: Vec<String>,
     /// The filesystems format makes anew that were mounted nowhere when the
-    /// dump was made (load/unbacked.rs `unbacked_note`), or that another
+    /// dump was made, or outside the own tree that is the backup, on the
+    /// system's disk (load/unbacked.rs `unbacked_note`), or that another
     /// mount hid (load/covered.rs `covered_notes`), so that no backup has
     /// their files, or not all.  The plan checks whether a target holds one
     /// as the dump found it (`only_copy_problems`).

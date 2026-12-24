@@ -9,9 +9,10 @@
 // only adds words: the plan's problems and commands and the exit status are
 // what they were.  What the user had refused (2026-12-24) has its tests
 // beside the warning's: a data disk of an own-tree system, though the backup
-// has a raw volume's image of it (load/unbacked.rs `outside`); and a hidden
-// filesystem where the restore would erase its only copy, on the source's own
-// disk (load/covered.rs `only_copy_of`).
+// has a raw volume's image of it (load/unbacked.rs `outside`); and, where the
+// restore would erase the only copy, on the source's own disk, a hidden
+// filesystem (load/covered.rs `only_copy_of`) and a partition of the user's
+// own beside an own tree's (load/unbacked.rs `extra_partition`).
 
 use super::audit_probe::{SECTORS, START, ext4, machine, mbr_disk, planned, uuid};
 use super::audit_r2bugreport::planned_on;
@@ -97,6 +98,66 @@ fn itself(t: &Tree, disks: &[(&str, &str)]) -> Tree {
     r
 }
 
+/// T's disk DISK with one more partition after its last, by the disk's own
+/// table: the ext4 "mine".  Its name; mounted at AT, where one is given.
+fn extra(t: &Tree, disk: &str, at: Option<&str>) -> String {
+    const LINUX: &str = "0fc63daf-8483-4772-8e79-3d69d8477de4";
+    const MINE: &str = "5a5a5a5a-1111-4222-8333-444455556666";
+    let dev = t.p(&format!("/dev/{disk}"));
+    let mut img = std::fs::read(&dev).unwrap();
+    let was = img.len();
+    let start = (was as u64 / 512).next_multiple_of(2048);
+    let size = start + SECTORS + 2048;
+    img.resize(usize::try_from(size).unwrap() * 512, 0);
+    let old = crate::bytes::MemSource(img[..was].to_vec());
+    let n = if let Some(g) = crate::parttable::read_gpt(&old, 512) {
+        let own = g.parts.iter().map(|p| {
+            let (ty, id) = (p.type_guid.as_str(), p.uuid.as_str());
+            let (first, last) = (p.first_lba, p.last_lba);
+            (ty, id, first, last, p.attributes, p.name.as_str())
+        });
+        let mut parts: Vec<_> = own.collect();
+        parts.push((LINUX, MINE, start, start + SECTORS - 1, 0, "mine"));
+        let n = parts.len();
+        // The backup table at the old end goes; the MBR's code stays.
+        img[was - 33 * 512..was].fill(0);
+        let code = img[..440].to_vec();
+        let disk_guid = &g.disk_guid;
+        write_gpt(&mut img, 512, &GptSpec { disk_guid, parts });
+        img[..440].copy_from_slice(&code);
+        n
+    } else {
+        let n = (0..4).find(|i| img[446 + i * 16 + 4] == 0).unwrap();
+        let (first, sectors) = (u32::try_from(start).unwrap(), 131_072);
+        mbr_entry(&mut img[..512], n, 0, 0x83, first, sectors);
+        n + 1
+    };
+    put(
+        &mut img,
+        usize::try_from(start).unwrap(),
+        &ext4(0x66, "mine"),
+    );
+    std::fs::write(&dev, &img).unwrap();
+    t.file(&format!("/sys/block/{disk}/size"), format!("{size}\n"));
+    let nr = std::fs::read_to_string(t.p(&format!("/sys/block/{disk}/dev"))).unwrap();
+    let nr = format!("{}:{n}", nr.split(':').next().unwrap());
+    let p = if disk.starts_with("nvme") { "p" } else { "" };
+    let part = format!("{disk}{p}{n}");
+    t.partition(
+        disk,
+        &part,
+        &nr,
+        u32::try_from(n).unwrap(),
+        start,
+        SECTORS,
+        &img,
+    );
+    if let Some(at) = at {
+        mounted(t, &format!("980 1 {nr} / {at} rw - ext4 /dev/{part} rw"));
+    }
+    part
+}
+
 /// The arguments that restore each of DISKS (`itself`'s) where it is.
 fn in_place(disks: &[(&str, &str)]) -> Vec<String> {
     let of = |(from, to): &(&str, &str)| {
@@ -106,8 +167,8 @@ fn in_place(disks: &[(&str, &str)]) -> Vec<String> {
     disks.iter().flat_map(of).collect()
 }
 
-/// The `only_copy` problems of load's plan of V on rescue system T.
-fn only_copies(v: &Value, t: &Tree, args: &[String], more: &[&str]) -> Vec<Problem> {
+/// The problems of load's plan of V on rescue system T.
+fn problems(v: &Value, t: &Tree, args: &[String], more: &[&str]) -> Vec<Problem> {
     let mut all = vec!["l.json".to_string()];
     all.extend(args.iter().cloned());
     all.extend(more.iter().map(ToString::to_string));
@@ -116,7 +177,12 @@ fn only_copies(v: &Value, t: &Tree, args: &[String], more: &[&str]) -> Vec<Probl
     };
     let sys = Sys::new(t.root(), Box::new(FakeRunner::default()), true);
     let layout = Layout::from_json(v.clone()).unwrap();
-    let mut p = crate::load::plan::check(&layout, &o, &sys).problems.0;
+    crate::load::plan::check(&layout, &o, &sys).problems.0
+}
+
+/// Those of them that are `only_copy`.
+fn only_copies(v: &Value, t: &Tree, args: &[String], more: &[&str]) -> Vec<Problem> {
+    let mut p = problems(v, t, args, more);
     p.retain(|p| p.code == ProblemCode::OnlyCopy);
     p
 }
@@ -3408,6 +3474,188 @@ fn an_own_trees_hidden_partition_is_refused_in_place() {
             "{text}"
         );
     }
+}
+
+/// KDE Linux, Tiny Hat and Ubuntu Core, whose disk may have partitions of the
+/// user's own beside the system's: each one's name, disk and tree.
+fn that_take_extra() -> [(&'static str, &'static str, Tree); 3] {
+    let th = tinyhat::live_tree(&tinyhat::Th::default());
+    [
+        ("KDE Linux", "nvme0n1", kdelinux::kdelinux_tree(true)),
+        ("Tiny Hat", "vda", th),
+        ("Ubuntu Core", "vda", ubuntu_core::snapcore_tree(false)),
+    ]
+}
+
+/// The dump of T, the tree of OS among those.
+fn dump_of_os(os: &str, t: &Tree) -> Value {
+    match os {
+        "KDE Linux" => run(t, true, kdelinux::kdelinux_runner()),
+        "Tiny Hat" => run(t, true, tinyhat::runner("/dev/vda2", "/dev/vda3")),
+        _ => ubuntu_core::snapcore_run(&ubuntu_core::snapcore_sys(t, "")),
+    }
+}
+
+/// Why the dump V of an own-tree system is refused, if it is.
+fn dump_refused(v: &Value) -> Option<String> {
+    use crate::{easyos, puppy, snapcore, sysupdate, tinyhat, zimaos};
+    [
+        snapcore::refusal,
+        tinyhat::refusal,
+        puppy::refusal,
+        zimaos::refusal,
+        easyos::refusal,
+        sysupdate::refusal,
+    ]
+    .iter()
+    .find_map(|r| r(v))
+}
+
+/// A partition of the user's own on the system's disk of KDE Linux, Tiny Hat
+/// and Ubuntu Core, mounted when the dump was made: the backup never has its
+/// files.  Onto another disk the note alone says so, as before; in place it is
+/// the only copy, refused with words that don't say to mount it and back up
+/// again.  `--accept-empty` leaves the plan's other problems, and its note.
+#[test]
+fn an_extra_partition_on_the_systems_disk_is_refused_in_place() {
+    use crate::load::{EXIT_OK, EXIT_PLAN_PROBLEMS};
+    for (os, disk, t) in that_take_extra() {
+        let dev = extra(&t, disk, Some("/media/mine"));
+        let v = dump_of_os(os, &t);
+        assert_eq!(dump_refused(&v), None, "{os}");
+        let disks = [(disk, "vdc")];
+        let (on, args) = (itself(&t, &disks), in_place(&disks));
+        let p = only_copies(&v, &on, &args, &[]);
+        assert_eq!(p.len(), 1, "{os}: {p:?}");
+        let (_, tree) = crate::load::unbacked::own_tree(&v).unwrap();
+        let n = dev.trim_start_matches(disk).trim_start_matches('p');
+        assert_eq!(
+            p[0].text,
+            format!(
+                "{dev}: its ext4 \"mine\" is on /dev/vdc{n} right now, as the dump found it, but the backup of {os} is its own tree, {tree}, so no backup of files has what is on it, though it was mounted at /media/mine when the dump was made: this is its only copy, and the restore would erase it and make it anew, EMPTY; back it up another way (or copy off what it holds), then give --accept-empty {dev} to restore onto /dev/vdc with it made anew empty"
+            )
+        );
+        let field = |k: &str| p[0].str_field(k).unwrap_or("none");
+        assert_eq!(
+            ["dev", "target", "type", "mount"].map(field),
+            [&dev, "vdc", "ext4", ""]
+        );
+        let accept = ["--accept-empty", dev.as_str()];
+        let texts = |p: Vec<Problem>| -> Vec<String> { p.into_iter().map(|p| p.text).collect() };
+        let mut other = problems(&v, &on, &args, &[]);
+        other.retain(|p| p.code != ProblemCode::OnlyCopy);
+        assert_eq!(
+            texts(problems(&v, &on, &args, &accept)),
+            texts(other),
+            "{os}"
+        );
+        let args: Vec<&str> = args.iter().map(String::as_str).collect();
+        let note = format!(
+            "{dev}: WARNING: its ext4 \"mine\" is made anew, EMPTY: it was mounted at /media/mine when the dump was made, but the backup of {os} is its own tree, {tree}, so no backup of files has what was on it"
+        );
+        let (code, text) = load(&v, &on, &args);
+        assert_eq!(code, EXIT_PLAN_PROBLEMS, "{text}");
+        assert!(text.contains(&p[0].text) && text.contains(&note), "{text}");
+        let (code, text) = load(&v, &on, &[&args[..], &accept].concat());
+        // (The other two's partitions are too small for what is in them.)
+        assert_eq!(code == EXIT_OK, os == "KDE Linux", "{text}");
+        assert!(text.contains(&note), "{text}");
+
+        // Onto another disk, and once the partition holds something else.
+        let blank = rescue(&["vdc"]);
+        let map = ["--map".to_string(), format!("{disk}=vdc")];
+        assert_eq!(only_copies(&v, &blank, &map, &[]).len(), 0, "{os}");
+        assert!(
+            !texts(problems(&v, &blank, &map, &accept))
+                .iter()
+                .any(|p| p.contains(&dev))
+        );
+        std::fs::write(on.p(&format!("/dev/vdc{n}")), vec![0u8; MIB]).unwrap();
+        assert_eq!(only_copies(&v, &on, &in_place(&disks), &[]).len(), 0);
+    }
+}
+
+/// One that wasn't mounted is refused as it was, and one that a share hid as
+/// the extra partition it is.  A data disk's is left out with its disk
+/// (`disk_not_in_backup`).  One mounted at a place of the tree's own was read
+/// there: it isn't refused, but the system's partition under it is.
+/// `SteamOS` keeps its warning, and the dump refuses the disk of the others.
+#[test]
+fn an_extra_partition_is_refused_for_what_it_is() {
+    let texts = |p: Vec<Problem>| -> Vec<String> { p.into_iter().map(|p| p.text).collect() };
+    let of = |v: &Value, t: &Tree, disk: &str| {
+        let disks = [(disk, "vdc")];
+        texts(only_copies(v, &itself(t, &disks), &in_place(&disks), &[]))
+    };
+    for (os, disk, t) in that_take_extra() {
+        let dev = extra(&t, disk, None);
+        let p = of(&dump_of_os(os, &t), &t, disk);
+        assert!(
+            p.len() == 1
+                && p[0].starts_with(&format!("{dev}: its ext4 \"mine\" is on /dev/vdc"))
+                && p[0].contains(" but it was mounted nowhere when the dump was made, so no backup of files has what is on it: this is its only copy, and the restore would erase it and make it anew, EMPTY; mount it and back up again (or copy off what it holds) before restoring onto /dev/vdc, or give --accept-empty "),
+            "{os}: {p:?}"
+        );
+    }
+    for (os, disk, t) in that_take_extra() {
+        let dev = extra(&t, disk, Some("/media/mine"));
+        mounted(&t, "981 980 0:99 / /media/mine rw - tmpfs tmpfs rw");
+        let p = of(&dump_of_os(os, &t), &t, disk);
+        assert!(
+            p.len() == 1
+                && p[0].starts_with(&format!("{dev}: "))
+                && p[0].contains("though it was mounted at /media/mine when the dump was made"),
+            "{os}: {p:?}"
+        );
+    }
+    let kde = kdelinux::kdelinux_tree(true);
+    data_disk(&kde, "sdk", (8, 160), &mbr_disk(&ext4(0x33, "old")));
+    mounted(&kde, "985 1 8:161 / /media/old rw - ext4 /dev/sdk1 rw");
+    let v = dump_of_os("KDE Linux", &kde);
+    let disks = [("nvme0n1", "vdc"), ("sdk", "vdd")];
+    let p = problems(&v, &itself(&kde, &disks), &in_place(&disks), &[]);
+    let codes: Vec<ProblemCode> = p.iter().map(|p| p.code).collect();
+    assert_eq!(codes, [ProblemCode::DiskNotInBackup], "{p:?}");
+
+    let kde = kdelinux::kdelinux_tree(true);
+    let dev = extra(&kde, "nvme0n1", Some("/system"));
+    let mi = kde.p("/proc/self/mountinfo");
+    let mounts = std::fs::read_to_string(&mi).unwrap();
+    let on = mounts.lines().find(|l| l.contains(" /system ")).unwrap();
+    let id = on.split(' ').next().unwrap();
+    std::fs::write(&mi, mounts.replace("980 1 ", &format!("980 {id} "))).unwrap();
+    let p = of(&dump_of_os("KDE Linux", &kde), &kde, "nvme0n1");
+    assert!(
+        p.len() == 1 && p[0].starts_with("nvme0n1p2: ") && p[0].contains(&format!("/dev/{dev} ")),
+        "{p:?}"
+    );
+
+    let st = super::steamos::Steam::default();
+    let t = super::steamos::steamos_tree(st);
+    let dev = extra(&t, "vda", Some("/media/mine"));
+    let v = run(&t, true, super::steamos::steamos_runner(st));
+    assert_eq!(of(&v, &t, "vda"), Vec::<String>::new());
+    let warned =
+        format!("SteamOS: WARNING: {dev} (ext4) of the system's disk is not in the backup");
+    assert!(planned(&v).notes.iter().any(|n| n.starts_with(&warned)));
+
+    let others = |at: Option<&str>| {
+        let add = |t: &Tree| {
+            let nvme = t.p("/sys/block/nvme0n1").exists();
+            extra(t, if nvme { "nvme0n1" } else { "vda" }, at);
+        };
+        for (os, _, v) in own_trees(&add) {
+            let why = dump_refused(&v).unwrap_or_default();
+            let refuses = ["Puppy", "EasyOS", "ZimaOS"].contains(&os);
+            assert_eq!(
+                why.contains("other partitions besides"),
+                refuses,
+                "{os}: {why}"
+            );
+        }
+    };
+    others(None);
+    others(Some("/media/mine"));
 }
 
 /// A dump made before it recorded what hides a mount: of two filesystems at

@@ -14,9 +14,11 @@
 //!     format); one mounted nowhere that a target this run wipes holds
 //!     right now as the dump found it (the source's own disk: its only
 //!     copy), a plan problem, `only_copy`, unless `--accept-empty` names it
-//!     (`only_copy_problems`, audit r2stacks-3).  So is, since 2026-12-24
-//!     (the user's call), one that was mounted but that another mount hid,
-//!     or whose rest no backup has (its note is load/covered.rs's);
+//!     (`only_copy_problems`, audit r2stacks-3).  So are, since 2026-12-24
+//!     (the user's calls), one that was mounted but that another mount hid,
+//!     or whose rest no backup has (its note is load/covered.rs's), and on
+//!     KDE Linux, Tiny Hat and Ubuntu Core one on the system's own disk that
+//!     was mounted outside its tree (`extra_partition`);
 //!   - an exported ZFS pool under an imported pool's name but with another
 //!     GUID (nothing restores it, commands.rs's WARNING note): where a
 //!     target this run wipes holds its label right now, or, for a pool on
@@ -51,6 +53,11 @@ use crate::sys::Sys;
 fn s(v: &Value, k: &str) -> Option<String> {
     v.get(k).and_then(Value::as_str).map(str::to_string)
 }
+
+/// The own-tree systems whose disk may have partitions of the user's own
+/// beside the system's.  (The dump refuses such a disk of Puppy, `EasyOS` and
+/// `ZimaOS`.)
+const TAKES_EXTRA: [&str; 3] = ["KDE Linux", "Tiny Hat", "Ubuntu Core"];
 
 /// A system whose backup is its own tree, not its mounts: its name and what
 /// that tree is.  Not `SteamOS`, which has its own checks.
@@ -87,6 +94,15 @@ pub(crate) fn source_devices(layout: &Layout) -> Vec<String> {
         .collect()
 }
 
+/// The devices of the backup's sources but for the raw volumes: on an
+/// own-tree system, its tree's.
+fn tree_devices(layout: &Layout) -> Vec<String> {
+    let raw = raw_volumes(layout);
+    let mut devs = source_devices(layout);
+    devs.retain(|d| !raw.contains(d));
+    devs
+}
+
 /// Whether the used disk DISK holds none of the backup's sources (nothing
 /// of an own tree is on it).  On `ZimaOS`, whether it isn't the disk with p1,
 /// whatever DEVS are: a raw LV on a data disk is a source too (qubes.rs
@@ -113,9 +129,7 @@ pub(crate) fn holds_no_source(layout: &Layout, devs: &[String], disk: &str) -> b
 /// `Builder::unbacked_note` alone says what comes back empty.
 pub(crate) fn outside(layout: &Layout) -> Vec<String> {
     let devs = source_devices(layout);
-    let raw = raw_volumes(layout);
-    let mut files = devs.clone();
-    files.retain(|d| !raw.contains(d));
+    let files = tree_devices(layout);
     let of_tree = |d: &str| !holds_no_source(layout, &files, d);
     let lost = mounted_outside(layout);
     let empty = |d: &str| {
@@ -202,6 +216,21 @@ fn mounted_outside(layout: &Layout) -> Vec<(Vec<String>, Vec<String>)> {
         }
     }
     out
+}
+
+/// Where SRC was mounted when the dump was made, if it is a partition of the
+/// user's own on the disk of a system that has some beside its tree's
+/// (`TAKES_EXTRA`): no backup of that system ever has its files.
+fn extra_partition(layout: &Layout, src: &str) -> Option<Vec<String>> {
+    let takes = own_tree(&layout.v).is_some_and(|(os, _)| TAKES_EXTRA.contains(&os));
+    let disk = disk_of(layout, src).filter(|_| takes)?;
+    if holds_no_source(layout, &tree_devices(layout), &disk.name) {
+        return None;
+    }
+    let mut outside = mounted_outside(layout).into_iter();
+    outside
+        .find(|(on, _)| on.iter().any(|d| d == src))
+        .map(|(_, at)| at)
 }
 
 /// The LV that SRC is, as VG/LV; None: it isn't one.
@@ -318,6 +347,24 @@ impl Unbacked {
             accepted: "with it made anew empty",
         }
     }
+
+    /// SRC of LAYOUT, which was mounted at each of AT outside the tree that is
+    /// the backup (`extra_partition`).
+    fn extra(layout: &Layout, src: &str, at: &[String]) -> Self {
+        let (os, tree) = own_tree(&layout.v).unwrap_or_default();
+        let mut fstab = layout.arr(&["storage", "fstab"]).iter();
+        let line = fstab.find(|e| s(e, "resolves_to").as_deref() == Some(src));
+        Self {
+            dev: src.to_string(),
+            mount: line.and_then(|e| s(e, "file")).unwrap_or_default(),
+            why: format!(
+                "the backup of {os} is its own tree, {tree}, so no backup of files has what is on it, though it was mounted at {} when the dump was made: this is its only copy, and the restore would erase it and make it anew, EMPTY",
+                at.join(", ")
+            ),
+            way: None,
+            accepted: "with it made anew empty",
+        }
+    }
 }
 
 /// The source disk that DEV is, or is a partition of: the one whose target
@@ -329,10 +376,11 @@ fn disk_of<'a>(layout: &'a Layout, dev: &str) -> Option<&'a Disk> {
 
 /// A plan problem, `only_copy`, for each filesystem format makes anew whose
 /// files are in no backup, or not all (BUILT's `unbacked`: mounted nowhere
-/// when the dump was made, or hidden by another mount), when the
-/// target this run wipes or formats holds it right now as the dump found
-/// it: the source's own disk, restored in place, where it is the only copy
-/// (no backup of files has it).  The restore would erase it and report
+/// when the dump was made, hidden by another mount, or outside the system's
+/// own tree), when the target this run wipes or formats holds it right now
+/// as the dump found it: the source's own disk, restored in place, where it
+/// is the only copy (no backup of files has it).  The restore would erase
+/// it and report
 /// success (audit r2stacks-3: a data partition back with 0 of its files; a
 /// noauto /boot back without its kernels, stopping at `grub>`).  Not where
 /// the target is blank or holds something else (new disks, or the old one
@@ -707,7 +755,7 @@ fn stacked_stale_problem(
 impl Builder<'_> {
     /// Whether --accept-empty's DEV names a filesystem format makes anew
     /// that `only_copy` may refuse: it was mounted nowhere when the dump was
-    /// made, or another mount hid it.
+    /// made, or another mount hid it, or it is an `extra_partition`.
     pub(crate) fn accepts_unbacked(&self, dev: &str) -> bool {
         self.layout.content(dev).is_some_and(|c| {
             let hidden = || {
@@ -715,9 +763,9 @@ impl Builder<'_> {
                     && disk_of(self.layout, dev).is_some()
                     && self.is_hidden(dev)
             };
-            self.unbacked(dev, c)
-                .is_some_and(|(_, _, mounted)| !mounted)
-                || hidden()
+            self.unbacked(dev, c).is_some_and(|(_, _, mounted)| {
+                !mounted || extra_partition(self.layout, dev).is_some()
+            }) || hidden()
         })
     }
 
@@ -979,8 +1027,13 @@ impl Builder<'_> {
                 )
             }
         };
-        if !mounted && !self.unbacked.iter().any(|x| x.dev == src) {
-            self.unbacked.push(Unbacked::unmounted(self.layout, src));
+        let lost = if mounted {
+            extra_partition(self.layout, src).map(|at| Unbacked::extra(self.layout, src, &at))
+        } else {
+            Some(Unbacked::unmounted(self.layout, src))
+        };
+        if !self.unbacked.iter().any(|x| x.dev == src) {
+            self.unbacked.extend(lost);
         }
         let text = format!(
             "{shown}: WARNING: its {ty}{label}{too} is made anew, EMPTY: {why}, so no backup of files has what was on it, and whatever the target holds there is erased; if it holds data, {how} before restoring onto that disk"

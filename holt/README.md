@@ -494,7 +494,10 @@ hand, then `--only boot`.
   is all that a backup has of a data disk: where a filesystem was mounted
   beside the LV, `load` refuses that disk, as it would come back empty, until
   `--leave-out-disk` names it; the image isn't written then
-  (`src/load/unbacked.rs`).
+  (`src/load/unbacked.rs`).  A partition of your own on the system's disk
+  (KDE Linux, Tiny Hat, Ubuntu Core) isn't in the backup either, mounted or
+  not: it comes back empty, and `load` refuses to erase it on the source's own
+  disk unless `--accept-empty` names it.
 - `boot`: which loader boots the machine and why (`loader.evidence`), the
   UEFI boot entries with device paths decoded, tied to partitions and kept
   raw (`load_option_hex`), the ESPs' files, GRUB's config, grubenv,

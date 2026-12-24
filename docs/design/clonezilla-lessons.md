@@ -132,7 +132,8 @@ CL8 first.
     one a target this run wipes holds right now as the dump found it (the
     source's own disk) is a plan problem, `only_copy`, unless
     `--accept-empty DEV` names it (`only_copy_problems`); since 2026-12-24
-    so is one that another mount hid.
+    so is one that another mount hid, and on KDE Linux, Tiny Hat and Ubuntu
+    Core a mounted partition of the user's own on the system's disk.
   - zvols: "made empty; archivers back up files, not zvols", a note
     (`load/commands.rs:5016-5030`, `make_dataset`).
   - LVs: already raw when unmounted and holding nothing load makes

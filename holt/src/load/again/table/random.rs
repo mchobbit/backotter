@@ -594,7 +594,7 @@ fn nothing_is_lost_or_mixed_in_any_order() {
 }
 
 #[test]
-#[ignore = "as long as BKO_HOLT_RANDOM says"]
+#[ignore = "needs BKO_HOLT_RANDOM=SECONDS[:SEED]"]
 fn nothing_is_lost_or_mixed_in_any_order_for_long() {
     anything(&Runs::Many);
 }
@@ -605,7 +605,7 @@ fn a_restore_that_fails_anywhere_goes_on() {
 }
 
 #[test]
-#[ignore = "as long as BKO_HOLT_RANDOM says"]
+#[ignore = "needs BKO_HOLT_RANDOM=SECONDS[:SEED]"]
 fn a_restore_that_fails_anywhere_goes_on_for_long() {
     failures(&Runs::Many);
 }

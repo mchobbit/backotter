@@ -508,7 +508,7 @@ fn nothing_is_lost_or_mixed_on_a_mirror() {
 }
 
 #[test]
-#[ignore = "as long as BKO_HOLT_RANDOM says"]
+#[ignore = "needs BKO_HOLT_RANDOM=SECONDS[:SEED]"]
 fn nothing_is_lost_or_mixed_on_a_mirror_for_long() {
     anything(&Runs::Many);
 }
@@ -519,7 +519,7 @@ fn a_restore_onto_a_mirror_that_fails_anywhere_goes_on() {
 }
 
 #[test]
-#[ignore = "as long as BKO_HOLT_RANDOM says"]
+#[ignore = "needs BKO_HOLT_RANDOM=SECONDS[:SEED]"]
 fn a_restore_onto_a_mirror_that_fails_anywhere_goes_on_for_long() {
     failures(&Runs::Many);
 }

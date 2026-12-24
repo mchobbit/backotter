@@ -2514,7 +2514,7 @@ fn a_stopped_restore_goes_on() {
 
 /// All of the ways, of which the tests above take some.
 #[test]
-#[ignore = "a quarter of an hour with --release, hours without"]
+#[ignore = "run by hand: a quarter of an hour with --release, hours without"]
 fn every_way() {
     stopped_runs(1);
     for on in ON {

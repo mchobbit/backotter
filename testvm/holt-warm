@@ -35,9 +35,10 @@
 #       for 5 minutes, by what this machine knows and by what its host answers
 #       (none, or no telling: it stays); and the other host has taken its tree (one
 #       whose disk is full or gone doesn't).  The run says that it moves, or why
-#       the host keeps it.  What it leaves there is an idle tag like any other: the
-#       host's cap may take the target dirs from 2 idle hours on, and the janitor
-#       takes the rest after 3 idle days.
+#       the host keeps it, also when pick-host gave no figures.  What it leaves
+#       there is an idle tag like any other: the host's cap may take the target
+#       dirs from 2 idle hours on, and the janitor takes the rest after 3 idle
+#       days.
 #   testvm/holt-warm prune [--host H]... [--days N] [--cap GIB] [--whole] [--dry-run]
 #       on each host (default: the table's default amd64 hosts), remove the
 #       cargo target dirs of the tags nobody used or changed in N days
@@ -124,12 +125,13 @@ record() { mkdir -p "$STATE" && printf '%s\n' "${@:2}" >"$STATE/$1.host"; }
 move_to() {
     local tag=$1 h=$2 f=$STATE/$1.host to why
     [[ $(sed -n 2p "$f") == picked && -n $(find "$f" -mmin "+$IDLE_MIN") ]] || return 0
-    to=$(pick --json 2>/dev/null | python3 -I -B -c '
+    to=$(pick --json | python3 -I -B -c '
 import json, sys
 ranked = json.load(sys.stdin)["ranked"]
 if any(x["ssh"] == sys.argv[1] and x["busy"] for x in ranked):
     print(next((x["ssh"] for x in ranked if x["fits_now"] and x["load_per_core"] < float(sys.argv[2])), ""))
-' "$h" "$IDLE_LOAD" 2>/dev/null) || return 0
+' "$h" "$IDLE_LOAD" 2>/dev/null) ||
+        { echo "holt-warm: $tag stays on $h: no figures from pick-host" >&2; return 0; }
     [[ -n $to ]] || return 0
     if why=$("${SSH[@]}" "$h" "bash -s -- idle $(q "$ROOT" "$tag" "$IDLE_MIN")" <"$HERE/holt-warm-host.sh"); then
         echo "$to"

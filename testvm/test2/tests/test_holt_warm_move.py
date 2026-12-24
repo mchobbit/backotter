@@ -232,7 +232,7 @@ exec /usr/bin/rsync "${{a[@]}}"
 
     def test_a_tag_stays_on_its_host(self):
         """Just used, given by --host (or recorded before there was a rule), on a host that isn't
-        overloaded, with no other host that has little to do, or with a pick-host that can't tell."""
+        overloaded, or with no other host that has little to do."""
         busy, idle, picked = ("chopin", 3.8, True), ("cage", 0.3, True), "m@chopin.local\npicked\n"
         for name, text, minutes, ranked, looks in (
                 ("recent", picked, 2, (idle, busy), 0),
@@ -240,19 +240,30 @@ exec /usr/bin/rsync "${{a[@]}}"
                 ("fine", picked, 10, (("chopin", 0.99, True), idle), 1),
                 ("none-idle", picked, 10, (("cage", 0.5, True), busy), 1),
                 ("none-fits", picked, 10, (("cage", 0.1, False), busy), 1),
-                ("gone", picked, 10, (idle,), 1),
-                ("no-figures", picked, 10, None, 1)):
+                ("gone", picked, 10, (idle,), 1)):
             with self.subTest(name):
                 f = self.recorded(name, text, minutes)
-                if ranked:
-                    self.rank(*ranked)
-                else:
-                    os.unlink(self.ranked)
+                self.rank(*ranked)
                 before = len(self.asked("pick"))
                 r = self.hw("test", name)
                 self.assertEqual((r.returncode, self.ran_on(), rd(f)), (0, "chopin", text), r.stderr)
-                self.assertNotIn("overloaded", r.stderr)
+                self.assertNotIn("stays", r.stderr)
                 self.assertEqual((len(self.asked("pick")) - before, self.asked("idle")), (looks, []))
+
+    def test_a_look_that_fails_is_told(self):
+        """pick-host fails, after words of its own, or its rows have no "busy": the tag stays, and the run says why.
+        Unsaid, no tag would ever leave an overloaded host, and nobody would know."""
+        wr(self.ranked, json.dumps({"ranked": [{"ssh": "m@chopin.local", "load_per_core": 3.8, "fits_now": True}]}))
+        for name, words, does in (("fails", "pick-host: the table is broken\n", "exit 2"),
+                                  ("no-busy", "", f"cat {self.ranked}")):
+            with self.subTest(name):
+                f = self.recorded(name)
+                wr(self.pick, f"#!/bin/sh\nprintf '{words}' >&2\n{does}\n", 0o755)
+                r = self.hw("test", name)
+                self.assertEqual((r.returncode, self.ran_on(), rd(f)), (0, "chopin", "m@chopin.local\npicked\n"), r.stderr)
+                self.assertEqual(r.stderr.split(f"holt-warm: {name} on ")[0],
+                                 f"{words}holt-warm: {name} stays on m@chopin.local: no figures from pick-host\n")
+                self.assertEqual(self.asked("idle"), [])
 
     def test_the_host_knows_better(self):
         """The state file is old (another machine's holt-warm has its own), and the tag was just used."""

@@ -2288,7 +2288,7 @@ this spec's speedups 2 and 7.
   overloaded, another has little to do, and nothing has used the tag for 5
   minutes, which the old host is asked: no answer, or no telling, and the tag
   stays (`testvm/holt-warm`'s header). It stays too when the other host can't
-  take its tree, and the run says so.
+  take its tree, or when pick-host gives no figures, and the run says so.
   pick-host ranks an overloaded host after the others the job fits on. What a
   tag leaves behind is an idle tag like any other: the old host's 80 GiB cap may
   take its target dirs once 2 hours idle, and the janitor takes the rest

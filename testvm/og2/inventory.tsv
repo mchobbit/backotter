@@ -52,6 +52,7 @@ holt/src/load/fatset.rs	parse_id	text
 holt/src/load/fatset.rs	parse_oem	text	
 holt/src/load/fit.rs	read_lvs	layout	a VG's LVs from the dump's JSON while load fits
 holt/src/load/layout.rs	from_json	layout	the dump load reads (load::run)
+holt/src/load/layout.rs	read_disks	layout	the dump's disks, for from_json
 holt/src/load/luks1digest.rs	read_key	waiver	reads a key file of at most 1024 bytes; no parsing
 holt/src/load/mod.rs	parse	waiver	a --stage name from the command line
 holt/src/load/mod.rs	parse_args	waiver	load's command line

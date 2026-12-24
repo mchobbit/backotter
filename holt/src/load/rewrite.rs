@@ -107,6 +107,12 @@ pub fn cmdline(line: &str, c: &Change) -> String {
     format!("{lead}{}{trail}", new.join(" "))
 }
 
+/// TEXT of fstab's as the dump has it, which reads what isn't UTF-8 as
+/// U+FFFD: one for a byte, or for up to three that start a longer character.
+fn as_dumped(text: &str) -> String {
+    String::from_utf8_lossy(&Raw::bytes(text)).into_owned()
+}
+
 /// Whether fstab's line of the fields F names change C's filesystem: as the
 /// dump's fstab does, or by its UUID, once rewritten.  None where the dump's
 /// fstab doesn't tell: it hasn't that spec, or only one of this filesystem's
@@ -116,7 +122,7 @@ fn names_it(f: &[&str], c: &Change) -> Option<bool> {
     if c.specs.contains(&spec) || spec == format!("UUID={}", c.uuid) {
         return Some(true);
     }
-    let spec = spec.replace(Raw::is_stand_in, "\u{fffd}");
+    let spec = mounts::unescape(&as_dumped(f[0]));
     (c.other_specs.contains(&spec) && !c.specs.contains(&spec)).then_some(false)
 }
 
@@ -133,9 +139,7 @@ fn new_fstab_type(f: &[&str], c: &Change, auto: bool) -> Option<String> {
 /// Whether fstab's LINE is one of change C's `covering`: another
 /// filesystem's, which goes with C's folded mounts.
 fn covers(line: &str, c: &Change) -> bool {
-    // As the dump has it, bytes that aren't UTF-8 included.
-    let line = line.replace(Raw::is_stand_in, "\u{fffd}");
-    mounts::parse_fstab(&line)
+    mounts::parse_fstab(&as_dumped(line))
         .into_iter()
         .any(|e| c.covering.contains(&[e.spec, e.file, e.vfstype, e.options]))
 }
@@ -1082,9 +1086,15 @@ impl Raw {
 
     /// TEXT (this file's, edited) as bytes, each stand-in its byte again.
     fn encode(&self, text: &str) -> Vec<u8> {
-        if !self.mapped {
-            return text.as_bytes().to_vec();
+        if self.mapped {
+            Self::bytes(text)
+        } else {
+            text.as_bytes().to_vec()
         }
+    }
+
+    /// TEXT as bytes, each stand-in in it its byte again.
+    fn bytes(text: &str) -> Vec<u8> {
         let mut out = Vec::with_capacity(text.len());
         for ch in text.chars() {
             if Self::is_stand_in(ch) {
@@ -2321,13 +2331,31 @@ tmpfs                                     /tmp           tmpfs   defaults,noatim
 
     /// `--reformat MOUNT=xfs` of a system whose fstab is TEXT, its lines of
     /// UUID=u or LABEL=longer-than-xfs on vda2 (a FROM, btrfs with a
-    /// subvolume a line), UUID=v on vda3, and NOWHERE's on no device: the
-    /// fstab the boot stage leaves, twice run, or the plan's refusal.  A byte
-    /// that isn't UTF-8 is U+FFFD in TEXT, as in the dump.
+    /// subvolume a line), UUID=v on vda3, NOWHERE's and those of labels that
+    /// start with W on no device: the fstab the boot stage leaves, twice run,
+    /// or the plan's refusal.  What isn't UTF-8 is U+FFFD in TEXT, as in the
+    /// dump: there for one byte, and for two that start a longer character.
     fn reformatted(from: &str, mount: &str, text: &str) -> Result<String, String> {
+        let [one, two] = [&b"\xf6"[..], b"\xe2\x80"].map(|bad| {
+            let bytes = |text: &str| {
+                let parts: Vec<&[u8]> = text.split('\u{fffd}').map(str::as_bytes).collect();
+                parts.join(bad)
+            };
+            let out = reformatted_bytes(from, mount, &bytes(text))?;
+            let shown = String::from_utf8_lossy(&out).into_owned();
+            assert_eq!(out, bytes(&shown), "{shown}");
+            Ok(shown)
+        });
+        assert_eq!(one, two, "{text}");
+        one
+    }
+
+    /// `reformatted`, of fstab's bytes RAW.
+    fn reformatted_bytes(from: &str, mount: &str, raw: &[u8]) -> Result<Vec<u8>, String> {
+        let text = &*String::from_utf8_lossy(raw);
         let on = |e: &mounts::FstabEntry| match e.spec.as_str() {
             "UUID=v" => Some("vda3"),
-            spec if NOWHERE.contains(&spec) => None,
+            spec if spec.starts_with("LABEL=W") || NOWHERE.contains(&spec) => None,
             _ => Some("vda2"),
         };
         let lines = mounts::parse_fstab(text);
@@ -2347,8 +2375,8 @@ tmpfs                                     /tmp           tmpfs   defaults,noatim
         if let Some(p) = r.problems.iter().next() {
             return Err(format!("plan: {p}"));
         }
-        let raw = text.replace('\u{fffd}', "\u{10fff6}");
-        let out = fstab(&raw, &r.changes[0]).map_err(|e| format!("boot: {e}"))?;
+        let raw = Raw::decode(raw.to_vec()).unwrap();
+        let out = fstab(&raw.text, &r.changes[0]).map_err(|e| format!("boot: {e}"))?;
         assert_eq!(
             fstab(&out, &r.changes[0]).as_ref(),
             Ok(&out),
@@ -2363,21 +2391,24 @@ tmpfs                                     /tmp           tmpfs   defaults,noatim
             "{note}: {:?}",
             r.notes
         );
-        let out = out.replace('\u{10fff6}', "\u{fffd}");
-        // And names another filesystem's line that goes, and no other.
-        let left = mounts::parse_fstab(&out);
-        for e in mounts::parse_fstab(text) {
-            let named = format!(
-                "fstab's other line for {} ({}, {})",
-                e.file, e.spec, e.vfstype
-            );
-            assert_eq!(
-                r.notes.iter().any(|n| n.starts_with(&named)),
-                on(&e) != Some("vda2") && !left.contains(&e),
-                "{named}: {:?}",
-                r.notes
-            );
-        }
+        let out = raw.encode(&out);
+        // And names each line of another filesystem that goes, and no other.
+        let left = mounts::parse_fstab(&String::from_utf8_lossy(&out));
+        let gone: Vec<String> = mounts::parse_fstab(text)
+            .iter()
+            .filter(|e| on(e) != Some("vda2") && !left.contains(e))
+            .map(|e| format!("{} ({}, {})", e.file, e.spec, e.vfstype))
+            .collect();
+        let named: Vec<&str> = r
+            .notes
+            .iter()
+            .filter_map(|n| {
+                n.strip_prefix("fstab's other line for ")?
+                    .split_once(" goes too")
+            })
+            .map(|(line, _)| line)
+            .collect();
+        assert_eq!(named, gone, "{text}");
         Ok(out)
     }
 
@@ -2606,6 +2637,41 @@ tmpfs                                     /tmp           tmpfs   defaults,noatim
                     }
                 }
             }
+        }
+    }
+
+    /// What isn't UTF-8 in another filesystem's line is told as the dump has
+    /// it, up to three bytes one U+FFFD there: the line that the plan says
+    /// goes does, and those beside it stay byte for byte.  It stayed, and one
+    /// that says noauto went as this filesystem's own.
+    #[test]
+    fn a_line_with_bytes_that_arent_utf8_is_told_as_in_the_dump() {
+        // One byte, two and three of a longer character, one that starts
+        // none, and two that are each by themselves.
+        for bad in [
+            &b"\xe9"[..],
+            b"\xe9\xbb",
+            b"\xf0\x9f\x92",
+            b"\x80",
+            b"\xe9\xe9",
+        ] {
+            let label = [&b"LABEL=W"[..], bad, b"x"].concat();
+            let dumped = String::from_utf8_lossy(&label).into_owned();
+            let line = |rest: &str| [&label[..], rest.as_bytes()].concat();
+            let own = "UUID=u / btrfs subvol=/@ 0 0\nUUID=u /home btrfs subvol=/@home 0 0\n";
+            // The same filesystem's other lines, and a comment.
+            let stay = [
+                &b"# Datenpl\xe4tte \xe9\xbb\n"[..],
+                &line(" /home btrfs noauto 0 0\n"),
+                &line("  /home\text4 defaults 0 0\n"),
+                &line(" /srv btrfs compress=zstd 0 0\n"),
+                &line("y /home btrfs noauto,user 0 0 # \u{e9}\n"),
+            ]
+            .concat();
+            let goes = line(" /home btrfs compress=zstd 0 0\n");
+            let raw = [&goes, own.as_bytes(), &stay].concat();
+            let want = [&b"UUID=u\t/\txfs\tdefaults\t0\t0\n"[..], &stay].concat();
+            assert_eq!(reformatted_bytes("btrfs", "/", &raw), Ok(want), "{dumped}");
         }
     }
 

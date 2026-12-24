@@ -3448,6 +3448,16 @@ DSM_ROOT = ".snapshots/anduinos-btrfs-snapshots-manager/"
 DSM_SNAPSHOT = re.compile(r"(.*?)\.snapshots/anduinos-btrfs-snapshots-manager/(deployments/[^/]+|personal/snapshots/[^/]+)(?:/|$)")
 
 
+def label_types(a, b):
+    """The types of the rows' SELinux labels (USER:ROLE:TYPE:LEVEL and a NUL),
+    before and after, b"" for none, where nothing else of their extended
+    attributes differs; else None."""
+    x, y = parse_xattrs(a[6]), parse_xattrs(b[6])
+    if {k for k in set(x) | set(y) if x.get(k) != y.get(k)} != {SELINUX}:
+        return None
+    return tuple(b"".join(base64.b64decode(v.get(SELINUX) or "").rstrip(b"\0").split(b":")[2:3]) for v in (x, y))
+
+
 def relabeled_boot(rel, a, b):
     """Whether REL's extended attributes differ only in its SELinux label, under
     /boot, and the new label is one load's boot stage leaves: setfiles on
@@ -3456,14 +3466,23 @@ def relabeled_boot(rel, a, b):
     usr_t), and a tool that wrote the file again keeps the source's type with
     another user.  Never no label, nor unlabeled_t (judge.py's
     boot_stage_holds asks the same)."""
-    if not (rel == "boot" or rel.startswith("boot/")):
+    types = label_types(a, b) if rel == "boot" or rel.startswith("boot/") else None
+    return types is not None and (types[1] in (b"boot_t", b"system_map_t") or types[1] not in (b"", b"unlabeled_t") and types[0] == types[1])
+
+
+def relabeled_all(rel, a, b):
+    """Whether REL's extended attributes differ only in its SELinux label, and
+    the new label is one that a boot which relabels every file (RELABEL_MARK)
+    leaves: any type of the policy's, which unlabeled_t isn't.  Under /boot,
+    whose types are known, relabeled_boot's and two that no restore alone has
+    changed: lost+found's own, and dosfs_t, which the kernel gives all of a
+    FAT (the ESP), where the baseline, taken with SELinux off, has no label."""
+    types = label_types(a, b)
+    if types is None:
         return False
-    x, y = parse_xattrs(a[6]), parse_xattrs(b[6])
-    if {k for k in set(x) | set(y) if x.get(k) != y.get(k)} != {SELINUX}:
-        return False
-    # USER:ROLE:TYPE:LEVEL, and a NUL; b"" where there is no label.
-    was, now = (base64.b64decode(v.get(SELINUX) or "").rstrip(b"\0").split(b":")[2:3] for v in (x, y))
-    return now in ([b"boot_t"], [b"system_map_t"]) or now not in ([], [b"unlabeled_t"]) and now == was
+    if rel == "boot" or rel.startswith("boot/"):
+        return relabeled_boot(rel, a, b) or (rel, types[1]) == ("boot/lost+found", b"lost_found_t") or types == (b"", b"dosfs_t")
+    return types[1] not in (b"", b"unlabeled_t")
 
 
 def tmp_relabeled(rel, a, b):
@@ -3962,7 +3981,7 @@ def compare(old_path, new_path, reformatted=False, lvm=None, fitted=False):
     relabelled = RELABEL_MARK in old and RELABEL_MARK not in new
     if relabelled:
         print(f"SELinux: the baseline has {RELABEL_MARK} and the restored system hasn't, so a boot relabelled every file since: "
-              "another label alone is expected")
+              "another label alone is expected, but not none or unlabeled_t, nor under /boot another type than the policy's there")
     steam = steam_updated(old, new)
     if steam:
         print(f"Steam: the client in {' and '.join(steam)} has updated itself since the backup (package/ has another manifest), so "
@@ -4104,8 +4123,7 @@ def compare(old_path, new_path, reformatted=False, lvm=None, fitted=False):
             return (p in known or fwupd_conf_ok(label, p, old, new) or (label == "changed" and eos and easyos_copy_ok(label, p, eos, old, new))
                     # The updater writes its files 0755; Valve's image had them 0700.
                     or (label == "changed" and became(meta[p], "0o100700", "0o100755") and steam_versioned(p, steam))
-                    or (relabelled and [*meta[p]] == [SELINUX] and meta[p][SELINUX][1])
-                    or (label == "xattrs" and (relabeled_boot(p, old[p], new[p]) or p in compressed
+                    or (label == "xattrs" and ((relabeled_all if relabelled else relabeled_boot)(p, old[p], new[p]) or p in compressed
                                                or (tmp_first and tmp_relabeled(p, old[p], new[p]))
                                                or (steamos and steamos_origin_rewritten(p, old[p], new[p]))
                                                or (dmapping[label] and deepin_ok(label, p, old, new, dmapping[label])))))

@@ -328,6 +328,31 @@ class Known(Case):
                 for line in lines:
                     self.assertIn(f"\n{line}", out)
 
+    def test_the_labels_a_relabelling_boot_leaves(self):
+        """The policy's types: never none or unlabeled_t, on no path, and under
+        /boot, where they are known, no other than those."""
+        def relabelled(rel, was, now):
+            return self.compare({rel: was, M.RELABEL_MARK: row()}, {rel: now})
+        rows = lambda **types: {k: row(**({LABEL: label(t)} if t else {})) for k, t in types.items()}
+        r = rows(bare="", lost="unlabeled_t", boot="boot_t", usr="usr_t", shadow="etc_shadow_t", map="system_map_t", fat="dosfs_t", found="lost_found_t")
+        k, m, esp, found = "boot/vmlinuz-6", "boot/System.map-6", "boot/efi/EFI/fedora/shimx64.efi", "boot/lost+found"
+        for rel, was, now in (("usr/bin/x", "bare", "usr"), ("usr/bin/x", "lost", "usr"), ("etc/shadow", "usr", "shadow"), (k, "bare", "boot"), (k, "lost", "boot"),
+                              (k, "usr", "boot"), (m, "bare", "map"), (esp, "bare", "fat"), (found, "bare", "found"), (found, "lost", "found")):
+            with self.subTest(rel=rel, was=was, now=now):
+                rc, out = relabelled(rel, r[was], r[now])
+                self.assertEqual(rc, 0, out)
+                self.assertIn("xattrs: 1, of which unexpected: 0\n", out)
+        for rel, was, now in (("usr/bin/x", "usr", "lost"), ("usr/bin/x", "bare", "lost"), ("usr/bin/x", "usr", "bare"), ("var/lib/x", "usr", "lost"),
+                              (k, "boot", "lost"), (k, "bare", "lost"), (k, "boot", "bare"), (k, "boot", "shadow"), (k, "bare", "shadow"), (k, "boot", "fat"),
+                              (k, "bare", "found"), (esp, "fat", "lost"), (esp, "fat", "bare")):
+            with self.subTest(rel=rel, was=was, now=now):
+                rc, out = relabelled(rel, r[was], r[now])
+                self.assertEqual(rc, 1, out)
+                self.assertIn(f"\nxattrs: {rel} (", out)
+        user = row(**{LABEL: label("unlabeled_t", "unconfined_u")})
+        self.assertEqual(relabelled("usr/bin/x", r["lost"], user)[0], 1)
+        self.assertEqual(relabelled("usr/bin/x", r["usr"], row(**{LABEL: b"usr_t"}))[0], 1)
+
     def test_the_other_metadata_rules(self):
         """load's setfiles under /boot, btrfs's compression property and
         fwupd's 0640 go on being expected."""

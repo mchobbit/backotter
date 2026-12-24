@@ -890,6 +890,8 @@ impl Layout {
         if let Some(e) = impossible_numbers(&v) {
             return Err(e);
         }
+        let mut v = v;
+        crate::wholedisk::fat_layout(&mut v);
         let mut disks = Vec::new();
         for d in v
             .at(&["storage", "disks"])
@@ -936,7 +938,6 @@ impl Layout {
                 content,
             });
         }
-        let mut v = v;
         pv_on_md_member(&mut v);
         btrfs_load_makes(&mut v);
         mbr_efi_entry_devices(&mut v, &disks);

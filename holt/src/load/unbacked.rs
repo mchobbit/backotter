@@ -243,7 +243,10 @@ fn look_for<T>(
             // (The scan's: it read the table too.)
             let of_disk = |w: &&String| w.starts_with(&format!("{} ", b.name));
             let table = t.unread.as_ref().filter(of_disk).cloned();
-            let why = table.or(why.filter(|_| t.table.is_none()));
+            // (Beside a table only what was on the disk itself is looked
+            // for there: over an older one, `wholedisk`.)
+            let itself = t.table.is_none() || src == d.name;
+            let why = table.or(why.filter(|_| itself));
             let asked = own.is_none() && (begins.is_some() || found.is_empty());
             unread = why.filter(|_| asked);
         } else if found.is_empty() && begins.is_some() && (own.is_none() || there(b)) {

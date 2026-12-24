@@ -1,6 +1,7 @@
 //! A filesystem, swap or an ISO image on a whole disk that has a partition
 //! table too: what the restore can't make again is said by dump, and refused
-//! by load before a disk is wiped.
+//! by load before a disk is wiped.  All in dumps as they were made before
+//! crate::wholedisk; what is made of such a disk since: wholeitself.rs.
 
 use super::audit_probe::{ext4, machine, planned};
 use super::{run, warning_texts};
@@ -10,9 +11,11 @@ use crate::load::Stage;
 use crate::load::codes::ProblemCode;
 use crate::load::commands::Built;
 use crate::load::layout::Layout;
+use crate::load::unmakeable::{NEWER, newer};
 use crate::parttable::build::{GptSpec, mbr_entry, write_gpt};
 use crate::parttable::{Table, read_table};
 use crate::sys::FakeRunner;
+use crate::wholedisk::as_before;
 
 const SIZE: usize = 8 << 20;
 const FSTAB: &str = "/dev/sdb /srv ext4 defaults 0 2\n";
@@ -60,7 +63,7 @@ fn dump(img: &[u8], start: Option<u64>, fstab: &str, mounts: &str, swap: bool) -
             "Filename\tType\tSize\tUsed\tPriority\n/dev/sdb partition 8188 0 -2\n",
         );
     }
-    run(&t, true, FakeRunner::default())
+    as_before::dumps(|| run(&t, true, FakeRunner::default()))
 }
 
 fn said(v: &Value) -> Vec<String> {
@@ -566,7 +569,7 @@ fn dump_vg(pvs: &[(&str, &[u8])]) -> Value {
         .file(&format!("/sys/block/dm-0/slaves/{on}"), "")
         .file(&format!("/sys/block/{on}/holders/dm-0"), "")
         .symlink("/dev/mapper/vg0-root", "../dm-0");
-    run(&t, true, FakeRunner::default())
+    as_before::dumps(|| run(&t, true, FakeRunner::default()))
 }
 
 /// What `wipefs` is told: the lines of the table alone.
@@ -651,6 +654,54 @@ fn a_volume_group_with_a_pv_the_dump_lacks() {
             && !p[0].text.contains("wipefs"),
         "{p:?}"
     );
+}
+
+/// Wherever load refuses a disk for what an older bko-holt's dump lacks of
+/// it, it says that dumping again with this one may be all it takes; never of
+/// a dump that has what this one adds (`tool.features`), nor of a disk's made
+/// from outside its system or of another system's, which get nothing from
+/// this one either.
+#[test]
+fn dumping_again_is_said_of_an_older_dump_alone() {
+    // An ext4 behind an MBR with no partition.
+    let mut mbr = vec![0u8; SIZE];
+    mbr[..4096].copy_from_slice(&ext4(0x33, "data")[..4096]);
+    mbr[400] = 1;
+    mbr[510..512].copy_from_slice(&[0x55, 0xaa]);
+    let fs = over(&ext4(0x33, "data")[..34 * 512]);
+    for (what, v) in [
+        ("a filesystem", dump(&fs, None, FSTAB, MOUNT, false)),
+        ("an empty MBR", dump(&mbr, None, "", "", false)),
+        ("a PV", dump_vg(&[("sdb", &over(&pv(PV0, false)))])),
+        (
+            "one of two PVs",
+            dump_vg(&[("sdb", &over(&pv(PV0, true))), ("sdc", &pv(PV1, true))]),
+        ),
+    ] {
+        let with = |section: &str, key: &str, x: Value| {
+            let mut v = v.clone();
+            v.at_mut(&[section]).unwrap().put(key, x);
+            planned(&v).problems
+        };
+        assert_eq!(v.at(&["tool", "features"]), None, "{what}");
+        let old = planned(&v).problems;
+        assert_eq!(old.len(), 1, "{what}: {old:?}");
+        let but = old[0].strip_suffix(NEWER);
+        let but = but.unwrap_or_else(|| panic!("{what}: {}", old[0]));
+        assert!(!but.contains("bko-holt made this dump"), "{what}: {but}");
+        let has = |f: &[&str]| with("tool", "features", Value::from(f.to_vec()));
+        assert_eq!(has(&["whole_disk_content"]), [but], "{what}");
+        assert_eq!(has(&["x", "whole_disk_content"]), [but], "{what}");
+        assert_eq!(has(&["x"]), old, "{what}");
+        assert_eq!(with("os", "read_offline", true.into()), [but], "{what}");
+        // (load takes another system's dump another way: the words alone.)
+        assert_eq!(newer(&v), NEWER, "{what}");
+        for family in ["freebsd", "openbsd", "illumos", "haiku"] {
+            let mut v = v.clone();
+            v.at_mut(&["os"]).unwrap().put("family", family);
+            assert_eq!(newer(&v), "", "{what}, {family}");
+        }
+    }
 }
 
 /// No step names a device as `<...>`, what a source device that gets none

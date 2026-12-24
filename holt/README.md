@@ -362,7 +362,11 @@ hand, then `--only boot`.
   the disk (MBR with logical partitions, or GPT with both headers' CRCs, the
   backup's position, and protective/hybrid MBR); each partition merged with
   the kernel's view; the MBR's boot code (GRUB 2's boot.img and whether its
-  core.img is in place); and what each device holds (`content`).
+  core.img is in place); and what each device holds (`content`).  A disk or
+  md array that holds a filesystem, swap, a RAID member, a PV or a LUKS
+  container itself, over what an older GPT left, is in the dump with that
+  and no table (`src/wholedisk.rs`; docs/design/holt-json.md, "What a disk
+  holds itself").
 - `content` is parsed from the superblocks: ext2/3/4 (feature names as
   dumpe2fs prints them, and the RAID stride and stripe width), XFS (as
   mkfs.xfs/xfs_db name them, and external log devices), btrfs, FAT, exFAT,

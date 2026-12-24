@@ -486,6 +486,9 @@ ADDED = (
     ("2026-12-24", True, r"storage\..+\.content\.format_id"),                 # LUKS's
     ("2026-12-24", False, r"storage\.crypttab\.key_file_(resolved|regular)"),  # of a key file with a link on its path
     ("2026-12-24", False, r"storage\..+\.geli\.keyfile_links"),
+    ("2026-12-24", True, r"tool\.features"),                                  # Linux's
+    ("2026-12-24", False, r"storage\.disks\.partition_table\.(whole_disk|entries)"),  # of a FAT on the disk itself
+    ("2026-12-24", False, r"storage\.disks\.boot_code\.code_b64"),           # of an MBR with nothing but its code
 )
 
 

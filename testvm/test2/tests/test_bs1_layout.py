@@ -594,6 +594,26 @@ class Older(Compare):
         header[0]["format_id"] = "a" * 16
         self.differs(src, dst, "storage.crypttab.0.key_file_resolved", "storage.crypttab.0.key_file_regular")
 
+    def test_what_a_disk_holds_itself(self):
+        """A FAT on the disk itself, an MBR with nothing but its code: a dump of
+        2026-12-23 has neither's field, and is told by tool.features."""
+        src, dst = self.restored("debian13-hostile", "2026-12-23T20:00:00Z")
+        src.update(keyboard=dst["keyboard"], time=dst["time"])
+        src["storage"]["sys_tz_minuteswest"] = -60
+        for d in (src, dst):
+            for b in d["storage"]["btrfs"]:
+                b.setdefault("top_level", None)
+        dst["tool"]["features"] = ["whole_disk_content"]
+        disk(dst)["partition_table"]["whole_disk"] = True
+        disk(dst)["boot_code"]["code_b64"] = "AA=="
+        said = "tool.features; partition_table.whole_disk true; boot_code.code_b64 AA=="
+        self.same(src, dst, self.LACKS + said)
+        # Dumped days later by the same old bko-holt; then by one of today's.
+        src["generated"] = "2026-12-30T00:00:00Z"
+        self.same(src, dst, self.LACKS + said)
+        src["tool"]["features"] = ["whole_disk_content"]
+        self.differs(src, dst, "storage.disks.0.partition_table.whole_disk", "storage.disks.0.boot_code.code_b64")
+
     def test_every_section_is_named(self):
         """A section the dump gains goes into ADDED with its day, or a restore of
         every older backup shows it as a difference in each of its fields."""

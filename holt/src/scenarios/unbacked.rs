@@ -1468,6 +1468,56 @@ fn the_only_copy_on_a_disk_that_cant_be_read_is_asked_about() {
     assert!(only_copy(&v, &t, &[]).is_empty());
 }
 
+/// The only copy is on the disk itself, beside what is left of an older GPT
+/// that lists nothing (`wholedisk`): a place there that can't be read is asked
+/// about too, whatever table the disk has.  The dump says what it couldn't
+/// read there, as of a disk with no table.
+#[test]
+fn the_only_copy_over_an_old_table_that_cant_be_read_is_asked_about() {
+    use crate::parttable::build::{GptSpec, write_gpt};
+    let mut img = vec![0u8; 72 * MIB];
+    let guid = "11111111-2222-3333-4444-555555555555";
+    write_gpt(
+        &mut img,
+        512,
+        &GptSpec {
+            disk_guid: guid,
+            parts: vec![],
+        },
+    );
+    img[512..1024].fill(0);
+    let fs = crate::probe::btrfs::sample::image("data", 0x1);
+    super::put(&mut img, 128, &fs[0x10000..0x11000]);
+    let blank = vec![0u8; 72 * MIB];
+    let src = machine("unbacked-unread-itself", "", "");
+    src.disk("sdk", "8:160", &img, 512);
+    let v = run(&src, true, FakeRunner::default());
+    let sdk = Layout::from_json(v.clone()).unwrap();
+    let sdk = sdk.disk("sdk").unwrap();
+    assert!(sdk.table.is_none() && sdk.content.get_str("type") == Some("btrfs"));
+
+    let t = rescue_of(&src, "rescue-itself", &blank);
+    t.file("/dev/vdc", &img);
+    let p = only_copy(&v, &t, &[]);
+    assert_eq!(p.len(), 1, "{p:?}");
+    assert_eq!(p[0].str_field("unread"), None);
+    assert!(p[0].text.contains("is on /dev/vdc right now"), "{p:?}");
+    crate::bytes::fail_read(&t.p("/dev/vdc"), 65_536);
+    let p = only_copy(&v, &t, &[]);
+    assert_eq!(p.len(), 1, "{p:?}");
+    let unread = p[0].str_field("unread").unwrap();
+    assert!(unread.starts_with("vdc can't be read at byte 65536 ("), "{unread}");
+    // Another disk's there, all read.
+    let t = rescue_of(&src, "rescue-itself-blank", &blank);
+    assert!(only_copy(&v, &t, &[]).is_empty());
+
+    crate::bytes::fail_read(&src.p("/dev/sdk"), 65_536);
+    let w = super::warning_texts(&run(&src, true, FakeRunner::default()));
+    let w: Vec<&String> = w.iter().filter(|w| w.starts_with("/dev/sdk: ")).collect();
+    assert_eq!(w.len(), 1, "{w:?}");
+    assert!(w[0].contains("can't be read at byte 65536 ("), "{w:?}");
+}
+
 /// The disk's table can't all be read, so this system may not show the
 /// partition the only copy is on: a GPT whose start is bad (its backup is
 /// still read, but Linux makes no partitions from it), a logical partition

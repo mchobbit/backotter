@@ -2107,7 +2107,7 @@ lists every one.
 | `luks_unread` | commands.rs `luks_defaults` (the user's decision, 2026-12-22): a LUKS2 container assemble would make anew whose header metadata the dump couldn't read (its content has `json_error`), so its cipher, key size, keyslot cost, tokens and persistent options aren't known; not LUKS1, and not a header the dump kept (written back whole, its metadata read from the kept file) unless neither copy in that file can be read | `dev` (the device or `VG/LV`, as `--accept-luks-defaults` takes it), `json_error`, `accept` (whether that flag can make it: false where the dump doesn't show its data offset and sector size, so what was in it can't be shown to fit, and for the containers Ubuntu Core and GNOME OS seal (its encrypted partitions, its root), whose TPM and recovery keys a new volume key would leave useless; not for another container there, a data disk's) | Review: unless `accept` is false, `--accept-luks-defaults` with `dev`, on an explicit yes (bko-rescue's < Use the defaults >, the focus on No); bko-stick-restore `--accept-luks-defaults DEV` |
 | `opal_key_size` | commands.rs `luks` (`opal_key_too_big`): a LUKS2 container assemble would make anew that the cipher and the drive (OPAL) encrypt together (a `hw-opal-crypt` segment), whose recorded key is both keys', more than the cipher takes (768 bits for XTS's 512 and the drive's 256): luksFormat would refuse it after the wipe | `dev`, `key_bits` | report |
 | `luks_inline_integrity` | commands.rs `luks` (`inline_integrity_refused`): a LUKS2 container assemble would make anew that has inline integrity (the requirement `inline-hw-tags`, cryptsetup 2.8), whose cipher works only with integrity (`aes-gcm-random`), or whose recorded key has the integrity's key in it and is more than the cipher takes (768 bits for XTS's 512 and HMAC-SHA256's 256): luksFormat without integrity would refuse it after the wipe | `dev` | report |
-| `fs_unrecognised` | unrecognised.rs `unrecognised_problems`: a device with nothing recognised on it (`content` null) that fstab, the mounts or `backup_sources` name, on a disk being restored, or a whole disk with no partition table (which gets no target), or (2026-12-22) a whole disk with a GPT, of which a dump has the table alone (it gets its target): one with something made over an older table, or a partitioned one that a line of fstab names by mistake; not for a `noauto` line, and `nofail` spares only a disk with no table | `dev` (the device or `VG/LV`, as `--accept-empty` takes it), `mount`, `type`, `by` (`fstab`, `mounted`, `backup_sources`) | report, or the shell: `--accept-empty` with `dev` (never for `/`): bko-rescue's < It may come back empty > asks about that `dev` alone, the focus on No; bko-stick-restore `--accept-empty DEV` |
+| `fs_unrecognised` | unrecognised.rs `unrecognised_problems`: a device with nothing recognised on it (`content` null) that fstab, the mounts or `backup_sources` name, on a disk being restored, or a whole disk with no partition table (which gets no target), or (2026-12-22) a whole disk with a GPT, of which the dump has the table alone (it gets its target; an older dump, or a disk "What a disk holds itself" leaves its table): one with something made over an older table, or a partitioned one that a line of fstab names by mistake; not for a `noauto` line, and `nofail` spares only a disk with no table | `dev` (the device or `VG/LV`, as `--accept-empty` takes it), `mount`, `type`, `by` (`fstab`, `mounted`, `backup_sources`) | report, or the shell: `--accept-empty` with `dev` (never for `/`): bko-rescue's < It may come back empty > asks about that `dev` alone, the focus on No; bko-stick-restore `--accept-empty DEV` |
 | `boot_area_missing` | bootarea.rs `boot_area_problems` (the user's decision, 2026-12-22): a boot area the dump has no copy of, and says why (its `esp_image_error`, `boot_code.error`, `boot_code.gap_error` or `boot_areas_error`: a read of it fell short; or `esp_image_too_big`), on a disk being restored: an ESP mounted nowhere, a boot partition's code, the code in a GPT disk's MBR (not illumos, whose installboot writes it) and between an MBR and the first partition (not Linux: there grub-install writes it), and the boot areas of Tiny Hat, EasyOS and Ubuntu Core where the source started by BIOS, or can only (Tiny Hat's 32-bit image).  A too big ESP only on FreeBSD, Haiku, Redox and Sculpt OS, whose load puts no loader on it; elsewhere a note | `dev` (the partition, or the whole source disk for code in none, as `--accept-empty` takes it), `what` (`esp`, `boot_code`, `mbr`, `gap`, `boot_areas`), `why` (`unread`, `too_big`), `boots` (whether the system starts without it: `yes`, `unsure`, `no`), `loader` (load puts the system's own loader on the new ESP), `again` (what is left to do after a restore without it, with the commands where bko-holt knows them; null where `boots` is `yes`) | `unread`: back up again; `too_big`: copy its files to another place first, or on FreeBSD mount it and back up again; or `--accept-empty` with `dev` on an explicit yes: bko-rescue's < Go on without it > asks about that `dev` alone ("Restore without it?", the focus on No), and Done repeats `again`; bko-stick-restore `--accept-empty DEV` |
 | `only_copy` | unbacked.rs `only_copy_problems` (audit r2stacks-3): a filesystem format makes anew that was mounted nowhere when the dump was made (the `not_restored` note's `unmounted_fs`) is on a target this run wipes or formats right now, as the dump found it (its type and UUID, and an ext's creation time or a used space at least the dump's): the source's own disk restored in place, or its disk as another source disk's target (kernel names move; `target` is then that disk, not the one `dev` is mapped to), where it is the only copy; not on the target of a source disk that held the same type and UUID itself (a clone or another device of its btrfs, in the backup or looked for on its own account); not on a target this session's partition stage wrote. Since rank 6 of the audit's batch plan (crypto-1; list A item 8, A27's md and LUKS exclusions), also: such a filesystem on an md array or in a LUKS container, where the target holds right now the container under it as the dump found it, made at the same time (an md member's `creation_time`, a LUKS header's `format_id`, so an earlier restore's, made anew, isn't refused; not through LVM, not in a LUKS container whose header the dump kept, not from a dump whose LUKS content has no `format_id`); and a container the dump found closed, which load makes nothing on (a LUKS container no crypt device was open on; an md member of no running array; a closed LUKS container on an md array whose data begins in the members' first 4 MiB), where a target this run's partition stage wipes holds it right now (the same type and UUID, and creation time or `format_id` where both have one).  Also where that isn't known (the user's decisions, 2026-12-22): the place it was in can't be read and nothing was recognised there (`unread`, on its own source disk's target alone: the partition that begins where the source's did; where this system shows none there, any, or the disk itself, whose table may name one, or does; not on a target whose WWID or serial shows it is another disk), or one of its type and UUID is there and it can't be told whether an earlier restore made it (`undated`: a FAT, F2FS, JFS, NILFS2 or bcachefs, an ext without a creation time or XFS that uses less than at the dump and isn't shown to be freshly made, any btrfs that uses less, or figures missing); for one on md or LUKS and for a closed container (on any target this run wipes, as for the plain one), `unread` where no target holds the container and its place on its own source disk's target can't be read.  A closed container off Linux (a Linux disk beside the system's own) goes by the disk scan, as `zfs_stale_pool`'s: what it recognised, and any read error it met where it recognised nothing | `dev` (the source device, as `--accept-empty` takes it: for one on md or LUKS the filesystem's md or device-mapper device; for a closed container its partition, disk or md array), `target`, `type` (the filesystem's; for a closed container `crypto_LUKS` or `linux_raid_member`), `mount` (fstab's mount point, or empty); for one on md or LUKS and for a closed container, `container` (`crypto_LUKS` or `linux_raid_member`, the container found) and `container_at` (the target's device that holds it, kernel name, off Linux the disk scan's name for it; not with `unread`); `unread` (what can't be read and why) or `undated` (true), where that is the reason | the shell: mount it and back up again, or `--accept-empty` with `dev` on an explicit yes: bko-rescue's < It may be erased > asks about that `dev` alone ("Erase its only copy?", with `unread` "Erase what can't be read?", the focus on No); bko-stick-restore `--accept-empty DEV` |
 | `zfs_stale_pool` | unbacked.rs `stale_pool_problems` (audit 2026-12-14 list A, entry 6; FIXES A14, Batch 3 concern 2): an exported pool with an imported pool's name but another GUID (the WARNING note "isn't the imported POOL ... but another pool of that name"; nothing restores it, no backup has it) holds its label right now on a target this run's partition stage wipes: the source's own disk restored in place with `--erase`, or its disk as another source disk's target (`target` is then that disk; not one whose source disk held a device of that pool itself, looked for on its own account), which would erase that pool and end with exit 0; for a pool on LUKS or md (review-today P-5, `stacked_stale_problem`), the target holds right now the container under it whose wipe erases it (the same type and UUID, an md member's creation time and a LUKS header's `format_id` too where both have one): a LUKS container load formats anew (also under LVM or md), or the members of an md array whose data begins in the first 4 MiB and ends in the last 1 MiB of each (so the stage zeroes all four labels; for a pool on a partition of the array, md9p1 as ZFS makes it on an md device given whole, the array's table goes with its front, and load makes no partitions inside an md array); not an LV on a plain PV, a LUKS2 header the dump kept, or an md array whose data begins past 4 MiB (they are put back where they were, the pool's front labels kept); not on a blank target or one holding something else (the note alone), not on a target this session's partition stage wrote, not on a run whose partition stage doesn't run.  Also where the pool's or the container's place can't be read and nothing was recognised there (`unread`, as `only_copy`'s; off Linux any read error the disk scan met, unless it recognised something where the pool was) | `dev` (the source device, as `--accept-empty` takes it: for a pool on LUKS or md, the device-mapper or md device the pool is on, or the array's partition), `target`, `pool` (its name, the imported pool's too), `guid` (the stale pool's), `live_guid` (the imported pool's); for a pool on LUKS or md, `container` (`crypto_LUKS` or `linux_raid_member`, the container found) and `container_at` (as `only_copy`'s; not with `unread`); `unread` (what can't be read and why), where that is the reason | the shell: import it under another name (`zpool import GUID NEWNAME`) and dump and back up again, or restore onto another disk, or `zpool labelclear` it; or `--accept-empty` with `dev` on an explicit yes, which erases it as before: bko-rescue's < It may be erased > asks about that `dev` alone ("Erase an old pool?", naming the disk it is on, `pool` and both GUIDs; with `unread` "Erase what can't be read?"; the focus on No); bko-stick-restore `--accept-empty DEV` |
@@ -2116,7 +2116,7 @@ lists every one.
 | `dump_misread` | misread.rs (audit 2026-12-14 list A item 14, records-1, records-7, open-5): what the dump read wrongly, which would fail after the wipe or come back as other bytes that the restored system names. `what`: `fs_type` (an fstab line the mount stage mounts whose type is no filesystem type: a dump before 7abd0f48 split it at a no-break or ideographic space; Linux only), `fat_label` (a FAT label that isn't ASCII, which mkfs.fat refuses under LC_ALL=C), `label` (a label read with U+FFFD that fstab, crypttab or a boot entry names by `LABEL=` or by-label; one nothing names is a plan note instead), `mount_point` (an fstab mount point read with U+FFFD; one only the mounts had is a note), `root_line` (fstab's `/` by a kernel name that the dump resolved to another filesystem than / was mounted from: a stick backup's numbering; one it resolved to nothing is mounted from the mounts' device, as before) | `what`, `dev`, and as they apply `mount`, `type`, `label`, `named_by` (`fstab`, `crypttab`, `the boot entries`), `spec`, `resolves_to` | none in place: fix the source (an ASCII or UTF-8 label, fstab by UUID=) and back up again, or dump again with this bko-holt (`fs_type`) |
 | `from_bug_report` | plan.rs | | restore from the dump itself |
 | `not_root` | plan.rs | | internal |
-| `unsupported` | commands.rs and the families: a layout feature load doesn't build | `what`: the feature, among them `--new-uuids`, a filesystem type load can't make (its name), `bcachefs_encrypted`, `bcachefs_multi_device`, `jfs_external_log`, and (audit B2, each one the dump warns of too) `md_external_metadata` (an md array of firmware RAID: `external:` metadata, Intel IMSM or DDF, which `mdadm --create` refuses after the wipe), `bcache` (a bcache backing or cache device; also a bcachefs with `nr_devices` 0, which an older dump took bcache's superblock for), `xfs_realtime` (an XFS with `realtime_blocks` > 0: mkfs.xfs would get no `-r rtdev=`), `xfs_short_last_group` (an XFS of one whole allocation group and a last one under 16 MiB, as `xfs_growfs` leaves it: mkfs.xfs leaves that group out, and refuses the one left after the wipe, "at least 2 superblocks", where neither its size nor its internal log is small enough to set fstests' variables; where one is, load makes the one group and says so in a note).  Without `what` (2026-12-22, unmakeable.rs, dump warns of each): `disk`, a disk whose table load can't make (on Linux an MBR with no partition; a partition from sector 0), or `vg`, a volume group with a PV that is on no device of the dump, as one on a disk that keeps an older GPT, or a group none of whose PVs is in the dump for that reason | report; for `disk`, `--leave-out-disk` with it where the system doesn't need that disk, by hand only (the text says whether, and what to do else) |
+| `unsupported` | commands.rs and the families: a layout feature load doesn't build | `what`: the feature, among them `--new-uuids`, a filesystem type load can't make (its name), `bcachefs_encrypted`, `bcachefs_multi_device`, `jfs_external_log`, and (audit B2, each one the dump warns of too) `md_external_metadata` (an md array of firmware RAID: `external:` metadata, Intel IMSM or DDF, which `mdadm --create` refuses after the wipe), `bcache` (a bcache backing or cache device; also a bcachefs with `nr_devices` 0, which an older dump took bcache's superblock for), `xfs_realtime` (an XFS with `realtime_blocks` > 0: mkfs.xfs would get no `-r rtdev=`), `xfs_short_last_group` (an XFS of one whole allocation group and a last one under 16 MiB, as `xfs_growfs` leaves it: mkfs.xfs leaves that group out, and refuses the one left after the wipe, "at least 2 superblocks", where neither its size nor its internal log is small enough to set fstests' variables; where one is, load makes the one group and says so in a note).  Without `what` (2026-12-22, unmakeable.rs, dump warns of each): `disk`, a disk whose table load can't make (on Linux an MBR with no partition, unless the dump has its boot code; a partition from sector 0, unless `whole_disk` says the disk is a FAT itself: "What a disk holds itself"), or `vg`, a volume group with a PV that is on no device of the dump, as one on a disk that keeps an older GPT, or a group none of whose PVs is in the dump for that reason | report; for `disk`, `--leave-out-disk` with it where the system doesn't need that disk, by hand only (the text says whether, and what to do else) |
 | `other` | every site not yet coded | | its text; blocks; Try again, Shell, Report |
 
 ### Notes
@@ -2888,6 +2888,115 @@ provider's key ask says it (`unlock` `key_file_elsewhere`) and
 `--key-file` covers it: nothing is refused then.  `key_file` and
 `key_file_resolved` are redacted as crypttab's are.
 
+### What a disk holds itself (2026-12-22)
+
+Linux only (`src/wholedisk.rs`; the other systems' dumps are as before).
+A filesystem, swap, a RAID member, a PV or a LUKS container made on a whole
+disk leaves what an older partition table had elsewhere, and a FAT's own
+first sector reads as an MBR.  The dump had that table then and, for a GPT,
+not the content.  Now:
+
+- **An older GPT, or the protective MBR one left**, that nothing can use: the
+  kernel shows no partition of it, and the primary GPT is damaged or gone, or
+  lists no partition while the disk is in use as a whole (mounted, one of a
+  mounted btrfs's or bcachefs's devices, swap, held by an md array, LVM or
+  dm-crypt; or, with none of these, named by an fstab `x-systemd.automount`
+  line, itself or by another device of a btrfs or bcachefs on it, whose mount
+  point waits with autofs alone, which the dump mounts later).  Then
+  `partition_table` is null, `partitions` empty and `content` what is on the
+  disk (and an LVM group's `physical_volumes[].device` names the disk).  The
+  same for an md array that holds something itself.  In use, the content must
+  be of the type in use (an automount's of type `auto`: that of what its line
+  names, or of the one thing on the disk).  In no use, while the older GPT
+  lists partitions, it must be newer than that GPT: part of its signature at
+  least is where the GPT's first copy was (two sectors and 16 KiB: sectors 0
+  to 33, or 0 to 5 of 4 KiB), which writing the GPT would have destroyed (the
+  user's decision, 2026-12-23).  dump warns then which of the two it took.
+  An md member with something newer on it is the member still, as its array's
+  filesystem may show at its start.  Its array isn't in the dump, so a restore
+  makes nothing of it: of a member in no use dump always warns, whatever the
+  older GPT lists, where the table stays, and on a disk with no table (but not
+  where the kernel shows a partition: the member is older).  Where an array of
+  its UUID runs without the disk (a stale member), the warning names that
+  array.  An array that is assembled but not started isn't in the dump either:
+  it holds its members, whose older tables stay, and dump warns of the array,
+  naming the disks and partitions it is on.  A swap area whose header the
+  kernel would refuse is none: of one for 64 KiB pages a GPT leaves the magic,
+  and puts its entries where the header was.  (The kernel takes a big-endian
+  machine's, and `content` has its version and size as that reads them, on any
+  device.)
+  A ZFS pool that has the disk is no use here, as its mounts name no device:
+  what is taken goes by the signatures.  The warnings do ask (`zpool status`):
+  its disk isn't said to be in use by nothing, and where the dump has something
+  else of it (an older LUKS header; the older table, kept for its boot code),
+  dump says that the pool uses the disk.  Where ZFS is loaded and zpool gives
+  no answer, they say that a pool may.
+  What such a disk holds in no use has no backup of its files, so
+  `only_copy` looks for it on the disk itself, whatever table the target has,
+  and asks too where that place can't be read.  dump says what it couldn't
+  read there, as of a disk with no table.
+  A bko-holt from before restores such a dump as any disk without a table.
+  The table stays, and the dump is byte for byte as before (`tool.features`,
+  below, and the warning of a disk in no use aside), where:
+  - a partition is shown;
+  - the primary GPT is good, and lists partitions or the disk is in no use;
+  - the disk is in no use, the GPT's backup copy lists partitions, and what is
+    on the disk may be older than they are (a btrfs, at 64 KiB; a JFS or an
+    ISO 9660 image, at 32 KiB; an md 0.90 member, near the disk's end).  The
+    dump has the table without those partitions, which the kernel doesn't
+    show, so a restore makes a GPT with none, as before.  dump warns that it
+    has neither them nor what is on the disk itself, and how to get either
+    (of a disk with a good GPT too, whose partitions the kernel doesn't show,
+    and of an md array);
+  - sector 0 has boot code (a LUKS header, an XFS's superblock or an md 1.1 one
+    there, in a sector with no 0x55AA at its end, is none);
+  - an MBR has any entry but 0xee ones;
+  - nothing bko-holt recognises is on the disk.
+- **A FAT on the disk itself** (`mkfs.vfat -I`, with its partition entry from
+  sector 0 or none): `partition_table` and `partitions` stay as they were, and
+  `partition_table` gets `whole_disk` (`true`; absent otherwise) and `entries`
+  (the MBR's, as `protective_mbr.entries` has them, with `chs_start` and
+  `chs_end`).  A bko-holt from before ignores both and refuses the disk
+  (`unsupported`, `disk`) as it always did; without the table it would have
+  run mkfs.fat without `-I`, which stops there with the disks wiped.  This one
+  takes the disk as one with no table, what was tied to the partition tied to
+  the disk (`Layout::from_json`), so the plan names the disk alone: `mkfs.fat
+  -I`, of the source's sector count on a bigger disk too, then the disk
+  signature and the entries (bytes 440 to 509) as the source's, on a bigger
+  disk too (an entry for the whole source disk stays the FAT's size, as
+  mkfs.fat 4.2's own entry does).  A FAT32's backup boot sector is its first
+  sector's copy, into which mkfs.fat 4.2 puts its own signature and entry
+  too: mkfs.fat is told the source's (`-b`, `-b 0` where it has none) and
+  load writes the same bytes there, the first sector's (the dump has nothing
+  of a source's copy that differs).  mkfs.fat 4.2 is told the size in KiB
+  and adds the disk's own odd 512-byte sector, so load gives the size that
+  comes out as the source's count on the disk here (`fat_disk_kib`); where
+  none can (a count unaligned or of 1-sector tracks whose oddness differs
+  from the disk's), the plan says so and stops before any write.  The
+  read-back holds such a FAT to the source's `total_sectors` as well.  A FAT
+  with anything in bytes 444 and 445 (a boot message that runs into them),
+  which load would write as an MBR's zeros, keeps its table and its refusal
+  as before.  Over an older GPT whose backup copy lists partitions, with the
+  FAT in no use (by the disk or by its partition from sector 0), dump warns
+  which of the two it took, as above (the user's decision, 2026-12-23).
+- **An MBR with boot code, no partition and nothing else on the disk**:
+  `boot_code.code_b64`, the 440 bytes (as the other systems' dumps have for
+  every disk).  load writes the sector itself, not sfdisk.  Without it (an
+  older dump; a boot loader with more in other sectors, as GRUB's; a disk in
+  use, or whose sector is an NTFS's, exFAT's, BitLocker's or ReFS's; anything
+  but zeros in the rest of the disk's first 4 MiB or its last 1 MiB, which
+  load zeroes: another loader's later stages (GRUB4DOS's grldr.mbr, Plop),
+  the partitions of a table whose entries were wiped), the disk is refused
+  as before, as a bko-holt from before refuses a dump with it.
+- **`tool.features`**, beside `tool.version`: a list of what the bko-holt that
+  made the dump does and one from before didn't, here `whole_disk_content`,
+  the above.  load reads it for its words alone: where it refuses a disk for
+  what a dump may lack of it, it adds that dumping again with this bko-holt
+  first may be all it takes, and only if the dump is an older one's, without
+  that feature (the user's decision, 2026-12-23).  Neither the dump of
+  another system (the BSDs', illumos's, Haiku's) nor that of a disk read from
+  outside its own (`os.read_offline`) has the list, or gets those words.
+
 ### Schema
 
 The dump stays `bko-holt` schema 1: the sections are new keys, which
@@ -2902,7 +3011,8 @@ imported pools' `allocated` and `free` (RT10m), which differ between the
 source's dump and the restored machine's.  (Settled at RT10l: the three
 `time` fields are in `IGNORED`; nothing in `keyboard` differs between two
 dumps of one machine.  RT10m added the pools' `allocated` and `free`;
-their `size` is compared.)
+their `size` is compared.  `tool.features` is there beside `tool.version`,
+as a source dumped by an older bko-holt has none.)
 
 ## The dry run, end to end
 

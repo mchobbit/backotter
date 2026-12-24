@@ -3076,6 +3076,36 @@ pub struct Prepared<'a> {
     pub fit: Fit,
 }
 
+/// For a layout with a disk that is a FAT itself (`wholedisk::fat_layout`):
+/// each such disk of SYSTEM as that layout has it, with no table and no
+/// partition from sector 0, and what is on it its own.
+fn fats_themselves(layout: &Layout, system: &mut System, sys: &Sys) {
+    if !layout.disks.iter().any(|d| d.content.get("mbr").is_some()) {
+        return;
+    }
+    for t in &mut system.disks {
+        let Some(table) = &t.table else { continue };
+        let is = |src| crate::wholedisk::is_fat(&src, table);
+        if !t.parts.iter().all(|p| p.start_sectors == Some(0))
+            || !sys.open_dev(&t.b.dev_path()).is_some_and(is)
+        {
+            continue;
+        }
+        t.table = None;
+        t.parts.clear();
+        t.signatures.clear();
+        t.uuids.clear();
+        // (What the scan couldn't read of it stays said.)
+        signatures_of(
+            sys,
+            &t.b,
+            &mut t.signatures,
+            &mut t.uuids,
+            &mut t.unread,
+        );
+    }
+}
+
 /// Scans the disks here, maps the source disks onto them and, with
 /// --fit-largest, fits the layout to their sizes.
 pub fn prepare<'a>(layout: &'a Layout, opts: &Options, sys: &Sys) -> Prepared<'a> {
@@ -3094,7 +3124,8 @@ pub fn prepare<'a>(layout: &'a Layout, opts: &Options, sys: &Sys) -> Prepared<'a
         o2.maps
             .retain(|(s, _)| !o.disks.iter().any(|d| d.name == *s));
     }
-    let system = scan(sys, &o2, &layout_pools(src));
+    let mut system = scan(sys, &o2, &layout_pools(src));
+    fats_themselves(src, &mut system, sys);
     let mut mapping = map_disks(src, &o2, &system, sys);
     // NetBSD: a disk that isn't a target with a target partition's wedge name.
     let clashes = crate::other::load::wedge_clashes(src, &mapping.pairs, sys);

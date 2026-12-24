@@ -275,7 +275,26 @@ pub fn parse_fstab(text: &str) -> Vec<FstabEntry> {
     out
 }
 
+/// Whether autofs alone is mounted at AT in MI: an automount that waits.
+pub fn only_autofs(mi: &[Mount], at: &str) -> bool {
+    mi.iter().any(|m| m.target == at && m.fstype == "autofs")
+        && !mi.iter().any(|m| m.target == at && m.fstype != "autofs")
+}
+
 impl FstabEntry {
+    /// The mount point, less a slash at its end, of a line that systemd made
+    /// an automount of (`x-systemd.automount`), if it waits still in MI.
+    pub fn waiting_at(&self, mi: &[Mount]) -> Option<&str> {
+        let at = if self.file.len() > 1 {
+            self.file.trim_end_matches('/')
+        } else {
+            self.file.as_str()
+        };
+        (self.options.split(',').any(|o| o == "x-systemd.automount")
+            && at.starts_with('/')
+            && only_autofs(mi, at))
+        .then_some(at)
+    }
     pub fn to_json(&self, resolves_to: Option<&str>) -> Value {
         Obj::new()
             .set("spec", self.spec.as_str())

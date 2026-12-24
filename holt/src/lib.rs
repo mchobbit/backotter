@@ -71,6 +71,7 @@ pub mod tinyhat;
 pub(crate) mod transactional;
 pub(crate) mod truenas;
 pub(crate) mod tz;
+pub(crate) mod wholedisk;
 pub mod xfslog;
 pub(crate) mod zfs_be;
 pub(crate) mod zfs_text;

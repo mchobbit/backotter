@@ -779,10 +779,15 @@ impl Builder<'_> {
                 )
             } else {
                 format!(
-                    "{}: {} (its content in the dump is null), but {}: load would make no filesystem there, and {would}{fix}",
+                    "{}: {} (its content in the dump is null), but {}: load would make no filesystem there, and {would}{fix}{}",
                     n.name,
                     n.lacks(),
-                    n.how()
+                    n.how(),
+                    if n.gpt && !n.parts {
+                        super::unmakeable::newer(&self.layout.v)
+                    } else {
+                        ""
+                    }
                 )
             };
             self.coded(

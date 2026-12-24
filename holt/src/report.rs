@@ -35,18 +35,25 @@ pub const FORMAT_OLD: &str = "bko-laydump";
 pub const SCHEMA: u32 = 1;
 
 /// One block device and what we learned about it.
-struct Dev {
-    b: BlockDev,
-    table: Option<Table>,
-    contents: Vec<Content>,
-    boot_code: Option<bootcode::BootCode>,
+pub(crate) struct Dev {
+    pub(crate) b: BlockDev,
+    pub(crate) table: Option<Table>,
+    pub(crate) contents: Vec<Content>,
+    pub(crate) boot_code: Option<bootcode::BootCode>,
     partition_boot_code: Option<&'static str>,
-    first_partition_lba: Option<u64>,
+    pub(crate) first_partition_lba: Option<u64>,
     read_ok: bool,
+    /// Its table is only a FAT's first sector (`wholedisk::is_fat`).
+    pub(crate) fat_itself: bool,
+    /// It has an MBR's boot code and nothing else (`wholedisk::settle`).
+    pub(crate) code_only: bool,
+    /// The types of what it holds itself beside a GPT whose partitions the
+    /// kernel doesn't show, in use by nothing (`wholedisk::settle`).
+    pub(crate) beside: Vec<String>,
 }
 
 impl Dev {
-    fn ss(&self) -> u64 {
+    pub(crate) fn ss(&self) -> u64 {
         self.b.logical_block_size.max(512)
     }
     // What's on the device: from its superblocks when we read it, from
@@ -77,23 +84,28 @@ impl Dev {
         }
         self.b.udev.get("ID_FS_USAGE").map(str::to_string)
     }
-    /// Which member of a multi-device filesystem D is: btrfs's device
-    /// UUID, bcachefs's device index, a ZFS vdev's GUID, an md member's
-    /// UUID (0.90: its number); udev's `ID_FS_UUID_SUB` unread.
+    /// Which member of a multi-device filesystem D is (`member_id`); udev's
+    /// `ID_FS_UUID_SUB` unread.
     fn member_id(&self) -> Option<String> {
         if !self.read_ok {
             return self.b.udev.get("ID_FS_UUID_SUB").map(str::to_string);
         }
-        let c = self.contents.first()?;
-        let get = |k: &str| c.details.0.iter().find(|(x, _)| x == k).map(|(_, v)| v);
-        let v = match c.kind.as_str() {
-            "btrfs" => get("device").and_then(|d| d.get("uuid")),
-            "bcachefs" => get("dev_idx"),
-            "zfs_member" => get("vdev_guid"),
-            _ => get("device_uuid").or_else(|| get("device_number")),
-        }?;
-        (!matches!(v, Value::Null)).then(|| v.compact())
+        member_id(self.contents.first()?)
     }
+}
+
+/// Which member of a multi-device filesystem C is: btrfs's device UUID,
+/// bcachefs's device index, a ZFS vdev's GUID, an md member's UUID (0.90:
+/// its number).
+pub(crate) fn member_id(c: &Content) -> Option<String> {
+    let get = |k: &str| c.details.0.iter().find(|(x, _)| x == k).map(|(_, v)| v);
+    let v = match c.kind.as_str() {
+        "btrfs" => get("device").and_then(|d| d.get("uuid")),
+        "bcachefs" => get("dev_idx"),
+        "zfs_member" => get("vdev_guid"),
+        _ => get("device_uuid").or_else(|| get("device_number")),
+    }?;
+    (!matches!(v, Value::Null)).then(|| v.compact())
 }
 
 /// udev's \xNN escapes (`ID_FS_LABEL_ENC`, `ID_PART_ENTRY_NAME`).
@@ -234,6 +246,9 @@ fn examine(sys: &Sys, b: BlockDev) -> Dev {
         partition_boot_code: None,
         first_partition_lba: None,
         read_ok: false,
+        fat_itself: false,
+        code_only: false,
+        beside: vec![],
     };
     // Removable-media drives: often empty (reads fail with ENXIO), and
     // never part of the system's layout.
@@ -469,20 +484,8 @@ impl Ctx<'_> {
         spec: &str,
         at: Option<&str>,
     ) -> (Option<String>, Option<Ambiguous>) {
-        let path = spec.trim_matches('"');
-        if path.starts_with("/dev/") {
-            let by_link = [
-                ("by-label/", "LABEL"),
-                ("by-partlabel/", "PARTLABEL"),
-                ("by-uuid/", "UUID"),
-                ("by-partuuid/", "PARTUUID"),
-            ]
-            .iter()
-            .find_map(|(dir, key)| {
-                let name = path.strip_prefix("/dev/disk/")?.strip_prefix(dir)?;
-                (!name.is_empty() && !name.contains('/')).then(|| (*key, udev_decode(name)))
-            });
-            if let Some((key, name)) = by_link {
+        if spec.trim_matches('"').starts_with("/dev/") {
+            if let Some((key, name)) = link_tag(spec) {
                 if let Some((d, Some(why))) = self.tag(sys, key, &name, at) {
                     return (Some(d.b.name.clone()), Some(why));
                 }
@@ -825,6 +828,43 @@ impl Ctx<'_> {
     }
 }
 
+/// Where udev has its links of a tag, in /dev/disk, and the tag's key.
+const TAG_LINKS: [(&str, &str); 4] = [
+    ("by-label", "LABEL"),
+    ("by-partlabel", "PARTLABEL"),
+    ("by-uuid", "UUID"),
+    ("by-partuuid", "PARTUUID"),
+];
+
+/// The tag (its key and value) that the fstab spec SPEC, a path, is udev's
+/// link of: /dev/disk/by-label/X.
+pub(crate) fn link_tag(spec: &str) -> Option<(&'static str, String)> {
+    let link = spec.trim_matches('"').strip_prefix("/dev/disk/")?;
+    let (dir, name) = link.split_once('/')?;
+    let (_, key) = TAG_LINKS.iter().find(|(d, _)| *d == dir)?;
+    (!name.is_empty() && !name.contains('/')).then(|| (*key, udev_decode(name)))
+}
+
+/// The kernel name of the device that the fstab spec SPEC names, for
+/// `wholedisk::settle`, in whose time a disk with a GPT has no `contents`
+/// yet: the one udev's link of a tag is on this root's /dev, which systemd
+/// mounts, else `Ctx::resolve`'s of DEVS.
+pub(crate) fn resolve_early(
+    sys: &Sys,
+    devs: &[Dev],
+    mounts: &[Mount],
+    spec: &str,
+) -> Option<String> {
+    let linked = || {
+        let (key, val) = spec.split_once('=')?;
+        let (dir, _) = TAG_LINKS.iter().find(|(_, k)| *k == key)?;
+        let link = format!("/dev/disk/{dir}/{}", udev_encode(tag_value(val).1));
+        let node = std::fs::canonicalize(sys.p(&link)).ok()?;
+        Some(node.file_name()?.to_string_lossy().into_owned())
+    };
+    linked().or_else(|| Ctx { devs, mounts }.resolve(sys, spec))
+}
+
 /// The value of an fstab/crypttab tag (what follows `LABEL=`, `UUID=`,
 /// `PARTUUID=`, `PARTLABEL=`), unquoted as the restored system's two readers
 /// of it do (OG4 H-2, cnames-1): first libmount's (libblkid
@@ -939,7 +979,13 @@ fn whole_json(ctx: &Ctx<'_>, sys: &Sys, d: &Dev, src: Option<&dyn ByteSource>) -
     o.put("slaves", b.slaves.clone());
     let total_sectors = b.size_bytes / d.ss();
     let table = match &d.table {
-        Some(t) => t.header_json(d.ss(), total_sectors),
+        Some(t) => {
+            let mut j = t.header_json(d.ss(), total_sectors);
+            if d.fat_itself {
+                crate::wholedisk::fat_mark(&mut j, t, d.ss());
+            }
+            j
+        }
         None if !d.read_ok => match b.udev.get("ID_PART_TABLE_TYPE") {
             Some(t) => Obj::new()
                 .set("type", t)
@@ -977,7 +1023,11 @@ fn whole_json(ctx: &Ctx<'_>, sys: &Sys, d: &Dev, src: Option<&dyn ByteSource>) -
     }
     o.put("partitions", parts);
     if let Some(bc) = &d.boot_code {
-        o.put("boot_code", bc.to_json(src, d.ss(), d.first_partition_lba));
+        let mut bc = bc.to_json(src, d.ss(), d.first_partition_lba);
+        if let Some(t) = d.table.as_ref().filter(|_| d.code_only) {
+            bc.put("code_b64", crate::bytes::base64(t.boot_code()));
+        }
+        o.put("boot_code", bc);
     }
     o.put("content", content_json(d));
     o.put("mounted_at", {
@@ -1760,7 +1810,7 @@ fn multi_device(sys: &Sys, m: &Mount, dev: Option<String>) -> Vec<String> {
 /// that has one of NAMES as a device, as sysfs lists them:
 /// /sys/fs/btrfs/FSID/devices/NAME, /sys/fs/bcachefs/UUID/dev-N/block (a
 /// link to the device).
-fn fs_members(sys: &Sys, fstype: &str, names: &[String]) -> Vec<String> {
+pub(crate) fn fs_members(sys: &Sys, fstype: &str, names: &[String]) -> Vec<String> {
     let top = format!("/sys/fs/{fstype}");
     for fs in sys.list(&top) {
         let devs: Vec<String> = if fstype == "btrfs" {
@@ -2056,6 +2106,7 @@ fn devices(sys: &Sys, only: &[String], exclude: &[String]) -> Vec<Dev> {
                 .unwrap_or(usize::MAX)
         });
     }
+    crate::wholedisk::settle(sys, &mut devs);
     devs
 }
 
@@ -2066,9 +2117,13 @@ fn devices(sys: &Sys, only: &[String], exclude: &[String]) -> Vec<Dev> {
 /// filesystem or a RAID, LVM or pool member may keep an older table; a
 /// multipath map has the partitions of its paths), nor a ZFS volume
 /// (`volmode=dev`) or an LV: the kernel shows none of a guest's disk.
-fn warn_unshown(sys: &Sys, ctx: &Ctx<'_>) {
+/// But for one that holds something in no use (`Dev::beside`), with that:
+/// either may be what is wanted, and the dump has neither.  Returns the names
+/// of those.
+fn warn_unshown(sys: &Sys, ctx: &Ctx<'_>) -> Vec<String> {
+    let mut both = Vec::new();
     if !sys.privileged {
-        return;
+        return both;
     }
     for d in ctx
         .devs
@@ -2092,19 +2147,22 @@ fn warn_unshown(sys: &Sys, ctx: &Ctx<'_>) {
         }
         let path = d.b.dev_path();
         let src = sys.open_dev(&path);
-        let udev = d.b.udev.get("ID_FS_TYPE");
         // (What a GPT left of an older FAT is no filesystem.)
-        let old_fat = |t: Option<&str>| {
-            (src.as_ref().zip(t)).is_some_and(|(s, t)| parttable::under_gpt(s, t))
+        let holds = |t: &str| {
+            !d.beside.iter().any(|b| b == t)
+                && !src.as_ref().is_some_and(|s| parttable::under_gpt(s, t))
         };
-        let holds = |c: &[probe::Content]| c.iter().any(|c| !old_fat(Some(&c.kind)));
-        if udev.is_some() && !old_fat(udev) || holds(&d.contents) {
+        if d.b.udev.get("ID_FS_TYPE").is_some_and(holds)
+            || d.contents.iter().any(|c| holds(&c.kind))
+        {
             continue;
         }
         let why = match &src {
             None => Some((parttable::Unshown::Unreadable, 0)),
-            Some(src) => parttable::unshown(src, d.ss(), d.b.size_bytes)
-                .filter(|_| !holds(&probe::probe_all(src))),
+            Some(src) => parttable::unshown(src, d.ss(), d.b.size_bytes).filter(|_| {
+                let on = crate::wholedisk::signatures(src);
+                on.iter().all(|c| d.beside.contains(&c.kind))
+            }),
         };
         if let Some((why, n)) = why {
             let (what, way) = why.says(n, &[&path]);
@@ -2114,9 +2172,23 @@ fn warn_unshown(sys: &Sys, ctx: &Ctx<'_>) {
             } else {
                 format!(", and a restore would make {name} without them")
             };
-            sys.warn(format!("{name}: {what}: this dump has none of its partitions, nothing on them is backed up{made}; {way}, and dump again"));
+            let mut too = String::new();
+            if !d.beside.is_empty() {
+                let of_running = src.as_ref().and_then(|s| {
+                    let on = crate::wholedisk::signatures(s);
+                    crate::wholedisk::of_running(sys, ctx.devs, d, &on)
+                });
+                too = format!(
+                    ". {} is on {name} itself too, in use by nothing here, and isn't in this dump either: {}",
+                    d.beside.join(" and "),
+                    of_running.as_deref().unwrap_or("if that is what is wanted, and not the partitions, dump again with it in use (mounted, opened, or its array started)")
+                );
+                both.push(name.clone());
+            }
+            sys.warn(format!("{name}: {what}: this dump has none of its partitions, nothing on them is backed up{made}; {way}, and dump again{too}"));
         }
     }
+    both
 }
 
 /// A warning for each disk that holds something as a whole under a GPT with
@@ -2124,8 +2196,10 @@ fn warn_unshown(sys: &Sys, ctx: &Ctx<'_>) {
 /// that table alone (`examine`).  What is mounted from such a disk is
 /// `unrecognised::named`'s to say, and a volume group's PV
 /// `unmakeable::lost_pvs`'.  (Not of an md member: its array is in
-/// the report and is made again.)
-fn warn_over_gpt(sys: &Sys, ctx: &Ctx<'_>, out: &Value) {
+/// the report and is made again, or `wholedisk` says that it isn't.  Nor of
+/// what an array that isn't started holds: started, it explains what is there.
+/// Nor of SAID, which `warn_unshown` has.)
+fn warn_over_gpt(sys: &Sys, ctx: &Ctx<'_>, out: &Value, said: &[String]) {
     let named = crate::load::unrecognised::named(out);
     let pvs = crate::load::unmakeable::disks_of_lost_pvs(out);
     for d in ctx.devs.iter().filter(|d| d.b.kind == Kind::Disk) {
@@ -2134,16 +2208,19 @@ fn warn_over_gpt(sys: &Sys, ctx: &Ctx<'_>, out: &Value) {
             || ctx.devs.iter().any(|p| p.b.parent.as_ref() == Some(name))
             || named.iter().any(|n| n.dev == *name)
             || pvs.contains(name)
+            || said.contains(name)
+            || crate::wholedisk::unstarted(sys, ctx.devs, d).is_some()
         {
             continue;
         }
         let Some(src) = sys.open_dev(&d.b.dev_path()) else {
             continue;
         };
-        let on: Vec<String> = probe::probe_all(&src)
-            .into_iter()
-            .map(|c| c.kind)
-            .filter(|k| k != "linux_raid_member" && !parttable::under_gpt(&src, k))
+        let found = crate::wholedisk::signatures(&src);
+        let on: Vec<&str> = found
+            .iter()
+            .map(|c| c.kind.as_str())
+            .filter(|k| *k != "linux_raid_member")
             .collect();
         if on.is_empty() {
             continue;
@@ -2159,7 +2236,11 @@ fn warn_over_gpt(sys: &Sys, ctx: &Ctx<'_>, out: &Value) {
         } else if !d.b.holders.is_empty() {
             format!("in use by {}", d.b.holders.join(", "))
         } else {
-            "not mounted".to_string()
+            match crate::wholedisk::in_pool(sys, d, &found) {
+                Ok(Some(pool)) => format!("in use by the ZFS pool {pool}"),
+                Err(why) => format!("in use by a ZFS pool perhaps: {why}"),
+                Ok(None) => "not mounted".to_string(),
+            }
         };
         sys.warn(format!(
             "{name}: {} is on the disk itself ({used}), over a GPT with no partition here, an older one's remains most likely: this dump has only that table, so a restore can't bring back what is on the disk as it is; if that is wanted, {}, and dump again",
@@ -2272,10 +2353,6 @@ fn trigger_automounts(sys: &Sys, devs: &[Dev]) -> Vec<Mount> {
             .map(|t| mounts::parse_mountinfo(&t))
             .unwrap_or_default()
     };
-    let only_autofs = |mi: &[Mount], at: &str| {
-        mi.iter().any(|m| m.target == at && m.fstype == "autofs")
-            && !mi.iter().any(|m| m.target == at && m.fstype != "autofs")
-    };
     let first = read();
     let probe = Ctx {
         devs,
@@ -2290,7 +2367,7 @@ fn trigger_automounts(sys: &Sys, devs: &[Dev]) -> Vec<Mount> {
         crate::sysupdate::checks::AUTOMOUNT_POINTS
             .into_iter()
             .chain(crate::steamos::AUTOMOUNTS)
-            .filter(|at| only_autofs(&first, at))
+            .filter(|at| mounts::only_autofs(&first, at))
             .map(str::to_string)
             .collect()
     } else {
@@ -2303,16 +2380,8 @@ fn trigger_automounts(sys: &Sys, devs: &[Dev]) -> Vec<Mount> {
         .unwrap_or_default();
     let local: Vec<(String, String, String)> = fstab
         .iter()
-        .filter(|e| e.options.split(',').any(|o| o == "x-systemd.automount"))
         .filter_map(|e| {
-            let at = if e.file.len() > 1 {
-                e.file.trim_end_matches('/')
-            } else {
-                e.file.as_str()
-            };
-            if !at.starts_with('/') || !only_autofs(&first, at) {
-                return None;
-            }
+            let at = e.waiting_at(&first)?;
             let name = probe.resolve(sys, &e.spec)?;
             let d = devs.iter().find(|d| d.b.name == name)?;
             unmounted(d).then(|| (at.to_string(), e.spec.clone(), name))
@@ -2330,7 +2399,10 @@ fn trigger_automounts(sys: &Sys, devs: &[Dev]) -> Vec<Mount> {
         let _ = sys.list(at);
     }
     let again = read();
-    for at in waiting.iter().filter(|at| only_autofs(&again, at)) {
+    for at in waiting
+        .iter()
+        .filter(|at| mounts::only_autofs(&again, at))
+    {
         match local.iter().find(|(x, ..)| x == at) {
             Some((_, spec, dev)) => sys.warn(format!(
                 "{at} is an automount of {spec} ({dev}) that listing it didn't mount: this dump has none of its files, and a restore would make it anew, empty; mount it (ls {at}/) and dump again"
@@ -2418,6 +2490,17 @@ fn warn_unmounted<'a>(
             .is_some_and(|a| !a.is_empty())
     };
     let name = |x: &Value| st(x, &["name"]).unwrap_or_default();
+    // A FAT that is a disk itself, and the partition from sector 0 its own
+    // entry makes: one filesystem, said once, as the disk's.
+    let fat = |x: &Value| -> Option<Vec<String>> {
+        let parts = x.get("partitions").and_then(Value::as_array)?;
+        crate::wholedisk::marked_fat(x).then(|| parts.iter().map(name).collect())
+    };
+    let fat_parts: Vec<String> = all.iter().filter_map(|x| fat(x)).flatten().collect();
+    let used_as = |n: &str| {
+        let mut of = all.iter().filter(|x| name(x) == n);
+        source_devs.contains(&n) || of.any(|x| mounted(x))
+    };
     // The filesystems a mounted (or backed-up) device has: a btrfs of
     // several devices is mounted by one of them.
     let covered: Vec<String> = all
@@ -2440,7 +2523,10 @@ fn warn_unmounted<'a>(
             .get("holders")
             .and_then(Value::as_array)
             .is_some_and(|a| !a.is_empty());
+        let as_part = fat(x).unwrap_or_default();
         if held
+            || fat_parts.contains(&n)
+            || as_part.iter().any(|p| used_as(p))
             || mounted(x)
             || source_devs.contains(&n.as_str())
             || x.get("raw_partition").is_some()
@@ -2452,7 +2538,7 @@ fn warn_unmounted<'a>(
         }
         let line = fstab
             .iter()
-            .find(|(_, r)| r.as_deref() == Some(n.as_str()))
+            .find(|(_, r)| r.as_ref().is_some_and(|r| *r == n || as_part.contains(r)))
             .map(|(e, _)| (e.file.as_str(), e.options.split(',').collect::<Vec<_>>()));
         // An automount: trigger_automounts listed it, and said so if it
         // stayed unmounted.
@@ -2487,7 +2573,10 @@ fn warn_unmounted<'a>(
         };
         let anew = if in_md.iter().any(|p| std::ptr::eq(*p, x)) {
             "a restore doesn't make it (bko-holt load makes no partitions inside an md array)"
-        } else if line.is_none() && under_mbr.iter().any(|d| std::ptr::eq(*d, x)) {
+        } else if line.is_none()
+            && !crate::wholedisk::marked_fat(x)
+            && under_mbr.iter().any(|d| std::ptr::eq(*d, x))
+        {
             // Mounted, a backup source or held, it was passed over above.
             "a restore doesn't make it (bko-holt load takes a signature on the whole disk for a leftover under its partition table when nothing mounts the whole disk, and makes its partitions)"
         } else {
@@ -3217,7 +3306,7 @@ pub fn build_with(
         devs: &devs,
         mounts: &mountinfo,
     };
-    warn_unshown(sys, &ctx);
+    let said = warn_unshown(sys, &ctx);
     warn_one_wwn(sys, &devs, only);
 
     let section = |kinds: &[Kind],
@@ -4092,7 +4181,8 @@ pub fn build_with(
             "tool",
             Obj::new()
                 .set("name", "bko-holt")
-                .set("version", env!("CARGO_PKG_VERSION")),
+                .set("version", env!("CARGO_PKG_VERSION"))
+                .set("features", vec![crate::wholedisk::FEATURE]),
         )
         .set("generated", generated)
         .set("privileged", sys.privileged)
@@ -4105,7 +4195,7 @@ pub fn build_with(
         .set("time", time);
     activated.let_go()?; // before the warnings are taken
     let mut out = out.build();
-    warn_over_gpt(sys, &ctx, &out);
+    warn_over_gpt(sys, &ctx, &out, &said);
     // Gentoo's grub-install would go to the wrong place without the ESP: load
     // refuses it (commands.rs `boot_stage`, GF1; not its grub2 arm), so that
     // warning is a refusal's.  An ESP copy under TREE_ESP_DIR is none.
@@ -6514,6 +6604,9 @@ mod tests {
                 partition_boot_code: None,
                 first_partition_lba: None,
                 read_ok: false,
+                fat_itself: false,
+                code_only: false,
+                beside: vec![],
             })
         };
         let v = mk(
@@ -6613,6 +6706,9 @@ mod tests {
                 partition_boot_code: None,
                 first_partition_lba: None,
                 read_ok: false,
+                fat_itself: false,
+                code_only: false,
+                beside: vec![],
             })
         };
         // 'é' is 2 bytes; 31 ASCII bytes put it across byte 32.

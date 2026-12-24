@@ -13,9 +13,6 @@ publish = false
 [dependencies]
 bko-holt = { path = "../holt" }
 
-[dev-dependencies]
-bko-holt = { path = "../holt", features = ["samples"] }
-
 [lib]
 name = "bko_backup"
 path = "src/lib.rs"

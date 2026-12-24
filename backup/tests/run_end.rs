@@ -206,7 +206,7 @@ impl Test {
             format!(
                 r#"{{"format": "bko-backup-config", "schema": 1,
                     "target": {{"kind": "local", "uuid": "{UUID}"}},
-                    "repository_id": "{}", "disks": ["QM00001"]}}"#,
+                    "repository_id": "{}", "disks": ["QM00001"], "asked_all": true}}"#,
                 cfg.id
             )
             .as_bytes(),

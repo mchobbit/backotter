@@ -48,10 +48,8 @@ pub struct Config {
     /// is on a recorded one that no backup would have.
     pub left_out: Vec<LeftOut>,
     /// Setup asked about everything on the recorded disks that no backup
-    /// has, so a run refuses what is new there.  False in a config.json from
-    /// before setup asked about partitions bko-holt recognises nothing on
-    /// and pools that aren't imported: its runs say those, and what else that
-    /// setup didn't see (`tree::plan_run`, `tree::others::check_run`).
+    /// has.  False in an earlier bko-backup's config.json, whose setup didn't
+    /// ask about all of it: a run stops at it (`old_setup`).
     pub asked_all: bool,
     /// Folders whose contents are left out (the folder kept).
     pub excludes: Vec<String>,

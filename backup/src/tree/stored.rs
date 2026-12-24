@@ -1,26 +1,26 @@
 //! The layout a backup keeps in its system.json (docs/design/bko-backup.md,
-//! "system.json"): the dump, with what setup left out as if nothing had it
-//! mounted or open.
+//! "system.json"): the dump, with a list of what isn't in the backup, and
+//! with what setup left out as if nothing had it mounted or open.
 //!
 //! Something may have, during a run: a file manager mounts the Windows
 //! partition, somebody opens an old LUKS container.  The dump then has it
 //! among its backup sources, though the backup doesn't (`drop_left_out`), and
-//! load would take what it held for restored: it would make it anew on its
-//! own disk without the question it asks of one nothing had mounted.  The
-//! rescue stick's load may be older than this tool, so the layout itself
-//! must be right.
+//! load would take what it held for restored.  The rescue stick's load may be
+//! older than this tool, so the layout itself must be right.
 
-use super::coverage::{self, Out};
-use super::sources::{LabelPool, label_pools, pool_of};
-use super::{Setup, blank, judge, left_out_by, restorable};
-use crate::config::Config;
+use super::coverage::{self, Dev, Out};
+use super::sources::{LabelPool, pool_of};
+use super::{Setup, blank, restorable};
+use crate::config::LeftOutId;
 use bko_holt::json::Value;
 use bko_holt::load;
 use std::collections::BTreeSet;
 
 const SOURCES: &[&str] = &["storage", "backup_sources"];
+const SWAPS: &[&str] = &["storage", "swaps"];
 const GROUPS: &[&str] = &["storage", "lvm", "volume_groups"];
 const LABELS: &[&str] = &["storage", "zfs", "pools_from_labels"];
+const POOLS: &[&str] = &["storage", "zfs", "tools", "imported_pools"];
 const DATASETS: &[&str] = &["storage", "zfs", "tools", "datasets"];
 const BTRFS: &[&str] = &["storage", "btrfs"];
 const HEADERS: &[&str] = &["storage", "luks_headers"];
@@ -31,86 +31,28 @@ const DEVICES: [&str; 5] = [
     "loop_devices",
     "other_devices",
 ];
-/// What every load takes on a device that nothing has mounted or open
-/// (`taken`).
-const TAKEN: &[&str] = &[
-    "ext2",
-    "ext3",
-    "ext4",
-    "xfs",
-    "xfs_external_log",
-    "btrfs",
-    "f2fs",
-    "bcachefs",
-    "nilfs2",
-    "jfs",
-    "vfat",
-    "msdos",
-    "ntfs",
-    "exfat",
-    "swap",
+/// What has other things in it: load would make it again, or look for them.
+const CONTAINERS: &[&str] = &[
     "crypto_LUKS",
     "linux_raid_member",
     "LVM2_member",
+    "zfs_member",
 ];
 
-/// Whether every load takes content C there.  One from before the mark
-/// refuses the rest, though it would make none of it: GELI, another system's
-/// file system, a pool that isn't imported.
-fn taken(c: &Value) -> bool {
-    let yes = |k: &str| c.get(k).and_then(Value::as_bool) == Some(true);
-    // (Bcachefs's, and JFS's.)
-    c.get_str("type").is_some_and(|t| TAKEN.contains(&t))
-        && !yes("encrypted")
-        && !yes("external_log")
-}
-
-/// `stored` for a run on a machine whose setup wrote CONFIG, of LAYOUT as the
-/// run judges it (`blank::marked`), without those marks.  What the run of a
-/// setup from before `Config::asked_all` only says (`plan_run`; any other is
-/// refused for it) is marked `left_out` too.
-pub fn of_run(layout: &Value, config: &Config) -> Value {
-    let left_out = left_out_by(config);
-    let setup = Setup::with(config, &left_out);
-    let said = judge(layout, &setup).map(|(_, r)| r.unasked_on);
-    let mut l = kept(layout, &setup, &said.unwrap_or_default());
-    if let Value::Obj(top) = &mut l {
-        top.retain(|(k, _)| !blank::MARKS.contains(&k.as_str()));
-    }
-    l
-}
-
-/// LAYOUT, a dump, as a backup made under SETUP keeps it.
+/// LAYOUT, a dump, as a backup made under SETUP keeps it (without the list
+/// `blank::marked` gave it).
 ///
+/// `storage.left_out` lists what isn't in the backup (`not_in_backup`): where
+/// there is something, load asks before it erases a disk (`load/left_out.rs`).
 /// What is only there while something left out is open (a mapping, an array,
-/// a volume, an imported pool) isn't in it, as it wasn't when setup dumped.
-/// What stays of it is marked `left_out`: by that load asks before it erases
-/// what it was (`load/left_out.rs`), and says what comes back empty.  What a
-/// load refuses to find (`taken`, `not_refused`) and what a disk of firmware
-/// RAID shows of it aren't there: the device holds nothing but the mark,
-/// which says what it held.  Nor is a closed volume group that load can't
-/// make.  A volume that every run says, as setup has no name to leave it out
-/// by, is marked too (`coverage::unnamed`); so are a dataset and an old pool
-/// that setup doesn't ask about (`coverage::only_said`, `old_pool`).  A disk
-/// with something left out on it, and nothing mounted, has no partition
-/// table if the dump has no partitions for it, as of one that firmware RAID
-/// or a multipath mapping has, or of a file system whose boot sector looks
-/// like an MBR: load would stop at a table without partitions, the targets
-/// wiped.  It is in `left_out_table`, by which load knows the disk.  So is an
-/// MBR that what is open on the disk has, too (a multipath mapping, an array
-/// with its metadata at its end), whatever is on it: load refuses one without
-/// partitions, and it is that one's.  But a member of an array that stays
-/// keeps the array's GPT: the dump says nothing else of it, by which load
-/// would make it.  What the dump warned that load refuses, for what isn't in
-/// the layout any more, isn't there either.
-/// `storage.topology`, a text for people, stays the dump's.
-pub fn stored(layout: &Value, setup: &Setup<'_>) -> Value {
-    kept(layout, setup, &BTreeSet::new())
-}
-
-/// `stored`, with the devices SAID, which a run only says, marked too.
+/// a volume, an imported pool) isn't in the layout, as it wasn't when setup
+/// dumped.  What stays of it is marked `left_out`, and so is what
+/// `coverage::unnamed` names: load has no other note or question about it.  A
+/// file system stays in `content` too: load makes it anew, empty, for the line
+/// fstab may have for it.  What load would refuse, or look for more in, is in
+/// the mark alone.  `storage.topology`, a text for people, stays the dump's.
 #[allow(clippy::too_many_lines, reason = "the layout, list by list")]
-fn kept(layout: &Value, setup: &Setup<'_>, said: &BTreeSet<String>) -> Value {
+pub fn stored(layout: &Value, setup: &Setup<'_>) -> Value {
     let devs = coverage::devices(layout);
     let out = Out::of(layout, &devs, setup);
     let gone: BTreeSet<&str> = devs
@@ -126,91 +68,50 @@ fn kept(layout: &Value, setup: &Setup<'_>, said: &BTreeSet<String>) -> Value {
         out.mount(m.get_str("fstype"), m.get_str("source"), dev.or(hint))
     };
     let mut l = layout.clone();
+    if let Value::Obj(top) = &mut l {
+        top.retain(|(k, _)| k != blank::MARK);
+    }
+    let list = not_in_backup(layout, &devs, &out, setup);
+    if let Some(storage) = l.at_mut(&["storage"]).filter(|_| !list.is_empty()) {
+        storage.put("left_out", list);
+    }
     // `/` stays in the tree whatever the config says (`drop_left_out`).
     let mut sources = layout.arr_at(SOURCES).iter();
     if sources.any(|s| s.get_str("path") == Some("/") && mounted(s)) {
         return l;
     }
     drop_from(&mut l, SOURCES, &mounted);
-    let bare: BTreeSet<&str> = coverage::each(layout)
-        .into_iter()
-        .filter_map(|(d, _)| Some((d.get_str("name")?, d.get("content"))))
-        .filter(|(d, c)| !c.is_some_and(taken) || coverage::raid_member(d, &devs))
-        .map(|(d, _)| d)
-        .filter(|d| left(Some(d)) && !gone(Some(d)))
-        .collect();
-    // An older load asks about what it doesn't recognise by its mount.
-    let asks = |m: &Value| m.get_str("device").is_some_and(|d| bare.contains(d));
-    drop_from(&mut l, &["storage", "mounts"], &|m| mounted(m) && !asks(m));
-    drop_from(&mut l, &["storage", "swaps"], &|s| {
-        left(s.get_str("device"))
-    });
+    drop_from(&mut l, &["storage", "mounts"], &mounted);
+    for at in [SWAPS, HEADERS] {
+        drop_from(&mut l, at, &|x| left(x.get_str("device")));
+    }
     drop_from(&mut l, &["boot", "esps"], &|e| {
         left(e.get_str("device")) && e.get_str("mounted_at").is_some()
     });
-    let unnamed: BTreeSet<&str> = devs
-        .iter()
-        .filter(|d| coverage::unnamed(d, &devs))
-        .map(|d| d.name.as_str())
-        .collect();
-    let pools = label_pools(layout);
-    let old: BTreeSet<&str> = devs
-        .iter()
-        .filter(|d| coverage::old_pool(d, &pools))
-        .map(|d| d.name.as_str())
-        .collect();
-    let marked =
-        |d: &str| unnamed.contains(d) || old.contains(d) || said.contains(d) || left(Some(d));
-    let stays = devs.iter().filter(|d| d.mounted && !marked(&d.name));
-    let stays = coverage::beneath(&devs, stays);
-    let lost = coverage::beneath(&devs, devs.iter().filter(|d| marked(&d.name)));
-    // (Of one that has the array's GPT the dump says nothing else.)
-    let arrays = layout.arr_at(&["storage", "md_arrays"]).iter();
-    let members: BTreeSet<&str> = arrays
-        .filter(|a| !gone(a.get_str("name")))
-        .flat_map(|a| a.arr_at(&["slaves"]))
-        .filter_map(Value::as_str)
-        .filter(|d| !coverage::raid_member(d, &devs))
-        .collect();
-    // (An MBR that what is open on the disk has, too.  Firmware RAID, which
-    // load refuses, is known by its disks.)
-    let all = coverage::each(layout);
-    let shown = |d: &Value| {
-        let over = |h: &Value| all.iter().find(|(o, _)| o.get_str("name") == h.as_str());
-        let same = |h: &Value| over(h).is_some_and(|(o, _)| coverage::mbr(o) == coverage::mbr(d));
-        coverage::mbr(d).is_some() && d.arr_at(&["holders"]).iter().any(same)
-    };
-    let shown: BTreeSet<&str> = all
-        .iter()
-        .filter(|(d, _)| shown(d))
-        .filter_map(|(d, _)| d.get_str("name"))
-        .filter(|d| !coverage::raid_member(d, &devs))
-        .collect();
     let shut = |d: &mut Value| {
-        let Some(name) = d.get_str("name").map(str::to_string) else {
+        let dev = devs.iter().find(|x| d.get_str("name") == Some(&x.name));
+        let Some(dev) = dev else {
             return;
         };
-        if marked(&name) {
-            // (What it is, which the dump doesn't say.)
-            let volume = layout.at(&["bitlocker", &name]).cloned();
-            d.put("left_out", volume.unwrap_or(Value::from(true)));
+        let is_left = left(Some(&dev.name));
+        if is_left || coverage::unnamed(dev, &devs) {
+            d.put("left_out", Value::from(true));
+            // (Firmware RAID's, on each of its disks: load stops at a table
+            // without partitions.)
+            if d.arr_at(&["partitions"]).is_empty() && d.get("partition_table").is_some() {
+                d.put("partition_table", Value::Null);
+            }
         }
-        if left(Some(&name)) {
-            if bare.contains(name.as_str()) {
+        if is_left {
+            drop_from(d, &["mounted_at"], &|_| true);
+            let ty = dev.fstype.as_deref();
+            if ty.is_some_and(|t| CONTAINERS.contains(&t))
+                || coverage::raid_member(&dev.name, &devs)
+            {
                 hide(d);
             }
-            drop_from(d, &["mounted_at"], &|_| true);
         }
         drop_from(d, &["holders"], &|h| gone(h.as_str()));
-        let table = d.get("partition_table").filter(|t| !t.is_null()).cloned();
-        let unseen = d.arr_at(&["partitions"]).is_empty();
-        let member = members.contains(name.as_str()) && d.get("content").is_none_or(Value::is_null);
-        let out = lost.contains(name.as_str()) && !stays.contains(name.as_str()) && !member;
-        let out = out || shown.contains(name.as_str());
-        if let (Some(table), true) = (table, unseen && out) {
-            d.put("partition_table", Value::Null);
-            d.put("left_out_table", table);
-        }
     };
     for at in DEVICES.map(|k| ["storage", k]) {
         drop_from(&mut l, &at, &|d| gone(d.get_str("name")));
@@ -222,78 +123,40 @@ fn kept(layout: &Value, setup: &Setup<'_>, said: &BTreeSet<String>) -> Value {
     drop_from(&mut l, &["storage", "xfs_external_logs"], &|x| {
         gone(x.get_str("filesystem_device"))
     });
-    // (The dump has no list of headers when it kept none.  A disk of firmware
-    // RAID shows a volume on it, whose header has the same file name.)
-    let unused = |h: &Value| {
-        let dev = h.get_str("device");
-        gone(dev) || dev.is_some_and(|d| bare.contains(d))
-    };
-    let headers = layout.arr_at(HEADERS);
-    if !headers.is_empty() && headers.iter().all(unused) {
-        if let Some(Value::Obj(storage)) = l.at_mut(&["storage"]) {
-            storage.retain(|(k, _)| k != "luks_headers");
-        }
-    }
-    drop_from(&mut l, HEADERS, &unused);
-    let forget = |v: &mut Value, k: &str| {
-        if gone(v.get_str(k)) {
-            v.put(k, Value::Null);
-        }
-    };
     for at in [
         &["storage", "fstab"][..],
         &["storage", "crypttab"],
         &["storage", "dmcrypt", "entries"],
     ] {
-        each(&mut l, at).for_each(|e| forget(e, "resolves_to"));
+        let of_gone = each(&mut l, at).filter(|e| gone(e.get_str("resolves_to")));
+        of_gone.for_each(|e| e.put("resolves_to", Value::Null));
     }
-    // A group is known by any of its physical volumes, a pool by its labels.
-    // (Load's pvcreate fails for one that isn't there.)
+    // A volume group goes with its physical volumes, a pool with its devices.
     drop_from(&mut l, GROUPS, &|g| {
         let pvs = g.arr_at(&["physical_volumes"]).iter();
-        let (on, missing): (Vec<_>, Vec<_>) = pvs
-            .map(|p| p.get_str("device"))
-            .partition(|d| d.is_some() && !gone(*d));
-        !missing.is_empty()
-            && on.iter().all(|d| left(*d))
-            && on.iter().chain(&missing).any(|d| left(*d))
+        let mut on = pvs.filter_map(|p| p.get_str("device")).peekable();
+        on.peek().is_some() && on.all(|d| left(Some(d)))
     });
-    for g in each(&mut l, GROUPS) {
-        each(g, &["physical_volumes"]).for_each(|p| forget(p, "device"));
-        each(g, &["logical_volumes"]).for_each(|v| forget(v, "active_device"));
-    }
     drop_from(&mut l, LABELS, &|p| {
         let on = p.arr_at(&["member_devices"]);
         let has = |dev: &String| on.iter().any(|d| d.as_str() == Some(dev));
         let it = |q: &LabelPool| p.get_str("name") == Some(&q.name) && q.on.iter().all(has);
-        out.labels.iter().any(it) || !on.is_empty() && on.iter().all(|d| gone(d.as_str()))
+        out.labels.iter().any(it)
     });
-    for p in each(&mut l, LABELS) {
-        drop_from(p, &["member_devices"], &|d| gone(d.as_str()));
-    }
-    let of_pool = |v: &Value| {
-        v.get_str("name")
-            .is_some_and(|n| out.pools.contains(pool_of(n)))
-    };
-    drop_from(
-        &mut l,
-        &["storage", "zfs", "tools", "imported_pools"],
-        &of_pool,
-    );
-    drop_from(&mut l, DATASETS, &of_pool);
-    let said = coverage::only_said(layout, &devs);
-    for d in each(&mut l, DATASETS) {
-        if d.get_str("name").is_some_and(|n| out.dataset(n)) {
-            d.put("left_out", Value::from(true));
-            if d.get_str("mounted") == Some("yes") {
-                d.put("mounted", "no");
-            }
-        } else if d.get_str("name").is_some_and(|n| said.contains(n)) {
-            d.put("left_out", Value::from(true));
-        }
+    for at in [POOLS, DATASETS] {
+        let name = |v: &Value| v.get_str("name").map(|n| pool_of(n).to_string());
+        drop_from(&mut l, at, &|v| {
+            name(v).is_some_and(|n| out.pools.contains(&n))
+        });
     }
     if let Some(Value::Obj(cache)) = l.at_mut(&["storage", "zfs", "zpool_cache"]) {
         cache.retain(|(n, _)| !out.pools.contains(n));
+    }
+    for d in each(&mut l, DATASETS) {
+        let is_left = d.get_str("name").is_some_and(|n| out.dataset(n));
+        if is_left && d.get_str("mounted") == Some("yes") {
+            d.put("mounted", "no");
+        }
     }
     drop_from(&mut l, BTRFS, &|f| {
         f.arr_at(&["devices"]).iter().any(|d| gone(d.as_str()))
@@ -305,8 +168,7 @@ fn kept(layout: &Value, setup: &Setup<'_>, said: &BTreeSet<String>) -> Value {
     drop_from(&mut l, &["warnings"], &|w| {
         gone(w.as_str().and_then(|w| w.split(' ').next()))
     });
-    let kept = out.devices.iter().map(String::as_str);
-    let mut l = not_refused(l, &kept.filter(|d| !gone(Some(d))).collect());
+    let mut l = without_refused(l, &out);
     // Load doesn't refuse the layout any more for what isn't in it.
     let refused = load::refusals_warned(&l);
     let mut over = load::refusals_warned(layout);
@@ -317,54 +179,57 @@ fn kept(layout: &Value, setup: &Setup<'_>, said: &BTreeSet<String>) -> Value {
     l
 }
 
-/// L, without what load refuses it for of DEVS: a closed volume group on them
-/// alone (an LV that is RAID, a cache, a snapshot), whose physical volumes
-/// stay, and the content of one (an XFS with a realtime section, a feature it
-/// can't name).
-fn not_refused(mut l: Value, devs: &BTreeSet<&str>) -> Value {
-    if devs.is_empty() {
-        return l;
+/// What isn't in the backup, in words: what setup left out, by its device
+/// where the dump has it (not on a disk that isn't recorded), and what every
+/// run only says, as setup has no question for it.
+fn not_in_backup(layout: &Value, devs: &[Dev], out: &Out<'_>, setup: &Setup<'_>) -> Vec<String> {
+    let mut list = Vec::new();
+    for l in setup.left_out {
+        let named = |d: &&Dev| setup.naming(d).any(|x| x == l);
+        if matches!(l.id, LeftOutId::Pool { .. }) || !devs.iter().any(|d| named(&d)) {
+            list.push(l.path.clone().unwrap_or_else(|| l.shown()));
+            continue;
+        }
+        // (Not what the system has since been given.)
+        let left = devs.iter().filter(|d| out.devices.contains(&d.name));
+        list.extend(left.filter(named).map(coverage::shown));
     }
-    let mut n = restorable::refusals(&l);
-    let on_them = |g: &&Value| {
-        let pvs = g.arr_at(&["physical_volumes"]).iter();
-        let mut on = pvs.filter_map(|p| p.get_str("device")).peekable();
-        on.peek().is_some() && on.all(|d| devs.contains(d))
-    };
-    let groups: Vec<Value> = l.arr_at(GROUPS).iter().filter(on_them).cloned().collect();
-    for g in groups {
-        l = if_fewer(l, &mut n, |l| drop_from(l, GROUPS, &|x| *x == g));
-    }
-    for dev in devs {
-        l = if_fewer(l, &mut n, |l| {
-            for at in DEVICES.map(|k| ["storage", k]) {
-                for d in each(l, &at) {
-                    let is = |d: &&mut Value| d.get_str("name") == Some(dev);
-                    each(d, &["partitions"]).filter(is).for_each(hide);
-                    Some(d).filter(is).into_iter().for_each(hide);
-                }
+    let unnamed = |d: &&Dev| coverage::unnamed(d, devs) && !out.gone(d);
+    list.extend(devs.iter().filter(unnamed).map(coverage::shown));
+    let said = coverage::only_said(layout, devs).into_iter();
+    list.extend(
+        said.filter(|n| !out.dataset(n))
+            .map(|n| format!("ZFS dataset {n}")),
+    );
+    list
+}
+
+/// L, without the content of each device of OUT that load refuses to make
+/// (HFS+, an XFS with a realtime section): it is in the mark alone.
+fn without_refused(mut l: Value, out: &Out<'_>) -> Value {
+    let mut refused = restorable::refusals(&l);
+    for dev in &out.devices {
+        if refused == 0 {
+            break;
+        }
+        let mut without = l.clone();
+        for at in DEVICES.map(|k| ["storage", k]) {
+            for d in each(&mut without, &at) {
+                let is = |d: &&mut Value| d.get_str("name") == Some(dev);
+                each(d, &["partitions"]).filter(is).for_each(hide);
+                Some(d).filter(is).into_iter().for_each(hide);
             }
-        });
+        }
+        let n = restorable::refusals(&without);
+        if n < refused {
+            (l, refused) = (without, n);
+        }
     }
     l
 }
 
-/// L with CHANGE, when load then has fewer problems with it than N.
-fn if_fewer(l: Value, n: &mut usize, change: impl FnOnce(&mut Value)) -> Value {
-    if *n == 0 {
-        return l;
-    }
-    let mut new = l.clone();
-    change(&mut new);
-    let m = restorable::refusals(&new);
-    if m < *n {
-        *n = m;
-        return new;
-    }
-    l
-}
-
-/// Leaves what D, which is marked, holds to its mark.
+/// Leaves what D, which is marked, holds to its mark: a bug report knows by it
+/// which UUID to hide in the list.
 fn hide(d: &mut Value) {
     if let Some(held) = d.get("content").filter(|c| !c.is_null()).cloned() {
         d.put("left_out", held);
@@ -420,11 +285,10 @@ mod tests {
     const DISKS: &[&str] = &["storage", "disks"];
     const MD: &[&str] = &["storage", "md_arrays"];
     const DM: &[&str] = &["storage", "dm_devices"];
-    const POOLS: &[&str] = &["storage", "zfs", "tools", "imported_pools"];
     const MOUNTS: &[&str] = &["storage", "mounts"];
-    const SWAPS: &[&str] = &["storage", "swaps"];
     const XFS_LOGS: &[&str] = &["storage", "xfs_external_logs"];
     const FSTAB: &[&str] = &["storage", "fstab"];
+    const LEFT_OUT: &[&str] = &["storage", "left_out"];
     const ESPS: &[&str] = &["boot", "esps"];
 
     /// One thing the dump writes: the list it is in, and its entry.
@@ -438,12 +302,9 @@ mod tests {
         zfs.put("tools", json(r#"{"imported_pools": [], "datasets": []}"#));
         let cache: Vec<String> = pools.iter().map(|p| format!(r#""{p}": {{}}"#)).collect();
         zfs.put("zpool_cache", json(&format!("{{{}}}", cache.join(","))));
+        let storage = l.at_mut(&["storage"]).unwrap();
+        storage.put("luks_headers", Value::Arr(Vec::new()));
         for (at, item) in items {
-            if *at == HEADERS && l.at(HEADERS).is_none() {
-                l.at_mut(&["storage"])
-                    .unwrap()
-                    .put("luks_headers", Value::Arr(Vec::new()));
-            }
             add(&mut l, at, &format!("[{item}]"));
         }
         l
@@ -575,6 +436,7 @@ mod tests {
         let vdev = |guid: &str| holds("zfs_member", "filesystem", guid);
         let windows = part(21, DATA, &fs("ntfs", "01D8"), "");
         let esp = part(29, ESP, &fs("vfat", "ABCD-1234"), "");
+        let mac = part(20, DATA, "null", "");
         let photos = part(28, DATA, &fs("btrfs", "b-1"), "");
         let btrfs = |now: &str| {
             (
@@ -600,6 +462,19 @@ mod tests {
                 open: [
                     vec![(PARTS, at(&windows, "/run/media/m/Windows"))],
                     mounted("vda21", "/dev/vda21", "fuseblk", "/run/media/m/Windows").to_vec(),
+                ]
+                .concat(),
+                pools: &[],
+            },
+            Kind {
+                what: "a partition with nothing recognised on it",
+                ids: vec![LeftOutId::Partuuid(
+                    "bc000000-0000-4000-8000-000000000020".into(),
+                )],
+                shut: vec![(PARTS, mac.clone())],
+                open: [
+                    vec![(PARTS, at(&mac, "/run/media/m/Mac"))],
+                    mounted("vda20", "/dev/vda20", "hfsplus", "/run/media/m/Mac").to_vec(),
                 ]
                 .concat(),
                 pools: &[],
@@ -818,10 +693,14 @@ mod tests {
         ]
     }
 
-    /// The devices of L marked as left out, whose marks it takes away; what a
-    /// mark says they held is their content again.
+    /// The devices of L marked as left out, whose marks it takes away, with the
+    /// list of what isn't in the backup; what a mark says they held is their
+    /// content again.
     fn marked(l: &mut Value) -> Vec<String> {
         let mut out = Vec::new();
+        if let Some(Value::Obj(kv)) = l.at_mut(&["storage"]) {
+            kv.retain(|(k, _)| k != "left_out");
+        }
         for at in [DISKS, MD, DM] {
             for d in each(l, at) {
                 let parts = each(d, &["partitions"]);
@@ -875,6 +754,10 @@ mod tests {
             );
             let mut kept = stored(&shut, &setup);
             assert_eq!(stored(&open, &setup).pretty(), kept.pretty(), "{}", k.what);
+            let list = texts(kept.arr_at(LEFT_OUT));
+            // (Nothing is made again of what it held: no group, no header.)
+            drop_from(&mut shut, GROUPS, &|g| g.get_str("name") == Some("data"));
+            drop_from(&mut shut, HEADERS, &|_| true);
             let left: Vec<String> = k
                 .shut
                 .iter()
@@ -882,6 +765,12 @@ mod tests {
                 .filter_map(|(_, p)| Some(bko_holt::json::parse(p).ok()?.get_str("name")?.into()))
                 .collect();
             assert_eq!(marked(&mut kept), left, "{}", k.what);
+            let said: Vec<&str> = list.iter().filter_map(|t| t.split(" (").next()).collect();
+            if pool {
+                assert_eq!(said, ["ZFS dataset my tank"]);
+            } else {
+                assert_eq!(said, left, "{}", k.what);
+            }
             drop_from(&mut shut, LABELS, &|_| pool);
             assert_eq!(kept, shut, "{}", k.what);
             // What setup didn't leave out stays as the dump has it.
@@ -889,32 +778,9 @@ mod tests {
         }
     }
 
-    /// What bko-holt doesn't recognise keeps its mount in the layout (not as a
-    /// backup source): by that a load that doesn't know the mark asks.
-    #[test]
-    fn a_left_out_one_nothing_recognises_keeps_its_mount() {
-        let mac = part(21, DATA, "null", "");
-        let at_mac = "/run/media/m/Mac";
-        let left_out = [LeftOut {
-            id: LeftOutId::Partuuid("bc000000-0000-4000-8000-000000000021".into()),
-            path: None,
-        }];
-        let setup = Setup {
-            left_out: &left_out,
-            target_uuid: None,
-        };
-        let shut = with(&[(PARTS, mac.clone())], &[]);
-        let mut open = vec![(PARTS, at(&mac, at_mac))];
-        let [mount, source] = mounted("vda21", "/dev/vda21", "hfsplus", at_mac);
-        open.extend([mount.clone(), source]);
-        let mut kept = stored(&with(&open, &[]), &setup);
-        assert_eq!(marked(&mut kept), ["vda21"]);
-        assert_eq!(kept, with(&[(PARTS, mac), mount], &[]));
-        assert_eq!(marked(&mut stored(&shut, &setup)), ["vda21"]);
-    }
-
-    /// A dataset left out of a pool that stays is marked, with those under
-    /// it; the pool and its other datasets stay as the dump has them.
+    /// A dataset left out of a pool that stays is kept as if nothing had it
+    /// mounted, with those under it; the pool and its other datasets stay as
+    /// the dump has them.
     #[test]
     fn a_dataset_of_a_kept_pool() {
         let left_out = [LeftOut {
@@ -945,11 +811,8 @@ mod tests {
         let open = with(&open, &["tank"]);
         for l in [&shut, &open] {
             let mut kept = stored(l, &setup);
-            let sets = each(&mut kept, DATASETS);
-            assert_eq!(
-                sets.filter_map(unmark).collect::<Vec<_>>(),
-                ["tank/big", "tank/big/a"]
-            );
+            assert_eq!(texts(kept.arr_at(LEFT_OUT)), ["ZFS dataset tank/big"]);
+            assert_eq!(marked(&mut kept), [""; 0]);
             assert_eq!(kept.pretty(), shut.pretty());
             let p = plan(l, &setup).unwrap();
             let of_tank = p.entries.iter().filter(|e| e.path.starts_with("/tank"));
@@ -1000,6 +863,7 @@ mod tests {
             };
             for l in [&shut, &open] {
                 let mut kept = stored(l, &setup);
+                assert_eq!(texts(kept.arr_at(LEFT_OUT)), [left_out[0].shown()]);
                 assert_eq!(kept.arr_at(LABELS), []);
                 let empty = |p: &&Value| p.get("content") == Some(&Value::Null);
                 let parts = kept.arr_at(PARTS).iter().filter(empty);
@@ -1117,40 +981,38 @@ mod tests {
             let has = |at: &str| p.entries.iter().any(|e| e.path == at);
             assert_eq!((has("/tank"), has("/srv")), (true, open), "{:?}", p.entries);
             let mut kept = stored(&l, &setup);
-            assert_eq!(marked(&mut kept), names);
             // (A volume that isn't open is only said.)
-            let said = each(&mut kept, DATASETS).filter_map(unmark);
-            assert_eq!(said.collect::<Vec<_>>(), &["tank/vm"][usize::from(open)..]);
+            let vm = "ZFS dataset tank/vm".to_string();
+            assert_eq!(texts(kept.arr_at(LEFT_OUT)).contains(&vm), !open);
+            assert_eq!(marked(&mut kept), names);
             assert_eq!(kept.pretty(), l.pretty());
         }
     }
 
-    /// QA 22: a disk of a multipath mapping has a table, and no partitions in
-    /// the dump.  With one left out it keeps that table only where another is
-    /// mounted, and it is a GPT: load stops at an MBR without partitions, and
-    /// this one is the mapping's.  A disk with partitions keeps its own, also
-    /// with an old signature of what was left out.
+    /// QA 22: a disk of a multipath or dmraid mapping has a table and no
+    /// partitions in the dump, where load would stop: with all that is on the
+    /// mapping left out, setup has to leave out the disk.
     #[test]
-    fn a_table_without_partitions() {
-        for (ty, id) in [("dos", "disk_signature"), ("gpt", "disk_guid")] {
-            a_table_of(ty, &format!(r#"{{"type": "{ty}", "{id}": "5eed0001"}}"#));
-        }
-    }
-
-    fn a_table_of(ty: &str, table: &str) {
-        let table = format!(r#""partition_table": {table}"#);
-        let with_table = |d: String| d.replace(r#""partition_table": null"#, &table);
-        let ntfs = fs("ntfs", "01D8");
-        let sdc21 = part(21, "0x07", &ntfs, "").replace("vda", "sdc");
-        let disk = |name: &str, on: &str, content: &str, parts: &str| {
-            let d = with_table(stacked(name, "/dev/x", "", on, content));
-            let parts = format!(r#""partitions": [{parts}]"#);
-            let d = d.replace(r#""kind": "sd""#, r#""kind": "disk""#);
-            (DISKS, d.replace(r#""partitions": []"#, &parts))
+    fn a_disk_of_a_mapping_that_is_left_out() {
+        let with_table = |d: String| {
+            let table = r#""partition_table": {"type": "dos", "disk_signature": "5eed0001"}"#;
+            d.replace(r#""partition_table": null"#, table)
         };
-        let of =
-            |name: &str, content: &str| stacked(name, "/dev/mapper/x", r#""dm-90""#, "", content);
-        let srv = of("dm-92", &fs("ext4", "e-1"));
+        let disk = |name: &str| {
+            let d = with_table(stacked(name, "/dev/x", "", r#""dm-90""#, "null"));
+            (DISKS, d.replace(r#""kind": "sd""#, r#""kind": "disk""#))
+        };
+        let of = |name: &str, content: &str| {
+            let d = stacked(name, "/dev/mapper/x", r#""dm-90""#, "", content);
+            (DM, d)
+        };
+        let mapping = stacked(
+            "dm-90",
+            "/dev/mapper/m",
+            r#""sdb", "sdc""#,
+            r#""dm-91", "dm-92""#,
+            "null",
+        );
         let left_out = [LeftOut {
             id: LeftOutId::Uuid("01D8".into()),
             path: None,
@@ -1159,44 +1021,22 @@ mod tests {
             left_out: &left_out,
             target_uuid: None,
         };
-        for (srv, stays) in [(at(&srv, "/srv"), ty == "gpt"), (srv, false)] {
-            let mut l = with(
+        let srv = at(&of("dm-92", &fs("ext4", "e-1")).1, "/srv");
+        for (second, disks) in [(of("dm-92", "null"), &["sdb", "sdc"][..]), ((DM, srv), &[])] {
+            let l = with(
                 &[
-                    disk("sdb", r#""dm-90""#, "null", ""),
-                    disk("sdc", "", &ntfs, &sdc21),
-                    (
-                        DM,
-                        with_table(stacked(
-                            "dm-90",
-                            "/dev/mapper/m",
-                            r#""sdb""#,
-                            r#""dm-91", "dm-92""#,
-                            "null",
-                        )),
-                    ),
-                    (DM, of("dm-91", &ntfs)),
-                    (DM, srv),
+                    disk("sdb"),
+                    disk("sdc"),
+                    (DM, with_table(mapping.clone())),
+                    of("dm-91", &fs("ntfs", "01D8")),
+                    second,
                 ],
                 &[],
             );
-            // The dump warns that load refuses it for sdb's.
-            let refused = load::refusals_warned(&l);
-            assert_eq!(refused.len(), usize::from(ty == "dos"), "{refused:?}");
-            let other = "sdb: something else".to_string();
-            let warnings = refused.into_iter().chain([other.clone()]);
-            l.put("warnings", warnings.collect::<Vec<_>>());
-            let kept = stored(&l, &setup);
-            assert_eq!(restorable::warnings(&kept), [other]);
-            let has = |k: &str| {
-                let disks = kept.arr_at(DISKS)[1..].iter();
-                let set = |d: &Value| d.get(k).is_some_and(|t| !t.is_null());
-                disks.map(set).collect::<Vec<_>>()
-            };
-            assert_eq!(has("partition_table"), [stays, true], "{ty}");
-            assert_eq!(has("left_out_table"), [!stays, false], "{ty}");
-            // Load then makes nothing on it.
-            let given = Layout::from_json(kept).unwrap();
-            assert_eq!(given.disk("sdb").unwrap().used, stays, "{ty}");
+            let mut said = restorable::refused(&l, &coverage::devices(&l), &setup).list;
+            said.retain(|(_, t)| t.ends_with("leave the disk out with setup"));
+            let of = said.iter().zip(disks).all(|((_, t), d)| t.contains(d));
+            assert!(of && said.len() == disks.len(), "{said:?}");
         }
     }
 
@@ -1450,7 +1290,11 @@ mod tests {
             ),
         ] {
             let l = with(&more.concat(), &["tank"]);
-            assert_eq!(stored(&l, &setup), l, "{what}");
+            let mut kept = stored(&l, &setup);
+            // (Each layout has one of the two that were left out.)
+            assert_eq!(kept.arr_at(LEFT_OUT).len(), 1, "{what}");
+            assert_eq!(marked(&mut kept), [""; 0], "{what}");
+            assert_eq!(kept, l, "{what}");
             let p = plan(&l, &setup).unwrap();
             assert!(p.entries.iter().any(|e| e.path == "/srv"), "{what}");
         }
@@ -1512,44 +1356,55 @@ mod tests {
         b
     }
 
-    /// QA 22: the way through to load: Windows, or its EFI system partition,
-    /// left out by setup, mounted by a file manager when the run dumped.
-    /// Restored onto its own disks the plan asks before it wipes it, as it
-    /// does when nothing had it mounted.
+    /// QA 22: the way through to load: Windows left out by setup, mounted by a
+    /// file manager when the run dumped.  Restored onto the machine's own disks
+    /// the plan asks before it wipes them, as it does when nothing had it
+    /// mounted, and load makes nothing of it.  So with what setup left out on a
+    /// disk that it doesn't record, which no run's dump has.
     #[test]
-    fn windows_mounted_during_a_run_is_not_wiped_unasked() {
-        use bko_holt::fatfs::testimg::{dir, fat16, file};
-        let esp = fat16(
-            12288,
-            0xabcd_1234,
-            "SYSTEM",
-            &[dir("EFI", vec![file("bootmgfw.efi", "MZ")])],
-        );
-        // Nothing bko-holt recognises: left out by its PARTUUID.
-        let mut mac = vec![0u8; 2048];
-        mac[1024..1026].copy_from_slice(b"H+");
-        let uuid = |u: &str| LeftOutId::Uuid(u.into());
-        for (windows, id, fstype) in [
-            (disk(0x07, &ntfs()), uuid(NTFS), "ntfs3"),
-            (disk(0xef, &esp), uuid("ABCD-1234"), "vfat"),
-            (
-                disk(0xaf, &mac),
-                LeftOutId::Partuuid("5eed0002-01".into()),
-                "hfsplus",
-            ),
-        ] {
-            for file_manager in [
-                String::new(),
-                format!(
-                    "24 22 8:17 / /run/media/m/Windows rw,relatime shared:3 - {fstype} /dev/sdb1 rw\n"
-                ),
-            ] {
-                assert_eq!(
-                    asked(&windows, &id, &file_manager),
-                    ["sdb1"],
-                    "{file_manager}"
-                );
+    fn what_was_left_out_is_not_wiped_unasked() {
+        let two = |name: &str, a: &str, b: &str, mountinfo: &str| {
+            let t = Tree::new(name);
+            t.debian13();
+            for (d, n, img) in [(a, 0, disk(0x83, &ext4())), (b, 16, disk(0x07, &ntfs()))] {
+                let (part, devno) = (format!("{d}1"), format!("8:{}", n + 1));
+                t.disk(d, &format!("8:{n}"), &img, 512)
+                    .partition(d, &part, &devno, 1, 2048, 12288, &img);
             }
+            t.file("/proc/self/mountinfo", mountinfo)
+                .file("/proc/swaps", "Filename\tType\tSize\tUsed\tPriority\n");
+            t
+        };
+        let mounted =
+            "24 22 8:17 / /run/media/m/Windows rw,relatime shared:3 - ntfs3 /dev/sdb1 rw\n";
+        for (uuid, path, file_manager, says) in [
+            (NTFS, None, "", "sdb1 (ntfs, UUID 0123456789ABCDEF)"),
+            (NTFS, None, mounted, "sdb1 (ntfs, UUID 0123456789ABCDEF)"),
+            ("on sdc", Some("/data"), "", "/data"),
+        ] {
+            let left_out = [LeftOut {
+                id: LeftOutId::Uuid(uuid.into()),
+                path: path.map(str::to_string),
+            }];
+            let setup = Setup {
+                left_out: &left_out,
+                target_uuid: None,
+            };
+            let root = "22 1 8:1 / / rw,relatime shared:1 - ext4 /dev/sda1 rw\n";
+            let src = two(
+                "bkob-stored-src",
+                "sda",
+                "sdb",
+                &format!("{root}{file_manager}"),
+            );
+            let sys = Sys::new(src.root(), Box::new(FakeRunner::default()), true);
+            let os = bko_holt::osrel::read(&sys);
+            let l = bko_holt::report::build(&sys, os.as_ref(), "2026-12-23T00:00:00Z");
+            let here = two("bkob-stored-here", "vdb", "vdc", "");
+            let args = "l.json --map sda=vdb --map sdb=vdc --erase /dev/vdb --erase /dev/vdc";
+            let kept = stored(&l, &setup);
+            assert_eq!(texts(kept.arr_at(LEFT_OUT)), [says]);
+            assert_eq!(only_copies(&kept, &here, args), ["/dev/vdb", "/dev/vdc"]);
         }
     }
 
@@ -1657,13 +1512,8 @@ mod tests {
             here.disk("vda", "8:0", &disk(0x83, &ext4()), 512)
                 .disk("vdb", "8:16", data, 512)
                 .disk("vdc", "8:32", data, 512);
-            let args = "l.json --map sda=vda --erase /dev/vda";
-            assert_eq!(only_copies(&kept, &here, args), Vec::<String>::new());
-            // Known by the table it had.
-            if data[450] != 0 {
-                let args = "l.json --map sda=vdb --erase /dev/vdb";
-                assert_eq!(only_copies(&kept, &here, args), ["/dev/vdb1"]);
-            }
+            let args = "l.json --map sda=vdb --erase /dev/vdb";
+            assert_eq!(only_copies(&kept, &here, args), ["/dev/vdb"]);
         }
         // What the system has on it stays, and setup stops on it.
         let l = intel_raid(
@@ -1708,10 +1558,7 @@ mod tests {
             data[462 + 12..462 + 16].copy_from_slice(&4096u32.to_le_bytes());
             data[5 * MIB..5 * MIB + second.len()].copy_from_slice(&second);
             let l = intel_raid(&data, mounts, "");
-            let l = blank::marked(l, &mut |_| match second[..] {
-                [] => blank::Look::Blank,
-                _ => blank::Look::Unknown,
-            });
+            let l = blank::marked(l, &mut |_| second.is_empty());
             let out = coverage::left_out(&coverage::devices(&l), &setup);
             assert_eq!(out.contains("md126"), !stays, "{what}: {out:?}");
             let kept = stored(&l, &setup);
@@ -1719,89 +1566,15 @@ mod tests {
         }
     }
 
-    /// QA 9+22: a mirror's disks hold what is on it, so the dump keeps the
-    /// header of a LUKS2 volume on firmware RAID once for each of them too,
-    /// all by its UUID.  Left out, none is in the layout: a restore makes no
-    /// such volume, and `bko-holt luks-headers` takes no file named twice.
-    #[test]
-    fn firmware_raid_left_out_has_no_luks_header() {
-        let mut luks = vec![0u8; 8 * MIB];
-        luks[..8].copy_from_slice(b"LUKS\xba\xbe\x00\x02");
-        luks[8..16].copy_from_slice(&16384u64.to_be_bytes());
-        luks[168..171].copy_from_slice(b"l-9");
-        let mut l = intel_raid(&luks, "", "");
-        let of = |dev: &str| {
-            let sha = "0".repeat(64);
-            format!(
-                r#"{{"device": "{dev}", "file": "luks2-header-l-9.img", "bytes": 16384, "sha256": "{sha}"}}"#
-            )
-        };
-        let list = |devs: &[&str]| {
-            let all: Vec<String> = devs.iter().map(|d| of(d)).collect();
-            bko_holt::json::parse(&format!("[{}]", all.join(","))).unwrap()
-        };
-        let storage = l.at_mut(&["storage"]).unwrap();
-        storage.put("luks_headers", list(&["sdb", "sdc", "md126"]));
-        assert!(bko_holt::luksfetch::entries(&l).is_err());
-        let lo = leave_all_out(&l);
-        let ids: Vec<&LeftOutId> = lo.iter().map(|l| &l.id).collect();
-        assert_eq!(ids, [&LeftOutId::Uuid("l-9".into())]);
-        let setup = Setup {
-            left_out: &lo,
-            target_uuid: None,
-        };
-        plan(&l, &setup).unwrap();
-        let mut kept = stored(&l, &setup);
-        assert_eq!(bko_holt::luksfetch::entries(&kept), Ok(Vec::new()));
-        assert!(kept.at(HEADERS).is_none());
-        assert_eq!(marked(&mut kept), ["sdb", "sdc"]);
+    /// The strings of LIST.
+    fn texts(list: &[Value]) -> Vec<String> {
+        let texts = list.iter().filter_map(Value::as_str);
+        texts.map(str::to_string).collect()
     }
 
     /// Whether T is of the bare tree the dump is made of, with no boot loader.
     fn of_the_tree(t: &str) -> bool {
         t.contains("initramfs") || t.contains("boot loader unknown")
-    }
-
-    /// The devices load asks about before it restores onto their own disks:
-    /// Linux on sda, WINDOWS on sdb, which setup left out by ID, with
-    /// `FILE_MANAGER`'s mount when the run dumped.
-    fn asked(windows: &[u8], id: &LeftOutId, file_manager: &str) -> Vec<String> {
-        let runner = || Box::new(FakeRunner::default());
-        let mut windows = windows.to_vec();
-        windows[440] = 2;
-        let windows = &windows[..];
-        let linux = disk(0x83, &ext4());
-        let two = |name: &str, a: &str, b: &str, mountinfo: &str| {
-            let t = Tree::new(name);
-            t.debian13();
-            t.disk(a, "8:0", &linux, 512)
-                .partition(a, &format!("{a}1"), "8:1", 1, 2048, 12288, &linux)
-                .disk(b, "8:16", windows, 512)
-                .partition(b, &format!("{b}1"), "8:17", 1, 2048, 12288, windows)
-                .file("/proc/self/mountinfo", mountinfo)
-                .file("/proc/swaps", "Filename\tType\tSize\tUsed\tPriority\n");
-            t
-        };
-        let left_out = [LeftOut {
-            id: id.clone(),
-            path: None,
-        }];
-        let setup = Setup {
-            left_out: &left_out,
-            target_uuid: None,
-        };
-        let src = two(
-            "bkob-stored-src",
-            "sda",
-            "sdb",
-            &format!("22 1 8:1 / / rw,relatime shared:1 - ext4 /dev/sda1 rw\n{file_manager}"),
-        );
-        let sys = Sys::new(src.root(), runner(), true);
-        let os = bko_holt::osrel::read(&sys);
-        let l = bko_holt::report::build(&sys, os.as_ref(), "2026-12-23T00:00:00Z");
-        let here = two("bkob-stored-here", "vdb", "vdc", "");
-        let args = "l.json --map sda=vdb --map sdb=vdc --erase /dev/vdb --erase /dev/vdc";
-        only_copies(&stored(&l, &setup), &here, args)
     }
 
     /// The devices load asks about (`only_copy`) before it restores kept

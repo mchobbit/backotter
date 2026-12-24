@@ -896,11 +896,10 @@ pub struct Built {
     /// made on them.  Close's md-lbs and its check of the signatures skip
     /// them (audit cmds-1).
     pub md_left_out: Vec<String>,
-    /// The filesystems (source names) format makes anew, or can't make and
-    /// leaves empty, that were mounted nowhere when the dump was made, so
-    /// that no backup has their files (load/unbacked.rs `unbacked_note`).
-    /// The plan checks whether a target holds one as the dump found it
-    /// (`only_copy_problems`).
+    /// The filesystems (source names) format makes anew that were mounted
+    /// nowhere when the dump was made, so that no backup has their files
+    /// (load/unbacked.rs `unbacked_note`).  The plan checks whether a
+    /// target holds one as the dump found it (`only_copy_problems`).
     pub unbacked: Vec<String>,
 }
 
@@ -3072,7 +3071,7 @@ pub(crate) fn guid_text(g: Option<&Value>) -> Option<String> {
 }
 
 /// An imported pool's own GUID (`zpool get`'s guid), where the dump has it.
-pub(crate) fn imported_guid(p: &Value) -> Option<String> {
+fn imported_guid(p: &Value) -> Option<String> {
     guid_text(p.at(&["properties", "guid"]))
 }
 
@@ -7825,9 +7824,6 @@ impl Builder<'_> {
             };
             self.unmounted_lv_note(&src, &c);
             self.unbacked_note(&src, &c);
-            if self.unmakeable(&src) {
-                continue;
-            }
             let why = format!(
                 "{src}: {ty}{}",
                 s(&c, "label")
@@ -9586,13 +9582,12 @@ impl Builder<'_> {
     }
 
     /// SRC's filesystem type when the format stage leaves it empty
-    /// (`format`'s ntfs and exfat arm: BackOtter makes neither;
-    /// `unmakeable`).
+    /// (`format`'s ntfs and exfat arm: BackOtter makes neither).
     fn left_empty(&self, src: &str) -> Option<String> {
         self.layout
             .content(src)
             .and_then(|c| s(c, "type"))
-            .filter(|t| matches!(t.as_str(), "ntfs" | "exfat") || self.unmakeable(src))
+            .filter(|t| matches!(t.as_str(), "ntfs" | "exfat"))
     }
 
     /// The mount stage's note for fstab line E (at FILE, of type TY) on

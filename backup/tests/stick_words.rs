@@ -44,24 +44,12 @@ printf '%s\n' "${{ACCEPT[@]}}""#,
 }
 
 #[test]
-fn accept_empty_takes_every_name_a_plan_has() {
-    let names = [
-        "my tank/x",
-        "tank/x",
-        "tank/ x",
-        "tank/a:b/-c",
-        "zfs:tank/x",
-        "vg0/root",
-        "mapper/vault of Zoë",
-        "mapper/a#b=c'd\"e$f*",
-        "md/data",
-        "/dev/vda3",
-        "/dev/vda:2048",
-    ];
+fn accept_empty_takes_a_layout_name_or_a_disk_here() {
+    let names = ["vda3", "vg0/root", "/dev/sda", "/dev/nvme0n1", "/dev/md126"];
     let all = names.join("\n") + "\n";
     assert_eq!(taken(&names), Some(all.clone()));
     assert_eq!(taken(&[names, names].concat()), Some(all));
-    for bad in ["", "-x", "tank/a\nb"] {
+    for bad in ["", "-x", "a b", "/dev/sda1", "/dev/nvme0n1p2", "a/b/c"] {
         assert_eq!(taken(&[bad]), None, "{bad:?}");
     }
 }
@@ -111,10 +99,9 @@ fn each_refusal_accept_empty_answers_has_its_own_words() {
     };
     let other = r#"{"code": "other", "text": "x"}"#;
     assert_eq!(words("sda9", other), generic("sda9"));
-    // (Nothing is made in such a place.)
     assert_eq!(
-        words("/dev/sda9", other),
-        "/dev/sda9 is erased: what it holds isn't in the backup (the plan below says how)."
+        words("/dev/sda", other),
+        "/dev/sda is erased: what it holds isn't in the backup (the plan below says how)."
     );
     for (dev, problem) in [
         (
@@ -140,49 +127,13 @@ fn each_refusal_accept_empty_answers_has_its_own_words() {
     ] {
         assert_ne!(words(dev, problem), generic(dev), "{problem}");
     }
-    // What bko-backup left out: mounted or not, and by whom, isn't
-    // known.
-    let left = r#"{"code": "only_copy", "dev": "tank/old", "target": "sda", "type": "", "mount": "", "by": "setup"}"#;
+    // A disk here, where bko-backup left something out.
+    let disk = r#"{"code": "only_copy", "dev": "/dev/sda", "target": "sda", "type": "", "mount": "", "left_out": "sda2 (ntfs, 300 GiB)"}"#;
     assert_eq!(
-        words("tank/old", left),
-        "tank/old was left out of the backup by bko-backup, and what is on /dev/sda now \
-         may be its only copy.  The restore erases it: tank/old comes back EMPTY, and what it \
-         holds is lost."
+        words("/dev/sda", disk),
+        "/dev/sda: everything on it will be erased.  These aren't in the backup, as bko-backup \
+         left them out: sda2 (ntfs, 300 GiB)."
     );
-    let several = left.replace('}', r#", "more": 7}"#);
-    assert_eq!(
-        words("tank/old", &several),
-        words("tank/old", left) + "  The same goes for 7 more of its pool's datasets."
-    );
-    let known = left
-        .replace(r#""type": """#, r#""type": "zfs""#)
-        .replace(r#""mount": """#, r#""mount": "/old""#);
-    assert_eq!(
-        words("tank/old", &known),
-        words("tank/old", left).replacen("tank/old", "tank/old (zfs, /old)", 1)
-    );
-    // What else no backup has there.
-    for (ty, what) in [
-        (
-            "ext4",
-            "the backup doesn't have (ext4), and this may be its only copy",
-        ),
-        (
-            "",
-            "bko-holt can't recognise, so it can't tell whether the backup has it: this may be \
-             its only copy",
-        ),
-    ] {
-        let p = format!(
-            r#"{{"code": "only_copy", "dev": "/dev/sda3", "target": "sda", "type": "{ty}", "mount": "", "by": "found"}}"#
-        );
-        assert_eq!(
-            words("/dev/sda3", &p),
-            format!(
-                "/dev/sda3 holds something {what}.  The restore erases it: what it holds is lost."
-            )
-        );
-    }
     // A pool that wasn't imported, its name and GUID where the plan has them.
     let end = "wasn't imported when the backup was made, so the backup has none of its data.  \
                It isn't made again: sda4 and whatever else it is on come back EMPTY, and what \

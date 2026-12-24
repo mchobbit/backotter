@@ -85,7 +85,8 @@ pub const NOT_IN_BACKUP: &str = "disk_not_in_backup";
 /// `zfs_stale_pool` (audit 2026-12-14 list A, entry 6; A14): an exported
 /// pool with the imported pool's name but another GUID, not in the backup,
 /// on a target this run's partition stage wipes; a yes lets it be erased.
-/// `only_copy` is also what bko-backup left out (its `by`: `setup`).
+/// `only_copy` is also for a disk here (`/dev/sda`) that isn't blank, where
+/// the backup names what bko-backup left out (`left_out`, QA 22).
 /// And `zfs_not_imported` (QA 2): a pool that wasn't imported when the dump
 /// was made (bko-backup's setup can leave one out); a yes restores without
 /// it.
@@ -322,9 +323,8 @@ pub struct Problem {
     pub os: Option<String>,
     /// `only_copy`'s, `fs_unrecognised`'s, `zfs_stale_pool`'s and
     /// `zfs_not_imported`'s (`ACCEPT_EMPTY_CODES`): the device, as
-    /// `--accept-empty` takes it (`sda3`, `VG/LV`; `/dev/sda3` for what is
-    /// there now).  `luks_unread`'s too, as `--accept-luks-defaults` takes
-    /// it.
+    /// `--accept-empty` takes it (`sda3`, `VG/LV`; `/dev/sda`, a disk here).
+    /// `luks_unread`'s too, as `--accept-luks-defaults` takes it.
     pub dev: Option<String>,
     /// `luks_unread`'s: false where `--accept-luks-defaults` can't make it.
     pub accept: Option<bool>,
@@ -334,11 +334,10 @@ pub struct Problem {
     /// Theirs too: the filesystem's type (json `type`).
     pub fstype: Option<String>,
     /// `fs_unrecognised`'s: what names it (`fstab`, `mounted`,
-    /// `backup_sources`).  `only_copy`'s: `setup`, `found`, or none.
+    /// `backup_sources`).
     pub by: Option<String>,
-    /// `only_copy`'s, `by` `setup`: how many other datasets of the pool of
-    /// `dev`, one itself, it is about too.
-    pub more: Option<u64>,
+    /// `only_copy`'s for a disk here: what bko-backup left out, in words.
+    pub left_out: Option<String>,
     /// `zfs_stale_pool`'s: the pool's name (the imported pool's too).
     /// `zfs_not_imported`'s: the pool's.
     pub pool: Option<String>,
@@ -372,7 +371,7 @@ fn problem(p: &Value) -> Problem {
         mount: st(p, "mount"),
         fstype: st(p, "type"),
         by: st(p, "by"),
-        more: p.get("more").and_then(Value::as_u64),
+        left_out: st(p, "left_out"),
         pool: st(p, "pool"),
         guid: st(p, "guid"),
         live_guid: st(p, "live_guid"),

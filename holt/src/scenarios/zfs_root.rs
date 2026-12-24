@@ -874,6 +874,27 @@ fn a_pool_not_imported_comes_back_empty_when_told() {
     }
 }
 
+/// QA 22: what bko-backup left out is asked about with `--pools` too, which
+/// takes the disk of another pool out of the layout, and the answer is taken.
+#[test]
+fn what_was_left_out_is_asked_about_with_pools_too() {
+    let (src, runner) = zfs_root_tree();
+    let label = r#"{"version": 5000, "name": "tank", "state": 1, "txg": 9, "pool_guid": 900, "top_guid": 2, "guid": 2,
+        "vdev_children": 1, "vdev_tree": {"type": "disk", "id": 0, "guid": 2, "path": "/dev/vdb1", "ashift": 9}}"#;
+    zfs_more_disk(&src, "vdb", 16, Some(label));
+    let mut v = run(&src, true, runner);
+    v.at_mut(&["storage"]).unwrap().put("left_out", vec!["ZFS pool tank"]);
+    let vdb = std::fs::read(src.p("/dev/vdb")).unwrap();
+    let t = zfs_stale_rescue(&src, "rescue-left-out-pools", &vdb);
+    let about_vdc = |answer: &[&str]| -> Vec<String> {
+        let (p, _) = zfs_stale_plan(&v, &t, &[&["--pools", "rpool"], answer].concat());
+        p.into_iter().map(|p| p.text).filter(|t| t.contains("/dev/vdc")).collect()
+    };
+    let asked = about_vdc(&[]);
+    assert!(asked.len() == 1 && asked[0].contains("left it out: ZFS pool tank; "), "{asked:?}");
+    assert_eq!(about_vdc(&["--accept-empty", "/dev/vdc"]), [""; 0]);
+}
+
 /// QA 22: a pool `tank` exported (GUID 900) on vdb, which --only-disk
 /// keeps, and another `tank` imported (GUID 555) on vdc, which it leaves
 /// out: the other goes with its disk, volume and mount, the exported one
@@ -1232,48 +1253,6 @@ fn p5_in_place_a_stale_pool_on_luks_or_md_is_not_erased_unasked() {
     assert!(stale(&p).is_empty(), "{p:?}");
     // Its data 5 MiB in: the array's table stays, and the partition.
     assert!(stale(&zfs_stale_plan(&on_part(&vm5), &tm, &[]).0).is_empty());
-}
-
-/// QA 22: bko-backup's layout marks such a pool, which no backup has either:
-/// it is asked about on a volume too, and once where that question comes
-/// anyway.
-#[test]
-fn a_stale_pool_that_no_backup_has_is_asked_about_once() {
-    use crate::load::codes::ProblemCode::{OnlyCopy, ZfsStalePool};
-    let (src, v) = zfs_stale_dump(true);
-    let mark = |v: &mut Value, sect: &str, dev: &str| {
-        let list = v.at_mut(&["storage", sect]).and_then(Value::as_array_mut).unwrap();
-        for d in list {
-            if d.get_str("name") == Some(dev) {
-                d.put("left_out", true);
-            }
-            for p in d.at_mut(&["partitions"]).and_then(Value::as_array_mut).into_iter().flatten() {
-                if p.get_str("name") == Some(dev) {
-                    p.put("left_out", true);
-                }
-            }
-        }
-    };
-    let vdb = std::fs::read(src.p("/dev/vdb")).unwrap();
-    let pv = crate::probe::lvm::sample::pv(512, 1 << 20);
-    let mut vdd = vdb.clone();
-    vdd[2048 * 512..].fill(0);
-    put(&mut vdd, 2048, &pv);
-    let mut on_disk = v.clone();
-    mark(&mut on_disk, "disks", "vdb1");
-    let mut on_lv = stale_stacked(&v, &probed(&pv), &[("dm-9", false, "lvm", &["vdb1"])]);
-    mark(&mut on_lv, "dm_devices", "dm-9");
-    for (v, img, dev, code) in [(on_disk, vdb, "vdb1", ZfsStalePool), (on_lv, vdd, "mapper/old0", OnlyCopy)] {
-        let t = zfs_stale_rescue(&src, "rescue-stale-marked", &img);
-        let asked = |extra: &[&str]| {
-            let mut p = zfs_stale_plan(&v, &t, extra).0;
-            p.retain(|x| x.code == ZfsStalePool || x.code == OnlyCopy);
-            p
-        };
-        let p = asked(&[]);
-        assert!(p.len() == 1 && p[0].code == code && p[0].str_field("dev") == Some(dev), "{dev}: {p:?}");
-        assert!(asked(&["--accept-empty", dev]).is_empty(), "{dev}");
-    }
 }
 
 /// zfs-6's other half: a hot spare's label on a device no imported pool

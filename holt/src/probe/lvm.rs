@@ -438,7 +438,7 @@ pub fn vg_summary(cfg: &Value) -> Option<Value> {
     )
 }
 
-#[cfg(any(test, feature = "samples"))]
+#[cfg(test)]
 pub mod sample {
     pub const METADATA: &str = r#"vg0 {
 id = "Yb3kFa-0Pz1-AbCd-EfGh-IjKl-MnOp-QrStUv"

@@ -582,7 +582,7 @@ fn config(repo_id: &str, extra: &str) -> String {
     format!(
         r#"{{"format": "bko-backup-config", "schema": 1,
             "target": {{"kind": "local", "uuid": "{UUID}"}},
-            "repository_id": "{repo_id}", "disks": ["QM00001"],
+            "repository_id": "{repo_id}", "disks": ["QM00001"], "asked_all": true,
             "excludes": ["/srv/skip"]{extra}}}"#
     )
 }

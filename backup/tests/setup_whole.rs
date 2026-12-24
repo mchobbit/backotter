@@ -1011,11 +1011,13 @@ fn with_partitions(layout: &str, parts: &str) -> String {
     v.compact()
 }
 
-/// QA 10: setup notes in config.json that it asked about all a run looks
-/// for, so a run refuses what it doesn't find there (`Config::asked_all`).
-/// Without the tools: a script answers what setup asks of them.
+/// QA 2, 8, 10, 43: an earlier bko-backup's setup didn't ask about all that a
+/// run refuses now (`Config::asked_all`).  With its config.json a run stops
+/// before it backs up or changes anything, and status, which still works,
+/// says why.  Setup again, and the runs go.  Without the tools: a script
+/// answers what setup asks of them.
 #[test]
-fn config_says_what_setup_asked_about() {
+fn an_earlier_setup_has_to_be_run_again() {
     let tmp = TempDir::new("bkob-asked");
     let tp = tmp.path();
     let made = tp.join("made");
@@ -1041,9 +1043,61 @@ exit 1
     let tools = tp.join("tools");
     write(&tools, script.as_bytes());
     let mut t = machine(tp, &tools, &tools);
-    let plain = answers(tp, "plain", r#", "recovery_key": false"#);
+    // (The repository has no backup yet: setup asks to take it again.)
+    let plain = answers(
+        tp,
+        "plain",
+        r#", "recovery_key": false, "adopt_empty": true"#,
+    );
+    set_up(&mut t, &plain, false).0.unwrap();
+    let file = t.paths.state.join("config.json");
+    let old = std::fs::read_to_string(&file).unwrap();
+    let old = old.replacen(r#""asked_all": true,"#, "", 1);
+    std::fs::write(&file, old).unwrap();
+    assert!(!config(&t).asked_all);
+
+    let _turn = turn();
+    let go = |t: &mut Test, dry_run: bool| {
+        let o = Options {
+            dry_run,
+            no_stick: true,
+        };
+        run::run(t, &o, &mut Report::default()).unwrap_err()
+    };
+    let files = |t: &Test| {
+        let mut next = vec![t.paths.state.clone(), t.drive.clone()];
+        let mut out = std::collections::BTreeMap::new();
+        while let Some(p) = next.pop() {
+            if p.is_dir() {
+                let list = std::fs::read_dir(&p).unwrap();
+                next.extend(list.map(|e| e.unwrap().path()));
+                out.insert(p, Vec::new());
+            } else {
+                let bytes = std::fs::read(&p).unwrap();
+                out.insert(p, bytes);
+            }
+        }
+        out
+    };
+    let before = files(&t);
+    for dry in [true, false] {
+        let e = go(&mut t, dry);
+        assert_eq!((e.exit, e.code), (Exit::Refused, "old_setup"), "{e:?}");
+        assert!(e.text.contains("run `bko-backup setup` again"), "{e:?}");
+    }
+    assert_eq!(files(&t), before);
+    let s = bko_backup::status::gather(&mut t).unwrap();
+    assert_eq!(
+        (s.runs[0].exit, s.runs[0].code.as_str()),
+        (Some(3), "old_setup")
+    );
+    let h = bko_backup::status::human(&s);
+    assert!(h.contains("run `bko-backup setup` again"), "{h}");
+
     set_up(&mut t, &plain, false).0.unwrap();
     assert!(config(&t).asked_all);
+    // (The next one goes on to the repository, which the script didn't make.)
+    assert_eq!(go(&mut t, false).code, "no_repository");
 }
 
 /// QA 22: Windows on the system disk, which nothing mounts.  Setup refuses

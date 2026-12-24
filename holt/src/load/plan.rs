@@ -1145,17 +1145,13 @@ fn check_listed(
     problems.extend(super::unbacked::stale_pool_problems(
         layout, opts, sys, &system, &mapping, &built,
     ));
-    // Where bko-backup left something out, all on a target this run wipes,
-    // makes containers on or formats that no backup has, unless one of these
-    // asks about it.
-    let erased = || {
+    // Where bko-backup left something out, each target that isn't blank and
+    // that this run would erase something on (load/left_out.rs).
+    let writes = || {
         let rows = || super::status::rows(given, opts, sys).0;
-        let would = would_run(layout, opts, sys, &system, &mapping, &built, rows);
-        let all = mapping.pairs.iter().zip(would.writes);
-        all.filter(|(_, (_, w))| !w.is_empty()).map(|(p, _)| p.clone()).collect::<Vec<_>>()
+        would_run(layout, opts, sys, &system, &mapping, &built, rows).writes
     };
-    let left_out = super::left_out::problems(given, layout, opts, sys, &system, erased, &problems.0);
-    problems.extend(left_out);
+    problems.extend(super::left_out::problems(layout, opts, sys, &system, &mapping, writes));
     problems.extend(lvm_problem(sys, layout));
     problems.extend(thin_problems(sys, layout));
     // `--only restore` and `--only boot` write into whatever is mounted at
@@ -1185,6 +1181,7 @@ fn check_listed(
     }
     let mut notes = mapping.notes.clone();
     notes.extend(built.coded_notes());
+    notes.extend(super::left_out::note(layout));
     notes.extend(raw_notes.0);
     let restored: Vec<String> = mapping.pairs.iter().map(|(s, _)| s.clone()).collect();
     notes.extend(duplicate_name_notes(

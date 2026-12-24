@@ -380,7 +380,7 @@ impl App {
 
     /// Put old disk SRC on candidate C, with the fit agreed (None: as it
     /// is).
-    fn map_to(&mut self, src: &str, c: &Disk, fit: Option<(Fit, bool)>) {
+    pub(super) fn map_to(&mut self, src: &str, c: &Disk, fit: Option<(Fit, bool)>) {
         self.map.retain(|(s, n, _)| s != src && *n != c.node);
         self.map.push((src.to_string(), c.node.clone(), c.arg()));
         self.fit.retain(|(s, _, _)| s != src);
@@ -391,6 +391,8 @@ impl App {
             // Review doesn't offer it again.
             self.reformat.clear();
         }
+        // A yes to erase a target was for the disks chosen then.
+        self.accept_empty.retain(|d| !d.starts_with("/dev/"));
         self.serials.clear();
     }
 

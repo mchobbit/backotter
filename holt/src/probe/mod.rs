@@ -100,22 +100,6 @@ pub fn probe_all(src: &dyn ByteSource) -> Vec<Content> {
     PROBERS.iter().filter_map(|p| p(src)).collect()
 }
 
-/// The `BitLocker` volume SRC is, by its GUID: apart from `probe_all`, as a
-/// dump recognises nothing there.
-pub fn bitlocker(src: &dyn ByteSource) -> Option<Value> {
-    const SIGNATURE: &[u8] = b"-FVE-FS-";
-    let head = src.read_at(0, 512);
-    if head.get(3..11)? != SIGNATURE {
-        return None;
-    }
-    // Where the first of its three metadata blocks is.
-    let at = u64::from_le_bytes(head.get(176..184)?.try_into().ok()?);
-    let block = src.read_at(at, 96);
-    let id = block.get(80..96).filter(|_| block.starts_with(SIGNATURE));
-    let v = Obj::new().set("type", "BitLocker");
-    Some(v.set("uuid", id.map(crate::bytes::guid)).build())
-}
-
 /// The device's content for the report: its main signature, and the names
 /// of any others found (stale signatures, or an md 1.0 member's filesystem).
 pub fn content_json(found: &[Content]) -> Value {

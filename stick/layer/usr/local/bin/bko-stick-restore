@@ -45,24 +45,24 @@
 #   --passphrase-file FILE  a passphrase, from a file in RAM (no final
 #                         newline), tried for every encrypted volume before
 #                         asking: for test benches.  One or more, in order
-#   --accept-empty DEV    as bko-holt load's: DEV, as the plan's refusal names
-#                         it (sda3, an LV as VG/LV, mapper/vault, a ZFS
-#                         dataset, or /dev/sda3 for what is there now), comes
-#                         back EMPTY instead of the plan refusing it.
-#                         For the refusals that name it: a filesystem mounted
-#                         nowhere when the backup was made, what bko-backup
-#                         left out, or what else no backup has on the disk
-#                         that was on, whose only copy is on
-#                         a disk this restore erases (only_copy); one
-#                         bko-holt recognises nothing on (fs_unrecognised,
-#                         never /); an LV that wasn't active (lv_unread); an
-#                         old exported ZFS pool with the backup's pool's name
-#                         but another GUID, on a disk this restore erases, or
-#                         in a LUKS container or md array there
-#                         (zfs_stale_pool); a ZFS pool that wasn't imported
-#                         (zfs_not_imported).  Its files are not in the
-#                         backup and are lost.  The confirm screen says so in
-#                         plain words, and asks y before ERASE (Enter: no).
+#   --accept-empty DEV    as bko-holt load's: DEV (its name in the backup's
+#                         layout, sda3, or an LV as VG/LV) comes back EMPTY
+#                         instead of the plan refusing it.  For the refusals
+#                         that name it: a filesystem mounted nowhere when the
+#                         backup was made, whose only copy is on a disk this
+#                         restore erases (only_copy); one bko-holt recognises
+#                         nothing on (fs_unrecognised, never /); an LV that
+#                         wasn't active (lv_unread); an old exported ZFS pool
+#                         with the backup's pool's name but another GUID, on
+#                         a disk this restore erases, or in a LUKS container
+#                         or md array there (zfs_stale_pool); a ZFS pool that
+#                         wasn't imported (zfs_not_imported).  Its files are
+#                         not in the backup and are lost.  Or DEV is a disk
+#                         here, /dev/sda, that isn't blank, where bko-backup
+#                         left something out of the backup (only_copy too):
+#                         everything on it is erased.  The confirm screen
+#                         says so in plain words, and asks y before ERASE
+#                         (Enter: no).
 #                         One for each
 #   --accept-luks-defaults DEV  as bko-holt load's: the LUKS2 volume DEV
 #                         (sda3, or an LV as VG/LV), whose header metadata
@@ -177,12 +177,9 @@ while [[ $# -gt 0 ]]; do
         --key-file) [[ $# -ge 2 && $2 =~ ^[^=]+=/ ]] || usage; KEYS+=("$2"); shift 2 ;;
         --passphrase-file) [[ $# -ge 2 && $2 == /* ]] || usage; PPF+=("$2"); shift 2 ;;
         --accept-empty)
-            # Any name that bko-holt load's plan gives; load checks it.
-            [[ $# -ge 2 && -n $2 && $2 != -* && $2 != *[[:cntrl:]]* ]] || usage
-            for x in ${ACCEPT[@]+"${ACCEPT[@]}"}; do
-                [[ $x != "$2" ]] || { shift 2; continue 2; }
-            done
-            ACCEPT+=("$2")
+            # As bko-holt load takes it: a layout name, VG/LV, or a disk here.
+            [[ $# -ge 2 && $2 =~ ^([A-Za-z0-9._+][A-Za-z0-9._+-]*(/[A-Za-z0-9._+][A-Za-z0-9._+-]*)?|/dev/([a-z]+|nvme[0-9]+n[0-9]+|(mmcblk|pmem|nbd|loop|md)[0-9]+))$ ]] || usage
+            [[ " ${ACCEPT[*]-} " == *" $2 "* ]] || ACCEPT+=("$2")
             shift 2
             ;;
         --accept-luks-defaults)
@@ -632,7 +629,8 @@ for p in d.get("problems") or []:
 # load's JSON plan (holt-json.md, "Plan problems": only_copy's and
 # fs_unrecognised's dev, type, mount, target and by; zfs_stale_pool's dev,
 # target, pool, guid and live_guid, and container and container_at for a pool
-# on LUKS or md; zfs_not_imported's dev, pool and guid; lv_unread's lv), asked
+# on LUKS or md; zfs_not_imported's dev, pool and guid; lv_unread's lv;
+# only_copy's left_out, for what bko-backup left out), asked
 # of LOAD as it is, without the flag.  Each line goes into ACC_WORDS, which
 # the confirm screen shows, and LOAD gets --accept-empty DEV.  A plan that
 # can't be read, or no refusal for DEV, gives plainer words.
@@ -664,15 +662,8 @@ for p in (d.get("problems") if isinstance(d, dict) else None) or []:
     if code == "only_copy":
         what = " (%s%s)" % (ty or "a filesystem", ", listed in fstab for " + mount if mount else "") if ty or mount else ""
         on = " on /dev/" + c(p.get("target"), 32) if c(p.get("target"), 32) else " on a disk this restore erases"
-        if p.get("by") == "setup":
-            what = " (%s)" % ", ".join(x for x in (ty, mount) if x) if ty or mount else ""
-            said[dev] = "%s%s was left out of the backup by bko-backup, and what is%s now may be its only copy.  The restore erases it: %s comes back EMPTY, and what it holds is lost." % (dev, what, on, dev)
-            if isinstance(p.get("more"), int):
-                said[dev] += "  The same goes for %d more of its pool'"'"'s datasets." % p["more"]
-            continue
-        if p.get("by") == "found":
-            holds = "the backup doesn'"'"'t have (%s), and this may be its only copy" % ty if ty else "bko-holt can'"'"'t recognise, so it can'"'"'t tell whether the backup has it: this may be its only copy"
-            said[dev] = "%s holds something %s.  The restore erases it: what it holds is lost." % (dev, holds)
+        if p.get("left_out"):
+            said[dev] = "%s: everything on it will be erased.  These aren'"'"'t in the backup, as bko-backup left them out: %s." % (dev, c(p["left_out"], 2048))
             continue
         said[dev] = "%s%s is%s now, and that is its only copy: it was mounted nowhere when the backup was made, so the backup has none of its files.  The restore erases it and makes it anew, EMPTY: its files are lost." % (dev, what, on)
     elif code == "fs_unrecognised":
@@ -2219,7 +2210,6 @@ STEP="waiting for confirmation"
     for x in ${ACC_WORDS[@]+"${ACC_WORDS[@]}"}; do
         echo
         case $x in
-            # (What is on a disk here, no part of the backup.)
             /dev/*) echo "Erased (--accept-empty): $x" ;;
             *) echo "Comes back EMPTY (--accept-empty): $x" ;;
         esac

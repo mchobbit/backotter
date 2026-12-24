@@ -8,9 +8,7 @@
 //! saw but no source covers (mounted nowhere: no fstab line, `noauto`, an
 //! idle automount; or left out of an own tree) is made again by format, under
 //! its own UUID, and nothing is restored into it.  On the source's own
-//! disks that erases the only copy.  One format can't make (NTFS, a BSD's
-//! UFS beside Linux) has its partition left empty (`unmakeable`), which
-//! loses as much.  So it is never done unsaid:
+//! disks that erases the only copy.  So it is never done unsaid:
 //!
 //!   - a filesystem: a WARNING note, `not_restored` (`unbacked_note`, from
 //!     format); one mounted nowhere that a target this run wipes holds
@@ -35,15 +33,13 @@
 //! An LV has its own note (rawvol.rs `unmounted_lv_note`).  An ESP is
 //! left to the boot stage, which puts the boot loader back into it (an
 //! unmounted one is the rule on Proxmox, `TrueNAS` and a mirror's other
-//! ESPs), unless bko-backup's setup left it out; an fstab one that wasn't
-//! mounted is said by the dump, and one at /boot, whose kernels nothing puts
-//! back, here too.  What setup left out is asked about by a rule of its own
-//! (`left_out.rs`).
+//! ESPs); an fstab one that wasn't mounted is said by the dump, and one at
+//! /boot, whose kernels nothing puts back, here too.  What bko-backup left
+//! out has a question of its own (left_out.rs).
 
 use super::codes::{Note, NoteCode, Problem, ProblemCode};
-use super::commands::{Builder, Built, MADE_BY_ASSEMBLE};
+use super::commands::{Builder, Built};
 use super::layout::Layout;
-use super::left_out;
 use super::target::{Mapping, System, TargetDisk};
 use super::{Options, Stage};
 use crate::blockdev::BlockDev;
@@ -124,33 +120,15 @@ pub(crate) const FILLED: [&str; 11] = [
     "ext2", "ext3", "ext4", "xfs", "btrfs", "f2fs", "bcachefs", "nilfs2", "jfs", "vfat", "msdos",
 ];
 
-/// Whether format can't make filesystem C on Linux: NTFS, exFAT, another
-/// system's (UFS, HAMMER2, BeFS), or the encrypted bcachefs and the JFS with
-/// its log elsewhere that commands.rs refuses.  Not a bcache's device: what
-/// is on it is on the bcache.
-pub(super) fn cant_make(c: &Value) -> bool {
-    let yes = |k: &str| c.get(k).and_then(Value::as_bool) == Some(true);
-    match s(c, "type").unwrap_or_default().as_str() {
-        "bcachefs" => yes("encrypted"),
-        "jfs" => yes("external_log"),
-        "swap" | "bcache" => false,
-        t => !FILLED.contains(&t) && !MADE_BY_ASSEMBLE.contains(&t),
-    }
-}
-
 /// Whether `HERE` (a probe of a target's device now) is filesystem C as the
 /// dump found it, of type TY: not one an earlier restore made under the
 /// same UUID (format gives the source's UUID, and an ext's hash seed, but
 /// a new creation time).  An ext by its creation time (`mkfs_time`, when
 /// both have one); else, an ext, XFS or btrfs whose space used is at least
 /// what the dump saw (an earlier restore's, which nothing was restored
-/// into, uses less, unless the source's was as empty).  One no restore
-/// makes (`cant_make`) is the source's.  Another type, or figures missing,
-/// can't be told: false, and the note alone says it.
+/// into, uses less, unless the source's was as empty).  Another type, or
+/// figures missing, can't be told: false, and the note alone says it.
 fn as_dumped(ty: &str, c: &Value, here: &Value) -> bool {
-    if cant_make(c) {
-        return true;
-    }
     let n = |v: &Value, k: &str| v.get(k).and_then(Value::as_u64).filter(|&x| x != 0);
     if ty.starts_with("ext") {
         if let (Some(a), Some(b)) = (n(c, "mkfs_time"), n(here, "mkfs_time")) {
@@ -198,8 +176,7 @@ fn holding(sys: &Sys, t: &TargetDisk, c: &Value) -> Option<String> {
 /// dead: the note says what comes back empty), nor where this session's
 /// partition stage wrote the target, nor on a run that wipes and formats
 /// nothing (a resume of later stages).  `--accept-empty DEV` makes it
-/// anew empty all the same; the note still says so.  What bko-backup's setup
-/// left out: `left_out::problems`.
+/// anew empty all the same; the note still says so.
 pub(crate) fn only_copy_problems(
     layout: &Layout,
     opts: &Options,
@@ -216,7 +193,7 @@ pub(crate) fn only_copy_problems(
         return out;
     }
     for src in &built.unbacked {
-        if opts.accept_empty.contains(src) || layout.device(src).and_then(left_out::held).is_some() {
+        if opts.accept_empty.contains(src) || super::left_out::is(layout, src) {
             continue;
         }
         let Some(c) = layout.content(src) else { continue };
@@ -255,24 +232,11 @@ pub(crate) fn only_copy_problems(
             }
             None => (String::new(), String::new()),
         };
-        let (would, keep, with) = if cant_make(c) {
-            (
-                "leave its partition EMPTY",
-                "back it up another way",
-                "its partition left empty",
-            )
-        } else {
-            (
-                "make it anew, EMPTY",
-                "mount it and back up again",
-                "it made anew empty",
-            )
-        };
         out.push(
             Problem::new(
                 ProblemCode::OnlyCopy,
                 format!(
-                    "{src}: its {ty}{label} is on {at} right now, as the dump found it, but it was mounted nowhere when the dump was made{line}, so no backup of files has what is on it: this is its only copy, and the restore would erase it and {would}; {keep} (or copy off what it holds) before restoring onto {}, or give --accept-empty {src} to restore with {with}",
+                    "{src}: its {ty}{label} is on {at} right now, as the dump found it, but it was mounted nowhere when the dump was made{line}, so no backup of files has what is on it: this is its only copy, and the restore would erase it and make it anew, EMPTY; mount it and back up again (or copy off what it holds) before restoring onto {}, or give --accept-empty {src} to restore with it made anew empty",
                     t.path()
                 ),
             )
@@ -378,7 +342,7 @@ pub(crate) fn stale_pool_problems(
 }
 
 /// Whether DEV is one of LAYOUT's disks or partitions.
-pub(super) fn is_leaf(layout: &Layout, dev: &str) -> bool {
+fn is_leaf(layout: &Layout, dev: &str) -> bool {
     layout
         .disks
         .iter()
@@ -432,7 +396,7 @@ fn md_labels_zeroed(layout: &Layout, members: &[String]) -> bool {
 
 /// The md array or device-mapper device whose partition DEV is (md9p1:
 /// ZFS partitions an md device it is given whole).
-pub(super) fn array_of_partition(layout: &Layout, dev: &str) -> Option<String> {
+fn array_of_partition(layout: &Layout, dev: &str) -> Option<String> {
     ["md_arrays", "dm_devices"].iter().find_map(|sect| {
         layout
             .v
@@ -595,16 +559,6 @@ impl Builder<'_> {
             .is_some_and(|c| self.unbacked(dev, c).is_some_and(|(_, _, mounted)| !mounted))
     }
 
-    /// Whether SRC holds a filesystem format can't make (`cant_make`) and no
-    /// backup has: its partition is left empty, as `unbacked_note` says.
-    /// One a backup has is a plan problem (NTFS and exFAT aside: commands.rs
-    /// `left_empty`).
-    pub(crate) fn unmakeable(&self, src: &str) -> bool {
-        self.layout
-            .content(src)
-            .is_some_and(|c| cant_make(c) && self.unbacked(src, c).is_some())
-    }
-
     /// Pool NAME of label record P, which wasn't imported when the dump was
     /// made (WHY), nor was another of its name: a plan problem unless
     /// --accept-empty names one of its devices, then a note; a note too for
@@ -698,8 +652,8 @@ impl Builder<'_> {
         );
     }
 
-    /// SRC, a filesystem C (not an LV: `unmounted_lv_note`), when no
-    /// backup source has it: mounted nowhere when the dump was made,
+    /// SRC, a filesystem C format makes (not an LV: `unmounted_lv_note`),
+    /// when no backup source has it: mounted nowhere when the dump was made,
     /// or, on an own-tree system, not in the tree.  Its devices (a btrfs's
     /// all), where it was mounted and whether it was.  None where the dump
     /// doesn't record what was mounted (`mounted_at`: Linux's dumps have
@@ -707,9 +661,7 @@ impl Builder<'_> {
     /// on `SteamOS`, which says it itself.
     fn unbacked(&self, src: &str, c: &Value) -> Option<(Vec<String>, Vec<String>, bool)> {
         let ty = s(c, "type").unwrap_or_default();
-        if !(FILLED.contains(&ty.as_str()) || (self.fam.is_none() && cant_make(c)))
-            || super::steamos::of(&self.layout.v).is_some()
-        {
+        if !FILLED.contains(&ty.as_str()) || super::steamos::of(&self.layout.v).is_some() {
             return None;
         }
         let d = self.layout.device(src)?;
@@ -717,8 +669,7 @@ impl Builder<'_> {
         // starts at its start) is what holds the files, as the dump has it.
         // An ESP: the boot stage puts the boot loader back into it
         // (Proxmox's, TrueNAS's, a mirror's other ESPs are mounted nowhere
-        // as a rule), but not into one left out, nor the kernels of one
-        // fstab has at /boot.
+        // as a rule), but not the kernels of one fstab has at /boot.
         let held = d
             .get("holders")
             .and_then(Value::as_array)
@@ -726,7 +677,7 @@ impl Builder<'_> {
         if held
             || d.at(&["dm", "target"]).and_then(Value::as_str) == Some("lvm")
             || d.get("esp_image").is_some()
-            || (is_esp(d) && left_out::held(d).is_none() && !at_boot(self.layout, src))
+            || (is_esp(d) && !at_boot(self.layout, src))
         {
             return None;
         }
@@ -837,19 +788,8 @@ impl Builder<'_> {
         if !mounted && !self.unbacked.iter().any(|x| x == src) {
             self.unbacked.push(src.to_string());
         }
-        let (made, keep) = if cant_make(c) {
-            (
-                "isn't made again, its partition is left EMPTY",
-                "back it up another way",
-            )
-        } else {
-            (
-                "is made anew, EMPTY",
-                "mount it and back up again (or back it up another way)",
-            )
-        };
         let text = format!(
-            "{src}: WARNING: its {ty}{label} {made}: {why}, so no backup of files has what was on it, and whatever the target holds there is erased; if it holds data, {keep} before restoring onto that disk"
+            "{src}: WARNING: its {ty}{label} is made anew, EMPTY: {why}, so no backup of files has what was on it, and whatever the target holds there is erased; if it holds data, mount it and back up again (or back it up another way) before restoring onto that disk"
         );
         let mut n = Note::new(NoteCode::NotRestored, text)
             .with("device", src)

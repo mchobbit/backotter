@@ -105,8 +105,6 @@ pub struct Session {
     pub failed: Vec<(String, Vec<String>)>,
     /// A `pre` was started.
     pub ran_pre: bool,
-    /// What setup is to be run again for, a line each, for the hooks.
-    pub setup_again: String,
 }
 
 impl std::fmt::Debug for Session {
@@ -154,7 +152,6 @@ impl Session {
             covered: Vec::new(),
             failed: Vec::new(),
             ran_pre: false,
-            setup_again: String::new(),
         }
     }
 
@@ -173,7 +170,6 @@ impl Session {
             argv,
             timeout_s,
             stamp,
-            setup_again: &self.setup_again,
             stop: if stage == Stage::Pre { self.stop } else { None },
             log: self.log.as_ref(),
             redactor: &self.redactor,

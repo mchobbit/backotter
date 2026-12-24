@@ -1286,22 +1286,10 @@ pub(crate) fn read_as<'a>(
         if built.md_left_out.iter().any(|d| d == name) {
             return;
         }
-        // Closed, and left out by bko-backup's setup.
-        if super::left_out::not_made(layout, name) {
-            return;
-        }
         let ty = layout
             .content(name)
             .and_then(|c| c.get("type"))
             .and_then(|t| t.as_str());
-        // One format can't make, that no backup has: left empty.
-        if built.unbacked.iter().any(|d| d == name)
-            && layout
-                .content(name)
-                .is_some_and(super::unbacked::cant_make)
-        {
-            return;
-        }
         if matches!(ty, Some("ufs" | "hammer2" | "befs" | "redoxfs")) {
             checked += 1;
             if kind_at(sys, fam, &node).as_deref() != ty {

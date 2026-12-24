@@ -365,7 +365,7 @@ fn v090(b: &[u8]) -> Content {
     }
 }
 
-#[cfg(any(test, feature = "samples"))]
+#[cfg(test)]
 pub mod sample {
     /// A 1.x member superblock at `off` of a `size`-byte device.
     pub fn v1(

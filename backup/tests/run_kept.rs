@@ -10,7 +10,6 @@ use bko_backup::run::report::Report;
 use bko_backup::run::{self, Host, Options, Paths, Start};
 use bko_backup::snap::listing::Listing;
 use bko_backup::store::{Machine, Store};
-use bko_backup::tree::blank::Look;
 use bko_backup::tree::{Plan, Setup};
 use bko_holt::json::Value;
 use bko_holt::testutil::TempDir;
@@ -82,12 +81,8 @@ impl Host for Test {
     }
 
     /// Only the starts of `vda32` and `md126p2` are all zeros.
-    fn look(&mut self, dev: &str) -> Look {
-        if dev.ends_with("vda32") || dev.ends_with("md126p2") {
-            Look::Blank
-        } else {
-            Look::Unknown
-        }
+    fn blank(&mut self, dev: &str) -> bool {
+        dev.ends_with("vda32") || dev.ends_with("md126p2")
     }
 
     fn others(&mut self, _layout: &Value, _setup: &Setup<'_>) -> Result<Vec<String>, Stop> {
@@ -214,9 +209,9 @@ fn files(layout: &Value) -> Vec<String> {
 }
 
 /// What a run gave rustic-bko to back up, on a machine whose dump is LAYOUT,
-/// with config.json's KEYS: system.json's `layout` and the files of the LUKS2
-/// headers; and what the run said.
-fn kept(layout: Value, keys: &str) -> (Value, Vec<String>, Vec<String>) {
+/// where setup left out `LEFT_OUT`: system.json's `layout` and the files of the
+/// LUKS2 headers; and what the run said.
+fn kept(layout: Value, left_out: &str) -> (Value, Vec<String>, Vec<String>) {
     let tmp = TempDir::new("bkob-kept");
     let tp = tmp.path();
     let paths = Paths {
@@ -269,7 +264,7 @@ exit 1
     );
     let config = format!(
         r#"{{"format": "bko-backup-config", "schema": 1, "target": {{"kind": "local", "uuid": "{UUID}"}},
-            "repository_id": "{REPO}", "disks": ["QM00001"], {keys}}}"#
+            "repository_id": "{REPO}", "disks": ["QM00001"], "asked_all": true, "left_out": [{left_out}]}}"#
     );
     private(
         &paths.state.join("password"),
@@ -321,32 +316,30 @@ fn marks(devs: &[Value]) -> Vec<&str> {
 }
 
 /// QA 22: what the backup keeps isn't the dump as it is: what setup left out
-/// is marked in it, as if nothing had it mounted, so that a restore asks
-/// before it erases that.  With an earlier setup's config.json, what the
-/// system has come to use of it too.
+/// is listed in it, also what is on a disk that isn't recorded, so that a
+/// restore asks before it erases one, and marked, as if nothing had it
+/// mounted.
 #[test]
 fn what_setup_left_out_is_marked() {
-    let since = r#""asked_all": true, "left_out": [{"uuid": "W-1"}]"#;
-    let earlier = r#""left_out": [{"uuid": "W-1"}, {"uuid": "H-1"}]"#;
-    for (keys, marked) in [(since, &["vda31"][..]), (earlier, &["vda31", "vda33"])] {
-        let (l, _, said) = kept(dump(), keys);
-        let marks = marks(l.arr_at(PARTS));
-        assert_eq!(marks, marked, "{keys}");
-        for list in ["mounts", "backup_sources"] {
-            let listed = l.arr_at(&["storage", list]);
-            let of = |v: &&Value| v.get_str("device").is_some_and(|d| marks.contains(&d));
-            assert_eq!(listed.iter().filter(of).count(), 0, "{keys}: {list}");
-        }
-        // (The run went on with vda32, whose start is read.)
-        let blank = |l: &&String| l.starts_with("vda32") && l.contains("all zeros");
-        assert_eq!(said.iter().filter(blank).count(), 1, "{said:?}");
+    let data = r#"{"uuid": "W-1"}, {"uuid": "E-1", "path": "/data"}"#;
+    let (l, _, said) = kept(dump(), data);
+    let list = l.arr_at(&["storage", "left_out"]).iter();
+    let list: Vec<&str> = list.filter_map(Value::as_str).collect();
+    assert_eq!(list, ["vda31 (ntfs, UUID W-1)", "/data"]);
+    assert_eq!(marks(l.arr_at(PARTS)), ["vda31"]);
+    for list in ["mounts", "backup_sources"] {
+        let listed = l.arr_at(&["storage", list]);
+        let of = |v: &&Value| v.get_str("device") == Some("vda31");
+        assert_eq!(listed.iter().filter(of).count(), 0, "{list}");
     }
+    // (The run went on with vda32, whose start is read.)
+    let blank = |l: &&String| l.starts_with("vda32") && l.contains("all zeros");
+    assert_eq!(said.iter().filter(blank).count(), 1, "{said:?}");
 }
 
 /// QA 10+22: the LUKS2 headers a backup has are those its layout lists, or
-/// its read-back fails.  By an earlier setup's config.json an LVM group stays
-/// out though a line left in fstab has its partition at /home, and the header
-/// of a volume in it with it; that of a container left out closed is kept.
+/// its read-back fails: neither that of a volume in an LVM group that is left
+/// out is kept, nor that of a container left out closed.
 #[test]
 fn the_headers_kept_are_those_the_layout_lists() {
     let mut l = dump();
@@ -375,19 +368,12 @@ fn the_headers_kept_are_those_the_layout_lists() {
                                  "segments": [{"start_extent": 0, "extent_count": 1, "type": "striped",
                                                "stripe_count": 1, "stripes": ["pv0", 0]}]}]}"#,
     );
-    add(
-        &mut l,
-        &["storage", "fstab"],
-        r#"{"spec": "/dev/vda34", "file": "/home", "type": "ext4", "options": "nofail", "resolves_to": "vda34"}"#,
-    );
     for dev in ["vda35", "dm-13"] {
         add(&mut l, HEADERS, &header(dev, &format!("{dev}.img"), HEADER));
     }
-    let left_out =
-        r#""left_out": [{"uuid": "W-1"}, {"uuid": "H-1"}, {"uuid": "P-1"}, {"uuid": "L-1"}]"#;
+    let left_out = r#"{"uuid": "W-1"}, {"uuid": "P-1"}, {"uuid": "L-1"}"#;
     let (saved, headers, _) = kept(l, left_out);
-    assert_eq!(files(&saved), ["vda35.img"]);
-    assert_eq!(headers, ["vda35.img"]);
+    assert_eq!((files(&saved), headers), (vec![], vec![]));
 }
 
 /// QA 10+22: a run keeps the layout it judges.  Firmware RAID goes with what
@@ -437,9 +423,9 @@ fn firmware_raid_left_out_is_marked() {
     }
     let table = r#"{"type": "gpt", "sector_size": 512}"#;
     let parts = format!("{ntfs},{zeros}");
-    let keys = r#""asked_all": true, "left_out": [{"uuid": "W-1"}, {"uuid": "X-1"}]"#;
+    let left_out = r#"{"uuid": "W-1"}, {"uuid": "X-1"}"#;
     for l in [on_it(table, &parts, "null", "null"), whole] {
-        let (saved, headers, said) = kept(l, keys);
+        let (saved, headers, said) = kept(l, left_out);
         assert_eq!(saved.arr_at(MD), []);
         assert_eq!(marks(saved.arr_at(DISKS)), ["vdb", "vdc"]);
         assert_eq!((files(&saved), headers), (vec![], vec![]));

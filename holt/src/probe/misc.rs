@@ -134,7 +134,7 @@ pub fn jfs(src: &dyn ByteSource) -> Option<Content> {
     })
 }
 
-#[cfg(any(test, feature = "samples"))]
+#[cfg(test)]
 pub mod sample {
     /// An erofs superblock (at 1024) of BLOCKS blocks of `1 << BITS` bytes,
     /// UUID bytes from ID (padded with zeros).

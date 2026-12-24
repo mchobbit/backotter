@@ -529,30 +529,10 @@ root).*  Where this section left it open:
   it in the backup, a file system at a path that isn't UTF-8 when the backup
   has it at another path too, and what has no UUID or PARTUUID of its own.
   A run says each left-out one it sees: "a restore
-  brings it back empty".  load's plan says so too: a file system it can
-  make is made anew empty, one it can't (NTFS, a BSD's UFS) leaves its
-  partition empty.  What no backup has is erased only with
-  `--accept-empty` (load/left_out.rs, holt-json.md's `only_copy`).  The
-  rule starts from what the restore would erase: from everything that each
-  target it wipes, makes containers on or formats holds now, the disk
-  itself and each partition, seen by the kernel or only in its table, also
-  when the table is gone.  If the target is one of the source's disks on which
-  something was left out (or on which something is that a run only says is
-  in no backup), or holds anything that such a thing was in or on, each
-  thing on it is either accounted for or asked about.  Accounted for: a
-  file system the backup has (same UUID, and its type or one that
-  --reformat makes); a container, group, pool
-  or array of the source in which nothing was left out; swap, zeros, a FAT
-  with no files, load's own earlier work; a BitLocker volume or a closed
-  LUKS container that is the same one as at the backup, which the plan only
-  says; and what nothing recognises on a partition of a type with nothing to
-  back up (below), in front of the partitions, in something else that is
-  there, and where the backup has the bytes (an ESP's image, a raw
-  partition), something was mounted, or swap had a random key and the bytes
-  are random.  Everything else is asked about, and so is what can't be told;
-  what is in its own place, with its own UUID, and of a type that load makes
-  may be the empty one of an earlier restore, and the question says that.
-  Any other target is erased as before, by its `--erase`.  A
+  brings it back empty".  load's plan says so too, and asks before it
+  erases anything on a target that isn't blank, whatever is on it: a yes is
+  `--accept-empty /dev/TARGET` (load/left_out.rs, holt-json.md's
+  `only_copy`).  A
   pool that wasn't imported and wasn't left out, only forgotten, needs
   `--accept-empty` on any disk (`zfs_not_imported`); bko-rescue asks.
 - A partition with nothing bko-holt recognises on it (`content` null in the
@@ -568,8 +548,7 @@ root).*  Where this section left it open:
   disk with no partition table, or with an MBR and no partition in it
   (BitLocker's boot sector ends as an MBR does; load refuses such a table,
   `never`), have no name to be left out by: every result says them, and
-  none is refused.  The restore asks before it erases such a volume, as with
-  what setup left out, and leaves such a disk alone (system.json's `layout`).
+  none is refused.  The layout kept lists them with what setup left out.
   Nor is a partition whose first 4 MiB are all zeros (`tree/blank.rs`): it
   holds nothing, setup doesn't ask about it, and both say so.  Every format keeps
   its header, superblock or label there, but for some md arrays, GELI and
@@ -587,9 +566,11 @@ root).*  Where this section left it open:
   make on it (GELI, bcache, that XFS) or that bko-holt doesn't recognise,
   by the names above; a closed volume group with such an LV or a disk
   missing, by its physical volumes; firmware RAID with its disks, once all
-  there is on it is left out.  The restore asks before it erases any of
-  that, and leaves those disks of firmware RAID alone unless they are given
-  a target.  Only said when a mounted file system is on a removable or USB
+  there is on it is left out.  A recorded disk in a multipath or dmraid
+  mapping, with nothing on it in the backup, stops setup too: load would
+  stop at its table, which has no partitions in the dump.  The way on is not
+  to record it.
+  Only said when a mounted file system is on a removable or USB
   disk as well as on a recorded one: such a disk can't be recorded.
   Setup's dump keeps no LUKS2 headers, so a volume whose kept header load
   refuses (dm-integrity, OPAL) is said by the runs only.
@@ -665,8 +646,7 @@ root).*  Where this section left it open:
   `partial`, its `partial:N` tag's N, else 0) and the newest one with no
   such tag (`newest_complete`; the text has it only when the newest
   lacks files), the `bko-unchecked` ones,
-  `bko-damaged` tags, the damage mark, what setup is to be run again for
-  (the last run's `setup_again`), each stick against that sequence
+  `bko-damaged` tags, the damage mark, each stick against that sequence
   (`sticks.json`, written since BB10), the timer's next elapse or the cron file's time.  A
   repository it can't open is said with its code; exit 0 whenever it
   could tell, 2 when not set up.  `status --json` is `bko-backup-status`.
@@ -766,7 +746,7 @@ on a local store, to `logs/<UTC stamp>/` beside the repository.
    - every ZFS pool with labels on a recorded disk is imported (told by its
      GUID), or left out by setup: one that isn't has no datasets in the
      dump.  A destroyed one is said, and (by the dump) an old one with the
-     name of a pool that is imported; load asks about both.  An imported
+     name of a pool that is imported, which load asks about.  An imported
      one stays in when an old md superblock on its devices is left out;
    - every file system mounted or in fstab (not `nofail`) on an internal
      disk that is neither recorded nor its file system `left_out` is
@@ -780,21 +760,11 @@ on a local store, to `logs/<UTC stamp>/` beside the repository.
      (a network block device, nbd) is said to be in no backup (QA 43); one in
      a file (a loop device) or in memory isn't said.
    Setup asked about all of that when config.json has `asked_all`.  One
-   without it is from before setup asked about partitions with nothing
-   recognised on them, partitions of an md array, closed GELI containers,
-   dm-verity hash trees, bcaches with nothing open on them and pools that
-   aren't imported, and before it saw
-   that only some disks of a file system are recorded, or file systems on
-   ZFS volumes and a bcachefs on several disks, or read an fstab that isn't
-   UTF-8 (QA 42).  An update stops no backup
-   that worked: its runs go on without such a one and name it, with what to
-   do ("run `bko-backup setup` again"), in the result (`said`, and
-   `setup_again` by itself), in `status` and to the hooks
-   (`BKO_BACKUP_SETUP_AGAIN`).  A run that was refused then is refused
-   still, and names all of it.  What that setup left out by UUID or name
-   stays out where the system has come to use it, and is named too.  A
-   bko-backup from before `asked_all` refuses a config.json that has it
-   (exit 2): after going back to one, run its setup again.
+   without it is an earlier bko-backup's, whose setup didn't: a run stops at
+   it in step 1, before anything is backed up or changed (exit 3,
+   `old_setup`, "run `bko-backup setup` again").  `status` and setup take
+   it.  A bko-backup from before `asked_all` refuses a config.json that has
+   it (exit 2): after going back to one, run its setup again.
    Said in every result, and in setup, but refusing no run, as the files
    are worth saving all the same: the dump's `warnings`, and what load
    would refuse in the layout (above; setup stops on it), as "a restore
@@ -1925,9 +1895,7 @@ What was decided where the text above left it open:
 - The call: no shell; the environment cleared, then `PATH=/usr/local/sbin:
   /usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin`, `HOME=/root`,
   `BKO_BACKUP_STAGE` (`pre`/`post`), `BKO_BACKUP_STAMP` (the run's log
-  folder's name; a killed run's for its pending posts), and, when setup is
-  to be run again, `BKO_BACKUP_SETUP_AGAIN` (what for, a line each; not for
-  pending posts); folder `/`;
+  folder's name; a killed run's for its pending posts); folder `/`;
   stdin `/dev/null`; umask 022; no other descriptor; a session of its
   own (its own process group, no controlling terminal), and on Linux
   SIGTERM when bko-backup dies (`PR_SET_PDEATHSIG`).  It runs in
@@ -2153,51 +2121,29 @@ listed in the test (`machine.dmi`, `os.secure_boot`,
   layout's pools; `kernel_modules` `[]`, as bko-store writes it.
 - `layout`: the dump, with `snapshot_root`, and with what setup left out as
   if nothing had it mounted or open (`tree/stored.rs`), whatever a file
-  manager did during the run: it is in no backup source, so load asks before
-  it wipes it (`only_copy`, `lv_unread`).  It is what coverage judged (Run
-  step 4).  A LUKS2 volume that is only there while something left out is
-  open (in its LVM group, on firmware RAID) isn't in it, so the snapshot
-  hasn't its header either: the read-back asks for the layout's.  A left-out
-  disk, partition or array (not a pool's) has
-  `"left_out": true`, for what load can't see by itself: a second EFI
-  system partition is none its boot stage fills, and whatever it is may be
-  the only copy (load/left_out.rs asks; an older stick's asks only about a
-  file system it finds as dumped, and about one bko-holt doesn't recognise
-  that was mounted at the run, whose mount stays in the layout for that).
-  A left-out dataset has it too, and so has what every run says and setup
-  has no question for: a volume or a disk with nothing recognised on it,
-  which has no name to be left out by (it has no `partition_table`
-  there), a destroyed pool, one with the name of an imported one, and the
-  datasets and ZFS volumes that are only said (Run step 4), also one that
-  references so little that it may be empty (no size tells: the question
-  only says so); and all that the runs of a setup from before
-  `asked_all` only say.  The mark of a BitLocker volume, which the dump
-  doesn't recognise, is `{"type": "BitLocker", "uuid": ...}`, with the
-  volume's GUID: load knows it again by that.  A disk with something left
-  out on it and nothing mounted has its `partition_table` in
-  `left_out_table` instead when the dump has no partitions for it
-  (firmware RAID or a multipath mapping has them, or it is a file system's
-  boot sector that ends as an MBR does): load knows the disk by it and
-  makes nothing there, where it would stop at a table without partitions
-  with the targets wiped.  A member of an array that stays keeps the
-  array's GPT, which it has, too, when its metadata is at its end: the dump
-  says nothing else of it, and load makes the disk by that.  An MBR that
-  what is open on the disk has too (a multipath mapping, such an array) is
-  always in `left_out_table`: it is that one's, and load refuses one without
-  partitions.  Firmware RAID's disks keep theirs until it is left out: load
-  refuses it by itself.  `warnings` has none that load refuses the layout
-  for something that isn't in it any more.
-  A left-out pool is none there (so no
-  `zfs_not_imported`): its devices hold nothing (`content` null), and
-  their mark is what they held.  So does what else load can't make (GELI,
-  another system's file system, an XFS with a realtime section), and the
-  disks of left-out firmware RAID.  Nor is a closed volume group there
-  that load can't make (a RAID or cached LV, a disk missing), only its
-  physical volumes, marked.  A load from before the mark refuses a
-  pool that isn't imported, with no way through; this one it takes, and
-  only notes that they come back empty.  `keyboard` and `time` copied
-  from it to the top level (each left out when over `SECTION_MAX`),
-  `keyboard.at_setup` from setup.
+  manager did during the run: it is in no backup source.  It is what
+  coverage judged (Run step 4).  A LUKS2 volume left out, or only there
+  while something left out is open, has no header in it, so the snapshot
+  hasn't its header either: the read-back asks for the layout's.
+  `storage.left_out`, absent where there is nothing, lists in words what
+  isn't in the backup: what setup left out, also on a disk it doesn't record,
+  and what every run only says, as setup has no question for it (a volume or
+  a disk with nothing recognised on it, datasets and ZFS volumes; Run step
+  4).  Where that list is, load asks (load/left_out.rs).  Each device of it
+  that the layout has is marked too, `"left_out": true`, so that load has no
+  other note or question about it.
+  What load would look into or refuse (LUKS, md, LVM or ZFS members, GELI,
+  an XFS with a realtime section, the disks of firmware RAID) is in the mark
+  alone, in place of `true`, its `content` null; a file system load can make
+  is made anew, empty, for the line fstab may have for it.  A left-out pool
+  or volume group isn't in the layout, and a device left out has no
+  `partition_table` without partitions, where load would stop.  `warnings`
+  has none that load refuses the layout for something that isn't in it any
+  more.  An older
+  stick's load knows neither: it makes nothing of what is left out, and
+  asks only about a file system it finds as dumped.  `keyboard` and
+  `time` copied from it to the top level (each left out when over
+  `SECTION_MAX`), `keyboard.at_setup` from setup.
 - `layouts_since`: the earliest of the state file's (for this
   `repository_id`), the stick's copy's, and the newest own system.json
   among the snapshots; absent until the first read-back passes

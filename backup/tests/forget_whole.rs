@@ -509,7 +509,7 @@ fn forget_and_prune() {
         format!(
             r#"{{"format": "bko-backup-config", "schema": 1,
                 "target": {{"kind": "local", "uuid": "{UUID}"}},
-                "repository_id": "{repo_id}", "disks": ["QM00001"]}}"#
+                "repository_id": "{repo_id}", "disks": ["QM00001"], "asked_all": true}}"#
         )
         .as_bytes(),
     );

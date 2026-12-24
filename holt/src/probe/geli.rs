@@ -253,7 +253,7 @@ pub fn from_json(v: &Value) -> Option<Meta> {
     })
 }
 
-#[cfg(any(test, feature = "samples"))]
+#[cfg(test)]
 pub mod sample {
     /// A metadata sector as `geli init` writes it: the given fields, then a
     /// salt, two master-key slots and a hash of the bytes in `secret`.

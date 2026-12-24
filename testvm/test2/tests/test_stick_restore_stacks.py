@@ -1429,6 +1429,19 @@ for x in ${{ACC_WORDS[@]+"${{ACC_WORDS[@]}}"}}; do echo "WORDS=$x"; done
         self.assertEqual(w[2], "the LV vg0/scratch wasn't active when the backup's layout was made, so its content isn't in the backup.  It comes back EMPTY.")
         self.assertIn("--accept-empty: sdb2 (ext4", (self.t / "work" / "run.log").read_text())
 
+    def test_a_seed_device_in_plain_words(self):
+        """only_copy with seed_of (QA 66), a btrfs's seed device: the backup
+        has the files, as the btrfs built on it shows them."""
+        seed = dict(self.ONLY_COPY, dev="vdc", target="vdc", type="btrfs", mount="", seed_of="aa85a81f-bb6b-4fdb-84eb-b84cab324975")
+        self.plan(seed, dict(seed, dev="vdd1", target=None, mount="/golden"))
+        r = self.run_bash(["vdc", "vdd1"])
+        self.assertIn("--accept-empty vdc --accept-empty vdd1\n", r.stdout, r.stdout + r.stderr)
+        rest = "The backup has the files as that btrfs shows them, not what was changed or deleted there since: only %s has that.  The restore erases it: what only it has is lost."
+        self.assertEqual(self.words(r), [
+            "vdc (btrfs) is on /dev/vdc now.  It is a seed device: another btrfs is built on it.  " + rest % "vdc",
+            "vdd1 (btrfs, listed in fstab for /golden) is on a disk this restore erases now.  It is a seed device: another btrfs is built on it.  " + rest % "vdd1",
+        ], r.stdout + r.stderr)
+
     def test_an_old_pool_in_plain_words(self):
         """zfs_stale_pool (audit 2026-12-14 list A, entry 6; A14): its dev,
         target, pool and both GUIDs."""

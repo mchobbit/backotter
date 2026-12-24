@@ -617,7 +617,8 @@ for p in d.get("problems") or []:
 # accept_empty_words: for each --accept-empty DEV, what it holds and what the
 # restore does to it, in plain words, from the refusal that names it in
 # load's JSON plan (holt-json.md, "Plan problems": only_copy's and
-# fs_unrecognised's dev, type, mount, target and by; zfs_stale_pool's dev,
+# fs_unrecognised's dev, type, mount, target and by, and only_copy's seed_of
+# for a btrfs's seed device; zfs_stale_pool's dev,
 # target, pool, guid and live_guid, and container and container_at for a pool
 # on LUKS or md; lv_unread's lv), asked
 # of LOAD as it is, without the flag.  Each line goes into ACC_WORDS, which
@@ -651,6 +652,9 @@ for p in (d.get("problems") if isinstance(d, dict) else None) or []:
     if code == "only_copy":
         what = " (%s%s)" % (ty or "a filesystem", ", listed in fstab for " + mount if mount else "") if ty or mount else ""
         on = " on /dev/" + c(p.get("target"), 32) if c(p.get("target"), 32) else " on a disk this restore erases"
+        if c(p.get("seed_of")):
+            said[dev] = "%s%s is%s now.  It is a seed device: another btrfs is built on it.  The backup has the files as that btrfs shows them, not what was changed or deleted there since: only %s has that.  The restore erases it: what only it has is lost." % (dev, what, on, dev)
+            continue
         said[dev] = "%s%s is%s now, and that is its only copy: it was mounted nowhere when the backup was made, so the backup has none of its files.  The restore erases it and makes it anew, EMPTY: its files are lost." % (dev, what, on)
     elif code == "fs_unrecognised":
         if mount == "/":

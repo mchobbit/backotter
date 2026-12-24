@@ -19,7 +19,6 @@
 
 use super::Setup;
 use super::sources::pool_of;
-use crate::config::Config;
 use bko_holt::mounts::{FstabEntry, Mount};
 use std::collections::{BTreeMap, BTreeSet};
 
@@ -55,8 +54,6 @@ pub struct Facts {
     /// The mount table (the tool's own namespace).
     pub mounts: Vec<Mount>,
     pub fstab: Vec<FstabEntry>,
-    /// It isn't UTF-8 (`refused_before`).
-    pub fstab_unread: bool,
     /// A mount's source, an fstab spec, or a `MAJ:MIN`, to the kernel name
     /// of its block device.
     pub resolve: BTreeMap<String, String>,
@@ -164,9 +161,6 @@ struct Judge<'a> {
     judged: BTreeSet<String>,
     said: Vec<String>,
     refused: Vec<String>,
-    /// As before `Config::asked_all`: what has a recorded disk is passed
-    /// over (`refused_before`).
-    before: bool,
 }
 
 impl Judge<'_> {
@@ -202,7 +196,7 @@ impl Judge<'_> {
             .iter()
             .filter(|d| !self.recorded.contains(*d))
             .collect();
-        if disks.is_empty() && !elsewhere || part && self.before {
+        if disks.is_empty() && !elsewhere {
             return;
         }
         let inner: Vec<&String> = disks.iter().copied().filter(|d| self.internal(d)).collect();
@@ -279,15 +273,6 @@ pub fn check(
     setup: &Setup<'_>,
     facts: &Facts,
 ) -> (Vec<String>, Vec<String>) {
-    judged(recorded, setup, facts, false)
-}
-
-fn judged(
-    recorded: &BTreeSet<String>,
-    setup: &Setup<'_>,
-    facts: &Facts,
-    before: bool,
-) -> (Vec<String>, Vec<String>) {
     let fstab_disks = facts
         .fstab
         .iter()
@@ -302,7 +287,6 @@ fn judged(
         judged: BTreeSet::new(),
         said: Vec::new(),
         refused: Vec::new(),
-        before,
     };
     for m in &facts.mounts {
         if !bko_holt::mounts::is_layout_mount(m)
@@ -321,46 +305,6 @@ fn judged(
         j.judge(&what, &e.vfstype, &e.spec, &devs);
     }
     (j.said, j.refused)
-}
-
-/// `check` for a run on a machine whose setup wrote CONFIG.  With one from
-/// before `Config::asked_all`, whose setup and runs didn't look at all of
-/// it, a run goes on, and what is refused now is returned last, to be said.
-/// A run that was refused then too (`refused_before`) is, for all of it.
-pub fn check_run(
-    recorded: &BTreeSet<String>,
-    config: &Config,
-    facts: &Facts,
-) -> (Vec<String>, Vec<String>, Vec<String>) {
-    let setup = Setup::of(config);
-    let (said, refused) = check(recorded, &setup, facts);
-    if config.asked_all || refused_before(recorded, &setup, facts) {
-        (said, refused, Vec::new())
-    } else {
-        (said, Vec::new(), refused)
-    }
-}
-
-/// Whether a bko-backup from before `Config::asked_all` refused a run on
-/// this machine.  It took a mount or an fstab line for the one device it
-/// names (a bcachefs's mount that names several for none), knew no disk
-/// under a ZFS volume, passed over what has a recorded disk, and took an
-/// fstab that isn't UTF-8 for empty.
-fn refused_before(recorded: &BTreeSet<String>, setup: &Setup<'_>, facts: &Facts) -> bool {
-    let mut f = facts.clone();
-    f.members.clear();
-    f.resolve.retain(|source, _| !source.contains(":/dev/"));
-    for d in facts.volume_pools.keys() {
-        f.disks_of.remove(d);
-    }
-    if f.fstab_unread {
-        f.fstab.clear();
-    }
-    // It listed the pools only for a mounted one.
-    if !f.mounts.iter().any(|m| m.fstype == "zfs") {
-        f.pools.clear();
-    }
-    !judged(recorded, setup, &f, true).1.is_empty()
 }
 
 /// Whether a mounted file system is on a disk of RECORDED and on another
@@ -659,127 +603,6 @@ mod tests {
                 format!("/md (ext4 /dev/md0) {why}"),
             ]
         );
-    }
-
-    /// QA 8, 43: an update stops no run: what an earlier bko-backup didn't
-    /// look at (a file system partly on a recorded disk, one on a ZFS volume,
-    /// a bcachefs mounted by the names of two devices) is said, with what to
-    /// do, until setup has run again.  A run it refused stays refused, for
-    /// all of it.
-    #[test]
-    fn runs_of_an_earlier_setup_go_on() {
-        let recorded: BTreeSet<String> = ["vda".to_string()].into();
-        let config = |asked: &str| {
-            let t = crate::config::tests::minimal();
-            Config::parse(&t.replace(r#""disks""#, &format!("{asked}\"disks\""))).unwrap()
-        };
-        let (before, since) = (config(""), config(r#""asked_all": true, "#));
-        let mut f = facts();
-        f.pools
-            .insert("grown".into(), vec!["vda2".into(), "vdb2".into()]);
-        f.volume_pools
-            .insert("dm-0".into(), ["tank".to_string()].into());
-        let two = "/dev/vdb1:/dev/vdb2";
-        f.resolve.insert(two.into(), "vdb1".into());
-        f.mounts = vec![
-            mount("/grown", "zfs", "grown", "0:61"),
-            mount("/lv", "ext4", "/dev/mapper/vg-lv", "253:0"),
-            mount("/bc", "bcachefs", two, "0:62"),
-        ];
-        f.fstab.clear();
-        let (_, all, none) = check_run(&recorded, &since, &f);
-        assert_eq!(all, check(&recorded, &Setup::of(&since), &f).1);
-        assert_eq!((all.len(), none.len()), (3, 0), "{all:#?}");
-        let (said, refused, again) = check_run(&recorded, &before, &f);
-        assert_eq!((said, refused, again), (vec![], vec![], all));
-        // It knew of no pool while none was mounted, fstab's neither.
-        f.mounts.remove(0);
-        f.fstab = vec![fstab("tank/b", "/b", "zfs", "defaults")];
-        let (_, refused, again) = check_run(&recorded, &before, &f);
-        assert_eq!((refused.len(), again.len()), (0, 3), "{refused:#?}");
-        f.mounts.push(mount("/srv", "xfs", "/dev/vdb2", "254:18"));
-        let (_, refused, again) = check_run(&recorded, &before, &f);
-        assert_eq!((refused.len(), again.len()), (4, 0), "{refused:#?}");
-        assert!(refused[2].starts_with("/srv (xfs /dev/vdb2) is on vdb"));
-    }
-
-    /// QA 10+42: an earlier bko-backup took an fstab that isn't UTF-8 for
-    /// empty: a USB disk that it mounts without `nofail` was removable then,
-    /// and a line for a disk that nothing mounted was none.
-    #[test]
-    fn an_fstab_an_earlier_setup_did_not_read() {
-        let recorded: BTreeSet<String> = ["vda".to_string()].into();
-        let t = crate::config::tests::minimal();
-        let before = Config::parse(&t).unwrap();
-        let mut f = facts();
-        f.mounts = vec![mount("/usb", "ext4", "/dev/sdd1", "8:49")];
-        f.fstab = vec![
-            fstab("UUID=u-sdd1", "/usb", "ext4", "defaults"),
-            fstab("UUID=u-vdb2", "/data", "ext4", "defaults"),
-        ];
-        let (_, all, none) = check_run(&recorded, &before, &f);
-        assert_eq!((all.len(), none.len()), (2, 0), "{all:#?}");
-        f.fstab_unread = true;
-        let (_, refused, again) = check_run(&recorded, &before, &f);
-        assert_eq!((refused, again), (vec![], all.clone()));
-        let t = t.replace(r#""disks""#, r#""asked_all": true, "disks""#);
-        let (_, refused, _) = check_run(&recorded, &Config::parse(&t).unwrap(), &f);
-        assert_eq!(refused, all);
-    }
-
-    /// QA 8, 43: a file system on two devices goes on only where an earlier
-    /// bko-backup did: it looked at the device a mount or fstab names (and
-    /// at no mount of a bcachefs, which names both), vda alone recorded.
-    #[test]
-    fn two_devices_with_an_earlier_setup() {
-        let recorded: BTreeSet<String> = ["vda".to_string()].into();
-        let config = |asked: &str| {
-            let t = crate::config::tests::minimal();
-            Config::parse(&t.replace(r#""disks""#, &format!("{asked}\"disks\""))).unwrap()
-        };
-        let (before, since) = (config(""), config(r#""asked_all": true, "#));
-        for (fstype, devs, mounted, line, ran) in [
-            ("btrfs", ["vda2", "vdb1"], "vda2", None, true),
-            ("btrfs", ["vda2", "vdb1"], "vda2", Some("vda2"), true),
-            ("btrfs", ["vda2", "vdb1"], "vda2", Some("vdb1"), false),
-            ("btrfs", ["vda2", "vdb1"], "vdb1", None, false),
-            ("btrfs", ["sdc1", "vdb1"], "sdc1", None, true),
-            ("btrfs", ["sdc1", "vdb1"], "vdb1", None, false),
-            ("bcachefs", ["vdb1", "vdb2"], "vdb1:/dev/vdb2", None, true),
-            (
-                "bcachefs",
-                ["vdb1", "vdb2"],
-                "vdb1:/dev/vdb2",
-                Some("vdb2"),
-                false,
-            ),
-            (
-                "bcachefs",
-                ["vda2", "vdb1"],
-                "vda2:/dev/vdb1",
-                Some("vdb1"),
-                false,
-            ),
-        ] {
-            let what = format!("{fstype} on {devs:?}, as {mounted}, fstab {line:?}");
-            let mut f = facts();
-            for d in devs {
-                f.members.insert(d.into(), devs.map(String::from).into());
-            }
-            let source = format!("/dev/{mounted}");
-            f.resolve.insert(source.clone(), mounted[..4].into());
-            f.mounts = vec![mount("/data", fstype, &source, "0:61")];
-            f.fstab.clear();
-            if let Some(d) = line {
-                f.fstab = vec![fstab("UUID=u-two", "/data", fstype, "defaults")];
-                f.resolve.insert("UUID=u-two".into(), d.into());
-            }
-            let (_, all, none) = check_run(&recorded, &since, &f);
-            assert_eq!((all.len(), none.len()), (1, 0), "{what}: {all:#?}");
-            let (_, refused, again) = check_run(&recorded, &before, &f);
-            let on = if ran { (vec![], all) } else { (all, vec![]) };
-            assert_eq!((refused, again), on, "{what}");
-        }
     }
 
     #[test]

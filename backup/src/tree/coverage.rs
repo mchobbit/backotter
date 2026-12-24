@@ -97,9 +97,6 @@ pub struct Dev {
     /// The other devices of the imported ZFS pool or the open LVM group it
     /// is in.
     pub with: Vec<String>,
-    /// No setup from before `Config::asked_all` knew of it: a partition of an
-    /// md array or a device-mapper device.
-    pub unasked: bool,
     /// An array of firmware RAID (Intel's, DDF), or their container, which
     /// load can't make.
     pub firmware: bool,
@@ -141,7 +138,8 @@ pub fn devices(layout: &Value) -> Vec<Dev> {
         let pool = volume.as_deref().map(pool_of);
         let pool = pool.and_then(|n| pools.iter().find(|p| p.imported.as_deref() == Some(n)));
         let is = |x: &Value| std::ptr::eq(x, *whole);
-        let unasked = !is(d) && !disks.iter().any(is);
+        // (A disk's partitions are there as long as it is.)
+        let of_a_stack = !is(d) && !disks.iter().any(is);
         let s = |k: &[&str]| d.str_at(k).map(str::to_string);
         let l = |k: &str| -> Vec<String> {
             d.arr_at(&[k])
@@ -184,7 +182,7 @@ pub fn devices(layout: &Value) -> Vec<Dev> {
             empty_pv: empty_pvs.contains(d.get_str("name")?),
             on: match &volume {
                 Some(_) => pool.map(|p| p.on.clone()).unwrap_or_default(),
-                None if unasked => vec![whole.get_str("name")?.to_string()],
+                None if of_a_stack => vec![whole.get_str("name")?.to_string()],
                 None => under(whole.get_str("name")?, &all),
             },
             with: units
@@ -194,7 +192,6 @@ pub fn devices(layout: &Value) -> Vec<Dev> {
                 .filter(|o| Some(**o) != d.get_str("name"))
                 .map(|o| (*o).to_string())
                 .collect(),
-            unasked,
             firmware: d
                 .str_at(&["md", "metadata_version"])
                 .is_some_and(|m| m.starts_with("external:")),
@@ -785,20 +782,9 @@ pub(super) fn way_out(d: &Dev, devs: &[Dev]) -> Result<LeftOut, String> {
 const NO_NAME: &str = "it has no UUID or PARTUUID of its own";
 
 /// Refuses D, which no backup would have, to R: WHY, and what puts it in one
-/// (TODO).  An earlier setup asked about no GELI container, no dm-verity
-/// hash tree and no bcache.
+/// (TODO).
 fn uncovered(d: &Dev, devs: &[Dev], why: String, todo: &str, r: &mut Refusals) {
-    let way_out = way_out(d, devs);
-    if d.unasked
-        || matches!(
-            d.fstype.as_deref(),
-            Some("geli" | "DM_verity_hash" | "bcache")
-        )
-    {
-        r.uncovered_unasked(std::slice::from_ref(&d.name), why, todo, way_out);
-    } else {
-        r.uncovered("uncovered", why, todo, way_out);
-    }
+    r.uncovered("uncovered", why, todo, way_out(d, devs));
 }
 
 /// Whether an entry reads D through the dump's hint.
@@ -966,14 +952,15 @@ pub fn unrecognised(
             ));
             continue;
         }
-        r.uncovered_unasked(
-            std::slice::from_ref(&d.name),
+        uncovered(
+            d,
+            devs,
             format!(
                 "{} holds nothing bko-holt recognises and nothing mounts it, so what may be on it wouldn't be in the backup and a restore would make it empty",
                 shown(d)
             ),
             "",
-            way_out(d, devs),
+            r,
         );
     }
 }
@@ -1029,8 +1016,8 @@ pub fn pools(
             let of = e.get_str("type") == Some("zfs") && pool_of(e.get_str("spec")?) == name;
             e.get_str("file").filter(|f| of && system_mount(f))
         });
-        r.uncovered_unasked(
-            &p.on,
+        r.uncovered(
+            "uncovered",
             format!(
                 "{what} isn't imported, so nothing in it is in the backup and a restore wouldn't bring it back"
             ),
@@ -1214,18 +1201,15 @@ pub fn target(devs: &[Dev], setup: &Setup<'_>, r: &mut Refusals) {
     };
     if let Some(d) = devs
         .iter()
-        .filter(|d| d.uuid.as_deref().is_some_and(|u| same_uuid(u, t)))
-        .min_by_key(|d| d.unasked)
+        .find(|d| d.uuid.as_deref().is_some_and(|u| same_uuid(u, t)))
     {
-        let why = format!(
-            "the backup drive's file system (UUID {t}) is {}, on a recorded disk: it would be in its own backup",
-            d.name
+        r.add(
+            "target_recorded",
+            format!(
+                "the backup drive's file system (UUID {t}) is {}, on a recorded disk: it would be in its own backup",
+                d.name
+            ),
         );
-        if d.unasked {
-            r.add_unasked(std::slice::from_ref(&d.name), "target_recorded", why);
-        } else {
-            r.add("target_recorded", why);
-        }
     }
 }
 

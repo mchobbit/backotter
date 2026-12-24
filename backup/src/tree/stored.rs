@@ -12,8 +12,7 @@
 
 use super::coverage::{self, Out};
 use super::sources::{LabelPool, label_pools, pool_of};
-use super::{Setup, blank, judge, left_out_by, restorable};
-use crate::config::Config;
+use super::{Setup, blank, restorable};
 use bko_holt::json::Value;
 use std::collections::BTreeSet;
 
@@ -64,22 +63,8 @@ fn taken(c: &Value) -> bool {
         && !yes("external_log")
 }
 
-/// `stored` for a run on a machine whose setup wrote CONFIG, of LAYOUT as the
-/// run judges it (`blank::marked`), without those marks.  What the run of a
-/// setup from before `Config::asked_all` only says (`plan_run`; any other is
-/// refused for it) is marked `left_out` too.
-pub fn of_run(layout: &Value, config: &Config) -> Value {
-    let left_out = left_out_by(config);
-    let setup = Setup::with(config, &left_out);
-    let said = judge(layout, &setup).map(|(_, r)| r.unasked_on);
-    let mut l = kept(layout, &setup, &said.unwrap_or_default());
-    if let Value::Obj(top) = &mut l {
-        top.retain(|(k, _)| !blank::MARKS.contains(&k.as_str()));
-    }
-    l
-}
-
-/// LAYOUT, a dump, as a backup made under SETUP keeps it.
+/// LAYOUT, a dump, as a backup made under SETUP keeps it (without the marks
+/// `blank::marked` gave it).
 ///
 /// What is only there while something left out is open (a mapping, an array,
 /// a volume, an imported pool) isn't in it, as it wasn't when setup dumped.
@@ -100,13 +85,8 @@ pub fn of_run(layout: &Value, config: &Config) -> Value {
 /// (its metadata is at its end): the dump says nothing else of it, by which
 /// load would make it.
 /// `storage.topology`, a text for people, stays the dump's.
-pub fn stored(layout: &Value, setup: &Setup<'_>) -> Value {
-    kept(layout, setup, &BTreeSet::new())
-}
-
-/// `stored`, with the devices SAID, which a run only says, marked too.
 #[allow(clippy::too_many_lines, reason = "the layout, list by list")]
-fn kept(layout: &Value, setup: &Setup<'_>, said: &BTreeSet<String>) -> Value {
+pub fn stored(layout: &Value, setup: &Setup<'_>) -> Value {
     let devs = coverage::devices(layout);
     let out = Out::of(layout, &devs, setup);
     let gone: BTreeSet<&str> = devs
@@ -122,6 +102,9 @@ fn kept(layout: &Value, setup: &Setup<'_>, said: &BTreeSet<String>) -> Value {
         out.mount(m.get_str("fstype"), m.get_str("source"), dev.or(hint))
     };
     let mut l = layout.clone();
+    if let Value::Obj(top) = &mut l {
+        top.retain(|(k, _)| !blank::MARKS.contains(&k.as_str()));
+    }
     // `/` stays in the tree whatever the config says (`drop_left_out`).
     let mut sources = layout.arr_at(SOURCES).iter();
     if sources.any(|s| s.get_str("path") == Some("/") && mounted(s)) {
@@ -155,8 +138,7 @@ fn kept(layout: &Value, setup: &Setup<'_>, said: &BTreeSet<String>) -> Value {
         .filter(|d| coverage::old_pool(d, &pools))
         .map(|d| d.name.as_str())
         .collect();
-    let marked =
-        |d: &str| unnamed.contains(d) || old.contains(d) || said.contains(d) || left(Some(d));
+    let marked = |d: &str| unnamed.contains(d) || old.contains(d) || left(Some(d));
     let stays = devs.iter().filter(|d| d.mounted && !marked(&d.name));
     let stays = coverage::beneath(&devs, stays);
     let lost = coverage::beneath(&devs, devs.iter().filter(|d| marked(&d.name)));

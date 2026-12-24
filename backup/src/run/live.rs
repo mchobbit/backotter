@@ -8,7 +8,6 @@
 //! (steps 8, 10).
 
 use super::{Host, Paths, Start, TargetRoom, busy};
-use crate::config::Config;
 use crate::exit::{Exit, Stop};
 use crate::store::Machine;
 use crate::tree::blank::{self, Look};
@@ -480,18 +479,6 @@ impl Host for System {
         let (said, refused) = others::check(&coverage::recorded_disks(layout), setup, &f);
         other_disk(&refused)?;
         Ok(said)
-    }
-
-    fn others_run(
-        &mut self,
-        layout: &Value,
-        config: &Config,
-    ) -> Result<(Vec<String>, Vec<String>), Stop> {
-        let f = facts::gather().map_err(|e| Stop::new(Exit::Failed, "facts", e))?;
-        let recorded = coverage::recorded_disks(layout);
-        let (said, refused, again) = others::check_run(&recorded, config, &f);
-        other_disk(&refused)?;
-        Ok((said, again))
     }
 
     fn root_meta(&self) -> Result<Value, String> {

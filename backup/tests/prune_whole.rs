@@ -298,7 +298,7 @@ fn target(t: &Test, target: &str, more: &str) {
         &t.paths.state.join("config.json"),
         format!(
             r#"{{"format": "bko-backup-config", "schema": 1, "target": {target},
-                "repository_id": "{repo_id}", "disks": ["QM00001"]{more}}}"#
+                "repository_id": "{repo_id}", "disks": ["QM00001"], "asked_all": true{more}}}"#
         )
         .as_bytes(),
     );

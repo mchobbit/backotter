@@ -43,7 +43,6 @@ pub mod prepare;
 use crate::config::{Config, LeftOut, LeftOutId, Target};
 use crate::exit::{Exit, Stop};
 use bko_holt::json::Value;
-use bko_holt::report::system_mount;
 
 /// Where the tree is built, in the tool's namespace.
 pub const TREE_DIR: &str = "/run/bko-backup/tree";
@@ -124,13 +123,8 @@ pub struct Setup<'a> {
 
 impl<'a> Setup<'a> {
     pub fn of(c: &'a Config) -> Self {
-        Self::with(c, &c.left_out)
-    }
-
-    /// Config C's, with `LEFT_OUT` for what it leaves out.
-    pub fn with(c: &'a Config, left_out: &'a [LeftOut]) -> Self {
         Setup {
-            left_out,
+            left_out: &c.left_out,
             target_uuid: match &c.target {
                 Target::Local { uuid } => Some(uuid.as_str()),
                 Target::Rest { .. } => None,
@@ -146,16 +140,14 @@ impl<'a> Setup<'a> {
     }
 
     /// The entries that name device D: by its UUID, its partition's PARTUUID,
-    /// or for a ZFS vdev its pool's GUID.  An earlier setup's (`left_out_by`)
-    /// names nothing that setup didn't know of.
+    /// or for a ZFS vdev its pool's GUID.
     pub fn naming<'d>(&self, d: &'d coverage::Dev) -> impl Iterator<Item = &'a LeftOut> + 'd
     where
         'a: 'd,
     {
         let same = |a: Option<&String>, b: &str| a.is_some_and(|a| a.eq_ignore_ascii_case(b));
-        let earlier = |l: &LeftOut| l.path.as_deref() == Some("/");
         self.left_out.iter().filter(move |l| match &l.id {
-            LeftOutId::Uuid(u) => same(d.uuid.as_ref(), u) && !(d.unasked && earlier(l)),
+            LeftOutId::Uuid(u) => same(d.uuid.as_ref(), u),
             LeftOutId::Partuuid(p) | LeftOutId::Held { partuuid: p, .. } => {
                 same(d.partuuid.as_ref(), p)
             }
@@ -237,10 +229,6 @@ pub struct Refusals {
     pub list: Vec<(&'static str, String)>,
     /// Those of them setup can leave out.
     pub items: Vec<Item>,
-    /// The texts of those no run was refused for before `Config::asked_all`.
-    pub unasked: Vec<String>,
-    /// The devices, by kernel name, that these are about.
-    pub unasked_on: std::collections::BTreeSet<String>,
 }
 
 /// Something on a recorded disk that no backup would have, and that setup
@@ -314,33 +302,6 @@ impl Refusals {
         }
     }
 
-    /// `uncovered`, of what is on devices ON, which a setup from before
-    /// `Config::asked_all` never asked about: its runs only say it
-    /// (`plan_run`).
-    pub fn uncovered_unasked(
-        &mut self,
-        on: &[String],
-        why: String,
-        todo: &str,
-        way_out: Result<LeftOut, String>,
-    ) {
-        self.since(on, |r| r.uncovered("uncovered", why, todo, way_out));
-    }
-
-    /// `add`, of the same.
-    pub fn add_unasked(&mut self, on: &[String], code: &'static str, text: String) {
-        self.since(on, |r| r.add(code, text));
-    }
-
-    /// REFUSE, what it adds put in `unasked` too.
-    fn since(&mut self, on: &[String], refuse: impl FnOnce(&mut Self)) {
-        self.unasked_on.extend(on.iter().cloned());
-        let n = self.list.len();
-        refuse(self);
-        let new = self.list[n..].iter().map(|(_, t)| t.clone());
-        self.unasked.extend(new);
-    }
-
     /// Ok when there is none; else one Stop (exit 3) with the first's code
     /// and every reason.
     ///
@@ -385,47 +346,6 @@ pub fn plan(layout: &Value, setup: &Setup<'_>) -> Result<Plan, Stop> {
     let (plan, r) = judge(layout, setup)?;
     r.result()?;
     Ok(plan)
-}
-
-/// `plan` for a run on a machine whose setup wrote CONFIG.  With one from
-/// before `Config::asked_all`, a run goes on where it did then, and each
-/// thing it would be refused for now is returned as a line, with what to do.
-/// A run that was refused then is, for all of it.
-///
-/// # Errors
-///
-/// `plan`'s.
-pub fn plan_run(layout: &Value, config: &Config) -> Result<(Plan, Vec<String>), Stop> {
-    let left_out = left_out_by(config);
-    let (plan, r) = judge(layout, &Setup::with(config, &left_out))?;
-    if config.asked_all || r.list.iter().any(|(_, t)| !r.unasked.contains(t)) {
-        r.result()?;
-        return Ok((plan, Vec::new()));
-    }
-    let again = r.unasked.into_iter().map(|l| {
-        if l.contains("run setup again") {
-            l
-        } else {
-            format!("run `bko-backup setup` again, which hasn't asked about this yet: {l}")
-        }
-    });
-    Ok((plan, again.collect()))
-}
-
-/// What a run leaves out by CONFIG.  Before `Config::asked_all` a file system
-/// left out by its UUID was, wherever the system had come to mount it.  With
-/// such a config it still is, and the run says so (`Out::in_use`): its entry
-/// is as of one at `/`, where setup leaves out nothing, so that
-/// `coverage::unlike` finds no other use of it.
-pub fn left_out_by(config: &Config) -> Vec<LeftOut> {
-    let mut left_out = config.left_out.clone();
-    let seen = |l: &LeftOut| l.path.as_deref().is_some_and(system_mount);
-    for l in &mut left_out {
-        if !config.asked_all && matches!(l.id, LeftOutId::Uuid(_)) && !seen(l) {
-            l.path = Some("/".into());
-        }
-    }
-    left_out
 }
 
 /// `plan` for setup, which stops too on what a restore would be refused
@@ -534,9 +454,7 @@ fn drop_left_out(
         }
         let what = format!("{} ({} {})", e.path, e.fstype, e.source);
         if out.in_use(&e.path) {
-            // (Its device is left out.)
-            r.add_unasked(
-                &[],
+            r.add(
                 "uncovered",
                 format!(
                     "{what} is in what setup left out, but the system uses it now: run setup again, to back it up"
@@ -1488,7 +1406,7 @@ pub(crate) mod tests {
             let (d, _) = devs.find(|(d, _)| d.get_str("name") == Some(name)).unwrap();
             assert_eq!(d.get("partition_table"), Some(&Value::Null), "{dev}");
             let zeros = blank::marked(l.clone(), &mut |_| blank::Look::Blank);
-            assert_eq!(stored::stored(&zeros, &NONE), zeros);
+            assert_eq!(stored::stored(&zeros, &NONE), l);
         }
         // A disk with no partitions yet.
         let mut l = corpus("debian13-4kn");
@@ -1902,233 +1820,6 @@ pub(crate) mod tests {
             target_uuid: None,
         };
         assert_eq!(uncovered(&l, &view).unwrap(), []);
-    }
-
-    /// A config.json with KEYS: as a setup from before `asked_all` wrote it,
-    /// and as one since does.
-    fn configs(keys: &str) -> [Config; 2] {
-        ["", r#""asked_all": true, "#].map(|asked| {
-            let t = crate::config::tests::minimal();
-            Config::parse(&t.replace(r#""disks""#, &format!("{keys}{asked}\"disks\""))).unwrap()
-        })
-    }
-
-    /// QA 2, 10: an update stops no backup that worked: with a config.json
-    /// from before setup asked about them, a run that finds a partition
-    /// bko-holt recognises nothing on, or a pool that isn't imported, goes on
-    /// and says what to do.  A run of one set up since is refused, as every
-    /// run is for what setup always asked about, with all there is then.
-    #[test]
-    fn runs_of_an_earlier_setup_go_on() {
-        let [before, since] = configs("");
-        let base = corpus("chimera-zfs");
-        let with = |parts: &[String]| {
-            let mut l = base.clone();
-            add(&mut l, PARTS, &format!("[{}]", parts.join(",")));
-            let labels = &["storage", "zfs", "pools_from_labels"];
-            add(
-                &mut l,
-                labels,
-                &format!("[{}]", label("tank", "77", 1, "vda22")),
-            );
-            l
-        };
-        let member = r#"{"type": "zfs_member", "usage": "filesystem", "uuid": "77"}"#;
-        let parts = [part(21, DATA, "null", ""), part(22, DATA, member, "")];
-        let l = with(&parts);
-        let (p, again) = plan_run(&l, &before).unwrap();
-        assert_eq!(p, plan(&base, &NONE).unwrap());
-        let unknown = format!("vda21 (type {DATA}, 32 KiB) holds nothing bko-holt recognises");
-        for (line, what) in again
-            .iter()
-            .zip([unknown.as_str(), "ZFS pool tank (on vda22) isn't imported"])
-        {
-            assert!(
-                line.starts_with(&format!(
-                    "run `bko-backup setup` again, which hasn't asked about this yet: {what}"
-                )),
-                "{line}"
-            );
-        }
-        assert_eq!(again.len(), 2, "{again:?}");
-        // The restore asks about both.  (A look at them adds nothing.)
-        let kept = stored::of_run(&l, &before);
-        assert_eq!(marked_in(&kept), ["vda21", "vda22"]);
-        let looked = blank::marked(l.clone(), &mut |_| blank::Look::Unknown);
-        assert_eq!(stored::of_run(&looked, &before), kept);
-        let s = plan_run(&l, &since).unwrap_err();
-        assert_eq!((s.exit, s.code), (Exit::Refused, "uncovered"));
-        assert_eq!(s.text.lines().count(), 2, "{}", s.text);
-        assert_eq!(
-            plan_run(&base, &since).unwrap(),
-            (plan(&base, &NONE).unwrap(), vec![])
-        );
-        // What setup always asked about.
-        let l = with(
-            &[
-                parts,
-                [part(23, DATA, &fs("ntfs", "01D8"), ""), String::new()],
-            ]
-            .concat()[..3],
-        );
-        let s = plan_run(&l, &before).unwrap_err();
-        assert!(
-            s.text
-                .starts_with("vda23 (ntfs, UUID 01D8) is on a recorded disk"),
-            "{}",
-            s.text
-        );
-        assert_eq!(s.text.lines().count(), 3, "{}", s.text);
-    }
-
-    /// Debian's layout with an md array on vda21 whose md7p1 is PARTITION.
-    fn partition_of_an_array(partition: &str) -> Value {
-        let mut l = corpus("debian13-4kn");
-        let md = r#"{"type": "linux_raid_member", "usage": "raid", "uuid": "md-1"}"#;
-        let member = part(21, DATA, md, r#""md7""#);
-        add(&mut l, PARTS, &format!("[{member}]"));
-        let array = format!(
-            r#"[{{"name": "md7", "path": "/dev/md7", "kind": "md", "slaves": ["vda21"], "holders": [], "links": [],
-                "mounted_at": [], "content": null, "partition_table": {{"type": "gpt"}}, "partitions": [{partition}]}}]"#
-        );
-        add(&mut l, &["storage", "md_arrays"], &array);
-        l
-    }
-
-    /// QA 10: the same for what an earlier setup didn't look at: a partition
-    /// of an md array, a GELI container, a dm-verity hash tree, a bcache.
-    #[test]
-    fn what_an_earlier_setup_did_not_look_at() {
-        let [before, since] = configs("");
-        let plain = plan(&corpus("debian13-4kn"), &NONE).unwrap();
-        for (ty, usage, on_a_disk) in [
-            ("ext4", "filesystem", true),
-            ("ntfs", "filesystem", true),
-            ("crypto_LUKS", "crypto", true),
-            ("LVM2_member", "raid", true),
-            ("geli", "crypto", false),
-            ("DM_verity_hash", "crypto", false),
-            ("bcache", "other", false),
-        ] {
-            let held = format!(r#"{{"type": "{ty}", "usage": "{usage}", "uuid": "u-1"}}"#);
-            let mut disk = corpus("debian13-4kn");
-            add(
-                &mut disk,
-                PARTS,
-                &format!("[{}]", part(21, DATA, &held, "")),
-            );
-            let array = partition_of_an_array(&part(31, DATA, &held, "").replace("vda31", "md7p1"));
-            for (l, dev, asked) in [(disk, "vda21", on_a_disk), (array, "md7p1", false)] {
-                let what = format!("{dev} ({ty}, UUID u-1)");
-                let refused = |c: &Config| {
-                    let s = plan_run(&l, c).unwrap_err();
-                    assert_eq!((s.exit, s.code), (Exit::Refused, "uncovered"), "{what}");
-                    assert!(s.text.contains(&what), "{what}: {}", s.text);
-                };
-                refused(&since);
-                if asked {
-                    refused(&before);
-                    continue;
-                }
-                let (p, again) = plan_run(&l, &before).unwrap();
-                assert_eq!(p.entries, plain.entries, "{what}");
-                assert_eq!(again.len(), 1, "{what}: {again:?}");
-                assert!(
-                    again[0].starts_with(
-                        "run `bko-backup setup` again, which hasn't asked about this yet: "
-                    ) && again[0].contains(&what),
-                    "{what}: {again:?}"
-                );
-                assert_eq!(marked_in(&stored::of_run(&l, &before)), [dev], "{what}");
-            }
-        }
-    }
-
-    /// QA 22: what an earlier setup left out by its UUID or name stays out
-    /// where the system has come to use it, as in the runs before the
-    /// update.  They go on, say what isn't in the backup and what to do, and
-    /// a restore asks about it.
-    #[test]
-    fn what_an_earlier_setup_left_out_stays_out() {
-        let mut disk = corpus("debian13-4kn");
-        let home = part(21, DATA, &fs("ext4", "e-1"), "");
-        add(&mut disk, PARTS, &format!("[{home}]"));
-        system_mounts(&mut disk, "vda21", "ext4", "/home");
-        for (l, entry, what) in [
-            (disk, r#""uuid": "E-1""#, "/home (ext4 /dev/vda21)"),
-            (
-                corpus("void-zbm-enc"),
-                r#""dataset": "zroot/home""#,
-                "/home (zfs zroot/home)",
-            ),
-        ] {
-            let left_out = format!(r#""left_out": [{{{entry}, "path": "/data"}}], "#);
-            let [before, since] = configs(&left_out);
-            let (p, again) = plan_run(&l, &before).unwrap();
-            let mut rest = plan(&l, &NONE).unwrap().entries;
-            rest.retain(|e| e.path != "/home");
-            assert_eq!(p.entries, rest);
-            assert_eq!(
-                again,
-                [format!(
-                    "{what} is in what setup left out, but the system uses it now: run setup again, to back it up"
-                )]
-            );
-            assert!(
-                p.said
-                    .contains(&format!("{what}: left out by setup: not in the backup, and a restore doesn't bring it back")),
-                "{:?}",
-                p.said
-            );
-            let kept = stored::of_run(&l, &before);
-            let sources = kept.arr_at(&["storage", "backup_sources"]);
-            assert!(sources.iter().all(|s| s.get_str("path") != Some("/home")));
-            let s = plan_run(&l, &since).unwrap_err();
-            assert_eq!((s.exit, s.code), (Exit::Refused, "uncovered"), "{what}");
-            // Where setup saw it: nothing to say.
-            let [before, _] = configs(&left_out.replace("/data", "/home"));
-            let (p, again) = plan_run(&l, &before).unwrap();
-            assert_eq!((p.entries, again), (rest, Vec::new()));
-        }
-        // One it didn't look at stays in the backup, as it was then.
-        let p = part(31, DATA, &fs("ext4", "e-1"), "")
-            .replace("vda31", "md7p1")
-            .replace(r#""mounted_at": []"#, r#""mounted_at": ["/home"]"#);
-        let mut l = partition_of_an_array(&p);
-        system_mounts(&mut l, "md7p1", "ext4", "/home");
-        let [before, _] = configs(r#""left_out": [{"uuid": "e-1", "path": "/data"}], "#);
-        let all = plan(&l, &NONE).unwrap().entries;
-        assert!(all.iter().any(|e| e.path == "/home"));
-        let (p, again) = plan_run(&l, &before).unwrap();
-        assert_eq!((p.entries, again), (all, Vec::new()));
-        assert_eq!(stored::of_run(&l, &before), l);
-    }
-
-    /// The backup drive on a partition of a recorded array: an earlier
-    /// setup's run went on, and does.
-    #[test]
-    fn the_target_where_an_earlier_setup_did_not_look() {
-        let target = fs("ext4", "1b2c3d4e-0000-4000-8000-000000000001");
-        let on = |dev: &str| {
-            part(31, DATA, &target, "")
-                .replace("vda31", dev)
-                .replace(r#""mounted_at": []"#, r#""mounted_at": ["/run/x"]"#)
-        };
-        let why = "on a recorded disk: it would be in its own backup";
-        let [before, since] = configs("");
-        let array = partition_of_an_array(&on("md7p1"));
-        let (_, again) = plan_run(&array, &before).unwrap();
-        assert_eq!(again.len(), 1, "{again:?}");
-        assert!(again[0].contains("is md7p1") && again[0].ends_with(why));
-        assert_eq!(
-            plan_run(&array, &since).unwrap_err().code,
-            "target_recorded"
-        );
-        let mut disk = corpus("debian13-4kn");
-        add(&mut disk, PARTS, &format!("[{}]", on("vda31")));
-        for c in [&before, &since] {
-            assert_eq!(plan_run(&disk, c).unwrap_err().code, "target_recorded");
-        }
     }
 
     /// QA 10: a partition whose start is all zeros holds nothing: said, and

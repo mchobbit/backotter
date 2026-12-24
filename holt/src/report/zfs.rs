@@ -779,6 +779,18 @@ pub fn zfs_section(
         .build()
 }
 
+/// How `unimported_pool_warnings`' text for label record L begins: its
+/// devices and its name.  bko-backup knows it by that, for a pool its setup
+/// left out.
+pub fn unimported_pool_words(l: &Value) -> String {
+    let on: Vec<&str> = l.arr_at(&["member_devices"]).iter().filter_map(Value::as_str).collect();
+    let on = if on.is_empty() { "a disk".to_string() } else { on.join(", ") };
+    match l.get_str("name").filter(|n| !n.is_empty()) {
+        Some(n) => format!("ZFS: the labels on {on} have the pool {n} "),
+        None => format!("ZFS: the labels on {on} have a pool of no name "),
+    }
+}
+
 /// The pools whose labels are on the disks but that weren't imported, as
 /// far as the dump knows (ZFS, its section; DM, its dm devices): load refuses
 /// the dump for each (`commands::unimported_pools`, the test it uses itself),
@@ -794,10 +806,6 @@ pub(crate) fn unimported_pool_warnings(sys: &Sys, zfs: &Value, dm: &[Value], sai
         if on.iter().any(|d| said.iter().any(|s| s == d)) {
             continue;
         }
-        let pool = match l.get_str("name").filter(|n| !n.is_empty()) {
-            Some(n) => format!("the pool {n}"),
-            None => "a pool of no name".to_string(),
-        };
         // (POOL_STATE_EXPORTED, POOL_STATE_DESTROYED.)
         let (state, option) = match l.get("state").and_then(Value::as_u64) {
             Some(1) => ("exported", ""),
@@ -813,8 +821,8 @@ pub(crate) fn unimported_pool_warnings(sys: &Sys, zfs: &Value, dm: &[Value], sai
         let guid = l.get_str("pool_guid").filter(|g| crate::sys::is_pool_id(g));
         sys.warn_refused(
             format!(
-                "ZFS: the labels on {} have {pool} {state}, {why} none of its settings or datasets; bko-holt load refuses this dump: {}if the pool is this system's, import it (`zpool import{option}{}`), else {}, then dump and back up again",
-                if on.is_empty() { "a disk".to_string() } else { on.join(", ") },
+                "{}{state}, {why} none of its settings or datasets; bko-holt load refuses this dump: {}if the pool is this system's, import it (`zpool import{option}{}`), else {}, then dump and back up again",
+                unimported_pool_words(l),
                 if listed { "" } else { "make zpool work; " },
                 guid.map_or(String::new(), |g| format!(" {g}")),
                 if exclude {

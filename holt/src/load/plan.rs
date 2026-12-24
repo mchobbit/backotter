@@ -1233,9 +1233,7 @@ fn check_listed(
         let rows = || super::status::rows(given, opts, sys).0;
         would_run(layout, opts, sys, &system, &mapping, &built, rows).writes
     };
-    let left_out = super::left_out::problems(layout, opts, sys, &system, &mapping, writes);
-    problems.retain(|p| !super::left_out::asks_for(layout, opts, &left_out, p));
-    problems.extend(left_out);
+    problems.extend(super::left_out::problems(layout, opts, sys, &system, &mapping, writes));
     problems.extend(lvm_problem(sys, layout));
     problems.extend(thin_problems(sys, layout));
     // `--only restore` and `--only boot` write into whatever is mounted at

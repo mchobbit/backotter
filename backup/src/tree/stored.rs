@@ -14,6 +14,7 @@ use super::{Setup, blank, restorable};
 use crate::config::LeftOutId;
 use bko_holt::json::Value;
 use bko_holt::load;
+use bko_holt::report::unimported_pool_words;
 use std::collections::BTreeSet;
 
 const SOURCES: &[&str] = &["storage", "backup_sources"];
@@ -137,12 +138,13 @@ pub fn stored(layout: &Value, setup: &Setup<'_>) -> Value {
         let mut on = pvs.filter_map(|p| p.get_str("device")).peekable();
         on.peek().is_some() && on.all(|d| left(Some(d)))
     });
-    drop_from(&mut l, LABELS, &|p| {
+    let pool_out = |p: &Value| {
         let on = p.arr_at(&["member_devices"]);
         let has = |dev: &String| on.iter().any(|d| d.as_str() == Some(dev));
         let it = |q: &LabelPool| p.get_str("name") == Some(&q.name) && q.on.iter().all(has);
         out.labels.iter().any(it)
-    });
+    };
+    drop_from(&mut l, LABELS, &pool_out);
     for at in [POOLS, DATASETS] {
         let name = |v: &Value| v.get_str("name").map(|n| pool_of(n).to_string());
         drop_from(&mut l, at, &|v| {
@@ -173,7 +175,11 @@ pub fn stored(layout: &Value, setup: &Setup<'_>) -> Value {
     let refused = load::refusals_warned(&l);
     let mut over = load::refusals_warned(layout);
     over.retain(|w| !refused.contains(w));
-    let is_over = |w: Option<&str>| w.is_some_and(|w| over.iter().any(|o| o == w));
+    let pools = layout.arr_at(LABELS).iter().filter(|p| pool_out(p));
+    let pools: Vec<String> = pools.map(unimported_pool_words).collect();
+    let is_over = |w: Option<&str>| {
+        w.is_some_and(|w| over.iter().any(|o| o == w) || pools.iter().any(|p| w.starts_with(p)))
+    };
     drop_from(&mut l, &["warnings"], &|w| is_over(w.as_str()));
     drop_from(&mut l, &["restore_refused"], &|r| {
         is_over(r.get_str("text"))

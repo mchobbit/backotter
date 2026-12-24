@@ -986,6 +986,29 @@ fn what_was_left_out_is_asked_about_with_pools_too() {
     assert_eq!(about_vdc(&["--accept-empty", "/dev/vdc"]), [""; 0]);
 }
 
+/// An exported pool with the imported one's name isn't in bko-backup's list
+/// (its setup passes it over), so the question about the whole disk doesn't
+/// name it: it keeps its own, whatever is said to the other.
+#[test]
+fn an_old_pool_is_asked_about_beside_what_was_left_out() {
+    use crate::load::codes::ProblemCode::{OnlyCopy, ZfsStalePool};
+    let (src, mut v) = zfs_stale_dump(true);
+    v.at_mut(&["storage"]).unwrap().put("left_out", vec!["/data"]);
+    let vdb = std::fs::read(src.p("/dev/vdb")).unwrap();
+    let t = zfs_stale_rescue(&src, "rescue-left-out-old-pool", &vdb);
+    let (disk, pool) = (["--accept-empty", "/dev/vdd"], ["--accept-empty", "vdb1"]);
+    for (answers, asked) in [
+        (vec![], vec![ZfsStalePool, OnlyCopy]),
+        (disk.to_vec(), vec![ZfsStalePool]),
+        (pool.to_vec(), vec![OnlyCopy]),
+        ([disk, pool].concat(), vec![]),
+    ] {
+        let (p, _) = zfs_stale_plan(&v, &t, &answers);
+        let on_it = p.iter().filter(|p| p.str_field("target") == Some("vdd"));
+        assert_eq!(on_it.map(|p| p.code).collect::<Vec<_>>(), asked, "{answers:?}");
+    }
+}
+
 /// QA 22: a pool `tank` exported (GUID 900) on vdb, which --only-disk
 /// keeps, and another `tank` imported (GUID 555) on vdc, which it leaves
 /// out: the other goes with its disk, volume and mount, the exported one

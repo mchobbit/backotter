@@ -691,6 +691,32 @@ fn a_target_that_isnt_blank_is_asked_about_where_something_was_left_out() {
     assert_eq!(on(&v, &t, &[]), [""; 0]);
 }
 
+/// A file system nothing mounted that isn't in that list keeps its own
+/// question, as the disk's doesn't name it; one that is in it is marked, and
+/// has the disk's alone.
+#[test]
+fn what_the_list_has_not_is_asked_about_beside_the_disk() {
+    let img = mbr_disk(&ext4(0x77, "photos"));
+    let src = machine("left-out-beside", "", "");
+    src.disk("sdk", "8:160", &img, 512)
+        .partition("sdk", "sdk1", "8:161", 1, START, SECTORS, &img);
+    let mut v = run(&src, true, FakeRunner::default());
+    v.at_mut(&["storage"]).unwrap().put("left_out", vec!["/data"]);
+    let mut listed = v.clone();
+    let sdk = listed.at_mut(&["storage", "disks"]).and_then(Value::as_array_mut).unwrap();
+    let sdk = sdk.iter_mut().find(|d| d.get_str("name") == Some("sdk")).unwrap();
+    sdk.at_mut(&["partitions", "0"]).unwrap().put("left_out", true);
+    let t = rescue_of(&src, "rescue-left-out-beside", &img);
+    let on = |v: &Value, extra: &[&str]| -> Vec<String> {
+        let p = only_copy(v, &t, &[&["--accept-empty", "/dev/vdb"], extra].concat());
+        p.iter().filter_map(|p| p.str_field("dev").map(str::to_string)).collect()
+    };
+    assert_eq!(on(&v, &[]), ["sdk1", "/dev/vdc"]);
+    assert_eq!(on(&v, &["--accept-empty", "/dev/vdc"]), ["sdk1"]);
+    assert_eq!(on(&v, &["--accept-empty", "/dev/vdc", "--accept-empty", "sdk1"]), [""; 0]);
+    assert_eq!(on(&listed, &[]), ["/dev/vdc"]);
+}
+
 // ---- rank 6: only_copy for closed containers and for filesystems on md
 // or LUKS (audit crypto-1; list A item 8, A27's md and LUKS exclusions) --
 

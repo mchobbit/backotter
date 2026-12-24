@@ -26,7 +26,7 @@ pub use sources::{
 };
 pub(crate) use zfs::unimported_pool_warnings;
 use zfs::zfs_json;
-pub use zfs::{parse_zpool_status_text, zfs_section, zfs_tools_json};
+pub use zfs::{parse_zpool_status_text, unimported_pool_words, zfs_section, zfs_tools_json};
 
 pub const FORMAT: &str = "bko-holt";
 /// Earlier dumps, made before bko-laydump became bko-holt dump: the same

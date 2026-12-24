@@ -1810,6 +1810,28 @@ pub(crate) mod tests {
                 p.said,
                 ["ZFS pool tank (on vda21): left out by setup: a restore doesn't bring it back"]
             );
+            // The dump's warning of it goes with it, not another pool's.
+            let mut l = l;
+            let warning = |on: &str| {
+                format!(
+                    "ZFS: the labels on {on} have the pool tank exported, and it isn't imported here, so the dump records none of its settings or datasets; bko-holt load refuses this dump: import it"
+                )
+            };
+            let both = [warning("vda21"), warning("vdb1")];
+            l.put("warnings", both.to_vec());
+            let marks = both
+                .iter()
+                .map(|t| bko_holt::json::Obj::new().set("text", t.as_str()).build());
+            l.put("restore_refused", marks.collect::<Vec<_>>());
+            let kept = stored::stored(&l, &view);
+            let texts = |v: &Value| {
+                let marks = v.arr_at(&["restore_refused"]).iter();
+                let marks = marks.filter_map(|r| r.get_str("text"));
+                let warned = v.arr_at(&["warnings"]).iter().filter_map(Value::as_str);
+                warned.chain(marks).map(str::to_string).collect::<Vec<_>>()
+            };
+            assert_eq!(texts(&kept), [both[1].as_str(); 2]);
+            assert_eq!(texts(&stored::stored(&l, &NONE)).len(), 4);
             // A destroyed one; a spare's label, of no pool.
             let l = with(&label("tank", "77", 2, "vda21"));
             assert_eq!(plan(&l, &NONE).unwrap_err().code, "uncovered");

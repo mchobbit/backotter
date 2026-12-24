@@ -1688,12 +1688,14 @@ fn md_array(version: &str) -> String {
 /// What the refusal of two halves says to do, where DEV was written to last.
 fn md_without(dev: &str, other: &str) -> String {
     format!(
-        "{dev} was written to last: back up from {dev} without {other} (no --disk for it, or disconnect it), as both are copies of one disk of this machine"
+        "{dev} was written to last: back up from {dev} without {other} (no --disk for it, or disconnect it): make sure that this machine runs on that one (lsblk in the running system shows which), or back up the running system"
     )
 }
 
-/// The same where that can't be told.
-const MD_EITHER: &str = "which was written to last can't be told: back up from one of them without the other (no --disk for it, or disconnect it), as both are copies of one disk of this machine: either will do if it runs on that array, else take the one it runs on (lsblk in the running system shows which)";
+/// The same where that can't be told, and where they are the same in all that
+/// tells.
+const MD_UNTOLD: &str = "which was written to last can't be told: back up from the one this machine runs on now (lsblk in the running system shows which) without the other (no --disk for it, or disconnect it), or back up the running system";
+const MD_EITHER: &str = "nothing tells them apart: back up from /dev/vda or /dev/vdb without the other (no --disk for it, or disconnect it): either will do if this machine runs on that array, else take the one it runs on (lsblk in the running system shows which), or back up the running system";
 
 /// Opens the disk D, whose bytes are IMG, alone: as a plain disk, with all
 /// that is on it, and a note that it is a half.
@@ -1906,7 +1908,7 @@ fn a_disk_with_an_old_raid1_superblock_opens_as_the_disk_it_is() {
 
 /// The refusal says which disk to back up from, and that one alone opens: to
 /// start the array and shut it down again, as it said before, changed nothing
-/// on a good one.
+/// on a good one.  By the clock alone it named an old one.
 #[test]
 fn the_half_to_back_up_from_is_the_one_written_to_last() {
     use crate::probe::md::sample;
@@ -1925,21 +1927,21 @@ fn the_half_to_back_up_from_is_the_one_written_to_last() {
                 Some(1),
             ),
             (
+                "the same, with the clock behind since",
+                (on, 31, new),
+                (&[0xffff, 1][..], 40, old),
+                None,
+            ),
+            (
                 "the system ran off vda, and mdadm started vdb alone",
                 (on, 40, new),
                 (&[0xffff, 1][..], 44, old),
-                Some(0),
+                None,
             ),
             (
                 "the system ran off vda, and no array was started",
                 (on, 40, new),
                 (on, 40, old),
-                Some(0),
-            ),
-            (
-                "the third is away",
-                (&[0, 1, 2][..], 40, old),
-                (&[0, 1, 2][..], 40, old),
                 None,
             ),
         ] {
@@ -1954,7 +1956,7 @@ fn the_half_to_back_up_from_is_the_one_written_to_last() {
             let (code, text) = refusal(&open(&f, &opts(&["vda", "vdb"], &[])).1);
             let what = format!("{what}, {version}: {text}");
             assert_eq!(code, "md_unhandled", "{what}");
-            let way = named.map_or(MD_EITHER, |i: usize| &last[i]);
+            let way = named.map_or(MD_UNTOLD, |i: usize| &last[i]);
             assert!(text.ends_with(&format!("; {way}")), "{way}: {what}");
             for (i, (d, img)) in disks.iter().enumerate() {
                 if named.is_none_or(|n| n == i) {
@@ -1976,16 +1978,61 @@ fn the_half_to_back_up_from_is_the_one_written_to_last() {
                 let f = md_of_disks(&disks, "");
                 let (code, text) = refusal(&open(&f, &opts(&["vda", "vdb"], &[])).1);
                 assert_eq!(code, "two_roots", "{version}: {text}");
+                let (untold, way) = MD_UNTOLD.split_once(": ").unwrap();
                 let why = format!(
-                    "{half_is} is marked as a disk of a {}), but {lost_is} isn't, or its md superblock is damaged; {half_is} was written to last)",
+                    "{half_is} is marked as a disk of a {}), but {lost_is} isn't, or its md superblock is damaged; {untold})",
                     md_array(version)
                 );
                 assert!(text.contains(&why), "{why}: {text}");
-                let way = md_without(half_is, lost_is);
-                let (_, way) = way.split_once(": ").unwrap();
                 assert!(text.ends_with(way), "{way}: {version}: {text}");
             }
         }
+    }
+}
+
+/// A disk that lists bad blocks, where a write failed and it has old data, and
+/// one that is still being rebuilt: either would do, the refusal said, or
+/// nothing, and alone their notes were those of a whole one, or of an old use.
+#[test]
+fn a_half_that_lacks_something_is_said_to() {
+    use crate::probe::md::sample;
+    let on: &[u16] = &[0, 1];
+    // (As metadata 0.90 has it, a spare; an array's first sync, from its first
+    // disk, that was stopped.)
+    let spare: &[u16] = &[0, 0xffff];
+    let half = "opened as a disk of its own; if this machine runs on that array, the backup is of one half of it, maybe an old or incomplete one, which";
+    let own = "the partitions it shows are taken as its own";
+    for (version, roles, at, bits, is, note) in [
+        ("1.0", on, 8, 8, "a disk with bad blocks", half),
+        ("1.0", on, 8, 2, "an unfinished copy", half),
+        ("1.0", on, 209, 0, "an unfinished copy", half),
+        ("0.90", spare, 0, 0, "a spare or an unfinished copy", own),
+    ] {
+        let img = |no: u32| {
+            let mut img = md_half(version, no);
+            sample::mark(&mut img, version, no, roles, 40, sample::UPDATED);
+            if at == 209 {
+                sample::edit(&mut img, version, |sb| sb[at..216].fill(0));
+            } else if no == 1 {
+                sample::edit(&mut img, version, |sb| sb[at] |= bits);
+            }
+            img
+        };
+        let disks = [("/dev/vda", img(0)), ("/dev/vdb", img(1))];
+        let f = md_of_disks(&disks, "linux_raid_member");
+        let (code, text) = refusal(&open(&f, &opts(&["vda", "vdb"], &[])).1);
+        assert_eq!(code, "md_unhandled", "{text}");
+        let way = md_without("/dev/vda", "/dev/vdb");
+        let (_, way) = way.split_once(": ").unwrap();
+        let says = format!("; /dev/vdb is {is}: {way}");
+        assert!(text.ends_with(&says), "{says}: {text}");
+        let f = md_of_disks(&disks[1..], "linux_raid_member");
+        let (c, v) = open(&f, &opts(&["vdb"], &[]));
+        ok_or_show(c, &v, &f);
+        let notes = v.get("notes").unwrap().compact();
+        let says = format!("/dev/vdb is marked as {is} of a RAID1 (");
+        assert!(notes.contains(&says), "{says}: {notes}");
+        assert!(notes.contains(note), "{note}: {notes}");
     }
 }
 
@@ -2001,11 +2048,12 @@ fn the_halves_of_a_data_array_are_refused_too() {
     };
     for version in ["1.0", "0.90"] {
         let vda = md_parts(n("/dev/vda", "disk", ""), "/dev/vda");
-        let mut old = md_half(version, 1);
+        let (mut runs, mut old) = (md_half(version, 0), md_half(version, 1));
+        crate::probe::md::sample::mark(&mut runs, version, 0, &[0, 0xffff], 47, 9);
         md_wrote(&mut old, MD_WROTE - 86400);
         let rig = [
             (vda, vec![0; 16384 * 512], String::new()),
-            (node("/dev/vdb"), md_half(version, 0), String::new()),
+            (node("/dev/vdb"), runs, String::new()),
             (node("/dev/vdc"), old, String::new()),
         ];
         let fake = |rig: &[(N, Vec<u8>, String)]| {
@@ -2106,6 +2154,8 @@ fn a_disk_that_left_an_array_keeps_its_own_system() {
         assert!(f.mounted().contains(&format!("{ALT}/srv")));
         let notes = v.get("notes").unwrap().compact();
         assert!(notes.contains("/dev/vdb is marked as"), "{notes}");
+        let left = "), which went on without it, but opened as a disk of its own;";
+        assert!(notes.contains(left), "{notes}");
         // The array has the old system inside: two systems, as before.
         let mut old = md_half(version, 0);
         sample::mark(&mut old, version, 0, &[0, 0xffff], 40, sample::UPDATED);
@@ -2122,7 +2172,7 @@ fn a_disk_that_left_an_array_keeps_its_own_system() {
         assert_eq!(code, "two_roots", "{text}");
         assert!(!f.called("mdadm --assemble"));
         let says = format!(
-            "found 2: /dev/vda2 (ext4), /dev/vdb2 (ext4); /dev/vda and /dev/vdb are marked as disks of one {}); which was written to last can't be told: back up from the one this machine runs on without the other (no --disk for it, or disconnect it), as each has a system of its own",
+            "found 2: /dev/vda2 (ext4), /dev/vdb2 (ext4); /dev/vda and /dev/vdb are marked as disks of one {}); {MD_UNTOLD}",
             md_array(version)
         );
         assert!(text.ends_with(&says), "{says}: {text}");
@@ -2255,8 +2305,7 @@ fn a_spare_with_a_system_of_its_own_is_no_half() {
         let (code, text) = refusal(&open(&f, &opts(&["vda", "vdb", "vdc"], &[])).1);
         assert_eq!(code, "md_unhandled", "{text}");
         assert!(!text.contains("/dev/vdc"), "{text}");
-        let way = md_without("/dev/vdb", "/dev/vda");
-        assert!(text.ends_with(&format!("; {way}")), "{version}: {text}");
+        assert!(text.ends_with(&format!("; {MD_UNTOLD}")), "{text}");
     }
 }
 

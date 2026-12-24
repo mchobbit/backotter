@@ -7230,10 +7230,12 @@ pub const XFS_TEST_ENV: [&str; 4] = ["env", "TEST_DIR=1", "TEST_DEV=1", "QA_CHEC
 
 /// The words before mkfs.xfs for the XFS C (with its log on LOGDEV, or
 /// internal): fstests' variables (`XFS_TEST_ENV`) when it is smaller than
-/// mkfs.xfs makes (300 MiB), has an internal log under 64 MiB, or is one
-/// allocation group (`xfs_one_group`), which mkfs.xfs refuses ("Log size
-/// must be at least 64MB.", "Filesystem must have at least 2 superblocks
-/// for redundancy!", whatever its log; 6.13.0) since xfsprogs 5.19: such a
+/// mkfs.xfs makes (300 MiB, without a last group that mkfs.xfs leaves out
+/// before it looks: `xfs_made`), has an internal log under 64 MiB, or is one
+/// allocation group (`xfs_one_group`), which mkfs.xfs refuses ("Filesystem
+/// must be larger than 300MB.", "Log size must be at least 64MB.",
+/// "Filesystem must have at least 2 superblocks for redundancy!", whatever
+/// its log; 6.13.0) since xfsprogs 5.19: such a
 /// one is made as xfsprogs' own tests and Tiny Hat's persist make theirs
 /// (docs/design/tinyhat.md, "What TH1 found"), with fstests' variables set,
 /// which lift those three refusals and nothing else.  Only then: every
@@ -7241,7 +7243,8 @@ pub const XFS_TEST_ENV: [&str; 4] = ["env", "TEST_DIR=1", "TEST_DEV=1", "QA_CHEC
 fn xfs_test_env(c: &Value, logdev: Option<&str>) -> Vec<String> {
     let bytes = |k: &str| num(c, k).zip(num(c, "block_size")).map(|(n, b)| n * b);
     let small_log = logdev.is_none() && bytes("log_blocks").is_some_and(|l| l < XFS_LOG_MIN);
-    if small_log || bytes("blocks").is_some_and(|d| d < XFS_FS_MIN) || xfs_one_group(c) {
+    let made = xfs_made(c).zip(num(c, "block_size")).map(|(m, b)| m.blocks * b);
+    if small_log || made.or(bytes("blocks")).is_some_and(|d| d < XFS_FS_MIN) || xfs_one_group(c) {
         XFS_TEST_ENV.iter().map(|x| (*x).to_string()).collect()
     } else {
         vec![]

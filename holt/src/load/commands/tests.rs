@@ -2632,6 +2632,38 @@ fn mkfs_xfs_leaves_out_a_last_group_under_16_mib_as_mkfs_xfs_does() {
     }
 }
 
+/// 300 MiB is mkfs.xfs's least for the size it makes, without the last group
+/// that it leaves out (F3 of 904f1d11's review): 305 MiB in groups of 99 MiB
+/// is 297 MiB, made behind fstests' variables, and 313 MiB, 303 of them
+/// made, without.  One group left of 296 MiB is made behind them too, no
+/// longer refused; one of 300 MiB is as before.
+#[test]
+fn an_xfs_that_falls_under_300_mib_gets_fstests_variables() {
+    let mib = 256; // of 4 KiB blocks
+    for (blocks, ag, made, env, refused) in [
+        (305 * mib, 99 * mib, 297 * mib, true, false),
+        (313 * mib, 101 * mib, 303 * mib, false, false),
+        (310 * mib, 100 * mib, 300 * mib, false, false),
+        (299 * mib, 75 * mib, 299 * mib, true, false),
+        (304 * mib, 296 * mib, 296 * mib, true, false),
+        (308 * mib, 300 * mib, 300 * mib, false, true),
+    ] {
+        let c = crate::json::parse(&format!(
+            r#"{{"block_size":4096,"blocks":{blocks},"ag_count":{},"ag_blocks":{ag},"log_blocks":16384,"stripe_unit":0,"stripe_width":0}}"#,
+            u64::div_ceil(blocks, ag)
+        ))
+        .unwrap();
+        assert_eq!(xfs_made(&c).map(|m| m.blocks), Some(made), "{blocks}/{ag}");
+        for logdev in [None, Some("/dev/y")] {
+            let cmd = mkfs_xfs("/dev/x", &c, logdev);
+            assert_eq!(cmd[..4] == XFS_TEST_ENV, env, "{blocks}/{ag}: {cmd:?}");
+            // The dump's size: mkfs.xfs leaves the group out itself.
+            assert!(cmd.join(" ").contains(&format!(" -d size={},agsize={}", blocks * 4096, ag * 4096)), "{cmd:?}");
+            assert_eq!(xfs_one_group_left(&c, logdev).is_some(), refused, "{blocks}/{ag}");
+        }
+    }
+}
+
 /// The room mkfs.xfs leaves an internal log (`xfs_log_room`; F2 of the
 /// review of a2d4dc7c5), against the figures mkfs.xfs 6.13.0 and 6.18.0
 /// gave (dry runs, and real runs for the short last group): the most each

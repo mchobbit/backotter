@@ -83,6 +83,22 @@ pub(crate) fn own_tree(v: &Value) -> Option<(&'static str, &'static str)> {
     }
 }
 
+/// Whether the backup of a system whose os-release's ID is ID is its own tree
+/// (`own_tree`, and `SteamOS`), so that load makes no other disk of it, and can
+/// only leave one out: for dump, which looks at the disks first.
+pub(crate) fn own_tree_id(id: Option<&str>) -> bool {
+    let ids = [
+        crate::sysupdate::KDE_OS_ID,
+        crate::tinyhat::OS_ID,
+        crate::puppy::OS_ID,
+        crate::easyos::OS_ID,
+        crate::snapcore::OS_ID,
+        crate::zimaos::OS_ID,
+        crate::steamos::OS_ID,
+    ];
+    id.is_some_and(|id| ids.contains(&id))
+}
+
 /// The devices the backup's sources are on (`storage.backup_sources`'
 /// `device`s).
 pub(crate) fn source_devices(layout: &Layout) -> Vec<String> {

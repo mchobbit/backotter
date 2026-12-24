@@ -1053,7 +1053,7 @@ pub(super) fn vdev(mut img: Vec<u8>) -> Vec<u8> {
 }
 
 /// zpool and zfs where the pool tank (`vdev`) is imported, on DEV.
-fn tank(dev: &str) -> FakeRunner {
+pub(super) fn tank(dev: &str) -> FakeRunner {
     FakeRunner::default()
         .with("zpool list -H -o name", "tank\n")
         .with("zpool list -H -o name,altroot", "tank\t-\n")

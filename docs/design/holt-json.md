@@ -2972,10 +2972,12 @@ not the content.  Now:
     or that mkfs.xfs makes otherwise, a filesystem bigger than its disk,
     encrypted or multi-device bcachefs, a JFS with an external log), a btrfs
     whose default subvolume dump couldn't read, one of two copies with one
-    UUID, a pool that isn't imported, a volume group
-    whose volumes aren't active or that lacks a PV, an XFS's log without the
-    XFS.  Disks that hold parts of one volume group, pool or filesystem are
-    asked about together.  (2026-12-24; a list of what load can't make had
+    UUID, a pool that isn't imported, a volume group whose volumes aren't
+    active or that lacks a PV, an XFS's log without the XFS.  Disks that hold
+    parts of one volume group, pool or filesystem are asked about together.
+    (On a system whose backup is its own tree, ZimaOS say, every disk with a
+    pool's label keeps its table: load can only leave another disk out there,
+    and none that has such a label in the dump.)  (2026-12-24; a list of what load can't make had
     fallen behind load.)  As a disk with no table it would have load refuse the
     whole layout, which no option answers.  With the table, a disk in no use
     comes back with an empty GPT, of which dump warns, naming what is on the

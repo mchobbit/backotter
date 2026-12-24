@@ -713,6 +713,21 @@ fn put_back(sys: &Sys, devs: &mut [Dev], took: &mut Vec<Took>) {
     }
 }
 
+/// Gives each of TOOK that has a pool's label its table in DEVS again, on a
+/// system whose backup is its own tree: load makes no other disk there and
+/// leaves it out, but none that has such a label in the dump
+/// (`Layout::leave_out_disks`), whether the pool is imported or not.
+fn put_back_pools(devs: &mut [Dev], took: &mut Vec<Took>) {
+    took.retain_mut(|t| {
+        let on = devs.get(t.at).map_or(&[][..], |d| &d.contents);
+        let pool = on.iter().any(|c| c.kind == "zfs_member");
+        if pool {
+            t.swap(devs);
+        }
+        !pool
+    });
+}
+
 /// Whether load would make what the disk D of DEVS holds itself, FOUND, if
 /// the dump had that and no table; and had it too of the disks and arrays that
 /// hold other parts of it (`part_of`) under a table of theirs.
@@ -779,8 +794,9 @@ pub(crate) fn way(sys: &Sys, devs: &[Dev], d: &Dev, found: &[Content]) -> Option
 /// code (`code_only`), and one that is kept with something `beside` it.  And
 /// says what the dump lacks of one that holds something in no use
 /// (`warn_idle`): of an md member on a disk with no table too; and of an array
-/// that isn't started (`warn_unstarted`).
-pub(crate) fn settle(sys: &Sys, devs: &mut [Dev]) {
+/// that isn't started (`warn_unstarted`).  OWN_TREE: the system's backup is its
+/// own tree (load/unbacked.rs `own_tree_id`).
+pub(crate) fn settle(sys: &Sys, devs: &mut [Dev], own_tree: bool) {
     #[cfg(test)]
     if as_before::on() {
         return;
@@ -820,6 +836,9 @@ pub(crate) fn settle(sys: &Sys, devs: &mut [Dev]) {
             took.push(t);
         }
         srcs.push((at, src));
+    }
+    if own_tree {
+        put_back_pools(devs, &mut took);
     }
     if !took.is_empty() {
         put_back(sys, devs, &mut took);

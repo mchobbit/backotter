@@ -2081,8 +2081,9 @@ pub fn tree_bes_refusal(src: &crate::sys::SourceChroot, v: &Value) -> Option<Str
 /// Every block device, examined, in the kernel's order: less the whole
 /// disks not in `only` (--only-disk) and their partitions, when `only`
 /// isn't empty, but with the ZFS volumes of the kept disks' pools and
-/// what's on them, save those in `exclude` (--exclude-disk zd0).
-fn devices(sys: &Sys, only: &[String], exclude: &[String]) -> Vec<Dev> {
+/// what's on them, save those in `exclude` (--exclude-disk zd0).  ID: the
+/// system's os-release's.
+fn devices(sys: &Sys, id: Option<&str>, only: &[String], exclude: &[String]) -> Vec<Dev> {
     let mut scanned = blockdev::scan(sys);
     // A ZFS volume (zdN) is a whole disk too; --only-disk keeps those of the
     // pools with a vdev on a kept disk, and what's on them (Ubuntu's
@@ -2133,7 +2134,8 @@ fn devices(sys: &Sys, only: &[String], exclude: &[String]) -> Vec<Dev> {
                 .unwrap_or(usize::MAX)
         });
     }
-    crate::wholedisk::settle(sys, &mut devs);
+    let own_tree = crate::load::unbacked::own_tree_id(id);
+    crate::wholedisk::settle(sys, &mut devs, own_tree);
     devs
 }
 
@@ -3405,7 +3407,7 @@ pub fn build_with(
     let qubes = crate::qubes::read(sys, os.and_then(|o| o.get("ID")));
     let mut activated = crate::qubes::activate_inactive(sys, only, qubes.as_ref(), dom0);
     activated.go_on()?;
-    let devs = devices(sys, only, exclude);
+    let devs = devices(sys, os.and_then(|o| o.get("ID")), only, exclude);
     let mountinfo = without_tree_esps(sys, trigger_automounts(sys, &devs));
     activated.go_on()?;
     let ctx = Ctx {

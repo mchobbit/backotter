@@ -1820,6 +1820,36 @@ fn zimaos_data_disk_over_an_older_table() {
     }
 }
 
+/// A pool in use on a data disk over what is left of an older GPT: the disk
+/// has its table in the dump, as it had, so that --leave-out-disk leaves it out,
+/// and dump says what is on it.
+#[test]
+fn zimaos_a_pool_in_use_over_an_older_table() {
+    use super::wholeitself::{SIZE, all_over, tank, vdev};
+    for parts in [0, 1] {
+        let img = all_over(&vdev(vec![0u8; SIZE]), parts);
+        let dump = || {
+            let t = live_tree(false);
+            t.disk("sdk", "8:160", &img, 512)
+                .file("/run/udev/data/b8:160", "S:disk/by-id/ata-DATA\n")
+                .symlink("/dev/disk/by-id/ata-DATA", "../../sdk")
+                .file("/sys/module/zfs/version", "2.4.4\n");
+            let sys = Sys::new(t.root(), Box::new(tank("/dev/sdk")), true);
+            let os = crate::osrel::read(&sys);
+            crate::report::build(&sys, os.as_ref(), "2026-12-12T00:00:00Z")
+        };
+        let (v, old) = (dump(), crate::wholedisk::as_before::dumps(dump));
+        assert_eq!(super::refusals(&v), super::refusals(&old), "{parts}");
+        let said =
+            "sdk: zfs_member is on the disk itself (in use by the ZFS pool tank), over a GPT";
+        let w = super::warning_texts(&v);
+        assert!(w.iter().any(|w| w.starts_with(said)), "{parts}: {w:?}");
+        let l = crate::load::layout::Layout::from_json(v).unwrap();
+        let left = l.leave_out_disks(&["sdk".to_string()]);
+        assert_eq!(left.problems, [""; 0], "{parts}");
+    }
+}
+
 /// A data disk that is a pool's, with no table: load leaves no such disk out,
 /// so dump's mark names no option, and says what is left to do.
 #[test]

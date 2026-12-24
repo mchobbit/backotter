@@ -2974,7 +2974,8 @@ not the content.  Now:
     whose default subvolume dump couldn't read, one of two copies with one
     UUID, a pool that isn't imported, a volume group
     whose volumes aren't active or that lacks a PV, an XFS's log without the
-    XFS.  (2026-12-24; a list of what load can't make had
+    XFS.  Disks that hold parts of one volume group, pool or filesystem are
+    asked about together.  (2026-12-24; a list of what load can't make had
     fallen behind load.)  As a disk with no table it would have load refuse the
     whole layout, which no option answers.  With the table, a disk in no use
     comes back with an empty GPT, of which dump warns, naming what is on the

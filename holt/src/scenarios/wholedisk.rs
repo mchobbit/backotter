@@ -530,7 +530,7 @@ fn write_tables_own_limits() {
 }
 
 pub(super) const PV0: &str = "Hc7n2maaaabbbbccccddddeeeeffffff";
-const PV1: &str = "Jd8p3nggggbbbbccccddddeeeeffffff";
+pub(super) const PV1: &str = "Jd8p3nggggbbbbccccddddeeeeffffff";
 
 /// The dm UUID of vg0's LV root (`pv`).
 pub(super) const ROOT: &str =

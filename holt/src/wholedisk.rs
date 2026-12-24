@@ -611,6 +611,47 @@ fn better_kept(on: &[&Dev], kept: Option<&Says>, taken: Option<&Says>) -> bool {
     !more(kept, taken) && (more(taken, kept) || on.iter().any(lost))
 }
 
+/// What the content C is one part of, where others may be on other disks: a
+/// volume group, a pool, a filesystem on several devices or an XFS with its
+/// log on another.
+fn part_of(c: &Content) -> Option<(&str, String)> {
+    let get = |k: &str| {
+        let v = c.details.0.iter().find(|(x, _)| x == k)?.1.as_str()?;
+        Some(v.to_string())
+    };
+    let (kind, id) = match c.kind.as_str() {
+        "LVM2_member" => ("LVM2_member", get("vg_uuid")),
+        "xfs_external_log" => ("xfs", get("filesystem_uuid")),
+        k @ ("zfs_member" | "btrfs" | "bcachefs" | "xfs") => (k, c.uuid.clone()),
+        _ => return None,
+    };
+    Some((kind, id?.to_lowercase()))
+}
+
+/// The places in DEVS of TOOK: each alone, and then all that are parts of one
+/// thing (`part_of`), one of which without the others load refuses either way.
+fn sets(devs: &[Dev], took: &[Took]) -> Vec<Vec<usize>> {
+    let mut sets: Vec<Vec<usize>> = took.iter().map(|t| vec![t.at]).collect();
+    let mut wholes: Vec<((&str, String), Vec<usize>)> = Vec::new();
+    for t in took {
+        let first = devs.get(t.at).and_then(|d| d.contents.first());
+        let Some(of) = first.and_then(part_of) else {
+            continue;
+        };
+        match wholes.iter_mut().find(|(x, _)| *x == of) {
+            Some((_, on)) => on.push(t.at),
+            None => wholes.push((of, vec![t.at])),
+        }
+    }
+    sets.extend(
+        wholes
+            .into_iter()
+            .map(|(_, on)| on)
+            .filter(|on| on.len() > 1),
+    );
+    sets
+}
+
 /// What load says of the storage of DEVS, whose contents are of KINDS, with
 /// those AT their places given the other of what TOOK has of each: their tables.
 fn ask_kept(
@@ -649,7 +690,7 @@ fn put_back(sys: &Sys, devs: &mut [Dev], took: &mut Vec<Took>) {
     // same UUID) may be all it takes, and with that gone load may say more.
     loop {
         let taken = ask(sys, devs, &kinds);
-        let mut each: Vec<_> = took.iter().map(|t| vec![t.at]).collect();
+        let mut each = sets(devs, took);
         each.sort_by_key(|at| took.iter().any(|t| at.contains(&t.at) && !t.idle));
         let several = took.iter().filter(|t| {
             let first = devs.get(t.at).and_then(|d| d.contents.first());
@@ -685,23 +726,39 @@ fn put_back(sys: &Sys, devs: &mut [Dev], took: &mut Vec<Took>) {
 }
 
 /// Whether load would make what the disk D of DEVS holds itself, FOUND, if
-/// the dump had that and no table.
+/// the dump had that and no table; and had it too of the disks and arrays that
+/// hold other parts of it (`part_of`) under a table of theirs.
 fn would_make(sys: &Sys, devs: &[Dev], d: &Dev, found: &[Content]) -> bool {
-    let Some(at) = devs.iter().position(|x| x.b.name == d.b.name) else {
-        return false;
-    };
     let mut devs = devs.to_vec();
-    let mut took = [Took {
+    let took = |at, found: Vec<Content>| Took {
         at,
-        other: (None, None, found.to_vec()),
+        other: (None, None, found),
         idle: true,
         made: false,
-    }];
-    took.iter_mut().for_each(|t| t.swap(&mut devs));
+    };
+    let of = found.first().and_then(part_of);
+    let part = |x: &Dev| {
+        let whole = matches!(x.b.kind, Kind::Disk | Kind::Md) && x.table.is_some();
+        let name = Some(x.b.name.as_str());
+        let whole = whole && !devs.iter().any(|p| p.b.parent.as_deref() == name);
+        let src = sys.open_dev(&x.b.dev_path()).filter(|_| whole)?;
+        let on = signatures(&src);
+        (of.is_some() && on.first().and_then(part_of) == of).then_some(on)
+    };
+    let mut takes = Vec::new();
+    for (at, x) in devs.iter().enumerate() {
+        if x.b.name == d.b.name {
+            takes.push(took(at, found.to_vec()));
+        } else if let Some(on) = part(x) {
+            takes.push(took(at, on));
+        }
+    }
+    takes.iter_mut().for_each(|t| t.swap(&mut devs));
     let kinds: Vec<String> = kinds_of(found).collect();
     let taken = ask(sys, &devs, &kinds);
-    let kept = ask_kept(sys, &mut devs, &mut took, &[at], &kinds);
-    let on: Vec<&Dev> = devs.get(at).into_iter().collect();
+    let at: Vec<usize> = takes.iter().map(|t| t.at).collect();
+    let kept = ask_kept(sys, &mut devs, &mut takes, &at, &kinds);
+    let on: Vec<&Dev> = at.iter().filter_map(|i| devs.get(*i)).collect();
     !better_kept(&on, kept.as_ref(), taken.as_ref())
 }
 

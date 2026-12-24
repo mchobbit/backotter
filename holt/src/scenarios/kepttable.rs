@@ -5,7 +5,7 @@
 //! refuses it, and why ever it does.
 
 use super::audit_probe::{ext4, planned, with_sda};
-use super::wholedisk::{PV0, ROOT, pv};
+use super::wholedisk::{PV0, PV1, ROOT, pv};
 use super::wholeitself::{
     SIZE, all_over, damaged, disk, gpt, lost, roomy, unmade, vdev, with_args,
 };
@@ -89,6 +89,51 @@ fn contents() -> Vec<On> {
         ("zfs, not imported", "", vdev(vec![0u8; SIZE])),
     ]);
     all
+}
+
+/// Of a volume group or a pool on two disks that nothing uses, each over what
+/// is left of an older GPT, load makes nothing: both come back with the table,
+/// and dump says what to do about each.  One disk alone is no better without
+/// the other's.
+#[test]
+fn what_is_on_two_disks_in_no_use() {
+    let pool = vdev(vec![0u8; SIZE]);
+    for (kind, on, way) in [
+        (
+            "LVM2_member",
+            [pv(PV0, true), pv(PV1, true)],
+            "with the group's volumes active",
+        ),
+        ("zfs_member", [pool.clone(), pool], "import its pool"),
+    ] {
+        for parts in [0, 1] {
+            let dump = || {
+                let t = with_sda("kepttable-two", "", "", 2 << 20);
+                t.disk("sdb", "8:16", &all_over(&on[0], parts), 512).disk(
+                    "sdc",
+                    "8:32",
+                    &all_over(&on[1], parts),
+                    512,
+                );
+                roomy(&t, &["sdb", "sdc"]);
+                run(&t, true, FakeRunner::default())
+            };
+            let (v, old) = (dump(), as_before::dumps(dump));
+            assert_eq!(with_args(&old, &[]), [""; 0], "{kind}, {parts}");
+            assert_eq!(with_args(&v, &[]), [""; 0], "{kind}, {parts}");
+            assert_eq!(refusals(&v), [], "{kind}, {parts}");
+            for path in [&["storage", "disks"][..], &["storage", "lvm"]] {
+                assert_eq!(v.at(path), old.at(path), "{kind}, {parts}");
+            }
+            let w = warning_texts(&v);
+            for n in ["sdb", "sdc"] {
+                let own = format!("{n}: ");
+                let mut w = w.iter().filter(|w| w.starts_with(&own));
+                let said = |w: &String| w.contains(kind) && w.contains(way);
+                assert!(w.next().is_some_and(said), "{n}: {parts}: {w:?}");
+            }
+        }
+    }
 }
 
 /// Of two copies of one btrfs, each over what is left of an older GPT, load

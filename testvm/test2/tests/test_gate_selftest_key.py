@@ -1,8 +1,8 @@
-"""gate:selftest's key holds what the unit tests read (script audit issues 17 and 25): the Linux
-stick's own files, HoltTest1's drivers, bko-holt's corpus and the rest.  Those tests run in that
-layer alone, so an edit of one of these files makes it due.  No host."""
+"""gate:selftest's key holds every file that git has in testvm/, stick/ and holt/ (script audit
+issues 17 and 25).  The unit tests run in that layer alone, and one of them or another reads each:
+the Linux stick's own files, HoltTest1's drivers, the guests' installers, bko-holt's corpus and the
+rest.  So an edit of any of them makes it due.  No host."""
 
-import ast
 import os
 import shutil
 import subprocess
@@ -35,18 +35,6 @@ def harness(edited=None):
     return keys.resolve("gate:selftest", src, {}, keys.Specs(src), {"set": None, "rustic_set": None}).groups["harness"]
 
 
-class StickLayer(unittest.TestCase):
-    def test_an_edit_of_each_file_moves_the_key(self):
-        files = [p for p in keys.TreeSource(REPO).files() if p.startswith("stick/layer/")]
-        self.assertIn("stick/layer/usr/local/bin/bko-stick-backup", files)
-        now = harness()
-        self.assertEqual(now, harness())
-        for p in ("stick/layer/usr/local/bin/bko-stick-backup", "stick/layer/usr/local/bin/bko-store",
-                  "stick/layer/usr/lib/backotter/lowmem-zram"):
-            self.assertNotEqual(harness(p), now, p)
-        self.assertEqual(sorted(files), [p for p in keyed() if p.startswith("stick/layer/")])
-
-
 def git(root, *args):
     r = subprocess.run(["git", "-C", root, *args], capture_output=True, text=True)
     if r.returncode != 0:
@@ -61,50 +49,30 @@ def kept(root):
     return sorted({p for p in names if p and not excluded(p) and os.path.lexists(os.path.join(root, p))})
 
 
-def keyed(root=REPO):
-    """The files of the checkout ROOT in gate:selftest's key, sorted."""
+def keyed(root):
+    """The files of the checkout ROOT that are in gate:selftest's key."""
     src = keys.TreeSource(root)
     e = keys.Specs(src).get("gate").entry("selftest")
-    globs = [x.lstrip("?").removeprefix("tree:") for g in ("harness", "judge") for x in e[g]]
-    rx = [keys.glob_re(g) for g in globs]
+    rx = [keys.glob_re(x.lstrip("?").removeprefix("tree:")) for g in ("harness", "judge") for x in e[g]]
     return [p for p in src.files() if any(r.match(p) for r in rx)]
 
 
-def named(path):
-    """What the Python source PATH may name: its strings, and each join()'s constant parts."""
-    with open(path, encoding="utf-8") as f:
-        for n in ast.walk(ast.parse(f.read())):
-            if isinstance(n, ast.Constant) and isinstance(n.value, str):
-                yield n.value.strip("/")
-            elif isinstance(n, ast.Call) and getattr(n.func, "attr", "") == "join":
-                yield "/".join(a.value for a in n.args if isinstance(a, ast.Constant) and isinstance(a.value, str))
-
-
-class WhatTheTestsRead(unittest.TestCase):
-    def test_a_driver_a_dump_and_the_others_are_keyed(self):
-        """One file of each kind the tests read."""
+class Key(unittest.TestCase):
+    def test_an_edit_moves_it(self):
+        """One file of each kind that the tests read."""
         now = harness()
-        for p in ("testvm/holttest1d/ht1.sh", "testvm/holttest1d/ht1-bsd.sh", "testvm/holttest1d/ht1-tu.sh", "testvm/holttest1d/ht1-illumos-be.sh",
-                  "holt/tests/corpus/oi2610-bios/src.json", "holt/src/load/jsonout.rs", "stick/boot-test.py", "testvm/realworld/backshot1/bs1-common",
-                  "testvm/compare/boot-state.sh", "testvm/og2/og2-host", "testvm/test2/gate/loop.sh", "testvm/test2/guest/job.sh", "testvm/vm-update"):
+        self.assertEqual(now, harness())
+        for p in ("stick/layer/usr/local/bin/bko-stick-backup", "stick/layer/usr/local/bin/bko-store", "stick/layer/usr/lib/backotter/lowmem-zram",
+                  "testvm/holttest1d/ht1.sh", "testvm/holttest1d/ht1-tu.sh", "holt/tests/corpus/oi2610-bios/src.json", "holt/src/load/jsonout.rs",
+                  "stick/boot-test.py", "testvm/realworld/backshot1/bs1-common", "testvm/og2/og2-host", "testvm/test2/gate/loop.sh",
+                  "testvm/vm-update", "testvm/make-ubuntu.sh", "testvm/ubuntu/user-data", "testvm/mageia/check_luks_boot.py",
+                  "testvm/telemetry/telemetry-setup.sh", "testvm/debian-stack/console-boot.py", "testvm/HOSTS.md", "testvm/test2/BATCH.md"):
             self.assertIsNotNone(keys.TreeSource(REPO).read(p), p)
             self.assertNotEqual(harness(p), now, p)
 
-    def test_every_file_a_unit_test_names_is_keyed(self):
-        """A repo file, or a directory with the files below it, that a unit test's source spells out."""
-        have, files, dirs = set(keyed()), set(kept(REPO)), {}
-        for p in files:
-            for i in range(1, p.count("/") + 1):
-                dirs.setdefault(p.rsplit("/", i)[0], []).append(p)
-        gone = {}
-        for d in ("test2", "backshot2", "og2"):
-            d = os.path.join(REPO, "testvm", d, "tests")
-            for t in sorted(x for x in os.listdir(d) if x.endswith(".py")):
-                for n in named(os.path.join(d, t)):
-                    for p in [n] if n in files else dirs.get(n, ()) if "/" in n and n != "testvm/test2" else ():
-                        if p not in have:
-                            gone.setdefault(p, set()).add(t)
-        self.assertEqual([(p, sorted(gone[p])) for p in sorted(gone)[:9]], [], f"{len(gone)} files not in gate:selftest's harness (gate/layers.json)")
+    def test_every_file_is_in_it(self):
+        gone = sorted(set(kept(REPO)) - set(keyed(REPO)))
+        self.assertEqual(gone[:9], [], f"{len(gone)} files not in gate:selftest's harness ({LAYERS}): a directory there is one tree:testvm/DIR/**")
 
     def test_what_a_build_leaves_is_no_file_of_it(self):
         """og2 self-test and cargo leave these in a checkout, and git status shows nothing."""

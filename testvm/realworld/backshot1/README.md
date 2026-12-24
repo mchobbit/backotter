@@ -3837,7 +3837,8 @@ What the baseline had and the restored system lacks has a list of its own,
 files, logs rotated out, the modules load's `grub-install` leaves out, and a
 few programs' files, by name.  A Steam client that has updated itself since the
 backup (its `package/` has another manifest) may also lack the files that are
-named for their version or content (`STEAM_VERSIONED`).  Anything else that is
+named for their version or content (`STEAM_VERSIONED`), and any file of its own
+that was 0700 may be 0755 (`steam_rewritten`).  Anything else that is
 gone, from `/var/lib`, `/var/spool` or a home too, fails `verify`.  The systems' own lists
 still take what those systems remove.
 

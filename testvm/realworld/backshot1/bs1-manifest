@@ -369,6 +369,10 @@ STEAM_VERSIONED = re.compile(
     r"|bin/hardwareupdater/[^/]+_FW_[0-9A-F]{8}\.fw|clientui/images/[0-9a-f]{32}\.png"
     r"|(?:steamrt|ubuntu12_)(?:32|64)/(?:.*/)?lib[^/]+\.so\.[0-9][^/]*"
     r"|steamrt(?:32|64)/pv-runtime/[^/]+/(?:[^/]+_platform_[0-9][^/]*(?:/.*)?|pressure-vessel/metadata/[^/]+_[0-9][^/]*\.txt)")
+# What under a client's directory is a user's, never the updater's: the
+# settings, the accounts' files, the games and the tools a user added (the
+# client's own one there, LegacyRuntime, x13's updates had left superseded).
+STEAM_USERS = ("config", "userdata", "steamapps", "compatibilitytools.d")
 
 # Rewritten at every boot, so with a new mtime, but they have to be the same
 # otherwise.  machine-id: systemd writes it again from the kernel command
@@ -3367,6 +3371,14 @@ def steam_versioned(rel, clients):
     return any(rel.startswith(d + "/") and STEAM_VERSIONED.fullmatch(rel, len(d) + 1) for d in clients)
 
 
+def steam_rewritten(rel, moved, clients):
+    """Whether MOVED, what of REL's metadata moved, is what an update does to a
+    file of one of the CLIENTS (steam_updated's), whatever its name: the
+    updater writes its files 0755, and Valve's image had them 0700."""
+    return (became(moved, "0o100700", "0o100755")
+            and any(rel.startswith(d + "/") and rel[len(d) + 1:].split("/")[0] not in STEAM_USERS for d in clients))
+
+
 def steamos_boot_written(rel, a, b):
     """Whether REL is the booted slot's Wi-Fi backend drop-in in its /etc
     upper, a regular file in both, with the same bytes, size, owner, mode and
@@ -3603,9 +3615,9 @@ def compress_property(a, b):
 # above excuses it (compare): only a rule about the metadata itself does, each
 # naming the one change it takes.  Those are relabeled_boot's,
 # tmp_relabeled's, compress_property's, steamos_origin_rewritten's, deepin_ok's
-# origins, fwupd_conf_ok's, easyos_copy_ok's, a boot that relabels everything
-# (RELABEL_MARK), and these: where, who does it, and whether the rows A and B,
-# before and after, with what moved between them are that.  They are all that
+# origins, fwupd_conf_ok's, easyos_copy_ok's, steam_rewritten's, a boot that
+# relabels everything (RELABEL_MARK), and these: where, who does it, and
+# whether the rows A and B, before and after, with what moved between them are that.  They are all that
 # the 122 pairs of manifests kept showed besides (BackShot1's runs and
 # rehearsals and the stick's Q40, 2026-11-16 to 2026-12-21, replayed on
 # 2026-12-23).  Anything new is reported, to be judged before it is listed.
@@ -4121,8 +4133,7 @@ def compare(old_path, new_path, reformatted=False, lvm=None, fitted=False):
         def own(p):
             """Whether a rule about P's metadata itself excuses what of it moved."""
             return (p in known or fwupd_conf_ok(label, p, old, new) or (label == "changed" and eos and easyos_copy_ok(label, p, eos, old, new))
-                    # The updater writes its files 0755; Valve's image had them 0700.
-                    or (label == "changed" and became(meta[p], "0o100700", "0o100755") and steam_versioned(p, steam))
+                    or (label == "changed" and steam_rewritten(p, meta[p], steam))
                     or (label == "xattrs" and ((relabeled_all if relabelled else relabeled_boot)(p, old[p], new[p]) or p in compressed
                                                or (tmp_first and tmp_relabeled(p, old[p], new[p]))
                                                or (steamos and steamos_origin_rewritten(p, old[p], new[p]))

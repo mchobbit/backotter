@@ -457,18 +457,26 @@ class Gone(Case):
 
     def test_what_an_updated_steam_client_wrote(self):
         """New files and other bytes, as ever; and 0755, where Valve's image
-        had 0700, on a file the update brought back.  No other metadata."""
+        had 0700, on a file the update brought back, whatever its name.  No
+        other metadata, and nothing of a user's."""
         was, now = {CLIENT: row()}, {CLIENT: row(extra="bb")}
         own = dict(uid=1000, gid=1000)
         chunk, image = STEAM + "steamui/4006.js", row("0o100700", **own)
         for rel in (STEAM + "steamrt64/steam", STEAM + "steam.sh", chunk):
             rc, out = self.compare({**was, rel: row("0o100755", **own)}, {**now, rel: row("0o100755", size=9, mtime=LATER, extra="bb", **own), rel + ".new": row(**own)})
             self.assertEqual(rc, 0, out)
-        for b in (row("0o100755", **own), row("0o100755", size=9, mtime=LATER, extra="bb", **own)):
-            rc, out = self.compare({**was, chunk: image}, {**now, chunk: b})
-            self.assertEqual(rc, 0, out)
-        for rel, a, b, n in ((chunk, image, row("0o100755", **own), was), (chunk, image, row("0o100777", **own), now), (chunk, image, row("0o100755"), now),
-                             (chunk, row("0o100755", **own), image, now), (STEAM + "config/config.vdf", image, row("0o100755", **own), now)):
+        plain = [STEAM + p for p in ("steamui/library.js", "steamui/steamaudio.js", "steam/cached/windowscompat.res", "steamrt64/steam", "steam.sh")]
+        for rel in [chunk, *plain]:
+            for b in (row("0o100755", **own), row("0o100755", size=9, mtime=LATER, extra="bb", **own)):
+                with self.subTest(rel=rel, b=b):
+                    rc, out = self.compare({**was, rel: image}, {**now, rel: b})
+                    self.assertEqual(rc, 0, out)
+        lib, user = plain[0], ["config/config.vdf", "userdata/1/config/x", "steamapps/common/game/run.sh", "compatibilitytools.d/GE-Proton9-1/proton"]
+        for rel, a, b, n in (*((STEAM + p, image, row("0o100755", **own), now) for p in user), (lib, image, row("0o100755", **own), was),
+                             (lib, image, row("0o100777", **own), now), (lib, image, row("0o100755"), now), (lib, row("0o100600", **own), row("0o100755", **own), now),
+                             (lib.replace("deck", "m", 1), image, row("0o100755", **own), now), ("home/deck/.local/share/x", image, row("0o100755", **own), now),
+                             (chunk, image, row("0o100755", **own), was), (chunk, image, row("0o100777", **own), now), (chunk, image, row("0o100755"), now),
+                             (chunk, row("0o100755", **own), image, now)):
             with self.subTest(rel=rel, a=a, b=b, n=n):
                 rc, out = self.compare({**was, rel: a}, {**n, rel: b})
                 self.assertEqual(rc, 1, out)

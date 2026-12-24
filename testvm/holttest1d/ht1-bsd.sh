@@ -2840,8 +2840,9 @@ kept_or_down() {
     fi
 }
 
-# mtree's report, but for what the boot stage writes.
-BOOT_STAGE_RE='^(extra: |missing: )?(\./)?(var/log/bko-holt|var/log|boot/zfs/zpool\.cache|bootpool/boot/zfs/zpool\.cache|etc/zfs/zpool\.cache|boot/zfs|bootpool/boot/zfs|etc/zfs|\.sujournal)( |:|/|$)'
+# mtree's report, but for what the boot stage writes: these entries, not what
+# is below them (but for load's own log directory, all its own).
+BOOT_STAGE_RE='^(extra: |missing: )?(\./)?(var/log/bko-holt(/[^ ]*)?|var/log|boot/zfs/zpool\.cache|bootpool/boot/zfs/zpool\.cache|etc/zfs/zpool\.cache|boot/zfs|bootpool/boot/zfs|etc/zfs|\.sujournal)( |:|$)'
 
 # tree_compare: the restored tree, at /mnt/dst in the verify's rescuer, against
 # src.listing: what differs in logs/fsmeta-compare.txt, for the count by the

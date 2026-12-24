@@ -1232,6 +1232,29 @@ chk "ht1-bsd.sh: sources ht1-illumos-be.sh for illumos only" eval '[[ $(grep -cF
 chk "ht1-bsd.sh: every call is illumos'" eval '! grep -E "\bbe_[a-z_]+( |\$|\))" "$T/bsd-code" | grep -vE "PLAT (!=|==) illumos"'
 chk "ht1-bsd.sh: be_tree_judge right after the illumos comparison, before the count" eval 'grep -A1 -F "name load'"'"'s own log" "$T/bsd-code" | grep -qx "    \[\[ \$PLAT != illumos \]\] || be_tree_judge" && before "$T/bsd-code" "be_tree_judge\$" "local diffs; diffs="'
 
+# ---- BOOT_STAGE_RE: the entries the boot stage writes, nothing below them ---------
+eval "$(grep '^BOOT_STAGE_RE=' "$BSD")"
+bsre() { grep -vE "$BOOT_STAGE_RE" <<<"$1"; }   # what of mtree's lines is still a difference
+chk "BOOT_STAGE_RE: the boot stage's own entries are excused, in mtree's three forms" eval '[[ -z $(bsre "var/log: 
+extra: var/log/bko-holt
+missing: ./boot/zfs/zpool.cache
+boot/zfs/zpool.cache: 
+bootpool/boot/zfs/zpool.cache: 
+etc/zfs/zpool.cache: 
+boot/zfs: 
+extra: ./bootpool/boot/zfs
+.sujournal: ") ]]'
+chk "BOOT_STAGE_RE: load's log directory is open below" eval '[[ -z $(bsre "extra: var/log/bko-holt/load.log
+var/log/bko-holt/run/x: ") ]]'
+below="missing: var/log/messages
+var/log/auth.log: 
+extra: boot/zfs/other.cache
+missing: ./etc/zfs/exports
+etc/zfs/compatibility.d/x: 
+missing: bootpool/boot/zfs/x
+var/log/bko-holt2: "
+chk "BOOT_STAGE_RE: a file below an excused directory isn't" eval '[[ $(bsre "$below") == "$below" ]]'
+
 # ---- HT_VARIANT=rescue: load status after bko-rescue's restore ---------
 # Close exports the pools: format's "not made yet" is a note only when every dataset it names
 # is of a pool assemble finds missing (rt14x's freebsd15); anything else is held to it.

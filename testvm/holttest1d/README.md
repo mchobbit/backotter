@@ -691,6 +691,11 @@ stock systems have next to none of most kinds.
 Everything listed must come back; there is no excused difference.  Hard links
 on the BSDs are mtree's `nlink`.
 
+Of mtree's own differences, those of the entries the boot stage writes are
+excused (`BOOT_STAGE_RE`: `var/log`, the `zpool.cache`s and their
+directories, `.sujournal`), not a file below one of them, `var/log/bko-holt`
+alone excepted.
+
 The guest's disks are its image and its `vm-run-options`' `--disk` ones
 (named relative to its directory), as `ht1.sh` takes them, and each goes
 through every phase: attached in that order after the rescuer's own disk for

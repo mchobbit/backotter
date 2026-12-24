@@ -582,7 +582,7 @@ class Classes(WorldCase):
             return [r for r in out if r["kind"] == "carried"], notes
 
         got, notes = derive(rows)
-        self.assertEqual(got, [])
+        self.assertEqual([r["cell"] for r in got if "holt:omarchy" in p.cell(r["cell"]).panel], [])
         self.assertTrue(any("the panel didn't pass (holt:omarchy)" in n for n in notes), notes)
         rows["holt:omarchy"] = w.row(om, next(iter(om.res)), plan_=p)
         got, _ = derive(rows)
@@ -1597,6 +1597,20 @@ class ImgPanels(ImgCase):
 
     def test_a_failed_boot_is_failed(self):
         self.assertEqual(st(self.plan([self.row("none", verdict="FAIL")]), "img:netbsd"), ("due", "failed"))
+
+    def test_a_failed_boot_on_another_host_comes_before_a_panel(self):
+        """The hosts' images differ: the one whose boot failed isn't the one whose panel is owed."""
+        fa = self.w.facts()
+        fa["cinqcent"]["images"]["netbsd"]["pin"]["sha256"] = world.H("another image")
+        pc = self.w.plan("ImgTest2 plan", self.good_rows, facts=fa).cell("img:netbsd")
+        self.assertEqual(len(set(pc.keys.values())), 2)
+
+        def row(host, res, verdict, age):
+            return self.w.row(pc, host, verdict=verdict, age_h=age, needs={"boot:bios:x": verdict}, extra={"panel": {"result": res}})
+        owed = row("chopin", "owed", "PASS", 3.0)
+        self.assertEqual(st(self.plan([owed, row("cinqcent", "none", "PASS", 1.0)], facts=fa), "img:netbsd"), ("due", "img:panel-owed"))
+        self.assertEqual(st(self.plan([owed, row("cinqcent", "none", "FAIL", 1.0)], facts=fa), "img:netbsd"), ("due", "failed"))
+        self.assertEqual(st(self.plan([owed, row("cinqcent", "fail", "FAIL", 1.0)], facts=fa), "img:netbsd"), ("due", "img:panel-owed"))
 
     def test_blocked_then_unblocked(self):
         cl = copy.deepcopy(json.load(open(os.path.join(self.w.repo, "testvm/test2/classes.json"))))

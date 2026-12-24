@@ -1,6 +1,7 @@
 """A layer one host of a class runs, started by two runs at one key (gate.locked): a run waits for
 the other's only when it could take its PASS (one tree and set: gate.adoptable), and then takes it from
-whichever host of the class ran it, one that isn't its own too (gate.passed_since, rows_since).
+whichever host of the class ran it, one that isn't its own too (gate.passed_since, rows_since); and
+what the class's hosts say of a loop that only its own host's PASS answers.
 The hosts are a fake's: their copies by path, their ledgers.  No host needed."""
 
 import os
@@ -17,10 +18,10 @@ HERE = os.path.dirname(os.path.abspath(__file__))
 os.environ.setdefault("BKO_HOSTS_JSON", os.path.join(HERE, "farm", "hosts.json"))   # (test_gate_class.py says why)
 sys.path.insert(0, os.path.dirname(HERE))
 
-from t2lib import gate  # noqa: E402
+from t2lib import gate, ledger  # noqa: E402
 
 INP = {"harness": {"testvm/x": "sha256:1"}}
-T1, T2, T3 = (f"2026-12-02T0{h}:00:00Z" for h in (5, 6, 7))
+T1, T2, T3, T4 = (f"2026-12-02T0{h}:00:00Z" for h in (5, 6, 7, 8))
 A, B = "a" * 40, "b" * 40
 
 
@@ -39,19 +40,20 @@ class Farm(unittest.TestCase):
         os.environ.pop(gate.ADOPT_ENV, None)
 
     def script(self, host, script, data, timeout=None):
-        """HOST_SCRIPT on HOST: from a copy there, or it fails as python does."""
+        """ROWS_SCRIPT's answer on HOST, which has a copy of the tree or not (test_gate_adopt.Read runs it)."""
         self.asked.append(host)
-        tree = self.copies.get((host, data["test2"]))
-        if tree is None or host in self.down:
-            raise RuntimeError(f"{host}: script exit 1: No module named 't2lib'")
+        if host in self.down:
+            raise RuntimeError(f"{host}: script exit 255: No route to host")
         q = data["rows_of"]
-        return {"tree": tree, "rows_of": [r for r in self.ledgers.get(host, []) if r["cell"] == q["cell"] and r["t"] >= q["since"]]}
+        return {"tree": self.copies.get((host, data["copy"])),
+                "lines": [ledger.encode(dict(r, c=ledger.row_c(r))).decode() for r in self.ledgers.get(host, [])
+                          if r["cell"] == q["cell"] and r["t"] >= q["since"]]}
 
     def env(self, run, hosts, commit=A, set_name="rel18", rule="changed:harness"):
         """RUN on HOSTS, whose private copies of COMMIT it has made."""
         path = f"/home/m/copy/{commit[:7]}"
         for h in hosts:
-            self.copies[h, path + "/testvm/test2"] = {"commit": commit, "dirty": {}}
+            self.copies[h, path] = {"commit": commit, "dirty": {}}
 
         def plan_cell(c):
             return types.SimpleNamespace(cell=c, rule=rule, reasons=[], inp={c.split("@")[1]: INP})
@@ -61,7 +63,7 @@ class Farm(unittest.TestCase):
             io=types.SimpleNamespace(script=self.script), host_root="/x/test2", copy_root="/home/m/copy")
 
     def write(self, env, host, t, verdict="PASS", **kw):
-        r = {"id": f"{host}-{t}", "cell": linux(host), "host": host, "kind": "run", "verdict": verdict, "valid": True, "inputs": INP,
+        r = {"v": 1, "id": f"{host}-{t}", "cell": linux(host), "host": host, "kind": "run", "verdict": verdict, "valid": True, "inputs": INP,
              "commit": env.commit, "committed": True, "dirty": {}, "t": t, "start": t, "run": env.run, "needs": {},
              "meta": {"set": env.set_name}}
         self.ledgers.setdefault(host, []).append(dict(r, **kw))
@@ -135,20 +137,84 @@ class HostsOutside(Farm):
         self.write(other, "czerny", T3)
         self.assertEqual(self.start(mine, "cage")["rows"], [f"czerny-{T3}"])
 
-    def test_one_with_no_copy_of_this_tree_or_down_changes_nothing(self):
-        """No run of this tree has run there; one that is off is asked too, and not waited for."""
-        other, mine = self.env("t2g-1", ["copland"]), self.env("t2g-2", ["cage"])
+    def test_one_with_no_copy_of_this_tree(self):
+        """No run of this tree has run there, so its PASS is none to take; a failure there is one all the same."""
+        other, mine, third = self.env("t2g-1", ["copland"]), self.env("t2g-2", ["cage"]), self.env("t2g-3", ["czerny"], commit=B)
         self.write(other, "copland", T1)
-        self.write(self.env("t2g-3", ["czerny"], commit=B), "czerny", T1)
-        self.down.add("choubox")
-        self.assertEqual(self.start(mine, "cage")["host"], "copland")
+        self.write(third, "czerny", T2)
+        self.assertEqual(self.start(mine, "cage")["rows"], [f"copland-{T1}"])
         self.assertEqual(sorted(self.asked), ["cage", "choubox", "copland", "czerny"])
-        # but one of its own hosts that can't be read may have failed: it runs
-        both = self.env("t2g-2", ["cage", "czerny"])
-        self.assertEqual(self.start(both, "cage")["host"], "copland")
-        self.down.add("czerny")
-        self.assertEqual(self.start(both, "cage"), {"outcome": "ran", "host": "cage"})
-        self.assertIn("czerny's ledger can't be read", self.logs[-1])
+        self.write(third, "czerny", T3, "FAIL")
+        self.assertEqual(self.start(mine, "cage"), {"outcome": "ran", "host": "cage"})
+        self.write(other, "copland", T4)
+        self.assertEqual(self.start(mine, "cage")["rows"], [f"copland-{T4}"])
+
+    def test_one_that_cant_be_asked_may_have_failed(self):
+        """One of the run's own hosts or not: it runs."""
+        self.write(self.env("t2g-1", ["copland"]), "copland", T1)
+        for hosts in (["cage"], ["cage", "czerny"]):
+            env = self.env("t2g-2", hosts)
+            self.assertEqual(self.start(env, "cage")["host"], "copland")
+            self.down.add("czerny")
+            self.assertEqual(self.start(env, "cage"), {"outcome": "ran", "host": "cage"})
+            self.assertIn("czerny's ledger can't be read", self.logs[-1])
+            self.down.clear()
+
+
+class OwnHostOnly(Farm):
+    """A loop that is due for a reason of its own host's (gate.OWN_ONLY): only that host's PASS answers it, but a
+    failure on any host of the class counts."""
+
+    def each_rule(self, test):
+        """TEST(another run on cage, this one on cage with its loop due by the rule, one of another commit on czerny)."""
+        for rule in gate.OWN_ONLY:
+            with self.subTest(rule):
+                self.ledgers, self.down, self.asked = {}, set(), []
+                test(self.env("t2g-1", ["cage"]), self.env("t2g-2", ["cage"], rule=rule), self.env("t2g-3", ["czerny"], commit=B))
+
+    def test_a_failure_on_another_host_keeps_its_force(self):
+        def test(other, mine, third):
+            self.write(other, "cage", T1)
+            self.assertEqual(self.start(mine, "cage")["rows"], [f"cage-{T1}"])
+            self.assertEqual(sorted(self.asked), ["cage", "choubox", "copland", "czerny"])
+            for kw in (dict(inputs={"harness": {}}), dict(verdict="HARNESS"), dict(valid=False)):     # these say nothing of this test
+                self.ledgers["czerny"] = []
+                self.write(third, "czerny", T2, **dict(dict(verdict="FAIL"), **kw))
+                self.assertEqual(self.start(mine, "cage")["outcome"], "adopted", kw)
+            for bad in ("FAIL", "FLAKY-FAIL"):
+                self.ledgers["czerny"] = []
+                self.write(third, "czerny", T2, bad)
+                self.assertEqual(self.start(mine, "cage"), {"outcome": "ran", "host": "cage"}, bad)
+            self.write(other, "cage", T3)
+            self.assertEqual(self.start(mine, "cage")["rows"], [f"cage-{T3}"])
+        self.each_rule(test)
+
+    def test_one_the_plan_knew_too(self):
+        """It may be older than the rows the hosts are asked for now, and the PASS of a run begun before it."""
+        def test(other, mine, third):
+            self.write(third, "czerny", T1, "FAIL")
+            bad, = self.ledgers["czerny"]
+            mine.rows = [bad, dict(bad, id="newer", cell="gate:holt", verdict="PASS", t=T3)]
+            self.write(other, "cage", T4, start="2026-12-02T04:00:00Z")
+            self.assertEqual(self.start(mine, "cage"), {"outcome": "ran", "host": "cage"})
+            self.write(other, "cage", T4, start=T2, id="since")
+            self.assertEqual(self.start(mine, "cage")["rows"], ["since"])
+        self.each_rule(test)
+
+    def test_another_hosts_pass_is_none_to_take(self):
+        def test(_, mine, __):
+            self.write(self.env("t2g-1", ["czerny"]), "czerny", T1)
+            self.assertEqual(self.start(mine, "cage"), {"outcome": "ran", "host": "cage"})
+            self.assertEqual(self.asked, ["cage"])      # with none to take, no other host is asked
+        self.each_rule(test)
+
+    def test_a_host_that_cant_be_asked_may_have_failed(self):
+        def test(other, mine, _):
+            self.write(other, "cage", T1)
+            self.down.add("copland")
+            self.assertEqual(self.start(mine, "cage"), {"outcome": "ran", "host": "cage"})
+            self.assertIn("copland's ledger can't be read", self.logs[-1])
+        self.each_rule(test)
 
 
 if __name__ == "__main__":

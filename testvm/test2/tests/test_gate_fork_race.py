@@ -64,11 +64,15 @@ def listing():
     return read(GATE, "restic-race.txt")
 
 
-def races(events=None, line300="fnr.node = node"):
+def races(events=None, line300="fnr.node = node", files=None):
     """go-races.py's object for EVENTS (default race-archiver.json's), in a tree whose file_saver.go has the lines the
-    race names, 300 as LINE300."""
+    race names, 300 as LINE300, and with FILES, {path: its text}."""
     src = tempfile.mkdtemp(prefix="restic-", dir=_tmp)
     os.makedirs(os.path.join(src, "internal", "archiver"))
+    for path, text in (files or {}).items():
+        os.makedirs(os.path.dirname(os.path.join(src, path)), exist_ok=True)
+        with open(os.path.join(src, path), "w", encoding="utf-8") as f:
+            f.write(text)
     text = {199: "\t\t\tfnr.node = nil", 300: "\t" + line300}
     with open(os.path.join(src, SAVER), "w", encoding="utf-8") as f:
         f.write("".join(text.get(n, "") + "\n" for n in range(1, 321)))
@@ -132,6 +136,48 @@ class GoRaces(unittest.TestCase):
         got = races(event("run", "TestA") + event("output", "TestA", "    a_test.go:3: race detected du") +
                     event("output", "TestA", "ring execution of test\n") + event("fail", "TestA") + event("fail"))
         self.assertEqual([(f["test"], f["raced"]) for f in got["failed"]], [("TestA", True)])
+
+
+class FailedByItselfToo(unittest.TestCase):
+    """A test that the known race failed, and whose own check failed as well: `testing.go:1712: race detected ...` says
+    the one, a line as any log's the other."""
+
+    FILES = {"internal/archiver/add_files_test.go": "\n" * 97 + "\tt.Logf(\"saved as %v\", id)\n\trtest.OK(t, err)\n\tt.Errorf(msg)\n",
+             "internal/archiver/archiver.go": 'package archiver\n', "internal/test/helpers.go": 'import (\n\t"testing"\n)\n'}
+
+    def judge(self, *lines, test=RAN, more=""):
+        """The recorded race with LINES in the output of TEST, and the events MORE after it."""
+        said = "".join(event("output", test, x + "\n", pkg="internal/archiver") for x in lines)
+        return judged(beside(races(said + read(FX, "race-archiver.json") + more, files=self.FILES)))
+
+    def fails(self, want, *lines, **k):
+        o = self.judge(*lines, **k)
+        self.assertEqual((o.verdict, o.needs["internal/archiver"], o.fails), ("FAIL", "FAIL", ["internal/archiver: " + want]))
+        self.assertEqual(o.extra["known_races"], {SAVER + ": fnr.node = node": 1})
+
+    def test_a_check_of_its_own(self):
+        by = f"{RAN} failed by itself too, beside a data race: "
+        self.fails(by + "archiver_test.go:99: wrong node: want 3 extents, got 1", "    archiver_test.go:99: wrong node: want 3 extents, got 1")
+        self.fails(by + "add_files_test.go:100: saved as 1; helpers.go:9: no", "    add_files_test.go:100: saved as 1", "    helpers.go:9: no")
+        # where a helper logs in tests that pass, its error
+        self.fails(by + "add_files_test.go:233: chdir /mnt/x: no such file", "    add_files_test.go:233: chdir /mnt/x: no such file")
+        self.fails(by + "panic: runtime error: index out of range [3]", "panic: runtime error: index out of range [3]")
+
+    def test_logs_are_no_failure(self):
+        """The recorded ones among them: `add_files_test.go:233: chdir to ...` is rtest.Chdir's, in tests that passed too."""
+        o = self.judge("    add_files_test.go:98: saved as 0123abcd", "    add_files_test.go:71: chdir to /another/place",
+                       "    archiver.go:7: a message of the backup's own", "        its second line")
+        self.assertEqual((o.verdict, o.fails, o.extra["failed_by_them_alone"]), ("PASS", [], ["internal/archiver " + RAN]))
+
+    def test_the_test_around_it(self):
+        self.fails("TestAddFileRefused failed: add_files_test.go:100: 3 cases, want 4", "    add_files_test.go:100: 3 cases, want 4",
+                   test="TestAddFileRefused")
+
+    def test_one_that_never_ended(self):
+        """The test binary died in it: go test has no result for it, and what came after it didn't run."""
+        died = event("run", "TestLast", pkg="internal/archiver") + event("output", "TestLast", "fatal error: all goroutines are asleep\n",
+                                                                         pkg="internal/archiver")
+        self.fails("TestLast failed: fatal error: all goroutines are asleep", more=died)
 
 
 class Judge(unittest.TestCase):

@@ -102,10 +102,12 @@ once (R21).  With the lock held, just before the layer starts, its host's ledger
 again, and a PASS that another run has got since this run's plan was made is taken instead of
 running the layer again (passed_since; T2_GATE_ADOPT=0: never): a valid one at the planned key,
 from the same commit and dirty files (adoptable), begun after every failure at that key was
-written.  A fresh word's cell (All, SweepTest2, a layer named) always runs, and so does one
-whose host doesn't answer.  For a layer one host of a class runs, runs of it at one key that
-could take each other's PASS (of one tree and set) wait for each other on every host of the
-class, this run's or not (.lock-gate-LAYER-CLASS-KEY-TREE-SET), and take it.
+written, on whichever host that was: with a PASS to take, the ledger of every other host that
+could have run the layer is read too.  A fresh word's cell (All, SweepTest2, a layer named)
+always runs, and so does one when a host asked doesn't answer.  For a layer one host of a class
+runs, runs of it at one key that could take each other's PASS (of one tree and set) wait for each
+other on every host of the class, this run's or not (.lock-gate-LAYER-CLASS-KEY-TREE-SET), and
+take it.
 """
 
 import fcntl
@@ -521,14 +523,6 @@ if d.get("measure"):
             out["measure"][c] = ctx.measure(c, opts=d.get("opts"), src=src, facts=facts)
         except Exception as e:
             out["measure"][c] = {"error": "%s: %s" % (type(e).__name__, e)}
-if d.get("rows_of"):
-    from t2lib import ledger
-    q = d["rows_of"]
-    out["rows_of"] = []
-    if os.path.exists(ctx.ledger_path):
-        with open(ctx.ledger_path, "rb") as f:   # (100 MB and more: only the cell's lines are parsed)
-            rs = [ledger.parse_line(x) for x in f if q["cell"].encode() in x]
-        out["rows_of"] = [r for r in rs if r and r.get("cell") == q["cell"] and str(r.get("t") or "") >= q["since"]]
 if d.get("append"):
     out["ids"] = []
     for r in d["append"]:
@@ -538,6 +532,34 @@ if d.get("append"):
             out["ids"].append(["error", "%s: %s" % (type(e).__name__, e)])
 sys.stdout.write(json.dumps(out))
 '''
+
+# One cell's lines in this host's ledger, and the commit of the run's copy when there is one here.
+# It imports nothing of ours: a host this run isn't on may have no copy of its tree.
+ROWS_SCRIPT = r'''
+import json, os, socket, sys
+d = json.loads(_T2_DATA)
+q, out = d["rows_of"], {"lines": [], "tree": None}
+path = d["env"].get("T2_LEDGER") or os.path.join(d["env"]["T2_HOST_ROOT"], "ledger", socket.gethostname().split(".")[0] + ".jsonl")
+path = os.path.expanduser(os.path.expandvars(path))
+if q["since"] or os.path.exists(path):   # (one that had rows and is gone is no empty one: an error)
+    with open(path, "rb") as f:          # (300 MB and more: only the cell's lines are parsed)
+        for x in f:
+            if q["cell"].encode() in x:
+                try:
+                    r = json.loads(x)
+                except ValueError:
+                    continue
+                if isinstance(r, dict) and r.get("cell") == q["cell"] and str(r.get("t") or "") >= q["since"]:
+                    out["lines"].append(x.decode())
+try:
+    with open(os.path.join(os.path.expanduser(d["copy"]), "T2-COPY.json"), encoding="utf-8") as f:
+        c = json.load(f)
+    out["tree"] = {"commit": c.get("commit"), "dirty": c.get("dirty")}
+except (OSError, ValueError):
+    pass
+sys.stdout.write(json.dumps(out))
+'''
+ROWS_S = 60     # a host that takes longer to answer can't be asked
 
 
 def _finish(o, host, out, t, tag=None, reserve=None):
@@ -1352,6 +1374,14 @@ def append_row(env, host, row):
 
 # --- one layer, with its rerun -------------------------------------------------------------
 
+def told(note, extra):
+    """What the report's line says first of a result, from its row's NOTE and EXTRA: that gate:holt's
+    ignored and skipped tests aren't its last PASS's (gate_judge_holt's .say), then a note that names
+    an unaccepted plan diff (R23), no older build to compare with, or a self-test's unusual skips."""
+    first = ("plan diff not yet accepted", "unproven golden plans", NO_OLD_BUILD, selftest_judge.UNUSUAL)
+    return [x for x in ((extra or {}).get("say"), note if (note or "").startswith(first) else None) if x]
+
+
 def run_one(env, cell, attempt_fn):
     """CELL's attempts (ATTEMPT_FN(n) -> Outcome; a second on FAIL or HARNESS), each
     measured and written.  Its RunResult cell entry."""
@@ -1373,6 +1403,8 @@ def run_one(env, cell, attempt_fn):
         except Exception as ex:   # noqa: BLE001 - the layer's code failing is a harness result
             o = harness(f"{type(ex).__name__}: {ex}")
         start = o.start or start   # the fork layers ran before run_one: their own start
+        if getattr(o, "say", None):
+            o.extra["say"] = o.say     # (told: a run that takes this row says it too)
         if a == 2 and first == "FAIL" and o.verdict == "PASS":
             o.verdict, o.fails = "FLAKY-FAIL", first_fails
             o.note = cut("passed on the rerun after a FAIL: flaky" + (f"; {o.note}" if o.note else ""), 1000)
@@ -1413,10 +1445,7 @@ def run_one(env, cell, attempt_fn):
             env.log(f"{cell}: no rerun: attempt {a}'s job may still run")
             break
     name, _ = split_cell(cell)
-    if o.note and o.note.startswith(("plan diff not yet accepted", "unproven golden plans", NO_OLD_BUILD, selftest_judge.UNUSUAL)):
-        reasons = [o.note] + reasons   # R23: the report names the unaccepted plan diff
-    if getattr(o, "say", None):        # (gate:holt's ignored and skipped tests aren't its last PASS's)
-        reasons = [o.say] + reasons
+    reasons = told(o.note, o.extra) + reasons
     cls = {"PASS": "pass", "FLAKY-FAIL": "fail", "FAIL": "fail", "HARNESS": "harness"}.get(o.verdict, "lost")
     if lost:   # the ledger doesn't hold what this entry says: the cell stays due, and the run says so
         cls = "lost"
@@ -1757,54 +1786,77 @@ def adoptable(r, tree, set_name, run):
 def passed_since(env, cell, key, hosts):
     """CELL's entry, outcome adopted, from the newest PASS another run has got since this run's plan was
     made (taken_from's KEY and HOSTS, whose ledgers are read now) of the test this run would do
-    (adoptable), no failure at KEY hidden by it (class_pass).  None: CELL runs, as when a ledger
-    can't be read."""
+    (adoptable), no failure at KEY hidden by it (class_pass), on whichever host: with a PASS to take,
+    other_hosts are asked for theirs.  None: CELL runs, as when a host asked can't answer (it may
+    have a failure)."""
     if key is None:
         return None
     name, at = split_cell(cell)
-    known = {r.get("id") for r in env.rows}
-    cells = {f"gate:{name}@{h}" if at else cell: h for h in hosts}
-    rows, trees = [r for r in env.rows if r.get("cell") in cells], {}
-    for c, h in cells.items():
-        newest = parse_utc(max((str(r.get("t") or "") for r in env.rows if r.get("host") == h), default=""))
-        got, trees[h] = rows_since(env, h, c, utc_now(newest - 600) if newest else "")
-        if got is None and h != "mac" and not env.copy.get(h):
-            continue   # (not one of this run's hosts, and no copy of this tree there, so no run of it
-            #             whose PASS could be taken, or it's down: what the plan knew of it)
-        if got is None:
-            env.log(f"{cell}: {h}'s ledger can't be read: it runs here")
+    known, set_name = {r.get("id") for r in env.rows}, tested_set(env, name)
+    mine, others = ({h: f"gate:{name}@{h}" if at else cell for h in hs} for hs in (hosts, other_hosts(env, cell, hosts)))
+    rows, trees, r = [r for r in env.rows if r.get("cell") in (*mine.values(), *others.values())], {}, None
+    for asked in (mine, others):
+        for h, (got, tree) in rows_now(env, asked).items():
+            if got is None:
+                env.log(f"{cell}: {h}'s ledger can't be read: it runs here")
+                return None
+            rows += [r for r in got if r.get("id") not in known]
+            trees[h] = tree
+        r = class_pass(cell, key, rows, lambda r: r.get("id") not in known and r.get("host") in mine
+                       and adoptable(r, trees.get(r.get("host")), set_name, env.run))
+        if r is None:
             return None
-        rows += [r for r in got if r.get("id") not in known]
-    set_name = tested_set(env, name)
-    r = class_pass(cell, key, rows, lambda r: r.get("id") not in known
-                   and adoptable(r, trees.get(r.get("host")), set_name, env.run))
-    if r is None:
-        return None
     env.log(f"{cell}: {r.get('host')} passed it at this key since the plan ({r.get('id')}, run {r.get('run')}): not run again")
     return adopted(env, cell, r, f"{r.get('host')}'s PASS stands: {r.get('id')}, run {r.get('run')}'s, since the plan")
+
+
+def other_hosts(env, cell, hosts):
+    """The hosts but HOSTS (taken_from's) whose failure of CELL's layer counts for CELL: the rest of the
+    class, for a layer one host of a class runs (class_hosts), due by a rule in OWN_ONLY; any host of the
+    table that is of its host's architecture, for a layer without @HOST: it runs wherever a run's plan
+    places it."""
+    name, at = split_cell(cell)
+    if "mac" in hosts:
+        return ()
+    may = class_hosts(entry_or_empty(env.layers, name), at) if at else hosts_table.names(arch=hosts_table.host_arch(hosts[0]))
+    return tuple(h for h in may if h not in hosts)
+
+
+def rows_now(env, cells):
+    """{host: rows_since()'s answer} for CELLS, {host: the cell to ask it for}: all asked at once, each
+    from a little before what the plan knew of it."""
+    out = {h: (None, None) for h in cells}
+
+    def ask(h):
+        newest = parse_utc(max((str(r.get("t") or "") for r in env.rows if r.get("host") == h), default=""))
+        out[h] = rows_since(env, h, cells[h], utc_now(newest - 600) if newest else "")
+    ths = [threading.Thread(target=ask, args=(h,)) for h in cells]
+    for th in ths:
+        th.start()
+    for th in ths:
+        th.join()
+    return out
 
 
 def rows_since(env, host, cell, since):
     """(rows of CELL in HOST's ledger written since SINCE, this run's tree there), read now
     (the Mac's mac.jsonl, and its Mac tree or checkout, for mac); (None, None) when they can't be read.
-    A host that isn't this run's is read through the copy another run of this tree has there: a
-    tree's copy is at one path on every host (copies.py: COPY_ROOT/ID)."""
-    if host == "mac":
-        from . import ledger, mac_ledger_file
-        try:
+    The tree is None on a host with no copy of it, so that no run of it has run there.  One that isn't
+    this run's may have another run's: a tree's copy is at one path on every host (copies.py:
+    COPY_ROOT/ID)."""
+    from . import ledger, mac_ledger_file
+    try:
+        if host == "mac":
             mf = env.mac_fields()
             rows = [r for r in ledger.read(mac_ledger_file()).rows
                     if r.get("cell") == cell and str(r.get("t") or "") >= since]
             return rows, {"commit": mf["commit"], "dirty": mf["dirty"]}
-        except Exception:   # noqa: BLE001 - nothing adopted: the layer runs
-            return None, None
-    try:
         copy = env.copy.get(host) or next(p for p in env.copy.values() if p)
-        data = {"test2": copy.rstrip("/") + "/testvm/test2", "rows_of": {"cell": cell, "since": since}, "env": _host_env(env)}
-        r = env.io.script(host, HOST_SCRIPT, data, timeout=120)
+        data = {"copy": copy, "rows_of": {"cell": cell, "since": since}, "env": _host_env(env)}
+        r = env.io.script(host, ROWS_SCRIPT, data, timeout=ROWS_S)
+        return [x for x in (ledger.parse_line(x.encode()) for x in r["lines"]) if x], r["tree"]
     except Exception:   # noqa: BLE001 - nothing adopted: the layer runs
         return None, None
-    return r.get("rows_of"), r.get("tree")
 
 
 def adopted(env, cell, r, why):
@@ -1812,10 +1864,8 @@ def adopted(env, cell, r, why):
     written, and its host is the one that ran it."""
     name, _ = split_cell(cell)
     pc = env.plan_cell(cell)
-    reasons = [cut(why)] + list(getattr(pc, "reasons", None) or [])
     note = r.get("note")
-    if note and note.startswith(("plan diff not yet accepted", "unproven golden plans")):
-        reasons = [note] + reasons
+    reasons = told(note, r.get("extra")) + [cut(why)] + list(getattr(pc, "reasons", None) or [])
     return {"cell": cell, "outcome": "adopted", "rule": getattr(pc, "rule", None) or "fresh:names",
             "reasons": reasons[:20], "rows": [r.get("id")],
             "verdict": "PASS", "class": "pass", "unwritten": 0, "valid": True, "gm": 0.0, "wall_s": 0, "gb": None,

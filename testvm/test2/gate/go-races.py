@@ -6,8 +6,9 @@ Usage: go-races.py SRC TEST.json      (fork-race.sh runs it; SRC: restic's sourc
 Prints one JSON object, its packages named by their directory in SRC:
   packages  {DIR: {"result": "pass", "fail", "skip" or null (it ended without one), "secs", "tests", "tail"}},
             tail the end of what it printed outside its tests, or of its failed build
-  failed    [{"pkg", "test", "raced", "tail"}]: each test that failed (of a test and its subtests the
-            innermost), raced when Go says that a race was detected while it ran
+  failed    [{"pkg", "test", "raced", "own", "tail"}]: each test that failed (of a test and its subtests the
+            innermost, and one with an "own"), raced when Go says that a race was detected while it ran;
+            own the lines that say it failed by itself too (own())
   races     [{"pkg", "test", "at", "n", "text"}]: each data race once, n the times it was reported, at its
             two accesses, {"op", "func", "file", "line", "src"}: the innermost frame in SRC (file "" when
             the stack was lost), src that line of the source; text the report's start
@@ -27,6 +28,10 @@ FUNC = re.compile(r"^  (\S.*)\(\)$")
 PLACE = re.compile(r"^      (/.*):(\d+)(?: \+0x[0-9a-f]+)?$")
 NOISE = re.compile(r"^\s*(?:=== (?:RUN|PAUSE|CONT|NAME)|--- (?:FAIL|PASS|SKIP): )")
 RACED = "race detected during execution of test"
+SAID = re.compile(r"^\s+([\w.-]+\.go):(\d+): (.*)$")          # a test's Log, Error or Fatal, under its line
+CALL = re.compile(r"\.(Log|Error|Fatal)f?\(")
+DIED = re.compile(r"^(?:panic|fatal error): ")
+VARIES = re.compile(r"/[^\s:]*|\b[0-9a-f]{8,}\b|\d+")         # a path, an ID, a number
 
 
 def short(name):
@@ -68,6 +73,37 @@ def accesses(src, block):
     return out
 
 
+def testers(src):
+    """The names of the files whose lines can fail a test, but for *_test.go: Go's testing.go, and those of
+    SRC that import testing.  (A command's own message is logged too, under the line that wrote it.)"""
+    names = {"testing.go"}
+    for d, _, files in os.walk(src):
+        for n in files:
+            if n.endswith(".go") and not n.endswith("_test.go") and n not in names:
+                with open(os.path.join(d, n), encoding="utf-8", errors="replace") as f:
+                    if '"testing"' in f.read():
+                        names.add(n)
+    return names
+
+
+def own(src, names, pkg, said, passed):
+    """The lines of SAID, what a failed test printed, that say it failed by itself, whatever raced: a
+    crash, and what it wrote with testing's functions from its files and NAMES (testers()), but for its
+    logs.  Go prints a log as it does an error.  It is one when its line in the test's file calls Log,
+    or, where that calls a helper, when a test that passed wrote it too (PASSED, without VARIES)."""
+    out = []
+    for x in said:
+        m = SAID.match(x)
+        if m and RACED not in x and (m.group(1).endswith("_test.go") or m.group(1) in names):
+            name, n, text = m.groups()
+            call = CALL.search(source(src, f"{pkg}/{name}", int(n))) if name.endswith("_test.go") else None
+            if not (call.group(1) == "Log" if call else text and VARIES.sub("#", text) in passed):
+                out.append(x.strip())
+        elif DIED.match(x):
+            out.append(x)
+    return out
+
+
 def main(src, path):
     src = os.path.abspath(src)
     pkgs, output, status, builds = {}, {}, {}, {}
@@ -91,6 +127,8 @@ def main(src, path):
                         o[-1][1] += part
                     else:
                         o.append([test, part])
+            elif act == "run":
+                status.setdefault((pkg, test), "run")
             elif act in ("pass", "fail", "skip"):
                 if test:
                     if status.get((pkg, test)) != "fail":     # with -count=N a later pass doesn't undo it
@@ -117,10 +155,15 @@ def main(src, path):
             r["n"] += 1
         if pkgs[pkg]["result"] != "pass" and not pkgs[pkg]["tail"]:
             pkgs[pkg]["tail"] = tail([x for t, x in lines if not t])
-    for (pkg, test), st in sorted(status.items()):
-        if st == "fail" and not any(p == pkg and s == "fail" and t.startswith(test + "/") for (p, t), s in status.items()):
-            said = [x for t, x in output.get(pkg, []) if t == test]
-            failed.append({"pkg": pkg, "test": test, "raced": any(RACED in x for x in said), "tail": tail(said)})
+    bad = {k for k, st in status.items() if st in ("fail", "run")}       # ("run": it never ended)
+    names = testers(src) if bad else set()
+    passed = {VARIES.sub("#", m.group(3)) for pkg, o in output.items() for t, x in o if status.get((pkg, t)) == "pass"
+              for m in [SAID.match(x.rstrip("\n"))] if m}
+    for pkg, test in sorted(bad):
+        said = [x.rstrip("\n") for t, x in output.get(pkg, []) if t == test]
+        mine = own(src, names, pkg, said, passed) + ["it has no result"] * (status[(pkg, test)] == "run")
+        if mine or not any(p == pkg and t.startswith(test + "/") for p, t in bad):
+            failed.append({"pkg": pkg, "test": test, "raced": any(RACED in x for x in said), "own": mine[:5], "tail": tail(said)})
     json.dump({"packages": pkgs, "failed": failed, "races": list(races.values())}, sys.stdout, indent=1)
     print()
 

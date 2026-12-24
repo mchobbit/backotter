@@ -883,7 +883,8 @@ boot tests on every image (BIOS and UEFI).
   passed with COMMIT's).  No record, or another's, refuses the refresh and
   says what to build.  `RESCUE_UNTESTED=1` does without the PASS and the
   digest (not without `bko-rescue.built`: the build's own commit and tests),
-  the user's override only.
+  the user's override only.  Each copy must be the build that was checked, or
+  the set keeps what it had.
 - Every image build takes bko-rescue when the set has the platform, and
   warns when it hasn't (`make-img-bsd.sh`, `build-backotter-layer.sh` with
   the ELF-machine check and `bko-rescue --version` in the chroot, each
@@ -3759,10 +3760,17 @@ two (rescue-bin's bko-rescue is the pin's too until the next refresh):
   rescue/ has it now`, with the commits since (not of tests, comments,
   documents or version lines alone).  Where a run could tell nothing new the
   cell is not runnable until the refresh: its newest run of the same two
-  binaries is a FAIL (a fix in rescue/ isn't in them), or its launcher,
-  bko-store or driver has changed since as well, and the two haven't passed
-  with it as it is.  An image that carries that pair then needs a refresh and
-  a rebuild, or a run by hand.
+  binaries is a FAIL (a fix in rescue/ isn't in them) and the harness, the
+  judge, the guest and the image are what they were (once one has changed it
+  runs again: the FAIL may have been that one's; the one-time rescuers of
+  openbsd8, omnios60 and dragonfly6, which each host makes with an ID of its
+  own, count as changed only when the disk of the host that ran it has), or
+  its launcher, bko-store or driver has changed since as well, and the two
+  haven't passed with it as it is.  An image that carries that pair then needs
+  the refresh, a PASS of the cell and a rebuild (which alone would take the
+  same bko-rescue again) or, where its own two haven't failed and the launcher
+  and driver haven't moved on with rescue/ (by hand too the image gets the
+  checkout's launcher), a run by hand.
 - The launcher and bko-store are the checkout's, as the next image's;
   rustic-bko is the pinned image's.
 - The row (rows_holt.py) has both sha256s as the image gave them once they
@@ -3796,12 +3804,15 @@ ImgTest2 child).
 `refuse:bko-rescue`).  An image built from 2026-12-24 on (its file name's
 day; `holt.rescue.images_from`) needs a PASS of its platform's +rescue cell
 with its own bko-rescue and its own bko-holt together: without one it isn't
-run, and the plan names the command.  The image's own two are judged first:
-their newest run decides, and only where they have none does a FAIL of that
-bko-rescue with another bko-holt refuse the image.  Each host's image is
-judged by itself, and one refused refuses the cell.  Three gaps let an image
-by, and are never silent: the plan's note, the row of the host's image
-(`refuse:bko-rescue` SKIP for the first) and the report say
+run, and the plan names the command.  That is the cell; or, where no cell can
+run the image's own two, a run by hand, if that can still tell something
+(above), or the way to a new image: rescue-bin's refresh if the cell waits
+for it, the cell unless its two have passed, the rebuild.  The image's own
+two are judged first: their newest run decides, and only where they have none
+does a FAIL of that bko-rescue with another bko-holt refuse the image.  Each
+host's image is judged by itself, and one refused refuses the cell.  Three
+gaps let an image by, and are never silent: the plan's note, the row of the
+host's image (`refuse:bko-rescue` SKIP for the first) and the report say
 
 - `bko-rescue untested at its digest`: no run at all, on an image built
   before that day, or of a platform with no +rescue cell;
@@ -3813,9 +3824,10 @@ by, and are never silent: the plan's note, the row of the host's image
 So the published images of 2026-12-17 still run, and say the first.  No cell
 runs their bko-rescue any more: rescue-bin still has it, but holt/ has moved
 on, and the refresh replaces it.  Only a run by hand on their own two would
-speak for them.  Their bko-holt is older than the fixes RT14's runs led to
-(the disk chooser on the BSDs and illumos, Haiku's restart), so it is
-expected to fail there, and that row would refuse them.
+speak for them, and the plan names none: rescue/ and the launchers have moved
+on since, and their bko-holt is older than the fixes RT14's runs led to (the
+disk chooser on the BSDs and illumos, Haiku's restart), so it is expected to
+fail there, and that row would refuse them.
 
 **For a new image,** then: HoltTest2, `img-refresh-holt.sh` and
 `img-refresh-rescue.sh`, the +rescue cells (step 6 of "The first image round

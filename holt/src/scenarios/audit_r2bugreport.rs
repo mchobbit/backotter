@@ -7,7 +7,7 @@
 
 use super::audit_probe::{SECTORS, START, ext4, machine, mbr_disk, planned, uuid};
 use super::kdelinux::{kdelinux_runner, kdelinux_tree};
-use super::{arr, easyos, puppy, run, s, tinyhat, ubuntu_core};
+use super::{arr, easyos, puppy, run, s, steamos, tinyhat, ubuntu_core, zimaos};
 use crate::json::Value;
 use crate::load::commands::{self, Built, Cmd};
 use crate::load::layout::Layout;
@@ -91,10 +91,10 @@ fn said(b: &Built, at: &str) -> Vec<String> {
         .collect()
 }
 
-/// r2bugreport-1: KDE Linux, Tiny Hat, Puppy and EasyOS back up their own
-/// tree only.  A restore that makes a second disk's ext4 anew, with nothing
-/// to put into it, is refused or says so (as SteamOS's and GNOME OS's plans
-/// do); a disk the plan leaves alone is fine too.
+/// r2bugreport-1: KDE Linux, Tiny Hat, Puppy, `EasyOS` and `ZimaOS` back up
+/// their own tree only.  A restore that makes a second disk's ext4 anew, with
+/// nothing to put into it, is refused or says so (as `SteamOS`'s and GNOME
+/// OS's plans do); a disk the plan leaves alone is fine too.
 #[test]
 fn r2bugreport_1_another_disk_is_not_erased_unsaid() {
     let kde = || {
@@ -118,8 +118,13 @@ fn r2bugreport_1_another_disk_is_not_erased_unsaid() {
         add_data_disk(&t, DATA_AT);
         ("EasyOS", "vda", easyos::live_run(&t).0)
     };
+    let zima = || {
+        let t = zimaos::live_tree(false);
+        add_data_disk(&t, DATA_AT);
+        ("ZimaOS", "vda", zimaos::live_run(&t).0)
+    };
     let mut silent = Vec::new();
-    for (name, system, v) in [kde(), th(), pup(), easy()] {
+    for (name, system, v) in [kde(), th(), pup(), easy(), zima()] {
         let b = planned_on(&v, system);
         let format = formats_data_disk(&b);
         if !backed_up(&v, DATA_AT) && !format.is_empty() && said(&b, DATA_AT).is_empty() {
@@ -182,7 +187,9 @@ fn r2bugreport_2_ubuntu_core_says_another_disk_is_left_out() {
 /// The A6 refusal (r2bugreport-1 and -2) is coded `disk_not_in_backup`, with
 /// the disks `--leave-out-disk` takes, the system's disks and the system's
 /// name beside its text, so that bko-rescue can offer to leave them out
-/// (holt-json.md, "Plan problems").  The text is unchanged.
+/// (holt-json.md, "Plan problems").  And load takes the text's advice:
+/// `--leave-out-disk` with the disks it names is no problem and leaves out
+/// those alone (on `ZimaOS` load refused it until 2026-12-23).
 #[test]
 fn r2bugreport_a6_refusal_names_its_disks() {
     use crate::load::codes::ProblemCode;
@@ -213,7 +220,19 @@ fn r2bugreport_a6_refusal_names_its_disks() {
         let v = ubuntu_core::snapcore_run(&ubuntu_core::snapcore_sys(&t, ""));
         ("Ubuntu Core", "vda", v)
     };
-    for (name, system, v) in [kde(), th(), pup(), easy(), core()] {
+    let zima = || {
+        let t = zimaos::live_tree(false);
+        add_data_disk(&t, DATA_AT);
+        ("ZimaOS", "vda", zimaos::live_run(&t).0)
+    };
+    // Its own check (load/steamos.rs), the same problem.
+    let steam = || {
+        let st = steamos::Steam::default();
+        let t = steamos::steamos_tree(st);
+        add_data_disk(&t, DATA_AT);
+        ("SteamOS", "vda", run(&t, true, steamos::steamos_runner(st)))
+    };
+    for (name, system, v) in [kde(), th(), pup(), easy(), core(), zima(), steam()] {
         let b = planned_on(&v, system);
         let coded: Vec<_> = b
             .coded_problems()
@@ -233,16 +252,27 @@ fn r2bugreport_a6_refusal_names_its_disks() {
             "{name}: {coded:?}\nall: {:?}",
             b.coded_problems().0
         );
-        // The dump says it before any restore, with the option.
+        // The dump says it before any restore, with the option (SteamOS's in
+        // steamos.rs, in its own words).
+        let says = match name {
+            "SteamOS" => "SteamOS: disk sdk isn't the system's, so its files are not in the backup",
+            _ => "nothing of the backup's tree is on sdk (",
+        };
         let marks: Vec<_> = arr(&v, &["restore_refused"])
             .iter()
-            .filter(|x| s(x, &["text"]).contains("nothing of the backup's tree is on sdk ("))
+            .filter(|x| s(x, &["text"]).contains(says))
             .map(|x| s(x, &["accept"]).to_string())
             .collect();
         assert_eq!(marks, ["--leave-out-disk"], "{name}");
         // The JSON a plan document carries.
         let j = coded[0].to_json();
         assert_eq!(j.get("code").and_then(Value::as_str), Some("disk_not_in_backup"), "{name}");
+        // The advice, taken: sdk is left out, and it alone.
+        let l = Layout::from_json(v).unwrap();
+        let left = l.leave_out_disks(&["sdk".to_string()]);
+        assert!(left.problems.is_empty(), "{name}: {:?}", left.problems);
+        assert!(left.layout.disk("sdk").is_none(), "{name}");
+        assert_eq!(left.layout.disks.len(), l.disks.len() - 1, "{name}");
     }
 }
 

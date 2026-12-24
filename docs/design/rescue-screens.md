@@ -2134,7 +2134,7 @@ The codes come from two places.  bko-holt's are for `holt-json.md` (D12):
 - `disk_not_in_backup` (audit 2026-12-14 A6, 2026-12-18): a plan
   problem, an old disk that holds none of the backup of a system whose
   backup is its own tree only (KDE Linux, Tiny Hat, Puppy, EasyOS, Ubuntu
-  Core, SteamOS); restoring it would erase its new disk and leave it
+  Core, ZimaOS, SteamOS); restoring it would erase its new disk and leave it
   empty.  Disks asks once, when its first plan has it and before a disk
   is chosen for it ("Leave a disk out?", the focus on No, Esc no): a yes
   passes `--leave-out-disk SRC` for each of the problem's `disks` from

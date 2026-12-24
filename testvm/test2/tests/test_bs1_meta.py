@@ -17,6 +17,7 @@ import struct
 import tempfile
 import unittest
 from pathlib import Path
+from unittest import mock
 
 if os.geteuid() == 0:
     raise unittest.SkipTest("BackShot1's tests don't run as root")     # as the others' (test_bs1_manifest.py)
@@ -38,6 +39,17 @@ LABEL, ACL, DEFAULT = "security.selinux", "system.posix_acl_access", "system.pos
 FILE, DIR, LINK = "0o100644", "0o40755", "0o120777"
 THEN, LATER = "1790000000000000000", "1790000100000000000"
 STEAM = "home/deck/.local/share/Steam/"
+# The Steam client's manifest of its packages, and files of the real one
+# (steamos-3.9.8-20261215-064141) named for their version or content.
+CLIENT = STEAM + "package/steam_client_steamdeck_stable_steamrt64.manifest"
+RUNTIME = STEAM + "steamrt64/pv-runtime/steam-runtime-steamrt/"
+VERSIONED = [STEAM + p for p in (
+    "package/bins_steamrt64.zip.vz.185e588d04da860041cad5d0e88b5cd8712dba9a_42225321", "package/strings_en_all.zip.feda688b91f12c45b6e576c6ca63705793617543",
+    "steamui/4135.js", "steamui/css/8624.css", "steamui/chunk~2dcc5aaf7.js", "steamui/css/chunk~1a96cdf59.css", "steamui/libraries/libraries~00299a408.js",
+    "bin/hardwareupdater/IBEX_FW_6925D603.fw", "clientui/images/8669e97b288da32670e77181618c3dfb.png", "steamrt64/libavcodec.so.62",
+    "ubuntu12_32/video/libavutil.so.59", "ubuntu12_32/libx264.so.142.md5")] + [RUNTIME + p for p in (
+        "steamrt3c_platform_3c.0.20261103.268067", "steamrt3c_platform_3c.0.20261103.268067/files/bin/bash",
+        "pressure-vessel/metadata/steam-runtime-tools_0.20261103.0.txt", "pressure-vessel/lib/x86_64-linux-gnu/steam-runtime-tools-0/libffi.so.6")]
 
 
 def label(typ, user="system_u"):
@@ -317,6 +329,51 @@ class Known(Case):
                 for line in lines:
                     self.assertIn(f"\n{line}", out)
 
+    def test_the_labels_a_relabelling_boot_leaves(self):
+        """The policy's types: never none or unlabeled_t, on no path, and under
+        /boot, where they are known, no other than those."""
+        def relabelled(rel, was, now):
+            return self.compare({rel: was, M.RELABEL_MARK: row()}, {rel: now})
+        rows = lambda **types: {k: row(**({LABEL: label(t)} if t else {})) for k, t in types.items()}
+        r = rows(bare="", lost="unlabeled_t", boot="boot_t", usr="usr_t", shadow="etc_shadow_t", map="system_map_t", fat="dosfs_t", found="lost_found_t")
+        k, m, esp, found = "boot/vmlinuz-6", "boot/System.map-6", "boot/efi/EFI/fedora/shimx64.efi", "boot/lost+found"
+        for rel, was, now in (("usr/bin/x", "bare", "usr"), ("usr/bin/x", "lost", "usr"), ("etc/shadow", "usr", "shadow"), (k, "bare", "boot"), (k, "lost", "boot"),
+                              (k, "usr", "boot"), (m, "bare", "map"), (esp, "bare", "fat"), (found, "bare", "found"), (found, "lost", "found")):
+            with self.subTest(rel=rel, was=was, now=now):
+                rc, out = relabelled(rel, r[was], r[now])
+                self.assertEqual(rc, 0, out)
+                self.assertIn("xattrs: 1, of which unexpected: 0\n", out)
+        for rel, was, now in (("usr/bin/x", "usr", "lost"), ("usr/bin/x", "bare", "lost"), ("usr/bin/x", "usr", "bare"), ("var/lib/x", "usr", "lost"),
+                              (k, "boot", "lost"), (k, "bare", "lost"), (k, "boot", "bare"), (k, "boot", "shadow"), (k, "bare", "shadow"), (k, "boot", "fat"),
+                              (k, "bare", "found"), (esp, "fat", "lost"), (esp, "fat", "bare")):
+            with self.subTest(rel=rel, was=was, now=now):
+                rc, out = relabelled(rel, r[was], r[now])
+                self.assertEqual(rc, 1, out)
+                self.assertIn(f"\nxattrs: {rel} (", out)
+        user = row(**{LABEL: label("unlabeled_t", "unconfined_u")})
+        self.assertEqual(relabelled("usr/bin/x", r["lost"], user)[0], 1)
+        self.assertEqual(relabelled("usr/bin/x", r["usr"], row(**{LABEL: b"usr_t"}))[0], 1)
+
+    def test_what_a_relabelling_boot_leaves_without_a_label(self):
+        """The policy's <<none>> paths, as the installer's leftovers of
+        nobara-44-20261221-070911: the kernel lists no label there, so they
+        are as they were.  An unlabeled_t it does list is a stored one."""
+        lost = label("unlabeled_t")
+        for listed, want in (([], "-"), (["user.x"], "user.x=" + base64.b64encode(b"1").decode())):
+            with mock.patch.object(M.os, "listxattr", lambda p, follow_symlinks: listed, create=True), \
+                    mock.patch.object(M.os, "getxattr", lambda p, n, follow_symlinks: lost if n == LABEL else b"1", create=True):
+                self.assertEqual(M.xattrs("mnt/sysroot/var"), want)
+        left = {"mnt/sysroot/var": row(DIR), "mnt/sysroot/var/lib/dnf/system-repo.lock": row(), "media/m/x": row()}
+        rc, out = self.compare({**left, "mnt/sysroot": row(DIR), M.RELABEL_MARK: row()}, {**left, "mnt/sysroot": row(DIR, **{LABEL: label("mnt_t")})})
+        self.assertEqual(rc, 0, out)
+        self.assertIn("xattrs: 1, of which unexpected: 0\n", out)
+        for rel in left:
+            for was, now in ((row(), row(**{LABEL: lost})), (row(**{LABEL: label("mnt_t")}), row(**{LABEL: lost})), (row(**{LABEL: label("mnt_t")}), row())):
+                with self.subTest(rel=rel, was=was, now=now):
+                    rc, out = self.compare({rel: was, M.RELABEL_MARK: row()}, {rel: now})
+                    self.assertEqual(rc, 1, out)
+                    self.assertIn(f"\nxattrs: {rel} (", out)
+
     def test_the_other_metadata_rules(self):
         """load's setfiles under /boot, btrfs's compression property and
         fwupd's 0640 go on being expected."""
@@ -374,12 +431,77 @@ class Gone(Case):
                     "var/lib/sudo/ts/1000", "var/vlogs/x", "boot/grub/grub-btrfs.cfg", "boot/grub/locale/en_AU.mo", "boot/grub2/i386-pc/pkcs1_v15.mod",
                     STEAM + "steamrt64/pv-runtime/steam-runtime-steamrt/var/tmp-FWNC03", STEAM + "steamrt64/pv-runtime/steam-runtime-steamrt/var/tmp-FWNC03/usr/bin/x",
                     STEAM + "config/htmlcache/Default/blob_storage/e21819ab-b720-439e-835d-066a619730e3",
+                    STEAM + "appcache/httpcache/3f/3f1c0e5b_0", STEAM + "config/htmlcache/Default/Code Cache/js/b0236e0ed9ec20d2_0",
+                    STEAM + "config/htmlcache/Default/Cache/Cache_Data/4d83a13063b5ccd8_0", STEAM + "config/htmlcache/GrShaderCache/f_000001",
                     # Not seen, but surely removed.
                     STEAM + "steamapps/common/SteamLinuxRuntime_sniper/var/tmp-ABCDEF/x", "var/lib/x/db.sqlite-wal", "home/m/.config/x/y.db-journal", "usr/lib/sysimage/rpm/rpmdb.sqlite-shm", "var/log/syslog.7", "var/log/apt/term.log.12.gz",
                     "var/log/dnf.log-20261101", "var/log/journal/32984b89bf5845c38eff22b4f43d5b3c/system@00065a.journal", "var/log/journal/32984b89/user-1000@1-2.journal~",
                     "var/crash/_usr_bin_x.0.crash", "var/spool/cups/d00001-001", "etc/cups/ppd/HP.ppd", "var/backups/dpkg.status.6.gz", "boot/efi/loader/entries/x+3.conf", "swapfile/2"):
             with self.subTest(rel=rel):
                 self.lacks(rel, 0)
+
+    def test_a_steam_client_that_updated_itself(self):
+        """What the update removes, and only of a client that did: its
+        package/ has another manifest, or one of another channel."""
+        gone = {p: row("0o100755", 1000, 1000) for p in VERSIONED}
+        for now in ({CLIENT: row(extra="bb", mtime=LATER)}, {CLIENT: row(), CLIENT.replace("stable", "publicbeta"): row()}):
+            with self.subTest(now=list(now)):
+                rc, out = self.compare({**gone, CLIENT: row()}, now)
+                self.assertEqual(rc, 0, out)
+                self.assertIn(f"Steam: the client in {STEAM[:-1]} has updated itself since the backup (package/ has another manifest), so {len(gone)} files gone", out)
+        # The same client (its manifest at most written again), no manifest,
+        # another user's client that updated itself.
+        other = CLIENT.replace("deck", "m", 1)
+        for was, now in (({CLIENT: row()}, {CLIENT: row()}), ({CLIENT: row()}, {CLIENT: row(mtime=LATER)}), ({CLIENT: row()}, {}), ({}, {}),
+                         ({CLIENT: row(), other: row()}, {CLIENT: row(), other: row(extra="bb")})):
+            with self.subTest(was=list(was), now=list(now)):
+                rc, out = self.compare({**gone, **was}, now)
+                self.assertEqual(rc, 1, out)
+                for p in gone:
+                    self.assertIn(f"\nmissing: {p}\n", out)
+
+    def test_what_an_updated_steam_client_keeps(self):
+        """A user's files, the settings, the games, and what of the client's
+        isn't named for a version."""
+        for rel in [STEAM + p for p in (
+                "steam.sh", "userdata/1/config/localconfig.vdf", "userdata/1/760/remote/20261215064141_1.jpg", "config/config.vdf", "config/loginusers.vdf",
+                "config/htmlcache/Default/Cookies", "config/htmlcache/Default/Local Storage/leveldb/000003.log", "steamapps/appmanifest_620.acf",
+                "steamapps/common/game/libavcodec.so.62", "steamapps/common/game/1234.js", "compatibilitytools.d/GE-Proton9-1/files/lib/libx.so.1",
+                "steamui/library.js", "steamui/skins/1234.js", "steamui/css/library.custom.css", "steamui/index.html", "steamrt64/steam", "steamrt64/libcef.so",
+                "package/beta", "package/x.zip", "package/steam_client_steamdeck_stable_ubuntu12.installed", "controller_base/templates/mine_1.vdf")] + [
+                RUNTIME + "run", RUNTIME + "var/.ref", RUNTIME + "pressure-vessel/metadata/packages.txt", "home/deck/steamui/4135.js",
+                "home/deck/Documents/libx.so.1", "usr/lib/libavcodec.so.62"]:
+            with self.subTest(rel=rel):
+                rc, out = self.compare({rel: row(), CLIENT: row()}, {CLIENT: row(extra="bb")})
+                self.assertEqual(rc, 1, out)
+                self.assertIn("missing: 1, of which unexpected: 1\n", out)
+
+    def test_what_an_updated_steam_client_wrote(self):
+        """New files and other bytes, as ever; and 0755, where Valve's image
+        had 0700, on a file the update brought back, whatever its name.  No
+        other metadata, and nothing of a user's."""
+        was, now = {CLIENT: row()}, {CLIENT: row(extra="bb")}
+        own = dict(uid=1000, gid=1000)
+        chunk, image = STEAM + "steamui/4006.js", row("0o100700", **own)
+        for rel in (STEAM + "steamrt64/steam", STEAM + "steam.sh", chunk):
+            rc, out = self.compare({**was, rel: row("0o100755", **own)}, {**now, rel: row("0o100755", size=9, mtime=LATER, extra="bb", **own), rel + ".new": row(**own)})
+            self.assertEqual(rc, 0, out)
+        plain = [STEAM + p for p in ("steamui/library.js", "steamui/steamaudio.js", "steam/cached/windowscompat.res", "steamrt64/steam", "steam.sh")]
+        for rel in [chunk, *plain]:
+            for b in (row("0o100755", **own), row("0o100755", size=9, mtime=LATER, extra="bb", **own)):
+                with self.subTest(rel=rel, b=b):
+                    rc, out = self.compare({**was, rel: image}, {**now, rel: b})
+                    self.assertEqual(rc, 0, out)
+        lib, user = plain[0], ["config/config.vdf", "userdata/1/config/x", "steamapps/common/game/run.sh", "compatibilitytools.d/GE-Proton9-1/proton"]
+        for rel, a, b, n in (*((STEAM + p, image, row("0o100755", **own), now) for p in user), (lib, image, row("0o100755", **own), was),
+                             (lib, image, row("0o100777", **own), now), (lib, image, row("0o100755"), now), (lib, row("0o100600", **own), row("0o100755", **own), now),
+                             (lib.replace("deck", "m", 1), image, row("0o100755", **own), now), ("home/deck/.local/share/x", image, row("0o100755", **own), now),
+                             (chunk, image, row("0o100755", **own), was), (chunk, image, row("0o100777", **own), now), (chunk, image, row("0o100755"), now),
+                             (chunk, row("0o100755", **own), image, now)):
+            with self.subTest(rel=rel, a=a, b=b, n=n):
+                rc, out = self.compare({**was, rel: a}, {**n, rel: b})
+                self.assertEqual(rc, 1, out)
+                self.assertIn(f"\nchanged: {rel} (", out)
 
     def test_a_systems_own_list_goes_on(self):
         self.lacks("nix/var/nix/temproots/1714", 0, others={"etc/NIXOS": row()})

@@ -2732,6 +2732,18 @@ class Accept(unittest.TestCase):
         self.assertFalse(ok)
         self.assertIn("invalid", why)
 
+    def test_refused_when_a_later_run_of_it_failed(self):
+        """The class row is a PASS written now: it would answer that FAIL too."""
+        old = self.row({"try": "PASS", "logs": "DIFF"}, t="2026-11-10T00:00:00Z")
+        late = dict(run="R2", t="2026-11-11T00:00:00Z", extra={"to_class_only": False}, id="chopin-20261111T000000Z-00000002")
+        for kw, want in ((dict(late), False), (dict(late, extra={"to_class_only": True}), False), (dict(late, t="2026-11-09T00:00:00Z"), True),
+                         (dict(late, key="j" * 64), True), (dict(late, valid=False), True), (dict(late, verdict="PASS"), True)):
+            with self.subTest(kw), mock.patch.object(guest, "class_row", lambda r, m=None: r):
+                ok, why = guest.accept([old, self.row({"try": "FAIL", "logs": "DIFF"}, **kw)], "R", "g1", self.lines, self.mac)
+                self.assertEqual(ok, want, why)
+                if not ok:
+                    self.assertIn("in R2", why)
+
     def test_refused_unless_to_class_only(self):
         ok, why = guest.accept([self.row({"try": "PASS", "logs": "DIFF"}, extra={"to_class_only": False})], "R", "g1", self.lines, self.mac)
         self.assertFalse(ok)

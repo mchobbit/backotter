@@ -89,10 +89,10 @@
 # DEGRADED, for a backup of a degraded array or pool with too few disks here
 # to make it whole; y to leave out a disk of the backup that holds none of it
 # (a system whose backup is its own tree only: KDE Linux, Tiny Hat, Puppy,
-# EasyOS, Ubuntu Core, SteamOS; bko-holt refuses it otherwise); for each disk
-# of the backup that isn't here, which disk takes it; each encrypted volume's
-# passphrase; with --accept-empty, y to restore with those empty; for LVM
-# volumes that aren't in the backup, y to restore with them empty; with
+# EasyOS, Ubuntu Core, ZimaOS, SteamOS; bko-holt refuses it otherwise); for
+# each disk of the backup that isn't here, which disk takes it; each encrypted
+# volume's passphrase; with --accept-empty, y to restore with those empty; for
+# LVM volumes that aren't in the backup, y to restore with them empty; with
 # --accept-luks-defaults, y to use cryptsetup's defaults; ERASE.
 #
 # A backup of stacked disks (LUKS, LVM, md RAID, btrfs, ZFS: docs/design/
@@ -579,8 +579,8 @@ mkinitfs_words() {
 }
 
 # leave_out_offer: on a system whose backup is its own tree only (KDE Linux,
-# Tiny Hat, Puppy, EasyOS, Ubuntu Core, SteamOS), a disk of the layout that
-# holds none of that tree makes bko-holt refuse the restore
+# Tiny Hat, Puppy, EasyOS, Ubuntu Core, ZimaOS, SteamOS), a disk of the layout
+# that holds none of that tree makes bko-holt refuse the restore
 # (disk_not_in_backup, holt-json.md; audit 2026-12-14 A6): it would erase the
 # disk it goes to and leave it empty.  load's JSON plan, with nothing mapped
 # yet (it only reads), names those disks; asked once, before any disk is

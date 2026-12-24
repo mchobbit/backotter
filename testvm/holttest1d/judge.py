@@ -744,6 +744,18 @@ def loader_bytes(kind, arch, efi):
     return set().union(*(efi.get(n, ()) for n in signed or own))
 
 
+def ubuntu_csv(arch, e, efi):
+    """Whether the record E can be the BOOT*.CSV of Ubuntu's grub-install
+    (its shim package alone has shim*.efi.signed.latest).  Debian's copies
+    the package's; Ubuntu's writes "shimx64.efi,NAME,,This is the boot entry
+    for NAME" in UTF-16, NAME being GRUB_DISTRIBUTOR's value of the day, so
+    a source renamed since its last grub-install gets other bytes.  No
+    record says NAME: the text's size, for one of 1 to 64 characters, is
+    what can be held (the other architectures' shim*.efi makes another)."""
+    name, rest = divmod((e.get("size") or 0) - 2 * len(f"shim{arch}.efi,,,This is the boot entry for \n"), 4)
+    return f"shim{arch}.efi.signed.latest" in efi and not rest and 1 <= name <= 64
+
+
 def loader_holds(p, before, after, efi):
     """Whether the loader P on the ESP has in AFTER the bytes of what its
     name says (loader_bytes, from boot_copies(AFTER)'s EFI).  EFI/BOOT's
@@ -753,8 +765,8 @@ def loader_holds(p, before, after, efi):
     grub-install lacks shim or a signed GRUB (Kali, Arch)."""
     name, sha = p.rsplit("/", 1)[1].lower(), (after.get(p) or {}).get("sha256")
     m = re.match(r"(.+?)(x64|aa64|ia32)\.efi$", name)
-    if not m:   # (BOOTX64.CSV)
-        return sha in efi.get(name, ())
+    if not m:   # BOOTX64.CSV
+        return sha in efi.get(name, ()) or ubuntu_csv(name[4:-4], after.get(p) or {}, efi)
     kind, arch = m.groups()
     if kind != "boot":
         return sha in loader_bytes(kind, arch, efi)

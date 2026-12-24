@@ -463,8 +463,10 @@ class Runner(unittest.TestCase):
                 dict(old, id="b", t="2026-12-23T00:00:00Z", verdict="FAIL", extra={"cargo": {"ignored": 2}}),
                 dict(old, id="c", t="2026-12-23T00:00:01Z", valid=False, extra={"cargo": {"ignored": 3}}),
                 dict(old, id="d", t="2026-12-23T00:00:02Z", cell="gate:rescue", extra={"cargo": {"ignored": 4}})]
-        c = self.go(HoltIO(run_files()), rows)["cells"][0]
+        io = HoltIO(run_files())
+        c = self.go(io, rows)["cells"][0]
         self.assertEqual(c["reasons"][0], "ignored 76 -> 81 since its last PASS")
+        self.assertEqual(io.rows[0]["extra"]["say"], c["reasons"][0])       # (for a run that takes it: gate.adopted)
         ctx = tg.Ctx()
         ctx.run, ctx.ledger = tg.RS(), rows
         r = gate.run(ctx, tg.Plan([tg.PC("gate:holt")]), io=HoltIO(run_files()))

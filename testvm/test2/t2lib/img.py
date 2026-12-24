@@ -892,8 +892,10 @@ class Runner:
         rows = [r for r in (getattr(self.ctx, "ledger", None) or []) if r.get("cell") == pc.cell and r.get("key") in ks
                 and (r.get("extra") or {}).get("panel")]
         rows.sort(key=lambda r: str(r.get("t") or ""))
-        boots = [r for r in rows if not str(r.get("origin") or "").endswith(".panel")]
-        src = boots[-1] if boots else rows[-1] if rows else None
+        # (a boot that passed: this run writes a PASS on its strength, so no newer HARNESS or FAIL will do)
+        panels = [r for r in rows if str(r.get("origin") or "").endswith(".panel")]
+        boots = [r for r in rows if r not in panels and r.get("verdict") == "PASS" and r.get("valid") is True]
+        src = (boots or panels or [None])[-1]
         if src is None:
             self.notes.append(f"{pc.cell}: its panel is owed, and no row says what it owes")
             st.update(verdict=None, done=utc_now())

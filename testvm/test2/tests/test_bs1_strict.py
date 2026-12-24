@@ -593,6 +593,12 @@ class Verify(unittest.TestCase):
         self.assertEqual(self.step(text), (["        backed up wrong: etc/a (gid 1 -> 2)", "        not told apart: etc/z (missing)",
                                             f"  note  {SAID}2 differences (strict.txt, manifest-restored.tsv): 0 restored wrong, 2 backed up wrong or not told apart"], 0))
 
+    def test_a_long_line_is_whole(self):
+        """What is wrong with a path comes after it, however long that is."""
+        wrong = f"restored wrong: {'/'.join(['d' * 100] * 4)} (uid 26 -> 0)"
+        out, fails = self.step(f"differences: 1\n{wrong}\n{SAID}1 differences (strict.txt, manifest-restored.tsv){self.NOTE}\n")
+        self.assertEqual((out[0], fails), ("        " + wrong, 1))
+
     def test_nothing_found_or_not_made(self):
         for text, said in ((f"strict: 9 paths\ndifferences: 0\n{SAID}no differences\n", "no differences"),
                            (f"{SAID}couldn't be made (strict.err){self.NOTE}\n", "couldn't be made (strict.err)"),

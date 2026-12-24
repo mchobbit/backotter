@@ -2098,6 +2098,11 @@ def accept(rows, run, guest, lines_doc, mac, out=print):
     if row.get("verdict") != "FAIL" or row.get("valid") is not True or not (row.get("extra") or {}).get("to_class_only"):
         return False, (f"{guest}: its row is {row.get('verdict')}{'' if row.get('valid') is True else ', invalid'}: "
                        "only a valid FAIL with nothing but lines to class can be accepted")
+    later = next((r for r in rows if r.get("cell") == row.get("cell") and r.get("kind") == "run" and r.get("key") == row.get("key")
+                  and r.get("valid") is True and r.get("verdict") in ("FAIL", "FLAKY-FAIL") and r.get("run") != run
+                  and (r.get("t") or "") > (row.get("t") or "")), None)
+    if later is not None:       # (the PASS made here would be newer than that FAIL, and answer it)
+        return False, f"{guest}: it failed again since, in {later.get('run')}: that run's lines are the ones to accept"
     if not isinstance(lines_doc, dict) or lines_doc.get("lines") is None:
         return False, f"{guest}: no guest-lines/{guest}.json in {run}"
     from . import run as runmod

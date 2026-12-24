@@ -11,6 +11,7 @@ that didn't give up its extents must all come back a DIFF.
 """
 
 import copy
+import hashlib
 import json
 import os
 import re
@@ -4882,6 +4883,26 @@ class FsBootStage(unittest.TestCase):
         new = {**self.CORED, **{p: {"sha256": h, "mtime": 2} for p, h in self.LOADERS.items()}, f"{DEB_ID}/mmx64.efi": {"sha256": "mm, unsigned"}}
         self.excused(src, new)
         self.counts(f"content: 1: {DEB_ID}/shimx64.efi", src, {**new, f"{DEB_ID}/shimx64.efi": {"sha256": "shim, unsigned"}})
+        # Its grub-install writes the CSV itself, with GRUB_DISTRIBUTOR's
+        # present name: not its package's bytes.
+        def csv(name, shim="shimx64.efi"):
+            text = f"{shim},{name},,This is the boot entry for {name}\n".encode("utf-16-le")
+            return {"sha256": hashlib.sha256(text).hexdigest(), "size": len(text), "mtime": 2}
+        self.assertEqual((csv("Ubuntu")["sha256"][:10], csv("elementary OS 8")["sha256"][:10]), ("01c3fe5a77", "50eb27762f"))   # (the guests' own)
+        p = f"{DEB_ID}/BOOTX64.CSV"
+        for name in ("Ubuntu", "elementary OS 8.1", "KDE neon User Edition", "\u00dcbuntu", "U"):
+            self.excused(src, {**new, p: csv(name)})
+            self.counts(f"content: 1: {p}", self.SRC, {**self.CORED, p: csv(name)})   # (Debian's is its package's)
+        # Not such a text: another architecture's shim in it, no name, cut
+        # short, a loader's bytes.  Its mode counts as ever.
+        for bad in (csv("Ubuntu", "shimaa64.efi"), csv(""), {**csv("Ubuntu"), "size": 57}, {"sha256": "mm, unsigned"}, {"sha256": "ff", "size": 0},
+                    {"sha256": "ff", "size": 856064}):
+            self.counts(f"content: 1: {p}", src, {**new, p: bad})
+        self.counts(f"mode: 1: {p}", src, {**new, p: {**csv("Ubuntu"), "mode": 0o666}})
+        self.excused({q: e for q, e in src.items() if q != p}, {q: kw for q, kw in new.items() if q != p}, add={p: meta("file", **csv("Ubuntu"))})
+        arm = {q.replace("x64", "aa64").replace("X64", "AA64").replace("x86_64", "arm64"): e for q, e in src.items()}
+        self.excused(arm, {f"{DEB_ID}/BOOTAA64.CSV": csv("Ubuntu", "shimaa64.efi")})
+        self.counts(f"content: 1: {DEB_ID}/BOOTAA64.CSV", arm, {f"{DEB_ID}/BOOTAA64.CSV": csv("Ubuntu")})
 
     def test_grub_at_the_fallback_path_beside_a_shim(self):
         """Linux Lite's and Sparky's installer copies the signed GRUB there,

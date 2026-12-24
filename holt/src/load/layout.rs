@@ -1337,8 +1337,8 @@ impl Layout {
     /// docs/design/steamos.md): `SteamOS`'s only, whose backup is its eight
     /// partitions, and only a disk that holds none of those; likewise the
     /// other systems whose backup is their own tree (load/unbacked.rs), a
-    /// disk that holds none of `backup_sources`; any other's, a disk whose
-    /// table load can't make and the system doesn't need
+    /// disk that holds none of it (`holds_no_source`); any other's, a disk
+    /// whose table load can't make and the system doesn't need
     /// (load/unmakeable.rs).
     pub fn leave_out_disks(&self, names: &[String]) -> LeftOut {
         let mut v = self.v.clone();
@@ -1397,7 +1397,7 @@ impl Layout {
                         continue;
                     }
                     None => {
-                        problems.push(format!("--leave-out-disk {n}: only SteamOS's backup, which is its eight partitions, and the others that are the system's own tree (KDE Linux, Tiny Hat, Puppy, EasyOS, Ubuntu Core) leave a disk out, and any other's a disk whose partition table load can't make; dump this system again with --only-disk naming the disks to restore"));
+                        problems.push(format!("--leave-out-disk {n}: only SteamOS's backup, which is its eight partitions, and the others that are the system's own tree (KDE Linux, Tiny Hat, Puppy, EasyOS, Ubuntu Core, ZimaOS) leave a disk out, and any other's a disk whose partition table load can't make; dump this system again with --only-disk naming the disks to restore"));
                         continue;
                     }
                 },

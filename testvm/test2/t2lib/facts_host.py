@@ -815,13 +815,14 @@ def one_image(d, plat, host_root):
     sl = first_line(os.path.join(pdir, "rescuer.img.sha256"))
     pin = sl.split()[0] if sl and sl.split() and HEX64.match(sl.split()[0]) else None
     done = first_line(os.path.join(d, "done.exit"))
-    commit = first_line(os.path.join(d, "bko-holt.commit"))
+    commit, rescue = (first_line(os.path.join(d, n + ".commit")) for n in ("bko-holt", "bko-rescue"))
     return {"bins": sums_file(os.path.join(d, "bko-bin.sha256")), "release": rel,
             "test": {"name": os.path.basename(tp), "path": tp, "size": s.st_size, "mtime_ns": s.st_mtime_ns,
                      "inode": s.st_ino},
             "pin": {"sha256": pin, "current": bool(same and pin), "bins_stale": os.path.exists(os.path.join(pdir, "bins-stale"))},
             "done_exit": int(done) if done and done.lstrip("-").isdigit() else None,
             "holt_commit": commit if commit and HEX40.match(commit) else None,
+            "rescue_commit": rescue if rescue and HEX40.match(rescue) else None,
             "bko_bin_info": first_line(os.path.join(d, "result.txt"))}
 
 

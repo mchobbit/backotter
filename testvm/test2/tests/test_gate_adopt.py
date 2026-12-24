@@ -1,8 +1,8 @@
 """A gate layer that another run has passed since this run's plan was made isn't run again
 (gate.locked, taken_from, passed_since): as it starts, with its lock held, its host's ledger is
 read again and a PASS of the same test is taken, unless T2_GATE_ADOPT=0; a fresh word's cell
-always runs, and a failure keeps its force.  The layers one host of a class runs are
-test_gate_class.py's.  No host needed."""
+always runs, and a failure keeps its force, on whichever host it was.  The layers one host of a
+class runs are test_gate_class.py's.  No host needed."""
 
 import contextlib
 import fcntl
@@ -35,6 +35,7 @@ INP = {"harness": {"testvm/x": "sha256:" + "1" * 64}}
 LOOP, HOLT, SELF = "gate:loop:linux@chopin", "gate:holt", "gate:selftest"
 FORKS = ["gate:fork:restic", "gate:fork:rustic_core", "gate:fork:rustic"]
 PLACED = dict({HOLT: "cage", SELF: "mac"}, **{c: "copland" for c in FORKS})      # where the plan put each
+HOSTS = ("chopin", "cinqcent", "copland", "cage", "czerny", "choubox")          # where another run may have put it
 T1, T2, T3, T4 = (f"2026-12-02T0{h}:00:00Z" for h in (5, 6, 7, 8))              # after the plan
 
 
@@ -112,8 +113,21 @@ class Taken(Fake):
             self.assertEqual((e["cell"], e["outcome"], e["verdict"], e["class"], e["valid"], e["rows"], e["host"], e["adopted_from"], e["rule"]),
                              (cell, "adopted", "PASS", "pass", True, ["newest"], host_of(cell), "t2s-other", "changed:harness"))
             self.assertEqual(e["reasons"], [f"{host_of(cell)}'s PASS stands: newest, run t2s-other's, since the plan", "testvm/x 0->1"])
-            self.assertEqual([r[:2] for r in self.reads], [(host_of(cell), cell)])
+            # where the plan may place it on any host, the others are asked too, after its own
+            self.assertEqual(self.reads[0][:2], (host_of(cell), cell))
+            self.assertEqual({r[:2] for r in self.reads[1:]}, {(h, HOLT) for h in HOSTS if h != "cage"} if cell == HOLT else set())
         self.assertIn("gate:loop:linux@chopin: chopin passed it at this key since the plan (newest, run t2s-other): not run again", self.logs)
+
+    def test_its_line_says_what_the_run_that_got_it_said_first(self):
+        """What was left unchecked, or waits for the user, is no less so for being taken."""
+        stands = "{}'s PASS stands: {}, run t2s-other's, since the plan"
+        for cell, note in ((LOOP, "no older restic-bko on chopin: snapshot identity SKIP"), (SELF, "unusual skips: 2 tests: needs bash (2)"),
+                           (HOLT, "plan diff not yet accepted: 1 of 60 plans"), (HOLT, "unproven golden plans: a"),
+                           (HOLT, "holt's tests: 81 ignored"), (LOOP, None)):
+            r = row(cell, T1, note=note, extra={"say": "ignored 80 -> 81 since its last PASS"} if cell == HOLT else {})
+            first = ["ignored 80 -> 81 since its last PASS"] * (cell == HOLT) + [note] * (note not in (None, "holt's tests: 81 ignored"))
+            e = self.go(cell, r)
+            self.assertEqual((e["reasons"], e["note"]), (first + [stands.format(host_of(cell), r["id"]), "testvm/x 0->1"], note))
 
     def test_it_asks_from_a_little_before_what_the_plan_knew(self):
         self.go(LOOP)
@@ -186,6 +200,31 @@ class Failures(Fake):
         self.assertEqual(self.go(LOOP, row(LOOP, T2, start="2026-12-02T04:00:00Z"), rule="failed"), {"outcome": "ran"})
         self.assertEqual(self.go(LOOP, row(LOOP, T3, start=T2), rule="failed")["outcome"], "adopted")
 
+    def test_a_failure_on_another_host_keeps_its_force(self):
+        """A layer without @HOST: another run's plan may have placed it on any host."""
+        for bad in ("FAIL", "FLAKY-FAIL"):      # (from another commit's tree too)
+            self.there = {"cinqcent": [row(HOLT, T2, bad, host="cinqcent", commit="b" * 40)]}
+            self.assertEqual(self.go(HOLT, row(HOLT, T1)), {"outcome": "ran"}, bad)
+            self.assertEqual(self.go(HOLT, row(HOLT, T4, start=T3))["outcome"], "adopted", bad)
+        # at another key, or no result, it says nothing of this test
+        for kw in (dict(inputs={"harness": {}}), dict(verdict="HARNESS"), dict(valid=False)):
+            self.there = {"cinqcent": [row(HOLT, T2, **dict(dict(verdict="FAIL", host="cinqcent"), **kw))]}
+            self.assertEqual(self.go(HOLT, row(HOLT, T1))["outcome"], "adopted", kw)
+
+    def test_only_a_pass_of_its_own_host_is_taken(self):
+        self.there = {"cinqcent": [row(HOLT, T1, host="cinqcent")]}
+        self.assertEqual(self.go(HOLT), {"outcome": "ran"})
+        self.assertEqual([r[0] for r in self.reads], ["cage"])      # with none, no other host is asked
+        # and one there after a failure doesn't make its own host's, from before it, count
+        self.there = {"cinqcent": [row(HOLT, T2, "FAIL", host="cinqcent"), row(HOLT, T4, start=T3, host="cinqcent")]}
+        self.assertEqual(self.go(HOLT, row(HOLT, T1)), {"outcome": "ran"})
+
+    def test_a_host_that_cant_be_asked_may_have_a_failure(self):
+        self.there = {"czerny": None}
+        self.assertEqual(self.go(HOLT, row(HOLT, T1)), {"outcome": "ran"})
+        self.assertIn("gate:holt: czerny's ledger can't be read: it runs here", self.logs)
+        self.assertEqual(self.go(LOOP, row(LOOP, T1))["outcome"], "adopted")    # (chopin's own share: no other host has it)
+
     def test_after_a_wait_for_the_other_run(self):
         """The run that had the lock passed it, or failed it."""
         for verdict, want in (("PASS", "adopted"), ("FAIL", "ran")):
@@ -224,6 +263,8 @@ class Forks(Fake):
         got = self.forks()
         self.assertEqual({c: e["outcome"] for c, e in got.items()}, {FORKS[0]: "adopted", FORKS[1]: "ran", FORKS[2]: "ran"})
         self.assertEqual(self.calls, [(1, ["rustic_core", "rustic"])])
+        self.there["cinqcent"] = [row(FORKS[0], T2, "FAIL", host="cinqcent")]
+        self.assertEqual({e["outcome"] for e in self.forks().values()}, {"ran"})
 
     def test_none_left(self):
         self.there["copland"] = [row(c, T1) for c in FORKS]
@@ -276,31 +317,55 @@ class Read(unittest.TestCase):
             env.mac_fields = mock.Mock(side_effect=OSError("no git"))
             self.assertEqual(gate.rows_since(env, "mac", SELF, ""), (None, None))
 
-    def test_a_hosts_through_its_copy(self):
-        calls = []
+    def script(self, host, script, data, timeout=None):
+        """ROWS_SCRIPT, run here as HOST: its files are under self.d/HOST."""
+        self.asked.append(host)
+        data = json.loads(json.dumps(data).replace("~/", f"{self.d}/{host}/"))
+        out = io.StringIO()
+        try:
+            with contextlib.redirect_stdout(out), mock.patch("socket.gethostname", lambda: host + ".local"):
+                exec(compile(script, "ROWS_SCRIPT", "exec"), {"_T2_DATA": json.dumps(data)})
+        except Exception as e:
+            raise RuntimeError(f"{host}: script exit 1: {e}")      # (what HostIO.script says of it)
+        return json.loads(out.getvalue())
 
-        class IO:
-            def script(self, host, script, data, timeout=None):
-                calls.append((host, data["test2"], data["rows_of"]))
-                return {"tree": dict(TREE), "rows_of": [row(LOOP, T1)]}
-        env = types.SimpleNamespace(io=IO(), copy={"chopin": "~/copy/X/"}, host_root="/x/test2", copy_root="/x/copy")
-        self.assertEqual(gate.rows_since(env, "chopin", LOOP, T1), ([row(LOOP, T1)], TREE))
-        self.assertEqual(calls, [("chopin", "~/copy/X/testvm/test2", {"cell": LOOP, "since": T1})])
+    def test_a_hosts_with_a_copy_of_the_tree_or_none(self):
+        self.asked = []
+        with tempfile.TemporaryDirectory() as self.d:
+            env = types.SimpleNamespace(io=types.SimpleNamespace(script=self.script), copy={"cage": "~/copy/X"}, host_root="~/test2",
+                                        copy_root="~/copy")
+            for h, copy in (("cage", "X"), ("chopin", "X"), ("czerny", "another")):
+                os.makedirs(os.path.join(self.d, h, "copy", copy))
+                os.makedirs(os.path.join(self.d, h, "test2", "ledger"))
+                with open(os.path.join(self.d, h, "copy", copy, "T2-COPY.json"), "w", encoding="utf-8") as f:
+                    json.dump(dict(TREE, id=copy), f)
+                with open(os.path.join(self.d, h, "test2", "ledger", h + ".jsonl"), "wb") as f:
+                    for c, t in ((HOLT, T1), (HOLT, T3), (SELF, T3)):
+                        r = row(c, t, v=1, host=h, reasons=[HOLT])
+                        f.write(ledger.encode(dict(r, c=ledger.row_c(r))))
+                    f.write(b'{torn "cell":"gate:holt"\n{"cell":"gate:holt","id":"x","t":"2027","v":1,"c":"bad"}\n')
+            for h, tree in (("cage", TREE), ("chopin", TREE), ("czerny", None)):
+                got, t = gate.rows_since(env, h, HOLT, T2)
+                self.assertEqual(([(r["host"], r["cell"], r["t"]) for r in got], t), ([(h, HOLT, T3)], tree))
+            # a host with no ledger yet has no rows; one whose ledger the plan had rows of can't be read
+            self.assertEqual(gate.rows_since(env, "copland", HOLT, ""), ([], None))
+            self.assertEqual(gate.rows_since(env, "copland", HOLT, T2), (None, None))
+        self.assertEqual(self.asked, ["cage", "chopin", "czerny", "copland", "copland"])
         env.io.script = mock.Mock(side_effect=RuntimeError("ssh: no route"))
         self.assertEqual(gate.rows_since(env, "chopin", LOOP, T1), (None, None))
 
-    def test_the_hosts_script(self):
-        """HOST_SCRIPT's rows_of, run here on a ledger of three rows."""
-        with tempfile.TemporaryDirectory() as d:
-            f, out = os.path.join(d, "host.jsonl"), io.StringIO()
-            with open(f, "wb") as o:
-                for c, t in ((LOOP, T1), (LOOP, T3), (HOLT, T3)):
-                    r = row(c, t, v=1)
-                    o.write(ledger.encode(dict(r, c=ledger.row_c(r))))
-            data = {"test2": os.path.dirname(HERE), "env": {"T2_LEDGER": f}, "rows_of": {"cell": LOOP, "since": T2}}
-            with mock.patch.dict(os.environ), contextlib.redirect_stdout(out):
-                exec(compile(gate.HOST_SCRIPT, "HOST_SCRIPT", "exec"), {"_T2_DATA": json.dumps(data)})
-            self.assertEqual([(r["cell"], r["t"]) for r in json.loads(out.getvalue())["rows_of"]], [(LOOP, T3)])
+    def test_all_at_once(self):
+        """Each host's thread is let go once every one has begun."""
+        env = types.SimpleNamespace(rows=[row(HOLT, T1, host="cage")])
+        all_in = threading.Barrier(3, timeout=20)
+
+        def rows_since(env, host, cell, since):
+            all_in.wait()
+            return [(host, cell, since)], None
+        with mock.patch.object(gate, "rows_since", rows_since):
+            got = gate.rows_now(env, {"cage": HOLT, "czerny": HOLT, "chopin": HOLT})
+        self.assertEqual(got, {"cage": ([("cage", HOLT, "2026-12-02T04:50:00Z")], None), "czerny": ([("czerny", HOLT, "")], None),
+                               "chopin": ([("chopin", HOLT, "")], None)})
 
 
 if __name__ == "__main__":

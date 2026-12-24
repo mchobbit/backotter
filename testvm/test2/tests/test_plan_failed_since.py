@@ -132,6 +132,32 @@ class FailedSince(unittest.TestCase):
                     now = self.w.row(p3.cell(cell), host, verdict=verdict, plan_=p3)
                     self.assertEqual(st(self.w.plan(text, rows + [bad, now], facts=facts(3)), cell), want)
 
+    def test_each_host_that_failed_is_asked(self):
+        """FAILs on two hosts since the last PASS: that the last one's change is gone doesn't answer the first."""
+        def facts(chopin, cinqcent):    # the guest's generation on each
+            fa = self.w.facts()
+            for h, n in (("chopin", chopin), ("cinqcent", cinqcent)):
+                if n:
+                    g = fa[h]["guests"]
+                    g["debian12"] = dict(g["debian12"], generation=world.H(f"debian12, generation {n}"))
+            return fa
+        for text, rows, cell in ((STIC, self.r_stic, "stic:debian12"), (HOLT, self.r_holt, "holt:debian12")):
+            with self.subTest(cell):
+                bad = []
+                for host, fa in (("cinqcent", facts(0, 2)), ("chopin", facts(2, 3))):
+                    p = self.w.plan(text, rows + bad, facts=fa)
+                    bad.append(self.w.row(p.cell(cell), host, verdict="FAIL", rule="fresh:names", plan_=p))
+                p = self.w.plan(text, rows + bad, facts=facts(0, 3))    # chopin's is the one that passed again
+                self.assertEqual(st(p, cell), ("due", "failed"))
+                self.assertIn(bad[0]["id"], p.cell(cell).reasons[0])
+                p = self.w.plan(text, rows + bad, facts=facts(3, 0))    # and only cinqcent's
+                self.assertEqual(st(p, cell), ("due", "failed"))
+                self.assertIn(bad[1]["id"], p.cell(cell).reasons[0])
+                # both are; a run of its own on either host since
+                self.assertEqual(st(self.w.plan(text, rows + bad), cell), ("current", None))
+                now = self.w.row(p.cell(cell), "cinqcent", plan_=p)
+                self.assertEqual(st(self.w.plan(text, rows + bad + [now], facts=facts(3, 0)), cell), ("current", None))
+
     def beside(self, text, rows, p, cell, done, **kw):
         """The kinds of the rows that a run of plan P writes for CELL, when the rows of DONE passed, and its notes."""
         ctx = self.w.ctx(rows, **kw)

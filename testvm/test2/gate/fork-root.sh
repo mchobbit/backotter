@@ -21,8 +21,11 @@
 #                 output); skips.tsv (PKG TEST MESSAGE SUBTEST: the m run's
 #                 skips, from fork-tests.sh's test.json of the same commit,
 #                 when there; a skipped subtest under its top-level test,
-#                 which go test passes); cleanup.txt (what was left mounted
-#                 or attached)
+#                 which go test passes; skips.none says that there is no m
+#                 run; neither when that run, or a test program of it, didn't
+#                 get to its end, which FAILs root-list: job.log, this
+#                 script's output, says why); cleanup.txt (what was left
+#                 mounted or attached)
 #   --ram DIR     the reserved RAM directory (default /mnt/bko-ram/t2g-forkroot-PID):
 #                 the test binaries, TMPDIR and HOME of the root run; made
 #                 here and removed at the end, however the run ends
@@ -90,7 +93,8 @@ runs=$(awk '$1 == "run" && NF >= 3 { print $2, $3 }' "$list")
 pkgs=$(awk '{ print $1 }' <<<"$runs" | sort -u)
 
 mkdir -p "$out" || die "can't make $out"
-rm -f "$out"/*.tsv "$out"/*.log "$out/info.txt" "$out/cleanup.txt"
+# (not job.log: this script's output goes there)
+rm -f "$out"/*.tsv "$out"/build-*.log "$out"/run-*.log "$out/info.txt" "$out/cleanup.txt" "$out/skips.none"
 mkdir -p "$ram/bin" "$ram/tmp" "$ram/home" "$ram/path" || die "can't make $ram"
 
 cleanup() {
@@ -165,33 +169,71 @@ done
 # The m run's skips of the same commit (fork-tests.sh's test.json), for the
 # root-list need: one line each, a subtest's under its top-level test.  Of a long
 # message its end is kept: the reason comes last, after what the test logged.
-tj=$HOME/backotter-work/bko-audit/fork/restic-${commit:0:12}/test.json
-if [[ -f $tj ]] && grep -qx "commit=$commit" "$(dirname "$tj")/info.txt" 2>/dev/null; then
-    python3 -I - "$tj" >"$out/skips.tsv" <<'EOF'
+# Another run may test this commit as m again meanwhile (fork-tests.sh --force):
+# audit-host.sh holds .lock for its whole run, deletes exit first and writes it
+# last.  So a run without its exit 0 is waited for, until 45 minutes into this
+# job (the layer's timeout_s is 60), and one that began while its files were read
+# is too.  The lock is let go at once: audit-host.sh doesn't wait for it, it fails.
+mrun=$HOME/backotter-work/bko-audit/fork/restic-${commit:0:12}
+ended() { [[ $(cat "$mrun/exit" 2>/dev/null) == 0 && -s $mrun/results.tsv ]]; }     # audit-lib.sh's done_on
+while :; do
+    why=""
+    if [[ -d $mrun ]] && ! ended; then
+        log "the m run at $mrun hasn't ended well: waiting for it if it still runs"
+        flock -s -w $((SECONDS < 2700 ? 2700 - SECONDS : 0)) "$mrun/.lock" true || { why="the run at $mrun still goes on"; break; }
+    fi
+    if ! grep -qx "commit=$commit" "$mrun/info.txt" 2>/dev/null; then
+        echo "no m run of restic $commit here ($mrun): root-list not checked" >"$out/skips.none"
+        break
+    elif ! ended; then
+        if [[ -e $mrun/exit ]]; then why="the run at $mrun ended with exit $(cat "$mrun/exit")"; else why="the run at $mrun was stopped"; fi
+        [[ -s $mrun/results.tsv ]] || why+=" and has no results.tsv"
+        break
+    fi
+    # (whole or not at all: an empty one says that m skipped nothing)
+    python3 -I - "$mrun" >"$ram/skips.tsv" 2>"$ram/skips.err" <<'EOF' && cp "$ram/skips.tsv" "$out/skips.tsv" 2>>"$ram/skips.err"
 import collections, json, sys
-out, skips = collections.defaultdict(list), set()
-for line in open(sys.argv[1], errors="replace"):
+# audit-host.sh's run goes on to its end after a go test, or a test's program, that didn't get to its own.
+gorc = [line.split("\t")[1] for line in open(sys.argv[1] + "/steps.tsv") if line.startswith("go test\t")]
+if gorc not in (["0"], ["1"]):
+    sys.exit("%s: go test ended with exit %s" % (sys.argv[1], " ".join(gorc) or "?"))
+out, skips, began, ended, failed = collections.defaultdict(list), set(), set(), set(), set()
+for line in open(sys.argv[1] + "/test.json", errors="replace"):
     if not line.startswith("{"):
         continue
     try:
         e = json.loads(line)
     except ValueError:
         continue
-    pkg, test = e.get("Package") or "", e.get("Test") or ""
-    if not test:
+    pkg, test, act = e.get("Package") or "", e.get("Test") or "", e.get("Action")
+    if not pkg:
         continue
     k = (pkg.replace("github.com/restic/restic/", ""), test)
-    if e.get("Action") == "output":
+    began.add(k)
+    if act in ("pass", "fail", "skip"):
+        ended.add(k)
+    if act == "output":
         out[k].append(e.get("Output", ""))
-    elif e.get("Action") == "skip":
+    elif act == "skip" and test:
         skips.add(k)
+    elif act == "fail" and not test:
+        failed.add(k)
+if not began or began - ended:
+    sys.exit("%s/test.json is cut short: no result of %s" % (sys.argv[1], " ".join(min(began - ended, default=("any test",))).strip()))
+# A test program that got to its end says so (PASS, FAIL) before go test does; one that panicked, exited or wasn't built doesn't.
+early = sorted(k[0] for k in failed if not {"FAIL\n", "PASS\n"} & set(out[k]))
+if early:
+    sys.exit("%s: the tests of %s weren't built, or ended early" % (sys.argv[1], ", ".join(early[:3])))
 for k in sorted(skips):
     msg = " | ".join(l.strip() for l in out[k] if l.strip() and not l.lstrip().startswith(("=== ", "--- ")))
     top, _, sub = k[1].partition("/")
     print("%s\t%s\t%s\t%s" % (k[0], top, msg.replace("\t", " ")[-300:], sub))
 EOF
-else
-    echo "no m run of restic $commit here ($tj): root-list not checked" >"$out/skips.none"
-fi
+    # (always a reason: without one a cut list would stay, and pass)
+    [[ $? -eq 0 ]] || why=$(tail -n 1 "$ram/skips.err" | grep . || echo "their reader or cp was killed ($mrun)")
+    ended && break
+    rm -f "${out:?}/skips.tsv"     # it began again while it was read
+done
+[[ -z $why ]] || { rm -f "${out:?}/skips.tsv"; log "the m run's skips can't be read: $why"; }
 log "done; results in $out"
 exit 0

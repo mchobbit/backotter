@@ -609,12 +609,15 @@ class Sums(unittest.TestCase):
                         **{k.upper() + "_COMMIT": v for k, v in OLD.items()}})
         self.assertEqual(r.returncode, 1, r.stdout + r.stderr)
         self.assertIn("no go\n", r.stdout)
+        return r.stdout, self.listed()
+
+    def listed(self):
         out = {}
         for d in ("", "linux-arm64/"):
             got = dict(reversed(l.split("  ./")) for l in self.w.read("chopin", f"{self.b}/{d}SHA256SUMS").splitlines())
             self.assertEqual(got, {f: RD.sha(self.w.read("chopin", f"{self.b}/{d}{f}")) for f in got})
             out[d] = set(got)
-        return r.stdout, out
+        return out
 
     def test_a_whole_round(self):
         out, sums = self.part()
@@ -638,6 +641,10 @@ class Sums(unittest.TestCase):
         self.assertEqual(facts_host.round_missing(self.d),
                          ["haiku: rustic-bko not in SHA256SUMS", "linux-arm64: rustic-bko not in SHA256SUMS"])
         self.assertFalse(facts_host.round_complete(self.d))
+        # nor does --sums, by hand, put it back: it lists the same files, and says why
+        r = self.w.run([BUILD_ROUND, "--sums", "r2"], {"HOME": self.w.home("chopin")})
+        self.assertEqual((r.returncode, self.listed(), facts_host.round_complete(self.d)), (0, sums, False), r.stdout + r.stderr)
+        self.assertIn("left out of SHA256SUMS: a copy cut short (haiku/rustic-bko of no known commit, ", r.stdout)
 
     def test_nothing_but_a_copy_cut_short(self):
         """The arm64 directory's list is then an empty one, and made all the same."""

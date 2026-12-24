@@ -3,10 +3,10 @@
 To cargo a test that returns early has passed, and an ignored one is a number.  holt's tests say
 more, in cargo test's output (holt/README.md, `tests/suite.rs` and after it): the first prints a
 marker with why, and the line of an ignored one has its reason.  holt_outcome() reads both, FAILs
-the layer for a test that checked nothing where none should ("skips") and for an ignored one that
-hides something ("pinned": it pins no open bug docs/audit-ledger.md knows, or the bug is fixed),
-writes both to the row (extra.skipped, extra.ignored) and says in the note what is new since the
-layer's last PASS.
+the layer for a test that checked nothing where none should ("skips"), for an ignored one that
+hides something ("pinned": it pins no open bug docs/audit-ledger.md knows, or the bug is fixed)
+and for a bug open there that none pins, writes both to the row (extra.skipped, extra.ignored)
+and says in the note what is new since the layer's last PASS.
 
 A file of its own, as gate_judge_rescue.py is: gate_judge.py, whose rules it starts from, is a
 judge input of every gate layer, and a change here makes only gate:holt due.
@@ -93,11 +93,11 @@ def open_findings(text):
 
 
 def pinned(step, logs, dirty=False):
-    """(what is wrong, which pins no open row of the ledger has) with the ignored tests of LOGS: each
-    must say why, in a form kind() knows, and each that pins a bug must pin an open one of the
-    ledger's and have failed again in STEP, the run of them alone.  With uncommitted files in
-    holt/ (DIRTY) the bug's row may be uncommitted too: that is no failure, but the run is no
-    commit's."""
+    """(what is wrong, where the pins and the ledger's open rows differ) with the ignored tests of LOGS:
+    each must say why, in a form kind() knows, and each that pins a bug must pin an open one of the
+    ledger's and have failed again in STEP, the run of them alone; and each open row must have its
+    pin.  With uncommitted files in holt/ (DIRTY) the row's change may be uncommitted too: that is
+    no failure, but the run is no commit's."""
     tests = ignored(logs.get("cargo-test.log"))
     pins = {t: kind(why)[1] for t, why in tests if kind(why)[0] == "pinned"}
     bad = [f"{own(t)} is ignored for no reason holt/tests/suite.rs knows: {why or 'none'}" for t, why in tests if not kind(why)[0]]
@@ -107,6 +107,8 @@ def pinned(step, logs, dirty=False):
     known = open_findings(logs.get("audit-ledger.md"))
     lost = [f"{own(t)} pins {bug}, no open finding of {AUDIT_LEDGER} with that test" for t, bug in pins.items()
             if not bug.startswith("og2 ") and (bug, own(t)) not in known]       # (OtterGrind2's: suite.rs)
+    lost += [f"{bug} is open in {AUDIT_LEDGER}, and no ignored test {t} pins it (close its row, or put the test back)"
+             for bug, t in sorted(known - {(bug, own(t)) for t, bug in pins.items()})]
     ran = [m.groups() for m in map(RESULT.match, (logs.get("pinned.log") or "").splitlines()) if m]
     bad += [f"{own(t)} passes: {bug} is fixed (drop its #[ignore], close its row in {AUDIT_LEDGER}), or the test is too lax"
             for t, bug in pins.items() if (t, "ok") in ran]

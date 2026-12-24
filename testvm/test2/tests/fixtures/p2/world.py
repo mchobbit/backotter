@@ -648,7 +648,7 @@ class World:
                 "digest_texts": dt, "build_info": f"build {tag}"}
 
     def images(self, tag="i1", commit=None, only=None, pin_current=True):
-        """facts.images: every platform (ONLY: those), the bko-holt commit COMMIT (default HEAD; "": none).
+        """facts.images: every platform (ONLY: those), its bko-holt's and its bko-rescue's commit COMMIT (default HEAD; "": none).
         i1's bko-rescue is the one facts() has in rescue-bin."""
         out = {}
         for p_ in (only or PLATS):
@@ -658,7 +658,7 @@ class World:
                        "release": {"name": f"{p_}.img", "sha256": H(f"release {tag} {p_}")},
                        "test": {"name": f"{p_}.img", "path": f"/x/{p_}.img", "size": 1, "mtime_ns": 1, "inode": 1},
                        "pin": {"sha256": H(f"pin {tag} {p_}"), "current": pin_current, "bins_stale": False},
-                       "done_exit": 0, "holt_commit": c, "bko_bin_info": "fixture"}
+                       "done_exit": 0, "holt_commit": c, "rescue_commit": c, "bko_bin_info": "fixture"}
         return out
 
     def fact_guests(self):

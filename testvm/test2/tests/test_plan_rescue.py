@@ -320,14 +320,24 @@ class RescueBehind(T.WorldCase):
 
     def test_what_is_no_change_of_the_program_says_nothing(self):
         self.w.edit("rescue/Cargo.toml", '[package]\nname = "bko-rescue"\nversion = "0.1.0"\n')
-        base = self.change(self.MAIN, text="fn main() { a() }\n")
+        base = self.change(self.MAIN, text="fn main() { a() }\n#[cfg(test)]\nmod tests;\n")
         for rel, text in (("rescue/README.md", "x"), ("rescue/tests/t.rs", "x"), ("rescue/abi/abi.c", "x"), ("rescue/.gitignore", "x"),
-                          (self.MAIN, "// what it does\nfn main() { a() }\n#[cfg(test)]\nmod tests { fn t() {} }\n"),
+                          ("rescue/src/tests.rs", "mod pipe;\n"), ("rescue/src/tests/pipe.rs", "fn t() {}\n"),    # (files of tests alone)
+                          (self.MAIN, "// what it does\nfn main() { a() }\n#[cfg(test)]\nmod tests;\n#[cfg(test)]\nmod more { fn t() {} }\n"),
                           ("rescue/Cargo.toml", '[package]\nname = "bko-rescue"\nversion = "0.1.1"\n')):
             self.change(rel, text=text)
             self.assertEqual(self.notes(self.plan((), facts=self.w.facts(rescue_commit=base))), [], rel)
-        self.change(self.MAIN, text="fn main() { a(); b() }\n")
-        self.assertEqual(len(self.notes(self.plan((), facts=self.w.facts(rescue_commit=base)))), 1)
+        self.change("rescue/src/tests.rs", text="mod pipe;\nfn u() {}\n")
+        bad = self.ran("FAIL")      # (a commit of tests alone keeps no failed cell from running, either)
+        self.assertEqual(T.st(self.plan([bad], facts=self.w.facts(rescue_commit=base)), bad["cell"]), ("due", "failed"))
+        self.change(self.MAIN, text="fn main() { a(); b() }\n#[cfg(test)]\nmod tests;\n")
+        n = self.notes(self.plan((), facts=self.w.facts(rescue_commit=base)))
+        self.assertEqual(len(n), 1)
+        self.assertIn(self.MAIN, n[0])
+        self.assertNotIn("rescue/src/tests", n[0])
+        # a test file that the program takes in is no test file
+        self.change(self.MAIN, text="fn main() { a() }\nmod tests;\n")
+        self.assertIn("rescue/src/tests.rs", self.notes(self.plan((), facts=self.w.facts(rescue_commit=base)))[0])
         # a rescue-bin newer than the checkout isn't behind it
         newer = self.w.head()
         self.w.reset(base)
@@ -343,19 +353,69 @@ class RescueBehind(T.WorldCase):
         self.assertEqual((T.st(p, cell)[0], p.totals["due"], run.plan_exit(p, 0)), ("not-runnable", 0, 0))
         why = "; ".join(p.cell(cell).reasons)
         self.assertIn("refresh rescue-bin first (build bko-rescue from ", why)
-        self.assertIn(f"its newest run of these two binaries is a FAIL ({bad['id']})", why)
-        self.assertIn(f"{cell} not run (its newest run of these two binaries is a FAIL ({bad['id']}))", self.notes(p)[0])
+        failed = f"its newest run of these two binaries, with all else as it is now, is a FAIL ({bad['id']})"
+        self.assertIn(failed, why)
+        self.assertIn(f"{cell} not run ({failed})", self.notes(p)[0])
         self.assertIn("holt:debian13+rescue", self.notes(p)[0])
         self.assertEqual(self.plan(rows, "HoltTest2 haiku6+rescue plan").cell(cell).status, "not-runnable")
-        # another guest update or ht1-bsd.sh since doesn't make its bko-rescue another
-        self.w.edit("testvm/holttest1d/ht1-bsd.sh", "# changed\n")
-        p = self.plan(rows)
-        self.assertEqual((T.st(p, cell)[0], T.st(p, "holt:netbsd11+rescue")), ("not-runnable", ("due", "holt:harness")))
         # the refresh runs it, on the host that has it
         f = self.w.facts(rescue_commit=self.base)
         f["cinqcent"]["rescue_bin"] = self.w.facts(rescue="i2")["cinqcent"]["rescue_bin"]
         p = self.plan(rows, facts=f)
         self.assertEqual((T.st(p, cell)[0], sorted(p.cell(cell).keys)), ("due", ["cinqcent"]))
+
+    def test_a_fail_whose_harness_judge_guest_or_image_changed_since_runs(self):
+        """What failed may have been theirs: that FAIL refuses the image too, and only another run can answer it."""
+        cell, bad = "holt:haiku6+rescue", self.ran("FAIL")
+        rows = [r for r in self.r_holt if r["cell"] != cell]
+        head = self.change(self.MAIN)
+        new = {"gens": {"haiku6": 2}}, {"images": self.w.images(tag="i2")}
+        for what in ("testvm/holttest1d/ht1-bsd.sh", "testvm/holttest1d/judge.py", "testvm/holttest1d/img-boot.py") + new:
+            if isinstance(what, str):
+                self.w.edit(what, "# fixed\n")
+            f = self.w.facts(rescue_commit=self.base, **(what if isinstance(what, dict) else {}))
+            p = self.plan(rows + [bad], facts=f)
+            with self.subTest(what=what if isinstance(what, str) else next(iter(what))):
+                self.assertEqual(T.st(p, cell), ("due", "holt:new"))
+                self.assertIn("rescue/ has changed since", "; ".join(p.cell(cell).reasons))         # (on the older one, as said)
+                self.assertIn(f"{cell}", self.notes(p)[0].split(" on the older one")[0])
+                # and once: that run's own FAIL is of things as they are; its PASS answers both
+                again = self.ran("FAIL", p=p, age_h=-1)
+                p = self.plan(rows + [bad, again], facts=f)
+                self.assertEqual(T.st(p, cell)[0], "not-runnable")
+                self.assertIn(f"is a FAIL ({again['id']})", "; ".join(p.cell(cell).reasons))
+                self.assertEqual(T.st(self.plan(rows + [bad, dict(again, verdict="PASS")], facts=f), cell), ("current", None))
+            self.w.reset(head)
+        # two hosts whose images differ: each may say so once, whichever ran last
+        f = self.w.facts(rescue_commit=self.base)
+        f["cinqcent"]["images"] = self.w.images(tag="i2")
+        p = self.plan(rows + [bad], facts=f)
+        self.assertEqual((T.st(p, cell)[0], sorted(p.cell(cell).keys)), ("due", ["cinqcent"]))
+        there = self.w.row(p.cell(cell), "cinqcent", verdict="FAIL", plan_=p, age_h=-1)
+        self.assertEqual(T.st(self.plan(rows + [bad, there], facts=f), cell)[0], "not-runnable")
+
+    def test_a_fail_stands_for_the_hosts_whose_one_time_rescuer_is_another(self):
+        """ht1-bsd.sh makes openbsd8-newduid, omnios60-reguid and dragonfly6-newfsid once on each host, each with an ID of
+        its own: no two hosts have the same, and that is nothing a run on the next host could answer."""
+        self.change(self.MAIN)
+        f = self.w.facts(rescue_commit=self.base)
+
+        def made(host, tag):
+            for n in ("openbsd8-newduid", "omnios60-reguid", "dragonfly6-newfsid"):
+                f[host]["rescuers"]["images"][n + ".qcow2"] = {"sha256": world.H(f"{tag} {n}")}
+        made("cinqcent", "its own")
+        for g in ("openbsd8", "omnios60", "dragonfly6"):
+            cell, bad = f"holt:{g}+rescue", self.ran("FAIL", f"holt:{g}+rescue")
+            p = self.plan([bad], facts=f)
+            self.assertEqual(T.st(p, cell)[0], "not-runnable", g)
+            self.assertIn(f"is a FAIL ({bad['id']})", "; ".join(p.cell(cell).reasons))
+            # (and where the host that ran it doesn't answer, or another's is made anew)
+            self.assertEqual(T.st(self.plan([bad], facts={"cinqcent": f["cinqcent"]}), cell)[0], "not-runnable", g)
+        made("cinqcent", "made anew")
+        self.assertEqual(T.st(self.plan([bad], facts=f), cell)[0], "not-runnable")
+        # the disk that failed, made anew since, may have been what failed
+        made("chopin", "made anew")
+        self.assertEqual(T.st(self.plan([bad], facts=f), cell), ("due", "holt:new"))
 
     def test_a_fail_that_another_run_could_answer_runs(self):
         cell = "holt:haiku6+rescue"
@@ -554,17 +614,91 @@ class RescueBinary(T.ImgCase):
         self.w.edit("holt/src/load/exec.rs", "// changed\n", commit=True)
         p, c = self.img(self.rest(im), im, rescue_commit=base)
         self.assertEqual(c.status, "due")
-        self.assertIn("run HT_VARIANT=rescue ht1.sh netbsd11 by hand", next(n for n in p.notes if n.startswith("bko-rescue untested")))
+        self.assertIn(f"run {self.HAND}, or {self.fresh()}{self.holt_bin()}{self.LANES}", next(n for n in p.notes if n.startswith("bko-rescue untested")))
 
-    def test_a_command_that_the_cell_wouldnt_run_isnt_named(self):
-        """rescue-bin has the image's bko-rescue still, which failed, and rescue/ has moved on: the cell doesn't run it."""
+    CELL, LANES = "t2 HoltTest2 netbsd11+rescue", "stick/img-lanes.sh netbsd to rebuild the image"
+    HAND = "HT_VARIANT=rescue ht1.sh netbsd11 by hand, on the pinned image's own (testvm/holttest1d/README.md)"
+
+    def fresh(self):
+        return f"{self.CELL} once rescue-bin is refreshed ({plan.rescue_refresh(self.w.head(), ' netbsd')}), then "
+
+    def holt_bin(self):
+        return f"stick/img-refresh-holt.sh {self.w.head()} {self.holt_code()} netbsd and "
+
+    def test_the_way_out_for_an_image_whose_own_two_have_no_run(self):
+        """A rebuild takes rescue-bin's bko-rescue: the image's again until that is refreshed, and then one that wants a PASS."""
+        im, base = self.images(day=NEW), self.w.head()
+        hexd = self.w.images(tag="i2")["netbsd"]["bins"]["bko-rescue"]
+
+        def command(*rows, **kw):
+            c = self.img(self.rest() + list(rows), im, **kw)[1]
+            self.assertEqual((c.status, c.binaries["bko-rescue"]["canary"]), ("not-runnable", "holt:netbsd11+rescue"))
+            return c.binaries["bko-rescue"]["command"]
+
+        def ran(holt, **kw):            # rescue-bin's, once refreshed, with bko-holt HOLT
+            return self.rescue_row("netbsd", dict(im["netbsd"], bins=dict(im["netbsd"]["bins"], **{"bko-rescue": hexd})), holt=holt, **kw)
+        # holt/ as the image has it: rescue-bin refreshed, its cell not run yet, passed, failed
+        here = "code:" + self.holt_code()
+        self.assertEqual(command(rescue="i2"), f"{self.HAND}, or {self.CELL}, then {self.LANES}")
+        self.assertEqual(command(ran(here), rescue="i2"), f"{self.HAND}, or {self.LANES}")
+        for row in (ran(here, verdict="FAIL"), ran(OTHER)):
+            self.assertEqual(command(row, rescue="i2"), f"{self.HAND}, or {self.CELL}, then {self.LANES}")
+        # holt/ has moved on, and rescue-bin hasn't: no round ships the two
+        self.w.edit("holt/src/load/exec.rs", "// changed\n", commit=True)
+        self.assertEqual(command(rescue_commit=base), f"{self.HAND}, or {self.fresh()}{self.holt_bin()}{self.LANES}")
+        self.assertEqual(command(rescue="i2"), f"{self.HAND}, or {self.CELL}, then {self.holt_bin()}{self.LANES}")
+        self.assertEqual(command(ran("code:" + self.holt_code()), rescue="i2"), f"{self.HAND}, or {self.holt_bin()}{self.LANES}")
+
+    def test_no_run_by_hand_where_the_launcher_moved_on_with_rescue(self):
+        """By hand the image's bko-rescue gets this checkout's launcher too, the pairing that the cell is refused for."""
+        im, base = self.images(day=NEW), self.w.head()
+
+        def command(*rows, im=im, **kw):
+            return self.img(self.rest() + list(rows), im, **kw)[1].binaries["bko-rescue"]["command"]
+        self.w.edit("stick/bsd/console", "# changed\n", commit=True)
+        self.assertEqual(command(rescue="i2"), f"{self.HAND}, or {self.CELL}, then {self.LANES}")       # (rescue/ goes with it as it is)
+        self.w.edit("rescue/src/main.rs", "fn main() { new() }\n", commit=True)
+        self.assertEqual(command(rescue_commit=base), self.fresh() + self.LANES)
+        self.assertEqual(command(rescue="i2"), f"{self.CELL}, then {self.LANES}")                       # (refreshed, the image not yet)
+        # one that another bko-holt's run has passed with the launcher as it is goes with it; one of no known commit may
+        ok = self.rescue_row("netbsd", im["netbsd"], holt=OTHER)
+        ok["inputs"]["harness"]["stick/bsd/console"] = "sha256:" + plan.carry.sha256_bytes(b"# changed\n")
+        self.assertTrue(command(ok, rescue="i2").startswith(self.HAND))
+        no = copy.deepcopy(im)
+        no["netbsd"]["rescue_commit"] = None
+        self.assertTrue(command(im=no, rescue="i2").startswith(self.HAND))
+
+    def test_the_way_out_of_a_fail_of_the_images_own_two(self):
+        """rescue-bin has the image's bko-rescue still, and rescue/ has moved on.  The cell doesn't run it, by hand it would
+        FAIL again, and a rebuild takes the same one, until rescue-bin is refreshed."""
         im, base = self.images(), self.w.head()
         rows = self.rest() + [self.rescue_row("netbsd", im["netbsd"], verdict="FAIL", age_h=0.5)]
-        self.assertEqual(self.img(rows, im)[1].binaries["bko-rescue"]["command"], "t2 HoltTest2 netbsd11+rescue")
+        cell, lanes = "t2 HoltTest2 netbsd11+rescue", "stick/img-lanes.sh netbsd to rebuild the image"
+
+        def command(**kw):
+            c = self.img(rows, im, **kw)[1]
+            self.assertEqual((c.status, c.binaries["bko-rescue"]["canary"]), ("not-runnable", "holt:netbsd11+rescue"))
+            self.assertIn("; run " + c.binaries["bko-rescue"]["command"], "; ".join(c.reasons))
+            return c.binaries["bko-rescue"]["command"]
+        self.assertEqual(command(), cell)
         self.w.edit("rescue/src/main.rs", "fn main() { new() }\n", commit=True)
-        cmd = self.img(rows, im, rescue_commit=base)[1].binaries["bko-rescue"]["command"]
-        self.assertIn("rebuild the image (stick/img-lanes.sh netbsd)", cmd)
-        self.assertNotIn("t2 HoltTest2", cmd)
+        head = self.w.head()
+        fresh = f"{cell} once rescue-bin is refreshed ({plan.rescue_refresh(head, ' netbsd')}), then "
+        self.assertEqual(command(rescue_commit=base), fresh + lanes)
+        self.assertEqual(command(rescue="i2"), f"{cell}, then {lanes}")         # refreshed already
+        self.w.edit("testvm/holttest1d/judge.py", "# fixed\n")                 # what failed may have been its
+        self.assertEqual(command(rescue_commit=base), cell)
+        self.w.reset(head)
+        # holt/ has moved on too: the cell tests the checkout's bko-holt, so the rebuild must take that one
+        self.w.edit("holt/src/load/exec.rs", "// changed\n", commit=True)
+        head = self.w.head()
+        self.assertEqual(command(rescue_commit=base), f"{cell} once rescue-bin is refreshed ({plan.rescue_refresh(head, ' netbsd')}), then "
+                         f"stick/img-refresh-holt.sh {head} {self.holt_code()} netbsd and {lanes}")
+        # where only another bko-holt's run failed, the image's own two may still pass
+        rows[-1] = self.rescue_row("netbsd", im["netbsd"], holt=OTHER, verdict="FAIL", age_h=0.5)
+        cmd = command(rescue_commit=base)
+        self.assertTrue(cmd.startswith("HT_VARIANT=rescue ht1.sh netbsd11 by hand, "), cmd)
+        self.assertIn(f"), or {cell} once rescue-bin is refreshed (", cmd)
 
     def test_a_platform_with_no_cell_is_never_a_silent_pass(self):
         cl = json.loads(self.w.read("testvm/test2/classes.json"))

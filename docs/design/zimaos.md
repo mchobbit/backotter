@@ -625,9 +625,13 @@ noted; 7 is moot after step 0):
   resized (fit refused one before; now it never picks one on ZimaOS).
 - **A NAS's data disks (M8).** Another disk mounted on the running
   ZimaOS (a data disk) is not in the backup tree: the live dump warns
-  (`other_mount`), and load's plan has a problem for any other disk in
-  the dump until it is left out with `--leave-out-disk` (or the dump is
-  made with `--only-disk`).
+  (`other_mount`), and load's plan has a problem (`disk_not_in_backup`)
+  for any other used disk in the dump until it is left out with
+  `--leave-out-disk`, which bko-rescue and bko-stick-restore offer (or the
+  dump is made with `--only-disk`). `--leave-out-disk` works on ZimaOS since
+  2026-12-23: before, the problem named it and load refused it. A disk with
+  a ZFS pool's vdev can't be left out, on ZimaOS as on the other systems
+  (steamos.md).
 
 ## Open questions
 

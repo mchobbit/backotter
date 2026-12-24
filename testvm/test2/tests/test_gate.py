@@ -282,11 +282,9 @@ class LayersJson(unittest.TestCase):
         self.assertEqual([n for n in h if n.startswith("testvm/backshot2/")], [])
         # and, since 2026-12-22, those of the stick stacks' harness, vm-store, RescueGrind1, the
         # OtterGrind tools and judge.py; stick/, whose scripts the tests run, read and lint, is one too
-        for tree in ("testvm/realworld/tests/*.py", "testvm/realworld/*.py", "testvm/store/**", "testvm/rescuegrind/**",
-                     "testvm/ottergrind/**", "stick/**"):
+        for tree in ("testvm/realworld/**", "testvm/store/**", "testvm/rescuegrind/**", "testvm/ottergrind/**",
+                     "testvm/holttest1d/**", "stick/**"):
             self.assertTrue(h.get("tree:" + tree, "").startswith("dir:"), tree)
-        for p in ("testvm/holttest1d/judge-test.py", "testvm/holttest1d/judge.py", "testvm/holttest1d/build-holt.sh"):
-            self.assertIn(p, h)
         self.assertIn("testvm/test2/stic/check-manifests.py", h)         # ?testvm/test2/*/*.py's other hits
         self.assertIn("testvm/test2/t2lib/plan.py", h)
 
@@ -499,9 +497,11 @@ class LayerInputs(unittest.TestCase):
     def test_selftest_keys_the_test2_code_and_specs(self):
         r = self.res("gate:selftest", {"host": "mac"})
         self.assertIn("testvm/test2/t2lib/x.py", r.inputs["harness"])
-        self.assertIn("testvm/stictest1/drive.py", r.inputs["harness"])
         self.assertIn("testvm/test2/gate/layers.json", r.inputs["harness"])
-        self.assertNotIn("holt/tests/corpus/debian13/src.json", r.inputs["harness"])   # gate:holt's, by holt/**
+        # drive.py with stictest1's others, and holt/** (its corpus too), as one tree: input each
+        for tree in ("tree:testvm/stictest1/**", "tree:holt/**"):
+            self.assertTrue(r.inputs["harness"].get(tree, "").startswith("dir:"), tree)
+        self.assertEqual([n for n in r.inputs["harness"] if n.startswith(("holt/", "testvm/stictest1/"))], [])
         self.assertEqual(list(r.inputs["host"]), ["controller"])        # (no farm host's facts)
 
 
@@ -1741,8 +1741,8 @@ class HostScript(unittest.TestCase):
         self.assertEqual(json.loads(again.text)["ids"][0], [rid, False])
 
         def rows_of(c, since="", **env):        # (gate.rows_since: one cell's rows, no other's)
-            q = {"test2": data["test2"], "rows_of": {"cell": c, "since": since}, "env": dict(env_vars, **env)}
-            return [r["id"] for r in json.loads(hostrun.ssh("local", script=gate.HOST_SCRIPT, data=q, timeout=120).text)["rows_of"]]
+            q = {"copy": "~/none", "rows_of": {"cell": c, "since": since}, "env": dict(env_vars, **env)}
+            return [json.loads(x)["id"] for x in json.loads(hostrun.ssh("local", script=gate.ROWS_SCRIPT, data=q, timeout=120).text)["lines"]]
         with open(led, "a") as f:
             other = {k: v for k, v in rows[0].items() if k != "c"}
             other.update(cell="gate:bin:abi", id=rid[:-8] + "00000000", origin="other", reasons=[cell])

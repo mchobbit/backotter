@@ -1826,7 +1826,7 @@ fn run_core(
                 None => was.begins(s),
                 Some(ended) => was.after(s, ran, ended, layout, m, sy, b, sys),
             };
-            mark_left(sys, &text, &p)
+            mark_left(sys, &status::disk_marks(anew::LEFT, &text, m, sy, sys), &p)
         };
         let part_way = |log: &mut Option<std::fs::File>, ran: &[Cmd], begun: bool| {
             if s == Stage::Format {
@@ -2549,11 +2549,9 @@ fn run_core(
         // The volumes are there, whoever made them: neither assemble nor
         // format is due any more, or was left half done.
         if settles && matches!(st, State::Done | State::Nothing) {
-            if anew::here(m, sy, sys) {
-                let text = anew::settled(s, by_hand, m, sy, sys);
-                if let Err(e) = mark_left(sys, &text, &p) {
-                    log_line(&mut log, &format!("note: {e}"));
-                }
+            let marks = anew::settled(s, by_hand, m, sy, sys);
+            if let Err(e) = mark_left(sys, &marks, &p) {
+                log_line(&mut log, &format!("note: {e}"));
             }
             for x in [Stage::Assemble, Stage::Format] {
                 let _ = std::fs::remove_file(sys.p(&status::unfinished_marker(x)));
@@ -3457,12 +3455,11 @@ fn unmount_format_leftovers(layout: &Layout, sys: &Sys, log: &mut Option<std::fs
     }
 }
 
-/// The mark `anew::LEFT` of each of P's targets says TEXT now, and none stays
-/// under another name the disk had.
-fn mark_left(sys: &Sys, text: &str, p: &plan::Planned) -> Result<(), String> {
+/// The marks `anew::LEFT` of P's targets are MARKS now, and none stays under
+/// another name the disk had.
+fn mark_left(sys: &Sys, marks: &[(String, String)], p: &plan::Planned) -> Result<(), String> {
     let had = status::disk_marked(anew::LEFT, &p.mapping, &p.system, sys);
-    let marks = status::disk_marks(anew::LEFT, text, &p.mapping, &p.system, sys);
-    write_records(sys, &marks)?;
+    write_records(sys, marks)?;
     let mut old = had.iter().filter(|f| marks.iter().all(|(m, _)| m != *f));
     old.try_for_each(|f| forget_mark(sys, f))
 }

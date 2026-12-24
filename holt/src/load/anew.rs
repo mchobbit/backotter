@@ -1067,23 +1067,28 @@ pub(crate) fn by_hand(
     }
 }
 
-/// The marks' lines once stage S, from mount on, has ended well; FOUND: it
-/// began over files `by_hand`.
+/// The marks once stage S, from mount on, has ended well, of the targets that
+/// this session's load made something on; FOUND: it began over files
+/// `by_hand`.
 pub(crate) fn settled(
     s: Stage,
     found: bool,
     mapping: &Mapping,
     system: &System,
     sys: &Sys,
-) -> String {
+) -> Vec<(String, String)> {
     let was = left(mapping, system, sys);
     let by_hand = (found || was.by_hand) && !not_copied(mapping, system, sys).is_empty();
-    Left {
+    let now = Left {
         by_hand,
         booted: by_hand && (s == Stage::Boot || was.booted),
         ..Left::default()
-    }
-    .text()
+    };
+    let targets = mapping.pairs.iter().filter_map(|(_, t)| system.disk(t));
+    let made = targets.map(|t| disk_says(LEFT, t, system, sys).is_some());
+    let marks = status::disk_marks(LEFT, &now.text(), mapping, system, sys);
+    let marks = marks.into_iter().zip(made).filter(|x| x.1);
+    marks.map(|x| x.0).collect()
 }
 
 /// Why this run's copy may not begin: files are there that no copy of this

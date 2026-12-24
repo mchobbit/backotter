@@ -527,6 +527,21 @@ fn a_mirror_is_made_again_only_from_halves_that_agree() {
     }
 }
 
+/// A blank disk that is there for one of the two is none that load made
+/// something on: what load copied onto the other is no copy by hand.
+#[test]
+fn a_disk_put_in_for_another_is_none_of_loads() {
+    let m = Mirror::restored("mirror-another");
+    m.is_blank(1, true);
+    m.table(1, false);
+    m.t.file("/sys/block/vdc/serial", "TARGET-2\n");
+    for s in ["open", "mount", "restore", "boot"] {
+        m.ok(A, &["--only", s, "--commit"]);
+    }
+    let (code, text, _) = m.go(B, &["--only", "restore", "--commit"]);
+    assert_eq!(code, EXIT_PLAN_PROBLEMS, "{text}");
+}
+
 /// Made of halves that differ, an array gives back the one or the other: an
 /// old system that hasn't been mounted since a disk dropped out of it, or
 /// was replaced.  Whichever is read, format is due, and nothing is mounted

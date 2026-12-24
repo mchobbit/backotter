@@ -259,7 +259,12 @@ pub(crate) fn json(sys: &Sys, phys: &str) -> Value {
                 unread.clear();
             }
             Err(why) => {
-                effective.clear();
+                // /usr/lib's values may not count, but one that asks for
+                // fs-verity stays: load refuses that.
+                let asked = ini_get(&effective, "composefs", "enabled");
+                if !matches!(asked, Some("verity" | "signed")) {
+                    effective.clear();
+                }
                 unread = vec![(f.to_string(), why)];
             }
         }
@@ -539,6 +544,14 @@ mod tests {
         assert_eq!(unread, [ETC, REPO]);
         // /usr/lib's isn't what counts.
         assert_eq!(v.at(&["prepare_root", "composefs"]), Some(&Value::Null));
+        // But one that asks for fs-verity still does, for load to refuse.
+        for m in ["verity", "signed"] {
+            let usr = format!("[composefs]\nenabled={m}\n");
+            let (v, unread) = look(&[(USR, usr.as_str())], &[ETC]);
+            assert_eq!(unread, [ETC]);
+            let got = v.at(&["prepare_root", "composefs"]);
+            assert_eq!(got.and_then(Value::as_str), Some(m));
+        }
         assert_eq!(look(&[(ETC, yes)], &[USR]).1, Vec::<String>::new());
         assert_eq!(look(&[], &[USR]).1, [USR]);
         let (v, unread) = look(&[], &[]);

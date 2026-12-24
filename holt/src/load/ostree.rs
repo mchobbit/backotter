@@ -496,6 +496,15 @@ mod tests {
             b.problems,
             b.notes
         );
+        // /usr/lib's asks for fs-verity and /etc's couldn't be read.
+        has(
+            &with(
+                &unread,
+                &["boot", "ostree", "prepare_root", "composefs"],
+                s("signed"),
+            ),
+            "composefs enabled = signed",
+        );
         let fsv = crate::json::parse(r#"{"required": "true"}"#).unwrap();
         has(
             &with(&v, &["boot", "ostree", "repo", "ex_fsverity"], fsv),

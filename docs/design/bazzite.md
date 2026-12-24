@@ -752,7 +752,9 @@ tumbleweed and debian13 on Cinqcent (`--ram`, thrown away after).
   clears it first; a key the effective file leaves out is null, ostree's
   built-in default, never `/usr/lib`'s value), `repo` (`mode`, `sysroot_readonly`,
   `sysroot_bootloader`, `ex_fsverity` as an object or null), `unread`
-  (only when one of these configs is there and can't be read: its path),
+  (only when one of these configs is there and can't be read: its path;
+  `/usr/lib`'s values are then kept for `/etc`'s only when they ask for
+  composefs `verity` or `signed`, which load refuses),
   `bootupd_state`, `grubenv` (`boot_success`, `boot_counter`,
   `next_entry`) and `image` (from `bootc status --json`: image, transport,
   digest, version). On kinoite44 every value matched B1's checks; its

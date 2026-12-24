@@ -1638,7 +1638,8 @@ clonezilla-lessons.md's CL8).  Root and Linux only (else exit 2,
   on by a tag.  That one has fstab's name for `/`, else crypttab's by a
   tag, else that of a kernel command line with its UUID, or with another
   tag or a path of its (`cryptdevice=`, `cryptroot=`), else crypttab's by
-  /dev/sda2, before the `luks-<UUID>` of `rd.luks.uuid=`; no other gets
+  /dev/sda2, which goes before an entry's where a line that boots the
+  system has no name for it (`rd.luks.uuid=` gives none); no other gets
   that name, or one from limine.conf, or from an entry one that crypttab
   or the configuration has for another.  When the installed
   system's crypttab, mdadm.conf or kernel command line names a mapping or array

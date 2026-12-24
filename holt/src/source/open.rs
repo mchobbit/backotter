@@ -322,6 +322,19 @@ impl Said {
         lines.any(|e| auto(&e.options))
     }
 
+    /// Whether fstab mounts it elsewhere, and as another filesystem than `/`'s:
+    /// only two that are btrfs may be the same.
+    fn other_fs(&self, name: &str) -> bool {
+        let node = Opener::node(name);
+        let slash = self.fstab.iter().find(|e| e.file == "/");
+        let btrfs = slash.is_none_or(|s| matches!(s.vfstype.as_str(), "btrfs" | "auto"));
+        let mut lines = self
+            .fstab
+            .iter()
+            .filter(|e| e.spec == node && e.file != "/");
+        lines.any(|e| e.vfstype != "auto" && (e.vfstype != "btrfs" || !btrfs))
+    }
+
     /// Whether fstab has it for `/`.
     fn is_slash(&self, name: &str) -> bool {
         self.slash.as_ref() == Some(&Opener::node(name))
@@ -4506,7 +4519,7 @@ impl<'a> Opener<'a> {
         let crypttab = crate::mounts::parse_crypttab(&crypttab);
         let mut mapped = BTreeMap::new();
         for e in &crypttab {
-            if matches!(e.key.as_str(), "/dev/urandom" | "/dev/random") {
+            if Self::random_key(e) {
                 self.note(format!(
                     "crypttab: {} is plain dm-crypt with a random key (swap): left closed",
                     e.name
@@ -4538,6 +4551,12 @@ impl<'a> Opener<'a> {
             .iter()
             .any(|l| self.names_luks.get(&l.uuid).is_some_and(|n| *n != l.name));
         Ok(md || luks)
+    }
+
+    /// Whether crypttab's line E is plain dm-crypt with a random key: swap,
+    /// not a LUKS volume.
+    fn random_key(e: &crate::mounts::CrypttabEntry) -> bool {
+        matches!(e.key.as_str(), "/dev/urandom" | "/dev/random")
     }
 
     /// Whether the installed system's NAME for a LUKS volume's mapping is
@@ -4816,6 +4835,7 @@ impl<'a> Opener<'a> {
         let mut out = [Vec::new(), Vec::new()];
         for e in said.crypttab.iter().rev() {
             if Self::usable(&e.name)
+                && !Self::random_key(e)
                 && self.luks_at(&e.device).as_deref() == Some(uuid)
                 && !self.shared(&e.device)
             {
@@ -4865,14 +4885,18 @@ impl<'a> Opener<'a> {
     /// `/`.  Where that is a tag, the surest there is: the initramfs opens L,
     /// so crypttab may have a line of other days.  First crypttab's by a tag,
     /// and the configuration's by L's UUID; `luks-UUID`, if fstab uses it;
-    /// what crypttab (by a kernel's name) or the first of the files has, if a
-    /// command line has it too, and the configuration's by another tag.  Then
-    /// an entry's by L's UUID that crypttab has for no other volume.  If a
-    /// line opens L without a name, that is crypttab's, by a kernel's name,
-    /// unless fstab has it for something else, or `luks-UUID`.  Then any
-    /// line's that crypttab has for no other volume; one that crypttab has
-    /// for another here, if it is the configuration's by a path, with its
-    /// `root=` on it, or an entry's by a tag; and a comment's last.
+    /// crypttab's by a kernel's name, if a command line has it too; and the
+    /// configuration's by another tag.  A line that boots the system without
+    /// a name for L leaves it to crypttab: next is that one's by a kernel's
+    /// name, unless something has it for another.  Where a line opens L
+    /// without a name, an entry's by L's UUID, or `luks-UUID`.  Then the
+    /// configuration's by a path, if an entry has it too, and that of the
+    /// first of the files, if a command line has it; any line's that crypttab
+    /// has for no other volume; one that crypttab has for another here, if it
+    /// is the configuration's by a path, with its `root=` on it, or an
+    /// entry's by a tag; and a comment's last, if crypttab has it for no
+    /// other here.  None that crypttab has for another here, if fstab mounts
+    /// it as another filesystem than `/`.
     fn root_name(&self, said: &Said, l: &LuksOpen, dev: &Dev) -> Option<String> {
         let names = |t: &String| self.line_names(said, t, l, dev);
         let ours = |lines: &[String]| -> Vec<[Vec<String>; 4]> {
@@ -4895,7 +4919,8 @@ impl<'a> Opener<'a> {
         let own = said.waits(&l.own) && self.owns(said, l, dev, false);
         let own = own.then(|| l.own.clone());
         let lives = |n: &&String| live.contains(n);
-        let [sure, likely, mut paths] = [0, 1, 2].map(|how| by(&[&conf], how));
+        let [sure, likely, numbers] = [0, 1, 2].map(|how| by(&[&conf], how));
+        let mut paths = numbers.clone();
         let root = said.conf.iter().filter_map(|t| parse::cmdline_root(t));
         let root: Vec<String> = root.collect();
         paths.retain(|n| root.contains(&Self::node(n)));
@@ -4903,22 +4928,40 @@ impl<'a> Opener<'a> {
         // be L's.
         let away = |n: &&String| !self.gone(said, n).iter().all(|d| self.may_be(d, dev));
         let free = |n: &&String| !said.maps_other(n, &l.uuid) && !away(n);
-        // What goes before the `luks-UUID` of a line that has no name for L.
-        let tab = numbered.iter().filter(|n| !said.uses(n));
-        let named = by_uuid.iter().chain(tab).filter(free);
+        // A line that has no name for L leaves it to crypttab.
+        let silent = |t: &&String| names(t)[..3].iter().all(Vec::is_empty);
+        let ours = self.boot_entries(said);
+        let silent = !unnamed.is_empty() || ours.is_empty() || ours.iter().any(silent);
+        // One that opens L has the name for another.
+        let theirs = |n: &&String| {
+            let lines = said.conf.iter().chain(&said.entries).chain(&said.limine);
+            let mut lines = lines.filter(|t| names(t).iter().any(|x| !x.is_empty()));
+            let other = |(u, x): &(String, String)| *u != l.uuid && x == *n;
+            lines.any(|t| parse::cmdline_luks_names(t).iter().any(other))
+        };
+        let tab = numbered
+            .iter()
+            .filter(|n| silent && !said.uses(n) && !said.maps_other(n, &l.uuid) && !theirs(n));
+        let named = by_uuid.iter().filter(free);
         let named = named.filter(|_| !unnamed.is_empty());
+        // The configuration's, by a path, that an entry has too.
+        let by_path = by(&[&entries, &limine], 2);
+        let both = numbers.iter().filter(|n| by_path.contains(n));
         let mut all = tagged
             .iter()
             .chain(&sure)
             .chain(&own)
             .chain(numbered.iter().filter(lives))
             .chain(&likely)
+            .chain(tab)
             .chain(named)
             .chain(&unnamed)
+            .chain(both)
             .chain(first.iter().filter(lives))
             .chain(live.iter().chain(&numbered).filter(free))
             .chain(paths.iter().chain(&told).filter(|n| !away(n)))
-            .chain(&first);
+            .chain(first.iter().filter(|n| !said.maps_other(n, &l.uuid)))
+            .filter(|n| !said.maps_other(n, &l.uuid) || !said.other_fs(n));
         if let Some(slash) = &said.slash {
             let on_it = all.clone().find(|n| said.is_slash(n));
             if on_it.is_some() || said.roots.len() == 1 {

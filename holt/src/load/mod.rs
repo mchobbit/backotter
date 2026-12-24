@@ -251,9 +251,9 @@ pub struct Options {
     /// (layout.rs `only_pools`).  Empty: every pool.
     pub pools: Vec<String>,
     /// --accept-empty VG/LV|DEV: an LV whose content the dump couldn't read
-    /// (inactive then), or a raw volume whose image the backup hasn't, may
-    /// come back empty (load/rawvol.rs), or a mounted
-    /// device with nothing recognised on it may be left empty and unmounted
+    /// (inactive then), or a raw volume whose image the backup hasn't and
+    /// that load makes nothing on, may come back empty (load/rawvol.rs), or
+    /// a mounted device with nothing recognised on it may be left empty and unmounted
     /// (load/unrecognised.rs), or a filesystem mounted nowhere at the dump
     /// whose only copy a target holds, or may hold, may be made anew, empty
     /// (load/unbacked.rs `only_copy_problems`), or a stale same-named ZFS
@@ -474,6 +474,9 @@ Rebuilds the disks LAYOUT.json (from `bko-holt dump`) describes, in stages:
                     being a problem: a thin LV with nothing in it, a linear
                     or striped one with its old signatures cleared, a thin
                     snapshot as an empty thin LV of its own; plan says which.
+                    Not a raw volume that load makes something on (a LUKS
+                    container, LVM, md, ZFS or a btrfs over other devices
+                    too): the source must be dumped and backed up again.
                     An LV whose content the backup has can't be named, but for:
   --accept-empty DEV
                     a partition, volume or disk (sda3, sd0d, vg/data) that

@@ -658,6 +658,21 @@ printf 'WORDS %s\\n' "${{ACC_WORDS[@]}}"
         self.assertIn("WORDS the volume v/a isn't in the backup, which has no image of it.  It comes back EMPTY", out)
         self.assertNotIn("v/c", out)
 
+    def test_a_volume_load_makes_something_on_is_not_asked_about(self):
+        # load's refusal of one has no lv: --accept-empty is no answer
+        # (holt/src/load/rawvol.rs raw_stack_problems).
+        stacked = {"code": "raw_image_missing", "path": "/.bko-holt/raw/v/a.img", "why": "missing",
+                   "text": "raw volume v/a (the origin of thin snapshots): its raw image /.bko-holt/raw/v/a.img isn't in snapshot latest, and "
+                           "it can't come back empty, as load makes the LUKS container it had open as data (dm-6) on it: the source must be "
+                           "dumped and backed up again (...)"}
+        d = layout([volume("v", "a"), volume("v", "b")], {"v": [lv("a"), lv("b")]})
+        out = self.missing(d, stacked)
+        self.assertIn("LOAD load\n", out)
+        self.assertNotIn("v/a", out)
+        out = self.missing(d, stacked, {"code": "raw_image_missing", "lv": "v/b", "mount": None})
+        self.assertIn("LOAD load --accept-empty v/b\n", out)
+        self.assertNotIn("v/a", out)
+
     def test_an_fstab_line_is_told(self):
         d = layout([volume("v", "a")], {"v": [lv("a")]})
         self.assertNotIn("fstab", self.missing(d, {"code": "raw_image_missing", "lv": "v/a", "mount": None}))

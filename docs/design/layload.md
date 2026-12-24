@@ -1063,7 +1063,10 @@ bko-holt load LAYOUT.json [--through STAGE | --only STAGE] [--commit]
 - `--accept-empty VG/LV`: an LV whose content the dump couldn't read
   (inactive then, and not activated for the dump), or a raw volume whose image
   the backup hasn't (2026-12-22), comes back empty rather
-  than being a problem; `plan` says as what (see `assemble`).  One LV each
+  than being a problem; `plan` says as what (see `assemble`).  Not a raw
+  volume that load makes something on (a LUKS container, LVM, md, ZFS, a
+  btrfs over other devices too): that is refused with it or without, and the
+  source must be dumped and backed up again (qubes.md).  One LV each
   time; a name that isn't such an LV is a problem.  Also a boot area the
   dump has no copy of (2026-12-22, `boot_area_missing`; load/bootarea.rs):
   a partition, or the whole source disk for boot code in none; the restore

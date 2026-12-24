@@ -55,7 +55,9 @@
 #                         wasn't active (lv_unread) and a raw volume that
 #                         isn't in the backup (raw_image_missing), which
 #                         need no --accept-empty: each such volume is found
-#                         and asked about below; an old exported ZFS pool
+#                         and asked about below (not a raw volume load would
+#                         make something on, such as a LUKS container: the
+#                         plan refuses that); an old exported ZFS pool
 #                         with the backup's pool's name but another GUID, on
 #                         a disk this restore erases, or in a LUKS container
 #                         or md array there (zfs_stale_pool); the first and
@@ -629,8 +631,10 @@ for p in d.get("problems") or []:
 # volumes_missing: the LVM volumes the backup hasn't, left out when it was
 # made or by an older stick, which bko-holt load refuses by name
 # (raw_image_missing, lv_unread): each goes into ACCEPT, so that the confirm
-# screen says it comes back empty, and into MISSING, which is asked about.  A plan that can't be read adds
-# none: the plan below says what it refuses.
+# screen says it comes back empty, and into MISSING, which is asked about.  One
+# that --accept-empty is no answer for (load makes something on it) has no lv
+# there, and a plan that can't be read adds none: the plan below says what it
+# refuses.
 volumes_missing() {
     local doc=$WORK/plan-volumes.json rc lv
     python3 -c 'import json, sys

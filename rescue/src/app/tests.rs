@@ -3231,7 +3231,8 @@ fn an_unread_lv_may_come_back_empty_when_the_user_says_so() {
 /// A raw volume whose image the backup hasn't (`raw_image_missing` with an
 /// `lv`, 2026-12-22): asked about as an unread LV is, in its own words; a
 /// yes passes `--accept-empty` on every load after it.  Without an `lv` (a
-/// raw partition, a wrong size, a failed listing) there is no way on.
+/// raw partition, a wrong size, a failed listing, a volume that load makes
+/// something on) there is no way on.
 #[test]
 fn a_raw_volume_the_backup_lacks_comes_back_empty_on_a_yes() {
     let lv = "nobara/reserve";
@@ -3270,6 +3271,18 @@ fn a_raw_volume_the_backup_lacks_comes_back_empty_on_a_yes() {
     ui.done();
     let help = ui.flat("Problem: the plan has a problem", 0);
     assert!(!help.contains("come back empty") && help.contains(s::REVIEW_PROBLEM_TODO), "{help}");
+    // (holt/src/load/rawvol.rs `raw_stack_problems`: its words, whole.)
+    let stacked = plan::Problem {
+        text: "raw volume nobara/reserve (the origin of thin snapshots): its raw image /.bko-holt/raw/nobara/reserve.img isn't in snapshot 4444, and it can't come back empty, as load makes the LUKS container it had open as data (dm-6) on it: the source must be dumped and backed up again (a dump from an older bko-holt, which didn't count what was open on an LV as using it; dump again)".into(),
+        ..problem(None, None)
+    };
+    let mut t = disks_t("app-lovelace", false);
+    let mut ui = Shots::new(script(&[&[Reply::Back]]));
+    t.app.review_problem(&mut ui, &stacked);
+    ui.done();
+    let help = ui.flat("Problem: the plan has a problem", 0);
+    assert!(help.contains("the source must be dumped and backed up again") && help.contains(s::REVIEW_PROBLEM_TODO), "{help}");
+    assert!(!help.contains(s::BTN_ACCEPT_EMPTY) && t.app.accept_empty.is_empty(), "{help}");
 }
 
 /// A filesystem whose only copy the restore would erase (`only_copy`,

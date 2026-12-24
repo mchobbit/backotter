@@ -2148,8 +2148,9 @@ The codes come from two places.  bko-holt's are for `holt-json.md` (D12):
   fix `lv_unread` has, saying that the volume isn't in the backup, that
   its only copy may be on a disk this restore erases, and where the
   restored fstab still names it (`mount`).  Without one (a raw partition,
-  an image of the wrong size, a listing that failed): no fix, another
-  snapshot.
+  an image of the wrong size, a listing that failed, a raw volume that load
+  makes something on, such as a LUKS container): no fix, another snapshot;
+  for the last bko-holt's text says to dump and back up the source again.
 - `dump_misread` (audit 2026-12-14 Batch 4): a plan problem, something the
   dump read wrongly that would fail after the wipe or come back as other
   bytes the restored system names (`what`: `fs_type`, `fat_label`,

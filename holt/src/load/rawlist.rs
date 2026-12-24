@@ -33,6 +33,9 @@ struct Image {
     bytes: Option<u64>,
     of: String,
     lv: Option<String>,
+    /// Whether load makes something on that raw volume: a missing image is
+    /// `raw_stack_problems`' to refuse then, as --accept-empty is no answer.
+    under_made: bool,
     /// Where fstab mounts a raw volume, which --accept-empty leaves in it.
     mount: Option<String>,
 }
@@ -127,11 +130,13 @@ fn images(layout: &Layout) -> Vec<Image> {
         .filter_map(|d| {
             let r = d.get("raw_volume").filter(|r| !r.is_null())?;
             let lv = super::rawvol::raw_lv(d);
+            let made = lv.is_some() && get(d, "name").is_some_and(|n| layout.under_made(&n));
             Some(Image {
                 path: get(r, "image").unwrap_or_default(),
                 bytes: d.get("size_bytes").and_then(Value::as_u64),
                 of: format!("raw volume {}", lv.as_deref().unwrap_or("?/?")),
                 lv,
+                under_made: made,
                 mount: layout
                     .arr(&["storage", "fstab"])
                     .iter()
@@ -150,6 +155,7 @@ fn images(layout: &Layout) -> Vec<Image> {
             bytes: r.get("size_bytes").and_then(Value::as_u64),
             of: format!("raw partition {name}"),
             lv: None,
+            under_made: false,
             mount: None,
         });
     }
@@ -278,12 +284,14 @@ pub(crate) fn check(
     };
     let none = want.iter().all(|w| !l.holds(&w.path));
     // Without the volumes whose image isn't there and that --accept-empty
-    // names: they come back empty (load/rawvol.rs `unstored`).
+    // names, which come back empty (load/rawvol.rs `unstored`), or that load
+    // makes something on, which are refused there (`raw_stack_problems`).
     let want_len = want.len();
     let want: Vec<Image> = want
         .into_iter()
         .filter(|w| {
-            l.holds(&w.path) || !w.lv.as_ref().is_some_and(|f| opts.accept_empty.contains(f))
+            let empty = |f| opts.accept_empty.contains(f);
+            l.holds(&w.path) || !(w.under_made || w.lv.as_ref().is_some_and(empty))
         })
         .collect();
     if none && !want.is_empty() && want.iter().all(|w| w.lv.is_none()) {

@@ -259,7 +259,8 @@ pub struct Options {
     /// cryptsetup's defaults (commands.rs `luks`; `luks_unread`).
     pub accept_luks_defaults: Vec<String>,
     /// --leave-out-disk SRC: source disks (kernel names) that get no target
-    /// and aren't made, whose files aren't in the backup (`SteamOS`;
+    /// and aren't made, whose files aren't in the backup (`SteamOS`, and the
+    /// other systems whose backup is their own tree, unbacked.rs `own_tree`;
     /// layout.rs `leave_out_disks`).
     pub leave_out: Vec<String>,
     /// --only-disk DISK: the disks attached here load may use; every other
@@ -538,7 +539,7 @@ Rebuilds the disks LAYOUT.json (from `bko-holt dump`) describes, in stages:
                     untouched, and a target holding one is refused
   --leave-out-disk SRC
                     a backup that is the system's own tree (SteamOS, KDE
-                    Linux, Tiny Hat, Puppy, EasyOS, Ubuntu Core): the
+                    Linux, Tiny Hat, Puppy, EasyOS, Ubuntu Core, ZimaOS): the
                     source disk SRC (a disk in the layout, not one attached
                     here), which holds none of that tree (a Steam Deck's SD
                     card, a data disk) and whose files aren't in the

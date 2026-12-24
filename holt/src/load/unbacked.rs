@@ -4,9 +4,9 @@
 //!
 //! A backup of files has only what its sources were: the mounts, or on a
 //! system whose backup is its own tree (KDE Linux, Tiny Hat, Puppy,
-//! `EasyOS`, Ubuntu Core) that tree alone.  A filesystem the dump saw but
-//! no source covers (mounted nowhere: no fstab line, `noauto`, an idle
-//! automount; or left out of an own tree) is made again by format, under
+//! `EasyOS`, Ubuntu Core, `ZimaOS`) that tree alone.  A filesystem the dump
+//! saw but no source covers (mounted nowhere: no fstab line, `noauto`, an
+//! idle automount; or left out of an own tree) is made again by format, under
 //! its own UUID, and nothing is restored into it.  On the source's own
 //! disks that erases the only copy.  So it is never done unsaid:
 //!
@@ -46,8 +46,7 @@ fn s(v: &Value, k: &str) -> Option<String> {
 }
 
 /// A system whose backup is its own tree, not its mounts: its name and what
-/// that tree is (as its dump's warnings say).  Not `SteamOS`, which has its
-/// own checks.
+/// that tree is.  Not `SteamOS`, which has its own checks.
 pub(crate) fn own_tree(v: &Value) -> Option<(&'static str, &'static str)> {
     if super::kdelinux::of(v).is_some() {
         Some(("KDE Linux", "the btrfs top level and the ESP only"))
@@ -62,6 +61,10 @@ pub(crate) fn own_tree(v: &Value) -> Option<(&'static str, &'static str)> {
         Some(("EasyOS", "the working partition and the FAT only"))
     } else if super::snapcore::of(v).is_some() {
         Some(("Ubuntu Core", "the gadget's four partitions only"))
+    } else if super::zimaos::of(v).is_some_and(|z| super::zimaos::part(z, 0).is_some()) {
+        // (A dump without p1 found no single disk with the eight partitions,
+        // and refused: it has no tree.)
+        Some(("ZimaOS", "the eight ZimaOS partitions only"))
     } else {
         None
     }
@@ -78,8 +81,14 @@ pub(crate) fn source_devices(layout: &Layout) -> Vec<String> {
 }
 
 /// Whether the used disk DISK holds none of the backup's sources (nothing
-/// of an own tree is on it).
+/// of an own tree is on it).  On `ZimaOS`, whether it isn't the disk with p1,
+/// whatever DEVS are: a raw LV on a data disk is a source too (qubes.rs
+/// `raw_volumes`), so that disk would pass for the system's, and a mounted
+/// LV beside it would come back empty with nothing said.
 pub(crate) fn holds_no_source(layout: &Layout, devs: &[String], disk: &str) -> bool {
+    if let Some(z) = super::zimaos::of(&layout.v) {
+        return super::zimaos::disk_of(layout, z).is_none_or(|d| d.name != disk);
+    }
     let d = [disk.to_string()];
     !devs.iter().any(|x| layout.on_disks(x, &d, 0))
 }

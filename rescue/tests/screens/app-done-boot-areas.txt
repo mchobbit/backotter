@@ -5,7 +5,7 @@
   │   [x] Make filesystems          [x] Ready the filesystems                │  
   │   [x] Copy your files back      [x] Make it bootable                     │  
   │   [x] Finish                                       in 0 s                │  
-  │                                                                          │  
+  │ There were 2 warnings.  Warnings shows them.                             │  
   │ At the next start, type the passphrase you chose for the disks.          │  
   │                                                                          │  
   │ Not in the backup, so still to do: da0p1 and 1 more (see < To do >).     │  
@@ -18,10 +18,10 @@
   │                                                                          │  
   │ Remove the stick, then press Enter to restart into lovelace.             │  
   │                                                                          │  
-  │          < Restart >    < To do >    < Shell >    < Power off >          │  
+  │  < Restart >    < Warnings >    < To do >    < Shell >    < Power off >  │  
   └──────────────────────────────────────────────────────────────────────────┘  
                                                                                 
- Tab: buttons | Enter: press | s: shell                                         
+ Tab: buttons | Enter: press | s: shell | w: warnings                           
 
 bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb
 bbddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddbb
@@ -43,7 +43,7 @@ bbddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddsb
 bbddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddsb
 bbddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddsb
 bbddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddsb
-bbdddddddddddDDDDDDDDDDDddddddddddddddddddddddddddddddddddddddddddddddddddddddsb
+bbdddDDDDDDDDDDDddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddsb
 bbddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddsb
 bbbssssssssssssssssssssssssssssssssssssssssssssssssssssssssssssssssssssssssssssb
 bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb
@@ -59,7 +59,7 @@ s 0;40
   |   [x] Make filesystems          [x] Ready the filesystems                |  
   |   [x] Copy your files back      [x] Make it bootable                     |  
   |   [x] Finish                                       in 0 s                |  
-  |                                                                          |  
+  | There were 2 warnings.  Warnings shows them.                             |  
   | At the next start, type the passphrase you chose for the disks.          |  
   |                                                                          |  
   | Not in the backup, so still to do: da0p1 and 1 more (see < To do >).     |  
@@ -72,7 +72,7 @@ s 0;40
   |                                                                          |  
   | Remove the stick, then press Enter to restart into lovelace.             |  
   |                                                                          |  
-  |          < Restart >    < To do >    < Shell >    < Power off >          |  
+  |  < Restart >    < Warnings >    < To do >    < Shell >    < Power off >  |  
   +--------------------------------------------------------------------------+  
                                                                                 
- Tab: buttons | Enter: press | s: shell                                         
+ Tab: buttons | Enter: press | s: shell | w: warnings                           

@@ -1544,6 +1544,62 @@ for x in ${{ACC_WORDS[@]+"${{ACC_WORDS[@]}}"}}; do echo "WORDS=$x"; done
         self.assertEqual(w[2], "the LV vg0/scratch wasn't active when the backup's layout was made, so its content isn't in the backup.  It comes back EMPTY.")
         self.assertIn("--accept-empty: sdb2 (ext4", (self.t / "work" / "run.log").read_text())
 
+    def test_a_seed_device_in_plain_words(self):
+        """only_copy with seed_of (QA 66), a btrfs's seed device: the backup
+        has the files, as the btrfs built on it shows them."""
+        self.plan({"code": "only_copy", "text": "x", "dev": "vdc", "type": "btrfs", "seed_of": "aa85a81f-bb6b-4fdb-84eb-b84cab324975"})
+        r = self.run_bash(["vdc"])
+        self.assertIn("--accept-empty vdc\n", r.stdout, r.stdout + r.stderr)
+        self.assertEqual(self.words(r), [
+            "vdc is a seed device: another btrfs is built on it, and the restore does not build that again.  All the files go to the drive that was added, which must have room for them, and vdc comes back EMPTY.  What was changed or deleted since is on vdc alone: on the old disk itself, the restore erases it.",
+        ], r.stdout + r.stderr)
+
+    def test_a_seed_device_is_asked_about_as_what_it_is(self):
+        """The question for one whose files the backup has doesn't say that they
+        are lost; with why, the backup hasn't them all either, and nothing says
+        that they go to the added drive.  Enter stops."""
+        seed = {"code": "only_copy", "text": "x", "dev": "vdc", "type": "btrfs", "seed_of": "aa85a81f-bb6b-4fdb-84eb-b84cab324975"}
+        then = "accept_empty_words; accept_empty_screen; accept_empty_confirm"
+        self.plan(seed)
+        r = self.run_bash(["vdc"], "y\n", then=then)
+        self.assertIn("LOAD=", r.stdout, r.stderr)
+        self.assertIn("Comes back EMPTY (--accept-empty): vdc is a seed device", r.stdout)
+        self.assertIn("answer: y\n--accept-empty: restoring with the seed device vdc EMPTY, its files on the drive that was added\n", (self.t / "work" / "run.log").read_text())
+        r = self.run_bash(["vdc"], "\n", then=then)
+        self.assertIn("EXIT REASON=not confirmed; nothing was changed", r.stdout)
+        self.assertNotIn("LOAD=", r.stdout)
+        for why, lacks, of in (
+            ("hidden", "When the backup was made, something else was mounted over it and hid it, so the backup has none of its files", "their only copy"),
+            ("hidden_part", "When the backup was made, something else was mounted over some of its files and hid them, so the backup has only part of them", "the only copy of those it doesn't have"),
+            ("own_tree", "A backup of this system holds the system's own partitions only, and vdc isn't one of them, so the backup has none of its files", "their only copy"),
+            ("left_out", "The backup has none of its files, or not all of them", "the only copy of those it doesn't have"),
+        ):
+            self.plan({**seed, "why": why, "way": None})
+            r = self.run_bash(["vdc"], "y\n", then=then)
+            self.assertEqual(self.words(r), [
+                f"vdc is a seed device: another btrfs is built on it, and the restore does not build that again: vdc comes back EMPTY.  {lacks}.  On the old disk itself, the restore erases vdc, and this may be {of}: copy off what it holds first.",
+            ], r.stdout + r.stderr)
+            self.assertIn("Comes back EMPTY (--accept-empty): vdc is a seed device", r.stdout)
+            self.assertIn("--accept-empty: restoring with vdc EMPTY, the files on them lost\n", (self.t / "work" / "run.log").read_text())
+
+    def test_a_seed_device_of_several(self):
+        """seed_of names each btrfs built on it: one line and one yes for all,
+        and with why, which may be of one only, no word that all their files
+        are in the backup, or that none is."""
+        seed = {"code": "only_copy", "text": "x", "dev": "vdc", "type": "btrfs", "seed_of": "aa85a81f-bb6b-4fdb-84eb-b84cab324975 5d1f3c62-0b7a-4a1e-9f0e-6c2d9b1a7e44"}
+        then = "accept_empty_words; accept_empty_screen; accept_empty_confirm"
+        for more, words, asked in (
+            ({}, "vdc is a seed device: several btrfs are built on it, and the restore does not build those again.  All the files of each go to the drive that was added for it, which must have room for them, and vdc comes back EMPTY.  What was changed or deleted since is on vdc alone: on the old disk itself, the restore erases it.",
+             "with the seed device vdc EMPTY, its files on the drives that were added"),
+            ({"why": "hidden", "way": "unmount what hides it"}, "vdc is a seed device: several btrfs are built on it, and the restore does not build those again: vdc comes back EMPTY.  The backup has none of its files, or not all of them.  On the old disk itself, the restore erases vdc, and this may be the only copy of those it doesn't have: copy off what it holds first.",
+             "with vdc EMPTY, the files on them lost"),
+        ):
+            self.plan({**seed, **more})
+            r = self.run_bash(["vdc"], "y\n", then=then)
+            self.assertEqual(self.words(r), [words], r.stdout + r.stderr)
+            self.assertIn(f"Comes back EMPTY (--accept-empty): {words}\n", r.stdout)
+            self.assertIn(f"answer: y\n--accept-empty: restoring {asked}\n", (self.t / "work" / "run.log").read_text())
+
     def test_an_old_pool_in_plain_words(self):
         """zfs_stale_pool (audit 2026-12-14 list A, entry 6; A14): its dev,
         target, pool and both GUIDs."""

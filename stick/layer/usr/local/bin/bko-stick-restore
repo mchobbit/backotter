@@ -713,7 +713,10 @@ for p in json.load(open(sys.argv[1])).get("problems") or []:
 # restore does to it, in plain words, from the refusal that names it in
 # load's JSON plan (holt-json.md, "Plan problems": only_copy's and
 # fs_unrecognised's dev, type, mount, target and by; only_copy's why, by which
-# its words are chosen, and way; zfs_stale_pool's dev,
+# its words are chosen, way, and seed_of for a btrfs's seed device (with why
+# only where the backup hasn't the files of what is built on it either; of
+# several btrfs, that why may be of one only);
+# zfs_stale_pool's dev,
 # target, pool, guid and live_guid, and container and container_at for a pool
 # on LUKS or md; unread and undated of the first and the last, where it isn't
 # known whether what DEV held is still there; boot_area_missing's dev, what,
@@ -722,7 +725,9 @@ for p in json.load(open(sys.argv[1])).get("problems") or []:
 # of LOAD as it is, without the flag.  Each line goes into ACC_WORDS, which
 # the confirm screen shows, and LOAD gets --accept-empty DEV.  ACC_HOW has for
 # each EMPTY, or LESS where it may not come back empty: the backup has some of
-# its files, or others for its place.  A plan that
+# its files, or others for its place; or SEED (SEEDS: several btrfs are built
+# on it), a seed device that comes back empty, but whose files the backup has.
+# A plan that
 # can't be read, or no refusal for DEV, gives plainer words.
 accept_empty_words() {
     [[ ${#ACCEPT[@]} -gt 0 ]] || return 0
@@ -755,7 +760,7 @@ def lacks(why, dev, none):
     if why == "hidden_part":
         return "When the backup was made, something else was mounted over some of its files and hid them, so the backup has only part of them"
     return "The backup has none of its files, or not all of them"
-said, less = {}, set()
+said, less, seeds = {}, set(), {}
 for p in (d.get("problems") if isinstance(d, dict) else None) or []:
     if not isinstance(p, dict):
         continue
@@ -767,8 +772,10 @@ for p in (d.get("problems") if isinstance(d, dict) else None) or []:
     # why: a bko-holt that doesn'"'"'t say is from before it refused the other
     # cases.  The words for one this doesn'"'"'t know are true of any.
     why = p.get("why", "unmounted")
-    if code == "only_copy" and why not in ("unmounted", "own_tree"):
+    if code == "only_copy" and why not in ("unmounted", "own_tree") and not c(p.get("seed_of")):
         less.add(dev)
+    several = len(c(p.get("seed_of"), 4096).split()) > 1
+    built = "%s is a seed device: %s again" % (dev, "several btrfs are built on it, and the restore does not build those" if several else "another btrfs is built on it, and the restore does not build that")
     if p.get("unread"):
         held, has = "", lacks(why, dev, "none of its files")
         if code == "zfs_stale_pool":
@@ -776,6 +783,14 @@ for p in (d.get("problems") if isinstance(d, dict) else None) or []:
         elif why == "unmounted":
             has = lacks(why, dev, "nothing of it")
         said[dev] = "It isn'"'"'t known whether %s%s is still on %s: %s.  %s, and this may be the only copy%s.  The restore erases that disk: what was on it is lost." % (held, dev, "/dev/" + c(p.get("target"), 32) if c(p.get("target"), 32) else "a disk this restore erases", c(p.get("unread"), 200), has, " of the others" if code == "only_copy" and why not in WHOLE else "")
+    elif code == "only_copy" and c(p.get("seed_of")) and "why" in p:
+        # (Of several, why may be of one only: the words that are true of any.)
+        why = "" if several else why
+        of = "their only copy" if why in WHOLE else "the only copy of those it doesn'"'"'t have"
+        said[dev] = built + ": %s comes back EMPTY.  %s.  On the old disk itself, the restore erases %s, and this may be %s: copy off what it holds first." % (dev, lacks(why, dev, "none of its files"), dev, of)
+    elif code == "only_copy" and c(p.get("seed_of")):
+        seeds[dev] = "SEEDS " if several else "SEED "
+        said[dev] = built + ".  All the files %s, which must have room for them, and %s comes back EMPTY.  What was changed or deleted since is on %s alone: on the old disk itself, the restore erases it." % ("of each go to the drive that was added for it" if several else "go to the drive that was added", dev, dev)
     elif code == "only_copy" and p.get("undated") is True:
         lost = "anew without them: they are lost" if dev in less else "anew, EMPTY: its files are lost"
         said[dev] = "%s%s is%s now.  It can'"'"'t be told whether that is the old one, with its files, or one that an earlier restore made%s.  %s, and this may be %s.  The restore erases it and makes it %s." % (dev, " (%s)" % ty if ty else "", " on /dev/" + c(p.get("target"), 32) if c(p.get("target"), 32) else " on a disk this restore erases", "" if dev in less else ", empty", lacks(why, dev, "none of its files"), "their only copy" if why in WHOLE else "the only copy of the others", lost)
@@ -828,7 +843,7 @@ for p in (d.get("problems") if isinstance(d, dict) else None) or []:
     else:
         said[dev] = "the LV %s wasn'"'"'t active when the backup'"'"'s layout was made, so its content isn'"'"'t in the backup.  It comes back EMPTY." % dev
 for dev in want:
-    print(("EMPTY " if dev in said and dev not in less else "LESS ") + said.get(dev, "%s comes back without the files the backup doesn'"'"'t have, EMPTY if it has none (the plan below says how)." % dev))' "$doc" "${ACCEPT[@]}" 2>>"$LOG")
+    print((seeds[dev] if dev in seeds else "EMPTY " if dev in said and dev not in less else "LESS ") + said.get(dev, "%s comes back without the files the backup doesn'"'"'t have, EMPTY if it has none (the plan below says how)." % dev))' "$doc" "${ACCEPT[@]}" 2>>"$LOG")
     for d in "${ACCEPT[@]}"; do LOAD+=(--accept-empty "$d"); done
     for line in ${ACC_WORDS[@]+"${ACC_WORDS[@]}"}; do say "--accept-empty: $line"; done
 }
@@ -855,7 +870,7 @@ accept_empty_screen() {
 # stops, nothing changed.  The volumes volumes_missing found are a question of
 # their own: a script's y for its --accept-empty isn't one for them.
 accept_empty_confirm() {
-    local a d i what q told empty= less= boot=
+    local a d i what q told empty= less= boot= seed= added='drive that was added'
     for i in "${!ACCEPT[@]}"; do
         d=${ACCEPT[i]}
         if [[ " ${MISSING[*]-} " == *" $d "* ]]; then continue; fi
@@ -863,6 +878,9 @@ accept_empty_confirm() {
             boot+=" $d"
         elif [[ ${ACC_HOW[i]-LESS} == LESS ]]; then
             less+=" $d"
+        elif [[ ${ACC_HOW[i]} == SEED* ]]; then
+            seed+=" $d"
+            [[ ${ACC_HOW[i]} == SEED ]] || added='drives that were added'
         else
             empty+=" $d"
         fi
@@ -872,6 +890,7 @@ accept_empty_confirm() {
         if [[ $what == named ]]; then
             [[ -z $empty ]] || told=" with$empty EMPTY, the files on them lost"
             [[ -z $less ]] || told+="${told:+, and} without the files the backup doesn't have of$less, those files lost"
+            [[ -z $seed ]] || told+="${told:+, and} with the seed device$seed EMPTY, its files on the $added"
             [[ -z $boot ]] || told+="${told:+, and} without the boot files or boot code of$boot"
             [[ -z $told ]] || q="Restore$told?" told="restoring$told"
         elif [[ -n ${MISSING[*]-} ]]; then
@@ -1603,6 +1622,19 @@ kept_refusal() {
          END { exit !(n > 0 && n == want + 0 && !other) }' "$1"
 }
 
+# another_refusal: whether the only thing load has against the restore, as the
+# disks are now, is a restore from earlier in this boot of another backup, or
+# one copied by hand, which it won't copy this one over: its JSON plan's codes
+# (holt-json.md, "Plan problems") are other_snapshot, or beside it the other
+# one that only the partition stage gets past.
+another_refusal() {
+    local doc=$WORK/plan-another.json
+    "${LOAD[@]}" --json >"$doc" 2>>"$LOG"
+    python3 -c 'import json, sys
+codes = {p.get("code") for p in json.load(open(sys.argv[1])).get("problems") or []}
+sys.exit("other_snapshot" not in codes or not codes <= {"other_snapshot", "remake_after_restore"})' "$doc" 2>>"$LOG"
+}
+
 finish() {
     local rc=$?
     trap - EXIT
@@ -1610,8 +1642,8 @@ finish() {
     [[ $rc -eq 0 ]] || RESULT=FAIL
     [[ -n $REASON || $RESULT != FAIL ]] || REASON="stopped during: $STEP (exit $rc)"
     # A failed restore's tree is let go, so that the restore can run again
-    # in this boot.  Where the backup kept LUKS2 headers, the next run starts
-    # over from the partition stage, after its own ERASE (REDO).  Elsewhere
+    # in this boot.  Where the backup kept LUKS2 headers, and for another
+    # backup, it starts over from the partition stage, after ERASE (REDO); else
     # load skips what it finds done (the partitions by its record of them,
     # file systems that are there), makes closed containers anew and copies
     # everything again.
@@ -2279,11 +2311,11 @@ cat "$WORK/plan.txt" >>"$LOG"
 say "  exit $rc (the plan: plan.txt)"
 PLANS=("$WORK/plan.txt")
 # A restore from earlier in this boot is on the disks, and load won't clear
-# its containers, whose LUKS2 headers the backup kept, unless the partition
-# stage wipes the disks first: planned so here (no --commit: nothing is
-# written), and run so only after ERASE.  This plan has load's other checks
-# too, so nothing else is passed over.
-if [[ $rc -eq 4 && $nh -gt 0 ]] && kept_refusal "$WORK/plan.txt"; then
+# its containers, whose LUKS2 headers the backup kept, nor copy another
+# backup over it, unless the partition stage wipes the disks first: planned
+# so here (no --commit: nothing is written), and run so only after ERASE.
+# This plan has load's other checks too, so nothing else is passed over.
+if [[ $rc -eq 4 ]] && { { [[ $nh -gt 0 ]] && kept_refusal "$WORK/plan.txt"; } || another_refusal; }; then
     say "a restore from earlier in this boot, finished or not, is on $(targets_text): load won't restore over it, so the plan is to erase it first, from the partition stage (the Problems in plan.txt are only that)"
     say "\$ ${LOAD[*]} --only partition"
     "${LOAD[@]}" --only partition >"$WORK/plan-erase.txt" 2>&1
@@ -2455,7 +2487,19 @@ step "erasing the disks and restoring the backup"
 if [[ $REDO == yes ]]; then
     run "${LOAD[@]}" --only partition --commit || die "bko-holt load --only partition failed (exit $?)"
 fi
-run "${LOAD[@]}" --through restore --commit || die "bko-holt load --through restore failed (exit $?)"
+run "${LOAD[@]}" --through restore --commit
+rc=$?
+# A restore of another backup, or one copied by hand, that the plan couldn't
+# see, as its file systems are on an md array: load made the array again, and
+# stopped before the copy.
+if [[ $rc -eq 4 && $REDO == no ]] && another_refusal; then
+    say "a restore from earlier in this boot, of another backup or made by hand, is on $(targets_text): erasing it first"
+    run "${LOAD[@]}" --only close --commit || die "bko-holt load --only close failed (exit $?)"
+    run "${LOAD[@]}" --only partition --commit || die "bko-holt load --only partition failed (exit $?)"
+    run "${LOAD[@]}" --through restore --commit
+    rc=$?
+fi
+[[ $rc -eq 0 ]] || die "bko-holt load --through restore failed (exit $rc)"
 
 # D8: with the restored tree still mounted, before the boot stage rewrites
 # the boot loader's files.

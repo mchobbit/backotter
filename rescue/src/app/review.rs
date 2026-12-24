@@ -11,7 +11,10 @@
 //!   when a target holds an earlier restore of the layout (`ours`, not the
 //!   source's own disk, unrecorded, and `resumable`: known to be another
 //!   disk).  Go on only when status's `resume.go_on` says so; else Start
-//!   again alone.  Go on's runs are status's `resume.stages`, each `--only
+//!   again alone.  When status can't name the backup the disks were being
+//!   filled from (`marks.snapshot`), Go on is said to be for the chosen
+//!   one alone and doesn't have the focus.
+//!   Go on's runs are status's `resume.stages`, each `--only
 //!   STAGE --commit`: when they begin with `open` (RT10o), which opens
 //!   what the first session made and makes nothing, Review's plan may
 //!   name `erase_required` for those disks (they have no record until
@@ -34,7 +37,9 @@
 //!   it.
 //! - Start again (J14's interim): Review plans `--through plan` with
 //!   every target in `--erase` and shows each ERASED (with this session's
-//!   record the plan skips partition, so it says no target is wiped), and
+//!   record the plan skips partition, so it says no target is wiped, and
+//!   may name the copy there, `other_snapshot` or `remake_after_restore`:
+//!   passed over), and
 //!   the runs are `--only close` when anything is open, `--only
 //!   partition` (the stage that wipes them), `--through close`.  The
 //!   containers are made anew, so their passphrases are asked again,
@@ -537,14 +542,26 @@ impl App {
         }
         text.push_str("\n\n");
         let mut m;
+        // The choices come after the disks: room for every one's line.
+        let room = cap::PROBLEM * (1 + self.map.len());
         if st.go_on {
-            text.push_str(s::RESUME_CHOICES);
-            m = Message::new(Chrome::ours(s::SCR_RESUME, s::RESUME_TITLE), Clean::text(&text, cap::PROBLEM));
+            // The copy deletes nothing: over another backup's it would
+            // leave both backups' files there.
+            let sure = st.makes_anew() || (st.snapshot.is_some() && st.snapshot == self.snap_arg());
+            text.push_str(&if sure { s::RESUME_CHOICES.to_string() } else { s::resume_choices_unsure(&self.snap_when().0) });
+            m = Message::new(
+                Chrome::ours(s::SCR_RESUME, s::RESUME_TITLE),
+                Clean::text(&text, room),
+            );
             m.buttons = vec![Button::other(s::BTN_GO_ON, None, B_GO_ON), Button::other(s::BTN_START_AGAIN, None, B_START_AGAIN), Button::back()];
+            m.focus = if sure { 0 } else { 2 };
         } else {
             let why: Vec<String> = st.why_not.iter().take(4).map(|w| Clean::line(w, cap::LINE).as_str().to_string()).collect();
             text.push_str(&s::resume_only_again(&why.join("; ")));
-            m = Message::new(Chrome::ours(s::SCR_RESUME, s::RESUME_TITLE), Clean::text(&text, cap::PROBLEM));
+            m = Message::new(
+                Chrome::ours(s::SCR_RESUME, s::RESUME_TITLE),
+                Clean::text(&text, room),
+            );
             m.buttons = vec![Button::other(s::BTN_START_AGAIN, None, B_START_AGAIN), Button::back()];
         }
         m.chrome.keys = Some(o(s::RESUME_KEYS));
@@ -609,10 +626,14 @@ impl App {
         // (`remake_after_restore`), which Go on's runs never do (status's
         // `resume.stages`).
         let opens = go_on && self.status.as_ref().is_some_and(plan::Status::opens);
+        // Start again's `--only partition` wipes the copy the plan still
+        // finds there, another backup's (`other_snapshot`) or not
+        // (`remake_after_restore`).
         let problems: Vec<plan::Problem> = p
             .problems
             .iter()
             .filter(|x| !(again && open && x.code == "ours_busy") && !(opens && ["erase_required", "remake_after_restore"].contains(&x.code.as_str())))
+            .filter(|x| !(again && ["other_snapshot", "remake_after_restore"].contains(&x.code.as_str())))
             .cloned()
             .collect();
         let full = ui.full_screen();
@@ -675,13 +696,19 @@ impl App {
             text.push_str(&s::by_size_text(e));
         }
         let mut after: Vec<String> = Vec::new();
+        let mut own: Vec<(String, String)> = Vec::new();
         for pair in &p.disks {
             let Some(t) = &pair.target else { continue };
             if t.same_identity {
                 if let Some(c) = p.candidate(&t.node) {
-                    after.push(s::own_disk_review(&disk_name(c.model.as_deref(), &c.node), &host, &super::disks::role(pair), &date));
+                    own.push((disk_name(c.model.as_deref(), &c.node), super::disks::role(pair)));
                 }
             }
+        }
+        match own.as_slice() {
+            [] => {}
+            [(name, role)] => after.push(s::own_disk_review(name, &host, role, &date)),
+            all => after.push(s::own_disks_review(all, &host, &date)),
         }
         let changes = self.changes(&p);
         let problem = problems.first().map(|x| Clean::line(&x.text, cap::PROBLEM).as_str().to_string());
@@ -720,14 +747,16 @@ impl App {
         plain.push('\n');
         plain.push_str(&after.join("\n"));
         after.push(s::NOTHING_CHANGED.to_string());
+        // Room for every disk's words, however many there are.
+        let room = cap::PROBLEM * (2 + p.candidates.len());
         let mut d = Review {
             chrome: Chrome::ours(s::SCR_REVIEW, s::REVIEW_TITLE),
             text: Clean::text(&text, cap::PROBLEM),
             rows,
-            after: Clean::text(&after.join("\n"), cap::PROBLEM * 2),
+            after: Clean::text(&after.join("\n"), room),
             blocked: blocked.as_deref().map(|b| Clean::text(b, cap::PROBLEM)),
             notice: None,
-            plain: Clean::text(&plain, cap::PROBLEM * 4),
+            plain: Clean::text(&plain, room * 2),
             buttons: Vec::new(),
         };
         // bko-holt refuses --reformat with --fit: no Advanced once
@@ -894,9 +923,11 @@ impl App {
         // back without what the backup lacks; the rest come back empty.
         let (boot, rest): (Vec<&String>, Vec<&String>) = self.accept_empty.iter().partition(|d| self.accept_empty_boot.iter().any(|b| b.0 == **d));
         let (pools, rest): (Vec<&String>, Vec<&String>) = rest.into_iter().partition(|d| self.accept_empty_pools.contains(d));
+        let (seeds, rest): (Vec<&String>, Vec<&String>) = rest.into_iter().partition(|d| self.accept_empty_seeds.iter().any(|x| x.0 == **d));
         let (part, empty): (Vec<&String>, Vec<&String>) = rest.into_iter().partition(|d| self.accept_empty_part.contains(d));
         v.extend(pools.iter().map(|d| s::pool_is_erased(Clean::line(d, cap::LINE).as_str())));
         v.extend(boot.iter().map(|d| s::boot_area_change(Clean::line(d, cap::LINE).as_str())));
+        v.extend(seeds.iter().map(|d| s::seed_comes_back_empty(Clean::line(d, cap::LINE).as_str(), self.accept_empty_seeds.contains(&((*d).clone(), true)))));
         match part.as_slice() {
             a if a.len() > 2 => v.push(s::come_back_without(a.len())),
             a => v.extend(a.iter().map(|d| s::comes_back_without(Clean::line(d, cap::LINE).as_str()))),
@@ -966,8 +997,9 @@ impl App {
             // changed since it was shown, goes back to Disks.
             c if plan::DISK_CODES.contains(&c) || c == "plan_changed" => vec![(s::BTN_TO_DISKS.to_string(), Go::BackTo(Step::Disks))],
             c if plan::KEY_CODES.contains(&c) && self.history.contains(&first_key) => vec![(s::BTN_TO_PASSPHRASES.to_string(), Go::BackTo(first_key))],
-            // Made anew over this session's restore: Resume's Start again.
-            "remake_after_restore" if self.history.contains(&Step::Resume) => vec![(s::BTN_TO_RESUME.to_string(), Go::BackTo(Step::Resume))],
+            // Made anew over this session's restore, or another backup
+            // copied over it: Resume's Start again.
+            "remake_after_restore" | "other_snapshot" if self.history.contains(&Step::Resume) => vec![(s::BTN_TO_RESUME.to_string(), Go::BackTo(Step::Resume))],
             _ => Vec::new(),
         };
         let p = super::Problem {
@@ -986,6 +1018,8 @@ impl App {
                 s::LUKS_UNREAD_TODO.to_string()
             } else if fs.is_some() && x.unread.is_some() {
                 s::UNREAD_TODO.to_string()
+            } else if fs.is_some() && x.seed_of.is_some() {
+                s::only_copy_seed_todo(x.why.is_some(), x.seed_of_several())
             } else if fs.is_some() && x.code == "only_copy" {
                 s::only_copy_todo(lack, way_of(x).as_deref())
             } else if fs.is_some() && x.code == "zfs_stale_pool" {
@@ -1029,6 +1063,14 @@ impl App {
                     let g = self.accept_empty(ui, dev.clone(), title, &text, yes);
                     if self.accept_empty.contains(&dev) {
                         self.accept_empty_pools.push(dev);
+                    }
+                    return g;
+                }
+                // (Its device is empty, whatever the backup has.)
+                if x.seed_of.is_some() {
+                    let g = self.accept_empty(ui, dev.clone(), title, &text, yes);
+                    if x.why.is_none() && self.accept_empty.contains(&dev) {
+                        self.accept_empty_seeds.push((dev, x.seed_of_several()));
                     }
                     return g;
                 }
@@ -1076,6 +1118,11 @@ impl App {
             let why = Clean::line(why, cap::LINE).as_str().to_string();
             let pool = (x.code == "zfs_stale_pool").then(|| s::old_pool(word(&x.pool).as_deref(), word(&x.guid).as_deref()));
             (s::UNREAD_TITLE, s::unread(lack, &dev, ty.as_deref(), mount.as_deref(), disk().as_deref(), &why, pool.as_deref()), s::BTN_ERASE_IT)
+        } else if x.seed_of.is_some() {
+            // (Its `why` may be of one of several only: the words true of any.)
+            let several = x.seed_of_several();
+            let lack = x.why.as_ref().map(|_| if several { plan::Lack::Unknown } else { lack });
+            (s::ONLY_COPY_SEED_TITLE, s::only_copy_seed(lack, several, &dev, way_of(x).as_deref()), s::BTN_ERASE_IT)
         } else if x.code == "only_copy" {
             let words = if x.undated { s::only_copy_undated } else { s::only_copy };
             let text = words(lack, &dev, ty.as_deref(), mount.as_deref(), disk().as_deref(), way_of(x).as_deref());
@@ -1149,6 +1196,7 @@ impl App {
                 self.accept_empty.clear();
                 self.accept_empty_pools.clear();
                 self.accept_empty_part.clear();
+                self.accept_empty_seeds.clear();
                 self.accept_empty_boot.clear();
                 self.accept_luks_defaults.clear();
                 // What will be written changed: the serials go.

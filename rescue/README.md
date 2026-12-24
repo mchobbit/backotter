@@ -29,10 +29,13 @@ typed serials, Commands, Advanced).  RT12's second part
 (`src/app/restore.rs`): the Restore (Review's runs started on their own:
 detached, `systemd-run` or a session of its own, in a restore, a direct
 child in a dry run; their events followed, `l` for the log, Cancel asking
-first, Stop by SIGTERM to the pid bko-holt's lock names), Done (the log
-gzipped onto the stick, Restart, Power off), Failure with each stage's
-help, Try again and Install without an entry, and a restore an earlier
-bko-rescue started, followed again (`run.json`).
+first, Stop by SIGTERM to the pid bko-holt's lock names), Done (what
+bko-holt warned of, the log gzipped onto the stick, Restart, Power off),
+Failure with each stage's help, Try again and Install without an entry, and
+a restore an earlier bko-rescue started, followed again (`run.json`): Done
+only when its run was the last, else back to the first screen to go on.
+While that bko-rescue is open, this one only looks on: it wipes and
+restarts nothing.
 
 ## Rules
 

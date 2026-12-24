@@ -13,6 +13,9 @@
 //! administrator: `--through mount`, restore by hand, then `--only boot`.
 
 pub mod abroot;
+#[cfg(test)]
+mod again;
+pub(crate) mod anew;
 pub(crate) mod apart;
 pub mod archcap;
 pub mod archprofile;
@@ -61,15 +64,18 @@ pub mod release;
 pub mod rewrite;
 pub mod rootmeta;
 pub(crate) mod secondview;
+pub(crate) mod seeds;
 pub mod settle;
 pub mod shared;
 pub mod sizes;
 pub mod snapcore;
+pub(crate) mod snapid;
 pub mod status;
 pub mod steamos;
 pub mod target;
 pub mod tinyhat;
 pub mod transactional;
+pub mod treestate;
 pub(crate) mod trial;
 pub mod truenas;
 pub mod ugrd;
@@ -184,6 +190,11 @@ impl Stage {
 
     pub fn parse(s: &str) -> Option<Self> {
         Self::ALL.into_iter().find(|st| st.name() == s)
+    }
+
+    /// Whether it makes what the restore goes into, over what is there.
+    pub(crate) fn makes(self) -> bool {
+        matches!(self, Self::Partition | Self::Assemble | Self::Format)
     }
 
     pub fn writes(self) -> bool {
@@ -308,6 +319,9 @@ pub struct Options {
     /// Not an argument: what the snapshot holds of the raw images, once the
     /// checks listed it (load/rawlist.rs).
     pub raw_images: Option<rawlist::Listing>,
+    /// Not an argument: the ID `snapshot`'s word has, once the archiver was
+    /// asked (load/snapid.rs).
+    pub snapshot_id: snapid::Asked,
 }
 
 impl Options {
@@ -350,6 +364,7 @@ impl Options {
             expect_plan: None,
             argv: vec![],
             raw_images: None,
+            snapshot_id: snapid::Asked::default(),
         }
     }
 
@@ -497,7 +512,11 @@ Rebuilds the disks LAYOUT.json (from `bko-holt dump`) describes, in stages:
                     LV or md array there), so not in the backup,
                     whose only copy a target holds now (the source's own
                     disk): made anew, without those files, rather than being
-                    a problem.  Or a device of an exported ZFS pool with an
+                    a problem.  Such a partition of your own of a type that
+                    load can't make (UFS) is left empty, on any target.  Or
+                    the seed device a btrfs is built on: it comes back empty,
+                    and all the files go to the btrfs's own device.  Or
+                    a device of an exported ZFS pool with an
                     imported pool's name but another GUID (not in the
                     backup) whose label a target this run wipes holds now:
                     erased with the rest, rather than being a problem.  Or a

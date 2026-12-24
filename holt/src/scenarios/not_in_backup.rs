@@ -1867,6 +1867,61 @@ fn a_pool_where_load_makes_none_is_to_be_backed_up_another_way() {
     assert_eq!(planned(&v).problems, Vec::<String>::new());
 }
 
+/// Load leaves no disk with a pool's label out, so its refusal of such a data
+/// disk beside an own tree doesn't say to, and names none for bko-rescue and
+/// bko-stick-restore to offer; it says to dump again without, which works.
+#[test]
+fn a_disk_with_a_pool_is_not_one_to_leave_out() {
+    let only = |t: &Tree, system: &str| {
+        let sys = Sys::new(t.root(), Box::new(FakeRunner::default()), true);
+        crate::report::choose_disks(&sys, &[system.to_string()], &[])
+    };
+    let one = |v: &Value| {
+        let mut p = refused_disks(&planned(v));
+        assert_eq!(p.len(), 1, "{p:?}");
+        assert!(!p[0].text.contains("--leave-out-disk"), "{}", p[0].text);
+        assert_eq!(disks_in(&p[0], "disks"), Vec::<String>::new());
+        p.remove(0)
+    };
+    for (os, _) in OWN_DATA {
+        let system = if os == "KDE Linux" { "nvme0n1" } else { "vda" };
+        // (Exported, or in use when it was last written.)
+        for state in [1, 0] {
+            let t = own_machine(os);
+            pool_disk(&t, "sdk", (8, 160), &pool("tank", 888, state, "sdk1"));
+            let v = own_dump(os, &t, &[]).unwrap();
+            let l = Layout::from_json(v.clone()).unwrap();
+            let left = l.leave_out_disks(&["sdk".to_string()]).problems;
+            assert!(!left.is_empty(), "{os}");
+            let p = one(&v);
+            let todo = format!(
+                "so a restore would erase its target and leave it empty; load can't leave it out, as a ZFS pool's vdev is on sdk: dump again with --only-disk {system}"
+            );
+            assert!(p.text.ends_with(&todo), "{os}: {}", p.text);
+            assert_eq!(disks_in(&p, "system"), [system], "{os}");
+            let (kept, _) = only(&t, system).unwrap();
+            assert_eq!(kept, [system], "{os}");
+            let v = own_dump(os, &t, &["sdk"]).unwrap();
+            assert!(refused_disks(&planned(&v)).is_empty(), "{os}");
+        }
+    }
+    // Beside a disk that the backup has a raw volume's image of: dump leaves
+    // out no volume group that is in use.
+    for (os, system) in [("KDE Linux", "nvme0n1"), ("SteamOS", "vda")] {
+        let t = own_machine(os);
+        share_disk(&t, true);
+        pool_disk(&t, "sdl", (8, 176), &pool("tank", 888, 1, "sdl1"));
+        let p = one(&own_dump(os, &t, &[]).unwrap());
+        let todo = format!(
+            " would come back EMPTY; load can't leave them out, as a ZFS pool's vdev is on sdl: dump again with --only-disk {system} once no volume group there is in use (`vgchange -an nas`)"
+        );
+        assert!(p.text.ends_with(&todo), "{os}: {}", p.text);
+        assert_eq!(images_in(&p), one_image("nas/blob", "sdk"), "{os}");
+        let e = only(&t, system).unwrap_err();
+        assert!(e.contains("volume group nas"), "{os}: {e}");
+    }
+}
+
 /// A system whose backup is its own tree never has a pool's files in it, and
 /// GNOME OS's load takes no more than that system's own filesystems: a pool
 /// is to be backed up another way there, and its disk to be left out of the
@@ -5855,6 +5910,35 @@ fn another_systems_esp_is_said_to_come_back_empty() {
         assert!(!whats(&notes(&v)).contains(&("unmounted_fs", &dev)), "{os}");
         assert_eq!(refused(&v), 0, "{os}");
     }
+}
+
+/// Another system's ESP that fstab has at /boot, unmounted: the dump says it once,
+/// as any partition beside the tree, and not that it has no ESP or that mounting
+/// this one helps.
+#[test]
+fn another_systems_esp_at_boot_is_said_once_by_the_dump() {
+    let mut n = 0;
+    for (os, disk, t) in that_take_extra() {
+        let fs = fat_with(&[file("a.txt", "mine")]);
+        let dev = extra_of(&t, disk, None, [crate::parttable::ESP, "vfat"], &fs);
+        let fstab = std::fs::read_to_string(t.p("/etc/fstab")).unwrap_or_default();
+        let own = |l: &&str| l.split_whitespace().nth(1) != Some("/boot");
+        let fstab: Vec<&str> = fstab.lines().filter(own).collect();
+        for (at, ty) in [("/boot", "vfat"), ("/boot/", "auto")] {
+            let line = format!("/dev/{dev} {at} {ty} noauto 0 2");
+            t.file("/etc/fstab", format!("{}\n{line}\n", fstab.join("\n")));
+            let v = dump_of_os(os, &t);
+            let warnings = v.arr_at(&["warnings"]).iter().filter_map(Value::as_str);
+            let its = |w: &&str| w.contains(&dev) || w.contains("fstab mounts a vfat");
+            let w: Vec<&str> = warnings.filter(its).collect();
+            let starts = format!(
+                "{dev} holds vfat \"OLD\" that nothing had mounted (fstab's line for /boot, noauto): no backup of files has what is on it, and a restore makes it anew, empty; if another system starts from it, back it up another way (the backup of {os} is its own tree, "
+            );
+            assert!(w.len() == 1 && w[0].starts_with(&starts), "{os}: {w:#?}");
+            n += 1;
+        }
+    }
+    assert!(n > 0);
 }
 
 /// One that wasn't mounted is refused too, in words that don't say to mount it

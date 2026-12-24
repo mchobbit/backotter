@@ -1,6 +1,6 @@
 --- a/holt/src/luksfetch.rs
 +++ b/holt/src/luksfetch.rs
-@@ -159,7 +159,8 @@
+@@ -160,7 +160,8 @@
  /// dump recorded one, and its SHA-256).  None when it is, else why not.
  pub fn check_bytes(e: &Entry, b: &[u8]) -> Option<String> {
      if let Some(n) = e.bytes.filter(|&n| n != b.len() as u64) {
@@ -10,7 +10,7 @@
      }
      if crate::bytes::sha256_hex(b) != e.sha256 {
          return Some("its SHA-256 isn't the one the dump recorded".into());
-@@ -961,6 +962,13 @@
+@@ -1011,6 +1012,13 @@
                  .unwrap()
                  .contains("SHA-256")
          );

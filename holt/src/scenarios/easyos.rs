@@ -303,6 +303,22 @@ fn easyos_live() {
     }
 }
 
+/// limine.conf edited since another dump in this boot: the FAT is read
+/// through its own node, as it is now, not through the whole disk's, whose
+/// cache (vda here) the mounted ext4 has kept from that dump.
+#[test]
+fn easyos_live_reads_the_fat_as_it_is_now() {
+    let t = live_tree(false, Some("0"));
+    let conf = limine_conf(WKG_UUID) + "# edited\n";
+    t.file("/dev/vda1", fat(&conf));
+    let (v, refused) = live_run(&t);
+    assert_eq!(refused, None, "{}", eo(&v).pretty());
+    assert_eq!(
+        s(eo(&v), &["esp", "limine_conf", "sha256"]),
+        crate::bytes::sha256_hex(conf.as_bytes())
+    );
+}
+
 /// Zram mode (no .zramtl.flg: the build's default; or the overlay's upper
 /// on zram), lockdown, a third partition, and no wkg_uuid= refused live,
 /// each saying why.
@@ -360,7 +376,8 @@ fn easyos_live_wkg_not_mounted_mounts_nothing() {
 fn easyos_boot_areas_read_short_are_said() {
     let t = live_tree(false, Some("0"));
     let img = std::fs::read(t.p("/dev/vda")).unwrap();
-    t.file("/dev/vda", &img[..30 * 512]);
+    t.file("/dev/vda", &img[..30 * 512])
+        .file("/dev/vda1", &img[2048 * 512..2056 * 512]);
     let (v, _) = live_run(&t);
     assert_eq!(codes(&v, "refusal_codes"), [code::FAT]);
     let e = eo(&v);

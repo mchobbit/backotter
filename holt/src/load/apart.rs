@@ -9,7 +9,9 @@
 //! `dump` warns of each, and `load` notes it; where the target of a restore
 //! holds it right now, load refuses the plan (load/unbacked.rs
 //! `only_copy_problems`) unless `--accept-empty` names it, but for `SteamOS`'s
-//! (the user's calls of 2026-12-24).
+//! (the user's calls of 2026-12-24).  A filesystem of a type that load can't
+//! make refuses the plan as on any other system, whatever the target holds;
+//! `--accept-empty` lets it through too, on `SteamOS` nothing does.
 //!
 //! What no probe knows has no `content` in the dump, and neither has a blank
 //! partition, so the dump says which it is (`unrecognised`).  A target load
@@ -20,7 +22,7 @@
 //! as long as neither a probe nor udev knows better, or that is the system's
 //! own.
 
-use super::codes::{Note, NoteCode};
+use super::codes::{Note, NoteCode, Problem, ProblemCode};
 use super::commands::{Builder, ZERO_HEAD, ZERO_TAIL};
 use super::layout::{Disk, Layout, Part};
 use super::target::TargetDisk;
@@ -463,11 +465,17 @@ pub(crate) fn dumped(
             Holds::Md => " that wasn't running",
             Holds::Table => "",
         };
+        let then = match &a.holds {
+            // (No way through: `Builder::apart_problem` is the others'.)
+            Holds::Other(ty) if unbacked::own_tree(&layout.v).is_none() => {
+                format!("bko-holt load can't make {ty}, so it refuses this dump")
+            }
+            _ => unbacked::left(layout, &a.dev).to_string(),
+        };
         let text = format!(
-            "{} holds {}{idle}{how}: no backup of files has what is on it, and {}; if it holds data, back it up another way (the backup of {os} is its own tree, {tree})",
+            "{} holds {}{idle}{how}: no backup of files has what is on it, and {then}; if it holds data, back it up another way (the backup of {os} is its own tree, {tree})",
             shown(layout, &a.dev),
             a.holds.named(),
-            unbacked::left(layout, &a.dev)
         );
         out.push((a.dev.clone(), text));
     }
@@ -488,6 +496,15 @@ fn parts_said(layout: &Layout, n: &str) -> bool {
     })
 }
 
+/// Whether ONLY, the plan's `only_copy` problems, have what P refuses for its
+/// type alone (`Builder::apart_problem`), with the same way through.
+pub(crate) fn said_by(p: &Problem, only: &[Problem]) -> bool {
+    let dev = p.str_field("dev");
+    p.code == ProblemCode::Unsupported
+        && dev.is_some()
+        && only.iter().any(|o| o.str_field("dev") == dev)
+}
+
 /// The entry of device N in LIST, a disk's partition too.
 fn entry<'v>(list: &'v mut [Value], n: &str) -> Option<&'v mut Value> {
     for d in list {
@@ -505,6 +522,23 @@ fn entry<'v>(list: &'v mut [Value], n: &str) -> Option<&'v mut Value> {
 }
 
 impl Builder<'_> {
+    /// The plan problem P, which refuses SRC, one of `all`, for its type,
+    /// unless `--accept-empty` names it.  (Where a target holds it, the plan
+    /// has `only_copy` instead: `said_by`.)
+    pub(crate) fn apart_problem(&mut self, src: &str, mut p: Problem) {
+        let names = unbacked::names_of(self.layout, src);
+        if names.iter().any(|n| self.opts.accept_empty.contains(n)) {
+            return;
+        }
+        let dev = unbacked::lv_name(self.layout, src).unwrap_or_else(|| src.to_string());
+        let (_, accepted) = unbacked::becomes(self.layout, src);
+        p.text = format!(
+            "{}; if it holds data, back it up another way, then give --accept-empty {dev} to restore {accepted}",
+            p.text
+        );
+        self.coded(p.with("dev", dev));
+    }
+
     /// A WARNING note, `not_restored`, for each of `all` that the dump saw
     /// something on: it comes back empty (`closed_lv_note` has a LUKS
     /// container's, and an md member's on an LV, commands.rs `md_partitions` a

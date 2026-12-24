@@ -53,7 +53,8 @@
 //! read, is load/covered.rs's.  An ESP is left to the boot stage, which puts
 //! the boot loader back into it (an unmounted one is the rule on Proxmox,
 //! `TrueNAS` and a mirror's other ESPs), but for another system's beside an own
-//! tree (`extra_esp`); an fstab one that wasn't mounted is said by the dump.
+//! tree (`extra_esp`); an fstab one that wasn't mounted is said by the dump,
+//! and one at /boot, whose kernels nothing puts back, here too.
 
 use super::apart::{self, Apart, Holds};
 use super::codes::{Note, NoteCode, Problem, ProblemCode};
@@ -393,7 +394,7 @@ fn in_luks(layout: &Layout, src: &str) -> bool {
 /// (`beside_the_tree`) that is refused where it is: SRC, or what it is on, each
 /// by its name, a LUKS container's by the one it was opened under too, an LV's
 /// as VG/LV.
-fn names_of(layout: &Layout, src: &str) -> Vec<String> {
+pub(crate) fn names_of(layout: &Layout, src: &str) -> Vec<String> {
     let mut on = vec![src.to_string()];
     let mut i = 0;
     while beside_the_tree(layout, src) && i < on.len() {
@@ -504,7 +505,7 @@ fn own_esp(layout: &Layout) -> Option<String> {
 
 /// What a restore does to SRC, whose files no backup has: within a sentence,
 /// and as `--accept-empty` has it.
-fn becomes(layout: &Layout, src: &str) -> (&'static str, &'static str) {
+pub(crate) fn becomes(layout: &Layout, src: &str) -> (&'static str, &'static str) {
     let ty = layout.content(src).and_then(|c| s(c, "type"));
     if ty.is_some_and(|t| FILLED.contains(&t.as_str())) {
         let then = if extra_esp(layout, src) {
@@ -591,6 +592,14 @@ pub(crate) fn is_esp(d: &Value) -> bool {
         .and_then(Value::as_str)
         .map(str::to_ascii_lowercase)
         .is_some_and(|t| matches!(t.as_str(), crate::parttable::ESP | "0xef" | "ef"))
+}
+
+/// Whether fstab mounts the device DEV at /boot (`/boot/` is that too).
+fn at_boot(layout: &Layout, dev: &str) -> bool {
+    layout.arr(&["storage", "fstab"]).iter().any(|e| {
+        s(e, "file").is_some_and(|f| f.trim_end_matches('/') == "/boot")
+            && s(e, "resolves_to").as_deref() == Some(dev)
+    })
 }
 
 /// What format makes and then fills from the backup: a filesystem it
@@ -1323,10 +1332,12 @@ fn held_of<'a>(
             continue;
         }
         let shows = if on == src { c } else { layout.content(on) };
-        let Some((shows, ty, uuid)) = shows.and_then(|x| Some((x, s(x, "type")?, s(x, "uuid")?)))
-        else {
+        let Some((shows, ty)) = shows.and_then(|x| Some((x, s(x, "type")?))) else {
             continue;
         };
+        // (One without, a FAT with no volume ID, is found nowhere; but its
+        // place may be one that can't be read.)
+        let uuid = s(shows, "uuid");
         let kept = crate::luksheader::kept(&layout.v, on).is_some();
         let twin = |o: &Disk| had(layout, o, shows);
         // (Not a container that it is in, nor an ESP, which the boot stage fills.)
@@ -1335,8 +1346,8 @@ fn held_of<'a>(
             && !layout.device(src).is_some_and(is_esp);
         // (Linux alone: only its dumps say what was mounted, `unbacked`.)
         let (held, unread) = look_everywhere(None, sys, (d, on), wiped, twin, |here, f| {
-            let same = here.kind == ty
-                && here.uuid.as_deref().is_some_and(|u| u.eq_ignore_ascii_case(&uuid));
+            let ids = here.uuid.as_deref().zip(uuid.as_deref());
+            let same = here.kind == ty && ids.is_some_and(|(a, b)| a.eq_ignore_ascii_case(b));
             same.then(|| {
                 let here = here.to_json();
                 let is = as_dumped(&ty, lack, kept, shows, &here, f);
@@ -1949,7 +1960,8 @@ impl Builder<'_> {
     /// Whether --accept-empty's DEV names a filesystem format makes anew
     /// that `only_copy` may refuse: it was mounted nowhere when the dump was
     /// made, or another mount hid it, or it is an `extra_partition`, by any of
-    /// `names_of`; or a container the dump found closed.
+    /// `names_of`; or a container the dump found closed, or a btrfs's seed
+    /// device (load/seeds.rs).
     pub(crate) fn accepts_unbacked(&self, dev: &str) -> bool {
         self.layout.content(dev).is_some_and(|c| {
             let ty = s(c, "type").unwrap_or_default();
@@ -1962,6 +1974,7 @@ impl Builder<'_> {
             lost.is_some_and(|(_, _, mounted)| !mounted) || hidden()
         }) || self.closed_container(dev)
             || self.accepts_beside(dev)
+            || super::seeds::is_seed(&self.layout.v, dev)
     }
 
     /// The same of what is beside an own tree.
@@ -2039,18 +2052,27 @@ impl Builder<'_> {
             return;
         };
         let out: Vec<String> = others.iter().map(|(n, _)| n.clone()).collect();
-        let text = self.images_text(os, tree, &others).unwrap_or_else(|| {
+        let stuck = self.cant_leave_out(&out, &system);
+        let text = self.images_text(os, tree, &others, stuck.as_deref());
+        let text = text.unwrap_or_else(|| {
             let what: Vec<&str> = others.iter().map(|(_, d)| d.as_str()).collect();
+            let todo = stuck.clone().unwrap_or_else(|| {
+                format!(
+                    "to leave it out (no target, nothing erased or written there), give load --leave-out-disk {}; or dump again with --only-disk {}",
+                    out.join(" --leave-out-disk "),
+                    system.join(" --only-disk ")
+                )
+            });
             format!(
-                "{os}: the dump has {} too, which holds nothing of the backup's tree: its files aren't in the backup ({tree}), so a restore would erase its target and leave it empty; to leave it out (no target, nothing erased or written there), give load --leave-out-disk {}; or dump again with --only-disk {}",
-                what.join("; "),
-                out.join(" --leave-out-disk "),
-                system.join(" --only-disk ")
+                "{os}: the dump has {} too, which holds nothing of the backup's tree: its files aren't in the backup ({tree}), so a restore would erase its target and leave it empty; {todo}",
+                what.join("; ")
             )
         });
         // `disks`: what --leave-out-disk takes, one a disk (bko-rescue's
         // offer to leave them out, holt-json.md "Plan problems").
+        // None where load leaves them all in: nothing to offer.
         let images = images_on(self.layout, &out);
+        let out = if stuck.is_some() { Vec::new() } else { out };
         self.coded(
             Problem::new(ProblemCode::DiskNotInBackup, text)
                 .with("disks", out)
@@ -2060,15 +2082,53 @@ impl Builder<'_> {
         );
     }
 
+    /// What to do about the disks NAMES, which `disk_not_in_backup` refuses,
+    /// where load can't leave them out (`Layout::leave_out_disks`: one has a
+    /// ZFS pool's label): why, and to dump again with the system's, SYSTEM,
+    /// alone; within a sentence.  None: it can.
+    pub(crate) fn cant_leave_out(&self, names: &[String], system: &[String]) -> Option<String> {
+        let l = self.layout;
+        if l.leave_out_disks(names).problems.is_empty() {
+            return None;
+        }
+        let of = |d: &&Disk| names.contains(&d.name) && d.has_pool_label();
+        let zfs = l.disks.iter().filter(of).map(|d| d.name.as_str());
+        let zfs: Vec<&str> = zfs.collect();
+        let why = if zfs.is_empty() {
+            String::new()
+        } else {
+            format!(", as a ZFS pool's vdev is on {}", zfs.join(" and on "))
+        };
+        // (dump --only-disk refuses to leave out a volume group in use.)
+        let on = |g: &&Value| {
+            let mut pvs = g.arr_at(&["physical_volumes"]).iter();
+            pvs.any(|p| s(p, "device").is_some_and(|d| l.on_disks(&d, names, 0)))
+        };
+        let vgs = l.arr(&["storage", "lvm", "volume_groups"]).iter();
+        let vgs: Vec<String> = vgs.filter(on).filter_map(|g| s(g, "name")).collect();
+        let first = if vgs.is_empty() {
+            String::new()
+        } else {
+            let vgs = vgs.join(" ");
+            format!(" once no volume group there is in use (`vgchange -an {vgs}`)")
+        };
+        Some(format!(
+            "load can't leave {} out{why}: dump again with --only-disk {}{first}",
+            if names.len() == 1 { "it" } else { "them" },
+            system.join(" --only-disk ")
+        ))
+    }
+
     /// What `disk_not_in_backup` says of OTHERS, disks that system OS's backup,
     /// TREE, has only images of (each one's name, and its description): those
-    /// images, and what would come back empty beside them.  None: the backup
-    /// has no image of what is on them.
+    /// images, what would come back empty beside them, and what to do (STUCK:
+    /// `cant_leave_out`'s).  None: the backup has no image of what is on them.
     pub(crate) fn images_text(
         &self,
         os: &str,
         tree: &str,
         others: &[(String, String)],
+        stuck: Option<&str>,
     ) -> Option<String> {
         let names: Vec<String> = others.iter().map(|(n, _)| n.clone()).collect();
         let what: Vec<&str> = others.iter().map(|(_, d)| d.as_str()).collect();
@@ -2091,10 +2151,18 @@ impl Builder<'_> {
             format!(", and {}, would come back EMPTY", lost.join(", and "))
         };
         // (dump --only-disk refuses to leave out a volume group in use.)
+        let todo = stuck.map_or_else(
+            || {
+                format!(
+                    "to leave {disks} out (no target, nothing erased or written there, so not {that} either), give load --leave-out-disk {}",
+                    names.join(" --leave-out-disk ")
+                )
+            },
+            str::to_string,
+        );
         Some(format!(
-            "{os}: the dump has {} too, of which the backup has only the {images}: {its} files aren't in the backup ({tree}), so a restore would erase {targets} and write nothing back but {that}{empty}; to leave {disks} out (no target, nothing erased or written there, so not {that} either), give load --leave-out-disk {}",
-            what.join("; "),
-            names.join(" --leave-out-disk ")
+            "{os}: the dump has {} too, of which the backup has only the {images}: {its} files aren't in the backup ({tree}), so a restore would erase {targets} and write nothing back but {that}{empty}; {todo}",
+            what.join("; ")
         ))
     }
 
@@ -2135,12 +2203,13 @@ impl Builder<'_> {
         // starts at its start) is what holds the files, as the dump has it.
         // An ESP: the boot stage puts the boot loader back into it
         // (Proxmox's, TrueNAS's, a mirror's other ESPs are mounted nowhere
-        // as a rule), but not into another system's beside an own tree.
+        // as a rule), but not into another system's beside an own tree, nor
+        // the kernels into one that fstab has at /boot.
         let held = d
             .get("holders")
             .and_then(Value::as_array)
             .is_some_and(|a| !a.is_empty());
-        let left_to_boot = is_esp(d) && !extra_esp(self.layout, src);
+        let left_to_boot = is_esp(d) && !extra_esp(self.layout, src) && !at_boot(self.layout, src);
         if held || d.get("esp_image").is_some() || left_to_boot {
             return None;
         }
@@ -2214,10 +2283,12 @@ impl Builder<'_> {
         devs.iter().any(|n| self.lv_name(n).is_some())
     }
 
-    /// Whether a `not_restored` note names one of DEVS already.
+    /// Whether a `not_restored` note names one of DEVS already (a seed
+    /// device's says what it comes back as, not whether its files do).
     pub(crate) fn said_unbacked(&self, devs: &[String]) -> bool {
         self.note_codes.iter().any(|n| {
             n.code == NoteCode::NotRestored
+                && n.str_field("what") != Some(super::seeds::WHAT)
                 && n.str_field("device")
                     .is_some_and(|d| devs.iter().any(|x| x == d))
         })

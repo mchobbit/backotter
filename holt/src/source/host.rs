@@ -65,7 +65,7 @@ pub trait Host {
     fn run(&self, argv: &[&str]) -> Out;
     /// A text file (sysfs, /proc, a file of the opened tree), whole.  A byte
     /// that isn't UTF-8 (a Latin-1 comment) becomes U+FFFD, as in the dump
-    /// (`Sys::read`).
+    /// (`Sys::read`) and in a command's output.
     fn read(&self, path: &str) -> Option<String>;
     /// Why PATH, a file that is there, can't be read; None when it can, or
     /// isn't there (an overlay's whiteout says so too).

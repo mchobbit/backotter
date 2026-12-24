@@ -1,7 +1,7 @@
 //! storage.btrfs: each btrfs's devices, allocation profiles, subvolumes,
 //! qgroups and properties.
 
-use super::{Ctx, Dev};
+use super::{BackupSource, Ctx, Dev};
 use crate::blockdev::Kind;
 use crate::json::{Obj, Value};
 use crate::mounts::Mount;
@@ -142,6 +142,94 @@ pub(crate) struct Record {
     pub value: Value,
 }
 
+/// A seed device (`btrfstune -S 1`) that another btrfs is built on.
+pub(super) struct Seed {
+    /// The btrfs it is of, which is another one.
+    pub uuid: String,
+    /// Its kernel name.
+    device: String,
+}
+
+/// The mounted btrfs that are built on seed devices, by UUID: the kernel
+/// lists those with its devices, though each has a UUID of its own.
+pub(super) fn built_on_seeds(sys: &Sys, ctx: &Ctx<'_>) -> BTreeMap<String, Vec<Seed>> {
+    let seeding = |d: &Dev| {
+        let c = d.contents.first();
+        c.is_some_and(|c| c.details.0.iter().any(|(k, _)| k == "seeding"))
+    };
+    let mut out = BTreeMap::new();
+    for uuid in sys.list("/sys/fs/btrfs") {
+        let names = sys.list(&format!("/sys/fs/btrfs/{uuid}/devices"));
+        let seeds: Vec<Seed> = names
+            .iter()
+            .filter_map(|n| ctx.dev(n).filter(|d| seeding(d)))
+            .filter_map(|d| {
+                let device = d.b.name.clone();
+                Some(Seed {
+                    uuid: d.fs_uuid()?,
+                    device,
+                })
+            })
+            .filter(|s| s.uuid != uuid)
+            .collect();
+        if !seeds.is_empty() {
+            out.insert(uuid, seeds);
+        }
+    }
+    out
+}
+
+/// The report's line for each seed device of BUILT: a restore stops at it
+/// (load/seeds.rs), and how to be rid of it.  Not for a raw volume of DM
+/// (`storage.dm_devices`), whose image a restore writes back.  Where another
+/// mount hides one of its mounts, or none of SOURCES is on it, it doesn't say
+/// that a backup has the files (`crate::covered::warn` says of the first that it
+/// hasn't).
+pub(super) fn warn_seeds(
+    sys: &Sys,
+    ctx: &Ctx<'_>,
+    built: &BTreeMap<String, Vec<Seed>>,
+    dm: &[Value],
+    sources: &[BackupSource],
+) {
+    let raw = |n: &str| {
+        dm.iter().any(|d| {
+            d.get_str("name") == Some(n) && d.get("raw_volume").is_some_and(|r| !r.is_null())
+        })
+    };
+    for (uuid, seeds) in built {
+        let devs: Vec<&Dev> = ctx
+            .devs
+            .iter()
+            .filter(|d| d.fs_uuid().as_ref() == Some(uuid))
+            .collect();
+        let mounts = mounts_of(sys, ctx, &devs);
+        let at = mounts.first().map_or("MOUNTPOINT", |m| m.target.as_str());
+        let hidden = |m: &&&Mount| crate::mounts::hidden(ctx.mounts, m);
+        let seen = mounts.iter().find(|m| !hidden(m));
+        let read = sources
+            .iter()
+            .filter_map(|s| s.device.as_deref())
+            .any(|n| devs.iter().any(|d| d.b.name == n) || seeds.iter().any(|s| s.device == n));
+        let has = if read && !mounts.iter().any(|m| hidden(&m)) {
+            "a backup has its files, but "
+        } else {
+            ""
+        };
+        let (first, on) = match seen {
+            Some(m) => ("", m.target.as_str()),
+            None if mounts.is_empty() => ("", "MOUNTPOINT"),
+            None => ("unmount what hides it and ", at),
+        };
+        for Seed { uuid: seed, device } in seeds.iter().filter(|s| !raw(&s.device)) {
+            let path = ctx.dev(device).map(|d| d.b.dev_path()).unwrap_or_default();
+            sys.warn(format!(
+                "btrfs {uuid}, mounted at {at}, is built on the seed device {device} (btrfs {seed}): {has}a restore doesn't make that again, and stops before it wipes anything; to avoid that, {first}take the seed out (btrfs device remove {path} {on}) and back up again"
+            ));
+        }
+    }
+}
+
 /// Whether D holds a whole btrfs by itself: its superblock counts one
 /// device, and D is a disk or partition with nothing over it or its disk (a
 /// multipath path, an md member or an LVM layer shows another device's
@@ -262,10 +350,12 @@ fn mounts_of<'a>(sys: &Sys, ctx: &Ctx<'a>, devs: &[&Dev]) -> Vec<&'a Mount> {
 /// shows; `KNOWN_TOP`: its `top_level` read the same way (`SteamOS`'s other
 /// rootfs, `crate::steamos::Dump::btrfs_top_levels`), for a filesystem no
 /// mount reaches now.  Of two entries with one fsid, a record is the one's
-/// whose device it was read from.
+/// whose device it was read from.  BUILT: those built on seeds
+/// (`built_on_seeds`).
 pub(super) fn btrfs_json(
     sys: &Sys,
     ctx: &Ctx<'_>,
+    built: &BTreeMap<String, Vec<Seed>>,
     known: &[Record],
     known_top: &[Record],
 ) -> Value {
@@ -472,6 +562,16 @@ pub(super) fn btrfs_json(
                 .set(
                     "devices",
                     devs.iter().map(|d| d.b.name.clone()).collect::<Vec<_>>(),
+                )
+                .set_some(
+                    "seeds",
+                    built.get(&uuid).map(|l| {
+                        let one = |s: &Seed| {
+                            let o = Obj::new().set("uuid", s.uuid.as_str());
+                            o.set("device", s.device.as_str()).build()
+                        };
+                        l.iter().map(one).collect::<Vec<Value>>()
+                    }),
                 )
                 .set("mounted", !all.is_empty())
                 .set("features", features)

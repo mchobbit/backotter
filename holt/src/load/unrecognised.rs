@@ -1246,7 +1246,7 @@ mod tests {
         let mut v = corpus("freebsd15-geli-ufs");
         let base = plan(&v, &[]).problems;
         list(&mut v, &["storage", "disks", "0", "partitions"]).push(j(
-            r#"{"name": "vtbd0p9", "number": 9, "type": "516e7cb6-6ecf-11d6-8ff8-00022d09712b", "start_lba": 40, "sectors": 8, "content": {"type": "geli"},
+            r#"{"name": "vtbd0p9", "number": 9, "type": "516e7cb6-6ecf-11d6-8ff8-00022d09712b", "uuid": "bc000000-0000-4000-8000-000000000009", "start_lba": 40, "sectors": 8, "content": {"type": "geli"},
                 "geli": {"provider": "vtbd0p9.eli", "attached": false, "content": null}}"#,
         ));
         list(&mut v, &["storage", "fstab"]).push(j(

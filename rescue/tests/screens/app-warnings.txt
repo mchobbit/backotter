@@ -1,27 +1,27 @@
- BackOtter rescue                                                        Restore
+ BackOtter rescue                                                           Done
                                                                                 
                                                                                 
                                                                                 
                                                                                 
-  ┌─────────────────── One part of the restore has ended ────────────────────┐  
+  ┌──────────────────────── What bko-holt warned of ─────────────────────────┐  
+  │ There were 3 warnings:                                                   │  
+  │   - bko-holt: warning: the disk restored onto needs the mkinitfs feature │  
+  │     nvme, which /etc/mkinitfs/mkinitfs.conf doesn't name, and this       │  
+  │     mkinitfs has no such feature: left as it is; the restored system may │  
+  │     not find its root                                                    │  
+  │   - restore boot/efi/EFI/BOOT/BOOTX64.EFI: linux.inode_flags 0x40000000  │  
+  │     not supported by the file system: Not a tty (os error 25)            │  
+  │   - linux.inode_flags 0x40000000 not supported by the file system: 28    │  
+  │     files, the first boot/efi/EFI/BOOT/BOOTX64.EFI                       │  
   │                                                                          │  
-  │ [x] Copy your files back: done in 0 s                                    │  
-  │                                                                          │  
-  │ It went well, but more of the restore of debian13-stack comes after it.  │  
-  │                                                                          │  
-  │ The bko-rescue that started it is gone.  Unless its last screen said     │  
-  │ that the restore is done, the rest is still to do, and this computer may │  
-  │ not start until then.  Go on goes to the first screen: choose the same   │  
-  │ backup and disks again, and bko-rescue offers to go on with it.          │  
-  │                                                                          │  
-  │                          < Go on >    < Shell >                          │  
+  │                               <  Close  >                                │  
   └──────────────────────────────────────────────────────────────────────────┘  
                                                                                 
                                                                                 
                                                                                 
                                                                                 
                                                                                 
- Tab: buttons | Enter: press | s: shell                                         
+ Arrows: line | Left/Right: sideways | Space: page | Tab: next | Enter: Close   
 
 bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb
 bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb
@@ -39,7 +39,7 @@ bbddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddsb
 bbddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddsb
 bbddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddsb
 bbddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddsb
-bbdddddddddddddddddddddddddddDDDDDDDDDddddddddddddddddddddddddddddddddddddddddsb
+bbddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddsb
 bbddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddsb
 bbbssssssssssssssssssssssssssssssssssssssssssssssssssssssssssssssssssssssssssssb
 bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb
@@ -48,31 +48,30 @@ bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb
 bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb
 bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb
 
-D 0;1;7;30;47
 b 0;37;44
 d 0;30;47
 s 0;40
- BackOtter rescue                                                        Restore
+ BackOtter rescue                                                           Done
                                                                                 
                                                                                 
                                                                                 
                                                                                 
-  +------------------- One part of the restore has ended --------------------+  
+  +------------------------ What bko-holt warned of -------------------------+  
+  | There were 3 warnings:                                                   |  
+  |   - bko-holt: warning: the disk restored onto needs the mkinitfs feature |  
+  |     nvme, which /etc/mkinitfs/mkinitfs.conf doesn't name, and this       |  
+  |     mkinitfs has no such feature: left as it is; the restored system may |  
+  |     not find its root                                                    |  
+  |   - restore boot/efi/EFI/BOOT/BOOTX64.EFI: linux.inode_flags 0x40000000  |  
+  |     not supported by the file system: Not a tty (os error 25)            |  
+  |   - linux.inode_flags 0x40000000 not supported by the file system: 28    |  
+  |     files, the first boot/efi/EFI/BOOT/BOOTX64.EFI                       |  
   |                                                                          |  
-  | [x] Copy your files back: done in 0 s                                    |  
-  |                                                                          |  
-  | It went well, but more of the restore of debian13-stack comes after it.  |  
-  |                                                                          |  
-  | The bko-rescue that started it is gone.  Unless its last screen said     |  
-  | that the restore is done, the rest is still to do, and this computer may |  
-  | not start until then.  Go on goes to the first screen: choose the same   |  
-  | backup and disks again, and bko-rescue offers to go on with it.          |  
-  |                                                                          |  
-  |                          < Go on >    < Shell >                          |  
+  |                               <  Close  >                                |  
   +--------------------------------------------------------------------------+  
                                                                                 
                                                                                 
                                                                                 
                                                                                 
                                                                                 
- Tab: buttons | Enter: press | s: shell                                         
+ Arrows: line | Left/Right: sideways | Space: page | Tab: next | Enter: Close   

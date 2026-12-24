@@ -337,6 +337,14 @@ impl Builder<'_> {
         }
     }
 
+    /// The same of a filesystem on DEV that `is_hidden`.
+    pub(crate) fn hidden_on(&self, dev: &str) -> Option<Unbacked> {
+        let v = &self.layout.v;
+        let mut groups = covered::groups(v.arr_at(&["storage", "mounts"]), &self.hidden.found);
+        groups.retain(|g| self.is_ours(g[0].0) && covered::devices(v, g[0].0).contains(&dev));
+        (!groups.is_empty()).then(|| self.only_copy_of(dev.to_string(), groups))
+    }
+
     /// What `only_copy_problems` says of DEV where a target holds it, on whose
     /// filesystem GROUPS were hidden.
     fn only_copy_of(&self, dev: String, mut groups: Vec<Group<'_>>) -> Unbacked {

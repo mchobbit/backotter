@@ -329,6 +329,10 @@ mod tests {
                     self.held.borrow_mut().remove(n);
                     self.t.file(dev, "");
                 } else if w.contains("luksHeaderRestore") && w.contains(dev) || w.contains("luksFormat") && w.contains(dev) {
+                    // (A new volume key: what was under the old one is noise.)
+                    if w.contains("luksFormat") {
+                        self.held.borrow_mut().remove(n);
+                    }
                     self.t.file(dev, crate::probe::luks::sample::luks2(uuid, ""));
                 } else if w.contains("cryptsetup open") && w.contains(dev) && !self.s.exists(&node) {
                     self.open(i);
@@ -347,12 +351,16 @@ mod tests {
                     let img = crate::probe::ext::sample::image(0, 0, 0, "");
                     self.t.file("/dev/vdb1", with_uuid(img, 1024 + 104, "0b0e2c6e-1111-4222-8333-444455556666"));
                 }
+                // Format's own, while it makes a btrfs.
+                "mount" if w.contains(RUN_DIR) => {}
                 "mount" => {
                     self.t.file("/proc/self/mountinfo", "36 35 0:44 / /mnt/bko-target rw,relatime - btrfs /dev/mapper/cryptroot rw\n37 36 253:17 / /mnt/bko-target/boot rw,relatime - ext4 /dev/vdb1 rw\n");
                 }
                 _ if unmount => {
                     assert!(self.s.exists("/dev/mapper/cryptroot"));
                     self.t.file("/proc/self/mountinfo", "");
+                    self.rm("/mnt/bko-target/etc/fstab");
+                    self.rm("/mnt/bko-target/etc/os-release");
                 }
                 _ if c.archiver => self.restored(),
                 _ => {}
@@ -431,6 +439,23 @@ mod tests {
 
     fn clears(ran: &[String]) -> usize {
         ran.iter().filter(|w| *w == "wipefs --all /dev/vdb2" || *w == "wipefs --all /dev/vdb3").count()
+    }
+
+    /// Another backup over a closed restore, no header kept: its run makes
+    /// the containers and the file systems anew and stops at the mount
+    /// stage.  Nothing of the first copy is left, so run again it goes on.
+    #[test]
+    fn another_backup_stopped_before_its_copy_goes_on() {
+        let r = Rescue::new("keptwipe-another-backup", false);
+        let run = ["--erase", "/dev/vdb", "--through", "close", "--commit"];
+        let of = |snap| with(&[&["--snapshot", snap][..], &run].concat());
+        r.ok(&of("3a91f0c2"));
+        *r.fails.borrow_mut() = Some(" /mnt/bko-target");
+        let (code, text, _) = r.go(&of("b70d52e4"));
+        assert_eq!(code, EXIT_FAILED, "{text}");
+        assert!(!r.root().ends_with(b"restored"));
+        r.ok(&of("b70d52e4"));
+        assert!(r.root().ends_with(b"restored"));
     }
 
     /// bko-stick-restore's and bs1-restore's runs: the plan, `--through
@@ -522,6 +547,11 @@ mod tests {
         let (code, text, _) = r.go(&run);
         assert_eq!(code, EXIT_FAILED, "{text}");
         assert!(r.s.exists(&emptied_marker()));
+        // Nothing is mounted before that, and assemble may still clear them.
+        let (code, text, ran) = r.go(&with(&["--only", "mount", "--commit"]));
+        assert_eq!((code, ran), (EXIT_PLAN_PROBLEMS, vec![]), "{text}");
+        assert!(text.contains("run --only assemble again"), "{text}");
+        assert!(r.s.exists(&emptied_marker()));
         // The second container's header fails: the first is open.
         let dev = second(&r);
         *r.fails.borrow_mut() = Some(if dev == "/dev/vdb2" {
@@ -601,6 +631,44 @@ mod tests {
         assert!(!r.s.exists(&emptied_marker()));
         let ran = r.ok(&run);
         assert!(ran.iter().any(|w| w.contains("luksFormat")), "{ran:?}");
+    }
+
+    /// Nor is a restore that finished lost there to a run without --erase:
+    /// closed, every stage from assemble on would make it anew.
+    #[test]
+    fn a_finished_restore_without_a_kept_header() {
+        let r = Rescue::new("keptwipe-none-finished", false);
+        r.ok(&with(&["--erase", "/dev/vdb", "--through", "close", "--commit"]));
+        for (a, stage) in [
+            (&["--through", "close", "--commit"][..], "assemble"),
+            (&["--through", "mount", "--commit"], "assemble"),
+            (&[], "assemble"),
+            (&["--only", "assemble", "--commit"], "assemble"),
+            (&["--only", "format", "--commit"], "format"),
+        ] {
+            r.refused(
+                &with(a),
+                &format!("vda -> /dev/vdb: {stage} would make /dev/vdb"),
+            );
+        }
+        // What the message says.
+        for s in ["open", "mount", "close"] {
+            r.ok(&with(&["--only", s, "--commit"]));
+        }
+        assert!(r.root().ends_with(b"restored"));
+        // Named, it's made anew; /boot is there until format is run so too.
+        r.ok(&with(&[
+            "--erase", "/dev/vdb", "--only", "assemble", "--commit",
+        ]));
+        assert!(r.root().is_empty());
+        r.refused(
+            &with(&["--only", "format", "--commit"]),
+            "format would make /dev/vdb1 (ext2) anew",
+        );
+        r.ok(&with(&[
+            "--erase", "/dev/vdb", "--only", "format", "--commit",
+        ]));
+        r.ok(&with(&["--only", "format", "--commit"]));
     }
 
     /// The guard's script, run on files: nothing there, empty, a header

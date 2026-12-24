@@ -1207,6 +1207,12 @@ fn files_under_a_memory_filesystem_come_back_once() {
 /// mounted at the place itself for the restore.
 #[test]
 fn another_name_of_a_place_is_no_other_place() {
+    // An older dump has the mount point as the line writes it.
+    let as_written = |mut v: Value, file: &str| {
+        let line = v.at_mut(&["storage", "fstab", "1"]).unwrap();
+        line.put("file", file);
+        v
+    };
     let t = machine();
     t.dir("/mnt/data");
     t.dir("/srv/data");
@@ -1221,7 +1227,18 @@ fn another_name_of_a_place_is_no_other_place() {
         let v = dump_with(&t, &layout);
         let line = &v.arr_at(&["storage", "fstab"])[1];
         assert_eq!(line.get_str("leads_to"), to, "{file}");
-        let b = plan_of(&t, &layout);
+        if to.is_none() {
+            // The dump has the place itself: it is a line like any other.
+            assert_eq!(line.get_str("file"), Some(place), "{file}");
+            let b = plan_of(&t, &layout);
+            assert!(
+                !b.notes.iter().any(|n| n.contains("sdk1")),
+                "{:#?}",
+                b.notes
+            );
+        }
+        let b = planned(&as_written(v, file));
+        assert!(b.problems.is_empty(), "{:?}", b.problems);
         let its: Vec<&String> = b.notes.iter().filter(|n| n.contains("sdk1")).collect();
         let name = file.trim_end_matches('/');
         let texts = [
@@ -1242,7 +1259,8 @@ fn another_name_of_a_place_is_no_other_place() {
     }
     // Another filesystem there isn't its own: nothing of it was mounted.
     let lines = fstab_line(0x66, "/srv//data");
-    let b = plan_of(&t, &(lines, &[('l', "/", "/srv/data")]));
+    let v = dump_with(&t, &(lines, &[('l', "/", "/srv/data")]));
+    let b = planned(&as_written(v, "/srv//data"));
     let is_said = |n: &String| n.starts_with("fstab's /srv//data (sdk1) wasn't mounted when ");
     assert!(b.notes.iter().any(is_said), "{:#?}", b.notes);
 }

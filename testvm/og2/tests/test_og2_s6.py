@@ -346,7 +346,7 @@ class CheckWeak(og2test.Og2Case):
         res = CW.check_diff(diff, REPO)                  # forward: the checkout without it
         self.assertEqual(res["applied"], "forward")
         self.assertFalse(res["ok"])
-        self.assertEqual({(r["side"], r["line"]) for r in res["refused"]}, {("-", 162), ("+", 162), ("+", 163)})
+        self.assertEqual({(r["side"], r["line"]) for r in res["refused"]}, {("-", 163), ("+", 163), ("+", 164)})
         copy = os.path.join(self.tmp, "copy")
         os.makedirs(os.path.join(copy, "holt", "src"))
         shutil.copy2(os.path.join(REPO, "holt", "src", "luksfetch.rs"), os.path.join(copy, "holt", "src"))

@@ -506,16 +506,15 @@ pub fn read_disk(
 }
 
 /// FreeBSD's GEOM label (glabel), in a provider's last sector: its name
-/// shows as /dev/label/NAME.
+/// shows as /dev/label/NAME.  A 4Kn disk's is found as GELI's metadata is
+/// (`probe::geli::read`), by the provider's size after the name.
 pub fn glabel(src: &dyn ByteSource) -> Option<String> {
     let size = src.size();
-    if size < 512 {
-        return None;
-    }
-    let b = src.read_exact_at(size - 512, 512)?;
-    if !b.starts_with(b"GEOM::LABEL\0") {
-        return None;
-    }
+    let at = |sector: u64| {
+        src.read_exact_at(size.checked_sub(sector)?, 512)
+            .filter(|b| b.starts_with(b"GEOM::LABEL\0"))
+    };
+    let b = at(512).or_else(|| at(4096).filter(|b| crate::bytes::le64(b, 36) == size))?;
     crate::bytes::label(crate::bytes::sub(&b, 20, 16))
 }
 
@@ -1243,6 +1242,24 @@ mod tests {
             Some("rootfs0")
         );
         assert_eq!(glabel(&crate::bytes::MemSource(vec![0u8; 8192])), None);
+    }
+
+    /// On a 4Kn disk the label starts the last 4096 bytes.  With 512-byte
+    /// sectors that's the provider's data, so there it must be of a provider
+    /// of this very size.
+    #[test]
+    fn glabels_with_4096_byte_sectors() {
+        let labelled = |provsize: u64| {
+            let mut img = vec![0u8; 16384];
+            let s = &mut img[16384 - 4096..];
+            s[..12].copy_from_slice(b"GEOM::LABEL\0");
+            s[16] = 2;
+            s[20..25].copy_from_slice(b"swap0");
+            s[36..44].copy_from_slice(&provsize.to_le_bytes());
+            glabel(&crate::bytes::MemSource(img))
+        };
+        assert_eq!(labelled(16384).as_deref(), Some("swap0"));
+        assert_eq!(labelled(16384 - 4096), None);
     }
 
     /// The system's os-release when it has one; else one made from uname:

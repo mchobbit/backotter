@@ -18,7 +18,7 @@ mod btrfs;
 mod sources;
 mod zfs;
 
-use btrfs::btrfs_json;
+use btrfs::{btrfs_json, built_on_seeds, warn_seeds};
 pub(crate) use btrfs::{COMPRESSION_UNREAD, Record, btrfs_allocation, some_of, top_level_json};
 pub use btrfs::{btrfs_reachable_path, parse_btrfs_qgroups, parse_btrfs_subvol_line};
 pub(crate) use sources::runtime_keystores;
@@ -516,7 +516,7 @@ impl Ctx<'_> {
         val: &str,
         at: Option<&str>,
     ) -> (Option<&Dev>, Option<Ambiguous>) {
-        let mounted = |d: &Dev| self.mounts.iter().any(|m| m.devno == d.b.devno);
+        let mounted = |d: &Dev| self.mounts.iter().any(|m| self.mount_of(sys, m, d));
         let (blkid, systemd) = tag_value(val);
         let a = blkid.and_then(|v| self.tag(sys, key, v, at));
         let b = (blkid != Some(systemd))
@@ -734,11 +734,12 @@ impl Ctx<'_> {
     /// Whether mount M is of D.  A btrfs mount's device number is the
     /// filesystem's anonymous one (0:N), never its device's: its source
     /// (the device it was mounted from) says.  Without that, a mounted
-    /// btrfs beside an idle thin snapshot of its LV (one UUID and label)
-    /// was no mounted one, and `tag` took udev's link, which the
-    /// snapshot's activation (the dump's own) moves to the snapshot: a
-    /// raw volume load writes back unmounted, so nothing was restored
-    /// into the mount point (audit b1 btrfs-thin rerun).
+    /// btrfs beside an idle thin snapshot of its LV (one UUID and label),
+    /// or beside the seed device it is built on (its label), was no mounted
+    /// one, and `tag` took udev's link, which the snapshot's activation (the
+    /// dump's own) moves to the snapshot: a raw volume load writes back
+    /// unmounted, so nothing was restored into the mount point (audit b1
+    /// btrfs-thin rerun).
     fn mount_of(&self, sys: &Sys, m: &Mount, d: &Dev) -> bool {
         m.devno == d.b.devno
             || (m.fstype == "btrfs"
@@ -2209,7 +2210,8 @@ pub(crate) fn storage_alone(sys: &Sys, devs: &[Dev], kinds: &[String]) -> Value 
         o.put("zfs", zfs_json(sys, &ctx));
     }
     if any("btrfs") {
-        o.put("btrfs", btrfs_json(sys, &ctx, &[], &[]));
+        let seeds = built_on_seeds(sys, &ctx);
+        o.put("btrfs", btrfs_json(sys, &ctx, &seeds, &[], &[]));
     }
     o.build()
 }
@@ -2608,15 +2610,18 @@ fn no_esp(e: &mounts::FstabEntry) -> String {
 /// a LUKS container: what is inside it is the one to say), a raw partition
 /// (backed up as its image), nor one device of a btrfs mounted by another,
 /// or of a bcachefs that MOUNTS has.
-/// An fstab vfat /efi or /boot/efi was said already, above; an ESP that
-/// nothing mounts is the rule on Proxmox, `TrueNAS` and a mirror's other
-/// ESPs, and load's boot stage puts the boot loader back into it.  The LVs
-/// among them are given, for a warning of their own
-/// (`crate::qubes::warn_unmounted_lvs`), but for those of BESIDE.
+/// An fstab vfat /efi or /boot/efi was said already, above, and so was an
+/// ESP at /boot, with the kernels on it, unless something else is mounted
+/// there or the backup is the system's own tree; any other ESP that nothing
+/// mounts is the rule on Proxmox, `TrueNAS` and a mirror's other ESPs, and
+/// load's boot stage puts the boot loader back into it.  The LVs among them
+/// are given, for a warning of their own (`crate::qubes::warn_unmounted_lvs`),
+/// but for those of BESIDE.
 /// BESIDE (`beside_own_tree`): a partition or LV of the user's own there is
 /// said whatever it holds, NTFS, exFAT or another system's ESP too, and
 /// mounting it doesn't get it into the backup.  What load makes nothing of
 /// there is load/apart.rs's (`dumped`).
+/// SEEDS (`built_on_seeds`): a mounted btrfs shows the files on its seeds.
 fn warn_unmounted<'a>(
     sys: &Sys,
     sections: &[&'a [Value]],
@@ -2624,9 +2629,12 @@ fn warn_unmounted<'a>(
     fstab: &[(&mounts::FstabEntry, Option<String>)],
     mounts: &[Mount],
     beside: Option<&crate::load::layout::Layout>,
+    seeds: &BTreeMap<String, Vec<btrfs::Seed>>,
 ) -> Vec<&'a Value> {
     use crate::load::unbacked::FILLED;
     let st = |v: &Value, path: &[&str]| v.at(path).and_then(Value::as_str).map(str::to_string);
+    // Whether `no_esp` is said of an ESP that fstab has at /boot.
+    let no_esp_said = !has_own_tree(sys) && !mounts.iter().any(|m| m.target == "/boot");
     let mut lvs: Vec<&Value> = Vec::new();
     let mut all: Vec<&Value> = Vec::new();
     // The partitions of an md array (the second section): load makes none.
@@ -2677,12 +2685,19 @@ fn warn_unmounted<'a>(
         source_devs.contains(&n) || of.any(|x| mounted(x))
     };
     // The filesystems a mounted (or backed-up) device has: a btrfs of
-    // several devices is mounted by one of them.
-    let covered: Vec<String> = all
+    // several devices is mounted by one of them, and shows the files on the
+    // seeds it is built on.
+    let mut covered: Vec<String> = all
         .iter()
         .filter(|x| mounted(x) || source_devs.contains(&name(x).as_str()))
         .filter_map(|x| st(x, &["content", "uuid"]))
         .collect();
+    let under: Vec<String> = covered
+        .iter()
+        .filter_map(|u| seeds.get(u))
+        .flat_map(|l| l.iter().map(|s| s.uuid.clone()))
+        .collect();
+    covered.extend(under);
     // (A bcachefs's mount names them all, and is no one device's.)
     let bcachefs: Vec<String> = mounts
         .iter()
@@ -2709,7 +2724,6 @@ fn warn_unmounted<'a>(
             || mounted(x)
             || source_devs.contains(&n.as_str())
             || x.get("raw_partition").is_some()
-            || (crate::load::unbacked::is_esp(x) && extra.is_none())
             || (ty == "btrfs" && st(x, &["content", "uuid"]).is_some_and(|u| covered.contains(&u)))
             || bcachefs.contains(&n)
         {
@@ -2719,12 +2733,20 @@ fn warn_unmounted<'a>(
             .iter()
             .find(|(_, r)| r.as_ref().is_some_and(|r| *r == n || as_part.contains(r)))
             .map(|(e, _)| (e.file.as_str(), e.options.split(',').collect::<Vec<_>>()));
+        let at = line.as_ref().map(|(f, _)| f.trim_end_matches('/'));
+        let esp = crate::load::unbacked::is_esp(x);
+        if esp && extra.is_none() && at != Some("/boot") {
+            continue;
+        }
         let automount = |o: &[&str]| o.contains(&"x-systemd.automount");
         if lvm && extra.is_none() && !line.as_ref().is_some_and(|(_, o)| automount(o)) {
             lvs.push(x);
             continue;
         }
-        if line.as_ref().is_some_and(|(f, o)| said(sys, &ty, f, o)) {
+        if line
+            .as_ref()
+            .is_some_and(|(f, o)| said(sys, &ty, esp && no_esp_said, f, o))
+        {
             continue;
         }
         let how = match &line {
@@ -2765,14 +2787,23 @@ fn warn_unmounted<'a>(
 }
 
 /// Whether the dump says elsewhere that an unmounted filesystem of type TY,
-/// for which fstab has a line (FILE, OPTIONS), isn't in the backup.
-fn said(sys: &Sys, ty: &str, file: &str, options: &[&str]) -> bool {
+/// for which fstab has a line (FILE, OPTIONS), isn't in the backup.  ESP: it
+/// is one by its partition's type, and at /boot `no_esp` says so.
+fn said(sys: &Sys, ty: &str, esp: bool, file: &str, options: &[&str]) -> bool {
+    // mount takes `/boot/` for /boot.
+    let at = file.trim_end_matches('/');
     // An automount: trigger_automounts listed it, and said so if it stayed
     // unmounted.
     options.contains(&"x-systemd.automount")
         || (ty == "vfat"
-            && (matches!(file, "/efi" | "/boot/efi")
-                || (file == "/boot" && crate::boot::is_gentoo(sys))))
+            && (matches!(at, "/efi" | "/boot/efi")
+                || (at == "/boot" && (esp || crate::boot::is_gentoo(sys)))))
+}
+
+/// Whether the backup of this system is its own tree, by its os-release.
+fn has_own_tree(sys: &Sys) -> bool {
+    let os = crate::osrel::read(sys);
+    crate::load::unbacked::own_tree_id(os.as_ref().and_then(|o| o.get("ID")))
 }
 
 /// What a dump has so far of a system whose disk may have partitions of the
@@ -3696,15 +3727,29 @@ pub fn build_with(
         None => Value::Null,
     };
     // An ESP that fstab mounts but that isn't mounted (Gentoo's /efi, after
-    // a boot that didn't mount it, or on Gentoo only a vfat /boot,
+    // a boot that didn't mount it, or a /boot that is one by its partition's
+    // type, the kernels on it, or on Gentoo any vfat /boot,
     // gentoo-systemd's; elsewhere a vfat /boot may be no ESP, as on a BIOS
     // machine): the dump would have no ESP, a backup none of its files, and
     // load nowhere to put the loader.  Said now.
+    // (Beside an own tree `warn_unmounted` says such a /boot: that may be
+    // another system's, and its files are in no backup, mounted or not.)
     let gentoo = crate::boot::is_gentoo(sys);
-    for e in fstab_entries.iter().flatten() {
-        if e.vfstype == "vfat"
-            && (matches!(e.file.as_str(), "/efi" | "/boot/efi") || (gentoo && e.file == "/boot"))
-            && !mountinfo.iter().any(|m| m.target == e.file)
+    let own_tree = has_own_tree(sys);
+    let idle_esp = |d: &Dev| {
+        ctx.is_esp_partition(d)
+            && d.fs_type().as_deref() == Some("vfat")
+            && ctx.mounts_of(sys, d).is_empty()
+    };
+    for (e, to, _) in &fstab_noted {
+        // mount takes `/boot/` for /boot.
+        let at = e.file.trim_end_matches('/');
+        if (e.vfstype == "vfat"
+            && (matches!(at, "/efi" | "/boot/efi") || (gentoo && at == "/boot"))
+            || at == "/boot"
+                && !own_tree
+                && to.as_deref().and_then(|n| ctx.dev(n)).is_some_and(idle_esp))
+            && !mountinfo.iter().any(|m| m.target == at)
         {
             sys.warn(no_esp(e));
         }
@@ -4149,6 +4194,8 @@ pub fn build_with(
         let lists = &mut [&mut disks, &mut md, &mut dm];
         crate::load::apart::dumped(sys, l, lists, &dev, &fstab_resolved)
     });
+    let seeds = built_on_seeds(sys, &ctx);
+    warn_seeds(sys, &ctx, &seeds, &dm, &sources);
     let mut lvs = warn_unmounted(
         sys,
         &[&disks, &md, &dm],
@@ -4156,6 +4203,7 @@ pub fn build_with(
         &fstab_resolved,
         &mountinfo,
         beside.as_ref(),
+        &seeds,
     );
     let unopened = crate::qubes::unopened(&dm, &md, &lvm, &zfs, &activated.taken());
     lvs.extend(unopened.into_iter().filter(|d| {
@@ -4320,6 +4368,7 @@ pub fn build_with(
     let btrfs = btrfs_json(
         sys,
         &ctx,
+        &seeds,
         &known,
         steamos
             .as_ref()
@@ -6141,6 +6190,24 @@ mod tests {
                 assert_eq!(said(&files, "sda1: the container on it (data, open) has its LUKS header elsewhere (header=/boot/h.img)"), luks, "{uuid} {file}");
                 assert_eq!(said(&files, "may not open again") + said(&files, "the first copy of"), 0, "{uuid} {file}");
             }
+            // A name device-mapper escapes, which crypttab has as it is.
+            let named = [
+                ("/sys/block/dm-0/dm/name", r"donn\xc3\xa9es"),
+                (
+                    "/etc/crypttab",
+                    "donn\u{e9}es /dev/sda1 none luks,header=/boot/h.img\n",
+                ),
+            ];
+            let files: Vec<(&str, &str)> = files.into_iter().chain(named).collect();
+            let luks = usize::from(uuid.starts_with("CRYPT-LUKS2"));
+            assert_eq!(
+                said(
+                    &files,
+                    "sda1: the container on it (donn\u{e9}es, open) has its LUKS header elsewhere (header=/boot/h.img)"
+                ),
+                luks,
+                "{uuid}"
+            );
         }
     }
 
@@ -6548,6 +6615,25 @@ mod tests {
         assert!(choose(&["sdz"], &[]).unwrap_err().starts_with("--only-disk sdz: no whole disk here"));
     }
 
+    /// An `NVMe` drive the kernel drives by native multipath: its path is a
+    /// whole disk too (nvme0c0n1), hidden, with the drive's serial, which
+    /// names the disk the kernel shows.
+    #[test]
+    fn a_hidden_nvme_path_is_no_second_disk() {
+        let t = crate::testutil::Tree::new("hidden-path");
+        t.disk("nvme0c0n1", "259:0", &[0u8; 8192], 512)
+            .file("/sys/block/nvme0c0n1/hidden", "1\n")
+            .file("/sys/block/nvme0c0n1/device/serial", "NV1\n")
+            .disk("nvme0n1", "259:1", &[0u8; 8192], 512)
+            .file("/sys/block/nvme0n1/hidden", "0\n")
+            .file("/sys/block/nvme0n1/device/serial", "NV1\n");
+        let s = Sys::new(t.root(), Box::new(crate::sys::FakeRunner::default()), true);
+        assert_eq!(
+            choose_disks(&s, &["NV1".to_string()], &[]).map(|c| c.0),
+            Ok(vec!["nvme0n1".to_string()])
+        );
+    }
+
     /// A PV of a volume group with an active LV, and / on an md array with
     /// a member on the disk: needed, through the stack.
     #[test]
@@ -6727,7 +6813,8 @@ mod tests {
         let s = Sys::new(t.root(), Box::new(crate::sys::FakeRunner::default()), true);
         let unmounted = |mountinfo: &str| -> Vec<&str> {
             let mounts = mounts::parse_mountinfo(mountinfo);
-            let lvs = warn_unmounted(&s, &[&[], &[], &dm], &[], &[], &mounts, None);
+            let none = BTreeMap::new();
+            let lvs = warn_unmounted(&s, &[&[], &[], &dm], &[], &[], &mounts, None, &none);
             lvs.iter().filter_map(|d| d.get_str("name")).collect()
         };
         assert_eq!(unmounted(""), ["dm-0", "dm-1", "dm-2"]);

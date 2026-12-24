@@ -351,6 +351,11 @@ pub const LAYOUT_FAILED_TITLE: &str = "The layout didn't load";
 pub fn layout_failed(name: &str) -> String {
     format!("{name} couldn't be loaded, so the keyboard is as it was.")
 }
+/// The layout there was couldn't be put back either: NOW is what the
+/// keyboard has (`Xkb::unknown`'s name when that isn't known).
+pub fn layout_not_back(name: &str, now: &str) -> String {
+    format!("{name} couldn't be loaded, and the keyboard isn't as it was: it is set to {now} now.  Pick a layout again, and try its keys, before you type a password.")
+}
 
 // ---- Recovery key ----
 pub const RECOVERY_TITLE: &str = "Recovery key";
@@ -524,7 +529,16 @@ pub fn plain_own(date: &str) -> String {
     format!("It will be ERASED.  Anything saved on it after {date} is lost.")
 }
 pub fn own_disk(n: usize, host: &str, role: &str, date: &str) -> String {
-    format!("Old disk {n} is {host}'s own {role} disk.  It will be erased and refilled from the {date} backup: anything saved on it after that is lost.")
+    format!("Old disk {n} is {}.  It will be erased and refilled from the {date} backup: anything saved on it after that is lost.", own(host, role))
+}
+/// A disk of HOST's own by what it held (`disks::role`): `lovelace's own
+/// system disk`, `lovelace's own /srv disk`.
+fn own(host: &str, role: &str) -> String {
+    match role {
+        ROLE_SYSTEM => format!("{host}'s own {ROLE_SYSTEM_SHORT} disk"),
+        ROLE_NOTHING => format!("{host}'s own disk"),
+        _ => format!("{host}'s own {role} disk"),
+    }
 }
 pub const NOT_USED: &str = "Not used:";
 pub const NOT_OFFERED: &str = "Not offered:";
@@ -1133,6 +1147,12 @@ pub fn resume_head(host: &str) -> String {
 }
 pub const STARTED_NOT_FINISHED: &str = "started, not known to be finished";
 pub const RESUME_CHOICES: &str = "Go on: nothing is erased.  What isn't done is done again, your files copied back over what is there, then the rest.\nStart again: everything on these disks is erased first.\nEither way, Review comes next and asks for the serials.";
+/// The choices when which backup the disks were being filled from isn't
+/// known: Go on's line names the chosen one, made WHEN.
+pub fn resume_choices_unsure(when: &str) -> String {
+    let rest = RESUME_CHOICES.split_once('\n').map_or("", |x| x.1);
+    format!("Go on: only for a restore of the same backup, the one of {when}.  Which backup it was isn't known here.  Nothing is erased, so files of another would stay on these disks.\n{rest}")
+}
 pub fn resume_only_again(why: &str) -> String {
     format!("It can't be gone on with: {why}.\nStart again erases everything on these disks first.  Review comes next and asks for the serials.")
 }
@@ -1201,7 +1221,17 @@ pub fn confirmed(n: usize) -> String {
     format!("Disk {n} confirmed.")
 }
 pub fn own_disk_review(name: &str, host: &str, role: &str, date: &str) -> String {
-    format!("The {name} is {host}'s own {role} disk: anything saved on it after {date} is lost.")
+    format!("The {name} is {}: anything saved on it after {date} is lost.", own(host, role))
+}
+/// Two or more of them, each by its name and what it held: one sentence,
+/// what is lost first, as a long one goes on past the screen's end.
+pub fn own_disks_review(disks: &[(String, String)], host: &str, date: &str) -> String {
+    let named: Vec<String> = disks.iter().map(|(name, role)| format!("the {name} ({role})")).collect();
+    let list = match named.as_slice() {
+        [rest @ .., last] if !rest.is_empty() => format!("{} and {last}", rest.join(", ")),
+        x => x.concat(),
+    };
+    format!("Anything saved after {date} on {host}'s own disks is lost: {list}.")
 }
 pub const CHANGES: &str = "Changes:";
 pub const CHANGES_NONE: &str = "Changes: none.";
@@ -1404,6 +1434,59 @@ fn type_and_line(ty: Option<&str>, mount: Option<&str>) -> String {
         (None, Some(m)) => format!(" (listed in fstab for {m})"),
         (None, None) => String::new(),
     }
+}
+/// The fix and the question of an `only_copy` for a btrfs's seed device
+/// (`seed_of`): the backup has the files, but not that btrfs's make-up; or, with
+/// a LACK, not the files either (WAY: `only_copy_keep`'s).  SEVERAL: more than
+/// one btrfs is built on it.
+pub fn only_copy_seed_todo(lacks: bool, several: bool) -> String {
+    let built = if several {
+        "Several btrfs are built on this seed device, and the restore can't build them so again."
+    } else {
+        "Another btrfs is built on this seed device, and the restore can't build it so again."
+    };
+    let can = if lacks {
+        "It can leave this one empty, but the backup doesn't have all the files."
+    } else if several {
+        "It can put all the files of each on the drive that was added for it, and leave this one empty."
+    } else {
+        "It can put all its files on the drive that was added, and leave this one empty."
+    };
+    format!("{built}  {can}")
+}
+pub const ONLY_COPY_SEED_TITLE: &str = "Leave the seed device empty?";
+pub fn only_copy_seed(lack: Option<Lack>, several: bool, dev: &str, way: Option<&str>) -> String {
+    let built = if several {
+        "several btrfs are built on it, and the restore can't build those again"
+    } else {
+        "another btrfs is built on it, and the restore can't build that again"
+    };
+    if let Some(lack) = lack {
+        let (why, of) = lacks(lack, dev);
+        let keep = only_copy_keep(lack, way);
+        let say_no = if keep.starts_with("copy off") { "say No and" } else { "say No," };
+        return format!(
+            "{dev} is a seed device: {built}.  {why}.  If you go on, {dev} comes back EMPTY, without its label.\n\n\
+             On the old disk itself, the restore erases {dev}, and this may be {of}.  To keep them, {say_no} {keep}{}.\n\n\
+             Go on, with {dev} left empty?",
+            kept_by_none(lack)
+        );
+    }
+    let (go, shows) = if several {
+        ("all the files of each go to the drive that was added for it", "each of them")
+    } else {
+        ("all the files go to the drive that was added", "that btrfs")
+    };
+    format!(
+        "{dev} is a seed device: {built}.  If you go on, {go}, which must have room for them, and {dev} comes back EMPTY, without its label.\n\n\
+         The backup has the files as {shows} shows them.  What was changed or deleted there since is on {dev} alone: on the old disk itself, the restore erases it.\n\n\
+         Go on, with {dev} left empty?"
+    )
+}
+/// An accepted seed device whose files the backup has (Review's changes).
+pub fn seed_comes_back_empty(dev: &str, several: bool) -> String {
+    let to = if several { "drives that were added" } else { "drive that was added" };
+    format!("{dev} comes back empty: its files go to the {to} to it.")
 }
 /// Why the backup hasn't the files of DEV, a sentence without its end, and what
 /// this may be the only copy of.
@@ -1708,6 +1791,10 @@ pub const BTN_LOG: &str = "see the log";
 pub const NOW_STARTING: &str = "Now: starting bko-holt.";
 pub const NOW_STOPPING: &str = "Now: stopping, once the command running ends.";
 pub const NOW_BETWEEN: &str = "Now: between stages.";
+/// Between two runs of a restore another bko-rescue, pid PID, runs.
+pub fn now_next(pid: u32) -> String {
+    format!("Now: waiting for the next step.  The bko-rescue that runs this restore starts it, and may be waiting for you there (pid {pid}).  {}", end_it(pid))
+}
 pub fn now(what: &str) -> String {
     format!("Now: {what}.")
 }
@@ -1806,6 +1893,11 @@ pub const LOGS_CLOCK_SHORT: &str = "A clock looks wrong, so no old log was remov
 pub fn log_in_ram(path: &str, why: &str) -> String {
     format!("The log couldn't be saved on the stick ({why}).  It is at\n  {path}\nin this computer's memory only: it's lost when the computer is turned off.")
 }
+/// `log_in_ram` in short, when an end screen's box has no room for its
+/// rows (the last line must show).
+pub fn log_in_ram_short(path: &str) -> String {
+    format!("The log is in this computer's memory only:\n  {path}")
+}
 pub fn log_none(why: &str) -> String {
     format!("No log was saved: {why}.")
 }
@@ -1844,7 +1936,64 @@ pub const RESTART_TEXT: &str = "The disks are partitioned.  Haiku sees new parti
 pub fn restart_goes_on(label: &str) -> String {
     format!(", which carries on from {label}.")
 }
+// What bko-holt warned of, on a restore's last screen (QA 6).
+pub const BTN_WARNINGS: &str = "Warnings";
+pub const WARNINGS_KEY: &str = "w: warnings";
+pub const WARNINGS_TITLE: &str = "What bko-holt warned of";
+/// Over a list of the N warnings, or of the first of them, with MORE of
+/// them under < Warnings >.
+pub fn warned(n: usize, more: bool) -> String {
+    format!("{}{}:", there_were(n), if more { " (Warnings shows more)" } else { "" })
+}
+/// N warnings, none of them listed: no room.
+pub fn warned_see(n: usize) -> String {
+    format!("{}.  Warnings shows {}.", there_were(n), if n == 1 { "it" } else { "them" })
+}
+/// The last line under < Warnings >, when N of them aren't kept.
+pub fn warned_more(n: usize) -> String {
+    format!("And {} more, not listed here.", count(n))
+}
+fn there_were(n: usize) -> String {
+    if n == 1 {
+        "There was 1 warning".to_string()
+    } else {
+        format!("There were {} warnings", count(n))
+    }
+}
+/// As the figures under the gauge have it.
+fn count(n: usize) -> String {
+    crate::demo::thousands(u64::try_from(n).unwrap_or(u64::MAX))
+}
 pub const RESTART_KEYS: &str = "Tab: buttons | Enter: press | s: shell";
+// ---- 10d. A followed step's end, the restore not over ----
+/// KNOWN: the run.json of the bko-rescue that started it says more steps
+/// come (an older one's says nothing).
+pub fn step_title(name: &str, known: bool) -> String {
+    format!("{name} {} restored yet", if known { "isn't" } else { "may not be" })
+}
+pub fn step_text(name: &str, known: bool) -> String {
+    let what = if known {
+        "That was one step of the restore, and not the last.  The bko-rescue that ran it is gone, so nothing starts the rest."
+    } else {
+        "That was one step of the restore.  The bko-rescue that ran it is gone, and didn't say whether more steps come after it."
+    };
+    format!("{what}  Don't restart yet: {name} may not start from these disks.\n\nGo on leads to the first screen.  Choose this machine, the same backup and the same disks there: bko-rescue finds the restore begun here, and offers to go on with it.")
+}
+/// `step_text`, with that bko-rescue still open (`go_on_there` follows).
+pub fn step_elsewhere(known: bool) -> String {
+    format!("That was one step of the restore{}", if known { ", and not the last.  The next one didn't start." } else { ".  It isn't known here whether more steps come after it." })
+}
+/// A followed restore's bko-rescue, pid PID, is still open: only that one
+/// goes on, tries again, or restarts.
+pub fn go_on_there(pid: u32) -> String {
+    format!("The bko-rescue that runs this restore is still open (pid {pid}): go on there.  {}", end_it(pid))
+}
+pub fn restart_there(pid: u32) -> String {
+    format!("The bko-rescue that ran this restore is still open (pid {pid}): restart from there.  {}", end_it(pid))
+}
+fn end_it(pid: u32) -> String {
+    format!("If you can't get to it, end it from the shell here:\n  kill {pid}")
+}
 pub const OFF_FAILED_TITLE: &str = "That didn't work";
 pub fn off_failed(what: &str, why: &str) -> String {
     format!("{what} failed: {why}\n\nThe shell can do it by hand.")
@@ -1874,6 +2023,12 @@ pub const FAILURE_KEYS: &str = "Tab: buttons | Enter: press | h: help | r: repor
 pub const POWER_OFF_TITLE: &str = "Turn the computer off?";
 pub const POWER_OFF_TEXT: &str = "The disks stay as they are, half written.  After a restart, the restore may have to start again from the beginning: what this session knows of them goes with the power.";
 pub const NOT_STARTED: &str = "bko-holt couldn't be started";
+pub const MAY_RUN_TITLE: &str = "the restore may be running";
+/// systemd doesn't say whether it started bko-holt, in UNIT (WHY: what came
+/// instead).
+pub fn may_run(unit: &str, why: &str) -> String {
+    format!("systemd was asked to start bko-holt, and didn't say whether it did ({why}).  The restore may be running, and writing the disks.\n\nDon't turn the computer off, and don't start another restore.  Leave bko-rescue and start it again: it finds a restore that is running, and shows it.  In the shell, this tells whether it runs:\n  systemctl status {unit}\n\n{BACKUP_SAFE}")
+}
 pub const BAD_EVENTS: &str = "bko-holt's events didn't make sense";
 pub const NO_END: &str = "bko-holt ended without its end event";
 pub const NOT_ASKED: &str = "bko-holt didn't run what was asked for";
@@ -1918,6 +2073,7 @@ pub fn moved_unknown(node: &str) -> String {
 }
 pub const MOVED_WHY: &str = "Try again writes only the disks whose confirmation you typed, as they were then.  Another disk may have taken one's name, or a disk was added or taken out.";
 pub const MOVED_TODO: &str = "Go back to Disks, choose the disks again, and confirm them on Review.  Nothing more was written.";
+pub const BTN_FIRST: &str = "First screen";
 pub const ATTACHED_NO_RETRY: &str = "This restore was started by an earlier bko-rescue, so it can't be tried again from here: start again from the first screen.";
 
 // ---- A stage's command failed: the help ----
@@ -1976,25 +2132,24 @@ pub const RAW_STDERR: &str = "bko-holt's own standard error:";
 
 // ---- An earlier bko-rescue's restore ----
 pub const EARLIER_TITLE: &str = "A restore is still running";
-pub fn earlier(name: &str, pid: u32) -> String {
-    format!("A restore of {name}, started by an earlier bko-rescue, is still running here (bko-holt, pid {pid}).  It goes on by itself: Follow it shows it, as it was shown.")
+/// PID: its bko-holt's, once that said it.
+pub fn earlier(name: &str, pid: Option<u32>) -> String {
+    let pid = pid.map(|p| format!(", pid {p}")).unwrap_or_default();
+    format!("A restore of {name}, started by an earlier bko-rescue, is still running here (bko-holt{pid}).  It goes on by itself: Follow it shows it, as it was shown.")
+}
+/// The same, with that bko-rescue (pid PID) still open.
+pub fn earlier_open(name: &str, pid: u32) -> String {
+    format!("A restore of {name} is open in another bko-rescue on this computer (pid {pid}).  Follow it shows its steps here too, and changes nothing there.")
 }
 pub const BTN_FOLLOW: &str = "Follow it";
+pub const ASKING_SYSTEMD: &str = "Asking systemd whether an earlier restore is running.";
+/// MAY_RUN_TITLE at the next start, while systemd still doesn't say.
+pub fn may_run_yet(name: &str, unit: &str) -> String {
+    format!("An earlier bko-rescue asked systemd to start a restore of {name}.  It may be running now, and writing the disks, or may still start: systemd doesn't say.\n\nDon't turn the computer off.  bko-rescue starts no other restore until this is known.  Look again asks systemd once more, and shows a restore that is running.  In the shell, this tells whether it runs:\n  systemctl status {unit}\n\n{BACKUP_SAFE}")
+}
 pub const EARLIER_UNKNOWN_TITLE: &str = "A restore may still be running";
 pub fn earlier_unknown(name: &str) -> String {
     format!("Another bko-rescue started a restore of {name}, and this one can't tell whether it is still running.  So its password and key files are kept, in memory only: a restart of this computer clears them.  Look again checks once more.  Go on leaves that restore alone: while it runs, bko-holt refuses to start a second one.")
-}
-pub const PART_TITLE: &str = "One part of the restore has ended";
-/// A followed run ended well and wasn't the restore's last (not SURE: it
-/// may have been); THERE: the bko-rescue that started it still is.
-pub fn part_ended(name: &str, sure: bool, there: bool) -> String {
-    let more = if sure { "comes" } else { "may come" };
-    let rest = if there {
-        "The bko-rescue that started it is still open, on another console: the rest is for that one to do, and its screen says how the restore ends.  Look again follows its next part here.  Go on goes to the first screen, once no part of it runs."
-    } else {
-        "The bko-rescue that started it is gone.  Unless its last screen said that the restore is done, the rest is still to do, and this computer may not start until then.  Go on goes to the first screen: choose the same backup and disks again, and bko-rescue offers to go on with it."
-    };
-    format!("It went well, but more of the restore of {name} {more} after it.\n\n{rest}")
 }
 
 // ---- Problems and their help ----
@@ -2253,18 +2408,35 @@ pub const ALL: &[&str] = &[
     REPORT_TITLE, REPORT_DRY_RUN, REPORT_GITHUB, REPORT_REDACTED, REPORT_PRIVATE, BTN_VIEW, BTN_ADVANCED,
     REPORT_FAILED_TITLE, REPORT_FAILED, REPORT_NO_STRIP, VIEW_TITLE, ADVANCED_TITLE, ADVANCED_TEXT, ADVANCED_WARN, ADVANCED_PLAIN, TYPE_YES,
     TYPE_YES_FIRST, BTN_MAKE_IT, YES, SESSION_FAILED, NO_RAM_FOR_SECRETS,
-    SCR_PASSPHRASES, SCR_RESUME, SCR_REVIEW, SCR_RESTORE, SCR_DONE, SCR_FAILURE, BTN_BACK, DISKS_TITLE, DISKS_KEYS, PLANNING_TITLE, PLANNING, PLANNING_FIT, PLANNING_REVIEW, STATUS_TITLE, STATUS_TEXT, ROLE_SYSTEM, ROLE_SYSTEM_SHORT, ROLE_NOTHING, BY_WWID, BY_IDENTITY, WILL_BE_ERASED, CHOSEN_BY_YOU, NO_TARGET, PLAIN_NO_TARGET, PLAIN_ERASED, NOT_USED, NOT_OFFERED, ALREADY_USED, BLANK, UNREAD, REFUSED_STICK, REFUSED_BACKUP, REFUSED_ROOT, REFUSED_IN_USE, REFUSED_UNKNOWN, REFUSED_READ_ONLY, REFUSED_SECTOR, BTN_OK, BTN_THESE_ARE_RIGHT, PLAN_FAILED_TITLE, PLAN_FAILED_WHY, PLAN_FAILED_TODO, NO_LAYOUT_TITLE, NO_LAYOUT_WHY, NO_LAYOUT_TODO, NO_LAYOUT_ON_STICK_WHY, NO_LAYOUT_ON_STICK_TODO, LAYOUT_NONE_TYPED, LAYOUT_NO_ID, LAYOUT_NO_HOLT, LAYOUT_NOT_WRITTEN, HEADERS_TITLE, HEADERS_TEXT, HEADERS_FAILED_TITLE, HEADERS_FAILED_WHY, HEADERS_FAILED_TODO, HEADERS_MISMATCH_STICK_TODO, HEADERS_MISMATCH_UNASKED_TODO, LAYOUT_DIFFERS, HEADERS_NO_REPO, HEADERS_NOT_WRITTEN, SNAP_LAYOUT_TITLE, SNAP_LAYOUT_TEXT, SNAP_LAYOUT_FAILED_TITLE, SNAP_LAYOUT_FAILED_WHY, SNAP_LAYOUT_FAILED_TODO, SNAP_LAYOUT_NOT_WRITTEN, LAYOUT_MISSING_TITLE, LAYOUT_MISSING_UNCHECKED, LAYOUT_MISSING_WHY, LAYOUT_MISSING_TODO, UNCHECKED, UNCHECKED_AFTER, NO_LAYOUT_IN_BACKUP_WHY, NO_LAYOUT_IN_BACKUP_TODO, LAYOUT_NONE_TYPED_IN_BACKUP, NO_LAYOUT_NOTICE_TITLE, ADVICE_ROOM, ADVICE_TOO_BIG, ADVICE_NONE, FROM_BACKUP, NOT_FROM_BACKUP, NOT_FROM_BACKUP_TOO_BIG, NO_LAYOUT_ON_STICK_FIRST, NO_LAYOUT_ON_STICK_FIRST_TOO_BIG, NO_LAYOUT_IN_BACKUP_FIRST, NO_LAYOUT_IN_BACKUP_FIRST_TOO_BIG, SHELL_LOOKS, ONE_DISK_KEYS, PUT_IT_ON, NO_SERIAL, NO_CANDIDATES, CANT_RESIZE_WHY, MUCH_SMALLER, A_LITTLE_SMALLER, TOO_SMALL, BIGGER, LITTLE_SMALLER_TITLE, LITTLE_BIGGER_TITLE, MUCH_SMALLER_TITLE, MUCH_BIGGER_TITLE, OFFER_KEYS, SLACK_TEXT, OR_ANOTHER, BTN_SHRINK, BTN_GROW, BTN_KEEP_SIZES, BTN_ANOTHER_DISK, DECIDE_WHY, BEYOND_LIMIT, NO_FIT_ON_STICK, NO_FIT_SMALLER, CHOOSE_ANOTHER, CHOOSE_ONE_FIRST, PASS_NEW, PASS_KEPT_HEADER, PASS_RESUME, LABEL_PASSPHRASE, LABEL_AGAIN, PASSPHRASE_KEYS, PASS_EMPTY, PASS_MISMATCH, BOOT_KB_TITLE, KEYS_DIFFER_TITLE, KEYS_DIFFER_KEYS, BTN_TYPE_ANOTHER, BTN_KEEP_THIS_ONE, PASS_TYPE_ANOTHER, KEY_BLOCKED_TITLE, KEY_FILE_ELSEWHERE, KEY_BLOCKED_TODO, RESUME_TITLE, STARTED_NOT_FINISHED, RESUME_CHOICES, BTN_GO_ON, BTN_START_AGAIN, REVIEW_TITLE, REVIEW_KEYS, REVIEW_ERASE, REVIEW_ERASE_PLAIN, WORD_ERASED, WORD_WRITTEN, WORD_GOES_ON, CHANGES, CHANGES_NONE, NO_PROBLEMS, THIS_STICK, NOTHING_ELSE, NOTHING_CHANGED, CHANGE_PASSPHRASE, NO_OTHER_FS, BTN_RESTORE, BTN_RESTORE_NOW, BTN_SHOW_WHAT, BTN_COMMANDS, BTN_EVERY_COMMAND, REVIEW_PROBLEM_TITLE, REVIEW_PROBLEM_WHY, ERASE_PROBLEM_WHY, REVIEW_PROBLEM_TODO, LV_UNREAD_TODO, BTN_ACCEPT_EMPTY, ACCEPT_EMPTY_TITLE, BTN_LEAVE_EMPTY, BTN_ERASE_ONLY_COPY, ONLY_COPY_TODO, ONLY_COPY_TITLE, ONLY_COPY_PART_TITLE, BTN_ERASE_IT, FS_UNRECOGNISED_TODO, FS_UNRECOGNISED_TITLE, ZFS_STALE_POOL_TODO, ZFS_STALE_POOL_TITLE, UNREAD_TITLE, UNREAD_TODO, BOOT_AREA_TODO, BOOT_AREA_TOO_BIG_TODO, BTN_WITHOUT_BOOT_AREA, BOOT_AREA_TITLE, BTN_YES_GO_ON, BOOT_AREAS_AGAIN, BTN_TO_DO, TO_DO_TITLE, BTN_DONT, BTN_TO_DISKS, LEAVE_OUT_TITLE, BTN_LEAVE_OUT, BTN_TO_LEAVE_OUT, LEAVE_OUT_TODO, LEAVE_OUT_IMAGES_TODO, LEFT_OUT_ROW, PLAIN_LEFT_OUT, BYSTANDER_TITLE, A_DISK_LEFT_ALONE, BYSTANDER_WHY, BYSTANDER_TODO, BYSTANDER_NEEDED_TODO, BTN_TO_PASSPHRASES, BTN_TO_RESUME, RESUME_KEYS, REVIEW_KEYS_DRY, REVIEW_NO_ROWS, YZ_SWAPPED_BOOT, DECIDE_KEYS, MUCH_BIGGER_KEYS, COMMANDS_TITLE, OPEN_HEAD, OPEN_NOTHING, OPEN_UNLISTED, OPEN_THEN, ADVANCED_FS_TITLE, ADVANCED_FS_TEXT, ADVANCED_FS_AFTER, AS_IT_WAS, CHANGED, CANT_CHANGE, BTN_UNDO_ALL,
+    SCR_PASSPHRASES, SCR_RESUME, SCR_REVIEW, SCR_RESTORE, SCR_DONE, SCR_FAILURE, BTN_BACK, DISKS_TITLE, DISKS_KEYS, PLANNING_TITLE, PLANNING, PLANNING_FIT, PLANNING_REVIEW, STATUS_TITLE, STATUS_TEXT, ROLE_SYSTEM, ROLE_SYSTEM_SHORT, ROLE_NOTHING, BY_WWID, BY_IDENTITY, WILL_BE_ERASED, CHOSEN_BY_YOU, NO_TARGET, PLAIN_NO_TARGET, PLAIN_ERASED, NOT_USED, NOT_OFFERED, ALREADY_USED, BLANK, UNREAD, REFUSED_STICK, REFUSED_BACKUP, REFUSED_ROOT, REFUSED_IN_USE, REFUSED_UNKNOWN, REFUSED_READ_ONLY, REFUSED_SECTOR, BTN_OK, BTN_THESE_ARE_RIGHT, PLAN_FAILED_TITLE, PLAN_FAILED_WHY, PLAN_FAILED_TODO, NO_LAYOUT_TITLE, NO_LAYOUT_WHY, NO_LAYOUT_TODO, NO_LAYOUT_ON_STICK_WHY, NO_LAYOUT_ON_STICK_TODO, LAYOUT_NONE_TYPED, LAYOUT_NO_ID, LAYOUT_NO_HOLT, LAYOUT_NOT_WRITTEN, HEADERS_TITLE, HEADERS_TEXT, HEADERS_FAILED_TITLE, HEADERS_FAILED_WHY, HEADERS_FAILED_TODO, HEADERS_MISMATCH_STICK_TODO, HEADERS_MISMATCH_UNASKED_TODO, LAYOUT_DIFFERS, HEADERS_NO_REPO, HEADERS_NOT_WRITTEN, SNAP_LAYOUT_TITLE, SNAP_LAYOUT_TEXT, SNAP_LAYOUT_FAILED_TITLE, SNAP_LAYOUT_FAILED_WHY, SNAP_LAYOUT_FAILED_TODO, SNAP_LAYOUT_NOT_WRITTEN, LAYOUT_MISSING_TITLE, LAYOUT_MISSING_UNCHECKED, LAYOUT_MISSING_WHY, LAYOUT_MISSING_TODO, UNCHECKED, UNCHECKED_AFTER, NO_LAYOUT_IN_BACKUP_WHY, NO_LAYOUT_IN_BACKUP_TODO, LAYOUT_NONE_TYPED_IN_BACKUP, NO_LAYOUT_NOTICE_TITLE, ADVICE_ROOM, ADVICE_TOO_BIG, ADVICE_NONE, FROM_BACKUP, NOT_FROM_BACKUP, NOT_FROM_BACKUP_TOO_BIG, NO_LAYOUT_ON_STICK_FIRST, NO_LAYOUT_ON_STICK_FIRST_TOO_BIG, NO_LAYOUT_IN_BACKUP_FIRST, NO_LAYOUT_IN_BACKUP_FIRST_TOO_BIG, SHELL_LOOKS, ONE_DISK_KEYS, PUT_IT_ON, NO_SERIAL, NO_CANDIDATES, CANT_RESIZE_WHY, MUCH_SMALLER, A_LITTLE_SMALLER, TOO_SMALL, BIGGER, LITTLE_SMALLER_TITLE, LITTLE_BIGGER_TITLE, MUCH_SMALLER_TITLE, MUCH_BIGGER_TITLE, OFFER_KEYS, SLACK_TEXT, OR_ANOTHER, BTN_SHRINK, BTN_GROW, BTN_KEEP_SIZES, BTN_ANOTHER_DISK, DECIDE_WHY, BEYOND_LIMIT, NO_FIT_ON_STICK, NO_FIT_SMALLER, CHOOSE_ANOTHER, CHOOSE_ONE_FIRST, PASS_NEW, PASS_KEPT_HEADER, PASS_RESUME, LABEL_PASSPHRASE, LABEL_AGAIN, PASSPHRASE_KEYS, PASS_EMPTY, PASS_MISMATCH, BOOT_KB_TITLE, KEYS_DIFFER_TITLE, KEYS_DIFFER_KEYS, BTN_TYPE_ANOTHER, BTN_KEEP_THIS_ONE, PASS_TYPE_ANOTHER, KEY_BLOCKED_TITLE, KEY_FILE_ELSEWHERE, KEY_BLOCKED_TODO, RESUME_TITLE, STARTED_NOT_FINISHED, RESUME_CHOICES, BTN_GO_ON, BTN_START_AGAIN, REVIEW_TITLE, REVIEW_KEYS, REVIEW_ERASE, REVIEW_ERASE_PLAIN, WORD_ERASED, WORD_WRITTEN, WORD_GOES_ON, CHANGES, CHANGES_NONE, NO_PROBLEMS, THIS_STICK, NOTHING_ELSE, NOTHING_CHANGED, CHANGE_PASSPHRASE, NO_OTHER_FS, BTN_RESTORE, BTN_RESTORE_NOW, BTN_SHOW_WHAT, BTN_COMMANDS, BTN_EVERY_COMMAND, REVIEW_PROBLEM_TITLE, REVIEW_PROBLEM_WHY, ERASE_PROBLEM_WHY, REVIEW_PROBLEM_TODO, LV_UNREAD_TODO, BTN_ACCEPT_EMPTY, ACCEPT_EMPTY_TITLE, BTN_LEAVE_EMPTY, BTN_ERASE_ONLY_COPY, ONLY_COPY_TODO, ONLY_COPY_TITLE, ONLY_COPY_SEED_TITLE, ONLY_COPY_PART_TITLE, BTN_ERASE_IT, FS_UNRECOGNISED_TODO, FS_UNRECOGNISED_TITLE, ZFS_STALE_POOL_TODO, ZFS_STALE_POOL_TITLE, UNREAD_TITLE, UNREAD_TODO, BOOT_AREA_TODO, BOOT_AREA_TOO_BIG_TODO, BTN_WITHOUT_BOOT_AREA, BOOT_AREA_TITLE, BTN_YES_GO_ON, BOOT_AREAS_AGAIN, BTN_TO_DO, TO_DO_TITLE, BTN_DONT, BTN_TO_DISKS, LEAVE_OUT_TITLE, BTN_LEAVE_OUT, BTN_TO_LEAVE_OUT, LEAVE_OUT_TODO, LEAVE_OUT_IMAGES_TODO, LEFT_OUT_ROW, PLAIN_LEFT_OUT, BYSTANDER_TITLE, A_DISK_LEFT_ALONE, BYSTANDER_WHY, BYSTANDER_TODO, BYSTANDER_NEEDED_TODO, BTN_TO_PASSPHRASES, BTN_TO_RESUME, RESUME_KEYS, REVIEW_KEYS_DRY, REVIEW_NO_ROWS, YZ_SWAPPED_BOOT, DECIDE_KEYS, MUCH_BIGGER_KEYS, COMMANDS_TITLE, OPEN_HEAD, OPEN_NOTHING, OPEN_UNLISTED, OPEN_THEN, ADVANCED_FS_TITLE, ADVANCED_FS_TEXT, ADVANCED_FS_AFTER, AS_IT_WAS, CHANGED, CANT_CHANGE, BTN_UNDO_ALL,
     RAW_MISSING_TODO,
     RESTORE_AFTER, DRY_AFTER, RESTORE_KEYS, BTN_CANCEL, BTN_STOP_PLAIN, BTN_LOG, NOW_STARTING, NOW_STOPPING, NOW_BETWEEN, NOTHING_TO_DO, FAILED_WORD, STOPPED_WORD, LESS_THAN_A_MINUTE, STOP_TITLE, DRY_STOP_TITLE, DRY_STOP_TEXT, BTN_KEEP_GOING, BTN_STOP, STOP_KEYS, STOP_FAILED_TITLE, STOP_NO_PID, STOP_NO_LOCK, STOP_LOCK_OTHER, STOP_NOT_SENT, LOG_TITLE, DRY_LOG_TITLE, LOG_NONE,
-    DONE_PASSPHRASE, AFTER_FIRST, LOG_NO_HOLT_LOG, LOG_NO_FOLDER, LOG_NOT_READ, LOGS_CLOCK_SHORT, BTN_RESTART, BTN_POWER_OFF, BTN_RESTART_ANYWAY, BTN_SHOW_COMMANDS, BTN_LEAVE, DONE_KEYS, SCR_RESTART, RESTART_TITLE, RESTART_TEXT, RESTART_KEYS, DRY_DONE_KEYS, STICK_IN_TITLE, STICK_IN, OFF_FAILED_TITLE,
-    STOPPED_EARLY, STOPPED_BY_YOU, BTN_HELP, FAILURE_KEYS, POWER_OFF_TITLE, POWER_OFF_TEXT, NOT_STARTED, BAD_EVENTS, NO_END, NOT_ASKED, UNCLEAR, ATTACHED_NO_RETRY,
-    STICK_GONE, BTN_NO_ENTRY, BTN_PASSPHRASE_AGAIN, HELP_KEYS, BOOT_TITLE, BOOT_WHY_UEFI, BOOT_TODO_UEFI, BOOT_WHY_BIOS, BOOT_TODO_BIOS, NO_ENTRY_TITLE, NO_ENTRY_TEXT, PASSPHRASE_TITLE_HELP, PASSPHRASE_WHAT, PASSPHRASE_WHY, PASSPHRASE_TODO, COPY_TITLE, COPY_WHAT, COPY_WHY, COPY_TODO, LOCK_TITLE, LOCK_WHAT, LOCK_WHY, LOCK_TODO, STOPPED_TITLE, STOPPED_WHAT, BOOT_WHY_READ_ONLY, NO_NEXT_TITLE, NO_NEXT, MOVED_TITLE, WORD_SIZE, WORD_MODEL, WORD_LINK, WORD_SERIAL, MOVED_WHY, MOVED_TODO, STOPPED_TODO, CHECKS_TITLE, CHECKS_WHY, CHECKS_TODO, GENERAL_TITLE, GENERAL_WHY, GENERAL_TODO, REPORT_TODO, REFUSED_TODO, RAW_FAILED_TITLE, RAW_TAIL, RAW_STDERR, EARLIER_TITLE, BTN_FOLLOW, EARLIER_UNKNOWN_TITLE, PART_TITLE,
+    DONE_PASSPHRASE, AFTER_FIRST, LOG_NO_HOLT_LOG, LOG_NO_FOLDER, LOG_NOT_READ, LOGS_CLOCK_SHORT, BTN_RESTART, BTN_POWER_OFF, BTN_RESTART_ANYWAY, BTN_SHOW_COMMANDS, BTN_LEAVE, DONE_KEYS, SCR_RESTART, RESTART_TITLE, RESTART_TEXT, BTN_WARNINGS, WARNINGS_KEY, WARNINGS_TITLE, RESTART_KEYS, DRY_DONE_KEYS, STICK_IN_TITLE, STICK_IN, OFF_FAILED_TITLE,
+    STOPPED_EARLY, STOPPED_BY_YOU, BTN_HELP, FAILURE_KEYS, POWER_OFF_TITLE, POWER_OFF_TEXT, NOT_STARTED, BAD_EVENTS, NO_END, NOT_ASKED, UNCLEAR, BTN_FIRST, ATTACHED_NO_RETRY,
+    STICK_GONE, BTN_NO_ENTRY, BTN_PASSPHRASE_AGAIN, HELP_KEYS, BOOT_TITLE, BOOT_WHY_UEFI, BOOT_TODO_UEFI, BOOT_WHY_BIOS, BOOT_TODO_BIOS, NO_ENTRY_TITLE, NO_ENTRY_TEXT, PASSPHRASE_TITLE_HELP, PASSPHRASE_WHAT, PASSPHRASE_WHY, PASSPHRASE_TODO, COPY_TITLE, COPY_WHAT, COPY_WHY, COPY_TODO, LOCK_TITLE, LOCK_WHAT, LOCK_WHY, LOCK_TODO, STOPPED_TITLE, STOPPED_WHAT, BOOT_WHY_READ_ONLY, NO_NEXT_TITLE, NO_NEXT, MOVED_TITLE, WORD_SIZE, WORD_MODEL, WORD_LINK, WORD_SERIAL, MOVED_WHY, MOVED_TODO, STOPPED_TODO, CHECKS_TITLE, CHECKS_WHY, CHECKS_TODO, GENERAL_TITLE, GENERAL_WHY, GENERAL_TODO, REPORT_TODO, REFUSED_TODO, RAW_FAILED_TITLE, RAW_TAIL, RAW_STDERR, EARLIER_TITLE, BTN_FOLLOW, EARLIER_UNKNOWN_TITLE,
 ];
 
 #[cfg(test)]
 mod tests {
     use super::*;
     use crate::text::Clean;
+
+    /// An own disk by what it held, as `disks::role` says it.
+    #[test]
+    fn an_own_disk_is_named_by_what_it_held() {
+        for (role, own) in [(ROLE_SYSTEM, "own system disk"), ("/srv", "own /srv disk"), ("/srv, /home", "own /srv, /home disk"), (ROLE_NOTHING, "own disk")] {
+            assert_eq!(own_disk_review("CT1000P3PSSD8", "lovelace", role, "22 Nov 2026"), format!("The CT1000P3PSSD8 is lovelace's {own}: anything saved on it after 22 Nov 2026 is lost."));
+            assert_eq!(
+                own_disk(1, "lovelace", role, "22 Nov 2026"),
+                format!("Old disk 1 is lovelace's {own}.  It will be erased and refilled from the 22 Nov 2026 backup: anything saved on it after that is lost.")
+            );
+        }
+        let both = [("CT1000P3PSSD8".to_string(), ROLE_SYSTEM.to_string()), ("ST8000VN004-2M2101".to_string(), ROLE_NOTHING.to_string())];
+        assert_eq!(
+            own_disks_review(&both, "lovelace", "22 Nov 2026"),
+            "Anything saved after 22 Nov 2026 on lovelace's own disks is lost: the CT1000P3PSSD8 (the system) and the ST8000VN004-2M2101 (nothing mounted from it)."
+        );
+    }
 
     #[test]
     fn every_string_is_clean_as_it_is() {
@@ -2303,6 +2475,10 @@ mod tests {
             offer("lovelace", "German", "de, nodeadkeys", "English (US)"),
             report_in_ram("/run/bko-rescue/reports/x"),
             stop_text("lovelace", true),
+            problem_title(MAY_RUN_TITLE),
+            may_run("bko-rescue-load-411-1", "no answer in 60 s"),
+            may_run_yet("lovelace", "bko-rescue-load-411-1"),
+            ASKING_SYSTEMD.to_string(),
             open_check("/dev/md/1"),
             open_stdin(412),
             row_cant_resize("/", Some("41.7 GB")),
@@ -2312,12 +2488,26 @@ mod tests {
             dry_done(92, Some(("184,233 files, 41.7 GB", 1))),
             token_tpm2("cryptroot"),
             log_on_stick_at("lovelace", "backotter/machines/x", "20261123T141812Z.log.gz"),
+            log_in_ram_short("/run/bko-rescue/restore-logs/20261123T141812Z.log.gz"),
             logs_clock("2000-01-01 00:03:12", "2026-11-23 14:18:12"),
             logs_clock("2000-01-01 00:03:12", "2000-01-01 00:03:12"),
-            earlier("lovelace", 4711),
+            earlier("lovelace", Some(4711)),
+            earlier("lovelace", None),
+            step_title("lovelace", true),
+            step_text("lovelace", true),
+            step_text("lovelace", false),
+            warned(1, false),
+            warned(1234, true),
+            warned_see(1),
+            warned_see(1234),
+            warned_more(1234),
+            step_elsewhere(true),
+            step_elsewhere(false),
+            go_on_there(4711),
+            restart_there(4711),
+            now_next(4711),
+            earlier_open("lovelace", 4711),
             earlier_unknown("lovelace"),
-            part_ended("lovelace", true, true),
-            part_ended("lovelace", false, false),
             old_disk(1, "Samsung SSD 870 EVO 500GB", "500 GB", ROLE_SYSTEM),
             shrink_text(true, "/", "465 GB", "445 GB", "4.3", Some("41.7 GB")),
             review_head("lovelace", Some("Debian 13"), None, "22 Nov 2026 02:00 CET", Some("61.2 GB"), false),
@@ -2349,6 +2539,19 @@ mod tests {
             only_copy_todo(Lack::OwnTree, None),
             comes_back_without("sdb2"),
             come_back_without(3),
+            only_copy_seed(None, false, "sdb2", None),
+            only_copy_seed(None, true, "sdb2", None),
+            only_copy_seed(Some(Lack::Hidden), false, "sdb2", Some("mount it elsewhere")),
+            only_copy_seed(Some(Lack::HiddenPart), false, "sdb2", None),
+            only_copy_seed(Some(Lack::OwnTree), false, "sdb2", None),
+            only_copy_seed(Some(Lack::Unknown), false, "sdb2", None),
+            only_copy_seed(Some(Lack::Unknown), true, "sdb2", None),
+            only_copy_seed_todo(false, false),
+            only_copy_seed_todo(true, false),
+            only_copy_seed_todo(true, true),
+            only_copy_seed_todo(false, true),
+            seed_comes_back_empty("sdb2", false),
+            seed_comes_back_empty("sdb2", true),
             only_copy_undated(Lack::Unmounted, "sdb2", Some("vfat"), Some("/data"), Some("the WDC WD20EFRX-68EUZN0 (sdb)"), None),
             only_copy_undated(Lack::Hidden, "sdb2", None, None, None, Some("mount it elsewhere")),
             only_copy_undated(Lack::HiddenPart, "sdb2", None, None, None, None),
@@ -2379,9 +2582,11 @@ mod tests {
             left_out_change("Old disk 2 (WDC WD20EFRX-68EUZN0)", None),
             left_out_change("Old disk 2 (WDC WD20EFRX-68EUZN0)", Some(&["nas/a".to_string()])),
             opens_disks(&["the system disk (CT1000P3PSSD8)".to_string(), "the /srv disk (WDC WD20EFRX-68EUZN0)".to_string()]),
+            own_disks_review(&[("CT1000P3PSSD8".to_string(), ROLE_SYSTEM.to_string()), ("WDC WD20EFRX-68EUZN0".to_string(), "/srv".to_string())], "lovelace", "22 Nov 2026"),
             headers_failed("x"),
             layout_from_stick("20 Nov 2026 03:00 CET"),
             snap_layout_failed("x"),
+            layout_not_back("French (AZERTY) (fr)", "an unknown layout"),
             layout_missing_since("1 Dec 2026 03:00 CET"),
             left_out_why(Some("stick_full"), Some(20 << 20), false),
             left_out_why(Some("system_too_big"), Some(70 << 20), false),

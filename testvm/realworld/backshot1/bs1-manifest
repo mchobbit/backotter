@@ -3488,7 +3488,10 @@ def relabeled_all(rel, a, b):
     leaves: any type of the policy's, which unlabeled_t isn't.  Under /boot,
     whose types are known, relabeled_boot's and two that no restore alone has
     changed: lost+found's own, and dosfs_t, which the kernel gives all of a
-    FAT (the ESP), where the baseline, taken with SELinux off, has no label."""
+    FAT (the ESP), where the baseline, taken with SELinux off, has no label.
+    What the policy wants no label on (<<none>>: /mnt/*/*, /media/*/*) is no
+    difference: a file without one lists none (xattrs), though getxattr(2)
+    alone would answer unlabeled_t for it."""
     types = label_types(a, b)
     if types is None:
         return False

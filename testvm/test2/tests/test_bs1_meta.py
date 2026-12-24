@@ -17,6 +17,7 @@ import struct
 import tempfile
 import unittest
 from pathlib import Path
+from unittest import mock
 
 if os.geteuid() == 0:
     raise unittest.SkipTest("BackShot1's tests don't run as root")     # as the others' (test_bs1_manifest.py)
@@ -352,6 +353,26 @@ class Known(Case):
         user = row(**{LABEL: label("unlabeled_t", "unconfined_u")})
         self.assertEqual(relabelled("usr/bin/x", r["lost"], user)[0], 1)
         self.assertEqual(relabelled("usr/bin/x", r["usr"], row(**{LABEL: b"usr_t"}))[0], 1)
+
+    def test_what_a_relabelling_boot_leaves_without_a_label(self):
+        """The policy's <<none>> paths, as the installer's leftovers of
+        nobara-44-20261221-070911: the kernel lists no label there, so they
+        are as they were.  An unlabeled_t it does list is a stored one."""
+        lost = label("unlabeled_t")
+        for listed, want in (([], "-"), (["user.x"], "user.x=" + base64.b64encode(b"1").decode())):
+            with mock.patch.object(M.os, "listxattr", lambda p, follow_symlinks: listed, create=True), \
+                    mock.patch.object(M.os, "getxattr", lambda p, n, follow_symlinks: lost if n == LABEL else b"1", create=True):
+                self.assertEqual(M.xattrs("mnt/sysroot/var"), want)
+        left = {"mnt/sysroot/var": row(DIR), "mnt/sysroot/var/lib/dnf/system-repo.lock": row(), "media/m/x": row()}
+        rc, out = self.compare({**left, "mnt/sysroot": row(DIR), M.RELABEL_MARK: row()}, {**left, "mnt/sysroot": row(DIR, **{LABEL: label("mnt_t")})})
+        self.assertEqual(rc, 0, out)
+        self.assertIn("xattrs: 1, of which unexpected: 0\n", out)
+        for rel in left:
+            for was, now in ((row(), row(**{LABEL: lost})), (row(**{LABEL: label("mnt_t")}), row(**{LABEL: lost})), (row(**{LABEL: label("mnt_t")}), row())):
+                with self.subTest(rel=rel, was=was, now=now):
+                    rc, out = self.compare({rel: was, M.RELABEL_MARK: row()}, {rel: now})
+                    self.assertEqual(rc, 1, out)
+                    self.assertIn(f"\nxattrs: {rel} (", out)
 
     def test_the_other_metadata_rules(self):
         """load's setfiles under /boot, btrfs's compression property and

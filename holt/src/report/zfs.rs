@@ -1875,8 +1875,10 @@ impl Here<'_> {
                 continue;
             };
             let m = members(p);
-            // (FreeBSD's dump drops a pool that is on those disks alone.)
-            if self.fam.is_some() && !m.iter().any(|n| elsewhere(n)) {
+            // (FreeBSD's dump drops a pool that is on those disks alone, but
+            // not one all inside GELI there: `freebsd::warn_split_pools`.)
+            let in_geli = m.iter().all(|n| n.ends_with(".eli"));
+            if self.fam.is_some() && !in_geli && !m.iter().any(|n| elsewhere(n)) {
                 continue;
             }
             if let Some((n, d)) = m.iter().find_map(|n| Some((n, on(n)?))) {

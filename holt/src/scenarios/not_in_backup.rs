@@ -2653,6 +2653,20 @@ fn a_pool_in_geli_is_said_by_its_providers_name() {
             .replace("sdk1", "ada1p1.eli")
             .replace("sdk", "ada1")
     );
+    // Beside a pool that is imported, and in GELI too: without the disk the
+    // dump would have that pool still, and load would refuse it.
+    let idle_one = zfs::pack::vdev(3 * MIB, &pool("tank", 888, 1, "ada1p1"));
+    let t = freebsd_disks(&[(BSD_UFS, &root)], &[(BSD_ZFS, &idle_one), (BSD_ZFS, &part)]);
+    t.file("/dev/ada1p2.eli", zfs::pack::vdev(2 * MIB, &pool("media", 555, 0, "ada1p2.eli")));
+    let r = imported("media", 555, "ada1p2.eli")
+        .with("geli list", "Geom name: ada1p2.eli\nState: ACTIVE\nEncryptionAlgorithm: AES-XTS\nKeyLength: 256\nFlags: AUTORESIZE\nProviders:\n1. Name: ada1p2.eli\nConsumers:\n1. Name: ada1p2\n")
+        .with("diskinfo /dev/ada1p2.eli", "/dev/ada1p2.eli\t4096\t2097152\t512\n");
+    let w = zfs_warning(&freebsd_dump(&t, r, &[]));
+    assert!(
+        offered(&w).is_empty()
+            && w.ends_with(" (ada1 can't be left out: ada1p2.eli is a device of the imported pool media)"),
+        "{w}"
+    );
     // A UFS made in it since, and swap.
     let mut fs = vdev.clone();
     let sb = 65536..65536 + 1376;

@@ -986,7 +986,7 @@ pub fn report_only(
                 return true;
             };
             let guid = label("pool_guid").and_then(Value::as_u64).map_or(String::new(), |g| format!(" (GUID {g})"));
-            sys.warn(format!("ZFS: {dev} has the labels of a pool {p}{guid}, and the pool {p} that is imported is on the disks left out: the dump has neither, so what the pool on {dev} holds isn't in the backup, and load makes nothing on {dev}; if it is another pool and holds data, import it under another name (`zpool import GUID NEWNAME`), then dump and back up again"));
+            sys.warn(format!("ZFS: {dev} has the labels of a pool {p}{guid}, and the pool {p} that is imported is on the disks left out: the dump has neither, so what the pool on {dev} holds isn't in the backup, and load makes nothing on {dev}; if it is another pool and holds data, import it under another name without mounting it (`zpool import -N GUID NEWNAME`), see that its datasets would hide no files of this system, mount them, then dump and back up again"));
             false
         })
         .map(|(n, c)| (n.clone(), c))

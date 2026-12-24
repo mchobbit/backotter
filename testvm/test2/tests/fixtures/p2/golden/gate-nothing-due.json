@@ -4,7 +4,7 @@
    "cell": "gate:bin:abi",
    "differ": [],
    "est": {
-    "gb": 0.0,
+    "gb": 0.5,
     "gm": 1.0,
     "src": "history:1",
     "wall_s": 100
@@ -33,7 +33,7 @@
    "cell": "gate:bin:static",
    "differ": [],
    "est": {
-    "gb": 0.0,
+    "gb": 0.5,
     "gm": 1.0,
     "src": "history:1",
     "wall_s": 100
@@ -62,7 +62,7 @@
    "cell": "gate:bin:version",
    "differ": [],
    "est": {
-    "gb": 0.0,
+    "gb": 0.5,
     "gm": 1.0,
     "src": "history:1",
     "wall_s": 100
@@ -91,7 +91,7 @@
    "cell": "gate:fork-root:restic",
    "differ": [],
    "est": {
-    "gb": 0.0,
+    "gb": 0.5,
     "gm": 1.0,
     "src": "history:1",
     "wall_s": 100
@@ -207,7 +207,7 @@
    "cell": "gate:holt",
    "differ": [],
    "est": {
-    "gb": 0.0,
+    "gb": 0.5,
     "gm": 1.0,
     "src": "history:1",
     "wall_s": 100
@@ -236,7 +236,7 @@
    "cell": "gate:loop:linux@chopin",
    "differ": [],
    "est": {
-    "gb": 0.05,
+    "gb": 0.5,
     "gm": 1.0,
     "src": "history:1",
     "wall_s": 100
@@ -265,7 +265,7 @@
    "cell": "gate:loop:linux@cinqcent",
    "differ": [],
    "est": {
-    "gb": 0.05,
+    "gb": 0.5,
     "gm": 1.0,
     "src": "history:1",
     "wall_s": 100
@@ -390,7 +390,7 @@
    "cell": "gate:loop:sparse@chopin",
    "differ": [],
    "est": {
-    "gb": 0.05,
+    "gb": 0.5,
     "gm": 1.0,
     "src": "history:1",
     "wall_s": 100
@@ -419,7 +419,7 @@
    "cell": "gate:loop:sparse@cinqcent",
    "differ": [],
    "est": {
-    "gb": 0.05,
+    "gb": 0.5,
     "gm": 1.0,
     "src": "history:1",
     "wall_s": 100
@@ -544,7 +544,7 @@
    "cell": "gate:selftest",
    "differ": [],
    "est": {
-    "gb": 0.0,
+    "gb": 0.5,
     "gm": 1.0,
     "src": "history:1",
     "wall_s": 100

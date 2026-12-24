@@ -3112,6 +3112,8 @@ class RunnerBlocks(unittest.TestCase):
             def __init__(self):
                 self.stdin, self.stdout, self.waited = mock.Mock(), mock.Mock(), False
                 self.stdout.readline = lambda: b"held\n"
+                self.beat = threading.Event()
+                self.stdin.write.side_effect = lambda b: self.beat.set()
 
             def wait(self, timeout=None):
                 self.waited = True
@@ -3120,11 +3122,10 @@ class RunnerBlocks(unittest.TestCase):
         with mock.patch.object(guest.subprocess, "Popen", lambda *a, **k: p):
             f = guest.FleetLock("chopin", "/w", "R", beat_s=0.01)
             self.assertTrue(f.take())
-            time.sleep(0.05)
+            self.assertTrue(p.beat.wait(60), "no heartbeat was sent")
             f.release()
         p.stdin.close.assert_called()
         self.assertTrue(p.waited)
-        self.assertTrue(p.stdin.write.called)
 
     def test_fleet_lock_sees_its_holder_go(self):
         class P:
@@ -3179,22 +3180,35 @@ class RunnerBlocks(unittest.TestCase):
 
     def test_a_released_fleet_lock_isnt_lost(self):
         class P:
+            """After "held" its ssh stays open until the release closes its stdin, and then ends."""
             def __init__(self):
                 self.stdin, self.stdout = mock.Mock(), mock.Mock()
-                self.lines = [b"held\n"]
-                self.stdout.readline = lambda: self.lines.pop(0) if self.lines else (time.sleep(0.02) or b"")
+                self.lines, self.reader = [b"held\n"], None
+                self.reading, self.closed = threading.Event(), threading.Event()
+                self.stdin.close.side_effect = self.closed.set
+                self.stdout.readline = self.line
+
+            def line(self):
+                if self.lines:
+                    return self.lines.pop()
+                self.reader = threading.current_thread()
+                self.reading.set()
+                self.closed.wait()
+                return b""
 
             def poll(self):
-                return 0
+                return 0 if self.closed.is_set() else None
 
             def wait(self, timeout=None):
-                pass
+                self.reader.join(60)      # so the reader sees the end before release() returns
+
         p = P()
         with mock.patch.object(guest.subprocess, "Popen", lambda *a, **k: p):
             f = guest.FleetLock("chopin", "/w", "R", beat_s=30)
             self.assertTrue(f.take())
+            self.assertTrue(p.reading.wait(60), "nothing reads the ssh's output")
             f.release()
-            time.sleep(0.1)
+            self.assertFalse(p.reader.is_alive(), "the reader hasn't seen the end")
             self.assertIsNone(f.lost())
 
     def test_fleet_lock_refused(self):

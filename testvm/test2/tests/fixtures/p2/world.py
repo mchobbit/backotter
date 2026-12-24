@@ -3,7 +3,7 @@ forks, both hosts' facts and a seeded ledger.  Nothing here touches a host or a 
 
     w = World(tmpdir)            the checkout: 47 SticTest checks, 92 HoltTest sources and 9
                                  variants, 13 gate cells, 100 guests, 7 images, with the real classes.json,
-                                 estimates.tsv, drive.py, affected.sh and ram-sizes.tsv
+                                 drive.py, affected.sh and ram-sizes.tsv, and estimates of its own
                                  (like=made(): the same, copied)
     w.facts()                    {host: facts}, as facts_host.py gives them
     w.ctx(rows, facts=..., **options)   a plan.Ctx
@@ -50,10 +50,10 @@ UEFI = set("aerynos alpinebsd debian13-stack fedora44-raid fedora44-uefi freebsd
 PLATS = words.PLATS
 # The checkout's files copied from the real tree; the last two are drive.py's host table.  No cell's
 # key may take one in whole: its golden would break with the next commit that edits the file
-# (test_world_real.py).
-REAL = ("testvm/stictest1/drive.py", "testvm/stictest1/README.md", "testvm/compare/affected.sh",
-        "testvm/holttest1d/ram-sizes.tsv", "testvm/test2/classes.json", "testvm/test2/estimates.tsv",
-        "testvm/hosts.json", "testvm/test2/t2lib/hosts.py")
+# (test_world_real.py).  estimates.tsv and the SticTest README aren't among them, as the goldens
+# print the estimates (World.make_estimates).
+REAL = ("testvm/stictest1/drive.py", "testvm/compare/affected.sh", "testvm/holttest1d/ram-sizes.tsv",
+        "testvm/test2/classes.json", "testvm/hosts.json", "testvm/test2/t2lib/hosts.py")
 UEFI.add("slackware15-uefi")
 NEW_GUESTS = set("endeavouros endeavouros-grub manjaro ubuntu26-luks chimera kinoite44 fedora44-raid ubuntu26-raid rocky10-raid5 freebsd15-mirror "
                  "omnios60 omnios60-mirror chimera-uefi chimera-zfs gentoo gentoo-systemd cachyos-zfs anduinos2 neon24 garuda biglinux vanilla3 oi2610 oi2610-bios pikaos4 pikaos4-luks proxmox9 proxmox9-mirror microos aeon ubuntu24-uefi ubuntu24-luks solus49 elementary8 elementary8-luks hardenedbsd15-zfs void-zbm void-zbm-enc freebsd15-geli-bios freebsd15-geli-ufs slackware15 slackware15-uefi".split())
@@ -404,8 +404,25 @@ class World:
         write(r, "testvm/test2/stic/flakes.json", json.dumps([{"guest": "ghostbsd26-zfs", "pattern": "ssh exit 255",
                                                                 "why": "fixture", "ref": "fixture"}]))
         write(r, "testvm/test2/stic/limits.json", json.dumps({"debian12": {"selinux": "AppArmor keeps no labels"}}))
+        self.make_estimates()
         git(r, "add", "-A")
         git(r, "commit", "-qm", "fixture world")
+
+    def make_estimates(self):
+        """estimates.tsv and the SticTest README's estimates: made-up figures, each from its cell's name
+        alone, so that a cell more changes no other's.  Every source is there: a check of a guest in
+        NEW_GUESTS has the README's figure only, and a HoltTest variant has none (the default)."""
+        secs = lambda name: 60 + int(H(name), 16) % 900
+        cells = [f"stic:{g}" for g in self.stic if g not in NEW_GUESTS]
+        for spec in (self.holt_spec(), self.guest_spec(), self.img_spec(), self.gate_spec()):
+            for n, e in sorted(spec["entries"].items()):
+                cells += [f"{spec['family']}:{n}{at}" for at in ([f"@{h}" for h in HOSTS] if e.get("per_host") else [""])]
+        rows = ["family\tcell\tgm\twall_s\tgb\tgb_disk\tsrc"]
+        for c in cells:
+            fam, s = c.split(":")[0], secs(c)       # (a gate layer runs no guest; it and a guest's update write)
+            rows.append(f"{fam}\t{c}\t{0 if fam == 'gate' else s / 60:.2f}\t{s}\t{0.5 if fam in ('gate', 'guest') else 0:.2f}\t-\tfixture")
+        write(self.repo, "testvm/test2/estimates.tsv", "\n".join(rows) + "\n")
+        write(self.repo, "testvm/stictest1/README.md", "Estimates (seconds; fixture):\n" + ", ".join(f"{g} {secs('README ' + g)}" for g in self.stic) + ".\n")
 
     @staticmethod
     def plan_text(name, change=None):

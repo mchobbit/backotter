@@ -1860,7 +1860,7 @@
    "cell": "holt:kdelinux",
    "differ": [],
    "est": {
-    "gb": 30.15,
+    "gb": 0.0,
     "gm": 1.0,
     "src": "history:1",
     "wall_s": 100
@@ -3556,7 +3556,7 @@
    "cell": "holt:vanilla3",
    "differ": [],
    "est": {
-    "gb": 28.94,
+    "gb": 0.0,
     "gm": 1.0,
     "src": "history:1",
     "wall_s": 100

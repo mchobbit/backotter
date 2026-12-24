@@ -598,25 +598,42 @@ impl Builder<'_> {
         its.peek().is_some() && its.all(|m| !m.read.iter().any(|p| p == at))
     }
 
-    /// Whether U, a btrfs subvolume, is one of `moved`, and ON, a mount of the
-    /// btrfs that would show it as well, was hidden, so that the backup has
-    /// others' files there, or may have been.
-    pub(crate) fn is_hidden_parent(&self, on: &shared::Mount, u: &Unlisted) -> bool {
+    /// Whether U, a btrfs subvolume, is one of `moved`, and the backup has others'
+    /// files where ON, a mount of the btrfs, would show it as well: ON was hidden,
+    /// or may have been, or another subvolume was mounted there.
+    pub(crate) fn isnt_read_by(&self, on: &shared::Mount, u: &Unlisted) -> bool {
         let is = |e: &Value, subvol: Option<&str>| {
             e.get_str("device") == Some(&u.device) && covered::subvol(e).as_deref() == subvol
         };
         let v = &self.layout.v;
+        let entries = v.arr_at(&["storage", "mounts"]);
         let is_unsure = |(i, e): (usize, &Value)| {
             target(e) == trim(&on.target) && is(e, Some(&on.subvol)) && in_doubt(v, i)
         };
+        let seen = self.hidden.seen_at(entries, &on.target);
         let by = self.hidden_by(&on.target, &u.device, Some(&on.subvol));
-        let mut all = v.arr_at(&["storage", "mounts"]).iter().enumerate();
-        let is_unsure = by.is_none() && all.any(is_unsure);
+        let is_others = by.is_some() || seen.is_some_and(|e| !is(e, Some(&on.subvol)));
+        let is_unsure = !is_others && entries.iter().enumerate().any(is_unsure);
         let mut its = self
             .moved
             .iter()
             .filter(|m| is(&m.entry, u.subvol.as_deref()));
-        its.any(|m| by.is_some() || m.guessed && is_unsure)
+        its.any(|m| is_others || m.guessed && is_unsure)
+    }
+
+    /// The mount points at and below which the backup doesn't have U, if that is a
+    /// btrfs subvolume that is one of `moved`, though another mount of the btrfs
+    /// shows it there: those of anything else that was mounted.
+    pub(crate) fn not_read_at(&self, u: &Unlisted) -> Vec<String> {
+        let is_it =
+            |e: &Value| e.get_str("device") == Some(&u.device) && covered::subvol(e) == u.subvol;
+        let moved = self.moved.iter().map(|m| &m.entry);
+        if !moved.clone().any(is_it) {
+            return Vec::new();
+        }
+        let others = self.layout.arr(&["storage", "mounts"]).iter();
+        let all = others.filter(|e| !is_it(e)).chain(moved);
+        all.map(|e| target(e).to_string()).collect()
     }
 
     /// Whether AT, where the backup has a btrfs subvolume through another mount

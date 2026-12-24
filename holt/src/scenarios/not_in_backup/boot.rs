@@ -561,6 +561,81 @@ fn one_isnt_left_to_a_hidden_mount_of_its_btrfs() {
     }
 }
 
+/// Nor to a mount of the whole btrfs that shows it where something else was mounted
+/// over it, or over its own mount there: the backup has nothing of it there.
+#[test]
+fn one_isnt_left_to_a_place_where_it_was_hidden() {
+    let t = machine();
+    let fstab = subvol_line("/", "/mnt/x");
+    let its = [('b', "/", "/mnt/x"), ('b', "/@b", "/srv")];
+    let (hid, at) = (('b', "/@b", "/mnt/x/@b"), "/mnt/x/@b");
+    let home = [('b', "/@b", "/home"), ('l', "/", "/home")];
+    for more in [
+        vec![hid, ('r', "/opt", at)],
+        vec![hid, ('t', "/", at)],
+        [&home[..], &[('r', "/opt", at)]].concat(),
+    ] {
+        let mounts = [&its[..], &more].concat();
+        let v = dump_with(&t, &(fstab.clone(), &mounts));
+        let sdl1 = more.contains(&home[1]).then_some("/home sds1");
+        let shown: Vec<&str> = sdl1
+            .into_iter()
+            .chain(["/mnt/x sdu1", "/srv sdu1"])
+            .collect();
+        // (An older dump has no word of a memory filesystem.)
+        let older = (more[1].0 != 't').then(|| unrecorded(&v));
+        for v in older.into_iter().chain([claimed(&v), v]) {
+            let b = plan(&v);
+            assert_eq!(mounts_of(&b), shown, "{more:?}");
+            let mut left = globs(&b);
+            left.retain(|g| g != "!/mnt/x/@b");
+            left.dedup();
+            assert_eq!(left, ["!/mnt/x/@b/**"], "{more:?}");
+            assert!(last_notes(&b).is_empty(), "{:#?}", b.notes);
+        }
+    }
+}
+
+/// Nor to one that fstab has where another subvolume was mounted: its files are
+/// in the backup at its own place only, and what was seen there is said to go
+/// onto fstab's.
+#[test]
+fn one_isnt_left_to_a_mount_that_was_another_subvolumes() {
+    let t = machine();
+    let what = "subvolume @b of the btrfs \"old\" on sdn1";
+    let by = "/dev/sdm1 (ext4 \"third\") mounted over it";
+    for (line, there, glob, says) in [
+        (
+            "/",
+            "/@b",
+            "!/boot/@b/**",
+            format!(
+                "sdn1: WARNING: its btrfs \"old\" gets files that aren't its own: what the backup has under /boot, of {what}, goes onto it"
+            ),
+        ),
+        (
+            "/@b",
+            "/",
+            "!/boot",
+            "sdn1: WARNING: its btrfs \"old\" is made anew with only part of the files it had, and whatever the target holds there is erased: it was mounted at /boot when the dump was made, so the backup has its files under /boot, but the restore mounts subvolume @b of sdn1 there (fstab's line for /boot), and they go onto that; to have them on it again, mount it elsewhere instead, then dump and back up again before restoring onto that disk, or copy them onto it afterwards".to_string(),
+        ),
+    ] {
+        let fstab = subvol_line(line, "/boot") + &subvol_line("/@b", "/srv");
+        let mounts = [
+            ('b', "/@b", "/srv"),
+            ('b', there, "/boot"),
+            ('b', "/@b", "/mnt/y"),
+            ('m', "/", "/srv"),
+        ];
+        let b = plan(&dump_with(&t, &(fstab, &mounts)));
+        assert_eq!(mounts_of(&b), ["/boot sdu1", "/mnt/y sdu1", "/srv sdt1"]);
+        assert_eq!(globs(&b), [glob]);
+        let back = back_at("/mnt/y", what, "/srv", by, "goes back onto sdm1");
+        assert_eq!(moved_notes(&b), [back]);
+        assert_eq!(warnings_of(&b), [says]);
+    }
+}
+
 /// A line that names no device the dump knows has what was mounted there last:
 /// that comes back there with its own files too, where the directory above was
 /// covered.  Where another disk was mounted over it at its place, that is the

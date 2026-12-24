@@ -292,8 +292,8 @@ struct Said {
     /// The open volumes `/` is on, each with its device.
     roots: Vec<(LuksOpen, Dev)>,
     fstab: Vec<crate::mounts::FstabEntry>,
-    /// fstab's device for `/`, if that is a mapping and `/` is on one of
-    /// ROOTS itself.
+    /// fstab's device for `/`, if that is a mapping, no LV that is here, and
+    /// `/` is on one of ROOTS itself.
     slash: Option<String>,
     /// crypttab's lines, and its name for each volume here, by UUID: the
     /// last line's.
@@ -4734,7 +4734,7 @@ impl<'a> Opener<'a> {
                 let names = self.line_names(said, t, l, d);
                 names[..3].iter().flatten().any(|n| n == name)
             };
-            (root == Self::node(name) || at.is_some_and(|d| self.holds_root(&d)))
+            (root == Self::node(name) || at.is_some_and(|d| self.boots_from(&d)))
                 && said.roots.iter().any(gives)
         })
     }
@@ -4923,10 +4923,12 @@ impl<'a> Opener<'a> {
             let map = self.dev(&Self::node(&l.name));
             map.is_some_and(|d| self.holds_root(d))
         };
+        // (`/` may be on an LV as well: its btrfs has another device there.)
+        let lv = |spec: &str| self.dev(spec).is_some_and(|d| d.ty != "crypt");
         let slash = fstab
             .iter()
             .find(|e| e.file == "/" && e.spec.starts_with("/dev/mapper/"))
-            .filter(|_| roots.iter().any(on_it));
+            .filter(|e| !lv(&e.spec) && roots.iter().any(on_it));
         let mut said = Said {
             slash: slash.map(|e| e.spec.clone()),
             fstab,
@@ -5352,14 +5354,19 @@ impl<'a> Opener<'a> {
 
     /// Whether the kernel command line LINE may boot the installed system: its
     /// `root=` isn't on another volume, or a mapping that isn't what it calls
-    /// the one `/` is on.
+    /// the one `/` is on.  A seed of the root's btrfs is another volume.
     fn boots(&self, said: &Said, line: &str) -> bool {
         let root = parse::cmdline_root(line).unwrap_or_default();
         let (its, others): (Vec<_>, Vec<_>) = parse::cmdline_luks_names(line)
             .into_iter()
             .partition(|(_, n)| Self::node(n) == root);
         if !its.is_empty() {
-            return its.iter().any(|(uuid, _)| said.on_root(uuid));
+            let seed = |l: &LuksOpen| {
+                let map = self.dev(&Self::node(&l.name));
+                map.is_some_and(|d| self.is_seed(d))
+            };
+            let mut roots = said.roots.iter().filter(|(l, _)| !seed(l));
+            return roots.any(|(l, _)| its.iter().any(|x| x.0 == l.uuid));
         }
         let tags = ["UUID=", "LABEL=", "PARTUUID=", "PARTLABEL="];
         let tagged = tags.iter().any(|k| root.starts_with(k));
@@ -5371,12 +5378,18 @@ impl<'a> Opener<'a> {
             || !ours
                 && self
                     .resolve_spec(&root)
-                    .is_some_and(|d| self.holds_root(&d))
+                    .is_some_and(|d| self.boots_from(&d))
     }
 
     /// Whether `/` is on D itself, with no layer between.
     fn holds_root(&self, d: &Dev) -> bool {
         self.mounted.as_ref().is_some_and(|r| self.is_on(r, d))
+    }
+
+    /// Whether the installed system boots with its `root=` on D: `/` is on D
+    /// itself, and D is no seed of its btrfs, which Linux mounts by itself.
+    fn boots_from(&self, d: &Dev) -> bool {
+        self.holds_root(d) && !self.is_seed(d)
     }
 
     /// Whether ROOT is on D itself, with no layer between: D may be any device

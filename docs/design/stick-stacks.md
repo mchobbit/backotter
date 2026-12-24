@@ -615,7 +615,8 @@ Review fixes (2026-12-08, after f676ca61's two reviews):
   the btrfs root).  Under a wrong name another disk's files are backed
   up as the machine's: a volume gets only a name that is certain, and
   else stays `luks-<UUID>`.  The volume `/` is on, known by where `/`
-  was found, has fstab's name for `/`.  Where fstab has a tag there, it
+  was found, has fstab's name for `/`, if that is no LV that `/` is on
+  as well (a btrfs on both).  Where fstab has a tag there, it
   is called as crypttab has it by a tag, then as the configuration has
   (grub's defaults, /etc/kernel/cmdline, /etc/default/limine), then an
   entry or Limine's line that boots it, then crypttab by /dev/sda2, and
@@ -626,7 +627,8 @@ Review fixes (2026-12-08, after f676ca61's two reviews):
   path of its, as these open no other volume: the kernel numbers
   /dev/sda2 as it finds the disks, on the stick maybe in another order.
   One whose `root=` is /dev/mapper/NAME doesn't boot the system where it
-  calls the volume `/` is on otherwise.  /etc/default/limine isn't read
+  calls the volume `/` is on otherwise, nor does one with its `root=` on
+  a seed device of the root's btrfs.  /etc/default/limine isn't read
   at boot and may be left over: it doesn't give a volume here a name that
   an entry or a comment has for another, or crypttab for a disk that is
   gone, nor one where the entries that boot the system have another.

@@ -8638,6 +8638,169 @@ fn a_cryptdevice_path_names_neither_volume_of_a_root_on_two() {
     }
 }
 
+/// F with vg0's LV root, a device of the btrfs FS1, on vdb2 while LVM has it
+/// active.  DISKS: the lsblk command that shows the disks.
+fn with_vg0_root(f: Fake, disks: &str) -> Fake {
+    let lv = "/dev/mapper/vg0-root";
+    let pv = n("/dev/vdb2", "part", "LVM2_member").uuid("");
+    let active = pv.clone().kid(n(lv, "lvm", "btrfs").uuid("FS1"));
+    let [pv, active] = [pv, active].map(|n| n.json().compact());
+    let lvs = DATA_LV.replace("data", "root");
+    f.words(&["vgs", "--reportformat"], Out::text(&lvm_vgs()))
+        .words(&["lvs", "--reportformat"], Out::text(&lvs))
+        .words(&["vgchange"], Out::text(""))
+        .on(
+            &["vgchange", "-ay"],
+            vec![
+                Effect::Node(lv.into()),
+                Effect::Edit(disks.into(), pv.clone(), active.clone()),
+            ],
+        )
+        .on(
+            &["vgchange", "-an"],
+            vec![
+                Effect::Gone(lv.into()),
+                Effect::Edit(disks.into(), active, pv),
+            ],
+        )
+}
+
+/// The names the open gives the LUKS volumes of a machine with `/` on a btrfs
+/// of two devices: the first in L1 on vda2, a seed if SEED, and its own on
+/// vdb2, in L2, or if LV in vg0's root.  FILES are in `/`, ENTRIES on the ESP.
+fn names_on_two(
+    seed: bool,
+    lv: bool,
+    files: &[(&str, &str)],
+    entries: &[(&str, &str)],
+) -> Vec<String> {
+    let disks = lsblk_key(&["/dev/vda", "/dev/vdb"]);
+    let part = |dev: &str, fstype: &str, uuid: &str| n(dev, "part", fstype).uuid(uuid);
+    let luks = |dev: &str, uuid: &str| part(dev, "crypto_LUKS", uuid).set("fsver", "2");
+    let own = if lv {
+        part("/dev/vdb2", "LVM2_member", "")
+    } else {
+        luks("/dev/vdb2", L2)
+    };
+    let bare = Out::text(&tree(&[
+        n("/dev/vda", "disk", "")
+            .kid(part("/dev/vda1", "vfat", "E1"))
+            .kid(luks("/dev/vda2", L1)),
+        n("/dev/vdb", "disk", "").kid(own),
+    ]));
+    let top = format!("{WORK}/top-FS1");
+    let mut f = Fake::new()
+        .exact(&lsblk_key(&[]), bare.clone())
+        .exact(&disks, bare.clone())
+        .words(
+            &["luksDump", "--dump-json-metadata"],
+            Out::text(luks_json()),
+        )
+        .words(&["cryptsetup", "open"], Out::text(""))
+        .on(
+            &["cryptsetup", "close"],
+            vec![Effect::Answer(disks.clone(), bare)],
+        )
+        .text(
+            &["btrfs", "subvolume", "get-default", &top],
+            "ID 5 (FS_TREE)\n",
+        )
+        .text(&["btrfs", "subvolume", "list", "-q", &top], "")
+        .text(&["btrfs", "inspect-internal", "rootid", ALT], "5\n")
+        .content("/dev/vda1", entries);
+    for dev in ["/dev/vda2", "/dev/vdb2", "/dev/mapper/vg0-root"] {
+        f = f.content(dev, &[("etc/os-release", "ID=arch\n"), ("efi/.k", "")]);
+        f = f.content(dev, files);
+    }
+    f = on_disk(with_vg0_root(f, &disks), "/dev/vda1", "/dev/vda");
+    let of = if seed { "SEED" } else { "FS1" };
+    let generation = if seed { 10 } else { 23 };
+    let both = [(1, of), (2, "FS1")];
+    let on = &both[..2 - usize::from(seed)];
+    let [luks1, luks2] = [L1, L2].map(|l| format!("luks-{l}"));
+    let first = [luks1.as_str(), "base"];
+    let second = if lv {
+        ["vg0-root"; 2]
+    } else {
+        [luks2.as_str(), "root"]
+    };
+    let volumes = [("/dev/vda2", of, first), ("/dev/vdb2", "FS1", second)];
+    for (dev, uuid, names) in volumes {
+        for name in names {
+            let map = format!("/dev/mapper/{name}");
+            let is = format!(r#""name":"{dev}""#);
+            let kid = n(&map, "crypt", "btrfs").uuid(uuid).json().compact();
+            let with = format!(r#"{is},"children":[{kid}]"#);
+            f = on_disk(f, &map, &dev[..8]).on(
+                &["cryptsetup", "open", &format!("{dev} {name}")],
+                vec![Effect::Edit(disks.clone(), is, with)],
+            );
+        }
+    }
+    for a in first {
+        for b in second {
+            let [a, b] = [a, b].map(|name| format!("/dev/mapper/{name}"));
+            let devs = [
+                (a.as_str(), of, 1, generation, on),
+                (b.as_str(), "FS1", 2, 23, &both[..]),
+            ];
+            f = seeded_devs(f, &[&a, &b], &devs);
+        }
+    }
+    let (c, v) = open(&f, &opts(&["vda", "vdb"], &[("any", "/run/k")]));
+    if c != 0 {
+        return vec![refusal(&v).1];
+    }
+    assert_eq!(super::close(&f, STATE).0, 0);
+    all_closed(&f, &["/dev/vda", "/dev/vdb"]);
+    let opened = v.get_arr("opened").unwrap().iter();
+    opened
+        .filter(|o| o.get_str("kind") == Some("luks"))
+        .map(|o| o.get_str("name").unwrap().to_string())
+        .collect()
+}
+
+/// A LUKS volume that a device of the root's btrfs is in has a name of its
+/// own, also where that is a seed (QA 57+66).  Beside an LV that `/` is on as
+/// well it got that one's name, by fstab's line for `/`, and nothing opened.
+/// And an entry of the days before the btrfs was built on the seed boots that
+/// by itself: it gave the seed's volume a name.
+#[test]
+fn a_volume_beside_the_one_fstab_has_for_the_root_keeps_its_name() {
+    let mut wrong = Vec::new();
+    let fstab = |dev: &str| format!("{dev} / btrfs defaults 0 0\nUUID=E1 /efi vfat defaults 0 2\n");
+    let on_lv = fstab("/dev/mapper/vg0-root");
+    let tab = format!("base UUID={L1} none luks\n");
+    for seed in [false, true] {
+        let files = [("etc/fstab", on_lv.as_str()), ("etc/crypttab", &tab)];
+        let names = names_on_two(seed, true, &files, &[]);
+        if names != ["base"] {
+            wrong.push(format!("on an LV, {seed}: {names:?}"));
+        }
+    }
+    let entry = |line: &str| format!("title Arch\noptions {line} rw\n");
+    let both = format!("rd.luks.name={L1}=base rd.luks.name={L2}=root");
+    let by_tag = fstab("UUID=FS1");
+    for (old, own) in [
+        ("UUID=SEED", "UUID=FS1"),
+        ("/dev/mapper/root", "/dev/mapper/root"),
+    ] {
+        let entries = [
+            entry(&format!("rd.luks.name={L1}=root root={old}")),
+            entry(&format!("{both} root={own}")),
+        ];
+        let entries = [
+            ("loader/entries/a.conf", entries[0].as_str()),
+            ("loader/entries/b.conf", &entries[1]),
+        ];
+        let names = names_on_two(true, false, &[("etc/fstab", &by_tag)], &entries);
+        if names != ["base", "root"] {
+            wrong.push(format!("{old}: {names:?}"));
+        }
+    }
+    assert_eq!(wrong, Vec::<String>::new());
+}
+
 #[test]
 fn a_boot_filesystem_s_line_may_have_a_slash_at_its_end() {
     // mount takes `/boot/` for /boot: the loader entry that names the

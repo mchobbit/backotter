@@ -1568,8 +1568,10 @@ class Planner:
         """What HEAD has of bko-rescue's program and host H's rescue-bin's bko-rescue hasn't, in words, or
         None: nothing but comments, test code and version lines, or a bko-rescue newer than HEAD.  (A round
         may ship it all the same: rescue_check asks only what bko-holt it goes with.)"""
+        return self._rescue_behind((((self.ctx.facts.get(h) or {}).get("rescue_bin") or {}).get("commits") or {}).get(plat))
+
+    def _rescue_behind(self, rc):
         git, head = self.ctx.git, self.ctx.head
-        rc = (((self.ctx.facts.get(h) or {}).get("rescue_bin") or {}).get("commits") or {}).get(plat)
         if rc not in self._behind:
             self._behind[rc] = None
             if rc and git.rev(rc):
@@ -1590,12 +1592,9 @@ class Planner:
         """Why +rescue CELL can tell nothing new of host H's rescue-bin's bko-rescue, which rescue/ has moved on
         from (rescue_behind), or None: its newest run of just what it would run now failed (a FAIL that the
         harness, the judge, the guest or the image may have caused, changed since, another run can answer), or
-        what drives bko-rescue in the run (the files its entry has and the +img cell's hasn't: the launcher, the
-        driver) has changed since too, and its newest run was no PASS with them as they are."""
-        v, name = View(cell, "holt"), f"{plat}/bko-rescue"
-        rows = (self.bin_rows().get(("holt", name, f"sha256:{self.rescue_bin_of(h, plat)}")) or {}).get(cell) or ()
-        rows, res = [r for r in rows if r.get("kind") == "run"], self.resolve(v, h)
-        made = {f"rescuer/{n}" for n in self.holt_prep(v.name)}
+        what drives it has changed since too (rescue_moved)."""
+        v, hexd = View(cell, "holt"), self.rescue_bin_of(h, plat)
+        res, made = self.resolve(v, h), {f"rescuer/{n}" for n in self.holt_prep(v.name)}
 
         def differ(r, now):
             return {n for g, n, a, b in self.name_diffs(r["inputs"], now.inputs, [g for g in HARD if g != "bin"])} if now else set()
@@ -1603,11 +1602,22 @@ class Planner:
         def as_now(r):      # (each host makes its own of the one-time rescuers: one is held to the disk of the host that ran)
             return res is not None and r["inputs"]["bin"].get(f"{plat}/bko-holt") == "code:" + self.tree_holt_code() \
                 and not differ(r, res) - made and not differ(r, self.resolve(v, r.get("host"))) & made
-        last = next((r for r in rows if pass_like(r) or as_now(r)), None)
+        last = next((r for r in self.rescue_runs(cell, plat, hexd) if pass_like(r) or as_now(r)), None)
         if last and last.get("verdict") == "FAIL" and self.own_fail(v, last):
             return f"its newest run of these two binaries, with all else as it is now, is a FAIL ({last.get('id')})"
-        sf, rc = self.ctx.specs.get("holt"), self.ctx.facts[h]["rescue_bin"]["commits"][plat]
-        own, img = (keys._list(sf.entry(v.name, x).get("harness")) for x in ("rescue", "img"))
+        return self.rescue_moved(cell, plat, hexd, self.ctx.facts[h]["rescue_bin"]["commits"][plat])
+
+    def rescue_runs(self, cell, plat, hexd):
+        """+rescue CELL's runs of the bko-rescue whose sha256 is HEXD, newest first."""
+        return [r for r in (self.bin_rows().get(("holt", f"{plat}/bko-rescue", f"sha256:{hexd}")) or {}).get(cell) or ()
+                if r.get("kind") == "run"]
+
+    def rescue_moved(self, cell, plat, hexd, rc):
+        """Why +rescue CELL's run of the bko-rescue HEXD, which is commit RC's, would pair it with what it wasn't
+        made for, or None: what drives bko-rescue in the run (the files its entry has and the +img cell's hasn't:
+        the launcher, the driver) has changed since RC, and its newest run was no PASS with them as they are."""
+        sf, name, rows = self.ctx.specs.get("holt"), keys.Cell(cell).name, self.rescue_runs(cell, plat, hexd)
+        own, img = (keys._list(sf.entry(name, x).get("harness")) for x in ("rescue", "img"))
         moved = sorted(self.changed_paths(rc, {}, [p for p in own if p not in img]))
         now = {p: f"sha256:{self.ctx.src.sha256(p)}" for p in moved}
         was = rows[0] if rows else None
@@ -2569,8 +2579,9 @@ class Planner:
         if cell is None:
             return out
         # How to test it: the cell drives rescue-bin's bko-rescue with the checkout's bko-holt, where a round would
-        # ship the two; a run by hand, the pinned image's own two, which can't answer their own FAIL.  A rebuild
-        # takes what rescue-bin and holt-bin have, so for one that failed: the same again until they are refreshed.
+        # ship the two; a run by hand, the pinned image's own two (with this checkout's launcher: rescue_moved),
+        # which can't answer their own FAIL.  A rebuild takes what rescue-bin and holt-bin have: the same again, or
+        # two that nothing has tested, until they are refreshed and the cell has passed with them.
         out["canary"], here = cell, self.tree_holt_code()
         up = [h for h in self.ctx.hosts if h in self.ctx.facts]
         runs = [h for h in up if self.rescue_bin_of(h, plat) and not self.rescue_unfit(h, plat)
@@ -2580,15 +2591,16 @@ class Planner:
             out["command"] = self.cell_command(cell) + (f" --hosts {','.join(have)}" if len(have) < len(up) else "")
             return out
         lanes, at = f"stick/img-lanes.sh {plat}", self.ctx.head if self.holt_from() else "COMMIT"
-        ways = [] if own_bad else [f"HT_VARIANT=rescue ht1.sh {cell[5:].split('+')[0]} by hand, on the pinned image's own"
-                                   " (testvm/holttest1d/README.md)"]
-        if own_bad or bad:
-            ways.append(self.cell_command(cell)
-                        + ("" if runs else f" once rescue-bin is refreshed ({rescue_refresh(at, ' ' + plat)})")
-                        + (f", then stick/img-refresh-holt.sh {at} {here} {plat} and" if code != here else ", then")
-                        + f" {lanes} to rebuild the image")
-        else:
-            ways.append(f"rebuild the image ({lanes})")
+        rc, ways = im.get("rescue_commit"), []
+        if not own_bad and not (self._rescue_behind(rc) and self.rescue_moved(cell, plat, hexd, rc)):
+            ways.append(f"HT_VARIANT=rescue ht1.sh {cell[5:].split('+')[0]} by hand, on the pinned image's own"
+                        " (testvm/holttest1d/README.md)")
+        passed = runs and all(self.binary_state([("holt", f"{plat}/bko-rescue", f"sha256:{self.rescue_bin_of(h, plat)}")],
+                                                lambda r: r["inputs"]["bin"].get(holt) == f"code:{here}")[0] in ok for h in runs)
+        ways.append(("" if passed else self.cell_command(cell)
+                     + ("" if runs else f" once rescue-bin is refreshed ({rescue_refresh(at, ' ' + plat)})") + ", then ")
+                    + (f"stick/img-refresh-holt.sh {at} {here} {plat} and " if code != here else "")
+                    + f"{lanes} to rebuild the image")
         out["command"] = ", or ".join(ways)
         return out
 

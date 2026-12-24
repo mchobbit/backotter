@@ -3734,9 +3734,11 @@ two (rescue-bin's bko-rescue is the pin's too until the next refresh):
   openbsd8, omnios60 and dragonfly6, which each host makes with an ID of its
   own, count as changed only when the disk of the host that ran it has), or
   its launcher, bko-store or driver has changed since as well, and the two
-  haven't passed with it as it is.  An image that carries that pair then needs the refresh and after it
-  a rebuild (which alone would take the same bko-rescue again) or, where the
-  pair hasn't failed, a run by hand.
+  haven't passed with it as it is.  An image that carries that pair then needs
+  the refresh, a PASS of the cell and a rebuild (which alone would take the
+  same bko-rescue again) or, where its own two haven't failed and the launcher
+  and driver haven't moved on with rescue/ (by hand too the image gets the
+  checkout's launcher), a run by hand.
 - The launcher and bko-store are the checkout's, as the next image's;
   rustic-bko is the pinned image's.
 - The row (rows_holt.py) has both sha256s as the image gave them once they
@@ -3770,8 +3772,10 @@ ImgTest2 child).
 `refuse:bko-rescue`).  An image built from 2026-12-24 on (its file name's
 day; `holt.rescue.images_from`) needs a PASS of its platform's +rescue cell
 with its own bko-rescue and its own bko-holt together: without one it isn't
-run, and the plan names the command (for one whose own two failed and that no
-cell can run again: the refresh, the cell, the rebuild).  The image's own
+run, and the plan names the command.  That is the cell; or, where no cell can
+run the image's own two, a run by hand, if that can still tell something
+(above), or the way to a new image: rescue-bin's refresh if the cell waits
+for it, the cell unless its two have passed, the rebuild.  The image's own
 two are judged first: their newest run decides, and only where they have none
 does a FAIL of that bko-rescue with another bko-holt refuse the image.  Each
 host's image is judged by itself, and one refused refuses the cell.  Three
@@ -3788,9 +3792,10 @@ host's image (`refuse:bko-rescue` SKIP for the first) and the report say
 So the published images of 2026-12-17 still run, and say the first.  No cell
 runs their bko-rescue any more: rescue-bin still has it, but holt/ has moved
 on, and the refresh replaces it.  Only a run by hand on their own two would
-speak for them.  Their bko-holt is older than the fixes RT14's runs led to
-(the disk chooser on the BSDs and illumos, Haiku's restart), so it is
-expected to fail there, and that row would refuse them.
+speak for them, and the plan names none: rescue/ and the launchers have moved
+on since, and their bko-holt is older than the fixes RT14's runs led to (the
+disk chooser on the BSDs and illumos, Haiku's restart), so it is expected to
+fail there, and that row would refuse them.
 
 **For a new image,** then: HoltTest2, `img-refresh-holt.sh` and
 `img-refresh-rescue.sh`, the +rescue cells (step 6 of "The first image round

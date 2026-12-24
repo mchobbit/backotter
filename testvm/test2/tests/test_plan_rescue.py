@@ -614,7 +614,59 @@ class RescueBinary(T.ImgCase):
         self.w.edit("holt/src/load/exec.rs", "// changed\n", commit=True)
         p, c = self.img(self.rest(im), im, rescue_commit=base)
         self.assertEqual(c.status, "due")
-        self.assertIn("run HT_VARIANT=rescue ht1.sh netbsd11 by hand", next(n for n in p.notes if n.startswith("bko-rescue untested")))
+        self.assertIn(f"run {self.HAND}, or {self.fresh()}{self.holt_bin()}{self.LANES}", next(n for n in p.notes if n.startswith("bko-rescue untested")))
+
+    CELL, LANES = "t2 HoltTest2 netbsd11+rescue", "stick/img-lanes.sh netbsd to rebuild the image"
+    HAND = "HT_VARIANT=rescue ht1.sh netbsd11 by hand, on the pinned image's own (testvm/holttest1d/README.md)"
+
+    def fresh(self):
+        return f"{self.CELL} once rescue-bin is refreshed ({plan.rescue_refresh(self.w.head(), ' netbsd')}), then "
+
+    def holt_bin(self):
+        return f"stick/img-refresh-holt.sh {self.w.head()} {self.holt_code()} netbsd and "
+
+    def test_the_way_out_for_an_image_whose_own_two_have_no_run(self):
+        """A rebuild takes rescue-bin's bko-rescue: the image's again until that is refreshed, and then one that wants a PASS."""
+        im, base = self.images(day=NEW), self.w.head()
+        hexd = self.w.images(tag="i2")["netbsd"]["bins"]["bko-rescue"]
+
+        def command(*rows, **kw):
+            c = self.img(self.rest() + list(rows), im, **kw)[1]
+            self.assertEqual((c.status, c.binaries["bko-rescue"]["canary"]), ("not-runnable", "holt:netbsd11+rescue"))
+            return c.binaries["bko-rescue"]["command"]
+
+        def ran(holt, **kw):            # rescue-bin's, once refreshed, with bko-holt HOLT
+            return self.rescue_row("netbsd", dict(im["netbsd"], bins=dict(im["netbsd"]["bins"], **{"bko-rescue": hexd})), holt=holt, **kw)
+        # holt/ as the image has it: rescue-bin refreshed, its cell not run yet, passed, failed
+        here = "code:" + self.holt_code()
+        self.assertEqual(command(rescue="i2"), f"{self.HAND}, or {self.CELL}, then {self.LANES}")
+        self.assertEqual(command(ran(here), rescue="i2"), f"{self.HAND}, or {self.LANES}")
+        for row in (ran(here, verdict="FAIL"), ran(OTHER)):
+            self.assertEqual(command(row, rescue="i2"), f"{self.HAND}, or {self.CELL}, then {self.LANES}")
+        # holt/ has moved on, and rescue-bin hasn't: no round ships the two
+        self.w.edit("holt/src/load/exec.rs", "// changed\n", commit=True)
+        self.assertEqual(command(rescue_commit=base), f"{self.HAND}, or {self.fresh()}{self.holt_bin()}{self.LANES}")
+        self.assertEqual(command(rescue="i2"), f"{self.HAND}, or {self.CELL}, then {self.holt_bin()}{self.LANES}")
+        self.assertEqual(command(ran("code:" + self.holt_code()), rescue="i2"), f"{self.HAND}, or {self.holt_bin()}{self.LANES}")
+
+    def test_no_run_by_hand_where_the_launcher_moved_on_with_rescue(self):
+        """By hand the image's bko-rescue gets this checkout's launcher too, the pairing that the cell is refused for."""
+        im, base = self.images(day=NEW), self.w.head()
+
+        def command(*rows, im=im, **kw):
+            return self.img(self.rest() + list(rows), im, **kw)[1].binaries["bko-rescue"]["command"]
+        self.w.edit("stick/bsd/console", "# changed\n", commit=True)
+        self.assertEqual(command(rescue="i2"), f"{self.HAND}, or {self.CELL}, then {self.LANES}")       # (rescue/ goes with it as it is)
+        self.w.edit("rescue/src/main.rs", "fn main() { new() }\n", commit=True)
+        self.assertEqual(command(rescue_commit=base), self.fresh() + self.LANES)
+        self.assertEqual(command(rescue="i2"), f"{self.CELL}, then {self.LANES}")                       # (refreshed, the image not yet)
+        # one that another bko-holt's run has passed with the launcher as it is goes with it; one of no known commit may
+        ok = self.rescue_row("netbsd", im["netbsd"], holt=OTHER)
+        ok["inputs"]["harness"]["stick/bsd/console"] = "sha256:" + plan.carry.sha256_bytes(b"# changed\n")
+        self.assertTrue(command(ok, rescue="i2").startswith(self.HAND))
+        no = copy.deepcopy(im)
+        no["netbsd"]["rescue_commit"] = None
+        self.assertTrue(command(im=no, rescue="i2").startswith(self.HAND))
 
     def test_the_way_out_of_a_fail_of_the_images_own_two(self):
         """rescue-bin has the image's bko-rescue still, and rescue/ has moved on.  The cell doesn't run it, by hand it would

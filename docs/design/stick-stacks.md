@@ -622,10 +622,15 @@ Review fixes (2026-12-08, after f676ca61's two reviews):
   path of its, as these open no other volume: the kernel numbers
   /dev/sda2 as it finds the disks, on the stick maybe in another order.
   No other volume gets that name, whatever crypttab or an old entry has.
-  Another is called as crypttab has it, else as the first line with its
-  UUID, a comment's last.  One name never goes to two: a system copied
-  to another disk keeps its names, so where `luks-<UUID>` is another
-  volume's, the one with that UUID is opened as `bko-luks-<UUID>`.
+  Another is called as crypttab has it, else as the configuration has.
+  An entry may be old, or another system's: its name counts only where
+  neither crypttab (but for a `nofail` line) nor the configuration has
+  it for another volume, nor an earlier line another for this one; a
+  comment's, only where crypttab has a mapping of that name as well;
+  Limine's, never.  One name never goes to two: a system copied to
+  another disk keeps its names, so where `luks-<UUID>` is another
+  volume's, or may be, the one with that UUID is opened as
+  `bko-luks-<UUID>`.
 - Roots: a btrfs root inside another (nspawn, containers) is content; with
   several ZFS boot environments at `/` and no bootfs, the canmount=on one;
   other boot environments' children are left unmounted and listed.

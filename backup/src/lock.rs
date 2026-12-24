@@ -83,6 +83,19 @@ pub fn take(dir: &Path, file: &str) -> Result<Option<Lock>, String> {
     }
 }
 
+/// Whether FREE holds within 10 s: a program that another test is starting
+/// has a copy of each open file, and so of a lock, until its exec.
+#[cfg(test)]
+pub fn soon(free: impl Fn() -> bool) -> bool {
+    for _ in 0..1000 {
+        if free() {
+            return true;
+        }
+        std::thread::sleep(std::time::Duration::from_millis(10));
+    }
+    false
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -98,7 +111,7 @@ mod tests {
         // Another open file description: held.
         assert!(take(&d, LOCK_FILE).unwrap().is_none());
         drop(a);
-        assert!(take(&d, LOCK_FILE).unwrap().is_some());
+        assert!(soon(|| take(&d, LOCK_FILE).unwrap().is_some()));
     }
 
     #[test]

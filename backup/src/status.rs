@@ -795,8 +795,9 @@ mod tests {
         );
         // Asking took nothing: the next run gets the lock.
         drop((held, log));
-        assert_eq!(holder(), None);
-        assert!(lock::take(&locks, lock::LOCK_FILE).unwrap().is_some());
+        assert!(lock::soon(|| holder().is_none()));
+        let next = || lock::take(&locks, lock::LOCK_FILE).unwrap();
+        assert!(lock::soon(|| next().is_some()));
     }
 
     /// Only the damage of the repository set up now stops the runs: a

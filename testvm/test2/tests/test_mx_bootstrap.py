@@ -997,11 +997,22 @@ class GuestChecks(Tmp):
 
     def test_boot_done(self):
         exe(self.bin / "sleep", "#!/bin/sh\nexit 0\n")
-        for level, ps, want in (("N 5", "init [5]\\n/usr/sbin/sshd -D\\n", 0), ("N 5", "/bin/sh /etc/init.d/rc 5\\n", 1),
-                                ("N 2", "init [2]\\n", 1), ("unknown", "init\\n", 1)):
-            exe(self.bin / "runlevel", f"#!/bin/sh\necho '{level}'\n")
-            exe(self.bin / "ps", f"#!/bin/sh\nprintf '{ps}'\n")
-            self.assertEqual(self.run_check(self.guest("BOOT_DONE"))[0], want, (level, ps))
+        # The names BackShot1 looks for, MX's own among them.
+        names = re.search(r'^INITD_RC="(.*)"$', (BS1 / "bs1-common").read_text(), re.M).group(1).split()
+        self.assertIn("/usr/lib/init/rc", names)
+        getty = "/sbin/getty --noclear 38400 tty1"
+        for what, init, children, want in (
+                ("over", "init [5]", ["/usr/sbin/sshd", getty], 0), ("over, a padded title", "init [5]   ", [getty], 0),
+                *((f"{n} runs", "init [5]", [f"/bin/sh {n} 5", "/usr/sbin/sshd"], 1) for n in names),
+                *((f"{n} runs again", "init [5]", [getty, f"/bin/sh {n} 5"], 1) for n in names),
+                ("an rc of another name", "init [5]", ["/bin/sh /opt/rc 5", "/usr/sbin/sshd"], 1),
+                ("a getty on the serial line alone", "init [5]", ["/sbin/getty -L ttyS0 9600 vt100"], 1),
+                ("another runlevel", "init [2]", [getty], 1), ("none yet", "init", [], 1), ("systemd", "/sbin/init", [getty], 1)):
+            lines = {"-ww -p 1 -o args=": [init], "-ww --ppid 1 -o args=": children, "-ww -eo args=": [init, *children, "ps -ww -eo args="]}
+            exe(self.bin / "ps", "#!/bin/sh\ncase \"$*\" in\n" + "".join(
+                f"\"{k}\") cat <<'EOF'\n{''.join(x + chr(10) for x in v)}EOF\n;;\n" for k, v in lines.items()) + "*) exit 9 ;;\nesac\n")
+            with self.subTest(what=what):
+                self.assertEqual(self.run_check(self.guest("BOOT_DONE"))[0], want)
 
     def mounts(self, **change):
         src = {"/": f"/dev/mapper/luks-{ROOT}", "/home": f"/dev/mapper/luks-{HOME}", "/boot": "/dev/nvme0n1p2", "/boot/efi": "/dev/nvme0n1p1"}

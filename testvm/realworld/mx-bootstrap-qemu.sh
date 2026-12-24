@@ -188,10 +188,15 @@ UFW_ADOPTED='22/tcp ALLOW Anywhere;5353/udp ALLOW Anywhere;22/tcp (v6) ALLOW Any
 
 # --- Checks run on the installed system (the guest's shell expands them) ------------------
 
-# Runlevel 5, and its "rc" has ended (sysvinit: no systemctl
-# is-system-running here), within 3 minutes.
+# Within 3 minutes: PID 1 is in runlevel 5 and has started tty1's getty,
+# which it does only when that runlevel's rc has ended (inittab's "wait"),
+# and no rc runs.  By any of its names, as bs1-common's INITD_RC: MX's
+# /etc/init.d/rc becomes /usr/lib/init/rc at once, so until 2026-12-24 this
+# looked for a name no process has.  (No systemctl is-system-running under
+# sysvinit; runlevel says 5 before rc starts.)
 BOOT_DONE='for i in $(seq 90); do
-    if [ "$(runlevel)" = "N 5" ] && ! ps -eo args= | grep -q "[/]etc/init\.d/rc 5"; then exit 0; fi
+    if ps -ww -p 1 -o args= | grep -q "^init \[5\] *$" && ps -ww --ppid 1 -o args= | grep -q "^/sbin/getty .* tty1$" &&
+        ! ps -ww -eo args= | grep -qE "^/bin/sh (/etc/init\.d|(/usr)?/lib/init)/rc "; then exit 0; fi
     sleep 2
 done
 exit 1'

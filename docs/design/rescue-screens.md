@@ -2067,15 +2067,11 @@ The codes come from two places.  bko-holt's are for `holt-json.md` (D12):
 - `only_copy` and `fs_unrecognised` (audit 2026-12-14 A27 and A18; list
   A, entry 4): plan problems, a filesystem whose files aren't in the
   backup.  `only_copy`: it was mounted nowhere when the backup was made,
-  or bko-backup left it out (`by` `setup`, said so), or it is something
-  else the backup doesn't have beside that (`by` `found`, said so, `dev`
-  its place on the disk now), and its only
-  copy is on a disk this restore wipes.  `fs_unrecognised`:
+  and its only copy is on a disk this restore wipes.  `fs_unrecognised`:
   bko-holt recognises nothing on it.  Fix: < It may be erased > or < It
   may come back empty >, which asks about that `dev` alone ("Erase its
   only copy?" or "Come back empty?", the focus on No, Esc no), naming the
-  device, its type and mount point, and for `only_copy` the disk it is on
-  and how many more datasets of its pool go with it (`more`),
+  device, its type and mount point, and for `only_copy` the disk it is on,
   as the problem carries them, and saying that its files are lost.  A yes
   passes `--accept-empty DEV` from then on; Review plans again and lists
   it under Changes.  No fix for an `fs_unrecognised` whose `mount` is
@@ -2092,12 +2088,15 @@ The codes come from two places.  bko-holt's are for `holt-json.md` (D12):
   on ..."), from the problem's `container` and `container_at`.  A yes
   passes `--accept-empty DEV` from then on; Review plans again and lists
   it under Changes.  Not for a `dev` already accepted.
+- `only_copy` with `left_out` (QA 22): the backup says that bko-backup left
+  something out, and a disk this restore erases isn't blank.  One question
+  for each such disk ("Erase this disk?", the focus on No, Esc no): what
+  isn't in the backup, and that everything on the disk is erased.  A yes as
+  for the others.
 - `zfs_not_imported` (QA 2): a plan problem, a ZFS pool that wasn't
-  imported when the backup was made (one that bko-backup's setup left out
-  is an `only_copy`).  Fix: < It may come back empty >, which asks about
-  that pool alone
-  ("Restore without a pool?", the focus on No, Esc no), naming it, its
-  GUID and the device.  A yes as for the others.
+  imported when the backup was made.  Fix: < It may come back empty >,
+  which asks about that pool alone ("Restore without a pool?", the focus on
+  No, Esc no), naming it, its GUID and the device.  A yes as for the others.
 - `disk_not_in_backup` (audit 2026-12-14 A6, 2026-12-18): a plan
   problem, an old disk that holds none of the backup of a system whose
   backup is its own tree only (KDE Linux, Tiny Hat, Puppy, EasyOS, Ubuntu

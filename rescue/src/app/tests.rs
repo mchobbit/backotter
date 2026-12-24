@@ -3371,48 +3371,14 @@ fn a_pool_not_in_the_backup_comes_back_empty_on_a_yes() {
     assert_eq!(only_run(&t).accept_empty, t.app.accept_empty);
 }
 
-/// The same for what bko-backup left out (`only_copy`, by `setup`):
-/// it says so, not that nothing had it mounted.
+/// The same where bko-backup left something out (`only_copy` with
+/// `left_out`): the disk here is erased, whatever is on it.
 #[test]
-fn what_setup_left_out_is_erased_only_on_a_yes() {
-    let q = left_out_question(
-        r#"{"code": "only_copy", "text": "sdb2: its ntfs is on /dev/sdb2 right now", "dev": "sdb2", "target": "sdb", "type": "ntfs", "mount": "", "by": "setup"}"#,
-        "sdb2",
-    );
-    let says = "was left out of the backup by bko-backup, and what is on the WDC WD20EFRX-68EUZN0 (sdb) right now may be its only copy.";
-    assert!(q.contains(&format!("sdb2 (ntfs) {says}")), "{q}");
-    assert!(q.contains("sdb2 comes back EMPTY") && q.contains("Erase it and restore sdb2 empty?"), "{q}");
-    let more = "The same goes for 7 more of its pool's datasets.";
-    assert!(!q.contains(more), "{q}");
-    // Several of one pool.
-    let q = left_out_question(
-        r#"{"code": "only_copy", "text": "my tank/old: it is on /dev/sdb2 right now", "dev": "my tank/old", "target": "sdb", "type": "zfs", "mount": "/old", "by": "setup", "more": 7}"#,
-        "my tank/old",
-    );
-    assert!(q.contains(&format!("my tank/old (zfs, /old) {says}")) && q.contains(more), "{q}");
-}
-
-/// And for what else no backup has on such a disk (by `found`): it is named
-/// by its place now, and doesn't come back at all.
-#[test]
-fn what_no_backup_has_is_erased_only_on_a_yes() {
-    let unknown = "bko-holt can't recognise, so it can't tell whether the backup has it: this may be its only copy";
-    for (ty, what) in [("ext4", "the backup doesn't have (ext4), and this may be its only copy"), ("", unknown)] {
-        let problem = format!(
-            r#"{{"code": "only_copy", "text": "/dev/sdb2: the backup doesn't have what is there", "dev": "/dev/sdb2", "target": "sdb", "type": "{ty}", "mount": "", "by": "found"}}"#
-        );
-        let q = left_out_question(problem.leak(), "/dev/sdb2");
-        let says = format!(
-            "/dev/sdb2, on the WDC WD20EFRX-68EUZN0 (sdb), holds something that {what}."
-        );
-        assert!(q.contains(&says) && q.contains("Erase what is on /dev/sdb2?") && !q.contains("EMPTY"), "{q}");
-    }
-}
-
-/// The question for PROBLEM, about DEV, answered no, then yes.
-fn left_out_question(problem: &'static str, dev: &str) -> String {
+fn a_disk_is_erased_only_on_a_yes_where_something_was_left_out() {
     let mut t = disks_t("app-lovelace-stale-pool", false);
-    t.seen.borrow_mut().problems = Some(problem);
+    t.seen.borrow_mut().problems = Some(
+        r#"{"code": "only_copy", "text": "/dev/sdb: it isn't blank", "dev": "/dev/sdb", "target": "sdb", "type": "", "mount": "", "left_out": "sdb2 (ntfs, 300 GiB), ZFS dataset tank/old"}"#,
+    );
     let pass = b"two words".to_vec();
     let serials = || Serials(vec!["F3A9C1".into(), "XK7HPL".into()]);
     let mut ui = Shots::new(script(&[
@@ -3425,14 +3391,12 @@ fn left_out_question(problem: &'static str, dev: &str) -> String {
     ui.done();
     let help = ui.flat("Problem: the plan has a problem", 0);
     assert!(help.contains("< It may be erased >") && help.contains("Else stop here, and copy off what it holds."), "{help}");
-    let q = ui.flat("Erase its only copy?", 0);
-    assert!(q.contains("< Yes, erase it >") && q.contains("Enter: No | Esc: no") && !q.contains("mounted nowhere"), "{q}");
-    assert_eq!(only_run(&t).accept_empty, [dev]);
+    let q = ui.flat("Erase this disk?", 0);
+    assert!(q.contains("as bko-backup left them out: sdb2 (ntfs, 300 GiB), ZFS dataset tank/old. Everything on the WDC WD20EFRX-68EUZN0 (sdb) will be erased."), "{q}");
+    assert!(q.contains("< Yes, erase it >") && q.contains("Enter: No | Esc: no") && q.contains("Go on?"), "{q}");
+    assert_eq!(only_run(&t).accept_empty, ["/dev/sdb"]);
     let last = ui.flat("Ready to restore", ui.titles().iter().filter(|x| *x == "Ready to restore").count() - 1);
-    let here = dev.starts_with("/dev/");
-    let says = if here { "is erased: what is on it may be in no backup." } else { "comes back empty: its content isn't in the backup." };
-    assert!(last.contains(&format!("{dev} {says}")) && !last.contains("Problem:"), "{last}");
-    q
+    assert!(last.contains("/dev/sdb is erased: what is on it may be in no backup.") && !last.contains("Problem:"), "{last}");
 }
 
 /// The same for an old pool in a LUKS container on that disk
@@ -4399,7 +4363,7 @@ fn go_on_after_a_reboot_opens_first() {
 fn go_on_after_a_reboot_leaves_what_no_backup_has() {
     let mut t = restore_t("app-rec-reboot", false);
     t.seen.borrow_mut().problems = Some(
-        r#"{"code": "only_copy", "text": "sda9: its ext4 is on /dev/vdb9 right now", "dev": "sda9", "target": "vdb", "type": "ext4", "mount": "", "by": "setup"}"#,
+        r#"{"code": "only_copy", "text": "/dev/vdb: it isn't blank", "dev": "/dev/vdb", "target": "vdb", "type": "", "mount": "", "left_out": "sda9 (ext4, 1 GiB)"}"#,
     );
     let mut ui = Shots::new(script(&[
         &to_disks(),

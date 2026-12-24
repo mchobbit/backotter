@@ -248,8 +248,9 @@ current holt key) all 90 run (`holt:code`), as for any other code change (the st
 for M1's module map).  A new rustic-bko runs that platform's rustic panel and carries
 the rest, beside a change of bko-holt that is carried too; none of their rows is written until
 every guest of that platform's panel has passed with that rustic-bko, by the ledger: one that is
-held, left out or lost vouches for nothing, and its open FAIL speaks (rule 2).  A panel guest
-that lacks that PASS is due
+held, left out or lost vouches for nothing, and its open FAIL speaks (rule 2).  A FAIL that is open
+by a guessed key alone (rule 2: on a host that `--hosts` leaves out) counts only when it ran with
+that rustic-bko, as that host may have it by now.  A panel guest that lacks that PASS is due
 (`holt:rustic`) on a host that has that rustic-bko, though it may be current with another host's; when
 no host has both, and on a platform without a panel in classes.json (linux-arm64), the
 cells are due themselves.  A rescuer change runs its rescuer panel; a guest's new generation

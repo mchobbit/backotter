@@ -201,6 +201,25 @@ class RusticPanel(Case):
                     p, _, out, _ = self.go(HOLT, rows, universe=LINUX, facts={h: facts[h] for h in hosts}, hosts=hosts)
                     self.assertEqual((self.cells(p.due()), self.cells(out)), ([], ["holt:debian12", "holt:mint22"]), hosts)
 
+    def test_a_fail_with_the_old_rustic_bko_on_a_host_that_isnt_in_the_run(self):
+        """omarchy FAILed on cinqcent by a fault of rustic-bko bko2; bko3 mends it, every host has it, and the panel passed with it on
+        chopin: a run on chopin alone writes the rows as one on both hosts does, though it can't know that cinqcent's is bko3."""
+        def ran(facts, *verdicts):
+            p = W.plan(HOLT + " plan", seeds, universe=LINUX, facts=facts)
+            return [W.row(p.cell(c), h, verdict=v, plan_=p) for c, h, v in verdicts]
+        seeds, passed = [r for r in R_HOLT if r["cell"] in LINUX], [(c, "chopin", "PASS") for c in LINUX[:2]]
+        bad, new = (LINUX[0], "cinqcent", "FAIL"), self.new(chopin="bko3", cinqcent="bko3")
+        rows = seeds + ran(self.new(), bad) + ran(new, *passed)
+        for hosts in world.HOSTS, ("chopin",):
+            p, _, out, notes = self.go(HOLT, rows, universe=LINUX, facts={h: new[h] for h in hosts}, hosts=hosts)
+            self.assertEqual((self.cells(p.due()), self.cells(out), notes), ([], ["holt:debian12", "holt:mint22"], []), hosts)
+        # while cinqcent is in the run and has bko2, omarchy is to run there and the rows wait; so they do when it is held
+        mixed = self.new(chopin="bko3")
+        rows = seeds + ran(mixed, bad, *passed)
+        for kw, due in ({}, ["holt:omarchy"]), ({"holds": {"omarchy": "broken"}}, []):
+            p, _, out, _ = self.go(HOLT, rows, {LINUX[0]: None}, universe=LINUX, facts=mixed, **kw)
+            self.assertEqual((self.cells(p.due()), self.cells(out)), (due, []))
+
     def test_a_golden_plan_wants_a_gate_holt_that_counts(self):
         """Finding 6: gate:holt passed from an uncommitted copy; it may still say which plans changed."""
         W.edit("holt/src/load/commands.rs", "// changed\nfn c() {}\n", commit=True)
@@ -354,6 +373,17 @@ class Classes(Case):
             p, _, out, _ = self.go(rows, **kw)
             self.assertEqual(([c.cell for c in p.due()], self.cells(out)), ([], sorted(B2[1:])))
             self.assertEqual([(c.cell, c.rule) for c in W.plan(STIC + " plan", rows + out, universe=B2, **one).due()], [])
+
+    def test_a_mates_fail_with_another_round_on_a_host_that_isnt_in_the_run(self):
+        """freebsd15 FAILed on cinqcent by a fault of the last round's, and passed on chopin with the one that mends it."""
+        rows = self.seeds()
+        for c, host, verdict in ("c2", "cinqcent", "FAIL"), ("c3", "chopin", "PASS"):
+            facts = W.facts(round_commits=W.forks[c], round_tag="r" + c)
+            p = W.plan(STIC + " plan", rows, universe=B2, facts=facts)
+            rows.append(W.row(p.cell(B2[0]), host, verdict=verdict, plan_=p))
+        for hosts in world.HOSTS, ("chopin",):
+            p, _, out, _ = self.go(rows, facts={h: facts[h] for h in hosts}, hosts=hosts)
+            self.assertEqual((self.cells([vars(c) for c in p.due()]), self.cells(out)), ([], sorted(B2[1:])), hosts)
 
     def test_an_older_result_on_a_host_that_isnt_in_the_run_hides_no_fail(self):
         """freebsd15's newest result on cinqcent is of the round before, and it FAILed on chopin with the new one: (a) after a PASS

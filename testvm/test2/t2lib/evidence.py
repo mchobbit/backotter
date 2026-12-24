@@ -170,12 +170,14 @@ class Evidence:
     def open_fails(self, cell, keys):
         return self.standing(cell, keys)[1]
 
-    def speaking(self, cell, keys):
+    def speaking(self, cell, keys, want=None):
         """CELL's FAILs that are open for what they say of another cell: those that would be if every host of the farm were in
         the run and could run it, its guest held or not.  No run at KEYS answers one at another host's key.  A key that is as
-        CELL's newest result left it is a guess: it adds FAILs, and hides none that is open by the keys that the plan makes."""
-        out, known = self.open_fails(cell, self.everywhere(cell, keys)), dict((self.now(cell) or ({},))[0], **keys)
-        return out + [r for r in (self.open_fails(cell, known) if known else []) if r not in out]
+        CELL's newest result left it is a guess: it hides no FAIL that is open by the keys that the plan makes, and adds those
+        alone that ran with the inputs WANT (that host may have others by now, which the plan can't know)."""
+        known = dict((self.now(cell) or ({},))[0], **keys)
+        out = self.open_fails(cell, known) if known else []
+        return out + [r for r in self.open_fails(cell, self.everywhere(cell, keys)) if r not in out and has(r, want or {})]
 
     def against(self, cell, keys, moved):
         """An open FAIL of CELL's that speaks against the change MOVED {(group, name): (old, new, what is the same as
@@ -198,7 +200,7 @@ class Evidence:
             return f"{r['verdict']} {r.get('id')}"
         for vo in vouchers:
             for cell, keys in (vo.cells or {}).items():
-                here, bad = self.open_fails(cell, keys) if keys else [], self.speaking(cell, keys)
+                here, bad = self.open_fails(cell, keys) if keys else [], self.speaking(cell, keys, vo.want)
                 r = None if here else next((r for r in self.passes(cell) if (not vo.at_key or r.get("key") in keys.values())
                                             and has(r, vo.want) and (vo.mates is None or self.made(cell, vo.moved, r))), None)
                 if r is not None:

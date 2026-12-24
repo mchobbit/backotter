@@ -4,9 +4,10 @@ an earlier restore (holt/src/load/keptwipe.rs) unless the partition stage wipes
 the disk first.
 
 Each script's own lines run, from its planning step on, against a bko-holt that
-keeps the disk's state in a file and refuses as load does, in keptwipe.rs's own
-words (read from it, so a change of them fails here).  PATH holds the fakes and
-a few plain tools only: nothing here can reach a disk, a pool or an array."""
+keeps the disk's state in a file and refuses as load does, in keptwipe.rs's and
+status.rs's own words and codes.rs's own codes (read from them, so a change
+fails here).  PATH holds the fakes and a few plain tools only: nothing here can
+reach a disk, a pool or an array."""
 
 import json
 import os
@@ -43,6 +44,7 @@ TOOLS = ("awk", "cat", "cp", "cut", "date", "env", "grep", "head", "mkdir", "mkt
          "sort", "tail", "tee", "tr", "wc")
 
 PLAN = ""                               # a run of load with no stage: the plan
+JSON = "--json"                         # and as JSON
 PART = "--only partition"
 PART_W = "--only partition --commit"
 RESTORE_W = "--through restore --commit"
@@ -69,28 +71,30 @@ STAGES = ["partition", "assemble", "format", "mount", "restore", "boot", "close"
 todo = [only] if only else STAGES[: STAGES.index(through) + 1] if through else STAGES
 partition = only == "partition" or (not only and not (d["table"] and d["recorded"]))
 remakes = "assemble" in todo and not d["open"]
-problems = list(d["other_problems"])
+code = json.load(open(T + "/codes"))
+problems = [(code["Other"], x) for x in d["other_problems"]]
 blank = not d["table"] and not d["holds"]
 if d["kept"] and remakes and not blank and not partition and not d["emptied"]:
-    problems.append(open(T + "/refusal").read())
+    problems.append((code["RemakeAfterRestore"], open(T + "/refusal").read()))
 # Another backup's copy is never copied over.  A closed array doesn't show it: load says so
 # when the restore stage's turn comes.
 another = open(T + "/another").read() if d["another"] and d["holds"] and "restore" in todo and not partition else ""
-if another and not d["array"]:
-    problems.append(another)
+if another and (d["open"] or not d["array"]):
+    problems.append((code["OtherSnapshot"], another))
 if "--json" in a:
     assert not only and not through, a
     print(json.dumps({"format": "bko-holt-plan", "disks": [
-        {"source": {"name": "vda"}, "target": {"node": "vdb", "will_erase": partition}}]}))
+        {"source": {"name": "vda"}, "target": {"node": "vdb", "will_erase": partition}}],
+        "problems": [{"code": c, "text": x} for c, x in problems]}))
 elif not only and not through:
     print("# bko-holt load plan for layout.json\n#\n# Disks:\n#   vda (16 GiB) -> /dev/vdb")
     if problems:
         print("#\n# Problems (%d): nothing can be written until they're fixed" % len(problems))
-        for x in problems:
+        for _, x in problems:
             print("#   - " + x)
     print("\n# ---- partition ----\nwipefs --all /dev/vdb\n\n# Nothing was written.")
 elif problems:
-    for x in problems:
+    for _, x in problems:
         print("bko-holt load: " + x, file=sys.stderr)
 if problems:
     sys.exit(4)
@@ -118,7 +122,7 @@ for s in todo:
     elif s == "assemble" and not d["open"]:
         if d["kept"]:
             assert not d["holds"], "a restore was cleared"
-        d.update(open=True, holds="")
+        d.update(open=True, holds=d["holds"] if d["array"] else "")
     elif s == "mount":
         d.update(mounted=True, emptied=False)
     elif s == "restore" and another:
@@ -195,13 +199,27 @@ def refusals():
 
 
 def another_backups():
-    """status.rs's text for a disk that holds another backup's copy, filled in."""
+    """status.rs's texts for a disk that holds another backup's copy, filled in: one with a serial of its
+    own, and one whose serial another disk has too."""
     text = (LOAD_SRC / "status.rs").read_text()
-    m, = re.findall(r'"(\{src\} -> \{path\}: the copy this session\'s restore began on it is of [^"]*)"', text)
-    for k, v in (("src", "vda"), ("path", "/dev/vdb"), ("of", "3a91f0c2"), ("given", "b70d52e4")):
-        m = m.replace("{%s}" % k, v)
-    assert "{" not in m, m
-    return m
+    m, = re.findall(r'"(\{src\} -> \{path\}: the copy this session\'s restore began on it is [^"]*)"', text)
+    that, = re.findall(r'"(give --snapshot [^"]*)"', text)
+    own, twin = re.search(r'\nfn of_other\(.*?"([^"]*)".*?"([^"]*)"', text, re.S).groups()
+    out = []
+    for of, that in ((own.replace("{}", "3a91f0c2"), that.replace("{of}", "3a91f0c2")), (twin, "")):
+        x = m
+        for k, v in (("src", "vda"), ("path", "/dev/vdb"), ("of", of), ("given", "b70d52e4"), ("that", that)):
+            x = x.replace("{%s}" % k, v)
+        assert "{" not in x, x
+        out.append(x)
+    return out
+
+
+def codes():
+    """codes.rs's codes for these."""
+    text = (LOAD_SRC / "codes.rs").read_text()
+    return {x: re.search(rf'^ +{x} => "(\w+)",$', text, re.M).group(1)
+            for x in ("OtherSnapshot", "RemakeAfterRestore", "Other")}
 
 
 @unittest.skipUnless(BASH, "needs bash")
@@ -220,7 +238,8 @@ class Base(unittest.TestCase):
         (t / "holt.py").write_text(FAKE_HOLT)
         exe(t / "holt" / "bko-holt", f'#!{BASH}\nexec python3 "{t}/holt.py" "$@"\n')
         (t / "refusal").write_text(refusals()[0])
-        (t / "another").write_text(another_backups())
+        (t / "another").write_text(another_backups()[0])
+        (t / "codes").write_text(json.dumps(codes()))
         (t / "run" / "layout.json").write_text("{}")
         (t / "run" / "repo-password").write_text("pw\n")
         self.disk(kept=True, table=True, recorded=False, emptied=False, open=False, mounted=False,
@@ -337,37 +356,42 @@ trap finish EXIT
         self.assertEqual((r.returncode, load), (0, self.AGAIN), r.stdout + r.stderr)
 
     def test_another_backup_is_erased_first(self):
-        """A backup, then another one, in one boot: load won't copy it over the first."""
-        self.disk(kept=False)
-        self.go()
-        self.disk(another=True)
-        r, load = self.go(answer="", dry=True)
-        self.assertEqual((r.returncode, load), (0, [PLAN, PART]), r.stdout + r.stderr)
-        r, load = self.go()
-        self.assertEqual((r.returncode, load), (0, self.AGAIN), r.stdout + r.stderr)
-        self.assertIn(self.EARLIER, r.stdout)
-        self.assertEqual((self.disk()["holds"], self.disk()["another"]), ("a whole restore", False))
+        """A backup, then another one, in one boot: load won't copy it over the first, however it says so."""
+        for text in another_backups():
+            (self.t / "another").write_text(text)
+            self.disk(kept=False)
+            self.go()
+            self.disk(another=True)
+            r, load = self.go(answer="", dry=True)
+            self.assertEqual((r.returncode, load), (0, [PLAN, JSON, PART]), r.stdout + r.stderr)
+            r, load = self.go()
+            self.assertEqual((r.returncode, load), (0, [PLAN, JSON] + self.AGAIN[1:]), r.stdout + r.stderr)
+            self.assertIn(self.EARLIER, r.stdout)
+            self.assertEqual((self.disk()["holds"], self.disk()["another"]), ("a whole restore", False))
 
     def test_another_backup_that_an_array_gives_back(self):
         """The plan can't see it: load stops when it has made the array again, before the copy."""
-        self.disk(kept=False, array=True)
-        self.go()
-        self.disk(another=True)
-        r, load = self.go()
-        self.assertEqual((r.returncode, load), (0, [PLAN, RESTORE_W, LET_GO, PART_W, RESTORE_W, CLOSE_W, STATUS]),
-                         r.stdout + r.stderr)
-        self.assertEqual((self.disk()["holds"], self.disk()["another"]), ("a whole restore", False))
+        for text in another_backups():
+            (self.t / "another").write_text(text)
+            self.disk(kept=False, array=True)
+            self.go()
+            self.disk(another=True)
+            r, load = self.go()
+            self.assertEqual((r.returncode, load),
+                             (0, [PLAN, RESTORE_W, JSON, LET_GO, PART_W, RESTORE_W, CLOSE_W, STATUS]),
+                             r.stdout + r.stderr)
+            self.assertEqual((self.disk()["holds"], self.disk()["another"]), ("a whole restore", False))
 
     def test_any_other_problem_still_refuses(self):
         self.go()
         self.disk(other_problems=["vda3: no key for it"])
         r, load = self.go()
-        self.assertEqual((r.returncode, load), (1, [PLAN]), r.stdout + r.stderr)
+        self.assertEqual((r.returncode, load), (1, [PLAN, JSON]), r.stdout + r.stderr)
         self.assertIn("vda3: no key for it", r.stdout)
         self.assertEqual(self.disk()["holds"], "a whole restore")
         self.disk(kept=False, another=True)
         r, load = self.go()
-        self.assertEqual((r.returncode, load), (1, [PLAN]), r.stdout + r.stderr)
+        self.assertEqual((r.returncode, load), (1, [PLAN, JSON]), r.stdout + r.stderr)
 
     def test_an_erase_that_names_another_disk_is_refused(self):
         self.go()

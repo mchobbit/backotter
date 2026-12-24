@@ -1356,13 +1356,17 @@ kept_refusal() {
          END { exit !(n > 0 && n == want + 0 && !other) }' "$1"
 }
 
-# another_refusal PLAN: the same, of another backup's restore from earlier in
-# this boot, which load won't copy this one over (holt/src/load/status.rs).
+# another_refusal: whether the only thing load has against the restore, as the
+# disks are now, is a restore from earlier in this boot of another backup, or
+# one copied by hand, which it won't copy this one over: its JSON plan's codes
+# (holt-json.md, "Plan problems") are other_snapshot, or beside it the other
+# one that only the partition stage gets past.
 another_refusal() {
-    awk '/^# Problems \([0-9]+\)/ { f = 1; want = $3; gsub(/[^0-9]/, "", want); next }
-         f && /^#   - / { n++; if (!index($0, " restore began on it is of snapshot ")) other = 1; next }
-         f { exit }
-         END { exit !(n > 0 && n == want + 0 && !other) }' "$1"
+    local doc=$WORK/plan-another.json
+    "${LOAD[@]}" --json >"$doc" 2>>"$LOG"
+    python3 -c 'import json, sys
+codes = {p.get("code") for p in json.load(open(sys.argv[1])).get("problems") or []}
+sys.exit("other_snapshot" not in codes or not codes <= {"other_snapshot", "remake_after_restore"})' "$doc" 2>>"$LOG"
 }
 
 finish() {
@@ -2012,7 +2016,7 @@ PLANS=("$WORK/plan.txt")
 # backup over it, unless the partition stage wipes the disks first: planned
 # so here (no --commit: nothing is written), and run so only after ERASE.
 # This plan has load's other checks too, so nothing else is passed over.
-if [[ $rc -eq 4 ]] && { { [[ $nh -gt 0 ]] && kept_refusal "$WORK/plan.txt"; } || another_refusal "$WORK/plan.txt"; }; then
+if [[ $rc -eq 4 ]] && { { [[ $nh -gt 0 ]] && kept_refusal "$WORK/plan.txt"; } || another_refusal; }; then
     say "a restore from earlier in this boot, finished or not, is on $(targets_text): load won't restore over it, so the plan is to erase it first, from the partition stage (the Problems in plan.txt are only that)"
     say "\$ ${LOAD[*]} --only partition"
     "${LOAD[@]}" --only partition >"$WORK/plan-erase.txt" 2>&1
@@ -2185,10 +2189,11 @@ if [[ $REDO == yes ]]; then
 fi
 run "${LOAD[@]}" --through restore --commit
 rc=$?
-# Another backup's restore that the plan couldn't see, as its file systems are
-# on an md array: load made the array again, and stopped before the copy.
-if [[ $rc -eq 4 && $REDO == no ]] && grep -q ' restore began on it is of snapshot ' "$LOG"; then
-    say "a restore of another backup, from earlier in this boot, is on $(targets_text): erasing it first"
+# A restore of another backup, or one copied by hand, that the plan couldn't
+# see, as its file systems are on an md array: load made the array again, and
+# stopped before the copy.
+if [[ $rc -eq 4 && $REDO == no ]] && another_refusal; then
+    say "a restore from earlier in this boot, of another backup or made by hand, is on $(targets_text): erasing it first"
     run "${LOAD[@]}" --only close --commit || die "bko-holt load --only close failed (exit $?)"
     run "${LOAD[@]}" --only partition --commit || die "bko-holt load --only partition failed (exit $?)"
     run "${LOAD[@]}" --through restore --commit

@@ -709,15 +709,27 @@ impl Disks {
         }
     }
 
-    /// `load` onto DISK, with --snapshot SNAP and A: its exit, its output and
-    /// standard error, and the commands it ran.
-    fn go(&self, disk: &str, snap: &str, a: &[&str]) -> (u8, String, Vec<String>) {
+    /// The options of `load` onto DISK, with --snapshot SNAP and A.
+    fn opts(&self, disk: &str, snap: &str, a: &[&str]) -> Options {
         let mut o = opts(snap, a);
         o.maps = vec![("vda".into(), disk.into())];
         if self.on.luks() {
             let key = opts(snap, &["--key-file", "cryptroot=/k/pw"]);
             o.key_files = key.key_files;
         }
+        o
+    }
+
+    /// Status's document for that.
+    fn status(&self, disk: &str, snap: &str) -> Value {
+        let o = self.opts(disk, snap, &["--only", "status", "--json"]);
+        crate::json::parse(&status::json_run(&self.lay, &o, &self.s).1).unwrap()
+    }
+
+    /// `load` onto DISK, with --snapshot SNAP and A: its exit, its output and
+    /// standard error, and the commands it ran.
+    fn go(&self, disk: &str, snap: &str, a: &[&str]) -> (u8, String, Vec<String>) {
+        let o = self.opts(disk, snap, a);
         let ran = RefCell::new(Vec::new());
         let (code, out, err) = run_with(&self.lay, &o, &self.s, &o.stages(), &|c, _, _| {
             ran.borrow_mut().push(c.argv.join(" "));
@@ -1243,9 +1255,7 @@ fn whose_copy_goes_by_a_name() {
     assert_eq!((code, ran.len()), (EXIT_PLAN_PROBLEMS, 0), "{text}");
     let by_name = "going by its name (another disk has its serial number)";
     assert!(text.contains(&format!("vda -> /dev/vdb: the copy this session's restore began on it is of another backup, {by_name}, not b70d52e4, and a copy deletes nothing, so files of both would be there; to start again, run --only partition with --erase /dev/vdb, which wipes it first\n")), "{text}");
-    let mut o = opts(B, &["--only", "status", "--json"]);
-    o.maps = vec![("vda".into(), "vdb".into())];
-    let v = crate::json::parse(&status::json_run(&d.lay, &o, &d.s).1).unwrap();
+    let v = d.status("vdb", B);
     assert!(v.at(&["marks", "snapshot"]).unwrap().is_null());
     assert_eq!(
         v.arr_at(&["resume", "why"])[0].as_str(),
@@ -1255,6 +1265,32 @@ fn whose_copy_goes_by_a_name() {
     );
     d.ok("vdb", A, &close).unwrap();
     assert_eq!(["vdb", "vdc"].map(|x| d.files(x)), ["A", "B"]);
+}
+
+/// What bko-stick-restore goes by (its another_refusal): where another
+/// backup's copy is all that load has against a run, seen in its plan or (on
+/// an array) as the copy's turn came, its JSON plan has the code for that
+/// alone, whatever the words are.
+#[test]
+fn another_backups_copy_has_a_code_of_its_own() {
+    for on in [On::Partition, On::Array] {
+        for serials in [["TARGET-1", "TARGET-2"], ["BRIDGE"; 2]] {
+            let d = Disks::new("again-table-code", on, serials, true);
+            let erase = |a: &[&'static str]| [&["--erase", "/dev/vdb"], a].concat();
+            d.ok("vdb", A, &erase(&["--through", "close", "--commit"]))
+                .unwrap();
+            let (code, text, ran) = d.go("vdb", B, &erase(&["--through", "restore", "--commit"]));
+            assert_eq!(code, EXIT_PLAN_PROBLEMS, "{on:?} {serials:?}: {text}");
+            assert_eq!(ran.is_empty(), on == On::Partition);
+            let o = d.opts("vdb", B, &erase(&["--json"]));
+            let (code, plan, _) = crate::load::plan::json_run(&d.lay, &o, &d.s, "");
+            assert_eq!(code, EXIT_PLAN_PROBLEMS, "{plan}");
+            let plan = crate::json::parse(&plan).unwrap();
+            let problems = plan.arr_at(&["problems"]).iter();
+            let codes: Vec<_> = problems.map(|p| p.get_str("code")).collect();
+            assert_eq!(codes, [Some("other_snapshot")], "{on:?} {serials:?}");
+        }
+    }
 }
 
 /// A container that assemble made to its end isn't made anew: what somebody
@@ -1325,10 +1361,7 @@ fn nothing_is_mounted_while_a_stage_has_not_ended() {
                 "{}",
                 say(&text)
             );
-            let mut o = opts(A, &["--only", "status", "--json"]);
-            o.maps = vec![("vda".into(), "vdb".into())];
-            let v = crate::json::parse(&status::json_run(&d.lay, &o, &d.s).1).unwrap();
-            let resume = v.at(&["resume"]).unwrap().compact();
+            let resume = d.status("vdb", A).at(&["resume"]).unwrap().compact();
             let go_on = resume.contains(&format!(r#""go_on":{},"#, !refused));
             assert!(
                 go_on && !resume.contains("--only mount"),

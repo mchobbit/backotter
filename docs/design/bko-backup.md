@@ -760,7 +760,8 @@ on a local store, to `logs/<UTC stamp>/` beside the repository.
    Setup asked about all of that when config.json has `asked_all`.  One
    without it is from before setup asked about partitions with nothing
    recognised on them, partitions of an md array, closed GELI containers,
-   dm-verity hash trees and pools that aren't imported, and before it saw
+   dm-verity hash trees, bcaches with nothing open on them and pools that
+   aren't imported, and before it saw
    that only some disks of a file system are recorded, or file systems on
    ZFS volumes and a bcachefs on several disks, or read an fstab that isn't
    UTF-8 (QA 42).  An update stops no backup

@@ -1334,6 +1334,7 @@ pub(crate) mod tests {
         for (ty, what) in [
             ("geli", "GELI container"),
             ("DM_verity_hash", "dm-verity hash tree"),
+            ("bcache", "bcache device"),
         ] {
             let c = format!(r#"{{"type": "{ty}", "usage": "crypto", "uuid": null}}"#);
             let l = with(&[part(21, DATA, &c, "")]);
@@ -1909,7 +1910,7 @@ pub(crate) mod tests {
     }
 
     /// QA 10: the same for what an earlier setup didn't look at: a partition
-    /// of an md array, a GELI container, a dm-verity hash tree.
+    /// of an md array, a GELI container, a dm-verity hash tree, a bcache.
     #[test]
     fn what_an_earlier_setup_did_not_look_at() {
         let [before, since] = configs("");
@@ -1921,6 +1922,7 @@ pub(crate) mod tests {
             ("LVM2_member", "raid", true),
             ("geli", "crypto", false),
             ("DM_verity_hash", "crypto", false),
+            ("bcache", "other", false),
         ] {
             let held = format!(r#"{{"type": "{ty}", "usage": "{usage}", "uuid": "u-1"}}"#);
             let mut disk = corpus("debian13-4kn");

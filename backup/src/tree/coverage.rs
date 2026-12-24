@@ -690,6 +690,7 @@ const CONTAINERS: &[(&str, &str)] = &[
     ("LVM2_member", "LVM physical volume"),
     ("geli", "GELI container"),
     ("DM_verity_hash", "dm-verity hash tree"),
+    ("bcache", "bcache device"),
 ];
 
 /// Whether A and B are two devices of one btrfs or bcachefs: the same type
@@ -766,11 +767,16 @@ pub(super) fn way_out(d: &Dev, devs: &[Dev]) -> Result<LeftOut, String> {
 const NO_NAME: &str = "it has no UUID or PARTUUID of its own";
 
 /// Refuses D, which no backup would have, to R: WHY, and what puts it in one
-/// (TODO).  An earlier setup asked about no GELI container and no dm-verity
-/// hash tree.
+/// (TODO).  An earlier setup asked about no GELI container, no dm-verity
+/// hash tree and no bcache.
 fn uncovered(d: &Dev, devs: &[Dev], why: String, todo: &str, r: &mut Refusals) {
     let way_out = way_out(d, devs);
-    if d.unasked || matches!(d.fstype.as_deref(), Some("geli" | "DM_verity_hash")) {
+    if d.unasked
+        || matches!(
+            d.fstype.as_deref(),
+            Some("geli" | "DM_verity_hash" | "bcache")
+        )
+    {
         r.uncovered_unasked(why, todo, way_out);
     } else {
         r.uncovered("uncovered", why, todo, way_out);

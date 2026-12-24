@@ -293,10 +293,15 @@ pub(crate) fn redacted(text: &str, spans: Vec<(usize, usize)>) -> Cow<'_, str> {
 }
 
 /// Whether REPO has `REDACTED` for its password, as a run's record has it:
-/// it isn't the address the run was given.
+/// it isn't the address the run was given.  By where a password begins only:
+/// the `@` after it may be hidden with it (`https://nas:80OO/r?password=p@ss`).
 pub(crate) fn is_hidden(repo: &str) -> bool {
-    let all = addresses(repo);
-    all.iter().any(|a| a.password == Some("REDACTED"))
+    repo.match_indices("REDACTED").any(|(k, hidden)| {
+        let before = repo[..k].trim_end_matches(['"', '\'']);
+        // (Not a report's name for something, `REDACTED1`.)
+        let word = !repo[k + hidden.len()..].starts_with(char::is_alphanumeric);
+        word && before.ends_with([':', '='])
+    })
 }
 
 /// Whether an address begins in TEXT, by a scheme we know and its `://`.

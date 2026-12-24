@@ -3429,6 +3429,7 @@ mod tests {
         let mut all = addresses_with_passwords();
         // Maybe one with none: the record has `nas:REDACTED@b`.
         all.push("rest:https://nas:80/a@b".into());
+        all.extend(reviewed_addresses().into_iter().map(|a| a.0));
         for repo in all {
             let v = load_run_record(&ways_to_give(&repo)[0], 1, "", "/srv/l", None);
             let shown = v.arr_at(&["args"])[4].as_str().unwrap();

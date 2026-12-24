@@ -794,8 +794,9 @@ impl<'a> Opener<'a> {
     /// Why the kernel shows no partition of the whole disk D, which has a
     /// table, and how many that has.  None for a disk that holds something
     /// as a whole (a filesystem, whose first sector may look like an MBR; a
-    /// RAID or pool member, with an older table or one that is the array's),
-    /// and for `parttable::unshown`'s.
+    /// RAID or pool member, with an older table or one that is the array's)
+    /// and can't be a half of a partitioned RAID1 (`Disk::half`), and for
+    /// `parttable::unshown`'s.
     fn unshown(&self, d: &Dev) -> Option<(Unshown, usize)> {
         let half = self.mark(d).is_some_and(Disk::half);
         if !(d.fstype.is_empty() || half || self.old_fat(d)) || !d.children.is_empty() {

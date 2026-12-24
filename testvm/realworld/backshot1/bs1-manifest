@@ -600,6 +600,19 @@ PROXMOX_REMADE = ["etc/issue", "etc/kernel/proxmox-boot-uuids", "etc/apt/apt.con
 # ~/.bashrc writes the file again even when it has nothing to change.
 MX_REMADE = {"usr/bin/early-bg": [".fehbg"],
              "usr/bin/xdg-user-dirs-update.real": ["home/*/.bashrc"]}
+# MX's mark of the runlevel, by lightdm-gtk-greeter-mx's lightdm-shutdown.
+# Its 02_MX.conf has lightdm run that as root each time a greeter starts
+# (greeter-setup-script): it touches /etc/current_run_level and, where the
+# runlevel is 0 or 6, as at the greeter that comes once a shutdown has ended
+# the session, writes the digit in it.  So a boot gives the file a new mtime
+# and a shutdown can change its bytes (MX 25.4's rehearsal, 2026-12-24: empty
+# on both sides, each time with its boot's mtime, and the one path that
+# failed verify).  No package has the file, so a baseline can lack it, as
+# 25.3's does (debian-13-20261121-065025).  The script does nothing else to
+# it (mx_runlevel_ok): other bytes, a file emptied or gone, another mode,
+# owner or attribute stay unexpected.
+MX_RUNLEVEL, MX_RUNLEVEL_BY = "etc/current_run_level", "usr/bin/lightdm-shutdown"
+MX_RUNLEVEL_EMPTY, *MX_RUNLEVEL_WRITTEN = (hashlib.sha256(b).hexdigest() for b in (b"", b"0\n", b"6\n"))
 
 # Slackware's boot (slackware64-current on the Thinkpad, 2026-11-22: a
 # manifest of / and /boot/efi, a reboot, and another, 952 paths apart), by
@@ -1068,6 +1081,20 @@ def runit_ok(label, rel, old, new):
     if label == "changed":
         return bool(match(RUNIT_CHANGED)) and tn_changed_ok(rel, old[rel], new[rel], RUNIT_CHANGED)
     return label == "added" and bool(match(RUNIT_ADDED)) and stat.S_ISREG(int(new[rel][0], 8))
+
+
+def mx_runlevel_ok(label, rel, old, new):
+    """Whether REL's difference is what lightdm-shutdown (MX_RUNLEVEL_BY, in
+    the baseline) does to MX_RUNLEVEL: changed, still a regular file of the
+    same mode and owner, with the bytes it had or a runlevel's; or added as
+    it makes it, root's, 0644 and without attributes, empty or with a
+    runlevel's bytes."""
+    if rel != MX_RUNLEVEL or MX_RUNLEVEL_BY not in old:
+        return False
+    if label == "changed":
+        return tn_changed_ok(rel, old[rel], new[rel], [rel]) and new[rel][5] in (old[rel][5], *MX_RUNLEVEL_WRITTEN)
+    return (label == "added" and new[rel][:3] == ["0o100644", "0", "0"] and new[rel][6:7] in ([], ["-"])
+            and new[rel][5] in (MX_RUNLEVEL_EMPTY, *MX_RUNLEVEL_WRITTEN))
 
 
 def solus_lacks(rows):
@@ -4011,6 +4038,9 @@ def compare(old_path, new_path, reformatted=False, lvm=None, fitted=False):
     mx = [pat for src, pats in MX_REMADE.items() if src in old for pat in pats]
     if mx:
         print(f"MX Linux: written again at a boot or login, so with new mtimes, but the same otherwise: {' '.join(mx)}")
+    if MX_RUNLEVEL_BY in old:
+        print(f"MX Linux: {MX_RUNLEVEL} is {MX_RUNLEVEL_BY}'s, at each greeter: a new mtime, 0 or 6 written in it at a shutdown, "
+              "or the file made, is expected; not another mode, owner or attribute")
     slk = SLACKWARE_SOURCE in old
     slk_remade, slk_expected = (SLACKWARE_REMADE, SLACKWARE_EXPECTED) if slk else ([], [])
     if slk:
@@ -4156,6 +4186,7 @@ def compare(old_path, new_path, reformatted=False, lvm=None, fitted=False):
                        and not any(fnmatch.fnmatch(p, pat) for pat in slk_expected + mga_expected + pclos_expected + tn_expected + bsd + su_expected + first_boot)
                        and not (pclos and pclos_run_ok(label, p, old))
                        and not (runit and runit_ok(label, p, old, new))
+                       and not mx_runlevel_ok(label, p, old, new)
                        and not (void and label == "changed" and old[p][3] == new[p][3] and tn_changed_ok(p, old[p], new[p], VOID_CHANGED))
                        and not (mkinitfs and label == "changed" and p == MKINITFS_CONF)
                        and not (eos and easyos_copy_ok(label, p, eos, old, new))

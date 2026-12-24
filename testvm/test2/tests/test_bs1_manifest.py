@@ -1,6 +1,7 @@
 """bs1-manifest's boot and login churn on fake trees: MX Linux's (lightdm's
 early-bg /.fehbg and mx-goodies' xdg-user-dirs-update rewriting ~/.bashrc,
-held to the same bytes and only on an MX baseline) and dbus-launch's
+held to the same bytes and only on an MX baseline, and lightdm-shutdown's
+/etc/current_run_level, MX 25.4's rehearsal) and dbus-launch's
 ~/.dbus/session-bus file (BackShot1 debian-13-20261121-065025); and the
 inode flags of every regular file, with the btrfs.compression property the
 kernel writes for a restored compress flag (openSUSE Aeon,
@@ -582,6 +583,130 @@ class VoidAdjtime(unittest.TestCase):
     def test_without_the_script(self):
         (self.root / M.VOID_HWCLOCK).unlink()
         self.held(self.shutdown, "changed: etc/adjtime")
+
+
+class MxRunlevel(unittest.TestCase):
+    """MX's lightdm-shutdown, run by lightdm at every greeter, touches
+    /etc/current_run_level and writes the runlevel in it at a shutdown: 0 or
+    6 and a newline (the rehearsal of 2026-12-24, whose verify failed on that
+    path alone).  Only that, and only with that script in the baseline."""
+
+    REL = "etc/current_run_level"
+    BY = "usr/bin/lightdm-shutdown"
+
+    def setUp(self):
+        self.t = Path(tempfile.mkdtemp())
+        self.addCleanup(shutil.rmtree, self.t)
+        self.root = self.t / "root"
+        put(self.root, self.BY, "#!/bin/bash\ntouch /etc/current_run_level\n")
+        put(self.root, self.REL).chmod(0o644)
+        put(self.root, "etc/hostname", "mx\n")
+
+    touch = SlackwareChurn.touch
+
+    def write(self, name, owner=("0", "0"), attrs="-"):
+        """The tree's manifest, every file root's but for REL's OWNER, and
+        with REL's ATTRS."""
+        out = self.t / name
+        with mock.patch.object(M, "xattrs", lambda p: attrs if str(p).endswith("/" + self.REL) else "-"):
+            M.write(str(self.root), str(out))
+        rows = [ln.split("\t") for ln in out.read_text().splitlines()]
+        out.write_text("".join("\t".join([*r[:2], *(owner if r[0] == self.REL else ("0", "0")), *r[4:]]) + "\n" for r in rows))
+        return str(out)
+
+    def compare(self, change, **after):
+        a = self.write("a.tsv")
+        change()
+        buf = io.StringIO()
+        with contextlib.redirect_stdout(buf):
+            rc = M.compare(a, self.write("b.tsv", **after))
+        return rc, buf.getvalue()
+
+    def fine(self, change, count):
+        rc, out = self.compare(change)
+        self.assertEqual(rc, 0, out)
+        self.assertIn(f"{count}, of which unexpected: 0", out)
+        self.assertIn(f"MX Linux: {self.REL} is {self.BY}'s", out)
+
+    def held(self, change, *lines, **after):
+        rc, out = self.compare(change, **after)
+        self.assertEqual(rc, 1, out)
+        self.assertEqual(out.split("files compared: ")[1].splitlines()[1:], list(lines), out)
+
+    def test_a_boot(self):
+        self.fine(lambda: self.touch(self.REL), "changed: 1")
+
+    def test_a_shutdown_or_a_reboot(self):
+        for before, after in (("", "0\n"), ("", "6\n"), ("6\n", "0\n"), ("0\n", "6\n"), ("6\n", "6\n"), ("5\n", "6\n")):
+            with self.subTest(before=before, after=after):
+                put(self.root, self.REL, before)
+                self.fine(lambda: self.touch(self.REL, after), "changed: 1")
+
+    def test_other_bytes(self):
+        # The script never empties it, and writes no other runlevel.
+        for before, after in (("6\n", ""), ("", "5\n"), ("", "6"), ("", "60\n"), ("", "PATH=/tmp\n")):
+            with self.subTest(before=before, after=after):
+                put(self.root, self.REL, before)
+                self.held(lambda: self.touch(self.REL, after), f"changed: {self.REL}")
+
+    def test_another_mode(self):
+        for content in (None, "6\n"):
+            with self.subTest(content=content):
+                put(self.root, self.REL).chmod(0o644)
+                self.held(lambda: (self.touch(self.REL, content), (self.root / self.REL).chmod(0o664)),
+                          f"changed: {self.REL} (mode 0o100644 -> 0o100664)")
+
+    def test_another_owner(self):
+        self.held(lambda: self.touch(self.REL), f"changed: {self.REL} (uid 0 -> 1000)", owner=("1000", "0"))
+        self.held(lambda: self.touch(self.REL), f"changed: {self.REL} (gid 0 -> 1000)", owner=("0", "1000"))
+
+    def test_another_attribute(self):
+        attrs = "user.x=" + base64.b64encode(b"y").decode()
+        self.held(lambda: self.touch(self.REL), f"xattrs: {self.REL} (user.x: (none) -> b'y')", attrs=attrs)
+
+    def test_another_type(self):
+        def change():
+            (self.root / self.REL).unlink()
+            (self.root / self.REL).symlink_to("/run/runlevel")
+        self.held(change, f"changed: {self.REL}")
+
+    def test_gone(self):
+        self.held((self.root / self.REL).unlink, f"missing: {self.REL}")
+
+    def test_made_at_the_first_greeter(self):
+        # Not in the image: a baseline from before one lacks it (25.3's).
+        for content in ("", "0\n", "6\n"):
+            with self.subTest(content=content):
+                (self.root / self.REL).unlink()
+                self.fine(lambda: put(self.root, self.REL, content).chmod(0o644), "added: 1")
+
+    def test_made_otherwise(self):
+        for content, mode in (("5\n", 0o644), ("x", 0o644), ("", 0o600), ("6\n", 0o755)):
+            with self.subTest(content=content, mode=oct(mode)):
+                (self.root / self.REL).unlink()
+                self.held(lambda: put(self.root, self.REL, content).chmod(mode), f"added: {self.REL}")
+        for after in ({"owner": ("1000", "0")}, {"owner": ("0", "1000")}, {"attrs": "user.x=" + base64.b64encode(b"y").decode()}):
+            with self.subTest(after=after):
+                (self.root / self.REL).unlink()
+                self.held(lambda: put(self.root, self.REL).chmod(0o644), f"added: {self.REL}", **after)
+        for make, unmake in ((lambda p: p.symlink_to("/run/runlevel"), Path.unlink), (Path.mkdir, Path.rmdir)):
+            (self.root / self.REL).unlink(missing_ok=True)
+            self.held(lambda: make(self.root / self.REL), f"added: {self.REL}")
+            unmake(self.root / self.REL)
+
+    def test_without_the_script(self):
+        # Another system, or one where it came with the restore.
+        (self.root / self.BY).unlink()
+        self.held(lambda: self.touch(self.REL), f"changed: {self.REL}")
+        self.held(lambda: (self.touch(self.REL, "6\n"), put(self.root, self.BY, "#!/bin/bash\n")),
+                  f"added: {self.BY}", f"changed: {self.REL}")
+        for rel in (self.BY, self.REL):
+            (self.root / rel).unlink()
+        self.held(lambda: put(self.root, self.REL).chmod(0o644), f"added: {self.REL}")
+
+    def test_the_rest_is_held(self):
+        self.held(lambda: (self.touch(self.REL), self.touch("etc/hostname"), self.touch(self.BY)),
+                  "changed: etc/hostname", f"changed: {self.BY}")
 
 
 class Boot66Churn(unittest.TestCase):

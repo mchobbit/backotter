@@ -12834,6 +12834,9 @@ fn lv_ends_by_segment_and_stripe() {
             {"extent_count": 5, "stripes": ["pv0", 20]}]},
           {"name": "striped", "segments": [{"extent_count": 8, "stripes": ["pv0", 30, "pv1", 0]}]},
           {"name": "small", "segments": [{"extent_count": 1, "stripes": ["pv0", 40]}]},
+          {"name": "grown", "segments": [
+            {"extent_count": 1, "stripes": ["pv0", 41]},
+            {"extent_count": 9, "stripes": ["pv0", 50]}]},
           {"name": "elsewhere", "segments": [{"extent_count": 8, "stripes": ["pv1", 9]}]},
           {"name": "damaged", "segments": [
             {"extent_count": 8, "stripes": ["pv0", 18446744073709551615]},
@@ -12844,17 +12847,20 @@ fn lv_ends_by_segment_and_stripe() {
     let pv = crate::json::parse(r#"{"name": "pv0", "pe_start_bytes": 1048576}"#).unwrap();
     let e = |n: &str, o: u64, l: u64| (n.to_string(), o * M, l * M);
     assert_eq!(
-        lv_ends(&vg, &pv),
+        lv_ends(&vg, &pv, KEPT_HEAD),
         [
             e("two", 1, 8),
             e("two", 1 + 25 * 4 - 1, 1),
             e("striped", 1 + 30 * 4, 8),
             e("striped", 1 + 34 * 4 - 1, 1),
             e("small", 1 + 40 * 4, 4),
+            e("grown", 1 + 41 * 4, 4),
+            e("grown", 1 + 50 * 4, 4),
+            e("grown", 1 + 59 * 4 - 1, 1),
         ]
     );
     let no_start = crate::json::parse(r#"{"name": "pv0"}"#).unwrap();
-    assert!(lv_ends(&vg, &no_start).is_empty());
+    assert!(lv_ends(&vg, &no_start, KEPT_HEAD).is_empty());
     let dd = |o, l| zero_at("/dev/x", o, l).argv[3..6].join(" ");
     assert_eq!(dd(17 * M, 8 * M), "bs=1048576 seek=17 count=8");
     assert_eq!(dd(M + 4096, M), "bs=4096 seek=257 count=256");

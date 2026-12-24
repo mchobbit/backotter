@@ -54,7 +54,7 @@ const BOOTED: &str = "booted";
 /// How much of a place is looked at: a file system's superblock and its
 /// first files.  Of a container more, for what is in it: LUKS2's header is
 /// 16 MiB, and LVM's volumes start behind 1 MiB of its own (`volumes_in`
-/// those too that are further in).
+/// what is further in).
 const HEAD: u64 = 8 << 20;
 const CONTAINER_HEAD: u64 = 48 << 20;
 
@@ -83,8 +83,8 @@ pub(crate) struct Left {
     pub(crate) booted: bool,
     older: BTreeSet<String>,
     made: BTreeSet<String>,
-    /// None once assemble has ended or format begins: what is in a container
-    /// from then on may be too far into it for `CONTAINER_HEAD` to show.
+    /// None once assemble has ended or format begins: from then on a restore
+    /// may be in one.
     begun: BTreeSet<String>,
     held: BTreeSet<String>,
 }
@@ -157,7 +157,7 @@ struct Place {
     node: String,
     dev: String,
     disks: Vec<String>,
-    volumes: Vec<(u64, u64)>,
+    volumes: Option<Vec<(u64, u64)>>,
 }
 
 impl Place {
@@ -221,53 +221,131 @@ fn places(layout: &Layout, mapping: &Mapping, system: &System, built: &Built) ->
                 .filter(|c| names_node(c, node))
                 .flat_map(|c| c.on.clone())
                 .collect(),
-            volumes: Vec::new(),
+            volumes: Some(Vec::new()),
         });
     }
     out
 }
 
-/// Where the logical volumes start and end that are in the source's device
-/// DEV, be it in a container on it or in an array (`lv_ends`): from a byte on
-/// so many.
-fn volumes_in(layout: &Layout, dev: &str) -> Vec<(u64, u64)> {
+/// Where what is in the arrays and containers on the source's device DEV
+/// starts, and in the logical volumes there, and where these end (`lv_ends`):
+/// from a byte on so many.  None: load can't tell where one of them is.
+fn volumes_in(layout: &Layout, dev: &str) -> Option<Vec<(u64, u64)>> {
+    let of_group = |x: &String| {
+        let c = layout.content(x);
+        c.and_then(|c| c.get_str("type")) == Some("LVM2_member")
+    };
     let mut out = Vec::new();
+    // How much of a volume: a container's data in one is further in.
+    let mut head = HEAD;
+    let all = ["dm_devices", "md_arrays"].map(|l| layout.arr(&["storage", l]));
+    let names = all.into_iter().flatten().filter_map(|x| x.get_str("name"));
+    for x in names.filter(|x| *x != dev) {
+        let Some(way) = way_up(layout, dev, x, 0) else {
+            continue;
+        };
+        let volume = way[..way.len() - 1].iter().position(of_group);
+        let (at, len) = down(layout, &way[volume.map_or(0, |i| i + 1)..], (0, HEAD))?;
+        match volume {
+            Some(_) => head = head.max(at.checked_add(len)?),
+            None => out.push((at, len)),
+        }
+    }
     for vg in layout.arr(&["storage", "lvm", "volume_groups"]) {
         let pvs = vg.get("physical_volumes").and_then(Value::as_array);
         for pv in pvs.into_iter().flatten() {
-            let at = pv
-                .get_str("device")
-                .and_then(|x| start_in(layout, x, dev, 0));
-            let ends = at.map(|at| lv_ends(vg, pv).into_iter().map(move |(_, o, n)| (at, o, n)));
-            let ends = ends.into_iter().flatten();
-            out.extend(ends.filter_map(|(at, o, n)| Some((at.checked_add(o)?, n))));
+            let on = pv.get_str("device").unwrap_or_default();
+            let Some(way) = way_up(layout, dev, on, 0) else {
+                continue;
+            };
+            for (_, at, len) in lv_ends(vg, pv, head) {
+                out.push(down(layout, &way, (at, len))?);
+            }
         }
     }
-    out
+    Some(out)
 }
 
-/// How far into the source's device DEV the source's device X starts that is
-/// on it, DEPTH below another.  None: it isn't, or in stripes.
-fn start_in(layout: &Layout, x: &str, dev: &str, depth: usize) -> Option<u64> {
+/// The source's devices from DEV up to X, which is on it, DEPTH below
+/// another.  None: it isn't.
+fn way_up(layout: &Layout, dev: &str, x: &str, depth: usize) -> Option<Vec<String>> {
     if x == dev {
-        return Some(0);
+        return Some(vec![x.into()]);
     }
     let on = layout.slaves(x);
-    on.iter().filter(|_| depth < 8).find_map(|under| {
-        let at = start_in(layout, under, dev, depth + 1)?;
-        let c = layout.content(under)?;
-        let start = match c.get_str("type")? {
-            "linux_raid_member" if c.get_str("level") != Some("raid1") => return None,
-            "linux_raid_member" => data_offset(c),
-            "crypto_LUKS" => {
-                let segment = c.at(&["segments", "0"]);
-                let segment = segment.and_then(|s| s.get_u64_lenient("offset"));
-                segment.unwrap_or(data_offset(c))
+    let mut on = on.iter().filter(|_| depth < 8);
+    let mut way = on.find_map(|under| way_up(layout, dev, under, depth + 1))?;
+    way.push(x.into());
+    Some(way)
+}
+
+/// Where the PART (from a byte on so many) of the last device of WAY
+/// (`way_up`) is on its first.
+fn down(layout: &Layout, way: &[String], part: (u64, u64)) -> Option<(u64, u64)> {
+    let mut steps = way.windows(2).rev();
+    steps.try_fold(part, |part, x| below(layout, &x[1], &x[0], part))
+}
+
+/// Where the part of the source's array or container X (or volume) is on
+/// UNDER, one of those it is on: in an array of stripes, all of the rows that
+/// it is in.
+fn below(layout: &Layout, x: &str, under: &str, (at, len): (u64, u64)) -> Option<(u64, u64)> {
+    let Some(c) = layout.content(under) else {
+        // (A hidden volume, one half of another or a pool's: as far in.)
+        return Some((at, len));
+    };
+    let (start, at, len) = match c.get_str("type")? {
+        "crypto_LUKS" => {
+            let segment = c.at(&["segments", "0"]);
+            let segment = segment.and_then(|s| s.get_u64_lenient("offset"));
+            (segment.unwrap_or(data_offset(c)), at, len)
+        }
+        "linux_raid_member" if c.get_str("level") == Some("raid1") => (data_offset(c), at, len),
+        "linux_raid_member" => {
+            let chunk = c.get_u64("chunk_size").filter(|n| *n > 0)?;
+            let first = md_row(c, at / chunk)?;
+            let end = md_row(c, at.checked_add(len)?.checked_sub(1)? / chunk)?.checked_add(1)?;
+            // Where its smallest member ends, a raid0 goes on on the others.
+            let of = layout.slaves(x);
+            let ends = of
+                .iter()
+                .map(|m| layout.content(m)?.get_u64("data_size_bytes"));
+            if c.get_str("level") == Some("raid0") && end > ends.min()?? / chunk {
+                return None;
             }
-            _ => return None,
-        };
-        at.checked_add(start)
-    })
+            let rows = end.checked_sub(first)?;
+            (
+                data_offset(c),
+                first.checked_mul(chunk)?,
+                rows.checked_mul(chunk)?,
+            )
+        }
+        _ => return None,
+    };
+    Some((start.checked_add(at)?, len))
+}
+
+/// The row that chunk N is in, or its first copy, on each member of an array
+/// of stripes that one with the content C is of.
+fn md_row(c: &Value, n: u64) -> Option<u64> {
+    let disks = c.get_u64("raid_disks")?;
+    match c.get_str("level")? {
+        "raid0" => n.checked_div(disks),
+        "raid4" | "raid5" => n.checked_div(disks.checked_sub(1)?),
+        "raid6" => n.checked_div(disks.checked_sub(2)?),
+        "raid10" => {
+            // As in `md_layout_name`: near copies, and offset ones a row on.
+            let how = c.get_u64("layout")?;
+            let rows = if how & 0x10000 == 0 {
+                1
+            } else {
+                (how >> 8) & 0xff
+            };
+            let row = n.checked_mul(how & 0xff)?.checked_div(disks)?;
+            row.checked_mul(rows)
+        }
+        _ => None,
+    }
 }
 
 /// Whether the command C has NODE among its words, or in a script, or
@@ -365,7 +443,13 @@ fn held_by(
         None => return None,
     };
     let head = (0, HEAD);
-    let container = |from: u64| [&[(from, container_head())], volumes].concat();
+    let container = |from: u64| {
+        let len = container_head();
+        let end = from.saturating_add(len);
+        let further = |x: &&(u64, u64)| x.0 < from || x.0.saturating_add(x.1) > end;
+        let volumes = volumes.iter().filter(further).copied();
+        std::iter::once((from, len)).chain(volumes).collect()
+    };
     let parts = match kind.as_str() {
         // What is in the array: md writes to the superblock before it
         // whenever the array is started or stopped.
@@ -448,7 +532,10 @@ fn looked_at(
     let places = places(layout, mapping, system, built).into_iter();
     places
         .filter(|p| of.contains(&p.stage))
-        .filter_map(|p| found(sys, fam, &p.node, &p.volumes).map(|f| (p, f)))
+        .filter_map(|p| {
+            let volumes = p.volumes.as_deref().unwrap_or_default();
+            found(sys, fam, &p.node, volumes).map(|f| (p, f))
+        })
         .collect()
 }
 
@@ -889,16 +976,18 @@ impl Before {
                         left.older.extend(f.half.filter(|_| !self.over_unknown));
                     }
                     // Run again, assemble makes anew what it had made when it
-                    // stopped.  Not a volume group that it hadn't come to:
-                    // that came back with an array, and is older as above,
-                    // but after an earlier attempt somebody may have made it.
+                    // stopped, where what is put into that since shows.  Not
+                    // a volume group that it hadn't come to: that came back
+                    // with an array, and is older as above, but after an
+                    // earlier attempt somebody may have made it.
                     let vg = |c: &Cmd| c.argv.first().is_some_and(|p| p == "vgcfgrestore");
                     let mut made = ran.iter().filter(|c| vg(c));
                     let is_ours = f.content.get_str("vg_name").is_none()
                         || made.any(|c| names_node(c, &p.node));
-                    if new && !ended && is_ours {
+                    let shows = new && !ended && p.volumes.is_some();
+                    if shows && is_ours {
                         left.begun.insert(sha);
-                    } else if new && !ended && !self.over_unknown && !self.again {
+                    } else if shows && !self.over_unknown && !self.again {
                         left.older.insert(sha);
                     }
                 }
@@ -1094,35 +1183,224 @@ mod tests {
         }
     }
 
-    /// Where a group's volumes are in what it is on: in its partition, in a
-    /// container on an array and on that one's members, and on an array of
-    /// stripes, but not where on the members.
+    /// Where a group's volumes are in what it is on: in a container, in the
+    /// array that is on and on that one's members, and in an array of stripes.
     #[test]
     fn where_the_volumes_are_in_a_container() {
-        // In MiB: the first 8 of each and the last.
-        let at = |guest: &str, dev: &str| -> Vec<u64> {
+        // In MiB, and so many.
+        let at = |guest: &str, dev: &str| {
             let file = format!(
                 "{}/tests/corpus/{guest}/src.json",
                 env!("CARGO_MANIFEST_DIR")
             );
             let v = crate::json::parse(&std::fs::read_to_string(file).unwrap()).unwrap();
-            let all = volumes_in(&Layout::from_json(v).unwrap(), dev);
-            assert!(
-                all.iter()
-                    .map(|x| x.1 >> 20)
-                    .eq([8, 1].into_iter().cycle().take(all.len()))
-            );
-            all.iter().map(|x| x.0 >> 20).collect()
+            mib(&Layout::from_json(v).unwrap(), dev).unwrap()
         };
         let stack = |dev| at("debian13-stack", dev);
-        let volumes = [1, 7168, 7169, 9216, 9217, 10240];
+        let volumes = [
+            (1, 8),
+            (7168, 1),
+            (7169, 8),
+            (9216, 1),
+            (9217, 8),
+            (10240, 1),
+        ];
+        let from = |start: u64| volumes.map(|(x, len)| (start + x, len));
         assert_eq!(stack("dm-0"), volumes);
-        assert_eq!(stack("md1"), volumes.map(|x| x + 16));
-        assert_eq!(stack("vda3"), volumes.map(|x| x + 16 + 9));
+        assert_eq!(stack("md1"), [&[(16, 8)], &from(16)[..]].concat());
+        // (The container, and then the array, show first.)
+        assert_eq!(stack("vda3"), [&[(25, 8), (9, 8)], &from(25)[..]].concat());
         assert_eq!(stack("vdb3"), stack("vda3"));
-        assert_eq!(at("rocky10-raid5", "md127"), [1, 28652, 28653, 30696]);
-        for (guest, dev) in [("debian13-stack", "vda2"), ("rocky10-raid5", "vda2")] {
-            assert!(at(guest, dev).is_empty(), "{guest} {dev}");
+        assert_eq!(
+            at("rocky10-raid5", "md127"),
+            [(1, 8), (28652, 1), (28653, 8), (30696, 1)]
+        );
+    }
+
+    /// `volumes_in` DEV, in MiB.
+    fn mib(lay: &Layout, dev: &str) -> Option<Vec<(u64, u64)>> {
+        let all = volumes_in(lay, dev)?.into_iter();
+        Some(all.map(|(at, len)| (at >> 20, len >> 20)).collect())
+    }
+
+    /// What is in a container or an array in another, or in one in a volume,
+    /// starts further in than the outer one's own head goes; and nothing
+    /// tells where a volume is whose group is in another's volume.
+    #[test]
+    fn where_things_are_in_a_container_in_another() {
+        use crate::load::layout::sample;
+        let at = |l: &str| {
+            let v = crate::json::parse(l).unwrap();
+            mib(&Layout::from_json(v).unwrap(), "vda3")
+        };
+        // Device X (the first of that name) holds CONTENT, and one more is there.
+        let holds = |l: &str, x: &str, content: &str| {
+            let name = format!(r#"{{"name": "{x}", "#);
+            l.replacen(&name, &format!(r#"{name}"content": {{{content}}}, "#), 1)
+        };
+        let with = |l: &str, list: &str, x: &str| {
+            let list = format!(r#""{list}": ["#);
+            let l = l.replacen(&list, &format!("{list}{{{x}}}, "), 1);
+            l.replacen("}, ]", "}]", 1)
+        };
+        let luks = r#""type": "crypto_LUKS", "segments": {"0": {"offset": "16777216"}}"#;
+        let mirror =
+            r#""type": "linux_raid_member", "level": "raid1", "data_offset_bytes": 135266304"#;
+
+        let l = holds(&sample::luks_keyfile(), "vda3", luks);
+        assert_eq!(at(&l).unwrap(), [(16, 8)]);
+        let array = r#""name": "md0", "md": {"members": [{"device": "dm-1"}]}, "x": 0"#;
+        let l = with(&holds(&l, "dm-1", mirror), "md_arrays", array);
+        assert_eq!(at(&l).unwrap(), [(16, 8), (145, 8)]);
+
+        let l = sample::fittable_lvm(false);
+        let ends = |head| [(1, head), (13008, 1), (13009, head), (13520, 1)];
+        assert_eq!(at(&l).unwrap(), ends(8));
+        let crypt = r#""name": "dm-9", "slaves": ["dm-0"]"#;
+        let l = with(&holds(&l, "dm-0", luks), "dm_devices", crypt);
+        assert_eq!(at(&l).unwrap(), ends(24));
+        // (One half of a mirrored volume under it.)
+        let half = r#""name": "dm-8", "slaves": ["vda3"]"#;
+        let on_half = |l: &str| l.replacen(r#""slaves": ["vda3"]"#, r#""slaves": ["dm-8"]"#, 2);
+        assert_eq!(
+            at(&with(&on_half(&l), "dm_devices", half)).unwrap(),
+            ends(24)
+        );
+        let l = holds(&l, "dm-9", r#""type": "LVM2_member""#);
+        let inner = r#""name": "dm-10", "slaves": ["dm-9"]"#;
+        assert_eq!(at(&with(&l, "dm_devices", inner)), None);
+    }
+
+    /// ubuntu26-raid's layout, once CHANGE has changed what the members of
+    /// its array hold, vda2 to vdd2.
+    fn array_of_four(mut change: impl FnMut(usize, &mut Value)) -> Layout {
+        let file = concat!(
+            env!("CARGO_MANIFEST_DIR"),
+            "/tests/corpus/ubuntu26-raid/src.json"
+        );
+        let mut v = crate::json::parse(&std::fs::read_to_string(file).unwrap()).unwrap();
+        let mut n = 0;
+        crate::load::layout::for_each_device_mut(&mut v, |d| {
+            let of = |c: &&mut Value| c.get_str("type") == Some("linux_raid_member");
+            if let Some(c) = d.get_mut("content").filter(of) {
+                change(n, c);
+                n += 1;
+            }
+        });
+        assert_eq!(n, 4);
+        Layout::from_json(v).unwrap()
+    }
+
+    /// In an array of stripes a volume is in whole rows of chunks, here of
+    /// 512 KiB: where depends on the level, and load can't tell in one that
+    /// isn't in stripes, nor in a raid0 where its smallest member has ended.
+    #[test]
+    fn where_the_volumes_are_in_an_array_of_stripes() {
+        let half = 512 << 10;
+        // The volumes are from 1 MiB on and from 2049 on, up to 30697: the
+        // rows of these, with as many chunks of data in each, and so many.
+        let two = [(1, 8), (2048, 1), (2049, 8), (30696, 1)];
+        let three = [(0, 6), (1365, 1), (1366, 6), (20464, 1)];
+        let four = [(0, 5), (1024, 1), (1024, 5), (15348, 1)];
+        // (Each row's copy is the next one.)
+        let four_offset = [(0, 9), (2048, 1), (2048, 9), (30696, 1)];
+        for (level, how, smallest, first, want) in [
+            ("raid10", 0x102, 0, 8, Some(two)),
+            ("raid10", 0x201, 0, 4, Some(four)),
+            ("raid10", 0x10201, 0, 7, Some(four_offset)),
+            ("raid4", 0, 0, 6, Some(three)),
+            ("raid5", 2, 0, 6, Some(three)),
+            ("raid6", 2, 0, 8, Some(two)),
+            ("raid0", 0, 15349, 4, Some(four)),
+            ("raid0", 0, 15348, 0, None),
+            ("linear", 0, 15349, 0, None),
+        ] {
+            let lay = array_of_four(|i, c| {
+                c.put("level", level);
+                c.put("layout", how);
+                let rows = if i == 2 { smallest } else { 31000 };
+                c.put("data_size_bytes", rows * half);
+            });
+            // (The members' data is from 9 MiB on, and there the array starts.)
+            let want = want.map(|x| {
+                let rows = x.map(|(row, n)| ((18 + row) * half, n * half));
+                [&[(18 * half, first * half)], &rows[..]].concat()
+            });
+            for dev in ["vda2", "vdd2"] {
+                assert_eq!(volumes_in(&lay, dev), want, "{level} {how:x} {dev}");
+            }
+        }
+    }
+
+    /// The same in mdadm's own arrays: what is written into a part shows
+    /// there on a member.
+    #[test]
+    #[ignore = "root only: loop devices and mdadm"]
+    fn a_real_array_has_its_parts_there() {
+        let sh = |a: &str| {
+            let o = std::process::Command::new("sh").args(["-c", a]).output();
+            let o = o.unwrap();
+            assert!(o.status.success(), "{a}: {o:?}");
+            String::from_utf8(o.stdout).unwrap()
+        };
+        let node = format!("/dev/md/bkotest{}", std::process::id());
+        for how in [
+            "raid0",
+            "raid4",
+            "raid5 --layout=ls",
+            "raid5 --layout=ra",
+            "raid5 --layout=parity-first",
+            "raid6",
+            "raid10 --layout=n2",
+            "raid10 --layout=n3",
+            "raid10 --layout=o2",
+            "raid10 --layout=o3",
+            "raid10 --layout=f2",
+        ] {
+            let dir = crate::testutil::TempDir::new("anew-real");
+            let loops = [0, 1, 2, 3].map(|i| {
+                let img = dir.path().join(format!("{i}.img"));
+                let file = std::fs::File::create(&img).unwrap();
+                file.set_len(24 << 20).unwrap();
+                crate::testutil::Loop::new(&img)
+            });
+            let all = loops.each_ref().map(|l| l.0.as_str());
+            sh(&format!(
+                "mdadm --create {node} --run --assume-clean --metadata=1.2 --bitmap=none --chunk=64K --raid-devices=4 --level={how} {}",
+                all.join(" ")
+            ));
+            let dev = |i: usize| FileSource::open_direct(std::path::Path::new(all[i])).unwrap();
+            let lay = array_of_four(|i, c| *c = crate::probe::probe_all(&dev(i))[0].to_json());
+            let size: u64 = sh(&format!("blockdev --getsize64 {node}"))
+                .trim()
+                .parse()
+                .unwrap();
+            let mut n = 1u64;
+            for len in [1u64, 100, 128, 1000, 2048].repeat(6) {
+                n = n.wrapping_mul(0x5851_f42d_4c95_7f2d).wrapping_add(1);
+                let at = (n >> 20) % (size / 512 - len);
+                let there = || {
+                    ["vda2", "vdb2", "vdc2", "vdd2"]
+                        .iter()
+                        .enumerate()
+                        .map(|(i, m)| {
+                            let (from, part) =
+                                below(&lay, "md0", m, (at * 512, len * 512)).unwrap();
+                            assert!(part <= len * 512 + (4 * 64 << 10), "{how}");
+                            sha_of(&dev(i), &[(from, part)]).unwrap()
+                        })
+                        .collect::<Vec<_>>()
+                };
+                let was = there();
+                sh(&format!(
+                    "dd if=/dev/urandom of={node} bs=512 count=1 seek={} oflag=direct status=none",
+                    at + (n >> 40) % len
+                ));
+                assert_ne!(there(), was, "{how} {at} {len}");
+            }
+            sh(&format!(
+                "udevadm settle; mdadm --stop {node}; udevadm settle"
+            ));
         }
     }
 

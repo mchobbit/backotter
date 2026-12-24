@@ -2560,10 +2560,10 @@ z() {{ [ \"$1\" -ge \"$2\" ] || dd if=/dev/zero of=\"$d\" bs=512 seek=\"$1\" cou
 }
 
 /// Where the LVs of VG start and end on its physical volume PV, in bytes
-/// of PV: (LV, offset, length), the first 8 MiB and the last 1 MiB of each
+/// of PV: (LV, offset, length), the first HEAD and the last 1 MiB of each
 /// (of each of its stripes).  Any number the dump lacks, or that overflows,
 /// leaves that LV out.
-pub(super) fn lv_ends(vg: &Value, pv: &Value) -> Vec<(String, u64, u64)> {
+pub(super) fn lv_ends(vg: &Value, pv: &Value, head: u64) -> Vec<(String, u64, u64)> {
     let mut out = Vec::new();
     let (Some(pv_name), Some(start), Some(ext)) = (
         s(pv, "name"),
@@ -2581,8 +2581,10 @@ pub(super) fn lv_ends(vg: &Value, pv: &Value) -> Vec<(String, u64, u64)> {
         let name = s(lv, "name").unwrap_or_default();
         let segs = lv.get("segments").and_then(Value::as_array);
         let segs = segs.map_or(&[][..], |a| a);
+        // How far into the LV the segment starts.
+        let mut into = 0u64;
         for (i, seg) in segs.iter().enumerate() {
-            let (first, last) = (i == 0, i + 1 == segs.len());
+            let last = i + 1 == segs.len();
             let stripes = seg.get("stripes").and_then(Value::as_array);
             let stripes = stripes.map_or(&[][..], |a| a);
             let n = (stripes.len() / 2) as u64;
@@ -2593,6 +2595,8 @@ pub(super) fn lv_ends(vg: &Value, pv: &Value) -> Vec<(String, u64, u64)> {
             else {
                 continue;
             };
+            let head = head.saturating_sub(into / n).min(len);
+            into = into.saturating_add(len.saturating_mul(n));
             for st in stripes.chunks_exact(2) {
                 let at = st[1]
                     .as_u64()
@@ -2602,7 +2606,6 @@ pub(super) fn lv_ends(vg: &Value, pv: &Value) -> Vec<(String, u64, u64)> {
                 let Some(at) = at.filter(|_| st[0].as_str() == Some(pv_name.as_str())) else {
                     continue;
                 };
-                let head = if first { len.min(KEPT_HEAD) } else { 0 };
                 let tail = if last { (len - head).min(ZERO_TAIL) } else { 0 };
                 for (o, l) in [(at, head), (at + len - tail, tail)] {
                     if l > 0 {
@@ -5685,7 +5688,7 @@ impl Builder<'_> {
                 if s(pv, "device").as_deref() == Some(name) {
                     let vn = s(vg, "name").unwrap_or_default();
                     lvs.extend(
-                        lv_ends(vg, pv)
+                        lv_ends(vg, pv, KEPT_HEAD)
                             .into_iter()
                             .map(|(l, o, n)| (format!("{vn}/{l}"), o, n)),
                     );

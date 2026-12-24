@@ -285,10 +285,12 @@ impl Disks {
         let volume: Vec<u8> = volume.iter().flatten().map(|b| b ^ self.key()).collect();
         let write = |dev: &str, from: usize| {
             self.t.file(dev, raw.get(from..).unwrap_or_default());
-            if !volume.is_empty() {
+            if self.on.lvm() && p.ends_with('3') {
                 let f = std::fs::File::options().write(true).open(self.t.p(dev));
-                let at = (self.on.volume() - from) as u64;
-                f.unwrap().write_all_at(&volume, at).unwrap();
+                let (f, at) = (f.unwrap(), (self.on.volume() - from) as u64);
+                // (As long as it is, whether something is on the volume.)
+                f.set_len(at + (128 << 10)).unwrap();
+                f.write_all_at(&volume, at).unwrap();
             }
         };
         if self.s.exists(&format!("/dev/{p}")) {
@@ -944,11 +946,11 @@ fn right(ok: bool, say: impl FnOnce() -> String) -> Result<(), String> {
 fn striped(l: &str) -> String {
     let pv = r#"{"type": "LVM2_member", "usage": "raid", "uuid": "bkoLVM-0000-0000-0000-0000-0000-000001"}"#;
     let member = format!(
-        r#"{{"type": "linux_raid_member", "usage": "raid", "uuid": "{MD}", "label": "deb13:0", "metadata": "1.2", "level": "raid0", "super_offset_bytes": 4096, "data_offset_bytes": {DATA}}}"#
+        r#"{{"type": "linux_raid_member", "usage": "raid", "uuid": "{MD}", "label": "deb13:0", "metadata": "1.2", "level": "raid0", "raid_disks": 1, "chunk_size": 65536, "super_offset_bytes": 4096, "data_offset_bytes": {DATA}, "data_size_bytes": 14177796096}}"#
     );
     let array = format!(
         r#"{{"name": "md0", "kind": "md", "size_bytes": 14177796096, "slaves": ["vda3"], "partitions": [], "content": {pv}, "mounted_at": [],
-            "md": {{"level": "raid0", "raid_disks": 1, "metadata_version": "1.2", "uuid": "a1a1a1a1:00004000:80000000:00000001", "name": "deb13:0",
+            "md": {{"level": "raid0", "raid_disks": 1, "chunk_size": 65536, "metadata_version": "1.2", "uuid": "a1a1a1a1:00004000:80000000:00000001", "name": "deb13:0",
                     "members": [{{"device": "vda3", "slot": "0", "state": "in_sync"}}]}}}}"#
     );
     let l = l.replacen(pv, &member, 1);

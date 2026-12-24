@@ -1769,7 +1769,74 @@ fn zfs_fake(health: &str) -> Fake {
         .text(&["lsblk", "-J", "-s", "-p", "-o", "NAME,KNAME,TYPE", "/dev/vda1"], &tree(&[n("/dev/vda1", "part", "").kid(n("/dev/vda", "disk", ""))]));
     f.zfs_mp.insert("rpool/ROOT/void".into(), ALT.into());
     f.zfs_mp.insert("rpool/home".into(), format!("{ALT}/home"));
+    f.dev_bytes.insert(
+        "/dev/vda3".into(),
+        zfs_label(r#"{"version":5000,"name":"rpool","state":0,"txg":4,"pool_guid":777,"guid":43}"#),
+    );
     f
+}
+
+/// A ZFS pool member whose label's configuration is CFG.
+fn zfs_label(cfg: &str) -> Vec<u8> {
+    crate::probe::zfs::pack::vdev(1 << 20, &crate::json::parse(cfg).unwrap())
+}
+
+/// A member of a pool `zpool import` doesn't list is in none of the pools
+/// opened, so its files aren't in the backup: it is in `unmounted`.  So is
+/// one whose label can't be read; not a spare, which holds none, nor a disk
+/// with partitions that still shows an old pool's label.
+#[test]
+fn a_member_of_a_pool_that_isnt_listed_is_named() {
+    let old = r#"{"version":5000,"name":"tank","state":2,"txg":4,"pool_guid":5,"guid":44}"#;
+    let ours = r#"{"version":5000,"name":"rpool","state":0,"txg":4,"pool_guid":777,"guid":44}"#;
+    let spare = r#"{"version":5000,"state":3,"guid":44}"#;
+    let cases = [
+        (Some(old), "", vec!["ZFS pool tank (ID 5, destroyed)"]),
+        (None, "", vec!["label can't be read"]),
+        (Some(ours), "", vec![]),
+        (Some(spare), "", vec![]),
+        (Some(ours), "zfs_member", vec![]),
+    ];
+    for (label, whole, want) in cases {
+        let t = tree(&[n("/dev/vda", "disk", whole)
+            .kid(n("/dev/vda1", "part", "vfat").uuid("EF"))
+            .kid(n("/dev/vda3", "part", "zfs_member"))
+            .kid(n("/dev/vda4", "part", "zfs_member"))]);
+        let mut scan = vec!["zpool", "import"];
+        let mut import = vec!["zpool", "import", "-f", "-N", "-o", "readonly=on", "-R", ALT];
+        for v in [&mut scan, &mut import] {
+            if !whole.is_empty() {
+                v.extend(["-d", "/dev/vda"]);
+            }
+            v.extend(["-d", "/dev/vda3", "-d", "/dev/vda4"]);
+        }
+        import.push("777");
+        let mut f = zfs_fake("ONLINE")
+            .exact(&lsblk_key(&[]), Out::text(&t))
+            .exact(&lsblk_key(&["/dev/vda"]), Out::text(&t))
+            .text(&scan, "   pool: rpool\n     id: 777\n  state: ONLINE\n")
+            .text(&import, "");
+        if let Some(l) = label {
+            f.dev_bytes.insert("/dev/vda4".into(), zfs_label(l));
+        }
+        if !whole.is_empty() {
+            f.dev_bytes.insert("/dev/vda".into(), zfs_label(old));
+        }
+        let (c, v) = open(&f, &opts(&["vda"], &[("rpool/ROOT", "/run/k")]));
+        ok_or_show(c, &v, &f);
+        let un: Vec<(&str, &str)> = v
+            .get_arr("unmounted")
+            .unwrap()
+            .iter()
+            .filter(|u| u.get_str("kind") == Some("filesystem"))
+            .map(|u| (u.get_str("name").unwrap(), u.get_str("why").unwrap()))
+            .collect();
+        assert_eq!(un.len(), want.len(), "{label:?}: {un:?}");
+        for ((name, why), w) in un.iter().zip(want) {
+            assert_eq!(*name, "/dev/vda4");
+            assert!(why.contains(w) && why.contains("not backed up"), "{why}");
+        }
+    }
 }
 
 #[test]
@@ -4120,7 +4187,7 @@ fn a_disk_by_two_paths_is_refused_and_opens_by_one() {
     };
     let zfs = || {
         let mut f = zfs_fake("ONLINE");
-        let cfg = r#"{"version":5000,"name":"rpool","state":0,"txg":4,"pool_guid":7,"guid":43}"#;
+        let cfg = r#"{"version":5000,"name":"rpool","state":0,"txg":4,"pool_guid":777,"guid":43}"#;
         let cfg = crate::json::parse(cfg).unwrap();
         for d in ["/dev/vda3", "/dev/vdb3"] {
             f.dev_bytes

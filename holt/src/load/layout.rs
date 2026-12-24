@@ -397,6 +397,57 @@ fn pv_on_md_member(v: &mut Value) {
     }
 }
 
+/// The disks of the dump V that load may write.
+fn read_disks(v: &Value) -> Result<Vec<Disk>, String> {
+    let mut disks = Vec::new();
+    for d in v
+        .at(&["storage", "disks"])
+        .and_then(Value::as_array)
+        .into_iter()
+        .flatten()
+    {
+        // A RAM disk; a ZFS volume (zdN), made inside its pool, not
+        // mapped to a disk.
+        if crate::rawpart::unmapped_kind(d) {
+            continue;
+        }
+        let sector = d
+            .get_u64_lenient("logical_sector_size")
+            .unwrap_or(512)
+            .max(512);
+        let tv = d.get("partition_table").cloned().unwrap_or(Value::Null);
+        let table = table(&tv);
+        if !tv.is_null() && table.is_none() {
+            let t = tv.get("type").and_then(Value::as_str).unwrap_or("?");
+            return Err(format!(
+                "{}: partition table type {t:?} isn't one bko-holt load can make",
+                s(d, "name").unwrap_or_default()
+            ));
+        }
+        let parts: Vec<Part> = d
+            .get("partitions")
+            .and_then(Value::as_array)
+            .into_iter()
+            .flatten()
+            .filter_map(|p| part(p, sector))
+            .collect();
+        let content = d.get("content").cloned().unwrap_or(Value::Null);
+        disks.push(Disk {
+            name: s(d, "name").unwrap_or_default(),
+            size_bytes: d.get_u64_lenient("size_bytes").unwrap_or(0),
+            sector_size: sector,
+            model: s(d, "model"),
+            serial: s(d, "serial"),
+            wwid: s(d, "wwid"),
+            used: table.is_some() || !content.is_null(),
+            table,
+            parts,
+            content,
+        });
+    }
+    Ok(disks)
+}
+
 impl Layout {
     /// Checks the document is a dump `load` can read, and reads its disks.
     pub fn from_json(mut v: Value) -> Result<Self, String> {
@@ -461,53 +512,7 @@ impl Layout {
             return Err("the dump wasn't made as root, so it has udev's view of the disks only; dump again as root".into());
         }
         super::seeds::merged(&mut v);
-        let mut disks = Vec::new();
-        for d in v
-            .at(&["storage", "disks"])
-            .and_then(Value::as_array)
-            .into_iter()
-            .flatten()
-        {
-            // A RAM disk; a ZFS volume (zdN), made inside its pool, not
-            // mapped to a disk.
-            if crate::rawpart::unmapped_kind(d) {
-                continue;
-            }
-            let sector = d
-                .get_u64_lenient("logical_sector_size")
-                .unwrap_or(512)
-                .max(512);
-            let tv = d.get("partition_table").cloned().unwrap_or(Value::Null);
-            let table = table(&tv);
-            if !tv.is_null() && table.is_none() {
-                let t = tv.get("type").and_then(Value::as_str).unwrap_or("?");
-                return Err(format!(
-                    "{}: partition table type {t:?} isn't one bko-holt load can make",
-                    s(d, "name").unwrap_or_default()
-                ));
-            }
-            let parts: Vec<Part> = d
-                .get("partitions")
-                .and_then(Value::as_array)
-                .into_iter()
-                .flatten()
-                .filter_map(|p| part(p, sector))
-                .collect();
-            let content = d.get("content").cloned().unwrap_or(Value::Null);
-            disks.push(Disk {
-                name: s(d, "name").unwrap_or_default(),
-                size_bytes: d.get_u64_lenient("size_bytes").unwrap_or(0),
-                sector_size: sector,
-                model: s(d, "model"),
-                serial: s(d, "serial"),
-                wwid: s(d, "wwid"),
-                used: table.is_some() || !content.is_null(),
-                table,
-                parts,
-                content,
-            });
-        }
-        let mut v = v;
+        let mut disks = read_disks(&v)?;
         pv_on_md_member(&mut v);
         crate::other::haiku::rename_parts(&mut v, &mut disks);
         mbr_efi_entry_devices(&mut v, &disks);

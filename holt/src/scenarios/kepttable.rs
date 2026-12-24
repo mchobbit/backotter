@@ -10,6 +10,7 @@ use super::wholeitself::{
     SIZE, all_over, damaged, disk, gpt, lost, roomy, unmade, vdev, with_args,
 };
 use super::{refusals, run, warning_texts};
+use crate::bytes::MemSource;
 use crate::json::Value;
 use crate::load::Stage;
 use crate::probe::{
@@ -26,6 +27,8 @@ type On = (&'static str, &'static str, Vec<u8>);
 /// a feature, a size, or what isn't in the dump.
 fn contents() -> Vec<On> {
     let ext = |incompat: u32, ro: u32| ext::sample::image(0x4, 0x2 | 0x40 | incompat, ro, "e");
+    let mut multi = bcachefs::sample::image("c", 0);
+    multi[4096 + 123] = 2;
     let mut b2 = btrfs::sample::image("b", 0);
     b2[0x10088] = 2;
     let mut too_big = ext4(0x33, "data");
@@ -63,6 +66,7 @@ fn contents() -> Vec<On> {
         ("btrfs", "btrfs", btrfs::sample::image("b", 0)),
         ("btrfs, one of two", "btrfs", b2),
         ("bcachefs", "bcachefs", bcachefs::sample::image("c", 0)),
+        ("bcachefs, one of two", "bcachefs", multi),
         ("xfs", "xfs", xfs(0, b"XFSB")),
         ("xfs external log", "xfs", xfs(48, &[0; 8])),
         ("an xfs's log", "", xfs::sample::log_record(0xa0)),
@@ -201,8 +205,8 @@ fn one_of_two_beside_a_disk_load_can_leave_out() {
 }
 
 /// How a machine has the disk or array it holds on: not at all, or mounted or
-/// waited for by an automount.
-const HOW: [&str; 3] = ["idle", "mounted", "automount"];
+/// waited for by an automount, by its path or its UUID.
+const HOW: [&str; 4] = ["idle", "mounted", "automount", "automount by UUID"];
 
 /// The dump of the Debian machine with IMG on DEV, sdb or md0, of whose
 /// content's type FSTYPE is; in use as HOW has it.
@@ -215,8 +219,14 @@ fn dump(img: &[u8], dev: &str, fstype: &str, how: &str) -> Value {
             fstab = format!("/dev/{dev} /srv {fstype} defaults 0 2\n");
             mounts = format!("23 22 {devno} / /srv rw - {fstype} /dev/{dev} rw\n");
         }
-        "automount" if mounted => {
-            fstab = format!("/dev/{dev} /srv {fstype} x-systemd.automount 0 2\n");
+        "automount" | "automount by UUID" if mounted => {
+            let on = crate::probe::probe_all(&MemSource(img.to_vec()));
+            let uuid = on.iter().find_map(|c| c.uuid.clone());
+            let spec = match uuid.filter(|_| how != "automount") {
+                Some(u) => format!("UUID={u}"),
+                None => format!("/dev/{dev}"),
+            };
+            fstab = format!("{spec} /srv {fstype} x-systemd.automount 0 2\n");
             mounts = "23 22 0:41 / /srv rw - autofs systemd-1 rw\n".into();
         }
         _ => {}
@@ -314,7 +324,12 @@ fn compared((name, fstype, fs): &On) -> (Vec<String>, usize) {
                 let v = dump(&img, dev, fstype, how);
                 let old = as_before::dumps(|| dump(&img, dev, fstype, how));
                 let (p, was) = (with_args(&v, &[]), with_args(&old, &[]));
-                if !p.is_empty() && was.is_empty() {
+                // (Of a filesystem on several disks, which the line names no one
+                // of, load refuses the automount: what it waits for isn't made.)
+                let several = *name == "bcachefs, one of two"
+                    && how.ends_with("UUID")
+                    && with_args(&v, &["--accept-empty", dev]).is_empty();
+                if !p.is_empty() && was.is_empty() && !several {
                     wrong.push(format!("{what}: now refused: {p:?}"));
                 }
                 if !p.is_empty() && refusals(&v).is_empty() && !refusals(&old).is_empty() {

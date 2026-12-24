@@ -51,6 +51,9 @@ pub(crate) struct Dev {
     /// The types of what it holds itself beside a GPT whose partitions the
     /// kernel doesn't show, in use by nothing (`wholedisk::settle`).
     pub(crate) beside: Vec<String>,
+    /// What it holds itself, in use, where the dump has the older table under
+    /// that all the same (`wholedisk::settle`).
+    pub(crate) hidden: Option<Content>,
 }
 
 impl Dev {
@@ -250,6 +253,7 @@ fn examine(sys: &Sys, b: BlockDev) -> Dev {
         fat_itself: false,
         code_only: false,
         beside: vec![],
+        hidden: None,
     };
     // Removable-media drives: often empty (reads fail with ENXIO), and
     // never part of the system's layout.
@@ -556,6 +560,28 @@ impl Ctx<'_> {
         });
         let first = found.next()?;
         found.next().is_none().then(|| first.b.name.clone())
+    }
+
+    /// The device that SPEC, a mount's source or fstab's name of it, means of
+    /// those whose content the dump lacks (`Dev::hidden`) that is on several
+    /// devices: the first one it names, as `A:B`, or that has its UUID or label.
+    /// For load/unrecognised.rs, as `resolve_unprobed`'s.  (With one device a
+    /// mount names it, and fstab's UUID of it is none that the dump knows, as
+    /// ever: load goes on, and dump warns.)
+    fn resolve_hidden(&self, sys: &Sys, spec: &str) -> Option<String> {
+        let several = |d: &&Dev| {
+            let on = d.hidden.as_ref();
+            on.is_some_and(crate::wholedisk::on_several)
+        };
+        let of = |n: &str| self.dev(n).filter(several);
+        let mut parts = spec.split(':').filter(|p| p.starts_with("/dev/"));
+        let by_path = parts.find_map(|p| of(&self.resolve(sys, p)?));
+        let tagged = |d: &&Dev| {
+            let on = d.hidden.as_slice();
+            several(d) && crate::wholedisk::by_tag(on, spec).is_some()
+        };
+        let d = by_path.or_else(|| self.devs.iter().find(tagged))?;
+        Some(d.b.name.clone())
     }
 
     /// The device the tag KEY=VAL (its value unquoted) names, and why, if
@@ -2307,6 +2333,10 @@ fn warn_over_gpt(sys: &Sys, ctx: &Ctx<'_>, out: &Value, said: &[String]) {
             "in use as swap".to_string()
         } else if !d.b.holders.is_empty() {
             format!("in use by {}", d.b.holders.join(", "))
+        } else if let Some(c) = &d.hidden {
+            let with = " with other devices of its filesystem";
+            let several = crate::wholedisk::on_several(c);
+            format!("in use{}", if several { with } else { "" })
         } else {
             match pool {
                 Ok(Some(pool)) => format!("in use by the ZFS pool {pool}"),
@@ -3445,6 +3475,7 @@ pub fn build_with(
         ctx.by_devno(&m.devno)
             .map(|d| d.b.name.clone())
             .or_else(|| ctx.resolve(sys, &m.source))
+            .or_else(|| ctx.resolve_hidden(sys, &m.source))
     };
     // A raw partition mounted itself (read-only, or it wouldn't be one) is
     // backed up as its image, not as its files: no layout mount.
@@ -3514,6 +3545,7 @@ pub fn build_with(
         .map(|e| {
             let (to, why) = ctx.resolve_noted(sys, &e.spec, Some(&e.file));
             let to = to.or_else(|| ctx.resolve_unprobed(&e.spec));
+            let to = to.or_else(|| ctx.resolve_hidden(sys, &e.spec));
             (e, to, why)
         })
         .collect();
@@ -6715,6 +6747,7 @@ mod tests {
                 fat_itself: false,
                 code_only: false,
                 beside: vec![],
+                hidden: None,
             })
         };
         let v = mk(
@@ -6817,6 +6850,7 @@ mod tests {
                 fat_itself: false,
                 code_only: false,
                 beside: vec![],
+                hidden: None,
             })
         };
         // 'é' is 2 bytes; 31 ASCII bytes put it across byte 32.

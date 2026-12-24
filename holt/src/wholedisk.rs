@@ -184,7 +184,7 @@ fn shared(
 /// The one of FOUND that the fstab spec SPEC names by its UUID or label, or by
 /// udev's link of that.  Of an md member no other than itself: udev looks no
 /// further, and the array's filesystem is there too.
-fn by_tag<'a>(found: &'a [Content], spec: &str) -> Option<&'a Content> {
+pub(crate) fn by_tag<'a>(found: &'a [Content], spec: &str) -> Option<&'a Content> {
     let own = if member(found) { 1 } else { found.len() };
     let has = |key: &str, v: &str| {
         found.iter().take(own).find(|c| match key {
@@ -672,7 +672,7 @@ fn ask_kept(
 }
 
 /// Whether the content C is one device of a filesystem on several.
-fn on_several(c: &Content) -> bool {
+pub(crate) fn on_several(c: &Content) -> bool {
     let several =
         |(k, v): &(String, Value)| k.ends_with("_devices") && v.as_u64().is_some_and(|n| n > 1);
     c.details.0.iter().any(several)
@@ -680,9 +680,8 @@ fn on_several(c: &Content) -> bool {
 
 /// Gives each of TOOK its table in DEVS again where load does better by that
 /// (`better_kept`): what load can't make would have it refuse the whole layout,
-/// with no option for a disk that has no table.  (Not one in use that is a
-/// device of a bcachefs on several: with the table, nothing in the dump would
-/// name it as in use.)
+/// with no option for a disk that has no table.  One in use keeps what it holds
+/// as `hidden`, for the mounts and lines of fstab that name that.
 fn put_back(sys: &Sys, devs: &mut [Dev], took: &mut Vec<Took>) {
     let on = took.iter().filter_map(|t| devs.get(t.at));
     let kinds: Vec<String> = on.flat_map(|d| kinds_of(&d.contents)).collect();
@@ -692,12 +691,6 @@ fn put_back(sys: &Sys, devs: &mut [Dev], took: &mut Vec<Took>) {
         let taken = ask(sys, devs, &kinds);
         let mut each = sets(devs, took);
         each.sort_by_key(|at| took.iter().any(|t| at.contains(&t.at) && !t.idle));
-        let several = took.iter().filter(|t| {
-            let first = devs.get(t.at).and_then(|d| d.contents.first());
-            !t.idle && first.is_some_and(|c| c.kind == "bcachefs" && on_several(c))
-        });
-        let several: Vec<usize> = several.map(|t| t.at).collect();
-        each.retain(|at| !at.iter().any(|i| several.contains(i)));
         let back = each.into_iter().find(|at| {
             let kept = ask_kept(sys, devs, took, at, &kinds);
             let on: Vec<&Dev> = at.iter().filter_map(|i| devs.get(*i)).collect();
@@ -707,19 +700,14 @@ fn put_back(sys: &Sys, devs: &mut [Dev], took: &mut Vec<Took>) {
             for t in took.iter_mut() {
                 let name = devs.get(t.at).map_or("", |d| &d.b.name);
                 t.made = taken.as_ref().is_some_and(|s| s.makes(name));
-                let own = format!("{name}: ");
-                let why = taken.iter().flat_map(|s| &s.refuses);
-                for why in why.filter(|w| several.contains(&t.at) && w.starts_with(&own)) {
-                    sys.warn_refused(
-                        format!("{why}, and it refuses this layout; move what is on it to a filesystem that load makes, then dump and back up again"),
-                        None,
-                    );
-                }
             }
             return;
         };
         for t in took.iter_mut().filter(|t| back.contains(&t.at)) {
             t.swap(devs);
+            if let Some(d) = devs.get_mut(t.at).filter(|_| !t.idle) {
+                d.hidden = t.other.2.first().cloned();
+            }
         }
         took.retain(|t| !back.contains(&t.at));
     }

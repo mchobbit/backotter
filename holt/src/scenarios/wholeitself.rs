@@ -588,8 +588,7 @@ fn an_automount_of_a_uuid_two_disks_have() {
     let w = warning_texts(&v);
     let w = of(&w, "sdb");
     assert!(
-        w.len() == 1
-            && w[0].starts_with("sdb: btrfs is on the disk itself (not mounted), over a GPT"),
+        w.len() == 1 && w[0].starts_with("sdb: btrfs is on the disk itself (in use), over a GPT"),
         "{w:?}"
     );
 }
@@ -634,6 +633,11 @@ fn an_automount_of_a_filesystem_on_two_disks() {
         ] {
             let what = format!("{spec} {fstype}, {link}");
             let v = dump([&images[0], &images[1]], spec, fstype, link);
+            // Load can't make a bcachefs on two devices.
+            if kind == "bcachefs" {
+                refused_but_for_accept_empty(&v, "/data", &what);
+                continue;
+            }
             for n in ["sdb", "sdc"] {
                 let d = disk(&v, n);
                 assert_eq!(d.get("partition_table"), Some(&Value::Null), "{n}: {what}");
@@ -641,14 +645,6 @@ fn an_automount_of_a_filesystem_on_two_disks() {
             }
             let w = warning_texts(&v);
             assert!(!w.iter().any(|w| w.contains("GPT")), "{what}: {w:?}");
-            // Load can't make a bcachefs on two devices: refused, and marked.
-            // (With the tables, nothing would name its disks as in use.)
-            for n in ["sdb: bcachefs on more", "sdc: bcachefs on more"] {
-                let of = usize::from(kind == "bcachefs");
-                assert_eq!(refusals_of(&v, n), of, "{what}");
-                let p = planned(&v).problems;
-                assert_eq!(p.iter().filter(|p| p.starts_with(n)).count(), of, "{what}");
-            }
         }
     }
     // Not of a copy of the one named (one device ID), nor of another btrfs,
@@ -2088,6 +2084,44 @@ fn a_closed_container_is_said() {
     }
 }
 
+/// Of a bcachefs on sdb and sdc over older GPTs, in use at AT, the dump V has
+/// the tables, as it had; says so of each disk, with what is on it; and marks
+/// the one that the mount or fstab's line names, which load refuses but for
+/// --accept-empty.
+fn refused_but_for_accept_empty(v: &Value, at: &str, what: &str) {
+    for n in ["sdb", "sdc"] {
+        let d = disk(v, n);
+        assert!(d.at(&["partition_table", "type"]).is_some(), "{n}: {what}");
+        assert_eq!(d.get("content"), Some(&Value::Null), "{n}: {what}");
+    }
+    let marks = refusals(v);
+    let [(said, accept)] = &marks[..] else {
+        panic!("{what}: {marks:?}");
+    };
+    let (n, other) = if said.starts_with("sdb: ") {
+        ("sdb", "sdc")
+    } else {
+        ("sdc", "sdb")
+    };
+    assert!(
+        said.starts_with(&format!("{n}: ")) && said.contains(at),
+        "{what}: {said}"
+    );
+    assert_eq!(accept.as_deref(), Some("--accept-empty"), "{what}");
+    let p = planned(v).problems;
+    assert!(
+        p.len() == 1 && p[0].starts_with(&format!("{n}: ")),
+        "{what}: {p:?}"
+    );
+    assert_eq!(with_args(v, &["--accept-empty", n]), [""; 0], "{what}");
+    let w = warning_texts(v);
+    let w = of(&w, other);
+    let said = format!(
+        "{other}: bcachefs is on the disk itself (in use with other devices of its filesystem), over a GPT"
+    );
+    assert!(w.len() == 1 && w[0].starts_with(&said), "{what}: {w:?}");
+}
+
 /// What load refuses the dump V for, given ARGS.
 pub(super) fn with_args(v: &Value, args: &[&str]) -> Vec<String> {
     let mut a = vec!["l.json".to_string()];
@@ -2117,34 +2151,49 @@ pub(super) fn with_args(v: &Value, args: &[&str]) -> Vec<String> {
 }
 
 /// A mounted bcachefs on two whole disks, over older GPTs: the mount names
-/// them both.  Refused for each, and marked.
+/// them both, and fstab its UUID.  Under a GPT's protective MBR alone, each
+/// can be left out.
 #[test]
 fn a_mounted_bcachefs_on_two_disks_is_refused() {
-    let disk = |id: u8| {
-        let mut img = over(&bcachefs::sample::image("c", 0), 1);
+    let uuid = "80818283-8485-8687-8889-8a8b8c8d8e8f";
+    let dump = |disks: [&[u8]; 2], fstab: &str| {
+        let mount = "23 22 0:55 / /srv rw - bcachefs /dev/sdb:/dev/sdc rw\n";
+        let t = machine("wholeitself-bcachefs", fstab, mount);
+        t.disk("sdb", "8:16", disks[0], 512)
+            .disk("sdc", "8:32", disks[1], 512);
+        roomy(&t, &["sdb", "sdc"]);
+        for (n, d) in [("dev-0", "sdb"), ("dev-1", "sdc")] {
+            t.symlink(
+                &format!("/sys/fs/bcachefs/{uuid}/{n}/block"),
+                &format!("../../../../block/{d}"),
+            );
+        }
+        run(&t, true, FakeRunner::default())
+    };
+    let disk = |mut img: Vec<u8>, id: u8| {
         (img[4096 + 123], img[4096 + 122]) = (2, id);
         img
     };
-    let t = machine(
-        "wholeitself-bcachefs",
-        "UUID=80818283-8485-8687-8889-8a8b8c8d8e8f /srv bcachefs defaults 0 0\n",
-        "23 22 0:55 / /srv rw - bcachefs /dev/sdb:/dev/sdc rw\n",
-    );
-    t.disk("sdb", "8:16", &disk(0), 512)
-        .disk("sdc", "8:32", &disk(1), 512);
-    for (n, d) in [("dev-0", "sdb"), ("dev-1", "sdc")] {
-        t.symlink(
-            &format!("/sys/fs/bcachefs/80818283-8485-8687-8889-8a8b8c8d8e8f/{n}/block"),
-            &format!("../../../../block/{d}"),
+    let fs = bcachefs::sample::image("c", 0);
+    let line = format!("UUID={uuid} /srv bcachefs defaults 0 0\n");
+    for fstab in [
+        "",
+        line.as_str(),
+        "/dev/sdb:/dev/sdc /srv bcachefs defaults 0 0\n",
+    ] {
+        let on = [disk(over(&fs, 1), 0), disk(over(&fs, 1), 1)];
+        refused_but_for_accept_empty(&dump([&on[0], &on[1]], fstab), "/srv", fstab);
+        let on = [disk(lost(512, &fs), 0), disk(lost(512, &fs), 1)];
+        let v = dump([&on[0], &on[1]], fstab);
+        for n in ["sdb", "sdc"] {
+            let table = format!("{n}: its table in the dump is an MBR with no partition");
+            assert_eq!(refusals_of(&v, &table), 1, "{fstab}: {:?}", refusals(&v));
+        }
+        assert_eq!(
+            with_args(&v, &["--leave-out-disk", "sdb", "--leave-out-disk", "sdc"]),
+            [""; 0],
+            "{fstab}"
         );
-    }
-    let v = run(&t, true, FakeRunner::default());
-    let p = planned(&v).problems;
-    for n in ["sdb", "sdc"] {
-        let said =
-            format!("{n}: bcachefs on more than one device isn't one bko-holt load can make");
-        assert_eq!(refusals_of(&v, &said), 1, "{n}: {:?}", refusals(&v));
-        assert_eq!(p.iter().filter(|p| **p == said).count(), 1, "{n}: {p:?}");
     }
 }
 

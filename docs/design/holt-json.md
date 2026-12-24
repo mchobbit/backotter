@@ -2982,9 +2982,9 @@ not the content.  Now:
     disk and the way to have it in the dump, if there is one; or, under a
     protective MBR alone, is refused, marked, and `--leave-out-disk` leaves it
     out; one that is in use is refused, and marked, and `--accept-empty` takes
-    its name.  (Not each disk of a bcachefs on several that is in use, whose
-    mount names no one of them: `content` has it, and the refusal is marked
-    too.)
+    its name.  Of a bcachefs on several disks that is one of them: the first
+    that the mount's source names (`/dev/sdb:/dev/sdc`), or that has the UUID
+    fstab does, is the `device` or `resolves_to` there.
 
   A closed LUKS container and an md member whose array doesn't run are taken,
   though load makes nothing of either: dump has words for each (above).

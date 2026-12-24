@@ -1106,6 +1106,7 @@ impl Here<'_> {
                     .dev(name)
                     .is_some_and(|d| !d.arr_at(&["partitions"]).is_empty());
             let now = now.reduce(|a, b| format!("{a}, {b}"));
+            let now = now.or_else(|| self.by_udev(name).map(str::to_string));
             let remade = Remade {
                 dev: name.to_string(),
                 size: src.size(),
@@ -1867,7 +1868,9 @@ impl Here<'_> {
         }
     }
 
-    /// The first signature on device N other than ZFS's.
+    /// The first signature on device N other than ZFS's: one that a probe here
+    /// knows, or udev's name for what none does (`BitLocker`, written over the
+    /// first of the labels).
     fn other_signature(&self, n: &str) -> Option<&str> {
         let c = self.content(n)?;
         let others = c.arr_at(&["other_signatures"]).iter();
@@ -1875,6 +1878,15 @@ impl Here<'_> {
             .into_iter()
             .chain(others.filter_map(Value::as_str))
             .find(|t| *t != "zfs_member")
+            .or_else(|| self.by_udev(n))
+    }
+
+    /// Udev's name for what is on device N, where no probe here knows such a
+    /// thing.  (One that a probe does know, and didn't find, isn't there any
+    /// more.)
+    fn by_udev(&self, n: &str) -> Option<&str> {
+        let b = self.all.iter().find(|b| b.name == n)?;
+        crate::probe::only_udevs(b.udev.get("ID_FS_TYPE"))
     }
 }
 

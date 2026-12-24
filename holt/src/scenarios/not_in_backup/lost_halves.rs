@@ -415,3 +415,42 @@ fn others_lost_half(fam: crate::other::Family) -> String {
     assert_eq!(w.len(), 1, "{w:?}");
     w[0].clone()
 }
+
+/// What is over the first of the labels may be known to udev alone
+/// (`BitLocker`): the advice is that of a filesystem there, not to import the
+/// pool at once, which writes over it.  Of a lost device, udev's name is what it
+/// holds now.
+#[test]
+fn what_only_udev_knows_over_a_pools_labels_is_saved_first() {
+    let over = |ty: &str| {
+        let t = machine("not-in-backup-idle-udev", "", "");
+        let mut vdev = zfs::pack::vdev(64 * MIB, &pool("tank", 888, 1, "sdk1"));
+        vdev[..256 << 10].fill(0x5a);
+        vdev[..11].copy_from_slice(b"\xeb\x58\x90-FVE-FS-");
+        data_disk(&t, "sdk", (8, 160), &mbr_disk(&vdev));
+        t.file("/run/udev/data/b8:161", format!("E:ID_FS_TYPE={ty}\n"));
+        let w = zfs_warning(&run(&t, true, FakeRunner::default()));
+        (t, w)
+    };
+    let (t, w) = over("BitLocker");
+    assert_eq!(
+        w,
+        format!(
+            "{}sdk1 has the signature of BitLocker too: make sure first which of the two it holds; if it isn't the pool, don't import that or clear its labels yet, which both write there: save what sdk1 holds first, then clear them (`zpool labelclear -f /dev/sdk1`; a new filesystem alone leaves them there), make sdk1 anew, then dump and back up again; otherwise, {IMPORT}; {WITHOUT_SDK}",
+            idle(1)
+        )
+    );
+    leave_out(&t, FakeRunner::default(), &w);
+    // The pool alone; one that a probe here knows and didn't find is gone.
+    for ty in ["zfs_member", "ext4", "mpath_member"] {
+        let w = over(ty).1;
+        assert_eq!(w, format!("{}{IMPORT}; {WITHOUT_SDK}", idle(1)), "{ty}");
+    }
+
+    let first = labels_at_the_end(&of_two("mirror", 0), b"\xeb\x58\x90-FVE-FS-");
+    let t = lost_half("mirror", &first);
+    t.file("/run/udev/data/b8:161", "E:ID_FS_TYPE=BitLocker\n");
+    let w = zfs_warning(&run(&t, true, FakeRunner::default()));
+    let holds = save_first("sdk1 holds BitLocker now");
+    assert_eq!(w, format!("{}{holds}; {WITHOUT_SDL}", idle_sdl()));
+}

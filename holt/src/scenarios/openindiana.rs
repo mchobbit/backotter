@@ -108,7 +108,7 @@ fn openindiana(uefi: bool) -> (Tree, FakeRunner) {
                vbs: &str| {
         let rs = if ty == "volume" { "-" } else { "131072" };
         format!(
-            "{name}\t{ty}\t1000\t2000\t96\t{mp}\t{canmount}\t{mounted}\toff\t-\tnone\tnone\t-\t{origin}\ton\t{rs}\t{volsize}\t{vbs}\t-\ton\t-\tnone\toff\tsensitive\ton\t-\t1\t-\n"
+            "{name}\t{ty}\t1000\t2000\t96\t{mp}\t{canmount}\t{mounted}\toff\t-\tnone\tnone\t-\t{origin}\ton\t{rs}\t{volsize}\t{vbs}\t-\ton\t-\tnone\toff\tsensitive\ton\t-\t1\n"
         )
     };
     let fs = |name: &str, mp: &str, canmount: &str, mounted: &str| {
@@ -195,10 +195,10 @@ fn openindiana(uefi: bool) -> (Tree, FakeRunner) {
             "size\t47781511168\t-\nbootfs\trpool/ROOT/openindiana-1\tlocal\nbootsize\t8388608\tlocal\nashift\t12\tlocal\nfeature@async_destroy\tenabled\tlocal\nfeature@lz4_compress\tactive\tlocal\nfeature@multi_vdev_crash_dump\tactive\tlocal\n",
         )
         .with(
-            "zfs list -H -p -t filesystem,volume -o name,type,used,available,referenced,mountpoint,canmount,mounted,encryption,encryptionroot,keyformat,keylocation,keystatus,origin,compression,recordsize,volsize,volblocksize,acltype,xattr,dnodesize,normalization,utf8only,casesensitivity,atime,relatime,copies,com.sun:auto-snapshot",
+            "zfs list -H -p -t filesystem,volume -o name,type,used,available,referenced,mountpoint,canmount,mounted,encryption,encryptionroot,keyformat,keylocation,keystatus,origin,compression,recordsize,volsize,volblocksize,acltype,xattr,dnodesize,normalization,utf8only,casesensitivity,atime,relatime,copies",
             &list,
         )
-        .with("zfs get -H -p -t filesystem,volume -s local,received -o name,property,value,source all", local)
+        .with_zfs_props(local)
         .with("zpool status -P rpool", "  pool: rpool\n state: ONLINE\n  scan: none requested\nconfig:\n\n\tNAME                 STATE     READ WRITE CKSUM\n\trpool                ONLINE       0     0     0\n\t  c3t0d0s1           ONLINE       0     0     0\n\nerrors: No known data errors\n")
         .with("beadm list -H", "openindiana;01d1a000-0000-4000-8000-000000000005;;;8910848;static;1793001600\nopenindiana-1;01d1a000-0000-4000-8000-000000000006;NR;/;2147483648;static;1794650400\n")
         .with("bootadm list-menu", "the location for the active menu is: /rpool/boot/menu.lst\nIndex\tDefault\tDataset\tMenu\n0\t-\trpool/ROOT/openindiana\topenindiana\n1\t*\trpool/ROOT/openindiana-1\topenindiana-1\n");

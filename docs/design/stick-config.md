@@ -852,7 +852,10 @@ What the backup tool must do (not built: it comes with the backup tool):
    tool never forgets one by ID, and never removes the tag.  Only the user
    removes one, by hand (`forget ID`).  The tool's status says how many it
    keeps.  (The tool's forget policy itself isn't designed yet; this is
-   the one rule it must keep.)
+   the one rule it must keep.)  One exception (the user, 2026-12-22): a
+   snapshot labelled `bko-raw` is one raw volume's image, not a backup, and
+   bko-stick-backup removes those its own stopped run left (stick-backup.md,
+   "Raw volumes").
 3. Write nothing to the stick for that backup (step 4 of "Which copy
    wins" isn't reached): the stick keeps the copy of the last backup that
    passed.

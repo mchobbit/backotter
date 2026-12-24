@@ -9,7 +9,9 @@
 //! Also plan's check 4: a feature the probes can't name is one load can't
 //! ask mkfs for, so the plan refuses it.
 
-use super::commands::{BTRFS_FEATURES, EXT_SETTABLE, F2FS_SETTABLE, bcachefs_version, ext_superseded};
+use super::commands::{
+    BTRFS_FEATURES, EXT_SETTABLE, F2FS_SETTABLE, bcachefs_version, ext_superseded, xfs_ascii_ci,
+};
 use crate::json::Value;
 use crate::sys::Sys;
 
@@ -197,6 +199,9 @@ pub fn line(dev: &str, content: &Value) -> String {
         return format!("# check: {dev} is still the layout's {ty}{what} (read back by bko-holt's own probe), before it is opened\n");
     }
     let what = match ty {
+        "vfat" | "msdos" if content.get("mbr").is_some() => {
+            "with the source's FAT size, sector count, sector and cluster size"
+        }
         "vfat" | "msdos" => "with the source's FAT size, sector and cluster size",
         "swap" => "with the source's UUID, label and page size",
         "jfs" => "with the source's UUID, label and version",
@@ -296,7 +301,14 @@ pub fn differences(dev: &str, want: &Value, got: &Value) -> Vec<String> {
             shown(label(want).as_ref())
         ));
     }
-    for k in geometry(ty) {
+    // A FAT on a whole disk is told its size (commands.rs, `fat_disk_kib`),
+    // which mkfs.fat may take past the disk's end with only a warning.
+    let whole_fat: &[&str] = if matches!(ty, "vfat" | "msdos") && want.get("mbr").is_some() {
+        &["total_sectors"]
+    } else {
+        &[]
+    };
+    for k in geometry(ty).iter().chain(whole_fat) {
         let Some(w) = want.get(k).filter(|w| !w.is_null()) else {
             continue;
         };
@@ -355,6 +367,16 @@ pub fn differences(dev: &str, want: &Value, got: &Value) -> Vec<String> {
         }
     }
     let (w, g) = (features(want), features(got));
+    // XFS's ASCII case-insensitive names, a superblock version bit.
+    if ty == "xfs" && want.get("version_flags").is_some() && xfs_ascii_ci(want) != xfs_ascii_ci(got)
+    {
+        let (made, had, did) = if xfs_ascii_ci(want) {
+            ("without", "had", "off")
+        } else {
+            ("with", "didn't have", "on")
+        };
+        out.push(format!("{dev}: made {made} asciici (case-insensitive names), which the source's xfs {had}: the rescue image's mkfs turned it {did}"));
+    }
     for f in g.iter().filter(|f| comparable(ty, f) && !w.contains(f)) {
         out.push(format!("{dev}: made with {f}, which the source's {ty} didn't have: the rescue image's mkfs turned it on"));
     }
@@ -556,6 +578,22 @@ mod tests {
             )
             .is_empty()
         );
+        // ASCII case-insensitive names (a version bit, 0x4000) are held to
+        // the source's, both ways.
+        let mut img = xfs::sample::image("data");
+        img[100..102].copy_from_slice(&(0xb4a5u16 | 0x4000).to_be_bytes());
+        let ci = content(img);
+        assert!(differences("/dev/sdq3", &ci, &ci).is_empty());
+        let e = one(differences("/dev/sdq3", &ci, &src));
+        assert_eq!(
+            e,
+            "/dev/sdq3: made without asciici (case-insensitive names), which the source's xfs had: the rescue image's mkfs turned it off"
+        );
+        let e = one(differences("/dev/sdq3", &src, &ci));
+        assert_eq!(
+            e,
+            "/dev/sdq3: made with asciici (case-insensitive names), which the source's xfs didn't have: the rescue image's mkfs turned it on"
+        );
         // Another block size, and another label.
         let mut img = xfs::sample::image("other");
         img[4..8].copy_from_slice(&1024u32.to_be_bytes());
@@ -725,6 +763,17 @@ mod tests {
             e,
             "/dev/vda1: its UUID reads back as 1234-ABCE, not the source's 1234-ABCD"
         );
+        // Its sector count: held to the source's on a whole disk only, where
+        // mkfs.fat is told it (and may go past the disk's end).
+        let bigger = content(fat::sample::fat32((1 << 20) + 2, 0x1234_abcd, "EFI"));
+        assert!(differences("/dev/vda1", &src, &bigger).is_empty());
+        let whole = with(&src, "mbr", crate::json::parse(r#"{"entries":[]}"#).unwrap());
+        let e = one(differences("/dev/sdr", &whole, &bigger));
+        assert_eq!(
+            e,
+            "/dev/sdr: its total_sectors reads back as 1048578, not the source's 1048576"
+        );
+        assert!(line("/dev/sdr", &whole).contains("sector count"));
     }
 
     #[test]

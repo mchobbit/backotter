@@ -161,7 +161,9 @@ uses key slot 1, which load won't drop silently (geli.md D4). Its stages
 still show the key-file provider made with a temporary key, written
 through by dd, newfs'd with `-s 3602431` on the 4096-byte-sector root
 provider (dumpfs's `-s 28819448` is in 512-byte units), and given the
-restored key file with `geli setkey -n 0 -K ... -P`.
+restored key file with `geli setkey -n 0 -K ... -P`, the key file first
+resolved inside the target by `bko-holt key-path`
+(docs/design/geli-zfs-key-link.md).
 kali (`make-debian.sh --kali 2026.3 ext4`: Kali Linux 2026.3 by d-i with
 Kali's preseed; UEFI with Secure Boot off, GPT with an 883 MiB ESP at
 /boot/efi, ext4 /, swap; GRUB in EFI/kali and the same file as
@@ -460,7 +462,9 @@ neither the key file nor the passphrase.  Its golden plan makes the pool
 an encryption root unlocked from `--key-file zroot=/srv/bko-keys/zroot`
 (`keylocation=file:///srv/bko-keys/zroot`) with the `keysource` on it;
 at boot, after the restore, it checks the restored key file (its name a
-pseudonym, `keyfile1.key`) against that file with `cmp` before setting
+pseudonym, `keyfile1.key`; resolved inside the target by `bko-holt
+key-path`, docs/design/geli-zfs-key-link.md) against that file with `cmp`
+before setting
 `keylocation` back to the source's; the rest is void-zbm's plan.
 vanilla3 (`make-vanilla.sh`: Vanilla OS 3.0 by Albius from its live ISO
 with the installer's own recipe; UEFI with Secure Boot, a 1 GiB ext4

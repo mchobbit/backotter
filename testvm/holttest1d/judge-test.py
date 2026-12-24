@@ -22,6 +22,7 @@ import unittest
 
 HERE = os.path.dirname(os.path.abspath(__file__))
 JUDGE = os.path.join(HERE, "judge.py")
+BASH44 = subprocess.run(["bash", "-c", "((BASH_VERSINFO[0] * 100 + BASH_VERSINFO[1] >= 404))"]).returncode == 0
 GIB = 1 << 30
 MIB = 1 << 20
 
@@ -1205,6 +1206,22 @@ class PoolFigures(unittest.TestCase):
         self.assertEqual(rc, 1, out)
         self.assertIn("imported_pools.0.properties.size", out)
 
+
+    def test_the_builds_features(self):
+        # tool.features (2026-12-23) says what the bko-holt that made the dump
+        # does, as tool.version says which it is: a source dumped by an older
+        # one has none, or fewer.  What else tool has is compared.
+        def dumped(**tool):
+            return dict(self.dump(), tool=dict({"name": "bko-holt", "version": "0.2.6"}, **tool))
+        dst = dumped(features=["whole_disk_content", "another"])
+        for src in (dumped(), dumped(features=[]), dumped(features=["whole_disk_content"])):
+            for a, b in ((src, dst), (dst, src)):
+                rc, out = self.judge(a, b)
+                self.assertEqual(rc, 0, out)
+                self.assertIn("the bko-holt build", out)
+        rc, out = self.judge(dumped(), dict(dst, tool=dict(dst["tool"], name="x")))
+        self.assertEqual(rc, 1, out)
+        self.assertIn("DIFF tool.name", out)
 
     def test_fat_geometry_from_before_the_review_of_f5(self):
         # A FAT's heads and sectors per track (2026-12-16): absent from an
@@ -3090,6 +3107,7 @@ eval "$(sed -n '/^bootstate_known() {/,/^}$/p; /^kdelinux_oneshot() {/,/^}$/p; /
                     return f.read().splitlines()
             return rd("report.txt"), rd("calls"), {n: rd(os.path.join("logs", n)) for n in os.listdir(os.path.join(r, "logs"))}
 
+    @unittest.skipUnless(BASH44, "ht1.sh's mapfile, and an empty array under set -u, need bash 4.4 (the Mac has 3.2)")
     def test_source_boots_each_version(self):
         states = {KDE_V2: self.state(KDE_V2), KDE_V1: self.state(KDE_V1)}
         rep, calls, logs = self.fake("kdelinux_source", states)
@@ -3112,6 +3130,7 @@ eval "$(sed -n '/^bootstate_known() {/,/^}$/p; /^kdelinux_oneshot() {/,/^}$/p; /
         self.assertRegex(rep[0], rf"^FAIL kdelinux: the source's boots: DIFF the source's boot of {KDE_V1} says IMAGE_VERSION {KDE_V2}")
         self.assertNotIn("source-kdelinux-versions.txt", logs)
 
+    @unittest.skipUnless(BASH44, "ht1.sh's mapfile, and an empty array under set -u, need bash 4.4 (the Mac has 3.2)")
     def test_restored_boots_each_version(self):
         src = {f"source-kdelinux-{KDE_V2}.txt": self.state(KDE_V2), f"source-kdelinux-{KDE_V1}.txt": self.state(KDE_V1),
                "source-kdelinux-versions.txt": f"{KDE_V2}\n{KDE_V1}\n", f"source-kdelinux-{KDE_V1}-bootstate.txt": "running\n"}
@@ -3480,6 +3499,7 @@ eval "$(sed -n '/^bootstate_known() {/,/^}$/p; /^GNOMEOS_PROMPT=/p; /^gnomeos_is
                     return f.read().splitlines()
             return rd("report.txt"), rd("calls"), {n: rd(os.path.join("logs", n)) for n in os.listdir(os.path.join(r, "logs"))}
 
+    @unittest.skipUnless(BASH44, "ht1.sh's mapfile, and an empty array under set -u, need bash 4.4 (the Mac has 3.2)")
     def test_source_boots_each_version(self):
         states = {GN_V2: self.state(GN_V2), GN_V1: self.state(GN_V1)}
         rep, calls, logs = self.fake("gnomeos_source", states)
@@ -3504,6 +3524,7 @@ eval "$(sed -n '/^bootstate_known() {/,/^}$/p; /^GNOMEOS_PROMPT=/p; /^gnomeos_is
         self.assertNotIn("source-gnomeos-versions.txt", logs)
         self.assertNotIn("ssh mkdir -p /.bko-holt/rawpart", calls)
 
+    @unittest.skipUnless(BASH44, "ht1.sh's mapfile, and an empty array under set -u, need bash 4.4 (the Mac has 3.2)")
     def test_restored_boots_each_version(self):
         src = {f"source-gnomeos-{GN_V2}.txt": self.state(GN_V2), f"source-gnomeos-{GN_V1}.txt": self.state(GN_V1),
                "source-gnomeos-versions.txt": f"{GN_V2}\n{GN_V1}\n", f"source-gnomeos-{GN_V1}-bootstate.txt": "running\n"}
@@ -3681,7 +3702,7 @@ vm_up() { echo "up $*" >> "$R/calls"; [[ -n ${NOPROMPT:-} ]] || printf 'Please e
 vm_wait() { :; }
 vm_reboot() { echo reboot >> "$R/calls"; [[ -z ${REPROMPT:-} ]] || printf 'Please enter recovery key for disk root: \n' >> "$R/logs/restored-d-serial.log"; }
 vm_down() { echo down >> "$R/calls"; }
-eval "$(sed -n '/^GNOMEOS_PROMPT=/p; /^gnomeos_is() {/p; /^gnomeos_tpm() {/,/^}$/p; /^gnomeos_cell_d() {/,/^}$/p' "$HERE/ht1.sh")"
+eval "$(sed -n '/^bootstate_known() {/,/^}$/p; /^GNOMEOS_PROMPT=/p; /^gnomeos_is() {/p; /^gnomeos_tpm() {/,/^}$/p; /^gnomeos_cell_d() {/,/^}$/p' "$HERE/ht1.sh")"
 gnomeos_cell_d; echo "rc $? fails $fails" >> "$R/report.txt"
 '''
 
@@ -4273,6 +4294,68 @@ class FsAbroot(unittest.TestCase):
         self.assertEqual(rc, 0, out)
         self.assertNotIn("ABRoot", out)
         self.assertIn(ESP_GRUB, out)
+
+
+class CmdlineNewline(unittest.TestCase):
+    """bko-holt before 6b752c0d kept /proc/cmdline's trailing newline on the
+    last word, its picked storage value and boot.ostree.karg: an older
+    source dump against a fresh restored one is the same boot.  Its twins,
+    a real change, still count."""
+
+    judge = Geli.judge
+    DEP = "/ostree/deploy/default/deploy/abc.0"
+    KARG = "/ostree/boot.1/default/abc/0"
+
+    def guest(self, words, storage, ostree=None):
+        d = dump([disk("vda", 16 * GIB, [part("vda1", 1, 2048, 2097152, ext4(1 * GIB), gpt=True)], gpt=True)])
+        d["boot"] = {"cmdline": {"raw": " ".join(words).strip(), "words": list(words), "storage": dict(storage)}}
+        if ostree is not None:
+            d["boot"]["ostree"] = ostree
+        return d
+
+    def ostree(self, karg, booted):
+        return {"booted": True, "karg": karg, "stateroot": "default" if booted else None,
+                "booted_deployment": self.DEP if booted else None,
+                "deployments": [{"stateroot": "default", "path": self.DEP, "booted": booted}]}
+
+    def test_last_words_value(self):
+        st = {"root": "UUID=x", "resume_offset": "1625636"}
+        old = self.guest(["root=UUID=x", "rw", "resume_offset=1625636\n"], dict(st, resume_offset="1625636\n"))
+        new = self.guest(["root=UUID=x", "rw", "resume_offset=1625636"], st)
+        rc, out = self.judge(old, new)
+        self.assertEqual(rc, 0, out)
+        self.assertIn("/proc/cmdline's trailing newline (older bko-holt's dump) dropped from the source boot.cmdline", out)
+        rc, out = self.judge(old, self.guest(["root=UUID=x", "rw", "resume_offset=99"], dict(st, resume_offset="99")))
+        self.assertEqual(rc, 1, out)
+        self.assertIn("DIFF boot.cmdline.storage.resume_offset", out)
+
+    def test_bare_last_word_picked_now(self):
+        old = self.guest(["root=UUID=x", "ro\n"], {"root": "UUID=x"})
+        rc, out = self.judge(old, self.guest(["root=UUID=x", "ro"], {"root": "UUID=x", "ro": ""}))
+        self.assertEqual(rc, 0, out)
+        self.assertIn("filled in from the other dump: source boot.cmdline.storage.ro", out)
+        # The restored boot's own word is rw: both its word and its storage count.
+        rc, out = self.judge(old, self.guest(["root=UUID=x", "rw"], {"root": "UUID=x", "rw": ""}))
+        self.assertEqual(rc, 1, out)
+        self.assertIn("DIFF boot.cmdline.words.1", out)
+        self.assertIn("DIFF boot.cmdline.storage.rw", out)
+        # ro picked into storage with no ro among the words: not filled in.
+        rc, out = self.judge(old, self.guest(["root=UUID=x", "ro"], {"root": "UUID=x", "ro": "", "rw": ""}))
+        self.assertEqual(rc, 1, out)
+        self.assertIn("DIFF boot.cmdline.storage.rw", out)
+
+    def test_ostree_karg_unresolved(self):
+        words, st = ["root=UUID=x", "rw", f"ostree={self.KARG}"], {"root": "UUID=x", "rw": ""}
+        old = self.guest(words[:-1] + [words[-1] + "\n"], st, self.ostree(self.KARG + "\n", False))
+        rc, out = self.judge(old, self.guest(words, st, self.ostree(self.KARG, True)))
+        self.assertEqual(rc, 0, out)
+        self.assertIn("source boot.ostree's booted deployment", out)
+        # Another deployment booted: its karg differs, and nothing is filled in.
+        other = self.ostree("/ostree/boot.1/default/def/0", True)
+        rc, out = self.judge(old, self.guest(words[:-1] + ["ostree=/ostree/boot.1/default/def/0"], st, other))
+        self.assertEqual(rc, 1, out)
+        self.assertIn("DIFF boot.ostree.karg", out)
+        self.assertIn("DIFF boot.ostree.booted_deployment", out)
 
 
 def btrfs_root_guest():
@@ -5395,6 +5478,190 @@ class DmByName(unittest.TestCase):
         rc, out = self.judge(src, dst)
         self.assertEqual(rc, 1, out)
         self.assertNotIn("compared by name", out)
+
+
+class ZvolsByLink(unittest.TestCase):
+    """R11-A (2026-12-23): a pool's zvols come up as other zdN at each import,
+    so the restored machine's zvols are the source's under other names, in
+    another order: compared by their datasets (udev's /dev/zvol link)
+    instead.  A zvol gone, new or changed still counts, on its own."""
+
+    judge = Fit.judge
+    SIZES = {"rpool/r11/odd": 1 * GIB, "rpool/r11/parted": 3 * GIB, "rpool/r11/sparse": 2 * GIB, "rpool/r11/thinafter": 256 * MIB}
+    # The numbers of the source's zvols, and of the restored machine's.
+    SRC = {"rpool/r11/thinafter": 0, "rpool/r11/sparse": 16, "rpool/r11/odd": 32, "rpool/r11/parted": 48}
+    DST = {"rpool/r11/odd": 0, "rpool/r11/parted": 16, "rpool/r11/thinafter": 32, "rpool/r11/sparse": 48}
+    NOTE = ("zvols compared by their /dev/zvol links: their zdN differ (rpool/r11/odd zd32 -> zd0, rpool/r11/parted zd48 -> zd16, "
+            "rpool/r11/sparse zd16 -> zd48, rpool/r11/thinafter zd0 -> zd32)")
+
+    @staticmethod
+    def zvol(ds, n, size):
+        """The dump's entry of the zvol DS as zdN: whole, or with two
+        partitions (the ones named parted)."""
+        name, parts = f"zd{n}", []
+        if ds.endswith("/parted"):
+            parts = [part(f"{name}p1", 1, 2048, 2097152, ext4(1 * GIB, "99999999-9999-4999-8999-999999999999"), gpt=True, devno=f"230:{n + 1}",
+                          links=[f"/dev/zvol/{ds}-part1"], mounted_at=["/srv"]),
+                     part(f"{name}p2", 2, 2099200, 2097152, swap(1 * GIB), gpt=True, devno=f"230:{n + 2}", links=[f"/dev/zvol/{ds}-part2"])]
+        d = disk(name, size, parts, gpt=bool(parts))
+        d.update(devno=f"230:{n}", physical_sector_size=16384, links=[f"/dev/disk/by-diskseq/{n + 9}", f"/dev/zvol/{ds}"], holders=[], slaves=[],
+                 boot_code={"kind": "none", "first_bytes": "00000000"})
+        if not parts:
+            d["partition_table"] = None
+        return d
+
+    def guest(self, numbers, base=None, **storage):
+        """BASE's (mbr_guest's) disks and the zvols of NUMBERS ({dataset: N}),
+        as a dump lists them: in the order of their numbers."""
+        d = base or mbr_guest()
+        d["storage"]["disks"] += [self.zvol(ds, n, self.SIZES[ds]) for ds, n in sorted(numbers.items(), key=lambda x: x[1])]
+        d["storage"].update(storage)
+        return d
+
+    @staticmethod
+    def of(d, ds):
+        return next(x for x in d["storage"]["disks"] if f"/dev/zvol/{ds}" in x.get("links", []))
+
+    def differs(self, src, dst, *fields):
+        """The judge's DIFF lines of SRC and DST are FIELDS's, no more."""
+        rc, out = self.judge(src, dst)
+        self.assertEqual(rc, 1, out)
+        self.assertEqual(sorted(re.findall(r"^DIFF ([^ ]+): ", out, re.M)), sorted(fields), out)
+        return out
+
+    def test_renumbered_zvols_compare_by_link(self):
+        rc, out = self.judge(self.guest(self.SRC), self.guest(self.DST))
+        self.assertEqual(rc, 0, out)
+        self.assertIn(self.NOTE, out.splitlines())
+        self.assertNotIn("DIFF ", out)
+        self.assertIn("ignored (by-diskseq links count the disks the kernel has seen since it booted): 4: ", out)
+
+    def test_same_numbers_change_nothing(self):
+        """No note, and a DIFF has the kernel's names, as before."""
+        rc, out = self.judge(self.guest(self.SRC), self.guest(self.SRC))
+        self.assertEqual(rc, 0, out)
+        self.assertNotIn("zvols compared", out)
+        dst = self.guest(self.SRC)
+        self.of(dst, "rpool/r11/parted")["partitions"][0]["name"] = "zd48p3"
+        self.assertIn('"zd48p1" -> "zd48p3"', self.differs(self.guest(self.SRC), dst, "storage.disks.4.partitions.0.name"))
+
+    def test_no_zvol_of_both_sides(self):
+        """None to pair: the lists are compared as they are, and differ."""
+        rc, out = self.judge(self.guest({"rpool/r11/odd": 0}), self.guest({"rpool/r11/sparse": 0}))
+        self.assertEqual(rc, 1, out)
+        self.assertNotIn("zvols compared", out)
+        self.assertIn('DIFF storage.disks.1.links.1: "/dev/zvol/rpool/r11/odd" -> "/dev/zvol/rpool/r11/sparse"', out)
+
+    def test_a_changed_zvol_still_counts(self):
+        """Its size, its volblocksize (the physical sector size), a partition
+        of it, and what it holds: each a DIFF of that zvol, the others none."""
+        def resized(d):
+            self.of(d, "rpool/r11/sparse")["size_bytes"] += MIB
+
+        def blocks(d):
+            self.of(d, "rpool/r11/thinafter")["physical_sector_size"] = 8192
+
+        def partition(d):
+            self.of(d, "rpool/r11/parted")["partitions"][1]["sectors"] -= 2048
+
+        def held(d):
+            self.of(d, "rpool/r11/odd")["content"] = swap(1 * GIB)
+        # vda, then the zvols in the order of their datasets.
+        for change, fields in ((resized, ["storage.disks.3.size_bytes"]), (blocks, ["storage.disks.4.physical_sector_size"]),
+                               (partition, ["storage.disks.2.partitions.1.sectors"])):
+            dst = self.guest(self.DST)
+            change(dst)
+            self.assertIn(self.NOTE, self.differs(self.guest(self.SRC), dst, *fields))
+        dst = self.guest(self.DST)
+        held(dst)
+        rc, out = self.judge(self.guest(self.SRC), dst)
+        self.assertEqual(rc, 1, out)
+        fields = re.findall(r"^DIFF ([^ ]+): ", out, re.M)
+        self.assertTrue(fields and all(x.startswith("storage.disks.1.content") for x in fields), out)
+
+    def test_a_zvol_swapped_for_another_still_counts(self):
+        """Two zvols with each other's contents, as a restore that mixed them
+        up would make them: the links say which is which."""
+        dst = self.guest(self.DST)
+        a, b = self.of(dst, "rpool/r11/odd"), self.of(dst, "rpool/r11/sparse")
+        a["links"][1], b["links"][1] = b["links"][1], a["links"][1]
+        rc, out = self.judge(self.guest(self.SRC), dst)
+        self.assertEqual(rc, 1, out)
+        self.assertIn("DIFF storage.disks.1.size_bytes: 1073741824 -> 2147483648", out)
+        self.assertIn("DIFF storage.disks.3.size_bytes: 2147483648 -> 1073741824", out)
+
+    def test_a_missing_zvol_counts_alone(self):
+        """rpool/r11/odd isn't there: DIFFs of it (last in the list), none of
+        the zvols after it, which its loss would have moved up."""
+        gone = {k: v for k, v in self.DST.items() if k != "rpool/r11/odd"}
+        for src, dst, a, b in ((self.SRC, gone, '"zvol:rpool/r11/odd"', '"<absent>"'), (gone, self.SRC, '"<absent>"', '"zvol:rpool/r11/odd"')):
+            rc, out = self.judge(self.guest(src), self.guest(dst))
+            self.assertEqual(rc, 1, out)
+            self.assertIn(f"DIFF storage.disks.4.name: {a} -> {b}", out)
+            self.assertEqual({x.split(".")[2] for x in re.findall(r"^DIFF (storage\.disks\.[^ ]+): ", out, re.M)}, {"4"}, out)
+            self.assertIn("rpool/r11/odd zd32 -> none" if src is self.SRC else "rpool/r11/odd none -> zd32", out)
+
+    def test_a_renamed_zvol_counts_on_both_sides(self):
+        dst = self.guest(self.DST)
+        self.of(dst, "rpool/r11/odd")["links"][1] = "/dev/zvol/rpool/r11/odd2"
+        rc, out = self.judge(self.guest(self.SRC), dst)
+        self.assertEqual(rc, 1, out)
+        self.assertIn('DIFF storage.disks.4.name: "zvol:rpool/r11/odd" -> "zvol:rpool/r11/odd2"', out)
+
+    def test_a_zvol_without_its_link_counts(self):
+        """udev's link is what tells the zvols apart: one without it is no
+        dataset's, so it is never taken for the source's."""
+        dst = self.guest(self.DST)
+        self.of(dst, "rpool/r11/odd")["links"].pop()
+        rc, out = self.judge(self.guest(self.SRC), dst)
+        self.assertEqual(rc, 1, out)
+        self.assertIn('DIFF storage.disks.4.name: "zvol:rpool/r11/odd" -> "zd0"', out)
+
+    def stacked(self, n, k, conf="/dev/zd16"):
+        """The dump where rpool/keystore (a LUKS container, open on dm-0) is
+        zdN and rpool/r11/parted, with a mounted filesystem and swap, zdK."""
+        lk = {"type": "crypto_LUKS", "usage": "crypto", "uuid": "ks", "version": "2"}
+        ks = self.zvol("rpool/keystore", n, 512 * MIB)
+        ks.update(content=lk, holders=["dm-0"])
+        d = self.guest({"rpool/r11/parted": k})
+        d["storage"]["disks"].append(ks)
+        d["storage"]["disks"][1:] = sorted(d["storage"]["disks"][1:], key=lambda x: int(x["name"][2:]))
+        d["storage"].update(
+            dm_devices=[{"name": "dm-0", "kind": "dm", "devno": "253:0", "size_bytes": 496 * MIB, "slaves": [f"zd{n}"],
+                         "dm": {"dm_name": "keystore-rpool", "target": "crypt", "luks_uuid": "ks"}, "content": ext4(496 * MIB)}],
+            mounts=[{"target": "/srv", "source": f"/dev/zd{k}p1", "device": f"zd{k}p1", "fstype": "ext4", "devno": f"230:{k + 1}"}],
+            swaps=[{"file": f"/dev/zd{k}p2", "device": f"zd{k}p2", "type": "partition", "size_bytes": GIB - 4096}],
+            fstab=[{"spec": conf + "p1", "file": "/srv", "type": "ext4", "resolves_to": f"zd{k}p1"}],
+            crypttab=[{"name": "keystore-rpool", "device": conf, "key_file": "none", "resolves_to": f"zd{n}"}])
+        return d
+
+    def test_what_is_on_a_zvol_follows_its_name(self):
+        """dm slaves and holders, mounts, swaps and what fstab's and
+        crypttab's lines name (the dump's word); the lines' own words, the
+        file's, are compared as they are."""
+        src, dst = self.stacked(0, 16), self.stacked(16, 0)
+        rc, out = self.judge(src, dst)
+        self.assertEqual(rc, 0, out)
+        self.assertIn("rpool/keystore zd0 -> zd16, rpool/r11/parted zd16 -> zd0", out)
+        dst["storage"]["dm_devices"][0]["slaves"] = ["zd0"]
+        dst["storage"]["mounts"][0].update(source="/dev/zd0p2", device="zd0p2")
+        dst["storage"]["fstab"][0]["resolves_to"] = "zd16"
+        out = self.differs(src, dst, "storage.dm_devices.0.slaves.0", "storage.mounts.0.source", "storage.mounts.0.device", "storage.fstab.0.resolves_to")
+        self.assertIn('DIFF storage.mounts.0.source: "/dev/zvol/rpool/r11/parted-part1" -> "/dev/zvol/rpool/r11/parted-part2"', out)
+        self.assertIn('DIFF storage.dm_devices.0.slaves.0: "zvol:rpool/keystore" -> "zvol:rpool/r11/parted"', out)
+        # A file the restore rewrote for the new numbers is a change.
+        out = self.differs(self.stacked(0, 16), self.stacked(16, 0, conf="/dev/zd0"), "storage.fstab.0.spec", "storage.crypttab.0.device")
+        self.assertIn('DIFF storage.crypttab.0.device: "/dev/zd16" -> "/dev/zd0"', out)
+
+    def test_a_fit_beside_renumbered_zvols(self):
+        """--fit's plan goes by a disk's place in the source's list: the
+        zvols, which have no table, are no disks to fit, wherever they are."""
+        src, dst = (self.guest({k: v for k, v in n.items() if k != "rpool/r11/parted"}) for n in (self.SRC, self.DST))
+        x = shrink_disk(dst, 0, -GIB)
+        refit_fs(fit_part(x, 2, -GIB)["content"], -GIB)
+        rc, out = self.judge(src, dst, "--fit", str(-GIB), "--fit-pct", "10")
+        self.assertEqual(rc, 0, out)
+        self.assertIn("fitted as --fit asks: vda by -1073741824 bytes, vda3 by -1073741824", out)
 
 
 class ThinPoolMade(unittest.TestCase):
@@ -7737,6 +8004,7 @@ class SteamOsDumps(unittest.TestCase):
         self.assertIn("DIFF steamos: slot B: 1 of 1 paired /etc entries gone or replaced", out)
         self.assertNotIn("copied-up cups", out)
 
+    @unittest.skipUnless(BASH44, "an empty array under set -u needs bash 4.4 (the Mac has 3.2)")
     def test_ht1_gives_both_records(self):
         with open(os.path.join(HERE, "ht1.sh")) as f:
             s = f.read()
@@ -7867,7 +8135,7 @@ sshk() { shift; echo "ssh $*" >> "$R/calls"; [[ $1 != STATE ]] || cat "$R/state-
 vm_reboot() { echo "reboot ${2:-}" >> "$R/calls"; [[ -z ${NO_BOOT:-} ]] || return 1
     [[ -n ${IGNORE_OTHER:-} ]] || { if grep -q A "$R/booted"; then echo B; else echo A; fi > "$R/b"; mv "$R/b" "$R/booted"; }; }
 bootstate() { echo running; }
-eval "$(sed -n '/^bootstate_known() {/,/^}$/p; /^steamos_is() {/p; /^steamos_state() {/p; /^bootstate_same() {/,/^}$/p' "$HERE/ht1.sh")"
+eval "$(sed -n '/^steamos_is() {/p; /^steamos_state() {/p; /^bootstate_known() {/,/^}$/p; /^bootstate_same() {/,/^}$/p' "$HERE/ht1.sh")"
 eval "$(for f in reboot_other source judge_boot bootstate verify; do sed -n "/^steamos_$f() {/,/^}$/p" "$HERE/ht1.sh"; done)"
 "$3"; echo "rc $? fails $fails" >> "$R/report.txt"
 '''
@@ -8083,6 +8351,54 @@ class LvmSeqno(unittest.TestCase):
         # A writable LV makes no commit: 1 is kept.
         src["storage"]["lvm"]["volume_groups"][0]["logical_volumes"][0]["status"] = ["READ", "WRITE", "VISIBLE"]
         self.bad(src, self.seqno(copy.deepcopy(src), 2))
+
+
+class LuksFormatId(unittest.TestCase):
+    """A LUKS header's content.format_id (probe/luks.rs, a hash of the salt
+    luksFormat wrote once): load's luksFormat makes another, so it differs
+    where load made the container anew; a header the source's dump kept
+    (storage.luks_headers) comes back with the source's, and is compared."""
+
+    SRC = os.path.join(os.path.dirname(os.path.dirname(HERE)), "holt", "tests", "corpus", "debian13-stack", "src.json")
+    judge = Fit.judge
+
+    def pair(self, a, b, kept=False):
+        with open(self.SRC) as f:
+            src = json.load(f)
+        dst = copy.deepcopy(src)
+        n = 0
+        for d, v in ((src, a), (dst, b)):
+            for m in d["storage"]["md_arrays"]:
+                if isinstance(m.get("content"), dict) and m["content"].get("type") == "crypto_LUKS":
+                    m["content"]["format_id"] = v
+                    n += 1
+            if kept:
+                d["storage"]["luks_headers"] = [{"device": m["name"], "file": f"luks2-header-{m['name']}.img", "sha256": "ab" * 32}
+                                                for m in d["storage"]["md_arrays"]
+                                                if isinstance(m.get("content"), dict) and m["content"].get("type") == "crypto_LUKS"]
+        self.assertGreater(n, 0)
+        return src, dst
+
+    def test_made_anew_is_ignored(self):
+        rc, out = self.judge(*self.pair("1" * 16, "2" * 16))
+        self.assertEqual(rc, 0, out)
+        self.assertIn("which luksFormat made a LUKS header", out)
+        self.assertNotIn("DIFF ", out)
+
+    def test_an_older_dump_without_it(self):
+        src, dst = self.pair("1" * 16, "2" * 16)
+        for m in src["storage"]["md_arrays"]:
+            if isinstance(m.get("content"), dict):
+                m["content"].pop("format_id", None)
+        rc, out = self.judge(src, dst)
+        self.assertEqual(rc, 0, out)
+
+    def test_a_kept_header_is_compared(self):
+        rc, out = self.judge(*self.pair("1" * 16, "2" * 16, kept=True))
+        self.assertEqual(rc, 1, out)
+        self.assertRegex(out, r'DIFF storage\.md_arrays\.\d+\.content\.format_id: "1{16}" -> "2{16}"')
+        rc, out = self.judge(*self.pair("1" * 16, "1" * 16, kept=True))
+        self.assertEqual(rc, 0, out)
 
 
 if __name__ == "__main__":

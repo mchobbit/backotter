@@ -65,10 +65,11 @@ pub fn old_disk(i: usize, p: &Pair) -> String {
     s::old_disk(i + 1, &disk_name(p.source.model.as_deref(), &p.source.name), &gb(p.source.size_bytes), &role(p))
 }
 
-/// What is on a disk now, in words.
+/// What is on a disk now, in words.  Never "blank" for one with a read
+/// error: it may be the failing disk with the only copy of the files.
 pub fn contents(d: &Disk) -> String {
     if d.blank || d.contents.is_empty() {
-        return s::BLANK.to_string();
+        return if d.unread.is_some() { s::UNREAD } else { s::BLANK }.to_string();
     }
     let parts: Vec<String> = d
         .contents
@@ -90,6 +91,9 @@ pub fn contents(d: &Disk) -> String {
     if d.contents.len() > 2 {
         t.push_str("; ...");
     }
+    if d.unread.is_some() {
+        t.push_str(&format!("; {}", s::UNREAD));
+    }
     s::has_data(n, &t)
 }
 
@@ -101,6 +105,7 @@ pub fn refusal(code: &str, text: &str) -> String {
         "backup_drive" => s::REFUSED_BACKUP.to_string(),
         "running_root" => s::REFUSED_ROOT.to_string(),
         "in_use" => s::REFUSED_IN_USE.to_string(),
+        "use_unknown" => s::REFUSED_UNKNOWN.to_string(),
         "read_only" => s::REFUSED_READ_ONLY.to_string(),
         "sector_size" => s::REFUSED_SECTOR.to_string(),
         _ => Clean::line(text, cap::LINE).as_str().to_string(),
@@ -379,7 +384,13 @@ impl App {
 
     /// Put old disk SRC on candidate C, with the fit agreed (None: as it
     /// is).
-    fn map_to(&mut self, src: &str, c: &Disk, fit: Option<(Fit, bool)>) {
+    pub(crate) fn map_to(&mut self, src: &str, c: &Disk, fit: Option<(Fit, bool)>) {
+        // What is left to do for a boot area names the disk it was to be on:
+        // on another one, Review asks again.
+        if !self.map.iter().any(|(s, n, _)| s == src && *n == c.node) {
+            let boot = std::mem::take(&mut self.accept_empty_boot);
+            self.accept_empty.retain(|d| !boot.iter().any(|b| b.0 == *d));
+        }
         self.map.retain(|(s, n, _)| s != src && *n != c.node);
         self.map.push((src.to_string(), c.node.clone(), c.arg()));
         self.fit.retain(|(s, _, _)| s != src);
@@ -450,6 +461,10 @@ impl App {
                         s::goes_to(&name, &gb(c.size_bytes), serial_of(c.serial.as_deref()).as_deref())
                     };
                     rows.push(format!("  -> {goes}"));
+                    if c.unread.is_some() {
+                        rows.push(format!("     {}", s::UNREAD));
+                        plain.push_str(&format!("  {}.\n", s::it(s::UNREAD)));
+                    }
                     let chosen = if t.matched_by == "map" { s::CHOSEN_BY_YOU } else { "" };
                     let erased = format!("     {}", s::WILL_BE_ERASED);
                     rows.push(format!("{erased}{:>w$}", chosen, w = 66usize.saturating_sub(erased.len())));
@@ -1035,6 +1050,12 @@ mod tests {
         d.blank = false;
         d.contents = vec![plan::Content { dev: "sdb1".into(), kind: Some("ext4".into()), label: Some("photos".into()), used_bytes: Some(312_000_000_000) }];
         assert_eq!(contents(&d), "has data: 1 partition, ext4 \"photos\", 312 GB used");
+        // A read error: never "blank", and said of what was found too.
+        d.unread = Some("sdb1 can't be read at byte 0 (Input/output error (os error 5))".into());
+        assert_eq!(contents(&d), format!("has data: 1 partition, ext4 \"photos\", 312 GB used; {}", s::UNREAD));
+        d.contents.clear();
+        assert_eq!(contents(&d), s::UNREAD);
+        assert_eq!(s::it(&contents(&d)), "It can't all be read, and may be failing");
         assert_eq!(refusal("boot_disk", "x"), s::REFUSED_STICK);
         assert_eq!(refusal("frobbed", "sdq is frobbed\u{1b}[2J"), "sdq is frobbed?[2J", "an unknown code: bko-holt's text, cleaned");
     }

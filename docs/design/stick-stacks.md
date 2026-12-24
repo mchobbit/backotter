@@ -295,12 +295,13 @@ on the hosts; full commands in each script's header):
   root, then fstab's options less the writing and control ones plus
   `ro,rescue=nologreplay`.  Close: umount, `btrfs device scan --forget`.
 - **ZFS:** `zpool import -f -N -o readonly=on -R /mnt/bko-src -d DEV...
-  POOL` (internal devices only); `zfs load-key` (void: `-L
+  ID` (internal devices only; refused while a pool of that name is
+  imported here already); `zfs load-key` (void: `-L
   file:///run/...`, its keylocation is inside the encrypted root; Ubuntu:
   `cryptsetup open --readonly` of the keystore zvol, ext4 `ro,noload` on
   /run/keystore/rpool, then `zfs load-key`); `zfs mount` the root, then
   canmount=on datasets parents first, in path order with fstab's lines.  Close: keystore umount and close,
-  `zpool export`.
+  `zpool export`, only while the pool of that name has the ID imported.
 - **Mounts:** ext `ro,noload` (after `dumpe2fs`: no needs_recovery), XFS
   `ro,norecovery` (after `xfs_logprint -t`: clean), btrfs
   `ro,rescue=nologreplay`, vfat `ro`.  Internal = every disk under it
@@ -412,6 +413,10 @@ on the hosts; full commands in each script's header):
   unmounted ESP copies and ABRoot's `init` are mounted and backed up;
   ABRoot's future root and ZFS noauto boot environments (void-zbm-enc's
   `void-6.18`) are named in run.log like D8.
+- Since 2026-12-22 the backup also holds the layout's own `backup_sources`
+  against what is open (bko-store `gaps`): one that isn't, and that the opener
+  didn't name, is on the confirm screen and in the last line (stick-backup.md,
+  "Raw volumes").
 - D2 gap: a plain partition fstab needs, on the missing disk
   (debian13-stack drop 0: /boot/efi, not nofail).  stack.sh warns and
   skips it when an array is degraded; decide.
@@ -454,6 +459,10 @@ Where it departs from the plan:
 - A filesystem on the disks that the installed system doesn't mount
   stops the open (`uncovered`) unless `--allow-uncovered`, which lists it
   in `unmounted` instead.
+- An fstab, crypttab or mdadm.conf that is there but can't be read stops it
+  too (`config_unreadable`); with `--allow-uncovered` it counts as empty, and
+  a note says so.  Unsaid, an all-btrfs machine's /home would only be listed
+  as not mounted.  deepin's fstab stops it either way.
 - Refusals are the `bko-holt-source` document itself (`ok` false,
   `refused`, exit 1), not a `bko-holt-error`; bad arguments and
   `not_root` (new) are `bko-holt-error`, exit 2.
@@ -963,6 +972,8 @@ it, python) does the layout work.  In the order the restore runs:
 - **PARTIAL and degraded marks.**  The list and the newest backup's line say
   "degraded source: NAME" for a `degraded:NAME` tag and "PARTIAL: N file(s)
   missing" for `partial:N`; the confirm screen and RESULT say it again.
+  `restore-refused` and `restore-asks` are said in the list (stick-backup.md,
+  "What the dump warns of").
 - **D2, a degraded source.**  The opener's document comes from the snapshot
   (/.bko-holt/source-open.json; absent is fine).  `bko-stick-stacks heal`
   writes two layouts.  The healthy one adds a disk for each missing member: a

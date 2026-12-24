@@ -114,10 +114,17 @@ fn disk(t: &Tree, name: &str, size: usize, img: &[u8]) {
 }
 
 /// `bios_btrfs_runner`, and no subvolumes in what is mounted at /srv and
-/// /srv2.
+/// /srv2, nor a property on its top level.
 fn runner() -> FakeRunner {
     ["/srv", "/srv2"].iter().fold(bios_btrfs_runner(), |r, at| {
         r.with(&format!("btrfs subvolume list -a -p -u -q {at}"), "")
+            .with(&format!("btrfs subvolume list -a -r {at}"), "")
+            .with(
+                &format!("btrfs subvolume get-default {at}"),
+                "ID 5 (FS_TREE)\n",
+            )
+            .with(&format!("btrfs property get -t s {at}"), "ro=false\n")
+            .with(&format!("btrfs property get -t i {at}"), "")
     })
 }
 
@@ -751,6 +758,77 @@ fn devices_on_luks_or_lvm_are_named() {
         kv.retain(|(k, _)| k != "seeds");
     }
     named(said(&plan(&v, &[]).notes));
+}
+
+/// The seed, or what is built on it, on a thin LV and the first thing
+/// written into its pool: the pool's own devices, which the kernel has
+/// first, show its superblock too, and are no devices of either; nor is the
+/// chunk tree, by which an unmounted one tells its seed, read from them.  A
+/// dump that has them among the seed's is taken the same.
+#[test]
+fn a_thin_pools_own_devices_are_no_seed() {
+    let vg = "a".repeat(32);
+    let pool = |t: &Tree, img: &[u8]| {
+        for (dm, name, lv, layer, on) in [
+            ("dm-0", "vg-pool_tdata", "p", "-tdata", &["dm-1"][..]),
+            ("dm-1", "vg-pool-tpool", "p", "-tpool", &["dm-2", "dm-3"]),
+            ("dm-2", "vg-pool", "p", "-pool", &[]),
+            ("dm-3", "vg-thin", "t", "", &[]),
+        ] {
+            disk(t, dm, DISK, img);
+            let uuid = format!("LVM-{vg}{}{layer}\n", lv.repeat(32));
+            t.file(&format!("/sys/block/{dm}/dm/name"), format!("{name}\n"))
+                .file(&format!("/sys/block/{dm}/dm/uuid"), uuid)
+                .symlink(&format!("/dev/mapper/{name}"), &format!("../{dm}"));
+            for on in on {
+                t.file(&format!("/sys/block/{dm}/holders/{on}"), "")
+                    .file(&format!("/sys/block/{on}/slaves/{dm}"), "");
+            }
+        }
+    };
+    let seed = device(SEED, 1, 1, 40 * MIB, true);
+    let sprout = device(SPROUT, 2, 2, 60 * MIB, false);
+    let devices = |v: &Value, fsid: &str| -> Vec<String> {
+        let of = arr(entry(v, fsid), &["devices"]).iter();
+        of.filter_map(Value::as_str).map(str::to_string).collect()
+    };
+    for (under, on) in [("dm-3", "vdd"), ("vdc", "dm-3")] {
+        let t = machine("", "LABEL=seedy /srv btrfs noauto 0 0\n");
+        if on == "vdd" {
+            pool(&t, &seed);
+            disk(&t, "vdd", DISK, &sprout);
+        } else {
+            disk(&t, "vdc", DISK, &seed);
+            pool(&t, &sprout);
+        }
+        let r = runner()
+            .with(
+                &format!("btrfs inspect-internal dump-super /dev/{on}"),
+                "chunk_root_generation\t19\nchunk_root\t\t248578048\ndev_item.devid\t\t2\n",
+            )
+            .with(
+                &format!("btrfs inspect-internal dump-tree --noscan --follow -b 248578048 /dev/{on} /dev/{under} /dev/vda6"),
+                TREE,
+            );
+        let v = run(&t, true, r);
+        assert_eq!(
+            (devices(&v, SEED), devices(&v, SPROUT)),
+            (vec![under.into()], vec![on.into()])
+        );
+        assert_eq!(
+            seeds(&v, SPROUT),
+            format!(r#"[{{"devid":1,"uuid":"{SEED}","device":"{under}"}}]"#)
+        );
+        let mut old = v.clone();
+        if on == "vdd" {
+            let all = ["dm-0", "dm-1", "dm-2", "dm-3"].map(Value::from);
+            entry_mut(&mut old, SEED).put("devices", Value::Arr(all.to_vec()));
+        }
+        for v in [v, old] {
+            let l = Layout::from_json(v).unwrap();
+            assert_eq!(devices(&l.v, SPROUT), [under, on]);
+        }
+    }
 }
 
 /// A seed that nothing is built on comes back as a btrfs that Linux mounts

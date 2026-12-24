@@ -80,8 +80,17 @@ if another and not d["array"]:
     problems.append(another)
 if "--json" in a:
     assert not only and not through, a
-    print(json.dumps({"format": "bko-holt-plan", "disks": [
-        {"source": {"name": "vda"}, "target": {"node": "vdb", "will_erase": partition}}]}))
+    # Its key files are private copies (key_file_unsafe otherwise).
+    pw = opt("--password-file")
+    assert "/rundir/load-keys." in pw and not os.stat(pw).st_mode & 0o077, pw
+    # Not the kept headers' text-mode refusal: J19's, over a restore begun
+    # this session, its assemble and format made anew with no partition first.
+    problems = [{"code": "other", "text": x} for x in d["other_problems"]] + list(d["json_problems"])
+    if d["started"] and not partition:
+        problems += [{"code": "remake_after_restore", "text": "vda -> /dev/vdb: %s would make what it makes anew there" % s,
+                      "disk": "vda", "target": "vdb", "stage": s} for s in ("assemble", "format")]
+    print(json.dumps({"format": "bko-holt-plan", "ok": not problems, "exit": 4 if problems else 0, "disks": [
+        {"source": {"name": "vda"}, "target": {"node": "vdb", "will_erase": partition}}], "problems": problems}))
 elif not only and not through:
     print("# bko-holt load plan for layout.json\n#\n# Disks:\n#   vda (16 GiB) -> /dev/vdb")
     if problems:
@@ -114,7 +123,7 @@ for s in todo:
             log.write("wipefs --all /dev/vdb\ndd if=/dev/zero of=/dev/vdb bs=1M count=4 conv=fsync\n")
     if s == "partition" and partition:
         assert not d["open"] and not d["mounted"], "the disk is busy"
-        d.update(table=True, recorded=True, holds="", another=False, emptied=d["kept"])
+        d.update(table=True, recorded=True, holds="", another=False, emptied=d["kept"], started=False)
     elif s == "assemble" and not d["open"]:
         if d["kept"]:
             assert not d["holds"], "a restore was cleared"
@@ -126,6 +135,7 @@ for s in todo:
         rc = 4
         break
     elif s == "restore" and not d["holds"] == "a whole restore":
+        d["started"] = True
         if os.path.exists(T + "/fail-copy"):
             os.unlink(T + "/fail-copy")
             d["holds"] = "half a restore"
@@ -225,7 +235,7 @@ class Base(unittest.TestCase):
         (t / "run" / "repo-password").write_text("pw\n")
         self.disk(kept=True, table=True, recorded=False, emptied=False, open=False, mounted=False,
                   holds="the old system", another=False, array=False, other_problems=[],
-                  partition_plan="wipefs --all /dev/vdb")
+                  partition_plan="wipefs --all /dev/vdb", started=False, json_problems=[])
 
     def disk(self, **kw):
         p = self.t / "disk.json"
@@ -395,7 +405,7 @@ layout_is_uefi() {{ return 1; }}
 layout_keys() {{ :; }}
 archiver_for() {{ echo rustic-bko; }}
 on_disk() {{ return 1; }}
-{own}{function(BS1_RESTORE, "kept_refusal")}{function(BS1_RESTORE, "load_wiped")}
+{own}{function(BS1_RESTORE, "kept_refusal")}{function(BS1_RESTORE, "remake_refusal")}{function(BS1_RESTORE, "load_wiped")}
 {re.search(r"^LOAD_WIPES_PY='.*?^'$", BS1_RESTORE.read_text(), re.M | re.S).group(0)}
 {re.search(r"^SOURCE_DISK_PY='.*?^'$", BS1_RESTORE.read_text(), re.M | re.S).group(0)}
 {lines(BS1_RESTORE, 'step "planning the restore"', 'bko-holt load skipped what it had to redo: $skipped"' + chr(10) + 'fi')}
@@ -514,10 +524,90 @@ echo "WIPED=$WIPED"
         self.assertEqual((r.returncode, load), (1, self.AGAIN), r.stdout + r.stderr)
         self.assertIn("its log doesn't show /dev/vdb zeroed", r.stdout)
 
-    def test_load_wipes_without_kept_headers_still_refuses_this_boots_restore(self):
+    REMADE = [PLAN, "--json", PART, PART_W, RESTORE_W]
+
+    def keys_left(self):
+        """The --json plan's private key copies left in RUNDIR."""
+        d = self.t / "rundir"
+        return sorted(p.name for p in d.iterdir() if p.name.startswith("load-keys.")) if d.exists() else []
+
+    def test_load_wipes_over_this_boots_restore_without_kept_headers(self):
+        """No kept header: the text plan passes over a restore that began on
+        the disk earlier in this boot, finished or not, and load's --json plan
+        refuses it for that alone (remake_after_restore, its table recorded:
+        no partition stage).  The way on is the kept headers': load --only
+        partition planned, then run after the checks, then the rest."""
+        self.disk(kept=False)
+        for fail in (False, True):
+            self.disk(table=True, recorded=False, emptied=False, holds="the old system", started=False)
+            if fail:
+                self.fail_copy()
+            r, _ = self.go(load_wipes=True)
+            self.assertEqual(r.returncode, int(fail), r.stdout + r.stderr)
+            self.let_go()
+            r, load = self.go(load_wipes=True)
+            self.assertEqual((r.returncode, load, self.wipes()), (0, self.REMADE, []), r.stdout + r.stderr)
+            self.assertIn("load won't make it anew without wiping it", r.stdout)
+            self.assertIn("load --only partition wipes /dev/vdb", r.stdout)
+            self.assertIn("# ---- partition: done already", r.stdout)
+            self.assertIn("WIPED=yes", r.stdout)
+            self.assertNotIn("the partition stage wipes /dev/vdb", r.stdout)
+            self.assertEqual(self.disk()["holds"], "a whole restore")
+            self.assertEqual(self.keys_left(), [])
+            codes = {p["code"] for p in json.loads((self.t / "work" / "plan.json").read_text())["problems"]}
+            self.assertEqual(codes, {"remake_after_restore"})
+            self.let_go()
+
+    def test_load_wipes_remake_plan_only_writes_nothing(self):
         self.disk(kept=False)
         self.go()
         self.let_go()
+        before = self.disk()
+        r, load = self.go(plan_only=True, load_wipes=True)
+        self.assertEqual((r.returncode, load, self.wipes()), (0, [PLAN, "--json", PART], []), r.stdout + r.stderr)
+        self.assertIn("a restore without --plan-only erases it first", r.stdout)
+        self.assertEqual(self.disk(), before)
+
+    def test_load_wipes_remake_and_anything_else_still_refuses(self):
+        """Another problem in the --json plan beside remake_after_restore:
+        refused as before, nothing planned, nothing erased."""
+        self.disk(kept=False)
+        self.go()
+        self.let_go()
+        before = self.disk()
+        for other in ({"code": "key_file_unsafe", "text": "/k/pw: its directory is 755", "name": "pw"},
+                      {"code": "remake_after_restore", "text": "vda -> /dev/sdz: format would make it anew",
+                       "disk": "vda", "target": "sdz", "stage": "format"},
+                      {"code": "other", "text": "something else"}):
+            self.disk(json_problems=[other])
+            r, load = self.go(load_wipes=True)
+            self.assertEqual((r.returncode, load, self.wipes()), (1, [PLAN, "--json"], []), (other, r.stdout + r.stderr))
+            self.assertIn("load's --json plan failed (exit 4, plan.json); nothing has been erased", r.stdout)
+            self.assertNotIn("load won't make it anew", r.stdout)
+            self.assertFalse((self.t / "work" / "plan-erase.txt").exists())
+            self.assertEqual(self.keys_left(), [])
+            self.disk(json_problems=[])
+            self.assertEqual(self.disk(), before)
+
+    def test_load_wipes_partition_plan_refused_after_remake(self):
+        """The erase's own plan is checked as the kept headers' is: one that
+        names another disk stops before anything is erased."""
+        self.disk(kept=False)
+        self.go()
+        self.let_go()
+        self.disk(partition_plan="wipefs --all /dev/sdz")
+        r, load = self.go(load_wipes=True)
+        self.assertEqual((r.returncode, load, self.wipes()), (1, [PLAN, "--json", PART], []), r.stdout + r.stderr)
+        self.assertIn("the plan touches /dev/sdz; nothing has been erased", r.stdout)
+
+    def test_load_wipes_a_recorded_table_alone_still_refuses(self):
+        """load wrote the table this boot, but no restore began on it: no
+        remake_after_restore, and the --json plan says its partition stage
+        wouldn't run (will_erase false): refused, as before."""
+        self.disk(kept=False)
+        self.go()
+        self.let_go()
+        self.disk(started=False)
         r, load = self.go(load_wipes=True)
         self.assertEqual((r.returncode, load, self.wipes()), (1, [PLAN, "--json"], []), r.stdout + r.stderr)
         self.assertIn("the partition stage would not run", r.stdout)
@@ -566,6 +656,36 @@ class Words(Base):
             (self.t / "plan.txt").write_text(text)
             r, _ = self.bash(function(STICK, "kept_refusal") + f'kept_refusal "{self.t}/plan.txt"\n')
             self.assertEqual(r.returncode, want, (problems, r.stderr))
+
+    def test_remake_code(self):
+        """remake_refusal reads load's own code and fields (codes.rs, status.rs)."""
+        self.assertIn('RemakeAfterRestore => "remake_after_restore"', (LOAD_SRC / "codes.rs").read_text())
+        status = (LOAD_SRC / "status.rs").read_text()
+        self.assertIn("Problem::new(ProblemCode::RemakeAfterRestore, text)", status)
+        self.assertIn('.with("target", tgt)', status)
+
+    def test_remake_refusal(self):
+        def remake(target="vdb", stage="format"):
+            return {"code": "remake_after_restore", "text": "t", "disk": "vda", "target": target, "stage": stage}
+        plan = {"format": "bko-holt-plan", "ok": False, "exit": 4}
+        for doc, want in (({**plan, "problems": [remake()]}, 0),
+                          ({**plan, "problems": [remake(stage="assemble"), remake()]}, 0),
+                          ({**plan, "problems": [remake(), {"code": "other", "text": "no key"}]}, 1),
+                          ({**plan, "problems": [{"code": "key_file_unsafe", "text": "755"}]}, 1),
+                          ({**plan, "problems": [remake(target="sdz")]}, 1),
+                          ({**plan, "problems": [remake(target="/dev/vdb")]}, 1),
+                          ({**plan, "problems": [{k: v for k, v in remake().items() if k != "target"}]}, 1),
+                          ({**plan, "problems": []}, 1), (plan, 1),
+                          ({**plan, "format": "bko-holt-error", "problems": [remake()]}, 1),
+                          ([remake()], 1), ("garbage", 1), (None, 1)):
+            f = self.t / "plan.json"
+            if doc is None:
+                f.unlink(missing_ok=True)
+            else:
+                f.write_text(doc if isinstance(doc, str) else json.dumps(doc))
+            r, _ = self.bash(function(BS1_RESTORE, "remake_refusal") + f'remake_refusal "{f}" vdb\n')
+            self.assertEqual(r.returncode, want, (doc, r.stderr))
+            self.assertEqual(r.stdout + r.stderr, "", doc)
 
 
 if __name__ == "__main__":

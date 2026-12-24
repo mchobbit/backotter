@@ -152,6 +152,9 @@ pub trait Running {
     /// Whether load has ended: Some(its exit status, when it can be had).
     /// `pid` is load's own, from its `start` event, when one came.
     fn ended(&mut self, pid: Option<u32>) -> Option<Option<i32>>;
+    /// Load's pid where the system says it at the start, before its events
+    /// do: our child's, or its unit's main process.
+    fn pid(&self) -> Option<u32>;
     /// SIGTERM to load's pid, which the caller checked against its lock
     /// (J7): never to a group.  Whether the signal went.
     fn term(&mut self, pid: u32) -> bool;
@@ -175,10 +178,10 @@ pub trait Sys {
     fn new_unit(&mut self) -> Option<String> {
         None
     }
-    /// Follow a load an earlier bko-rescue started (its `run.json`).
-    /// `unit`: the one it runs in, whose end is its end until it says its
-    /// pid.
-    fn attach(&mut self, events: &Path, stderr: &Path, unit: Option<&str>) -> Result<Box<dyn Running>, String>;
+    /// Follow a load an earlier bko-rescue started (its `run.json`), whose
+    /// process is `pid`, once that is known.  `unit`: the one it runs in,
+    /// whose end is its end until it says its pid.
+    fn attach(&mut self, pid: Option<u32>, events: &Path, stderr: &Path, unit: Option<&str>) -> Result<Box<dyn Running>, String>;
     /// Whether a process `pid` is there.
     fn alive(&self, pid: u32) -> bool;
     /// A process's start time as bko-holt's lock records it (Linux:
@@ -287,6 +290,13 @@ impl RealSys {
             }
         }
     }
+
+    /// The pid of the load in a UNIT that systemd started, if it says it
+    /// within LIMIT.
+    fn unit_pid(&mut self, ctl: &Path, unit: &str, limit: Duration) -> Option<u32> {
+        let o = wait(self.start(ask(ctl, unit, "--property=ExecMainPID", limit)));
+        main_pid(&String::from_utf8_lossy(&o.stdout))
+    }
 }
 
 /// A program's end, waited for.
@@ -304,13 +314,15 @@ fn wait(mut j: Box<dyn Job>) -> Output {
 pub fn small_env(extra: &[(String, String)]) -> Vec<(String, String)> {
     let path = std::env::var("PATH").ok().filter(|p| !p.is_empty()).unwrap_or_else(|| DEFAULT_PATH.to_string());
     let mut v = vec![("PATH".to_string(), path), ("LC_ALL".to_string(), "C".to_string())];
-    for (k, val) in std::env::vars() {
-        if k.starts_with(PASS_PREFIX) {
-            v.push((k, val));
-        }
-    }
+    v.extend(passed_on(std::env::vars_os()));
     v.extend(extra.iter().cloned());
     v
+}
+
+/// The fakes' variables of VARS.  What isn't UTF-8 is none of them
+/// (std::env::vars() panics on it: a PWD on an old disk, say).
+fn passed_on(vars: impl Iterator<Item = (OsString, OsString)>) -> impl Iterator<Item = (String, String)> {
+    vars.filter_map(|(k, v)| Some((k.into_string().ok()?, v.into_string().ok()?))).filter(|(k, _)| k.starts_with(PASS_PREFIX))
 }
 
 /// A job's own `XDG_STATE_HOME`, for rustic-bko's ssh masters (bko-holt's
@@ -562,10 +574,18 @@ fn use_systemd(scratch: &Path) -> bool {
 
 /// How long systemd is asked whether it started a unit.
 pub const ASK_SYSTEMD: Duration = Duration::from_secs(30);
+/// How long it is asked for the pid of a unit it started: without it, the
+/// load's `start` says the pid.
+const ASK_PID: Duration = Duration::from_secs(5);
 
 /// The question for `unit_started`, to CTL, systemctl, for LIMIT at most.
 pub fn ask_unit(ctl: &Path, unit: &str, limit: Duration) -> Cmd {
-    let mut c = Cmd::new(ctl, ["show", "--property=LoadState,ActiveState,Job", unit].iter().map(OsString::from).collect());
+    ask(ctl, unit, "--property=LoadState,ActiveState,Job", limit)
+}
+
+/// `systemctl show`'s PROPS of UNIT, asked of CTL for LIMIT at most.
+fn ask(ctl: &Path, unit: &str, props: &str, limit: Duration) -> Cmd {
+    let mut c = Cmd::new(ctl, ["show", props, unit].iter().map(OsString::from).collect());
     c.timeout_ms = u64::try_from(limit.as_millis()).unwrap_or(u64::MAX);
     c
 }
@@ -683,6 +703,9 @@ impl Running for ChildLoad {
         }
         self.status
     }
+    fn pid(&self) -> Option<u32> {
+        Some(self.pid)
+    }
     fn term(&mut self, pid: u32) -> bool {
         // Only our own child, not yet reaped: its pid can't be another's.
         pid == self.pid && self.child.is_some() && crate::term::ffi::signal_pid(pid, crate::term::ffi::SIGTERM)
@@ -725,9 +748,31 @@ struct OtherLoad {
     unit: Option<(PathBuf, String)>,
     /// An earlier bko-rescue's: its pid tells its end, once it is known.
     followed: bool,
+    /// The unit's main process, asked for once it was started; or the one
+    /// the earlier bko-rescue's run.json (or its events) said.
+    pid: Option<u32>,
     status: Option<Option<i32>>,
     /// When systemctl was last asked.
     asked: Option<Instant>,
+}
+
+/// `systemctl show`'s PROPS of UNIT, as it prints them (CTL: systemctl).
+fn unit_show(ctl: &Path, unit: &str, props: &str) -> Option<String> {
+    let out = Command::new(ctl)
+        .args(["show", props, unit])
+        .env_clear()
+        .envs(small_env(&[]))
+        .stdin(Stdio::null())
+        .stderr(Stdio::null())
+        .output()
+        .ok()?;
+    Some(String::from_utf8_lossy(&out.stdout).to_string())
+}
+
+/// The pid in `systemctl show --property=ExecMainPID`'s TEXT (MainPID is 0
+/// once the process ended); none for 0, a unit systemd doesn't know.
+fn main_pid(text: &str) -> Option<u32> {
+    text.trim().strip_prefix("ExecMainPID=")?.parse().ok().filter(|p| *p > 0)
 }
 
 impl OtherLoad {
@@ -739,15 +784,7 @@ impl OtherLoad {
             return None;
         }
         self.asked = Some(Instant::now());
-        let out = Command::new(ctl)
-            .args(["show", "--property=ActiveState,ExecMainCode,ExecMainStatus", unit])
-            .env_clear()
-            .envs(small_env(&[]))
-            .stdin(Stdio::null())
-            .stderr(Stdio::null())
-            .output()
-            .ok()?;
-        let text = String::from_utf8_lossy(&out.stdout).to_string();
+        let text = unit_show(ctl, unit, "--property=ActiveState,ExecMainCode,ExecMainStatus")?;
         let get = |k: &str| text.lines().find_map(|l| l.strip_prefix(k).and_then(|r| r.strip_prefix('='))).map(str::trim).map(str::to_string);
         match get("ActiveState").as_deref() {
             Some("inactive" | "failed") => {}
@@ -765,12 +802,15 @@ impl Running for OtherLoad {
     }
     fn ended(&mut self, pid: Option<u32>) -> Option<Option<i32>> {
         if self.status.is_none() {
-            self.status = match pid {
+            self.status = match pid.or(self.pid) {
                 Some(p) if self.followed => (!crate::term::ffi::exists(p)).then_some(None),
                 _ => self.unit_ended(),
             };
         }
         self.status
+    }
+    fn pid(&self) -> Option<u32> {
+        self.pid
     }
     fn term(&mut self, pid: u32) -> bool {
         crate::term::ffi::exists(pid) && crate::term::ffi::signal_pid(pid, crate::term::ffi::SIGTERM)
@@ -861,7 +901,8 @@ impl Sys for RealSys {
             let mut r = Cmd::new(&prog, systemd_run_args(&unit, &c, events, stderr));
             r.timeout_ms = 60_000;
             self.start_unit(r, &ctl, &unit, events, ASK_SYSTEMD)?;
-            return Ok(Box::new(OtherLoad { ev, unit: Some((ctl, unit)), followed: false, status: None, asked: None }));
+            let pid = self.unit_pid(&ctl, &unit, ASK_PID);
+            return Ok(Box::new(OtherLoad { ev, unit: Some((ctl, unit)), followed: false, pid, status: None, asked: None }));
         }
         let detached = how == How::Detached;
         let ssh = if detached {
@@ -887,9 +928,9 @@ impl Sys for RealSys {
         })
     }
 
-    fn attach(&mut self, events: &Path, stderr: &Path, unit: Option<&str>) -> Result<Box<dyn Running>, String> {
+    fn attach(&mut self, pid: Option<u32>, events: &Path, stderr: &Path, unit: Option<&str>) -> Result<Box<dyn Running>, String> {
         let unit = unit.and_then(|u| Some((which("systemctl")?, u.to_string())));
-        Ok(Box::new(OtherLoad { ev: Events::open(events, stderr)?, unit, followed: true, status: None, asked: None }))
+        Ok(Box::new(OtherLoad { ev: Events::open(events, stderr)?, unit, followed: true, pid, status: None, asked: None }))
     }
 
     fn alive(&self, pid: u32) -> bool {
@@ -1040,12 +1081,13 @@ pub fn reachable(host: &str, port: u16, ms: u64) -> bool {
     use std::net::{TcpStream, ToSocketAddrs};
     let (tx, rx) = std::sync::mpsc::channel();
     let h = host.to_string();
-    std::thread::spawn(move || {
+    let looking = std::thread::Builder::new().spawn(move || {
         let addrs: Vec<_> = (h.as_str(), port).to_socket_addrs().map(|a| a.collect()).unwrap_or_default();
         let ok = addrs.iter().any(|a| TcpStream::connect_timeout(a, Duration::from_millis(ms.max(100))).is_ok());
         let _ = tx.send(ok);
     });
-    rx.recv_timeout(Duration::from_millis(ms.saturating_mul(2).max(500))).unwrap_or(false)
+    // (No thread to be had: not known to answer.)
+    looking.is_ok() && rx.recv_timeout(Duration::from_millis(ms.saturating_mul(2).max(500))).unwrap_or(false)
 }
 
 /// Overwrites PATH with zeros to its length, then unlinks it
@@ -1506,6 +1548,20 @@ mod tests {
         assert_eq!(r, unsure("it failed"));
     }
 
+    /// A unit's pid is asked for once; with no answer in time it is the
+    /// load's `start` that says it.
+    #[test]
+    fn a_units_pid_is_asked_for_a_bounded_time() {
+        let mut u = Unit::new("unit-pid");
+        for (ctl, secs, pid) in [("echo ExecMainPID=4711", 20, Some(4711)), ("echo ExecMainPID=0", 20, None), ("exit 1", 20, None), ("exec sleep 30", 1, None)] {
+            assert_eq!(u.start("exit 0", ctl, "", 5000), Ok(()));
+            let t0 = Instant::now();
+            assert_eq!(u.sys.unit_pid(&u.base.join("systemctl"), UNIT, Duration::from_secs(secs)), pid, "{ctl}");
+            assert!(t0.elapsed() < Duration::from_secs(20), "{ctl}: {:?}", t0.elapsed());
+            assert_eq!(u.asked(), [format!("show --property=ExecMainPID {UNIT}")], "{ctl}");
+        }
+    }
+
     #[test]
     fn a_followed_load_gone_before_its_start_is_seen_by_its_unit() {
         let mut u = Unit::new("unit-followed");
@@ -1519,7 +1575,7 @@ mod tests {
             let _ = fs::remove_file(&asked);
             tool(&ctl, &format!("echo \"$@\" >> {}; {says}", asked.display()));
             let ev = Events::open(&ev, &er).unwrap();
-            let mut l = OtherLoad { ev, unit: Some((ctl.clone(), UNIT.to_string())), followed, status: None, asked: None };
+            let mut l = OtherLoad { ev, unit: Some((ctl.clone(), UNIT.to_string())), followed, pid: None, status: None, asked: None };
             (l.ended(pid), asked.exists())
         };
         let failed = "printf 'ActiveState=failed\\nExecMainCode=1\\nExecMainStatus=2\\n'";
@@ -1537,7 +1593,7 @@ mod tests {
         // One we started: always its unit, which has its exit status.
         assert_eq!(ended(false, failed, Some(here)), (Some(Some(2)), true));
         // An older bko-rescue's names no unit: only its pid tells.
-        let mut l = u.sys.attach(&ev, &er, None).unwrap();
+        let mut l = u.sys.attach(None, &ev, &er, None).unwrap();
         assert_eq!((l.ended(None), l.ended(Some(here)), l.ended(Some(gone))), (None, None, Some(None)));
     }
 
@@ -1590,12 +1646,37 @@ mod tests {
         let line = String::from_utf8_lossy(&buf).to_string();
         let v = crate::json::parse(line.trim()).unwrap();
         assert_eq!(v.get_u64("sid"), v.get_u64("pid"), "{line}");
+        assert_eq!(j.pid().map(u64::from), v.get_u64("pid"), "known from the start, not from its events");
         assert!(!leader || v.get_str("stat").is_some_and(|s| s.contains('s')), "a session leader: {line}");
         assert_eq!(j.stderr(), b"oops\n");
         assert_eq!(fs::metadata(&ev).unwrap().permissions().mode() & 0o777, 0o600);
         assert!(sys.start_load(Cmd::new(Path::new("/bin/true"), Vec::new()), How::Child, &ev, &er).is_err(), "never a file that was there");
         drop(j);
         let _ = fs::remove_dir_all(&base);
+    }
+
+    /// A followed load that was killed before its `start` is seen to have
+    /// ended, by the pid run.json said.
+    #[test]
+    fn a_followed_load_is_known_by_its_recorded_pid() {
+        let base = scratch("attach");
+        let (ev, er) = (base.join("events-1"), base.join("stderr-1"));
+        fs::write(&ev, b"").unwrap();
+        let mut c = Command::new("/bin/sh").args(["-c", "sleep 30"]).spawn().unwrap();
+        let mut j = RealSys::new(base.clone(), base.clone()).attach(Some(c.id()), &ev, &er, None).unwrap();
+        assert_eq!((j.pid(), j.ended(None)), (Some(c.id()), None));
+        let _ = c.kill();
+        let _ = c.wait();
+        assert_eq!(j.ended(None), Some(None));
+        let _ = fs::remove_dir_all(&base);
+    }
+
+    #[test]
+    fn a_units_main_pid() {
+        assert_eq!(main_pid("ExecMainPID=4711\n"), Some(4711));
+        for x in ["ExecMainPID=0\n", "ExecMainPID=\n", "", "Failed to connect to bus\n"] {
+            assert_eq!(main_pid(x), None, "{x:?}");
+        }
     }
 
     /// A child that doesn't end (as one in uninterruptible sleep, which
@@ -1677,6 +1758,21 @@ mod tests {
         let want: Vec<String> = found.iter().map(|s| format!("-S {} -O exit bko-master", s.display())).collect();
         assert_eq!(fs::read_to_string(&said).unwrap().lines().collect::<Vec<_>>(), want);
         let _ = fs::remove_dir_all(&d);
+    }
+
+    #[test]
+    fn a_variable_that_isnt_utf8_is_left_out() {
+        use std::os::unix::ffi::OsStringExt as _;
+        let o = |b: &[u8]| OsString::from_vec(b.to_vec());
+        let vars = [
+            (o(b"PWD"), o(b"/mnt/B\xfcro")),
+            (o(b"FAKE_BKO_X\xfc"), o(b"1")),
+            (o(b"FAKE_BKO_ODD"), o(b"\xfc")),
+            (o(b"HOME"), o(b"/root")),
+            (o(b"FAKE_BKO_HOLT_LOG"), o(b"/x")),
+        ];
+        let got: Vec<_> = passed_on(vars.into_iter()).collect();
+        assert_eq!(got, [("FAKE_BKO_HOLT_LOG".to_string(), "/x".to_string())]);
     }
 
     #[test]

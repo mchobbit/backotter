@@ -321,7 +321,8 @@ pub struct Snap {
     pub tags: Vec<String>,
     /// The bytes the backup read (`summary.total_bytes_processed`).
     pub bytes: Option<u64>,
-    /// Its one path, when it has one (an old stick's: `/mnt/bko-src`).
+    /// The path its system is at, when that can be told (`tree_path`; an
+    /// old stick's: `/mnt/bko-src`).
     pub path: Option<String>,
     /// The snapshot it replaced, when a tag change rewrote it.
     pub original: Option<String>,
@@ -331,15 +332,94 @@ pub struct Snap {
 /// backup failed (holt-json.md's open question 22, stick-config.md).
 pub const UNCHECKED_TAG: &str = "bko-unchecked";
 
+/// What a backup lacks, as the backup tool's tags on it say
+/// (bko-stick-backup; bko-stick-restore says the same in words).
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum Gap {
+    /// `partial:N`: N paths it couldn't read whole; None when the tag
+    /// doesn't say how many (partial all the same).
+    Partial(Option<u64>),
+    /// `excluded:WHAT`: a folder's contents (`/home`) or a raw volume
+    /// (`VG/LV`) left out on purpose.
+    LeftOut(String),
+    /// `degraded:NAME`: an array or pool with a disk missing or failing.
+    Degraded(String),
+    /// `restore-refused`: its layout said that a restore refuses it.
+    Refused,
+    /// `restore-asks`: its layout said that a restore needs a decision.
+    Asks,
+}
+
 impl Snap {
     /// Its check after the backup failed (`UNCHECKED_TAG`).
     pub fn unchecked(&self) -> bool {
         self.tags.iter().any(|t| t == UNCHECKED_TAG)
     }
 
+    /// What it lacks, in its tags' order, its names cleaned for a screen.
+    pub fn gaps(&self) -> Vec<Gap> {
+        let name = |x: &str| Clean::line(x, 40).as_str().to_string();
+        self.tags
+            .iter()
+            .filter_map(|t| match t.split_once(':') {
+                Some(("partial", n)) => Some(Gap::Partial(n.parse().ok())),
+                Some(("excluded", x)) => Some(Gap::LeftOut(name(x))),
+                Some(("degraded", x)) => Some(Gap::Degraded(name(x))),
+                None if t == "restore-refused" => Some(Gap::Refused),
+                None if t == "restore-asks" => Some(Gap::Asks),
+                _ => None,
+            })
+            .collect()
+    }
+
+    /// The one word for what it lacks, on the list and in Review:
+    /// "degraded" when that is all, else "incomplete"; None, nothing.
+    pub fn mark(&self) -> Option<&'static str> {
+        let g = self.gaps();
+        if g.is_empty() {
+            return None;
+        }
+        Some(if g.iter().all(|x| matches!(x, Gap::Degraded(_))) { super::strings::DEGRADED } else { super::strings::INCOMPLETE })
+    }
+
     pub fn short_id(&self) -> Clean {
         Clean::line(&self.id.chars().take(8).collect::<String>(), 8)
     }
+}
+
+/// What bko-stick-backup backs up beside `/` and merges into the machine's
+/// snapshot (docs/design/backup-store.md): the ESPs nothing mounts, the
+/// inactive ZFS boot environments, the images of raw volumes and partitions.
+const MERGED_IN: &[&str] = &["/run/bko-esp", "/run/bko-be", "/.bko-holt"];
+
+/// The label of a raw volume's image, a snapshot of its own until the merge.
+const RAW_LABEL: &str = "bko-raw";
+
+/// Whether PATH is, or is below, one of `MERGED_IN`.
+fn merged_in(path: &str) -> bool {
+    MERGED_IN.iter().any(|d| path.strip_prefix(d).is_some_and(|r| r.is_empty() || r.starts_with('/')))
+}
+
+/// A snapshot's `paths`; None when one isn't a string, or there is no list.
+fn paths(v: &Value) -> Option<Vec<&str>> {
+    v.get_arr("paths")?.iter().map(Value::as_str).collect()
+}
+
+/// The path the system is at in snapshot V: its one path, or `/` when all
+/// the others are what bko-stick-backup merges in.  None for any other mix.
+fn tree_path(v: &Value) -> Option<String> {
+    let all = paths(v)?;
+    match all.as_slice() {
+        [p] => Some(*p).filter(|p| p.starts_with('/') && !p.chars().any(char::is_control)),
+        _ => Some("/").filter(|_| all.contains(&"/") && all.iter().all(|p| *p == "/" || merged_in(p))),
+    }
+    .map(str::to_string)
+}
+
+/// Whether V is what a stopped backup left of a merge, not a backup: a raw
+/// volume's image, or the merged-in parts without the system.
+fn left_over(v: &Value) -> bool {
+    v.get_str("label") == Some(RAW_LABEL) || paths(v).is_some_and(|p| !p.is_empty() && p.iter().all(|p| merged_in(p)))
 }
 
 fn snap(v: &Value) -> Option<Snap> {
@@ -360,10 +440,7 @@ fn snap(v: &Value) -> Option<Snap> {
         hostname: v.get_str("hostname").unwrap_or("").to_string(),
         tags,
         bytes: v.at(&["summary", "total_bytes_processed"]).and_then(Value::as_u64),
-        path: match v.get_arr("paths").map(Vec::as_slice) {
-            Some([p]) => p.as_str().filter(|p| p.starts_with('/') && !p.chars().any(char::is_control)).map(str::to_string),
-            _ => None,
-        },
+        path: tree_path(v),
         original: v.get_str("original").map(str::to_string),
     })
 }
@@ -371,7 +448,7 @@ fn snap(v: &Value) -> Option<Snap> {
 /// `snapshots --json`: a list of snapshots, or of groups, each with its
 /// `snapshots` (rustic groups by host, label and paths unless told
 /// not).  Newest first.  Entries that don't parse are left out and
-/// counted.
+/// counted; what a stopped backup left (`left_over`) is left out.
 pub fn snapshots(stdout: &[u8]) -> Result<(Vec<Snap>, usize), String> {
     let text = std::str::from_utf8(stdout).map_err(|_| "not UTF-8".to_string())?;
     let v = json::parse(text).map_err(|e| format!("not JSON: {e:?}"))?;
@@ -383,7 +460,7 @@ pub fn snapshots(stdout: &[u8]) -> Result<(Vec<Snap>, usize), String> {
             Some(g) => g.iter().collect(),
             None => vec![item],
         };
-        for s in list {
+        for s in list.into_iter().filter(|s| !left_over(s)) {
             match snap(s) {
                 Some(x) => out.push(x),
                 None => bad += 1,
@@ -503,6 +580,34 @@ mod tests {
     }
 
     #[test]
+    fn what_a_backups_tags_say_it_lacks() {
+        let of = |tags: &[&str]| Snap { id: "ab".into(), time: 0, offset: 0, hostname: "x".into(), tags: tags.iter().map(|t| t.to_string()).collect(), bytes: None, path: Some("/".into()), original: None };
+        for (tag, gap, mark) in [
+            ("partial:3", Gap::Partial(Some(3)), "incomplete"),
+            // No count it can read: partial all the same.
+            ("partial:x", Gap::Partial(None), "incomplete"),
+            ("partial:", Gap::Partial(None), "incomplete"),
+            ("excluded:/home", Gap::LeftOut("/home".into()), "incomplete"),
+            ("excluded:/srv/a:b", Gap::LeftOut("/srv/a:b".into()), "incomplete"),
+            ("excluded:vg0/scratch", Gap::LeftOut("vg0/scratch".into()), "incomplete"),
+            ("restore-refused", Gap::Refused, "incomplete"),
+            ("restore-asks", Gap::Asks, "incomplete"),
+            ("degraded:md0", Gap::Degraded("md0".into()), "degraded"),
+        ] {
+            let x = of(&["weekly", tag]);
+            assert_eq!((x.gaps(), x.mark()), (vec![gap], Some(mark)), "{tag}");
+        }
+        for tag in ["weekly", "partial", "degraded", "excluded", "bko-unchecked", "restore-other", "x:partial:3"] {
+            assert_eq!((of(&[tag]).gaps(), of(&[tag]).mark()), (vec![], None), "{tag}");
+        }
+        // Files missing outweigh the array.
+        assert_eq!(of(&["degraded:md0", "partial:1"]).mark(), Some("incomplete"));
+        assert_eq!(of(&["degraded:md0", "degraded:tank"]).mark(), Some("degraded"));
+        // A repository's text: no control character reaches a screen.
+        assert_eq!(of(&["excluded:/a\u{1b}[31mb"]).gaps(), [Gap::LeftOut(Clean::line("/a\u{1b}[31mb", 40).as_str().to_string())]);
+    }
+
+    #[test]
     fn snapshot_lists() {
         let grouped = br#"[{"group_key":{"hostname":"lovelace"},"snapshots":[
             {"time":"2026-11-21T02:00:00.5+01:00","hostname":"lovelace","tags":[],"id":"3be04d2a11","summary":{"total_bytes_processed":61000000000}},
@@ -515,5 +620,51 @@ mod tests {
         let flat = br#"[{"time":"2026-11-22T01:00:00Z","hostname":"x","id":"ab"}]"#;
         assert_eq!(snapshots(flat).unwrap().0.len(), 1);
         assert!(snapshots(b"{}").is_err());
+    }
+
+    /// A snapshot of PATHS (JSON) with LABEL, as `snapshots --json` lists it.
+    fn listed(paths: &str, label: &str) -> (Vec<Snap>, usize) {
+        snapshots(format!(r#"[{{"time":"2026-12-22T01:00:00Z","label":"{label}","paths":{paths},"hostname":"x","tags":["bko-unchecked"],"id":"ab"}}]"#).as_bytes()).unwrap()
+    }
+
+    #[test]
+    fn where_a_snapshots_system_is() {
+        for (paths, want) in [
+            (r#"["/"]"#, Some("/")),
+            (r#"["/mnt/bko-src"]"#, Some("/mnt/bko-src")),
+            // What bko-stick-backup merges in.
+            (r#"["/","/run/bko-esp"]"#, Some("/")),
+            (r#"["/","/run/bko-be"]"#, Some("/")),
+            (r#"["/","/.bko-holt/raw","/.bko-holt/raw/pve/vm-101-disk-0.img","/.bko-holt/rawpart/x.img","/run/bko-be","/run/bko-esp"]"#, Some("/")),
+            (r#"["/run/bko-esp","/"]"#, Some("/")),
+            // Any other mix.
+            (r#"["/","/home"]"#, None),
+            (r#"["/","/home","/run/bko-esp"]"#, None),
+            (r#"["/","/run/bko-espx"]"#, None),
+            (r#"["/","/run"]"#, None),
+            (r#"["/mnt/bko-src","/run/bko-esp"]"#, None),
+            (r#"["/","/run/bko-esp",7]"#, None),
+            ("[]", None),
+            ("null", None),
+            (r#"["home"]"#, None),
+        ] {
+            let (s, bad) = listed(paths, "");
+            assert_eq!((s.len(), bad), (1, 0), "{paths}");
+            assert_eq!(s[0].path.as_deref(), want, "{paths}");
+        }
+    }
+
+    #[test]
+    fn what_a_stopped_backup_left_is_no_backup() {
+        for (paths, label) in [
+            (r#"["/.bko-holt/raw/pve/vm-101-disk-0.img"]"#, "bko-raw"),
+            // By its label alone too.
+            (r#"["/"]"#, "bko-raw"),
+            (r#"["/run/bko-esp"]"#, ""),
+            (r#"["/run/bko-be"]"#, ""),
+        ] {
+            assert_eq!(listed(paths, label), (Vec::new(), 0), "{paths} {label}");
+        }
+        assert_eq!(listed(r#"["/"]"#, "bko-rawx").0.len(), 1);
     }
 }

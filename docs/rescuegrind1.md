@@ -77,9 +77,9 @@ Example: "until Sunday 16:00" (+0100) on Thu 2026-12-17: report_by
    --notes NOTES_DIR` (preflight-rg1: grind dirs, links, free room, no grind
    lock left). Fix every FAIL first.
 3. Run the rescuegrind unit tests on Linux once:
-   `cd testvm/rescuegrind/tests && python3 -m unittest` (some of rg's tests
-   need GNU tools and /proc: they fail on macOS, as they did before
-   RG1-5).
+   `cd testvm/rescuegrind/tests && python3 -m unittest` (those that need
+   GNU tools or /proc skip themselves on macOS).  `t2 self-test` runs
+   them too since 2026-12-22.
 4. `mkdir -p NOTES_DIR/out` and start `NOTES_DIR/NOTES.md` with the inputs.
 5. Launch the Workflow with `scriptPath: testvm/rescuegrind/rescuegrind1.js`,
    first with `"plan_only": true` (it returns the config and starts

@@ -55,11 +55,39 @@ pub trait Runner {
         self.run(prog, args).map(|o| (o, 0))
     }
 
+    /// `run` for a query a slow disk can hold up and whose answer the
+    /// restore needs (rpm's package list, a btrfs's subvolume list): `SLOW`
+    /// times the time limit, and why there is no answer, in words that
+    /// follow the command's name.
+    fn run_slow(&self, prog: &str, args: &[&str]) -> Result<String, String> {
+        self.run(prog, args).ok_or_else(|| {
+            String::from(if self.installed(prog) {
+                "failed"
+            } else {
+                "isn't installed"
+            })
+        })
+    }
+
+    /// `run` for a command that may need longer than `time_limit`: one that
+    /// goes through every dataset of a large ZFS pool, say.  LIMIT is its
+    /// own.
+    fn run_within(&self, prog: &str, args: &[&str], limit: Duration) -> Option<String> {
+        let _ = limit;
+        self.run(prog, args)
+    }
+
     /// Whether PROG is installed where `run` looks for it: `run` says None
     /// both for a tool that isn't there and for one that ran and failed,
     /// and a caller whose answer differs (no zpool on a system with ZFS
     /// mounted) asks this.  True unless the runner knows otherwise.
     fn installed(&self, _prog: &str) -> bool {
+        true
+    }
+
+    /// Whether no answer from PROG with ARGS means that it fails here.  Not
+    /// where a test's runner just hasn't been told of it.
+    fn no_answer_fails(&self, _prog: &str, _args: &[&str]) -> bool {
         true
     }
 
@@ -69,11 +97,34 @@ pub trait Runner {
     fn time_limit(&self) -> Duration {
         TIME_LIMIT
     }
+
+    /// The program's stop signals held back until what this gives is dropped
+    /// (`HeldSignals`), by the runner of the running system's commands.
+    fn hold_signals(&self) -> Option<Box<dyn std::any::Any>> {
+        None
+    }
+
+    /// The stop signal that came while `HeldSignals` held it back, if one
+    /// did: whoever has something to put back first asks between steps.
+    fn stopped(&self) -> Option<i32> {
+        None
+    }
 }
+
+/// The wait before `Sys::ask` asks a tool again.
+const ASK_AGAIN: Duration = if cfg!(test) {
+    Duration::from_millis(1)
+} else {
+    Duration::from_secs(1)
+};
 
 /// The time limit of the running system's commands (`Sys::host`), and any
 /// runner's that doesn't say.
 pub const TIME_LIMIT: Duration = Duration::from_secs(30);
+
+/// How many times the time limit a `run_slow` may take: five minutes on the
+/// running system (the user, 2026-12-22).
+const SLOW: u32 = 10;
 
 /// Runs real commands, from the system directories only (NixOS's
 /// /run/current-system/sw and Guix's /run/current-system/profile among
@@ -152,6 +203,29 @@ impl Runner for RealRunner {
         st.code().map(|c| (out, c))
     }
 
+    fn run_slow(&self, prog: &str, args: &[&str]) -> Result<String, String> {
+        if !self.installed(prog) {
+            return Err("isn't installed".into());
+        }
+        let slow = Self {
+            timeout: self.timeout * SLOW,
+        };
+        let start = Instant::now();
+        match slow.run_code(prog, args) {
+            Some((out, 0)) => Ok(out),
+            Some((_, n)) => Err(format!("failed (exit status {n})")),
+            None if start.elapsed() >= slow.timeout => Err(format!(
+                "gave no answer within {} s",
+                slow.timeout.as_secs_f32()
+            )),
+            None => Err("failed".into()),
+        }
+    }
+
+    fn run_within(&self, prog: &str, args: &[&str], limit: Duration) -> Option<String> {
+        Self { timeout: limit }.run(prog, args)
+    }
+
     fn installed(&self, prog: &str) -> bool {
         !prog.contains('/')
             && SYSTEM_PATH
@@ -161,6 +235,14 @@ impl Runner for RealRunner {
 
     fn time_limit(&self) -> Duration {
         self.timeout
+    }
+
+    fn hold_signals(&self) -> Option<Box<dyn std::any::Any>> {
+        Some(Box::new(HeldSignals::hold()))
+    }
+
+    fn stopped(&self) -> Option<i32> {
+        stop_signal()
     }
 }
 
@@ -181,6 +263,16 @@ impl RealRunner {
     /// Standard output, and its exit status (None: it couldn't run, or ran
     /// out of time).
     fn exec_full(&self, exe: &Path, args: &[&str]) -> Option<(String, std::process::ExitStatus)> {
+        // Read stdout on a thread so a chatty command can't block on a full
+        // pipe while we wait for it, capped so a runaway tool cannot OOM:
+        // a byte past the cap, so output cut short is known as such.
+        let (tx, rx) = std::sync::mpsc::channel();
+        let reader = Aside::new(move |stdout: std::process::ChildStdout| {
+            let mut buf = Vec::new();
+            let _ = stdout.take(MAX_STDOUT + 1).read_to_end(&mut buf);
+            let _ = tx.send(buf);
+        })
+        .ok()?;
         let mut child = Command::new(exe)
             .args(args)
             .env("PATH", SYSTEM_PATH)
@@ -190,16 +282,7 @@ impl RealRunner {
             .stderr(Stdio::null())
             .spawn()
             .ok()?;
-        // Read stdout on a thread so a chatty command can't block on a full
-        // pipe while we wait for it, capped so a runaway tool cannot OOM:
-        // a byte past the cap, so output cut short is known as such.
-        let stdout = child.stdout.take()?;
-        let (tx, rx) = std::sync::mpsc::channel();
-        std::thread::spawn(move || {
-            let mut buf = Vec::new();
-            let _ = stdout.take(MAX_STDOUT + 1).read_to_end(&mut buf);
-            let _ = tx.send(buf);
-        });
+        reader.with(child.stdout.take());
         let start = Instant::now();
         let status = loop {
             match child.try_wait() {
@@ -235,6 +318,32 @@ impl RealRunner {
             return None;
         }
         Some((String::from_utf8_lossy(&out).into_owned(), st))
+    }
+}
+
+/// A thread for one end of a command's pipe, started before the command:
+/// a thread the system refuses (no memory, a limit on processes) is then an
+/// error with nothing running yet, where `std::thread::spawn` would panic
+/// and leave the command to itself.
+pub(crate) struct Aside<P, R> {
+    pipe: std::sync::mpsc::Sender<P>,
+    thread: std::thread::JoinHandle<Option<R>>,
+}
+
+impl<P: Send + 'static, R: Send + 'static> Aside<P, R> {
+    /// A thread that waits for the pipe WORK is for.
+    pub(crate) fn new(work: impl FnOnce(P) -> R + Send + 'static) -> std::io::Result<Self> {
+        let (pipe, theirs) = std::sync::mpsc::channel();
+        let thread = std::thread::Builder::new().spawn(move || theirs.recv().ok().map(work))?;
+        Ok(Self { pipe, thread })
+    }
+
+    /// Gives it PIPE; its result is None without one.
+    pub(crate) fn with(self, pipe: Option<P>) -> std::thread::JoinHandle<Option<R>> {
+        if let Some(p) = pipe {
+            let _ = self.pipe.send(p);
+        }
+        self.thread
     }
 }
 
@@ -328,6 +437,13 @@ pub fn safe_lvm_name(name: &str) -> bool {
         && safe_name(name, b"+_.-")
 }
 
+/// Whether ID is one LVM reads (lvm2's `id_read_format`) for a volume group,
+/// physical volume or logical volume: 32 ASCII letters, digits, `!` and `#`
+/// (LVM makes none with the last two, but takes them), hyphens not counted.
+pub fn safe_lvm_id(id: &str) -> bool {
+    id.bytes().filter(|&b| b != b'-').count() == 32 && safe_name(id, b"-!#")
+}
+
 /// Whether NAME can be a device-mapper or md name bko-holt puts in a path
 /// (`/dev/mapper/NAME`, `/dev/md/NAME`) and in argv: 1 to 127 bytes (the
 /// kernel's `DM_NAME_LEN` with its NUL), not `.` or `..`, no `/` or control
@@ -398,6 +514,29 @@ pub fn safe_luks_name(name: &str) -> bool {
         && escaped(&b[..b.len().min(83)]).is_some_and(|n| n <= 83)
 }
 
+/// Whether NAME is a name ZFS itself would give a pool (OpenZFS's
+/// `pool_namecheck`, without its reserved words and length limit): a letter,
+/// then ASCII letters, digits, blanks and `-_.:`.  So it is one path
+/// component, and never read as an option.
+pub fn safe_pool_name(name: &str) -> bool {
+    name.starts_with(|c: char| c.is_ascii_alphabetic()) && safe_name(name, b"-_.: ")
+}
+
+/// Whether ID is a pool's ID (its GUID) as zpool prints it: a decimal number
+/// of 64 bits, digits only.
+pub fn is_pool_id(id: &str) -> bool {
+    id.bytes().all(|b| b.is_ascii_digit()) && id.parse::<u64>().is_ok()
+}
+
+/// Whether NAME is a name ZFS itself would give a filesystem or volume
+/// (OpenZFS's `entity_namecheck`): its pool's, then parts of the same bytes
+/// and `%`, none of them empty, `.` or `..`.
+pub fn safe_dataset_name(name: &str) -> bool {
+    let mut parts = name.split('/');
+    parts.next().is_some_and(safe_pool_name)
+        && parts.all(|c| c != "." && c != ".." && safe_name(c, b"-_.: %"))
+}
+
 /// BUF filled from R as far as it goes; how much was read (less only at
 /// the end).
 fn fill(r: &mut impl Read, buf: &mut [u8]) -> std::io::Result<usize> {
@@ -417,6 +556,14 @@ fn fill(r: &mut impl Read, buf: &mut [u8]) -> std::io::Result<usize> {
 /// waited for before `RealRunner` gives up on it.
 const KILL_GRACE: Duration = Duration::from_secs(2);
 
+/// The dump's two readings of the datasets' own properties
+/// (`crate::report::zfs`), as `FakeRunner`'s answers name them: the values,
+/// and the names of every dataset and of what is set on it.
+pub const ZFS_OWN: &str =
+    "zfs get -H -p -t filesystem,volume -s local,received -o name,property,value,source all";
+pub const ZFS_NAMES: &str =
+    "zfs get -H -p -t filesystem,volume -s local,received,none -o name,property,source all";
+
 /// Answers from a table, for tests: key "prog arg1 arg2".  A command it
 /// has no answer for fails (`run_code`: with the status `exits` gives it,
 /// else it couldn't run); a program named by `without` isn't installed.
@@ -429,6 +576,8 @@ pub struct FakeRunner {
     pub missing: Vec<String>,
     /// `run_code`'s status for a command with no answer.
     pub exits: HashMap<String, i32>,
+    /// The command a Ctrl-C comes with (`Runner::stopped`).
+    pub stop_at: Option<String>,
 }
 
 impl FakeRunner {
@@ -441,6 +590,40 @@ impl FakeRunner {
     pub fn with(mut self, cmd: &str, out: &str) -> Self {
         self.answers.insert(cmd.to_string(), out.to_string());
         self
+    }
+
+    /// The datasets' own properties: OWN, what `zfs get -H -s
+    /// local,received -o name,property,value,source all` prints, four fields
+    /// a line (no value holding a tab or a newline).  The dump also asks for
+    /// the names alone (`ZFS_NAMES`), which are told from OWN and from the
+    /// `zfs list` the table has when it's asked, unless it has their answer.
+    pub fn with_zfs_props(self, own: &str) -> Self {
+        self.with(ZFS_OWN, own)
+    }
+
+    /// `ZFS_NAMES`'s answer that goes with the table's `zfs list` and
+    /// `ZFS_OWN`: a line for each dataset's type, which every one has and
+    /// none sets, then one for each of its own properties.
+    fn zfs_names(&self) -> Option<String> {
+        let list = self.answers.iter().find(|(k, _)| k.starts_with("zfs list -H -p "))?.1;
+        let own: Vec<[&str; 3]> = self
+            .answers
+            .get(ZFS_OWN)
+            .map_or("", String::as_str)
+            .lines()
+            .map(|l| match l.split('\t').collect::<Vec<_>>()[..] {
+                [n, p, _, s] => [n, p, s],
+                _ => panic!("not four fields: {l:?} (give the answer to {ZFS_NAMES} too)"),
+            })
+            .collect();
+        let of = |ds: &str| -> String {
+            own.iter().filter(|o| o[0] == ds).map(|o| o.join("\t") + "\n").collect()
+        };
+        let mut names = String::new();
+        for ds in list.lines().filter_map(|l| l.split('\t').next()) {
+            names.extend([ds, "\ttype\t-\n", &of(ds)]);
+        }
+        Some(names)
     }
 
     /// PROG isn't installed: every run of it fails, and `installed` says so.
@@ -467,7 +650,8 @@ impl Runner for FakeRunner {
         if !self.installed(prog) {
             return None;
         }
-        self.answers.get(&key).cloned()
+        let own = || (key == ZFS_NAMES).then(|| self.zfs_names()).flatten();
+        self.answers.get(&key).cloned().or_else(own)
     }
 
     fn run_code(&self, prog: &str, args: &[&str]) -> Option<(String, i32)> {
@@ -480,6 +664,20 @@ impl Runner for FakeRunner {
 
     fn installed(&self, prog: &str) -> bool {
         !self.missing.iter().any(|m| m == prog)
+    }
+
+    /// Only for a command `exits` names.
+    fn no_answer_fails(&self, prog: &str, args: &[&str]) -> bool {
+        let key = std::iter::once(prog)
+            .chain(args.iter().copied())
+            .collect::<Vec<_>>()
+            .join(" ");
+        self.exits.contains_key(&key)
+    }
+
+    fn stopped(&self) -> Option<i32> {
+        let at = self.stop_at.as_ref()?;
+        self.calls.borrow().contains(at).then_some(SIGINT)
     }
 }
 
@@ -549,6 +747,11 @@ pub struct Sys {
     warnings: RefCell<Vec<String>>,
     /// The LUKS headers the dump has looked at, by node.
     pub(crate) luks_looks: RefCell<HashMap<String, crate::lukscopy::Looked>>,
+    /// Why the disks here can't be listed at all (`no_disks`).
+    no_disks: RefCell<Option<String>>,
+    /// The warnings that say load refuses this dump, each with the load
+    /// option that answers it, if one does (`warn_refused`).
+    refused: RefCell<Vec<(String, Option<&'static str>)>>,
     /// The kernel's time zone (`sys_tz`'s `tz_minuteswest`, minutes west of
     /// UTC) when this is the running system: Linux's vfat reads and writes
     /// FAT's local-time stamps through it (`crate::report` records it, load
@@ -561,6 +764,9 @@ pub struct Sys {
     handles: HashMap<String, crate::ovlorigin::Handle>,
     /// `overlay_upper`'s xattrs for a test, by path and name.
     xattrs: HashMap<String, Vec<(String, Vec<u8>)>>,
+    /// The places, and what lies below them, where `look_within` gets no
+    /// answer, for a test: a dead NFS server's mount (`with_hung`).
+    hung: Vec<String>,
     /// False for dump's --sysroot (`Sys::sysroot`), which runs no command:
     /// what only a command could list (luet's packages) or do (a mount, a
     /// LUKS header's backup) is left out, and nothing is made in the tree
@@ -577,10 +783,13 @@ impl Sys {
             source: None,
             warnings: RefCell::new(Vec::new()),
             luks_looks: RefCell::default(),
+            no_disks: RefCell::new(None),
+            refused: RefCell::new(Vec::new()),
             sys_tz: None,
             keyboard_desktop: false,
             handles: HashMap::new(),
             xattrs: HashMap::new(),
+            hung: Vec::new(),
             runs_commands: true,
         }
     }
@@ -620,6 +829,14 @@ impl Sys {
     /// With dump's --keyboard-desktop: the users' desktop layouts read too.
     pub fn with_keyboard_desktop(mut self, on: bool) -> Self {
         self.keyboard_desktop = on;
+        self
+    }
+
+    /// As though a look at ABS, or below it, got no answer within the time
+    /// limit (`look_within`; tests).
+    #[cfg(test)]
+    pub(crate) fn with_hung(mut self, abs: &str) -> Self {
+        self.hung.push(abs.to_string());
         self
     }
 
@@ -1089,25 +1306,43 @@ impl Sys {
     /// privileged: an unprivileged read would fail anyway, and would leave a
     /// warning per device.
     pub fn open_dev(&self, abs: &str) -> Option<FileSource> {
+        self.try_open_dev(abs)?.ok()
+    }
+
+    /// `open_dev`, with the error of a device that can't be opened (it is
+    /// warned of here too).  None when not privileged.
+    pub fn try_open_dev(&self, abs: &str) -> Option<std::io::Result<FileSource>> {
         if !self.privileged {
             return None;
         }
-        match FileSource::open(&self.p(abs)) {
+        Some(match FileSource::open(&self.p(abs)) {
             // A BSD's raw disk device seeks to 0 for its end: its size
             // comes from the system's own tools.  The file already open
             // takes it: NetBSD refuses a second open of a block device
             // (/dev/ld1a) while the first is open, and the device would
             // then read as empty.
-            Ok(f) if f.size() == 0 => Some(match crate::other::dev_size(self, abs) {
+            Ok(f) if f.size() == 0 => Ok(match crate::other::dev_size(self, abs) {
                 Some(n) => f.with_size(n),
                 None => f,
             }),
-            Ok(f) => Some(f),
+            Ok(f) => Ok(f),
             Err(e) => {
                 self.warn(format!("{abs}: {e}"));
-                None
+                Err(e)
             }
-        }
+        })
+    }
+
+    /// Whether a read of the device ABS, open as SRC, failed so far.  Warned
+    /// of here: a dump goes on with what it read.
+    pub fn warn_unread(&self, abs: &str, src: &FileSource) -> bool {
+        let Some(why) = src.read_error() else {
+            return false;
+        };
+        self.warn(format!(
+            "{abs}: {why}: this may leave out something that is on it"
+        ));
+        true
     }
 
     /// Partition PART, which starts at byte START of the disk DISK, to read
@@ -1162,16 +1397,51 @@ impl Sys {
         self.runner.run(prog, args)
     }
 
+    /// Runs a system tool that may take up to LIMIT; see
+    /// `Runner::run_within`.
+    pub fn run_within(&self, prog: &str, args: &[&str], limit: Duration) -> Option<String> {
+        self.runner.run_within(prog, args, limit)
+    }
+
     /// Runs a system tool and keeps its output even when it fails; see
     /// `Runner::run_any`.
     pub fn run_any(&self, prog: &str, args: &[&str]) -> Option<String> {
         self.runner.run_any(prog, args)
     }
 
+    /// `run`, asked once more a moment later when it fails: for a listing of
+    /// what is here or in use here, where no answer isn't "nothing".  None:
+    /// it isn't installed, or failed or ran out of time twice.
+    pub fn ask(&self, prog: &str, args: &[&str]) -> Option<String> {
+        self.twice(prog, || self.run(prog, args))
+    }
+
+    /// `ask` for a tool that fails to say "none" (OpenBSD's swapctl): None
+    /// only when it couldn't run or ran out of time (`run_any`).
+    pub fn ask_any(&self, prog: &str, args: &[&str]) -> Option<String> {
+        self.twice(prog, || self.run_any(prog, args))
+    }
+
+    fn twice(&self, prog: &str, run: impl Fn() -> Option<String>) -> Option<String> {
+        run().or_else(|| {
+            if !self.runs_commands || !self.installed(prog) {
+                return None;
+            }
+            std::thread::sleep(ASK_AGAIN);
+            run()
+        })
+    }
+
     /// Runs a system tool and gives its exit status too; see
     /// `Runner::run_code`.
     pub fn run_code(&self, prog: &str, args: &[&str]) -> Option<(String, i32)> {
         self.runner.run_code(prog, args)
+    }
+
+    /// Runs a system tool with a longer time limit, and says why it gave no
+    /// answer; see `Runner::run_slow`.
+    pub fn run_slow(&self, prog: &str, args: &[&str]) -> Result<String, String> {
+        self.runner.run_slow(prog, args)
     }
 
     /// Runs the program at an absolute path; see `Runner::run_file`.
@@ -1196,6 +1466,26 @@ impl Sys {
         self.runner.installed(prog)
     }
 
+    /// Whether PROG is installed here and doesn't work: ARGS, a question it
+    /// can always answer, gets no answer, asked twice (`ask`).
+    pub fn fails(&self, prog: &str, args: &[&str]) -> bool {
+        self.runs_commands
+            && self.installed(prog)
+            && self.runner.no_answer_fails(prog, args)
+            && self.ask(prog, args).is_none()
+    }
+
+    /// The stop signal held back since `hold_signals`, if one came; see
+    /// `Runner::stopped`.
+    pub fn stopped(&self) -> Option<i32> {
+        self.runner.stopped()
+    }
+
+    /// See `Runner::hold_signals`: None under a --sysroot.
+    pub fn hold_signals(&self) -> Option<Box<dyn std::any::Any>> {
+        self.runner.hold_signals()
+    }
+
     pub fn warn(&self, msg: impl Into<String>) {
         let msg = msg.into();
         let mut w = self.warnings.borrow_mut();
@@ -1206,6 +1496,57 @@ impl Sys {
 
     pub fn warnings(&self) -> Vec<String> {
         self.warnings.borrow().clone()
+    }
+
+    /// The listing of this system's disks gives no answer, WHY saying which:
+    /// a dump then stops (`crate::other::dump`), as "none" would be wrong.
+    pub fn no_disks(&self, why: impl Into<String>) {
+        if self.runs_commands {
+            self.no_disks.borrow_mut().get_or_insert(why.into());
+        }
+    }
+
+    /// What `no_disks` was told.
+    pub fn disks_unlisted(&self) -> Option<String> {
+        self.no_disks.borrow().clone()
+    }
+
+    /// `warn`, for what makes load refuse this dump: also in the layout's
+    /// `restore_refused`, which bko-stick-backup shows before it backs up.
+    /// ACCEPT is the load option that answers the refusal, if one does.
+    pub fn warn_refused(&self, msg: impl Into<String>, accept: Option<&'static str>) {
+        let msg = msg.into();
+        self.warn(msg.clone());
+        let mut r = self.refused.borrow_mut();
+        if !r.iter().any(|(m, _)| *m == msg) {
+            r.push((msg, accept));
+        }
+    }
+
+    /// What F returns, and nothing of what it warned of: for what the dump
+    /// looks at to decide something, and says where it reports it.
+    pub(crate) fn quietly<T>(&self, f: impl FnOnce() -> T) -> T {
+        let warnings = self.warnings.borrow().clone();
+        let refused = self.refused.borrow().clone();
+        let out = f();
+        *self.warnings.borrow_mut() = warnings;
+        *self.refused.borrow_mut() = refused;
+        out
+    }
+
+    /// The layout's `restore_refused`; None (no such key) without any.
+    pub fn restore_refused(&self) -> Option<Vec<crate::json::Value>> {
+        let r = self.refused.borrow();
+        (!r.is_empty()).then(|| {
+            r.iter()
+                .map(|(text, accept)| {
+                    crate::json::Obj::new()
+                        .set("text", text.as_str())
+                        .set("accept", *accept)
+                        .build()
+                })
+                .collect()
+        })
     }
 
     /// F(AT) with DEV (as `mount` takes it) mounted read-only at AT, a
@@ -1318,6 +1659,41 @@ impl Sys {
         }
     }
 
+    /// `probe`'s answer for `abs`, waited for at most `limit` (the runner's
+    /// where None), as `usage_within` does: a mount can lie below a dead NFS
+    /// server's.  None past it, without a word: the caller knows what it
+    /// goes without.
+    pub(crate) fn look_within<T: Send + 'static>(
+        &self,
+        abs: &str,
+        limit: Option<Duration>,
+        probe: fn(&Path) -> T,
+    ) -> Option<T> {
+        // (A test's hung place: no answer, without the wait.)
+        let below = |h: &String| {
+            abs.strip_prefix(h.as_str())
+                .is_some_and(|r| r.is_empty() || r.starts_with('/'))
+        };
+        if self.hung.iter().any(below) {
+            return None;
+        }
+        let path = self.p(abs);
+        let theirs = path.clone();
+        let (tx, rx) = std::sync::mpsc::channel();
+        let spawned = std::thread::Builder::new()
+            .name("bko-holt-look".into())
+            .spawn(move || {
+                let _ = tx.send(probe(&theirs));
+            });
+        match spawned {
+            Ok(_) => rx
+                .recv_timeout(limit.unwrap_or_else(|| self.runner.time_limit()))
+                .ok(),
+            // No thread to be had: asked here, as `usage_within` does.
+            Err(_) => Some(probe(&path)),
+        }
+    }
+
     /// Size, free and available bytes of the filesystem mounted at `abs`:
     /// elsewhere (32-bit Linux), from `df -Pk`.
     #[cfg(not(all(target_os = "linux", target_pointer_width = "64")))]
@@ -1386,9 +1762,11 @@ fn mounted_at(p: &Path) -> bool {
     let Ok(c) = std::fs::canonicalize(p) else {
         return false;
     };
-    let Ok(t) = std::fs::read_to_string("/proc/self/mountinfo") else {
+    // Another mount's name may hold a byte that isn't UTF-8.
+    let Ok(t) = std::fs::read("/proc/self/mountinfo") else {
         return false;
     };
+    let t = String::from_utf8_lossy(&t);
     let c = c.to_string_lossy();
     crate::mounts::parse_mountinfo(&t)
         .iter()
@@ -1396,7 +1774,7 @@ fn mounted_at(p: &Path) -> bool {
 }
 
 /// An overlayfs whiteout: a character device numbered 0:0.
-fn is_whiteout(m: &std::fs::Metadata) -> bool {
+pub(crate) fn is_whiteout(m: &std::fs::Metadata) -> bool {
     use std::os::unix::fs::{FileTypeExt, MetadataExt};
     m.file_type().is_char_device() && m.rdev() == 0
 }
@@ -1770,6 +2148,11 @@ pub fn stop_taken() -> bool {
     STOP_TAKEN.load(std::sync::atomic::Ordering::SeqCst)
 }
 
+/// The first stop signal taken, if one has been.
+pub fn stop_signal() -> Option<i32> {
+    stop_taken().then(|| STOP_SIGNAL.load(std::sync::atomic::Ordering::SeqCst))
+}
+
 /// The name of the first stop signal taken (`SIGTERM` when none has been,
 /// or it isn't one of the three).
 pub fn stop_signal_name() -> &'static str {
@@ -1802,6 +2185,83 @@ pub fn sigint_to_default() {
         unsafe {
             signal(sig, 0);
         }
+    }
+}
+
+/// `HeldSignals`' handler: as `on_stop_signal`, but a SIGINT once a stop
+/// signal has been taken ends the process.
+extern "C" fn on_held_signal(sig: std::os::raw::c_int) {
+    use std::sync::atomic::Ordering::SeqCst;
+    if sig == SIGINT && STOP_TAKEN.load(SeqCst) {
+        die_of_raw(sig);
+        return;
+    }
+    let _ = STOP_SIGNAL.compare_exchange(0, sig, SeqCst, SeqCst);
+    STOP_TAKEN.store(true, SeqCst);
+    // SAFETY: as in on_stop_signal: illumos's signal(2) resets the handler.
+    unsafe {
+        signal(
+            sig,
+            on_held_signal as extern "C" fn(std::os::raw::c_int) as usize,
+        );
+    }
+}
+
+/// SIGINT, SIGTERM and SIGHUP held back for as long as this lives, while
+/// the program has something it must put back before it ends (the LVs dump
+/// activated: `crate::qubes`): the first is only recorded, for the program
+/// to end by it between two steps (`Runner::stopped`, `end_if_stopped`).  A
+/// second Ctrl-C ends the process at once.  A second SIGTERM or SIGHUP
+/// doesn't: `timeout` sends its signal twice, and a dropped ssh session's
+/// SIGHUP comes from the shell and from the kernel.  A signal that was
+/// ignored stays ignored (`nohup`, a script's background job).  Dropping
+/// this puts back what was.
+#[must_use]
+pub struct HeldSignals([(i32, usize); 3]);
+
+impl HeldSignals {
+    pub fn hold() -> Self {
+        Self(STOP_SIGNALS.map(|sig| {
+            // SAFETY: on_held_signal only uses atomics, signal(2) and
+            // kill(2), all async-signal-safe; it lives for the whole
+            // program.
+            let old = unsafe {
+                signal(
+                    sig,
+                    on_held_signal as extern "C" fn(std::os::raw::c_int) as usize,
+                )
+            };
+            if old == SIG_IGN {
+                // SAFETY: as above; SIG_IGN has no other precondition.
+                unsafe {
+                    signal(sig, SIG_IGN);
+                }
+            }
+            (sig, old)
+        }))
+    }
+}
+
+impl Drop for HeldSignals {
+    fn drop(&mut self) {
+        for (sig, old) in self.0 {
+            if old != usize::MAX {
+                // SAFETY: OLD is the action signal(2) said SIG had.
+                unsafe {
+                    signal(sig, old);
+                }
+            }
+        }
+    }
+}
+
+/// Ends the process by the stop signal `HeldSignals` held back, if one came,
+/// with LINE on standard error first (which a hang-up may have taken away).
+pub fn end_if_stopped(line: &str) {
+    use std::io::Write;
+    if let Some(sig) = stop_signal() {
+        let _ = writeln!(std::io::stderr(), "{line}");
+        die_of(sig);
     }
 }
 
@@ -2541,6 +3001,31 @@ mod tests {
         }
     }
 
+    /// LVM's IDs: 32 of its characters, `!` and `#` too, hyphens or not.
+    #[test]
+    fn lvm_ids() {
+        for ok in [
+            "qXlR0c-3m2T-Yh1f-0aZ9-kLmN-OpQr-StUvWx",
+            "qXlR0c3m2TYh1f0aZ9kLmNOpQrStUvWx",
+            "Ab0!9z-####-0000-0000-0000-0000-000000",
+        ] {
+            assert!(safe_lvm_id(ok), "{ok}");
+        }
+        for bad in [
+            "",
+            "-",
+            "not-an-id",
+            "qXlR0c-3m2T-Yh1f-0aZ9-kLmN-OpQr-StUvW",
+            "qXlR0c-3m2T-Yh1f-0aZ9-kLmN-OpQr-StUvWxy",
+            "qXlR0c-3m2T-Yh1f-0aZ9-kLmN-OpQr-StUv/x",
+            "qXlR0c-3m2T-Yh1f-0aZ9-kLmN-OpQr-StUv x",
+            "qXlR0c-3m2T-Yh1f-0aZ9-kLmN-OpQr-StUv'x",
+            "qXlR0c-3m2T-Yh1f-0aZ9-kLmN-OpQr-StUv\u{e9}",
+        ] {
+            assert!(!safe_lvm_id(bad), "{bad:?}");
+        }
+    }
+
     /// Device-mapper and md names keep the source's bytes, `:` and spaces
     /// too; a `/`, a control byte, `.`/`..` or a leading `-` don't pass.
     #[test]
@@ -2640,6 +3125,66 @@ mod tests {
             ("../sda".to_string(), false),
         ] {
             assert_eq!(safe_luks_name(&name), opens, "{name}");
+        }
+    }
+
+    /// What ZFS itself takes passes, blanks too; anything that could leave
+    /// a directory or be read as an option doesn't.
+    #[test]
+    fn zfs_names() {
+        for ok in ["rpool", "my pool", "boot-pool", "a:b.c-d_1", "z ", "log"] {
+            assert!(safe_pool_name(ok) && safe_dataset_name(ok), "{ok}");
+        }
+        for ok in [
+            "boot-pool/.system",
+            "rpool/ROOT/ubuntu_abc123",
+            "tank/my data/x",
+            "tank/-x",
+            "tank/1/...",
+            "tank/%recv",
+        ] {
+            assert!(safe_dataset_name(ok) && !safe_pool_name(ok), "{ok}");
+        }
+        for bad in [
+            "",
+            "-x",
+            "1pool",
+            ".x",
+            "..",
+            " x",
+            "/a",
+            "a/",
+            "a//b",
+            "a/.",
+            "a/../b",
+            "a%b",
+            "a@b",
+            "a/b@c",
+            "a/b#c",
+            "a\nb",
+            "a/b\nc",
+            "a\0b",
+            "a'b",
+            "a/b\"c",
+            "a+b",
+            "\u{e9}t\u{e9}",
+            "a/\u{e9}",
+        ] {
+            assert!(!safe_pool_name(bad) && !safe_dataset_name(bad), "{bad:?}");
+        }
+        assert!(is_pool_id("777") && is_pool_id("18446744073709551615"));
+        for bad in [
+            "",
+            "-",
+            "-7",
+            "+7",
+            "77a",
+            " 7",
+            "7\n",
+            "0x7",
+            "18446744073709551616",
+        ] {
+            assert!(!is_pool_id(bad), "{bad:?}");
         }
     }
 
@@ -2790,6 +3335,67 @@ mod tests {
         assert_eq!(s.warnings(), vec!["x", "y"]);
     }
 
+    /// A warning whose text says that load refuses, or can't restore, goes
+    /// through `warn_refused`, or a backup would end as good (stick-backup.md).
+    #[test]
+    fn refusals_are_not_plain_warnings() {
+        fn walk(d: &Path, out: &mut Vec<PathBuf>) {
+            for e in std::fs::read_dir(d).unwrap() {
+                let p = e.unwrap().path();
+                if p.is_dir() {
+                    walk(&p, out);
+                } else if p.extension().is_some_and(|x| x == "rs") {
+                    out.push(p);
+                }
+            }
+        }
+        let mut files = Vec::new();
+        walk(
+            &Path::new(env!("CARGO_MANIFEST_DIR")).join("src"),
+            &mut files,
+        );
+        let (mut plain, mut marked) = (Vec::new(), 0);
+        for f in files {
+            let text = std::fs::read_to_string(&f).unwrap();
+            let code = text.split("\nmod tests {").next().unwrap();
+            marked += code.matches("sys.warn_refused(").count();
+            for call in code.split("sys.warn(").skip(1) {
+                // (One in place only depends on what the target disk holds.)
+                let call = call.split(");\n").next().unwrap();
+                let call = call.replace("refuses to restore in place", "");
+                if [
+                    "load refuses",
+                    "refuses to restore",
+                    "refuses it",
+                    "can't restore",
+                ]
+                .iter()
+                .any(|w| call.contains(w))
+                {
+                    plain.push(format!("{}: {call}", f.display()));
+                }
+            }
+        }
+        assert!(plain.is_empty(), "{plain:#?}");
+        assert!(marked > 15, "{marked}");
+    }
+
+    /// What load refuses is a warning too, and only then in `restore_refused`.
+    #[test]
+    fn warn_refused_is_a_warning_and_a_mark() {
+        let s = Sys::new("/nonexistent", Box::new(FakeRunner::default()), false);
+        s.warn("x");
+        assert!(s.restore_refused().is_none());
+        s.warn_refused("no", None);
+        s.warn_refused("no", None);
+        s.warn_refused("ask", Some("--accept-empty"));
+        assert_eq!(s.warnings(), vec!["x", "no", "ask"]);
+        assert_eq!(
+            crate::json::Value::from(s.restore_refused().unwrap()).compact(),
+            r#"[{"text":"no","accept":null},{"text":"ask","accept":"--accept-empty"}]"#
+        );
+    }
+
     #[test]
     fn fake_runner_answers_and_records() {
         let r = FakeRunner::default().with("zpool list -H", "rpool\n");
@@ -2802,6 +3408,75 @@ mod tests {
             .without("zpool");
         assert_eq!(r.run("zpool", &["list", "-H"]), None);
         assert!(!r.installed("zpool") && r.installed("zfs"));
+    }
+
+    /// A listing that fails is asked for once more, unless its tool isn't
+    /// installed.
+    #[test]
+    fn a_failed_listing_is_asked_for_twice() {
+        /// Fails the first time.
+        struct Slow(std::rc::Rc<std::cell::Cell<u32>>);
+        impl Runner for Slow {
+            fn run(&self, _prog: &str, _args: &[&str]) -> Option<String> {
+                self.0.set(self.0.get() + 1);
+                (self.0.get() > 1).then(|| "rpool\n".to_string())
+            }
+        }
+        let n = std::rc::Rc::default();
+        let s = Sys::new("/", Box::new(Slow(std::rc::Rc::clone(&n))), true);
+        assert_eq!(s.ask("zpool", &["list"]).as_deref(), Some("rpool\n"));
+        assert_eq!(s.ask_any("zpool", &["list"]).as_deref(), Some("rpool\n"));
+        assert_eq!(n.get(), 3);
+        for (r, asked) in [
+            (FakeRunner::default(), 2),
+            (FakeRunner::default().without("zpool"), 1),
+        ] {
+            let calls = std::rc::Rc::clone(&r.calls);
+            let s = Sys::new("/", Box::new(r), true);
+            assert_eq!(s.ask("zpool", &["list"]), None);
+            assert_eq!(calls.borrow().len(), asked);
+        }
+    }
+
+    /// Only `run_slow` has the longer limit; it says why there's no answer.
+    #[test]
+    fn run_slow_waits_longer_and_says_why() {
+        let r = RealRunner {
+            timeout: Duration::from_millis(500),
+        };
+        let late = ["-c", "sleep 1; echo late"];
+        assert_eq!(r.run("sh", &late), None);
+        assert_eq!(r.run_slow("sh", &late).as_deref(), Ok("late\n"));
+        let why = |prog: &str, args: &[&str]| r.run_slow(prog, args).unwrap_err();
+        assert_eq!(
+            why("sh", &["-c", "echo x; exit 3"]),
+            "failed (exit status 3)"
+        );
+        assert_eq!(why("sleep", &["30"]), "gave no answer within 5 s");
+        assert_eq!(why("bko-no-such-program", &[]), "isn't installed");
+        let f = FakeRunner::default().with("rpm -qa", "x").without("btrfs");
+        assert_eq!(f.run_slow("rpm", &["-qa"]).as_deref(), Ok("x"));
+        assert_eq!(f.run_slow("rpm", &[]), Err("failed".into()));
+        assert_eq!(f.run_slow("btrfs", &[]), Err("isn't installed".into()));
+        assert_eq!(TIME_LIMIT * SLOW, Duration::from_secs(300));
+    }
+
+    /// `ZFS_NAMES` is answered from the list and the own properties the
+    /// table has when it's asked, or as the table says.
+    #[test]
+    fn fake_runner_tells_the_zfs_names() {
+        let names: Vec<&str> = ZFS_NAMES.split(' ').skip(1).collect();
+        let list = "zfs list -H -p -t filesystem,volume -o name,mountpoint";
+        let r = FakeRunner::default();
+        assert_eq!(r.run("zfs", &names), None);
+        let r = r.with(list, "a\t/a\na/b\t/b\n");
+        assert_eq!(r.run("zfs", &names).unwrap(), "a\ttype\t-\na/b\ttype\t-\n");
+        let r = r.with_zfs_props("a/b\tatime\toff\tlocal\na\tx:y\t\treceived\n");
+        assert_eq!(
+            r.run_within("zfs", &names, TIME_LIMIT).unwrap(),
+            "a\ttype\t-\na\tx:y\treceived\na/b\ttype\t-\na/b\tatime\tlocal\n"
+        );
+        assert_eq!(r.with(ZFS_NAMES, "z\n").run("zfs", &names).as_deref(), Some("z\n"));
     }
 
     #[test]
@@ -2834,6 +3509,11 @@ mod tests {
         assert_eq!(quick.run("sh", &["-c", "sleep 9 & exec sleep 9"]), None);
         assert_eq!(quick.run("sh", &["-c", "sleep 9 & echo hi"]), None);
         assert!(t.elapsed() < Duration::from_secs(7), "{:?}", t.elapsed());
+        // Under a limit of its own a command has that long, not the
+        // runner's time.
+        let late = quick.run_within("sh", &["-c", "sleep 1; echo hi"], Duration::from_secs(60));
+        assert_eq!(late.as_deref(), Some("hi\n"));
+        assert_eq!(r.run_within("sleep", &["10"], Duration::from_millis(200)), None);
         // One that ends within the limit is waited for.
         assert_eq!(
             r.run("sh", &["-c", "(sleep 1; echo late) & echo early"])
@@ -2942,6 +3622,24 @@ mod tests {
             .time_limit(),
             Duration::from_millis(7)
         );
+    }
+
+    #[test]
+    fn look_within_gives_up_on_a_hung_mount() {
+        fn hung(_: &Path) -> bool {
+            std::thread::sleep(Duration::from_secs(600));
+            true
+        }
+        let t = Tree::new("look-within");
+        t.dir("/mnt/ok");
+        let s = Sys::new(t.root(), Box::new(FakeRunner::default()), false);
+        let start = Instant::now();
+        let limit = Some(Duration::from_millis(100));
+        assert_eq!(s.look_within("/mnt/nas/disk", limit, hung), None);
+        assert!(start.elapsed() < Duration::from_secs(60));
+        assert_eq!(s.look_within("/mnt/ok", None, Path::is_dir), Some(true));
+        assert_eq!(s.look_within("/mnt/no", None, Path::is_dir), Some(false));
+        assert!(s.warnings.borrow().is_empty());
     }
 
     #[test]
@@ -3179,6 +3877,121 @@ mod tests {
                 "{name}: {:?}: {text}",
                 out.status
             );
+        }
+    }
+
+    /// What `held_signals_child` does in its process.
+    const HELD_CHILD: &str = "BKO_HOLT_TEST_HELD_CHILD";
+
+    /// In a child of its own (`held_signals_in_a_child`'s): with the signals
+    /// held, the first stop signal is only recorded, and so is each SIGTERM
+    /// and SIGHUP after it; then, as `HELD_CHILD` says, a Ctrl-C ends the
+    /// process (`again`), or the actions are put back and a signal does
+    /// (`after`), or the program ends itself by the one recorded (`end`).
+    /// Started with SIGHUP ignored (`ignored`), a SIGHUP is none, before
+    /// and after.
+    #[test]
+    fn held_signals_child() {
+        let Ok(how) = std::env::var(HELD_CHILD) else {
+            return;
+        };
+        // One that ends the process does so within the 5 s it is given.
+        let send = |sig: i32, ms: u64| {
+            assert!(send_signal(std::process::id() as i32, sig));
+            std::thread::sleep(Duration::from_millis(ms));
+        };
+        end_if_stopped("nothing to end by");
+        // (As the dump does, by the running system's runner.)
+        let real = RealRunner {
+            timeout: TIME_LIMIT,
+        };
+        let held = real.hold_signals();
+        assert_eq!(real.stopped(), None);
+        if how == "ignored" {
+            send(SIGHUP, 100);
+            assert_eq!(real.stopped(), None);
+            drop(held);
+            send(SIGHUP, 100);
+            println!("HELD-CHILD-OK");
+            return;
+        }
+        let first = if how == "again" { SIGINT } else { SIGTERM };
+        send(first, 0);
+        let t0 = Instant::now();
+        while real.stopped().is_none() && t0.elapsed() < Duration::from_secs(5) {
+            std::thread::sleep(Duration::from_millis(10));
+        }
+        for sig in [SIGHUP, SIGTERM, SIGHUP, SIGTERM] {
+            assert_eq!(real.stopped(), Some(first));
+            send(sig, 50);
+        }
+        assert_eq!(real.stopped(), Some(first));
+        println!("HELD-CHILD-OK");
+        match how.as_str() {
+            "again" => send(SIGINT, 5000),
+            "after" => {
+                drop(held);
+                send(SIGHUP, 5000);
+            }
+            _ => {
+                drop(held);
+                end_if_stopped("HELD-CHILD-END");
+            }
+        }
+        println!("HELD-CHILD-STILL-HERE");
+    }
+
+    /// `held_signals_child`, run in a new process of this test binary, once
+    /// for each of its ways to end.
+    #[test]
+    fn held_signals_in_a_child() {
+        use std::os::unix::process::{CommandExt, ExitStatusExt};
+        for (how, by) in [
+            ("again", Some(SIGINT)),
+            ("after", Some(SIGHUP)),
+            ("end", Some(SIGTERM)),
+            ("ignored", None),
+        ] {
+            let mut cmd = Command::new(std::env::current_exe().unwrap());
+            cmd.args([
+                "--exact",
+                "sys::tests::held_signals_child",
+                "--nocapture",
+                "--test-threads",
+                "1",
+            ])
+            .env(HELD_CHILD, how)
+            .stdin(Stdio::null());
+            // The default action for each, whatever these tests run under (a
+            // script's background job ignores SIGINT), but for `ignored`.
+            let hup = if how == "ignored" { SIG_IGN } else { 0 };
+            let actions = move || {
+                for (sig, to) in [(SIGINT, 0), (SIGTERM, 0), (SIGHUP, hup)] {
+                    // SAFETY: SIG_DFL and SIG_IGN have no precondition.
+                    unsafe {
+                        signal(sig, to);
+                    }
+                }
+                Ok(())
+            };
+            // SAFETY: between fork and exec it only calls signal(2), which is
+            // async-signal-safe.
+            unsafe {
+                cmd.pre_exec(actions);
+            }
+            let out = cmd.output().unwrap();
+            let text = format!(
+                "{}{}",
+                String::from_utf8_lossy(&out.stdout),
+                String::from_utf8_lossy(&out.stderr)
+            );
+            assert_eq!(out.status.signal(), by, "{how}: {text}");
+            assert_eq!(out.status.success(), by.is_none(), "{how}: {text}");
+            assert!(text.contains("HELD-CHILD-OK"), "{how}: {text}");
+            assert!(!text.contains("STILL-HERE"), "{how}: {text}");
+            assert!(!text.contains("nothing to end by"), "{how}: {text}");
+            let ended = text.contains("HELD-CHILD-END");
+            assert_eq!(ended, how == "end", "{how}: {text}");
         }
     }
 

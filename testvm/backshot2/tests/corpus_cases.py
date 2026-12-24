@@ -24,6 +24,17 @@ SEEDS = 300
 
 from bs2lib import dumpx, families as F, generate as G  # noqa: E402
 
+CLONE = dumpx.clone           # the real one: test_families.TestShared holds it to what quick_clone does
+
+
+def quick_clone(d):
+    """dumpx.clone()'s copy of a dump, ~3 times as fast: half of these tests' time went to
+    copy.deepcopy.  (Not in dumpx.py itself: bs2lib's code is in every BackShot2 row's key.)"""
+    return pickle.loads(pickle.dumps(d, pickle.HIGHEST_PROTOCOL))
+
+
+dumpx.clone = quick_clone
+
 
 @functools.lru_cache(maxsize=None)
 def dump(guest):

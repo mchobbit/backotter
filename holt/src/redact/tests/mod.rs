@@ -14,6 +14,7 @@ mod inverse;
 mod kept;
 mod passwords;
 mod scrub;
+mod shapes;
 
 fn dump() -> Value {
     parse(

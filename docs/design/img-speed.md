@@ -1173,6 +1173,10 @@ due by the harness digest.
   publishes only images that passed C4's rows, and it refuses (naming the
   platform) a set whose `os_epoch` is past the cadence (D3), so that a
   published image is never older in OS updates than the cadence allows.
+  Since 2026-12-22 it also refuses an image whose panel was skipped as not
+  needed, which C4 accepts for a round's parent: a release needs the panel
+  passed (test2.md). `ImgTest2 P release --hosts` its holders runs it on
+  the same image, and the refusal says so.
 - **Retention** replaces what compressing `prev-*` did for disk space (D6).
   Without xz, each set adds about 15.3 GB raw per holding host (7.66 GB of
   release images plus the same again in test copies). The proposal: keep the

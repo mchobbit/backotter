@@ -908,6 +908,12 @@ fn zimaos_offline_refusals() {
     let z = crate::zimaos::offline(&sys, &mut disks).unwrap();
     assert!(z.refusals.is_empty());
     assert_eq!(z.json.at(&["data", "log"]), Some(&Value::Bool(false)));
+    // ... and the dump says so at its end, as a mark load refuses.
+    assert_eq!(
+        *arr(&z.json, &["warning_codes"]),
+        vec![Value::from(code::DATA_NO_LOG)]
+    );
+    assert!(sys.restore_refused().is_some());
     // A disk with no ZimaOS partition is none of this module's.
     let t = Tree::new("scn-zimaos-none");
     let mut img = vec![0u8; 4096 * 512];
@@ -1293,6 +1299,28 @@ fn run_lines(b: &crate::load::commands::Built, st: crate::load::Stage) -> String
         .filter(|l| !l.starts_with('#'))
         .collect::<Vec<_>>()
         .join("\n")
+}
+
+/// A second disk: load refuses it unless it is left out, so the dump marks it
+/// as refused with that option.
+#[test]
+fn zimaos_second_disk_is_marked_as_refused() {
+    let t = live_tree(false);
+    super::audit_r2bugreport::add_data_disk(&t, "/mnt/data");
+    let (v, r) = live_run(&t);
+    assert_eq!(r, None);
+    let marks = arr(&v, &["restore_refused"]);
+    assert_eq!(marks.len(), 1, "{marks:?}");
+    assert_eq!(s(&marks[0], &["accept"]), "--leave-out-disk");
+    assert!(
+        s(&marks[0], &["text"]).starts_with("ZimaOS: nothing of the backup's tree is on sdk (")
+            && s(&marks[0], &["text"])
+                .contains("refuses this layout unless given --leave-out-disk sdk;")
+            && s(&marks[0], &["text"]).ends_with("dump again with --only-disk vda"),
+        "{marks:?}"
+    );
+    let l = crate::load::layout::Layout::from_json(v).unwrap();
+    assert_eq!(l.leave_out_disks(&["sdk".into()]).problems, [""; 0]);
 }
 
 fn live_dump() -> Value {
@@ -1767,6 +1795,236 @@ fn zimaos_load_other_disk() {
     }
 }
 
+/// A data disk with what load can't make on itself, or what it can, over what
+/// is left of an older table, in use or not: --leave-out-disk leaves it out,
+/// and the plan is that of a dump without it (join review, finding 2).  So it
+/// does one with the label of a pool that isn't imported, over a GPT's remains.
+/// (Under a protective MBR alone the dump has the label, and load leaves no
+/// such disk out: `zimaos_a_pools_disk`.)
+#[test]
+fn zimaos_data_disk_over_an_older_table() {
+    use super::wholeitself::{all_over, lost};
+    let erofs = crate::probe::misc::sample::erofs(2048, 12, "e");
+    let ext4 = super::audit_probe::ext4(0x33, "share");
+    let pool = super::wholeitself::vdev(vec![0u8; super::wholeitself::SIZE]);
+    let alone = plan_of(&live_dump(), &[]);
+    for (kind, fs) in [("erofs", erofs), ("ext4", ext4), ("zfs", pool)] {
+        let mut imgs = vec![all_over(&fs, 0), all_over(&fs, 1)];
+        if kind != "zfs" {
+            imgs.push(lost(512, &fs));
+        }
+        for img in imgs {
+            for mounted in [false, true] {
+                let t = live_tree(false);
+                t.disk("sdk", "8:160", &img, 512);
+                if mounted && kind != "zfs" {
+                    let at = format!("90 1 8:160 / /media/data rw - {kind} /dev/sdk rw\n");
+                    t.file("/proc/self/mountinfo", mountinfo("ro,relatime") + &at);
+                }
+                let (v, r) = live_run(&t);
+                assert_eq!(r, None, "{kind}");
+                let b = super::audit_r2bugreport::planned_on(&v, "vda");
+                assert_eq!(other_disks(&b).len(), 1, "{kind}: {:?}", b.problems);
+                let l = crate::load::layout::Layout::from_json(v).unwrap();
+                let left = l.leave_out_disks(&["sdk".to_string()]);
+                assert_eq!(left.problems, [""; 0], "{kind}");
+                let b = plan_of(&left.layout.v, &[]);
+                assert_eq!(
+                    (&b.problems, &b.notes, &b.stages),
+                    (&alone.problems, &alone.notes, &alone.stages),
+                    "{kind}, mounted: {mounted}"
+                );
+            }
+        }
+    }
+}
+
+/// The dump of T, a `ZimaOS`, where ZPOOL answers of the pools.
+fn pool_dump(t: &Tree, zpool: FakeRunner) -> Value {
+    t.file("/sys/module/zfs/version", "2.4.4\n");
+    let sys = Sys::new(t.root(), Box::new(zpool), true);
+    let os = crate::osrel::read(&sys);
+    crate::report::build(&sys, os.as_ref(), "2026-12-12T00:00:00Z")
+}
+
+/// The option that dump V's mark names for the disks none of the tree is on.
+fn marked(v: &Value) -> Option<String> {
+    let marks = super::refusals(v);
+    let of = |m: &&(String, Option<String>)| m.0.contains("nothing of the backup's tree is on");
+    let (said, accept) = marks.iter().find(of).expect("a mark");
+    assert_eq!(said.contains("--leave-out-disk"), accept.is_some(), "{said}");
+    accept.clone()
+}
+
+/// The dump V without DISKS (`--leave-out-disk`): load's plan of it is that of a
+/// dump that never had them, and the notes say of the pool tank, on ON, that it
+/// isn't made.
+fn left_out_with_tank(what: &str, v: &Value, disks: &[&str], on: &str) {
+    let l = crate::load::layout::Layout::from_json(v.clone()).unwrap();
+    let names: Vec<String> = disks.iter().map(ToString::to_string).collect();
+    let left = l.leave_out_disks(&names);
+    assert_eq!(left.problems, [""; 0], "{what}");
+    let tank = format!("the ZFS pool tank (on {on}) isn't made either");
+    let said = left.notes.iter().filter(|n| n.contains(&tank)).count();
+    assert_eq!(said, 1, "{what}: {:?}", left.notes);
+    let (b, alone) = (plan_of(&left.layout.v, &[]), plan_of(&live_dump(), &[]));
+    assert_eq!(
+        (&b.problems, &b.notes, &b.stages),
+        (&alone.problems, &alone.notes, &alone.stages),
+        "{what}"
+    );
+}
+
+/// A pool in use on a data disk over what is left of an older GPT: the disk
+/// has its table in the dump, as it had, and dump says what is on it.
+/// --leave-out-disk leaves it out, and the pool with it.
+#[test]
+fn zimaos_a_pool_in_use_over_an_older_table() {
+    use super::wholeitself::{SIZE, all_over, tank, vdev};
+    let id = "/dev/disk/by-id/ata-DATA";
+    for (parts, path) in [(0, "/dev/sdk"), (1, "/dev/sdk"), (0, id)] {
+        let img = all_over(&vdev(vec![0u8; SIZE]), parts);
+        let dump = || {
+            let t = live_tree(false);
+            t.disk("sdk", "8:160", &img, 512)
+                .file("/run/udev/data/b8:160", "S:disk/by-id/ata-DATA\n")
+                .symlink(id, "../../sdk");
+            let at = "90 1 0:60 / /media/srv rw - zfs tank/srv rw\n";
+            t.file("/proc/self/mountinfo", mountinfo("ro,relatime") + at);
+            pool_dump(&t, tank(path))
+        };
+        let (v, old) = (dump(), crate::wholedisk::as_before::dumps(dump));
+        assert_eq!(super::refusals(&v), super::refusals(&old), "{parts}");
+        let said =
+            "sdk: zfs_member is on the disk itself (in use by the ZFS pool tank), over a GPT";
+        let w = super::warning_texts(&v);
+        assert!(w.iter().any(|w| w.starts_with(said)), "{parts}: {w:?}");
+        assert_eq!(marked(&v).as_deref(), Some("--leave-out-disk"));
+        let b = super::audit_r2bugreport::planned_on(&v, "vda");
+        assert_eq!(other_disks(&b).len(), 1, "{parts}: {:?}", b.problems);
+        left_out_with_tank(path, &v, &["sdk"], "sdk, mounted at /media/srv");
+    }
+}
+
+/// A pool on two data disks, or with a cache on another: --leave-out-disk leaves
+/// it out with both, and refuses one alone, whose pool it would break.  Nor does
+/// dump's mark name the option for a pool that is on the system's disk too, or
+/// on what load doesn't know.
+#[test]
+fn zimaos_a_pool_on_several_disks() {
+    use super::wholeitself::{SIZE, all_over, tank_on, vdev};
+    let (k, l, own) = ("/dev/sdk", "/dev/sdl", "/dev/vda9");
+    let img = all_over(&vdev(vec![0u8; SIZE]), 0);
+    let dump = |more: bool, zpool: FakeRunner| {
+        let t = live_tree(more);
+        t.disk("sdk", "8:160", &img, 512)
+            .disk("sdl", "8:176", &img, 512);
+        pool_dump(&t, zpool)
+    };
+    for (what, zpool) in [
+        ("a mirror", tank_on(&[k, l], &[])),
+        ("a cache", tank_on(&[k], &[l])),
+    ] {
+        let v = dump(false, zpool);
+        assert_eq!(marked(&v).as_deref(), Some("--leave-out-disk"), "{what}");
+        left_out_with_tank(what, &v, &["sdk", "sdl"], "sdk, sdl");
+        let l = crate::load::layout::Layout::from_json(v).unwrap();
+        for (one, other) in [("sdk", "sdl"), ("sdl", "sdk")] {
+            let left = l.leave_out_disks(&[one.to_string()]);
+            let said = format!("tank is on kept and left-out disks (it is on {other} too)");
+            assert!(
+                left.problems.len() == 1 && left.problems[0].contains(&said),
+                "{what}: {:?}",
+                left.problems
+            );
+        }
+    }
+    for (what, zpool) in [
+        ("the system's disk", tank_on(&[k, own], &[])),
+        ("a cache on the system's disk", tank_on(&[k], &[own])),
+        ("a file", tank_on(&[k, "/DATA/half.img"], &[])),
+    ] {
+        assert_eq!(marked(&dump(true, zpool)), None, "{what}");
+    }
+}
+
+/// A pool in a LUKS container on a data disk, with an older table under it or
+/// none: imported, with a mounted volume of its own, or not.  It is left out with
+/// the disk.
+#[test]
+fn zimaos_a_pool_in_luks() {
+    use super::wholeitself::{SIZE, all_over, roomy, tank, vdev};
+    let id = "4f3a0b1c-0000-4000-8000-000000000001";
+    let luks = crate::probe::luks::sample::luks2(id, "");
+    let mut bare = vec![0u8; SIZE];
+    bare[..luks.len()].copy_from_slice(&luks);
+    let none = || {
+        FakeRunner::default()
+            .with("zpool list -H -o name", "")
+            .with("zpool list -H -o name,altroot", "")
+            .with("zpool status -P", "no pools available\n")
+    };
+    for img in [bare, all_over(&luks, 0), all_over(&luks, 1)] {
+        for imported in [true, false] {
+            let t = live_tree(false);
+            t.disk("sdk", "8:160", &img, 512)
+                .disk("dm-0", "253:0", &vdev(vec![0u8; SIZE]), 512)
+                .file("/sys/block/dm-0/dm/name", "data\n")
+                .file(
+                    "/sys/block/dm-0/dm/uuid",
+                    format!("CRYPT-LUKS2-{}-data\n", id.replace('-', "")),
+                )
+                .file("/sys/block/dm-0/slaves/sdk", "")
+                .file("/sys/block/sdk/holders/dm-0", "")
+                .symlink("/dev/mapper/data", "../dm-0");
+            roomy(&t, &["sdk", "dm-0"]);
+            let zpool = if imported {
+                let vm = super::audit_probe::ext4(0x34, "vm");
+                t.disk("zd0", "230:0", &vm, 512)
+                    .file("/run/udev/data/b230:0", "S:zvol/tank/vm\n")
+                    .symlink("/dev/zvol/tank/vm", "../../zd0");
+                roomy(&t, &["zd0"]);
+                let at = "90 1 230:0 / /media/vm rw - ext4 /dev/zd0 rw\n";
+                t.file("/proc/self/mountinfo", mountinfo("ro,relatime") + at);
+                tank("/dev/mapper/data")
+            } else {
+                none()
+            };
+            let v = pool_dump(&t, zpool);
+            let what = format!("imported: {imported}");
+            assert_eq!(marked(&v).as_deref(), Some("--leave-out-disk"), "{what}");
+            left_out_with_tank(&what, &v, &["sdk"], "dm-0");
+        }
+    }
+}
+
+/// A data disk that is a pool's, with no table: load leaves no such disk out,
+/// so dump's mark names no option, and says what is left to do.
+#[test]
+fn zimaos_a_pools_disk() {
+    use super::wholeitself::{SIZE, vdev};
+    let t = live_tree(false);
+    t.disk("sdk", "8:160", &vdev(vec![0u8; SIZE]), 512);
+    let (v, _) = live_run(&t);
+    let marks = super::refusals(&v);
+    let (said, accept) = marks
+        .iter()
+        .find(|m| m.0.contains("nothing of the backup's tree"))
+        .unwrap();
+    assert_eq!(accept, &None);
+    assert!(
+        said.ends_with("bko-holt load refuses this layout; dump again with --only-disk vda"),
+        "{said}"
+    );
+    // With one that can be left out, there is a choice.
+    let t = live_tree(false);
+    super::audit_r2bugreport::add_data_disk(&t, "/media/data");
+    let marks = super::refusals(&live_run(&t).0);
+    let end =
+        "refuses this layout unless given --leave-out-disk sdk; or dump again with --only-disk vda";
+    assert!(marks.iter().any(|m| m.0.ends_with(end)), "{marks:?}");
+}
+
 /// A data disk with LVM: vg0's `root` is a mounted ext4, and its `swap_1`,
 /// which holds nothing known, a raw volume: one of the backup's sources.  The
 /// disk is refused all the same, and can be left out.
@@ -1967,16 +2225,19 @@ fn zimaos_several_data_disks() {
     );
 }
 
-/// A data disk with a FAT on the whole of it, which the dump has as an MBR with
-/// no partition, a table load can't make: both problems about it name
+/// A data disk with an erofs on the whole of it, under the protective MBR that
+/// a GPT left, a table load can't make: both problems about it name
 /// --leave-out-disk, and neither sends to a shell, since bko-rescue and
-/// bko-stick-restore offer it (`disk_not_in_backup`).
+/// bko-stick-restore offer it (`disk_not_in_backup`).  (Of a FAT on the whole
+/// disk there is one problem alone: load makes that.)
 #[test]
-fn zimaos_leave_out_a_whole_disk_fat() {
+fn zimaos_leave_out_a_table_load_cant_make() {
     let t = live_tree(false);
-    let mut fat = crate::probe::fat::sample::fat32(16384, 7, "DATA");
-    fat.resize(72 * super::MIB, 0);
-    t.disk("sdk", "8:160", &fat, 512);
+    let mut img = vec![0u8; 8 * super::MIB];
+    let fs = crate::probe::misc::sample::erofs(2048, 12, "e");
+    img[..fs.len()].copy_from_slice(&fs);
+    crate::parttable::build::mbr_entry(&mut img[..512], 0, 0, 0xee, 1, 16383);
+    t.disk("sdk", "8:160", &img, 512);
     let (v, _) = live_run(&t);
     let b = super::audit_r2bugreport::planned_on(&v, "vda");
     assert_eq!(other_disks(&b).len(), 1, "{:?}", b.problems);
@@ -2532,4 +2793,10 @@ fn zimaos_fit_changes_p8_only() {
         crate::load::fit::largest(&v, "vda").map(|x| x.0),
         Some("vda1".to_string())
     );
+}
+
+/// `ZimaOS` with a directory rpm left when it was used as a tool.
+#[test]
+fn zimaos_with_a_stray_rpm_database() {
+    super::stray_rpm_database(&live_tree(false), |t| live_run(t).0);
 }

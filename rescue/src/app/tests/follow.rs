@@ -218,13 +218,13 @@ fn run_json_names_a_runs_unit_before_systemd_is_asked_for_it() {
     let now = fs::read_to_string(t.base.0.join("run.json")).unwrap();
     assert_eq!(read(&now), ("events-2".into(), unit(2), seen.load_pid, Some(4)));
     drop(seen);
-    // Without systemd a run is there when it was started: named after that.
+    // Without systemd too it is named before its start.
     let mut t = restore_t("app-rec-goon", false);
     let mut ui = Shots::new(script(&two));
     assert_eq!(t.app.run(&mut ui), Exit::Quit);
     let seen = t.seen.borrow();
-    assert_eq!(seen.run_json[0], "");
-    assert_eq!((read(&seen.run_json[1]).0.as_str(), read(&seen.run_json[1]).1), ("events-1", None));
+    let at_start: Vec<_> = seen.run_json.iter().map(|b| read(b)).collect();
+    assert_eq!(at_start, [("events-1".into(), None, None, Some(5)), ("events-2".into(), None, None, Some(4))]);
 }
 
 #[test]
@@ -353,8 +353,9 @@ fn its_next_runs_are_followed_too() {
     let (d5, d6) = (d.clone(), d.clone());
     let more = |n: u64, done: &str| format!(r#","steps_left":{n},"done":[{done}],"skipped":["format"]{OWNER}"#);
     let (boot, close) = (more(1, r#""partition","assemble","mount","restore""#), more(0, r#""partition","assemble","mount","restore","boot""#));
-    // Looks: the start's, two after the copy, one after boot.
-    after(&t, 2, move |seen| run_of(&d5, 5, 6401, &["boot"], &boot, seen));
+    // Looks: the start's and Follow it's, two after the copy, one after
+    // boot.
+    after(&t, 3, move |seen| run_of(&d5, 5, 6401, &["boot"], &boot, seen));
     after(&t, 0, |_| {});
     // Try again there names its files from 1 again: the pid tells its run
     // from the one before.
@@ -374,7 +375,7 @@ fn a_bko_rescue_gone_while_its_next_run_is_waited_for() {
     // then it is gone: its files go now, and the rest is the user's.
     let mut t = restore_t("app-rec-goon", false);
     let d = open(&t, 2, &["restore"], &left(2));
-    after(&t, 9, |seen| gone(seen, 411));
+    after(&t, 10, |seen| gone(seen, 411));
     let mut ui = Shots::new(followed(&[P, Reply::Quit]));
     assert_eq!(t.app.run(&mut ui), Exit::Quit);
     ui.done();
@@ -386,7 +387,7 @@ fn a_bko_rescue_gone_while_its_next_run_is_waited_for() {
     let mut t = restore_t("app-rec-goon", false);
     let d = open(&t, 2, &["restore"], &left(2));
     let at = d.clone();
-    after(&t, 9, move |seen| {
+    after(&t, 10, move |seen| {
         run_of(&at, 3, 6401, &["boot"], &format!(r#","steps_left":1,"done":["restore"],"skipped":[]{OWNER}"#), seen);
         gone(seen, 411);
     });
@@ -402,7 +403,7 @@ fn a_restore_ended_there_says_so_and_a_killed_one_is_taken_over() {
     let mut t = restore_t("app-rec-goon", false);
     let d = open(&t, 2, &["restore"], &left(2));
     let at = d.with_file_name("run.json");
-    after(&t, 3, move |_| fs::remove_file(at).unwrap());
+    after(&t, 4, move |_| fs::remove_file(at).unwrap());
     let mut ui = Shots::new(followed(&[B(B_FIRST), Reply::Shell]));
     assert_eq!(t.app.run(&mut ui), Exit::Shell);
     ui.done();
@@ -588,12 +589,17 @@ fn a_run_without_a_pid_whose_unit_is_gone_is_over() {
     fs::write(d.join("events-1"), events_of(&["close"], 6393).pop().unwrap() + "\n").unwrap();
     over(&mut t, &d, &[P, P, Reply::Quit], "its end came");
     // An older bko-rescue's run.json, and one with a unit that isn't ours:
-    // as before, and nothing is asked.
+    // there is nothing to ask, so it may run, and its files stay.
+    let title = "A restore may still be running";
     for named in ["", r#","unit":null"#, r#","unit":"ssh.service""#, r#","unit":"--host=nas.local""#, r#","unit":"bko-rescue-load-""#] {
         let mut t = restore_t("app-rec-goon", false);
         let d = unsaid(&t, &[]);
         run_json_of(&d, 1, "null", named);
-        over(&mut t, &d, &[P, P, Reply::Quit], named);
+        let mut ui = Shots::new(script(&[&[P, B(B_LOOK), P, B(B_ANYWAY), P, Reply::Quit]]));
+        assert_eq!(t.app.run(&mut ui), Exit::Quit, "{named}");
+        ui.done();
+        assert_eq!(ui.titles(), [title, title, "Which machine is this?"], "{named}");
+        untouched(&d, named);
     }
 }
 
@@ -638,14 +644,14 @@ fn a_restore_systemd_says_nothing_of_is_left_alone() {
 #[test]
 fn a_run_being_started_is_waited_for_while_its_bko_rescue_is_open() {
     // run.json names the next run before systemd is asked for it, so it
-    // may not be there yet, or never.  Looks: the start's, one after the
-    // copy, and then this happens, one look apart.
+    // may not be there yet, or never.  Looks: the start's and Follow it's,
+    // one after the copy, and then this happens, one look apart.
     let last = format!(r#","steps_left":0,"done":["partition","assemble","mount","restore"],"skipped":["format"]{OWNER}"#);
     let follow = |then: Then, replies: &[Reply]| {
         let mut t = restore_t("app-rec-goon", false);
         let d = open(&t, 4, &["restore"], &left(1));
         let (at, more, there) = (d.clone(), last.clone(), d.clone());
-        after(&t, 2, move |seen| asked_for(&at, 5, &more, seen));
+        after(&t, 3, move |seen| asked_for(&at, 5, &more, seen));
         after(&t, 1, move |seen| then(there, seen));
         let mut ui = Shots::new(followed(replies));
         let end = t.app.run(&mut ui);
@@ -695,18 +701,18 @@ fn a_bko_rescue_begun_while_a_run_is_being_started_waits_for_it() {
         fs::write(at, was).unwrap();
     };
     let progress = |ui: &Shots| ui.inner.asked.iter().filter(|(k, _)| *k == "progress").count();
-    let ui = begun(1, 3, Box::new(says), &[P, Reply::Quit]);
+    let ui = begun(1, 4, Box::new(says), &[P, Reply::Quit]);
     assert_eq!(ui.titles(), ["A restore is still running"]);
     assert_eq!(progress(&ui), 3, "{:?}", ui.inner.asked);
     // The restore's last: Done comes at its end, not before it began.
-    let ui = begun(0, 3, Box::new(says), &[P, Reply::Quit]);
+    let ui = begun(0, 4, Box::new(says), &[P, Reply::Quit]);
     assert_eq!(ui.titles(), ["A restore is still running", "debian13-stack is restored"]);
     assert_eq!(progress(&ui), 2, "{:?}", ui.inner.asked);
     // It doesn't come: that bko-rescue is where to look.
     let ui = begun(1, 20, Box::new(|_, _| {}), &[Reply::Quit]);
     assert_eq!(ui.titles(), ["A restore is still running"]);
     // It couldn't be started.
-    let ui = begun(1, 3, Box::new(|d, _| fs::remove_file(d.with_file_name("run.json")).unwrap()), &[Reply::Quit]);
+    let ui = begun(1, 4, Box::new(|d, _| fs::remove_file(d.with_file_name("run.json")).unwrap()), &[Reply::Quit]);
     let title = "this machine isn't restored yet";
     assert_eq!(ui.titles(), ["A restore is still running", title]);
     assert!(ui.flat(title, 0).contains("The next one didn't start."));
@@ -738,7 +744,7 @@ fn plain_mode_follows_an_open_bko_rescues_runs() {
     let mut t = restore_t("app-rec-goon", false);
     let d = open(&t, 4, &["restore"], &left(1));
     let at = d.clone();
-    after(&t, 20, move |seen| run_of(&at, 5, 6401, &["close"], &format!(r#","steps_left":0,"done":["partition","restore"],"skipped":[]{OWNER}"#), seen));
+    after(&t, 21, move |seen| run_of(&at, 5, 6401, &["close"], &format!(r#","steps_left":0,"done":["partition","restore"],"skipped":[]{OWNER}"#), seen));
     let line = FakeLine::new(vec![In::Bytes(b"f\n".to_vec()), In::Pause(120_000), In::Bytes(b"l\n".to_vec())]);
     let mut pl = Plain::new(line, Lines::Utf8);
     assert_eq!(t.app.run(&mut pl), Exit::Done(0));

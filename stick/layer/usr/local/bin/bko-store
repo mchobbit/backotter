@@ -17,8 +17,8 @@ added with the archiver's --add-file.  "Checked" is the snapshot's tag: a
 snapshot is checked unless it is tagged bko-unchecked.
 
 Commands (each reads and writes only what it names; none writes a disk but
-`store-init`'s, `backups-txt`'s and `system-json`'s files, and `scan`'s
-read-only mounts):
+`store-init`'s, `backups-txt`'s, `raw-stored`'s and `system-json`'s files, and
+`scan`'s read-only mounts):
 
   system-json --dump F --install-id ID --out F [--hostname H] [--os-release F]
               [--kernel K] [--boot-mode M] [--repo-url U] [--repo-id ID]
@@ -53,10 +53,48 @@ read-only mounts):
       project ID; not the atime, which reads of DIR move until load's boot stage
       puts it back.  One line each; exit 0 the same, 1 a difference, 3 none
       kept (a layout without snapshot_root)
+  raw-list LAYOUT SOURCE-OPEN|-
+      the images LAYOUT (a bko-holt dump) needs in the backup: its raw volumes
+      and raw partitions, a line each, its fields parted by tabs: KIND (volume,
+      partition), NAME (VG/LV, vda3), its path in the snapshot, its device here,
+      BYTES, ROOM (what a thin volume has in it), SHA-256 or -, whether it holds
+      a partition table (yes, no), why it is raw.  Fails, saying why, when one
+      can't be stored, or is in use by what is above it (SOURCE-OPEN: bko-holt
+      source open's document)
+  raw-room LIST STORED
+      what LIST's (raw-list's) images need: "TREE ALL NEW" (the last tree
+      snapshot's size, or -; the images' room; what of it STORED hasn't), then
+      a line for each image: NAME ROOM NEW
+  raw-stored FILE tree SNAPSHOTS ID | raw-stored FILE image PATH BYTES ROOM
+      keep in FILE (raw-stored.tsv) what this run stored whole, for the next
+      run's raw-room
+  raw-read DEV BYTES SUMFILE
+      DEV's BYTES to standard output, read once, and "SHA256 BYTES" to SUMFILE
+      when that was all of it.  Exit 3: it couldn't be read; 4: nothing took
+      the bytes any more; 5: DEV isn't BYTES long
+  raw-check LIST LISTING
+      whether LISTING (`ls --json --long --recursive SNAPSHOT:/.bko-holt`) has
+      each image of LIST, whole, and each volume's checksum file: what bko-holt
+      load looks for (load/rawlist.rs)
+  raw-leftovers SNAPSHOTS
+      the image snapshots a stopped run left (label bko-raw, tag bko-unchecked),
+      one ID a line
+  gaps LAYOUT LIST TARGETS SOURCE-OPEN|- SRC
+      what LAYOUT lists that this backup won't have, KIND, NAME, BYTES and why,
+      parted by tabs: path (a file system that isn't open here; TARGETS: the
+      mount points of what is, as findmnt -r gives them, SRC the installed
+      system's root among them; BYTES 0) or unread (a volume, VG/LV,
+      whose content the dump couldn't read)
   raw-of LAYOUT
       whether LAYOUT (a bko-holt dump) has raw volumes and raw partitions, as
       bko-holt load tells (load/rawvol.rs has_raw_volumes, rawpart.rs
       of_layout): "raw_volumes=yes|no raw_partitions=yes|no"
+  warnings LAYOUT
+      the warnings of LAYOUT (a bko-holt dump), one a line, KIND and text parted
+      by a tab: first "refused" (a restore will refuse this layout), then "ask"
+      (it needs a decision: bko-stick-restore asks about a disk to leave out,
+      and stops without --accept-empty or --accept-luks-defaults), then "warning",
+      then "kept" (advice to keep the LUKS2 header files, which the backup does)
   machine-info DIR
       a machine folder (either layout), as JSON
   scan [--base DIR] [--no-mount]
@@ -74,6 +112,7 @@ read-only mounts):
 
 import calendar
 import fcntl
+import hashlib
 import json
 import os
 import re
@@ -87,6 +126,7 @@ FORMAT_STORE = "backotter-store"
 FORMAT_SCAN = "bko-store-scan"
 SCHEMA = 1
 UNCHECKED = "bko-unchecked"
+RAW_LABEL = "bko-raw"        # a raw volume's image, until it is merged into its backup
 SECTION_MAX = 16384          # bko-holt's SECTION_MAX: keyboard, time
 SYSTEM_SCHEMA = 1
 ID_RE = re.compile(r"^[A-Za-z0-9._-]{1,64}$")
@@ -141,6 +181,15 @@ def utc(s):
 
 def iso(t):
     return time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime(t))
+
+
+def stamp(s, fmt):
+    """S, a time in FMT, in iso's form; None when it is no time (a damaged
+    line's: 99th month)."""
+    try:
+        return iso(calendar.timegm(time.strptime(s, fmt)))
+    except ValueError:
+        return None
 
 
 def snapshots(path):
@@ -357,14 +406,23 @@ def backup_name(s):
 
 
 # The tags that say what a snapshot left out (backups.txt's last column):
-# a folder's contents (excluded:PATH), a partition left empty by choice
-# (left-empty:NAME, bko-stick-backup --leave-empty), N paths not read whole
-# (partial:N, bko-stick-backup's unreadable files), an array or pool backed
-# up with a member missing (degraded:NAME).  A "checked" backup with
-# partial: or degraded: is checked, not whole; one with excluded: or
-# left-empty: is whole but for what was left out on purpose.
-LEFT_OUT = ("excluded:", "left-empty:", "partial:", "degraded:")
-NOT_WHOLE = ("partial:", "degraded:")
+# a folder's contents (excluded:PATH), a raw volume (excluded:VG/LV), a
+# partition left empty by choice (left-empty:NAME, bko-stick-backup
+# --leave-empty), N paths not read whole (partial:N, bko-stick-backup's
+# unreadable files), an array or pool backed up with a member missing
+# (degraded:NAME), and what its layout's own warnings say of a restore:
+# refused as it is (restore-refused), or with a decision to make
+# (restore-asks).
+LEFT_OUT = ("excluded:", "left-empty:", "partial:", "degraded:", "restore-refused", "restore-asks")
+
+
+def not_whole(tag):
+    """Whether a "checked" backup with TAG is checked, but not whole: each of
+    LEFT_OUT but a path's (a folder left out by choice, a file system that
+    wasn't open on the stick) and a partition's left empty by choice.  Such a
+    run of bko-stick-backup ends PASS, one with the others PARTIAL, or with a
+    warning (a degraded source)."""
+    return tag.startswith(LEFT_OUT) and not tag.startswith(("excluded:/", "left-empty:"))
 
 
 def backups_txt(snaps_path, out, hostname=None):
@@ -373,8 +431,13 @@ def backups_txt(snaps_path, out, hostname=None):
              "# partial:N: N paths couldn't be read whole; degraded:NAME: the array or",
              "# pool NAME was backed up with a member missing; left-empty:NAME: the",
              "# partition NAME was left empty (a restore makes it again, empty).",
-             "# name  check  computer  snapshot  [what it left out]"]
+             "# excluded:NAME: the folder or volume NAME was left out; restore-refused:",
+             "# a restore will refuse the backup as it is; restore-asks: a restore will",
+             "# need a decision.",
+             "# name  check  computer  snapshot  [what it left out, and what a restore will do]"]
     for s in snapshots(snaps_path):
+        if s.get("label") == RAW_LABEL:
+            continue
         host = hostname or s.get("hostname") or "-"
         row = [backup_name(s), "unchecked" if unchecked(s) else "checked",
                re.sub(r"\s+", "_", host), s["id"][:8]]
@@ -502,6 +565,259 @@ def root_compare(layout_path, path):
     return out
 
 
+# Raw volumes and raw partitions (stick-backup.md, "Raw volumes"): what bko-holt
+# recognised nothing on, which only an image brings back.  The dump says which.
+VG_LV = re.compile(r"(?!\.{1,2}/)[A-Za-z0-9+_.-]+/(?!\.{1,2}$)[A-Za-z0-9+_.-]+")
+RAW_FIELDS = ("kind", "name", "image", "dev", "bytes", "room", "sha256", "table", "why")
+NEWER = "This stick's bko-holt takes such a volume for an unused one: write a newer image to the stick"
+
+
+def dicts(v):
+    return [x for x in v if isinstance(x, dict)] if isinstance(v, list) else []
+
+
+def load_doc(path):
+    """The JSON object in PATH; {} for - (no such document)."""
+    if path == "-":
+        return {}
+    with open(path) as f:
+        d = json.load(f)
+    return d if isinstance(d, dict) else {}
+
+
+def storage(d):
+    st = d.get("storage")
+    return st if isinstance(st, dict) else {}
+
+
+def lvs_of(st):
+    """The layout's LVs by VG/LV."""
+    lvm = st.get("lvm") if isinstance(st.get("lvm"), dict) else {}
+    return {"%s/%s" % (g.get("name"), l.get("name")): l
+            for g in dicts(lvm.get("volume_groups")) for l in dicts(g.get("logical_volumes"))}
+
+
+def size_of(v):
+    return v if isinstance(v, int) and not isinstance(v, bool) and v > 0 else None
+
+
+def raw_images(d, opened):
+    """raw-list's rows (RAW_FIELDS); OPENED: source open's document, or {}."""
+    st = storage(d)
+    lvs, rows, vols = lvs_of(st), [], {}
+    # Swap with a new random key at each start looks like any other raw volume.
+    swap = {c.get("resolves_to") for c in dicts(st.get("crypttab"))
+            if c.get("key_file") in ("/dev/urandom", "/dev/random") and "swap" in (c.get("options") or [])}
+    for x in dicts(st.get("dm_devices")):
+        r = x.get("raw_volume")
+        if r is None:
+            continue
+        r = r if isinstance(r, dict) else {}
+        dm = x.get("dm") if isinstance(x.get("dm"), dict) else {}
+        name, node = "%s/%s" % (dm.get("vg"), dm.get("lv")), str(dm.get("dm_name") or "")
+        if not VG_LV.fullmatch(name) or r.get("image") != "/.bko-holt/raw/%s.img" % name or not node or "/" in node:
+            die("the layout's raw volume %s has no image this program can make (%s)" % (clean(name), clean(str(r.get("image")))))
+        size = size_of(x.get("size_bytes"))
+        if size is None:
+            die("the layout has no size of raw volume %s" % name)
+        why = clean(r.get("why"), 200) or "bko-holt recognises nothing on it"
+        if x.get("name") in swap:
+            why += "; it is swap with a new random key at every start, so its content is worthless: --leave-out %s loses nothing" % name
+        room = lvs.get(name, {}).get("mapped_bytes")
+        room = min(room, size) if isinstance(room, int) and not isinstance(room, bool) and room >= 0 else size
+        rows.append(("volume", name, r["image"], "/dev/mapper/" + node, size, room, "-",
+                     "yes" if x.get("partition_table") else "no", why))
+        vols[x.get("name")] = name
+    for disk in dicts(st.get("disks")):
+        # rawpart.rs unmapped_kind: load makes no table there.
+        if disk.get("kind") == "ram" or any(str(l).startswith("/dev/zvol/") for l in disk.get("links") or []):
+            continue
+        for p in dicts(disk.get("partitions")):
+            r = p.get("raw_partition")
+            if r is None or (isinstance(r, dict) and r.get("empty") is True):
+                continue
+            r = r if isinstance(r, dict) else {}
+            name, part = clean(str(p.get("name"))) or "?", str(p.get("uuid") or "").lower()
+            if not UUID_RE.match(part) or r.get("image") != "/.bko-holt/rawpart/%s.img" % part:
+                die("the layout's raw partition %s has no image this program can make (%s)" % (name, clean(str(r.get("image")))))
+            size = size_of(r.get("size_bytes"))
+            if size is None:
+                die("the layout has no size of raw partition %s" % name)
+            sha = r.get("sha256")
+            rows.append(("partition", name, r["image"], "/dev/disk/by-partuuid/" + part, size, size,
+                         sha if isinstance(sha, str) and SNAP_ID_RE.match(sha) else "-", "no",
+                         clean(r.get("why"), 200) or "the system reads it as it is"))
+    known = {row[2] for row in rows}
+    for b in dicts(st.get("backup_sources")):
+        if b.get("fstype") == "raw" and b.get("path") not in known:
+            die("the layout asks for an image this program can't make (%s from %s)" % (clean(str(b.get("path"))), clean(str(b.get("source")))))
+
+    def in_use(devs, what, more, all_raw_too=False):
+        on = [v for v in devs if v in vols]
+        rest = [v for v in devs if v not in vols]
+        if on and (rest or all_raw_too):
+            die("%s would be kept as an image, but %s lies on it%s: restoring that image would damage what is on it.  Nothing is backed up.  %s"
+                % (vols[on[0]], what, " and on " + clean(str(rest[0])) if rest else "", more))
+    # ZFS shows no holder in /sys, and load makes such a btrfs or pool whether
+    # or not anything had it mounted: the layout tells (bko-stick-backup's
+    # raw_held looks at the rest).
+    for b in dicts(st.get("btrfs")):
+        in_use(b.get("devices") or [], "the btrfs %s" % clean(str(b.get("uuid"))), NEWER)
+    zfs = st.get("zfs") if isinstance(st.get("zfs"), dict) else {}
+    pools = [o for o in dicts(opened.get("opened")) if o.get("kind") == "pool"]
+
+    def is_open(p):
+        # By GUID, as load does: a guest's own pool can have the host's name.
+        return any(str(o["id"]) == str(p["pool_guid"]) if o.get("id") and p.get("pool_guid")
+                   else o.get("pool") == p.get("name") for o in pools)
+    for p in dicts(zfs.get("pools_from_labels")):
+        in_use(p.get("member_devices") or [], "the ZFS pool %s" % clean(str(p.get("name"))),
+               "bko-holt can't restore this layout yet", is_open(p))
+    return rows
+
+
+def raw_rows(path):
+    """raw-list's lines in PATH, each a dict of RAW_FIELDS."""
+    out = []
+    with open(path) as f:
+        for line in f:
+            v = line.rstrip("\n").split("\t")
+            if len(v) != len(RAW_FIELDS) or not v[4].isdigit() or not v[5].isdigit():
+                die("%s: not a line of raw-list's: %s" % (path, clean(line)))
+            row = dict(zip(RAW_FIELDS, v))
+            out.append(dict(row, bytes=int(row["bytes"]), room=int(row["room"])))
+    return out
+
+
+def stored_lines(path):
+    """raw-stored.tsv: (the tree line's bytes or None, {image: (bytes, room)});
+    a line that can't be read is passed over, as is a missing file."""
+    tree, images = None, {}
+    for line in (read_text(path, 1 << 24) or "").splitlines():
+        v = line.split("\t")
+        if len(v) == 2 and v[0] == "tree" and v[1].isdigit():
+            tree = int(v[1])
+        elif len(v) == 4 and v[0] == "image" and v[2].isdigit() and v[3].isdigit():
+            images[v[1]] = (int(v[2]), int(v[3]))
+    return tree, images
+
+
+def raw_room(list_path, stored_path):
+    """(the last tree snapshot's bytes or None, [(name, room, new)])"""
+    tree, images = stored_lines(stored_path)
+    rows = []
+    for r in raw_rows(list_path):
+        size, room = images.get(r["image"], (None, 0))
+        rows.append((r["name"], r["room"], max(0, r["room"] - room) if size == r["bytes"] else r["room"]))
+    return tree, rows
+
+
+def raw_stored(path, what, *v):
+    tree, images = stored_lines(path)
+    if what == "tree":
+        hit = [s for s in snapshots(v[0]) if s["id"] == v[1]]
+        n = (hit[0].get("summary") or {}).get("total_bytes_processed") if hit else None
+        tree = n if isinstance(n, int) else None
+    else:
+        images[v[0]] = (int(v[1]), int(v[2]))
+    lines = [] if tree is None else ["tree\t%d" % tree]
+    lines += ["image\t%s\t%d\t%d" % (i, *images[i]) for i in sorted(images)]
+    write_atomic(path, "".join(l + "\n" for l in lines))
+
+
+def raw_read(dev, size, sumfile):
+    """Exit status.  Unbuffered on both sides, so that a reader that went away
+    (rustic-bko, which then says why) is told apart from a bad disk."""
+    h, n = hashlib.sha256(), 0
+    try:
+        fd = os.open(dev, os.O_RDONLY)
+        while True:
+            b = os.read(fd, 4 << 20)
+            if not b:
+                break
+            n += len(b)
+            if n > size:
+                break
+            h.update(b)
+            rest = memoryview(b)
+            while rest:
+                try:
+                    rest = rest[os.write(1, rest):]
+                except OSError:
+                    return 4
+    except OSError as e:
+        sys.stderr.write("%d bytes: %s\n" % (n, e.strerror))
+        return 3
+    if n != size:
+        sys.stderr.write("%s%d bytes\n" % ("more than " if n > size else "", min(n, size)))
+        return 5
+    write_atomic(sumfile, "%s %d\n" % (h.hexdigest(), n), 0o600)
+    return 0
+
+
+def raw_check(list_path, listing_path):
+    """What LISTING lacks of LIST's images, as bko-holt load will look."""
+    with open(listing_path) as f:
+        have = {e.get("path"): e for e in dicts(json.load(f)) if e.get("type") == "file"}
+    bad = []
+    for r in raw_rows(list_path):
+        path = r["image"][len("/.bko-holt/"):]
+        e = have.get(path)
+        if e is None:
+            bad.append("no image of %s" % r["name"])
+        elif e.get("size") != r["bytes"]:
+            bad.append("the image of %s is %s bytes, not %d" % (r["name"], e.get("size"), r["bytes"]))
+        if r["kind"] == "volume" and path + ".sha256" not in have:
+            bad.append("no checksum of %s" % r["name"])
+    return bad
+
+
+def raw_leftovers(snaps_path):
+    return [s["id"] for s in snapshots(snaps_path)
+            if s.get("label") == RAW_LABEL and unchecked(s) and SNAP_ID_RE.match(s["id"])]
+
+
+def gaps(d, list_path, targets_path, opened, src):
+    """gaps' lines.  The dump's own storage.backup_sources against what is
+    open here: a path that is no mount of the tree, no image of LIST and
+    nothing source open mounted beside the tree (extra) or already named as
+    not backed up (unmounted).  An LV is unread when it isn't active and the
+    dump warns that load refuses the layout for it (qubes.rs), but
+    --accept-empty would answer (load/rawvol.rs unread: a thin, linear or
+    striped one; another type is refused whatever load is given)."""
+    st, out = storage(d), []
+    warned = [w for w in d.get("warnings") or [] if isinstance(w, str) and "load refuses" in w]
+    images = raw_rows(list_path)
+    for name, l in lvs_of(st).items():
+        kind = (dicts(l.get("segments")) or [{}])[0].get("type")
+        if (l.get("active_device") is not None or "VISIBLE" not in (l.get("status") or [])
+                or kind not in ("thin", "striped") or not VG_LV.fullmatch(name)
+                or any(r["name"] == name for r in images)):
+            continue
+        whole = re.compile(r"(?<![A-Za-z0-9+_./-])%s(?![A-Za-z0-9+_/-]|\.[A-Za-z0-9+_-])" % re.escape(name))
+        if any(whole.search(w) for w in warned):
+            out.append(("unread", name, size_of(l.get("size_bytes")) or 0, "it isn't open here, and its content couldn't be read"))
+
+    def real(p):
+        return os.path.realpath(p) if str(p).startswith("/dev/") else p
+    # findmnt writes a name's odd bytes as \xNN each; the dump, which ran in
+    # SRC, has them as text (mounts.rs) and SRC itself as /.
+    with open(targets_path, "rb") as f:
+        there = [re.sub(rb"\\x([0-9a-fA-F]{2})", lambda m: bytes([int(m.group(1), 16)]), t.rstrip(b"\n")).decode("utf-8", "replace")
+                 for t in f]
+    src = src.rstrip("/")
+    there = {t[len(src):] or "/" for t in there if t == src or t.startswith(src + "/")}
+    there |= {e.get("target") for e in dicts(opened.get("extra"))} | {r["image"] for r in images}
+    said = {real(u.get("name")) for u in dicts(opened.get("unmounted"))}
+    for b in dicts(st.get("backup_sources")):
+        path, node = str(b.get("path")), str(b.get("source"))
+        dev = "/dev/%s" % b.get("device") if b.get("device") else node
+        if {path, b.get("from")} & there or {real(node), real(dev)} & said:
+            continue
+        out.append(("path", clean(path, 4000) or "?", 0, "%s, %s" % (clean(node), clean(str(b.get("fstype"))))))
+    return out
+
+
 def raw_of(layout_path):
     """(raw volumes, raw partitions) of a bko-holt dump: a storage.dm_devices
     entry with a raw_volume, a partition of storage.disks with a raw_partition
@@ -523,6 +839,23 @@ def raw_of(layout_path):
 
 # ---- reading a store --------------------------------------------------------------------
 
+# The options of bko-holt load that bko-stick-restore gives it too.
+ASKS = ("--accept-empty", "--accept-luks-defaults", "--leave-out-disk")
+
+
+def warnings_of(layout_path):
+    """(kind, text) of each of the dump's warnings (sys.rs warn, warn_refused)."""
+    with open(layout_path) as f:
+        d = json.load(f)
+    refused = [r for r in d.get("restore_refused") or [] if isinstance(r, dict)]
+    out = [("ask" if r.get("accept") in ASKS else "refused", str(r.get("text"))) for r in refused]
+    said = {t for _, t in out}
+    out += [("kept" if "or in its --luks-header-dir)" in w else "warning", w)
+            for w in map(str, d.get("warnings") or []) if w not in said]
+    order = ("refused", "ask", "warning", "kept")
+    return [(k, clean(t, 2000) or "?") for k, t in sorted(out, key=lambda x: order.index(x[0]))]
+
+
 def read_text(path, cap=1 << 20):
     try:
         with open(path, "rb") as f:
@@ -540,8 +873,8 @@ def machine_info(d, layout="store"):
     """What a machine folder says before any password: its README.txt's
     "Machine:" line, and backups.txt's lines (the old layout has none: its
     snapshot files are counted).  "checked" and "newest_checked" count only
-    the checked backups that are whole; a checked one tagged partial: or
-    degraded: is counted in "checked_partial" (its newest in
+    the checked backups that are whole; a checked one with a tag that says it
+    isn't (not_whole) is counted in "checked_partial" (its newest in
     "newest_checked_partial") instead, never as plainly checked."""
     mid = os.path.basename(d.rstrip("/"))
     info = {"id": mid, "layout": layout, "repo": os.path.join(d, "repo"),
@@ -560,19 +893,18 @@ def machine_info(d, layout="store"):
         txt = read_text(os.path.join(d, "backups.txt"))
         if txt is not None:
             rows = [l.split() for l in txt.splitlines() if l.strip() and not l.startswith("#")]
-            rows = [r for r in rows if len(r) >= 4 and re.match(r"^bko\d{10}$", r[0])]
+
+            def when(r):
+                return stamp(r[0][3:], "%y%m%d%H%M")
+            rows = [r for r in rows if len(r) >= 4 and re.match(r"^bko\d{10}$", r[0]) and when(r)]
             info["backups"] = len(rows)
 
             def whole(r):
-                return not any(c.startswith(NOT_WHOLE) for c in r[4:])
+                return not any(not_whole(c) for c in r[4:])
             ok = [r for r in rows if r[1] == "checked" and whole(r)]
             part = [r for r in rows if r[1] == "checked" and not whole(r)]
             info["checked"] = len(ok)
             info["checked_partial"] = len(part)
-
-            def when(r):
-                t = time.strptime(r[0][3:], "%y%m%d%H%M")
-                return iso(calendar.timegm(t))
             if rows:
                 info["newest"] = when(rows[-1])
                 info["newest_checked"] = when(ok[-1]) if ok else None
@@ -588,7 +920,7 @@ def machine_info(d, layout="store"):
         if readme is not None:
             m = re.search(r"^Last backup: *(\d{8})-(\d{6})", readme, re.M)
             if m:
-                info["newest"] = iso(calendar.timegm(time.strptime(m.group(1) + m.group(2), "%Y%m%d%H%M%S")))
+                info["newest"] = stamp(m.group(1) + m.group(2), "%Y%m%d%H%M%S")
         # What bko-rescue needs to read it as bko-stick-restore does
         # (backup-store.md's open question 2: read-only until the image
         # round after next): README.txt's checked snapshot (open question
@@ -639,13 +971,17 @@ def store_machines(top):
     return store, found
 
 
-# Read-only, and nothing a mount could write: no journal or log replayed.
+# Read-only, and nothing a mount could write: no journal or log replayed, and
+# an ext, XFS or F2FS through a loop device, read-only itself, as
+# bko-stick-restore's fs_opts: ro,noload alone doesn't keep ext4 from its
+# orphan cleanup or from noting an error in the superblock.  Not a btrfs: a
+# loop device would be a second device with its fsid.
 RO_OPTS = {
     "btrfs": "ro,rescue=nologreplay",
-    "ext2": "ro", "ext3": "ro,noload", "ext4": "ro,noload",
-    "xfs": "ro,norecovery",
+    "ext2": "ro,loop", "ext3": "ro,noload,loop", "ext4": "ro,noload,loop",
+    "xfs": "ro,norecovery,loop",
     "vfat": "ro", "exfat": "ro", "ntfs": "ro", "ntfs3": "ro",
-    "f2fs": "ro,norecovery",
+    "f2fs": "ro,norecovery,loop",
 }
 KINDS = {"part", "disk", "md", "lvm", "crypt", "raid0", "raid1", "raid4", "raid5", "raid6", "raid10", "dm"}
 
@@ -657,6 +993,29 @@ def lsblk():
     if p.returncode != 0:
         die("lsblk failed: %s" % p.stderr.strip())
     return json.loads(p.stdout).get("blockdevices") or []
+
+
+SYS_BLOCK = "/sys/block"
+
+
+def loop_mounts(nodes):
+    """{device: mount points} of the devices a loop device shows whole, as
+    RO_OPTS mounts them: lsblk has those mounts at the loop device alone."""
+    at = {}
+    for n in nodes:
+        if n.get("type") != "loop":
+            continue
+        d = os.path.join(SYS_BLOCK, os.path.basename(n.get("name") or ""), "loop")
+        try:
+            with open(os.path.join(d, "offset"), encoding="utf-8") as f:
+                whole = f.read().strip() == "0"
+            with open(os.path.join(d, "backing_file"), encoding="utf-8", errors="surrogateescape") as f:
+                back = f.read().rstrip("\n")
+        except OSError:
+            continue
+        if whole:
+            at.setdefault(back, []).extend(n.get("mountpoints") or [])
+    return at
 
 
 # Where every scan's mounts go: /run/bko-store itself, or a console's own
@@ -685,12 +1044,18 @@ def scan(base, do_mount=True):
     if do_mount:
         os.makedirs(base, mode=0o700, exist_ok=True)
     nodes = list(walk(lsblk(), None))
+    loops = loop_mounts([n for n, _ in nodes])
+
+    def mounts(n):
+        at = (n.get("mountpoints") or []) + loops.get(n.get("name"), []) + loops.get(n.get("kname"), [])
+        return [m for m in at if m and not foreign(m, base)]
+
     # A btrfs on more than one device is one filesystem: listed once, by
     # its UUID, at a member's mount where one is mounted.
     btrfs_at = {}
     for n, _ in nodes:
         u = n.get("uuid")
-        mps = [m for m in (n.get("mountpoints") or []) if m and not foreign(m, base)]
+        mps = mounts(n)
         if n.get("fstype") == "btrfs" and u and mps:
             btrfs_at.setdefault(u, mps[0])
     seen, seen_fs = set(), set()
@@ -704,7 +1069,7 @@ def scan(base, do_mount=True):
             if u in seen_fs:
                 continue
             seen_fs.add(u)
-        mps = [m for m in (n.get("mountpoints") or []) if m and not foreign(m, base)]
+        mps = mounts(n)
         if not mps and u in btrfs_at:
             mps = [btrfs_at[u]]
         mnt, ours = (mps[0], False) if mps else (None, False)
@@ -728,7 +1093,9 @@ def scan(base, do_mount=True):
             ours = True
         try:
             store, machines = store_machines(mnt)
-        except OSError as e:
+        # A file there that makes no sense isn't a reason to look at no other
+        # filesystem either.
+        except (OSError, ValueError, RecursionError) as e:
             store, machines = None, []
             skipped.append({"device": dev, "why": clean(str(e), 200)})
         if not machines and store is None:
@@ -823,9 +1190,35 @@ def main(argv):
         if diffs:
             return 1
         print("root: its own metadata (mode, owner, mtime, extended attributes, flags, project ID) is the backup's")
+    elif cmd == "raw-list" and len(rest) == 2:
+        for row in raw_images(load_doc(rest[0]), load_doc(rest[1])):
+            print("\t".join(str(x) for x in row))
+    elif cmd == "raw-room" and len(rest) == 2:
+        tree, rows = raw_room(*rest)
+        print("%s %d %d" % ("-" if tree is None else tree, sum(r[1] for r in rows), sum(r[2] for r in rows)))
+        for r in rows:
+            print("%s %d %d" % r)
+    elif cmd == "raw-stored" and ((len(rest) == 4 and rest[1] == "tree") or
+                                  (len(rest) == 5 and rest[1] == "image" and (rest[3] + rest[4]).isdigit())):
+        raw_stored(*rest)
+    elif cmd == "raw-read" and len(rest) == 3 and rest[1].isdigit():
+        return raw_read(rest[0], int(rest[1]), rest[2])
+    elif cmd == "raw-check" and len(rest) == 2:
+        bad = raw_check(*rest)
+        if bad:
+            die("; ".join(bad))
+    elif cmd == "raw-leftovers" and len(rest) == 1:
+        for i in raw_leftovers(rest[0]):
+            print(i)
+    elif cmd == "gaps" and len(rest) == 5:
+        for row in gaps(load_doc(rest[0]), rest[1], rest[2], load_doc(rest[3]), rest[4]):
+            print("\t".join(str(x) for x in row))
     elif cmd == "raw-of" and len(rest) == 1:
         v, p = raw_of(rest[0])
         print("raw_volumes=%s raw_partitions=%s" % ("yes" if v else "no", "yes" if p else "no"))
+    elif cmd == "warnings" and len(rest) == 1:
+        for k, t in warnings_of(rest[0]):
+            print("%s\t%s" % (k, t))
     elif cmd == "system-id" and len(rest) == 1:
         print(system_id(rest[0]))
     elif cmd == "store-init" and len(rest) == 1:

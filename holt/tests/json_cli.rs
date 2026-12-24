@@ -1478,6 +1478,21 @@ fn recovery_words_is_a_document() {
         (Some(false), Some("count"), Some(11))
     );
     assert!(!std::path::Path::new(&pw1).exists());
+    // Its document cut short (the reader gone): OUT is written, so 0, and
+    // the lost words are told.
+    let pw2 = k.join("2").to_string_lossy().into_owned();
+    std::fs::write(k.join("typed"), &typed).unwrap();
+    let (ours, theirs) = std::os::unix::net::UnixStream::pair().unwrap();
+    drop(theirs);
+    let o = Command::new(exe())
+        .args(["recovery-words", &pw2, "--json"])
+        .stdin(std::fs::File::open(k.join("typed")).unwrap())
+        .stdout(std::os::fd::OwnedFd::from(ours))
+        .output()
+        .unwrap();
+    assert_eq!(o.status.code(), Some(0), "{}", err(&o));
+    assert!(err(&o).starts_with("bko-holt: standard output: Broken pipe"), "{}", err(&o));
+    assert_eq!(std::fs::read_to_string(&pw2).unwrap(), words);
     // A directory others may enter, more than 1 KiB, no --json, a word as OUT.
     std::fs::set_permissions(&k, std::fs::Permissions::from_mode(0o755)).unwrap();
     let (o, read) = run_in(&["recovery-words", &pw1, "--json"], &[], Some(words));

@@ -51,8 +51,10 @@
 # load's plan says the partition stage will run (its --json plan's
 # will_erase for the internal disk, plan.json: the text plan lists every
 # stage whether it runs or not; over a restore from earlier in this boot
-# whose LUKS2 headers the backup kept, load --only partition runs by itself
-# first, and its own dry run says so, plan-erase.txt), and fails after the commit if load skipped
+# whose LUKS2 headers the backup kept, or one whose remake the --json plan
+# refuses for that alone (remake_after_restore: a restore that began on the
+# disk earlier in this boot), load --only partition runs by itself first,
+# and its own dry run says so, plan-erase.txt), and fails after the commit if load skipped
 # the partition, format or restore stage ("# ---- STAGE: done already").
 # The attempt's load-wipes file marks such a restore.
 
@@ -168,9 +170,34 @@ kept_refusal() {
          END { exit !(n > 0 && n == want + 0 && !other) }' "$1"
 }
 
+# remake_refusal PLAN_JSON DISK: whether the only thing load's refused
+# --json plan (exit 4) has against it is that a restore from earlier in this
+# boot began on DISK, and the plan would make assemble's or format's anew
+# there with no partition stage of its own wiping it first
+# (remake_after_restore, holt-json.md J19; holt/src/load/status.rs's
+# remake_problems).  It has to be a bko-holt-plan document with at least one
+# problem, and every problem has to be that code, on DISK.
+remake_refusal() {
+    python3 -c 'import json, sys
+try:
+    with open(sys.argv[1]) as f:
+        doc = json.load(f)
+except (OSError, ValueError):
+    sys.exit(1)
+ps = doc.get("problems") if isinstance(doc, dict) and doc.get("format") == "bko-holt-plan" else None
+ok = isinstance(ps, list) and len(ps) > 0 and all(
+    isinstance(p, dict) and p.get("code") == "remake_after_restore" and p.get("target") == sys.argv[2] for p in ps)
+sys.exit(0 if ok else 1)' "$1" "$2"
+}
+
+# PRIV: the --load-wipes --json plan's private directory of key-file copies
+# while it exists, so that a run interrupted or dying around that plan leaves
+# no copy of a passphrase behind in RUNDIR.
+PRIV=
 finish() {
     local rc=$?
     trap - EXIT
+    [[ -z $PRIV ]] || rm -rf -- "$PRIV"
     printf '\n' | tee -a "$LOG"
     if [[ $rc -eq 0 ]]; then
         say "RESULT: PASS"
@@ -464,6 +491,15 @@ LOADED=yes
 rc=$?
 tee -a "$LOG" <"$ATTEMPT/plan.txt"
 PLANS=("$ATTEMPT/plan.txt") REDO=no
+# plan_erase: load's dry run of its partition stage alone (plan-erase.txt),
+# into the plans the checks below read; REDO, so that the stage runs by
+# itself after the wipe, then --through restore.
+plan_erase() {
+    "${LOAD[@]}" --only partition >"$ATTEMPT/plan-erase.txt" 2>&1
+    rc=$?
+    tee -a "$LOG" <"$ATTEMPT/plan-erase.txt"
+    PLANS+=("$ATTEMPT/plan-erase.txt") REDO=yes
+}
 # A restore from earlier in this boot is on the disk, and load won't clear
 # its containers, whose LUKS2 headers the backup kept, unless the partition
 # stage wipes the disk first: planned so here (no --commit: nothing is
@@ -471,12 +507,55 @@ PLANS=("$ATTEMPT/plan.txt") REDO=no
 # for.  This plan has load's other checks too, so nothing else is passed over.
 if [[ $rc -eq 4 ]] && kept_refusal "$ATTEMPT/plan.txt"; then
     say "a restore from earlier in this boot, finished or not, is on $disk: load won't restore over it, so the plan is to erase it first, from the partition stage (the Problems above are only that)"
-    "${LOAD[@]}" --only partition >"$ATTEMPT/plan-erase.txt" 2>&1
-    rc=$?
-    tee -a "$LOG" <"$ATTEMPT/plan-erase.txt"
-    PLANS+=("$ATTEMPT/plan-erase.txt") REDO=yes
+    plan_erase
 fi
 [[ $rc -eq 0 ]] || die "the restore plan found problems (exit $rc); nothing has been erased"
+if [[ $LOAD_WIPES == yes && $REDO == no ]]; then
+    # The script won't wipe, so load must: its partition stage has to run.
+    # The text plan lists every stage's commands whether --through would
+    # skip it or not, so load's --json plan says: will_erase, for the
+    # internal disk (holt-json.md J19), false where the table is load's by
+    # this boot's record.  Read-only, as the plan above.
+    # Under --json load takes a key file only as a private file in a private
+    # directory (its problem key_file_unsafe, check dir_mode): the run's
+    # repo-password sits in the run's directory, mode 755, and a drive whose
+    # filesystem has no modes shows them all as its mount says.  So the
+    # --json plan reads copies, mode 600 in a 700 directory in RUNDIR (a
+    # tmpfs), removed after it; the text plan and the restore keep the drive's.
+    # PRIV names it meanwhile: finish removes it if the run stops before then.
+    PRIV=$(umask 077 && mkdir -p "$RUNDIR" && mktemp -d "$RUNDIR/load-keys.XXXXXX") || die "--load-wipes: no private directory for the --json plan's key files; nothing has been erased"
+    JLOAD=() n=0 next=
+    for w in "${LOAD[@]}"; do
+        case $next in
+        pw) n=$((n + 1)); (umask 077 && cp -- "$w" "$PRIV/$n") || die "--load-wipes: can't copy $w; nothing has been erased"
+            w=$PRIV/$n ;;
+        key) n=$((n + 1)); f=${w#*=}    # NAME=FILE, or FILE alone
+            (umask 077 && cp -- "$f" "$PRIV/$n") || die "--load-wipes: can't copy $f; nothing has been erased"
+            if [[ $w == *=* ]]; then w=${w%%=*}=$PRIV/$n; else w=$PRIV/$n; fi ;;
+        esac
+        case $w in --password-file) next=pw ;; --key-file) next=key ;; *) next= ;; esac
+        JLOAD+=("$w")
+    done
+    "${JLOAD[@]}" --json >"$ATTEMPT/plan.json" 2>>"$LOG"
+    rc=$?
+    rm -rf -- "$PRIV"
+    PRIV=
+    # Over a restore that began on the disk earlier in this boot (it
+    # finished, or the copy failed, and something after it brought this
+    # run), the text plan passes, but the --json plan refuses to make the
+    # containers or filesystems anew under it without a partition stage
+    # wiping the disk first (remake_after_restore, J19), which a recorded
+    # table skips.  Refused for that alone, the way on is the kept headers'
+    # above: load --only partition first, which runs that stage whatever its
+    # records say, planned here and run after the checks below.
+    if [[ $rc -eq 4 ]] && remake_refusal "$ATTEMPT/plan.json" "$disk"; then
+        say "--load-wipes: a restore from earlier in this boot began on $disk: load won't make it anew without wiping it, so the plan is to erase it first, from the partition stage (load's --json plan, plan.json, has only that against it)"
+        plan_erase
+        [[ $rc -eq 0 ]] || die "--load-wipes: load --only partition's plan found problems (exit $rc, plan-erase.txt); nothing has been erased"
+    else
+        [[ $rc -eq 0 ]] || die "--load-wipes: load's --json plan failed (exit $rc, plan.json); nothing has been erased"
+    fi
+fi
 if [[ -n $FREEBSD || $ONLY_DISK == no ]]; then
     for d in "$drive" ${stick:+"$stick"}; do
         ! grep -qE "/dev/$d([^a-z0-9]|$)" "${PLANS[@]}" || die "the plan touches /dev/$d; nothing has been erased"
@@ -500,39 +579,13 @@ if [[ $LOAD_WIPES == yes && $REDO == yes ]]; then
     # Over this boot's earlier restore (REDO) load is told --only partition
     # first, which runs that stage whatever its records say, and its dry run
     # (plan-erase.txt) lists just what runs: no will_erase to ask for.
-    # load --json's plan is the whole one, which the kept headers refuse.
+    # load --json's plan is the whole one, which the kept headers refuse
+    # (not asked), or which refused the remake (plan.json, above).
     has_partition "$ATTEMPT/plan-erase.txt" ||
         die "--load-wipes: load --only partition has no partition stage to run (plan-erase.txt); nothing has been erased"
     say "--load-wipes: load --only partition wipes /dev/$disk, the restore from earlier in this boot with it"
 elif [[ $LOAD_WIPES == yes ]]; then
-    # The script won't wipe, so load must: its partition stage has to run.
-    # The text plan lists every stage's commands whether --through would
-    # skip it or not, so load's --json plan says: will_erase, for the
-    # internal disk (holt-json.md J19), false where the table is load's by
-    # this boot's record.  Read-only, as the plan above.
-    # Under --json load takes a key file only as a private file in a private
-    # directory (its problem key_file_unsafe, check dir_mode): the run's
-    # repo-password sits in the run's directory, mode 755, and a drive whose
-    # filesystem has no modes shows them all as its mount says.  So the
-    # --json plan reads copies, mode 600 in a 700 directory in RUNDIR (a
-    # tmpfs), removed after it; the text plan and the restore keep the drive's.
-    priv=$(umask 077 && mkdir -p "$RUNDIR" && mktemp -d "$RUNDIR/load-keys.XXXXXX") || die "--load-wipes: no private directory for the --json plan's key files; nothing has been erased"
-    JLOAD=() n=0 next=
-    for w in "${LOAD[@]}"; do
-        case $next in
-        pw) n=$((n + 1)); (umask 077 && cp -- "$w" "$priv/$n") || { rm -rf -- "$priv"; die "--load-wipes: can't copy $w; nothing has been erased"; }
-            w=$priv/$n ;;
-        key) n=$((n + 1)); f=${w#*=}    # NAME=FILE, or FILE alone
-            (umask 077 && cp -- "$f" "$priv/$n") || { rm -rf -- "$priv"; die "--load-wipes: can't copy $f; nothing has been erased"; }
-            if [[ $w == *=* ]]; then w=${w%%=*}=$priv/$n; else w=$priv/$n; fi ;;
-        esac
-        case $w in --password-file) next=pw ;; --key-file) next=key ;; *) next= ;; esac
-        JLOAD+=("$w")
-    done
-    "${JLOAD[@]}" --json >"$ATTEMPT/plan.json" 2>>"$LOG"
-    rc=$?
-    rm -rf -- "$priv"
-    [[ $rc -eq 0 ]] || die "--load-wipes: load's --json plan failed (exit $rc, plan.json); nothing has been erased"
+    # load's --json plan (above) has to say its partition stage wipes it.
     has_partition "$ATTEMPT/plan.txt" ||
         die "--load-wipes: the plan has no partition stage to run (plan.txt); nothing has been erased"
     why=$(python3 -c "$LOAD_WIPES_PY" "$ATTEMPT/plan.json" "$disk" 2>&1) ||

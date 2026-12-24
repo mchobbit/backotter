@@ -259,7 +259,7 @@ fn peppermint_guest() {
     assert_eq!(keys, vec![(open_as(), "passphrase")]);
     let bt = plan_text_of(b.stage(Stage::Boot));
     let add = bt
-        .find("sh -c 'cryptsetup open --test-passphrase --key-file=/mnt/bko-target/crypto_keyfile.bin /dev/vdb2 2>/dev/null;")
+        .find(&format!("sh -c '{}cryptsetup open --test-passphrase --key-file=\"$k\" /dev/vdb2 2>/dev/null;", super::key_or_fail_kept("/crypto_keyfile.bin", &open_as(), "/dev/vdb2", crate::keylink::Kept::TempOr("the passphrase GRUB asks for", None))))
         .expect(&bt);
     // No swap, so no resume= to keep: plain update-initramfs.
     let i = bt
@@ -318,7 +318,7 @@ fn peppermint_guest() {
         "{asm}"
     );
     let bt = plan_text_of(b.stage(Stage::Boot));
-    assert!(bt.contains("cryptsetup luksAddKey --key-file=/root/disk-passphrase /dev/vdb2 /mnt/bko-target/crypto_keyfile.bin") && bt.contains(INSTALL), "{bt}");
+    assert!(bt.contains("cryptsetup luksAddKey --key-file=/root/disk-passphrase /dev/vdb2 \"$k\"") && bt.contains("key-path /mnt/bko-target /crypto_keyfile.bin --why-on-stdout) || { s=$?; case $s in 3) ") && bt.contains(INSTALL), "{bt}");
 }
 
 /// What the removable-only step doesn't take: an EFI/ID directory with

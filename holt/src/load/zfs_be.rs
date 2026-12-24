@@ -32,11 +32,12 @@
 //! made (nothing could be restored into one) and set again at the end of
 //! the boot stage.
 
-use super::commands::{Builder, Cmd};
+use super::commands::{Builder, Cmd, safe_target_subpath};
 use super::{RUN_DIR, shell_quote};
 use crate::json::Value;
 use crate::other::Family;
 use crate::report::human;
+use crate::sys::{safe_dataset_name, safe_pool_name};
 use crate::zfs_be::{self, BootEnv};
 
 fn s(v: &Value, k: &str) -> Option<String> {
@@ -260,6 +261,96 @@ impl Builder<'_> {
         }
     }
 
+    /// The layout's ZFS names and paths, checked as LVM's, md's and LUKS'
+    /// names are, before anything is wiped: a pool or dataset must have a
+    /// name ZFS itself gives (never an option of zpool or zfs), and a
+    /// dataset's mount point, a backup source's path or a volume's node no
+    /// `..` part, which would lead out of the target, or from /dev/zvol to a
+    /// disk of this system.  Mount points `none` and `legacy` are no paths.
+    pub(crate) fn zfs_name_problems(&mut self) {
+        let layout = self.layout;
+        let unsafe_path = |p: &str| p.starts_with('/') && !safe_target_subpath(p);
+        let bad_dataset = |n: &str| {
+            format!(
+                "ZFS dataset {n:?}: not a name ZFS gives a dataset (its pool's, then parts of A-Z a-z 0-9, blanks and - _ . : %, none empty, . or ..)"
+            )
+        };
+        let mut out: Vec<String> = Vec::new();
+        for p in layout.arr(&["storage", "zfs", "tools", "imported_pools"]) {
+            let n = s(p, "name").unwrap_or_default();
+            if !safe_pool_name(&n) {
+                out.push(format!(
+                    "ZFS pool {n:?}: not a name ZFS gives a pool (a letter first, then only A-Z a-z 0-9, blanks and - _ . :)"
+                ));
+            }
+            let bootfs = p.at(&["properties", "bootfs"]).and_then(Value::as_str);
+            if let Some(b) = bootfs
+                .filter(|b| !matches!(*b, "" | "-"))
+                .map(|b| self.bootfs_made(&n, b))
+                .filter(|b| !safe_dataset_name(b))
+            {
+                out.push(bad_dataset(&b));
+            }
+        }
+        for d in layout.arr(&["storage", "zfs", "tools", "datasets"]) {
+            let n = s(d, "name").unwrap_or_default();
+            if !safe_dataset_name(&n) {
+                out.push(bad_dataset(&n));
+            }
+            // What zfs shows, and each `-o mountpoint=` word that the new
+            // dataset gets (`ds_props`).
+            let words = d
+                .get("properties")
+                .and_then(Value::as_object)
+                .into_iter()
+                .flatten()
+                .map(|(k, v)| format!("{k}={}", v.get_str("value").unwrap_or_default()));
+            let set = words.filter_map(|w| w.strip_prefix("mountpoint=").map(str::to_string));
+            if let Some(mp) = s(d, "mountpoint")
+                .into_iter()
+                .chain(set)
+                .find(|mp| unsafe_path(mp))
+            {
+                out.push(format!(
+                    "ZFS dataset {n}: its mount point {mp:?} isn't a safe path under the target (it has a .. part): give it one without on the source (`zfs set mountpoint=`), then dump and back up again"
+                ));
+            }
+        }
+        for b in layout.arr(&["storage", "backup_sources"]) {
+            let mounted = b.at(&["mount", "fstype"]).and_then(Value::as_str);
+            if b.get_str("fstype") != Some("zfs") && mounted != Some("zfs") {
+                continue;
+            }
+            if let Some(p) = b.get_str("path").filter(|p| unsafe_path(p)) {
+                out.push(format!(
+                    "the backup source {p:?} (ZFS) isn't a safe mount path under the target"
+                ));
+            }
+        }
+        for m in self
+            .be_mounts
+            .iter()
+            .filter(|m| !safe_dataset_name(&m.dataset))
+        {
+            out.push(bad_dataset(&m.dataset));
+        }
+        for l in layout
+            .arr(&["storage", "disks"])
+            .iter()
+            .filter_map(|d| d.get_arr("links"))
+            .flatten()
+            .filter_map(Value::as_str)
+            .filter(|l| l.starts_with("/dev/zvol/") && unsafe_path(l))
+        {
+            out.push(format!(
+                "ZFS volume {l:?}: not a device under /dev/zvol (it has a .. part)"
+            ));
+        }
+        for p in out {
+            self.problem_once(p);
+        }
+    }
+
     /// The mount stage's mounts of the restored BEs: (path in the restored
     /// tree, command).  mount.zfs wants zfsutil for a dataset whose
     /// mountpoint isn't legacy, and refuses it for a legacy one; illumos'
@@ -449,10 +540,55 @@ impl Builder<'_> {
     /// The bootfs format gives POOL, whose own was BOOTFS: on illumos, the
     /// booted BE where that is another of the pool (an activation awaiting
     /// its reboot), until the boot stage has seen the other's files.
+    /// Elsewhere the booted root where the bootfs is another dataset the
+    /// backup has no files for (`unbacked_bootfs`).
     pub(crate) fn bootfs_made(&self, pool: &str, bootfs: &str) -> String {
+        if let Some((p, _, root)) = self.unbacked_bootfs() {
+            if p == pool {
+                return root;
+            }
+        }
         self.illumos_root()
             .filter(|r| r.split('/').next() == Some(pool))
             .unwrap_or_else(|| bootfs.to_string())
+    }
+
+    /// The ZFS dataset a Linux or FreeBSD source had mounted at `/` (from
+    /// the mount table: the `mounted` column says yes of a BE mounted
+    /// elsewhere too), if its mountpoint is `/`; None on illumos, which
+    /// has its own (`illumos_root`).
+    pub(crate) fn booted_zfs_root(&self) -> Option<String> {
+        if self.illumos() {
+            return None;
+        }
+        let root = self
+            .layout
+            .v
+            .get("storage")
+            .and_then(zfs_be::mounted_root)?;
+        (self.dataset_mountpoint(&root).as_deref() == Some("/")).then_some(root)
+    }
+
+    /// Linux, FreeBSD: the booted root's pool whose bootfs is another
+    /// dataset, one the backup has no files for (not restored through a
+    /// backup source of its own): (pool, its bootfs, the booted root).
+    /// Made so, the pool's bootfs would be an empty dataset and the
+    /// machine wouldn't boot (audit zfs-1): the booted root is made it.
+    pub(crate) fn unbacked_bootfs(&self) -> Option<(String, String, String)> {
+        let root = self.booted_zfs_root()?;
+        let (pool, bootfs) =
+            zfs_be::bootfs_unbacked(&self.zfs_tools(), &root, &|b| self.in_restored_be(b))?;
+        Some((pool, bootfs, root))
+    }
+
+    /// What `unbacked_bootfs` changes, said.
+    pub(crate) fn unbacked_bootfs_note(&mut self) {
+        let Some((pool, bootfs, root)) = self.unbacked_bootfs() else {
+            return;
+        };
+        self.notes.push(format!(
+            "ZFS pool {pool}: its bootfs {bootfs} isn't the booted root ({root}), and the backup has no files for it: the bootfs is set to the booted {root}, and {bootfs} comes back empty"
+        ));
     }
 
     /// An illumos source's activation awaiting its reboot: (pool, its

@@ -42,6 +42,7 @@ pub const DISK_CODES: &[&str] = &[
     "sector_size",
     "read_only",
     "in_use",
+    "use_unknown",
     "held_unreleasable",
     "ours_busy",
     "fitted_other_pct",
@@ -85,7 +86,18 @@ pub const NOT_IN_BACKUP: &str = "disk_not_in_backup";
 /// `zfs_stale_pool` (audit 2026-12-14 list A, entry 6; A14): an exported
 /// pool with the imported pool's name but another GUID, not in the backup,
 /// on a target this run's partition stage wipes; a yes lets it be erased.
-pub const ACCEPT_EMPTY_CODES: &[&str] = &["only_copy", "fs_unrecognised", "zfs_stale_pool"];
+/// And `BOOT_AREA_MISSING`.
+/// `only_copy` and `zfs_stale_pool` also where that isn't known (`unread`,
+/// `undated`).
+pub const ACCEPT_EMPTY_CODES: &[&str] = &["only_copy", "fs_unrecognised", "zfs_stale_pool", BOOT_AREA_MISSING];
+
+/// A boot area the backup has no copy of, as the dump couldn't read it or
+/// it was too big to keep (holt-json.md, "Plan problems"; the user's
+/// decision, 2026-12-22): an EFI system partition nothing mounted, a boot
+/// partition, or the boot code at a disk's start (its `dev` is then the
+/// whole old disk).  The restore may go on without it, on an explicit yes:
+/// Review's problem asks, the focus on No.
+pub const BOOT_AREA_MISSING: &str = "boot_area_missing";
 
 /// A LUKS2 volume bko-holt would make anew whose header metadata the
 /// backup couldn't read (holt-json.md, "Plan problems"; the user's
@@ -192,6 +204,8 @@ pub struct Disk {
     pub serial_shared: bool,
     pub target_of: Option<String>,
     pub blank: bool,
+    /// Why what is on it isn't known: a read error, or it can't be opened.
+    pub unread: Option<String>,
     pub contents: Vec<Content>,
     /// The code and text, when it is never a target.
     pub refused: Option<(String, String)>,
@@ -302,7 +316,9 @@ pub struct Problem {
     pub code: String,
     pub text: String,
     pub disk: Option<String>,
-    /// `lv_unread`'s: the LV, as `VG/LV`, that `--accept-empty` takes.
+    /// `lv_unread`'s, and `raw_image_missing`'s for a raw volume: the LV, as
+    /// `VG/LV`, that `--accept-empty` takes; none for one that load makes
+    /// something on, which has no way on.
     pub lv: Option<String>,
     /// The target disk it names (kernel name): a bystander's, for
     /// `BYSTANDER_CODES`.
@@ -344,6 +360,24 @@ pub struct Problem {
     /// ... and the device of the target disk that holds it now (kernel
     /// name).
     pub container_at: Option<String>,
+    /// `only_copy`'s and `zfs_stale_pool`'s: why the target can't be read
+    /// where it would be, so it isn't known whether it is still there.
+    pub unread: Option<String>,
+    /// `only_copy`'s: it can't be told whether what is there is the one the
+    /// dump found or one an earlier restore made.
+    pub undated: bool,
+    /// `BOOT_AREA_MISSING`'s: `esp`, `boot_code`, `mbr`, `gap` or
+    /// `boot_areas`.
+    pub what: Option<String>,
+    /// Its: `unread` or `too_big`.
+    pub why: Option<String>,
+    /// Its: whether the system starts without it (`yes`, `unsure`, `no`).
+    pub boots: Option<String>,
+    /// Its: the restore puts the system's own boot loader there.
+    pub loader: bool,
+    /// Its: what to do about it once the restore is done, in bko-holt's
+    /// words.
+    pub again: Option<String>,
 }
 
 /// A plan problem from bko-holt's JSON (holt-json.md, "Plan problems").
@@ -367,6 +401,13 @@ fn problem(p: &Value) -> Problem {
         live_guid: st(p, "live_guid"),
         container: st(p, "container"),
         container_at: st(p, "container_at"),
+        unread: st(p, "unread"),
+        undated: p.get_bool("undated") == Some(true),
+        what: st(p, "what"),
+        why: st(p, "why"),
+        boots: st(p, "boots"),
+        loader: p.get_bool("loader") == Some(true),
+        again: st(p, "again"),
     }
 }
 
@@ -475,6 +516,7 @@ pub fn read_plan(v: &Value) -> Result<Plan, String> {
             serial_shared: x.get_bool("serial_shared") == Some(true),
             target_of: st(x, "target_of"),
             blank: x.get_bool("blank") == Some(true),
+            unread: st(x, "unread"),
             contents: x
                 .arr_at(&["contents"])
                 .iter()
@@ -887,6 +929,17 @@ mod tests {
         assert_eq!(gb(41_700_000_000), "41.7 GB");
         assert_eq!(gb(12_884_901_888), "12.9 GB");
         assert_eq!(gb(691_236_864), "691 MB");
+    }
+
+    /// `raw_image_missing`, as bko-holt writes it for a raw volume and for a
+    /// raw partition (holt-json.md, "Plan problems").
+    #[test]
+    fn a_missing_raw_image_names_its_volume() {
+        let of = |more: &str| problem(&json::parse(&format!(r#"{{"code": "raw_image_missing", "text": "x", "path": "/.bko-holt/raw/pve/x.img", "why": "missing"{more}}}"#)).unwrap());
+        for (more, lv, mount) in [("", None, None), (r#", "lv": "pve/x", "mount": null"#, Some("pve/x"), None), (r#", "lv": "pve/x", "mount": "/data""#, Some("pve/x"), Some("/data"))] {
+            let x = of(more);
+            assert_eq!((x.lv.as_deref(), x.mount.as_deref()), (lv, mount), "{more}");
+        }
     }
 
     #[test]

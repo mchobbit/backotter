@@ -3,6 +3,8 @@
     python3 -m unittest discover -s testvm/realworld/tests
 """
 
+from __future__ import annotations   # (opts: str | None, under the Mac's 3.9)
+
 import argparse
 import importlib.machinery
 import importlib.util

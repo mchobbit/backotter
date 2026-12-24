@@ -537,6 +537,9 @@ partition's.
   ... < /dev/null`, which writes zeros wherever it isn't already zero.
 - Without `--repo`, a note says to do the same by hand.
 
+**On the stick** nothing is staged: bko-stick-backup streams each raw
+partition into the repository (stick-backup.md, "Raw volumes").
+
 **Staging (the shared helper for GN7 and GN10):** `bko-holt rawpart-stage
 [--dev-dir DIR] LAYOUT DIR`. It copies each non-empty raw partition of
 the dump LAYOUT sparse (4 KiB zero blocks become holes) from

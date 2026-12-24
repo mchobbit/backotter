@@ -915,7 +915,7 @@ except ValueError as e:
     fail("not JSON (%s)" % e)
 if not isinstance(doc, dict) or doc.get("format") != "backotter-stick-restorable" or doc.get("schema") != 1:
     fail("not format backotter-stick-restorable, schema 1")
-for k in ("partial", "degraded"):
+for k in ("partial", "degraded", "restore"):
     if k in doc:
         fail("the backup is %s (%r)" % (k, doc[k]))
 machine, stamp, snap = doc.get("machine"), doc.get("stamp"), doc.get("snapshot")

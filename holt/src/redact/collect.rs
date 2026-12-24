@@ -1,16 +1,23 @@
 use crate::json::Value;
+use crate::load::plan::text_repo_redacted_all;
 use std::collections::BTreeSet;
+use std::net::IpAddr;
 
 use super::passwords::Passwords;
 use super::redactor::Redactor;
+use super::scrub::{is_network_mount, mount_entry, scrub_passwords, scrub_value};
 use super::seal::Sealer;
+use super::shapes::{
+    Login, SAID_BEFORE, ip_param_host, ip_spans, iqn_spans, json_names, mail_spans, media_users,
+    mount_logins, opened, path_logins, private_host, raw_logins, text_logins, word_logins,
+};
 use super::spans::{
     hex_bytes, is_alnum, is_hex, link_serials, load_option_macs, lvm_spans, mac_spans, md_spans,
     pattern_spans, user_like, uuid_spans,
 };
 use super::tables::{
     GENERIC_HOSTS, GENERIC_USERS, GUID_KEYS, HEX_KEYS, HOST_KEYS, LABEL_KEYS, SERIAL_KEYS,
-    STRIP_MIN, TYPE_KEYS, generic_qube, is_b64_key, is_blob_key, is_mbr_partuuid,
+    STRIP_MIN, TYPE_KEYS, generic_login, generic_qube, is_b64_key, is_blob_key, is_mbr_partuuid,
 };
 use super::{Ident, Kind};
 
@@ -68,6 +75,7 @@ impl Collector {
             }
         }
         self.walk(v, "", "");
+        self.shapes(&scrub_value(v), "", "");
     }
 
     /// bko-holt's own words, from TEXT (its usage), without its examples of
@@ -142,8 +150,7 @@ impl Collector {
     /// opendal's `OPENDAL_ENDPOINT` and `OPENDAL_USER` say them apart from
     /// the address): a hostname and a user name, as a dump's are, and one
     /// too short to be replaced as a word is where it stands as one
-    /// (`Ident::Login`).  An IP address is a secret (no short name); root
-    /// is kept.
+    /// (`Ident::Login`).  An IP address has no short name; root is kept.
     pub fn learn_login(&mut self, user: Option<&str>, host: Option<&str>) {
         self.logins(user, host, true);
     }
@@ -158,25 +165,36 @@ impl Collector {
     fn logins(&mut self, user: Option<&str>, host: Option<&str>, anywhere: bool) {
         if let Some(h) = host.map(str::trim).filter(|h| !h.is_empty()) {
             if h.contains(':') || h.bytes().all(|b| b.is_ascii_digit() || b == b'.') {
-                self.learn_secret(h);
+                self.see_text(h);
+                let url = format!("//{h}");
+                self.addresses(&url, false);
+                // One a text doesn't show to be an address: here it is one
+                // (`fe80::b%eth0`).  A loopback address names no machine.
+                let own = |a: IpAddr| a.is_loopback() || a.is_unspecified() || a.is_multicast();
+                if ip_spans(&url, false).is_empty() && !h.parse().is_ok_and(own) {
+                    self.learn_secret(h);
+                }
             } else {
-                self.login(Kind::Hostname, h, anywhere);
+                self.repo_login(Kind::Hostname, h, anywhere);
                 if let Some((short, _)) = h.split_once('.') {
-                    self.login(Kind::Hostname, short, anywhere);
+                    self.repo_login(Kind::Hostname, short, anywhere);
                 }
             }
         }
         if let Some(u) = user.map(str::trim).filter(|u| !u.is_empty() && *u != "root") {
-            self.login(Kind::User, u, anywhere);
+            self.repo_login(Kind::User, u, anywhere);
         }
     }
 
-    fn login(&mut self, kind: Kind, name: &str, anywhere: bool) {
+    /// A repository's login name or server.  An account's purpose
+    /// (`generic_login`: `backup`) is as one of bko-holt's own words: a word
+    /// of the texts too.
+    fn repo_login(&mut self, kind: Kind, name: &str, anywhere: bool) {
         self.see_text(name);
         let l = name.to_ascii_lowercase();
         // One kept wherever it is (`Sealer::run`) is kept there too.
         let kept = self.os_words.contains(&l) || GENERIC_HOSTS.contains(&l.as_str());
-        let own = self.own.contains(&l);
+        let own = self.own.contains(&l) || kind == Kind::User && generic_login(&l);
         if kept || !own {
             self.add(Ident::Name(kind, name.to_string()));
         }
@@ -222,11 +240,272 @@ impl Collector {
     /// Free text that goes into a report (error output, a log, a path):
     /// `see_text`, and the identifiers a dump's strings are scanned for
     /// (user names in /home paths and USERDATA datasets, UUIDs, LVM and md
-    /// UUIDs, MACs, by-id serials).  A bare name with nothing around it to
-    /// say what it is stays as it is (`RustAudit1` H5-01).
+    /// UUIDs, MACs, by-id serials, e-mail and IP addresses), and the
+    /// servers and login names of its URLs, mounts and of restic's and
+    /// ssh's messages.  A bare name with nothing around it to say what it
+    /// is stays as it is (`RustAudit1` H5-01).  A password is no name: the
+    /// text is searched as `Redactor::text` shows it.
     pub fn learn_text(&mut self, s: &str) {
         self.see_text(s);
-        self.scan(s);
+        self.addresses(&opened(&self.shown(s)), true);
+        self.learn_cut(s);
+    }
+
+    /// The names of `learn_text`, without the addresses, from text that the
+    /// report leaves out (the start of a long log): it may say of a word in
+    /// the rest that it is a name.  An address is one wherever it is, and
+    /// the thousands in a server's log would each cost a search.
+    pub fn learn_cut(&mut self, s: &str) {
+        self.scan(&opened(s));
+        let raw = self.shown(s);
+        let s = &opened(&raw);
+        self.names(s);
+        for l in text_logins(s).iter().chain(&raw_logins(&raw)) {
+            self.login(l);
+        }
+        for l in json_names(&raw).into_iter().chain(json_names(s)) {
+            // Not one whose first label is a word ("home", "backup.lan"),
+            // nor a login name that is one.
+            let word = |h: &str| generic_login(h.split('.').next().unwrap_or(h));
+            let host = l.host.as_deref().filter(|h| !word(h));
+            let user = l.user.as_deref().filter(|u| !generic_login(u));
+            self.learn_login(user, host);
+            self.login(&l);
+        }
+        self.mount_lines(s);
+    }
+
+    /// S as `Redactor::text` has it when it replaces the names, and after:
+    /// no part of a password is taken for one.
+    fn shown(&self, s: &str) -> String {
+        let s = self.passwords.hide_all(s);
+        text_repo_redacted_all(&scrub_passwords(&s)).into_owned()
+    }
+
+    /// The addresses in S (FREE: `ip_spans`) and its iSCSI names.
+    fn addresses(&mut self, s: &str, free: bool) {
+        for (a, b) in mail_spans(s).into_iter().chain(ip_spans(s, free)) {
+            self.add(Ident::Name(Kind::Address, s[a..b].to_string()));
+        }
+        for (a, b) in iqn_spans(s) {
+            self.add(Ident::Name(Kind::Id, s[a..b].to_string()));
+        }
+    }
+
+    /// The servers and login names S names in a form that is theirs alone:
+    /// USER@HOST:/PATH, a kernel command line's network root and `ip=`.
+    fn names(&mut self, s: &str) {
+        for l in path_logins(s) {
+            self.login(&l);
+        }
+        for w in s.split(|c: char| c.is_whitespace() || "\"'".contains(c)) {
+            for l in word_logins(w) {
+                self.login(&l);
+            }
+            if let Some(h) = ip_param_host(w) {
+                self.add(Ident::Name(Kind::Hostname, h.to_string()));
+            }
+        }
+    }
+
+    /// A server that something names, and its login name.  A server's name
+    /// without a domain ("nas", "backup") is a word of the text too:
+    /// replaced only where it is said to be a server, as a login name that
+    /// is too short to be a word is.
+    fn login(&mut self, l: &Login) {
+        let mut user = l.user.as_deref();
+        // CORP\zelda (in JSON CORP\\zelda): as it stands, and each alone.
+        if let Some((domain, name)) = user.and_then(|u| u.rsplit_once('\\')) {
+            self.add(Ident::Name(Kind::User, user.unwrap_or(name).to_string()));
+            let domain = domain.trim_end_matches('\\');
+            if user_like(domain) && !generic_login(domain) {
+                self.add(Ident::Name(Kind::User, domain.to_string()));
+            }
+            user = Some(name);
+        }
+        if let Some(u) = user.filter(|u| user_like(u) && !generic_login(u)) {
+            self.add(Ident::Name(Kind::User, u.to_string()));
+            let forms = [
+                ("", "@"),
+                ("//", ":"),
+                (" by ", ""),
+                ("iscsi:", ":"),
+                ("curlftpfs#", ":"),
+                ("username=", ""),
+                ("user=", ""),
+                ("\"username\":\"", "\""),
+                ("\"username\": \"", "\""),
+            ];
+            self.said(Kind::User, u, &forms);
+        }
+        let Some(h) = l.host.as_deref() else { return };
+        if h.parse::<IpAddr>().is_ok() {
+            self.addresses(&format!("//{h}"), false);
+        } else if private_host(h) && h.contains(char::is_alphabetic) {
+            if h.contains('.') {
+                self.add(Ident::Name(Kind::Hostname, h.to_string()));
+                return;
+            }
+            let mut forms = vec![
+                ("//", ""),
+                // The kernel's CIFS messages.
+                ("\\\\", ""),
+                ("@", ""),
+                ("", ":/"),
+                // Ceph's monitors.
+                ("", ":6789"),
+                ("", ":3300"),
+                ("iscsi:", ":"),
+                ("nbd:", ":"),
+                ("sftp:", ":"),
+                ("Connection to ", ""),
+                (", not ", ""),
+                ("\"hostname\":\"", "\""),
+                ("\"hostname\": \"", "\""),
+            ];
+            forms.extend(SAID_BEFORE.map(|before| (before, "")));
+            if l.said {
+                forms.push((" on ", ""));
+            }
+            if l.list {
+                forms.push(("", ","));
+            }
+            self.said(Kind::Hostname, h, &forms);
+        }
+    }
+
+    /// A NAME replaced only between one of FORMS' two texts.
+    fn said(&mut self, kind: Kind, name: &str, forms: &[(&str, &str)]) {
+        let forms = forms
+            .iter()
+            .map(|(a, b)| [(*a).to_string(), name.to_string(), (*b).to_string()])
+            .collect();
+        self.add(Ident::Keyed(kind, name.to_string(), forms));
+    }
+
+    /// The servers in S's lines about a network mount (vfstab's, an
+    /// attached fstab's, `mount.nfs: ... while mounting nas:/export`).
+    fn mount_lines(&mut self, s: &str) {
+        for line in s.lines() {
+            let words: Vec<&str> = line
+                .split_whitespace()
+                .map(|w| w.trim_matches(|c: char| "#\"',;()".contains(c)))
+                .collect();
+            let network = words.iter().any(|w| {
+                let t = w.trim_end_matches(':');
+                let t = t.strip_prefix("mount.").unwrap_or(t);
+                matches!(t, "nfs" | "nfs4") || is_network_mount(t, "")
+            });
+            if network {
+                for l in words.iter().flat_map(|w| mount_logins(w, true)) {
+                    self.login(&l);
+                }
+            }
+        }
+    }
+
+    /// The addresses, servers and login names in V, a dump without its
+    /// passwords (`scrub_value`), by their shape and by their key.
+    fn shapes(&mut self, v: &Value, key: &str, parent: &str) {
+        let s = match v {
+            Value::Obj(kv) => {
+                let net = mount_entry(kv);
+                for (k, x) in kv {
+                    if let (Some(net), "spec" | "source", Some(s)) = (net, k.as_str(), x.as_str()) {
+                        for l in mount_logins(s, net) {
+                            self.login(&l);
+                        }
+                    }
+                    self.addresses(k, false);
+                    self.names(k);
+                    self.shapes(x, k, key);
+                }
+                return;
+            }
+            Value::Arr(a) => {
+                for x in a {
+                    self.shapes(x, key, parent);
+                }
+                return;
+            }
+            Value::Str(s) if !is_blob_key(key) && !TYPE_KEYS.contains(&key) => s,
+            _ => return,
+        };
+        self.addresses(s, false);
+        self.names(s);
+        let key = if key == "value" { parent } else { key };
+        match key {
+            "vfstab" => self.mount_lines(s),
+            // A key server's URL.
+            "keylocation" => {
+                for l in text_logins(s) {
+                    self.login(&l);
+                }
+            }
+            // An HTTP boot entry's Uri(): a name, for the load option's
+            // bytes hold it too.
+            "device_path" => {
+                for h in text_logins(s).into_iter().filter_map(|l| l.host) {
+                    if private_host(&h) && h.contains(char::is_alphabetic) && !h.contains(':') {
+                        self.add(Ident::Name(Kind::Hostname, h));
+                    }
+                }
+            }
+            // mdadm.conf's: zelda, zelda@tower, Zelda <zelda@tower>.
+            "mailaddr" | "mailfrom" => {
+                for w in s.split(|c: char| c.is_whitespace() || "<>,\"".contains(c)) {
+                    let (user, host) = w.split_once('@').map_or((w, None), |(u, h)| (u, Some(h)));
+                    if host.is_none_or(|h| !h.contains('.')) {
+                        self.login(&Login {
+                            user: Some(user.to_string()),
+                            host: host.map(str::to_string),
+                            ..Login::default()
+                        });
+                    }
+                }
+            }
+            // FreeBSD's: -maproot=root desktop laptop.example.org
+            "sharenfs" if s.starts_with('-') => {
+                for h in s.split_whitespace() {
+                    // Options, and `-mask 0xffffff00`.
+                    if h.starts_with('-') || h.starts_with("0x") {
+                        continue;
+                    }
+                    let h = h.split('/').next().unwrap_or("");
+                    let name = h.contains(char::is_alphabetic) && !h.contains(['.', ':']);
+                    if name && !generic_login(h) {
+                        self.said(Kind::Hostname, h, &[(" ", "")]);
+                    }
+                    self.login(&Login {
+                        host: Some(h.to_string()),
+                        ..Login::default()
+                    });
+                }
+            }
+            // rw=desktop:laptop.example.org:@192.168.1.0/24,root=desktop
+            "sharenfs" => {
+                let lists = s.split(',').filter_map(|i| i.split_once('='));
+                for (_, l) in lists.filter(|(k, _)| ["rw", "ro", "root", "access"].contains(k)) {
+                    for h in l.split(':') {
+                        // *.example.org names the domain; *.lan no one.
+                        let any = h.starts_with('*');
+                        let h = h.trim_start_matches(['-', '@', '.', '*']);
+                        let h = h.split('/').next().unwrap_or("");
+                        let host = Some(h.to_string()).filter(|h| {
+                            !h.is_empty() && !h.contains('*') && (!any || h.contains('.'))
+                        });
+                        if host.is_some() && !h.contains('.') && h.contains(char::is_alphabetic) {
+                            self.said(Kind::Hostname, h, &[("=", ""), (":", "")]);
+                        }
+                        self.login(&Login {
+                            host,
+                            ..Login::default()
+                        });
+                    }
+                }
+            }
+            _ => {}
+        }
     }
 
     fn walk(&mut self, v: &Value, key: &str, parent: &str) {
@@ -366,7 +645,7 @@ impl Collector {
                 }
             }
             self.add(Ident::Name(Kind::Label, s.to_string()));
-        } else if ["key_file", "keyfile", "key", "keyfiles"].contains(&key) {
+        } else if ["key_file", "keyfile", "key", "keyfiles", crate::keylink::RESOLVED].contains(&key) {
             self.key_path(t);
         } else if key == "keylocation" || (key == "value" && parent == "keylocation") {
             if let Some(p) = t.strip_prefix("file://") {
@@ -420,12 +699,19 @@ impl Collector {
             .collect::<String>()
             .to_ascii_lowercase();
         if digits.len() >= 8 && digits.bytes().any(|c| c != b'0') {
-            if !self
-                .idents
-                .iter()
-                .any(|i| matches!(i, Ident::Hex(d, _, _) if *d == digits))
-            {
-                self.add(Ident::Hex(digits, form.to_string(), kind));
+            let known = self.idents.iter_mut().find_map(|i| match i {
+                Ident::Hex(d, f, k) if *d == digits => Some((f, *k)),
+                _ => None,
+            });
+            match known {
+                None => self.add(Ident::Hex(digits, form.to_string(), kind)),
+                // A FAT on a whole disk has its volume ID as the disk
+                // signature too (mkfs.fat's): the form with the dash stands
+                // for both.
+                Some((f, k)) if k == kind && form.contains('-') && !f.contains('-') => {
+                    *f = form.to_string();
+                }
+                Some(_) => {}
             }
         }
     }
@@ -460,7 +746,7 @@ impl Collector {
             self.add(Ident::Lvm(s[a..b].replace('-', "")));
         }
         for (a, b) in mac_spans(s) {
-            let d = s[a..b].replace(':', "").to_ascii_lowercase();
+            let d = s[a..b].replace([':', '-'], "").to_ascii_lowercase();
             if d.bytes().any(|c| c != b'0') && d != "ffffffffffff" {
                 if !self
                     .idents
@@ -474,7 +760,16 @@ impl Collector {
         for ser in link_serials(s) {
             self.add(Ident::Name(Kind::Serial, ser));
         }
-        for pre in ["/home/", "USERDATA/"] {
+        // udisks' mount points.  A folder in /media can be anything else:
+        // replaced only there.
+        for (u, run) in media_users(s) {
+            if run {
+                self.add(Ident::Name(Kind::User, u.to_string()));
+            } else {
+                self.said(Kind::User, u, &[("/media/", "")]);
+            }
+        }
+        for pre in ["/home/", "USERDATA/", "@home/"] {
             let mut from = 0;
             while let Some(i) = s[from..].find(pre) {
                 let st = from + i + pre.len();
@@ -483,17 +778,28 @@ impl Collector {
                 // but for the homes of systems whose /home is a link:
                 // ostree's /var/home (Silverblue, Kinoite, Bazzite) and
                 // FreeBSD 13's /usr/home, themselves where a path starts
-                // (RustAudit1 HD4-01).
+                // (RustAudit1 HD4-01); illumos's /export/home, one below
+                // /mnt or in a pool there, and one in a btrfs subvolume
+                // (@system/home).  "@home" is a subvolume's whole name.
                 let head = &s[..from + i];
-                let path_char = |c: char| c.is_alphanumeric() || "/_-.".contains(c);
-                let linked_home = ["/var", "/usr"].iter().any(|p| {
-                    head.strip_suffix(p)
-                        .is_some_and(|h| !h.chars().next_back().is_some_and(path_char))
-                });
-                if pre == "/home/"
-                    && head.chars().next_back().is_some_and(path_char)
-                    && !linked_home
-                {
+                let path_char = |c: char| c.is_alphanumeric() || "/_-.@".contains(c);
+                let path = &head[head
+                    .char_indices()
+                    .rev()
+                    .take_while(|&(_, c)| path_char(c))
+                    .last()
+                    .map_or(head.len(), |(i, _)| i)..];
+                let home = match pre {
+                    "/home/" => {
+                        ["", "/var", "/usr", "/export", "/mnt"].contains(&path)
+                            || path.ends_with('@')
+                            || path.strip_prefix("/mnt/").is_some_and(|p| !p.contains('/'))
+                            || path.rsplit('/').next().is_some_and(|p| p.starts_with('@'))
+                    }
+                    "@home/" => !head.ends_with(char::is_alphanumeric),
+                    _ => true,
+                };
+                if !home {
                     from = st;
                     continue;
                 }

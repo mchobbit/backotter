@@ -264,8 +264,10 @@ fn staying(v: &Value) -> BTreeMap<String, String> {
 /// one of the devices of the btrfs built on it, as an ordinary btrfs has
 /// them: the restore makes that.  `merged_seeds` keeps what they were.  A
 /// layout with none, or done already, stays as it is, but for its
-/// `mounted_lines`.
+/// `mounted_lines` and what `btrfs_load_makes` takes out: a raw copy of a
+/// seed is no second btrfs of its UUID.
 pub(crate) fn merged(v: &mut Value) {
+    super::layout::btrfs_load_makes(v);
     mounted_lines(v);
     let fss = v.arr_at(&["storage", "btrfs"]).to_vec();
     if fss.iter().all(|f| seeds(f, "seeds").is_empty()) {
@@ -438,12 +440,21 @@ pub(super) fn reformatted(v: &Value, c: &Change) -> Option<Value> {
 /// An fstab line of a btrfs by a name (LABEL=) that several have resolves to
 /// the one the source had mounted there: a dump by a bko-holt from before
 /// 2026-12-24 took the first with it, which is the seed's device where a
-/// btrfs is built on one, and the files would go there.
+/// btrfs is built on one, and the files would go there.  Not a line that
+/// resolves to a raw volume (a snapshot's or a clone's) or to a thin pool's
+/// own device: load refuses such a dump (commands.rs, `mount`).
 fn mounted_lines(v: &mut Value) {
+    let raw = super::layout::raw_device_names(v);
+    let copy = |d: &str| {
+        raw.iter().any(|r| r == d)
+            || v.arr_at(&["storage", "dm_devices"])
+                .iter()
+                .any(|x| x.get_str("name") == Some(d) && super::layout::thin_pool_own(v, x))
+    };
     let at: Vec<Option<String>> = v
         .arr_at(&["storage", "fstab"])
         .iter()
-        .map(|e| mounted_at(v, &s(e, "file")?))
+        .map(|e| mounted_at(v, &s(e, "file")?).filter(|_| !e.get_str("resolves_to").is_some_and(copy)))
         .collect();
     let Some(Value::Arr(a)) = v.at_mut(&["storage", "fstab"]) else {
         return;

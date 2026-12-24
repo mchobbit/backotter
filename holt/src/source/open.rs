@@ -12,6 +12,7 @@ use super::state::{State, Step};
 use crate::json::{Obj, Value};
 use crate::parttable::{TRIGGER, Unshown};
 use crate::sys::{dm_escaped, safe_dev_name, safe_luks_name};
+use crate::zfs_text;
 use std::collections::{BTreeMap, BTreeSet};
 use std::fmt::Write as _;
 
@@ -25,6 +26,9 @@ pub(super) use extra::{MASK_RE, SHARED_NAME_RE, esp_masks, shared_lib_names};
 /// An md array being put together: its UUID, its members with their event
 /// counts, and the first member's `mdadm --examine --export`.
 type MdGroup = (String, Vec<(String, u64)>, BTreeMap<String, String>);
+
+/// The pools whose bootfs can't be read, each with why.
+type Unread = Vec<(String, String)>;
 
 /// The way out of two LVs of one volume group that hold the same: no disk to
 /// disconnect, and `source open` activates both but for LVM's own mark.
@@ -106,6 +110,14 @@ fn refuse_dev<T>(code: &'static str, dev: &str, text: impl Into<String>) -> R<T>
         text: text.into(),
         dev: Some(dev.to_string()),
     })
+}
+
+/// Why fstab's mount point AT isn't one to mount on (`safe_target`).
+fn no_mount_point(at: &str) -> String {
+    if at.contains(char::REPLACEMENT_CHARACTER) {
+        return format!("fstab: {at}: a mount point whose name isn't UTF-8 isn't handled yet");
+    }
+    format!("fstab: {at} isn't a directory in the installed system (or goes through a link)")
 }
 
 /// The filesystem types a root is looked for on, besides btrfs and ZFS.
@@ -281,6 +293,7 @@ struct MdOpen {
 
 #[derive(Debug, Clone)]
 struct LuksOpen {
+    dev: String,
     name: String,
     uuid: String,
     /// `luks-UUID`: its name when the installed system's isn't known.
@@ -525,17 +538,41 @@ impl<'a> Opener<'a> {
     }
 
     /// STEP recorded, then ARGV run; when it fails, whatever it left is
-    /// undone and the record dropped, and its output given back.
-    #[allow(clippy::needless_pass_by_value)]
+    /// undone (`undo_failed`), and its output given back.  A name that is
+    /// in use here already is the rescue system's own, never to be undone:
+    /// a mapping of that name isn't made, and an array's step goes by its
+    /// members only.
     fn act(&mut self, step: Step, argv: &[&str]) -> R<Result<Out, Out>> {
+        let step = match step {
+            Step::Dm { name } if close::name_there(self.h, &name) => {
+                return Ok(Err(Out::fail(1, &close::name_taken(&name))));
+            }
+            Step::Md { dev, members } if self.h.lexists(&dev) => Step::Md {
+                dev: String::new(),
+                members,
+            },
+            s => s,
+        };
         self.record(step.clone())?;
         let out = self.h.run(argv);
         if out.ok() {
             return Ok(Ok(out));
         }
-        let _ = close::undo(self.h, &step);
-        self.unrecord(&step);
+        self.undo_failed(&step);
         Ok(Err(out))
+    }
+
+    /// What STEP's failed command left, undone, and the record dropped.
+    /// When that can't be undone the record stays: the close tries it
+    /// again, and keeps the disks read-only until it's gone.
+    fn undo_failed(&mut self, step: &Step) {
+        match close::undo(self.h, step) {
+            // (A guard or a scan that failed left nothing to undo.)
+            Err(e) if !matches!(step, Step::SetRo { .. } | Step::BtrfsScan) => self.note(format!(
+                "a failed step left something open, to be closed with the rest: {e}"
+            )),
+            _ => self.unrecord(step),
+        }
     }
 
     fn cmd(&self, argv: &[&str]) -> Out {
@@ -817,6 +854,18 @@ impl<'a> Opener<'a> {
             return refuse(
                 "altroot_unsafe",
                 format!("{} isn't a directory", self.o.altroot),
+            );
+        }
+        // The tree's mounts are looked for by the altroot's name, and the
+        // kernel lists them by its real path.
+        if let Some(real) = self
+            .h
+            .realpath(&self.o.altroot)
+            .filter(|r| *r != self.o.altroot)
+        {
+            return refuse(
+                "altroot_unsafe",
+                format!("{} is really {real}: give --altroot {real}", self.o.altroot),
             );
         }
         if is_mounted(self.h, &self.o.altroot) {
@@ -1642,6 +1691,9 @@ impl<'a> Opener<'a> {
                 format!("{name:?} can't be a mapping's name"),
             );
         }
+        if close::name_there(self.h, name) {
+            return refuse_dev("in_use", dev, close::name_taken(name));
+        }
         let step = Step::Luks {
             name: name.to_string(),
         };
@@ -1666,8 +1718,7 @@ impl<'a> Opener<'a> {
             why = o.why();
         }
         let Some((i, kn)) = opened else {
-            let _ = close::undo(self.h, &step);
-            self.unrecord(&step);
+            self.undo_failed(&step);
             return refuse_dev(
                 "no_key",
                 dev,
@@ -1703,9 +1754,16 @@ impl<'a> Opener<'a> {
                 d.uuid.clone()
             };
             self.d5(&d.name, &d.fsver, &format!("/dev/disk/by-uuid/{uuid}"))?;
-            if let Some((a, _)) = found.iter().find(|(_, u)| *u == uuid) {
+            // (The other one may be open already: it was on a disk, this one
+            // is on an LV.)
+            let open = self.luks_open.iter().map(|l| (&l.dev, &l.uuid));
+            let before = found.iter().map(|(b, u)| (&b.name, u));
+            if let Some((a, _)) = open
+                .chain(before)
+                .find(|(_, u)| norm_uuid(u) == norm_uuid(&uuid))
+            {
                 let what = format!("LUKS volume ({uuid})");
-                return Err(self.twice("luks_unhandled", &a.name, &d.name, &what));
+                return Err(self.twice("luks_unhandled", a, &d.name, &what));
             }
             found.push((d, uuid));
         }
@@ -1722,9 +1780,19 @@ impl<'a> Opener<'a> {
                 d.kname.clone(),
                 d.name.clone(),
             ];
+            if let Some(l) = self.luks_open.iter().find(|l| l.name == name) {
+                return refuse(
+                    "luks_unhandled",
+                    format!(
+                        "{} and {} would both be opened as {name}, a name from the installed system's crypttab or kernel command line: not opened; take one of them away and try again",
+                        l.dev, d.name
+                    ),
+                );
+            }
             let key = self.luks_open(&d.name, &name, &names)?;
             self.done.push(d.name.clone());
             self.luks_open.push(LuksOpen {
+                dev: d.name.clone(),
                 name: name.clone(),
                 uuid: norm_uuid(&uuid),
                 own: format!("luks-{uuid}"),
@@ -2775,7 +2843,35 @@ impl<'a> Opener<'a> {
                 ),
             );
         }
+        // The pools imported here already: never this open's to export.
+        let here = self.must("pool_import_failed", &["zpool", "list", "-H", "-o", "name"])?;
         for (i, p) in pools.iter().enumerate() {
+            // Both go into zpool's argv, the name into a path under /run
+            // too: a pool's ID is a number, and it is what is imported.
+            if !crate::sys::safe_pool_name(&p.name) {
+                return refuse_dev(
+                    "name_unsafe",
+                    &p.name,
+                    format!("pool {:?} isn't a name ZFS makes", p.name),
+                );
+            }
+            if !crate::sys::is_pool_id(&p.id) {
+                return refuse_dev(
+                    "name_unsafe",
+                    &p.name,
+                    format!("pool {}'s ID {:?} isn't a number", p.name, p.id),
+                );
+            }
+            if here.lines().any(|n| n == p.name) {
+                return refuse_dev(
+                    "pool_import_failed",
+                    &p.name,
+                    format!(
+                        "a pool named {0} is imported on this system already, so the disks' {0} can't be: export that one first (`zpool export`), or start from a rescue system without it",
+                        p.name
+                    ),
+                );
+            }
             if pools[..i].iter().any(|q| q.name == p.name) {
                 return refuse_dev(
                     "pool_import_failed",
@@ -2804,10 +2900,11 @@ impl<'a> Opener<'a> {
                 alt.as_str(),
             ];
             argv.extend(&dargs);
-            argv.push(if p.id.is_empty() { &p.name } else { &p.id });
+            argv.push(&p.id);
             if let Err(o) = self.act(
                 Step::Pool {
                     pool: p.name.clone(),
+                    id: p.id.clone(),
                 },
                 &argv,
             )? {
@@ -2922,6 +3019,42 @@ impl<'a> Opener<'a> {
         Ok(())
     }
 
+    /// DS's property PROP, whole, whatever text it holds.
+    fn zfs_value(&self, prop: &str, ds: &str) -> R<String> {
+        let v = self.must("zfs_failed", &["zfs", "get", "-H", "-o", "value", prop, ds])?;
+        Ok(v.strip_suffix('\n').unwrap_or(&v).to_string())
+    }
+
+    /// The pools' file systems, as `zfs list` has them: each one's name,
+    /// its PLAIN columns and its FREE ones.  Those are free text, which
+    /// whoever may set it on a dataset of his own (`zfs allow`) can make
+    /// read as another's row (`crate::zfs_text`): so they are listed by
+    /// themselves and told by the names, and what can't be told so is asked
+    /// for alone.
+    fn zfs_rows(&self, plain: &[&str], free: &[&str]) -> R<Vec<Vec<String>>> {
+        let list = |cols: &[&str]| {
+            let cols = format!("name,{}", cols.join(","));
+            let mut argv = vec!["zfs", "list", "-r", "-H", "-o", &cols, "-t", "filesystem"];
+            argv.extend(self.pools.iter().map(String::as_str));
+            self.must("zfs_failed", &argv)
+        };
+        let mut rows = parse::tab_rows(&list(plain)?);
+        rows.retain(|r| r.len() == plain.len() + 1);
+        let names: Vec<String> = rows.iter().map(|r| r[0].clone()).collect();
+        let text = list(free)?;
+        let recs = zfs_text::records(&text, &names, 1);
+        for ((row, name), rec) in rows.iter_mut().zip(&names).zip(recs) {
+            let told = rec
+                .map(|r| r.split('\t').map(str::to_string).collect::<Vec<_>>())
+                .filter(|v| v.len() == free.len());
+            row.extend(match told {
+                Some(v) => v,
+                None => free.iter().map(|c| self.zfs_value(c, name)).collect::<R<_>>()?,
+            });
+        }
+        Ok(rows)
+    }
+
     fn zfs_keys(&mut self) -> R<()> {
         let mut argv = vec![
             "zfs",
@@ -2931,7 +3064,7 @@ impl<'a> Opener<'a> {
             "-p",
             "-o",
             "name,property,value",
-            "encryptionroot,keystatus,keyformat,keylocation",
+            "encryptionroot,keystatus",
             "-t",
             "filesystem,volume",
         ];
@@ -2943,7 +3076,8 @@ impl<'a> Opener<'a> {
             if g("encryptionroot") != ds || g("keystatus") != "unavailable" {
                 continue;
             }
-            let kl = g("keylocation");
+            // (Free text: asked for alone, not among the others.)
+            let kl = self.zfs_value("keylocation", &ds)?;
             let key = if let Some(path) = kl
                 .strip_prefix("file://")
                 .filter(|p| p.starts_with("/run/keystore/") && self.h.lexists(p))
@@ -3513,7 +3647,7 @@ impl<'a> Opener<'a> {
     /// The datasets to look for the root in: each pool's bootfs, else those
     /// mounted at /.  And the pools whose bootfs can't be read, with why:
     /// each dataset of theirs that it may name is among the first.
-    fn zfs_root_candidates(&self) -> (Vec<String>, Vec<(String, String)>) {
+    fn zfs_root_candidates(&self) -> R<(Vec<String>, Unread)> {
         let mut c = Vec::new();
         let mut unread = Vec::new();
         for p in &self.pools {
@@ -3528,27 +3662,17 @@ impl<'a> Opener<'a> {
             }
         }
         if self.pools.is_empty() || (!c.is_empty() && unread.is_empty()) {
-            return (c, unread);
+            return Ok((c, unread));
         }
         let named = !c.is_empty();
-        let mut argv = vec![
-            "zfs",
-            "list",
-            "-r",
-            "-H",
-            "-o",
-            "name,mountpoint,canmount,org.zfsbootmenu:active",
-            "-t",
-            "filesystem",
-        ];
-        argv.extend(self.pools.iter().map(String::as_str));
+        let rows = self.zfs_rows(&["canmount"], &["mountpoint", crate::zfs_be::ZBM_ACTIVE])?;
         let mut on = Vec::new();
         let mut maybe = Vec::new();
-        for r in parse::tab_rows(&self.cmd(&argv).stdout) {
-            let [ds, mp, cm, act] = r.as_slice() else {
+        for r in &rows {
+            let [ds, cm, mp, act] = r.as_slice() else {
                 continue;
             };
-            let at_root = *mp == self.o.altroot || mp == "/";
+            let at_root = mp == "/" || crate::mounts::mount_point(mp) == self.o.altroot;
             let pool = ds.split('/').next().unwrap_or_default();
             if unread.iter().any(|(p, _)| p == pool) {
                 if (at_root || mp == "legacy") && cm != "off" {
@@ -3565,7 +3689,7 @@ impl<'a> Opener<'a> {
         // boot (canmount=on), the others being noauto.
         let mut c = if on.is_empty() { c } else { on };
         c.extend(maybe);
-        (c, unread)
+        Ok((c, unread))
     }
 
     fn zfs_mount_argv<'s>(ds: &'s str, legacy: bool, at: &'s str) -> Vec<&'s str> {
@@ -3580,13 +3704,19 @@ impl<'a> Opener<'a> {
     fn find_root(&mut self) -> R<Root> {
         let mut cands: Vec<(Root, String)> = Vec::new();
         let alt = self.o.altroot.clone();
-        let (datasets, unread) = self.zfs_root_candidates();
+        let (datasets, unread) = self.zfs_root_candidates()?;
         for ds in datasets {
-            let legacy = self
-                .cmd(&["zfs", "get", "-H", "-o", "value", "mountpoint", &ds])
-                .stdout
-                .trim()
-                == "legacy";
+            let got = self.cmd(&["zfs", "get", "-H", "-o", "value", "mountpoint", &ds]);
+            let mp = got.stdout.trim();
+            // zfs mount would leave the altroot (`safe_target` sees to the
+            // other datasets).
+            if mp.split('/').any(|c| c == "..") {
+                self.note(format!(
+                    "ZFS {ds}'s mount point {mp} has a .. part: not mounted to look"
+                ));
+                continue;
+            }
+            let legacy = mp == "legacy";
             let argv: Vec<String> = Self::zfs_mount_argv(&ds, legacy, &alt)
                 .iter()
                 .map(ToString::to_string)
@@ -4359,6 +4489,50 @@ impl<'a> Opener<'a> {
         "etc/fstab".into()
     }
 
+    /// That REL of the installed system, a file that is there, can't be
+    /// read, and why, so that WHAT it tells isn't known.
+    pub(super) fn unreadable_config(&self, rel: &str, what: &str) -> Option<String> {
+        let path = self
+            .view_path(rel)
+            .unwrap_or_else(|| self.in_root(&self.o.altroot, rel))?;
+        let why = self.h.unreadable(&path)?;
+        Some(format!(
+            "/{rel} of the installed system can't be read ({why}), so {what} can't be told"
+        ))
+    }
+
+    /// The installed system's own files that say what it mounts and how its
+    /// volumes are named, read later as empty when they can't be read: one
+    /// that is there and can't be is refused, a note with --allow-uncovered.
+    /// To be asked when /etc's layers and /var (`ABRoot`'s fstab) are there.
+    fn check_configs(&mut self, root: &Root) -> R<()> {
+        let arrays = "the names of its RAID arrays";
+        let own = self.fstab_path(root);
+        let debian = "etc/mdadm/mdadm.conf";
+        let mut files = vec![
+            (own.as_str(), "what it mounts"),
+            ("etc/crypttab", "the names of its encrypted volumes"),
+            (debian, arrays),
+        ];
+        // Read only without the other (`read_names`).
+        if self.read_in(&self.o.altroot, debian).is_none() {
+            files.push(("etc/mdadm.conf", arrays));
+        }
+        for (rel, what) in files {
+            let Some(text) = self.unreadable_config(rel, what) else {
+                continue;
+            };
+            if !self.o.allow_uncovered {
+                return refuse(
+                    "config_unreadable",
+                    format!("{text} (--allow-uncovered goes on without it)"),
+                );
+            }
+            self.note(format!("WARNING: {text}: taken as empty"));
+        }
+        Ok(())
+    }
+
     fn mount_root(&mut self, root: &Root) -> R<()> {
         self.mounted = Some(root.clone());
         let alt = self.o.altroot.clone();
@@ -4477,7 +4651,7 @@ impl<'a> Opener<'a> {
                 )?;
             }
         }
-        Ok(())
+        self.check_configs(root)
     }
 
     fn unmount_last(&mut self, target: &str) -> R<()> {
@@ -4550,6 +4724,7 @@ impl<'a> Opener<'a> {
             if d.fstype != "crypto_LUKS" {
                 continue;
             }
+            self.kernel_name_note(&format!("crypttab: {}", e.name), &e.device, &d);
             if Self::usable(&e.name) {
                 mapped.insert(norm_uuid(&d.uuid), e.name.clone());
             } else {
@@ -5469,9 +5644,7 @@ impl<'a> Opener<'a> {
         let probe = self.probe_dir();
         let (mut out, mut limine) = (Vec::new(), Vec::new());
         for e in crate::mounts::parse_fstab(&fstab) {
-            // mount takes `/boot/` for /boot.
-            let at = e.file.trim_end_matches('/');
-            if !matches!(at, "/boot" | "/efi" | "/boot/efi") {
+            if !matches!(e.file.as_str(), "/boot" | "/efi" | "/boot/efi") {
                 continue;
             }
             let Some(d) = self.resolve_spec(&e.spec) else {
@@ -5601,6 +5774,71 @@ impl<'a> Opener<'a> {
             .cloned()
     }
 
+    /// open-5: fstab's or crypttab's SPEC (for WHAT: "fstab: /srv/a"), a
+    /// disk's kernel name, is read in this system's numbering of the disks,
+    /// which the installed system's need not be: said, with the disk it
+    /// took (a full restore puts each filesystem back where it was read
+    /// from, but the backup's paths may be another disk's).
+    fn kernel_name_note(&mut self, what: &str, spec: &str, d: &Dev) {
+        if !crate::load::misread::kernel_disk_name(spec) {
+            return;
+        }
+        let serial = self
+            .devs
+            .iter()
+            .filter(|x| x.ty == "disk" && x.children.contains(&d.name))
+            .flat_map(|x| self.serials(x))
+            .next()
+            .map_or_else(String::new, |s| format!(", on the disk with serial {s}"));
+        self.note(format!(
+            "{what} names {spec}, a kernel name, read as this system numbers the disks ({}{serial}); the installed system may number them otherwise, so check that this is the device it means (UUID=, LABEL= or PARTUUID= don't depend on the numbering)",
+            d.name
+        ));
+    }
+
+    /// open-5: fstab's `/` line, by a disk's kernel name (SPEC), names
+    /// another device than the one the root was found on: this system
+    /// numbers the disks otherwise than the installed one, and the dump
+    /// would record / as that device's, so a restore would mount another
+    /// filesystem at /.  Refused; there is no way past but fstab by UUID=.
+    fn root_line(&self, spec: &str, root: &Root) -> R<()> {
+        if !crate::load::misread::kernel_disk_name(spec) {
+            return Ok(());
+        }
+        let (dev, uuid) = match &root.at {
+            RootAt::Dev { dev, .. } => (
+                dev.clone(),
+                self.dev(dev).map(|d| d.uuid.clone()).unwrap_or_default(),
+            ),
+            RootAt::Btrfs { dev, uuid, .. } => (dev.clone(), uuid.clone()),
+            RootAt::Zfs { .. } => return Ok(()),
+        };
+        // A name no device has here is no device: the dump resolves it to
+        // nothing, and load mounts / from what was mounted there.
+        let named = match self.resolve_spec(spec) {
+            Some(d) => d.name,
+            None => match self.h.realpath(spec) {
+                Some(r) => r,
+                None => return Ok(()),
+            },
+        };
+        let same = named == dev
+            || (!uuid.is_empty()
+                && self
+                    .dev(&named)
+                    .is_some_and(|d| norm_uuid(&d.uuid) == norm_uuid(&uuid)));
+        if same {
+            return Ok(());
+        }
+        refuse_dev(
+            "root_line_elsewhere",
+            spec,
+            format!(
+                "fstab mounts / from {spec}, which is {named} as this system numbers the disks, but the installed system's root is on {dev}: the disks are numbered otherwise here, and the backup would record / on the wrong device; change fstab's / line to UUID= (or LABEL=, PARTUUID=) on the installed system, then back up again"
+            ),
+        )
+    }
+
     // the rest of the tree ---------------------------------------------------
 
     /// Whether every directory on the way to TARGET (absolute, in the
@@ -5642,24 +5880,12 @@ impl<'a> Opener<'a> {
             RootAt::Zfs { dataset, .. } => dataset.clone(),
             _ => String::new(),
         };
-        let mut argv = vec![
-            "zfs",
-            "list",
-            "-r",
-            "-H",
-            "-o",
-            "name,canmount,mountpoint,keystatus,mounted",
-            "-t",
-            "filesystem",
-        ];
-        let pools = self.pools.clone();
-        argv.extend(pools.iter().map(String::as_str));
-        let mut rows = parse::tab_rows(&self.must("zfs_failed", &argv)?);
+        let mut rows = self.zfs_rows(&["canmount", "keystatus", "mounted"], &["mountpoint"])?;
         // ZFS keeps a mountpoint's extra slashes, the kernel doesn't.
-        for mp in rows.iter_mut().filter_map(|r| r.get_mut(2)) {
+        for mp in rows.iter_mut().filter_map(|r| r.get_mut(4)) {
             *mp = crate::mounts::mount_point(mp);
         }
-        rows.sort_by(|a, b| a.get(2).cmp(&b.get(2)));
+        rows.sort_by(|a, b| a.get(4).cmp(&b.get(4)));
         // The other boot environments (another dataset at / that can be
         // mounted): neither they nor their children (the HOWTO layout's
         // ROOT/ubuntu_X/var/lib) are the installed system's.  A canmount=off
@@ -5674,12 +5900,12 @@ impl<'a> Opener<'a> {
                 r.first()
                     .is_some_and(|d| *d != root_ds && !(root_ds.starts_with(&format!("{d}/"))))
                     && r.get(1).is_some_and(|c| c != "off")
-                    && r.get(2).is_some_and(|m| *m == alt || m == "/")
+                    && r.get(4).is_some_and(|m| *m == alt || m == "/")
             })
             .filter_map(|r| r.first().cloned())
             .collect();
         for r in rows {
-            let [ds, cm, mp, ks, mounted] = r.as_slice() else {
+            let [ds, cm, ks, mounted, mp] = r.as_slice() else {
                 continue;
             };
             if *ds == root_ds {
@@ -6045,6 +6271,9 @@ impl<'a> Opener<'a> {
                 Item::Line(e) => e,
             };
             let opts: Vec<&str> = e.options.split(',').collect();
+            if e.file == "/" {
+                self.root_line(&e.spec, root)?;
+            }
             if e.file == "/" || e.file == "none" || !e.file.starts_with('/') {
                 continue;
             }
@@ -6081,14 +6310,7 @@ impl<'a> Opener<'a> {
                     );
                 }
                 if !self.safe_target(&e.file) {
-                    return refuse_dev(
-                        "target_unsafe",
-                        &e.spec,
-                        format!(
-                            "fstab: {} isn't a directory in the installed system (or goes through a link)",
-                            e.file
-                        ),
-                    );
+                    return refuse_dev("target_unsafe", &e.spec, no_mount_point(&e.file));
                 }
                 self.mount_at(
                     "mount_failed",
@@ -6187,6 +6409,7 @@ impl<'a> Opener<'a> {
                 };
                 return refuse_dev(code, &e.spec, why);
             };
+            self.kernel_name_note(&format!("fstab: {}", e.file), &e.spec, &d);
             if d.name == root_dev {
                 self.note(format!(
                     "fstab: {} is the root's own device: not mounted again",
@@ -6240,14 +6463,7 @@ impl<'a> Opener<'a> {
                 continue;
             }
             if !self.safe_target(&e.file) {
-                return refuse_dev(
-                    "target_unsafe",
-                    &d.name,
-                    format!(
-                        "fstab: {} isn't a directory in the installed system (or goes through a link)",
-                        e.file
-                    ),
-                );
+                return refuse_dev("target_unsafe", &d.name, no_mount_point(&e.file));
             }
             let fat = if fstype == "vfat" {
                 self.fat_defaults(&alt)

@@ -604,7 +604,9 @@ noted; 7 is moot after step 0):
   is there (`boot.zimaos.data.log`), as GNOME OS records
   `restored_marker_present`. load refuses an offline dump without it (or
   one that couldn't read p8), so the gate always opens after a complete
-  restore; an empty MACHINE_ID alone is no longer refused.
+  restore; an empty MACHINE_ID alone is no longer refused. The dump says
+  either case at its end, in `restore_refused` (`data_unread`,
+  `data_no_log`).
 - **MACHINE_ID in bug reports.** boot.zimaos.boot.grubenv also has
   `machine_id`, the key the redactor learns machine ids by, so a redacted
   dump has no MACHINE_ID (grubenv's or the command line's).
@@ -630,8 +632,9 @@ noted; 7 is moot after step 0):
   `--leave-out-disk`, which bko-rescue and bko-stick-restore offer (or the
   dump is made with `--only-disk`). `--leave-out-disk` works on ZimaOS since
   2026-12-23: before, the problem named it and load refused it. A disk with
-  a ZFS pool's vdev can't be left out, on ZimaOS as on the other systems
-  (steamos.md).
+  a ZFS pool's label in the dump can't be left out, on ZimaOS as on the
+  other systems (steamos.md); a pool in a LUKS container on it, or over an
+  older table, goes with it.
 
 ## Open questions
 

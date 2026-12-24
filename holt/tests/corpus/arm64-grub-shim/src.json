@@ -449,11 +449,12 @@
       "words": [
         "BOOT_IMAGE=/boot/vmlinuz-6.12.57+deb13-arm64",
         "root=UUID=10111213-1415-1617-1819-1a1b1c1d1e1f",
-        "ro\n"
+        "ro"
       ],
       "storage": {
         "BOOT_IMAGE": "/boot/vmlinuz-6.12.57+deb13-arm64",
-        "root": "UUID=10111213-1415-1617-1819-1a1b1c1d1e1f"
+        "root": "UUID=10111213-1415-1617-1819-1a1b1c1d1e1f",
+        "ro": ""
       }
     },
     "kernel_cmdline_file": null,
@@ -471,7 +472,8 @@
       "initramfs-tools": "0.148.3",
       "grub-efi-arm64-bin": "2.12-9+deb13u2",
       "linux-image-arm64": "6.12.57-1"
-    }
+    },
+    "package_db": "dpkg"
   },
   "keyboard": {
     "console": null,

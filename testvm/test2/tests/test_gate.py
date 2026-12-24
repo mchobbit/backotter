@@ -225,10 +225,12 @@ class LayersJson(unittest.TestCase):
             row = {"inputs": r.inputs, "groups": r.groups, "key": r.key}
             # gate:holt keys every file of holt/** but the corpus (~110 B each), and the corpus
             # (309 files, 2026-11-27, two or so a guest) and the tests' fixtures as one tree: input each,
-            # so a dump or a finding added grows no row: its budget is larger.  gate:selftest's unit tests and fixtures are two tree:
+            # so a dump or a finding added grows no row: its budget is larger (44 KiB since J's merge of
+            # top-20 and the 12-14 audit, 2026-12-23: 388 files took 41372 B, the whole row below
+            # 50347; each side alone was just under 40 KiB).  gate:selftest's unit tests and fixtures are two tree:
             # inputs, so a test added grows no row (6.9 KiB, 2026-11-19; one input a file took 40
             # KiB).  Each whole row, at the most fails a row holds, still fits a ledger line.
-            budget = 40 * 1024 if cell == "gate:holt" else 24 * 1024
+            budget = 44 * 1024 if cell == "gate:holt" else 24 * 1024
             self.assertLess(len(canonical(row)), budget, f"{cell}: its inputs alone take {len(canonical(row))} B")
             if cell in ("gate:selftest", "gate:holt"):
                 o = gate.Outcome({n: "FAIL" for n in gate.layer_entry(self.layers, "holt")["needs"]}
@@ -278,6 +280,11 @@ class LayersJson(unittest.TestCase):
         # tests, one tree: input
         self.assertTrue(h.get("tree:testvm/backshot2/**", "").startswith("dir:"))
         self.assertEqual([n for n in h if n.startswith("testvm/backshot2/")], [])
+        # and, since 2026-12-22, those of the stick stacks' harness, vm-store, RescueGrind1, the
+        # OtterGrind tools and judge.py; stick/, whose scripts the tests run, read and lint, is one too
+        for tree in ("testvm/realworld/**", "testvm/store/**", "testvm/rescuegrind/**", "testvm/ottergrind/**",
+                     "testvm/holttest1d/**", "stick/**"):
+            self.assertTrue(h.get("tree:" + tree, "").startswith("dir:"), tree)
         self.assertIn("testvm/test2/stic/check-manifests.py", h)         # ?testvm/test2/*/*.py's other hits
         self.assertIn("testvm/test2/t2lib/plan.py", h)
 

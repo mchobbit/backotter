@@ -240,6 +240,58 @@ class Rules(unittest.TestCase):
         self.assertIn("haiku", str(c.exception))
         self.assertIn("+img panel", str(c.exception))
 
+    def test_a_skipped_panel_is_refused_and_the_way_on_named(self):
+        """A parent's proof may have skipped its panel (test_img_round.py's
+        test_panel_not_needed_is_proven); a release's may not (test2.md: "A release requires the
+        panel")."""
+        g, rows, pvs = publish_world()
+        s = pvs["haiku"]["test"]["sha256"]
+        others = [r for r in rows if r["cell"] != "img:haiku"]
+        skipped = TR.pass_row("haiku", s, panel={"result": "none", "needed": False})
+        with self.assertRaises(P.Refused) as c:
+            self.choose(g, others + [skipped])
+        self.assertIn("haiku (cinqcent: not proven (C4): its restore test (the +img panel) was skipped as not needed, "
+                      "and a release needs it passed: testvm/test2/t2 ImgTest2 haiku release --hosts cinqcent,copland tests it",
+                      str(c.exception))
+        self.assertNotIn("linux (", str(c.exception))
+        # Another image on copland: the command keeps to the refused one's holders, each to its own.
+        g["copland"]["facts"]["images"]["haiku"]["test_sha256"] = "9" * 64
+        g["copland"]["facts"]["images"]["haiku"]["provenance"] = dict(
+            pvs["haiku"], test=dict(pvs["haiku"]["test"], sha256="9" * 64))
+        with self.assertRaises(P.Refused) as c:
+            self.choose(g, others + [skipped])
+        self.assertIn("release --hosts cinqcent tests it", str(c.exception))
+        self.assertIn("release --hosts copland tests it", str(c.exception))
+        g, _, _ = publish_world()
+        # The panel run later on the same image proves it, and a later row that skipped it takes nothing back.
+        later = TR.pass_row("haiku", s, t="2026-11-26T13:00:00Z")
+        again = TR.pass_row("haiku", s, panel={"result": "none", "needed": False}, t="2026-11-26T14:00:00Z")
+        h, e = self.choose(g, others + [skipped, later, again])
+        self.assertEqual(e["haiku"]["proof"], "ImgTest2 PASS 2026-11-26T13:00:00Z (chopin), its +img panel passed")
+
+    def test_illumos_is_sent_to_a_big_host(self):
+        """Its panel's oi2610 can't run on a small one: the command alone would never prove the image."""
+        g, rows, pvs = publish_world()
+        rows = [r for r in rows if r["cell"] != "img:illumos"] + \
+            [TR.pass_row("illumos", pvs["illumos"]["test"]["sha256"], panel={"result": "none", "needed": False})]
+        with self.assertRaises(P.Refused) as c:
+            self.choose(g, rows, host="copland")
+        self.assertIn("illumos release --hosts copland,cinqcent tests it)", str(c.exception))
+        g["cinqcent"]["facts"]["images"] = {}
+        with self.assertRaises(P.Refused) as c:
+            self.choose(g, rows, plats=["illumos"])
+        self.assertIn("illumos release --hosts copland tests it, with one of chopin, cinqcent added that holds this image "
+                      "too (img-xcopy.sh): oi2610 needs a big host", str(c.exception))
+
+    def test_every_platform_has_a_panel_to_pass(self):
+        # (So the command a refusal names can prove any of them.)
+        with open(os.path.join(T2, "classes.json"), encoding="utf-8") as f:
+            panels = json.load(f)["holt"]["img_panel"]
+        for p in P.PLATFORMS:
+            with self.subTest(platform=p):
+                self.assertTrue(panels[p].get("guests"))
+                self.assertFalse(panels[p].get("blocked"))
+
     def test_a_set_past_the_cadence_is_refused_naming_the_platform(self):
         g, rows, pvs = publish_world()
         old = TR.provenance("dragonfly", TR.dig("dragonfly"), epoch="2026-11-01")

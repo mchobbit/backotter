@@ -7,6 +7,7 @@ one's documents do (holt-json.md, bko-holt-source); lsblk is a fake; nothing
 here can reach a disk.  Everything runs anywhere with bash (3.2 too) and
 python3."""
 
+import fnmatch
 import json
 import os
 import re
@@ -148,6 +149,13 @@ class Words(LibBase):
         self.assertIn("opens only with this machine's own key", self.say("luks_machine_only", "/dev/vda3", "x"))
         self.assertIn("won't start without forcing it", self.say("needs_force", "/dev/md127", "x"))
         self.assertIn("refused (zfs_failed): boom", self.say("zfs_failed", "rpool", "boom"))
+
+    def test_an_unreadable_config_names_no_option_the_stick_hasnt(self):
+        self.assertEqual(self.say("config_unreadable", "-", "/etc/fstab of the installed system can't be read (Input/output "
+                                  "error (os error 5)), so what it mounts can't be told (--allow-uncovered goes on without it)"),
+                         "/etc/fstab of the installed system can't be read (Input/output error (os error 5)), so what it "
+                         "mounts can't be told; repair that file on the installed system, or check its disk, then run "
+                         "bko-stick-backup again")
 
     def test_no_dev(self):
         self.assertEqual(self.say("uncovered", "-", "the installed system doesn't mount /dev/vdb1, so it wouldn't be "
@@ -381,6 +389,100 @@ class Unreadable(LibBase):
             "/etc\tsaved without its metadata: its extended attributes couldn't be listed: Permission denied",
             f"{self.t}\tsaved without its metadata: its extended attributes couldn't be listed: Input/output error"])
 
+    def warned(self, lines, snippet):
+        (self.t / "work" / "warnings.txt").write_text("".join("\t".join(x) + "\n" for x in lines))
+        t = SCRIPT.read_text()
+        fns = "".join(function(t, n) for n in ("partial_words", "partial_list", "partial_rest", "restore_words", "restore_whys", "show_warnings", "finish"))
+        r = self.run_bash(snippet, extra=fns)
+        return r.returncode, r.stdout.split("REASON=")[0]
+
+    def test_warnings_on_the_confirm_screen(self):
+        self.assertEqual(self.warned([("kept", "keep it")], "show_warnings"), (0, ""))
+        rc, out = self.warned([("refused", "no pools"), ("ask", "empty LV")] + [("warning", f"n{i}") for i in range(10)],
+                              "show_warnings")
+        lines = out.splitlines()
+        self.assertEqual(lines[:4], ["", "WARNING: a restore will REFUSE this backup as it is: no pools",
+                                     "WARNING: a restore will need a decision about this: empty LV", "Note: n0"])
+        self.assertEqual((len(lines), lines[-1]), (12, "... and 2 more: the whole list is in the log."))
+
+    FINISH = """OWN_MNT=no S0_PENDING=no ON_STICK=no HDR_DIR= STICK= PW= PW_OURS=no POWEROFF=no EXCL=() DEGRADED=()
+SNAP_ID=abc SNAP_CHECKED=yes LEFT_OUT=0 PARTIAL_UNNAMED=no LEFT=() GAPS=() RAW_DIRTY=no RESULT=PARTIAL
+sync() { :; }
+"""
+
+    def test_a_refused_restore_ends_partial(self):
+        for mark, kind, words in (("refused", "refused", "a restore will refuse this backup as it is"),
+                                  ("asks", "ask", "a restore will need a decision before it uses this backup")):
+            rc, out = self.warned([(kind, "no pools")], self.FINISH + f"PARTIAL=0 RESTORE={mark}; finish")
+            self.assertEqual(rc, 3, out)
+            self.assertIn(f"RESULT: PARTIAL: {words}:", out)
+            self.assertIn("no pools", out)
+            self.assertIn(f"tagged restore-{mark}", out)
+            self.assertNotIn("couldn't be read whole", out)
+            self.assertNotIn("Done: the backup is checked", out)
+            self.assertTrue(out.strip().splitlines()[-1].startswith(f"Done, but {words}"), out)
+
+    def test_unreadable_files_and_a_refused_restore(self):
+        (self.t / "work" / "unreadable.txt").write_text("/x\tleft out: I/O error\n")
+        rc, out = self.warned([("refused", "no pools")], self.FINISH + "PARTIAL=1 LEFT_OUT=1 RESTORE=refused; finish")
+        self.assertEqual((rc, out.count("RESULT: ")), (3, 1), out)
+        # (partial_list's sections, F6: what is left out under its heading.)
+        self.assertIn("Left out, NOT in the backup:", out)
+        self.assertIn("/x: I/O error", out)
+        self.assertIn("Also: a restore will refuse", out)
+
+    def test_a_failed_zfs_from_the_layout_to_the_result(self):
+        # What the dump marks when the system's zpool or zfs gave no answer,
+        # or a pool isn't imported (holt/src/report/zfs.rs), ends PARTIAL,
+        # never powered off; a layout without ZFS, or with one that answers,
+        # ends as before.
+        t = SCRIPT.read_text()
+        read = re.search(r'^"\$STOREPY" warnings "\$WORK/layout.json".*?^fi\n', t, re.M | re.S).group(0)
+        ends = re.search(r"^\[\[ \$PARTIAL -eq 0 && -z \$RESTORE \]\] \|\| RESULT=PARTIAL$", t, re.M).group(0)
+        fns = "".join(function(t, n) for n in ("restore_words", "restore_whys", "excl_text", "finish"))
+        fakes = 'die() { echo "DIED: $*"; exit 1; }\nsystemctl() { echo "systemctl $*"; }\n'
+        run = fakes + self.FINISH.replace("POWEROFF=no", "POWEROFF=yes").replace("RESULT=PARTIAL", "RESULT=PASS") + (
+            f"STACKED=no NO_IGNORE=0 LEFT_EMPTY=() NAME=BKOBACKUP STAMP=s MDIR= WROTE=yes ON_STICK=yes PARTIAL=0 RESTORE= STOREPY={BIN}/bko-store\n"
+            f"{read}{ends}\nfinish\n")
+        pool = {"imported_pools": [{"name": "rpool"}], "datasets": []}
+        lost = ["zpool status rpool failed: the pool's vdev tree isn't recorded",
+                "ZFS: the labels on sda4 have the pool tank in use, but `zpool list` failed",
+                "ZFS: the labels on sdb1 have the pool old exported, and it isn't imported here",
+                "ZFS: rpool/work is encrypted with the key of rpool/secure"]
+        for why, tools in [(w, pool) for w in lost] + [(None, None), (None, pool)]:
+            layout = {"storage": {"zfs": {"tools": tools}}, "warnings": ["something else"] + [why] * bool(why)}
+            if why:
+                layout["restore_refused"] = [{"text": why, "accept": None}]
+            (self.t / "work" / "layout.json").write_text(json.dumps(layout))
+            r = self.run_bash(run, extra=fns)
+            out, said = r.stdout.split("REASON=")[0], self.t / "work" / "RESULT"
+            self.assertTrue(said.exists(), r.stdout + r.stderr)
+            result = said.read_text()
+            said.unlink()
+            if why:
+                self.assertEqual((r.returncode, re.findall(r"RESULT: (\w+)", out)), (3, ["PARTIAL"]), out + r.stderr)
+                self.assertIn(why, out)
+                self.assertNotIn("systemctl", out)
+                self.assertEqual(result.splitlines()[0], "PARTIAL")
+                self.assertIn(f"\nrestore-refused\nit will refuse: {why}\n", result)
+            else:
+                self.assertEqual(r.returncode, 0, out + r.stderr)
+                self.assertIn("Done: the backup is checked.  You can shut down and remove the stick.\nsystemctl poweroff", out)
+                self.assertNotIn("refuse", out + result)
+                self.assertEqual(result.splitlines()[0], "PASS")
+
+    def test_bash_reads_the_script(self):
+        r = subprocess.run([BASH, "-n", str(SCRIPT)], capture_output=True, text=True, timeout=60)
+        self.assertEqual((r.returncode, r.stderr), (0, ""))
+
+    def test_warnings_come_before_the_first_write(self):
+        t = SCRIPT.read_text()
+        read, shown = t.index('"$STOREPY" warnings "$WORK/layout.json"'), t.index("    show_warnings\n} | tee")
+        self.assertLess(read, shown)
+        self.assertLess(shown, t.index("STEP=done RESULT=DRY"))
+        self.assertIn('for tg in "${DEGRADED[@]}" ${RESTORE:+"restore-$RESTORE"}; do opts+=(--tag "$tg")', t)
+        self.assertIn('[[ $PARTIAL -eq 0 && -z $RESTORE ]] || RESULT=PARTIAL', t)
+
     def dir_with_a_lost_file(self, listed):
         """$SRC/usr/bin holding ld.gold, ld.bfd and a subdir; a fake rustic-bko whose
         `ls --json SNAP:/usr/bin` answers LISTED (the snapshot's entries there)."""
@@ -434,10 +536,13 @@ class Unreadable(LibBase):
             parts = re.search(r"^    for part in ([a-z ]+); do$", text, re.M)
             self.assertTrue(parts, "the ESP/BE loop moved")
             used |= {"backup-" + x for x in parts.group(1).split()}
-        rm = re.search(r'^rm -f "\$RUN"/log/\{([a-z0-9,-]+)\}\.log$', text, re.M)
+        rm = re.search(r'^rm -f "\$RUN"/log/\{([a-z0-9,-]+)\}\.log((?: "\$RUN"/log/[a-z0-9*-]+\.log)*)$', text, re.M)
         self.assertTrue(rm, "the run's rm of its logs moved")
         self.assertIn("backup-be", used)
-        self.assertEqual(used - set(rm.group(1).split(",")), set())
+        # (And by a glob after the list: the raw volumes' backup-raw*.)
+        globs = re.findall(r'"\$RUN"/log/([a-z0-9*-]+)\.log', rm.group(2))
+        left = {u for u in used - set(rm.group(1).split(",")) if not any(fnmatch.fnmatchcase(u, g) for g in globs)}
+        self.assertEqual(left, set())
 
     def test_list_waits_for_the_snapshot(self):
         # The list is made once the run's snapshot is known, from it.
@@ -520,7 +625,7 @@ class EspCopies(LibBase):
         self.assertLess(t.index("save_rustic_log backup\n"), t.index('$(rlog "backup-$part")'))
         self.assertLess(t.index("merge --delete"), t.index("SNAP_ID=${NEW_SNAPS[0]}"))
         self.assertIn('opts+=(--tag "$tg"); SNAPOPTS+=(--tag "$tg")', t)
-        self.assertIn('SNAPOPTS+=(--tag "excluded:$p")', t)
+        self.assertIn('SNAPOPTS+=(--tag "excluded:$(tag_name "$p")")', t)
         self.assertIn('SNAPOPTS+=(--host "$SNAPHOST")', t)
         self.assertIn("esp_copies_dir", function(t, "open_stacked"))
         self.assertIn("be_copies_dir", function(t, "open_stacked"))
@@ -726,6 +831,9 @@ with open(os.path.join(t, "keys-seen"), "a") as f:
     f.write(json.dumps(contents) + "\n")
 base = {"format": "bko-holt-source", "action": "open", "closed": [], "close_problems": [], "degraded": [],
         "extra": [], "unmounted": [], "notes": [], "opened": []}
+if sc.get("cut"):
+    print(json.dumps(base)[:40], end="")
+    print("bko-holt: standard output: No space left on device (os error 28)", file=sys.stderr); sys.exit(1)
 if sc.get("refuse"):
     base.update(ok=False, refused=[sc["refuse"]])
     print(json.dumps(base)); sys.exit(1)
@@ -805,6 +913,11 @@ class Open(LibBase):
         r = self.open_it("")
         self.assertIn("REASON=/dev/vda2 wasn't shut down cleanly (its journal or log needs replaying); "
                       "boot the installed system and shut it down properly first", r.stdout)
+
+    def test_words_cut_short(self):
+        self.scenario(cut=True)
+        r = self.open_it("")
+        self.assertIn("REASON=bko-holt source open failed (exit 1): bko-holt: standard output: No space left on device", r.stdout)
 
     def test_refusal_without_a_dev(self):
         self.scenario(refuse={"code": "two_roots", "dev": None, "text": "want one installed system, found 2: a, b"})

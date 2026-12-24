@@ -41,6 +41,7 @@ mod guix;
 mod kali;
 mod kaos;
 mod kdelinux;
+mod kepttable;
 mod linuxlite;
 mod luks_keys;
 mod mageia;
@@ -76,6 +77,7 @@ mod unbacked;
 mod unshown;
 mod vanilla;
 mod wholedisk;
+mod wholeitself;
 mod zfs_root;
 mod zfsbootmenu;
 mod zimaos;
@@ -113,6 +115,30 @@ fn run_tz(t: &Tree, privileged: bool, runner: FakeRunner, sys_tz: Option<i32>) -
     // Redacted for a bug report, it still plans the same.
     if let Err(e) = crate::bugreport::check_plan(&v.pretty()) {
         panic!("redaction: {e}");
+    }
+    without_sizes(v)
+}
+
+/// The dump V without its marks of a filesystem bigger than its device
+/// (load/sizes.rs, whose own tests check them): most of the samples'
+/// superblocks say more than the small disks of these trees have.
+fn without_sizes(mut v: Value) -> Value {
+    let size = |m: Option<&str>| {
+        m.is_some_and(|m| {
+            m.contains(" bytes), bigger than ") && m.contains(": the dump is inconsistent (")
+        })
+    };
+    if let Some(Value::Arr(w)) = v.get_mut("warnings") {
+        w.retain(|m| !size(m.as_str()));
+    }
+    if let Value::Obj(kv) = &mut v {
+        kv.retain_mut(|(k, r)| match r {
+            Value::Arr(r) if k == "restore_refused" => {
+                r.retain(|m| !size(m.get_str("text")));
+                !r.is_empty()
+            }
+            _ => true,
+        });
     }
     v
 }
@@ -205,6 +231,17 @@ fn bios_btrfs() -> Tree {
         .file("/boot/initrd.img-6.12.48+deb13-amd64", "i")
         .file("/etc/default/grub", "GRUB_DEFAULT=0\nGRUB_TIMEOUT=5\nGRUB_CMDLINE_LINUX=\"console=ttyS0\"\n");
     t
+}
+
+/// An image system on which rpm, used as a tool, left a directory of its
+/// own: DUMP of T is as without it, with no word of rpm or of a refusal.
+fn stray_rpm_database(t: &Tree, dump: impl Fn(&Tree) -> Value) {
+    let without = dump(t);
+    t.dir("/var/lib/rpm");
+    let with = dump(t);
+    assert_eq!(with.at(&["boot", "packages_error"]), None);
+    assert_eq!(with.get("warnings"), without.get("warnings"));
+    assert_eq!(with.get("boot"), without.get("boot"));
 }
 
 /// What the btrfs tools answer in the `bios_btrfs` scenario.
@@ -430,11 +467,10 @@ fn zfs_root_tree() -> (Tree, FakeRunner) {
         .with("zpool list -H -o name", "rpool\n")
         .with("zpool get -H -p -o property,value,source all rpool", "size\t62277025792\t-\nashift\t12\tlocal\ncachefile\t/etc/zfs/zpool.cache\tlocal\nfree\t1\t-\nfeature@encryption\tenabled\tlocal\nfeature@async_destroy\tenabled\tlocal\nshort\n")
         .with(
-            "zfs list -H -p -t filesystem,volume -o name,type,used,available,referenced,mountpoint,canmount,mounted,encryption,encryptionroot,keyformat,keylocation,keystatus,origin,compression,recordsize,volsize,volblocksize,acltype,xattr,dnodesize,normalization,utf8only,casesensitivity,atime,relatime,copies,com.sun:auto-snapshot",
-            "rpool\tfilesystem\t1000\t2000\t96\t/\toff\tno\toff\t-\tnone\tnone\t-\t-\tlz4\t131072\t-\t-\tposix\tsa\tauto\tformD\ton\tsensitive\ton\ton\t1\t-\nrpool/ROOT/debian\tfilesystem\t900\t2000\t900\t/\tnoauto\tyes\toff\t-\tnone\tnone\t-\t-\tlz4\t131072\t-\t-\tposix\tsa\tauto\tformD\ton\tsensitive\ton\ton\t1\t-\n",
+            "zfs list -H -p -t filesystem,volume -o name,type,used,available,referenced,mountpoint,canmount,mounted,encryption,encryptionroot,keyformat,keylocation,keystatus,origin,compression,recordsize,volsize,volblocksize,acltype,xattr,dnodesize,normalization,utf8only,casesensitivity,atime,relatime,copies",
+            "rpool\tfilesystem\t1000\t2000\t96\t/\toff\tno\toff\t-\tnone\tnone\t-\t-\tlz4\t131072\t-\t-\tposix\tsa\tauto\tformD\ton\tsensitive\ton\ton\t1\nrpool/ROOT/debian\tfilesystem\t900\t2000\t900\t/\tnoauto\tyes\toff\t-\tnone\tnone\t-\t-\tlz4\t131072\t-\t-\tposix\tsa\tauto\tformD\ton\tsensitive\ton\ton\t1\n",
         )
-        .with(
-            "zfs get -H -p -t filesystem,volume -s local,received -o name,property,value,source all",
+        .with_zfs_props(
             "rpool\tcompression\tlz4\tlocal\nrpool\tcom.example:tag\tx y\tlocal\nrpool/ROOT/debian\tmountpoint\t/\tlocal\nrpool/ROOT/debian\tcanmount\tnoauto\tlocal\n",
         )
         .with(
@@ -897,6 +933,131 @@ fn elementary_with(luks: bool, luks1: bool) -> Tree {
 
 fn plan_text_of(cmds: &[crate::load::commands::Cmd]) -> String {
     cmds.iter().map(crate::load::commands::Cmd::shell).collect()
+}
+
+/// SCRIPT as it reads inside a plan's `sh -c '...'` (its quotes doubled up
+/// as `shell_quote` writes them), without the outer two.
+fn in_sh(script: &str) -> String {
+    let q = crate::load::shell_quote(&format!("{script}@"));
+    q[1..q.len() - 2].to_string()
+}
+
+/// A boot key step's start, inside its `sh -c '...'`, for crypttab's key
+/// file K of NAME on UNDER (crate::keylink::or_fail), made with a
+/// temporary key the step after it removes: K resolved in the restored
+/// tree into `$k`, else the step fails.
+fn key_or_fail(k: &str, name: &str, under: &str) -> String {
+    key_or_fail_kept(k, name, under, crate::keylink::Kept::Temp(None))
+}
+
+/// `key_or_fail`, KEPT saying what still opens UNDER on a refusal.
+fn key_or_fail_kept(k: &str, name: &str, under: &str, kept: crate::keylink::Kept<'_>) -> String {
+    in_sh(&crate::keylink::or_fail("/mnt/bko-target", k, name, under, kept, ""))
+}
+
+/// The end of a boot key step with --key-file GIVEN (`Kept::Given`) after
+/// the restored key file K's keyslot, inside its `sh -c '...'`: `; ` and
+/// the removal of the temporary key TMP a format stage without --key-file
+/// left (crate::load::commands::given_temp_key_removal), K tested (with
+/// SLOT, crypttab's ` --key-slot=N`, and SLICE, its keyfile options) for
+/// NAME on UNDER.
+fn given_temp_removal(tmp: &str, given: &str, name: &str, under: &str, k: &str, slot: &str, slice: &str) -> String {
+    let keep_test = format!("cryptsetup open --test-passphrase{slot} --key-file=\"$k\"{slice} {under}");
+    let k = format!("the restored key file {k}");
+    in_sh(&format!(
+        "; {}",
+        crate::load::commands::given_temp_key_removal(tmp, given, under, name, &k, &keep_test, true, true)
+    ))
+}
+
+/// What follows `||` after the luksAddKey of a boot key step with
+/// --key-file GIVEN, inside its `sh -c '...'`, for crypttab's key file K
+/// of NAME on UNDER, its temporary key `RUN_DIR/keys/NAME`
+/// (crate::load::commands::given_add_failed).
+fn given_add_failed(given: &str, name: &str, under: &str, k: &str) -> String {
+    let tmp = format!("{}/keys/{name}", crate::sys::RUN_DIR);
+    in_sh(&crate::load::commands::given_add_failed(given, under, name, k, Some(&tmp)))
+}
+
+/// The removal of the temporary key TMP after a recorded key file was
+/// refused, in a boot key step with --key-file GIVEN (`or_warn_else`'s
+/// REFUSED, not yet inside `sh -c '...'`): once GIVEN opens UNDER (any
+/// keyslot), else a warning, for NAME.
+fn given_refused_removal(tmp: &str, given: &str, name: &str, under: &str) -> String {
+    let keep_test = format!("cryptsetup open --test-passphrase --key-file={given} {under}");
+    crate::load::commands::given_temp_key_removal(tmp, given, under, name, "--key-file's key", &keep_test, false, false)
+}
+
+/// Whether every keyslot the plan text BT removes (`luksRemoveKey DEV
+/// KEY`) is a temporary key's (`RUN_DIR/keys/NAME`), and BT removes one:
+/// with --key-file, its keyslot stays, and a temporary key a format stage
+/// without --key-file left goes (given_temp_removal).  Each removal is
+/// gated in its own line (one step's script): right after a key test
+/// (`if cryptsetup open --test-passphrase ... 2>/dev/null; then`, the
+/// key kept shown to open the device just before), and every luksAddKey
+/// before it in that script ends the script on failure (`|| exit`, or
+/// given_add_failed's block ending with its status), so no removal runs
+/// after a luksAddKey that failed.
+fn removes_only_temp(bt: &str) -> bool {
+    let keys = format!("{}/keys/", crate::load::RUN_DIR);
+    // Where a command starts (not a word in a text a step prints: "remove
+    // it: cryptsetup luksRemoveKey ...", "(cryptsetup luksAddKey ...)").
+    let runs = |before: &str| {
+        before.strip_suffix("cryptsetup ").is_some_and(|b| {
+            [") ", "then ", "else ", "; ", "{ "].iter().any(|e| b.ends_with(e))
+        })
+    };
+    let mut n = 0;
+    bt.match_indices("luksRemoveKey ").filter(|(i, _)| runs(&bt[..*i])).all(|(i, w)| {
+        n += 1;
+        let line = &bt[bt[..i].rfind('\n').map_or(0, |l| l + 1)..i];
+        let gated = line.ends_with(" 2>/dev/null; then cryptsetup ")
+            && line
+                .rfind("if cryptsetup open --test-passphrase")
+                .is_some_and(|g| !line[g..].contains(";;") && !line[g..].contains("; fi"));
+        let adds_guarded = line
+            .match_indices("luksAddKey ")
+            .filter(|(a, _)| runs(&line[..*a]))
+            .all(|(a, _)| {
+                line[a..]
+                    .split(";;")
+                    .next()
+                    .is_some_and(|seg| {
+                        let seg = seg.trim_end();
+                        // `|| exit`, or given_add_failed's block, which
+                        // ends with luksAddKey's status too.
+                        seg.ends_with("|| exit") || (seg.contains(" || { ak=$?; ") && seg.ends_with("exit \"$ak\"; }"))
+                    })
+            });
+        gated
+            && adds_guarded
+            && bt[i + w.len()..]
+                .split_whitespace()
+                .nth(1)
+                .is_some_and(|k| k.starts_with(&keys))
+    }) && n > 0
+}
+
+/// The `echo`ed warning of a boot key step whose temporary key TMP is gone
+/// (crate::load::commands::temp_key_gone_text), for NAME on UNDER whose
+/// restored key file is K (crypttab's slice SLICE), inside its `sh -c '...'`.
+fn temp_key_gone(tmp: &str, name: &str, under: &str, k: &str, slice: &str) -> String {
+    in_sh(&crate::load::shell_quote(&crate::load::commands::temp_key_gone_text(tmp, name, under, "/mnt/bko-target", k, slice)))
+}
+
+/// A boot key step's start and end around its body, inside its `sh -c
+/// '...'`, for NAME's recorded key file K whose keyslot can be left out
+/// (crate::keylink::or_warn) with WARNING.
+fn key_or_warn(k: &str, name: &str, warning: &str) -> (String, String) {
+    key_or_warn_else(k, name, warning, "")
+}
+
+/// `key_or_warn` with REFUSED run after the warning
+/// (crate::keylink::or_warn_else).
+fn key_or_warn_else(k: &str, name: &str, warning: &str, refused: &str) -> (String, String) {
+    let s = in_sh(&crate::keylink::or_warn_else("/mnt/bko-target", k, name, true, warning, "@BODY@", refused));
+    let (a, b) = s.split_once("@BODY@").unwrap();
+    (a.to_string(), b.to_string())
 }
 
 /// Every scenario's dump, by name, for tests that must hold over all of
@@ -1610,6 +1771,19 @@ fn warning_texts(v: &Value) -> Vec<String> {
     arr(v, &["warnings"])
         .iter()
         .filter_map(|w| w.as_str().map(str::to_string))
+        .collect()
+}
+
+/// The dump's warnings that say load refuses it, each with the option that
+/// answers it (`restore_refused`).
+fn refusals(v: &Value) -> Vec<(String, Option<String>)> {
+    let text = |m: &Value, k: &str| m.get(k).and_then(Value::as_str).map(str::to_string);
+    // (No key: the dump has none.)
+    v.get("restore_refused")
+        .and_then(Value::as_array)
+        .into_iter()
+        .flatten()
+        .map(|m| (text(m, "text").unwrap(), text(m, "accept")))
         .collect()
 }
 

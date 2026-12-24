@@ -29,7 +29,7 @@ use super::{
     plan,
 };
 use crate::json::{Obj, Value};
-use crate::sys::Sys;
+use crate::sys::{Aside, Sys};
 use std::io::{BufRead, Read, Write};
 use std::process::{Command, Stdio};
 use std::time::{Duration, Instant};
@@ -53,6 +53,18 @@ fn log_line(log: &mut Option<std::fs::File>, text: &str) {
     }
 }
 
+/// A key step's `BKO_HOLT`: this bko-holt, which its script runs as
+/// `"${BKO_HOLT:-bko-holt}" key-path` (`crate::keylink::call`), so the plan's
+/// text names no machine's path and the step finds the bko-holt that runs
+/// it, on PATH or not (`HoltTest1`'s /mnt/share/bko-holt).
+fn key_step_env(c: &Cmd, cmd: &mut Command) {
+    if c.key_step {
+        if let Ok(exe) = std::env::current_exe() {
+            cmd.env("BKO_HOLT", exe);
+        }
+    }
+}
+
 /// Runs one step for real.  A command's output goes to the log (and, for
 /// the restore's archiver, the terminal sees nothing until it's done).  It
 /// gives back, for a command that `warns`, its stderr's `warning:` lines,
@@ -70,6 +82,19 @@ fn run_cmd(c: &Cmd, log: &mut Option<std::fs::File>, sys: &Sys) -> Result<Vec<St
     if let Some(path) = &c.write {
         return write_file(path, c.stdin.as_deref().unwrap_or(""), c.private).map(|()| Vec::new());
     }
+    let read = || {
+        Aside::new(|mut p: Box<dyn Read + Send>| {
+            let mut b = Vec::new();
+            let _ = p.read_to_end(&mut b);
+            b
+        })
+    };
+    let no_thread = |e| no_thread(&c.argv[0], &e);
+    let (feeder, out_r, err_r) = (
+        feed(c).map_err(no_thread)?,
+        read().map_err(no_thread)?,
+        read().map_err(no_thread)?,
+    );
     // A SIGTERM or SIGHUP to bko-holt from here on waits for the command
     // (crate::sys::catch_term_signals): passed on to it, then its masters
     // ended, then bko-holt dies of it (`term_stop`).
@@ -84,6 +109,7 @@ fn run_cmd(c: &Cmd, log: &mut Option<std::fs::File>, sys: &Sys) -> Result<Vec<St
         .envs(c.env.iter().map(|(k, v)| (k, v)))
         .stdout(Stdio::piped())
         .stderr(Stdio::piped());
+    key_step_env(c, &mut cmd);
     // The archiver's thread cap, when the step has one (archcap.rs).
     super::archcap::pin(&mut cmd, &c.env);
     // No stdin given: the terminal's, so cryptsetup can ask for a passphrase.
@@ -93,33 +119,27 @@ fn run_cmd(c: &Cmd, log: &mut Option<std::fs::File>, sys: &Sys) -> Result<Vec<St
         Stdio::inherit()
     });
     let mut child = match cmd.spawn() {
-        Ok(ch) => ch,
+        Ok(child) => Running {
+            child,
+            shell: by_shell(&c.argv),
+        },
         Err(e) => {
             term_stop(log, masters);
             return Err(format!("{}: {e}", c.argv[0]));
         }
     };
-    let feeder = feed(c, &mut child);
-    let read = |p: Option<Box<dyn Read + Send>>| {
-        std::thread::spawn(move || {
-            let mut b = Vec::new();
-            if let Some(mut p) = p {
-                let _ = p.read_to_end(&mut b);
-            }
-            b
-        })
-    };
-    let out_r = read(child.stdout.take().map(|p| Box::new(p) as Box<dyn Read + Send>));
-    let err_r = read(child.stderr.take().map(|p| Box::new(p) as Box<dyn Read + Send>));
-    let waited = wait_passing_term(&mut child);
+    let feeder = feeder.map(|f| f.with(child.child.stdin.take()));
+    let out_r = out_r.with(child.child.stdout.take().map(|p| Box::new(p) as Box<dyn Read + Send>));
+    let err_r = err_r.with(child.child.stderr.take().map(|p| Box::new(p) as Box<dyn Read + Send>));
+    let waited = wait_passing_term(&mut child.child);
     // Stopped: bko-holt dies here, its output unread (an orphan of the
     // command's may hold its pipes).
     term_stop(log, masters);
     let status = waited.map_err(|e| format!("{}: {e}", c.argv[0]))?;
     let out = std::process::Output {
         status,
-        stdout: out_r.join().unwrap_or_default(),
-        stderr: err_r.join().unwrap_or_default(),
+        stdout: out_r.join().ok().flatten().unwrap_or_default(),
+        stderr: err_r.join().ok().flatten().unwrap_or_default(),
     };
     let unfed = fed_error(feeder);
     log_line(log, &String::from_utf8_lossy(&out.stdout));
@@ -140,6 +160,41 @@ fn run_cmd(c: &Cmd, log: &mut Option<std::fs::File>, sys: &Sys) -> Result<Vec<St
     } else {
         let err = err_redacted(&out.stderr);
         Err(failed_text(c, &c.argv[0], &out.status, &err, &stderr_tail(&err)))
+    }
+}
+
+/// Whether ARGV runs a shell, by itself or in the target (chroot DIR sh).
+fn by_shell(argv: &[String]) -> bool {
+    argv.iter()
+        .any(|a| matches!(a.as_str(), "sh" | "bash" | "/bin/sh" | "/bin/bash"))
+}
+
+/// Why PROG wasn't started: E, the system refused a thread for its pipes.
+fn no_thread(prog: &str, e: &std::io::Error) -> String {
+    format!("{prog}: not started, no thread for it: {e}")
+}
+
+/// `run_cmd`'s command, killed when a panic unwinds past it: std would
+/// leave it running, and a rerun mustn't meet a second archiver on the
+/// tree.  Under --json the panic hook does it
+/// (`arm`), to its whole process group; here the command shares load's, so
+/// of a SHELL command only the shell goes, and the operator is told.
+struct Running {
+    child: std::process::Child,
+    shell: bool,
+}
+
+impl Drop for Running {
+    fn drop(&mut self) {
+        if std::thread::panicking() {
+            // (Nothing to signal once it has been waited for: std knows.)
+            let _ = self.child.kill();
+            if self.shell {
+                eprintln!(
+                    "bko-holt load: it was running a shell command, whose programs (the archiver, say) may still run: see that they have ended before another load"
+                );
+            }
+        }
     }
 }
 
@@ -534,13 +589,12 @@ fn logged_shell(c: &Cmd) -> String {
 /// error (true); None at the end of that stream.
 type Piece = (bool, Option<Vec<u8>>);
 
-/// Reads R a line at a time into TX, then says it ended.
+/// Reads what it is given a line at a time into TX, then says it ended.
 fn reader<R: Read + Send + 'static>(
-    r: R,
     is_err: bool,
     tx: std::sync::mpsc::Sender<Piece>,
-) -> std::thread::JoinHandle<()> {
-    std::thread::spawn(move || {
+) -> std::io::Result<Aside<R, ()>> {
+    Aside::new(move |r: R| {
         let mut r = std::io::BufReader::new(r);
         loop {
             let mut buf = Vec::new();
@@ -557,26 +611,26 @@ fn reader<R: Read + Send + 'static>(
     })
 }
 
-/// C's input written to CHILD on a thread of its own, beside the reading:
-/// a child that writes much before it reads can't stall the two, and one
-/// that exits before reading it all still has its exit and output seen.
+/// C's input written to the child on a thread of its own, beside the
+/// reading: a child that writes much before it reads can't stall the two,
+/// and one that exits before reading it all still has its exit and output
+/// seen.
 fn feed(
     c: &Cmd,
-    child: &mut std::process::Child,
-) -> Option<std::thread::JoinHandle<std::io::Result<()>>> {
-    let (Some(input), Some(mut pipe)) = (c.stdin.clone(), child.stdin.take()) else {
-        return None;
+) -> std::io::Result<Option<Aside<std::process::ChildStdin, std::io::Result<()>>>> {
+    let Some(input) = c.stdin.clone() else {
+        return Ok(None);
     };
-    Some(std::thread::spawn(move || pipe.write_all(input.as_bytes())))
+    Aside::new(move |mut pipe: std::process::ChildStdin| pipe.write_all(input.as_bytes())).map(Some)
 }
 
 /// How FEEDER's writing failed, if it did.
 fn fed_error(
-    feeder: Option<std::thread::JoinHandle<std::io::Result<()>>>,
+    feeder: Option<std::thread::JoinHandle<Option<std::io::Result<()>>>>,
 ) -> Option<std::io::Error> {
     feeder.and_then(|f| {
         f.join()
-            .unwrap_or_else(|_| Err(std::io::Error::other("its writer panicked")))
+            .unwrap_or_else(|_| Some(Err(std::io::Error::other("its writer panicked"))))?
             .err()
     })
 }
@@ -633,6 +687,11 @@ fn run_cmd_json_out(
             .map_err(StepFail::of_text);
     }
     let prog = &c.argv[0];
+    let no_thread = |e| StepFail::of_text(no_thread(prog, &e));
+    let (tx, rx) = std::sync::mpsc::channel::<Piece>();
+    let feeder = feed(c).map_err(no_thread)?;
+    let out_r = reader(false, tx.clone()).map_err(no_thread)?;
+    let err_r = reader(true, tx).map_err(no_thread)?;
     // An sftp repository's ssh masters ended when it is done, however
     // (crate::sftp::Masters): dropped after the wait below.
     let masters = crate::sftp::Masters::for_env(&c.env);
@@ -643,6 +702,7 @@ fn run_cmd_json_out(
         .envs(c.env.iter().map(|(k, v)| (k, v)))
         .stdout(Stdio::piped())
         .stderr(Stdio::piped());
+    key_step_env(c, &mut cmd);
     // The archiver's thread cap, when the step has one (archcap.rs).
     super::archcap::pin(&mut cmd, &c.env);
     // No prompt can be answered: nothing reads a terminal's input.
@@ -676,16 +736,8 @@ fn run_cmd_json_out(
     // group, or the child alone when it is in load's.
     let target = if own_group { -pgid } else { pgid };
     hook::note(|h| h.child = (pgid > 0).then_some(target));
-    let feeder = feed(c, &mut child);
-    let (tx, rx) = std::sync::mpsc::channel::<Piece>();
-    let mut readers = Vec::new();
-    if let Some(o) = child.stdout.take() {
-        readers.push(reader(o, false, tx.clone()));
-    }
-    if let Some(e) = child.stderr.take() {
-        readers.push(reader(e, true, tx.clone()));
-    }
-    drop(tx);
+    let feeder = feeder.map(|f| f.with(child.stdin.take()));
+    let readers = [out_r.with(child.stdout.take()), err_r.with(child.stderr.take())];
     let stage = at.stage.name();
     let mut open = readers.len();
     // Standard output's lines in order, each marked when it is one of the
@@ -3291,6 +3343,70 @@ fn st_word(s: State) -> &'static str {
 mod tests {
     use super::*;
 
+    /// The forms a plan has (tests/corpus).
+    #[test]
+    fn a_shells_commands_are_known() {
+        let by = |a: &[&str]| by_shell(&Cmd::new(a).argv);
+        for a in [
+            &["sh", "-c", "a | b"][..],
+            &["bash", "-c", "a | b"],
+            &["chroot", "/mnt/bko-target", "sh", "-c", "a"],
+            &["chroot", "/mnt/bko-target", "/bin/bash", "-c", "a"],
+        ] {
+            assert!(by(a), "{a:?}");
+        }
+        for a in [
+            &["rustic-bko", "restore", "/mnt/bko-target"][..],
+            &["chroot", "/mnt/bko-target", "update-grub"],
+            &["cp", "/mnt/bko-target/usr/bin/sh", "/mnt/x"],
+        ] {
+            assert!(!by(a), "{a:?}");
+        }
+    }
+
+    /// A panic while text mode's command runs ends the command, whose
+    /// output then ends; the guard's usual end leaves it alone.
+    #[test]
+    fn a_panic_ends_the_running_command() {
+        let cat = || {
+            let mut c = Command::new("cat")
+                .stdin(Stdio::piped())
+                .stdout(Stdio::piped())
+                .spawn()
+                .unwrap();
+            let (i, o) = (c.stdin.take().unwrap(), c.stdout.take().unwrap());
+            let c = Running {
+                child: c,
+                shell: true,
+            };
+            (c, i, o)
+        };
+        // Its input stays open, so only the kill ends it.
+        let (child, input, mut output) = cat();
+        let r = std::thread::spawn(move || {
+            let _child = child;
+            panic!("the test's panic");
+        })
+        .join();
+        assert!(r.is_err());
+        let (tx, rx) = std::sync::mpsc::channel();
+        std::thread::spawn(move || {
+            let mut s = String::new();
+            let _ = tx.send(output.read_to_string(&mut s).map(|_| s));
+        });
+        let said = rx.recv_timeout(Duration::from_secs(60));
+        assert_eq!(said.expect("cat still runs").unwrap(), "");
+        drop(input);
+
+        let (child, mut input, mut output) = cat();
+        drop(child);
+        input.write_all(b"still here").unwrap();
+        drop(input);
+        let mut s = String::new();
+        output.read_to_string(&mut s).unwrap();
+        assert_eq!(s, "still here");
+    }
+
     /// A file written into the restored system (Proxmox's
     /// /etc/kernel/proxmox-boot-uuids, rewritten after proxmox-boot-tool
     /// init) keeps the mode it has; only `RUN_DIR`'s own files are made 0600.
@@ -3503,6 +3619,35 @@ mod tests {
         assert_eq!(run_cmd(&cmd, &mut None, &Sys::host()), Ok(Vec::new()));
         assert_eq!(std::fs::read_to_string(&hard).unwrap(), "1234-ABCD\n");
         assert_eq!(std::fs::metadata(&file).unwrap().ino(), ino);
+    }
+
+    /// A key step runs with `BKO_HOLT` set to this bko-holt (the test
+    /// binary here), so its `"${BKO_HOLT:-bko-holt}" key-path` finds it on
+    /// PATH or not, in text mode (`run_cmd`) and under --json
+    /// (`run_cmd_json`); a step that isn't a key step gets the
+    /// environment as it is.
+    #[test]
+    fn a_key_step_is_given_bko_holt() {
+        let t = crate::testutil::Tree::new("load-exec-bko-holt-env");
+        let out = t.p("/env");
+        let script = format!("printf %s \"${{BKO_HOLT-unset}}\" > {}", out.display());
+        let exe = std::env::current_exe().unwrap().to_string_lossy().into_owned();
+        let never = || false;
+        let read = || std::fs::read_to_string(&out).unwrap();
+        let key = Cmd::new(&["sh", "-c", &script]).key_step();
+        let mut plain = Cmd::new(&["sh", "-c", &script]);
+        plain.env.push(("BKO_HOLT".into(), "untouched".into()));
+        assert_eq!(run_cmd(&key, &mut None, &Sys::host()), Ok(Vec::new()));
+        assert_eq!(read(), exe);
+        assert_eq!(run_cmd(&plain, &mut None, &Sys::host()), Ok(Vec::new()));
+        assert_eq!(read(), "untouched");
+        let at = At {
+            stage: Stage::Boot,
+            n: 1,
+            part: None,
+        };
+        assert!(run_cmd_json(&key, &mut None, &Sys::host(), &mut Events::none(&never), &at).is_ok());
+        assert_eq!(read(), exe);
     }
 
     /// A command that `warns` gives back its stderr's warning lines when it
@@ -5789,6 +5934,194 @@ mod tests {
         assert!(t.p("/s/dir/x").exists());
     }
 
+    /// GELI's setkey step (a FreeBSD provider keyed by a key file alone,
+    /// made with a temporary key: docs/design/geli-zfs-key-link.md), its
+    /// `bko-holt key-path` refusing the restored key file: exec stops at
+    /// that step, so the temporary key's removal after it never runs, nor
+    /// the wipe of `RUN_DIR/keys`, and no keys_done marker is written; the
+    /// temporary key still opens the provider and the boot stage can run
+    /// again.  The script's own texts are geli.rs's and key_path_steps.rs's.
+    #[test]
+    fn a_geli_key_file_key_path_refuses_keeps_the_temporary_key() {
+        use crate::other::geli::tests::{put, ufs_on_geli};
+        let t = rescue("load-exec-geli-keylink", &[0u8; 512]);
+        for p in ["geli", "gpart", "newfs", "diskinfo", "rm"] {
+            t.file(&format!("/usr/sbin/{p}"), "");
+        }
+        t.file(
+            "/proc/self/mountinfo",
+            "36 35 253:19 / /mnt/bko-target rw,relatime - ufs /dev/vdb3.eli rw\n",
+        );
+        t.file("/mnt/bko-target/etc/fstab", "/dev/vtbd0p3.eli\t/\tufs\trw\t1\t1\n")
+            .file("/mnt/bko-target/etc/os-release", "ID=freebsd\n");
+        let s = Sys::new(t.root(), Box::new(crate::sys::FakeRunner::default()), true);
+        let lay = Layout::from_json(ufs_on_geli(|r| {
+            put(r, "keyed_by", Value::from("keyfile"));
+            put(r, "keyfiles", Value::from(vec!["/boot/keys/root.key"]));
+            put(r, "iterations", Value::from(-1i64));
+        }))
+        .unwrap();
+        let never = || false;
+        let commit = ["--map", "vtbd0=vdb", "--only", "boot", "--commit", "--json"];
+        let p = plan::check(&lay, &opts_of(&commit), &s);
+        assert!(p.problems.is_empty(), "{:?}", p.problems);
+        let planned: Vec<Cmd> = p
+            .built
+            .stage(Stage::Boot)
+            .iter()
+            .filter(|c| !c.is_note())
+            .cloned()
+            .collect();
+        // The plan: setkey's step, the temporary key's removal, then the wipe.
+        let tmp = format!("{RUN_DIR}/keys/vtbd0p3.key");
+        let keys: Vec<usize> = (0..planned.len()).filter(|&i| planned[i].key_step).collect();
+        let wipe = planned.iter().position(|c| c.wipes_keys).expect("the wipe");
+        assert_eq!(keys.len(), 2, "{planned:?}");
+        assert!(planned[keys[0]].argv.join(" ").contains("key-path /mnt/bko-target /boot/keys/root.key")
+            && planned[keys[0]].argv.join(" ").contains("geli setkey -n 0"), "{planned:?}");
+        assert_eq!(planned[keys[1]].argv, ["rm", "-f", &tmp], "{planned:?}");
+        assert!(keys[1] < wipe, "{planned:?}");
+        // exec: key-path refuses (the step fails); nothing after it runs.
+        t.file(&tmp, "a temporary key");
+        let _ = std::fs::remove_file(t.p(&status::keys_done_marker()));
+        let ran = RefCell::new(Vec::<Cmd>::new());
+        let (code, evs, err) = events_with(
+            &lay,
+            &commit,
+            &s,
+            &[Stage::Boot],
+            &|c, _, _, _, _| {
+                ran.borrow_mut().push(c.clone());
+                if c.key_step && c.argv.join(" ").contains("key-path") {
+                    return Err(StepFail::of_text(
+                        "bko-holt key-path: /boot/keys/root.key: leads to /dev/da1".into(),
+                    ));
+                }
+                Ok(Vec::new())
+            },
+            &never,
+        );
+        assert_eq!(code, EXIT_FAILED, "{err}{evs:?}");
+        assert_order(&evs);
+        let ran: Vec<Cmd> = ran.borrow().iter().filter(|c| !c.is_note()).cloned().collect();
+        assert_eq!(ran.len(), 1, "{ran:?}{err}");
+        assert!(ran[0].argv.join(" ").contains("geli setkey"), "{ran:?}");
+        let failed = of_kind(&evs, "failed");
+        assert_eq!(failed.len(), 1, "{evs:?}");
+        assert_eq!(failed[0].get_str("stage"), Some("boot"));
+        assert!(t.p(&tmp).exists(), "the temporary key stays");
+        assert!(t.p(&format!("{RUN_DIR}/keys")).is_dir(), "no wipe");
+        assert!(of_kind(&evs, "keys_done").is_empty(), "{evs:?}");
+        assert!(!t.p(&status::keys_done_marker()).exists());
+        // Resolved: both key steps run, then the wipe (bko-holt's own).
+        let ran = RefCell::new(Vec::<Cmd>::new());
+        let (code, evs, err) = events_with(
+            &lay,
+            &commit,
+            &s,
+            &[Stage::Boot],
+            &|c, _, _, _, _| {
+                ran.borrow_mut().push(c.clone());
+                Ok(Vec::new())
+            },
+            &never,
+        );
+        assert_eq!(code, EXIT_OK, "{err}{evs:?}");
+        assert_eq!(ran.borrow().iter().filter(|c| c.key_step).count(), 2);
+        assert!(!t.p(&format!("{RUN_DIR}/keys")).exists());
+        assert_eq!(of_kind(&evs, "keys_done").len(), 1);
+    }
+
+    /// crypttab's key file the restored system couldn't read (a link out of
+    /// the restored tree, dangling: `crate::keylink`): the key step resolving
+    /// it fails before any keyslot is added, saying how to go on; the
+    /// temporary key's removal after it never runs, nor the wipe of
+    /// `RUN_DIR/keys`, so the temporary key still opens the container and the
+    /// boot stage can run again.  The step's script, run by sh with a fake
+    /// bko-holt (`BKO_HOLT`, as exec gives a key step) and cryptsetup, calls
+    /// no cryptsetup then; resolved, it gives cryptsetup the resolved file.
+    #[test]
+    fn a_key_file_the_restored_system_cant_read_keeps_the_temporary_key() {
+        let (t, s, _) = restored("load-exec-keylink", "/usr/sbin/rustic-bko");
+        for p in ["rustic-bko", "cryptsetup", "grub-install", "update-grub", "update-initramfs"] {
+            t.file(&format!("/usr/sbin/{p}"), "");
+        }
+        t.bko_holt();
+        let lay = layout_of(&crate::load::layout::sample::luks_keyfile());
+        let never = || false;
+        let commit = ["--map", "vda=vdb", "--only", "boot", "--commit", "--json"];
+        let planned = plan::check(&lay, &opts_of(&commit), &s).built.stage(Stage::Boot).to_vec();
+        let keys: Vec<&Cmd> = planned.iter().filter(|c| c.key_step).collect();
+        assert_eq!(keys.len(), 2, "{planned:?}");
+        let script = keys[0].argv.last().unwrap().clone();
+        assert!(script.starts_with("k=$(\"${BKO_HOLT:-bko-holt}\" key-path /mnt/bko-target /etc/keys/root.key) || {"), "{script}");
+        // exec: the first key step fails; nothing after it runs.
+        let key = format!("{RUN_DIR}/keys/cryptroot");
+        t.file(&key, "a temporary key");
+        let _ = std::fs::remove_file(t.p(&status::keys_done_marker()));
+        let ran = RefCell::new(Vec::<Cmd>::new());
+        let (code, evs, err) = events_with(
+            &lay,
+            &commit,
+            &s,
+            &[Stage::Boot],
+            &|c, _, _, _, _| {
+                ran.borrow_mut().push(c.clone());
+                if c.key_step && c.argv.join(" ").contains("key-path") {
+                    return Err(StepFail::of_text("bko-holt key-path: /etc/keys/root.key: not in the restored tree".into()));
+                }
+                Ok(Vec::new())
+            },
+            &never,
+        );
+        assert_eq!(code, EXIT_FAILED, "{err}{evs:?}");
+        let ran: Vec<Cmd> = ran.borrow().iter().filter(|c| !c.is_note()).cloned().collect();
+        assert_eq!(ran.len(), 1, "{ran:?}");
+        assert!(!ran.iter().any(|c| c.argv.join(" ").contains("luksRemoveKey")), "{ran:?}");
+        assert!(t.p(&key).exists(), "the temporary key stays");
+        assert!(!t.p(&status::keys_done_marker()).exists());
+        // The script itself, under sh: a fake bko-holt refusing, then one
+        // resolving, a fake cryptsetup recording what it is given.
+        let d = crate::testutil::TempDir::new("load-exec-keylink-sh");
+        let log = d.path().join("log");
+        let bin = d.path().join("bin");
+        std::fs::create_dir_all(&bin).unwrap();
+        let fake = |name: &str, body: &str| {
+            use std::os::unix::fs::PermissionsExt;
+            let f = bin.join(name);
+            std::fs::write(&f, format!("#!/bin/sh\n{body}\n")).unwrap();
+            std::fs::set_permissions(&f, std::fs::Permissions::from_mode(0o755)).unwrap();
+            f
+        };
+        fake("cryptsetup", &format!("echo \"cryptsetup $*\" >> {}; case \"$*\" in *--test-passphrase*) exit 2 ;; esac; exit 0", log.display()));
+        let sh = |holt: &std::path::Path| {
+            let _ = std::fs::remove_file(&log);
+            let o = Command::new("sh")
+                .args(["-c", &script])
+                .env("BKO_HOLT", holt)
+                .env("PATH", format!("{}:/usr/bin:/bin", bin.display()))
+                .output()
+                .unwrap();
+            (o.status.code(), String::from_utf8_lossy(&o.stderr).into_owned(), std::fs::read_to_string(&log).unwrap_or_default())
+        };
+        let refuse = fake("holt-refuses", "echo 'bko-holt key-path: /etc/keys/root.key: leads to /run/keys/k' >&2; exit 4");
+        let (code, err, calls) = sh(&refuse);
+        assert_eq!(code, Some(4), "{err}");
+        assert!(err.contains("leads to /run/keys/k") && err.contains("start again from the format stage with --key-file cryptroot=FILE"), "{err}");
+        assert_eq!(calls, "", "no cryptsetup at all");
+        // No link on its path (missing): fails the same, saying to put the
+        // file back, never labelled a warning.
+        let missing = fake("holt-missing", "echo 'bko-holt key-path: /etc/keys/root.key: not in the restored tree' >&2; exit 3");
+        let (code, err, calls) = sh(&missing);
+        assert_eq!(code, Some(3), "{err}");
+        assert!(err.contains("not in the restored tree") && err.contains("The temporary key is kept") && err.contains("put /etc/keys/root.key back in the restored tree") && !err.contains("warning"), "{err}");
+        assert_eq!(calls, "", "no cryptsetup at all");
+        let resolve = fake("holt-resolves", "echo /mnt/bko-target/root/k");
+        let (code, err, calls) = sh(&resolve);
+        assert_eq!(code, Some(0), "{err}");
+        assert!(calls.contains("--key-file=/mnt/bko-target/root/k ") && calls.contains("luksAddKey --key-file=/run/bko-holt/keys/cryptroot ") && calls.trim_end().ends_with(" /mnt/bko-target/root/k"), "{calls}");
+    }
+
     /// Without --commit, under --json: every stage the run asks for, boot
     /// and close too (J11), its commands as `would`, no `cmd_done`, each stage
     /// done unchecked; nothing run; end 0.  Text mode, as ever, stops at boot.
@@ -7372,6 +7705,68 @@ mod tests {
                 (Some(101), Some(false))
             );
         }
+    }
+
+    /// A thread the system refuses (here: a stack bigger than any address
+    /// space, set for a child of the test's own) is the command's error,
+    /// not a panic, and the command wasn't started.
+    #[test]
+    fn a_refused_thread_is_an_error() {
+        const CHILD: &str = "BKO_HOLT_TEST_NO_THREADS";
+        let Some(mark) = std::env::var_os(CHILD) else {
+            let t = Tree::new("load-exec-no-threads");
+            let mark = t.p("/started");
+            let out = Command::new(std::env::current_exe().unwrap())
+                .args([
+                    "--exact",
+                    "load::exec::tests::a_refused_thread_is_an_error",
+                    "--nocapture",
+                    "--test-threads",
+                    "1",
+                ])
+                .env(CHILD, &mark)
+                .env("RUST_MIN_STACK", (1u64 << 50).to_string())
+                .stdin(Stdio::null())
+                .output()
+                .unwrap();
+            let text = String::from_utf8_lossy(&out.stdout).into_owned();
+            assert!(
+                out.status.success() && text.contains("NO-THREADS-OK"),
+                "{text}{}",
+                String::from_utf8_lossy(&out.stderr)
+            );
+            assert!(!mark.exists());
+            return;
+        };
+        use crate::source::host::{Host, RealHost};
+        use crate::sys::Runner;
+        assert!(std::thread::Builder::new().spawn(|| ()).is_err());
+        let mark = mark.to_string_lossy().into_owned();
+        let argv = ["touch", mark.as_str()];
+        let said = "touch: not started, no thread for it: ";
+        for c in [Cmd::new(&argv), Cmd::new(&argv).input("its input".into())] {
+            let e = run_cmd(&c, &mut None, &Sys::host()).unwrap_err();
+            assert!(e.starts_with(said), "{e}");
+            let e = json_step(&c, &Sys::host()).unwrap_err();
+            assert!(e.text.starts_with(said), "{}", e.text);
+        }
+        let argv = argv.map(str::to_string);
+        let Err(crate::luksfetch::DumpFailed::Fetch { why, .. }) =
+            crate::luksfetch::run_dump(&argv, &[], 64, true, false)
+        else {
+            panic!("the archiver ran");
+        };
+        assert!(why.starts_with("touch wasn't started: no thread for it: "), "{why}");
+        let host = RealHost {
+            log_path: "/dev/null".into(),
+        };
+        let o = host.run(&["touch", &mark]);
+        assert!(!o.ok() && o.stderr.starts_with(said), "{}", o.stderr);
+        let r = crate::sys::RealRunner {
+            timeout: Duration::from_secs(5),
+        };
+        assert_eq!(r.run("touch", &[&mark]), None);
+        println!("NO-THREADS-OK");
     }
 
     /// The progress events' wait: a second for the command's first hour,

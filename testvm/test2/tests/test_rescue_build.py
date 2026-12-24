@@ -1,6 +1,7 @@
 """Which sources a bko-rescue build is of (script audit issue 2): testvm/holttest1d/build-holt.sh's record beside
 the binary (HOLT_CRATE=rescue, bko-rescue.code), against keys.rescue_code of a commit, which gate/rescue-pass gives
-stick/img-refresh-rescue.sh (tests/test_gate_rescue.py's RefreshAsks).  Its cargo and its guest are stand-ins."""
+stick/img-refresh-rescue.sh (tests/test_gate_rescue.py's RefreshAsks).  Its cargo and its guest are stand-ins.
+(bko-rescue.built, the commit and the tests' result: tests/test_rescue_bin.py's RescueBuild.)"""
 
 import os
 import re
@@ -25,7 +26,8 @@ BASH = shtools.bash()
 FILES = {"rescue/Cargo.toml": "[package]\n", "rescue/Cargo.lock": "version = 4\n", "rescue/README.md": "# r\n",
          "rescue/.gitignore": "/target\n", "rescue/src/main.rs": "fn main() {}\n", "rescue/src/bip39-english.txt": "abandon\n",
          "rescue/tests/t.rs": "// t\n", "rescue/abi/abi.c": "int x;\n", "rescue/abi/check.sh": "echo 'abi: ok: 1 fact'\n",
-         "holt/src/json.rs": "// json\n", "holt/src/main.rs": "// holt\n"}
+         "holt/src/json.rs": "// json\n", "holt/src/main.rs": "// holt\n",
+         "rescue/COMMIT": "$Format:%H$\n", ".gitattributes": "rescue/COMMIT export-subst\n"}
 # "Builds" the crate it is started in: a program that prints main.rs after its version.
 CARGO = """#!/bin/sh
 [ -z "$BUILD_FAILS" ] || exit 1
@@ -59,7 +61,7 @@ class Code(unittest.TestCase):
         files = src.files() + ["rescue/target/x", "rescue/target-1.85/x"]     # (a cargo build in the checkout leaves such ones)
         paths = keys.rescue_code_paths(files + ["holt/src/main.rs"])
         left = set(files) - set(paths)
-        self.assertEqual({p for p in left if not re.match(r"rescue/(tests/|abi/|target(-[^/]*)?/|README\.md\Z|\.gitignore\Z)", p)}, set())
+        self.assertEqual({p for p in left if not re.match(r"rescue/(tests/|abi/|target(-[^/]*)?/|README\.md\Z|\.gitignore\Z|COMMIT\Z)", p)}, set())
         self.assertFalse(set(paths) - set(src.files()))
         for p in ("rescue/Cargo.toml", "rescue/Cargo.lock", "rescue/src/main.rs", "rescue/src/bip39-english.txt", "holt/src/json.rs"):
             self.assertIn(p, paths)
@@ -144,6 +146,8 @@ class Record(unittest.TestCase):
     def test_a_build_names_the_sources_it_was_built_from(self):
         for plat in ("linux", "netbsd"):
             self.export(self.a)
+            with open(os.path.join(self.src, "rescue", "COMMIT"), encoding="utf-8") as f:
+                self.assertEqual(f.read(), self.a + "\n")       # (git archive's, not the commit's own bytes: not in the digest)
             self.fresh(plat)
             self.assertEqual(self.record(), (self.code(self.a), True), plat)
             # an edit no commit has: on the host's copy, of bko-rescue or of what it takes of holt/
@@ -162,23 +166,28 @@ class Record(unittest.TestCase):
         self.assertNotEqual(self.record()[0], self.code(self.commit("rescue/src/main.rs", "fn main() { new() }\n")))
 
     def test_a_build_on_an_earlier_ones_target_leaves_no_record(self):
-        """cargo goes by the files' times: a commit's older ones leave the last build as it is."""
+        """cargo goes by the files' times: a commit's older ones leave the last build as it is.  (A tree that names
+        its commit gets no older target/: its build has the record.)"""
         for plat, flags in (("linux", ()), ("netbsd", ("--keep",))):
             self.export(self.a)
+            os.makedirs(os.path.join(self.d, "named", "rescue-target"), exist_ok=True)
+            self.build(plat, *flags, tmp="named")
+            self.assertEqual(self.record(), (self.code(self.a), True), plat)
+            write(os.path.join(self.src, "rescue", "COMMIT"), FILES["rescue/COMMIT"])       # a checkout's copy
             self.fresh(plat)
-            self.assertIsNotNone(self.record())
+            self.assertEqual(self.record(), (self.code(self.a), True), plat)
             os.makedirs(os.path.join(self.d, "again", "rescue-target"), exist_ok=True)
             r = self.build(plat, *flags, tmp="again")
             self.assertIsNone(self.record(), plat)
             self.assertIn("img-refresh-rescue.sh won't take it into production's set", r.stderr)
 
-    def test_a_failed_build_leaves_the_one_before_and_its_record(self):
+    def test_a_failed_build_leaves_neither_the_one_before_nor_its_record(self):
         self.export(self.a)
         self.build()
-        was = self.record()
+        self.assertTrue(self.record()[1])
         write(os.path.join(self.src, "rescue/src/main.rs"), "// edited\n")
         self.build(tmp="other", rc=1, BUILD_FAILS="1")
-        self.assertEqual((self.record(), was[1]), (was, True))
+        self.assertEqual(os.listdir(self.out), [])
 
     def test_a_tree_that_changed_while_the_guest_took_it_is_no_build(self):
         self.export(self.a)

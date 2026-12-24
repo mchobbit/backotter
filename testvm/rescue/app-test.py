@@ -28,6 +28,7 @@ when every check passes.  Python's stdlib only.
 
 import json
 import os
+import shlex
 import shutil
 import signal
 import stat
@@ -86,7 +87,7 @@ def golden(name, text):
 class Run:
     """One bko-rescue with the fakes, its own RAM directory and log."""
 
-    def __init__(self, name, args=(), holt="app-three", rustic="lovelace", term="xterm", reach=True, rows=24, cols=80, fake_mount=False, state=False):
+    def __init__(self, name, args=(), holt="app-three", rustic="lovelace", term="xterm", reach=True, rows=24, cols=80, fake_mount=False, state=False, binary=None):
         self.name = name
         self.dir = os.path.join(TMP, name)
         os.makedirs(self.dir, mode=0o700)
@@ -117,7 +118,7 @@ class Run:
             # restore log's read-write one fails, so the log stays in RAM.
             path.append(os.path.join(HERE, "fake-bin"))
         env["PATH"] = ":".join(path + drive.sys_path())
-        self.d = drive.Drive(BIN, ["--holt", HOLT, "--rustic", RUSTIC] + list(args), rows, cols, env, timeout=10)
+        self.d = drive.Drive(binary or BIN, ["--holt", HOLT, "--rustic", RUSTIC] + list(args), rows, cols, env, timeout=10)
 
     def says(self, phrase):
         t = self.d.dump() if self.d.plain else "".join(" " if c in screen.BOX else c for c in self.d.screen.text())
@@ -330,7 +331,7 @@ def test_plain():
 
 def test_plain_signals():
     # The files wiped first, then the signal ends it as it would have.
-    for sig, code in ((signal.SIGTERM, -15), (signal.SIGHUP, -1), (signal.SIGINT, -2)):
+    for sig, code in ((signal.SIGTERM, -15), (signal.SIGHUP, -1), (signal.SIGINT, -2), (signal.SIGQUIT, -3)):
         r = Run("plain-sig-%d" % sig, args=["--plain"])
         d = r.d
         d.wait("Choose [1-3, t, s]: ")
@@ -341,6 +342,37 @@ def test_plain_signals():
         d.signal(sig)
         r.finish(code)
         r.secrets_checked(2)
+
+
+def test_hang_up_during_a_job():
+    # The terminal goes (an ssh connection that drops) while the repository
+    # opens, bko-rescue the child of a shell as on every console.  The shell
+    # leads the session: it dies of the hang-up, and only then does the
+    # kernel send SIGHUP to bko-rescue, which is stopping the job by then.
+    # The files are wiped first.
+    def sh(name, text):
+        p = os.path.join(TMP, name)
+        with open(p, "w") as f:
+            f.write("#!/bin/sh\n" + text)
+        os.chmod(p, 0o700)
+        return p
+    slow = sh("slow-rustic", "sleep 20\n")
+    # (The exit keeps the shell from exec'ing its last command.)
+    shell = sh("hang-up-shell", "%s \"$@\"\nexit $?\n" % shlex.quote(BIN))
+    r = Run("hang-up", args=["--rustic", slow], binary=shell)
+    to_password(r)
+    password(r, PASSWORD, "Opening the backups")
+    names = lambda: [n for _, _, fs in os.walk(r.run_dir) for n in fs]
+    check("password" in names(), "hang-up: the password's file is there while the job runs (%s)" % names())
+    r.d.hang_up()
+    code = r.d.exit(15)
+    check(code == -signal.SIGHUP, "hang-up: the shell ended by it (%s)" % code)
+    # bko-rescue isn't our child: until its files are gone.
+    end = time.time() + 15
+    while os.listdir(r.run_dir) and time.time() < end:
+        time.sleep(0.05)
+    r.d.close()
+    check(os.listdir(r.run_dir) == [], "hang-up: the session's directory removed (%s)" % names())
 
 
 def test_mismatch_and_report():
@@ -1062,7 +1094,7 @@ def test_restore_plain():
     r.secrets_checked(None, commit_ok=True)
 
 
-TESTS = [test_shell_and_back, test_full_utf8_colour, test_machine_no_layout, test_full_ascii_vt220, test_recovery_key, test_plain, test_plain_signals,
+TESTS = [test_shell_and_back, test_full_utf8_colour, test_machine_no_layout, test_full_ascii_vt220, test_recovery_key, test_plain, test_plain_signals, test_hang_up_during_a_job,
          test_mismatch_and_report, test_location_with_no_stick, test_dry_run, test_older_holt, test_network, test_disks_to_review, test_disks_dry_run, test_disks_fill_lv, test_disks_kept_headers, test_disks_older_backup, test_disks_unchecked, test_disks_nosince,
          test_snapshot_newest_unchecked, test_snapshot_lone_unchecked,
          test_restore_to_done, test_restore_dry_run, test_go_on_commands, test_restore_fail_help_try_again, test_restore_wiped_try_again, test_restore_stop, test_restore_plain]

@@ -36,7 +36,12 @@ cat >"$tmp/bin/qemu-system-x86_64" <<'EOF'
 #!/bin/sh
 printf '%s\n' "$@" >"$FAKE_QEMU_ARGS"
 EOF
-chmod +x "$tmp/bin/qemu-img" "$tmp/bin/qemu-system-x86_64"
+# (On an arm64 host vm-run takes qemu-system-aarch64, the real one: the guards are the same on both.)
+cat >"$tmp/bin/uname" <<'EOF'
+#!/bin/sh
+echo x86_64
+EOF
+chmod +x "$tmp/bin/qemu-img" "$tmp/bin/qemu-system-x86_64" "$tmp/bin/uname"
 echo '{"schema": 1, "role": "cache"}' >"$tmp/store/store.json"
 obj=$tmp/store/objects/sha256-$(printf '%064d' 0).qcow2
 printf 'QFI\373object' >"$obj"
@@ -52,6 +57,7 @@ printf 'QFI\373synth' >"$synth"
 obj_sum=$(cksum <"$obj")
 
 export PATH="$tmp/bin:$PATH" FAKE_QEMU_ARGS="$tmp/qemu.args" RAM_DIR="$tmp/ram" TMPDIR="$tmp/t"
+export BKO_HOSTS_JSON="$tmp/no-hosts.json"   # (no job_slice: vm-run would start itself again with sudo on Bigfoot)
 unset MEMORY SSH_PORT
 
 # in_store as vm-run and vm-mount define it, under whichever bash runs this.

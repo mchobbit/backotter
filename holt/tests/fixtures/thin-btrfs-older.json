@@ -1,0 +1,1255 @@
+{
+  "format": "bko-holt",
+  "schema": 1,
+  "tool": {
+    "name": "bko-holt",
+    "version": "0.2.6"
+  },
+  "generated": "2026-12-23T21:35:51Z",
+  "privileged": true,
+  "host": {
+    "hostname": "deb13",
+    "machine_id": "f324a20ebf0240128f9bc91384121ddb",
+    "dmi": {
+      "sys_vendor": "QEMU",
+      "product_name": "Standard PC (i440FX + PIIX, 1996)",
+      "product_version": "pc-i440fx-11.1",
+      "board_vendor": null,
+      "board_name": null,
+      "bios_vendor": "SeaBIOS",
+      "bios_version": "1.17.0-debian-1.17.0-1~bpo13+1",
+      "bios_date": "04/01/2014",
+      "product_uuid": null,
+      "chassis_type": "1"
+    },
+    "virtualization": "kvm"
+  },
+  "os": {
+    "id": "debian",
+    "version_id": "13",
+    "version_codename": "trixie",
+    "pretty_name": "Debian GNU/Linux 13 (trixie)",
+    "debian_version": "13.7",
+    "kernel_release": "6.12.118+deb13-amd64",
+    "kernel_version": "#1 SMP PREEMPT_DYNAMIC Debian 6.12.118-1 (2026-11-20)",
+    "architecture": "x86_64",
+    "machine": "x86_64"
+  },
+  "firmware": {
+    "mode": "bios"
+  },
+  "storage": {
+    "topology": {
+      "vdb (disk, 4 GiB, gpt)": {
+        "vdb1 (partition, 1 MiB)": {},
+        "vdb2 (partition, 4 GiB) ext4 \"cmproot\" on /": {}
+      },
+      "vdc (disk, 1 GiB) LVM2_member": {
+        "dm-0 (dm, 64 MiB, rawvg-rand)": {},
+        "dm-1 (dm, 4 MiB, rawvg-pool_tmeta)": {
+          "dm-3 (dm, 600 MiB, rawvg-pool-tpool) btrfs \"cmpsrv\"": {
+            "dm-4 (dm, 600 MiB, rawvg-pool) btrfs \"cmpsrv\"": {},
+            "dm-5 (dm, 256 MiB, rawvg-thin) btrfs \"cmpsrv\" on /srv": {},
+            "dm-6 (dm, 256 MiB, rawvg-snap) btrfs \"cmpsrv\"": {}
+          }
+        },
+        "dm-2 (dm, 600 MiB, rawvg-pool_tdata) btrfs \"cmpsrv\"": {
+          "dm-3 (dm, 600 MiB, rawvg-pool-tpool) btrfs \"cmpsrv\"": {
+            "dm-4 (dm, 600 MiB, rawvg-pool) btrfs \"cmpsrv\"": {},
+            "dm-5 (dm, 256 MiB, rawvg-thin) btrfs \"cmpsrv\" on /srv": {},
+            "dm-6 (dm, 256 MiB, rawvg-snap) btrfs \"cmpsrv\"": {}
+          }
+        }
+      }
+    },
+    "disks": [
+      {
+        "name": "vdb",
+        "path": "/dev/vdb",
+        "kind": "disk",
+        "devno": "254:16",
+        "size_bytes": 4294967296,
+        "size": "4 GiB",
+        "logical_sector_size": 512,
+        "physical_sector_size": 512,
+        "model": null,
+        "vendor": "0x1af4",
+        "serial": null,
+        "wwid": null,
+        "firmware_revision": null,
+        "transport": "virtio",
+        "rotational": true,
+        "removable": false,
+        "read_only": false,
+        "discard": true,
+        "links": [
+          "/dev/disk/by-diskseq/11",
+          "/dev/disk/by-path/pci-0000:00:06.0",
+          "/dev/disk/by-path/virtio-pci-0000:00:06.0"
+        ],
+        "holders": [],
+        "slaves": [],
+        "partition_table": {
+          "type": "gpt",
+          "sector_size": 512,
+          "disk_guid": "8ed6812f-122f-4185-b45e-f88dd94853b1",
+          "revision": "1.0",
+          "header_size": 92,
+          "first_usable_lba": 34,
+          "last_usable_lba": 8388574,
+          "entries_lba": 2,
+          "entry_count": 128,
+          "entry_size": 128,
+          "primary_header_ok": true,
+          "backup_header": "ok",
+          "backup_lba": 8388607,
+          "backup_at_end": true,
+          "protective_mbr": {
+            "present": true,
+            "hybrid": false,
+            "entries": [
+              {
+                "number": 1,
+                "start_lba": 1,
+                "sectors": 8388607,
+                "start_bytes": 512,
+                "size_bytes": 4294966784,
+                "type": "0xee",
+                "type_name": "GPT",
+                "bootable": false,
+                "logical": false,
+                "extended": false,
+                "uuid": "00000000-01"
+              }
+            ]
+          },
+          "problems": []
+        },
+        "partitions": [
+          {
+            "name": "vdb1",
+            "path": "/dev/vdb1",
+            "devno": "254:17",
+            "number": 1,
+            "start_lba": 2048,
+            "end_lba": 4095,
+            "sectors": 2048,
+            "start_bytes": 1048576,
+            "size_bytes": 1048576,
+            "type": "21686148-6449-6e6f-744e-656564454649",
+            "type_name": "BIOS boot",
+            "uuid": "52785905-b4cb-41ff-9c09-59623a027c65",
+            "partlabel": "bios",
+            "attributes": "0x0000000000000000",
+            "attribute_flags": [],
+            "matches_kernel": true,
+            "links": [
+              "/dev/disk/by-diskseq/11-part1",
+              "/dev/disk/by-partlabel/bios",
+              "/dev/disk/by-partuuid/52785905-b4cb-41ff-9c09-59623a027c65",
+              "/dev/disk/by-path/pci-0000:00:06.0-part/by-partlabel/bios",
+              "/dev/disk/by-path/pci-0000:00:06.0-part/by-partnum/1",
+              "/dev/disk/by-path/pci-0000:00:06.0-part/by-partuuid/52785905-b4cb-41ff-9c09-59623a027c65",
+              "/dev/disk/by-path/pci-0000:00:06.0-part1",
+              "/dev/disk/by-path/virtio-pci-0000:00:06.0-part1"
+            ],
+            "holders": [],
+            "content": null,
+            "mounted_at": []
+          },
+          {
+            "name": "vdb2",
+            "path": "/dev/vdb2",
+            "devno": "254:18",
+            "number": 2,
+            "start_lba": 4096,
+            "end_lba": 8388574,
+            "sectors": 8384479,
+            "start_bytes": 2097152,
+            "size_bytes": 4292853248,
+            "type": "0fc63daf-8483-4772-8e79-3d69d8477de4",
+            "type_name": "Linux filesystem",
+            "uuid": "b0c85124-ac68-4ffb-b1d1-79fa95fda7bf",
+            "partlabel": "root",
+            "attributes": "0x0000000000000000",
+            "attribute_flags": [],
+            "matches_kernel": true,
+            "links": [
+              "/dev/disk/by-diskseq/11-part2",
+              "/dev/disk/by-label/cmproot",
+              "/dev/disk/by-partlabel/root",
+              "/dev/disk/by-partuuid/b0c85124-ac68-4ffb-b1d1-79fa95fda7bf",
+              "/dev/disk/by-path/pci-0000:00:06.0-part/by-label/cmproot",
+              "/dev/disk/by-path/pci-0000:00:06.0-part/by-partlabel/root",
+              "/dev/disk/by-path/pci-0000:00:06.0-part/by-partnum/2",
+              "/dev/disk/by-path/pci-0000:00:06.0-part/by-partuuid/b0c85124-ac68-4ffb-b1d1-79fa95fda7bf",
+              "/dev/disk/by-path/pci-0000:00:06.0-part/by-uuid/42709bb5-52a0-42ea-afbf-b093e732ec52",
+              "/dev/disk/by-path/pci-0000:00:06.0-part2",
+              "/dev/disk/by-path/virtio-pci-0000:00:06.0-part2",
+              "/dev/disk/by-uuid/42709bb5-52a0-42ea-afbf-b093e732ec52"
+            ],
+            "holders": [],
+            "content": {
+              "type": "ext4",
+              "usage": "filesystem",
+              "uuid": "42709bb5-52a0-42ea-afbf-b093e732ec52",
+              "label": "cmproot",
+              "version": "1.0",
+              "block_size": 4096,
+              "blocks": 1048059,
+              "size_bytes": 4292849664,
+              "free_blocks": 694073,
+              "reserved_blocks": 52402,
+              "inodes": 262144,
+              "free_inodes": 221790,
+              "inode_size": 256,
+              "inodes_per_group": 8192,
+              "blocks_per_group": 32768,
+              "first_data_block": 0,
+              "revision": 1,
+              "features": [
+                "has_journal",
+                "ext_attr",
+                "resize_inode",
+                "dir_index",
+                "orphan_file",
+                "filetype",
+                "extent",
+                "64bit",
+                "flex_bg",
+                "metadata_csum_seed",
+                "sparse_super",
+                "large_file",
+                "huge_file",
+                "dir_nlink",
+                "extra_isize",
+                "metadata_csum"
+              ],
+              "state": "clean",
+              "has_errors": false,
+              "errors_behavior": "continue",
+              "creator_os": "Linux",
+              "reserved_gdt_blocks": 511,
+              "default_hash": "half_md4",
+              "hash_seed": "94622fec-e4e7-4e1a-9e67-37b302c5e50b",
+              "mkfs_time": 1798061778,
+              "last_mounted_on": "/mnt/src",
+              "flex_bg_size": 16,
+              "descriptor_size": 64,
+              "min_extra_isize": 32,
+              "want_extra_isize": 32,
+              "journal_inode": 8
+            },
+            "mounted_at": ["/"]
+          }
+        ],
+        "boot_code": {
+          "kind": "grub2",
+          "first_bytes": "eb639000000000000000000000000000",
+          "grub_core_lba": 2048,
+          "grub_boot_drive": "0xff",
+          "grub_core_present": true,
+          "grub_core_in": "partition",
+          "post_mbr_gap": {
+            "sectors": 2047,
+            "nonzero_sectors_in_first_mib": 2
+          }
+        },
+        "content": null,
+        "mounted_at": []
+      },
+      {
+        "name": "vdc",
+        "path": "/dev/vdc",
+        "kind": "disk",
+        "devno": "254:32",
+        "size_bytes": 1073741824,
+        "size": "1 GiB",
+        "logical_sector_size": 512,
+        "physical_sector_size": 512,
+        "model": null,
+        "vendor": "0x1af4",
+        "serial": null,
+        "wwid": null,
+        "firmware_revision": null,
+        "transport": "virtio",
+        "rotational": true,
+        "removable": false,
+        "read_only": false,
+        "discard": true,
+        "links": [
+          "/dev/disk/by-diskseq/12",
+          "/dev/disk/by-id/lvm-pv-uuid-3ak6gR-HYRu-Ny8x-jCEW-tyTy-xnPz-ItHCU0",
+          "/dev/disk/by-path/pci-0000:00:07.0",
+          "/dev/disk/by-path/virtio-pci-0000:00:07.0"
+        ],
+        "holders": ["dm-0", "dm-1", "dm-2"],
+        "slaves": [],
+        "partition_table": null,
+        "partitions": [],
+        "boot_code": {
+          "kind": "none",
+          "first_bytes": "00000000000000000000000000000000"
+        },
+        "content": {
+          "type": "LVM2_member",
+          "usage": "raid",
+          "uuid": "3ak6gR-HYRu-Ny8x-jCEW-tyTy-xnPz-ItHCU0",
+          "label": null,
+          "version": "LVM2 001",
+          "label_sector": 1,
+          "device_size": 1073741824,
+          "data_area_offset": 1048576,
+          "metadata_areas": [
+            {
+              "offset": 4096,
+              "size": 1044480
+            }
+          ],
+          "vg_name": "rawvg",
+          "vg_uuid": "pvPveA-i2Uy-ecuP-WCtl-dul7-3sPP-7n3xxZ"
+        },
+        "mounted_at": []
+      }
+    ],
+    "md_arrays": [],
+    "dm_devices": [
+      {
+        "name": "dm-0",
+        "path": "/dev/dm-0",
+        "kind": "dm",
+        "devno": "253:0",
+        "size_bytes": 67108864,
+        "size": "64 MiB",
+        "logical_sector_size": 512,
+        "physical_sector_size": 512,
+        "read_only": false,
+        "discard": true,
+        "links": [
+          "/dev/disk/by-diskseq/14",
+          "/dev/disk/by-id/dm-name-rawvg-rand",
+          "/dev/disk/by-id/dm-uuid-LVM-pvPveAi2UyecuPWCtldul73sPP7n3xxZrSJ4atknxgiIFASP4ar6bbC5545VAkfh",
+          "/dev/mapper/rawvg-rand",
+          "/dev/rawvg/rand"
+        ],
+        "holders": [],
+        "slaves": ["vdc"],
+        "partition_table": null,
+        "partitions": [],
+        "content": null,
+        "mounted_at": [],
+        "dm": {
+          "dm_name": "rawvg-rand",
+          "dm_uuid": "LVM-pvPveAi2UyecuPWCtldul73sPP7n3xxZrSJ4atknxgiIFASP4ar6bbC5545VAkfh",
+          "mapper_path": "/dev/mapper/rawvg-rand",
+          "target": "lvm",
+          "vg": "rawvg",
+          "lv": "rand",
+          "vg_uuid": "pvPveA-i2Uy-ecuP-WCtl-dul7-3sPP-7n3xxZ",
+          "lv_uuid": "rSJ4at-knxg-iIFA-SP4a-r6bb-C554-5VAkfh"
+        },
+        "raw_volume": {
+          "image": "/.bko-holt/raw/rawvg/rand.img",
+          "why": "nothing bko-holt recognises is on it"
+        }
+      },
+      {
+        "name": "dm-1",
+        "path": "/dev/dm-1",
+        "kind": "dm",
+        "devno": "253:1",
+        "size_bytes": 4194304,
+        "size": "4 MiB",
+        "logical_sector_size": 512,
+        "physical_sector_size": 512,
+        "read_only": false,
+        "discard": true,
+        "links": ["/dev/mapper/rawvg-pool_tmeta"],
+        "holders": ["dm-3"],
+        "slaves": ["vdc"],
+        "partition_table": null,
+        "partitions": [],
+        "content": null,
+        "mounted_at": [],
+        "dm": {
+          "dm_name": "rawvg-pool_tmeta",
+          "dm_uuid": "LVM-pvPveAi2UyecuPWCtldul73sPP7n3xxZN5ZYJ8ssFLIZb7tmSWjHQz8R0ce4d8cB-tmeta",
+          "mapper_path": "/dev/mapper/rawvg-pool_tmeta",
+          "target": "lvm",
+          "vg": "rawvg",
+          "lv": "pool_tmeta",
+          "vg_uuid": "pvPveA-i2Uy-ecuP-WCtl-dul7-3sPP-7n3xxZ",
+          "lv_uuid": "N5ZYJ8-ssFL-IZb7-tmSW-jHQz-8R0c-e4d8cB",
+          "lv_layer": "tmeta"
+        }
+      },
+      {
+        "name": "dm-2",
+        "path": "/dev/dm-2",
+        "kind": "dm",
+        "devno": "253:2",
+        "size_bytes": 629145600,
+        "size": "600 MiB",
+        "logical_sector_size": 512,
+        "physical_sector_size": 512,
+        "read_only": false,
+        "discard": true,
+        "links": ["/dev/mapper/rawvg-pool_tdata"],
+        "holders": ["dm-3"],
+        "slaves": ["vdc"],
+        "partition_table": null,
+        "partitions": [],
+        "content": {
+          "type": "btrfs",
+          "usage": "filesystem",
+          "uuid": "5e66fbb7-c8a9-481d-92c1-1ffa32d1859f",
+          "label": "cmpsrv",
+          "version": null,
+          "total_bytes": 268435456,
+          "bytes_used": 15159296,
+          "num_devices": 1,
+          "sector_size": 4096,
+          "node_size": 16384,
+          "stripe_size": 4096,
+          "checksum": "crc32c",
+          "generation": 9,
+          "features": ["mixed_backref", "big_metadata", "extended_iref", "skinny_metadata", "no_holes"],
+          "compat_ro_features": ["free_space_tree", "free_space_tree_valid"],
+          "device": {
+            "devid": 1,
+            "uuid": "4340cfe9-fc73-4542-a550-981a474612bc",
+            "total_bytes": 268435456,
+            "bytes_used": 159383552
+          }
+        },
+        "mounted_at": [],
+        "dm": {
+          "dm_name": "rawvg-pool_tdata",
+          "dm_uuid": "LVM-pvPveAi2UyecuPWCtldul73sPP7n3xxZbXNWsDnV7ZSHTUVsh31J7eg3dS1fEask-tdata",
+          "mapper_path": "/dev/mapper/rawvg-pool_tdata",
+          "target": "lvm",
+          "vg": "rawvg",
+          "lv": "pool_tdata",
+          "vg_uuid": "pvPveA-i2Uy-ecuP-WCtl-dul7-3sPP-7n3xxZ",
+          "lv_uuid": "bXNWsD-nV7Z-SHTU-Vsh3-1J7e-g3dS-1fEask",
+          "lv_layer": "tdata"
+        }
+      },
+      {
+        "name": "dm-3",
+        "path": "/dev/dm-3",
+        "kind": "dm",
+        "devno": "253:3",
+        "size_bytes": 629145600,
+        "size": "600 MiB",
+        "logical_sector_size": 512,
+        "physical_sector_size": 512,
+        "read_only": false,
+        "discard": true,
+        "links": ["/dev/mapper/rawvg-pool-tpool"],
+        "holders": ["dm-4", "dm-5", "dm-6"],
+        "slaves": ["dm-1", "dm-2"],
+        "partition_table": null,
+        "partitions": [],
+        "content": {
+          "type": "btrfs",
+          "usage": "filesystem",
+          "uuid": "5e66fbb7-c8a9-481d-92c1-1ffa32d1859f",
+          "label": "cmpsrv",
+          "version": null,
+          "total_bytes": 268435456,
+          "bytes_used": 15159296,
+          "num_devices": 1,
+          "sector_size": 4096,
+          "node_size": 16384,
+          "stripe_size": 4096,
+          "checksum": "crc32c",
+          "generation": 9,
+          "features": ["mixed_backref", "big_metadata", "extended_iref", "skinny_metadata", "no_holes"],
+          "compat_ro_features": ["free_space_tree", "free_space_tree_valid"],
+          "device": {
+            "devid": 1,
+            "uuid": "4340cfe9-fc73-4542-a550-981a474612bc",
+            "total_bytes": 268435456,
+            "bytes_used": 159383552
+          }
+        },
+        "mounted_at": [],
+        "dm": {
+          "dm_name": "rawvg-pool-tpool",
+          "dm_uuid": "LVM-pvPveAi2UyecuPWCtldul73sPP7n3xxZWBYAxnd9yMfZ1c7WJWvEXFBvJ0hwoGrK-tpool",
+          "mapper_path": "/dev/mapper/rawvg-pool-tpool",
+          "target": "lvm",
+          "vg": "rawvg",
+          "lv": "pool-tpool",
+          "vg_uuid": "pvPveA-i2Uy-ecuP-WCtl-dul7-3sPP-7n3xxZ",
+          "lv_uuid": "WBYAxn-d9yM-fZ1c-7WJW-vEXF-BvJ0-hwoGrK",
+          "lv_layer": "tpool"
+        }
+      },
+      {
+        "name": "dm-4",
+        "path": "/dev/dm-4",
+        "kind": "dm",
+        "devno": "253:4",
+        "size_bytes": 629145600,
+        "size": "600 MiB",
+        "logical_sector_size": 512,
+        "physical_sector_size": 512,
+        "read_only": true,
+        "discard": true,
+        "links": ["/dev/mapper/rawvg-pool"],
+        "holders": [],
+        "slaves": ["dm-3"],
+        "partition_table": null,
+        "partitions": [],
+        "content": {
+          "type": "btrfs",
+          "usage": "filesystem",
+          "uuid": "5e66fbb7-c8a9-481d-92c1-1ffa32d1859f",
+          "label": "cmpsrv",
+          "version": null,
+          "total_bytes": 268435456,
+          "bytes_used": 15159296,
+          "num_devices": 1,
+          "sector_size": 4096,
+          "node_size": 16384,
+          "stripe_size": 4096,
+          "checksum": "crc32c",
+          "generation": 9,
+          "features": ["mixed_backref", "big_metadata", "extended_iref", "skinny_metadata", "no_holes"],
+          "compat_ro_features": ["free_space_tree", "free_space_tree_valid"],
+          "device": {
+            "devid": 1,
+            "uuid": "4340cfe9-fc73-4542-a550-981a474612bc",
+            "total_bytes": 268435456,
+            "bytes_used": 159383552
+          }
+        },
+        "mounted_at": [],
+        "dm": {
+          "dm_name": "rawvg-pool",
+          "dm_uuid": "LVM-pvPveAi2UyecuPWCtldul73sPP7n3xxZWBYAxnd9yMfZ1c7WJWvEXFBvJ0hwoGrK-pool",
+          "mapper_path": "/dev/mapper/rawvg-pool",
+          "target": "lvm",
+          "vg": "rawvg",
+          "lv": "pool",
+          "vg_uuid": "pvPveA-i2Uy-ecuP-WCtl-dul7-3sPP-7n3xxZ",
+          "lv_uuid": "WBYAxn-d9yM-fZ1c-7WJW-vEXF-BvJ0-hwoGrK",
+          "lv_layer": "pool"
+        }
+      },
+      {
+        "name": "dm-5",
+        "path": "/dev/dm-5",
+        "kind": "dm",
+        "devno": "253:5",
+        "size_bytes": 268435456,
+        "size": "256 MiB",
+        "logical_sector_size": 512,
+        "physical_sector_size": 512,
+        "read_only": false,
+        "discard": true,
+        "links": [
+          "/dev/disk/by-diskseq/21",
+          "/dev/disk/by-id/dm-name-rawvg-thin",
+          "/dev/disk/by-id/dm-uuid-LVM-pvPveAi2UyecuPWCtldul73sPP7n3xxZgpoRIbDeiVdAv4kB4fiCLmngUFBW7PpY",
+          "/dev/disk/by-label/cmpsrv",
+          "/dev/disk/by-uuid/5e66fbb7-c8a9-481d-92c1-1ffa32d1859f",
+          "/dev/mapper/rawvg-thin",
+          "/dev/rawvg/thin"
+        ],
+        "holders": [],
+        "slaves": ["dm-3"],
+        "partition_table": null,
+        "partitions": [],
+        "content": {
+          "type": "btrfs",
+          "usage": "filesystem",
+          "uuid": "5e66fbb7-c8a9-481d-92c1-1ffa32d1859f",
+          "label": "cmpsrv",
+          "version": null,
+          "total_bytes": 268435456,
+          "bytes_used": 15159296,
+          "num_devices": 1,
+          "sector_size": 4096,
+          "node_size": 16384,
+          "stripe_size": 4096,
+          "checksum": "crc32c",
+          "generation": 9,
+          "features": ["mixed_backref", "big_metadata", "extended_iref", "skinny_metadata", "no_holes"],
+          "compat_ro_features": ["free_space_tree", "free_space_tree_valid"],
+          "device": {
+            "devid": 1,
+            "uuid": "4340cfe9-fc73-4542-a550-981a474612bc",
+            "total_bytes": 268435456,
+            "bytes_used": 159383552
+          }
+        },
+        "mounted_at": ["/srv"],
+        "dm": {
+          "dm_name": "rawvg-thin",
+          "dm_uuid": "LVM-pvPveAi2UyecuPWCtldul73sPP7n3xxZgpoRIbDeiVdAv4kB4fiCLmngUFBW7PpY",
+          "mapper_path": "/dev/mapper/rawvg-thin",
+          "target": "lvm",
+          "vg": "rawvg",
+          "lv": "thin",
+          "vg_uuid": "pvPveA-i2Uy-ecuP-WCtl-dul7-3sPP-7n3xxZ",
+          "lv_uuid": "gpoRIb-DeiV-dAv4-kB4f-iCLm-ngUF-BW7PpY"
+        }
+      },
+      {
+        "name": "dm-6",
+        "path": "/dev/dm-6",
+        "kind": "dm",
+        "devno": "253:6",
+        "size_bytes": 268435456,
+        "size": "256 MiB",
+        "logical_sector_size": 512,
+        "physical_sector_size": 512,
+        "read_only": false,
+        "discard": true,
+        "links": [
+          "/dev/disk/by-diskseq/23",
+          "/dev/disk/by-id/dm-name-rawvg-snap",
+          "/dev/disk/by-id/dm-uuid-LVM-pvPveAi2UyecuPWCtldul73sPP7n3xxZ3y5oe7Lhx30t9hITDlYi5c4cV7SszjBG",
+          "/dev/disk/by-label/cmpsrv",
+          "/dev/disk/by-uuid/5e66fbb7-c8a9-481d-92c1-1ffa32d1859f",
+          "/dev/mapper/rawvg-snap",
+          "/dev/rawvg/snap"
+        ],
+        "holders": [],
+        "slaves": ["dm-3"],
+        "partition_table": null,
+        "partitions": [],
+        "content": {
+          "type": "btrfs",
+          "usage": "filesystem",
+          "uuid": "5e66fbb7-c8a9-481d-92c1-1ffa32d1859f",
+          "label": "cmpsrv",
+          "version": null,
+          "total_bytes": 268435456,
+          "bytes_used": 15159296,
+          "num_devices": 1,
+          "sector_size": 4096,
+          "node_size": 16384,
+          "stripe_size": 4096,
+          "checksum": "crc32c",
+          "generation": 9,
+          "features": ["mixed_backref", "big_metadata", "extended_iref", "skinny_metadata", "no_holes"],
+          "compat_ro_features": ["free_space_tree", "free_space_tree_valid"],
+          "device": {
+            "devid": 1,
+            "uuid": "4340cfe9-fc73-4542-a550-981a474612bc",
+            "total_bytes": 268435456,
+            "bytes_used": 159383552
+          }
+        },
+        "mounted_at": [],
+        "dm": {
+          "dm_name": "rawvg-snap",
+          "dm_uuid": "LVM-pvPveAi2UyecuPWCtldul73sPP7n3xxZ3y5oe7Lhx30t9hITDlYi5c4cV7SszjBG",
+          "mapper_path": "/dev/mapper/rawvg-snap",
+          "target": "lvm",
+          "vg": "rawvg",
+          "lv": "snap",
+          "vg_uuid": "pvPveA-i2Uy-ecuP-WCtl-dul7-3sPP-7n3xxZ",
+          "lv_uuid": "3y5oe7-Lhx3-0t9h-ITDl-Yi5c-4cV7-SszjBG"
+        },
+        "raw_volume": {
+          "image": "/.bko-holt/raw/rawvg/snap.img",
+          "why": "a thin snapshot of rawvg/thin"
+        }
+      }
+    ],
+    "loop_devices": [],
+    "other_devices": [
+      {
+        "name": "fd0",
+        "path": "/dev/fd0",
+        "kind": "floppy",
+        "devno": "2:0",
+        "size_bytes": 4096,
+        "size": "4 KiB",
+        "logical_sector_size": 512,
+        "physical_sector_size": 512,
+        "read_only": false,
+        "discard": false,
+        "links": [],
+        "holders": [],
+        "slaves": [],
+        "partition_table": null,
+        "partitions": [],
+        "content": null,
+        "mounted_at": []
+      },
+      {
+        "name": "sr0",
+        "path": "/dev/sr0",
+        "kind": "rom",
+        "devno": "11:0",
+        "size_bytes": 1073741312,
+        "size": "1024 MiB",
+        "logical_sector_size": 512,
+        "physical_sector_size": 512,
+        "read_only": true,
+        "discard": false,
+        "links": [
+          "/dev/cdrom",
+          "/dev/disk/by-diskseq/18",
+          "/dev/disk/by-id/ata-QEMU_DVD-ROM_QM00003",
+          "/dev/disk/by-path/pci-0000:00:01.1-ata-2",
+          "/dev/disk/by-path/pci-0000:00:01.1-ata-2.0"
+        ],
+        "holders": [],
+        "slaves": [],
+        "partition_table": null,
+        "partitions": [],
+        "content": null,
+        "mounted_at": []
+      }
+    ],
+    "lvm": {
+      "volume_groups": [
+        {
+          "name": "rawvg",
+          "id": "pvPveA-i2Uy-ecuP-WCtl-dul7-3sPP-7n3xxZ",
+          "seqno": 9,
+          "format": "lvm2",
+          "status": ["RESIZEABLE", "READ", "WRITE"],
+          "flags": [],
+          "extent_size_bytes": 4194304,
+          "max_lv": 0,
+          "max_pv": 0,
+          "metadata_copies": 0,
+          "physical_volumes": [
+            {
+              "name": "pv0",
+              "id": "3ak6gR-HYRu-Ny8x-jCEW-tyTy-xnPz-ItHCU0",
+              "device_hint": "/dev/vdc",
+              "dev_size_bytes": 1073741824,
+              "pe_start_bytes": 1048576,
+              "pe_count": 255,
+              "status": ["ALLOCATABLE"],
+              "device": "vdc"
+            }
+          ],
+          "logical_volumes": [
+            {
+              "name": "rand",
+              "id": "rSJ4at-knxg-iIFA-SP4a-r6bb-C554-5VAkfh",
+              "status": ["READ", "WRITE", "VISIBLE"],
+              "flags": [],
+              "size_bytes": 67108864,
+              "creation_host": "deb13",
+              "creation_time": 1798061838,
+              "segments": [
+                {
+                  "start_extent": 0,
+                  "extent_count": 16,
+                  "type": "striped",
+                  "stripe_count": 1,
+                  "stripes": ["pv0", 0]
+                }
+              ],
+              "active_device": "dm-0"
+            },
+            {
+              "name": "pool",
+              "id": "WBYAxn-d9yM-fZ1c-7WJW-vEXF-BvJ0-hwoGrK",
+              "status": ["READ", "WRITE", "VISIBLE"],
+              "flags": [],
+              "size_bytes": 629145600,
+              "creation_host": "deb13",
+              "creation_time": 1798061839,
+              "segments": [
+                {
+                  "start_extent": 0,
+                  "extent_count": 150,
+                  "type": "thin-pool",
+                  "metadata": "pool_tmeta",
+                  "pool": "pool_tdata",
+                  "transaction_id": 2,
+                  "chunk_size": 128,
+                  "discards": "passdown",
+                  "zero_new_blocks": 1
+                }
+              ],
+              "active_device": null,
+              "data_used_bytes": 22544384,
+              "metadata_used_bytes": 466944
+            },
+            {
+              "name": "thin",
+              "id": "gpoRIb-DeiV-dAv4-kB4f-iCLm-ngUF-BW7PpY",
+              "status": ["READ", "WRITE", "VISIBLE"],
+              "flags": [],
+              "size_bytes": 268435456,
+              "creation_host": "deb13",
+              "creation_time": 1798061839,
+              "segments": [
+                {
+                  "start_extent": 0,
+                  "extent_count": 64,
+                  "type": "thin",
+                  "thin_pool": "pool",
+                  "transaction_id": 0,
+                  "device_id": 1
+                }
+              ],
+              "active_device": "dm-5",
+              "mapped_bytes": 22544384
+            },
+            {
+              "name": "snap",
+              "id": "3y5oe7-Lhx3-0t9h-ITDl-Yi5c-4cV7-SszjBG",
+              "status": ["READ", "WRITE", "VISIBLE"],
+              "flags": ["ACTIVATION_SKIP"],
+              "size_bytes": 268435456,
+              "creation_host": "deb13",
+              "creation_time": 1798061842,
+              "segments": [
+                {
+                  "start_extent": 0,
+                  "extent_count": 64,
+                  "type": "thin",
+                  "thin_pool": "pool",
+                  "transaction_id": 1,
+                  "device_id": 2,
+                  "origin": "thin"
+                }
+              ],
+              "active_device": "dm-6",
+              "mapped_bytes": 22544384
+            },
+            {
+              "name": "lvol0_pmspare",
+              "id": "MyFlK0-s5CL-7EQ1-kxGM-pgVj-cBPN-yIkyIB",
+              "status": ["READ", "WRITE"],
+              "flags": [],
+              "size_bytes": 4194304,
+              "creation_host": "deb13",
+              "creation_time": 1798061839,
+              "segments": [
+                {
+                  "start_extent": 0,
+                  "extent_count": 1,
+                  "type": "striped",
+                  "stripe_count": 1,
+                  "stripes": ["pv0", 16]
+                }
+              ],
+              "active_device": null
+            },
+            {
+              "name": "pool_tmeta",
+              "id": "N5ZYJ8-ssFL-IZb7-tmSW-jHQz-8R0c-e4d8cB",
+              "status": ["READ", "WRITE"],
+              "flags": [],
+              "size_bytes": 4194304,
+              "creation_host": "deb13",
+              "creation_time": 1798061839,
+              "segments": [
+                {
+                  "start_extent": 0,
+                  "extent_count": 1,
+                  "type": "striped",
+                  "stripe_count": 1,
+                  "stripes": ["pv0", 167]
+                }
+              ],
+              "active_device": null
+            },
+            {
+              "name": "pool_tdata",
+              "id": "bXNWsD-nV7Z-SHTU-Vsh3-1J7e-g3dS-1fEask",
+              "status": ["READ", "WRITE"],
+              "flags": [],
+              "size_bytes": 629145600,
+              "creation_host": "deb13",
+              "creation_time": 1798061839,
+              "segments": [
+                {
+                  "start_extent": 0,
+                  "extent_count": 150,
+                  "type": "striped",
+                  "stripe_count": 1,
+                  "stripes": ["pv0", 17]
+                }
+              ],
+              "active_device": null
+            }
+          ],
+          "creation_host": "deb13",
+          "creation_time": 1798061842
+        }
+      ]
+    },
+    "zfs": {
+      "pools_from_labels": [],
+      "zpool_cache": null,
+      "tools": {
+        "imported_pools": [],
+        "datasets": []
+      }
+    },
+    "btrfs": [
+      {
+        "uuid": "5e66fbb7-c8a9-481d-92c1-1ffa32d1859f",
+        "label": "cmpsrv",
+        "devices": ["dm-5"],
+        "mounted": true,
+        "features": ["extended_iref", "free_space_tree", "no_holes", "skinny_metadata"],
+        "allocation_profiles": {
+          "data": ["single"],
+          "metadata": ["dup"],
+          "system": ["dup"]
+        },
+        "mounted_subvolumes": [
+          {
+            "target": "/srv",
+            "subvol": "/"
+          }
+        ],
+        "subvolumes": [],
+        "default_subvolume": {
+          "id": 5
+        },
+        "top_level": {
+          "readonly": false,
+          "properties": {
+            "ro": "false"
+          },
+          "uncompressed_bytes": null
+        },
+        "quota_enabled": false,
+        "qgroups": null
+      },
+      {
+        "uuid": "5e66fbb7-c8a9-481d-92c1-1ffa32d1859f",
+        "label": "cmpsrv",
+        "devices": ["dm-6"],
+        "mounted": false,
+        "features": null,
+        "allocation_profiles": null,
+        "mounted_subvolumes": [],
+        "subvolumes": null,
+        "default_subvolume": null,
+        "top_level": null,
+        "quota_enabled": null,
+        "qgroups": null
+      }
+    ],
+    "xfs_external_logs": [],
+    "mounts": [
+      {
+        "target": "/",
+        "source": "/dev/vdb2",
+        "fstype": "ext4",
+        "devno": "254:18",
+        "device": "vdb2",
+        "root": "/",
+        "options": "ro,noatime",
+        "super_options": "ro",
+        "size_bytes": 4141559808,
+        "used_bytes": 1298636800,
+        "available_bytes": 2611507200
+      },
+      {
+        "target": "/srv",
+        "source": "/dev/mapper/rawvg-thin",
+        "fstype": "btrfs",
+        "devno": "0:50",
+        "device": "dm-5",
+        "root": "/",
+        "options": "ro,noatime",
+        "super_options": "ro,discard=async,space_cache=v2,subvolid=5,subvol=/",
+        "size_bytes": 268435456,
+        "used_bytes": 22040576,
+        "available_bytes": 169455616
+      },
+      {
+        "target": "/mnt",
+        "source": "bkoshare",
+        "fstype": "9p",
+        "devno": "0:49",
+        "device": null,
+        "root": "/",
+        "options": "ro,relatime",
+        "super_options": "ro,access=client,trans=virtio",
+        "size_bytes": 32212254720,
+        "used_bytes": 1817313280,
+        "available_bytes": 30394941440
+      }
+    ],
+    "physical_root": "/",
+    "backup_sources": [
+      {
+        "path": "/",
+        "from": "/",
+        "device": "vdb2",
+        "fstype": "ext4",
+        "source": "/dev/vdb2",
+        "subvol": null
+      },
+      {
+        "path": "/.bko-holt/raw/rawvg/rand.img",
+        "from": null,
+        "device": "dm-0",
+        "fstype": "raw",
+        "source": "/dev/rawvg/rand",
+        "subvol": null,
+        "note": "a raw volume (nothing bko-holt recognises is on it): the LV's bytes as a sparse image file at this path of the backup's tree, not a mount (e.g. `cp --sparse=always /dev/rawvg/rand TREE/.bko-holt/raw/rawvg/rand.img`); load writes it back to rawvg/rand"
+      },
+      {
+        "path": "/.bko-holt/raw/rawvg/snap.img",
+        "from": null,
+        "device": "dm-6",
+        "fstype": "raw",
+        "source": "/dev/rawvg/snap",
+        "subvol": null,
+        "note": "a raw volume (a thin snapshot of rawvg/thin): the LV's bytes as a sparse image file at this path of the backup's tree, not a mount (e.g. `cp --sparse=always /dev/rawvg/snap TREE/.bko-holt/raw/rawvg/snap.img`); it has activation skip: `lvchange -ay -K` it first; load writes it back to rawvg/snap"
+      },
+      {
+        "path": "/mnt",
+        "from": "/mnt",
+        "device": null,
+        "fstype": "9p",
+        "source": "bkoshare",
+        "subvol": null
+      },
+      {
+        "path": "/srv",
+        "from": "/srv",
+        "device": "dm-5",
+        "fstype": "btrfs",
+        "source": "/dev/mapper/rawvg-thin",
+        "subvol": "/"
+      }
+    ],
+    "swaps": [
+      {
+        "file": "/dev/vda2",
+        "type": "partition",
+        "size_bytes": 2047864832,
+        "used_bytes": 0,
+        "priority": -2,
+        "device": null
+      }
+    ],
+    "fstab": [
+      {
+        "spec": "UUID=42709bb5-52a0-42ea-afbf-b093e732ec52",
+        "file": "/",
+        "type": "ext4",
+        "options": "errors=remount-ro",
+        "freq": 0,
+        "passno": 1,
+        "resolves_to": "vdb2"
+      },
+      {
+        "spec": "UUID=5e66fbb7-c8a9-481d-92c1-1ffa32d1859f",
+        "file": "/srv",
+        "type": "btrfs",
+        "options": "defaults,nofail",
+        "freq": 0,
+        "passno": 0,
+        "resolves_to": "dm-6",
+        "ambiguous": {
+          "devices": ["dm-4", "dm-5", "dm-6"],
+          "picked_by": "udev_link",
+          "link": "/dev/disk/by-uuid/5e66fbb7-c8a9-481d-92c1-1ffa32d1859f"
+        }
+      }
+    ],
+    "crypttab": null,
+    "mdadm_conf": {
+      "arrays": [],
+      "settings": {
+        "homehost": "<system>",
+        "mailaddr": "root"
+      }
+    },
+    "sys_tz_minuteswest": 0
+  },
+  "boot": {
+    "loader": {
+      "name": "grub",
+      "firmware": "bios",
+      "via_shim": false,
+      "package": "grub-pc",
+      "evidence": ["vdb's MBR holds GRUB 2's boot.img", "package grub-pc is installed"]
+    },
+    "efi": null,
+    "esps": [],
+    "grub": {
+      "dir": "/boot/grub",
+      "installed_platforms": ["i386-pc"],
+      "grub_cfg": {
+        "entries": [
+          "Debian GNU/Linux",
+          "Advanced options for Debian GNU/Linux>Debian GNU/Linux, with Linux 6.12.118+deb13-amd64",
+          "Advanced options for Debian GNU/Linux>Debian GNU/Linux, with Linux 6.12.118+deb13-amd64 (recovery mode)",
+          "Advanced options for Debian GNU/Linux>Debian GNU/Linux, with Linux 6.12.115+deb13.1-amd64",
+          "Advanced options for Debian GNU/Linux>Debian GNU/Linux, with Linux 6.12.115+deb13.1-amd64 (recovery mode)",
+          "Advanced options for Debian GNU/Linux>Debian GNU/Linux, with Linux 6.12.38+deb13-amd64",
+          "Advanced options for Debian GNU/Linux>Debian GNU/Linux, with Linux 6.12.38+deb13-amd64 (recovery mode)",
+          "UEFI Firmware Settings"
+        ],
+        "search_uuids": ["42709bb5-52a0-42ea-afbf-b093e732ec52"],
+        "modules": [
+          "all_video",
+          "efi_gop",
+          "efi_uga",
+          "ieee1275_fb",
+          "vbe",
+          "vga",
+          "video_bochs",
+          "video_cirrus",
+          "gzio",
+          "part_gpt",
+          "ext2",
+          "bli"
+        ],
+        "default_linux": "/boot/vmlinuz-6.12.118+deb13-amd64 root=UUID=42709bb5-52a0-42ea-afbf-b093e732ec52 ro console=tty0 console=ttyS0,115200n8 quiet",
+        "default_initrd": "/boot/initrd.img-6.12.118+deb13-amd64",
+        "lang": null
+      },
+      "grubenv": {},
+      "default_grub": {
+        "GRUB_DEFAULT": "0",
+        "GRUB_TIMEOUT": "5",
+        "GRUB_DISTRIBUTOR": "`( . /etc/os-release && echo ${NAME} )`",
+        "GRUB_CMDLINE_LINUX_DEFAULT": "quiet",
+        "GRUB_CMDLINE_LINUX": "console=tty0 console=ttyS0,115200n8",
+        "GRUB_TERMINAL": "serial",
+        "GRUB_SERIAL_COMMAND": "serial --unit=0 --speed=115200 --word=8 --parity=no --stop=1"
+      },
+      "debconf": {
+        "grub-pc/install_devices": "/dev/vda",
+        "grub-pc/install_devices_empty": "false",
+        "grub-pc/timeout": "5",
+        "grub2/enable_os_prober": "false",
+        "grub2/gnumach_cmdline": "console=tty0 console=ttyS0,115200n8",
+        "grub2/linux_cmdline": "console=tty0 console=ttyS0,115200n8",
+        "grub2/linux_cmdline_default": "quiet"
+      }
+    },
+    "systemd_boot": null,
+    "kernels": {
+      "installed": [
+        {
+          "version": "6.12.38+deb13-amd64",
+          "vmlinuz_bytes": 12097472,
+          "initrd_bytes": 37418063,
+          "config": true,
+          "running": false,
+          "modules_installed": true
+        },
+        {
+          "version": "6.12.115+deb13.1-amd64",
+          "vmlinuz_bytes": 12167104,
+          "initrd_bytes": 37549219,
+          "config": true,
+          "running": false,
+          "modules_installed": true
+        },
+        {
+          "version": "6.12.118+deb13-amd64",
+          "vmlinuz_bytes": 12179392,
+          "initrd_bytes": 41378497,
+          "config": true,
+          "running": true,
+          "modules_installed": true
+        }
+      ],
+      "symlinks": {
+        "/vmlinuz": "boot/vmlinuz-6.12.118+deb13-amd64",
+        "/vmlinuz.old": "boot/vmlinuz-6.12.115+deb13.1-amd64",
+        "/initrd.img": "boot/initrd.img-6.12.118+deb13-amd64",
+        "/initrd.img.old": "boot/initrd.img-6.12.115+deb13.1-amd64"
+      }
+    },
+    "cmdline": {
+      "raw": "BOOT_IMAGE=/vmlinuz-6.12.118+deb13-amd64 root=UUID=6e86ddf7-f8da-4495-a38d-3cc664d5bdae ro rootflags=subvol=@rootfs console=tty0 console=ttyS0,115200n8 quiet",
+      "words": [
+        "BOOT_IMAGE=/vmlinuz-6.12.118+deb13-amd64",
+        "root=UUID=6e86ddf7-f8da-4495-a38d-3cc664d5bdae",
+        "ro",
+        "rootflags=subvol=@rootfs",
+        "console=tty0",
+        "console=ttyS0,115200n8",
+        "quiet\n"
+      ],
+      "storage": {
+        "BOOT_IMAGE": "/vmlinuz-6.12.118+deb13-amd64",
+        "root": "UUID=6e86ddf7-f8da-4495-a38d-3cc664d5bdae",
+        "ro": "",
+        "rootflags": "subvol=@rootfs"
+      }
+    },
+    "kernel_cmdline_file": null,
+    "initramfs": {
+      "generator": "initramfs-tools",
+      "modules": "most",
+      "compress": "zstd",
+      "resume": null,
+      "crypttab_in_initramfs": false
+    },
+    "packages": {
+      "grub-pc": "2.12-9+deb13u2",
+      "grub-pc-bin": "2.12-9+deb13u2",
+      "grub2-common": "2.12-9+deb13u2",
+      "grub-common": "2.12-9+deb13u2",
+      "efibootmgr": "18-2",
+      "os-prober": "1.83",
+      "linux-image-amd64": "6.12.118-1",
+      "initramfs-tools": "0.148.4",
+      "mdadm": "4.4-11+deb13u1",
+      "lvm2": "2.03.31-2",
+      "thin-provisioning-tools": "1.1.0-4+b1",
+      "cryptsetup": "2:2.7.5-2",
+      "cryptsetup-bin": "2:2.7.5-2",
+      "zfsutils-linux": "2.4.4-1~bpo13+1",
+      "zfs-dkms": "2.4.4-1~bpo13+1",
+      "btrfs-progs": "6.14-1",
+      "xfsprogs": "6.13.0-2+deb13u1",
+      "e2fsprogs": "1.47.2-3+b12",
+      "dosfstools": "4.2-1.2",
+      "jfsutils": "1.1.15-6",
+      "f2fs-tools": "1.16.0-1.1+b1",
+      "nilfs-tools": "2.2.11-2",
+      "linux-base": "4.12.1"
+    },
+    "package_db": "dpkg"
+  },
+  "keyboard": {
+    "console": null,
+    "boot_prompt": {
+      "where": "none",
+      "builder": null,
+      "native": null,
+      "us_fallback": null,
+      "why": "no encrypted container asks for a passphrase at start-up",
+      "xkb": null
+    },
+    "prompts": [],
+    "xkb": null,
+    "desktop": null,
+    "at_setup": null,
+    "canonical": null,
+    "notes": []
+  },
+  "time": {
+    "zone": "Etc/UTC",
+    "zone_from": "symlink",
+    "zone_file": "/etc/localtime",
+    "posix_rule": "UTC0",
+    "utc_offset_seconds": 0,
+    "abbreviation": "UTC",
+    "measured_at": "2026-12-23T21:35:51Z",
+    "rtc": "utc",
+    "rtc_from": "default"
+  },
+  "warnings": []
+}

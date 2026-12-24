@@ -40,9 +40,10 @@
 //! - run.json also names us (`owner`): while we are open another
 //!   bko-rescue only looks on, from run to run, and wipes, restarts and
 //!   goes on with nothing (QA 4).
-//! - A run's systemd unit is in run.json before systemd is asked for it.
-//!   Until the run has said its pid, a later bko-rescue asks systemd
-//!   whether it runs, and does nothing on a doubt (`earlier_run`).
+//! - run.json is written before a run is started, with its systemd unit,
+//!   and again with its pid at once where the system says it, else when
+//!   its `start` does.  Until then a later bko-rescue asks systemd whether
+//!   it runs, and does nothing on a doubt (`earlier_run`).
 //! - What bko-holt warned of, in any of the restore's runs, is on its last
 //!   screen: a warning may be of the next start (QA 6).
 
@@ -84,6 +85,7 @@ pub(crate) const B_FOLLOW: usize = 73;
 pub(crate) const B_FIRST: usize = 74;
 pub(crate) const B_WARNINGS: usize = 75;
 pub(crate) const B_LOOK: usize = 76;
+pub(crate) const B_TO_DO: usize = 77;
 
 /// The most of the events file read at each look (rescue-tui.md: the
 /// follower reads 4 MiB a tick).
@@ -428,19 +430,25 @@ fn run_file(base: &Path, b: &[u8]) -> Option<RunFile> {
     Some(RunFile { events, stderr, pid: pid(v.get_u64("pid")), unit, host, steps_left, before, owner, dir })
 }
 
-/// F's run: its pid, run.json's (there from a tick after its start on),
-/// else its events' start; and whether its end came, from the file's last
-/// EVENTS_PER_TICK (a long run's begins mid-line there).
+/// run.json as it is now, when it names a session of a bko-rescue's.
+fn run_json(sys: &dyn Sys) -> Option<RunFile> {
+    let base = sys.run_base();
+    run_file(&base, &sys.read(&base.join(RUN_JSON), RUN_JSON_MAX)?)
+}
+
+/// F's run: its pid, run.json's (there once it was started, where the
+/// system says it), else its events' start; and whether its end came, from
+/// the file's last EVENTS_PER_TICK (a long run's begins mid-line there).
 fn load_of(sys: &dyn Sys, f: &RunFile) -> (Option<u32>, bool) {
     let tail = sys.read_tail(&f.events, EVENTS_PER_TICK).unwrap_or_default();
     let (start, ended) = scan_tail(&tail, tail.len() < EVENTS_PER_TICK);
     (f.pid.or(start.and_then(|p| u32::try_from(p).ok())), ended)
 }
 
-/// F's run is in a unit and hasn't said anything yet: its bko-rescue may
+/// F's run has no pid and hasn't said anything yet: its bko-rescue may
 /// still be starting it.
 fn not_begun(sys: &dyn Sys, f: &RunFile) -> bool {
-    f.unit.is_some() && f.pid.is_none() && sys.read_tail(&f.events, 1).is_none_or(|b| b.is_empty())
+    f.pid.is_none() && sys.read_tail(&f.events, 1).is_none_or(|b| b.is_empty())
 }
 
 /// N of a run's `events-N`.
@@ -502,15 +510,9 @@ enum Other {
 fn other(sys: &dyn Sys, r: &Restore) -> Other {
     let Some(a) = &r.attached else { return Other::Over(None) };
     let open = a.owner.open(sys);
-    let base = sys.run_base();
-    let file = sys.read(&base.join(RUN_JSON), RUN_JSON_MAX).and_then(|b| run_file(&base, &b)).filter(|f| f.dir == a.dir);
-    // Try again's runs name their files from 1 again: the unit tells, or
-    // the pid.
-    let last = r.last.as_ref().and_then(|l| l.pid).and_then(|p| u32::try_from(p).ok());
-    let new = |f: &RunFile| r.events.as_ref() != Some(&f.events) || r.unit != f.unit || f.pid.or_else(|| load_of(sys, f).0).is_some_and(|p| last.is_some_and(|l| l != p));
-    match (file, open) {
+    match (run_json(sys).filter(|f| f.dir == a.dir), open) {
         (Some(f), Some(pid)) if not_begun(sys, &f) => Other::Between(pid),
-        (Some(f), _) if new(&f) => Other::Next(Box::new(f)),
+        (Some(f), _) if r.is_next(sys, &f) => Other::Next(Box::new(f)),
         (Some(_), Some(pid)) => Other::Between(pid),
         (_, open) => Other::Over(open),
     }
@@ -587,12 +589,30 @@ impl Restore {
             run.keys_wiped = true;
             sys::wipe_secrets(own);
         }
-        if let Some(a) = self.attached.as_mut().filter(|a| !a.keys_wiped) {
-            if a.owner.open(sys).is_none() {
-                a.keys_wiped = true;
-                sys::wipe_secrets(&a.dir);
-            }
+        if self.attached.as_ref().is_none_or(|a| a.keys_wiped || a.owner.open(sys).is_some()) {
+            return;
         }
+        // Seen late, that one may have started its next run before it went:
+        // the secrets are that run's then.
+        if run_json(sys).is_some_and(|f| self.is_next(sys, &f)) {
+            return;
+        }
+        if let Some(a) = self.attached.as_mut() {
+            a.keys_wiped = true;
+            sys::wipe_secrets(&a.dir);
+        }
+    }
+
+    /// Whether run.json F is the followed restore's bko-rescue's, and names
+    /// another run than the one followed (last).  Try again's runs name
+    /// their files from 1 again: the unit tells, or the pid.
+    fn is_next(&self, sys: &dyn Sys, f: &RunFile) -> bool {
+        if self.attached.as_ref().is_none_or(|a| a.dir != f.dir) {
+            return false;
+        }
+        let of = self.run.as_ref().map(|x| &x.follow).or(self.last.as_ref());
+        let pid = of.and_then(|l| l.pid).and_then(|p| u32::try_from(p).ok());
+        self.events.as_ref() != Some(&f.events) || self.unit != f.unit || f.pid.or_else(|| load_of(sys, f).0).is_some_and(|p| pid.is_some_and(|l| l != p))
     }
 
     /// The rows, with the running run's stages over them.
@@ -1104,19 +1124,16 @@ impl App {
         if let Some(r) = self.restore.as_mut() {
             r.unit = cmd.unit.clone();
         }
-        if cmd.unit.is_some() {
-            // Once systemd is asked it may run, whether or not we are
-            // still here for the answer.
+        if how == How::Detached {
+            // Its key files and password outlive us, as it does.  Before it
+            // starts: once systemd is asked it may run, whether or not we
+            // are still here for the answer, and run.json never names the
+            // run before it, which ended.
             self.session.keep = Some(None);
             self.write_run_json(&events, &stderr, None);
         }
         match self.sys.start_load(cmd, how, &events, &stderr) {
             Ok(job) => {
-                if job.detached() {
-                    // Its key files and password outlive us, as it does.
-                    self.session.keep = Some(None);
-                    self.write_run_json(&events, &stderr, None);
-                }
                 let run = Run {
                     job,
                     follow: Follow::new(),
@@ -1135,6 +1152,7 @@ impl App {
                     r.events = Some(events);
                     r.run = Some(run);
                 }
+                self.keep_for_run();
             }
             Err(sys::NotStarted::No(why)) => self.fail_now(s::NOT_STARTED, why),
             Err(sys::NotStarted::Unsure { unit, why }) => self.may_run(&unit, &why),
@@ -1174,6 +1192,8 @@ impl App {
             }
             let a = {
                 let (own, sys) = (&self.session.dir, &*self.sys);
+                // run.json has no pid yet: written once `start` says it.
+                let unnamed = self.session.keep == Some(None);
                 let r = self.restore.as_mut()?;
                 let assemble = &assemble;
                 let host = &host;
@@ -1183,7 +1203,7 @@ impl App {
                     }
                     r.wipe_at_keys_done(own, sys);
                     let Some(run) = r.run.as_ref() else { return Tick::Done };
-                    if run.finished() {
+                    if run.finished() || (unnamed && run.pid().is_some()) {
                         return Tick::Done;
                     }
                     let ms = run.ms();
@@ -1237,13 +1257,14 @@ impl App {
     }
 
     /// The session keeps its files while a detached load runs, and
-    /// run.json says its pid once it is known.
+    /// run.json says its pid once it is known (`start`'s, where the system
+    /// didn't say it at the start).
     fn keep_for_run(&mut self) {
         let Some(run) = self.restore.as_ref().and_then(|r| r.run.as_ref()) else { return };
         if !run.job.detached() {
             return;
         }
-        let pid = run.pid();
+        let pid = run.pid().or_else(|| run.job.pid());
         if self.session.keep == Some(None) && pid.is_some() {
             self.session.keep = Some(pid);
             let (e, st) = (run.events.clone(), self.session.path(&format!("stderr-{}", self.restore.as_ref().map_or(0, |r| r.next))));
@@ -1251,12 +1272,29 @@ impl App {
         }
     }
 
+    /// Whether run.json's bytes B name this session.
+    fn names_us(&self, b: &[u8]) -> bool {
+        run_file(&self.sys.run_base(), b).is_some_and(|f| f.dir == self.session.dir)
+    }
+
+    fn put_run_json(&self, b: &[u8]) -> std::io::Result<()> {
+        let base = self.sys.run_base();
+        let tmp = base.join(format!("{RUN_JSON}.{}", std::process::id()));
+        sys::wipe_file(&tmp);
+        write_new(&tmp, b)?;
+        std::fs::rename(&tmp, base.join(RUN_JSON))
+    }
+
     /// `run.json`, beside the sessions: where a detached load's events are,
     /// and its session (rescue-tui.md: a restarted bko-rescue "finds load
     /// still running and carries on here"); how many runs come after it,
     /// the stages those before it did or passed over, and us (`Owner`).
+    /// Another session's is put back once this restore ended
+    /// (`restore_ended`): its load may be the one running, and bko-holt
+    /// refuses ours then.
     fn write_run_json(&mut self, events: &Path, stderr: &Path, pid: Option<u32>) {
         let base = self.sys.run_base();
+        let other = self.sys.read(&base.join(RUN_JSON), RUN_JSON_MAX).filter(|b| run_file(&base, b).is_some_and(|f| f.dir != self.session.dir));
         let install = self.chosen().map(|m| m.install_id.clone()).unwrap_or_default();
         let r = self.restore.as_ref();
         let left = r.map_or(0, |r| r.runs.len().saturating_sub(r.next));
@@ -1276,10 +1314,14 @@ impl App {
             .set("skipped", rows(Mark::Skipped))
             .set("owner", crate::json::Obj::new().set("pid", me).set("start", self.sys.proc_start(me)))
             .build();
-        let tmp = base.join(format!("{RUN_JSON}.{me}"));
-        sys::wipe_file(&tmp);
-        if write_new(&tmp, doc.compact().as_bytes()).is_ok() {
-            let _ = std::fs::rename(&tmp, base.join(RUN_JSON));
+        match (self.put_run_json(doc.compact().as_bytes()), other) {
+            (Ok(()), Some(b)) => self.other_run = Some(b),
+            // Not our old one: it names a run that ended, so a later
+            // bko-rescue would wipe this one's files.
+            (Err(_), None) => {
+                let _ = std::fs::remove_file(base.join(RUN_JSON));
+            }
+            _ => {}
         }
     }
 
@@ -1456,7 +1498,12 @@ impl App {
     /// open, its files and the log are its own to see to.
     fn restore_ended(&mut self) {
         self.session.keep = None;
-        remove_run_json(&self.sys.run_base(), &self.session.dir);
+        // Another's run.json, which ours took the place of, is put back.
+        let at = self.sys.run_base().join(RUN_JSON);
+        let other = self.other_run.take();
+        if std::fs::read(&at).ok().is_none_or(|b| self.names_us(&b)) && !other.is_some_and(|b| self.put_run_json(&b).is_ok()) {
+            let _ = std::fs::remove_file(at);
+        }
         if !self.end_other() || self.restore.as_ref().is_some_and(|r| r.log.is_some() || matches!(r.end, Some(End::Step { .. }))) {
             return;
         }
@@ -1591,7 +1638,7 @@ impl App {
         }
     }
 
-    fn done(&mut self, ui: &mut dyn Ui) -> Go {
+    pub(crate) fn done(&mut self, ui: &mut dyn Ui) -> Go {
         let full = ui.full_screen();
         let host = self.restore_host();
         let r = self.restore.as_ref().expect("a restore ended");
@@ -1603,22 +1650,54 @@ impl App {
             head.push_str(s::DONE_PASSPHRASE);
             head.push_str("\n\n");
         }
+        let boot = self.boot_areas_again();
+        let mut to_do = String::new();
+        if !boot.is_empty() {
+            to_do.push_str(s::BOOT_AREAS_AGAIN);
+            for b in &boot {
+                to_do.push('\n');
+                to_do.push_str(b);
+            }
+            to_do.push_str("\n\n");
+        }
+        let mut last = String::new();
         let after = self.after_first();
         if !after.is_empty() {
-            head.push_str(s::AFTER_FIRST);
+            last.push_str(s::AFTER_FIRST);
             for a in &after {
-                head.push('\n');
-                head.push_str(a);
+                last.push('\n');
+                last.push_str(a);
             }
-            head.push_str("\n\n");
+            last.push_str("\n\n");
         }
         let tail = s::remove_stick(&host);
-        let (text, way) = self.end_text(full, &rows, &self.log_words(false), |log| format!("{head}{log}\n\n{tail}"));
+        let words = self.log_words(false);
+        let build = |to_do: &str| self.end_text(full, &rows, &words, |log| format!("{head}{to_do}{last}{log}\n\n{tail}"));
+        let (mut text, mut way) = build(&to_do);
+        // Too long for the box with any of the log's words, and the warnings
+        // only counted: a line in their place, and a button that shows them.
+        let short = full && !boot.is_empty() && !fits(&text);
+        if short {
+            let first = self.accept_empty_boot.iter().find(|b| b.1.is_some()).map(|b| Clean::line(&b.0, cap::LINE));
+            (text, way) = build(&format!("{}\n\n", s::boot_areas_short(first.as_ref().map_or("", Clean::as_str), boot.len() - 1)));
+        }
         let mut m = Message::new(Chrome::new(o(s::SCR_DONE), Clean::line(&s::done_title(&host), cap::LINE)), text);
         m.buttons = vec![Button::other(s::BTN_RESTART, None, B_RESTART), Button::shell(), Button::other(s::BTN_POWER_OFF, None, B_POWER)];
+        if short {
+            m.buttons.insert(1, Button::other(s::BTN_TO_DO, None, B_TO_DO));
+        }
         m.chrome.keys = Some(o(s::DONE_KEYS));
         loop {
             match self.end_message(ui, &mut m, &way) {
+                Answer::Button(B_TO_DO) => {
+                    let lines = crate::text::wrap(&Clean::text(to_do.trim_end(), cap::PROBLEM * 2), usize::from(crate::widgets::TEXT_W));
+                    let mut v = TextView::new(Chrome::ours(s::SCR_DONE, s::TO_DO_TITLE), lines);
+                    v.buttons.push(Button::back());
+                    match ui.view(&v) {
+                        Answer::Ok(()) | Answer::Back => {}
+                        a => return Go::of(a),
+                    }
+                }
                 Answer::Button(B_RESTART) => {
                     if let Some(g) = self.restart(ui) {
                         return g;
@@ -1677,6 +1756,15 @@ impl App {
                 a => return a,
             }
         }
+    }
+
+    /// The boot areas restored without (`accept_empty_boot`): what
+    /// bko-holt says is left to do.
+    pub(crate) fn boot_areas_again(&self) -> Vec<String> {
+        self.accept_empty_boot
+            .iter()
+            .filter_map(|(d, a)| Some(s::boot_area_again(Clean::line(d, cap::LINE).as_str(), Clean::line(a.as_deref()?, cap::PROBLEM).as_str())))
+            .collect()
     }
 
     /// "After the first start": the tokens to enrol again, the
@@ -2366,20 +2454,22 @@ impl App {
     /// whose bko-rescue is open and may start another (follow it), or one
     /// with both gone (its files wiped now).  While the load's pid isn't
     /// known, systemd is asked whether its unit runs.  With no clear
-    /// answer nothing is wiped, and nothing here leads to another restore.
+    /// answer nothing is wiped, and nothing here leads to another restore;
+    /// with no unit to ask of nothing is wiped either (`earlier_unknown`).
     pub(crate) fn earlier_run(&mut self, ui: &mut dyn Ui) -> Option<Go> {
         let base = self.sys.run_base();
         let at = base.join(RUN_JSON);
         let b = self.sys.read(&at, RUN_JSON_MAX)?;
-        let Some(f) = run_file(&base, &b).filter(|f| f.dir != self.session.dir) else {
+        let Some(f) = run_file(&base, &b).filter(|f| f.dir != self.session.dir && f.dir.is_dir()) else {
             let _ = std::fs::remove_file(at);
             return None;
         };
         let host = f.host.as_deref().map_or_else(|| "this machine".to_string(), |h| Clean::line(h, cap::HOSTNAME).as_str().to_string());
         let (pid, ended) = load_of(&*self.sys, &f);
         let open = f.owner.open(&*self.sys);
-        // Its unit, while that is all there is to go by.
-        let mut unit = f.unit.as_deref().filter(|_| pid.is_none() && !ended && open.is_none());
+        // Whether it runs, its unit is then all there is to go by.
+        let unsaid = pid.is_none() && !ended && open.is_none();
+        let mut unit = f.unit.as_deref().filter(|_| unsaid);
         if let Some(u) = unit {
             match self.unit_runs(ui, u) {
                 Ok(Some(true)) => {}
@@ -2387,6 +2477,8 @@ impl App {
                 Ok(None) => return Some(self.may_be_running(ui, &s::may_run_yet(&host, u), true)),
                 Err(g) => return Some(g),
             }
+        } else if unsaid {
+            return self.earlier_unknown(ui, &host);
         }
         let runs = pid.map_or(unit.is_some(), |p| self.sys.alive(p)) && !ended;
         if !runs && open.is_none() {
@@ -2405,11 +2497,30 @@ impl App {
             Answer::Button(B_FOLLOW) | Answer::Ok(()) => {}
             a => return Some(Go::of(a)),
         }
+        // Another run by now (Try again's first is events-1 again), or the
+        // restore ended: looked at anew, never followed as the old one.
+        if self.sys.read(&at, RUN_JSON_MAX).as_ref() != Some(&b) {
+            return Some(Go::Stay);
+        }
         self.restore = None;
         self.warned = Warned::default();
         self.follow_run(&f, unit).ok()?;
         self.first = Step::Restore;
         Some(Go::Swap(Step::Restore))
+    }
+
+    /// A run with no pid, no end and no unit, its bko-rescue gone: it may
+    /// be running, so nothing is wiped.  Not by bko-holt's lock: load takes
+    /// it only once it has read the layout, so no lock doesn't say that no
+    /// load runs.
+    fn earlier_unknown(&mut self, ui: &mut dyn Ui, host: &str) -> Option<Go> {
+        let mut m = Message::new(Chrome::ours(s::SCR_RESTORE, s::EARLIER_UNKNOWN_TITLE).first(), Clean::text(&s::earlier_unknown(host), cap::PROBLEM));
+        m.buttons = vec![Button::other(s::BTN_LOOK_AGAIN, None, B_LOOK), Button::other(s::BTN_GO_ON, None, B_ANYWAY), Button::shell()];
+        match ui.message(&m) {
+            Answer::Button(B_ANYWAY) => None,
+            Answer::Button(_) | Answer::Ok(()) => Some(Go::Stay),
+            a => Some(Go::of(a)),
+        }
     }
 
     /// Whether systemd runs UNIT, asked as when it was to start it (sys.rs's
@@ -2428,7 +2539,7 @@ impl App {
         // The runs of a restore tried again count from 1 again.
         let last = self.restore.as_ref().and_then(|r| r.events.as_deref()).and_then(run_no).filter(|&n| n < this).unwrap_or(0);
         for n in last + 1..this {
-            let Ok(mut job) = self.sys.attach(&f.dir.join(format!("events-{n}")), &f.dir.join(format!("stderr-{n}")), None) else { return };
+            let Ok(mut job) = self.sys.attach(None, &f.dir.join(format!("events-{n}")), &f.dir.join(format!("stderr-{n}")), None) else { return };
             let (mut run, mut buf, mut end) = (Follow::new(), Vec::new(), false);
             while !end {
                 buf.clear();
@@ -2446,7 +2557,7 @@ impl App {
     /// (`next_followed`).
     fn follow_run(&mut self, f: &RunFile, unit: Option<&str>) -> Result<(), String> {
         let waits = unit.is_none() && not_begun(&*self.sys, f);
-        let job = if waits { None } else { Some(self.sys.attach(&f.events, &f.stderr, unit)?) };
+        let job = if waits { None } else { Some(self.sys.attach(load_of(&*self.sys, f).0, &f.events, &f.stderr, unit)?) };
         if !waits {
             self.warned_before(f);
         }
@@ -2708,6 +2819,9 @@ mod tests {
         }
         fn ended(&mut self, _: Option<u32>) -> Option<Option<i32>> {
             Some(Some(0))
+        }
+        fn pid(&self) -> Option<u32> {
+            None
         }
         fn term(&mut self, _: u32) -> bool {
             false
@@ -3044,6 +3158,19 @@ mod tests {
         assert_eq!(p, super::super::report::Pruned { removed: 1, clock: None });
         assert!(!d.join("20261101T120000Z.log.gz").exists() && d.join("20990101T000000Z.log").is_dir() && d.join("20200101T000000Z.log").is_dir());
         let _ = std::fs::remove_dir_all(&d);
+    }
+
+    #[test]
+    fn a_followed_steps_end_fits_its_box() {
+        // At its longest: every stage, a hostname of 64, a pid of 7 digits;
+        // its bko-rescue gone, or open.
+        let rows: Vec<Row> = STAGES.iter().map(|n| Row { name: n.to_string(), mark: Mark::Done, took_ms: Some(83 * 60_000), would: 0, would_restore: None }).collect();
+        for known in [true, false] {
+            for words in [s::step_text(&"h".repeat(64), known), format!("{}\n\n{}", s::step_elsewhere(known), s::go_on_there(4_194_304))] {
+                let t = Clean::text(&format!("{}\n{words}", rows_two(&rows, &[], None)), usize::MAX);
+                assert!(fits(&t), "{}", t.as_str());
+            }
+        }
     }
 
     #[test]

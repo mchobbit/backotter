@@ -20,6 +20,8 @@ const MAGIC: u32 = 0xa92b_4efc;
 /// What the kernel and mdadm read of a member's superblock, whole or not at
 /// all: a 1.x one's roles end here at the latest, a 0.90 one is this long.
 const SB_SIZE: usize = 4096;
+/// The most devices an array has: the roles a 1.x superblock has room for.
+pub const MAX_DISKS: u32 = 1920;
 
 pub fn level_name(level: i32) -> String {
     match level {
@@ -269,7 +271,7 @@ fn v1(b: &[u8], version: &str) -> Content {
     let level = le32(b, 72) as i32;
     let dev_number = le32(b, 160);
     let max_dev = le32(b, 220);
-    let role = if dev_number < max_dev.min(1920) {
+    let role = if dev_number < max_dev.min(MAX_DISKS) {
         Some(le16(b, 256 + 2 * dev_number as usize))
     } else {
         None

@@ -345,6 +345,12 @@ rustic-bko repository), so typing is the fallback.
   screen's look, without the "this computer" check) comes before Snapshot;
   with one hostname it's skipped.
 - < Shell > is here for a backup drive that needs mounting by hand.
+- Nothing listed because the search failed or took too long: the screen
+  says so and why, never that there are no backups.  Nothing found, but
+  filesystems it couldn't look in: they are named (three, then how many
+  more).  Both have < Look again >, which unmounts what the search left
+  and searches once more.  An image without the search program says
+  nothing, as before (2026-12-22, the user).
 - Drawn by itself, as here, it's the first screen: no Back, and `L`, `C`
   and `P` work as on Machine.  Chosen from Machine, it has < Back > after
   < Shell >, and Back goes to Machine.
@@ -795,7 +801,9 @@ longer the first screen (it was step 1 of `ui.md`'s "Screens").
   machine?".  Tags such as `weekly` are shown.  A backup the backup tool
   tagged `bko-unchecked` (its check after the backup failed; holt-json.md's
   open question 22) shows "unchecked" there instead, before "newest", and
-  a line under the list says what it means.
+  a line under the list says what it means.  One that lacks something
+  shows "incomplete" or "degraded" there ("A backup that lacks
+  something", below).
 - The layout comes from the chosen backup's `system.json` (built:
   holt-json.md's open question 15).  On Disks, once the backup is chosen,
   `bko-holt snapshot-layout` reads it from that backup, the newest too.
@@ -883,6 +891,42 @@ longer the first screen (it was step 1 of `ui.md`'s "Screens").
   otherwise).
 - backup-store.md's one layout (approved 2026-12-07, not built) keeps
   "checked" as no `bko-unchecked` tag, so this row stays as it is there.
+
+### A backup that lacks something
+
+```text
+ BackOtter rescue                                                       Snapshot
+
+  ┌──────────────────────── This backup isn't whole ─────────────────────────┐
+  │                                                                          │
+  │ The backup of 22 Nov 2026 02:00 CET:                                     │
+  │ - Paths that couldn't be read whole when it was made: 3.  They are       │
+  │ missing, or come back without their owner and permissions.               │
+  │ - Left out of it, so empty after a restore: /home.                       │
+  │                                                                          │
+  │ Choosing it erases nothing yet.  Use this backup all the same?           │
+  │                                                                          │
+  │                < Use this backup >    < Choose another >                 │
+  └──────────────────────────────────────────────────────────────────────────┘
+```
+
+- 2026-12-22, the user: a mark, one question, and the mark again in
+  Review.  bko-stick-backup's tags say what a backup lacks: `partial:N`,
+  `excluded:PATH` (a folder, or a raw volume as `VG/LV`), `degraded:NAME`,
+  `restore-refused` and `restore-asks` (`Snap::gaps`).
+- Its tag column says "incomplete", or "degraded" when a degraded array or
+  pool is all, after "unchecked" and before "newest"; a
+  line under the list says to choose it to see what it lacks.  The newest
+  keeps the focus: the question is what stops a hurried Enter.
+- Choosing it names every gap (three names of a kind, then how many more)
+  and asks, the focus on < Choose another >, Esc the same.  No disk has
+  been chosen yet.  The backup in use isn't asked about again.
+- For a degraded array or pool it names "Restore this PC", which gives each
+  missing disk a new one (stick-stacks.md); bko-rescue doesn't, so an array
+  comes back degraded, and load refuses a pool in its plan.  (The tag is
+  there for a failing disk too, which is in the layout and comes back whole.)
+- Review's heading then says "from the INCOMPLETE backup of" or "from the
+  DEGRADED backup of".
 
 ## 5. Disks
 
@@ -1547,7 +1591,7 @@ confirmation before anything is written.
   │ on it after 22 Nov 2026 is lost.                                         │
   │ Changes: none.  No problems found.                                       │
   │ Not touched: this stick, the KINGSTON SA400S37480G.                      │
-  │ Nothing has been changed on any disk yet.  Back is safe.                 │
+  │ No disk is changed before you go on from here.  Back is safe.            │
   │                                                                          │
   │         < Restore >    < Commands >    < Advanced >    < Back >          │
   └──────────────────────────────────────────────────────────────────────────┘
@@ -1562,6 +1606,8 @@ confirmation before anything is written.
 - < Restore > presses only when every field matches, case-insensitive;
   otherwise it says which disk doesn't.  A disk with no serial asks for its
   size and model instead.
+- The last line says nothing of what was: an earlier run may have changed
+  the disks (Resume, a failed restore's fix that leads back here).
 - "Backed up from this computer" or "from a different computer" comes
   from comparing `dmi.system_uuid` with this computer's.
 - Fed by `plan --json`: `source`, `erase`, `disks`, `candidates`,
@@ -1629,7 +1675,7 @@ the KINGSTON with a shrink, and `/srv` made XFS.
   │ The WDC WD20EFRX-68EUZN0 is lovelace's own /srv disk: anything saved     │
   │ on it after 22 Nov 2026 is lost.                                         │
   │ Not touched: this stick.  No problems found.                             │
-  │ Nothing has been changed on any disk yet.  Back is safe.                 │
+  │ No disk is changed before you go on from here.  Back is safe.            │
   │                                                                          │
   │         < Restore >    < Commands >    < Advanced >    < Back >          │
   └──────────────────────────────────────────────────────────────────────────┘
@@ -1842,7 +1888,9 @@ reverse-video space: the bar is reverse-video spaces in every profile
   only followed goes to Done when it was the restore's last ("10d. A
   followed step's end").  While the bko-rescue that started the restore is
   still open, this one only looks on ("10e. A restore another bko-rescue
-  still runs").
+  still runs").  If it can't tell whether load runs, it keeps the restore's
+  files and says so ("A restore may still be running"): with Look again, Go
+  on and Shell, or, where systemd was asked to start it, 10b's screen.
 - A dry run keeps its title ("What restoring lovelace would do"); each
   stage shows `[~]` and "would run N commands" once through.  Since
   holt-json.md's open question 5 (built 2026-12-09) its restore stage's
@@ -2245,7 +2293,11 @@ The codes come from two places.  bko-holt's are for `holt-json.md` (D12):
   may come back empty >, which asks about that `dev` alone ("Erase its
   only copy?" or "Come back empty?", the focus on No, Esc no), naming the
   device, its type and mount point, and for `only_copy` the disk it is on,
-  as the problem carries them, and saying that its files are lost.  A yes
+  as the problem carries them, and saying that its files are lost.  Where
+  `only_copy` can't say that it is there (2026-12-22), nor does the
+  question: with `unread` it is "Erase what can't be read?" and gives the
+  reason, with `undated` it says that an earlier restore may have made
+  what is there.  A yes
   passes `--accept-empty DEV` from then on; Review plans again and lists
   it under Changes.  No fix for an `fs_unrecognised` whose `mount` is
   `/`, which bko-holt can't leave out, nor for a `dev` already accepted.
@@ -2258,9 +2310,23 @@ The codes come from two places.  bko-holt's are for `holt-json.md` (D12):
   both GUIDs, and saying that the backup has none of its data and the
   restore erases it.  For a pool on LUKS or md (review-today P-5), it also
   says what the pool is in and where ("dm-3, in a LUKS container on sdb2,
-  on ..."), from the problem's `container` and `container_at`.  A yes
+  on ..."), from the problem's `container` and `container_at`.  With
+  `unread` (2026-12-22): "Erase what can't be read?", as `only_copy`'s.  A yes
   passes `--accept-empty DEV` from then on; Review plans again and lists
   it under Changes.  Not for a `dev` already accepted.
+- `boot_area_missing` (2026-12-22): a plan problem, a boot area the backup
+  has no copy of, as it couldn't be read or was too big to keep: an EFI
+  system partition nothing mounted, a boot partition, or the boot code at a
+  disk's start.  Fix: < Go on without it >, which asks about that `dev`
+  alone ("Restore without it?", the focus on No, Esc no), saying what it
+  holds, whether the restored system starts without it (from `boots` and
+  `loader`) and what is left to do (`again`).  A yes passes
+  `--accept-empty DEV` from then on; Review plans again and lists it under
+  Changes, and Done repeats `again` ("Not in the backup, so still to
+  do:"); where that doesn't fit its box, Done has one line and < To do >,
+  which shows it ("Still to do").  Not for a `dev` already accepted.  Another snapshot or machine
+  asks again, and so does leaving an old disk out or choosing another disk
+  for one (`again` names the new disk's partition).
 - `disk_not_in_backup` (audit 2026-12-14 A6, 2026-12-18): a plan
   problem, an old disk that holds none of the backup of a system whose
   backup is its own tree only (KDE Linux, Tiny Hat, Puppy, EasyOS, Ubuntu
@@ -2274,7 +2340,21 @@ The codes come from two places.  bko-holt's are for `holt-json.md` (D12):
   Review then plans again and lists it under Changes.  Another snapshot
   or machine asks again.
 - `raw_image_missing`: a plan problem, the snapshot lacks an image the plan
-  needs.  No fix: another snapshot.
+  needs.  With an `lv` (2026-12-22: a raw volume the backup hasn't): the
+  fix `lv_unread` has, saying that the volume isn't in the backup, that
+  its only copy may be on a disk this restore erases, and where the
+  restored fstab still names it (`mount`).  Without one (a raw partition,
+  an image of the wrong size, a listing that failed, a raw volume that load
+  makes something on, such as a LUKS container): no fix, another snapshot;
+  for the last bko-holt's text says to dump and back up the source again.
+- `dump_misread` (audit 2026-12-14 Batch 4): a plan problem, something the
+  dump read wrongly that would fail after the wipe or come back as other
+  bytes the restored system names (`what`: `fs_type`, `fat_label`,
+  `label`, `mount_point`, `root_line`).  No fix: bko-rescue has no screen
+  of its own for it yet, so it is shown as a code it doesn't know (below):
+  bko-holt's text, which says what to change on the source (an ASCII or
+  UTF-8 label, fstab by UUID=) before backing up again, or for `fs_type`
+  to dump again, and the restore blocked.
 - The reformat refusals: plan problems with `--reformat`.  No fix: shown
   on Advanced, where another type can be chosen.
 - `wrong_passphrase`: not bko-holt's code but bko-rescue's reading of a
@@ -2546,7 +2626,7 @@ stick's config partition, flushes, then says where it is.
   │  │ disk serials and WWIDs, such as 2318E6F3A9C1                       │  │
   │  │ the UUIDs and GUIDs of disks, partitions and filesystems           │  │
   │  │ partition and filesystem labels, such as "photos"                  │  │
-  │  │ user names, and the MAC addresses of network ports                 │  │
+  │  │ user names, and MAC, IP and e-mail addresses                       │  │
   │  │ ZFS GUIDs, hostids, disk signatures and FAT serials                │  │
   │  │ the backup's address (sftp://nas.local/...) and key-file paths     │  │
   │  └────────────────────────────────────────────────────────────────────┘  │
@@ -2568,7 +2648,7 @@ stick's config partition, flushes, then says where it is.
   Enter alone.
 - The list is what `redact.rs` hides (its `Kind`s): hostnames,
   machine-ids, UUIDs and GUIDs, serials and WWIDs, labels, user names,
-  MAC addresses, other identifiers, key-file paths, and the repository
+  MAC, e-mail and IP addresses, other identifiers, key-file paths, and the repository
   and password-file paths.  The stand-ins are listed by kind, with the
   examples taken from this machine.
 - It runs `bko-holt report-bug --no-redact --output FILE`, with FILE the
@@ -2698,7 +2778,7 @@ asked for one disk at a time.
 Review
 Restore lovelace (Debian 13) from the backup of 22 Nov 2026 02:00 CET.
 Backed up from a different computer.
-Nothing has been changed on any disk yet.
+No disk is changed before you go on from here.  Back is safe.
 These disks will be ERASED, then filled from the backup:
   Disk 1: CT1000P3PSSD8, 1.00 TB, serial 2 3 1 8 E 6 F 3 A 9 C 1
   Disk 2: WDC WD20EFRX-68EUZN0, 2.00 TB,
@@ -2829,8 +2909,9 @@ the file to whoever set up your backups.
   o) OK   v) view it   a) advanced: a report that isn't redacted
 Choose [o, v, a]: a
 A report that isn't redacted keeps lovelace's hostname and machine-id,
-disk serials, UUIDs, labels, user names, MAC addresses, other IDs, the
-backup's address and key-file paths.  It holds no password or key.
+disk serials, UUIDs, labels, user names, MAC, IP and e-mail addresses,
+other IDs, the backup's address and key-file paths.  It holds no password
+or key.
 GitHub issues are public: don't attach it to an issue.  Share it
 privately, with whoever set up your backups or the developer.
 To make it, type YES, or press Enter alone to go back: yes

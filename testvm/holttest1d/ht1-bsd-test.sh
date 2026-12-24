@@ -23,7 +23,7 @@ BSD=$HERE/ht1-bsd.sh
 
 # The functions under test, by name: each from its "name() {" to the next
 # line that is a "}" of its own (none of their heredocs has one).
-want=(geli_provs sr_vols geli_fstab_mp geli_keycopy geli_holds_pool onetime_swaps geli_files_list geli_slot1_script mount_script umount_script log_panicked wait_why vm_wait resc_up backup_failed put ask list_tree list_err list_tree_watched list_poll_sh list_diag_sh rescuer_kernel rescuer_fma_sh rescuer_fma source_state restored_state tree_compare list_attrs attrs_plant_sh attrs_planted attrs_plant_resc attrs_compare rescue_status_exported)
+want=(geli_provs sr_vols geli_fstab_mp geli_keycopy geli_holds_pool onetime_swaps geli_files_list geli_slot1_script mount_script umount_script log_panicked wait_why img_dead vm_wait resc_up backup_failed put ask list_tree list_err list_tree_watched list_poll_sh list_diag_sh rescuer_kernel rescuer_fma_sh rescuer_fma source_state restored_state tree_compare list_attrs attrs_plant_sh attrs_planted attrs_plant_resc attrs_compare rescue_status_exported)
 src=""
 for f in "${want[@]}"; do
     one=$(sed -n "/^$f() {/,/^}$/p" "$BSD")
@@ -370,6 +370,36 @@ rm -f "$R/ups" "$R/c.log.panic-1"; BOOTS=0 UP_AT=9 PANICS=9 HT_NOTE=""
 CONSOLE_KEY= resc_up key "$R/img" "$R/c.log" > "$T/resc3.out" 2>&1; rc=$?
 chk "resc_up: a panic on the second boot too is a failure (2), with no third" eval '((rc == 2 && BOOTS == 2))'
 chk "resc_up: and says so" has "$T/resc3.out" "panicked at boot again"
+
+# An image rescuer: img-boot.py says in LOG.vm-run that no sshd will come,
+# and the rebuild's own lines (cut out) end the wait and give that line.
+IMGWHY="img-boot: console-rescue FAIL: only the console's fallback menu came up; no sshd started"
+rebuild_boot=$(awk '/^        IMG_BOOT=1 resc_up /{on=1; print "if true; then"} on{print} on && /vm_down "\$rkey"; return; }$/{exit}' "$BSD")
+img_rebuild() ( # SAID-AT WHAT: WHAT comes in the 'N'th sleep; report and "waited N" to stdout
+    at=$1 what=$2 n=0 rkey=key IMG=1 try=t ifw=() s_decoy=() all_dst=() rfw=()
+    mkdir -p "$R/logs"
+    sleep() { n=$((n + 1)); [[ $n != "$at" ]] || echo "$what" >> "$R/logs/rescuer-serial.log.vm-run"; }
+    vm_up() { cp "$T/nb-fine.log" "$2"; : > "$2.vm-run"; }
+    sshk() { return 255; }; ht_qemus() { echo 999999999; }
+    bad() { echo "FAIL $*"; }; vm_down() { echo down; }
+    kill() { echo "kill $*"; }
+    eval "boot() { $rebuild_boot
+echo up; }"
+    boot; echo "waited $n"
+)
+chk "the rebuild's rescuer lines were found" eval '[[ $rebuild_boot == *"rescuer boots"* ]]'
+img_rebuild 2 "$IMGWHY" > "$T/img1.out" 2>&1
+chk "rebuild: an image whose bko-rescue never came up: no more wait, and the FAIL says why" eval '[[ $(cat "$T/img1.out") == "FAIL rescuer boots: $IMGWHY
+kill 999999999
+down
+waited 2" ]]'
+img_rebuild 2 "note: console-rescue not checked" > "$T/img2.out" 2>&1
+chk "rebuild: another silent image rescuer: the whole wait, and no kill" eval '[[ $(cat "$T/img2.out") == "FAIL rescuer boots
+down
+waited 120" ]]'
+printf '%s\n' "$IMGWHY" > "$T/nb-panic.log.vm-run"; sshk() { return 255; }
+vm_wait key "$T/nb-panic.log"; rc=$?; sshk() { ((BOOTS >= UP_AT)); }
+chk "vm_wait: a panicked image is a panic still, booted again" eval '((rc == 2))'
 
 # A NetBSD rescuer boots with one vCPU (heartbeat(9), resc_up): --cpus 1
 # last, after the rescuer guest's own options, so vm-run's last --cpus is 1;

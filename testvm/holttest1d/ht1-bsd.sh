@@ -830,12 +830,19 @@ vm_up() { local image=$1 log=$2; shift 2
     fi
     setsid -f "$T/vm-run" --serial-log "$log" "$@" "$image" </dev/null >"$log.vm-run" 2>&1 {HT_FD1}>&- {HT_FD2}>&-
 }
-# vm_wait KEY [LOG]: 0 sshd answers, 1 it didn't in ~26 minutes, 2 (with
-# LOG, the VM's console) its kernel panicked first (log_panicked).
+# img_dead LOG: img-boot.py's line when bko-rescue's screen never came up on
+# the image's console: it starts no sshd then (as ht1.sh's).
+img_dead() {
+    grep -a '^img-boot: console-rescue FAIL: ' "$1.vm-run" 2>/dev/null | head -n 1
+}
+# vm_wait KEY [LOG]: 0 sshd answers, 1 it didn't in ~26 minutes (or, with
+# LOG, the VM's console, never will: img_dead), 2 its kernel panicked first
+# (log_panicked).
 vm_wait() { local key=$1 log=${2:-}
     for _ in $(seq 120); do
         TMO=8 sshk "$key" true 2>/dev/null && return 0
         [[ -n $log ]] && log_panicked "$log" && return 2
+        [[ -z $log || -z $(img_dead "$log") ]] || return 1
         sleep 5
     done
     return 1
@@ -2506,7 +2513,11 @@ phase_rebuild() {
         IMG_BOOT=1 resc_up "$rkey" "$R/img.qcow2" "$R/logs/rescuer-serial.log" "${ifw[@]}" --memory 3072 "${s_decoy[@]}" "${all_dst[@]}" --disk "$R/decoy.qcow2" --disk "$try"
     else
         resc_up "$rkey" "$try" "$R/logs/rescuer-serial.log" "${rfw[@]}" --memory 3072 "${s_decoy[@]}" "${all_dst[@]}" --disk "$R/decoy.qcow2"
-    fi || { bad "rescuer boots"; vm_down "$rkey"; return; }
+    fi || { local why; why=$(img_dead "$R/logs/rescuer-serial.log"); bad "rescuer boots${why:+: $why}"
+        # (No sshd to power it off by: vm_down would wait 180 s for that.)
+        # shellcheck disable=SC2046  # PIDs
+        [[ -z $why ]] || kill $(ht_qemus "$R") 2>/dev/null
+        vm_down "$rkey"; return; }
     if ((IMG)); then
         # (After QEMU opened the image: the pin unchanged now means the
         # inode it booted is the one the run started with.)

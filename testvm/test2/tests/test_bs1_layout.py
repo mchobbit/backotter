@@ -12,6 +12,7 @@ import subprocess
 import sys
 import tempfile
 import unittest
+from concurrent.futures import ThreadPoolExecutor
 from pathlib import Path
 
 if os.geteuid() == 0:
@@ -736,6 +737,51 @@ class Rest(Compare):
         shutil.copy(JUDGE, d)
         self.assertEqual(self.run_tool(*pair("solus49"), tool=d / "bs1-layout").returncode, 0)
         self.assertEqual(sorted(p.name for p in d.iterdir()), ["bs1-layout", "judge.py"])
+
+
+class OnTheDrive(Compare):
+    """The drive has one directory, not the repository's: what judge.py finds
+    by its place there must be beside it."""
+
+    def setUp(self):
+        super().setUp()
+        self.d = self.t / "drive"
+        self.d.mkdir()
+        for p in (TOOL, JUDGE, BS1 / "bs1-manifest", REPO / "testvm" / "ostree_paths.py"):
+            shutil.copy(p, self.d)
+        self.tool = self.d / "bs1-layout"
+
+    def alike(self, src, dst):
+        """What the drive's gives, and it is what the repository's does."""
+        r = self.run_tool(src, dst, tool=self.tool)
+        self.assertEqual(r.stderr, "")
+        here = self.run_tool(src, dst)
+        self.assertEqual((r.returncode, r.stdout), (here.returncode, here.stdout))
+        return r.stdout
+
+    def test_steamos(self):
+        """judge.py takes its overlay marks from bs1-manifest."""
+        src, dst = pair("steamos3")
+        self.assertRegex(self.alike(src, dst), r"slot A: \d+ /etc origins paired .*\n0 differences, .*\ndifferences: 0\n")
+        slot = next(x for x in dst["boot"]["steamos"]["slots"] if x["slot"] == "B")
+        gone = slot["etc_origins"].pop()["path"]
+        self.assertIn(f"DIFF steamos: slot B: /etc's copied-up {gone} was paired with its lower file on the source, and isn't restored",
+                      self.alike(src, dst))
+        self.assertEqual(sorted(p.name for p in self.d.iterdir()), ["bs1-layout", "bs1-manifest", "judge.py", "ostree_paths.py"])
+
+    def test_every_dump(self):
+        def run(f):
+            r = subprocess.run([sys.executable, "-B", str(self.tool), str(f), str(f)], capture_output=True, text=True)
+            return f.parent.name, r.returncode in (0, 1), r.stderr
+        dumps = sorted((REPO / "holt/tests/corpus").glob("*/src.json"))
+        self.assertGreater(len(dumps), 100)
+        with ThreadPoolExecutor(4) as ex:
+            self.assertEqual([r for r in ex.map(run, dumps) if r[1:] != (True, "")], [])
+
+    def test_judge_looks_for_nothing_else(self):
+        """Another file that judge.py finds by its own place: does bs1-layout (WHOLE) give it the drive's?"""
+        self.assertEqual(re.findall(r".*__file__.*", JUDGE.read_text()), [
+            '    p = os.path.join(os.path.dirname(os.path.realpath(__file__)), "..", "realworld", "backshot1", "bs1-manifest")'])
 
 
 class LongValues(Compare):

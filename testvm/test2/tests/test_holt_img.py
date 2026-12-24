@@ -87,7 +87,7 @@ class Flow(unittest.TestCase):
         qs = [c for c in starts if "ht1-queue.sh" in c]
         self.assertEqual(len(qs), 2)
         self.assertTrue(all("HT_HOLT_BIN" not in c for c in qs), qs)
-        self.assertEqual(sorted(self.remote.written[("cinqcent", holt.QUEUE + "/t2h-20261108T0300-abcd/todo")].split()),   # (the queue host: F15)
+        self.assertEqual(sorted(self.remote.written[("chopin", holt.QUEUE + "/t2h-20261108T0300-abcd/todo")].split()),   # (the queue host: F15)
                          ["aerynos+img", "debian12+img"])
         self.assertEqual(res["exit"], 0, res)
 
@@ -119,7 +119,7 @@ class Flow(unittest.TestCase):
         # a host with no usable pin leaves that line alone to the others, not its guest's plain one
         self.assertEqual([re.findall(r"ONLY_ELSEWHERE=('[^']*'|\S*)", c) for c in qs if "debian13+rescue" in c],
                          [["debian13+rescue"]])
-        self.assertEqual(sorted(r.written[("cinqcent", holt.QUEUE + "/t2h-20261108T0300-abcd/todo")].split()),
+        self.assertEqual(sorted(r.written[("chopin", holt.QUEUE + "/t2h-20261108T0300-abcd/todo")].split()),
                          ["debian13", "debian13+rescue"])
 
     def test_a_rescue_cell_alone_has_them_too(self):

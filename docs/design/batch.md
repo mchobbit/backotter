@@ -28,7 +28,7 @@ What the user wants instead:
    costs each entry in flight its progress on at most one cell, not the
    whole run.
 5. No host idles while the batch has work it could run there, and no host
-   ever runs past its limits (Chopin's cooler is the weakest of the four).
+   ever runs past its limits (Cinqcent has run the hottest since 2026-11-24).
 
 ## Non-goals
 

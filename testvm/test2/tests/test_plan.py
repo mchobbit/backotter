@@ -54,7 +54,7 @@ class WorldCase(unittest.TestCase):
     @classmethod
     def setUpClass(cls):
         cls.tmp = tempfile.mkdtemp(prefix="t2p2-plan-")
-        cls.w = world.World(cls.tmp)
+        cls.w = world.World(cls.tmp, like=world.made())
         cls.base = cls.w.head()
         cls.p_stic = cls.w.plan("SticTest2 rel4 plan")
         cls.r_stic = cls.w.seed(cls.p_stic, age={"stic:freebsd15": 48, "stic:freebsd15-geli": 24,
@@ -582,8 +582,8 @@ class Classes(WorldCase):
             return [r for r in out if r["kind"] == "carried"], notes
 
         got, notes = derive(rows)
-        self.assertEqual([r["cell"] for r in got if "holt:omarchy" in p.cell(r["cell"]).panel], [])
-        self.assertTrue(any("the panel didn't pass (holt:omarchy)" in n for n in notes), notes)
+        self.assertEqual([r["cell"] for r in got if "holt:omarchy" in world.panel_of(p.cell(r["cell"]))], [])
+        self.assertTrue(any("the panel didn't pass (holt:omarchy: FAIL " in n for n in notes), notes)
         rows["holt:omarchy"] = w.row(om, next(iter(om.res)), plan_=p)
         got, _ = derive(rows)
         self.assertEqual(len(got), N_HOLT - 8 - N_RESCUE)
@@ -752,7 +752,7 @@ class Performance(unittest.TestCase):
     @classmethod
     def setUpClass(cls):
         cls.tmp = tempfile.mkdtemp(prefix="t2p2-perf-")
-        cls.w = world.World(cls.tmp)
+        cls.w = world.World(cls.tmp, like=world.made())
 
     @classmethod
     def tearDownClass(cls):
@@ -923,6 +923,53 @@ class Guests(GuestCase):
         self.assertEqual(run.plan_exit(p, 0), 1)
         self.assertIn("to-class: guest:arch", p.render())
         self.assertIn("1 to-class", p.render())
+
+    # guest:arch's row, new log lines alone; beside a unit that failed before the update too; and a real FAIL's rerun:
+    # (its needs, its rule, what report.shown calls it).  Each waits to be classed (extra.to_class_only).
+    WAITING = (({"logs": "DIFF"}, None, "TO-CLASS"), ({"after:failed-units": "LIMIT-NEW", "logs": "DIFF"}, None, "FAIL"),
+               ({"after:failed-units": "LIMIT-NEW"}, None, "FAIL"), ({"logs": "DIFF"}, "rerun", "FAIL"))
+
+    def waiting(self, needs, rule, pc=None, host=None, age_h=1):
+        pc = pc or self.p_guest.cell("guest:arch")
+        return self.w.row(pc, host or sorted(pc.res)[0], verdict="FAIL", age_h=age_h, needs=needs, rule=rule, extra={"to_class_only": True, "try_ran": True})
+
+    def test_the_plan_calls_a_to_class_cell_what_the_reports_do(self):
+        """Only new log lines are TO-CLASS there (report.shown): the reason, and the plan.json that a batch's report reads, say
+        FAIL for the others.  The status is the same: none of them is due."""
+        for needs, rule, word in self.WAITING:
+            row = self.waiting(needs, rule)
+            p = self.plan(self.r_guest + [row])
+            c = p.cell("guest:arch")
+            self.assertEqual((c.status, c.rule, p.totals["due"], run.plan_exit(p, 0)), ("to-class", None, 0, 1), needs)
+            fail = "FAIL" if word == "FAIL" else None
+            why = f"{'FAIL, ' if fail else ''}to be classed: {row['id']} (t2 guest-lines {row['run']}, or a guest/limits.json entry)"
+            self.assertEqual(c.reasons[-1], why)
+            self.assertIn(f"to-class: guest:arch ({why[:60]}", p.render())
+            self.assertEqual((c.shown, c.to_json().get("shown"), "shown" in c.to_json()), (fail, fail, bool(fail)))
+            self.assertEqual(run.plan_from_json(json.loads(json.dumps(p.to_json())), p.word).cell("guest:arch").shown, fail)
+
+    def test_two_keys_to_class_are_told_as_the_worse_one(self):
+        f = self.w.facts(qemu={"chopin": "QEMU 10.0.3"})
+        pc = self.plan(facts=f).cell("guest:arch")
+        hosts = sorted(pc.keys)
+        self.assertEqual(len(set(pc.keys.values())), 2)
+        for lines, fault in (hosts, reversed(hosts)):
+            rows = [self.waiting(*self.WAITING[0][:2], pc=pc, host=lines), self.waiting(*self.WAITING[1][:2], pc=pc, host=fault)]
+            c = self.plan(rows, facts=f).cell("guest:arch")
+            self.assertEqual((c.status, c.shown), ("to-class", "FAIL"), (lines, fault))
+            self.assertIn(rows[1]["id"], c.reasons[-1])
+
+    def test_once_the_inputs_change_the_reason_says_what_the_reports_said(self):
+        """guest:oi2610 on 2026-12-14: new lines alone after its last PASS were planned as rule failed, "FAIL after its last PASS"."""
+        text = self.w.read("testvm/update/in-guest.sh").replace("say hello", "say hello there")
+        rows = [(self.waiting(needs, rule), word) for needs, rule, word in self.WAITING]
+        self.w.edit("testvm/update/in-guest.sh", text, commit=True)
+        for row, word in rows:
+            p = self.plan(self.r_guest + [row])
+            c = p.cell("guest:arch")
+            self.assertEqual((c.status, c.rule), ("due", "to-class" if word == "TO-CLASS" else "failed"), row["needs"])
+            self.assertEqual(c.reasons, [f"{word} after its last PASS at that key: {row['id']}; inputs changed since"])
+            self.assertIsNone(c.shown)
 
     def test_an_old_to_class_cell_is_due_at_seven_days(self):
         rows = self.aged("guest:arch", 8)
@@ -1611,6 +1658,11 @@ class ImgPanels(ImgCase):
         self.assertEqual(st(self.plan([owed, row("cinqcent", "none", "PASS", 1.0)], facts=fa), "img:netbsd"), ("due", "img:panel-owed"))
         self.assertEqual(st(self.plan([owed, row("cinqcent", "none", "FAIL", 1.0)], facts=fa), "img:netbsd"), ("due", "failed"))
         self.assertEqual(st(self.plan([owed, row("cinqcent", "fail", "FAIL", 1.0)], facts=fa), "img:netbsd"), ("due", "img:panel-owed"))
+        # and it runs where its image owes the panel, or failed: the other one's says nothing of it
+        for owes, other in (world.HOSTS, world.HOSTS[::-1]):
+            for r in (row(owes, "owed", "PASS", 3.0), row(owes, "none", "FAIL", 3.0)):
+                pc = self.plan([r, row(other, "pass", "PASS", 1.0)], facts=fa).cell("img:netbsd")
+                self.assertEqual((pc.status, list(pc.keys), pc.host), ("due", [owes], owes))
 
     def test_blocked_then_unblocked(self):
         cl = copy.deepcopy(json.load(open(os.path.join(self.w.repo, "testvm/test2/classes.json"))))

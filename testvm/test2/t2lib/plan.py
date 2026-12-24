@@ -21,19 +21,18 @@ import time
 
 from . import AUDIT_LEDGER, DEFAULT_HOSTS, HARD, HOLT_SPEC, canonical, gate_hosts, parse_utc, sha256_hex, utc_now
 from . import bko_git as default_bko_git
-from . import carry, copies, estimates, keys, rustcode, words
+from . import carry, copies, estimates, evidence, keys, rustcode, words
 from . import hosts as hosts_table
 from . import facts as factsmod
+from .evidence import DECISIVE_KINDS, DECISIVE_VERDICTS
 
 STATUSES = ("due", "current", "canary-verified", "awaiting-canaries", "soft-stale", "carried",
             "class-pending", "to-class", "not-runnable")
-DECISIVE_KINDS = ("run", "carried", "class")
-DECISIVE_VERDICTS = ("PASS", "FAIL", "FLAKY-FAIL")
-# failed_since: the families whose own FAIL stands at any key until an own PASS (so does that of a
-# gate layer one host of a class runs: class_rows), the rules of rows no plan asked for
-# (rows_holt.py, rows_stic.py), and SticTest2's and HoltTest2's known flakes
-OWN_FAILS = ("stic", "holt")
+# own_fail: the rules of rows no plan asked for (rows_holt.py, rows_stic.py), and SticTest2's and HoltTest2's known flakes
 BY_HAND = ("test1", "unplanned")
+# The rules that carry a cell, the strongest first: a row carried by several has the weakest's name
+CARRIES = ("carry:fingerprint", "carry:version-only", "carry:same-code", "carry:dfly-image", "carry:affected-v1", "carry:plan-diff",
+           "carry:rustic-panel")
 FLAKES = "testvm/test2/stic/flakes.json"
 WATCH_ROOTS = ("testvm", "stick", "holt")
 RAM_SIZE = "testvm/holttest1d/ram-size.sh"
@@ -330,13 +329,18 @@ class PlanCell:
                                        # bko-rescue's untested, its gap, and hosts, {host: its image's}, where the
                                        # hosts' images differ: Planner.judge_rescue)
         self.fp_carry = False          # its guest change is only the fingerprint's transition (not serialized)
-        self.panel = []                # carried past a new rustic-bko: the panel's cells its row waits for (not serialized)
-        self.ungated = False           # carried by its golden plan, and gate:holt hasn't passed at this bko-holt: no row (the same)
+        self.vouchers = []             # carried or class-pending: what stands for its changes, evidence.Voucher (not serialized)
+        self.shown = None              # to-class: FAIL, where report.shown calls its row that and not TO-CLASS
 
     @property
     def key(self):
         vals = set(self.keys.values())
         return vals.pop() if len(vals) == 1 else None
+
+    @property
+    def own_host(self):
+        """The host it must run on though others may have it too (Planner.run_at: a SticTest guest's), or None."""
+        return self.host if self.host != "any" and len(self.keys) > 1 else None
 
     def to_json(self):
         out = dict(cell=self.cell, status=self.status, rule=self.rule, reasons=list(self.reasons), host=self.host,
@@ -347,6 +351,8 @@ class PlanCell:
             out["refused"] = True
         if self.binaries:
             out["binaries"] = self.binaries
+        if self.shown:
+            out["shown"] = self.shown
         return out
 
 
@@ -402,9 +408,10 @@ def row_t(r):
 
 
 def own_fail(r, name, flakes):
-    """Whether R, a valid and committed row of guest NAME, is a FAIL of its own run that counts at any key:
-    Planner.failed_since says which don't.  A known flake is one that SticTest2 marked, or that its own
-    rule (rows_stic.known_flake) finds in FLAKES, the flakes file as it is now: with no other fault beside it."""
+    """Whether R, a valid and committed row of guest NAME, is a FAIL of its own run that counts at any key: not one that
+    only waits to be classed, a known flake, or a run by hand (HoltTest1, SticTest1), which may have had any settings.
+    A known flake is one that SticTest2 marked, or that its own rule (rows_stic.known_flake) finds in FLAKES, the
+    flakes file as it is now: with no other fault beside it."""
     from . import rows_stic
     x = r.get("extra") or {}
     return r.get("kind") == "run" and r.get("verdict") in ("FAIL", "FLAKY-FAIL") and r.get("rule") not in BY_HAND \
@@ -412,9 +419,9 @@ def own_fail(r, name, flakes):
         and not rows_stic.known_flake(flakes if isinstance(flakes, list) else [], name, r.get("fails") or [])
 
 
-def has_inputs(r, change):
-    """Whether row R ran with every input of CHANGE, a cell's change_set {(group, name, new value)}."""
-    return all(((r.get("inputs") or {}).get(g) or {}).get(n) == x for g, n, x in change)
+def moved_of(diffs, binary=None):
+    """{(group, name): (old, new)} of DIFFS [(group, name, old, new)]; with BINARY that one's alone (its #digest too)."""
+    return {(g, n): (a, b) for g, n, a, b in diffs if binary is None or g == "bin" and n.split("#")[0] == binary}
 
 
 def needs_set(r):
@@ -524,9 +531,10 @@ class View:
         self.allrows = []          # every row of the cell, newest first
         self.P = None
         self.G, self.D = set(), []
-        self.change_set = None
         self.rescuer_names = []
         self.plan_stages = None
+        self.fp = {}               # its guest change that is only the fingerprint's: {(group, name): (old, new)}
+        self.uncut = None          # its keys on every host that may run it, once run_at has cut them
         self.unfit = False         # +rescue: no image round ships the two binaries it would test (why_not says why)
         self.behind = None         # +rescue: (what rescue/ has that rescue-bin hasn't, why the cell doesn't run or None)
 
@@ -543,7 +551,8 @@ class Planner:
         self.cls = ctx.classes
         self.policy = self.cls.get("policy", {})
         self.plan = Plan(word, self.fam)
-        self.plan.options = {k: ctx.options[k] for k in ("extra_due", "identity_bad", "gate_fresh") if ctx.options.get(k)}
+        self.plan.options = {k: ctx.options[k] for k in ("extra_due", "identity_bad", "gate_fresh", "cell_hosts")
+                             if ctx.options.get(k)}
         self.notes = self.plan.notes
         self.carry = ctx.options.get("carry") or carry.ArchiverCarry(ctx.checkout, ctx.bko_git)
         self.plandiff = ctx.options.get("plandiff", optional_module("plandiff"))
@@ -553,7 +562,9 @@ class Planner:
                 by.setdefault(r["cell"], []).append(r)
         self.rows_by_cell = by
         self.rows_by_id = {r.get("id"): r for rs in by.values() for r in rs}
-        self._valid = {}
+        self.valid = evidence.counting(ctx)
+        self.ev = evidence.Evidence(by, self.valid, lambda c, r: own_fail(r, keys.Cell(c).name, ctx.specs.json(FLAKES)[0]),
+                                    lambda c: c.split(":", 1)[0] in evidence.OWN_FAILS or bool(self.class_rows(self.view(c))))
         self._views = {}
         self._named = None
         self._unmapped = {}
@@ -563,7 +574,7 @@ class Planner:
         self._changed = {}
         self._wt = {}
         self._gate_holt = None
-        self._gate_holt_ok = False
+        self._gate_holt_keys = {}
         self._binrows = None
         self._holt_codes = {}
         self._tree_holt_code = None
@@ -592,22 +603,6 @@ class Planner:
         if k not in self._wt:
             self._wt[k] = self.ctx.git.names(self.ctx.head, None, roots)
         return self._wt[k]
-
-    # --- rows ---
-
-    def committed(self, r):
-        """The committed rule (contract 1.5.6), P1's copies.committed_ok."""
-        if r.get("committed") is True:
-            return True
-        if not isinstance(r.get("dirty"), dict):
-            return False
-        return copies.committed_ok(r, self.ctx.head_sha256)
-
-    def valid(self, r):
-        k = r.get("id"), r.get("c")
-        if k not in self._valid:
-            self._valid[k] = (r.get("valid") is True, r.get("valid") is True and self.committed(r))
-        return self._valid[k]
 
     # --- the binaries' set ---
 
@@ -870,20 +865,16 @@ class Planner:
         self._views[cell] = v
         allrows = sorted(self.rows_by_cell.get(cell, ()), key=lambda r: (row_t(r), r.get("id", "")), reverse=True)
         v.allrows = allrows
-        cleared = set()     # keys with an uncommitted PASS newer than the rows still to come
-        for r in allrows:
-            if v.family == "guest" and (r.get("extra") or {}).get("merged"):
-                continue    # a merged update's row is no PASS: the merged image hasn't booted yet
-            ok_flag, ok = self.valid(r)
-            if ok:
-                v.rows.append(r)
-            elif ok_flag and pass_like(r):
-                v.unc.append(r)
-                cleared.add(r.get("key"))
-            elif ok_flag and r.get("verdict") in ("FAIL", "FLAKY-FAIL") and r.get("key") not in cleared:
-                v.rows.append(r)    # the committed rule says what counts as a PASS; a FAIL at K is a FAIL
+        v.rows, v.unc = self.ev.rows(cell)      # (what counts: the committed rule, contract 1.5.6)
         v.P = next((r for r in v.rows if pass_like(r)), None)
         self.place(v)
+        only = (self.ctx.options.get("cell_hosts") or {}).get(cell)
+        if only is not None and v.hosts:        # (an image's panel, on the hosts with the image that was booted: img.py)
+            v.hosts = [h for h in v.hosts if h in only]
+            if not v.hosts:
+                v.why_not = f"it runs on {', '.join(only)} only, where it can't"
+            elif len(v.hosts) == 1:
+                v.pc.host = v.hosts[0]
         v.pc.inp = v.inp
         for h in v.hosts:
             res = self.resolve(v, h)
@@ -1837,6 +1828,7 @@ class Planner:
         return f" ({', '.join(mv)})" if mv else ""
 
     def classify(self, v):
+        from . import report
         pc = v.pc
         pc.reasons = list(getattr(pc, "reasons_extra", []))
         fresh = self.fresh.get(v.cell)
@@ -1854,34 +1846,29 @@ class Planner:
             self.explain_current(v)
             return
         ks = set(pc.keys.values())
-        at_k = [r for r in v.rows if r.get("key") in ks and r.get("kind") in DECISIVE_KINDS
-                and r.get("verdict") in DECISIVE_VERDICTS]
-        fails = self.failed_since(v)
-        if fails and v.family in OWN_FAILS:
-            at_k, fails = self.answers(v, at_k, fails)
+        at_k, failing = self.ev.standing(v.cell, pc.keys)
         if at_k:
             top = at_k[0]
-            failing = []
-            for k in sorted(ks):    # R4 is per key: a newer PASS at the other host's key doesn't answer a FAIL at this one's
-                here = next((r for r in at_k if r.get("key") == k), None)
-                if here is not None and here.get("verdict") in ("FAIL", "FLAKY-FAIL"):
-                    failing.append(here)
             if failing:             # to-class only when every failing key is: a real FAIL at one key still reruns
-                top = next((r for r in failing if not (r.get("extra") or {}).get("to_class_only")), failing[0])
+                top = min(failing, key=lambda r: (bool((r.get("extra") or {}).get("to_class_only")),
+                                                  report.shown(r) == report.TO_CLASS))
             # (a boot that failed on one host is boot-tested again before another one's panel runs)
             if v.family == "img" and all(self.panel_failed(r) for r in failing) and self.panel_owed(v, at_k, ks):
                 return
             if top.get("verdict") in ("FAIL", "FLAKY-FAIL"):
                 if (top.get("extra") or {}).get("to_class_only"):
                     pc.status, pc.rule = "to-class", None
-                    pc.reasons.append(f"to be classed: {top.get('id')} (t2 guest-lines {top.get('run')}, "
-                                      "or a guest/limits.json entry)")
+                    if report.shown(top) != report.TO_CLASS:    # a standing fault, or a real FAIL's rerun
+                        pc.shown = report.shown(top)
+                    pc.reasons.append(f"{pc.shown + ', ' if pc.shown else ''}to be classed: {top.get('id')} "
+                                      f"(t2 guest-lines {top.get('run')}, or a guest/limits.json entry)")
                     return
                 pc.status, pc.rule = "due", "failed"
                 pc.reasons.append(f"{top.get('verdict')} at this key: {top.get('id')} ({(top.get('t') or '')[:10]})")
                 if any(pass_like(r) and r.get("key") == top.get("key") for r in at_k):
                     pc.reasons.append("verdict changed at an unchanged key")
                     self.verdict_changed.append(v.cell)
+                self.run_at(v, {r.get("key") for r in failing})
                 return
             if v.family in ("guest", "img"):
                 lacking = [h for h, k in pc.keys.items()
@@ -1895,10 +1882,11 @@ class Planner:
                 top = self.class_pass(v) or top
             self.at_pass(v, top)
             return
-        if fails:
-            later = fails[0]
-            pc.status, pc.rule = "due", "failed"
-            pc.reasons.append(f"{later.get('verdict')} after its last PASS"
+        if failing:
+            later = failing[0]
+            word = report.shown(later)      # (new log lines alone are no failure: rule to-class)
+            pc.status, pc.rule = "due", "to-class" if word == report.TO_CLASS else "failed"
+            pc.reasons.append(f"{word} after its last PASS"
                               f"{' at that key' if later.get('key') == v.P.get('key') else ', at another key'}: "
                               f"{later.get('id')}; inputs changed since")
             return
@@ -1920,39 +1908,31 @@ class Planner:
         pc.last_pass = {"id": v.P.get("id"), "t": v.P.get("t"), "key": v.P.get("key"), "host": v.P.get("host")}
         self.changed(v)
 
-    def failed_since(self, v):
-        """R4 past today's keys: V's FAILs and FLAKY-FAILs that a change since doesn't answer, newest
-        first.  For every family those after the last PASS, at that PASS's own key.  For a SticTest
-        or HoltTest guest, and for a gate layer one host of a class runs, at any key: a committed one
-        with no PASS of the cell's own run after it (a class or carried PASS, or another host's, says
-        nothing about what failed here), but for a FAIL that only waits to be classed, a known flake,
-        and a run by hand (HoltTest1, SticTest1), which may have had any settings: those count at
-        their own key alone."""
-        if v.P is None:
-            return []
-        any_key = v.family in OWN_FAILS or bool(self.class_rows(v))
-        t = lambda r: (row_t(r), r.get("id", ""))  # noqa: E731
-        own = next((r for r in v.rows if r.get("kind") == "run" and pass_like(r)), None)
-        return [r for r in v.rows if r.get("kind") in DECISIVE_KINDS and r.get("verdict") in ("FAIL", "FLAKY-FAIL")
-                and (r.get("key") == v.P.get("key") and t(r) > t(v.P)
-                     or any_key and (own is None or t(r) > t(own)) and self.own_fail(v, r))]
+    def run_at(self, v, ks):
+        """V, due, runs on the hosts alone whose key is one of KS, where what is asked of it is open: a PASS at another's
+        key would answer nothing.  Its other keys go (every runner takes a cell's hosts from them), but for a SticTest
+        guest's, as drive.py takes no host per guest: that one gets one host, and a drive.py round of its own there (stic.py)."""
+        pc = v.pc
+        on = [h for h, k in pc.keys.items() if k in ks]
+        if not on or len(on) == len(pc.keys):
+            return
+        if v.family == "stic":
+            on = hosts_table.tie_order(on)[:1]
+        else:
+            v.uncut = dict(pc.keys)
+            pc.keys = {h: pc.keys[h] for h in on}
+            v.hosts = [h for h in v.hosts if h in on]
+        if len(on) == 1:
+            pc.host = on[0]
+        pc.reasons.append(f"on {', '.join(on)}: the inputs differ between hosts")
 
-    def answers(self, v, at_k, fails):
-        """(the rows of AT_K, V's at today's keys, that say something of FAILS, failed_since's; the FAILS
-        still to answer).  Its own runs' alone do, as a class or carried PASS ran nothing here, whenever it
-        was written.  When they all passed, before every one of FAILS then, each FAIL wants one at today's
-        key of the host it failed on: the change that failed there is gone again.  Another host's older
-        PASS never had that change: no row, then."""
-        own, newest = [r for r in at_k if r.get("kind") == "run"], {}
-        for r in own:
-            newest.setdefault(r.get("key"), r)
-        left = [r for r in fails if self.own_fail(v, r) and v.pc.keys.get(r.get("host")) not in newest]
-        if left and all(pass_like(r) for r in newest.values()):
-            return [], left
-        return own, fails
+    @staticmethod
+    def all_keys(v):
+        """V's keys now, {host: K}, on every host that may run it."""
+        return dict(v.uncut or v.pc.keys)
 
     def own_fail(self, v, r):
-        """Whether R is a FAIL of V's own that counts at any key (failed_since says which don't)."""
+        """Whether R is a FAIL of V's own that counts at any key (own_fail says which don't)."""
         return self.valid(r)[1] and own_fail(r, v.name, self.ctx.specs.json(FLAKES)[0])
 
     @staticmethod
@@ -1977,10 +1957,12 @@ class Planner:
             if result in ("owed", "fail") or (result == "blocked" and not blocked):
                 v.pc.status, v.pc.rule = "due", "img:panel-owed"
                 v.pc.reasons.append(f"its panel is {result}: {r.get('id')}")
+                self.run_at(v, {k})
                 return True
             if self.w.release and r is not None and pass_like(r) and result != "pass" and panel.get("guests"):
                 v.pc.status, v.pc.rule = "due", "img:panel-owed"
                 v.pc.reasons.append(f"release requires the panel, and its panel is {result or 'not recorded'}: {r.get('id')}")
+                self.run_at(v, {k})
                 return True
         return False
 
@@ -2009,6 +1991,8 @@ class Planner:
                 pc.reasons.append(f"its class row stands on {via['cell']}, which {top.get('verdict')}ed at that key since: "
                                   f"{top.get('id')}")
                 return
+        if self.fallen(v, R):
+            return
         h = self.match_host(v, R)
         g_now = self.groups_on(v, h) or {}
         rg = R.get("groups") or {}
@@ -2069,8 +2053,7 @@ class Planner:
         empty = sha256_hex(canonical({}))[:16]
         v.G = {g for g in HARD if now_g.get(g, empty) != pg.get(g, empty)}
         v.D = self.name_diffs(P.get("inputs"), now_i, HARD)
-        v.change_set = frozenset((g, n, b) for g, n, a, b in v.D)
-        pc.change = v.change_set
+        pc.change = frozenset((g, n, b) for g, n, a, b in v.D)
         unm = self.unmapped_for(v, P)
         if unm:
             pc.status, pc.rule = "due", "changed:unmapped"
@@ -2088,12 +2071,12 @@ class Planner:
             return
         if v.family in ("stic", "holt") and "guest" in v.G and self.fingerprint_change(v, h):
             pc.fp_carry = True
-            if v.G == {"guest"}:
-                pc.status, pc.rule, pc.via = "carried", "carry:fingerprint", P.get("id")
-                pc.reasons.append("the guest's identity moved to its fingerprint: the same image")
-                return
+            v.fp = moved_of(d for d in v.D if d[0] == "guest")
             v.G = v.G - {"guest"}
             v.D = [d for d in v.D if d[0] != "guest"]
+            if not v.G:
+                self.stand(v, [], ["the guest's identity moved to its fingerprint: the same image"])
+                return
         fn = {"stic": self.stic_rule, "holt": self.holt_rule, "gate": self.gate_rule, "guest": self.guest_rule,
               "img": self.img_rule}[v.family]
         fn(v)
@@ -2223,10 +2206,8 @@ class Planner:
     def stic_rule(self, v):
         pc, G = v.pc, v.G
         if G == {"bin"}:
-            ok, rule, why = self.archiver_carry(v)
-            if ok:
-                pc.status, pc.rule, pc.via = "carried", rule, v.P.get("id")
-                pc.reasons += why
+            proofs, why = self.archiver_carry(v)
+            if proofs and self.stand(v, proofs, why):
                 return
             pc.reasons += why[:2]
         if G == {"judge"} and self.judge_policy() == "soft-stale":
@@ -2236,8 +2217,25 @@ class Planner:
         pc.status, pc.rule = "due", "changed:" + "+".join(g for g in HARD if g in G)
         pc.reasons[:0] = self.fmt_diffs(v.D, v=v)
 
+    def stand(self, v, vouchers, why):
+        """V is carried: VOUCHERS (with the fingerprint's, a proof) stand for its changes; or due, when a class row under
+        this one has fallen.  False, and V as it was, when one of its changed inputs has none, or one that names no cell."""
+        pc = v.pc
+        if {(g, n) for g, n, a, b in v.D} != {k for vo in vouchers for k in vo.moved} or any(vo.cells == {} for vo in vouchers):
+            return False
+        if self.fallen(v, v.P, "carried"):
+            return True
+        pc.vouchers = list(vouchers) + self.fp_proof(v)
+        pc.status, pc.rule, pc.via = "carried", max((vo.rule for vo in pc.vouchers), key=CARRIES.index), v.P.get("id")
+        pc.reasons += why
+        return True
+
+    @staticmethod
+    def fp_proof(v):
+        return [evidence.Voucher("carry:fingerprint", v.fp)] if v.fp else []
+
     def archiver_carry(self, v):
-        """(ok, rule, reasons) for a bin-only change of an archiver cell."""
+        """(a proof per binary, reasons) for a bin-only change of an archiver cell; no proof: ([], why)."""
         meta = (v.P.get("meta") or {}).get("bin") or {}
         h = self.match_host(v, v.P)
         sf = (((self.ctx.facts.get(h) or {}).get("sets") or {}).get(self.set_name)) or {}
@@ -2247,23 +2245,19 @@ class Planner:
         for n in allbins:
             old_all.update(bin_commits(meta, n))
             new_all.update(dict(self.fork_heads()) if self.pending else bin_commits(sf, n))
-        rules, why = [], []
+        proofs, why = [], []
         for n in names:
             if n.endswith("bko-holt"):
-                return False, None, [f"{n} changed"]
+                return [], [f"{n} changed"]
             old = bin_commits(meta, n)
             new = dict(self.fork_heads()) if self.pending else bin_commits(sf, n)
             rule, w = self.carry.binary(n, old, new, digest_text(meta, n), None if self.pending else digest_text(sf, n),
                                         old_all, new_all)
             if rule is None:
-                return False, None, [w]
-            rules.append(rule)
+                return [], [w]
+            proofs.append(evidence.Voucher(rule, moved_of(v.D, n)))
             why.append(w)
-        if not rules:
-            return False, None, ["no binary changed"]
-        order = ("carry:version-only", "carry:dfly-image", "carry:affected-v1")
-        rule = min(rules, key=lambda r: order.index(r) if r in order else 9)
-        return True, rule, sorted(set(why))
+        return proofs, sorted(set(why)) or ["no binary changed"]
 
     def gate_rule(self, v):
         pc, G = v.pc, v.G
@@ -2379,15 +2373,26 @@ class Planner:
             self._binrows = out
         return self._binrows
 
-    def carried_chain_ok(self, r):
-        """Walk a carried PASS through via to a run row: every link must be carry:version-only."""
+    def carried_chain_ok(self, r, names):
+        """Whether carried PASS R stands on a run's PASS that counts by carry:version-only as far as the binaries NAMES go:
+        each row on the way there that changed one of them says so of that one (extra.evidence; a row without it, by its
+        rule, when no other binary changed with it)."""
+        def bins(x):
+            return {n: y for n, y in ((x.get("inputs") or {}).get("bin") or {}).items() if "#" not in n}
         seen = set()
-        while r is not None and r.get("kind") == "carried":
-            if r.get("rule") != "carry:version-only" or r.get("id") in seen:
-                return False
+        while r is not None and r.get("kind") == "carried" and r.get("id") not in seen:
             seen.add(r.get("id"))
-            r = self.rows_by_id.get(r.get("via"))
-        return r is not None and r.get("kind") == "run" and pass_like(r)
+            P = self.rows_by_id.get(r.get("via"))
+            if P is None:
+                return False
+            was, now = bins(P), bins(r)
+            changed = {n for n in set(was) | set(now) if was.get(n) != now.get(n)}
+            said = {n: e.get("rule") for e in (r.get("extra") or {}).get("evidence") or () for n in e.get("inputs") or ()}
+            for n in changed & names:
+                if (said.get("bin:" + n) if said else r.get("rule") if len(changed) == 1 else None) != "carry:version-only":
+                    return False
+            r = P
+        return r is not None and r.get("kind") == "run" and pass_like(r) and self.valid(r)[1]
 
     def holt_code_at(self, commit):
         """CODE of the holt tree at COMMIT, or None when it isn't in this repository."""
@@ -2422,7 +2427,7 @@ class Planner:
                 if not pass_like(r):
                     continue
                 st = "real" if r.get("kind") == "run" else \
-                    "carried" if r.get("kind") == "carried" and self.carried_chain_ok(r) else "carried-other"
+                    "carried" if r.get("kind") == "carried" and self.carried_chain_ok(r, {n for _, n, _ in pairs}) else "carried-other"
                 rank = ("carried-other", "carried", "real").index(st)
                 if best is None or rank > best[0]:
                     best = (rank, st, r)
@@ -2790,19 +2795,22 @@ class Planner:
             if st == "due":
                 sel.append((rule, why))
             elif st == "carry":
-                carried.append((rule, why))
+                moved = {k: x for n in hb for k, x in moved_of(D, n).items()}
+                # (that the golden plans of the cells it doesn't name are unchanged, only gate:holt's PASS at this tree says)
+                carried.append((evidence.Voucher(rule, moved, {"gate:holt": self.gate_holt_keys()}, {}, at_key=True)
+                                if rule == "carry:plan-diff" else evidence.Voucher(rule, moved), why))
             else:
                 soft.append(why)
-        if rb:
-            plats = sorted({self.holt_plat(n) for n in rb})
-            panel = {g for p in plats for g in hpanel.get(p, ())}
-            if v.variant is None and v.name in panel:
-                sel.append(("holt:rustic", f"rustic-bko changed ({', '.join(rb)}): {v.name} is in the "
-                                           f"{'/'.join(plats)} rustic panel"))
-            else:   # (beside a change of bko-holt too: the rule that carries that one says nothing of this one)
-                carried.append(("carry:rustic-panel", f"rustic-bko changed ({', '.join(rb)}); "
-                                                      f"the {'/'.join(plats)} rustic panel covers it"))
-                pc.panel = sorted(f"holt:{g}" for g in panel)
+        for n in rb:
+            p = self.holt_plat(n)
+            if not hpanel.get(p):
+                sel.append(("holt:rustic", f"rustic-bko changed ({n}), and {p} has no rustic panel (classes.json)"))
+            elif v.variant is None and v.name in hpanel[p]:
+                sel.append(("holt:rustic", f"rustic-bko changed ({n}): {v.name} is in the {p} rustic panel"))
+            else:   # (beside a change of bko-holt too: what carries that one says nothing of this one)
+                carried.append((evidence.Voucher("carry:rustic-panel", moved_of(D, n), {
+                    f"holt:{g}": self.all_keys(self.view(f"holt:{g}")) for g in hpanel[p]}),
+                    f"rustic-bko changed ({n}); the {p} rustic panel covers it"))
         if ob:
             sel.append(("changed:bin", "binaries changed: " + ", ".join(ob)))
         if "guest" in G:
@@ -2828,12 +2836,7 @@ class Planner:
             pc.status = "rescuer?"          # decided by the rescuer panel, after the pass
             pc.reasons += [w for _, w in carried] + soft
             return
-        if G == {"bin"} and carried and not soft:
-            order = ("carry:version-only", "carry:same-code", "carry:plan-diff", "carry:rustic-panel")
-            rule = min((r for r, _ in carried), key=lambda r: order.index(r) if r in order else 9)
-            pc.status, pc.rule, pc.via = "carried", rule, P.get("id")
-            pc.reasons += [w for _, w in carried]
-            pc.ungated = any(r == "carry:plan-diff" for r, _ in carried) and not self.gate_holt_passed()
+        if G == {"bin"} and carried and not soft and self.stand(v, [vo for vo, _ in carried], [w for _, w in carried]):
             return
         pc.status = "soft-stale"
         pc.reasons.append(f"changed ({'+'.join(g for g in HARD if g in G)}); no rule selects it")
@@ -3036,24 +3039,23 @@ class Planner:
             try:
                 self.opts = {"set": "bko-bin"}
                 self.place(gv)
-                ks = set()
+                gk = {}
                 for h in gv.hosts:
                     res = self.resolve(gv, h, {"set": "bko-bin"})
                     if res is not None:
-                        ks.add(res.key)
+                        gk[h] = res.key
+                ks = set(gk.values())
             finally:
                 self.opts, self.fam = saved
             rows = sorted((r for r in self.rows_by_cell.get("gate:holt", ()) if r.get("key") in ks and self.valid(r)[0]),
                           key=lambda r: (row_t(r), r.get("id", "")), reverse=True)
             self._gate_holt = next((r for r in rows if (r.get("extra") or {}).get("plan_diff") is not None), False)
-            self._gate_holt_ok = pass_like(next((r for r in rows if r.get("verdict") in DECISIVE_VERDICTS), {}))
+            self._gate_holt_keys = gk
         return self._gate_holt or None
 
-    def gate_holt_passed(self):
-        """Whether gate:holt's newest result at the current holt tree is a PASS.  A blessed plan change, or a
-        FAIL's plan_diff, says which cells to run; that the others' golden plans are unchanged, only its PASS."""
+    def gate_holt_keys(self):
         self.gate_holt_row()
-        return self._gate_holt_ok
+        return self._gate_holt_keys
 
     def holt_rescuer_pass(self, views):
         panels = self.cls["holt"].get("rescuer_panel", {})
@@ -3108,7 +3110,49 @@ class Planner:
         r = next((r for r in v.allrows if r.get("kind") == "run"), None)
         return row_t(r) if r else ""
 
+    def stic_mates(self, vs, want, cell):
+        """{cell: its keys} of the class's guests VS, CELL among them, that had the same checks as CELL before the change
+        WANT: by the need set of each one's last own PASS without it (one with none stands for nobody, nor anybody for it)."""
+        def needs(c):
+            r = self.ev.before(c, want)
+            return needs_set(r) if r is not None else None
+        ns = needs(cell)
+        return {v.cell: self.all_keys(v) for v in vs if ns is not None and needs(v.cell) == ns}
+
+    def fallen(self, v, R, rule=None):
+        """Whether V, a SticTest guest, is due itself though it has the PASS R, or would have one by RULE on it: a class mate
+        has an open FAIL that speaks against one of the class rows it then stands on, back to its last own PASS.  Asked is
+        what they gave it that it has today: an input that changed again since, but by a proof, isn't what failed there."""
+        links, r, same = [] if rule is None else [(rule, v.D)], R, {}
+        while v.family == "stic" and r is not None and r.get("kind") != "run":
+            base = next((x for x in v.rows if pass_like(x) and evidence.when(x) < evidence.when(r) and x.get("run") != r.get("run")), None)
+            if base is not None:
+                links.append((str(r.get("rule")), self.name_diffs(base.get("inputs"), r.get("inputs"), HARD)))
+            r = base
+        members = {m for ms in (self.cls["stic"].get("classes") or {}).values() if v.name in ms for m in ms}
+        for i, (by, diffs) in enumerate(links):
+            moved = {}
+            for g, n, a, b in diffs:
+                now = same.setdefault((g, n), [b])
+                if by.startswith("class:"):
+                    moved[(g, n)] = (a, *now)
+                elif b in now:
+                    now.append(a)
+            mates = self.stic_mates([self.view(f"stic:{m}") for m in sorted(members)], {k: ab[1] for k, ab in moved.items()}, v.cell) \
+                if moved else {}
+            for c, ks in sorted(mates.items()):
+                bad = self.ev.against(c, ks, moved) if c != v.cell else None
+                if bad is not None:
+                    v.pc.status, v.pc.rule = "due", "fanout:" + by[len("class:"):]
+                    v.pc.reasons.append(f"{c} {bad['verdict']}ed with " + (
+                        "this change" if rule and i == 0 else "the change its class row stands for") + f": {bad.get('id')}")
+                    return True
+        return False
+
     def stic_class_pass(self, views):
+        """Of a class's guests with one and the same change the stalest runs, and the others wait for its PASS (R6), or
+        have one of a mate's that made that change already.  Not beside a mate's open FAIL that speaks against it:
+        each runs itself then."""
         by = {v.name: v for v in views}
         for cname, members in self.cls["stic"].get("classes", {}).items():
             mv = [by[m] for m in members if m in by]
@@ -3124,32 +3168,74 @@ class Planner:
             if split:
                 self.notes.append(f"class {cname} splits by need set: " +
                                   "; ".join(f"{label[ns]} {', '.join(sorted(n))}" for ns, n in need_sets.items()))
-            cand = [v for v in mv if v.pc.status == "due" and (v.pc.rule or "").startswith("changed:")
-                    and v.pc.rule != "changed:unmapped" and "guest" not in v.G and lastrun[v.name] is not None
-                    and v.change_set]
             parts = {}
-            for v in cand:
-                parts.setdefault((v.change_set, needs_set(lastrun[v.name])), []).append(v)
-            for (cs, ns), vs in parts.items():
-                if len(vs) < 2:
+            for v in mv:
+                if v.pc.status == "due" and (v.pc.rule or "").startswith("changed:") and v.pc.rule != "changed:unmapped" \
+                        and "guest" not in v.G and v.D:
+                    mates = self.stic_mates(mv, {(g, n): b for g, n, a, b in v.D}, v.cell)
+                    if mates:       # (a gained input is another change than one that has a new value)
+                        parts.setdefault((frozenset((g, n, b, a is None) for g, n, a, b in v.D), tuple(sorted(mates))),
+                                         (mates, []))[1].append(v)
+            for (cs, _), (mates, vs) in parts.items():
+                lab = label.get(needs_set(self.last_run(vs[0])), cname)
+
+                def vouch(v, rep):
+                    return evidence.Voucher(f"class:{lab}", moved_of(v.D), {rep: mates[rep]}, at_key=True,
+                                            mates={c: ks for c, ks in mates.items() if c != v.cell})
+                # (a mate's run may have stopped before it could run the others: a new one would pass for them)
+                left = [v for v in vs if not self.fallen(v, v.P, f"class:{lab}")]
+                if not left:
                     continue
-                lab = label.get(ns, cname)
-                bad = next((r for x in mv if x not in vs and lastrun[x.name] is not None and needs_set(lastrun[x.name]) == ns
-                            for r in self.failed_since(x) if self.own_fail(x, r) and has_inputs(r, cs)), None)
-                if bad is not None:     # (its run stopped before it could run the others: a new one would pass for them)
-                    for v in vs:
-                        v.pc.rule = f"fanout:{lab}"
-                        v.pc.reasons.append(f"{lab}'s {bad['cell']} {bad['verdict']}ed with this change: {bad.get('id')}")
+                done = next((c for c in sorted(mates) if not self.ev.lacking([vouch(left[0], c)])[1]), None)
+                if done is None and len(left) < 2:
                     continue
-                rep = min(vs, key=lambda v: (self.last_run_t(v), v.cell))
-                others = [v for v in vs if v is not rep]
-                rep.pc.rule, rep.pc.klass = f"class:{lab}", lab
-                rep.pc.reasons.append(f"stalest of {lab} ({', '.join(v.name for v in vs)})")
+                if done is None:
+                    rep = min(left, key=lambda v: (self.last_run_t(v), v.cell)).cell
+                    pc = by[rep.split(":", 1)[1]].pc
+                    pc.rule, pc.klass = f"class:{lab}", lab
+                    pc.reasons.append(f"stalest of {lab} ({', '.join(v.name for v in left)})")
+                else:
+                    rep = done
+                others = [v for v in left if v.cell != rep]
                 for v in others:
-                    v.pc.status, v.pc.rule, v.pc.klass, v.pc.rep = "class-pending", f"class:{lab}", lab, rep.cell
-                    v.pc.reasons = [f"{lab}, covered if {rep.cell} passes"] + v.pc.reasons[:2]
-                self.plan.classes.append({"class": lab, "rep": rep.cell, "members": [v.cell for v in others],
-                                          "change": sorted(f"{g}:{n}" for g, n, _ in cs)[:20]})
+                    v.pc.status, v.pc.rule, v.pc.klass, v.pc.rep = "class-pending", f"class:{lab}", lab, rep
+                    v.pc.vouchers = [vouch(v, rep)] + self.fp_proof(v)
+                    v.pc.reasons = [f"{lab}, covered " + (f"by {rep}'s PASS" if done else f"if {rep} passes")] + v.pc.reasons[:2]
+                self.plan.classes.append({"class": lab, "rep": rep, "members": [v.cell for v in others],
+                                          "change": sorted(f"{g}:{n}" for g, n, _, _ in cs)[:20]})
+
+    # --- what a carried cell waits for ---
+
+    def evidence_pass(self, views):
+        """The cells of this plan by which the carried ones' inputs must have passed (the rustic panels') and haven't are
+        due, on a host that has the input: also one that is current, by another host's.  Where no host of the run both
+        has it and can run such a cell, those that would wait for it are due themselves."""
+        if not (self.w.form == "bare" or self.w.stale):     # (only those words write carried rows)
+            return
+        by, asks = {v.cell: v for v in views}, {}
+        for v in [v for v in views if v.pc.status == "carried"]:
+            wants = []
+            for cell, why, vo in self.ev.lacking(v.pc.vouchers)[1]:
+                w = by.get(cell)
+                if w is None or w.pc.status == "not-runnable":
+                    continue        # (gate:holt, one left out, or one that says why it can't run: the rows wait, run.derived_rows)
+                on = tuple(h for h in w.inp if evidence.has({"inputs": w.inp[h]}, vo.want))
+                if not on:
+                    v.pc.status, v.pc.rule, v.pc.via, v.pc.vouchers = "due", "holt:rustic", None, []
+                    v.pc.reasons.insert(0, f"no host can run {cell} with {self.match_host(v, v.P)}'s rustic-bko")
+                    break
+                wants.append((cell, on, why))
+            else:
+                for cell, on, why in wants:
+                    asks.setdefault(cell, {}).setdefault(on, []).append(why)
+        for cell, hosts in asks.items():
+            w = by[cell]
+            on = max(hosts, key=lambda k: (len(hosts[k]), k))      # (with two of them, the other host's at the next run)
+            if w.pc.status != "due":
+                w.pc.status, w.pc.rule, w.pc.via, w.pc.vouchers = "due", "holt:rustic", None, []
+                w.pc.reasons.insert(0, f"{len(hosts[on])} cells carried past a new rustic-bko wait for it: {hosts[on][0]}")
+            if w.pc.rule != "failed":
+                self.run_at(w, {w.pc.keys[h] for h in on if h in w.pc.keys})
 
     # --- a gate layer one host of a class runs (gate.class_hosts) ---
 
@@ -3317,6 +3403,7 @@ class Planner:
             self.rescue_notes(views)
             self.holt_rescuer_pass(views)
             self.holt_new_pass(views)
+            self.evidence_pass(views)
         if self.fam == "stic":
             self.stic_class_pass(views)
         if self.fam == "guest":
@@ -3431,7 +3518,7 @@ class Planner:
                                                                  for h in have},
                                                     ranks={h: hosts_table.class_rank(h) for h in have})
             for v in due:
-                v.pc.placed = place.get(v.name)
+                v.pc.placed = v.pc.own_host or place.get(v.name)
         elif self.fam in ("guest", "img"):
             reach = [h for h in ties if h in ctx.facts]
             # (An update runs on the fleet host, by its role, never the table's first row.)

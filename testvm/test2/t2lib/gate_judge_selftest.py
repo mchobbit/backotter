@@ -9,15 +9,14 @@ import platform
 import re
 
 from . import short_host
-from .gate_judge import cut
+from .gate_judge import cut, tail
 
 NAMED = 20              # a row's fails (ledger.REASONS_MAX)
 UNUSUAL = "unusual skips"
 BAD = (("failures", "FAIL"), ("errors", "ERROR"), ("unexpected", "UNEXPECTED SUCCESS"))
 # A failed test file's line in t2 self-test's output: "     test_x.py: exit 1", or, told as it
-# ends, "     FAIL    12.3 s (CPU 9.8 s) test_x.py: exit 1".  A process that draws the tests' cases
-# (t2's UNIT_WARM) has a line of its own.
-FILE = re.compile(r"^ {5}(?:FAIL +[\d.]+ s (?:\(CPU [\d.]+ s\) )?)?(\S+\.py|BackShot2's cases \d+/\d+)( \(alone: .*?\))?: exit (-?\d+)")
+# ends, "     FAIL    12.3 s (CPU 9.8 s) test_x.py: exit 1".
+FILE = re.compile(r"^ {5}(?:FAIL +[\d.]+ s (?:\(CPU [\d.]+ s\) )?)?(\S+\.py)( \(alone: .*?\))?: exit (-?\d+)")
 WALL = re.compile(r" \([\d.]+ s\)(?=: )")
 # Skips to expect: what is asked for by hand or doesn't apply, and what a Mac hasn't (a test for the
 # farm's hosts).  Another reason (no bash 4, no bko-rescue built) is a test that this controller
@@ -28,9 +27,9 @@ KNOWN = {"": re.compile(r"\bOG2_\w+=1|refreshes now|has no /run fallback|an aarc
                               r"PATH_MAX|APFS|whiteout)")}
 
 
-def records(text):
-    """The unit tests' record (T2_SELFTEST_TESTS: t2's UNIT_RUNNER appends a line per test
-    file's process), a torn line left out."""
+def lines_of(text):
+    """The unit tests' record (T2_SELFTEST_TESTS): t2's unit_tests writes how many files there are, its
+    UNIT_RUNNER a line at the start and one at the end of each file's process.  A torn line is left out."""
     out = []
     for line in (text or "").splitlines():
         try:
@@ -40,6 +39,29 @@ def records(text):
         if isinstance(r, dict):
             out.append(r)
     return out
+
+
+def records(text):
+    """The record's results: a line per test file's process that came to its end."""
+    return [r for r in lines_of(text) if "started" not in r and "files" not in r]
+
+
+def cut_off(text, now):
+    """What a self-test that ended at NOW, its limit, hadn't done, by its record: the test files with
+    no result, the longest first.  (One that hangs is the first; on a slow machine they are young.)"""
+    of, begun, ended = "?", {}, set()
+    for r in lines_of(text):
+        k = (r.get("dir"), r.get("file"), r.get("mode"))
+        if "files" in r:
+            of = r["files"]
+        elif "started" in r:
+            begun[k] = r["started"]
+        else:
+            ended.add(k)
+    left = [f"{f}{' (alone)' if m == 'alone' else ''} ({now - t:.0f} s)"
+            for t, f, m in sorted((t, k[1], k[2]) for k, t in begun.items() if k not in ended)]
+    return f"{len(ended)} of {of} test files done; " + (
+        "no result yet from " + ", ".join(left) if left else "the steps after them weren't" if len(ended) == of else "none was running")
 
 
 def failed_tests(recs):
@@ -92,6 +114,9 @@ def tell(o, results, recs, system=None):
         if rc == 0:
             continue
         own = [f for f in o.fails if f.startswith(suite + ": ")]
+        if rc == 124:       # a limit: its first line says so (gate.selftest_results), the last three needn't
+            timed_out, _, rest = text.partition("\n")
+            own = [f"{suite}: exit 124: {timed_out}" + (" | " + tail(rest, 1) if rest.strip() else "")]
         named = (failed_tests(recs) if suite == "t2-self-test" else []) + failed_lines(text, recs)
         # exit 1 is "something failed", which NAMED says; any other (a limit, a crash) is news itself
         fails += named if rc == 1 and named else own + named

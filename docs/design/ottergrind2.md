@@ -901,7 +901,7 @@ its jobs' `--reserve` D and M (GiB); a job fits when all three hold.
 
 | Host | Ceiling D / M (GiB, §2.25) | Net live | Net idle | Does |
 |---|---|---|---|---|
-| chopin | 29.0 / 23.2 | 2, 3.5 / 5: host jobs only | 8, 16 / 20 | S1, S6 Miri, TSan, mutants, S2 host properties; no guests at peak (weakest cooler, batch.md:30-31) |
+| chopin | 29.0 / 23.2 | 2, 3.5 / 5: host jobs only | 8, 16 / 20 | S1, S6 Miri, TSan, mutants, S2 host properties; no guests at peak (for its cooler, faulty until 2026-11-20; cinqcent has been the hotter since 2026-11-24) |
 | cinqcent | 29.0 / 23.1 | 2, 5 / 5: one VM job, or host jobs | 8, 16 / 20 | S1, S6 Miri, TSan, S2 P8/P9, S4, S5, guests |
 | copland, czerny, clementi | 9.0 / 13.1 | 0 | 4, 8 / 12 | S1, S2, S3, S4, S5, mutants; clementi named with `--hosts` everywhere (CLAUDE.md:94-96) |
 | cage | 9.0 / 12.1 | 0 | 4, 8 / 11 | as copland |

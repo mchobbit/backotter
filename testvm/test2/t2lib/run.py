@@ -25,7 +25,6 @@ module's RunState as ctx.run):
 import errno
 import fcntl
 import fnmatch
-import functools
 import importlib
 import json
 import os
@@ -36,7 +35,7 @@ import threading
 import time
 
 from . import HARD, harness_stop, harness_stop_line
-from . import copies, hostrun, host_root as default_host_root, keys, ledger, mac_root as default_mac_root, notify
+from . import copies, evidence, hostrun, host_root as default_host_root, keys, ledger, mac_root as default_mac_root, notify
 from . import hosts as hosts_table
 from . import parse_utc, utc_now
 from . import plan as planmod
@@ -50,6 +49,7 @@ PREFLIGHT = {"tctl_c": 90.0, "scratch_free_gb": 80.0}
 EXIT_OK, EXIT_FAIL, EXIT_REFUSED, EXIT_INTERNAL = 0, 1, 2, 3
 STOP_ORDER = ("ok", "stop-starts", "stop-os", "stop-family", "stop-run")
 FAILING = ("FAIL", "FLAKY-FAIL")
+UNPASSED = ("FAIL", "FLAKY-FAIL", "HARNESS", "LOST")    # what a run's "due and not passed" names first, in this order
 GIB = 1 << 30
 UNFINISHED_S = 12 * 3600   # an unfinished run younger than this may still have host processes
 _MADE_MU = threading.Lock()
@@ -1912,74 +1912,49 @@ def _of_run(row_run, run):
     return row_run == run or bool(row_run and re.fullmatch(re.escape(run) + r"-r\d", row_run))
 
 
-def failed_beside(pc, rows, ctx):
-    """The FAIL of PC's own, among its ROWS, that a carried or class PASS written now would hide, or None.  PC was
-    planned without one, so a run beside this one left it: at a key PC has, the newest its own runs left
-    there, whatever rule it ran by; at another key, one that the planner counts there (plan.own_fail)."""
-    mine = sorted((r for r in rows if r.get("kind") == "run" and r.get("verdict") in planmod.DECISIVE_VERDICTS
-                   and r.get("valid") is True), key=lambda r: (r.get("t") or "", r.get("id", "")), reverse=True)
-    newest = {}
-    for r in mine:
-        newest.setdefault(r.get("key"), r)
-    for k in sorted(set(pc.keys.values())):
-        if k in newest and newest[k]["verdict"] != "PASS":
-            return newest[k]
-    flakes = ctx.specs.json(planmod.FLAKES)[0] if mine else None
-    for r in mine:
-        if copies.committed_ok(r, ctx.head_sha256):
-            if r["verdict"] == "PASS":
-                return None
-            if planmod.own_fail(r, keys.Cell(pc.cell).name, flakes):
-                return r
-    return None
+def evidence_of(rows, ctx, base):
+    """evidence.Evidence of ROWS for rows written now from the copy BASE names: a PASS that ran from that same copy counts
+    as much as they do, committed or not."""
+    by = {}
+    for r in rows:
+        by.setdefault(r.get("cell"), []).append(r)
+
+    def mine(r):
+        return (r.get("commit"), r.get("dirty")) == (base.get("commit"), base.get("dirty"))
+    flakes = ctx.specs.json(planmod.FLAKES)[0]
+    return evidence.Evidence(by, evidence.counting(ctx, mine), lambda c, r: planmod.own_fail(r, keys.Cell(c).name, flakes))
 
 
-def passed_with(pc, rows, bins, ctx):
-    """Whether a run of PC's own, among its ROWS, has passed with BINS ({name: value} of the bin inputs; those PC
-    has count), and none has failed since: what the ledger says, whether PC could run this time or not."""
-    if failed_beside(pc, rows, ctx) is not None:
-        return False
-    flakes, name = ctx.specs.json(planmod.FLAKES)[0], keys.Cell(pc.cell).name
-    for r in sorted(rows, key=lambda r: (r.get("t") or "", r.get("id", "")), reverse=True):
-        has = (r.get("inputs") or {}).get("bin") or {}
-        if r.get("kind") != "run" or r.get("valid") is not True or not any(n in has for n in bins) \
-                or any(has[n] != x for n, x in bins.items() if n in has):
-            continue
-        if r.get("verdict") == "PASS" and (r.get("key") in pc.keys.values() or copies.committed_ok(r, ctx.head_sha256)):
-            return True
-        if planmod.own_fail(r, name, flakes) and copies.committed_ok(r, ctx.head_sha256):
-            return False
-    return False
+WAITS = {"carry:rustic-panel": "no rows for {n} cells carried past a new rustic-bko: the panel didn't pass ({who})",
+         "carry:plan-diff": "no rows for {n} cells carried by their golden plans: gate:holt hasn't passed at this bko-holt "
+                            "(t2 GateTest2 holt): {who}"}
 
 
 def derived_rows(plan, run, word, ctx, result=None, rows=None, notes=None):
-    """Complete carried rows (bare runs; contract 1.6 rule 4) and class rows (a representative's
-    PASS covers its class-pending members, 1.6.2), for MAC_ROOT/ledger/mac.jsonl.
+    """Complete carried rows (bare runs; contract 1.6 rule 4) and class rows (1.6.2), for MAC_ROOT/ledger/mac.jsonl.
 
-    PLAN is the run's final plan (after the runner's re-plans).  No row is derived for a cell
-    this run ran or another failed since (failed_beside), for a host whose inputs differ from the judged change or aren't known, or,
-    for carried rows, when a fast gate or a stop-run stopped the family, before the rustic panel has
-    passed (the plan's cell.panel) or before gate:holt has (cell.ungated).  A class row needs
-    the representative's decisive row: a valid, committed PASS at its planned key."""
+    PLAN is the run's final plan (after the runner's re-plans), whose cells carry what stands for each of their changed
+    inputs (cell.vouchers); by ROWS, the ledger after the run, all of that must stand (evidence.Evidence.lacking), and RESULT only
+    takes away: a cell it says didn't pass vouches for nothing.  No row is derived for a cell this run ran or that has an open
+    FAIL, for a host whose inputs differ from the judged change or aren't known, or, for carried rows, when a fast gate or a
+    stop-run stopped the family.  extra.evidence says which row vouched for which input."""
     out = []
     notes = notes if notes is not None else []
     base = _copy_fields(ctx)
     rows = list(rows if rows is not None else ctx.ledger)
     by_id = {r.get("id"): r for r in rows}
+    ev = evidence_of(rows, ctx, base)
     rcells = (result or {}).get("cells") or []
     ran = {c.get("cell") for c in rcells if c.get("rows") and c.get("outcome", "ran") == "ran"}
     ran |= {r.get("cell") for r in rows if r.get("kind") == "run" and _of_run(r.get("run"), run)}
+    failed = {c.get("cell"): c["verdict"] for c in rcells if c.get("verdict") not in ("PASS", None)}
     stopped = [s for s in (result or {}).get("stops") or [] if str(s).startswith(("stop-family", "stop-run"))]
-    by_cell = {}
-    for r in rows:
-        by_cell.setdefault(r.get("cell"), []).append(r)
 
     def emit(pc, kind, extra):
-        bad = failed_beside(pc, by_cell.get(pc.cell) or (), ctx)
-        if bad is not None:
-            notes.append(f"no {kind} row for {pc.cell}: a run of its own failed since: {bad.get('id')}")
-            return 0
-        made = 0
+        bad = ev.open_fails(pc.cell, pc.keys)
+        if bad:
+            notes.append(f"no {kind} row for {pc.cell}: a run of its own failed since: {bad[0].get('id')}")
+            return
         for h, k in sorted(pc.keys.items()):
             if k in [x["key"] for x in out if x["cell"] == pc.cell]:
                 continue
@@ -2006,90 +1981,64 @@ def derived_rows(plan, run, word, ctx, result=None, rows=None, notes=None):
                 notes.append(f"no {kind} row for {pc.cell} at {h}'s key: its inputs key as {str(r.get('key'))[:12]}")
                 continue
             out.append(r)
-            made += 1
-        return made
+    waits = {}      # {rule: ({cells without a row}, {who doesn't vouch: why})}
 
+    def stands(pc):
+        """{cell: the PASS by which it vouches for PC's changes}, or None when one that must doesn't."""
+        if pc.cell in ran or not pc.vouchers:
+            return None
+        got, no = ev.lacking(pc.vouchers)
+        no += [(c, f"{failed[c]} in this run", vo) for vo in pc.vouchers for c in vo.cells or () if c in failed]
+        for c, why, vo in no:
+            cells, who = waits.setdefault(vo.rule, (set(), {}))
+            cells.add(pc.cell)
+            at = plan.cell(c)
+            who.setdefault(c, why + (", not-runnable" if at is not None and at.status == "not-runnable" else ""))
+        return None if no else got
+
+    def said(pc, got):
+        return {"evidence": [dict(rule=vo.rule, inputs=sorted(f"{g}:{n}" for g, n in vo.moved),
+                                  **({"rows": {c: got[c]["id"] for c in sorted(vo.cells)}} if vo.cells else {})) for vo in pc.vouchers]}
     if (word.form == "bare" or word.stale) and not stopped:
-        # What is carried past a new rustic-bko, by whatever rule, waits until each cell of its platform's
-        # panel has passed with that one: by the ledger, so none that is held, left out, lost or stopped vouches
-        # for it, nor one that ran on a host with another rustic-bko.
-        failed = {c.get("cell") for c in rcells if c.get("verdict") in FAILING}
-
-        @functools.lru_cache(None)
-        def passed(cell, bins):
-            pc = plan.cell(cell) or planmod.PlanCell(cell, "holt")
-            return cell not in failed and passed_with(pc, by_cell.get(cell) or (), dict(bins), ctx)
-
-        def owes(pc):
-            bins = tuple(sorted((n, x) for g, n, x in pc.change or () if g == "bin" and n.split("#")[0].endswith("rustic-bko")))
-            return [c for c in pc.panel if not passed(c, bins)]
-        carried = [pc for pc in plan.by_status("carried") if pc.cell not in ran]
-        waits = {pc.cell: owes(pc) for pc in carried}
-        if any(waits.values()):
-            says = [c + (" not-runnable" if getattr(plan.cell(c), "status", None) == "not-runnable" else "")
-                    for c in sorted({c for w in waits.values() for c in w})]
-            notes.append(f"no rows for {sum(1 for w in waits.values() if w)} cells carried past a new rustic-bko: "
-                         f"the panel didn't pass ({', '.join(says[:8])})")
-        ungated = [pc.cell for pc in carried if pc.ungated]
-        if ungated:
-            notes.append(f"no rows for {len(ungated)} cells carried by their golden plans: gate:holt hasn't passed at this bko-holt")
-        for pc in carried:
-            if waits[pc.cell] or pc.ungated:
-                continue
-            emit(pc, "carried", lambda P, pc=pc: dict(
-                rule=pc.rule or "carry", reasons=list(pc.reasons)[:20], needs=dict((P or {}).get("needs") or {}),
-                counts=dict((P or {}).get("counts") or {}), via=pc.via, note=f"carried from {pc.via}"))
+        for pc in plan.by_status("carried"):
+            got = stands(pc)
+            if got is not None:
+                emit(pc, "carried", lambda P, pc=pc, got=got: dict(
+                    rule=pc.rule, reasons=list(pc.reasons)[:20], needs=dict((P or {}).get("needs") or {}),
+                    counts=dict((P or {}).get("counts") or {}), via=pc.via, note=f"carried from {pc.via}", extra=said(pc, got)))
     elif stopped and plan.by_status("carried"):
         notes.append(f"no carried rows: {stopped[0]}")
-    reps = {}
-    for c in rcells:
-        reps[c.get("cell")] = c
-    for cl in plan.classes:
-        rep_pc, c = plan.cell(cl["rep"]), reps.get(cl["rep"])
-        if rep_pc is None or not c or c.get("verdict") != "PASS":
-            continue
-        rid = decisive_id(c)
-        rrow = by_id.get(rid)
-        why = None
-        if rrow is None:
-            why = f"its decisive row {rid} isn't in the pulled rows"
-        elif rrow.get("kind") != "run" or rrow.get("verdict") != "PASS":
-            why = f"{rid} is {rrow.get('kind')} {rrow.get('verdict')}"
-        elif rrow.get("valid") is not True:
-            why = f"{rid} is invalid"
-        elif not (rrow.get("committed") is True or copies.committed_ok(rrow, ctx.head_sha256)):
-            why = f"{rid} ran from an uncommitted copy"
-        elif rrow.get("key") != rep_pc.keys.get(rrow.get("host")):
-            why = f"{rid}'s key isn't {cl['rep']}'s planned key on {rrow.get('host')}"
-        if why:
-            notes.append(f"no class rows for {cl['class']}: {why}")
-            continue
-        for m in cl["members"]:
-            pc = plan.cell(m)
-            if pc is None or pc.status != "class-pending" or m in ran:
-                continue
-            emit(pc, "class", lambda P, cl=cl, rid=rid, rrow=rrow: dict(
-                rule=f"class:{cl['class']}", reasons=[f"{cl['rep']} passed for {cl['class']}"],
-                needs=dict(rrow.get("needs") or {}), counts=dict(rrow.get("counts") or {}), via=rid))
+    for pc in plan.by_status("class-pending"):
+        got = stands(pc)
+        if got is not None:
+            by = got[pc.rep]
+            emit(pc, "class", lambda P, pc=pc, got=got, by=by: dict(
+                rule=pc.rule, reasons=[f"{pc.rep} passed for {pc.klass}"], needs=dict(by.get("needs") or {}),
+                counts=dict(by.get("counts") or {}), via=by["id"], extra=said(pc, got)))
+    for rule, (cells, who) in sorted(waits.items()):
+        notes.append(WAITS.get(rule, "no {rule} rows for {n} cells: {who}").format(
+            rule=rule, n=len(cells), who="; ".join(f"{c}: {why}" for c, why in sorted(who.items())[:8])))
     return out
 
 
 def outcome_exit(plan, result, rows, derived=()):
-    """(exit, [cell]) from the final plan: 1 unless every due cell has a valid PASS as its
+    """(exit, [cell and why]) from the final plan: 1 unless every due cell has a valid PASS as its
     decisive row (by the pulled rows; the runner's verdict when the row isn't there), or a
-    derived row.  HARNESS, LOST, an invalid PASS and a due cell that never ran all fail."""
+    derived row.  HARNESS, LOST, an invalid PASS and a due cell that never ran all fail.  What
+    failed comes first in the list (UNPASSED's order), TO-CLASS last: the report's note names
+    only the first 12, and a guest update round can end with 60 TO-CLASS and one FAIL."""
     by_id = {r.get("id"): r for r in rows or ()}
     got = {r.get("cell") for r in derived or ()}
     cells = {}
     for c in (result or {}).get("cells") or []:
         cells[c.get("cell")] = c
-    bad = []
+    bad = []        # [(its rank, its text)]
     for pc in plan.due():
         if pc.cell in got:
             continue
         c = cells.get(pc.cell)
         if not c or (not c.get("rows") and c.get("outcome", "ran") not in ("carried", "class")):
-            bad.append(f"{pc.cell} {(c or {}).get('outcome') or 'not run'}")
+            bad.append((len(UNPASSED), f"{pc.cell} {(c or {}).get('outcome') or 'not run'}"))
             continue
         r = by_id.get(decisive_id(c))
         if r is not None:
@@ -2097,9 +2046,11 @@ def outcome_exit(plan, result, rows, derived=()):
         else:
             ok = c.get("verdict") == "PASS" and c.get("valid") is not False
         if not ok:
-            bad.append(f"{pc.cell} {(r or c).get('verdict') or 'no verdict'}"
-                       + (" (invalid)" if r is not None and r.get("valid") is not True else ""))
-    return (EXIT_FAIL if bad else EXIT_OK), bad
+            v = report.shown(r or c)
+            bad.append((UNPASSED.index(v) if v in UNPASSED else len(UNPASSED) + (v == report.TO_CLASS),
+                        f"{pc.cell} {v or 'no verdict'}" + (" (invalid)" if r is not None and r.get("valid") is not True else "")))
+    bad.sort(key=lambda x: x[0])        # (stable: the plan's order within each)
+    return (EXIT_FAIL if bad else EXIT_OK), [text for _, text in bad]
 
 
 def write_derived(rows, mac_root=None):
@@ -2445,7 +2396,7 @@ def finish(word, ctx, plan, run, result, mac_root=None, out=print, pull=None):
     counts = {}
     for c in result.get("cells") or []:
         if c.get("verdict"):
-            counts[c["verdict"]] = counts.get(c["verdict"], 0) + 1
+            counts[report.shown(c)] = counts.get(report.shown(c), 0) + 1
     notify.outcome(run, ", ".join(f"{n} {v}" for v, n in sorted(counts.items())))
     out(text.rstrip())
     return plan_exit(plan, max(int(ex), ex2))
@@ -2522,7 +2473,7 @@ def adopt_inputs(saved, fresh):
             continue
         pc.res, pc.inp, pc.change = f.res, getattr(f, "inp", {}), getattr(f, "change", None)
         pc.fp_carry = getattr(f, "fp_carry", False)     # (not serialized: its derived row takes the new guest soft inputs)
-        pc.panel, pc.ungated = list(f.panel), f.ungated     # (nor are these: what its derived row waits for)
+        pc.vouchers = f.vouchers     # (nor are these: what its derived row waits for)
         pc.last_pass = pc.last_pass or f.last_pass
     return saved
 
@@ -2630,7 +2581,7 @@ def plan_from_json(pj, word):
     for c in pj.get("cells") or []:
         pc = planmod.PlanCell(c["cell"], c["cell"].split(":", 1)[0])
         for k in ("status", "rule", "reasons", "host", "keys", "last_pass", "est", "rep", "klass", "running", "via",
-                  "differ", "part", "placed", "refused", "binaries"):
+                  "differ", "part", "placed", "refused", "binaries", "shown"):
             if k in c:
                 setattr(pc, k, c[k])
         p.cells.append(pc)

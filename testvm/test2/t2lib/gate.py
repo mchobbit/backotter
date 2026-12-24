@@ -1143,11 +1143,10 @@ def run_loop(env, kind, host, attempt):
 
 EARLY = "early.json"   # gate:selftest's attempt 1, run beside a composite's children (early_selftest)
 TESTS = "tests.jsonl"  # its unit tests, a line per file (T2_SELFTEST_TESTS: t2's UNIT_RUNNER)
-
-
-# t2 self-test's limit (s): 1702 s on Bigfoot at load 20-37 (12 CPUs), 2026-12-23.  Past it,
-# its output so far is kept, and says what still ran (t2's unit_tests, hostjob.HostIO.local).
-SELFTEST_S = 2700
+# t2 self-test's limit (s): it ends one that hangs, and is no verdict on a slow machine.  1800 was: over
+# that on Bigfoot (2026-12-22, two FAILs), 2963 s on a Mac at load 40 with 4 jobs (2026-12-24).
+# Past it, its output so far is kept, and says what still ran (t2's unit_tests, hostjob.HostIO.local).
+SELFTEST_S = 5400
 
 
 def selftest_results(checkout, d, io):
@@ -1166,6 +1165,10 @@ def selftest_results(checkout, d, io):
     t2 = os.path.join(checkout, "testvm", "test2", "t2")
     res["t2-self-test"] = (io.local([sys.executable, "-B", t2, "self-test"], cwd=checkout, env=e, timeout=SELFTEST_S)
                            if os.path.exists(t2) else (None, "no testvm/test2/t2"))
+    if res["t2-self-test"][0] == 124:       # what it hadn't done, on the line that says it timed out (HostIO.local's first)
+        with open(e["T2_SELFTEST_TESTS"], encoding="utf-8", errors="replace") as f:
+            timed_out, _, text = res["t2-self-test"][1].partition("\n")
+            res["t2-self-test"] = (124, f"{timed_out}; {selftest_judge.cut_off(f.read(), time.time())}\n{text}")
     drive = os.path.join(checkout, "testvm", "stictest1", "drive.py")
     res["drive-self-test"] = io.local([sys.executable, "-B", drive, "--self-test"], cwd=checkout, env=e, timeout=600)
     shutil.rmtree(roots, ignore_errors=True)

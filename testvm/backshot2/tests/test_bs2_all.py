@@ -22,8 +22,7 @@ from unittest import mock
 HERE = os.path.dirname(os.path.abspath(__file__))
 BS2_DIR = os.path.dirname(HERE)
 sys.path.insert(0, BS2_DIR)
-import corpus_cases as K  # noqa: E402
-from bs2lib import allrun as AR, ledger as L, room as RM, sources as S  # noqa: E402
+from bs2lib import allrun as AR, ledger as L, sources as S  # noqa: E402
 
 
 def load(name, file):
@@ -159,8 +158,10 @@ class Skipped(unittest.TestCase):
                 mock.patch.dict(B.LISTED, clear=True), mock.patch.dict(B.CEILINGS, clear=True), \
                 mock.patch.dict(B.SCRATCH, clear=True), mock.patch.dict(B.COUNTS, {"sweep": AR.T0}), \
                 mock.patch.object(B, "rooms_of", lambda so: {h: {"free": 500 << 30, "sources": {}} for h in so}), \
-                mock.patch.object(RM, "growth", K.growth), \
+                mock.patch.object(B.RM, "GROW_SAMPLE", 5), \
                 contextlib.redirect_stdout(out), contextlib.redirect_stderr(err):
+            # (GROW_SAMPLE: the largest cases' room estimated over 5 seeds a source and tier, not
+            # 200, which was 40 s of CPU here: test_bs2_lane.py holds that estimate to bs2-host's.)
             B.all_plan()
         t = out.getvalue()
         self.assertIn("SKIPPED (missing: built, but not on any host in this run): 1", t)
@@ -171,9 +172,9 @@ class Skipped(unittest.TestCase):
         self.assertIn("then the corpus: ", t)
         self.assertIn("/bkoscratch (bs2lib/space.py", t)
         self.assertRegex(t, r"(?m)^  chopin: peak \+\d+ GiB \(once prepared .*: (OK|REFUSED)")
-        # (Both leads hold its sources: a tie, which goes to cinqcent, the cooler big host,
-        # by hosts.tie_key since img-speed.md F13.)
-        self.assertIn("then the leftovers set: 9 steps on one disk on cinqcent", t)
+        # (Both leads hold its sources: a tie, which goes to chopin, the cooler big host
+        # (hosts.json's heat), by hosts.tie_key since img-speed.md F13.)
+        self.assertIn("then the leftovers set: 9 steps on one disk on chopin", t)
         self.assertRegex(t, r"in all: ~[\d.]+ h est\.")
         self.assertRegex(t, r"(?m)^verdict: PARTIAL PASS at best \(\d+ sources SKIPPED")
 
@@ -347,8 +348,8 @@ class Start(unittest.TestCase):
         self.assertEqual(m["planned"]["alpine324-luks"], [1000, 200, 10])
         self.assertEqual(m["planned"]["kali"], [1000, 20, 5 if S.uefi("kali") else 0])
         self.assertEqual(set(m["planned"]), set(B.SOURCES))
-        # (The tie between the leads goes to cinqcent: hosts.tie_key, img-speed.md F13.)
-        self.assertEqual(m["leftovers"], {"set": "leftovers", "steps": 9, "host": "cinqcent"})
+        # (The tie between the leads goes to chopin: hosts.tie_key, img-speed.md F13.)
+        self.assertEqual(m["leftovers"], {"set": "leftovers", "steps": 9, "host": "chopin"})
         self.assertEqual(sorted(m["corpus"]), sorted(c[1] for c in B.corpus_cases()))
         self.assertIn("tier 3", [x["name"] for x in m["skipped"]])
         self.assertIn(f"bs2 BackShot2All corpus {got['run']}", out.getvalue())

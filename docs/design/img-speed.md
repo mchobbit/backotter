@@ -2280,6 +2280,23 @@ this spec's speedups 2 and 7.
   du; 345 to 392 GiB free). *Proof:* tests `test_holt_warm.py` (24, on the
   Mac and on copland); a fix cycle on copland (a cold run, an edit, a warm
   run).
+  *Changed 2026-12-24 (the farm audit's issues 2, 5 and 10):* the
+  reservation is `1 4`: 2,377 runs since December 9 wrote at most 0.64 GiB to
+  the RAM disk. A run takes half the host's CPUs (a thread a core) and builds
+  line tables only, unless `CARGO_BUILD_JOBS`, `RUST_TEST_THREADS` or
+  `CARGO_PROFILE_DEV_DEBUG` say otherwise. On cage, 16 CPUs, a cold build took
+  55 s (before: 65), the whole suite 130 s (157; with all the CPUs 119) and
+  half the CPU time, and `target/` 2.2 GiB (3.8). A tag built before that day
+  builds once anew, beside its old files.
+  A tag whose host pick-host chose leaves it by itself when that host is
+  overloaded, another has little to do, and nothing has used the tag for 5
+  minutes, which the old host is asked: no answer, or no telling, and the tag
+  stays (`testvm/holt-warm`'s header). It stays too when the other host can't
+  take its tree, or when pick-host gives no figures, and the run says so.
+  pick-host ranks an overloaded host after the others the job fits on. What a
+  tag leaves behind is an idle tag like any other: the old host's 80 GiB cap may
+  take its target dirs once 2 hours idle, and the janitor takes the rest
+  (`docs/design/janitor.md`).
 - **F15. HoltTest2's queue host is hosts[0] (partly).** `holt.py:658`. Change:
   choose the queue host by a role, or by the most reliable default host.
   `cmp-run.sh`'s QUEUE_HOST already lets the queue live anywhere. *Stays:*
@@ -2414,10 +2431,12 @@ this spec's speedups 2 and 7.
   *Built 2026-11-27:* build-round.sh's collector (Mac part) is chosen once
   the deal has passed and logged as `collector: HOST (why)`: `--collector H`
   names one of `--hosts`; else, with two or more hosts, the one
-  `testvm/pick-host --hosts H,H --field name` ranks first (room, then load
-  a core, the fleet/store-mirror host's counted 4 higher; `BKO_PICK_HOST`
+  `testvm/pick-host --hosts H,H --field name` ranks first (not overloaded,
+  since 2026-12-23, then room, then load a core, the fleet/store-mirror
+  host's counted 4 higher; `BKO_PICK_HOST`
   for tests), and when it gives none or a host outside `--hosts`, the first
-  of them in `hosts.py names --ties` order (cinqcent before chopin). One
+  of them in `hosts.py names --ties` order (cinqcent before chopin; since
+  2026-12-23, by their heat, chopin before cinqcent). One
   host collects its own round, `--dist-only` copies from its one `--hosts`
   as before, and `--split legacy` keeps "Chopin, else the first given". The
   host part is unchanged. promote-bins.sh's `--from` is any enabled amd64

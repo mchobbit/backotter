@@ -176,25 +176,25 @@ For each cell, in order (`t2lib/plan.py`):
 
 1. A name, family letter or `All` selects it (`fresh:names`, `fresh:family:X`,
    `fresh:variant:V`, `fresh:All`).
-2. Rows at its current key: the newest FAIL or FLAKY-FAIL makes it due (`failed`).
+2. Rows at its current key: the newest FAIL or FLAKY-FAIL makes it due (`failed`), on the
+   host whose inputs those are where the hosts' differ (`on HOST` in the reasons): a PASS
+   at another's key would answer nothing.
    Otherwise its newest PASS there stands, unless a file no spec names changed
-   since (`changed:unmapped`; gate:selftest's key, which has nearly every script
+   since (`changed:unmapped`; gate:selftest's key, which has every script
    for its unit tests, names none here), the plumbing changed (a canary is due,
    `canary:plumbing`; the others wait, `awaiting-canaries`, until every runnable
    canary passed with it, `canary-verified`), or the host versions changed (a canary
    is due, `canary:host`; the others are soft-stale).  Else it is current.
    A FAIL or FLAKY-FAIL at another key since its last PASS makes a stic or holt guest run itself
    too (`failed`), whatever changed since, until a run of its own passes: no class or carried
-   PASS answers it, at today's key either, and none is written for a cell that a run beside this
-   one failed (`run.failed_beside`).  (An older PASS of its own does at today's key of the host
-   that failed, of each one when several did: the change that failed there is gone again.  At
-   another host's key it doesn't: that host never had the change.)  Left out are a failure
-   that isn't valid and committed, one that waits to be classed (`to-class`), a known flake
-   with no other fault beside it
-   (`stic/flakes.json`) and a HoltTest1 or SticTest1 run by hand (`Planner.failed_since`,
-   since 2026-12-23).  The same holds for a small host's loops
-   (GateTest2, below).  The other families' and layers' cells look only at today's keys and the last
-   PASS's.
+   PASS answers it, at today's key either, and none is written over it.  (An older PASS of its
+   own does at today's key of the host that failed, of each one when several did: the change
+   that failed there is gone again.  At another host's key it doesn't: that host never had the
+   change.)  Left out are an uncommitted failure, one that waits to be classed (`to-class`), a
+   known flake with no other fault beside it (`stic/flakes.json`) and a HoltTest1 or SticTest1
+   run by hand (`plan.own_fail`, since 2026-12-23): those stand at their own key alone,
+   today's or the last PASS's.  The same holds for a small host's loops (GateTest2, below).
+   The other families' and layers' cells look only at today's keys and the last PASS's.
 3. No PASS ever: due (`new`, `holt:new` with every variant of a new guest; a PASS
    at its key from an uncommitted copy shows as `pass-uncommitted`).
 4. Changed since its last PASS: its family's rule selects it (below), or a
@@ -209,9 +209,15 @@ run from an uncommitted copy counts once the same diff is committed.
 judge-only change while `policy.judge_change` is `soft-stale`.  Every Linux check
 runs for itself (decision 1).  The non-Linux classes B2, B3 and B4 run their
 stalest eligible member (`class:B2`) when their members' changes are identical
-(the same inputs with the same new values) and their last need sets equal; the
-others are class-pending, and get a `class` row when it passes, or run themselves
-(`fanout:B2`) when it fails, in the next run when that one stopped before it could.
+(the same inputs with the same new values, gained or dropped by each) and the need sets of
+their PASSes before it equal; the others are class-pending, and get a `class` row when it
+passes, or run themselves (`fanout:B2`) when it fails, in the next run when that one stopped
+before it could.  No member runs for the others when one has already passed with the change,
+at its key of today (a held guest has none): beside a change of its own too, or in a run that
+stopped before its class rows.  A FAIL of any member's own that ran with the change sends
+the others to run themselves, whoever passed, and class rows that are written already fall
+(since 2026-12-24).  A check that must pass on one host (rule 2) runs in a drive.py round of its
+own there (`--hosts HOST`), after the others' round and under the same mark.
 
 **HoltTest2.** bko-holt keys as `code:CODE`, built or not.  A version-only holt
 change is carried, and so is one of comments and test code alone (`carry:same-code`,
@@ -229,7 +235,10 @@ current holt key) all 90 run (`holt:code`), as for any other code change (the st
 for M1's module map).  A new rustic-bko runs that platform's rustic panel and carries
 the rest, beside a change of bko-holt that is carried too; none of their rows is written until
 every guest of that platform's panel has passed with that rustic-bko, by the ledger: one that is
-held, left out or lost vouches for nothing.  A rescuer change runs its rescuer panel; a guest's new generation
+held, left out or lost vouches for nothing.  A panel guest that lacks that PASS is due
+(`holt:rustic`) on a host that has that rustic-bko, though it may be current with another host's; when
+no host has both, and on a platform without a panel in classes.json (linux-arm64), the
+cells are due themselves.  A rescuer change runs its rescuer panel; a guest's new generation
 runs it and its variants; a driver change runs that driver's guests; a judge change
 follows `policy.judge_change`.  A `+reformat-TYPE` cell (ht1.sh's `HT_VARIANT=reformat-TYPE`:
 `HT_REFORMAT=/=TYPE`, judged by `judge.py --reformat`) follows a code change as its guest's
@@ -506,13 +515,26 @@ lock or unfinished as above, and nothing of a run any of whose recorded PIDs sti
 runs or can't be checked (an ssh that fails is no answer).
 
 Derived rows come from the runner's last plan (after its re-plans), for cells this
-run didn't run.  A carried or class row goes to a host's key only when that host's
+run didn't run, by one rule (`t2lib/evidence.py`, since 2026-12-24; the planner asks it what is
+due): **a cell gets one only when, for every hard input that differs from its last PASS, the plan
+names what stands for it (`PlanCell.vouchers`), and all of that stands.**  That is a proof, that the
+planner read the new input to be the old one for this cell (`version-only`, `same-code`,
+`affected-v1`, `dfly-image`, `fingerprint`), or cells: the platform's rustic panel, gate:holt
+for golden plans that didn't change, the guest of its class that passed.  Such a cell stands when a
+run of its own passed with that very input (gate:holt, and a guest for its class, at its key of
+today; for an input that the cell gained or dropped, one that did so too), that PASS counts, or ran from
+the very copy that the row is written from, and it has no open FAIL, by rule 2 above; and none of
+the class has one that ran with the change.  Where that isn't so, no row is written: the cell
+that owes the PASS is due, or not runnable with its reason, and a note names it.  An input for which nothing
+is named makes the cell itself due.  The row's `rule` is the weakest of what stood for it, and `extra.evidence`
+says what stood for which input, by which rows; ImgTest2 takes a carried row for a binary only
+when each row behind it, down to a run's PASS that counts, either didn't change that binary or
+says `carry:version-only` of it.  Carried rows stay when a cell that vouched for them FAILs later (that
+cell is due), class rows don't.  A carried or class row goes to a host's key only when that host's
 change against the cell's last PASS is the change the plan judged, and none of its
 inputs is pending, img:unknown or missing; so a round not built yet derives nothing.
-A class row needs the representative's decisive row (final_row, else its last row):
-a valid PASS from a committed copy at its planned key.  No carried row is written
-after a failed fast gate or a stop-run, nor before the rustic panel or gate:holt it
-stands on has passed (HoltTest2, above).  The run's exit is 1 unless every due cell of
+A cell whose final verdict in this run isn't PASS stands for nothing.  No carried row is written
+after a failed fast gate or a stop-run.  The run's exit is 1 unless every due cell of
 the final plan has a valid PASS or a derived row.
 
 A runner gets `ctx.run`, a `RunState`: `run`, `word`, `family`, `mac_dir`,
@@ -717,28 +739,35 @@ The tests that model the farm read `tests/farm/hosts.json`, the host table as it
 t2lib), so a host leaving or joining testvm/hosts.json changes nothing they test; the live
 table's own checks (test_host_table, the real-table tests of test_host_limits, test_ties and
 test_audit_hosts, drive.py --self-test) read testvm/hosts.json (copland out 2026-11-29 to 2026-12-02, choubox since 2026-12-13).
-`t2 self-test` runs each test file in a process of its own, 6 at once, more where the
-machine's load leaves CPUs free (`T2_SELFTEST_JOBS` sets it; never more than the CPUs), the
-slowest known first (`UNIT_FIRST`), then the biggest, each with a TMPDIR of its own.  Four
-processes draw BackShot2's 300 cases a corpus dump first, into a directory of that self-test's
-own that its test files read (backshot2/tests/corpus_cases.py `once()`): each drew them for
-itself before.  Each file's time (and CPU time) is printed as it ends, a failing one's last 30
-lines with it.  gate:selftest stops it after `gate.SELFTEST_S`: its log then has all of that,
-and the row names the files that still ran (also where the TERM reached its whole process group).
+`t2 self-test` runs each test file in a process of its own, each with a TMPDIR of its own, as
+many at once as the machine has CPUs less two, or as this process may use when that is fewer
+(its affinity, its cgroup's CPU quota: 6 in Bigfoot's bko.slice); `T2_SELFTEST_JOBS` says
+another number, never more than the CPUs.  `UNIT_FIRST`'s files (t2), the longest, start first,
+then the biggest.  BackShot2's test files share the cases they draw, 300 for each corpus dump,
+through a directory of the run's own (`BS2_TEST_CASES`, backshot2/tests/corpus_cases.py `once()`).
+Each file's time (and CPU time) is printed as it ends, a failing one's last 30 lines with it.
+A whole run took 14 to 18 minutes on the Mac, busy with other sessions (23 December 2026; up
+to 64 before that, 6 at once).  gate:selftest ends one that takes over 90 (`gate.SELFTEST_S`), with
+a TERM to its whole process group: `t2-self-test.log` then has all it had said, and which files still
+ran; the log and the row say how many test files were done and which had no result yet, the longest
+first: one that hangs, or, on a machine too slow, those of the last minutes.
 A Ctrl-C stops it at once: nothing more starts, and the files still running end with it.
-The tests in `UNIT_SERIAL` (t2) leave the pool and
-run after it, alone: test_plan.Performance, whose 2 s plan limits took 2.49 s beside the
-other files and 1.56 s alone (~6 s).  Since 2026-11-19 its timings are the best of up to 3
-(2.03 s alone on a Mac busy with other work), and the 12-commit one's scaling is a count of
-its git runs, with a 3 s wall limit for gross slowdowns.  Nothing runs twice: a file that
-fails, in the pool or alone, fails the self-test (a FAIL that passes again is a FLAKY-FAIL).
+The tests in `UNIT_SERIAL` (t2) leave the pool and run after it, alone: test_plan.Performance,
+whose 2 s plan limits took 2.49 s beside the other files and 1.56 s alone (~6 s).  Since
+2026-11-19 its timings are the best of up to 3 (2.03 s alone on a Mac busy with other work),
+and the 12-commit one's scaling is a count of its git runs, with a limit of 4 s of CPU for
+gross slowdowns.  Nothing runs twice: a file that fails, in the pool or alone, fails the
+self-test (a FAIL that passes again is a FLAKY-FAIL).
 Since 2026-12-22 the pool also has realworld's, store's, rescuegrind's and ottergrind's tests and
 judge-test.py; a guest added to the specs then needs `testvm/rescuegrind/l2.py list --write`
 in the same commit, or test_l2.py fails.  rescue-gui/'s tests are not in it.
 Its line is the one unittest would print for them all ("OK (skipped=N)", "FAILED (failures=F, ...)"); the failing
-files' names follow.  The steps after the unit tests (drive.py --self-test, the check-manifests.py
-and leakscan runs) only read the checkout: they run at once, as many as the files, each said in
-its turn (~200 s one after another on Bigfoot, the two `--spec` checks 160 s of it).
+files' names follow.
+The steps after the unit tests (drive.py --self-test, the check-manifests.py runs, the leak
+scans) run side by side too, as many at once, their lines printed in their order: one after
+another, after the unit tests, they took the self-test past its caller's 1200 s on Bigfoot
+(2026-12-21).  A check-manifests.py run reads each script once (guest/spec.json's took 42 s of
+CPU reading them again for every kind, 1 s since 2026-12-23).
 In BkoTest2 and SweepTest2, gate:selftest runs beside the stic, holt and guest children
 (`bko.Conductor.early_selftest`, `gate.early_selftest`): its attempt 1 runs from the gate
 child's own Mac tree, made then (`MAC_ROOT/runs/t2g-S/mac-tree.json`, which the gate child
@@ -762,8 +791,15 @@ own and `+img` runs as its own job.  G3, H4, C1, S1 and R1 are later still.
 A guest's row with `extra.to_class_only` (a FAIL whose only causes are new log lines or
 standing LIMITs nobody has classed) makes the cell `to-class`: reported, exit 1, never
 due and never rerun, until `t2 guest-lines --accept` (of its newest run that failed) or a `guest/limits.json` entry
-classes it.  A `--try` cell whose last `--try` is over 7 days old is due
-(`guest:7day`).  A guest's merged update isn't a PASS: the merged image hasn't booted.  In an update round
+classes it.  Where new log lines are all that is wrong, the run's lines and report, its
+notification's counts, `t2 ledger show` and a batch's `summary.tsv` call the result
+`TO-CLASS`, never FAIL and never PASS (`report.shown`; the row itself says FAIL).  They
+call it FAIL when a standing LIMIT is unclassed (an `after:*` need at LIMIT-NEW: a failed
+unit, a down service, a wrong mount or kernel that was there before the update too), and
+when it is the rerun of a real FAIL.  Once its inputs change, the cell is due again; with the
+reason `TO-CLASS after its last PASS` its rule is `to-class`, with `FAIL after its last PASS`
+it is `failed`.  A `--try` cell whose last `--try` is over 7 days old is due (`guest:7day`).
+A guest's merged update isn't a PASS: the merged image hasn't booted.  In an update round
 sculpt2610 runs `guest/update-sculpt.sh` (`testvm/sculpt-update` under the round's shared fleet lock, no
 `--publish`: run `vm-store publish sculpt2610` on Chopin after the round); its console probe also runs
 `sculpt-update --check`, whose "newer image" or "newer release" is a note of `image:current`, never a FAIL.
@@ -791,4 +827,7 @@ platform's `+rescue` cell with the image's own bko-holt.  Where that can't be as
 built before `holt.rescue.images_from`, a platform with no such cell) the image runs, and the
 plan, its row (`refuse:bko-rescue` SKIP) and the report say `bko-rescue untested at its digest`,
 or that its PASS was with another bko-holt.
-Guest and img cells need a PASS at every reachable host's key.
+Guest and img cells need a PASS at every reachable host's key, and an image's owed panel runs on the
+hosts that have the image that was booted, where the hosts' differ.  A new image's storage pieces are
+compared with those of the last one whose panel passed or failed: after one that failed, its panel is
+owed whatever changed.

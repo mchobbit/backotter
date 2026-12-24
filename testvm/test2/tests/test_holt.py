@@ -17,6 +17,7 @@ import subprocess
 import sys
 import tempfile
 import unittest
+from unittest import mock
 
 HERE = os.path.dirname(os.path.abspath(__file__))
 T2 = os.path.dirname(HERE)
@@ -1337,12 +1338,12 @@ class F15QueueHost(unittest.TestCase):
         self.assertIsNone(self.q(None))
 
     def test_real_table_default_hosts(self):
-        """On the real table the default amd64 hosts' queue lives off chopin (its cooler, heat 1)."""
+        """On the real table the default amd64 hosts' queue lives on chopin (heat 1; cinqcent, the
+        hotter since 2026-11-24, 2)."""
         from t2lib import hosts as hosts_table
         ds = hosts_table.names(default=True, arch="amd64")
         if "chopin" in ds and "cinqcent" in ds:
-            self.assertNotEqual(holt.queue_host(ds), "chopin")
-            self.assertEqual(holt.queue_host(ds), "cinqcent")
+            self.assertEqual(holt.queue_host(ds), "chopin")
 
 
 class U53HoltRun(unittest.TestCase):
@@ -1399,7 +1400,7 @@ class U53HoltRun(unittest.TestCase):
             self.assertEqual(r.files[h][hb + "/SHA256SUMS"], r.files["chopin"][hb + "/SHA256SUMS"])
             self.assertTrue(r.files[h][hb + "/BUILD-INFO"].startswith("bko-holt code " + "c" * 64))
         # The todo: the canary first, then the rest in --order's order.
-        todo = r.written[("cinqcent", holt.QUEUE + "/t2h-20261108T0300-abcd/todo")].split()
+        todo = r.written[("chopin", holt.QUEUE + "/t2h-20261108T0300-abcd/todo")].split()
         self.assertEqual(todo, ["redox", "openbsd8", "mint22", "freebsd15", "debian13+oneshot", "debian13"])
         qs = [c[0] for h, c in starts if "ht1-queue.sh" in c[0]]
         self.assertEqual(len(qs), 4)   # attempt 1 and the rerun, on both hosts
@@ -1409,8 +1410,8 @@ class U53HoltRun(unittest.TestCase):
                             and "T2_CELLS=/bkoscratch/t2test/runs/t2h-20261108T0300-abcd/cells.json" in c for c in q1))
         self.assertIn("ONLY_ELSEWHERE=redox", q1[0])
         self.assertIn("ONLY_ELSEWHERE=openbsd8", q1[1])
-        self.assertTrue(q1[0].endswith(" cinqcent.local"), "chopin pops from the queue host, cinqcent (F15)")
-        self.assertFalse(q1[1].endswith(".local"), "the queue host's own runner has no QHOST")
+        self.assertFalse(q1[0].endswith(".local"), "the queue host's own runner has no QHOST")
+        self.assertTrue(q1[1].endswith(" chopin.local"), "cinqcent pops from the queue host, chopin (F15)")
         # The job that left no row got one (R7); the FAIL a rerun with cells-r2.json, the
         # HARNESS none (a rerun that passed would read as FLAKY-FAIL).
         bf = [row for _, rows in r.appended for row in rows]
@@ -1628,17 +1629,18 @@ class U53HoltRun(unittest.TestCase):
 
     def test_queue_host_from_holt_json_on_resume(self):
         """F15: a run whose holt.json names its queue host keeps it on resume (its todo is there),
-        even when queue_host would choose another now (a run started before F15 queued on chopin)."""
+        even when queue_host would choose another now (a run started before 2026-12-23, when
+        cinqcent's heat went over chopin's, queued on cinqcent)."""
         os.makedirs(self.rs.mac_dir, exist_ok=True)
         with open(os.path.join(self.rs.mac_dir, "holt.json"), "w", encoding="utf-8") as f:
-            json.dump({"v": 1, "qhost": "chopin"}, f)
+            json.dump({"v": 1, "qhost": "cinqcent"}, f)
         res = self.go({})
         self.assertEqual(res["exit"], 0, res)
-        self.assertIn(("chopin", holt.QUEUE + "/t2h-20261108T0300-abcd/todo"), self.remote.written)
-        self.assertNotIn(("cinqcent", holt.QUEUE + "/t2h-20261108T0300-abcd/todo"), self.remote.written)
+        self.assertIn(("cinqcent", holt.QUEUE + "/t2h-20261108T0300-abcd/todo"), self.remote.written)
+        self.assertNotIn(("chopin", holt.QUEUE + "/t2h-20261108T0300-abcd/todo"), self.remote.written)
         qs = [c[0] for h, op, *c in self.remote.calls if op == "start" and "ht1-queue.sh" in c[0]]
-        self.assertEqual(sorted(c.endswith(" chopin.local") for c in qs), [False, True])
-        self.assertEqual(jload(os.path.join(self.rs.mac_dir, "holt.json"))["qhost"], "chopin")
+        self.assertEqual(sorted(c.endswith(" cinqcent.local") for c in qs), [False, True])
+        self.assertEqual(jload(os.path.join(self.rs.mac_dir, "holt.json"))["qhost"], "cinqcent")
 
     def test_queue_host_pre_f15_resume(self):
         """F15: a holt.json with queues but no qhost (a run started before F15) resumes on its
@@ -1646,7 +1648,8 @@ class U53HoltRun(unittest.TestCase):
         os.makedirs(self.rs.mac_dir, exist_ok=True)
         with open(os.path.join(self.rs.mac_dir, "holt.json"), "w", encoding="utf-8") as f:
             json.dump({"v": 1, "queues": {"t2h-20261108T0300-abcd": {}}}, f)
-        res = self.go({})
+        with mock.patch.object(holt, "queue_host", return_value="cinqcent"):
+            res = self.go({})
         self.assertEqual(res["exit"], 0, res)
         self.assertIn(("chopin", holt.QUEUE + "/t2h-20261108T0300-abcd/todo"), self.remote.written)
         self.assertNotIn(("cinqcent", holt.QUEUE + "/t2h-20261108T0300-abcd/todo"), self.remote.written)
@@ -1655,7 +1658,7 @@ class U53HoltRun(unittest.TestCase):
     def test_queue_host_recorded(self):
         res = self.go({})
         self.assertEqual(res["exit"], 0, res)
-        self.assertEqual(jload(os.path.join(self.rs.mac_dir, "holt.json"))["qhost"], "cinqcent")
+        self.assertEqual(jload(os.path.join(self.rs.mac_dir, "holt.json"))["qhost"], "chopin")
 
     def test_stop_os(self):
         class Stops(FakeStops):
@@ -1722,7 +1725,7 @@ class U53HoltRun(unittest.TestCase):
                             for x in by["holt:openbsd8"]["reasons"]), by["holt:openbsd8"]["reasons"])
         for c in ("holt:debian13", "holt:debian13+oneshot", "holt:freebsd15", "holt:redox", "holt:mint22"):
             self.assertEqual((by[c]["outcome"], by[c]["verdict"]), ("ran", "PASS"), c)
-        todo = r.written[("cinqcent", holt.QUEUE + "/t2h-20261108T0300-abcd/todo")].split()
+        todo = r.written[("chopin", holt.QUEUE + "/t2h-20261108T0300-abcd/todo")].split()
         self.assertNotIn("openbsd8", todo)
         self.assertEqual(sorted(todo), sorted(["redox", "mint22", "freebsd15", "debian13+oneshot", "debian13"]))
         hb = "/bkoscratch/t2test/holt-bin/" + "c" * 64
@@ -2139,7 +2142,7 @@ class U53HoltRun(unittest.TestCase):
         builds = [re.search(r"--reserved \S+ (\S+)", c[0]).group(1) for _, op, *c in r.calls
                   if op == "start" and "build-holt.sh --reserved" in c[0]]
         self.assertEqual(builds, ["linux", "freebsd", "openbsd", "netbsd"])
-        todo = r.written[("cinqcent", holt.QUEUE + "/t2h-20261108T0300-abcd/todo")].split()
+        todo = r.written[("chopin", holt.QUEUE + "/t2h-20261108T0300-abcd/todo")].split()
         self.assertIn("netbsd11", todo)
         self.assertNotIn("mint22", todo)
         self.assertTrue(any(n == "due after the re-plan: holt:netbsd11" for n in res["notes"]), res["notes"])
@@ -2856,9 +2859,10 @@ printf 'Name        : %s\\nVersion     : 0.9.2.0\\nStatus      : \\033[1;32m%s\\
           "boot@system:hwclock": "enabled, done since 4s by boot", "boot@system": "enabled, done since 4s by boot",
           "old": "disabled, down"}
 
-    def run_it(self, status, first=None, comm="66-scandir", shell=None):
+    def run_it(self, status, first=None, comm="66-scandir", shell=None, jump=0):
         """BOOTSTATE's (stdout lines, stderr): PID 1 COMM, `66 status NAME`'s Status STATUS[NAME]
-        (FIRST[NAME] on the first call), under SHELL (the first of shells() by default)."""
+        (FIRST[NAME] on the first call), under SHELL (the first of shells() by default), the first
+        sleep taking JUMP s more than it was asked."""
         shell = shell or self.shells()[0]
         text = re.search(r"^BOOTSTATE='(.*?)'$", self.HT1, re.M | re.S)[1]
         with tempfile.TemporaryDirectory() as d:
@@ -2882,7 +2886,7 @@ printf 'Name        : %s\\nVersion     : 0.9.2.0\\nStatus      : \\033[1;32m%s\\
             with open(os.path.join(d, "s", "clock"), "w") as f:
                 f.write("1000\n")
             for n, body in (("66", self.STUB66), ("timeout", 'shift; exec "$@"'), ("date", 'cat "$S/clock"'),
-                            ("sleep", 'c=$(cat "$S/clock"); echo $((c + $1)) >"$S/clock"')):
+                            ("sleep", f'c=$(cat "$S/clock"); [ $c != 1000 ] || c=$((c + {jump})); echo $((c + $1)) >"$S/clock"')):
                 with open(os.path.join(d, "bin", n), "w") as f:
                     f.write(body if body.startswith("#!") else "#!/bin/sh\n" + body + "\n")
                 os.chmod(os.path.join(d, "bin", n), 0o755)
@@ -2926,8 +2930,10 @@ printf 'Name        : %s\\nVersion     : 0.9.2.0\\nStatus      : \\033[1;32m%s\\
                     self.assertEqual(err, "bootstate: waited 2 s for 66\n")
 
     def test_one_with_no_status_is_waited_for_then_down(self):
+        # The first sleep takes 282 s of the clock, the last 18 s go by twos: 2 s a look all the way
+        # was 150 looks of some 30 processes, 34 s of CPU (2026-12-23).
         st = {**self.UP, "sshd": ""}
-        out, err = self.run_it(st)
+        out, err = self.run_it(st, jump=280)
         self.assertEqual(out, ["66", "down sshd"])
         self.assertIn("bootstate: waited 300 s for 66", err)
 

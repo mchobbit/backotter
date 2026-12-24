@@ -782,8 +782,8 @@ def queue_host(hosts, table=None):
     """The host a run's queues live on (img-speed.md F15): its todo, the lines every other
     host's runner pops over ssh (QHOST).  Of HOSTS, a default host before one that is not,
     then hosts.tie_key's order (a big host before a small one, the cooler before the hotter,
-    then the table's): cinqcent before chopin, whose cooler throttles, so a throttling or
-    rebooting Chopin no longer stalls every host's pops.  None for no hosts."""
+    then the table's): the one least likely to throttle or reboot, which stalls every host's
+    pops.  None for no hosts."""
     hs = list(hosts or [])
     if not hs:
         return None

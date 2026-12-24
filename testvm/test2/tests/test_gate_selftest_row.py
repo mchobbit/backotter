@@ -5,6 +5,7 @@ platform, so that one controller's PASS or FAIL is no other's."""
 import json
 import os
 import shutil
+import signal
 import sys
 import tempfile
 import unittest
@@ -118,6 +119,79 @@ class Record(unittest.TestCase):
             self.assertEqual(os.listdir(d), ["test_ok.py"])
 
 
+class CutOff(unittest.TestCase):
+    """A self-test that is stopped at its limit: its log and its row say which test files had no result."""
+
+    HANGS = '''import os, signal, time, unittest
+class T(unittest.TestCase):
+    def test_hangs(self):
+        os.killpg(0, signal.SIGTERM)     # (what HostIO.local sends at the limit)
+        time.sleep(600)
+'''
+
+    OK = "import unittest\nclass T(unittest.TestCase):\n    def test_a(self):\n        pass\n"
+
+    def cut_off(self, files, want, last=""):
+        """t2's own self-test over FILES (one file at a time, the biggest first), stopped in one of them,
+        under gate.run_selftest: the row and the log tell WANT where they say that it timed out."""
+        top = tempfile.mkdtemp(prefix="t2-selftest-cut-")
+        self.addCleanup(shutil.rmtree, top, True)
+        t2_ = (f"import os, sys\nsys.path[:0] = [{HERE!r}]\nimport test_selftest\nt2 = test_selftest.t2\n"
+               f"t2.CHECKOUT, t2.UNIT_DIRS, t2.UNIT_SERIAL, t2.UNIT_FILES = {top!r}, ({os.path.join(top, 'tests')!r},), (), ()\n"
+               "os.environ['T2_SELFTEST_JOBS'] = '1'\nsys.exit(t2.cmd_self_test([]))\n")
+        for p, body in dict(files, **{"testvm/test2/t2": t2_}).items():
+            p = os.path.join(top, p)
+            os.makedirs(os.path.dirname(p), exist_ok=True)
+            with open(p, "w", encoding="utf-8") as f:
+                f.write(body)
+        limits = []
+
+        class IO(gate.HostIO):
+            def local(self, argv, cwd=None, env=None, timeout=None):
+                if argv[-1] != "self-test":
+                    return 0, "self-test: all ok\n"
+                limits.append(timeout)
+                rc, text = super().local(argv, cwd=cwd, env=env, timeout=300)
+                # (143: t2 stops the unit tests itself on a TERM; one in the steps after them ends it)
+                return (124, f"timed out after {timeout} s\n{text}") if rc in (143, -signal.SIGTERM) else (rc, text)
+        env, _ = tg.env_with(IO(), [CELL])
+        env.checkout = top
+        o = gate.run_selftest(env, 1)
+        self.assertEqual((limits, o.verdict, len(o.fails)), ([gate.SELFTEST_S], "FAIL", 1), o.fails)
+        self.assertRegex(o.fails[0], rf"^t2-self-test: exit 124: timed out after {gate.SELFTEST_S} s; {want}{last}$")
+        with open(os.path.join(o.logs[len("mac:"):], "t2-self-test.log"), encoding="utf-8") as f:
+            log = f.read()
+        self.assertRegex(log, rf"^exit 124\ntimed out after {gate.SELFTEST_S} s; {want}\n")
+        return log
+
+    def test_the_files_with_no_result(self):
+        log = self.cut_off({"tests/test_1_done.py": self.OK + "#" * 4000, "tests/test_2_hangs.py": self.HANGS + "#" * 2000, "tests/test_3_waits.py": self.OK},
+                           r"1 of 3 test files done; no result yet from test_2_hangs\.py \(\d+ s\)", r" \| self-test: FAILED")
+        self.assertRegex(log, r"(?m)^     ok .* test_1_done\.py$")     # (t2 says so too)
+        self.assertRegex(log, r"(?m)^FAIL unit tests: stopped after [\d.]+ s; still running: test_2_hangs\.py \(\d+ s\)$")
+
+    def test_in_the_steps_after_the_unit_tests(self):
+        """t2 has said by then that the unit tests are OK: the row doesn't read as if all went well."""
+        log = self.cut_off({"tests/test_1.py": self.OK, "tests/test_2.py": self.OK, "holt/tests/corpus/x.json": "",
+                            "testvm/stictest1/drive.py": "import os, signal\nos.killpg(0, signal.SIGTERM)\n"},
+                           "2 of 2 test files done; the steps after them weren't", r" \| longest: test_\d\.py .*")
+        self.assertRegex(log, r"(?m)^ok   unit tests .*: OK\n     longest: ")
+
+    def test_the_words(self):
+        rec = [{"files": 4}] + [{"dir": "/t", "file": f, "mode": m, "started": t} for f, m, t in (
+            ("test_a.py", "pool", 100.2), ("test_b.py", "pool", 100.1), ("test_c.py", "pool", 160), ("test_a.py", "alone", 170))]
+        ends = [{"dir": "/t", "file": f, "mode": m, "run": 1, "skipped": {}} for f, m in (
+            ("test_a.py", "pool"), ("test_b.py", "pool"), ("test_c.py", "pool"), ("test_a.py", "alone"))]
+
+        def said(*recs):
+            return sj.cut_off("".join(json.dumps(r) + "\n" for r in recs) + '{"torn', 200)
+        self.assertEqual(said(*rec[:4], ends[0]), "1 of 4 test files done; no result yet from test_b.py (100 s), test_c.py (40 s)")
+        self.assertEqual(said(*rec, *ends[:3]), "3 of 4 test files done; no result yet from test_a.py (alone) (30 s)")
+        self.assertEqual(said(*rec, *ends), "4 of 4 test files done; the steps after them weren't")
+        self.assertEqual(said(), "0 of ? test files done; none was running")
+        self.assertEqual(sj.records("".join(json.dumps(r) + "\n" for r in rec + ends)), ends)
+
+
 class Tell(unittest.TestCase):
     """The row's fails, extra.selftest and note, from the record and the self-tests' output."""
 
@@ -166,10 +240,11 @@ FAIL unit tests (tests/test_*.py, testvm/og2/tests/test_*.py) (940.2 s): FAILED 
             self.assertEqual((o.verdict, o.fails), ("FAIL", want))
         self.assertEqual(o.needs, {"t2-self-test": "FAIL", "drive-self-test": "FAIL"})
 
-    def test_a_process_that_draws_the_cases_is_named(self):
-        fail = "     FAIL    12.0 s BackShot2's cases 2/4: exit 1\n"
+    def test_a_file_of_no_tests_dir_is_named(self):
+        """t2's UNIT_FILES (judge-test.py), by its path."""
+        fail = "     FAIL    12.0 s testvm/holttest1d/judge-test.py: exit 1\n"
         o = self.tell((1, self.THEN.replace("FAIL unit tests", fail + "FAIL unit tests", 1)), (0, "self-test: all ok\n"))
-        self.assertIn("BackShot2's cases 2/4: exit 1, no test named", o.fails)
+        self.assertIn("testvm/holttest1d/judge-test.py: exit 1, no test named", o.fails)
 
     def test_a_run_cut_off_says_so_and_what_had_failed(self):
         o = self.tell((124, "     FAIL    63.4 s test_batch_e2e.py: exit 1\n"), (0, "self-test: all ok\n"))

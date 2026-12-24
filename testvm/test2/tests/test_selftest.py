@@ -1,5 +1,6 @@
-"""t2 self-test's unit tests, one process per file (2026-11-18): the summary line, the pool,
-each file's own TMPDIR, UNIT_SERIAL's tests alone after the pool, no reruns."""
+"""t2 self-test's unit tests, one process per file (2026-11-18): the summary line, the pool, its
+order and how many run at once, each file's own TMPDIR, UNIT_SERIAL's tests alone after the pool,
+no reruns."""
 
 import glob
 import importlib.machinery
@@ -82,6 +83,29 @@ class UnitTests(unittest.TestCase):
         left = [n for n in os.listdir(tempfile.gettempdir()) if n.startswith(("t2-selftest-test_a-", "t2-selftest-test_b-",
                                                                                "t2-selftest-test_c-"))]
         self.assertEqual(left, [])   # each file's TMPDIR is removed after it
+
+    def test_the_longest_files_start_first(self):
+        """UNIT_FIRST's in its order, then the others, the biggest first; one directory to share."""
+        log = os.path.join(self.d, "log")
+        for n in ("test_a", "test_b", "test_c", "test_d"):
+            with open(os.path.join(self.d, n + ".py"), "w") as f:
+                f.write("import os, unittest\nclass T(unittest.TestCase):\n    def test_t(self):\n"
+                        "        share = os.environ['BS2_TEST_CASES']\n        self.assertTrue(os.path.isdir(share))\n"
+                        f"        with open({log!r}, 'a') as f: f.write({n!r} + ' ' + share + '\\n')\n"
+                        + ("# bigger\n" if n == "test_b" else ""))
+        with mock.patch.object(t2, "UNIT_FIRST", ("test_gone.py", "test_d.py", "test_c.py")):
+            res = t2.unit_tests(sys.executable, dict(os.environ), tests=self.d, jobs=1)
+        self.assertEqual([(n, rc) for n, rc, _, _ in res], [(f"test_{x}.py", 0) for x in "abcd"])
+        with open(log) as f:
+            ran = [l.split() for l in f]
+        self.assertEqual([n for n, _ in ran], ["test_d", "test_c", "test_b", "test_a"])
+        self.assertEqual(len({share for _, share in ran}), 1)
+        self.assertFalse(os.path.exists(ran[0][1]))
+
+    def test_the_real_first_list(self):
+        """UNIT_FIRST names test files there are: another name is one renamed or gone."""
+        have = {f for d in t2.UNIT_DIRS for f in os.listdir(d) if f.startswith("test_") and f.endswith(".py")}
+        self.assertEqual([n for n in t2.UNIT_FIRST if n not in have], [])
 
     def test_a_failure_in_the_pool_is_not_run_again(self):
         """A FAIL that would pass on a second run is a FLAKY-FAIL (docs/design/test2.md): the
@@ -195,30 +219,48 @@ class UnitTests(unittest.TestCase):
                 os.environ["T2_SELFTEST_JOBS"] = old
         self.assertEqual(len(res), 3)
 
+    def test_selftest_jobs(self):
+        """T2_SELFTEST_JOBS, else spare_cpus(); at least one, never more than the CPUs."""
+        with mock.patch.dict(os.environ):
+            os.environ.pop("T2_SELFTEST_JOBS", None)
+            self.assertEqual(t2.selftest_jobs(), t2.spare_cpus())
+            for said, want in (("junk", t2.spare_cpus()), ("3", min(3, os.cpu_count())), ("9999", os.cpu_count()),
+                               ("0", 1), ("-3", 1)):
+                os.environ["T2_SELFTEST_JOBS"] = said
+                self.assertEqual(t2.selftest_jobs(), want, said)
+            self.assertEqual([t2.selftest_jobs(n) for n in (1, -3, 9999)], [1, 1, os.cpu_count()])   # what a caller asks for
+
+    def test_spare_cpus(self):
+        """The default: the CPUs less two, or what this process is held to when that is fewer."""
+        root = os.path.join(self.d, "cgroup")
+        job = os.path.join(root, "user.slice", "bko.slice", "run-1.scope")
+        os.makedirs(job)
+        at = os.path.join(self.d, "self")
+
+        def spare(cpus, may=None, where="0::/user.slice/bko.slice/run-1.scope\n", quota=None):
+            with open(at, "w") as f:
+                f.write(where)
+            for d, q in ((job, "max 100000"), (os.path.dirname(job), quota)):
+                with open(os.path.join(d, "cpu.max"), "w") as f:
+                    f.write((q or "max 100000") + "\n")
+            with mock.patch.object(t2.os, "cpu_count", lambda: cpus), \
+                    mock.patch.object(t2.os, "sched_getaffinity", lambda pid: set(range(may or cpus)), create=True):
+                return t2.spare_cpus(at, root)
+        self.assertEqual([spare(18), spare(3), spare(2), spare(1), spare(None, 1)], [16, 1, 1, 1, 1])
+        self.assertEqual(spare(12, 8), 8)                            # held to eight of twelve: the rest are the others'
+        self.assertEqual(spare(12, 8, quota="600000 100000"), 6)     # Bigfoot's bko.slice, the job's own scope unlimited
+        self.assertEqual(spare(12, quota="50000 100000"), 1)
+        self.assertEqual(spare(12, quota="600000 100000", where="0::/user.slice\n"), 10)       # not in that slice
+        self.assertEqual(spare(12, quota="600000 100000", where="3:cpu:/a\n"), 10)             # no cgroup v2
+        with mock.patch.object(t2.os, "cpu_count", lambda: 18):
+            self.assertEqual(t2.spare_cpus(os.path.join(self.d, "none"), root),
+                             min(16, len(os.sched_getaffinity(0))) if hasattr(os, "sched_getaffinity") else 16)
+
     def test_the_steps_run_side_by_side(self):
         src = open(os.path.join(T2, "t2")).read()
         body = src[src.index("def cmd_self_test("):]
         self.assertIn("with ThreadPoolExecutor(max(1, min(jobs, len(steps)))) as ex:", body)
         self.assertNotIn("    for name, cmd in steps:\n", body)
-
-    def test_jobs_by_the_cpus_the_load_leaves(self):
-        """UNIT_JOBS at least, more where CPUs are free, never more than there are; T2_SELFTEST_JOBS
-        overrides, and neither can pass the CPUs."""
-        env = {k: v for k, v in os.environ.items() if k != "T2_SELFTEST_JOBS"}
-        with mock.patch.dict(os.environ, env, clear=True):
-            for cpus, load, want in ((12, 0.4, 11), (12, 3.0, 9), (12, 30.0, t2.UNIT_JOBS), (64, 10.0, 54), (4, 0.0, 4), (4, 9.0, 4)):
-                with mock.patch.object(t2.os, "cpu_count", lambda: cpus), mock.patch.object(t2.os, "getloadavg", lambda: (load, 0, 0)):
-                    self.assertEqual(t2.unit_jobs(), want, (cpus, load))
-            os.environ["T2_SELFTEST_JOBS"] = "3"
-            self.assertEqual(t2.unit_jobs(), min(3, os.cpu_count()))
-            os.environ["T2_SELFTEST_JOBS"] = "9999"
-            self.assertEqual(t2.unit_jobs(), os.cpu_count())
-            for few in ("0", "-3"):     # at least one
-                os.environ["T2_SELFTEST_JOBS"] = few
-                self.assertEqual(t2.unit_jobs(), 1)
-            os.environ["T2_SELFTEST_JOBS"] = "junk"
-            with mock.patch.object(t2.os, "cpu_count", lambda: 12), mock.patch.object(t2.os, "getloadavg", lambda: (30.0, 0, 0)):
-                self.assertEqual(t2.unit_jobs(), t2.UNIT_JOBS)
 
     def test_each_file_is_told_as_it_ends(self):
         """ENDED gets each file's result as it ends, in the order they end; UNIT_FIRST's start first."""
@@ -232,12 +274,6 @@ class UnitTests(unittest.TestCase):
         self.assertEqual(sorted(told), sorted(res))
         self.assertTrue(all("\nCPU " in r[2] for r in told), told)
 
-    def test_the_real_first_list(self):
-        """UNIT_FIRST's files are there (a renamed one would only start late, unseen)."""
-        have = {n for d in t2.UNIT_DIRS for n in os.listdir(d)}
-        self.assertEqual([n for n in t2.UNIT_FIRST if n not in have], [])
-        self.assertTrue(os.path.isfile(t2.WARM))
-
     def test_a_term_says_what_still_ran(self):
         """`t2 self-test` over this test's own files, one of them hanging, sent a TERM."""
         flag = os.path.join(self.d, "hangs")
@@ -245,7 +281,7 @@ class UnitTests(unittest.TestCase):
             f.write("import subprocess, unittest\nclass T(unittest.TestCase):\n    def test_t(self):\n"
                     f"        open({flag!r}, 'w').close()\n        subprocess.run(['sleep', '120'])\n")
         code = ("import sys\nsys.path.insert(0, %r)\nfrom test_selftest import t2\n"
-                "t2.UNIT_DIRS, t2.UNIT_SERIAL, t2.UNIT_WARM, t2.UNIT_FILES = (%r,), ('test_a',), 0, ()\n"
+                "t2.UNIT_DIRS, t2.UNIT_SERIAL, t2.UNIT_FILES = (%r,), ('test_a',), ()\n"
                 "sys.exit(t2.cmd_self_test([]))\n" % (TESTS, self.d))
         env = dict(os.environ, T2_SELFTEST_JOBS="2", TMPDIR=self.d)
         log = flag + ".log"
@@ -300,7 +336,7 @@ class UnitTests(unittest.TestCase):
         KeyboardInterrupt), whatever this test inherited (a SIGINT ignored under `nohup ... &`)."""
         code = ("import signal, sys\nsignal.signal(signal.SIGINT, signal.default_int_handler)\n"
                 "sys.path.insert(0, %r)\nfrom test_selftest import t2\n"
-                "t2.UNIT_DIRS, t2.UNIT_SERIAL, t2.UNIT_WARM, t2.UNIT_FILES = (%r,), %r, 0, ()\n"
+                "t2.UNIT_DIRS, t2.UNIT_SERIAL, t2.UNIT_FILES = (%r,), %r, ()\n"
                 "sys.exit(t2.%s)\n" % (TESTS, d, tuple(serial), call))
         log = os.path.join(d, "said.log")
         with open(log, "w") as f:

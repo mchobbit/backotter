@@ -1045,7 +1045,7 @@ SRUN = f"t2s-{STAMP}"
 class SPC:
     def __init__(self, cell, status="due"):
         self.cell, self.status, self.rule, self.reasons = cell, status, "new", []
-        self.keys = {"chopin": H64("9")}
+        self.keys, self.own_host = {"chopin": H64("9")}, None
         self.res = {}
 
 

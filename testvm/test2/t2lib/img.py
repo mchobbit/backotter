@@ -18,11 +18,12 @@ For each due img:P, on a host its key still needs:
      warns past STALL_RATE (console_warning).
   4. the manifest: manifest.json, BKO-MF lines typed in the first mode, kept in
      extra.manifest; manifest:bins checks the image's binaries against bko-bin.sha256.
-  5. the panel, when the word says (release, All) or the storage fields differ from the
-     manifest of the newest PASS whose image passed its whole panel, or there is none.  One
-     child holt lifecycle runs them all, run id t2h-STAMP-img, and each image then gets a
-     second row at the boot row's key (origin img:RUN:P:A.panel) saying pass or fail.  A cell
-     with rule img:panel-owed goes straight to this step.
+  5. the panel, when the word says (release, All), or the last image whose panel ran to its
+     end failed it or has other storage fields in its manifest, or there is none.  One
+     child holt lifecycle runs them all, run id t2h-STAMP-img, on the hosts that have the
+     image that was booted (the hosts' can differ), and each image then gets a second row at
+     the boot row's key (origin img:RUN:P:A.panel) saying pass or fail.  A cell with rule
+     img:panel-owed goes straight to this step.
 
 The rows are written from the Mac through the copy's t2lib, on the host that ran the job.
 """
@@ -284,15 +285,15 @@ def changed_words(old, new):
 
 
 def panel_reference(rows, cell):
-    """The newest valid, committed PASS run of CELL whose image passed its whole panel, or None
-    (a PASS from a dirty copy doesn't count until it is committed: plan.py's pass-uncommitted)."""
+    """The newest valid run of CELL whose image's whole panel passed or failed, or None (a PASS from a dirty copy
+    doesn't count until it is committed: plan.py's pass-uncommitted)."""
     best = None
     for r in rows or ():
-        if (r.get("cell") != cell or r.get("verdict") != "PASS" or r.get("valid") is not True
-                or r.get("kind") != "run" or r.get("committed") is not True):
+        if r.get("cell") != cell or r.get("valid") is not True or r.get("kind") != "run":
             continue
         ex = r.get("extra") or {}
-        if (ex.get("panel") or {}).get("result") == "pass" and isinstance(ex.get("manifest"), dict):
+        res = (ex.get("panel") or {}).get("result")
+        if res == "fail" or res == "pass" and r.get("verdict") == "PASS" and r.get("committed") is True and isinstance(ex.get("manifest"), dict):
             if best is None or str(r.get("t") or "") >= str(best.get("t") or ""):
                 best = r
     return best
@@ -312,6 +313,8 @@ def panel_decision(plat, manifest, rows, panel_cfg, release=False, all_form=Fals
         ref = panel_reference(rows, f"img:{plat}")
         if ref is None:
             why = "no earlier panel"
+        elif ref["extra"]["panel"]["result"] == "fail":     # (an older image's PASS says nothing of what broke since)
+            why = f"the last panel failed: {ref.get('id')}"
         else:
             words = changed_words(storage_fields(ref["extra"]["manifest"]), new)
             if words:
@@ -438,6 +441,7 @@ class Runner:
         self.out_cells = {}
         self.not_runnable = {}
         self.panel_images = None   # {cell: sha256 of the boot row's image}, for the panel's results
+        self.panel_hosts = {}      # {cell: the hosts that have that image}: its row counts for no other
         self.mu = threading.Lock()
         self.keep_copy()
 
@@ -888,7 +892,7 @@ class Runner:
         """Rule img:panel-owed: the boot row's standing; no boot tests."""
         plat = self.plat(pc)
         st = self.state.cell(plat)
-        ks = set((getattr(pc, "keys", None) or {}).values())
+        ks = {(getattr(pc, "keys", None) or {}).get(host)}     # (another host's image owes nothing here)
         rows = [r for r in (getattr(self.ctx, "ledger", None) or []) if r.get("cell") == pc.cell and r.get("key") in ks
                 and (r.get("extra") or {}).get("panel")]
         rows.sort(key=lambda r: str(r.get("t") or ""))
@@ -987,7 +991,7 @@ class Runner:
             return self.panel_fn(cells)
         from . import plan as planmod, run as runmod, words
         ctx = copy.copy(self.ctx)
-        ctx.options = dict(self.opts)
+        ctx.options = dict(self.opts, cell_hosts=self.panel_hosts)
         ctx.options.pop("universe", None)
         ctx.facts = self.panel_facts()
         known = planmod.known_names(ctx)
@@ -1017,7 +1021,7 @@ class Runner:
             w = words.parse(["HoltTest2"], known)
             # (The child's facts: its rows are keyed with the image sums it worked out.)
             c = copy.copy(ctx)
-            c.options = dict(self.opts, universe=list(cells))
+            c.options = dict(self.opts, universe=list(cells), cell_hosts=self.panel_hosts)
             c.ledger = rows
             after = planmod.make(w, c)
         except Exception as e:   # noqa: BLE001 - then every panel row reads as it says
@@ -1081,6 +1085,8 @@ class Runner:
         cells = sorted({c for _, _, p in owed.values() for c in p["cells"]})
         self.log(f"panel: {len(cells)} cell(s): {', '.join(cells)}")
         self.panel_images = {c: self.boot_image(plat, st) for plat, (_, st, p) in owed.items() for c in p["cells"]}
+        self.panel_hosts = {c: [h for h in self.hosts if self.pin_of(h, plat).get("ok") and self.pin_of(h, plat).get("sha256") == sha]
+                            for plat, (_, st, p) in owed.items() for sha in [self.boot_image(plat, st)] if sha for c in p["cells"]}
         try:
             res = self.run_panel(cells) or {}
         except Exception as e:   # noqa: BLE001 - owed, and the run says so

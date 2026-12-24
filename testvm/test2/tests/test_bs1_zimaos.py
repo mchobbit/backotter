@@ -25,6 +25,7 @@ import http.server
 from pathlib import Path
 
 sys.path.insert(0, str(Path(__file__).resolve().parent))
+import shtools  # noqa: E402
 import test_bs1_mageia as M  # noqa: E402  (skips the module as root)
 import test_bs1_netrepo as N  # noqa: E402  (its fake REST server)
 
@@ -2054,6 +2055,7 @@ class Restarts(Faked):
             (self.t / f).touch()
         M.exe(self.t / "bin/sleep", '#!/bin/sh\necho "sleep $*" >>"$T/log"\n')
         M.exe(self.t / "bin/ping", "#!/bin/sh\nexit 1\n")
+        shtools.short_sweep(self.t / "bin")
         M.exe(self.t / "bin/arp", '#!/bin/sh\necho "? (192.0.2.9) at 84:a9:38:9f:66:52 [ether] on eth0"\n')
         (self.t / "live-out").write_text("LIVE format 1\nLIVE result OK\n")
         # Saved already: phase2 copies no record from the drive.

@@ -8,7 +8,7 @@ it is idle.  A lane is (slots, D, M): cores and the sums of its jobs' --reserve
 D and M (GiB); a job fits when all three hold, and when the host does the job's
 class (CAPS) and the narrow lane's own rules allow it:
 
-  chopin    narrow: host jobs only (no guests at peak: its cooler)
+  chopin    narrow: host jobs only (no guests at peak: for its cooler, faulty until 2026-11-20)
   cinqcent  narrow: one VM job, or host jobs
   fault guests: idle lanes and cinqcent's narrow lane, never chopin's narrow lane
   bigfoot: no lane at all (the controller); choubox, out of the farm, is in no table here

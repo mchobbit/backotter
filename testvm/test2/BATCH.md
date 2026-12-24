@@ -51,8 +51,11 @@ comment naming what defines the suite.
 `new`, `known` (the baseline had the cell failing with the same reason head,
 its first 60 characters), `fixed` (failing then, passing now) or `same`.
 `class` is the ledger's: `fail` is a finding, `harness` and `lost` are the
-farm's own trouble, `known-flake` is noise, `to-class` a log line waiting for a
-person's class.  `row` is the ledger row id: `t2 ledger show --cell CELL`.
+farm's own trouble, `known-flake` is noise.  `to-class` (verdict `TO-CLASS`) is
+a guest where new log lines, which wait for a person's class, are all that is
+wrong (its ledger row says FAIL).  A failed unit or another fault that was there
+before the update too is a `fail`.  `row` is the ledger row id:
+`t2 ledger show --cell CELL`.
 
 ## Analysing a batch
 
@@ -69,10 +72,19 @@ batch dir first: it has this batch's numbers and names the logs worth reading.
 2. **Read logs per group, not per cell.**  For each group whose class is
    `fail` and whose `since` is `new`, read one representative:
    `t2 batch log <BATCH> ENTRY:CELL --tail 200`.  Stop at **10 groups**; if
-   there are more, say so and report the biggest ten.
+   there are more, say so and report the biggest ten.  A group whose reason
+   starts `FAIL, to be classed` has no log: its cell was planned and not run,
+   because it waits since an earlier run (`ANALYSE.md` names these apart).
 3. **Triage `harness` and `lost` by reason alone.**  They are the farm's
    trouble.  Read a log only when three or more cells share one reason head,
-   or when they outnumber the `fail` cells.
+   or when they outnumber the `fail` cells.  Count `to-class` cells apart and
+   open no log for them: `t2 guest-lines RUN --show GUEST` prints their lines.
+   RUN is the cell's `run` in `summary.tsv`.  For a cell that was planned and
+   not run, whose reason there starts `to be classed`, RUN is instead the run
+   that this reason names, `(t2 guest-lines RUN, ...)`: the batch's own run has
+   no lines of it, and the command would print nothing.  The report cuts the
+   reason before that name; `awk -F'\t' '$2 == "guest:GUEST"' summary.tsv`
+   prints it whole.
 4. **Known failures are the baseline's.**  `since=known` means the previous
    batch had that cell failing with the same reason head.  Group them, name
    them, and do not open them unless the user asks.

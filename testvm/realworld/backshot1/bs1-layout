@@ -583,16 +583,23 @@ def judge():
 # characters each, which it doesn't mark: a word more at the end of a kernel
 # command line gave the same text twice.  They are judge.py's values, not looked
 # up in the dumps, because it sorts lists, drops boot entries and renames dm-N
-# and md-N before it compares.  (Without the cut in judge.py itself nearly every
-# HoltTest2 cell would be due again.)
+# and md-N before it compares.  And for a SteamOS source it loads bs1-manifest by
+# its place in the repository, which on the drive is beside it, as here.
+# (Without the cut, or with that path, in judge.py itself nearly every HoltTest2
+# cell would be due again.)
 WHOLE = """
-import json, runpy, sys
+import importlib.machinery, json, os, runpy, sys
 class Whole(str):
     def __getitem__(self, at):
         return self if at == slice(200) else str(self)[at]
 dumps = json.dumps
 json.dumps = lambda *a, **k: Whole(dumps(*a, **k))
 del sys.argv[0]
+load = importlib.machinery.SourceFileLoader
+def beside(name, path):
+    near = os.path.join(os.path.dirname(sys.argv[0]), os.path.basename(path))
+    return load(name, near if os.path.isfile(near) else path)
+importlib.machinery.SourceFileLoader = beside
 runpy.run_path(sys.argv[0], run_name="__main__")
 """
 LONG, BEFORE, AFTER = 500, 60, 200

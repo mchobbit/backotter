@@ -4,6 +4,7 @@ forks, both hosts' facts and a seeded ledger.  Nothing here touches a host or a 
     w = World(tmpdir)            the checkout: 47 SticTest checks, 92 HoltTest sources and 9
                                  variants, 13 gate cells, 100 guests, 7 images, with the real classes.json,
                                  estimates.tsv, drive.py, affected.sh and ram-sizes.tsv
+                                 (like=made(): the same, copied)
     w.facts()                    {host: facts}, as facts_host.py gives them
     w.ctx(rows, facts=..., **options)   a plan.Ctx
     w.plan(text, rows, ...)      words.parse + plan.make
@@ -12,13 +13,16 @@ forks, both hosts' facts and a seeded ledger.  Nothing here touches a host or a 
 All names, hashes and times are synthetic; the hosts' names are the only real ones.
 """
 
+import atexit
 import copy
+import functools
 import hashlib
 import json
 import os
 import shutil
 import subprocess
 import sys
+import tempfile
 
 HERE = os.path.dirname(os.path.abspath(__file__))
 TEST2 = os.path.dirname(os.path.dirname(os.path.dirname(HERE)))     # testvm/test2
@@ -317,16 +321,28 @@ def holt_kind(g):
     return "linux"
 
 
+def panel_of(pc):
+    """The rustic panels' cells that carried cell PC waits for."""
+    return sorted({c for vo in pc.vouchers if vo.rule == "carry:rustic-panel" for c in vo.cells})
+
+
 class World:
-    def __init__(self, tmp):
+    def __init__(self, tmp, like=None):
+        """A world in TMP: made there, or a copy of the files of LIKE, a world nothing has changed
+        since (made())."""
         self.tmp = tmp
         self.repo = os.path.join(tmp, "repo")
         self.bko_git = os.path.join(tmp, "git")
-        os.makedirs(self.repo)
         self.stic = stic_guests()
-        self.forks = {}
-        self.make_repo()
-        self.make_forks()
+        if like is None:
+            os.makedirs(self.repo)
+            self.forks = {}
+            self.make_repo()
+            self.make_forks()
+        else:
+            shutil.copytree(like.repo, self.repo, symlinks=True)
+            shutil.copytree(like.bko_git, self.bko_git, symlinks=True)
+            self.forks = copy.deepcopy(like.forks)
         self.round_commits = {"rel4": dict(self.forks["c0"])}
         self._tick = 0
 
@@ -627,9 +643,21 @@ class World:
     def set_heads(self, name):
         for repo, h in self.forks[name].items():
             d = os.path.join(self.bko_git, repo)
+            if self.at(d, h):       # (most tests move no fork: 9 git runs saved after each, 2026-12-23)
+                continue
             git(d, "checkout", "-q", h)
             git(d, "branch", "-q", "-f", "backotter", h)
             git(d, "checkout", "-q", "backotter")
+
+    @staticmethod
+    def at(d, h):
+        """Whether fork D is on branch backotter, at commit H, by the two files git keeps that in."""
+        try:
+            with open(os.path.join(d, ".git", "HEAD")) as f, \
+                    open(os.path.join(d, ".git", "refs", "heads", "backotter")) as g:
+                return (f.read().strip(), g.read().strip()) == ("ref: refs/heads/backotter", h)
+        except OSError:
+            return False
 
     # --- facts ---
 
@@ -800,3 +828,13 @@ class World:
     def read(self, rel):
         with open(os.path.join(self.repo, rel)) as f:
             return f.read()
+
+
+@functools.lru_cache(maxsize=None)
+def made():
+    """This process's World as made, which nothing may change: a test class's own is a copy of it
+    (making one is 42 git runs, 1.8 s of CPU on the Mac, a copy 0.3; test_plan has 14 classes,
+    2026-12-23)."""
+    tmp = tempfile.mkdtemp(prefix="t2p2-made-")
+    atexit.register(shutil.rmtree, tmp, True)
+    return World(tmp)

@@ -1,16 +1,8 @@
 """Cases drawn from the corpus dumps, shared by the golden, smoke and
-family tests (unittest runs them in one process: each dump's cases are
-drawn once).
+family tests: each dump's cases are drawn once a process, and once a run
+of t2 self-test, whose files (a process each) share them (once()).
 
 cases(guest) -> 300 cases, seeds 0-299, caps {}, source GUEST, no generation.
-
-t2 self-test runs each test file in a process of its own, and seven of them
-drew these same cases, each for itself, for most of their time (2026-12-22:
-test_families 1503 s, test_family_content 1228 s).  It names a directory of
-its own, made empty for that one run and removed after it, in BS2_TEST_CASES:
-there each dump's cases are drawn once, by whichever process needs them first,
-and the others read them.  Without it (unittest by hand) nothing is kept.
-`corpus_cases.py warm I N` draws every Nth dump's from the Ith on.
 """
 
 import fcntl
@@ -30,9 +22,8 @@ CORPUS = os.path.normpath(os.path.join(BS2, "..", "..", "holt", "tests", "corpus
 GOLDEN = os.path.join(HERE, "golden")
 SEEDS = 300
 
-from bs2lib import dumpx, families as F, generate as G, room  # noqa: E402
+from bs2lib import dumpx, families as F, generate as G  # noqa: E402
 
-ROOM_GROWTH = room.growth     # (the tests patch room.growth with growth())
 CLONE = dumpx.clone           # the real one: test_families.TestShared holds it to what quick_clone does
 
 
@@ -63,37 +54,63 @@ def of_family(name):
     return [g for g in guests() if (F.family_of(g, dump(g)) or F.Family("")).name == name]
 
 
-def once(name, draw):
-    """DRAW()'s value, drawn once for all the processes of a self-test (BS2_TEST_CASES, above):
-    under NAME's lock, the first draws and keeps it, the others read it.  An exception of
-    DRAW's is its caller's, and nothing is kept: the next one draws for itself."""
+def once(name, draw, wait=True):
+    """DRAW()'s value, drawn once for all the test files of a t2 self-test, which has a directory
+    for them (BS2_TEST_CASES, removed after the run): under NAME's lock the first of them draws
+    and keeps it, the others read it.  None: another is drawing it now, and not WAIT."""
     d = os.environ.get("BS2_TEST_CASES")
     if not d:
         return draw()
-    p = os.path.join(d, name)
-    with open(p + ".lock", "w") as lock:
-        fcntl.flock(lock, fcntl.LOCK_EX)
-        try:
-            with open(p, "rb") as f:
-                return pickle.load(f)
-        except FileNotFoundError:
-            pass
-        v = draw()
-        with open(p + ".new", "wb") as f:
-            pickle.dump(v, f, pickle.HIGHEST_PROTOCOL)
-        os.replace(p + ".new", p)
-        return v
+    path = os.path.join(d, name)
+    if not os.path.exists(path):
+        with open(path + ".lock", "w") as lock:
+            try:
+                fcntl.flock(lock, fcntl.LOCK_EX | (0 if wait else fcntl.LOCK_NB))
+            except BlockingIOError:
+                return None
+            if not os.path.exists(path):
+                with open(path + ".new", "wb") as f:
+                    pickle.dump(draw(), f)
+                os.replace(path + ".new", path)
+    with open(path, "rb") as f:
+        return pickle.load(f)
 
 
-@functools.lru_cache(maxsize=None)
-def cases(guest):
-    d = dump(guest)
-    return once("cases-" + guest, lambda: tuple(G.generate(guest, None, d, seed, caps={}) for seed in range(SEEDS)))
+# The generator's sources as this process has them: a part of the kept cases' name, so that a file
+# started after an edit of them draws its own.
+SOURCES = hashlib.sha256(b"".join(open(p, "rb").read() for p in sorted(
+    glob.glob(os.path.join(BS2, "bs2lib", "**", "*.py"), recursive=True)))).hexdigest()
+_CASES = {}
 
 
-def growth(source, t1, t2=0):
-    """room.py growth(), for the tests of a whole plan: it draws up to 1000 cases a source."""
-    return once(f"growth-{source}-{t1}-{t2}", lambda: ROOM_GROWTH(source, t1, t2))
+def kept(guest):
+    return f"cases-{guest}-{SOURCES[:16]}-{dump_sum(guest)[:16]}"
+
+
+def cases(guest, wait=True):
+    """GUEST's cases, once(): four test files read every Linux dump's, 300 s of CPU to draw them
+    all, and a dozen some of them (2026-12-23)."""
+    if guest not in _CASES:
+        def draw():
+            d = dump(guest)
+            return tuple(G.generate(guest, None, d, seed, caps={}) for seed in range(SEEDS))
+        got = once(kept(guest), draw, wait)
+        if got is None:
+            return None
+        _CASES[guest] = got
+    return _CASES[guest]
+
+
+def shared(guests):
+    """GUESTS, for a test that reads the cases of them all.  In a self-test, in the order that has
+    the files that want the same ones draw them between them, the one with the least else to do
+    the most: one already drawn, else one no other file is drawing now, else the first left."""
+    todo, d = list(guests), os.environ.get("BS2_TEST_CASES")
+    while todo:
+        drawn = [g for g in todo if d and os.path.exists(os.path.join(d, kept(g)))]
+        g = next((g for g in drawn[:1] or todo if cases(g, wait=False)), todo[0])
+        todo.remove(g)
+        yield g
 
 
 def case_digest(case):
@@ -106,9 +123,9 @@ def golden_of(family, seeds=200):
     return {g: [case_digest(c) for c in cases(g)[:seeds]] for g in of_family(family)}
 
 
+@functools.lru_cache(maxsize=None)
 def dump_sum(guest):
     """The sha256 of GUEST's corpus dump: a golden holds only for the dump it was drawn from."""
-    import hashlib
     with open(os.path.join(CORPUS, guest, "src.json"), "rb") as f:
         return hashlib.sha256(f.read()).hexdigest()
 
@@ -173,7 +190,7 @@ def dump_as_run(guest):
 @functools.lru_cache(maxsize=None)
 def cases_as_run(guest):
     d = dump_as_run(guest)
-    return once("as-run-" + guest, lambda: tuple(G.generate(guest, None, d, seed, caps={}) for seed in range(SEEDS)))
+    return tuple(G.generate(guest, None, d, seed, caps={}) for seed in range(SEEDS))
 
 
 def write_golden(family):
@@ -207,14 +224,3 @@ def with_type(d, name, fs_type):
 
 def reasons(found, rule=None):
     return [w for r, w in found if rule is None or r == rule]
-
-
-def main(argv):
-    if len(argv) != 3 or argv[0] != "warm":
-        sys.exit("corpus_cases.py warm I N")
-    for g in guests()[int(argv[1])::int(argv[2])]:
-        cases(g)
-
-
-if __name__ == "__main__":
-    main(sys.argv[1:])

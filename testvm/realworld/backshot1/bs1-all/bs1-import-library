@@ -53,7 +53,8 @@ Per run, a failure refusing that run only:
      the source's runs/RUN without repo/, restores/, rawpart-stage/,
      rawvol-stage/, plus repo-url and bs1all-import.json, by backshot1's
      save_run rules (0700, 0600, the BS1_SAVE_LIMIT rule, saved_check).  A
-     record there that is the same but for bs1all-import.json: kept, its
+     record there that is the same but for bs1all-import.json and the
+     strict.txt of restores/ (backshot1 save-run's): kept, its
      bs1all-import.json replaced (0600, temp then rename; record=updated)
      when the new one says more (another check or snapshots); one that differs: the new one goes beside it as RUN.differs-STAMP and the
      run fails.
@@ -283,13 +284,13 @@ def saved_check(d):
 
 
 def tree(d, skip=()):
-    """{relative path: bytes} of D's files, SKIP left out."""
+    """{relative path: bytes} of D's files, D's entries SKIP left out."""
     got = {}
     for dirpath, _, files in os.walk(d):
         for n in files:
             p = os.path.join(dirpath, n)
             rel = os.path.relpath(p, d)
-            if rel in skip:
+            if rel.split(os.sep, 1)[0] in skip:
                 continue
             with open(p, "rb") as f:
                 got[rel] = f.read()
@@ -462,7 +463,8 @@ class Importer:
             set_modes(part)
             dest = os.path.join(saved_dir, run)
             if os.path.exists(dest):
-                if tree(part, (META,)) == tree(dest, (META,)):
+                # Nor the restores' strict.txt, which save-run adds to it.
+                if tree(part, (META, "restores")) == tree(dest, (META, "restores")):
                     return self.update_meta(part, dest, meta)
                 other = "%s.differs-%s" % (dest, time.strftime("%Y%m%d-%H%M%S", time.gmtime()))
                 os.rename(part, other)

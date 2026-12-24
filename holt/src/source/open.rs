@@ -41,9 +41,8 @@ enum Pair {
     /// On two disks with one WWN: a copy, or one disk by two paths, which
     /// nothing here tells apart for sure (docs/design/stick-stacks.md).
     OneWwn(String, String),
-    /// On two disks that may be one array's, which isn't opened: why
-    /// (`halves`).
-    Halves(String),
+    /// On two disks that may be one array's, which isn't opened.
+    Halves(halves::Words),
     Unknown,
 }
 
@@ -972,8 +971,8 @@ impl<'a> Opener<'a> {
         if x.name == y.name {
             return Pair::OneDisk(x.name.clone());
         }
-        if let Some(why) = self.halves(x, y).or_else(|| self.half(x, y)) {
-            return Pair::Halves(why);
+        if let Some(words) = self.halves(x, y, true).or_else(|| self.half(x, y)) {
+            return Pair::Halves(words);
         }
         match (self.wwn(x), self.wwn(y)) {
             (Some(v), Some(w)) if v == w => Pair::OneWwn(x.name.clone(), y.name.clone()),
@@ -993,20 +992,21 @@ impl<'a> Opener<'a> {
     }
 
     /// Why the disks X and Y, one of which may be a half of the array that
-    /// both are marked as disks of, aren't opened as that array.
-    fn halves(&self, x: &Dev, y: &Dev) -> Option<String> {
+    /// both are marked as disks of, aren't opened as that array, and what to
+    /// do.  SAME: they hold the same thing.
+    fn halves(&self, x: &Dev, y: &Dev, same: bool) -> Option<halves::Words> {
         let of = |d: &Dev| self.marked.iter().find(|m| m.dev == d.name);
         let (a, b) = (of(x)?, of(y)?);
         if a.md.uuid != b.md.uuid || a.same(b) || !(a.half() || b.half()) {
             return None;
         }
         let set = self.marked.iter().filter(|d| d.md.uuid == a.md.uuid);
-        halves::words(&set.collect::<Vec<_>>())
+        halves::words(&set.collect::<Vec<_>>(), [a, b], same)
     }
 
     /// The same of X and Y, which hold the same thing, where only one of them
     /// is marked: the other may be a half that lost its superblock.
-    fn half(&self, x: &Dev, y: &Dev) -> Option<String> {
+    fn half(&self, x: &Dev, y: &Dev) -> Option<halves::Words> {
         let of = |d: &Dev| self.marked.iter().find(|m| m.dev == d.name);
         let (a, other) = match (of(x), of(y)) {
             (Some(a), None) => (a, y),
@@ -1024,7 +1024,7 @@ impl<'a> Opener<'a> {
             Pair::OneDisk(d) => format!("a copy of it, both on {d}"),
             Pair::TwoDisks => "a copy of it: they are two different disks".into(),
             Pair::OneWwn(..) => "a copy of it, or its disk by another path: the two disks have one WWN; leave one of them out (--disk), or shut down and disconnect it".into(),
-            Pair::Halves(why) => why,
+            Pair::Halves(words) => words.why,
             Pair::Unknown => "a copy of it, or the same disk by another path".into(),
         }
     }
@@ -1043,7 +1043,7 @@ impl<'a> Opener<'a> {
             Pair::OneWwn(x, y) => format!(
                 "and their disks have one WWN, so they may be one disk by two paths, or one is a copy: not opened; leave one of {x} and {y} out (--disk with the others only), or shut down and disconnect it: either path, or the copy"
             ),
-            Pair::Halves(why) => format!("and {why}: not opened; {}", halves::ADVICE),
+            Pair::Halves(words) => format!("and {}: not opened; {}", words.why, words.way),
             Pair::Unknown => "and no WWN shows them to be one disk: not opened; if one is a copy of the other, disconnect the copy and try again; if they are one disk by two paths, which the stick can't tell, disconnect one path and try again".into(),
         };
         Refusal {
@@ -1078,7 +1078,8 @@ impl<'a> Opener<'a> {
     }
 
     /// `check_table` for the md arrays, and a note for each that has
-    /// partitions, which load doesn't make (`md_partitions`).
+    /// partitions, which load doesn't make (`md_partitions`), though it makes
+    /// those of a disk that has all of them (`halves`).
     fn array_tables(&mut self) -> R<()> {
         self.unshown.retain(|h| !h.array);
         let mut seen = BTreeSet::new();
@@ -1086,8 +1087,17 @@ impl<'a> Opener<'a> {
             if is_array(&d) && seen.insert(d.kname.clone()) {
                 self.check_table(&d, &[])?;
                 if d.children.iter().any(|c| self.is_part(c)) {
+                    let on = |disk: &String| {
+                        let on = Self::subtree(&self.devs, disk);
+                        on.iter().any(|x| x.kname == d.kname)
+                    };
+                    let way = if self.md_disks.iter().any(on) {
+                        "; a backup from one of its disks without the others (no --disk for them, or disconnect them) it restores, as a plain disk"
+                    } else {
+                        ""
+                    };
                     self.note(format!(
-                        "WARNING: {} has a partition table: its files are backed up, but bko-holt load makes no partitions inside an md array, so it won't restore this disk layout",
+                        "WARNING: {} has a partition table: its files are backed up, but bko-holt load makes no partitions inside an md array, so it won't restore this disk layout{way}",
                         d.name
                     ));
                 }
@@ -3624,7 +3634,7 @@ impl<'a> Opener<'a> {
                     let way = match self.pair(&a.name, &b.name) {
                         Pair::Lvs(_) => LV_ADVICE.to_string(),
                         Pair::OneDisk(_) => "remove the copy, and try again".into(),
-                        Pair::Halves(_) => halves::ADVICE.into(),
+                        Pair::Halves(words) => words.way,
                         _ => "open only one of the two disks (--disk), or disconnect the other"
                             .into(),
                     };
@@ -3645,9 +3655,9 @@ impl<'a> Opener<'a> {
                             RootAt::Zfs { .. } => None,
                         })
                         .collect();
-                    let why = (on.iter().enumerate())
-                        .find_map(|(i, b)| on[..i].iter().find_map(|a| self.halves(a, b)))?;
-                    Some(format!("; {why}: {}", halves::ADVICE))
+                    let words = (on.iter().enumerate())
+                        .find_map(|(i, b)| on[..i].iter().find_map(|a| self.halves(a, b, false)))?;
+                    Some(format!("; {}: {}", words.why, words.way))
                 });
                 refuse(
                     "two_roots",
@@ -5539,6 +5549,8 @@ impl<'a> Opener<'a> {
             );
         }
         let mut missing = Vec::new();
+        // What to do about the halves of an array among them.
+        let mut ways = BTreeSet::new();
         for d in self.devs.clone() {
             if d.fstype.is_empty() || CONTAINERS.contains(&d.fstype.as_str()) {
                 continue;
@@ -5615,7 +5627,13 @@ impl<'a> Opener<'a> {
                 .find(|x| x.name != d.name && !d.uuid.is_empty() && x.uuid == d.uuid && covers(x))
                 .map(|x| x.name.clone());
             let of = twin.map_or_else(String::new, |x| {
-                format!(", with {x}'s UUID: {}", self.copy_words(&x, &d.name))
+                let how = if let Pair::Halves(words) = self.pair(&x, &d.name) {
+                    ways.insert(format!("; {}", words.way));
+                    words.why
+                } else {
+                    self.copy_words(&x, &d.name)
+                };
+                format!(", with {x}'s UUID: {how}")
             });
             if self.o.allow_uncovered {
                 self.unmounted.push(
@@ -5639,8 +5657,9 @@ impl<'a> Opener<'a> {
         refuse(
             "uncovered",
             format!(
-                "the installed system doesn't mount {}, so it wouldn't be backed up (--allow-uncovered lists it instead)",
-                missing.join(", ")
+                "the installed system doesn't mount {}, so it wouldn't be backed up{} (--allow-uncovered lists it instead)",
+                missing.join(", "),
+                ways.into_iter().collect::<String>()
             ),
         )
     }

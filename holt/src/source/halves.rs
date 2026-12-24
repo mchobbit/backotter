@@ -24,9 +24,6 @@ use crate::probe::{Content, probe_all};
 use crate::report::{human, rfc3339};
 use std::collections::{BTreeMap, BTreeSet};
 
-/// What to do about two disks that may be an array's, but aren't alike.
-pub const ADVICE: &str = "if this machine runs on that array, start it, see that all its disks are in it (cat /proc/mdstat), shut it down and try again, or back up the running system; if it doesn't, give --disk only for the disk it runs on, or disconnect the others";
-
 /// A disk to read, by several threads in turn.
 type Source = Box<dyn ByteSource + Send>;
 
@@ -57,18 +54,12 @@ struct Part {
     holds: Vec<(String, Option<String>, Option<String>)>,
     /// What changes with each mount and unmount of that (`written`).
     wrote: Option<Vec<u8>>,
-    at: Option<At>,
+    /// When it was last written to, in seconds since 1970.
+    time: Option<u64>,
+    /// How much was, by an XFS's or a btrfs's own count, which only grows.
+    count: Option<u64>,
     /// What is compared on it, each by itself (`compared`).
     volumes: Vec<Volume>,
-}
-
-/// When a file system was last written to.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
-enum At {
-    /// By the clock, in seconds since 1970.
-    Time(u64),
-    /// By its own count, which only grows.
-    Count(u64),
 }
 
 /// When C, a file system on PART, says that it was last written to, by the
@@ -90,18 +81,18 @@ fn when(part: &dyn ByteSource, c: &Content) -> Option<u64> {
 /// is mounted and unmounted or its layout changes, and when that was.  What
 /// is in a container isn't looked at.  None where that can't be read, or
 /// isn't known.  Nothing for what this program doesn't open.
-fn written(part: &dyn ByteSource, c: &Content) -> Option<(Vec<u8>, Option<At>)> {
+fn written(part: &dyn ByteSource, c: &Content) -> Option<(Vec<u8>, Option<u64>)> {
     match c.kind.as_str() {
         "ext2" | "ext3" | "ext4" => {
             let sb = part.read_exact_at(1024, 1024)?;
-            Some((sb, when(part, c).map(At::Time)))
+            Some((sb, None))
         }
         "btrfs" => {
             let sb = part.read_exact_at(0x10000, 4096)?;
             let generation = le64(&sb, 0x48);
-            Some((sb, Some(At::Count(generation))))
+            Some((sb, Some(generation)))
         }
-        "xfs" => xfs(part).map(|(b, n)| (b, Some(At::Count(n)))),
+        "xfs" => xfs(part).map(|(b, n)| (b, Some(n))),
         // All before its files, which changes when one comes or goes.  Not
         // when a boot loader writes into one, on one disk alone, as
         // systemd-boot does with its random seed at each boot.
@@ -182,14 +173,13 @@ impl Part {
         let src = &Kept::new(src);
         let found = probe_all(src);
         let volumes = compared(src, &found);
-        let last = volumes.iter().filter_map(|v| v.when).max();
         let mut wrote = Some(Vec::new());
-        let mut at = None;
+        let mut count = None;
         for c in &found {
             match (written(src, c), &mut wrote) {
-                (Some((b, when)), Some(all)) => {
+                (Some((b, n)), Some(all)) => {
                     all.extend(b);
-                    at = at.or(when);
+                    count = count.or(n);
                 }
                 _ => wrote = None,
             }
@@ -202,7 +192,8 @@ impl Part {
                 .map(|c| (c.kind, c.uuid, c.label))
                 .collect(),
             wrote,
-            at: at.or(last.map(At::Time)),
+            time: volumes.iter().filter_map(|v| v.when).max(),
+            count,
             volumes,
         }
     }
@@ -246,19 +237,34 @@ impl Disk {
 
     /// `words` for this disk and DEV, read through SRC, which holds what
     /// this one does, but which no superblock that is whole marks.
-    pub fn words_without(&self, dev: &str, src: &dyn ByteSource, ss: u64) -> String {
-        let other = Self {
+    pub fn words_without(&self, dev: &str, src: &dyn ByteSource, ss: u64) -> Words {
+        let mut other = Self {
             dev: dev.into(),
             parts: parts(src, ss, read_table(src, ss).as_ref()),
             ..self.clone()
         };
-        format!(
-            "{} is marked as a disk of a {} ({}), but {dev} isn't, or its md superblock is damaged; {}",
-            self.dev,
-            self.md.raid(),
-            self.md.array(),
-            last(&[self, &other])
-        )
+        // (It isn't one that the array ran on.)
+        other.md.events = 0;
+        let (last, way) = way(&[self, &other], true);
+        Words {
+            why: format!(
+                "{} is marked as a disk of a {} ({}), but {dev} isn't, or its md superblock is damaged; {}",
+                self.dev,
+                self.md.raid(),
+                self.md.array(),
+                last
+            ),
+            way,
+        }
+    }
+
+    /// Whether D is another half with something this one has.
+    fn copy(&self, d: &Self) -> bool {
+        let has = |d: &Self| -> BTreeSet<(String, String)> {
+            let holds = d.parts.iter().flat_map(|p| p.holds.clone());
+            holds.filter_map(|h| Some((h.0, h.1?))).collect()
+        };
+        d.half() && !has(self).is_disjoint(&has(d))
     }
 
     /// Whether this and D are one disk of an array, as a disk and its copy
@@ -268,9 +274,10 @@ impl Disk {
     }
 
     /// What a spare holds that may be in use without its array: all but an
-    /// ext file system written before the array was, a FAT and swap.
+    /// ext file system written before the array was, a FAT and swap.  (To
+    /// mount an XFS changes no time in it.)
     fn in_use(&self) -> Option<&Part> {
-        let old = |p: &Part| matches!(p.at, Some(At::Time(t)) if t < self.md.updated);
+        let old = |p: &Part| p.count.is_none() && p.time.is_some_and(|t| t < self.md.updated);
         let idle = |p: &Part| {
             p.holds
                 .iter()
@@ -379,10 +386,7 @@ fn misfit(set: &[&Disk]) -> Option<String> {
         }
         let same = |x: &&Part| (&x.holds, &x.wrote, &x.volumes) == (&p.holds, &p.wrote, &p.volumes);
         if !all.iter().all(same) {
-            let time = |d: &Disk| match d.parts.get(i)?.at? {
-                At::Time(t) => Some(rfc3339(t)),
-                At::Count(_) => None,
-            };
+            let time = |d: &Disk| d.parts.get(i)?.time.map(rfc3339);
             let mut times: Vec<String> = on.iter().filter_map(|d| time(d)).collect();
             times.dedup();
             let last = if times.len() > 1 && on.iter().all(|d| time(d).is_some()) {
@@ -525,77 +529,175 @@ pub fn at_once<T: Send, J: FnOnce() -> T + Send>(jobs: impl Iterator<Item = J>) 
     })
 }
 
+/// Which of an array's disks were written to last.
+enum Last<'a> {
+    /// These; SURE: by the clock.  A count of its own tells no more than which
+    /// has more behind it, if both were in use since.
+    On(Vec<&'a str>, bool),
+    /// By partition, where it isn't the same disks for each.
+    Apart(Vec<(u32, Vec<&'a str>)>),
+    Unknown,
+}
+
+impl Last<'_> {
+    fn says(&self) -> String {
+        match self {
+            Self::On(disks, _) => {
+                let were = if disks.len() > 1 { "were" } else { "was" };
+                format!("{} {were} written to last", list(disks))
+            }
+            Self::Apart(parts) => {
+                let all: Vec<String> = (parts.iter())
+                    .map(|(n, on)| format!("partition {n} on {}", list(on)))
+                    .collect();
+                let all = all.join(", ");
+                all.replacen(" on ", " was written to last on ", 1)
+            }
+            Self::Unknown => "which was written to last can't be told".into(),
+        }
+    }
+}
+
 /// Which of SET, disks of one array, was written to last, as far as the file
-/// systems on them tell.
-fn last(set: &[&Disk]) -> String {
-    // Those of DISKS with the latest time, unless all have that.
-    let latest = |disks: &[(&str, At)]| {
-        let max = disks.iter().map(|d| d.1).max();
-        let of: Vec<&str> = (disks.iter())
-            .filter(|d| Some(d.1) == max)
-            .map(|d| d.0)
-            .collect();
-        (of.len() < disks.len()).then(|| list(&of))
+/// systems on them tell: by the clock, and else by what they count.
+fn last<'a>(set: &[&'a Disk]) -> Last<'a> {
+    // Those of DISKS that say the most, where each says something, unless
+    // all say that.
+    let most = |disks: &[(&'a str, Option<u64>)]| {
+        let max = disks.iter().map(|d| d.1).max()?;
+        let of: Vec<&str> = (disks.iter()).filter(|d| d.1 == max).map(|d| d.0).collect();
+        let all = disks.iter().all(|d| d.1.is_some());
+        (all && of.len() < disks.len()).then_some(of)
     };
     // One file system on several of them, by partition.
     let mut parts: BTreeMap<u32, Vec<(&str, &Part)>> = BTreeMap::new();
     for d in set {
-        for p in d.parts.iter().filter(|p| p.at.is_some()) {
+        for p in (d.parts.iter()).filter(|p| p.time.is_some() || p.count.is_some()) {
             let all = parts.entry(p.number).or_default();
             if all.first().is_none_or(|(_, x)| x.holds == p.holds) {
                 all.push((&d.dev, p));
             }
         }
     }
-    let newer: Vec<(u32, String)> = (parts.iter())
+    let newer: Vec<(u32, Vec<&str>, bool)> = (parts.iter())
         .filter_map(|(n, all)| {
-            let all: Vec<(&str, At)> = (all.iter())
-                .filter_map(|(d, p)| Some((*d, p.at?)))
-                .collect();
-            Some((*n, latest(&all)?))
+            let by = |f: fn(&Part) -> Option<u64>| {
+                let all: Vec<_> = all.iter().map(|(d, p)| (*d, f(p))).collect();
+                most(&all)
+            };
+            let time = by(|p| p.time).map(|of| (*n, of, true));
+            time.or_else(|| Some((*n, by(|p| p.count)?, false)))
         })
         .collect();
-    let words = |of: &str| {
-        let were = if of.contains(" and ") { "were" } else { "was" };
-        format!("{of} {were} written to last")
-    };
-    if let Some((_, of)) = newer.first() {
-        if newer.iter().all(|(_, x)| x == of) {
-            return words(of);
+    if let Some((_, of, _)) = newer.first() {
+        if newer.iter().all(|(_, x, _)| x == of) {
+            return Last::On(of.clone(), newer.iter().any(|x| x.2));
         }
-        let all: Vec<String> = (newer.iter())
-            .map(|(n, of)| format!("partition {n} on {of}"))
-            .collect();
-        let all = all.join(", ");
-        return all.replacen(" on ", " was written to last on ", 1);
+        return Last::Apart(newer.into_iter().map(|(n, of, _)| (n, of)).collect());
     }
     // Else by the clock, where each has a file system that says.
-    let clock = |d: &Disk| {
-        let times = d.parts.iter().filter_map(|p| p.at);
-        times.filter(|at| matches!(at, At::Time(_))).max()
-    };
-    let times: Vec<(&str, At)> = (set.iter())
-        .filter_map(|d| Some((d.dev.as_str(), clock(d)?)))
-        .collect();
-    (latest(&times).filter(|_| times.len() == set.len())).map_or_else(
-        || "which was written to last can't be told".into(),
-        |of| words(&of),
-    )
+    let clock = |d: &Disk| d.parts.iter().filter_map(|p| p.time).max();
+    let times: Vec<_> = set.iter().map(|d| (d.dev.as_str(), clock(d))).collect();
+    most(&times).map_or(Last::Unknown, |of| Last::On(of, true))
 }
 
-/// That SET, two or more disks, are marked as one array's, why it isn't
-/// opened from them, and which was written to last.  None where it is.
-pub fn words(set: &[&Disk]) -> Option<String> {
+/// Why disks that are marked as one array's aren't opened as that, and what
+/// to do.
+pub struct Words {
+    pub why: String,
+    pub way: String,
+}
+
+/// `Words` for SET, two or more disks marked as one array's, of which the PAIR
+/// hold the SAME, or a system each.  None where they are the array.
+pub fn words(set: &[&Disk], pair: [&Disk; 2], same: bool) -> Option<Words> {
     let why = misfit(set)?;
     let md = &set.first()?.md;
     let devs: Vec<&str> = set.iter().map(|d| d.dev.as_str()).collect();
-    Some(format!(
-        "{} are marked as disks of one {} ({}), but {why}; {}",
-        list(&devs),
-        md.raid(),
-        md.array(),
-        last(set)
-    ))
+    // (What else is marked, a spare maybe, may be in use by itself.)
+    let [a, b] = pair;
+    let mut set = set.to_vec();
+    set.retain(|d| !same || [&a.dev, &b.dev].contains(&&d.dev) || a.copy(d));
+    let (last, way) = way(&set, same);
+    Some(Words {
+        why: format!(
+            "{} are marked as disks of one {} ({}), but {why}; {}",
+            list(&devs),
+            md.raid(),
+            md.array(),
+            last
+        ),
+        way,
+    })
+}
+
+/// Which of SET was written to last, and what to do about them: open one disk
+/// without the others.  That works whatever doesn't fit, as each has all of
+/// the array.  To start that and shut it down again doesn't, on a good one
+/// whose disks can't be compared, or differ in what is free; and load
+/// restores a backup of one disk, but no partitions in an array.
+fn way(set: &[&Disk], same: bool) -> (String, String) {
+    let (both, neither, either, other, it) = match set.len() {
+        2 => ("both", "neither", "either", "the other", "it"),
+        _ => ("all", "none of them", "any", "the others", "them"),
+    };
+    let from = |one: &str, out: &str| {
+        format!("back up from {one} without {out} (no --disk for {it}, or disconnect {it})")
+    };
+    if !same {
+        let from = from("the one this machine runs on", other);
+        let way = format!("{from}, as each has a system of its own");
+        return (last(set).says(), way);
+    }
+    // (One that is being rebuilt, or a spare, hasn't all of it.)
+    let mut whole = set.to_vec();
+    whole.retain(|d| d.md.active() && d.md.in_sync);
+    if whole.is_empty() {
+        whole = set.to_vec();
+    }
+    let last = last(&whole);
+    let says = last.says();
+    let copies = format!("as {both} are copies of one disk of this machine");
+    let shows = "(lsblk in the running system shows which)";
+    let (disks, sure) = match last {
+        Last::On(disks, sure) => (disks, sure),
+        Last::Apart(_) => {
+            let way =
+                format!("back up the running system, as {neither} has all that was written last");
+            return (says, way);
+        }
+        Last::Unknown if whole.len() < set.len() => {
+            (whole.iter().map(|d| d.dev.as_str()).collect(), false)
+        }
+        Last::Unknown => {
+            // Whether the array last ran on each of them.
+            let ran = |x: &Disk, d: &Disk| {
+                x.md.events == d.md.events && x.md.ran_on.contains(&d.md.number)
+            };
+            let all = set.iter().all(|d| set.iter().all(|x| ran(x, d)));
+            let any = if all {
+                format!("{either} will do if it runs on that array, else ")
+            } else {
+                String::new()
+            };
+            let from = from("one of them", other);
+            let way = format!("{from}, {copies}: {any}take the one it runs on {shows}");
+            return (says, way);
+        }
+    };
+    let mut out: Vec<&str> = set.iter().map(|d| d.dev.as_str()).collect();
+    out.retain(|d| !disks.contains(d));
+    let out = match disks.len() {
+        1 => list(&out),
+        _ => other.into(),
+    };
+    let from = from(&disks.join(" or "), &out);
+    let sure = if sure {
+        String::new()
+    } else {
+        format!(": make sure that it runs on that one {shows}")
+    };
+    (says, format!("{from}, {copies}{sure}"))
 }
 
 /// The note for D, one of SET, which is opened as a disk of its own.
@@ -611,7 +713,7 @@ pub fn note(d: &Disk, set: &[&Disk]) -> String {
     if d.half() {
         let why = misfit(set).unwrap_or_default();
         format!(
-            "{marked}, but opened as a disk of its own, as {why}; if this machine runs on that array, the backup is of one half of it, maybe an old one"
+            "{marked}, but opened as a disk of its own, as {why}; if this machine runs on that array, the backup is of one half of it, maybe an old one, which bko-holt load restores as a plain disk"
         )
     } else {
         format!("{marked}, but the partitions it shows are taken as its own")
@@ -751,6 +853,12 @@ mod tests {
         // Its cluster NO.
         let at = |no: usize| (32 + 2 * 111 + no - 2) * 512;
         let (swap, grub) = (misc::sample::swap(8, "swap"), vec![7; 0x8000]);
+        // An XFS whose log, which has come to block END, has an inode that was
+        // changed AT.
+        let logged = |end: usize, at: u32| {
+            let log = record(3, 32 << 10, &inode(7, [5, 4, at]));
+            set(&xfs_image(3, end), (32 + end - 2) * 512, &log)
+        };
         let (a, b) = (
             "/dev/vda was written to last",
             "/dev/vdb was written to last",
@@ -775,6 +883,10 @@ mod tests {
             ("xfs", xfs_image(3, 100), xfs_image(3, 101), Some(b)),
             ("xfs", xfs_image(4, 1), xfs_image(3, 511), Some(a)),
             ("xfs", xfs_image(3, 512), xfs_image(3, 511), Some(a)),
+            // Both were in use since, the one before the other, and more; and
+            // one whose log has no inode.
+            ("xfs", logged(200, 600), logged(100, 700), Some(b)),
+            ("xfs", logged(200, 600), xfs_image(3, 100), Some(a)),
             // As far, with something else.
             (
                 "xfs",
@@ -812,7 +924,7 @@ mod tests {
             let n = if last_is.is_none() { 2 } else { 0 };
             assert_eq!(certain(&disks).len(), n, "{kind}: {said:?}");
             assert_eq!(
-                words(&disks).is_some(),
+                words(&disks, [disks[0], disks[1]], true).is_some(),
                 last_is.is_some(),
                 "{kind}: {said:?}"
             );
@@ -821,7 +933,7 @@ mod tests {
             let part = format!("partition 1 ({kind}) isn't the same on them");
             assert!(said.starts_with(&part), "{said}");
             assert!(!said.contains("into it"), "{said}");
-            assert_eq!(last(&disks), last_is, "{kind}");
+            assert_eq!(way(&disks, true).0, last_is, "{kind}");
         }
         // Beside that, a file, or what is in a container.
         for (kind, fs, at, into) in [
@@ -1203,41 +1315,107 @@ mod tests {
     /// else by the clock.
     #[test]
     fn the_disk_written_to_last_is_named() {
-        let part = |number: u32, uuid: &str, at: At| Part {
+        // (By the clock; and by its count.)
+        let part = |number: u32, uuid: &str, (time, count): (u64, u64)| Part {
             number,
             start: 0,
             len: 0,
             holds: vec![("ext4".into(), Some(uuid.into()), None)],
             wrote: Some(Vec::new()),
-            at: Some(at),
+            time: (time > 0).then_some(time),
+            count: (count > 0).then_some(count),
             volumes: Vec::new(),
         };
-        let disks = |all: &[&[Part]]| {
+        let marked = |md: &[(u64, bool)], all: &[&[Part]]| {
             let mut set = read(&vec![image(0, &[]); all.len()]);
-            for (d, parts) in set.iter_mut().zip(all) {
+            for ((d, parts), md) in set.iter_mut().zip(all).zip(md) {
                 d.parts = parts.to_vec();
+                (d.md.events, d.md.in_sync) = *md;
             }
-            last(&set.iter().collect::<Vec<_>>())
+            way(&set.iter().collect::<Vec<_>>(), true)
         };
-        let (old, new) = (At::Time(5), At::Time(9));
+        let disks = |all: &[&[Part]]| marked(&[(40, true); 3], all);
+        let (old, new) = ((5, 0), (9, 0));
         let one = |at| [part(1, "A", at), part(2, "B", old)];
-        assert_eq!(
-            disks(&[&one(old), &one(new)]),
-            "/dev/vdb was written to last"
+        let (it, them) = (
+            "(no --disk for it, or disconnect it), as both are copies of one disk of this machine",
+            "(no --disk for them, or disconnect them), as all are copies of one disk of this machine",
         );
-        assert_eq!(
-            disks(&[&one(new), &one(old), &one(new)]),
-            "/dev/vda and /dev/vdc were written to last"
+        for (parts, says, does) in [
+            (
+                &[&one(old)[..], &one(new)][..],
+                "/dev/vdb was written to last",
+                format!("back up from /dev/vdb without /dev/vda {it}"),
+            ),
+            (
+                &[&one(new), &one(old), &one(new)],
+                "/dev/vda and /dev/vdc were written to last",
+                format!("back up from /dev/vda or /dev/vdc without the others {them}"),
+            ),
+            (
+                &[&one(old), &one(old), &one(new)],
+                "/dev/vdc was written to last",
+                format!("back up from /dev/vdc without /dev/vda and /dev/vdb {them}"),
+            ),
+            (
+                &[&one(new), &[part(1, "A", old), part(2, "B", new)]],
+                "partition 1 was written to last on /dev/vda, partition 2 on /dev/vdb",
+                "back up the running system, as neither has all that was written last".into(),
+            ),
+            (
+                &[&one(old), &one(old), &one(old)],
+                "which was written to last can't be told",
+                format!(
+                    "back up from one of them without the others {them}: any will do if it runs on that array, else take the one it runs on (lsblk in the running system shows which)"
+                ),
+            ),
+            // (The one that ran on may have fewer commits than the other had.)
+            (
+                &[&[part(1, "A", (0, 7))], &[part(1, "A", (0, 9))]],
+                "/dev/vdb was written to last",
+                format!(
+                    "back up from /dev/vdb without /dev/vda {it}: make sure that it runs on that one (lsblk in the running system shows which)"
+                ),
+            ),
+        ] {
+            assert_eq!(disks(parts), (says.into(), does));
+        }
+        let either = "either will do if it runs on that array, else ";
+        for (md, any) in [
+            // The array went on without one of them.
+            ([(31, true), (40, true)], ""),
+            // It wasn't shut down cleanly.
+            ([(40, false), (40, false)], either),
+        ] {
+            let (_, does) = marked(&md, &[&one(old), &one(old)]);
+            let one_of = format!(
+                "back up from one of them without the other {it}: {any}take the one it runs on (lsblk in the running system shows which)"
+            );
+            assert_eq!(does, one_of);
+        }
+        // One that is being rebuilt hasn't all of it yet, whatever its file
+        // systems say.
+        let md = [(40, false), (40, true), (31, true)];
+        let (_, does) = marked(&md, &[&one(old), &one(old)]);
+        let one_of = format!(
+            "back up from /dev/vdb without /dev/vda {it}: make sure that it runs on that one (lsblk in the running system shows which)"
         );
-        assert_eq!(
-            disks(&[&one(new), &[part(1, "A", old), part(2, "B", new)]]),
-            "partition 1 was written to last on /dev/vda, partition 2 on /dev/vdb"
+        assert_eq!(does, one_of);
+        let (_, does) = marked(&md, &[&one(new), &one(new), &one(old)]);
+        let one_of = format!("back up from /dev/vdb without /dev/vda and /dev/vdc {them}");
+        assert_eq!(does, one_of);
+        let (says, does) = marked(&md, &[&one(new), &one(old)]);
+        assert_eq!(says, "which was written to last can't be told");
+        let one_of = format!(
+            "back up from /dev/vdb without /dev/vda {it}: make sure that it runs on that one (lsblk in the running system shows which)"
         );
+        assert_eq!(does, one_of);
         // Two systems of their own.
         let own = [part(1, "C", new)];
-        assert_eq!(disks(&[&one(old), &own]), "/dev/vdb was written to last");
-        for other in [&[part(1, "C", At::Count(7))][..], &one(old), &[]] {
-            let said = disks(&[&one(old), other]);
+        let said = disks(&[&one(old), &own]).0;
+        assert_eq!(said, "/dev/vdb was written to last");
+        for other in [&[part(1, "C", (0, 7))][..], &one(old), &[]] {
+            let said = disks(&[&one(old), other]).0;
             assert_eq!(said, "which was written to last can't be told");
         }
     }

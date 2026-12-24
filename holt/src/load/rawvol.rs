@@ -247,7 +247,9 @@ enum RawUnder {
     Unused(String),
     /// A btrfs nothing mounted: a dump can't tell its devices.
     Unmounted,
-    /// A ZFS pool: no dump can tell its members.
+    /// A ZFS pool: ZFS shows nothing on its members, so a dump of the
+    /// unchanged system gives the same; the dump's warning says what to
+    /// change first (`dump_warnings`).
     Zfs,
 }
 

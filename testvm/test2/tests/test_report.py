@@ -1129,6 +1129,19 @@ class Derived(unittest.TestCase):
         self.assertIn("due and not passed: guest:debian13 FAIL; guest:mint22 FAIL; guest:arch TO-CLASS", text)
         self.assertEqual(told, ["2 FAIL, 1 TO-CLASS"])
 
+    def test_new_lines_alone_leave_a_run_at_exit_1(self):
+        """By outcome_exit itself: the test above has real FAILs beside them, and a runner whose own exit is 1."""
+        p = self.w.plan("GuestTest2 arch debian13 plan")
+        self.assertEqual(sorted(c.cell for c in p.due()), ["guest:arch", "guest:debian13"])
+        rows = [self.w.row(p.cell("guest:arch"), "chopin", verdict="FAIL", plan_=p, needs={"try": "PASS", "logs": "DIFF"},
+                           extra={"to_class_only": True, "try_ran": True}),
+                self.w.row(p.cell("guest:debian13"), "chopin", plan_=p, extra={"to_class_only": False, "try_ran": True})]
+        result = {"cells": [self.cell_of(r) for r in rows]}
+        for pulled in (rows, []):       # (by the ledger's rows, and by the run's own cells when those aren't there)
+            self.assertEqual(run.outcome_exit(p, result, pulled), (1, ["guest:arch TO-CLASS"]))
+        rows[0].update(verdict="PASS")
+        self.assertEqual(run.outcome_exit(p, result, rows), (0, []))
+
     @staticmethod
     def cell_of(r):
         """The run's cell of a guest's ledger row R, as guest.finalize writes it."""

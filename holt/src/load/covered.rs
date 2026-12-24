@@ -337,7 +337,7 @@ impl Builder<'_> {
             format!("no backup of files has what is on {on}: this is its only copy")
         };
         let way = match covered::own_tree(v, all[0].0) {
-            None => covered::ways(v, &all),
+            None => covered::ways(&self.dumped.v, &all),
             Some(_) => Some("unmount what hides it".to_string()),
         };
         let fstab = v.arr_at(&["storage", "fstab"]);
@@ -452,7 +452,7 @@ impl Builder<'_> {
             )
         };
         let ways = match covered::own_tree(v, e) {
-            None => match covered::ways(v, at) {
+            None => match covered::ways(&self.dumped.v, at) {
                 Some(w) => format!(
                     "if it holds data, {w}, then dump and back up again (or back it up another way)"
                 ),
@@ -697,7 +697,7 @@ impl Builder<'_> {
                 "copy them onto it afterwards",
             )
         };
-        let again = covered::ways(v, &[(e, c)]).map(|w| {
+        let again = covered::ways(&self.dumped.v, &[(e, c)]).map(|w| {
             format!("{w}, then dump and back up again before restoring onto that disk, or ")
         });
         let text = format!(

@@ -3218,6 +3218,11 @@ fn what_to_do_about_a_hidden_disk_brings_both_back() {
     let below_too = format!("{BELOW}{}", old_at("/", "/mnt/old"));
     // A third disk where sdk1 is hidden, on what hides it.
     let third = "25 24 8:193 / /srv/data rw - ext4 /dev/sdm1 rw\n";
+    // One between the two, itself read elsewhere, where the restore mounts it.
+    let between = format!("{both}27 24 0:55 / /srv rw - tmpfs tmpfs rw\n");
+    let between = format!("{between}{}", new_at("/", "/mnt/new"));
+    let under = third.replace("25 24 ", "25 23 ");
+    let under = format!("{data}{under}{over_srv}27 22 8:193 / /mnt/third rw - ext4 /dev/sdm1 rw\n");
     let in_boot = BELOW.replace("/srv", "/boot");
     let on_top = "27 24 8:161 / /boot/data rw - ext4 /dev/sdk1 rw\n";
     let boot_x = |mounts: &str| mounts.replace(" /srv ", " /boot/x ");
@@ -3332,6 +3337,10 @@ fn what_to_do_about_a_hidden_disk_brings_both_back() {
             TOO,
             with(&format!("{data}{over_srv}{third}")),
         ),
+        (String::new(), &between, ELSEWHERE, with(&between)),
+        (old.clone(), &between, TOO, with(&between)),
+        (String::new(), &under, ELSEWHERE, with(&under)),
+        (fstab_line(0x33, "/srv/data"), &under, TOO, with(&under)),
         // The restore needs it where fstab has it.
         (
             format!(
@@ -4065,6 +4074,19 @@ fn one_that_isnt_put_back_is_said_to_have_its_files_elsewhere() {
         assert!(!b.notes.iter().any(|n| n.contains(old)), "{:?}", b.notes);
         assert!(moved_notes(&b).is_empty(), "{:?}", b.notes);
     }
+    // Below the tmpfs sdl1, which the restore mounts at /mnt/new: to unmount
+    // that isn't enough.
+    let mounts = at("/boot/x", "8:177 / /boot rw - ext4 /dev/sdl1 rw")
+        + "27 24 0:55 / /boot rw - tmpfs tmpfs rw\n"
+        + &new_at("/", "/mnt/new");
+    let lines = fstab_line(0x55, "/boot") + &fstab_line(0x33, "/boot/x");
+    let b = planned(&hidden_dump(&t, &lines, &mounts, &[]));
+    let shown = ["sdt1 /boot", "sdr1 /boot/x", "sds1 /mnt/new"];
+    assert_eq!(places(&b)[1..], shown);
+    assert_eq!(left_out(&b), ["/mnt/old/**"]);
+    let again = AGAIN.replace("/boot/data", "/boot/x");
+    let says = swapped("/boot/x", "a tmpfs was mounted over /boot", &again);
+    assert!(b.notes.contains(&says), "{:#?}", b.notes);
 }
 
 /// Where fstab has only another at the place of the boot stage's where one was
@@ -4695,6 +4717,12 @@ fn restored_in_place_a_hidden_filesystem_is_refused() {
         };
         assert!(run(&was).iter().all(|l| run(&text).contains(l)), "{text}");
     }
+    // Without the tmpfs sdl1, which the restore mounts at /mnt/new, would hide it.
+    let between = format!("{both}27 24 0:55 / /srv rw - tmpfs tmpfs rw\n");
+    let between = format!("{between}{}", new_at("/", "/mnt/new"));
+    let p = only_copies(&hidden_dump(&t, "", &between, &[]), &on, &args, &[]);
+    assert_eq!(p.len(), 1, "{p:?}");
+    assert_eq!(why_and_way(&p[0]), ("hidden", Some(ELSEWHERE)));
 }
 
 /// Only where a target holds it as the dump found it, in a run that would make

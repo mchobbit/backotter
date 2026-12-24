@@ -6601,6 +6601,7 @@ fn leap16_uefi_grub_through_shim() {
     };
     let b = Builder {
         layout: &l,
+        dumped: &l,
         opts: &o,
         names: Names {
             layout: &l,
@@ -9238,6 +9239,7 @@ fn zfs_create_time_properties() {
     let m = Mapping::default();
     let mut b = Builder {
         layout: &l,
+        dumped: &l,
         opts: &o,
         names: Names {
             layout: &l,
@@ -10059,6 +10061,7 @@ fn vg_plan_fitted(vg: &Value, fitted: &[&str]) -> (Vec<String>, Vec<Cmd>) {
     };
     let mut b = Builder {
         layout: &l,
+        dumped: &l,
         opts: &o,
         names: Names {
             layout: &l,

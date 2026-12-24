@@ -1047,9 +1047,11 @@ pub fn build(layout: &Layout, opts: &Options, mapping: &Mapping) -> Built {
     // place, comes back there (load/elsewhere.rs).
     let mut hidden = crate::covered::Hidden::of(&layout.v);
     let (settled, moved) = super::elsewhere::settle(layout, &mut hidden).unzip();
+    let dumped = layout;
     let layout = settled.as_ref().unwrap_or(layout);
     let mut b = Builder {
         layout,
+        dumped,
         opts,
         names: Names {
             layout,
@@ -1215,6 +1217,8 @@ pub fn build(layout: &Layout, opts: &Options, mapping: &Mapping) -> Built {
 
 pub(crate) struct Builder<'a> {
     pub(crate) layout: &'a Layout,
+    /// The layout as the dump has it, before load/elsewhere.rs settled it.
+    pub(crate) dumped: &'a Layout,
     pub(crate) opts: &'a Options,
     pub(crate) names: Names<'a>,
     pub(crate) problems: Vec<String>,

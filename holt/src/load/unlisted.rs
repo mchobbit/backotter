@@ -847,7 +847,10 @@ impl Builder<'_> {
 
     /// U, WHAT the filesystem it is, mounted at FIRST already: left out of
     /// the restore at its own path, unless something of ALL or HAVE is
-    /// mounted below it (restored through it, so it can't be).
+    /// mounted below it (restored through it, so it can't be).  Where
+    /// another mount hid it at FIRST, that gets what was seen there instead,
+    /// and load/covered.rs says so; where at its own path, what is left out
+    /// isn't its files.
     fn unlisted_twice(
         &mut self,
         u: &Unlisted,
@@ -856,24 +859,34 @@ impl Builder<'_> {
         all: &[Unlisted],
         have: &[String],
     ) {
-        if let Some(below) = all
+        let hid = |at: &str| self.hidden_by(at, &u.device, u.subvol.as_deref());
+        let below = all
             .iter()
             .map(|o| &o.path)
             .chain(have.iter())
-            .find(|p| **p != u.path && under_dir(p, &u.path))
-        {
-            self.notes.push(format!(
+            .find(|p| **p != u.path && under_dir(p, &u.path));
+        let note = match (below, hid(first), hid(&u.from)) {
+            (_, Some(_), None) | (Some(_), _, Some(_)) => None,
+            (Some(below), None, None) => Some(format!(
                 "{what} was mounted at {first} and at {} when backed up: restored at {first}, and its files at {} go into the filesystem below it as well, since {below} is mounted below it",
                 u.path, u.path
-            ));
-        } else {
-            self.notes.push(format!(
+            )),
+            (None, _, Some(c)) => Some(format!(
+                "WARNING: what the backup has under {} is left out of the restore: it is what was seen there, with {} mounted over {}, and not the files of {what}, which was hidden there and is mounted at {first} for the restore; restore it by hand afterwards",
+                u.path,
+                c.name(&self.layout.v),
+                c.over(&u.from)
+            )),
+            (None, None, None) => Some(format!(
                 "{what} was mounted at {first} and at {} when backed up: its files are restored at {first} only, {} left an empty directory (the restored system mounts it again where it wants it)",
                 u.path, u.path
-            ));
-            self.unlisted_globs
-                .push(format!("!{}/**", glob_literal(&u.path)));
-        }
+            )),
+        };
+        let left_out = below
+            .is_none()
+            .then(|| format!("!{}/**", glob_literal(&u.path)));
+        self.notes.extend(note);
+        self.unlisted_globs.extend(left_out);
     }
 
     /// The options of the mount stage's mount of U, made as TY: those of

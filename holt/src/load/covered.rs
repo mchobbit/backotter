@@ -16,6 +16,8 @@
 //!
 //! One that was hidden at one place, but read at another, is neither: it is
 //! mounted where it was read, and gets its own files (load/elsewhere.rs).
+//! Where it can't be, a `covering` says that it gets what was seen where it
+//! was hidden, and where the backup has its files.
 //!
 //! Of two lines for one place the later one is on top, as when the restored
 //! system boots; a ZFS dataset with that mountpoint is mounted after fstab's
@@ -593,7 +595,10 @@ impl Builder<'_> {
             && (super::unlisted::fstab_tree(v) || gnome);
         let unsaid = |p: &&Place<'_>| !(said && p.listed) || line(p, &|_| true);
         let mut all = places.iter();
-        let p = all.clone().find(|p| on(p).is_some()).or(all.find(unsaid))?;
+        let p = all.clone().find(|p| on(p).is_some()).or(all.find(unsaid));
+        let Some(p) = p else {
+            return self.swapped_note(places, tops);
+        };
         let Place {
             path, from, mount, ..
         } = p;
@@ -645,6 +650,49 @@ impl Builder<'_> {
             self.comes(e, !inner.is_empty(), with)
         );
         Some(self.covered_coded(e, "covering", text))
+    }
+
+    /// The note of a filesystem that the backup was read from at PLACES, while
+    /// the mount stage (TOPS) mounts it where another one hid it, so that it
+    /// gets what was seen there; None: it isn't so.  (load/elsewhere.rs has
+    /// it mounted where it was read, but for the places it names.)
+    fn swapped_note(&self, places: &[Place<'_>], tops: &Tops<'_>) -> Option<Note> {
+        let v = &self.layout.v;
+        let entries = v.arr_at(&["storage", "mounts"]);
+        let Place {
+            path, from, mount, ..
+        } = &places[0];
+        let its = |x: &Value| covered::identity(x) == covered::identity(mount);
+        let mut hidden = self.hidden.found.iter();
+        let (at, c) = hidden.find_map(|(i, c)| {
+            let at = trim(entries[*i].get_str("target")?);
+            let on = tops.get(at)?;
+            (its(&entries[*i]) && self.mounts_it(on, mount)).then_some((at, c))
+        })?;
+        let (shown, what) = self.subject(mount);
+        let (goes, by_hand) = if self.left_out(path) {
+            (
+                "leaves those out",
+                "restore them onto it by hand afterwards",
+            )
+        } else {
+            (
+                "puts those into the directory there",
+                "copy them onto it afterwards",
+            )
+        };
+        let clear = if c.device.is_some() || c.fstype == "zfs" {
+            "mount what hid it elsewhere instead"
+        } else {
+            "unmount what hid it"
+        };
+        let text = format!(
+            "{shown}: WARNING: {what} {}, and whatever the target holds there is erased: it was mounted at {from} when the dump was made, so the backup has its files under {path}, but the restore {goes}, and mounts it at {at}, where {} was mounted over {}: what was seen there goes onto it; to have its own on it again, {clear}, then dump and back up again before restoring onto that disk, or {by_hand}",
+            self.comes(mount, false, true),
+            c.name(v),
+            c.over(at)
+        );
+        Some(self.covered_coded(mount, "covering", text))
     }
 }
 

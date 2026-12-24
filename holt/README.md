@@ -606,7 +606,8 @@ fstab has at the two: every file goes back onto the filesystem that it
 came from.  The restored fstab stays the source's, so the restored system
 mounts it where fstab says.  Not at a place that the boot stage needs as
 fstab has it (/boot, /efi, /etc, /usr, /var and the like), nor one that
---reformat makes another type (`src/load/elsewhere.rs`).
+--reformat makes another type: a note says what goes where, and how to
+have its own files on it again (`src/load/elsewhere.rs`).
 
 On an ostree system (a dump with `boot.ostree`) the tree is fstab's, as on
 any other: the physical root at the target, with /boot, the ESP, /home and

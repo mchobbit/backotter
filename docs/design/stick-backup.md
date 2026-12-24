@@ -648,7 +648,9 @@ left them out and still ended "Done: the backup is checked" (audit
   load's plan (`raw_image_missing`, `lv_unread`), says it comes back EMPTY and
   asks y before ERASE, apart from the y for a `--accept-empty` given to it, so
   that a script's answer isn't taken for one it never gave; so an older "checked" backup without them can be
-  restored too.
+  restored too.  Not one whose layout has something on such a raw volume that
+  load would make (a LUKS container, say): load's plan refuses that, names no
+  volume to ask about, and says to dump and back up again (qubes.md).
 - **In use:** a raw volume with something of the installed system open on it (a
   holder in /sys, a btrfs, bcachefs or ZFS pool) always stops the run: its
   image, written back, would damage that.

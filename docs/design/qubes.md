@@ -758,13 +758,16 @@ references are to files and functions.
   first; a group no LV of which has extents on it (a PV of free space) or
   a ZFS pool any dump has (nothing on it, or ZFS shows nothing on its
   members), so take the PV out of the group first, or bko-holt can't
-  restore the pool. Not for a volume `--accept-empty` brings back empty,
-  the backup having no image of it: nothing is written under what load
-  makes on it then, and the files come back. But one that may be only a copy
-  of a device of that btrfs, or of that group's PV, stays refused, as load
-  would make the btrfs over both, or the group on the copy: where the dump
-  has another device with its superblock (the type and the UUID, and for a
-  btrfs the devid; `may_be_copy`), or doesn't say one of these. A thin
+  restore the pool. So too where the backup has no image of the volume,
+  with `--accept-empty` or without it (2026-12-24): nothing would be written
+  under what load makes there, but of an older dump's btrfs fstab may name
+  the raw device, which `mount` leaves out, and a plan can't say which parts
+  of a mounted btrfs, pool or group the backup has no files of. The refusal
+  is `raw_image_missing` then, one for each thing made on the volume: it
+  names the missing image and says that the source must be dumped and backed
+  up again (a ZFS pool's: that bko-holt can't restore it). Nothing offers
+  `--accept-empty` for such a volume: not load's words, and the problem has
+  no `lv`, which bko-stick-restore and bko-rescue go by. A thin
   snapshot of a mounted btrfs's device, idle, has its fsid and devid but
   isn't a device of it: storage.btrfs gives it an entry of its own
   (`copies_apart`: one sysfs doesn't list, mounted nowhere, with nothing
@@ -828,8 +831,10 @@ references are to files and functions.
   /.bko-holt`; a rustic before 0.12 refuses `--long` there and is asked
   without, for the names alone). An image missing, or of another size, is the problem
   `raw_image_missing`, and so is a listing that fails. `--accept-empty VG/LV`
-  answers a missing one (2026-12-22): the LV is made empty, as one nothing read
-  is, and it is refused for an image that is there; one stage alone that
+  answers a missing one (2026-12-22) of a volume that load makes nothing on
+  (`raw_stack_problems`, above, refuses the others): the LV is made empty, as
+  one nothing read is, and it is refused for an image that is there; one
+  stage alone that
   neither wipes, makes nor fills the LV (`--only format`, `mount`, `boot`,
   `close`) takes it without having looked. It doesn't answer an fstab line
   that names the LV where load makes that filesystem on another device and

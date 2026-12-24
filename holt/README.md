@@ -480,7 +480,9 @@ hand, then `--only boot`.
   volume's SHA-256 may go beside it (`path` and `.sha256`, as `sha256sum`
   prints it), which `load` then checks it by.  With `--repo`, `load`'s plan
   first looks for every image in the snapshot; `--accept-empty VG/LV` lets a
-  raw volume without one come back empty.  The rescue stick's backup makes
+  raw volume without one come back empty, but for one that load makes
+  something on (a LUKS container, LVM, md, ZFS, a btrfs over other devices
+  too), which must be dumped and backed up again.  The rescue stick's backup makes
   these images itself.
   Any other without a `from` (ABRoot's other root, the datasets of a ZFS
   boot environment that isn't booted) is mounted at `path` for the backup as

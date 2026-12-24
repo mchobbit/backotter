@@ -317,7 +317,8 @@ pub struct Problem {
     pub text: String,
     pub disk: Option<String>,
     /// `lv_unread`'s, and `raw_image_missing`'s for a raw volume: the LV, as
-    /// `VG/LV`, that `--accept-empty` takes.
+    /// `VG/LV`, that `--accept-empty` takes; none for one that load makes
+    /// something on, which has no way on.
     pub lv: Option<String>,
     /// The target disk it names (kernel name): a bystander's, for
     /// `BYSTANDER_CODES`.

@@ -405,8 +405,9 @@ bs2_load_args() {
 # -> 17193500672, their mode, owner and mtime the same).  Every other field and every
 # other type's line stay list_tree's.  (HoltTest2's illumos cells restore onto disks of
 # the source's sizes, so ht1-bsd.sh's own list_tree, which keys them, is left as it is.)
-BS2_LIST_ANY="find . ! -type d ! -type s -printf '%y %m %U %G %s %T@ %l %p\\n';"
-BS2_LIST_DEV="find . ! -type d ! -type s ! -type b ! -type c -printf '%y %m %U %G %s %T@ %l %p\\n'; find . \\( -type b -o -type c \\) -printf '%y %m %U %G - %T@ %l %p\\n';"
+# A find that fails says so in the listing (HT1-LIST-ERR), the devices' too.
+BS2_LIST_ANY="find . ! -type d ! -type s -printf '%y %m %U %G %s %T@ %l %p\\n' || e=1;"
+BS2_LIST_DEV="find . ! -type d ! -type s ! -type b ! -type c -printf '%y %m %U %G %s %T@ %l %p\\n' || e=1; find . \\( -type b -o -type c \\) -printf '%y %m %U %G - %T@ %l %p\\n' || e=1;"
 bs2_list_tree() { # DIR
     local c; c=$(bs2_plain_list_tree "$1")
     printf '%s\n' "${c/"$BS2_LIST_ANY"/"$BS2_LIST_DEV"}"

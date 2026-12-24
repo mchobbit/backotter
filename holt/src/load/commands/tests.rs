@@ -2427,6 +2427,317 @@ fn mkfs_xfs_small_ones_behind_the_test_variables() {
     );
 }
 
+/// One allocation group bigger than its filesystem (`xfs_group_past_fs`,
+/// the user's decision of 2026-12-23) is made the filesystem's size:
+/// agsize= is size=, to the byte, behind fstests' variables as every XFS of
+/// one group is (mkfs.xfs 6.13.0 refuses one group without them, whatever
+/// its log: "Filesystem must have at least 2 superblocks for redundancy!").
+/// More groups than one, or none named, keep the dump's AG size (sizes.rs
+/// refuses them), and an XFS of more groups is made as before.
+#[test]
+fn mkfs_xfs_makes_one_group_bigger_than_its_filesystem_its_size() {
+    // chimera's 13 GiB root as COUNT groups of AG blocks each.
+    let xfs = |count: &str, ag: u64| {
+        crate::json::parse(&format!(
+            r#"{{"block_size":4096,"blocks":3407616,"ag_count":{count},"ag_blocks":{ag},"log_blocks":16384,"stripe_unit":0,"stripe_width":0}}"#
+        ))
+        .unwrap()
+    };
+    let env = ["env", "TEST_DIR=1", "TEST_DEV=1", "QA_CHECK_FS=xfs", "mkfs.xfs"];
+    let data = |a: &[String]| {
+        let i = a.iter().position(|w| w == "-d").expect("-d");
+        a[i + 1].clone()
+    };
+    // One group of 14 GiB: made one of the filesystem's 13 GiB, exactly.
+    let past = xfs("1", 3_670_016);
+    assert_eq!(xfs_group_past_fs(&past), Some((3_670_016, 3_407_616, 4096)));
+    let a = mkfs_xfs("/dev/x", &past, None);
+    assert_eq!(a[..5], env, "{a:?}");
+    assert_eq!(data(&a), "size=13957595136,agsize=13957595136");
+    // So it is the command of one group the filesystem's own size; a
+    // count spelled as text is the same count.
+    assert_eq!(xfs_group_past_fs(&xfs("1", 3_407_616)), None);
+    assert_eq!(mkfs_xfs("/dev/x", &xfs("1", 3_407_616), None), a);
+    assert_eq!(mkfs_xfs("/dev/x", &xfs(r#""1""#, 3_670_016), None), a);
+    // Its log elsewhere: one group still needs the variables.
+    assert_eq!(mkfs_xfs("/dev/x", &past, Some("/dev/y"))[..5], env);
+    // More groups than one, or none named: the dump's AG size, unclamped.
+    for count in ["4", "null"] {
+        let c = xfs(count, 3_670_016);
+        assert_eq!(xfs_group_past_fs(&c), None, "{count}");
+        assert_eq!(data(&mkfs_xfs("/dev/x", &c, None)), "size=13957595136,agsize=15032385536", "{count}");
+    }
+    // Its own four groups: as before, without the variables.
+    let a = mkfs_xfs("/dev/x", &xfs("4", 851_904), None);
+    assert_eq!(a[0], "mkfs.xfs", "{a:?}");
+    assert_eq!(data(&a), "size=13957595136,agsize=3489398784");
+    // agcount=1 alone (no sizes) is one group too; agcount=8 isn't.
+    let one = crate::json::parse(r#"{"block_size":4096,"ag_count":1}"#).unwrap();
+    let a = mkfs_xfs("/dev/x", &one, None);
+    assert!(a[..5] == env && data(&a) == "agcount=1", "{a:?}");
+}
+
+/// tests/fixtures/chimera-xfs-ag-past-fs.json: chimera's dump (the corpus's)
+/// with its root XFS, vda3, one 14 GiB allocation group over its 13 GiB, as
+/// a superblock whose dblocks was written smaller by hand gives it.  It is
+/// no problem; its plan makes the group the filesystem's size, with a note
+/// that names the source's 14 GiB, and is otherwise the plan of the same
+/// XFS as one group of its own size.  As four groups, or none named, it is
+/// refused as before.
+#[test]
+fn an_xfs_group_bigger_than_its_filesystem_is_made_its_size() {
+    let past = include_str!("../../../tests/fixtures/chimera-xfs-ag-past-fs.json");
+    let ag = r#""ag_blocks": 3670016"#;
+    assert_eq!(past.matches(ag).count(), 1);
+    assert!(crate::load::sizes::problems(&crate::json::parse(past).unwrap()).is_empty());
+    let b = built_from(past, &[]);
+    assert!(b.problems.is_empty(), "{:?}", b.problems);
+    let format = text(b.stage(Stage::Format));
+    let mkfs: Vec<&str> = format.lines().filter(|l| l.contains("mkfs.xfs")).collect();
+    assert_eq!(mkfs.len(), 1, "{format}");
+    assert!(
+        mkfs[0].starts_with("env TEST_DIR=1 TEST_DEV=1 QA_CHECK_FS=xfs mkfs.xfs ")
+            && mkfs[0].contains(" -d size=13957595136,agsize=13957595136 ")
+            && mkfs[0].ends_with(" /dev/vdb3"),
+        "{}",
+        mkfs[0]
+    );
+    let note = "vda3: its XFS is one allocation group of 14 GiB (3670016 blocks) in the dump, more than the filesystem itself, 13 GiB (3407616 blocks); mkfs.xfs makes no group bigger than its filesystem, so the group is made 13 GiB: the restored XFS's ag_blocks is 3407616, not the source's 3670016";
+    assert_eq!(b.notes.iter().filter(|n| *n == note).count(), 1, "{:?}", b.notes);
+    // One group the filesystem's own size: every stage the same, and the
+    // notes but that one.
+    let own = built_from(&past.replacen(ag, r#""ag_blocks": 3407616"#, 1), &[]);
+    let all = |b: &Built| b.stages.iter().map(|(s, c)| format!("{s:?}\n{}", text(c))).collect::<String>();
+    assert_eq!(all(&own), all(&b));
+    let others: Vec<&String> = b.notes.iter().filter(|n| *n != note).collect();
+    assert_eq!(own.notes.iter().collect::<Vec<_>>(), others);
+    // Four groups (chimera's own count), or none named: refused as before.
+    for count in [r#""ag_count": 4"#, r#""ag_count": null"#] {
+        let v = crate::json::parse(&past.replacen(r#""ag_count": 1"#, count, 1)).unwrap();
+        let p = crate::load::sizes::problems(&v);
+        assert_eq!(p.len(), 1, "{count}: {p:?}");
+        assert!(
+            p[0].starts_with("vda3: the dump's xfs has ag_blocks 3670016, more than its blocks 3407616: mkfs.xfs makes no such XFS"),
+            "{count}: {}",
+            p[0]
+        );
+    }
+}
+
+/// One group bigger than its filesystem is made its size only up to 1 TiB
+/// (`XFS_AG_MAX_BYTES`; F1 of the review of a2d4dc7c5): past it the
+/// superblock is damaged (the kernel's check refuses it), and mkfs.xfs
+/// would refuse the agsize after the wipe once the filesystem is 1 TiB or
+/// more.  Within it the filesystem, smaller, is an agsize mkfs.xfs takes:
+/// (2^40 - 1) >> the block size's log at most.
+#[test]
+fn an_xfs_group_past_1_tib_isnt_made_its_filesystems_size() {
+    let xfs = |b: u64, n: u64, ag: u64| {
+        crate::json::parse(&format!(
+            r#"{{"block_size":{b},"blocks":{n},"ag_count":1,"ag_blocks":{ag},"log_blocks":16384}}"#
+        ))
+        .unwrap()
+    };
+    let data = |a: &[String]| {
+        let i = a.iter().position(|w| w == "-d").expect("-d");
+        a[i + 1].clone()
+    };
+    for b in [1024, 4096, 65536] {
+        let tib = (1u64 << 40) / b;
+        // A group of 1 TiB exactly, over a filesystem a block short of it.
+        let c = xfs(b, tib - 1, tib);
+        assert_eq!(xfs_group_past_fs(&c), Some((tib, tib - 1, b)), "{b}");
+        assert_eq!(xfs_made(&c), Some(XfsMade { groups: 1, blocks: tib - 1, ag: tib - 1 }), "{b}");
+        let size = (tib - 1) * b;
+        assert_eq!(data(&mkfs_xfs("/dev/x", &c, None)), format!("size={size},agsize={size}"), "{b}");
+        // A block more: past 1 TiB, damaged, not made.
+        assert_eq!(xfs_group_past_fs(&xfs(b, tib - 1, tib + 1)), None, "{b}");
+        assert_eq!(xfs_made(&xfs(b, tib - 1, tib + 1)), None, "{b}");
+        // The two the review names: a filesystem of 1 TiB or more, and a
+        // 2 TiB group over 32 MiB.
+        assert_eq!(xfs_group_past_fs(&xfs(b, tib, tib + 256)), None, "{b}");
+        assert_eq!(xfs_group_past_fs(&xfs(b, (32 << 20) / b, 2 * tib)), None, "{b}");
+    }
+    // The most a superblock's be32 gives, at 4 KiB: 16 TiB.
+    assert_eq!(xfs_group_past_fs(&xfs(4096, 8192, u64::from(u32::MAX))), None);
+    // Not one either where the block size is past every product.
+    assert_eq!(xfs_group_past_fs(&xfs(u64::MAX, 1, 2)), None);
+}
+
+/// What mkfs.xfs makes of size= and agsize= (`xfs_made`; F3 of the review
+/// of a2d4dc7c5): a last group under 16 MiB, as `xfs_growfs` leaves, is left
+/// out, with its blocks (mkfs.xfs 6.13.0 and 6.18.0, at 1, 4 and 64 KiB).
+/// So one whole group and such a stub is one group, which mkfs.xfs makes
+/// only behind fstests' variables ("Filesystem must have at least 2
+/// superblocks for redundancy!" without them, after the wipe, for 1034 MiB
+/// in 1 GiB groups with a 64 MiB log): `mkfs_xfs` sets them only for its
+/// size or log, as before, and `xfs_one_group_left` names the rest, which
+/// the plan refuses.
+#[test]
+fn mkfs_xfs_leaves_out_a_last_group_under_16_mib_as_mkfs_xfs_does() {
+    let with_log = |n: u64, ag: u64, log: u64| {
+        crate::json::parse(&format!(
+            r#"{{"block_size":4096,"blocks":{n},"ag_count":{},"ag_blocks":{ag},"log_blocks":{log},"stripe_unit":0,"stripe_width":0}}"#,
+            n.div_ceil(ag)
+        ))
+        .unwrap()
+    };
+    let xfs = |n: u64, ag: u64| with_log(n, ag, 16384);
+    let made = |groups, blocks, ag| Some(XfsMade { groups, blocks, ag });
+    let gib = 262_144; // 1 GiB of 4 KiB blocks
+    // 1034 MiB: one group of 1024 MiB, which mkfs.xfs refuses without the
+    // variables, and nothing here sets them.
+    let one = xfs(gib + 2560, gib);
+    assert_eq!(xfs_made(&one), made(1, gib, gib));
+    assert_eq!(mkfs_xfs("/dev/x", &one, None)[0], "mkfs.xfs");
+    assert_eq!(xfs_one_group_left(&one, None), made(1, gib, gib));
+    // Its log on a device of its own: the same.
+    assert_eq!(xfs_one_group_left(&one, Some("/dev/y")), made(1, gib, gib));
+    // A log under 64 MiB sets them, and mkfs.xfs makes the one group.
+    let small = with_log(gib + 2560, gib, 2560);
+    let cmd = mkfs_xfs("/dev/x", &small, None);
+    assert_eq!(cmd[..5], ["env", "TEST_DIR=1", "TEST_DEV=1", "QA_CHECK_FS=xfs", "mkfs.xfs"], "{cmd:?}");
+    assert_eq!(xfs_one_group_left(&small, None), None);
+    // 2058 MiB: two of 1 GiB, 2048 MiB, made as before (no variables).
+    let two = xfs(2 * gib + 2560, gib);
+    assert_eq!(xfs_made(&two), made(2, 2 * gib, gib));
+    assert_eq!(mkfs_xfs("/dev/x", &two, None)[0], "mkfs.xfs");
+    assert_eq!(xfs_one_group_left(&two, None), None);
+    // 16 MiB exactly is a group; a block less isn't.
+    assert_eq!(xfs_made(&xfs(gib + 4096, gib)), made(2, gib + 4096, gib));
+    assert_eq!(xfs_made(&xfs(gib + 4095, gib)), made(1, gib, gib));
+    assert_eq!(mkfs_xfs("/dev/x", &xfs(gib + 4096, gib), None)[0], "mkfs.xfs");
+    assert_eq!(xfs_one_group_left(&xfs(gib + 4096, gib), None), None);
+    // One group bigger than its filesystem is made its size, behind them.
+    assert_eq!(xfs_one_group_left(&with_log(gib, 2 * gib, 16384), None), None);
+    // Whole groups, and the least growfs leaves (64 blocks).
+    assert_eq!(xfs_made(&xfs(4 * gib, gib)), made(4, 4 * gib, gib));
+    assert_eq!(xfs_made(&xfs(3 * gib + 64, gib)), made(3, 3 * gib, gib));
+    // At 1 KiB, 16 MiB is 16384 blocks.
+    let kib = |n: u64| crate::json::parse(&format!(r#"{{"block_size":1024,"blocks":{n},"ag_blocks":1048576}}"#)).unwrap();
+    assert_eq!(xfs_made(&kib(1_064_959)), made(1, 1_048_576, 1_048_576));
+    assert_eq!(xfs_made(&kib(1_064_960)), made(2, 1_064_960, 1_048_576));
+    // One group past its filesystem: made the filesystem's size.
+    let past = crate::json::parse(r#"{"block_size":4096,"blocks":4096,"ag_count":1,"ag_blocks":8192}"#).unwrap();
+    assert_eq!(xfs_made(&past), made(1, 4096, 4096));
+    // Nothing known of what mkfs.xfs makes: no sizes, or a group past more
+    // than one.
+    for c in [
+        r#"{"block_size":4096,"ag_count":1}"#,
+        r#"{"block_size":4096,"blocks":4096}"#,
+        r#"{"block_size":0,"blocks":4096,"ag_blocks":4096}"#,
+        r#"{"block_size":4096,"blocks":4096,"ag_count":2,"ag_blocks":8192}"#,
+    ] {
+        assert_eq!(xfs_made(&crate::json::parse(c).unwrap()), None, "{c}");
+    }
+}
+
+/// The room mkfs.xfs leaves an internal log (`xfs_log_room`; F2 of the
+/// review of a2d4dc7c5), against the figures mkfs.xfs 6.13.0 and 6.18.0
+/// gave (dry runs, and real runs for the short last group): the most each
+/// took, one more refused.
+#[test]
+fn xfs_log_room_is_mkfs_xfs_own() {
+    let room = |b: u64, sect: u64, inode: u64, feats: &str, n: u64, ag: u64, su: u64| {
+        let c = crate::json::parse(&format!(
+            r#"{{"block_size":{b},"sector_size":{sect},"inode_size":{inode},"blocks":{n},"ag_blocks":{ag},"stripe_unit":{su},"stripe_width":{},"features":[{feats}]}}"#,
+            2 * su
+        ))
+        .unwrap();
+        xfs_log_room(&c).expect("a room")
+    };
+    let v5 = r#""crc","finobt","reflink","sparse""#;
+    let rmap = r#""crc","finobt","rmapbt","reflink","sparse""#;
+    // One group of 16 MiB at 4 KiB, its log in group 0: "internal log size
+    // 4060 too large, must be less than 4053".
+    let r = room(4096, 512, 512, v5, 4096, 4096, 0);
+    assert_eq!((r.group, r.group_blocks, r.room), (0, 4096, 4053));
+    assert_eq!(room(4096, 512, 512, rmap, 4096, 4096, 0).room, 4052);
+    // A 1 MiB stripe unit: twice it for the root inode chunk ("must be less
+    // than 3573"); 256 KiB, 128 blocks of a 64 MiB group.
+    assert_eq!(room(4096, 512, 512, v5, 4096, 4096, 256).room, 3573);
+    assert_eq!(room(4096, 512, 512, v5, 16384, 16384, 64).room, 16245);
+    // 4 KiB sectors: 3 blocks more of headers ("max log size 4082" before
+    // the root chunk's 32).
+    assert_eq!(room(4096, 4096, 512, v5, 4096, 4096, 0).room, 4050);
+    // Bigger inodes, a bigger root chunk: 1024 and 2048 bytes in 32 MiB.
+    assert_eq!(room(4096, 512, 1024, v5, 8192, 8192, 0).room, 8117);
+    assert_eq!(room(4096, 512, 2048, v5, 8192, 8192, 0).room, 8053);
+    // In group 1 of 3 (64 MiB groups) or 2 of 4: no root chunk.
+    let r = room(4096, 512, 512, v5, 3 * 16384, 16384, 0);
+    assert_eq!((r.group, r.group_blocks, r.room, r.fits), (1, 16384, 16373, 16378));
+    assert_eq!(room(4096, 512, 512, rmap, 4 * 16384, 16384, 0).room, 16372);
+    // v4 (no crc): 256-byte inodes by default, and no btree roots more.
+    let v4 = |b: u64, n: u64, ag: u64| {
+        xfs_log_room(&crate::json::parse(&format!(r#"{{"block_size":{b},"blocks":{n},"ag_blocks":{ag}}}"#)).unwrap()).expect("a room").room
+    };
+    assert_eq!(v4(4096, 4096, 4096), 4071);
+    assert_eq!(v4(4096, 2 * 16384, 16384), 16375);
+    assert_eq!(v4(1024, 16384, 16384), 16310);
+    // 64 KiB blocks: 64 inodes of 1024 bytes are a block.
+    assert_eq!(room(65536, 512, 1024, r#""crc""#, 4096, 4096, 0).room, 4083);
+    assert_eq!(room(65536, 512, 1024, r#""crc""#, 3 * 4096, 4096, 0).room, 4087);
+    // The short last group of two holds the log: past its headers, 6
+    // blocks here (7 with rmapbt), mkfs.xfs fails writing it ("Metadata
+    // corruption detected ... xfs_agf").
+    let r = room(4096, 512, 512, v5, 16384 + 5120, 16384, 0);
+    assert_eq!((r.group, r.group_blocks, r.room, r.fits), (1, 5120, 16373, 5114));
+    assert_eq!(room(4096, 512, 512, rmap, 8192 + 4096, 8192, 0).fits, 4089);
+    // A group mkfs.xfs rounds to the stripe unit isn't the one it makes.
+    let c = crate::json::parse(r#"{"block_size":4096,"blocks":36000,"ag_blocks":12000,"stripe_unit":64,"stripe_width":128}"#).unwrap();
+    assert_eq!(xfs_log_room(&c), None);
+}
+
+/// tests/fixtures/chimera-xfs-ag-past-fs.json's root XFS, vda3 (13 GiB,
+/// 3407616 blocks), as one or two whole groups and a 10 MiB group after
+/// them, as `xfs_growfs` leaves it (F3 of the review of a2d4dc7c5): the plan
+/// says mkfs.xfs leaves that group out.  The one whole group left mkfs.xfs
+/// makes only behind fstests' variables: where its log under 64 MiB sets
+/// them, the plan says so; where nothing does, mkfs.xfs would refuse it
+/// after the wipe, and the plan refuses it (`xfs_short_last_group`).
+#[test]
+fn an_xfs_last_group_under_16_mib_is_said_to_be_left_out_or_refused() {
+    let past = include_str!("../../../tests/fixtures/chimera-xfs-ag-past-fs.json");
+    let with = |count: u64, ag: u64, log: u64| {
+        past.replacen(r#""ag_count": 1"#, &format!(r#""ag_count": {count}"#), 1)
+            .replacen(r#""ag_blocks": 3670016"#, &format!(r#""ag_blocks": {ag}"#), 1)
+            .replacen(r#""log_blocks": 16384"#, &format!(r#""log_blocks": {log}"#), 1)
+    };
+    let stub = "vda3: its XFS ends in an allocation group of 10 MiB (2560 blocks), under the 16 MiB mkfs.xfs makes a group of (xfs_growfs leaves one, growing or shrinking a filesystem in place); mkfs.xfs leaves it out";
+    for (count, ag, log, env, note) in [
+        (2, 3_405_056, 2560, true, "so the restored XFS is 13 GiB (3405056 blocks) in one group, not the source's 13 GiB (3407616 blocks) in 2 groups"),
+        (3, 1_702_528, 16384, false, "so the restored XFS is 13 GiB (3405056 blocks) in 2 groups, not the source's 13 GiB (3407616 blocks) in 3 groups"),
+    ] {
+        let json = with(count, ag, log);
+        assert!(crate::load::sizes::problems(&crate::json::parse(&json).unwrap()).is_empty(), "{count}");
+        let b = built_from(&json, &[]);
+        assert!(b.problems.is_empty(), "{count}: {:?}", b.problems);
+        let note = format!("{stub}, {note}");
+        assert_eq!(b.notes.iter().filter(|n| **n == note).count(), 1, "{count}: {:?}", b.notes);
+        let format = text(b.stage(Stage::Format));
+        let mkfs: Vec<&str> = format.lines().filter(|l| l.contains("mkfs.xfs")).collect();
+        assert_eq!(mkfs.len(), 1, "{format}");
+        assert_eq!(mkfs[0].starts_with("env TEST_DIR=1 TEST_DEV=1 QA_CHECK_FS=xfs mkfs.xfs "), env, "{}", mkfs[0]);
+        // The dump's size: mkfs.xfs leaves the group out itself.
+        assert!(mkfs[0].contains(&format!(" -d size=13957595136,agsize={} ", ag * 4096)), "{}", mkfs[0]);
+    }
+    // One whole group left, and its 64 MiB log sets no variables.
+    let b = built_from(&with(2, 3_405_056, 16384), &[]);
+    let coded = b.coded_problems();
+    let refused: Vec<_> = coded.iter().collect();
+    assert_eq!(refused.len(), 1, "{:?}", b.problems);
+    assert_eq!((refused[0].code, refused[0].str_field("what")), (ProblemCode::Unsupported, Some("xfs_short_last_group")));
+    assert_eq!(
+        refused[0].text,
+        format!("{stub}, and refuses the one group of 13 GiB (3405056 blocks) left (\"Filesystem must have at least 2 superblocks for redundancy!\") once the disk is wiped: bko-holt load can't make this XFS, so it can't restore this filesystem")
+    );
+    assert!(!b.notes.iter().any(|n| n.contains("mkfs.xfs leaves it out")), "{:?}", b.notes);
+    // A last group of 16 MiB is made: no note.
+    let b = built_from(&with(3, (3_407_616 - 4096) / 2, 16384), &[]);
+    assert!(b.problems.is_empty(), "{:?}", b.problems);
+    assert!(!b.notes.iter().any(|n| n.contains("mkfs.xfs leaves it out")), "{:?}", b.notes);
+}
+
 /// PCLinuxOS's ESP (mkfs.vfat of dosfstools 3.0.28) has a FAT of 571
 /// sectors, 8 to a cluster, which mkfs.fat 4.2 makes 576 without `-a`;
 /// every other ESP's FAT is whole clusters, and gets no `-a`.
@@ -19295,6 +19606,50 @@ fn a_kept_header_of_unread_metadata_needs_its_file() {
     }
 }
 
+/// J20: a kept header is hashed by the SHA-256 the dump kept, which its
+/// file is checked against, not by where the file is.  Planned from two
+/// directories (two temp trees, two bko-rescue sessions), the step that
+/// runs names the file in each, and `plan_sha256` is the same; another
+/// header, another hash.
+#[test]
+fn a_kept_header_is_hashed_by_its_sha256_not_its_path() {
+    let read = r#", "header_size": 16384, "keyslots_size": "8355840", "segments": [{"id": "0", "type": "crypt", "offset": "8388608", "size": "dynamic", "encryption": "aes-xts-plain64", "sector_size": 512, "integrity": null}], "keyslots": [], "tokens": [], "config_flags": []"#;
+    let (one, two) = (crate::testutil::TempDir::new("kept-hash-1"), crate::testutil::TempDir::new("kept-hash-2"));
+    let system = crate::load::target::System { disks: Vec::new(), mounts: Vec::new(), pools: Vec::new(), pvs: Vec::new(), devs: Vec::new(), swaps: Vec::new() };
+    let sys = crate::sys::Sys::new(one.path(), Box::new(crate::sys::FakeRunner::default()), true);
+    // The plan of the header BYTES kept in DIR: its hash, and its
+    // luksHeaderRestore.
+    let plan = |dir: &std::path::Path, bytes: &[u8]| {
+        let d = dir.to_str().unwrap();
+        let b = built_completed(&data_luks_kept(read, dir, bytes, false), &["--luks-header-dir", d, "--key-file", "data=/k/pw"]);
+        assert!(b.problems.is_empty(), "{:?}", b.problems);
+        let restore = b
+            .stages
+            .iter()
+            .flat_map(|(_, c)| c)
+            .find(|c| c.argv.get(1).is_some_and(|a| a == "luksHeaderRestore"))
+            .cloned()
+            .unwrap_or_else(|| panic!("no luksHeaderRestore: {}", every_command(&b)));
+        (crate::load::jsonout::plan_sha256(&b, &Mapping::default(), &system, &sys), restore)
+    };
+    let file = crate::luksheader::sample::backup(DATA_UUID, &kept_json(), true);
+    let (h1, r1) = plan(one.path(), &file);
+    let (h2, r2) = plan(two.path(), &file);
+    // What runs reads the file where it is.
+    for (r, dir) in [(&r1, &one), (&r2, &two)] {
+        let at = format!("{}/luks2-header-{DATA_UUID}.img", dir.path().display());
+        assert_eq!(r.argv, ["cryptsetup", "luksHeaderRestore", "--batch-mode", "/dev/vdb2", "--header-backup-file", at.as_str()]);
+    }
+    // The hash takes the header the dump kept.
+    let sha = format!("sha256:{}", crate::bytes::sha256_hex(&file));
+    assert_eq!(r1.planned_argv.as_ref().and_then(|a| a.last()), Some(&sha));
+    assert_eq!(r1.planned_argv, r2.planned_argv);
+    assert_eq!(h1, h2);
+    // Another header (its first copy's metadata damaged): another hash.
+    let other = crate::luksheader::sample::backup(DATA_UUID, &kept_json(), false);
+    assert_ne!(plan(two.path(), &other).0, h1);
+}
+
 /// The kept file's own metadata can't be read either: the coded refusal,
 /// which the flag turns into a container made anew, the header not written
 /// back.
@@ -21523,4 +21878,33 @@ fn fstab_view_options_are_a_problem() {
     );
     assert!(!text(b.stage(Stage::Mount)).contains("X-mount"));
     assert!(built_from(&j, &[]).problems.is_empty());
+}
+
+/// A volume group load can't count (sizes.rs `vg_impossible`), or one
+/// whose PV doesn't say where its extents start, is refused by
+/// `vg_metadata` with the field named, before any command is made: never a
+/// size of 0 or a wrapped one in the group's metadata (the review of og2
+/// 322f48a8244e45ed's fix).
+#[test]
+fn volume_group_sizes_that_cannot_be_are_refused() {
+    let vg = crate::probe::lvm::sample::thin_vg().compact();
+    let v = |vg: &str| crate::json::parse(vg).unwrap();
+    assert!(vg_metadata(&v(&vg)).is_ok());
+    // VG with its first K set TO.
+    let set = |k: &str, to: &str| {
+        let key = format!("\"{k}\":");
+        let at = vg.find(&key).unwrap() + key.len();
+        let end = at + vg[at..].find([',', '}']).unwrap();
+        format!("{}{to}{}", &vg[..at], &vg[end..])
+    };
+    let no_ext = v(&set("extent_size_bytes", "null"));
+    assert_eq!(vg_metadata(&no_ext).unwrap_err(), "no extent size");
+    let e = thin_of(&no_ext).unwrap_err();
+    assert!(e.contains("extent size (extent_size_bytes), so the size of "), "{e}");
+    let no_start = v(&set("pe_start_bytes", "null"));
+    let e = vg_metadata(&no_start).unwrap_err();
+    assert!(e.starts_with("the dump doesn't give where ") && e.ends_with("'s extents start (pe_start_bytes)"), "{e}");
+    assert!(thin_of(&no_start).is_ok());
+    let e = vg_metadata(&v(&set("pe_count", &u64::MAX.to_string()))).unwrap_err();
+    assert!(e.contains("pe_count of ") && e.contains(" past 2^64 bytes"), "{e}");
 }

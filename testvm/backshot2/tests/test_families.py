@@ -6,7 +6,9 @@ corpus dump."""
 
 import json
 import os
+import tempfile
 import unittest
+from unittest import mock
 
 import corpus_cases as K
 from bs2lib import case as C, dumpx, edits as E, families as F, rules, tables
@@ -259,6 +261,54 @@ class TestRegistry(unittest.TestCase):
         self.assertEqual(h.weights(d, {"a": 1}), {"a": 1})
         self.assertIsNone(h.recipe(d))
         self.assertEqual(h.tier0, "plan")
+
+
+class TestShared(unittest.TestCase):
+    """corpus_cases.py's two savings change nothing that is tested."""
+
+    def containers(self, v, seen):
+        if isinstance(v, (dict, list)) and id(v) not in seen:
+            seen[id(v)] = v
+            for x in (v.values() if isinstance(v, dict) else v):
+                self.containers(x, seen)
+        return seen
+
+    def test_the_real_clone_and_the_quick_one(self):
+        """dumpx.clone() (CLONE) and what stands in for it here: both a whole copy, equal, typed
+        and ordered alike, that shares no dict or list with the dump."""
+        for g in K.guests():
+            d = K.dump(g)
+            mine = self.containers(d, {})
+            text = json.dumps(d)
+            for f in (K.CLONE, K.quick_clone):
+                x = f(d)
+                self.assertEqual(json.dumps(x), text, g)
+                self.assertFalse(set(self.containers(x, {})) & set(mine), g)
+        # What a dump holds twice, a copy holds twice too (edits write one record through either).
+        one = {"a": [1]}
+        for f in (K.CLONE, K.quick_clone):
+            x = f({"p": one, "q": [one]})
+            self.assertIs(x["p"], x["q"][0])
+            self.assertIsNot(x["p"], one)
+
+    def test_once(self):
+        """BS2_TEST_CASES: drawn once, read back equal; a draw that raises is kept by nobody."""
+        with tempfile.TemporaryDirectory() as t, mock.patch.dict(os.environ, BS2_TEST_CASES=t):
+            drawn = []
+
+            def draw():
+                drawn.append(1)
+                return ({"seed": 0, "edits": [1.5, None]},)
+
+            def bad():
+                raise ValueError("no")
+            self.assertRaises(ValueError, K.once, "x", bad)
+            self.assertEqual([K.once("x", draw) for _ in range(3)], [({"seed": 0, "edits": [1.5, None]},)] * 3)
+            self.assertEqual(len(drawn), 1)
+            self.assertEqual(K.once("y", lambda: 2), 2)
+        with mock.patch.dict(os.environ):
+            os.environ.pop("BS2_TEST_CASES", None)
+            self.assertEqual([K.once("x", lambda: 3), K.once("x", lambda: 4)], [3, 4])
 
 
 class TestGolden(unittest.TestCase):

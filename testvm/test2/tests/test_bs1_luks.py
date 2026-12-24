@@ -593,7 +593,9 @@ class AdoptZfsKeystore(Tmp):
         exe(self.bin / "blkid", "#!/bin/sh\necho mybig512\n")
         exe(self.bin / "cryptsetup", f'#!/bin/sh\necho "$@" >>"{t}/cryptsetup-calls"\nexit 0\n')
         exe(self.bin / "modinfo", "#!/bin/sh\nexit 1\n")
-        exe(self.bin / "sleep", "#!/bin/sh\nexit 0\n")
+        # bs1-luks sleeps after the stamp its new images must be newer than: the fake one lets the
+        # file clock's tick (up to 10 ms) pass, or a fake remake is as old as the stamp.
+        exe(self.bin / "sleep", f"#!/bin/sh\nexec {shutil.which('sleep')} 0.02\n")
         # GNU readlink -f follows the zvol's link to /dev/zd0 whether it is
         # there or not; macOS's doesn't.
         exe(self.bin / "readlink", '#!/usr/bin/env python3\nimport os, sys\na = sys.argv[1:]\nprint(os.path.realpath(a[1]) if a[0] == "-f" else os.readlink(a[0]))\n')
@@ -957,7 +959,9 @@ class AdoptR(Tmp):
         exe(self.bin / "blkid", "#!/bin/sh\necho mybig512\n")
         exe(self.bin / "cryptsetup", f'#!/bin/sh\necho "$@" >>"{t}/cryptsetup-calls"\nexit 0\n')
         exe(self.bin / "modinfo", "#!/bin/sh\nexit 1\n")
-        exe(self.bin / "sleep", "#!/bin/sh\nexit 0\n")
+        # bs1-luks sleeps after the stamp its new images must be newer than: the fake one lets the
+        # file clock's tick (up to 10 ms) pass, or a fake remake is as old as the stamp.
+        exe(self.bin / "sleep", f"#!/bin/sh\nexec {shutil.which('sleep')} 0.02\n")
         # grub-mkconfig: a linux line per kernel, with /etc/default/grub's
         # GRUB_CMDLINE_LINUX (sourced, as grub-mkconfig does).
         exe(self.bin / "grub-mkconfig", textwrap.dedent(f"""\
@@ -2786,7 +2790,9 @@ class AdoptD(Tmp):
         exe(self.bin / "blkid", "#!/bin/sh\necho mybig512\n")
         exe(self.bin / "cryptsetup", "#!/bin/sh\nexit 0\n")
         exe(self.bin / "modinfo", "#!/bin/sh\nexit 1\n")
-        exe(self.bin / "sleep", "#!/bin/sh\nexit 0\n")
+        # bs1-luks sleeps after the stamp its new images must be newer than: the fake one lets the
+        # file clock's tick (up to 10 ms) pass, or a fake remake is as old as the stamp.
+        exe(self.bin / "sleep", f"#!/bin/sh\nexec {shutil.which('sleep')} 0.02\n")
         # The remade image: BackShot1's keyscript and record only when the
         # cryptroot hook would copy them (an early volume's line has it).
         rel = str(t).lstrip("/")

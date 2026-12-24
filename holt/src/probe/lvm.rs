@@ -484,6 +484,9 @@ pub fn vg_summary(cfg: &Value) -> Option<Value> {
         .iter()
         .find(|(_, v)| v.get("id").is_some() && v.get("seqno").is_some())?;
     let u = |v: &Value, k: &str| v.get(k).and_then(Value::as_u64);
+    // A size in bytes, unknown (null) when it doesn't fit: the numbers come
+    // off the disk, and load would write a wrapped one into the VG.
+    let bytes = |sectors: Option<u64>| sectors.and_then(|s| s.checked_mul(512));
     let extent_sectors = u(vg, "extent_size").unwrap_or(0);
     let mut pvs = Vec::new();
     if let Some(Value::Obj(list)) = vg.get("physical_volumes") {
@@ -496,8 +499,8 @@ pub fn vg_summary(cfg: &Value) -> Option<Value> {
                         "device_hint",
                         pv.get("device").cloned().unwrap_or(Value::Null),
                     )
-                    .set("dev_size_bytes", u(pv, "dev_size").map(|s| s * 512))
-                    .set("pe_start_bytes", u(pv, "pe_start").map(|s| s * 512))
+                    .set("dev_size_bytes", bytes(u(pv, "dev_size")))
+                    .set("pe_start_bytes", bytes(u(pv, "pe_start")))
                     .set("pe_count", u(pv, "pe_count"))
                     .set(
                         "status",
@@ -511,10 +514,11 @@ pub fn vg_summary(cfg: &Value) -> Option<Value> {
     if let Some(Value::Obj(list)) = vg.get("logical_volumes") {
         for (ln, lv) in list {
             let mut segs = Vec::new();
-            let mut extents = 0;
+            let mut extents = Some(0u64);
             for (k, seg) in lv.as_object().into_iter().flatten() {
                 if k.starts_with("segment") && seg.as_object().is_some() {
-                    extents += u(seg, "extent_count").unwrap_or(0);
+                    let n = u(seg, "extent_count").unwrap_or(0);
+                    extents = extents.and_then(|e| e.checked_add(n));
                     segs.push(seg.clone());
                 }
             }
@@ -530,7 +534,10 @@ pub fn vg_summary(cfg: &Value) -> Option<Value> {
                         "flags",
                         lv.get("flags").cloned().unwrap_or(Value::Arr(vec![])),
                     )
-                    .set("size_bytes", extents * extent_sectors * 512)
+                    .set(
+                        "size_bytes",
+                        bytes(extents.and_then(|e| e.checked_mul(extent_sectors))),
+                    )
                     .set(
                         "creation_host",
                         lv.get("creation_host").cloned().unwrap_or(Value::Null),
@@ -574,7 +581,7 @@ pub fn vg_summary(cfg: &Value) -> Option<Value> {
                     .filter(|t| t.as_array().is_some_and(|a| !a.is_empty()))
                     .cloned(),
             )
-            .set("extent_size_bytes", extent_sectors * 512)
+            .set("extent_size_bytes", bytes(Some(extent_sectors)))
             .set("max_lv", u(vg, "max_lv"))
             .set("max_pv", u(vg, "max_pv"))
             .set("metadata_copies", u(vg, "metadata_copies"))
@@ -1373,7 +1380,6 @@ mod tests {
     /// The other sizes `vg_summary` works out (og2 322f48a8244e45ed's
     /// sweep): one past a u64 is unknown, never a wrapped number.
     #[test]
-    #[ignore = "og2 322f48a8244e45ed: a VG's sizes past u64 wrap in a release build; the fix changes output"]
     fn sizes_past_u64_are_unknown() {
         let vg = |from: &str, to: &str| {
             assert_eq!(sample::METADATA.matches(from).count(), 1, "{from}");

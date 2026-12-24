@@ -92,6 +92,7 @@ class Plan(unittest.TestCase):
                 mock.patch.dict(B.LISTED, clear=True), mock.patch.dict(B.CEILINGS, clear=True), \
                 mock.patch.dict(B.SCRATCH, clear=True), mock.patch.dict(B.COUNTS, {"sweep": AR.T0}), \
                 mock.patch.object(B, "rooms_of", lambda so: {h: {"free": 500 << 30, "sources": {}} for h in so}), \
+                mock.patch.object(RM, "growth", K.growth), \
                 contextlib.redirect_stdout(out), contextlib.redirect_stderr(err):
             B.all_plan()
         t = out.getvalue()

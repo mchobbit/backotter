@@ -166,6 +166,11 @@ FAIL unit tests (tests/test_*.py, testvm/og2/tests/test_*.py) (940.2 s): FAILED 
             self.assertEqual((o.verdict, o.fails), ("FAIL", want))
         self.assertEqual(o.needs, {"t2-self-test": "FAIL", "drive-self-test": "FAIL"})
 
+    def test_a_process_that_draws_the_cases_is_named(self):
+        fail = "     FAIL    12.0 s BackShot2's cases 2/4: exit 1\n"
+        o = self.tell((1, self.THEN.replace("FAIL unit tests", fail + "FAIL unit tests", 1)), (0, "self-test: all ok\n"))
+        self.assertIn("BackShot2's cases 2/4: exit 1, no test named", o.fails)
+
     def test_a_run_cut_off_says_so_and_what_had_failed(self):
         o = self.tell((124, "     FAIL    63.4 s test_batch_e2e.py: exit 1\n"), (0, "self-test: all ok\n"))
         self.assertEqual(len(o.fails), 3)

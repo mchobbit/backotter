@@ -15,8 +15,9 @@ NAMED = 20              # a row's fails (ledger.REASONS_MAX)
 UNUSUAL = "unusual skips"
 BAD = (("failures", "FAIL"), ("errors", "ERROR"), ("unexpected", "UNEXPECTED SUCCESS"))
 # A failed test file's line in t2 self-test's output: "     test_x.py: exit 1", or, told as it
-# ends, "     FAIL    12.3 s (CPU 9.8 s) test_x.py: exit 1".
-FILE = re.compile(r"^ {5}(?:FAIL +[\d.]+ s (?:\(CPU [\d.]+ s\) )?)?(\S+\.py)( \(alone: .*?\))?: exit (-?\d+)")
+# ends, "     FAIL    12.3 s (CPU 9.8 s) test_x.py: exit 1".  A process that draws the tests' cases
+# (t2's UNIT_WARM) has a line of its own.
+FILE = re.compile(r"^ {5}(?:FAIL +[\d.]+ s (?:\(CPU [\d.]+ s\) )?)?(\S+\.py|BackShot2's cases \d+/\d+)( \(alone: .*?\))?: exit (-?\d+)")
 WALL = re.compile(r" \([\d.]+ s\)(?=: )")
 # Skips to expect: what is asked for by hand or doesn't apply, and what a Mac hasn't (a test for the
 # farm's hosts).  Another reason (no bash 4, no bko-rescue built) is a test that this controller

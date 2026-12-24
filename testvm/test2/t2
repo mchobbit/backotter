@@ -685,7 +685,7 @@ def guest_tool(name):
     return cmd
 
 
-UNIT_JOBS = 6   # test files at once (T2_SELFTEST_JOBS): 688 s one after another, test_plan's ~120 s the floor
+UNIT_JOBS = 6   # test files at once on a busy machine; unit_jobs() takes more when its CPUs are free
 UNIT_COUNTS = ("failures", "errors", "skipped", "expected failures", "unexpected successes")
 # Tests that run after the pool, alone, one entry at a time (a file's module, or a test
 # class or test in it): their wall-clock asserts guard speed, so they need the CPU to
@@ -707,6 +707,14 @@ UNIT_DIRS = (os.path.join(HERE, "tests"), os.path.join(CHECKOUT, "testvm", "back
              os.path.join(CHECKOUT, "testvm", "ottergrind", "tests"))
 # A test file no dir's test_*.py takes in, in the same pool: judge.py's own.
 UNIT_FILES = (os.path.join(CHECKOUT, "testvm", "holttest1d", "judge-test.py"),)
+# The longest files, longest first: they start first, so that none of them runs on alone at
+# the end.  An order only: a file not named here follows, the biggest first.
+UNIT_FIRST = ("test_families.py", "test_family_content.py", "test_bs2_reformat.py", "test_bs1_d7.py", "test_family_redox.py")
+# Before the files, in the same pool: BackShot2's cases over its corpus, drawn once, by
+# UNIT_WARM processes, into a directory of this self-test's own (corpus_cases.py once());
+# its test files, each a process, drew the same 34,500 cases each for itself.
+WARM = os.path.join(CHECKOUT, "testvm", "backshot2", "tests", "corpus_cases.py")
+UNIT_WARM = 4
 # One test file, by unittest's loader: "pool" leaves out the ids given (and what is under
 # them), "alone" runs only those, and fails when one names no test.  It prints what
 # python -m unittest prints.
@@ -754,6 +762,9 @@ if mode == "alone":
 else:
     pick = [t for t in every if not any(hit(t.id(), s) for s in sel)]
 r = unittest.TextTestRunner().run(unittest.TestSuite(pick))
+import resource
+u = [resource.getrusage(w) for w in (resource.RUSAGE_SELF, resource.RUSAGE_CHILDREN)]
+print("CPU %.1f s" % sum(x.ru_utime + x.ru_stime for x in u), file=sys.stderr)
 sys.exit(0 if r.wasSuccessful() else 1)
 """
 
@@ -778,42 +789,65 @@ def unit_summary(texts):
     return ("FAILED" if bad else "OK") + (f" ({parts})" if parts else "")
 
 
-def selftest_jobs(jobs=None):
-    """How many test files (and, after them, steps) t2 self-test runs at once: JOBS, else
-    T2_SELFTEST_JOBS, else UNIT_JOBS; at least 1, at most the CPUs."""
-    if jobs is None:
-        try:
-            jobs = int(os.environ.get("T2_SELFTEST_JOBS") or UNIT_JOBS)
-        except ValueError:
-            jobs = UNIT_JOBS
-    return max(1, min(jobs, os.cpu_count() or 1))
+def unit_jobs():
+    """How many test files run at once: T2_SELFTEST_JOBS, else the CPUs the machine's load
+    leaves free, at least UNIT_JOBS; never more than its CPUs."""
+    cpus = os.cpu_count() or 1
+    try:
+        return max(1, min(int(os.environ.get("T2_SELFTEST_JOBS") or ""), cpus))
+    except ValueError:
+        pass
+    try:
+        load = os.getloadavg()[0]
+    except OSError:
+        load = cpus
+    return max(1, min(cpus, max(UNIT_JOBS, int(cpus - load))))
 
 
-def unit_tests(py, env, tests=None, jobs=None, serial=None, files=None):
+class UnitStopped(Exception):
+    """unit_tests was told to stop (a TERM): .running is [(name, seconds so far)], the longest first."""
+
+    def __init__(self, running):
+        super().__init__("stopped")
+        self.running = running
+
+
+def unit_tests(py, env, tests=None, jobs=None, serial=None, files=None, ended=None, warm=None):
     """Each test_*.py of TESTS (a dir, or several: UNIT_DIRS for the real ones) in a process of
-    its own, JOBS at once (never more than the Mac's CPUs), one pool over every dir's files, the
-    biggest first (the slow ones, test_plan's ~120 s, don't start last), each with a TMPDIR of
-    its own (removed after), less SERIAL's tests (UNIT_SERIAL for the real dirs, none for
-    another TESTS; they name the first dir's files), and with them FILES, more test files by
-    path (UNIT_FILES for the real dirs, none for another TESTS); then each file's SERIAL tests alone, one
-    file after another, in a process and TMPDIR of their own.  [(name, rc, output, wall_s)]:
-    the files in order (the first dir's named "test_x.py", another's by its path, under the
-    checkout relative to it), then the alone runs, named "test_x.py (alone: test_x.C)".
+    its own, JOBS at once (unit_jobs(); never more than the Mac's CPUs), one pool over every
+    dir's files, UNIT_FIRST's first, then the biggest (the slow ones don't start last), each
+    with a TMPDIR of its own (removed after), less SERIAL's tests (UNIT_SERIAL for the real
+    dirs, none for another TESTS; they name the first dir's files), and with them FILES, more
+    test files by path (UNIT_FILES for the real dirs, none for another TESTS); then each file's
+    SERIAL tests alone, one file after another, in a process and TMPDIR of their own.  [(name, rc,
+    output, wall_s)]: the files in order (the first dir's named "test_x.py", another's by its
+    path, under the checkout relative to it), then the alone runs, named "test_x.py (alone:
+    test_x.C)".  ENDED(name, rc, output, wall_s) is called as each ends, one at a time.
+    WARM (UNIT_WARM for the real dirs, else 0): so many processes draw BackShot2's cases
+    first; only a failed one is in the result.
+    On a TERM (the gate's limit): nothing more starts, the running files get a TERM, and
+    UnitStopped names them.  On a Ctrl-C, or an error in a file's own run, the same, and that
+    goes on up.
     Nothing runs twice and any nonzero exit is the caller's FAIL.  The files share no temp or
-    fixture state: each makes its own temporary roots (tempfile, under its TMPDIR) and reads
-    the fixtures only."""
+    fixture state but those cases: each makes its own temporary roots (tempfile, under its
+    TMPDIR) and reads the fixtures only."""
     import shutil
+    import signal
     import tempfile
+    import threading
     from concurrent.futures import ThreadPoolExecutor
     if serial is None:
         serial = UNIT_SERIAL if tests is None else ()
     if files is None:
         files = UNIT_FILES if tests is None else ()
+    if warm is None:
+        warm = UNIT_WARM if tests is None and os.path.isfile(WARM) else 0
     dirs = (tests,) if isinstance(tests, str) else tuple(tests or UNIT_DIRS)
-    jobs = selftest_jobs(jobs)
+    jobs = unit_jobs() if jobs is None else max(1, min(jobs, os.cpu_count() or 1))
     alone = {}
     for s in serial:
         alone.setdefault(s.split(".", 1)[0] + ".py", []).append(s)
+    lock, running, stopped = threading.Lock(), {}, []     # running: {name: (process, start)}
 
     def label_of(d, name):
         if d == dirs[0]:
@@ -822,15 +856,69 @@ def unit_tests(py, env, tests=None, jobs=None, serial=None, files=None):
         rel = os.path.relpath(os.path.realpath(p), os.path.realpath(CHECKOUT))
         return p if rel.startswith("..") else rel
 
-    def one(d, name, mode, label, sel):
-        tmp = tempfile.mkdtemp(prefix="t2-selftest-" + name[:-3] + "-")
+    def process(label, stem, argv):
+        tmp = tempfile.mkdtemp(prefix="t2-selftest-" + stem + "-")
         t0 = time.time()
         try:
-            r = subprocess.run([py, "-B", "-c", UNIT_RUNNER, d, name, mode] + sel, cwd=CHECKOUT,
-                               capture_output=True, text=True, env=dict(env, TMPDIR=tmp))
-            return label, r.returncode, r.stdout + r.stderr, time.time() - t0
+            with lock:
+                if stopped:
+                    return label, 143, "not started: the self-test was stopped\n", 0.0
+                p = subprocess.Popen(argv, cwd=CHECKOUT, stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True,
+                                     env=dict(env, TMPDIR=tmp))
+                running[label] = (p, t0)
+                if stopped:     # (stop() came between the two)
+                    p.terminate()
+            end = None
+            try:
+                while True:
+                    try:
+                        o, e = p.communicate(timeout=1)
+                        break
+                    except subprocess.TimeoutExpired:
+                        if not stopped:
+                            continue
+                    # Stopped: its own children may hold its pipes for as long as they like.
+                    end = end or time.time() + 10
+                    if p.poll() is not None:
+                        o, e = "", ""
+                        p.stdout.close()
+                        p.stderr.close()
+                        break
+                    if time.time() > end:
+                        p.kill()
+            except BaseException:
+                # A Ctrl-C on the main thread (an alone run): the file ends with t2, as
+                # subprocess.run ends its child.
+                p.kill()
+                raise
+            # A TERM to t2's whole process group (the gate's limit, HostIO.local) ends the
+            # file as it reaches t2: a moment for t2's own handler (stop(), on the main
+            # thread), so that the file is named among those still running, not told as one
+            # that failed with exit -15.
+            if p.returncode == -signal.SIGTERM:
+                wait = time.time() + 1
+                while not stopped and time.time() < wait:
+                    time.sleep(0.01)
+            r = (label, p.returncode, o + e, time.time() - t0)
+            with lock:
+                running.pop(label, None)
+                if ended and not stopped:
+                    ended(*r)
+            return r
         finally:
             shutil.rmtree(tmp, ignore_errors=True)
+
+    def one(d, name, mode, label, sel):
+        return process(label, name[:-3], [py, "-B", "-c", UNIT_RUNNER, d, name, mode] + sel)
+
+    def stop(*_):
+        # (No LOCK: this is the main thread, which may hold it.  What another thread starts
+        # meanwhile it stops itself: process().)
+        if not stopped:
+            now = time.time()
+            stopped.append(sorted(((n, now - t) for n, (_, t) in list(running.items())), key=lambda x: -x[1]))
+        for p, _ in list(running.values()):
+            p.terminate()
     first = sorted(os.path.basename(f) for f in glob.glob(os.path.join(dirs[0], "test_*.py")))
     pool = []     # [(dir, name, its SERIAL)]
     for d in dirs:
@@ -839,16 +927,47 @@ def unit_tests(py, env, tests=None, jobs=None, serial=None, files=None):
             if n[:-3] not in sel:     # a whole file listed: alone only
                 pool.append((d, n, sel))
     pool += [(*os.path.split(f), []) for f in files]
-    big = sorted(pool, key=lambda x: (-os.path.getsize(os.path.join(x[0], x[1])), x[1], x[0]))
-    with ThreadPoolExecutor(jobs) as ex:
-        done = {r[0]: r for r in ex.map(lambda x: one(x[0], x[1], "pool", label_of(x[0], x[1]), x[2]), big)}
-    out = [done[label_of(d, n)] for d, n, _ in pool]
-    for n in sorted(alone):
-        label = f"{n} (alone: {', '.join(alone[n])})"
-        if n in first:
-            out.append(one(dirs[0], n, "alone", label, alone[n]))
-        else:
-            out.append((label, 2, f"UNIT_SERIAL names {n}, which {dirs[0]} lacks\n", 0.0))
+    rank = {n: i for i, n in enumerate(UNIT_FIRST)}
+    big = sorted(pool, key=lambda x: (rank.get(x[1], len(rank)), -os.path.getsize(os.path.join(x[0], x[1])), x[1], x[0]))
+    old = signal.signal(signal.SIGTERM, stop) if threading.current_thread() is threading.main_thread() else None
+    cases = tempfile.mkdtemp(prefix="t2-selftest-cases-") if warm else None
+    if cases:
+        env = dict(env, BS2_TEST_CASES=cases)
+    try:
+        with ThreadPoolExecutor(jobs) as ex:
+            warming, todo = [], []
+            try:
+                warming = [ex.submit(process, f"BackShot2's cases {i + 1}/{warm}", "cases",
+                                     [py, "-B", WARM, "warm", str(i), str(warm)]) for i in range(warm)]
+                todo = [ex.submit(one, x[0], x[1], "pool", label_of(x[0], x[1]), x[2]) for x in big]
+                done = {r[0]: r for r in (f.result() for f in todo)}
+                warmed = [f.result() for f in warming]
+            except BaseException:
+                # A Ctrl-C (KeyboardInterrupt) or a file's own error (Popen's, ended's): as on a
+                # TERM, nothing more starts and the running files get one, before the pool's
+                # end waits for them (ex.map cancelled what was queued; submit's futures it
+                # leaves to run).
+                for f in warming + todo:
+                    f.cancel()
+                stop()
+                raise
+        out = [done[label_of(d, n)] for d, n, _ in pool] + [r for r in warmed if r[1] != 0]
+        for n in sorted(alone):
+            label = f"{n} (alone: {', '.join(alone[n])})"
+            if n in first:
+                out.append(one(dirs[0], n, "alone", label, alone[n]))
+            else:
+                r = (label, 2, f"UNIT_SERIAL names {n}, which {dirs[0]} lacks\n", 0.0)
+                if ended and not stopped:     # (told as process() tells the others)
+                    ended(*r)
+                out.append(r)
+    finally:
+        if old is not None:
+            signal.signal(signal.SIGTERM, old)
+        if cases:
+            shutil.rmtree(cases, ignore_errors=True)
+    if stopped:
+        raise UnitStopped(stopped[0])
     return out
 
 
@@ -875,7 +994,27 @@ def cmd_self_test(argv):
     env.pop(HARNESS_STOP_ENV, None)     # (the tests read classes.json's own policy; theirs set it themselves)
     env.pop("T2_SELFTEST_JOBS", None)   # (this pool's; test_l2.py compares the T2_ variables a child gets)
     t0 = time.time()
-    res = unit_tests(py, env)
+
+    def ended(name, rc, text, wall):
+        # Said at once, a failure with its output: a self-test cut off by the gate's limit
+        # has said all that ended before it.
+        import re
+        cpu = re.findall(r"(?m)^CPU ([\d.]+) s$", text or "")
+        say(f"     {'ok  ' if rc == 0 else 'FAIL'} {wall:7.1f} s" + (f" (CPU {cpu[-1]} s)" if cpu else "") + f" {name}"
+            + ("" if rc == 0 else f": exit {rc}"))
+        if rc != 0:
+            for line in (text or "").strip().splitlines()[-30:]:
+                say("       " + line)
+        sys.stdout.flush()
+    jobs = unit_jobs()
+    say(f"     the unit tests' files, {jobs} at once, each as it ends")
+    try:
+        res = unit_tests(py, env, jobs=jobs, ended=ended)
+    except UnitStopped as e:
+        say(f"FAIL unit tests: stopped after {time.time() - t0:.1f} s; still running: "
+            + (", ".join(f"{n} ({t:.0f} s)" for n, t in e.running) or "nothing"))
+        say("self-test: FAILED")
+        return 143
     good = bool(res) and all(rc == 0 for _, rc, _, _ in res)
     ok = ok and good
     say(f"{'ok  ' if good else 'FAIL'} unit tests (tests/test_*.py, testvm/{{backshot2,og2,realworld,store,rescuegrind,ottergrind}}/tests/test_*.py, "
@@ -883,9 +1022,7 @@ def cmd_self_test(argv):
         + (unit_summary([t for _, _, t, _ in res]) if res else "no tests/test_*.py"))
     for name, rc, text, _ in res:
         if rc != 0:
-            say(f"     {name}: exit {rc}")
-            for line in text.strip().splitlines()[-30:]:
-                say("     " + line)
+            say(f"     {name}: exit {rc} (its output is above)")
     steps = [("drive.py --self-test", [py, "-B", os.path.join(CHECKOUT, "testvm", "stictest1", "drive.py"),
                                        "--self-test"])]
     chk = os.path.join(HERE, "stic", "check-manifests.py")
@@ -920,28 +1057,22 @@ def cmd_self_test(argv):
                 say(f"not there yet: testvm/test2/{d}/*.json (leak scan skipped)")
     else:
         say("not built: testvm/test2/t2lib/leakscan.py (P6)")
-    # The steps read the tree and write nothing of it, and a check-manifests.py over a spec
-    # takes minutes on a slow or busy host (guest/spec.json's 152 s of the steps' 290 s on a
-    # busy Mac, 2026-12-23; on Bigfoot, 2026-12-21, the unit tests and then these, one after
-    # another, went past the caller's 1200 s), so they run side by side, as many at once as
-    # the unit tests' pool; their lines are printed in this order all the same.
-    from concurrent.futures import ThreadPoolExecutor
 
-    def step(item):
-        name, cmd = item
+    def step(cmd):
         t0 = time.time()
-        r = subprocess.run(cmd, cwd=CHECKOUT, capture_output=True, text=True, env=env)
-        return name, r, time.time() - t0
-    with ThreadPoolExecutor(max(1, min(len(steps) or 1, selftest_jobs()))) as ex:
-        done = list(ex.map(step, steps))
-    for name, r, dt in done:
-        good = r.returncode == 0
-        ok = ok and good
-        tail = (r.stdout + r.stderr).strip().splitlines()
-        say(f"{'ok  ' if good else 'FAIL'} {name} ({dt:.1f} s): {tail[-1] if tail else ''}")
-        if not good:
-            for line in tail[-30:]:
-                say("     " + line)
+        return subprocess.run(cmd, cwd=CHECKOUT, capture_output=True, text=True, env=env), time.time() - t0
+    # The steps only read the checkout: JOBS of them at once (one after another they took ~200 s
+    # on Bigfoot, the two --spec checks 160 of it), each said in this order as its turn comes.
+    from concurrent.futures import ThreadPoolExecutor
+    with ThreadPoolExecutor(max(1, min(jobs, len(steps)))) as ex:
+        for (name, _), (r, wall) in zip(steps, ex.map(lambda s: step(s[1]), steps)):
+            good = r.returncode == 0
+            ok = ok and good
+            tail = (r.stdout + r.stderr).strip().splitlines()
+            say(f"{'ok  ' if good else 'FAIL'} {name} ({wall:.1f} s): {tail[-1] if tail else ''}")
+            if not good:
+                for line in tail[-30:]:
+                    say("     " + line)
     lines = []
     errs = planmod.check_classes(light_ctx(list(DEFAULT_HOSTS)), notes=lines)
     for line in lines:

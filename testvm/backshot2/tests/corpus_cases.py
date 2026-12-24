@@ -3,13 +3,23 @@ family tests (unittest runs them in one process: each dump's cases are
 drawn once).
 
 cases(guest) -> 300 cases, seeds 0-299, caps {}, source GUEST, no generation.
+
+t2 self-test runs each test file in a process of its own, and seven of them
+drew these same cases, each for itself, for most of their time (2026-12-22:
+test_families 1503 s, test_family_content 1228 s).  It names a directory of
+its own, made empty for that one run and removed after it, in BS2_TEST_CASES:
+there each dump's cases are drawn once, by whichever process needs them first,
+and the others read them.  Without it (unittest by hand) nothing is kept.
+`corpus_cases.py warm I N` draws every Nth dump's from the Ith on.
 """
 
+import fcntl
 import functools
 import glob
 import hashlib
 import json
 import os
+import pickle
 import sys
 
 HERE = os.path.dirname(os.path.abspath(__file__))
@@ -20,7 +30,19 @@ CORPUS = os.path.normpath(os.path.join(BS2, "..", "..", "holt", "tests", "corpus
 GOLDEN = os.path.join(HERE, "golden")
 SEEDS = 300
 
-from bs2lib import dumpx, families as F, generate as G  # noqa: E402
+from bs2lib import dumpx, families as F, generate as G, room  # noqa: E402
+
+ROOM_GROWTH = room.growth     # (the tests patch room.growth with growth())
+CLONE = dumpx.clone           # the real one: test_families.TestShared holds it to what quick_clone does
+
+
+def quick_clone(d):
+    """dumpx.clone()'s copy of a dump, ~3 times as fast: half of these tests' time went to
+    copy.deepcopy.  (Not in dumpx.py itself: bs2lib's code is in every BackShot2 row's key.)"""
+    return pickle.loads(pickle.dumps(d, pickle.HIGHEST_PROTOCOL))
+
+
+dumpx.clone = quick_clone
 
 
 @functools.lru_cache(maxsize=None)
@@ -41,10 +63,37 @@ def of_family(name):
     return [g for g in guests() if (F.family_of(g, dump(g)) or F.Family("")).name == name]
 
 
+def once(name, draw):
+    """DRAW()'s value, drawn once for all the processes of a self-test (BS2_TEST_CASES, above):
+    under NAME's lock, the first draws and keeps it, the others read it.  An exception of
+    DRAW's is its caller's, and nothing is kept: the next one draws for itself."""
+    d = os.environ.get("BS2_TEST_CASES")
+    if not d:
+        return draw()
+    p = os.path.join(d, name)
+    with open(p + ".lock", "w") as lock:
+        fcntl.flock(lock, fcntl.LOCK_EX)
+        try:
+            with open(p, "rb") as f:
+                return pickle.load(f)
+        except FileNotFoundError:
+            pass
+        v = draw()
+        with open(p + ".new", "wb") as f:
+            pickle.dump(v, f, pickle.HIGHEST_PROTOCOL)
+        os.replace(p + ".new", p)
+        return v
+
+
 @functools.lru_cache(maxsize=None)
 def cases(guest):
     d = dump(guest)
-    return tuple(G.generate(guest, None, d, seed, caps={}) for seed in range(SEEDS))
+    return once("cases-" + guest, lambda: tuple(G.generate(guest, None, d, seed, caps={}) for seed in range(SEEDS)))
+
+
+def growth(source, t1, t2=0):
+    """room.py growth(), for the tests of a whole plan: it draws up to 1000 cases a source."""
+    return once(f"growth-{source}-{t1}-{t2}", lambda: ROOM_GROWTH(source, t1, t2))
 
 
 def case_digest(case):
@@ -124,7 +173,7 @@ def dump_as_run(guest):
 @functools.lru_cache(maxsize=None)
 def cases_as_run(guest):
     d = dump_as_run(guest)
-    return tuple(G.generate(guest, None, d, seed, caps={}) for seed in range(SEEDS))
+    return once("as-run-" + guest, lambda: tuple(G.generate(guest, None, d, seed, caps={}) for seed in range(SEEDS)))
 
 
 def write_golden(family):
@@ -158,3 +207,14 @@ def with_type(d, name, fs_type):
 
 def reasons(found, rule=None):
     return [w for r, w in found if rule is None or r == rule]
+
+
+def main(argv):
+    if len(argv) != 3 or argv[0] != "warm":
+        sys.exit("corpus_cases.py warm I N")
+    for g in guests()[int(argv[1])::int(argv[2])]:
+        cases(g)
+
+
+if __name__ == "__main__":
+    main(sys.argv[1:])

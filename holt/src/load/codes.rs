@@ -589,6 +589,36 @@ mod tests {
         for r in REFORMAT_REASONS {
             assert!(ref_row.contains(&format!("`{r}`")), "{r}");
         }
+        // Every field sizes.rs gives its problems, whose one code is
+        // layout_inconsistent, is in that row (og2 review 2026-12-23).
+        let sizes = include_str!("sizes.rs")
+            .split("#[cfg(test)]")
+            .next()
+            .unwrap();
+        assert!(
+            sizes
+                .split("ProblemCode::")
+                .skip(1)
+                .all(|x| x.starts_with("LayoutInconsistent")),
+            "sizes.rs gives another code too: its fields aren't all this row's"
+        );
+        // (The literal may start on the next line: rustfmt wraps.)
+        let fields: Vec<&str> = sizes
+            .split(".with(")
+            .skip(1)
+            .filter_map(|x| x.trim_start().strip_prefix('"')?.split('"').next())
+            .collect();
+        assert!(
+            fields.contains(&"dev") && fields.contains(&"last_usable_lba"),
+            "{fields:?}"
+        );
+        let inconsistent = row("layout_inconsistent");
+        for f in fields {
+            assert!(
+                inconsistent.contains(&format!("`{f}`")),
+                "sizes.rs gives layout_inconsistent the field {f}, not in its row"
+            );
+        }
         // The candidates' refusals, as the plan document's field list
         // gives them.
         let refused = section(

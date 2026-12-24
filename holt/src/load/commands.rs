@@ -8,7 +8,7 @@
 //! the source had them, never left to the defaults of the tools here.
 
 use super::codes::{Note, NoteCode, Notes, Problem, ProblemCode, Problems};
-use super::layout::{Disk, Layout, Part, TableKind};
+use super::layout::{Disk, Layout, Part, Table, TableKind};
 use super::lukskeys::{Untabbed, UntabbedKey};
 use super::target::Mapping;
 use super::{Options, RUN_DIR, Stage, shell_quote};
@@ -250,8 +250,10 @@ pub struct Cmd {
     /// no loop marked.
     pub on: Vec<String>,
     /// What `plan_sha256` takes for `argv` where `argv` also says something
-    /// only a run that reads the repository knows (a raw image's SHA-256
-    /// beside it, load/rawlist.rs): the plan is the same without it.
+    /// that isn't the plan's: what only a run that reads the repository
+    /// knows (a raw image's SHA-256 beside it, load/rawlist.rs), or where
+    /// this rescue system keeps a kept LUKS2 header's file (its SHA-256
+    /// stands for it there).  The plan is the same without it.
     pub planned_argv: Option<Vec<String>>,
     /// One of the boot stage's key steps (holt-json.md's open question 25:
     /// the restored key files' keyslots, GELI's setkey, the ZFS key file
@@ -1807,6 +1809,59 @@ fn gpt_guid<'a>(g: &'a str, what: &str) -> Result<&'a str, String> {
     }
 }
 
+/// The sectors of SS bytes that ENTRIES entries of a GPT take: sfdisk
+/// writes 128-byte ones, 128 of them where the dump gives no count (the
+/// script has no table-length line then).
+pub(crate) fn gpt_entry_sectors(entries: Option<u64>, ss: u64) -> u64 {
+    entries.unwrap_or(128).saturating_mul(128).div_ceil(ss.max(1))
+}
+
+/// The last usable LBA sfdisk gives a GPT on a disk of TOTAL sectors when
+/// the script has no last-lba line, and the most it takes in one (past it,
+/// "Last LBA specified by script is out of range", and no table): the
+/// backup's ENTRY_SECTORS of entries and its header end the disk.
+pub(crate) fn sfdisk_last_usable(total: u64, entry_sectors: u64) -> u64 {
+    total.saturating_sub(2 + entry_sectors)
+}
+
+/// The last-lba line `sfdisk_script` gives D's GPT T; None where it gives
+/// none, and sfdisk ends the usable range (`sfdisk_last_usable`).  NEW_END
+/// as `sfdisk_script`'s.  On one the same size the last usable LBA stays
+/// put.  On a bigger disk the backup header goes to its end (sfdisk's
+/// default), and the last usable LBA keeps the source's tail before it,
+/// moved by the growth (writetable::gpt_last_kept: FreeBSD's 4 KiB-aligned
+/// end, illumos' entry reserve).  Given only where that tail is longer than
+/// sfdisk's own (the backup entries and header), so a table with the usual
+/// tail is scripted as before.  sfdisk refuses a partition past the last
+/// usable LBA, and a line past its own: sizes::past_target refuses both
+/// before the wipe.
+pub(crate) fn gpt_last_lba(d: &Disk, t: &Table, new_end: Option<u64>) -> Option<u64> {
+    let Some(bytes) = new_end else {
+        return t.last_usable_lba;
+    };
+    let ss = d.sector_size.max(1);
+    let entry_sectors = gpt_entry_sectors(t.entry_count, ss);
+    let total = bytes / ss;
+    let last = super::writetable::gpt_last_kept(
+        d.size_bytes / ss,
+        t.last_usable_lba,
+        t.backup_lba,
+        total,
+        entry_sectors,
+    )
+    // A partition the source ran into its own tail (a table out of spec)
+    // still ends inside the usable range: sfdisk refuses one past last-lba,
+    // and took it before the tail was kept.
+    .max(
+        d.parts
+            .iter()
+            .map(|p| (p.start_lba + p.sectors).saturating_sub(1))
+            .max()
+            .unwrap_or(0),
+    );
+    (last < sfdisk_last_usable(total, entry_sectors)).then_some(last)
+}
+
 /// The sfdisk script that makes `d`'s table on `target` (a kernel name).
 /// NEW_END: None where the table stays the source's length (a target the
 /// same size); the target's bytes where its end moves there (a bigger
@@ -1837,45 +1892,8 @@ pub fn sfdisk_script(d: &Disk, target: &str, new_end: Option<u64>) -> Result<Str
         if let Some(f) = t.first_usable_lba {
             out += &format!("first-lba: {f}\n");
         }
-        // On one the same size the last usable LBA stays put.  On a bigger
-        // disk the backup header goes to its end (sfdisk's default), and the
-        // last usable LBA keeps the source's tail before it, moved by the
-        // growth (writetable::gpt_last_kept: FreeBSD's 4 KiB-aligned end,
-        // illumos' entry reserve).  Given only where that tail is longer
-        // than sfdisk's own (the backup entries and header), so a table
-        // with the usual tail is scripted as before.
-        match new_end {
-            None => {
-                if let Some(l) = t.last_usable_lba {
-                    out += &format!("last-lba: {l}\n");
-                }
-            }
-            Some(bytes) => {
-                // sfdisk writes 128-byte entries.
-                let ss = d.sector_size.max(1);
-                let entry_sectors = t.entry_count.unwrap_or(128).saturating_mul(128).div_ceil(ss);
-                let total = bytes / ss;
-                let last = super::writetable::gpt_last_kept(
-                    d.size_bytes / ss,
-                    t.last_usable_lba,
-                    t.backup_lba,
-                    total,
-                    entry_sectors,
-                )
-                // A partition the source ran into its own tail (a table out
-                // of spec) still ends inside the usable range: sfdisk refuses
-                // one past last-lba, and took it before the tail was kept.
-                .max(
-                    d.parts
-                        .iter()
-                        .map(|p| (p.start_lba + p.sectors).saturating_sub(1))
-                        .max()
-                        .unwrap_or(0),
-                );
-                if last < total.saturating_sub(2 + entry_sectors) {
-                    out += &format!("last-lba: {last}\n");
-                }
-            }
+        if let Some(l) = gpt_last_lba(d, t, new_end) {
+            out += &format!("last-lba: {l}\n");
         }
     }
     out.push('\n');
@@ -2740,14 +2758,7 @@ impl Builder<'_> {
             );
             // Where the table's end moves: the target's size, as found (the
             // dump's own where the scan gave none).
-            let new_end = self.names.mapping.bigger.contains(&src).then(|| {
-                self.names
-                    .mapping
-                    .target_bytes
-                    .iter()
-                    .find(|(s, _)| *s == src)
-                    .map_or(d.size_bytes, |&(_, b)| b)
-            });
+            let new_end = self.names.mapping.new_end(&src, d.size_bytes);
             match sfdisk_script(d, &tgt, new_end) {
                 Ok(script) => out.push(
                     Cmd::new(&[
@@ -3306,9 +3317,14 @@ fn lv_segments(lv: &Value) -> Vec<Value> {
 /// or metadata LV isn't linear or striped (RAID, cache), a striped metadata
 /// LV, data stripes that differ between segments, a pool LV on a PV that
 /// isn't allocatable, a pool or thin LV that isn't one segment, and a thin
-/// LV whose pool isn't in the group.
+/// LV whose pool isn't in the group.  And a group whose sizes can't be
+/// counted (sizes.rs `vg_impossible`).
 pub fn thin_of(vg: &Value) -> Result<Thin, String> {
     let name = s(vg, "name").unwrap_or_default();
+    // No sum or product of the group's sizes below is past a u64 then.
+    if let Some(why) = super::sizes::vg_impossible(vg) {
+        return Err(why);
+    }
     let ext = num(vg, "extent_size_bytes").unwrap_or(0);
     let lvs = vg
         .get("logical_volumes")
@@ -3680,6 +3696,12 @@ pub(crate) fn vg_metadata_at(vg: &Value, seqno: u64) -> Result<String, String> {
         .flatten()
     {
         let pn = lvm_name("PV", s(pv, "name").ok_or("a PV without a name")?)?;
+        // vgcfgrestore takes a PV without a size, never one without this.
+        if num(pv, "pe_start_bytes").is_none() {
+            return Err(format!(
+                "the dump doesn't give where {pn}'s extents start (pe_start_bytes)"
+            ));
+        }
         pvs.put(
             &pn,
             Obj::new()
@@ -5726,10 +5748,24 @@ impl Builder<'_> {
             });
         }
         out.extend(wipe);
-        out.push(Cmd::new(&["cryptsetup", "luksHeaderRestore", "--batch-mode", dev, "--header-backup-file", &file]).why(format!(
+        let restore = Cmd::new(&["cryptsetup", "luksHeaderRestore", "--batch-mode", dev, "--header-backup-file", &file]).why(format!(
             "LUKS2 on {dev}: the source's header{}, kept byte for byte (its volume key, keyslots and tokens); no luksFormat, no luksAddKey",
             label.map(|l| format!(" ({l})")).unwrap_or_default()
-        )));
+        ));
+        // J20's hash takes the header by the SHA-256 the dump kept, which
+        // its file was checked against above, not by the file's path: that
+        // is where this rescue system keeps it (--luks-header-dir: a
+        // bko-rescue session's directory, a test's temp tree; or beside the
+        // layout), and the same plan has the same hash wherever that is.
+        let kept_sha = format!("sha256:{}", s(h, "sha256").unwrap_or_default());
+        out.push(Cmd {
+            planned_argv: Some(
+                ["cryptsetup", "luksHeaderRestore", "--batch-mode", dev, "--header-backup-file", kept_sha.as_str()]
+                    .map(str::to_string)
+                    .to_vec(),
+            ),
+            ..restore
+        });
         out.push(Cmd::new(&[
             "cryptsetup",
             "open",
@@ -7144,21 +7180,24 @@ pub fn mke2fs(dev: &str, c: &Value) -> Vec<String> {
 pub const XFS_FS_MIN: u64 = 300 << 20;
 pub const XFS_LOG_MIN: u64 = 64 << 20;
 /// What a mkfs.xfs under those runs behind: fstests' variables, which
-/// mkfs.xfs reads as "a test filesystem" and so allows both.
+/// mkfs.xfs reads as "a test filesystem" and so allows both, and one
+/// allocation group too.
 pub const XFS_TEST_ENV: [&str; 4] = ["env", "TEST_DIR=1", "TEST_DEV=1", "QA_CHECK_FS=xfs"];
 
 /// The words before mkfs.xfs for the XFS C (with its log on LOGDEV, or
 /// internal): fstests' variables (`XFS_TEST_ENV`) when it is smaller than
-/// mkfs.xfs makes (300 MiB), or has an internal log under 64 MiB, which
-/// mkfs.xfs refuses ("Log size must be at least 64MB.") since xfsprogs
-/// 5.19: such a one is made as xfsprogs' own tests and Tiny Hat's persist
-/// make theirs (docs/design/tinyhat.md, "What TH1 found"), with fstests'
-/// variables set, which lift those two minimums and nothing else.  Only
-/// then: every other XFS's command is as before.
+/// mkfs.xfs makes (300 MiB), has an internal log under 64 MiB, or is one
+/// allocation group (`xfs_one_group`), which mkfs.xfs refuses ("Log size
+/// must be at least 64MB.", "Filesystem must have at least 2 superblocks
+/// for redundancy!", whatever its log; 6.13.0) since xfsprogs 5.19: such a
+/// one is made as xfsprogs' own tests and Tiny Hat's persist make theirs
+/// (docs/design/tinyhat.md, "What TH1 found"), with fstests' variables set,
+/// which lift those three refusals and nothing else.  Only then: every
+/// other XFS's command is as before.
 fn xfs_test_env(c: &Value, logdev: Option<&str>) -> Vec<String> {
     let bytes = |k: &str| num(c, k).zip(num(c, "block_size")).map(|(n, b)| n * b);
     let small_log = logdev.is_none() && bytes("log_blocks").is_some_and(|l| l < XFS_LOG_MIN);
-    if small_log || bytes("blocks").is_some_and(|d| d < XFS_FS_MIN) {
+    if small_log || bytes("blocks").is_some_and(|d| d < XFS_FS_MIN) || xfs_one_group(c) {
         XFS_TEST_ENV.iter().map(|x| (*x).to_string()).collect()
     } else {
         vec![]
@@ -7171,6 +7210,204 @@ pub(crate) fn xfs_ascii_ci(c: &Value) -> bool {
     c.get("version_flags")
         .and_then(Value::as_array)
         .is_some_and(|a| a.iter().any(|x| x.as_str() == Some("asciici")))
+}
+
+/// Whether `mkfs_xfs` gives mkfs.xfs one allocation group for the XFS C: a
+/// data size no bigger than its group, or agcount=1.
+fn xfs_one_group(c: &Value) -> bool {
+    match (num(c, "blocks"), num(c, "ag_blocks"), num(c, "block_size")) {
+        (Some(n), Some(ag), Some(_)) if n > 0 && ag > 0 => n <= ag,
+        _ => num(c, "ag_count") == Some(1),
+    }
+}
+
+/// xfsprogs' `XFS_AG_MAX_BYTES`, 1 TiB: the most an allocation group may
+/// be.  The kernel's superblock check refuses a bigger one
+/// (`xfs_validate_sb_common`, "SB sanity check failed"), and mkfs.xfs makes
+/// none even that big: its largest agsize is (2^40 - 1) >> the block
+/// size's log ("agsize (268435456 blocks) too big, maximum is 268435455
+/// blocks" at 4 KiB; 6.13.0 and 6.18.0).
+pub(crate) const XFS_AG_MAX_BYTES: u64 = 1 << 40;
+
+/// The XFS C's one allocation group where the dump gives it as bigger than
+/// the whole filesystem (`ag_count` 1, `ag_blocks` past `blocks`): that
+/// group's blocks, the filesystem's, and the block size.  The kernel's
+/// superblock check takes it (`xfs_validate_sb_common`: the last group may be
+/// short, and the only one is the last), but no tool makes it: mkfs.xfs
+/// refuses a group bigger than its filesystem ("agsize too big"), and
+/// Linux's growfs won't shrink an XFS to fewer than two groups.  A
+/// superblock whose dblocks was written smaller by hand (`xfs_db -x`, `sb
+/// 0`, `write dblocks`) has it.  `mkfs_xfs` makes that group the
+/// filesystem's size, which mkfs.xfs takes: the one way the restored XFS
+/// differs from the source; the format stage says so in a note.  More
+/// groups than one, or none named, and it's refused (sizes.rs
+/// `xfs_counts`), as is one group that can't be made that size.  So is a
+/// group past 1 TiB (`XFS_AG_MAX_BYTES`): that is a damaged superblock,
+/// which no kernel mounts, not a shrunk XFS.  A group within it leaves the
+/// filesystem, smaller still, an agsize mkfs.xfs takes.
+pub(crate) fn xfs_group_past_fs(c: &Value) -> Option<(u64, u64, u64)> {
+    let (n, ag, b) = (num(c, "blocks")?, num(c, "ag_blocks")?, num(c, "block_size")?);
+    let whole = u128::from(ag) * u128::from(b) <= u128::from(XFS_AG_MAX_BYTES);
+    (num(c, "ag_count") == Some(1) && n > 0 && ag > n && whole).then_some((ag, n, b))
+}
+
+/// The data section mkfs.xfs makes for an XFS from `mkfs_xfs`'s size= and
+/// agsize= (`xfs_made`).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) struct XfsMade {
+    /// Its allocation groups: all of `ag` blocks but the last, which may
+    /// be short.
+    pub groups: u64,
+    /// Its blocks: the dump's, less a last group mkfs.xfs leaves out.
+    pub blocks: u64,
+    /// Its group size, the superblock's agblocks.
+    pub ag: u64,
+}
+
+/// What mkfs.xfs makes of the XFS C from `mkfs_xfs`'s size= and agsize=,
+/// where the dump gives its blocks, group size and block size.  One group
+/// bigger than the filesystem is made its size (`xfs_group_past_fs`).  A
+/// last group under 16 MiB (fit.rs `XFS_AG_MIN_BYTES`) mkfs.xfs leaves out,
+/// with its blocks (`xfs_mkfs.c`, `align_ag_geometry`: "If the last AG is too
+/// small, reduce the filesystem size and drop the blocks"): 2058 MiB in
+/// 1 GiB groups is two groups, 2048 MiB, and 1034 MiB in 1 GiB groups one,
+/// 1024 MiB (6.13.0 and 6.18.0).  `xfs_growfs` leaves such a group (it keeps
+/// a last one of 64 blocks or more), so an XFS grown or shrunk in place may
+/// end in one; the format stage says it is left out, or refuses the XFS
+/// (`xfs_one_group_left`).  None where the dump doesn't give those, or
+/// gives a group bigger than the filesystem that isn't made its size, which
+/// mkfs.xfs refuses and sizes.rs too.
+pub(crate) fn xfs_made(c: &Value) -> Option<XfsMade> {
+    let (n, b) = (num(c, "blocks")?, num(c, "block_size")?);
+    let ag = if xfs_group_past_fs(c).is_some() { n } else { num(c, "ag_blocks")? };
+    if n == 0 || ag == 0 || b == 0 || ag > n {
+        return None;
+    }
+    let rem = n % ag;
+    let left_out = rem != 0 && rem < super::fit::XFS_AG_MIN_BYTES / b;
+    Some(XfsMade {
+        groups: n.div_ceil(ag) - u64::from(left_out),
+        blocks: if left_out { n - rem } else { n },
+        ag,
+    })
+}
+
+/// The XFS C as mkfs.xfs makes it (`xfs_made`), where that is the one
+/// group left of a whole one and a last one it leaves out, and `mkfs_xfs`
+/// sets no fstests' variables for its size or its internal log (with its
+/// log on LOGDEV, or internal; `xfs_test_env`): mkfs.xfs then refuses the
+/// one group ("Filesystem must have at least 2 superblocks for
+/// redundancy!"; 6.13.0 and 6.18.0) once the disk is wiped, and the format
+/// stage refuses the XFS before (`unsupported`, `xfs_short_last_group`),
+/// as the dump warns (report.rs `warn_unbuildable`).  Making it one group
+/// behind the variables, or the source's two (mkfs.xfs of the whole group,
+/// then `xfs_growfs` to the source's size), would change what a restore
+/// writes; neither is done.  With the variables set for its size or log,
+/// mkfs.xfs makes the one group: the format stage says so in a note.
+/// --fit-largest makes its own (fit.rs).
+pub(crate) fn xfs_one_group_left(c: &Value, logdev: Option<&str>) -> Option<XfsMade> {
+    let m = xfs_made(c)?;
+    (m.groups == 1 && m.blocks < num(c, "blocks")? && xfs_test_env(c, logdev).is_empty()).then_some(m)
+}
+
+/// Where mkfs.xfs puts an XFS's internal log, and how big it may be there
+/// (`xfs_log_room`).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) struct XfsLogRoom {
+    /// The data section the log is in (`xfs_made`).
+    pub made: XfsMade,
+    /// The group mkfs.xfs puts it in: agcount/2.
+    pub group: u64,
+    /// That group's blocks.
+    pub group_blocks: u64,
+    /// The most blocks the log may be: one more, and mkfs.xfs refuses it
+    /// ("internal log size N too large, must be less than ROOM").
+    pub room: u64,
+    /// The most there are in the group past its headers: one more, and
+    /// mkfs.xfs fails as it writes the group, after the wipe ("Metadata
+    /// corruption detected ... `xfs_agf`").  Less than `room` only in the
+    /// short last group of two.
+    pub fits: u64,
+}
+
+/// Where mkfs.xfs puts the internal log of the XFS C as `mkfs_xfs` makes it
+/// (`xfs_made`), and the most it may be there: group agcount/2
+/// (`xfs_mkfs.c`, `calculate_log_size`), whose blocks, less
+///
+/// - its headers and reserves (`libxfs_alloc_ag_max_usable`: four sectors,
+///   the four blocks of the free list's reserve, three btree roots, and a
+///   root more for each of finobt, rmapbt and reflink) and a block more;
+/// - in group 0 (an XFS of one group), room for the root directory's inode
+///   chunk too, four times its 64 inodes or twice the stripe unit,
+///   whichever is more (`adjust_ag0_internal_logblocks`, xfsprogs 5.19 and
+///   newer): a log of 4053 blocks is the most a group of 4096 blocks of
+///   4 KiB takes with crc, finobt, reflink and 512-byte inodes, 3573 with
+///   a 1 MiB stripe unit;
+///
+/// and no more than that group holds past its own headers
+/// (`libxfs_prealloc_blocks`: three sectors, then a block each for the
+/// btree roots: free space by block and by size, inodes, and those of
+/// finobt, rmapbt and reflink), which only the short last group of two
+/// may make less.  Found exact on mkfs.xfs 6.13.0 and 6.18.0, by dry runs
+/// (-N) and real ones: blocks of 1 to 64 KiB, sectors of 512 and 4096
+/// bytes, inodes of 256 to 2048, v4 and v5, each of those btrees on and
+/// off, one to four groups.  It leaves out that mkfs.xfs makes the log a
+/// whole number of log stripe units, and starts it on one.  The sector
+/// and inode sizes mkfs.xfs picks itself where the dump doesn't give them
+/// are taken as 512 and its default (512 with crc, else 256), so the room
+/// is never less than mkfs.xfs's.  None where `xfs_made` is, or mkfs.xfs
+/// would round the group to a whole number of stripe units, so that the
+/// group isn't the one it makes.
+pub(crate) fn xfs_log_room(c: &Value) -> Option<XfsLogRoom> {
+    let made = xfs_made(c)?;
+    let b = num(c, "block_size")?;
+    let f: Vec<&str> = c
+        .get("features")
+        .and_then(Value::as_array)
+        .into_iter()
+        .flatten()
+        .filter_map(Value::as_str)
+        .collect();
+    let on = |n: &str| u64::from(f.contains(&n));
+    // The data stripe unit `mkfs_xfs` names (-d sunit=), in blocks.
+    let su = match (num(c, "stripe_unit"), num(c, "stripe_width")) {
+        (Some(su), Some(_)) if su > 0 => su,
+        _ => 0,
+    };
+    if su > 0 && made.ag % su != 0 {
+        return None;
+    }
+    let sector = num(c, "sector_size").filter(|&s| s > 0).unwrap_or(512);
+    let inode = num(c, "inode_size")
+        .filter(|&i| i > 0)
+        .unwrap_or(if on("crc") == 1 { 512 } else { 256 });
+    let roots = on("finobt") + on("rmapbt") + on("reflink");
+    let group = made.groups / 2;
+    // Saturating: a crafted dump's sizes are up to 64 PiB each (layout.rs
+    // `impossible_numbers`).
+    let root_chunk = if group == 0 {
+        (inode.saturating_mul(64) / b).saturating_mul(4).max(su.saturating_mul(2))
+    } else {
+        0
+    };
+    let kept = sector
+        .saturating_mul(4)
+        .div_ceil(b)
+        .saturating_add(4 + 3 + roots + 1)
+        .saturating_add(root_chunk);
+    let group_blocks = if group + 1 == made.groups {
+        made.blocks - group * made.ag
+    } else {
+        made.ag
+    };
+    let headers = (sector.saturating_mul(3) / b).saturating_add(4 + roots);
+    Some(XfsLogRoom {
+        made,
+        group,
+        group_blocks,
+        room: made.ag.saturating_sub(kept),
+        fits: group_blocks.saturating_sub(headers),
+    })
 }
 
 pub fn mkfs_xfs(dev: &str, c: &Value, logdev: Option<&str>) -> Vec<String> {
@@ -7261,6 +7498,8 @@ pub fn mkfs_xfs(dev: &str, c: &Value, logdev: Option<&str>) -> Vec<String> {
     match (num(c, "blocks"), num(c, "ag_blocks"), num(c, "block_size")) {
         (Some(n), Some(ag), Some(b)) if n > 0 && ag > 0 => {
             d.push(format!("size={}", n * b));
+            // One group bigger than the filesystem: the filesystem's size.
+            let ag = if xfs_group_past_fs(c).is_some() { n } else { ag };
             d.push(format!("agsize={}", ag * b));
         }
         _ => {
@@ -8029,6 +8268,42 @@ impl Builder<'_> {
                     // no -r rtdev=, and the mount the source's rtdev=.
                     if let Some(rt) = num(&c, "realtime_blocks").filter(|&n| n > 0) {
                         self.coded(Problem::new(ProblemCode::Unsupported, format!("{src}: its XFS has a realtime section ({rt} blocks, on a realtime device of its own): bko-holt load can't make an XFS realtime section, so it can't restore this filesystem")).with("what", "xfs_realtime"));
+                    }
+                    if let Some((ag, n, b)) = xfs_group_past_fs(&c) {
+                        let h = |n: u64| crate::report::human(n.saturating_mul(b));
+                        self.notes.push(format!(
+                            "{src}: its XFS is one allocation group of {} ({ag} blocks) in the dump, more than the filesystem itself, {} ({n} blocks); mkfs.xfs makes no group bigger than its filesystem, so the group is made {}: the restored XFS's ag_blocks is {n}, not the source's {ag}",
+                            h(ag),
+                            h(n),
+                            h(n)
+                        ));
+                    }
+                    // A last group under 16 MiB, which xfs_growfs leaves
+                    // and mkfs.xfs doesn't make (`xfs_made`): refused where
+                    // mkfs.xfs would refuse the one group left
+                    // (`xfs_one_group_left`), said in a note else.
+                    if let (Some(m), Some(n), Some(b)) = (xfs_made(&c), num(&c, "blocks"), num(&c, "block_size")) {
+                        if m.blocks < n {
+                            let h = |n: u64| crate::report::human(n.saturating_mul(b));
+                            let stub = format!(
+                                "{src}: its XFS ends in an allocation group of {} ({} blocks), under the 16 MiB mkfs.xfs makes a group of (xfs_growfs leaves one, growing or shrinking a filesystem in place); mkfs.xfs leaves it out",
+                                h(n - m.blocks),
+                                n - m.blocks
+                            );
+                            if xfs_one_group_left(&c, logdev.as_deref()).is_some() {
+                                self.coded(Problem::new(ProblemCode::Unsupported, format!("{stub}, and refuses the one group of {} ({} blocks) left (\"Filesystem must have at least 2 superblocks for redundancy!\") once the disk is wiped: bko-holt load can't make this XFS, so it can't restore this filesystem", h(m.blocks), m.blocks)).with("what", "xfs_short_last_group"));
+                            } else {
+                                let groups = |k: u64| if k == 1 { "one group".to_string() } else { format!("{k} groups") };
+                                self.notes.push(format!(
+                                    "{stub}, so the restored XFS is {} ({} blocks) in {}, not the source's {} ({n} blocks) in {}",
+                                    h(m.blocks),
+                                    m.blocks,
+                                    groups(m.groups),
+                                    h(n),
+                                    groups(m.groups + 1)
+                                ));
+                            }
+                        }
                     }
                     out.push(Cmd {
                         argv: mkfs_xfs(&dev, &c, logdev.as_deref()),

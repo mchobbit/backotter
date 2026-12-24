@@ -135,7 +135,8 @@ class HostIO:
 
     def local(self, argv, cwd=None, env=None, timeout=None):
         """(rc, output) of ARGV on the Mac, in a process group of its own: past TIMEOUT the
-        whole group gets a TERM (fork-tests.sh's background waiters too), rc 124."""
+        whole group gets a TERM (fork-tests.sh's background waiters too), rc 124, with all it
+        had said by its end."""
         import signal as _sig
         try:
             p = subprocess.Popen(argv, cwd=cwd, env=env, stdout=subprocess.PIPE, stderr=subprocess.PIPE,
@@ -157,7 +158,7 @@ class HostIO:
                 except OSError:
                     pass
                 out, err = p.communicate()
-            return 124, f"timed out after {timeout} s\n" + (out or b"").decode("utf-8", "replace")[-2000:]
+            return 124, f"timed out after {timeout} s\n" + ((out or b"") + (err or b"")).decode("utf-8", "replace")
         return p.returncode, out.decode("utf-8", "replace") + err.decode("utf-8", "replace")
 
     def facts(self, hosts, want):

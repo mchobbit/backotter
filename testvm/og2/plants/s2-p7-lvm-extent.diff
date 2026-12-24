@@ -1,10 +1,10 @@
 --- a/holt/src/probe/lvm.rs
 +++ b/holt/src/probe/lvm.rs
-@@ -418,7 +418,7 @@
+@@ -427,7 +427,7 @@
                      .filter(|t| t.as_array().is_some_and(|a| !a.is_empty()))
                      .cloned(),
              )
--            .set("extent_size_bytes", extent_sectors * 512)
+-            .set("extent_size_bytes", bytes(Some(extent_sectors)))
 +            .set("extent_size_bytes", extent_sectors) // OG2-PLANT: the extent size in sectors, not bytes
              .set("max_lv", u(vg, "max_lv"))
              .set("max_pv", u(vg, "max_pv"))

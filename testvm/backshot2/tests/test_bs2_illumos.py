@@ -221,7 +221,7 @@ case $WHICH in plain) bs2_plain_list_tree "$DIR" ;; *) bs2_list_tree "$DIR" ;; e
 DRIVER = r'''
 set -uo pipefail
 helpers=""
-for f in phase_source phase_backup phase_rebuild phase_verify load_step backup_failed rdev rraw list_tree; do
+for f in phase_source phase_backup phase_rebuild phase_verify load_step backup_failed rdev rraw list_tree list_err source_state restored_state tree_compare; do
     one=$(grep -m 1 "^$f() {.*; }$" "$BSD")
     [[ -n $one ]] || one=$(sed -n "/^$f() {/,/^}$/p" "$BSD")
     [[ -n $one ]] || { echo "no $f in ht1-bsd.sh" >&2; exit 3; }
@@ -236,9 +236,9 @@ R=$WD/$NAME; mkdir -p "$R/logs" "$R/dumps" "$R/tmp"
 printf '%s\n' "$CASE" > "$R/x.case"
 G=$SOURCE PLAT=illumos HERE=$TV/holttest1d T=$TV RUN=t BS2_RUN=1 PHASES=(source backup rebuild verify)
 RH=/root RHOLT=/root/bko-holt RARCH=/root/rustic-bko RREPO=/root IMG=0 IMG_ID="" JSON_RUN="" ESPFMT="" VARIANT="" RESCUE="" RESCUE_UI="" RESCUE_FAILED=""
-BOOTUNREAD="" REDUMP_NAMES=()
+BOOTUNREAD="" REDUMP_NAMES=() ASK_RC="" ASK_WHY=""
 HT_QUICK=1 HT_STARTED=1 HT_BULK=() GPATH=/usr/bin GUSER=root PORT=2690 gpass="" BOOTSTATE="state" HEALTH="health"
-EXTRA_BOOT_RE='^$' KNOWN_RE='^$' BOOT_STAGE_RE='^$' BACKUP_STATE="" LIST_WHY="" GELI_DIR=/tmp/g fails=0 hfails=0 HARNESS_WHY=""
+EXTRA_BOOT_RE='^$' KNOWN_RE='^$' BOOT_STAGE_RE='var/log/bko-holt' BACKUP_STATE="" LIST_WHY="" GELI_DIR=/tmp/g fails=0 hfails=0 HARNESS_WHY=""
 HOLT=$WD/bko-holt RUSTIC=$WD/rustic-bko; echo holt > "$HOLT"; echo rustic > "$RUSTIC"
 gkey=$WD/gkey rkey=$WD/rkey rimg=$WD/rescuer.qcow2
 dump=$CORPUS/$SOURCE/src.json
@@ -275,7 +275,16 @@ put() { calls "put $2 $3"; }
 shk() { local s; s=$(cat); [[ $s != *"echo BS2-NET-OK"* ]] || echo BS2-NET-OK; calls "shk"; }
 size_of() { echo 17179869184; }
 mount_script() { echo true; }; umount_script() { echo true; }
-list_tree_watched() { echo "d 755 0 0 ." > "$3"; calls "list $2"; }
+# (load's own log is new in every restored tree: tree_compare's proof that it compared.)
+list_tree_watched() {
+    echo "d 755 0 0 ." > "$3"; calls "list $2"
+    [[ $2 != /mnt/dst ]] || echo "d 700 0 0 0 ./var/log/bko-holt" >> "$3"
+}
+# A whole answer each time: no service down, the health check's last line.
+ask() {
+    calls "ask ${3##*/}"; ASK_RC=0 ASK_WHY=""; : > "$3"
+    [[ $2 != "$HEALTH" ]] || echo "load log kept" > "$3"
+}
 for f in be_pend be_boot_source be_holt_put be_varrun_check be_tree_judge be_boot_restored be_judge \
     geli_provs sr_vols geli_keys_take geli_key_rm geli_slot1_check onetime_swaps; do eval "$f() { :; }"; done
 ht_load_try() { calls "load ${*:3}"; : > "$1"; : > "$2"; }
@@ -376,7 +385,7 @@ class Phases(unittest.TestCase):
         self.assertIn("bs2lib/illumos_t1.py", m)
         self.assertIn("bs2-case ", m)
         # The listing is bs2_list_tree's: a device node's size left out (ListTree).
-        self.assertIn("find . \\( -type b -o -type c \\) -printf '%y %m %U %G - %T@ %l %p\\n';", read("list-cmd"))
+        self.assertIn("find . \\( -type b -o -type c \\) -printf '%y %m %U %G - %T@ %l %p\\n' || e=1;", read("list-cmd"))
 
     def test_tier_2_oi2610_three_snapshots(self):
         case = {"source": "oi2610", "seed": 14, "generator": "13",

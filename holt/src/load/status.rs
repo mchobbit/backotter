@@ -3517,6 +3517,46 @@ mod tests {
         assert_ne!(text, "next: partition", "{out}");
     }
 
+    /// A partition past the disk's end in the dump, its table on the target
+    /// as found (an MBR disk cloned onto one a little smaller: Linux keeps
+    /// it, cut short).  A run that writes no table there (--only mount,
+    /// --only restore, a resume) is not refused for it; one that writes the
+    /// table (--only partition, sfdisk would refuse it) is.
+    #[test]
+    fn a_partition_past_the_disk_refused_only_where_the_table_is_written() {
+        let mut table = source_mbr();
+        crate::parttable::build::mbr_entry(&mut table, 2, 0, 0x83, 5_861_376, 27_693_064);
+        let t = rescue_j("status-past-in-place", &table);
+        let s = sys_j(&t, FakeRunner::default());
+        let l = sample::bios_mbr().replacen(
+            r#""start_lba": 5861376, "sectors": 27693056"#,
+            r#""start_lba": 5861376, "sectors": 27693064"#,
+            1,
+        );
+        assert!(l.contains("27693064"));
+        formatted(&t);
+        let lay = Layout::from_json(crate::json::parse(&l).unwrap()).unwrap();
+        let past = |a: &[&str]| {
+            let mut v = vec!["--map", "vda=vdb", "--repo", "/r"];
+            v.extend(a);
+            target::prepare(&lay, &opts_j(&v), &s)
+                .mapping
+                .problems
+                .iter()
+                .filter(|p| p.to_string().contains("end past the end of the disk"))
+                .map(|p| (p.str_field("dev").map(str::to_string), p.to_string()))
+                .collect::<Vec<_>>()
+        };
+        for a in [&["--only", "mount"][..], &["--only", "restore"], &["--only", "boot"], &["--through", "close"], &[]] {
+            assert!(past(a).is_empty(), "{a:?}: {:?}", past(a));
+        }
+        for a in [&["--only", "partition"][..], &["--erase", "vdb"]] {
+            let p = past(a);
+            assert_eq!(p.len(), 1, "{a:?}: {p:?}");
+            assert_eq!(p[0].0.as_deref(), Some("vda3"), "{a:?}");
+        }
+    }
+
     /// An NTFS the source's fstab mounts, on the target as found (the
     /// source's own disk in place, a resume, `--only mount`): mounted as
     /// main mounted it, so the backup's files under it go into it, not onto

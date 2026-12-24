@@ -1558,11 +1558,16 @@ fn md_holds(disk: N, array: &N) -> N {
 /// Whole DISKS as lsblk shows them, each with its bytes and `md_export`'s
 /// words; RUNS: as it shows them while an array runs.
 fn md_rig(disks: &[(N, Vec<u8>, String)], runs: &[N]) -> Fake {
+    md_rig_on(Fake::new(), disks, runs)
+}
+
+/// `md_rig` with the rest of the machine F.
+fn md_rig_on(f: Fake, disks: &[(N, Vec<u8>, String)], runs: &[N]) -> Fake {
     let nodes: Vec<N> = disks.iter().map(|d| d.0.clone()).collect();
     let paths: Vec<&str> = nodes.iter().map(|d| d.o[0].1.as_str().unwrap()).collect();
     let (off, on) = (Out::text(&tree(&nodes)), Out::text(&tree(runs)));
     let key = lsblk_key(&paths);
-    let mut f = Fake::new()
+    let mut f = f
         .exact(&lsblk_key(&[]), off.clone())
         .exact(&key, off.clone())
         .words(&["mdadm", "--assemble"], Out::text(""))
@@ -1804,6 +1809,134 @@ fn allow_uncovered_opens_no_half_of_the_systems_own_array() {
     // An XFS's twin doesn't mount beside it.
     f.content.remove("/dev/vdb2");
     refused(&f, "md_unhandled");
+}
+
+/// Machines with a device of their root on /dev/vdb: the second of a btrfs, of
+/// the PVs of an LV and of a pool, and `ABRoot`'s present root.
+fn roots_on_vdb() -> Vec<(&'static str, Fake, Vec<N>)> {
+    let part = |d: &str, fstype: &str, uuid: &str| n(d, "part", fstype).uuid(uuid);
+    let on_two = |a: N, b: N| {
+        let vda = n("/dev/vda", "disk", "").kid(a);
+        vec![vda, md_disk("/dev/vdb").kid(b)]
+    };
+    let release = ("etc/os-release", "ID=debian\n");
+    let mut rigs = Vec::new();
+
+    let names = ["/dev/vda2", "/dev/vdb2"];
+    let both = &[(1, "FS1"), (2, "FS1")][..];
+    let devs = [
+        (names[0], "FS1", 1, 23, both),
+        (names[1], "FS1", 2, 23, both),
+    ];
+    let top = format!("{WORK}/top-FS1");
+    let f = seeded_devs(Fake::new(), &names, &devs)
+        .text(
+            &["btrfs", "subvolume", "get-default", &top],
+            "ID 5 (FS_TREE)\n",
+        )
+        .text(&["btrfs", "subvolume", "list", "-q", &top], "")
+        .text(&["btrfs", "inspect-internal", "rootid", ALT], "5\n")
+        .content(
+            names[0],
+            &[("etc/fstab", "UUID=FS1 / btrfs defaults 0 0\n"), release],
+        );
+    let [a, b] = names.map(|d| part(d, "btrfs", "FS1"));
+    rigs.push(("btrfs", f, on_two(a, b)));
+
+    let lv = "/dev/mapper/vg0-root";
+    let pvs = names.map(|d| part(d, "LVM2_member", ""));
+    let disks = lsblk_key(&["/dev/vda", "/dev/vdb", "/dev/vdc"]);
+    let mut active = vec![Effect::Node(lv.into())];
+    active.extend(pvs.iter().map(|pv| {
+        let with = pv.clone().kid(n(lv, "lvm", "ext4").uuid("R1"));
+        let [is, with] = [pv, &with].map(|n| n.json().compact());
+        Effect::Edit(disks.clone(), is, with)
+    }));
+    let lvs = DATA_LV.replace("data", "root");
+    let f = clean_ext(Fake::new(), &[lv])
+        .words(&["vgs", "--reportformat"], Out::text(&lvm_vgs()))
+        .words(&["lvs", "--reportformat"], Out::text(&lvs))
+        .words(&["vgchange", "-ay"], Out::text(""))
+        .on(&["vgchange", "-ay"], active)
+        .content(
+            lv,
+            &[("etc/fstab", "UUID=R1 / ext4 defaults 0 1\n"), release],
+        );
+    let [a, b] = pvs;
+    rigs.push(("LVM", f, on_two(a, b)));
+
+    let f = zfs_fake("ONLINE");
+    for (k, o) in f.exact.take() {
+        let k = k.replace("-d /dev/vda3", "-d /dev/vda3 -d /dev/vdb2");
+        f.exact.borrow_mut().insert(k, o);
+    }
+    let [a, b] =
+        ["/dev/vda3", "/dev/vdb2"].map(|d| n(d, "part", "zfs_member").set("label", "rpool"));
+    let mut disks = on_two(part("/dev/vda1", "vfat", "EF"), b);
+    disks[0] = disks[0].clone().kid(a);
+    rigs.push(("ZFS", f, disks));
+
+    let root = [
+        ("etc/fstab", "LABEL=vos-boot /boot ext4 defaults 0 2\n"),
+        release,
+        ("boot/.k", ""),
+        ("var/.k", ""),
+    ];
+    let grub = "menuentry 'Vanilla OS' {\n  configfile \"/abroot/vos-b/grub.cfg\"\n}\n";
+    let mut f = Fake::new();
+    let mut disk = md_disk("/dev/vdb");
+    for (d, label, files) in [
+        ("/dev/vdb1", "vos-boot", &[("grub/grub.cfg", grub)][..]),
+        ("/dev/vdb2", "vos-a", &root),
+        ("/dev/vdb3", "vos-b", &root),
+        ("/dev/vdb4", "vos-var", &[("lib/x", "")]),
+    ] {
+        disk = disk.kid(part(d, "ext4", label).set("label", label));
+        f = on_disk(clean_ext(f, &[d]), d, "/dev/vdb").content(d, files);
+    }
+    rigs.push(("ABRoot", f, vec![disk]));
+    rigs
+}
+
+/// The system is on each disk that a device of its root is on, not on the first
+/// alone.  With one of those a half of a RAID1, --allow-uncovered opened it,
+/// though the other half (vdc), which had only lost its table, was here too.
+#[test]
+fn allow_uncovered_opens_no_system_with_a_device_on_a_half() {
+    let mut opened = Vec::new();
+    for (what, f, nodes) in roots_on_vdb() {
+        let (half, mut lost) = (md_half("1.0", 0), md_half("1.0", 1));
+        lost[..2048 * 512].fill(0);
+        let mut rig: Vec<_> = (nodes.iter())
+            .map(|d| match d.o[0].1.as_str() {
+                Some("/dev/vdb") => (d.clone(), half.clone(), String::new()),
+                _ => (d.clone(), vec![0; 512], String::new()),
+            })
+            .collect();
+        let vdc = md_disk("/dev/vdc");
+        let array = n("/dev/md127", "raid1", "").uuid("");
+        let runs = [&nodes[..], &[md_holds(vdc.clone(), &array)]].concat();
+        rig.push((vdc, lost, md_export("/dev/vdc", 40)));
+        let f = md_rig_on(f, &rig, &runs);
+        let disks: Vec<&str> = (rig.iter())
+            .map(|d| &d.0.o[0].1.as_str().unwrap()[5..])
+            .collect();
+        let o = Opts {
+            allow_uncovered: true,
+            ..opts(&disks, &[("rpool/ROOT", "/run/k")])
+        };
+        let (c, v) = open(&f, &o);
+        if c == 0 {
+            opened.push(what);
+            continue;
+        }
+        let (code, text) = refusal(&v);
+        assert_eq!(code, "md_unhandled", "{what}: {text}");
+        let says = "/dev/vdb and /dev/vdc are marked as disks of one RAID1 (";
+        assert!(text.starts_with(says), "{what}: {text}");
+        all_closed(&f, &["/dev/vdb", "/dev/vdc"]);
+    }
+    assert_eq!(opened, [""; 0], "opened");
 }
 
 /// A btrfs built on a seed device has files of the system on that one's disk

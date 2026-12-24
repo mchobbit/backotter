@@ -480,8 +480,9 @@ Where it departs from the plan:
   them, and of its backup load makes a plain disk with the same
   partitions, UUIDs and files (seen on real arrays).  So is a data array
   beside a system disk.  `--allow-uncovered` lists the other disk of that
-  one instead, but not of the array that the system is on, or a seed
-  device that its btrfs is built on.
+  one instead, but not of an array that any part of the system's root is
+  on: a device of its btrfs or a seed device under that, a disk that its
+  LV is on, or a device of its ZFS pool.
 - Those are disks whose superblocks name one array and that have a file
   system in common, at the same place, however much else differs (swap
   space doesn't count); and a spare, or a disk that is still being rebuilt

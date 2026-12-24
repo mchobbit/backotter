@@ -1234,6 +1234,14 @@ impl<'a> Opener<'a> {
         refuse_dev("md_unhandled", &devs.join(" "), text.join("; "))
     }
 
+    /// ROOT, refused if any device it is on is on one of `no_halves`' disks:
+    /// --allow-uncovered lets only an array by that the system isn't on.
+    fn on_no_half(&self, root: Root) -> R<Root> {
+        let on = |d: &&Dev| self.is_on(&root, d);
+        self.no_halves(|m| Self::subtree(&self.devs, &m.dev).iter().any(on))?;
+        Ok(root)
+    }
+
     #[allow(clippy::too_many_lines)]
     fn md_layer(&mut self) -> R<()> {
         // UUID -> (members with their event counts, the export of the first).
@@ -3696,7 +3704,7 @@ impl<'a> Opener<'a> {
                     dev: None,
                 })?;
             r.abroot = Some(present);
-            return Ok(r);
+            return self.on_no_half(r);
         }
         // ZimaOS (crate::zimaos): its `/` is a squashfs slot, its /etc an
         // overlay on p7; no installed root to open, read offline instead.
@@ -3741,20 +3749,7 @@ impl<'a> Opener<'a> {
             );
         }
         match cands.len() {
-            1 => {
-                let root = cands.remove(0).0;
-                if let RootAt::Dev { dev, .. } | RootAt::Btrfs { dev, .. } = &root.at {
-                    // (--allow-uncovered lets another array's halves by.)  The
-                    // seeds of a btrfs have files of the system too.
-                    let f = self.btrfs.iter().find(|f| f.members.contains(dev));
-                    let seeds = f.map_or(&[][..], |f| &f.seeds);
-                    let on: Vec<&str> = (seeds.iter().chain([dev]))
-                        .filter_map(|d| Some(self.disk_of(d)?.name.as_str()))
-                        .collect();
-                    self.no_halves(|d| on.contains(&d.dev.as_str()))?;
-                }
-                Ok(root)
-            }
+            1 => self.on_no_half(cands.remove(0).0),
             0 if !unlisted.is_empty() => refuse(
                 "command_failed",
                 format!(
@@ -4602,13 +4597,18 @@ impl<'a> Opener<'a> {
 
     /// Whether `/` is on D itself, with no layer between.
     fn holds_root(&self, d: &Dev) -> bool {
-        match self.mounted.as_ref().map(|r| &r.at) {
-            Some(RootAt::Dev { dev, .. }) => d.name == *dev,
-            Some(RootAt::Btrfs { uuid, .. }) => d.fstype == "btrfs" && self.of_btrfs(d, uuid),
-            Some(RootAt::Zfs { dataset, .. }) => {
+        self.mounted.as_ref().is_some_and(|r| self.is_on(r, d))
+    }
+
+    /// Whether ROOT is on D itself, with no layer between: D may be any device
+    /// of its btrfs, a seed of that, or any of its pool.
+    fn is_on(&self, root: &Root, d: &Dev) -> bool {
+        match &root.at {
+            RootAt::Dev { dev, .. } => d.name == *dev,
+            RootAt::Btrfs { uuid, .. } => d.fstype == "btrfs" && self.of_btrfs(d, uuid),
+            RootAt::Zfs { dataset, .. } => {
                 d.fstype == "zfs_member" && dataset.split('/').next() == Some(d.label.as_str())
             }
-            None => false,
         }
     }
 

@@ -1617,6 +1617,27 @@ fi
 # subvolume of a LUKS volume /dev/mapper/cryptroot, a name from its
 # config.scm that no crypttab records and open_luks doesn't give: guix15-luks).
 root_spec=$(awk '!/^[[:space:]]*(#|$)/ && $2 == "/" { print $1; exit }' "$fstab_file" 2>/dev/null || true)
+# t2-only: mx254luks
+# VM_MOUNT_CRYPTTAB=1 (ht1.sh's mx_env, for HoltTest1's private guest of that
+# name: docs/design/mx.md, "HoltTest"): fstab's /dev/mapper/NAME may be a LUKS
+# volume by the name the guest's crypttab gives it, as MX's /home on a volume of
+# its own: crypttab's second field (UUID=, PARTUUID=, /dev/disk/by-*, /dev/vdXN)
+# names the partition, and open_luks opened it above.  Every mount of fstab's
+# must then be there (below), else vm-mount fails: one left out of both sides of
+# a comparison shows as no difference.  VM_MOUNT_FAT_OPTS: more mount options
+# for fstab's vfat ones (letters, digits and _=,.:- only).  Unset, as in every
+# Test2 cell's run, nothing here is done.
+if [[ ${VM_MOUNT_CRYPTTAB:-} == 1 ]]; then
+    [[ ${VM_MOUNT_FAT_OPTS:-} =~ ^[A-Za-z0-9_=,.:-]*$ ]] || { undo; die "VM_MOUNT_FAT_OPTS: not mount options: $VM_MOUNT_FAT_OPTS"; }
+    crypttab=$(guest_file "$mp" /etc/crypttab) || { undo; die "VM_MOUNT_CRYPTTAB=1: no /etc/crypttab in the guest"; }
+    while read -r name spec _; do
+        p=$(resolve "$spec") || { echo "vm-mount: crypttab's $name: $spec is not on this image" >&2; continue; }
+        p=/dev/mapper/vm-mount-$$-${p##*/}
+        [[ " ${parts[*]} " == *" $p "* ]] || { echo "vm-mount: crypttab's $name: $spec isn't open" >&2; continue; }
+        lvdev[/dev/mapper/$name]=$p
+    done < <(awk '!/^[[:space:]]*(#|$)/ { print $1, $2 }' "$crypttab")
+fi
+# t2-only-end
 # deepin (above): its ESP is noauto, and its fstab's binds are not of the tree.
 deepin=""
 if [[ $fstab_file == "$mp/etc/fstab" && -d $mp/ostree/deploy/deepin/deploy ]] && [[ -n $(fstab_line "$fstab_file" /persistent) ]]; then deepin=yes; fi
@@ -1638,9 +1659,22 @@ while read -r spec target type options; do
     fi
     p=$(resolve "$spec") || { [[ -n $root_spec && $spec == "$root_spec" ]] && p=$root; } ||
         { echo "vm-mount: skipping $target: $spec is not on this image" >&2; continue; }
+# t2-only: mx254luks
+    if [[ ${VM_MOUNT_CRYPTTAB:-} == 1 && -n ${VM_MOUNT_FAT_OPTS:-} && $(blkid -s TYPE -o value "$p" || true) == vfat ]]; then
+        mount_fs "$p" "$mp$target" "$VM_MOUNT_FAT_OPTS"; continue
+    fi
+# t2-only-end
     mount_fs "$p" "$mp$target" "$(subvol_opts <<<"$options")"
 done < <(awk '!/^[[:space:]]*(#|$)/ { print $1, $2, $3, $4 }' "$fstab_file" |
     awk '{ print gsub("/", "/", $2), $0 }' | sort -n | cut -d' ' -f2-)
+# t2-only: mx254luks
+if [[ ${VM_MOUNT_CRYPTTAB:-} == 1 ]]; then
+    while read -r spec target type options; do
+        [[ $target != /* || $type == swap || ,$options, == *,noauto,* ]] && continue
+        mountpoint -q "$mp$target" || { undo; die "VM_MOUNT_CRYPTTAB=1: fstab's $target ($spec) isn't mounted (above)"; }
+    done < <(awk '!/^[[:space:]]*(#|$)/ { print $1, $2, $3, $4 }' "$fstab_file")
+fi
+# t2-only-end
 
 if [[ -n $deepin ]]; then
     for t in persistent boot boot/efi; do

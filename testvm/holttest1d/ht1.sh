@@ -3263,6 +3263,56 @@ PY
     export VM_MOUNT_GNOMEOS_USR=no VM_MOUNT_GNOMEOS_ESP_OPTS=$o
     say "note: gnomeos: vm-mount here without /usr (VM_MOUNT_GNOMEOS_USR=no) and the ESP with -o ${o:-nothing more} (the source dump's FAT time, as load mounts it)"
 }
+# t2-only: mx254luks
+# MX 25.4's private guest (docs/design/mx.md, "HoltTest"; no Test2 cell has it, and
+# another guest's run does nothing here).  mx_env, for every vm-mount of its disks here
+# (backup, verify, the restored journal):
+# - VM_MOUNT_CRYPTTAB=1: /home, a LUKS volume of its own that fstab names by its
+#   crypttab name, is mounted too, and a mount of fstab's that isn't there fails
+#   vm-mount, and so the run.  Run mxl1 had /home on neither side, and only
+#   vm-mount's logs said so.
+# - VM_MOUNT_FAT_OPTS: the ESP's FAT time option as load's fat_time_option has it from
+#   the source's dump (as gnomeos_env's).  sysvinit's hwclock gives MX's kernel the
+#   time zone (Paris: sys_tz_minuteswest -60), so load writes the ESP with
+#   time_offset=60, and read without it here its files are an hour newer than the
+#   source's (mxl1: EFI/debian).
+# Exit 1 (a FAIL said) when the dump can't say.
+mx_env() {
+    [[ $G == mx254luks ]] || return 0
+    local o
+    o=$(python3 -I - "$R/dumps/src.json" 2> "$R/logs/mx-env.err" <<'PY'
+import json, sys
+st = json.load(open(sys.argv[1])).get("storage") or {}
+m = next((m for m in st.get("mounts") or [] if m.get("target") == "/boot/efi" and m.get("fstype") == "vfat"), None)
+if m is None:
+    sys.exit("no vfat mount at /boot/efi in the dump")
+named = [o for o in (str(m.get("options") or "") + "," + str(m.get("super_options") or "")).split(",") if o.startswith(("tz=", "time_offset="))]
+tz = st.get("sys_tz_minuteswest")
+if named:
+    print(named[0])
+elif isinstance(tz, int) and not isinstance(tz, bool) and abs(tz) <= 24 * 60:
+    print("tz=UTC" if tz == 0 else f"time_offset={-tz}")
+else:
+    sys.exit(f"no time zone of the source's kernel in the dump (sys_tz_minuteswest {tz})")
+PY
+    ) || { bad "mx254luks: the ESP's time option from the source's dump (dumps/src.json): $(tail -n 1 "$R/logs/mx-env.err")"; return 1; }
+    rm -f "$R/logs/mx-env.err"
+    export VM_MOUNT_CRYPTTAB=1 VM_MOUNT_FAT_OPTS=$o
+    say "note: mx254luks: vm-mount here with every mount of fstab's or none (VM_MOUNT_CRYPTTAB=1), and the ESP with -o $o (the source dump's FAT time, as load mounts it)"
+}
+# mx_home: /home's own files are in both fsmeta records, so the comparison is of them too.
+mx_home() {
+    [[ $G == mx254luks ]] || return 0
+    local w n=()
+    # (The record is one long line of JSON, {"PATH": {...}, ...}: a line a brace, for grep's sake.)
+    for w in src dst; do n+=("$(zstd -dcfq "$(ht_meta "$w")" 2>/dev/null | tr '{' '\n' | grep -acE '"home/tester/([^"\]|\\.)+": $')"); done
+    if ((n[0] > 0 && n[1] > 0)); then
+        ok "mx254luks: /home, a LUKS volume of its own, is compared too: ${n[0]} paths under home/tester in the source's record, ${n[1]} in the restored disk's"
+    else
+        bad "mx254luks: /home isn't compared: ${n[0]} paths under home/tester in the source's record, ${n[1]} in the restored disk's (logs/backup-mount.log, logs/verify-mount.log)"
+    fi
+}
+# t2-only-end
 # WHO VERSION: the running guest's next boot is VERSION's UKI (judge.py
 # gnomeos-oneshot's bootctl set-oneshot, the entry ID `bootctl list` gives
 # its first profile), a reboot in the same QEMU.  Exit 1 (a FAIL said) when
@@ -4446,6 +4496,9 @@ phase_backup() {
     tinyhat_env || return
     easyos_env || return
     gnomeos_env || return
+# t2-only: mx254luks
+    mx_env || return
+# t2-only-end
     rm -rf "$S/repo"; head -c 24 /dev/urandom | base64 > "$S/repo-password"
     mkdir -p "$SRC_MP"
     local key=(); [[ -n $gpass ]] && key=(--key "$gpass")
@@ -5206,6 +5259,9 @@ verify_tree() {
         tu_record_dst "$DST_MP"
         (trap '' TERM INT HUP; exec "$T/vm-umount" "$DST_MP") >> "$R/logs/verify-mount.log" 2>&1; HT_MOUNTED=
         python3 "$T/compare/fsmeta.py" compare "$(ht_meta src)" "$(ht_meta dst)" > "$R/logs/fsmeta-compare.txt" 2>&1
+# t2-only: mx254luks
+        mx_home
+# t2-only-end
         # (--reformat onto btrfs: the source's swap files, which load makes again NOCOW.)
         swapsof=(); [[ ${#REFORMAT[@]} -eq 0 || ! -f $R/dumps/src.json ]] || swapsof=(--swap-files-of "$R/dumps/src.json")
         # (Tiny Hat: the source's dump says its architecture, and so the ESP's loader.)
@@ -5249,6 +5305,9 @@ phase_verify() {
     tinyhat_env || return
     easyos_env || return
     gnomeos_env || return
+# t2-only: mx254luks
+    mx_env || return
+# t2-only-end
     pools_keep   # (HT_POOLS's kept disks: boot_each_disk)
     [[ $VARIANT != bs2 ]] || bs2_verify_begin
     # A rescuer HT_KEEP left up has the targets open.

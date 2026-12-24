@@ -327,6 +327,7 @@ pub(crate) fn taken_for_hidden(v: &Value) -> Vec<usize> {
 /// say so, being made before it was recorded of one whose filesystem was read
 /// at another place too: those `in_doubt`, of a filesystem with another mount
 /// that isn't.  (A new one records of those that they weren't, `covered::warn`.)
+/// Never `/`, which every backup is read from.
 fn guess(v: &Value, hidden: &Hidden) -> Vec<Found> {
     let entries = v.arr_at(&["storage", "mounts"]);
     let sources = v.arr_at(&["storage", "backup_sources"]);
@@ -344,7 +345,7 @@ fn guess(v: &Value, hidden: &Hidden) -> Vec<Found> {
         let is_read = |s: &Value| {
             s.get_str("from") == e.get_str("target") && s.get_str("device") == e.get_str("device")
         };
-        if !is_one(i, e) || !sources.iter().any(is_read) || !in_doubt(v, i) {
+        if target(e) == "/" || !is_one(i, e) || !sources.iter().any(is_read) || !in_doubt(v, i) {
             continue;
         }
         let its = |(k, x): &(usize, &Value)| {

@@ -628,6 +628,9 @@ pub(super) fn text_logins(s: &str) -> Vec<Login> {
         if l.user.is_some() || l.host.as_deref().is_some_and(private_host) {
             out.push(l);
         }
+        // Its port and a folder with an `@`, hidden as a password.
+        let both = s[st..end].split_once(":REDACTED@").map(|(both, _)| both);
+        out.extend(both.filter(|both| both.contains('@')).map(authority));
     }
     let word = |i: usize| &s[i..run_on(s, i, |c| !c.is_whitespace() && !"\"'(),;\\]".contains(c))];
     for (i, by) in s.match_indices(" by ") {

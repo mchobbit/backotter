@@ -490,9 +490,11 @@ class LayerInputs(unittest.TestCase):
     def test_selftest_keys_the_test2_code_and_specs(self):
         r = self.res("gate:selftest", {"host": "mac"})
         self.assertIn("testvm/test2/t2lib/x.py", r.inputs["harness"])
-        self.assertIn("testvm/stictest1/drive.py", r.inputs["harness"])
         self.assertIn("testvm/test2/gate/layers.json", r.inputs["harness"])
-        self.assertNotIn("holt/tests/corpus/debian13/src.json", r.inputs["harness"])   # gate:holt's, by holt/**
+        # drive.py with stictest1's others, and holt/** (its corpus too), as one tree: input each
+        for tree in ("tree:testvm/stictest1/**", "tree:holt/**"):
+            self.assertTrue(r.inputs["harness"].get(tree, "").startswith("dir:"), tree)
+        self.assertEqual([n for n in r.inputs["harness"] if n.startswith(("holt/", "testvm/stictest1/"))], [])
         self.assertEqual(list(r.inputs["host"]), ["controller"])        # (no farm host's facts)
 
 

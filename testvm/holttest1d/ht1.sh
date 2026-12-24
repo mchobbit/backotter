@@ -5470,9 +5470,9 @@ source 1 deepin25|gnomeos51-tpm the source's kept LUKS2 headers copied
 backup 1 nobara44 rawvol:
 backup 1 gnomeos51(-tpm)? rawpart:
 verify 1 gentoo|alpine324-lvm|guix15-lvm GRUB's embedded lvmid
-verify 1 debian13-hostile|chimera-uefi|gentoo-systemd crypttab's key files as on the source
+verify 1 chimera-uefi|debian13-hostile|debian14|gentoo-systemd|peppermint|sparky crypttab's key files as on the source
 verify 1 anduinos2|garuda|kdelinux(-luks)?|leap16|microos|tumbleweed btrfs read-only snapshots
-verify 1 cachyos-zfs|deepin25|guix15(-luks|-lvm|-zfs)?|kaos|kdelinux(-luks)?|mageia10|nobara44|pearos2611|pikaos4|proxmox9(-mirror)?|steamos3|truenas25|void-zbm(-enc)? the restored disk booted through the source's NVRAM entry
+verify 1 cachyos-zfs|debian14|deepin25|guix15(-luks|-lvm|-zfs)?|kaos|kdelinux(-luks)?|lubuntu2604|mageia10|nobara44|pearos2611|pikaos4|proxmox9(-mirror)?|sparky|steamos3|truenas25|tuxedo|ultramarine45|void-zbm(-enc)? the restored disk booted through the source's NVRAM entry
 verify 1 proxmox9(-mirror)? proxmox-boot-tool's ESPs
 verify 1 truenas25(-mirror)? TrueNAS's ESPs
 verify 2 proxmox9-mirror|truenas25-mirror restored disk

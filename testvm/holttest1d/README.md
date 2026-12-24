@@ -1251,8 +1251,11 @@ what runs of the guests with such a thing always say: void-zbm's and
 OpenIndiana's second boot environment, an ostree rollback, an NVRAM entry, a
 key file.  A run with no other FAIL that says fewer of those lines is
 HARNESS, and the FAIL names the check.  A new guest with one gets a line
-there; a guest that loses it for good (an update) leaves it.  BackShot2's
-cases aren't held to the list.
+there (`test_ht1_quiet.py` fails where a Test2 guest's dump in
+holt/tests/corpus shows one and the list lacks the guest, and asks for a
+line of its own for a guest with no dump there yet); a guest that loses it
+for good (an update) leaves it.  BackShot2's cases aren't held to
+the list.
 
 It differs from the plan above in these ways:
 

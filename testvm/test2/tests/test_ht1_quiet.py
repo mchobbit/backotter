@@ -25,6 +25,7 @@ from t2lib import rows_holt  # noqa: E402
 
 shtools.gnu_first("date", "stat", "nproc", "comm", "sort", "tail")
 HOLT = TESTS.parent.parent / "holttest1d"
+CORPUS = TESTS.parent.parent.parent / "holt/tests/corpus"
 LIB = HOLT / "ht1-lib.sh"
 HT1, BSD, TU, BE = ((HOLT / f).read_text() for f in ("ht1.sh", "ht1-bsd.sh", "ht1-tu.sh", "ht1-illumos-be.sh"))
 BASH = shtools.bash(5, 0)
@@ -153,7 +154,7 @@ say "RESULT: $([[ $fails == 0 ]] && echo PASS || echo "FAIL ($fails${{IMG_HARNES
 
     def test_the_lists_name_real_guests_and_lines_the_drivers_say(self):
         known = set(json.loads((TESTS.parent / "holt" / "spec.json").read_text())["entries"])
-        known |= {x.split("\t")[0] for x in (TESTS.parent.parent.parent / "holt/tests/corpus/index.tsv").read_text().splitlines()}
+        known |= {x.split("\t")[0] for x in (CORPUS / "index.tsv").read_text().splitlines()}
         known |= {"alpine324-lvm", "freebsd15-geli-bootpool", "kaos", "kdelinux-luks", "nobara44", "openbsd8-crypt",
                   "truenas25-mirror"}   # (HoltTest1 guests with no Test2 cell)
         for driver, text in ((HT1, HT1 + TU), (BSD, BSD + BE)):
@@ -166,6 +167,70 @@ say "RESULT: $([[ $fails == 0 ]] && echo PASS || echo "FAIL ($fails${{IMG_HARNES
                 self.assertEqual([x for x in names(g) if x not in known], [], t)
                 self.assertTrue(any(t.startswith(x) or x.startswith(t) for x in said) or
                                 re.search(r'("|\\t)' + re.escape(t), text), t)   # (whose="TEXT", be_py's)
+
+
+def key_file(d):
+    """A crypttab volume opened by a key file, as ht1.sh's KEYFILES has it."""
+    return any((c.get("key_file") or "none") not in ("none", "-") and not c["key_file"].startswith("/dev/")
+               for c in d["storage"].get("crypttab") or [])
+
+
+def nvram_entry(d):
+    """Booted through an NVRAM entry on a disk, with Secure Boot off (ht1.sh's GVARS takes no other's uefi-vars.fd)."""
+    e = d["boot"].get("efi") or {}
+    path = next((x.get("device_path") for x in e.get("entries") or [] if x["number"] == e.get("boot_current")), None) or [""]
+    return path[0].startswith("HD(") and d["firmware"].get("secure_boot") is not True
+
+
+def boot(key):
+    return lambda d: bool(d["boot"].get(key))
+
+
+class Corpus(unittest.TestCase):
+    """ht_always against the Test2 guests' own dumps (holt/tests/corpus), so that a guest added later isn't forgotten."""
+
+    # A row's text: whether the runs of a guest with this dump always say it.  (Not the other way round: a dump
+    # can be older than what the guest has now, as oi2610-bios's, of its one boot environment then.)
+    HAS = {
+        "crypttab's key files as on the source": key_file,
+        "the restored disk booted through the source's NVRAM entry": nvram_entry,
+        "proxmox-boot-tool's ESPs": boot("proxmox_boot"),
+        "TrueNAS: every BE's config database": boot("truenas"),
+        "ostree: the restored rollback boot": boot("ostree"),
+        'abroot: the restored "': boot("abroot"),
+        "guix: the restored disk boots generation": boot("store"),
+        "transactional: slot": boot("transactional"),
+        "steamos: the restored --reboot-other boot of slot": boot("steamos"),
+        "ZFSBootMenu: the restored boot of": boot("zfsbootmenu"),
+        "mtree: boot environment": lambda d: len((d["boot"].get("boot_environments") or "").split()) > 1,
+    }
+    # No uefi-vars.fd: the entry is one their own system made in that boot's fresh NVRAM.
+    FRESH = {"kinoite44": "Fedora's bootupd", "omarchy": "Limine's updater"}
+    # A guest with no dump there yet: the rows its kept HoltTest1 runs asked for (None: it has had no run).
+    KEY, NVRAM = "crypttab's key files as on the source", "the restored disk booted through the source's NVRAM entry"
+    NO_DUMP = {"debian14": (KEY, NVRAM), "sparky": (KEY, NVRAM), "peppermint": (KEY,), "lubuntu2604": (NVRAM,), "tuxedo": (NVRAM,),
+               "ultramarine45": (NVRAM,), "kubuntu2604": None, "rocky10-thinlvm": None, "gentoo-btrfs": None, "gentoo-uki": None,
+               "gentoo-luks": None, "gentoo-ugrd": None, "gentoo-sdboot": None}
+
+    def test_each_guest_is_in_the_rows_its_dump_asks_for(self):
+        spec = json.loads((TESTS.parent / "holt/spec.json").read_text())["entries"]
+        listed = {t: {n for _p, _n, g, x in rows(HT1) + rows(BSD) if x == t for n in names(g)} for t in self.HAS}
+        for guest, e in spec.items():
+            if e["kind"] == "offline":   # (ht1-offline.sh has no such checks)
+                continue
+            src = CORPUS / guest / "src.json"
+            if not src.exists():
+                with self.subTest(guest=guest):
+                    self.assertIn(guest, self.NO_DUMP, "no dump in holt/tests/corpus: say in NO_DUMP which of ht_always's rows its runs ask for")
+                    for text in self.NO_DUMP[guest] or ():
+                        self.assertIn(guest, listed[text], text)
+                continue
+            d = json.loads(src.read_text())
+            for text, has in self.HAS.items():
+                if text.endswith("NVRAM entry") and guest in self.FRESH:
+                    continue
+                with self.subTest(guest=guest, row=text):
+                    self.assertTrue(guest in listed[text] or not has(d), "its dump has this, and ht_always's row lacks the guest")
 
 
 class Records(Tmp):

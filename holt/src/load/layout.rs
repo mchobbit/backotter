@@ -88,6 +88,13 @@ impl Disk {
         }
         s + ")"
     }
+
+    /// Whether it has a ZFS pool's label, on itself or on a partition: load
+    /// can't leave it out then (`Layout::leave_out_disks`).
+    pub(crate) fn has_pool_label(&self) -> bool {
+        let mut on = std::iter::once(&self.content).chain(self.parts.iter().map(|p| &p.content));
+        on.any(|c| c.get_str("type") == Some("zfs_member"))
+    }
 }
 
 #[derive(Debug, Clone)]
@@ -1563,10 +1570,7 @@ impl Layout {
                     }
                 },
             };
-            if std::iter::once(&d.content)
-                .chain(d.parts.iter().map(|p| &p.content))
-                .any(|c| s(c, "type").as_deref() == Some("zfs_member"))
-            {
+            if d.has_pool_label() {
                 problems.push(format!("--leave-out-disk {n}: it holds a ZFS pool's vdev, which load can't leave out on {os}; dump again with --only-disk naming the system's disk"));
                 continue;
             }

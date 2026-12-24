@@ -711,11 +711,18 @@ impl Builder<'_> {
         if !others.is_empty() && !system.is_empty() {
             let names: Vec<String> = others.iter().map(|(n, _)| n.clone()).collect();
             let what: Vec<&str> = others.iter().map(|(_, d)| d.as_str()).collect();
-            let text = self.images_text("SteamOS", "the eight SteamOS partitions only", &others);
-            let text = text.unwrap_or_else(|| format!("SteamOS: the dump has {} too, which isn't the system's disk: its files aren't in the backup (the eight SteamOS partitions only), so a restore would erase its target and leave it empty; to leave it out (no target, nothing erased or written there), give load --leave-out-disk {}; or dump again with --only-disk {}", what.join("; "), names.join(" --leave-out-disk "), system.join(" --only-disk ")));
+            let stuck = self.cant_leave_out(&names, &system);
+            let tree = "the eight SteamOS partitions only";
+            let text = self.images_text("SteamOS", tree, &others, stuck.as_deref());
+            let text = text.unwrap_or_else(|| {
+                let todo = stuck.clone().unwrap_or_else(|| format!("to leave it out (no target, nothing erased or written there), give load --leave-out-disk {}; or dump again with --only-disk {}", names.join(" --leave-out-disk "), system.join(" --only-disk ")));
+                format!("SteamOS: the dump has {} too, which isn't the system's disk: its files aren't in the backup ({tree}), so a restore would erase its target and leave it empty; {todo}", what.join("; "))
+            });
             // Coded as the own-tree systems' (load/unbacked.rs
             // `other_disk_problems`): bko-rescue offers to leave them out.
+            // (Not where load can't.)
             let images = super::unbacked::images_on(self.layout, &names);
+            let names = if stuck.is_some() { Vec::new() } else { names };
             self.coded(
                 super::codes::Problem::new(super::codes::ProblemCode::DiskNotInBackup, text)
                     .with("disks", names)

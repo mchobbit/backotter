@@ -2041,18 +2041,27 @@ impl Builder<'_> {
             return;
         };
         let out: Vec<String> = others.iter().map(|(n, _)| n.clone()).collect();
-        let text = self.images_text(os, tree, &others).unwrap_or_else(|| {
+        let stuck = self.cant_leave_out(&out, &system);
+        let text = self.images_text(os, tree, &others, stuck.as_deref());
+        let text = text.unwrap_or_else(|| {
             let what: Vec<&str> = others.iter().map(|(_, d)| d.as_str()).collect();
+            let todo = stuck.clone().unwrap_or_else(|| {
+                format!(
+                    "to leave it out (no target, nothing erased or written there), give load --leave-out-disk {}; or dump again with --only-disk {}",
+                    out.join(" --leave-out-disk "),
+                    system.join(" --only-disk ")
+                )
+            });
             format!(
-                "{os}: the dump has {} too, which holds nothing of the backup's tree: its files aren't in the backup ({tree}), so a restore would erase its target and leave it empty; to leave it out (no target, nothing erased or written there), give load --leave-out-disk {}; or dump again with --only-disk {}",
-                what.join("; "),
-                out.join(" --leave-out-disk "),
-                system.join(" --only-disk ")
+                "{os}: the dump has {} too, which holds nothing of the backup's tree: its files aren't in the backup ({tree}), so a restore would erase its target and leave it empty; {todo}",
+                what.join("; ")
             )
         });
         // `disks`: what --leave-out-disk takes, one a disk (bko-rescue's
         // offer to leave them out, holt-json.md "Plan problems").
+        // None where load leaves them all in: nothing to offer.
         let images = images_on(self.layout, &out);
+        let out = if stuck.is_some() { Vec::new() } else { out };
         self.coded(
             Problem::new(ProblemCode::DiskNotInBackup, text)
                 .with("disks", out)
@@ -2062,15 +2071,53 @@ impl Builder<'_> {
         );
     }
 
+    /// What to do about the disks NAMES, which `disk_not_in_backup` refuses,
+    /// where load can't leave them out (`Layout::leave_out_disks`: one has a
+    /// ZFS pool's label): why, and to dump again with the system's, SYSTEM,
+    /// alone; within a sentence.  None: it can.
+    pub(crate) fn cant_leave_out(&self, names: &[String], system: &[String]) -> Option<String> {
+        let l = self.layout;
+        if l.leave_out_disks(names).problems.is_empty() {
+            return None;
+        }
+        let of = |d: &&Disk| names.contains(&d.name) && d.has_pool_label();
+        let zfs = l.disks.iter().filter(of).map(|d| d.name.as_str());
+        let zfs: Vec<&str> = zfs.collect();
+        let why = if zfs.is_empty() {
+            String::new()
+        } else {
+            format!(", as a ZFS pool's vdev is on {}", zfs.join(" and on "))
+        };
+        // (dump --only-disk refuses to leave out a volume group in use.)
+        let on = |g: &&Value| {
+            let mut pvs = g.arr_at(&["physical_volumes"]).iter();
+            pvs.any(|p| s(p, "device").is_some_and(|d| l.on_disks(&d, names, 0)))
+        };
+        let vgs = l.arr(&["storage", "lvm", "volume_groups"]).iter();
+        let vgs: Vec<String> = vgs.filter(on).filter_map(|g| s(g, "name")).collect();
+        let first = if vgs.is_empty() {
+            String::new()
+        } else {
+            let vgs = vgs.join(" ");
+            format!(" once no volume group there is in use (`vgchange -an {vgs}`)")
+        };
+        Some(format!(
+            "load can't leave {} out{why}: dump again with --only-disk {}{first}",
+            if names.len() == 1 { "it" } else { "them" },
+            system.join(" --only-disk ")
+        ))
+    }
+
     /// What `disk_not_in_backup` says of OTHERS, disks that system OS's backup,
     /// TREE, has only images of (each one's name, and its description): those
-    /// images, and what would come back empty beside them.  None: the backup
-    /// has no image of what is on them.
+    /// images, what would come back empty beside them, and what to do (STUCK:
+    /// `cant_leave_out`'s).  None: the backup has no image of what is on them.
     pub(crate) fn images_text(
         &self,
         os: &str,
         tree: &str,
         others: &[(String, String)],
+        stuck: Option<&str>,
     ) -> Option<String> {
         let names: Vec<String> = others.iter().map(|(n, _)| n.clone()).collect();
         let what: Vec<&str> = others.iter().map(|(_, d)| d.as_str()).collect();
@@ -2093,10 +2140,18 @@ impl Builder<'_> {
             format!(", and {}, would come back EMPTY", lost.join(", and "))
         };
         // (dump --only-disk refuses to leave out a volume group in use.)
+        let todo = stuck.map_or_else(
+            || {
+                format!(
+                    "to leave {disks} out (no target, nothing erased or written there, so not {that} either), give load --leave-out-disk {}",
+                    names.join(" --leave-out-disk ")
+                )
+            },
+            str::to_string,
+        );
         Some(format!(
-            "{os}: the dump has {} too, of which the backup has only the {images}: {its} files aren't in the backup ({tree}), so a restore would erase {targets} and write nothing back but {that}{empty}; to leave {disks} out (no target, nothing erased or written there, so not {that} either), give load --leave-out-disk {}",
-            what.join("; "),
-            names.join(" --leave-out-disk ")
+            "{os}: the dump has {} too, of which the backup has only the {images}: {its} files aren't in the backup ({tree}), so a restore would erase {targets} and write nothing back but {that}{empty}; {todo}",
+            what.join("; ")
         ))
     }
 

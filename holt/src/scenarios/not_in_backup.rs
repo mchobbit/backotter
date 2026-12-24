@@ -4991,6 +4991,59 @@ fn a_hidden_filesystem_is_no_problem_on_other_disks() {
     }
 }
 
+/// A filesystem on a whole disk, with no partition table, is as one on a
+/// partition: hidden, hidden but read elsewhere, and mounted nowhere, in the
+/// dump, the plan, and a restore onto the disks it is on.
+#[test]
+fn a_whole_disks_filesystem_is_as_a_partitions() {
+    let machine = |whole: bool| {
+        let t = machine("not-in-backup-disks", "", "");
+        for (d, nr, id, label) in [("sdk", 160, 0x33, "old"), ("sdl", 176, 0x44, "new")] {
+            let fs = ext4(id, label);
+            data_disk(&t, d, (8, nr), &if whole { fs } else { mbr_disk(&fs) });
+        }
+        t
+    };
+    let whole = |s: &str| {
+        ["sdk", "sdl", "vdd", "vde", "sdr", "sds"]
+            .iter()
+            .fold(s.to_string(), |s, d| s.replace(&format!("{d}1"), d))
+            .replace(" 8:161 ", " 8:160 ")
+            .replace(" 8:177 ", " 8:176 ")
+    };
+    let disks = [("sda", "vdc"), ("sdk", "vdd"), ("sdl", "vde")];
+    let args = in_place(&disks);
+    let line = fstab_line(0x33, "/srv");
+    let away = old_at("/", "/mnt/old");
+    let mut refused = Vec::new();
+    for (fstab, mounts) in [
+        (String::new(), format!("{OLD}{NEW}")),
+        (line.clone(), format!("{OLD}{NEW}")),
+        (line.clone(), BELOW.to_string()),
+        (line.clone(), format!("{OLD}{NEW}{away}")),
+        (line, String::new()),
+        (String::new(), NEW.replace("24 23", "24 22")),
+    ] {
+        let [part, disk] = [false, true].map(|is_whole| {
+            let t = machine(is_whole);
+            let of = |s: &str| if is_whole { whole(s) } else { s.to_string() };
+            let v = hidden_dump(&t, &fstab, &of(mounts.as_str()), &[]);
+            let warnings: Vec<String> = hidden_warnings(&v).iter().map(|w| whole(w)).collect();
+            let b = planned(&v);
+            let notes = [hidden_notes(&b), not_restored(&b)].concat();
+            let notes = notes.iter().map(|n| whole(&n.text));
+            let notes: Vec<String> = notes.chain(moved_notes(&b).iter().map(|n| whole(n))).collect();
+            let places: Vec<String> = places(&b).iter().map(|p| whole(p)).collect();
+            let only = only_copies(&v, &itself(&t, &disks), &args, &[]);
+            let only: Vec<String> = only.iter().map(|p| whole(&p.text)).collect();
+            (warnings, notes, places, only)
+        });
+        assert_eq!(part, disk, "{fstab}{mounts}");
+        refused.push(disk.3.len());
+    }
+    assert_eq!(refused, [1, 1, 1, 0, 2, 1]);
+}
+
 /// On the source's own disks the restore would erase the only copy of what is
 /// on a hidden filesystem: `only_copy`, exit 4, which says what hid it, and
 /// what to do about it as the note does.  `--accept-empty sdk1` leads to the

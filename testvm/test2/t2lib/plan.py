@@ -1581,19 +1581,25 @@ class Planner:
 
     def rescue_spent(self, cell, h, plat):
         """Why +rescue CELL can tell nothing new of host H's rescue-bin's bko-rescue, which rescue/ has moved on
-        from (rescue_behind), or None: its newest run of these two binaries failed, or what drives bko-rescue in
-        the run (the files its entry has and the +img cell's hasn't: the launcher, the driver) has changed since
-        too, and that run was no PASS with them as they are."""
+        from (rescue_behind), or None: its newest run of just what it would run now failed (a FAIL that the
+        harness, the judge, the guest or the image may have caused, changed since, another run can answer), or
+        what drives bko-rescue in the run (the files its entry has and the +img cell's hasn't: the launcher, the
+        driver) has changed since too, and its newest run was no PASS with them as they are."""
         v, name = View(cell, "holt"), f"{plat}/bko-rescue"
         rows = (self.bin_rows().get(("holt", name, f"sha256:{self.rescue_bin_of(h, plat)}")) or {}).get(cell) or ()
-        was = next((r for r in rows if r.get("kind") == "run"), None)
-        if was and was.get("verdict") == "FAIL" and self.own_fail(v, was) \
-                and was["inputs"]["bin"].get(f"{plat}/bko-holt") == "code:" + self.tree_holt_code():
-            return f"its newest run of these two binaries is a FAIL ({was.get('id')})"
+        rows, res = [r for r in rows if r.get("kind") == "run"], self.resolve(v, h)
+
+        def as_now(r):
+            return res is not None and r["inputs"]["bin"].get(f"{plat}/bko-holt") == "code:" + self.tree_holt_code() \
+                and not self.name_diffs(r["inputs"], res.inputs, [g for g in HARD if g != "bin"])
+        last = next((r for r in rows if pass_like(r) or as_now(r)), None)
+        if last and last.get("verdict") == "FAIL" and self.own_fail(v, last):
+            return f"its newest run of these two binaries, with all else as it is now, is a FAIL ({last.get('id')})"
         sf, rc = self.ctx.specs.get("holt"), self.ctx.facts[h]["rescue_bin"]["commits"][plat]
         own, img = (keys._list(sf.entry(v.name, x).get("harness")) for x in ("rescue", "img"))
         moved = sorted(self.changed_paths(rc, {}, [p for p in own if p not in img]))
         now = {p: f"sha256:{self.ctx.src.sha256(p)}" for p in moved}
+        was = rows[0] if rows else None
         if not moved or was and pass_like(was) and now.items() <= ((was.get("inputs") or {}).get("harness") or {}).items():
             return None
         return f"{', '.join(moved)} changed since too, and a run would pair {'them' if len(moved) > 1 else 'it'} with the old bko-rescue"
@@ -2549,16 +2555,27 @@ class Planner:
         if cell is None:
             return out
         # How to test it: the cell drives rescue-bin's bko-rescue with the checkout's bko-holt, where a round would
-        # ship the two; a run by hand, the pinned image's own two.
-        out["canary"] = cell
+        # ship the two; a run by hand, the pinned image's own two, which can't answer their own FAIL.  A rebuild
+        # takes what rescue-bin and holt-bin have, so for one that failed: the same again until they are refreshed.
+        out["canary"], here = cell, self.tree_holt_code()
         up = [h for h in self.ctx.hosts if h in self.ctx.facts]
-        have = [h for h in up if self.rescue_bin_of(h, plat) == hexd and not self.rescue_unfit(h, plat)
+        runs = [h for h in up if self.rescue_bin_of(h, plat) and not self.rescue_unfit(h, plat)
                 and not (self.rescue_behind(h, plat) and self.rescue_spent(cell, h, plat))]
-        if have and (code == self.tree_holt_code() or not (asked or own_bad or st in ok)):
+        have = [h for h in runs if self.rescue_bin_of(h, plat) == hexd]
+        if have and (code == here or not (asked or own_bad or st in ok)):
             out["command"] = self.cell_command(cell) + (f" --hosts {','.join(have)}" if len(have) < len(up) else "")
+            return out
+        lanes, at = f"stick/img-lanes.sh {plat}", self.ctx.head if self.holt_from() else "COMMIT"
+        ways = [] if own_bad else [f"HT_VARIANT=rescue ht1.sh {cell[5:].split('+')[0]} by hand, on the pinned image's own"
+                                   " (testvm/holttest1d/README.md)"]
+        if own_bad or bad:
+            ways.append(self.cell_command(cell)
+                        + ("" if runs else f" once rescue-bin is refreshed ({rescue_refresh(at, ' ' + plat)})")
+                        + (f", then stick/img-refresh-holt.sh {at} {here} {plat} and" if code != here else ", then")
+                        + f" {lanes} to rebuild the image")
         else:
-            out["command"] = (f"HT_VARIANT=rescue ht1.sh {cell[5:].split('+')[0]} by hand, on the pinned image's own"
-                              f" (testvm/holttest1d/README.md), or rebuild the image (stick/img-lanes.sh {plat})")
+            ways.append(f"rebuild the image ({lanes})")
+        out["command"] = ", or ".join(ways)
         return out
 
     def judge_binary(self, plat, name, hexd, im):

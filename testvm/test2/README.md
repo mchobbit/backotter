@@ -239,10 +239,10 @@ the first and the platform's image.  It runs only two that an image round would 
 (`stick/img_round.py`'s `rescue_check`): while rescue-bin is behind holt/ it is not runnable
 (`refresh rescue-bin first`), which fails and stops nothing, and a note in the plan and the
 report names it.  With rescue-bin behind rescue/ alone it runs, and it and a note say which
-bko-rescue it tests; not where that one's newest run is a FAIL, or its launcher or driver has
-changed since too.  Any code change makes it due (`holt:pair`), as ImgTest2 wants a PASS of an
-image's own two; a new image alone leaves it soft-stale.  All seven take ~62 gm; SweepTest2
-has none of them (`holt.rescue.in_sweep`).  A `+json` cell (`HT_VARIANT=json`, since
+bko-rescue it tests; not where that one's newest run is a FAIL with the harness, judge, guest
+and image as they are now, or its launcher or driver has changed since too.  Any code change
+makes it due (`holt:pair`), as ImgTest2 wants a PASS of an image's own two; a new image alone
+leaves it soft-stale.  All seven take ~62 gm; SweepTest2 has none of them (`holt.rescue.in_sweep`).  A `+json` cell (`HT_VARIANT=json`, since
 2026-12-23; docs/design/rescue-tui.md, "The +json cells": debian13-stack, freebsd15-geli)
 follows its guest's golden plan after a code change, as `+bigger` does, and runs too
 (`holt:protocol`) when git can't show the change or it is of load --json's own files

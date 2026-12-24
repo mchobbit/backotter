@@ -868,7 +868,8 @@ boot tests on every image (BIOS and UEFI).
   rescue/ less tests/, abi/ and the documents, and holt/src/json.rs).  The
   script needs no git to compare them, an uncommitted edit matches no commit,
   and a build made at another commit counts where the sources are the same.
-  No record, or another's, refuses the refresh and says what to build.
+  No record, or another's, refuses the refresh and says what to build.  Each
+  copy must be the build that was checked, or the set keeps what it had.
 - Every image build takes bko-rescue when the set has the platform, and
   warns when it hasn't (`make-img-bsd.sh`, `build-backotter-layer.sh` with
   the ELF-machine check and `bko-rescue --version` in the chroot, each
@@ -3727,10 +3728,13 @@ two (rescue-bin's bko-rescue is the pin's too until the next refresh):
   rescue/ has it now`, with the commits since (not of tests, comments,
   documents or version lines alone).  Where a run could tell nothing new the
   cell is not runnable until the refresh: its newest run of the same two
-  binaries is a FAIL (a fix in rescue/ isn't in them), or its launcher,
-  bko-store or driver has changed since as well, and the two haven't passed
-  with it as it is.  An image that carries that pair then needs a refresh and
-  a rebuild, or a run by hand.
+  binaries is a FAIL (a fix in rescue/ isn't in them) and the harness, the
+  judge, the guest and the image are what they were (once one has changed it
+  runs again: the FAIL may have been that one's), or its launcher, bko-store
+  or driver has changed since as well, and the two haven't passed with it as
+  it is.  An image that carries that pair then needs the refresh and after it
+  a rebuild (which alone would take the same bko-rescue again) or, where the
+  pair hasn't failed, a run by hand.
 - The launcher and bko-store are the checkout's, as the next image's;
   rustic-bko is the pinned image's.
 - The row (rows_holt.py) has both sha256s as the image gave them once they
@@ -3764,12 +3768,13 @@ ImgTest2 child).
 `refuse:bko-rescue`).  An image built from 2026-12-24 on (its file name's
 day; `holt.rescue.images_from`) needs a PASS of its platform's +rescue cell
 with its own bko-rescue and its own bko-holt together: without one it isn't
-run, and the plan names the command.  The image's own two are judged first:
-their newest run decides, and only where they have none does a FAIL of that
-bko-rescue with another bko-holt refuse the image.  Each host's image is
-judged by itself, and one refused refuses the cell.  Three gaps let an image
-by, and are never silent: the plan's note, the row of the host's image
-(`refuse:bko-rescue` SKIP for the first) and the report say
+run, and the plan names the command (for one whose own two failed and that no
+cell can run again: the refresh, the cell, the rebuild).  The image's own
+two are judged first: their newest run decides, and only where they have none
+does a FAIL of that bko-rescue with another bko-holt refuse the image.  Each
+host's image is judged by itself, and one refused refuses the cell.  Three
+gaps let an image by, and are never silent: the plan's note, the row of the
+host's image (`refuse:bko-rescue` SKIP for the first) and the report say
 
 - `bko-rescue untested at its digest`: no run at all, on an image built
   before that day, or of a platform with no +rescue cell;

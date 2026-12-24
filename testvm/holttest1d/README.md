@@ -1304,7 +1304,9 @@ It differs from the plan above in these ways:
     systemd-boot's in `/usr`, and as `grub*.efi` the signed GRUB there, or
     grub-install's `core.efi` where none is installed.  `EFI/BOOT/BOOT*.EFI`
     is shim or systemd-boot, or GRUB where the source's was or where there
-    is no shim or no signed GRUB.  Load installs none for Fedora, Rocky,
+    is no shim or no signed GRUB.  `BOOT*.CSV` is the shim package's, or of
+    the size of the text that Ubuntu's grub-install writes there itself with
+    `GRUB_DISTRIBUTOR`'s name.  Load installs none for Fedora, Rocky,
     openSUSE, AnduinOS, Limine, rEFInd, ZFSBootMenu, ELILO, Solus, NixOS or
     Guix, and never writes a second ESP: there the ESP is the source's (a
     Guix or NixOS loader in a BackShot2 case, `--drifted`, aside);

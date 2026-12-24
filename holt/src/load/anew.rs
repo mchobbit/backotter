@@ -851,8 +851,6 @@ pub(crate) struct Before {
     unknown: BTreeSet<Option<String>>,
     /// Some of that was where assemble or format makes something.
     over_unknown: bool,
-    /// An assemble stage began before and didn't end (`undone`).
-    again: bool,
     /// `whole_arrays`.
     pub(crate) agreed: BTreeSet<String>,
     /// Those, and the members of the arrays that were open.
@@ -891,9 +889,7 @@ impl Before {
         let own = now.into_iter().filter(|(p, _)| was(p));
         known.begun.extend(own.filter_map(|(_, f)| f.sha));
         let mut now = Self::with(known, layout, mapping, system, built, sys);
-        now.unknown.extend(self.unknown);
         now.over_unknown |= self.over_unknown;
-        now.again = true;
         now
     }
 
@@ -923,7 +919,6 @@ impl Before {
             whole,
             over_unknown: unknown.iter().any(|(p, _)| p.stage != Stage::Partition),
             unknown: unknown.iter().map(|(_, f)| f.sha.clone()).collect(),
-            again: false,
             there,
             known,
         }
@@ -966,13 +961,12 @@ impl Before {
         }
     }
 
-    /// The marks' lines after stage S, which ran RAN of its commands, at its
-    /// end (ENDED) or where it stopped or failed.
+    /// The marks' lines after stage S, at its end (ENDED) or where it stopped
+    /// or failed.
     #[allow(clippy::too_many_arguments)]
     pub(crate) fn after(
         &self,
         s: Stage,
-        ran: &[Cmd],
         ended: bool,
         layout: &Layout,
         mapping: &Mapping,
@@ -1006,19 +1000,9 @@ impl Before {
                         left.older.extend(f.half.filter(|_| !self.over_unknown));
                     }
                     // Run again, assemble makes anew what it had made when it
-                    // stopped, where what is put into that since shows.  Not
-                    // a volume group that it hadn't come to: that came back
-                    // with an array, and is older as above, but after an
-                    // earlier attempt somebody may have made it.
-                    let vg = |c: &Cmd| c.argv.first().is_some_and(|p| p == "vgcfgrestore");
-                    let mut made = ran.iter().filter(|c| vg(c));
-                    let is_ours = f.content.get_str("vg_name").is_none()
-                        || made.any(|c| names_node(c, &p.node));
-                    let shows = new && !ended && p.volumes.is_some();
-                    if shows && is_ours {
+                    // stopped, where what is put into that since shows.
+                    if new && !ended && p.volumes.is_some() {
                         left.begun.insert(sha);
-                    } else if shows && !self.over_unknown && !self.again {
-                        left.older.insert(sha);
                     }
                 }
                 (_, Stage::Assemble) => {}

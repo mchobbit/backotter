@@ -241,9 +241,7 @@ containers, volume groups and pools that `assemble` had made when it stopped
 (not one where load can't tell where a volume in it is: past the smallest
 member of a raid0, in a linear array, or in a group in another's volume).
 Those go as `assemble` ends or `format` begins: from then on a restore may be
-in one.  A volume group that came back with an array isn't "begun" but
-"older", and neither where an earlier attempt had stopped: somebody may have
-made it since.
+in one.
 As "held" it has the members of an array that `assemble` made of members
 that didn't agree (below): which half of a mirror is read is chance, so while
 they hold just that, `format` is due and `mount` refused, whatever the array

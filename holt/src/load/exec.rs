@@ -1820,15 +1820,15 @@ fn run_core(
                 began.whole.extend(whole.cloned());
             }
         }
-        let write_left = |ran: &[Cmd], ended: Option<bool>| {
+        let write_left = |ended: Option<bool>| {
             let Some(was) = &before else { return Ok(()) };
             let text = match ended {
                 None => was.begins(s),
-                Some(ended) => was.after(s, ran, ended, layout, m, sy, b, sys),
+                Some(ended) => was.after(s, ended, layout, m, sy, b, sys),
             };
             mark_left(sys, &status::disk_marks(anew::LEFT, &text, m, sy, sys), &p)
         };
-        let part_way = |log: &mut Option<std::fs::File>, ran: &[Cmd], begun: bool| {
+        let part_way = |log: &mut Option<std::fs::File>, begun: bool| {
             if s == Stage::Format {
                 unmount_format_leftovers(layout, sys, log);
             }
@@ -1847,14 +1847,14 @@ fn run_core(
                 let gone = now.try_for_each(|f| forget_mark(sys, &f));
                 gone.and_then(|()| write_records(sys, &left_was))
             } else {
-                write_left(ran, Some(false))
+                write_left(Some(false))
             };
             if let Err(e) = marked {
                 log_line(log, &format!("note: {e}"));
             }
         };
         if let Some(sig) = signal {
-            part_way(&mut log, &[], true);
+            part_way(&mut log, true);
             crate::sys::die_of(sig);
         }
         // Whose copy the restore stage makes, and whose is there until that
@@ -2095,7 +2095,7 @@ fn run_core(
         // asked for them; the wipe after them still runs.
         let keys_were_done = s == Stage::Boot && status::keys_done_here(layout, &p.mapping, sys);
         if matches!(s, Stage::Partition | Stage::Format) {
-            if let Err(e) = write_left(&[], None) {
+            if let Err(e) = write_left(None) {
                 log_line(&mut log, &format!("note: {e}"));
             }
         }
@@ -2114,7 +2114,7 @@ fn run_core(
                 if !copied {
                     nothing_copied(sys, &copy_marks(there.as_deref()), &mut log);
                 }
-                part_way(&mut log, &cmds[..i], again || any_before(i));
+                part_way(&mut log, again || any_before(i));
                 return stopped(ev, &mut log, out, err);
             }
             if keys_were_done && c.key_step {
@@ -2225,7 +2225,7 @@ fn run_core(
                     if !copied {
                         nothing_copied(sys, &copy_marks(there.as_deref()), &mut log);
                     }
-                    part_way(&mut log, &cmds[..=i], again || any_before(i));
+                    part_way(&mut log, again || any_before(i));
                     // Text mode's stop by a signal (`term_stop`).
                     if let Some(sig) = crate::sys::term_taken() {
                         crate::sys::die_of(sig);
@@ -2338,7 +2338,7 @@ fn run_core(
         }
         // First, what is there now: what an array gives back, or a partition
         // stage leaves, is older than the partitions, and format is due.
-        if let Err(e) = write_left(cmds, Some(true)) {
+        if let Err(e) = write_left(Some(true)) {
             log_line(&mut log, &format!("FAILED: {e}"));
             ev.fail(
                 jsonout::failed_event(

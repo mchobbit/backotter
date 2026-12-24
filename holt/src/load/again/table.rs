@@ -1524,6 +1524,38 @@ fn a_restore_by_hand_after_a_stopped_assemble_is_kept() {
     }
 }
 
+/// Nor is one older than this session that comes back in what assemble, given
+/// --erase, has made again.
+#[test]
+fn a_restore_by_hand_that_comes_back_is_kept() {
+    for (on, at) in [
+        (On::Array, "mdadm --create"),
+        (On::Beside, "mdadm --create"),
+        (On::Volume, "--activate y"),
+        (On::ArrayVolume, "--activate y"),
+    ] {
+        for json in JSON {
+            let d = Disks::new("again-table-back", on, ["TARGET-1", "TARGET-2"], true);
+            d.stop.set(Some((at, Done)));
+            assert_eq!(d.go("vdb", A, &CLOSE).0, EXIT_FAILED);
+            for s in &STAGES[2..5] {
+                d.by_hand("vdb", *s);
+            }
+            d.work(&Cmd::new(&["umount"]), "umount /mnt/bko-target", false)
+                .unwrap();
+            let again = ["--only", "assemble", "--commit"];
+            d.ok("vdb", A, &[&ERASE[..], &again, json].concat())
+                .unwrap();
+            for snap in [A, B] {
+                let close = ["--through", "close", "--commit"];
+                d.try_it("vdb", snap, &[&close, json].concat())
+                    .unwrap_or_else(|e| panic!("{on:?}: {e}"));
+            }
+            assert!(d.finished("vdb"), "{on:?}");
+        }
+    }
+}
+
 /// Two disks with one serial, and A's copy on one of them: whose it is goes
 /// by the disk's name, so it isn't named, as a snapshot to go on with.
 #[test]
@@ -1997,6 +2029,21 @@ fn a_stage_that_changed_nothing_leaves_nothing_half_done() {
             assert!(d.finished("vdb"));
         }
     }
+}
+
+/// Nor has one changed nothing that opened a blank array, which nothing but
+/// its node shows: the same command takes it down first.
+#[test]
+fn a_blank_array_that_the_first_command_opened_comes_down() {
+    let d = Disks::new("again-table-opened", On::Array, ["BRIDGE"; 2], false);
+    let run = |s| ["--erase", "/dev/vdb", "--only", s, "--commit"];
+    for s in ["partition", "assemble"] {
+        d.ok("vdb", A, &run(s)).unwrap();
+    }
+    d.let_go();
+    d.stop.set(Some(("mdadm --create", Done)));
+    assert_eq!(d.go("vdb", A, &run("assemble")).0, EXIT_FAILED);
+    d.ok("vdb", A, &run("assemble")).unwrap();
 }
 
 /// A disk that comes later with the serial of one load wrote to has none of

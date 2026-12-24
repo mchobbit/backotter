@@ -3817,12 +3817,27 @@ impl<'a> Opener<'a> {
         } else {
             pick.iter().map(|r| r.1.clone()).collect()
         };
-        let mut texts = Vec::new();
+        let (mut texts, mut limine) = (Vec::new(), Vec::new());
         let mut seen = BTreeSet::new();
         for p in &from {
             let dir = at(p);
             texts.extend(self.own_boot_texts(&dir));
-            texts.extend(self.boot_texts_in(&dir, &mut seen)?.0);
+            limine.extend(self.limine_texts(&dir, "boot/"));
+            let (more, its) = self.boot_texts_in(&dir, &mut seen)?;
+            texts.extend(more);
+            limine.extend(its);
+        }
+        let fstabs = from
+            .iter()
+            .filter_map(|p| self.read_in(&at(p), "etc/fstab"));
+        let slash = fstabs
+            .flat_map(|t| crate::mounts::parse_fstab(&t))
+            .filter(|e| e.file == "/")
+            .map(|e| e.spec)
+            .collect();
+        let lines = texts.iter().chain(&limine);
+        if let Some(text) = self.seed_boots(uuid, lines, slash) {
+            return refuse("two_roots", text);
         }
         let mut named: Vec<(u64, String, bool)> = Vec::new();
         let mut rootless: BTreeSet<String> = BTreeSet::new();
@@ -3931,6 +3946,53 @@ impl<'a> Opener<'a> {
                     .join(", ")
             ),
         )
+    }
+
+    /// The refusal of the btrfs UUID, which holds an installed system and is
+    /// built on a seed, where what the seed holds is the one that boots: the
+    /// command lines in LINES, or SLASH, what its fstab has for /, name the
+    /// seed, and none names UUID.  The kernel mounts either by its own UUID.
+    fn seed_boots<'t>(
+        &self,
+        uuid: &str,
+        lines: impl Iterator<Item = &'t String>,
+        slash: Vec<String>,
+    ) -> Option<String> {
+        let f = self.btrfs.iter().find(|f| f.uuid == uuid)?;
+        let seeds: Vec<&Dev> = f.seeds.iter().filter_map(|d| self.dev(d)).collect();
+        // (A label both have names neither.)
+        let named = |spec: &String| {
+            let d = self.resolve_spec(spec)?;
+            let label = ["LABEL=", "/dev/disk/by-label/"];
+            let both = label.iter().any(|p| spec.starts_with(p))
+                && seeds.iter().any(|s| s.label == d.label && s.uuid != d.uuid);
+            (!both).then_some(d.uuid)
+        };
+        let boot = lines.flat_map(|t| {
+            let t = parse::uncommented(t);
+            t.lines().filter_map(parse::cmdline_root).collect::<Vec<_>>()
+        });
+        let boot: Vec<String> = boot.filter_map(|r| named(&r)).collect();
+        let slash: Vec<String> = slash.iter().filter_map(named).collect();
+        if boot.iter().chain(&slash).any(|u| u == uuid) {
+            return None;
+        }
+        [
+            (boot, "the boot entries name"),
+            (slash, "its fstab mounts / from"),
+        ]
+        .iter()
+        .find_map(|(names, by)| {
+            let s = seeds.iter().find(|s| names.contains(&s.uuid))?;
+            Some(format!(
+                "btrfs {uuid} ({}) is built on the seed device {} (btrfs {}), and each may be the installed system: {by} btrfs {}, and nothing names btrfs {uuid}: not opened; to open btrfs {}, leave the disk of btrfs {uuid} out (--disk with the others only), or disconnect it; if btrfs {uuid} is the installed system, put its UUID there in place of the seed's, and try again",
+                f.members.join(", "),
+                s.name,
+                s.uuid,
+                s.uuid,
+                s.uuid
+            ))
+        })
     }
 
     /// The kernel command lines the installed system at DIR keeps in

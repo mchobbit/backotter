@@ -1790,7 +1790,9 @@ clonezilla-lessons.md's CL8).  Root and Linux only (else exit 2,
   mounts one at a time), `btrfs_copies` (two devices with
   one filesystem's UUID and the same device ID, or one that can't be
   read: a copy, one disk by two paths, or an LV and its snapshot),
-  `no_root`, `two_roots`,
+  `no_root`, `two_roots` (also a btrfs built on a seed device where the
+  boot entries' `root=` or fstab's `/` names the seed, which holds a system
+  too, and none names that btrfs),
   `puppy_frugal` (no installed root but a Puppy Linux frugal install:
   read it with `dump --disk`), `easyos_wkg` (no installed root but
   EasyOS's working partition: read it with `dump --disk`), `mount_failed`, `close_failed`, `names_differ`, `not_internal`,

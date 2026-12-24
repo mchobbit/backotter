@@ -3490,6 +3490,134 @@ fn two_btrfs_built_on_one_seed_device_are_refused_for_that() {
     all_closed(&f, &["/dev/vda"]);
 }
 
+/// `btrfs_fake` with FS1 built on the seed on /dev/vda3, and FSTAB in it.  The seed's superblock and its device in FS1's
+/// chunk tree are of generation 10.
+fn seeded_fake(fstab: &str) -> Fake {
+    let t = tree(&[n("/dev/vda", "disk", "")
+        .kid(n("/dev/vda1", "part", "ext4").uuid("BOOT"))
+        .kid(
+            n("/dev/vda3", "part", "btrfs")
+                .uuid("SEED")
+                .set("label", "L"),
+        )
+        .kid(
+            n("/dev/vda2", "part", "btrfs")
+                .uuid("FS1")
+                .set("label", "L"),
+        )]);
+    let above = tree(&[n("/dev/vda3", "part", "").kid(n("/dev/vda", "disk", ""))]);
+    let of = ["lsblk", "-J", "-s", "-p", "-o", "NAME,KNAME,TYPE", "/dev/vda3"];
+    let f = btrfs_fake(0)
+        .content("/dev/vda2", &[("root/etc/fstab", fstab)])
+        .exact(&lsblk_key(&[]), Out::text(&t))
+        .exact(&lsblk_key(&["/dev/vda"]), Out::text(&t))
+        .text(&of, &above);
+    seeded_devs(
+        f,
+        &["/dev/vda3", "/dev/vda2"],
+        &[
+            ("/dev/vda2", "FS1", 2, 23, &[(1, "SEED"), (2, "FS1")]),
+            ("/dev/vda3", "SEED", 1, 10, &[(1, "SEED")]),
+        ],
+    )
+}
+
+/// A device: its name, its btrfs, its ID there, its superblock's generation
+/// and its chunk tree's devices.
+type SeededDev<'a> = (&'a str, &'a str, u32, u32, &'a [(u32, &'a str)]);
+
+/// F with the superblocks and chunk trees of DEVS, those of SEED with the
+/// flag of one.  NAMES: every btrfs device on the disk, in its order.
+fn seeded_devs(mut f: Fake, names: &[&str], devs: &[SeededDev]) -> Fake {
+    for (dev, uuid, id, generation, on) in devs {
+        let flags = match *uuid {
+            "SEED" => SEED_FLAGS,
+            _ => "flags\t\t\t0x1\n\t\t\t( WRITTEN )\n",
+        };
+        let count = u32::try_from(on.len()).unwrap();
+        let of_seed = "\t\tgeneration 10 start_offset 0 dev_group 0\n\t\tuuid D1\n";
+        f = f
+            .text(
+                &["btrfs", "inspect-internal", "dump-super", dev],
+                &format!(
+                    "{flags}generation\t\t{generation}\n{}",
+                    seeded_superblock(uuid, count, *id)
+                ),
+            )
+            .text(
+                &tree_of(dev, names),
+                &seeded_chunk_tree(on).replace("\t\tuuid D1\n", of_seed),
+            );
+    }
+    f
+}
+
+/// The command that prints the chunk tree of DEV, one of NAMES.
+fn tree_of<'a>(dev: &'a str, names: &[&'a str]) -> Vec<&'a str> {
+    let mut argv = vec!["btrfs", "inspect-internal", "dump-tree", "--noscan"];
+    argv.extend(["--follow", "-b", "22036480", dev]);
+    argv.extend(names.iter().filter(|d| **d != dev));
+    argv
+}
+
+/// `opts` of the disk vda with --allow-uncovered.
+fn any_uncovered() -> Opts {
+    let mut o = opts(&["vda"], &[]);
+    o.allow_uncovered = true;
+    o
+}
+
+/// The boot entries' root= and fstab's line for / say which of a seed and
+/// the btrfs built on it is the installed system: where they name the seed
+/// and nothing names the other, the running system is not the one that
+/// would be opened.
+#[test]
+fn a_seed_that_boots_beside_a_btrfs_built_on_it_is_two_roots() {
+    let grub = |root: &str| format!("linux /vmlinuz root={root} rootflags=subvol=root ro\n");
+    for (fstab, entry, by) in [
+        ("UUID=SEED", grub("UUID=SEED"), "the boot entries name"),
+        ("UUID=SEED", String::new(), "its fstab mounts / from"),
+        ("LABEL=L", grub("UUID=SEED"), "the boot entries name"),
+        ("LABEL=L", grub("/dev/vda3"), "the boot entries name"),
+        ("UUID=SEED", grub("UUID=FS1"), ""),
+        // (The label is both's.)
+        ("UUID=SEED", grub("LABEL=L"), "its fstab mounts / from"),
+        ("UUID=FS1", grub("UUID=SEED"), ""),
+        ("LABEL=L", String::new(), ""),
+        ("UUID=FS1", grub("UUID=OTHER"), ""),
+        // (Not a line that is commented out.)
+        ("LABEL=L", format!("# {}", grub("UUID=SEED")), ""),
+    ] {
+        let what = format!("{fstab}, {entry:?}");
+        let lines =
+            format!("{fstab} / btrfs subvol=root 0 0\nUUID=BOOT /boot ext4 defaults 1 2\n");
+        for at in ["/dev/vda1", "/dev/vda2"] {
+            let file = if at == "/dev/vda1" {
+                "grub2/grub.cfg"
+            } else {
+                "root/etc/kernel/cmdline"
+            };
+            let f = seeded_fake(&lines).content(at, &[(file, &entry)]);
+            let (c, v) = open(&f, &any_uncovered());
+            if by.is_empty() {
+                ok_or_show(c, &v, &f);
+                assert_eq!(super::close(&f, STATE).0, 0, "{what}");
+                continue;
+            }
+            assert_eq!(c, 1, "{what}: {}", v.pretty());
+            let (code, text) = refusal(&v);
+            assert_eq!(code, "two_roots", "{what}: {text}");
+            assert!(
+                text.starts_with(&format!(
+                    "btrfs FS1 (/dev/vda2) is built on the seed device /dev/vda3 (btrfs SEED), and each may be the installed system: {by} btrfs SEED, and nothing names btrfs FS1"
+                )),
+                "{what}: {text}"
+            );
+            all_closed(&f, &["/dev/vda"]);
+        }
+    }
+}
+
 #[test]
 fn a_btrfs_built_on_a_seed_device_that_isnt_here_is_refused_for_that() {
     // FS1 on /dev/vda3 with DEVS in its chunk tree, the first HERE of them

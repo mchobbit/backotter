@@ -124,7 +124,7 @@ Read from the code, so the protocol is built on what's there.
   old system on its own disk.  `boot` counts by a mark in RUN_DIR
   (`boot.done`), written after the stage's last command and removed as a
   committed boot stage begins (`boot.started` is written then, with the
-  copy marks' text).
+  copy marks' text) or a `format` stage ends.
   partition, assemble and format are not done while their
   `RUN_DIR/STAGE.unfinished` mark (written as each begins, removed after
   its last command) is this layout's (audit exec-1, exec-3); mount is
@@ -976,7 +976,8 @@ names resolve): `status::rows`, structured.
   done, in text mode too, so `all_done` is false: `restore.started`
   without `restore.done`, `boot.started` (which holds the copy marks'
   text) without `boot.done`, `opened` without `boot.done`, or this
-  session's partition record with no `restore.done` and `boot.done`
+  session's partition record, or its mark that load made something there,
+  with no `restore.done` and `boot.done`
   since, nor a boot stage that ended on a copy made by hand (`left`,
   layload.md, "The marks"; QA 3): audit list A, entry 1 (`--only close`
   after a failed restore or boot stage, or a lone `--through format`, read
@@ -1029,7 +1030,7 @@ names resolve): `status::rows`, structured.
   (`other_snapshot`), be it finished or not.  `stages` (RT10o): what Go
   on runs, in order, each `--only STAGE --commit`: when it opens, `open`,
   then `mount`, `restore` and `boot` unless done (or nothing, or this
-  session's mark says so: a complete copy, a boot that ran), then
+  session's mark says so: a complete copy, a boot that ran on it), then
   `close`, never `assemble` or `format`; with both marks, `close` alone
   (or nothing when all is closed), nothing opened (RT10o's review); else the writing stages from
   `next`, but from mount with this session's copy complete (`restore.done`:
@@ -2619,7 +2620,8 @@ the rigs see nothing new.
   that runs removes
   both before its first command (the disks are new again), and under
   `--json` `boot.done` too; a `format` stage that ended removes
-  `restore.started` (what the copy was in is new).
+  `restore.started`, `boot.started` and `boot.done` (what the copy was in
+  is new).
   `RUN_DIR/copied/DISK` for each target (DISK as in layload.md, "The
   marks") is written and removed with it, and names the
   snapshot on that disk: `restore.started` is the session's only one, and a

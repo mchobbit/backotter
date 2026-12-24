@@ -1576,9 +1576,10 @@ pub(crate) fn read_as<'a>(
 /// - boot.started is, and there's no boot.done (a boot stage that failed);
 /// - the open stage took the disks (opened, this layout's) and no boot
 ///   stage ran since (a resume after a reboot that stopped before boot);
-/// - this session's partition stage wrote a target (its record) and the
-///   copy (restore.done) or the boot stage (boot.done) hasn't ended since:
-///   a lone `--through format`, or a failure whose marks are gone.  But not
+/// - this session's load made something on a target (its record, or
+///   `anew::Left`) and the copy (restore.done) or the boot stage (boot.done)
+///   hasn't ended since: a lone `--through format`, or format alone over a
+///   restore that had finished, or a failure whose marks are gone.  But not
 ///   where the boot stage ended on a copy made by hand (`anew::Left`).
 ///
 /// With none of these (a reboot cleared them, or nothing of this
@@ -1608,13 +1609,11 @@ fn restore_left_unfinished(
             (Some(d), Some(t)) if target::load_wrote(layout, d, t, sys)
         )
     });
+    let left = anew::left(mapping, system, sys);
     (copy_marked(&restore_started_marker(), layout, mapping, sys) && !complete)
         || (here(boot_started_marker()) && !booted)
         || (opened && !booted)
-        || (recorded
-            && !opened
-            && !(complete && booted)
-            && !anew::left(mapping, system, sys).booted)
+        || ((recorded && !opened || left.here) && !(complete && booted) && !left.booted)
 }
 
 /// The stage text mode names after `next:`: before close, the first one
@@ -1868,9 +1867,9 @@ pub fn json_run(layout: &Layout, opts: &Options, sys: &Sys) -> (u8, String, Stri
 /// The stages Go on runs, each `--only STAGE --commit`, when it opens
 /// (J14): open, then mount unless the tree is up, restore unless this
 /// session's copy is complete (its mark, COMPLETE: the row can't see a
-/// closed tree) or seen, boot unless this session's boot ran (BOOTED) or
-/// its row is done or nothing, and close.  Never assemble or format: what
-/// they made is opened.
+/// closed tree) or seen, boot unless this session's boot ran (BOOTED) on
+/// that copy or its row is done or nothing, and close.  Never assemble or
+/// format: what they made is opened.
 fn resume_stages_opening(
     rows: &[(Stage, State, String)],
     complete: bool,
@@ -1881,7 +1880,7 @@ fn resume_stages_opening(
     for s in [Stage::Mount, Stage::Restore, Stage::Boot] {
         let marked = match s {
             Stage::Restore => complete,
-            Stage::Boot => booted,
+            Stage::Boot => booted && !out.contains(&Stage::Restore.name()),
             _ => false,
         };
         if !marked && !matches!(st(s), Some(State::Done | State::Nothing)) {

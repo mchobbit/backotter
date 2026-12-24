@@ -179,7 +179,7 @@ and boot can't see the tree, so status's `next` reads the marks too: while
 this session's restore stage began and didn't end (`restore.started`
 without `restore.done`), its boot stage did (`boot.started` without
 `boot.done`), the open stage took the disks and no boot stage ended since,
-or its partition stage wrote them and the copy and the boot stage haven't
+or load made something on them and the copy and the boot stage haven't
 both ended since, `next` is mount, not "nothing" (audit list A, entry 1);
 in text mode `open` when what assemble made is there, closed (audit review
 P-2).  With the copy complete (`restore.done`), Go on's stages from there
@@ -209,13 +209,13 @@ others:
 
 | Mark | Written | Gone | What goes by it |
 |---|---|---|---|
-| `left/DISK` | as `partition` or `format` begins, and as `partition`, `assemble` or `format` ends, stops or fails (not `assemble` or `format` whose first command failed and changed nothing) | its contents, as soon as `mount`, `restore`, `boot` or (with the tree mounted) `close` has ended well: the volumes are there, whoever made them (the file stays: load made something on the disk, and `boot` or `close` ended with files there that load didn't copy) | what may be made anew without `--erase`, and whether `format` is due (below); whether the copy was made by hand, and `boot` has ended on it |
+| `left/DISK` | as `partition` or `format` begins, and as `partition`, `assemble` or `format` ends, stops or fails (not `assemble` or `format` whose first command failed and changed nothing) | its contents, as soon as `mount`, `restore`, `boot` or (with the tree mounted) `close` has ended well: the volumes are there, whoever made them (the file stays: load made something on the disk, and `boot` or `close` ended with files there that load didn't copy) | what may be made anew without `--erase`, and whether `format` is due (below); whether the copy was made by hand, and `boot` has ended on it; `next` |
 | `copied/DISK` | as `restore` begins: the snapshot | as `partition` begins or `format` ends; after a copy that wrote nothing it names the one it named before | which backup's files are there |
 | `partitioned/TARGET` | as `partition` ends | as `partition` begins | the target's table is load's ("Safety", 2) |
 | `STAGE.unfinished` (`partition`, `assemble`, `format`) | as STAGE begins; `assemble`'s says too what of what it makes was open then, and the members of the arrays that hold what they held (below) | as it ends, or its first command failed and changed nothing; `assemble`'s and `format`'s also as `partition` begins, and where `left` goes | STAGE's row is "partly", and `--through` runs it again; `mount` is refused (not for `partition`'s) |
 | `emptied` | as `partition` ends, where a kept LUKS2 header is to go back | as `mount`, `restore`, `boot` or (with the tree mounted) `close` is reached, and as `partition` begins | `assemble` may clear that container |
 | `restore.started`, `restore.done` | as `restore` begins, and ends: the snapshot | as `partition` begins; the first also as `format` ends, the second as `assemble`, `format` or `restore` begins | whether the session's last copy is whole; `next` |
-| `boot.started`, `boot.done` | as `boot` begins, and ends | as `restore` begins (under `--json`, `partition` too); the second also as `boot` begins | `boot`'s row; `next` |
+| `boot.started`, `boot.done` | as `boot` begins, and ends | as `restore` begins (under `--json`, `partition` too) or `format` ends; the second also as `boot` begins | `boot`'s row; `next` |
 | `keys.done` | once `boot`'s key steps have run | as `partition`, `assemble` or `restore` begins | they aren't run again |
 | `opened` | as `open` ends | as `partition` begins | `next` |
 | `partitioned.boot`, `format.began` (Haiku) | as `partition`, or `format`, begins and ends | the second as `partition` begins | whether the system restarted since; which disk it is; that what is in the partitions is older |
@@ -289,8 +289,9 @@ Known, and so before the marks too:
   made anew, as that goes by the contents.)
 - A `latest` whose snapshot isn't known: a run warns (WARNING), and takes
   it and an ID for one backup.
-- After a reboot no mark says whose files are there: bko-rescue asks
-  (rescue-screens.md, "Resume offer"), load by hand goes on over them.
+- After a reboot no mark says whose files are there, nor that a stage
+  hadn't ended: bko-rescue asks (rescue-screens.md, "Resume offer"), load
+  by hand goes on over them.
 - Files copied by hand aren't seen where load made nothing in this session
   or its own copy has begun, nor by a plan or status while a tree that was
   closed by hand isn't mounted again.

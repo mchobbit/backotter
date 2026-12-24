@@ -1657,6 +1657,80 @@ fn a_copy_by_hand_is_finished_by_hand() {
     }
 }
 
+/// Format run alone over a restore that had finished leaves one to be done,
+/// its boot stage too, which a copy by hand gets as well: status doesn't say
+/// that every stage is, also where the machine was restarted before that
+/// restore, or the empty tree was mounted and closed.
+#[test]
+fn a_format_over_a_finished_restore_is_gone_on_with() {
+    let only = |s| ["--only", s, "--commit"];
+    for on in [On::Partition, On::Luks, On::Volume] {
+        for (restarted, mounted) in [(false, false), (false, true), (true, false), (true, true)] {
+            let say = |x: &str| format!("{on:?} {restarted} {mounted}: {x}");
+            let d = Disks::new("again-table-anew", on, ["TARGET-1", "TARGET-2"], true);
+            if restarted {
+                for s in ["open", "mount", "restore", "boot", "close"] {
+                    d.ok("vdb", "latest", &only(s)).unwrap();
+                }
+            } else {
+                let all = ["--erase", "/dev/vdb", "--through", "close", "--commit"];
+                d.ok("vdb", A, &all).unwrap();
+            }
+            let v = d.status("vdb", A);
+            assert_eq!(v.get_bool("all_done"), Some(true), "{}", say(""));
+            d.ok("vdb", A, &only("open")).unwrap();
+            let format = [&["--erase", "/dev/vdb"], &only("format")[..]].concat();
+            d.ok("vdb", A, &format).unwrap();
+            if mounted {
+                d.ok("vdb", A, &only("mount")).unwrap();
+            }
+            d.ok("vdb", A, &only("close")).unwrap();
+            assert_eq!(d.files("vdb"), "", "{}", say(""));
+            let v = d.status("vdb", A);
+            let next = (v.get_str("next"), v.get_bool("all_done"));
+            assert_eq!(next, (Some("mount"), Some(false)), "{}", say(""));
+            let (_, text, _) = d.go("vdb", A, &["--only", "status"]);
+            assert!(!text.contains("every stage is done"), "{}", say(&text));
+            let resume = v.at(&["resume"]).unwrap();
+            let go_on = resume.get_bool("go_on");
+            assert_eq!(go_on, Some(true), "{}", say(&resume.compact()));
+            for s in resume.get_arr("stages").unwrap() {
+                let s = ["--only", s.as_str().unwrap(), "--commit"];
+                d.ok("vdb", A, &s).unwrap();
+            }
+            assert!(d.finished("vdb") && d.files("vdb") == "A", "{}", say(""));
+            let v = d.status("vdb", A);
+            assert_eq!(v.get_bool("all_done"), Some(true), "{}", say(&v.compact()));
+            if mounted {
+                continue;
+            }
+            d.ok("vdb", A, &only("open")).unwrap();
+            d.ok("vdb", A, &format).unwrap();
+            d.ok("vdb", A, &only("mount")).unwrap();
+            d.by_hand("vdb", Stage::Restore);
+            let (code, text, ran) = d.go("vdb", A, &["--through", "close", "--commit"]);
+            assert_eq!(code, EXIT_OK, "{}", say(&text));
+            let booted = ran.iter().any(|c| c.contains("grub-install"));
+            assert!(booted && !copied(&ran), "{}", say(&text));
+        }
+    }
+}
+
+/// Where only the boot stage has run since the machine started (a loader
+/// repaired), Go on, which copies the backup, runs it again after that.
+#[test]
+fn a_copy_that_goes_on_after_a_repair_gets_its_boot_stage() {
+    for on in [On::Array, On::Luks] {
+        let d = Disks::new("again-table-loader", on, ["TARGET-1", "TARGET-2"], true);
+        for s in ["open", "mount", "boot", "close"] {
+            d.ok("vdb", A, &["--only", s, "--commit"]).unwrap();
+        }
+        let resume = d.status("vdb", A).at(&["resume"]).unwrap().compact();
+        let all = r#"{"go_on":true,"why":[],"stages":["open","mount","restore","boot","close"]}"#;
+        assert_eq!(resume, all, "{on:?}");
+    }
+}
+
 /// What bko-stick-restore goes by (its another_refusal): where another
 /// backup's copy is all that load has against a run, seen in its plan or (on
 /// an array) as the copy's turn came, its JSON plan has the code for that

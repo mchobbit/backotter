@@ -76,7 +76,10 @@ fn container_head() -> u64 {
 /// content is known on whichever disk it is.
 #[derive(Debug, Clone, Default)]
 pub(crate) struct Left {
-    /// `DUE`, of a disk that is surely the mark's.
+    /// A mark of a disk that is surely its own: this session's load made
+    /// something there.
+    pub(crate) here: bool,
+    /// `DUE` in such a one.
     pub(crate) due: bool,
     /// So with `BY_HAND` and `BOOTED`.
     by_hand: bool,
@@ -93,6 +96,7 @@ pub(crate) fn left(mapping: &Mapping, system: &System, sys: &Sys) -> Left {
     let mut out = Left::default();
     let targets = mapping.pairs.iter().filter_map(|(_, t)| system.disk(t));
     for (says, sure) in targets.filter_map(|t| disk_says(LEFT, t, system, sys)) {
+        out.here |= sure;
         for l in says.lines() {
             match l.split_once(' ') {
                 Some((OLDER, sha)) => _ = out.older.insert(sha.into()),

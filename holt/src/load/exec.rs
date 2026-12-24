@@ -2418,9 +2418,12 @@ fn run_core(
         if unfinishing {
             let _ = std::fs::remove_file(sys.p(&status::unfinished_marker(s)));
         }
-        // Every file system is new: no copy an earlier run began is in them.
+        // Every file system is new: no copy an earlier run began is in them,
+        // nor has a boot stage run for them.
         if s == Stage::Format {
             forget_copy(sys, &p);
+            let _ = std::fs::remove_file(sys.p(&status::boot_marker()));
+            let _ = std::fs::remove_file(sys.p(&status::boot_started_marker()));
         }
         // Read the disks back: the stage must show as done.  The restore's
         // by the tree alone: its row needs the mark written next (under

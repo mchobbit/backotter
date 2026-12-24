@@ -70,6 +70,7 @@ use crate::snap;
 use crate::state::{self, State};
 use crate::store::{self, Machine, Store};
 use crate::system;
+use crate::tree::blank::Look;
 use crate::tree::{self, Plan, Setup};
 use bko_holt::json::Value;
 use decide::{NewestSystem, Verdict};
@@ -249,11 +250,11 @@ pub trait Host {
     /// The dump's.
     fn dump(&mut self, req: &bko_holt::DumpRequest) -> Result<String, bko_holt::DumpError>;
     fn special(&self) -> crate::special::Live;
-    /// Whether the start of block device DEV is all zeros, so it holds
-    /// nothing (`tree::blank::zeros`).  A host that can't tell: no.
-    fn blank(&mut self, dev: &str) -> bool {
+    /// What is on block device DEV, on which bko-holt recognises nothing
+    /// (`tree::blank::look`).  A host that can't tell says so.
+    fn look(&mut self, dev: &str) -> Look {
         let _ = dev;
-        false
+        Look::Unknown
     }
     /// Step 4's check of the other disks: the lines said.
     ///
@@ -1032,7 +1033,7 @@ fn steps(h: &mut dyn Host, o: Options, rep: &mut Report, ctx: &mut Ctx) -> Resul
         return Err(decide::token_only_stop(&token_only));
     }
     let setup = Setup::of(&st.config);
-    let judged = tree::blank::marked(layout.clone(), &mut |dev| h.blank(dev));
+    let judged = tree::blank::marked(layout.clone(), &mut |dev| h.look(dev));
     // The layout the backup keeps.  It hasn't what is only open in something
     // left out: nothing would ask for the header of a volume there.
     let kept = tree::stored::of_run(&judged, &st.config);

@@ -1263,7 +1263,7 @@ fn a_stale_pool_that_no_backup_has_is_asked_about_once() {
     mark(&mut on_disk, "disks", "vdb1");
     let mut on_lv = stale_stacked(&v, &probed(&pv), &[("dm-9", false, "lvm", &["vdb1"])]);
     mark(&mut on_lv, "dm_devices", "dm-9");
-    for (v, img, dev, code) in [(on_disk, vdb, "vdb1", ZfsStalePool), (on_lv, vdd, "dm-9", OnlyCopy)] {
+    for (v, img, dev, code) in [(on_disk, vdb, "vdb1", ZfsStalePool), (on_lv, vdd, "mapper/old0", OnlyCopy)] {
         let t = zfs_stale_rescue(&src, "rescue-stale-marked", &img);
         let asked = |extra: &[&str]| {
             let mut p = zfs_stale_plan(&v, &t, extra).0;

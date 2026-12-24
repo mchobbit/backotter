@@ -529,14 +529,21 @@ root).*  Where this section left it open:
   A run says each left-out one it sees: "a restore
   brings it back empty".  load's plan says so too: a file system it can
   make is made anew empty, one it can't (NTFS, a BSD's UFS) leaves its
-  partition empty.  Whatever was left out is erased on the disk that holds
-  it now only with `--accept-empty` (load/left_out.rs, holt-json.md's
-  `only_copy`): of any type, mounted at the run or not, changed since or
-  not, on a partition, an array, a volume, a multipath or dmraid disk or in
-  a pool (one question for all of a pool's datasets), whether or not the
-  kernel shows that disk's partitions.  Not
-  asked: where only zeros, swap or a FAT with no files is there now; about
-  BitLocker and a LUKS container closed now, which the plan only says.  A
+  partition empty.  What no backup has is erased only with
+  `--accept-empty` (load/left_out.rs, holt-json.md's `only_copy`).  The
+  rule starts from what the restore would erase: from everything that each
+  target it wipes, partitions or formats holds now, the disk itself and
+  each partition, seen by the kernel or only in its table, also when the
+  table is gone.  If the target is one of the source's disks on which
+  something was left out (or on which something is that a run only says is
+  in no backup), or holds anything that such a thing was in or on, each
+  thing on it is either accounted for or asked about.  Accounted for: a
+  file system the backup has (same type and UUID); a container, group, pool
+  or array of the source in which nothing was left out; swap, zeros, a FAT
+  with no files, load's own earlier work; a BitLocker volume or a closed
+  LUKS container that is the same one as at the backup, which the plan only
+  says.  Everything else is asked about, and so is what can't be told.  Any
+  other target is erased as before, by its `--erase`.  A
   pool that wasn't imported and wasn't left out, only forgotten, needs
   `--accept-empty` on any disk (`zfs_not_imported`); bko-rescue asks.
 - A partition with nothing bko-holt recognises on it (`content` null in the
@@ -2152,12 +2159,15 @@ listed in the test (`machine.dmi`, `os.secure_boot`,
   there), a destroyed pool, one with the name of an imported one, and the
   datasets and ZFS volumes that are only said (Run step 4), but for a
   dataset with nothing in it; and all that the runs of a setup from before
-  `asked_all` only say.  A disk with something left out on it and nothing
-  mounted has its `partition_table` in `left_out_table` instead when the
-  dump has no partitions for it (firmware RAID or a multipath mapping has
-  them, or it is a file system's boot sector that ends as an MBR does):
-  load makes nothing there, where it would stop at a table without
-  partitions with the targets wiped.
+  `asked_all` only say.  The mark of a BitLocker volume, which the dump
+  doesn't recognise, is `{"type": "BitLocker", "uuid": ...}`, with the
+  volume's GUID: load knows it again by that.  A disk with something left
+  out on it and nothing mounted has its `partition_table` in
+  `left_out_table` instead when the dump has no partitions for it
+  (firmware RAID or a multipath mapping has them, or it is a file system's
+  boot sector that ends as an MBR does): load knows the disk by it and
+  makes nothing there, where it would stop at a table without partitions
+  with the targets wiped.
   A left-out pool is none there (so no
   `zfs_not_imported`): its devices hold nothing (`content` null), and
   their mark is what they held.  So does what else load can't make (GELI,

@@ -483,7 +483,12 @@ Rebuilds the disks LAYOUT.json (from `bko-holt dump`) describes, in stages:
                     erased with the rest, rather than being a problem.  Or
                     a device of a ZFS pool that wasn't imported when the
                     dump was made: that pool isn't made again, rather than
-                    being a problem
+                    being a problem.  Or, as the refusal names it, what
+                    bko-backup left out (a device; a mapping, mapper/vault;
+                    a ZFS dataset, tank/old) and a target holds now, or
+                    anything else no backup has that such a target holds
+                    (/dev/vdb3): erased with the rest, rather than being a
+                    problem
   --key-file NAME=FILE
                     a LUKS container's (crypttab name; for a kept header its
                     LUKS label too, ubuntu-data-enc) or ZFS encryption
@@ -823,16 +828,11 @@ pub fn parse_args(args: &[String]) -> Result<Parsed, String> {
             }
             "--accept-empty" => {
                 let v = value(&mut it, a)?;
-                let word = |w: &str| {
-                    !w.is_empty()
-                        && w.bytes()
-                            .all(|b| b.is_ascii_alphanumeric() || b"._-: ".contains(&b))
-                };
-                let ok = match v.split_once('/') {
-                    Some((vg, lv)) if crate::sys::safe_lvm_name(vg) => {
-                        crate::sys::safe_lvm_name(lv) || lv.split('/').all(word)
-                    }
-                    _ => !v.starts_with('-') && v.split('/').all(word),
+                // (A crypttab name may have any characters.)
+                let word = |w: &str| !w.is_empty() && !w.contains(char::is_control);
+                let ok = match v.strip_prefix("/dev/") {
+                    Some(here) => word(here) && !here.contains('/'),
+                    None => !v.starts_with('-') && v.split('/').all(word),
                 };
                 if !ok {
                     return Err(format!(
@@ -1742,7 +1742,11 @@ mod tests {
         // A ZFS dataset (load/left_out.rs).
         let o = opts(&["l", "--accept-empty", "my tank/old/a:b", "--accept-empty", "tank/vm"]);
         assert_eq!(o.accept_empty, vec!["my tank/old/a:b", "tank/vm"]);
-        for bad in ["", "-x", "a;b", "/dev/vg/x", "vg/", "/x", "vg//b", "vg/a\nb"] {
+        // What a person calls a mapping, and a place on a target.
+        for ok in ["mapper/vault of Zoë", "zfs:tank/vm", "/dev/vdb3", "/dev/vdb:2048"] {
+            assert_eq!(opts(&["l", "--accept-empty", ok]).accept_empty, vec![ok]);
+        }
+        for bad in ["", "-x", "/dev/vg/x", "/dev/", "vg/", "/x", "vg//b", "vg/a\nb"] {
             let e = parse_args(&args(&["l", "--accept-empty", bad])).unwrap_err();
             assert!(e.contains("give an LV as VG/LV"), "{bad}: {e}");
         }

@@ -10,6 +10,7 @@ use bko_backup::run::report::Report;
 use bko_backup::run::{self, Host, Options, Paths, Start};
 use bko_backup::snap::listing::Listing;
 use bko_backup::store::{Machine, Store};
+use bko_backup::tree::blank::Look;
 use bko_backup::tree::{Plan, Setup};
 use bko_holt::json::Value;
 use bko_holt::testutil::TempDir;
@@ -81,8 +82,12 @@ impl Host for Test {
     }
 
     /// Only the starts of `vda32` and `md126p2` are all zeros.
-    fn blank(&mut self, dev: &str) -> bool {
-        dev.ends_with("vda32") || dev.ends_with("md126p2")
+    fn look(&mut self, dev: &str) -> Look {
+        if dev.ends_with("vda32") || dev.ends_with("md126p2") {
+            Look::Blank
+        } else {
+            Look::Unknown
+        }
     }
 
     fn others(&mut self, _layout: &Value, _setup: &Setup<'_>) -> Result<Vec<String>, Stop> {

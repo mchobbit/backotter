@@ -17,7 +17,7 @@ use crate::load::commands::{self, Built};
 use crate::load::layout::Layout;
 use crate::load::status::{self, State};
 use crate::load::target::Mapping;
-use crate::load::{Parsed, Stage, parse_args};
+use crate::load::{Options, Parsed, Stage, parse_args};
 use crate::sys::{FakeRunner, Sys};
 use crate::testutil::Tree;
 
@@ -289,6 +289,23 @@ fn only_copy(v: &Value, t: &Tree, extra: &[&str]) -> Vec<Problem> {
 
 /// The same with --map MAPS.
 fn only_copy_on(maps: [&str; 2], v: &Value, t: &Tree, extra: &[&str]) -> Vec<Problem> {
+    let (l, o, sys) = run_on(maps, v, t, extra);
+    let p = crate::load::plan::check(&l, &o, &sys);
+    // --accept-empty sdk1 names something the layout has.
+    assert!(
+        !p.problems.iter().any(|x| x.text.contains("--accept-empty sdk1: not")),
+        "{:?}",
+        p.problems
+    );
+    p.problems
+        .0
+        .into_iter()
+        .filter(|x| x.code == ProblemCode::OnlyCopy)
+        .collect()
+}
+
+/// What load gets for that.
+fn run_on(maps: [&str; 2], v: &Value, t: &Tree, extra: &[&str]) -> (Layout, Options, Sys) {
     let l = Layout::from_json(v.clone()).unwrap();
     let mut a: Vec<String> = [
         "/run/x/l.json",
@@ -308,19 +325,7 @@ fn only_copy_on(maps: [&str; 2], v: &Value, t: &Tree, extra: &[&str]) -> Vec<Pro
     let Ok(Parsed::Run(o)) = parse_args(&a) else {
         unreachable!()
     };
-    let sys = Sys::new(t.root(), Box::new(FakeRunner::default()), true);
-    let p = crate::load::plan::check(&l, &o, &sys);
-    // --accept-empty sdk1 names something the layout has.
-    assert!(
-        !p.problems.iter().any(|x| x.text.contains("--accept-empty sdk1: not")),
-        "{:?}",
-        p.problems
-    );
-    p.problems
-        .0
-        .into_iter()
-        .filter(|x| x.code == ProblemCode::OnlyCopy)
-        .collect()
+    (l, o, Sys::new(t.root(), Box::new(FakeRunner::default()), true))
 }
 
 /// An ext4 on sdk1 that nothing had mounted when the dump was made, its
@@ -501,7 +506,11 @@ fn marked(name: &str, img: &[u8]) -> (Tree, Value, Value) {
     let mut marked = plain.clone();
     let disks = marked.at_mut(&["storage", "disks"]).and_then(Value::as_array_mut).unwrap();
     let sdk = disks.iter_mut().find(|d| d.get_str("name") == Some("sdk")).unwrap();
-    sdk.at_mut(&["partitions", "0"]).unwrap().put("left_out", Value::Bool(true));
+    // (It says which BitLocker volume it is, as no dump does.)
+    let part = crate::bytes::MemSource(img[START as usize * 512..].to_vec());
+    let volume = crate::probe::bitlocker(&part);
+    let mark = volume.unwrap_or(Value::Bool(true));
+    sdk.at_mut(&["partitions", "0"]).unwrap().put("left_out", mark);
     (src, plain, marked)
 }
 
@@ -589,35 +598,44 @@ fn xfs(free: u64) -> Vec<u8> {
     x
 }
 
-/// What setup left out is asked about whatever it was and whatever has
-/// happened to it since, as long as something is in its place.  Not where
-/// nothing is, or only swap, nor on another disk; nor BitLocker and a closed
+/// What setup left out is asked about whatever it was, and so is anything
+/// else that is in its place by now, by that place.  Not where nothing is,
+/// or only swap, nor on another disk; nor the same BitLocker volume or closed
 /// LUKS container, of which the plan only says that they come back empty.
 #[test]
 fn what_setup_left_out_is_asked_about_whatever_it_is() {
     const DISK: u32 = 0x5eed_0002;
-    let bitlocker = {
-        let mut b = vec![0u8; 512];
-        b[3..11].copy_from_slice(b"-FVE-FS-");
+    let bitlocker = |id: u8| {
+        let mut b = vec![0u8; 8192];
+        b[176..184].copy_from_slice(&4096u64.to_le_bytes());
         b[510..512].copy_from_slice(&[0x55, 0xaa]);
+        for at in [3, 4096] {
+            b[at..at + 8].copy_from_slice(b"-FVE-FS-");
+        }
+        b[4096 + 80..4096 + 96].fill(id);
         b
     };
     let member = crate::probe::md::sample::v1(1 << 20, 4096, "deb13:0", 1, 0, 0);
     let luks = crate::probe::luks::sample::luks2(&uuid(0x55), "");
     let made = |mkfs: u32| data_ext4(mkfs, 100);
-    let its = |ty: &str| format!("sdk1: its {ty} is on /dev/vdc1 right now");
-    let there = |what: &str| format!("sdk1: /dev/vdc1, where it was, holds something {what}");
-    let unknown = there("bko-holt doesn't recognise right now");
+    let its = |ty: &str| format!("sdk1: its {ty} is on /dev/vdc1 right now, and bko-backup left it out");
+    let there = "sdk1: something bko-holt doesn't recognise is on /dev/vdc1 right now, where it was, and bko-backup left it out";
+    let new = |what: &str| format!("/dev/vdc1: the backup doesn't have what is on /dev/vdc1 right now ({what})");
+    let unknown = new("bko-holt doesn't recognise it");
     for (name, then, now, asked) in [
-        ("hfsplus", hfsplus(), hfsplus(), Some(unknown.clone())),
+        ("hfsplus", hfsplus(), hfsplus(), Some(there.to_string())),
         ("xfs-emptier", xfs(1000), xfs(1001), Some(its("xfs \"data\""))),
         ("ext4-remade", made(1), made(2), Some(its("ext4 \"data\""))),
-        ("ntfs-now-ext4", ntfs(), made(1), Some(there("else right now (ext4 \"data\")"))),
-        ("ntfs-now-hfsplus", ntfs(), hfsplus(), Some(unknown)),
+        ("ntfs-now-ext4", ntfs(), made(1), Some(new("ext4 \"data\""))),
+        ("ntfs-now-hfsplus", ntfs(), hfsplus(), Some(unknown.clone())),
         ("md-member", member.clone(), member, Some(its("md array member \"deb13:0\""))),
-        ("ext4-now-luks", made(1), luks.clone(), Some(there("else right now (LUKS container)"))),
-        ("luks", luks.clone(), luks, None),
-        ("bitlocker", bitlocker.clone(), bitlocker, None),
+        ("ext4-now-luks", made(1), luks.clone(), Some(new("LUKS container"))),
+        ("luks", luks.clone(), luks.clone(), None),
+        ("bitlocker", bitlocker(1), bitlocker(1), None),
+        ("another-bitlocker", bitlocker(1), bitlocker(2), Some(new("BitLocker volume"))),
+        ("hfsplus-now-bitlocker", hfsplus(), bitlocker(1), Some(new("BitLocker volume"))),
+        ("bitlocker-now-hfsplus", bitlocker(1), hfsplus(), Some(unknown.clone())),
+        ("bitlocker-now-luks", bitlocker(1), luks, Some(new("LUKS container"))),
         ("hfsplus-now-swap", hfsplus(), crate::probe::misc::sample::swap(16, ""), None),
         ("hfsplus-now-blank", hfsplus(), Vec::new(), None),
     ] {
@@ -626,35 +644,137 @@ fn what_setup_left_out_is_asked_about_whatever_it_is() {
         assert!(only_copy(&plain, &here, &[]).is_empty(), "{name}");
         let p = only_copy(&marked, &here, &[]);
         assert_eq!(p.len(), usize::from(asked.is_some()), "{name}: {p:?}");
-        assert!(only_copy(&marked, &here, &["--accept-empty", "sdk1"]).is_empty(), "{name}");
         let Some(says) = asked else { continue };
         assert!(p[0].text.starts_with(&says), "{name}: {}", p[0].text);
-        assert!(
-            p[0].text.contains("bko-backup left it out")
-                && p[0].text.contains("--accept-empty sdk1"),
-            "{name}: {}",
-            p[0].text
-        );
+        let (dev, by) = if says.starts_with("sdk1") { ("sdk1", "setup") } else { ("/dev/vdc1", "found") };
+        assert!(p[0].text.contains(&format!("--accept-empty {dev} ")), "{name}: {}", p[0].text);
         let f = |k: &str| p[0].str_field(k);
-        assert_eq!((f("dev"), f("target"), f("by")), (Some("sdk1"), Some("vdc"), Some("setup")));
+        assert_eq!((f("dev"), f("target"), f("by")), (Some(dev), Some("vdc"), Some(by)));
+        for (yes, left) in [(dev, 0), ("sda1", 1)] {
+            assert_eq!(only_copy(&marked, &here, &["--accept-empty", yes]).len(), left, "{name}");
+        }
         // This run wipes nothing there.
         assert!(only_copy(&marked, &here, &["--only", "mount"]).is_empty(), "{name}");
     }
-    // Its disk given to the system's instead: erased all the same.
     let (src, _, v) = marked("left-out-swapped", &signed(DISK, &ntfs()));
-    for (now, says) in [
-        (ntfs(), its("ntfs")),
-        (hfsplus(), there("bko-holt doesn't recognise right now")),
-    ] {
+    // Each stage that makes something anew asks.  (Without root nothing can
+    // be read.)
+    let here = rescue_of(&src, "rescue-left-out-stages", &signed(DISK, &ntfs()));
+    for stage in ["partition", "assemble", "format"] {
+        assert_eq!(only_copy(&v, &here, &["--only", stage]).len(), 1, "{stage}");
+    }
+    let (l, o, _) = run_on(["sda=vdb", "sdk=vdc"], &v, &here, &[]);
+    let sys = Sys::new(here.root(), Box::new(FakeRunner::default()), false);
+    let p = crate::load::plan::check(&l, &o, &sys).problems.0;
+    assert!(p.iter().all(|p| p.code != ProblemCode::OnlyCopy), "{p:?}");
+    // Its disk given to the system's instead: erased all the same.
+    for (now, says) in [(ntfs(), its("ntfs")), (hfsplus(), unknown)] {
         let here = rescue_of(&src, "rescue-left-out-swapped", &signed(DISK, &now));
         let p = only_copy_on(["sda=vdc", "sdk=vdb"], &v, &here, &[]);
         assert!(p.len() == 1 && p[0].text.starts_with(&says), "{p:?}");
         assert_eq!(p[0].str_field("target"), Some("vdc"));
     }
-    // Another disk, with something else in the same place.
-    let (src, _, marked) = marked("left-out-other-disk", &signed(DISK, &ntfs()));
-    let other = rescue_of(&src, "rescue-left-out-other-disk", &signed(DISK + 1, &hfsplus()));
-    assert!(only_copy(&marked, &other, &[]).is_empty());
+}
+
+/// A target that isn't the disk something was left out on isn't asked about,
+/// whatever it holds.  One without a serial number is told by its table's
+/// identifier, and where it has no partitions either, by its size.
+#[test]
+fn what_setup_left_out_is_asked_about_on_its_own_disk() {
+    const DISK: u32 = 0x5eed_000a;
+    let (src, plain, mut v) = marked("left-out-disk", &signed(DISK, &ntfs()));
+    // (It answers for whatever will be there.)
+    for (name, place) in [("/dev/vdc1", true), ("/dev/vdc:2048", true), ("/dev/vdd1", false), ("/dev/vdc 1", false)] {
+        assert_eq!((takes(&v, name), takes(&plain, name)), (place, false), "{name}");
+    }
+    let (_, _, mut unsigned) = marked("left-out-disk-unsigned", &signed(0, &ntfs()));
+    // The backup has what was on sdk2, which is deleted by now.
+    for v in [&mut v, &mut unsigned] {
+        second_on_sdk(v, &format!(r#""content": {{"type": "ext4", "uuid": "{}"}}"#, uuid(0x66)));
+    }
+    // Something else is in its place, which doesn't say whose it is.
+    let there = |sig: u32| signed(sig, &hfsplus());
+    let empty = |sig: u32| {
+        let mut img = there(sig);
+        img[446..510].fill(0);
+        img
+    };
+    let bare = [vec![0; 512], there(0)[512..].to_vec()].concat();
+    let larger = |img: &[u8]| [img, &[0; 1 << 20]].concat();
+    let mut both = bare.clone();
+    let second = (START + SECTORS) as usize * 512;
+    both[second..second + 2048].copy_from_slice(&hfsplus());
+    // What is there may be a part of this.
+    let mut whole = both.clone();
+    let fs = data_ext4(1, 100);
+    whole[..fs.len()].copy_from_slice(&fs);
+    let [one, two] = [START, START + SECTORS].map(|n| format!("/dev/vdc:{n}"));
+    for (name, v, now, asked) in [
+        ("its", &v, there(DISK), &["/dev/vdc1"][..]),
+        ("another", &v, there(DISK + 1), &[]),
+        ("another-bare", &v, larger(&bare), &[]),
+        // (An MBR without one has 0.)
+        ("another-unsigned", &unsigned, larger(&there(0)), &[]),
+        ("bare", &v, bare, &[&*one]),
+        ("both", &v, both, &[&*one, &two]),
+        ("empty", &v, empty(DISK + 1), &[&*one]),
+        ("whole", &v, whole, &["/dev/vdc"]),
+    ] {
+        let here = rescue_of(&src, &format!("rescue-left-out-{name}"), &[0; 1024]);
+        here.disk("vdc", "253:32", &now, 512);
+        let p = only_copy(v, &here, &[]);
+        let devs: Vec<&str> = p.iter().filter_map(|p| p.str_field("dev")).collect();
+        assert_eq!(devs, asked, "{name}: {p:?}");
+    }
+    // The system's disk, by its serial number, that has a copy of it now.
+    let serial = Value::from("S-1");
+    v.at_mut(&["storage", "disks", "0"]).unwrap().put("serial", serial);
+    let here = rescue_of(&src, "rescue-left-out-copy", &[0; 1024]);
+    let copy = signed(DISK, &ntfs());
+    here.disk("vdb", "253:16", &copy, 512)
+        .partition("vdb", "vdb1", "253:17", 1, START, SECTORS, &copy)
+        .file("/sys/block/vdb/serial", "S-1\n");
+    let p = only_copy(&v, &here, &[]);
+    assert!(p.len() == 1 && p[0].text.starts_with("sdk1: its ntfs is on /dev/vdb1 "), "{p:?}");
+    // Behind a partition that --fit makes larger: where it was, not where the
+    // new one begins.
+    let mut img = signed(DISK, &data_ext4(1, 100));
+    let (src, mut v, _) = marked("left-out-behind", &img);
+    second_on_sdk(&mut v, r#""content": null, "left_out": true"#);
+    img[second..second + 2048].copy_from_slice(&hfsplus());
+    let here = rescue_of(&src, "rescue-left-out-behind", &[img, vec![0; 32 * MIB]].concat());
+    for fit in [&[][..], &["--fit", "sdk=fill"]] {
+        let p = only_copy(&v, &here, &[&["--accept-empty", "sdk1"], fit].concat());
+        assert!(p.len() == 1 && p[0].str_field("dev") == Some("sdk2"), "{fit:?}: {p:?}");
+    }
+}
+
+/// A second partition on V's sdk, with MORE.
+fn second_on_sdk(v: &mut Value, more: &str) {
+    let disks = v.at_mut(&["storage", "disks"]).and_then(Value::as_array_mut).unwrap();
+    let sdk = disks.iter_mut().find(|d| d.get_str("name") == Some("sdk")).unwrap();
+    let entry = format!(
+        r#"{{"name": "sdk2", "path": "/dev/sdk2", "number": 2, "type": "0x83", "start_lba": {}, "sectors": 8192,
+            "holders": [], "mounted_at": [], {more}}}"#,
+        START + SECTORS
+    );
+    let parts = sdk.at_mut(&["partitions"]).and_then(Value::as_array_mut).unwrap();
+    parts.push(crate::json::parse(&entry).unwrap());
+}
+
+/// What load makes of V with MAPS, each a disk and its target, and ARGS.
+fn built(v: &Value, maps: &[[&str; 2]], args: &[&str]) -> Built {
+    let l = Layout::from_json(v.clone()).unwrap();
+    let args: Vec<String> = std::iter::once(&"l.json").chain(args).map(ToString::to_string).collect();
+    let Ok(Parsed::Run(o)) = parse_args(&args) else { unreachable!() };
+    let pairs = maps.iter().map(|[d, t]| (d.to_string(), t.to_string())).collect();
+    commands::build(&l, &o, &Mapping { pairs, ..Mapping::default() })
+}
+
+/// Whether --accept-empty takes NAME, with sdk's target vdc.
+fn takes(v: &Value, name: &str) -> bool {
+    let b = built(v, &[["sda", "vdb"], ["sdk", "vdc"]], &["--accept-empty", name]);
+    !b.problems.iter().any(|p| p.starts_with("--accept-empty"))
 }
 
 /// ENTRY added to V's list AT, over sdk1.
@@ -727,7 +847,7 @@ fn what_setup_left_out_on_an_array_or_a_volume_is_asked_about() {
             &luks,
             dm,
             on("dm-6", &format!(r#"{whole}, "dm": {{"dm_name": "data", "target": "crypt"}}"#)),
-            "dm-6",
+            "mapper/data",
             "LUKS container",
         ),
         (
@@ -758,6 +878,40 @@ fn what_setup_left_out_on_an_array_or_a_volume_is_asked_about() {
         let blank = rescue_of(&src, "rescue-left-out-over-blank", &vec![0u8; 72 * MIB]);
         assert!(only_copy(&v, &blank, &[]).is_empty(), "{what}");
     }
+    // What this session's partition stage began to make there is load's, also
+    // with --fit.
+    let img = signed(0x5eed_0002, &pv);
+    let src = machine("left-out-over", "", "");
+    src.disk("sdk", "8:160", &img, 512)
+        .partition("sdk", "sdk1", "8:161", 1, START, SECTORS, &img);
+    let mut v = run(&src, true, FakeRunner::default());
+    let volume = r#""dm": {"dm_name": "vg0-root", "target": "lvm", "vg": "vg0", "lv": "root", "lv_layer": null}"#;
+    over_sdk1(&mut v, dm, &on("dm-5", &format!("{whole}, {volume}")));
+    let larger = [&img[..], &vec![0; 8 * MIB]].concat();
+    for fit in [&[][..], &["--fit", "sdk=fill"]] {
+        let here = rescue_of(&src, "rescue-left-out-made", &larger);
+        assert_eq!(only_copy(&v, &here, fit).len(), 1, "{fit:?}");
+        let (l, o, sys) = run_on(["sda=vdb", "sdk=vdc"], &v, &here, fit);
+        for (path, text) in crate::load::target::prepare(&l, &o, &sys).mapping.records {
+            here.file(&path, text);
+        }
+        assert!(only_copy(&v, &here, fit).is_empty(), "{fit:?}");
+    }
+    // What was in a container is asked about where it is itself, first, and
+    // where that is.
+    let img = signed(0x5eed_0002, &luks);
+    let src = machine("left-out-over", "", "");
+    src.disk("sdk", "8:160", &img, 512)
+        .partition("sdk", "sdk1", "8:161", 1, START, SECTORS, &img);
+    let mut v = run(&src, true, FakeRunner::default());
+    over_sdk1(&mut v, dm, &on("dm-6", &format!(r#"{whole}, "dm": {{"dm_name": "data", "target": "crypt"}}"#)));
+    let here = rescue_of(&src, "rescue-left-out-over", &img);
+    let shut = signed(1, &data_ext4(1, 100));
+    here.disk("vdb", "253:16", &shut, 512)
+        .partition("vdb", "vdb1", "253:17", 1, START, SECTORS, &shut);
+    let p = only_copy_on(["sda=vdc", "sdk=vdb"], &v, &here, &[]);
+    let says = "mapper/data: its ext4 \"data\" is on /dev/vdb1, on /dev/vdc1 right now";
+    assert!(p.len() == 1 && p[0].text.starts_with(says), "{p:?}");
     // ZFS partitions an array it is given whole.
     let img = signed(0x5eed_0002, &member);
     let src = machine("left-out-array-pool", "", "");
@@ -781,7 +935,7 @@ fn what_setup_left_out_on_an_array_or_a_volume_is_asked_about() {
 }
 
 /// Everything left out in one pool (Docker's layers: hundreds) goes with the
-/// pool's devices, so it is one question, answered for any of it.
+/// pool's devices, so it is one question, with one name to answer it.
 #[test]
 fn what_setup_left_out_in_a_pool_is_asked_about_at_once() {
     let label = crate::json::parse(
@@ -808,14 +962,10 @@ fn what_setup_left_out_in_a_pool_is_asked_about_at_once() {
         assert!(p[0].text.contains(says), "{says:?}: {}", p[0].text);
     }
     assert_eq!((p[0].str_field("dev"), p[0].field("more")), (Some("tank/vm"), Some(&Value::from(7))));
-    for named in ["tank/vm", "tank/a", "tank/docker/5"] {
-        assert!(only_copy(&v, &here, &["--accept-empty", named]).is_empty(), "{named}");
-        let l = Layout::from_json(v.clone()).unwrap();
-        let unknown = |p: &String| p.starts_with("--accept-empty");
-        let Ok(Parsed::Run(o)) = parse_args(&["l.json".to_string(), "--accept-empty".into(), named.into()]) else {
-            unreachable!()
-        };
-        assert!(!commands::build(&l, &o, &Mapping::default()).problems.iter().any(unknown), "{named}");
+    for (named, answers) in [("tank/vm", true), ("tank/a", false), ("tank/docker/5", false)] {
+        let left = only_copy(&v, &here, &["--accept-empty", named]);
+        assert_eq!(left.is_empty(), answers, "{named}");
+        assert_eq!(takes(&v, named), answers, "{named}");
     }
 }
 
@@ -832,7 +982,7 @@ fn unseen(rescue: Tree) -> Tree {
 #[test]
 fn what_setup_left_out_is_asked_about_on_a_disk_in_use_here() {
     let luks = crate::probe::luks::sample::luks2(&uuid(0x55), "");
-    let unknown = "/dev/vdc1, where it was, holds something bko-holt doesn't recognise right now";
+    let unknown = "something bko-holt doesn't recognise is on /dev/vdc1 right now, where it was";
     for (name, fs, asked) in [
         ("ntfs", ntfs(), Some("its ntfs is on /dev/vdc1 right now")),
         ("hfsplus", hfsplus(), Some(unknown)),
@@ -863,7 +1013,8 @@ fn mapping(t: &Tree, dm: &str, name: &str, uuid: &str, slaves: &[&str], img: &[u
 
 /// The same on a partition of a multipath disk or of a dmraid array, sdk and
 /// sdl under it.  The kernel shows no partition of those, so the layout has
-/// nothing of what they hold; either disk is asked about all the same.
+/// nothing of what they hold; either disk is asked about all the same, by its
+/// place where nothing says what it is.
 #[test]
 fn what_setup_left_out_on_a_multipath_disk_is_asked_about() {
     const PATHS: [&str; 2] = ["mpath-3600", "part1-mpath-3600"];
@@ -878,18 +1029,18 @@ fn what_setup_left_out_on_a_multipath_disk_is_asked_about() {
     let pv = crate::probe::lvm::sample::pv(512, 1 << 20);
     let luks = crate::probe::luks::sample::luks2(&uuid(0x55), "");
     let data = data_ext4(1, 100);
-    let it = |its: &str| Some(format!("dm-1: its {its} is on /dev/vdc1 right now"));
-    let table = || Some("dm-1: /dev/vdc, where it was, holds a partition table right now".to_string());
+    let it = |its: &str| Some(format!("mapper/disk1: its {its} is on /dev/vdc1 right now"));
+    let there = || Some("/dev/vdc1: the backup doesn't have what is on /dev/vdc1 right now (bko-holt doesn't recognise it)".to_string());
     // BARE: load would refuse its content, so only the mark has that.
     for (what, ids, fs, bare, asked) in [
         ("ext4", PATHS, &data, false, it("ext4 \"data\"")),
         ("ntfs", PATHS, &ntfs(), true, it("ntfs")),
         ("md member", PATHS, &member, false, it("md array member \"deb13:0\"")),
         ("pool", PATHS, &pool, true, it("ZFS pool \"tank\"")),
-        ("hfsplus", PATHS, &hfsplus(), false, table()),
-        ("striped ext4", STRIPE, &data, false, table()),
+        ("hfsplus", PATHS, &hfsplus(), false, there()),
+        ("striped ext4", STRIPE, &data, false, there()),
         ("closed LUKS", PATHS, &luks, false, None),
-        ("striped LUKS", STRIPE, &luks, false, None),
+        ("striped LUKS", STRIPE, &luks, false, there()),
     ] {
         // (Nowhere on a disk of a stripe is it whole.)
         let on_disk = if ids == STRIPE { vec![1u8; 4096] } else { fs.clone() };
@@ -909,6 +1060,8 @@ fn what_setup_left_out_on_a_multipath_disk_is_asked_about() {
             p.put("content", Value::Null);
         }
         p.put("left_out", if bare { held } else { Value::Bool(true) });
+        // (Nor has bko-backup's layout a pool of it.)
+        v.at_mut(&["storage", "zfs"]).unwrap().put("pools_from_labels", Vec::<Value>::new());
 
         let blank = rescue_of(&src, "rescue-left-out-paths-blank", &vec![0u8; 72 * MIB]);
         for path in ["sdk=vdc", "sdl=vdc"] {
@@ -922,16 +1075,20 @@ fn what_setup_left_out_on_a_multipath_disk_is_asked_about() {
                 assert_eq!(p.len(), usize::from(asked.is_some()), "{what}, {path}: {p:?}");
                 let says = |x: &String| p[0].text.starts_with(x);
                 assert!(asked.as_ref().is_none_or(says), "{what}, {path}: {p:?}");
-                assert!(only_copy_on(maps, &v, &here, &["--accept-empty", "dm-1"]).is_empty());
+                let yes = p.first().and_then(|p| p.str_field("dev")).unwrap_or("mapper/disk1");
+                assert!(only_copy_on(maps, &v, &here, &["--accept-empty", yes]).is_empty());
             }
             assert!(only_copy_on(maps, &v, &blank, &[]).is_empty(), "{what}, {path}");
         }
         let b = planned_on(&v, "sda");
-        let notes: Vec<&String> = b.notes.iter().filter(|n| n.starts_with("dm-1: ")).collect();
+        let notes: Vec<&String> = b.notes.iter().filter(|n| n.starts_with("mapper/disk1: ")).collect();
         assert!(
             notes.len() == 1 && notes[0].contains("bko-backup left") && notes[0].ends_with("it doesn't come back"),
             "{what}: {notes:?}"
         );
+        // Nothing is lost when none of its disks is restored.
+        let b = built(&v, &[["sda", "vdb"]], &[]);
+        assert!(!b.notes.iter().any(|n| n.starts_with("mapper/disk1: ")), "{what}: {:?}", b.notes);
     }
     // On a volume of a group there.
     let img = signed(0x5eed_0002, &pv);
@@ -946,6 +1103,8 @@ fn what_setup_left_out_on_a_multipath_disk_is_asked_about() {
     let maps = v.at_mut(&["storage", "dm_devices"]).and_then(Value::as_array_mut).unwrap();
     let p = maps.iter_mut().find(|d| d.get_str("name") == Some("dm-5")).unwrap();
     p.put("left_out", Value::Bool(true));
+    // (Its group's volumes, here not active, are `lv_unread`'s.)
+    v.at_mut(&["storage", "lvm"]).unwrap().put("volume_groups", Vec::<Value>::new());
     let p = only_copy(&v, &unseen(rescue_of(&src, "rescue-left-out-paths-lv", &img)), &[]);
     let says = "vg0/root: the LVM physical volume it was on is on /dev/vdc1 right now";
     assert!(p.len() == 1 && p[0].text.starts_with(says), "{p:?}");
@@ -1049,15 +1208,15 @@ fn what_setup_left_out_and_nothing_makes_is_asked_about_in_fstab_too() {
     let vdev = crate::probe::zfs::pack::vdev(64 * MIB, &label);
     let of = |whole: &str, more: &str| {
         format!(
-            r#"{{"name": "{whole}", "path": "/dev/{whole}", "size_bytes": 4194304, "slaves": [], "holders": [], "mounted_at": [], {more},
+            r#"{{"name": "{whole}", "path": "/dev/{whole}", "size_bytes": 4194304, "holders": [], "mounted_at": [], {more},
                 "partition_table": {{"type": "dos"}}, "content": null, "partitions": [{{"name": "{whole}p1", "path": "/dev/{whole}p1", "number": 1, "type": "0xaf",
                 "start_lba": 2048, "sectors": 4096, "holders": [], "mounted_at": [], "content": null, "left_out": true}}]}}"#
         )
     };
-    let raid1 = r#""links": [], "md": {"level": "raid1", "raid_disks": 1, "metadata_version": "1.2", "members": [{"device": "sdk1", "slot": "0", "state": "in_sync"}]}"#;
+    let raid1 = r#""slaves": ["sdk1"], "links": [], "md": {"level": "raid1", "raid_disks": 1, "metadata_version": "1.2", "members": [{"device": "sdk1", "slot": "0", "state": "in_sync"}]}"#;
     for (whole, at, more, img, says) in [
         ("md0", "md_arrays", raid1, &member, "md array"),
-        ("zd0", "disks", r#""kind": "disk", "links": ["/dev/zvol/tank/vm"]"#, &vdev, "ZFS pool"),
+        ("zd0", "disks", r#""slaves": [], "kind": "disk", "links": ["/dev/zvol/tank/vm"]"#, &vdev, "ZFS pool"),
     ] {
         for options in ["", "nofail", "noauto", "defaults"] {
             let src = machine("left-out-unmade", "", "");

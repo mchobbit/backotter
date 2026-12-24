@@ -12,7 +12,7 @@
 
 use super::coverage::{self, Out};
 use super::sources::{LabelPool, label_pools, pool_of};
-use super::{Setup, judge, left_out_by, restorable};
+use super::{Setup, blank, judge, left_out_by, restorable};
 use crate::config::Config;
 use bko_holt::json::Value;
 use std::collections::BTreeSet;
@@ -74,7 +74,7 @@ pub fn of_run(layout: &Value, config: &Config) -> Value {
     let said = judge(layout, &setup).map(|(_, r)| r.unasked_on);
     let mut l = kept(layout, &setup, &said.unwrap_or_default());
     if let Value::Obj(top) = &mut l {
-        top.retain(|(k, _)| k != "blank");
+        top.retain(|(k, _)| !blank::MARKS.contains(&k.as_str()));
     }
     l
 }
@@ -162,7 +162,9 @@ fn kept(layout: &Value, setup: &Setup<'_>, said: &BTreeSet<String>) -> Value {
             return;
         };
         if marked(&name) {
-            d.put("left_out", Value::from(true));
+            // (What it is, which the dump doesn't say.)
+            let volume = layout.at(&["bitlocker", &name]).cloned();
+            d.put("left_out", volume.unwrap_or(Value::from(true)));
         }
         if left(Some(&name)) {
             if bare.contains(name.as_str()) {
@@ -1423,6 +1425,11 @@ mod tests {
                 .disk("vdc", "8:32", data, 512);
             let args = "l.json --map sda=vda --erase /dev/vda";
             assert_eq!(only_copies(&kept, &here, args), Vec::<String>::new());
+            // Known by the table it had.
+            if data[450] != 0 {
+                let args = "l.json --map sda=vdb --erase /dev/vdb";
+                assert_eq!(only_copies(&kept, &here, args), ["/dev/vdb1"]);
+            }
         }
         // What the system has on it stays, and setup stops on it.
         let l = intel_raid(
@@ -1467,7 +1474,10 @@ mod tests {
             data[462 + 12..462 + 16].copy_from_slice(&4096u32.to_le_bytes());
             data[5 * MIB..5 * MIB + second.len()].copy_from_slice(&second);
             let l = intel_raid(&data, mounts, "");
-            let l = super::super::blank::marked(l, &mut |_| second.is_empty());
+            let l = blank::marked(l, &mut |_| match second[..] {
+                [] => blank::Look::Blank,
+                _ => blank::Look::Unknown,
+            });
             let out = coverage::left_out(&coverage::devices(&l), &setup);
             assert_eq!(out.contains("md126"), !stays, "{what}: {out:?}");
             let kept = stored(&l, &setup);

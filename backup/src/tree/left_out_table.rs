@@ -15,6 +15,7 @@ use bko_holt::load::{self, Parsed, parse_args};
 use bko_holt::probe::{geli, lvm, md, misc, zfs};
 use bko_holt::sys::{FakeRunner, Sys};
 use bko_holt::testutil::Tree;
+use std::fmt::Write as _;
 use std::fs::File;
 use std::os::unix::fs::FileExt;
 
@@ -31,12 +32,12 @@ use std::os::unix::fs::FileExt;
 const TABLE: &str = "\
 AAAAAAAAAAAAAAAAAAnn.. partition
 AAAA---ssA-AAAs-- n-.- disk
-AAAAAssssAAAAAsAAAnA.. md
-AAAAAAAsbAAAAAAAAAnA.. md partition
+AAAAAssssAAAAAsAAAnn.. md
+AAAAAAAsbAAAAAAAAAnn.. md partition
 AAsssssssAAAssssssns.s LV
-AAAAAssssAAAAAsAAAnA.. open LUKS
-AAAAAAAssAAAAAsAAAnA.. ZFS volume
-AAAAAAAAbAAAAAAAAAnA.. ZFS volume's partition
+AAAAAssssAAAAAsAAAnn.. open LUKS
+AAAAAAAssAAAAAsAAAnn.. ZFS volume
+AAAAAAAAbAAAAAAAAAnn.. ZFS volume's partition
 ssss----bs-Asssss-s-s- multipath disk
 --------b-----s-----s. multipath partition
 ssss----bs-Asssss-s-s- dmraid disk
@@ -45,24 +46,24 @@ ssss----bs-Asssss-s-s- dmraid disk
 -----------s--------ss firmware RAID's partition
 ";
 
-const MIB: usize = 1 << 20;
+pub(super) const MIB: usize = 1 << 20;
 /// How much a thing has where it is.
-const ROOM: usize = 8 * MIB;
+pub(super) const ROOM: usize = 8 * MIB;
 
 /// X at AT in IMG.
-fn put(img: &mut [u8], at: usize, x: &[u8]) {
+pub(super) fn put(img: &mut [u8], at: usize, x: &[u8]) {
     img[at..at + x.len()].copy_from_slice(x);
 }
 
 /// THING with zeros after it.
-fn alone(thing: &[u8]) -> Vec<u8> {
+pub(super) fn alone(thing: &[u8]) -> Vec<u8> {
     let mut img = vec![0u8; ROOM];
     put(&mut img, 0, thing);
     img
 }
 
 /// A disk with THING on its one partition, at 1 MiB.
-fn parted(signature: u8, thing: &[u8]) -> Vec<u8> {
+pub(super) fn parted(signature: u8, thing: &[u8]) -> Vec<u8> {
     let mut img = vec![0u8; ROOM + 2 * MIB];
     img[440] = signature;
     img[450] = 0x83;
@@ -73,7 +74,7 @@ fn parted(signature: u8, thing: &[u8]) -> Vec<u8> {
     img
 }
 
-fn ext4(id: u8) -> Vec<u8> {
+pub(super) fn ext4(id: u8) -> Vec<u8> {
     let mut img = vec![0u8; 4096];
     for (at, x) in [
         (0, 512u32),
@@ -92,14 +93,14 @@ fn ext4(id: u8) -> Vec<u8> {
     img
 }
 
-fn hfsplus() -> Vec<u8> {
+pub(super) fn hfsplus() -> Vec<u8> {
     let mut img = vec![0u8; 1536];
     put(&mut img, 1024, b"H+\x00\x04");
     img
 }
 
 /// A boot sector that says NAME.
-fn boot_sector(name: [u8; 8]) -> Vec<u8> {
+pub(super) fn boot_sector(name: [u8; 8]) -> Vec<u8> {
     let mut img = vec![0u8; 512];
     put(&mut img, 0, &[0xeb, 0x52, 0x90]);
     put(&mut img, 3, &name);
@@ -107,7 +108,7 @@ fn boot_sector(name: [u8; 8]) -> Vec<u8> {
     img
 }
 
-fn ntfs() -> Vec<u8> {
+pub(super) fn ntfs() -> Vec<u8> {
     let mut img = boot_sector(*b"NTFS    ");
     put(&mut img, 11, &512u16.to_le_bytes());
     img[13] = 8;
@@ -117,7 +118,7 @@ fn ntfs() -> Vec<u8> {
 }
 
 /// A LUKS1 header, its payload at 2 MiB.
-fn luks(uuid: &str) -> Vec<u8> {
+pub(super) fn luks(uuid: &str) -> Vec<u8> {
     let mut img = vec![0u8; 1024];
     put(&mut img, 0, b"LUKS\xba\xbe\x00\x01aes");
     put(&mut img, 40, b"xts-plain64");
@@ -129,7 +130,7 @@ fn luks(uuid: &str) -> Vec<u8> {
     img
 }
 
-fn bcache() -> Vec<u8> {
+pub(super) fn bcache() -> Vec<u8> {
     const MAGIC: u128 = 0xc685_73f6_4e1a_45ca_8265_f57f_48ba_6d81;
     let mut img = vec![0u8; 8192];
     put(&mut img, 4096 + 8, &8u64.to_le_bytes());
@@ -139,15 +140,20 @@ fn bcache() -> Vec<u8> {
     img
 }
 
-/// The member in the place ROLE of the mirror ID.
-fn member(id: u8, role: u16) -> Vec<u8> {
-    let mut img = md::sample::v1(ROOM, 4096, "deb13:0", 1, u32::from(role), role);
-    put(&mut img, 4096 + 16, &[id; 16]);
+/// The member in the place ROLE of the mirror of UUID, its superblock AT.
+pub(super) fn half(uuid: [u8; 16], role: u16, at: usize) -> Vec<u8> {
+    let mut img = md::sample::v1(ROOM, at, "deb13:0", 1, u32::from(role), role);
+    put(&mut img, at + 16, &uuid);
     img
 }
 
+/// The member in the place ROLE of the mirror ID.
+fn member(id: u8, role: u16) -> Vec<u8> {
+    half([id; 16], role, 4096)
+}
+
 /// The one device of the ZFS pool NAME, in STATE.
-fn pool(name: &str, guid: u64, state: u8) -> Vec<u8> {
+pub(super) fn pool(name: &str, guid: u64, state: u8) -> Vec<u8> {
     let label = format!(
         r#"{{"version": 5000, "name": "{name}", "state": {state}, "txg": 9, "pool_guid": {guid}, "top_guid": {guid}5, "guid": {guid}5,
             "vdev_children": 1, "vdev_tree": {{"type": "disk", "id": 0, "guid": {guid}5, "path": "/dev/sdb1", "ashift": 12}}}}"#
@@ -155,12 +161,39 @@ fn pool(name: &str, guid: u64, state: u8) -> Vec<u8> {
     zfs::pack::vdev(ROOM, &parse(&label).unwrap())
 }
 
-const LINEAR: &str = "type = \"striped\"\nstripe_count = 1\nstripes = [ \"pv0\", 0 ]";
-const MIRROR: &str = "type = \"raid1\"\ndevice_count = 1\nraids = [ \"m0\", \"i0\" ]";
+pub(super) const LINEAR: &str = "type = \"striped\"\nstripe_count = 1\nstripes = [ \"pv0\", 0 ]";
+pub(super) const MIRROR: &str = "type = \"raid1\"\ndevice_count = 1\nraids = [ \"m0\", \"i0\" ]";
 
 /// The one physical volume of the volume group NAME, whose one volume, root,
 /// is SEGMENT; its UUIDs begin with ID.
 fn group(name: &str, id: &str, segment: &str) -> Vec<u8> {
+    physical(name, id, id, &[("root", id, segment)])
+}
+
+/// The one physical volume, PV, of the volume group NAME, whose ID that is
+/// (the first six characters of each), with its VOLUMES: a name, an ID and a
+/// segment.
+pub(super) fn physical(name: &str, id: &str, pv: &str, volumes: &[(&str, &str, &str)]) -> Vec<u8> {
+    let mut lvs = String::new();
+    for (lv, id, segment) in volumes {
+        _ = writeln!(
+            lvs,
+            r#"{lv} {{
+id = "{id}-aaaa-bbbb-cccc-dddd-eeee-volume"
+status = ["READ", "WRITE", "VISIBLE"]
+segment_count = 1
+segment1 {{
+start_extent = 0
+extent_count = {}
+{segment}
+}}
+}}"#,
+            6 / volumes.len()
+        );
+    }
+    if !volumes.is_empty() {
+        lvs = format!("logical_volumes {{\n{lvs}}}\n");
+    }
     let text = format!(
         r#"{name} {{
 id = "{id}-aaaa-bbbb-cccc-dddd-eeee-group0"
@@ -170,7 +203,7 @@ status = ["RESIZEABLE", "READ", "WRITE"]
 extent_size = 2048
 physical_volumes {{
 pv0 {{
-id = "{id}-aaaa-bbbb-cccc-dddd-eeee-ffffff"
+id = "{pv}-aaaa-bbbb-cccc-dddd-eeee-ffffff"
 device = "/dev/sdb1"
 status = ["ALLOCATABLE"]
 dev_size = 16384
@@ -178,23 +211,11 @@ pe_start = 2048
 pe_count = 7
 }}
 }}
-logical_volumes {{
-root {{
-id = "{id}-aaaa-bbbb-cccc-dddd-eeee-volume"
-status = ["READ", "WRITE", "VISIBLE"]
-segment_count = 1
-segment1 {{
-start_extent = 0
-extent_count = 6
-{segment}
-}}
-}}
-}}
-}}
+{lvs}}}
 "#
     );
     let mut img = lvm::sample::pv_with(512, 1 << 20, &text);
-    put(&mut img, 512 + 32, id.as_bytes());
+    put(&mut img, 512 + 32, pv.as_bytes());
     put(&mut img, 512 + 64, &(ROOM as u64).to_le_bytes());
     img
 }
@@ -299,7 +320,7 @@ fn part(name: &str) -> String {
 }
 
 /// A major:minor for NAME.
-fn devno(name: &str) -> String {
+pub(super) fn devno(name: &str) -> String {
     let minor = name
         .bytes()
         .fold(0u32, |n, b| (n * 31 + u32::from(b)) % 99991);
@@ -307,19 +328,29 @@ fn devno(name: &str) -> String {
 }
 
 /// IMG as block device NAME, its zeros a hole: the table makes thousands.
-fn node(t: &Tree, name: &str, img: &[u8]) {
+pub(super) fn node(t: &Tree, name: &str, img: &[u8]) {
+    write(&hole(t, name, img.len() as u64), 0, img);
+}
+
+/// Block device NAME, of SIZE bytes, all zeros.
+pub(super) fn hole(t: &Tree, name: &str, size: u64) -> File {
     let f = File::create(t.p(&format!("/dev/{name}"))).unwrap();
-    f.set_len(img.len() as u64).unwrap();
+    f.set_len(size).unwrap();
+    f
+}
+
+/// IMG at AT in F, but for its zeros.
+pub(super) fn write(f: &File, at: u64, img: &[u8]) {
     for (n, block) in img.chunks(4096).enumerate() {
         if *block != [0u8; 4096][..block.len()] {
-            f.write_all_at(block, n as u64 * 4096).unwrap();
+            f.write_all_at(block, at + n as u64 * 4096).unwrap();
         }
     }
 }
 
 /// Block device NAME on ON, holding IMG; its table's partition too, when
 /// the kernel shows it.
-fn device(t: &Tree, name: &str, on: &[&str], img: &[u8], shown: bool) {
+pub(super) fn device(t: &Tree, name: &str, on: &[&str], img: &[u8], shown: bool) {
     let size = format!("{}\n", img.len() / 512);
     t.disk(name, &devno(name), &[], 512)
         .file(&format!("/sys/block/{name}/size"), size);
@@ -330,16 +361,21 @@ fn device(t: &Tree, name: &str, on: &[&str], img: &[u8], shown: bool) {
         node(t, &p, &img[MIB..MIB + ROOM]);
     }
     for x in on {
-        let at = x
-            .strip_suffix('1')
-            .map_or(String::new(), |disk| format!("{disk}/"));
+        // (A partition is under its disk or array: sdb3, md7p1.)
+        let n = x.trim_end_matches(|c: char| c.is_ascii_digit());
+        let whole = if x.starts_with("sd") {
+            Some(n).filter(|n| n.len() < x.len())
+        } else {
+            n.strip_suffix('p')
+        };
+        let at = whole.map_or(String::new(), |whole| format!("{whole}/"));
         t.file(&format!("/sys/block/{name}/slaves/{x}"), "");
         t.file(&format!("/sys/block/{at}{x}/holders/{name}"), "");
     }
 }
 
 /// Mapping NAME, CALLED, of UUID, over ON.
-fn mapping(t: &Tree, name: &str, called: &str, uuid: &str, on: &[&str], img: &[u8]) {
+pub(super) fn mapping(t: &Tree, name: &str, called: &str, uuid: &str, on: &[&str], img: &[u8]) {
     device(t, name, on, img, false);
     t.file(&format!("/sys/block/{name}/dm/name"), format!("{called}\n"))
         .file(&format!("/sys/block/{name}/dm/uuid"), format!("{uuid}\n"))
@@ -365,7 +401,7 @@ fn both_parted(t: &Tree, uuid: &str, thing: &[u8]) {
 }
 
 /// Mirror NAME over ON.
-fn mirror(t: &Tree, name: &str, on: [&str; 2], metadata: &str, img: &[u8], shown: bool) {
+pub(super) fn mirror(t: &Tree, name: &str, on: [&str; 2], metadata: &str, img: &[u8], shown: bool) {
     device(t, name, &on, img, shown);
     let md = format!("/sys/block/{name}/md");
     t.file(&format!("{md}/level"), "raid1\n")
@@ -387,10 +423,13 @@ fn firmware(t: &Tree, img: &[u8], shown: bool) {
 /// The ZFS volume tank/vm.
 fn volume(t: &Tree, img: &[u8], shown: bool) {
     device(t, "zd0", &[], img, shown);
-    t.symlink("/dev/zvol/tank/vm", "../../zd0").file(
-        &format!("/run/udev/data/b{}", devno("zd0")),
-        "S:zvol/tank/vm\n",
-    );
+    for (dev, link) in [("zd0", "tank/vm"), ("zd0p1", "tank/vm-part1")] {
+        t.symlink(&format!("/dev/zvol/{link}"), &format!("../../{dev}"))
+            .file(
+                &format!("/run/udev/data/b{}", devno(dev)),
+                format!("S:zvol/{link}\n"),
+            );
+    }
 }
 
 /// What the kernel shows of the partition of the disks a thing is on.
@@ -404,8 +443,9 @@ enum Shows {
 
 struct Place {
     name: &'static str,
-    /// The device a thing is on, then what else the plan may call it.
-    devs: &'static [&'static str],
+    /// The device a thing is on, and what the plan calls it.
+    dev: &'static str,
+    called: &'static str,
     shows: Shows,
     /// What the disks hold, sdb and sdc.
     disks: fn(&[u8]) -> Vec<Vec<u8>>,
@@ -423,35 +463,40 @@ fn places() -> Vec<Place> {
     vec![
         Place {
             name: "partition",
-            devs: &["sdb1"],
+            dev: "sdb1",
+            called: "sdb1",
             shows: Shows::Shown,
             disks: |x| vec![parted(2, x)],
             open: |_, _| {},
         },
         Place {
             name: "disk",
-            devs: &["sdb"],
+            dev: "sdb",
+            called: "sdb",
             shows: Shows::None,
             disks: |x| vec![alone(x)],
             open: |_, _| {},
         },
         Place {
             name: "md",
-            devs: &["md0"],
+            dev: "md0",
+            called: "md0",
             shows: Shows::Shown,
             disks: array,
             open: |t, x| mirror(t, "md0", ["sdb1", "sdc1"], "1.2", &alone(x), false),
         },
         Place {
             name: "md partition",
-            devs: &["md0p1"],
+            dev: "md0p1",
+            called: "md0p1",
             shows: Shows::Shown,
             disks: array,
             open: |t, x| mirror(t, "md0", ["sdb1", "sdc1"], "1.2", &parted(4, x), true),
         },
         Place {
             name: "LV",
-            devs: &["dm-0", "vg0/root"],
+            dev: "dm-0",
+            called: "vg0/root",
             shows: Shows::Shown,
             disks: |_| vec![parted(2, &group("vg0", "Hc7n2m", LINEAR))],
             open: |t, x| {
@@ -461,7 +506,8 @@ fn places() -> Vec<Place> {
         },
         Place {
             name: "open LUKS",
-            devs: &["dm-0"],
+            dev: "dm-0",
+            called: "mapper/vault",
             shows: Shows::Shown,
             disks: |_| vec![parted(2, &luks(VAULT))],
             open: |t, x| {
@@ -471,56 +517,64 @@ fn places() -> Vec<Place> {
         },
         Place {
             name: "ZFS volume",
-            devs: &["zd0", "tank/vm"],
+            dev: "zd0",
+            called: "tank/vm",
             shows: Shows::Shown,
             disks: tank,
             open: |t, x| volume(t, &alone(x), false),
         },
         Place {
             name: "ZFS volume's partition",
-            devs: &["zd0p1", "tank/vm"],
+            dev: "zd0p1",
+            called: "tank/vm-part1",
             shows: Shows::Shown,
             disks: tank,
             open: |t, x| volume(t, &parted(4, x), true),
         },
         Place {
             name: "multipath disk",
-            devs: &["dm-0", "sdb", "sdc"],
+            dev: "dm-0",
+            called: "mapper/both",
             shows: Shows::None,
             disks: twice,
             open: |t, x| both(t, "mpath-3600", x),
         },
         Place {
             name: "multipath partition",
-            devs: &["dm-1"],
+            dev: "dm-1",
+            called: "mapper/both1",
             shows: Shows::Hidden,
             disks: twice_parted,
             open: |t, x| both_parted(t, "mpath-3600", x),
         },
         Place {
             name: "dmraid disk",
-            devs: &["dm-0", "sdb", "sdc"],
+            dev: "dm-0",
+            called: "mapper/both",
             shows: Shows::None,
             disks: twice,
             open: |t, x| both(t, "DMRAID-nvidia_a", x),
         },
         Place {
             name: "dmraid partition",
-            devs: &["dm-1"],
+            dev: "dm-1",
+            called: "mapper/both1",
             shows: Shows::Hidden,
             disks: twice_parted,
             open: |t, x| both_parted(t, "DMRAID-nvidia_a", x),
         },
         Place {
             name: "firmware RAID",
-            devs: &["md126", "sdb", "sdc"],
+            dev: "md126",
+            called: "md126",
             shows: Shows::None,
             disks: twice,
             open: |t, x| firmware(t, &alone(x), false),
         },
         Place {
             name: "firmware RAID's partition",
-            devs: &["md126p1", "sdb", "sdc"],
+            dev: "md126p1",
+            called: "md126p1",
             shows: Shows::Hidden,
             disks: twice_parted,
             open: |t, x| firmware(t, &parted(2, x), true),
@@ -533,9 +587,13 @@ fn system() -> Vec<u8> {
     parted(1, &ext4(0x11))
 }
 
+/// How the dump asks for the datasets, and for their own properties.
+pub(super) const ZFS_LIST: &str = "zfs list -H -p -t filesystem,volume -o name,type,used,available,referenced,mountpoint,canmount,mounted,encryption,encryptionroot,keyformat,keylocation,keystatus,origin,compression,recordsize,volsize,volblocksize,acltype,xattr,dnodesize,normalization,utf8only,casesensitivity,atime,relatime,copies,com.sun:auto-snapshot";
+pub(super) const ZFS_GET: &str =
+    "zfs get -H -p -t filesystem,volume -s local,received -o name,property,value,source all";
+
 /// What ZFS says of the pool tank.
 fn tank() -> FakeRunner {
-    const LIST: &str = "zfs list -H -p -t filesystem,volume -o name,type,used,available,referenced,mountpoint,canmount,mounted,encryption,encryptionroot,keyformat,keylocation,keystatus,origin,compression,recordsize,volsize,volblocksize,acltype,xattr,dnodesize,normalization,utf8only,casesensitivity,atime,relatime,copies,com.sun:auto-snapshot";
     FakeRunner::default()
         .with("zpool list -H -o name", "tank\n")
         .with(
@@ -548,12 +606,12 @@ fn tank() -> FakeRunner {
                 "vdevs": {"/dev/sdb1": {"name": "/dev/sdb1", "vdev_type": "disk", "path": "/dev/sdb1"}}}}}}}"#,
         )
         .with(
-            LIST,
+            ZFS_LIST,
             "tank\tfilesystem\t9\t9\t96\t/tank\ton\tyes\toff\t-\tnone\tnone\t-\t-\toff\t131072\t-\t-\toff\ton\tlegacy\tnone\toff\tsensitive\ton\ton\t1\t-\n\
              tank/vm\tvolume\t9\t9\t9\t-\t-\t-\toff\t-\tnone\tnone\t-\t-\toff\t-\t8388608\t16384\t-\t-\t-\t-\t-\t-\t-\t-\t1\t-\n",
         )
         .with(
-            "zfs get -H -p -t filesystem,volume -s local,received -o name,property,value,source all",
+            ZFS_GET,
             "tank\tmountpoint\t/tank\tlocal\ntank/vm\tvolsize\t8388608\tlocal\n",
         )
 }
@@ -571,7 +629,7 @@ fn dump(disks: &[Vec<u8>], what: Option<(&Place, &Thing)>) -> Value {
             device(&t, name, &[], img, place.shows == Shows::Shown);
         }
         (place.open)(&t, &thing.img);
-        let dev = place.devs[0];
+        let dev = place.dev;
         match thing.used {
             Used::Not => {}
             Used::Fstab(ty, options) => {
@@ -593,7 +651,7 @@ fn dump(disks: &[Vec<u8>], what: Option<(&Place, &Thing)>) -> Value {
     let sys = Sys::new(t.root(), Box::new(runner), true);
     let os = bko_holt::osrel::read(&sys);
     let l = bko_holt::report::build(&sys, os.as_ref(), "2026-12-24T00:00:00Z");
-    blank::marked(l, &mut |dev| blank::zeros(&t.p(dev)))
+    blank::marked(l, &mut |dev| blank::look(&t.p(dev)))
 }
 
 /// What load's plan says.
@@ -734,7 +792,7 @@ fn letter(
     let said = restore(kept, disks, shown, &[]);
     let problems = new(&said.problems, &known.plan);
     if !said.asks.is_empty() {
-        let its = |dev: &String| place.devs.contains(&dev.as_str()) || dev == thing.called;
+        let its = |dev: &String| dev == place.called || dev == thing.called;
         if thing.is == Is::Empty || !said.asks.iter().all(its) {
             return Err(format!("it asks about {:?}", said.asks));
         }
@@ -750,7 +808,9 @@ fn letter(
         return Ok('-');
     }
     // (Each disk's target has a note too.)
-    let noted = |n: &String| !n.contains(" -> /dev/") && place.devs.iter().any(|d| n.contains(d));
+    // It has the kernel's name, or the ZFS volume's that a partition is on.
+    let names = [place.dev, place.called.trim_end_matches("-part1")];
+    let noted = |n: &String| !n.contains(" -> /dev/") && names.iter().any(|d| n.contains(d));
     match thing.is {
         Is::Empty if problems.is_empty() => Ok('.'),
         Is::Closed if problems.is_empty() && said.notes.iter().any(noted) => Ok('n'),

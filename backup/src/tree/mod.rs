@@ -34,6 +34,8 @@ pub mod sources;
 pub mod stored;
 
 #[cfg(test)]
+mod left_out_model;
+#[cfg(test)]
 mod left_out_table;
 
 #[cfg(target_os = "linux")]
@@ -1490,7 +1492,7 @@ pub(crate) mod tests {
             let mut devs = coverage::each(&kept).into_iter();
             let (d, _) = devs.find(|(d, _)| d.get_str("name") == Some(name)).unwrap();
             assert_eq!(d.get("partition_table"), Some(&Value::Null), "{dev}");
-            let zeros = blank::marked(l.clone(), &mut |_| true);
+            let zeros = blank::marked(l.clone(), &mut |_| blank::Look::Blank);
             assert_eq!(stored::stored(&zeros, &NONE), zeros);
         }
         // A disk with no partitions yet.
@@ -1957,7 +1959,7 @@ pub(crate) mod tests {
         // The restore asks about both.  (A look at them adds nothing.)
         let kept = stored::of_run(&l, &before);
         assert_eq!(marked_in(&kept), ["vda21", "vda22"]);
-        let looked = blank::marked(l.clone(), &mut |_| false);
+        let looked = blank::marked(l.clone(), &mut |_| blank::Look::Unknown);
         assert_eq!(stored::of_run(&looked, &before), kept);
         let s = plan_run(&l, &since).unwrap_err();
         assert_eq!((s.exit, s.code), (Exit::Refused, "uncovered"));
@@ -2144,14 +2146,17 @@ pub(crate) mod tests {
         let mut read = Vec::new();
         let one = blank::marked(l.clone(), &mut |dev| {
             read.push(dev.to_string());
-            dev == "/dev/vda21"
+            match dev {
+                "/dev/vda21" => blank::Look::Blank,
+                _ => blank::Look::Unknown,
+            }
         });
         // Only those nothing is recognised on are read.
         assert_eq!(read, ["/dev/vda21", "/dev/vda22"]);
         let items = uncovered(&one, &NONE).unwrap();
         assert_eq!(items.len(), 1, "{items:?}");
         assert!(items[0].why.starts_with("vda22 "), "{items:?}");
-        let none = blank::marked(l, &mut |_| true);
+        let none = blank::marked(l, &mut |_| blank::Look::Blank);
         assert_eq!(uncovered(&none, &NONE).unwrap(), []);
         let p = plan_restorable(&none, &NONE).unwrap();
         assert_eq!(

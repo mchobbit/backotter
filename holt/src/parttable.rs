@@ -23,6 +23,8 @@ pub struct MbrPart {
     pub start: u64,
     pub sectors: u64,
     pub logical: bool,
+    /// The sector of the table with its entry: 0, or a logical one's own.
+    pub table: u64,
     /// The entry's CHS bytes as on disk: its first sector's (bytes 1-3)
     /// and its last's (5-7).  Only a GPT's protective or hybrid MBR
     /// records them (`chs_start`, `chs_end`), for load to write back.
@@ -161,6 +163,7 @@ pub fn parse_mbr(sector0: &[u8]) -> Option<Mbr> {
             start: u64::from(e.start),
             sectors: u64::from(e.sectors),
             logical: false,
+            table: 0,
             chs: e.chs,
         });
     }
@@ -219,6 +222,7 @@ pub fn read_mbr(src: &dyn ByteSource, ss: u64) -> Option<Mbr> {
                     start,
                     sectors: u64::from(e[0].sectors),
                     logical: true,
+                    table: cur,
                     chs: e[0].chs,
                 });
                 next_number += 1;
@@ -798,7 +802,7 @@ pub fn mbr_type_name(t: u8) -> Option<&'static str> {
 
 /// Test helpers that build tables byte by byte, shared with other modules'
 /// tests.
-#[cfg(test)]
+#[cfg(any(test, feature = "samples"))]
 pub mod build {
     use super::*;
 

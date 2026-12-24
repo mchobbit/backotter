@@ -567,7 +567,9 @@ Review fixes (2026-12-08, after f676ca61's two reviews):
 - A disk with a partition table and none of its partitions is refused
   (`partitions_unread`): nothing on it would be opened or named.  Not one
   that holds something as a whole (FAT, a RAID or pool member), nor one
-  whose table is empty.  All the disk's paths are named at once.
+  whose table is empty; but a RAID member that can be a half of a RAID1
+  that is partitioned inside is, until its table is read again.  All the
+  disk's paths are named at once.
 - A GPT the kernel doesn't take (`parttable::unshown`) is named by what is
   wrong: its primary copy damaged and the backup good (`partx -u DISK` shows
   the partitions with nothing written), made for another sector size (a dock)

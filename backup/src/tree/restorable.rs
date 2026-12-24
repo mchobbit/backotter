@@ -100,7 +100,33 @@ pub fn refused(layout: &Value, devs: &[Dev], setup: &Setup<'_>) -> Refusals {
             }
         }
     }
+    // A disk of a multipath or dmraid mapping has a table and no partitions
+    // in the dump: load would stop at that.
+    let bare = |d: &&Value| {
+        let none = |k: &str| d.get(k).is_none_or(Value::is_null);
+        !none("partition_table") && none("content") && d.arr_at(&["partitions"]).is_empty()
+    };
+    let disks = layout.arr_at(&["storage", "disks"]).iter().filter(bare);
+    for name in disks.filter_map(|d| d.get_str("name")) {
+        let mapped = devs
+            .iter()
+            .find(|d| d.name == name && !d.holders.is_empty());
+        if mapped.is_some_and(|d| !left_out.contains(name) && empty(d, devs, &left_out)) {
+            let why = format!(
+                "nothing on disk {name} (in a multipath or dmraid mapping) is in the backup: leave the disk out with setup"
+            );
+            r.add("load_refuses", refused_for(&why));
+        }
+    }
     r
+}
+
+/// Whether nothing on D is in the backup: it, or all that is open on it, is
+/// in `LEFT_OUT` or has nothing that bko-holt recognises.
+fn empty(d: &Dev, devs: &[Dev], left_out: &BTreeSet<String>) -> bool {
+    let holds = d.mounted || d.fstype.is_some() && d.holders.is_empty();
+    let mut on = devs.iter().filter(|x| x.on.contains(&d.name));
+    left_out.contains(&d.name) || !holds && on.all(|x| empty(x, devs, left_out))
 }
 
 fn refused_for(why: &str) -> String {

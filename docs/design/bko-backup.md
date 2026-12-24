@@ -563,7 +563,10 @@ root).*  Where this section left it open:
   make on it (GELI, bcache, that XFS) or that bko-holt doesn't recognise,
   by the names above; a closed volume group with such an LV or a disk
   missing, by its physical volumes; firmware RAID with its disks, once all
-  there is on it is left out.
+  there is on it is left out.  A recorded disk in a multipath or dmraid
+  mapping, with nothing on it in the backup, stops setup too: load would
+  stop at its table, which has no partitions in the dump.  The way on is not
+  to record it.
   Only said when a mounted file system is on a removable or USB
   disk as well as on a recorded one: such a disk can't be recorded.
   Setup's dump keeps no LUKS2 headers, so a volume whose kept header load

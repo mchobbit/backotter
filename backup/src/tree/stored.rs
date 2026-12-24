@@ -980,6 +980,57 @@ mod tests {
         }
     }
 
+    /// QA 22: a disk of a multipath or dmraid mapping has a table and no
+    /// partitions in the dump, where load would stop: with all that is on the
+    /// mapping left out, setup has to leave out the disk.
+    #[test]
+    fn a_disk_of_a_mapping_that_is_left_out() {
+        let with_table = |d: String| {
+            let table = r#""partition_table": {"type": "dos", "disk_signature": "5eed0001"}"#;
+            d.replace(r#""partition_table": null"#, table)
+        };
+        let disk = |name: &str| {
+            let d = with_table(stacked(name, "/dev/x", "", r#""dm-90""#, "null"));
+            (DISKS, d.replace(r#""kind": "sd""#, r#""kind": "disk""#))
+        };
+        let of = |name: &str, content: &str| {
+            let d = stacked(name, "/dev/mapper/x", r#""dm-90""#, "", content);
+            (DM, d)
+        };
+        let mapping = stacked(
+            "dm-90",
+            "/dev/mapper/m",
+            r#""sdb", "sdc""#,
+            r#""dm-91", "dm-92""#,
+            "null",
+        );
+        let left_out = [LeftOut {
+            id: LeftOutId::Uuid("01D8".into()),
+            path: None,
+        }];
+        let setup = Setup {
+            left_out: &left_out,
+            target_uuid: None,
+        };
+        let srv = at(&of("dm-92", &fs("ext4", "e-1")).1, "/srv");
+        for (second, disks) in [(of("dm-92", "null"), &["sdb", "sdc"][..]), ((DM, srv), &[])] {
+            let l = with(
+                &[
+                    disk("sdb"),
+                    disk("sdc"),
+                    (DM, with_table(mapping.clone())),
+                    of("dm-91", &fs("ntfs", "01D8")),
+                    second,
+                ],
+                &[],
+            );
+            let mut said = restorable::refused(&l, &coverage::devices(&l), &setup).list;
+            said.retain(|(_, t)| t.ends_with("leave the disk out with setup"));
+            let of = said.iter().zip(disks).all(|((_, t), d)| t.contains(d));
+            assert!(of && said.len() == disks.len(), "{said:?}");
+        }
+    }
+
     /// A LUKS container or an array left out closed that the system has since
     /// been given (an LV, a btrfs or a pool reaches over it): no restore could
     /// make that again without it, so the layout keeps it.

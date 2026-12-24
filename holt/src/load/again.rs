@@ -49,6 +49,22 @@ fn with_uuid(mut img: Vec<u8>, at: usize, uuid: &str) -> Vec<u8> {
 /// The sample with its / on md0, a RAID1 of vda3 alone whose data starts OFF
 /// bytes into it, and no other partition (a swap file, GRUB in the MBR).
 fn on_an_array(off: u64) -> String {
+    let mut v = crate::json::parse(&beside_an_array(off)).unwrap();
+    for (at, key, keep) in [
+        (&["storage", "disks", "0", "partitions"][..], "name", "vda3"),
+        (&["storage", "fstab"], "file", "/"),
+    ] {
+        let Some(Value::Arr(a)) = v.at_mut(at) else {
+            panic!("{at:?}")
+        };
+        a.retain(|x| x.get_str(key) == Some(keep));
+        assert_eq!(a.len(), 1, "{at:?}");
+    }
+    v.compact()
+}
+
+/// The same with /boot and the swap space in partitions beside it.
+fn beside_an_array(off: u64) -> String {
     let fs = format!(r#"{{"type": "btrfs", "usage": "filesystem", "uuid": "{ROOT}""#);
     let content = format!(
         r#"{fs}, "label": null, "node_size": 16384, "sector_size": 4096, "checksum": "crc32c", "devid": 1, "features": [], "compat_ro_features": []}}"#
@@ -61,7 +77,7 @@ fn on_an_array(off: u64) -> String {
             "md": {{"level": "raid1", "raid_disks": 1, "metadata_version": "1.2", "uuid": "a1a1a1a1:00004000:80000000:00000001", "name": "deb13:0",
                     "members": [{{"device": "vda3", "slot": "0", "state": "in_sync"}}]}}}}"#
     );
-    let text = sample::bios_mbr()
+    sample::bios_mbr()
         .replacen(
             &format!(r#""content": {fs}"#),
             &format!(r#""content": {member}, "was": {fs}"#),
@@ -73,19 +89,7 @@ fn on_an_array(off: u64) -> String {
             1,
         )
         .replace(r#""devices": ["vda3"]"#, r#""devices": ["md0"]"#)
-        .replace(r#""resolves_to": "vda3""#, r#""resolves_to": "md0""#);
-    let mut v = crate::json::parse(&text).unwrap();
-    for (at, key, keep) in [
-        (&["storage", "disks", "0", "partitions"][..], "name", "vda3"),
-        (&["storage", "fstab"], "file", "/"),
-    ] {
-        let Some(Value::Arr(a)) = v.at_mut(at) else {
-            panic!("{at:?}")
-        };
-        a.retain(|x| x.get_str(key) == Some(keep));
-        assert_eq!(a.len(), 1, "{at:?}");
-    }
-    v.compact()
+        .replace(r#""resolves_to": "vda3""#, r#""resolves_to": "md0""#)
 }
 
 /// An XFS as big as vda1, and its log.

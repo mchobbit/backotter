@@ -253,7 +253,10 @@ which the refusal names, starts the array from the others.
 
 It's asked for the plan, and again as each stage's turn comes, as what is in
 an array or a container shows only once that is open: the stages before it
-have run then, and it has written nothing.  Status asks it for Go on, which
+have run then, and it has written nothing.  Where all that `assemble` does is
+make arrays again that hold what they held, the plan leaves `format`'s to its
+turn, for the file systems beside them too: all may be there by then, and
+`format` is done.  Status asks it for Go on, which
 isn't offered over a copy made by hand: `boot` and `close` finish that.
 
 DISK is a hash of the disk's size, serial and WWID, and its kernel name.  A

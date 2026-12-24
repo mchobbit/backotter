@@ -480,7 +480,7 @@ pub(crate) fn unfinished_problem(
 
 /// Why a run that would run WOULD may not, without --erase naming the disk:
 /// it would make anew what load doesn't know (`Left`), as a restore may be
-/// in it.  A problem per target.
+/// in it.  A problem per target.  (Asked again as each stage's turn comes.)
 pub(crate) fn problems(
     layout: &Layout,
     opts: &Options,
@@ -532,13 +532,22 @@ pub(crate) fn problems(
         stopped.map(part).or_else(older)
     };
     let whole = whole_arrays(layout, mapping, built, sys, &known, &there);
-    there.retain(|(p, f)| {
-        // An array made again as it was holds what it held.
-        let again = !would.partition
+    // An array made again as it was holds what it held.
+    let again = |p: &Place| {
+        !would.partition
             && !p.disks.iter().any(|d| built.empties(p.stage, d))
             && p.stage == Stage::Assemble
-            && whole.contains(&p.dev);
-        !known.knows(f) && !again
+            && whole.contains(&p.dev)
+    };
+    // Where assemble makes only such ones first, whether format is due shows
+    // once they are there: it asks then.
+    let arrays_first = takes(&Stage::Assemble) && {
+        let mut all = places(layout, mapping, system, built);
+        all.retain(|p| p.stage == Stage::Assemble);
+        !all.is_empty() && all.iter().all(again)
+    };
+    there.retain(|(p, f)| {
+        !known.knows(f) && !again(p) && !(arrays_first && p.stage == Stage::Format)
     });
     for (src, d, t) in targets {
         let on = std::slice::from_ref(src);

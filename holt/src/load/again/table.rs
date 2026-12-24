@@ -19,6 +19,8 @@ enum On {
     Partition,
     /// An md array that holds what it held when it is made again.
     Array,
+    /// The same, with /boot and the swap space in partitions beside it.
+    Beside,
     /// A LUKS container, whose content is noise once it is made again.
     Luks,
     /// A logical volume behind the swap one: too far into the partition for
@@ -28,15 +30,20 @@ enum On {
     LuksVolume,
 }
 
-const ON: [On; 5] = [
+const ON: [On; 6] = [
     On::Partition,
     On::Array,
+    On::Beside,
     On::Luks,
     On::Volume,
     On::LuksVolume,
 ];
 
 impl On {
+    fn md(self) -> bool {
+        matches!(self, On::Array | On::Beside)
+    }
+
     fn luks(self) -> bool {
         matches!(self, On::Luks | On::LuksVolume)
     }
@@ -113,6 +120,7 @@ impl Disks {
         let r = match on {
             On::Partition => Rescue::plain(name),
             On::Array => Rescue::array(name, DATA as u64),
+            On::Beside => Rescue::new(name, &beside_an_array(DATA as u64), &PARTS, DATA as u64),
             On::Luks => {
                 let l = sample::luks_keyfile().replacen(
                     r#""key_file": "/etc/keys/root.key""#,
@@ -240,7 +248,7 @@ impl Disks {
     fn set_root(&self, disk: &str, bytes: Vec<u8>) {
         match self.on {
             On::Partition => return self.put(&format!("{disk}3"), bytes),
-            On::Array => self.fill(disk, DATA, &bytes),
+            On::Array | On::Beside => self.fill(disk, DATA, &bytes),
             On::Luks => self.fill(disk, HEADER, &bytes),
             On::Volume | On::LuksVolume => {}
         }
@@ -307,7 +315,7 @@ impl Disks {
         }
         let Some(disk) = disk else { return };
         let there = |name: &str| match name {
-            "md127" => self.on == On::Array,
+            "md127" => self.on.md(),
             "dm-0" => self.on.luks(),
             _ => active,
         };
@@ -338,7 +346,7 @@ impl Disks {
     fn node(&self, disk: &str) -> String {
         match self.on {
             On::Partition => format!("/dev/{disk}3"),
-            On::Array => "/dev/md/0".into(),
+            On::Array | On::Beside => "/dev/md/0".into(),
             On::Luks => "/dev/mapper/cryptroot".into(),
             On::Volume | On::LuksVolume => "/dev/mapper/vg0-root".into(),
         }
@@ -416,7 +424,7 @@ impl Disks {
                         self.put(&format!("{disk}{i}"), Vec::new());
                     }
                     let data = match self.on {
-                        On::Array => FAR,
+                        On::Array | On::Beside => FAR,
                         On::Volume | On::LuksVolume => 512 << 20,
                         _ => 0,
                     };
@@ -655,10 +663,10 @@ impl Disks {
                 run(&format!("dd if=/dev/zero of=/dev/{disk} bs=1M count=16384"));
                 run(&format!("sfdisk /dev/{disk}"));
             }
-            Stage::Assemble if self.on == On::Array && !is_open => {
+            Stage::Assemble if self.on.md() && !is_open => {
                 run(&format!("mdadm --create /dev/md/0 /dev/{disk}3"));
             }
-            Stage::Assemble if self.on != On::Array => {
+            Stage::Assemble if !self.on.md() => {
                 let p = format!("{disk}3");
                 if self.on.luks() && !is_open {
                     if self.raw.borrow().get(&p).is_none_or(Vec::is_empty) {
@@ -861,7 +869,7 @@ fn ways(on: On) -> [Vec<By>; 7] {
         ],
         match on {
             On::Partition => vec![Load],
-            On::Array => vec![Load, Hand, Rest("mdadm --create", PartWay)],
+            On::Array | On::Beside => vec![Load, Hand, Rest("mdadm --create", PartWay)],
             On::Luks => vec![
                 Load,
                 Hand,
@@ -923,7 +931,7 @@ fn restore(d: &Disks, how: &[By], json: &[&str]) -> Result<(), String> {
         let run = [&["--only", s.name(), "--commit"][..], json].concat();
         let mut unknown = matches!(how[0], By::Hand);
         let is_load = !matches!(by, By::Hand);
-        let holds = matches!(d.on, On::Array | On::Volume);
+        let holds = d.on.md() || d.on == On::Volume;
         if s == Stage::Format && holds && by_hand(1) && is_load {
             let (code, text, _) = d.go("vdb", A, &run);
             let refused = code == EXIT_PLAN_PROBLEMS;
@@ -1672,6 +1680,52 @@ fn a_restore_on_a_partition() {
 #[test]
 fn a_restore_on_an_array() {
     walk(On::Array, 251);
+}
+
+#[test]
+fn a_restore_on_an_array_beside_partitions() {
+    walk(On::Beside, 251);
+}
+
+/// Closed, an array hides whether format is due, and gives back what it held:
+/// the same command goes on, and format asks as its turn comes, of the file
+/// systems beside it too.
+#[test]
+fn a_closed_array_beside_partitions_is_gone_on_with() {
+    let mkfs = |c: &&String| {
+        ["mke2fs", "mkswap", "mkfs"]
+            .iter()
+            .any(|p| c.starts_with(p))
+    };
+    let made = |ran: &[String]| ran.iter().filter(mkfs).count();
+    for through in ["mount", "restore", "close"] {
+        let d = Disks::new(
+            "again-table-beside",
+            On::Beside,
+            ["TARGET-1", "TARGET-2"],
+            true,
+        );
+        onto(&d, "vdb", A, Fate::Whole, &[]).unwrap();
+        let run = ["--through", through, "--commit"];
+        let (code, text, ran) = d.go("vdb", A, &run);
+        assert_eq!((code, made(&ran)), (EXIT_OK, 0), "{through}: {text}");
+        assert!(ran.iter().any(|c| c.contains("mdadm --create")), "{ran:?}");
+        assert!(d.finished("vdb"));
+        d.let_go();
+        // One of them isn't the backup's any more.
+        let boot = d.boot("vdb").unwrap();
+        d.put("vdb1", with_uuid(boot.clone(), 1024 + 104, ROOT));
+        let (code, text, ran) = d.go("vdb", A, &run);
+        assert_eq!(
+            (code, made(&ran)),
+            (EXIT_PLAN_PROBLEMS, 0),
+            "{through}: {text}"
+        );
+        assert!(text.contains("# ---- format ----\nbko-holt load: vda -> /dev/vdb: format would make /dev/vdb1 (ext2) anew"), "{text}");
+        d.let_go();
+        d.put("vdb1", boot);
+        assert!(d.finished("vdb"));
+    }
 }
 
 #[test]

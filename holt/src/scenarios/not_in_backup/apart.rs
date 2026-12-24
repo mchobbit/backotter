@@ -337,6 +337,105 @@ fn a_blank_or_reserved_partition_beside_an_own_tree_is_not_said() {
     }
 }
 
+/// One of swap's type isn't blank for that: what was swap once and is LUKS now
+/// (`cryptsetup` leaves the type as it is), a member of an md array or what only
+/// udev has a name for is refused in place like any other.
+#[test]
+fn a_swap_partition_that_holds_something_else_beside_an_own_tree_is_refused_in_place() {
+    let raid = md::sample::v1(64 * MIB, 4096, "nas:0", 1, 0, 0);
+    for (what, on, holds) in [
+        ("", luks::sample::luks2(ID, ""), "a LUKS container"),
+        ("", raid, "a member of an md array"),
+        ("reiserfs", reiserfs(), "reiserfs"),
+        ("BitLocker", bitlocker(), "BitLocker"),
+    ] {
+        for (os, disk, t) in that_take_extra() {
+            let dev = extra_of(&t, disk, None, [SWAP, ""], &on);
+            if !what.is_empty() {
+                udev_says(&t, disk, &dev, what);
+            }
+            // (A line of crypttab's for data says nothing of swap.)
+            t.file("/etc/crypttab", format!("mine UUID={ID} none luks\n"));
+            let v = dump_of_os(os, &t);
+            let w = warned(&v, &dev);
+            let start = format!("{dev} holds {holds} that ");
+            assert!(w.len() == 1 && w[0].starts_with(&start), "{os}: {w:?}");
+            let disks = [(disk, "vdc")];
+            let (it, args) = (itself(&t, &disks), in_place(&disks));
+            let p = only_copies(&v, &it, &args, &[]);
+            assert_eq!(p.len(), 1, "{os} {holds}: {p:?}");
+            assert!(p[0].text.starts_with(&format!("{dev}: ")), "{p:?}");
+            let accept = ["--accept-empty", dev.as_str()];
+            assert_eq!(only_copies(&v, &it, &args, &accept).len(), 0, "{os}");
+            let map = ["--map".to_string(), format!("{disk}=vdc")];
+            let notes = noted(&v, &rescue(&["vdc"]), &map, &dev);
+            assert_eq!(notes.len(), 1, "{os} {holds}: {notes:?}");
+        }
+    }
+}
+
+/// Swap itself is quiet, in LUKS too: open, or closed and named by crypttab
+/// with its `swap` option, or for fstab's swap line by the name it has open or
+/// by a tag that only what is in it has.
+#[test]
+fn swap_beside_an_own_tree_is_not_said_in_luks_either() {
+    let named = |options: &str, spec: &str| {
+        let key = if options == "swap" {
+            "/dev/urandom"
+        } else {
+            "none"
+        };
+        (
+            format!("cswap UUID={ID} {key} {options}\n"),
+            format!("{spec} none swap sw 0 0\n"),
+        )
+    };
+    let none = || (String::new(), String::new());
+    let id = "UUID=77777777-1111-4222-8333-444455556666";
+    let luks = || luks::sample::luks2(ID, "");
+    // What it is; whether it is open; what is on it; crypttab's line and fstab's.
+    type Case<'a> = (&'a str, bool, Vec<u8>, (String, String));
+    let cases: [Case<'_>; 6] = [
+        ("swap", false, misc::sample::swap(16384, ""), none()),
+        ("open", true, luks(), none()),
+        ("its option", false, luks(), named("luks,swap", "#")),
+        (
+            "its name",
+            false,
+            luks(),
+            named("luks", "/dev/mapper/cswap"),
+        ),
+        ("its tag", false, luks(), named("luks", id)),
+        (
+            "random key",
+            false,
+            vec![0x5a; 4096],
+            named("swap", "/dev/mapper/cswap"),
+        ),
+    ];
+    for (what, open, on, (tab, line)) in cases {
+        for (os, disk, t) in that_take_extra() {
+            let dev = extra_of(&t, disk, None, [SWAP, ""], &on);
+            if open {
+                let (id, swap) = (ID.replace('-', ""), misc::sample::swap(4096, ""));
+                let id = format!("CRYPT-LUKS2-{id}-swap");
+                mapped(&t, 40, ["swap", &id, &dev], &swap);
+                t.file(&format!("/sys/block/{disk}/{dev}/holders/dm-40"), "");
+            }
+            t.file("/etc/crypttab", tab.as_str());
+            let fstab = std::fs::read_to_string(t.p("/etc/fstab")).unwrap_or_default();
+            t.file("/etc/fstab", format!("{fstab}{line}"));
+            let v = dump_of_os(os, &t);
+            assert_eq!(warned(&v, &dev), Vec::<String>::new(), "{os} {what}");
+            assert!(!v.compact().contains("unrecognised"), "{os} {what}");
+            let disks = [(disk, "vdc")];
+            let (it, args) = (itself(&t, &disks), in_place(&disks));
+            let p = only_copies(&v, &it, &args, &[]);
+            assert_eq!(p.len(), 0, "{os} {what}: {p:?}");
+        }
+    }
+}
+
 /// The recorded machines of these systems have no such partition: nothing new
 /// is said of them, their BIOS boot partition with its code included.
 #[test]

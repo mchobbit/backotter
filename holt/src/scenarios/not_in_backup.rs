@@ -110,6 +110,8 @@ fn itself(t: &Tree, disks: &[(&str, &str)]) -> Tree {
 
 /// The type of a partition with a Linux filesystem.
 const LINUX: &str = "0fc63daf-8483-4772-8e79-3d69d8477de4";
+/// And of one with swap.
+const SWAP: &str = "0657fd6d-a4ab-43c4-84e5-0933c84b4f4f";
 
 /// T's disk DISK with one more partition after its last, by the disk's own
 /// table: the ext4 "mine".  Its name; mounted at AT, where one is given.
@@ -146,7 +148,11 @@ fn extra_of(t: &Tree, disk: &str, at: Option<&str>, [ty, fstype]: [&str; 2], fs:
     } else {
         let n = (0..4).find(|i| img[446 + i * 16 + 4] == 0).unwrap();
         let (first, sectors) = (u32::try_from(start).unwrap(), 131_072);
-        let id = if ty == LINUX { 0x83 } else { 0xef };
+        let id = match ty {
+            LINUX => 0x83,
+            SWAP => 0x82,
+            _ => 0xef,
+        };
         mbr_entry(&mut img[..512], n, 0, id, first, sectors);
         n + 1
     };

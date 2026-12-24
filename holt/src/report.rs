@@ -3617,12 +3617,21 @@ pub fn build_with(
         let boot = crate::sysupdate::add_to_boot(boot, kdelinux);
         let boot = crate::steamos::add_to_boot(boot, steamos.as_ref());
         let from: Vec<Value> = sources.iter().map(BackupSource::to_json).collect();
+        let lines = fstab_resolved.iter();
+        let lines: Vec<Value> = lines.map(|(e, d)| e.to_json(d.as_deref())).collect();
+        let tab = mounts::parse_crypttab(&sys.read("/etc/crypttab").unwrap_or_default());
+        let tab = tab.iter();
+        let tab: Vec<Value> = tab
+            .map(|e| e.to_json(ctx.resolve(sys, &e.device).as_deref()))
+            .collect();
         let storage = Obj::new()
             .set("disks", disks.clone())
             .set("md_arrays", md.clone())
             .set("dm_devices", dm.clone())
             .set("lvm", lvm.clone())
             .set("mounts", mounts_json.clone())
+            .set("fstab", lines)
+            .set("crypttab", tab)
             .set("backup_sources", from);
         beside_own_tree(sys, os, boot, storage)
     });

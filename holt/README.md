@@ -523,8 +523,10 @@ hand, then `--only boot`.
   that of a container, LV or array on it, for all that is on that.  What
   nothing here recognises (BitLocker, ReiserFS, HFS+) has `unrecognised` in
   its entry then, with the name udev or its mount has for it (`type`, or
-  null), which a blank partition hasn't.  Beside SteamOS's `load` only warns of
-  one (`src/load/apart.rs`).
+  null), which a blank partition hasn't.  (A partition of swap's or a reserved
+  type has it only where udev names what is there; closed LUKS on one is
+  refused too, unless crypttab opens it for swap.)  Beside SteamOS's `load`
+  only warns of one (`src/load/apart.rs`).
 - `boot`: which loader boots the machine and why (`loader.evidence`), the
   UEFI boot entries with device paths decoded, tied to partitions and kept
   raw (`load_option_hex`), the ESPs' files, GRUB's config, grubenv,

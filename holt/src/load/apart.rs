@@ -17,7 +17,8 @@
 //! restore made there is blank, as the partition stage clears it.
 //!
 //! Nothing is said of a partition that is there for something else (`quiet`),
-//! or that is the system's own.
+//! as long as neither a probe nor udev knows better, or that is the system's
+//! own.
 
 use super::codes::{Note, NoteCode};
 use super::commands::{Builder, ZERO_HEAD, ZERO_TAIL};
@@ -112,8 +113,9 @@ pub(crate) struct Apart {
 }
 
 /// Whether partition type TY (GPT's, or MBR's as "0x82") is one with nothing
-/// of the user's to lose: BIOS boot, `PReP`, Microsoft's and Linux's reserved,
-/// swap, and the hashes and signatures of a verity partition.
+/// of the user's to lose, as long as nothing tells what else is there: BIOS
+/// boot, `PReP`, Microsoft's and Linux's reserved, swap, and the hashes and
+/// signatures of a verity partition.
 fn quiet(ty: &str) -> bool {
     const TYPES: [&str; 7] = [
         crate::parttable::BIOS_BOOT,
@@ -139,6 +141,31 @@ fn quiet(ty: &str) -> bool {
         })
 }
 
+/// Whether TY, udev's name for what no probe knows, is something with no files,
+/// or empty.
+fn no_files(ty: &str) -> bool {
+    matches!(ty, "" | "swap" | "swsuspend" | "DM_verity_hash")
+}
+
+/// Whether crypttab opens N, a LUKS container, for swap: by its `swap` option,
+/// or for a swap line of fstab's, by the name it opens it under or, on a
+/// partition of a QUIET type, a tag that nothing had while it was closed.
+fn for_swap(layout: &Layout, n: &str, quiet: bool) -> bool {
+    let tag = |spec: &str| spec.contains('=') || spec.starts_with("/dev/disk/by-");
+    let mut tab = layout.arr(&["storage", "crypttab"]).iter();
+    tab.any(|e| {
+        let at = format!("/dev/mapper/{}", e.get_str("name").unwrap_or_default());
+        let line = |f: &Value| {
+            let spec = f.get_str("spec").unwrap_or_default();
+            f.get_str("type") == Some("swap")
+                && (spec == at || (quiet && f.get_str("resolves_to").is_none() && tag(spec)))
+        };
+        let mut options = e.arr_at(&["options"]).iter().filter_map(Value::as_str);
+        e.get_str("resolves_to") == Some(n)
+            && (options.any(|o| o == "swap") || layout.arr(&["storage", "fstab"]).iter().any(line))
+    })
+}
+
 /// The system's own partitions, by what the dump has of Tiny Hat's and Ubuntu
 /// Core's.  (One that a source of the backup is on is known by that.)
 fn own(v: &Value) -> Vec<&str> {
@@ -150,8 +177,8 @@ fn own(v: &Value) -> Vec<&str> {
 }
 
 /// What device N of LAYOUT holds, if load makes nothing of it, and whether the
-/// dump saw something there.
-fn holds(layout: &Layout, n: &str) -> Option<(Holds, bool)> {
+/// dump saw something there.  QUIET: of its partition's type.
+fn holds(layout: &Layout, n: &str, quiet: bool) -> Option<(Holds, bool)> {
     let d = layout.device(n)?;
     let set = |k: &str| d.get(k).is_some_and(|x| !x.is_null());
     // (A thin pool with no thin LV yet lies on these.)
@@ -180,6 +207,7 @@ fn holds(layout: &Layout, n: &str) -> Option<(Holds, bool)> {
         return Some((Holds::Unknown(name.map(str::to_string)), seen));
     };
     let of = match ty {
+        "crypto_LUKS" if for_swap(layout, n, quiet) => return None,
         "crypto_LUKS" => Holds::Luks,
         "linux_raid_member" => Holds::Md,
         // Said elsewhere (an LV that wasn't active, a pool that wasn't
@@ -201,28 +229,38 @@ fn holds(layout: &Layout, n: &str) -> Option<(Holds, bool)> {
 
 /// Every such partition of LAYOUT, and what is in LUKS, on LVM or on md there.
 pub(crate) fn all(layout: &Layout) -> Vec<Apart> {
+    let all = by_type(layout).into_iter();
+    let known = |a: &Apart| a.seen || !matches!(a.holds, Holds::Unknown(_));
+    all.filter_map(|(a, quiet)| (!quiet || known(&a)).then_some(a))
+        .collect()
+}
+
+/// The same, with those that aren't said for their partition's type (`quiet`),
+/// each with whether it is one of that type.
+fn by_type(layout: &Layout) -> Vec<(Apart, bool)> {
     if unbacked::has_extra(&layout.v).is_none() {
         return Vec::new();
     }
     let own = own(&layout.v);
     let parts = layout.disks.iter().flat_map(|d| &d.parts);
-    let parts = parts.filter(|p| !p.extended && !quiet(&p.ptype));
+    let parts = parts.filter(|p| !p.extended);
     let over = ["md_arrays", "dm_devices"].into_iter();
     let over = over.flat_map(|k| layout.arr(&["storage", k]));
     parts
-        .map(|p| p.name.as_str())
-        .chain(over.filter_map(|d| d.get_str("name")))
-        .filter(|n| !own.contains(n))
-        .filter_map(|n| {
-            let (holds, seen) = holds(layout, n)?;
+        .map(|p| (p.name.as_str(), quiet(&p.ptype)))
+        .chain(over.filter_map(|d| Some((d.get_str("name")?, false))))
+        .filter(|(n, _)| !own.contains(n))
+        .filter_map(|(n, quiet)| {
+            let (holds, seen) = holds(layout, n, quiet)?;
             let dev = n.to_string();
             let at = unbacked::extra_at(layout, n)?;
-            Some(Apart {
+            let it = Apart {
                 dev,
                 holds,
                 at,
                 seen,
-            })
+            };
+            Some((it, quiet))
         })
         .collect()
 }
@@ -354,12 +392,15 @@ pub(crate) fn dumped(
         return Vec::new();
     };
     let mut out = Vec::new();
-    for mut a in all(layout) {
+    for (mut a, quiet) in by_type(layout) {
         if let Holds::Unknown(name) = &mut a.holds {
             if layout.content(&a.dev).is_none() {
                 let Some((path, by_udev)) = dev(&a.dev) else {
                     continue;
                 };
+                if quiet && name.is_none() && by_udev.as_deref().is_none_or(no_files) {
+                    continue;
+                }
                 if sys.open_dev(&path).is_none_or(|f| blank(&f)) {
                     continue;
                 }

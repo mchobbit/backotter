@@ -9,7 +9,7 @@ import platform
 import re
 
 from . import short_host
-from .gate_judge import cut
+from .gate_judge import cut, tail
 
 NAMED = 20              # a row's fails (ledger.REASONS_MAX)
 UNUSUAL = "unusual skips"
@@ -114,6 +114,9 @@ def tell(o, results, recs, system=None):
         if rc == 0:
             continue
         own = [f for f in o.fails if f.startswith(suite + ": ")]
+        if rc == 124:       # a limit: its first line says so (gate.selftest_results), the last three needn't
+            timed_out, _, rest = text.partition("\n")
+            own = [f"{suite}: exit 124: {timed_out}" + (" | " + tail(rest, 1) if rest.strip() else "")]
         named = (failed_tests(recs) if suite == "t2-self-test" else []) + failed_lines(text, recs)
         # exit 1 is "something failed", which NAMED says; any other (a limit, a crash) is news itself
         fails += named if rc == 1 and named else own + named

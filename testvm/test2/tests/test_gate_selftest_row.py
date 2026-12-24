@@ -129,15 +129,17 @@ class T(unittest.TestCase):
         time.sleep(600)
 '''
 
-    def test_the_files_with_no_result(self):
-        """t2's own unit_tests, one file at a time (the biggest first), under gate.selftest_results."""
+    OK = "import unittest\nclass T(unittest.TestCase):\n    def test_a(self):\n        pass\n"
+
+    def cut_off(self, files, want, last=""):
+        """t2's own self-test over FILES (one file at a time, the biggest first), stopped in one of them,
+        under gate.run_selftest: the row and the log tell WANT where they say that it timed out."""
         top = tempfile.mkdtemp(prefix="t2-selftest-cut-")
         self.addCleanup(shutil.rmtree, top, True)
-        tests = os.path.join(top, "tests")
-        ok = "import unittest\nclass T(unittest.TestCase):\n    def test_a(self):\n        pass\n"
-        for p, body in (("tests/test_1_done.py", ok + "#" * 4000), ("tests/test_2_hangs.py", self.HANGS + "#" * 2000), ("tests/test_3_waits.py", ok),
-                        ("testvm/test2/t2", f"import os, sys\nsys.path[:0] = [{HERE!r}]\nimport test_selftest\n"
-                                            f"test_selftest.t2.unit_tests(sys.executable, dict(os.environ), tests={tests!r}, jobs=1)\n")):
+        t2_ = (f"import os, sys\nsys.path[:0] = [{HERE!r}]\nimport test_selftest\nt2 = test_selftest.t2\n"
+               f"t2.CHECKOUT, t2.UNIT_DIRS, t2.UNIT_SERIAL = {top!r}, ({os.path.join(top, 'tests')!r},), ()\n"
+               "os.environ['T2_SELFTEST_JOBS'] = '1'\nsys.exit(t2.cmd_self_test([]))\n")
+        for p, body in dict(files, **{"testvm/test2/t2": t2_}).items():
             p = os.path.join(top, p)
             os.makedirs(os.path.dirname(p), exist_ok=True)
             with open(p, "w", encoding="utf-8") as f:
@@ -150,15 +152,27 @@ class T(unittest.TestCase):
                     return 0, "self-test: all ok\n"
                 limits.append(timeout)
                 rc, text = super().local(argv, cwd=cwd, env=env, timeout=300)
-                return (124, f"timed out after {timeout} s\n") if rc == -signal.SIGTERM else (rc, text)
+                return (124, f"timed out after {timeout} s\n{text}") if rc == -signal.SIGTERM else (rc, text)
         env, _ = tg.env_with(IO(), [CELL])
         env.checkout = top
         o = gate.run_selftest(env, 1)
-        want = r"1 of 3 test files done; no result yet from test_2_hangs\.py \(\d+ s\)"
         self.assertEqual((limits, o.verdict, len(o.fails)), ([gate.SELFTEST_S], "FAIL", 1), o.fails)
-        self.assertRegex(o.fails[0], rf"^t2-self-test: exit 124: timed out after {gate.SELFTEST_S} s \| {want}$")
+        self.assertRegex(o.fails[0], rf"^t2-self-test: exit 124: timed out after {gate.SELFTEST_S} s; {want}{last}$")
         with open(os.path.join(o.logs[len("mac:"):], "t2-self-test.log"), encoding="utf-8") as f:
-            self.assertRegex(f.read(), rf"^exit 124\ntimed out after {gate.SELFTEST_S} s\n{want}$")
+            log = f.read()
+        self.assertRegex(log, rf"^exit 124\ntimed out after {gate.SELFTEST_S} s; {want}\n")
+        return log
+
+    def test_the_files_with_no_result(self):
+        self.cut_off({"tests/test_1_done.py": self.OK + "#" * 4000, "tests/test_2_hangs.py": self.HANGS + "#" * 2000, "tests/test_3_waits.py": self.OK},
+                     r"1 of 3 test files done; no result yet from test_2_hangs\.py \(\d+ s\)")
+
+    def test_in_the_steps_after_the_unit_tests(self):
+        """t2 has said by then that the unit tests are OK: the row doesn't read as if all went well."""
+        log = self.cut_off({"tests/test_1.py": self.OK, "tests/test_2.py": self.OK, "holt/tests/corpus/x.json": "",
+                            "testvm/stictest1/drive.py": "import os, signal\nos.killpg(0, signal.SIGTERM)\n"},
+                           "2 of 2 test files done; the steps after them weren't", r" \| longest: test_\d\.py .*")
+        self.assertRegex(log, r"(?m)^ok   unit tests .*: OK\n     longest: ")
 
     def test_the_words(self):
         rec = [{"files": 4}] + [{"dir": "/t", "file": f, "mode": m, "started": t} for f, m, t in (

@@ -17,7 +17,8 @@
 //!     a bind of the same tree, systemd-sysext's overlay on a /usr of its own
 //!     (`mounts::shows`);
 //!   - a btrfs's top level, where every subvolume that the dump lists is seen
-//!     so.  (Whether it has files outside them no dump can tell.);
+//!     so, and it has no files outside them (`own_files`, report/btrfs.rs; an
+//!     older dump can't tell);
 //!   - what isn't on the dump's disks: a memory filesystem, a share, a disk
 //!     left out with --only-disk or --exclude-disk, and a loop mount, whose
 //!     file is on a filesystem that is in the backup or is said itself;
@@ -403,11 +404,13 @@ fn seen(v: &Value, all: &[Mount], e: &Value, m: &Mount, c: &Mount) -> Seen {
             && is_seen(x)
     };
     let some = read_inside > 0 || read.iter().any(|x| inner(x));
+    let own_files = btrfs(v, &devs).and_then(|f| f.at(&["top_level", "own_files"])?.as_bool());
+    let has_more = own_files == Some(true) || read_inside < inside.len();
     let a_part = c.target == m.target
         && c.devno == m.devno
         && c.fstype == m.fstype
         && mounts::below(&m.root, &c.root);
-    if m.root == "/" && read_inside > 0 && read_inside == inside.len() {
+    if m.root == "/" && read_inside > 0 && !has_more {
         Seen::All
     } else if some {
         Seen::Subvolumes

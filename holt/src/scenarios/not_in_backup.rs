@@ -5889,6 +5889,136 @@ fn a_hidden_btrfs_top_level_has_its_subvolumes_in_the_backup() {
     }
 }
 
+/// What the dump tells of a btrfs it asks where that is seen: at a mount of it
+/// that another hides, the other's filesystem would answer, or none.  Its top
+/// level, seen nowhere, may hold files that are in none of its subvolumes: those
+/// are in no backup, and said.  Where it has none nothing is.
+#[test]
+#[allow(clippy::too_many_lines)]
+fn a_btrfs_is_asked_where_it_is_seen() {
+    const FSID: &str = "e0e1e2e3-e4e5-e6e7-e8e9-eaebecedeeef";
+    let mut img = btrfs::sample::image("pool", 0x1 | 0x20 | 0x40 | 0x100 | 0x200);
+    for (b, i) in img[0x10020..0x10030].iter_mut().zip(0xe0u8..) {
+        *b = i;
+    }
+    let own = format!("/run/bko-holt/btrfs-{FSID}");
+    // The btrfs's top level at /pool, under sdl1, its subvolumes sv1 and
+    // dir/sv2 mounted by themselves or not, and FILES in its top level.
+    let of = |seen: bool, files: &[&str], mounts: bool| {
+        let line = |s: &str| format!("UUID={FSID} {s} 0 0\n");
+        let fstab = [
+            line("/pool btrfs subvolid=5"),
+            line("/sv1 btrfs subvol=/sv1"),
+            line("/sv2 btrfs subvol=/dir/sv2"),
+        ];
+        let mut mi = "23 22 0:33 / /pool rw - btrfs /dev/sdk1 rw,subvolid=5,subvol=/\n24 23 8:177 / /pool rw - ext4 /dev/sdl1 rw\n".to_string();
+        if seen {
+            mi += "25 22 0:33 /sv1 /sv1 rw - btrfs /dev/sdk1 rw,subvolid=256,subvol=/sv1\n26 22 0:33 /dir/sv2 /sv2 rw - btrfs /dev/sdk1 rw,subvolid=257,subvol=/dir/sv2\n";
+        }
+        let t = machine("not-in-backup-asked", &fstab.concat(), &mi);
+        data_disk(&t, "sdk", (8, 160), &mbr_disk(&img));
+        data_disk(&t, "sdl", (8, 176), &mbr_disk(&ext4(0x44, "new")));
+        for f in ["sv1/in-sv1", "dir/sv2/in-sv2"].iter().chain(files) {
+            t.file(&format!("{own}/{f}"), "");
+        }
+        let list = |all: &[&str]| subvolume_list(all).replace(" path ", " path <FS_TREE>/");
+        let mut r = FakeRunner::default()
+            .with("btrfs subvolume list -a -p -u -q /pool", &list(&["others"]))
+            .with(
+                "btrfs subvolume list -a -p -u -q /sv1",
+                &list(&["sv1", "dir/sv2"]),
+            )
+            .with(
+                "btrfs subvolume get-default /pool",
+                "ID 256 gen 9 top level 5 path others",
+            )
+            .with("btrfs subvolume get-default /sv1", "ID 5 (FS_TREE)");
+        if mounts {
+            r = r
+                .with(
+                    &format!("mount -t btrfs -o ro,noexec,nodev,nosuid,subvolid=5 /dev/sdk1 {own}"),
+                    "",
+                )
+                .with(&format!("umount {own}"), "")
+                .with(&format!("btrfs property get -t s {own}"), "ro=true\n");
+        }
+        let calls = r.calls.clone();
+        let v = dump(&t, r, &[]);
+        let asked = calls
+            .borrow()
+            .iter()
+            .any(|c| c.starts_with("btrfs ") && c.contains(" /pool"));
+        assert!(!asked, "{:?}", calls.borrow());
+        v
+    };
+    let fs = |v: &Value| v.arr_at(&["storage", "btrfs"])[0].clone();
+    let paths = |f: &Value| {
+        let all = f.arr_at(&["subvolumes"]).iter();
+        let all = all.map(|s| s.get_str("path").unwrap().to_string());
+        all.collect::<Vec<_>>()
+    };
+    let said = |v: &Value| {
+        let mut w = warning_texts(v);
+        w.retain(|w| w.starts_with("btrfs"));
+        w
+    };
+    for (files, own_files) in [
+        (&[][..], false),
+        (&["ONLY-HERE"], true),
+        (&["dir/ONLY-THERE"], true),
+        (&["dir2/file"], true),
+    ] {
+        let v = of(true, files, true);
+        let f = fs(&v);
+        assert_eq!(paths(&f), ["<FS_TREE>/sv1", "<FS_TREE>/dir/sv2"]);
+        assert_eq!(
+            f.at(&["default_subvolume", "id"]).and_then(Value::as_u64),
+            Some(5)
+        );
+        let top = |k: &str| f.at(&["top_level", k]).and_then(Value::as_bool);
+        assert_eq!(
+            (top("own_files"), top("readonly")),
+            (Some(own_files), Some(true))
+        );
+        assert!(said(&v).is_empty(), "{:?}", said(&v));
+        let w = hidden_warnings(&v);
+        assert_eq!(w.len(), usize::from(own_files), "{files:?}: {w:?}");
+        let rest = ": a backup of files has its subvolumes that are mounted by themselves, but none has the rest of what is on it, and a restore won't bring it back; ";
+        assert!(w.iter().all(|w| w.contains(rest)), "{w:?}");
+        let entries = v.arr_at(&["storage", "mounts"]);
+        let e = entries
+            .iter()
+            .find(|e| e.get_str("target") == Some("/pool"));
+        assert_eq!(
+            e.unwrap().str_at(&["covered_by", "seen"]),
+            Some(if own_files { "subvolumes" } else { "all" })
+        );
+    }
+    // It can't be looked into.
+    let v = of(true, &["ONLY-HERE"], false);
+    assert_eq!(fs(&v).get("top_level"), Some(&Value::Null));
+    assert_eq!(
+        said(&v),
+        [format!(
+            "btrfs {FSID}: a read-only mount of its top level, which another mount hides at /pool, failed at {own}: files that it has outside its subvolumes would be in no backup"
+        )]
+    );
+    // None of it is seen.
+    let v = of(false, &[], true);
+    let f = fs(&v);
+    assert_eq!(
+        (paths(&f).len(), f.get("top_level")),
+        (0, Some(&Value::Null))
+    );
+    assert_eq!(
+        said(&v),
+        [format!(
+            "btrfs {FSID}: another mount hides it at /pool: its subvolumes aren't listed"
+        )]
+    );
+    assert!(hidden_warnings(&v)[0].contains(": no backup of files has what is on it, "));
+}
+
 /// The top level of the system's btrfs was seen at /mnt, where the restore
 /// mounts the stick that fstab names: with its subvolumes back in their own
 /// places nothing of it is lost, or only the rest is.

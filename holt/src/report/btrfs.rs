@@ -4,8 +4,8 @@
 use super::{Ctx, Dev};
 use crate::blockdev::Kind;
 use crate::json::{Obj, Value};
-use crate::mounts::Mount;
-use crate::sys::Sys;
+use crate::mounts::{self, Mount};
+use crate::sys::{RUN_DIR, RoMountWords, Sys};
 use std::collections::BTreeMap;
 
 /// A btrfs's allocation profiles ({"data": [...], "metadata": [...],
@@ -48,6 +48,57 @@ pub(crate) fn top_level_json(sys: &Sys, path: &str, features: Option<&[String]>)
         .set("properties", props)
         .set("uncompressed_bytes", uncompressed)
         .build()
+}
+
+/// The record (`top_level_json`) of the top level of the btrfs UUID on the
+/// device DEV, which another mount hides at HIDDEN, and in it `own_files`:
+/// whether it has files outside SUBVOLUMES (the btrfs's list of them), which no
+/// backup has then (`crate::covered`).  Read through a mount of dump's own;
+/// None, and said, where that fails.
+fn hidden_top_level(
+    sys: &Sys,
+    uuid: &str,
+    dev: &str,
+    hidden: &str,
+    subvolumes: &Value,
+    features: Option<&[String]>,
+) -> Option<Value> {
+    let at = format!("{RUN_DIR}/btrfs-{uuid}");
+    let words = RoMountWords {
+        cant_make: format!(
+            "btrfs {uuid}: can't make {at} to read its top level, which another mount hides at {hidden}: files that it has outside its subvolumes would be in no backup"
+        ),
+        mount_failed: format!(
+            "btrfs {uuid}: a read-only mount of its top level, which another mount hides at {hidden}, failed at {at}: files that it has outside its subvolumes would be in no backup"
+        ),
+        still_mounted: format!(
+            "btrfs {uuid}: its top level is still mounted read-only at {at}; `umount {at}` when this dump is done"
+        ),
+    };
+    let paths = subvolumes.as_array().into_iter().flatten();
+    let paths = paths.filter_map(|s| s.get_str("path"));
+    let paths: Vec<&str> = paths.map(|p| p.trim_start_matches("<FS_TREE>/")).collect();
+    let opts = "ro,noexec,nodev,nosuid,subvolid=5";
+    sys.with_ro_mount("btrfs", opts, &format!("/dev/{dev}"), &at, &words, |at| {
+        let mut top = top_level_json(sys, at, features);
+        if let Value::Obj(o) = &mut top {
+            let own = has_own_files(sys, at, "", &paths);
+            o.push(("own_files".into(), Value::Bool(own)));
+        }
+        top
+    })
+}
+
+/// Whether the directory DIR ("", or its path with a slash) of a btrfs's top
+/// level, mounted at AT, holds anything but SUBVOLUMES and the directories that
+/// lead to them.
+fn has_own_files(sys: &Sys, at: &str, dir: &str, subvolumes: &[&str]) -> bool {
+    sys.list(&format!("{at}/{dir}")).iter().any(|name| {
+        let (path, inside) = (format!("{dir}{name}"), format!("{dir}{name}/"));
+        let leads = || subvolumes.iter().any(|s| s.starts_with(&inside));
+        !subvolumes.contains(&path.as_str())
+            && (!leads() || has_own_files(sys, at, &inside, subvolumes))
+    })
 }
 
 /// What dump read of a btrfs through a mount of its own: its fsid, the
@@ -157,6 +208,13 @@ pub(super) fn btrfs_json(
         if mounts.is_empty() {
             mounts = all.clone();
         }
+        // Those that it can be asked at: where another mount hides one, that
+        // one's filesystem would answer, or none.
+        let seen = |m: &&Mount| !mounts::hidden(ctx.mounts, m);
+        let mut reached: Vec<&Mount> = mounts.iter().copied().filter(seen).collect();
+        if reached.is_empty() {
+            reached = all.iter().copied().filter(seen).collect();
+        }
         let mut subvols = Value::Null;
         let mut default = Value::Null;
         let mut qgroups = Value::Null;
@@ -164,11 +222,18 @@ pub(super) fn btrfs_json(
             (ours && sys.is_dir(&sysfs)).then(|| sys.list(&format!("{sysfs}/features")));
         // The top level (subvolume 5, FS_TREE), where a mount reaches it, or
         // as read earlier through a mount of dump's own.
-        let top_level = btrfs_reachable_path(&mounts, "").map_or_else(
+        let mut top_level = btrfs_reachable_path(&reached, "").map_or_else(
             || record(known_top).unwrap_or(Value::Null),
             |p| top_level_json(sys, &p, features.as_deref()),
         );
-        if let Some(m) = mounts.first() {
+        if reached.is_empty() && !mounts.is_empty() {
+            let at: Vec<&str> = mounts.iter().map(|m| m.target.as_str()).collect();
+            sys.warn(format!(
+                "btrfs {uuid}: another mount hides it at {}: its subvolumes aren't listed",
+                at.join(" and ")
+            ));
+        }
+        if let Some(m) = reached.first() {
             if let Some(out) = sys.run(
                 "btrfs",
                 &["subvolume", "list", "-a", "-p", "-u", "-q", &m.target],
@@ -190,7 +255,7 @@ pub(super) fn btrfs_json(
                         let is_ro = ro.as_ref().map(|r| r.contains(&id));
                         let path = v.get("path").and_then(Value::as_str).map(str::to_string);
                         let props = path
-                            .and_then(|p| btrfs_reachable_path(&mounts, &p))
+                            .and_then(|p| btrfs_reachable_path(&reached, &p))
                             .map(|p| btrfs_properties(sys, &p, is_ro));
                         if let Value::Obj(o) = &mut v {
                             o.push(("readonly".into(), Value::Bool(is_ro.unwrap_or(false))));
@@ -218,6 +283,13 @@ pub(super) fn btrfs_json(
                     Some(out) => Value::Arr(parse_btrfs_qgroups(&out)),
                     None => Obj::new().set("error", "btrfs qgroup show failed").build(),
                 };
+            }
+            // A top level that is mounted, but not seen.
+            let hidden = btrfs_reachable_path(&reached, "").is_none() && sys.privileged;
+            if let (true, Some(at)) = (hidden, btrfs_reachable_path(&all, "")) {
+                let features = features.as_deref();
+                let read = hidden_top_level(sys, &uuid, &devs[0].b.name, &at, &subvols, features);
+                top_level = read.unwrap_or(top_level);
             }
         }
         out.push(

@@ -371,7 +371,10 @@ hand, then `--only boot`.
   (`src/report/zfs.rs` `idle_pool_warnings`).
 - `storage.btrfs`: per filesystem its devices, allocation profiles,
   features, subvolumes (read-only flag and properties), the default
-  subvolume, and quotas with their qgroups.  Single-device filesystems
+  subvolume, and quotas with their qgroups.  A top level that is mounted,
+  but hidden there by another mount, `dump` reads through a read-only mount
+  of its own, and says whether it has files outside its subvolumes
+  (`top_level.own_files`), as no backup has those.  Single-device filesystems
   with one fsid, each directly on a disk or partition (SteamOS's two rootfs
   from one image, a cloned partition or disk), are one entry each, and
   `load` refuses two of them: dump again with `--exclude-disk` naming a

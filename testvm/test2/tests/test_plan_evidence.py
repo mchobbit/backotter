@@ -218,6 +218,13 @@ class ImgBinaries(Case):
                 ctx, im = W.ctx(rows + out), W.images("i1")["netbsd"]
                 got = plan.Planner(W.word("ImgTest2 plan", ctx), ctx).judge_binary("netbsd", "bko-rescue", im["bins"]["bko-rescue"], im)
                 self.assertEqual(got["state"] in ("real", "carried") and not got.get("gap"), state == "carried", got)
+                # an image from before one was asked for says what its two lack, and that row makes it no worse
+                im["test"]["name"] = "backotter-live-netbsd-dev.20261220.0-amd64.img"
+                if state != "carried":
+                    for rs in (rows + out, rows):
+                        ctx = W.ctx(rs)
+                        got = plan.Planner(W.word("ImgTest2 plan", ctx), ctx).judge_binary("netbsd", "bko-rescue", im["bins"]["bko-rescue"], im)
+                        self.assertEqual((got["state"], got.get("gap")), ("real", "not tested with its image's own bko-holt"))
 
 
 class Classes(Case):

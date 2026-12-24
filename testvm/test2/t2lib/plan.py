@@ -2593,7 +2593,7 @@ class Planner:
         asked = bool(cell) and not (day and day < since)
         if own_bad:
             out["why"] = own_why + ", with the image's own bko-holt"
-        elif own_st == "carried-other":
+        elif own_st == "carried-other" and asked:       # (else as an older image without that row)
             out["state"], out["why"] = own_st, own_why
         elif bad or st == "carried-other":
             out["state"], out["why"] = st, why

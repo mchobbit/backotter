@@ -106,9 +106,10 @@ pub fn boot_kept_copies() -> [String; 4] {
 /// features' read-back, btrfs's subvolumes, default, properties and
 /// quotas, keystores) is seen by nothing else, so `--through` and Try
 /// again would skip it for good (audit exec-1, exec-3).  A partition stage
-/// that runs removes the other two, and so does a stage from mount on that
-/// ended well: what they make was there.  A reboot clears them, as it does
-/// the other marks.
+/// that runs removes the other two, and so does a stage from restore on that
+/// ended well: what they make was there (mount is refused while one of them
+/// is, `anew::unfinished_problem`).  A reboot clears them, as it does the
+/// other marks.
 pub fn unfinished_marker(s: Stage) -> String {
     format!("{RUN_DIR}/{}.unfinished", s.name())
 }

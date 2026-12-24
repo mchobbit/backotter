@@ -101,6 +101,8 @@ struct Disks {
     boot_left: Cell<bool>,
     /// Where a run stops, once: the first command with this in it.
     stop: Cell<Option<(&'static str, Far)>>,
+    /// It is killed there.
+    killed: Cell<bool>,
     /// Counts what was made, as no two file systems are the same.
     made: Cell<u8>,
 }
@@ -149,6 +151,7 @@ impl Disks {
             mounted: RefCell::default(),
             boot_left: Cell::default(),
             stop: Cell::default(),
+            killed: Cell::default(),
             made: Cell::default(),
         };
         for (i, (disk, serial)) in DISKS.into_iter().zip(serials).enumerate() {
@@ -371,6 +374,7 @@ impl Disks {
             return Err("it failed".into());
         }
         self.work(c, &w, far == Some(PartWay))?;
+        assert!(far.is_none() || !self.killed.get(), "killed");
         match far {
             None => Ok(Vec::new()),
             Some(far) => Err(format!("it failed: {far:?}")),
@@ -768,6 +772,13 @@ impl Disks {
         Ok(())
     }
 
+    /// Whether an assemble or format stage of load's hasn't ended: what is
+    /// there isn't mounted then, but by hand.
+    fn unfinished(&self) -> bool {
+        let mark = |s| self.s.exists(&status::unfinished_marker(s));
+        mark(Stage::Assemble) || mark(Stage::Format)
+    }
+
     /// Whether a restore since the older one's finished on DISK.
     fn finished(&self, disk: &str) -> bool {
         self.whole(disk) && self.files(disk) != "O"
@@ -927,12 +938,25 @@ fn restore(d: &Disks, how: &[By], json: &[&str]) -> Result<(), String> {
             By::Load if s == Stage::Partition => d.ok("vdb", A, &erase)?,
             // (Its partition stage isn't done, so neither is close.)
             By::Load if s == Stage::Close && by_hand(0) => _ = d.go("vdb", A, &erase),
+            By::Load if s == Stage::Mount && d.unfinished() => {
+                not_mounted(d, if unknown { &erase } else { &run })?;
+                d.by_hand("vdb", s);
+            }
             _ => d.ok("vdb", A, if unknown { &erase } else { &run })?,
         }
     }
     right(d.files("vdb") == "A" && d.open.borrow().is_none(), || {
         format!("{} there, {:?} open", d.files("vdb"), d.open)
     })
+}
+
+/// A's restore on vdb isn't mounted by `load A` while a stage is
+/// `unfinished`.
+fn not_mounted(d: &Disks, a: &[&str]) -> Result<(), String> {
+    let (code, text, ran) = d.go("vdb", A, a);
+    let why = "stage stopped or failed before its end, and what it didn't come to may be missing";
+    let refused = code == EXIT_PLAN_PROBLEMS && ran.is_empty() && text.contains(why);
+    right(refused, || format!("mount: exit {code}: {text}"))
 }
 
 /// Every stage that writes, and open.
@@ -1039,6 +1063,9 @@ fn walked(d: &Disks, how: &[By], runs: &[(&str, bool)]) -> Result<(), String> {
         d.let_go();
     }
     // The ways on that the refusals name.
+    if d.unfinished() {
+        return not_mounted(d, &["--erase", "/dev/vdb", "--only", "mount", "--commit"]);
+    }
     for s in ["open", "mount"] {
         d.ok("vdb", A, &["--only", s, "--commit"])?;
     }
@@ -1252,6 +1279,117 @@ fn a_container_made_to_its_end_is_not_made_anew() {
         d.let_go();
         let (code, text, _) = d.go("vdb", A, &run);
         assert_eq!(code, want, "{text}");
+    }
+}
+
+/// What an assemble or format stage that stopped didn't come to is seen by
+/// nothing else: what is there isn't mounted, nor does a refusal name mount.
+/// Killed, the stage couldn't say what it had made: only --erase goes on, but
+/// where that was an array, which holds what the partition stage saw there.
+#[test]
+fn nothing_is_mounted_while_a_stage_has_not_ended() {
+    use std::panic::{AssertUnwindSafe, catch_unwind};
+    const V: [&str; 2] = ["--erase", "/dev/vdb"];
+    let only = |s| ["--only", s, "--commit"];
+    for (on, s, at) in [
+        (On::Array, "assemble", "mdadm --create"),
+        (On::Luks, "assemble", "luksFormat"),
+        (On::Array, "format", "mkfs.btrfs"),
+        (On::LuksVolume, "format", "mke2fs"),
+    ] {
+        for killed in [false, true] {
+            let d = Disks::new("again-table-kill", on, ["TARGET-1", "TARGET-2"], true);
+            let say = |x: &str| format!("{on:?} {s} {killed}: {x}");
+            d.ok("vdb", A, &[&V[..], &only("partition")].concat())
+                .unwrap();
+            if s == "format" {
+                d.ok("vdb", A, &only("assemble")).unwrap();
+            }
+            d.stop.set(Some((at, Done)));
+            d.killed.set(killed);
+            let end = catch_unwind(AssertUnwindSafe(|| d.go("vdb", A, &only(s)).0));
+            let want = (!killed).then_some(EXIT_FAILED);
+            assert_eq!(end.ok(), want, "{}", say(""));
+            let refused = killed && (on, s) != (On::Array, "assemble");
+            let started = "--only partition with --erase /dev/vdb";
+            let (then, way) = if refused {
+                let then = format!("to start again, run {started}, which wipes it first");
+                (then, started.to_string())
+            } else {
+                (format!("run --only {s} again"), format!("--only {s}"))
+            };
+            let (code, text, ran) = d.go("vdb", A, &only("mount"));
+            assert_eq!((code, ran.len()), (EXIT_PLAN_PROBLEMS, 0), "{}", say(&text));
+            assert!(
+                text.ends_with(&format!("bko-holt load: this session's {s} stage stopped or failed before its end, and what it didn't come to may be missing; {then}\nbko-holt load: nothing was mounted; run {way}\n")),
+                "{}",
+                say(&text)
+            );
+            let mut o = opts(A, &["--only", "status", "--json"]);
+            o.maps = vec![("vda".into(), "vdb".into())];
+            let v = crate::json::parse(&status::json_run(&d.lay, &o, &d.s).1).unwrap();
+            let resume = v.at(&["resume"]).unwrap().compact();
+            let go_on = resume.contains(&format!(r#""go_on":{},"#, !refused));
+            assert!(
+                go_on && !resume.contains("--only mount"),
+                "{}",
+                say(&resume)
+            );
+            d.let_go();
+            let close = ["--through", "close", "--commit"];
+            let start = format!("; to start again, run {started}, which wipes it first");
+            if (on, s) == (On::LuksVolume, "format") {
+                // Closed, a container isn't made anew: what is in it shows
+                // once it's open.
+                let (code, text, ran) = d.go("vdb", A, &close);
+                assert_eq!((code, ran.len()), (EXIT_PLAN_PROBLEMS, 0), "{}", say(&text));
+                let on = "its end; to go on, run --only open, then --only format and the stages after it";
+                assert!(text.contains(&format!("{on}{start}")), "{}", say(&text));
+                d.ok("vdb", A, &only("open")).unwrap();
+                if !killed {
+                    d.ok("vdb", A, &only("format")).unwrap();
+                }
+            }
+            if refused {
+                let (code, text, ran) = d.go("vdb", A, &close);
+                assert_eq!(code, EXIT_PLAN_PROBLEMS, "{}", say(&text));
+                assert!(!ran.iter().any(|c| c.contains(at)), "{}", say(&text));
+                assert!(
+                    text.contains(&format!("anew, and as far as load can tell a restore may be in it; this session's {s} stage stopped or failed before its end, so there is no going on with it{start}")),
+                    "{}",
+                    say(&text)
+                );
+                d.let_go();
+                d.ok("vdb", A, &[&V[..], &close].concat()).unwrap();
+            } else {
+                d.ok("vdb", A, &close).unwrap();
+            }
+            assert_eq!(d.files("vdb"), "A");
+        }
+    }
+}
+
+/// One whose first command failed and changed nothing left nothing half done:
+/// what was finished there is opened and mounted as before.
+#[test]
+fn a_stage_that_changed_nothing_leaves_nothing_half_done() {
+    for on in [On::Array, On::Luks] {
+        for (s, at) in [(Stage::Assemble, " /dev/vdb3"), (Stage::Format, "/dev/")] {
+            let d = Disks::new("again-table-still", on, ["TARGET-1", "TARGET-2"], true);
+            onto(&d, "vdb", A, Fate::Whole, &[]).unwrap();
+            if s == Stage::Format {
+                d.ok("vdb", A, &["--only", "open", "--commit"]).unwrap();
+            }
+            d.stop.set(Some((at, Before)));
+            let run = ["--erase", "/dev/vdb", "--only", s.name(), "--commit"];
+            let (code, text, ran) = d.go("vdb", A, &run);
+            assert_eq!((code, ran.len()), (EXIT_FAILED, 1), "{on:?} {s:?}: {text}");
+            assert!(!d.unfinished(), "{on:?} {s:?}");
+            for s in ["open", "mount"] {
+                d.ok("vdb", A, &["--only", s, "--commit"]).unwrap();
+            }
+            assert!(d.finished("vdb"));
+        }
     }
 }
 

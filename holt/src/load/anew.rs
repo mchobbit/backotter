@@ -371,6 +371,12 @@ fn looked_at(
         .collect()
 }
 
+/// Whether NODE is a disk or a partition of one: it's there whatever is open.
+fn plain(system: &System, node: &str) -> bool {
+    let mut disks = system.disks.iter();
+    disks.any(|t| t.path() == node || t.parts.iter().any(|p| p.dev_path() == node))
+}
+
 /// The stages that take what is there: partition all of it.
 const TAKING: [Stage; 3] = [Stage::Partition, Stage::Assemble, Stage::Format];
 
@@ -398,13 +404,9 @@ pub(crate) fn older(
     let held = members.into_iter().filter(|(_, f)| f.is_of(&known.held));
     let held: Vec<String> = held.flat_map(|(p, _)| p.disks).collect();
     let on_held = || {
-        let plain = |node: &str| {
-            let mut disks = system.disks.iter();
-            disks.any(|t| t.path() == node || t.parts.iter().any(|p| p.dev_path() == node))
-        };
         let places = places(layout, mapping, system, built).into_iter();
         let mut on = places.filter(|p| p.stage == Stage::Format && p.on(&held));
-        on.find(|p| !plain(&p.node) && sys.exists(&p.node))
+        on.find(|p| !plain(system, &p.node) && sys.exists(&p.node))
     };
     let first = first.map(|(p, _)| p);
     let first = first.or_else(|| (!held.is_empty()).then(on_held).flatten());
@@ -417,6 +419,48 @@ pub(crate) fn older_problem(node: &str) -> Problem {
         "what is on {node} is older than this session's partition stage: format makes it anew"
     );
     Problem::new(ProblemCode::Other, text)
+}
+
+/// The assemble or format stage of this session's that began and didn't end
+/// (`status::unfinished_marker`).
+pub(crate) fn unfinished(layout: &Layout, mapping: &Mapping, sys: &Sys) -> Option<Stage> {
+    [Stage::Assemble, Stage::Format]
+        .into_iter()
+        .find(|s| status::unfinished_here(*s, layout, mapping, sys))
+}
+
+/// The mount stage's, while an assemble or format stage is `unfinished`, and
+/// what to run instead: nothing else shows what that didn't come to, and
+/// mounted, all of it would count as made.
+pub(crate) fn unfinished_problem(
+    layout: &Layout,
+    opts: &Options,
+    system: &System,
+    sys: &Sys,
+    mapping: &Mapping,
+    built: &Built,
+) -> Option<(Problem, String)> {
+    let s = unfinished(layout, mapping, sys)?;
+    let again = WouldRun {
+        remaking: vec![s],
+        ..Default::default()
+    };
+    let refused = problems(layout, opts, system, sys, mapping, built, &again);
+    let erase: Vec<String> = refused
+        .iter()
+        .filter_map(|p| Some(format!("--erase /dev/{}", p.str_field("target")?)))
+        .collect();
+    let mut way = format!("--only {}", s.name());
+    let mut then = format!("run {way} again");
+    if !erase.is_empty() {
+        way = format!("--only partition with {}", erase.join(" "));
+        then = format!("to start again, run {way}, which wipes it first");
+    }
+    let text = format!(
+        "this session's {} stage stopped or failed before its end, and what it didn't come to may be missing; {then}",
+        s.name()
+    );
+    Some((Problem::new(ProblemCode::Other, text), way))
 }
 
 /// Why a run that would run WOULD may not, without --erase naming the disk:
@@ -455,6 +499,23 @@ pub(crate) fn problems(
     }
     let known = known(layout, mapping, system, built, sys);
     let mut there = looked_at(&taking, layout, mapping, system, built, sys);
+    let stopped = unfinished(layout, mapping, sys);
+    // Why mount wouldn't take what is there either.
+    let stuck = || {
+        let part = |s: Stage| {
+            format!(
+                "this session's {} stage stopped or failed before its end",
+                s.name()
+            )
+        };
+        let older = || {
+            let node = older(layout, mapping, system, built, sys)?;
+            Some(format!(
+                "what is on {node} is older than this session's partition stage"
+            ))
+        };
+        stopped.map(part).or_else(older)
+    };
     let whole = whole_arrays(layout, mapping, built, sys, &known, &there);
     there.retain(|(p, f)| {
         // An array made again as it was holds what it held.
@@ -486,8 +547,17 @@ pub(crate) fn problems(
                 Stage::Assemble => "--only open, then --only mount",
                 _ => "--only mount",
             };
+            let format_too = [None, Some(Stage::Format)];
+            let go_on = match stuck() {
+                // Format asks itself, once what assemble made is open.
+                Some(why) if p.stage == Stage::Assemble && format_too.contains(&stopped) => {
+                    format!("{why}; to go on, run --only open, then --only format and the stages after it")
+                }
+                Some(why) => format!("{why}, so there is no going on with it"),
+                None => format!("to go on with it, run {open} and the stages after it"),
+            };
             let text = format!(
-                "{src} -> {path}: {stage} would make {what} anew, and as far as load can tell a restore may be in it; to go on with it, run {open} and the stages after it; to start again, run --only partition with --erase {path}, which wipes it first"
+                "{src} -> {path}: {stage} would make {what} anew, and as far as load can tell a restore may be in it; {go_on}; to start again, run --only partition with --erase {path}, which wipes it first"
             );
             Problem::new(ProblemCode::RemakeAfterRestore, text)
                 .with("disk", src)
@@ -565,7 +635,7 @@ fn same_member(layout: &Layout, dev: &str, m: &Value, f: &Found, state: &State) 
 /// `LEFT` marks at its end.
 pub(crate) struct Before {
     known: Left,
-    there: BTreeSet<Option<String>>,
+    there: Vec<(Place, Found)>,
     /// Of what was there, what load didn't know: --erase lets the stage make
     /// it anew all the same, but until it has, it isn't load's.
     unknown: BTreeSet<Option<String>>,
@@ -600,9 +670,31 @@ impl Before {
             whole,
             over_unknown: unknown.iter().any(|(p, _)| p.stage != Stage::Partition),
             unknown: unknown.iter().map(|(_, f)| f.sha.clone()).collect(),
-            there: there.iter().map(|(_, f)| f.sha.clone()).collect(),
+            there,
             known,
         }
+    }
+
+    /// Whether the stage that began then has changed nothing: what was there
+    /// still is, as it was, and no partition holds anything else.  (What
+    /// shows only now is in an array or a container that was opened.)
+    pub(crate) fn still(
+        &self,
+        layout: &Layout,
+        mapping: &Mapping,
+        system: &System,
+        built: &Built,
+        sys: &Sys,
+    ) -> bool {
+        let now = looked_at(&TAKING, layout, mapping, system, built, sys);
+        let same = |(p, f): &(Place, Found), all: &[(Place, Found)]| {
+            let mut all = all.iter();
+            f.sha.is_some() && all.any(|(q, g)| p.node == q.node && f.sha == g.sha)
+        };
+        self.there.iter().all(|x| same(x, &now))
+            && now
+                .iter()
+                .all(|x| !plain(system, &x.0.node) || same(x, &self.there))
     }
 
     /// The marks' lines as stage S begins: partition has the leave to wipe
@@ -619,7 +711,7 @@ impl Before {
     fn wiped(&self) -> Left {
         Left {
             due: true,
-            older: self.there.iter().flatten().cloned().collect(),
+            older: self.there.iter().filter_map(|x| x.1.sha.clone()).collect(),
             ..Left::default()
         }
     }

@@ -547,6 +547,11 @@ mod tests {
         let (code, text, _) = r.go(&run);
         assert_eq!(code, EXIT_FAILED, "{text}");
         assert!(r.s.exists(&emptied_marker()));
+        // Nothing is mounted before that, and assemble may still clear them.
+        let (code, text, ran) = r.go(&with(&["--only", "mount", "--commit"]));
+        assert_eq!((code, ran), (EXIT_PLAN_PROBLEMS, vec![]), "{text}");
+        assert!(text.contains("run --only assemble again"), "{text}");
+        assert!(r.s.exists(&emptied_marker()));
         // The second container's header fails: the first is open.
         let dev = second(&r);
         *r.fails.borrow_mut() = Some(if dev == "/dev/vdb2" {

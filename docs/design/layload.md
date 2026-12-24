@@ -145,7 +145,10 @@ subvolumes, default and quotas, keystores).  So each writes
 it begins and removes it after its last command: while it's there, its
 row is "partly" whatever the disks show, and `--through` or Try again
 runs it again (audit exec-1, exec-3); status's `next` names it even
-once close's row reads done.  Run again, `partition` needs no
+once close's row reads done, and `mount` is refused while `assemble`'s or
+`format`'s is there, as nothing would show later what is missing (QA 3).
+An `assemble` or `format` whose first command failed and changed nothing
+removes it too.  Run again, `partition` needs no
 `--erase` for the table its own first attempt wrote: its mark also names
 each target's size and kernel serial and WWID (device/serial or the
 block device's own serial, as virtio-blk gives it; device/wwid or its
@@ -202,7 +205,7 @@ others:
 | `left/DISK` | as `partition` or `format` begins, and as `partition`, `assemble` or `format` ends, stops or fails | its contents, as soon as `mount`, `restore`, `boot` or (with the tree mounted) `close` has ended well: the volumes are there, whoever made them (the file stays: load made something on the disk) | what may be made anew without `--erase`, and whether `format` is due (below) |
 | `copied/DISK` | as `restore` begins: the snapshot | as `partition` begins or `format` ends; after a copy that wrote nothing it names the one it named before | which backup's files are there |
 | `partitioned/TARGET` | as `partition` ends | as `partition` begins | the target's table is load's ("Safety", 2) |
-| `STAGE.unfinished` (`partition`, `assemble`, `format`) | as STAGE begins | as it ends; `assemble`'s and `format`'s also as `partition` begins, and where `left` goes | STAGE's row is "partly", and `--through` runs it again |
+| `STAGE.unfinished` (`partition`, `assemble`, `format`) | as STAGE begins | as it ends, or its first command failed and changed nothing; `assemble`'s and `format`'s also as `partition` begins, and where `left` goes | STAGE's row is "partly", and `--through` runs it again; `mount` is refused (not for `partition`'s) |
 | `emptied` | as `partition` ends, where a kept LUKS2 header is to go back | as `mount`, `restore`, `boot` or (with the tree mounted) `close` is reached, and as `partition` begins | `assemble` may clear that container |
 | `restore.started`, `restore.done` | as `restore` begins, and ends: the snapshot | as `partition` begins; the first also as `format` ends, the second as `assemble`, `format` or `restore` begins | whether the session's last copy is whole; `next` |
 | `boot.started`, `boot.done` | as `boot` begins, and ends | as `restore` begins (under `--json`, `partition` too); the second also as `boot` begins | `boot`'s row; `next` |
@@ -237,7 +240,7 @@ of the first three may hold a restore:
 |---|---|---|
 | `partition` | refused (`erase_required`), unless the disk is blank, or its table is load's and all that is in it is in `left` | wipes it |
 | `assemble`, `format` | refused (`remake_after_restore`) over anything that isn't in `left`; but an md array with the dump's UUID, its data and stripes where the dump has them, is made again, as it holds what it held, while its members agree | make it anew |
-| `mount` | refused while a file system there is "older": `format` is due | the same |
+| `mount` | refused while a file system there is "older": `format` is due; and while `assemble` or `format` stopped or failed: what it didn't come to may be missing | the same |
 | `restore` | refused (`other_snapshot`) where `copied` names another backup, and, on a disk this session's load made something on, where files are in the tree and `copied` names none: they were copied by hand | the same: a copy deletes nothing |
 | `open`, `boot`, `close` | make nothing | make nothing |
 
@@ -272,15 +275,16 @@ Known, and so before the marks too:
   (rescue-screens.md, "Resume offer"), load by hand goes on over them.
 - Files copied by hand aren't seen where load made nothing in this session
   or its own copy has begun.  Nor, after an `assemble` that stopped, is what
-  is made by hand in a container past its first 48 MiB, until a stage of
-  load's from `mount` on has ended.
+  is made by hand in a container past its first 48 MiB, until load's
+  `restore`, `boot` or (with the tree mounted) `close` has ended.
 
 And `--erase` is needed where load can't know its own again: for what it had
 made as it was killed (SIGKILL, a crash; a Ctrl-C, SIGTERM or SIGHUP stops
 it), for the arrays, containers, groups and pools of an `assemble` that
 ended (another `--only assemble`, or `--only partition`), and for a ZFS pool
 or a softraid volume that a stopped `assemble` made, once it was exported or
-detached.
+detached.  What somebody finished by hand after a stopped `assemble` or
+`format` is mounted by hand too.
 
 `load/again/table.rs` runs every stage by load, stopped and by hand, onto one
 disk and two, and then each stage once more.

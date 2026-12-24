@@ -1564,7 +1564,9 @@ fn run_core(
         }
         // The targets aren't just emptied any more (load/keptwipe.rs), be
         // the stage skipped or not: assemble may not clear them again.
-        if opts.commit && !p.built.kept.is_empty() && keptwipe::ends(s, mounted) {
+        // (Where mount is refused below, assemble is to run again.)
+        let refused = s == Stage::Mount && anew::unfinished(layout, &p.mapping, sys).is_some();
+        if opts.commit && !p.built.kept.is_empty() && keptwipe::ends(s, mounted) && !refused {
             if let Err(e) = forget_mark(sys, &keptwipe::emptied_marker()) {
                 log_line(&mut log, &format!("FAILED: {e}"));
                 ev.fail(
@@ -1733,8 +1735,9 @@ fn run_core(
         // asked again before anything is copied.  So too before a stage
         // makes anything anew (`anew::problems`): what is in an array or a
         // container shows only once that is open.  Nor is a tree mounted
-        // that is older than the partition stage, or copied into where files
-        // are that this session's load didn't copy.
+        // that is older than the partition stage or that an assemble or
+        // format stage didn't end with, or copied into where files are that
+        // this session's load didn't copy.
         let now = plan::WouldRun {
             remaking: Vec::from_iter(matches!(s, Stage::Assemble | Stage::Format).then_some(s)),
             restore: s == Stage::Restore,
@@ -1744,18 +1747,27 @@ fn run_core(
         let older = || anew::older(layout, m, sy, b, sys);
         let mut again = status::snapshot_problems(m, sy, &now, opts, sys);
         again.extend(anew::problems(layout, opts, sy, sys, m, b, &now));
-        let (not, way) = match s {
+        let mut way = "--only close before --only partition".to_string();
+        let not = match s {
             Stage::Mount => {
-                again.extend(older().map(|node| anew::older_problem(&node)));
-                ("mounted", "--only format")
+                let unfinished = anew::unfinished_problem(layout, opts, sy, sys, m, b);
+                let older = || older().map(|node| anew::older_problem(&node));
+                let (x, run) = match unfinished {
+                    Some((x, run)) => (Some(x), run),
+                    None => (older(), "--only format".into()),
+                };
+                again.extend(x);
+                way = run;
+                "mounted"
             }
-            Stage::Restore if again.is_empty() => {
-                let there = super::target::prepare(layout, opts, sys).system;
-                again = anew::copy_problems(opts, &there, sys, m, b);
-                ("copied", "--only close before --only partition")
+            Stage::Restore => {
+                if again.is_empty() {
+                    let there = super::target::prepare(layout, opts, sys).system;
+                    again = anew::copy_problems(opts, &there, sys, m, b);
+                }
+                "copied"
             }
-            Stage::Restore => ("copied", "--only close before --only partition"),
-            _ => ("made", "--only close before --only partition"),
+            _ => "made",
         };
         if !again.is_empty() {
             for x in &again {
@@ -1788,12 +1800,19 @@ fn run_core(
             };
             mark_left(sys, &text, &p)
         };
-        let part_way = |log: &mut Option<std::fs::File>| {
+        let part_way = |log: &mut Option<std::fs::File>, begun: bool| {
             if s == Stage::Format {
                 unmount_format_leftovers(layout, sys, log);
             }
             if let Err(e) = write_left(Some(false)) {
                 log_line(log, &format!("note: {e}"));
+            }
+            // It left nothing half done where its first command failed and
+            // changed nothing (else, or after an earlier attempt, it has
+            // BEGUN): what is there, a finished restore maybe, is as it was.
+            let still = |was: &anew::Before| was.still(layout, m, sy, b, sys);
+            if !begun && s != Stage::Partition && before.as_ref().is_some_and(still) {
+                let _ = std::fs::remove_file(sys.p(&status::unfinished_marker(s)));
             }
         };
         // Whose copy the restore stage makes, and whose is there until that
@@ -2041,13 +2060,15 @@ fn run_core(
         // doesn't know, a repository it can't open), what is there isn't of
         // the snapshot the marks name.
         let mut copied = s != Stage::Restore || there == snap;
+        // Whether anything ran before the Nth command.
+        let any_before = |n: usize| cmds[..n].iter().any(|c| !c.is_note());
         for (i, c) in cmds.iter().enumerate() {
             // A stop is taken between commands.
             if ev.stop_asked() {
                 if !copied {
                     nothing_copied(sys, &copy_marks(there.as_deref()), &mut log);
                 }
-                part_way(&mut log);
+                part_way(&mut log, again || any_before(i));
                 return stopped(ev, &mut log, out, err);
             }
             if keys_were_done && c.key_step {
@@ -2158,7 +2179,7 @@ fn run_core(
                     if !copied {
                         nothing_copied(sys, &copy_marks(there.as_deref()), &mut log);
                     }
-                    part_way(&mut log);
+                    part_way(&mut log, again || any_before(i));
                     // Text mode's stop by a signal (`term_stop`).
                     if let Some(sig) = crate::sys::term_taken() {
                         crate::sys::die_of(sig);

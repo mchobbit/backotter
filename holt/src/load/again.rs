@@ -606,7 +606,17 @@ fn what_shows_in_the_new_partitions_is_older() {
     assert_eq!(code, EXIT_OK, "{err}");
     let (code, text, ran) = r.go(A, &["--only", "mount", "--commit"]);
     assert_eq!((code, ran.len()), (EXIT_PLAN_PROBLEMS, 0), "{text}");
-    assert_eq!(made(&r.ok(A, &["--through", "format", "--commit"])), 1);
+    // Nor does format's refusal name mount, where one of them was made since.
+    let was = std::fs::read(r.t.p("/dev/vdb1")).unwrap();
+    let mut by_hand = was.clone();
+    by_hand[2048] = 1;
+    r.t.file("/dev/vdb1", by_hand);
+    let format = ["--through", "format", "--commit"];
+    let (code, text, ran) = r.go(A, &format);
+    assert_eq!((code, ran.len()), (EXIT_PLAN_PROBLEMS, 0), "{text}");
+    assert!(text.contains("format would make /dev/vdb1 (ext2) anew, and as far as load can tell a restore may be in it; what is on /dev/vdb3 is older than this session's partition stage, so there is no going on with it; to start again, run --only partition with --erase /dev/vdb, which wipes it first"), "{text}");
+    r.t.file("/dev/vdb1", was);
+    assert_eq!(made(&r.ok(A, &format)), 1);
 }
 
 /// A partition stage that is killed leaves word first that what is there is

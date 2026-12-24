@@ -143,7 +143,7 @@ fn quiet(ty: &str) -> bool {
 
 /// Whether TY, udev's name for what no probe knows, is something with no files,
 /// or empty.
-fn no_files(ty: &str) -> bool {
+pub(crate) fn no_files(ty: &str) -> bool {
     matches!(ty, "" | "swap" | "swsuspend" | "DM_verity_hash")
 }
 
@@ -270,6 +270,21 @@ pub(crate) fn unknown(layout: &Layout, n: &str) -> Option<String> {
     let mut all = all(layout).into_iter();
     let it = all.find(|a| a.dev == n && a.seen && matches!(a.holds, Holds::Unknown(_)));
     it.map(|a| a.holds.named())
+}
+
+/// What whole disk N of LAYOUT holds that no probe knows, by what the dump says
+/// of it (`report::warn_unknown_disks`), or a mount of it in an older one:
+/// within a sentence.
+pub(crate) fn on_disk(layout: &Layout, n: &str) -> Option<String> {
+    let d = layout.device(n)?;
+    let mut mounts = layout.arr(&["storage", "mounts"]).iter();
+    let mount = mounts.find(|m| m.get_str("device") == Some(n));
+    let mount = mount.and_then(|m| m.get_str("fstype"));
+    // (A FUSE filesystem's says nothing of what it is.)
+    Some(match d.str_at(&["unrecognised", "type"]).or(mount)? {
+        ty if ty.starts_with("fuse") => "something that bko-holt doesn't recognise".into(),
+        ty => format!("{ty}, which bko-holt doesn't recognise"),
+    })
 }
 
 /// Whether DEV has nothing but zeroes (or an erased flash's ones) where the

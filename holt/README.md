@@ -526,7 +526,10 @@ hand, then `--only boot`.
   null), which a blank partition hasn't.  (A partition of swap's or a reserved
   type has it only where udev names what is there; closed LUKS on one is
   refused too, unless crypttab opens it for swap.)  Beside SteamOS's `load`
-  only warns of one (`src/load/apart.rs`).
+  only warns of one (`src/load/apart.rs`).  On any system a whole disk without
+  a partition table has `unrecognised` too, where udev names what is on it:
+  `dump` warns that no backup has that, and a restore needs no target for the
+  disk, so it doesn't erase it.
 - `boot`: which loader boots the machine and why (`loader.evidence`), the
   UEFI boot entries with device paths decoded, tied to partitions and kept
   raw (`load_option_hex`), the ESPs' files, GRUB's config, grubenv,

@@ -605,3 +605,119 @@ fn an_unknown_partition_of_an_ordinary_system_is_said_as_before() {
         assert!(notes.len() == 1 && notes[0].ends_with(said), "{notes:?}");
     }
 }
+
+/// A second disk of an ordinary system with something on it as a whole that
+/// only udev has a name for: the dump says that no backup has it, and load that
+/// it needs no target, not that it holds nothing.  Nothing refuses it.
+#[test]
+fn an_unknown_filesystem_on_a_whole_disk_is_said_by_the_dump() {
+    let img = |fs: &[u8]| {
+        let mut img = fs.to_vec();
+        img.resize(100 * MIB, 0);
+        img
+    };
+    let note = |v: &Value| {
+        let (code, text) = load(v, &rescue(&["vdc"]), &["--map", "sda=vdc"]);
+        assert_eq!(code, EXIT_OK, "{text}");
+        let l = text.lines().find(|l| l.contains("source disk sdk"));
+        l.unwrap().trim_start_matches(['#', ' ', '-']).to_string()
+    };
+    let made = |on: &[u8], ty: &str| {
+        let t = machine("not-in-backup-whole", "", "");
+        t.disk("sdk", "8:160", &img(on), 512);
+        t.file("/run/udev/data/b8:160", format!("E:ID_FS_TYPE={ty}\n"));
+        t
+    };
+    for (on, ty) in [(reiserfs(), "reiserfs"), (hfsplus(), "hfsplus")] {
+        let t = made(&on, ty);
+        let v = run(&t, true, FakeRunner::default());
+        assert_eq!(
+            warned(&v, "sdk"),
+            [format!(
+                "sdk holds {ty}, which bko-holt doesn't recognise and nothing had mounted: no backup of files has what is on it, and a restore puts nothing of it back; if it holds data, back it up another way"
+            )]
+        );
+        let n = note(&v);
+        assert!(
+            n.starts_with("source disk sdk (100 MiB")
+                && n.ends_with(&format!(
+                    " holds {ty}, which bko-holt doesn't recognise, and a restore makes nothing of it; it needs no target"
+                )),
+            "{n}"
+        );
+        assert_eq!(planned(&v).problems, Vec::<String>::new());
+
+        // Mounted, it is said and refused as it was; what holds it has it.
+        mounted(&t, &format!("24 22 8:160 / /srv rw - {ty} /dev/sdk rw"));
+        let v = run(&t, true, FakeRunner::default());
+        let w = warned(&v, "sdk");
+        assert!(
+            w.iter().all(|w| !w.contains("nothing had mounted")),
+            "{w:?}"
+        );
+        assert!(w.iter().any(|w| w.contains("/srv")), "{w:?}");
+        let t = made(&on, ty);
+        t.file("/sys/block/sdk/holders/drbd0", "");
+        let v = run(&t, true, FakeRunner::default());
+        assert_eq!(warned(&v, "sdk"), Vec::<String>::new());
+    }
+
+    // Blank, or swap to udev: as it was.
+    for ty in ["", "swap"] {
+        let t = made(&[], ty);
+        let v = run(&t, true, FakeRunner::default());
+        assert_eq!(warned(&v, "sdk"), Vec::<String>::new());
+        assert!(!v.compact().contains("unrecognised"));
+        assert!(note(&v).ends_with(" holds nothing; it needs no target"));
+    }
+}
+
+/// The same under an older GPT, which is all that the dump has of that disk
+/// then; but not a disk of firmware RAID, whose GPT is the array's.
+#[test]
+fn an_unknown_filesystem_over_an_old_gpt_is_said_by_the_dump() {
+    let of = |ty: &str| {
+        let t = machine("not-in-backup-whole-gpt", "", "");
+        let mut img = vec![0u8; 100 * MIB];
+        let disk_guid = "5a5a5a5a-1111-4222-8333-0123456789ab";
+        let parts = Vec::new();
+        write_gpt(&mut img, 512, &GptSpec { disk_guid, parts });
+        put(&mut img, 128, &reiserfs()[64 << 10..]);
+        t.disk("sdk", "8:160", &img, 512);
+        t.file("/run/udev/data/b8:160", format!("E:ID_FS_TYPE={ty}\n"));
+        warned(&run(&t, true, FakeRunner::default()), "sdk")
+    };
+    assert_eq!(
+        of("reiserfs"),
+        [
+            "sdk: reiserfs, which bko-holt doesn't recognise, is on the disk itself (not mounted), over a GPT with no partition here, an older one's remains most likely: this dump has only that table, so a restore can't bring back what is on the disk; if it holds data, back it up another way"
+        ]
+    );
+    for ty in ["isw_raid_member", "ext4", "swap"] {
+        assert_eq!(of(ty), Vec::<String>::new(), "{ty}");
+    }
+}
+
+/// Beside an own tree too: that disk isn't erased, so load doesn't refuse it.
+#[test]
+fn an_unknown_filesystem_on_a_whole_disk_beside_an_own_tree_is_said() {
+    for os in ["KDE Linux", "SteamOS", "Tiny Hat", "Ubuntu Core"] {
+        let t = own_machine(os);
+        let mut img = reiserfs();
+        img.resize(100 * MIB, 0);
+        t.disk("sdk", "8:160", &img, 512);
+        t.file("/run/udev/data/b8:160", "E:ID_FS_TYPE=reiserfs\n");
+        let v = own_dump(os, &t, &[]).unwrap();
+        let w = warned(&v, "sdk");
+        let start = "sdk holds reiserfs, which bko-holt doesn't recognise and nothing had mounted";
+        assert!(w.len() == 1 && w[0].starts_with(start), "{os}: {w:?}");
+        let map = ["--map".to_string(), format!("{}=vdc", sysdisk(os))];
+        let p = problems(&v, &rescue(&["vdc"]), &map, &[]);
+        assert!(!p.iter().any(|p| p.text.contains("sdk")), "{os}: {p:?}");
+    }
+}
+
+/// The system's disk of OS's tree.
+fn sysdisk(os: &str) -> &'static str {
+    if os == "KDE Linux" { "nvme0n1" } else { "vda" }
+}

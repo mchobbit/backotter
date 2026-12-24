@@ -2068,7 +2068,9 @@ writes it, as since RT10n each disk has its own `--fit` and a shrink
 never grows another disk), `pool_renamed` (`pool`, `as`),
 `partition_runs` (`--erase` and no record: the disk is let go of and
 wiped), `release` (what holds a target is stopped first), `source_empty`
-(`disk`), `luks_pbkdf`, `luks_defaults` (`dev`: `--accept-luks-defaults`'s
+(`disk`: one that needs no target, as it holds nothing, or, since
+2026-12-24 in the text, what only udev has a name for: `unrecognised`),
+`luks_pbkdf`, `luks_defaults` (`dev`: `--accept-luks-defaults`'s
 container, and what of the source's isn't kept),
 `luks_integrity_dropped` (`dev`: a LUKS2 container with inline integrity,
 the requirement `inline-hw-tags`, made anew without it),

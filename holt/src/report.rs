@@ -2105,7 +2105,9 @@ fn warn_unshown(sys: &Sys, ctx: &Ctx<'_>) {
 
 /// A warning for each disk that holds something as a whole under a GPT with
 /// no partition, an older one's remains most likely: OUT, the report, has
-/// that table alone (`examine`).  What is mounted from such a disk is
+/// that table alone (`examine`).  By udev's name where no probe here knows it
+/// (`ReiserFS`), but for a member of firmware RAID, whose GPT is the array's.
+/// What is mounted from such a disk is
 /// `unrecognised::named`'s to say, and a volume group's PV
 /// `unmakeable::lost_pvs`'.  (Not of an md member: its array is in
 /// the report and is made again.)
@@ -2124,10 +2126,14 @@ fn warn_over_gpt(sys: &Sys, ctx: &Ctx<'_>, out: &Value) {
         let Some(src) = sys.open_dev(&d.b.dev_path()) else {
             continue;
         };
-        let on: Vec<String> = probe::probe_all(&src)
+        let found = probe::probe_all(&src);
+        let by_udev = probe::only_udevs(d.b.udev.get("ID_FS_TYPE"))
+            .filter(|t| found.is_empty() && !t.ends_with("_raid_member"));
+        let on: Vec<String> = found
             .into_iter()
             .map(|c| c.kind)
             .filter(|k| k != "linux_raid_member" && !parttable::under_gpt(&src, k))
+            .chain(by_udev.map(str::to_string))
             .collect();
         if on.is_empty() {
             continue;
@@ -2145,11 +2151,56 @@ fn warn_over_gpt(sys: &Sys, ctx: &Ctx<'_>, out: &Value) {
         } else {
             "not mounted".to_string()
         };
+        let (what, way) = if let Some(ty) = by_udev {
+            let what = format!("{ty}, which bko-holt doesn't recognise,");
+            (what, "; if it holds data, back it up another way".into())
+        } else {
+            let clear = crate::load::unmakeable::clear_table(name);
+            let way = format!(" as it is; if that is wanted, {clear}, and dump again");
+            (on.join(" and "), way)
+        };
         sys.warn(format!(
-            "{name}: {} is on the disk itself ({used}), over a GPT with no partition here, an older one's remains most likely: this dump has only that table, so a restore can't bring back what is on the disk as it is; if that is wanted, {}, and dump again",
-            on.join(" and "),
-            crate::load::unmakeable::clear_table(name)
+            "{name}: {what} is on the disk itself ({used}), over a GPT with no partition here, an older one's remains most likely: this dump has only that table, so a restore can't bring back what is on the disk{way}"
         ));
+    }
+}
+
+/// Each whole disk with something on it that udev has a name for and no probe
+/// here knows (`ReiserFS` straight on the disk) gets that name in OUT, the report
+/// (`unrecognised`), and a warning where nothing had it in use: no backup has
+/// it.  A restore needs no target for such a disk, so it erases none.  (What is
+/// mounted from one is in the warning of what has no known filesystem, or of
+/// what is outside an own tree.  One that reads as a table too, `BitLocker`, is
+/// `warn_unbuildable`'s.)
+fn warn_unknown_disks(sys: &Sys, ctx: &Ctx<'_>, out: &mut Value) {
+    let named = crate::load::unrecognised::named(out);
+    let Some(Value::Arr(disks)) = out.at_mut(&["storage", "disks"]) else {
+        return;
+    };
+    for d in disks {
+        let name = d.get_str("name").unwrap_or_default().to_string();
+        let set = |k: &str| d.get(k).is_some_and(|x| !x.is_null());
+        let it = ctx.devs.iter().find(|x| x.b.name == name);
+        let Some(it) = it.filter(|x| x.b.kind == Kind::Disk) else {
+            continue;
+        };
+        let ty = it.b.udev.get("ID_FS_TYPE");
+        let ty = ty.filter(|t| *t != "mpath_member" && !crate::load::apart::no_files(t));
+        let Some(ty) = ty else {
+            continue;
+        };
+        if set("content") || set("partition_table") || crate::rawpart::unmapped_kind(d) {
+            continue;
+        }
+        d.put("unrecognised", Obj::new().set("type", ty).build());
+        if it.b.holders.is_empty()
+            && ctx.mounts_of(sys, it).is_empty()
+            && !named.iter().any(|n| n.dev == name)
+        {
+            sys.warn(format!(
+                "{name} holds {ty}, which bko-holt doesn't recognise and nothing had mounted: no backup of files has what is on it, and a restore puts nothing of it back; if it holds data, back it up another way"
+            ));
+        }
     }
 }
 
@@ -3941,6 +3992,7 @@ pub fn build_with(
     drop(activated); // deactivated before the warnings are taken
     let mut out = out.build();
     warn_over_gpt(sys, &ctx, &out);
+    warn_unknown_disks(sys, &ctx, &mut out);
     for w in crate::load::unrecognised::dump_warnings(&out) {
         sys.warn(w);
     }

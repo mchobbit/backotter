@@ -9,6 +9,7 @@
     clippy::unwrap_used
 )]
 
+use super::logged::Log;
 use crate::bytes::{ByteSource, be16, be32, le16, le32, le64, u8_at};
 use crate::fatfs::used::used;
 use crate::json::Value;
@@ -23,16 +24,26 @@ const PLACE: u64 = 1 << 20;
 /// In how many places more each partition is compared, however small it is.
 pub(super) const MORE: u64 = 64;
 
+/// Why a big one can't be: as of LUKS, and of an XFS whose log is empty.
+pub(super) const UNSEEN: &str = "where its files are can't be seen";
+const UNSAID: &str = "the log of its XFS doesn't say when that was last written to";
+
 /// Where to compare PART, which holds a KIND: all of it, where that takes no
 /// longer than N places and a half as many apart do, else so many of those
 /// where it notes what changes, and where its files are.  In order, and
-/// nothing twice.  None of a bigger one in which that can't be seen, as in
-/// LUKS: few of its blocks change, so what a copy left out would mostly lie
+/// nothing twice.  Or why not, of a bigger one in which that can't be seen, as
+/// in LUKS: few of its blocks change, so what a copy left out would mostly lie
 /// between the places.
-pub(super) fn places(part: &dyn ByteSource, kind: &str, n: u64) -> Option<Vec<Stretch>> {
-    let volumes = Some(n).filter(|_| kind == "LVM2_member");
-    let volumes = volumes.and_then(|n| logical_volumes(part, n));
-    let mut all = volumes.or_else(|| within(part, kind, n))?;
+pub(super) fn places(
+    part: &dyn ByteSource,
+    kind: &str,
+    n: u64,
+) -> Result<Vec<Stretch>, &'static str> {
+    let mut all = if kind == "LVM2_member" {
+        logical_volumes(part, n).or_else(|why| within(part, kind, n).map_err(|_| why))?
+    } else {
+        within(part, kind, n)?
+    };
     all.sort_unstable();
     let mut done = 0;
     all.retain_mut(|(at, len)| {
@@ -42,26 +53,29 @@ pub(super) fn places(part: &dyn ByteSource, kind: &str, n: u64) -> Option<Vec<St
         done = done.max(end);
         *len > 0
     });
-    Some(all)
+    Ok(all)
 }
 
 /// The same, in any order, of what isn't LVM's.
-fn within(part: &dyn ByteSource, kind: &str, n: u64) -> Option<Vec<Stretch>> {
+fn within(part: &dyn ByteSource, kind: &str, n: u64) -> Result<Vec<Stretch>, &'static str> {
     let all = [(0, part.size())];
     // What a hard disk reads in one go while it gets to N places and a half.
     let whole = n.saturating_mul(3);
-    match kind {
+    let places = match kind {
         // (systemd-boot writes a random seed to the disk it starts from, and
         // the system then a new one, elsewhere: what is free may differ.)
         "vfat" => Some(used(part).map_or_else(|_| spread(&all, n), |u| spread(&u.spans, n))),
         _ if part.size().div_ceil(PLACE) <= whole => Some(spread(&all, whole)),
         "ext2" | "ext3" | "ext4" => ext(part, n),
+        // (Nor does one whose log is empty tell whether it was in use since.)
+        "xfs" if Log::read(part).and_then(|log| log.when()).is_none() => return Err(UNSAID),
         "xfs" => xfs(part, n),
         "btrfs" => btrfs(part, n),
         "crypto_LUKS" | "LVM2_member" => None,
         // (What this program doesn't open.)
         _ => Some(spread(&all, n)),
-    }
+    };
+    places.ok_or(UNSEEN)
 }
 
 /// A logical volume: where on its physical one PART its extents are, and what
@@ -157,8 +171,8 @@ pub(super) fn volumes(part: &dyn ByteSource) -> Option<Vec<Volume<'_>>> {
 
 /// Where to compare the `volumes` on PART, but for swap: N places, shared out
 /// by their size, and MORE of each, up to N in all.
-fn logical_volumes(part: &dyn ByteSource, n: u64) -> Option<Vec<Stretch>> {
-    let mut volumes = volumes(part)?;
+fn logical_volumes(part: &dyn ByteSource, n: u64) -> Result<Vec<Stretch>, &'static str> {
+    let mut volumes = volumes(part).ok_or(UNSEEN)?;
     volumes.retain(|lv| lv.kind() != "swap");
     let all = (volumes.iter()).fold(0u64, |n, lv| n.saturating_add(lv.size()));
     let more = n.checked_div(volumes.len() as u64).unwrap_or(0).min(MORE);
@@ -169,7 +183,7 @@ fn logical_volumes(part: &dyn ByteSource, n: u64) -> Option<Vec<Stretch>> {
         let within = within(lv, lv.kind(), n)?;
         places.extend(within.into_iter().flat_map(|(at, len)| lv.on(at, len)));
     }
-    Some(places)
+    Ok(places)
 }
 
 /// Some N places, evenly over STRETCHES; all of them where there are no more.
@@ -362,6 +376,7 @@ fn btrfs(part: &dyn ByteSource, n: u64) -> Option<Vec<Stretch>> {
 
 #[cfg(test)]
 pub(super) mod sample {
+    use super::super::logged::sample::{inode, record};
     use crate::bytes::{ByteSource, MemSource};
     use std::sync::{Arc, Mutex};
 
@@ -427,13 +442,16 @@ pub(super) mod sample {
         img
     }
 
-    /// The start of an XFS whose GROUPS are of BLOCKS each.
-    pub(crate) fn xfs_head(groups: u32, blocks: u32) -> Vec<u8> {
+    /// The start of an XFS whose GROUPS are of BLOCKS each, and that of its
+    /// log, which has an inode.
+    pub(crate) fn xfs_head(groups: u32, blocks: u32) -> Vec<(u64, Vec<u8>)> {
         let mut head = crate::probe::xfs::sample::image("data");
+        head[48..56].copy_from_slice(&100_000_u64.to_be_bytes());
         head[84..88].copy_from_slice(&blocks.to_be_bytes());
         head[88..92].copy_from_slice(&groups.to_be_bytes());
-        head[123] = 3;
-        head
+        (head[123], head[124]) = (3, 26);
+        let log = record(1, 32 << 10, &inode(7, [5, 4, 6]));
+        vec![(0, head), (100_000 * 4096, log)]
     }
 
     /// What the allocation group of an XFS at START says: how many of its
@@ -476,7 +494,7 @@ pub(super) mod sample {
     /// leaves, two in the next, then 200, and none.
     #[allow(clippy::arithmetic_side_effects)]
     pub(crate) fn xfs() -> Vec<(u64, Vec<u8>)> {
-        let mut has = vec![(0, xfs_head(4, 250 << 18))];
+        let mut has = xfs_head(4, 250 << 18);
         for (no, used, levels) in [(0, 200, 2), (1, 10, 1), (2, 10, 2), (3, 10, 1)] {
             has.extend(xfs_group((no * 250) << 30, 250 << 18, used << 18, levels));
         }
@@ -536,7 +554,7 @@ mod tests {
     /// with HEAD.
     fn seen(size: u64, head: Vec<u8>, kind: &str) -> bool {
         let (has, reads) = (vec![(0, head)], Arc::default());
-        places(&Big { size, has, reads }, kind, 576).is_some()
+        places(&Big { size, has, reads }, kind, 576).is_ok()
     }
 
     /// One of no more than three times N places is compared whole.  A bigger
@@ -644,10 +662,29 @@ mod tests {
         }
     }
 
+    /// One whose log says nothing of when it was last written to, as after
+    /// `xfs_repair -L`, is as LUKS is.
+    #[test]
+    fn an_xfs_whose_log_is_empty_is_compared_whole_or_not_at_all() {
+        let mut has = xfs();
+        let of = |has: &Vec<(u64, Vec<u8>)>, size| {
+            let (has, reads) = (has.clone(), Arc::default());
+            places(&Big { size, has, reads }, "xfs", 576)
+        };
+        assert!(of(&has, 1000 * G).is_ok());
+        // (A log with no inode in it, and all of its operations' room empty.)
+        has[1].1 = super::super::logged::sample::record(1, 32 << 10, &[]);
+        assert_eq!(of(&has, 1000 * G), Err(UNSAID));
+        has[1].1.clear();
+        assert_eq!(of(&has, 1000 * G), Err(UNSAID));
+        assert_eq!(of(&has, 1728 * PLACE + 1), Err(UNSAID));
+        assert_eq!(of(&has, 1728 * PLACE).unwrap().len(), 1728);
+    }
+
     /// One that was made small, and big since, has many groups: some of them.
     #[test]
     fn an_xfs_of_many_groups_is_compared_in_some_of_them() {
-        let mut has = vec![(0, xfs_head(1000, 1 << 18))];
+        let mut has = xfs_head(1000, 1 << 18);
         for start in (0..1000).step_by(4).map(|no| no * G) {
             has.extend(xfs_group(start, 1 << 18, 1 << 17, 1));
             has.push((start + 3 * 4096, xfs_tree(*b"IAB3", 1..3, 0)));
@@ -701,6 +738,7 @@ mod tests {
                 (at(root[0].0), ext4(240, 200)),
                 (at(swap[0].0), crate::probe::misc::sample::swap(8, "swap")),
                 (at(210_000), luks.clone()),
+                (at(220_000), xfs_head(4, 1 << 18).remove(0).1),
             ];
             let reads = Arc::default();
             places(&Big { size, has, reads }, "LVM2_member", 576)
@@ -733,9 +771,13 @@ mod tests {
             lv("two", &[("\"pv0\", 210000, \"pv1\", 300", 10)]),
             crypt(1000),
         ] {
-            assert_eq!(of(&more, 1000 * G), None, "{more}");
+            assert_eq!(of(&more, 1000 * G), Err(UNSEEN), "{more}");
         }
-        assert!(of(&crypt(10), 1000 * G).is_some());
+        assert!(of(&crypt(10), 1000 * G).is_ok());
+        // An XFS with an empty log.
+        let empty = |n: u64| here("empty", &[(220_000, n)]);
+        assert_eq!(of(&empty(1024), 1000 * G), Err(UNSAID));
+        assert!(of(&empty(10), 1000 * G).is_ok());
         let whole = of(pool, 576 << 20).unwrap();
         assert_eq!((whole.len(), whole[0]), (576, (0, PLACE)));
     }

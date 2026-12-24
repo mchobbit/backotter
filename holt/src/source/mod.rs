@@ -18,6 +18,7 @@
 pub mod close;
 pub mod halves;
 pub mod host;
+mod logged;
 pub mod open;
 pub mod parse;
 mod samples;

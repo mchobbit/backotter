@@ -4990,6 +4990,76 @@ fn kde_linux_knows_its_own_esp_from_another_disks() {
     assert_eq!(esp.get_str("device"), Some("nvme0n1p1"));
 }
 
+/// A system that knows its own ESP: its name in `boot.sysupdate`, its
+/// machine, and the dump of that.
+type EspMachine = (&'static str, fn() -> Tree, fn(&Tree) -> Value);
+
+/// Mounted elsewhere, before the system's own, it isn't taken for that
+/// either: of KDE Linux and GNOME OS, another disk's, and one more on the
+/// system's.  The dump is the same as with it mounted last.
+#[test]
+fn an_esp_mounted_elsewhere_is_not_the_systems() {
+    let fat = fat::sample::fat32(131_072, 7, "OTHER");
+    let other = |t: &Tree, own: bool| -> String {
+        let nvme = t.p("/sys/block/nvme0n1").exists();
+        if own {
+            let disk = if nvme { "nvme0n1" } else { "vda" };
+            let esp = [crate::parttable::ESP, "vfat"];
+            return extra_of(t, disk, None, esp, &fat);
+        }
+        let mut img = mbr_disk(&fat);
+        img[446 + 4] = 0xef;
+        data_disk(t, "hda", (3, 0), &img);
+        "hda1".to_string()
+    };
+    let machines: [EspMachine; 2] = [
+        (
+            "kdelinux",
+            || own_machine("KDE Linux"),
+            |t| own_dump("KDE Linux", t, &[]).unwrap(),
+        ),
+        (
+            "gnomeos",
+            || super::gnomeos::gnomeos_tree(false),
+            |t| run(t, true, FakeRunner::default()),
+        ),
+    ];
+    for (os, machine, dump) in machines {
+        for own in [false, true] {
+            let said = |first: bool| {
+                let t = machine();
+                let dev = other(&t, own);
+                let sys = Sys::new(t.root(), Box::new(FakeRunner::default()), true);
+                let all = crate::blockdev::scan(&sys);
+                let nr = &all.iter().find(|b| b.name == dev).unwrap().devno;
+                let mi = std::fs::read_to_string(t.p("/proc/self/mountinfo")).unwrap();
+                let line = format!("970 1 {nr} / /run/media/me/OTHER rw - vfat /dev/{dev} rw\n");
+                let all = if first { line + &mi } else { mi + &line };
+                t.file("/proc/self/mountinfo", all);
+                let v = dump(&t);
+                let its = v.at(&["boot", "sysupdate", os]).unwrap().compact();
+                let of = |s: &Value| {
+                    let of = |k: &str| s.get_str(k).unwrap_or_default().to_string();
+                    [of("path"), of("from"), of("device")]
+                };
+                let mut sources: Vec<[String; 3]> = v
+                    .arr_at(&["storage", "backup_sources"])
+                    .iter()
+                    .map(of)
+                    .collect();
+                sources.sort();
+                let mut w = warning_texts(&v);
+                w.sort();
+                (its, sources, w)
+            };
+            let (its, sources, w) = said(true);
+            let esp = sources.iter().find(|s| s[1] == "/boot").unwrap();
+            assert!(esp[2].ends_with("p1") || esp[2] == "vda1", "{sources:?}");
+            assert_eq!((its, sources, w), said(false), "{os} {own}");
+        }
+    }
+}
+
 /// Nothing else refuses the dump: not a disk mounted at a folder below, nor a
 /// share over the partition, nor, on `SteamOS`, whatever isn't another disk.
 /// The warning says what is lost, and nothing says that what hides it, which

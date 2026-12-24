@@ -462,7 +462,7 @@ pub(crate) struct Input<'a> {
     pub arch: &'a str,
     /// The whole mount table, pseudo filesystems included.
     pub mounts: &'a [Mount],
-    /// The mounted ESPs, (device, mount point).
+    /// The mounted ESPs, (device, mount point), the system's own first.
     pub esps: &'a [(String, String)],
     /// Where an XBOOTLDR partition is mounted, if one is.
     pub xbootldr: Option<String>,
@@ -1224,13 +1224,8 @@ fn kdelinux_read(
             "KDE Linux's image files are in {t}, which isn't the btrfs top level (subvol=/) mounted: a layout bko-holt hasn't seen"
         ));
     }
-    // The ESP, as dump found it mounted: where another disk's is mounted at
-    // the same place, the one beside the btrfs.
-    let esp = match (inp.own, &own_dev) {
-        (Some(own), Some(dev)) => own.beside(dev, inp.esps),
-        _ => inp.esps.first(),
-    };
-    let esp = esp.cloned();
+    // The ESP, as dump found it mounted.
+    let esp = inp.esps.first().cloned();
     let (esp_dev, esp_at) = esp.clone().unzip();
     let top_seen = top_hidden.is_none();
     refusals.extend(top_hidden);

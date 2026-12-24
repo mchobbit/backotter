@@ -793,23 +793,23 @@ impl<'a> OwnPlaces<'a> {
         ))
     }
 
-    /// The first of PLACES, devices and where each is mounted; of several at
-    /// that place, the one on a disk of the system's own device DEV.
-    pub(crate) fn beside<'b>(
-        &self,
-        dev: &str,
-        places: &'b [(String, String)],
-    ) -> Option<&'b (String, String)> {
-        let first = places.first()?;
-        let there: Vec<_> = places.iter().filter(|p| p.1 == first.1).collect();
-        if there.len() == 1 {
-            return Some(first);
+    /// ESPS, the mounted ones and where each is, with the system's own first:
+    /// on a disk of what is mounted at /, as gpt-auto has it, and of two there
+    /// the one at gpt-auto's place.  Another's may be mounted anywhere, and
+    /// before it.
+    pub(crate) fn own_first(&self, mut esps: Vec<(String, String)>) -> Vec<(String, String)> {
+        if esps.len() < 2 {
+            return esps;
         }
         let all = blockdev::scan(self.sys);
-        let own = disks_of(&all, dev);
-        let mut there = there.into_iter();
-        let beside = there.find(|p| disks_of(&all, &p.0).iter().any(|d| own.contains(d)));
-        beside.or(Some(first))
+        let root = self.mounts.iter().rev().find(|m| m.target == "/");
+        let root = root.and_then(|m| (self.device)(m));
+        let own = root.map(|d| disks_of(&all, &d)).unwrap_or_default();
+        esps.sort_by_key(|(dev, at)| {
+            let beside = disks_of(&all, dev).iter().any(|d| own.contains(d));
+            (!beside, !["/boot", "/efi"].contains(&at.as_str()))
+        });
+        esps
     }
 
     /// Whether one of the tree's partitions is hidden at AT, its own place:

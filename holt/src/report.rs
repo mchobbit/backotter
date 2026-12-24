@@ -3423,7 +3423,7 @@ pub fn build_with(
             image_file(sys, &ctx, m).map(|f| f.trim_end_matches(" (deleted)").to_string())
         };
         let arch = crate::arch::machine(sys);
-        let esps_now = mounted_esps(&ctx);
+        let esps_now = own_places.own_first(mounted_esps(&ctx));
         crate::sysupdate::read(
             sys,
             &crate::sysupdate::Input {

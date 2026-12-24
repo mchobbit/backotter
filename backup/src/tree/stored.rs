@@ -1041,6 +1041,63 @@ mod tests {
         }
     }
 
+    /// QA 22: an imported pool whose devices still have an old md superblock at
+    /// their end, which is all that the dump says of them, stays in the backup
+    /// and in the layout when setup leaves that member out, with what is on a
+    /// volume of it.
+    #[test]
+    fn a_pool_in_use_stays_beside_an_old_md_member() {
+        let old = holds("linux_raid_member", "raid", "md-1");
+        let on = |n| (PARTS, part(n, DATA, &old, ""));
+        let vm = stacked("zd0", "/dev/zvol/tank/vm", "", "", &fs("ext4", "e-2"));
+        for (members, open) in [
+            (&[26][..], true),
+            (&[26], false),
+            (&[26, 27], true),
+            (&[26, 27], false),
+        ] {
+            let names: Vec<String> = members.iter().map(|n| format!("vda{n}")).collect();
+            let label = format!(
+                r#"{{"name": "tank", "pool_guid": "77", "state": 0, "member_devices": {names:?}}}"#
+            );
+            let mut items: Vec<Item> = members.iter().map(|&n| on(n)).collect();
+            items.extend([
+                (LABELS, label),
+                imported("tank", "77"),
+                dataset(
+                    "tank",
+                    "filesystem",
+                    "/tank",
+                    if open { "yes" } else { "no" },
+                ),
+                dataset("tank/vm", "volume", "-", "-"),
+            ]);
+            if open {
+                items.push((DISKS, at(&vm, "/srv")));
+                items.extend(mounted("", "tank", "zfs", "/tank"));
+                items.extend(mounted("zd0", "/dev/zvol/tank/vm", "ext4", "/srv"));
+            }
+            let l = with(&items, &["tank"]);
+            let left_out = leave_all_out(&l);
+            assert_eq!(left_out.len(), 1, "{left_out:?}");
+            assert_eq!(left_out[0].id, LeftOutId::Uuid("md-1".into()));
+            let setup = Setup {
+                left_out: &left_out,
+                target_uuid: None,
+            };
+            let p = plan(&l, &setup).unwrap();
+            // (A run mounts what isn't.)
+            let has = |at: &str| p.entries.iter().any(|e| e.path == at);
+            assert_eq!((has("/tank"), has("/srv")), (true, open), "{:?}", p.entries);
+            let mut kept = stored(&l, &setup);
+            assert_eq!(marked(&mut kept), names);
+            // (A volume that isn't open is only said.)
+            let said = each(&mut kept, DATASETS).filter_map(unmark);
+            assert_eq!(said.collect::<Vec<_>>(), &["tank/vm"][usize::from(open)..]);
+            assert_eq!(kept.pretty(), l.pretty());
+        }
+    }
+
     /// QA 22: a disk of a multipath mapping has a table, and no partitions in
     /// the dump.  With one left out it keeps that table only where another is
     /// mounted; a disk with partitions keeps its own, also with an old

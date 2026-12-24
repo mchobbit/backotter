@@ -756,7 +756,8 @@ on a local store, to `logs/<UTC stamp>/` beside the repository.
    - every ZFS pool with labels on a recorded disk is imported (told by its
      GUID), or left out by setup: one that isn't has no datasets in the
      dump.  A destroyed one is said, and (by the dump) an old one with the
-     name of a pool that is imported; load asks about both;
+     name of a pool that is imported; load asks about both.  An imported
+     one stays in when an old md superblock on its devices is left out;
    - every file system mounted or in fstab (not `nofail`) on an internal
      disk that is neither recorded nor its file system `left_out` is
      refused (a disk added after setup: setup again).  Left-out ones are

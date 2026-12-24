@@ -1,13 +1,14 @@
 # MX Linux 25.4 on the A100 (BackShot1)
 
-**2026-12-24: rehearsed once in QEMU, which failed on two faults of
-BackShot1's own checks. Both are fixed; the second half has to run again.**
-MX installed, booted, was adopted, backed up, wiped and restored, and the
-restored system is the source's (see "The first rehearsal"). The A100 comes
-after a rehearsal that passes. On `os/mx`: `testvm/realworld/mx-bootstrap.sh`,
-its rehearsal `mx-bootstrap-qemu.sh`, their unit tests
+**2026-12-24: rehearsed in QEMU, every step of it passed. The A100 is next.**
+The first run failed on two faults of BackShot1's own checks. Both are fixed,
+and the second half passed when it ran again (see "Rehearsal"). HoltTest1 is
+open: its guest hasn't been built yet (see "HoltTest"). On `os/mx`:
+`testvm/realworld/mx-bootstrap.sh`, its rehearsal `mx-bootstrap-qemu.sh`, the
+guest's builder `testvm/make-mx.sh`, their unit tests
 (`testvm/test2/tests/test_mx_bootstrap.py`), BackShot1's two fixes
-(`test_bs1_mx.py`, `test_bs1_manifest.py`) and the janitor row.
+(`test_bs1_mx.py`, `test_bs1_manifest.py`), console-boot.py's new prompt
+(`test_console_boot.py`) and the janitor row.
 
 MX Linux 25.4 "Infinity", Xfce x64, of 20 December 2026, is Debian 13.8 with
 sysvinit as its default init. The script installs it on the A100 from the
@@ -407,11 +408,27 @@ failures: "the boot finished (system state: offline)", and
 
 The kept manifests, compared again with the fixed bs1-manifest: exit 0,
 nothing unexpected. The unfixed one gives the run's own `compare.txt` to the
-byte. (They were read from a copy of the drive's image with `debugfs`.) Not
-run yet, because the harness stopped at the failure: step (f), the restored
-system's boot without the drive. The run's files are
-`chopin:/bkoscratch/mx-wt/fail1` (its WORK_DIR, moved there) and
-`/bkoscratch/mx-wt/rehearse`.
+byte. (They were read from a copy of the drive's image with `debugfs`.) The harness
+stopped at the failure, before step (f), the restored system's boot without
+the drive. The run's files are `chopin:/bkoscratch/mx-wt/fail1` (its WORK_DIR,
+moved there) and `/bkoscratch/mx-wt/rehearse/bs1.fail1`.
+
+### The second half again (2026-12-24, chopin)
+
+**PASS**, 38 checks, on the first run's installed disk, with the fixed scripts
+(`/bkoscratch/mx-wt/bs1.log`).
+
+- bs1-verify: "the boot finished (system state: sysv-rc-finished)". "No unit
+  fails that didn't before the backup" is `n/a`, as said under "BackShot1".
+- 285,358 files compared, 0 missing, 3 added, 375 changed, none unexpected.
+  The strict comparison before the first boot and the layout comparison found
+  no differences.
+- With the drive, its key opened both volumes on the source and on the
+  restored system. Without it, both systems asked, and both volumes opened by
+  the typed passphrase (steps (c) and (f)).
+
+The first half hasn't run again since its own check that rc has ended was
+repaired. make-mx.sh runs that half once more, on another disk.
 
 ### What is where (looked at on 2026-12-24, nothing copied)
 
@@ -453,9 +470,9 @@ ssh "$H" 'cd /mnt/bko-ram && WEAR_TAG=mx:rehearse DISK_DIR=/bkoscratch/mx-wt/reh
 
 It is over when `rehearse.log` ends with `PASS` or a `FAILED:` line. The
 second half alone, after a failure in it (the installed disk is only its
-backing file, so it is still as the first half left it). The first rehearsal's
-WORK_DIR is in `fail1` now, and its second half's directory is moved aside,
-not deleted:
+backing file, so it is still as the first half left it), as it ran again on
+2026-12-24. The first rehearsal's WORK_DIR is in `fail1`, and its second
+half's directory was moved aside, not deleted:
 
 ```
 git -C ~/git/backotter-os-mx archive os/mx | ssh "$H" 'mkdir -p ~/backotter-work/mx-wt && tar -x -C ~/backotter-work/mx-wt'
@@ -474,6 +491,138 @@ comes first.
 (1.3 GB) and the USB drive with the 2.8 GB ISO, about 5 GB in all. M 10 is for
 the 8 GiB guest and QEMU. The NVMe image and bs1-qemu.py's directory are in
 DISK_DIR, on the SSD, about 35 GB: LUKS leaves nothing sparse.
+
+## HoltTest: the private guest mx254luks
+
+`testvm/make-mx.sh` builds a guest of MX 25.4 with this layout for HoltTest1.
+It is private: not registered (`classes.json`, `rebuild-one.sh`) and not
+published. The farm's own `mx25` is MX 25.3 on a BIOS disk without LUKS.
+**Neither the build nor HoltTest1 has run yet.** Tried so far, on Bigfoot: the
+unit tests, among them a whole build with stand-ins for the VMs, and a dry run
+of the rehearsal's guest mode.
+
+The guest is installed by the rehearsal's first half (`MX_GUEST=mx254luks`,
+set only by make-mx.sh): the rescue boot with its refusals and checks, then
+the first boot with its checks. In bs1-adopt's place the first boot runs the
+farm's setup. Then the guest boots once alone, as `vm-run-options` says, and
+is checked.
+
+### Where it differs from the A100's install
+
+- **The disk:** virtio (`vda`), the farm's bus, and 64 GiB. The usual 32 GiB
+  is too small: / gets 27 %, and the script wants 16384 MiB for it, MX's
+  minimum. 61 GiB is the least that gives that. Of 64 GiB / gets 17349 MiB and
+  /home 46905.
+- **crypttab is the A100's to the byte.** QEMU's virtio disk calls itself
+  rotational, and there minstall leaves out `no-read-workqueue` and
+  `no-write-workqueue`. The rescue is told that the disk isn't rotational
+  before the bootstrap runs.
+- **Plymouth doesn't ask.** `GRUB_CMDLINE_LINUX_DEFAULT` keeps `quiet splash`
+  and gets `console=tty0 console=ttyS0,115200n8 plymouth.enable=0` after it.
+  Otherwise Plymouth asks on the screen, where nothing on the farm looks. With
+  it, cryptroot asks on the serial port, in decrypt_keyctl's own words:
+  `Caching passphrase for luks-UUID: `. No package changes, and Plymouth stays
+  in the initramfs. The same three words are in `kubuntu2604`, `tuxedo` and
+  `linuxlite`. So HoltTest doesn't cover Plymouth's prompt; the rehearsal did,
+  and the A100 will.
+- **A login on the serial port:** a `getty` on ttyS0 in `/etc/inittab`, since
+  sysvinit starts none by itself. `mx25` has the same line.
+- **Passwords:** root and `tester` get one, in `root-password`.
+- Secure Boot's firmware is only under the rescue boot. The guest's own boots
+  use `OVMF_CODE_4M.fd`, as `vm-run --no-secure-boot` does, on the variable
+  store with the installer's entry.
+
+sysvinit, both `keyscript=decrypt_keyctl` lines, LightDM, ufw, the swap file
+and zram stay as installed.
+
+### console-boot.py and the prompt
+
+console-boot.py didn't know those words, so ht1.sh would have waited at the
+prompt until its time was up, on the source and on the restored disk. It knows
+them now, in a block marked `# t2-only: mx254luks`. That way no registered
+guest's cell gets a new key: a plain edit gives 34 cells one, this only
+`gate:selftest`. If the guest is ever registered, the two marker lines have to
+go, and vm-update and compare.py need the words too, in patterns of their own.
+
+There is one prompt per boot. The volume of /home opens with the copy in
+root's keyring. If more than 60 s pass before that, sysvinit asks for it too,
+on the same port, and console-boot.py answers again.
+
+### The commands
+
+From Bigfoot, `H` as above. The branch goes to the host first, by the
+`git archive` line above. The build, about 10 minutes going by the rehearsal's
+times (install 160 s, a boot 56 s):
+
+```
+ssh "$H" 'mkdir -p /mnt/bko-ram/mx-wt /bkoscratch/mx-wt/vms && cd ~/backotter-work && WEAR_TAG=mx:guest \
+  setsid -f ./cmp-run.sh --reserve 8 10 env TMPDIR=/mnt/bko-ram/mx-wt ~/backotter-work/mx-wt/testvm/make-mx.sh mx254luks \
+    /bkoscratch/rebuild-inputs/mx254/MX-25.4_Xfce_x64.iso \
+    ~/backotter-work/images/linux/test/backotter-live-linux-dev.20261217.2dd7d12-amd64.img \
+    /bkoscratch/mx-wt/vms/mx254luks >/bkoscratch/mx-wt/make-mx.log 2>&1 </dev/null'
+```
+
+It is over when `make-mx.log` ends with `Done:` or a `make-mx:` line. After a
+failure, `vms/mx254luks/failed-TIME/` has the logs and screens. To build
+again, move the directory aside.
+
+HoltTest1. ht1.sh reads a guest only from `~/backotter-work/vms/GUEST/`, so a
+link is enough:
+
+```
+ssh "$H" 'test -e ~/backotter-work/vms/mx254luks || ln -sn /bkoscratch/mx-wt/vms/mx254luks ~/backotter-work/vms/mx254luks
+  cd ~/backotter-work && WEAR_TAG=ht1:mxl1:mx254luks HT_PORT=2698 HT_NO_T2_ROW=1 HT_HOLT=/bkoscratch/mx-wt/tools/bko-holt \
+    setsid -f ./cmp-run.sh --reserve 20 5 sudo -E ~/backotter-work/mx-wt/testvm/holttest1d/ht1.sh mx254luks mxl1 \
+    >/bkoscratch/mx-wt/ht1-mxl1.log 2>&1 </dev/null'
+ssh "$H" 'tail -n 1 /bkoscratch/holttest1d/mxl1/mx254luks/report.txt'
+```
+
+- **8 10 for the build**, as for the rehearsal: the stick's copy and the drive
+  with the ISO in TMPDIR, about 5 GB, and an 8 GiB guest. The disk is in
+  WORK_DIR, on the SSD.
+- **20 5 for HoltTest1 is an estimate.** `mx25` peaked at 13.1 GiB of RAM
+  disk and 3.0 GiB of memory. This guest adds the 3 GiB swap file and about
+  1.4 GiB of inode tables and journals: encrypted, so none of it is sparse.
+  1.10 x 17.5 + 0.25, rounded up, is 20. It has 4 GiB of RAM, not 2, and
+  LUKS2's argon2id takes up to 1 GiB, hence 5. The big hosts' limit is about
+  29 and 23, so it fits on chopin. The run's peak replaces the figure.
+- `HT_NO_T2_ROW=1`: no row in the host's Test2 ledger, since no cell has this
+  guest.
+- `HT_PORT` is a free by-hand port. 2690 to 2697 are in other documents.
+- `HT_HOLT` is this branch's `bko-holt`, built for the rehearsal; the promoted
+  one is of 17 December. The build made after `origin/main` was merged is
+  `/bkoscratch/mx-wt/tools-merged/bko-holt`. Name that one to test what the
+  branch has now.
+
+### What to read after a PASS
+
+- `report.txt`, then `logs/fsjudge.txt` with its `boot stage` lines: update-grub
+  and grub-install rewrite /boot/grub, and the initramfs is remade.
+- `logs/judge.txt`: the key slots' argon2 cost, and crypttab with
+  `keyscript=decrypt_keyctl` for both volumes.
+- `logs/source-serial.log` and `logs/restored-serial.log`: `Caching passphrase
+  for` once in each, for /'s volume, and a login prompt.
+- Both boots came through `\EFI\MX\shimx64.efi`, from the guest's own store.
+- `logs/source-bootstate.txt` against the `down` lines in the guest's
+  `check-boot.txt`, then `logs/restored-bootstate.txt`. This one matters. See
+  below.
+
+Remove the link when done. The records stay in
+`/bkoscratch/holttest1d/mxl1/mx254luks/`.
+
+**A blind spot in ht1.sh, on MX only.** ht1.sh asks each init script for its
+status once `rc` is done. It looks for a process named `/etc/init.d/rc`, which
+MX never has (see "When the boot is over"), so it doesn't wait. Two equal
+rounds 10 s apart make up for most of that. But if the source is asked too
+early, a service counts as down there, and the same service down on the
+restored disk is no difference. `testvm/compare/boot-state.sh` has the same
+test, so `mx25` is concerned as well. It isn't fixed here: ht1.sh would give
+121 cells a new key, and boot-state.sh 103. make-mx.sh lists the scripts that
+are down after `rc` has really ended, to compare with by hand.
+
+ht1.sh's other uses of `systemctl` don't matter for this guest. It powers
+guests off with `poweroff`, and a plain run never calls its
+`systemctl reboot`. judge.py has no rule about the init.
 
 ## Real run
 
@@ -496,32 +645,32 @@ Only after the user says so, on the serial the user confirms
 
 ## Unverified assumptions
 
-Those most likely to break in the rehearsal come first.
-
-1. The image's tools work in a chroot on the rescue's kernel: grub-install,
-   update-initramfs, and `mx-dkms-newkey`, which signs modules with the
-   image's kbuild tools.
-2. Plymouth's prompt takes the passphrase typed through QEMU's monitor. Keys
-   typed after the disk is open could land in the login screen.
-3. Without the drive, /home's prompt follows root's: `cryptdisks-early` asks
-   again, since BackShot1's keyscript keeps no copy for it. bs1-qemu.py types
-   three times (75, 105 and 135 s), which has to cover both prompts.
-4. At the first boot, before adopt, `cryptdisks-early` runs within the 60 s
+1. At the first boot, before adopt, `cryptdisks-early` runs within the 60 s
    that decrypt_keyctl keeps the passphrase, so it is asked for once. The
-   rehearsal types blindly and more than once, so it can't show this.
-5. The target's `apt-get --no-download` installs openssh-server from what the
-   live root's apt fetched. Which packages come is known, see below.
-6. sysvinit starts ufw, with the script's rule, at the first boot. That ufw
-   takes the rule is known, see below.
-7. QEMU's NVMe and the A100's report a discard granularity, so crypttab gets
-   `discard`. The A100's did for 25.3.
-8. The rescue's kernel mounts the ESP with `iocharset=ascii`. The dev image of
-   2026-12-17 has `nls_ascii`.
-9. The installer's own `minstall` 26.11 does what the source at `4eaded38`
+   rehearsal types blindly and more than once, so it can't show this. The
+   check boot of mx254luks will: it counts the prompts on the serial port.
+2. The A100's NVMe reports a discard granularity, so crypttab gets `discard`.
+   It did for 25.3, and QEMU's does.
+3. The installer's own `minstall` 26.11 does what the source at `4eaded38`
    does in every step. Only three values were checked in the binary.
-10. en_US gives the 12-hour clock: Qt's en_US `timeFormat()` starts with "h".
-11. The A100 shows the rescue between 12.25 and 20.25 GiB of RAM, so the swap
-    file is 4096 MiB. 25.3's was.
+4. en_US gives the 12-hour clock: Qt's en_US `timeFormat()` starts with "h".
+5. The A100 shows the rescue between 12.25 and 20.25 GiB of RAM, so the swap
+   file is 4096 MiB. 25.3's was.
+6. For the guest: `plymouth.enable=0` really sends the prompt to ttyS0. It is
+   read from MX's initramfs scripts, not yet seen.
+
+Shown by the rehearsal (2026-12-24):
+
+- grub-install, update-initramfs and `mx-dkms-newkey` work in a chroot on the
+  rescue's kernel.
+- Plymouth's prompt takes the passphrase typed through QEMU's monitor.
+- Without the drive, /home's prompt follows root's, because BackShot1's
+  keyscript keeps no copy. bs1-qemu.py's typing covers both.
+- The target's `apt-get --no-download` installs openssh-server from what the
+  live root's apt fetched.
+- sysvinit starts ufw, with the script's rule, at the first boot.
+- The rescue's kernel mounts the ESP with `iocharset=ascii`, at the install
+  and at the restore.
 
 Checked on 2026-12-24 without a VM, on Bigfoot with Debian's own tools:
 

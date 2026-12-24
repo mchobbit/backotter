@@ -3370,9 +3370,23 @@ fn a_pool_not_in_the_backup_comes_back_empty_on_a_yes() {
 /// it says so, not that nothing had it mounted.
 #[test]
 fn what_setup_left_out_is_erased_only_on_a_yes() {
+    left_out_question(
+        r#"{"code": "only_copy", "text": "sdb2: its ntfs is on /dev/sdb2 right now", "dev": "sdb2", "target": "sdb", "type": "ntfs", "mount": "", "by": "setup"}"#,
+        "sdb2 (ntfs)",
+        false,
+    );
+    // Several of one pool.
+    left_out_question(
+        r#"{"code": "only_copy", "text": "sdb2: it is on /dev/sdb2 right now", "dev": "sdb2", "target": "sdb", "type": "", "mount": "", "by": "setup", "more": 7}"#,
+        "sdb2",
+        true,
+    );
+}
+
+/// The question for PROBLEM, about sdb2, called WHAT, and MORE of its pool.
+fn left_out_question(problem: &'static str, what: &str, more: bool) {
     let mut t = disks_t("app-lovelace-stale-pool", false);
-    t.seen.borrow_mut().problems =
-        Some(r#"{"code": "only_copy", "text": "sdb2: its ntfs is on /dev/sdb2 right now", "dev": "sdb2", "target": "sdb", "type": "ntfs", "mount": "", "by": "setup"}"#);
+    t.seen.borrow_mut().problems = Some(problem);
     let pass = b"two words".to_vec();
     let serials = || Serials(vec!["F3A9C1".into(), "XK7HPL".into()]);
     let mut ui = Shots::new(script(&[
@@ -3386,8 +3400,9 @@ fn what_setup_left_out_is_erased_only_on_a_yes() {
     let help = ui.flat("Problem: the plan has a problem", 0);
     assert!(help.contains("< It may be erased >") && help.contains("Else stop here, and copy off what it holds."), "{help}");
     let q = ui.flat("Erase its only copy?", 0);
-    assert!(q.contains("sdb2 (ntfs) was left out of the backup by bko-backup, and what is on the WDC WD20EFRX-68EUZN0 (sdb) right now may be its only copy."), "{q}");
+    assert!(q.contains(&format!("{what} was left out of the backup by bko-backup, and what is on the WDC WD20EFRX-68EUZN0 (sdb) right now may be its only copy.")), "{q}");
     assert!(q.contains("sdb2 comes back EMPTY") && q.contains("Erase it and restore sdb2 empty?"), "{q}");
+    assert_eq!(q.contains("The same goes for 7 more of its pool's datasets."), more, "{q}");
     assert!(q.contains("< Yes, erase it >") && q.contains("Enter: No | Esc: no") && !q.contains("mounted nowhere"), "{q}");
     assert_eq!(only_run(&t).accept_empty, ["sdb2"]);
 }

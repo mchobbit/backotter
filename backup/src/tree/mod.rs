@@ -478,7 +478,17 @@ fn judge(layout: &Value, setup: &Setup<'_>) -> Result<(Plan, Refusals), Stop> {
     // (A pool in a left-out container has no line of its own.)
     let mut datasets = coverage::datasets(layout);
     datasets.retain(|d| !out.dataset(&d.name) || setup.left_out_dataset(&d.name));
-    coverage::zfs(&datasets, &mut entries, setup, &dropped, &mut said, &mut r);
+    let mut shut = coverage::shut_volumes(layout, &devs);
+    shut.retain(|v| !out.dataset(v));
+    coverage::zfs(
+        &datasets,
+        &shut,
+        &mut entries,
+        setup,
+        &dropped,
+        &mut said,
+        &mut r,
+    );
     coverage::named(&entries, &devs, &mut r);
     coverage::changed(&devs, setup, &mut r);
     said.extend(restorable::warnings(&stored::stored(layout, setup)));
@@ -1780,13 +1790,16 @@ pub(crate) mod tests {
                 p.said,
                 ["ZFS pool tank (on vda21): left out by setup: a restore doesn't bring it back"]
             );
-            // A destroyed one; a spare's label, of no pool.
-            let p = plan(&with(&label("tank", "77", 2, "vda21")), &NONE).unwrap();
+            // A destroyed one (`zpool import -D` brings it back, so the
+            // restore asks); a spare's label, of no pool.
+            let l = with(&label("tank", "77", 2, "vda21"));
+            let p = plan(&l, &NONE).unwrap();
             assert_eq!(p.entries, entries);
             assert_eq!(
                 p.said,
                 ["ZFS pool tank (on vda21) was destroyed: not in the backup"]
             );
+            assert_eq!(marked(&l), ["vda21"]);
             let spare =
                 r#"{"name": null, "pool_guid": "", "state": 3, "member_devices": ["vda21"]}"#;
             assert_eq!(
@@ -1808,19 +1821,21 @@ pub(crate) mod tests {
             );
         }
         // An earlier install's, with the imported one's name (the dump
-        // warns of it).
-        let mut l = corpus("chimera-zfs");
-        add(
-            &mut l,
-            LABELS,
-            &format!("[{}]", label("rpool", "77", 1, "vda21")),
-        );
-        let p = plan(&l, &NONE).unwrap();
-        assert_eq!(
-            p.entries,
-            plan(&corpus("chimera-zfs"), &NONE).unwrap().entries
-        );
-        assert_eq!(p.said, Vec::<String>::new());
+        // warns of it): the restore asks.
+        for state in [0, 1, 2] {
+            let mut l = corpus("chimera-zfs");
+            let old = part(21, DATA, &member("77"), "");
+            add(&mut l, PARTS, &format!("[{old}]"));
+            let label = label("rpool", "77", state, "vda21");
+            add(&mut l, LABELS, &format!("[{label}]"));
+            let p = plan(&l, &NONE).unwrap();
+            assert_eq!(
+                p.entries,
+                plan(&corpus("chimera-zfs"), &NONE).unwrap().entries
+            );
+            assert_eq!(p.said, Vec::<String>::new());
+            assert_eq!(marked(&l), ["vda21"], "state {state}");
+        }
     }
 
     /// A config.json with KEYS: as a setup from before `asked_all` wrote it,
@@ -2286,6 +2301,78 @@ pub(crate) mod tests {
         )
         .unwrap_err();
         assert_eq!(s.code, "target_recorded");
+    }
+
+    /// QA 22: what setup doesn't ask about of a pool, as it can't be mounted
+    /// by itself, every run says, and the restore asks before it erases it: a
+    /// dataset nothing mounts, with no mount point of its own (one with next
+    /// to nothing in it is said only when it is `mountpoint=legacy`), and a
+    /// volume with no device.
+    #[test]
+    fn what_is_only_said_of_a_pool() {
+        let base = corpus("void-zbm-enc");
+        let mut l = base.clone();
+        let set = |name: &str, mountpoint: &str, canmount: &str, kib: u64| {
+            let ty = if mountpoint == "-" {
+                "volume"
+            } else {
+                "filesystem"
+            };
+            format!(
+                r#"{{"name": "zroot/{name}", "type": "{ty}", "mountpoint": "{mountpoint}", "canmount": "{canmount}",
+                    "mounted": "no", "keystatus": "available", "referenced": {}}}"#,
+                kib * 1024
+            )
+        };
+        let sets = [
+            set("a", "legacy", "noauto", 96),
+            set("b", "legacy", "on", 5000),
+            set("off", "/off", "off", 5000),
+            set("off/empty", "/off/empty", "off", 200),
+            set("parent", "none", "on", 200),
+            set("received", "none", "on", 5000),
+            set("shut", "-", "-", 60),
+            set("swap", "-", "-", 60),
+        ];
+        let sets = format!("[{}]", sets.join(","));
+        add(&mut l, &["storage", "zfs", "tools", "datasets"], &sets);
+        let swap = r#"[{"name": "zd0", "path": "/dev/zd0", "kind": "disk", "links": ["/dev/zvol/zroot/swap"],
+            "slaves": [], "holders": [], "size_bytes": 1048576, "mounted_at": [], "partition_table": null, "partitions": [],
+            "content": {"type": "swap", "usage": "other", "uuid": "s-1"}}]"#;
+        add(&mut l, &["storage", "disks"], swap);
+        let p = plan(&l, &NONE).unwrap();
+        assert_eq!(p.entries, plan(&base, &NONE).unwrap().entries);
+        let empty = "so not in the backup: a restore makes";
+        assert_eq!(
+            p.said,
+            [
+                format!("ZFS dataset zroot/off (canmount=off) isn't mounted, {empty} it empty"),
+                format!(
+                    "ZFS datasets zroot/a, zroot/b (mountpoint=legacy) aren't mounted, {empty} them empty"
+                ),
+                format!(
+                    "ZFS dataset zroot/received (mountpoint=none) isn't mounted, {empty} it empty"
+                ),
+                format!("ZFS volume zroot/shut has no device, {empty} it empty"),
+            ]
+        );
+        let kept = stored::stored(&l, &NONE);
+        let sets = kept.arr_at(&["storage", "zfs", "tools", "datasets"]);
+        let left_out = sets
+            .iter()
+            .filter(|d| d.get("left_out") == Some(&Value::Bool(true)));
+        assert_eq!(
+            left_out
+                .filter_map(|d| d.get_str("name"))
+                .collect::<Vec<_>>(),
+            [
+                "zroot/a",
+                "zroot/b",
+                "zroot/off",
+                "zroot/received",
+                "zroot/shut"
+            ]
+        );
     }
 
     /// What setup left out isn't in the tree, mounted or not, and is said

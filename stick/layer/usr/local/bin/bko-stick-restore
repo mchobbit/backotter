@@ -610,6 +610,8 @@ for p in (d.get("problems") if isinstance(d, dict) else None) or []:
         on = " on /dev/" + c(p.get("target"), 32) if c(p.get("target"), 32) else " on a disk this restore erases"
         if p.get("by") == "setup":
             said[dev] = "%s%s was left out of the backup by bko-backup, and what is%s now may be its only copy.  The restore erases it: %s comes back EMPTY, and what it holds is lost." % (dev, what, on, dev)
+            if isinstance(p.get("more"), int):
+                said[dev] += "  The same goes for %d more of its pool'"'"'s datasets." % p["more"]
             continue
         said[dev] = "%s%s is%s now, and that is its only copy: it was mounted nowhere when the backup was made, so the backup has none of its files.  The restore erases it and makes it anew, EMPTY: its files are lost." % (dev, what, on)
     elif code == "fs_unrecognised":

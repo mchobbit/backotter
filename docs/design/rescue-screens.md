@@ -2072,7 +2072,8 @@ The codes come from two places.  bko-holt's are for `holt-json.md` (D12):
   bko-holt recognises nothing on it.  Fix: < It may be erased > or < It
   may come back empty >, which asks about that `dev` alone ("Erase its
   only copy?" or "Come back empty?", the focus on No, Esc no), naming the
-  device, its type and mount point, and for `only_copy` the disk it is on,
+  device, its type and mount point, and for `only_copy` the disk it is on
+  and how many more datasets of its pool go with it (`more`),
   as the problem carries them, and saying that its files are lost.  A yes
   passes `--accept-empty DEV` from then on; Review plans again and lists
   it under Changes.  No fix for an `fs_unrecognised` whose `mount` is

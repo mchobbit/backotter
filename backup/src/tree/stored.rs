@@ -11,7 +11,7 @@
 //! must be right.
 
 use super::coverage::{self, Dev, Out};
-use super::sources::{LabelPool, pool_of};
+use super::sources::{LabelPool, label_pools, pool_of};
 use super::{Setup, left_out_by, restorable};
 use crate::config::Config;
 use bko_holt::json::Value;
@@ -84,7 +84,9 @@ pub fn of_run(layout: &Value, config: &Config) -> Value {
 /// RAID shows of it aren't there: the device holds nothing but the mark,
 /// which says what it held.  Nor is a closed volume group that load can't
 /// make.  A volume that every run says, as setup has no name to leave it out
-/// by, is marked too, and has no partition table (`coverage::unnamed`).
+/// by, is marked too, and has no partition table (`coverage::unnamed`); so
+/// are a dataset and an old pool that setup doesn't ask about
+/// (`coverage::only_said`, `old_pool`).
 /// `storage.topology`, a text for people, stays the dump's.
 #[allow(clippy::too_many_lines, reason = "the layout, list by list")]
 pub fn stored(layout: &Value, setup: &Setup<'_>) -> Value {
@@ -129,6 +131,12 @@ pub fn stored(layout: &Value, setup: &Setup<'_>) -> Value {
         .iter()
         .filter(|d| coverage::unnamed(d, &devs))
         .collect();
+    let pools = label_pools(layout);
+    let old: BTreeSet<&str> = devs
+        .iter()
+        .filter(|d| coverage::old_pool(d, &pools))
+        .map(|d| d.name.as_str())
+        .collect();
     let shut = |d: &mut Value| {
         let name = d.get_str("name");
         if let Some(u) = unnamed.iter().find(|u| Some(u.name.as_str()) == name) {
@@ -139,6 +147,9 @@ pub fn stored(layout: &Value, setup: &Setup<'_>) -> Value {
             if !u.disk {
                 d.put("left_out", Value::from(true));
             }
+        }
+        if d.get_str("name").is_some_and(|d| old.contains(d)) {
+            d.put("left_out", Value::from(true));
         }
         if left(d.get_str("name")) {
             d.put("left_out", Value::from(true));
@@ -218,12 +229,15 @@ pub fn stored(layout: &Value, setup: &Setup<'_>) -> Value {
         &of_pool,
     );
     drop_from(&mut l, DATASETS, &of_pool);
+    let said = coverage::only_said(layout, &devs);
     for d in each(&mut l, DATASETS) {
         if d.get_str("name").is_some_and(|n| out.dataset(n)) {
             d.put("left_out", Value::from(true));
             if d.get_str("mounted") == Some("yes") {
                 d.put("mounted", "no");
             }
+        } else if d.get_str("name").is_some_and(|n| said.contains(n)) {
+            d.put("left_out", Value::from(true));
         }
     }
     if let Some(Value::Obj(cache)) = l.at_mut(&["storage", "zfs", "zpool_cache"]) {

@@ -951,15 +951,15 @@ fn check_listed(
     problems.extend(super::unbacked::only_copy_problems(
         layout, opts, sys, &system, &mapping, &built,
     ));
-    // What bko-backup's setup left out, on a target this run wipes.
-    problems.extend(super::left_out::problems(
-        layout, opts, sys, &system, &mapping, &built,
-    ));
     // A same-named stale ZFS pool's label on a target this run wipes
     // (load/unbacked.rs, audit list A entry 6).
     problems.extend(super::unbacked::stale_pool_problems(
         layout, opts, sys, &system, &mapping, &built,
     ));
+    // What bko-backup left out, on a target this run wipes, unless one of
+    // these asks about it.
+    let left_out = super::left_out::problems(layout, opts, sys, &system, &mapping, &problems.0);
+    problems.extend(left_out);
     problems.extend(lvm_problem(sys, layout));
     problems.extend(thin_problems(sys, layout));
     // `--only restore` and `--only boot` write into whatever is mounted at

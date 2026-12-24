@@ -24,8 +24,9 @@
 //!   one whose key isn't loaded is refused, and one with `canmount=noauto`
 //!   that nothing mounts too (bko-holt load mounts only the `noauto`
 //!   datasets the dump saw mounted, so its files would come back in its
-//!   parent's); a `mountpoint=legacy` one nothing mounts is said, not in
-//!   the backup;
+//!   parent's); one nothing mounts that has no mount point of its own
+//!   (`mountpoint=legacy`; none, or `canmount=off`, with files in it) is
+//!   said, not in the backup, and so is a volume with no device;
 //! - each is mounted at a path the layout can name (UTF-8);
 //! - the target is on none of the recorded disks.
 //!
@@ -968,6 +969,14 @@ pub(super) fn unnamed(d: &Dev, devs: &[Dev]) -> bool {
     d.unknown.is_some() && unused && !d.blank && d.needed.is_none() && way_out(d, devs).is_err()
 }
 
+/// Whether D holds one of POOLS that setup doesn't ask about, though no
+/// backup has it: a destroyed one (`zpool import -D` still finds it), or one
+/// with the name of an imported one that isn't it (an earlier install's).
+pub(super) fn old_pool(d: &Dev, pools: &[LabelPool]) -> bool {
+    let on = |p: &LabelPool| (p.namesake || p.destroyed) && p.on.contains(&d.name);
+    d.fstype.as_deref() == Some("zfs_member") && d.holders.is_empty() && pools.iter().any(on)
+}
+
 /// Every ZFS pool on the recorded disks is imported, or left out by setup
 /// (said in SAID).  Not refused, as load makes neither: a destroyed one
 /// (said), and one that isn't the imported pool of its name (the dump warns
@@ -1210,6 +1219,27 @@ pub struct Dataset {
     pub mounted: bool,
     /// Its key isn't loaded (`keystatus` `unavailable`).
     pub locked: bool,
+    /// It holds more than one with no files does (load's `unmounted_note`).
+    pub files: bool,
+}
+
+impl Dataset {
+    /// Why no run has it, though none is refused for it: nothing mounts it
+    /// and it has no mount point of its own, to read it at or for a restore
+    /// to mount it at.  It is fstab's or a unit's to mount (Docker's zfs
+    /// driver's layers, a `noauto` or `nofail` line), or a backup received
+    /// from elsewhere; without files, as a rule the parent of others.
+    fn unplaced(&self) -> Option<&'static str> {
+        let legacy = self.mountpoint == "legacy" && self.canmount != "off";
+        if self.mounted || !legacy && !self.files || legacy && self.locked {
+            return None;
+        }
+        match self.mountpoint.as_str() {
+            _ if legacy => Some("mountpoint=legacy"),
+            _ if self.canmount == "off" => Some("canmount=off"),
+            m => (!m.starts_with('/')).then_some("mountpoint=none"),
+        }
+    }
 }
 
 /// The filesystem datasets of the recorded disks' pools.
@@ -1229,24 +1259,71 @@ pub fn datasets(layout: &Value) -> Vec<Dataset> {
                 canmount: d.get_str("canmount").unwrap_or("on").to_string(),
                 mounted: d.get_str("mounted") == Some("yes"),
                 locked: d.get_str("keystatus") == Some("unavailable"),
+                files: d.get("referenced").and_then(Value::as_u64) > Some(1 << 20),
                 name,
             })
         })
         .collect()
 }
 
-/// How many legacy datasets nothing mounts are named one by one.
-const LEGACY_NAMED: usize = 5;
+/// The volumes of the recorded disks' pools that have no device among DEVS
+/// (`volmode=none`, a key not loaded), so that nothing sees what is on them.
+pub fn shut_volumes(layout: &Value, devs: &[Dev]) -> Vec<String> {
+    let pools = layout_pools(layout);
+    // (Where udev says of no device which volume it is, none is known.)
+    let unknown = |d: &Dev| d.name.starts_with("zd") && d.volume.is_none();
+    let sets = match devs.iter().any(unknown) {
+        true => &[],
+        false => layout.arr_at(&["storage", "zfs", "tools", "datasets"]),
+    };
+    sets.iter()
+        .filter(|d| d.get_str("type") == Some("volume"))
+        .filter_map(|d| d.get_str("name"))
+        .filter(|v| pools.contains(pool_of(v)))
+        .filter(|v| !devs.iter().any(|d| d.volume.as_deref() == Some(v)))
+        .map(str::to_string)
+        .collect()
+}
+
+/// The datasets of LAYOUT, whose devices are DEVS, that no backup has and
+/// setup doesn't ask about, only said by every run (`zfs`).
+pub(super) fn only_said(layout: &Value, devs: &[Dev]) -> BTreeSet<String> {
+    let sources = layout.arr_at(&["storage", "backup_sources"]);
+    let read = |n: &str| {
+        sources
+            .iter()
+            .any(|s| s.get_str("source") == Some(n) || s.str_at(&["mount", "device"]) == Some(n))
+    };
+    let sets = datasets(layout).into_iter();
+    sets.filter(|d| d.unplaced().is_some() && !read(&d.name))
+        .map(|d| d.name)
+        .chain(shut_volumes(layout, devs))
+        .collect()
+}
+
+/// How many datasets that are only said are named one by one.
+const SAID_NAMED: usize = 5;
+
+/// NAMES, the first of them, for a sentence.
+fn some(names: &[String]) -> String {
+    let named = names[..names.len().min(SAID_NAMED)].join(", ");
+    match names.len().saturating_sub(SAID_NAMED) {
+        0 => named,
+        n => format!("{named} and {n} more"),
+    }
+}
 
 /// Every dataset that holds files at a mount point is in the tree: as a
 /// source, a hint source, left out by setup (said, unless it is in DROPPED:
 /// a mounted one `plan` took out of the tree, said there), or read
 /// through a read-only mount made for the run (an entry added to ENTRIES);
-/// a `mountpoint=legacy` one nothing mounts is said; refusals go to R, once
+/// one nothing mounts and that has no mount point is said, and so are SHUT,
+/// the volumes with no device; refusals go to R, once
 /// ENTRIES has them all (what setup can leave out depends on them).
 #[allow(clippy::too_many_lines)]
 pub fn zfs(
     sets: &[Dataset],
+    shut: &[String],
     entries: &mut Vec<Entry>,
     setup: &Setup<'_>,
     dropped: &BTreeSet<String>,
@@ -1254,15 +1331,16 @@ pub fn zfs(
     r: &mut Refusals,
 ) {
     let mut added = Vec::new();
-    let mut legacy = Vec::new();
+    let mut unplaced: BTreeMap<&str, Vec<String>> = BTreeMap::new();
     // The datasets refused: code, dataset, why, what to do about it.
     let mut refused: Vec<(&'static str, &Dataset, String, &str)> = Vec::new();
     for d in sets {
         let is_legacy = d.mountpoint == "legacy";
-        if d.canmount == "off" || !(d.mountpoint.starts_with('/') || is_legacy) {
+        let placed = d.canmount != "off" && (d.mountpoint.starts_with('/') || is_legacy);
+        if !placed && d.unplaced().is_none() {
             continue;
         }
-        if !is_legacy && !path_ok(&d.mountpoint) {
+        if placed && !is_legacy && !path_ok(&d.mountpoint) {
             r.add(
                 "tree",
                 format!(
@@ -1289,6 +1367,10 @@ pub fn zfs(
             }
             continue;
         }
+        if let Some(why) = d.unplaced() {
+            unplaced.entry(why).or_default().push(d.name.clone());
+            continue;
+        }
         if d.locked {
             refused.push((
                 "zfs_key",
@@ -1311,13 +1393,6 @@ pub fn zfs(
                 ),
                 "dump again",
             ));
-            continue;
-        }
-        if is_legacy {
-            // fstab's or a unit's to mount (Docker's zfs driver's layers,
-            // a noauto or nofail line): no mount point to read it at, nor
-            // one a restore would mount it at.
-            legacy.push(d.name.clone());
             continue;
         }
         if d.canmount != "on" {
@@ -1366,23 +1441,27 @@ pub fn zfs(
             }),
         });
     }
-    if !legacy.is_empty() {
-        let mut named = legacy
-            .iter()
-            .take(LEGACY_NAMED)
-            .cloned()
-            .collect::<Vec<_>>()
-            .join(", ");
-        if legacy.len() > LEGACY_NAMED {
-            use std::fmt::Write;
-            let _ = write!(named, " and {} more", legacy.len() - LEGACY_NAMED);
-        }
-        said.push(format!(
-            "ZFS dataset{} {named} (mountpoint=legacy) {} mounted, so not in the backup: a restore makes {} empty",
-            if legacy.len() == 1 { "" } else { "s" },
-            if legacy.len() == 1 { "isn't" } else { "aren't" },
-            if legacy.len() == 1 { "it" } else { "them" },
-        ));
+    for (why, names) in unplaced {
+        let named = some(&names);
+        said.push(match names.len() {
+            1 => format!(
+                "ZFS dataset {named} ({why}) isn't mounted, so not in the backup: a restore makes it empty"
+            ),
+            _ => format!(
+                "ZFS datasets {named} ({why}) aren't mounted, so not in the backup: a restore makes them empty"
+            ),
+        });
+    }
+    match shut.len() {
+        0 => {}
+        1 => said.push(format!(
+            "ZFS volume {} has no device, so not in the backup: a restore makes it empty",
+            some(shut)
+        )),
+        _ => said.push(format!(
+            "ZFS volumes {} have no device, so not in the backup: a restore makes them empty",
+            some(shut)
+        )),
     }
     if !added.is_empty() {
         entries.extend(added);
@@ -1725,7 +1804,12 @@ mod tests {
             canmount: canmount.into(),
             mounted,
             locked,
+            files: false,
         }
+    }
+
+    fn files(d: Dataset) -> Dataset {
+        Dataset { files: true, ..d }
     }
 
     #[test]
@@ -1746,7 +1830,11 @@ mod tests {
             ds("z/legacy2", "legacy", "on", false, false),
             ds("z/legacy-off", "legacy", "off", false, false),
             ds("z/be", "/", "noauto", false, false),
+            files(ds("z/received", "none", "on", false, true)),
+            files(ds("z/received/a", "/a", "off", false, false)),
+            files(ds("z/received/b", "/b", "off", true, false)),
         ];
+        let shut = ["z/vm".to_string()];
         let zfs_entry = |path: &str, src: &str| Entry {
             path: path.into(),
             fstype: "zfs".into(),
@@ -1779,6 +1867,7 @@ mod tests {
         let (mut said, mut r) = (Vec::new(), Refusals::default());
         zfs(
             &sets,
+            &shut,
             &mut entries,
             &setup,
             &BTreeSet::new(),
@@ -1816,8 +1905,17 @@ mod tests {
             2
         );
         assert!(
-            said.contains(&"ZFS datasets z/legacy, z/legacy2 (mountpoint=legacy) aren't mounted, so not in the backup: a restore makes them empty".to_string()),
+            said.ends_with(&[
+                "ZFS dataset z/received/a (canmount=off) isn't mounted, so not in the backup: a restore makes it empty".to_string(),
+                "ZFS datasets z/legacy, z/legacy2 (mountpoint=legacy) aren't mounted, so not in the backup: a restore makes them empty".to_string(),
+                "ZFS dataset z/received (mountpoint=none) isn't mounted, so not in the backup: a restore makes it empty".to_string(),
+                "ZFS volume z/vm has no device, so not in the backup: a restore makes it empty".to_string(),
+            ]),
             "{said:?}"
+        );
+        assert_eq!(
+            some(&vec!["z/a".to_string(); 7]),
+            "z/a, z/a, z/a, z/a, z/a and 2 more"
         );
     }
 
@@ -1845,6 +1943,7 @@ mod tests {
         let (mut said, mut r) = (Vec::new(), Refusals::default());
         zfs(
             &sets,
+            &[],
             &mut entries,
             &setup,
             &BTreeSet::new(),

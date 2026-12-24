@@ -98,6 +98,11 @@ fn each_refusal_accept_empty_answers_has_its_own_words() {
          may be its only copy.  The restore erases it: tank/old comes back EMPTY, and what it \
          holds is lost."
     );
+    let several = left.replace('}', r#", "more": 7}"#);
+    assert_eq!(
+        words("tank/old", &several),
+        words("tank/old", left) + "  The same goes for 7 more of its pool's datasets."
+    );
     // A pool that wasn't imported, its name and GUID where the plan has them.
     let end = "wasn't imported when the backup was made, so the backup has none of its data.  \
                It isn't made again: sda4 and whatever else it is on come back EMPTY, and what \

@@ -1,5 +1,5 @@
 //! What bko-backup left out of the backup, by its setup or because setup has
-//! no name to leave it out by: the layout in its system.json marks it
+//! no question for it: the layout in its system.json marks it
 //! (`left_out`; docs/design/bko-backup.md, "system.json"; no dump does).  No backup has it, so a restore onto the
 //! disk it is on now would erase what may be its only copy.  One rule for all
 //! of it, whatever it is, whatever has happened to it since and whatever it
@@ -15,7 +15,7 @@
 //! alone say that they come back empty.
 
 use super::codes::{Problem, ProblemCode};
-use super::commands::{Builder, Built, ZERO_HEAD, guid_text, imported_guid, part_node};
+use super::commands::{Builder, ZERO_HEAD, guid_text, imported_guid, part_node};
 use super::layout::{Disk, Layout};
 use super::target::{self, Mapping, System, TargetDisk};
 use super::unbacked::{array_of_partition, is_leaf};
@@ -50,10 +50,19 @@ struct On<'a> {
     bare: bool,
 }
 
-/// Something left out: what it held, and its devices.
+/// Something left out: what it held, and its devices.  ALSO: the other
+/// datasets of its pool that were, which go with those devices.
 struct Thing<'a> {
     held: &'a Value,
     on: Vec<On<'a>>,
+    also: Vec<&'a str>,
+}
+
+impl Thing<'_> {
+    /// Whether NAME is what `--accept-empty` calls any of it.
+    fn named(&self, name: &str) -> bool {
+        self.on.iter().any(|o| o.name == name) || self.also.contains(&name)
+    }
 }
 
 fn ty(held: &Value) -> &str {
@@ -109,12 +118,17 @@ fn things(layout: &Layout) -> Vec<Thing<'_>> {
     let under = |ds: &str, x: &str| ds.strip_prefix(x).is_some_and(|r| r.starts_with('/'));
     for d in &datasets {
         // (With the one it is under.)
-        if !datasets.iter().any(|x| under(d, x)) {
-            let on = in_pool(layout, d);
-            out.push(Thing {
+        if datasets.iter().any(|x| under(d, x)) {
+            continue;
+        }
+        let its_pool = |t: &&mut Thing<'_>| t.on.iter().any(|o| pool(&o.name) == pool(d));
+        match out.iter_mut().find(its_pool) {
+            Some(t) => t.also.push(d),
+            None => out.push(Thing {
                 held: &Value::Null,
-                on,
-            });
+                on: in_pool(layout, d),
+                also: Vec::new(),
+            }),
         }
     }
     for (d, whole, _) in marked(layout) {
@@ -129,7 +143,11 @@ fn things(layout: &Layout) -> Vec<Thing<'_>> {
         let on = lies_on(layout, dev, called(d, dev), held);
         match out.iter_mut().find(|t| same_thing(t.held, held)) {
             Some(t) => t.on.extend(on),
-            None => out.push(Thing { held, on }),
+            None => out.push(Thing {
+                held,
+                on,
+                also: Vec::new(),
+            }),
         }
     }
     out
@@ -226,10 +244,14 @@ fn in_pool<'a>(layout: &'a Layout, ds: &str) -> Vec<On<'a>> {
     out
 }
 
+/// The name of dataset DS's pool.
+fn pool(ds: &str) -> &str {
+    ds.split('/').next().unwrap_or(ds)
+}
+
 /// The devices of the pool of dataset DS.
 fn vdevs(layout: &Layout, ds: &str) -> Vec<String> {
-    let pool = ds.split('/').next();
-    let named = |p: &&Value| p.get_str("name") == pool;
+    let named = |p: &&Value| p.get_str("name") == Some(pool(ds));
     let live = layout
         .arr(&["storage", "zfs", "tools", "imported_pools"])
         .iter()
@@ -496,16 +518,19 @@ fn list(xs: impl IntoIterator<Item = String>) -> String {
     out.join(", ")
 }
 
+/// How many others of a pool a question names (`Thing::also`).
+const NAMED: usize = 4;
+
 /// A plan problem for each thing left out that a target this run wipes or
 /// formats holds now, unless `--accept-empty` names it (one of its devices),
-/// or BUILT, the plan, asks about it already.
+/// or one of the plan's PROBLEMS asks about it already.
 pub(crate) fn problems(
     layout: &Layout,
     opts: &Options,
     sys: &Sys,
     system: &System,
     mapping: &Mapping,
-    built: &Built,
+    problems: &[Problem],
 ) -> Vec<Problem> {
     let things = things(layout);
     if things.is_empty()
@@ -514,18 +539,19 @@ pub(crate) fn problems(
     {
         return Vec::new();
     }
-    // (One that fstab mounts, on any disk.)
-    let asked: Vec<String> = built
-        .coded_problems()
+    // (One that fstab mounts, on any disk; an old pool of an imported one's
+    // name.)
+    let asks = [ProblemCode::FsUnrecognised, ProblemCode::ZfsStalePool];
+    let asked = problems
         .iter()
-        .filter(|p| p.code == ProblemCode::FsUnrecognised)
-        .filter_map(|p| p.str_field("dev").map(str::to_string))
-        .collect();
-    let named = |o: &On<'_>| opts.accept_empty.contains(&o.name) || asked.contains(&o.name);
+        .filter(|p| asks.contains(&p.code))
+        .filter_map(|p| p.str_field("dev"));
+    let accepted = opts.accept_empty.iter().map(String::as_str);
+    let names: Vec<&str> = accepted.chain(asked).collect();
     let now = now(layout, sys, system, mapping);
     things
         .iter()
-        .filter(|t| !t.on.iter().any(named))
+        .filter(|t| !names.iter().any(|n| t.named(n)))
         .filter_map(|t| problem(layout, t, &now))
         .collect()
 }
@@ -559,34 +585,39 @@ fn problem(layout: &Layout, t: &Thing<'_>, now: &[Now<'_>]) -> Option<Problem> {
         }
     };
     let targets = list(found.iter().map(|(_, n, _)| n.t.path()));
-    let all = list(t.on.iter().map(|o| o.name.clone()));
+    let also = t.also.iter().map(ToString::to_string);
+    let mut all = list(t.on.iter().map(|o| o.name.clone()).chain(also.take(NAMED)));
+    if t.also.len() > NAMED {
+        all = format!("{all} and {} more", t.also.len() - NAMED);
+    }
+    let them = if t.also.is_empty() { "it" } else { "them" };
     let fstab = layout.arr(&["storage", "fstab"]);
     let line = fstab
         .iter()
         .find(|e| e.get_str("resolves_to") == Some(name.as_str()));
     let text = format!(
-        "{name}: {is}, and bko-backup left it out, so no backup has it: this may be its only copy, and the restore would erase it and bring {all} back EMPTY; copy off what it holds before restoring onto {targets}, or give --accept-empty {} to restore without it",
+        "{name}: {is}, and bko-backup left it out, so no backup has it: this may be its only copy, and the restore would erase it and bring {all} back EMPTY; copy off what it holds before restoring onto {targets}, or give --accept-empty {} to restore without {them}",
         shell_quote(name)
     );
-    Some(
-        Problem::new(ProblemCode::OnlyCopy, text)
-            .with("dev", name.as_str())
-            .with("target", first.t.b.name.as_str())
-            .with("type", ty(t.held))
-            .with(
-                "mount",
-                line.and_then(|e| e.get_str("file")).unwrap_or_default(),
-            )
-            .with("by", "setup"),
-    )
+    let p = Problem::new(ProblemCode::OnlyCopy, text)
+        .with("dev", name.as_str())
+        .with("target", first.t.b.name.as_str())
+        .with("type", ty(t.held))
+        .with(
+            "mount",
+            line.and_then(|e| e.get_str("file")).unwrap_or_default(),
+        )
+        .with("by", "setup");
+    Some(match t.also.len() {
+        0 => p,
+        n => p.with("more", n),
+    })
 }
 
 impl Builder<'_> {
     /// Whether --accept-empty's NAME is something left out.
     pub(super) fn accepts_left_out(&self, name: &str) -> bool {
-        things(self.layout)
-            .iter()
-            .any(|t| t.on.iter().any(|o| o.name == name))
+        things(self.layout).iter().any(|t| t.named(name))
     }
 
     /// A note for each disk, partition or volume left out that the layout

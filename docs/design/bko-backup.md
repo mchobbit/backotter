@@ -533,7 +533,8 @@ root).*  Where this section left it open:
   it now only with `--accept-empty` (load/left_out.rs, holt-json.md's
   `only_copy`): of any type, mounted at the run or not, changed since or
   not, on a partition, an array, a volume, a multipath or dmraid disk or in
-  a pool, whether or not the kernel shows that disk's partitions.  Not
+  a pool (one question for all of a pool's datasets), whether or not the
+  kernel shows that disk's partitions.  Not
   asked: where only zeros, swap or a FAT with no files is there now; about
   BitLocker and a LUKS container closed now, which the plan only says.  A
   pool that wasn't imported and wasn't left out, only forgotten, needs
@@ -741,11 +742,13 @@ on a local store, to `logs/<UTC stamp>/` beside the repository.
      read from its snapshot (its key loaded, or unencrypted, but not
      mounted: `canmount=noauto`, a `pam_zfs_key` home while its user is
      out); one whose key isn't loaded is refused unless setup left it
-     out;
+     out.  Said, not refused: one nothing mounts that is `mountpoint=legacy`,
+     or that has files but no mount point (none, or `canmount=off`), and a
+     volume with no device (`volmode=none`, its key not loaded);
    - every ZFS pool with labels on a recorded disk is imported (told by its
      GUID), or left out by setup: one that isn't has no datasets in the
      dump.  A destroyed one is said, and (by the dump) an old one with the
-     name of a pool that is imported;
+     name of a pool that is imported; load asks about both;
    - every file system mounted or in fstab (not `nofail`) on an internal
      disk that is neither recorded nor its file system `left_out` is
      refused (a disk added after setup: setup again).  Left-out ones are
@@ -2142,9 +2145,12 @@ listed in the test (`machine.dmi`, `os.secure_boot`,
   the only copy (load/left_out.rs asks; an older stick's asks only about a
   file system it finds as dumped, and about one bko-holt doesn't recognise
   that was mounted at the run, whose mount stays in the layout for that).
-  A left-out dataset has it too, and so has a volume with nothing
-  recognised on it, which has no name to be left out by; it and such a disk
-  have no `partition_table` there.  A left-out pool is none there (so no
+  A left-out dataset has it too, and so has what every run says and setup
+  has no question for: a volume with nothing recognised on it, which has no
+  name to be left out by (it and such a disk have no `partition_table`
+  there), a destroyed pool, one with the name of an imported one, and the
+  datasets and ZFS volumes that are only said (Run step 4).
+  A left-out pool is none there (so no
   `zfs_not_imported`): its devices hold nothing (`content` null), and
   their mark is what they held.  So does what else load can't make (GELI,
   another system's file system, an XFS with a realtime section), and the
@@ -2925,7 +2931,8 @@ tests/tree_root.rs).*  Where this spec left it open:
 - A `mountpoint=legacy` dataset nothing mounts (fstab's `noauto` or
   `nofail`, a stopped unit, Docker's zfs driver's layers) is said, not in
   the backup (grouped, five named), not refused: refusing it would refuse
-  every machine with Docker on ZFS (the user's call).
+  every machine with Docker on ZFS (the user's call).  So is one with more
+  than 1 MiB in it and no mount point (a backup received from elsewhere).
 - Coverage counts every device the dump probed as a file system (not
   bs1-common's list of types), through every stack; a file system another
   device of which is covered is covered only for a multi-device btrfs or

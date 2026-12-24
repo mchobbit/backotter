@@ -960,7 +960,7 @@ impl App {
         };
         let word = |v: &Option<String>| v.as_deref().map(|v| Clean::line(v, 64).as_str().to_string()).filter(|v| !v.is_empty());
         if x.code == "only_copy" && x.by.as_deref() == Some("setup") {
-            (s::ONLY_COPY_TITLE, s::left_out(&dev, ty.as_deref(), disk().as_deref()), s::BTN_ERASE_IT)
+            (s::ONLY_COPY_TITLE, s::left_out(&dev, ty.as_deref(), disk().as_deref(), x.more), s::BTN_ERASE_IT)
         } else if x.code == "only_copy" {
             (s::ONLY_COPY_TITLE, s::only_copy(&dev, ty.as_deref(), mount.as_deref(), disk().as_deref()), s::BTN_ERASE_IT)
         } else if x.code == "zfs_not_imported" {

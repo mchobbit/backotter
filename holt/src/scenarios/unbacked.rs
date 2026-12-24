@@ -780,6 +780,45 @@ fn what_setup_left_out_on_an_array_or_a_volume_is_asked_about() {
     assert!(p.len() == 1 && p[0].text.starts_with(&says), "{p:?}");
 }
 
+/// Everything left out in one pool (Docker's layers: hundreds) goes with the
+/// pool's devices, so it is one question, answered for any of it.
+#[test]
+fn what_setup_left_out_in_a_pool_is_asked_about_at_once() {
+    let label = crate::json::parse(
+        r#"{"version": 5000, "name": "tank", "state": 0, "txg": 9, "pool_guid": 900, "top_guid": 2, "guid": 2,
+            "vdev_children": 1, "vdev_tree": {"type": "disk", "id": 0, "guid": 2, "path": "/dev/sdk1", "ashift": 12}}"#,
+    )
+    .unwrap();
+    let img = signed(0x5eed_0002, &crate::probe::zfs::pack::vdev(64 * MIB, &label));
+    let src = machine("left-out-in-a-pool", "", "");
+    src.disk("sdk", "8:160", &img, 512)
+        .partition("sdk", "sdk1", "8:161", 1, START, SECTORS, &img);
+    let mut v = run(&src, true, FakeRunner::default());
+    let mut sets = vec!["tank/vm".to_string(), "tank/a".into(), "tank/a/under".into()];
+    sets.extend((0..6).map(|n| format!("tank/docker/{n}")));
+    for (name, ty) in sets.iter().zip(std::iter::once("volume").chain(std::iter::repeat("filesystem"))) {
+        let set = format!(r#"{{"name": "{name}", "type": "{ty}", "mounted": "no", "left_out": true}}"#);
+        over_sdk1(&mut v, &["storage", "zfs", "tools", "datasets"], &set);
+    }
+    let here = rescue_of(&src, "rescue-left-out-in-a-pool", &img);
+    let p = only_copy(&v, &here, &[]);
+    assert_eq!(p.len(), 1, "{p:?}");
+    let all = "tank/vm, tank/a, tank/docker/0, tank/docker/1, tank/docker/2 and 3 more";
+    for says in ["tank/vm: the ZFS pool ", &format!(" and bring {all} back EMPTY; "), "--accept-empty tank/vm "] {
+        assert!(p[0].text.contains(says), "{says:?}: {}", p[0].text);
+    }
+    assert_eq!((p[0].str_field("dev"), p[0].field("more")), (Some("tank/vm"), Some(&Value::from(7))));
+    for named in ["tank/vm", "tank/a", "tank/docker/5"] {
+        assert!(only_copy(&v, &here, &["--accept-empty", named]).is_empty(), "{named}");
+        let l = Layout::from_json(v.clone()).unwrap();
+        let unknown = |p: &String| p.starts_with("--accept-empty");
+        let Ok(Parsed::Run(o)) = parse_args(&["l.json".to_string(), "--accept-empty".into(), named.into()]) else {
+            unreachable!()
+        };
+        assert!(!commands::build(&l, &o, &Mapping::default()).problems.iter().any(unknown), "{named}");
+    }
+}
+
 /// RESCUE with a mapping or an array of its own on vdc: the kernel shows no
 /// partition of it.
 fn unseen(rescue: Tree) -> Tree {

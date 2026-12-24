@@ -325,6 +325,9 @@ pub struct Problem {
     /// `fs_unrecognised`'s: what names it (`fstab`, `mounted`,
     /// `backup_sources`).  `only_copy`'s: `setup`, or none.
     pub by: Option<String>,
+    /// `only_copy`'s, `by` `setup`: how many other datasets of the pool of
+    /// `dev`, one itself, it is about too.
+    pub more: Option<u64>,
     /// `zfs_stale_pool`'s: the pool's name (the imported pool's too).
     /// `zfs_not_imported`'s: the pool's.
     pub pool: Option<String>,
@@ -357,6 +360,7 @@ fn problem(p: &Value) -> Problem {
         mount: st(p, "mount"),
         fstype: st(p, "type"),
         by: st(p, "by"),
+        more: p.get("more").and_then(Value::as_u64),
         pool: st(p, "pool"),
         guid: st(p, "guid"),
         live_guid: st(p, "live_guid"),

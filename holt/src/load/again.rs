@@ -96,6 +96,17 @@ fn xfs_and_log() -> [Vec<u8>; 2] {
     [fs, sample::log_record(0xa0)]
 }
 
+/// An F2FS as big as vda1, of 8 segments to a zone: its checkpoints are from
+/// 16 MiB on.
+fn f2fs() -> Vec<u8> {
+    let mut fs = crate::probe::f2fs::sample::image("", 0);
+    for (at, n) in [(24, 8u32), (36, 244_224), (76, 4096), (80, 5120)] {
+        fs[1024 + at..][..4].copy_from_slice(&n.to_le_bytes());
+    }
+    fs.resize(24 << 20, 0);
+    fs
+}
+
 /// `load`'s options with --snapshot SNAP (none if empty) and A.
 fn opts(snap: &str, a: &[&str]) -> Options {
     let base = [
@@ -383,6 +394,9 @@ impl Rescue {
             "mkfs.xfs" => {
                 let [fs, log] = xfs_and_log();
                 self.t.file("/dev/vdb1", fs).file("/dev/vdb2", log);
+            }
+            "mkfs.f2fs" => {
+                self.t.file("/dev/vdb1", f2fs());
             }
             "mkfs.btrfs" => {
                 *self.node.borrow_mut() = c.argv.last().cloned();
@@ -1064,6 +1078,48 @@ fn a_partition_added_by_hand_is_not_wiped() {
     // An empty one is no obstacle.
     r.t.file("/dev/vdb4", vec![0u8; 4096]);
     r.ok(A, &again);
+}
+
+/// Nor is a file system that format made and that was filled by hand, where
+/// using it shows only past its first 8 MiB, as in an F2FS of big zones.
+#[test]
+fn an_f2fs_filled_by_hand_is_not_made_anew() {
+    let mut v = crate::json::parse(&sample::bios_mbr()).unwrap();
+    let content = ["storage", "disks", "0", "partitions", "0", "content"];
+    let fs = crate::probe::probe_all(&crate::bytes::MemSource(f2fs()));
+    *v.at_mut(&content).unwrap() = fs[0].to_json();
+    let Some(Value::Arr(fstab)) = v.at_mut(&["storage", "fstab"]) else {
+        panic!()
+    };
+    fstab.retain(|x| x.get_str("type") == Some("btrfs"));
+    let r = Rescue::new("again-f2fs", &v.compact(), &PARTS, 0);
+    r.t.file("/usr/sbin/mkfs.f2fs", "");
+    let format = ["--only", "format", "--commit"];
+    r.ok(A, &PARTITION);
+    for _ in 0..2 {
+        let ran = r.ok(A, &format);
+        assert!(
+            ran.iter()
+                .any(|w| w.starts_with("mkfs.f2fs ") && w.contains(" -s 8 ")),
+            "{ran:?}"
+        );
+    }
+    // The second checkpoint is the first that is written.
+    let mut used = f2fs();
+    used[18 << 20] = 1;
+    r.t.file("/dev/vdb1", used);
+    let (code, text, ran) = r.go(A, &format);
+    assert_eq!((code, ran.len()), (EXIT_PLAN_PROBLEMS, 0), "{text}");
+    assert!(
+        text.contains("format would make /dev/vdb1 (f2fs) anew"),
+        "{text}"
+    );
+    let (code, text, ran) = r.go(A, &["--only", "partition", "--commit"]);
+    assert_eq!((code, ran.len()), (EXIT_PLAN_PROBLEMS, 0), "{text}");
+    assert!(
+        text.contains("a restore may be in /dev/vdb1 (f2fs)"),
+        "{text}"
+    );
 }
 
 /// Nor is one of the backup's file systems made by hand on the whole disk,

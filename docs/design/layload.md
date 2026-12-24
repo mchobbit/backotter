@@ -216,12 +216,17 @@ the machine, load's own half-made one and one finished by hand look the
 same.  So `left` has the SHA-256 of what is in each file system of the
 layout, in each partition of the disk (one that the backup doesn't have or
 restore too) and on the disk itself: the first 8 MiB, or a container's first
-48 MiB (an md member's from where its data starts).  As "older" it has what
-`partition` found or an array gave back, as "made" what `format` made (or
-passed over, if `left` had it), as "begun" the arrays, containers, volume
-groups and pools that `assemble` had made when it stopped.  Those go as
-`assemble` ends or `format` begins: what is then put into one (into a volume
-behind the swap one) may be too far in for its first 48 MiB to show.
+48 MiB (an md member's from where its data starts).  The first use of any file
+system shows there (each kind made with load's options, mounted and given one
+file, 2026-12-24), but for an F2FS, whose checkpoints big zones put further
+in, and a FAT12 or FAT16 behind many reserved sectors: of an F2FS it is its
+checkpoints too, and of a FAT 8 MiB from its first FAT on.
+As "older" it has what `partition` found or an array gave back, as "made" what
+`format` made (or passed over, if `left` had it), as "begun" the arrays,
+containers, volume groups and pools that `assemble` had made when it stopped.
+Those go as `assemble` ends or `format` begins: what is then put into one
+(into a volume behind the swap one) may be too far in for its first 48 MiB to
+show.
 As "held" it has the members of an array that `assemble` made of members
 that didn't agree (below): which half of a mirror is read is chance, so while
 they hold just that, `format` is due and `mount` refused, whatever the array

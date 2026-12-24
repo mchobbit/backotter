@@ -284,14 +284,27 @@ fn held_by(dev: &dyn ByteSource) -> Option<(String, Value, Option<String>)> {
         None if softraid() => ("softraid".into(), Value::Null),
         None => return None,
     };
-    let (from, len) = match kind.as_str() {
+    let head = (0, HEAD);
+    let parts = match kind.as_str() {
         // What is in the array: md writes to the superblock before it
         // whenever the array is started or stopped.
-        "linux_raid_member" => (data_offset(&content), CONTAINER_HEAD),
-        "crypto_LUKS" | "LVM2_member" => (0, CONTAINER_HEAD),
-        _ => (0, HEAD),
+        "linux_raid_member" => vec![(data_offset(&content), CONTAINER_HEAD)],
+        "crypto_LUKS" | "LVM2_member" => vec![(0, CONTAINER_HEAD)],
+        // Their first use need not show in the head: only in an F2FS's
+        // checkpoints, and in a FAT12's or FAT16's behind its reserved
+        // sectors.
+        "f2fs" => {
+            let (from, len) = crate::probe::f2fs::checkpoints(dev).unwrap_or_default();
+            vec![head, (from, len.min(CONTAINER_HEAD))]
+        }
+        "vfat" => {
+            let n = |k: &str| content.get_u64(k).unwrap_or(0);
+            let reserved = n("reserved_sectors") * n("bytes_per_sector");
+            vec![head, (reserved, HEAD)]
+        }
+        _ => vec![head],
     };
-    let sha = sha_of(dev, from, len);
+    let sha = sha_of(dev, &parts);
     Some((kind, content, sha))
 }
 
@@ -300,15 +313,18 @@ fn data_offset(content: &Value) -> u64 {
     content.get_u64("data_offset_bytes").unwrap_or(0)
 }
 
-/// The SHA-256 of LEN bytes of DEV from FROM on, or of what there is of them.
-fn sha_of(dev: &dyn ByteSource, from: u64, len: u64) -> Option<String> {
-    let end = from.saturating_add(len).min(dev.size());
+/// The SHA-256 of PARTS of DEV, each from a byte on so many, or of what there
+/// is of them.
+fn sha_of(dev: &dyn ByteSource, parts: &[(u64, u64)]) -> Option<String> {
     let mut sha = Sha256::new();
-    let mut at = from;
-    while at < end {
-        let n = (end - at).min(1 << 20);
-        sha.update(&dev.read_exact_at(at, usize::try_from(n).ok()?)?);
-        at += n;
+    for &(from, len) in parts {
+        let end = from.saturating_add(len).min(dev.size());
+        let mut at = from;
+        while at < end {
+            let n = (end - at).min(1 << 20);
+            sha.update(&dev.read_exact_at(at, usize::try_from(n).ok()?)?);
+            at += n;
+        }
     }
     (!sha.is_empty()).then(|| sha.hex())
 }
@@ -783,6 +799,37 @@ mod tests {
         assert_eq!(softraid.as_deref(), Some("softraid"));
         for node in ["/dev/vdb1", "/dev/vdb2", "/dev/vdb3"] {
             assert_eq!(kind(None, node), None, "{node}");
+        }
+    }
+
+    /// An F2FS's checkpoints and a FAT16's first FAT belong to what is there
+    /// also where many segments to a zone, or many reserved sectors, put them
+    /// past the first 8 MiB.
+    #[test]
+    fn the_first_use_shows_further_in() {
+        use crate::bytes::MemSource;
+        let sha = |img: &[u8]| held_by(&MemSource(img.to_vec())).unwrap().2.unwrap();
+        let mut f2fs = crate::probe::f2fs::sample::image("", 0);
+        for (at, block) in [(76, 4096u32), (80, 5120)] {
+            f2fs[1024 + at..][..4].copy_from_slice(&block.to_le_bytes());
+        }
+        f2fs.resize(24 << 20, 0);
+        let mut fat = crate::probe::fat::sample::fat16(65535, 1, "");
+        fat[14..16].copy_from_slice(&40000u16.to_le_bytes());
+        for (img, changes, not) in [
+            (f2fs, [16 << 20, (20 << 20) - 1], Some(20 << 20)),
+            (fat, [40000 * 512 + 6, 40000 * 512 + (128 << 9)], None),
+        ] {
+            let changed = |at: usize| {
+                let mut img = img.clone();
+                img[at] ^= 1;
+                sha(&img)
+            };
+            for at in changes {
+                assert_ne!(changed(at), sha(&img), "{at}");
+            }
+            // Where its files are is no matter.
+            assert!(not.is_none_or(|at| changed(at) == sha(&img)));
         }
     }
 

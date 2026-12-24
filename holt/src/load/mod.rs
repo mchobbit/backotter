@@ -56,6 +56,7 @@ pub mod reformat;
 pub mod release;
 pub mod rewrite;
 pub mod rootmeta;
+pub(crate) mod seeds;
 pub mod settle;
 pub mod shared;
 pub mod sizes;
@@ -1123,6 +1124,10 @@ fn run_raw(opts: &Options, layout_text: &str, sys: &Sys) -> (u8, String, String)
             );
         }
     };
+    // A btrfs on seed devices: every stage works from the one a restore makes
+    // of it (seeds.rs), --reformat's refusal too.
+    let mut json = json;
+    seeds::merged(&mut json);
     // --reformat: every stage works from the edited layout (reformat.rs).
     let json = if opts.reformats.is_empty() {
         json

@@ -370,6 +370,43 @@ pub fn btrfs_chunk_devs(out: &str) -> Vec<(u64, String)> {
     devs
 }
 
+/// The seed devices in that output (TREE) of the btrfs that has the one
+/// numbered ID, whose tree it is: each one's ID in it and the UUID of the
+/// btrfs it is of.  None where ID isn't in it.
+pub fn btrfs_seed_devs(tree: &str, id: Option<u64>) -> Vec<(u64, String)> {
+    let mut devs = btrfs_chunk_devs(tree);
+    let own = devs.iter().find(|d| Some(d.0) == id).map(|d| d.1.clone());
+    devs.retain(|d| own.as_ref().is_some_and(|o| d.1 != *o));
+    devs
+}
+
+/// The allocation profiles in that output, as sysfs names them, of each
+/// KIND of chunk (`DATA`, `METADATA`, `SYSTEM`): `type METADATA|DUP` is dup,
+/// and one it names no profile of is single.
+pub fn btrfs_chunk_profiles(tree: &str, kind: &str) -> Vec<String> {
+    let mut out: Vec<String> = Vec::new();
+    for l in tree.lines() {
+        let Some((_, ty)) = l
+            .split_once(" stripe_len ")
+            .and_then(|x| x.1.split_once(" type "))
+        else {
+            continue;
+        };
+        let mut words = ty.trim().split('|');
+        if !words.clone().any(|w| w == kind) {
+            continue;
+        }
+        let p = words
+            .find(|w| !matches!(*w, "DATA" | "METADATA" | "SYSTEM"))
+            .map_or_else(|| "single".to_string(), str::to_lowercase);
+        if !out.contains(&p) {
+            out.push(p);
+        }
+    }
+    out.sort();
+    out
+}
+
 /// Whether LVM's report row R (its `vg_attr`) is of an exported VG.
 pub fn vg_exported(r: &BTreeMap<String, String>) -> bool {
     r.get("vg_attr").and_then(|a| a.chars().nth(2)) == Some('x')

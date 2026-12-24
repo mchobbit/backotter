@@ -369,7 +369,12 @@ hand, then `--only boot`.
   from one image, a cloned partition or disk), are one entry each, and
   `load` refuses two of them: dump again with `--exclude-disk` naming a
   clone's disk, or give one a new fsid on the source (`btrfstune -u`) and
-  dump again.  Clones over LUKS, LVM or md still show as one entry.
+  dump again.  Clones over LUKS, LVM or md still show as one entry.  One
+  built on seed devices (`btrfstune -S 1`, then `btrfs device add`) says
+  which in `seeds`, and so does a warning; the seed keeps an entry of its
+  own, as it has its own UUID.  `load` makes one ordinary btrfs of them on
+  all their partitions, with the UUID of the one built on them: a restore
+  makes no seed again, which the plan says.
 - `storage.xfs_external_logs`: which device holds each XFS external log.
 - `storage.mounts`, `swaps`, `fstab`, `crypttab`, `mdadm_conf`, each entry
   resolved to the device it names.  An fstab line's mount point is as the

@@ -2909,11 +2909,7 @@ impl<'a> Opener<'a> {
         let mut argv = vec!["btrfs", "inspect-internal", "dump-tree", "--noscan"];
         argv.extend(["--follow", "-b", root, m]);
         argv.extend(members.iter().map(|x| x.0.as_str()).filter(|x| *x != m));
-        let mut devs = parse::btrfs_chunk_devs(&self.cmd(&argv).stdout);
-        let id = parse::btrfs_devid(&dump.stdout);
-        let own = devs.iter().find(|d| Some(d.0) == id).map(|d| d.1.clone());
-        devs.retain(|d| own.as_ref().is_some_and(|o| d.1 != *o));
-        devs
+        parse::btrfs_seed_devs(&self.cmd(&argv).stdout, parse::btrfs_devid(&dump.stdout))
     }
 
     /// The seed device ID of the btrfs UUID as the installed system can tell

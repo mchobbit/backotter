@@ -2427,8 +2427,12 @@ impl One<'_> {
     ) -> Result<(), Why> {
         let kind = s(c, "type").unwrap_or_default();
         let fills = FS_FILLS.contains(&kind.as_str());
+        // A btrfs with fewer devices here than it counts (seeds.rs): its
+        // total_bytes is all of theirs, its device's its own.
+        let own = c.get("device").and_then(|d| u(d, "total_bytes"));
         let size = u(c, "size_bytes")
             .or_else(|| Some(u(c, "blocks")? * u(c, "block_size")?))
+            .or_else(|| own.filter(|_| kind == "btrfs"))
             .or_else(|| u(c, "total_bytes"))
             .unwrap_or(0);
         if size == 0 {
@@ -3549,6 +3553,7 @@ impl One<'_> {
         // growing the LV would only add room inside it.
         let size = u(&fs, "size_bytes")
             .or_else(|| Some(u(&fs, "blocks")? * u(&fs, "block_size")?))
+            .or_else(|| u(fs.get("device").filter(|_| kind == "btrfs")?, "total_bytes"))
             .or_else(|| u(&fs, "total_bytes"))
             .unwrap_or(0);
         if !FS_FILLS.contains(&kind.as_str()) && size != room {

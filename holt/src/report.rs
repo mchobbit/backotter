@@ -18,8 +18,8 @@ mod btrfs;
 mod sources;
 mod zfs;
 
-use btrfs::btrfs_json;
 pub(crate) use btrfs::{Record, btrfs_allocation, top_level_json};
+use btrfs::{btrfs_json, built_on_seeds, warn_seeds};
 pub use btrfs::{btrfs_reachable_path, parse_btrfs_qgroups, parse_btrfs_subvol_line};
 pub use sources::{
     BackupSource, MountHint, backup_sources, not_backed_up, unmatched_fstab, zfs_mounted_twice,
@@ -489,7 +489,7 @@ impl Ctx<'_> {
         val: &str,
         at: Option<&str>,
     ) -> (Option<&Dev>, Option<Ambiguous>) {
-        let mounted = |d: &Dev| self.mounts.iter().any(|m| m.devno == d.b.devno);
+        let mounted = |d: &Dev| self.mounts.iter().any(|m| self.mounts_it(sys, m, d));
         let (blkid, systemd) = tag_value(val);
         let a = blkid.and_then(|v| self.tag(sys, key, v, at));
         let b = (blkid != Some(systemd))
@@ -562,7 +562,7 @@ impl Ctx<'_> {
         val: &str,
         at: Option<&str>,
     ) -> Option<(&Dev, Option<Ambiguous>)> {
-        let mounted = |d: &&Dev| self.mounts.iter().any(|m| m.devno == d.b.devno);
+        let mounted = |d: &&Dev| self.mounts.iter().any(|m| self.mounts_it(sys, m, d));
         let pick = |want: &dyn Fn(&Dev) -> bool| {
             let first = self.devs.iter().find(|d| want(d));
             match first {
@@ -644,7 +644,7 @@ impl Ctx<'_> {
             at.is_some_and(|a| {
                 self.mounts
                     .iter()
-                    .any(|m| m.devno == d.b.devno && m.target == a)
+                    .any(|m| m.target == a && self.mounts_it(sys, m, d))
             })
         };
         let in_use = |d: &&Dev| !d.b.holders.is_empty();
@@ -675,6 +675,16 @@ impl Ctx<'_> {
                 link,
             }),
         ))
+    }
+
+    /// Whether M is a mount of D: by its device number, which of a btrfs
+    /// mount is no device's, so that by its source (a seed device has the
+    /// label of the btrfs built on it).
+    fn mounts_it(&self, sys: &Sys, m: &Mount, d: &Dev) -> bool {
+        m.devno == d.b.devno
+            || m.fstype == "btrfs"
+                && m.source.starts_with("/dev/")
+                && self.resolve(sys, &m.source).as_deref() == Some(d.b.name.as_str())
     }
 
     /// Whether LOWER is under UPPER: one of its holders, theirs, and so on.
@@ -2305,6 +2315,7 @@ fn warn_unmounted(
     sections: &[&[Value]],
     sources: &[BackupSource],
     fstab: &[(&mounts::FstabEntry, Option<String>)],
+    seeds: &BTreeMap<String, btrfs::Built>,
 ) {
     use crate::load::unbacked::FILLED;
     let st = |v: &Value, path: &[&str]| v.at(path).and_then(Value::as_str).map(str::to_string);
@@ -2346,12 +2357,19 @@ fn warn_unmounted(
     };
     let name = |x: &Value| st(x, &["name"]).unwrap_or_default();
     // The filesystems a mounted (or backed-up) device has: a btrfs of
-    // several devices is mounted by one of them.
-    let covered: Vec<String> = all
+    // several devices is mounted by one of them, and shows the files on the
+    // seeds it is built on.
+    let mut covered: Vec<String> = all
         .iter()
         .filter(|x| mounted(x) || source_devs.contains(&name(x).as_str()))
         .filter_map(|x| st(x, &["content", "uuid"]))
         .collect();
+    let under: Vec<String> = covered
+        .iter()
+        .filter_map(|u| seeds.get(u))
+        .flat_map(|b| b.seeds.iter().map(|s| s.uuid.clone()))
+        .collect();
+    covered.extend(under);
     for x in all.iter().copied() {
         let Some(ty) = st(x, &["content", "type"]).filter(|t| FILLED.contains(&t.as_str())) else {
             continue;
@@ -3496,7 +3514,9 @@ pub fn build_with(
             sys.warn(format!("ostree: {why}, so backup_sources has no `/`, storage.physical_root is null and boot.ostree read {}", crate::ostree::SYSROOT));
         }
     }
-    warn_unmounted(sys, &[&disks, &md, &dm], &sources, &fstab_resolved);
+    let seeds = built_on_seeds(sys, &ctx);
+    warn_seeds(sys, &ctx, &seeds);
+    warn_unmounted(sys, &[&disks, &md, &dm], &sources, &fstab_resolved, &seeds);
     warn_unbuildable(sys, &[&disks, &md, &dm], &luks_headers);
     let crypttab: Value = match sys.read("/etc/crypttab") {
         Some(t) => Value::Arr(
@@ -3617,6 +3637,7 @@ pub fn build_with(
     let btrfs = btrfs_json(
         sys,
         &ctx,
+        &seeds,
         &known,
         steamos
             .as_ref()

@@ -2060,7 +2060,7 @@ lists every one.
 | `layout_inconsistent` | sizes.rs; other/haiku.rs `layout_problems` (2026-12-23): a Haiku dump by an older bko-holt, which misnumbered the partitions of a disk with an empty entry before a used one in its table, where which of them is Haiku's own can't be told (any other such dump load renumbers, with a note) | `dev` | report |
 | `fit_refused` | fit.rs `one` (about 50 refusal sites) | `disk`, `target`, `reason` (`other_family`, `no_table`, `no_partition`, `tied`, `logical`, `moves_bytes`, `fat_start`, `mbr_reach`, `table_too_small`, `inodes`, `xfs_ag`, `kept_luks_header`, `swap`, `member` (an md or ZFS member), `multi_device` (btrfs), `fs_unsupported`, `raw_partition` (a raw GPT partition, crate::rawpart: its size is exact), `no_usage`, `other`); an unknown or `other` reason shows the text | another disk |
 | `fit_over_pct` | fit.rs `one` | `disk`, `target`, `needed_pct`, `given_pct` | a second plan with the needed percentage |
-| `data_wont_fit` | fit.rs `data_fits` (new figures) | `disk`, `target`, `dev`, `mount`, `used_bytes`, `margin_bytes`, `needed_bytes`, `most_bytes` | another disk |
+| `data_wont_fit` | fit.rs `data_fits` (new figures); seeds.rs `btrfs_seeds` (2026-12-24): a btrfs with fewer devices here than it had, no `--fit` asked for | `disk`, `target`, `dev`, `mount`, `used_bytes`, `margin_bytes`, `needed_bytes`, `most_bytes` | another disk |
 | `data_unknown` | fit.rs `data_fits` | `disk`, `dev` | another disk (where the space used comes from) |
 | `key_needed` | new, `--json` only (cryptsetup, GELI, bioctl with no key); ZFS's existing one | `name`, `group`, `kind` | Passphrases |
 | `kept_header_key_needed` | commands.rs `luks_keep_header` | `name` | Passphrases, "the passphrase this disk had" |
@@ -2146,7 +2146,9 @@ written; plan and status list them), `not_restored` (`device`, `what`:
 KDE Linux, Tiny Hat, Puppy, EasyOS or Ubuntu Core; `mount`, fstab's mount
 point, where it has a line: format makes it anew and the restore puts
 nothing in it, since no backup of files has its files; an LV's is still
-`other`; load/unbacked.rs), and `other` (among them, audit B5's
+`other`; load/unbacked.rs; or, since 2026-12-24, `btrfs_seed`, a btrfs's
+seed device, made one of its ordinary devices, all its files restored:
+load/seeds.rs), and `other` (among them, audit B5's
 WARNING notes on BIOS boot code a restore doesn't write back: a disk that
 boots by BIOS too, GRUB in a partition behind another MBR's code, a hybrid
 MBR, a Puppy booted by BIOS; layload.md, "BIOS boot code that isn't
@@ -2878,6 +2880,25 @@ them, as an aligned mkfs.fat makes it; one that isn't keeps its count:
 its heads, with the sectors per track load chose before.  A dump without
 them (older), or with a zero: as before (`fat_geometry`).
 Both are compared by HoltTest's judge, like the other FAT fields.
+
+### A btrfs on seed devices (2026-12-24)
+
+`btrfstune -S 1 A` makes a btrfs a seed; `btrfs device add B` on its mount
+then makes a new one, with a UUID of its own, whose devices are both.  Its
+`storage.btrfs` entry has `seeds`, absent where there are none: each one's
+`devid` in it, the `uuid` of the btrfs it is of, and its `device` (null
+where the dump hasn't got it, or has two).  A seed under a seed is listed
+too.  `devices` stays those with the entry's own UUID, and the seed keeps
+its own entry, so an older load does as it did.  A seed's content has
+`seeding: true` (its superblock's flag).  Where the kernel has the btrfs
+mounted, sysfs says it (`devinfo/N/fsid`, from Linux 5.17; before, the
+names in `devices/`); mounted nowhere, its chunk tree does (`btrfs
+inspect-internal dump-tree`), and gives its `allocation_profiles` as well.
+One line of `warnings` says it, and what no backup has: what was changed or
+deleted of the seed's since.
+
+load's layout (`load/seeds.rs` `merged`) has the seed's devices in the
+entry's `devices`, and what they were in `merged_seeds`.
 
 ### Schema
 

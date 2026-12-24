@@ -1267,6 +1267,7 @@ pub fn build(layout: &Layout, opts: &Options, mapping: &Mapping) -> Built {
     }
     b.btrfs_plans();
     b.btrfs_twin_problems();
+    b.btrfs_seeds();
     b.qubes_note();
     b.qubes_problems();
     b.unread_problems();
@@ -7661,7 +7662,7 @@ impl Builder<'_> {
     /// md array, which fill what they are on (mdadm gets no --size), as much
     /// bigger than the layout says as that makes them; and any other as the
     /// layout says, which `--fit` may have grown.
-    fn bytes_here(&self, src: &str, depth: usize) -> Option<u64> {
+    pub(crate) fn bytes_here(&self, src: &str, depth: usize) -> Option<u64> {
         let targets = &self.names.mapping.target_bytes;
         if let Some(&(_, b)) = targets.iter().find(|(d, _)| d == src) {
             return Some(b);
@@ -7882,6 +7883,7 @@ impl Builder<'_> {
                         .find(|f| s(f, "uuid").as_deref() == Some(uuid.as_str()))
                         .cloned()
                         .unwrap_or(Value::Null);
+                    let fs = self.btrfs_made(fs, &c);
                     let mut members: Vec<(u64, String, Option<Value>)> = vec![];
                     for m in fs
                         .get("devices")

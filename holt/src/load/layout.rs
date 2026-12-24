@@ -399,7 +399,7 @@ fn pv_on_md_member(v: &mut Value) {
 
 impl Layout {
     /// Checks the document is a dump `load` can read, and reads its disks.
-    pub fn from_json(v: Value) -> Result<Self, String> {
+    pub fn from_json(mut v: Value) -> Result<Self, String> {
         let format = v.get("format").and_then(Value::as_str).unwrap_or("");
         if format == "backotter-system" {
             // A stick's system.json: the dump is inside it (open question 8).
@@ -460,6 +460,7 @@ impl Layout {
         if v.get("privileged").and_then(Value::as_bool) == Some(false) {
             return Err("the dump wasn't made as root, so it has udev's view of the disks only; dump again as root".into());
         }
+        super::seeds::merged(&mut v);
         let mut disks = Vec::new();
         for d in v
             .at(&["storage", "disks"])

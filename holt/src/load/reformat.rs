@@ -929,6 +929,18 @@ fn validate_entry<'a>(
             ),
         ));
     }
+    // One on a seed that stays by itself, or with a device missing: its
+    // files may not fit its own device, which only the btrfs's plan counts.
+    if from == "btrfs" && super::seeds::short(&fs, content) {
+        return Err(refused(
+            "multi_device",
+            Some(mount),
+            Some(to),
+            format!(
+                "{what}: btrfs {uuid} was on more devices than {src}, or built on a seed device; --reformat takes a btrfs on one"
+            ),
+        ));
+    }
     Ok(Named {
         entry,
         src,

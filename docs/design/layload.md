@@ -1552,7 +1552,20 @@ Never the stick's defaults: every feature on or off as the source had it.
 - **btrfs**: `mkfs.btrfs -O` with each of the nine features mkfs.btrfs can
   choose, on (`F`) or off (`^F`); `--mixed` if the source had mixed block
   groups; `--csum`; node and sector size; data and metadata profiles from
-  `allocation_profiles`.
+  `allocation_profiles`.  One built on seed devices is made as one
+  ordinary btrfs on all the devices it had, the seeds' too, with its own
+  UUID (`load/seeds.rs`; the dump's `seeds`, holt-json.md, "A btrfs on
+  seed devices"): the backup has its files as mounted, not which device
+  each was on, so no seed comes back.  A seed stays a btrfs of its own
+  where the source mounted it itself, an fstab line or the boot
+  configuration names it, more than one btrfs is built on it, or it isn't
+  all in the dump.  The btrfs built on it then has only its own devices,
+  as has one that counts more devices than the dump lists (an older dump
+  of a seed, or a device that was missing): the plan says so, and refuses
+  before anything is wiped (`data_wont_fit`) when its files, and 5% or
+  mkfs.btrfs's own first chunks beside them, don't fit there.  A profile
+  that takes more devices than are left is made as mkfs.btrfs makes it on
+  one (data single, metadata dup), and the plan says that too.
 - **F2FS**: `mkfs.f2fs -O` with the source's features mkfs.f2fs can set.
   It can't be asked to leave one off (`-O` has no `^`), so a later
   f2fs-tools default would slip through: the read-back is its only guard.

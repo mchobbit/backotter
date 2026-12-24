@@ -647,7 +647,15 @@ impl Builder<'_> {
                     .filter(|x| x != src),
             );
         }
-        if source_devices(self.layout).iter().any(|x| devs.contains(x)) {
+        // A seed device that stays by itself: the backup of what is built on
+        // it has its files, and `btrfs_seeds` says what it is made as.
+        let on_it = uuid
+            .filter(|_| ty == "btrfs")
+            .map_or_else(Vec::new, |u| super::seeds::built_on(&self.layout.v, &u));
+        if source_devices(self.layout)
+            .iter()
+            .any(|x| devs.contains(x) || on_it.contains(x))
+        {
             return None;
         }
         let mounted = devs

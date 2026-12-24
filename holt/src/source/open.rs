@@ -4595,8 +4595,11 @@ impl<'a> Opener<'a> {
     ) -> R<BTreeMap<String, String>> {
         let said = self.luks_said(crypttab, mapped)?;
         let names = self.names_by(&said, false)?;
-        let seen = |l: &LuksOpen| Some((l.uuid.clone(), said.called(&l.uuid)?));
-        let seen: BTreeMap<_, _> = self.luks_open.iter().filter_map(seen).collect();
+        let seen = |l: &LuksOpen| {
+            let name = said.called(&l.uuid).unwrap_or_else(|| l.own.clone());
+            (l.uuid.clone(), name)
+        };
+        let seen: BTreeMap<_, _> = self.luks_open.iter().map(seen).collect();
         // (What is on an encrypted /boot is read on the second pass only.)
         let before = self.names_seen.get_or_insert_with(|| seen.clone());
         if *before != seen || self.mixed(&said, &names) {

@@ -7293,7 +7293,10 @@ fn a_name_that_the_second_reading_takes_back_stops_the_open() {
         let menu = format!("\tlinux /vmlinuz {line} root=/dev/mapper/cryptroot\n");
         two_luks_with(&files, &[], &[("grub/grub.cfg", &menu)])
     };
-    assert_eq!(open("quiet"), Ok("cryptroot, old, data, luks-L4".into()));
+    let want = Ok("cryptroot, old, data, luks-L4".into());
+    assert_eq!(open("quiet"), want);
+    // (That L4 is `luks-UUID` is nothing new.)
+    assert_eq!(open(&format!("rd.luks.name={L4}=luks-{L4}")), want);
     let got = open(&format!("rd.luks.name={L4}=cryptroot"));
     assert_eq!(got.unwrap_err().0, "names_differ");
 }

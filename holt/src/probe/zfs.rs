@@ -27,6 +27,27 @@ pub fn label_offsets(size: u64) -> Vec<u64> {
     vec![0, LABEL_SIZE, psize - 2 * LABEL_SIZE, psize - LABEL_SIZE]
 }
 
+/// The labels of pool POOL (its GUID) on a device, wherever they are: whether
+/// each is one of the two at its start, and the GUID of the vdev that it says
+/// the device is.  ZFS takes a device by any of them, `probe` by those at the
+/// start alone; mke2fs leaves the two at the end.
+pub(crate) fn labels_of(src: &dyn ByteSource, pool: u64) -> Vec<(bool, u64)> {
+    let offsets = label_offsets(src.size()).into_iter().enumerate();
+    let labels = offsets.filter_map(|(i, off)| {
+        let v = unpack(&src.read_at(off + NVLIST_OFFSET, NVLIST_SIZE)).ok()?;
+        let of = |k: &str| v.get(k).and_then(Value::as_u64);
+        (of("pool_guid") == Some(pool)).then_some((i < 2, of("guid")?))
+    });
+    labels.collect()
+}
+
+/// What zeroes the two labels at the end of the device DEV of SIZE bytes.
+pub(crate) fn zero_end_labels(dev: &str, size: u64) -> String {
+    let labels = size / LABEL_SIZE;
+    let first = labels.saturating_sub(2);
+    format!("dd if=/dev/zero of={dev} bs=256K seek={first} count=2")
+}
+
 pub fn probe(src: &dyn ByteSource) -> Option<Content> {
     let mut valid = 0;
     let mut front = false;
@@ -529,6 +550,31 @@ mod tests {
         // An unaligned size is rounded down to a label boundary first.
         assert_eq!(label_offsets(size + 1000)[3], size - (256 << 10));
         assert_eq!(label_offsets(512 << 10), vec![0]);
+    }
+
+    /// What mke2fs leaves, the two labels at the end, `labels_of` finds and
+    /// `probe` doesn't; and those are what `zero_end_labels` zeroes, also on a
+    /// device that isn't a whole number of labels.
+    #[test]
+    fn labels_at_the_end_alone() {
+        let pool = cfg().get("pool_guid").and_then(Value::as_u64).unwrap();
+        let vdev = cfg().get("guid").and_then(Value::as_u64).unwrap();
+        let mut b = pack::vdev(4 << 20, &cfg());
+        let both = |front| [(front, vdev); 2];
+        let all = labels_of(&MemSource(b.clone()), pool);
+        assert_eq!(all, [both(true), both(false)].concat());
+        b[..512 << 10].fill(0);
+        let src = MemSource(b);
+        assert!(probe(&src).is_none());
+        assert_eq!(labels_of(&src, pool), both(false));
+        assert_eq!(labels_of(&src, pool + 1), []);
+        for size in [4u64 << 20, (4 << 20) + 1000] {
+            let first = label_offsets(size)[2] / LABEL_SIZE;
+            assert_eq!(
+                zero_end_labels("/dev/sdk1", size),
+                format!("dd if=/dev/zero of=/dev/sdk1 bs=256K seek={first} count=2")
+            );
+        }
     }
 
     #[test]

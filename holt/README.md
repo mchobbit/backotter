@@ -368,7 +368,10 @@ hand, then `--only boot`.
   it at first (or back it up another way, where a backup of the system
   hasn't a pool's files or `load` can't make it there again), leave its
   disks out, or clear its labels, each only where nothing is lost by it
-  (`src/report/zfs.rs` `idle_pool_warnings`).
+  (`src/report/zfs.rs` `idle_pool_warnings`).  A device that the pool lost
+  and that holds something else now may still have its labels at the end
+  (`mke2fs` leaves them there): imported, the pool would take it back and
+  write over that, so what is there is to be saved first.
 - `storage.btrfs`: per filesystem its devices, allocation profiles,
   features, subvolumes (read-only flag and properties), the default
   subvolume, and quotas with their qgroups.  A top level that is mounted,

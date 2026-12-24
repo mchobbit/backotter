@@ -36,6 +36,7 @@ use std::fmt::Write as _;
 
 mod boot;
 mod in_place;
+mod lost_halves;
 mod net;
 
 /// The plan's notes that a filesystem comes back with nothing in it

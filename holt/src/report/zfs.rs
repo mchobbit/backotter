@@ -4,6 +4,7 @@
 
 use super::Ctx;
 use crate::blockdev::BlockDev;
+use crate::bytes::{ByteSource, FileSource, OffsetSource};
 use crate::json::{Obj, Value};
 use crate::other::Family;
 use crate::probe::Content;
@@ -684,7 +685,9 @@ fn stale_pool_warnings(sys: &Sys, label_pools: &[Value], tools: &Value) {
 ///   tree, or has no more than its own filesystems: no dump of that has a
 ///   pool's files (`in_vain`).
 /// - A device that it lost is to be detached once it is imported (`lost`):
-///   load would make the pool on what is there now.
+///   load would make the pool on what is there now.  Not before what that
+///   holds is saved, where it still has the pool's labels (`remade`): ZFS
+///   takes it back by those, and writes there.
 /// - Neither import a pool nor clear its labels where a device of it is in
 ///   use for something else (`reused`) or may hold something else
 ///   (`other_signature`), before that is saved: both write there.
@@ -772,6 +775,16 @@ struct Here<'a> {
     all: Vec<BlockDev>,
 }
 
+/// A device that a pool has lost, and that still has its labels
+/// (`Here::remade`).
+struct Remade {
+    dev: String,
+    /// In bytes.
+    size: u64,
+    /// What it holds now, where that shows.
+    now: Option<String>,
+}
+
 impl Here<'_> {
     /// The warning of pool P of the labels.
     fn idle_pool(&self, p: &Value) -> String {
@@ -833,6 +846,7 @@ impl Here<'_> {
     /// The ways out for pool P, whose devices ON, on DISKS, nothing uses.
     fn ways_out(&self, p: &Value, on: &[&str], disks: &[String]) -> Vec<String> {
         let mut ways = Vec::new();
+        let mut it = "it";
         let other = on.iter().find_map(|n| Some((n, self.other_signature(n)?)));
         if let Some((n, t)) = other {
             ways.push(format!(
@@ -850,13 +864,18 @@ impl Here<'_> {
             ));
         } else {
             let caution = self.caution(p, on);
+            let remade = self.remade(p);
             let after = if other.is_some() || caution.is_some() {
                 "otherwise, "
             } else {
                 ""
             };
             ways.extend(caution);
+            if !remade.is_empty() {
+                it = "the pool";
+            }
             ways.push(match self.in_vain(on) {
+                _ if !remade.is_empty() => format!("{after}{}", self.not_yet(&remade)),
                 None => format!("{after}{}", self.import(p)),
                 Some(why) => {
                     let want = if p.get_u64("state") == Some(2) {
@@ -869,7 +888,7 @@ impl Here<'_> {
             });
         }
         ways.push(match self.without(disks) {
-            Ok(how) => format!("to leave it out, {how}"),
+            Ok(how) => format!("to leave {it} out, {how}"),
             Err(why) => {
                 let why = if why.is_empty() {
                     why
@@ -958,9 +977,9 @@ impl Here<'_> {
 
     /// The devices that pool P's labels name but that aren't here, each by its
     /// GUID and whether `zpool detach` takes it, being one of a mirror (or in
-    /// place of another): put to another use (`reused`), or broken.  None
-    /// where this run leaves out a disk, which may have it.
-    fn lost(&self, p: &Value) -> Vec<(u64, bool)> {
+    /// place of another): put to another use (`reused`), or broken, or on a
+    /// disk that this run leaves out.
+    fn absent(&self, p: &Value) -> Vec<(u64, bool)> {
         fn leaves(v: &Value, detach: bool, out: &mut Vec<(u64, bool)>) {
             let kids = v.arr_at(&["children"]);
             for k in kids {
@@ -973,7 +992,7 @@ impl Here<'_> {
         }
         let of = |n: &&str| self.content(n)?.get_str("vdev_guid")?.parse().ok();
         let here: Option<Vec<u64>> = members(p).iter().map(of).collect();
-        let Some(here) = here.filter(|_| self.left_out().is_empty()) else {
+        let Some(here) = here else {
             return Vec::new();
         };
         let mut out = Vec::new();
@@ -982,6 +1001,157 @@ impl Here<'_> {
         }
         out.retain(|(g, _)| !here.contains(g));
         out
+    }
+
+    /// Those that pool P has lost: `absent`, but none where this run leaves
+    /// out a disk, which may have it.
+    fn lost(&self, p: &Value) -> Vec<(u64, bool)> {
+        if self.left_out().is_empty() {
+            self.absent(p)
+        } else {
+            Vec::new()
+        }
+    }
+
+    /// The `absent` devices of pool P that hold something else now but still
+    /// have the pool's labels, at their end where the dump doesn't look
+    /// (probe/zfs.rs), or on a disk that this run leaves out.
+    fn remade(&self, p: &Value) -> Vec<Remade> {
+        let absent = self.absent(p);
+        let pool = crate::load::commands::guid_text(p.get("pool_guid"));
+        let Some(pool) = pool.and_then(|g| g.parse().ok()) else {
+            return Vec::new();
+        };
+        if absent.is_empty() {
+            return Vec::new();
+        }
+        let mut found = Vec::new();
+        self.each_device(&mut |name, src| {
+            let mut labels = crate::probe::zfs::labels_of(src, pool);
+            labels.retain(|(_, g)| absent.iter().any(|(a, _)| a == g));
+            if labels.is_empty() {
+                return;
+            }
+            let others = crate::probe::probe_all(src).into_iter();
+            let now = others.filter(|c| c.kind != "zfs_member").map(|c| {
+                let label = c.label.filter(|l| !l.is_empty());
+                let label = label.map_or_else(String::new, |l| format!(" {l:?}"));
+                format!("{}{label}", c.kind)
+            });
+            let parts = self.all.iter().any(|b| b.parent.as_deref() == Some(name))
+                || self
+                    .dev(name)
+                    .is_some_and(|d| !d.arr_at(&["partitions"]).is_empty());
+            let now = now.reduce(|a, b| format!("{a}, {b}"));
+            let remade = Remade {
+                dev: name.to_string(),
+                size: src.size(),
+                now: now.or_else(|| parts.then(|| "partitions".to_string())),
+            };
+            // One with its labels at the start, and nothing else, is whole.
+            let whole = labels.iter().any(|(front, _)| *front) && remade.now.is_none();
+            found.push((remade, whole));
+        });
+        // (A disk ends where its last partition does: that has the labels.)
+        let names: Vec<&str> = found.iter().map(|(r, _)| r.dev.as_str()).collect();
+        let top = self.top(&names);
+        let in_disk = |n: &str| {
+            let d = self.dev(n).into_iter();
+            let mut parts = d.flat_map(|d| d.arr_at(&["partitions"]));
+            parts.any(|q| q.get_str("name").is_some_and(|q| names.contains(&q)))
+        };
+        let keep = |(r, whole): &(Remade, bool)| {
+            let n = r.dev.as_str();
+            !whole && top.contains(&n) && !in_disk(n)
+        };
+        let keep: Vec<bool> = found.iter().map(keep).collect();
+        let found = found.into_iter().zip(keep);
+        found.filter_map(|((r, _), k)| k.then_some(r)).collect()
+    }
+
+    /// Calls F with each device here that may be one of a pool, by its name:
+    /// of Linux each block device, those that this run leaves out too, else
+    /// the dump's disks and their partitions.
+    fn each_device(&self, f: &mut dyn FnMut(&str, &dyn ByteSource)) {
+        if !self.sys.privileged {
+            return;
+        }
+        for b in &self.all {
+            // (ZFS takes none that is smaller.  What can't be read was said.)
+            if b.size_bytes >= 64 << 20 {
+                if let Ok(src) = FileSource::open(&self.sys.p(&b.dev_path())) {
+                    f(&b.name, &src);
+                }
+            }
+        }
+        if self.fam.is_none() {
+            return;
+        }
+        for d in self.v.arr_at(&["storage", "disks"]) {
+            let (Some(name), Some(path)) = (d.get_str("name"), d.get_str("path")) else {
+                continue;
+            };
+            let size = d.get_u64("size_bytes").unwrap_or(0);
+            let Ok(src) = FileSource::open_sized(&self.sys.p(path), size) else {
+                continue;
+            };
+            f(name, &src);
+            for q in d.arr_at(&["partitions"]) {
+                let of = |k: &str| q.get_u64(k);
+                if let (Some(name), Some(start), Some(len)) =
+                    (q.get_str("name"), of("start_bytes"), of("size_bytes"))
+                {
+                    let inner = &src;
+                    f(name, &OffsetSource { inner, start, len });
+                }
+            }
+        }
+    }
+
+    /// What to do before a pool is imported that has lost these, `remade`.
+    /// Once their labels are cleared the next dump says how to import it.
+    fn not_yet(&self, remade: &[Remade]) -> String {
+        let named: Vec<String> = remade.iter().map(|r| self.named(&r.dev)).collect();
+        let devs: Vec<&str> = remade.iter().map(|r| r.dev.as_str()).collect();
+        let now: Vec<String> = remade
+            .iter()
+            .map(|r| {
+                let n = &r.dev;
+                let at = self.dev(n).map_or(&[][..], |d| d.arr_at(&["mounted_at"]));
+                let at: Vec<&str> = at.iter().filter_map(Value::as_str).collect();
+                let at = if at.is_empty() {
+                    String::new()
+                } else {
+                    format!(", mounted at {}", at.join(", "))
+                };
+                match &r.now {
+                    Some(now) => format!("{n} holds {now} now{at}"),
+                    None => format!("{n} may hold something else now"),
+                }
+            })
+            .collect();
+        let (were, have, hold) = if remade.len() == 1 {
+            ("was a device", "has", "holds")
+        } else {
+            ("were devices", "have", "hold")
+        };
+        // (An older wipefs leaves what ZFS goes by, at the end too.)
+        let clear = if self.fam.is_none() && !self.sys.installed("zpool") {
+            let how = |r: &Remade| {
+                let dev = self.node(&r.dev);
+                let ends = crate::probe::zfs::zero_end_labels(&dev, r.size);
+                format!("`wipefs -a {dev} && dd if=/dev/zero of={dev} bs=1M count=1 && {ends}`")
+            };
+            let how: Vec<String> = remade.iter().map(how).collect();
+            how.join(", ")
+        } else {
+            self.clear(&devs)
+        };
+        let (named, devs) = (named.join(", "), devs.join(", "));
+        format!(
+            "{named} {were} of this pool too and still {have} its labels, but {}: don't import the pool yet, here or elsewhere, as ZFS would take {devs} back by them and write over that; save what {devs} {hold} first, then clear them ({clear}; a new filesystem alone leaves them there), make {devs} anew, then dump again, which says what to do about the pool",
+            now.join(", ")
+        )
     }
 
     /// How to have pool P in the next backup, its datasets hiding nothing of

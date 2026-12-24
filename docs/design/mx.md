@@ -3,14 +3,18 @@
 **2026-12-24: written, not run yet.** On `os/mx`:
 `testvm/realworld/mx-bootstrap.sh`, its rehearsal `mx-bootstrap-qemu.sh`,
 their unit tests (`testvm/test2/tests/test_mx_bootstrap.py`) and the janitor
-row. No VM has run them. The rehearsal comes next, then the A100.
+row. No VM has run them. Both went through a dry run on Bigfoot, with
+stand-ins for QEMU, SSH and every command of the image. That tests the order
+of the steps and the checks' own logic, not that MX installs or boots. The
+rehearsal comes next, then the A100.
 
 MX Linux 25.4 "Infinity", Xfce x64, of 20 December 2026, is Debian 13.8 with
 sysvinit as its default init. The script installs it on the A100 from the
 rescue stick, as MX's own installer does when a person picks "Regular install
 using the entire disk" and "Encrypt" on a UEFI machine, and moves the slider
-to 27 %. That installer is minstall (gazelle-installer 26.11mx25, package `mx-installer`). Secure Boot is
-off on the A100. This is an OS branch (`os/mx`, docs/os-branches.md).
+to 27 %. That installer is minstall (gazelle-installer 26.11mx25, package
+`mx-installer`). Secure Boot is off on the A100. This is an OS branch
+(`os/mx`, docs/os-branches.md).
 
 ## The layout: two LUKS volumes, the slider at 27 %
 
@@ -279,8 +283,9 @@ umask is 0002: files it made in the 25.3 system are 0664.
   the installer's modes.
 - No `hwclock --hctosys`, and no zram swap on the rescue during the install.
 - `/etc/hosts`, fstab, timezone and adjtime are 0644, the modes they have in
-  the image. 25.3's were 0664, probably because its live session had written
-  them again.
+  the image. 25.3's were 0664, probably in its image already: its
+  `/etc/adduser.conf`, which no step of the installer writes, was 0664 too,
+  with the image's date.
 - The time zone is Europe/Paris and the user is `tester`, as in the other
   bootstraps. tester's random password is in `/root/tester-password` (600) and
   is printed nowhere.

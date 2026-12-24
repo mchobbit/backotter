@@ -868,7 +868,7 @@ live sfdisk -d "$DISK" | grep '^/dev/'
 for p in "$ROOTP" "$HOMEP"; do
     echo "$p: $(live cryptsetup luksDump "$p" | awk '$1 ~ /^(Version|UUID|PBKDF|Memory|Cipher|Key):$/ && !seen[$1]++ { printf "%s ", $0 }' | tr -s '[:space:]' ' ')"
 done
-findmnt -rno TARGET,SOURCE,FSTYPE,OPTIONS -R "$T" | grep -E ' (ext4|vfat) ' | sed "s|^$T|/|; s|^//|/|"
+findmnt -rno TARGET,SOURCE,FSTYPE,OPTIONS -R "$T" | grep -E ' (ext4|vfat) ' | sed "s|^$T|/|; s|^//|/|" || true
 grep -v '^#' "$T/etc/fstab"
 cat "$T/etc/crypttab"
 echo "/sbin/init: $(readlink "$T/usr/sbin/init")"

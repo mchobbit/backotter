@@ -44,6 +44,12 @@ UEFI = set("aerynos alpinebsd debian13-stack fedora44-raid fedora44-uefi freebsd
            "ubuntu26-uefi ubuntu26-zfs endeavouros endeavouros-grub manjaro ubuntu26-luks kinoite44 chimera-uefi "
            "chimera-zfs gentoo gentoo-systemd cachyos-zfs anduinos2 neon24 garuda biglinux vanilla3 oi2610 pikaos4 pikaos4-luks proxmox9 proxmox9-mirror microos aeon ubuntu24-uefi ubuntu24-luks solus49 elementary8 elementary8-luks void-zbm void-zbm-enc freebsd15-geli-ufs".split())
 PLATS = words.PLATS
+# The checkout's files copied from the real tree; the last two are drive.py's host table.  No cell's
+# key may take one in whole: its golden would break with the next commit that edits the file
+# (test_world_real.py).
+REAL = ("testvm/stictest1/drive.py", "testvm/stictest1/README.md", "testvm/compare/affected.sh",
+        "testvm/holttest1d/ram-sizes.tsv", "testvm/test2/classes.json", "testvm/test2/estimates.tsv",
+        "testvm/hosts.json", "testvm/test2/t2lib/hosts.py")
 UEFI.add("slackware15-uefi")
 NEW_GUESTS = set("endeavouros endeavouros-grub manjaro ubuntu26-luks chimera kinoite44 fedora44-raid ubuntu26-raid rocky10-raid5 freebsd15-mirror "
                  "omnios60 omnios60-mirror chimera-uefi chimera-zfs gentoo gentoo-systemd cachyos-zfs anduinos2 neon24 garuda biglinux vanilla3 oi2610 oi2610-bios pikaos4 pikaos4-luks proxmox9 proxmox9-mirror microos aeon ubuntu24-uefi ubuntu24-luks solus49 elementary8 elementary8-luks hardenedbsd15-zfs void-zbm void-zbm-enc freebsd15-geli-bios freebsd15-geli-ufs slackware15 slackware15-uefi".split())
@@ -329,9 +335,7 @@ class World:
     def make_repo(self):
         r = self.repo
         git(r, "init", "-q", "-b", "main")
-        for rel in ("testvm/stictest1/drive.py", "testvm/stictest1/README.md", "testvm/compare/affected.sh",
-                    "testvm/holttest1d/ram-sizes.tsv", "testvm/test2/classes.json", "testvm/test2/estimates.tsv",
-                    "testvm/hosts.json", "testvm/test2/t2lib/hosts.py"):   # the last two: drive.py's host table
+        for rel in REAL:
             os.makedirs(os.path.dirname(os.path.join(r, rel)), exist_ok=True)
             shutil.copy(os.path.join(WT, rel), os.path.join(r, rel))
         for g in self.stic:
@@ -556,7 +560,7 @@ class World:
              "loop:sparse": {"part": "slow", "per_host": True, "one_per_class": ["small"], "bins": ["linux"],
                              "harness": ["testvm/test2/gate/loop.sh", "testvm/compare/rt-common.sh"],
                              "judge": ["testvm/compare/verdict.py"], "host": ["kernel"]},
-             "selftest": {"part": "fast", "pin": "mac", "harness": ["testvm/test2/classes.json"]}}
+             "selftest": {"part": "fast", "pin": "mac", "harness": ["testvm/test2/gate/baseline.json"]}}
         return {"v": 1, "family": "gate", "entries": e}
 
     # --- BKO_GIT ---

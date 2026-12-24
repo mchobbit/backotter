@@ -1,7 +1,7 @@
 """What the ledger must say before a cell that ran nothing gets a PASS row, and when a FAIL is open: the one
 rule (README, "How a plan decides").  plan.py asks it what is due, run.derived_rows what may be written.  No I/O."""
 
-from . import copies
+from . import DEFAULT_HOSTS, copies
 
 OWN_FAILS = ("stic", "holt")            # the families whose own FAIL stands whatever changed since
 DECISIVE_KINDS = ("run", "carried", "class")
@@ -27,13 +27,33 @@ def counting(ctx, also=lambda r: False):
     return f
 
 
+def away(ctx):
+    """The farm's hosts that CTX has no facts of (--hosts, or no answer): what their keys are now isn't known."""
+    return tuple(h for h in DEFAULT_HOSTS if h not in ctx.facts)
+
+
+def as_ran(inputs, ran):
+    """INPUTS with the plumbing and the host versions of RAN, the row of a run.  No key has them, so a row for a cell that
+    ran nothing says the ones that its PASS ran with, never today's: the next plan sees then that they changed since."""
+    x = ran.get("inputs") or {}
+    soft = {n: y for n, y in (inputs.get("soft") or {}).items() if ":" in n}       # (its guest's are its own)
+    return dict(inputs, plumbing=x.get("plumbing") or {},
+                soft=dict(soft, **{n: y for n, y in (x.get("soft") or {}).items() if ":" not in n}))
+
+
+def ran_on(r):
+    """The host that row R's plumbing and host versions are of; None for a derived row that doesn't say."""
+    return r.get("host") if r.get("kind") == "run" else (r.get("extra") or {}).get("ran_on")
+
+
 def value(r, k):
     return ((r.get("inputs") or {}).get(k[0]) or {}).get(k[1])
 
 
 def has(r, want):
-    """Whether R's inputs are WANT's, {(group, name): value}, None for one it hasn't (a #digest R doesn't record is not asked)."""
-    return all(value(r, k) == x or "#" in k[1] and value(r, k) is None for k, x in want.items())
+    """Whether R's inputs are WANT's, {(group, name): value}, None for one it hasn't (a binary's #digest that R doesn't
+    record is not asked; a guest's own limits.json#GUEST is: a mate hasn't it, and vouches for no change of it)."""
+    return all(value(r, k) == x or k[1].endswith("#digest") and value(r, k) is None for k, x in want.items())
 
 
 class Voucher:
@@ -51,10 +71,11 @@ class Voucher:
 
 class Evidence:
     """The rows of BY_CELL {cell: [row]}.  VALID(row): counting()'s; OWN_FAIL(cell, row): whether a FAIL that counts is
-    the cell's own at any key (plan.own_fail); ANY_KEY(cell): whether such a FAIL stands there whatever changed since."""
+    the cell's own at any key (plan.own_fail); ANY_KEY(cell): whether such a FAIL stands there whatever changed since;
+    AWAY: away()'s hosts."""
 
-    def __init__(self, by_cell, valid, own_fail, any_key=lambda c: c.split(":", 1)[0] in OWN_FAILS):
-        self.by_cell, self.valid, self.own_fail, self.any_key = by_cell, valid, own_fail, any_key
+    def __init__(self, by_cell, valid, own_fail, any_key=lambda c: c.split(":", 1)[0] in OWN_FAILS, away=()):
+        self.by_cell, self.valid, self.own_fail, self.any_key, self.away = by_cell, valid, own_fail, any_key, away
         self._rows = {}
 
     def rows(self, cell):
@@ -76,6 +97,9 @@ class Evidence:
             self._rows[cell] = out, unc
         return self._rows[cell]
 
+    def decisive(self, cell):
+        return [r for r in self.rows(cell)[0] if r.get("kind") in DECISIVE_KINDS and r.get("verdict") in DECISIVE_VERDICTS]
+
     def passes(self, cell):
         """CELL's PASSes by runs of its own that count, newest first."""
         return [r for r in self.rows(cell)[0] if r.get("kind") == "run" and r.get("verdict") == "PASS"]
@@ -89,7 +113,7 @@ class Evidence:
         and with one that is gone."""
         old = [p for p in self.passes(cell) if when(p) < when(r)]
         return all(any((value(p, k) is None) == (a is None) for p in old)
-                   for k, (a, b) in moved.items() if (a is None) != (b is None) and "#" not in k[1])
+                   for k, (a, b) in moved.items() if (a is None) != (b is None) and not k[1].endswith("#digest"))
 
     def standing(self, cell, keys):
         """(CELL's rows that decide at KEYS {host: key}, its open FAILs), newest first and by key.
@@ -99,7 +123,7 @@ class Evidence:
         that one host of a class runs, is at any key until a run of the cell's own passes: a class or carried PASS ran
         nothing here, and a PASS of its own from before the FAIL answers it only at the key that the FAIL's host has now (the
         change that failed there is gone again).  own_fail says which FAILs count at their own key alone."""
-        rows = [r for r in self.rows(cell)[0] if r.get("kind") in DECISIVE_KINDS and r.get("verdict") in DECISIVE_VERDICTS]
+        rows = self.decisive(cell)
         at, since = [r for r in rows if r.get("key") in set(keys.values())], []
         P = next((r for r in self.rows(cell)[0] if r.get("verdict") == "PASS"), None)
 
@@ -127,31 +151,48 @@ class Evidence:
     def open_fails(self, cell, keys):
         return self.standing(cell, keys)[1]
 
+    def elsewhere(self, cell, keys):
+        """CELL's open FAILs on the hosts AWAY, none of them at one of KEYS: the newest result there.  As the key that such a
+        host has now isn't known, no PASS here answers it, and no run here can."""
+        last = (next((r for r in self.decisive(cell) if r.get("host") == h), None) for h in self.away)
+        return [r for r in last if r is not None and r["verdict"] in FAILS and r.get("key") not in keys.values()]
+
     def against(self, cell, keys, moved):
-        """An open FAIL of CELL's own that speaks against the change MOVED {(group, name): (old, new, what is the same as
+        """An open FAIL of CELL's that speaks against the change MOVED {(group, name): (old, new, what is the same as
         new)} of a class mate's, or None: it ran with a new input that CELL has passed without, whatever it passed with
         since, and none of its inputs there has changed again."""
-        for r in self.open_fails(cell, keys):
+        for r in self.open_fails(cell, keys) + self.elsewhere(cell, keys):
             old = [p for p in self.passes(cell) if when(p) < when(r)]
-            if self.valid(r)[1] and self.own_fail(cell, r) and all(value(r, k) in (None,) + ab for k, ab in moved.items()) \
+            if all(value(r, k) in (None,) + ab for k, ab in moved.items()) \
                     and any(value(r, k) in ab[1:] and any(value(p, k) not in ab[1:] for p in old) for k, ab in moved.items()):
                 return r
         return None
 
-    def lacking(self, vouchers):
-        """({cell: the PASS by which it vouches}, [(cell, why it doesn't, voucher)])."""
-        got, no = {}, []
+    def lacking(self, vouchers, seen=None):
+        """({cell: the PASS by which it vouches, which only a FAIL on a host AWAY may still keep from it}, [(cell, why it
+        doesn't, voucher)]).  SEEN {cell: (verdict, its row's id)}, what didn't pass in the run that has just ended, only
+        takes away: such a cell vouches for nothing, and a mate's FAIL whose row isn't here yet had the change."""
+        got, no, seen = {}, [], seen or {}
+
+        def said(r):
+            return f"{r['verdict']} {r.get('id')}"
         for vo in vouchers:
             for cell, keys in (vo.cells or {}).items():
                 bad = self.open_fails(cell, keys)
                 r = None if bad else next((r for r in self.passes(cell) if (not vo.at_key or r.get("key") in keys.values())
                                            and has(r, vo.want) and (vo.mates is None or self.made(cell, vo.moved, r))), None)
                 if r is None:
-                    no.append((cell, f"{bad[0]['verdict']} {bad[0].get('id')}" if bad else "no PASS that counts with it", vo))
-                else:
-                    got[cell] = r
+                    no.append((cell, said(bad[0]) if bad else "no PASS that counts with it", vo))
+                    continue
+                got[cell] = r
+                bad = [f for f in self.elsewhere(cell, keys) if has(f, vo.want)]
+                if bad or cell in seen:
+                    no.append((cell, f"{said(bad[0])} on {bad[0]['host']}, which isn't in this run" if bad else
+                               f"{seen[cell][0]} in this run", vo))
             for cell, keys in (vo.mates or {}).items():
-                r = self.against(cell, keys, vo.moved)
+                r, (verdict, rid) = self.against(cell, keys, vo.moved), seen.get(cell, (None, None))
                 if r is not None:
-                    no.append((cell, f"{r['verdict']} {r.get('id')}", vo))
+                    no.append((cell, said(r), vo))
+                elif verdict in FAILS and all(x.get("id") != rid for x in self.by_cell.get(cell, ())):
+                    no.append((cell, f"{verdict} in this run", vo))
         return got, no

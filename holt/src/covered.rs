@@ -977,9 +977,9 @@ fn disks_of(all: &[BlockDev], name: &str) -> Vec<String> {
 /// it, in the entries of its mounts, also where its files are read at another
 /// place: load restores it from there.  Of two mounts at one place each entry
 /// has it, null for one that is seen, so that load needn't guess which was on
-/// top; and so has one that load would take for hidden without it.  MOUNTS are
-/// those of `storage.mounts`, in its order, of ALL the system's.  None for what
-/// the dump is refused for (OWN).
+/// top; and so has one that load would take for hidden without it.  `RECORDED` is
+/// there in any case.  MOUNTS are those of `storage.mounts`, in its order, of
+/// ALL the system's.  None for what the dump is refused for (OWN).
 pub(crate) fn warn(
     sys: &Sys,
     all: &[Mount],
@@ -1005,9 +1005,9 @@ pub(crate) fn warn(
             _ => {}
         }
     }
-    // (Where nothing is recorded, load goes by the order of the mounts, and by
-    // their sizes.  The backup sources that it takes for hidden were seen:
-    // `mount --move` brought one there, or only the rescue stick's /run hid it.)
+    // (Without `RECORDED`, load goes by the order of the mounts, and by their
+    // sizes.  The backup sources that it takes for hidden were seen: `mount
+    // --move` brought one there, or only the rescue stick's /run hid it.)
     if record.is_empty() {
         let seen = crate::load::elsewhere::taken_for_hidden(v).into_iter();
         record.extend(seen.map(|i| (i, Value::Null)));
@@ -1017,6 +1017,20 @@ pub(crate) fn warn(
             entries[i].put("covered_by", by);
         }
     }
+    if let Some(storage) = v.at_mut(&["storage"]) {
+        storage.put(RECORDED, true);
+    }
+}
+
+/// In `storage`, true: the dump has looked for hidden mounts (`warn`), so that
+/// one without `covered_by` wasn't hidden, or nothing of it is lost.
+pub(crate) const RECORDED: &str = "covered_by_recorded";
+
+/// Whether V is a dump from before `covered_by` was recorded: it doesn't tell
+/// whether any of its mounts was hidden.
+pub(crate) fn is_older(v: &Value) -> bool {
+    let mut entries = v.arr_at(&["storage", "mounts"]).iter();
+    v.at(&["storage", RECORDED]).is_none() && entries.all(|e| e.get("covered_by").is_none())
 }
 
 /// How many of ENTRIES (`storage.mounts`) are mounted at each place.
@@ -1139,9 +1153,8 @@ impl Hidden {
             return Self::default();
         }
         let entries = v.arr_at(&["storage", "mounts"]);
-        let told = entries.iter().any(|e| e.get("covered_by").is_some());
         let places = places(entries);
-        let guessed = !told && places.values().any(|n| *n > 1);
+        let guessed = is_older(v) && places.values().any(|n| *n > 1);
         let found = if guessed {
             let all = by_order(entries);
             let mounts: Vec<&Mount> = all.iter().collect();

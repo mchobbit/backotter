@@ -1214,6 +1214,30 @@ fn a_shares_size_leaves_nothing_open_in_an_older_dump() {
     assert_eq!(last_notes(&planned(&older)), says);
 }
 
+/// `/` is never taken for hidden, whatever sizes an older dump has for it and for a
+/// second mount of its filesystem.
+#[test]
+fn the_root_isnt_taken_for_hidden() {
+    let t = machine();
+    let mut v = unrecorded(&dump_with(
+        &t,
+        &(String::new(), &[('r', "/", "/mnt/chroot")]),
+    ));
+    for_mounts(&mut v, |e| {
+        let is_root = e
+            .iter()
+            .any(|(k, x)| k == "target" && x.as_str() == Some("/"));
+        let size = if is_root { 2_u64 } else { 60 } << 20;
+        e.push(("size_bytes".into(), Value::from(size)));
+        e.push(("used_bytes".into(), Value::from(1_u64 << 20)));
+    });
+    let none: [usize; 0] = [];
+    assert_eq!(crate::load::elsewhere::taken_for_hidden(&v), none);
+    let b = planned(&v);
+    assert_eq!(places(&b), ["sdq1 "], "{:#?}", b.notes);
+    assert!(moved_notes(&b).is_empty(), "{:#?}", b.notes);
+}
+
 /// What the backup has of one filesystem, or of a share, goes onto another that
 /// the restore makes, and nothing else says so: a WARNING does.
 #[test]

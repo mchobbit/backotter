@@ -1,14 +1,17 @@
 # MX Linux 25.4 on the A100 (BackShot1)
 
-**2026-12-24: rehearsed in QEMU, every step of it passed. The A100 is next.**
+**2026-12-25: rehearsed in QEMU, every step of it passed. The A100 is next.**
 The first run failed on two faults of BackShot1's own checks. Both are fixed,
 and the second half passed when it ran again (see "Rehearsal"). HoltTest1 is
-open: its guest hasn't been built yet (see "HoltTest"). On `os/mx`:
+open: its guest is built, and the first run, mxl1, failed on the comparison of
+the files alone. Two of the three causes were the harness's and are fixed. The
+third, three file modes, is the user's to decide (see "Run mxl1"). On `os/mx`:
 `testvm/realworld/mx-bootstrap.sh`, its rehearsal `mx-bootstrap-qemu.sh`, the
 guest's builder `testvm/make-mx.sh`, their unit tests
 (`testvm/test2/tests/test_mx_bootstrap.py`), BackShot1's two fixes
 (`test_bs1_mx.py`, `test_bs1_manifest.py`), console-boot.py's new prompt
-(`test_console_boot.py`) and the janitor row.
+(`test_console_boot.py`), vm-mount's and ht1.sh's parts for the guest
+(`test_ht1_mx.py`) and the janitor row.
 
 MX Linux 25.4 "Infinity", Xfce x64, of 20 December 2026, is Debian 13.8 with
 sysvinit as its default init. The script installs it on the A100 from the
@@ -497,9 +500,9 @@ DISK_DIR, on the SSD, about 35 GB: LUKS leaves nothing sparse.
 `testvm/make-mx.sh` builds a guest of MX 25.4 with this layout for HoltTest1.
 It is private: not registered (`classes.json`, `rebuild-one.sh`) and not
 published. The farm's own `mx25` is MX 25.3 on a BIOS disk without LUKS.
-**Neither the build nor HoltTest1 has run yet.** Tried so far, on Bigfoot: the
-unit tests, among them a whole build with stand-ins for the VMs, and a dry run
-of the rehearsal's guest mode.
+**Built on chopin on 2026-12-25, at the first try:** the install took 345 s,
+every check is `ok`, and the disk is 8.2 GiB (`/bkoscratch/mx-wt/vms/mx254luks`).
+HoltTest1 hasn't passed yet; see "Run mxl1".
 
 The guest is installed by the rehearsal's first half (`MX_GUEST=mx254luks`,
 set only by make-mx.sh): the rescue boot with its refusals and checks, then
@@ -550,11 +553,64 @@ There is one prompt per boot. The volume of /home opens with the copy in
 root's keyring. If more than 60 s pass before that, sysvinit asks for it too,
 on the same port, and console-boot.py answers again.
 
+### Run mxl1 (2026-12-25, chopin)
+
+With `tools-merged/bko-holt` (76092fbf7056). Both boots, the health checks, the
+boot state and the comparison of the dumps passed. fsmeta, which compares the
+files, had 7 differences, from three causes.
+
+**/home wasn't in it (2 of the 7).** fstab calls /home's volume
+`/dev/mapper/luks-UUID`. vm-mount opens each LUKS partition under a name of its
+own and didn't look in crypttab, so it left /home out: of the backup, and of
+the records of both sides. Only its logs said so. The atime and mtime of `home`
+were those of the empty directory under the mount. Without them the run could
+have passed with /home untested. Now, for this guest:
+
+- vm-mount finds the volume through the guest's crypttab.
+- It fails when any mount of fstab's isn't there. The run then fails at the
+  backup or at the verify.
+- ht1.sh counts the paths under `home/tester` in both records. None in either
+  is a FAIL.
+
+No registered guest is concerned (looked up on 2026-12-25). Those with LUKS
+name /home and the like by the file system's UUID (`debian14`), as a logical
+volume, or by the volume that / is on, and vm-mount knows all three; or the
+second volume is swap (`linuxlite82`). In the 59 other runs kept on chopin that
+can be compared, the backup had every mount of the source's dump but one:
+MicroOS binds /etc onto itself, so nothing is missing there.
+
+**The ESP was read an hour off (2 of the 7).** At boot sysvinit's `hwclock`
+gives MX's kernel the time zone, here Paris. FAT has local times, so load
+mounts the ESP with `time_offset=60`, as the source's kernel read it. chopin
+reads it as UTC, on both sides. So `EFI/debian` and its `grub.cfg` came out
+3600 s newer. Under systemd the kernel's zone stays UTC and nothing shows. Now
+vm-mount gets load's option for this guest, from the source's dump, as GNOME
+OS's does. BackShot1 backs up the running system, so its comparison was right.
+
+**Three modes, still open (3 of the 7).** In `/boot/grub/x86_64-efi`,
+`core.efi`, `grub.efi` and `load.cfg` are 0664 on the source and 0644 on the
+restored disk. This is what load really writes: its boot stage runs
+grub-install again, under umask 022, and that makes the three anew. The source
+has 0664 because the bootstrap sets MX's installer's umask, 0002, which is
+probably the live user's (`pam_umask`, `USERGROUPS_ENAB`). 25.3 on the A100,
+installed by that installer, had the same three. `grubenv` is 0664 too, but it
+comes from the backup and keeps its mode. bs1-manifest expects exactly this
+change, on any system (since commit 062dfadbe of 2026-12-23; seen with MX 25.3
+and Zorin 18). ht1.sh's judge.py expects it nowhere. A fix in holt would give
+the three the source's modes after grub-install. It would change what a restore
+writes, so it is the user's decision. **Until then run mxl2 should end with
+`FAIL fsmeta: DIFF mode: 3` and no other FAIL.**
+
+vm-mount's and ht1.sh's lines for this are in blocks marked
+`# t2-only: mx254luks`, switched on by the guest's name, and re-key no
+registered cell. Without the markers, vm-mount's alone would re-key 100 cells
+each of HoltTest2 and GuestTest2, and `stic:qubes43`; ht1.sh's 121 of
+HoltTest2. If the guest is ever registered, these markers have to go as well.
+
 ### The commands
 
 From Bigfoot, `H` as above. The branch goes to the host first, by the
-`git archive` line above. The build, about 10 minutes going by the rehearsal's
-times (install 160 s, a boot 56 s):
+`git archive` line above. The build, which took 7 minutes and is done:
 
 ```
 ssh "$H" 'mkdir -p /mnt/bko-ram/mx-wt /bkoscratch/mx-wt/vms && cd ~/backotter-work && WEAR_TAG=mx:guest \
@@ -568,37 +624,36 @@ It is over when `make-mx.log` ends with `Done:` or a `make-mx:` line. After a
 failure, `vms/mx254luks/failed-TIME/` has the logs and screens. To build
 again, move the directory aside.
 
-HoltTest1. ht1.sh reads a guest only from `~/backotter-work/vms/GUEST/`, so a
-link is enough:
+HoltTest1, about 7 minutes. ht1.sh reads a guest only from
+`~/backotter-work/vms/GUEST/`, so a link is enough:
 
 ```
 ssh "$H" 'test -e ~/backotter-work/vms/mx254luks || ln -sn /bkoscratch/mx-wt/vms/mx254luks ~/backotter-work/vms/mx254luks
-  cd ~/backotter-work && WEAR_TAG=ht1:mxl1:mx254luks HT_PORT=2698 HT_NO_T2_ROW=1 HT_HOLT=/bkoscratch/mx-wt/tools/bko-holt \
-    setsid -f ./cmp-run.sh --reserve 20 5 sudo -E ~/backotter-work/mx-wt/testvm/holttest1d/ht1.sh mx254luks mxl1 \
-    >/bkoscratch/mx-wt/ht1-mxl1.log 2>&1 </dev/null'
-ssh "$H" 'tail -n 1 /bkoscratch/holttest1d/mxl1/mx254luks/report.txt'
+  cd ~/backotter-work && WEAR_TAG=ht1:mxl2:mx254luks HT_PORT=2698 HT_NO_T2_ROW=1 HT_HOLT=/bkoscratch/mx-wt/tools-merged/bko-holt \
+    setsid -f ./cmp-run.sh --reserve 18 4 sudo -E ~/backotter-work/mx-wt/testvm/holttest1d/ht1.sh mx254luks mxl2 \
+    >/bkoscratch/mx-wt/ht1-mxl2.log 2>&1 </dev/null'
+ssh "$H" 'grep -E "^FAIL|home/tester|^RESULT" /bkoscratch/holttest1d/mxl2/mx254luks/report.txt'
 ```
 
 - **8 10 for the build**, as for the rehearsal: the stick's copy and the drive
   with the ISO in TMPDIR, about 5 GB, and an 8 GiB guest. The disk is in
   WORK_DIR, on the SSD.
-- **20 5 for HoltTest1 is an estimate.** `mx25` peaked at 13.1 GiB of RAM
-  disk and 3.0 GiB of memory. This guest adds the 3 GiB swap file and about
-  1.4 GiB of inode tables and journals: encrypted, so none of it is sparse.
-  1.10 x 17.5 + 0.25, rounded up, is 20. It has 4 GiB of RAM, not 2, and
-  LUKS2's argon2id takes up to 1 GiB, hence 5. The big hosts' limit is about
-  29 and 23, so it fits on chopin. The run's peak replaces the figure.
+- **18 4 for HoltTest1** comes from mxl1: 15.4 GiB of RAM disk and 2.6 GiB of
+  memory at the peak. 1.10 x 15.4 + 0.25, rounded up, is 18. /home's own files
+  add next to nothing (5 MiB on the A100 with 25.3).
 - `HT_NO_T2_ROW=1`: no row in the host's Test2 ledger, since no cell has this
   guest.
 - `HT_PORT` is a free by-hand port. 2690 to 2697 are in other documents.
-- `HT_HOLT` is this branch's `bko-holt`, built for the rehearsal; the promoted
-  one is of 17 December. The build made after `origin/main` was merged is
-  `/bkoscratch/mx-wt/tools-merged/bko-holt`. Name that one to test what the
-  branch has now.
+- `HT_HOLT` is this branch's `bko-holt`, built after `origin/main` was merged;
+  the promoted one is of 17 December.
 
-### What to read after a PASS
+### What to read after a run
 
-- `report.txt`, then `logs/fsjudge.txt` with its `boot stage` lines: update-grub
+- `report.txt`: the line with `home/tester` has the number of paths in both
+  records. 25.3 on the A100 had 343 under /home.
+- `logs/backup-mount.log` and `logs/verify-mount.log`: four mounts, no
+  `skipping`.
+- `logs/fsjudge.txt` with its `boot stage` lines: update-grub
   and grub-install rewrite /boot/grub, and the initramfs is remade.
 - `logs/judge.txt`: the key slots' argon2 cost, and crypttab with
   `keyscript=decrypt_keyctl` for both volumes.
@@ -607,10 +662,10 @@ ssh "$H" 'tail -n 1 /bkoscratch/holttest1d/mxl1/mx254luks/report.txt'
 - Both boots came through `\EFI\MX\shimx64.efi`, from the guest's own store.
 - `logs/source-bootstate.txt` against the `down` lines in the guest's
   `check-boot.txt`, then `logs/restored-bootstate.txt`. This one matters. See
-  below.
+  below. In mxl1 all three had the same 15.
 
 Remove the link when done. The records stay in
-`/bkoscratch/holttest1d/mxl1/mx254luks/`.
+`/bkoscratch/holttest1d/RUN/mx254luks/`. Keep mxl1's.
 
 **A blind spot in ht1.sh, on MX only.** ht1.sh asks each init script for its
 status once `rc` is done. It looks for a process named `/etc/init.d/rc`, which
@@ -647,19 +702,19 @@ Only after the user says so, on the serial the user confirms
 
 ## Unverified assumptions
 
-1. At the first boot, before adopt, `cryptdisks-early` runs within the 60 s
-   that decrypt_keyctl keeps the passphrase, so it is asked for once. The
-   rehearsal types blindly and more than once, so it can't show this. The
-   check boot of mx254luks will: it counts the prompts on the serial port.
-2. The A100's NVMe reports a discard granularity, so crypttab gets `discard`.
+1. The A100's NVMe reports a discard granularity, so crypttab gets `discard`.
    It did for 25.3, and QEMU's does.
-3. The installer's own `minstall` 26.11 does what the source at `4eaded38`
+2. The installer's own `minstall` 26.11 does what the source at `4eaded38`
    does in every step. Only three values were checked in the binary.
-4. en_US gives the 12-hour clock: Qt's en_US `timeFormat()` starts with "h".
-5. The A100 shows the rescue between 12.25 and 20.25 GiB of RAM, so the swap
+3. en_US gives the 12-hour clock: Qt's en_US `timeFormat()` starts with "h".
+4. The A100 shows the rescue between 12.25 and 20.25 GiB of RAM, so the swap
    file is 4096 MiB. 25.3's was.
-6. For the guest: `plymouth.enable=0` really sends the prompt to ttyS0. It is
-   read from MX's initramfs scripts, not yet seen.
+
+Shown by the guest (2026-12-25), at its check boot and at both boots of mxl1:
+
+- The passphrase is asked for once a boot. `cryptdisks-early` opens /home's
+  volume within the 60 s that decrypt_keyctl keeps it.
+- `plymouth.enable=0` sends the prompt to ttyS0, in decrypt_keyctl's words.
 
 Shown by the rehearsal (2026-12-24):
 

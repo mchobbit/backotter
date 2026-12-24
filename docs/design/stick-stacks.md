@@ -617,10 +617,14 @@ Review fixes (2026-12-08, after f676ca61's two reviews):
   was found, has fstab's name for `/`.  Where fstab has a tag there, it
   is called as crypttab has it by a tag, then as the configuration has
   (grub's defaults, /etc/kernel/cmdline, /etc/default/limine), then an
-  entry or Limine's line that boots it, and a comment last.  Such a line
+  entry or Limine's line that boots it, then crypttab by /dev/sda2, and
+  a comment last.  Such a line
   has its UUID, or is `cryptdevice=` or `cryptroot=` with any tag or
   path of its, as these open no other volume: the kernel numbers
   /dev/sda2 as it finds the disks, on the stick maybe in another order.
+  `rd.luks.uuid=` and `luks.uuid=` open a volume and don't name it: by
+  them it is `luks-<UUID>`, unless crypttab, by /dev/sda2 too, or a line
+  with its UUID has a name for it.
   No other volume gets that name, whatever crypttab or an old entry has.
   Another is called as crypttab has it, else as the configuration has.
   An entry may be old, or another system's: its name counts only where

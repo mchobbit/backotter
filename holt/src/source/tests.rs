@@ -1044,6 +1044,21 @@ fn luks_lvm_opens_reopens_under_crypttab_names_and_closes() {
     assert_eq!((c, d.get_bool("nothing_open")), (0, Some(true)));
 }
 
+/// The name that the volume of the Void Handbook's full disk encryption is
+/// opened under: crypttab has it by the kernel's name, with a key file, and
+/// the command line in FILE opens it by `rd.luks.uuid=`.
+pub(crate) fn void_handbook_name(file: &str) -> String {
+    let line = format!("GRUB_CMDLINE_LINUX_DEFAULT=\"rd.lvm.vg=vg0 rd.luks.uuid={L1}\"\n");
+    let tab = "dm_crypt-0   /dev/vda3   /boot/volume.key   luks\n";
+    let files = [("etc/crypttab", tab), (file, &line)];
+    let f = luks_lvm().content("/dev/mapper/vg0-root", &files);
+    let (c, v) = open(&f, &opts(&["QM001"], &[("any", "/run/k")]));
+    ok_or_show(c, &v, &f);
+    let opened = v.get_arr("opened").unwrap();
+    let luks = opened.iter().find(|o| o.get_str("kind") == Some("luks"));
+    luks.unwrap().get_str("name").unwrap().to_string()
+}
+
 /// QA 24: fstab may write a mount point with slashes and dots the kernel's
 /// mount table never has (`/boot/`).  It is mounted, named and unmounted
 /// as any other, at the close and when the open stops after it.
@@ -6582,6 +6597,15 @@ const L3: &str = "3b2c3d4e-0000-4000-8000-00000000000c";
 /// fstab, which mounts that one once more.  A third volume, L3 on vdb3, is
 /// there if a file has its UUID, and its name comes last.
 fn two_luks(files: &[(&str, &str)], esp: &[(&str, &str)]) -> String {
+    two_luks_with(files, esp, &[]).unwrap_or_else(|e| e.0)
+}
+
+/// `two_luks`, with THEIRS on the filesystem in L2; a refusal's text too.
+fn two_luks_with(
+    files: &[(&str, &str)],
+    esp: &[(&str, &str)],
+    theirs: &[(&str, &str)],
+) -> Result<String, (String, String)> {
     let third = files.iter().chain(esp).any(|(_, t)| t.contains(L3));
     let disks = lsblk_key(&["/dev/vda", "/dev/vdb"]);
     let luks = |dev: &str, uuid: &str| {
@@ -6613,6 +6637,7 @@ fn two_luks(files: &[(&str, &str)], esp: &[(&str, &str)]) -> String {
             vec![Effect::Answer(disks.clone(), Out::text(&bare))],
         )
         .content("/dev/vda2", &[("theirs", "")])
+        .content("/dev/vda2", theirs)
         .content("/dev/vdb3", &[("new", "")])
         .content(
             "/dev/vdb2",
@@ -6662,7 +6687,7 @@ fn two_luks(files: &[(&str, &str)], esp: &[(&str, &str)]) -> String {
     }
     let (c, v) = open(&f, &opts(&["vda", "vdb"], &[("any", "/run/k")]));
     if c != 0 {
-        return refusal(&v).0;
+        return Err(refusal(&v));
     }
     let named = |dev: &str| {
         let opened = v.get_arr("opened").unwrap();
@@ -6677,7 +6702,7 @@ fn two_luks(files: &[(&str, &str)], esp: &[(&str, &str)]) -> String {
     assert_eq!(c, 0);
     all_closed(&f, &["/dev/vda", "/dev/vdb"]);
     let names = names.replace(L1, "L1").replace(L2, "L2");
-    names.replace(L3, "L3")
+    Ok(names.replace(L3, "L3"))
 }
 
 /// `two_luks`' fstab where the root's mapping is `données`, as the
@@ -7347,6 +7372,49 @@ fn a_leftover_cryptdevice_line_renames_no_volume_that_is_luks_uuid() {
     // Or another line of fstab has it so.
     let fstab = format!("{fstab}/dev/mapper/luks-{L1} /srv/vol ext4 defaults 0 2\n");
     assert_eq!(two_luks(&[grub, ("etc/fstab", &fstab)], &[]), same);
+}
+
+#[test]
+fn rd_luks_uuid_gives_no_name_against_crypttab_s() {
+    // It says that a volume is opened, not what it is called: crypttab has
+    // that, by the kernel's names, and no other line.
+    let none = Vec::<String>::new();
+    let fstab = "UUID=R1 / ext4 defaults 0 1\nUUID=E1 /efi vfat defaults 0 2\n/dev/mapper/data /srv/data ext4 defaults 0 2\n";
+    let tab = "cryptroot /dev/vdb2 none luks\ndata /dev/vda2 none luks\n";
+    let files = [("etc/fstab", fstab), ("etc/crypttab", tab)];
+    for key in ["rd.luks.uuid=", "luks.uuid=", "rd.luks.uuid=luks-"] {
+        let ways = old_beside_own("quiet", &format!("{key}{L1} {key}{L2}"));
+        assert_eq!(ways_not_as("cryptroot, data", &files, &ways), none);
+    }
+    // grub.cfg is on an encrypted /boot, which is read once that is open
+    // under crypttab's name for it.
+    let boot = "UUID=R1 / ext4 defaults 0 1\nUUID=E1 /efi vfat defaults 0 2\n/dev/mapper/data /boot ext4 defaults 0 2\n";
+    let files = [("etc/fstab", boot), files[1], ("boot/.k", "")];
+    let menu = format!("\tlinux /vmlinuz root=UUID=R1 rd.luks.uuid={L1}\n");
+    let got = two_luks_with(&files, &[], &[("grub/grub.cfg", &menu)]);
+    assert_eq!(got, Ok("cryptroot, data".into()));
+    // Nor against another live line's, but against a comment's.
+    let fstab = fstab.replace("/dev/mapper/data", "UUID=D2");
+    let grub = format!(
+        "#GRUB_CMDLINE_LINUX=\"rd.luks.name={L1}=old\"\nGRUB_CMDLINE_LINUX=\"rd.luks.uuid={L1}\"\n"
+    );
+    let files = [("etc/fstab", fstab.as_str()), ("etc/default/grub", &grub)];
+    let entry = |name: &str| format!("options rd.luks.name={L1}={name} root=UUID=R1\n");
+    let by = |entry: &str, tab: &str| {
+        let with = [files[0], files[1], ("etc/crypttab", tab)];
+        two_luks(&with, &[("loader/entries/arch.conf", entry)])
+    };
+    assert_eq!(by(&entry("cryptroot"), ""), "cryptroot, luks-L2");
+    assert_eq!(by("", ""), "luks-L1, luks-L2");
+    // crypttab's may be of another, which is /dev/vdb2 there: crypttab has
+    // that by its UUID as well, or fstab mounts it, and not as `/`.
+    let tab = "data /dev/vdb2 none luks\n";
+    let l2 = format!("data UUID={L2} none luks\n");
+    assert_eq!(by("", &format!("{tab}{l2}")), "luks-L1, data");
+    assert_eq!(by(&entry("data"), &l2), "luks-L1, data");
+    let fstab = fstab.replace("UUID=D2", "/dev/mapper/data");
+    let with = [("etc/fstab", &*fstab), files[1], ("etc/crypttab", tab)];
+    assert_eq!(two_luks(&with, &[]), "fstab_device_missing");
 }
 
 #[test]

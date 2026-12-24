@@ -4690,10 +4690,10 @@ impl<'a> Opener<'a> {
 
     /// The names that the kernel command line LINE gives the LUKS volume L on
     /// DEV, which `/` is on: by its UUID; by another tag or a link that only
-    /// it has, and `luks-UUID`, if LINE opens it as that; by what may be
-    /// another's too.
-    fn line_names(&self, said: &Said, line: &str, l: &LuksOpen, dev: &Dev) -> [Vec<String>; 3] {
-        let mut out = [Vec::new(), Vec::new(), Vec::new()];
+    /// it has, and `luks-UUID`, if its `root=` is that; by what may be
+    /// another's too; and `luks-UUID`, if LINE opens it without a name.
+    fn line_names(&self, said: &Said, line: &str, l: &LuksOpen, dev: &Dev) -> [Vec<String>; 4] {
+        let mut out = [Vec::new(), Vec::new(), Vec::new(), Vec::new()];
         for (uuid, name) in parse::cmdline_luks_names(line) {
             if uuid == l.uuid {
                 out[0].push(name);
@@ -4712,8 +4712,11 @@ impl<'a> Opener<'a> {
                 out[2].push(name);
             }
         }
-        if line.contains(&Self::node(&l.own)) || parse::cmdline_luks_unnamed(line, &l.uuid) {
+        if line.contains(&Self::node(&l.own)) {
             out[1].push(l.own.clone());
+        }
+        if parse::cmdline_luks_unnamed(line, &l.uuid) {
+            out[3].push(l.own.clone());
         }
         out.map(|mut names| {
             names.retain(|n| Self::usable(n));
@@ -4727,24 +4730,29 @@ impl<'a> Opener<'a> {
     /// and the configuration's by L's UUID; `luks-UUID`, if fstab uses it;
     /// what crypttab (by a kernel's name) or the first of the files has, if a
     /// command line has it too, and the configuration's by another tag.  Then
-    /// a line's that crypttab has for no other volume; one that crypttab has
+    /// an entry's by L's UUID that crypttab has for no other volume.  If a
+    /// line opens L without a name, that is crypttab's, by a kernel's name,
+    /// unless fstab has it for something else, or `luks-UUID`.  Then any
+    /// line's that crypttab has for no other volume; one that crypttab has
     /// for another here, if it is the configuration's by a path, with its
     /// `root=` on it, or an entry's by a tag; and a comment's last.
     fn root_name(&self, said: &Said, l: &LuksOpen, dev: &Dev) -> Option<String> {
         let names = |t: &String| self.line_names(said, t, l, dev);
-        let ours = |lines: &[String]| -> Vec<[Vec<String>; 3]> {
+        let ours = |lines: &[String]| -> Vec<[Vec<String>; 4]> {
             let lines = lines.iter().filter(|t| self.boots(said, t));
             lines.map(names).collect()
         };
         let conf: Vec<_> = said.conf.iter().map(names).collect();
         let (entries, limine) = (ours(&said.entries), ours(&said.limine));
-        let by = |lines: &[&Vec<[Vec<String>; 3]>], how: usize| -> Vec<String> {
+        let by = |lines: &[&Vec<[Vec<String>; 4]>], how: usize| -> Vec<String> {
             let all = lines.iter().flat_map(|x| x.iter());
             all.flat_map(|names| names[how].clone()).collect()
         };
         let told = [by(&[&entries], 0), by(&[&entries, &limine], 1)].concat();
         let maybe = [by(&[&limine], 0), by(&[&conf, &entries, &limine], 2)].concat();
         let live = [told.clone(), maybe].concat();
+        let by_uuid = by(&[&entries], 0);
+        let unnamed = by(&[&conf, &entries, &limine], 3);
         let [tagged, numbered] = self.crypttab_names(said, &l.uuid);
         let first = said.first(&l.uuid);
         let own = said.waits(&l.own) && self.owns(said, l, dev, false);
@@ -4758,12 +4766,18 @@ impl<'a> Opener<'a> {
         // be L's.
         let away = |n: &&String| !self.gone(said, n).iter().all(|d| self.may_be(d, dev));
         let free = |n: &&String| !said.maps_other(n, &l.uuid) && !away(n);
+        // What goes before the `luks-UUID` of a line that has no name for L.
+        let tab = numbered.iter().filter(|n| !said.uses(n));
+        let named = by_uuid.iter().chain(tab).filter(free);
+        let named = named.filter(|_| !unnamed.is_empty());
         let mut all = tagged
             .iter()
             .chain(&sure)
             .chain(&own)
             .chain(numbered.iter().filter(lives))
             .chain(&likely)
+            .chain(named)
+            .chain(&unnamed)
             .chain(first.iter().filter(lives))
             .chain(live.iter().chain(&numbered).filter(free))
             .chain(paths.iter().chain(&told).filter(|n| !away(n)))

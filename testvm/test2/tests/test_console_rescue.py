@@ -23,6 +23,7 @@ HERE = os.path.dirname(os.path.abspath(__file__))
 sys.path.insert(0, HERE)
 sys.path.insert(0, os.path.dirname(HERE))
 import test_console_launcher as L  # noqa: E402  (its consoles, shells and pty bridge)
+import shtools  # noqa: E402
 import test_ht1_cmp  # noqa: E402
 from t2lib import img, rows_holt  # noqa: E402
 
@@ -359,20 +360,24 @@ class ImgBoot(Guests):
     """img-boot.py, HoltTest's +img rescuer: sshd is started at the menu of an image that showed
     bko-rescue (or has none to show), and at no other, so that the cell's rescuer never answers."""
 
-    def run_img_boot(self, *boots, relay=False):
+    ANSWERED = 60
+
+    def run_img_boot(self, *boots, relay=None, quiet=1.5):
+        """(what was typed, stderr); RELAY is IMG_BOOT_RELAY's path (HT_VARIANT=rescue).  QUIET is
+        GUEST's: ANSWERED where something is to be typed, however long a busy host takes over it."""
         key = os.path.join(self.t, "k.pub")
         with open(key, "w") as f:
             f.write("ssh-" + "ed25519 AAAA t2\n")
         env = dict(os.environ)
         env.pop("IMG_BOOT_RELAY", None)
         if relay:
-            env["IMG_BOOT_RELAY"] = os.path.join(self.t, "r")
+            env["IMG_BOOT_RELAY"] = str(relay)
         r = subprocess.run([sys.executable, "-B", IMG_BOOT, os.path.join(self.t, "log"), "linux", key, "--"]
-                           + self.guest(*boots), env=env, capture_output=True, text=True, timeout=120)
+                           + self.guest(*boots, quiet=quiet), env=env, capture_output=True, text=True, timeout=120)
         return self.seen(), r.stderr
 
     def test_no_sshd_at_the_fallback_menu(self):
-        for relay in (False, True):   # (the relay: HT_VARIANT=rescue)
+        for relay in (None, shtools.sock_dir(self) / "r"):   # (TMPDIR's is too long a socket path on a Mac)
             seen, err = self.run_img_boot(("menu", FAILED), relay=relay)
             self.assertEqual(seen[-1:], ["nothing typed"], err)
             self.assertIn("img-boot: console-rescue FAIL: bko-rescue never showed its own screen, and the console put "
@@ -383,22 +388,29 @@ class ImgBoot(Guests):
         self.assertEqual(seen, ["nothing typed"], err)
         self.assertIn("img-boot: console-rescue FAIL: can't tell: ", err)
 
+    def test_a_relay_that_cant_be_made_is_said(self):
+        """In the line that ht1.sh stops waiting at (img_dead), not only as a thread's traceback."""
+        path = os.path.join(self.t, "r" * 110)
+        seen, err = self.run_img_boot(("menu", OLD), relay=path)
+        self.assertEqual(seen, ["nothing typed"], err)
+        self.assertRegex(err, rf"\Aimg-boot: console-rescue FAIL: no socket for rescue-drive\.py at {re.escape(path)}: .+; no sshd started\n\Z")
+
     def test_an_image_from_before_rt13_gets_its_sshd(self):
-        seen, err = self.run_img_boot(("menu", OLD))
+        seen, err = self.run_img_boot(("menu", OLD), quiet=self.ANSWERED)
         self.assertEqual(seen, ["sshd"], err)
         self.assertIn("note: console-rescue not checked: the console is from before RT13", err)
         self.assertNotIn("img-boot: ", err)
 
     def test_bko_rescues_first_screen_gets_it_too(self):
-        for relay in (False, True):
-            seen, err = self.run_img_boot(("rescue", KEYS), relay=relay)
+        for relay in (None, shtools.sock_dir(self) / "r"):
+            seen, err = self.run_img_boot(("rescue", KEYS), relay=relay, quiet=self.ANSWERED)
             self.assertEqual(seen[-1:], ["sshd"], err)
             self.assertNotIn("console-rescue", err)
 
     def test_a_rescuer_that_restarts(self):
         # HT_VARIANT=rescue on an older image: its old console, then a restart into the run's own.
         # Once shown is enough: a later boot's menu is answered as before.
-        seen, err = self.run_img_boot(("menu", OLD), ("rescue", KEYS), ("menu", FAILED))
+        seen, err = self.run_img_boot(("menu", OLD), ("rescue", KEYS), ("menu", FAILED), quiet=self.ANSWERED)
         self.assertEqual(seen, ["sshd"] * 3, err)
         self.assertNotIn("FAIL", err)
 

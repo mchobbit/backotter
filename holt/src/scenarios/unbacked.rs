@@ -621,7 +621,7 @@ fn what_setup_left_out_is_asked_about_whatever_it_is() {
     let its = |ty: &str| format!("sdk1: its {ty} is on /dev/vdc1 right now, and bko-backup left it out");
     let there = "sdk1: something bko-holt doesn't recognise is on /dev/vdc1 right now, where it was, and bko-backup left it out";
     let new = |what: &str| format!("/dev/vdc1: the backup doesn't have what is on /dev/vdc1 right now ({what})");
-    let unknown = new("bko-holt doesn't recognise it");
+    let unknown = "/dev/vdc1: bko-holt doesn't recognise what is on /dev/vdc1 right now, so it can't tell whether the backup has it".to_string();
     for (name, then, now, asked) in [
         ("hfsplus", hfsplus(), hfsplus(), Some(there.to_string())),
         ("xfs-emptier", xfs(1000), xfs(1001), Some(its("xfs \"data\""))),
@@ -648,6 +648,9 @@ fn what_setup_left_out_is_asked_about_whatever_it_is() {
         assert!(p[0].text.starts_with(&says), "{name}: {}", p[0].text);
         let (dev, by) = if says.starts_with("sdk1") { ("sdk1", "setup") } else { ("/dev/vdc1", "found") };
         assert!(p[0].text.contains(&format!("--accept-empty {dev} ")), "{name}: {}", p[0].text);
+        // (load makes no NTFS, and nothing on a member that nothing is on.)
+        let or = p[0].text.contains(", or the empty one that an earlier restore made there, and the restore would");
+        assert_eq!(or, ["xfs-emptier", "ext4-remade"].contains(&name), "{name}: {}", p[0].text);
         let f = |k: &str| p[0].str_field(k);
         assert_eq!((f("dev"), f("target"), f("by")), (Some(dev), Some("vdc"), Some(by)));
         for (yes, left) in [(dev, 0), ("sda1", 1)] {
@@ -1071,7 +1074,7 @@ fn what_setup_left_out_on_a_multipath_disk_is_asked_about() {
     let luks = crate::probe::luks::sample::luks2(&uuid(0x55), "");
     let data = data_ext4(1, 100);
     let it = |its: &str| Some(format!("mapper/disk1: its {its} is on /dev/vdc1 right now"));
-    let there = || Some("/dev/vdc1: the backup doesn't have what is on /dev/vdc1 right now (bko-holt doesn't recognise it)".to_string());
+    let there = || Some("/dev/vdc1: bko-holt doesn't recognise what is on /dev/vdc1 right now, so it can't tell whether the backup has it".to_string());
     // BARE: load would refuse its content, so only the mark has that.
     for (what, ids, fs, bare, asked) in [
         ("ext4", PATHS, &data, false, it("ext4 \"data\"")),

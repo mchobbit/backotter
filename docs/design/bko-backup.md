@@ -547,7 +547,9 @@ root).*  Where this section left it open:
   back up (below), in front of the partitions, in something else that is
   there, and where the backup has the bytes (an ESP's image, a raw
   partition), something was mounted, or swap had a random key and the bytes
-  are random.  Everything else is asked about, and so is what can't be told.
+  are random.  Everything else is asked about, and so is what can't be told;
+  what is in its own place, with its own UUID, and of a type that load makes
+  may be the empty one of an earlier restore, and the question says that.
   Any other target is erased as before, by its `--erase`.  A
   pool that wasn't imported and wasn't left out, only forgotten, needs
   `--accept-empty` on any disk (`zfs_not_imported`); bko-rescue asks.

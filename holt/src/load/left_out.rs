@@ -26,6 +26,7 @@ use super::commands::{Builder, ZERO_HEAD, guid_text, imported_guid, part_node};
 use super::layout::{self, Disk, Layout};
 use super::reformat::TYPES;
 use super::target::{self, System, TargetDisk};
+use super::unbacked::cant_make;
 use super::unrecognised::called;
 use super::{Options, shell_quote};
 use crate::blockdev::BlockDev;
@@ -567,13 +568,29 @@ impl<'a> Source<'a> {
             true => self.unrecognised(p, &there),
             false => self.recognised(p, &there),
         };
+        let made = |is: &Is<'_>| {
+            let its = there.iter().filter(|d| self.makes(d));
+            its.into_iter().any(|d| match is {
+                Is::It(_, dev) => *dev == d.name,
+                Is::On(_, x) => same(content(d.d), x),
+                Is::New(_) => false,
+            })
+        };
         let found = |is| Found {
             t: p.t,
             name: p.name.clone(),
             at: p.at.clone(),
+            made: made(&is),
             is,
         };
         all.into_iter().map(found).collect()
+    }
+
+    /// Whether load makes what D held anew, in the same place and with the
+    /// same UUID.  (A FAT without files, as it makes one, isn't asked about.)
+    fn makes(&self, d: &Dev<'_>) -> bool {
+        let its = d.d.get("content").filter(|c| !matches!(ty(c), "" | "vfat"));
+        its.is_some_and(|c| !cant_make(c)) && !not_made(self.layout, d.name)
     }
 
     /// What of P's content no backup has, where THERE was.
@@ -692,8 +709,12 @@ impl<'a> Source<'a> {
             all = format!("{all} and {} more", t.all.len() - NAMED);
         }
         let them = if t.all.len() > 1 { "them" } else { "it" };
+        let or = match found.iter().all(|f| f.made) {
+            true => ", or the empty one that an earlier restore made there",
+            false => "",
+        };
         let text = format!(
-            "{name}: {is}, and bko-backup left it out, so no backup has it: this may be its only copy, and the restore would erase it and bring {all} back EMPTY; copy off what it holds before restoring onto {}, or give --accept-empty {} to restore without {them}",
+            "{name}: {is}, and bko-backup left it out, so no backup has it: this may be its only copy{or}, and the restore would erase it and bring {all} back EMPTY; copy off what it holds before restoring onto {}, or give --accept-empty {} to restore without {them}",
             list(found.iter().map(|f| f.t.path())),
             shell_quote(name)
         );
@@ -722,6 +743,8 @@ struct Found<'a, 't> {
     name: String,
     at: String,
     is: Is<'a>,
+    /// An earlier restore may have made it.
+    made: bool,
 }
 
 enum Is<'a> {
@@ -1053,15 +1076,17 @@ const NAMED: usize = 5;
 
 /// The question about X, which no backup knows, at each of FOUND.
 fn new_question(found: &[&Found<'_, '_>], x: Option<&Value>) -> Problem {
-    let its = match x.map(what) {
-        None => "bko-holt can't read it".into(),
-        Some(what) if what.is_empty() => "bko-holt doesn't recognise it".into(),
-        Some(what) => what,
+    let places = list(found.iter().map(|f| f.at.clone()));
+    let it = format!("what is {places} right now");
+    let cant_tell = "so it can't tell whether the backup has it";
+    let is = match x.map(what) {
+        None => format!("bko-holt can't read {it}, {cant_tell}"),
+        Some(what) if what.is_empty() => format!("bko-holt doesn't recognise {it}, {cant_tell}"),
+        Some(what) => format!("the backup doesn't have {it} ({what})"),
     };
     let (name, t) = (&found[0].name, &found[0].t);
     let text = format!(
-        "{name}: the backup doesn't have what is {} right now ({its}): this may be its only copy, and the restore would erase it; copy off what it holds before restoring onto {}, or give --accept-empty {} to restore all the same",
-        list(found.iter().map(|f| f.at.clone())),
+        "{name}: {is}: this may be its only copy, and the restore would erase it; copy off what it holds before restoring onto {}, or give --accept-empty {} to restore all the same",
         list(found.iter().map(|f| f.t.path())),
         shell_quote(name)
     );
@@ -1867,6 +1892,83 @@ mod tests {
         }
     }
 
+    /// An earlier restore may have made what is in its own place, but not
+    /// what load doesn't make, a FAT with something on it, nor what is
+    /// somewhere else.
+    #[test]
+    fn what_an_earlier_restore_may_have_made() {
+        let ext4 = |n: u8| {
+            let mut s = crate::probe::ext::sample::image(4, 0x40, 1, "")[1024..2048].to_vec();
+            s[104..120].fill(n);
+            s
+        };
+        let id = |n: u8| {
+            let x = format!("{n:02x}");
+            [4, 2, 2, 2, 6].map(|bytes| x.repeat(bytes)).join("-")
+        };
+        let part = |n: u32, start: u32, ty: &str, id: &str, more: &str| {
+            format!(
+                r#"{{"name": "sda{n}", "number": {n}, "start_lba": {start}, "sectors": 1024, "type": "0x83",
+                    "content": {{"type": "{ty}", {id}}}{more}}}"#
+            )
+        };
+        let left = r#", "left_out": true"#;
+        let uuid = |n: u8| format!(r#""uuid": "{}""#, id(n));
+        let group = r#""vg_uuid": "Yb3kFa-0Pz1-AbCd-EfGh-IjKl-MnOp-QrStUv""#;
+        let parts = [
+            part(1, 2048, "ext4", &uuid(1), left),
+            // (With a volume that was left out.)
+            part(2, 4096, "LVM2_member", group, ""),
+            part(3, 6144, "befs", r#""uuid": null"#, left),
+            part(4, 8192, "ext4", &uuid(2), left),
+            part(5, 10240, "ext4", &uuid(3), ""),
+            part(6, 12288, "vfat", r#""uuid": "0000-0007""#, left),
+        ]
+        .join(", ");
+        let l = layout(&format!(
+            r#""disks": [{{"name": "sda", "size_bytes": 8388608, "partitions": [{parts}]}}],
+               "dm_devices": [{}],
+               "lvm": {{"volume_groups": [{{"name": "g", "physical_volumes": [{{"device": "sda2"}}]}}]}}"#,
+            dev(
+                "dm-0",
+                r#"{"type": "ntfs", "uuid": "1"}"#,
+                r#", "slaves": ["sda2"], "dm": {"vg": "g"}"#
+            )
+        ));
+        let pv = &crate::probe::lvm::sample::pv(512, 1 << 20)[..512 * 1024];
+        let befs = crate::probe::bfs::sample::image("Haiku");
+        let fat = &crate::fatfs::testimg::fat16(12288, 7, "", &[])[..1 << 16];
+        let mut img = vec![0; 8 << 20];
+        for (at, bytes) in [
+            (2050, &ext4(1)[..]),
+            (4096, pv),
+            (6144, &befs),
+            (10242, &ext4(2)),
+            (12288, fat),
+        ] {
+            img[at * 512..at * 512 + bytes.len()].copy_from_slice(bytes);
+        }
+        let (_tree, sys, t) = target(&img);
+        let source = Source::of(&l).unwrap();
+        let found = source.found(&sys, &l.disks[0], &t);
+        let made = |f: &Found<'_, '_>| (f.name.clone(), f.made);
+        assert_eq!(
+            found.iter().map(made).collect::<Vec<_>>(),
+            [
+                (2048, true),
+                (4096, true),
+                (6144, false),
+                (10240, false),
+                (12288, false)
+            ]
+            .map(|(at, made)| (format!("/dev/vda:{at}"), made))
+        );
+        // Where one of its places isn't its own, nothing of that is said.
+        let text = |its: &[&Found<'_, '_>]| source.question(&source.things[0], its).text;
+        let says = |its: &[&Found<'_, '_>]| text(its).contains("only copy, or the empty one");
+        assert!(says(&[&found[0], &found[1]]) && !says(&[&found[0], &found[3]]));
+    }
+
     /// What a disk had as a whole beside its partitions says nothing of what
     /// is in their places once the table is gone.  A file system that isn't
     /// in the backup may be all there is, as may one in such a place, or one
@@ -2139,6 +2241,7 @@ mod tests {
             name: String::new(),
             at: String::new(),
             is: Is::On(0, Value::Null),
+            made: false,
         };
         let mount = |x: &Thing<'_>| {
             let p = source.question(x, &[&found]);

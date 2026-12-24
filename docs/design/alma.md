@@ -381,13 +381,13 @@ replace the ram-sizes.tsv estimate.
 
 - judge.py's BOOT_STAGE already covers what load's EL path writes:
   dracut's images (`^boot/initramfs-…`, `var/lib/dracut`), grub2-mkconfig's
-  `/boot/grub2` and the BLS entries' options (`^boot/loader`), the ESP
-  (`^boot/efi[^/]*/EFI`; shim and GRUB come back as restored, only
-  grub.cfg is remade), `/boot`'s times and bko-holt's log, with the
-  policy's SELinux labels for what it wrote (setfiles on `/boot`,
-  `/var/log/bko-holt`, `/etc/kernel`). Not excused: a mode change (EL's
-  initramfs images are 0600, as dracut makes them), `/etc/kernel/cmdline`,
-  and `/etc/lvm/devices` (load puts it back as restored). rocky10 and
+  `/boot/grub2` and the BLS entries' options (`^boot/loader`), `/boot`'s
+  times and bko-holt's log, with the policy's SELinux labels for what it
+  wrote (setfiles on `/boot`, `/var/log/bko-holt`, `/etc/kernel`). Not
+  excused: anything on the ESP (`esp_stage`: load installs no loader
+  beside `/boot/grub2`), a mode change (EL's initramfs images are 0600,
+  as dracut makes them), `/etc/kernel/cmdline`, and `/etc/lvm/devices`
+  (load puts it back as restored). rocky10 and
   rocky10-lvm (the same EL10 dracut, grub2 and BLS) pass under these
   rules. No judge rule is planned: a judge.py change re-keys every
   HoltTest cell.

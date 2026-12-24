@@ -1289,9 +1289,12 @@ It differs from the plan above in these ways:
   - on the ESP, where load runs grub-install (`/boot/grub`): the loaders and
     `grub.cfg` in the source's own bootloader-id directory and in
     `EFI/BOOT`; where it runs `bootctl install`: systemd-boot's, the random
-    seed and `loader/keys`.  Each loader must be a copy of one in the
-    restored system (shim's, the signed GRUB's or systemd-boot's in `/usr`,
-    or grub-install's `core.efi`).  Load installs none for Fedora, Rocky,
+    seed and `loader/keys`.  Each loader must be a copy of the restored
+    system's own of that name: shim's, MokManager's, fallback's and
+    systemd-boot's in `/usr`, and as `grub*.efi` the signed GRUB there, or
+    grub-install's `core.efi` where none is installed.  `EFI/BOOT/BOOT*.EFI`
+    is shim or systemd-boot, or GRUB where the source's was or where there
+    is no shim or no signed GRUB.  Load installs none for Fedora, Rocky,
     openSUSE, AnduinOS, Limine, rEFInd, ZFSBootMenu, ELILO, Solus, NixOS or
     Guix, and never writes a second ESP: there the ESP is the source's (a
     Guix or NixOS loader in a BackShot2 case, `--drifted`, aside);

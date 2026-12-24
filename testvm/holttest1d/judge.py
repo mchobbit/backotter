@@ -689,7 +689,7 @@ def esp_stage(before, drifted=False):
     grubs = [(m, p) for m, p in found if m.group(3) == "grub"] if any(re.match(r"boot/grub/[^/]+-efi$", p) for p in before) else []
     if len({m.group(1, 2) for m, _ in grubs if m.group(2).lower() != "boot"}) > 1:
         # Another system's GRUB beside this one's, whose bytes are its own packages'.
-        made = boot_copies(before)[1]
+        made = set().union(*boot_copies(before)[1].values())
         own = [(m, p) for m, p in grubs if before[p].get("sha256") in made]
         grubs = own if any(m.group(2).lower() != "boot" for m, _ in own) else grubs
     out = []
@@ -716,8 +716,9 @@ EFI_PACKAGED = re.compile(r"(?i)^(?:(?:usr|(?:nix|gnu)/store)/(?:.*/)?[^/]+\.(?:
 
 def boot_copies(rec):
     """What the boot tools copy, in the record REC: {name below /boot/grub:
-    its packages' sha256s}, and the sha256s of the EFI binaries."""
-    grub, efi = {}, set()
+    its packages' sha256s}, and the same of the EFI binaries, by their names
+    in lower case (core.efi by its platform's directory too)."""
+    grub, efi = {}, {}
     for p, e in rec.items():
         if e.get("type") != "file":
             continue
@@ -725,8 +726,45 @@ def boot_copies(rec):
         if m:
             grub.setdefault(m.group(1) or (f"fonts/{m.group(2)}" if m.group(2) else f"locale/{m.group(3)}.mo"), set()).add(e.get("sha256"))
         elif e.get("size") and EFI_PACKAGED.match(p):
-            efi.add(e.get("sha256"))
+            efi.setdefault("/".join(p.lower().split("/")[-2 if p.startswith("boot/") else -1:]), set()).add(e.get("sha256"))
     return grub, efi
+
+
+def loader_bytes(kind, arch, efi):
+    """The sha256s the boot tools may give the loader KIND + ARCH + ".efi"
+    (shimx64.efi, systemd-bootaa64.efi) on the ESP, of boot_copies' EFI: its
+    own package's, the signed one's alone where there is one, as Debian's and
+    Ubuntu's grub-install and bootctl take it.  GRUB with no signed one is
+    the core.efi that grub-install made, beside an old shim too."""
+    own = [n for n in efi if n.startswith(f"{kind}{arch}.")]
+    signed = [n for n in own if "signed" in n]
+    if kind == "grub" and not signed:
+        own = [f"{({'x64': 'x86_64', 'aa64': 'arm64', 'ia32': 'i386'})[arch]}-efi/{f}.efi" for f in ("core", "grub")]
+    return set().union(*(efi.get(n, ()) for n in signed or own))
+
+
+def loader_holds(p, before, after, efi):
+    """Whether the loader P on the ESP has in AFTER the bytes of what its
+    name says (loader_bytes, from boot_copies(AFTER)'s EFI).  EFI/BOOT's
+    boot*.efi is systemd-boot's copy where bootctl installs it; with GRUB it
+    is shim, or GRUB itself where the source's was (Linux Lite's and Sparky's
+    installer copies GRUB there, their shim in its own directory) or where
+    grub-install lacks shim or a signed GRUB (Kali, Arch)."""
+    name, sha = p.rsplit("/", 1)[1].lower(), (after.get(p) or {}).get("sha256")
+    m = re.match(r"(.+?)(x64|aa64|ia32)\.efi$", name)
+    if not m:   # (BOOTX64.CSV)
+        return sha in efi.get(name, ())
+    kind, arch = m.groups()
+    if kind != "boot":
+        return sha in loader_bytes(kind, arch, efi)
+    there = {(x.group(3), e.get("sha256")) for q, e in before.items() for x in [ESP_LOADER.match(q)] if x and p.startswith(f"{x.group(1)}/EFI/")}
+    kinds = {k for k, _ in there}
+    if "grub" in kinds:
+        kinds.add("shim")
+        if ("grub", (before.get(p) or {}).get("sha256")) not in there and all(
+                any(n.startswith(f"{k}{arch}.") and "signed" in n for n in efi) for k in ("shim", "grub")):
+            kinds.remove("grub")
+    return any(sha in loader_bytes(k, arch, efi) for k in kinds)
 
 
 def selinux_type(e):
@@ -776,7 +814,7 @@ def boot_stage_holds(kind, p, before, after, copies):
         return a.get("size") == b.get("size") if not re.search(r"(?i)/EFI/BOOT/", p) else any(
             e.get("sha256") == a.get("sha256") for q, e in after.items() if q != p and ESP_LOADER.match(q))
     if re.search(r"/EFI/(?!Linux/)[^/]+/[^/]+\.(?i:efi|csv)$", p):
-        return a.get("sha256") in copies()[1]
+        return loader_holds(p, before, after, copies()[1])
     return True
 
 

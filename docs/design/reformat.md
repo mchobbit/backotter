@@ -422,8 +422,9 @@ fitted to main's load.  What had to change, and why:
   snapper, ostree), expecting `etc/default/limine`, `etc/cmdline.d/*`,
   `boot/refind_linux.conf` and the left-out `.snapshots/N/snapshot/*` too.
   GRUB's renewed fallback (`EFI/BOOT/BOOTX64.EFI`) was already expected
-  (`boot/efi/*`, `efi/*`), as judge.py's `BOOT_STAGE` excuses it
-  (`^boot/efi[^/]*/EFI`).
+  (`boot/efi/*`, `efi/*`), as judge.py excuses it (`esp_stage`:
+  where load runs grub-install, and with the bytes of the restored
+  system's own shim or GRUB).
 
 Not done in the port: the space check; `status` showing the leftovers; and
 a Thinkpad run of the ported code.  (judge.py's dump and fs forms were

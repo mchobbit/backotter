@@ -211,8 +211,10 @@ hasn't shipped by mid-2027.
   (split rule), RAM-first under `cmp-run.sh --reserve` with a size from
   `ram-size.sh`, and its row in `ram-sizes.tsv`.
 - *judge.py* (`testvm/holttest1d/judge.py`): grub-install's writes under
-  `boot/efi/EFI/neon` are covered by the existing `^boot/efi[^/]*/EFI(/|$)`
-  rule; update-initramfs and update-grub's by Ubuntu's. Expected: nothing
+  `boot/efi/EFI/neon` are covered by the existing ESP rules (`esp_stage`:
+  the source's own bootloader-id directory and `EFI/BOOT`, each loader
+  with its own package's bytes); update-initramfs and update-grub's by
+  Ubuntu's. Expected: nothing
   new; add a rule only for what the first run shows (e.g. a rewritten
   `EFI/ubuntu/grub.cfg`).
 - *Test2*: `testvm/test2/classes.json` (`holt.families.U`, `holt.uefi`),

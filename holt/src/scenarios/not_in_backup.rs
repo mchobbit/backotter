@@ -14,8 +14,9 @@
 // filesystem (load/covered.rs `only_copy_of`) and a partition of the user's
 // own beside an own tree's (load/unbacked.rs `extra_partition`).
 
-use super::audit_probe::{SECTORS, START, ext4, machine, mbr_disk, planned, uuid};
+use super::audit_probe::{SECTORS, START, ext4, machine, mbr_disk, planned, planned_with, uuid};
 use super::audit_r2bugreport::planned_on;
+use super::ostree::{kinoite_ostree, kinoite_runner};
 use super::{
     MIB, easyos, kdelinux, puppy, put, run, set_in, steamos, tinyhat, ubuntu_core, warning_texts,
     zimaos,
@@ -615,6 +616,7 @@ fn data_disks_that_go_together_are_refused_together() {
 /// What is on the data disk with the raw volume, or beside it, and which
 /// disks of that machine (KDE Linux) are refused for it.
 #[test]
+#[allow(clippy::too_many_lines)]
 fn a_data_disk_with_a_raw_volume_is_refused_for_what_was_mounted() {
     // What it is, what adds it, the disks refused, and the words for it.
     type Case<'a> = (&'a str, &'a dyn Fn(&Tree), &'a [&'a str], &'a str);
@@ -2702,9 +2704,34 @@ fn covers(v: &Value) -> Vec<(String, String)> {
     mounts.iter().filter_map(of).collect()
 }
 
+/// The backup sources of V: what each is of, and where the backup reads it.
+fn sources(v: &Value) -> Vec<(String, &str)> {
+    let all = v.arr_at(&["storage", "backup_sources"]).iter();
+    all.map(|s| {
+        let device = s.get_str("device").or(s.get_str("source"));
+        (device.unwrap().to_string(), s.get_str("from").unwrap())
+    })
+    .collect()
+}
+
+/// V with its hidden mounts among the backup sources, as dumps had them until
+/// 2026-12-24.
+fn claimed(v: &Value) -> Value {
+    let mut v = v.clone();
+    crate::covered::put_back(&mut v);
+    if let Some(Value::Arr(sources)) = v.at_mut(&["storage", "backup_sources"]) {
+        for s in sources {
+            if let Value::Obj(o) = s {
+                o.retain(|(k, _)| k != crate::covered::INSTEAD);
+            }
+        }
+    }
+    v
+}
+
 /// V as a bko-holt wrote it that didn't record what hides a mount.
 fn unrecorded(v: &Value) -> Value {
-    let mut v = v.clone();
+    let mut v = claimed(v);
     if let Some(Value::Arr(mounts)) = v.at_mut(&["storage", "mounts"]) {
         for m in mounts {
             if let Value::Obj(o) = m {
@@ -2718,7 +2745,7 @@ fn unrecorded(v: &Value) -> Value {
 /// V without a word on what is hidden in it, or on what hides it: load's
 /// plan, with none of its notes on that.
 fn unmentioned(v: &Value) -> Value {
-    let mut v = v.clone();
+    let mut v = claimed(v);
     if let Some(Value::Arr(mounts)) = v.at_mut(&["storage", "mounts"]) {
         let told = mounts.iter_mut().filter(|m| m.get("covered_by").is_some());
         told.for_each(|m| m.put("covered_by", Value::Null));
@@ -3183,8 +3210,10 @@ fn what_to_do_about_a_hidden_disk_brings_both_back() {
     let third = "25 24 8:193 / /srv/data rw - ext4 /dev/sdm1 rw\n";
     let in_boot = BELOW.replace("/srv", "/boot");
     let on_top = "27 24 8:161 / /boot/data rw - ext4 /dev/sdk1 rw\n";
+    let boot_x = |mounts: &str| mounts.replace(" /srv ", " /boot/x ");
     let with = |mounts: &str| vec![format!("{mounts}{}", old_at("/", "/mnt/old"))];
     let each = vec![new_away.clone(), old_away.clone(), old_too.clone()];
+    let boot_all = each.iter().map(|m| boot_x(m)).collect();
     let it = vec![old_away.clone(), old_too.clone()];
     for (fstab, mounts, how, done) in [
         (String::new(), &both, ONE, each.clone()),
@@ -3238,7 +3267,7 @@ fn what_to_do_about_a_hidden_disk_brings_both_back() {
             String::new(),
             &moved.to_string(),
             ONE,
-            [it.clone(), with(moved), vec![new_away]].concat(),
+            [it.clone(), with(moved), vec![new_away.clone()]].concat(),
         ),
         // From above.  Where fstab has what hides it there, the system mounts
         // it there again.
@@ -3303,6 +3332,15 @@ fn what_to_do_about_a_hidden_disk_brings_both_back() {
             &in_boot,
             AGAIN,
             vec![format!("{in_boot}{on_top}")],
+        ),
+        // So it does what was mounted by hand in /boot.  Of two there it takes
+        // the one that is listed last for what was seen.
+        (String::new(), &boot_x(&both), ONE, boot_all),
+        (
+            String::new(),
+            &boot_x(moved),
+            OTHER,
+            vec![boot_x(&new_away)],
         ),
     ] {
         let v = hidden_dump(&t, &fstab, mounts, &[]);
@@ -3574,6 +3612,7 @@ fn back_at(to: &str, what: &str, at: &str, by: &str, seen: &str) -> String {
 const SDK1: &str = "the ext4 \"old\" on sdk1";
 /// What makes the directory that fstab mounts it on.
 const DATA_DIR: &str = "\nmkdir -p /mnt/bko-target/srv/data\n";
+const PLACE: &str = "Mount: # the place of a filesystem that was hidden there: ";
 
 /// A filesystem that another mount hid where fstab, or whoever mounted it, had
 /// it, and that was mounted at a second place too: the backup has its files
@@ -3691,12 +3730,16 @@ fn one_hidden_and_read_elsewhere_has_its_own_files_back() {
             format!("{all}{id} 22 {rest}\n")
         });
         let alone = commands(&planned(&hidden_dump(&t, &used, &seen, &[])));
-        // (fstab's directory for it, which sdl1 hides here too.)
+        // (fstab's directory for it is made, and has its SELinux label, where it
+        // is on /: sdl1 hides that here too.)
         let mut its = commands(&b);
         let all = its.len();
-        its.retain(|c| !(c.starts_with("Mount: # fstab's place ") && c.contains(DATA_DIR)));
-        let made = usize::from(fstab.contains("/srv/data"));
+        its.retain(|c| !(c.starts_with(PLACE) && c.contains(DATA_DIR)));
+        let made = usize::from(fstab.contains("/srv/data") && !fstab.contains("/srv "));
         assert_eq!(all - its.len(), made, "{fstab}{mounts}{its:#?}");
+        let label = " \"$r\"/srv/data;";
+        let labelled = its.iter_mut().filter(|c| c.contains(label));
+        assert_eq!(labelled.map(|c| *c = c.replace(label, ";")).count(), made);
         assert!(its == alone, "{fstab}{mounts}{its:#?}{alone:#?}");
     }
 }
@@ -3763,26 +3806,46 @@ fn what_isnt_a_disk_of_the_dump_may_hide_one_read_elsewhere() {
             };
             let v = hidden_dump(&t, &fstab, &mounts, &[]);
             assert!(hidden_warnings(&v).is_empty(), "{mounts}");
-            let b = planned(&v);
-            assert!(b.problems.is_empty(), "{mounts}{:?}", b.problems);
-            assert_eq!(places(&b)[1..], ["sdr1 /mnt/old"], "{fstab}{mounts}");
-            assert!(hidden_notes(&b).is_empty(), "{mounts}{:?}", b.notes);
-            // (A share comes back as a directory, where fstab has no line for
-            // the place, as it does with nothing below it.)
-            let gone = seen == out && (listed || !by.starts_with("nas:"));
-            let says = back_at("/mnt/old", SDK1, place, by, seen);
-            let says = if listed {
-                vec![says]
-            } else if gone {
-                vec![format!(
-                    "{SDK1} was mounted at {place} too when backed up, but hidden there, with {by}: it isn't mounted there for the restore, but at /mnt/old, where the backup has its files; what the backup has under {place} is what was seen there, and {seen}"
-                )]
-            } else {
-                vec![]
-            };
-            assert_eq!(moved_notes(&b), says, "{fstab}{mounts}");
-            let gone: Vec<String> = gone.then(|| format!("{place}/**")).into_iter().collect();
-            assert_eq!(left_out(&b), gone, "{fstab}{mounts}");
+            for (v, older) in [(claimed(&v), true), (v, false)] {
+                let b = planned(&v);
+                assert!(b.problems.is_empty(), "{mounts}{:?}", b.problems);
+                assert_eq!(places(&b)[1..], ["sdr1 /mnt/old"], "{fstab}{mounts}");
+                assert!(hidden_notes(&b).is_empty(), "{mounts}{:?}", b.notes);
+                // Only a share is in the backup there by now.  (It comes back as
+                // a directory, where fstab has no line for the place, as it does
+                // with nothing below it.)
+                let share = by.starts_with("nas:");
+                let gone = seen == out && if share { listed } else { older };
+                let says = back_at("/mnt/old", SDK1, place, by, seen);
+                let what = format!(
+                    "; what the backup has under {place} is what was seen there, and {seen}"
+                );
+                let says = match (listed, gone || seen != out) {
+                    (true, true) => vec![says],
+                    (true, false) => vec![says.replace(&what, "")],
+                    (false, _) if gone => vec![format!(
+                        "{SDK1} was mounted at {place} too when backed up, but hidden there, with {by}: it isn't mounted there for the restore, but at /mnt/old, where the backup has its files{what}"
+                    )],
+                    (false, _) => vec![],
+                };
+                assert_eq!(moved_notes(&b), says, "{fstab}{mounts}");
+                let all: Vec<String> = gone.then(|| format!("{place}/**")).into_iter().collect();
+                assert_eq!(left_out(&b), all, "{fstab}{mounts}");
+                // The directory itself isn't the one that was seen, either.
+                let made = format!("\nmkdir -p /mnt/bko-target{place}\n");
+                let made = |c: &String| c.starts_with(PLACE) && c.contains(&made);
+                let below = listed && place == "/srv/data";
+                let made = commands(&b).iter().any(made);
+                assert_eq!(made, gone || below, "{fstab}{mounts}");
+                // (Its label is the policy's only where the backup hasn't it.)
+                let label = format!(" \"$r\"{place};");
+                let labelled = commands(&b).iter().any(|c| c.contains(&label));
+                assert_eq!(labelled, gone, "{fstab}{mounts}");
+                let b = commands(&planned_with(&v, &["--repo", "/srv/r"]));
+                let both = format!("\n!{place}/**\n!{place}\n");
+                let both = b.iter().any(|c| c.contains(&both));
+                assert_eq!(both, gone, "{fstab}{mounts}");
+            }
         }
     }
 }
@@ -4038,7 +4101,7 @@ fn an_older_dump_tells_one_read_elsewhere_by_order_and_size() {
     }
     // A memory filesystem isn't in the dump: only its size is.
     let mounts = "23 22 8:193 / /srv rw - ext4 /dev/sdm1 rw\n24 23 0:55 / /srv rw - tmpfs tmpfs rw\n25 22 8:193 / /mnt/old rw - ext4 /dev/sdm1 rw\n";
-    let v = hidden_dump(&t, &fstab_line(0x55, "/srv"), mounts, &[]);
+    let v = claimed(&hidden_dump(&t, &fstab_line(0x55, "/srv"), mounts, &[]));
     let b = planned(&older(&v, &[tmpfs, third]));
     for b in [&b, &planned(&v)] {
         assert_eq!(places(b)[1..], ["sdt1 /mnt/old"]);
@@ -4167,7 +4230,26 @@ fn no_disk_is_lost_in_silence_whatever_hides_which() {
             .map(|((_, id), at)| fstab_line(*id, at))
             .collect();
         let shown = format!("{fstab}{}", was.table());
-        let b = planned(&hidden_dump(&t, &fstab, &was.table(), &[]));
+        let v = hidden_dump(&t, &fstab, &was.table(), &[]);
+        // The backup reads each disk where it is seen, and nowhere else.
+        let mut read: Vec<(String, &str)> = disks
+            .iter()
+            .flat_map(|(d, _)| {
+                was.seen(*d)
+                    .into_iter()
+                    .map(move |at| (format!("sd{d}1"), at))
+            })
+            .collect();
+        read.sort_by_key(|(_, at)| *at);
+        assert_eq!(sources(&v)[1..], read, "{shown}");
+        let b = planned(&v);
+        // Dumps that had it at the places where it was hidden too are restored
+        // the same way, but for what was seen there.
+        let older = planned(&claimed(&v));
+        assert_eq!(places(&older), places(&b), "{shown}");
+        assert_eq!(hidden_notes(&older), hidden_notes(&b), "{shown}");
+        let same = left_out(&older) == left_out(&b);
+        assert!(!same || same_plan(&older, &b), "{shown}");
         let mut is = Stack::new();
         for p in &places(&b)[1..] {
             let (dev, at) = p.split_once(' ').unwrap();
@@ -5381,6 +5463,87 @@ fn a_hidden_mount_that_loses_nothing_is_not_said() {
     // The rescue stick's own /run over the tree it dumps, in a chroot there.
     let run = "23 22 8:161 / /run/media/old rw - ext4 /dev/sdk1 rw\n24 22 0:22 / /run rw - tmpfs tmpfs rw\n";
     quiet("the stick's /run", run, &[]);
+}
+
+/// A backup source is where the filesystem that it names is read: one that
+/// another mount hides is none there, whatever the order of the mounts.  Where
+/// what hides it shows some of its files, which no source has elsewhere, it
+/// stays one.
+#[test]
+fn a_hidden_filesystem_is_no_backup_source_there() {
+    let t = two_disks();
+    let away = old_at("/", "/mnt/old");
+    let at = |place: &str, over: &str| {
+        format!("23 22 8:161 / {place} rw - ext4 /dev/sdk1 rw\n24 {over}\n")
+    };
+    let over_srv = "22 8:177 / /srv rw - ext4 /dev/sdl1 rw";
+    let tmpfs = "23 0:55 / /srv rw - tmpfs tmpfs rw";
+    let layers =
+        "23 0:60 / /srv rw - overlay overlay rw,lowerdir=/srv/a,upperdir=/srv/b,workdir=/w";
+    let part = "23 8:161 /sub /srv rw - ext4 /dev/sdk1 rw";
+    let old = |at| ("sdk1", at);
+    let new = ("sdl1", "/srv");
+    for (mounts, read) in [
+        (at("/srv/data", over_srv), vec![new]),
+        (at("/srv/data", over_srv) + &away, vec![old("/mnt/old"), new]),
+        (at("/srv/deep/er", over_srv), vec![new]),
+        (at("/srv", tmpfs), vec![]),
+        (at("/srv", tmpfs) + &away, vec![old("/mnt/old")]),
+        // sdl1 was moved over it: it is listed first.
+        (
+            "23 25 8:177 / /srv rw - ext4 /dev/sdl1 rw\n25 22 8:161 / /srv rw - ext4 /dev/sdk1 rw\n"
+                .to_string(),
+            vec![new],
+        ),
+        // Mounted there twice, it is read all the same.
+        (at("/srv", "23 8:161 / /srv rw - ext4 /dev/sdk1 rw"), vec![old("/srv")]),
+        // Some of its files are.
+        (at("/srv", layers), vec![old("/srv")]),
+        (at("/srv", layers) + &away, vec![old("/mnt/old")]),
+        (at("/srv", part), vec![old("/srv")]),
+        (at("/srv", part) + &away, vec![old("/mnt/old")]),
+        (
+            at("/usr", "23 0:60 / /usr ro - overlay sysext ro,lowerdir=/run/e:/usr"),
+            vec![old("/usr")],
+        ),
+        // The rescue stick's own /run is off again when the backup reads it.
+        (
+            at("/run/media/old", "22 0:22 / /run rw - tmpfs tmpfs rw"),
+            vec![old("/run/media/old")],
+        ),
+    ] {
+        let v = hidden_dump(&t, "", &mounts, &[]);
+        let mut all = vec![("sda1", "/")];
+        all.extend(read);
+        let all: Vec<(String, &str)> = all.iter().map(|(d, at)| (d.to_string(), *at)).collect();
+        assert_eq!(sources(&v), all, "{mounts}");
+        // load has it back, and plans as before.
+        let claimed = claimed(&v);
+        let mut twice = claimed.clone();
+        crate::covered::put_back(&mut twice);
+        assert_eq!(twice.compact(), claimed.compact(), "{mounts}");
+        let (b, was) = (planned(&v), planned(&claimed));
+        assert_eq!(places(&b), places(&was), "{mounts}");
+        assert_eq!(hidden_notes(&b), hidden_notes(&was), "{mounts}");
+    }
+}
+
+/// On an ostree system a hidden mount has its line in fstab all the same: the
+/// dump doesn't say that none matches it.
+#[test]
+fn a_hidden_mount_of_an_ostree_system_has_its_line_in_fstab() {
+    let t = kinoite_ostree();
+    let mounts = std::fs::read_to_string(t.p("/proc/self/mountinfo")).unwrap();
+    std::fs::remove_file(t.p("/proc/self/mountinfo")).unwrap();
+    let over = "230 82 0:70 / /var/home rw,relatime - tmpfs tmpfs rw\n";
+    t.file("/proc/self/mountinfo", mounts + over);
+    let v = run(&t, true, kinoite_runner());
+    let w = warning_texts(&v);
+    let hidden = " whose subvolume home is mounted at /var/home but hidden there by a tmpfs, which is mounted over it: ";
+    assert!(w.len() == 1 && w[0].contains(hidden), "{w:?}");
+    let all = v.arr_at(&["storage", "backup_sources"]).iter();
+    let paths: Vec<&str> = all.filter_map(|s| s.get_str("path")).collect();
+    assert_eq!(paths, ["/", "/boot", "/boot/efi", "/var"]);
 }
 
 /// What hid a mount is recorded where its filesystem was seen at another place

@@ -503,6 +503,7 @@ impl Layout {
         let mut v = v;
         pv_on_md_member(&mut v);
         mbr_efi_entry_devices(&mut v, &disks);
+        crate::covered::put_back(&mut v);
         Ok(Self { v, disks })
     }
 

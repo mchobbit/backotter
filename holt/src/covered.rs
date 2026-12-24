@@ -4,8 +4,8 @@
 //! it, so no backup of files has what is on it.  `dump` says so (`warn`) and
 //! records what covers it in the mount's entry of `storage.mounts`
 //! (`covered_by`), from which load says what a restore makes of the two
-//! (load/covered.rs).  `storage.backup_sources` goes by path, and doesn't
-//! tell.
+//! (load/covered.rs).  Nor is it one of `storage.backup_sources` there
+//! (`is_source`).
 //!
 //! On a system whose backup is its own partitions, one of those under another
 //! disk is more than a loss: the backup would have that disk's files as the
@@ -306,6 +306,30 @@ fn is_keystore(v: &Value, at: &str) -> bool {
         .any(|p| p == at)
 }
 
+/// Whether M, one of ALL, is what a backup reads at its mount point, so that
+/// it is one of `storage.backup_sources` there.  One that another mount hides
+/// isn't, unless what is seen in its place shows files of it that no source has
+/// elsewhere, and is none itself: an overlay with layers in it, or a directory
+/// of its own.
+pub(crate) fn is_source(all: &[Mount], m: &Mount) -> bool {
+    let Some(c) = mounts::covered_by(all, m) else {
+        return true;
+    };
+    // (A dump with no `/` among its sources is none that load takes.)
+    if m.target == "/" || is_for_the_dump(c) {
+        return true;
+    }
+    let Some(x) = mounts::seen_at(all, &m.target) else {
+        return false;
+    };
+    let its_directory = mounts::alias_of(x, &[m]).is_some();
+    let shows = |y: &Mount| mounts::shows(all, y, m);
+    let its_view = !mounts::is_layout_mount(x) && (shows(x) || x.views_in(&m.target));
+    let mut others = all.iter().filter(|y| y.id != m.id && y.id != x.id);
+    let elsewhere = |y: &Mount| mounts::is_layout_mount(y) && shows(y) && !mounts::hidden(all, y);
+    (its_directory || its_view) && !others.any(elsewhere)
+}
+
 /// What a backup reads of the files of M (E of dump V's `storage.mounts`),
 /// hidden at its place by C, all the same: where one of the filesystem's own
 /// sources shows them, or the backup mounts it itself.  One that is no source
@@ -372,7 +396,11 @@ fn seen(v: &Value, all: &[Mount], e: &Value, m: &Mount, c: &Mount) -> Seen {
         .count();
     // (A dump without their list has their mounts.)
     let inner = |x: &Mount| {
-        x.fstype == "btrfs" && x.devno == m.devno && mounts::below(&m.root, &x.root) && is_seen(x)
+        x.fstype == "btrfs"
+            && x.devno == m.devno
+            && x.is_subvolume_root()
+            && mounts::below(&m.root, &x.root)
+            && is_seen(x)
     };
     let some = read_inside > 0 || read.iter().any(|x| inner(x));
     let a_part = c.target == m.target
@@ -537,7 +565,6 @@ pub(crate) fn ways(v: &Value, at: &[(&Value, &Cover)]) -> Option<String> {
     // (On ostree fstab has other paths; GNOME OS's isn't mounted.)
     let ostree = crate::load::ostree::of(v).is_some();
     let lines = crate::load::gnomeos::of(v).is_none();
-    let sources = v.arr_at(&["storage", "backup_sources"]);
     let entries = v.arr_at(&["storage", "mounts"]);
     let over = |e: &Value, c: &Cover| e.get_str("target") == Some(&c.target);
     // The disks but E's that are mounted at PLACE.
@@ -559,15 +586,10 @@ pub(crate) fn ways(v: &Value, at: &[(&Value, &Cover)]) -> Option<String> {
             && (over(e, c) || others(e, target).is_empty());
         let back = crate::load::elsewhere::puts_back(v, e);
         too &= back;
-        // (Moved over it, what hides it is listed before it, and the source
-        // at its place is taken for the hidden one.)
-        let read = |s: &Value| {
-            s.get_str("from") == Some(target)
-                && s.get_str("source") == e.get_str("source")
-                && s.get_str("subvol").map(bare) == subvol(e)
-        };
-        elsewhere &=
-            moves && place != Place::Its && (back || over(e, c) && !sources.iter().any(read));
+        // (Moved over it, what hides it is listed before it, and load takes
+        // the hidden one for what is mounted there: `put_back`.)
+        let is_last = last_at(entries, target).is_some_and(|x| identity(x) == identity(e));
+        elsewhere &= moves && place != Place::Its && (back || over(e, c) && !is_last);
     }
     // The disks among what is over the mount E: unmounted, one of those is in
     // no backup itself.  (One directory of a disk that is mounted whole too
@@ -610,6 +632,13 @@ pub(crate) fn ways(v: &Value, at: &[(&Value, &Cover)]) -> Option<String> {
             _ => None,
         },
     }
+}
+
+/// The last of ENTRIES (`storage.mounts`) mounted at AT, but one of a directory
+/// of a filesystem that another of them shows whole.
+fn last_at<'a>(entries: &'a [Value], at: &str) -> Option<&'a Value> {
+    let here = |e: &&Value| e.get_str("target") == Some(at) && e.get("alias_of").is_none();
+    entries.iter().rfind(here)
 }
 
 /// What tells the filesystem of E, an entry of `storage.mounts`, from others:
@@ -966,6 +995,72 @@ pub(crate) fn groups<'a>(
         }
     }
     out
+}
+
+/// In a claim (`put_back`), what the dump itself has at that place: a source,
+/// or null.
+pub(crate) const INSTEAD: &str = "instead";
+
+/// Puts the hidden mounts of dump V back among its `storage.backup_sources`,
+/// in load's own copy of it.  A dump lists none of them (`is_source`), but
+/// load mounts by that list what has no line in fstab, and did so when dumps
+/// had each at its mount point: the last mounted, of two there.  Where a
+/// hidden one's files are in the backup at another place, load/elsewhere.rs
+/// takes the claim away again.
+pub(crate) fn put_back(v: &mut Value) {
+    let hidden = |e: &Value| e.get("covered_by").is_some_and(|c| !c.is_null());
+    let entries = v.arr_at(&["storage", "mounts"]);
+    if !entries.iter().any(hidden) || tree_of(v).is_some() {
+        return;
+    }
+    let mut last = BTreeMap::new();
+    for e in entries.iter().filter(|e| e.get("alias_of").is_none()) {
+        last.insert(e.get_str("target").unwrap_or_default(), e);
+    }
+    let ostree = crate::load::ostree::of(v).is_some();
+    let mut sources = v.arr_at(&["storage", "backup_sources"]).to_vec();
+    for (at, e) in last.into_iter().filter(|(_, e)| hidden(e)) {
+        let of = |k: &str| e.get_str(k).unwrap_or_default();
+        let zfs = of("fstype") == "zfs";
+        let is_it = |s: &Value| {
+            s.get_str("device") == e.get_str("device") && s.get_str("source") == Some(of("source"))
+        };
+        // (One left out with its disk, a key store, or a dataset, of which a
+        // dump has one place, never were there.)
+        if e.get_str("device").is_none() && of("source").starts_with("/dev/")
+            || is_keystore(v, at)
+            || zfs && sources.iter().any(is_it)
+        {
+            continue;
+        }
+        let mut lines = v.arr_at(&["storage", "fstab"]).iter();
+        let line = lines.find(|l| ostree && names(v, l, e));
+        let path = trim(line.and_then(|l| l.get_str("file")).unwrap_or(at));
+        let here = sources.iter().position(|s| s.get_str("path") == Some(path));
+        let instead = here.map(|i| sources[i].clone());
+        let its = |s: &Value| is_it(s) && s.get_str("subvol").map(bare) == subvol(e);
+        if instead.as_ref().is_some_and(|s| ostree || its(s)) {
+            continue;
+        }
+        let claim = Obj::new()
+            .set("path", path)
+            .set("from", at)
+            .set("device", e.get_str("device"))
+            .set("fstype", of("fstype"))
+            .set("source", of("source"))
+            .set("subvol", subvol(e).map(|sv| format!("/{sv}")))
+            .set(INSTEAD, instead)
+            .build();
+        if let Some(i) = here {
+            sources[i] = claim;
+        } else {
+            let i = sources.partition_point(|s| s.get_str("path") < Some(path));
+            sources.insert(i, claim);
+        }
+    }
+    if let Some(list) = v.at_mut(&["storage", "backup_sources"]) {
+        *list = Value::Arr(sources);
+    }
 }
 
 /// The hidden mounts of a Linux dump, as load has them.

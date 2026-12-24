@@ -74,7 +74,9 @@ impl BackupSource {
 /// `storage.backup_sources`: the filesystems a whole-system backup reads,
 /// laid out as fstab mounts them, one per path, sorted by path (parents
 /// first).  Aliases (`mounts::alias_of`) are left out: their files are in the
-/// mount they're a directory of.  On an ostree system each mount takes the
+/// mount they're a directory of.  MOUNTS are without those that another hides,
+/// whose files aren't what is read there (`crate::covered::is_source`).
+/// On an ostree system each mount takes the
 /// mount point of the fstab entry it is, matched by (device, subvol=) since
 /// the targets differ (fstab's `/` is the running /sysroot, `/home` is
 /// /var/home), so the tree is the one `load` mounts from fstab

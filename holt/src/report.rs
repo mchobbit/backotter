@@ -3209,7 +3209,17 @@ pub fn build_with(
         .copied()
         .filter(|m| !loop_mounts.iter().any(|(x, ..)| std::ptr::eq(*x, *m)))
         .collect();
-    let mut sources = backup_sources(&source_mounts, &mount_dev, &fstab_resolved, ostree);
+    // Those that another mount hides are none: what is read there isn't
+    // theirs (crate::covered).
+    let read_mounts: Vec<&Mount> = source_mounts
+        .iter()
+        .copied()
+        .filter(|m| {
+            mounts::alias_of(m, &source_mounts).is_none()
+                && crate::covered::is_source(&mountinfo, m)
+        })
+        .collect();
+    let mut sources = backup_sources(&read_mounts, &mount_dev, &fstab_resolved, ostree);
     zfs_mounted_twice(&mut sources);
     // ZFS boot environments the running system doesn't mount
     // (crate::zfs_be: ZFSBootMenu's, TrueNAS's): each joins backup_sources
@@ -3532,7 +3542,10 @@ pub fn build_with(
         // The backup tree is fstab's only where every mount matched its entry
         // (docs/design/bazzite.md, "One tree convention"); say where not, now
         // rather than at restore.
-        let unmatched = unmatched_fstab(&sources, &fstab_resolved);
+        // (A hidden mount matches its entry too: crate::covered says it.)
+        let mut matched = backup_sources(&source_mounts, &mount_dev, &fstab_resolved, ostree);
+        matched.extend(sources.iter().cloned());
+        let unmatched = unmatched_fstab(&matched, &fstab_resolved);
         if !unmatched.is_empty() {
             sys.warn(format!(
                 "ostree: no running mount matched these fstab entries by device and subvol=: {}; backup_sources keeps such mounts at their running paths, which is not the tree load restores from fstab",

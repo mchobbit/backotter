@@ -1093,6 +1093,7 @@ pub fn build(layout: &Layout, opts: &Options, mapping: &Mapping) -> Built {
         hidden,
         moved: moved.unwrap_or_default(),
         moved_globs: vec![],
+        moved_dirs: vec![],
     };
     b.be_mounts = b.find_be_mounts();
     b.be_restored = b.find_restored_bes();
@@ -1303,6 +1304,8 @@ pub(crate) struct Builder<'a> {
     /// The restore's exclusions for what was seen in their place, and goes
     /// back nowhere.
     pub(crate) moved_globs: Vec<String>,
+    /// The directories that the mount stage makes for those.
+    pub(crate) moved_dirs: Vec<super::elsewhere::MovedDir>,
 }
 
 /// Marks the steps OUT[FROM..] that nothing marked yet as made on DISKS
@@ -9767,7 +9770,6 @@ impl Builder<'_> {
             self.problems
                 .push("nothing in fstab or the ZFS datasets mounts /".into());
         }
-        let moved_dirs = self.moved_dirs(&ms);
         let mut out = Vec::new();
         for (p, mut c) in ms {
             let dir = if p == "/" {
@@ -9781,8 +9783,8 @@ impl Builder<'_> {
                 out.push(Cmd::new(&["mkdir", "-p", &dir]));
             }
             out.push(c);
-            for (_, d) in moved_dirs.iter().filter(|(on, _)| *on == p) {
-                out.push(Cmd::new(&["mkdir", "-p", d]).why("fstab's place for a filesystem that was hidden there: what is mounted above it here hides the directory, so the backup hasn't it"));
+            for d in self.moved_dirs.iter().filter(|d| d.on == p) {
+                out.push(Cmd::new(&["mkdir", "-p", &format!("{target}{}", d.at)]).why("the place of a filesystem that was hidden there: the backup may have only what was seen there, not this directory"));
             }
             // Tiny Hat's TINYHAT: no reserve on this mount (load/tinyhat.rs).
             if tinyhat.is_some() && p == crate::tinyhat::BOOT_AT {
@@ -9834,6 +9836,7 @@ impl Builder<'_> {
             v.extend(
                 self.moved_globs
                     .iter()
+                    .filter(|g| g.ends_with("/**"))
                     .map(|g| Cmd::note(format!("leave out {} too (it hid a filesystem that is restored at another place, and goes back nowhere: the plan's notes say which)", g.trim_start_matches('!')))),
             );
             return v;
@@ -11756,6 +11759,14 @@ impl Builder<'_> {
     /// nor under /dev, /proc, /sys or /run.
     fn mount_point_labels(&self) -> Option<Cmd> {
         let t = self.opts.target.trim_end_matches('/');
+        // Not under the chroot's own /dev, /proc, /sys and /run, which
+        // hide the restored ones (and TrueNAS's other boot environments
+        // at /run/bko-be: load's mounts, not the system's).
+        let shows = |p: &str| {
+            !["/dev", "/proc", "/sys", "/run"]
+                .iter()
+                .any(|d| p == *d || p.starts_with(&format!("{d}/")))
+        };
         let mut mps: Vec<String> = self
             .mount_points
             .iter()
@@ -11767,24 +11778,20 @@ impl Builder<'_> {
                     p.to_string()
                 }
             })
-            // Not under the chroot's own /dev, /proc, /sys and /run, which
-            // hide the restored ones (and TrueNAS's other boot environments
-            // at /run/bko-be: load's mounts, not the system's).
-            .filter(|p| {
-                !["/dev", "/proc", "/sys", "/run"]
-                    .iter()
-                    .any(|d| p == d || p.starts_with(&format!("{d}/")))
-            })
+            .filter(|p| shows(p))
             .collect();
         mps.sort();
         mps.dedup();
         let under = |p: &str, m: &str| p != m && (p == "/" || m.starts_with(&format!("{p}/")));
+        let on = mps.iter().filter(|m| *m != "/").filter_map(|m| {
+            let p = mps.iter().filter(|p| under(p, m)).max_by_key(|p| p.len())?;
+            Some((p, m))
+        });
         // (filesystem's mount point, the mount points directly on it), shallowest first.
         let mut groups: Vec<(String, Vec<String>)> = Vec::new();
-        for m in mps.iter().filter(|m| *m != "/") {
-            let Some(p) = mps.iter().filter(|p| under(p, m)).max_by_key(|p| p.len()) else {
-                continue;
-            };
+        // The places where others were hidden may be bare too.
+        let moved = self.moved_dirs.iter().filter(|d| d.bare && shows(&d.at));
+        for (p, m) in on.chain(moved.map(|d| (&d.on, &d.at))) {
             if self.fstab_type_of(p).is_some_and(|ty| {
                 matches!(
                     ty.as_str(),

@@ -468,6 +468,8 @@ hand, then `--only boot`.
   each at the path fstab mounts it (`path`) and where the running system
   has it (`from`), aliases left out; `storage.physical_root` is the one at
   `/`.  On ostree `/` is read from /sysroot and `/home` from /var/home.
+  A mount that another one hides isn't one: its files can't be read there
+  (older dumps than 2026-12-24 have it all the same).
   A raw volume or partition is one of them too (`fstype` `raw`, no `from`):
   its bytes as a sparse image at `path`, which the backup makes; a raw
   volume's SHA-256 may go beside it (`path` and `.sha256`, as `sha256sum`
@@ -604,8 +606,8 @@ mounted at another one too, where the backup read it, is mounted at that
 one for the restore, and at its hidden place what was seen there, whatever
 fstab has at the two: every file goes back onto the filesystem that it
 came from.  The restored fstab stays the source's, so the restored system
-mounts it where fstab says.  Not at a place that the boot stage needs as
-fstab has it (/boot, /efi, /etc, /usr, /var and the like), nor one that
+mounts it where fstab says.  Not one that the boot stage needs where fstab
+has it (/boot, /efi, /etc, /usr, /var and the like), nor one that
 --reformat makes another type: a note says what goes where, and how to
 have its own files on it again (`src/load/elsewhere.rs`).
 

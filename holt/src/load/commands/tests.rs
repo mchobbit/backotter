@@ -6644,6 +6644,7 @@ fn leap16_uefi_grub_through_shim() {
         hidden: crate::covered::Hidden::default(),
         moved: vec![],
         moved_globs: vec![],
+        moved_dirs: vec![],
     };
     assert_eq!(b.bootloader_id(), "opensuse");
     assert_eq!(
@@ -9280,6 +9281,7 @@ fn zfs_create_time_properties() {
         hidden: crate::covered::Hidden::default(),
         moved: vec![],
         moved_globs: vec![],
+        moved_dirs: vec![],
     };
     let props = b.ds_props(&ds, false);
     assert!(
@@ -10100,6 +10102,7 @@ fn vg_plan_fitted(vg: &Value, fitted: &[&str]) -> (Vec<String>, Vec<Cmd>) {
         hidden: crate::covered::Hidden::default(),
         moved: vec![],
         moved_globs: vec![],
+        moved_dirs: vec![],
     };
     let mut out = vec![];
     b.vg(vg, &mut out);

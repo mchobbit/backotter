@@ -279,13 +279,14 @@ fn is_tinyhat(table: Option<&Table>, found: &[super::Found]) -> bool {
 }
 
 /// OUT, a report read offline, with the warnings about its boot areas
-/// (load/bootarea.rs) and the used disks its backup leaves out
-/// (load/unbacked.rs), the numbers load refuses its layout for
-/// (load/layout.rs `impossible_numbers`), and every other, in `warnings`
-/// and `restore_refused`.
+/// (load/bootarea.rs), an XFS load refuses (load/sizes.rs) and the used
+/// disks its backup leaves out (load/unbacked.rs), the numbers load refuses
+/// its layout for (load/layout.rs `impossible_numbers`), and every other, in
+/// `warnings` and `restore_refused`.
 fn with_warnings(sys: &Sys, out: Obj) -> Value {
     let mut out = out.build();
     crate::load::bootarea::warn(sys, &out);
+    crate::load::sizes::warn(sys, &out);
     if let Some(w) = crate::load::unbacked::dump_warning(&out) {
         sys.warn_refused(w.0, w.1);
     }
@@ -779,6 +780,36 @@ mod tests {
         assert_eq!(firmware(&v).1, ["bios"]);
         let w = v.get("warnings").unwrap().compact();
         assert!(w.contains("vdb2: the ESP can't be read"), "{w}");
+    }
+
+    /// An XFS whose internal log load refuses is marked too (load/sizes.rs
+    /// `warn`), here and by the frame of a running BSD's or illumos's dump.
+    #[test]
+    fn an_xfs_log_load_refuses_is_marked() {
+        let storage = |log: u64| {
+            let v = crate::json::parse(&format!(
+                r#"{{"disks": [{{"name": "vda", "logical_sector_size": 512, "partitions": [{{"name": "vda1", "number": 1, "type": "0x83", "start_lba": 1, "sectors": 2097152,
+                    "content": {{"type": "xfs", "block_size": 4096, "blocks": 262144, "ag_count": 4, "ag_blocks": 65536, "log_blocks": {log}, "log_internal": true}}}}]}}]}}"#
+            ));
+            Obj::new().set("disks", v.unwrap().get("disks").cloned())
+        };
+        for (log, n) in [(16384, 0), (65530, 1)] {
+            let new = |name: &str| (Tree::new(name), Box::new(FakeRunner::default()));
+            let (t, r) = new("other-offline-xfs-log");
+            let offline = with_warnings(&Sys::new(t.root(), r, true), Obj::new().set("storage", storage(log)));
+            let (t, r) = new("other-frame-xfs-log");
+            let s = Sys::new(t.root(), r, true);
+            let running = super::super::frame(&s, super::super::Family::FreeBsd, None, "x", None, "bios", storage(log), Obj::new());
+            for (what, v) in [("offline", offline), ("running", running)] {
+                let marks: Vec<&str> = v
+                    .arr_at(&["restore_refused"])
+                    .iter()
+                    .filter_map(|m| m.get_str("text"))
+                    .filter(|m| m.starts_with("vda1: the dump's xfs has an internal log of log_blocks 65530"))
+                    .collect();
+                assert_eq!(marks.len(), n, "{what}, {log}: {}", v.compact());
+            }
+        }
     }
 
     /// A layout load refuses for a number no device has gets the same mark

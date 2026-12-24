@@ -5118,7 +5118,7 @@ mod tests {
         assert!(crate::load::jsonout::FEATURES.contains(&LOGIN_FEATURE));
         assert_eq!(codes(&new, &login), Vec::<&str>::new());
         // An image from before BB12: this alone, and only for a login.
-        let old = parse_marker(&marker(3).replace(", \"repo_file\"]", "]")).unwrap();
+        let old = parse_marker(&marker(3).replace(", \"repo_file\"", "")).unwrap();
         assert_eq!(codes(&old, &login), ["rest_login_unsupported"]);
         assert_eq!(
             schema_warnings(&old, &login)[0].text,

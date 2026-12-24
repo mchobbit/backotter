@@ -919,7 +919,7 @@ fn a14_in_place_a_stale_same_named_pool_is_not_erased_unasked() {
 /// GUID 900, on vdb1; bko-backup's setup can leave one out) is refused,
 /// naming the way through: `--accept-empty` with its device, after which
 /// nothing is made on it, said, and status doesn't look for its label
-/// there.  A destroyed pool's label is no reason to refuse.
+/// there.  A destroyed pool's label is asked about too.
 #[test]
 fn a_pool_not_imported_comes_back_empty_when_told() {
     use crate::load::codes::ProblemCode;
@@ -954,7 +954,7 @@ fn a_pool_not_imported_comes_back_empty_when_told() {
     );
     for (state, extra, says) in [
         (1, &["--accept-empty", "vdb1"][..], "--accept-empty: ZFS pool tank (on vdb1) isn't made again"),
-        (2, &[][..], "ZFS pool tank (on vdb1) was destroyed before the dump was made"),
+        (2, &["--accept-empty", "vdb1"][..], "--accept-empty: ZFS pool tank (on vdb1) isn't made again"),
     ] {
         let b = zfs_plan_onto(dump(state), &pairs, extra);
         assert!(of(&b).is_empty(), "{:?}", of(&b));

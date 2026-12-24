@@ -202,8 +202,6 @@ pub struct LabelPool {
     /// The devices with its labels, by kernel name (none that is an md
     /// member, but for a pool that isn't imported and is on nothing else).
     pub on: Vec<String>,
-    /// `zpool destroy` was the last thing done to it.
-    pub destroyed: bool,
     /// The name it is imported under; None: it isn't.
     pub imported: Option<String>,
     /// It isn't imported, and another pool of its name is (an earlier
@@ -214,7 +212,6 @@ pub struct LabelPool {
 /// The pools of LAYOUT's vdev labels.  Which are imported goes by GUID where
 /// both have one, as `bko-holt load` tells them.
 pub fn label_pools(layout: &Value) -> Vec<LabelPool> {
-    const DESTROYED: u64 = 2; // OpenZFS's POOL_STATE_DESTROYED
     let guid = |g: Option<&Value>| {
         g.and_then(|g| {
             g.as_str()
@@ -262,7 +259,6 @@ pub fn label_pools(layout: &Value) -> Vec<LabelPool> {
                 name: name.to_string(),
                 guid: g.unwrap_or_default(),
                 on,
-                destroyed: p.get("state").and_then(Value::as_u64) == Some(DESTROYED),
                 namesake: now.is_none() && imported.iter().any(|(n, _)| *n == name),
                 imported: now,
             })
@@ -489,18 +485,18 @@ mod tests {
                     {"name": "tank", "properties": {"guid": "2"}}]}}}}"#,
         )
         .unwrap();
-        let got: Vec<(String, Option<String>, bool, bool)> = label_pools(&l)
+        let got: Vec<(String, Option<String>, bool)> = label_pools(&l)
             .into_iter()
-            .map(|p| (p.name, p.imported, p.namesake, p.destroyed))
+            .map(|p| (p.name, p.imported, p.namesake))
             .collect();
         let s = |x: &str| x.to_string();
         assert_eq!(
             got,
             [
-                (s("rpool"), Some(s("rpool")), false, false),
-                (s("was"), Some(s("now")), false, false),
-                (s("tank"), None, true, false),
-                (s("old"), None, false, true),
+                (s("rpool"), Some(s("rpool")), false),
+                (s("was"), Some(s("now")), false),
+                (s("tank"), None, true),
+                (s("old"), None, false),
             ]
         );
         assert_eq!(

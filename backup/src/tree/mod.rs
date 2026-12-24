@@ -1756,8 +1756,8 @@ pub(crate) mod tests {
     }
 
     /// QA 2: a pool on a recorded disk that isn't imported is refused, by
-    /// its GUID, unless setup left it out, but not one with an imported
-    /// pool's name, nor a destroyed one, which is said.
+    /// its GUID, unless setup left it out, a destroyed one too, but not one
+    /// with an imported pool's name.
     #[test]
     fn pools_not_imported() {
         const LABELS: &[&str] = &["storage", "zfs", "pools_from_labels"];
@@ -1812,12 +1812,8 @@ pub(crate) mod tests {
             );
             // A destroyed one; a spare's label, of no pool.
             let l = with(&label("tank", "77", 2, "vda21"));
-            let p = plan(&l, &NONE).unwrap();
-            assert_eq!(p.entries, entries);
-            assert_eq!(
-                p.said,
-                ["ZFS pool tank (on vda21) was destroyed: not in the backup"]
-            );
+            assert_eq!(plan(&l, &NONE).unwrap_err().code, "uncovered");
+            assert_eq!(plan(&l, &view).unwrap().entries, entries);
             let spare =
                 r#"{"name": null, "pool_guid": "", "state": 3, "member_devices": ["vda21"]}"#;
             assert_eq!(

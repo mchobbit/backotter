@@ -2442,8 +2442,12 @@ fn a_keystore_on_a_pool_with_a_space_in_its_name_is_opened_and_closed() {
             .words(&["cryptsetup", "open", "--readonly", &link], Out::text(""))
             .content(&format!("/dev/mapper/{map}"), &[("system.key", "k")])
             .text(
-                &["zfs", "get", "-r", "-H", "-p", "-o", "name,property,value", "encryptionroot,keystatus,keyformat,keylocation", "-t", "filesystem,volume", pool],
-                &format!("{pool}\tencryptionroot\t{pool}\n{pool}\tkeystatus\tunavailable\n{pool}\tkeyformat\traw\n{pool}\tkeylocation\tfile:///run/keystore/{pool}/system.key\n"),
+                &["zfs", "get", "-r", "-H", "-p", "-o", "name,property,value", "encryptionroot,keystatus", "-t", "filesystem,volume", pool],
+                &format!("{pool}\tencryptionroot\t{pool}\n{pool}\tkeystatus\tunavailable\n"),
+            )
+            .text(
+                &["zfs", "get", "-H", "-o", "value", "keylocation", pool],
+                &format!("file:///run/keystore/{pool}/system.key\n"),
             )
             .text(&["zfs", "load-key", pool], "");
         let (c, v) = open(&f, &opts(&["vda"], &[(&ks, "/run/k")]));

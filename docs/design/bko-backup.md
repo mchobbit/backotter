@@ -745,7 +745,7 @@ on a local store, to `logs/<UTC stamp>/` beside the repository.
      volume with no device (`volmode=none`, its key not loaded);
    - every ZFS pool with labels on a recorded disk is imported (told by its
      GUID), or left out by setup: one that isn't has no datasets in the
-     dump.  A destroyed one is said, and (by the dump) an old one with the
+     dump, a destroyed one too.  Said (by the dump): an old one with the
      name of a pool that is imported, which load asks about.  An imported
      one stays in when an old md superblock on its devices is left out;
    - every file system mounted or in fstab (not `nofail`) on an internal

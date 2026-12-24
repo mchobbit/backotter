@@ -986,9 +986,9 @@ pub(super) fn unnamed(d: &Dev, devs: &[Dev]) -> bool {
 }
 
 /// Every ZFS pool on the recorded disks is imported, or left out by setup
-/// (said in SAID).  Not refused, as load makes neither: a destroyed one
-/// (said), and one that isn't the imported pool of its name (the dump warns
-/// of it).  Refusals go to R.
+/// (said in SAID), a destroyed one too, as load asks about it.  Not refused:
+/// one that isn't the imported pool of its name (the dump warns of it).
+/// Refusals go to R.
 pub fn pools(
     layout: &Value,
     devs: &[Dev],
@@ -1004,10 +1004,6 @@ pub fn pools(
         }
         let name = &p.name;
         let what = format!("ZFS pool {name} (on {})", p.on.join(", "));
-        if p.destroyed {
-            said.push(format!("{what} was destroyed: not in the backup"));
-            continue;
-        }
         let gone = !p.on.is_empty() && p.on.iter().all(|d| left_out.contains(d));
         if gone || named || setup.left_out_dataset(name) {
             said.push(format!(

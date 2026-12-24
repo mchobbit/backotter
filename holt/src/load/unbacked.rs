@@ -1203,11 +1203,10 @@ impl Builder<'_> {
 
     /// Pool NAME of label record P, which wasn't imported when the dump was
     /// made (WHY), nor was another of its name: a plan problem unless
-    /// --accept-empty names one of its devices, then a note; a note too for
-    /// a destroyed one.  Nothing is made on its devices, so status's close
-    /// check doesn't look for its label there (`Built::zfs_set_aside`).
+    /// --accept-empty names one of its devices, then a note; a destroyed one
+    /// too.  Nothing is made on its devices, so status's close check doesn't
+    /// look for its label there (`Built::zfs_set_aside`).
     pub(crate) fn pool_not_imported(&mut self, p: &Value, name: &str, why: &str) {
-        const DESTROYED: u64 = 2; // OpenZFS's POOL_STATE_DESTROYED
         let on: Vec<String> = p
             .get("member_devices")
             .and_then(Value::as_array)
@@ -1222,11 +1221,7 @@ impl Builder<'_> {
             .filter(|d| self.opts.accept_empty.contains(d))
             .cloned()
             .collect();
-        if p.get("state").and_then(Value::as_u64) == Some(DESTROYED) {
-            self.notes.push(format!(
-                "ZFS pool {name} (on {devs}) was destroyed before the dump was made: nothing is made there"
-            ));
-        } else if asked.is_empty() {
+        if asked.is_empty() {
             let dev = on.first().map_or("", String::as_str);
             self.coded(
                 Problem::new(
@@ -1240,12 +1235,11 @@ impl Builder<'_> {
                 .with("guid", s(p, "pool_guid").unwrap_or_default()),
             );
             return;
-        } else {
-            self.accepted.extend(asked);
-            self.notes.push(format!(
-                "--accept-empty: ZFS pool {name} (on {devs}) isn't made again: it wasn't imported when the dump was made, so no backup has what was in it, and whatever the target holds there is erased"
-            ));
         }
+        self.accepted.extend(asked);
+        self.notes.push(format!(
+            "--accept-empty: ZFS pool {name} (on {devs}) isn't made again: it wasn't imported when the dump was made, so no backup has what was in it, and whatever the target holds there is erased"
+        ));
         for d in on {
             if !self.zfs_set_aside.contains(&d) {
                 self.zfs_set_aside.push(d);

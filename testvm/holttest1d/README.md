@@ -648,7 +648,13 @@ than r151060, ...)"); the illumos image's build refuses one too
 (stick/illumos/platform.conf's `BASE_RELEASE_MIN`, and its build VM's
 kernel in `build.sh info`).  The boot state is the enabled services that say they
 aren't running (FreeBSD's `service -e`, OpenBSD's `rcctl ls failed`,
-illumos' `svcs`, AlpineBSD's `s6-rc -da list`).
+illumos' `svcs`, AlpineBSD's `s6-rc -da list`).  Haiku's is launch_daemon's
+enabled services that don't run and, "up TEAM", the servers, sshd, the
+Deskbar and the Tracker that do, read once three readings 5 s apart agree and
+have the desktop in them (120 s at most, then as it is): one that lost its
+desktop or a server FAILs with what is missing.  Left out are the three
+services applications start on demand (notification, MIDI and print
+servers).
 
 The listings, mtree's comparison, the boot state and the health check each
 prove that they ran to their end (`ask`): the guest says so, with the

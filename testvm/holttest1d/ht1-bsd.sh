@@ -265,7 +265,18 @@ case $G in
     haiku*)
         PLAT=haiku RG=haiku6 DISK= RAWSFX= GUSER=user ATTR_KINDS=(attr)
         GPATH=/bin:/boot/system/bin:/boot/system/non-packaged/bin
-        BOOTSTATE='echo haiku'
+        # launch_daemon's enabled services that aren't running, and "up TEAM"
+        # for the servers, sshd, the Deskbar and the Tracker: a desktop that
+        # doesn't come up has neither of those two.  Settled: the same three
+        # times, 5 s apart, with both in it, or 120 s (15 readings over 3 boots
+        # of haiku6 were one and the same, from the first SSH answer on).  Not
+        # the services an application starts on demand (their launch_roster
+        # info's event is "or [demand]"; notify(1) starts the first).
+        BOOTSTATE='E=$(printf "\033"); D="notification_server|midi_server|print_server"
+S() { launch_roster list | sed "s/$E\[[0-9;]*m//g" | awk "\$2 == \"service\" && \$4 == \"yes\" && \$3 != \"running\" {print \"down \" \$1}" | grep -vE "haiku-($D)|be-psrv"
+ps | sed -nE "s/( +[0-9]+){4} *\$//; /servers\/($D)/d; s/^\/boot\/system\/(servers\/|Deskbar|Tracker|bin\/sshd )/up &/p"; }
+launch_roster list | grep -q running || { echo "launch_roster lists no service running"; exit 1; }
+i=0; c=0; n=$(S); while [ $c -lt 2 ] && [ $i -lt 24 ]; do i=$((i + 1)); c=$((c + 1)); o=$n; sleep 5; n=$(S); [ "$n" = "$o" ] && [ "$(echo "$n" | grep -c -e "^up .*/Deskbar" -e "^up .*/Tracker")" = 2 ] || c=0; done; printf "%s\n" "$n" | sort'
         # The boot stage's log goes in system/var/log there (/var is it).
         EXTRA_BOOT_RE='\./system/var/log(/bko-holt(/.*)?)?$' ;;
     *) echo "ht1-bsd: no rescuer for $G yet" >&2; exit 2 ;;
@@ -1921,9 +1932,10 @@ restored_state() {
     elif [[ ! -f $R/logs/source-bootstate.txt ]]; then
         harness "boot state: not compared: the source's was never read"
     elif diff -q "$R/logs/source-bootstate.txt" "$R/logs/restored-bootstate.txt" >/dev/null; then
-        ok "boot state as the source's ($(grep -c . "$R/logs/restored-bootstate.txt") services down on both)"
+        ok "boot state as the source's ($(grep -c '^down ' "$R/logs/restored-bootstate.txt") services down on both$(grep -q '^up ' "$R/logs/restored-bootstate.txt" && echo ", $(grep -c '^up ' "$R/logs/restored-bootstate.txt") teams up"))"
     else
-        bad "boot state: source $(tr '\n' ' ' < "$R/logs/source-bootstate.txt"), restored $(tr '\n' ' ' < "$R/logs/restored-bootstate.txt")"
+        # (Haiku's are 20 lines on each side: the ones both have say nothing.)
+        bad "boot state: source $(grep -vxFf "$R/logs/restored-bootstate.txt" "$R/logs/source-bootstate.txt" | tr '\n' ' '), restored $(grep -vxFf "$R/logs/source-bootstate.txt" "$R/logs/restored-bootstate.txt" | tr '\n' ' ')"
     fi
     if ask "$gkey" "$HEALTH" "$R/logs/restored-health.txt"; then
         # MISSING-TOOL: a check that never ran, a FAIL whatever the source said.
@@ -2901,6 +2913,7 @@ attrs_compare() {
     ((rc <= 1)) || { harness "attributes: not compared: diff of the two listings: exit $rc"; return 0; }
     if [[ ! -s $out ]]; then
         ok "attributes: the source's $(grep -c . "$src") are the restored tree's ($(sed 's/^# HT1 \([a-z]*\).*/\1/' "$src" | sort | uniq -c | awk '{ printf "%s%s %s", s, $1, $2; s = ", " }'))"
+        rm -f "$src" "$dst"   # (src.listing has them)
     else
         bad "attributes: $(grep -c . "$out") differences: $(head -n 5 "$out" | cut -c1-120 | tr '\n' ' ')"
     fi
@@ -2913,7 +2926,6 @@ phase_verify() {
     backup_failed verify && return
     # t2-only: rescue
     [[ -z $RESCUE_FAILED ]] || { say "note: verify not run: bko-rescue's restore didn't end in Done (its FAIL above)"; return; }
-        rm -f "$src" "$dst"   # (src.listing has them)
     # t2-only-end
     # GELI, as the backup's: the rescuer boots through console-boot.py and
     # attaches the restored providers with the passphrase load gave them.

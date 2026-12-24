@@ -548,6 +548,37 @@ for x in freebsd15 netbsd11 alpinebsd openbsd8 dragonfly6 omnios60; do
     chk "$x: and on the source the harness's, with no state to compare with" eval '[[ $(rep) == "HARN boot state: the source'"'"'s: exit 1: "* && ! -e $R/logs/source-bootstate.txt ]]'
 done
 unflag down-a noservice
+# Haiku's: launch_daemon's services and the teams (haiku6's own words for
+# them, colours and all); three readings alike with the desktop in them.
+stub sleep "echo x >> $T/sleeps; [ ! -e $T/late ] || [ \$(grep -c x $T/sleeps) -lt 3 ] || rm -f $T/no-desktop $T/late"
+stub launch_roster "[ ! -e $T/noservice ] || exit 1; printf '%b\n' 'Name Type State Enabled' '\\033[1mx-vnd.be-post service \\033[0mstopped yes' 'x-vnd.be-tskb service running yes' 'x-vnd.haiku-installer job stopped yes' 'x-vnd.be-psrv service stopped yes'
+[ -e $T/notified ] && echo 'x-vnd.haiku-notification_server service running yes' || echo 'x-vnd.haiku-notification_server service stopped yes'
+[ -e $T/down-a ] && echo 'x-vnd.haiku-media_server service stopped yes' || echo 'x-vnd.haiku-media_server service running yes'"
+stub ps "[ \$# = 0 ] || exec /bin/ps \"\$@\"
+echo 'Team                                                  Id #Threads  Gid  Uid '
+echo 'kernel_team                                            1       35    0    0 '
+echo '/boot/system/servers/launch_daemon user               57        2    0    0 '
+echo \"/packages/openssh-10/.self/lib/openssh/sshd-session -D -R   \$\$        1    0    0 \"
+[ -e $T/no-desktop ] || { echo '/boot/system/Deskbar                                 111        6    0    0 '; echo \"/boot/system/Tracker                                 \$\$        9    0    0 \"; }
+[ ! -e $T/notified ] || echo '/boot/system/servers/notification_server             312        2    0    0 '
+[ -e $T/down-a ] || echo '/boot/system/servers/media_server                     64        4    0    0 '
+echo '/boot/system/bin/sshd -D                             120        1    0    0 '
+echo '/bin/ps                                              223        1    0    0 '"
+BOOTSTATE=$(bootstate_of haiku6); rm -f "${T:?}/sleeps"; src_state; dst_state
+chk "haiku6: its services and teams, not what runs on demand nor its own session" eval '[[ $(tr "\n" "|" < "$R/logs/source-bootstate.txt") == "down x-vnd.be-post|up /boot/system/Deskbar|up /boot/system/Tracker|up /boot/system/bin/sshd -D|up /boot/system/servers/launch_daemon user|up /boot/system/servers/media_server|" ]]'
+chk "haiku6: the same restored: PASS, after three readings alike each" eval '[[ $(rep | head -n 1) == "PASS boot state as the source'"'"'s (1 services down on both, 5 teams up)" && $(grep -c x "$T/sleeps") == 4 ]]'
+flag notified; dst_state
+chk "haiku6: a notification server started on demand is no difference" eval '[[ $(rep | head -n 1) == "PASS boot state as "* ]]'
+unflag notified; flag down-a; dst_state
+chk "haiku6: a service that didn't come up: FAIL, only what differs" eval '[[ $(rep | head -n 1) == "FAIL boot state: source up /boot/system/servers/media_server , restored down x-vnd.haiku-media_server " ]]'
+unflag down-a; flag no-desktop; rm -f "${T:?}/sleeps"; dst_state
+chk "haiku6: a desktop that never comes up: waited for, then FAIL" eval '[[ $(rep | head -n 1) == "FAIL boot state: source up /boot/system/Deskbar up /boot/system/Tracker , restored " && $(grep -c x "$T/sleeps") == 24 ]]'
+flag late; rm -f "${T:?}/sleeps"; dst_state
+chk "haiku6: one that comes up late: PASS" eval '[[ $(rep | head -n 1) == "PASS boot state as "* && ! -e $T/no-desktop ]]'
+unflag late no-desktop; flag noservice; dst_state
+chk "haiku6: no launch_daemon to ask: FAIL" eval '[[ $(rep | head -n 1) == "FAIL boot state: the restored system'"'"'s: exit 1: "* ]]'
+unflag noservice; rm -f "${STUBS:?}/sleep" "${STUBS:?}/ps"
+unflag down-a noservice
 BOOTSTATE=$(bootstate_of openbsd8)
 src_state; ANS=(lost lost lost); dst_state
 chk "the restored boot state never read: a harness FAIL, though the source's is as empty" eval '[[ $(rep) == "HARN boot state: the restored system'"'"'s: no whole answer from the guest in 3 tries"*"PASS health: "* ]]'

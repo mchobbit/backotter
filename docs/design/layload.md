@@ -1568,8 +1568,12 @@ Never the stick's defaults: every feature on or off as the source had it.
   line mounts the seed's, that one's,
   as has one that counts more devices than the dump lists (an older dump
   of a seed, or a device that was missing): the plan says so, and refuses
-  before anything is wiped (`data_wont_fit`) when its files, and 5% or
-  mkfs.btrfs's own first chunks beside them, don't fit there.  Where the
+  before anything is wiped (`data_wont_fit`) when its files don't fit
+  there: beside them it counts 5%, or the metadata and system chunks as
+  often as their profile stores them, each at least as big as mkfs.btrfs
+  makes the first (32 MiB, twice with dup).  It refuses too where one of
+  the devices is smaller than mkfs.btrfs takes (109 MiB with data single
+  and metadata dup), which `btrfs device add` took.  Where the
   backup leaves out some of its subvolumes (snapshots no mount shows),
   what the source had used says nothing certain: a WARNING with the
   numbers, no refusal.  A profile

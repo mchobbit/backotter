@@ -69,12 +69,14 @@ bytes used 168132608
 uuid aa85a81f-bb6b-4fdb-84eb-b84cab324975
 ";
 
-/// A whole-disk btrfs device of 40 MiB: the one numbered ID of the COUNT of
+/// What each disk of these machines has, but where a test says otherwise.
+const DISK: usize = 400 * MIB;
+
+/// The start of a btrfs device of SIZE: the one numbered ID of the COUNT of
 /// the btrfs FSID, which holds USED.
-fn device(fsid: &str, id: u64, count: u64, used: usize, seed: bool) -> Vec<u8> {
-    let size = 40 * MIB as u64;
+fn device_of(size: usize, fsid: &str, id: u64, count: u64, used: usize, seed: bool) -> Vec<u8> {
+    let size = size as u64;
     let mut img = btrfs::sample::image("seedy", 0x1 | 0x20 | 0x40 | 0x100 | 0x200);
-    img.resize(40 * MIB, 0);
     let sb = &mut img[0x10000..0x11000];
     let hex: String = fsid.chars().filter(|c| *c != '-').collect();
     for (i, b) in sb[0x20..0x30].iter_mut().enumerate() {
@@ -89,6 +91,23 @@ fn device(fsid: &str, id: u64, count: u64, used: usize, seed: bool) -> Vec<u8> {
     sb[0xd1..0xd9].copy_from_slice(&size.to_le_bytes());
     sb[0x10b] = 0xd0 + u8::try_from(id).unwrap();
     img
+}
+
+fn device(fsid: &str, id: u64, count: u64, used: usize, seed: bool) -> Vec<u8> {
+    device_of(DISK, fsid, id, count, used, seed)
+}
+
+/// The disk NAME of T, of SIZE bytes and starting with IMG.
+fn disk(t: &Tree, name: &str, size: usize, img: &[u8]) {
+    let minor = 16 * (name.as_bytes()[2] - b'a');
+    t.disk(name, &format!("254:{minor}"), img, 512).file(
+        &format!("/sys/block/{name}/size"),
+        format!("{}\n", size / 512),
+    );
+    let node = std::fs::OpenOptions::new()
+        .write(true)
+        .open(t.p(&format!("/dev/{name}")));
+    node.unwrap().set_len(size as u64).unwrap();
 }
 
 /// `bios_btrfs_runner`, and no subvolumes in what is mounted at /srv and
@@ -139,8 +158,9 @@ fn sprouted(used: usize) -> Tree {
         &mount("vdd", "/srv"),
         "LABEL=seedy /srv btrfs defaults 0 0\n",
     );
-    t.disk("vdc", "254:32", &device(SEED, 1, 1, 4 * MIB, true), 512)
-        .disk("vdd", "254:48", &device(SPROUT, 2, 2, used, false), 512);
+    disk(&t, "vdc", DISK, &device(SEED, 1, 1, 40 * MIB, true));
+    disk(&t, "vdd", DISK, &device(SPROUT, 2, 2, used, false));
+
     in_sysfs(&t, SPROUT, &[("vdc", 1, SEED), ("vdd", 2, SPROUT)]);
     t
 }
@@ -222,7 +242,7 @@ fn one<'a>(l: &'a [String], fsid: &str) -> &'a str {
 /// partitions the source's had, and the plan says what doesn't come back.
 #[test]
 fn a_btrfs_on_a_seed_comes_back_as_one() {
-    let v = run(&sprouted(6 * MIB), true, runner());
+    let v = run(&sprouted(60 * MIB), true, runner());
     assert_eq!(
         seeds(&v, SPROUT),
         format!(r#"[{{"devid":1,"uuid":"{SEED}","device":"vdc"}}]"#)
@@ -277,9 +297,9 @@ fn a_btrfs_on_a_seed_of_an_older_kernel() {
         &mount("vdd", "/srv"),
         &format!("UUID={SPROUT} /srv btrfs defaults 0 0\n"),
     );
-    t.disk("vdc", "254:32", &device(SEED, 1, 1, 4 * MIB, true), 512)
-        .disk("vdd", "254:48", &device(SPROUT, 2, 2, 6 * MIB, false), 512)
-        .dir(&format!("/sys/fs/btrfs/{SPROUT}/devices/vdc"))
+    disk(&t, "vdc", DISK, &device(SEED, 1, 1, 40 * MIB, true));
+    disk(&t, "vdd", DISK, &device(SPROUT, 2, 2, 60 * MIB, false));
+    t.dir(&format!("/sys/fs/btrfs/{SPROUT}/devices/vdc"))
         .dir(&format!("/sys/fs/btrfs/{SPROUT}/devices/vdd"));
     let v = run(&t, true, runner());
     assert_eq!(
@@ -305,8 +325,9 @@ fn a_btrfs_on_a_seed_of_an_older_kernel() {
 #[test]
 fn an_unmounted_btrfs_on_a_seed() {
     let t = machine("", "LABEL=seedy /srv btrfs noauto 0 0\n");
-    t.disk("vdc", "254:32", &device(SEED, 1, 1, 4 * MIB, true), 512)
-        .disk("vdd", "254:48", &device(SPROUT, 2, 2, 6 * MIB, false), 512);
+    disk(&t, "vdc", DISK, &device(SEED, 1, 1, 40 * MIB, true));
+    disk(&t, "vdd", DISK, &device(SPROUT, 2, 2, 60 * MIB, false));
+
     let r = runner()
         .with(
             "btrfs inspect-internal dump-super /dev/vdd",
@@ -352,14 +373,15 @@ fn two_btrfs_on_one_seed() {
                 "UUID={SPROUT} /srv btrfs defaults 0 0\nUUID={OTHER} /srv2 btrfs defaults 0 0\n"
             ),
         );
-        t.disk("vdc", "254:32", &device(SEED, 1, 1, 4 * MIB, true), 512)
-            .disk("vdd", "254:48", &device(SPROUT, 2, 2, 6 * MIB, false), 512)
-            .disk("vde", "254:64", &device(OTHER, 2, 2, used, false), 512);
+        disk(&t, "vdc", DISK, &device(SEED, 1, 1, 40 * MIB, true));
+        disk(&t, "vdd", DISK, &device(SPROUT, 2, 2, 60 * MIB, false));
+        disk(&t, "vde", DISK, &device(OTHER, 2, 2, used, false));
+
         in_sysfs(&t, SPROUT, &[("vdc", 1, SEED), ("vdd", 2, SPROUT)]);
         in_sysfs(&t, OTHER, &[("vdc", 1, SEED), ("vde", 2, OTHER)]);
         run(&t, true, runner())
     };
-    let v = two(6 * MIB);
+    let v = two(60 * MIB);
     let b = plan(&v, &[]);
     assert_eq!(b.problems, Vec::<String>::new());
     assert_eq!(
@@ -373,7 +395,7 @@ fn two_btrfs_on_one_seed() {
     assert_eq!(
         one(&b.notes, OTHER),
         format!(
-            "btrfs {OTHER} was built on the seed device vdc (btrfs {SEED}), which can't be one of its devices here: 2 filesystems are built on it; it's made as an ordinary btrfs on vde alone (its files are 6 MiB and it has 40 MiB); vdc is made a btrfs of its own, empty and no seed any more"
+            "btrfs {OTHER} was built on the seed device vdc (btrfs {SEED}), which can't be one of its devices here: 2 filesystems are built on it; it's made as an ordinary btrfs on vde alone (its files are 60 MiB and it has 400 MiB); vdc is made a btrfs of its own, empty and no seed any more"
         )
     );
     assert!(
@@ -382,17 +404,17 @@ fn two_btrfs_on_one_seed() {
         b.notes
     );
 
-    let v = two(36 * MIB);
+    let v = two(360 * MIB);
     let b = plan(&v, &[]);
     assert_eq!(b.problems.len(), 1, "{:#?}", b.problems);
     assert_eq!(
         one(&b.problems, OTHER),
         format!(
-            "btrfs {OTHER} was built on the seed device vdc (btrfs {SEED}), which can't be one of its devices here: 2 filesystems are built on it; on vde alone its files won't fit: they take 36 MiB, need 60 MiB with room to spare, and it has 40 MiB; change that on the source, or add a device to it there (btrfs device add), and dump it again, or give a bigger disk"
+            "btrfs {OTHER} was built on the seed device vdc (btrfs {SEED}), which can't be one of its devices here: 2 filesystems are built on it; on vde alone its files won't fit: they take 360 MiB, need 441 MiB with room to spare, and it has 400 MiB; change that on the source, or add a device to it there (btrfs device add), and dump it again, or give a bigger disk"
         )
     );
     // On a bigger one they do.
-    let b = plan(&v, &[("vde", 200 * MIB as u64)]);
+    let b = plan(&v, &[("vde", 600 * MIB as u64)]);
     assert_eq!(b.problems, Vec::<String>::new());
 }
 
@@ -400,7 +422,7 @@ fn two_btrfs_on_one_seed() {
 /// btrfs of its own.
 #[test]
 fn a_seed_that_fstab_mounts_too() {
-    let t = sprouted(6 * MIB);
+    let t = sprouted(60 * MIB);
     let was = std::fs::read_to_string(t.root().join("etc/fstab")).unwrap();
     t.file(
         "/etc/fstab",
@@ -461,7 +483,7 @@ fn fstab_names_the_seed_where_the_new_btrfs_is_mounted() {
         (format!("/dev/disk/by-uuid/{SEED}"), true),
         ("/dev/vdc".to_string(), false),
     ] {
-        let v = named(36 * MIB, &format!("{spec} /srv btrfs defaults 0 0\n"));
+        let v = named(360 * MIB, &format!("{spec} /srv btrfs defaults 0 0\n"));
         let line = arr(&v, &["storage", "fstab"])
             .iter()
             .find(|e| s(e, &["file"]) == "/srv")
@@ -506,7 +528,7 @@ fn fstab_names_the_seed_where_the_new_btrfs_is_mounted() {
     // Two lines, two subvolumes of it: one note.  A line where something
     // else is mounted, or nothing, is the seed's own.
     let v = named(
-        6 * MIB,
+        60 * MIB,
         &format!("UUID={SEED} /srv btrfs defaults 0 0\nUUID={SEED} /golden btrfs ro,noauto 0 0\n"),
     );
     let b = plan(&v, &[]);
@@ -522,12 +544,12 @@ fn fstab_names_the_seed_where_the_new_btrfs_is_mounted() {
 /// the seed there goes on naming it: it stays, and the files go to it.
 #[test]
 fn fstab_names_the_seed_and_the_system_writes_it() {
-    let mut v = named(6 * MIB, &format!("UUID={SEED} /srv btrfs defaults 0 0\n"));
+    let mut v = named(60 * MIB, &format!("UUID={SEED} /srv btrfs defaults 0 0\n"));
     set_at(&mut v, &["os", "id"], Value::from("nixos"));
     set_at(&mut v, &["os", "version_id"], Value::from("26.05"));
     let b = plan(&v, &[]);
     assert!(
-        one(&b.notes, SPROUT).contains(": fstab's line for /srv names it, and NixOS writes fstab itself; fstab's line for /srv mounts vdc, so its files go there (they are 6 MiB and it has 40 MiB); vdd is made a btrfs of its own, empty; vdc is no seed any more"),
+        one(&b.notes, SPROUT).contains(": fstab's line for /srv names it, and NixOS writes fstab itself; fstab's line for /srv mounts vdc, so its files go there (they are 60 MiB and it has 400 MiB); vdd is made a btrfs of its own, empty; vdc is no seed any more"),
         "{:#?}",
         b.notes
     );
@@ -540,7 +562,7 @@ fn fstab_names_the_seed_and_the_system_writes_it() {
 fn files_that_go_to_the_seeds_own_device() {
     let fstab =
         format!("UUID={SEED} /srv btrfs defaults 0 0\nUUID={SEED} /golden btrfs ro,noauto 0 0\n");
-    let v = named(6 * MIB, &fstab);
+    let v = named(60 * MIB, &fstab);
     let b = plan(&v, &[]);
     assert_eq!(b.problems, Vec::<String>::new());
     assert_eq!(
@@ -550,20 +572,20 @@ fn files_that_go_to_the_seeds_own_device() {
     assert_eq!(
         one(&b.notes, SPROUT),
         format!(
-            "btrfs {SPROUT} was built on the seed device vdc (btrfs {SEED}), which can't be one of its devices here: fstab's line for /golden mounts it by itself; fstab's line for /srv mounts vdc, so its files go there (they are 6 MiB and it has 40 MiB); vdd is made a btrfs of its own, empty; vdc is no seed any more"
+            "btrfs {SPROUT} was built on the seed device vdc (btrfs {SEED}), which can't be one of its devices here: fstab's line for /golden mounts it by itself; fstab's line for /srv mounts vdc, so its files go there (they are 60 MiB and it has 400 MiB); vdd is made a btrfs of its own, empty; vdc is no seed any more"
         )
     );
-    let v = named(36 * MIB, &fstab);
+    let v = named(360 * MIB, &fstab);
     // (The other's own disk being bigger is no help.)
-    let b = plan(&v, &[("vdd", 200 * MIB as u64)]);
+    let b = plan(&v, &[("vdd", 600 * MIB as u64)]);
     assert_eq!(b.problems.len(), 1, "{:#?}", b.problems);
     assert_eq!(
         one(&b.problems, SPROUT),
         format!(
-            "btrfs {SPROUT} was built on the seed device vdc (btrfs {SEED}), which can't be one of its devices here: fstab's line for /golden mounts it by itself; fstab's line for /srv mounts vdc, so its files go there, and won't fit: they take 36 MiB, need 60 MiB with room to spare, and it has 40 MiB; give that line UUID={SPROUT} on the source and dump it again, or give a bigger disk"
+            "btrfs {SPROUT} was built on the seed device vdc (btrfs {SEED}), which can't be one of its devices here: fstab's line for /golden mounts it by itself; fstab's line for /srv mounts vdc, so its files go there, and won't fit: they take 360 MiB, need 441 MiB with room to spare, and it has 400 MiB; give that line UUID={SPROUT} on the source and dump it again, or give a bigger disk"
         )
     );
-    let b = plan(&v, &[("vdc", 200 * MIB as u64)]);
+    let b = plan(&v, &[("vdc", 600 * MIB as u64)]);
     assert_eq!(b.problems, Vec::<String>::new());
 }
 
@@ -573,7 +595,7 @@ fn files_that_go_to_the_seeds_own_device() {
 fn the_boot_configuration_names_the_seed_for_the_root() {
     let root = "b0b1b2b3-b4b5-b6b7-b8b9-babbbcbdbebf";
     let with = |boot: &str| {
-        let t = sprouted(6 * MIB);
+        let t = sprouted(60 * MIB);
         let edit = |f: &str, was: &str, new: &str| {
             let old = std::fs::read_to_string(t.root().join(&f[1..])).unwrap();
             assert!(old.contains(was), "{f}: {old}");
@@ -604,7 +626,7 @@ fn the_boot_configuration_names_the_seed_for_the_root() {
 /// The boot configuration naming the seed's UUID keeps it by itself too.
 #[test]
 fn a_seed_the_boot_configuration_names() {
-    let t = sprouted(6 * MIB);
+    let t = sprouted(60 * MIB);
     let was = std::fs::read_to_string(t.root().join("proc/cmdline")).unwrap();
     t.file(
         "/proc/cmdline",
@@ -627,9 +649,10 @@ fn a_chain_of_seeds_and_a_seed_of_two_devices() {
         &mount("vde", "/srv"),
         &format!("UUID={OTHER} /srv btrfs defaults 0 0\n"),
     );
-    t.disk("vdc", "254:32", &device(SEED, 1, 1, 4 * MIB, true), 512)
-        .disk("vdd", "254:48", &device(SPROUT, 2, 2, 6 * MIB, true), 512)
-        .disk("vde", "254:64", &device(OTHER, 3, 3, 36 * MIB, false), 512);
+    disk(&t, "vdc", DISK, &device(SEED, 1, 1, 40 * MIB, true));
+    disk(&t, "vdd", DISK, &device(SPROUT, 2, 2, 60 * MIB, true));
+    disk(&t, "vde", DISK, &device(OTHER, 3, 3, 360 * MIB, false));
+
     in_sysfs(
         &t,
         OTHER,
@@ -676,9 +699,10 @@ fn a_chain_of_seeds_and_a_seed_of_two_devices() {
         &mount("vde", "/srv"),
         &format!("UUID={OTHER} /srv btrfs defaults 0 0\n"),
     );
-    t.disk("vdc", "254:32", &device(SEED, 1, 2, 4 * MIB, true), 512)
-        .disk("vdd", "254:48", &device(SEED, 2, 2, 4 * MIB, true), 512)
-        .disk("vde", "254:64", &device(OTHER, 3, 3, 36 * MIB, false), 512);
+    disk(&t, "vdc", DISK, &device(SEED, 1, 2, 40 * MIB, true));
+    disk(&t, "vdd", DISK, &device(SEED, 2, 2, 40 * MIB, true));
+    disk(&t, "vde", DISK, &device(OTHER, 3, 3, 360 * MIB, false));
+
     in_sysfs(
         &t,
         OTHER,
@@ -705,30 +729,30 @@ fn an_older_dump_with_a_device_short() {
         }
         v
     };
-    let b = plan(&old(6 * MIB), &[]);
+    let b = plan(&old(60 * MIB), &[]);
     assert_eq!(b.problems, Vec::<String>::new());
     assert_eq!(mkfs(&b, SEED).len(), 1);
     assert_eq!(mkfs(&b, SPROUT).len(), 1);
     assert_eq!(
         one(&b.notes, SPROUT),
         format!(
-            "btrfs {SPROUT} counts 2 devices, and the dump has 1 of them (vdd): the rest was missing, or is a seed device it is built on, which an older bko-holt's dump doesn't say (another btrfs is on vda6, vdc); it's made as an ordinary btrfs on vdd alone (its files are 6 MiB and it has 40 MiB)"
+            "btrfs {SPROUT} counts 2 devices, and the dump has 1 of them (vdd): the rest was missing, or is a seed device it is built on, which an older bko-holt's dump doesn't say (another btrfs is on vda6, vdc); it's made as an ordinary btrfs on vdd alone (its files are 60 MiB and it has 400 MiB)"
         )
     );
-    let b = plan(&old(36 * MIB), &[]);
+    let b = plan(&old(360 * MIB), &[]);
     assert_eq!(b.problems.len(), 1, "{:#?}", b.problems);
     let p = one(&b.problems, SPROUT);
-    assert!(p.contains("on vdd alone its files won't fit: they take 36 MiB, need 60 MiB with room to spare, and it has 40 MiB"), "{p}");
+    assert!(p.contains("on vdd alone its files won't fit: they take 360 MiB, need 441 MiB with room to spare, and it has 400 MiB"), "{p}");
     assert!(
         p.ends_with("; dump the source again with this bko-holt, which says whether it is, or make room on the source, or add a device to it there (btrfs device add), and dump and back it up again, or give a bigger disk"),
         "{p}"
     );
-    let b = plan(&old(36 * MIB), &[("vdd", 200 * MIB as u64)]);
+    let b = plan(&old(360 * MIB), &[("vdd", 600 * MIB as u64)]);
     assert_eq!(b.problems, Vec::<String>::new());
 
     // It took the first with the label both have for fstab's: the files go
     // where they were mounted, not to the seed's disk.
-    let mut v = old(6 * MIB);
+    let mut v = old(60 * MIB);
     let Some(Value::Arr(a)) = v.at_mut(&["storage", "fstab"]) else {
         panic!("no fstab")
     };
@@ -837,7 +861,8 @@ fn an_unmounted_btrfs_with_a_device_missing() {
     let missing = TREE.replace(SEED, SPROUT);
     let dumped = |mounts: &str| {
         let t = machine(mounts, &format!("UUID={SPROUT} /srv btrfs noauto 0 0\n"));
-        t.disk("vdd", "254:48", &device(SPROUT, 2, 2, 36 * MIB, false), 512);
+        disk(&t, "vdd", DISK, &device(SPROUT, 2, 2, 360 * MIB, false));
+
         if !mounts.is_empty() {
             in_sysfs(&t, SPROUT, &[("vdd", 2, SPROUT)]);
             t.file(
@@ -888,23 +913,27 @@ fn a_btrfs_on_a_seed_fitted_and_reformatted() {
             &mount("vdd1", "/srv"),
             &format!("UUID={SPROUT} /srv btrfs defaults 0 0\n{fstab}"),
         );
-        let mut img = vec![0; 48 * MIB];
+        let mut img = vec![0; 124 * MIB];
         let spec = GptSpec {
             disk_guid: "6f1c2c3d-0000-4000-8000-00000000dddd",
             parts: vec![(
                 LINUX,
                 "11112222-3333-4444-5555-66667777dddd",
                 2048,
-                83967,
+                247807,
                 0,
                 "",
             )],
         };
         write_gpt(&mut img, 512, &spec);
-        put(&mut img, 2048, &device(SPROUT, 2, 2, 30 * MIB, false));
-        t.disk("vdc", "254:32", &device(SEED, 1, 1, 4 * MIB, true), 512)
-            .disk("vdd", "254:48", &img, 512)
-            .partition("vdd", "vdd1", "254:49", 1, 2048, 81920, &img);
+        put(
+            &mut img,
+            2048,
+            &device_of(120 * MIB, SPROUT, 2, 2, 50 * MIB, false),
+        );
+        disk(&t, "vdc", DISK, &device(SEED, 1, 1, 40 * MIB, true));
+        t.disk("vdd", "254:48", &img, 512)
+            .partition("vdd", "vdd1", "254:49", 1, 2048, 245760, &img);
         in_sysfs(&t, SPROUT, &[("vdc", 1, SEED), ("vdd1", 2, SPROUT)]);
         run(&t, true, runner())
     };
@@ -945,7 +974,7 @@ fn a_btrfs_on_a_seed_fitted_and_reformatted() {
     assert_eq!(b.problems.len(), 1, "{:#?}", b.problems);
     let p = one(&b.problems, SPROUT);
     assert!(
-        p.contains("on vdd1 alone its files won't fit: they take 30 MiB,")
+        p.contains("on vdd1 alone its files won't fit: they take 50 MiB,")
             && p.ends_with("or give a bigger disk and let vdd1 grow (--fit vdd=fill)"),
         "{p}"
     );
@@ -959,7 +988,7 @@ fn a_btrfs_on_a_seed_fitted_and_reformatted() {
     let b = plan(&fit.v.unwrap(), &[]);
     assert_eq!(b.problems, Vec::<String>::new());
     assert!(
-        one(&b.notes, SPROUT).contains("(its files are 30 MiB and it has 29"),
+        one(&b.notes, SPROUT).contains("(its files are 50 MiB and it has 29"),
         "{:#?}",
         b.notes
     );
@@ -971,7 +1000,7 @@ fn a_btrfs_on_a_seed_fitted_and_reformatted() {
 #[test]
 fn profiles_with_fewer_devices() {
     let with = |data: &str, meta: &str| {
-        let t = sprouted(6 * MIB);
+        let t = sprouted(60 * MIB);
         let was = std::fs::read_to_string(t.root().join("etc/fstab")).unwrap();
         t.file(
             "/etc/fstab",
@@ -1005,11 +1034,98 @@ fn profiles_with_fewer_devices() {
     assert_eq!(made(&b), "-d single -m dup");
 }
 
+/// What the sprout's files need of its own disk, which has SIZE here: that
+/// data fits beside the first chunks mkfs.btrfs makes, and that metadata is
+/// stored twice (dup) though the superblock's figure has it once.  The sizes
+/// are of real files that were copied to an ordinary btrfs (2026-12-24).
+#[test]
+fn files_beside_the_metadata() {
+    let t = sprouted(60 * MIB);
+    let was = std::fs::read_to_string(t.root().join("etc/fstab")).unwrap();
+    t.file(
+        "/etc/fstab",
+        was + &format!("UUID={SEED} /golden btrfs ro,noauto 0 0\n"),
+    )
+    .file(
+        &format!("/sys/fs/btrfs/{SPROUT}/allocation/metadata/bytes_used"),
+        "1966080\n",
+    );
+    let v = run(&t, true, runner());
+    let metadata = &["metadata", "bytes_used"];
+    assert_eq!(u(entry(&v, SPROUT), metadata), 1_966_080);
+    assert_eq!(entry(&v, SEED).get("metadata"), None);
+    for (size, used, of_it, fits) in [
+        (300, 215, 1, true),
+        (300, 222, 1, false),
+        (130, 45, 1, true),
+        (130, 80, 1, false),
+        (200, 98, 96, false),
+        (400, 98, 96, true),
+        (400, 300, 1, true),
+    ] {
+        let mut v = v.clone();
+        crate::load::layout::for_each_device_mut(&mut v, |d| {
+            if s(d, &["name"]) == "vdd" {
+                set_at(d, &["content", "bytes_used"], Value::Int(used << 20));
+            }
+        });
+        set_at(entry_mut(&mut v, SPROUT), metadata, Value::Int(of_it << 20));
+        let b = plan(&v, &[("vdd", size << 20)]);
+        assert_eq!(
+            b.problems.is_empty(),
+            fits,
+            "{used} on {size}: {:#?}",
+            b.problems
+        );
+    }
+}
+
+/// `btrfs device add` takes a device mkfs.btrfs doesn't: the plan says so
+/// before the wipe, whether the btrfs is made on both or on its own.
+#[test]
+fn an_added_device_too_small_for_mkfs() {
+    for (golden, on) in [
+        (String::new(), "/dev/vtc /dev/vtd"),
+        (
+            format!("UUID={SEED} /golden btrfs ro,noauto 0 0\n"),
+            "/dev/vtd",
+        ),
+    ] {
+        let of = |mib: usize| {
+            let t = machine(
+                &mount("vdd", "/srv"),
+                &format!("UUID={SPROUT} /srv btrfs defaults 0 0\n{golden}"),
+            );
+            disk(&t, "vdc", DISK, &device(SEED, 1, 1, 8 * MIB, true));
+            let img = device_of(mib * MIB, SPROUT, 2, 2, 9 * MIB, false);
+            disk(&t, "vdd", mib * MIB, &img);
+            in_sysfs(&t, SPROUT, &[("vdc", 1, SEED), ("vdd", 2, SPROUT)]);
+            run(&t, true, runner())
+        };
+        for mib in [48, 108] {
+            let v = of(mib);
+            let b = plan(&v, &[]);
+            assert_eq!(b.problems.len(), 1, "{:#?}", b.problems);
+            assert_eq!(
+                one(&b.problems, SPROUT),
+                format!(
+                    "btrfs {SPROUT} can't be made on vdd ({mib} MiB): mkfs.btrfs takes no device under 109 MiB; give a bigger disk, or on the source, add a bigger one to it (btrfs device add), take the small one out (btrfs device remove), and dump and back it up again"
+                )
+            );
+            let b = plan(&v, &[("vdd", DISK as u64)]);
+            assert_eq!(b.problems, Vec::<String>::new());
+        }
+        let b = plan(&of(109), &[]);
+        assert_eq!(b.problems, Vec::<String>::new());
+        assert!(mkfs(&b, SPROUT)[0].ends_with(on), "{:?}", mkfs(&b, SPROUT));
+    }
+}
+
 /// What the dump has of each device: the sprout's counts both, the seed's
 /// says it is one.
 #[test]
 fn the_dumps_numbers_of_a_btrfs_on_a_seed() {
-    let v = run(&sprouted(6 * MIB), true, runner());
+    let v = run(&sprouted(60 * MIB), true, runner());
     let disks = arr(&v, &["storage", "disks"]);
     let c = |n: &str| disks.iter().find(|d| s(d, &["name"]) == n).unwrap();
     assert_eq!(u(c("vdd"), &["content", "num_devices"]), 2);

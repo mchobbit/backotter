@@ -388,6 +388,12 @@ fn one_name(v: &mut Value, devs: &[String]) {
     }
 }
 
+/// What of the btrfs FS's used bytes was metadata, 0 where the dump doesn't
+/// say.
+fn metadata_used(fs: &Value) -> u64 {
+    fs.u64_at(&["metadata", "bytes_used"]).unwrap_or(0)
+}
+
 /// How many devices CONTENT, a btrfs superblock's, counts.
 fn counts(c: &Value) -> u64 {
     c.get_u64_lenient("num_devices").unwrap_or(1)
@@ -455,27 +461,62 @@ fn fewest(profile: &str) -> usize {
     }
 }
 
+/// How often PROFILE stores each byte (raid5 and raid6 as once: `room` has
+/// their parity).
+fn copies(profile: &str) -> u64 {
+    match profile {
+        "dup" | "raid1" | "raid10" => 2,
+        "raid1c3" => 3,
+        "raid1c4" => 4,
+        _ => 1,
+    }
+}
+
 /// The profile of RECORDED (the source's, which may have had chunks of
-/// several) for a btrfs on devices of SIZES that is to hold NEED: the first
-/// that has the room, else the one with the most; none of them where they
-/// take more devices.
-fn choose(recorded: &[String], sizes: &[u64], need: u64) -> Option<String> {
+/// several) for a btrfs on devices of SIZES that is to hold NEED, by the
+/// profile: the first that has the room, else the one with the most; none of
+/// them where they take more devices.
+fn choose(recorded: &[String], sizes: &[u64], need: impl Fn(&str) -> u64) -> Option<String> {
     let can: Vec<&String> = recorded
         .iter()
         .filter(|p| fewest(p) <= sizes.len())
         .collect();
     can.iter()
-        .find(|p| room(p, sizes) >= need)
+        .find(|p| room(p, sizes) >= need(p))
         .or_else(|| can.iter().max_by_key(|p| room(p, sizes)))
         .map(|p| (*p).clone())
 }
 
-/// What a btrfs on devices of SIZE in all needs beside USED to take it all
-/// again: mkfs.btrfs's first metadata and system chunks, twice each (dup),
-/// or 5% of USED where that is more.
-fn spare(used: u64, size: u64) -> u64 {
-    const MIB: u64 = 1 << 20;
-    (used / 20).max(2 * (size / 10).min(256 * MIB) + 16 * MIB)
+const MIB: u64 = 1 << 20;
+
+/// What a btrfs on devices of SIZES takes of them for METADATA in PROFILE and
+/// for itself: a chunk is as big as mkfs.btrfs 7.3 makes the first, and what
+/// it holds is stored as often as PROFILE says, with a tenth to spare, as the
+/// system chunk is; each device's first MiB isn't used.
+fn overhead(profile: &str, sizes: &[u64], metadata: u64) -> u64 {
+    let (n, all) = (copies(profile), sizes.iter().sum::<u64>());
+    let (first, system) = match all / MIB {
+        _ if fewest(profile) == 1 && n == 1 => (8 * MIB, 4 * MIB),
+        0..2560 => ((all / 10).max(n * 32 * MIB), n * 8 * MIB),
+        2560..=51200 => (n * 256 * MIB, n * 8 * MIB),
+        _ => (n * 1024 * MIB, n * 8 * MIB),
+    };
+    first.max(n * (metadata + metadata / 10)) + system + sizes.len() as u64 * MIB
+}
+
+/// The smallest device mkfs.btrfs (7.3, its `btrfs_min_dev_size`) makes a
+/// btrfs of these profiles on, NODE its node size where data and metadata
+/// share their chunks (mixed block groups).
+fn smallest(data: &str, metadata: &str, mixed: Option<u64>) -> u64 {
+    if let Some(node) = mixed {
+        return 2 * (4 * MIB + 1024 * node);
+    }
+    let of = |p: &str, one: u64, more: u64| match p {
+        "single" => one,
+        "dup" => 2 * more,
+        _ => more,
+    };
+    (21 + of(metadata, 16, 40) + of(data, 8, 64)) * MIB
 }
 
 /// What a btrfs of the layout is made as, where its devices here aren't
@@ -486,6 +527,9 @@ struct Made {
     used: u64,
     need: u64,
     room: u64,
+    /// Its devices that are too small for mkfs.btrfs, and what it takes.
+    small: Vec<String>,
+    least: u64,
     /// The profiles the source had that take more devices, and those made,
     /// each as the end of a line.
     changed: Vec<String>,
@@ -546,26 +590,28 @@ impl Builder<'_> {
         if seeds(fs, "merged_seeds").is_empty() && !short(fs, c) {
             return None;
         }
-        Some(self.counted(fs, c, c.get_u64_lenient("bytes_used")))
+        let metadata = metadata_used(fs);
+        Some(self.counted(fs, c, c.get_u64_lenient("bytes_used"), metadata))
     }
 
-    /// How the btrfs FS (content C) is made to hold USED.
-    fn counted(&self, fs: &Value, c: &Value, used: Option<u64>) -> Made {
+    /// How the btrfs FS (content C) is made to hold USED, METADATA of it
+    /// metadata (0: not known, and then 5% of USED is allowed for its copy).
+    fn counted(&self, fs: &Value, c: &Value, used: Option<u64>, metadata: u64) -> Made {
         let was = seeds(fs, "merged_seeds");
         let devs = strs(fs, "devices");
         let sizes: Option<Vec<u64>> = devs.iter().map(|d| self.bytes_here(d, 0)).collect();
         // (No size, no telling what fits: as though USED weren't known.)
         let used = used.filter(|_| sizes.is_some());
         let (used, sizes) = (used.unwrap_or(0), sizes.unwrap_or(vec![0; devs.len()]));
-        let need = used + spare(used, sizes.iter().sum());
         let mut made = Made {
             fs: fs.clone(),
             used,
-            need,
+            need: 0,
             room: 0,
+            small: Vec::new(),
+            least: 0,
             changed: Vec::new(),
         };
-        let mut has = "single".to_string();
         // Not recorded: as mkfs.btrfs makes it on one device, where on
         // several the metadata would take raid1.  (Mixed block groups'
         // aren't, and mkfs.btrfs takes one for both.)
@@ -577,14 +623,22 @@ impl Builder<'_> {
         if !matches!(profiles, Value::Obj(_)) {
             profiles = Obj::new().build();
         }
-        for (kind, alone) in [("data", "single"), ("metadata", "dup")] {
+        let mut has = ["dup", "single"].map(str::to_string);
+        let need = |data: &str, metadata_in: &str| {
+            let over = overhead(metadata_in, &sizes, metadata) / copies(data);
+            used + (used / 20).max(over.saturating_sub(metadata))
+        };
+        for (i, (kind, alone)) in [("metadata", "dup"), ("data", "single")]
+            .into_iter()
+            .enumerate()
+        {
             let recorded: Vec<String> = fs
                 .arr_at(&["allocation_profiles", kind])
                 .iter()
                 .filter_map(|x| x.as_str().map(str::to_string))
                 .collect();
-            let need = if kind == "data" { need } else { 0 };
-            let p = choose(&recorded, &sizes, need).unwrap_or_else(|| {
+            let to_hold = |p: &str| if i == 0 { 0 } else { need(p, &has[0]) };
+            let p = choose(&recorded, &sizes, to_hold).unwrap_or_else(|| {
                 if let [first, ..] = recorded.as_slice() {
                     made.changed.push(format!(
                         "; its {kind} was {first}, which takes {} devices, and is made {alone}",
@@ -593,14 +647,19 @@ impl Builder<'_> {
                 }
                 alone.to_string()
             });
-            if kind == "data" {
-                has.clone_from(&p);
-            }
+            has[i].clone_from(&p);
             if !recorded.is_empty() || !was.is_empty() && !mixed {
                 profiles.put(kind, vec![p]);
             }
         }
-        made.room = room(&has, &sizes);
+        made.changed.reverse(); // (data first)
+        let [meta, data] = &has;
+        (made.need, made.room) = (need(data, meta), room(data, &sizes));
+        let node = c.get_u64_lenient("node_size").filter(|_| mixed);
+        made.least = smallest(data, meta, node);
+        let small = devs.iter().zip(&sizes);
+        let small = small.filter(|(_, size)| (1..made.least).contains(*size));
+        made.small = small.map(|(d, _)| d.clone()).collect();
         made.fs.put("allocation_profiles", profiles);
         made
     }
@@ -699,6 +758,8 @@ impl Builder<'_> {
             }
             if let Some(p) = self.seed_boots(&fs, &seeds(&fs, "seeds")) {
                 self.coded(p);
+            } else if !m.small.is_empty() {
+                self.too_small(&id, &m);
             } else if short(&fs, &c) {
                 self.short_note(&fs, &c, &m, was.is_empty());
             }
@@ -804,7 +865,7 @@ impl Builder<'_> {
         }
         let end = profiles.clone() + &then;
         if let Some(g) = goes {
-            self.at_seed_note(&g, (&id, &on), &what, &end, m);
+            self.at_seed_note(&g, (fs, &on), &what, &end, m);
         } else if m.fits() || !self.btrfs_mounted(&id) {
             let fits = if !self.btrfs_mounted(&id) {
                 "the backup has none of its files".to_string()
@@ -846,15 +907,24 @@ impl Builder<'_> {
         })
     }
 
-    /// `short_note` of the btrfs ID on its own devices ON, where fstab's
+    /// `short_note` of the btrfs ME on its own devices ON, where fstab's
     /// lines put its files on G, a seed's device.  M: as made on its own.
-    fn at_seed_note(&mut self, g: &Goes, (id, on): (&str, &str), what: &str, then: &str, m: &Made) {
+    fn at_seed_note(
+        &mut self,
+        g: &Goes,
+        (me, on): (&Value, &str),
+        what: &str,
+        then: &str,
+        m: &Made,
+    ) {
+        let id = &uuid(me);
         let all = self.layout.v.arr_at(&["storage", "btrfs"]);
         let Some(fs) = all.iter().find(|f| uuid(f) == g.seed).cloned() else {
             return;
         };
         let c = self.layout.content(&g.dev).cloned().unwrap_or(Value::Null);
-        let its = self.counted(&fs, &c, Some(m.used).filter(|u| *u > 0));
+        let used = Some(m.used).filter(|u| *u > 0);
+        let its = self.counted(&fs, &c, used, metadata_used(me));
         let to = format!("{what}; {} {}", lines(&g.at, "mount"), g.dev);
         let fits = its.fits();
         if g.own {
@@ -896,6 +966,32 @@ impl Builder<'_> {
         }
     }
 
+    /// The problem of the btrfs ID, made as M, with a device that
+    /// mkfs.btrfs makes none on (`btrfs device add` takes smaller ones).
+    fn too_small(&mut self, id: &str, m: &Made) {
+        let sizes: Vec<String> = m
+            .small
+            .iter()
+            .map(|d| format!("{d} ({})", human(self.bytes_here(d, 0).unwrap_or(0))))
+            .collect();
+        let whole = m.small.iter().all(|d| self.whole_disk(d));
+        let bigger = if whole { "give a bigger disk, or " } else { "" };
+        let text = format!(
+            "btrfs {id} can't be made on {}: mkfs.btrfs takes no device under {}; {bigger}on the source, add a bigger one to it (btrfs device add), take the small one out (btrfs device remove), and dump and back it up again",
+            sizes.join(", "),
+            human(m.least)
+        );
+        self.coded(
+            Problem::new(ProblemCode::Unsupported, text)
+                .with("what", "btrfs_device_too_small")
+                .with("dev", m.small[0].as_str()),
+        );
+    }
+
+    fn whole_disk(&self, dev: &str) -> bool {
+        self.layout.disks.iter().any(|d| d.name == dev)
+    }
+
     /// The problem of files that don't fit DEVS, as M counts them: TEXT says
     /// whose, WAY what to do on the source.
     fn wont_fit(&mut self, text: &str, then: &str, way: &str, devs: &[String], m: &Made) {
@@ -904,13 +1000,12 @@ impl Builder<'_> {
         let disk = disk.find(|d| self.layout.on_disks(&first, std::slice::from_ref(d), 0));
         // (A whole disk's fills the target by itself; --fit refuses one of
         // several devices.)
-        let whole = |x: &String| self.layout.disks.iter().any(|d| d.name == *x);
         let grow = match (devs.len(), &disk) {
             (1, Some(d)) if *d == first => ", or give a bigger disk".to_string(),
             (1, Some(d)) => {
                 format!(", or give a bigger disk and let {first} grow (--fit {d}=fill)")
             }
-            _ if devs.iter().all(whole) => ", or give bigger disks".to_string(),
+            _ if devs.iter().all(|d| self.whole_disk(d)) => ", or give bigger disks".to_string(),
             _ => String::new(),
         };
         let text = format!("{text}: they take {}{then}; {way}{grow}", m.numbers());
@@ -965,6 +1060,47 @@ impl Builder<'_> {
 mod tests {
     use super::*;
 
+    /// The sizes that mkfs.btrfs 7.3 refused on plain files, and the first
+    /// chunks it made (2026-12-24).
+    #[test]
+    fn what_mkfs_btrfs_takes() {
+        for (data, metadata, mib) in [
+            ("single", "single", 45),
+            ("single", "dup", 109),
+            ("dup", "single", 165),
+            ("dup", "dup", 229),
+            ("raid1", "raid1", 125),
+        ] {
+            assert_eq!(
+                smallest(data, metadata, None),
+                mib * MIB,
+                "{data} {metadata}"
+            );
+        }
+        assert_eq!(smallest("single", "single", Some(4096)), 16 * MIB);
+
+        // (Metadata chunks, system chunks and a MiB a device.)
+        for (profile, sizes, want) in [
+            ("single", &[400][..], 8 + 4 + 1),
+            ("dup", &[130], 64 + 16 + 1),
+            ("dup", &[400], 64 + 16 + 1),
+            ("dup", &[1000], 100 + 16 + 1),
+            ("dup", &[3000], 512 + 16 + 1),
+            ("dup", &[51201], 2048 + 16 + 1),
+            ("raid1", &[400, 400], 80 + 16 + 2),
+            ("raid1", &[2048, 2048], 512 + 16 + 2),
+            ("raid1c3", &[500, 500, 500], 150 + 24 + 3),
+        ] {
+            let sizes: Vec<u64> = sizes.iter().map(|x| x * MIB).collect();
+            assert_eq!(
+                overhead(profile, &sizes, 0),
+                want * MIB,
+                "{profile} {sizes:?}"
+            );
+        }
+        assert_eq!(overhead("dup", &[200 * MIB], 100 * MIB), (220 + 17) * MIB);
+    }
+
     /// What a profile's data gets of devices of these sizes, and which of
     /// the source's a btrfs on them is made with.
     #[test]
@@ -988,7 +1124,7 @@ mod tests {
 
         let of = |l: &[&str], need| {
             let l: Vec<String> = l.iter().map(ToString::to_string).collect();
-            choose(&l, &sizes, need)
+            choose(&l, &sizes, |_| need)
         };
         assert_eq!(of(&["raid1", "single"], 150).as_deref(), Some("raid1"));
         assert_eq!(of(&["raid1", "single"], 151).as_deref(), Some("single"));

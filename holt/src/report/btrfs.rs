@@ -88,11 +88,18 @@ pub(super) struct Built {
     pub seeds: Vec<Seed>,
     /// Its allocation profiles where sysfs has none, it not being mounted.
     profiles: Option<Value>,
+    /// How much of its used bytes is metadata, where it is mounted.
+    metadata: Option<u64>,
 }
 
 impl Built {
     fn to_json(&self) -> Vec<Value> {
         self.seeds.iter().map(Seed::to_json).collect()
+    }
+
+    fn metadata(&self) -> Option<Value> {
+        let n = self.metadata?;
+        Some(Obj::new().set("bytes_used", n).build())
     }
 }
 
@@ -197,7 +204,15 @@ pub(super) fn built_on_seeds(sys: &Sys, ctx: &Ctx<'_>) -> BTreeMap<String, Built
             .collect();
         seeds.sort_by_key(|s| s.devid);
         if !seeds.is_empty() || told >= count {
-            out.insert(uuid.clone(), Built { seeds, profiles });
+            let metadata = sys
+                .read_trim(&format!("{sysfs}/allocation/metadata/bytes_used"))
+                .and_then(|n| n.parse().ok());
+            let b = Built {
+                seeds,
+                profiles,
+                metadata,
+            };
+            out.insert(uuid.clone(), b);
         }
     }
     out
@@ -437,6 +452,7 @@ pub(super) fn btrfs_json(
                 .set("mounted", !all.is_empty())
                 .set("features", features)
                 .set("allocation_profiles", alloc.unwrap_or(Value::Null))
+                .set_some("metadata", on_seeds.and_then(|b| b.metadata()))
                 .set("mounted_subvolumes", {
                     // By mount point: the mount order isn't the layout's.
                     let mut ms: Vec<_> = mounts

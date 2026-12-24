@@ -410,6 +410,182 @@ fn a_seed_that_fstab_mounts_too() {
     );
 }
 
+/// The commands of B's boot stage that run `bko-holt rewrite`, from its
+/// first option on.
+fn rewrites(b: &Built) -> Vec<String> {
+    b.stage(Stage::Boot)
+        .iter()
+        .filter(|c| c.argv.get(1).is_some_and(|a| a == "rewrite"))
+        .map(|c| c.argv[4..].join(" "))
+        .collect()
+}
+
+/// The mounts of B's mount stage at /srv.
+fn at_srv(b: &Built) -> Vec<String> {
+    b.stage(Stage::Mount)
+        .iter()
+        .map(commands::Cmd::shell)
+        .filter(|c| c.contains("mount -t btrfs") && c.contains("/srv"))
+        .collect()
+}
+
+/// `sprouted` with FSTAB for its line of /srv, and what comes after it.
+fn named(used: usize, fstab: &str) -> Value {
+    let t = sprouted(used);
+    let was = std::fs::read_to_string(t.root().join("etc/fstab")).unwrap();
+    t.file(
+        "/etc/fstab",
+        was.replace("LABEL=seedy /srv btrfs defaults 0 0\n", fstab),
+    )
+    .symlink(&format!("/dev/disk/by-uuid/{SEED}"), "../../vdc");
+    run(&t, true, bios_btrfs_runner())
+}
+
+/// fstab's line of the days before the device was added names the seed; the
+/// source had the btrfs built on it mounted there, whose files the backup
+/// has: one btrfs of both, and a line by the seed's UUID gets the one made.
+#[test]
+fn fstab_names_the_seed_where_the_new_btrfs_is_mounted() {
+    for (spec, by_uuid) in [
+        (format!("UUID={SEED}"), true),
+        (format!("UUID=\"{SEED}\""), true),
+        (format!("/dev/disk/by-uuid/{SEED}"), true),
+        ("/dev/vdc".to_string(), false),
+    ] {
+        let v = named(36 * MIB, &format!("{spec} /srv btrfs defaults 0 0\n"));
+        let line = arr(&v, &["storage", "fstab"])
+            .iter()
+            .find(|e| s(e, &["file"]) == "/srv")
+            .unwrap();
+        assert_eq!(s(line, &["resolves_to"]), "vdc", "{spec}");
+        let b = plan(&v, &[]);
+        assert_eq!(b.problems, Vec::<String>::new(), "{spec}");
+        assert_eq!(
+            mkfs(&b, SPROUT),
+            ["-d single -m dup /dev/vtc /dev/vtd"],
+            "{spec}"
+        );
+        assert_eq!(mkfs(&b, SEED), Vec::<String>::new(), "{spec}");
+        assert_eq!(
+            at_srv(&b),
+            ["mount -t btrfs -o defaults /dev/vtc /mnt/bko-target/srv\n"],
+            "{spec}"
+        );
+        let said: Vec<&String> = b.notes.iter().filter(|n| n.starts_with("fstab's line")).collect();
+        if by_uuid {
+            assert_eq!(
+                rewrites(&b),
+                [format!("--fstab-uuid {SEED}={SPROUT}")],
+                "{spec}"
+            );
+            assert_eq!(
+                said,
+                [&format!("fstab's line for /srv names the seed {SEED}, where the source had btrfs {SPROUT} mounted: the boot stage gives the line that UUID")],
+                "{spec}"
+            );
+        } else {
+            assert_eq!(rewrites(&b), Vec::<String>::new(), "{spec}");
+            assert_eq!(said, Vec::<&String>::new(), "{spec}");
+        }
+    }
+    // Two lines, two subvolumes of it: one note.  A line where something
+    // else is mounted, or nothing, is the seed's own.
+    let v = named(
+        6 * MIB,
+        &format!("UUID={SEED} /srv btrfs defaults 0 0\nUUID={SEED} /golden btrfs ro,noauto 0 0\n"),
+    );
+    let b = plan(&v, &[]);
+    assert!(
+        one(&b.notes, SPROUT).contains(": fstab's line for /golden mounts it by itself; "),
+        "{:#?}",
+        b.notes
+    );
+    assert_eq!(rewrites(&b), Vec::<String>::new());
+}
+
+/// NixOS writes its fstab from its own configuration, so a line that names
+/// the seed there goes on naming it: it stays, and the files go to it.
+#[test]
+fn fstab_names_the_seed_and_the_system_writes_it() {
+    let mut v = named(6 * MIB, &format!("UUID={SEED} /srv btrfs defaults 0 0\n"));
+    set_at(&mut v, &["os", "id"], Value::from("nixos"));
+    set_at(&mut v, &["os", "version_id"], Value::from("26.05"));
+    let b = plan(&v, &[]);
+    assert!(
+        one(&b.notes, SPROUT).contains(": fstab's line for /srv names it, and NixOS writes fstab itself; fstab's line for /srv mounts vdc, so its files go there (they are 6 MiB and it has 40 MiB); vdd is made a btrfs of its own, empty; vdc is no seed any more"),
+        "{:#?}",
+        b.notes
+    );
+}
+
+/// Where the seed stays by itself and fstab's line mounts it at the place
+/// the source had the other: the files go to the seed's device, and are
+/// counted against that one.
+#[test]
+fn files_that_go_to_the_seeds_own_device() {
+    let fstab =
+        format!("UUID={SEED} /srv btrfs defaults 0 0\nUUID={SEED} /golden btrfs ro,noauto 0 0\n");
+    let v = named(6 * MIB, &fstab);
+    let b = plan(&v, &[]);
+    assert_eq!(b.problems, Vec::<String>::new());
+    assert_eq!(
+        at_srv(&b),
+        ["mount -t btrfs -o defaults /dev/vtc /mnt/bko-target/srv\n"]
+    );
+    assert_eq!(
+        one(&b.notes, SPROUT),
+        format!(
+            "btrfs {SPROUT} was built on the seed device vdc (btrfs {SEED}), which can't be one of its devices here: fstab's line for /golden mounts it by itself; fstab's line for /srv mounts vdc, so its files go there (they are 6 MiB and it has 40 MiB); vdd is made a btrfs of its own, empty; vdc is no seed any more"
+        )
+    );
+    let v = named(36 * MIB, &fstab);
+    // (The other's own disk being bigger is no help.)
+    let b = plan(&v, &[("vdd", 200 * MIB as u64)]);
+    assert_eq!(b.problems.len(), 1, "{:#?}", b.problems);
+    assert_eq!(
+        one(&b.problems, SPROUT),
+        format!(
+            "btrfs {SPROUT} was built on the seed device vdc (btrfs {SEED}), which can't be one of its devices here: fstab's line for /golden mounts it by itself; fstab's line for /srv mounts vdc, so its files go there, and won't fit: they take 36 MiB, need 60 MiB with room to spare, and it has 40 MiB; give that line UUID={SPROUT} on the source and dump it again, or give a bigger disk"
+        )
+    );
+    let b = plan(&v, &[("vdc", 200 * MIB as u64)]);
+    assert_eq!(b.problems, Vec::<String>::new());
+}
+
+/// The root was a seed, and a device was added to it while it ran: the boot
+/// configuration names the seed for it, which a restore doesn't make.
+#[test]
+fn the_boot_configuration_names_the_seed_for_the_root() {
+    let root = "b0b1b2b3-b4b5-b6b7-b8b9-babbbcbdbebf";
+    let with = |boot: &str| {
+        let t = sprouted(6 * MIB);
+        let edit = |f: &str, was: &str, new: &str| {
+            let old = std::fs::read_to_string(t.root().join(&f[1..])).unwrap();
+            assert!(old.contains(was), "{f}: {old}");
+            t.file(f, old.replace(was, new));
+        };
+        edit("/etc/fstab", "LABEL=seedy /srv btrfs defaults 0 0\n", "");
+        edit("/etc/fstab", root, SEED);
+        edit("/proc/self/mountinfo", &mount("vdd", "/srv"), "");
+        edit("/proc/self/mountinfo", "/dev/vda6", "/dev/vdd");
+        edit("/proc/cmdline", root, boot);
+        edit("/boot/grub/grub.cfg", root, boot);
+        plan(&run(&t, true, bios_btrfs_runner()), &[])
+    };
+    let b = with(SEED);
+    assert_eq!(b.problems.len(), 1, "{:#?}", b.problems);
+    assert_eq!(
+        one(&b.problems, SPROUT),
+        format!(
+            "btrfs {SPROUT}, mounted at /, was built on the seed device vdc (btrfs {SEED}), and the boot configuration names the seed for it: a restore makes no seed, and the restored system wouldn't start; on the source, put UUID={SPROUT} in place of the seed's in the boot configuration and fstab, start it once that way, then dump and back up again"
+        )
+    );
+    let b = with(SPROUT);
+    assert_eq!(b.problems, Vec::<String>::new());
+    assert_eq!(mkfs(&b, SPROUT), ["-d single -m dup /dev/vtc /dev/vtd"]);
+    assert_eq!(rewrites(&b), [format!("--fstab-uuid {SEED}={SPROUT}")]);
+}
+
 /// The boot configuration naming the seed's UUID keeps it by itself too.
 #[test]
 fn a_seed_the_boot_configuration_names() {

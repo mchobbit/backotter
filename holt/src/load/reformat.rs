@@ -672,11 +672,16 @@ fn layout_refusal(v: &Value) -> Option<Problem> {
             "--reformat is for Linux sources only".into(),
         ));
     }
-    // Their boot stages aren't the one that runs `bko-holt rewrite`, and
-    // each keeps what names its filesystems elsewhere: ostree's and ABRoot's
-    // own configuration, NixOS's and Guix's in the store.
+    own_tools(v).map(|o| refused("own_tools", None, None, format!("--reformat isn't built for {o}: its fstab and boot configuration come from its own tools, which load's boot stage doesn't rewrite")))
+}
+
+/// The system of layout V, where its own tools write its fstab and boot
+/// configuration: its boot stage isn't the one that runs `bko-holt
+/// rewrite`, and it keeps what names its filesystems elsewhere (ostree's
+/// and `ABRoot`'s own configuration, NixOS's and Guix's in the store).
+pub(crate) fn own_tools(v: &Value) -> Option<String> {
     let id = v.at(&["os", "id"]).and_then(Value::as_str);
-    let other = if crate::load::deepin::of(v).is_some() {
+    if crate::load::deepin::of(v).is_some() {
         Some("deepin".to_string())
     } else if crate::load::ostree::of(v).is_some() {
         Some("an ostree system".to_string())
@@ -698,8 +703,7 @@ fn layout_refusal(v: &Value) -> Option<Problem> {
         Some("EasyOS".to_string())
     } else {
         crate::store::system(id).map(|st| st.name.to_string())
-    };
-    other.map(|o| refused("own_tools", None, None, format!("--reformat isn't built for {o}: its fstab and boot configuration come from its own tools, which load's boot stage doesn't rewrite")))
+    }
 }
 
 /// Why / can't be made another type on layout V for what boots it (WHAT,

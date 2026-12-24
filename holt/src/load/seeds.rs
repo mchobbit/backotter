@@ -10,12 +10,18 @@
 //! was on them fits again.  `merged` edits the layout so, and every stage
 //! works from that.
 //!
+//! fstab may still name the seed, from before the device was added.  Where
+//! the source had the new btrfs mounted, that one's files are in the
+//! backup: the line is its line, and the boot stage gives it the new one's
+//! UUID (`renamed`).
+//!
 //! A seed stays by itself, a btrfs of its own as its superblock says, where
-//! it is needed so: something of the source names it (its own mount, an
-//! fstab line, the boot configuration), or more than one btrfs that stays is
-//! built on it.  So does one the layout doesn't have.  The btrfs built on it
-//! then has less room here than the source had it on, and the plan counts
-//! whether its files fit (`btrfs_seeds`), as for any btrfs with fewer
+//! it is needed so: something of the source names it (its own mount, any
+//! other fstab line, the boot configuration), or more than one btrfs that
+//! stays is built on it.  So does one the layout doesn't have.  The btrfs
+//! built on it then has less room here than the source had it on, and the
+//! plan counts whether its files fit the devices they go to, the seed's where
+//! fstab's lines mount that (`btrfs_seeds`), as for any btrfs with fewer
 //! devices in the layout than it counts: a dump by a bko-holt from before
 //! 2026-12-24 doesn't say what is built on what, and which it is can't be
 //! told from it.
@@ -23,6 +29,7 @@
 use super::codes::{Note, NoteCode, Problem, ProblemCode};
 use super::commands::Builder;
 use super::layout::{all_devices, find_device, for_each_device_mut};
+use super::rewrite::by_uuid;
 use crate::json::{Obj, Value};
 use crate::report::human;
 use std::collections::BTreeMap;
@@ -58,6 +65,37 @@ fn on(v: &Value, dev: &str) -> Option<String> {
     (s(c, "type")? == "btrfs").then(|| uuid(c))
 }
 
+/// The device of the btrfs that the source had at FILE: None where it had
+/// none there, or something else over it.
+fn mounted_at(v: &Value, file: &str) -> Option<String> {
+    let at = file.trim_end_matches('/');
+    v.arr_at(&["storage", "mounts"])
+        .iter()
+        .rfind(|m| s(m, "target").is_some_and(|t| t.trim_end_matches('/') == at))
+        .filter(|m| s(m, "fstype").as_deref() == Some("btrfs"))
+        .and_then(|m| s(m, "device"))
+}
+
+/// Whether the boot configuration of layout V names the seed SEED, not one
+/// of `ON_IT`, those built on it.  The command line the source ran with tells
+/// for a boot loader whose files the dump hasn't got; where they name one of
+/// `ON_IT`, it is from before.
+fn boot_names(v: &Value, seed: &str, on_it: &[String]) -> bool {
+    boot_file_names(v, seed)
+        || v.at(&["boot", "cmdline"])
+            .is_some_and(|c| c.compact().to_ascii_lowercase().contains(seed))
+            && !on_it.iter().any(|u| boot_file_names(v, u))
+}
+
+/// Whether what the dump has of the boot loader's files names the btrfs UUID.
+fn boot_file_names(v: &Value, uuid: &str) -> bool {
+    let mut files = v.get("boot").cloned().unwrap_or(Value::Null);
+    if let Value::Obj(kv) = &mut files {
+        kv.retain(|(k, _)| k != "cmdline");
+    }
+    files.compact().to_ascii_lowercase().contains(uuid)
+}
+
 /// Why the seed SEED (a btrfs's UUID) stays by itself, whatever is built on
 /// it: None where nothing needs it so.
 fn needed(v: &Value, seed: &str) -> Option<String> {
@@ -84,18 +122,64 @@ fn needed(v: &Value, seed: &str) -> Option<String> {
     }
     // (Not a line by a name that what is built on it has too, as its label.)
     let (devs, theirs) = (strs(entry, "devices"), built_on(v, seed));
-    let line = v.arr_at(&["storage", "fstab"]).iter().find(|e| {
+    let lines = v.arr_at(&["storage", "fstab"]).iter().filter(|e| {
         let same = e.get("ambiguous").map(|x| strs(x, "devices"));
         s(e, "resolves_to").is_some_and(|d| devs.contains(&d))
             && !same.is_some_and(|l| l.iter().any(|d| theirs.contains(d)))
     });
-    if let Some(e) = line {
+    for e in lines {
         let at = s(e, "file").unwrap_or_default();
-        return Some(format!("fstab's line for {at} mounts it by itself"));
+        if !mounted_at(v, &at).is_some_and(|d| theirs.contains(&d)) {
+            return Some(format!("fstab's line for {at} mounts it by itself"));
+        }
+        if let Some(os) = super::reformat::own_tools(v).filter(|_| names(e, seed)) {
+            return Some(format!(
+                "fstab's line for {at} names it, and {os} writes fstab itself"
+            ));
+        }
     }
-    v.get("boot")
-        .is_some_and(|b| b.compact().to_ascii_lowercase().contains(seed))
-        .then(|| "the boot configuration names it".into())
+    let on_it: Vec<String> = all
+        .iter()
+        .filter(|f| seeds(f, "seeds").iter().any(|x| x.0 == seed))
+        .map(uuid)
+        .collect();
+    boot_names(v, seed, &on_it).then(|| "the boot configuration names it".into())
+}
+
+/// Whether fstab's line E names the filesystem UUID by it.
+fn names(e: &Value, uuid: &str) -> bool {
+    s(e, "spec").is_some_and(|x| by_uuid(&x).is_some_and(|u| u.eq_ignore_ascii_case(uuid)))
+}
+
+/// Fstab's lines of the layout V that name the btrfs OLD name NEW, which is
+/// made of it; `spec_was` keeps what they said.
+fn rename(v: &mut Value, old: &str, new: &str) {
+    let Some(Value::Arr(a)) = v.at_mut(&["storage", "fstab"]) else {
+        return;
+    };
+    for e in a.iter_mut().filter(|e| names(e, old)) {
+        let was = s(e, "spec").unwrap_or_default();
+        e.put("spec", super::rewrite::fstab_uuid(&was, old, new));
+        e.put("spec_was", was);
+    }
+}
+
+/// What `rename` did in V: the UUIDs, old and new, and the mount points of
+/// their lines.  The boot stage does it in the restored fstab.
+pub(crate) fn renamed(v: &Value) -> Vec<(String, String, Vec<String>)> {
+    let mut out: Vec<(String, String, Vec<String>)> = Vec::new();
+    for e in v.arr_at(&["storage", "fstab"]) {
+        let id = |k: &str| by_uuid(&s(e, k)?).map(str::to_ascii_lowercase);
+        let (Some(old), Some(new)) = (id("spec_was"), id("spec")) else {
+            continue;
+        };
+        let at = s(e, "file").unwrap_or_default();
+        match out.iter_mut().find(|x| x.0 == old && x.1 == new) {
+            Some(x) => x.2.push(at),
+            None => out.push((old, new, vec![at])),
+        }
+    }
+    out
 }
 
 fn strs_at(v: &Value, list: &str, key: &str) -> Vec<String> {
@@ -211,6 +295,9 @@ pub(crate) fn merged(v: &mut Value) {
             devs.extend(theirs);
             devs.sort_by_key(|d| devid(v, d));
             one_name(v, &devs);
+            for u in taken.iter().filter_map(|x| s(x, "uuid")) {
+                rename(v, &u, &me);
+            }
             fs.put("devices", devs);
             fs.put("seeds", kept);
             fs.put("merged_seeds", taken);
@@ -229,24 +316,19 @@ pub(crate) fn merged(v: &mut Value) {
 /// 2026-12-24 took the first with it, which is the seed's device where a
 /// btrfs is built on one, and the files would go there.
 fn mounted_lines(v: &mut Value) {
-    let at: Vec<(String, String)> = v
-        .arr_at(&["storage", "mounts"])
+    let at: Vec<Option<String>> = v
+        .arr_at(&["storage", "fstab"])
         .iter()
-        .filter(|m| s(m, "fstype").as_deref() == Some("btrfs"))
-        .filter_map(|m| Some((s(m, "target")?, s(m, "device")?)))
+        .map(|e| mounted_at(v, &s(e, "file")?))
         .collect();
     let Some(Value::Arr(a)) = v.at_mut(&["storage", "fstab"]) else {
         return;
     };
-    for e in a {
+    for (e, on) in a.iter_mut().zip(at) {
         let same = e
             .get("ambiguous")
             .map(|x| strs(x, "devices"))
             .unwrap_or_default();
-        let on = at
-            .iter()
-            .find(|m| Some(&m.0) == s(e, "file").as_ref())
-            .map(|m| &m.1);
         let Some(d) = on.filter(|d| same.contains(d) && s(e, "resolves_to").as_ref() != Some(d))
         else {
             continue;
@@ -409,6 +491,24 @@ struct Made {
     changed: Vec<String>,
 }
 
+/// Where the restore puts the files of a btrfs whose seeds stay by
+/// themselves: fstab's lines that the source had it mounted at may mount a
+/// seed's device.
+struct Goes {
+    /// The seed (a btrfs's UUID), its device, and those mount points.
+    seed: String,
+    dev: String,
+    at: Vec<String>,
+    /// Whether some go to its own devices all the same.
+    own: bool,
+}
+
+/// `fstab's line for /a VERBs`, or `fstab's lines for /a, /b VERB`.
+fn lines(at: &[String], verb: &str) -> String {
+    let (many, end) = if at.len() == 1 { ("", "s") } else { ("s", "") };
+    format!("fstab's line{many} for {} {verb}{end}", at.join(", "))
+}
+
 /// The seeds L as a line names them.
 fn seed_words(l: &[(String, Option<String>)]) -> String {
     let each: Vec<String> = l
@@ -423,14 +523,19 @@ impl Builder<'_> {
     /// How the btrfs FS (content C) is made where it was built on seeds or
     /// has fewer devices here (`short`); None for any other.
     fn made_of(&self, fs: &Value, c: &Value) -> Option<Made> {
-        let was = seeds(fs, "merged_seeds");
-        if was.is_empty() && !short(fs, c) {
+        if seeds(fs, "merged_seeds").is_empty() && !short(fs, c) {
             return None;
         }
+        Some(self.counted(fs, c, c.get_u64_lenient("bytes_used")))
+    }
+
+    /// How the btrfs FS (content C) is made to hold USED.
+    fn counted(&self, fs: &Value, c: &Value, used: Option<u64>) -> Made {
+        let was = seeds(fs, "merged_seeds");
         let devs = strs(fs, "devices");
         let sizes: Option<Vec<u64>> = devs.iter().map(|d| self.bytes_here(d, 0)).collect();
         // (No size, no telling what fits: as though USED weren't known.)
-        let used = c.get_u64_lenient("bytes_used").filter(|_| sizes.is_some());
+        let used = used.filter(|_| sizes.is_some());
         let (used, sizes) = (used.unwrap_or(0), sizes.unwrap_or(vec![0; devs.len()]));
         let need = used + spare(used, sizes.iter().sum());
         let mut made = Made {
@@ -477,7 +582,66 @@ impl Builder<'_> {
         }
         made.room = room(&has, &sizes);
         made.fs.put("allocation_profiles", profiles);
-        Some(made)
+        made
+    }
+
+    /// Where the files of the btrfs FS go that aren't put on its own
+    /// devices: None where they all are.
+    fn goes(&self, fs: &Value, under: &[(String, Option<String>)]) -> Option<Goes> {
+        let v = &self.layout.v;
+        let devs = strs(fs, "devices");
+        let mut to: Option<Goes> = None;
+        for e in v.arr_at(&["storage", "fstab"]) {
+            let (Some(at), Some(d)) = (s(e, "file"), s(e, "resolves_to")) else {
+                continue;
+            };
+            let its = mounted_at(v, &at).is_some_and(|m| devs.contains(&m));
+            let seed = on(v, &d).filter(|u| under.iter().any(|x| x.0 == *u));
+            match (seed.filter(|_| its), &mut to) {
+                (None, _) => {}
+                (Some(seed), None) => {
+                    let (at, own) = (vec![at], false);
+                    to = Some(Goes {
+                        seed,
+                        dev: d,
+                        at,
+                        own,
+                    });
+                }
+                (Some(seed), Some(g)) => {
+                    g.own |= seed != g.seed;
+                    g.at.push(at);
+                }
+            }
+        }
+        let mut to = to?;
+        to.own |= v
+            .arr_at(&["storage", "backup_sources"])
+            .iter()
+            .filter(|b| s(b, "device").is_some_and(|d| devs.contains(&d)))
+            .any(|b| s(b, "path").is_some_and(|p| !to.at.contains(&p)));
+        Some(to)
+    }
+
+    /// The problem of the btrfs FS that the source starts from, or has its
+    /// boot files on, by the UUID of the seed it is built on.
+    fn seed_boots(&self, fs: &Value, under: &[(String, Option<String>)]) -> Option<Problem> {
+        let (v, id) = (&self.layout.v, uuid(fs));
+        let devs = strs(fs, "devices");
+        let at = ["/", "/boot"]
+            .into_iter()
+            .find(|f| mounted_at(v, f).is_some_and(|d| devs.contains(&d)))?;
+        let ours = std::slice::from_ref(&id);
+        let named = |x: &&(String, Option<String>)| boot_names(v, &x.0, ours);
+        let seed = under.iter().find(named)?;
+        if boot_file_names(v, &id) {
+            return None;
+        }
+        let text = format!(
+            "btrfs {id}, mounted at {at}, was built on {}, and the boot configuration names the seed for it: a restore makes no seed, and the restored system wouldn't start; on the source, put UUID={id} in place of the seed's in the boot configuration and fstab, start it once that way, then dump and back up again",
+            seed_words(std::slice::from_ref(seed))
+        );
+        Some(Problem::new(ProblemCode::Unsupported, text).with("what", "btrfs_seed_boot"))
     }
 
     /// FS (a `storage.btrfs` entry, of content C) as `mkfs_btrfs` is to make
@@ -502,7 +666,20 @@ impl Builder<'_> {
             if !was.is_empty() {
                 self.merged_note(&fs, &was, &m);
             }
-            if short(&fs, &c) {
+            let id = uuid(&fs);
+            for (old, _, at) in renamed(&self.layout.v) {
+                if !was.iter().any(|x| x.0 == old) {
+                    continue;
+                }
+                self.notes.push(format!(
+                    "{} the seed {old}, where the source had btrfs {id} mounted: the boot stage gives the line{} that UUID",
+                    lines(&at, "name"),
+                    if at.len() == 1 { "" } else { "s" }
+                ));
+            }
+            if let Some(p) = self.seed_boots(&fs, &seeds(&fs, "seeds")) {
+                self.coded(p);
+            } else if short(&fs, &c) {
                 self.short_note(&fs, &c, &m, was.is_empty());
             }
         }
@@ -533,14 +710,14 @@ impl Builder<'_> {
     }
 
     /// The note for the btrfs FS (content C), made as M on fewer devices
-    /// than it had; a problem where its files don't fit them.  CHANGED:
-    /// what M has of the profiles is to say here.
+    /// than it had; a problem where its files don't fit what they go to.
+    /// CHANGED: what M has of the profiles is to say here.
     fn short_note(&mut self, fs: &Value, c: &Value, m: &Made, changed: bool) {
         let id = uuid(fs);
         let devs = strs(fs, "devices");
         let on = devs.join(", ");
         let under = seeds(fs, "seeds");
-        let mut then = if changed {
+        let profiles = if changed {
             m.changed.concat()
         } else {
             String::new()
@@ -580,7 +757,26 @@ impl Builder<'_> {
                 "change that on the source, or add a device to it there (btrfs device add), and dump it again",
             )
         };
-        if m.used == 0 || m.need <= m.room {
+        let goes = self.goes(fs, &under);
+        let mut then = String::new();
+        for (u, d) in &under {
+            let Some(d) = d.as_ref().filter(|d| self.layout.device(d).is_some()) else {
+                continue;
+            };
+            then = then + "; " + d;
+            // One nothing had mounted: what it held is in this one's
+            // backup, not in one of its own.
+            then += if goes.as_ref().is_some_and(|g| g.seed == *u) {
+                " is no seed any more"
+            } else if self.btrfs_mounted(u) {
+                " is made a btrfs of its own, no seed any more"
+            } else {
+                " is made a btrfs of its own, empty and no seed any more"
+            };
+        }
+        if let Some(g) = goes {
+            self.at_seed_note(&g, (&id, &on), &what, &(profiles + &then), m);
+        } else if m.used == 0 || m.need <= m.room {
             let fits = if m.used == 0 {
                 "the dump doesn't say how big its files are".to_string()
             } else {
@@ -590,25 +786,63 @@ impl Builder<'_> {
                     human(m.room)
                 )
             };
-            for (u, d) in &under {
-                let Some(d) = d.as_ref().filter(|d| self.layout.device(d).is_some()) else {
-                    continue;
-                };
-                // One nothing had mounted: what it held is in this one's
-                // backup, not in one of its own.
-                let empty = if self.btrfs_mounted(u) {
-                    ""
-                } else {
-                    "empty and "
-                };
-                then =
-                    then + "; " + d + " is made a btrfs of its own, " + empty + "no seed any more";
-            }
             self.notes.push(format!(
-                "{what}; it's made as an ordinary btrfs on {on} alone ({fits}){then}"
+                "{what}; it's made as an ordinary btrfs on {on} alone ({fits}){profiles}{then}"
             ));
-            return;
+        } else {
+            let text = format!("{what}; on {on} alone its files won't fit");
+            self.wont_fit(&text, &profiles, way, &devs, m);
         }
+    }
+
+    /// `short_note` of the btrfs ID on its own devices ON, where fstab's
+    /// lines put its files on G, a seed's device.  M: as made on its own.
+    fn at_seed_note(&mut self, g: &Goes, (id, on): (&str, &str), what: &str, then: &str, m: &Made) {
+        let all = self.layout.v.arr_at(&["storage", "btrfs"]);
+        let Some(fs) = all.iter().find(|f| uuid(f) == g.seed).cloned() else {
+            return;
+        };
+        let c = self.layout.content(&g.dev).cloned().unwrap_or(Value::Null);
+        let its = self.counted(&fs, &c, Some(m.used).filter(|u| *u > 0));
+        let to = format!("{what}; {} {}", lines(&g.at, "mount"), g.dev);
+        let fits = its.used == 0 || its.need <= its.room;
+        if g.own {
+            // Which files are where isn't in the dump.
+            let warning = if fits && (m.used == 0 || m.need <= m.room) {
+                ""
+            } else {
+                ", so whether they fit isn't known: WARNING: the restore may run out of space"
+            };
+            self.notes.push(format!(
+                "{to}, so its files there go to that and the rest to {on}: they are {} in all, {} has {} and {on} {}{warning}{then}",
+                human(m.used),
+                g.dev,
+                human(its.room),
+                human(m.room)
+            ));
+        } else if fits {
+            let size = if its.used == 0 {
+                "the dump doesn't say how big they are".to_string()
+            } else {
+                format!(
+                    "they are {} and it has {}",
+                    human(its.used),
+                    human(its.room)
+                )
+            };
+            self.notes.push(format!(
+                "{to}, so its files go there ({size}); {on} is made a btrfs of its own, empty{then}"
+            ));
+        } else {
+            let way = format!("give that line UUID={id} on the source and dump it again");
+            let text = format!("{to}, so its files go there, and won't fit");
+            self.wont_fit(&text, "", &way, &strs(&fs, "devices"), &its);
+        }
+    }
+
+    /// The problem of files that don't fit DEVS, as M counts them: TEXT says
+    /// whose, WAY what to do on the source.
+    fn wont_fit(&mut self, text: &str, then: &str, way: &str, devs: &[String], m: &Made) {
         let first = devs.first().cloned().unwrap_or_default();
         let mut disk = self.layout.disks.iter().map(|d| d.name.clone());
         let disk = disk.find(|d| self.layout.on_disks(&first, std::slice::from_ref(d), 0));
@@ -622,7 +856,7 @@ impl Builder<'_> {
             _ => String::new(),
         };
         let text = format!(
-            "{what}; on {on} alone its files won't fit: they take {}, need {} with room to spare, and it has {}{then}; {way}{grow}",
+            "{text}: they take {}, need {} with room to spare, and it has {}{then}; {way}{grow}",
             human(m.used),
             human(m.need),
             human(m.room),

@@ -12386,8 +12386,11 @@ impl Builder<'_> {
     /// files that name the old filesystems, before the initramfs and the
     /// loader are made from them; with CHECK, at the end, the initramfs read
     /// back for the new type's module, and what's left of the old type listed.
+    /// Before, for fstab's lines by a seed's UUID too (seeds.rs).
     fn rewrite_cmd(&self, check: bool) -> Option<Cmd> {
-        if self.opts.reformats.is_empty() {
+        let mut seeds = super::seeds::renamed(&self.layout.v);
+        seeds.retain(|_| !check);
+        if self.opts.reformats.is_empty() && seeds.is_empty() {
             return None;
         }
         let exe = std::env::current_exe()
@@ -12401,11 +12404,17 @@ impl Builder<'_> {
         if check {
             a.push("--check".into());
         }
+        for (old, new, _) in &seeds {
+            a.push("--fstab-uuid".into());
+            a.push(format!("{old}={new}"));
+        }
         for (m, ty) in &self.opts.reformats {
             a.push("--reformat".into());
             a.push(format!("{m}={ty}"));
         }
-        let why = if check {
+        let why = if self.opts.reformats.is_empty() {
+            "fstab's lines by a seed device's UUID get that of the btrfs made of it"
+        } else if check {
             "--reformat: the initramfs has the new type's module; what's left of the old type, listed"
         } else {
             "--reformat: fstab and the kernel command lines for the new filesystem"

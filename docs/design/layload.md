@@ -1556,10 +1556,16 @@ Never the stick's defaults: every feature on or off as the source had it.
   ordinary btrfs on all the devices it had, the seeds' too, with its own
   UUID (`load/seeds.rs`; the dump's `seeds`, holt-json.md, "A btrfs on
   seed devices"): the backup has its files as mounted, not which device
-  each was on, so no seed comes back.  A seed stays a btrfs of its own
-  where the source mounted it itself, an fstab line or the boot
+  each was on, so no seed comes back.  An fstab line that still names the
+  seed where the source had the new btrfs mounted is the new one's: one by
+  the seed's UUID gets the new one's in the boot stage (`bko-holt rewrite
+  --fstab-uuid`).  A seed stays a btrfs of its own
+  where the source mounted it itself, another fstab line or the boot
   configuration names it, more than one btrfs is built on it, or it isn't
-  all in the dump.  The btrfs built on it then has only its own devices,
+  all in the dump.  (Where the boot configuration names it for the root the
+  source had the new one at, the plan refuses.)
+  The btrfs built on it then has only its own devices, or, where fstab's
+  line mounts the seed's, that one's,
   as has one that counts more devices than the dump lists (an older dump
   of a seed, or a device that was missing): the plan says so, and refuses
   before anything is wiped (`data_wont_fit`) when its files, and 5% or

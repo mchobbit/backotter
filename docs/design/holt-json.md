@@ -1132,6 +1132,7 @@ Every event has `event`.  The rest:
 | `cmd` | `stage`, `n`, `of` (within the stage), `kind`, `argv`, `env` (pairs, `LC_ALL=C` first), `why`, `path` (write), `dev` (check), `stdin_bytes`, `private`, `archiver` (`part`, `parts`, on a command tagged as running the archiver), `runs_dry` (the dry run's archiver only) | Without `--commit`, the same with `would: true` (false with it), and no `cmd_done`.  In a dry run under `BKO_HOLT_NO_COMMIT`, the restore's archiver command also has `runs_dry: true`: it runs read-only as `restore --dry-run` ("The dry run, end to end", step 6), its `progress` and `warning` events follow it, and it still has no `cmd_done`; `argv` is the plan's, without what load adds to run it dry.  Long argv elements as in "Common rules". |
 | `progress` | `stage`, `n`, `part`, `parts`, `bytes`, `total_bytes` (null until known), `secs`, `errors` | From the archiver's `status` lines on its stdout (through an `sh -c` too), at most once a second for the first hour of the command, counted from the command's own start, then at most once every 5 s (open question 7); the last one always.  `errors` counts the `warning` events of this command so far (rustic's own `error_count` is 0 in a restore). |
 | `warning` | `stage`, `n`, `source` (`archiver`, `cmd`), `text`, `item` (archiver only) | The archiver's `[WARN] restore PATH: ...` lines on its stderr (colour codes stripped, `item` the PATH); a `warns` command's `warning:` lines, which text mode prints on stderr. |
+| `silent` | `stage`, `n`, `secs` | The command now running has written nothing for `secs` seconds: at 5 minutes, then each time as long again (10, 20, 40...).  No sign that it failed: a copy, a mkfs or a dd can be silent for hours, and load leaves it running.  Text mode says it on stderr and in the log. |
 | `cmd_done` | `stage`, `n`, `status` (exit code, or null), `signal` (or null), `secs` | |
 | `stage_done` | `stage`, `secs`, `checked`, `would_restore` (the dry run's `restore` only) | `checked`: after the read-back showed it done; false in a dry run, which reads nothing back.  `would_restore`, when the dry run's archiver ran (open question 5): `files` and `dirs` (to restore, from its `Files:`/`Dirs:` lines; null if it printed none), `bytes` (its `total restore size`, which rustic-bko prints rounded to a tenth of its unit, e.g. `293.0 KiB`, in bytes; null if none), `size` (that text, several joined by ` + `), `ran` (archiver commands run dry), `not_run` (the stage's other archiver commands, a shared btrfs snapshot's script, left as `would`; their content isn't in the figures).  Absent otherwise. |
 | `restart_needed` | `stage` (`partition`), `next` (the stage the run would have run: the first after partition it doesn't skip), `why` (as text mode's stderr line) | On Haiku only (RT14): it publishes a new table's partitions at boot, so the format stage would find no device for them.  Before any stage after partition of a committed run while the restart mark names this boot (after partition's `stage_done` in a `--through`, or first in an `--only` run); the run ends there, exit 6.  `--only partition` and a dry run don't stop. |
@@ -2094,8 +2095,8 @@ lists every one.
 | `key_lost` | new, `--only open` (J14, RT10o): a container whose only key was load's temporary one (no `--key-file` for it) can't be opened: the key's file is gone (a reboot), or, for LUKS and GELI, this session's boot replaced it with the restored key file | `name`, `kind`, `path` | Start again, or `--key-file NAME=FILE` with a key it opens with |
 | `plan_changed` | new, `--expect-plan` (J20): the run's `plan_sha256` isn't the one given | `expected`, `got`, `targets` (the disks whose identity moved) | back to Disks: a new plan and Review |
 | `archiver_missing` | plan.rs `archiver_problem` | `program` | report |
-| `archiver_not_bko` | plan.rs `archiver_problem` | `program`, `version` | report |
-| `tool_missing` | plan.rs `missing_tools` | `program`, `stage` | report (a newer image) |
+| `archiver_not_bko` | plan.rs `archiver_problem`; `archiver_lacks`: its `restore --help` lacks an option the restore stage gives it | `program`, `version` | report |
+| `tool_missing` | plan.rs `missing_tools`: a step's program, or, for a run whose partition stage runs, one that only the `sh -c` text of a step of its stages runs (load/shtools.rs), unless the step does without it (`Cmd::may_lack`) | `program`, `stage` | report (a newer image) |
 | `tool_failed` | plan.rs `failing_tools`: a tool the assemble stage needs is installed but doesn't work here, asked twice before the partition stage wipes anything: `lvm version` where that stage makes volume groups (or `lvm segtypes`, where it makes a thin pool), `zpool upgrade -v` where it makes pools (on Linux after `modprobe zfs`, where the module isn't loaded).  Only for a run whose partition stage runs; no option goes on, as for `tool_missing` (the user's decision, 2026-12-22) | `program`, `command` | report (a newer image) |
 | `lvm_too_old` | plan.rs `lvm_problem` | `version` | a newer image |
 | `thin_unsupported` | plan.rs `thin_problems` | `why` | a newer image |
@@ -6712,7 +6713,9 @@ Built 2026-12-07 (86f58c59 holt, c163b53d bko-rescue, 06763951 HoltTest1), after
     `archiver_problem`'s "backotter": an archiver older than the flag
     fails the restore with its own unknown-option error.  The archiver
     ships with bko-holt (holt-bin, the images; rel16 has the flag), so a
-    `restore --help` step in every plan isn't worth it.  The flag stays in
+    `restore --help` step in every plan isn't worth it.  (Since 2026-12-24
+    the plan itself asks, before anything is erased, `archiver_lacks`: the
+    failure came with the targets erased.)  The flag stays in
     text mode too: a fresh root got the same metadata before.
   - GELI's and softraid's wrong key in open: geli and bioctl give no exit
     of their own for it, so the failure stays `cmd_failed`.

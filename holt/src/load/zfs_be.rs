@@ -424,7 +424,8 @@ impl Builder<'_> {
                 let d = shell_quote(&format!("{t}{}", m.path));
                 format!("! mountpoint -q {d} || umount {d}")
             };
-            out.push(Cmd::new(&["sh", "-c", &script]));
+            // (stat: only illumos_be_unmount's warning.)
+            out.push(Cmd::new(&["sh", "-c", &script]).may_lack(&["/usr/gnu/bin/stat"]));
         }
         // The BEs' roots' mount points and the directories above them.
         let mut dirs: Vec<String> = Vec::new();

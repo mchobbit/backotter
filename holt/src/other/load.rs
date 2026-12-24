@@ -1069,7 +1069,7 @@ impl Builder<'_> {
             if self.opts.erase.iter().any(|e| e == &dev || e == &tgt) || fam.on_linux() {
                 match fam {
                     Family::Redox | Family::Genode => out.push(Cmd::new(&["wipefs", "--all", &dev]).why(format!("{src} -> {dev}: clear the old table and signatures"))),
-                    Family::FreeBsd => out.push(Cmd::new(&["sh", "-c", &format!("gpart destroy -F {qtgt} 2>/dev/null; dd if=/dev/zero of={qdev} bs=1m count=1 2>/dev/null; true")]).why(format!("--erase {dev}: its old table"))),
+                    Family::FreeBsd => out.push(Cmd::new(&["sh", "-c", &format!("gpart destroy -F {qtgt} 2>/dev/null; dd if=/dev/zero of={qdev} bs=1m count=1 2>/dev/null; true")]).why(format!("--erase {dev}: its old table")).may_lack(&["gpart"])),
                     Family::DragonFly => out.push(Cmd::new(&["sh", "-c", &format!("dd if=/dev/zero of={qdev} bs=1m count=1 2>/dev/null; true")]).why(format!("--erase {dev}: its old table"))),
                     Family::Illumos => out.push(Cmd::new(&["sh", "-c", &format!("dd if=/dev/zero of={} bs=1048576 count=1 2>/dev/null; true", q(&format!("/dev/rdsk/{tgt}p0")))]).why(format!("--erase {tgt}: its old label"))),
                     Family::Haiku => {
@@ -1079,7 +1079,7 @@ impl Builder<'_> {
                     Family::NetBsd | Family::OpenBsd => {
                         let raw = format!("/dev/r{tgt}{}", super::labelled::raw_letter(fam));
                         if fam == Family::NetBsd {
-                            out.push(Cmd::new(&["sh", "-c", &format!("dkctl {qtgt} listwedges 2>/dev/null | sed -n 's/^\\(dk[0-9]*\\):.*/\\1/p' | while read -r w; do dkctl {qtgt} delwedge $w; done; true")]).why(format!("--erase {dev}: its wedges")));
+                            out.push(Cmd::new(&["sh", "-c", &format!("dkctl {qtgt} listwedges 2>/dev/null | sed -n 's/^\\(dk[0-9]*\\):.*/\\1/p' | while read -r w; do dkctl {qtgt} delwedge $w; done; true")]).why(format!("--erase {dev}: its wedges")).may_lack(&["dkctl"]));
                         }
                         out.push(Cmd::new(&["sh", "-c", &format!("dd if=/dev/zero of={} bs=1m count=1 2>/dev/null; true", q(&raw))]).why(format!("--erase {dev}: its old table and label")));
                     }
@@ -1500,11 +1500,17 @@ impl Builder<'_> {
         // the fragment's exact mtime (cp -p) back after.
         let v = q(&format!("{t}/etc/versions"));
         let r = format!("{RUN_DIR}/versref");
+        // OmniOS has fragments: its two steps end before their GNU tools.
+        let spared: &[&str] = if self.layout.str_at(&["os", "id"]) == Some("omnios") {
+            &["/usr/gnu/bin/stat", "/usr/gnu/bin/touch"]
+        } else {
+            &[]
+        };
         let mut out = vec![
             Cmd::new(&["sh", "-c", &format!("[ -f {v}/build ] && [ ! -h {v}/build ] || exit 0; for f in {v}/build.*; do if [ -e \"$f\" ] || [ -h \"$f\" ]; then exit 0; fi; done; touch -r {v} {r} && cp -p {v}/build {v}/build.bko-holt && s=$(/usr/gnu/bin/stat -c %.9Y {v}/build) && case $s in *.000000000) /usr/gnu/bin/touch -m -d @${{s%.*}}.000000001 {v}/build;; esac")])
-                .why("etc/versions/build as a fragment of itself, so OmniOS' bootadm remakes it rather than deleting it"),
+                .why("etc/versions/build as a fragment of itself, so OmniOS' bootadm remakes it rather than deleting it").may_lack(spared),
             Cmd::new(&["bootadm", "update-archive", "-R", &t]).why("the boot archive, with the new pool's zpool.cache"),
-            Cmd::new(&["sh", "-c", &format!("[ ! -f {r} ] || {{ /usr/gnu/bin/touch -m -r {v}/build.bko-holt {v}/build && rm -f {v}/build.bko-holt && touch -r {r} {v} && rm -f {r}; }}")]).why("etc/versions/build's fragment gone again, and its mtime back"),
+            Cmd::new(&["sh", "-c", &format!("[ ! -f {r} ] || {{ /usr/gnu/bin/touch -m -r {v}/build.bko-holt {v}/build && rm -f {v}/build.bko-holt && touch -r {r} {v} && rm -f {r}; }}")]).why("etc/versions/build's fragment gone again, and its mtime back").may_lack(spared),
         ];
         let uefi = self.layout.uefi();
         for (src, tgt) in self.names.mapping.pairs.clone() {
@@ -1699,7 +1705,10 @@ impl Builder<'_> {
             )
         };
         out.push(
-            Cmd::new(&["sh", "-c", &script]).why("everything under the target, deepest first"),
+            // (fstat: UMOUNT_BUSY's, for a tree found busy.)
+            Cmd::new(&["sh", "-c", &script])
+                .why("everything under the target, deepest first")
+                .may_lack(&["fstat"]),
         );
         let _ = mps;
         out.extend(self.closers.iter().rev().cloned());

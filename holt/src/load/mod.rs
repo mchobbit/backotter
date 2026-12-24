@@ -58,6 +58,7 @@ pub mod rewrite;
 pub mod rootmeta;
 pub mod settle;
 pub mod shared;
+pub(crate) mod shtools;
 pub mod sizes;
 pub mod snapcore;
 pub mod status;

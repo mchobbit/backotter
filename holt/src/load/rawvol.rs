@@ -458,7 +458,8 @@ impl Builder<'_> {
                 );
                 out.push(
                     Cmd::new(&["sh", "-c", &script])
-                        .why(format!("{dev} ({name}): zeros where it isn't zero ({why})")),
+                        .why(format!("{dev} ({name}): zeros where it isn't zero ({why})"))
+                        .may_lack(&["udevadm"]),
                 );
                 continue;
             }
@@ -468,7 +469,7 @@ impl Builder<'_> {
             let script = raw_write_script(&dump, &exe, &dev, bytes, 1 << 20, &image, &sha);
             out.push(Cmd::new(&["sh", "-c", &script]).why(format!(
                 "{image} written to {dev} ({name}, a raw partition: {why}), only the chunks that differ, its {bytes} bytes and SHA-256 checked against the dump's"
-            )).archiver());
+            )).archiver().may_lack(&["udevadm"]));
         }
     }
 
@@ -528,7 +529,7 @@ impl Builder<'_> {
             // The archiver's dump runs inside it (holt-json.md: the plan's
             // `archiver`, the stop's SIGINT); its stdout is the image, so
             // it keeps --no-progress under --json too.
-            let c = Cmd::new(&["sh", "-c", &script]).why(format!("{image} written to {dev}, only the chunks that differ from what it holds{checked} ({why})")).archiver();
+            let c = Cmd::new(&["sh", "-c", &script]).why(format!("{image} written to {dev}, only the chunks that differ from what it holds{checked} ({why})")).archiver().may_lack(&["udevadm"]);
             Cmd {
                 planned_argv: (plain != script)
                     .then(|| ["sh", "-c", &plain].map(str::to_string).to_vec()),

@@ -96,6 +96,9 @@ fn settled_unless_gone(check: &[&str], gone: &str, argv: &[&str]) -> Cmd {
             settled_loop(argv)
         ),
     ])
+    // Without udevadm it only doesn't wait, and without CHECK's tool nothing
+    // is there to close.
+    .may_lack(&["udevadm", "cryptsetup", "vgs", "vgchange", "zpool"])
 }
 
 /// spl's hostid (OpenZFS on Linux), which a pool takes when it is created
@@ -159,6 +162,10 @@ fn hostid_script(
     format!("{s}{cmd} 9>&-; s=$?; pb; exit $s")
 }
 
+/// The tools `under_hostid`'s script does without: no lock then, or a
+/// warning that this system's hostid stays.
+pub(crate) const HOSTID_MAY_LACK: &[&str] = &["flock", "modprobe", "cat"];
+
 /// What a pool made or imported under the source's HOSTID is, in a plan's
 /// words.
 pub(crate) fn hostid_words(hostid: u64) -> String {
@@ -183,6 +190,8 @@ pub(crate) fn unless_gone(check: &[&str], gone: &str, argv: &[&str]) -> Cmd {
             q(argv)
         ),
     ])
+    // As in settled_unless_gone.
+    .may_lack(&["mdadm", "lvs", "lvchange"])
 }
 
 /// Close's `lvchange --devices DEVICES ... VG/LV` (C: an LV's
@@ -208,6 +217,7 @@ pub(crate) fn zvol_wait(ds: &str) -> Cmd {
     let p = shell_quote(&format!("/dev/zvol/{ds}"));
     Cmd::new(&["sh", "-c", &format!("i=0; until udevadm settle; [ -b {p} ]; do i=$((i + 1)); [ $i -lt 30 ] || {{ echo {p}\": no such block device 30 s after zfs create (udev never linked it)\" >&2; exit 1; }}; sleep 1; done")])
         .why(format!("udev links /dev/zvol/{ds} a moment after zfs create"))
+        .may_lack(&["udevadm"])
 }
 
 /// An LVM command that sees DEVICES only (comma-separated), and no devices
@@ -265,6 +275,9 @@ pub struct Cmd {
     /// once it has run, exec writes `status::keys_done_marker` and, under
     /// --json, the `keys_done` event, on which bko-rescue wipes its own.
     pub wipes_keys: bool,
+    /// The tools (load/shtools.rs `TOOLS`) its script does without where
+    /// they aren't installed: no problem of the plan's.
+    pub may_lack: &'static [&'static str],
 }
 
 impl Cmd {
@@ -362,6 +375,12 @@ impl Cmd {
     /// It runs the archiver (`archiver`).
     pub fn archiver(mut self) -> Self {
         self.archiver = true;
+        self
+    }
+
+    /// Its script does without TOOLS (`may_lack`).
+    pub fn may_lack(mut self, tools: &'static [&'static str]) -> Self {
+        self.may_lack = tools;
         self
     }
 
@@ -929,6 +948,10 @@ pub struct Built {
     /// The source devices that steps name and that have none here
     /// (`nowhere_problem`), a problem of theirs or not.
     pub(crate) nowhere: Vec<String>,
+    /// The options the restore stage gives the archiver's `restore`
+    /// (`note_restore_options`); empty when it doesn't run it.  The plan
+    /// asks the archiver whether it knows them (`archiver_lacks`).
+    pub(crate) restore_options: Vec<String>,
 }
 
 impl Built {
@@ -1304,6 +1327,7 @@ pub fn build(layout: &Layout, opts: &Options, mapping: &Mapping) -> Built {
         closed: vec![],
         noauto_btrfs: BTreeMap::new(),
         left_empty_paths: vec![],
+        restore_options: vec![],
     };
     b.be_mounts = b.find_be_mounts();
     b.be_restored = b.find_restored_bes();
@@ -1395,6 +1419,11 @@ pub fn build(layout: &Layout, opts: &Options, mapping: &Mapping) -> Built {
     let boot = b.boot();
     let close = b.close();
     let thin_snapshots = b.thin_snapshots();
+    #[cfg(debug_assertions)]
+    [&partition, &assemble, &format, &mount, &restore, &boot, &close]
+        .into_iter()
+        .flatten()
+        .for_each(|c| super::shtools::assert_declared(c, &opts.archiver));
     let nowhere = b.nowhere_problem(&[
         &partition, &assemble, &format, &mount, &restore, &boot, &close,
     ]);
@@ -1427,6 +1456,7 @@ pub fn build(layout: &Layout, opts: &Options, mapping: &Mapping) -> Built {
         unbacked: b.unbacked,
         closed: b.closed,
         nowhere,
+        restore_options: b.restore_options,
     }
 }
 
@@ -1516,6 +1546,8 @@ pub(crate) struct Builder<'a> {
     /// exFAT the format stage leaves empty, not mounted: the restore leaves
     /// out what the backup has under them (`left_empty_globs`).
     pub(crate) left_empty_paths: Vec<String>,
+    /// Built's `restore_options`.
+    pub(crate) restore_options: Vec<String>,
 }
 
 /// Marks the steps OUT[FROM..] that nothing marked yet as made on DISKS
@@ -3821,6 +3853,7 @@ pub(crate) fn seqno_check(name: &str, devices: &str, want: u64) -> Cmd {
         ),
     ])
     .warns()
+    .may_lack(&["vgs"])
     .why(format!(
         "volume group {name}: at the source's seqno {want}, as its restored /etc/lvm/backup has it"
     ))
@@ -6680,7 +6713,7 @@ impl Builder<'_> {
             };
             let mut c = Cmd::new(&["sh", "-c", &script]).why(format!("{why}; {}", said.join("; ")));
             if hostid.is_some() {
-                c = c.warns();
+                c = c.warns().may_lack(HOSTID_MAY_LACK);
             }
             out.push(c);
         }
@@ -6857,7 +6890,8 @@ impl Builder<'_> {
             .why(format!(
                 "ZFS pool {name}: exported, and its devices shown to udev again (their ids, the pool's GUID in its by-uuid link), for its import again"
             ))
-            .warns(),
+            .warns()
+            .may_lack(&["udevadm"]),
         );
         let (c, hostid) = self.pool_import(name, here, guid, leaves);
         out.push(c.why(format!(
@@ -11390,13 +11424,15 @@ impl Builder<'_> {
             a.extend(["--glob-file".into(), file]);
         }
         a.extend([self.opts.snapshot.clone(), self.opts.target.clone()]);
+        self.note_restore_options(&a);
         // rustic-bko's --strict-exit, as its environment variable: the
         // restore exits 1 when it couldn't set metadata or make a special
         // file, as restic-bko does, where by default it only warns, and this
-        // stage would pass.  As a variable, not the flag, so that a stick
-        // whose rustic-bko predates the option (0.11.4+backotter.8) still
-        // runs the command: clap reads only the variables it knows.
+        // stage would pass.  An archiver that predates the option
+        // (0.11.4+backotter.8) ignores the variable; the plan refuses one
+        // (plan.rs `archiver_lacks`).
         let env = vec![("RUSTIC_STRICT_EXIT".to_string(), "true".to_string())];
+        self.note_restore_options(&["--strict-exit".to_string()]);
         let why = Some(format!(
             "snapshot {} of {repo}, with BackOtter's restore flags",
             self.opts.snapshot
@@ -11597,6 +11633,16 @@ impl Builder<'_> {
         out
     }
 
+    /// The long options of ARGV, an archiver `restore`, into
+    /// `restore_options`, each once.
+    fn note_restore_options(&mut self, argv: &[String]) {
+        for a in argv.iter().filter(|a| a.starts_with("--")) {
+            if !self.restore_options.contains(a) {
+                self.restore_options.push(a.clone());
+            }
+        }
+    }
+
     /// Each btrfs's shared snapshots, once the main restore is done: in the
     /// source's ID order, each a snapshot of its base, then made exact from
     /// the backup (rustic-bko restore --exact); then the read-only flags,
@@ -11667,6 +11713,7 @@ impl Builder<'_> {
                 }
                 let (id, path) = snapshot_path(&self.opts.snapshot, &x.backup);
                 r.extend([format!("{id}:{path}"), d.clone()]);
+                self.note_restore_options(&r);
                 let r = r
                     .iter()
                     .map(|w| shell_quote(w))
@@ -13311,7 +13358,9 @@ impl Builder<'_> {
                 };
                 out.push(
                     step.why(format!("{open_as}: the restored key file {k}{of_hook}, a keyslot beside --key-file's, unless it opens {under} already; a temporary key a format stage without --key-file left is then removed while this run has it (after a reboot since the format stage, check cryptsetup luksDump {under} for a keyslot of it left)"))
-                        .key_step(),
+                        .key_step()
+                        // (given_temp_key_removal warns.)
+                        .may_lack(&["cmp"]),
                 );
                 continue;
             }
@@ -16466,6 +16515,7 @@ impl Builder<'_> {
                     "if mountpoint -q {qt}; then umount --recursive {qt}; else {qexe} umount-tree {qt}; fi"
                 ),
             ])
+            .may_lack(&["mountpoint", "umount"])
             .why(format!(
                 "the restored tree (umount-tree when nothing is mounted at {t} itself: close run again, or after a stop before the mount stage)"
             ))
@@ -16540,7 +16590,8 @@ impl Builder<'_> {
         };
         out.push(
             Cmd::new(&["sh", "-c", &ns_script])
-                .why("other mount namespaces' copies of the target's mounts"),
+                .why("other mount namespaces' copies of the target's mounts")
+                .may_lack(&["nsenter"]),
         );
         out.extend(self.closers.iter().rev().cloned());
         // Stopped, each md member gets back the source's logical block size

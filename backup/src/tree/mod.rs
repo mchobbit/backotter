@@ -1397,10 +1397,10 @@ pub(crate) mod tests {
     /// QA 10: a volume or a whole disk with nothing recognised on it has no
     /// name setup leaves it out by, so it is said.  QA 22: the restore asks
     /// before it erases such a volume (it leaves such a disk alone), unless
-    /// it holds only zeros.  So with `BitLocker`, whose boot sector ends as an
-    /// MBR does, and with a table on a volume whose partitions nothing shows
-    /// (a virtual machine's disk in a LUKS container): the kept layout has no
-    /// table there, for load to write.
+    /// it holds only zeros.  So with an MBR and no partition on a disk
+    /// (`BitLocker`'s boot sector ends as one does), and with a table on a
+    /// volume whose partitions nothing shows (a virtual machine's disk in a
+    /// LUKS container): the kept layout has no table there, for load to write.
     #[test]
     #[allow(clippy::too_many_lines)]
     fn a_volume_of_unknown_content() {
@@ -1480,6 +1480,12 @@ pub(crate) mod tests {
                 table(volume("zd0", "/dev/zvol/tank/vm", ""), grub),
                 format!("zd0 (/dev/zvol/tank/vm, 1 MiB): {empty}"),
             ),
+            (
+                "disks",
+                String::new(),
+                table(volume("vdz", "/dev/disk/by-id/z", ""), grub),
+                "vdz (1 MiB): nothing bko-holt recognises is on it and nothing mounts it: not in the backup".into(),
+            ),
         ] {
             let mut l = corpus("debian13-4kn");
             add(&mut l, PARTS, &format!("[{held}]"));
@@ -1495,10 +1501,10 @@ pub(crate) mod tests {
             let zeros = blank::marked(l.clone(), &mut |_| blank::Look::Blank);
             assert_eq!(stored::stored(&zeros, &NONE), zeros);
         }
-        // A disk with no partitions yet.
+        // A disk with no partitions yet, whose GPT load makes.
         let mut l = corpus("debian13-4kn");
-        let disk = volume("vdz", "/dev/disk/by-id/z", "");
-        add(&mut l, &["storage", "disks"], &table(disk, grub));
+        let disk = table(volume("vdz", "/dev/disk/by-id/z", ""), grub);
+        add(&mut l, &["storage", "disks"], &disk.replace("dos", "gpt"));
         assert_eq!(plan(&l, &NONE).unwrap().said, Vec::<String>::new());
         assert_eq!(stored::stored(&l, &NONE), l);
         // An LV (this one's swap taken off it), and what isn't one: a thin

@@ -15,6 +15,7 @@ use super::sources::{LabelPool, label_pools, pool_of};
 use super::{Setup, blank, judge, left_out_by, restorable};
 use crate::config::Config;
 use bko_holt::json::Value;
+use bko_holt::load;
 use std::collections::BTreeSet;
 
 const SOURCES: &[&str] = &["storage", "backup_sources"];
@@ -95,10 +96,13 @@ pub fn of_run(layout: &Value, config: &Config) -> Value {
 /// table if the dump has no partitions for it, as of one that firmware RAID
 /// or a multipath mapping has, or of a file system whose boot sector looks
 /// like an MBR: load would stop at a table without partitions, the targets
-/// wiped.  It is in `left_out_table`, by which load knows the disk.  But a
-/// member of an array that stays keeps the array's GPT, when it has it, too
-/// (its metadata is at its end): the dump says nothing else of it, by which
-/// load would make it.
+/// wiped.  It is in `left_out_table`, by which load knows the disk.  So is an
+/// MBR that what is open on the disk has, too (a multipath mapping, an array
+/// with its metadata at its end), whatever is on it: load refuses one without
+/// partitions, and it is that one's.  But a member of an array that stays
+/// keeps the array's GPT: the dump says nothing else of it, by which load
+/// would make it.  What the dump warned that load refuses, for what isn't in
+/// the layout any more, isn't there either.
 /// `storage.topology`, a text for people, stays the dump's.
 pub fn stored(layout: &Value, setup: &Setup<'_>) -> Value {
     kept(layout, setup, &BTreeSet::new())
@@ -168,6 +172,20 @@ fn kept(layout: &Value, setup: &Setup<'_>, said: &BTreeSet<String>) -> Value {
         .filter_map(Value::as_str)
         .filter(|d| !coverage::raid_member(d, &devs))
         .collect();
+    // (An MBR that what is open on the disk has, too.  Firmware RAID, which
+    // load refuses, is known by its disks.)
+    let all = coverage::each(layout);
+    let shown = |d: &Value| {
+        let over = |h: &Value| all.iter().find(|(o, _)| o.get_str("name") == h.as_str());
+        let same = |h: &Value| over(h).is_some_and(|(o, _)| coverage::mbr(o) == coverage::mbr(d));
+        coverage::mbr(d).is_some() && d.arr_at(&["holders"]).iter().any(same)
+    };
+    let shown: BTreeSet<&str> = all
+        .iter()
+        .filter(|(d, _)| shown(d))
+        .filter_map(|(d, _)| d.get_str("name"))
+        .filter(|d| !coverage::raid_member(d, &devs))
+        .collect();
     let shut = |d: &mut Value| {
         let Some(name) = d.get_str("name").map(str::to_string) else {
             return;
@@ -188,6 +206,7 @@ fn kept(layout: &Value, setup: &Setup<'_>, said: &BTreeSet<String>) -> Value {
         let unseen = d.arr_at(&["partitions"]).is_empty();
         let member = members.contains(name.as_str()) && d.get("content").is_none_or(Value::is_null);
         let out = lost.contains(name.as_str()) && !stays.contains(name.as_str()) && !member;
+        let out = out || shown.contains(name.as_str());
         if let (Some(table), true) = (table, unseen && out) {
             d.put("partition_table", Value::Null);
             d.put("left_out_table", table);
@@ -287,7 +306,15 @@ fn kept(layout: &Value, setup: &Setup<'_>, said: &BTreeSet<String>) -> Value {
         gone(w.as_str().and_then(|w| w.split(' ').next()))
     });
     let kept = out.devices.iter().map(String::as_str);
-    not_refused(l, &kept.filter(|d| !gone(Some(d))).collect())
+    let mut l = not_refused(l, &kept.filter(|d| !gone(Some(d))).collect());
+    // Load doesn't refuse the layout any more for what isn't in it.
+    let refused = load::refusals_warned(&l);
+    let mut over = load::refusals_warned(layout);
+    over.retain(|w| !refused.contains(w));
+    drop_from(&mut l, &["warnings"], &|w| {
+        w.as_str().is_some_and(|w| over.iter().any(|o| o == w))
+    });
+    l
 }
 
 /// L, without what load refuses it for of DEVS: a closed volume group on them
@@ -1043,12 +1070,19 @@ mod tests {
 
     /// QA 22: a disk of a multipath mapping has a table, and no partitions in
     /// the dump.  With one left out it keeps that table only where another is
-    /// mounted; a disk with partitions keeps its own, also with an old
-    /// signature of what was left out.
+    /// mounted, and it is a GPT: load stops at an MBR without partitions, and
+    /// this one is the mapping's.  A disk with partitions keeps its own, also
+    /// with an old signature of what was left out.
     #[test]
     fn a_table_without_partitions() {
-        let table = r#""partition_table": {"type": "dos", "disk_signature": "5eed0001"}"#;
-        let with_table = |d: String| d.replace(r#""partition_table": null"#, table);
+        for (ty, id) in [("dos", "disk_signature"), ("gpt", "disk_guid")] {
+            a_table_of(ty, &format!(r#"{{"type": "{ty}", "{id}": "5eed0001"}}"#));
+        }
+    }
+
+    fn a_table_of(ty: &str, table: &str) {
+        let table = format!(r#""partition_table": {table}"#);
+        let with_table = |d: String| d.replace(r#""partition_table": null"#, &table);
         let ntfs = fs("ntfs", "01D8");
         let sdc21 = part(21, "0x07", &ntfs, "").replace("vda", "sdc");
         let disk = |name: &str, on: &str, content: &str, parts: &str| {
@@ -1068,8 +1102,8 @@ mod tests {
             left_out: &left_out,
             target_uuid: None,
         };
-        for (srv, stays) in [(at(&srv, "/srv"), true), (srv, false)] {
-            let l = with(
+        for (srv, stays) in [(at(&srv, "/srv"), ty == "gpt"), (srv, false)] {
+            let mut l = with(
                 &[
                     disk("sdb", r#""dm-90""#, "null", ""),
                     disk("sdc", "", &ntfs, &sdc21),
@@ -1088,7 +1122,14 @@ mod tests {
                 ],
                 &[],
             );
+            // The dump warns that load refuses it for sdb's.
+            let refused = load::refusals_warned(&l);
+            assert_eq!(refused.len(), usize::from(ty == "dos"), "{refused:?}");
+            let other = "sdb: something else".to_string();
+            let warnings = refused.into_iter().chain([other.clone()]);
+            l.put("warnings", warnings.collect::<Vec<_>>());
             let kept = stored(&l, &setup);
+            assert_eq!(restorable::warnings(&kept), [other]);
             let has = |k: &str| {
                 let disks = kept.arr_at(DISKS)[1..].iter();
                 let set = |d: &Value| d.get(k).is_some_and(|t| !t.is_null());

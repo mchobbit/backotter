@@ -43,9 +43,9 @@ AAAAAssssAAAAAsAAAnn.. open LUKS
 AAAAAAAssAAAAAsAAAnn.. ZFS volume
 AAAAAAAAbAAAAAAAAAnn.. ZFS volume's partition
 ssss----bs-Asssss-s-s- multipath disk
---------b-----s-----s. multipath partition
+--------b-----s-----s- multipath partition
 ssss----bs-Asssss-s-s- dmraid disk
---------b-----s-----s. dmraid partition
+--------b-----s-----s- dmraid partition
 ----sssss--s--s--s-sss firmware RAID
 -----------s--------ss firmware RAID's partition
 ";

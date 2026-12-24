@@ -556,8 +556,9 @@ root).*  Where this section left it open:
   volume with nothing recognised on it (an
   LV, an md array, what is in an open LUKS container, a ZFS volume: a
   virtual machine's disk, as a rule, whose partitions nothing shows) and a
-  disk with no partition table, or with BitLocker's boot sector, which ends
-  as an MBR does, have no name to be left out by: every result says them, and
+  disk with no partition table, or with an MBR and no partition in it
+  (BitLocker's boot sector ends as an MBR does; load refuses such a table,
+  `never`), have no name to be left out by: every result says them, and
   none is refused.  The restore asks before it erases such a volume, as with
   what setup left out, and leaves such a disk alone (system.json's `layout`).
   Nor is a partition whose first 4 MiB are all zeros (`tree/blank.rs`): it
@@ -2170,7 +2171,12 @@ listed in the test (`machine.dmi`, `os.secure_boot`,
   makes nothing there, where it would stop at a table without partitions
   with the targets wiped.  A member of an array that stays keeps the
   array's GPT, which it has, too, when its metadata is at its end: the dump
-  says nothing else of it, and load makes the disk by that.
+  says nothing else of it, and load makes the disk by that.  An MBR that
+  what is open on the disk has too (a multipath mapping, such an array) is
+  always in `left_out_table`: it is that one's, and load refuses one without
+  partitions.  Firmware RAID's disks keep theirs until it is left out: load
+  refuses it by itself.  `warnings` has none that load refuses the layout
+  for something that isn't in it any more.
   A left-out pool is none there (so no
   `zfs_not_imported`): its devices hold nothing (`content` null), and
   their mark is what they held.  So does what else load can't make (GELI,

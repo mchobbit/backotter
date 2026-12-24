@@ -353,17 +353,21 @@ fn unknown(d: &Value, pool_parts: &[&str]) -> Option<String> {
     })
 }
 
-/// Whether D is a device of partitions, or a disk that has none yet.  Not
-/// one under `BitLocker`, whose boot sector ends as an MBR does, nor a volume
-/// with a table and no partition: the kernel makes none for what is open in a
-/// LUKS container, say, and there may be some.
+/// Whether D is a device of partitions, or a disk whose GPT has none yet.  Not
+/// one with an MBR and no partition: the sector may be anything's that ends as
+/// one does (`BitLocker`'s boot sector), or a damaged one, and load makes
+/// none.  Nor a volume with a table and no partition: the kernel makes none
+/// for what is open in a LUKS container, say, and there may be some.
 fn parted(d: &Value) -> bool {
-    let bitlocker = d
-        .str_at(&["boot_code", "first_bytes"])
-        .is_some_and(|b| b.get(6..22) == Some("2d4656452d46532d"));
     let disk = d.get_str("kind") == Some("disk") && zfs_volume(d).is_none();
     let table = d.get("partition_table").is_some_and(|t| !t.is_null());
-    !d.arr_at(&["partitions"]).is_empty() || table && disk && !bitlocker
+    !d.arr_at(&["partitions"]).is_empty() || table && disk && mbr(d).is_none()
+}
+
+/// The MBR that D has, by its signature.
+pub(super) fn mbr(d: &Value) -> Option<Option<&str>> {
+    let t = d.get("partition_table")?;
+    matches!(t.get_str("type"), Some("dos" | "mbr")).then(|| t.get_str("disk_signature"))
 }
 
 /// The devices the system needs, by kernel name, each with why, found

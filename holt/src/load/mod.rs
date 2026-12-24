@@ -1271,6 +1271,13 @@ pub fn disk_pairs(opts: &Options, layout_text: &str, sys: &Sys) -> Vec<(String, 
     target::map(&layout, opts, &system, sys).pairs
 }
 
+/// What `dump` warns of in the report V as load refuses V for it.  A layout
+/// made of V may have the reason for some of it no longer: bko-backup's, which
+/// is without what its setup left out.
+pub fn refusals_warned(v: &crate::json::Value) -> Vec<String> {
+    unrecognised::dump_warnings(v)
+}
+
 /// The suffix `report-bug` gives a boot-area or ESP image's key when it
 /// leaves the image out of a report (`KEY_omitted`: its size and CRC-32).
 pub const OMITTED: &str = "_omitted";

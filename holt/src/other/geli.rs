@@ -1947,6 +1947,55 @@ pub(crate) mod tests {
         assert_eq!(freebsd::drop_pools(zfs.clone(), &[]), zfs);
     }
 
+    /// The pool of a disk left out has no say in whether load refuses the
+    /// dump, which has nothing of it (F5 of 904f1d11's review): an encrypted
+    /// clone outside its encryption root, a `zpool status` or `zpool get`
+    /// that fails.  With the disk in the dump, each is marked.
+    #[test]
+    fn a_left_out_pools_troubles_arent_marked() {
+        const COLS: &str = "zfs list -H -p -t filesystem,volume -o name,type,used,available,referenced,mountpoint,canmount,mounted,encryption,encryptionroot,keyformat,keylocation,keystatus,origin,compression,recordsize,volsize,volblocksize,acltype,xattr,dnodesize,normalization,utf8only,casesensitivity,atime,relatime,copies";
+        let report = |healthy: bool, only: &[&str]| {
+            let (t, r) = freebsd_ufs_on_geli();
+            let cfg = crate::json::parse(r#"{"name": "lane", "pool_guid": 700, "guid": 9, "state": 0}"#).unwrap();
+            let mut img = vec![0u8; 8192 * 512];
+            let vdev = probe::zfs::pack::vdev(img.len(), &cfg);
+            img[..vdev.len()].copy_from_slice(&vdev);
+            t.file("/dev/vtbd1", img);
+            let row = |name: &str, root: &str| {
+                format!("{name}\tfilesystem\t1\t1000\t96\tnone\ton\tno\taes-256-gcm\t{root}\tpassphrase\tprompt\tavailable\t-\tlz4\t131072\t-\t-\tposix\tsa\tauto\tnone\toff\tsensitive\ton\ton\t1\n")
+            };
+            let list = row("lane", "lane") + &row("lane/a", "lane/a") + &row("lane/clone", "lane/a");
+            let mut r = r
+                .with("sysctl -n kern.disks", "vtbd1 vtbd0")
+                .with("diskinfo -v vtbd1", "vtbd1\n\t512         \t# sectorsize\n\t4194304     \t# mediasize in bytes (4.0M)\n")
+                .with("zpool list -H -o name", "lane\n")
+                .with(COLS, &list)
+                .with_zfs_props("lane\tmountpoint\tnone\tlocal\n");
+            if healthy {
+                r = r
+                    .with("zpool get -H -p -o property,value,source all lane", "guid\t700\t-\n")
+                    .with("zpool status -j --json-int -P lane", r#"{"pools": {"lane": {"vdevs": {"lane": {"vdevs": {}}}}}}"#);
+            }
+            let sys = Sys::new(t.root(), Box::new(r), true);
+            let only: Vec<String> = only.iter().map(ToString::to_string).collect();
+            let v = freebsd::report_only(&sys, super::super::Family::FreeBsd, None, "x", &only);
+            let zfs = |k: &str| v.arr_at(&["storage", "zfs", "tools", k]).len();
+            let marks: Vec<String> =
+                v.arr_at(&["restore_refused"]).iter().filter_map(|m| m.get_str("text")).filter(|m| m.contains("lane")).map(str::to_string).collect();
+            let error = v.at(&["storage", "zfs", "tools", "error"]).is_some();
+            (marks, (zfs("imported_pools"), zfs("datasets"), error))
+        };
+        let (marks, has) = report(true, &[]);
+        assert!(marks.len() == 1 && marks[0].contains("lane/clone is encrypted with the key of lane/a"), "{marks:?}");
+        assert_eq!(has, (1, 3, false));
+        let (marks, has) = report(false, &[]);
+        assert!(marks.len() == 3 && marks[0].contains("none of pool lane's settings") && marks[1].starts_with("zpool status lane failed"), "{marks:?}");
+        assert_eq!(has, (1, 3, true));
+        for healthy in [true, false] {
+            assert_eq!(report(healthy, &["vtbd0"]), (vec![], (0, 0, false)), "healthy: {healthy}");
+        }
+    }
+
     /// cnames-3, end to end: a dump's fstab entries that name a partition
     /// by its /dev/gpt/ and /dev/ufs/ nodes as GEOM mangles them (GPT name
     /// ` my "lane" `, UFS volume name `my lane`) resolve to it; one

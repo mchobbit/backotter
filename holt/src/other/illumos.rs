@@ -357,6 +357,7 @@ pub fn report(
         &member_refs,
         &["/etc/zfs/zpool.cache"],
         mnttab.iter().any(|m| m.2 == "zfs"),
+        &[],
     );
     crate::report::unimported_pool_warnings(sys, &zfs, &[], &[], false);
     let sources = backup_sources(sys, &mounts_json, &mut zfs, &mnttab);

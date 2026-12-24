@@ -4,6 +4,7 @@
 
 use super::Ctx;
 use crate::json::{Obj, Value};
+use crate::other::freebsd::in_pools;
 use crate::probe::Content;
 use crate::sys::Sys;
 use crate::zfs_text;
@@ -27,7 +28,9 @@ fn no_answer(sys: &Sys, prog: &str, cmd: &str) -> String {
 /// datasets or say what is set on them, the section says why in its "error"
 /// (and the dump warns), and load refuses the dump (`commands::build)`: no
 /// pools, no datasets or the default settings would be a wrong answer.
-pub fn zfs_tools_json(sys: &Sys, zfs_mounted: bool) -> Value {
+/// The pools LEFT_OUT (by name) aren't in the dump: zpool isn't asked about
+/// them, and nothing is said of them.
+pub fn zfs_tools_json(sys: &Sys, zfs_mounted: bool, left_out: &[String]) -> Value {
     let tool_error = |prog: &str, why: &str, what: &str, lacks: &str| -> String {
         let e = format!(
             "{what}, but {why}, so the dump records {lacks}; bko-holt load refuses this dump: make {prog} work and dump again"
@@ -57,7 +60,7 @@ pub fn zfs_tools_json(sys: &Sys, zfs_mounted: bool) -> Value {
     // pools and datasets again with the defaults, unsaid.
     let mut error: Option<String> = None;
     let mut pools: Vec<Value> = Vec::new();
-    for name in list.lines().map(str::trim).filter(|l| !l.is_empty()) {
+    for name in list.lines().map(str::trim).filter(|l| !l.is_empty() && !in_pools(l, left_out)) {
         let mut props = Obj::new();
         let mut local = Obj::new();
         let mut features = Obj::new();
@@ -144,6 +147,7 @@ pub fn zfs_tools_json(sys: &Sys, zfs_mounted: bool) -> Value {
         let e = tool_error("zfs", &why, "ZFS pools are imported", lacks);
         error.get_or_insert(e);
     }
+    datasets.retain(|d| !d.get_str("name").is_some_and(|n| in_pools(n, left_out)));
     if let Some(src) = sys.source() {
         offline_pools(&mut pools, &mut datasets, &src.altroot);
         unmounted_bes(&mut datasets, &src.tree_bes);
@@ -695,18 +699,22 @@ pub(super) fn zfs_json(sys: &Sys, ctx: &Ctx<'_>) -> Value {
         &members,
         &["/etc/zfs/zpool.cache"],
         ctx.mounts.iter().any(|m| m.fstype == "zfs"),
+        &[],
     )
 }
 
 /// The report's zfs section from the devices' signatures (name, content):
 /// pools from their vdev labels, the first zpool.cache of `caches` there
 /// is, and what zpool and zfs say of the imported pools (`ZFS_MOUNTED`: the
-/// mount table has a file system of type zfs; see `zfs_tools_json`).
+/// mount table has a file system of type zfs; see `zfs_tools_json`).  Without
+/// the pools LEFT_OUT, by name, but for their zpool.cache entries: a warning
+/// of one would say load refuses a dump that has nothing of it.
 pub fn zfs_section(
     sys: &Sys,
     members: &[(String, &Content)],
     caches: &[&str],
     zfs_mounted: bool,
+    left_out: &[String],
 ) -> Value {
     // Pools from the labels of their vdevs: each label has the pool's
     // config with its own top-level vdev; merge top-level vdevs by id.
@@ -733,6 +741,7 @@ pub fn zfs_section(
     }
     let label_pools: Vec<Value> = pools
         .into_iter()
+        .filter(|(_, (cfg, ..))| !cfg.get_str("name").is_some_and(|n| in_pools(n, left_out)))
         .map(|(guid, (cfg, tops, devs))| {
             let g = |k: &str| cfg.get(k).cloned().unwrap_or(Value::Null);
             Obj::new()
@@ -756,7 +765,7 @@ pub fn zfs_section(
             Err(e) => Obj::new().set("error", e).build(),
         }
     });
-    let tools = zfs_tools_json(sys, zfs_mounted);
+    let tools = zfs_tools_json(sys, zfs_mounted, left_out);
     stale_pool_warnings(sys, &label_pools, &tools);
     Obj::new()
         .set("pools_from_labels", label_pools)
@@ -929,7 +938,7 @@ mod tests {
     fn tools(r: FakeRunner, source: Option<SourceChroot>) -> Value {
         let t = crate::testutil::Tree::new("zfs-offline");
         let s = Sys::new(t.root(), Box::new(r), true).with_source(source);
-        zfs_tools_json(&s, true)
+        zfs_tools_json(&s, true, &[])
     }
 
     fn src() -> Option<SourceChroot> {
@@ -947,7 +956,7 @@ mod tests {
         let refused = |r: FakeRunner, mounted: bool| -> Vec<String> {
             let t = crate::testutil::Tree::new("zfs-refused");
             let s = Sys::new(t.root(), Box::new(r), true);
-            zfs_tools_json(&s, mounted);
+            zfs_tools_json(&s, mounted, &[]);
             let marked: Vec<String> = s
                 .restore_refused()
                 .unwrap_or_default()
@@ -1017,7 +1026,7 @@ mod tests {
             let t = crate::testutil::Tree::new("zfs-unimported");
             let s = Sys::new(t.root(), Box::new(r), true);
             let m: Vec<(String, &Content)> = members.iter().map(|(n, c)| (n.to_string(), c)).collect();
-            let v = zfs_section(&s, &m, &[], mounted);
+            let v = zfs_section(&s, &m, &[], mounted, &[]);
             let named: Vec<String> = named.iter().map(ToString::to_string).collect();
             unimported_pool_warnings(&s, &v, dm, &named, exclude);
             let marked: Vec<String> =
@@ -1205,7 +1214,7 @@ mod tests {
         // Not on the running system, whatever a state file says.
         let t = crate::testutil::Tree::new("zfs-offline-running");
         let s = Sys::new(t.root(), Box::new(runner(None, false)), true);
-        assert!(mounted(&zfs_tools_json(&s, true)).iter().all(|(_, y)| y == "yes"));
+        assert!(mounted(&zfs_tools_json(&s, true, &[])).iter().all(|(_, y)| y == "yes"));
     }
 
     /// Audit zfs-2: a clone of an encrypted dataset that isn't under it is
@@ -1221,7 +1230,7 @@ mod tests {
             + &row("rpool/work", "rpool/secure", "rpool/secure@s");
         let t = crate::testutil::Tree::new("zfs-clone-key");
         let s = Sys::new(t.root(), Box::new(runner(None, false).with(COLS, &list)), true);
-        zfs_tools_json(&s, true);
+        zfs_tools_json(&s, true, &[]);
         let w: Vec<String> = s.warnings().into_iter().filter(|w| w.contains("key of")).collect();
         assert!(w.len() == 1 && w[0].contains("rpool/work"), "{w:?}");
         // As a refusal, which a stick's backup says and is tagged with.
@@ -1327,7 +1336,7 @@ mod tests {
         let r = But(r, fails);
         let t = crate::testutil::Tree::new("zfs-datasets");
         let s = Sys::new(t.root(), Box::new(r), true);
-        let v = zfs_tools_json(&s, true);
+        let v = zfs_tools_json(&s, true, &[]);
         let w = s.warnings().into_iter().filter(|w| !w.starts_with("zpool status")).collect();
         let zfs = calls.borrow().iter().filter(|c| c.starts_with("zfs ")).cloned().collect();
         (v, w, zfs)

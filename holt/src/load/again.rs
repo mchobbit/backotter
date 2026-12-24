@@ -93,6 +93,19 @@ fn beside_an_array(off: u64) -> String {
         .replace(r#""resolves_to": "vda3""#, r#""resolves_to": "md0""#)
 }
 
+/// The sample's /boot, with the features COMPAT and INCOMPAT.
+fn boot(compat: u32, incompat: u32) -> Vec<u8> {
+    let img = crate::probe::ext::sample::image(compat, incompat, 0, "");
+    with_uuid(img, 1024 + 104, "0b0e2c6e-1111-4222-8333-444455556666")
+}
+
+/// The same as an ext4 made at TIME (with a journal and extents).
+fn boot_made_at(time: u32) -> Vec<u8> {
+    let mut img = boot(0x4, 0x40);
+    img[1024 + 264..][..4].copy_from_slice(&time.to_le_bytes());
+    img
+}
+
 /// An XFS as big as vda1, and its log.
 fn xfs_and_log() -> [Vec<u8>; 2] {
     use crate::probe::xfs::sample;
@@ -207,6 +220,8 @@ struct Rescue {
     root_at: u64,
     /// What it holds: its image, then the files copied to it.
     root: RefCell<Vec<u8>>,
+    /// What mke2fs makes on vdb1.
+    boot: Vec<u8>,
     /// Its node, once made: the array's or vdb3.
     node: RefCell<Option<String>>,
     /// The command that fails, once: the first with this in it.
@@ -292,6 +307,7 @@ impl Rescue {
             name: Cell::new("vdb"),
             root_at: u64::from(PARTS[2].1) * 512 + off,
             root: RefCell::default(),
+            boot: boot(0, 0),
             node: RefCell::default(),
             fails: RefCell::default(),
         }
@@ -396,11 +412,7 @@ impl Rescue {
                 }
             }
             "mke2fs" => {
-                let img = crate::probe::ext::sample::image(0, 0, 0, "");
-                self.t.file(
-                    "/dev/vdb1",
-                    with_uuid(img, 1024 + 104, "0b0e2c6e-1111-4222-8333-444455556666"),
-                );
+                self.t.file("/dev/vdb1", &*self.boot);
             }
             "mkswap" => {
                 let img = crate::probe::misc::sample::swap(16, "");
@@ -1507,5 +1519,89 @@ fn a_report_asks_no_archiver_without_the_password() {
         };
         assert_eq!(r.says.borrow().asked, asked, "{report}");
         assert!(report.contains(&row), "{report}");
+    }
+}
+
+/// A restore onto the source's own disk that stopped after it made the
+/// filesystems, one of which no backup has (vda1's ext4, mounted nowhere when
+/// the dump was made): what it made there itself is no only copy, so going on,
+/// or starting again, asks for no second --accept-empty.  The source's own is
+/// asked about whatever an earlier restore left: at first, after one that
+/// stopped before it wiped, and put back since (after a restart).
+#[test]
+fn what_a_stopped_restore_made_empty_is_no_only_copy() {
+    const MINE: u32 = 1_700_000_000;
+    const YES: [&str; 2] = ["--accept-empty", "vda1"];
+    let unmounted = |mut r: Rescue| {
+        let mut v = r.lay.v.clone();
+        let c = v.at_mut(&["storage", "disks", "0", "partitions", "0"]);
+        let c = c.unwrap();
+        c.put("mounted_at", Value::Arr(Vec::new()));
+        c.at_mut(&["content"])
+            .unwrap()
+            .put("mkfs_time", u64::from(MINE));
+        let Some(Value::Arr(a)) = v.at_mut(&["storage", "fstab"]) else {
+            panic!()
+        };
+        a.retain(|x| x.get_str("file") != Some("/boot"));
+        let source = r#"[{"path": "/", "fstype": "btrfs", "device": "vda3"}]"#;
+        let storage = v.at_mut(&["storage"]).unwrap();
+        storage.put("backup_sources", crate::json::parse(source).unwrap());
+        r.lay = Layout::from_json(v).unwrap();
+        r.boot = boot_made_at(1_798_000_000);
+        r.t.file("/dev/vdb1", boot_made_at(MINE));
+        r
+    };
+    let asks = |r: &Rescue, a: &[&str]| {
+        let (code, text, ran) = r.go(A, a);
+        assert_eq!((code, ran.len()), (EXIT_PLAN_PROBLEMS, 0), "{a:?}: {text}");
+        assert!(text.contains("--accept-empty vda1"), "{a:?}: {text}");
+    };
+    for (i, fails) in ["mkswap", "mkfs.btrfs", "mount", "rustic-bko"]
+        .into_iter()
+        .enumerate()
+    {
+        for reboot in [false, true] {
+            let what = format!("{fails} {reboot}");
+            let r = unmounted(Rescue::plain(&format!("again-only-copy-{i}{reboot}")));
+            asks(&r, &CLOSE);
+            asks(&r, &PARTITION);
+            // It stops before it wipes: nothing is changed.
+            *r.fails.borrow_mut() = Some("wipefs");
+            let (code, text, _) = r.go(A, &[&CLOSE[..], &YES].concat());
+            assert_eq!(code, EXIT_FAILED, "{what}: {text}");
+            asks(&r, &CLOSE);
+
+            *r.fails.borrow_mut() = Some(fails);
+            let (code, text, _) = r.go(A, &[&CLOSE[..], &YES].concat());
+            assert_eq!(code, EXIT_FAILED, "{what}: {text}");
+            r.t.file("/proc/self/mountinfo", "");
+            if reboot {
+                let _ = std::fs::remove_dir_all(r.t.p(RUN_DIR));
+            }
+            let went_on = |a: &[&str], makes: bool| {
+                let ran = r.ok(A, a);
+                let made = ran.iter().any(|w| w.starts_with("mke2fs "));
+                assert_eq!(made, makes, "{what} {a:?}: {ran:?}");
+            };
+            if reboot {
+                // No session knows the disk: the source's own is asked about.
+                let made = std::fs::read(r.t.p("/dev/vdb1")).unwrap();
+                r.t.file("/dev/vdb1", boot_made_at(MINE));
+                asks(&r, &CLOSE);
+                asks(&r, &PARTITION);
+                r.t.file("/dev/vdb1", made);
+            }
+            if i % 2 == 0 {
+                went_on(&CLOSE, true);
+            } else {
+                // Start again.
+                went_on(&PARTITION, false);
+                went_on(&CLOSE, true);
+            }
+            assert_eq!(r.files(), "A", "{what}");
+            // Once it is finished, nothing is made, so nothing is asked.
+            went_on(&CLOSE[2..], false);
+        }
     }
 }

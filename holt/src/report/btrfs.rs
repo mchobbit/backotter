@@ -1,7 +1,7 @@
 //! storage.btrfs: each btrfs's devices, allocation profiles, subvolumes,
 //! qgroups and properties.
 
-use super::{Ctx, Dev};
+use super::{BackupSource, Ctx, Dev};
 use crate::blockdev::Kind;
 use crate::json::{Obj, Value};
 use crate::mounts::Mount;
@@ -181,12 +181,16 @@ pub(super) fn built_on_seeds(sys: &Sys, ctx: &Ctx<'_>) -> BTreeMap<String, Vec<S
 
 /// The report's line for each seed device of BUILT: a restore stops at it
 /// (load/seeds.rs), and how to be rid of it.  Not for a raw volume of DM
-/// (`storage.dm_devices`), whose image a restore writes back.
+/// (`storage.dm_devices`), whose image a restore writes back.  Where another
+/// mount hides one of its mounts, or none of SOURCES is on it, it doesn't say
+/// that a backup has the files (`crate::covered::warn` says of the first that it
+/// hasn't).
 pub(super) fn warn_seeds(
     sys: &Sys,
     ctx: &Ctx<'_>,
     built: &BTreeMap<String, Vec<Seed>>,
     dm: &[Value],
+    sources: &[BackupSource],
 ) {
     let raw = |n: &str| {
         dm.iter().any(|d| {
@@ -201,10 +205,26 @@ pub(super) fn warn_seeds(
             .collect();
         let mounts = mounts_of(sys, ctx, &devs);
         let at = mounts.first().map_or("MOUNTPOINT", |m| m.target.as_str());
+        let hidden = |m: &&&Mount| crate::mounts::hidden(ctx.mounts, m);
+        let seen = mounts.iter().find(|m| !hidden(m));
+        let read = sources
+            .iter()
+            .filter_map(|s| s.device.as_deref())
+            .any(|n| devs.iter().any(|d| d.b.name == n) || seeds.iter().any(|s| s.device == n));
+        let has = if read && !mounts.iter().any(|m| hidden(&m)) {
+            "a backup has its files, but "
+        } else {
+            ""
+        };
+        let (first, on) = match seen {
+            Some(m) => ("", m.target.as_str()),
+            None if mounts.is_empty() => ("", "MOUNTPOINT"),
+            None => ("unmount what hides it and ", at),
+        };
         for Seed { uuid: seed, device } in seeds.iter().filter(|s| !raw(&s.device)) {
             let path = ctx.dev(device).map(|d| d.b.dev_path()).unwrap_or_default();
             sys.warn(format!(
-                "btrfs {uuid}, mounted at {at}, is built on the seed device {device} (btrfs {seed}): a backup has its files, but a restore doesn't make that again, and stops before it wipes anything; to avoid that, take the seed out (btrfs device remove {path} {at}) and back up again"
+                "btrfs {uuid}, mounted at {at}, is built on the seed device {device} (btrfs {seed}): {has}a restore doesn't make that again, and stops before it wipes anything; to avoid that, {first}take the seed out (btrfs device remove {path} {on}) and back up again"
             ));
         }
     }

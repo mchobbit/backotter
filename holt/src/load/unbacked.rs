@@ -2209,8 +2209,7 @@ impl Builder<'_> {
             .get("holders")
             .and_then(Value::as_array)
             .is_some_and(|a| !a.is_empty());
-        let left_to_boot =
-            is_esp(d) && !extra_esp(self.layout, src) && !at_boot(self.layout, src);
+        let left_to_boot = is_esp(d) && !extra_esp(self.layout, src) && !at_boot(self.layout, src);
         if held || d.get("esp_image").is_some() || left_to_boot {
             return None;
         }
@@ -2284,10 +2283,12 @@ impl Builder<'_> {
         devs.iter().any(|n| self.lv_name(n).is_some())
     }
 
-    /// Whether a `not_restored` note names one of DEVS already.
+    /// Whether a `not_restored` note names one of DEVS already (a seed
+    /// device's says what it comes back as, not whether its files do).
     pub(crate) fn said_unbacked(&self, devs: &[String]) -> bool {
         self.note_codes.iter().any(|n| {
             n.code == NoteCode::NotRestored
+                && n.str_field("what") != Some(super::seeds::WHAT)
                 && n.str_field("device")
                     .is_some_and(|d| devs.iter().any(|x| x == d))
         })

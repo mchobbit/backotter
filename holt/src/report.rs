@@ -4189,7 +4189,7 @@ pub fn build_with(
         crate::load::apart::dumped(sys, l, lists, &dev, &fstab_resolved)
     });
     let seeds = built_on_seeds(sys, &ctx);
-    warn_seeds(sys, &ctx, &seeds, &dm);
+    warn_seeds(sys, &ctx, &seeds, &dm, &sources);
     let mut lvs = warn_unmounted(
         sys,
         &[&disks, &md, &dm],

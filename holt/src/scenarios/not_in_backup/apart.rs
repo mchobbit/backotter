@@ -943,3 +943,52 @@ fn an_unknown_filesystem_on_a_whole_disk_beside_an_own_tree_is_said() {
 fn sysdisk(os: &str) -> &'static str {
     if os == "KDE Linux" { "nvme0n1" } else { "vda" }
 }
+
+/// A btrfs built on a seed device, both on partitions of the user's own beside
+/// the tree: no backup has its files, so neither the dump nor the plan says that
+/// one has, or that they go to the added partition.  Each of the two is asked
+/// about once, the seed's on any target.
+#[test]
+fn a_btrfs_on_a_seed_beside_the_tree_is_in_no_backup() {
+    use crate::scenarios::btrfs_seed::{SEED, SPROUT, device_of};
+    // (Tiny Hat's table here has no room for two more.)
+    for (os, disk, t) in that_take_extra().into_iter().filter(|x| x.0 != "Tiny Hat") {
+        let part = usize::try_from(SECTORS * 512).unwrap();
+        let of = |fsid, n, seed| device_of(part, fsid, n, n, 9 << 20, seed);
+        let btrfs = [LINUX, "btrfs"];
+        let on = extra_of(&t, disk, None, btrfs, &of(SEED, 1, true));
+        let added = extra_of(&t, disk, Some("/srv/x"), btrfs, &of(SPROUT, 2, false));
+        for d in [&on, &added] {
+            t.dir(&format!("/sys/fs/btrfs/{SPROUT}/devices/{d}"));
+        }
+        let v = dump_of_os(os, &t);
+        let warnings = v.arr_at(&["warnings"]).iter().filter_map(Value::as_str);
+        let its: Vec<&str> = warnings.filter(|w| w.contains(&on)).collect();
+        let is_on = format!("is built on the seed device {on} (btrfs {SEED}): a restore doesn't");
+        assert!(its.len() == 1 && its[0].contains(&is_on), "{os}: {its:#?}");
+
+        let asked = |t: &Tree, more: &[&str]| -> Vec<(String, bool, String)> {
+            let p = only_copies(&v, t, &in_place(&[(disk, "vdc")]), more);
+            let of = |p: &Problem| {
+                let says = "is its own tree, ";
+                let none = ", so no backup of files has what is on it";
+                assert!(p.text.contains(says) && p.text.contains(none), "{}", p.text);
+                assert!(!p.text.contains("all its files would go"), "{}", p.text);
+                let (dev, why) = (p.str_field("dev").unwrap(), why_and_way(p).0);
+                (dev.into(), p.str_field("seed_of").is_some(), why.into())
+            };
+            p.iter().map(of).collect()
+        };
+        let seed = (on.clone(), true, "own_tree".to_string());
+        let sprout = (added.clone(), false, "own_tree".to_string());
+        let own = itself(&t, &[(disk, "vdc")]);
+        assert_eq!(asked(&own, &[]), [seed.clone(), sprout.clone()], "{os}");
+        assert_eq!(asked(&own, &["--accept-empty", &on]), [sprout], "{os}");
+        assert_eq!(
+            asked(&own, &["--accept-empty", &added]),
+            [seed.clone()],
+            "{os}"
+        );
+        assert_eq!(asked(&rescue(&["vdc"]), &[]), [seed], "{os}");
+    }
+}

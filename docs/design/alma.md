@@ -420,9 +420,10 @@ replace the ram-sizes.tsv estimate.
   boot) is rebuilt by kdumpctl at a boot that finds it older than what it
   watches: on the restored boot, after fsmeta, so only the dumps could see
   it.
-- ht1.sh's SELinux line (enforcing, no relabel pending, no AVC) is a note
-  for `rocky*` and `fedora*` only; `alma` gets none until ht1.sh's case
-  names it. The rehearsal checks enforcing and no AVC on the source.
+- ht1.sh's SELinux check (enforcing, no relabel pending, no kind of AVC
+  denial that the source's own boot lacked) FAILs `rocky*`, `fedora*` and
+  others; `alma` gets none until ht1.sh's case names it. The rehearsal
+  checks enforcing and no AVC on the source.
 - No holt scenario for AlmaLinux yet: its EL10 path is Rocky 10's, which
   is a HoltTest guest already. One pinning autopart's LUKS2 header
   (argon2id, the key slot and the volume key kept) would be kaos.rs's

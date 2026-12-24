@@ -178,8 +178,8 @@ class FindRescue(unittest.TestCase):
         self.conf = self.t / "c.conf"
         self.conf.write_text("SOURCE_HOST=a100\nINTERNAL_SERIAL=S\nBACKUP_LABEL=mybig512\n")
         exe(self.t / "bin/uname", '#!/bin/sh\necho "$FAKE_UNAME"\n')
-        # ping: logs its arguments for the sweep's first address.
-        exe(self.t / "bin/ping", '#!/bin/sh\nfor a; do l=$a; done\ncase $l in *.1) echo "$*" >>"$T/ping" ;; esac\nexit 1\n')
+        # ping: logs its arguments, for the whole sweep (the other tests' is shtools.short_sweep's).
+        exe(self.t / "bin/ping", '#!/bin/sh\necho "$*" >>"$T/ping"\nexit 1\n')
         exe(self.t / "bin/arp", '#!/bin/sh\ncat "$T/arp.out"\n')
         # ssh: the installed system is down (net_cidr falls back to BS1_PREFIX);
         # the address in $T/stick is the stick, every check passes there.
@@ -200,13 +200,14 @@ echo "$ip" >>"$T/ssh"
                                 "BS1_KEYS": str(self.t / "keys"), "BS1_STATE": str(self.t / "state"), "HOME": str(self.t),
                                 "TMPDIR": str(self.t), "BS1_PREFIX": "192.0.2", "FAKE_UNAME": uname})
         ping = (self.t / "ping").read_text().splitlines() if (self.t / "ping").exists() else []
+        ping.sort(key=lambda x: int(x.rsplit(".", 1)[1]))
         ssh = (self.t / "ssh").read_text().splitlines() if (self.t / "ssh").exists() else []
         return r, ping, ssh
 
     def test_from_the_mac(self):
         r, ping, ssh = self.run_it("Darwin", MAC_ARP, stick="192.0.2.54")
         self.assertEqual(r.returncode, 0, r.stderr)
-        self.assertEqual(ping, ["-c 1 -W 700 -t 1 192.0.2.1"])
+        self.assertEqual(ping, [f"-c 1 -W 700 -t 1 192.0.2.{i}" for i in range(1, 255)])
         self.assertIn("RESCUE=192.0.2.54", r.stdout)
         self.assertEqual((self.t / "state/rescue-ip").read_text(), "192.0.2.54\n")
         # MACS's order: the USB adapter's address is tried first.
@@ -216,7 +217,7 @@ echo "$ip" >>"$T/ssh"
     def test_from_linux(self):
         r, ping, ssh = self.run_it("Linux", LINUX_ARP, stick="192.0.2.40")
         self.assertEqual(r.returncode, 0, r.stderr)
-        self.assertEqual(ping, ["-c 1 -W 1 -w 1 192.0.2.1"])
+        self.assertEqual(ping, [f"-c 1 -W 1 -w 1 192.0.2.{i}" for i in range(1, 255)])
         self.assertIn("RESCUE=192.0.2.40", r.stdout)
         self.assertEqual((self.t / "state/rescue-ip").read_text(), "192.0.2.40\n")
         self.assertNotIn("192.0.2.1", ssh)

@@ -256,10 +256,11 @@ fn a_filesystem_on_layers_beside_an_own_tree_is_refused_in_place() {
                         "it was mounted nowhere when the dump was made, and {own}, so no backup of files has what is on it"
                     ),
                 };
+                let copy = if is.ends_with(SINCE) { "may be" } else { "is" };
                 assert_eq!(
                     p[0].text,
                     format!(
-                        "{name}: its ext4 \"mine\" is on /dev/vdc{n} right now, {is}, but {but}: this is its only copy, and the restore would erase it and make it anew, EMPTY; back it up another way (or copy off what it holds), then give --accept-empty {name} to restore onto /dev/vdc with it made anew empty"
+                        "{name}: its ext4 \"mine\" is on /dev/vdc{n} right now, {is}, but {but}: this {copy} its only copy, and the restore would erase it and make it anew, EMPTY; back it up another way (or copy off what it holds), then give --accept-empty {name} to restore onto /dev/vdc with it made anew empty"
                     )
                 );
                 assert_eq!(p[0].str_field("dev"), Some(name), "{what}");
@@ -358,8 +359,9 @@ fn what_load_makes_nothing_of_on_layers_is_said_as_it_is() {
         let its = if holds == UNKNOWN { "" } else { "its " };
         let start = format!("{name}: {its}{what} is on /dev/vdc3 right now, {is}, but it was");
         assert!(p[0].text.starts_with(&start), "{on:?}: {}", p[0].text);
+        let copy = if is.ends_with(SINCE) { "may be" } else { "is" };
         let end = format!(
-            "this is its only copy, and the restore would {then}; back it up another way (or copy off what it holds), then give --accept-empty {name} to restore onto /dev/vdc {accepted}"
+            "this {copy} its only copy, and the restore would {then}; back it up another way (or copy off what it holds), then give --accept-empty {name} to restore onto /dev/vdc {accepted}"
         );
         assert!(p[0].text.ends_with(&end), "{on:?}: {}", p[0].text);
         for name in names.iter().copied().chain([dev.as_str()]) {
@@ -401,7 +403,7 @@ fn an_lv_beside_an_own_tree_that_the_backup_has_as_an_image_is_not_refused() {
         assert_eq!(
             p[0].text,
             format!(
-                "mvg/mine: something that bko-holt doesn't recognise (reiserfs, by the dump) is on /dev/vdc3 right now, on LVM {SINCE}, but {own}, so no backup of files has what is on it, though it was mounted at /media/mine when the dump was made: this is its only copy, and the restore would erase it, or some of it, and put nothing of it back; back it up another way (or copy off what it holds), then give --accept-empty mvg/mine to restore onto /dev/vdc without it"
+                "mvg/mine: something that bko-holt doesn't recognise (reiserfs, by the dump) is on /dev/vdc3 right now, on LVM {SINCE}, but {own}, so no backup of files has what is on it, though it was mounted at /media/mine when the dump was made: this may be its only copy, and the restore would erase it, or some of it, and put nothing of it back; back it up another way (or copy off what it holds), then give --accept-empty mvg/mine to restore onto /dev/vdc without it"
             )
         );
     }
@@ -498,14 +500,19 @@ fn a_filesystem_on_layers_beside_steamos_is_warned_of() {
     }
 }
 
-/// Elsewhere all is as it was: load's note, and no refusal.
+/// Elsewhere all is as it was: the dump's one warning of such volumes, load's
+/// note, and no refusal.
 #[test]
 fn an_unmounted_lv_of_an_ordinary_system_is_said_as_before() {
     let t = machine("not-in-backup-layers", "", "");
     lvm_disk(&t, &[("data", 16, sized(64, &ext4(0x66, "mine")))]);
     let v = run(&t, true, FakeRunner::default());
     let of = |w: &String| w.contains("data") || w.contains("dm-");
-    assert_eq!(warning_texts(&v).iter().filter(|w| of(w)).count(), 0);
+    let said: Vec<String> = warning_texts(&v).into_iter().filter(of).collect();
+    assert!(
+        said.len() == 1 && said[0].starts_with("LVM: active, but mounted nowhere here: nas/data ("),
+        "{said:?}"
+    );
     let disks = [("sda", "vdc"), ("sdk", "vdd")];
     let (on, args) = (itself(&t, &disks), in_place(&disks));
     let p = only_copies(&v, &on, &args, &[]);

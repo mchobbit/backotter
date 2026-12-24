@@ -362,12 +362,16 @@ impl Builder<'_> {
             _ => "those",
         };
         let all: Group<'_> = groups.concat();
-        let none = if all.iter().any(|(_, c)| c.seen != Seen::Nothing) {
-            format!(
-                "a backup of files has only part of what is on {on}: this is the only copy of the rest"
+        let (none, copy) = if all.iter().any(|(_, c)| c.seen != Seen::Nothing) {
+            (
+                format!("a backup of files has only part of what is on {on}"),
+                "the only copy of the rest",
             )
         } else {
-            format!("no backup of files has what is on {on}: this is its only copy")
+            (
+                format!("no backup of files has what is on {on}"),
+                "its only copy",
+            )
         };
         let way = match covered::own_tree(v, all[0].0) {
             None => covered::ways(&self.dumped.v, &all),
@@ -396,10 +400,9 @@ impl Builder<'_> {
                 .unwrap_or_default()
                 .to_string(),
             lack,
-            why: format!(
-                "{}, so {none}, and the restore would erase it and {then}",
-                hidden.join(", and ")
-            ),
+            why: format!("{}, so {none}", hidden.join(", and ")),
+            copy,
+            then: format!("erase it and {then}"),
             way,
             accepted: "without them",
         }

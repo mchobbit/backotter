@@ -42,7 +42,9 @@ STEP = re.compile(r"^(-|[ABIR]\.[a-z0-9-]+|lane\.[a-z-]+|label|stage|inputs|row)
 
 # backshot1, faked: logs each call (JSON lines) and answers by rules.json:
 # [{"lane", "step", "has" (a word of the args), "skip" (matching calls let
-# by first), "times", "rc", "out", "sleep"}], the first rule that applies.
+# by first), "times", "rc", "out", "sleep", "until" (goes on once this file
+# of BS1FAKE is there, or after 30 s)}], the first rule that applies.  A call
+# leaves the file at-LANE-STEP as it starts.
 FAKE = r'''#!/usr/bin/env python3
 import fcntl, json, os, sys, time
 d = os.environ["BS1FAKE"]
@@ -86,6 +88,7 @@ with open(os.path.join(d, "lock"), "a") as lk:
     json.dump(used, open(up, "w"))
     with open(os.path.join(d, "calls.jsonl"), "a") as f:
         f.write(json.dumps(dict(rec, start=True)) + "\n")
+open(os.path.join(d, "at-%s-%s" % (lane, step)), "w").close()
 default = {
     "where": "WHERE=host\nHOST=192.0.2.9",
     "drive-info": "WHERE=host\nLABEL=bs1-x\nMODE=own\nFREE_MIB=90000\nKEY=present\nSTAGED=yes",
@@ -98,6 +101,8 @@ if step == "xcheck":
     default = "\n".join("XCHECK %s PASS fine" % i for i in args[3:])
 rule = rule or {}
 time.sleep(rule.get("sleep", 0))
+while "until" in rule and not os.path.exists(os.path.join(d, rule["until"])) and time.time() < rec["t0"] + 30:
+    time.sleep(0.05)
 print("backshot1 (fake): testbed %s: %s" % (lane, step), file=sys.stderr)
 print(rule.get("out", default))
 with open(os.path.join(d, "calls.jsonl"), "a") as f:
@@ -264,7 +269,7 @@ class Base(unittest.TestCase):
         self.rundir = self.home / rid
         return rid
 
-    def wait_for(self, cond, timeout=40, what="it"):
+    def wait_for(self, cond, timeout=120, what="it"):
         end = time.time() + timeout
         while time.time() < end:
             if cond():
@@ -273,7 +278,7 @@ class Base(unittest.TestCase):
         self.fail(f"timed out waiting for {what}; journal:\n" + self.journal_text()
                   + "\ndriver.log:\n" + self.driver_log())
 
-    def wait_done(self, timeout=40):
+    def wait_done(self, timeout=120):
         self.wait_for(lambda: (self.rundir / "ALL-DONE").exists() and not (self.rundir / "pid").exists(),
                       timeout, "ALL-DONE")
         return (self.rundir / "ALL-DONE").read_text()
@@ -489,7 +494,9 @@ class TestStart(Base):
 class TestRun(Base):
     def test_lanes_in_parallel_and_the_run_layout(self):
         rows = self.rows([lib("lib-x", "x13", "x-1", X13), lib("lib-a", "a100", "a-1", A100)])
-        self.rules([{"step": "cycle", "sleep": 1.0}])
+        # Each lane's cycle ends once the other's has begun, however busy the machine is.
+        self.rules([{"lane": "x13", "step": "cycle", "until": "at-a100-cycle"},
+                    {"lane": "a100", "step": "cycle", "until": "at-x13-cycle"}])
         rid = self.start(rows)
         self.assertTrue((self.home / "latest").is_symlink())
         self.assertEqual(os.readlink(self.home / "latest"), rid)
@@ -885,10 +892,11 @@ class TestRun(Base):
 
     def test_stopped_between_the_bootstrap_and_wait_install(self):
         rows = self.rows([kboot("bs-c", "g3")], lanes=("g3",))
-        self.rules([{"step": "bootstrap", "sleep": 1}])
+        self.rules([{"step": "bootstrap", "until": "stopped"}])
         rid = self.start(rows)
         self.wait_for(lambda: self.calls("g3", "bootstrap", ends=False), what="bootstrap to start")
         self.bs1all("stop", check=0)
+        (self.fake / "stopped").touch()
         self.wait_for(lambda: not (self.rundir / "pid").exists(), what="the driver to stop")
         self.assertFalse(self.calls("g3", "wait-install"))
         self.rules([{"step": "where", "out": "WHERE=none"}])

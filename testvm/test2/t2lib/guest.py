@@ -13,7 +13,9 @@ update round), none started while one of that host's is still in cmp-run.sh's li
 big_gib one at a time, and none on a host the swap rule or the host rule holds (run.py's HostHolds and
 HostWatch: the job waits for another host it may run on, or for the hold to end), nor a job that downloads (NET_MODES) anywhere
 while the network rule holds (NetHold: a probe of the farm's internet under net_min_kibs).  An overrun below the cap reruns at rerun_d (2 x D or 2 x its peak) on a host that fits it, and feeds no stop rule.  A FAIL that
-isn't to_class_only reruns once (try and probe), never in an update.  A HARNESS or LOST attempt whose host went
+isn't to_class_only reruns once (try and probe), never in an update; one that is waits to be classed, and is told and
+counted as TO-CLASS where new log lines are all that is wrong, as FAIL where a standing LIMIT is unclassed (a failed
+unit that was there before the update too): report.shown.  Its row says FAIL either way.  A HARNESS or LOST attempt whose host went
 away under it (hostjob.host_lost: the host rule) is host-lost: requeued once, to a host it may run on (not that
 one while its job may still run there), never in an update, and no stop rule counts it; lost again on another
 host, it counts once as a harness result (StopEngine's lost_again).  A guest whose log baseline wasn't
@@ -35,7 +37,7 @@ import time
 
 from . import facts as factsmod
 from . import guest_judge as J
-from . import DEFAULT_HOSTS, hostjob, hostrun, mac_root, rows_guest, tool_guest, utc_now
+from . import DEFAULT_HOSTS, hostjob, hostrun, mac_root, report, rows_guest, tool_guest, utc_now
 
 POLL_S = 15
 MAX_ATTEMPTS = 3
@@ -1382,7 +1384,9 @@ class Runner:
             self.log(f"{it.cell}: its job is gone and left no row: attempt {it.attempt}")
             self.pending.appendleft(it)
             return
-        self.log(f"{it.cell} on {host}: attempt {it.attempt} {v}" + (f": {(summ.get('fails') or [''])[0]}" if summ.get("fails") else ""))
+        word = report.shown(dict(summ, failed_first=it.prev_verdict == "FAIL"))
+        self.log(f"{it.cell} on {host}: attempt {it.attempt} {word}"
+                 + (f": {(summ.get('fails') or [''])[0]}" if summ.get("fails") else ""))
         # its host went away under it (the host rule: no answer, a reboot): host-lost, which no stop
         # rule counts, and requeued once, to another host it may run on or to the same one once it
         # is back (the hold keeps it off until then); never beside a job that may still run there
@@ -1490,13 +1494,14 @@ class Runner:
                  "rows": list(it.rows), "verdict": v, "class": klass, "gm": round((summ.get("wall_s") or 0) / 60, 2),
                  "wall_s": summ.get("wall_s") or 0, "gb": None, "host": host, "needs": summ.get("needs") or {}, "fails": summ.get("fails") or [],
                  "note": summ.get("harness"), "to_class_only": bool(summ.get("to_class_only")), "merged": bool(summ.get("merged")), "attempt": it.attempt,
+                 "failed_first": it.prev_verdict == "FAIL",   # (report.shown: this is the rerun of a real FAIL)
                  "merge_why": summ.get("merge_why"), "steps": summ.get("steps"), "fingerprint": summ.get("fingerprint"),
                  "pm": self.pm_of(it), "skips": summ.get("skips") or {}, "need_notes": summ.get("notes") or {},
                  "generation_before": summ.get("generation_before"), "generation_after": summ.get("generation_after")}
         if host in it.no_baseline:   # (upload_baselines: its lines were judged as with no baseline)
             entry["no_baseline"] = True
             self.notes.append(f"{it.cell}: ran on {host}, where its baseline wasn't written: its new lines are judged "
-                              f"as with none (attempt {it.attempt} {v}); don't accept them from this run")
+                              f"as with none (attempt {it.attempt} {report.shown(entry)}); don't accept them from this run")
         self.cells.append(entry)
         with self.mu:
             self.state["ended"][it.guest] = entry
@@ -2065,9 +2070,7 @@ def newest_row(rows, run, guest):
 
 def unmet(row):
     """(names of needs other than logs not met, whether logs is the row's only unmet need)."""
-    needs = row.get("needs") or {}
-    others = [n for n, v in needs.items() if n != "logs" and v not in ("PASS", "SKIP", "LIMIT")]
-    return others, needs.get("logs") == "DIFF"
+    return [n for n in report.unmet(row) if n != "logs"], (row.get("needs") or {}).get("logs") == "DIFF"
 
 
 def class_row(row, mac=None):
@@ -2098,6 +2101,11 @@ def accept(rows, run, guest, lines_doc, mac, out=print):
     if row.get("verdict") != "FAIL" or row.get("valid") is not True or not (row.get("extra") or {}).get("to_class_only"):
         return False, (f"{guest}: its row is {row.get('verdict')}{'' if row.get('valid') is True else ', invalid'}: "
                        "only a valid FAIL with nothing but lines to class can be accepted")
+    later = next((r for r in rows if r.get("cell") == row.get("cell") and r.get("kind") == "run" and r.get("key") == row.get("key")
+                  and r.get("valid") is True and r.get("verdict") in ("FAIL", "FLAKY-FAIL") and r.get("run") != run
+                  and (r.get("t") or "") > (row.get("t") or "")), None)
+    if later is not None:       # (the PASS made here would be newer than that FAIL, and answer it)
+        return False, f"{guest}: it failed again since, in {later.get('run')}: that run's lines are the ones to accept"
     if not isinstance(lines_doc, dict) or lines_doc.get("lines") is None:
         return False, f"{guest}: no guest-lines/{guest}.json in {run}"
     from . import run as runmod

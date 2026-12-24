@@ -16,7 +16,7 @@
 # --console-loglevel: messages below N reach netconsole, default 5
 #   (warnings and KERN_DEFAULT backtraces); 7 adds info, e.g. hung-task
 #   stacks (README: Log level).
-# --no-panic: leave kernel.panic and the lockup sysctls alone.
+# --no-panic: leave kernel.panic and the lockup and oops sysctls alone.
 #
 # Install:
 #   1. package systemd-journal-remote (it ships systemd-journal-upload);
@@ -33,11 +33,17 @@
 #      10 min): the netconsole target, re-pointed when anything moved, and
 #      the console log level raised from 4 to 5 (see README: Log level).
 #   4. kernel.panic=10, kernel.softlockup_panic=1, kernel.hardlockup_panic=1
-#      in /etc/sysctl.d/91-bko-farm-panic.conf, each only when no sysctl
-#      file sets it and it is 0 now (Cage's /etc/sysctl.d/90-bko-lockup.conf
-#      from 2026-11-13 already sets all three: nothing is added there).
+#      and (since 2026-12-23) kernel.panic_on_oops=1 in
+#      /etc/sysctl.d/91-bko-farm-panic.conf, each only when no other sysctl
+#      file sets it and it is 0 now, or this file has it from an earlier
+#      run: an older file gains what it lacks and keeps what it had.
+#      (Cage's /etc/sysctl.d/90-bko-lockup.conf from 2026-11-13 already
+#      sets all four: nothing is added there.)
+#   5. /usr/local/sbin/bko-temps and bko-temps.service: the CPU's
+#      temperature, a line a minute in this host's journal, so on Bigfoot
+#      too; testvm/compare/wear-report.py --heat joins it with the jobs.
 #
-# --uninstall: undoes 2-4 (target removed, log level and those sysctls put
+# --uninstall: undoes 2-5 (target removed, log level and those sysctls put
 # back, units and files deleted, journal-upload disabled).  --purge also
 # removes journal-upload's cursor and the package, if this script
 # installed the package.
@@ -57,6 +63,8 @@ NC_DEFAULT=/etc/default/bko-netconsole
 NC_SERVICE=/etc/systemd/system/bko-netconsole.service
 NC_TIMER=/etc/systemd/system/bko-netconsole.timer
 PANIC_CONF=/etc/sysctl.d/91-bko-farm-panic.conf
+TEMPS_BIN=/usr/local/sbin/bko-temps
+TEMPS_SERVICE=/etc/systemd/system/bko-temps.service
 
 uninstall=0 purge=0 panic=1 collector_set=0 loglevel=5
 while (($#)); do
@@ -114,6 +122,8 @@ if ((uninstall)); then
         "$NC_BIN" --remove || say "bko-netconsole --remove failed; check /sys/kernel/config/netconsole"
     fi
     rm -f "$NC_BIN" "$NC_DEFAULT" "$NC_SERVICE" "$NC_TIMER"
+    systemctl disable --now bko-temps.service 2>/dev/null || true
+    rm -f "$TEMPS_BIN" "$TEMPS_SERVICE"
 
     if systemctl cat systemd-journal-upload.service >/dev/null 2>&1; then
         systemctl disable --now systemd-journal-upload.service 2>/dev/null || true
@@ -151,8 +161,10 @@ if ((uninstall)); then
 fi
 
 # ---------------------------------------------------------------- install
-[[ -f $here/bko-netconsole ]] || die "run from a copy of testvm/farm-monitor (no $here/bko-netconsole)"
-bash -n "$here/bko-netconsole" || die "$here/bko-netconsole has a syntax error"
+for f in bko-netconsole bko-temps; do
+    [[ -f $here/$f ]] || die "run from a copy of testvm/farm-monitor (no $here/$f)"
+    bash -n "$here/$f" || die "$here/$f has a syntax error"
+done
 mkdir -p "$STATE"
 
 # 1. package
@@ -276,31 +288,35 @@ systemctl enable bko-netconsole.service bko-netconsole.timer
 systemctl restart bko-netconsole.service || say "WARNING: bko-netconsole failed: journalctl -u bko-netconsole"
 systemctl start bko-netconsole.timer
 
-# 4. panic on lockups, unless something already decides it
+# 4. panic on lockups and oopses, unless something else already decides it
 if ((panic)); then
-    declare -A want=([kernel.panic]=10 [kernel.softlockup_panic]=1 [kernel.hardlockup_panic]=1)
+    declare -A want=([kernel.panic]=10 [kernel.softlockup_panic]=1 [kernel.hardlockup_panic]=1
+                     [kernel.panic_on_oops]=1)
     add=()
-    for key in kernel.panic kernel.softlockup_panic kernel.hardlockup_panic; do
+    for key in kernel.panic kernel.softlockup_panic kernel.hardlockup_panic kernel.panic_on_oops; do
         proc=/proc/sys/${key//.//}
         if [[ ! -e $proc ]]; then
             say "$key: not in this kernel; skipped"; continue
         fi
-        set_by=$(grep -lsE "^[[:space:]]*-?${key//./[./]}[[:space:]]*=" \
+        sets="^[[:space:]]*-?${key//./[./]}[[:space:]]*="
+        set_by=$(grep -lsE "$sets" \
             /etc/sysctl.conf /etc/sysctl.d/*.conf /run/sysctl.d/*.conf \
             /usr/local/lib/sysctl.d/*.conf /usr/lib/sysctl.d/*.conf 2>/dev/null \
             | grep -vx "$PANIC_CONF" | head -n1) || true
         if [[ -n $set_by ]]; then
             say "$key: set by $set_by ($(cat "$proc") now); left alone"
-        elif [[ $(cat "$proc") != 0 ]]; then
+        elif [[ $(cat "$proc") != 0 ]] && ! grep -qsE "$sets" "$PANIC_CONF"; then
             say "$key: $(cat "$proc") already (kernel command line?); left alone"
         else
+            # 0 now, or set by an earlier run of ours: the file is written
+            # whole, so a key left out here would be gone at the next boot.
             add+=("$key = ${want[$key]}")
         fi
     done
     if ((${#add[@]})); then
         {
-            echo "# bko-farm (testvm/farm-monitor/install-sender.sh): a lockup panics,"
-            echo "# a panic reboots after 10 s; netconsole carries the panic out first."
+            echo "# bko-farm (testvm/farm-monitor/install-sender.sh): a lockup or an oops"
+            echo "# panics, a panic reboots after 10 s; netconsole carries the panic out first."
             printf '%s\n' "${add[@]}"
         } >"$PANIC_CONF"
         sysctl -q -p "$PANIC_CONF"
@@ -309,6 +325,27 @@ if ((panic)); then
         say "panic sysctls: $PANIC_CONF kept as it is"
     fi
 fi
+
+# 5. the CPU's temperature, a line a minute.  Resident, not a timer, whose
+# every run would log systemd's own lines beside the one and read once.
+install -m 0755 "$here/bko-temps" "$TEMPS_BIN"
+cat >"$TEMPS_SERVICE" <<EOF
+[Unit]
+Description=bko-farm: the CPU temperature, a line a minute
+Documentation=file://$TEMPS_BIN
+
+[Service]
+ExecStart=$TEMPS_BIN
+DynamicUser=yes
+Restart=on-failure
+RestartSec=60
+
+[Install]
+WantedBy=multi-user.target
+EOF
+systemctl daemon-reload
+systemctl enable bko-temps.service
+systemctl restart bko-temps.service || say "WARNING: bko-temps failed: journalctl -u bko-temps"
 
 echo
 say "done.  Now:"

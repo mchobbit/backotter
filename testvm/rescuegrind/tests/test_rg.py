@@ -60,12 +60,28 @@ echo "BKO_IMG_DIR=$BKO_IMG_DIR" >"$BKO_WORK/holt-bin/env.txt"
 '''
 
 
+# Each platform's peak-kib and test image's bytes on the six farm hosts, 2026-12-23.
+FARM = {"linux": (9970716, 1284833280), "freebsd": (758572, 1213616640), "netbsd": (2295592, 854589440),
+        "openbsd": (3401492, 1067450368), "dragonfly": (1580624, 1614413824), "illumos": (4478800, 523256320),
+        "haiku": (2955784, 1190133760)}
+
+
 def write(p, text, mode=None):
     os.makedirs(os.path.dirname(p), exist_ok=True)
     with open(p, "w") as f:
         f.write(text)
     if mode:
         os.chmod(p, mode)
+
+
+def farm_sets(images, peaks=True):
+    """What a build's size is read from, in IMAGES, with FARM's figures (sparse images)."""
+    for p, (kib, size) in FARM.items():
+        img = os.path.join(images, p, "test", "x.img")
+        write(img, "")
+        os.truncate(img, size)
+        if peaks:
+            write(os.path.join(images, p, "peak-kib"), f"{kib}\n")
 
 
 def sha(text):
@@ -362,6 +378,32 @@ class Plan(Base):
         self.assertEqual(rg.build_plan(w, "linux", "r")["ram_gib"], 4.7)
         self.assertEqual(rg.build_plan(w, "linux", "r", mem=7)["width"], 1)
 
+    def test_sizes_are_img_lanes_own(self):
+        """With the real stick/, a build reserves what img-lanes.sh's size() says of the same set.  (Till
+        2026-12-23 rg lacked its 5.5 GiB for uefi-restore-ram-otherdisk: linux 5.0 with no set, not 10.5.)"""
+        stick, images = os.path.join(REPO, "stick"), os.path.join(self.t, "farm", "images")
+        parts = ["/^MEM=/p", "/^WIDTH=/p"] + [f"/^{f}() {{/,/^}}/p" for f in ("twostick", "modetmp", "size")]
+        fns = subprocess.run(["sed", "-n", ";".join(parts), os.path.join(stick, "img-lanes.sh")],
+                             capture_output=True, text=True, check=True).stdout
+        # Its stat -Lc %s is GNU's: a stand-in, wherever the test runs.
+        write(os.path.join(self.t, "path", "stat"), '#!/bin/sh\nfor a; do f=$a; done\nwc -c <"$f" | tr -d " "\n', 0o755)
+        env = dict(os.environ, HERE=stick, I=images, PATH=os.path.join(self.t, "path") + os.pathsep + os.environ["PATH"])
+        w = rg.World("t", env=dict(self.env, RG_REAL_WORK=os.path.join(self.t, "farm")), tree=REPO)
+
+        def sizes():
+            r = subprocess.run(["bash", "-c", f'set -uo pipefail\n{fns}\nfor p; do size "$p"; done', "-", *rg.PLATS],
+                               env=env, capture_output=True, text=True)
+            out = {p: f"{rg.build_plan(w, p, 'r')['ram_gib']:.1f}" for p in rg.PLATS}
+            self.assertEqual(dict(zip(rg.PLATS, r.stdout.split())), out, r.stderr)
+            return out
+
+        self.assertEqual(sizes(), dict.fromkeys(rg.PLATS, "6.0") | {"linux": "10.5"})   # no set yet
+        farm_sets(images, peaks=False)
+        self.assertEqual(sizes(), dict.fromkeys(rg.PLATS, "6.0") | {"linux": "9.6"})    # an image, no peak
+        farm_sets(images)
+        self.assertEqual(sizes(), {"linux": "10.8", "freebsd": "1.7", "netbsd": "2.7", "openbsd": "3.9",
+                                   "dragonfly": "2.1", "illumos": "5.0", "haiku": "3.4"})
+
     def test_refresh_parent(self):
         w = self.init()
         with self.assertRaisesRegex(rg.Refused, "no grind set"):
@@ -395,6 +437,7 @@ class Plan(Base):
 
 
 class Build(Base):
+    @unittest.skipUnless(LINUX, "rm --one-file-system: GNU rm only (rg's builds run on the Linux hosts)")
     def test_build_lands_in_the_grind_and_the_real_set_is_unchanged(self):
         w = self.init()
         rc, out, err = self.cli("build", "linux", "--label", "t", "--tree", self.tree, "--run", "b1",
@@ -454,6 +497,7 @@ class Build(Base):
 
 
 class Seed(Base):
+    @unittest.skipUnless(LINUX, "cp --reflink: GNU cp only (rg's builds run on the Linux hosts)")
     def test_seed_copies_checks_and_leaves_the_real_set(self):
         w = self.init()
         im = os.path.join(self.real, "images")

@@ -492,7 +492,7 @@ class Deal(unittest.TestCase):
     """deal-units.py's image units."""
 
     def test_the_minutes(self):
-        self.assertEqual(D.img_minutes("illumos", "full"), 16.8)
+        self.assertEqual(D.img_minutes("illumos", "full"), 9.1)
         self.assertEqual(D.img_minutes("linux", "refresh"), 4.0)
         with self.assertRaises(D.DealError):
             D.img_minutes("linux", "reuse")
@@ -510,7 +510,7 @@ class Deal(unittest.TestCase):
         self.assertTrue(all(len(by[h]) <= 2 for h in BUILDERS))
         self.assertEqual(by["chopin"][0], "illumos")             # longest first, the first host of the tie
         # the longest single unit bounds the round
-        self.assertAlmostEqual(max(h.minutes() for h in hs), 16.8)
+        self.assertAlmostEqual(max(h.minutes() for h in hs), 9.1)
 
     def test_chopin_is_penalised(self):
         def first(lpc_chopin):

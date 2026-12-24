@@ -124,8 +124,9 @@ reference: a change is tested there before it is committed.
 `testvm/holttest1d/build-holt.sh` builds bko-rescue with `HOLT_CRATE=rescue`,
 in the platform's build guest (on the farm host for linux), and runs the
 header test there in the same boot.  From a repo-shaped tree on the host
-(rescue/, holt/src/json.rs and the testvm/ and stick/ of the same commit,
-never the synced testvm/):
+(rescue/, holt/src/json.rs, holt/src/bip39-english.txt and the testvm/ and
+stick/ of the same commit, never the synced testvm/), made with `git archive`,
+which writes the commit into rescue/COMMIT:
 
 ```sh
 cd ~/backotter-work && HOLT_CRATE=rescue HOLT_SRC=TREE \
@@ -133,9 +134,14 @@ cd ~/backotter-work && HOLT_CRATE=rescue HOLT_SRC=TREE \
 ```
 
 The binary lands in `/bkoscratch/rescue-build/bin/PLATFORM/bko-rescue`, the
-header test's output beside it (`bko-rescue.abi.txt`) and in
+digest of its sources beside it (`bko-rescue.code`, which
+`stick/img-refresh-rescue.sh` holds to its COMMIT's), the header test's output
+too (`bko-rescue.abi.txt`) and in
 `/bkoscratch/rescue-build/build-PLATFORM/abi.log`; exit 3 means built but the
-header test failed.  With no `cc` on PATH (omnios58), check.sh takes `gcc`,
+header test failed, or on linux bko-rescue's own tests, which that build runs
+too (`test.log` there).  `bko-rescue.built`, beside the binary, records the
+commit, the binary's SHA-256 and the tests' result; stick/img-refresh-rescue.sh
+refuses a build without them, or, for production's set, of other sources.  With no `cc` on PATH (omnios58), check.sh takes `gcc`,
 `clang` or `/opt/gcc-*/bin/gcc`; `HOLT_ABI_CC` names one.  Then
 `testvm/rescue/spike.py` boots the platform's
 current rescue image (BIOS and UEFI) and runs `--spike` on the serial line,

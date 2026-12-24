@@ -18,7 +18,9 @@ Usage:
                            exit 1 if the fork fails anything stock doesn't
 
 results.tsv rows are SUITE<TAB>TEST<TAB>STATUS, STATUS pass, fail or skip
-(cargo's "ignored" is skip).  A doc test's "(line N)" is left out of its
+(cargo's "ignored" is skip, and so is a test cargo calls ok that printed why it
+returned early, having tested nothing or not all of it: SAID_SKIP; details.json
+has what it said).  A doc test's "(line N)" is left out of its
 name (a duplicate gets " #2"), and a go vet finding's line and column, so
 that lines moved by the fork's changes still match.  Comparing, a test that
 is only on one side but whose name with its digits replaced (and Go's "#01"
@@ -167,6 +169,16 @@ TESTLINE = re.compile(r"^test (.+?) \.\.\. (ok|FAILED|ignored(?:, .*)?)\s*$")
 RESULT = re.compile(r"^test result: \S+\. (\d+) passed; (\d+) failed;")
 FAILLIST = re.compile(r"^    (\S.*?)\s*$")
 NOCOMPILE = re.compile(r"^error: could not compile `([^`]+)`(?: \(([^)]*)\))?")
+# A Rust test has no way to say it was skipped: rustic_core's fork's print why and return,
+# and cargo calls them ok.  audit-host.sh runs them with --show-output, so that what they
+# printed is in the log ("successes:").  Stock's tests print nothing.  The same pattern is
+# in testvm/test2/t2lib/gate_judge_fork.py.
+SAID_SKIP = re.compile(
+    r"^(?:skipped: |.*: nothing tested$|BKO_TEST_\w+ not set$|not root: |root removes it anyway$|"
+    r"tmpfs not mounted$|can't set security\.selinux in |no (?:immutable|nodump) flag in |"
+    r"no user (?:xattrs|extended attributes) in |no (?:holes|fallocate|FIEMAP) in |"
+    r"fallocate allocates nothing in |ZFS, btrfs or bcachefs: no holes )")
+PRINTED = re.compile(r"^---- (.+?) stdout ----$")
 
 
 def parse_cargo(out):
@@ -188,6 +200,7 @@ def parse_cargo(out):
         nfail = 0        # failing rows of the current suite
         suitefailed = set()  # their names as cargo printed them
         faillist = None  # in cargo's closing "failures:" list of names
+        printed = None   # in --show-output's "successes:": True, then the test whose output it is
         before = sum(1 for v in rows.values() if v == "fail")
 
         def close():
@@ -197,6 +210,21 @@ def parse_cargo(out):
                 details["#bin\t" + suite] = "(the test binary ended without its \"test result\" line)"
 
         for i, line in enumerate(lines):
+            # What the passed tests printed: no line of it is cargo's.
+            if line == "successes:":
+                printed = True if printed is None else None
+                continue
+            if printed is not None and line != "failures:" and not RESULT.match(line):
+                m = PRINTED.match(line)
+                if m:
+                    printed = m.group(1)
+                elif printed is not True and SAID_SKIP.match(line):
+                    k = (suite, printed)
+                    if rows.get(k) == "pass":
+                        rows[k] = "skip"
+                        details[suite + "\t" + printed] = line.strip()
+                continue
+            printed = None
             # The names in "failures:" count as failed even when their
             # "test NAME ... FAILED" line was lost (output of the tests'
             # child processes written into it).
@@ -278,8 +306,10 @@ def parse_cargo(out):
             details.setdefault("#build\t" + label, tail(text, 40))
         else:
             rows[k] = "pass"
-        # "---- NAME stdout ----" blocks hold what the failed tests printed.
-        blocks = re.split(r"^---- (.+?) stdout ----$", text, flags=re.M)
+        # "---- NAME stdout ----" blocks hold what the failed tests printed
+        # (the passed ones' are left out).
+        blocks = re.split(r"^---- (.+?) stdout ----$",
+                          re.sub(r"^successes:$.*?^successes:$", "", text, flags=re.M | re.S), flags=re.M)
         for j in range(1, len(blocks) - 1, 2):
             k = failout.get(blocks[j])
             if k:

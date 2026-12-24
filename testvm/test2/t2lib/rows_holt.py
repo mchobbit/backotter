@@ -17,6 +17,8 @@ inputs from the tree the run ran from and this host's facts (keys.measure
 over testvm/test2/holt/spec.json).  It writes nothing.
 
 A run with no T2_CELLS is a HoltTest1 run: rule test1, no planned key.
+A +rescue run's row (HT_VARIANT=rescue, plain mode) names the bko-rescue and bko-holt that
+were on the rescue image as the run drove it (logs/rescue-image.txt), wherever they came from.
 holt.run writes the rows of runs that got none (a refusal before ht_begin, a
 killed or swept run: R7) with backfill_row().
 
@@ -29,7 +31,8 @@ Verdicts and classes (for the stop rules):
                        or that its host went away under attempt 1 (rerun_why host-lost: run.HostWatch)
     FAIL, fail         a check failed
     HARNESS, harness   refused (exit 2), stopped over its reservation before its RESULT line, no RESULT line,
-                       RESULT: PASS without every phase asked for begun and ended (phase_gaps)
+                       RESULT: PASS without every phase asked for begun and ended (phase_gaps), or
+                       without a check the cell's last PASS made (T2_CELLS's prev_needs: run.prev_needs_of)
     LOST, lost         swept (the run died), ended by a signal, its records not copied to K
 """
 
@@ -54,7 +57,7 @@ SPEC = "testvm/test2/holt/spec.json"
 HOLT_BIN = "/bkoscratch/holttest1d/bin"
 RESCUERS = "/bkoscratch/holttest1d/rescuer"
 DRIVERS = {"ht1.sh": "linux", "ht1-bsd.sh": "bsd", "ht1-offline.sh": "offline"}
-VARIANTS = ("bigger", "oneshot", "degraded", "img", "smaller", "fitbigger", "nearfull", "refuse")
+VARIANTS = ("bigger", "oneshot", "degraded", "img", "rescue", "json", "smaller", "fitbigger", "nearfull", "refuse")
 # ht1.sh's HT_VARIANT=reformat-TYPE (HoltTest2's +reformat-TYPE cells): HT_REFORMAT=/=TYPE.
 REFORMAT_SUFFIX = re.compile(r"(.+)-(reformat-[a-z0-9]+)\Z")
 # HoltTest1's refusal variants (ht1.sh, ht1-offline.sh): source and rebuild are the whole run.
@@ -63,12 +66,16 @@ ALL_PHASES = ["source", "backup", "rebuild", "verify"]
 # Settings that change what a run checks or with what: such a run's row never counts (R7).
 # (HT_STALL_*: the watchdog's limits, ht1-lib.sh; any HT_STALL_MIN, 0 too, is another than a
 # plain run's 30 and 45 min.)
+# (ht1.sh's own HT_SOURCE_PREP and HT_POOLS for some guests aren't exported, so not among the
+# manifest's env lines.)
 DEBUG_ENV = ("HT_QUICK", "HT_THROUGH", "HT_KEEP", "HT_FAIL_AT", "HT_RESCUER", "HT_RESCUER_IMG",
+             "HT_RESCUER_UEFI_IMG", "HT_RESUME", "HT_SOURCE_PREP", "HT_POOLS", "HT_GNOMEOS_D_NOSB",
              "HT_LIMIT_KIB", "HT_FREE_KIB", "HT_NVRAM", "HT_BE_MODE",
              "HT_STALL_MIN", "HT_STALL_SEC", "HT_STALL_TICK", "HT_STALL_CPU")
 # The same for one value only: HT_BOOT_EACH_DISK=0 turns the boot of each disk alone off (=1
-# only adds it, on a source of one ESP: a plain run's checks and more).
-DEBUG_ENV_VALUES = {"HT_BOOT_EACH_DISK": ("0",)}
+# only adds it, on a source of one ESP: a plain run's checks and more); an empty HT_SOURCE_PREP
+# or HT_POOLS takes ht1.sh's own away.
+DEBUG_ENV_VALUES = {"HT_BOOT_EACH_DISK": ("0",), "HT_SOURCE_PREP": ("",), "HT_POOLS": ("",)}
 GUEST_FILES = ("vm-run-options", "ssh-user", "console-passphrase", "luks-passphrase", "zfs-passphrase", "no-ssh")
 MAX_FAILS, MAX_LEN = 20, 200
 
@@ -218,13 +225,22 @@ def parse_phases(text):
 # Check names, from the PASS and FAIL lines the drivers print (ht1.sh, ht1-bsd.sh,
 # ht1-offline.sh, and ht1-lib.sh's own): first match wins.
 NEEDS = [
+    # HT_VARIANT=rescue's own (first: a FAIL of bko-rescue's quotes whatever its screen said).
+    (r"^bko-rescue( \(| over the serial console)", "bko-rescue"),
+    (r"^config partition: ", "rescue-config"),
+    (r"^rescue image: ", "rescue-image"),
+    # HT_VARIANT=json's second pass, whose "json: load restore: ..." isn't the text run's stage.
+    (r"^json: ", "json"),
+    # ht1-bsd.sh's ACLs, extended attributes and links (its FAIL quotes paths).
+    (r"^attributes: ", "attributes"),
+    (r"status after bko-rescue's restore", "status:rescue"),
     (r"source boots", "source-boots"),
     (r"source's arrays degraded|no array of the source is degraded", "source-degraded"),
     (r"dump (on the live source|of the source's disks)", "source-dump"),
     (r"(the source mounted read-only|mount the source|the mount script|the source's pool \S+ imported)", "backup-mount"),
     (r"rustic-bko backup", "backup"),
     (r"(fsmeta record of the source|the listing of the source's files)", "source-record"),
-    (r"(rescuer up|rescuer boots$|rescuer setup|the rescuer's restart|no rescuer with the backup)", "rescuer"),
+    (r"(rescuer up|rescuer boots($|: )|rescuer setup|the rescuer's restart|no rescuer with the backup)", "rescuer"),
     (r"load refuse-nomap", "refuse-nomap"),
     (r"load refuse-root", "refuse-root"),
     (r"load refuse-decoy", "refuse-decoy"),
@@ -556,6 +572,11 @@ def _set_facts(setdir):
     return {"sums": sums, "digests": digests, "build_info": _first_line(os.path.join(setdir, "BUILD-INFO"))}
 
 
+def _on_image(entry):
+    """The cell boots the pinned rescue image (+img, +rescue): its facts have facts.images."""
+    return bool(entry.get("bins_from_image")) or "@image" in (entry.get("rescuer") or [])
+
+
 def _dir_digest(path):
     """dir: of a host directory (keys.py's form), or None when it isn't there."""
     if not os.path.isdir(path):
@@ -580,8 +601,9 @@ def local_facts(work, hroot, guests, sets, entry, shared=()):
     cache = _imgsum_cache(hroot)
     f = {"host": _host(), "t": _now(), "versions": _versions(), "guests": {}, "sets": {},
          "rescuers": {"images": {}, "bin": {}}, "plumbing": {}, "host_inputs": {}}
-    if entry.get("bins_from_image"):
+    if _on_image(entry):
         f["images"] = _facts.images_part(os.environ.get("T2_IMAGES") or os.path.join(work, "images"), hroot)
+        f["rescue_bin"] = _facts.rescue_bin(work)
     for g in guests:
         gf = guest_facts(work, g, cache)
         if gf is not None:
@@ -620,7 +642,7 @@ def host_facts(hostctx, work, hroot, guests, sets, entry, shared):
     """This host's facts: the host context's (P1's probe), else local_facts()."""
     want = {"guests": sorted(guests), "sets": sorted(x for x in sets if x), "plumbing": sorted(shared),
             "host_inputs": sorted((i["path"] if isinstance(i, dict) else i) for i in (entry.get("host_inputs") or []))}
-    if entry.get("bins_from_image"):
+    if _on_image(entry):
         want["images"] = True
     for attr in ("facts", "get_facts"):
         v = getattr(hostctx, attr, None)
@@ -698,6 +720,26 @@ def holt_used(man, plat, holt_file, holt_bin):
     return None
 
 
+def rescue_drove(text):
+    """What was on the rescue image as a +rescue run drove its bko-rescue: {"bko-rescue": sha256,
+    "bko-holt": sha256, "version": bko-rescue's} from logs/rescue-image.txt's lines from its "now:"
+    one on (ht1.sh's are sha256sum's, ht1-bsd.sh's "PATH HEX"); {} for a run that ended before."""
+    lines = (text or "").splitlines()
+    at = next((i for i, x in enumerate(lines) if x.startswith("now: ")), None)
+    if at is None:
+        return {}
+    out = {"version": lines[at][len("now: "):].strip()}
+    for line in lines[at + 1:]:
+        f = line.split()
+        if len(f) != 2:
+            continue
+        hexd, path = f if re.fullmatch(r"[0-9a-f]{64}", f[0]) else (f[1], f[0])
+        name = os.path.basename(path)
+        if name in ("bko-rescue", "bko-holt") and re.fullmatch(r"[0-9a-f]{64}", hexd):
+            out[name] = hexd
+    return out
+
+
 def _rustic_commits(setdir, plat):
     """meta.bin's commit lines for PLAT/rustic-bko (R2: never keyed)."""
     out = {}
@@ -765,7 +807,9 @@ def build(argv, hostctx=None):
     rustic_src = (man["rustic"] or {}).get("src")
     set_name, set_dir = _set_of(rustic_src, work)
     is_img = variant == "img"   # the image's own binaries: facts.images, by bins_from_image
-    loose_rustic = not is_img and (env.get("HT_RUSTIC") or ("no set" in ((man["rustic"] or {}).get("id") or "")))
+    is_rescue = variant == "rescue"   # the pinned image, its own rustic-bko, another bko-rescue and bko-holt
+    loose_rustic = not (is_img or is_rescue) \
+        and (env.get("HT_RUSTIC") or ("no set" in ((man["rustic"] or {}).get("id") or "")))
     rescuer_guests = [x for x in (entry.get("rescuer") or []) if isinstance(x, str) and not x.startswith(("@", "bin/"))
                       and not x.endswith((".qcow2", ".img", ".raw"))]
     shared = [x for x in (sf.data.get("plumbing") or []) if isinstance(x, str) and x.startswith("shared:")] if sf else []
@@ -810,6 +854,20 @@ def build(argv, hostctx=None):
         opts["holt_sha256"] = {plat: used} if used else {}
         if not used and not a.refused and not a.lost:
             unmeasured.append("no bko-holt sha256 in logs/manifest.txt")
+
+    # +rescue: the bko-rescue the run drove, by the image's own word; in a run that ended before it,
+    # the one it was to put there (the manifest's).  A refusal's: the host's rescue-bin's, as planned.
+    rescue = None
+    if is_rescue and man["driver"]:
+        drove = rescue_drove(_read(os.path.join(kdir, "logs", "rescue-image.txt")) if kdir else None)
+        rfile = env.get("HT_RESCUE_BIN") or next((p for p in man["sha256"] if p.endswith("/bko-rescue")), None)
+        rsha = drove.get("bko-rescue") or man["sha256"].get(rfile)
+        opts["rescue_sha256"] = {plat: rsha} if rsha else {}
+        rescue = {"sha256": rsha, "version": drove.get("version"), "src": rfile, "ui": "plain"}
+        if rep["result"] == "RESULT: PASS" and not drove.get("bko-rescue"):
+            unmeasured.append("no bko-rescue sha256 in logs/rescue-image.txt")
+        if used and drove.get("bko-holt", used) != used:
+            unmeasured.append(f"the image ran bko-holt {drove['bko-holt'][:12]}, not the run's {used[:12]}")
 
     try:
         m = _keys.measure(cell, src, facts, specs, opts)
@@ -871,6 +929,12 @@ def build(argv, hostctx=None):
     # missing, so holt.run reruns the cell at their sums.
     made = [m.group(1) for m in (re.match(r"made the one-time rescuer (/\S+)", n) for n in rep["notes"]) if m]
     needs = {} if (a.refused or a.lost) else rep["needs"]
+    # A check the cell's last PASS made and this run says nothing about: what it guards went unchecked.
+    gone = sorted(set((ce or {}).get("prev_needs") or ()) - set(needs)) if verdict == "PASS" else []
+    if gone:
+        verdict, klass = "HARNESS", "harness"
+        why = "; ".join(x for x in ("no verdict for checks its last PASS made: " + ", ".join(gone[:5])
+                                    + (f", and {len(gone) - 5} more" if len(gone) > 5 else ""), why) if x)
     if verdict in ("HARNESS", "LOST") and not a.refused and not a.lost:
         needs = dict(needs, harness="FAIL")
 
@@ -964,7 +1028,8 @@ def build(argv, hostctx=None):
         "class": klass,
         "needs": needs,
         "counts": rep["counts"],
-        "fails": rep["fails"],
+        # (a FLAKY-FAIL's: what attempt 1 failed with, as this run failed nothing)
+        "fails": rep["fails"] or list((ce or {}).get("first_fails") or ()) if verdict == "FLAKY-FAIL" else rep["fails"],
         "gm": round(wall / 60.0, 2),
         "wall_s": wall,
         "waits_s": 0,
@@ -990,7 +1055,8 @@ def build(argv, hostctx=None):
             "rescuer": {p: im.get("sha256_file") for p, im in man["images"].items() if "/vms/" not in p},
             "round": env.get("HT_ROUND"),
             "facts": facts_by,
-            **({"img": _img_meta(plat, facts, hroot, t2_run)} if is_img else {}),
+            **({"img": _img_meta(plat, facts, hroot, t2_run)} if is_img or is_rescue else {}),
+            **({"rescue": rescue} if rescue else {}),
             "tree": man["tree"],
             "version": man["version"],
             "dumps": dumps,
@@ -1012,6 +1078,12 @@ def build(argv, hostctx=None):
         row["extra"]["rerun_why"] = ce["rerun_why"]
     if made:
         row["extra"]["rescuer_made"] = made
+    if gone:
+        row["extra"]["needs_gone"] = gone[:MAX_FAILS]
+    # (ht1's "note: harness:" lines: a check it couldn't make, though nothing failed)
+    said = [_cut(n[len("harness: "):]) for n in rep["notes"] if n.startswith("harness: ")]
+    if said:
+        row["extra"]["harness_notes"] = said[:MAX_FAILS]
     # The --reserve D its run ran under (the manifest's "reserved", ht1-queue.sh's; report.py
     # notes a RAM peak over it).  M isn't in the manifest.
     if re.fullmatch(r"[0-9]+(?:[.][0-9]+)?", str(man["reserved"] or "")):
@@ -1028,7 +1100,7 @@ def rescuer_name(path):
 
 
 def _img_meta(plat, facts, hroot, t2_run):
-    """meta.img of a +img row: the pinned image's sha256 and, for a panel of ImgTest2 (run
+    """meta.img of a +img or +rescue row: the pinned image's sha256 and, for a panel of ImgTest2 (run
     t2h-STAMP-img), the kernel of that run's boot-test manifest (HOST_ROOT/runs/t2i-STAMP/img/PLAT)."""
     pin = (((facts.get("images") or {}).get(plat) or {}).get("pin") or {})
     kernel = None

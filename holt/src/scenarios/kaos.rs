@@ -243,10 +243,9 @@ fn kaos_dump() {
     assert_eq!(s(&k[0], &["version"]), "linux");
     assert_eq!(u(&k[0], &["initrd_bytes"]), 9);
     assert_eq!(k[0].get("modules_installed"), Some(&Value::Bool(false)));
-    // /proc/cmdline's last word keeps the file's newline in the dump
-    // (cmdline_json splits on blanks); its readers trim it.
+    // /proc/cmdline's last word: cmdline_json trims the file's newline.
     assert_eq!(
-        v.at(&["boot", "cmdline", "storage", "rd.luks.uuid"]).and_then(Value::as_str).map(str::trim_end),
+        v.at(&["boot", "cmdline", "storage", "rd.luks.uuid"]).and_then(Value::as_str),
         Some(format!("luks-{LUKS}").as_str())
     );
     let parts = arr(&v, &["storage", "disks", "0", "partitions"]);

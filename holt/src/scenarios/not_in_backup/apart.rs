@@ -376,7 +376,9 @@ fn a_swap_partition_that_holds_something_else_beside_an_own_tree_is_refused_in_p
 
 /// Swap itself is quiet, in LUKS too: open, or closed and named by crypttab
 /// with its `swap` option, or for fstab's swap line by the name it has open or
-/// by a tag that only what is in it has.
+/// by a tag that only what is in it has.  (In place load refuses a LUKS
+/// container that was closed for itself, whatever is in it, here as on any
+/// other system: `closed_problems`.)
 #[test]
 fn swap_beside_an_own_tree_is_not_said_in_luks_either() {
     let named = |options: &str, spec: &str| {
@@ -431,7 +433,14 @@ fn swap_beside_an_own_tree_is_not_said_in_luks_either() {
             let disks = [(disk, "vdc")];
             let (it, args) = (itself(&t, &disks), in_place(&disks));
             let p = only_copies(&v, &it, &args, &[]);
-            assert_eq!(p.len(), 0, "{os} {what}: {p:?}");
+            let closed = !open && on == luks();
+            assert_eq!(p.len(), usize::from(closed), "{os} {what}: {p:?}");
+            for p in &p {
+                let starts = format!("{dev}: it holds a LUKS container");
+                assert!(p.text.starts_with(&starts), "{os} {what}: {}", p.text);
+                let given = only_copies(&v, &it, &args, &["--accept-empty", &dev]);
+                assert_eq!(given.len(), 0, "{os} {what}: {given:?}");
+            }
         }
     }
 }
@@ -519,7 +528,9 @@ fn a_member_of_an_md_array_that_did_not_start_is_not_held() {
 }
 
 /// `SteamOS` has its warnings for any of them, and no refusal (the user's
-/// call); they don't say to mount it, which gets it into no backup.
+/// call); they don't say to mount it, which gets it into no backup.  (In place
+/// load refuses a LUKS container that was closed for itself, here as on any
+/// other system: `closed_problems`.)
 #[test]
 fn a_partition_beside_steamos_is_warned_of_whatever_it_holds() {
     let own = "the backup of SteamOS is its own tree, the eight SteamOS partitions only";
@@ -563,13 +574,24 @@ fn a_partition_beside_steamos_is_warned_of_whatever_it_holds() {
         let disks = [("vda", "vdc")];
         let (on, args) = (itself(&t, &disks), in_place(&disks));
         let given = problems(&v, &on, &args, &[]);
-        assert!(!given.iter().any(|p| p.text.contains(&dev)), "{given:?}");
+        let of: Vec<&str> = given
+            .iter()
+            .map(|p| p.text.as_str())
+            .filter(|t| t.contains(&dev))
+            .collect();
+        let closed = format!("{dev}: it holds a LUKS container");
+        assert_eq!(of.len(), usize::from(what == "crypto_LUKS"), "{of:?}");
+        assert!(of.iter().all(|t| t.starts_with(&closed)), "{of:?}");
         let args: Vec<&str> = args.iter().map(String::as_str).collect();
         let (_, text) = load(&v, &on, &args);
         let note =
             format!("SteamOS: WARNING: {dev} ({what}) of the system's disk is not in the backup");
         assert!(text.contains(&note), "{what}: {text}");
-        assert!(!text.contains("cryptsetup open"), "{what}: {text}");
+        assert_eq!(
+            text.contains("cryptsetup open"),
+            what == "crypto_LUKS",
+            "{what}: {text}"
+        );
     }
     // A blank one is as it was.
     let t = own_machine("SteamOS");

@@ -1244,7 +1244,7 @@ if ((${#fails[@]} == 0)); then
                  lsblk -o NAME,SIZE,FSTYPE,FSVER,LABEL,PARTLABEL,PARTTYPE,MOUNTPOINTS; swapon --show; cat /etc/fstab /etc/crypttab;
                  ls -la /boot /boot/loader/entries; cat /boot/loader/entries/*.conf; find /boot/efi -type f | sort; cat /proc/cmdline;
                  systemctl get-default; firewall-cmd --list-all; id tester; ls -la /root' >"$W/centos-facts.txt" 2>&1 || true
-        on root 'ausearch -m AVC,USER_AVC,SELINUX_ERR -ts boot 2>&1' >"$W/centos-avc.txt" || true
+        on root 'ausearch --input-logs -m AVC,USER_AVC,SELINUX_ERR -ts boot 2>&1' >"$W/centos-avc.txt" || true
         on root "$VOLS_SH" >"$W/vols.txt" 2>&1 || true
         cat "$W/vols.txt"
         ru=$(awk '$1 == "/" { print $3 }' "$W/vols.txt") hu=$(awk '$1 == "/home" { print $3 }' "$W/vols.txt")

@@ -9,6 +9,7 @@ use bko_rescue::term::out::Lines;
 use bko_rescue::term::profile::{self, Facts};
 use bko_rescue::term::tty;
 use bko_rescue::text;
+use bko_rescue::{eprintln, print, println};
 
 const USAGE: &str = "\
 usage: bko-rescue [--plain] [--lines utf8|dec|ascii] [--colour on|off]
@@ -150,9 +151,13 @@ fn parse(args: &[String]) -> Result<Opts, String> {
     Ok(o)
 }
 
+/// The arguments as text; std::env::args() would panic on one that isn't.
+fn utf8(args: impl Iterator<Item = std::ffi::OsString>) -> Result<Vec<String>, String> {
+    args.map(|a| a.into_string().map_err(|a| format!("{}: not UTF-8 text", a.to_string_lossy()))).collect()
+}
+
 fn main() {
-    let args: Vec<String> = std::env::args().skip(1).collect();
-    let o = match parse(&args) {
+    let o = match utf8(std::env::args_os().skip(1)).and_then(|args| parse(&args)) {
         Ok(o) => o,
         Err(e) => {
             // The error quotes argv, which may hold anything.

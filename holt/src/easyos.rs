@@ -1118,6 +1118,7 @@ fn build(sys: &Sys, f: Option<Found>, mut said: Said, m: &Seen) -> Dump {
             .set("boot_lock", p.boot_lock.clone())
             .build()
     });
+    let areas = crate::tinyhat::boot_areas_of(sys, &f.disk);
     let o = Obj::new()
         .set("live", m.live)
         .set("disk", disk_name.as_str())
@@ -1130,7 +1131,8 @@ fn build(sys: &Sys, f: Option<Found>, mut said: Said, m: &Seen) -> Dump {
         .set("wkg", collected.wkg)
         .set("session", collected.session)
         .set("esp", esp)
-        .set("boot_areas", crate::tinyhat::boot_areas_of(sys, &f.disk, "EasyOS"));
+        .set("boot_areas", areas.as_ref().ok().cloned())
+        .set_some("boot_areas_error", areas.err());
     finish(o, &said, sources, devices, collected.os, collected.arch)
 }
 

@@ -277,6 +277,35 @@ class OtterGrind2(unittest.TestCase):
             self.assertIn(l, out["labels"])
         self.assertTrue(any(l.startswith("usage:") for l in out["labels"]))
 
+    def test_new_log_lines_are_to_class_not_fail(self):
+        """GuestTest2's rows with nothing but new log lines (farm audit 3, 2026-12-23): both OtterGrinds' Classify and
+        lines review call them what t2's reports do, apart from FAIL, with no fixer for the row itself.  One with a fault
+        that was there before the update too (LIMIT-NEW: guest:pearos2611 on 2026-12-14, a failed unit) is a bug, though
+        its extra.to_class_only is true as well."""
+        sys.path.insert(0, os.path.join(REPO, "testvm", "test2"))
+        try:
+            from t2lib.report import TO_CLASS
+        finally:
+            sys.path.pop(0)
+        for name in ("ottergrind1.js", "ottergrind2.js"):
+            with open(os.path.join(os.path.dirname(SCRIPT), name)) as f:
+                src = f.read()
+            classify = re.search(r"^const classifyPrompt = .*?Return the schema\.`", src, re.M | re.S).group(0)
+            self.assertIn(f"For EVERY non-PASS row (FAIL, FLAKY-FAIL, {TO_CLASS}, HARNESS, LOST, invalid, stop)", classify, name)
+            self.assertRegex(classify, rf"lines-only \({TO_CLASS} in the run's report and in t2 ledger show: [^)]*, logs its only unmet need; "
+                                       r"no fixer unless the lines review finds a defect; count it apart from FAIL", name)
+            self.assertRegex(classify, r"\nA guest row they show as FAIL is never lines-only and never auto-accepted, also with extra\.to_class_only "
+                                       r"true: an after:\* need at LIMIT-NEW \(a failed unit, [^)]*\) is a fault .*? Kind bug: a fixer mends it, "
+                                       r"or classes it in testvm/test2/guest/limits\.json with the reason\.", name)
+            review = re.search(r"Guest-lines review.*?Return the schema\.`", src, re.S).group(0)
+            self.assertIn(f": {TO_CLASS} (new log lines are all that is wrong", review, name)
+            self.assertIn(f"counts per family ({TO_CLASS} apart from FAIL)", src, name)
+        with open(os.path.join(REPO, "docs", "ottergrind1.md")) as f:
+            doc = " ".join(f.read().split())
+        self.assertRegex(doc, rf"lines-only is GuestTest2's {TO_CLASS}, .*? new log lines are all that is wrong\. .*? A guest row they print as FAIL is "
+                              r"never lines-only, also with `extra\.to_class_only` true: a failed unit, [^)]* \(an `after:\*` need at LIMIT-NEW\) is a bug, "
+                              r"for a fixer")
+
     # ---- the dry runs ---------------------------------------------------------------------------
     def test_fake_world_main(self):
         out = self.run_world(self.base_args())

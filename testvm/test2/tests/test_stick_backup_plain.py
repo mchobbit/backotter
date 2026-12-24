@@ -23,10 +23,11 @@ BASH, exe = stacks.BASH, stacks.exe
 
 def a_block_device():
     """A block device of this machine, for mount_installed's `-b` test: every
-    tool that would touch it is a fake."""
+    tool that would touch it is a fake.  Not a symlink to one (systemd's
+    /dev/gpt-auto-root): the script goes by the device it leads to."""
     for p in sorted(glob.glob("/dev/*")):
         try:
-            if stat.S_ISBLK(os.stat(p).st_mode):
+            if stat.S_ISBLK(os.lstat(p).st_mode):
                 return p
         except OSError:
             pass
@@ -597,7 +598,7 @@ class LastLine(stacks.LibBase):
         block = text[text.index("            if", i):text.index("            [[ $POWEROFF == yes ]]", i)]
         fns = stacks.function(text, "excl_text")
         exe(self.t / "bin" / "lsblk", '#!/bin/bash\necho 4294967296\n')
-        r = self.run_bash(fns + f"EXCL=({excl}) LEFT_EMPTY=({empty})\n{block}")
+        r = self.run_bash(fns + f"EXCL=({excl}) LEFT_EMPTY=({empty}) GAPS=()\n{block}")
         return r.stdout.split("REASON=")[0].strip()
 
     def test_both(self):

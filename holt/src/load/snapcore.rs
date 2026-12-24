@@ -354,7 +354,8 @@ impl Builder<'_> {
                 }
                 None => self.problems.push(format!("Ubuntu Core: {disk}, the disk with the gadget's partitions, isn't mapped to a target")),
             }
-        } else {
+        // (Couldn't be read: load/bootarea.rs says it.)
+        } else if sc.get("boot_areas_error").is_none() {
             self.notes.push("Ubuntu Core: the dump has neither the MBR's boot code nor BIOS Boot's core.img, so the restored disk boots by UEFI only".into());
         }
         if self.opts.new_machine && sc.get("encrypted") == Some(&Value::Bool(true)) {

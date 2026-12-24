@@ -1,8 +1,9 @@
 """A gate layer one host of a class runs (gate/layers.json's one_per_class): the small hosts run
 the same share of the loops, so at one key one of them runs it and its PASS stands for the
 others, in the plan (plan.one_per_class_pass, gate.class_pass) and as a run starts the layer
-(gate.class_passed); a FAIL on any of them keeps its force, and no host gets a row it didn't
-run.  No host needed: P2's world (fixtures/p2/world.py), its hosts the farm table's."""
+(gate.passed_since: test_gate_adopt.py's, here over the class's hosts); a FAIL on any of them
+keeps its force, and no host gets a row it didn't run.  No host needed: P2's world
+(fixtures/p2/world.py), its hosts the farm table's."""
 
 import os
 import shutil
@@ -233,6 +234,7 @@ class Started(unittest.TestCase):
     """gate.locked as a run starts CELL: the PASS its class has had since the plan was made."""
 
     INP = {"harness": {"testvm/x": "sha256:1"}}
+    TREE = {"commit": "a" * 40, "dirty": {}}        # every host's copy of this run
 
     def setUp(self):
         self.d = tempfile.mkdtemp(prefix="t2-gateclass-")
@@ -248,19 +250,21 @@ class Started(unittest.TestCase):
 
     def row(self, host, t, verdict="PASS", start=None, **kw):
         r = {"id": f"{host}-{t}", "cell": linux(host), "host": host, "kind": "run", "verdict": verdict, "valid": True,
-             "committed": True, "inputs": self.INP, "t": t, "start": start or t, "run": "t2s-other", "needs": {"n": "PASS"}}
-        return dict(r, **kw)
+             "committed": True, "inputs": self.INP, "t": t, "start": start or t, "run": "t2s-other", "needs": {"n": "PASS"},
+             "meta": {"set": "rel18"}}
+        return dict(r, **dict(self.TREE, **kw))
 
     def rows_since(self, env, host, cell, since):
         self.reads.append((host, cell, since))
         rows = self.there.get(host, [])
-        return (None, None) if rows is None else ([r for r in rows if r["t"] >= since], {})
+        return (None, None) if rows is None else ([r for r in rows if r["t"] >= since], dict(self.TREE))
 
     def go(self, cell=linux("cage"), rule="changed:harness", fn=None):
         host = cell.split("@")[1]
         pc = types.SimpleNamespace(cell=cell, rule=rule, reasons=["testvm/x 0->1"], keys={host: "K"}, key="K", inp={host: self.INP})
         env = types.SimpleNamespace(mac_root=self.d, run="t2g-me", layers=gate.load_layers(), rows=self.known, log=self.logs.append,
-                                    copy={h: "~/copy" for h in ("chopin", "copland", "cage")}, plan_cell=lambda c: pc)
+                                    copy={h: "~/copy" for h in ("chopin", "copland", "cage")}, copy_id="aaaaaaa", plan_cell=lambda c: pc,
+                                    host_for=lambda c: c.split("@")[1], set_name="rel18")
         return gate.locked(env, cell, fn or (lambda: self.ran.append(cell) or {"outcome": "ran"}))
 
     def test_another_hosts_pass_is_taken(self):
@@ -271,13 +275,14 @@ class Started(unittest.TestCase):
                          ("adopted", "PASS", ["copland-2026-12-02T05:00:00Z"], "copland", "t2s-other", "slow"))
         self.assertEqual(e["reasons"], ["copland's PASS stands: copland-2026-12-02T05:00:00Z, run t2s-other's, since the plan",
                                         "testvm/x 0->1"])
-        # it asked the hosts with a copy of this run, from a little before what the plan knew of each
-        self.assertEqual(self.reads, [("copland", linux("copland"), "2026-11-30T23:50:00Z"), ("cage", linux("cage"), "")])
+        # it asked every host of the class, from a little before what the plan knew of each
+        self.assertEqual(sorted(self.reads), [(h, linux(h), "2026-11-30T23:50:00Z" if h == "copland" else "")
+                                              for h in ("cage", "choubox", "copland", "czerny")])
 
     def test_what_is_no_pass_since_the_plan(self):
         new = "2026-12-02T05:00:00Z"
         for there in ([], self.known, [self.row("copland", new, "FAIL")], [self.row("copland", new, "HARNESS")],
-                      [self.row("copland", new, valid=False)], [self.row("copland", new, committed=False)],
+                      [self.row("copland", new, valid=False)], [self.row("copland", new, commit="b" * 40)], [self.row("copland", new, dirty={"testvm/x": "1"})],
                       [self.row("copland", new, inputs={"harness": {"testvm/x": "sha256:2"}})]):
             self.there["copland"] = there
             self.assertEqual(self.go(), {"outcome": "ran"}, there)
@@ -307,14 +312,22 @@ class Started(unittest.TestCase):
         self.assertEqual(self.go(), {"outcome": "ran"})
         self.assertIn("cage's ledger can't be read", " ".join(self.logs))
 
-    def test_a_cell_that_runs_whatever_passed(self):
-        """A fresh word's, a first PASS's, one with an unmapped change, and a big host's own share."""
+    def test_a_cell_no_other_hosts_pass_answers(self):
+        """A fresh word's asks nobody; a host that never passed the layer, or passed it from an
+        uncommitted copy, looks for one in its own ledger alone, as a big host with its own share does."""
         for h in ("copland", "chopin"):
             self.there[h] = [self.row(h, "2026-12-02T05:00:00Z")]
-        for rule in ("fresh:names", "fresh:All", "canary:carried", "new", "pass-uncommitted", "changed:unmapped", None):
+        for rule in ("fresh:names", "fresh:All", "canary:carried", None):
             self.assertEqual(self.go(rule=rule), {"outcome": "ran"}, rule)
-        self.assertEqual(self.go(linux("chopin")), {"outcome": "ran"})
         self.assertEqual(self.reads, [])
+        for rule in ("new", "pass-uncommitted"):
+            self.assertEqual(self.go(rule=rule), {"outcome": "ran"}, rule)
+        self.assertEqual({r[0] for r in self.reads}, {"cage"})
+        del self.there["chopin"]
+        self.assertEqual(self.go(linux("chopin")), {"outcome": "ran"})
+        self.assertEqual(self.reads[-1][0], "chopin")
+        self.there["cage"] = [self.row("cage", "2026-12-02T05:00:00Z")]
+        self.assertEqual(self.go(rule="new")["host"], "cage")
 
     def test_two_runs_at_one_key_on_two_hosts(self):
         """The second waits for the first, on whichever host of the class that is, and takes its PASS;

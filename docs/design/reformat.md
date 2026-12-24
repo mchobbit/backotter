@@ -66,7 +66,18 @@ Out, refused by `plan` with a reason:
   filesystem it reads them from (`/boot`, or `/` with no `/boot`) is refused
   (`refind_reads`) when the dump's ESP inventory has a driver for its type
   and none for the new one, and only noted when the dump lists no ESP files
-  or no driver for either (audit rewrite-3);
+  or no driver for either (audit rewrite-3).  The inventory lists about
+  500 files of an ESP: what the old walk listed (it stops at the first
+  directory it starts with 500 listed), and on top the `drivers*`
+  directories' and loader/entries' files and the ESP's own kernels it
+  missed, and says `truncated` (with `truncated_drivers`, the drivers
+  directories not listed whole) when it leaves any file out, a non-empty
+  directory deeper than it walks included, however short the list
+  (`truncated: false` alone on a list of 500 or more that left nothing out;
+  neither key otherwise, as in older dumps); with no driver for either type
+  listed and no kernel on the ESP, a drivers directory not listed whole, or
+  a dump older than the flag that lists 500 files or more, is refused too
+  (`refind_reads`; audit list A item 13);
 - hibernation into a swap file on the reformatted filesystem: the file would
   move, and `resume_offset=` with it.  A swap file elsewhere, or a swap
   partition, is fine.  Onto btrfs a swap file on the reformatted
@@ -422,8 +433,9 @@ fitted to main's load.  What had to change, and why:
   snapper, ostree), expecting `etc/default/limine`, `etc/cmdline.d/*`,
   `boot/refind_linux.conf` and the left-out `.snapshots/N/snapshot/*` too.
   GRUB's renewed fallback (`EFI/BOOT/BOOTX64.EFI`) was already expected
-  (`boot/efi/*`, `efi/*`), as judge.py's `BOOT_STAGE` excuses it
-  (`^boot/efi[^/]*/EFI`).
+  (`boot/efi/*`, `efi/*`), as judge.py excuses it (`esp_stage`:
+  where load runs grub-install, and with the bytes of the restored
+  system's own shim or GRUB).
 
 Not done in the port: the space check; `status` showing the leftovers; and
 a Thinkpad run of the ported code.  (judge.py's dump and fs forms were

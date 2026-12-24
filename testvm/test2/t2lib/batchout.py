@@ -90,7 +90,7 @@ def run_match(kind, run):
 
 
 def plan_cells(run, root=None):
-    """[{cell, status, reasons}] of RUN's plan.json (a composite's: each child's of its stamp)."""
+    """[{cell, status, reasons, shown}] of RUN's plan.json (a composite's: each child's of its stamp)."""
     from . import run as runmod
     dirs = [runmod.run_dir(run, root)]
     m = STAMP_RE.match(run or "")
@@ -106,7 +106,8 @@ def plan_cells(run, root=None):
         pj = read_json(os.path.join(d, "plan.json"), {}) or {}
         for c in pj.get("cells") or []:
             if isinstance(c, dict) and c.get("cell"):
-                out.append({"cell": c["cell"], "status": c.get("status"), "reasons": list(c.get("reasons") or [])})
+                out.append({"cell": c["cell"], "status": c.get("status"), "reasons": list(c.get("reasons") or []),
+                            "shown": c.get("shown")})
     return out
 
 

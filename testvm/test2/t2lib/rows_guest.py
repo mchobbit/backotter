@@ -20,7 +20,9 @@ Kinds of result:
     PASS, pass         every need PASS, SKIP or a classed LIMIT
     PASS, known-flake  on a rerun whose first attempt's failure tail was a known flake
     FLAKY-FAIL, fail   PASS on the rerun of a FAIL
-    FAIL, fail         a FAIL or LIMIT-NEW need, or logs: DIFF
+    FAIL, fail         a FAIL or LIMIT-NEW need, or logs: DIFF.  With no FAIL need at all it waits to
+                       be classed (extra's to_class_only).  With logs: DIFF alone every report and
+                       count calls it TO-CLASS (report.shown); the row says FAIL, as every row before it
     HARNESS, harness   no result.json, the VM never booted or SSH never up, an overrun, a job that
                        didn't start, a hook whose output is missing or cut
 """

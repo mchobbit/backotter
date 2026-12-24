@@ -1114,6 +1114,8 @@ pub(crate) struct KdeLinux {
     #[cfg_attr(not(test), allow(dead_code))]
     pub refusals: Vec<String>,
     pub warnings: Vec<String>,
+    /// Those of `warnings` that say load refuses the dump.
+    pub load_refuses: Vec<String>,
     /// The backup tree (docs/design/kde-linux.md, "One tree convention"),
     /// when the layout is one v1 supports.
     pub sources: Option<Vec<BackupSource>>,
@@ -1355,19 +1357,25 @@ fn kdelinux_read(
             );
         }
     }
+    let mut load_refuses: Vec<String> = Vec::new();
     for h in &halves {
         let v = h.get("version").and_then(Value::as_str).unwrap_or("");
         let has = h.get("has").and_then(Value::as_str).unwrap_or("");
         let missing = h.get("missing").and_then(Value::as_str).unwrap_or("");
-        warnings.push(format!(
+        let is_booted = h.get("booted") == Some(&Value::Bool(true));
+        let text = format!(
             "KDE Linux version {v} is half there: it has its {}, not {missing}{}",
             if has == "uki" { "UKI" } else { "image file" },
-            if h.get("booted") == Some(&Value::Bool(true)) {
+            if is_booted {
                 " (the booted version: load refuses this dump)"
             } else {
                 " (an interrupted update, kept as is)"
             }
-        ));
+        );
+        if is_booted {
+            load_refuses.push(text.clone());
+        }
+        warnings.push(text);
     }
     let etc_snapshots: Vec<String> = sys
         .list(&at(SYSTEM_SUBVOL))
@@ -1465,6 +1473,7 @@ fn kdelinux_read(
         json,
         refusals,
         warnings,
+        load_refuses,
         sources,
         tree_devices,
     })

@@ -778,8 +778,10 @@ stage, or after it. Without the stage, load's generic path finds Roota's raw
    then goes before a slot that no token names, such as a key file's the owner
    added, which may be far cheaper. Else the old rule stands: the first slot
    that no token names, or with none cryptsetup's default, and the plan says so
-   (`luks_passphrase_keyslot`). The volume key, the salts and the token
-   still come back only with the kept header.
+   (`luks_passphrase_keyslot`). Where GRUB reads /boot through the container
+   (not on a stock deepin: its /boot is a partition of its own), layload.md's
+   rule ("Encryption") begins with the same slot. The volume key, the salts
+   and the token still come back only with the kept header.
 4. **Boot stage**: regenerates nothing. It checks the marker
    (`persistent/ostree/data/status.list`), `/boot/boot`, every kernel and
    initrd of both GRUB entries, the UUIDs, and each deployment's base; then

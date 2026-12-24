@@ -38,12 +38,13 @@ destination's block size B, "over" if more; a failure if more than the
 source's plus a block per blob).  With $BKO_OLD_RESTIC (an earlier
 restic-bko), SPEC3 2's snapshot identity: in a copy of restic-bko's
 repository, the source backed up again with it and with rustic-bko gives
-every file restic-bko's content blob IDs ("identity").  Sockets: both
-tools skip them (restic always has, rustic since rustic_core 1a2a4a4), so
-torture.sh's socket must be "missing" after every restore, with no socket
-node in any snapshot, nothing said about it at backup or restore, and the
-first restore's exit 0 (results.json "sockets", SPEC3 1); a source without
-one (torture.sh made none) fails that check too.
+every file restic-bko's content blob IDs ("identity"); with none for it,
+rustic-bko's alone are compared.  Sockets: both tools skip them (restic
+always has, rustic since rustic_core 1a2a4a4), so torture.sh's socket must
+be "missing" after every restore, with no socket node in any snapshot,
+nothing said about it at backup or restore, and the first restore's exit 0
+(results.json "sockets", SPEC3 1); a source without one (torture.sh made
+none) fails that check too.
 
 restic-bko and rustic-bko are found as compare.py finds them ($RESTIC_BKO,
 $RUSTIC_BKO).  Results go to ~/backotter-work/fs-roundtrip/RUN/, where RUN is
@@ -538,14 +539,15 @@ def sparse_blocks(before: dict, after: dict, marked: dict[str, list[str]], maps:
     return res
 
 
-def identity(work: Path, old_restic: str) -> dict:
+def identity(work: Path, old_restic: str | None) -> dict:
     """SPEC3 2: a file with holes read by its data extents gives the chunker
     the bytes plain reading gives.  In a copy of restic-bko's repository
     (one chunker polynomial), SRC backed up again with old_restic (a
-    restic-bko from before, reading every byte) and with rustic-bko (whose
-    chunker cuts where restic's does, rustic_core 9f88530): every file's
-    content blob IDs must be those of restic-bko's own backup.  An old
-    rustic-bko isn't a reference: its chunker cut elsewhere."""
+    restic-bko from before, reading every byte; None: there is none) and
+    with rustic-bko (whose chunker cuts where restic's does, rustic_core
+    9f88530): every file's content blob IDs must be those of restic-bko's
+    own backup.  An old rustic-bko isn't a reference: its chunker cut
+    elsewhere."""
     repo = work / "identity"
     shutil.rmtree(repo, ignore_errors=True)
     shutil.copytree(work / "restic-bko", repo)
@@ -553,9 +555,12 @@ def identity(work: Path, old_restic: str) -> dict:
     res: dict = {"old_restic": old_restic, "failures": []}
     # old_restic as it is (its own defaults: it may predate --with-atime);
     # rustic-bko with BackOtter's --set-atime yes, as compare.backup().
-    for tag, cmd in (("bko-old", [old_restic, "-r", str(repo), "backup", "-q", "--force"]),
-                     ("bko-rustic", [compare.rustic_exe(), "-r", str(repo), "--no-progress", "--no-cache",
-                                     "backup", "--set-atime", "yes", "--force"])):
+    again = {"bko-old": [old_restic, "-r", str(repo), "backup", "-q", "--force"],
+             "bko-rustic": [compare.rustic_exe(), "-r", str(repo), "--no-progress", "--no-cache",
+                            "backup", "--set-atime", "yes", "--force"]}
+    if not old_restic:
+        del again["bko-old"]
+    for tag, cmd in again.items():
         r = run(cmd + ["--tag", tag, str(SRC)], check=False, env=env())
         res[f"{tag} exit"] = r.returncode
         if r.returncode:
@@ -564,7 +569,7 @@ def identity(work: Path, old_restic: str) -> dict:
     trees = {(s.get("tags") or ["new"])[0]: s["tree"] for s in snaps}
     contents: dict[str, dict[str, list[str]]] = {}
     read = tree_reader(repo)
-    for tag in ("new", "bko-old", "bko-rustic"):
+    for tag in ("new", *again):
         if tag in trees:
             contents[tag] = {}
             snapshot_nodes(repo, contents[tag], trees[tag], read)
@@ -573,7 +578,7 @@ def identity(work: Path, old_restic: str) -> dict:
     new = contents.get("new", {})
     res["files"] = len(new)
     res["blobs"] = sum(map(len, new.values()))
-    for tag in ("bko-old", "bko-rustic"):
+    for tag in again:
         other = contents.get(tag, {})
         for p in sorted(new.keys() | other.keys()):
             if new.get(p) != other.get(p):
@@ -781,10 +786,11 @@ def main() -> int:
             finally:
                 unmount(DST)
                 dst_img.unlink(missing_ok=True)
-        # SPEC3 2, with $BKO_OLD_RESTIC (an earlier restic-bko).
-        if os.environ.get("BKO_OLD_RESTIC") and (work / "restic-bko").is_dir() and "restic-bko" in tools:
+        # SPEC3 2, with $BKO_OLD_RESTIC (an earlier restic-bko, or none).
+        old_restic = os.environ.get("BKO_OLD_RESTIC")
+        if old_restic and (work / "restic-bko").is_dir() and "restic-bko" in tools:
             print(f"== {fs}: snapshot identity (SPEC3 2)", flush=True)
-            results["identity"] = identity(work, os.environ["BKO_OLD_RESTIC"])
+            results["identity"] = identity(work, None if old_restic == "none" else old_restic)
     finally:
         unmount(SRC)
         src_img.unlink(missing_ok=True)
@@ -895,7 +901,9 @@ def main() -> int:
     print("snapshot identity (SPEC3 2): " + (
         "not run (BKO_OLD_RESTIC unset)" if idn is None else
         f"{'as expected' if not idn['failures'] else 'NOT AS EXPECTED'}; {idn.get('files')} files, "
-        f"{idn.get('blobs')} blobs: old restic-bko ({idn['old_restic']}) and rustic-bko give restic-bko's"
+        f"{idn.get('blobs')} blobs: " + (f"old restic-bko ({idn['old_restic']}) and rustic-bko give"
+                                         if idn["old_restic"] else "rustic-bko gives (no old restic-bko)")
+        + " restic-bko's"
         + "".join(f"; {m}" for m in idn["failures"][:12])))
     nd = results.get("snapshot_node_diff (restic-bko vs rustic-bko)")
     if nd is not None:

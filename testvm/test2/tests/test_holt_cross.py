@@ -4,6 +4,7 @@ shell tests need bash 4 with realpath and timeout (the test hosts')."""
 
 import json
 import os
+import re
 import shutil
 import struct
 import subprocess
@@ -36,6 +37,39 @@ def modern_bash():   # (test_holt's)
             if subprocess.run([b, "-c", "type timeout realpath"], capture_output=True).returncode == 0:
                 return b
     return None
+
+
+RUST = re.compile(r'( *)(?:#\[(test|path = "(.+)")\]|(?:pub(?:\([^)]+\))? )?(?:mod (\w+)(;| \{)|fn (\w+)))')
+
+
+def rust_tests(path, mod=(), below=None):
+    """The #[test] functions of the crate or module (MOD) in PATH, as its test binary names them, read
+    from the sources: what is in an inline module, rustfmt's indentation says.  BELOW: the directory
+    of its own modules' files."""
+    below = below or os.path.dirname(path)
+    names, inline, test, named = set(), [], False, None
+    with open(path, encoding="utf-8") as f:
+        for m in filter(None, map(RUST.match, f)):
+            indent, attr, at, name, body, fn = m.groups()
+            if attr:
+                test, named = test or attr == "test", at or named
+                continue
+            if fn and not test:
+                continue
+            inline = [i for i in inline if i[0] < len(indent)]
+            here = [*mod, *(n for _, n in inline)]
+            if fn:
+                names.add("::".join([*here, fn]))
+                test = False
+            elif body == ";":
+                own = os.path.join(below, *(n for _, n in inline), name)
+                files = [os.path.join(os.path.dirname(path), named)] if named else [own + ".rs", os.path.join(own, "mod.rs")]
+                child = next(c for c in files if os.path.exists(c))
+                names |= rust_tests(child, (*here, name), os.path.dirname(child) if named else own)
+                named = None
+            else:
+                inline.append((len(indent), name))
+    return names
 
 
 def elf(path, interp="/libexec/ld-elf.so.1", needed=("libc.so.7",), rpath=None, flags_1=0x8000001,
@@ -416,6 +450,21 @@ class E2Judges(unittest.TestCase):
             for b, t in acc:
                 self.assertRegex(b, r"^(lib|bin|test)-[a-z0-9_-]+$")
                 self.assertRegex(t, r"^[a-z0-9_]+(::[a-z0-9_]+)*$")
+
+    @unittest.skipUnless(os.path.isdir(os.path.join(WT, "holt", "src")), "no bko-holt sources beside this testvm")
+    def test_each_accepted_failure_is_one_of_holt_s_tests(self):
+        # One renamed or moved since is a new failure to the next reference run, which FAILs on it.
+        listed = sorted({test for plat in holt_e2.TEST_PLATFORMS for test in holt_e2.accepted(plat)[0]})
+        have, gone = {}, []
+        for b, t in listed:
+            if b not in have:
+                kind, name = b.split("-", 1)
+                root = {"lib-bko_holt": "src/lib.rs", "bin-bko-holt": "src/main.rs"}.get(b, f"src/bin/{name}.rs" if kind == "bin" else f"tests/{name}.rs")
+                root = os.path.join(WT, "holt", root)
+                have[b] = rust_tests(root) if os.path.exists(root) else set()
+            if t not in have[b]:
+                gone.append(f"{b} {t}")
+        self.assertEqual(gone, [], "holt-e2-accepted.md lists tests that bko-holt no longer has: give each its new name, or take it out")
 
     def test_tests_read_across_a_child_s_stray_output(self):
         # e2b (illumos, 2026-12-19): a child cat's stderr between "test NAME ... " and "ok"

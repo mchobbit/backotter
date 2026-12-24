@@ -10,15 +10,20 @@ use std::process::Command;
 mod skip;
 
 /// Why a test is ignored, by how its reason starts: "pinned", an open bug's
-/// id (docs/audit-ledger.md's, or OtterGrind2's "og2 KEY"): the test fails
-/// until the bug is fixed, and then loses its `#[ignore]`; "root"; or
-/// "by-hand", with what the reason names.  None is no reason.
+/// id (docs/audit-ledger.md's LIST-NUMBER, or OtterGrind2's "og2 KEY"): the
+/// test fails until the bug is fixed, and then loses its `#[ignore]`; "root",
+/// which GateTest2's gate:holt-root runs (gate/holt-root.sh); or "by-hand",
+/// with what the reason names.  None is no reason.  gate:holt goes by the
+/// same forms (gate/holt-test.sh, gate_judge_holt.py): there each pinned test
+/// must fail, and its id be the ledger's.
 fn kind(why: &str) -> Option<&'static str> {
     let id = why.split_once(": ").map_or("", |(id, _)| id);
+    let small = |c: u8| c.is_ascii_lowercase() || c.is_ascii_digit();
     let bug = match id.strip_prefix("og2 ") {
-        Some(key) => key.len() == 16 && key.bytes().all(|c| c.is_ascii_hexdigit()),
-        None => id.rsplit_once('-').is_some_and(|(list, n)| {
+        Some(key) => key.len() == 16 && key.bytes().all(|c| small(c) && c.is_ascii_hexdigit()),
+        None => id.split_once('-').is_some_and(|(list, n)| {
             list.starts_with(|c: char| c.is_ascii_lowercase())
+                && list.bytes().all(small)
                 && !n.is_empty()
                 && n.bytes().all(|c| c.is_ascii_digit())
         }),
@@ -57,12 +62,12 @@ fn ignored(text: &str) -> Vec<(String, String)> {
     out
 }
 
-fn rust_files(dir: &Path, out: &mut Vec<PathBuf>) {
+fn files_of(dir: &Path, ext: &str, out: &mut Vec<PathBuf>) {
     for e in std::fs::read_dir(dir).unwrap() {
         let p = e.unwrap().path();
         if p.is_dir() {
-            rust_files(&p, out);
-        } else if p.extension().is_some_and(|x| x == "rs") {
+            files_of(&p, ext, out);
+        } else if p.extension().is_some_and(|x| x == ext) {
             out.push(p);
         }
     }
@@ -70,14 +75,15 @@ fn rust_files(dir: &Path, out: &mut Vec<PathBuf>) {
 
 /// Every ignored test says why, in one of `kind`'s forms, which libtest
 /// repeats in each run ("test NAME ... ignored, WHY"), and has a name of its
-/// own.  `cargo test --test suite -- --show-output` prints them all: KIND,
-/// NAME, FILE and WHY, with tabs between.
+/// own; OtterGrind2's have their input saved.  `cargo test --test suite --
+/// --show-output` prints them all: KIND, NAME, FILE and WHY, with tabs between.
 #[test]
 fn ignored_tests_say_why() {
     let here = Path::new(env!("CARGO_MANIFEST_DIR"));
-    let mut files = Vec::new();
-    rust_files(&here.join("src"), &mut files);
-    rust_files(&here.join("tests"), &mut files);
+    let (mut files, mut saved) = (Vec::new(), Vec::new());
+    files_of(&here.join("src"), "rs", &mut files);
+    files_of(&here.join("tests"), "rs", &mut files);
+    files_of(&here.join("tests/fixtures/og2"), "bin", &mut saved);
     let mut all = BTreeMap::new();
     let mut bad = Vec::new();
     for f in files {
@@ -86,6 +92,12 @@ fn ignored_tests_say_why() {
             match kind(&why) {
                 Some(k) => println!("{k}\t{name}\t{at}\t{why}"),
                 None => bad.push(format!("{at}: {name}: {why:?} is no reason `kind` knows")),
+            }
+            let key = why.strip_prefix("og2 ").and_then(|w| w.split(':').next());
+            if key.is_some_and(|k| !saved.iter().any(|p| p.file_stem().unwrap() == k)) {
+                bad.push(format!(
+                    "{at}: {name}: tests/fixtures/og2 has no input of {why:?}"
+                ));
             }
             if let Some(other) = all.insert(name.clone(), at.clone()) {
                 bad.push(format!("{name}: in {other} and in {at}"));
@@ -117,7 +129,11 @@ fn what_an_ignored_tests_reason_says() {
         ("flaky", None),
         ("slow: takes a minute", None),
         ("cmds-7", None),
+        ("Cmds-7: no list's", None),
+        ("audit-cmds-7: two dashes", None),
+        ("r2_fields-1: lost", None),
         ("og2 2c5b: wraps", None),
+        ("og2 2C5B84305CE2573F: wraps", None),
         ("too-slow: takes a minute", None),
     ] {
         assert_eq!(kind(why), want, "{why}");

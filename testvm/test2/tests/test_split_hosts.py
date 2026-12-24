@@ -1,11 +1,10 @@
-"""More hosts sharing the work (P16, P18, P20, P21, P23, P24): run-all.sh's SPLIT deals a
-round over the hosts with no step twice; cmp-pop.sh's nodisk keeps "!" lines off a worker
-without DISKS_DIR; a gate run that waited for a layer's lock adopts the other run's PASS of
-the same cell, commit and key; bs2's --hosts; ram-size.sh's class:C rows and --host H.DOMAIN;
-drive.py's ssh by ip when the name fails, and its temperature from coretemp too.  Without
-the new settings nothing changes: those cases are here too."""
+"""More hosts sharing the work (P16, P18, P21, P23, P24): run-all.sh's SPLIT deals a round over
+the hosts with no step twice; cmp-pop.sh's nodisk keeps "!" lines off a worker without
+DISKS_DIR; bs2's --hosts; ram-size.sh's class:C rows and --host H.DOMAIN; drive.py's ssh by
+ip when the name fails, and its temperature from coretemp too.  Without the new settings
+nothing changes: those cases are here too.  (P20, a gate run taking another run's PASS:
+test_gate_adopt.py.)"""
 
-import fcntl
 import importlib.machinery
 import importlib.util
 import json
@@ -15,8 +14,6 @@ import shutil
 import subprocess
 import sys
 import tempfile
-import threading
-import time
 import types
 import unittest
 from unittest import mock
@@ -33,7 +30,6 @@ TESTVM = os.path.dirname(T2)
 REPO = os.path.dirname(TESTVM)
 sys.path.insert(0, T2)
 
-from t2lib import gate, utc_now  # noqa: E402
 from t2lib import hosts as H  # noqa: E402
 
 RUN_ALL = os.path.join(TESTVM, "compare", "run-all.sh")
@@ -460,147 +456,6 @@ class CmpPop(unittest.TestCase):
         self.assertIn('[ -d "$DISKS_DIR" ] || nd=nodisk', s)
         r = subprocess.run(["bash", "-n", CMP_RUN], capture_output=True, text=True)
         self.assertEqual(r.returncode, 0, r.stderr)
-
-
-# --- gate: adopt the other run's PASS (P20) ------------------------------------------------
-
-CELL = "gate:loop:linux@copland"
-TREE = {"commit": "a" * 40, "dirty": {}}
-
-
-def prow(**k):
-    r = {"id": "copland-1", "cell": CELL, "host": "copland", "family": "gate", "kind": "run", "verdict": "PASS",
-         "valid": True, "commit": "a" * 40, "dirty": {}, "key": "K1", "meta": {"set": "bko-bin"},
-         "t": "2026-11-13T04:00:00Z", "run": "t2s-other", "needs": {"n": 1}}
-    r.update(k)
-    return r
-
-
-class Adoptable(unittest.TestCase):
-    since = "2026-11-13T03:58:00Z"
-
-    def adopt(self, rows, tree=TREE, planned="K1", run="t2g-me"):
-        return gate.adoptable(rows, CELL, "copland", tree, planned, "bko-bin", self.since, run)
-
-    def test_a_pass_of_the_same_cell_commit_and_key(self):
-        self.assertEqual(self.adopt([prow()])["id"], "copland-1")
-        newest = self.adopt([prow(), prow(id="copland-2", t="2026-11-13T05:00:00Z")])
-        self.assertEqual(newest["id"], "copland-2")
-
-    def test_nothing_else(self):
-        for k in (dict(verdict="FAIL"), dict(verdict="FLAKY-FAIL"), dict(verdict="HARNESS"), dict(valid=False),
-                  dict(key="K2"), dict(commit="b" * 40), dict(dirty={"x": "1"}), dict(host="cage"),
-                  dict(cell="gate:loop:sparse@copland"), dict(meta={"set": "round6"}), dict(kind="carried"),
-                  dict(t="2026-11-13T03:00:00Z"), dict(run="t2g-me"), dict(family="holt")):
-            self.assertIsNone(self.adopt([prow(**k)]), k)
-        self.assertIsNone(self.adopt([prow()], planned=None))
-        self.assertIsNone(self.adopt([prow()], tree={"commit": None, "dirty": {}}))
-        # Two trees whose dirty files aren't known (tree_info's None) never count as alike
-        self.assertIsNone(self.adopt([prow(dirty=None)], tree={"commit": "a" * 40, "dirty": None}))
-        self.assertIsNone(self.adopt([prow()], tree={"commit": "a" * 40, "dirty": None}))
-        self.assertIsNone(self.adopt([prow(dirty=None)]))
-        self.assertIsNone(self.adopt([prow()], tree={"commit": "a" * 40}))
-        same = {"testvm/x.sh": "h1"}   # a known dirty tree, alike on both sides: still adoptable
-        self.assertEqual(self.adopt([prow(dirty=same)], tree={"commit": "a" * 40, "dirty": dict(same)})["id"],
-                         "copland-1")
-        self.assertIsNone(self.adopt(None))
-
-
-class FakeIO:
-    def __init__(self, rows):
-        self.rows, self.calls = rows, []
-
-    def script(self, host, script, data, timeout=None):
-        self.calls.append((host, data))
-        rows = self.rows() if callable(self.rows) else self.rows
-        return {"tree": dict(TREE), "rows_of": rows}
-
-
-class LockedAdopts(unittest.TestCase):
-    def setUp(self):
-        self.d = tempfile.mkdtemp()
-        self.logs = []
-        self.optin = mock.patch.dict(os.environ, {gate.ADOPT_ENV: "1"})
-        self.optin.start()
-
-    def tearDown(self):
-        self.optin.stop()
-        shutil.rmtree(self.d)
-
-    def test_off_by_default_the_waiting_run_runs_it(self):
-        io = FakeIO(lambda: [prow(t=utc_now())])
-        for v in (None, "0", "yes"):
-            with mock.patch.dict(os.environ):
-                os.environ.pop(gate.ADOPT_ENV, None)
-                if v is not None:
-                    os.environ[gate.ADOPT_ENV] = v
-                self.assertFalse(gate.adopt_enabled(), v)
-                e, ran = self.run_locked(self.env(io))
-                self.assertEqual((ran, e), ([1], {"outcome": "ran"}), v)
-        self.assertEqual(io.calls, [])   # and no extra round trip to the host
-        self.assertTrue(any("waiting for it" in x for x in self.logs))
-
-    def env(self, io, planned="K1"):
-        pc = types.SimpleNamespace(cell=CELL, rule="fresh:names", reasons=["due"], keys={"copland": planned}, key=None)
-        return types.SimpleNamespace(
-            mac_root=self.d, run="t2g-me", set_name="bko-bin", layers=gate.load_layers(), io=io, checkout=REPO,
-            host_root="/bkoscratch/test2", copy_root="~/backotter-work/t2/copy", log=self.logs.append,
-            host_for=lambda c: "copland", plan_cell=lambda c: pc, copy_path=lambda h: "~/backotter-work/t2/copy/X")
-
-    def run_locked(self, env, hold=True):
-        ran = []
-        lk = gate.LayerLock(env, CELL).path
-        fd = os.open(lk, os.O_RDWR | os.O_CREAT, 0o644)
-        if hold:
-            fcntl.flock(fd, fcntl.LOCK_EX)
-        out = {}
-        with mock.patch.object(gate, "LOCK_POLL_S", 0.05):
-            th = threading.Thread(target=lambda: out.setdefault("e", gate.locked(env, CELL, lambda: ran.append(1) or
-                                                                                   {"outcome": "ran"})))
-            th.start()
-            time.sleep(0.3)
-            if hold:
-                fcntl.flock(fd, fcntl.LOCK_UN)
-            th.join(10)
-        os.close(fd)
-        return out.get("e"), ran
-
-    def test_waited_and_adopted(self):
-        io = FakeIO(lambda: [prow(t=utc_now())])
-        e, ran = self.run_locked(self.env(io))
-        self.assertEqual(ran, [])
-        self.assertEqual((e["outcome"], e["verdict"], e["class"], e["rows"], e["valid"], e["host"]),
-                         ("adopted", "PASS", "pass", ["copland-1"], True, "copland"))
-        self.assertTrue(e["reasons"][0].startswith("adopted copland-1: run t2s-other passed it on copland"))
-        self.assertEqual(io.calls[0][1]["rows_of"]["cell"], CELL)
-        self.assertTrue(any("waiting for it" in x for x in self.logs))
-
-    def test_waited_and_ran_when_the_other_failed(self):
-        io = FakeIO(lambda: [prow(t=utc_now(), verdict="FAIL")])
-        e, ran = self.run_locked(self.env(io))
-        self.assertEqual((ran, e), ([1], {"outcome": "ran"}))
-
-    def test_waited_and_ran_without_a_planned_key(self):
-        io = FakeIO(lambda: [prow(t=utc_now())])
-        e, ran = self.run_locked(self.env(io, planned=None))
-        self.assertEqual(ran, [1])
-        self.assertEqual(io.calls, [])
-
-    def test_no_wait_no_lookup(self):
-        io = FakeIO(lambda: [prow(t=utc_now())])
-        e, ran = self.run_locked(self.env(io), hold=False)
-        self.assertEqual((ran, io.calls), ([1], []))
-
-    def test_host_not_answering_runs_it(self):
-        class Broken(FakeIO):
-            def script(self, *a, **k):
-                raise RuntimeError("ssh: no route")
-        e, ran = self.run_locked(self.env(Broken([])))
-        self.assertEqual(ran, [1])
-
-    def test_host_script_reads_rows_of(self):
-        self.assertIn('if d.get("rows_of"):', gate.HOST_SCRIPT)
-        compile(gate.HOST_SCRIPT, "HOST_SCRIPT", "exec")
 
 
 # --- bs2 --hosts (P21) ---------------------------------------------------------------------

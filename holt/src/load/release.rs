@@ -129,7 +129,7 @@ fn lvm_vg_uuid(dm_uuid: &str) -> Option<String> {
 
 /// `dmsetup info -c --noheadings --separator : -o name,open`: each mapping's
 /// open count.  None when dmsetup isn't there to ask.
-fn dm_open_counts(sys: &Sys) -> Option<Vec<(String, u32)>> {
+pub(crate) fn dm_open_counts(sys: &Sys) -> Option<Vec<(String, u32)>> {
     let out = sys.run(
         "dmsetup",
         &[

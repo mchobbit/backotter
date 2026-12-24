@@ -250,6 +250,10 @@ pub struct App {
     /// each: None until looked for, once a session (again after
     /// `release_stores`).
     pub(crate) found: Option<Vec<scan::Store>>,
+    /// Why that scan gave no answer, when it failed: not "no backups".
+    pub(crate) found_failed: Option<String>,
+    /// The filesystems that scan couldn't look in.
+    pub(crate) found_skipped: Vec<String>,
     /// The row of `found` chosen.
     pub(crate) found_pick: Option<usize>,
     /// The store chosen there, while it is the target (kept when the
@@ -288,6 +292,9 @@ pub struct App {
     /// Install without an entry: boot and close) pass none of them, nor
     /// `--repo`.  A password typed again ends it.
     pub(crate) secrets_wiped: bool,
+    /// Another session's run.json, which this one's took the place of: put
+    /// back when this restore ended (`restore_ended`).
+    pub(crate) other_run: Option<Vec<u8>>,
     /// After the wipe, Try again's or Install without an entry's plan
     /// still needs keys (its boot stage runs its key steps again): those
     /// are asked for (`need_keys`, by name), then the run made again.
@@ -349,6 +356,9 @@ pub struct App {
     /// And those of which the backup may have a part, or others' files for
     /// their place (`only_copy`, plan.rs `Lack::empties`): not empty then.
     pub(crate) accept_empty_part: Vec<String>,
+    /// Those of them that are a boot area (`boot_area_missing`), each with
+    /// what is left to do about it: Review and Done say so.
+    pub(crate) accept_empty_boot: Vec<(String, Option<String>)>,
     /// The LUKS2 volumes (`luks_unread`) the user agreed may be made with
     /// cryptsetup's defaults.
     pub(crate) accept_luks_defaults: Vec<String>,
@@ -451,6 +461,8 @@ impl App {
             typed: String::new(),
             typed_bad: false,
             found: None,
+            found_failed: None,
+            found_skipped: Vec::new(),
             found_pick: None,
             store: None,
             store_machine: None,
@@ -465,6 +477,7 @@ impl App {
             ssh_key: None,
             ssh_key_typed: String::new(),
             secrets_wiped: false,
+            other_run: None,
             key_retry: None,
             need_keys: Vec::new(),
             login_notice: None,
@@ -492,6 +505,7 @@ impl App {
             accept_empty: Vec::new(),
             accept_empty_pools: Vec::new(),
             accept_empty_part: Vec::new(),
+            accept_empty_boot: Vec::new(),
             accept_luks_defaults: Vec::new(),
             leave_out: Vec::new(),
             leave_out_images: Vec::new(),
@@ -905,6 +919,7 @@ impl App {
         self.accept_empty.clear();
         self.accept_empty_pools.clear();
         self.accept_empty_part.clear();
+        self.accept_empty_boot.clear();
         self.accept_luks_defaults.clear();
         self.leave_out.clear();
         self.leave_out_images.clear();
@@ -1007,8 +1022,8 @@ impl App {
     // ---- Type a location ----
 
     /// The backups on this computer's disks, looked for once (scan.rs):
-    /// none when the helper isn't on this stick or its answer can't be
-    /// read.
+    /// none when the helper isn't on this stick, and none when its answer
+    /// can't be read, but then `found_failed` says why.
     fn scan(&mut self, ui: &mut dyn Ui) -> Option<Go> {
         if self.found.is_some() {
             return None;
@@ -1024,7 +1039,15 @@ impl App {
             Ok(x) => x,
             Err(g) => return Some(g),
         };
-        let found = document(&out, scan::FORMAT).and_then(|v| scan::read(&v)).unwrap_or_default();
+        let answer = document(&out, scan::FORMAT).and_then(|v| Ok((scan::read(&v)?, scan::skipped(&v))));
+        self.found_failed = answer.as_ref().err().map(|e| {
+            // It ended with an error: its own words, the last line (a
+            // Python error's says what it was).
+            let said = if out.code.is_some_and(|c| c != 0) { out.stderr_text() } else { String::new() };
+            said.lines().rev().find(|l| !l.trim().is_empty()).unwrap_or(e).to_string()
+        });
+        let (found, skipped) = answer.unwrap_or_default();
+        self.found_skipped = skipped;
         if let Some(r) = self.rescan_pick.take() {
             self.found_pick = found.iter().position(|f| f.device == r);
         }
@@ -1104,6 +1127,22 @@ impl App {
         if let Some(w) = self.location_why.filter(|_| by_itself) {
             text = o(w).join("\n\n", &Clean::default());
         }
+        // Nothing listed, and the scan failed or couldn't look everywhere:
+        // said, never passed off as "no backups".  The reason is cut short:
+        // the screen has the field and its help to show too.
+        let unsure = if !stores.is_empty() {
+            None
+        } else if let Some(w) = &self.found_failed {
+            Some(s::scan_failed(Clean::line(w, 120).as_str()))
+        } else if !self.found_skipped.is_empty() {
+            let names: Vec<String> = self.found_skipped.iter().map(|d| Clean::line(d.trim_start_matches("/dev/"), 24).as_str().to_string()).collect();
+            Some(s::scan_skipped(&names))
+        } else {
+            None
+        };
+        if let Some(u) = &unsure {
+            text = text.join("", &Clean::text(u, cap::PROBLEM)).join("\n\n", &Clean::default());
+        }
         let ask = o(if self.typed_bad {
             s::LOCATION_BAD
         } else if stores.is_empty() {
@@ -1120,6 +1159,9 @@ impl App {
             after = after.join("\n", &o(&s::keyboard_set(&self.keyboard.set.name(), "")).join(s::KEYBOARD_BEFORE_TYPING, &Clean::default()));
         }
         let mut buttons = vec![Button::ok()];
+        if unsure.is_some() {
+            buttons.push(Button::other(s::BTN_LOOK_AGAIN, None, B_TRY));
+        }
         if self.keyboard.can_change {
             buttons.push(Button::other(s::BTN_KEYBOARD, Some('k'), B_KEYBOARD));
         }
@@ -1134,6 +1176,11 @@ impl App {
             d.buttons = buttons;
             return match ui.input(&d) {
                 Answer::Ok(t) => self.typed_address(&t),
+                Answer::Button(B_TRY) => {
+                    // What a scan cut short left mounted goes first.
+                    self.release_stores();
+                    Go::Stay
+                }
                 Answer::Button(B_KEYBOARD) => self.keyboard_screen(ui),
                 Answer::Back if by_itself => Go::Stay,
                 a => Go::of(a),
@@ -2009,9 +2056,12 @@ impl App {
         }
         items.extend(list.iter().zip(&times).enumerate().map(|(i, (x, t))| {
             let size = x.bytes.map(crate::demo::size).unwrap_or_default();
-            // An unchecked backup says so before all else (open question 22).
+            // An unchecked backup says so before all else (open question
+            // 22), then one that lacks something, the newest too.
             let tag = if x.unchecked() {
                 s::UNCHECKED.to_string()
+            } else if let Some(m) = x.mark() {
+                m.to_string()
             } else if i == 0 {
                 s::NEWEST.to_string()
             } else {
@@ -2024,8 +2074,8 @@ impl App {
         if none_row == 1 {
             r.blocked = vec![(0, o(s::NONE_ROW_WHY))];
         }
-        // A snapshot of no one path (none, or several): load can't tell
-        // where its system is in its tree (bko-stick-restore refuses it too).
+        // A snapshot of no one path (none, or several that bko-stick-backup
+        // didn't merge): load can't tell where its system is in its tree.
         r.blocked.extend(list.iter().enumerate().filter(|(_, x)| x.path.is_none()).map(|(i, _)| (i + none_row, o(s::SNAPSHOT_NO_PATH))));
         let mut after = match &zone {
             Zone::Rule { name: Some(z), rule, .. } => {
@@ -2043,6 +2093,10 @@ impl App {
             after.push('\n');
             after.push_str(s::UNCHECKED_AFTER);
         }
+        if list.iter().any(|x| !x.unchecked() && x.mark().is_some()) {
+            after.push('\n');
+            after.push_str(s::MARKED_AFTER);
+        }
         if self.unread > 0 {
             after.push('\n');
             after.push_str(&s::some_unread(self.unread));
@@ -2055,6 +2109,22 @@ impl App {
                 Some(x) if x.path.is_none() => Go::Stay,
                 Some(x) => {
                     if self.snap.as_ref() != Some(&x.id) {
+                        // What it lacks, said and agreed to before any
+                        // disk is chosen; once for the backup in use.
+                        let gaps = x.gaps();
+                        if !gaps.is_empty() {
+                            let text = s::gaps_text(&zone.show(x.time, x.offset), &gaps);
+                            let mut q = Question::new(Chrome::ours(s::SCR_SNAPSHOT, s::GAPS_TITLE), Clean::text(&text, cap::PROBLEM));
+                            q.yes = o(s::BTN_USE_BACKUP);
+                            q.no = o(s::BTN_CHOOSE_ANOTHER);
+                            q.no_first = true;
+                            q.esc_no = true;
+                            match ui.yes_no(&q) {
+                                Answer::Ok(true) => {}
+                                Answer::Ok(false) | Answer::Back => return Go::Stay,
+                                a => return Go::of(a),
+                            }
+                        }
                         self.forget_disks();
                     }
                     self.snap = Some(x.id.clone());
@@ -2661,12 +2731,12 @@ fn recovery_problem(doc: &Value) -> String {
 
 // ---- The runner ----
 
-/// The signals caught for the whole session, so a Ctrl-C, a hang-up or
-/// a SIGTERM still wipes the session's files before it ends the program.
-/// The full screen's `Term` catches SIGHUP and SIGTERM itself as well,
-/// and gives them back to their default when it drops: they are caught
-/// again at once.
-const SIGS: &[i32] = &[ffi::SIGINT, ffi::SIGHUP, ffi::SIGTERM];
+/// The signals caught for the whole session, so a Ctrl-C, a Ctrl-\, a
+/// hang-up or a SIGTERM still wipes the session's files before it ends the
+/// program.  The full screen's `Term` catches SIGHUP and SIGTERM itself as
+/// well, and leaves them caught when it drops (`tty::keep_signals_caught`):
+/// one that came while a job was being stopped is still pending then.
+const SIGS: &[i32] = &[ffi::SIGINT, ffi::SIGQUIT, ffi::SIGHUP, ffi::SIGTERM];
 
 /// Where the session's directory goes: `BKO_RESCUE_RUN_DIR` (for the
 /// tests, which don't run as root), else the platform's RAM directory.
@@ -2845,10 +2915,13 @@ pub fn run(p: &Profile, f: &Facts, opts: Opts) -> i32 {
         };
         match r {
             Exit::Shell => {
-                app.sys.shell();
-                // A Ctrl-C typed in the shell was the shell's.
+                // None on a terminal that hung up as the screen closed.
+                if !ffi::signal_pending() {
+                    app.sys.shell();
+                }
+                // A Ctrl-C or Ctrl-\ typed in the shell was the shell's.
                 match ffi::take_signal() {
-                    Some(sig) if sig != ffi::SIGINT => {
+                    Some(sig) if sig != ffi::SIGINT && sig != ffi::SIGQUIT => {
                         code = 128 + sig;
                         break;
                     }

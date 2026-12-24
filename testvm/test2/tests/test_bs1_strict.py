@@ -3,8 +3,9 @@ restored tree against the baseline with nothing excused that a boot may
 change, and the snapshot's own nodes (rustic-bko ls --json --long) telling
 what came back wrong from what changed on the running source; and
 bs1-restore's step, the whole script run against fakes (test_bs1_load_wipes'):
-a note that stops nothing until STRICT=check.  Made-up manifests, listings and
-trees: no root, no VM."""
+a note that stops nothing until STRICT=check; and bs1-verify's, which fails on
+what that found restored wrong.  Made-up manifests, listings and trees: no
+root, no VM."""
 
 import base64
 import contextlib
@@ -12,8 +13,10 @@ import datetime
 import io
 import json
 import os
+import re
 import shutil
 import stat
+import subprocess
 import sys
 import tempfile
 import unittest
@@ -180,6 +183,51 @@ class Strict(Case):
         # The root has no node to say whether it changed.
         self.passes(": 1 (f)\n", old={}, new={"f": row()}, snap={"f": row()}, late=["f"])
         self.finds("not told apart: f (missing)", old={"f": row()}, new={}, snap={})
+
+    def test_what_came_is_held_to_its_node(self):
+        """It has no row in the baseline, so the snapshot's node is all that
+        says how it was: a restore that got it wrong isn't a source's change."""
+        d, p = "var/lib/x", "var/lib/x/new"
+        self.passes(": 1 (", old={}, new={p: row(**WAS)}, snap={p: row(**WAS)}, late=[p])
+        for change, said in CHANGES:
+            k, was, _, now = [x.strip() for x in said.replace(" -> ", " | -> | ").replace(" ", "|", 1).split("|")]
+            with self.subTest(change=change):
+                # A size too, where the file didn't change as it was read.
+                late = [d] if k == "size" else [p]
+                self.finds(f"restored wrong: {p} (not in the baseline; {k} {was} in the snapshot, {now} restored)",
+                           old={}, new={p: row(**{**WAS, **change})}, snap={p: row(**WAS)}, late=late)
+        self.finds(f"restored wrong: {p} (not in the baseline; mode 0o100600 in the snapshot, 0o100644 restored; uid 1000 in the snapshot, 0 restored; "
+                   f"{LABEL} b'a' in the snapshot, (none) restored)", old={}, new={p: row()}, snap={p: row("0o100600", uid=1000, **{LABEL: b"a"})}, late=[p])
+        self.finds(f"restored wrong: {p} (not in the baseline; user.x (none) in the snapshot, b'1' restored)",
+                   old={}, new={p: row(**{"user.x": b"1"})}, snap={p: row()}, late=[p])
+        # One that grew as it was read has the size before in its node.
+        self.passes(": 1 (", old={}, new={p: row(size=9)}, snap={p: row(size=6)}, late=[p])
+        self.finds(f"restored wrong: {p} (not in the baseline; type symlink in the snapshot, file restored)",
+                   old={}, new={p: row()}, snap={p: row(LINK, extra="a", size=1)}, late=[p])
+        a, b = (row(LINK, extra=x, size=1) for x in "ab")
+        self.finds(f"restored wrong: {p} (not in the baseline; content a in the snapshot, b restored)", old={}, new={p: b}, snap={p: a}, late=[p])
+        a, b = (row("0o20666", size=0, extra=f"dev:1:{x}") for x in "35")
+        self.finds(f"restored wrong: {p} (not in the baseline; content dev:1:3 in the snapshot, dev:1:5 restored)", old={}, new={p: b}, snap={p: a}, late=[p])
+        self.finds(f"restored wrong: {p} (not in the baseline; mode 0o40700 in the snapshot, 0o40755 restored)",
+                   old={}, new={p: row(DIR, size=80)}, snap={p: row("0o40700", size=4096)}, late=[p])
+
+    def test_what_a_node_of_what_came_cant_say(self):
+        """What isn't compared of an entry both sides have isn't of this one."""
+        # The compression a restore gives a file with the compress flag.
+        p = "home/m/new"
+        squeezed = row(**{M.BTRFS_COMPRESSION: b"zstd"})
+        squeezed[8] = "0x4"
+        self.passes(": 1 (", old={}, new={p: squeezed}, snap={p: row()}, late=[p])
+        # A FAT's modes, FreeBSD's names of its attributes, an ostree's links.
+        lay = {"storage": {"fstab": [{"file": "/boot/efi", "type": "vfat"}]}}
+        esp = {"boot/efi": row(DIR)}
+        self.passes(": 1 (", old=esp, new={**esp, "boot/efi/x": row("0o100700", uid=7)}, snap={**esp, "boot/efi/x": row()}, late=["boot/efi/x"], layout=lay)
+        self.finds(f"restored wrong: boot/efi/x (not in the baseline; mtime {OLD} in the snapshot, {OLD + S} restored)",
+                   old=esp, new={**esp, "boot/efi/x": row(mtime=OLD + S)}, snap={**esp, "boot/efi/x": row()}, late=["boot/efi/x"], layout=lay)
+        bsd = {M.FREEBSD_SOURCE: row()}
+        self.passes(": 1 (", old=bsd, new={**bsd, p: row(**{"user.x": b"1"})}, snap={**bsd, p: row(**{"user.y": b"1"})}, late=[p])
+        o = "ostree/repo/objects/aa/new.file"
+        self.passes(": 1 (", old={}, new={o: row(links="2")}, snap={o: row(links="1")}, late=[o])
 
     def test_directories_links_and_devices(self):
         d = "home/m"
@@ -406,6 +454,8 @@ exec "{sys.executable}" "$@"
         r = self.restore(*opts)
         self.assertEqual(r.returncode, 0, self.log[-3000:])
         self.assertIn(SAID + said, self.log)
+        # bs1-verify reads it there, whatever it was.
+        self.assertTrue((self.attempt / "strict.txt").read_text().splitlines(True)[-1].startswith(SAID + said))
         self.assertIn("RESULT: PASS", self.log)
         self.assertNotIn("FAIL", self.log)
         self.assertTrue(self.closed() and (self.attempt / "RESTORED").exists())
@@ -501,6 +551,73 @@ exec "{sys.executable}" "$@"
 
 for _n in [n for n in vars(lw.LoadWipes) if n.startswith("test_")]:
     setattr(Restore, _n, None)              # test_bs1_load_wipes.py runs those
+
+
+class Verify(unittest.TestCase):
+    """bs1-verify's step on the restore's strict.txt."""
+
+    NOTE = "; a note, which stops nothing"
+
+    def setUp(self):
+        self.t = Path(tempfile.mkdtemp())
+        self.addCleanup(shutil.rmtree, self.t)
+
+    def step(self, text=None):
+        """What the step prints of a strict.txt with TEXT, how many checks
+        failed, and what is said again before the result."""
+        v = (BS1 / "bs1-verify").read_text()
+        if text is not None:
+            (self.t / "strict.txt").write_text(text)
+        script = "\n".join((
+            "set -uo pipefail", f"ATTEMPT={self.t} LOG={self.t}/verify.log fails=0", re.search(r"(?m)^say\(\) .*$", (BS1 / "bs1-common").read_text())[0],
+            *(re.search(rf"(?ms)^{f}\(\) .*?^\}}$", v)[0] for f in ("check", "strict_found")),
+            "strict_found", 'echo "fails: $fails"', 'echo "last: $strict_out"'))
+        r = subprocess.run([shutil.which("bash"), "-c", script], capture_output=True, text=True, stdin=subprocess.DEVNULL)
+        self.assertEqual((r.returncode, r.stderr), (0, ""))
+        *out, fails, last = re.sub(r"(?m)^\d\d:\d\d:\d\d ", "", r.stdout).splitlines()
+        self.assertTrue(last.startswith("last: " + SAID), last)
+        self.assertEqual(out[-1][8:], last[6:])                 # after its "  note  " or "  FAIL  "
+        return out, int(fails.removeprefix("fails: "))
+
+    def test_restored_wrong_fails(self):
+        wrong = [f"restored wrong: var/lib/{i:02d} (uid 26 -> 0)" for i in range(45)]
+        text = "\n".join(["strict: 9 paths, the restored tree's before any boot against the baseline's", "differences: 47", "backed up wrong: etc/a (gid 1 -> 2)",
+                          *wrong, "not told apart: etc/z (missing)", f"{SAID}47 differences (strict.txt, manifest-restored.tsv){self.NOTE}"]) + "\n"
+        out, fails = self.step(text)
+        self.assertEqual(fails, 1)
+        self.assertEqual(out, [*("        " + x for x in wrong[:40]), f"  FAIL  {SAID}47 differences (strict.txt, manifest-restored.tsv): "
+                               "45 restored wrong, 2 backed up wrong or not told apart"])
+
+    def test_other_differences_are_said(self):
+        text = f"differences: 2\nbacked up wrong: etc/a (gid 1 -> 2)\nnot told apart: etc/z (missing)\n{SAID}2 differences (strict.txt, manifest-restored.tsv){self.NOTE}\n"
+        self.assertEqual(self.step(text), (["        backed up wrong: etc/a (gid 1 -> 2)", "        not told apart: etc/z (missing)",
+                                            f"  note  {SAID}2 differences (strict.txt, manifest-restored.tsv): 0 restored wrong, 2 backed up wrong or not told apart"], 0))
+
+    def test_a_long_line_is_whole(self):
+        """What is wrong with a path comes after it, however long that is."""
+        wrong = f"restored wrong: {'/'.join(['d' * 100] * 4)} (uid 26 -> 0)"
+        out, fails = self.step(f"differences: 1\n{wrong}\n{SAID}1 differences (strict.txt, manifest-restored.tsv){self.NOTE}\n")
+        self.assertEqual((out[0], fails), ("        " + wrong, 1))
+
+    def test_nothing_found_or_not_made(self):
+        for text, said in ((f"strict: 9 paths\ndifferences: 0\n{SAID}no differences\n", "no differences"),
+                           (f"{SAID}couldn't be made (strict.err){self.NOTE}\n", "couldn't be made (strict.err)"),
+                           (f"{SAID}left out (--reformat: another filesystem)\n", "left out (--reformat: another filesystem)"),
+                           ("strict: 9 paths\n", "with no word of how it ended"),
+                           (None, "none with this restore (no strict.txt: from before bs1-restore made it)")):
+            with self.subTest(said=said):
+                (self.t / "strict.txt").unlink(missing_ok=True)
+                self.assertEqual(self.step(text), ([f"  note  {SAID}{said}"], 0))
+
+    def test_a_name_is_no_line(self):
+        # One in a file's name is quoted (shown), and one begins its line.
+        text = f"changed on the running source meanwhile, and restored as backed up: 1 (restored wrong: x)\ndifferences: 0\n{SAID}no differences\n"
+        self.assertEqual(self.step(text)[1], 0)
+
+    def test_run_for_every_restore_and_said_before_the_result(self):
+        v = (BS1 / "bs1-verify").read_text()
+        self.assertIn('\nstep "the restored tree before its first boot, as the restore found it"\nstrict_found\n', v)
+        self.assertRegex(v, r'\nsay "\$strict_out"\n(?:say .*\n)*if \[\[ \$fails -eq 0 \]\]; then r=PASS; ')
 
 if __name__ == "__main__":
     unittest.main()

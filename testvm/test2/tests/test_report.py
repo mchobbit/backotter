@@ -31,7 +31,7 @@ sys.path.insert(0, os.path.dirname(HERE))
 sys.path.insert(0, os.path.join(HERE, "fixtures", "p2"))
 
 import t2lib  # noqa: E402
-from t2lib import bko, estimates, ledger, plan, report, run, stic   # noqa: E402
+from t2lib import bko, estimates, guest_judge, ledger, plan, report, run, stic   # noqa: E402
 import world                                 # noqa: E402
 
 GOLDEN = os.path.join(HERE, "fixtures", "p2", "golden")
@@ -147,7 +147,7 @@ class Golden(unittest.TestCase):
         # has no facts for (world.HOSTS is two of the six since 2026-11-19), as a default
         # host left out of --hosts always gets, three at most (render_plan's cap).
         off = [h for h in t2lib.DEFAULT_HOSTS if h not in world.HOSTS]
-        self.assertEqual(p.render().count("\n"), 2 + min(len(off), 3))
+        self.assertEqual(p.render().count("\n"), 3 + min(len(off), 3))     # (its own line, fresh and sweep)
 
 
 class Report(unittest.TestCase):
@@ -234,6 +234,57 @@ class Report(unittest.TestCase):
         self.assertTrue(lines[-1].startswith("cinqcent nvme0n1 (WD_Blue_SN770)"))
         self.assertIn("sweep: SweepTest2 never ran, due now", text)
         self.assertNotRegex(text, r"serial")
+
+    def test_a_bko_rescue_no_run_tested_is_a_note(self):
+        """The plan's note of an image whose bko-rescue has no PASS at its digest is the report's too."""
+        gap = "bko-rescue untested at its digest: img:linux's 3f6a01d2c4b5 (no holt:debian13+rescue PASS at it)"
+        p = plan.Plan(argparse.Namespace(text="ImgTest2", word="ImgTest2", sweep=False, update=False), "img")
+        p.notes = [gap, "the plan's own"]
+        text = report.render_report(dict(self.RR, word="ImgTest2", family="img"), p, [], {"budget": {"run_gb": 2}}, now=1794182400)
+        self.assertIn(f"\nnote: {gap}\n", text)
+        self.assertNotIn("the plan's own", text)
+
+
+class Shown(unittest.TestCase):
+    """report.shown: a guest's FAIL for new log lines alone is told and counted as TO-CLASS, apart from FAIL
+    (farm audit 3, 2026-12-23); the row keeps FAIL, so every row before it reads right too."""
+    LINES = {"cell": "guest:arch", "verdict": "FAIL", "class": "fail", "needs": {"try": "PASS", "logs": "DIFF"}}
+
+    def test_only_a_fail_with_nothing_but_lines(self):
+        row = dict(self.LINES, rule="fresh:All", extra={"to_class_only": True})       # a ledger row
+        self.assertEqual(report.shown(row), "TO-CLASS")
+        self.assertEqual(row["verdict"], "FAIL")                                      # told so, never rewritten
+        self.assertEqual(report.shown(dict(self.LINES, to_class_only=True)), "TO-CLASS")   # a run's cell, a row-summary
+        for r in (dict(row, extra={"to_class_only": False}), dict(row, extra=None), dict(self.LINES),   # a FAIL need; other families
+                  dict(row, rule="rerun"), dict(self.LINES, to_class_only=True, failed_first=True)):    # a real FAIL's rerun
+            self.assertEqual(report.shown(r), "FAIL", r)
+        for v in ("PASS", "FLAKY-FAIL", "HARNESS", "LOST", None):       # (a class row that accepted them: PASS)
+            self.assertEqual(report.shown(dict(row, verdict=v)), v)
+
+    def test_a_standing_fault_stays_a_fail(self):
+        """A failed unit that was there before the update too (LIMIT-NEW), with new lines or alone: it waits to be classed
+        like new lines do, but it is a fault, and TO-CLASS would hide it (guest:pearos2611, 2026-12-14: bootsound.service)."""
+        for needs in ({"after:boot-state": "LIMIT-NEW", "after:failed-units": "LIMIT-NEW", "logs": "DIFF"}, {"after:failed-units": "LIMIT-NEW", "logs": "PASS"},
+                      {"after:shadow": "LIMIT-NEW"}):
+            self.assertEqual(guest_judge.verdict_of(needs), ("FAIL", "fail", True), needs)
+            self.assertEqual(report.shown(dict(self.LINES, needs=needs, extra={"to_class_only": True})), "FAIL", needs)
+            self.assertEqual(report.shown(dict(self.LINES, needs=needs, to_class_only=True)), "FAIL", needs)
+        # one that guest/limits.json classes is a LIMIT, and hides nothing
+        needs = {"after:failed-units": "LIMIT", "after:fstab": "SKIP", "try": "PASS", "logs": "DIFF"}
+        self.assertEqual(guest_judge.verdict_of(needs), ("FAIL", "fail", True))
+        self.assertEqual((report.unmet({"needs": needs}), report.shown(dict(self.LINES, needs=needs, to_class_only=True))), (["logs"], "TO-CLASS"))
+        # and a row that doesn't say which need wasn't met keeps its own word
+        for needs in (None, {}):
+            self.assertEqual(report.shown(dict(self.LINES, needs=needs, to_class_only=True)), "FAIL")
+
+    def test_the_reports_lines(self):
+        cell = dict(self.LINES, outcome="ran", rule="fresh:All", reasons=[], gm=1, gb=0, host="chopin", rows=["r1"], to_class_only=True)
+        real = dict(cell, cell="guest:mint22", needs={"try": "FAIL", "logs": "DIFF"}, to_class_only=False, rows=["r2"])
+        standing = dict(cell, cell="guest:pearos2611", needs={"after:failed-units": "LIMIT-NEW", "logs": "DIFF"}, rows=["r3"])
+        text = report.render_report({"run": "x", "word": "GuestTest2", "cells": [cell, real, standing]}, None)
+        self.assertRegex(text, r"ran +guest:arch +TO-CLASS +fresh:All ")
+        self.assertRegex(text, r"ran +guest:mint22 +FAIL +fresh:All ")
+        self.assertRegex(text, r"ran +guest:pearos2611 +FAIL +fresh:All ")
 
 
 class ReserveNotes(unittest.TestCase):
@@ -382,6 +433,20 @@ class Flips(unittest.TestCase):
         self.assertIn("needs differ", f["text"])
         f = self.one(flip_row(1, "t2s-a", "FAIL", klass="fail"), flip_row(2, "t2s-b", klass="known-flake"))
         self.assertIn("(known flake)", f["text"])
+
+    def test_new_lines_and_a_real_fail_are_two_verdicts(self):
+        lines = dict(flip_row(1, "t2v-a", "FAIL", needs={"logs": "DIFF"}, klass="fail", cell="guest:arch"), extra={"to_class_only": True})
+        real = flip_row(2, "t2s-b", "FAIL", needs={"try": "FAIL"}, klass="fail", cell="guest:arch")
+        f = self.one(lines, real)
+        self.assertEqual((f["kind"], f["prev"], f["now"]), ("verdict", "TO-CLASS", "FAIL"))
+        self.assertIn("guest:arch TO-CLASS to FAIL (h-1, h-2)", f["text"])
+        f = self.one(lines, flip_row(2, "t2s-b", cell="guest:arch"))
+        self.assertIn("guest:arch TO-CLASS to PASS", f["text"])
+        f = self.one(lines, flip_row(2, "t2s-b", "HARNESS", klass="harness", cell="guest:arch"))
+        self.assertEqual((f["kind"], f["prev"], f["now"]), ("harness", "TO-CLASS", "HARNESS"))
+        self.assertIn("harness result at an unchanged key: guest:arch TO-CLASS to HARNESS (h-1, h-2)", f["text"])
+        again = dict(lines, id="h-2", t="2026-11-02T00:00:00Z", run="t2s-b")
+        self.assertEqual(report.verdict_flips([lines, again], ["t2s-b"]), [])
 
     def test_only_other_runs_valid_rows_at_that_key(self):
         self.assertEqual(report.verdict_flips([flip_row(1, "t2s-b"), flip_row(2, "t2s-b", "FAIL")], ["t2s-b"]), [])
@@ -666,8 +731,8 @@ class Runs(unittest.TestCase):
         self.assertEqual(rs.cells_doc(plan, "cinqcent")["cells"]["x"]["prev_needs"], ["b"])
         rs.ctx.ledger[0]["groups"] = dict(g, harness="edited")      # an edited check may change its needs
         self.assertIsNone(rs.cells_doc(plan, "cinqcent")["cells"]["x"]["prev_needs"])
-        hp = argparse.Namespace(cells=[argparse.Namespace(**dict(vars(pc), cell="holt:x", family="holt"))])
-        self.assertNotIn("prev_needs", rs.cells_doc(hp, "cinqcent")["cells"]["x"])
+        gp = argparse.Namespace(cells=[argparse.Namespace(**dict(vars(pc), cell="gate:x", family="gate"))])
+        self.assertNotIn("prev_needs", rs.cells_doc(gp, "cinqcent")["cells"]["x"])     # (holt's: test_needs_gone.py)
 
     def test_leftovers(self):
         rid = "t2s-20261101T0000-dead"
@@ -1034,6 +1099,88 @@ class Derived(unittest.TestCase):
         self.assertEqual(run.lifecycle(w.word("ImgTest2", ctx), ctx, mac_root=self.mac, out=out.append), 2)
         self.assertIn("refused: img:linux", "\n".join(out))
 
+    def test_a_run_tells_new_lines_apart_from_a_fail(self):
+        """The report's lines, its note and the notification's counts say TO-CLASS; the exit stays 1, the rows FAIL."""
+        import types
+        w = self.w
+        ctx = w.ctx([])
+        state = {}
+
+        def fake_run(c, p):
+            rows = [w.row(p.cell("guest:arch"), "chopin", verdict="FAIL", plan_=p, needs={"try": "PASS", "logs": "DIFF"},
+                          extra={"to_class_only": True, "try_ran": True}),
+                    w.row(p.cell("guest:debian13"), "chopin", verdict="FAIL", plan_=p, needs={"after:failed-units": "LIMIT-NEW", "logs": "DIFF"},
+                          extra={"to_class_only": True, "try_ran": True}),
+                    w.row(p.cell("guest:mint22"), "chopin", verdict="FAIL", plan_=p, needs={"try": "FAIL", "logs": "DIFF"},
+                          extra={"to_class_only": False, "try_ran": True})]
+            state["rows"] = rows
+            return {"cells": [self.cell_of(r) for r in rows], "stops": [], "exit": 1}
+        run.runner = lambda fam: types.SimpleNamespace(run=fake_run)
+        self.fake_copies()
+        out, told = [], []
+        with mock.patch.object(run.notify, "outcome", lambda r, detail: told.append(detail)):
+            code = run.lifecycle(w.word("GuestTest2 arch debian13 mint22", ctx), ctx, mac_root=self.mac, out=out.append,
+                                 pull=lambda: state.get("rows") or [])
+        text = "\n".join(out)
+        self.assertEqual(code, 1)
+        self.assertRegex(text, r"ran +guest:arch +TO-CLASS ")
+        self.assertRegex(text, r"ran +guest:debian13 +FAIL ")       # (a unit that failed before the update too)
+        self.assertRegex(text, r"ran +guest:mint22 +FAIL ")
+        self.assertIn("due and not passed: guest:debian13 FAIL; guest:mint22 FAIL; guest:arch TO-CLASS", text)
+        self.assertEqual(told, ["2 FAIL, 1 TO-CLASS"])
+
+    def test_new_lines_alone_leave_a_run_at_exit_1(self):
+        """By outcome_exit itself: the test above has real FAILs beside them, and a runner whose own exit is 1."""
+        p = self.w.plan("GuestTest2 arch debian13 plan")
+        self.assertEqual(sorted(c.cell for c in p.due()), ["guest:arch", "guest:debian13"])
+        rows = [self.w.row(p.cell("guest:arch"), "chopin", verdict="FAIL", plan_=p, needs={"try": "PASS", "logs": "DIFF"},
+                           extra={"to_class_only": True, "try_ran": True}),
+                self.w.row(p.cell("guest:debian13"), "chopin", plan_=p, extra={"to_class_only": False, "try_ran": True})]
+        result = {"cells": [self.cell_of(r) for r in rows]}
+        for pulled in (rows, []):       # (by the ledger's rows, and by the run's own cells when those aren't there)
+            self.assertEqual(run.outcome_exit(p, result, pulled), (1, ["guest:arch TO-CLASS"]))
+        rows[0].update(verdict="PASS")
+        self.assertEqual(run.outcome_exit(p, result, rows), (0, []))
+
+    @staticmethod
+    def cell_of(r):
+        """The run's cell of a guest's ledger row R, as guest.finalize writes it."""
+        return {"cell": r["cell"], "outcome": "ran", "verdict": r["verdict"], "class": r["class"], "rows": [r["id"]], "host": r["host"],
+                "needs": r["needs"], "to_class_only": r["extra"]["to_class_only"], "failed_first": r["rule"] == "rerun"}
+
+    def test_a_real_fail_is_named_before_the_new_lines(self):
+        """The report's note names 12 cells.  t2v-20261214T0810-a2f8 had 59 guests with new lines alone and one whose update
+        failed (guest:gentoo-systemd), which was among its "and 74 more".  A cell that never ran comes between them."""
+        import types
+        w = self.w
+        names = [c.cell for c in w.plan("GuestTest2 plan").due()][:19]
+        self.assertEqual(len(names), 19)
+        ctx = w.ctx([])
+        state = {}
+        worst = ("LOST", "HARNESS", "FLAKY-FAIL", "FAIL")       # what the last four due cells ended with
+
+        def fake_run(c, p):
+            due = p.due()
+            state["due"] = [pc.cell for pc in due]
+            rows = [w.row(pc, "chopin", verdict="FAIL", plan_=p, needs={"try": "PASS", "logs": "DIFF"}, extra={"to_class_only": True, "try_ran": True})
+                    for pc in due[:-5]]     # (the one after them never ran)
+            rows += [w.row(pc, "chopin", verdict=v, plan_=p, needs={"try": "FAIL"}, extra={"to_class_only": False, "try_ran": True})
+                     for pc, v in zip(due[-4:], worst)]
+            state["rows"] = rows
+            return {"cells": [self.cell_of(r) for r in rows], "stops": [], "exit": 1}
+        run.runner = lambda fam: types.SimpleNamespace(run=fake_run)
+        self.fake_copies()
+        out = []
+        with mock.patch.object(run.notify, "outcome", lambda r, detail: None):
+            code = run.lifecycle(w.word("GuestTest2 " + " ".join(n.split(":", 1)[1] for n in names), ctx), ctx, mac_root=self.mac, out=out.append,
+                                 pull=lambda: state.get("rows") or [])
+        self.assertEqual(code, 1)
+        due = state["due"]
+        self.assertEqual(sorted(due), sorted(names))
+        note = next(x for x in "\n".join(out).splitlines() if "due and not passed: " in x).split("due and not passed: ", 1)[1]
+        self.assertEqual(note.split("; "), [f"{due[-1]} FAIL", f"{due[-2]} FLAKY-FAIL", f"{due[-3]} HARNESS", f"{due[-4]} LOST"]
+                         + [f"{due[-5]} not run"] + [f"{x} TO-CLASS" for x in due[:7]] + ["and 7 more"])
+
     def test_a_bare_update_refuses_the_untried_says_why_and_exits_2(self):
         """No --try PASS anywhere: every guest is refused but sculpt2610, which has no --try
         (its update round boots the update before it merges: guest/spec.json's about)."""
@@ -1190,9 +1337,9 @@ class Derived(unittest.TestCase):
         p = plan.make(wd, ctx)
         self.assertEqual(st(p, "stic:freebsd15"), ("due", "class:B2"))
         rep = p.cell("stic:freebsd15")
-        good = w.row(rep, "chopin", plan_=p, needs={"seeded": "PASS"})
+        good = w.row(rep, "chopin", plan_=p, needs={"seeded": "PASS"}, age_h=1.0)
         bad = w.row(rep, "chopin", plan_=p, valid=False)
-        fail1 = w.row(rep, "chopin", verdict="FAIL", plan_=p, needs={"acl": "FAIL"})
+        fail1 = w.row(rep, "chopin", verdict="FAIL", plan_=p, needs={"acl": "FAIL"}, age_h=2.0)
         other = w.row(rep, "chopin", plan_=p, inputs=dict(rep.res["chopin"].inputs, judge={"x": "sha256:00"}))
         unc = w.row(rep, "chopin", plan_=p, committed=False, dirty={"testvm/vm-run": "sha256:" + "0" * 64})
 
@@ -1212,6 +1359,8 @@ class Derived(unittest.TestCase):
         self.assertTrue(got and all(r["via"] == good["id"] and r["needs"] == {"seeded": "PASS"} for r in got))
         got = classes([fail1, good], [good["id"], fail1["id"]], final=good["id"])
         self.assertTrue(got and all(r["via"] == good["id"] for r in got))
+        late = w.row(rep, "chopin", verdict="FAIL", plan_=p, needs={"acl": "FAIL"})      # (another run's, since)
+        self.assertEqual(classes([good, late], [good["id"]]), [])
 
     def test_resume_derives_from_a_fresh_plan_only(self):
         w = self.w
@@ -1308,7 +1457,9 @@ class Derived(unittest.TestCase):
         rows = [{"id": "a", "verdict": "HARNESS", "valid": True}, {"id": "b", "verdict": "PASS", "valid": False}]
         ex, bad = run.outcome_exit(p, {"cells": cells}, rows)
         self.assertEqual(ex, 1)
-        self.assertEqual(len(bad), 3)
+        # a result that says what is wrong comes before a PASS that doesn't count and a cell that never ran
+        self.assertEqual(bad[0], "stic:debian12 HARNESS")
+        self.assertEqual(sorted(bad[1:]), ["stic:debian13 PASS (invalid)", "stic:freebsd15 not-started"])
         rows[1]["valid"] = True
         cells[0]["verdict"], rows[0]["verdict"] = "PASS", "PASS"
         cells[2] = {"cell": "stic:freebsd15", "outcome": "ran", "verdict": "PASS", "rows": ["a"]}

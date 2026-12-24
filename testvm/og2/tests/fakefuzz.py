@@ -108,6 +108,7 @@ def script(prefix, pos):
     for b in json.loads(os.environ.get("FAKE_BUGS") or "[]"):
         if b.get("touch"):
             open(b["touch"], "a").close()
+            continue
         if b.get("sleep"):
             try:
                 time.sleep(b["sleep"])

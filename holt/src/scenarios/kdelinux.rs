@@ -840,3 +840,9 @@ fn nested_subvolume_older_than_its_parent() {
         "{f}"
     );
 }
+
+/// KDE Linux with a directory rpm left when it was used as a tool.
+#[test]
+fn kdelinux_with_a_stray_rpm_database() {
+    super::stray_rpm_database(&kdelinux_tree(true), |t| run(t, true, kdelinux_runner()));
+}

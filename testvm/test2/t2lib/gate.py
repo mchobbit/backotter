@@ -1,4 +1,4 @@
-"""GateTest2 (G1): the layers below whole-guest runs, no VMs (docs/design/test2.md
+"""GateTest2 (G1): the layers below whole-guest runs, no VMs but gate:holt-root's (docs/design/test2.md
 "GateTest2 (new): no VMs"; contract 2.1; rulings R13, R18, R21, R23, R25).
 
     run(ctx, plan) -> RunResult          GateTest2 and GateTest2All: the plan's due gate
@@ -34,13 +34,22 @@ of the calling family starts), a slow one stop-starts.
                        cargo test (--skip golden_), the golden plans in report mode (diff.json goes
                        into extra.plan_diff; a DIFF passes, R23) with their invariants, and
                        redact_dumps over the corpus (and over a host input h1-raw, when the
-                       entry names one: none since F7, the dumps being on no host)
+                       entry names one: none since F7, the dumps being on no host).  A test that
+                       checked nothing FAILs it, but for the few that may (gate_judge_holt.py), and
+                       the note says how many were ignored or checked nothing and what is new since
+                       the last PASS.  docs/design/holt-json.md, which holt's codes are compared
+                       with, is put beside the copy's holt/ as the copy's commit has it
+                       (put_committed)
     gate:rescue        rescue-test.sh, the same for bko-rescue: msrv, cargo test, build, and the
                        terminal tests that need no person (testvm/rescue/pty-test.py,
                        demo-test.py, app-test.py).  rescue/ is in no private copy: it is put
                        beside the copy's testvm/ and holt/ as the copy's commit has it
-                       (put_rescue), so the layer tests committed sources only, as the fork
+                       (put_committed), so the layer tests committed sources only, as the fork
                        layers do.  GateTest2's alone (and so SweepTest2's)
+    gate:holt-root     holt-root.sh: holt's tests that only root can run (loop devices, md, LUKS, LVM,
+                       overlayfs, a ZFS pool), built as m and run as root in a throwaway guest,
+                       debian13-zfs.  Each must have checked something and passed; what the guest
+                       or its network does wrong is HARNESS.  GateTest2's alone, as gate:rescue
     gate:fork:NAME     testvm/audit/fork-tests.sh --force, run on the Mac, each fork's job
                        on its placed host (with RESERVE its reserve there), BKO_AUDIT_TAG=RUN,
                        the job's WEAR_TAG gate:RUN:fork@HOST; NAME.report judged against
@@ -48,12 +57,20 @@ of the calling family starts), a slow one stop-starts.
     gate:fork-root:restic
                        fork-root.sh: the reviewed root-only tests of restic-root-tests.txt
                        as root, in RAM (R25: the rest stays m's)
+    gate:fork-root:rustic_core
+                       fork-root-core.sh: the same for rustic_core-root-tests.txt, with a
+                       ZFS pool, btrfs, ext4, JFS and bcachefs of its own for the tests
+                       that want one
+    gate:fork-race:restic
+                       fork-race.sh: the packages of restic-race.txt under Go's race
+                       detector, as m; a race the list doesn't know FAILs.  GateTest2's
+                       alone, as gate:rescue is
 
 The fast layers have no pin since F7 (docs/design/img-speed.md, FD6): the plan places each
 on a host that can run it (arch, ceiling, and its needed host inputs: a fork's stock
 baseline, testvm/audit/stock-baseline.sh, needed_inputs), the shared host (Chopin) last,
 the forks, which run at once, spread over hosts (fast_place), and a layer with
-"place_with": W where W's run is (fork-root:restic's root-list need reads fork:restic's m
+"place_with": W where W's run is (a fork-root layer's root-list need reads its fork layer's m
 run of the commit, on that host; elsewhere it is SKIP).
     gate:bin:abi|static|version
                        bincheck.sh on one host, on the set under test (and on bko-holt's
@@ -81,15 +98,16 @@ HOST_ROOT/runs/RUN/gate/LAYER/ (scratch only in reserved RAM directories), and i
 are measured there afterwards, from the copy, with the host's facts, through the copy's
 own t2lib (hostrun.HostCtx, as t2-host's row builders are).  A layer holds
 MAC_ROOT/runs/.lock-gate-LAYER while it runs, so that two runs never run one layer at
-once (R21).  With T2_GATE_ADOPT=1 (opt-in; unset, a run that waited runs the layer itself,
-as before), a run that had to wait for that lock adopts the other run's row instead of
-running the layer again (adopt_after_wait), when that row is a valid PASS of the same cell
-(layer and host), written on that host since the wait began, by the same commit and tree
-(dirty files alike, and known on both sides), for the same set, its key this run's planned
-key; anything else (a FAIL, another commit or key, no planned key, a tree not known, the
-host not answering) runs it as before.  A layer one host of a class runs needs no opt-in: runs
-of it at one key wait for each other on every host of the class (.lock-gate-LAYER-CLASS-KEY),
-and take each other's PASS (class_passed).
+once (R21).  With the lock held, just before the layer starts, its host's ledger is read
+again, and a PASS that another run has got since this run's plan was made is taken instead of
+running the layer again (passed_since; T2_GATE_ADOPT=0: never): a valid one at the planned key,
+from the same commit and dirty files (adoptable), begun after every failure at that key was
+written, on whichever host that was: with a PASS to take, the ledger of every other host that
+could have run the layer is read too.  A fresh word's cell (All, SweepTest2, a layer named)
+always runs, and so does one when a host asked doesn't answer.  For a layer one host of a class
+runs, runs of it at one key that could take each other's PASS (of one tree and set) wait for each
+other on every host of the class, this run's or not (.lock-gate-LAYER-CLASS-KEY-TREE-SET), and
+take it.
 """
 
 import fcntl
@@ -103,7 +121,7 @@ import sys
 import threading
 import time
 
-from . import DEFAULT_HOSTS, gate_hosts, host_class, parse_utc, utc_now
+from . import AUDIT_LEDGER, DEFAULT_HOSTS, HOLT_SPEC, gate_hosts, host_class, parse_utc, utc_now
 from . import hosts as hosts_table
 from .hostjob import (  # noqa: F401 - host_job and its helpers, as gate.X too
     CMP_RUN, FETCH_SCRIPT, POLL_S, UNKNOWN_MAX, HostIO, JobFailure, _q, guards_of, host_job, host_lost, host_seen,
@@ -112,11 +130,15 @@ from .hostjob import feed_seen as hostjob_feed_seen
 from .gate_judge import (  # noqa: F401 - the judge's names, as gate.X too
     NEED_FAIL, TEXT_MAX, ROOTISH, cut, verdict_of, counts_of, Outcome, harness, CARGO_RESULT,
     CARGO_FAILED, CARGO_ERROR, parse_cargo, parse_steps, parse_kv, parse_diff_json, REDACT_LINE,
-    parse_redact, holt_outcome, REPORT_HEADS, REPORT_TEST, REPORT_BUILD, parse_fork_report,
+    parse_redact, REPORT_HEADS, REPORT_TEST, REPORT_BUILD, parse_fork_report,
     baseline_entry, fork_outcome, GO_RESULT, GO_EVENT, parse_go_v, parse_root_list,
-    fork_root_outcome, BINLINE, parse_bincheck, bin_outcome, agreement, loop_outcome,
+    BINLINE, parse_bincheck, bin_outcome, agreement, loop_outcome,
     selftest_outcome, tail, version_unchecked)
+from .gate_judge_fork import fork_race_outcome, fork_root_core_outcome, fork_root_outcome
+from .gate_judge_holt import holt_outcome
+from .gate_judge_holt_root import holt_root_outcome
 from .gate_judge_rescue import STEPS as RESCUE_STEPS, rescue_outcome
+from . import gate_judge_selftest as selftest_judge
 
 HERE = os.path.dirname(os.path.abspath(__file__))
 TEST2 = os.path.dirname(HERE)
@@ -124,12 +146,24 @@ REPO = os.path.dirname(os.path.dirname(TEST2))
 LAYERS_PATH = "testvm/test2/gate/layers.json"
 BASELINE_PATH = "testvm/test2/gate/baseline.json"
 ROOT_LIST_PATH = "testvm/test2/gate/restic-root-tests.txt"
+CORE_ROOT_LIST_PATH = "testvm/test2/gate/rustic_core-root-tests.txt"
+RACE_LIST_PATH = "testvm/test2/gate/restic-race.txt"
 FORKS = ("restic", "rustic_core", "rustic")
 NOT_PASSED = ("FAIL", "FLAKY-FAIL", "HARNESS", "LOST")
 LOCK_POLL_S = 10
 SUBMIT_WAIT_S = 30   # a slow layer's job not in cmp-run.sh's line by then: the next one goes anyway
-FAST_ORDER = ("holt", "rescue", "fork:restic", "fork:rustic_core", "fork:rustic", "fork-root:restic",
-              "bin:abi", "bin:static", "bin:version", "selftest")
+FAST_ORDER = ("holt", "rescue", "holt-root", "fork:restic", "fork:rustic_core", "fork:rustic",
+              "fork-root:restic", "fork-root:rustic_core", "fork-race:restic", "bin:abi", "bin:static", "bin:version",
+              "selftest")
+# The layers a script of gate/ runs on a host from a fork's tree: the fork, the script and its
+# list, the judge, info.txt's line with the toolchain, and the outputs it has beside the
+# fork-root layers' build.tsv, run.tsv, skips.* and logs.
+FORK_SCRIPTS = {
+    "fork-root:restic": ("restic", "fork-root.sh", ROOT_LIST_PATH, fork_root_outcome, "go", ()),
+    "fork-root:rustic_core": ("rustic_core", "fork-root-core.sh", CORE_ROOT_LIST_PATH, fork_root_core_outcome, "rustc",
+                              ("dirs.tsv", "quiet.tsv")),
+    "fork-race:restic": ("restic", "fork-race.sh", RACE_LIST_PATH, fork_race_outcome, "go", ("races.json",)),
+}
 
 
 # --- the layer table -------------------------------------------------------------------
@@ -489,14 +523,6 @@ if d.get("measure"):
             out["measure"][c] = ctx.measure(c, opts=d.get("opts"), src=src, facts=facts)
         except Exception as e:
             out["measure"][c] = {"error": "%s: %s" % (type(e).__name__, e)}
-if d.get("rows_of"):
-    from t2lib import ledger
-    q = d["rows_of"]
-    out["rows_of"] = []
-    if os.path.exists(ctx.ledger_path):
-        with open(ctx.ledger_path, "rb") as f:   # (100 MB and more: only the cell's lines are parsed)
-            rs = [ledger.parse_line(x) for x in f if q["cell"].encode() in x]
-        out["rows_of"] = [r for r in rs if r and r.get("cell") == q["cell"] and str(r.get("t") or "") >= q["since"]]
 if d.get("append"):
     out["ids"] = []
     for r in d["append"]:
@@ -506,6 +532,34 @@ if d.get("append"):
             out["ids"].append(["error", "%s: %s" % (type(e).__name__, e)])
 sys.stdout.write(json.dumps(out))
 '''
+
+# One cell's lines in this host's ledger, and the commit of the run's copy when there is one here.
+# It imports nothing of ours: a host this run isn't on may have no copy of its tree.
+ROWS_SCRIPT = r'''
+import json, os, socket, sys
+d = json.loads(_T2_DATA)
+q, out = d["rows_of"], {"lines": [], "tree": None}
+path = d["env"].get("T2_LEDGER") or os.path.join(d["env"]["T2_HOST_ROOT"], "ledger", socket.gethostname().split(".")[0] + ".jsonl")
+path = os.path.expanduser(os.path.expandvars(path))
+if q["since"] or os.path.exists(path):   # (one that had rows and is gone is no empty one: an error)
+    with open(path, "rb") as f:          # (300 MB and more: only the cell's lines are parsed)
+        for x in f:
+            if q["cell"].encode() in x:
+                try:
+                    r = json.loads(x)
+                except ValueError:
+                    continue
+                if isinstance(r, dict) and r.get("cell") == q["cell"] and str(r.get("t") or "") >= q["since"]:
+                    out["lines"].append(x.decode())
+try:
+    with open(os.path.join(os.path.expanduser(d["copy"]), "T2-COPY.json"), encoding="utf-8") as f:
+        c = json.load(f)
+    out["tree"] = {"commit": c.get("commit"), "dirty": c.get("dirty")}
+except (OSError, ValueError):
+    pass
+sys.stdout.write(json.dumps(out))
+'''
+ROWS_S = 60     # a host that takes longer to answer can't be asked
 
 
 def _finish(o, host, out, t, tag=None, reserve=None):
@@ -522,22 +576,41 @@ def _finish(o, host, out, t, tag=None, reserve=None):
 
 # --- the layers ----------------------------------------------------------------------------
 
+HOLT_CODES = "holt/src/load/codes.rs"     # what holt's tests compare HOLT_SPEC's tables with
+
+
+def last_pass(rows, cell):
+    """CELL's newest valid PASS row in ROWS, wherever it ran, or None."""
+    mine = [r for r in rows if r.get("cell") == cell and r.get("kind") == "run" and r.get("valid") is True
+            and r.get("verdict") == "PASS"]
+    return max(mine, key=lambda r: (str(r.get("t") or ""), str(r.get("id") or "")), default=None)
+
+
 def run_holt(env, host, attempt):
     name = "holt"
     e = layer_entry(env.layers, name)
     raw = next((x.get("path") if isinstance(x, dict) else x for x in (e.get("host_inputs") or [])
                 if "h1-raw" in str(x)), None)
+    tree, why = copy_tree(env, host)
+    if not why:
+        why = put_committed(env, host, HOLT_SPEC, AUDIT_LEDGER, tree=tree)[1]
+    if why:
+        return harness(why)
+    # Uncommitted codes, and maybe their rows in the protocol, which a commit can't have yet; the
+    # pins of the other uncommitted files likewise (gate_judge_holt.pinned).
+    dirty = tree.get("dirty") or {}
+    no_spec = f"{HOLT_CODES} has uncommitted edits, and {HOLT_SPEC} is the commit's" if HOLT_CODES in dirty else None
     out = env.out_dir(name, attempt)
     cmd = (f"bash {_q(env.copy_path(host) + '/testvm/test2/gate/holt-test.sh')} --out {_q(out)} --ram {_q(env.ram_dir(name, attempt))}"
-           + (f" --raw {_q(raw)}" if raw else ""))
+           + (f" --raw {_q(raw)}" if raw else "") + (f" --no-spec {_q(no_spec)}" if no_spec else ""))
     tag = f"gate:{env.attempt_run(attempt)}:holt"
     res = reserve_for(e, env.rows, "gate:holt", host)
     rc, out, t, why = host_job(env, host, name, attempt, cmd, res, tag,
                                int(e.get("timeout_s", 3600)), ram=env.ram_dir(name, attempt))
     if rc is None:
         return _finish(harness(why), host, out, t, tag, res)
-    f = env.io.fetch(host, out, ["steps.tsv", "info.txt", "msrv.log", "cargo-test.log", "golden.log", "redact-corpus.log",
-                                 "redact-raw.tsv", "plans/diff.json", "job.log"])
+    f = env.io.fetch(host, out, ["steps.tsv", "info.txt", "msrv.log", "cargo-test.log", "pinned.log", "audit-ledger.md",
+                                 "golden.log", "redact-corpus.log", "redact-raw.tsv", "plans/diff.json", "job.log"])
     if rc != 0 or "steps.tsv" not in f:
         return _finish(harness(f"holt-test.sh exit {rc}: " + tail(f.get("job.log"))), host, out, t, tag, res)
     diff = None
@@ -547,56 +620,75 @@ def run_holt(env, host, attempt):
         except ValueError:
             diff = None
     info = parse_kv(f.get("info.txt"))
-    o = holt_outcome(parse_steps(f["steps.tsv"]), f, diff, f.get("redact-raw.tsv"), info)
+    o = holt_outcome(parse_steps(f["steps.tsv"]), f, diff, f.get("redact-raw.tsv"), info, last_pass(env.rows, "gate:holt"),
+                     any(p.startswith("holt/") for p in dirty))
     o.meta["holt"] = {"rustc": info.get("rustc"), "msrv_rustc": info.get("msrv_rustc"), "commit": info.get("commit")}
     return _finish(o, host, out, t, tag, res)
 
 
-RESCUE_MARK = "T2-COMMIT"   # in COPY/rescue: the commit it is of (rescue-test.sh's info.txt names it)
-PUT_RESCUE = r'''
+COMMIT_MARK = "T2-COMMIT"   # in COPY/rescue and COPY/docs: the commit they are of (rescue-test.sh's info.txt names it)
+PUT_COMMITTED = r'''
 set -e
 cd %(copy)s
-t=.rescue.part.$$
+t=.%(top)s.part.$$
 trap 'rm -rf "$t"' EXIT
 mkdir "$t"
 tar -xf - -C "$t"
-echo %(commit)s >"$t/rescue/%(mark)s"
-python3 -c 'import os, sys; os.rename(sys.argv[1], sys.argv[2])' "$t/rescue" rescue ||
-    [ "$(cat rescue/%(mark)s)" = %(commit)s ]
+echo %(commit)s >"$t/%(top)s/%(mark)s"
+python3 -c 'import os, sys; os.rename(sys.argv[1], sys.argv[2])' "$t/%(top)s" %(top)s ||
+    [ "$(cat %(top)s/%(mark)s)" = %(commit)s ]
 '''
 
 
-def put_rescue(env, host):
-    """rescue/ of the commit HOST's private copy was made from, put into the copy (COPY/rescue)
-    once, by a rename once it is whole: a copy holds SCOPE only, so rescue/'s uncommitted edits
-    are in no copy, dirty map or ID, and are not tested here.  (the commit, None) or (None, why)."""
+def copy_tree(env, host):
+    """What HOST's private copy is (hostrun's tree_info: its commit, its dirty map): (it, None) or
+    (None, why)."""
     copy = env.copy_path(host).rstrip("/")
     try:
-        tree = env.io.script(host, HOST_SCRIPT, {"test2": copy + "/testvm/test2", "env": _host_env(env)}).get("tree")
+        tree = env.io.script(host, HOST_SCRIPT, {"test2": copy + "/testvm/test2", "env": _host_env(env)}).get("tree") or {}
     except (RuntimeError, ValueError) as e:
         return None, f"can't read {host}'s copy: {e}"
-    commit = str((tree or {}).get("commit") or "")
-    if not re.match(r"^[0-9a-f]{40}$", commit):
-        return None, f"the copy on {host} doesn't say what commit it is of ({commit or 'none'})"
-    rc, _, _ = env.io.sh(host, f'test "$(cat {_q(copy + "/rescue/" + RESCUE_MARK)} 2>/dev/null)" = {commit}')
+    if not re.match(r"^[0-9a-f]{40}$", str(tree.get("commit") or "")):
+        return None, f"the copy on {host} doesn't say what commit it is of ({tree.get('commit') or 'none'})"
+    return tree, None
+
+
+def put_committed(env, host, *paths, tree=None):
+    """PATHS of COMMIT_SCOPE, all it has in one top-level directory, of the commit HOST's private copy
+    (TREE, copy_tree's) was made from, put into the copy once, that directory by a rename once
+    it is whole: a copy holds SCOPE only, so their uncommitted edits are in no copy, dirty map
+    or ID, and are not tested here.  (the commit, None) or (None, why)."""
+    copy, top = env.copy_path(host).rstrip("/"), paths[0].split("/", 1)[0]
+    if tree is None:
+        tree, why = copy_tree(env, host)
+        if why:
+            return None, why
+    commit = tree["commit"]
+    rc, _, _ = env.io.sh(host, f'test "$(cat {_q(f"{copy}/{top}/{COMMIT_MARK}")} 2>/dev/null)" = {commit}')
     if rc == 0:
         return commit, None
-    d = os.path.join(env.mac_root, "runs", env.run, "gate", "rescue")
+    d = os.path.join(env.mac_root, "runs", env.run, "gate", top)
     os.makedirs(d, exist_ok=True)
-    tar = os.path.join(d, "rescue.tar")
+    tar = os.path.join(d, top + ".tar")
     try:
-        rc, text = env.io.local(["git", "-C", env.live, "archive", "--format=tar", "-o", tar, commit, "rescue"], timeout=300)
+        rc, text = env.io.local(["git", "-C", env.live, "archive", "--format=tar", "-o", tar, commit, *paths], timeout=300)
         if rc != 0:
-            return None, f"git archive {commit[:12]} rescue: " + tail(text)
+            return None, f"git archive {commit[:12]} {' '.join(paths)}: " + tail(text)
         with open(tar, "rb") as f:
-            rc, text, err = env.io.sh(host, PUT_RESCUE % {"copy": _q(copy), "commit": commit, "mark": RESCUE_MARK},
+            rc, text, err = env.io.sh(host, PUT_COMMITTED % {"copy": _q(copy), "top": top, "commit": commit, "mark": COMMIT_MARK},
                                       timeout=300, input=f.read())
     finally:
         if os.path.exists(tar):
             os.unlink(tar)
     if rc != 0:
-        return None, f"can't put {commit[:12]}'s rescue/ on {host}: " + tail(text + err)
+        what = " and ".join(p if "/" in p else p + "/" for p in paths)
+        return None, f"can't put {commit[:12]}'s {what} on {host}: " + tail(text + err)
     return commit, None
+
+
+def put_rescue(env, host):
+    """rescue/ of the copy's commit, in the copy (put_committed)."""
+    return put_committed(env, host, "rescue")
 
 
 def run_rescue(env, host, attempt):
@@ -623,31 +715,30 @@ def run_rescue(env, host, attempt):
     return _finish(o, host, out, t, tag, res)
 
 
-# The layer's inputs a bko-rescue is built from (its others are its tests').
-RESCUE_SOURCES = ("rescue/Cargo.toml", "rescue/Cargo.lock", "tree:rescue/src/**", "holt/src/json.rs")
-
-
 def rescue_proven(rows, src):
-    """(the row, None) or (None, why): gate:rescue's PASS for the bko-rescue sources of SRC, a
-    commit's keys.GitSource (SCOPE and COMMIT_SCOPE), whatever commit the layer ran at.  The newest
-    PASS, FAIL or FLAKY-FAIL of those sources decides, and a PASS counts only by the committed rule
-    against SRC (copies.committed_ok), as img_round.py's proven() asks of an image."""
+    """(the row, None) or (None, why): gate:rescue's PASS for SRC, a commit's keys.GitSource (SCOPE and
+    COMMIT_SCOPE), whatever commit the layer ran at.  A row counts only if every file the layer is keyed
+    on was as SRC has it (bko-rescue's sources and tests, what they read of holt/, the judge): where a
+    commit made the layer due, an older PASS says nothing.  (Its other inputs, the toolchains, are the
+    host's.)  The newest PASS, FAIL or FLAKY-FAIL of them decides, and a PASS counts only by the
+    committed rule against SRC (copies.committed_ok), as img_round.py's proven() asks of an image."""
     from . import copies, keys
-    r = keys.Resolved("gate:rescue")
-    for item in RESCUE_SOURCES:
-        keys._file_input(r, "harness", src, None, item, None, None, None, None)
-    want = r.inputs["harness"]
-    if "missing" in want.values():
-        return None, "it has no " + ", ".join(n for n, v in want.items() if v == "missing")
-    good, why = None, "gate:rescue has not run on those sources"
+    of_commit = lambda inputs: {g: dict((inputs or {}).get(g) or {}) for g in ("harness", "judge")}  # noqa: E731
+    try:
+        want = of_commit(keys.resolve("gate:rescue", src, {}).inputs)
+    except KeyError:
+        return None, f"its {LAYERS_PATH} has no gate:rescue"
+    missing = [n for vs in want.values() for n, v in vs.items() if v == "missing"]
+    if missing:
+        return None, "it has no " + ", ".join(missing)
+    good, why = None, "gate:rescue has not run on that commit's files"
     for row in sorted((x for x in rows if x.get("cell") == "gate:rescue" and x.get("valid") is True
                        and x.get("kind") == "run"), key=lambda x: (str(x.get("t") or ""), str(x.get("id") or ""))):
-        have = (row.get("inputs") or {}).get("harness") or {}
-        if any(have.get(n) != v for n, v in want.items()):
+        if of_commit(row.get("inputs")) != want:
             continue
         at = f"at {row.get('t')} on {row.get('host')} ({row.get('id')})"
         if row.get("verdict") in ("FAIL", "FLAKY-FAIL"):
-            good, why = None, f"gate:rescue {row['verdict']} on those sources {at}"
+            good, why = None, f"gate:rescue {row['verdict']} on that commit's files {at}"
         elif row.get("verdict") == "PASS":
             if copies.committed_ok(row, src.sha256):
                 good = row
@@ -784,24 +875,49 @@ def run_forks(env, names, attempt, commits):
     return out
 
 
-def run_fork_root(env, host, attempt, commit):
-    name = "fork-root:restic"
+def run_holt_root(env, host, attempt):
+    name = "holt-root"
+    e = layer_entry(env.layers, name)
+    out = env.out_dir(name, attempt)
+    cmd = (f"bash {_q(env.copy_path(host) + '/testvm/test2/gate/holt-root.sh')} --out {_q(out)} "
+           f"--ram {_q(env.ram_dir(name, attempt))}")
+    tag = f"gate:{env.attempt_run(attempt)}:{name}"
+    res = reserve_for(e, env.rows, "gate:" + name, host)
+    rc, out, t, why = host_job(env, host, name, attempt, cmd, res, tag,
+                               int(e.get("timeout_s", 3600)), ram=env.ram_dir(name, attempt))
+    if rc is None:
+        return _finish(harness(why), host, out, t, tag, res)
+    f = env.io.fetch(host, out, ["steps.tsv", "tests.tsv", "info.txt", "build.log", "job.log"])
+    if rc != 0 or "steps.tsv" not in f:
+        return _finish(harness(f"holt-root.sh exit {rc}: " + tail(f.get("job.log"))), host, out, t, tag, res)
+    steps, info = parse_steps(f["steps.tsv"]), parse_kv(f.get("info.txt"))
+    ran = [s for s in steps if s.startswith("run-")]
+    f.update(env.io.fetch(host, out, [s + x for s in ran for x in (".log", ".err")]) if ran else {})
+    if any(s + ".log" not in f for s in ran):
+        return _finish(harness(f"can't read what holt-root.sh left on {host}"), host, out, t, tag, res)
+    o = holt_root_outcome(steps, f, info)
+    o.meta["holt"] = {k: info.get(k) for k in ("toolchain", "commit", "guest")}
+    return _finish(o, host, out, t, tag, res)
+
+
+def run_fork_script(env, host, attempt, commit, name="fork-root:restic"):
+    fork, script, list_path, judge, toolchain, more = FORK_SCRIPTS[name]
     e = layer_entry(env.layers, name)
     if not commit:
-        return harness("no restic commit (no backotter branch in BKO_GIT)")
-    rc, _, _ = env.io.sh(host, f"test \"$(cat /bkoscratch/bko-audit/src/restic-{commit[:12]}/.bko-src 2>/dev/null)\""
+        return harness(f"no {fork} commit (no backotter branch in BKO_GIT)")
+    rc, _, _ = env.io.sh(host, f"test \"$(cat /bkoscratch/bko-audit/src/{fork}-{commit[:12]}/.bko-src 2>/dev/null)\""
                                f" = {commit}")
-    if rc != 0:   # fork:restic didn't run here: the tree as fork-tests.sh ships it
+    if rc != 0:   # fork:FORK didn't run here: the tree as fork-tests.sh ships it
         from . import bko_git
         lib = os.path.join(env.checkout, "testvm", "audit", "audit-lib.sh")
-        rc2, text = env.io.local(["bash", "-c", 'source "$1" && ship_src "$2" restic "$3"', "_", lib,
-                                  f"m@{host}.local", commit], cwd=os.path.dirname(lib),
+        rc2, text = env.io.local(["bash", "-c", 'source "$1" && ship_src "$2" "$4" "$3"', "_", lib,
+                                  f"m@{host}.local", commit, fork], cwd=os.path.dirname(lib),
                                  env=dict(os.environ, BKO_GIT=getattr(env.ctx, "bko_git", None) or bko_git()),
                                  timeout=900)
         if rc2 != 0:
-            return harness(f"can't put restic {commit[:12]}'s tree on {host}: " + tail(text))
+            return harness(f"can't put {fork} {commit[:12]}'s tree on {host}: " + tail(text))
     out = env.out_dir(name, attempt)
-    cmd = (f"bash {_q(env.copy_path(host) + '/testvm/test2/gate/fork-root.sh')} --commit {commit} --out {_q(out)} "
+    cmd = (f"bash {_q(env.copy_path(host) + '/testvm/test2/gate/' + script)} --commit {commit} --out {_q(out)} "
            f"--ram {_q(env.ram_dir(name, attempt))}")
     tag = f"gate:{env.attempt_run(attempt)}:{name}"
     res = reserve_for(e, env.rows, "gate:" + name, host)
@@ -810,19 +926,19 @@ def run_fork_root(env, host, attempt, commit):
     if rc is None:
         return _finish(harness(why), host, out, t, tag, res)
     try:
-        with open(os.path.join(env.checkout, ROOT_LIST_PATH), encoding="utf-8") as f:
+        with open(os.path.join(env.checkout, list_path), encoding="utf-8") as f:
             listing = f.read()
     except OSError:
         listing = ""
     runs, _ = parse_root_list(listing)
-    names = ["build.tsv", "run.tsv", "skips.tsv", "skips.none", "cleanup.txt", "info.txt", "job.log"]
+    names = ["build.tsv", "run.tsv", "skips.tsv", "skips.none", "cleanup.txt", "info.txt", "job.log", *more]
     names += ["run-%s.log" % p.replace("/", "_") for p in sorted({p for p, _ in runs})]
     f = env.io.fetch(host, out, names)
     if rc != 0:
-        return _finish(harness(f"fork-root.sh exit {rc}: " + tail(f.get("job.log"))), host, out, t, tag, res)
-    o = fork_root_outcome(listing, f)
-    o.meta["commits"] = {"restic": commit}
-    o.meta["go"] = parse_kv(f.get("info.txt")).get("go")
+        return _finish(harness(f"{script} exit {rc}: " + tail(f.get("job.log"))), host, out, t, tag, res)
+    o = judge(listing, f)
+    o.meta["commits"] = {fork: commit}
+    o.meta[toolchain] = parse_kv(f.get("info.txt")).get(toolchain)
     return _finish(o, host, out, t, tag, res)
 
 
@@ -874,7 +990,7 @@ def rescue_versions(env, commits):
     """{rescue/PLAT/bko-rescue: (version, "")}: what each of the host's rescue-bin binaries must say,
     rescue/Cargo.toml's [package] version at its COMMIT (facts.rescue_bin.commits) in the run's
     checkout; a platform whose COMMIT git can't show has none (version_unchecked: a SKIP
-    with a note until RT13)."""
+    with a note)."""
     out, cache = {}, {}
     for plat, c in sorted((commits or {}).items()):
         if not c:
@@ -978,16 +1094,17 @@ def loop_prefix(run, kind, attempt=1):
     return f"bkog{mid}{kind[0]}" + ("" if attempt == 1 else str(attempt))
 
 
+NO_OLD_BUILD = "no older"   # a loop's note: SPEC3 2's old half is SKIP (loop.sh's old_build)
+
+
 def run_loop(env, kind, host, attempt):
     name = f"loop:{kind}"
     cell = f"gate:{name}@{host}"
     e = layer_entry(env.layers, name)
     out = env.out_dir(name, attempt)
     pfx = loop_prefix(env.run, kind, attempt)
-    old = "none" if env.set_name == "bko-bin" else "~/backotter-work/bko-bin"
     ev = {k: os.environ[k] for k in ("T2_LOOP_LINUX_FS", "T2_LOOP_SPARSE_FS", "IMG_GB", "BIG") if os.environ.get(k)}
-    cmd = (f"bash {_q(env.copy_path(host) + '/testvm/test2/gate/loop.sh')} {kind} --bin {_q(env.set_dir)} --out {_q(out)} --prefix {pfx} "
-           f"--old {'none' if old == 'none' else _q(old)}")
+    cmd = f"bash {_q(env.copy_path(host) + '/testvm/test2/gate/loop.sh')} {kind} --bin {_q(env.set_dir)} --out {_q(out)} --prefix {pfx}"
     d, mem = reserve_for(e, env.rows, cell)
     if kind == "sparse" and os.environ.get("IMG_GB") and d == float(base_reserve(e, cell)[0]):
         d = float(os.environ["IMG_GB"]) + 4   # contract 2.1: IMG_GB + 4 until a peak is logged
@@ -1006,8 +1123,13 @@ def run_loop(env, kind, host, attempt):
                 summary = None
         info = parse_kv(f.get("info.txt"))
         o = loop_outcome(summary, rc, info, f.get("run-all.out") or f.get("job.log", ""))
-        o.meta["loop"] = {"set": env.set_name, "old_bin": old, "linux_fs": info.get("linux_fs"),
+        # each tool's build under test, and the old one its snapshots were compared with (SHA256 PATH)
+        new, old = ({t: info.get(f"{w}_{t}") for t in ("restic", "rustic")} for w in ("new", "old"))
+        o.meta["loop"] = {"set": env.set_name, "new": new, "old": old, "linux_fs": info.get("linux_fs"),
                           "sparse_fs": info.get("sparse_fs")}
+        none = [f"{t}-bko" for t, b in old.items() if (b or "").startswith("none")]
+        if none:
+            o.note = f"{NO_OLD_BUILD} {', '.join(none)} on {host}: snapshot identity SKIP"
     cutdown = {k: v for k, v in ev.items() if k in ("T2_LOOP_LINUX_FS", "T2_LOOP_SPARSE_FS")}
     if cutdown:   # not the cell's whole check: its row can't make the cell current
         o.invalid = "a cut-down run (" + ", ".join(f"{k}={v}" for k, v in sorted(cutdown.items())) + \
@@ -1020,22 +1142,35 @@ def run_loop(env, kind, host, attempt):
 
 
 EARLY = "early.json"   # gate:selftest's attempt 1, run beside a composite's children (early_selftest)
+TESTS = "tests.jsonl"  # its unit tests, a line per file (T2_SELFTEST_TESTS: t2's UNIT_RUNNER)
+# t2 self-test's limit (s): it ends one that hangs, and is no verdict on a slow machine.  1800 was: over
+# that on Bigfoot (2026-12-22, two FAILs), 2963 s on a Mac at load 40 with 4 jobs (2026-12-24).
+# Past it, its output so far is kept, and says what still ran (t2's unit_tests, hostjob.HostIO.local).
+SELFTEST_S = 5400
 
 
 def selftest_results(checkout, d, io):
     """{suite: (rc, output)}: t2 self-test and drive.py --self-test from CHECKOUT, with roots
-    of their own under D (removed after: never this run's, never the defaults)."""
+    of their own under D (removed after: never this run's, never the defaults), and D's TESTS."""
     import shutil
     import tempfile
     os.makedirs(d, exist_ok=True)
     roots = tempfile.mkdtemp(prefix="roots-", dir=d)
     e = dict(os.environ, PYTHONDONTWRITEBYTECODE="1", T2_MAC_ROOT=os.path.join(roots, "mac"),
-             T2_HOST_ROOT=os.path.join(roots, "host"), T2_COPY_ROOT=os.path.join(roots, "copy"))
+             T2_HOST_ROOT=os.path.join(roots, "host"), T2_COPY_ROOT=os.path.join(roots, "copy"),
+             T2_SELFTEST_TESTS=os.path.join(d, TESTS))
+    open(e["T2_SELFTEST_TESTS"], "w").close()
     e.pop("T2_LEDGER", None)
     res = {}
     t2 = os.path.join(checkout, "testvm", "test2", "t2")
-    res["t2-self-test"] = (io.local([sys.executable, "-B", t2, "self-test"], cwd=checkout, env=e, timeout=1800)
+    t0 = time.monotonic()       # (HostIO.local's limit goes by this clock, which stands still in a Mac's sleep)
+    res["t2-self-test"] = (io.local([sys.executable, "-B", t2, "self-test"], cwd=checkout, env=e, timeout=SELFTEST_S)
                            if os.path.exists(t2) else (None, "no testvm/test2/t2"))
+    if res["t2-self-test"][0] == 124:       # what it hadn't done, on the line that says it timed out (HostIO.local's first)
+        limit = time.time() - (time.monotonic() - t0 - SELFTEST_S)      # its TERM came then or just after, never before
+        with open(e["T2_SELFTEST_TESTS"], encoding="utf-8", errors="replace") as f:
+            timed_out, _, text = res["t2-self-test"][1].partition("\n")
+            res["t2-self-test"] = (124, f"{timed_out}; {selftest_judge.cut_off(f.read(), limit)}\n{text}")
     drive = os.path.join(checkout, "testvm", "stictest1", "drive.py")
     res["drive-self-test"] = io.local([sys.executable, "-B", drive, "--self-test"], cwd=checkout, env=e, timeout=600)
     shutil.rmtree(roots, ignore_errors=True)
@@ -1100,7 +1235,13 @@ def run_selftest(env, attempt):
         env.log(f"gate:selftest: attempt 1 ran beside the children from {early.get('start')} ({early.get('wall_s')} s)")
     else:
         res = selftest_results(env.checkout, d, env.io)
-    o = selftest_outcome(res)
+    try:
+        with open(os.path.join(d, TESTS), encoding="utf-8", errors="replace") as f:
+            tests = selftest_judge.records(f.read())
+    except OSError:
+        tests = []
+    o = selftest_judge.tell(selftest_outcome(res), res, tests)
+    o.meta["controller"] = selftest_judge.controller()
     o.wall_s = int(early["wall_s"]) if early else int(time.time() - t0)
     if early and early.get("start"):
         o.start = early["start"]
@@ -1238,6 +1379,14 @@ def append_row(env, host, row):
 
 # --- one layer, with its rerun -------------------------------------------------------------
 
+def told(note, extra):
+    """What the report's line says first of a result, from its row's NOTE and EXTRA: that gate:holt's
+    ignored and skipped tests aren't its last PASS's (gate_judge_holt's .say), then a note that names
+    an unaccepted plan diff (R23), no older build to compare with, or a self-test's unusual skips."""
+    first = ("plan diff not yet accepted", "unproven golden plans", NO_OLD_BUILD, selftest_judge.UNUSUAL)
+    return [x for x in ((extra or {}).get("say"), note if (note or "").startswith(first) else None) if x]
+
+
 def run_one(env, cell, attempt_fn):
     """CELL's attempts (ATTEMPT_FN(n) -> Outcome; a second on FAIL or HARNESS), each
     measured and written.  Its RunResult cell entry."""
@@ -1248,7 +1397,7 @@ def run_one(env, cell, attempt_fn):
     planned = None
     if pc is not None:
         planned = (getattr(pc, "keys", None) or {}).get(host) or getattr(pc, "key", None)
-    ids, first, prev, o = [], None, None, None
+    ids, first, first_fails, prev, o = [], None, [], None, None
     lost, row, host_lost = 0, None, None
     for a in (1, 2):
         start = utc_now()
@@ -1259,8 +1408,10 @@ def run_one(env, cell, attempt_fn):
         except Exception as ex:   # noqa: BLE001 - the layer's code failing is a harness result
             o = harness(f"{type(ex).__name__}: {ex}")
         start = o.start or start   # the fork layers ran before run_one: their own start
+        if getattr(o, "say", None):
+            o.extra["say"] = o.say     # (told: a run that takes this row says it too)
         if a == 2 and first == "FAIL" and o.verdict == "PASS":
-            o.verdict = "FLAKY-FAIL"
+            o.verdict, o.fails = "FLAKY-FAIL", first_fails
             o.note = cut("passed on the rerun after a FAIL: flaky" + (f"; {o.note}" if o.note else ""), 1000)
         m = measure(env, host, cell, measure_opts(env, cell, o.meta.get("commits")))
         made = built_since(cell, o, m, planned, (env.facts.get(host) or {}).get("holt_bins"))
@@ -1277,7 +1428,7 @@ def run_one(env, cell, attempt_fn):
             prev = rid[0]
         env.log(f"{cell} on {host}: attempt {a} {o.verdict}" + (f": {o.fails[0]}" if o.fails else ""))
         if a == 1:
-            first = o.verdict
+            first, first_fails = o.verdict, list(o.fails or [])
         # its host went away under it (the host rule, run.HostWatch): host-lost; a slow layer's
         # starts no stop, and attempt 2 waits for the host to be back (and settled)
         host_lost = layer_host_lost(env, cell, host, start, o) if o.verdict == "HARNESS" else None
@@ -1299,8 +1450,7 @@ def run_one(env, cell, attempt_fn):
             env.log(f"{cell}: no rerun: attempt {a}'s job may still run")
             break
     name, _ = split_cell(cell)
-    if o.note and o.note.startswith(("plan diff not yet accepted", "unproven golden plans")):
-        reasons = [o.note] + reasons   # R23: the report names the unaccepted plan diff
+    reasons = told(o.note, o.extra) + reasons
     cls = {"PASS": "pass", "FLAKY-FAIL": "fail", "FAIL": "fail", "HARNESS": "harness"}.get(o.verdict, "lost")
     if lost:   # the ledger doesn't hold what this entry says: the cell stays due, and the run says so
         cls = "lost"
@@ -1550,8 +1700,8 @@ def run_layers(ctx, names, part=None, plan=None, env=None, io=None, log=None, on
                         done = run_fork_cells(env, forks, commits)
                 results.append(done[c])
                 continue
-            if name == "fork-root:restic" and "restic" not in commits:
-                commits.update(fork_commits(env, ["restic"]))
+            if name in FORK_SCRIPTS and FORK_SCRIPTS[name][0] not in commits:
+                commits.update(fork_commits(env, [FORK_SCRIPTS[name][0]]))
             results.append(guarded(lambda c=c: locked(env, c, lambda c=c: run_cell(env, c, commits)), c))
     # (a slow layer whose host went away under it, host-lost, starts no stop: the guests beside it
     # aren't its; it still didn't pass.  A fast one still keeps its family's guests from starting)
@@ -1575,145 +1725,143 @@ def not_started(env, cell):
             "plan_diff": None}
 
 
+# Another run's PASS, taken as a layer starts.
 ADOPT_ENV = "T2_GATE_ADOPT"
+OWN_ONLY = ("failed", "new", "pass-uncommitted")   # what only a PASS of the cell's own host answers
 
 
 def adopt_enabled():
-    """Adopt-after-wait is opt-in: T2_GATE_ADOPT=1.  Off, locked() is the lock alone."""
-    return os.environ.get(ADOPT_ENV) == "1"
+    """T2_GATE_ADOPT=0: every due layer runs, whatever another run has passed since the plan."""
+    return os.environ.get(ADOPT_ENV) != "0"
+
+
+def taken_from(env, cell):
+    """(KEY, HOSTS): a PASS another run gets after this run's plan was made may stand for CELL when it
+    is at KEY (a class_key: CELL's as planned) and ran on one of HOSTS, CELL's own host or, for a
+    layer one host of a class runs, any of the class (class_hosts; its own alone for a rule in
+    OWN_ONLY).  (None, ()): CELL runs whatever passed (a fresh word's, no plan, T2_GATE_ADOPT=0;
+    a self-test whose attempt 1 ran beside the composite's children: its result is this run's)."""
+    name, at = split_cell(cell)
+    pc = env.plan_cell(cell)
+    rule = getattr(pc, "rule", None) or ""
+    if not adopt_enabled() or not (rule in OWN_ONLY or rule.startswith("changed:")) \
+            or (name == "selftest" and os.path.exists(os.path.join(env.mac_root, "runs", env.run, "gate", "selftest", EARLY))):
+        return None, ()
+    host = env.host_for(cell)
+    inp = (getattr(pc, "inp", None) or {}).get(host)
+    if not inp:
+        return None, ()
+    others = () if rule in OWN_ONLY else class_hosts(entry_or_empty(env.layers, name), at)
+    return class_key(cell, inp), others or (host,)
 
 
 def locked(env, cell, fn):
-    """FN()'s entry for CELL, run under its LayerLock, or the entry of another run's PASS taken for it:
-    its class's (class_passed), and, opted in, the one it waited for (adopt_after_wait)."""
-    key = shared_key(env, cell)
-    if key is None:
-        return locked_cell(env, cell, fn)
+    """FN()'s entry for CELL, run under its LayerLock, or the entry of another run's PASS taken for it
+    once the lock is held (passed_since)."""
+    key, hosts = taken_from(env, cell)
 
     def take_or_run():
-        return class_passed(env, cell, key) or fn()
-    if getattr(env.plan_cell(cell), "rule", None) == "failed":   # (its own host's rerun: it waits for no other's)
-        return locked_cell(env, cell, take_or_run)
-    name, host = split_cell(cell)
-    # one run of it at a time at this key, on whichever host of the class
-    with LayerLock(env, f"gate:{name}@{host_class(host)}-{key[:12]}"):
-        return locked_cell(env, cell, take_or_run)
-
-
-def locked_cell(env, cell, fn):
-    if not adopt_enabled():
         with LayerLock(env, cell):
-            return fn()
-    with LayerLock(env, cell) as lk:
-        if lk.waited_from:
-            e = adopt_after_wait(env, cell, lk.waited_from)
-            if e is not None:
-                return e
-        return fn()
-
-
-def shared_key(env, cell):
-    """CELL's class_key as planned, when a PASS its class has had since the plan was made may stand for
-    it: a layer one host of a class runs (class_hosts), due since its inputs changed or for a rerun.
-    None: it runs whatever passed meanwhile (a fresh word's cell, a host that never passed the layer,
-    a file changed that no spec names, no plan)."""
+            return passed_since(env, cell, key, hosts) or fn()
+    if len(hosts) < 2:
+        return take_or_run()
     name, host = split_cell(cell)
-    pc = env.plan_cell(cell)
-    rule = getattr(pc, "rule", None) or ""
-    inp = (getattr(pc, "inp", None) or {}).get(host)
-    if not inp or not class_hosts(entry_or_empty(env.layers, name), host):
-        return None
-    if rule != "failed" and (not rule.startswith("changed:") or rule == "changed:unmapped"):
-        return None
-    return class_key(cell, inp)
+    # one run of it at a time at this key, on whichever host of the class, of those whose PASS this one
+    # could take (adoptable): another tree's or set's isn't waited for
+    test = "-".join(x for x in (key[:12], env.copy_id, tested_set(env, name)) if x)
+    with LayerLock(env, f"gate:{name}@{host_class(host)}-{test}"):
+        return take_or_run()
 
 
-def class_passed(env, cell, key):
-    """CELL's entry from a PASS at KEY that another run got since this run's plan was made, on any host of its
-    class (class_pass over the ledgers of those with a copy of this run, read now), outcome adopted; a
-    failed cell's only from its own host, whose rerun it is.  None: it runs, as when a ledger can't be read."""
-    name, host = split_cell(cell)
-    known = {r.get("id") for r in env.rows}
-    cells = {f"gate:{name}@{h}": h for h in class_hosts(entry_or_empty(env.layers, name), host)}
-    rows = [r for r in env.rows if r.get("cell") in cells]
-    for c, h in cells.items():
-        if not env.copy.get(h):
-            continue   # (not one of this run's hosts: what the plan knew of it)
-        newest = parse_utc(max((str(r.get("t") or "") for r in env.rows if r.get("host") == h), default=""))
-        got, _ = rows_since(env, h, c, utc_now(newest - 600) if newest else "")
-        if got is None:
-            env.log(f"{cell}: {h}'s ledger can't be read: it runs here")
+def tested_set(env, name):
+    """The set of binaries this run tests in layer NAME, or None: the layer tests none."""
+    return env.set_name if entry_or_empty(env.layers, name).get("bins") else None
+
+
+def adoptable(r, tree, set_name, run):
+    """Whether PASS row R is of the test this run (RUN) would do on TREE, its copy on R's host (tree_info):
+    another run's, from the same commit and dirty files (both known: tree_info's None, a copy whose
+    stamps don't say it is clean, is like no other), on SET_NAME (None: the layer tests no set)."""
+    commit, dirty = (tree or {}).get("commit"), (tree or {}).get("dirty")
+    return (r.get("run") != run and bool(commit) and r.get("commit") == commit
+            and isinstance(dirty, dict) and r.get("dirty") == dirty
+            and (set_name is None or (r.get("meta") or {}).get("set") == set_name))
+
+
+def passed_since(env, cell, key, hosts):
+    """CELL's entry, outcome adopted, from the newest PASS another run has got since this run's plan was
+    made (taken_from's KEY and HOSTS, whose ledgers are read now) of the test this run would do
+    (adoptable), no failure at KEY hidden by it (class_pass), on whichever host: with a PASS to take,
+    other_hosts are asked for theirs.  None: CELL runs, as when a host asked can't answer (it may
+    have a failure)."""
+    if key is None:
+        return None
+    name, at = split_cell(cell)
+    known, set_name = {r.get("id") for r in env.rows}, tested_set(env, name)
+    mine, others = ({h: f"gate:{name}@{h}" if at else cell for h in hs} for hs in (hosts, other_hosts(env, cell, hosts)))
+    rows, trees, r = [r for r in env.rows if r.get("cell") in (*mine.values(), *others.values())], {}, None
+    for asked in (mine, others):
+        for h, (got, tree) in rows_now(env, asked).items():
+            if got is None:
+                env.log(f"{cell}: {h}'s ledger can't be read: it runs here")
+                return None
+            rows += [r for r in got if r.get("id") not in known]
+            trees[h] = tree
+        r = class_pass(cell, key, rows, lambda r: r.get("id") not in known and r.get("host") in mine
+                       and adoptable(r, trees.get(r.get("host")), set_name, env.run))
+        if r is None:
             return None
-        rows += [r for r in got if r.get("id") not in known]
-    pc = env.plan_cell(cell)
-    own = getattr(pc, "rule", None) == "failed"
-    r = class_pass(cell, key, rows, lambda r: r.get("committed") is True and r.get("id") not in known
-                   and (r.get("cell") == cell or not own))
-    if r is None:
-        return None
     env.log(f"{cell}: {r.get('host')} passed it at this key since the plan ({r.get('id')}, run {r.get('run')}): not run again")
     return adopted(env, cell, r, f"{r.get('host')}'s PASS stands: {r.get('id')}, run {r.get('run')}'s, since the plan")
 
 
-def adoptable(rows, cell, host, tree, planned, set_name, since, run=None):
-    """The newest of ROWS that a run which waited for CELL's lock since SINCE may take as its
-    own: a valid gate run row of CELL on HOST, verdict PASS, written since SINCE by another
-    run (not RUN), from the commit and dirty files of TREE (this run's copy there: tree_info),
-    for SET_NAME, its key PLANNED.  None when there is none (or no commit, no planned key, or
-    TREE's dirty files not known: tree_info's None for a copy whose stamps don't say it is
-    clean, which two unknown trees never count as alike)."""
-    commit = (tree or {}).get("commit")
-    dirty = (tree or {}).get("dirty")
-    if not commit or not planned or not isinstance(dirty, dict):
-        return None
-    ok = [r for r in rows or () if isinstance(r, dict) and r.get("cell") == cell and r.get("host") == host
-          and r.get("family") == "gate" and r.get("kind") == "run" and r.get("verdict") == "PASS"
-          and r.get("valid") is True and r.get("commit") == commit
-          and isinstance(r.get("dirty"), dict) and r.get("dirty") == dirty
-          and r.get("key") == planned and (r.get("meta") or {}).get("set") == set_name
-          and str(r.get("t") or "") >= since and (run is None or r.get("run") != run)]
-    return max(ok, key=lambda r: (str(r.get("t") or ""), str(r.get("id") or ""))) if ok else None
+def other_hosts(env, cell, hosts):
+    """The hosts but HOSTS (taken_from's) whose failure of CELL's layer counts for CELL: the rest of the
+    class, for a layer one host of a class runs (class_hosts), due by a rule in OWN_ONLY; any host of the
+    table that is of its host's architecture, for a layer without @HOST: it runs wherever a run's plan
+    places it."""
+    name, at = split_cell(cell)
+    if "mac" in hosts:
+        return ()
+    may = class_hosts(entry_or_empty(env.layers, name), at) if at else hosts_table.names(arch=hosts_table.host_arch(hosts[0]))
+    return tuple(h for h in may if h not in hosts)
+
+
+def rows_now(env, cells):
+    """{host: rows_since()'s answer} for CELLS, {host: the cell to ask it for}: all asked at once, each
+    from a little before what the plan knew of it."""
+    out = {h: (None, None) for h in cells}
+
+    def ask(h):
+        newest = parse_utc(max((str(r.get("t") or "") for r in env.rows if r.get("host") == h), default=""))
+        out[h] = rows_since(env, h, cells[h], utc_now(newest - 600) if newest else "")
+    ths = [threading.Thread(target=ask, args=(h,)) for h in cells]
+    for th in ths:
+        th.start()
+    for th in ths:
+        th.join()
+    return out
 
 
 def rows_since(env, host, cell, since):
     """(rows of CELL in HOST's ledger written since SINCE, this run's tree there), read now
-    (the Mac's mac.jsonl, and its Mac tree or checkout, for mac); (None, None) when they can't be read."""
-    if host == "mac":
-        from . import ledger, mac_ledger_file
-        try:
+    (the Mac's mac.jsonl, and its Mac tree or checkout, for mac); (None, None) when they can't be read.
+    The tree is None on a host with no copy of it, so that no run of it has run there.  One that isn't
+    this run's may have another run's: a tree's copy is at one path on every host (copies.py:
+    COPY_ROOT/ID)."""
+    from . import ledger, mac_ledger_file
+    try:
+        if host == "mac":
             mf = env.mac_fields()
             rows = [r for r in ledger.read(mac_ledger_file()).rows
                     if r.get("cell") == cell and str(r.get("t") or "") >= since]
             return rows, {"commit": mf["commit"], "dirty": mf["dirty"]}
-        except Exception:   # noqa: BLE001 - nothing adopted: the layer runs
-            return None, None
-    data = {"test2": env.copy_path(host).rstrip("/") + "/testvm/test2", "rows_of": {"cell": cell, "since": since},
-            "env": _host_env(env)}
-    try:
-        r = env.io.script(host, HOST_SCRIPT, data, timeout=120)
+        copy = env.copy.get(host) or next(p for p in env.copy.values() if p)
+        data = {"copy": copy, "rows_of": {"cell": cell, "since": since}, "env": _host_env(env)}
+        r = env.io.script(host, ROWS_SCRIPT, data, timeout=ROWS_S)
+        return [x for x in (ledger.parse_line(x.encode()) for x in r["lines"]) if x], r["tree"]
     except Exception:   # noqa: BLE001 - nothing adopted: the layer runs
         return None, None
-    return r.get("rows_of"), r.get("tree")
-
-
-def adopt_after_wait(env, cell, since):
-    """CELL's entry from the row another run wrote while this one waited for its lock
-    (adoptable()), outcome adopted; None: run it."""
-    host = env.host_for(cell)
-    pc = env.plan_cell(cell)
-    if pc is None:
-        return None
-    planned = (getattr(pc, "keys", None) or {}).get(host) or getattr(pc, "key", None)
-    if not planned:
-        return None
-    rows, tree = rows_since(env, host, cell, since)
-    r = adoptable(rows, cell, host, tree, planned, env.set_name, since, env.run)
-    if r is None:
-        env.log(f"{cell} on {host}: nothing to adopt from the run it waited for: it runs here")
-        return None
-    env.log(f"{cell} on {host}: adopted {r.get('id')}, run {r.get('run')}'s PASS")
-    return adopted(env, cell, r, f"adopted {r.get('id')}: run {r.get('run')} passed it on {host} while this run waited, "
-                                 f"same commit and key")
 
 
 def adopted(env, cell, r, why):
@@ -1721,10 +1869,8 @@ def adopted(env, cell, r, why):
     written, and its host is the one that ran it."""
     name, _ = split_cell(cell)
     pc = env.plan_cell(cell)
-    reasons = [cut(why)] + list(getattr(pc, "reasons", None) or [])
     note = r.get("note")
-    if note and note.startswith(("plan diff not yet accepted", "unproven golden plans")):
-        reasons = [note] + reasons
+    reasons = told(note, r.get("extra")) + [cut(why)] + list(getattr(pc, "reasons", None) or [])
     return {"cell": cell, "outcome": "adopted", "rule": getattr(pc, "rule", None) or "fresh:names",
             "reasons": reasons[:20], "rows": [r.get("id")],
             "verdict": "PASS", "class": "pass", "unwritten": 0, "valid": True, "gm": 0.0, "wall_s": 0, "gb": None,
@@ -1740,9 +1886,11 @@ def run_cell(env, cell, commits=None):
         fn = lambda a: run_holt(env, host, a)
     elif name == "rescue":
         fn = lambda a: run_rescue(env, host, a)
-    elif name == "fork-root:restic":
-        fn = lambda a: run_fork_root(env, host, a, (commits or {}).get("restic") or
-                                     fork_commits(env, ["restic"]).get("restic"))
+    elif name == "holt-root":
+        fn = lambda a: run_holt_root(env, host, a)
+    elif name in FORK_SCRIPTS:
+        fork = FORK_SCRIPTS[name][0]
+        fn = lambda a: run_fork_script(env, host, a, (commits or {}).get(fork) or fork_commits(env, [fork]).get(fork), name)
     elif name.startswith("bin:"):
         fn = lambda a: run_bin(env, name[4:], host, a)
     elif name.startswith("loop:"):
@@ -1755,18 +1903,20 @@ def run_cell(env, cell, commits=None):
 
 
 def run_fork_cells(env, cells, commits):
-    """The fork layers: one fork-tests.sh per host and attempt; the layers that FAIL (or
-    don't finish) run again together as attempt 2.  {cell: entry}."""
-    names = [split_cell(c)[0][5:] for c in cells]
+    """The fork layers: one fork-tests.sh per host and attempt, for those no other run has passed since
+    the plan (passed_since); the layers that FAIL (or don't finish) run again together as
+    attempt 2.  {cell: entry}."""
     locks = [LayerLock(env, c) for c in cells]
     for lk in locks:
         lk.__enter__()
     try:
-        first = run_forks(env, names, 1, commits)
+        out = {c: passed_since(env, c, *taken_from(env, c)) for c in cells}
+        left = [c for c in cells if out[c] is None]
+        names = [split_cell(c)[0][5:] for c in left]
+        first = run_forks(env, names, 1, commits) if left else {}
         again = [n for n in names if first[n].verdict in ("FAIL", "HARNESS") and not first[n].still_running]
         second = run_forks(env, again, 2, commits) if again else {}
-        out = {}
-        for c, n in zip(cells, names):
+        for c, n in zip(left, names):
             seq = iter([first[n]] + ([second[n]] if n in second else []))
             out[c] = run_one(env, c, lambda a, seq=seq: next(seq, None) or harness("no second fork-tests.sh run"))
         return out

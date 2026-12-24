@@ -45,9 +45,15 @@ pub(super) fn mbr_disk(fs: &[u8]) -> Vec<u8> {
 /// The machine: GRUB in sda's MBR, / ext4 on sda1.  FSTAB and MOUNTS are
 /// the lines for what a test adds.
 pub(super) fn machine(name: &str, fstab: &str, mounts: &str) -> Tree {
+    with_sda(name, fstab, mounts, 72 * MIB)
+}
+
+/// `machine` with an image of LEN bytes for its 72 MiB sda, all zero past
+/// them: quicker to write.
+pub(super) fn with_sda(name: &str, fstab: &str, mounts: &str, len: usize) -> Tree {
     let t = Tree::new(name);
     t.debian13();
-    let mut img = vec![0u8; 72 * MIB];
+    let mut img = vec![0u8; len];
     img[..512].copy_from_slice(&grub::grub2_boot_img(1));
     img[440..444].copy_from_slice(&0x5eed_0001u32.to_le_bytes());
     put(&mut img, 1, &grub::grub2_diskboot_img());
@@ -56,6 +62,7 @@ pub(super) fn machine(name: &str, fstab: &str, mounts: &str) -> Tree {
     let root = uuid(0x11);
     t.disk("sda", "8:0", &img, 512)
         .partition("sda", "sda1", "8:1", 1, START, SECTORS, &img)
+        .file("/sys/block/sda/size", format!("{}\n", 72 * MIB / 512))
         .file(
             "/run/udev/data/b8:0",
             "S:disk/by-path/pci-0000:00:04.0\nE:ID_PATH=pci-0000:00:04.0\nE:ID_PART_TABLE_TYPE=dos\n",

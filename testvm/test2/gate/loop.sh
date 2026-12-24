@@ -15,11 +15,17 @@
 #                 PLATFORM/STEP.log)
 #   --prefix PFX  run-all.sh's RUN_PREFIX (bko + letters or digits): pools,
 #                 mount points, images and /mnt/bko-ram/PFX-* are this run's
-#   --old DIR     OLD_BIN, the set before (SPEC3 2's identity), or none (default)
+#   --old DIR     the old builds that SPEC3 2's snapshot identity compares with,
+#                 DIR/linux/restic-bko and rustic-bko; none: no old build.
+#                 Default: old_build's, each tool's newest on this host from
+#                 before the one under test, whose bytes are others
 #
 # What it sets: RT_RAM=1 (never 0), PYTHONDONTWRITEBYTECODE=1, RUN_PREFIX,
 # HOST_JOBS=2 (linux; run-all.sh's JOBS_CAP makes it 1 on a small host,
-# copland or cage) or SPARSE_JOBS=1 (sparse), OLD_BIN, and
+# copland or cage) or SPARSE_JOBS=1 (sparse), TORTURE_BIG_MB=128 (linux on a
+# small host; info.txt's torture_big_mb), OLD_BIN (--out's old/, links to the
+# old builds; a tool with none: NO_OLD_RESTIC or NO_OLD_RUSTIC, whose checks
+# are SKIP rows; info.txt's new_TOOL and old_TOOL have the sha256 of each), and
 # EXPECT_RESTIC_COMMIT, EXPECT_RUSTIC_COMMIT, EXPECT_RUSTIC_CORE_COMMIT from
 # the set's linux commit files.  run-all.sh's LOG_DIR is /mnt/bko-ram/PFX-log,
 # inside the reservation, and goes to --out at the end.  LINUX_FS and
@@ -47,7 +53,7 @@ here=$(cd "$(dirname "$0")" && pwd)
 die() { echo "loop: $*" >&2; exit 2; }
 kind=${1:-}; shift || true
 case $kind in linux|sparse) ;; *) die "usage: loop.sh linux|sparse --bin DIR --out DIR --prefix PFX [--old DIR|none]" ;; esac
-bin="" out="" pfx="" old=none
+bin="" out="" pfx="" old=""
 while [[ $# -gt 0 ]]; do
     case $1 in
         --bin) bin=${2:-}; shift 2 ;;
@@ -60,7 +66,7 @@ done
 [[ -d $bin ]] || die "no --bin directory ${bin:-(none)}"
 [[ -n $out ]] || die "no --out DIR"
 [[ $pfx =~ ^bko[a-z0-9]+$ ]] || die "--prefix must be bko followed by letters or digits"
-[[ $old == none || -d $old ]] || die "no --old directory $old"
+[[ -z $old || $old == none || -d $old ]] || die "no --old directory $old"
 mountpoint -q /mnt/bko-ram || die "no /mnt/bko-ram (RAM only)"
 sudo -n true 2>/dev/null || die "needs sudo -n (run-all.sh's root steps)"
 runall=$(cd "$here/../../compare" 2>/dev/null && pwd)/run-all.sh
@@ -88,9 +94,46 @@ los=linux; [[ $(uname -m) != aarch64 ]] || los=linux-arm64
 rc_commit=$(first "$bin/$los/restic-commit") ru_commit=$(first "$bin/$los/rustic-commit")
 core_commit=$(sed -n 's/^rustic_core \([0-9a-f]*\).*/\1/p' "$bin/$los/rustic-commit" 2>/dev/null | head -n 1)
 [[ -n $rc_commit && -n $ru_commit && -n $core_commit ]] || die "no commits in $bin/$los/restic-commit, rustic-commit"
+# The newest build of TOOL (restic, rustic) on this host from before the one under
+# test: of the sets bko-bin has been (bko-bin, bko-bin.prev-*), whose snapshots are
+# in use, else of the rounds (round*/bin), as only Chopin keeps a bko-bin.prev-*.
+# A copy of the one under test is none, nor is a file newer than this host's first
+# copy of it, nor one that doesn't run here.
+old_build() {
+    local rel=$los/$1-bko work=${BKO_WORK:-$HOME/backotter-work} v=version first f t was
+    local found=()
+    [[ $1 == restic ]] || v=--version
+    first=$(stat -Lc %Y "$bin/$rel") || return
+    for f in "$work/bko-bin/$rel" "$work"/bko-bin.prev-*/"$rel" "$work"/round*/bin/"$rel"; do
+        [[ -s $f && -x $f ]] && t=$(stat -Lc %Y "$f") || continue
+        if cmp -s "$f" "$bin/$rel"; then
+            ((t >= first)) || first=$t
+        else
+            was=0; [[ $f != "$work"/bko-bin* ]] || was=1
+            found+=("$was $t $f")
+        fi
+    done
+    while read -r was t f; do
+        if [[ -n $f ]] && ((t < first)) && timeout 30 "$f" "$v" >/dev/null 2>&1 </dev/null; then echo "$f"; return; fi
+    done < <(printf '%s\n' "${found[@]}" | sort -k1,1nr -k2,2nr)
+}
+sum() { sha256sum <"$1" | cut -d' ' -f1; }
 
 mkdir -p "$out" "$log" || die "can't make $out or $log"
 rm -f "$out/info.txt" "$out/run-all.out"
+rm -rf "$out/old"
+builds=() no_old=()
+for t in restic rustic; do
+    o="" why="no earlier $t-bko on $(hostname -s)"
+    case $old in
+        "") o=$(old_build "$t") ;;
+        none) why="--old none" ;;
+        *) o=$(cd "$old" && pwd)/$los/$t-bko; [[ -s $o ]] || die "no $o" ;;
+    esac
+    builds+=("new_$t=$(sum "$bin/$los/$t-bko")" "old_$t=$([[ -n $o ]] && echo "$(sum "$o") $o" || echo "none: $why")")
+    mkdir -p "$out/old/$los"
+    if [[ -n $o ]]; then ln -s "$o" "$out/old/$los/$t-bko"; else no_old+=("NO_OLD_${t^^}=$why"); fi
+done
 sampler=""
 cleanup() {
     trap '' INT TERM HUP     # the stop's second signal must not cut this short
@@ -125,10 +168,15 @@ trap 'trap "" INT TERM HUP; exit 130' INT TERM HUP
   done ) &
 sampler=$!
 
-env=(RT_RAM=1 PYTHONDONTWRITEBYTECODE=1 RUN_PREFIX="$pfx" OLD_BIN="$old"
+env=(RT_RAM=1 PYTHONDONTWRITEBYTECODE=1 RUN_PREFIX="$pfx" OLD_BIN="$out/old" "${no_old[@]}"
      EXPECT_RESTIC_COMMIT="$rc_commit" EXPECT_RUSTIC_COMMIT="$ru_commit" EXPECT_RUSTIC_CORE_COMMIT="$core_commit")
 if [[ $kind == linux ]]; then
     env+=(HOST_JOBS=2)
+    # torture.sh's big-random: 1 GiB on the big hosts, whose shares hold every
+    # file system between them, 128 MiB on a small one, whose share repeats theirs.
+    big_mb=1024
+    [[ $(python3 -I -B "$here/../t2lib/hosts.py" get "$(hostname -s)" class 2>/dev/null) != small ]] || big_mb=128
+    env+=(TORTURE_BIG_MB="$big_mb")
     [[ -z ${T2_LOOP_LINUX_FS:-} ]] || env+=(LINUX_FS="$T2_LOOP_LINUX_FS")
 else
     env+=(SPARSE_JOBS=1)
@@ -140,11 +188,12 @@ fi
     echo "kind=$kind"
     echo "prefix=$pfx"
     echo "bin=$bin"
-    echo "old_bin=$old"
+    printf '%s\n' "${builds[@]}"
     echo "copy=$copy"
     echo "host=$(hostname -s)"
     echo "linux_fs=${T2_LOOP_LINUX_FS:-default}"
     echo "sparse_fs=${T2_LOOP_SPARSE_FS:-default}"
+    [[ $kind != linux ]] || echo "torture_big_mb=$big_mb"
     [[ $kind != sparse ]] || echo "reserve_gib=${res:-none}"
     echo "start=$(date -u '+%Y-%m-%dT%H:%M:%SZ')"
 } >"$out/info.txt"

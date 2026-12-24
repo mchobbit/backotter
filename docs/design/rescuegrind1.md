@@ -59,11 +59,11 @@ makes is judged by `judge.py` and `fsmeta.py`.
 
 | # | Fact | Cite |
 |---|---|---|
-| 2.1 | `img-one.sh [--refresh-from PARENT] PLATFORM` builds the release image into `images/P/` and a `--test` copy into `images/P/test/`, moving the old set to `prev-STAMP` | stick/img-one.sh:2-8 |
+| 2.1 | `img-one.sh [--refresh-from PARENT] PLATFORM` builds the release image into `images/P/` and its test copy into `images/P/test/`, moving the old set to `prev-STAMP`. Since 2026-12-23 the copy is made from the release image, or on Linux packed from the same layer with `--test`, and the two are held to be one build (img-speed.md C2) | stick/img-one.sh:2-12 |
 | 2.2 | Its paths come from the environment: `BKO_WORK`, `BKO_IMG_DIR` (default `BKO_WORK/images`), `S` (the stick/ to build with), `BKO_HOLT_BIN`, `BKO_RESCUE_BIN`. It refuses a test `T2_HOST_ROOT` with the real images dir | stick/img-one.sh:27-33, :105-111 |
 | 2.3 | A build holds `images/.lock-PLATFORM`; the FreeBSD builder's `.vm-update.lock` is held while it runs | stick/img-one.sh:35-36, :78-82 |
 | 2.4 | `--test` makes the serial-console entry the default, 3 s timeout | stick/make-img.sh:72 |
-| 2.5 | Measured on Chopin: release builds 1.1-7.3 min, test builds 0.1-7.7 min, boot tests 0.8-3.0 min a platform; compression 37 of 93 image-minutes. illumos full build 18-22 min elsewhere. Refresh units with boot tests 2.8-6.8 min | docs/design/img-speed.md:130-145, :719-722, :830-832 |
+| 2.5 | Measured on Chopin: release builds 1.1-7.3 min, test builds 0.1-7.7 min (since 2026-12-23 only Linux's, 0.1), boot tests 0.8-3.0 min a platform; compression 37 of 93 image-minutes. illumos full build 18-22 min elsewhere. Refresh units with boot tests 2.8-6.8 min | docs/design/img-speed.md:130-145, :719-722, :830-832 |
 | 2.6 | Every platform's build.sh has a refresh. A refresh swaps only binaries, the marker and id sites, against a parent of the same base within the OS cadence; anything else needs a full build | stick/img-one.sh:10-26; stick/*/build.sh `refresh)` |
 | 2.7 | Builds are not byte-reproducible. `img-digest.sh` gives input digests (base, bins, tests), not output bytes | img-speed.md:828-829, :2290; stick/img-digest.sh:2-5 |
 | 2.8 | ImgTest2 modes: linux bios, uefi, uefi-secureboot, cdrom, uefi-toram, uefi-toram-repo; the other six bios and uefi. img-one's own boot tests run 8 Linux modes (adds uefi-2stick, bios-2stick) | testvm/test2/img/spec.json:29-38; img-one.sh:96-97 |
@@ -175,9 +175,9 @@ classes.json widens `holt.img_panel`; no holt cell keys on classes.json.
 ### 4.3 L3: stick flows (Linux first)
 
 The stick tools ship on the Linux image only (2.23).
-- `stick-backup-qemu.py` Q1-Q42 on the grind image: backup at boot, restore
+- `stick-backup-qemu.py` Q1-Q44 on the grind image: backup at boot, restore
   at boot, the config partition, wrong password, stick pulled mid-backup,
-  the stacks and degraded cases (Q35-Q42).
+  the stacks and degraded cases (Q35-Q42) and raw volumes (Q43, Q44).
 - stick-stacks' round trips (stick-stacks.md "Tests"): LUKS+LVM, LVM, btrfs,
   md, debian13-stack, ZFS; degraded arrays and pools; a `blkdebug` member
   ending PARTIAL.
@@ -557,7 +557,9 @@ builder in it fails the grind build, done.exit 1, and the grind's old set
 is in prev-STAMP); `fanout` needs ssh from host to host, as img-xcopy.sh
 always did; rescue-bin stays empty unless `--rescue-build` names a build,
 and since 2026-12-14 (every image carries bko-rescue) img-one.sh then
-builds nothing: a grind world needs `--rescue-build`.
+builds nothing: a grind world needs `--rescue-build`, and since 2026-12-22
+builds of `--commit` itself, a Linux one with its tests passed among them
+(img-refresh-rescue.sh reads each `bko-rescue.built`).
 
 **The deferred farm proof** (the user's; in a window with no farm-wide run,
 the claim free or its holder's OK, and no real image build, round or
@@ -1175,7 +1177,7 @@ only; no host touched.
   `rg l3 P` refuses the other six (D2: when their images carry the tools).
 - **Parts** (`--parts`, default all three):
   - `stick`: the tree's `stick-backup-qemu.py` on the grind test image,
-    cases Q1-Q42 (its `ALL` and `STACK_CASES`, held to the script's own lists
+    cases Q1-Q44 (its `ALL` and `STACK_CASES`, held to the script's own lists
     by a test; its order puts Q5, Q21-Q26 early, CLAUDE.md:107-108), guests
     `vms/ubuntu26-uefi` and `vms/ubuntu26-luks`. Q18's other image is the
     farm's current Linux test image, copied into the RAM dir (sha256

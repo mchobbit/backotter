@@ -1,15 +1,15 @@
 --- a/holt/src/load/exec.rs
 +++ b/holt/src/load/exec.rs
-@@ -99,6 +99,8 @@
-     let feeder = feed(c, &mut child);
-     let read = |p: Option<Box<dyn Read + Send>>| {
-         std::thread::spawn(move || {
+@@ -71,6 +71,8 @@
+     }
+     let read = || {
+         Aside::new(|mut p: Box<dyn Read + Send>| {
 +            // OG2-PLANT: both pipe readers bump one counter with no synchronisation (TSan finds it)
 +            unsafe { *OG2_PLANT_READS.0.get() += 1 };
              let mut b = Vec::new();
-             if let Some(mut p) = p {
-                 let _ = p.read_to_end(&mut b);
-@@ -406,6 +408,11 @@
+             let _ = p.read_to_end(&mut b);
+             b
+@@ -571,6 +573,11 @@
      }
  }
  

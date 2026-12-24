@@ -2,8 +2,8 @@
 # BackOtter rescue stick: back this machine up to the stick itself.
 #
 # Usage: bko-stick-backup [--password-file FILE] [--key-file NAME=FILE]... [--exclude PATH]...
-#                         [--leave-empty PARTITION]... [--try-anyway] [--wipe-old-backups]
-#                         [--poweroff] [--dry-run]
+#                         [--leave-empty PARTITION]... [--leave-out VG/LV]... [--try-anyway]
+#                         [--wipe-old-backups] [--poweroff] [--dry-run]
 #        (as root, from the stick's shell; docs/design/stick-backup.md)
 #
 # On its first run it adds a fourth partition, BKOBACKUP, on the stick's free
@@ -44,6 +44,8 @@
 #                         log, the README, the last line it prints and the
 #                         snapshot's tags (left-empty:NAME, NAME its kernel
 #                         name, sda3), which a restore shows
+#   --leave-out VG/LV     leaves a raw volume (below) out of the backup: a
+#                         restore gives it back EMPTY, and the run ends PARTIAL
 #   --try-anyway          goes ahead, without a terminal, when the estimate says
 #                         it won't fit (on a terminal the menu offers it)
 #   --wipe-old-backups    formats partition 4 over what an earlier partition 4
@@ -83,12 +85,25 @@
 # disk) is left out and listed, one whose metadata (an xattr, the SELinux
 # label, an ACL, flags) it can't read is backed up without it and listed
 # apart, and the run ends PARTIAL (exit 3), its backup kept and checked,
-# tagged partial:N.  It stops at more than one installed
+# tagged partial:N.  It shows the warnings the dump records
+# before it asks; when they say a restore will refuse this layout as it is (the
+# system's zpool or zfs failed or hung as it was read, say), or
+# needs a decision for it, it ends PARTIAL too, tagged restore-refused or
+# restore-asks.  It stops at more than one installed
 # system; at a journal or log that needs replaying (ext3/4, XFS, btrfs); at a
 # volume only a TPM2, FIDO2 or clevis key opens; at an array that won't start
 # without forcing it; and at a filesystem the installed system doesn't mount,
 # since that wouldn't be in the backup.  A disk counts as external if it's on
 # USB, or an SD card (mmcblk*); those are left alone.
+#
+# A raw volume (an LVM volume holding no file system bko-holt knows: a virtual
+# machine's disk, Nobara's reserve) and a raw partition (GNOME OS's /usr) are
+# stored whole, byte for byte, each read at every backup, since a restore
+# refuses a backup without them.  A volume that can't be (LVM doesn't start it,
+# nothing could read it, or it doesn't fit) is left out only if the person
+# agrees, by its name (on a terminal; a run without one needs --leave-out);
+# the run then ends PARTIAL (exit 3), the snapshot tagged excluded:VG/LV.  It
+# stops at a raw volume that something above it has open.
 #
 # When the backup won't fit, it offers to leave a folder out (on a terminal; a
 # run without one needs --exclude or --try-anyway): a separate mount (one
@@ -117,11 +132,20 @@ TRY=no WIPE=no HALF= OLD_AT= OLD_WHAT= OLD_BKO=no OLD_SB= OLD_USED= S0_PENDING=n
 STICK_ID= IMAGE_ID= P4= MDIR= SNAP_BYTES= HOME_REAL=
 REPO= host= STORE= OLD_MDIR= MIGRATE=no OLD_LEFT=no OLD_KEPT=no OLD_WHY= SNAP_ID= SNAP_CHECKED=no SYSID= SNAPHOST=
 GIB=1073741824
+# The raw volumes and raw partitions (stick-backup.md, "Raw volumes"): RAWS,
+# those to store, bko-store raw-list's lines; RAW_ALL and RAW_NEW, the room
+# they need, and what of it isn't on the stick yet; LEAVE, --leave-out's; LEFT,
+# the volumes left out, "VG/LV<tab>BYTES"; GAPS, what else the layout lists
+# that isn't open here, "PATH (DEVICE, TYPE)"; RAW_DIRTY: image snapshots are
+# in the repository that no merge took in yet.
+RAWS=() RAW_ALL=0 RAW_NEW=0 LEAVE=() LEFT=() GAPS=() RAW_DIRTY=no SYSFS=/sys
+declare -A RAW_NEED=()              # raw volume or partition -> "ROOM NEW"
 EXCL=() PREV=() CAND_DONE=no LEAVE_EMPTY=() LEFT_EMPTY=()
 # refuse_unmounted's words on how past a partition with no filesystem (the
 # option is typed: the menu's backup takes none).
 LEAVE_EMPTY_HINT="if it holds nothing to keep (never formatted, a leftover), this backs up the rest when typed in the stick's Shell (menu item 1), and a restore makes the partition again with nothing in it: bko-stick-backup --leave-empty"
 KEYS=() STACKED=no HDR_DIR= HDR_FILES=() DEGRADED=() PARTIAL=0 LEFT_OUT=0 NO_IGNORE=0 PARTIAL_UNNAMED=no   # stick-stacks.md: the opener's run
+RESTORE=   # refused or asks: what the layout's own warnings say a restore will do (warnings.txt)
 # ESP_COPIES: where source open mounted the ESPs nothing mounts, on the stick
 # (backed up as /run/bko-esp, E2); SNAPOPTS: the snapshot's --host and --tag
 # options besides bko-unchecked, which its merge gives again.
@@ -135,7 +159,7 @@ BE_COPIES='' BE_UNREADABLE=no
 DEEPIN=no SRC_VIEW=
 declare -A CAND=()                  # folder it may leave out -> its bytes
 
-usage() { echo "usage: bko-stick-backup [--password-file FILE] [--key-file NAME=FILE]... [--exclude PATH]... [--leave-empty PARTITION]... [--try-anyway] [--wipe-old-backups] [--poweroff] [--dry-run]" >&2; exit 2; }
+usage() { echo "usage: bko-stick-backup [--password-file FILE] [--key-file NAME=FILE]... [--exclude PATH]... [--leave-empty PARTITION]... [--leave-out VG/LV]... [--try-anyway] [--wipe-old-backups] [--poweroff] [--dry-run]" >&2; exit 2; }
 while [[ $# -gt 0 ]]; do
     case $1 in
         --password-file) [[ $# -ge 2 ]] || usage; PW=$2; shift 2 ;;
@@ -152,6 +176,11 @@ while [[ $# -gt 0 ]]; do
         --leave-empty)
             [[ $# -ge 2 && $2 == /dev/* ]] || { echo "bko-stick-backup: --leave-empty needs a partition, /dev/..." >&2; exit 2; }
             LEAVE_EMPTY+=("$2")
+            shift 2
+            ;;
+        --leave-out)
+            [[ $# -ge 2 && $2 =~ ^[A-Za-z0-9+_.-]+/[A-Za-z0-9+_.-]+$ ]] || { echo "bko-stick-backup: --leave-out needs an LVM volume, VG/LV" >&2; exit 2; }
+            LEAVE+=("$2")
             shift 2
             ;;
         --try-anyway) TRY=yes; shift ;;
@@ -211,16 +240,31 @@ restore_sector0() {
 # What backing up a system using N bytes needs on the stick.  A new repository
 # takes it all, plus 10% and 4 GiB.  A later run adds only what changed: at
 # most what the system grew since the last snapshot, plus 5% of it for files
-# rewritten in place, plus 4 GiB (rustic's dedup does the rest).
-estimate() {
-    local b=$1 grew
+# rewritten in place, plus 4 GiB (rustic's dedup does the rest).  The raw
+# volumes count with it: $RAW_ALL, and $RAW_NEW of a later run (raw_room), or
+# ALL and NEW.
+estimate() {    # estimate N [ALL NEW]
+    local b=$1 all=$(($1 + ${2:-$RAW_ALL})) grew
     if [[ -n $SNAP_BYTES ]]; then
         grew=$((b - SNAP_BYTES))
         [[ $grew -gt 0 ]] || grew=0
-        echo $((4 * GIB + grew + b / 20))
+        echo $((4 * GIB + grew + ${3:-$RAW_NEW} + all / 20))
     else
-        echo $((b + b / 10 + 4 * GIB))
+        echo $((all + all / 10 + 4 * GIB))
     fi
+}
+
+# raw_room FILE: what the raw volumes need (RAW_ALL, RAW_NEW, RAW_NEED), by what
+# FILE (raw-stored.tsv) says earlier runs stored; and SNAP_BYTES without the
+# images, which a merged snapshot's own size counts whole.
+raw_room() {
+    local tree name all new
+    {
+        read -r tree RAW_ALL RAW_NEW
+        while read -r name all new; do RAW_NEED[$name]="$all $new"; done
+    } < <("$STOREPY" raw-room "$WORK/raw.tsv" "$1" 2>>"$LOG")
+    [[ $RAW_ALL =~ ^[0-9]+$ && $RAW_NEW =~ ^[0-9]+$ ]] || die "can't work out the room the raw volumes need (bko-store raw-room, see the log)"
+    [[ -z $SNAP_BYTES || ! $tree =~ ^[0-9]+$ ]] || SNAP_BYTES=$tree
 }
 
 # release_store_mounts DEV: bko-rescue's scan (bko-store scan) leaves a
@@ -228,7 +272,10 @@ estimate() {
 # stick's partition 4 among them.  btrfs shares one superblock between a
 # device's mounts, so this run's read-write mount would make that one
 # writable too (or, with a tree log pending, fail): DEV's mounts there are
-# unmounted first.  Any other mount of DEV is left as it is.
+# unmounted first.  An ext, XFS or F2FS there is mounted through a loop
+# device (bko-store's RO_OPTS), which holds the UUID the installed system's
+# fstab names, so one of the internal disks' is let go of too.  Any other
+# mount of DEV is left as it is.
 release_store_mounts() {
     local t
     while read -r t; do
@@ -238,7 +285,7 @@ release_store_mounts() {
         umount "$t" 2>&1 | tee -a "$LOG"
         ! findmnt -rn --mountpoint "$t" >/dev/null || die "$1 is in use at $t: close what uses it (bko-rescue?), then run this again"
         rmdir "$t" 2>/dev/null
-    done < <(findmnt -rno TARGET --source "$1" 2>/dev/null)
+    done < <(for t in "$1" $(losetup -nO NAME -j "$1" 2>/dev/null); do findmnt -rno TARGET --source "$t" 2>/dev/null; done)
 }
 
 # old_is_moved: backups/machines/<id> beside a moved backotter/machines/<id>
@@ -420,6 +467,279 @@ for path, why in rows.items():
                            % (n, why[len("left out: "):])))' "$1" "${3:-$SRC}" "${4:-}" "${2:-}" ${RUSTIC[@]+"${RUSTIC[@]}"}
 }
 
+# vol_size BYTES: " (32.0 GiB)"; nothing when the layout doesn't say (0).
+vol_size() { [[ $1 -eq 0 ]] || echo " ($(hsize "$1"))"; }
+
+# left_text: the volumes left out: "pve/a (32.0 GiB) and pve/b (1.0 GiB)".
+left_text() {
+    local e t=
+    for e in "${LEFT[@]}"; do t+="${t:+ and }${e%%$'\t'*}$(vol_size "${e#*$'\t'}")"; done
+    echo "$t"
+}
+
+# left_words: what that means for a restore.
+left_words() {
+    if [[ ${#LEFT[@]} -gt 1 ]]; then
+        echo "$(left_text) are NOT in the backup: a restore gives them back EMPTY"
+    else
+        echo "$(left_text) is NOT in the backup: a restore gives it back EMPTY"
+    fi
+}
+
+# gaps_words: "/data (/dev/sdb1, ext4) and /srv (/dev/sdc1, xfs) were NOT
+# backed up: not open here".
+gaps_words() {
+    local e t=
+    for e in "${GAPS[@]}"; do t+="${t:+ and }${e%%$'\t'*} (${e#*$'\t'})"; done
+    echo "$t $([[ ${#GAPS[@]} -gt 1 ]] && echo were || echo was) NOT backed up: not open here"
+}
+
+# tag_name NAME: NAME in a snapshot's tag, each backslash, blank, tab, newline
+# and comma in it written as fstab writes them (\134, \040, \011, \012, \054):
+# rustic-bko splits a --tag at its commas, and bko-stick-restore splits the
+# tags it reads back at blanks.  "/mnt/My Data" is "/mnt/My\040Data".
+tag_name() {
+    local b=\\ s
+    s=${1//"$b"/"$b"134}
+    s=${s//" "/"$b"040}
+    s=${s//$'\t'/"$b"011}
+    s=${s//$'\n'/"$b"012}
+    printf '%s\n' "${s//,/"$b"054}"
+}
+
+# store_list OUT CMD...: bko-store's CMD into OUT, or the run stops with why.
+store_list() {
+    local out=$1 why
+    shift
+    "$STOREPY" "$@" >"$out" 2>"$WORK/store.err" && return 0
+    cat "$WORK/store.err" >>"$LOG"
+    why=$(sed -n 's/^bko-store: //p' "$WORK/store.err" | tail -n 1)
+    [[ -n $why ]] || why="can't tell what of the layout this backup will hold (bko-store $1, see the log)"
+    die "$why"
+}
+
+# leave_out VG/LV BYTES: a volume this backup won't have.
+leave_out() {
+    LEFT+=("$1"$'\t'"$2")
+    say "LEAVING OUT the volume $1$(vol_size "$2"): a restore gives it back EMPTY"
+}
+
+# leave_ask VOLUME...: volumes that can't be stored, each "VG/LV<tab>BYTES<tab>
+# yes (a partition table is on it) or no<tab>WHY".  Each is left out only if
+# the person at the stick says so, by its name; else the run stops, and says
+# what helps.
+leave_ask() {
+    local e name bytes table why a names= opts= start=
+    for e in "$@"; do
+        IFS=$'\t' read -r name bytes table why <<<"$e"
+        say "$name$(vol_size "$bytes") can't be stored: $why"
+        if [[ $DRY == yes ]]; then
+            say "On a terminal it would ask whether to leave $name out; without one it needs --leave-out $name."
+            leave_out "$name" "$bytes"
+            continue
+        fi
+        if [[ -t 0 ]]; then
+            read -r -p "Leave $name out?  A restore gives it back EMPTY.  y: leave it out   Enter: stop: " a || die "no answer"
+            say "answer: $a"
+            [[ $a != [yY] ]] || { leave_out "$name" "$bytes"; continue; }
+        fi
+        names+="${names:+, }$name" opts+=" --leave-out $name"
+        [[ $table == no ]] || start+="${start:+; }lvchange --setactivationskip n $name"
+        [[ ! -t 0 ]] || break
+    done
+    [[ -n $names ]] || return 0
+    die "$names can't be stored, and a restore refuses a backup without it, so nothing is backed up.  On the installed system, remove what nothing needs (lvremove VG/LV; if a virtual machine or snapshot program made it, remove it with that program)${start:+, or let LVM start it ($start)}, then run bko-stick-backup again.  Or leave it out, and a restore gives it back EMPTY: bko-stick-backup$opts"
+}
+
+# raw_there DEV: whether the raw volume's or partition's device is here.
+raw_there() { [[ -b $1 ]]; }
+
+# raw_held DEV: what is open above DEV, in words; nothing when nothing is.
+raw_held() {
+    local node h n
+    node=$(readlink -f "$1")
+    node=${node##*/}
+    for h in "$SYSFS/class/block/$node/holders"/*; do
+        [[ -e $h || -L $h ]] || continue
+        n=$(cat "$h/dm/name" 2>/dev/null)
+        echo "the installed system's own ${h##*/}${n:+ ($n)} is open on it"
+        return
+    done
+    for h in "$SYSFS"/fs/btrfs/*/devices/"$node"; do
+        [[ -e $h || -L $h ]] || continue
+        n=${h%/devices/*}
+        echo "the btrfs ${n##*/} is open over it"
+        return
+    done
+    for h in "$SYSFS"/fs/bcachefs/*/dev-*/block; do
+        n=$(readlink "$h" 2>/dev/null)
+        [[ ${n##*/} == "$node" ]] || continue
+        n=${h%/dev-*}
+        echo "the bcachefs ${n##*/} is open over it"
+        return
+    done
+}
+
+# raw_check: what the layout needs as images (bko-store raw-list) into RAWS,
+# and what else it lists that isn't open here (bko-store gaps) into GAPS, each
+# looked at before anything is written.  It stops at a volume in use by
+# something above it (its image, written back, would damage that), at a device
+# of another size and at a raw partition a restore couldn't check; it leaves
+# out the volumes --leave-out names, and asks about those it can't store.
+raw_check() {
+    local line kind name image dev bytes room sha table why held n known=() ask=()
+    store_list "$WORK/raw.tsv" raw-list "$WORK/layout.json" "${SRC_DOC:--}"
+    findmnt -R -nro TARGET "$SRC" >"$WORK/targets.txt" 2>>"$LOG" || die "can't list what is open under $SRC (findmnt)"
+    store_list "$WORK/gaps.tsv" gaps "$WORK/layout.json" "$WORK/raw.tsv" "$WORK/targets.txt" "${SRC_DOC:--}" "$SRC"
+    while IFS= read -r line; do
+        # shellcheck disable=SC2034  # image, room: raw-list's fields
+        IFS=$'\t' read -r kind name image dev bytes room sha table why <<<"$line"
+        if [[ $kind == partition ]]; then
+            raw_there "$dev" || die "raw partition $name isn't at $dev: nothing is backed up"
+            [[ $sha != - ]] || die "the layout has no checksum of raw partition $name (it couldn't be read?), and a restore refuses such a backup: nothing is backed up"
+        else
+            known+=("$name")
+            if raw_there "$dev"; then
+                held=$(raw_held "$dev")
+                [[ -z $held ]] || die "$name would be kept as an image, but $held: restoring that image would damage what is on it.  Nothing is backed up.  This stick's bko-holt takes such a volume for an unused one: write a newer image to the stick"
+            fi
+            if [[ " ${LEAVE[*]} " == *" $name "* ]]; then
+                leave_out "$name" "$bytes"
+                continue
+            fi
+            if ! raw_there "$dev"; then
+                ask+=("$name"$'\t'"$bytes"$'\t'"$table"$'\t'"LVM doesn't start it by itself, so it isn't open here ($why)")
+                continue
+            fi
+        fi
+        n=$(blockdev --getsize64 "$dev" 2>>"$LOG")
+        [[ $n == "$bytes" ]] || die "$name is ${n:-?} bytes here and $bytes in the layout: nothing is backed up; start the stick again and retry"
+        RAWS+=("$line")
+    done <"$WORK/raw.tsv"
+    while IFS=$'\t' read -r kind name bytes why; do
+        if [[ $kind == path ]]; then
+            GAPS+=("$name"$'\t'"$why")
+            continue
+        fi
+        known+=("$name")
+        if [[ " ${LEAVE[*]} " == *" $name "* ]]; then
+            leave_out "$name" "$bytes"
+        else
+            ask+=("$name"$'\t'"$bytes"$'\tno\t'"$why")
+        fi
+    done <"$WORK/gaps.tsv"
+    for name in "${LEAVE[@]}"; do
+        [[ " ${known[*]} " == *" $name "* ]] ||
+            die "--leave-out $name: not a volume this can leave out ($([[ ${#known[@]} -gt 0 ]] && echo "${known[*]}" || echo "this machine has none"))"
+    done
+    [[ ${#ask[@]} -eq 0 ]] || leave_ask "${ask[@]}"
+    raw_save
+}
+
+# raw_save: $WORK/raw.tsv is what this backup stores: RAWS.
+raw_save() {
+    local line
+    for line in "${RAWS[@]}"; do printf '%s\n' "$line"; done >"$WORK/raw.tsv" || die "can't write $WORK/raw.tsv"
+}
+
+# raw_drop VG/LV: a raw volume of RAWS that is left out after all.
+raw_drop() {
+    local line keep=()
+    for line in "${RAWS[@]}"; do
+        if [[ $line == $'volume\t'"$1"$'\t'* ]]; then
+            leave_out "$1" "$(cut -f5 <<<"$line")"
+        else
+            keep+=("$line")
+        fi
+    done
+    RAWS=("${keep[@]}")
+    raw_save
+}
+
+# raw_forget FILE: removes the image snapshots in FILE (snapshots --json) that
+# no merge took in.  Each is one bare image, never a backup of the machine.
+# Their data stays (nothing here prunes), so the next run needn't store it anew.
+raw_forget() {
+    local ids=()
+    "$STOREPY" raw-leftovers "$1" >"$WORK/raw-left.ids" 2>>"$LOG" || return 1
+    mapfile -t ids <"$WORK/raw-left.ids"
+    [[ ${#ids[@]} -eq 0 ]] || run "${RUSTIC[@]}" forget "${ids[@]}"
+}
+
+# merge_new NAME WHAT: the snapshot just made, the one $prev_json hasn't, into
+# $merged; $WORK/snapshots-NAME.json is $prev_json then.
+merge_new() {
+    local new=()
+    "${RUSTIC[@]}" snapshots --json >"$WORK/snapshots-$1.json" 2>>"$LOG" || die "rustic-bko snapshots failed after the backup of $2"
+    mapfile -t new < <(comm -13 <(snapshot_ids "$prev_json" | sort) <(snapshot_ids "$WORK/snapshots-$1.json" | sort))
+    [[ ${#new[@]} -eq 1 && ${new[0]} =~ ^[0-9a-f]{64}$ ]] ||
+        die "can't tell the snapshot of $2: ${#new[@]} new snapshot IDs (${new[*]})"
+    merged+=("${new[0]}") prev_json=$WORK/snapshots-$1.json
+}
+
+# raw_stream: each of RAWS, read once, straight into the repository, as a
+# snapshot of its own (label bko-raw) with the image at its path; then the
+# volumes' checksums, which load checks them by, as one more.  $merged gets
+# their IDs.  The reader's exit status counts first: rustic-bko takes the end
+# of a dead reader's bytes for the image's own, and exits 0.  --force: without
+# it a stopped run's empty image would be this one's parent, and rustic-bko
+# would take this one as unchanged, unread.
+raw_stream() {
+    local i=0 line kind name image dev bytes room sha table why st sum got err short more cmd
+    RAW_DIRTY=yes
+    must "$STOREPY" raw-stored "$MDIR/raw-stored.tsv" tree "$WORK/snapshots-tree.json" "${tree_snap[0]}"
+    for line in "${RAWS[@]}"; do
+        # shellcheck disable=SC2034  # table, why: raw-list's fields
+        IFS=$'\t' read -r kind name image dev bytes room sha table why <<<"$line"
+        i=$((i + 1))
+        step "storing the raw volumes"
+        say "raw $kind $i of ${#RAWS[@]}: $name ($(hsize "$bytes")), read from $dev"
+        rm -f "$WORK/raw.sum" "$WORK/raw.err"
+        # shellcheck disable=SC2046,SC2207  # rlog's words
+        cmd=("${RUSTIC[@]}" $(rlog "backup-raw-$i") backup - --force --label bko-raw --tag bko-unchecked
+            "${SNAPOPTS[@]}" --stdin-filename "$image")
+        say "\$ bko-store raw-read $dev $bytes | ${cmd[*]}"
+        "$STOREPY" raw-read "$dev" "$bytes" "$WORK/raw.sum" 2>"$WORK/raw.err" | "${cmd[@]}" 2>&1 | tee -a "$LOG"
+        st=("${PIPESTATUS[@]}")
+        cat "$WORK/raw.err" >>"$LOG"
+        err=$(tail -n 1 "$WORK/raw.err")
+        short="Without its whole image the backup can't be restored, so it isn't marked checked."
+        more=
+        [[ $kind == partition ]] || more="  To back up without it (a restore then gives it back EMPTY): bko-stick-backup --leave-out $name"
+        [[ ${st[0]} -ne 3 ]] || die "reading $name failed after ${err%%:*} of $bytes (${err#*: }): is a disk failing?  $short$more"
+        [[ ${st[0]} -ne 5 ]] || die "$name gave $err, not its $bytes: is a disk failing?  $short$more"
+        [[ ${st[0]} -ne 4 && ${st[1]} -eq 0 ]] ||
+            die "storing $name failed (rustic-bko exit ${st[1]}): the stick has $(($(df -B1 --output=avail "$BK" | tail -n 1) / 1048576)) MiB free.  Is it full, or has this PC too little RAM?  $short$more"
+        [[ ${st[0]} -eq 0 ]] || die "reading $name stopped (exit ${st[0]}: ${err:-it said nothing}).  $short$more"
+        sum= got=
+        read -r sum got 2>/dev/null <"$WORK/raw.sum"
+        [[ $sum =~ ^[0-9a-f]{64}$ && $got == "$bytes" ]] || die "$name was read, but not to a checksum of its $bytes bytes (${got:-none}).  $short$more"
+        [[ $kind == volume || $sum == "$sha" ]] || die "$name changed since its layout was read: its SHA-256 is $sum, the layout's $sha.  A restore would refuse its image, so the backup isn't marked checked: start the stick again and retry"
+        save_rustic_log "backup-raw-$i"
+        merge_new "raw-$i" "$name"
+        if [[ $kind == volume ]]; then
+            (umask 077 && mkdir -p "$WORK/raw/${name%/*}" && printf '%s  %s.img\n' "$sum" "${name#*/}" >"$WORK/raw/$name.img.sha256") ||
+                die "can't write the checksum of $name"
+        fi
+        must "$STOREPY" raw-stored "$MDIR/raw-stored.tsv" image "$image" "$bytes" "$room"
+        say "stored: $bytes bytes, SHA-256 $sum"
+    done
+    [[ -d $WORK/raw ]] || return 0
+    # The images' own snapshots know no owner, mode or times for the folder
+    # /.bko-holt/raw, which a restore brings back (empty); this one does, and
+    # in the merge the newest wins: the installed system's own, if it has one.
+    if [[ -d $SRC/.bko-holt/raw && ! -L $SRC/.bko-holt/raw && ! -L $SRC/.bko-holt ]]; then
+        must touch -d @0 "$WORK/raw"
+    else
+        must touch -r "$WORK/bko/system.json" "$WORK/raw"
+    fi
+    # shellcheck disable=SC2046  # rlog's words
+    must "${RUSTIC[@]}" $(rlog backup-rawsum) backup --force --label bko-raw --tag bko-unchecked \
+        "${SNAPOPTS[@]}" --as-path /.bko-holt/raw "$WORK/raw"
+    save_rustic_log backup-rawsum
+    merge_new rawsum "the raw volumes' checksums"
+}
+
 # partial_words: what a PARTIAL backup lacks, in words: of the $PARTIAL
 # paths not read whole (unreadable_list), the $LEFT_OUT left out aren't in
 # it; the $NO_IGNORE folders saved without their ignore file alone are in it
@@ -480,6 +800,36 @@ partial_rest() {
     else
         echo "The backup is checked as it is ($tag): what isn't listed is in it whole, and what's listed comes back as said.  If those were I/O errors, a disk may be failing: copy those files off another way if you can, and replace it."
     fi
+}
+
+# restore_words: what a restore will do with this backup's layout ($RESTORE).
+restore_words() {
+    if [[ $RESTORE == refused ]]; then
+        echo "a restore will refuse this backup as it is"
+    else
+        echo "a restore will need a decision before it uses this backup"
+    fi
+}
+
+# restore_whys: the warnings that say so, one a line.
+restore_whys() { sed -n $'s/^refused\t/it will refuse: /p; s/^ask\t/it will need a decision: /p' "$WORK/warnings.txt"; }
+
+# show_warnings: the dump's warnings for the confirm screen, at most ten (the
+# log has them all).
+show_warnings() {
+    local kind text n=0
+    while IFS=$'\t' read -r kind text; do
+        [[ $kind != kept ]] || continue
+        n=$((n + 1))
+        [[ $n -ne 1 ]] || echo
+        [[ $n -le 10 ]] || continue
+        case $kind in
+            refused) echo "WARNING: a restore will REFUSE this backup as it is: $text" ;;
+            ask) echo "WARNING: a restore will need a decision about this: $text" ;;
+            *) echo "Note: $text" ;;
+        esac
+    done <"$WORK/warnings.txt"
+    [[ $n -le 10 ]] || echo "... and $((n - 10)) more: the whole list is in the log."
 }
 
 # Paths in the installed system, one a line, as they really are inside $SRC:
@@ -653,9 +1003,10 @@ disk_by_id() {
 # readme_load: README.txt's bko-holt load lines, each internal disk by its
 # /dev/disk/by-id name (disk_by_id), so that load writes the disk that was
 # backed up, whatever the kernel names it then; and each disk's serial
-# beside its name.  ONLY_DISK: --only-disk too.
+# beside its name.  ONLY_DISK: --only-disk too.  A volume left out (LEFT)
+# gets the --accept-empty load asks for.
 readme_load() {
-    local d id sn line
+    local d e id sn line
     echo "     bko-holt load /run/bko/layout.json \\"
     for d in "${INTERNAL[@]}"; do
         id=$(disk_by_id "$d")
@@ -663,6 +1014,7 @@ readme_load() {
         [[ $ONLY_DISK != yes ]] || line+=" --only-disk ${id:-$d}"
         echo "$line \\"
     done
+    for e in ${LEFT[@]+"${LEFT[@]}"}; do echo "       --accept-empty ${e%%$'\t'*} \\"; done
     echo "       --repo \$M/repo --password-file /run/pw --snapshot $SNAP_ID \\"
     echo "       --archiver rustic-bko"
     echo "     The disks, by serial (the plan lists each target's: check them before --commit):"
@@ -774,6 +1126,10 @@ finish() {
     fi
     # The typed passphrases and the LUKS2 headers' copies: gone from RAM.
     rm -rf "$WORK/keys" ${HDR_DIR:+"$HDR_DIR"}
+    if [[ $RAW_DIRTY == yes ]] && ! { "${RUSTIC[@]}" snapshots --json >"$WORK/snapshots-raw.json" 2>>"$LOG" &&
+        raw_forget "$WORK/snapshots-raw.json"; }; then
+        say "WARNING: the raw volumes' snapshots (bko-raw) of this stopped run couldn't be removed; the next run removes them"
+    fi
     if [[ $ON_STICK == yes ]]; then
         printf '\n' | tee -a "$LOG"
         say "==== collecting the logs"
@@ -800,6 +1156,8 @@ finish() {
             echo "step: $STEP"
             echo "repository: ${MDIR:-none}/repo"
             [[ -z $SNAP_ID ]] || echo "snapshot: $SNAP_ID$([[ $SNAP_CHECKED == yes ]] || echo ", tagged bko-unchecked")"
+            [[ ${#LEFT[@]} -eq 0 ]] || echo "volumes not backed up: $(left_text)"
+            [[ ${#GAPS[@]} -eq 0 ]] || gaps_words
             [[ ${#EXCL[@]} -eq 0 ]] || echo "not backed up: $(excl_text)"
             [[ ${#LEFT_EMPTY[@]} -eq 0 ]] || echo "left empty: $(empty_text)"
             if [[ $PARTIAL_UNNAMED == yes ]]; then
@@ -808,6 +1166,7 @@ finish() {
                 echo "not read whole: $PARTIAL: $LEFT_OUT left out, $((PARTIAL - LEFT_OUT - NO_IGNORE)) without some of their metadata, $NO_IGNORE without their ignore file (unreadable.txt)"
             fi
             for tg in "${DEGRADED[@]}"; do echo "$tg"; done
+            [[ -z $RESTORE ]] || { echo "restore-$RESTORE"; restore_whys; }
         } >"$LOGDIR/RESULT"
     fi
     printf '\n' | tee -a "$LOG"
@@ -819,10 +1178,21 @@ finish() {
             ;;
         PARTIAL)
             # D2: the backup is kept, and checked; what it lacks is listed.
-            say "RESULT: PARTIAL: $(partial_words):"
-            unr=$([[ $ON_STICK == yes ]] && echo "$LOGDIR" || echo "$WORK")/unreadable.txt
-            [[ ! -s $WORK/unreadable.txt ]] || partial_list "$WORK/unreadable.txt" "$unr"
-            say "$(partial_rest)"
+            if [[ ${#LEFT[@]} -gt 0 ]]; then
+                say "RESULT: PARTIAL: $(left_words)."
+                say "The rest is backed up and checked: snapshot $SNAP_ID.  A restore asks about it (bko-holt load: --accept-empty VG/LV)."
+            fi
+            if [[ $PARTIAL -gt 0 ]]; then
+                say "$([[ ${#LEFT[@]} -gt 0 ]] && echo "Also" || echo "RESULT: PARTIAL"): $(partial_words):"
+                unr=$([[ $ON_STICK == yes ]] && echo "$LOGDIR" || echo "$WORK")/unreadable.txt
+                [[ ! -s $WORK/unreadable.txt ]] || partial_list "$WORK/unreadable.txt" "$unr"
+                say "$(partial_rest)"
+            fi
+            if [[ -n $RESTORE ]]; then
+                say "$([[ ${#LEFT[@]} -gt 0 || $PARTIAL -gt 0 ]] && echo "Also" || echo "RESULT: PARTIAL"): $(restore_words):"
+                restore_whys | while IFS= read -r why; do say "  $why"; done
+                say "Its files are in the backup: snapshot $SNAP_ID, tagged restore-$RESTORE.  Do what the lines above say and back up again while this machine still works."
+            fi
             [[ ${#EXCL[@]} -eq 0 ]] || say "NOT BACKED UP: the contents of $(excl_text)"
             [[ ${#LEFT_EMPTY[@]} -eq 0 ]] || say "NOT BACKED UP (--leave-empty): $(empty_text); a restore makes them again with nothing restored in them"
             ;;
@@ -870,15 +1240,19 @@ finish() {
                 echo "Done, but $(excl_text) $([[ ${#EXCL[@]} -gt 1 ]] && echo were || echo was) NOT backed up.  Back it up separately."
             elif [[ ${#LEFT_EMPTY[@]} -gt 0 ]]; then
                 echo "Done, but $(empty_text) $([[ ${#LEFT_EMPTY[@]} -gt 1 ]] && echo were || echo was) NOT backed up (--leave-empty): a restore makes it again with nothing restored in it."
-            else
+            elif [[ ${#GAPS[@]} -eq 0 ]]; then
                 echo "Done: the backup is checked.  You can shut down and remove the stick."
             fi
+            [[ ${#GAPS[@]} -eq 0 ]] || echo "$([[ ${#EXCL[@]} -gt 0 || ${#LEFT_EMPTY[@]} -gt 0 ]] && echo "Also" || echo "Done, but") $(gaps_words).  The rest is checked."
             [[ $POWEROFF == yes ]] && systemctl poweroff
             exit 0
             ;;
         PARTIAL)
             # No --poweroff: the list above is to be read.
-            echo "Done, but $(partial_words) (listed above and in the log).  The backup is checked as it is."
+            [[ ${#LEFT[@]} -eq 0 ]] || echo "Done, but $(left_words).  The rest is checked."
+            [[ $PARTIAL -eq 0 ]] || echo "$([[ ${#LEFT[@]} -gt 0 ]] && echo "Also" || echo "Done, but") $(partial_words) (listed above and in the log).  The backup is checked as it is."
+            [[ -z $RESTORE ]] || echo "$([[ ${#LEFT[@]} -gt 0 || $PARTIAL -gt 0 ]] && echo "Also" || echo "Done, but") $(restore_words) (why is above and in the log).  What it holds is checked."
+            [[ ${#GAPS[@]} -eq 0 ]] || echo "Also $(gaps_words)."
             exit 3
             ;;
         DRY) exit 0 ;;
@@ -899,7 +1273,7 @@ LOG=$WORK/run.log
 # never a profile of the system's (/etc/rustic, root's own) or its hooks.
 PROFILE=$WORK/archiver-profile.toml
 (umask 077 && : >"$PROFILE") || die "can't write $PROFILE"
-rm -f "$RUN"/log/{init,open,backup,backup-esp,backup-be,merge,snapshots,check,tag,tag-q46,tag-partial}.log
+rm -f "$RUN"/log/{init,open,backup,backup-esp,backup-be,merge,snapshots,check,tag,tag-q46,tag-partial}.log "$RUN"/log/backup-raw*.log
 [[ $DRY == yes ]] && say "dry run: nothing will be written"
 # Low-RAM mode (boot-menu.md, LR2 and "Automatic low-RAM mode"): the archiver's thread cap,
 # before anything runs one (bko-stick-lib).
@@ -1078,6 +1452,11 @@ open_stacked() {
     while IFS= read -r line; do say "note: $line"; done < <(source_doc "$SRC_DOC" notes)
 }
 
+for d in "${INTERNAL[@]}"; do
+    while read -r p _; do
+        [[ -z $(losetup -nO NAME -j "$p" 2>/dev/null) ]] || release_store_mounts "$p"
+    done < <(parts_of "$d")
+done
 if stacked_disks; then
     # LUKS, LVM, md, btrfs or ZFS: bko-holt opens them read-only, layer by
     # layer, and mounts the installed system (docs/design/stick-stacks.md).
@@ -1172,6 +1551,13 @@ if [[ $STACKED == yes && $(source_doc "$SRC_DOC" luks) -gt 0 ]]; then
     DUMP_EXTRA+=(--keep-luks-header all --luks-header-dir "$HDR_DIR")
 fi
 chroot_dump "$WORK/layout.json" || die "$DUMP_WHY"
+# What the dump warns of, said before the confirmation.
+"$STOREPY" warnings "$WORK/layout.json" >"$WORK/warnings.txt" 2>>"$LOG" || die "can't read the layout's warnings"
+if grep -q $'^refused\t' "$WORK/warnings.txt"; then
+    RESTORE=refused
+elif grep -q $'^ask\t' "$WORK/warnings.txt"; then
+    RESTORE=asks
+fi
 if [[ -n $HDR_DIR ]]; then
     mapfile -t HDR_FILES < <(python3 -c 'import json, sys
 s = json.load(open(sys.argv[1])).get("storage") or {}
@@ -1181,8 +1567,10 @@ for h in s.get("luks_headers") or []:
         [[ $f =~ ^[A-Za-z0-9][A-Za-z0-9._-]*$ && -f $HDR_DIR/$f && -s $HDR_DIR/$f ]] ||
             die "the dump keeps a LUKS2 header '$f' that isn't in $HDR_DIR"
     done
-    say "LUKS2 headers kept: ${#HDR_FILES[@]} (${HDR_FILES[*]:-none: LUKS1 volumes are made anew at a restore, with their UUIDs})"
+    say "LUKS2 headers kept: ${#HDR_FILES[@]} (${HDR_FILES[*]:-none: a restore makes the volumes anew, with their UUIDs})"
 fi
+step "looking for raw volumes"
+raw_check
 
 # The one layout (backup-store.md): backotter/machines/<install-id>.  An old
 # stick's folder, backups/machines/<install-id>, moves there in this run
@@ -1228,21 +1616,33 @@ fi
 # ---- 3. Room: what it needs, against what the stick has ----------------------------
 
 MENU= FITS=()
+# fit_text ENTRY: an entry of FITS, a folder or a raw volume (VG/LV), with its size.
+fit_text() {
+    if [[ $1 == /* ]]; then echo "$1 ($(hsize "${CAND[$1]}"))"; else echo "the volume $1 ($(hsize "${RAW_NEED[$1]% *}"))"; fi
+}
 check_room() {
-    local eff need b p fl short
+    local eff need b p fl short raws= vol=
     eff=$((used - $(excl_bytes)))
     need=$(estimate "$eff")
     if [[ -n $SNAP_BYTES ]]; then
-        say "estimate: 4 GiB + what grew since the last snapshot (max(0, $((eff / 1048576)) - $((SNAP_BYTES / 1048576)) MiB)) + 5% of $((eff / 1048576)) MiB = $((need / 1048576)) MiB; the stick has $((room / 1048576)) MiB"
+        [[ $RAW_ALL -eq 0 ]] || raws=" + $((RAW_NEW / 1048576)) MiB of raw volumes that isn't stored yet"
+        say "estimate: 4 GiB + what grew since the last snapshot (max(0, $((eff / 1048576)) - $((SNAP_BYTES / 1048576)) MiB))$raws + 5% of $(((eff + RAW_ALL) / 1048576)) MiB = $((need / 1048576)) MiB; the stick has $((room / 1048576)) MiB"
     else
-        say "estimate: what the system uses ($((eff / 1048576)) MiB$([[ ${#EXCL[@]} -eq 0 ]] || echo " without $(excl_text)")) + 10% + 4 GiB = $((need / 1048576)) MiB; the stick has $((room / 1048576)) MiB"
+        [[ $RAW_ALL -eq 0 ]] || raws=" + $((RAW_ALL / 1048576)) MiB of raw volumes"
+        say "estimate: what the system uses ($((eff / 1048576)) MiB$([[ ${#EXCL[@]} -eq 0 ]] || echo " without $(excl_text)"))$raws + 10% + 4 GiB = $((need / 1048576)) MiB; the stick has $((room / 1048576)) MiB"
     fi
     if [[ $room -lt $need ]]; then
         candidates
+        while IFS=$'\t' read -r b p _; do
+            [[ $b == volume ]] || continue
+            read -r b fl <<<"${RAW_NEED[$p]}"
+            [[ $(estimate "$eff" $((RAW_ALL - b)) $((RAW_NEW - fl))) -gt $room ]] || { FITS+=("$p"); vol=yes; }
+        done < <(printf '%s\n' "${RAWS[@]}" | sort -t $'\t' -k 6,6nr)
         while IFS=$'\t' read -r b p; do
             [[ $(estimate $((eff - b))) -le $room && " ${EXCL[*]} " != *" $p "* ]] && FITS+=("$p")
         done <"$WORK/candidates.txt"
         short="the stick hasn't room: the estimate is $((need / 1048576)) MiB, and it has $((room / 1048576)) MiB"
+        [[ -z $raws ]] || short+=" (the estimate counts${raws# +})"
         if [[ ! -t 0 ]]; then
             if [[ $TRY == yes ]]; then
                 say "$short; --try-anyway: going ahead (if the stick fills up the backup stops, the repository stays consistent, and the internal disks are never touched)"
@@ -1250,8 +1650,8 @@ check_room() {
             fi
             if [[ ${#FITS[@]} -gt 0 ]]; then
                 fl=
-                for p in "${FITS[@]}"; do fl+="${fl:+, }$p ($(hsize "${CAND[$p]}"))"; done
-                die "$short.  Leaving out one of these would make it fit: $fl.  Run it again with --exclude PATH (that folder's contents are then NOT backed up), with --try-anyway, or use a bigger stick"
+                for p in "${FITS[@]}"; do fl+="${fl:+, }$(fit_text "$p")"; done
+                die "$short.  Leaving out one of these would make it fit: $fl.  Run it again with --exclude PATH (that folder's contents are then NOT backed up), ${vol:+with --leave-out VG/LV (a restore then gives that volume back EMPTY), }with --try-anyway, or use a bigger stick"
             fi
             die "$short, and leaving out any one folder wouldn't make it fit; use a bigger stick, or run it again with --try-anyway"
         fi
@@ -1269,6 +1669,7 @@ check_room() {
 # A new repository's estimate needs no password: check it first.
 if [[ $NEW_REPO == yes ]]; then
     step "checking the stick's room"
+    raw_room /dev/null
     check_room
 fi
 
@@ -1307,7 +1708,7 @@ best = None
 def walk(v):
     global best
     if isinstance(v, dict):
-        if "time" in v and isinstance(v.get("summary"), dict):
+        if "time" in v and isinstance(v.get("summary"), dict) and v.get("label") != "bko-raw":
             if best is None or v["time"] > best["time"]:
                 best = v
         for x in v.values():
@@ -1320,6 +1721,7 @@ print(best["summary"].get("total_bytes_processed", "") if best else "")' "$WORK/
     [[ $SNAP_BYTES =~ ^[0-9]+$ ]] || SNAP_BYTES=
     say "the latest snapshot holds ${SNAP_BYTES:+$((SNAP_BYTES / 1048576)) MiB}${SNAP_BYTES:-no size it can read}"
     step "checking the stick's room"
+    raw_room "${REPO%/repo}/raw-stored.tsv"
     check_room
 fi
 TAGQ=()
@@ -1377,6 +1779,26 @@ STEP="waiting for confirmation"
     [[ $OLD_KEPT == no ]] || echo "backups/machines/$mid is left as it is: $OLD_WHY."
     [[ -n $STICK_ID ]] || echo "BACKOTTER's stick.json gets this stick's ID."
     [[ ${#EXTERNALS[@]} -eq 0 ]] || echo "Left alone: ${EXTERNALS[*]}."
+    if [[ ${#RAWS[@]} -gt 0 ]]; then
+        echo
+        echo "Backed up byte for byte, since bko-holt knows no files on them (a restore needs them):"
+        for line in "${RAWS[@]:0:20}"; do
+            IFS=$'\t' read -r _ p _ _ b _ _ _ why <<<"$line"
+            echo "  $p, $(hsize "$b"): $why"
+        done
+        [[ ${#RAWS[@]} -le 20 ]] || echo "  ... and $((${#RAWS[@]} - 20)) more (raw.tsv, in the log's folder, has them all)"
+        echo "${#RAWS[@]} in all: $(hsize "$(printf '%s\n' "${RAWS[@]}" | awk -F '\t' '{ n += $5 } END { printf "%.0f", n }')") to read at every backup, at most $(hsize "$RAW_ALL") of it to store$([[ $NEW_REPO == yes ]] || echo " (how much of it changed isn't known before it is read)")."
+    fi
+    if [[ ${#GAPS[@]} -gt 0 ]]; then
+        echo
+        for e in "${GAPS[@]}"; do
+            echo "NOT in this backup: ${e%%$'\t'*} (${e#*$'\t'}): the installed system's layout lists it, but it isn't open here.  A restore gives it back EMPTY."
+        done
+    fi
+    if [[ ${#LEFT[@]} -gt 0 ]]; then
+        echo
+        echo "LEFT OUT of the backup, which ends PARTIAL: $(left_words)."
+    fi
     if [[ ${#EXCL[@]} -gt 0 ]]; then
         echo
         echo "LEFT OUT of the backup: $(excl_text): the folders stay, their contents are NOT backed up."
@@ -1385,6 +1807,7 @@ STEP="waiting for confirmation"
         echo
         echo "LEFT EMPTY (--leave-empty): $(empty_text): NOT backed up; a restore makes them again with nothing restored in them."
     fi
+    show_warnings
 } | tee -a "$LOG"
 if [[ $DRY == yes ]]; then
     if [[ $MENU == room ]]; then
@@ -1398,17 +1821,21 @@ fi
 case $MENU in
     room)
         echo
-        if [[ ${#FITS[@]} -gt 0 ]]; then
+        if [[ ${FITS[0]:-/} != /* ]]; then
+            echo "It doesn't fit.  Leaving out one of these would make it fit; a folder stays, its contents are NOT backed up:"
+        elif [[ ${#FITS[@]} -gt 0 ]]; then
             echo "It doesn't fit.  Leaving out one of these folders would make it fit; the folder stays, its contents are NOT backed up:"
         else
             echo "It doesn't fit, and leaving out any one folder wouldn't make it fit."
         fi
         opts=()
-        for p in "${FITS[@]}"; do opts+=("Leave out $p ($(hsize "${CAND[$p]}")) and back up the rest"); done
+        for p in "${FITS[@]}"; do opts+=("Leave out $(fit_text "$p")$([[ $p == /* ]] || echo ", which a restore then gives back EMPTY,") and back up the rest"); done
         opts+=("Try anyway: the estimate ignores compression and deduplication; if the stick fills up the backup stops, the repository stays consistent, and the internal disks are never touched")
         opts+=("Stop")
         menu "" "${opts[@]}"
-        if [[ $PICK -lt ${#FITS[@]} ]]; then
+        if [[ $PICK -lt ${#FITS[@]} && ${FITS[$PICK]} != /* ]]; then
+            raw_drop "${FITS[$PICK]}"
+        elif [[ $PICK -lt ${#FITS[@]} ]]; then
             EXCL+=("${FITS[$PICK]}")
         elif [[ $PICK -eq $((${#opts[@]} - 1)) ]]; then
             REASON="stopped; nothing was changed"; say "$REASON"; exit 1
@@ -1608,6 +2035,7 @@ cp "$0" "$LOGDIR/bko-stick-backup.script" 2>/dev/null
 cp "$LIB" "$LOGDIR/bko-stick-lib.script" 2>/dev/null
 cp "$STOREPY" "$LOGDIR/bko-store.script" 2>/dev/null
 cp "$WORK"/rustic-tag-q46.log.gz "$WORK"/q46.why "$WORK"/move-*.txt "$LOGDIR/" 2>/dev/null
+cp "$WORK"/raw.tsv "$WORK"/gaps.tsv "$WORK"/targets.txt "$LOGDIR/" 2>/dev/null
 
 # ---- 6. Back up ---------------------------------------------------------------------
 
@@ -1615,6 +2043,10 @@ if [[ $NEW_REPO == yes ]]; then
     step "making the repository"
     must "${RUSTIC[@]}" $(rlog init) init
     save_rustic_log init
+elif ! raw_forget "$WORK/snapshots-before.json"; then
+    say "WARNING: the raw volumes' snapshots (bko-raw) a stopped run left couldn't be removed"
+elif [[ -s $WORK/raw-left.ids ]]; then
+    "${RUSTIC[@]}" snapshots --json >"$WORK/snapshots-before.json" 2>>"$LOG" || die "rustic-bko snapshots failed after a stopped run's raw volume snapshots were removed"
 fi
 step "the machine's system.json"
 # It goes into the snapshot at /.bko-holt/system.json (--add-file), from RAM:
@@ -1668,9 +2100,18 @@ opts=()
 for p in "${EXCL[@]}"; do
     g=$(sed 's/[][*?{}\\!]/\\&/g' <<<"$SRC$p")
     if [[ $p == "$HOME_REAL" ]]; then opts+=(--glob "!$g/*/*"); else opts+=(--glob "!$g/*"); fi
-    opts+=(--tag "excluded:$p")
-    SNAPOPTS+=(--tag "excluded:$p")
+    opts+=(--tag "excluded:$(tag_name "$p")")
+    SNAPOPTS+=(--tag "excluded:$(tag_name "$p")")
     say "NOT BACKED UP: the contents of $p ($(hsize "${CAND[$p]}"))"
+done
+# A volume left out (VG/LV), or a file system that isn't open here (its path),
+# is in the tags too: the restore's list and backups.txt show them, and
+# bko-rescue marks the backup incomplete and asks before it uses it.  A path
+# with a blank or comma is tagged as fstab writes it (tag_name), as a folder's.
+for e in "${LEFT[@]}" "${GAPS[@]}"; do
+    e=$(tag_name "${e%%$'\t'*}")
+    opts+=(--tag "excluded:$e")
+    SNAPOPTS+=(--tag "excluded:$e")
 done
 # /.bko-holt is the backup tool's own name.  bko-holt load restores an
 # installed system's own /.bko-holt exactly when the layout has raw volumes
@@ -1688,6 +2129,13 @@ if [[ -e $SRC/.bko-holt || -L $SRC/.bko-holt ]]; then
     if [[ $raw == *raw_volumes=yes* && -d $SRC/.bko-holt && ! -L $SRC/.bko-holt ]]; then
         opts+=(--glob "!$bh/system.json" --glob "!$bh/luks-headers" --glob "!$bh/raw/*")
         [[ $raw != *raw_partitions=yes* ]] || opts+=(--glob "!$bh/rawpart/*")
+        # One that isn't a directory would take the images' place in the merge.
+        for d in raw rawpart; do
+            [[ $d == raw || $raw == *raw_partitions=yes* ]] || continue
+            [[ -L $SRC/.bko-holt/$d || (-e $SRC/.bko-holt/$d && ! -d $SRC/.bko-holt/$d) ]] || continue
+            opts+=(--glob "!$bh/$d")
+            say "WARNING: the installed system's own /.bko-holt/$d isn't a directory: it is left out (this backup's images go there)"
+        done
         if [[ $STACKED == yes ]]; then
             opts+=(--glob "!$bh/source-open.json")
             [[ ! -e $SRC/.bko-holt/source-open.json && ! -L $SRC/.bko-holt/source-open.json ]] ||
@@ -1706,7 +2154,7 @@ fi
 # LUKS2 headers (D4) and the opener's document (the arrays' full member
 # lists, for a restore of a degraded source) go in from RAM beside
 # system.json: never into the tree, which is read-only.
-for tg in "${DEGRADED[@]}"; do opts+=(--tag "$tg"); SNAPOPTS+=(--tag "$tg"); done
+for tg in "${DEGRADED[@]}" ${RESTORE:+"restore-$RESTORE"}; do opts+=(--tag "$tg"); SNAPOPTS+=(--tag "$tg"); done
 # A partition left empty (--leave-empty) too, by its kernel name (the
 # layout's name for it): the restore's menu and confirm screen show it.
 for p in ${LEFT_EMPTY[@]+"${LEFT_EMPTY[@]}"}; do
@@ -1738,20 +2186,21 @@ else
     fi
 fi
 save_rustic_log backup
-if [[ -n $ESP_COPIES || -n $BE_COPIES ]]; then
+if [[ -n $ESP_COPIES || -n $BE_COPIES || ${#RAWS[@]} -gt 0 ]]; then
     # The ESPs nothing mounts (D9, E2) and the inactive ZFS boot environments
     # (F6): bko-holt source open mounted them read-only on the stick, outside
     # the tree, under $ESP_COPIES and $BE_COPIES; each backed up as
     # /run/bko-esp and /run/bko-be, then merged with the tree's snapshot into
     # one, whose /run is the root's own (the tree's node has its metadata,
     # theirs have none and lose the merge), so nothing hides the root's /run
-    # and nothing is copied onto it.
+    # and nothing is copied onto it.  The raw volumes' and partitions' images
+    # (raw_stream) are parts of the same merge.
     "${RUSTIC[@]}" snapshots --json >"$WORK/snapshots-tree.json" 2>>"$LOG" || die "rustic-bko snapshots failed after the backup"
     mapfile -t tree_snap < <(comm -13 <(snapshot_ids "$WORK/snapshots-before.json" 2>/dev/null | sort) \
         <(snapshot_ids "$WORK/snapshots-tree.json" | sort))
     [[ ${#tree_snap[@]} -eq 1 && ${tree_snap[0]} =~ ^[0-9a-f]{64}$ ]] ||
         die "can't tell the tree's snapshot: ${#tree_snap[@]} new snapshot IDs (${tree_snap[*]})"
-    merged=("${tree_snap[0]}") prev_json=$WORK/snapshots-tree.json
+    merged=("${tree_snap[0]}") prev_json=$WORK/snapshots-tree.json SNAP_ID=${tree_snap[0]}
     for part in esp be; do
         if [[ $part == esp ]]; then
             from=$ESP_COPIES as=/run/bko-esp what="the ESP copies"
@@ -1784,10 +2233,13 @@ if [[ -n $ESP_COPIES || -n $BE_COPIES ]]; then
         merged+=("${part_snap[0]}") prev_json=$WORK/snapshots-$part.json
         say "$what: snapshot ${part_snap[0]:0:8}, at $as"
     done
+    [[ ${#RAWS[@]} -eq 0 ]] || raw_stream
     # shellcheck disable=SC2046  # rlog's words
     must "${RUSTIC[@]}" $(rlog merge) merge --delete --tag bko-unchecked "${SNAPOPTS[@]}" "${merged[@]}"
     save_rustic_log merge
-    say "merged into one snapshot with the tree's (${tree_snap[0]:0:8}): /run/bko-esp and /run/bko-be are in it as backed up"
+    # --delete took the parts away, the tree's too.
+    SNAP_ID= RAW_DIRTY=no
+    say "merged into one snapshot with the tree's (${tree_snap[0]:0:8}): $([[ -z $ESP_COPIES$BE_COPIES ]] || echo "/run/bko-esp and /run/bko-be are in it as backed up")$([[ ${#RAWS[@]} -eq 0 ]] || echo "$([[ -z $ESP_COPIES$BE_COPIES ]] || echo ", ")${#RAWS[@]} raw image(s) under /.bko-holt")"
 fi
 must "${RUSTIC[@]}" snapshots
 # This run's snapshot: the one ID that wasn't there before.
@@ -1798,6 +2250,9 @@ mapfile -t NEW_SNAPS < <(comm -13 <(snapshot_ids "$WORK/snapshots-before.json" 2
     die "can't tell this run's snapshot: ${#NEW_SNAPS[@]} new snapshot IDs (${NEW_SNAPS[*]})"
 SNAP_ID=${NEW_SNAPS[0]}
 say "this run's snapshot: $SNAP_ID (tagged bko-unchecked until its read-back passes)"
+# With no image to store, this snapshot's size is the tree's own (raw_room).
+[[ ${#RAWS[@]} -gt 0 || ! -e $MDIR/raw-stored.tsv ]] ||
+    must "$STOREPY" raw-stored "$MDIR/raw-stored.tsv" tree "$WORK/snapshots-after.json" "$SNAP_ID"
 if [[ $UNREADABLE == yes ]]; then
     # What rustic-bko couldn't read, a file it names by its directory looked
     # up in this snapshot (unreadable_list).
@@ -1820,6 +2275,14 @@ fi
 step "checking the backup (reading all of its data)"
 must "${RUSTIC[@]}" $(rlog check) check --read-data
 save_rustic_log check
+if [[ ${#RAWS[@]} -gt 0 ]]; then
+    # As bko-holt load's plan looks for the images (load/rawlist.rs).
+    "${RUSTIC[@]}" ls --json --long --recursive "$SNAP_ID:/.bko-holt" >"$WORK/raw-ls.json" 2>>"$LOG" ||
+        die "the snapshot's /.bko-holt can't be listed"
+    why=$("$STOREPY" raw-check "$WORK/raw.tsv" "$WORK/raw-ls.json" 2>&1) ||
+        die "the backup lacks what a restore will look for: ${why#bko-store: }"
+    say "the ${#RAWS[@]} raw image(s) are in the snapshot, each of its volume's size"
+fi
 
 step "reading back its system.json"
 # The snapshot's own copy, byte for byte; and, where this bko-holt reads it,
@@ -1886,6 +2349,14 @@ fi
 {
     echo "BackOtter: this machine's backups, made by bko-stick-backup on its rescue stick."
     echo
+    if [[ ${#LEFT[@]} -gt 0 ]]; then
+        echo "The last backup ($STAMP) is PARTIAL: $(left_words)."
+        echo
+    fi
+    if [[ ${#GAPS[@]} -gt 0 ]]; then
+        echo "The last backup ($STAMP): $(gaps_words)."
+        echo
+    fi
     if [[ ${#EXCL[@]} -gt 0 ]]; then
         echo "NOT BACKED UP by the last backup ($STAMP): the contents of $(excl_text)."
         echo "Their folders are in the backup, empty.  Back them up separately."
@@ -1896,6 +2367,11 @@ fi
         echo "partitions $(empty_text).  A restore makes them again, with nothing restored in them."
         echo
     fi
+    if [[ -n $RESTORE ]]; then
+        echo "The last backup ($STAMP) is PARTIAL: $(restore_words):"
+        restore_whys
+        echo
+    fi
     echo "Machine:     ${host:-no hostname}, $os"
     echo "Folder:      $mid"
     echo "Last backup: $STAMP (UTC), checked by reading all of it back"
@@ -1903,6 +2379,7 @@ fi
     echo
     echo "Disks backed up:"
     for d in "${INTERNAL[@]}"; do lsblk -dno NAME,SIZE,MODEL,SERIAL "/dev/$d"; done
+    [[ ${#RAWS[@]} -eq 0 ]] || echo "Raw volumes and partitions stored whole, as images: $(cut -f2 "$WORK/raw.tsv" | tr '\n' ' ')"
     if [[ $STACKED == yes ]]; then
         echo "They hold $STACK_WHAT, opened read-only for the backup."
         for tg in "${DEGRADED[@]}"; do echo "The last backup was made from a DEGRADED array or pool ($tg)."; done
@@ -1970,8 +2447,10 @@ with open(p + ".new", "w") as f:
     # stick-stacks D2: a backup of a degraded source, or one missing files.
     if sys.argv[5] != "0":
         doc["partial"] = int(sys.argv[5])
-    if sys.argv[6:]:
-        doc["degraded"] = sys.argv[6:]
+    if sys.argv[6]:
+        doc["restore"] = sys.argv[6]
+    if sys.argv[7:]:
+        doc["degraded"] = sys.argv[7:]
     json.dump(doc, f, indent=2)
     f.write("\n")
     f.flush()
@@ -1979,8 +2458,9 @@ with open(p + ".new", "w") as f:
 os.replace(p + ".new", p)
 d = os.open(os.path.dirname(p), os.O_RDONLY)
 os.fsync(d)
-os.close(d)' "$BK/restorable.json" "$STAMP" "backotter/machines/$mid" "$SNAP_ID" "$PARTIAL" "${DEGRADED[@]}"
+os.close(d)' "$BK/restorable.json" "$STAMP" "backotter/machines/$mid" "$SNAP_ID" "$PARTIAL" "$RESTORE" "${DEGRADED[@]}"
 must btrfs filesystem sync "$BK"
 STEP=done RESULT=PASS REASON=
-[[ $PARTIAL -eq 0 ]] || RESULT=PARTIAL
+[[ $PARTIAL -eq 0 && -z $RESTORE ]] || RESULT=PARTIAL
+[[ ${#LEFT[@]} -eq 0 ]] || RESULT=PARTIAL
 exit 0

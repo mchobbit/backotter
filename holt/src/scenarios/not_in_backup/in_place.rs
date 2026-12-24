@@ -100,10 +100,11 @@ fn an_unmounted_partition_beside_an_own_tree_is_refused_whatever_it_holds() {
             let (on, args) = (itself(&t, &disks), in_place(&disks));
             let p = only_copies(&v, &on, &args, &[]);
             assert_eq!(p.len(), 1, "{os} {what}: {p:?}");
+            let copy = if is == UNSURE { "may be" } else { "is" };
             assert_eq!(
                 p[0].text,
                 format!(
-                    "{dev}: its {what} is on /dev/vdc{n} right now{is}, but it was mounted nowhere when the dump was made, and the backup of {os} is its own tree, {tree}, so no backup of files has what is on it: this is its only copy, and the restore would erase it and {then}; back it up another way (or copy off what it holds), then give --accept-empty {dev} to restore onto /dev/vdc {accepted}"
+                    "{dev}: its {what} is on /dev/vdc{n} right now{is}, but it was mounted nowhere when the dump was made, and the backup of {os} is its own tree, {tree}, so no backup of files has what is on it: this {copy} its only copy, and the restore would erase it and {then}; back it up another way (or copy off what it holds), then give --accept-empty {dev} to restore onto /dev/vdc {accepted}"
                 )
             );
             assert_eq!(why_and_way(&p[0]), ("unmounted", None), "{os} {what}");
@@ -494,7 +495,7 @@ fn a_partition_in_luks_beside_an_own_tree_is_refused_by_its_container() {
             assert_eq!(
                 p[0].text,
                 format!(
-                    "dm-40: its ext4 \"mine\" is on /dev/vdc{n} right now, in LUKS (or one that a restore has made there since: it doesn't show which), but {but}: this is its only copy, and the restore would erase it and make it anew, EMPTY; back it up another way (or copy off what it holds), then give --accept-empty dm-40 to restore onto /dev/vdc with it made anew empty"
+                    "dm-40: its ext4 \"mine\" is on /dev/vdc{n} right now, in LUKS (or one that a restore has made there since: it doesn't show which), but {but}: this may be its only copy, and the restore would erase it and make it anew, EMPTY; back it up another way (or copy off what it holds), then give --accept-empty dm-40 to restore onto /dev/vdc with it made anew empty"
                 )
             );
             let why = if at.is_some() {

@@ -1244,7 +1244,8 @@ def cmd_apply(a):
     from bs2lib import reuse as RU
     print(f"BS2_SHARE_BACKUP={1 if RU.backup_shareable(c)[0] else 0}")
     print("BS2_JUDGE=(" + " ".join(q(x) for x in judge) + ")")
-    print("BS2_FSJUDGE=(" + (" --new-uuids" if ex["new_uuids"] else "") + ")")
+    # (--drifted: load may write a store system's kept loader: judge.py esp_stage.)
+    print("BS2_FSJUDGE=(--drifted" + (" --new-uuids" if ex["new_uuids"] else "") + ")")
     # The leftovers set's: the stale layer to seed, and each partition's type.
     from bs2lib import leftovers as LO
     sd = c.get("layer_seed")

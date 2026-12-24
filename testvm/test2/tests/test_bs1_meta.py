@@ -1,9 +1,9 @@
 """bs1-manifest and the metadata of what a boot may change: another mode,
-owner, SELinux label, ACL or other attribute of an entry that is otherwise as
-it was is reported wherever it is, also where a boot's own files come and go
-(EXPECTED and the systems' lists), but for the few changes known to be a
-boot's (META_EXPECTED, with rows of the runs that showed them).  Made-up
-manifests: no root, no VM."""
+owner, SELinux label, ACL or other attribute of an entry both sides have is
+reported wherever it is and whatever else of it moved, also where a boot's own
+files come and go (EXPECTED and the systems' lists), but for the few changes
+known to be a boot's (META_EXPECTED, with rows of the runs that showed them);
+and what a boot may have removed (GONE).  Made-up manifests: no root, no VM."""
 
 import base64
 import contextlib
@@ -17,6 +17,7 @@ import struct
 import tempfile
 import unittest
 from pathlib import Path
+from unittest import mock
 
 if os.geteuid() == 0:
     raise unittest.SkipTest("BackShot1's tests don't run as root")     # as the others' (test_bs1_manifest.py)
@@ -37,6 +38,18 @@ M = load("bs1_manifest_under_test_meta", BS1 / "bs1-manifest")
 LABEL, ACL, DEFAULT = "security.selinux", "system.posix_acl_access", "system.posix_acl_default"
 FILE, DIR, LINK = "0o100644", "0o40755", "0o120777"
 THEN, LATER = "1790000000000000000", "1790000100000000000"
+STEAM = "home/deck/.local/share/Steam/"
+# The Steam client's manifest of its packages, and files of the real one
+# (steamos-3.9.8-20261215-064141) named for their version or content.
+CLIENT = STEAM + "package/steam_client_steamdeck_stable_steamrt64.manifest"
+RUNTIME = STEAM + "steamrt64/pv-runtime/steam-runtime-steamrt/"
+VERSIONED = [STEAM + p for p in (
+    "package/bins_steamrt64.zip.vz.185e588d04da860041cad5d0e88b5cd8712dba9a_42225321", "package/strings_en_all.zip.feda688b91f12c45b6e576c6ca63705793617543",
+    "steamui/4135.js", "steamui/css/8624.css", "steamui/chunk~2dcc5aaf7.js", "steamui/css/chunk~1a96cdf59.css", "steamui/libraries/libraries~00299a408.js",
+    "bin/hardwareupdater/IBEX_FW_6925D603.fw", "clientui/images/8669e97b288da32670e77181618c3dfb.png", "steamrt64/libavcodec.so.62",
+    "ubuntu12_32/video/libavutil.so.59", "ubuntu12_32/libx264.so.142.md5")] + [RUNTIME + p for p in (
+        "steamrt3c_platform_3c.0.20261103.268067", "steamrt3c_platform_3c.0.20261103.268067/files/bin/bash",
+        "pressure-vessel/metadata/steam-runtime-tools_0.20261103.0.txt", "pressure-vessel/lib/x86_64-linux-gnu/steam-runtime-tools-0/libffi.so.6")]
 
 
 def label(typ, user="system_u"):
@@ -95,6 +108,10 @@ FILES = ["var/lib/NetworkManager/secret_key", "var/lib/postgresql/17/main/base/1
 DIRS = ["var/lib/private", "var/spool/cron", "var/cache/private", "home/m/.config/dconf", "home/m/.local/share/keyrings", "etc/NetworkManager/system-connections/x"]
 
 
+# What of a file a boot may write again: nothing, its bytes, its size, its time.
+AGAIN = [{}, dict(extra="bb"), dict(size=9, extra="bb"), dict(mtime=LATER)]
+
+
 class Reported(Case):
     def test_a_files_metadata(self):
         a = dict(mode="0o100600", uid=1000, gid=1000, **{LABEL: label("var_t"), ACL: acl((1, 6), (4, 0), (32, 0)), "user.x": b"1"})
@@ -103,15 +120,13 @@ class Reported(Case):
                                  (dict(gid=65534), "changed: {} (gid 1000 -> 65534)"), (dict(uid=0, gid=0), "changed: {} (uid 1000 -> 0, gid 1000 -> 0)"),
                                  ({LABEL: label("unlabeled_t")}, "xattrs: {} (security.selinux: "), ({ACL: acl((1, 6), (4, 4), (32, 4))}, "xattrs: {} (" + ACL),
                                  ({"user.x": b"2"}, "xattrs: {} (user.x: b'1' -> b'2')")):
-                if rel.startswith("boot/") and LABEL in change:
-                    continue                                # load's setfiles (relabeled_boot)
-                with self.subTest(rel=rel, change=change):
-                    self.reported(rel, row(**a), row(**{**a, **change}), line.format(rel))
+                for then in AGAIN:
+                    with self.subTest(rel=rel, change=change, then=then):
+                        self.reported(rel, row(**a), row(**{**a, **change, **then}), line.format(rel))
             for lost in (LABEL, ACL, "user.x"):
-                if rel.startswith("boot/") and lost == LABEL:
-                    continue
-                with self.subTest(rel=rel, lost=lost):
-                    self.reported(rel, row(**a), row(**{k: v for k, v in a.items() if k != lost}), f"xattrs: {rel} ({lost}: ")
+                for then in AGAIN:
+                    with self.subTest(rel=rel, lost=lost, then=then):
+                        self.reported(rel, row(**a), row(**{**{k: v for k, v in a.items() if k != lost}, **then}), f"xattrs: {rel} ({lost}: ")
 
     def test_a_directorys_metadata(self):
         # With a new mtime too: what is in it came and went.
@@ -127,25 +142,38 @@ class Reported(Case):
 
     def test_a_links_owner(self):
         a = dict(mode=LINK, uid=1000, gid=1000, extra="../x")
-        self.reported("home/m/.config/x", row(**a), row(**{**a, "uid": 0}), "changed: home/m/.config/x (uid 1000 -> 0)")
+        for then in ({}, dict(extra="../y", mtime=LATER)):
+            self.reported("home/m/.config/x", row(**a), row(**{**a, "uid": 0, **then}), "changed: home/m/.config/x (uid 1000 -> 0)")
 
     def test_a_boots_own_is_still_expected(self):
-        """Written again (other bytes, or a new time), gone or new: as before,
-        whatever its mode, owner and attributes are then."""
-        a = dict(mode="0o100600", uid=1000, gid=1000, **{LABEL: label("var_t")})
-        b = {**a, "mode": FILE, "uid": 0, LABEL: label("var_log_t")}
+        """Written again (other bytes, another size, a new time), or new, and
+        with any type: the lists' to excuse, whatever a new one's mode is."""
+        a = dict(mode="0o100600", uid=1000, gid=1000, **{LABEL: label("var_t"), ACL: acl((1, 6), (4, 0), (32, 0))})
         for rel in FILES:
             with self.subTest(rel=rel):
-                self.passes(rel, row(**a), row(**{**b, "extra": "bb"}), "changed: 1, of which unexpected: 0")
-                self.passes(rel, row(**a), row(**{**b, "mtime": LATER}), "xattrs: 1, of which unexpected: 0")
-                rc, out = self.compare({rel: row(**a)}, {rel + "2": row(**b)})
+                for then in AGAIN[1:]:
+                    self.passes(rel, row(**a), row(**{**a, **then}), "changed: 1, of which unexpected: 0")
+                rc, out = self.compare({}, {rel: row(**a)})
                 self.assertEqual(rc, 0, out)
-        self.passes("home/m/.config/x", row(LINK, extra="../x"), row(LINK, uid=1000, extra="../y", mtime=LATER))
+                self.passes(rel, row(**a), row(LINK, extra="../x"), "xattrs: 1, of which unexpected: 0")
+        self.passes("home/m/.config/x", row(LINK, extra="../x"), row(LINK, extra="../y", mtime=LATER))
+
+    def test_no_list_excuses_more_than_what_is_written_again(self):
+        """Its mode is a boot's, its bytes aren't, or the reverse: the one
+        doesn't excuse the other."""
+        # accounts-daemon's 0600, outside and inside the lists.
+        rel = "var/lib/AccountsService/users/m"
+        self.passes(rel, row(), row("0o100600", extra="bb", size=9, mtime=LATER), "accounts-daemon made its users' files 0600 (1): expected")
+        self.reported(M.FWUPD_CONF, row(), row("0o100640", extra="bb"), f"changed: {M.FWUPD_CONF}")
+        self.reported("usr/bin/x", row(), row("0o100755", extra="bb"), "changed: usr/bin/x (mode 0o100644 -> 0o100755)")
+        rc, out = self.compare({"var/log/x": row(size=9)}, {"var/log/x": row(uid=3, size=10, mtime=LATER)})
+        self.assertIn("\nchanged: 1, of which unexpected: 1\n", "\n" + out)
 
     def test_a_held_boot_file(self):
-        # rEFInd's (KEPT): its bytes, and its metadata where nothing else moved.
+        # rEFInd's (KEPT): its bytes, and its metadata.
         rel = "boot/efi/EFI/refind/refind_x64.efi"
         self.reported(rel, row("0o100755"), row("0o100700"), f"changed: {rel} (mode 0o100755 -> 0o100700)")
+        self.reported(rel, row("0o100755"), row("0o100700", mtime=LATER), f"changed: {rel} (mode 0o100755 -> 0o100700)")
         self.passes(rel, row("0o100755"), row("0o100755", mtime=LATER))
 
     def test_a_systems_own_lists(self):
@@ -219,6 +247,62 @@ class Known(Case):
             with self.subTest(rel=rel, a=a, b=b):
                 self.reported(rel, d(**a), d(**b), f"xattrs: {rel} (")
 
+    def again(self, rel, a, b, who):
+        """The change from A to B of REL is WHO's, where REL was written again."""
+        for then in AGAIN[1:]:
+            self.passes(rel, row(**a), row(**{**b, **then}), f"metadata: {who} (1): expected")
+        self.reported(rel, row(**a), row(**b), "changed: " if {k: a.get(k) for k in ("mode", "uid", "gid")} != {k: b.get(k) for k in ("mode", "uid", "gid")} else "xattrs: ")
+
+    def test_journald(self):
+        # aerynos-2026.11-20261118-165316 (its groups' ACL too), and as ever.
+        d = "var/log/journal/32984b89bf5845c38eff22b4f43d5b3c"
+        rights = lambda wheel, mask=4, *more: acl((1, 6), (4, wheel), (8, wheel, 16), (8, 4, 28), *more, (16, mask), (32, 0))
+        base = dict(mode="0o100640", gid=999, **{LABEL: label("var_log_t")})
+        was = {**base, M.CRTIME: b"\1" * 8, ACL: rights(4)}
+        anew = {**was, M.CRTIME: b"\2" * 8}
+        for rel in (f"{d}/system.journal", f"{d}/user-1000.journal"):
+            self.again(rel, was, anew, "journald made its journal anew")
+            self.again(rel, was, {**anew, ACL: rights(5)}, "journald made its journal anew")
+            self.again(rel, {**was, M.XFS_ACL: b"x"}, {**anew, ACL: rights(5), M.XFS_ACL: b"y"}, "journald made its journal anew")
+        rel = f"{d}/system.journal"
+        for b in ({**anew, "mode": "0o100600"}, {**anew, "uid": 1000}, {**anew, "gid": 0}, {**anew, LABEL: label("var_t")}, {**anew, "user.x": b"1"},
+                  {**anew, ACL: rights(4, 6)}, {**anew, ACL: rights(5, 5)}, {**anew, ACL: rights(4, 4, (8, 4, 1000))}, {**anew, M.XFS_ACL: b"x"},
+                  {k: v for k, v in anew.items() if k != ACL}, {k: v for k, v in was.items() if k != M.CRTIME}, {**was, ACL: rights(5)}):
+            with self.subTest(b=b):
+                rc, out = self.compare({rel: row(**was)}, {rel: row(**{**b, "extra": "bb"})})
+                self.assertEqual(rc, 1, out)
+        for rel in (f"{d}/x.journal", f"{d}/system@1.journal", "var/log/system.journal", "var/lib/x/system.journal"):
+            self.reported(rel, row(**was), row(**{**anew, "extra": "bb"}), f"xattrs: {rel} ({M.CRTIME}: ")
+
+    def test_dnf5s_log(self):
+        # fedora-45-20261120-053419.
+        was, now = {LABEL: label("var_log_t")}, {LABEL: label("rpm_log_t")}
+        for rel in ("var/log/dnf5.log", "var/log/dnf5.log.1"):
+            self.again(rel, was, now, "dnf5 made its log anew, with the policy's label")
+            self.reported(rel, row(**now), row(**{**was, "extra": "bb"}), f"xattrs: {rel} (")
+            self.reported(rel, row(**was), row(extra="bb"), f"xattrs: {rel} (")
+        self.reported("var/log/x.log", row(**was), row(**{**now, "extra": "bb"}), "xattrs: var/log/x.log (")
+
+    def test_cupsds_printers(self):
+        # easyos-7.5.3-20261212-192358's upper, as / there.
+        for rel in ("etc/cups/printers.conf", "etc/cups/printers.conf.O"):
+            self.again(rel, {M.OVL_ORIGIN: b"lower"}, {}, "cupsd made its printers.conf anew, copied up from no lower layer")
+            for a, b in (({}, {M.OVL_ORIGIN: b"x"}), ({M.OVL_ORIGIN: b"x"}, {M.OVL_ORIGIN: b"y"}), ({M.OVL_ORIGIN: b"x", "user.x": b"1"}, {})):
+                self.reported(rel, row(**a), row(**{**b, "extra": "bb"}), f"xattrs: {rel} (")
+        self.reported("etc/cups/cupsd.conf", row(**{M.OVL_ORIGIN: b"x"}), row(extra="bb"), "xattrs: ")
+
+    def test_loads_boot_stage(self):
+        # gentoo-2.18-20261201-135939; zorin-18-20261116-181641 and MX.
+        for rels, was, now, who in ((["boot/initramfs-6.18.40-gentoo-dist.img"], FILE, "0o100600", "load's dracut made the initramfs again, 0600"),
+                                    ([f"boot/grub/x86_64-efi/{f}" for f in ("core.efi", "grub.efi", "load.cfg")] + ["boot/grub/i386-pc/core.img"],
+                                     "0o100664", FILE, "load's grub-install made its image again, 0644")):
+            for rel in rels:
+                self.again(rel, dict(mode=was), dict(mode=now), who)
+                for a, b in ((row(now), row(was, extra="bb")), (row(was), row(now, uid=5, extra="bb")), (row(was), row("0o100666", extra="bb"))):
+                    self.reported(rel, a, b, f"changed: {rel} (")
+        for rel in ("boot/grub/grub.cfg", "boot/grub/x86_64-efi/normal.mod", "boot/vmlinuz-6.18"):
+            self.reported(rel, row("0o100664"), row(extra="bb"), f"changed: {rel} (mode ")
+
     def test_as_the_running_system_has_it(self):
         # deepin's var is persistent/var: accounts-daemon's file is there.
         head = f"{M.DEEPIN_DEFAULT}\t{json.dumps({'ext': 'x', 'etc': [], 'usr': [], 'opt': []})}\n"
@@ -245,14 +329,191 @@ class Known(Case):
                 for line in lines:
                     self.assertIn(f"\n{line}", out)
 
+    def test_the_labels_a_relabelling_boot_leaves(self):
+        """The policy's types: never none or unlabeled_t, on no path, and under
+        /boot, where they are known, no other than those."""
+        def relabelled(rel, was, now):
+            return self.compare({rel: was, M.RELABEL_MARK: row()}, {rel: now})
+        rows = lambda **types: {k: row(**({LABEL: label(t)} if t else {})) for k, t in types.items()}
+        r = rows(bare="", lost="unlabeled_t", boot="boot_t", usr="usr_t", shadow="etc_shadow_t", map="system_map_t", fat="dosfs_t", found="lost_found_t")
+        k, m, esp, found = "boot/vmlinuz-6", "boot/System.map-6", "boot/efi/EFI/fedora/shimx64.efi", "boot/lost+found"
+        for rel, was, now in (("usr/bin/x", "bare", "usr"), ("usr/bin/x", "lost", "usr"), ("etc/shadow", "usr", "shadow"), (k, "bare", "boot"), (k, "lost", "boot"),
+                              (k, "usr", "boot"), (m, "bare", "map"), (esp, "bare", "fat"), (found, "bare", "found"), (found, "lost", "found")):
+            with self.subTest(rel=rel, was=was, now=now):
+                rc, out = relabelled(rel, r[was], r[now])
+                self.assertEqual(rc, 0, out)
+                self.assertIn("xattrs: 1, of which unexpected: 0\n", out)
+        for rel, was, now in (("usr/bin/x", "usr", "lost"), ("usr/bin/x", "bare", "lost"), ("usr/bin/x", "usr", "bare"), ("var/lib/x", "usr", "lost"),
+                              (k, "boot", "lost"), (k, "bare", "lost"), (k, "boot", "bare"), (k, "boot", "shadow"), (k, "bare", "shadow"), (k, "boot", "fat"),
+                              (k, "bare", "found"), (esp, "fat", "lost"), (esp, "fat", "bare")):
+            with self.subTest(rel=rel, was=was, now=now):
+                rc, out = relabelled(rel, r[was], r[now])
+                self.assertEqual(rc, 1, out)
+                self.assertIn(f"\nxattrs: {rel} (", out)
+        user = row(**{LABEL: label("unlabeled_t", "unconfined_u")})
+        self.assertEqual(relabelled("usr/bin/x", r["lost"], user)[0], 1)
+        self.assertEqual(relabelled("usr/bin/x", r["usr"], row(**{LABEL: b"usr_t"}))[0], 1)
+
+    def test_what_a_relabelling_boot_leaves_without_a_label(self):
+        """The policy's <<none>> paths, as the installer's leftovers of
+        nobara-44-20261221-070911: the kernel lists no label there, so they
+        are as they were.  An unlabeled_t it does list is a stored one."""
+        lost = label("unlabeled_t")
+        for listed, want in (([], "-"), (["user.x"], "user.x=" + base64.b64encode(b"1").decode())):
+            with mock.patch.object(M.os, "listxattr", lambda p, follow_symlinks: listed, create=True), \
+                    mock.patch.object(M.os, "getxattr", lambda p, n, follow_symlinks: lost if n == LABEL else b"1", create=True):
+                self.assertEqual(M.xattrs("mnt/sysroot/var"), want)
+        left = {"mnt/sysroot/var": row(DIR), "mnt/sysroot/var/lib/dnf/system-repo.lock": row(), "media/m/x": row()}
+        rc, out = self.compare({**left, "mnt/sysroot": row(DIR), M.RELABEL_MARK: row()}, {**left, "mnt/sysroot": row(DIR, **{LABEL: label("mnt_t")})})
+        self.assertEqual(rc, 0, out)
+        self.assertIn("xattrs: 1, of which unexpected: 0\n", out)
+        for rel in left:
+            for was, now in ((row(), row(**{LABEL: lost})), (row(**{LABEL: label("mnt_t")}), row(**{LABEL: lost})), (row(**{LABEL: label("mnt_t")}), row())):
+                with self.subTest(rel=rel, was=was, now=now):
+                    rc, out = self.compare({rel: was, M.RELABEL_MARK: row()}, {rel: now})
+                    self.assertEqual(rc, 1, out)
+                    self.assertIn(f"\nxattrs: {rel} (", out)
+
     def test_the_other_metadata_rules(self):
         """load's setfiles under /boot, btrfs's compression property and
         fwupd's 0640 go on being expected."""
-        self.passes("boot/vmlinuz-6.12", row(**{LABEL: label("usr_t")}), row(**{LABEL: label("boot_t")}))
         a, b = row(), row(**{M.BTRFS_COMPRESSION: b"zstd"})
         a[8] = b[8] = "0x4"
         self.passes("usr/bin/x", a, b, "btrfs: 1 regular files")
         self.passes(M.FWUPD_CONF, row(), row("0o100640"), "fwupd: its start made")
+
+    def test_the_labels_of_boot(self):
+        """The policy's, or the source's type with another user; not none,
+        unlabeled_t or another type, nor another attribute with it."""
+        k, m = "boot/vmlinuz-6.12", "boot/System.map-6.12"
+        bare, usr = row(), row(**{LABEL: label("usr_t")})
+        boot, other = row(**{LABEL: label("boot_t")}), row(**{LABEL: label("boot_t", "unconfined_u")})
+        lost = row(**{LABEL: label("unlabeled_t")})
+        for rel, a, b in ((k, usr, boot), (k, bare, boot), (k, lost, boot), (k, boot, other), (m, usr, row(**{LABEL: label("system_map_t")})),
+                          (k, usr, row(**{LABEL: label("usr_t", "unconfined_u")})), ("boot", row(DIR, **{LABEL: label("default_t")}), row(DIR, **{LABEL: label("boot_t")}))):
+            with self.subTest(rel=rel, a=a, b=b):
+                self.passes(rel, a, b, "xattrs: 1, of which unexpected: 0\n")
+        for a, b in ((boot, bare), (usr, bare), (boot, lost), (bare, lost), (boot, usr), (lost, row(**{LABEL: label("unlabeled_t", "unconfined_u")})),
+                     (boot, row(**{LABEL: b"boot_t"})), (usr, row(**{LABEL: label("boot_t"), "user.x": b"1"}))):
+            with self.subTest(a=a, b=b):
+                self.reported(k, a, b, f"xattrs: {k} (")
+        self.reported("usr/bin/x", usr, boot, "xattrs: usr/bin/x (")
+
+
+class Gone(Case):
+    """What the restored system lacks: GONE's, not all that EXPECTED takes."""
+
+    def lacks(self, rel, rc, r=None, others=None):
+        got, out = self.compare({**(others or {}), rel: r or row()}, others or {})
+        self.assertEqual(got, rc, f"{rel}: {out}")
+        self.assertIn(f"missing: 1, of which unexpected: {rc}\n", out)
+
+    def test_what_never_came_back(self):
+        for rel in ("var/lib/NetworkManager", "var/lib/NetworkManager/secret_key", "var/lib/selinux/targeted/active/policy.kern", "var/lib/AccountsService/users/m",
+                    "var/lib/bluetooth/00:11/settings", "var/lib/fwupd/pending.db", "var/spool/cron/crontabs/m", "var/spool/cron", "var/log/wtmp", "var/log/journal",
+                    "var/log/journal/32984b89bf5845c38eff22b4f43d5b3c/system.journal", "var/log/dpkg.log", "var/backups/dpkg.status", "home/m/.config/autostart/x.desktop",
+                    "home/m/.local/share/keyrings/login.keyring", "home/m/.local/share/flatpak/app/org.x/current", "home/m/.bash_history", "root/.config/x", "root/.ssh/known_hosts",
+                    "etc/NetworkManager/system-connections/wifi.nmconnection", "etc/cups/printers.conf", "etc/ssh/ssh_host_rsa_key", "etc/resolv.conf", "etc/selinux/x/active/y",
+                    "boot/grub/grub.cfg", "boot/grub/x86_64-efi/core.efi", "boot/initramfs-6.18.40.img", "boot/loader/entries/x.conf", "boot/efi/EFI/debian/shimx64.efi",
+                    # What else Steam has there, its container's runtime too.
+                    STEAM + "steam.sh", STEAM + "userdata/1/config/localconfig.vdf", STEAM + "config/htmlcache/Default/Cookies", STEAM + "steamapps/common/game/x",
+                    STEAM + "steamrt64/pv-runtime/steam-runtime-steamrt/var", STEAM + "steamrt64/pv-runtime/steam-runtime-steamrt/var/.ref",
+                    "swapfile", "var/snap/x/1/y", "usr/bin/x"):
+            with self.subTest(rel=rel):
+                self.lacks(rel, 1)
+
+    def test_what_boots_removed(self):
+        """Of the kept runs, by the run or the program."""
+        for rel in ("tmp/systemd-private-620465e52bf34d8fa9846747f1d715c7-colord.service-1I70uy/tmp", "var/tmp/flatpak-cache-X", "var/cache/apt/archives/partial",
+                    "root/.cache/keyring-4B2S01", "home/m/.cache/x", "var/lib/lightdm/.cache/x", "home/m/.local/share/gvfs-metadata/root-be827500.log",
+                    "var/lib/lightdm/.local/share/gvfs-metadata/root-1be0d2a1.log", "home/default/.config/pearOS NiceC0re Installer/blob_storage/9ab6140f",
+                    "home/m/.local/share/flatpak/repo/tmp/staging-e8e23e72/x", "home/m/.local/share/gnome-shell/notifications", "var/lib/chrony/192.0.2.1.nts",
+                    "var/lib/sudo/ts/1000", "var/vlogs/x", "boot/grub/grub-btrfs.cfg", "boot/grub/locale/en_AU.mo", "boot/grub2/i386-pc/pkcs1_v15.mod",
+                    STEAM + "steamrt64/pv-runtime/steam-runtime-steamrt/var/tmp-FWNC03", STEAM + "steamrt64/pv-runtime/steam-runtime-steamrt/var/tmp-FWNC03/usr/bin/x",
+                    STEAM + "config/htmlcache/Default/blob_storage/e21819ab-b720-439e-835d-066a619730e3",
+                    STEAM + "appcache/httpcache/3f/3f1c0e5b_0", STEAM + "config/htmlcache/Default/Code Cache/js/b0236e0ed9ec20d2_0",
+                    STEAM + "config/htmlcache/Default/Cache/Cache_Data/4d83a13063b5ccd8_0", STEAM + "config/htmlcache/GrShaderCache/f_000001",
+                    # Not seen, but surely removed.
+                    STEAM + "steamapps/common/SteamLinuxRuntime_sniper/var/tmp-ABCDEF/x", "var/lib/x/db.sqlite-wal", "home/m/.config/x/y.db-journal", "usr/lib/sysimage/rpm/rpmdb.sqlite-shm", "var/log/syslog.7", "var/log/apt/term.log.12.gz",
+                    "var/log/dnf.log-20261101", "var/log/journal/32984b89bf5845c38eff22b4f43d5b3c/system@00065a.journal", "var/log/journal/32984b89/user-1000@1-2.journal~",
+                    "var/crash/_usr_bin_x.0.crash", "var/spool/cups/d00001-001", "etc/cups/ppd/HP.ppd", "var/backups/dpkg.status.6.gz", "boot/efi/loader/entries/x+3.conf", "swapfile/2"):
+            with self.subTest(rel=rel):
+                self.lacks(rel, 0)
+
+    def test_a_steam_client_that_updated_itself(self):
+        """What the update removes, and only of a client that did: its
+        package/ has another manifest, or one of another channel."""
+        gone = {p: row("0o100755", 1000, 1000) for p in VERSIONED}
+        for now in ({CLIENT: row(extra="bb", mtime=LATER)}, {CLIENT: row(), CLIENT.replace("stable", "publicbeta"): row()}):
+            with self.subTest(now=list(now)):
+                rc, out = self.compare({**gone, CLIENT: row()}, now)
+                self.assertEqual(rc, 0, out)
+                self.assertIn(f"Steam: the client in {STEAM[:-1]} has updated itself since the backup (package/ has another manifest), so {len(gone)} files gone", out)
+        # The same client (its manifest at most written again), no manifest,
+        # another user's client that updated itself.
+        other = CLIENT.replace("deck", "m", 1)
+        for was, now in (({CLIENT: row()}, {CLIENT: row()}), ({CLIENT: row()}, {CLIENT: row(mtime=LATER)}), ({CLIENT: row()}, {}), ({}, {}),
+                         ({CLIENT: row(), other: row()}, {CLIENT: row(), other: row(extra="bb")})):
+            with self.subTest(was=list(was), now=list(now)):
+                rc, out = self.compare({**gone, **was}, now)
+                self.assertEqual(rc, 1, out)
+                for p in gone:
+                    self.assertIn(f"\nmissing: {p}\n", out)
+
+    def test_what_an_updated_steam_client_keeps(self):
+        """A user's files, the settings, the games, and what of the client's
+        isn't named for a version."""
+        for rel in [STEAM + p for p in (
+                "steam.sh", "userdata/1/config/localconfig.vdf", "userdata/1/760/remote/20261215064141_1.jpg", "config/config.vdf", "config/loginusers.vdf",
+                "config/htmlcache/Default/Cookies", "config/htmlcache/Default/Local Storage/leveldb/000003.log", "steamapps/appmanifest_620.acf",
+                "steamapps/common/game/libavcodec.so.62", "steamapps/common/game/1234.js", "compatibilitytools.d/GE-Proton9-1/files/lib/libx.so.1",
+                "steamui/library.js", "steamui/skins/1234.js", "steamui/css/library.custom.css", "steamui/index.html", "steamrt64/steam", "steamrt64/libcef.so",
+                "package/beta", "package/x.zip", "package/steam_client_steamdeck_stable_ubuntu12.installed", "controller_base/templates/mine_1.vdf")] + [
+                RUNTIME + "run", RUNTIME + "var/.ref", RUNTIME + "pressure-vessel/metadata/packages.txt", "home/deck/steamui/4135.js",
+                "home/deck/Documents/libx.so.1", "usr/lib/libavcodec.so.62"]:
+            with self.subTest(rel=rel):
+                rc, out = self.compare({rel: row(), CLIENT: row()}, {CLIENT: row(extra="bb")})
+                self.assertEqual(rc, 1, out)
+                self.assertIn("missing: 1, of which unexpected: 1\n", out)
+
+    def test_what_an_updated_steam_client_wrote(self):
+        """New files and other bytes, as ever; and 0755, where Valve's image
+        had 0700, on a file the update brought back, whatever its name.  No
+        other metadata, and nothing of a user's."""
+        was, now = {CLIENT: row()}, {CLIENT: row(extra="bb")}
+        own = dict(uid=1000, gid=1000)
+        chunk, image = STEAM + "steamui/4006.js", row("0o100700", **own)
+        for rel in (STEAM + "steamrt64/steam", STEAM + "steam.sh", chunk):
+            rc, out = self.compare({**was, rel: row("0o100755", **own)}, {**now, rel: row("0o100755", size=9, mtime=LATER, extra="bb", **own), rel + ".new": row(**own)})
+            self.assertEqual(rc, 0, out)
+        plain = [STEAM + p for p in ("steamui/library.js", "steamui/steamaudio.js", "steam/cached/windowscompat.res", "steamrt64/steam", "steam.sh")]
+        for rel in [chunk, *plain]:
+            for b in (row("0o100755", **own), row("0o100755", size=9, mtime=LATER, extra="bb", **own)):
+                with self.subTest(rel=rel, b=b):
+                    rc, out = self.compare({**was, rel: image}, {**now, rel: b})
+                    self.assertEqual(rc, 0, out)
+        lib, user = plain[0], ["config/config.vdf", "userdata/1/config/x", "steamapps/common/game/run.sh", "compatibilitytools.d/GE-Proton9-1/proton"]
+        for rel, a, b, n in (*((STEAM + p, image, row("0o100755", **own), now) for p in user), (lib, image, row("0o100755", **own), was),
+                             (lib, image, row("0o100777", **own), now), (lib, image, row("0o100755"), now), (lib, row("0o100600", **own), row("0o100755", **own), now),
+                             (lib.replace("deck", "m", 1), image, row("0o100755", **own), now), ("home/deck/.local/share/x", image, row("0o100755", **own), now),
+                             (chunk, image, row("0o100755", **own), was), (chunk, image, row("0o100777", **own), now), (chunk, image, row("0o100755"), now),
+                             (chunk, row("0o100755", **own), image, now)):
+            with self.subTest(rel=rel, a=a, b=b, n=n):
+                rc, out = self.compare({**was, rel: a}, {**n, rel: b})
+                self.assertEqual(rc, 1, out)
+                self.assertIn(f"\nchanged: {rel} (", out)
+
+    def test_a_systems_own_list_goes_on(self):
+        self.lacks("nix/var/nix/temproots/1714", 0, others={"etc/NIXOS": row()})
+        self.lacks("var/run/bs1-cron/6415", 0, others={M.FREEBSD_SOURCE: row()})
+        self.lacks("var/lib/x", 1, others={"etc/NIXOS": row()})
+
+    def test_by_the_path_the_running_system_has(self):
+        # deepin's var and homes.
+        head = f"{M.DEEPIN_DEFAULT}\t{json.dumps({'ext': 'x', 'etc': [], 'usr': [], 'opt': []})}\n"
+        for rel, rc in (("persistent/var/lib/sudo/ts/1000", 0), ("persistent/var/lib/x", 1)):
+            got, out = self.compare({rel: row()}, {}, head=head)
+            self.assertEqual(got, rc, out)
 
 
 if __name__ == "__main__":

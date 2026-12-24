@@ -9,11 +9,22 @@
 )]
 
 use super::Content;
-use crate::bytes::{ByteSource, le32, le64, sub, uuid};
-use crate::json::Obj;
+use crate::bytes::{ByteSource, be32, le32, le64, sub, uuid};
+use crate::json::{Obj, Value};
 
 /// Page sizes a Linux swap header may be built for.
 const PAGE_SIZES: &[u64] = &[4096, 8192, 16384, 65536];
+
+/// How to read the numbers of the swap header H: a version 1 in the other
+/// byte order (a big-endian machine's `mkswap`) makes it one in that order,
+/// as for the kernel.
+fn header_reader(h: &[u8]) -> fn(&[u8], usize) -> u32 {
+    if le32(h, 0) != 1 && be32(h, 0) == 1 {
+        be32
+    } else {
+        le32
+    }
+}
 
 pub fn swap(src: &dyn ByteSource) -> Option<Content> {
     for &ps in PAGE_SIZES {
@@ -32,19 +43,21 @@ pub fn swap(src: &dyn ByteSource) -> Option<Content> {
             _ => continue,
         };
         let h = src.read_at(1024, 512);
+        // (The ancient v0 has no header.)
+        let read = if v1 { header_reader(&h) } else { le32 };
         // blkid's VERSION is the header's own version field (1), not the
         // "2" in the magic.
         let version = if v1 {
-            le32(&h, 0).to_string()
+            read(&h, 0).to_string()
         } else {
             "0".to_string()
         };
-        let last_page = u64::from(le32(&h, 4));
+        let last_page = u64::from(read(&h, 4));
         let mut d = Obj::new()
             .set("page_size", ps)
             .set("last_page", last_page)
             .set("size_bytes", (last_page + 1) * ps);
-        d.put("bad_pages", le32(&h, 8));
+        d.put("bad_pages", read(&h, 8));
         d.put_some("hibernation_image", hibernation);
         let uuid_bytes = sub(&h, 12, 16);
         return Some(Content {
@@ -62,6 +75,27 @@ pub fn swap(src: &dyn ByteSource) -> Option<Content> {
         });
     }
     None
+}
+
+/// Whether the swap area C, which `swap` found on SRC, a disk or array as a
+/// whole, can be one still: its header is version 1, in either byte order,
+/// and counts no more pages than SRC has, or the kernel refuses it
+/// (mm/swapfile.c, `read_swap_header`).  A GPT written over one made for
+/// 64 KiB pages leaves its magic, and has entries where its header was.
+pub fn swap_fits(src: &dyn ByteSource, c: &Content) -> bool {
+    let v = c.to_json();
+    let Some(page) = v.get("page_size").and_then(Value::as_u64) else {
+        return false;
+    };
+    // (The ancient v0 has no header.)
+    if src.read_at(page.saturating_sub(10), 10) == b"SWAP-SPACE" {
+        return true;
+    }
+    let h = src.read_at(1024, 8);
+    let read = header_reader(&h);
+    let last = u64::from(read(&h, 4));
+    let pages = src.size().checked_div(page).unwrap_or(0);
+    read(&h, 0) == 1 && last > 0 && last < pages
 }
 
 pub fn iso9660(src: &dyn ByteSource) -> Option<Content> {
@@ -328,6 +362,90 @@ mod tests {
         assert_eq!(d.get("page_size").and_then(Value::as_u64), Some(65536));
         assert_eq!(c.uuid, None);
         assert_eq!(c.label, None);
+    }
+
+    /// A big-endian machine's swap area, whose header the kernel takes too:
+    /// its fields read as the same area's here.
+    #[test]
+    fn swap_big_endian() {
+        for ps in [4096, 65536] {
+            let mut img = vec![0u8; 256 * ps];
+            img[1024..1052].copy_from_slice(&sample::swap(2, "")[1024..1052]);
+            img[1052..1057].copy_from_slice(b"swap0");
+            img[1028..1032].copy_from_slice(&255u32.to_le_bytes());
+            img[1032..1036].copy_from_slice(&3u32.to_le_bytes());
+            img[ps - 10..ps].copy_from_slice(b"SWAPSPACE2");
+            let here = swap(&MemSource(img.clone())).unwrap().to_json();
+            for field in img[1024..1036].chunks_exact_mut(4) {
+                field.reverse();
+            }
+            let src = MemSource(img);
+            let c = swap(&src).unwrap();
+            assert!(swap_fits(&src, &c));
+            let v = c.to_json();
+            assert_eq!(v, here);
+            let n = |k: &str| v.get(k).and_then(Value::as_u64);
+            assert_eq!(c.version.as_deref(), Some("1"));
+            assert_eq!(n("last_page"), Some(255));
+            assert_eq!(n("size_bytes"), Some(256 * ps as u64));
+            assert_eq!(n("bad_pages"), Some(3));
+        }
+        // A version that is 1 in neither order reads as before.
+        let mut img = sample::swap(256, "");
+        img[1024..1028].copy_from_slice(&2u32.to_be_bytes());
+        let c = swap(&MemSource(img)).unwrap();
+        assert_eq!(c.version.as_deref(), Some("33554432"));
+    }
+
+    /// What a disk that was swap has of it is none where the kernel would
+    /// refuse it: a GPT's entries for a header, more pages than the disk has.
+    #[test]
+    fn swap_that_fits_its_disk() {
+        let fits = |img: &[u8]| {
+            let src = MemSource(img.to_vec());
+            swap_fits(&src, &swap(&src).unwrap())
+        };
+        let with = |version: [u8; 4], last: [u8; 4], pages: usize| {
+            let mut img = sample::swap(256, "");
+            img[1024..1028].copy_from_slice(&version);
+            img[1028..1032].copy_from_slice(&last);
+            img.resize(pages * 4096, 0);
+            img
+        };
+        let (le, be) = (u32::to_le_bytes, u32::to_be_bytes);
+        assert!(fits(&sample::swap(256, "")));
+        for (version, last, pages, ok) in [
+            (le(1), le(255), 256, true),
+            (le(1), le(255), 1000, true),
+            (le(1), le(255), 255, false),
+            (le(1), le(0), 256, false),
+            (le(0), le(255), 256, false),
+            (le(2), le(255), 256, false),
+            // A big-endian machine's.
+            (be(1), be(255), 256, true),
+            (be(1), be(255), 255, false),
+            (be(1), be(0), 256, false),
+            (be(2), be(255), 256, false),
+            // Linux's type GUID, of a GPT's first partition.
+            (*b"\xaf\x3d\xc6\x0f", *b"\x83\x84\x72\x47", 256, false),
+        ] {
+            assert_eq!(
+                fits(&with(version, last, pages)),
+                ok,
+                "{version:?} {last:?} {pages}"
+            );
+        }
+        // A hibernation image's signature stands in for the magic, and the
+        // header stays; the ancient v0 has none.
+        for (magic, version, ok) in [
+            (b"S1SUSPEND\0", 1, true),
+            (b"S1SUSPEND\0", 0, false),
+            (b"SWAP-SPACE", 0, true),
+        ] {
+            let mut img = with(le(version), le(255 * version), 256);
+            img[4086..4096].copy_from_slice(magic);
+            assert_eq!(fits(&img), ok, "{magic:?} {version}");
+        }
     }
 
     #[test]

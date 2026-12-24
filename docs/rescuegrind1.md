@@ -77,9 +77,9 @@ Example: "until Sunday 16:00" (+0100) on Thu 2026-12-17: report_by
    --notes NOTES_DIR` (preflight-rg1: grind dirs, links, free room, no grind
    lock left). Fix every FAIL first.
 3. Run the rescuegrind unit tests on Linux once:
-   `cd testvm/rescuegrind/tests && python3 -m unittest` (some of rg's tests
-   need GNU tools and /proc: they fail on macOS, as they did before
-   RG1-5).
+   `cd testvm/rescuegrind/tests && python3 -m unittest` (those that need
+   GNU tools or /proc skip themselves on macOS).  `t2 self-test` runs
+   them too since 2026-12-22.
 4. `mkdir -p NOTES_DIR/out` and start `NOTES_DIR/NOTES.md` with the inputs.
 5. Launch the Workflow with `scriptPath: testvm/rescuegrind/rescuegrind1.js`,
    first with `"plan_only": true` (it returns the config and starts
@@ -108,10 +108,12 @@ Example: "until Sunday 16:00" (+0100) on Thu 2026-12-17: report_by
    the platforms the fixers' commits touch: a refresh when only `holt/src`
    or `rescue/src` moved, a full build when `stick/` did. At most
    `max_builds`. `rg --host H build P [--refresh]`, then `rg fanout` to the
-   hosts that test it. FreeBSD builds only on the two hosts that keep its
-   builder (`testvm/pick-host --all --guest freebsd15-builder`; `rg` refuses
-   another, exit 2). A failed build is a bug entry (kind `image`). Exit 7
-   (the real images changed) stops everything.
+   hosts that test it. H by `testvm/pick-host --reserve D M` with what the
+   build reserves, full or refresh: `11 10` for Linux (over a small host's
+   ceiling: a big host only), `6 10` for the others. FreeBSD builds only on
+   the two hosts that keep its builder (`testvm/pick-host --all --guest
+   freebsd15-builder`; `rg` refuses another, exit 2). A failed build is a bug
+   entry (kind `image`). Exit 7 (the real images changed) stops everything.
 4. **Run** (light). Cycle 0: the whole matrix of the layers that are on.
    Later: each rebuilt platform's smoke (L1, L6) and the cells the fixers
    named. Each word detached (`t2-detached.py`), its pid in `cN.pids`, the

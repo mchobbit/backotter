@@ -57,14 +57,25 @@
 #                         and a backup of that system has only those; one
 #                         bko-holt recognises
 #                         nothing on (fs_unrecognised, never /); an LV that
-#                         wasn't active (lv_unread); an old exported ZFS pool
+#                         wasn't active (lv_unread) and a raw volume that
+#                         isn't in the backup (raw_image_missing), which
+#                         need no --accept-empty: each such volume is found
+#                         and asked about below (not a raw volume load would
+#                         make something on, such as a LUKS container: the
+#                         plan refuses that); an old exported ZFS pool
 #                         with the backup's pool's name but another GUID, on
 #                         a disk this restore erases, or in a LUKS container
-#                         or md array there (zfs_stale_pool).  What the
-#                         backup doesn't have of it is lost.  The confirm
-#                         screen says so in plain words, and how to keep it
-#                         where that depends, and asks y before ERASE (Enter:
-#                         no).
+#                         or md array there (zfs_stale_pool); the first and
+#                         the last also where the disk can't be read, or it
+#                         can't be told whether it is still there.  What the
+#                         backup doesn't have of it is lost.  Or a
+#                         boot area the backup has no copy of
+#                         (boot_area_missing): DEV is a partition, or the
+#                         whole old disk for boot code in none; only its boot
+#                         files or boot code aren't restored.  The
+#                         confirm screen says so in plain words, and how to
+#                         keep it where that depends, and asks y before ERASE
+#                         (Enter: no).
 #                         One for each
 #   --accept-luks-defaults DEV  as bko-holt load's: the LUKS2 volume DEV
 #                         (sda3, or an LV as VG/LV), whose header metadata
@@ -87,8 +98,9 @@
 # Puppy, EasyOS, Ubuntu Core, ZimaOS, SteamOS; bko-holt refuses it otherwise),
 # whether it has nothing of it or only the image of a volume; for
 # each disk of the backup that isn't here, which disk takes it; each encrypted
-# volume's passphrase; with --accept-empty, y to restore without its files;
-# with --accept-luks-defaults, y to use cryptsetup's defaults; ERASE.
+# volume's passphrase; with --accept-empty, y to restore without its files; for
+# LVM volumes that aren't in the backup, y to restore with them empty; with
+# --accept-luks-defaults, y to use cryptsetup's defaults; ERASE.
 #
 # A backup of stacked disks (LUKS, LVM, md RAID, btrfs, ZFS: docs/design/
 # stick-stacks.md, S5) is restored as bko-holt load makes them.  Each LUKS2
@@ -162,10 +174,11 @@ ESPCOPY=() ESPLEFT=() NOENTRY=no NOLOADER='' BIOSBOOT='' ESPENTRY=() ENTRYTGT=''
 declare -A NEWDISK=()               # a disk the healed layout adds -> what it takes
 MID= MDIR= MREL= NEWLAYOUT=no SNAPARG= REPO= HOST= OS= SNAP_ID= SNAP_PATH= SNAP_WHEN= SNAP_BYTES= SNAP_TAGS= LAYOUT=
 FIT=no ONLY_DISK=no
-SRCS=() TARGETS=() OTHER=() LOAD=() REDO=no LEAVE_OUT=() LEFT_IMGS=() ACCEPT=() ACC_WORDS=() ACC_HOW=() LUKSDEF=()
+SRCS=() TARGETS=() OTHER=() LOAD=() REDO=no LEAVE_OUT=() LEFT_IMGS=() ACCEPT=() MISSING=() ACC_WORDS=() ACC_HOW=() LUKSDEF=()
 declare -A OPT_MAP=()
 
 usage() { echo "usage: bko-stick-restore [--any-disk] [--password-file FILE] [--machine ID] [--snapshot ID] [--map SRC=DEV]... [--key-file NAME=FILE]... [--passphrase-file FILE]... [--accept-empty DEV]... [--accept-luks-defaults DEV]... [--dry-run]" >&2; exit 1; }
+LAYOUT_NAME='^/?[A-Za-z0-9._+#:=@][A-Za-z0-9._+#:=@-]*(/[A-Za-z0-9._+#:=@][A-Za-z0-9._+#:=@-]*)*$'
 while [[ $# -gt 0 ]]; do
     case $1 in
         --any-disk) ANY=yes; shift ;;
@@ -180,14 +193,15 @@ while [[ $# -gt 0 ]]; do
         --key-file) [[ $# -ge 2 && $2 =~ ^[^=]+=/ ]] || usage; KEYS+=("$2"); shift 2 ;;
         --passphrase-file) [[ $# -ge 2 && $2 == /* ]] || usage; PPF+=("$2"); shift 2 ;;
         --accept-empty)
-            # As bko-holt load takes it: a layout name, or VG/LV.
-            [[ $# -ge 2 && $2 =~ ^[A-Za-z0-9._+][A-Za-z0-9._+-]*(/[A-Za-z0-9._+][A-Za-z0-9._+-]*)?$ ]] || usage
+            # As bko-holt load takes it: a layout name (sda3, or
+            # disk/by-id/ata-X1 of a dump --disk), or VG/LV.
+            [[ $# -ge 2 && $2 != /dev/* && $2 =~ $LAYOUT_NAME ]] || usage
             [[ " ${ACCEPT[*]-} " == *" $2 "* ]] || ACCEPT+=("$2")
             shift 2
             ;;
         --accept-luks-defaults)
             # A layout name, or VG/LV, as --accept-empty's.
-            [[ $# -ge 2 && $2 =~ ^[A-Za-z0-9._+][A-Za-z0-9._+-]*(/[A-Za-z0-9._+][A-Za-z0-9._+-]*)?$ ]] || usage
+            [[ $# -ge 2 && $2 != /dev/* && $2 =~ $LAYOUT_NAME ]] || usage
             [[ " ${LUKSDEF[*]-} " == *" $2 "* ]] || LUKSDEF+=("$2")
             shift 2
             ;;
@@ -604,7 +618,7 @@ d = json.load(open(sys.argv[1]))
 for p in d.get("problems") or []:
     if not isinstance(p, dict) or p.get("code") != "disk_not_in_backup":
         continue
-    ds = [x for x in p.get("disks") or [] if isinstance(x, str) and re.fullmatch(r"[A-Za-z0-9][A-Za-z0-9._-]*", x)]
+    ds = [x for x in p.get("disks") or [] if isinstance(x, str) and re.fullmatch(sys.argv[2], x) and not x.startswith("/dev/")]
     os = p.get("os") if isinstance(p.get("os"), str) else ""
     os = "".join(c for c in os if c.isprintable() and c != "\t")[:40]
     # What the backup has an image of; one that doesn'"'"'t say on which of the
@@ -616,7 +630,7 @@ for p in d.get("problems") or []:
         for x in ds:
             if any(x in on(i) for i in images):
                 print(x + "\t" + named([i.get("name") for i in images if x in on(i)]))
-    break' "$doc" 2>>"$LOG") || return 0
+    break' "$doc" "$LAYOUT_NAME" 2>>"$LOG") || return 0
     [[ -n $line ]] || return 0
     IFS=$'\t' read -r os names image <<<"${line%%$'\n'*}"
     for n in $names; do
@@ -667,13 +681,44 @@ left_out_words() {
     fi
 }
 
+# volumes_missing: the LVM volumes the backup hasn't, left out when it was
+# made or by an older stick, which bko-holt load refuses by name
+# (raw_image_missing, lv_unread): each goes into ACCEPT, so that the confirm
+# screen says it comes back empty, and into MISSING, which is asked about.  One
+# that --accept-empty is no answer for (load makes something on it) has no lv
+# there, and a plan that can't be read adds none: the plan below says what it
+# refuses.
+volumes_missing() {
+    local doc=$WORK/plan-volumes.json rc lv
+    python3 -c 'import json, sys
+st = json.load(open(sys.argv[1])).get("storage") or {}
+sys.exit(0 if (st.get("lvm") or {}).get("volume_groups") else 1)' "$LAYOUT" 2>>"$LOG" || return 0
+    "${LOAD[@]}" --json >"$doc" 2>>"$LOG"
+    rc=$?
+    if [[ ! ($rc -eq 0 || $rc -eq 4) || ! -s $doc ]]; then
+        say "can't read which volumes the backup lacks (bko-holt load --json, exit $rc); the plan below says what it refuses"
+        return 0
+    fi
+    while IFS= read -r lv; do
+        [[ " ${ACCEPT[*]} " == *" $lv "* ]] || { ACCEPT+=("$lv"); MISSING+=("$lv"); }
+    done < <(python3 -c 'import json, re, sys
+for p in json.load(open(sys.argv[1])).get("problems") or []:
+    if isinstance(p, dict) and p.get("code") in ("raw_image_missing", "lv_unread"):
+        lv = p.get("lv")
+        if isinstance(lv, str) and re.fullmatch(r"[A-Za-z0-9+_.-]+/[A-Za-z0-9+_.-]+", lv):
+            print(lv)' "$doc" 2>>"$LOG")
+}
+
 # accept_empty_words: for each --accept-empty DEV, what it holds and what the
 # restore does to it, in plain words, from the refusal that names it in
 # load's JSON plan (holt-json.md, "Plan problems": only_copy's and
 # fs_unrecognised's dev, type, mount, target and by; only_copy's why, by which
 # its words are chosen, and way; zfs_stale_pool's dev,
 # target, pool, guid and live_guid, and container and container_at for a pool
-# on LUKS or md; lv_unread's lv), asked
+# on LUKS or md; unread and undated of the first and the last, where it isn't
+# known whether what DEV held is still there; boot_area_missing's dev, what,
+# why, boots, loader and again; lv_unread's lv; raw_image_missing's lv and
+# mount), asked
 # of LOAD as it is, without the flag.  Each line goes into ACC_WORDS, which
 # the confirm screen shows, and LOAD gets --accept-empty DEV.  ACC_HOW has for
 # each EMPTY, or LESS where it may not come back empty: the backup has some of
@@ -698,28 +743,52 @@ except Exception:
 def c(v, n=64):
     v = v if isinstance(v, str) else ""
     return "".join(x for x in v if x.isprintable() and x != "	")[:n]
+# Those of only_copy'"'"'s why with which the backup has none of the files.
+WHOLE = ("unmounted", "own_tree", "hidden")
+def lacks(why, dev, none):
+    if why == "unmounted":
+        return "It was mounted nowhere when the backup was made, so the backup has " + none
+    if why == "own_tree":
+        return "A backup of this system holds the system'"'"'s own partitions only, and %s isn'"'"'t one of them, so the backup has %s" % (dev, none)
+    if why == "hidden":
+        return "When the backup was made, something else was mounted over it and hid it, so the backup has " + none
+    if why == "hidden_part":
+        return "When the backup was made, something else was mounted over some of its files and hid them, so the backup has only part of them"
+    return "The backup has none of its files, or not all of them"
 said, less = {}, set()
 for p in (d.get("problems") if isinstance(d, dict) else None) or []:
     if not isinstance(p, dict):
         continue
     code = p.get("code")
-    dev = p.get("lv") if code == "lv_unread" else p.get("dev") if code in ("only_copy", "fs_unrecognised", "zfs_stale_pool") else None
+    dev = p.get("lv") if code in ("lv_unread", "raw_image_missing") else p.get("dev") if code in ("only_copy", "fs_unrecognised", "zfs_stale_pool", "boot_area_missing") else None
     if dev not in want or dev in said:
         continue
     ty, mount = c(p.get("type"), 32), c(p.get("mount"))
-    if code == "only_copy":
+    # why: a bko-holt that doesn'"'"'t say is from before it refused the other
+    # cases.  The words for one this doesn'"'"'t know are true of any.
+    why = p.get("why", "unmounted")
+    if code == "only_copy" and why not in ("unmounted", "own_tree"):
+        less.add(dev)
+    if p.get("unread"):
+        held, has = "", lacks(why, dev, "none of its files")
+        if code == "zfs_stale_pool":
+            held, has = "the old ZFS pool%s of " % (" " + c(p.get("pool")) if c(p.get("pool")) else ""), "It was not imported when the backup was made, so the backup has nothing of it"
+        elif why == "unmounted":
+            has = lacks(why, dev, "nothing of it")
+        said[dev] = "It isn'"'"'t known whether %s%s is still on %s: %s.  %s, and this may be the only copy%s.  The restore erases that disk: what was on it is lost." % (held, dev, "/dev/" + c(p.get("target"), 32) if c(p.get("target"), 32) else "a disk this restore erases", c(p.get("unread"), 200), has, " of the others" if code == "only_copy" and why not in WHOLE else "")
+    elif code == "only_copy" and p.get("undated") is True:
+        lost = "anew without them: they are lost" if dev in less else "anew, EMPTY: its files are lost"
+        said[dev] = "%s%s is%s now.  It can'"'"'t be told whether that is the old one, with its files, or one that an earlier restore made%s.  %s, and this may be %s.  The restore erases it and makes it %s." % (dev, " (%s)" % ty if ty else "", " on /dev/" + c(p.get("target"), 32) if c(p.get("target"), 32) else " on a disk this restore erases", "" if dev in less else ", empty", lacks(why, dev, "none of its files"), "their only copy" if why in WHOLE else "the only copy of the others", lost)
+    elif code == "only_copy":
         what = " (%s%s)" % (ty or "a filesystem", ", listed in fstab for " + mount if mount else "") if ty or mount else ""
         on = " on /dev/" + c(p.get("target"), 32) if c(p.get("target"), 32) else " on a disk this restore erases"
-        # why: a bko-holt that doesn'"'"'t say is from before it refused the
-        # other cases.  The words for one this doesn'"'"'t know are true of any.
-        why, way = p.get("why", "unmounted"), c(p.get("way"), 256)
+        way = c(p.get("way"), 256)
         keep = "  To keep them, answer no and copy off what it holds, or back it up another way"
         if why == "unmounted":
             has, end = "that is its only copy: it was mounted nowhere when the backup was made, so the backup has none of its files", ""
         elif why == "own_tree":
             has, end = "that is its only copy: a backup of this system holds the system'"'"'s own partitions only, and %s isn'"'"'t one of them.  So the backup has none of its files, though it was mounted" % dev, keep + ": a new backup of this system wouldn'"'"'t have them either."
         else:
-            less.add(dev)
             has, end = "the backup has none of its files, or not all of them.  This is the only copy of the files the backup doesn'"'"'t have", keep + "."
             if why == "hidden":
                 has = "that is its only copy: when the backup was made, something else was mounted over it and hid it, so the backup has none of its files"
@@ -742,6 +811,20 @@ for p in (d.get("problems") if isinstance(d, dict) else None) or []:
         if box:
             on = " (in %s%s)%s" % (box, " on /dev/" + c(p.get("container_at"), 32) if c(p.get("container_at"), 32) else "", on)
         said[dev] = "%s%s holds an old ZFS pool%s%s.  It is not %s that the backup has%s: it wasn'"'"'t imported when the backup was made, so the backup has none of its data.  The restore erases it: its data is lost." % (dev, on, " named " + pool if pool else "", " (GUID %s)" % guid if guid else "", "the " + pool if pool else "the pool", " (GUID %s)" % live if live else "")
+    elif code == "boot_area_missing":
+        # "DEV: its boot ...": accept_empty_confirm tells these by it.
+        why = "it was too big to keep" if p.get("why") == "too_big" else "it couldn'"'"'t be read when the backup was made"
+        again = c(p.get("again"), 600)
+        if p.get("what") == "esp":
+            its = "its boot files (an EFI system partition mounted nowhere) aren'"'"'t in the backup: %s.  " % why
+            its += "The restore makes it anew with this system'"'"'s own boot loader: any other files it had are lost." if p.get("loader") is True else "It comes back EMPTY."
+        else:
+            its = "its boot code isn'"'"'t in the backup: %s.  The restore writes none there." % why
+        if p.get("loader") is not True:
+            its += {"yes": "  The old machine started without it.", "no": "  Nothing else starts this system: THE RESTORED DISK WILL NOT START."}.get(p.get("boots"), "  The restored system MAY NOT START until its boot loader is put back.")
+        said[dev] = "%s: %s%s" % (dev, its, "  After the restore, %s." % again if again else "")
+    elif code == "raw_image_missing":
+        said[dev] = "the volume %s isn'"'"'t in the backup, which has no image of it.  It comes back EMPTY: if it is still on a disk this restore erases, that is its only copy, and it is lost.%s" % (dev, "  The restored fstab still names it, for %s: make its filesystem, or take that line out, before starting the restored system." % mount if mount else "")
     else:
         said[dev] = "the LV %s wasn'"'"'t active when the backup'"'"'s layout was made, so its content isn'"'"'t in the backup.  It comes back EMPTY." % dev
 for dev in want:
@@ -752,34 +835,56 @@ for dev in want:
 
 # accept_empty_screen: what the confirm screen says of each --accept-empty DEV.
 accept_empty_screen() {
-    local i=0 x
-    for x in ${ACC_WORDS[@]+"${ACC_WORDS[@]}"}; do
+    local i x
+    for i in ${ACC_WORDS[@]+"${!ACC_WORDS[@]}"}; do
+        x=${ACC_WORDS[i]}
         echo
-        if [[ ${ACC_HOW[i]} == EMPTY ]]; then
-            echo "Comes back EMPTY (--accept-empty): $x"
-        else
+        if [[ $x == "${ACCEPT[i]-}: its boot "* ]]; then
+            echo "Not restored (--accept-empty): $x"
+        elif [[ ${ACC_HOW[i]-LESS} == LESS ]]; then
             echo "Comes back without the files the backup doesn't have (--accept-empty): $x"
+        else
+            echo "Comes back EMPTY (--accept-empty): $x"
         fi
-        i=$((i + 1))
     done
 }
 
 # accept_empty_confirm: with --accept-empty, after the confirm screen and
 # before ERASE: y restores with them empty, or without what the backup lacks
-# of them; anything else (Enter) stops, nothing changed.
+# of them, or a boot area without its boot files or code; anything else (Enter)
+# stops, nothing changed.  The volumes volumes_missing found are a question of
+# their own: a script's y for its --accept-empty isn't one for them.
 accept_empty_confirm() {
-    [[ ${#ACCEPT[@]} -gt 0 ]] || return 0
-    local a ask="Restore with ${ACCEPT[*]} EMPTY, the files on them lost?" how="come back empty"
-    if [[ ${#ACC_WORDS[@]} -eq 0 || " ${ACC_HOW[*]-} " == *" LESS "* ]]; then
-        ask="Restore without the files the backup doesn't have of ${ACCEPT[*]}, those files lost?"
-        how="come back without the files the backup doesn't have"
-    fi
-    read -r -p "$ask  y: yes   Enter: no " a || die "no answer"
-    say "answer: $a"
-    case $a in
-        y | Y | yes | YES) say "--accept-empty: ${ACCEPT[*]} $how" ;;
-        *) REASON="not confirmed; nothing was changed"; say "$REASON"; exit 1 ;;
-    esac
+    local a d i what q told empty= less= boot=
+    for i in "${!ACCEPT[@]}"; do
+        d=${ACCEPT[i]}
+        if [[ " ${MISSING[*]-} " == *" $d "* ]]; then continue; fi
+        if [[ ${ACC_WORDS[i]-} == "$d: its boot "* ]]; then
+            boot+=" $d"
+        elif [[ ${ACC_HOW[i]-LESS} == LESS ]]; then
+            less+=" $d"
+        else
+            empty+=" $d"
+        fi
+    done
+    for what in named missing; do
+        q= told=
+        if [[ $what == named ]]; then
+            [[ -z $empty ]] || told=" with$empty EMPTY, the files on them lost"
+            [[ -z $less ]] || told+="${told:+, and} without the files the backup doesn't have of$less, those files lost"
+            [[ -z $boot ]] || told+="${told:+, and} without the boot files or boot code of$boot"
+            [[ -z $told ]] || q="Restore$told?" told="restoring$told"
+        elif [[ -n ${MISSING[*]-} ]]; then
+            q="The backup doesn't have ${MISSING[*]}: restore with that EMPTY, what is on it lost?" told="${MISSING[*]} come back empty"
+        fi
+        [[ -n $q ]] || continue
+        read -r -p "$q  y: yes   Enter: no " a || die "no answer"
+        say "answer: $a"
+        case $a in
+            y | Y | yes | YES) say "--accept-empty: $told" ;;
+            *) REASON="not confirmed; nothing was changed"; say "$REASON"; exit 1 ;;
+        esac
+    done
 }
 
 # luks_defaults_confirm: with --accept-luks-defaults, after the confirm
@@ -958,12 +1063,25 @@ open_repo() {
     return 1
 }
 
+# left_words WHAT: what a backup left out (its excluded: tag): a folder's
+# contents, or a raw volume, VG/LV.
+left_words() {
+    if [[ $1 == /* ]]; then
+        echo "This backup left out the contents of $1: it comes back as an empty folder."
+    else
+        echo "This backup left out the volume $1: it comes back EMPTY."
+    fi
+}
+
 # The snapshots, newest first: "id<TAB>when (UTC)<TAB>stamp<TAB>bytes<TAB>
 # tags<TAB>path", stamp as a run's (YYYYmmdd-HHMMSS, UTC), tags by commas;
-# "-" for none (read splits on tabs, so no field may be empty).
+# "-" for none (read splits on tabs, so no field may be empty).  Not listed:
+# what a stopped backup left of a merge, only copies of boot partitions or of
+# ZFS boot environments, or raw images (backup-store.md): not a backup.
 snapshot_list() {
     python3 -c 'import calendar, json, re, sys, time
 TS = re.compile(r"(\d{4})-(\d\d)-(\d\d)T(\d\d):(\d\d):(\d\d)(?:\.\d+)?(Z|[+-]\d\d:?\d\d)?$")
+PART = re.compile(r"/(run/bko-esp|run/bko-be|\.bko-holt)(/|$)")
 def utc(s):
     m = TS.match(s or "")
     if not m:
@@ -978,7 +1096,10 @@ out = []
 def walk(v):
     if isinstance(v, dict):
         if "time" in v and "tree" in v and "id" in v:
-            out.append(v)
+            # The EFI partitions or boot environments alone: what a stopped
+            # backup run left of its merge, without the system.
+            if not v.get("paths") or set(v["paths"]) - {"/run/bko-esp", "/run/bko-be"}:
+                out.append(v)
             return
         for x in v.values():
             walk(x)
@@ -987,7 +1108,12 @@ def walk(v):
             walk(x)
 walk(json.load(open(sys.argv[1])))
 for s in sorted(out, key=lambda s: utc(s["time"]), reverse=True):
+    # A stopped backup run left it: one raw volume, not a backup.
+    if s.get("label") == "bko-raw":
+        continue
     t = utc(s["time"])
+    if s.get("paths") and all(PART.match(p) for p in s["paths"]):
+        continue
     print("\t".join([s["id"], time.strftime("%Y-%m-%d %H:%M UTC", time.gmtime(t)),
                      time.strftime("%Y%m%d-%H%M%S", time.gmtime(t)),
                      str((s.get("summary") or {}).get("total_bytes_processed") or "-"),
@@ -1016,8 +1142,10 @@ for n in sys.argv[2:]:
 
 # snap_text BYTES TAGS: "(3.2 GiB, left out: /home)"; a backup of a degraded
 # array or pool (degraded:NAME, stick-stacks D2) says "degraded source: NAME",
-# a PARTIAL one (partial:N) "PARTIAL: N path(s) not backed up whole", one that
-# left a partition empty (left-empty:NAME, --leave-empty) "left empty: NAME".
+# a PARTIAL one (partial:N) "PARTIAL: N path(s) not backed up whole", or what
+# its layout's own warnings said of a restore (restore-refused, restore-asks);
+# one that left a partition empty (left-empty:NAME, --leave-empty) "left
+# empty: NAME".
 snap_text() {
     local t= p
     [[ -z $1 || $1 == - ]] || t=$(hsize "$1")
@@ -1027,6 +1155,8 @@ snap_text() {
             left-empty:*) t+="${t:+, }left empty: $(printable "${p#left-empty:}")" ;;
             degraded:*) t+="${t:+, }degraded source: ${p#degraded:}" ;;
             partial:*) t+="${t:+, }PARTIAL: ${p#partial:} path(s) not backed up whole" ;;
+            restore-refused) t+="${t:+, }PARTIAL: a restore will refuse it as it is" ;;
+            restore-asks) t+="${t:+, }PARTIAL: a restore will need a decision" ;;
         esac
     done
     [[ -z $t ]] || echo " ($t)"
@@ -1816,7 +1946,7 @@ for t in ${SNAP_TAGS//,/ }; do
     [[ $t != left-empty:* ]] || EMPTIED+=("${t#left-empty:}")
 done
 for p in "${EXCLUDED[@]}"; do
-    say "This backup left out the contents of $p: it comes back as an empty folder."
+    say "$(left_words "$p")"
 done
 for p in ${EMPTIED[@]+"${EMPTIED[@]}"}; do
     say "This backup left the partition $(printable "$p") empty (bko-stick-backup --leave-empty): it comes back with nothing restored in it."
@@ -1867,6 +1997,7 @@ for t in ${SNAP_TAGS//,/ }; do
     [[ $t =~ ^partial:([0-9]+)$ ]] && PARTIAL_N=${BASH_REMATCH[1]}
 done
 [[ -z $PARTIAL_N ]] || say "This backup is PARTIAL: $PARTIAL_N path(s) couldn't be read whole when it was made (a failing disk?): left out of it, or in it without some of their metadata."
+[[ ,$SNAP_TAGS, != *,restore-refused,* ]] || say "When this backup was made, its layout already said that a restore refuses it as it is: if the plan still does, it says why."
 # The opener's document (bko-stick-backup puts it in the snapshot): the
 # arrays' and pools' full member lists, for a degraded source.
 if [[ $SNAP_PATH == / ]]; then
@@ -2093,6 +2224,7 @@ for k in ${KEYS[@]+"${KEYS[@]}"}; do LOAD+=(--key-file "$k"); done
 for d in ${LUKSDEF[@]+"${LUKSDEF[@]}"}; do LOAD+=(--accept-luks-defaults "$d"); done
 # --accept-empty: what each holds, from the plan's refusal, and the flag on
 # every load (as --map).
+volumes_missing
 accept_empty_words
 # The partitions the backup left empty (left-empty:NAME), for the confirm
 # screen: where each comes back, with nothing in it.
@@ -2234,7 +2366,7 @@ STEP="waiting for confirmation"
     echo "==================== bko-stick-restore ===================="
     echo "The backup: ${HOST:-no hostname}, $OS, made $SNAP_WHEN$(snap_text "$SNAP_BYTES" "")."
     for p in "${EXCLUDED[@]}"; do
-        echo "This backup left out the contents of $p: it comes back as an empty folder."
+        left_words "$p"
     done
     for x in ${EMPTIED_WORDS[@]+"${EMPTIED_WORDS[@]}"}; do echo "$x"; done
     [[ -z $PARTIAL_N ]] || echo "This backup is PARTIAL: $PARTIAL_N path(s) couldn't be read whole when it was made; they don't come back as they were."
@@ -2262,6 +2394,10 @@ STEP="waiting for confirmation"
             [[ $type == part ]] || continue
             o=$(os_of "$p") && echo "  $p holds $o."
         done < <(lsblk -lnpo NAME,TYPE "/dev/$t")
+        # load's note (target_unread) on a disk with a read error: what
+        # lsblk shows above may not be all that is on it.
+        awk -v p=" -> /dev/$t: " '/^#   - / && (i = index($0, p)) && /; the disk may be failing/ {
+            print "  WARNING: " substr($0, i + length(p)) "." }' "$WORK/plan.txt"
         for x in ${OTHER[@]+"${OTHER[@]}"}; do
             [[ ${x%% *} == "$t" ]] || continue
             case ${x#* } in
@@ -2324,7 +2460,7 @@ run "${LOAD[@]}" --through restore --commit || die "bko-holt load --through rest
 # D8: with the restored tree still mounted, before the boot stage rewrites
 # the boot loader's files.
 step "checking the restored files against the backup (their metadata)"
-meta_compare "$REPO" "$PW" "$SNAPARG" "$TGT" "$WORK" 2>&1 | tee -p -a "$LOG" "$WORK/compare.txt"
+meta_compare "$REPO" "$PW" "$SNAPARG" "$TGT" "$WORK" "$("$STOREPY" raw-of "$LAYOUT" 2>>"$LOG")" 2>&1 | tee -p -a "$LOG" "$WORK/compare.txt"
 crc=${PIPESTATUS[0]}
 # And the root directory's own, which a snapshot of / has no node for: the
 # restored root against the layout's snapshot_root (not its atime, which

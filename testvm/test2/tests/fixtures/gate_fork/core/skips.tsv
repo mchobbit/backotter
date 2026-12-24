@@ -1,0 +1,21 @@
+src/lib.rs [rustic_core]	backend::local_destination::bko::tests::selinux_label_never_removed	can't set security.selinux in /mnt/bko-ram/bko-audit/mrun/.tmpvyZVdp
+src/lib.rs [rustic_core]	backend::osattrs::linux::tests::fat_attrs_on_vfat	skipped: needs root, to mount a file system
+src/lib.rs [rustic_core]	backend::osattrs::linux::tests::restore_leaves_casefolding_the_node_lacks	skipped: needs root, to mount a file system
+src/lib.rs [rustic_core]	backend::osattrs::linux::tests::restore_leaves_fat_casefolding_quietly	skipped: needs root, to mount a file system
+src/lib.rs [rustic_core]	backend::osattrs::linux::tests::restore_takes_off_fat_attrs_the_node_lacks	skipped: needs root, to mount a file system
+src/lib.rs [rustic_core]	backend::osattrs::linux::tests::restore_takes_off_inherited_flags_on_btrfs	skipped: needs root, to mount a file system
+src/lib.rs [rustic_core]	backend::osattrs::linux::tests::xfs_options_on_xfs	skipped: needs root, to mount a file system
+src/lib.rs [rustic_core]	backend::osattrs::linux::tests::xfs_rtinherit_refused_alone	skipped: needs root, to mount a file system
+src/lib.rs [rustic_core]	backend::osattrs::sparse::tests::btrfs_allocates_only_nocow	BKO_TEST_BTRFS_DIR not set
+src/lib.rs [rustic_core]	backend::osattrs::sparse::tests::has_holes_generic_seek_hole	BKO_TEST_GENERIC_SEEK_HOLE_DIR not set
+src/lib.rs [rustic_core]	backend::osattrs::sparse::tests::hidden_hole_in_preallocated_file	skipped: blocks*512 < size in /mnt/bko-ram/bko-audit/mrun (f_type Some(1021994)): 8184 blocks, 4194304 bytes
+src/lib.rs [rustic_core]	backend::osattrs::sparse::tests::hidden_holes_real_files	no FIEMAP in /mnt/bko-ram/bko-audit/mrun/.tmpHDqFTR: Operation not supported (os error 95)
+src/lib.rs [rustic_core]	backend::osattrs::sparse::tests::zfs_holes_left_alone	BKO_TEST_ZFS_DIR not set
+src/lib.rs [rustic_core]	commands::restore::fresh::tests::target_fresh_with_a_mount_in_it	not root: no mount
+tests/integration.rs [integration]	integration::restore::test_restore_delete_leaves_a_case_variant	skipped: needs root, to mount a file system
+tests/integration.rs [integration]	integration::restore::test_restore_exact_delete_link_group_in_the_way	no immutable flag in /mnt/bko-ram/bko-audit/mrun/.tmp0yFrUL
+tests/integration.rs [integration]	integration::restore::test_restore_exact_flags_back_on_other_names	no immutable flag in /mnt/bko-ram/bko-audit/mrun/.tmpdPXLrP
+tests/integration.rs [integration]	integration::restore::test_restore_exact_flags_left_where_nothing_changes	no immutable flag in /mnt/bko-ram/bko-audit/mrun/.tmpPTi0dr
+tests/integration.rs [integration]	integration::restore::test_restore_xfs_options	skipped: needs root, to mount a file system
+tests/integration.rs [integration]	integration::restore::test_restore_xfs_options_destination	skipped: needs root, to mount a file system
+tests/integration.rs [integration]	integration::restore::test_restore_xfs_options_stopped	skipped: needs root, to mount a file system

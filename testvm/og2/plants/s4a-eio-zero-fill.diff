@@ -1,10 +1,15 @@
 --- a/holt/src/bytes.rs
 +++ b/holt/src/bytes.rs
-@@ -273,7 +273,7 @@
+@@ -318,12 +318,7 @@
                  Ok(0) => break,
                  Ok(n) => got += n,
                  Err(e) if e.kind() == std::io::ErrorKind::Interrupted => continue,
--                Err(_) => break,
+-                Err(e) => {
+-                    if at < self.size {
+-                        self.failed.get_or_init(|| (at, e.to_string()));
+-                    }
+-                    break;
+-                }
 +                Err(_) => { got = len; break } // OG2-PLANT: a read error zero-filled, no short read
              }
          }

@@ -450,18 +450,20 @@ the two differ in. A refusal is `done.exit` 1, with the paths in `result.txt`.
   `copy` finds the file in the raw image by the size and SHA-256 its listing gives,
   in one place or it refuses. `check` compares the whole images, so all that a
   listing doesn't hold is covered here.
-- *Linux.* `make-img.sh --test` packs the same layer a second time, with its own
+- *Linux* (`stick/img_pair_linux.py`, which only reads, so it is no platform's
+  input). `make-img.sh --test` packs the same layer a second time, with its own
   ids. The listings may differ in six of the ISO's files (`LINUX_FILES`), and each
   only in what is named there: the image's id and date in the marker, casper's uuid
   file and the initrd's appended archive; the menu's timeout and default, and the
   console of its top two entries (the serial line's in the test copy, the screen's
-  with its splash in the release image, whose own two are so compared word for word,
-  not booted); the sums of these files; the boot catalog's positions. Besides, the
-  partition tables, the boot code and the El Torito images must be the same,
-  positions and ids masked (`layout`), and the ESP's and config partition's contents
-  but for the config's id and serial and their files' dates. Not compared: where
+  with its splash in the release image, whose own menu no boot test sees: these lines
+  must be the very ones `make-img.sh` writes in each); the sums of these files; the
+  boot catalog's positions. Besides, the partition tables, the boot code and the
+  El Torito images must be the same, positions and ids masked (`layout`), and the
+  ESP's and config partition's contents but for the config's id and serial and their
+  files' dates. Not compared: where
   things lie, the partitions' GUIDs, and the ISO 9660's own volume UUID and dates.
-  A change to what `--test` does in `make-img.sh` goes into `img_pair.py` too, or
+  A change to what `--test` does in `make-img.sh` goes into `img_pair_linux.py` too, or
   the next build is refused: `test_img_pair.py` runs the script's own menu code both
   ways, and on a farm host the whole script over a small fake ISO.
 - *Images from before it* have no `pair` in their provenance, and never pass it on
@@ -469,7 +471,9 @@ the two differ in. A refusal is `done.exit` 1, with the paths in `result.txt`.
   the two builds differ in 1 to 1044 entries, though only in the boot menu, in ids
   and in what each build makes its own (OpenBSD's relinked `/bsd`, illumos's culled
   links, §4.2). `img_publish.py` still publishes such an image, with a note, until
-  D3's 14 days end it; one whose `pair` is null or names other images is refused.
+  D3's 14 days end it, but takes a host whose set has the check first; one built
+  since 2026-12-24 without a `pair` (by an older `stick/`), or whose `pair` is null or
+  names other images, is refused.
 
 ### 3.2 The three digests
 
@@ -1022,8 +1026,9 @@ img-round.sh fanout [--to H,H|all] RUN      # gather and distribute only
    gets no build unit.
 3. **Deal.** The units go longest first to the host whose estimated finish is
    earliest, as `deal-units.py` deals a build round. Image units are added to
-   its table with measured minutes: full builds from §1.2 minus compression,
-   refreshes est. 3-5 min. Per host: one image unit at a time on a small host
+   its table with measured minutes: full builds from §1.2 minus compression
+   (and, since 2026-12-23, minus the VM platforms' test build: C2), refreshes
+   est. 3-5 min. Per host: one image unit at a time on a small host
    (memory 10 of 10.1), two on a big host (20 of about 23). At most one
    FreeBSD unit per host (port 2400). Hosts that lack an input are skipped.
    Chopin is penalised as `pick-host` penalises it. A small host's 10 GiB
@@ -1168,6 +1173,10 @@ due by the harness digest.
   publishes only images that passed C4's rows, and it refuses (naming the
   platform) a set whose `os_epoch` is past the cadence (D3), so that a
   published image is never older in OS updates than the cadence allows.
+  Since 2026-12-22 it also refuses an image whose panel was skipped as not
+  needed, which C4 accepts for a round's parent: a release needs the panel
+  passed (test2.md). `ImgTest2 P release --hosts` its holders runs it on
+  the same image, and the refusal says so.
 - **Retention** replaces what compressing `prev-*` did for disk space (D6).
   Without xz, each set adds about 15.3 GB raw per holding host (7.66 GB of
   release images plus the same again in test copies). The proposal: keep the
@@ -1197,7 +1206,8 @@ due by the harness digest.
   the Mac (`img_publish.py`: the ledger is there): it gathers img-round's
   facts from the build hosts other than the fleet host, and refuses `--host
   chopin`. The default host is the least loaded one (load a core) that holds
-  a publishable image of every platform asked for (`--only P,P`); a platform
+  a publishable image of every platform asked for (`--only P,P`), a set whose
+  images all have the pair check before one without (§3.1); a platform
   publishable nowhere refuses the set by name. `stick/img-publish-host.sh`
   does the host's part: it hard-links (or copies) each release image into
   `publish/.SET.part/P/` under a shared `.lock-P`, checks its SHA-256 against
@@ -2270,6 +2280,23 @@ this spec's speedups 2 and 7.
   du; 345 to 392 GiB free). *Proof:* tests `test_holt_warm.py` (24, on the
   Mac and on copland); a fix cycle on copland (a cold run, an edit, a warm
   run).
+  *Changed 2026-12-24 (the farm audit's issues 2, 5 and 10):* the
+  reservation is `1 4`: 2,377 runs since December 9 wrote at most 0.64 GiB to
+  the RAM disk. A run takes half the host's CPUs (a thread a core) and builds
+  line tables only, unless `CARGO_BUILD_JOBS`, `RUST_TEST_THREADS` or
+  `CARGO_PROFILE_DEV_DEBUG` say otherwise. On cage, 16 CPUs, a cold build took
+  55 s (before: 65), the whole suite 130 s (157; with all the CPUs 119) and
+  half the CPU time, and `target/` 2.2 GiB (3.8). A tag built before that day
+  builds once anew, beside its old files.
+  A tag whose host pick-host chose leaves it by itself when that host is
+  overloaded, another has little to do, and nothing has used the tag for 5
+  minutes, which the old host is asked: no answer, or no telling, and the tag
+  stays (`testvm/holt-warm`'s header). It stays too when the other host can't
+  take its tree, or when pick-host gives no figures, and the run says so.
+  pick-host ranks an overloaded host after the others the job fits on. What a
+  tag leaves behind is an idle tag like any other: the old host's 80 GiB cap may
+  take its target dirs once 2 hours idle, and the janitor takes the rest
+  (`docs/design/janitor.md`).
 - **F15. HoltTest2's queue host is hosts[0] (partly).** `holt.py:658`. Change:
   choose the queue host by a role, or by the most reliable default host.
   `cmp-run.sh`'s QUEUE_HOST already lets the queue live anywhere. *Stays:*
@@ -2404,10 +2431,12 @@ this spec's speedups 2 and 7.
   *Built 2026-11-27:* build-round.sh's collector (Mac part) is chosen once
   the deal has passed and logged as `collector: HOST (why)`: `--collector H`
   names one of `--hosts`; else, with two or more hosts, the one
-  `testvm/pick-host --hosts H,H --field name` ranks first (room, then load
-  a core, the fleet/store-mirror host's counted 4 higher; `BKO_PICK_HOST`
+  `testvm/pick-host --hosts H,H --field name` ranks first (not overloaded,
+  since 2026-12-23, then room, then load a core, the fleet/store-mirror
+  host's counted 4 higher; `BKO_PICK_HOST`
   for tests), and when it gives none or a host outside `--hosts`, the first
-  of them in `hosts.py names --ties` order (cinqcent before chopin). One
+  of them in `hosts.py names --ties` order (cinqcent before chopin; since
+  2026-12-23, by their heat, chopin before cinqcent). One
   host collects its own round, `--dist-only` copies from its one `--hosts`
   as before, and `--split legacy` keeps "Chopin, else the first given". The
   host part is unchanged. promote-bins.sh's `--from` is any enabled amd64

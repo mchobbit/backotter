@@ -359,9 +359,20 @@ def sums_file(path):
     return out
 
 
+def arm64_sums(d):
+    """{OS/FILE: hex} of set D's *-arm64 directories, from the SHA256SUMS in each, on an arm64
+    host: all that one holds of a set, with none at its top (stick/build-round.sh).  Elsewhere {}:
+    a set without its top SHA256SUMS isn't whole."""
+    out = {}
+    for p in glob.glob(os.path.join(d, "*-arm64", "SHA256SUMS")) if machine() == "aarch64" else ():
+        osd = os.path.basename(os.path.dirname(p))
+        out.update((f"{osd}/{n}", h) for n, h in sums_file(p).items())
+    return out
+
+
 def set_dir(work, name):
     for d in (os.path.join(work, name, "bin"), os.path.join(work, name), name):
-        if os.path.isfile(os.path.join(d, "SHA256SUMS")):
+        if os.path.isfile(os.path.join(d, "SHA256SUMS")) or arm64_sums(d):
             return d
     return None
 
@@ -384,8 +395,8 @@ def one_set(work, name):
     d = set_dir(work, name)
     if d is None:
         return None
-    s = {"path": d, "sums": sums_file(os.path.join(d, "SHA256SUMS")), "commits": {}, "digests": {},
-         "digest_texts": {}, "build_info": first_line(os.path.join(d, "BUILD-INFO"))}
+    s = {"path": d, "sums": sums_file(os.path.join(d, "SHA256SUMS")) or arm64_sums(d),
+         "commits": {}, "digests": {}, "digest_texts": {}, "build_info": first_line(os.path.join(d, "BUILD-INFO"))}
     for osd in sorted(os.listdir(d)):
         od = os.path.join(d, osd)
         if not os.path.isdir(od):
@@ -804,13 +815,14 @@ def one_image(d, plat, host_root):
     sl = first_line(os.path.join(pdir, "rescuer.img.sha256"))
     pin = sl.split()[0] if sl and sl.split() and HEX64.match(sl.split()[0]) else None
     done = first_line(os.path.join(d, "done.exit"))
-    commit = first_line(os.path.join(d, "bko-holt.commit"))
+    commit, rescue = (first_line(os.path.join(d, n + ".commit")) for n in ("bko-holt", "bko-rescue"))
     return {"bins": sums_file(os.path.join(d, "bko-bin.sha256")), "release": rel,
             "test": {"name": os.path.basename(tp), "path": tp, "size": s.st_size, "mtime_ns": s.st_mtime_ns,
                      "inode": s.st_ino},
             "pin": {"sha256": pin, "current": bool(same and pin), "bins_stale": os.path.exists(os.path.join(pdir, "bins-stale"))},
             "done_exit": int(done) if done and done.lstrip("-").isdigit() else None,
             "holt_commit": commit if commit and HEX40.match(commit) else None,
+            "rescue_commit": rescue if rescue and HEX40.match(rescue) else None,
             "bko_bin_info": first_line(os.path.join(d, "result.txt"))}
 
 

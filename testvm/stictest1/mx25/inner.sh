@@ -391,7 +391,11 @@ run_fs() {  # FSTYPE
         if rt_node_diff $W/n-restic $W/n-rustic >$W/ndiff.txt; then
             ck "same repository format (node-identical snapshots)" PASS "$fs: $(wc -l <$W/n-restic) nodes"
         else ck "same repository format (node-identical snapshots)" FAIL "$fs: $(head -5 $W/ndiff.txt | tr '\n' ' ')"; cat $W/ndiff.txt | head -30; fi
-        grep -q 'type=socket' $W/n-restic $W/n-rustic && ck "sockets skipped" FAIL "$fs: socket node in a snapshot" || ck "sockets skipped" PASS "$fs: no node"
+        local sk=""; m socket || sk="no socket in the source; "
+        for t in restic rustic; do
+            if [[ ! -s $W/n-$t ]]; then sk+="no listing of $t's snapshot; "
+            elif grep -q 'type="socket"' $W/n-$t; then sk+="socket node in $t's snapshot; "; fi; done
+        [[ -z $sk ]] && ck "sockets skipped" PASS "$fs: no node" || ck "sockets skipped" FAIL "$fs: $sk"
         grep -P '^(fifo|chardev|blockdev|chardev-rdev0)\t' $W/n-restic | sed 's/^/    node: /'
         # sparse marks (S3: nilfs2/JFS by block count)
         local sp=""; for f in sparse-mid sparse-start sparse-end sparse-allhole sparse-small $(m sparse-real && echo sparse-real); do
@@ -401,7 +405,7 @@ run_fs() {  # FSTYPE
         if m sparse; then [[ -z $sp ]] && ck "sparse files" PASS "$fs: marks by S3" || ck "sparse files" FAIL "$fs marks: $sp"
         else ck "sparse files" LIMIT "$fs keeps no holes"; fi
         grep -P '^(sparse-small|sparse-mid)\t' $W/n-restic | cut -c1-400 | sed 's/^/    node: /'
-    else ck "same repository format (node-identical snapshots)" FAIL "$fs: can't decode"; fi
+    else ck "same repository format (node-identical snapshots)" FAIL "$fs: can't decode"; ck "sockets skipped" FAIL "$fs: can't decode"; fi
     # The ancestors: anc1 and anc2 as stored, against the source and between tools.
     for a in anc1 anc1/anc2; do
         local la lb

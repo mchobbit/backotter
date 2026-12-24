@@ -10,12 +10,21 @@ real one.  What a check says then goes through its own check.sh's summary and ro
 the verdict its Test2 cell gets.
 
 JudgePy: the judge.py's that read what inner.sh's comparison of the source after its backups left.
-OwnDumps: void-musl, aerynos, haiku6 and openbsd8, which compare listings of their own."""
+OwnDumps: void-musl, aerynos, haiku6 and openbsd8, which compare listings of their own.
+FaultLists: artix-dinit and artix-s6, whose guest keeps a list of its faults that check.sh fetches:
+one that didn't come back whole says nothing of the needs it doesn't name.  ArchLog: arch, whose
+check.sh reads the faults from the guest's log.
+FatRecords: chimera-uefi's restores onto vfat, with the FAT attributes in a record of their own.
+Sockets: the guests that look for a socket node in the snapshots' listings with a grep of their own,
+which none could find (found by the script audit, 2026-12-23): the listings quote a node's type.
+Roundtrip: the illumos and FreeBSD guests, whose check.sh gives each section that roundtrip.sh says
+failed to a need: one that no need looked for was lost, and the check passed."""
 
 import json
 import os
 import re
 import shutil
+import socket
 import subprocess
 import sys
 import tempfile
@@ -52,13 +61,15 @@ RESTORED = {".": entry("dir"), "sub": entry("dir"), "sub/lost": file("aa"), "zer
             "hardlink-a": file("bb", links=LINKS), "hardlink-b": file("bb", links=LINKS)}
 SOURCE = dict(RESTORED, socket=entry("socket"))         # inner.sh's fixture has one, which no tool backs up
 RECORDS = {"restored": RESTORED, "source": SOURCE, "lost": {k: v for k, v in RESTORED.items() if k != "sub/lost"},
-           "atime": dict(SOURCE, link=entry("symlink", target="zeros", atime=2))}
+           "atime": dict(SOURCE, link=entry("symlink", target="zeros", atime=2)),
+           "over": dict(RESTORED, **{"hidden-dir/new": file("cc")})}
 
 # python3 as the scripts call it.  FAULTS, one a line: "record OUT N FAULT" or "compare AFTER N FAULT"
 # (the Nth call for that file, * for each): dies (a traceback, exit 1), killed, or one of RECORDS.
-PYTHON3 = r'''
+PYTHON3 = "declare -A RECORDS=(" + " ".join(f"[{k}]='{json.dumps(v)}'" for k, v in RECORDS.items()) + ")\n" + r'''
 python3() {
     local cmd=${2:-} of=${4:-} n c f k w what=""
+    [[ $1 != "$ST/fatattr.py" ]] || { fatattr "$2" "$3"; return; }
     [[ $1 == "$ST/fsmeta.py" ]] || { "$PY" -S "$@"; return; }
     of=${of##*/}; printf x >>"$W/.$cmd-$of"; read -r n <"$W/.$cmd-$of"
     while read -r c f k w; do [[ $c == "$cmd" && $f == "$of" && ( $k == "${#n}" || $k == "*" ) ]] && what=$w; done <<<"$FAULTS"
@@ -77,7 +88,7 @@ ONLINE_STUBS = r'''
 RESTIC=restic RUSTIC=rustic NRRESTIC=restic NRRUSTIC=rustic
 mkfs_of() { rm -rf "$W/$2"; mkdir -p "$W/$2"; }
 unmount_of() { rm -rf "$W/$1"; }
-fixture() { mkdir -p "$1/anc1/anc2/data"; printf '%s\n' xattr-user xattr-trusted acl-access cap-made projid >"$1/.made"; }
+fixture() { mkdir -p "$1/anc1/anc2/data"; printf '%s\n' xattr-user xattr-trusted acl-access cap-made projid socket >"$1/.made"; }
 backup() { :; }; restore() { :; }; nodes() { echo node >"$3"; }; rt_node_diff() { :; }; rt_nodes() { printf 'a\tmtime=@0.0\tuid=0\n'; }
 stat() { echo 0; }; dot() { echo "mode 755"; }; rt_dot_check() { :; }; id() { :; }; find() { printf '%s' "$HELD"; }
 pyx() { :; }; mount() { :; }; sync() { :; }; chattr() { :; }; chown() { :; }; touch() { :; }; truncate() { :; }; mkfifo() { :; }; dd() { :; }
@@ -112,13 +123,12 @@ class Records(unittest.TestCase):
         else:
             a = check.index("restore() {  # TOOL REPO DST")
             script = shtools.bash_function(check, "ck") + OFFLINE_STUBS + check[a:check.index('\nck "', a)] + "\n"
-        records = "declare -A RECORDS=(" + " ".join(f"[{k}]='{json.dumps(v)}'" for k, v in RECORDS.items()) + ")\n"
         with tempfile.TemporaryDirectory() as d:
             d = Path(os.path.realpath(d))
             (d / "w/repos").mkdir(parents=True)
             env = dict(os.environ, ST=str(d / "st"), W=str(d / "w"), PY=sys.executable, FSMETA=str(TESTVM / "compare/fsmeta.py"),
                        FAULTS="\n".join(faults), FILTER=filter, HELD=held, NOTREE=notree)
-            r = subprocess.run([BASH, "-c", "set -uo pipefail\n" + records + PYTHON3 + script + 'echo "inner: done"\n'], env=env, cwd=d,
+            r = subprocess.run([BASH, "-c", "set -uo pipefail\n" + PYTHON3 + script + 'echo "inner: done"\n'], env=env, cwd=d,
                                stdout=subprocess.PIPE, stderr=subprocess.PIPE, universal_newlines=True, errors="replace", timeout=600)
             (d / "log").write_text(r.stdout)
             argv = ["0", "bin"] if guest in ONLINE else ["bin", filter]
@@ -383,6 +393,394 @@ esac
             (self.d / f"src.{f}").write_text(body)
         out, err = self.bash(shtools.bash_function(t, "res") + guard[0].replace("/tmp/", str(self.d) + "/"))
         self.assertEqual(out, "FAIL harness: no record of the source (src.grp)\nFAIL harness: no record of the source (src.blk)\n", err)
+
+
+@unittest.skipUnless(BASH, "no bash 4.4 here")
+class FaultLists(unittest.TestCase):
+    """check.sh's own guest part and checklist, over inner.sh's own comparison and end.  The guest is
+    a scratch directory, and its restore a dump that is as the source's or lacks a line."""
+    SOURCE = "./own\tmode\t644\n./own\town\t54321:54329\n"
+    INNER = r'''
+umount() { :; }; losetup() { :; }; chattr() { :; }
+run_fs() {
+    printf '%s' "$SOURCE" >$W/src-$1.dump
+    printf '%s' "$RESTORED" >$W/dst.dump
+    case $LOSS in
+        "disk full") : >$W/dst.dump; chmod a-w $B/* ;;         # / takes no more; /run is no part of it
+        unwritable) chmod a-w $FAILS ;;
+    esac
+    cmpdump $W/src-$1.dump $W/dst.dump "$1 restic-rustic" | need_of >>$FAILS
+}
+'''
+    CHECK = r'''
+vm_boot() { :; }; vm_put() { :; }; vm_halt() { :; }
+vm_ssh() {
+    case $1 in
+        "bash "*) "$BASH" ${1#bash } ;;
+        *fails) case $LOSS in
+            fetch) return 255 ;;
+            "end cut off") $1 | sed '$d'; return 255 ;;
+            "cut short") $1 | head -c 5; return 255 ;;
+            *) $1 ;;
+        esac ;;
+        *notes) $1 ;;
+        *) return 1 ;;                                          # (the tools' copy; the dumps, for the log dir alone)
+    esac 2>/dev/null
+}
+'''
+
+    def run_check(self, guest, restored, loss=""):
+        """(the needs that FAIL, rows_stic's verdict, the checklist)."""
+        with tempfile.TemporaryDirectory() as d:
+            d = Path(os.path.realpath(d))
+            for n in ("root/bko", "run", "var/tmp/bko", "logs"):
+                (d / n).mkdir(parents=True)
+            inner, check = (re.sub(r"(?<![\w$}/])/(?=(root/bko|run|var/tmp/bko)\b)", f"{d}/", text(guest, n)) for n in ("inner.sh", "check.sh"))
+            (d / "root/bko/inner.sh").write_text(
+                re.search(r"^B=/.*\n", inner, re.M)[0] + re.search(r"^W=.* FAILS=.*\n", inner, re.M)[0] + ": >$FAILS; : >$NOTES\n"
+                + "".join(shtools.bash_function(inner, n) for n in ("note", "cmpdump", "need_of")) + self.INNER
+                + re.search(r"^for fs in [^\n]*; do run_fs \$fs; done\n.*", inner, re.M | re.S)[0])
+            script = ("set -uo pipefail; here=. BIN=. PORT=1 S=. WORK=. LOGS=$PWD/logs; STC_LOGS=$PWD\n"
+                      "OUT=$LOGS/results.txt FAILS=$LOGS/fails NOTES=$LOGS/notes; : >$FAILS; : >$NOTES\n"
+                      + self.CHECK + check[check.index('echo "== guest part'):])
+            r = subprocess.run([BASH, "-c", script], cwd=d, env=dict(os.environ, SOURCE=self.SOURCE, RESTORED=restored, LOSS=loss),
+                               stdout=subprocess.PIPE, stderr=subprocess.PIPE, universal_newlines=True, timeout=600)
+            self.assertIn("== inner done", (d / "logs/inner.log").read_text(), r.stderr)
+            lines = RS.parse_lines((d / "logs/results.txt").read_text())
+        fails = sorted(n for st, n, _ in lines if st == "FAIL")
+        return fails, RS.judge(lines, int(bool(fails)), limits_classed=LIMITS[guest])[0], lines
+
+    def test_a_list_that_did_not_come_back_whole(self):
+        lost = self.SOURCE.splitlines(True)[0]          # the owner is gone
+        for g in ("artix-dinit", "artix-s6"):
+            for restored, loss, want in ((self.SOURCE, "", ([], "PASS")),
+                                         (lost, "", (["ownership"], "FAIL")),
+                                         (lost, "fetch", (["harness"], "HARNESS")),
+                                         (lost, "cut short", (["harness"], "HARNESS")),
+                                         (self.SOURCE, "end cut off", (["harness"], "HARNESS")),
+                                         (lost, "unwritable", (["harness"], "HARNESS")),
+                                         # What the full disk cut short is a fault, and the list has it.
+                                         (self.SOURCE, "disk full", (["modes-setid-sticky", "ownership"], "FAIL"))):
+                with self.subTest(g, loss=loss, whole=restored == self.SOURCE):
+                    fails, verdict, lines = self.run_check(g, restored, loss)
+                    self.assertEqual((fails, verdict), want, lines)
+                    self.assertGreater(len(lines), 25)
+
+
+class ArchLog(unittest.TestCase):
+    """check.sh's own verdicts on comparisons without a difference and a log that is whole or cut short."""
+    COVERAGE = ("user-xattr", "capability", "acl", "immutable", "setuid/setgid/sticky", "hard-linked", "with holes", "fifo",
+                "symlink", "dir", "atime != mtime", "file")
+    LOG = ["fixture: socket made", *(f"EXIT {d} 0 MSG" for d in ("rr", "uu", "ru", "ur")), "ANCDIFF ", "ANCREAL restic=yes rustic=yes",
+           "OVER ovr exits 0 0 0 MSG", "OVER ovu exits 0 0 0 MSG", "NONROOT exits backup 0 0 restore 0 0 MSG ",
+           "BACKUPMSG ", "RESTOREMSG ", "SOCKBAD ", "== inner done"]
+
+    def judge(self, log):
+        """(rows_stic's verdict, the needs that FAIL)."""
+        py = re.search(r"^python3 - \"\$LOGS\" .*<<'PY'\n(.*?)^PY\n", text("arch", "check.sh"), re.M | re.S)[1]
+        with tempfile.TemporaryDirectory() as d:
+            for n in ("rr", "uu", "ru", "ur", "ovr", "ovu", "nr-out-rr", "nr-out-uu"):
+                Path(d, f"cmp-{n}.json").write_text(json.dumps({"paths": 9, "differences": {}, "coverage": dict.fromkeys(self.COVERAGE, 1)}))
+            Path(d, "inner.log").write_text("\n".join(log) + "\n")
+            r = subprocess.run([sys.executable, "-c", py, d, ".", "0"], stdout=subprocess.PIPE, stderr=subprocess.PIPE, universal_newlines=True, timeout=600)
+        lines = RS.parse_lines(r.stdout)
+        return RS.judge(lines, r.returncode, limits_classed=LIMITS["arch"])[0], [n for st, n, _ in lines if st == "FAIL"]
+
+    def test_a_log_cut_short(self):
+        self.assertEqual(self.judge([*self.LOG, "inner exit 0"]), ("PASS", []))
+        faults = [*self.LOG[:-4], "BACKUPMSG warning: x", "RESTOREMSG ", "SOCKBAD restic:1", self.LOG[-1], "inner exit 0"]
+        self.assertEqual(self.judge(faults), ("FAIL", ["sockets skipped by both tools", "backups say nothing (no warnings or errors)"]))
+        for end in (-4, -2, -1):        # after NONROOT, RESTOREMSG and SOCKBAD
+            self.assertEqual(self.judge([*self.LOG[:end], "inner exit 255"]), ("HARNESS", ["check ran"]))
+
+
+@unittest.skipUnless(BASH, "no bash 4.4 here")
+class FatRecords(unittest.TestCase):
+    """inner.sh's own loop over the four directions on vfat, with its fatcmp() and both comparisons."""
+    STUBS = r'''
+C=$ST R=restic U=rustic fs=vfat S=src-vfat EOPTS="" anc_src="" anc_fat=0x12; P=$MNT/$S/anc1/anc2/tree
+mkimg() { mkdir -p "$MNT/$2$P"/{system,readonly,hidden}-dir; touch "$MNT/$2$P"/{readonly-attr,readonly-chmod,hidden,archive-cleared}; }
+rmimg() { rm -rf "${MNT:?}/$1"; }; dirmeta() { :; }; fat() { :; }; restore() { :; }; sync() { :; }; mount() { :; }
+fatattr() {  # ROOT OUT: FAT, one a line: "OUT FAULT"
+    local json='{".": 18, "hidden": 34, "system-dir": 20}' f w what=""
+    while read -r f w; do [[ $f != "${2##*/}" ]] || what=$w; done <<<"$FAT"
+    [[ $2 != */ov-* ]] || json=${json%\}}', "hidden-dir/new": 32}'
+    case $what in
+        missing) return 137 ;;
+        empty) : >"$2" ;;
+        cut) printf '%s' "${json:0:20}" >"$2" ;;
+        cleared) printf '%s' "${json/34/32}" >"$2" ;;
+        *) printf '%s' "$json" >"$2" ;;
+    esac
+}
+mkdir -p "$P"; python3 $C/fsmeta.py record $P $W/src-vfat.json
+'''
+
+    def run_loop(self, fat=(), faults=()):
+        """{need: (status, detail)} of the four directions onto vfat."""
+        t = text("chimera-uefi", "inner.sh")
+        a = t.index("    [ $fs = vfat ] && python3 $C/fatattr.py $P $W/src-$fs.fattree.json\n    for d in RR UU RU UR; do\n")
+        script = ("".join(shtools.bash_function(t, n) for n in ("pass", "fail", "oneline", "msgs", "fatcmp")) + self.STUBS
+                  + t[a:t.index("    [ $fs = ext4 ] && chattr -R -i -a /mnt/$S", a)].replace("/mnt/", "$MNT/"))
+        with tempfile.TemporaryDirectory() as d:
+            d = Path(os.path.realpath(d))
+            (d / "w").mkdir()
+            over = [f"record ov-vfat-{x}.json 1 over" for x in ("RR", "UU")]           # the file made since, which a restore leaves
+            env = dict(os.environ, ST=str(d / "st"), W=str(d / "w"), MNT=str(d / "mnt"), PY=sys.executable,
+                       FSMETA=str(TESTVM / "compare/fsmeta.py"), FAT="\n".join(fat), FAULTS="\n".join([*over, *faults]))
+            r = subprocess.run([BASH, "-c", PYTHON3 + "set -u\n" + script], env=env, cwd=d,
+                               stdout=subprocess.PIPE, stderr=subprocess.PIPE, universal_newlines=True, timeout=600)
+        got = {need: (st, detail) for st, need, detail in RS.parse_lines(r.stdout)}
+        self.assertEqual(len(got), 14, r.stdout + r.stderr)
+        return got
+
+    def fails(self, got):
+        return sorted(n for n, (st, _) in got.items() if st == "FAIL")
+
+    def test_fat_attribute_records(self):
+        self.assertEqual(self.fails(self.run_loop()), [])
+        for what in ("cleared", "missing", "empty", "cut"):
+            with self.subTest(what):
+                got = self.run_loop([f"dst-vfat-UU.fattree.json {what}", f"ov-vfat-RR.fattree.json {what}"])
+                needs = ["fat-attributes-UU", "restore-over-existing-vfat-RR"]
+                self.assertEqual(self.fails(got), needs, got)
+                for n in needs:
+                    self.assertIn("1 differ, e.g. ['hidden 0x22->0x20']" if what == "cleared" else "no comparison", got[n][1])
+
+    def test_a_comparison_of_a_restore_over_it_killed(self):
+        got = self.run_loop(faults=["compare ov-vfat-UU.json 1 killed"])
+        self.assertEqual(self.fails(got), ["restore-over-existing-vfat-UU"], got)
+
+
+@unittest.skipUnless(BASH, "no bash 4.4 here")
+class Sockets(unittest.TestCase):
+    """Each script's own listing and judging of the snapshots' sockets, on what rt_nodes prints."""
+    # rt-common.sh's rt_nodes reads a snapshot of /src: a fifo, and a socket where SOCKET says so.
+    RESTIC = r"""#!/bin/sh
+case " $* " in
+    *" snapshots "*) echo '[{"time":"x","tree":"aa"}]' ;;
+    *" cat blob aa "*) echo '{"nodes":[{"name":"src","type":"dir","mode":2147484141,"uid":0,"gid":0,"subtree":"bb"}]}' ;;
+    *" cat blob bb "*) echo '{"nodes":[{"name":"fifo","type":"fifo","mode":33554852,"uid":0,"gid":0}'"$SOCKET"']}' ;;
+    *) exit 1 ;;
+esac
+"""
+    SOCKET = ',{"name":"socket","type":"socket","mode":16777645,"uid":0,"gid":0}'
+    # The fixture's listing from each tool's repository (any other path's has no socket); CUT's ends too early.
+    STUBS = r'''
+rt_nodes() { local t=${2##*[-/]}; local n=NODES_$t; [ "$3" = "$AT" ] || n=NODES_; printf '%s' "${!n}"; [ "$t" != "$CUT" ]; }
+rt_awk=awk RS=restic R=restic RESTIC=restic W=$PWD/w M=$PWD/m L=$PWD/l
+'''
+
+    @classmethod
+    def setUpClass(cls):
+        with tempfile.TemporaryDirectory() as d:
+            exe = Path(d, "restic")
+            exe.write_text(cls.RESTIC)
+            exe.chmod(0o755)
+            cls.none, cls.socket = (subprocess.run(
+                [BASH, "-c", '. "$0"; rt_nodes "$PWD/restic" "$PWD/repo" /src', str(TESTVM / "compare/rt-common.sh")], cwd=d,
+                env=dict(os.environ, RT_TMP=d, SOCKET=x), stdout=subprocess.PIPE, universal_newlines=True, timeout=600, check=True).stdout
+                for x in ("", cls.SOCKET))
+
+    def script(self, guest):
+        """(GUEST's lines from the listings to the need, the path of its fixture)."""
+        if guest == "openbsd8":
+            t = text(guest, "guest.sh")
+            return (shtools.bash_function(t, "res") + shtools.bash_function(t, "ndiff") + "rt_node_diff() { :; }; D=/fixture\n"
+                    + t[t.index("ndiff /usr/mdec"):t.index("# ---- four directions")].replace("/tmp/", "$L/"), "/fixture")
+        t = text(guest, "inner.sh")
+        if guest in ONLINE:
+            a = t.index("    if nodes $W/repos/restic $P $W/n-restic")
+            return ("".join(shtools.bash_function(t, n) for n in ("ck", "nodes")) + "rt_node_diff() { :; }; fs=ext4 S=$M/src P=/fixture FILTER=.\n"
+                    + 'grep() { [[ $1 != -P ]] || return 1; command grep "$@"; }\nrun_fs() {\n' + re.search(r"^    m\(\) \{ .*\n", t, re.M)[0]
+                    + t[a:t.index("    # The ancestors: anc1", a)] + "}\nrun_fs\n", "/fixture")
+        a, b = t.index("# --- same repository format"), t.index("# --- sockets ---")
+        return ("".join(shtools.bash_function(t, n) for n in ("res", "rt_nodes_pruned") if f"\n{n}() {{" in t) + ": >$L/all.diff\n"
+                + t[a:t.index("if [ -s $L/nodes.restic ]", a)] + t[b:t.index("# --- one non-root run", b)], "/mnt")
+
+    def judged(self, guest, restic, rustic, cut="", source=True):
+        """[(status, detail)] of the need."""
+        d = shtools.sock_dir(self)
+        script, at = self.script(guest)
+        for n in ("w", "l", "m/src/anc/data/root/bko-torture"):
+            (d / n).mkdir(parents=True)
+        (d / "m/src/.made").write_text("fifo\n" + "socket\n" * source)
+        if source:
+            with socket.socket(socket.AF_UNIX) as s:
+                s.bind(str(d / "m/src/anc/data/root/bko-torture/socket"))
+        r = subprocess.run([BASH, "-c", "set -u\n" + self.STUBS + script], cwd=d, stdout=subprocess.PIPE, stderr=subprocess.PIPE,
+                           env=dict(os.environ, NODES_=self.none, NODES_restic=restic, NODES_rustic=rustic, CUT=cut, AT=at),
+                           universal_newlines=True, timeout=600)
+        got = [l.split("\t")[1:] for l in r.stdout.splitlines() if l.startswith("CK\t")] or [(n, st, x) for st, n, x in RS.parse_lines(r.stdout)]
+        got = [(st, x) for n, st, x in got if n.lower().startswith("sockets skipped")]
+        self.assertEqual(len(got), 1, r.stdout + r.stderr)
+        return got[0]
+
+    def test_a_socket_node_or_no_listing(self):
+        none, sock = self.none, self.socket
+        self.assertEqual((sock[:len(none)], none.count("\n"), sock.count("\n")), (none, 2, 3))
+        for g in ONLINE + ("debian12", "guix15", "nixos2605", "openbsd8"):
+            for what, args, want in (("good", (none, none), "PASS"), ("restic's", (sock, none), "FAIL"), ("rustic's", (none, sock), "FAIL"),
+                                     ("both", (sock, sock), "FAIL"), ("restic's empty", ("", none), "FAIL"), ("rustic's empty", (none, ""), "FAIL"),
+                                     ("restic's cut short", (none, none, "restic"), "FAIL"), ("rustic's cut short", (none, none, "rustic"), "FAIL"),
+                                     ("none in the source", (none, none, "", False), "FAIL")):
+                if (g, what) == ("openbsd8", "none in the source"):
+                    continue                    # guest.sh says so where it makes it
+                with self.subTest(g, what=what):
+                    st, detail = self.judged(g, *args)
+                    self.assertEqual(st, want, detail)
+                    if what.startswith(("restic's", "rustic's")) and sock not in args:
+                        self.assertRegex(detail, "listing|can't decode")
+
+    def test_no_guest_looks_for_a_type_without_its_quotes(self):
+        for p in sorted(ST1.glob("*/*.sh")) + sorted(ST1.glob("*/*.py")):
+            self.assertEqual(re.findall(r"\btype=(?:socket|fifo|file|dir|symlink|chardev|dev)\b.*", p.read_text(encoding="utf-8")), [], p)
+
+
+@unittest.skipUnless(BASH, "no bash 4.4 here")
+class Roundtrip(unittest.TestCase):
+    """check.sh's needs of roundtrip.sh's verdicts, each direction's log being that last line."""
+    ILLUMOS = ("omnios60", "oi2610")
+    FREEBSD = ("freebsd14", "freebsd15", "freebsd15-geli", "ghostbsd26-zfs", "hardenedbsd15-zfs")
+    DIRS = [d.replace("->", "-") for d in DIRECTIONS]
+    CROSS = [d for d in DIRS if d in ("restic-rustic", "rustic-restic")]
+    AGAIN = [d + "-again" for d in DIRS]
+    NODES = "Both tools' snapshots node-identical (roundtrip tree)"
+    ELSE = "Nothing else failed in roundtrip.sh"
+    # illumos' sections that it skips where a tool lacks the feature: the need of each, and the runs that must have come to it.
+    SID = "an attribute file's SID owner and group (illumos.xattr_meta owner_sid, group_sid)"
+    OWNERS = "extended attributes' owners as the restore sets owners: none under --no-ownership, by name with their file (ForkAudit1 G5-01)"
+    RESET = ("an ACL entry, system attributes and a ZFS project given after the backup are gone after a restore in place "
+             "(aclmode=passthrough), and a second --exact sets nothing (ForkAudit1 G5-02, G5-08)")
+    OVER = " (over an existing tree)"
+    SKIPS = {SID: ("A named attribute file's SID owner and group, where both tools are rustic", ("rustic-rustic", "rustic-rustic-again")),
+             OWNERS: ("Named attribute files' owners as the restore sets owners, where rustic restores", ("rustic-rustic", "restic-rustic")),
+             RESET: ("An ACL entry, system attributes and a ZFS project given after the backup are gone", ("rustic-rustic", "restic-rustic"))}
+
+    def skippable(self, run, lost=()):
+        """What RUN's log says of those sections, in roundtrip.sh's words; LOST: the ones a tool has no feature for any more."""
+        t = (TESTVM / "compare/illumos/roundtrip.sh").read_text(encoding="utf-8")
+        title, why = re.search(r'echo "(== an attribute file.s SID owner and group)\$x(: skipped [^"]*)"', t).groups()
+        old = re.search(r'g5_old="(skipped: [^"]*)"', t)[1].replace("$g5v", "0.12.0")
+        restic = dict(zip((self.OWNERS, self.RESET), re.findall(r'echo "(skipped: restic-bko [^"]*)"', t)))
+        out = []
+        for x in ("",) if run in self.AGAIN else ("", self.OVER):
+            ran = run in self.SKIPS[self.SID][1] and self.SID not in lost
+            out += [f"== {self.SID}{x}", "identical (1 lines)"] if ran else [title + x + why]
+            out += [f"== system attributes off by default (illumos.system_attributes){x}", "identical (6 lines)"]
+        for s in () if run in self.AGAIN else (self.OWNERS, self.RESET):
+            out += [f"== {s}"] + ([restic[s]] if run not in self.SKIPS[s][1] else [old] if s in lost else ["restore done.", "yes"])
+        return "".join(line + "\n" for line in out)
+
+    def titles(self, system):
+        """What SYSTEM's roundtrip.sh and rt-common.sh's rt_snapshots can say failed: (in every
+        direction, in the two with both tools, in --again)."""
+        t = (TESTVM / "compare" / system / "roundtrip.sh").read_text(encoding="utf-8")
+        named = re.findall(r'^ *(?:check|t=) ?"([^"]*)"', t, re.M) + re.findall(r'failed="\$failed; ([^$"][^"]*)"', t)
+        if system == "freebsd":         # the listings it compares in a loop: "$t$x", each t by its name or that name
+            arms = dict(re.findall(r'^ *([\w-]+)\) t="([^"]*)" ;;', t, re.M))
+            words = " ".join(re.findall(r'checks="([^"]*)"', t)).replace("$checks", "").split()
+            self.assertLess(set(arms), set(words))
+            named = [n for n in named if n != "$t$x"] + [arms.get(w, w) + "$x" for w in words]
+        both = [n[:-2] + x for n in named if n.endswith("$x") for x in ("", self.OVER)]
+        self.assertEqual([n for n in named if "$" in re.sub(r"\$x$", "", n)], [])     # else a title is not what it says
+        node = re.search(r'^ *rt_t="(snapshot nodes of )', (TESTVM / "compare/rt-common.sh").read_text(encoding="utf-8"), re.M)[1]
+        return ([n for n in named if not n.endswith("$x")] + both, [node + "/root/bko-rt, restic-bko against rustic-bko"],
+                [n[:-2] for n in named if n.endswith("$x")] + ["restore", "no message about the socket from either tool (backups, restores)"])
+
+    def needs(self, guest, failed, last=None, said=None):
+        """(the needs that FAIL, {need: detail}); FAILED: {run: its titles}, LAST: {run: its log's end},
+        SAID: {run: its log of the sections in SKIPS}."""
+        t = text(guest, "check.sh")
+        needs = t[t.index("out=()\n"):t.index("# extra.sh\nex() {")]
+        if guest in self.FREEBSD:
+            needs += t[t.index("# roundtrip.sh's own cross-direction node comparison"):t.index('exk "Guest\'s real files')]
+        with tempfile.TemporaryDirectory() as d:
+            for run in self.DIRS + (self.AGAIN if guest in self.ILLUMOS else []):
+                end = "roundtrip: " + ("FAIL: " + "; ".join(failed[run]) if run in failed else "PASS")
+                skippable = (said or {}).get(run) or (self.skippable(run) if guest in self.ILLUMOS else "")
+                Path(d, f"rt-{run}.log").write_text("== snapshot nodes of /root/bko-rt\nidentical\n" + skippable + (last or {}).get(run, end) + "\n")
+            r = subprocess.run([BASH, "-c", 'set -uo pipefail; L=.\n' + "".join(re.findall(r"^DIRS=.*\n", t, re.M))
+                                + needs + "printf '%s\\n' \"${out[@]}\"\n"],
+                               cwd=d, stdout=subprocess.PIPE, stderr=subprocess.PIPE, universal_newlines=True, timeout=600)
+        self.assertEqual(r.stderr, "")
+        lines = RS.parse_lines(r.stdout)
+        return sorted({n for st, n, _ in lines if st == "FAIL"}), {n: x for _, n, x in lines}
+
+    def test_the_illumos_sections_each_have_a_need(self):
+        every, cross, again = self.titles("illumos")
+        self.assertGreater((len(every), len(again)), (30, 10))
+        self.assertEqual([n for n in every + cross + again if "; " in n], [])       # check.sh takes them apart there
+        self.assertLess(set(self.SKIPS), set(every))
+        for g in self.ILLUMOS:
+            with self.subTest(g, title=None):
+                self.assertEqual(self.needs(g, {})[0], [])
+            with self.subTest(g, title="every one"):
+                def judged(d, title):
+                    return d in self.SKIPS.get(title.replace(self.OVER, ""), ("", (d,)))[1]
+                fails, by = self.needs(g, {d: [n for n in (again if d in self.AGAIN else every + (cross if d in self.CROSS else [])) if judged(d, n)]
+                                           for d in self.DIRS + self.AGAIN})
+                self.assertEqual((set(by) - set(fails), len(by)), ({self.ELSE}, 18), by[self.ELSE])
+            for title, runs, need in (*((s, runs, need) for s, (need, runs) in self.SKIPS.items()),
+                                      (self.SID + self.OVER, ("rustic-rustic",), self.SKIPS[self.SID][0]),
+                                      ("ZFS project IDs (illumos.zfs_project, SPEC2 5.4)", ("restic-restic",), "ZFS project IDs"),
+                                      ("restore", ("restic-restic-again",), "Backup and restore exit 0"), (cross[0], ("rustic-restic",), self.NODES)):
+                for run in runs:
+                    with self.subTest(g, title=title, run=run):
+                        fails, by = self.needs(g, {run: [title]})
+                        self.assertEqual((len(fails), fails[0][:len(need)]), (1, need), fails)
+                        self.assertIn(run, by[fails[0]])
+
+    def test_an_illumos_section_skipped_though_the_tools_have_it(self):
+        def judged(g, said, want):
+            fails, by = self.needs(g, {}, said=said)
+            self.assertEqual({s: by[n].split(":not judged: ")[0] for n in fails for s, (need, _) in self.SKIPS.items() if n.startswith(need)}, want)
+            self.assertEqual(len(fails), len(want), fails)
+            return by
+        for g in self.ILLUMOS:
+            for i in (0, 1):                    # each section skipped in one of its runs
+                want = {s: runs[i] for s, (_, runs) in self.SKIPS.items()}
+                by = judged(g, {run: self.skippable(run, [s for s in want if want[s] == run]) for run in want.values()}, want)
+                self.assertEqual(sorted(x.split(":not judged: ")[1].split(" (")[0] for x in by.values() if ":not judged: " in x),
+                                 ["an attribute file's SID owner and group: skipped"] + ["skipped: this rustic-bko"] * 2)
+            # Skipped over the existing tree alone; told only at the section's end (0.12.0+backotter.1); not in the log at all.
+            run, other = "rustic-rustic", "restic-rustic"
+            ran = self.skippable(run)
+            over = next(x for x in self.skippable(run, self.SKIPS).splitlines() if f"{self.OVER}: skipped" in x)
+            half = ran.replace(f"== {self.SID}{self.OVER}\nidentical (1 lines)", over).replace("\nyes\n", "\nskipped: this rustic-bko\n", 1)
+            gone = self.skippable(other).replace(f"== {self.RESET}\nrestore done.\nyes\n", "")
+            by = judged(g, {run: half, other: gone}, {self.SID: run, self.OWNERS: run, self.RESET: other})
+            self.assertIn(f"{other}:not judged: no such section in the log", by.values())
+            # Nothing compared, and a section cut short.
+            judged(g, {run: ran.replace("identical (1 lines)", "identical (0 lines)").replace("restore done.\nyes\n", "restore done.\n")},
+                   dict.fromkeys(self.SKIPS, run))
+
+    def test_an_illumos_section_no_need_looks_for(self):
+        new = "a section added to it later"
+        for g in self.ILLUMOS:
+            # (The SID's is not looked for where restic backs up.)
+            fails, by = self.needs(g, {"restic-rustic": ["restore", new, self.SID], "rustic-restic-again": [new, "sparse: none of --again's"]})
+            self.assertEqual((fails, by[self.ELSE]), (["Backup and restore exit 0", self.ELSE], f"restic-rustic:{new}; restic-rustic:{self.SID}; "
+                                                      f"rustic-restic-again:{new}; rustic-restic-again:sparse: none of --again's;"))
+            # A run cut short after a line of its own that is no verdict has none.
+            fails, by = self.needs(g, {}, {"rustic-rustic": "roundtrip: skipped (unsupported here): chmod S+vimmutable a"})
+            self.assertEqual(set(by) - set(fails), {self.NODES, self.ELSE})
+            self.assertEqual([by[n] for n in fails if not by[n].endswith("rustic-rustic:no-verdict")], [])
+
+    def test_the_freebsd_sections_each_have_a_need(self):
+        # Each need reads the four directions alike: a title in each tells whether one of them saw it.
+        self.assertEqual(len({text(g, "check.sh").split("out=()\n")[1].split("json.dump(")[0] for g in self.FREEBSD}), 1)
+        every, cross, _ = self.titles("freebsd")
+        self.assertGreater(len(every), 30)
+        self.assertEqual(self.needs(self.FREEBSD[0], {})[0], [])
+        for i in range(0, len(every), 4):
+            failed = {d: [title] for d, title in zip(self.DIRS, every[i:i + 4])}
+            _, by = self.needs(self.FREEBSD[0], failed)
+            for d, (title,) in failed.items():
+                with self.subTest(title):
+                    self.assertTrue([n for n, x in by.items() if f"{d}:" in x], by)
+        for d in self.CROSS:
+            self.assertEqual(self.needs(self.FREEBSD[0], {d: cross})[0], ["Snapshots node-identical (torture tree, roundtrip.sh rt_snapshots)"])
 
 
 if __name__ == "__main__":

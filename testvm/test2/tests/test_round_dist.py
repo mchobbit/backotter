@@ -833,6 +833,8 @@ class SticRoundStep(unittest.TestCase):
         code = run.lifecycle(word, self.ctx, mac_root=mac, out=out.append, shared=shared)
         self.assertEqual(code, run.EXIT_REFUSED, out)
         self.assertTrue(any("isn't on cage: a ROUND must be on every host in use" in m for m in out), out)
+        # (what to run: a copy of chopin's; the round built again on cage would be the forks' HEADs')
+        self.assertTrue(any("stick/build-round.sh --dist-only --hosts chopin --dist-hosts cage rel6 " in m for m in out), out)
         self.assertFalse(os.path.isdir(os.path.join(mac, "runs")) and os.listdir(os.path.join(mac, "runs")), out)
 
 

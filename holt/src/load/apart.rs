@@ -87,6 +87,17 @@ impl Holds {
         }
     }
 
+    /// It, on a target where it can't be looked for: within a sentence.
+    pub(crate) fn its(&self) -> String {
+        match self {
+            Self::Unknown(_) => "what bko-holt doesn't recognise there".into(),
+            Self::Luks => "its LUKS container".into(),
+            Self::Md => "its member of an md array".into(),
+            Self::Other(ty) => format!("its {ty}"),
+            Self::Table => "its partition table".into(),
+        }
+    }
+
     /// Why nothing had read it when the dump was made, though no mount says
     /// so: within a sentence on it.
     pub(crate) fn unread(&self) -> &'static str {
@@ -209,6 +220,8 @@ fn holds(layout: &Layout, n: &str, quiet: bool) -> Option<(Holds, bool)> {
     let of = match ty {
         "crypto_LUKS" if for_swap(layout, n, quiet) => return None,
         "crypto_LUKS" => Holds::Luks,
+        // (A stale copy of what a running array has.)
+        "linux_raid_member" if unbacked::array_runs(layout, n) => return None,
         "linux_raid_member" => Holds::Md,
         // Said elsewhere (an LV that wasn't active, a pool that wasn't
         // imported, bcache), or with no files of its own.
@@ -336,6 +349,17 @@ fn same_partition<'t>(
     t.parts.iter().find(|b| b.partition_number == Some(n))
 }
 
+/// Whether source disk O is a clone of disk D by its table's identifier, or has
+/// a partition with P's PARTUUID: what is P's there isn't the only copy's sign.
+pub(crate) fn cloned(d: &Disk, p: &Part, o: &Disk) -> bool {
+    let id = |d: &Disk| d.table.as_ref().and_then(|t| t.id.clone());
+    let same = |a: &Option<String>, b: &Option<String>| {
+        a.as_ref()
+            .is_some_and(|a| b.as_ref().is_some_and(|b| a.eq_ignore_ascii_case(b)))
+    };
+    same(&id(d), &id(o)) || o.parts.iter().any(|q| same(&q.uuid, &p.uuid))
+}
+
 /// The device of target T that holds right now what partition P of disk D held
 /// when the dump was made (HOLDS).  What no probe knows is known by its
 /// partition alone: there is something in it that no probe knows still.
@@ -347,8 +371,7 @@ pub(crate) fn found(
     holds: &Holds,
 ) -> Option<String> {
     let same = same_partition(d, p, t);
-    let id = |v: &Value| v.get_str("uuid").map(str::to_ascii_lowercase);
-    let made = |v: &Value| v.get("creation_time").and_then(Value::as_u64);
+    let id = |v: &Value| v.get_str("uuid").is_some();
     let is_it = |b: &&crate::blockdev::BlockDev| {
         let here = same.is_some_and(|s| s.name == b.name);
         let Some(f) = sys.open_dev(&b.dev_path()) else {
@@ -361,12 +384,10 @@ pub(crate) fn found(
         let mut same_kind = all.iter().filter(|c| c.kind == holds.kind());
         same_kind.any(|c| {
             let shows = c.to_json();
-            match (id(&p.content), id(&shows)) {
-                (Some(was), Some(is)) => {
-                    let (then, now) = (made(&p.content), made(&shows));
-                    was == is && (then.is_none() || now.is_none() || then == now)
-                }
-                _ => here,
+            if id(&p.content) && id(&shows) {
+                unbacked::same_container(&p.content, &shows, false)
+            } else {
+                here
             }
         })
     };
@@ -393,8 +414,8 @@ pub(crate) type Named<'a> = &'a dyn Fn(&str) -> Option<(String, Option<String>)>
 /// `dump`'s part.  LAYOUT is what it has so far, and DEVS its lists of the
 /// devices in there; DEV gives a device's path and udev's name for what is on
 /// it.  Each device beside the tree with something that no probe knows gets
-/// that name in DEVS (`unrecognised`).  What to warn of: each of `all` that
-/// nothing had mounted.  (One that was mounted has its warning, as left out of
+/// that name in DEVS (`unrecognised`).  What to warn of, by its device: each
+/// of `all` that nothing had mounted.  (One that was mounted has its warning, as left out of
 /// the tree.)  FSTAB: its lines, and the device of each.
 pub(crate) fn dumped(
     sys: &Sys,
@@ -402,7 +423,7 @@ pub(crate) fn dumped(
     devs: &mut [&mut Vec<Value>],
     dev: Named<'_>,
     fstab: &[(&FstabEntry, Option<String>)],
-) -> Vec<String> {
+) -> Vec<(String, String)> {
     let Some((os, tree)) = unbacked::has_extra(&layout.v) else {
         return Vec::new();
     };
@@ -442,12 +463,13 @@ pub(crate) fn dumped(
             Holds::Md => " that wasn't running",
             Holds::Table => "",
         };
-        out.push(format!(
+        let text = format!(
             "{} holds {}{idle}{how}: no backup of files has what is on it, and {}; if it holds data, back it up another way (the backup of {os} is its own tree, {tree})",
             shown(layout, &a.dev),
             a.holds.named(),
             unbacked::left(layout, &a.dev)
-        ));
+        );
+        out.push((a.dev.clone(), text));
     }
     out
 }

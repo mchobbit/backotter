@@ -72,6 +72,21 @@ struct Seen {
     terms: Vec<u32>,
     /// The pid of the load started last, from its events' start.
     load_pid: Option<u64>,
+    /// The system says no pid for a load it starts (systemctl's no answer).
+    no_main_pid: bool,
+    /// A load says nothing (it still reads the layout).
+    silent: bool,
+    /// run.json as each load was started.
+    run_jsons: Vec<String>,
+    /// What a load does in place of the scenario's: these events and exit
+    /// 1, or it doesn't start.
+    load_says: Option<Result<Vec<u8>, String>>,
+    /// The processes that are there.
+    alive: Vec<u32>,
+    /// The events of an earlier bko-rescue's load, once it is followed.
+    follows: Vec<u8>,
+    /// What another bko-rescue writes as run.json after each look at it.
+    run_json_next: VecDeque<Option<String>>,
     /// bko-holt's lock, when not the load's own (a lock naming another).
     lock: Option<String>,
     /// Paths that are there (the stick's partition).
@@ -207,11 +222,15 @@ struct FakeLoad {
     exit: Option<i32>,
     stderr: Vec<u8>,
     seen: Rc<RefCell<Seen>>,
+    pid: Option<u32>,
     detached: bool,
 }
 
 impl sys::Running for FakeLoad {
     fn read(&mut self, buf: &mut Vec<u8>, _max: usize) -> bool {
+        if self.seen.borrow().silent {
+            return true;
+        }
         for _ in 0..25 {
             match self.lines.pop_front() {
                 Some(l) => {
@@ -225,6 +244,9 @@ impl sys::Running for FakeLoad {
     }
     fn ended(&mut self, _pid: Option<u32>) -> Option<Option<i32>> {
         self.lines.is_empty().then_some(self.exit)
+    }
+    fn pid(&self) -> Option<u32> {
+        self.pid
     }
     fn term(&mut self, pid: u32) -> bool {
         self.seen.borrow_mut().terms.push(pid);
@@ -618,12 +640,16 @@ impl Sys for Fake {
     }
     fn start_load(&mut self, c: Cmd, how: sys::How, _events: &Path, _stderr: &Path) -> Result<Box<dyn sys::Running>, String> {
         self.seen.borrow_mut().started.push((c.line(), c.env.clone(), how));
+        let j = fs::read_to_string(self.base.join("run.json")).unwrap_or_default();
+        self.seen.borrow_mut().run_jsons.push(j);
         let a: Vec<String> = c.args.iter().map(|x| x.to_string_lossy().to_string()).collect();
         if let Some(flag) = self.refused_flag(&a) {
             panic!("fake: this bko-holt's api lists nothing that takes {flag}, so it refuses it as an unknown argument: {a:?}");
         }
         let call = self.call_seen(&a);
+        let says = self.seen.borrow().load_says.clone().transpose()?;
         let (lines, exit, stderr) = match &call {
+            _ if says.is_some() => (event_lines(&says.unwrap_or_default()), 1, Vec::new()),
             Some(d) => {
                 let lines = event_lines(&fs::read(d.join("events")).unwrap_or_default());
                 let exit = fs::read_to_string(d.join("exit")).ok().and_then(|x| x.trim().parse().ok()).unwrap_or(0);
@@ -633,13 +659,17 @@ impl Sys for Fake {
         };
         let pid = lines.front().and_then(|l| crate::json::parse(l).ok()).and_then(|v| v.get_u64("pid"));
         self.seen.borrow_mut().load_pid = pid;
-        Ok(Box::new(FakeLoad { lines, exit: Some(exit), stderr, seen: self.seen.clone(), detached: how == sys::How::Detached }))
+        let pid = pid.map(|p| p as u32).filter(|_| !self.seen.borrow().no_main_pid);
+        Ok(Box::new(FakeLoad { lines, exit: Some(exit), stderr, seen: self.seen.clone(), pid, detached: how == sys::How::Detached }))
     }
-    fn attach(&mut self, _events: &Path, _stderr: &Path) -> Result<Box<dyn sys::Running>, String> {
-        Err("the fake attaches to nothing".into())
+    fn attach(&mut self, pid: u32, _events: &Path, _stderr: &Path) -> Result<Box<dyn sys::Running>, String> {
+        let lines = event_lines(&self.seen.borrow().follows);
+        // It ends once they are read.
+        self.seen.borrow_mut().alive.retain(|p| *p != pid);
+        Ok(Box::new(FakeLoad { lines, exit: None, stderr: Vec::new(), seen: self.seen.clone(), pid: Some(pid), detached: true }))
     }
-    fn alive(&self, _pid: u32) -> bool {
-        false
+    fn alive(&self, pid: u32) -> bool {
+        self.seen.borrow().alive.contains(&pid)
     }
     fn proc_start(&self, _pid: u32) -> Option<String> {
         None
@@ -675,7 +705,13 @@ impl Sys for Fake {
         if path == Path::new(sys::RAM_COPY_SOURCE) {
             return self.seen.borrow().source.clone().map(String::into_bytes).filter(|b| b.len() <= max);
         }
-        fs::read(path).ok().filter(|b| b.len() <= max)
+        let b = fs::read(path).ok().filter(|b| b.len() <= max);
+        if path == self.base.join("run.json") {
+            if let Some(new) = self.seen.borrow_mut().run_json_next.pop_front().flatten() {
+                fs::write(path, new).unwrap();
+            }
+        }
+        b
     }
     fn which(&self, name: &str) -> Option<PathBuf> {
         if name == "bko-holt" {
@@ -1123,8 +1159,8 @@ fn rustics_failures_each_have_their_help() {
             fn start_load(&mut self, c: Cmd, how: sys::How, e: &Path, s: &Path) -> Result<Box<dyn sys::Running>, String> {
                 self.0.start_load(c, how, e, s)
             }
-            fn attach(&mut self, e: &Path, s: &Path) -> Result<Box<dyn sys::Running>, String> {
-                self.0.attach(e, s)
+            fn attach(&mut self, pid: u32, e: &Path, s: &Path) -> Result<Box<dyn sys::Running>, String> {
+                self.0.attach(pid, e, s)
             }
             fn alive(&self, p: u32) -> bool {
                 self.0.alive(p)
@@ -3200,6 +3236,63 @@ fn an_unread_lv_may_come_back_empty_when_the_user_says_so() {
     assert!(t.app.accept_empty.is_empty());
 }
 
+/// A raw volume whose image the backup hasn't (`raw_image_missing` with an
+/// `lv`, 2026-12-22): asked about as an unread LV is, in its own words; a
+/// yes passes `--accept-empty` on every load after it.  Without an `lv` (a
+/// raw partition, a wrong size, a failed listing, a volume that load makes
+/// something on) there is no way on.
+#[test]
+fn a_raw_volume_the_backup_lacks_comes_back_empty_on_a_yes() {
+    let lv = "nobara/reserve";
+    let problem = |lv: Option<&str>, mount: Option<&str>| plan::Problem {
+        code: "raw_image_missing".into(),
+        text: "raw volume nobara/reserve: its raw image isn't in snapshot 4444".into(),
+        lv: lv.map(str::to_string),
+        mount: mount.map(str::to_string),
+        ..plan::Problem::default()
+    };
+    for (mount, reply) in [(None, Reply::No), (None, Reply::Yes), (Some("/data"), Reply::Yes), (Some(""), Reply::Yes)] {
+        let mut t = disks_t("app-lovelace", false);
+        let yes = matches!(reply, Reply::Yes);
+        let mut ui = Shots::new(script(&[&[B(20), reply]]));
+        assert!(t.app.review_problem(&mut ui, &problem(Some(lv), mount)) == Go::Stay, "planned again either way");
+        ui.done();
+        let help = ui.flat("Problem: the plan has a problem", 0);
+        assert!(help.contains("< It may come back empty >") && help.contains("restore another backup, one that has it"), "{help}");
+        let q = ui.flat("Come back empty?", 0);
+        assert!(q.contains("nobara/reserve isn't in this backup, which has no image of it.") && q.contains("If its only copy is on a disk this restore erases, it is lost."), "{q}");
+        assert!(q.contains("at its size, EMPTY.") && q.contains("Let nobara/reserve come back empty?") && q.contains("Enter: No | Esc: no"), "{q}");
+        assert_eq!(q.contains("The restored fstab still names it, for /data: make its filesystem"), mount == Some("/data"), "{q}");
+        assert_eq!(q.contains("fstab"), mount == Some("/data"), "{q}");
+        assert_eq!(t.app.accept_empty, if yes { vec![lv.to_string()] } else { Vec::new() });
+        t.app.layout = Some("/x/layout.json".into());
+        for stage in [holt_args::Stage::Plan, holt_args::Stage::Status, holt_args::Stage::Only("boot".into())] {
+            assert_eq!(t.app.full_load(stage, false).unwrap().accept_empty, t.app.accept_empty);
+        }
+        if mount == Some("/data") {
+            ui.golden("Come back empty?", 0, "review-raw-missing");
+        }
+    }
+    let mut t = disks_t("app-lovelace", false);
+    let mut ui = Shots::new(script(&[&[Reply::Back]]));
+    t.app.review_problem(&mut ui, &problem(None, None));
+    ui.done();
+    let help = ui.flat("Problem: the plan has a problem", 0);
+    assert!(!help.contains("come back empty") && help.contains(s::REVIEW_PROBLEM_TODO), "{help}");
+    // (holt/src/load/rawvol.rs `raw_stack_problems`: its words, whole.)
+    let stacked = plan::Problem {
+        text: "raw volume nobara/reserve (the origin of thin snapshots): its raw image /.bko-holt/raw/nobara/reserve.img isn't in snapshot 4444, and it can't come back empty, as load makes the LUKS container it had open as data (dm-6) on it: the source must be dumped and backed up again (a dump from an older bko-holt, which didn't count what was open on an LV as using it; dump again)".into(),
+        ..problem(None, None)
+    };
+    let mut t = disks_t("app-lovelace", false);
+    let mut ui = Shots::new(script(&[&[Reply::Back]]));
+    t.app.review_problem(&mut ui, &stacked);
+    ui.done();
+    let help = ui.flat("Problem: the plan has a problem", 0);
+    assert!(help.contains("the source must be dumped and backed up again") && help.contains(s::REVIEW_PROBLEM_TODO), "{help}");
+    assert!(!help.contains(s::BTN_ACCEPT_EMPTY) && t.app.accept_empty.is_empty(), "{help}");
+}
+
 /// A filesystem whose only copy the restore would erase (`only_copy`,
 /// audit 2026-12-14 A27) and one bko-holt recognises nothing on
 /// (`fs_unrecognised`, A18): each problem's fix asks about that device
@@ -3488,6 +3581,49 @@ fn an_old_pool_in_a_luks_container_is_erased_only_on_a_yes() {
     assert!(!plans.is_empty() && plans.iter().all(|l| l.ends_with("--accept-empty dm-3")), "{plans:?}");
 }
 
+/// Where it isn't known whether the only copy, or an old pool, is still on
+/// a disk the restore wipes (`only_copy`'s and `zfs_stale_pool`'s `unread`,
+/// `only_copy`'s `undated`; the user's decision, 2026-12-22): asked about
+/// too, saying why it isn't known and never that it is there, the focus on
+/// No; a yes passes `--accept-empty DEV`.
+#[test]
+fn what_may_be_on_a_disk_that_cant_be_read_is_erased_only_on_a_yes() {
+    let mut t = disks_t("app-lovelace-may-be-there", false);
+    let pass = b"two words".to_vec();
+    let serials = || Serials(vec!["F3A9C1".into(), "XK7HPL".into()]);
+    let mut ui = Shots::new(script(&[
+        &to_disks(),
+        &[Pick(0), Pick(0), Pick(0), P, B(B_DONE), P, P, Secrets(vec![pass.clone(), pass.clone()]), P, P],
+        // No: the same problem again; then yes to each of the three.
+        &[serials(), B(20), Reply::No, P, serials(), B(20), Reply::Yes],
+        &[P, serials(), B(20), Reply::Yes],
+        &[P, serials(), B(20), Reply::Yes],
+        &[P, serials(), P, Reply::Quit],
+    ]));
+    assert_eq!(t.app.run(&mut ui), Exit::Quit);
+    ui.done();
+    let help = ui.flat("Problem: the plan has a problem", 0);
+    assert!(help.contains("sdb2 can't be read at byte 0") && help.contains("< It may be erased >"), "{help}");
+    assert!(help.contains("copy off what can still be read of that disk, or restore onto another disk."), "{help}");
+    let title = "Erase what can't be read?";
+    assert_eq!(ui.titles().iter().filter(|x| *x == title).count(), 3, "{:?}", ui.titles());
+    let q = ui.flat(title, 0);
+    assert!(
+        q.contains("It isn't known whether sdb2 (ext4, listed in fstab for /srv/archive) is still on the WDC WD20EFRX-68EUZN0 (sdb): sdb2 can't be read at byte 0 (Input/output error (os error 5))."),
+        "{q}"
+    );
+    assert!(q.contains("this may be the only copy") && q.contains("Erase that disk, and restore sdb2 empty?"), "{q}");
+    // No is the default: Enter and Esc say no.
+    assert!(q.contains("< Yes, erase it >") && q.contains("Enter: No | Esc: no"), "{q}");
+    let q = ui.flat("Erase its only copy?", 0);
+    assert!(q.contains("sdb3 (vfat) is on the WDC WD20EFRX-68EUZN0 (sdb) right now.  It can't be told whether that is the old one"), "{q}");
+    assert!(q.contains("Enter: No | Esc: no") && !q.contains("that is its only copy"), "{q}");
+    let q = ui.flat(title, 2);
+    assert!(q.contains("It isn't known whether the old ZFS pool rpool (GUID 9999999999999999999) of dm-3 is still on the WDC WD20EFRX-68EUZN0 (sdb): "), "{q}");
+    assert_eq!(t.app.accept_empty, ["sdb2", "sdb3", "dm-3"]);
+    assert_eq!(only_run(&t).accept_empty, t.app.accept_empty);
+}
+
 /// A LUKS2 volume whose header metadata the backup couldn't read
 /// (`luks_unread`, the user's decision, 2026-12-22): the problem's fix asks
 /// about that device alone, saying what isn't kept, the focus on No; a yes
@@ -3545,6 +3681,85 @@ fn a_luks_volume_the_defaults_cannot_make_is_not_offered_them() {
     }
 }
 
+/// A boot area the backup has no copy of (`boot_area_missing`, the user's
+/// decision, 2026-12-22): the problem's fix asks about it alone, saying
+/// whether the system starts without it and what is left to do, the focus on
+/// No; a yes accepts it, and Review names it.
+#[test]
+fn a_boot_area_the_backup_lacks_is_left_out_only_on_a_yes() {
+    let again = "before the first start by UEFI, put its boot loader (EFI/BOOT/BOOTX64.EFI) there";
+    let esp = plan::Problem {
+        code: plan::BOOT_AREA_MISSING.into(),
+        text: "vdb2: this EFI system partition was mounted nowhere, so its files aren't in the backup, and the dump has no copy of it".into(),
+        dev: Some("vdb2".into()),
+        what: Some("esp".into()),
+        why: Some("unread".into()),
+        boots: Some("unsure".into()),
+        again: Some(again.into()),
+        ..plan::Problem::default()
+    };
+    let title = "Restore without it?";
+    for yes in [false, true] {
+        let mut t = disks_t("app-lovelace-luks-unread", false);
+        let mut ui = Shots::new(script(&[&[B(20), if yes { Reply::Yes } else { Reply::No }]]));
+        t.app.review_problem(&mut ui, &esp);
+        ui.done();
+        let help = ui.flat("Problem: the plan has a problem", 0);
+        assert!(help.contains("< Go on without it >") && help.contains("a second try may read it"), "{help}");
+        let q = ui.flat(title, 0);
+        assert!(q.contains("vdb2 is an EFI system partition") && q.contains("it couldn't be read when the backup was made"), "{q}");
+        assert!(q.contains("vdb2 comes back EMPTY.") && q.contains("The restored system MAY NOT START until its boot loader is put back."), "{q}");
+        assert!(q.contains(&format!("After the restore, {again}.")) && q.contains("Enter: No | Esc: no"), "{q}");
+        ui.golden(title, 0, "review-boot-area");
+        if yes {
+            assert_eq!(t.app.accept_empty, ["vdb2"]);
+            assert_eq!(t.app.accept_empty_boot, [("vdb2".to_string(), Some(again.to_string()))]);
+            // Done's lines; one with nothing left to do has none.
+            t.app.accept_empty_boot.push(("vdb1".to_string(), None));
+            assert_eq!(t.app.boot_areas_again(), [format!("  - vdb2: {again}.")]);
+            // Another snapshot or machine: asked again.
+            t.app.forget_disks();
+        }
+        assert!(t.app.accept_empty.is_empty() && t.app.accept_empty_boot.is_empty());
+    }
+    // The other areas' words.
+    for (what, boots, loader, says) in [
+        ("esp", "yes", true, "the restore makes x anew with this system's own boot loader."),
+        ("boot_code", "yes", false, "The old machine started without it."),
+        ("gap", "unsure", false, "The start of the old disk x has boot code"),
+        ("boot_areas", "no", false, "THE RESTORED DISK WILL NOT START."),
+    ] {
+        let mut t = disks_t("app-lovelace-luks-unread", false);
+        let mut ui = Shots::new(script(&[&[B(20), Reply::Yes]]));
+        let x = plan::Problem { dev: Some("x".into()), what: Some(what.into()), boots: Some(boots.into()), loader, again: None, ..esp.clone() };
+        t.app.review_problem(&mut ui, &x);
+        ui.done();
+        let q = ui.flat(title, 0);
+        assert!(q.contains(says) && !q.contains("After the restore,"), "{what}: {q}");
+    }
+    // Too big to keep: a second try would leave it out too.
+    let mut t = disks_t("app-lovelace-luks-unread", false);
+    let mut ui = Shots::new(script(&[&[B(20), Reply::Yes]]));
+    t.app.review_problem(&mut ui, &plan::Problem { why: Some("too_big".into()), ..esp });
+    ui.done();
+    let help = ui.flat("Problem: the plan has a problem", 0);
+    assert!(help.contains("copy them off the old machine first") && !help.contains("a second try"), "{help}");
+    assert!(ui.flat(title, 0).contains("it was too big to keep"));
+    // What is left to do names the new disk's partition: another disk
+    // chosen for the old one, and it is asked again; the same one, not.
+    let c = |n: &str| plan::Disk { node: n.into(), ..plan::Disk::default() };
+    t.app.accept_empty.push("sda4".into());
+    t.app.map_to("vdb", &c("da0"), None);
+    assert_eq!(t.app.accept_empty, ["sda4"]);
+    t.app.accept_empty.push("vdb2".into());
+    t.app.accept_empty_boot.push(("vdb2".into(), Some("newfs_msdos /dev/da0p2".into())));
+    t.app.map_to("vdb", &c("da0"), None);
+    assert_eq!((t.app.accept_empty.len(), t.app.accept_empty_boot.len()), (2, 1));
+    t.app.map_to("vdb", &c("da1"), None);
+    assert_eq!(t.app.accept_empty, ["sda4"]);
+    assert!(t.app.accept_empty_boot.is_empty());
+}
+
 /// A disk left out takes what was accepted with it, which bko-holt would
 /// refuse as naming nothing; No keeps it.
 #[test]
@@ -3554,10 +3769,12 @@ fn leaving_a_disk_out_forgets_what_was_accepted() {
         t.app.accept_empty = vec!["sdb1".into(), "dm-3".into()];
         t.app.accept_empty_pools = vec!["dm-3".into()];
         t.app.accept_empty_part = vec!["sdb1".into()];
+        t.app.accept_empty_boot = vec![("sdb1".into(), None)];
         t.app.accept_luks_defaults = vec!["sdb2".into()];
         let mut ui = Shots::new(script(&[&[if yes { Reply::Yes } else { Reply::No }]]));
         assert_eq!(t.app.leave_out_question(&mut ui, "Review", None, &["sdb".to_string()]).ok(), Some(yes));
         ui.done();
+        assert_eq!(t.app.accept_empty_boot.is_empty(), yes);
         let left = [&t.app.accept_empty, &t.app.accept_empty_pools, &t.app.accept_empty_part, &t.app.accept_luks_defaults].map(Vec::len);
         assert_eq!(left, if yes { [0; 4] } else { [2, 1, 1, 1] });
     }
@@ -3772,7 +3989,7 @@ fn review_at_its_fullest() {
         disk("sdb", 2_000_398_934_016, "WDC WD20EFRX-68EUZN0", "WD-WCC4M5XK7HPL"),
     ];
     let rows: Vec<crate::ui::SerialRow> = disks.iter().enumerate().map(|(i, c)| super::review::serial_row(i + 1, s::WORD_ERASED, c).0).collect();
-    let text = format!("{}\n\n{}", s::review_head("lovelace", Some("Debian 13"), "22 Nov 2026 02:00 CET", Some("61.2 GB"), false), s::REVIEW_ERASE);
+    let text = format!("{}\n\n{}", s::review_head("lovelace", Some("Debian 13"), None, "22 Nov 2026 02:00 CET", Some("61.2 GB"), false), s::REVIEW_ERASE);
     let after = [
         format!("{:<10}{}", s::CHANGES, s::shrinks("/", "4.3", "465 GB", "445 GB", false)),
         format!("{:<10}{}", "", s::CHANGE_PASSPHRASE),
@@ -3794,15 +4011,22 @@ fn review_at_its_fullest() {
     let mut ui = Shots::new(Vec::new());
     ui.shot("fullest", Dialog::review(&r, &[]));
     let screen = ui.text("fullest", 0);
-    for want in ["50026B7782A1F3C4 [      ]", "2318E6F3A9C1     [      ]", "WD-WCC4M5XK7HPL  [      ]", "shrinks by 4.3 %", "Nothing has been changed on any disk yet."] {
+    for want in ["50026B7782A1F3C4 [      ]", "2318E6F3A9C1     [      ]", "WD-WCC4M5XK7HPL  [      ]", "shrinks by 4.3 %", "No disk is changed before you go on from here."] {
         assert!(screen.contains(want), "{want}: {screen}");
     }
     ui.golden("fullest", 0, "review-fullest");
+    // The backup's mark in the heading takes no row more.
+    let marked = s::review_head("lovelace", Some("Debian 13"), Some(s::INCOMPLETE), "22 Nov 2026 02:00 CET", Some("61.2 GB"), false);
+    r.text = Clean::text(&format!("{marked}\n\n{}", s::REVIEW_ERASE), cap::PROBLEM);
+    ui.shot("marked", Dialog::review(&r, &[]));
+    let with = ui.text("marked", 0);
+    assert!(with.contains("from the INCOMPLETE backup of"), "{with}");
+    assert_eq!(with.lines().skip(5).collect::<Vec<_>>(), screen.lines().skip(5).collect::<Vec<_>>(), "{with}");
 }
 
 // ---- RT12 part 2: Restore, Done, Failure ----
 
-use super::restore::{B_CANCEL, B_COMMANDS as B_SHOW, B_FIX as R_FIX, B_HELP, B_LEAVE, B_RAW as B_RAW_OUT, B_RESTART, B_STOP, B_TRY as R_TRY};
+use super::restore::{B_CANCEL, B_COMMANDS as B_SHOW, B_FIX as R_FIX, B_HELP, B_LEAVE, B_RAW as B_RAW_OUT, B_RESTART, B_STOP, B_TO_DO, B_TRY as R_TRY, LogAt};
 
 /// app-rec-*: to Review, its serials typed: up to the Restore's first
 /// tick.
@@ -4320,6 +4544,56 @@ fn a_full_done_under_a_wrong_clock_still_says_to_remove_the_stick() {
     ui.golden(title, 0, "done-log-clock");
 }
 
+/// The boot areas restored without, on Done: what is left to do, in full
+/// where the box has room.  Where it has none (FreeBSD's commands for two
+/// ESPs, or for one with the log in RAM only), one line and a button that
+/// shows it; "Remove the stick" is never cut.
+#[test]
+fn a_full_done_puts_the_boot_areas_behind_a_button() {
+    let mut t = restore_t("app-rec-restore", false);
+    let mut ui = Shots::new(script(&[&to_restore(b"for md1"), &[P, B(B_RESTART)]]));
+    assert_eq!(t.app.run(&mut ui), Exit::Done(0));
+    let title = "lovelace is restored";
+    let again = |n: usize| {
+        format!("before the first start by UEFI, put its boot loader there from this rescue system: mount -t msdosfs /dev/da{n}p1 /mnt && mkdir -p /mnt/EFI/BOOT && cp /boot/loader.efi /mnt/EFI/BOOT/BOOTX64.EFI && umount /mnt (as root)")
+    };
+    let stick = t.app.restore.as_ref().unwrap().log.clone().unwrap();
+    let ram = LogAt::Ram { path: "/var/run/bko-rescue/restore-logs/20261123T142630Z.log.gz".into(), why: s::LOG_NO_FOLDER.into() };
+    let none = LogAt::None(s::LOG_NOT_READ.into());
+    let keys = std::mem::take(&mut t.app.keys);
+    for pass in [false, true] {
+        t.app.keys = if pass { keys.clone() } else { Vec::new() };
+        for (log, room) in [(&stick, 1), (&none, 1), (&ram, 0)] {
+            t.app.restore.as_mut().unwrap().log = Some(log.clone());
+            for esps in 0..5 {
+                t.app.accept_empty_boot = (0..esps).map(|n| (format!("da{n}p1"), Some(again(n)))).collect();
+                // Nothing left to do for it: neither counted nor named.
+                t.app.accept_empty_boot.insert(0, ("da9p1".into(), None));
+                let short = esps > room;
+                let what = format!("{log:?}, {esps} ESPs, passphrase {pass}");
+                let mut ui = Shots::new(script(&[if short { &[B(B_TO_DO), P] } else { &[] }, &[B(B_RESTART)]]));
+                t.app.done(&mut ui);
+                ui.done();
+                let flat = ui.flat(title, 0);
+                assert!(flat.contains("Remove the stick, then press Enter to restart into lovelace. < Restart >"), "{what}: {flat}");
+                assert_eq!(flat.contains("< To do >"), short, "{what}: {flat}");
+                assert_eq!(flat.contains("cp /boot/loader.efi"), !short && esps > 0, "{what}: {flat}");
+                assert!(!flat.contains("da9p1"), "{what}: {flat}");
+                if short {
+                    let and = if esps > 1 { format!(" and {} more", esps - 1) } else { String::new() };
+                    assert!(flat.contains(&format!("Not in the backup, so still to do: da0p1{and} (see < To do >).")), "{what}: {flat}");
+                    let all = ui.flat("Still to do", 0);
+                    assert!(all.contains(&format!("- da0p1: {}.", again(0))), "{what}: {all}");
+                }
+                if pass && esps == 2 && matches!(log, LogAt::Ram { .. }) {
+                    ui.golden(title, 0, "done-boot-areas");
+                    ui.golden("Still to do", 0, "done-to-do");
+                }
+            }
+        }
+    }
+}
+
 #[test]
 fn install_without_an_entry_asks_then_runs_boot_and_close() {
     let mut t = restore_t("app-rec-fail", false);
@@ -4376,6 +4650,295 @@ fn a_signal_during_a_detached_restore_keeps_its_files() {
     drop(t.app);
     assert!(dir.join("k0").exists() && dir.join("password").exists(), "the key files outlive bko-rescue, as load does");
     sys::wipe_dir(&dir);
+}
+
+/// run.json's pid.
+fn run_pid(t: &T) -> Option<u64> {
+    let b = fs::read_to_string(t.base.0.join("run.json")).unwrap();
+    crate::json::parse(b.trim()).unwrap().get_u64("pid")
+}
+
+#[test]
+fn a_loads_pid_is_recorded_before_its_events_say_it() {
+    // The progress screen open, no `start` yet: a second bko-rescue finds
+    // the pid already.
+    let mut t = restore_t("app-rec-stop", false);
+    t.seen.borrow_mut().silent = true;
+    let mut ui = Shots::new(script(&[&to_restore(b"for md1"), &[Reply::Quit]]));
+    assert_eq!(t.app.run(&mut ui), Exit::Quit);
+    let pid = t.seen.borrow().load_pid;
+    assert!(pid.is_some() && run_pid(&t) == pid, "{pid:?} {:?}", run_pid(&t));
+    assert_eq!(t.app.session.keep, Some(pid.map(|p| p as u32)));
+    // And before the load was started it named this run, not one before it.
+    let at_start = t.seen.borrow().run_jsons.concat();
+    assert!(at_start.contains("/events-1") && at_start.contains(r#""pid":null"#), "{at_start}");
+    // The system said none: from `start`, at the look that reads it (the
+    // progress screen, asked to its end, comes back for it).
+    let mut t = restore_t("app-rec-stop", false);
+    t.seen.borrow_mut().no_main_pid = true;
+    let mut ui = Shots::new(script(&[&to_restore(b"for md1"), &[P, Reply::Quit]]));
+    assert_eq!(t.app.run(&mut ui), Exit::Quit);
+    ui.done();
+    let pid = t.seen.borrow().load_pid;
+    assert!(pid.is_some() && run_pid(&t) == pid, "{pid:?} {:?}", run_pid(&t));
+}
+
+use super::restore::{B_ANYWAY, B_FOLLOW, B_LOOK};
+
+/// An earlier bko-rescue's session (its pid 990001), its load's EVENTS and
+/// run.json with PID, the restore's last run.
+fn earlier_session(t: &T, pid: Option<u32>, events: &[u8]) -> PathBuf {
+    let dir = t.base.0.join("s-990001-0");
+    fs::DirBuilder::new().mode(0o700).create(&dir).unwrap();
+    for (n, b) in [("password", "pw"), ("k0", "for md1"), ("layout.json", "{}"), ("stderr-1", "")] {
+        fs::write(dir.join(n), b).unwrap();
+    }
+    fs::write(dir.join("events-1"), events).unwrap();
+    earlier_run_json(t, pid, Some(0));
+    dir
+}
+
+/// Its run.json, LEFT runs after the one it names (None: one written
+/// before it said so).
+fn earlier_run_json(t: &T, pid: Option<u32>, left: Option<u64>) {
+    let dir = t.base.0.join("s-990001-0");
+    let doc = crate::json::Obj::new()
+        .set("format", "bko-rescue-run")
+        .set("session", dir.display().to_string())
+        .set("events", dir.join("events-1").display().to_string())
+        .set("stderr", dir.join("stderr-1").display().to_string())
+        .set("pid", pid.map(u64::from))
+        .set("host", "lovelace")
+        .set_some("left", left)
+        .build();
+    fs::write(t.base.0.join("run.json"), doc.compact()).unwrap();
+}
+
+/// A recorded run's events, with a `keys_done` before their end.
+fn with_keys_done(events: &str) -> Vec<u8> {
+    let mut e = String::from_utf8(fixture(events)).unwrap();
+    let end = e.rfind(r#"{"event":"end""#).unwrap();
+    e.insert_str(end, "{\"event\":\"keys_done\",\"stage\":\"boot\",\"n\":2}\n");
+    e.into_bytes()
+}
+
+const STARTED: &[u8] = b"{\"event\":\"start\",\"pid\":990002}\n";
+const ENDED: &[u8] = b"{\"event\":\"start\",\"pid\":990002}\n{\"event\":\"end\",\"exit\":0}\n";
+
+#[test]
+fn an_earlier_load_that_may_run_keeps_its_files() {
+    // Neither run.json nor the events name a pid, and no end came.
+    let mut t = tt("stick-three", "lovelace");
+    let dir = earlier_session(&t, None, b"");
+    let title = "A restore may still be running";
+    let mut ui = Shots::new(script(&[&[P, B(B_LOOK), P, B(B_ANYWAY), P, Reply::Quit]]));
+    assert_eq!(t.app.run(&mut ui), Exit::Quit);
+    ui.done();
+    assert_eq!(ui.titles(), [title, title, "Which machine is this?"], "Look again looks again; Go on goes on");
+    let f = ui.flat(title, 0);
+    assert!(f.contains("a restore of lovelace") && f.contains("password and key files are kept"), "{f}");
+    ui.golden(title, 0, "earlier-unknown");
+    for n in ["password", "k0", "layout.json", "events-1"] {
+        assert!(dir.join(n).exists(), "{n}");
+    }
+    assert_eq!(fs::read(dir.join("k0")).unwrap(), b"for md1");
+    assert!(t.base.0.join("run.json").exists(), "the next look finds it too");
+}
+
+#[test]
+fn an_earlier_load_that_ended_has_its_files_wiped() {
+    for (pid, events) in [(Some(990002), &b""[..]), (Some(990002), STARTED), (None, STARTED), (None, ENDED), (Some(990002), ENDED)] {
+        let mut t = tt("stick-three", "lovelace");
+        let dir = earlier_session(&t, pid, events);
+        let mut ui = Shots::new(script(&[&start(), &[Reply::Quit]]));
+        assert_eq!(t.app.run(&mut ui), Exit::Quit);
+        assert_eq!(ui.titles(), ["Which machine is this?"]);
+        assert!(!dir.exists() && !t.base.0.join("run.json").exists(), "{pid:?}");
+        // Its bko-rescue still there (between two stages' runs, or asking
+        // for a passphrase again): it needs them, and wipes them itself.
+        let mut t = tt("stick-three", "lovelace");
+        t.seen.borrow_mut().alive = vec![990001];
+        let dir = earlier_session(&t, pid, events);
+        let mut ui = Shots::new(script(&[&start(), &[Reply::Quit]]));
+        assert_eq!(t.app.run(&mut ui), Exit::Quit);
+        assert_eq!(ui.titles(), ["Which machine is this?"]);
+        assert_eq!(fs::read(dir.join("k0")).unwrap(), b"for md1", "{pid:?}");
+        assert!(dir.join("password").exists() && t.base.0.join("run.json").exists(), "{pid:?}");
+    }
+}
+
+#[test]
+fn following_a_restore_wipes_its_files_only_once_its_bko_rescue_is_gone() {
+    for there in [false, true] {
+        let mut t = tt("stick-three", "lovelace");
+        t.seen.borrow_mut().alive = if there { vec![990001, 990002] } else { vec![990002] };
+        t.seen.borrow_mut().follows = with_keys_done("scenarios/app-rec-restore/20-restore/events");
+        let dir = earlier_session(&t, Some(990002), b"");
+        let mut ui = Shots::new(script(&[&[P, B(B_FOLLOW), P, Reply::Quit]]));
+        assert_eq!(t.app.run(&mut ui), Exit::Quit);
+        ui.done();
+        assert_eq!(ui.titles().last().unwrap(), "debian13-stack is restored", "{:?}", ui.titles());
+        for f in [dir.join("layout.json"), dir.join("k0"), t.base.0.join("run.json")] {
+            assert_eq!(f.exists(), there, "{}", f.display());
+        }
+    }
+}
+
+#[test]
+fn a_followed_run_that_wasnt_the_last_never_ends_as_done() {
+    // Go on's restore stage, its connection dropped: boot and close never
+    // ran (left 2), or run.json doesn't say (None: it may have been all).
+    let title = "One part of the restore has ended";
+    for (left, there) in [(Some(2), false), (Some(2), true), (None, false), (None, true)] {
+        let mut t = tt("stick-three", "lovelace");
+        t.seen.borrow_mut().alive = if there { vec![990001, 990002] } else { vec![990002] };
+        t.seen.borrow_mut().follows = fixture("scenarios/app-rec-goon/24-restore/events");
+        let dir = earlier_session(&t, Some(990002), b"");
+        earlier_run_json(&t, Some(990002), left);
+        let mut ui = Shots::new(script(&[&[P, B(B_FOLLOW), P, B(B_ANYWAY)], &start(), &[Reply::Quit]]));
+        assert_eq!(t.app.run(&mut ui), Exit::Quit);
+        ui.done();
+        assert_eq!(ui.titles(), ["A restore is still running", title, "Which machine is this?"], "{left:?} {there}");
+        let (text, f) = (ui.text(title, 0), ui.flat(title, 0));
+        assert!(text.contains("[x] Copy your files back: ") && !text.contains("[ ]"), "{text}");
+        assert!(f.contains(if left.is_some() { "debian13-stack comes after it." } else { "debian13-stack may come after it." }), "{f}");
+        assert!(!text.contains("< Restart >") && !text.contains("< Power off >") && !text.contains("OK") && text.contains("< Go on >"), "{text}");
+        assert_eq!(text.contains("< Look again >"), there, "{text}");
+        assert!(f.contains(if there { "once no part of it runs." } else { "offers to go on with it." }), "to its end: {f}");
+        assert_eq!(dir.join("k0").exists(), there);
+        assert!(t.app.restore.is_none());
+        if left.is_some() {
+            ui.golden(title, 0, if there { "part-ended-there" } else { "part-ended" });
+        }
+    }
+}
+
+#[test]
+fn start_agains_first_close_isnt_shown_as_finish() {
+    // It only let go of what was open: the restore begins after it.
+    let mut t = tt("stick-three", "lovelace");
+    t.seen.borrow_mut().alive = vec![990002];
+    t.seen.borrow_mut().follows = fixture("scenarios/app-rec-goon/26-close/events");
+    earlier_session(&t, Some(990002), b"");
+    earlier_run_json(&t, Some(990002), Some(2));
+    let mut ui = Shots::new(script(&[&[P, B(B_FOLLOW), P, Reply::Quit]]));
+    assert_eq!(t.app.run(&mut ui), Exit::Quit);
+    ui.done();
+    let text = ui.text("One part of the restore has ended", 0);
+    assert!(!text.contains("[x]") && !text.contains("Finish"), "{text}");
+}
+
+#[test]
+fn look_again_follows_the_other_bko_rescues_next_run() {
+    let title = "One part of the restore has ended";
+    let mut t = tt("stick-three", "lovelace");
+    t.seen.borrow_mut().alive = vec![990001, 990002];
+    t.seen.borrow_mut().follows = fixture("scenarios/app-rec-goon/25-boot/events");
+    let dir = earlier_session(&t, Some(990002), b"");
+    earlier_run_json(&t, Some(990002), Some(1));
+    // Not begun yet: the same screen.
+    let mut ui = Shots::new(script(&[&[P, B(B_FOLLOW), P, B(B_LOOK), Reply::Shell]]));
+    assert_eq!(t.app.run(&mut ui), Exit::Shell);
+    ui.done();
+    assert_eq!(ui.titles(), ["A restore is still running", title, title]);
+    // Its last run: that one's end is the restore's.
+    earlier_run_json(&t, Some(990003), Some(0));
+    t.seen.borrow_mut().alive.push(990003);
+    t.seen.borrow_mut().follows = fixture("scenarios/app-rec-goon/26-close/events");
+    let mut ui = Shots::new(script(&[&[B(B_LOOK), B(B_FOLLOW), P, Reply::Quit]]));
+    assert_eq!(t.app.run(&mut ui), Exit::Quit);
+    ui.done();
+    assert_eq!(ui.titles(), [title, "A restore is still running", "debian13-stack is restored"]);
+    assert!(dir.join("k0").exists(), "its own bko-rescue's to wipe");
+}
+
+#[test]
+fn a_followed_runs_successor_is_never_taken_for_it() {
+    let running = "A restore is still running";
+    // An earlier session whose run.json names 990002, LEFT runs after it,
+    // and the one it writes for its next, NEXT after that.
+    let two = |alive: &[u32], left, next| {
+        let t = tt("stick-three", "lovelace");
+        t.seen.borrow_mut().alive = alive.to_vec();
+        t.seen.borrow_mut().follows = with_keys_done("scenarios/app-rec-goon/25-boot/events");
+        let dir = earlier_session(&t, Some(990002), b"");
+        earlier_run_json(&t, Some(990003), Some(next));
+        let new = fs::read_to_string(t.base.0.join("run.json")).unwrap();
+        earlier_run_json(&t, Some(990002), Some(left));
+        (t, dir, Some(new))
+    };
+    // While the question waits, the restore failed and Try again began its
+    // first run, events-1 again: asked anew, not followed as the last.
+    let (mut t, dir, new) = two(&[990001, 990002, 990003], 0, 1);
+    t.seen.borrow_mut().run_json_next = [new].into();
+    let mut ui = Shots::new(script(&[&[P, B(B_FOLLOW), P, B(B_FOLLOW), P, Reply::Quit]]));
+    assert_eq!(t.app.run(&mut ui), Exit::Quit);
+    ui.done();
+    assert_eq!(ui.titles(), [running, running, "One part of the restore has ended"]);
+    assert!(dir.join("k0").exists());
+    // The run followed ended, seen late: its bko-rescue began the next and
+    // is gone.  That one's files stay, and it is offered.
+    let (mut t, dir, new) = two(&[990002, 990003], 1, 0);
+    t.seen.borrow_mut().run_json_next = [None, new].into();
+    let mut ui = Shots::new(script(&[&[P, B(B_FOLLOW), P, Reply::Quit]]));
+    assert_eq!(t.app.run(&mut ui), Exit::Quit);
+    ui.done();
+    assert_eq!(ui.titles(), [running, running]);
+    for f in [dir.join("k0"), dir.join("layout.json"), t.base.0.join("run.json")] {
+        assert!(f.exists(), "{}", f.display());
+    }
+}
+
+#[test]
+fn a_restore_bko_holt_refuses_puts_anothers_run_json_back() {
+    // The other one's load runs and holds the lock; or ours doesn't start.
+    let sha = "d96eb1cb050075fea9a149802f66715587293889b6fbaa05015e53c0edfd54b1";
+    let held = format!("{{\"event\":\"start\",\"format\":\"bko-holt-events\",\"schema\":1,\"version\":\"0.2.6\",\"pid\":990003,\"commit\":true,\"dry_run\":false,\"stages\":[],\"plan_sha256\":\"{sha}\"}}\n{{\"event\":\"failed\",\"stage\":null,\"code\":\"lock_held\",\"pid\":990002,\"text\":\"another load is running\"}}\n{{\"event\":\"end\",\"exit\":1}}\n");
+    for (says, runs) in [(Ok(held.into_bytes()), vec![P]), (Err("no".to_string()), vec![])] {
+        let mut t = restore_t("app-rec-stop", false);
+        let dir = earlier_session(&t, None, b"");
+        let was = fs::read(t.base.0.join("run.json")).unwrap();
+        t.seen.borrow_mut().load_says = Some(says);
+        let mut ui = Shots::new(script(&[&[P, B(B_ANYWAY)], &to_restore(b"for md1")[1..], &runs, &[Reply::Quit]]));
+        assert_eq!(t.app.run(&mut ui), Exit::Quit);
+        ui.done();
+        assert!(ui.titles().last().unwrap().starts_with("Problem: the restore stopped"), "{:?}", ui.titles());
+        assert!(t.seen.borrow().run_jsons.concat().contains(&t.app.session.dir.display().to_string()), "ours, while it ran");
+        assert_eq!(fs::read(t.base.0.join("run.json")).unwrap(), was, "the other one's again");
+        assert!(dir.join("k0").exists());
+    }
+}
+
+#[test]
+fn a_run_json_of_a_session_that_is_gone_names_nothing() {
+    let mut t = tt("stick-three", "lovelace");
+    let dir = earlier_session(&t, None, b"");
+    fs::remove_dir_all(dir).unwrap();
+    let mut ui = Shots::new(script(&[&start(), &[Reply::Quit]]));
+    assert_eq!(t.app.run(&mut ui), Exit::Quit);
+    assert_eq!(ui.titles(), ["Which machine is this?"]);
+    assert!(!t.base.0.join("run.json").exists());
+}
+
+#[test]
+fn a_run_json_that_cant_be_written_leaves_none_of_our_own() {
+    // An older one of ours names a run that ended: read as this one's, it
+    // would have this one's files wiped.  Another session's stays.
+    for ours in [true, false] {
+        let mut t = restore_t("app-rec-stop", false);
+        let mut ui = Shots::new(script(&[&start(), &[Reply::Shell]]));
+        assert_eq!(t.app.run(&mut ui), Exit::Shell);
+        earlier_session(&t, Some(990002), ENDED);
+        let run_json = t.base.0.join("run.json");
+        if ours {
+            fs::write(&run_json, format!(r#"{{"session":"{}"}}"#, t.app.session.dir.display())).unwrap();
+        }
+        fs::create_dir(t.base.0.join(format!("run.json.{}", std::process::id()))).unwrap();
+        let mut ui = Shots::new(script(&[&to_restore(b"for md1")[2..], &[Reply::Quit]]));
+        assert_eq!(t.app.run(&mut ui), Exit::Quit);
+        ui.done();
+        assert_eq!(run_json.exists(), !ours);
+    }
 }
 
 #[test]
@@ -4491,6 +5054,9 @@ fn go_on_runs_each_stage_and_ticks_what_status_says_is_done() {
     for (r, st) in runs.iter().zip(["assemble", "format", "mount", "restore", "boot", "close"]) {
         assert!(r.contains(&format!(" --only {st} ")) && r.ends_with(" --commit") && !r.contains("--erase"), "{r}");
     }
+    // run.json says how many come after each, for a bko-rescue following.
+    let left: Vec<Option<u64>> = seen.run_jsons.iter().map(|j| crate::json::parse(j).unwrap().get_u64("left")).collect();
+    assert_eq!(left, [5, 4, 3, 2, 1, 0].map(Some));
     let done = ui.text("lovelace is restored", 0);
     assert!(done.contains("[x] Make partitions           [x] Set up RAID and encryption"), "partition as status says: {done}");
     assert!(done.contains("[x] Make it bootable") && done.contains("[x] Finish") && !done.contains("[ ]"), "{done}");
@@ -4870,6 +5436,106 @@ fn plain_mode_says_the_row_chooses_nothing() {
     let at = out.find("Which backup?").unwrap();
     let end = out.find("Planning").unwrap_or(out.len());
     golden("tests/screens/app-plain-snapshot-unchecked.txt", &out[at..end]);
+}
+
+/// lovelace's backups, the I-th tagged TAGS.
+fn snapshots_tagged(tagged: &[(usize, &[&str])]) -> Vec<u8> {
+    use crate::json::Value;
+    let mut v = crate::json::parse(&String::from_utf8(fixture("rustic/lovelace/02-snapshots/stdout")).unwrap()).unwrap();
+    let snaps = v.at_mut(&["0", "snapshots"]).and_then(Value::as_array_mut).unwrap();
+    for (i, tags) in tagged {
+        snaps[*i].put("tags", Value::Arr(tags.iter().map(|t| Value::Str((*t).into())).collect()));
+    }
+    (v.pretty() + "\n").into_bytes()
+}
+
+#[test]
+fn a_backup_that_lacks_something_is_marked_and_agreed_to_first() {
+    let tags: &[(usize, &[&str])] = &[(0, &["partial:3", "excluded:/home"]), (1, &["degraded:md0"]), (2, &["bko-unchecked", "partial:1"])];
+    let app = || t_with("stick-three", "lovelace", LINUX, false, |f| f.snapshots = Some(snapshots_tagged(tags)));
+    let first = [Pick(0), Sec(PASSWORD.to_vec()), P, P];
+    // The newest: marked in "newest"'s place and still chosen first; No
+    // goes back to the list, nothing chosen.
+    let mut t = app();
+    let mut ui = Shots::new(script(&[&start(), &first, &[Pick(0), Reply::No, Pick(0), Back, Reply::Quit]]));
+    assert_eq!(t.app.run(&mut ui), Exit::Quit);
+    ui.done();
+    assert_eq!(ui.titles()[2..], ["Which backup?", s::GAPS_TITLE, "Which backup?", s::GAPS_TITLE, "Which backup?"]);
+    assert!(t.app.snap.is_none());
+    let snap = ui.text("Which backup?", 0);
+    assert!(snap.contains("(*) 22 Nov 2026 02:00 UTC+01:00    61.2 GB   incomplete   a7f3c901"), "{snap}");
+    assert!(snap.contains("( ) 21 Nov 2026 02:00 UTC+01:00    61.0 GB   degraded     3be04d2a"), "{snap}");
+    assert!(snap.contains("( ) 20 Nov 2026 02:00 UTC+01:00    60.9 GB   unchecked    d1185e77"), "{snap}");
+    assert!(ui.flat("Which backup?", 0).contains(s::MARKED_AFTER), "{snap}");
+    let gaps = ui.flat(s::GAPS_TITLE, 0);
+    for want in ["The backup of 22 Nov 2026 02:00 UTC+01:00:", "whole when it was made: 3.", "so empty after a restore: /home.", "Choosing it erases nothing yet.", "< Use this backup >", "< Choose another >"] {
+        assert!(gaps.contains(want), "{want}: {gaps}");
+    }
+    ui.golden("Which backup?", 0, "snapshot-incomplete");
+    ui.golden(s::GAPS_TITLE, 0, "backup-gaps");
+    // Yes: on to Disks.  Back and the same backup: not asked again;
+    // another one that lacks something: asked.
+    let mut t = app();
+    let mut ui = Shots::new(script(&[&start(), &first, &[Pick(0), Reply::Yes, P, Back, Pick(0), P, Back, Pick(1), Reply::Yes, P, Reply::Quit]]));
+    assert_eq!(t.app.run(&mut ui), Exit::Quit);
+    ui.done();
+    let disks = "Where each disk goes";
+    assert_eq!(ui.titles()[2..], ["Which backup?", s::GAPS_TITLE, disks, "Which backup?", disks, "Which backup?", s::GAPS_TITLE, disks]);
+    assert!(ui.flat(s::GAPS_TITLE, 1).contains("\"Restore this PC\" in the stick's boot menu can make it whole."), "{}", ui.text(s::GAPS_TITLE, 1));
+    assert_eq!(t.app.snap.as_deref().map(|s| &s[..8]), Some("3be04d2a"));
+    // A backup that lacks nothing: no question, no line.
+    let mut t = app();
+    let mut ui = Shots::new(script(&[&start(), &first, &[Pick(3), P, Reply::Quit]]));
+    assert_eq!(t.app.run(&mut ui), Exit::Quit);
+    assert_eq!(ui.titles()[2..], ["Which backup?", disks]);
+    let mut t = tt("stick-three", "lovelace");
+    let mut ui = Shots::new(script(&[&start(), &first, &[Reply::Quit]]));
+    t.app.run(&mut ui);
+    assert!(!ui.flat("Which backup?", 0).contains("incomplete"));
+}
+
+#[test]
+fn a_question_with_every_gap_fits_its_screen() {
+    let long = format!("excluded:/{}", "x".repeat(200));
+    let tags: &[&str] = &["partial:18446744073709551615", &long, &long, &long, &long, "degraded:md0", "degraded:tank", "restore-refused"];
+    let mut t = t_with("stick-three", "lovelace", LINUX, false, |f| f.snapshots = Some(snapshots_tagged(&[(0, tags)])));
+    let mut ui = Shots::new(script(&[&start(), &[Pick(0), Sec(PASSWORD.to_vec()), P, P, Pick(0), Reply::Quit]]));
+    assert_eq!(t.app.run(&mut ui), Exit::Quit);
+    let flat = ui.flat(s::GAPS_TITLE, 0);
+    for want in ["The backup of", "and 1 more.", "md0 and tank.", "stops and says why.", "Use this backup all the same?", "< Choose another >"] {
+        assert!(flat.contains(want), "{want}: {}", ui.text(s::GAPS_TITLE, 0));
+    }
+}
+
+#[test]
+fn plain_mode_asks_about_a_backup_that_lacks_something() {
+    let mut t = t_with("stick-three", "lovelace", LINUX, false, |f| f.snapshots = Some(snapshots_tagged(&[(0, &["excluded:/home"])])));
+    let mut pl = Plain::new(FakeLine::typed("1\ncorrect horse\n1\nn\n1\ny\n"), Lines::Utf8);
+    t.app.run(&mut pl);
+    let out = pl.into_line().out;
+    assert!(out.contains("  1) 22 Nov 2026 02:00 UTC+01:00    61.2 GB   incomplete   a7f3c901"), "{out}");
+    assert_eq!(out.matches("so empty after a restore: /home.").count(), 2, "{out}");
+    assert!(out.contains("y) use this backup") && out.contains("n) choose another"), "{out}");
+    assert_eq!(t.app.snap.as_deref().map(|s| &s[..8]), Some("a7f3c901"));
+}
+
+#[test]
+fn review_says_the_backup_is_incomplete_or_degraded() {
+    for (tags, want) in [(&["excluded:/home", "degraded:md0"][..], "from the INCOMPLETE backup of 22 Nov 2026"), (&["degraded:md0"][..], "from the DEGRADED backup of 22 Nov 2026")] {
+        let mut t = t_with("stick-three", "lovelace", LINUX, false, |f| {
+            f.disks = "app-lovelace".into();
+            f.snapshots = Some(snapshots_tagged(&[(0, tags)]));
+        });
+        let pass = b"two words".to_vec();
+        let mut ui = Shots::new(script(&[
+            &start(),
+            &[Pick(0), Sec(PASSWORD.to_vec()), P, P, Pick(0), Reply::Yes, P],
+            &[Pick(0), Pick(0), Pick(0), P, B(B_DONE), P, P, Secrets(vec![pass.clone(), pass.clone()]), P, P, Reply::Quit],
+        ]));
+        assert_eq!(t.app.run(&mut ui), Exit::Quit);
+        let review = ui.flat("Ready to restore", 0);
+        assert!(review.contains(want), "{review}");
+    }
 }
 
 #[test]

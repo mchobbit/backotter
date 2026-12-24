@@ -176,9 +176,11 @@ class RoundSums(unittest.TestCase):
     def put_round(self, host):
         b = self.b
         self.w.put(host, f"{b}/linux/restic-bko", "restic amd64\n", 0o755)
+        self.w.put(host, f"{b}/linux/restic-commit", "abc\n")
         self.w.put(host, f"{b}/linux-arm64/restic-bko", "restic arm64\n", 0o755)
         self.w.put(host, f"{b}/linux-arm64/restic-commit", "abc\n")
         self.w.put(host, f"{b}/linux-arm64/rustic-bko", "rustic arm64\n", 0o755)
+        self.w.put(host, f"{b}/linux-arm64/rustic-commit", "def\n")
         self.w.put(host, f"{b}/build-chopin.tsv", "x\n")
 
     def test_sums(self):
@@ -189,10 +191,10 @@ class RoundSums(unittest.TestCase):
         top = self.w.read("chopin", f"{self.b}/SHA256SUMS")
         self.assertEqual([l.split("  ")[1] for l in top.splitlines()],
                          ["./linux-arm64/restic-bko", "./linux-arm64/restic-commit", "./linux-arm64/rustic-bko",
-                          "./linux/restic-bko"])
+                          "./linux-arm64/rustic-commit", "./linux/restic-bko", "./linux/restic-commit"])
         arm = self.w.read("chopin", f"{self.b}/linux-arm64/SHA256SUMS")
         self.assertEqual(arm, f"{sha('restic arm64' + chr(10))}  ./restic-bko\n{sha('abc' + chr(10))}  ./restic-commit\n"
-                              f"{sha('rustic arm64' + chr(10))}  ./rustic-bko\n")
+                              f"{sha('rustic arm64' + chr(10))}  ./rustic-bko\n{sha('def' + chr(10))}  ./rustic-commit\n")
         for d in (self.b, self.b + "/linux-arm64"):   # both check where they are
             c = subprocess.run(["sha256sum", "-c", "--quiet", "--strict", "SHA256SUMS"], capture_output=True,
                                cwd=os.path.join(self.w.home("chopin"), d), env=dict(os.environ, PATH=self.w.bin + os.pathsep + os.environ["PATH"]))
@@ -203,6 +205,7 @@ class RoundSums(unittest.TestCase):
         reads the directory, whoever built what is in it."""
         self.put_round("chopin")
         self.w.put("chopin", f"{self.b}/freebsd/rustic-bko", "rustic freebsd\n", 0o755)
+        self.w.put("chopin", f"{self.b}/freebsd/rustic-commit", "def\n")
         self.w.put("chopin", f"{self.b}/build-cinqcent.files", "freebsd/rustic-bko\n")
         self.w.put("chopin", f"{self.b}/build-cinqcent.tsv", "y\n")
         self.w.put("chopin", f"{self.b}/build-hosts", "chopin\ncinqcent\n")

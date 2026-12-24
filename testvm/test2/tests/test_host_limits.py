@@ -130,8 +130,9 @@ class Limits(AltTable):
         Cage (2026-11-29: 64 GB, copland's SO-DIMM too, a 30G RAM disk) keeps its class, small,
         and sets the big hosts' RAM-driven limits in its row: stic_slots 3, holt_jobs 4, base_gib 6 (5
         since 2026-11-30: its idle use measured 4.39 GiB),
-        bs2_slots 5, 2 RAM and 4 SSD slots.  The live table, testvm/hosts.json, not FARM_HOSTS
-        (copland out 2026-11-29 to 2026-12-02)."""
+        bs2_slots 5, 2 RAM and 4 SSD slots.  Cinqcent (2026-12-23): heat 2 and hot_max 95, the
+        hotter of the two big hosts since 2026-11-24.  The live table, testvm/hosts.json, not
+        FARM_HOSTS (copland out 2026-11-29 to 2026-12-02)."""
         t = H.load(os.path.join(TESTVM, "hosts.json"))
         small = dict(DEFAULTS, stic_slots=2, holt_jobs=2, base_gib=4, bs2_slots=2, scratch_mode="overflow",
                      holt_ram_slots=1, holt_ssd_slots=2)
@@ -140,7 +141,8 @@ class Limits(AltTable):
         choubox = dict(small, stic_slots=1, holt_jobs=1, base_gib=2, bs2_slots=1, max_wall_x=2)
         bigfoot = dict(small, holt_jobs=1, scratch_mode="ram")
         cage = dict(small, base_gib=5)   # 64 GB 2026-11-29 to 2026-12-04, then 32 GB again: its measured base_gib alone
-        own = {"chopin": {"holt_disk_mode", "heat", "hot_max", "xz_threads"}, "cinqcent": {"holt_disk_mode"},
+        own = {"chopin": {"holt_disk_mode", "heat", "hot_max", "xz_threads"},
+               "cinqcent": {"holt_disk_mode", "heat", "hot_max"},
                "choubox": {"stic_slots", "holt_jobs", "base_gib", "bs2_slots", "max_wall_x"},
                "bigfoot": {"holt_jobs", "scratch_mode"},
                "cage": {"base_gib"}}
@@ -159,8 +161,8 @@ class Limits(AltTable):
         for h in H.names(all_=True, table=t):   # (never more of a kind than the total; the seven can run a job of either kind)
             self.assertLessEqual(max(H.holt_slots(h, table=t)), H.limit(h, "holt_jobs", table=t), h)
         for r in H.rows(all_=True, table=t):
-            want = {"choubox": choubox, "bigfoot": bigfoot, "cage": cage, "chopin": dict(big, heat=1, hot_max=95, xz_threads=2)}.get(
-                r["name"], small if r["class"] == "small" else big)
+            want = {"choubox": choubox, "bigfoot": bigfoot, "cage": cage, "chopin": dict(big, heat=1, hot_max=95, xz_threads=2),
+                    "cinqcent": dict(big, heat=2, hot_max=95)}.get(r["name"], small if r["class"] == "small" else big)
             self.assertEqual(H.limits(r["name"], table=t), want, r["name"])
             self.assertEqual(set(H.LIMITS) & set(r), own.get(r["name"], set()),
                              f"{r['name']}: a limit set in its row")
@@ -405,7 +407,7 @@ class Simulate(unittest.TestCase):
             first = set(rng.sample(sorted(spec), rng.randint(0, min(2, n))))
             want = old.simulate(list(spec), spec, est, copy.deepcopy(hosts), 3, first)
             # (The old drive.py broke a tie by name; since F13 it goes by hosts.tie_key, which
-            # puts cinqcent, the cooler big host, first.  With the old tie the same as before.)
+            # puts the cooler big host first.  With the old tie the same as before.)
             with mock.patch.object(DRIVE.HOSTS_TABLE, "tie_key", lambda h, table=None: h):
                 self.assertEqual(DRIVE.simulate(list(spec), spec, est, copy.deepcopy(joint), 3, first), want)
                 self.assertEqual(DRIVE.simulate(list(spec), spec, est, copy.deepcopy(joint),
@@ -482,7 +484,8 @@ class DiskMode(AltTable):
         self.assertEqual(need(12.0, 4.0, "chopin"), (12.0, 4.0))
         self.assertEqual(need(6.0, 4.0, "cage"), (6.0, 4.0))
         self.assertEqual(need(17.0, 4.0, "copland"), (17.0, 4.0), "copland put back to ram: as before")
-        self.assertEqual(need(17.0, 4.0, "cage", variant="img"), (17.0, 4.0), "+img: only in the RAM disk")
+        for var in ("img", "rescue"):
+            self.assertEqual(need(17.0, 4.0, "cage", variant=var), (17.0, 4.0), f"+{var}: only in the RAM disk")
         p = fake_planner(facts, (17.0, 4.0))
         p.fit_ceilings(v, lambda h: p.holt_need_here(v, h))
         self.assertEqual(v.hosts, ["chopin", "cage"])
@@ -773,12 +776,12 @@ class QueueDiskOver(unittest.TestCase):
         script = qs.scan_script('cant_scan; printf "%s\\n" "${CANT[@]}"; echo "--"\n'
                                 'DISK_OVER=1; cant_scan; printf "%s\\n" "${CANT[@]}"\n')
         with open(os.path.join(qs.q, "todo"), "w") as f:
-            f.write("debian13\nmint22=17%4\nmint22+bigger=17%9.5\nmint22+img=17%4\n")
+            f.write("debian13\nmint22=17%4\nmint22+bigger=17%9.5\nmint22+img=17%4\nmint22+rescue=17%4\n")
         p = subprocess.run([flock_bash(), "-c", script], capture_output=True, text=True, timeout=120)
         self.assertEqual(p.stderr, "")
         off, on = p.stdout.split("--\n")
-        self.assertEqual(off.splitlines(), ["=mint22=17%4", "=mint22+bigger=17%9.5", "=mint22+img=17%4"])
-        self.assertEqual(on.splitlines(), ["=mint22+bigger=17%9.5", "=mint22+img=17%4"],
+        self.assertEqual(off.splitlines(), ["=mint22=17%4", "=mint22+bigger=17%9.5", "=mint22+img=17%4", "=mint22+rescue=17%4"])
+        self.assertEqual(on.splitlines(), ["=mint22+bigger=17%9.5", "=mint22+img=17%4", "=mint22+rescue=17%4"],
                          "+img: only in the RAM disk (ht1.sh), so DISK_OVER doesn't take it")
 
 

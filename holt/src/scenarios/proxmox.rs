@@ -242,7 +242,7 @@ pub(super) fn proxmox(mirror: bool) -> (Tree, FakeRunner) {
     };
     let fs = |name: &str, mp: &str, canmount: &str, mounted: &str| {
         format!(
-            "{name}\tfilesystem\t900\t2000\t96\t{mp}\t{canmount}\t{mounted}\toff\t-\tnone\tnone\t-\t-\ton\t131072\t-\t-\tposix\tsa\tauto\tnone\toff\tsensitive\ton\ton\t1\t-\n"
+            "{name}\tfilesystem\t900\t2000\t96\t{mp}\t{canmount}\t{mounted}\toff\t-\tnone\tnone\t-\t-\ton\t131072\t-\t-\tposix\tsa\tauto\tnone\toff\tsensitive\ton\ton\t1\n"
         )
     };
     let mut runner = FakeRunner::default()
@@ -252,19 +252,18 @@ pub(super) fn proxmox(mirror: bool) -> (Tree, FakeRunner) {
             "size\t62277025792\t-\nashift\t12\tlocal\ncachefile\t-\tdefault\nfree\t1\t-\nfeature@encryption\tenabled\tlocal\nfeature@async_destroy\tenabled\tlocal\n",
         )
         .with(
-            "zfs list -H -p -t filesystem,volume -o name,type,used,available,referenced,mountpoint,canmount,mounted,encryption,encryptionroot,keyformat,keylocation,keystatus,origin,compression,recordsize,volsize,volblocksize,acltype,xattr,dnodesize,normalization,utf8only,casesensitivity,atime,relatime,copies,com.sun:auto-snapshot",
+            "zfs list -H -p -t filesystem,volume -o name,type,used,available,referenced,mountpoint,canmount,mounted,encryption,encryptionroot,keyformat,keylocation,keystatus,origin,compression,recordsize,volsize,volblocksize,acltype,xattr,dnodesize,normalization,utf8only,casesensitivity,atime,relatime,copies",
             &[
                 fs("rpool", "/rpool", "on", "yes"),
                 fs("rpool/ROOT", "/rpool/ROOT", "on", "no"),
                 fs("rpool/ROOT/pve-1", "/", "on", "yes"),
                 fs("rpool/data", "/rpool/data", "on", "yes"),
-                "rpool/data/vm-100-disk-0\tvolume\t67108864\t2000\t56\t-\t-\t-\toff\t-\tnone\tnone\t-\t-\ton\t-\t67108864\t16384\toff\t-\t-\t-\t-\t-\t-\t-\t1\t-\n".to_string(),
+                "rpool/data/vm-100-disk-0\tvolume\t67108864\t2000\t56\t-\t-\t-\toff\t-\tnone\tnone\t-\t-\ton\t-\t67108864\t16384\toff\t-\t-\t-\t-\t-\t-\t-\t1\n".to_string(),
                 fs("rpool/var-lib-vz", "/var/lib/vz", "on", "yes"),
             ]
             .concat(),
         )
-        .with(
-            "zfs get -H -p -t filesystem,volume -s local,received -o name,property,value,source all",
+        .with_zfs_props(
             "rpool\tcompression\ton\tlocal\nrpool\tacltype\tposix\tlocal\nrpool\txattr\tsa\tlocal\nrpool\tmountpoint\t/rpool\tlocal\nrpool/ROOT/pve-1\tmountpoint\t/\tlocal\nrpool/var-lib-vz\tmountpoint\t/var/lib/vz\tlocal\nrpool/data/vm-100-disk-0\tvolsize\t67108864\tlocal\n",
         )
         .with(
@@ -507,6 +506,7 @@ fn proxmox_mirror_guest() {
         "{bt}"
     );
     assert!(b.notes.iter().any(|n| n == "Proxmox: proxmox-boot-tool rebuilt 2 ESPs (systemd-boot); their old content isn't in the archive"), "{:?}", b.notes);
+    assert_eq!(super::refusals(&v), []);
 }
 
 /// What load refuses on Proxmox: GRUB's modes (and shim), an ESP in the list
@@ -562,8 +562,34 @@ fn proxmox_refusals() {
             .unwrap()
             .is_null()
     );
-    assert!(arr(&v, &["warnings"]).iter().any(|w| w.as_str() == Some("/etc/kernel/proxmox-boot-uuids lists ESP DEAD-BEEF, but no file system here has that volume ID (proxmox-boot-tool status says the same)")));
+    // The dump marks it as refused, no option answering it, and says the way out.
+    let stale = "/etc/kernel/proxmox-boot-uuids lists ESP DEAD-BEEF, but no disk in this dump has a file system with that volume ID: bko-holt load refuses this layout; if that ESP's disk is gone, `proxmox-boot-tool clean` takes it off the list, and if --only-disk or --exclude-disk left it out, dump with it; then back up again";
+    assert_eq!(super::refusals(&v), vec![(stale.to_string(), None)]);
     assert_eq!(b.problems, vec!["Proxmox: /etc/kernel/proxmox-boot-uuids lists ESP DEAD-BEEF, which no partition on the source has; proxmox-boot-tool couldn't rebuild it".to_string()]);
+    // An ESP with neither systemd-boot nor GRUB on it, or one that couldn't
+    // be read: its mode isn't known, and the dump says that load refuses it.
+    for mounts in [true, false] {
+        let (t, mut runner) = proxmox(false);
+        if mounts {
+            std::fs::remove_dir_all(t.p(&format!("{esp}/EFI/systemd"))).unwrap();
+        } else {
+            runner
+                .answers
+                .retain(|k, _| !k.starts_with("mount -t vfat"));
+        }
+        let (v, b) = proxmox_plan(&t, runner, false, &[]);
+        assert_eq!(b.problems, vec!["Proxmox: the dump doesn't say ESP 1234-ABCD (vda2)'s proxmox-boot-tool mode (its files couldn't be read)".to_string()]);
+        let r = super::refusals(&v);
+        assert!(
+            r.len() == 1
+                && r[0]
+                    .0
+                    .starts_with("ESP 1234-ABCD (vda2): what proxmox-boot-tool boots from it")
+                && r[0].0.contains("load refuses this layout")
+                && r[0].1.is_none(),
+            "{mounts}: {r:?}"
+        );
+    }
     // Proxmox VE 8.
     let (t, runner) = proxmox(false);
     let st = std::fs::read_to_string(t.p("/var/lib/dpkg/status")).unwrap();

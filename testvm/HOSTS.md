@@ -4,7 +4,7 @@ The test scripts run guests on six amd64 KVM hosts. Two are big, Chopin and
 Cinqcent, and four are small, Copland, Cage, Czerny and Clementi (the M900s);
 all six are default hosts. Choubox, smaller still, was one of them from
 2026-11-17 to 2026-12-13 (below). Czerny (a MoreFine M900 like Cage: Ryzen 7 H 255,
-16 threads, 27 GiB, a 10G RAM disk, XFS root, Debian 13 on trixie-backports
+16 threads, 30 GiB, a 10G RAM disk, XFS root, Debian 13 on trixie-backports
 with ZFS and bcachefs) was enabled on 2026-11-19 with Cage's roles and its own
 range 3100-3199, and joined the defaults the same day by the user's choice
 (step 10 below). It has the small class's limits, as Cage and Copland do.
@@ -83,7 +83,7 @@ host with the fleet role (Chopin) holds vm-update's fleet lock.
 |---|---|
 | `name` | the short host name. It must be exactly what `hostname -s` prints, because guest-slot.sh and run-all.sh look the host up by it (`H` or `H.DOMAIN`, never by prefix). |
 | `ssh` | `USER@HOST`, the ssh destination used by sync-hosts.sh, build-round.sh, promote-bins.sh, vm-update, bs2 and drive.py. t2 itself always uses `m@NAME.local`. |
-| `ip`, `host_key_alias` | an address to use when mDNS fails, and the name known_hosts pins that address under (`host_key_alias` defaults to the host part of `ssh`, e.g. `chopin.local`). `ip` is set in Chopin's row (192.168.68.194, since F10) and Bigfoot's. drive.py, pick-host and rustic-exact-round.sh use them; drive.py and pick-host as a fallback: when ssh to the name fails because the host can't be resolved or reached, drive.py tries `-o HostKeyAlias=ALIAS USER@IP` (hosts.py `ssh_fallback`) and, if that answers, reaches the host that way for the rest of the run; rustic-exact-round.sh reaches a host whose row has an `ip` by it always (as it reached Chopin before F10). bs2 and bs2all (testvm/backshot2/bs2lib/reach.py) reach a host by its ip, before ssh runs, when its name doesn't resolve (an avahi name conflict), and give every ssh ServerAliveInterval=30/ServerAliveCountMax=6. t2, the other shell scripts and vm-update don't use them yet. |
+| `ip`, `host_key_alias` | an address to use when mDNS fails, and the name known_hosts pins that address under (`host_key_alias` defaults to the host part of `ssh`, e.g. `chopin.local`). `ip` is set in Chopin's row (since F10; 192.168.68.184 since 2026-11-28) and Bigfoot's. drive.py, pick-host and rustic-exact-round.sh use them; drive.py and pick-host as a fallback: when ssh to the name fails because the host can't be resolved or reached, drive.py tries `-o HostKeyAlias=ALIAS USER@IP` (hosts.py `ssh_fallback`) and, if that answers, reaches the host that way for the rest of the run; rustic-exact-round.sh reaches a host whose row has an `ip` by it always (as it reached Chopin before F10). bs2 and bs2all (testvm/backshot2/bs2lib/reach.py) reach a host by its ip, before ssh runs, when its name doesn't resolve (an avahi name conflict), and give every ssh ServerAliveInterval=30/ServerAliveCountMax=6. t2, the other shell scripts and vm-update don't use them yet. |
 | `slot_range` | `LO-HI`, the host's guest-slot range (`slot_range_here` in guest-slot.sh). run-all.sh's `PORT_BASE` is LO and its `GUEST_PORTS` is the whole range. Ranges must not overlap. |
 | `stic_ports` | `[LO, HI]`, drive.py's ports for the checks. They must lie inside `slot_range`. |
 | `class` | `big` or `small` (see below). The gate's `host_reserve` in `gate/layers.json` and run-all.sh's profile are chosen by class. |
@@ -221,9 +221,9 @@ doesn't publish: `vm-store publish sculpt2610` on Chopin after the round.
 Every cache host links it (`vms/sculpt2610` on Cinqcent, Copland,
 Cage, Czerny and Clementi).
 
-**Small hosts** (Copland, Cage, Czerny and Clementi): 27 GiB of memory and a 10G
-RAM disk. Their ceiling is 9.0 10.1, measured on Copland and Cage on
-2026-11-17 with the ZFS module loaded, as it is on each (the module alone costs the ARC's GiB of
+**Small hosts** (Copland, Cage, Czerny and Clementi): 30 GiB of memory and a 10G
+RAM disk. Their ceiling is 9.0 13.1 (Cage's 9.0 12.1), measured on
+2026-12-24 with the ZFS module loaded, as it is on each (the module alone costs the ARC's GiB of
 headroom; since 3b00344 cmp-run.sh floors the figure instead of rounding it).
 Ask the host: `cmp-run.sh --ceiling`. Choubox, out of the farm since
 2026-12-13, is small class too, with its own smaller limits and a 3.0 7.0
@@ -262,8 +262,9 @@ ssh, and prints the one to use for a job of your own:
       ssh "$H" 'cd ~/backotter-work && ...'
 
 It drops the hosts that can never take the job (its `--reserve` over their
-ceiling, a guest or a capability missing) and ranks the rest by the room they
-have now, then by load; `--json` shows the whole probe and why each host was
+ceiling, a guest or a capability missing) and ranks the rest: those it fits on
+now first, of them the ones whose CPUs are overloaded last, then by the room
+they have, then by load; `--json` shows the whole probe and why each host was
 dropped. `testvm/holttest1d/ht1-farm.sh RUN GUEST...` starts one HoltTest1
 queue over every default host in one command (README "Queues").
 
@@ -485,20 +486,37 @@ each of these is decided per cell, from the host's facts, not from its name:
 - vm-update's fleet, the store mirror and the Bigfoot link (all Chopin).
 
 **Ties** (docs/design/img-speed.md F13, 2026-11-26). Where a planner rates two
-hosts the same (t2's estimates, the gate's fallback host, ImgTest2's target,
-drive.py's simulation, run-all.sh's SPLIT deal, bs2's deals), the tie goes by
-class (big first), then `heat` (the cooler first), then the table's order:
-`hosts.py tie_key`, `hosts.py names --ties`. `heat` is a limit, 0 to 9, default
-0; Chopin's is 1 (its cooler), so a tie between the big hosts goes to Cinqcent.
-The table's order is unchanged and still what lists and reports keep.
+hosts the same (t2's estimates, the gate's fallback host, HoltTest2's queue
+host, ImgTest2's target, drive.py's simulation, run-all.sh's SPLIT deal, bs2's
+deals), the tie goes by class (big first), then `heat` (the cooler first), then
+the table's order: `hosts.py tie_key`, `hosts.py names --ties`. `heat` is a
+limit, 0 to 9, default 0; Chopin's is 1 and, since 2026-12-23, Cinqcent's 2
+("Heat limits" below), so a tie between the big hosts goes to Chopin. The
+table's order is unchanged and still what lists and reports keep.
+
+A change to hosts.json that reorders ties (a host's `heat` or `class`, the
+rows' order) must be on every host before a `SPLIT` round of run-all.sh starts:
+name them all in one `sync-hosts.sh` call. Each host works out its share of the
+round from its own copy of the table. While one still has the old copy, some
+steps can run on no host and others on two, with no FAIL row to say so: with
+the `heat` of 2026-12-23 on Chopin but not on Cinqcent, `SPLIT=chopin,cinqcent`
+leaves out 10 of its 20 steps (`--dry-run`, 2026-12-24).
 
 **Heat limits** (docs/design/img-speed.md F10, 2026-11-27). `hot_max` (whole
 degrees C, or null: none) makes heavy work on a host wait while sensors' Tctl
 is over it (rustic-exact-round.sh, before each job); `xz_threads` (default 4)
-is compress-images.sh's `xz -T` there. Chopin's are 95 and 2, its cooler: both
-were checks of Chopin's name in those scripts. The audit and compare scripts
-(rust-lint.sh, stock-baseline.sh, rustic-exact-round.sh) take their hosts from
-the table and pick-host, never a name of their own.
+is compress-images.sh's `xz -T` there. Chopin's are 95 and 2, for its cooler,
+faulty until its new fan of 2026-11-20: both were checks of Chopin's name in
+those scripts. Since the two swapped places in the stack (2026-11-24) Cinqcent
+is the hotter at the same load: a median Tctl of 65 C against 57 at a 5-minute
+load of 4 to 8, 76 against 62 at 8 to 16, and 91.5 at most against 81.4
+(telemetry to 2026-12-23). Hence its higher `heat`, and its `hot_max` of 95
+(2026-12-23). It keeps 4 xz threads: at a 5-minute load of 4 to 6 its median
+was 62 C and its p95 83 (Chopin's 55 and 74). On a host,
+`testvm/compare/wear-report.py --heat` says how hot each job type ran there
+(testvm/farm-monitor/README.md). The audit and compare scripts (rust-lint.sh,
+stock-baseline.sh, rustic-exact-round.sh) take their hosts from the table and
+pick-host, never a name of their own.
 
 ## Bigfoot, the arm64 host
 
@@ -544,6 +562,45 @@ stays out of default runs until HostTest2 passes on it
 
   HostTest2 there is run-all.sh's arm64 profile: ZFS on files and tmpfs
   only, since Bigfoot gets no loop device or package.
+
+## Upgrading the hosts
+
+Kernel, ZFS and bcachefs packages are upgraded only in a planned window that
+ends with a reboot: the farm claim held, nothing running on any host, and one
+host at a time, the next one only when `uname -r` is the newest installed
+kernel and `zfs version` prints the same version twice (the tools', then the
+loaded module's).
+
+Why: an `apt upgrade` by hand on 2026-12-20, with no reboot after it, left all
+six with ZFS 2.4.5's tools on the loaded 2.4.4 module, and kernel 7.3.4
+installed under a running 7.2.12. From then on the tests' ZFS mounts there ran
+on a pair of versions that no release has.
+
+Proposed, not decided (2026-12-23): hold these packages between windows, and
+lift the hold as a window's first step:
+
+    sudo apt-mark hold linux-image-amd64 linux-headers-amd64 zfs-dkms zfsutils-linux zfs-zed bcachefs-tools bcachefs-kernel-dkms
+
+No host has unattended-upgrades, and apt's daily timers install nothing there:
+what brings that state back is the next plain `apt upgrade`, which takes new
+versions of whatever came from backports (testvm/BACKPORTS.md). The hold's
+price: no kernel fix, a security one included, before the next window.
+
+## The hosts' clock (HPET on Chopin and Cinqcent)
+
+On most boots of these two the kernel marks the TSC unstable ("frequency
+skew") and falls back to the HPET. **Leave it: never give them
+`tsc=nowatchdog` or `tsc=reliable`.** The warning is right: just after boot
+the HPET loses about 7.7 ms against the TSC, once. Without the watchdog the
+kernel calibrates the TSC in that second, and gets it wrong: 3319.1 MHz for
+3293.8 on Cinqcent, 2026-12-24. The clock then runs 0.8% slow, more than NTP
+can correct (500 ppm), and stayed 0.15 to 0.2 s behind.
+
+Nothing is lost by it. A clock read takes 1.2 us instead of 27 ns, but on
+Cinqcent, on kernel 7.3.4, the same work took as long with either clock: a
+bko-holt test build 66 s, its test suite 226 s with the HPET and 225 s with the
+TSC, an alpine324 boot 8.3 and 8.0 s. A boot without the skew uses the TSC and
+calibrates it right; that needs nothing either.
 
 ## Adding a host
 

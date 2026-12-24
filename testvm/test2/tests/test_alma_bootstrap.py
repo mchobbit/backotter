@@ -512,7 +512,7 @@ class Rehearsal(unittest.TestCase):
         self.assertIn('echo "--uefi --no-secure-boot" >"$G/vm-run-options"', QTEXT)
         self.assertIn('cp "$PASS" "$G/console-passphrase"', QTEXT)
         self.assertIn("grep -qx '  (LUKS: S)'", QTEXT)
-        self.assertIn('ausearch -m AVC,USER_AVC,SELINUX_ERR -ts boot', QTEXT)
+        self.assertIn('ausearch --input-logs -m AVC,USER_AVC,SELINUX_ERR -ts boot', QTEXT)
 
     def test_autoparts_vg_is_named_after_the_host(self):
         self.assertIn("\nSERIAL=BKOALMATEST HOST=almatest\nVG=almalinux_$HOST ", QTEXT)

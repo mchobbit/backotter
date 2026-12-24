@@ -478,7 +478,7 @@ EXT_VOLATILE = ("Last mounted on", "Filesystem state", "Overhead clusters", "Fre
 # isn't among it but for its salt: load copies the source's.
 ANEW_FACTS = re.compile(r"^luks\.p\d+\.(header_sha256$|json\.(tokens(\.|$)|digests\.\d+\.(salt|digest|iterations)$|"
                         r"keyslots\.\d+\.kdf\.salt$))")
-ANEW_JUDGE = re.compile(r"^storage\.disks\.\d+\.partitions\.\d+\.content\.(tokens(\.|:|$)|sequence_id$)")
+ANEW_JUDGE = re.compile(r"^storage\.disks\.\d+\.partitions\.\d+\.content\.(tokens(\.|:|$)|sequence_id$|format_id$)")
 
 
 def facts_class(key: str, anew: bool) -> tuple[str, str]:

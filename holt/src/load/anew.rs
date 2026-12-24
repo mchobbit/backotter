@@ -667,6 +667,11 @@ pub(crate) fn problems(
     }
     let known = known(layout, mapping, system, built, sys);
     let mut there = looked_at(&taking, layout, mapping, system, built, sys);
+    // Nor is what another disk has in a node of that name the target's (the
+    // plan is refused for the node: target::bystander_problems).
+    let disks: Vec<&str> = mapping.pairs.iter().map(|(_, t)| t.as_str()).collect();
+    let others = target::elsewhere(opts, system, sys, &disks, &built.made);
+    there.retain(|(p, _)| others.iter().all(|e| e.node != p.node));
     let stopped = unfinished(layout, mapping, sys);
     // Why mount wouldn't take what is there either.
     let stuck = || {

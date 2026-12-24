@@ -1955,6 +1955,8 @@ fn another_disks_open_container_is_left_alone() {
             match who {
                 "open" => {
                     onto(&d, "vdb", A, Fate::Whole, &[]).unwrap();
+                    d.ok("vdc", B, &["--only", "partition", "--commit"])
+                        .unwrap();
                     d.ok("vdb", A, &["--only", "open", "--commit"]).unwrap();
                 }
                 "boot" => d
@@ -1997,6 +1999,8 @@ fn another_disks_open_container_is_left_alone() {
                         text.contains(&say) && text.contains(&format!("close it ({close})")),
                         "{a:?}: {text}"
                     );
+                    let its_own = format!("would make {} ", node.split(' ').next().unwrap());
+                    assert!(!text.contains(&its_own), "{a:?}: {text}");
                 }
             }
             assert!((d.root("vdb"), d.boot("vdb")) == was, "{who}");

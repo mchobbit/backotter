@@ -12,6 +12,8 @@ use std::collections::BTreeMap;
 use std::sync::Mutex;
 use std::sync::atomic::{AtomicUsize, Ordering};
 
+mod random;
+
 /// What / is on.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 enum On {
@@ -93,7 +95,7 @@ impl On {
 
 /// How far the command that a run stops at has come.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
-enum Far {
+pub(super) enum Far {
     Before,
     PartWay,
     Done,
@@ -134,12 +136,15 @@ struct Disks {
     /// By hand /boot is left as format made it, and the swap volume as it is.
     boot_left: Cell<bool>,
     swap_left: Cell<bool>,
-    /// Where a run stops, once: the first command with this in it.
+    /// Where a run stops, once: the first command with this in it, or a
+    /// later one, so many further.
     stop: Cell<Option<(&'static str, Far)>>,
+    later: Cell<usize>,
     /// It is killed there.
     killed: Cell<bool>,
     /// Counts what was made, as no two file systems are the same.
     made: Cell<u8>,
+    says: Rc<RefCell<Says>>,
 }
 
 impl Disks {
@@ -200,8 +205,10 @@ impl Disks {
             boot_left: Cell::default(),
             swap_left: Cell::default(),
             stop: Cell::default(),
+            later: Cell::default(),
             killed: Cell::default(),
             made: Cell::default(),
+            says: r.says,
         };
         for (i, (disk, serial)) in DISKS.into_iter().zip(serials).enumerate() {
             d.t.disk(disk, &format!("253:{}", 16 * (i + 1)), &[], 512)
@@ -275,17 +282,19 @@ impl Disks {
         self.write(p);
     }
 
-    /// Partition P's device, and the array's on it with volumes in it, have
-    /// what is in it, where they are there.
+    /// Partition P's device, and the array's or the container's on it with
+    /// volumes in it, have what is in it, where they are there.
     fn write(&self, p: &str) {
         use std::os::unix::fs::FileExt;
         let raw = self.raw.borrow().get(p).cloned().unwrap_or_default();
         let on = p.strip_suffix('3').filter(|_| self.on.lvm());
         let volume = on.and_then(|disk| self.inside.borrow().get(disk).cloned());
-        let volume: Vec<u8> = volume.iter().flatten().map(|b| b ^ self.key()).collect();
-        let write = |dev: &str, from: usize| {
-            self.t.file(dev, raw.get(from..).unwrap_or_default());
+        let write = |dev: &str, from: usize, key: u8| {
+            let is: Vec<u8> = raw.iter().skip(from).map(|b| b ^ key).collect();
+            self.t.file(dev, is);
             if self.on.lvm() && p.ends_with('3') {
+                let key = key ^ self.key();
+                let volume: Vec<u8> = volume.iter().flatten().map(|b| b ^ key).collect();
                 let f = std::fs::File::options().write(true).open(self.t.p(dev));
                 let (f, at) = (f.unwrap(), (self.on.volume() - from) as u64);
                 // (As long as it is, whether something is on the volume.)
@@ -294,10 +303,14 @@ impl Disks {
             }
         };
         if self.s.exists(&format!("/dev/{p}")) {
-            write(&format!("/dev/{p}"), 0);
+            write(&format!("/dev/{p}"), 0, 0);
         }
-        if self.on == On::ArrayVolume && on.is_some() && on == self.open.borrow().as_deref() {
-            write("/dev/md127", DATA);
+        if on.is_some() && on == self.open.borrow().as_deref() {
+            match self.on {
+                On::ArrayVolume => write("/dev/md127", DATA, 0),
+                On::LuksVolume => write("/dev/dm-0", HEADER, self.key()),
+                _ => {}
+            }
         }
     }
 
@@ -457,16 +470,26 @@ impl Disks {
     /// What the command C does here.
     fn step(&self, c: &Cmd) -> Result<Vec<String>, String> {
         let w = c.argv.join(" ");
-        let stop = self.stop.get().filter(|(at, _)| w.contains(at));
+        let mut stop = self.stop.get().filter(|(at, _)| w.contains(at));
+        if stop.is_some() && self.later.get() > 0 {
+            self.later.set(self.later.get() - 1);
+            stop = None;
+        }
         if stop.is_some() {
             self.stop.set(None);
         }
         let far = stop.map(|(_, far)| far);
+        let is_killed = || {
+            if far.is_some() && self.killed.get() {
+                super::random::kill();
+            }
+        };
         if far == Some(Before) {
+            is_killed();
             return Err("it failed".into());
         }
         self.work(c, &w, far == Some(PartWay))?;
-        assert!(far.is_none() || !self.killed.get(), "killed");
+        is_killed();
         match far {
             None => Ok(Vec::new()),
             Some(far) => Err(format!("it failed: {far:?}")),
@@ -558,7 +581,9 @@ impl Disks {
             _ if w.contains("mdadm --assemble") || w.contains("cryptsetup open") => {
                 let part = w.split("/dev/vd").nth(1).unwrap();
                 let disk = format!("vd{}", &part[..1]);
-                if self.raw.borrow()[&format!("{disk}3")].is_empty() {
+                let part = self.raw.borrow().get(&format!("{disk}3")).cloned();
+                let there = self.s.exists(&format!("/dev/{disk}3"));
+                if !there || part.is_none_or(|x| x.is_empty()) {
                     return Err("nothing is there to open".into());
                 }
                 if is_open.is_some_and(|x| x != disk) {
@@ -567,7 +592,7 @@ impl Disks {
                 self.opened(Some(&disk), self.active.get());
             }
             "pvcreate" => {
-                let disk = vg()?;
+                let disk = self.disk_of(last)?;
                 let was = self.volumes.borrow().get(&disk).copied();
                 if was == Some(true) {
                     return Err("can't initialize a PV of vg0 without -ff".into());
@@ -575,6 +600,9 @@ impl Disks {
                 let mut pv = crate::probe::lvm::sample::pv(512, 1 << 20);
                 pv.truncate(HEADER);
                 pv[544..576].copy_from_slice(b"bkoLVM00000000000000000000000001");
+                let id = b"Yb3kFa-0Pz1-AbCd-EfGh-IjKl-MnOp-QrStUv";
+                let at = pv.windows(id.len()).position(|x| x == id).unwrap();
+                pv[at..at + id.len()].copy_from_slice(b"bkoLVM-0000-0000-0000-0000-0000-000002");
                 // (It has no group's metadata.)
                 pv[META..META + 16].fill(0);
                 self.fill(&disk, self.on.inner(), &self.unlike(pv, 0));
@@ -651,12 +679,17 @@ impl Disks {
                 } else {
                     let mut img = crate::probe::btrfs::sample::image("", 0);
                     img.truncate(0x11000);
-                    self.set_root(&disk, self.unlike(with_uuid(img, 0x10020, ROOT), 0));
+                    let img = self.unlike(with_uuid(img, 0x10020, ROOT), 0xffff);
+                    self.set_root(&disk, img);
                 }
             }
             "mount" if last == "/mnt/bko-target" => {
                 let node = &c.argv[c.argv.len() - 2];
-                self.mount(&self.disk_of(node)?, node);
+                let disk = self.disk_of(node)?;
+                if self.root(&disk).is_empty() {
+                    return Err(format!("{node}: wrong fs type"));
+                }
+                self.mount(&disk, node);
             }
             "mount" if last == "/mnt/bko-target/boot" => {
                 let disk = self.mounted.borrow().clone().ok_or("nothing is mounted")?;
@@ -680,7 +713,9 @@ impl Disks {
             }
             _ if c.archiver && !w.contains(" restore --help ") => {
                 let disk = self.mounted.borrow().clone().ok_or("nothing is mounted")?;
-                self.copy(&disk, if w.contains(B) { "B" } else { "A" }, !stops);
+                let newest = w.contains(" latest") && self.says.borrow().latest() == Some(B);
+                let of = if newest || w.contains(B) { "B" } else { "A" };
+                self.copy(&disk, of, !stops);
             }
             _ => {}
         }
@@ -696,6 +731,8 @@ impl Disks {
         self.t
             .file("/proc/self/mountinfo", format!("36 35 {is} {node} rw\n"));
         *self.mounted.borrow_mut() = Some(disk.into());
+        // (It hides another disk's.)
+        let _ = std::fs::remove_dir_all(self.t.p("/mnt/bko-target"));
         self.t
             .dir("/mnt/bko-target/boot")
             .dir("/mnt/bko-target/etc");
@@ -759,27 +796,31 @@ impl Disks {
 
     /// What S does on DISK, done by hand: the backup copied is A.
     fn by_hand(&self, disk: &str, s: Stage) {
+        self.hand(disk, s)
+            .unwrap_or_else(|e| panic!("{disk} {s:?}: {e}"));
+    }
+
+    fn hand(&self, disk: &str, s: Stage) -> Result<(), String> {
         let run = |w: &str| {
             let c = Cmd::new(&w.split(' ').collect::<Vec<_>>());
-            self.work(&c, w, false)
-                .unwrap_or_else(|e| panic!("{w}: {e}"));
+            self.work(&c, w, false).map_err(|e| format!("{w}: {e}"))
         };
         let is_open = self.open.borrow().is_some();
         match s {
             Stage::Partition => {
-                run(&format!("dd if=/dev/zero of=/dev/{disk} bs=1M count=16384"));
-                run(&format!("sfdisk /dev/{disk}"));
+                run(&format!("dd if=/dev/zero of=/dev/{disk} bs=1M count=16384"))?;
+                run(&format!("sfdisk /dev/{disk}"))?;
             }
             Stage::Assemble => {
                 let p = format!("{disk}3");
                 if self.on.md() && !is_open {
-                    run(&format!("mdadm --create /dev/md/0 /dev/{p}"));
+                    run(&format!("mdadm --create /dev/md/0 /dev/{p}"))?;
                 }
                 if self.on.luks() && !is_open {
                     if self.raw.borrow().get(&p).is_none_or(Vec::is_empty) {
-                        run(&format!("cryptsetup luksFormat /dev/{p}"));
+                        run(&format!("cryptsetup luksFormat /dev/{p}"))?;
                     }
-                    run(&format!("cryptsetup open /dev/{p} cryptroot"));
+                    run(&format!("cryptsetup open /dev/{p} cryptroot"))?;
                 }
                 if self.on.lvm() && !self.active.get() {
                     let on = match self.on {
@@ -788,42 +829,43 @@ impl Disks {
                         _ => &p,
                     };
                     if !self.volumes.borrow().contains_key(disk) {
-                        run(&format!("pvcreate /dev/{on}"));
+                        run(&format!("pvcreate /dev/{on}"))?;
                     }
                     if !self.volumes.borrow()[disk] {
-                        run(&format!("vgcfgrestore --devices /dev/{on} vg0"));
+                        run(&format!("vgcfgrestore --devices /dev/{on} vg0"))?;
                     }
-                    run(&format!("vgchange --devices /dev/{on} --activate y vg0"));
+                    run(&format!("vgchange --devices /dev/{on} --activate y vg0"))?;
                 }
             }
             Stage::Format => {
                 if self.on != On::Array {
-                    run(&format!("mke2fs /dev/{disk}1"));
-                    run(&format!("mkswap /dev/{disk}2"));
+                    run(&format!("mke2fs /dev/{disk}1"))?;
+                    run(&format!("mkswap /dev/{disk}2"))?;
                 }
                 if self.on.lvm() {
-                    run("mke2fs /dev/mapper/vg0-root");
+                    run("mke2fs /dev/mapper/vg0-root")?;
                     if !self.swap_left.get() {
-                        run("mkswap /dev/mapper/vg0-swap");
+                        run("mkswap /dev/mapper/vg0-swap")?;
                     }
                 } else {
-                    run(&format!("mkfs.btrfs {}", self.node(disk)));
+                    run(&format!("mkfs.btrfs {}", self.node(disk)))?;
                 }
             }
             Stage::Mount => {
-                run(&format!("mount {} /mnt/bko-target", self.node(disk)));
+                run(&format!("mount {} /mnt/bko-target", self.node(disk)))?;
                 if self.on != On::Array && !self.boot_left.get() {
-                    run(&format!("mount /dev/{disk}1 /mnt/bko-target/boot"));
+                    run(&format!("mount /dev/{disk}1 /mnt/bko-target/boot"))?;
                 }
             }
             Stage::Restore => self.copy(disk, "A", true),
             Stage::Close => {
-                run("umount /mnt/bko-target");
-                run("vgchange --activate n vg0");
-                run("mdadm --stop /dev/md/0");
+                run("umount /mnt/bko-target")?;
+                run("vgchange --activate n vg0")?;
+                run("mdadm --stop /dev/md/0")?;
             }
             _ => {}
         }
+        Ok(())
     }
 
     /// The options of `load` onto DISK, with --snapshot SNAP and A.
@@ -940,7 +982,7 @@ fn holds(bytes: &[u8], what: &str) -> bool {
     bytes.windows(what.len()).any(|w| w == what.as_bytes())
 }
 
-fn right(ok: bool, say: impl FnOnce() -> String) -> Result<(), String> {
+pub(super) fn right(ok: bool, say: impl FnOnce() -> String) -> Result<(), String> {
     if ok { Ok(()) } else { Err(say()) }
 }
 
@@ -1121,7 +1163,7 @@ fn not_mounted(d: &Disks, a: &[&str]) -> Result<(), String> {
 }
 
 /// Every stage that writes, and open.
-const LOADS: [&str; 8] = [
+pub(super) const LOADS: [&str; 8] = [
     "partition",
     "assemble",
     "format",
@@ -1524,18 +1566,59 @@ fn a_restore_by_hand_after_a_stopped_assemble_is_kept() {
     }
 }
 
+/// So it is on volumes of which load can't tell where on the members they
+/// are.
+#[test]
+fn a_restore_by_hand_nobody_can_place_is_kept() {
+    let serials = ["TARGET-1", "TARGET-2"];
+    for closed in [false, true] {
+        let mut d = Disks::new("again-table-far", On::ArrayVolume, serials, false);
+        // (The array goes on where its smallest member has ended.)
+        let l = d.lay.v.compact();
+        let short = l.replace(
+            "\"data_size_bytes\":14177796096",
+            "\"data_size_bytes\":65536",
+        );
+        assert_ne!(l, short);
+        d.lay = Layout::from_json(crate::json::parse(&short).unwrap()).unwrap();
+        // Nor does it show in the array, where / is behind LVM's own and the
+        // swap, nor on the disk, whose /boot was left alone.
+        anew::SHORT_HEAD.set(Some(5 * HEADER as u64));
+        d.stop.set(Some(("--activate y", Done)));
+        assert_eq!(d.go("vdb", A, &CLOSE).0, EXIT_FAILED);
+        let run = |w: &str| {
+            let c = Cmd::new(&w.split(' ').collect::<Vec<_>>());
+            d.work(&c, w, false).unwrap();
+        };
+        run("mke2fs /dev/mapper/vg0-root");
+        run("mount /dev/mapper/vg0-root /mnt/bko-target");
+        d.by_hand("vdb", Stage::Restore);
+        run("umount /mnt/bko-target");
+        if closed {
+            d.let_go();
+        }
+        for next in ["assemble", "close"] {
+            d.try_it("vdb", A, &["--through", next, "--commit"])
+                .unwrap_or_else(|e| panic!("{closed} {next}: {e}"));
+        }
+        assert!(d.finished("vdb"), "{closed}");
+    }
+}
+
 /// Nor is one older than this session that comes back in what assemble, given
-/// --erase, has made again.
+/// --erase, has made again, also where only its file system shows that.
 #[test]
 fn a_restore_by_hand_that_comes_back_is_kept() {
-    for (on, at) in [
-        (On::Array, "mdadm --create"),
-        (On::Beside, "mdadm --create"),
-        (On::Volume, "--activate y"),
-        (On::ArrayVolume, "--activate y"),
+    for (on, at, head) in [
+        (On::Array, "mdadm --create", None),
+        (On::Array, "mdadm --create", Some(4096)),
+        (On::Beside, "mdadm --create", None),
+        (On::Volume, "--activate y", Some(SHORT)),
+        (On::ArrayVolume, "--activate y", Some(SHORT)),
     ] {
         for json in JSON {
             let d = Disks::new("again-table-back", on, ["TARGET-1", "TARGET-2"], true);
+            anew::SHORT_HEAD.set(head);
             d.stop.set(Some((at, Done)));
             assert_eq!(d.go("vdb", A, &CLOSE).0, EXIT_FAILED);
             for s in &STAGES[2..5] {
@@ -1839,6 +1922,10 @@ fn a_container_made_to_its_end_is_not_made_anew() {
         d.let_go();
         let (code, text, _) = d.go("vdb", A, &run);
         assert_eq!(code, want, "{text}");
+        // (It has ended now, either way.)
+        let marks = d.s.list("/run/bko-holt/left").into_iter();
+        let mut says = marks.filter_map(|f| d.s.read(&format!("/run/bko-holt/left/{f}")));
+        assert!(!says.any(|x| x.contains("begun")), "{stop:?}");
     }
 }
 

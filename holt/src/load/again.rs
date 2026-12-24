@@ -17,6 +17,7 @@ use std::cell::{Cell, RefCell};
 use std::rc::Rc;
 
 mod mirror;
+mod random;
 mod table;
 
 /// Two backups of the machine.
@@ -151,6 +152,14 @@ fn zeroed(c: &super::commands::Cmd) -> std::ops::Range<u64> {
 struct Says {
     answer: Result<String, String>,
     asked: Vec<String>,
+}
+
+impl Says {
+    /// The newest backup, where the archiver says.
+    fn latest(&self) -> Option<&'static str> {
+        let text = self.answer.as_ref().ok()?;
+        [A, B].into_iter().find(|id| text.contains(id))
+    }
 }
 
 /// rustic-bko, asked but for the stages' own commands (`Rescue::step`).
@@ -441,11 +450,8 @@ impl Rescue {
         Ok(Vec::new())
     }
 
-    /// The newest backup, where the archiver says.
     fn latest(&self) -> Option<&'static str> {
-        let says = self.says.borrow();
-        let text = says.answer.as_ref().ok()?;
-        [A, B].into_iter().find(|id| text.contains(id))
+        self.says.borrow().latest()
     }
 
     /// A restored system in the tree.

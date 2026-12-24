@@ -7,11 +7,15 @@ use super::*;
 use crate::load::commands::Cmd;
 use crate::probe::md::sample as md;
 
+mod random;
+
 const DISKS: [&str; 2] = ["vdb", "vdc"];
 const PART: (u32, u32, u32) = PARTS[2];
 /// Where the array's data starts on a member here (`FAR`, as far as the
 /// partition stage's wipe goes, would only make the tests slow).
 const DATA: usize = 96 << 10;
+/// How long the array is, at least.
+const LEN: usize = 128 << 10;
 const GONE: u16 = 0xfffe;
 
 /// What a member's superblock says: how many changes it was told of, whether
@@ -130,6 +134,11 @@ impl Mirror {
     /// hold.
     fn show(&self) {
         let halves = self.halves.borrow();
+        let holds = |half: &Half| {
+            let mut data = half.data.clone();
+            data.resize(data.len().max(LEN), 0);
+            data
+        };
         for (i, half) in halves.iter().enumerate() {
             let node = format!("/dev/{}3", DISKS[i]);
             if !self.s.exists(&node) {
@@ -145,11 +154,11 @@ impl Mirror {
                     is[4096 + 208..][..8].fill(0);
                 }
             }
-            is.extend(&half.data);
+            is.extend(holds(half));
             self.t.file(&node, is);
         }
         if let Some(i) = self.read_from() {
-            self.t.file("/dev/md127", &halves[i].data);
+            self.t.file("/dev/md127", holds(&halves[i]));
         }
     }
 
@@ -303,6 +312,9 @@ impl Mirror {
                 }
                 let both = w.ends_with(" /dev/vdb3 /dev/vdc3");
                 assert!(both && w.contains(" --assume-clean "), "{w}");
+                if DISKS.iter().any(|d| !self.s.exists(&format!("/dev/{d}3"))) {
+                    return Err("a member isn't there".into());
+                }
                 for half in self.halves.borrow_mut().iter_mut() {
                     half.says = None;
                 }
@@ -312,11 +324,14 @@ impl Mirror {
             }
             _ if w.contains("mdadm --assemble") => {
                 // (`open::without_some`.)
-                let is = [0, 1].map(|i| self.halves.borrow()[i].says.is_some());
+                let is = [0, 1].map(|i| {
+                    let there = self.s.exists(&format!("/dev/{}3", DISKS[i]));
+                    there && self.halves.borrow()[i].says.is_some()
+                });
                 let on = self.on.get();
                 if on != is {
-                    if runs {
-                        self.stop()?;
+                    if runs && self.stop().is_err() {
+                        return Err("close what is on /dev/md127, then run open again".into());
                     }
                     self.assemble(is)?;
                 }
@@ -353,6 +368,9 @@ impl Mirror {
                 let _ = std::fs::remove_dir_all(self.t.p("/mnt/bko-target"));
             }
             _ if c.archiver && !w.contains(" restore --help ") => {
+                if !self.mounted.get() {
+                    return Err("nothing is mounted".into());
+                }
                 let of = if w.contains(B) { "B" } else { "A" };
                 self.copy(of, true);
             }
@@ -405,11 +423,17 @@ impl Mirror {
         })
     }
 
-    /// `load` with --snapshot SNAP and A: its exit, its output and standard
-    /// error, and the commands it ran.
-    fn go(&self, snap: &str, a: &[&str]) -> (u8, String, Vec<String>) {
+    /// The options for `load` onto both, with --snapshot SNAP and A.
+    fn opts(&self, snap: &str, a: &[&str]) -> Options {
         let mut o = opts(snap, a);
         o.maps = vec![("vda".into(), "vdb".into()), ("vdb".into(), "vdc".into())];
+        o
+    }
+
+    /// `load` with those: its exit, its output and standard error, and the
+    /// commands it ran.
+    fn go(&self, snap: &str, a: &[&str]) -> (u8, String, Vec<String>) {
+        let o = self.opts(snap, a);
         let ran = RefCell::new(Vec::new());
         let (code, out, err) = run_with(&self.lay, &o, &self.s, &o.stages(), &|c, _, _| {
             ran.borrow_mut().push(c.argv.join(" "));
@@ -525,6 +549,58 @@ fn a_mirror_is_made_again_only_from_halves_that_agree() {
             }
         }
     }
+}
+
+/// One that a stopped assemble had just made isn't taken for one that holds
+/// what it held, though its halves agree: the same command goes on.
+#[test]
+fn a_mirror_that_a_stopped_assemble_made_is_made_anew() {
+    let both = ["--erase", "/dev/vdb", "--erase", "/dev/vdc"];
+    for (used, json) in [(false, &[][..]), (false, &["--json"]), (true, &[])] {
+        let (m, erase) = match used {
+            true => (Mirror::restored("mirror-stopped"), &both[..]),
+            false => (Mirror::new("mirror-stopped"), &[][..]),
+        };
+        let close = [erase, &["--through", "close", "--commit"], json].concat();
+        let o = m.opts(A, &close);
+        let (code, _, err) = run_with(&m.lay, &o, &m.s, &o.stages(), &|c, _, _| {
+            m.step(c)?;
+            match c.argv.iter().any(|x| x == "--create") {
+                true => Err("it failed".into()),
+                false => Ok(Vec::new()),
+            }
+        });
+        assert_eq!(code, EXIT_FAILED, "{err}");
+        m.ok(A, &close);
+        assert_eq!(m.files(), ["A+", "A+"]);
+    }
+}
+
+/// Nor, killed as it had made one of halves that differ, does it leave one
+/// that holds what it held: no mark of its own says so.
+#[test]
+fn a_mirror_that_a_killed_assemble_made_isnt_made_again() {
+    let m = Mirror::new("mirror-killed");
+    m.ok(A, &["--through", "mount", "--commit"]);
+    m.copy("A", false);
+    m.drops(1);
+    m.copy("A", true);
+    m.hand("umount /mnt/bko-target");
+    m.hand("mdadm --stop /dev/md/0");
+    let o = m.opts(A, &only("assemble", true));
+    let run = || {
+        run_with(&m.lay, &o, &m.s, &o.stages(), &|c, _, _| {
+            m.step(c)?;
+            match c.argv.iter().any(|x| x == "--create") {
+                true => super::random::kill(),
+                false => Ok(Vec::new()),
+            }
+        })
+    };
+    assert!(super::random::unless_killed(run).is_none());
+    m.hand("mdadm --stop /dev/md/0");
+    let (code, text, ran) = m.go(A, &["--through", "mount", "--commit"]);
+    assert_eq!((code, ran.len()), (EXIT_PLAN_PROBLEMS, 0), "{text}");
 }
 
 /// A blank disk that is there for one of the two is none that load made

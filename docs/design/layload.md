@@ -293,6 +293,9 @@ Known, and so before the marks too:
 - Files copied by hand aren't seen where load made nothing in this session
   or its own copy has begun, nor by a plan or status while a tree that was
   closed by hand isn't mounted again.
+- `STAGE.unfinished` is the session's last run's alone: that `format` stopped
+  on one disk between its last mkfs and its end (subvolumes, their default,
+  quotas) isn't seen once another disk's `format` has begun.
 
 And `--erase` is needed where load can't know its own again: for what it had
 made as it was killed (SIGKILL, a crash; a Ctrl-C, SIGTERM or SIGHUP stops
@@ -304,7 +307,9 @@ finished by hand after a stopped `assemble` or `format` is mounted by hand
 too.
 
 `load/again/table.rs` runs every stage by load, stopped and by hand, onto one
-disk and two, and then each stage once more.
+disk and two, and then each stage once more.  `random.rs` there, and beside
+`mirror.rs`, does all that in any order, by chance, and what may happen to a
+mirror's halves; its `--ignored` tests do so for `BKO_HOLT_RANDOM=SECONDS`.
 
 ### `plan`
 

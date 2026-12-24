@@ -14,7 +14,9 @@
 //!     format); one mounted nowhere that a target this run wipes holds
 //!     right now as the dump found it (the source's own disk: its only
 //!     copy), a plan problem, `only_copy`, unless `--accept-empty` names it
-//!     (`only_copy_problems`, audit r2stacks-3);
+//!     (`only_copy_problems`, audit r2stacks-3).  So is, since 2026-12-24
+//!     (the user's call), one that was mounted but that another mount hid,
+//!     or whose rest no backup has (its note is load/covered.rs's);
 //!   - an exported ZFS pool under an imported pool's name but with another
 //!     GUID (nothing restores it, commands.rs's WARNING note): where a
 //!     target this run wipes holds its label right now, or, for a pool on
@@ -39,7 +41,7 @@
 
 use super::codes::{Note, NoteCode, Problem, ProblemCode};
 use super::commands::{Builder, Built};
-use super::layout::Layout;
+use super::layout::{Disk, Layout};
 use super::target::{Mapping, System, TargetDisk};
 use super::{Options, Stage};
 use crate::blockdev::BlockDev;
@@ -271,8 +273,63 @@ fn holding(sys: &Sys, t: &TargetDisk, c: &Value) -> Option<String> {
         .map(BlockDev::dev_path)
 }
 
-/// A plan problem, `only_copy`, for each filesystem format makes anew that
-/// was mounted nowhere when the dump was made (BUILT's `unbacked`), when the
+/// A filesystem format makes anew though no backup has its files, or not all
+/// of them: what `only_copy_problems` says where a target holds it.
+#[derive(Debug, Clone)]
+pub struct Unbacked {
+    /// Its device, a source name.
+    pub dev: String,
+    /// Fstab's mount point for it; empty: it has none.
+    pub mount: String,
+    /// Within a sentence: why they are in no backup, and what the restore
+    /// would do to them.
+    pub why: String,
+    /// How to have them in the next backup; None: there is no simple way.
+    pub way: Option<String>,
+    /// How `--accept-empty` DEV has it restored.
+    pub accepted: &'static str,
+}
+
+impl Unbacked {
+    /// SRC of LAYOUT, mounted nowhere when the dump was made.
+    fn unmounted(layout: &Layout, src: &str) -> Self {
+        let mut fstab = layout.arr(&["storage", "fstab"]).iter();
+        let line = fstab
+            .find(|e| s(e, "resolves_to").as_deref() == Some(src))
+            .and_then(|e| Some((s(e, "file")?, s(e, "options").unwrap_or_default())));
+        let (line, mount) = match line {
+            Some((file, o)) => {
+                let how = if o.split(',').any(|x| x == "noauto") {
+                    ", noauto"
+                } else {
+                    ""
+                };
+                (format!(" (fstab's line for {file}{how})"), file)
+            }
+            None => (String::new(), String::new()),
+        };
+        Self {
+            dev: src.to_string(),
+            mount,
+            why: format!(
+                "it was mounted nowhere when the dump was made{line}, so no backup of files has what is on it: this is its only copy, and the restore would erase it and make it anew, EMPTY"
+            ),
+            way: Some("mount it and back up again".to_string()),
+            accepted: "with it made anew empty",
+        }
+    }
+}
+
+/// The source disk that DEV is, or is a partition of: the one whose target
+/// `only_copy_problems` looks at.
+fn disk_of<'a>(layout: &'a Layout, dev: &str) -> Option<&'a Disk> {
+    let mut disks = layout.disks.iter();
+    disks.find(|d| d.name == dev || d.parts.iter().any(|p| p.name == dev))
+}
+
+/// A plan problem, `only_copy`, for each filesystem format makes anew whose
+/// files are in no backup, or not all (BUILT's `unbacked`: mounted nowhere
+/// when the dump was made, or hidden by another mount), when the
 /// target this run wipes or formats holds it right now as the dump found
 /// it: the source's own disk, restored in place, where it is the only copy
 /// (no backup of files has it).  The restore would erase it and report
@@ -298,17 +355,14 @@ pub(crate) fn only_copy_problems(
     {
         return out;
     }
-    for src in &built.unbacked {
+    for x in &built.unbacked {
+        let src = &x.dev;
         if opts.accept_empty.contains(src) {
             continue;
         }
         let Some(c) = layout.content(src) else { continue };
         // The source disk it is on, and that disk's target.
-        let Some(d) = layout
-            .disks
-            .iter()
-            .find(|d| d.name == *src || d.parts.iter().any(|p| p.name == *src))
-        else {
+        let Some(d) = disk_of(layout, src) else {
             continue;
         };
         let Some(t) = mapping.target_of(&d.name).and_then(|n| system.disk(n)) else {
@@ -322,34 +376,28 @@ pub(crate) fn only_copy_problems(
         let label = s(c, "label")
             .map(|l| format!(" \"{l}\""))
             .unwrap_or_default();
-        let (line, mount) = match layout
-            .arr(&["storage", "fstab"])
-            .iter()
-            .find(|e| s(e, "resolves_to").as_deref() == Some(src.as_str()))
-            .and_then(|e| Some((s(e, "file")?, s(e, "options").unwrap_or_default())))
-        {
-            Some((file, o)) => {
-                let how = if o.split(',').any(|x| x == "noauto") {
-                    ", noauto"
-                } else {
-                    ""
-                };
-                (format!(" (fstab's line for {file}{how})"), file)
-            }
-            None => (String::new(), String::new()),
+        let (on, accepted) = (t.path(), x.accepted);
+        let todo = match &x.way {
+            Some(way) => format!(
+                "{way} (or copy off what it holds) before restoring onto {on}, or give --accept-empty {src} to restore {accepted}"
+            ),
+            // (A new backup hasn't it either, so that it is refused again.)
+            None => format!(
+                "back it up another way (or copy off what it holds), then give --accept-empty {src} to restore onto {on} {accepted}"
+            ),
         };
         out.push(
             Problem::new(
                 ProblemCode::OnlyCopy,
                 format!(
-                    "{src}: its {ty}{label} is on {at} right now, as the dump found it, but it was mounted nowhere when the dump was made{line}, so no backup of files has what is on it: this is its only copy, and the restore would erase it and make it anew, EMPTY; mount it and back up again (or copy off what it holds) before restoring onto {}, or give --accept-empty {src} to restore with it made anew empty",
-                    t.path()
+                    "{src}: its {ty}{label} is on {at} right now, as the dump found it, but {}; {todo}",
+                    x.why
                 ),
             )
             .with("dev", src.as_str())
             .with("target", t.b.name.as_str())
             .with("type", ty.as_str())
-            .with("mount", mount.as_str()),
+            .with("mount", x.mount.as_str()),
         );
     }
     out
@@ -658,11 +706,19 @@ fn stacked_stale_problem(
 
 impl Builder<'_> {
     /// Whether --accept-empty's DEV names a filesystem format makes anew
-    /// that was mounted nowhere when the dump was made (`only_copy`'s).
+    /// that `only_copy` may refuse: it was mounted nowhere when the dump was
+    /// made, or another mount hid it.
     pub(crate) fn accepts_unbacked(&self, dev: &str) -> bool {
-        self.layout
-            .content(dev)
-            .is_some_and(|c| self.unbacked(dev, c).is_some_and(|(_, _, mounted)| !mounted))
+        self.layout.content(dev).is_some_and(|c| {
+            let hidden = || {
+                s(c, "type").is_some_and(|t| FILLED.contains(&t.as_str()))
+                    && disk_of(self.layout, dev).is_some()
+                    && self.is_hidden(dev)
+            };
+            self.unbacked(dev, c)
+                .is_some_and(|(_, _, mounted)| !mounted)
+                || hidden()
+        })
     }
 
     /// On an own-tree system, a plan problem for the used disks that hold
@@ -923,8 +979,8 @@ impl Builder<'_> {
                 )
             }
         };
-        if !mounted && !self.unbacked.iter().any(|x| x == src) {
-            self.unbacked.push(src.to_string());
+        if !mounted && !self.unbacked.iter().any(|x| x.dev == src) {
+            self.unbacked.push(Unbacked::unmounted(self.layout, src));
         }
         let text = format!(
             "{shown}: WARNING: its {ty}{label}{too} is made anew, EMPTY: {why}, so no backup of files has what was on it, and whatever the target holds there is erased; if it holds data, {how} before restoring onto that disk"

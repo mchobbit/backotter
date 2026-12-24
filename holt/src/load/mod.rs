@@ -250,8 +250,8 @@ pub struct Options {
     /// --accept-empty VG/LV|DEV: an LV whose content the dump couldn't read
     /// (inactive then) may come back empty (load/rawvol.rs), or a mounted
     /// device with nothing recognised on it may be left empty and unmounted
-    /// (load/unrecognised.rs), or a filesystem mounted nowhere at the dump
-    /// whose only copy a target holds may be made anew, empty
+    /// (load/unrecognised.rs), or a filesystem mounted nowhere at the dump,
+    /// or hidden, whose only copy a target holds may be made anew, empty
     /// (load/unbacked.rs `only_copy_problems`), or a stale same-named ZFS
     /// pool's device a target holds may be erased (`stale_pool_problems`).
     pub accept_empty: Vec<String>,
@@ -474,13 +474,14 @@ Rebuilds the disks LAYOUT.json (from `bko-holt dump`) describes, in stages:
                     the system mounts and that bko-holt recognised nothing on
                     (GEFS, ReiserFS) gets no filesystem and isn't mounted,
                     rather than being a problem.  Not /.  Or a filesystem
-                    mounted nowhere when the dump was made, so not in the
-                    backup, whose only copy a target holds now (the
-                    source's own disk): made anew, empty, rather than being
-                    a problem.  Or a device of an exported ZFS pool with an
-                    imported pool's name but another GUID (not in the
-                    backup) whose label a target this run wipes holds now:
-                    erased with the rest, rather than being a problem
+                    mounted nowhere when the dump was made, or hidden by
+                    another mount, so not in the backup, whose only copy a
+                    target holds now (the source's own disk): made anew,
+                    without those files, rather than being a problem.  Or a
+                    device of an exported ZFS pool with an imported pool's
+                    name but another GUID (not in the backup) whose label a
+                    target this run wipes holds now: erased with the rest,
+                    rather than being a problem
   --accept-luks-defaults DEV
                     a LUKS2 container (sda3, or an LV as VG/LV) whose
                     header metadata the dump couldn't read is made with

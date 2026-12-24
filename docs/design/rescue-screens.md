@@ -2009,7 +2009,10 @@ The codes come from two places.  bko-holt's are for `holt-json.md` (D12):
   device, its type and mount point, and for `only_copy` the disk it is on,
   as the problem carries them, and saying that its files are lost.  A yes
   passes `--accept-empty DEV` from then on; Review plans again and lists
-  it under Changes.  No fix for an `fs_unrecognised` whose `mount` is
+  it under Changes.  (Since 2026-12-24 `only_copy` also refuses one that
+  another mount hid.  bko-holt's text says so; the question's own words, that
+  it was mounted nowhere and is to be mounted, don't yet.)
+  No fix for an `fs_unrecognised` whose `mount` is
   `/`, which bko-holt can't leave out, nor for a `dev` already accepted.
 - `zfs_stale_pool` (audit 2026-12-14 list A, entry 6; A14): a plan
   problem, an exported ZFS pool with the backed-up pool's name but another

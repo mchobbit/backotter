@@ -704,11 +704,12 @@ pub struct Built {
     /// made on them.  Close's md-lbs and its check of the signatures skip
     /// them (audit cmds-1).
     pub md_left_out: Vec<String>,
-    /// The filesystems (source names) format makes anew that were mounted
-    /// nowhere when the dump was made, so that no backup has their files
-    /// (load/unbacked.rs `unbacked_note`).  The plan checks whether a
-    /// target holds one as the dump found it (`only_copy_problems`).
-    pub unbacked: Vec<String>,
+    /// The filesystems format makes anew that were mounted nowhere when the
+    /// dump was made (load/unbacked.rs `unbacked_note`), or that another
+    /// mount hid (load/covered.rs `covered_notes`), so that no backup has
+    /// their files, or not all.  The plan checks whether a target holds one
+    /// as the dump found it (`only_copy_problems`).
+    pub unbacked: Vec<super::unbacked::Unbacked>,
 }
 
 impl Built {
@@ -1277,7 +1278,7 @@ pub(crate) struct Builder<'a> {
     /// Built's `md_left_out`.
     pub(crate) md_left_out: Vec<String>,
     /// Built's `unbacked`.
-    pub(crate) unbacked: Vec<String>,
+    pub(crate) unbacked: Vec<super::unbacked::Unbacked>,
     /// btrfs subvolumes on a noauto fstab line the source hadn't mounted,
     /// by that line's mount point: the subvolume and where the backup has
     /// its files, through another mount of the same btrfs (`btrfs_plans`,

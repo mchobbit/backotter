@@ -27,13 +27,17 @@
 //! backup is its own tree has that tree's partitions mounted, whatever hid
 //! them, so there only one that hid another counts.
 //!
-//! Only words: what is made, mounted and restored stays as it is, and none of
-//! these is `only_copy`'s or `--accept-empty`'s (load/unbacked.rs), which are
-//! for what was mounted nowhere.
+//! They change nothing of what is made, mounted and restored.  But where a
+//! target holds a `covered` one right now as the dump found it, the source's
+//! own disk, the restore would erase the only copy of what no backup has:
+//! `only_copy` refuses that, as of one that was mounted nowhere, unless
+//! `--accept-empty` names it (load/unbacked.rs; the user's call of
+//! 2026-12-24).
 
 use super::codes::{Note, NoteCode};
 use super::commands::{Builder, Cmd};
 use super::shared::{glob_literal, under_dir};
+use super::unbacked::Unbacked;
 use crate::covered::{self, Cover, Seen, trim};
 use crate::json::Value;
 use crate::mounts::below;
@@ -42,6 +46,10 @@ use std::path::Path;
 
 /// By mount point, the mount stage's mount on top there.
 type Tops<'a> = BTreeMap<&'a str, &'a Cmd>;
+
+/// The hidden mounts of one filesystem (of a btrfs, one subvolume): entries of
+/// `storage.mounts`, and what covers each.
+type Group<'a> = Vec<(&'a Value, &'a Cover)>;
 
 /// A place that a filesystem was read at.
 struct Place<'v> {
@@ -85,6 +93,21 @@ impl Builder<'_> {
     /// they go.
     pub(crate) fn read_as_cover(&self, devs: &[String]) -> bool {
         self.hidden.has_read(&self.layout.v, devs)
+    }
+
+    /// Whether another mount hid the filesystem on DEV, or a subvolume of it,
+    /// so that no backup has all of it.
+    pub(crate) fn is_hidden(&self, dev: &str) -> bool {
+        let entries = self.layout.v.arr_at(&["storage", "mounts"]);
+        let groups = covered::groups(entries, &self.hidden.found);
+        let mut its = groups.iter().map(|g| g[0].0);
+        its.any(|e| self.is_ours(e) && covered::devices(&self.layout.v, e).contains(&dev))
+    }
+
+    /// Whether the filesystem of E is one a backup of this system is to have:
+    /// one of its own tree's, where the backup is that.
+    fn is_ours(&self, e: &Value) -> bool {
+        covered::own_tree(&self.layout.v, e).is_none_or(|(_, _, of_it)| of_it)
     }
 
     /// Whether the format stage makes the filesystem of E (an entry of
@@ -233,22 +256,106 @@ impl Builder<'_> {
         }
         let tops: Tops<'_> = ms.iter().map(|(p, c)| (trim(p), c)).collect();
         let mut notes = Vec::new();
+        // By device, what of it was hidden: --accept-empty takes a device.
+        let mut lost: Vec<(String, Vec<Group<'_>>)> = Vec::new();
         let entries = v.arr_at(&["storage", "mounts"]);
         for group in covered::groups(entries, &self.hidden.found) {
             let e = group[0].0;
             let devs = covered::devices(v, e);
             let devs: Vec<String> = devs.iter().map(ToString::to_string).collect();
             // (An own-tree system's data disk has `unbacked_note`'s.)
-            if (self.is_made(e) || self.is_left_empty(e)) && !self.said_unbacked(&devs) {
-                notes.push(self.covered_note(&group, &tops));
+            if !(self.is_made(e) || self.is_left_empty(e)) || self.said_unbacked(&devs) {
+                continue;
+            }
+            notes.push(self.covered_note(&group, &tops));
+            for d in devs.into_iter().filter(|_| self.is_ours(e)) {
+                match lost.iter_mut().find(|(x, _)| *x == d) {
+                    Some((_, all)) => all.push(group.clone()),
+                    None => lost.push((d, vec![group.clone()])),
+                }
             }
         }
         for places in self.read_at() {
             notes.extend(self.covering_note(&places, &tops));
         }
+        let lost: Vec<Unbacked> = lost
+            .into_iter()
+            .map(|(dev, groups)| self.only_copy_of(dev, groups))
+            .collect();
+        self.unbacked.extend(lost);
         for n in notes {
             self.coded_note(n);
         }
+    }
+
+    /// What `only_copy_problems` says of DEV where a target holds it, on whose
+    /// filesystem GROUPS were hidden.
+    fn only_copy_of(&self, dev: String, mut groups: Vec<Group<'_>>) -> Unbacked {
+        let v = &self.layout.v;
+        // The whole filesystem first, then its subvolumes.
+        let named = |g: &Group<'_>| covered::subvol(g[0].0).filter(|sv| !sv.is_empty());
+        groups.sort_by_key(|g| named(g).is_some());
+        let whole = named(&groups[0]).is_none();
+        let hidden = groups.iter().enumerate().map(|(i, g)| {
+            let what = named(g).map_or("it".into(), |sv| format!("its subvolume {sv}"));
+            let was = if i == 0 {
+                format!("{what} was hidden when the dump was made")
+            } else {
+                format!("so was {what}")
+            };
+            format!("{was}, mounted {}", self.hidden_places(g))
+        });
+        let hidden: Vec<String> = hidden.collect();
+        let on = match groups.len() {
+            _ if whole => "it",
+            1 => "that",
+            _ => "those",
+        };
+        let all: Group<'_> = groups.concat();
+        let none = if all.iter().any(|(_, c)| c.seen != Seen::Nothing) {
+            format!(
+                "a backup of files has only part of what is on {on}: this is the only copy of the rest"
+            )
+        } else {
+            format!("no backup of files has what is on {on}: this is its only copy")
+        };
+        let way = match covered::own_tree(v, all[0].0) {
+            None => covered::ways(v, &all),
+            Some(_) => Some("unmount what hides it".to_string()),
+        };
+        let fstab = v.arr_at(&["storage", "fstab"]);
+        let line = |(e, _): &(&Value, &Cover)| fstab.iter().find(|l| covered::names(v, l, e));
+        let line = all.iter().find_map(line);
+        Unbacked {
+            dev,
+            mount: line
+                .and_then(|l| l.get_str("file"))
+                .unwrap_or_default()
+                .to_string(),
+            why: format!(
+                "{}, so {none}, and the restore would erase it and make it anew without those files",
+                hidden.join(", and ")
+            ),
+            way: way.map(|w| format!("{w}, then dump and back up again")),
+            accepted: "without them",
+        }
+    }
+
+    /// Where the filesystem of AT was mounted, and what hid it there.
+    fn hidden_places(&self, at: &[(&Value, &Cover)]) -> String {
+        let places: Vec<String> = at
+            .iter()
+            .map(|(e, c)| {
+                let target = e.get_str("target").unwrap_or_default();
+                format!(
+                    "at {target}{}, with {} mounted over {}",
+                    covered::directory(e),
+                    c.name(&self.layout.v),
+                    c.over(target)
+                )
+            })
+            .collect();
+        places.join(", and ")
     }
 
     /// A `not_restored` note, WHAT it is of E, with TEXT.
@@ -274,18 +381,6 @@ impl Builder<'_> {
         let v = &self.layout.v;
         let e = at[0].0;
         let (shown, what) = self.subject(e);
-        let places: Vec<String> = at
-            .iter()
-            .map(|(e, c)| {
-                let target = e.get_str("target").unwrap_or_default();
-                format!(
-                    "at {target}{}, with {} mounted over {}",
-                    covered::directory(e),
-                    c.name(v),
-                    c.over(target)
-                )
-            })
-            .collect();
         // Where it is on top now, but for a place the backup has nothing of
         // (what hid it was left out of the dump), or whose files the restore
         // leaves out.
@@ -338,7 +433,7 @@ impl Builder<'_> {
         let text = format!(
             "{shown}: WARNING: {what} {}: it was mounted {}, when the dump was made, so no backup of files has {them}, and whatever the target holds there is erased{then}; {ways} before restoring onto that disk",
             self.comes(e, part, !gets.is_empty()),
-            places.join(", and ")
+            self.hidden_places(at)
         );
         self.covered_coded(e, "covered", text)
     }

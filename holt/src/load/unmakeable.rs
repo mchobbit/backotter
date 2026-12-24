@@ -108,7 +108,7 @@ fn clear_mbr(d: &Value) -> Option<String> {
 
 /// Why `write-table` can't put the table of the disk D of V on a disk of
 /// SIZE bytes, for another reason than `why`, and what to do then.
-fn misfit(v: &Value, d: &Value, size: u64) -> Option<(String, String)> {
+pub(crate) fn misfit(v: &Value, d: &Value, size: u64) -> Option<(String, String)> {
     Family::of_layout(v).filter(|_| !crate::rawpart::unmapped_kind(d))?;
     let kind = d.at(&["partition_table", "type"]).and_then(Value::as_str);
     kind.filter(|k| matches!(*k, "gpt" | "dos" | "mbr"))?;

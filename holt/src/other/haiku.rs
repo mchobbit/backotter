@@ -1254,11 +1254,17 @@ mod tests {
                 // (With one of the dump's gone, --through writes the table,
                 // for which it needs --erase.)
                 if args.starts_with("--only") {
-                    let way = "with --only partition --erase /dev/sdq ";
-                    assert!(
-                        err.contains(why) && err.contains(way),
-                        "{what}, {args}: {err}"
-                    );
+                    let said = err.lines().find(|l| l.contains(why)).unwrap_or("");
+                    let erase = "with --only partition --erase /dev/sdq ";
+                    let way = match what {
+                        "a new one before Haiku, on an MBR" => {
+                            "undo the change to the table there, or dump and back up again"
+                        }
+                        "one past the disk's end" => "to this disk: use a disk of at least ",
+                        _ => erase,
+                    };
+                    assert!(said.contains(way), "{what}, {args}: {err}");
+                    assert_eq!(said.contains(erase), way == erase, "{what}: {said}");
                 }
             }
             for args in ["--only status", "--only close"] {

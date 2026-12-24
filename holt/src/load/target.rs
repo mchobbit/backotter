@@ -1563,10 +1563,20 @@ fn kept_table_problems(
         } else {
             continue;
         };
+        // (Not --erase where load can't write that table.)
+        let unfit = (layout.device(src))
+            .and_then(|v| super::unmakeable::misfit(&layout.v, v, t.b.size_bytes));
+        let way = if d.parts.iter().any(|p| p.extended || p.logical) {
+            "load can't write the dump's table, which has an extended partition, on Haiku: undo the change to the table there, or dump and back up again".to_string()
+        } else if let Some((_, way)) = unfit {
+            format!("load can't write the dump's table to this disk: {way}")
+        } else {
+            format!("write the dump's table there first with --only partition --erase /dev/{tgt} (which loses what is on that disk now), then run the stages after it")
+        };
         out.push(
             Problem::new(
                 ProblemCode::Other,
-                format!("{src} -> /dev/{tgt}: {why}, and this run leaves the table as it is, so it could format or mount a wrong partition: write the dump's table there first with --only partition --erase /dev/{tgt} (which loses what is on that disk now), then run the stages after it"),
+                format!("{src} -> /dev/{tgt}: {why}, and this run leaves the table as it is, so it could format or mount a wrong partition: {way}"),
             )
             .with("disk", src)
             .with("target", tgt),

@@ -1740,7 +1740,7 @@ impl Builder<'_> {
                     RawUnder::Inactive(g, lvs) => format!("(none of volume group {g}'s LVs on it ({}) was active when the dump was made, so the dump couldn't tell that the group uses {vg}/{lv}: activate them and dump again)", lvs.join(", ")),
                     RawUnder::Unused(g) => format!("(no LV of volume group {g} has extents on it, so no dump can tell that the group uses {vg}/{lv}, and a dump again gives the same: take it out of the group (vgreduce) before the dump)"),
                     RawUnder::Unmounted => format!("(nothing mounted the btrfs when the dump was made, so the dump couldn't tell that it uses {vg}/{lv}: mount it and dump again)"),
-                    RawUnder::Zfs => format!("(ZFS shows nothing on a pool's members, so the dump can't tell that the pool uses {vg}/{lv}, and a dump again gives the same: bko-holt load can't restore this pool)"),
+                    RawUnder::Zfs => format!("(ZFS shows nothing on a pool's members, so a dump takes {vg}/{lv} raw even with a pool on it, and a dump of the unchanged system gives the same: the dump's warning says what to change first; an older dump has no such warning: usually, remove the thin snapshots of the LV the pool is on (lvremove), if nothing needs them, then dump and back up again)"),
                 };
                 if missing {
                     let text = format!(

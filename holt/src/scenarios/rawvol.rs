@@ -3125,7 +3125,7 @@ fn a_missing_image_under_what_load_makes_is_refused_either_way() {
         ),
         "ZFS pool tank",
         &format!(
-            "nothing else gives its content back (ZFS shows nothing on a pool's members, so the dump can't tell that the pool uses {full}, and a dump again gives the same: bko-holt load can't restore this pool)"
+            "nothing else gives its content back (ZFS shows nothing on a pool's members, so a dump takes {full} raw even with a pool on it, and a dump of the unchanged system gives the same: the dump's warning says what to change first; an older dump has no such warning: usually, remove the thin snapshots of the LV the pool is on (lvremove), if nothing needs them, then dump and back up again)"
         ),
     );
     let btrfs = |other: &str, mounted: bool| {
@@ -3468,7 +3468,7 @@ fn an_old_dump_with_a_raw_lv_under_open_luks_is_refused() {
     );
     let p = qubes_plan(&zfs).problems;
     let text = format!(
-        "{}(ZFS shows nothing on a pool's members, so the dump can't tell that the pool uses qubes_dom0/{origin}, and a dump again gives the same: bko-holt load can't restore this pool)",
+        "{}(ZFS shows nothing on a pool's members, so a dump takes qubes_dom0/{origin} raw even with a pool on it, and a dump of the unchanged system gives the same: the dump's warning says what to change first; an older dump has no such warning: usually, remove the thin snapshots of the LV the pool is on (lvremove), if nothing needs them, then dump and back up again)",
         head("ZFS pool tank")
     );
     assert!(p.contains(&text), "{p:#?}");
@@ -3637,7 +3637,7 @@ fn no_raw_write_under_an_imported_pool() {
     let b = qubes_plan(&v);
     assert_eq!(steps(&b), (true, true));
     let text = format!(
-        "{full} is a raw volume (the origin of thin snapshots), but load makes ZFS pool tank on it: its image would be written under that while it is open, and what comes back is neither (ZFS shows nothing on a pool's members, so the dump can't tell that the pool uses {full}, and a dump again gives the same: bko-holt load can't restore this pool)"
+        "{full} is a raw volume (the origin of thin snapshots), but load makes ZFS pool tank on it: its image would be written under that while it is open, and what comes back is neither (ZFS shows nothing on a pool's members, so a dump takes {full} raw even with a pool on it, and a dump of the unchanged system gives the same: the dump's warning says what to change first; an older dump has no such warning: usually, remove the thin snapshots of the LV the pool is on (lvremove), if nothing needs them, then dump and back up again)"
     );
     assert_eq!(b.problems, [text.as_str()]);
     // With the image in the backup, and without it.

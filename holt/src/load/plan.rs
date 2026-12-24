@@ -6,7 +6,7 @@ use super::commands::{self, Built};
 use super::layout::Layout;
 use super::target::{self, Mapping};
 use super::{EXIT_OK, EXIT_PLAN_PROBLEMS, Options, Stage};
-use crate::redact::address;
+use crate::redact::{address, scrub_mount_lines, with_items};
 use crate::sys::Sys;
 
 /// Where `plan` looks for the programs the stages run.  Haiku's own come
@@ -687,11 +687,14 @@ pub fn repo_redacted(repo: &str) -> String {
 /// load.log line, a command as `Cmd::shell` writes it, an archiver's
 /// stderr: ext-audit 006), and for a password with a `/` in it, by which
 /// what is before that can't be a port (`redact::address`, review of QA
-/// 30).  In text a URL ends, as `url_end` says, at its closing quote when
+/// 30).  It is for the text of others: load hides the password of an
+/// address it knows before that goes into a line (`address::shown`).  In
+/// text a URL ends, as `url_end` says, at its closing quote when
 /// its word opens with one (`{:?}`'s and Go's `%q`'s `"`, a shell's `'`),
 /// else at white space or `"`: a password typed with a space or a quote in
 /// it (rustic-bko takes one, percent-encoding it) is redacted whole where
-/// it is quoted.  What Go says of a part of it goes too
+/// it is quoted, and elsewhere with all that may be a part of it
+/// (`last_at`).  What Go says of a part of it goes too
 /// (`wrong_url_parts`).  TEXT with no such URL is given back as it is.
 pub fn text_repo_redacted(text: &str) -> std::borrow::Cow<'_, str> {
     urls_redacted(text, false)
@@ -705,7 +708,7 @@ pub fn text_repo_redacted_all(text: &str) -> std::borrow::Cow<'_, str> {
 }
 
 fn urls_redacted(text: &str, all: bool) -> std::borrow::Cow<'_, str> {
-    let urls = address::redacted(text, url_passwords(text, all));
+    let urls = address::redacted(text, url_passwords(text, Vec::new(), &mut [], Some(all)));
     match wrong_url_parts(&urls) {
         Some(t) => std::borrow::Cow::Owned(t),
         None => urls,
@@ -713,9 +716,18 @@ fn urls_redacted(text: &str, all: bool) -> std::borrow::Cow<'_, str> {
 }
 
 /// Where in TEXT the passwords of the URLs in it are: of each, as an
-/// archiver reads it, and what else may be its password (`url_password`).
-pub(crate) fn url_passwords(text: &str, all: bool) -> Vec<(usize, usize)> {
-    let mut spans = Vec::new();
+/// archiver reads it, and what else may be its password (`url_password`),
+/// unless ALL is None.  With them those known already: READ, which an
+/// archiver reads too, and KNOWN, which may be one (`with_items`); and what
+/// it took for a server of one (`address::asked_for`).
+pub(crate) fn url_passwords(
+    text: &str,
+    read: Vec<(usize, usize)>,
+    known: &mut [(usize, usize)],
+    all: Option<bool>,
+) -> Vec<(usize, usize)> {
+    let mut spans = read;
+    let mut more = Vec::new();
     // The next `://` is looked for from AT.
     let mut at = 0;
     while let Some(i) = text[at..].find("://") {
@@ -729,17 +741,22 @@ pub(crate) fn url_passwords(text: &str, all: bool) -> Vec<(usize, usize)> {
         // is looked at too.
         at = written.map_or(start, |(_, e)| e);
         spans.extend(written);
-        spans.extend(url_password(text, sep, opener, at..end, all));
+        more.extend(all.and_then(|all| url_password(text, sep, opener, at..end, all)));
     }
+    with_items(text, &spans, &mut more, true);
+    with_items(text, &spans, known, false);
+    spans.extend(more);
+    spans.extend_from_slice(known);
+    spans.extend(address::asked_for(text, &spans));
     spans
 }
 
 /// Where in TEXT the password may be of the URL whose `://` is at SEP and
 /// whose word, from OPENER on, ends with REST, what is after its password
 /// as an archiver reads it: as `redact::address` has it, the longest it
-/// may be if ALL.  With a space in it and no quotes around the URL it goes
-/// on to the next `@` in its line, if what is before the space can't be a
-/// port and what is between them is no sentence's and no command's.
+/// may be if ALL.  One with a space in it, no quotes around the URL, goes
+/// on after that (`last_at`), if the URL has a password or what can't be a
+/// port.
 fn url_password(
     text: &str,
     sep: usize,
@@ -768,9 +785,13 @@ fn url_password(
         return None;
     }
     if let Some((a, e)) = address::password(url, all) {
-        return Some((start + a, start + e));
+        // Not after a port and a folder, nor after one redacted before.
+        let goes_on =
+            opener.is_none() && address::password(url, false).is_some() && &url[a..e] != "REDACTED";
+        let last = last_at(text, sep, end).filter(|_| goes_on);
+        return Some((start + a, last.unwrap_or(start + e)));
     }
-    let pw = address::not_a_port(url).filter(|_| opener.is_none() && (all || server == url))?;
+    let pw = address::not_a_port(url).filter(|_| opener.is_none())?;
     // Digits and what a text goes on with, `HOST:PORT` in a usage text, and
     // a password redacted before.
     let port = &server[pw..];
@@ -782,11 +803,38 @@ fn url_password(
     {
         return None;
     }
-    let line = text[end..].split(['\n', '"']).next()?;
-    let next = line.split("://").next()?.find('@')?;
-    let server = line[next + 1..].starts_with(|c: char| c.is_alphanumeric() || c == '[');
-    (server && !url.ends_with([':', ',', ';', '.']) && !line[..next].contains(" -"))
-        .then_some((start + pw, end + next))
+    Some((start + pw, last_at(text, sep, end)?))
+}
+
+/// Where in TEXT the password may end of the URL whose `://` is at SEP and
+/// whose word ends at END, if there is a space in it: its end can't be told,
+/// so at the last `@` in the line that a server may be after, but before
+/// what can't be the password's: a JSON string's end, the next URL and, in
+/// a command's line, the next flag.  None in a mount's line, whose options
+/// are hidden by all of its fields.
+fn last_at(text: &str, sep: usize, end: usize) -> Option<usize> {
+    let from = text[..sep].rfind('\n').map_or(0, |k| k + 1);
+    let line = text[from..].split('\n').next()?;
+    let mut rest = line.get(end - from..)?;
+    let closes = |s: &str| s.is_empty() || s.starts_with([',', ':', ']', '}']);
+    let mut quotes = rest.match_indices('"').map(|(k, _)| k);
+    rest = &rest[..quotes
+        .find(|&k| closes(&rest[k + 1..]))
+        .unwrap_or(rest.len())];
+    rest = &rest[..address::next_in(rest).unwrap_or(rest.len())];
+    let flag = |s: &str| {
+        let s = s.strip_prefix('-');
+        s.is_some_and(|s| s.starts_with(|c: char| c == '-' || c.is_alphanumeric()))
+    };
+    if text[from..sep].split_whitespace().any(flag) {
+        let mut flags = rest.match_indices(" -").map(|(k, _)| k);
+        rest = &rest[..flags.find(|&k| flag(&rest[k + 1..])).unwrap_or(rest.len())];
+    }
+    let server = |s: &str| s.starts_with(|c: char| c.is_alphanumeric() || c == '[');
+    let mut ats = rest.match_indices('@').map(|(k, _)| k).rev();
+    let last = end + ats.find(|&k| server(&rest[k + 1..]))?;
+    let mount = matches!(scrub_mount_lines(line), std::borrow::Cow::Owned(_));
+    (!mount).then_some(last)
 }
 
 /// TEXT with what Go's url.Parse says is wrong in a URL as `REDACTED`
@@ -850,7 +898,7 @@ fn wrong_url_parts(text: &str) -> Option<String> {
 /// The quote the word of the URL whose `://` is at SEP opens with, and
 /// where: the nearest `"` or `'` before SEP, after FROM, the last URL's
 /// end, with no white space between.
-fn url_opener(text: &str, from: usize, sep: usize) -> Option<(usize, char)> {
+pub(crate) fn url_opener(text: &str, from: usize, sep: usize) -> Option<(usize, char)> {
     text[from..sep]
         .char_indices()
         .map(|(i, c)| (from + i, c))
@@ -867,7 +915,7 @@ fn url_opener(text: &str, from: usize, sep: usize) -> Option<(usize, char)> {
 /// - `'` (`shell_quote`): at the first `'` that doesn't begin `'\''` (in
 ///   a JSON string `'\\''`), the shell's quote inside a quoted word.
 /// - none: at white space or `"`.
-fn url_end(text: &str, opener: Option<(usize, char)>, start: usize) -> usize {
+pub(crate) fn url_end(text: &str, opener: Option<(usize, char)>, start: usize) -> usize {
     let b = text.as_bytes();
     let backslashes = |k: usize| b[..k].iter().rev().take_while(|&&c| c == b'\\').count();
     // The length of the shell's `'\''` at E (`'\\''` in a JSON string),
@@ -899,6 +947,19 @@ fn url_end(text: &str, opener: Option<(usize, char)>, start: usize) -> usize {
 /// (`repo_redacted)`: a --json run's `args` and its last-load.json.
 pub fn args_redacted(args: &[String]) -> Vec<String> {
     args.iter().map(|a| repo_redacted(a)).collect()
+}
+
+/// ARGS as the log's first line and a document's `args` have them: --repo's
+/// value with its password hidden by itself (`address::shown`), whatever is
+/// in it.
+pub(crate) fn args_shown(args: &[String]) -> Vec<String> {
+    let mut args = args.to_vec();
+    for i in 1..args.len() {
+        if args[i - 1] == "--repo" {
+            args[i] = address::shown(&args[i]);
+        }
+    }
+    args
 }
 
 /// The first of the key-file checks PATH fails (holt-json.md, "Secrets"
@@ -2749,6 +2810,13 @@ mod tests {
             args_redacted(&a),
             ["l", "--repo", "rest:https://me:REDACTED@nas/r", "--json"]
         );
+        // As a line shows them, --repo's whatever it is, and nothing else.
+        let a = ["l@me:x@y", "--repo", "rest:me:p w@nas/r", "--json"].map(String::from);
+        assert_eq!(
+            args_shown(&a),
+            ["l@me:x@y", "--repo", "rest:me:REDACTED@nas/r", "--json"]
+        );
+        assert_eq!(args_shown(&["--repo".to_string()]), ["--repo"]);
     }
 
     /// Every URL in a text has its password redacted, not only the first
@@ -2932,9 +3000,68 @@ mod tests {
                 "https://u:REDACTED@s/x@h/r http://u@h/a@b",
                 "https://u:REDACTED@h/r http://u@h/a@b",
             ),
+            // What the archiver took for its server.
+            (
+                "\"https://u:***@s/x@h/r\": lookup s: no such host, lookup st, lookup h",
+                "\"https://u:REDACTED@s/x@h/r\": lookup s: no such host, lookup st, lookup h",
+                "\"https://u:REDACTED@h/r\": lookup REDACTED: no such host, lookup st, lookup h",
+            ),
         ] {
             assert_eq!(text_repo_redacted(t), want);
             assert_eq!(text_repo_redacted_all(t), all);
+        }
+    }
+
+    /// A password with a space in it, no quotes around its URL (third
+    /// review of QA 30): redacted to the last `@` that may end it, whatever
+    /// is before the space, but not into the next flag, URL or JSON string,
+    /// nor in a mount's options; and to the end of a `pass=` item's value
+    /// in it.
+    #[test]
+    fn text_repo_redacted_password_with_a_space() {
+        let json = |t: &str| crate::json::Value::Str(t.into()).compact();
+        for (t, want) in [
+            (
+                "Fatal: unable to open rest:https://u:my p@ss w0rd@nas:8000/r: no such host",
+                "Fatal: unable to open rest:https://u:REDACTED@nas:8000/r: no such host",
+            ),
+            (
+                "The backend at `https://u:my p@ss w0rd@nas:8000/r`. Please check",
+                "The backend at `https://u:REDACTED@nas:8000/r`. Please check",
+            ),
+            (
+                "at https://u:p@ss w0rd@nas/r: no, https://u:p/a@ss w@nas: no",
+                "at https://u:REDACTED@nas/r: no, https://u:REDACTED@nas: no",
+            ),
+            (
+                "at https://u:a - b, c: \"d@e\" f@nas/r: no",
+                "at https://u:REDACTED@nas/r: no",
+            ),
+            (
+                "at https://nas:80x/r?pass=a@b c: no",
+                "at https://nas:REDACTED c: no",
+            ),
+            (
+                "restic-bko -r https://u:a b@nas/r -p /root/me@home",
+                "restic-bko -r https://u:REDACTED@nas/r -p /root/me@home",
+            ),
+            (
+                "https://u:a@nas/r /mnt davfs rw,uid=me@home 0 0",
+                "https://u:REDACTED@nas/r /mnt davfs rw,uid=me@home 0 0",
+            ),
+        ] {
+            for (t, want) in [(t.to_string(), want.to_string()), (json(t), json(want))] {
+                assert_eq!(text_repo_redacted(&t), want, "{t}");
+                assert_eq!(text_repo_redacted(&want), want);
+            }
+        }
+        for t in [
+            "rustic-bko --repository https://nas:80OO/r --password-file /root/me@home check",
+            "# latest of rest:https://u:REDACTED@nas:8000/r, for me@home",
+            "https://nas:80OO/r is not for me @ home",
+            "{\"text\":\"no https://nas:80OO/r\",\"by\":\"me@home\"}",
+        ] {
+            assert_eq!(text_repo_redacted(t), t);
         }
     }
 

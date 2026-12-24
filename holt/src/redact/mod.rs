@@ -45,6 +45,7 @@ pub use scrub::{
     MOUNT_OPTIONS_MARK, PASSWORD_MARK, RECOVERY_KEY_MARK, scrub_passwords, scrub_recovery_keys,
     scrub_value,
 };
+pub(crate) use scrub::{scrub_mount_lines, with_items};
 pub use tables::{STRIP_MIN, is_b64_key, is_blob_key};
 
 use spans::{is_alnum, is_hex};
@@ -147,7 +148,7 @@ enum Edge {
 
 /// Where an archiver and ssh say which server they ask for: the login name
 /// where a password is taken for a port (`https://zelda:12/34@hyrule`).
-const ASKED: [&str; 3] = ["lookup ", "to host ", "hostname "];
+const ASKED: [&str; 4] = ["lookup ", "to host ", "hostname ", "address "];
 
 impl Edge {
     fn fits(self, b: &[u8], i: usize, len: usize) -> bool {

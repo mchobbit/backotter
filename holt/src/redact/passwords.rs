@@ -3,16 +3,35 @@ use std::borrow::Cow;
 use super::ASKED;
 use super::address::{begins_in, redacted};
 use super::scrub::PASSWORD_MARK;
-use crate::load::plan::{text_repo_redacted, url_passwords};
+use crate::load::plan::{text_repo_redacted, url_end, url_opener, url_passwords};
 
 /// The repositories' addresses that hold a password, by which a bug report
 /// finds it in a text however it is written there (quoted, escaped, over
 /// two lines): after its login name and before its server, and what an
 /// archiver took for a server.  Never replaced as a word, like a name: one
 /// that is a word of the report's too would be told by where that is
-/// missing.
+/// missing.  Nor has it always those: it is found too in the address as it
+/// was given, whatever that says, and after an option's name.
 #[derive(Clone, Debug, Default)]
-pub struct Passwords(Vec<Address>);
+pub struct Passwords(Vec<Address>, Vec<Given>);
+
+/// A password by what is around it where it was given: an address, or a
+/// remote's option in one (`rclone::smb,pass=...:castle`).
+#[derive(Clone, Debug, PartialEq)]
+struct Given {
+    /// What is before it: the address up to it, or the option's name.
+    before: String,
+    /// It, and all its words as one, in every form (`Address::letters`).
+    forms: Vec<String>,
+    letters: Vec<String>,
+    /// What is after it, as far as every text has that alike, and whether
+    /// a quote is between them.
+    after: String,
+    quoted: bool,
+    /// Whether the run's record has `REDACTED` for it, with nothing after.
+    recorded_last: bool,
+    reach: usize,
+}
 
 #[derive(Clone, Debug, PartialEq)]
 struct Address {
@@ -32,12 +51,22 @@ struct Address {
     words: Vec<String>,
     /// All its words as one, in every form; none if it isn't known.
     letters: Vec<String>,
+    /// Whether it is known to have no line break.
+    one_line: bool,
     /// Whether it is only the part that an archiver took for the server and
     /// the folder (`address::taken_for_server`): it has no login name before
     /// it, but what a server has.
     part: bool,
     /// How far in a text such a password may go.
     reach: usize,
+}
+
+/// What is there of a password that a rule has hidden.
+const HIDDEN: [&str; 2] = ["REDACTED", PASSWORD_MARK];
+
+/// Whether PASSWORD is all there, no rule having hidden any of it.
+fn is_known(password: &str) -> bool {
+    !HIDDEN.iter().any(|h| password.contains(h))
 }
 
 /// Where a login name stands with a `:` after it.
@@ -112,7 +141,7 @@ impl Passwords {
             .collect();
         users.extend(ends);
         let typed = password.first().map_or("", String::as_str);
-        let known = !typed.starts_with("REDACTED");
+        let known = is_known(typed);
         let mut starts = Vec::new();
         if known {
             let end = typed.find(|c: char| c.is_whitespace() || "/#?".contains(c));
@@ -132,11 +161,39 @@ impl Passwords {
             starts,
             words: forms().filter(|_| broken).map(first).collect(),
             letters: forms().map(|p| words(p).collect()).collect(),
+            one_line: known && !typed.contains('\n'),
             reach: if known { 8 * typed.len() + 64 } else { 256 },
             part,
         };
         if !self.0.contains(&a) {
             self.0.push(a);
+        }
+    }
+
+    /// The PASSWORD, in every form a text may have, by what was given
+    /// BEFORE it and AFTER it; but not one that `scrub_passwords` ended, as
+    /// that takes what was after it too.
+    pub fn add_given(&mut self, before: &str, password: &[String], after: &str) {
+        let typed = password.first().map_or("", String::as_str);
+        if after.is_empty() && typed.ends_with(PASSWORD_MARK) {
+            return;
+        }
+        let known = is_known(typed);
+        let quoted = after.starts_with(['"', '\'']);
+        let after = after.trim_start_matches(['"', '\'']);
+        let alike = after.find(|c: char| !c.is_ascii_graphic() || "\"'\\%".contains(c));
+        let forms: Vec<String> = password.iter().filter(|_| known).cloned().collect();
+        let given = Given {
+            before: before.to_string(),
+            letters: forms.iter().map(|p| words(p).collect()).collect(),
+            forms,
+            after: after[..alike.unwrap_or(after.len())].to_string(),
+            quoted,
+            recorded_last: typed == "REDACTED" && after.is_empty(),
+            reach: if known { 8 * typed.len() + 64 } else { 256 },
+        };
+        if !before.is_empty() && !self.1.contains(&given) {
+            self.1.push(given);
         }
     }
 
@@ -146,9 +203,9 @@ impl Passwords {
         redacted(s, self.places(s))
     }
 
-    /// Where in S those are.  With one, also what the rule for every URL
-    /// hides in S (`text_repo_redacted`): it may not find that any more in
-    /// what is left.
+    /// Where in S those are.  With one, also what an archiver reads as one
+    /// in every URL in S: the rule for those (`text_repo_redacted`) may not
+    /// find it any more in what is left.
     pub fn places(&self, s: &str) -> Vec<(usize, usize)> {
         let mut spans = Vec::new();
         if !self.0.is_empty() {
@@ -157,8 +214,9 @@ impl Passwords {
                 spans.extend(ends.map(|e| (from, e)));
             }
         }
+        spans.extend(self.1.iter().flat_map(|g| g.places(s)));
         if !spans.is_empty() {
-            spans.extend(url_passwords(s, false));
+            spans = url_passwords(s, Vec::new(), &mut spans, None);
         }
         spans
     }
@@ -175,6 +233,111 @@ impl Passwords {
     pub fn hide_all(&self, s: &str) -> String {
         self.hide_starts(&text_repo_redacted(&self.hide(s)))
             .into_owned()
+    }
+}
+
+impl Given {
+    /// Where in S the password is, each time what is before it is there.
+    fn places(&self, s: &str) -> Vec<(usize, usize)> {
+        let quotes = ['"', '\'', '\\'];
+        let mut spans = Vec::new();
+        for (k, before) in s.match_indices(&self.before) {
+            let rest = &s[k + before.len()..];
+            let as_given = |p: &&String| {
+                let after = rest
+                    .strip_prefix(p.as_str())
+                    .map(|s| s.trim_start_matches(quotes));
+                after.is_some_and(|after| after.starts_with(&self.after))
+            };
+            if let Some(password) = self.forms.iter().find(as_given) {
+                let from = s.len() - rest.len();
+                spans.push((from, from + password.len()));
+                continue;
+            }
+            // Its last sign may be a quote, but for its own quotes.
+            let quoted = self.quoted || rest.starts_with(quotes);
+            let rest = rest.trim_start_matches(quotes);
+            let mut value = &rest[..self.end(rest).unwrap_or(0)];
+            if quoted {
+                value = value.trim_end_matches(quotes);
+            }
+            if !HIDDEN.contains(&value) {
+                let from = s.len() - rest.len();
+                spans.push((from, from + value.len()));
+            }
+        }
+        spans.retain(|(from, to)| to > from);
+        spans
+    }
+
+    /// Where the password ends that REST begins with: with the last of its
+    /// words and the signs after it; or, if those aren't there, at what was
+    /// given after it, the last in the line or the quoted text, or else the
+    /// next one.  Not after what was given before it is there again.  Of one
+    /// that is `HIDDEN` already, what is left of it there too (`pass=<password>
+    /// w0rd:castle`: `scrub_passwords` ends it at a space), or all in the
+    /// line, if it is a recorded address's end (`recorded_last`).
+    fn end(&self, rest: &str) -> Option<usize> {
+        let next = rest.find(&self.before).unwrap_or(rest.len());
+        let ends = rest.char_indices().map(|(k, _)| k).chain([rest.len()]);
+        let ends: Vec<usize> = ends.take_while(|&k| k <= next.min(self.reach)).collect();
+        let near = &rest[..*ends.last()?];
+        let first = words(near).next().unwrap_or("");
+        let begins = self.letters.iter().any(|l| l.starts_with(first));
+        let its_end = |said: &String| {
+            let mut ends = self
+                .forms
+                .iter()
+                .flat_map(|p| p.match_indices(is_break).map(|(k, _)| &p[k..]));
+            !said.is_empty() && ends.any(|end| words(end).collect::<String>() == *said)
+        };
+        let whole = |k: &&usize| {
+            let (said, left) = rest.split_at(**k);
+            !left.starts_with(char::is_alphanumeric)
+                && match said.strip_prefix(PASSWORD_MARK) {
+                    Some(said) => its_end(&words(said).collect()),
+                    None => begins && self.letters.contains(&words(said).collect()),
+                }
+        };
+        if let Some(&k) = ends.iter().find(whole) {
+            let word = |c: char| c.is_alphanumeric();
+            let signs = &rest[k..k + rest[k..].find(word).unwrap_or(rest.len() - k)];
+            let after = signs.char_indices().map(|(n, _)| n);
+            let after = after
+                .filter(|_| !self.after.is_empty())
+                .find(|n| rest[k + n..].starts_with(&self.after));
+            let end = signs.find(|c: char| is_break(c) || "@:,/".contains(c));
+            return Some(k + after.or(end).unwrap_or(signs.len()));
+        }
+        let line = ["\n", "\\n", "\""]
+            .iter()
+            .filter_map(|e| near.find(e))
+            .min();
+        let line = line.unwrap_or(near.len());
+        let hidden = HIDDEN.iter().any(|h| rest.starts_with(h));
+        if self.after.is_empty() {
+            let left = rest.strip_prefix(PASSWORD_MARK).unwrap_or("");
+            let more = self.recorded_last && left.starts_with(char::is_whitespace);
+            return (!hidden || more).then_some(line);
+        }
+        let mut afters = ends
+            .iter()
+            .copied()
+            .filter(|&k| rest[k..].starts_with(&self.after));
+        let after = afters.next()?;
+        // One may have a line's end in it, not the lines between two.
+        let lines = ["\n", "\\n"].iter().any(|n| rest[..after].contains(n));
+        let over = lines && rest[..after].matches(is_break).count() > 1;
+        if hidden {
+            let left: String = words(&rest[..after]).skip(1).collect();
+            let its = self.letters.is_empty() || self.letters.iter().any(|l| l.ends_with(&left));
+            // Its own closing quote ends no line.
+            let closed = rest[..after].trim_end_matches(['"', '\'', '\\']).len();
+            let in_line = after < line || self.quoted && closed <= line;
+            return Some(after).filter(|_| its && in_line);
+        }
+        let last = afters.take_while(|&k| k < line).last();
+        last.or(Some(after).filter(|_| !over))
     }
 }
 
@@ -223,11 +386,18 @@ impl Address {
         if rest.starts_with("//") {
             return None;
         }
-        // All of it, however it is quoted.
+        // All of it, however it is quoted, or what a rule for any text left
+        // of it after an `@` in it (a log's `zelda:REDACTED@ss w0rd@hyrule`).
+        let all = |said: &str| {
+            let said: String = words(said).collect();
+            let end = said.strip_prefix("REDACTED").filter(|end| !end.is_empty());
+            let left = |l: &String| end.is_some_and(|end| l.ends_with(end));
+            self.letters.iter().any(|l| *l == said || left(l))
+        };
         let ats = rest.match_indices('@').map(|(k, _)| k);
         let whole = ats
             .take_while(|&k| k <= self.reach && !self.letters.is_empty())
-            .filter(|&k| self.letters.contains(&words(&rest[..k]).collect()))
+            .filter(|&k| all(&rest[..k]))
             .last();
         if let Some(k) = whole {
             return Some(from + k);
@@ -258,18 +428,54 @@ impl Address {
             rest.find(PASSWORD_MARK)
                 .filter(|&k| k > 0 && !self.part && self.may_be(&rest[..k], place))
         };
-        let end = end.or_else(hidden)?;
+        let end = end.or_else(hidden).or_else(|| self.cut(s, from, place))?;
         (&rest[..end] != "REDACTED").then_some(from + end)
+    }
+
+    /// Where the password's start after FROM in S ends, for an archiver
+    /// that takes a `#` in it for the end of the URL it names (`parse
+    /// "https://zelda:p@ss w": invalid ...`): the longest that is one, of
+    /// more than a word if no quote ends it (`starts` has one).  If it isn't
+    /// known, all of what Go can't parse.
+    fn cut(&self, s: &str, from: usize, place: Place) -> Option<usize> {
+        let rest = &s[from..];
+        let opener = url_opener(s, 0, from);
+        let close = opener.map(|_| {
+            let url = &s[from..url_end(s, opener, from)];
+            url.trim_end_matches('\\').len()
+        });
+        if self.letters.is_empty() {
+            let before = s[..opener?.0].trim_end_matches('\\');
+            let wrong = before.ends_with("parse ") && !self.its_port(rest);
+            return close.filter(|&close| wrong && close > 0);
+        }
+        let word = |c: char| c.is_alphanumeric();
+        let ends = rest.char_indices().map(|(k, _)| k).chain([rest.len()]);
+        let ends = ends.filter(|&k| rest[..k].ends_with(word) && !rest[k..].starts_with(word));
+        let is_start = |&k: &usize| {
+            let said: String = words(&rest[..k]).collect();
+            k <= self.reach && self.letters.iter().any(|l| l.starts_with(&said))
+        };
+        let (more, end) = ends.take_while(is_start).enumerate().last()?;
+        let signs = &rest[end..];
+        let signs = &signs[..signs.find(word).unwrap_or(signs.len())];
+        let quoted = close.filter(|&close| close <= end + signs.len());
+        if let Some(close) = quoted.filter(|_| more > 0 || place == Place::Address) {
+            return Some(close.max(end));
+        }
+        let to = signs.find(|c: char| is_break(c) || "@:,/".contains(c));
+        (more > 0).then(|| end + to.unwrap_or(signs.len()))
     }
 
     /// Whether TEXT, after the `:` of the login name at PLACE, may all be
     /// the password.  One word may, for a part that isn't known only one
     /// without the login name.  With white space or a quote in it
     /// (`zelda: not found; epona@hyrule`) it has to start as the password
-    /// does, if that is known.  If not, it may have one, a line's end too,
-    /// or several in one line, unless it starts with a space in a sentence;
-    /// but never another address, nor the port of a login name that is the
-    /// server's too (`https://backup:8000/x: refused`).
+    /// does, if that is known, and to be one line if that is.  If not, it
+    /// may have one, a line's end too, or several in one line, unless it
+    /// starts with a space in a sentence; but never another address, nor the
+    /// port of a login name that is the server's too
+    /// (`https://backup:8000/x: refused`).
     fn may_be(&self, text: &str, place: Place) -> bool {
         let breaks = text.matches(is_break).count();
         if self.part {
@@ -287,18 +493,24 @@ impl Address {
         }
         if !self.starts.is_empty() {
             let first = words(text).next().unwrap_or("");
-            return self.words.iter().any(|w| w == first);
+            let lines = ["\n", "\\n"].iter().any(|n| text.contains(n));
+            return self.words.iter().any(|w| w == first) && !(lines && self.one_line);
         }
+        let begins = matches!(place, Place::Address | Place::Start)
+            || !text.starts_with(char::is_whitespace);
+        !begins_in(text) && !self.its_port(text) && (breaks == 1 || begins && !text.contains('\n'))
+    }
+
+    /// Whether TEXT, after the `:` of the login name, begins with a port of
+    /// the server's, the two having one name.
+    fn its_port(&self, text: &str) -> bool {
         let digits = text.len() - text.trim_start_matches(|c: char| c.is_ascii_digit()).len();
         let port = digits > 0 && !text[digits..].starts_with(char::is_alphanumeric);
         let server = |h: &String| {
             let short = h.split('.').next();
             self.users.iter().any(|u| u == h || short == Some(u))
         };
-        let its_port = port && self.hosts.iter().any(server);
-        let begins = matches!(place, Place::Address | Place::Start)
-            || !text.starts_with(char::is_whitespace);
-        !begins_in(text) && !its_port && (breaks == 1 || begins && !text.contains('\n'))
+        port && self.hosts.iter().any(server)
     }
 
     /// Where in S the password's start is, or what may be it: after the
@@ -328,7 +540,12 @@ impl Address {
                     .starts
                     .iter()
                     .any(|p| !p.is_empty() && rest.starts_with(p.as_str()) && ends(rest, p.len())),
-                0 => rest.starts_with(char::is_alphanumeric) && !rest.starts_with("REDACTED"),
+                0 => {
+                    let not = |c: char| is_break(c) || "/\\~.@:,;)]}>".contains(c);
+                    !rest.is_empty()
+                        && !rest.starts_with(not)
+                        && !HIDDEN.iter().any(|h| rest.starts_with(h))
+                }
                 n => is(&rest[..n]) && ends(rest, n),
             };
             if !may_be
@@ -342,8 +559,17 @@ impl Address {
                 .login(s, from)
                 .is_some_and(|p| known || matches!(p, Place::Address | Place::Asked))
             {
-                let word = rest.find(|c: char| c.is_whitespace() || "\"'`\\".contains(c));
-                spans.push((from, from + word.unwrap_or(rest.len())));
+                // To the quote its word opens with, or one that closes it.
+                let opener = url_opener(s, 0, from).map(|(_, q)| q);
+                let closes = |s: &str| !s.starts_with(|c: char| c.is_alphanumeric() || c == '@');
+                let ends = |&(k, c): &(usize, char)| {
+                    let quote = "\"'`".contains(c);
+                    c.is_whitespace()
+                        || c == '\\'
+                        || quote && opener.map_or_else(|| closes(&rest[k + 1..]), |q| q == c)
+                };
+                let end = rest.char_indices().find(ends);
+                spans.push((from, from + end.map_or(rest.len(), |(k, _)| k)));
             }
         }
         let port = |p: &String| !p.is_empty() && digits(p) == p.len();

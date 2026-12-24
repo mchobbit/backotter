@@ -947,6 +947,7 @@ fn dry_archiver_cmd(c: &Cmd, archiver: &str, stage: &[Cmd], dest: &str) -> Optio
         env: c.env.clone(),
         why: c.why.clone(),
         archiver: true,
+        repo: c.repo.clone(),
         ..Cmd::default()
     })
 }
@@ -1454,7 +1455,7 @@ fn run_core(
             &format!(
                 "==== bko-holt load {} {:?}",
                 env!("CARGO_PKG_VERSION"),
-                std::env::args().collect::<Vec<_>>()
+                plan::args_shown(&std::env::args().collect::<Vec<_>>())
             ),
         );
     }
@@ -4004,6 +4005,12 @@ mod tests {
             .iter()
             .map(ToString::to_string)
             .collect();
+        log_line(&mut log, &format!("==== bko-holt load 1.0 {args:?}"));
+        // One with no `://` as well, hidden by itself (third review of QA 30).
+        let mut args = args;
+        args[4] = "rest:me:a pw@nas/r".into();
+        let args = plan::args_shown(&args);
+        assert_eq!(args[4], "rest:me:REDACTED@nas/r");
         log_line(&mut log, &format!("==== bko-holt load 1.0 {args:?}"));
         let restore = Cmd::new(&[
             "restic-bko",
@@ -7459,6 +7466,7 @@ mod tests {
             .to_vec(),
             env: vec![("RUSTIC_STRICT_EXIT".into(), "true".into())],
             archiver: true,
+            repo: Some("/srv/r".into()),
             ..Cmd::default()
         };
         let globs = Cmd::write_file("/run/bko-holt/restore.globs", "!/b\n!/c/**\n".into());
@@ -7488,7 +7496,7 @@ mod tests {
                 "/run/bko-holt/dry-restore",
             ]
         );
-        assert!(dc.archiver && dc.env == restore.env);
+        assert!(dc.archiver && dc.env == restore.env && dc.repo == restore.repo);
         // The glob file not among the stage's writes: not run.
         assert!(dry_archiver_cmd(&restore, arch, &[restore.clone()], "/d").is_none());
         // Another archiver's name: not run.

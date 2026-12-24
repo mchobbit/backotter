@@ -3,14 +3,24 @@
 //! address, typed right or wrong: load's output (`load::plan`), a run's
 //! record and a bug report (`crate::bugreport`, `Passwords`).
 //!
+//! What bko-holt knows as an address (`--repo`'s value, a record's argument,
+//! a step's) is hidden by itself, before it goes into a line.  Only the text
+//! of others, an archiver's error, is searched for addresses
+//! (`load::plan::text_repo_redacted`): one with a space in its password has
+//! no certain end there, and all that may be a password is hidden.
+//!
 //! ```text
 //! [KIND:]SCHEME://[LOGIN[:PASSWORD]@]SERVER[:PORT][/FOLDER]
 //! [KIND:][LOGIN[:PASSWORD]@]SERVER:FOLDER
+//! KIND:REMOTE:FOLDER, rclone::BACKEND[,OPTION=VALUE...]:FOLDER
 //! ```
 //!
 //! - KIND and SCHEME are all that is before the first `://`, whatever it
 //!   says (`res:https`).  With no `://`, a kind and a scheme we know, a
 //!   colon or a slash after them forgotten (`rest:https/`), or none.
+//! - A remote or a bucket (`NO_LOGIN`) has no login name, password or server,
+//!   and its folder may have an `@` (`rclone:gdrive:me@home`); only an
+//!   option of a remote's may be a password (`pass=`), or a URL with one.
 //! - LOGIN goes to the first `:`.  It has no `/`: `nas/castle:old@home` is
 //!   a server and a folder.
 //! - PASSWORD goes from that `:` to an `@`, and may have any character in
@@ -25,7 +35,8 @@
 //!
 //! - load's output takes an address as an archiver does: the password ends
 //!   at the last `@` before the first `/`, and a port is one.  What can't
-//!   be a port is a password (`zelda:Tr1f/orce@hyrule`), to the last `@`.
+//!   be a port is a password (`zelda:Tr1f/orce@hyrule`), to the last `@`,
+//!   and so is what can't be a server (`zelda:Tr1f@or ce/s@hyrule`).
 //! - The record and a report, which others may read, hide all that may be
 //!   the password: always to the last `@`; and of one with an `@` and then
 //!   a `/` in it also what an archiver took for the server and the folder
@@ -39,7 +50,7 @@
 
 use std::borrow::Cow;
 
-use super::scrub::{Values, scrub_keys};
+use super::scrub::{Values, is_secret_key, scrub_keys, with_items};
 
 /// A repository's address taken apart as it is written, one load or the
 /// archiver refuses too.
@@ -56,13 +67,14 @@ pub(crate) struct Address<'a> {
 }
 
 /// The kinds of repository, and the URLs' schemes, that may be before an
-/// address with no `://`; not `local`, which is a folder's.
-const KINDS: [&str; 8] = [
-    "rest", "s3", "b2", "rclone", "opendal", "swift", "azure", "gs",
-];
+/// address with no `://`.
+const KINDS: [&str; 2] = ["rest", "s3"];
 const SCHEMES: [&str; 8] = [
     "https", "http", "sftp", "ssh", "ftp", "webdav", "webdavs", "dav",
 ];
+/// The kinds of a folder, a remote or a bucket, which no login name is in,
+/// but where a URL is after them.
+const NO_LOGIN: [&str; 7] = ["local", "rclone", "b2", "opendal", "swift", "azure", "gs"];
 
 /// How an address without its kind and scheme is written.
 #[derive(Clone, Copy, PartialEq)]
@@ -115,6 +127,13 @@ fn digits(s: &str) -> bool {
     s.bytes().all(|b| b.is_ascii_digit())
 }
 
+/// Whether S can be a server, its port with it.
+fn is_server(s: &str) -> bool {
+    let (host, port) = s.rsplit_once(':').unwrap_or((s, ""));
+    let name = |c: char| c.is_alphanumeric() || "-._%".contains(c);
+    has_v6(s) || digits(port) && !host.is_empty() && host.chars().all(name)
+}
+
 /// REST, an address without its kind and scheme, up to the value of a
 /// `password=` or the like in its query.
 fn before_secret(rest: &str) -> &str {
@@ -138,7 +157,11 @@ fn span(rest: &str, form: Form) -> Option<Span> {
     let written = rest[from..first].rfind('@').map(|k| from + k);
     let server = &rest[rest[..first].rfind('@').map_or(0, |k| k + 1)..first];
     let v6 = written.is_none() && has_v6(server);
-    let right = written.is_some() || v6 || form == Form::Sftp || digits(&rest[from..first]);
+    let right = match written {
+        Some(_) => is_server(server),
+        None => v6 || digits(&rest[from..first]),
+    };
+    let right = right || form == Form::Sftp;
     let end = if right {
         before_secret(rest).len()
     } else {
@@ -170,12 +193,34 @@ pub(crate) fn password(rest: &str, longest: bool) -> Option<(usize, usize)> {
 
 /// Where in REPO its password may be: in each of its `addresses`.
 pub(crate) fn passwords(repo: &str) -> Vec<(usize, usize)> {
+    places(repo, &addresses(repo))
+}
+
+/// Where in REPO the passwords are of ALL, some of its `addresses`.
+fn places(repo: &str, all: &[Address<'_>]) -> Vec<(usize, usize)> {
     let place = |p: &str| {
         let from = p.as_ptr() as usize - repo.as_ptr() as usize;
         (from, from + p.len())
     };
-    let all = addresses(repo);
     all.iter().filter_map(|a| a.password).map(place).collect()
+}
+
+/// REPO, an address by itself, as load's own lines have it: with its
+/// password as `REDACTED`, the one an archiver reads in it, or, where none
+/// can, all that may be one (the last of its `addresses`); and with what
+/// load refuses as one.
+pub(crate) fn shown(repo: &str) -> String {
+    let all = addresses(repo);
+    let first = if no_login(repo).is_some() {
+        0
+    } else {
+        all.len().saturating_sub(1)
+    };
+    let mut spans = places(repo, &all[first..]);
+    let refused: Vec<_> = refused(repo).into_iter().collect();
+    with_items(repo, &refused, &mut spans, false);
+    spans.extend(refused);
+    redacted(repo, spans).into_owned()
 }
 
 /// Where in ARG, an argument, load's refusal finds a password, whatever is
@@ -194,22 +239,55 @@ pub(crate) fn taken_for_server(password: &str) -> Option<&str> {
     Some(&password[server.rfind('@')? + 1..])
 }
 
-/// TEXT with each of SPANS (from, to) in it as `REDACTED`, those that meet
-/// as one.
-pub(crate) fn redacted(text: &str, mut spans: Vec<(usize, usize)>) -> Cow<'_, str> {
+/// Where in TEXT an archiver asks for such a server (`ASKED`: `lookup ss:
+/// no such host`), of a password in one of SPANS of TEXT (`p@ss/w0rd`).
+pub(crate) fn asked_for(text: &str, spans: &[(usize, usize)]) -> Vec<(usize, usize)> {
+    let mut servers = Vec::new();
+    for &(from, to) in spans {
+        let part = taken_for_server(&text[from..to]).unwrap_or("");
+        let server = part.split([':', '/', '?', '#']).next().unwrap_or("");
+        if !server.is_empty() && !servers.contains(&server) {
+            servers.push(server);
+        }
+    }
+    let mut all = Vec::new();
+    for server in servers {
+        for (k, asked) in super::ASKED.iter().flat_map(|w| text.match_indices(w)) {
+            let from = k + asked.len();
+            let after = text[from..].strip_prefix(server);
+            if after.is_some_and(|s| !s.starts_with(char::is_alphanumeric)) {
+                all.push((from, from + server.len()));
+            }
+        }
+    }
+    all
+}
+
+/// SPANS (from, to) in their order, those that meet as one.
+pub(crate) fn joined(mut spans: Vec<(usize, usize)>) -> Vec<(usize, usize)> {
     spans.sort_unstable();
+    let mut all: Vec<(usize, usize)> = Vec::new();
+    for (from, to) in spans {
+        match all.last_mut().filter(|last| from <= last.1) {
+            Some(last) => last.1 = to.max(last.1),
+            None => all.push((from, to)),
+        }
+    }
+    all
+}
+
+/// TEXT with each of SPANS in it as `REDACTED` (`joined`).
+pub(crate) fn redacted(text: &str, spans: Vec<(usize, usize)>) -> Cow<'_, str> {
+    if spans.is_empty() {
+        return Cow::Borrowed(text);
+    }
     let mut out = String::new();
     // TEXT's bytes before DONE are in OUT.
     let mut done = 0;
-    for (from, to) in spans {
-        if out.is_empty() || from > done {
-            out.push_str(&text[done..from]);
-            out.push_str("REDACTED");
-        }
-        done = done.max(to);
-    }
-    if out.is_empty() {
-        return Cow::Borrowed(text);
+    for (from, to) in joined(spans) {
+        out.push_str(&text[done..from]);
+        out.push_str("REDACTED");
+        done = to;
     }
     Cow::Owned(out + &text[done..])
 }
@@ -223,7 +301,13 @@ pub(crate) fn is_hidden(repo: &str) -> bool {
 
 /// Whether an address begins in TEXT, by a scheme we know and its `://`.
 pub(crate) fn begins_in(text: &str) -> bool {
-    text.match_indices("://").any(|(k, _)| {
+    next_in(text).is_some()
+}
+
+/// Where in TEXT the `://` of the first such address is.
+pub(crate) fn next_in(text: &str) -> Option<usize> {
+    let mut all = text.match_indices("://").map(|(k, _)| k);
+    all.find(|&k| {
         let before = text[..k].to_ascii_lowercase();
         SCHEMES.iter().any(|s| before.ends_with(s))
     })
@@ -235,11 +319,16 @@ pub(crate) fn not_a_port(rest: &str) -> Option<usize> {
     span(rest, Form::Url).filter(|p| !p.right).map(|p| p.from)
 }
 
-/// REPO's address, one for each way to read it: as an archiver does, unless
-/// it can't, and with each password it may have.  None for one that names
-/// no server.
+/// REPO's address, one for each way to read it, the last as load's own
+/// lines do (`shown`): with each password it may have, and as an archiver
+/// does, unless it can't.  None for one that names no server; of a remote or
+/// a bucket (`no_login`), one for each password among its options.
 pub(crate) fn addresses(repo: &str) -> Vec<Address<'_>> {
     let repo = repo.trim_start();
+    if let Some(remote) = no_login(repo) {
+        let read = |(name, value)| option_addresses(name, value);
+        return options(remote).into_iter().flat_map(read).collect();
+    }
     let known = |w: &str| {
         let w = w.trim().to_ascii_lowercase();
         KINDS.contains(&w.as_str()) || SCHEMES.contains(&w.as_str())
@@ -264,6 +353,105 @@ pub(crate) fn addresses(repo: &str) -> Vec<Address<'_>> {
     all
 }
 
+/// What is after REPO's kind, if that is a `NO_LOGIN` one and it is no URL
+/// (`b2:https://...`); or all of an rclone remote's options with no kind.
+pub(crate) fn no_login(repo: &str) -> Option<&str> {
+    let is = |of: &[&str], w: &str| of.contains(&w.trim().to_ascii_lowercase().as_str());
+    let (kind, rest) = repo.split_once(':')?;
+    if kind.is_empty() && !options(repo).is_empty() {
+        return Some(repo);
+    }
+    let scheme = rest
+        .split_once("://")
+        .map(|(s, _)| s.trim_start_matches(':'));
+    (is(&NO_LOGIN, kind) && !scheme.is_some_and(|s| is(&SCHEMES, s))).then_some(rest)
+}
+
+/// The options of REMOTE, one that is made of them (`:sftp,user=zelda:castle`),
+/// each its name and its value.  With no quotes around it a value ends at a
+/// `,` or a `:`, but a person may type one in it: it goes on to the next
+/// option, or to the last `:`, which the folder is after.
+fn options(remote: &str) -> Vec<(&str, &str)> {
+    // Where the name ends of the option at S's start.
+    let name = |s: &str| {
+        let end = s.find(|c: char| !c.is_ascii_alphanumeric() && c != '_')?;
+        (end > 0 && s[end..].starts_with('=')).then_some(end)
+    };
+    let mut all = Vec::new();
+    let mut at = 0;
+    while let Some(k) = remote[at..].find(',') {
+        at += k + 1;
+        let Some(end) = name(&remote[at..]) else {
+            continue;
+        };
+        let (name_of, value) = (&remote[at..at + end], &remote[at + end + 1..]);
+        let mut quotes = value
+            .match_indices(['"', '\''])
+            .filter(|(_, q)| value.starts_with(q));
+        let ends = |s: &str| s.is_empty() || s.starts_with([',', ':']);
+        let quoted = quotes.find(|&(k, _)| k > 0 && ends(&value[k + 1..]));
+        let value = if let Some((k, _)) = quoted {
+            &value[1..k]
+        } else {
+            let mut commas = value.match_indices(',').map(|(k, _)| k);
+            let next = commas.find(|&k| name(&value[k + 1..]).is_some());
+            let folder = || value.rfind(':').filter(|&k| !value[k..].contains('@'));
+            &value[..next.or_else(folder).unwrap_or(value.len())]
+        };
+        all.push((name_of, value));
+        at = value.as_ptr() as usize - remote.as_ptr() as usize + value.len();
+    }
+    all
+}
+
+/// Whether NAME is that of an option whose value is a password (`pass`,
+/// `key_file_pass`).
+fn is_secret(name: &str) -> bool {
+    name.rsplit('_').next().is_some_and(is_secret_key)
+}
+
+/// Whether REPO may be only the start of an address, cut by a shell at a
+/// space in its password: that is what it ends with, or may be.
+pub(crate) fn may_go_on(repo: &str) -> bool {
+    let cut = |(_, _, after): &(&str, &str, &str)| after.is_empty();
+    let mut places = passwords(&format!("{repo}@x:")).into_iter();
+    option_passwords(repo).last().is_some_and(cut) || places.any(|(_, to)| to == repo.len())
+}
+
+/// The passwords among the options of REPO, a remote (`options`): each one's
+/// name, itself, and what REPO has after it.
+pub(crate) fn option_passwords(repo: &str) -> Vec<(&str, &str, &str)> {
+    let remote = no_login(repo.trim_start()).unwrap_or("");
+    let mut all = Vec::new();
+    for (name, value) in options(remote) {
+        if is_secret(name) && !value.is_empty() {
+            let end = value.as_ptr() as usize - remote.as_ptr() as usize + value.len();
+            all.push((name, value, &remote[end..]));
+        }
+    }
+    all
+}
+
+/// The addresses that say the password in a remote's option NAME=VALUE: by
+/// its name (`is_secret`), with no more than that; or a URL's.
+fn option_addresses<'a>(name: &str, value: &'a str) -> Vec<Address<'a>> {
+    if is_secret(name) {
+        let password = Some(value).filter(|v| !v.is_empty());
+        return Vec::from_iter(password.map(|password| Address {
+            user: "",
+            password: Some(password),
+            server: "",
+            port: "",
+            folder: "",
+        }));
+    }
+    let mut all = value
+        .split_once("://")
+        .map_or(Vec::new(), |(_, url)| read(url, Form::Url));
+    all.retain(|a| a.password.is_some());
+    all
+}
+
 /// REST, after an address's `://`, without a slash too many and a scheme
 /// that is there twice.
 fn after_slashes(rest: &str) -> &str {
@@ -285,9 +473,6 @@ fn bare(repo: &str) -> Vec<Address<'_>> {
     let mut server = false;
     if let Some((kind, after)) = repo.split_once(':') {
         let kind = kind.to_ascii_lowercase();
-        if kind == "local" {
-            return Vec::new();
-        }
         if KINDS.contains(&kind.as_str()) {
             server = kind == "rest";
             rest = after;
@@ -333,8 +518,16 @@ fn read(rest: &str, form: Form) -> Vec<Address<'_>> {
         .iter()
         .filter_map(|&k| apart(rest, Some(k), form))
         .collect();
-    if p.right || all.is_empty() {
-        all.extend(written);
+    // What restic takes for a folder in `sftp:zelda:pass@hyrule:castle` has a
+    // password, by the server's `:` after its `@`.
+    let typed = form == Form::Sftp && !rest[p.from..].starts_with('/');
+    let typed = typed && p.later.last().is_some_and(|&k| rest[k..].contains(':'));
+    if let Some(written) = written {
+        if typed {
+            all.insert(0, written);
+        } else if p.right || all.is_empty() {
+            all.push(written);
+        }
     }
     all
 }

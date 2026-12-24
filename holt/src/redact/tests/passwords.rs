@@ -33,6 +33,11 @@ fn a_repositorys_password_where_it_stands() {
             "\"--repo=rest:zelda:Tr1f/0r\", Head https://zelda:Tr1f",
             "\"--repo=rest:zelda:REDACTED\", Head https://zelda:REDACTED",
         ),
+        // An archiver's start of it, and all of it in the next line.
+        (
+            "parse \"https://zelda:Tr1f\": no\nretrying\nat zelda:Tr1f/0r ce@hyrule",
+            "parse \"https://zelda:REDACTED\": no\nretrying\nat zelda:REDACTED@hyrule",
+        ),
         (
             "zelda: not found, griselda:x@hyrule, zelda:x@lake, port 8131",
             "zelda: not found, griselda:x@hyrule, zelda:x@lake, port 8131",
@@ -65,6 +70,141 @@ fn a_repositorys_password_where_it_stands() {
         ),
         "at zelda:REDACTED@hyrule, zelda: https://x@hyrule"
     );
+    // What an older log left of it, where that has a space after an `@`.
+    for (t, want) in [
+        (
+            "at https://zelda:REDACTED@0r ce@hyrule:8000/x: no",
+            "at https://zelda:REDACTED@hyrule:8000/x: no",
+        ),
+        (
+            "at https://zelda:REDACTED@lake for zelda@hyrule",
+            "at https://zelda:REDACTED@lake for zelda@hyrule",
+        ),
+    ] {
+        assert_eq!(hidden("Tr1f@0r ce", t), want);
+    }
+}
+
+/// A password among a remote's options, wherever that option is: to the
+/// last of its words, or, if it isn't known, to what its address has after
+/// it.  Nothing else goes.
+#[test]
+fn a_remotes_password_after_its_name() {
+    let hidden = |password: &str, after: &str, t: &str| {
+        let mut p = Passwords::default();
+        p.add_given("pass=", &[password.to_string()], after);
+        p.hide_all(t)
+    };
+    let password = "Tr1f 0r, ce@x!";
+    for (t, want) in [
+        (
+            "at rclone::smb,pass=Tr1f 0r, ce@x!:castle: no such host",
+            "at rclone::smb,pass=REDACTED:castle: no such host",
+        ),
+        (
+            "at \":smb,pass='Tr1f 0r, ce@x!':castle\": no \":castle\"\nno :castle",
+            "at \":smb,pass='REDACTED':castle\": no \":castle\"\nno :castle",
+        ),
+        // What a rule for any text left of it.
+        (
+            "at :smb,pass=<password> 0r, ce@x!:castle: no",
+            "at :smb,pass=REDACTED:castle: no",
+        ),
+        (
+            "{\"text\":\"at :smb,pass=Tr1f 0r, ce@x!:castle\\nno :castle\",\"at\":\":castle\"}",
+            "{\"text\":\"at :smb,pass=REDACTED:castle\\nno :castle\",\"at\":\":castle\"}",
+        ),
+        (
+            "pass: Tr1f 0r, x@ce!:castle, pass=, passes=Tr1f 0r",
+            "pass: Tr1f 0r, x@ce!:castle, pass=, passes=Tr1f 0r",
+        ),
+    ] {
+        for password in [password, "REDACTED"] {
+            assert_eq!(hidden(password, ":castle", t), want);
+            assert_eq!(hidden(password, ":castle", want), want);
+        }
+    }
+    // With nothing after it.
+    let t = "at \":smb,pass=Tr1f 0r, ce@x!\": no\nat :smb,pass=Tr1f 0r, ce@x!: no";
+    let want = "at \":smb,pass=REDACTED\": no\nat :smb,pass=REDACTED";
+    assert_eq!(hidden(password, "", t), format!("{want}: no"));
+    assert_eq!(hidden("REDACTED", "", t), want);
+    let t = "at \":smb,pass=<password> 0r, ce@x!\": no\nat :smb,pass=<password> 0r, ce@x!: no";
+    assert_eq!(hidden(password, "", t), format!("{want}: no"));
+    assert_eq!(hidden("REDACTED", "", t), want);
+    // Nor where a rule for any text took that with it: not as it was given.
+    let mut p = Passwords::default();
+    p.add_given("pass=", &["<password>".to_string()], "");
+    let t = "at :smb,pass=Tr1f:castle: no such host";
+    assert_eq!(p.hide_all(t), t);
+    // In quotes, which that rule ended at a space.
+    p.add_given("pass=", &["REDACTED".to_string()], "\":castle");
+    for (t, want) in [
+        (
+            "at :smb,pass=\"<password> 0r\":castle: no",
+            "at :smb,pass=\"REDACTED\":castle: no",
+        ),
+        (
+            "{\"at\":\":smb,pass=\\\"<password> 0r\\\":castle: no\"}",
+            "{\"at\":\":smb,pass=\\\"REDACTED\\\":castle: no\"}",
+        ),
+    ] {
+        assert_eq!(p.hide_all(t), want);
+    }
+    // One in an address, with a line's end or a quote in it; not the lines
+    // from an address to what is after another's.
+    let mut p = Passwords::default();
+    p.add_given("rest:x://zelda:", &["REDACTED".to_string()], "@hyrule/x");
+    let t = "at rest:x://zelda:Tr1f\n0r@hyrule/x, rest:x://zelda:Tr1f\"@hyrule/x";
+    let want = "at rest:x://zelda:REDACTED@hyrule/x, rest:x://zelda:REDACTED@hyrule/x";
+    assert_eq!(p.hide_all(t), want);
+    let t = "--repo rest:x://zelda:80 --commit\nexit status: 1\nat x://zelda@hyrule/x";
+    assert_eq!(p.hide_all(t), t);
+    // What was hidden stays as it is.
+    for t in [&*format!("{want}: no"), "at :smb,pass=<password> no: x:y"] {
+        assert_eq!(hidden(password, "", t), t);
+        assert_eq!(hidden(password, ":y", t), t);
+    }
+    assert_eq!(hidden("REDACTED", "", want), want);
+}
+
+/// An archiver takes a `#` in a password for the end of its URL, and names
+/// no more of it: hidden up to there, if it isn't known only where Go says
+/// that it can't parse that.
+#[test]
+fn a_password_cut_at_its_hash() {
+    let parse = |url: &str, port: &str| {
+        format!("parse \"https://{url}\": invalid port \"{port}\" after host")
+    };
+    for (t, want) in [
+        (
+            parse("zelda:Tr1f @: 0r", ": 0r"),
+            parse("zelda:REDACTED", ":REDACTED"),
+        ),
+        (
+            format!("{{\"text\":{:?}}}", parse("zelda:Tr1f @: 0r ", ": 0r ")),
+            format!("{{\"text\":{:?}}}", parse("zelda:REDACTED", ":REDACTED")),
+        ),
+        (
+            parse("zelda:Tr1f @: 0r#ce@hyrule:80OO/x", ":80OO"),
+            parse("zelda:REDACTED@hyrule:80OO/x", ":80OO"),
+        ),
+        (
+            "zelda: Tr1f, at \"https://zelda:Tr1f@lake/x\"".into(),
+            "zelda: Tr1f, at \"https://zelda:REDACTED@lake/x\"".into(),
+        ),
+    ] {
+        for password in ["Tr1f @: 0r#ce", "REDACTED"] {
+            assert_eq!(hidden(password, &t), want);
+            assert_eq!(hidden(password, &want), want);
+        }
+    }
+    let t = "zelda:Tr1f @: 0r no, zelda: Tr1f: no, \"https://zelda: Tr1f \": no";
+    let want = "zelda:REDACTED no, zelda: Tr1f: no, \"https://zelda:REDACTED\": no";
+    assert_eq!(hidden("Tr1f @: 0r#ce", t), want);
+    // The part of one that a rule left isn't its start.
+    let t = "at zelda:x://lake:Tr1f 0r: no";
+    assert_eq!(hidden("x://lake:REDACTED", t), t);
 }
 
 /// An archiver that reads `p@ss/w0rd` as the password `p`, the server `ss`
@@ -117,6 +257,24 @@ fn a_passwords_digits_as_a_port() {
     let t = "lookup zelda:Tr1f, tcp 192.0.2.7:8131: no; host zelda:Tr1f port 8131, port 22";
     let want = "lookup zelda:REDACTED tcp 192.0.2.7:REDACTED: no; host zelda:REDACTED port REDACTED, port 22";
     assert_eq!(hidden("Tr1f:8131/0rce", t), want);
+    // One that isn't known may begin with a sign, and have a quote in it
+    // that doesn't close what the address began.
+    for (t, want) in [
+        (
+            "Head \"https://zelda:!0r/x\": no",
+            "Head \"https://zelda:REDACTED\": no",
+        ),
+        (
+            "at `ftps://zelda:Tr1f\"0r/x`.\nat 'ftps://zelda:Tr`1f/x'",
+            "at `ftps://zelda:REDACTED`.\nat 'ftps://zelda:REDACTED'",
+        ),
+        (
+            "https://zelda:/x, https://zelda: no",
+            "https://zelda:/x, https://zelda: no",
+        ),
+    ] {
+        assert_eq!(hidden("REDACTED", t), want);
+    }
     // Of an email address, the server is what is after its `@`.
     let mut p = Passwords::default();
     let name = |n: &str| vec![n.to_string()];

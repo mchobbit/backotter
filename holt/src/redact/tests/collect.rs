@@ -105,8 +105,8 @@ fn a_login_and_a_server_where_they_stand() {
             "[\"OPENDAL_USER\", \"user2\"],[\"OPENDAL_USER\",\"user2\"]",
         ),
         (
-            "https://bko:x@storage/bko, bko@storage: no",
-            "https://user2:REDACTED@host2/bko, user2@host2: no",
+            "bko@storage: no https://bko:x@storage/bko",
+            "user2@host2: no https://user2:REDACTED@host2/bko",
         ),
         (
             "ssh: connect to host storage port 22",

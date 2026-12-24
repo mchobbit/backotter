@@ -794,7 +794,8 @@ Field by field:
   and `--expect-plan` added (`rescue-screens.md`, "The full argument
   list").  Paths only, no secrets (J3); a `--repo` URL with a user's
   password in it is refused under `--json` (`repo_has_password`), so it
-  never reaches `args`, the log or `last-load.json`.
+  never reaches `args`, the log or `last-load.json`; nor does one in an
+  address that isn't a URL (`rest:user:pass@...`), `REDACTED` there.
 - `source`: from the dump.  `family` is `linux`, or `crate::other`'s
   family name (`freebsd`, `openbsd`, `illumos`, `haiku`, ...).
   `reformat_possible` is false where `--reformat` isn't built (not Linux;
@@ -1948,8 +1949,18 @@ in the environment, in a document or in an event.  Only their paths do.
    So is one with a `/`, `#` or `?` in it, where a URL's server part
    ends, and its start where Go says what is wrong with it (`invalid
    port ":…" after host`, `invalid URL escape "%…"`; review of QA 30).
+   Where no quotes say where such a URL ends (an archiver's error), all
+   that may be its password goes, to the last `@` in the line.  Load's own
+   lines don't depend on that: an address load knows (`--repo`'s value
+   among the arguments, in a step's command and in its reason) is redacted
+   by itself before it goes into one, whatever its form.  Only what is
+   shown is: the archiver is given it as it is, and `plan_sha256` is of
+   that.
    A mistyped port with no `@` after it is no password, and stays
-   (`https://nas:80OO/castle`).  An argument that is an address, however
+   (`https://nas:80OO/castle`); so do a remote's or a bucket's name and
+   folder (`rclone:gdrive:me@home`, `b2:bucket:me@home`), which have none
+   but in an rclone remote's options (`pass=`, a URL's).
+   An argument that is an address, however
    mistyped (`res:https://`), is redacted whole in `last-load.json`, as
    is one in several arguments (a password with a space, no quotes around
    it): to the last `@` that may end its password, in `https://nas:80/a@b`
@@ -1958,8 +1969,8 @@ in the environment, in a document or in an event.  Only their paths do.
    took for the server and the folder of a password with an `@` and then
    a `/` in it (`lookup ss: no such host` for `p@ss/w0rd`).  The whole
    rule is in one place, `redact/address.rs`.
-   The plan text mode prints still shows `--repo` as
-   given: it is the user's own command line, to run by hand.
+   The plan text mode prints has it `REDACTED` too: whoever runs its
+   commands by hand puts it back.
 10. **Core dumps:** under `--json` bko-holt sets `RLIMIT_CORE` to 0 for
     itself and its children (cryptsetup and the archiver hold keys), and
     bko-rescue's unit has `-p LimitCORE=0`.  The `luks1-digest` helper,
@@ -3103,9 +3114,12 @@ once.
 - The password in an address among the reported run's own arguments is
   `REDACTED` wherever the report, its summary or its notes have it,
   `--no-redact` or not (`redact::Passwords`; review of QA 30).  It is
-  found by its place, after the login name and before the server, and
+  found by its place, after the login name and before the server, after
+  its option's name for an rclone remote's (`pass=`), and wherever the
+  address stands as it was given; and
   never replaced as a word: one that is a word of the report's too would
-  be told by the gaps.  So is its start where a URL's server part ends at
+  be told by the gaps.  So is its start, as far as it is named, where a
+  URL's server part, or what Go quotes of a URL, ends at
   a `/`, `#` or `?`: the archivers and ssh then take the login name for
   the server, and digits for its port (`connect to host USER port 1234`).
   An address that can be read in two ways (`https://nas:80/a@b`: a login

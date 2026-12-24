@@ -13,6 +13,7 @@ use super::lukskeys::{Untabbed, UntabbedKey};
 use super::target::Mapping;
 use super::{Options, RUN_DIR, Stage, shell_quote};
 use crate::json::Value;
+use crate::redact::address;
 use std::cell::RefCell;
 use std::collections::{BTreeMap, BTreeSet};
 
@@ -252,6 +253,9 @@ pub struct Cmd {
     /// only a run that reads the repository knows (a raw image's SHA-256
     /// beside it, load/rawlist.rs): the plan is the same without it.
     pub planned_argv: Option<Vec<String>>,
+    /// The repository's address, if it may hold a password: no line or
+    /// document shows that where the step has it (`shown_argv`).
+    pub repo: Option<String>,
     /// One of the boot stage's key steps (holt-json.md's open question 25:
     /// the restored key files' keyslots, GELI's setkey, the ZFS key file
     /// checks): they come first in the stage, before `wipes_keys`, and a
@@ -383,6 +387,30 @@ impl Cmd {
         self.argv.is_empty() && self.write.is_none() && self.check.is_none()
     }
 
+    /// TEXT, of the step's, as whatever shows the step has it: the
+    /// repository's address, all of it or a word in a script, with its
+    /// password hidden (`address::shown`).
+    fn shown(&self, text: &str) -> String {
+        let Some(repo) = &self.repo else {
+            return text.to_string();
+        };
+        let shown = address::shown(repo);
+        if text == repo {
+            return shown;
+        }
+        text.replace(&shell_quote(repo), &shell_quote(&shown))
+    }
+
+    /// `argv`, `shown`.
+    pub(crate) fn shown_argv(&self) -> Vec<String> {
+        self.argv.iter().map(|a| self.shown(a)).collect()
+    }
+
+    /// `stdin`, `shown`: a script it writes may have the address too.
+    pub(crate) fn shown_stdin(&self) -> Option<String> {
+        self.stdin.as_deref().map(|s| self.shown(s))
+    }
+
     /// The step as a person would type it in a shell (a read-back, which
     /// bko-holt makes itself, as a comment).
     pub fn shell(&self) -> String {
@@ -404,7 +432,7 @@ impl Cmd {
                 .env
                 .iter()
                 .map(|(k, v)| format!("{k}={}", shell_quote(v)))
-                .chain(self.argv.iter().map(|a| shell_quote(a)))
+                .chain(self.shown_argv().iter().map(|a| shell_quote(a)))
                 .collect::<Vec<_>>()
                 .join(" "),
             None => std::iter::once("env".to_string())
@@ -414,11 +442,11 @@ impl Cmd {
                         .filter(|(k, _)| !k.is_empty() && !k.contains('='))
                         .map(|(k, v)| shell_quote(&format!("{k}={v}"))),
                 )
-                .chain(self.argv.iter().map(|a| shell_quote(a)))
+                .chain(self.shown_argv().iter().map(|a| shell_quote(a)))
                 .collect::<Vec<_>>()
                 .join(" "),
         };
-        match &self.stdin {
+        match &self.shown_stdin() {
             // An empty standard input (not the terminal's: mkfs -F pcfs
             // then asks nothing) for a command, not a file to write.
             Some(s) if s.is_empty() && self.write.is_none() => {
@@ -446,10 +474,16 @@ impl Cmd {
 /// CMDS with ENV (an sftp repository's variables, crate::sftp, and the
 /// thread cap's, archcap.rs) added to each step that runs the archiver
 /// (`Cmd::archiver`): the restore, its msdosfs wrapper and `restore
-/// --help` check, the shared snapshots' and the raw images' scripts.
-fn with_repo_env(mut cmds: Vec<Cmd>, env: &[(String, String)]) -> Vec<Cmd> {
+/// --help` check, the shared snapshots' and the raw images' scripts.  Every
+/// step knows REPO, the address, if that may hold a password (`Cmd::repo`).
+fn with_repo_env(mut cmds: Vec<Cmd>, env: &[(String, String)], repo: &str) -> Vec<Cmd> {
     for c in cmds.iter_mut().filter(|c| c.archiver) {
         c.env.extend(env.iter().cloned());
+    }
+    if address::shown(repo) != repo {
+        for c in &mut cmds {
+            c.repo = Some(repo.to_string());
+        }
     }
     cmds
 }
@@ -10472,8 +10506,9 @@ impl Builder<'_> {
         // runs the command: clap reads only the variables it knows.
         let env = vec![("RUSTIC_STRICT_EXIT".to_string(), "true".to_string())];
         let why = Some(format!(
-            "snapshot {} of {repo}, with BackOtter's restore flags",
-            self.opts.snapshot
+            "snapshot {} of {}, with BackOtter's restore flags",
+            self.opts.snapshot,
+            address::shown(repo)
         ));
         if self.fam.is_some() {
             // The boot stage there reads nothing of the restored tree.  The
@@ -10489,7 +10524,7 @@ impl Builder<'_> {
                 ..Cmd::default()
             }));
             out.extend(self.root_meta_cmds());
-            return with_repo_env(out, &repo_env);
+            return with_repo_env(out, &repo_env, repo);
         }
         let mut out = pre;
         out.extend(self.shared_ro_off());
@@ -10517,7 +10552,7 @@ impl Builder<'_> {
             out.push(c);
         }
         out.push(self.atimes_cmd(&self.opts.target, "before"));
-        with_repo_env(out, &repo_env)
+        with_repo_env(out, &repo_env, repo)
     }
 
     /// The restore on a system whose msdosfs (FreeBSD's FAT: the ESP at

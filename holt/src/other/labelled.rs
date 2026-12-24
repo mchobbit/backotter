@@ -547,8 +547,9 @@ pub fn report(
         &member_refs,
         &["/etc/zfs/zpool.cache"],
         mounted.iter().any(|m| m.2 == "zfs"),
+        &[],
     );
-    crate::report::unlisted_pool_warnings(sys, &zfs, &[]);
+    crate::report::unimported_pool_warnings(sys, &zfs, &[], &[], false);
     let mut storage = Obj::new().set("disks", disks_json);
     if !volumes_json.is_empty() {
         storage.put("softraid_volumes", volumes_json);

@@ -340,9 +340,28 @@ pub(crate) fn past_target(
 }
 
 /// Every device of the dump holding a filesystem (or swap, a LUKS container
-/// or an md member) bigger than itself.
+/// or an md member) bigger than itself, or an XFS `xfs_counts` refuses.
 pub fn problems(v: &Value) -> Vec<Problem> {
     let mut out = Vec::new();
+    each_content(v, &mut |dev, size, c| check(&mut out, dev, size, c));
+    out
+}
+
+/// Marks in the dump OUT as refused by load every XFS that `problems` will
+/// refuse it for by `xfs_counts`: one whose internal log mkfs.xfs makes no
+/// room for (an older mkfs.xfs's, or left so by `xfs_growfs`) or whose counts
+/// it takes from nobody.
+pub(crate) fn warn(sys: &crate::sys::Sys, out: &Value) {
+    each_content(out, &mut |dev, _, c| {
+        if let Some(w) = c.and_then(|c| xfs_counts(dev, c)) {
+            sys.warn_refused(format!("{w}; bko-holt load refuses this layout; its files are backed up as usual"), None);
+        }
+    });
+}
+
+/// Calls F with every device of the dump V that `problems` looks at: its
+/// name, its size and what it holds.
+fn each_content(v: &Value, f: &mut dyn FnMut(&str, Option<u64>, Option<&Value>)) {
     for sect in ["disks", "md_arrays", "dm_devices", "softraid_volumes"] {
         for d in v
             .at(&["storage", sect])
@@ -355,9 +374,9 @@ pub fn problems(v: &Value) -> Vec<Problem> {
             }
             let sector = u(d, "logical_sector_size").unwrap_or(512).max(512);
             let name = named(d);
-            check(&mut out, &name, u(d, "size_bytes"), d.get("content"));
+            f(&name, u(d, "size_bytes"), d.get("content"));
             // A GELI provider (FreeBSD's): its content against its provsize.
-            let geli = |out: &mut Vec<Problem>, p: &Value| {
+            let geli = |f: &mut dyn FnMut(&str, Option<u64>, Option<&Value>), p: &Value| {
                 if let Some(g) = p.get("geli").filter(|g| !g.is_null()) {
                     let prov = g.get("provider").and_then(Value::as_str).map_or_else(
                         || {
@@ -368,26 +387,20 @@ pub fn problems(v: &Value) -> Vec<Problem> {
                         },
                         str::to_string,
                     );
-                    check(out, &prov, u(g, "provsize"), g.get("content"));
+                    f(&prov, u(g, "provsize"), g.get("content"));
                 }
             };
-            geli(&mut out, d);
+            geli(f, d);
             for k in ["partitions", "label_partitions"] {
                 for p in d.get(k).and_then(Value::as_array).into_iter().flatten() {
                     let size = u(p, "size_bytes")
                         .or_else(|| u(p, "sectors").map(|n| n.saturating_mul(sector)));
-                    check(
-                        &mut out,
-                        p.get("name").and_then(Value::as_str).unwrap_or("?"),
-                        size,
-                        p.get("content"),
-                    );
-                    geli(&mut out, p);
+                    f(p.get("name").and_then(Value::as_str).unwrap_or("?"), size, p.get("content"));
+                    geli(f, p);
                 }
             }
         }
     }
-    out
 }
 
 #[cfg(test)]
@@ -814,6 +827,46 @@ mod tests {
         assert!(p[0].starts_with("vda1: the dump's xfs has ag_blocks 268435457, more than its blocks 4096: mkfs.xfs makes no such XFS; the dump is damaged"), "{}", p[0]);
         // 1 TiB itself is.
         assert!(problems(&dump(28 * M, &xfs(&[("ag_blocks", "268435456")]), "")).is_empty());
+    }
+
+    /// The dump marks every XFS that `problems` refuses for its log or its
+    /// counts, wherever it is, in a leftover under an MBR table or a raw
+    /// volume too, and nothing else (F4 of 904f1d11's review).
+    #[test]
+    fn an_xfs_load_refuses_is_marked_in_the_dump() {
+        let xfs = |log: u64, more: &str| {
+            format!(r#"{{"type": "xfs", "block_size": 4096, "blocks": 262144, "ag_count": 4, "ag_blocks": 65536, "log_blocks": {log}, "log_internal": true{more}}}"#)
+        };
+        let (big, fits) = (xfs(65530, ""), xfs(16384, ""));
+        let v = |disk: &str, part: &str, dm: &str| {
+            parse(&format!(
+                r#"{{"storage": {{"disks": [{{"name": "sda", "size_bytes": 4294967296, "logical_sector_size": 512, "partition_table": {{"type": "dos"}}, "content": {disk},
+                    "partitions": [{part}]}}], "md_arrays": [], "dm_devices": [{dm}]}}}}"#
+            ))
+            .unwrap()
+        };
+        let part = |c: &str| format!(r#"{{"name": "sda1", "size_bytes": 2147483648, "content": {c}}}"#);
+        let geli = format!(r#"{{"name": "sda2", "size_bytes": 2147483648, "content": null, "geli": {{"provider": "sda2.eli", "provsize": 2147483136, "content": {big}}}}}"#);
+        let dm = |c: &str, more: &str| format!(r#"{{"name": "dm-0", "size_bytes": 2147483648, "content": {c}{more}}}"#);
+        for (what, v, n) in [
+            ("a partition", v("null", &part(&big), ""), 1),
+            ("a leftover, a partition, GELI, a raw volume", v(&big, &format!("{}, {geli}", part(&big)), &dm(&big, r#", "raw_volume": {"image": "x"}"#)), 4),
+            ("a stripe width", v("null", &part(&xfs(16384, r#", "stripe_unit": 16, "stripe_width": 24"#)), ""), 1),
+            ("an external log", v("null", &part(&big.replace("true", "false")), ""), 0),
+            ("one that fits", v(&fits, &part(&fits), &dm(&fits, "")), 0),
+        ] {
+            let t = crate::testutil::Tree::new("sizes-warn");
+            let s = crate::sys::Sys::new(t.root(), Box::new(crate::sys::FakeRunner::default()), true);
+            warn(&s, &v);
+            let marks: Vec<String> =
+                s.restore_refused().unwrap_or_default().iter().map(|m| m.get_str("text").unwrap().to_string()).collect();
+            let load: Vec<String> =
+                problems(&v).iter().map(|p| format!("{}; bko-holt load refuses this layout; its files are backed up as usual", p.text)).collect();
+            assert_eq!((marks.len(), &marks), (n, &load), "{what}");
+        }
+        // One bigger than its device is refused, and not marked here.
+        let small = v("null", &part(&fits).replace("2147483648", "536870912"), "");
+        assert_eq!(problems(&small).len(), 1);
     }
 
     /// An internal log more than mkfs.xfs makes room for in the group it

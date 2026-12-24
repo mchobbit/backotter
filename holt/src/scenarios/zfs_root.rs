@@ -441,6 +441,54 @@ fn audit_zfs3_a_stale_pool_of_the_same_name() {
     );
 }
 
+/// The dump marks every pool that load refuses it for as not imported, and
+/// no other, whether zpool answers or not and whatever state the labels have
+/// it in (F2 of 904f1d11's review: silent for those exported or destroyed,
+/// and for all while zpool answered).
+#[test]
+fn pools_not_imported_are_marked_as_load_refuses_them() {
+    let dump = |of: &str, answers: bool| {
+        let (t, mut runner) = zfs_root_tree();
+        let label = format!(
+            r#"{{"version": 5000, {of}, "txg": 9, "top_guid": 2, "guid": 2,
+                "vdev_children": 1, "vdev_tree": {{"type": "disk", "id": 0, "guid": 2, "path": "/dev/vdb1", "ashift": 12}}}}"#
+        );
+        zfs_more_disk(&t, "vdb", 16, Some(&label));
+        zfs_answer_more(&mut runner, "zpool get ", "\nguid\t777\t-\n");
+        if !answers {
+            runner.answers.retain(|k, _| !k.starts_with("zpool list "));
+        }
+        run(&t, true, runner)
+    };
+    let mut wrong = Vec::new();
+    for (of, answers, refused) in [
+        (r#""name": "old", "pool_guid": 700, "state": 0"#, true, &["old"][..]),
+        (r#""name": "old", "pool_guid": 700, "state": 1"#, true, &["old"]),
+        (r#""name": "old", "pool_guid": 700, "state": 2"#, true, &["old"]),
+        (r#""name": "old", "pool_guid": 700, "state": 1"#, false, &["old", "rpool"]),
+        // An imported pool's namesake, more of that one, and a cache device.
+        (r#""name": "rpool", "pool_guid": 700, "state": 1"#, true, &[]),
+        (r#""name": "rpool", "pool_guid": 777, "state": 0"#, true, &[]),
+        (r#""state": 4"#, true, &[]),
+    ] {
+        let v = dump(of, answers);
+        let marked: Vec<String> = super::refusals(&v)
+            .iter()
+            .filter_map(|(t, _)| t.split_once(" have the pool ")?.1.split(' ').next().map(str::to_string))
+            .collect();
+        let b = zfs_plan_onto(v, &[("vda", "sdq"), ("vdb", "sdr")], &[]);
+        let load: Vec<String> = b
+            .problems
+            .iter()
+            .filter_map(|p| p.strip_prefix("ZFS pool ")?.split_once(" has labels on disk but wasn't imported").map(|x| x.0.to_string()))
+            .collect();
+        if load != refused || marked != refused {
+            wrong.push(format!("{of}, zpool answers {answers}: load {load:?}, the dump {marked:?}"));
+        }
+    }
+    assert!(wrong.is_empty(), "{wrong:#?}");
+}
+
 /// `zpool create tank mirror a b` then `zpool add -f tank c`: the single
 /// disk isn't taken into the mirror by `zpool create`'s words, which give
 /// every device after `mirror` to it.

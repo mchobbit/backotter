@@ -702,7 +702,9 @@ reads the disks it leaves out (to tell which mounts are theirs), then
 drops their entries, GEOM labels, mounts, fstab entries and swaps, every
 mount below a dropped one and every nullfs mount from there, and the ZFS
 pools only they hold (label pools, zpool.cache, imported pools,
-datasets); `/` is never dropped. `--only-disk` names are checked against
+datasets; since 2026-12-24 zpool isn't asked about those either, so a
+`zpool status` of theirs that fails, or an encrypted clone, isn't said to
+make load refuse a dump that has nothing of them); `/` is never dropped. `--only-disk` names are checked against
 `kern.disks` (`report::unknown_freebsd_disk`); NetBSD, OpenBSD, DragonFly,
 illumos and Haiku still refuse it. `boot.efibootmgr` is kept as
 `efibootmgr -v` prints it (NVRAM is the firmware's, as on Linux), so a

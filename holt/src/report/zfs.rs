@@ -4,6 +4,7 @@
 
 use super::Ctx;
 use crate::json::{Obj, Value};
+use crate::other::freebsd::in_pools;
 use crate::probe::Content;
 use crate::sys::Sys;
 use crate::zfs_text;
@@ -21,13 +22,15 @@ fn no_answer(sys: &Sys, prog: &str, cmd: &str) -> String {
 
 /// Imported pools' properties and datasets, from the zfs tools.  A zpool
 /// that can't be run is no ZFS (null) only while no ZFS file system is
-/// mounted (`ZFS_MOUNTED`, from the mount table; a pool its labels show in
-/// use: `unlisted_pool_warnings`); with one mounted, or with
+/// mounted (`ZFS_MOUNTED`, from the mount table; a pool that only labels
+/// show: `unimported_pool_warnings`); with one mounted, or with
 /// pools and a zpool or zfs that can't give their settings, list their
 /// datasets or say what is set on them, the section says why in its "error"
 /// (and the dump warns), and load refuses the dump (`commands::build)`: no
 /// pools, no datasets or the default settings would be a wrong answer.
-pub fn zfs_tools_json(sys: &Sys, zfs_mounted: bool) -> Value {
+/// The pools LEFT_OUT (by name) aren't in the dump: zpool isn't asked about
+/// them, and nothing is said of them.
+pub fn zfs_tools_json(sys: &Sys, zfs_mounted: bool, left_out: &[String]) -> Value {
     let tool_error = |prog: &str, why: &str, what: &str, lacks: &str| -> String {
         let e = format!(
             "{what}, but {why}, so the dump records {lacks}; bko-holt load refuses this dump: make {prog} work and dump again"
@@ -57,7 +60,7 @@ pub fn zfs_tools_json(sys: &Sys, zfs_mounted: bool) -> Value {
     // pools and datasets again with the defaults, unsaid.
     let mut error: Option<String> = None;
     let mut pools: Vec<Value> = Vec::new();
-    for name in list.lines().map(str::trim).filter(|l| !l.is_empty()) {
+    for name in list.lines().map(str::trim).filter(|l| !l.is_empty() && !in_pools(l, left_out)) {
         let mut props = Obj::new();
         let mut local = Obj::new();
         let mut features = Obj::new();
@@ -144,6 +147,7 @@ pub fn zfs_tools_json(sys: &Sys, zfs_mounted: bool) -> Value {
         let e = tool_error("zfs", &why, "ZFS pools are imported", lacks);
         error.get_or_insert(e);
     }
+    datasets.retain(|d| !d.get_str("name").is_some_and(|n| in_pools(n, left_out)));
     if let Some(src) = sys.source() {
         offline_pools(&mut pools, &mut datasets, &src.altroot);
         unmounted_bes(&mut datasets, &src.tree_bes);
@@ -695,18 +699,22 @@ pub(super) fn zfs_json(sys: &Sys, ctx: &Ctx<'_>) -> Value {
         &members,
         &["/etc/zfs/zpool.cache"],
         ctx.mounts.iter().any(|m| m.fstype == "zfs"),
+        &[],
     )
 }
 
 /// The report's zfs section from the devices' signatures (name, content):
 /// pools from their vdev labels, the first zpool.cache of `caches` there
 /// is, and what zpool and zfs say of the imported pools (`ZFS_MOUNTED`: the
-/// mount table has a file system of type zfs; see `zfs_tools_json`).
+/// mount table has a file system of type zfs; see `zfs_tools_json`).  Without
+/// the pools LEFT_OUT, by name, but for their zpool.cache entries: a warning
+/// of one would say load refuses a dump that has nothing of it.
 pub fn zfs_section(
     sys: &Sys,
     members: &[(String, &Content)],
     caches: &[&str],
     zfs_mounted: bool,
+    left_out: &[String],
 ) -> Value {
     // Pools from the labels of their vdevs: each label has the pool's
     // config with its own top-level vdev; merge top-level vdevs by id.
@@ -733,6 +741,7 @@ pub fn zfs_section(
     }
     let label_pools: Vec<Value> = pools
         .into_iter()
+        .filter(|(_, (cfg, ..))| !cfg.get_str("name").is_some_and(|n| in_pools(n, left_out)))
         .map(|(guid, (cfg, tops, devs))| {
             let g = |k: &str| cfg.get(k).cloned().unwrap_or(Value::Null);
             Obj::new()
@@ -756,7 +765,7 @@ pub fn zfs_section(
             Err(e) => Obj::new().set("error", e).build(),
         }
     });
-    let tools = zfs_tools_json(sys, zfs_mounted);
+    let tools = zfs_tools_json(sys, zfs_mounted, left_out);
     stale_pool_warnings(sys, &label_pools, &tools);
     Obj::new()
         .set("pools_from_labels", label_pools)
@@ -765,34 +774,52 @@ pub fn zfs_section(
         .build()
 }
 
-/// The pools their labels show in use while `zpool list` gave no answer and
-/// no ZFS file system is mounted (ZFS, the dump's section, has no `tools`):
-/// a pool of zvols alone, or one whose mountpoint is none, perhaps imported,
-/// and load refuses the dump for each (commands.rs: "has labels on disk but
-/// wasn't imported"), so the dump says so.  Not one whose label has it
-/// exported or destroyed, which no zpool would list either, nor one that
-/// lies in raw volumes alone (RAW, their names), which comes back with their
-/// bytes.
-pub(crate) fn unlisted_pool_warnings(sys: &Sys, zfs: &Value, raw: &[String]) {
-    if zfs.get("tools").is_some_and(|t| !t.is_null()) {
-        return;
-    }
-    for l in zfs.arr_at(&["pools_from_labels"]) {
-        // POOL_STATE_ACTIVE; a spare's or cache device's own label has its state.
-        let active = l.get("state").and_then(Value::as_u64).is_none_or(|s| s == 0);
-        let Some(name) = l.get_str("name").filter(|n| active && !n.is_empty()) else {
-            continue;
-        };
+/// The pools whose labels are on the disks but that weren't imported, as
+/// far as the dump knows (ZFS, its section; DM, its dm devices): load refuses
+/// the dump for each (`commands::unimported_pools`, the test it uses itself),
+/// so the dump says so, and what makes one that load takes.  Whether zpool
+/// answers or not, and one exported or destroyed too, as load doesn't look at
+/// the label's state.  Not one with a device among SAID, which
+/// `crate::qubes::warn_unmounted_lvs` named: a guest's, most likely.
+/// EXCLUDE: this system's dump takes --exclude-disk.
+pub(crate) fn unimported_pool_warnings(sys: &Sys, zfs: &Value, dm: &[Value], said: &[String], exclude: bool) {
+    let listed = zfs.at(&["tools", "imported_pools"]).is_some();
+    for l in crate::load::commands::unimported_pools(zfs, dm) {
         let on: Vec<&str> = l.arr_at(&["member_devices"]).iter().filter_map(Value::as_str).collect();
-        if !on.is_empty() && on.iter().all(|d| raw.iter().any(|r| r == d)) {
+        if on.iter().any(|d| said.iter().any(|s| s == d)) {
             continue;
         }
-        let why = format!(
-            "ZFS: the labels on {} have the pool {name} in use, but {}, so the dump can't tell whether it is imported and records none of its settings or datasets; bko-holt load refuses this dump: make zpool work and dump again",
-            if on.is_empty() { "a disk".to_string() } else { on.join(", ") },
-            no_answer(sys, "zpool", "list")
+        let pool = match l.get_str("name").filter(|n| !n.is_empty()) {
+            Some(n) => format!("the pool {n}"),
+            None => "a pool of no name".to_string(),
+        };
+        // (POOL_STATE_EXPORTED, POOL_STATE_DESTROYED.)
+        let (state, option) = match l.get("state").and_then(Value::as_u64) {
+            Some(1) => ("exported", ""),
+            Some(2) => ("destroyed", " -D"),
+            _ => ("in use", ""),
+        };
+        let why = if listed {
+            format!("{} it isn't imported here, so the dump records", if state == "in use" { "but" } else { "and" })
+        } else {
+            format!("but {}, so the dump can't tell whether it is imported and records", no_answer(sys, "zpool", "list"))
+        };
+        // (By GUID: another pool may have the name.)
+        let guid = l.get_str("pool_guid").filter(|g| crate::sys::is_pool_id(g));
+        sys.warn_refused(
+            format!(
+                "ZFS: the labels on {} have {pool} {state}, {why} none of its settings or datasets; bko-holt load refuses this dump: {}if the pool is this system's, import it (`zpool import{option}{}`), else {}, then dump and back up again",
+                if on.is_empty() { "a disk".to_string() } else { on.join(", ") },
+                if listed { "" } else { "make zpool work; " },
+                guid.map_or(String::new(), |g| format!(" {g}")),
+                if exclude {
+                    "leave its disks out (`bko-holt dump --exclude-disk`) or, on devices that hold nothing else, clear its labels (`zpool labelclear`)"
+                } else {
+                    "detach its disks or, on devices that hold nothing else, clear its labels (`zpool labelclear`)"
+                }
+            ),
+            None,
         );
-        sys.warn_refused(why, None);
     }
 }
 
@@ -911,7 +938,7 @@ mod tests {
     fn tools(r: FakeRunner, source: Option<SourceChroot>) -> Value {
         let t = crate::testutil::Tree::new("zfs-offline");
         let s = Sys::new(t.root(), Box::new(r), true).with_source(source);
-        zfs_tools_json(&s, true)
+        zfs_tools_json(&s, true, &[])
     }
 
     fn src() -> Option<SourceChroot> {
@@ -929,7 +956,7 @@ mod tests {
         let refused = |r: FakeRunner, mounted: bool| -> Vec<String> {
             let t = crate::testutil::Tree::new("zfs-refused");
             let s = Sys::new(t.root(), Box::new(r), true);
-            zfs_tools_json(&s, mounted);
+            zfs_tools_json(&s, mounted, &[]);
             let marked: Vec<String> = s
                 .restore_refused()
                 .unwrap_or_default()
@@ -966,16 +993,20 @@ mod tests {
         assert!(old.is_empty(), "{old:?}");
     }
 
-    /// A pool the labels show in use, where zpool can't say whether it is
-    /// imported: load refuses the dump, and the dump says so, once for each.
-    /// Nothing is said where zpool answers, of a pool that was exported or
-    /// destroyed, of a cache device or spare, of one inside a raw volume, or
-    /// on a machine with no pool.
+    /// A pool that only labels show: load refuses the dump, and the dump says
+    /// so, once for each, with what makes one that load takes; whether zpool
+    /// answers or not, and whatever state the labels have it in (F2 of
+    /// 904f1d11's review).  Nothing is said of a cache device or spare, of a
+    /// pool inside raw volumes or one the LVs' warning named, or on a machine
+    /// with no pool; an imported pool's namesake has its own warning, which
+    /// is no refusal.
     #[test]
-    fn a_pool_no_zpool_lists_is_refused() {
+    fn a_pool_that_wasnt_imported_is_refused() {
         let label = |name: &str, guid: u64, state: Option<u64>| {
             let st = state.map(|s| format!(r#", "state": {s}"#)).unwrap_or_default();
-            let cfg = crate::json::parse(&format!(r#"{{"name": "{name}", "pool_guid": {guid}, "guid": 9{st}}}"#)).unwrap();
+            // (A spare's or cache device's has neither name nor pool.)
+            let of = if guid == 0 { String::new() } else { format!(r#""name": "{name}", "pool_guid": {guid}, "#) };
+            let cfg = crate::json::parse(&format!(r#"{{{of}"guid": 9{st}}}"#)).unwrap();
             Content {
                 kind: "zfs_member".into(),
                 usage: "filesystem",
@@ -986,43 +1017,83 @@ mod tests {
                 extra: Some(cfg),
             }
         };
-        let said = |r: FakeRunner, members: &[(&str, Content)], mounted: bool, raw: &[&str]| -> Vec<String> {
-            let t = crate::testutil::Tree::new("zfs-unlisted");
+        let raw = |names: &[&str]| -> Vec<Value> {
+            let dm = |n: &&str| crate::json::parse(&format!(r#"{{"name": "{n}", "raw_volume": {{"image": "x"}}}}"#)).unwrap();
+            names.iter().map(dm).collect()
+        };
+        // (marked as refused, only warned of)
+        let said = |r: FakeRunner, members: &[(&str, Content)], mounted: bool, dm: &[Value], named: &[&str], exclude: bool| {
+            let t = crate::testutil::Tree::new("zfs-unimported");
             let s = Sys::new(t.root(), Box::new(r), true);
             let m: Vec<(String, &Content)> = members.iter().map(|(n, c)| (n.to_string(), c)).collect();
-            let v = zfs_section(&s, &m, &[], mounted);
-            let raw: Vec<String> = raw.iter().map(ToString::to_string).collect();
-            unlisted_pool_warnings(&s, &v, &raw);
+            let v = zfs_section(&s, &m, &[], mounted, &[]);
+            let named: Vec<String> = named.iter().map(ToString::to_string).collect();
+            unimported_pool_warnings(&s, &v, dm, &named, exclude);
             let marked: Vec<String> =
                 s.restore_refused().unwrap_or_default().iter().map(|x| x.get_str("text").unwrap().to_string()).collect();
-            assert_eq!(marked, s.warnings());
-            marked
+            let plain: Vec<String> = s.warnings().into_iter().filter(|w| !marked.contains(w)).collect();
+            (marked, plain)
         };
-        let tank = [("sdb1", label("tank", 7, Some(0))), ("sdc1", label("tank", 7, Some(0)))];
+        let tank = |state| [("sdb1", label("tank", 7, state)), ("sdc1", label("tank", 7, state))];
         let fails = FakeRunner::default;
-        let w = said(fails(), &tank, false, &[]);
-        assert_eq!(w.len(), 1, "{w:?}");
-        assert!(w[0].starts_with("ZFS: the labels on sdb1, sdc1 have the pool tank in use, but "), "{w:?}");
-        assert!(w[0].contains("bko-holt load refuses this dump"), "{w:?}");
-        assert_eq!(said(fails(), &[("sdb1", label("tank", 7, None))], false, &[]).len(), 1);
-        // One of its devices is a raw volume: load still refuses it.
-        assert_eq!(said(fails(), &tank, false, &["sdb1"]).len(), 1);
-        // With ZFS mounted the section's error says it, alone.
-        let w = said(fails(), &tank, true, &[]);
-        assert!(w.len() == 1 && w[0].starts_with("ZFS file systems are mounted"), "{w:?}");
-
-        let no: [&str; 0] = [];
-        for (what, r, members, raw) in [
-            ("zpool answers: exported or never imported", fails().with("zpool list -H -o name", ""), &tank[..], &no[..]),
-            ("exported", fails(), &[("sdb1", label("tank", 7, Some(1)))][..], &no[..]),
-            ("destroyed", fails(), &[("sdb1", label("tank", 7, Some(2)))][..], &no[..]),
-            ("a cache device", fails(), &[("sdb1", label("", 0, Some(4)))][..], &no[..]),
-            ("in raw volumes", fails(), &tank[..], &["sdb1", "sdc1"][..]),
-            ("no ZFS at all", fails(), &[][..], &no[..]),
+        let none = || fails().with("zpool list -H -o name", "");
+        let mut wrong = Vec::new();
+        for (what, r, state, starts, fix) in [
+            ("no answer", fails(), Some(0), "in use, but `zpool list` failed, so the dump can't tell whether it is imported and records none", "make zpool work; if the pool is this system's, import it (`zpool import 7`)"),
+            ("no answer, no state", fails(), None, "in use, but `zpool list` failed", "`zpool import 7`"),
+            ("no answer, exported", fails(), Some(1), "exported, but `zpool list` failed", "make zpool work; if the pool is this system's, import it (`zpool import 7`)"),
+            ("no answer, destroyed", fails(), Some(2), "destroyed, but `zpool list` failed", "`zpool import -D 7`"),
+            ("in use", none(), Some(0), "in use, but it isn't imported here, so the dump records none", "refuses this dump: if the pool is this system's, import it (`zpool import 7`)"),
+            ("exported", none(), Some(1), "exported, and it isn't imported here", "refuses this dump: if the pool is this system's, import it (`zpool import 7`)"),
+            ("destroyed", none(), Some(2), "destroyed, and it isn't imported here", "`zpool import -D 7`"),
         ] {
-            let w = said(r, members, false, raw);
-            assert!(w.is_empty(), "{what}: {w:?}");
+            let (w, plain) = said(r, &tank(state), false, &[], &[], true);
+            let starts = format!("ZFS: the labels on sdb1, sdc1 have the pool tank {starts}");
+            let says = ["bko-holt load refuses this dump", fix, "--exclude-disk", "zpool labelclear", "then dump and back up again"];
+            if w.len() != 1 || !plain.is_empty() || !w[0].starts_with(&starts) || !says.iter().all(|x| w[0].contains(x)) {
+                wrong.push(format!("{what}: {w:?}, {plain:?}"));
+            }
         }
+        // A dump without --exclude-disk (illumos's, NetBSD's, OpenBSD's).
+        let (w, _) = said(none(), &tank(Some(1)), false, &[], &[], false);
+        if w.len() != 1 || w[0].contains("--exclude-disk") || !w[0].contains("detach its disks") {
+            wrong.push(format!("no --exclude-disk: {w:?}"));
+        }
+        // With ZFS mounted, zpool's failure is one more refusal of load's.
+        let (w, _) = said(fails(), &tank(Some(0)), true, &[], &[], true);
+        if !(w.len() == 2 && w[0].starts_with("ZFS file systems are mounted") && w[1].starts_with("ZFS: the labels on sdb1, sdc1")) {
+            wrong.push(format!("ZFS mounted: {w:?}"));
+        }
+        // One device in a raw volume: refused still.  Two pools: two.
+        let two = [("sdb1", label("tank", 7, Some(1))), ("sdc1", label("", 8, Some(0)))];
+        for (what, dm, n) in [("one raw", raw(&["sdb1"]), 1), ("none raw", raw(&[]), 2)] {
+            let members = if n == 1 { &tank(Some(0))[..] } else { &two[..] };
+            let (w, _) = said(none(), members, false, &dm, &[], true);
+            if w.len() != n || (n == 2 && !w[1].contains("on sdc1 have a pool of no name in use")) {
+                wrong.push(format!("{what}: {w:?}"));
+            }
+        }
+        let tree = "zpool status -j --json-int -P rpool";
+        let rpool = || {
+            let r = runner(None, false).with(tree, r#"{"pools": {"rpool": {"vdevs": {"rpool": {"vdevs": {}}}}}}"#);
+            let get = r.answers["zpool get -H -p -o property,value,source all rpool"].clone();
+            r.with("zpool get -H -p -o property,value,source all rpool", &format!("{get}guid\t7\t-\n"))
+        };
+        for (what, r, members, dm, named, warned) in [
+            ("a cache device", fails(), &[("sdb1", label("", 0, Some(4)))][..], raw(&[]), &[][..], 0),
+            ("a spare", none(), &[("sdb1", label("", 0, Some(3)))][..], raw(&[]), &[][..], 0),
+            ("in raw volumes", fails(), &tank(Some(0))[..], raw(&["sdb1", "sdc1"]), &[][..], 0),
+            ("the LVs' warning named it", none(), &tank(Some(0))[..], raw(&[]), &["sdc1"][..], 0),
+            ("no ZFS at all", fails(), &[][..], raw(&[]), &[][..], 0),
+            ("imported", rpool(), &[("vda3", label("rpool", 7, Some(0)))][..], raw(&[]), &[][..], 0),
+            ("a namesake", rpool(), &[("sdb1", label("rpool", 8, Some(1)))][..], raw(&[]), &[][..], 1),
+        ] {
+            let (w, plain) = said(r, members, false, &dm, named, true);
+            if !w.is_empty() || plain.len() != warned {
+                wrong.push(format!("{what}: {w:?}, {plain:?}"));
+            }
+        }
+        assert!(wrong.is_empty(), "{wrong:#?}");
     }
 
     fn mountpoints(v: &Value) -> Vec<(String, String, Option<String>)> {
@@ -1143,7 +1214,7 @@ mod tests {
         // Not on the running system, whatever a state file says.
         let t = crate::testutil::Tree::new("zfs-offline-running");
         let s = Sys::new(t.root(), Box::new(runner(None, false)), true);
-        assert!(mounted(&zfs_tools_json(&s, true)).iter().all(|(_, y)| y == "yes"));
+        assert!(mounted(&zfs_tools_json(&s, true, &[])).iter().all(|(_, y)| y == "yes"));
     }
 
     /// Audit zfs-2: a clone of an encrypted dataset that isn't under it is
@@ -1159,7 +1230,7 @@ mod tests {
             + &row("rpool/work", "rpool/secure", "rpool/secure@s");
         let t = crate::testutil::Tree::new("zfs-clone-key");
         let s = Sys::new(t.root(), Box::new(runner(None, false).with(COLS, &list)), true);
-        zfs_tools_json(&s, true);
+        zfs_tools_json(&s, true, &[]);
         let w: Vec<String> = s.warnings().into_iter().filter(|w| w.contains("key of")).collect();
         assert!(w.len() == 1 && w[0].contains("rpool/work"), "{w:?}");
         // As a refusal, which a stick's backup says and is tagged with.
@@ -1265,7 +1336,7 @@ mod tests {
         let r = But(r, fails);
         let t = crate::testutil::Tree::new("zfs-datasets");
         let s = Sys::new(t.root(), Box::new(r), true);
-        let v = zfs_tools_json(&s, true);
+        let v = zfs_tools_json(&s, true, &[]);
         let w = s.warnings().into_iter().filter(|w| !w.starts_with("zpool status")).collect();
         let zfs = calls.borrow().iter().filter(|c| c.starts_with("zfs ")).cloned().collect();
         (v, w, zfs)

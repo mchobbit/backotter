@@ -1785,6 +1785,9 @@ fn an_xfs_group_bigger_than_its_filesystem_is_remade_its_size() {
 /// - a last group under 16 MiB mkfs.xfs leaves out; one whole group before
 ///   it, mkfs.xfs makes behind fstests' variables only, and refuses where
 ///   load's command has none, as the plan does;
+/// - an XFS over 300 MiB that is under it without that last group, mkfs.xfs
+///   makes behind the variables, which load's command has, and refuses
+///   without (F3 of 904f1d11's review); one still over it needs none;
 /// - one group of 1 TiB over a filesystem a block smaller: the agsize load
 ///   gives mkfs.xfs, that filesystem's, is one it takes (a dry run), and a
 ///   group a block past 1 TiB the plan refuses.
@@ -1887,6 +1890,26 @@ fn xfs_logs_and_groups_load_plans_are_what_mkfs_xfs_makes() {
     );
     let img = make(&xfs(gib + 2560, gib, 2560), false).unwrap();
     assert_eq!(geometry(&img), [gib, gib, 1, 2560]);
+    // 305 MiB in groups of 99 MiB, the last 8 MiB: 297 MiB made; 313 MiB in
+    // groups of 101 MiB: 303 MiB.  And one group of 296 MiB and 8 MiB.
+    let mib: u64 = 256;
+    for (blocks, ag, groups, env) in [(305 * mib, 99 * mib, 3, true), (313 * mib, 101 * mib, 3, false), (304 * mib, 296 * mib, 1, true)] {
+        let c = xfs(blocks, ag, 16384);
+        assert_eq!(refused(&c), Vec::<String>::new(), "{blocks}/{ag}");
+        let mut cmd = mkfs_cmds("/dev/x", &c).remove(0);
+        assert_eq!(cmd[0] == "env", env, "{cmd:?}");
+        let img = make(&c, false).unwrap_or_else(|e| panic!("{blocks}/{ag}: {e}"));
+        assert_eq!(geometry(&img), [groups * ag, ag, groups, 16384], "{blocks}/{ag}");
+        if env {
+            // The same command without the variables.
+            let at = cmd.iter().position(|w| w == "mkfs.xfs").unwrap();
+            cmd.drain(..=at);
+            *cmd.last_mut().unwrap() = s(&img).to_string();
+            let out = Command::new(tool("mkfs.xfs").unwrap()).args(&cmd).env("PATH", PATH).env("LC_ALL", "C").output().unwrap();
+            let said = String::from_utf8_lossy(&out.stderr);
+            assert!(!out.status.success() && said.contains("Filesystem must be larger than 300MB."), "{blocks}/{ag}: {said}");
+        }
+    }
     // One group of 1 TiB over a block less: its agsize is that block less,
     // the most mkfs.xfs takes at 4 KiB, 268435455 blocks.
     let tib: u64 = 1 << 28;

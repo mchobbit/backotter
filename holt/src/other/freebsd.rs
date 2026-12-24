@@ -519,7 +519,7 @@ fn label_pools<'a>(contents: impl Iterator<Item = &'a Content>) -> Vec<String> {
 }
 
 /// Whether ZFS dataset (or pool) `name` is in one of `pools`.
-fn in_pools(name: &str, pools: &[String]) -> bool {
+pub(crate) fn in_pools(name: &str, pools: &[String]) -> bool {
     pools.iter().any(|p| {
         name == p
             || name
@@ -530,7 +530,7 @@ fn in_pools(name: &str, pools: &[String]) -> bool {
 
 /// The zfs section without the pools in `pools` (--only-disk's, of the
 /// disks left out): their label pools, zpool.cache entries, imported pools
-/// and datasets.
+/// and datasets.  (`zfs_section`, given them, says nothing of them either.)
 pub fn drop_pools(mut zfs: Value, pools: &[String]) -> Value {
     if pools.is_empty() {
         return zfs;
@@ -874,10 +874,11 @@ pub fn report_only(
             &member_refs,
             &["/etc/zfs/zpool.cache", "/boot/zfs/zpool.cache"],
             mount_list.iter().any(|m| m.vfstype == "zfs"),
+            &out_pools,
         ),
         &out_pools,
     );
-    crate::report::unlisted_pool_warnings(sys, &zfs, &[]);
+    crate::report::unimported_pool_warnings(sys, &zfs, &[], &[], true);
     let storage = Obj::new()
         .set("disks", disks_json)
         .set("mounts", mounts_json)

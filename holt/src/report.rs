@@ -24,7 +24,7 @@ pub use btrfs::{btrfs_reachable_path, parse_btrfs_qgroups, parse_btrfs_subvol_li
 pub use sources::{
     BackupSource, MountHint, backup_sources, not_backed_up, unmatched_fstab, zfs_mounted_twice,
 };
-pub(crate) use zfs::unlisted_pool_warnings;
+pub(crate) use zfs::unimported_pool_warnings;
 use zfs::zfs_json;
 pub use zfs::{parse_zpool_status_text, zfs_section, zfs_tools_json};
 
@@ -2618,7 +2618,8 @@ fn warn_unmounted<'a>(
 /// metadata: Intel IMSM or DDF), a bcache backing or cache device, an XFS
 /// with a realtime section, an XFS of one whole allocation group and a
 /// last one mkfs.xfs leaves out, refusing the one left (commands.rs
-/// `xfs_one_group_left`).  The
+/// `xfs_one_group_left`; one whose log or geometry it won't make is said by
+/// load/sizes.rs `warn`).  The
 /// files are backed up as usual; it is the restore of the layout that
 /// can't be done.  A firmware RAID container is said through its volumes.
 /// Also a LUKS2 container whose metadata can't be read (load's
@@ -3328,7 +3329,7 @@ pub fn build_with(
         devs: &devs,
         mounts: &mountinfo,
     };
-    let said = warn_unshown(sys, &ctx);
+    let unshown = warn_unshown(sys, &ctx);
     warn_one_wwn(sys, &devs, only);
 
     let section = |kinds: &[Kind],
@@ -3598,10 +3599,6 @@ pub fn build_with(
         crate::qubes::unmark(&mut dm, &mut raw_sources, &theirs);
     }
     crate::qubes::warn_activated(sys, &dm, &activated);
-    // (Once the raw volumes are settled: a pool in them comes back with them.)
-    let raw = |d: &&Value| d.get("raw_volume").is_some_and(|r| !r.is_null());
-    let raw: Vec<String> = dm.iter().filter(raw).filter_map(|d| d.get_str("name")).map(str::to_string).collect();
-    unlisted_pool_warnings(sys, &zfs, &raw);
     // SteamOS (crate::steamos): the backup's tree is its eight partitions at
     // post-install's paths, the other slot's three with the read-only mount
     // a backup makes for them; nothing else (an SD card's mount is said).
@@ -3872,7 +3869,9 @@ pub fn build_with(
         &mountinfo,
     );
     lvs.extend(crate::qubes::unopened(&dm, &md, &lvm, &zfs, &activated.taken()));
-    crate::qubes::warn_unmounted_lvs(sys, &lvm, &dm, &lvs, only, qubes.as_ref(), dom0);
+    let lvs_said = crate::qubes::warn_unmounted_lvs(sys, &lvm, &dm, &lvs, only, qubes.as_ref(), dom0);
+    // (Once the raw volumes are settled: a pool in them comes back with them.)
+    unimported_pool_warnings(sys, &zfs, &dm, &lvs_said, true);
     warn_unbuildable(sys, &[&disks, &md, &dm], &luks_headers, &fstab_resolved);
     warn_unread_vgs(sys, &[&disks, &md, &dm], &lvm);
     let crypttab: Value = match sys.read("/etc/crypttab") {
@@ -4217,7 +4216,7 @@ pub fn build_with(
         .set("time", time);
     activated.let_go()?; // before the warnings are taken
     let mut out = out.build();
-    warn_over_gpt(sys, &ctx, &out, &said);
+    warn_over_gpt(sys, &ctx, &out, &unshown);
     // Gentoo's grub-install would go to the wrong place without the ESP: load
     // refuses it (commands.rs `boot_stage`, GF1; not its grub2 arm), so that
     // warning is a refusal's.  An ESP copy under TREE_ESP_DIR is none.
@@ -4288,6 +4287,7 @@ pub fn build_with(
         sys.warn(w);
     }
     crate::load::bootarea::warn(sys, &out);
+    crate::load::sizes::warn(sys, &out);
     for w in crate::load::layout::default_unread_warnings(&out) {
         sys.warn_refused(w, None);
     }
@@ -6020,7 +6020,9 @@ mod tests {
     /// refuses the one left, unless fstests' variables are set for its size
     /// or log (load's `xfs_short_last_group`; commands.rs
     /// `xfs_one_group_left`).  The dump says load refuses it; two whole
-    /// groups and the stub, or a log under 64 MiB, it doesn't.
+    /// groups and the stub, or a log under 64 MiB, it doesn't.  Nor a last
+    /// group of 16 MiB, which mkfs.xfs makes, but a log that doesn't fit it
+    /// (F4 of 904f1d11's review: silent; load/sizes.rs `warn`).
     #[test]
     fn an_xfs_of_one_group_and_a_short_last_one_is_warned_of() {
         let warned = |blocks: u64, log: u64, internal: bool| {
@@ -6032,6 +6034,8 @@ mod tests {
             let t = crate::testutil::Tree::new("xfs-short-group");
             let s = Sys::new(t.root(), Box::new(crate::sys::FakeRunner::default()), true);
             warn_unbuildable(&s, &[std::slice::from_ref(&dev)], &[], &[]);
+            let layout = Obj::new().set("storage", Obj::new().set("disks", vec![dev])).build();
+            crate::load::sizes::warn(&s, &layout);
             // Each one marked as what a restore refuses, no option past it.
             let marks = s.restore_refused().unwrap_or_default();
             assert_eq!(marks.len(), s.warnings().len());
@@ -6044,8 +6048,37 @@ mod tests {
         );
         // An external log of any size is no reason for the variables.
         assert_eq!(warned(262_144 + 2560, 2560, false).len(), 1);
-        for (blocks, log) in [(262_144 + 2560, 2560), (2 * 262_144 + 2560, 16384), (262_144 + 4096, 16384)] {
+        for (blocks, log) in [(262_144 + 2560, 2560), (2 * 262_144 + 2560, 16384), (262_144 + 4096, 2560)] {
             assert_eq!(warned(blocks, log, true), Vec::<String>::new(), "{blocks}, log {log}");
+        }
+        let w = warned(262_144 + 4096, 16384, true);
+        assert!(
+            w.len() == 1
+                && w[0].starts_with("sda1: the dump's xfs has an internal log of log_blocks 16384, more than the ")
+                && w[0].contains("blocks past the headers of group 1 of 2")
+                && w[0].ends_with("; bko-holt load refuses this layout; its files are backed up as usual"),
+            "{w:?}"
+        );
+    }
+
+    /// The whole dump marks an XFS whose internal log load refuses
+    /// (load/sizes.rs `warn`), and one with mkfs.xfs's own log not.
+    #[test]
+    fn a_dump_marks_an_xfs_whose_log_load_refuses() {
+        for (log, n) in [(16384u32, 0), (65530, 1)] {
+            let mut img = probe::xfs::sample::image("data");
+            img[96..100].copy_from_slice(&log.to_be_bytes());
+            let t = crate::testutil::Tree::new("xfs-log-mark");
+            t.disk("vdb", "253:16", &img, 512).file("/proc/self/mountinfo", "");
+            let s = Sys::new(t.root(), Box::new(crate::sys::FakeRunner::default()), true);
+            let v = build_only(&s, None, "2026-12-24T00:00:00Z", &[]);
+            let marks: Vec<&str> = v
+                .arr_at(&["restore_refused"])
+                .iter()
+                .filter_map(|m| m.get_str("text"))
+                .filter(|m| m.starts_with("vdb: the dump's xfs has an internal log of log_blocks 65530, more than the "))
+                .collect();
+            assert_eq!(marks.len(), n, "{log}: {}", v.at(&["warnings"]).unwrap().compact());
         }
     }
 

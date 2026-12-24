@@ -2341,8 +2341,9 @@ fn trigger_automounts(sys: &Sys, devs: &[Dev]) -> Vec<Mount> {
 /// Not a device something sits on (an md member, a PV,
 /// a LUKS container: what is inside it is the one to say), a raw partition
 /// (backed up as its image), an LV (load's own note: rawvol.rs
-/// `unmounted_lv_note`), nor one device of a btrfs mounted by another.  An
-/// fstab vfat /efi or /boot/efi was said already, above; an ESP that
+/// `unmounted_lv_note`; one beside an own tree is said, BESIDE), nor one
+/// device of a btrfs mounted by another.  An fstab vfat /efi or /boot/efi was
+/// said already, above; an ESP that
 /// nothing mounts is the rule on Proxmox, `TrueNAS` and a mirror's other
 /// ESPs, and load's boot stage puts the boot loader back into it.
 /// BESIDE (`beside_own_tree`): a partition of the user's own there is said
@@ -2405,6 +2406,7 @@ fn warn_unmounted(
     for x in all.iter().copied() {
         let n = name(x);
         let extra = beside.and_then(|l| crate::load::unbacked::extra_unmounted(l, &n));
+        let lvm = st(x, &["dm", "target"]).as_deref() == Some("lvm");
         let Some(ty) =
             st(x, &["content", "type"]).filter(|t| extra.is_some() || FILLED.contains(&t.as_str()))
         else {
@@ -2419,7 +2421,7 @@ fn warn_unmounted(
             || source_devs.contains(&n.as_str())
             || x.get("raw_partition").is_some()
             || (crate::load::unbacked::is_esp(x) && extra.is_none())
-            || st(x, &["dm", "target"]).as_deref() == Some("lvm")
+            || (lvm && extra.is_none())
             || (ty == "btrfs" && st(x, &["content", "uuid"]).is_some_and(|u| covered.contains(&u)))
         {
             continue;
@@ -2440,13 +2442,14 @@ fn warn_unmounted(
             .map(|l| format!(" \"{l}\""))
             .unwrap_or_default();
         let n = match st(x, &["dm", "dm_name"]) {
+            _ if lvm => crate::load::unrecognised::called(x, &n),
             Some(m) if m != n => format!("{n} ({m})"),
             _ => n,
         };
-        let anew = if let Some((anew, _)) = extra {
-            anew
-        } else if in_md.iter().any(|p| std::ptr::eq(*p, x)) {
+        let anew = if in_md.iter().any(|p| std::ptr::eq(*p, x)) {
             "a restore doesn't make it (bko-holt load makes no partitions inside an md array)"
+        } else if let Some((anew, _)) = extra {
+            anew
         } else if line.is_none() && under_mbr.iter().any(|d| std::ptr::eq(*d, x)) {
             // Mounted, a backup source or held, it was passed over above.
             "a restore doesn't make it (bko-holt load takes a signature on the whole disk for a leftover under its partition table when nothing mounts the whole disk, and makes its partitions)"

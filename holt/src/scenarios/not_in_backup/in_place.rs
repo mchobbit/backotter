@@ -503,8 +503,12 @@ fn a_partition_in_luks_beside_an_own_tree_is_refused_by_its_container() {
                 "unmounted"
             };
             assert_eq!(why_and_way(&p[0]), (why, None), "{os}");
-            let given = problems(&v, &on, &args, &["--accept-empty", "dm-40"]);
-            assert!(!given.iter().any(|p| p.text.contains("dm-40")), "{given:?}");
+            // (By the name it was opened under and its partition's too.)
+            for (name, n) in [("dm-40", 0), ("mine", 0), (&dev, 0), ("yours", 2)] {
+                let mut given = problems(&v, &on, &args, &["--accept-empty", name]);
+                given.retain(|p| p.text.contains("--accept-empty"));
+                assert_eq!(given.len(), n, "{os} {name}: {given:?}");
+            }
             let blank = only_copies(&v, &rescue(&["vdc"]), &args, &[]);
             assert_eq!(blank.len(), 0, "{os}: {blank:?}");
             for now in [header(&ID.replace("5d1e", "5d1f")), ext4(0x66, "mine")] {

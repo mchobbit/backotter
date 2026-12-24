@@ -137,9 +137,9 @@ CL8 first.
     `--accept-empty DEV` names it (`only_copy_problems`); since 2026-12-24
     so is one that another mount hid, and on KDE Linux, Tiny Hat and Ubuntu
     Core a partition of the user's own on the system's disk, of any type,
-    mounted or not (dump warns of an unmounted one whatever it holds, a
-    LUKS container that wasn't open and what no probe knows too:
-    load/apart.rs).  One
+    mounted or not, in LUKS, on LVM or on md too (dump warns of an
+    unmounted one whatever it holds, a LUKS container that wasn't open and
+    what no probe knows too: load/apart.rs).  One
     that an earlier restore made there isn't refused where something tells
     it from the dump's own (its creation time, a btrfs's generation),
     however much space each uses; an XFS made at another time only where

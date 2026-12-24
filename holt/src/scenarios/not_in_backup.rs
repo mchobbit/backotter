@@ -37,6 +37,7 @@ use std::fmt::Write as _;
 mod apart;
 mod boot;
 mod in_place;
+mod layers;
 mod lost_halves;
 mod net;
 

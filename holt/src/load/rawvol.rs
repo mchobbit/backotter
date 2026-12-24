@@ -14,6 +14,7 @@ use super::commands::{
     Builder, Cmd, Thin, ThinPool, ZERO_HEAD, ZERO_TAIL, lvm_argv, lvm_size, no_autoactivation,
     thin_of, zero, zero_disk,
 };
+use super::unbacked::Unbacked;
 use super::{RUN_DIR, shell_quote};
 use crate::json::Value;
 use crate::qubes::InactiveLv;
@@ -899,6 +900,8 @@ impl Builder<'_> {
         self.notes.push(format!(
             "{vg}/{lv}: its {ty} is made anew and stays empty: it was mounted nowhere when the dump was made (a running container's is mounted in the container alone), so no backup of files has what was on it; back that up another way"
         ));
+        // (Beside an own tree it is refused where a target holds it.)
+        self.unbacked.extend(Unbacked::beside(self.layout, src));
     }
 
     /// Whether the backup has files of the filesystem C on SRC: it was

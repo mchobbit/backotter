@@ -3,7 +3,9 @@
 //! that holds what no probe knows (`BitLocker`, `ReiserFS`, HFS+), a LUKS
 //! container that wasn't open, a member of an md array that wasn't running, or
 //! a filesystem of another system (UFS, erofs).  A restore leaves its
-//! partition empty, and no backup of such a system ever has what is on it.
+//! partition empty, and no backup of such a system ever has what is on it.  On
+//! an LV or an md array there, which load puts back where it was, what is left
+//! of it isn't cleared; and an md array comes back without its partitions.
 //! `dump` warns of each, and `load` notes it; where the target of a restore
 //! holds it right now, load refuses the plan (load/unbacked.rs
 //! `only_copy_problems`) unless `--accept-empty` names it, but for `SteamOS`'s
@@ -39,6 +41,9 @@ pub(crate) enum Holds {
     Md,
     /// Something of this type, which load doesn't make on Linux.
     Other(String),
+    /// A partition table, on an md array (or in LUKS), with more than swap on
+    /// its partitions: load makes none there.
+    Table,
 }
 
 impl Holds {
@@ -49,6 +54,7 @@ impl Holds {
             Self::Luks => "crypto_LUKS",
             Self::Md => "linux_raid_member",
             Self::Other(ty) => ty,
+            Self::Table => "",
         }
     }
 
@@ -58,6 +64,7 @@ impl Holds {
             Self::Unknown(None) => "something that bko-holt doesn't recognise".into(),
             Self::Luks => "a LUKS container".into(),
             Self::Md => "a member of an md array".into(),
+            Self::Table => "a partition table".into(),
             Self::Unknown(Some(name)) | Self::Other(name) => name.clone(),
         }
     }
@@ -75,6 +82,7 @@ impl Holds {
             Self::Luks => format!("its LUKS container is on {at} right now{is}"),
             Self::Md => format!("its member of an md array is on {at} right now{is}"),
             Self::Other(ty) => format!("its {ty} is on {at} right now{is}"),
+            Self::Table => format!("its partition table is on {at} right now{is}"),
         }
     }
 
@@ -85,11 +93,12 @@ impl Holds {
             Self::Unknown(_) | Self::Other(_) => "it was mounted nowhere when the dump was made",
             Self::Luks => "it wasn't open when the dump was made",
             Self::Md => "its array wasn't running when the dump was made",
+            Self::Table => "bko-holt load makes no partitions on it",
         }
     }
 }
 
-/// Such a partition, or one in LUKS on it.
+/// Such a partition, or what is in LUKS, on LVM or on md there.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub(crate) struct Apart {
     /// Its source name.
@@ -103,7 +112,7 @@ pub(crate) struct Apart {
 }
 
 /// Whether partition type TY (GPT's, or MBR's as "0x82") is one with nothing
-/// of the user's to lose: BIOS boot, PReP, Microsoft's and Linux's reserved,
+/// of the user's to lose: BIOS boot, `PReP`, Microsoft's and Linux's reserved,
 /// swap, and the hashes and signatures of a verity partition.
 fn quiet(ty: &str) -> bool {
     const TYPES: [&str; 7] = [
@@ -145,10 +154,22 @@ fn own(v: &Value) -> Vec<&str> {
 fn holds(layout: &Layout, n: &str) -> Option<(Holds, bool)> {
     let d = layout.device(n)?;
     let set = |k: &str| d.get(k).is_some_and(|x| !x.is_null());
-    if set("raw_partition") || set("raw_volume") || d.str_at(&["dm", "lv_layer"]).is_some() {
+    // (A thin pool with no thin LV yet lies on these.)
+    let layer = |x: &String| {
+        let x = layout.device(x);
+        let x = x.and_then(|x| x.str_at(&["dm", "lv_layer"]));
+        matches!(x, Some("tdata" | "tmeta"))
+    };
+    if set("raw_partition") || layout.slaves(n).iter().any(layer) {
         return None;
     }
     let Some(ty) = d.str_at(&["content", "type"]) else {
+        if set("partition_table") {
+            let mut parts = d.arr_at(&["partitions"]).iter();
+            let swap = |p: &Value| p.str_at(&["content", "type"]) == Some("swap");
+            let none = !d.arr_at(&["partitions"]).is_empty() && parts.all(swap);
+            return (!none).then_some((Holds::Table, true));
+        }
         let mut mounts = layout.arr(&["storage", "mounts"]).iter();
         let mount = mounts.find(|m| m.get_str("device") == Some(n));
         // (A FUSE filesystem's says nothing of what it is.)
@@ -178,7 +199,7 @@ fn holds(layout: &Layout, n: &str) -> Option<(Holds, bool)> {
     Some((of, true))
 }
 
-/// Every such partition of LAYOUT, and what is in LUKS on one.
+/// Every such partition of LAYOUT, and what is in LUKS, on LVM or on md there.
 pub(crate) fn all(layout: &Layout) -> Vec<Apart> {
     if unbacked::has_extra(&layout.v).is_none() {
         return Vec::new();
@@ -211,11 +232,6 @@ pub(crate) fn unknown(layout: &Layout, n: &str) -> Option<String> {
     let mut all = all(layout).into_iter();
     let it = all.find(|a| a.dev == n && a.seen && matches!(a.holds, Holds::Unknown(_)));
     it.map(|a| a.holds.named())
-}
-
-/// Whether load leaves device N empty, as one of those.
-pub(crate) fn left_empty(layout: &Layout, n: &str) -> bool {
-    all(layout).iter().any(|a| a.dev == n)
 }
 
 /// Whether DEV has nothing but zeroes (or an erased flash's ones) where the
@@ -285,16 +301,16 @@ pub(crate) fn found(
         let Some(f) = sys.open_dev(&b.dev_path()) else {
             return false;
         };
-        let on = crate::probe::probe_all(&f);
+        let all = crate::probe::probe_all(&f);
         if matches!(holds, Holds::Unknown(_)) {
-            return here && on.is_empty() && !blank(&f);
+            return here && all.is_empty() && !blank(&f);
         }
-        let mut on = on.iter().filter(|x| x.kind == holds.kind());
-        on.any(|x| {
-            let x = x.to_json();
-            match (id(&p.content), id(&x)) {
+        let mut same_kind = all.iter().filter(|c| c.kind == holds.kind());
+        same_kind.any(|c| {
+            let shows = c.to_json();
+            match (id(&p.content), id(&shows)) {
                 (Some(was), Some(is)) => {
-                    let (then, now) = (made(&p.content), made(&x));
+                    let (then, now) = (made(&p.content), made(&shows));
                     was == is && (then.is_none() || now.is_none() || then == now)
                 }
                 _ => here,
@@ -305,15 +321,21 @@ pub(crate) fn found(
     on.find(is_it).map(crate::blockdev::BlockDev::dev_path)
 }
 
-/// How a device is called in the dump of T: its name, and the one it was opened
-/// under.
-fn shown(layout: &Layout, n: &str) -> String {
+/// How the dump's and the plan's words call device N of LAYOUT: an LV as VG/LV,
+/// another by its name and the one it was opened under.
+pub(crate) fn shown(layout: &Layout, n: &str) -> String {
+    if let Some(lv) = unbacked::lv_name(layout, n) {
+        return lv;
+    }
     let d = layout.device(n);
     match d.and_then(|d| d.str_at(&["dm", "dm_name"])) {
         Some(m) if m != n => format!("{n} ({m})"),
         _ => n.to_string(),
     }
 }
+
+/// A device's path, and udev's name for what is on it, by its name.
+pub(crate) type Named<'a> = &'a dyn Fn(&str) -> Option<(String, Option<String>)>;
 
 /// `dump`'s part.  LAYOUT is what it has so far, and DEVS its lists of the
 /// devices in there; DEV gives a device's path and udev's name for what is on
@@ -325,7 +347,7 @@ pub(crate) fn dumped(
     sys: &Sys,
     layout: &Layout,
     devs: &mut [&mut Vec<Value>],
-    dev: &dyn Fn(&str) -> Option<(String, Option<String>)>,
+    dev: Named<'_>,
     fstab: &[(&FstabEntry, Option<String>)],
 ) -> Vec<String> {
     let Some((os, tree)) = unbacked::has_extra(&layout.v) else {
@@ -348,7 +370,7 @@ pub(crate) fn dumped(
                 }
             }
         }
-        if !a.at.is_empty() {
+        if !a.at.is_empty() || (a.holds == Holds::Table && parts_said(layout, &a.dev)) {
             continue;
         }
         let line = fstab.iter().find(|(_, d)| d.as_deref() == Some(&a.dev));
@@ -362,14 +384,30 @@ pub(crate) fn dumped(
             Holds::Unknown(_) | Holds::Other(_) => " that nothing had mounted",
             Holds::Luks => " that wasn't open",
             Holds::Md => " that wasn't running",
+            Holds::Table => "",
         };
         out.push(format!(
-            "{} holds {}{idle}{how}: no backup of files has what is on it, and a restore leaves its partition empty; if it holds data, back it up another way (the backup of {os} is its own tree, {tree})",
+            "{} holds {}{idle}{how}: no backup of files has what is on it, and {}; if it holds data, back it up another way (the backup of {os} is its own tree, {tree})",
             shown(layout, &a.dev),
-            a.holds.named()
+            a.holds.named(),
+            unbacked::left(layout, &a.dev)
         ));
     }
     out
+}
+
+/// Whether the dump says of all that is on the partitions of N, an md array,
+/// that no backup has it: of each filesystem, or of partitions that the kernel
+/// doesn't show.
+fn parts_said(layout: &Layout, n: &str) -> bool {
+    let of = |p: &Value| p.str_at(&["content", "type"]).map(str::to_string);
+    let said = |t: String| t == "swap" || FILLED.contains(&&*t) || LEFT_EMPTY.contains(&&*t);
+    let d = layout.device(n);
+    d.is_none_or(|d| {
+        d.arr_at(&["partitions"])
+            .iter()
+            .all(|p| of(p).is_some_and(said))
+    })
 }
 
 /// The entry of device N in LIST, a disk's partition too.
@@ -390,9 +428,9 @@ fn entry<'v>(list: &'v mut [Value], n: &str) -> Option<&'v mut Value> {
 
 impl Builder<'_> {
     /// A WARNING note, `not_restored`, for each of `all` that the dump saw
-    /// something on: it comes back empty (`closed_luks_note` has a LUKS
-    /// container's, load/steamos.rs `SteamOS`'s); and each of them for
-    /// `only_copy_problems`, which looks at the target.
+    /// something on: it comes back empty (`closed_lv_note` has a LUKS
+    /// container's, and an md member's on an LV, commands.rs `md_partitions` a
+    /// partition table's, load/steamos.rs `SteamOS`'s); and each of them for `only_copy_problems`, which looks at the target.
     pub(crate) fn apart_notes(&mut self) {
         let Some((os, tree)) = unbacked::own_tree(&self.layout.v) else {
             return;
@@ -406,7 +444,11 @@ impl Builder<'_> {
             }
             let lost = Unbacked::apart(self.layout, &a);
             self.unbacked.push(lost);
-            if !a.seen || a.holds == Holds::Luks {
+            let lv = unbacked::lv_name(self.layout, &a.dev).is_some();
+            if !a.seen
+                || matches!(a.holds, Holds::Luks | Holds::Table)
+                || (lv && a.holds == Holds::Md)
+            {
                 continue;
             }
             let own = format!("the backup of {os} is its own tree, {tree}");
@@ -417,8 +459,13 @@ impl Builder<'_> {
                 let why = format!("it was mounted at {at} when the dump was made, but {own}");
                 (why, "not_in_tree")
             };
+            let (back, erased) = if unbacked::emptied(self.layout, &a.dev) {
+                ("comes back EMPTY", "erased")
+            } else {
+                ("comes back without it", "erased, or some of it")
+            };
             let text = format!(
-                "{}: WARNING: it held {}, and comes back EMPTY: {why}, so no backup of files has what was on it, and whatever the target holds there is erased; if it holds data, back it up another way before restoring onto that disk",
+                "{}: WARNING: it held {}, and {back}: {why}, so no backup of files has what was on it, and whatever the target holds there is {erased}; if it holds data, back it up another way before restoring onto that disk",
                 shown(self.layout, &a.dev),
                 a.holds.named()
             );

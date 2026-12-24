@@ -1168,6 +1168,7 @@ pub fn build(layout: &Layout, opts: &Options, mapping: &Mapping) -> Built {
     let assemble = b.assemble();
     b.luks_defaults_unknown();
     b.unrecognised_problems();
+    b.apart_notes();
     let mut format = b.format();
     // EasyOS: no running-flag times from an earlier load (load/easyos.rs,
     // `flags_cmd`); then the mark that this format stage made the working

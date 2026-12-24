@@ -16,7 +16,7 @@ const HFS: &str = "48465300-0000-11aa-aa11-00306543ecac";
 /// What the text says of one that is known by more than its place.
 const FOUND: &str = ", as the dump found it";
 
-/// The start of a BitLocker volume, of a ReiserFS and of an HFS+.
+/// The start of a `BitLocker` volume, of a `ReiserFS` and of an HFS+.
 fn bitlocker() -> Vec<u8> {
     let mut b = vec![0u8; 512];
     b[..11].copy_from_slice(b"\xeb\x58\x90-FVE-FS-");
@@ -345,6 +345,11 @@ fn no_recorded_own_tree_machine_has_a_partition_load_leaves_empty() {
     for name in recorded() {
         let layout = Layout::from_json(crate::scenarios::corpus_dump(&name)).unwrap();
         assert_eq!(crate::load::apart::all(&layout), [], "{name}");
+        let over = ["md_arrays", "dm_devices"].into_iter();
+        for d in over.flat_map(|k| layout.arr(&["storage", k])) {
+            let its = crate::load::unbacked::extra_at(&layout, d.get_str("name").unwrap());
+            assert_eq!(its, None, "{name}: {}", d.compact());
+        }
         n += usize::from(crate::load::unbacked::has_extra(&layout.v).is_some());
     }
     assert!(n >= 5, "{n}");
@@ -367,7 +372,7 @@ fn an_unknown_filesystem_in_luks_beside_an_own_tree_is_refused_by_its_container(
         assert_eq!(
             warned(&v, "dm-40"),
             [format!(
-                "dm-40 (mine) holds something that bko-holt doesn't recognise and that nothing had mounted: no backup of files has what is on it, and a restore leaves its partition empty; if it holds data, back it up another way ({own})"
+                "dm-40 (mine) holds something that bko-holt doesn't recognise and that nothing had mounted: no backup of files has what is on it, and a restore leaves its LUKS container empty; if it holds data, back it up another way ({own})"
             )]
         );
         let disks = [(disk, "vdc")];
@@ -387,13 +392,14 @@ fn an_unknown_filesystem_in_luks_beside_an_own_tree_is_refused_by_its_container(
 }
 
 /// An array that udev has begun with the one member that is here, but that
-/// isn't running, reads as little as none.
+/// isn't running, reads as little as none.  Where it runs, what is on it is
+/// refused, not the member.
 #[test]
 fn a_member_of_an_md_array_that_did_not_start_is_not_held() {
     let raid = md::sample::v1(64 * MIB, 4096, "nas:0", 1, 0, 0);
     // (One that didn't start has no size.)
     let running = ext4(0x55, "raid");
-    for (state, size, refused) in [("inactive", 0, 1), ("clean", running.len(), 0)] {
+    for (state, size, idle) in [("inactive", 0, true), ("clean", running.len(), false)] {
         for (os, disk, t) in that_take_extra() {
             let dev = extra_of(&t, disk, None, [LINUX, ""], &raid);
             array(&t, "1.2", &[], &running[..size]);
@@ -403,10 +409,12 @@ fn a_member_of_an_md_array_that_did_not_start_is_not_held() {
                 .file(&format!("/sys/block/{disk}/{dev}/holders/md0"), "");
             let v = dump_of_os(os, &t);
             let n = warned(&v, "holds a member of an md array that wasn't running");
-            assert_eq!(n.len(), refused, "{os} {state}: {n:?}");
+            assert_eq!(n.len(), usize::from(idle), "{os} {state}: {n:?}");
             let disks = [(disk, "vdc")];
             let p = only_copies(&v, &itself(&t, &disks), &in_place(&disks), &[]);
-            assert_eq!(p.len(), refused, "{os} {state}: {p:?}");
+            assert_eq!(p.len(), 1, "{os} {state}: {p:?}");
+            let refused = if idle { &dev } else { "md0" };
+            assert_eq!(p[0].str_field("dev"), Some(refused), "{os} {state}");
         }
     }
 }

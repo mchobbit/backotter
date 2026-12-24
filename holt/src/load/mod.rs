@@ -480,7 +480,8 @@ Rebuilds the disks LAYOUT.json (from `bko-holt dump`) describes, in stages:
                     rather than being a problem.  Not /.  Or a filesystem
                     mounted nowhere when the dump was made, or hidden by
                     another mount, or a partition of your own beside those of
-                    KDE Linux, Tiny Hat or Ubuntu Core, so not in the backup,
+                    KDE Linux, Tiny Hat or Ubuntu Core (or a LUKS container,
+                    LV or md array there), so not in the backup,
                     whose only copy a target holds now (the source's own
                     disk): made anew, without those files, rather than being
                     a problem.  Or a device of an exported ZFS pool with an

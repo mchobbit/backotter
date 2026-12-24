@@ -12,6 +12,7 @@ use bko_holt::fatfs::testimg::{dir, fat16, file};
 use bko_holt::json::{Value, parse};
 use bko_holt::load::layout::Layout;
 use bko_holt::load::{self, Parsed, parse_args};
+use bko_holt::parttable::build::{GptSpec, write_gpt};
 use bko_holt::probe::{geli, lvm, md, misc, zfs};
 use bko_holt::sys::{FakeRunner, Sys};
 use bko_holt::testutil::Tree;
@@ -22,6 +23,7 @@ use std::os::unix::fs::FileExt;
 /// Each place, a row, by each of `things`, a letter:
 ///
 /// - `A`: the plan asks about it, and goes on once `--accept-empty` names it;
+/// - `a`: the same, but about the places it is in now, too;
 /// - `n`: it only notes that the thing comes back empty;
 /// - `.`: nothing is lost with it, and the plan doesn't ask;
 /// - `b`: the run backs it up;
@@ -34,6 +36,8 @@ AAAAAAAAAAAAAAAAAAnn.. partition
 AAAA---ssA-AAAs-- n-.- disk
 AAAAAssssAAAAAsAAAnn.. md
 AAAAAAAsbAAAAAAAAAnn.. md partition
+AAAAaaasbAAAAAaAAana.. md partition, the members' GPT too
+AAAAaaasbAAAAAaAAana.. md partition, the members' MBR too
 AAsssssssAAAssssssns.s LV
 AAAAAssssAAAAAsAAAnn.. open LUKS
 AAAAAAAssAAAAAsAAAnn.. ZFS volume
@@ -150,6 +154,33 @@ pub(super) fn half(uuid: [u8; 16], role: u16, at: usize) -> Vec<u8> {
 /// The member in the place ROLE of the mirror ID.
 fn member(id: u8, role: u16) -> Vec<u8> {
     half([id; 16], role, 4096)
+}
+
+/// A mirror's image, with a GPT and THING on its one partition.
+fn with_gpt(thing: &[u8]) -> Vec<u8> {
+    const LINUX: &str = "0fc63daf-8483-4772-8e79-3d69d8477de4";
+    const ID: &str = "66666666-6666-4666-8666-666666666666";
+    let mut img = vec![0u8; ROOM + 2 * MIB];
+    let last = 2048 + ROOM as u64 / 512 - 1;
+    let spec = GptSpec {
+        disk_guid: ID,
+        parts: vec![(LINUX, ID, 2048, last, 0, "")],
+    };
+    write_gpt(&mut img, 512, &spec);
+    put(&mut img, MIB, thing);
+    img
+}
+
+/// The disks that the mirror IMG is of, whose metadata is at their end: they
+/// have its table, too.
+fn of_disks(img: &[u8]) -> Vec<Vec<u8>> {
+    let half = |role: u16| {
+        let size = img.len() + 8192;
+        let mut disk = md::sample::v1(size, img.len(), "deb13:0", 1, role.into(), role);
+        put(&mut disk, 0, img);
+        disk
+    };
+    vec![half(0), half(1)]
 }
 
 /// The one device of the ZFS pool NAME, in STATE.
@@ -412,6 +443,13 @@ pub(super) fn mirror(t: &Tree, name: &str, on: [&str; 2], metadata: &str, img: &
         .file(&format!("{md}/dev-{}/slot", on[1]), "1\n");
 }
 
+/// The mirror IMG of both disks (`of_disks`).
+fn over_disks(t: &Tree, img: &[u8]) {
+    mirror(t, "md0", ["sdb", "sdc"], "1.0", img, true);
+    let its = "E:MD_UUID=30313233:34353637:38393a3b:3c3d3e3f\n";
+    t.file(&format!("/run/udev/data/b{}", devno("md0")), its);
+}
+
 /// A mirror the machine's firmware set up over both disks.
 fn firmware(t: &Tree, img: &[u8], shown: bool) {
     device(t, "md127", &["sdb", "sdc"], &[], false);
@@ -492,6 +530,22 @@ fn places() -> Vec<Place> {
             shows: Shows::Shown,
             disks: array,
             open: |t, x| mirror(t, "md0", ["sdb1", "sdc1"], "1.2", &parted(4, x), true),
+        },
+        Place {
+            name: "md partition, the members' GPT too",
+            dev: "md0p1",
+            called: "md0p1",
+            shows: Shows::Hidden,
+            disks: |x| of_disks(&with_gpt(x)),
+            open: |t, x| over_disks(t, &with_gpt(x)),
+        },
+        Place {
+            name: "md partition, the members' MBR too",
+            dev: "md0p1",
+            called: "md0p1",
+            shows: Shows::Hidden,
+            disks: |x| of_disks(&parted(4, x)),
+            open: |t, x| over_disks(t, &parted(4, x)),
         },
         Place {
             name: "LV",
@@ -793,7 +847,8 @@ fn letter(
     let problems = new(&said.problems, &known.plan);
     if !said.asks.is_empty() {
         let its = |dev: &String| dev == place.called || dev == thing.called;
-        if thing.is == Is::Empty || !said.asks.iter().all(its) {
+        let there = |dev: &String| dev.starts_with("/dev/vd");
+        if thing.is == Is::Empty || !said.asks.iter().all(|dev| its(dev) || there(dev)) {
             return Err(format!("it asks about {:?}", said.asks));
         }
         let after = restore(kept, disks, shown, &said.asks);
@@ -801,7 +856,7 @@ fn letter(
         if !after.asks.is_empty() || !problems.is_empty() {
             return Err(format!("after a yes: {:?} {problems:?}", after.asks));
         }
-        return Ok('A');
+        return Ok(if said.asks.iter().all(its) { 'A' } else { 'a' });
     }
     let idle = |x: &&String| x.starts_with("--erase /dev/vd");
     if problems.len() == disks.len() && problems.iter().all(idle) {

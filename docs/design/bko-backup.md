@@ -2168,7 +2168,9 @@ listed in the test (`machine.dmi`, `os.secure_boot`,
   (firmware RAID or a multipath mapping has them, or it is a file system's
   boot sector that ends as an MBR does): load knows the disk by it and
   makes nothing there, where it would stop at a table without partitions
-  with the targets wiped.
+  with the targets wiped.  A member of an array that stays keeps the
+  array's GPT, which it has, too, when its metadata is at its end: the dump
+  says nothing else of it, and load makes the disk by that.
   A left-out pool is none there (so no
   `zfs_not_imported`): its devices hold nothing (`content` null), and
   their mark is what they held.  So does what else load can't make (GELI,

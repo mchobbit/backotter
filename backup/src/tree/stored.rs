@@ -95,7 +95,10 @@ pub fn of_run(layout: &Value, config: &Config) -> Value {
 /// table if the dump has no partitions for it, as of one that firmware RAID
 /// or a multipath mapping has, or of a file system whose boot sector looks
 /// like an MBR: load would stop at a table without partitions, the targets
-/// wiped.  It is in `left_out_table`, by which load knows the disk.
+/// wiped.  It is in `left_out_table`, by which load knows the disk.  But a
+/// member of an array that stays keeps the array's GPT, when it has it, too
+/// (its metadata is at its end): the dump says nothing else of it, by which
+/// load would make it.
 /// `storage.topology`, a text for people, stays the dump's.
 pub fn stored(layout: &Value, setup: &Setup<'_>) -> Value {
     kept(layout, setup, &BTreeSet::new())
@@ -157,6 +160,14 @@ fn kept(layout: &Value, setup: &Setup<'_>, said: &BTreeSet<String>) -> Value {
     let stays = devs.iter().filter(|d| d.mounted && !marked(&d.name));
     let stays = coverage::beneath(&devs, stays);
     let lost = coverage::beneath(&devs, devs.iter().filter(|d| marked(&d.name)));
+    // (Of one that has the array's GPT the dump says nothing else.)
+    let arrays = layout.arr_at(&["storage", "md_arrays"]).iter();
+    let members: BTreeSet<&str> = arrays
+        .filter(|a| !gone(a.get_str("name")))
+        .flat_map(|a| a.arr_at(&["slaves"]))
+        .filter_map(Value::as_str)
+        .filter(|d| !coverage::raid_member(d, &devs))
+        .collect();
     let shut = |d: &mut Value| {
         let Some(name) = d.get_str("name").map(str::to_string) else {
             return;
@@ -175,7 +186,8 @@ fn kept(layout: &Value, setup: &Setup<'_>, said: &BTreeSet<String>) -> Value {
         drop_from(d, &["holders"], &|h| gone(h.as_str()));
         let table = d.get("partition_table").filter(|t| !t.is_null()).cloned();
         let unseen = d.arr_at(&["partitions"]).is_empty();
-        let out = lost.contains(name.as_str()) && !stays.contains(name.as_str());
+        let member = members.contains(name.as_str()) && d.get("content").is_none_or(Value::is_null);
+        let out = lost.contains(name.as_str()) && !stays.contains(name.as_str()) && !member;
         if let (Some(table), true) = (table, unseen && out) {
             d.put("partition_table", Value::Null);
             d.put("left_out_table", table);

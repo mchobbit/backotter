@@ -9,41 +9,151 @@
     clippy::unwrap_used
 )]
 
-use super::logged::Log;
 use crate::bytes::{ByteSource, be16, be32, le16, le32, le64, u8_at};
 use crate::fatfs::used::used;
 use crate::json::Value;
-use crate::probe::{Content, lvm, probe_all};
+use crate::probe::lvm;
+use std::cell::RefCell;
 
-/// Part of a partition: where it starts, and its length.
+/// Part of a device: where it starts, and its length.
 pub(super) type Stretch = (u64, u64);
 
 /// How much is read at one place: a hard disk takes as long to get there.
 const PLACE: u64 = 1 << 20;
 
-/// In how many places more each partition is compared, however small it is.
-pub(super) const MORE: u64 = 64;
+/// In how many places the disks of an array are compared, shared out by size
+/// over the volumes on it, and in how many more each volume is, however small.
+const PLACES: u64 = 512;
+const MORE: u64 = 64;
 
 /// Why a big one can't be: as of LUKS, and of an XFS whose log is empty.
-pub(super) const UNSEEN: &str = "where its files are can't be seen";
+const UNSEEN: &str = "where its files are can't be seen";
 const UNSAID: &str = "the log of its XFS doesn't say when that was last written to";
 
-/// Where to compare PART, which holds a KIND: all of it, where that takes no
-/// longer than N places and a half as many apart do, else so many of those
-/// where it notes what changes, and where its files are.  In order, and
-/// nothing twice.  Or why not, of a bigger one in which that can't be seen, as
-/// in LUKS: few of its blocks change, so what a copy left out would mostly lie
-/// between the places.
+/// A device of which the last few places that were read are kept: what a file
+/// system says of itself is a few bytes at a time, many of them in one place.
+pub(super) struct Kept<'a> {
+    device: &'a dyn ByteSource,
+    last: RefCell<Vec<(u64, Vec<u8>)>>,
+}
+
+impl<'a> Kept<'a> {
+    pub(super) fn new(device: &'a dyn ByteSource) -> Self {
+        let last = RefCell::default();
+        Self { device, last }
+    }
+
+    /// What is in the place START, from AT up to END.
+    fn within(&self, start: u64, at: u64, end: u64) -> Option<Vec<u8>> {
+        let mut last = self.last.borrow_mut();
+        let place = if let Some(i) = last.iter().position(|p| p.0 == start) {
+            last.remove(i)
+        } else {
+            if last.len() >= 16 {
+                last.remove(0);
+            }
+            let len = usize::try_from(PLACE).ok()?;
+            (start, self.device.read_at(start, len))
+        };
+        let of = |at: u64| usize::try_from(at.checked_sub(start)?).ok();
+        let got = place.1.get(of(at)?..of(end)?).map(<[u8]>::to_vec);
+        last.push(place);
+        got
+    }
+}
+
+impl ByteSource for Kept<'_> {
+    fn size(&self) -> u64 {
+        self.device.size()
+    }
+    fn read_at(&self, at: u64, len: usize) -> Vec<u8> {
+        let end = at.saturating_add(len as u64).min(self.size());
+        let (mut from, mut got) = (at, Vec::new());
+        while len as u64 <= PLACE && from < end {
+            let start = from.saturating_sub(from % PLACE);
+            let to = end.min(start.saturating_add(PLACE));
+            // (Of a place with a bad sector a disk gives nothing.)
+            let Some(some) = self.within(start, from, to) else {
+                break;
+            };
+            got.extend(some);
+            from = to;
+        }
+        if from < end {
+            return self.device.read_at(at, len);
+        }
+        got
+    }
+}
+
+/// What is compared by itself: a partition or, in LVM, a logical volume.
+#[derive(Debug, Clone, PartialEq)]
+pub(super) struct Volume {
+    /// Where on the partition it is.
+    pub(super) extents: Vec<Stretch>,
+    /// What it holds.
+    pub(super) kind: String,
+    /// When that says it was last written to (`halves::when`).
+    pub(super) when: Option<u64>,
+}
+
+impl Volume {
+    pub(super) fn size(&self) -> u64 {
+        size(&self.extents)
+    }
+}
+
+fn size(extents: &[Stretch]) -> u64 {
+    extents.iter().fold(0, |n, e| n.saturating_add(e.1))
+}
+
+/// In how many places to compare each of an array's volumes, which have these
+/// SIZES (`places` takes half as many again).  At one a hard disk takes 22 ms,
+/// 15 of them to get there: 19 seconds for one volume, and no more than some
+/// 30 for any number of them.  To see what is on a volume takes a few places
+/// too, so there are fewer to compare where there are many.
+pub(super) fn shares(sizes: &[u64]) -> Vec<u64> {
+    let n = sizes.len() as u64;
+    let more = (4 * MORE).checked_div(n).unwrap_or(0).min(MORE);
+    let less = n.saturating_sub(1).saturating_mul(6);
+    let by_size = PLACES.saturating_sub(less);
+    let all = sizes.iter().fold(0u64, |n, size| n.saturating_add(*size));
+    let share = |size: &u64| {
+        let share = by_size.saturating_mul(*size).checked_div(all);
+        share.unwrap_or(0).saturating_add(more)
+    };
+    sizes.iter().map(share).collect()
+}
+
+/// Where to compare PART, on which these VOLUMES are, each in N places: all of
+/// it, where that takes no longer than N and a half as many apart do, else so
+/// many of those where it notes what changes, and where its files are.  In
+/// order, and nothing twice.  Or why not, of a bigger one in which that can't
+/// be seen, as in LUKS: few of its blocks change, so what a copy left out would
+/// mostly lie between the places.
 pub(super) fn places(
     part: &dyn ByteSource,
-    kind: &str,
-    n: u64,
+    volumes: &[(&Volume, u64)],
 ) -> Result<Vec<Stretch>, &'static str> {
-    let mut all = if kind == "LVM2_member" {
-        logical_volumes(part, n).or_else(|why| within(part, kind, n).map_err(|_| why))?
-    } else {
-        within(part, kind, n)?
-    };
+    let mut all = Vec::new();
+    let mut each = volumes.iter().map(|(v, n)| {
+        let on = On {
+            device: part,
+            extents: &v.extents,
+        };
+        let within = within(&on, v, *n)?;
+        all.extend(within.into_iter().flat_map(|(at, len)| on.at(at, len)));
+        Ok(())
+    });
+    if let Err(why) = each.try_for_each(|x| x) {
+        // (LVM on a small partition: that whole, whatever is in it.)
+        let whole = volumes.iter().fold(0u64, |n, v| n.saturating_add(v.1));
+        let whole = whole.saturating_mul(3);
+        if part.size().div_ceil(PLACE) > whole {
+            return Err(why);
+        }
+        all = spread(&[(0, part.size())], whole);
+    }
     all.sort_unstable();
     let mut done = 0;
     all.retain_mut(|(at, len)| {
@@ -56,21 +166,21 @@ pub(super) fn places(
     Ok(all)
 }
 
-/// The same, in any order, of what isn't LVM's.
-fn within(part: &dyn ByteSource, kind: &str, n: u64) -> Result<Vec<Stretch>, &'static str> {
-    let all = [(0, part.size())];
+/// The same of one VOLUME, which is read through DEVICE, in any order.
+fn within(device: &dyn ByteSource, volume: &Volume, n: u64) -> Result<Vec<Stretch>, &'static str> {
+    let all = [(0, device.size())];
     // What a hard disk reads in one go while it gets to N places and a half.
     let whole = n.saturating_mul(3);
-    let places = match kind {
+    let places = match volume.kind.as_str() {
         // (systemd-boot writes a random seed to the disk it starts from, and
         // the system then a new one, elsewhere: what is free may differ.)
-        "vfat" => Some(used(part).map_or_else(|_| spread(&all, n), |u| spread(&u.spans, n))),
-        _ if part.size().div_ceil(PLACE) <= whole => Some(spread(&all, whole)),
-        "ext2" | "ext3" | "ext4" => ext(part, n),
+        "vfat" => Some(used(device).map_or_else(|_| spread(&all, n), |u| spread(&u.spans, n))),
+        _ if device.size().div_ceil(PLACE) <= whole => Some(spread(&all, whole)),
+        "ext2" | "ext3" | "ext4" => ext(device, n),
         // (Nor does one whose log is empty tell whether it was in use since.)
-        "xfs" if Log::read(part).and_then(|log| log.when()).is_none() => return Err(UNSAID),
-        "xfs" => xfs(part, n),
-        "btrfs" => btrfs(part, n),
+        "xfs" if volume.when.is_none() => return Err(UNSAID),
+        "xfs" => xfs(device, n),
+        "btrfs" => btrfs(device, n),
         "crypto_LUKS" | "LVM2_member" => None,
         // (What this program doesn't open.)
         _ => Some(spread(&all, n)),
@@ -78,24 +188,18 @@ fn within(part: &dyn ByteSource, kind: &str, n: u64) -> Result<Vec<Stretch>, &'s
     places.ok_or(UNSEEN)
 }
 
-/// A logical volume: where on its physical one PART its extents are, and what
-/// it holds.
-pub(super) struct Volume<'a> {
-    part: &'a dyn ByteSource,
-    extents: Vec<Stretch>,
-    pub(super) holds: Option<Content>,
+/// What is in some EXTENTS of a device, one after the other.
+pub(super) struct On<'a> {
+    pub(super) device: &'a dyn ByteSource,
+    pub(super) extents: &'a [Stretch],
 }
 
-impl Volume<'_> {
-    fn kind(&self) -> &str {
-        self.holds.as_ref().map_or("", |c| &c.kind)
-    }
-
-    /// Where on the physical volume its LEN bytes at AT are.
-    fn on(&self, at: u64, len: u64) -> Vec<Stretch> {
+impl On<'_> {
+    /// Where on the device its LEN bytes at AT are.
+    fn at(&self, at: u64, len: u64) -> Vec<Stretch> {
         let (mut skip, mut left) = (at, len);
         let mut on = Vec::new();
-        for &(start, size) in &self.extents {
+        for &(start, size) in self.extents {
             let n = size.saturating_sub(skip).min(left);
             if n > 0 {
                 on.push((start.saturating_add(skip), n));
@@ -107,15 +211,15 @@ impl Volume<'_> {
     }
 }
 
-impl ByteSource for Volume<'_> {
+impl ByteSource for On<'_> {
     fn size(&self) -> u64 {
-        (self.extents.iter()).fold(0, |n, e| n.saturating_add(e.1))
+        size(self.extents)
     }
     fn read_at(&self, at: u64, len: usize) -> Vec<u8> {
         let mut got = Vec::new();
-        for (at, len) in self.on(at, len as u64) {
+        for (at, len) in self.at(at, len as u64) {
             let len = usize::try_from(len).unwrap_or(0);
-            let b = self.part.read_at(at, len);
+            let b = self.device.read_at(at, len);
             let short = b.len() < len;
             got.extend(b);
             if short {
@@ -126,10 +230,10 @@ impl ByteSource for Volume<'_> {
     }
 }
 
-/// The logical volumes on PART, an LVM physical one.  None where its metadata
-/// doesn't say where what is in them is, as of those in a thin pool or on
-/// another physical volume too, or of too many.
-pub(super) fn volumes(part: &dyn ByteSource) -> Option<Vec<Volume<'_>>> {
+/// The extents of each logical volume on PART, an LVM physical one.  None where
+/// its metadata doesn't say where what is in them is, as of those in a thin
+/// pool or on another physical volume too, or of too many.
+pub(super) fn volumes(part: &dyn ByteSource) -> Option<Vec<Vec<Stretch>>> {
     let pv = lvm::probe(part)?;
     let vg = pv.extra?;
     let int = |v: &Value, key| v.get(key).and_then(Value::as_u64);
@@ -157,33 +261,9 @@ pub(super) fn volumes(part: &dyn ByteSource) -> Option<Vec<Volume<'_>>> {
         if away || volumes.len() >= 64 {
             return None;
         }
-        let holds = None;
-        let mut lv = Volume {
-            part,
-            extents,
-            holds,
-        };
-        lv.holds = probe_all(&lv).into_iter().next();
-        volumes.push(lv);
+        volumes.push(extents);
     }
     Some(volumes)
-}
-
-/// Where to compare the `volumes` on PART, but for swap: N places, shared out
-/// by their size, and MORE of each, up to N in all.
-fn logical_volumes(part: &dyn ByteSource, n: u64) -> Result<Vec<Stretch>, &'static str> {
-    let mut volumes = volumes(part).ok_or(UNSEEN)?;
-    volumes.retain(|lv| lv.kind() != "swap");
-    let all = (volumes.iter()).fold(0u64, |n, lv| n.saturating_add(lv.size()));
-    let more = n.checked_div(volumes.len() as u64).unwrap_or(0).min(MORE);
-    let mut places = Vec::new();
-    for lv in &volumes {
-        let share = n.saturating_mul(lv.size()).checked_div(all);
-        let n = share.unwrap_or(0).saturating_add(more);
-        let within = within(lv, lv.kind(), n)?;
-        places.extend(within.into_iter().flat_map(|(at, len)| lv.on(at, len)));
-    }
-    Ok(places)
 }
 
 /// Some N places, evenly over STRETCHES; all of them where there are no more.
@@ -276,31 +356,33 @@ fn xfs(part: &dyn ByteSource, n: u64) -> Option<Vec<Stretch>> {
     let sb = part.read_exact_at(0, 512)?;
     let block = u64::from(be32(&sb, 4));
     let group = u64::from(be32(&sb, 84)).checked_mul(block)?;
-    let groups = Some(be32(&sb, 88)).filter(|&n| n > 0)?;
-    let step = usize::try_from(groups.div_ceil(256)).ok()?;
-    let each = n.div_ceil(groups.min(256).into());
+    let groups = Some(be32(&sb, 88)).filter(|n| (1..=1 << 20).contains(n))?;
+    // (To look at one takes a hard disk as long as to compare a place or two,
+    // and so does each block of its inodes' tree.)
+    let some = u32::try_from(n / 8).ok()?.max(4);
+    let step = groups.div_ceil(some);
+    let each = n.div_ceil(u64::from(groups.div_ceil(step)).saturating_mul(4));
     let (mut starts, mut notes, mut used) = (Vec::new(), Vec::new(), Vec::new());
-    for no in (0..groups).step_by(step) {
+    let mut taken = 0;
+    for no in 0..groups {
         let start = group.checked_mul(no.into())?;
-        let free = part.read_exact_at(start.checked_add(be16(&sb, 102).into())?, 64)?;
-        let taken = be32(&free, 12).checked_sub(be32(&free, 52));
-        let taken = taken.filter(|_| free.starts_with(b"XAGF"))?;
-        starts.push((start, PLACE));
-        notes.extend(xfs_inodes(part, &sb, start, each)?);
-        used.push((start, u64::from(taken).checked_mul(block)?));
+        let mut first = 0;
+        if no.checked_rem(step) == Some(0) {
+            let free = part.read_exact_at(start.checked_add(be16(&sb, 102).into())?, 64)?;
+            let blocks = be32(&free, 12).checked_sub(be32(&free, 52));
+            let blocks = blocks.filter(|_| free.starts_with(b"XAGF"))?;
+            taken = u64::from(blocks).checked_mul(block)?;
+            starts.push((start, PLACE));
+            first = PLACE;
+            let inodes = xfs_inodes(part, &sb, start, each)?.into_iter();
+            notes.extend(inodes.filter(|x| x.0.saturating_sub(start) >= first));
+        }
+        // (Of one that isn't looked at, as much as of the last that was.)
+        used.push((start.checked_add(first)?, taken.saturating_sub(first)));
     }
+    // (`both` takes half as many again.)
+    let n = n.saturating_sub((starts.len() as u64).saturating_mul(2) / 3);
     Some([starts, both(notes, &used, n)].concat())
-}
-
-/// The first inodes that each allocation group of an XFS has, of 16 of them.
-pub(super) fn xfs_first(part: &dyn ByteSource) -> Option<Vec<Stretch>> {
-    let sb = part.read_exact_at(0, 512)?;
-    let group = u64::from(be32(&sb, 84)).checked_mul(be32(&sb, 4).into())?;
-    let first = |no: u32| {
-        let start = group.checked_mul(no.into())?;
-        xfs_inodes(part, &sb, start, 1)?.first().copied()
-    };
-    Some((0..be32(&sb, 88).min(16)).filter_map(first).collect())
 }
 
 /// Where the allocation group at START of an XFS with the superblock SB has
@@ -447,6 +529,7 @@ pub(super) mod sample {
     pub(crate) fn xfs_head(groups: u32, blocks: u32) -> Vec<(u64, Vec<u8>)> {
         let mut head = crate::probe::xfs::sample::image("data");
         head[48..56].copy_from_slice(&100_000_u64.to_be_bytes());
+        head[240..248].copy_from_slice(&[0, 0, 0, 1, 0, 0, 0, 1]);
         head[84..88].copy_from_slice(&blocks.to_be_bytes());
         head[88..92].copy_from_slice(&groups.to_be_bytes());
         (head[123], head[124]) = (3, 26);
@@ -488,6 +571,19 @@ pub(super) mod sample {
         b
     }
 
+    /// An XFS whose GROUPS are of BLOCKS each, a half of them in use, with 64
+    /// inodes every 256 MiB.
+    #[allow(clippy::arithmetic_side_effects)]
+    pub(crate) fn xfs_of(groups: u32, blocks: u32) -> Vec<(u64, Vec<u8>)> {
+        let mut has = xfs_head(groups, blocks);
+        for start in (0..groups).map(|no| u64::from(no) * u64::from(blocks) * 4096) {
+            has.extend(xfs_group(start, blocks, blocks / 2, 1));
+            let tree = xfs_tree(*b"IAB3", 0..blocks.div_ceil(1 << 16), 0);
+            has.push((start + 3 * 4096, tree));
+        }
+        has
+    }
+
     /// What an XFS of a terabyte says of where its files are.  Four allocation
     /// groups of 250 GiB, with 200, 10, 10 and 10 of it in use, and the inodes
     /// 256 MiB apart: 750 times 64 in the first group, in a tree with three
@@ -514,17 +610,37 @@ pub(super) mod sample {
 
 #[cfg(test)]
 mod tests {
+    use super::super::{halves::compared, logged::Log};
     use super::sample::{Big, ext4, xfs, xfs_group, xfs_head, xfs_tree};
     use super::*;
+    use crate::bytes::MemSource;
+    use crate::probe::probe_all;
+    use std::cell::Cell;
     use std::sync::Arc;
 
     const G: u64 = 1 << 30;
 
+    /// N places on a device of SIZE bytes that HAS a KIND.
+    fn of(
+        size: u64,
+        has: Vec<(u64, Vec<u8>)>,
+        kind: &str,
+        n: u64,
+    ) -> Result<Vec<Stretch>, &'static str> {
+        let reads = Arc::default();
+        let device = Big { size, has, reads };
+        let volume = Volume {
+            extents: vec![(0, size)],
+            kind: kind.into(),
+            when: Log::read(&device).and_then(|log| log.when()),
+        };
+        places(&Kept::new(&device), &[(&volume, n)])
+    }
+
     /// The places on a device of SIZE bytes that starts with HEAD.
     #[allow(clippy::arithmetic_side_effects)]
     fn on(size: u64, head: Vec<u8>, kind: &str, n: u64) -> Vec<Stretch> {
-        let (has, reads) = (vec![(0, head)], Arc::default());
-        let all = places(&Big { size, has, reads }, kind, n).unwrap();
+        let all = of(size, vec![(0, head)], kind, n).unwrap();
         // In order, apart, none empty, none past the end.
         let mut done = 0;
         for (at, len) in &all {
@@ -553,8 +669,57 @@ mod tests {
     /// Whether it is said where to compare a device of SIZE bytes that starts
     /// with HEAD.
     fn seen(size: u64, head: Vec<u8>, kind: &str) -> bool {
-        let (has, reads) = (vec![(0, head)], Arc::default());
-        places(&Big { size, has, reads }, kind, 576).is_ok()
+        of(size, vec![(0, head)], kind, 576).is_ok()
+    }
+
+    /// What is read of a device in pieces is what it has, and each place is
+    /// read once.  One with a bad sector has the rest.
+    #[test]
+    fn a_place_is_read_once_and_right() {
+        struct Device(Vec<u8>, Cell<u32>);
+        impl ByteSource for Device {
+            fn size(&self) -> u64 {
+                self.0.len() as u64
+            }
+            fn read_at(&self, at: u64, len: usize) -> Vec<u8> {
+                self.1.set(self.1.get() + 1);
+                let got = MemSource(self.0.clone()).read_at(at, len);
+                let bad = (2 << 20) + 5000;
+                if (at..at + got.len() as u64).contains(&bad) {
+                    return Vec::new();
+                }
+                got
+            }
+        }
+        let bytes = (0..5_500_000u32)
+            .flat_map(|n| (n / 4).to_le_bytes())
+            .step_by(4);
+        let device = Device(bytes.collect(), Cell::default());
+        let kept = Kept::new(&device);
+        for (at, len) in [
+            (0, 512),
+            (1000, 5000),
+            (PLACE - 100, 200),
+            (PLACE - 7, 1 << 20),
+            (3 * PLACE - 1, 1),
+            (2 * PLACE + 4096, 512),
+            (2 * PLACE + 4608, 512),
+            (5 * PLACE, 1 << 20),
+            (5_499_999, 512),
+            (6 * PLACE, 10),
+            (0, 3 << 20),
+            (3 * PLACE, 2 << 20),
+        ] {
+            assert_eq!(kept.read_at(at, len), device.read_at(at, len), "{at}+{len}");
+        }
+        let device = Device(vec![7; 5 << 20], Cell::default());
+        let kept = Kept::new(&device);
+        for at in [0, 3 * PLACE, 4 * PLACE, 0, 3 * PLACE + 9] {
+            for at in (at..at + 90_000).step_by(1000) {
+                assert_eq!(kept.read_at(at, 512), [7; 512]);
+            }
+        }
+        assert_eq!(device.1.get(), 3);
     }
 
     /// One of no more than three times N places is compared whole.  A bigger
@@ -624,9 +789,8 @@ mod tests {
     /// An XFS and a btrfs of a terabyte.
     #[test]
     fn an_xfs_and_a_btrfs_are_compared_all_over_and_more_where_their_files_are() {
-        let has = xfs();
-        let (size, reads) = (1000 * G, Arc::default());
-        let xfs = places(&Big { size, has, reads }, "xfs", 576).unwrap();
+        let size = 1000 * G;
+        let xfs = of(size, xfs(), "xfs", 576).unwrap();
         let block = |group: u64, no: u64| group * 250 * G + no * 4096;
         // 300 GiB, taken from its start.
         let mut head = crate::probe::btrfs::sample::image("root", 0);
@@ -667,10 +831,7 @@ mod tests {
     #[test]
     fn an_xfs_whose_log_is_empty_is_compared_whole_or_not_at_all() {
         let mut has = xfs();
-        let of = |has: &Vec<(u64, Vec<u8>)>, size| {
-            let (has, reads) = (has.clone(), Arc::default());
-            places(&Big { size, has, reads }, "xfs", 576)
-        };
+        let of = |has: &Vec<_>, size| of(size, has.clone(), "xfs", 576);
         assert!(of(&has, 1000 * G).is_ok());
         // (A log with no inode in it, and all of its operations' room empty.)
         has[1].1 = super::super::logged::sample::record(1, 32 << 10, &[]);
@@ -681,18 +842,19 @@ mod tests {
         assert_eq!(of(&has, 1728 * PLACE).unwrap().len(), 1728);
     }
 
-    /// One that was made small, and big since, has many groups: some of them.
+    /// One that was made small, and big since, has many groups: some of them
+    /// are looked at, and the others taken to be like them.
     #[test]
     fn an_xfs_of_many_groups_is_compared_in_some_of_them() {
         let mut has = xfs_head(1000, 1 << 18);
-        for start in (0..1000).step_by(4).map(|no| no * G) {
+        for start in (0..1000).step_by(14).map(|no| no * G) {
             has.extend(xfs_group(start, 1 << 18, 1 << 17, 1));
             has.push((start + 3 * 4096, xfs_tree(*b"IAB3", 1..3, 0)));
         }
-        let (size, reads) = (1000 * G, Arc::default());
-        let all = places(&Big { size, has, reads }, "xfs", 576).unwrap();
-        assert!((700..=1118).contains(&all.len()), "{}", all.len());
-        for start in (0..1000).step_by(4).map(|no| no * G) {
+        let all = of(1000 * G, has, "xfs", 576).unwrap();
+        assert!((700..=864).contains(&all.len()), "{}", all.len());
+        assert!(gap(&all, 0, 1000 * G) < 2 * G);
+        for start in (0..1000).step_by(14).map(|no| no * G) {
             for at in [start, start + 256 * PLACE] {
                 assert_eq!(gap(&all, at, at + 64 * 512), 0, "{at}");
             }
@@ -741,7 +903,11 @@ mod tests {
                 (at(220_000), xfs_head(4, 1 << 18).remove(0).1),
             ];
             let reads = Arc::default();
-            places(&Big { size, has, reads }, "LVM2_member", 576)
+            let part = Big { size, has, reads };
+            let volumes = compared(&part, &probe_all(&part));
+            let sizes: Vec<u64> = volumes.iter().map(Volume::size).collect();
+            let volumes: Vec<_> = volumes.iter().zip(shares(&sizes)).collect();
+            places(&part, &volumes)
         };
         // (And one on another disk.)
         let places = of(&lv("lost", &[("\"pv1\", 300", 10)]), 1000 * G).unwrap();

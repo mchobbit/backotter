@@ -1205,12 +1205,13 @@ impl<'a> Opener<'a> {
     fn whole_disks(&mut self) -> R<()> {
         // (A disk that anything holds is no such one: `guard` lets none by.)
         let plain = |d: &&Dev| d.ty == "disk" && d.children.iter().all(|c| self.is_part(c));
-        self.marked = (self.devs.iter().filter(plain))
-            .filter_map(|d| {
-                let src = self.h.direct(&d.name)?;
-                Disk::read(&d.name, &*src, self.sector_size(d), !d.children.is_empty())
-            })
+        let disks: Vec<_> = (self.devs.iter().filter(plain))
+            .filter_map(|d| Some((d, self.h.direct(&d.name)?, self.sector_size(d))))
             .collect();
+        let read = disks
+            .into_iter()
+            .map(|(d, src, ss)| move || Disk::read(&d.name, &*src, ss, !d.children.is_empty()));
+        self.marked = halves::at_once(read).into_iter().flatten().collect();
         halves::compare(&mut self.marked, |dev| self.h.direct(dev));
         let mut notes = Vec::new();
         for (i, d) in self.marked.iter().enumerate() {

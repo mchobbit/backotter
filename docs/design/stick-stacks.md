@@ -483,17 +483,21 @@ Where it departs from the plan:
   file system that says it was written to later isn't what the machine runs
   on, even where its disks are alike, one copied onto the other since: an
   ext says so in its superblock, an XFS in its log, at whose end the inodes
-  it changed last are, with their times (`source/logged.rs`), and in the
-  change times of the first inodes of its allocation groups, and in LVM each
-  of them does.
+  it changed last are, with their times (`source/logged.rs`), and in LVM
+  each of them does.
 - What a mount writes is at the start of a partition, so a half that was
   copied onto the other has it too, wherever the copy stopped or left a
   part out.  So the disks themselves are compared as well
-  (`source/samples.rs`): some 512 places of 1 MiB, shared out by size,
-  and 64 more of each partition, and half as many again, or all of a
-  partition that is no more than two times as big, which takes as long:
-  by reckoning (15 ms a place) some fifteen seconds on a hard disk, and
-  up to half a minute with many logical volumes.  They are where a file
+  (`source/samples.rs`): some 512 places of 1 MiB, shared out by size over
+  the file systems on the array, each logical volume one of them, and 64
+  more of each, and half as many again, or all of one that is no more than
+  two times as big, which takes as long.  By reckoning (15 ms to get to a
+  place, and 7 to read it) that is some twenty seconds on a hard disk, as
+  all the disks are read at once.  Where there are many file systems each
+  has fewer places, so it takes no more than some thirty, however many
+  there are.  (`source open` looks at each logical volume for more than
+  this: with 10, 25 and 60 of them it took 33, 37 and 45 seconds in all, on
+  loop devices made as slow as that.)  The places are where a file
   system notes each file that comes, goes or changes: an ext's bitmaps and
   its inodes in use, an XFS's inodes, which it has a tree of, and the
   starts of its allocation groups.  A third of them, or what those leave,

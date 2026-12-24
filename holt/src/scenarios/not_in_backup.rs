@@ -1205,7 +1205,7 @@ fn idle(state: u64) -> &'static str {
             "ZFS: the exported ZFS pool tank (GUID 888) on sdk1 of disk sdk isn't imported: nothing in it is in the backup, and bko-holt load refuses this dump as it stands; "
         }
         2 => {
-            "ZFS: the ZFS pool tank (GUID 888) on sdk1 of disk sdk was destroyed, but its labels are still there: nothing that was in it is in the backup, and bko-holt load may refuse this dump as it stands; "
+            "ZFS: the ZFS pool tank (GUID 888) on sdk1 of disk sdk was destroyed, but its labels are still there: nothing that was in it is in the backup, and bko-holt load refuses this dump as it stands; "
         }
         _ => {
             "ZFS: the ZFS pool tank (GUID 888) on sdk1 of disk sdk isn't imported: nothing in it is in the backup, and bko-holt load refuses this dump as it stands; "
@@ -1234,8 +1234,6 @@ fn a_pool_that_isnt_imported_is_said_by_the_dump() {
         };
         let w = zfs_warning(&v);
         assert_eq!(w, format!("{}{import}; {WITHOUT_SDK}", idle(state)));
-        // (It says of a destroyed one's dump that load may refuse it: today
-        // it does.)
         let b = planned_on(&v, "sda");
         assert_eq!(refused_pools(&b), ["tank"], "{state}: {:?}", b.problems);
         let (code, text) = load(&v, &rescue, &maps);
@@ -1583,21 +1581,21 @@ fn an_old_pools_labels_under_what_is_in_use_are_not_to_be_cleared() {
     let mount = "24 22 8:161 / /srv rw,relatime shared:3 - xfs /dev/sdk1 rw\n";
     let fstab = "/dev/sdk1 /srv xfs defaults 0 2\n";
     // What is said of sdk1 in use as NOW.
-    let said = |now: &str, refuses: &str, or: &str| {
+    let said = |now: &str, or: &str| {
         format!(
-            "ZFS: sdk1 is in use ({now}), but still has the labels of an older ZFS pool, tank (GUID 888), that isn't imported: bko-holt load {refuses} this dump as it stands; don't import that pool or clear its labels on sdk1 yet, which would destroy what sdk1 holds now: save that first, then clear them (`zpool labelclear -f /dev/sdk1`; a new filesystem alone leaves them there), make sdk1 anew, then dump and back up again{or}"
+            "ZFS: sdk1 is in use ({now}), but still has the labels of an older ZFS pool, tank (GUID 888), that isn't imported: bko-holt load refuses this dump as it stands; don't import that pool or clear its labels on sdk1 yet, which would destroy what sdk1 holds now: save that first, then clear them (`zpool labelclear -f /dev/sdk1`; a new filesystem alone leaves them there), make sdk1 anew, then dump and back up again{or}"
         )
     };
     let without =
         "; or dump again without that disk (--exclude-disk sdk), which leaves out everything on it";
     // Destroyed or not.
-    for (state, refuses) in [(0, "refuses"), (2, "may refuse")] {
+    for state in [0, 2] {
         let t = machine("not-in-backup-idle-xfs", fstab, mount);
         let cfg = pool("tank", 888, state, "sdk1");
         data_disk(&t, "sdk", (8, 160), &mbr_disk(&made_over(&cfg, &srv)));
         let v = run(&t, true, FakeRunner::default());
         let w = zfs_warning(&v);
-        assert_eq!(w, said("xfs mounted at /srv", refuses, without));
+        assert_eq!(w, said("xfs mounted at /srv", without));
         assert_eq!(refused_pools(&planned_on(&v, "sda")), ["tank"]);
         leave_out(&t, FakeRunner::default(), &w);
     }
@@ -1614,7 +1612,7 @@ fn an_old_pools_labels_under_what_is_in_use_are_not_to_be_cleared() {
         "Filename\tType\tSize\tUsed\tPriority\n/dev/sdk1 partition 65532 0 -2\n",
     );
     let w = zfs_warning(&run(&t, true, FakeRunner::default()));
-    assert_eq!(w, said("active swap", "refuses", ""));
+    assert_eq!(w, said("active swap", ""));
     // Label 1 of a pool that once had the whole of sda, below partition 1.
     let t = machine("not-in-backup-idle-whole", "", "");
     let mut img = std::fs::read(t.p("/dev/sda")).unwrap();
@@ -1627,7 +1625,7 @@ fn an_old_pools_labels_under_what_is_in_use_are_not_to_be_cleared() {
     let w = zfs_warning(&run(&t, true, FakeRunner::default()));
     assert_eq!(
         w,
-        said("it has partitions", "refuses", "").replace("sdk1", "sda")
+        said("it has partitions", "").replace("sdk1", "sda")
     );
     // The same label in a PV with an active LV.
     let t = machine("not-in-backup-idle-pv", "", "");
@@ -1638,7 +1636,7 @@ fn an_old_pools_labels_under_what_is_in_use_are_not_to_be_cleared() {
     let w = zfs_warning(&run(&t, true, FakeRunner::default()));
     assert_eq!(
         w,
-        said("LVM2_member, with dm-20, dm-21 on it", "refuses", "")
+        said("LVM2_member, with dm-20, dm-21 on it", "")
     );
 }
 

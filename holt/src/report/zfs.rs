@@ -996,7 +996,7 @@ impl Here<'_> {
         }
         let state = p.get_u64("state");
         let destroyed = state == Some(2);
-        let refuses = self.refuses(destroyed);
+        let refuses = self.refuses();
         let used = self.used(&on);
         if !used.is_empty() {
             return self.reused(&who, &on, &used, &disks, &refuses);
@@ -1728,13 +1728,12 @@ impl Here<'_> {
         )
     }
 
-    /// That load refuses the dump (a DESTROYED pool's: may), and its option
-    /// that leaves the pools that aren't imported alone, with all of their
-    /// disks (`Layout::only_pools`): where it has pools to keep, and those
-    /// disks have nothing the system needs.
-    fn refuses(&self, destroyed: bool) -> String {
-        let may = if destroyed { "may refuse" } else { "refuses" };
-        let refuses = format!("bko-holt load {may} this dump as it stands");
+    /// That load refuses the dump, and its option that leaves the pools that
+    /// aren't imported alone, with all of their disks (`Layout::only_pools`):
+    /// where it has pools to keep, and those disks have nothing the system
+    /// needs.
+    fn refuses(&self) -> String {
+        let refuses = "bko-holt load refuses this dump as it stands".to_string();
         let pools: Vec<String> = self
             .v
             .arr_at(&["storage", "zfs", "tools", "imported_pools"])
@@ -2276,8 +2275,7 @@ mod tests {
             ("destroyed", none(), Some(2), "the ZFS pool tank (GUID 7) on sdb1, sdc1 was destroyed, but its labels are still there: nothing that was in it is in the backup, and", "`zpool import -D -N 7`"),
         ] {
             let (w, plain) = said(r, &tank(state), false, &[], None, false);
-            let refuses = if state == Some(2) { "may refuse" } else { "refuses" };
-            let starts = format!("ZFS: {starts} bko-holt load {refuses} this dump");
+            let starts = format!("ZFS: {starts} bko-holt load refuses this dump");
             let says = [fix, "zpool labelclear", "dump and back up again"];
             if w.len() != 1 || !plain.is_empty() || !w[0].starts_with(&starts) || !says.iter().all(|x| w[0].contains(x)) {
                 wrong.push(format!("{what}: {w:?}, {plain:?}"));

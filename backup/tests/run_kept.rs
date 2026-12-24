@@ -10,7 +10,6 @@ use bko_backup::run::report::Report;
 use bko_backup::run::{self, Host, Options, Paths, Start};
 use bko_backup::snap::listing::Listing;
 use bko_backup::store::{Machine, Store};
-use bko_backup::tree::blank::Look;
 use bko_backup::tree::{Plan, Setup};
 use bko_holt::json::Value;
 use bko_holt::testutil::TempDir;
@@ -82,12 +81,8 @@ impl Host for Test {
     }
 
     /// Only the starts of `vda32` and `md126p2` are all zeros.
-    fn look(&mut self, dev: &str) -> Look {
-        if dev.ends_with("vda32") || dev.ends_with("md126p2") {
-            Look::Blank
-        } else {
-            Look::Unknown
-        }
+    fn blank(&mut self, dev: &str) -> bool {
+        dev.ends_with("vda32") || dev.ends_with("md126p2")
     }
 
     fn others(&mut self, _layout: &Value, _setup: &Setup<'_>) -> Result<Vec<String>, Stop> {
@@ -338,8 +333,8 @@ fn what_setup_left_out_is_marked() {
 }
 
 /// QA 10+22: the LUKS2 headers a backup has are those its layout lists, or
-/// its read-back fails: that of a volume in an LVM group that is left out
-/// isn't kept, that of a container left out closed is.
+/// its read-back fails: neither that of a volume in an LVM group that is left
+/// out is kept, nor that of a container left out closed.
 #[test]
 fn the_headers_kept_are_those_the_layout_lists() {
     let mut l = dump();
@@ -373,8 +368,7 @@ fn the_headers_kept_are_those_the_layout_lists() {
     }
     let left_out = r#"{"uuid": "W-1"}, {"uuid": "P-1"}, {"uuid": "L-1"}"#;
     let (saved, headers, _) = kept(l, left_out);
-    assert_eq!(files(&saved), ["vda35.img"]);
-    assert_eq!(headers, ["vda35.img"]);
+    assert_eq!((files(&saved), headers), (vec![], vec![]));
 }
 
 /// QA 10+22: a run keeps the layout it judges.  Firmware RAID goes with what

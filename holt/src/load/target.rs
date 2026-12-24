@@ -574,15 +574,10 @@ pub(crate) fn same_identity(src: &Disk, t: &BlockDev) -> bool {
 /// a dump that has none), they can't be told apart, and the open stage
 /// takes the target for the source's own disk (J14, J19).
 pub(crate) fn other_disk(src: &Disk, t: &BlockDev) -> bool {
-    same_serial(src, t) == Some(false)
-}
-
-/// Whether SRC and T have one WWID or serial number; None where either side
-/// lacks them.
-pub(crate) fn same_serial(src: &Disk, t: &BlockDev) -> Option<bool> {
-    let wwid = known(&src.wwid).zip(known(&t.wwid));
-    let ids = wwid.or_else(|| known(&src.serial).zip(known(&t.serial)));
-    ids.map(|(a, b)| a == b)
+    if let (Some(a), Some(b)) = (known(&src.wwid), known(&t.wwid)) {
+        return a != b;
+    }
+    matches!((known(&src.serial), known(&t.serial)), (Some(a), Some(b)) if a != b)
 }
 
 /// An identity field with something in it.

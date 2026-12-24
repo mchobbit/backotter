@@ -1912,9 +1912,7 @@ btrfs geometry and features.
   f2fs, nilfs2, JFS (not with an external log), bcachefs (on one device,
   unencrypted), FAT and swap, and on the other systems their own (UFS/FFS,
   HAMMER2, BFS, ZFS).  NTFS and exFAT partitions, say a Windows install next
-  to Linux, are left empty, and `plan` says so; so is, on Linux, any other
-  one nothing mounted when the dump was made, whose files are in no backup
-  (a BSD's UFS next to Linux);
+  to Linux, are left empty, and `plan` says so;
 - multipath, dm-integrity and dm-verity devices;
 - a PCLinuxOS root on LUKS, LVM or md RAID (its nash image;
   docs/design/pclinuxos.md).

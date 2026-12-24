@@ -256,9 +256,10 @@ pub struct Options {
     /// device with nothing recognised on it may be left empty and unmounted
     /// (load/unrecognised.rs), or a filesystem mounted nowhere at the dump
     /// whose only copy a target holds may be made anew, empty
-    /// (load/unbacked.rs `only_copy_problems`), or something bko-backup's
-    /// setup left out may be erased (load/left_out.rs), or a stale same-named
-    /// ZFS pool's device a target holds (`stale_pool_problems`).
+    /// (load/unbacked.rs `only_copy_problems`), or a stale same-named ZFS
+    /// pool's device a target holds may be erased (`stale_pool_problems`),
+    /// or a target (`/dev/vdb`) though something isn't in the backup
+    /// (load/left_out.rs).
     pub accept_empty: Vec<String>,
     /// --leave-out-disk SRC: source disks (kernel names) that get no target
     /// and aren't made, whose files aren't in the backup (`SteamOS`;
@@ -483,12 +484,9 @@ Rebuilds the disks LAYOUT.json (from `bko-holt dump`) describes, in stages:
                     erased with the rest, rather than being a problem.  Or
                     a device of a ZFS pool that wasn't imported when the
                     dump was made: that pool isn't made again, rather than
-                    being a problem.  Or, as the refusal names it, what
-                    bko-backup left out (a device; a mapping, mapper/vault;
-                    a ZFS dataset, tank/old) and a target holds now, or
-                    anything else no backup has that such a target holds
-                    (/dev/vdb3): erased with the rest, rather than being a
-                    problem
+                    being a problem.  Or a target (/dev/vdb) that isn't
+                    blank, where the backup names something that bko-backup
+                    left out of it: erased, rather than being a problem
   --key-file NAME=FILE
                     a LUKS container's (crypttab name; for a kept header its
                     LUKS label too, ubuntu-data-enc) or ZFS encryption
@@ -828,15 +826,23 @@ pub fn parse_args(args: &[String]) -> Result<Parsed, String> {
             }
             "--accept-empty" => {
                 let v = value(&mut it, a)?;
-                // (A crypttab name may have any characters.)
-                let word = |w: &str| !w.is_empty() && !w.contains(char::is_control);
-                let ok = match v.strip_prefix("/dev/") {
-                    Some(here) => word(here) && !here.contains('/'),
-                    None => !v.starts_with('-') && v.split('/').all(word),
+                let ok = match v.strip_prefix("/dev/").unwrap_or(&v).split_once('/') {
+                    Some((vg, lv)) => {
+                        !v.starts_with('/')
+                            && crate::sys::safe_lvm_name(vg)
+                            && crate::sys::safe_lvm_name(lv)
+                    }
+                    None => {
+                        let dev = v.strip_prefix("/dev/").unwrap_or(&v);
+                        !dev.is_empty()
+                            && !dev.starts_with('-')
+                            && dev.bytes()
+                                .all(|b| b.is_ascii_alphanumeric() || b"._-".contains(&b))
+                    }
                 };
                 if !ok {
                     return Err(format!(
-                        "--accept-empty {v}: give an LV as VG/LV, a device by its name in the layout (sda3) or a ZFS dataset, as the plan names it"
+                        "--accept-empty {v}: give an LV as VG/LV, a device by its name in the layout (sda3) or a target (/dev/vdb), as the plan names it"
                     ));
                 }
                 if !o.accept_empty.contains(&v) {
@@ -1739,14 +1745,10 @@ mod tests {
             "vtbd0p4.eli",
         ]);
         assert_eq!(o.accept_empty, vec!["sd0d", "vtbd0p4.eli"]);
-        // A ZFS dataset (load/left_out.rs).
-        let o = opts(&["l", "--accept-empty", "my tank/old/a:b", "--accept-empty", "tank/vm"]);
-        assert_eq!(o.accept_empty, vec!["my tank/old/a:b", "tank/vm"]);
-        // What a person calls a mapping, and a place on a target.
-        for ok in ["mapper/vault of Zoë", "zfs:tank/vm", "/dev/vdb3", "/dev/vdb:2048"] {
-            assert_eq!(opts(&["l", "--accept-empty", ok]).accept_empty, vec![ok]);
-        }
-        for bad in ["", "-x", "/dev/vg/x", "/dev/", "vg/", "/x", "vg//b", "vg/a\nb"] {
+        // A target (load/left_out.rs).
+        let o = opts(&["l", "--accept-empty", "/dev/vdb"]);
+        assert_eq!(o.accept_empty, vec!["/dev/vdb"]);
+        for bad in ["", "-x", "a b", "/dev/vg/x", "/dev/", "vg/", "/x", "vg/a/b", "vg/a b"] {
             let e = parse_args(&args(&["l", "--accept-empty", bad])).unwrap_err();
             assert!(e.contains("give an LV as VG/LV"), "{bad}: {e}");
         }

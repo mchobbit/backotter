@@ -10,7 +10,6 @@
 use super::{Host, Paths, Start, TargetRoom, busy};
 use crate::exit::{Exit, Stop};
 use crate::store::Machine;
-use crate::tree::blank::{self, Look};
 use crate::tree::{Plan, Setup, build, coverage, facts, others, prepare};
 use crate::{lock, ns, rootmeta, snap, special, sweep, tool};
 use bko_holt::json::{Obj, Value};
@@ -470,8 +469,8 @@ impl Host for System {
         special::live()
     }
 
-    fn look(&mut self, dev: &str) -> Look {
-        blank::look(Path::new(dev))
+    fn blank(&mut self, dev: &str) -> bool {
+        crate::tree::blank::zeros(Path::new(dev))
     }
 
     fn others(&mut self, layout: &Value, setup: &Setup<'_>) -> Result<Vec<String>, Stop> {

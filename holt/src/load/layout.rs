@@ -134,7 +134,7 @@ fn attrs(v: &Value) -> u64 {
     }
 }
 
-pub(super) fn table(v: &Value) -> Option<Table> {
+fn table(v: &Value) -> Option<Table> {
     let kind = match v.get("type").and_then(Value::as_str)? {
         "gpt" => TableKind::Gpt,
         "dos" | "mbr" => TableKind::Mbr,

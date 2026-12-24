@@ -1069,7 +1069,6 @@ pub(crate) mod tests {
     /// QA 22: a closed volume group with an LV that load can't make (RAID, a
     /// cache, a snapshot) or with a disk missing stops setup only until it is
     /// left out: the kept layout hasn't the group, opened at the run or not.
-    /// One load can make stays: an older stick's asks about each of its LVs.
     #[test]
     fn a_closed_group_that_load_can_not_make() {
         const VGS: &[&str] = &["storage", "lvm", "volume_groups"];
@@ -1120,7 +1119,6 @@ pub(crate) mod tests {
             (on_pv0, missing.as_str()),
             (on_pv0, ""),
         ] {
-            let stays = (segment, second) == (on_pv0, "");
             let l = group(segment, second, false);
             let lo = leave_all_out(&l);
             let view = Setup {
@@ -1135,15 +1133,12 @@ pub(crate) mod tests {
             }
             for l in [l, group(segment, second, true)] {
                 let kept = stored::stored(&l, &view);
-                let is = |g: &&Value| g.get_str("name") == Some("vg1");
-                let there = kept.arr_at(VGS).iter().any(|g| is(&g));
-                if there != stays {
-                    wrong.push(format!("{segment}: the group is there: {there}"));
-                }
+                let mut groups = kept.arr_at(VGS).iter();
+                assert!(!groups.any(|g| g.get_str("name") == Some("vg1")));
                 let mut disks = kept.arr_at(&["storage", "disks"]).iter();
                 let vdb = disks.find(|d| d.get_str("name") == Some("vdb")).unwrap();
-                assert_eq!(vdb.str_at(&["content", "type"]), Some("LVM2_member"));
-                assert_eq!(vdb.get("left_out"), Some(&Value::Bool(true)));
+                assert_eq!(vdb.get("content"), Some(&Value::Null));
+                assert_eq!(vdb.str_at(&["left_out", "type"]), Some("LVM2_member"));
             }
         }
         assert_eq!(wrong, Vec::<String>::new());
@@ -1405,7 +1400,7 @@ pub(crate) mod tests {
             let mut devs = coverage::each(&kept).into_iter();
             let (d, _) = devs.find(|(d, _)| d.get_str("name") == Some(name)).unwrap();
             assert_eq!(d.get("partition_table"), Some(&Value::Null), "{dev}");
-            let zeros = blank::marked(l.clone(), &mut |_| blank::Look::Blank);
+            let zeros = blank::marked(l.clone(), &mut |_| true);
             assert_eq!(stored::stored(&zeros, &NONE), l);
         }
         // A disk with no partitions yet.
@@ -1730,8 +1725,7 @@ pub(crate) mod tests {
                 p.said,
                 ["ZFS pool tank (on vda21): left out by setup: a restore doesn't bring it back"]
             );
-            // A destroyed one (`zpool import -D` brings it back, so the
-            // restore asks); a spare's label, of no pool.
+            // A destroyed one; a spare's label, of no pool.
             let l = with(&label("tank", "77", 2, "vda21"));
             let p = plan(&l, &NONE).unwrap();
             assert_eq!(p.entries, entries);
@@ -1739,7 +1733,6 @@ pub(crate) mod tests {
                 p.said,
                 ["ZFS pool tank (on vda21) was destroyed: not in the backup"]
             );
-            assert_eq!(marked(&l), ["vda21"]);
             let spare =
                 r#"{"name": null, "pool_guid": "", "state": 3, "member_devices": ["vda21"]}"#;
             assert_eq!(
@@ -1761,7 +1754,7 @@ pub(crate) mod tests {
             );
         }
         // An earlier install's, with the imported one's name (the dump
-        // warns of it): the restore asks.
+        // warns of it).
         for state in [0, 1, 2] {
             let mut l = corpus("chimera-zfs");
             let old = part(21, DATA, &member("77"), "");
@@ -1774,7 +1767,6 @@ pub(crate) mod tests {
                 plan(&corpus("chimera-zfs"), &NONE).unwrap().entries
             );
             assert_eq!(p.said, Vec::<String>::new());
-            assert_eq!(marked(&l), ["vda21"], "state {state}");
         }
     }
 
@@ -1832,17 +1824,14 @@ pub(crate) mod tests {
         let mut read = Vec::new();
         let one = blank::marked(l.clone(), &mut |dev| {
             read.push(dev.to_string());
-            match dev {
-                "/dev/vda21" => blank::Look::Blank,
-                _ => blank::Look::Unknown,
-            }
+            dev == "/dev/vda21"
         });
         // Only those nothing is recognised on are read.
         assert_eq!(read, ["/dev/vda21", "/dev/vda22"]);
         let items = uncovered(&one, &NONE).unwrap();
         assert_eq!(items.len(), 1, "{items:?}");
         assert!(items[0].why.starts_with("vda22 "), "{items:?}");
-        let none = blank::marked(l, &mut |_| blank::Look::Blank);
+        let none = blank::marked(l, &mut |_| true);
         assert_eq!(uncovered(&none, &NONE).unwrap(), []);
         let p = plan_restorable(&none, &NONE).unwrap();
         assert_eq!(

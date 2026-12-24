@@ -13,7 +13,6 @@
 use super::codes::{Problem, ProblemCode};
 use super::commands::Builder;
 use super::layout::device_in;
-use super::left_out::held;
 use crate::json::Value;
 use crate::parttable::NOTHING_TO_BACK_UP;
 
@@ -454,13 +453,6 @@ impl Builder<'_> {
             if (self.names.dev(&n.dev).is_none() && !untargeted) || self.is_raw_volume(&n.dev) {
                 continue;
             }
-            // One that bko-backup's setup left out, mounted as the run
-            // dumped: asked about where a target holds it (left_out.rs).
-            let left_out = self.layout.device(&n.dev).and_then(held).is_some();
-            if left_out && n.by != By::Fstab {
-                self.unmade.insert(n.dev.clone());
-                continue;
-            }
             // A line the dump couldn't resolve (by UUID= with no udev to
             // say whose) counts as the one for what was mounted there.
             let in_fstab = n.by == By::Fstab
@@ -537,9 +529,9 @@ impl Builder<'_> {
                     .with("by", n.by.as_str()),
             );
         }
-        self.left_out_notes();
         for u in unused(&self.layout.v) {
-            let left_out = self.layout.device(&u.dev).and_then(held).is_some();
+            // (left_out.rs has a note of its own.)
+            let left_out = super::left_out::is(self.layout, &u.dev);
             if !left_out && self.names.dev(&u.dev).is_some() {
                 self.notes.push(format!(
                     "{}: nothing bko-holt recognises is on it and nothing the dump ties to it mounts it: it comes back as an empty {}",

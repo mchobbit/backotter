@@ -552,22 +552,6 @@ pub(super) fn with_open(devs: &[Dev], mut out: BTreeSet<String>) -> BTreeSet<Str
     }
 }
 
-/// The names of SOME, and of all that they are on.
-pub(super) fn beneath<'a>(
-    devs: &'a [Dev],
-    some: impl Iterator<Item = &'a Dev>,
-) -> BTreeSet<&'a str> {
-    let mut out = BTreeSet::new();
-    let mut next: Vec<&str> = some.map(|d| d.name.as_str()).collect();
-    while let Some(name) = next.pop() {
-        if out.insert(name) {
-            let on = devs.iter().filter(|d| d.name == name).flat_map(|d| &d.on);
-            next.extend(on.map(String::as_str));
-        }
-    }
-    out
-}
-
 /// Whether D is only there while something of `LEFT_OUT` is open: all it is
 /// on is of that.
 fn gone_without(d: &Dev, left_out: &BTreeSet<String>) -> bool {
@@ -972,14 +956,6 @@ pub fn unrecognised(
 pub(super) fn unnamed(d: &Dev, devs: &[Dev]) -> bool {
     let unused = !d.mounted && d.holders.is_empty();
     d.unknown.is_some() && unused && !d.blank && d.needed.is_none() && way_out(d, devs).is_err()
-}
-
-/// Whether D holds one of POOLS that setup doesn't ask about, though no
-/// backup has it: a destroyed one (`zpool import -D` still finds it), or one
-/// with the name of an imported one that isn't it (an earlier install's).
-pub(super) fn old_pool(d: &Dev, pools: &[LabelPool]) -> bool {
-    let on = |p: &LabelPool| (p.namesake || p.destroyed) && p.on.contains(&d.name);
-    d.fstype.as_deref() == Some("zfs_member") && d.holders.is_empty() && pools.iter().any(on)
 }
 
 /// Every ZFS pool on the recorded disks is imported, or left out by setup

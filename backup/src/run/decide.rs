@@ -796,6 +796,11 @@ mod tests {
             r#"{"type": "crypto_LUKS", "version": "2", "uuid": "U", "keyslots": [], "tokens": []}"#,
         );
         assert!(token_only(&empty)[0].contains("none"));
+        // A header the dump couldn't read: no keyslot of it is known.
+        let unread = luks(
+            r#"{"type": "crypto_LUKS", "version": "2", "uuid": "U", "json_error": "unexpected character at 0"}"#,
+        );
+        assert_eq!(token_only(&unread), token_only(&empty));
         let l1 =
             luks(r#"{"type": "crypto_LUKS", "version": "1", "uuid": "U", "keyslots_active": 0}"#);
         assert_eq!(token_only(&l1).len(), 1);

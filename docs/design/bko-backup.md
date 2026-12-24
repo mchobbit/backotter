@@ -252,7 +252,9 @@ by name, rather than make a backup that would restore wrong.
     `systemd-recovery` keyslot counts as usable) is refused, exit 3,
     naming it, with "add a passphrase or recovery keyslot
     (`systemd-cryptenroll --recovery-key`) and keep it" (planted fault
-    F14).  The layout holds each header's keyslots and tokens, so
+    F14).  So is a LUKS2 volume whose header the dump couldn't read (load's
+    `luks_unread`): none of its keyslots is known.
+    The layout holds each header's keyslots and tokens, so
     bko-rescue can later say which key a kept header needs before the
     wipe.
 12. **State in one place.**  `/var/lib/backotter/` (mode 0700), backed up
@@ -583,7 +585,7 @@ root).*  Where this section left it open:
   a target.  Only said when a mounted file system is on a removable or USB
   disk as well as on a recorded one: such a disk can't be recorded.
   Setup's dump keeps no LUKS2 headers, so a volume whose kept header load
-  refuses (dm-integrity) is said by the runs only.
+  refuses (dm-integrity, OPAL) is said by the runs only.
 - The install ID: the earlier setup's; `--new-id` a new one; that of
   `setup-made`'s repository; a first setup a new UUID, or `root-<uuid>`
   (the root file system's UUID, as bko-stick-backup names it) when the

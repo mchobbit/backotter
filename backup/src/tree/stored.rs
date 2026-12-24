@@ -82,7 +82,8 @@ pub fn of_run(layout: &Value, config: &Config) -> Value {
 /// what it was (`load/left_out.rs`), and says what comes back empty.  What a
 /// load refuses to find (`taken`, `not_refused`) and what a disk of firmware
 /// RAID shows of it aren't there: the device holds nothing but the mark,
-/// which says what it held.
+/// which says what it held.  Nor is a closed volume group that load can't
+/// make.
 /// `storage.topology`, a text for people, stays the dump's.
 #[allow(clippy::too_many_lines, reason = "the layout, list by list")]
 pub fn stored(layout: &Value, setup: &Setup<'_>) -> Value {
@@ -169,9 +170,14 @@ pub fn stored(layout: &Value, setup: &Setup<'_>) -> Value {
         each(&mut l, at).for_each(|e| forget(e, "resolves_to"));
     }
     // A group is known by any of its physical volumes, a pool by its labels.
+    // (Load's pvcreate fails for one that isn't there.)
     drop_from(&mut l, GROUPS, &|g| {
-        let pvs = g.arr_at(&["physical_volumes"]);
-        !pvs.is_empty() && pvs.iter().all(|p| gone(p.get_str("device")))
+        let pvs = g.arr_at(&["physical_volumes"]).iter();
+        let (on, missing): (Vec<_>, Vec<_>) = pvs
+            .map(|p| p.get_str("device"))
+            .partition(|d| d.is_some() && !gone(*d));
+        let of_it = |d: &Option<&str>| left(*d);
+        !missing.is_empty() && on.iter().all(of_it) && on.iter().chain(&missing).any(of_it)
     });
     for g in each(&mut l, GROUPS) {
         each(g, &["physical_volumes"]).for_each(|p| forget(p, "device"));
@@ -219,30 +225,52 @@ pub fn stored(layout: &Value, setup: &Setup<'_>) -> Value {
         gone(w.as_str().and_then(|w| w.split(' ').next()))
     });
     let kept = out.devices.iter().map(String::as_str);
-    not_refused(l, kept.filter(|d| !gone(Some(d))))
+    not_refused(l, &kept.filter(|d| !gone(Some(d))).collect())
 }
 
-/// L, without the content of those of DEVS that load refuses it for (an XFS
-/// with a realtime section, a feature it can't name).
-fn not_refused<'a>(mut l: Value, devs: impl Iterator<Item = &'a str>) -> Value {
-    let mut now = None;
+/// L, without what load refuses it for of DEVS: a closed volume group on them
+/// alone (an LV that is RAID, a cache, a snapshot), whose physical volumes
+/// stay, and the content of one (an XFS with a realtime section, a feature it
+/// can't name).
+fn not_refused(mut l: Value, devs: &BTreeSet<&str>) -> Value {
+    if devs.is_empty() {
+        return l;
+    }
+    let mut n = restorable::refusals(&l);
+    let on_them = |g: &&Value| {
+        let pvs = g.arr_at(&["physical_volumes"]).iter();
+        let mut on = pvs.filter_map(|p| p.get_str("device")).peekable();
+        on.peek().is_some() && on.all(|d| devs.contains(d))
+    };
+    let groups: Vec<Value> = l.arr_at(GROUPS).iter().filter(on_them).cloned().collect();
+    for g in groups {
+        l = if_fewer(l, &mut n, |l| drop_from(l, GROUPS, &|x| *x == g));
+    }
     for dev in devs {
-        let n = *now.get_or_insert_with(|| restorable::refusals(&l));
-        if n == 0 {
-            break;
-        }
-        let mut without = l.clone();
-        for at in DEVICES.map(|k| ["storage", k]) {
-            for d in each(&mut without, &at) {
-                let is = |d: &&mut Value| d.get_str("name") == Some(dev);
-                each(d, &["partitions"]).filter(is).for_each(hide);
-                Some(d).filter(is).into_iter().for_each(hide);
+        l = if_fewer(l, &mut n, |l| {
+            for at in DEVICES.map(|k| ["storage", k]) {
+                for d in each(l, &at) {
+                    let is = |d: &&mut Value| d.get_str("name") == Some(dev);
+                    each(d, &["partitions"]).filter(is).for_each(hide);
+                    Some(d).filter(is).into_iter().for_each(hide);
+                }
             }
-        }
-        let m = restorable::refusals(&without);
-        if m < n {
-            (l, now) = (without, Some(m));
-        }
+        });
+    }
+    l
+}
+
+/// L with CHANGE, when load then has fewer problems with it than N.
+fn if_fewer(l: Value, n: &mut usize, change: impl FnOnce(&mut Value)) -> Value {
+    if *n == 0 {
+        return l;
+    }
+    let mut new = l.clone();
+    change(&mut new);
+    let m = restorable::refusals(&new);
+    if m < *n {
+        *n = m;
+        return new;
     }
     l
 }
@@ -412,7 +440,8 @@ mod tests {
 
     fn group(name: &str, pv: &str, lvs: &str) -> Item {
         let g = format!(
-            r#"{{"name": "{name}", "id": "{name}", "physical_volumes": [{{"name": "pv0", "id": "{name}-pv", "device": "{pv}"}}], "logical_volumes": [{lvs}]}}"#
+            r#"{{"name": "{name}", "id": "{name}", "extent_size_bytes": 4194304,
+                "physical_volumes": [{{"name": "pv0", "id": "{name}-pv", "device": "{pv}"}}], "logical_volumes": [{lvs}]}}"#
         );
         (GROUPS, g)
     }

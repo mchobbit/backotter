@@ -564,12 +564,13 @@ root).*  Where this section left it open:
   doesn't need of that can be left out, mounted or not, and the plan is
   then of a layout without it (QA 22): a device with something load can't
   make on it (GELI, bcache, that XFS) or that bko-holt doesn't recognise,
-  by the names above; firmware RAID with its disks, once all there is on
-  it is left out.  The restore asks whether it may come back empty.  Only
-  said when a mounted file system is on a removable or USB disk as well as
-  on a recorded one: such a disk can't be recorded.  Setup's dump keeps no
-  LUKS2 headers, so a volume whose kept header load refuses (dm-integrity)
-  is said by the runs only.
+  by the names above; a closed volume group with such an LV or a disk
+  missing, by its physical volumes; firmware RAID with its disks, once all
+  there is on it is left out.  The restore asks whether it may come back
+  empty.  Only said when a mounted file system is on a removable or USB
+  disk as well as on a recorded one: such a disk can't be recorded.
+  Setup's dump keeps no LUKS2 headers, so a volume whose kept header load
+  refuses (dm-integrity) is said by the runs only.
 - The install ID: the earlier setup's; `--new-id` a new one; that of
   `setup-made`'s repository; a first setup a new UUID, or `root-<uuid>`
   (the root file system's UUID, as bko-stick-backup names it) when the
@@ -2141,7 +2142,9 @@ listed in the test (`machine.dmi`, `os.secure_boot`,
   `zfs_not_imported`): its devices hold nothing (`content` null), and
   their mark is what they held.  So does what else load can't make (GELI,
   another system's file system, an XFS with a realtime section), and the
-  disks of left-out firmware RAID.  A load from before the mark refuses a
+  disks of left-out firmware RAID.  Nor is a closed volume group there
+  that load can't make (a RAID or cached LV, a disk missing), only its
+  physical volumes, marked.  A load from before the mark refuses a
   pool that isn't imported, with no way through; this one it takes, and
   only notes that they come back empty.  `keyboard` and `time` copied
   from it to the top level (each left out when over `SECTION_MAX`),

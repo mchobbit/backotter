@@ -1125,6 +1125,89 @@ pub(crate) mod tests {
         assert_eq!(wrong, Vec::<String>::new());
     }
 
+    /// QA 22: a closed volume group with an LV that load can't make (RAID, a
+    /// cache, a snapshot) or with a disk missing stops setup only until it is
+    /// left out: the kept layout hasn't the group, opened at the run or not.
+    /// One load can make stays: an older stick's asks about each of its LVs.
+    #[test]
+    fn a_closed_group_that_load_can_not_make() {
+        const VGS: &[&str] = &["storage", "lvm", "volume_groups"];
+        const PV: &str = r#""dev_size_bytes": 8589934592, "pe_start_bytes": 1048576, "pe_count": 2047, "status": ["ALLOCATABLE"]"#;
+        let group = |segment: &str, second: &str, open: bool| {
+            let mut l = corpus("gentoo");
+            let holders = if open { r#"["dm-9"]"# } else { "[]" };
+            let disk = format!(
+                r#"[{{"name": "vdb", "path": "/dev/vdb", "kind": "disk", "size_bytes": 8589934592, "logical_sector_size": 512,
+                     "links": [], "holders": {holders}, "slaves": [], "mounted_at": [], "partition_table": null, "partitions": [],
+                     "content": {{"type": "LVM2_member", "usage": "raid", "uuid": "pv-1"}}}}]"#
+            );
+            add(&mut l, &["storage", "disks"], &disk);
+            let active = if open { r#""dm-9""# } else { "null" };
+            let vg = format!(
+                r#"[{{"name": "vg1", "id": "vg-1", "extent_size_bytes": 4194304, "status": ["RESIZEABLE", "READ", "WRITE"], "seqno": 4,
+                     "physical_volumes": [{{"name": "pv0", "id": "pv-1", "device_hint": "/dev/vdb", {PV}, "device": "vdb"}}{second}],
+                     "logical_volumes": [{{"name": "old", "id": "lv-9", "status": ["READ", "WRITE", "VISIBLE"], "flags": [], "size_bytes": 4194304,
+                       "segments": [{{"start_extent": 0, "extent_count": 1, {segment}}}], "active_device": {active}}}]}}]"#
+            );
+            add(&mut l, VGS, &vg);
+            if open {
+                let lv = format!(
+                    r#"[{{"name": "dm-9", "path": "/dev/dm-9", "links": ["/dev/vg1/old"], "size_bytes": 4194304, "slaves": ["vdb"], "holders": [],
+                         "mounted_at": [], "dm": {{"dm_name": "vg1-old", "target": "lvm", "vg": "vg1", "lv": "old"}}, "content": {}}}]"#,
+                    fs("ext4", "e-9")
+                );
+                add(&mut l, &["storage", "dm_devices"], &lv);
+            }
+            l
+        };
+        let plain = plan(&corpus("gentoo"), &NONE).unwrap();
+        let missing = format!(
+            r#", {{"name": "pv1", "id": "pv-2", "device_hint": "/dev/vdc", {PV}, "device": null}}"#
+        );
+        let on_pv0 = r#""type": "striped", "stripe_count": 1, "stripes": ["pv0", 0]"#;
+        let mut wrong = Vec::new();
+        for (segment, second) in [
+            (r#""type": "raid1", "device_count": 2"#, ""),
+            (r#""type": "mirror", "mirror_count": 2"#, ""),
+            (r#""type": "cache", "cache_pool": "c", "origin": "o""#, ""),
+            (r#""type": "snapshot", "origin": "o", "cow_store": "s""#, ""),
+            (
+                r#""type": "thin", "thin_pool": "gone", "transaction_id": 1, "device_id": 1"#,
+                "",
+            ),
+            (r#""type": "error""#, ""),
+            (on_pv0, missing.as_str()),
+            (on_pv0, ""),
+        ] {
+            let stays = (segment, second) == (on_pv0, "");
+            let l = group(segment, second, false);
+            let lo = leave_all_out(&l);
+            let view = Setup {
+                left_out: &lo,
+                target_uuid: None,
+            };
+            assert_eq!(lo.len(), 1, "{lo:?}");
+            assert_eq!(lo[0].id, LeftOutId::Uuid("pv-1".into()));
+            match plan_restorable(&l, &view) {
+                Ok(p) => assert_eq!(p.entries, plain.entries, "{segment}"),
+                Err(e) => wrong.push(format!("{segment}: {}", e.text)),
+            }
+            for l in [l, group(segment, second, true)] {
+                let kept = stored::stored(&l, &view);
+                let is = |g: &&Value| g.get_str("name") == Some("vg1");
+                let there = kept.arr_at(VGS).iter().any(|g| is(&g));
+                if there != stays {
+                    wrong.push(format!("{segment}: the group is there: {there}"));
+                }
+                let mut disks = kept.arr_at(&["storage", "disks"]).iter();
+                let vdb = disks.find(|d| d.get_str("name") == Some("vdb")).unwrap();
+                assert_eq!(vdb.str_at(&["content", "type"]), Some("LVM2_member"));
+                assert_eq!(vdb.get("left_out"), Some(&Value::Bool(true)));
+            }
+        }
+        assert_eq!(wrong, Vec::<String>::new());
+    }
+
     /// QA 9: an LV the dump couldn't activate stops neither setup nor a run:
     /// setup has no way to leave it out, and a restore takes the backup with
     /// `--accept-empty`.  Both say so.

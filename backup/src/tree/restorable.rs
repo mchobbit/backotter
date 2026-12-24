@@ -46,10 +46,11 @@ pub fn warnings(layout: &Value) -> Vec<String> {
 }
 
 /// How many problems load finds in kept layout L, but for the `ANSWERED` and
-/// what it asks about by its mount.
+/// what it only asks about.
 pub(super) fn refusals(l: &Value) -> usize {
-    let asked = |p: &&Problem| ANSWERED.contains(&p.code) || p.code == ProblemCode::FsUnrecognised;
-    problems(l).iter().filter(|p| !asked(p)).count()
+    let only_asks = |c| matches!(c, ProblemCode::FsUnrecognised | ProblemCode::LvUnread);
+    let refused = |p: &&Problem| !ANSWERED.contains(&p.code) && !only_asks(p.code);
+    problems(l).iter().filter(refused).count()
 }
 
 /// What load would refuse in LAYOUT, whose devices are DEVS, as the backup

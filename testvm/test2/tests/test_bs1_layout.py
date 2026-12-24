@@ -768,6 +768,18 @@ class Step(Compare):
         self.assertIn('        DIFF storage.disks.0.partitions.2.partlabel: "" -> "FAIL"', lines)
         self.assertEqual(lines[40], f"  note  {self.WHAT}51 differences (layout-compare.txt); a note, which stops nothing")
 
+    def test_a_long_line_is_whole(self):
+        """What differs may be at the end of one, and the words of a rule are said nowhere else."""
+        src, dst = pair("solus49")
+        for d, last in ((src, "quiet"), (dst, "splash")):
+            d["storage"]["fstab"][0]["options"] = "x-of=" + "a" * 160 + "," + last
+        old = [f"/dev/disk/by-label/{c * 60}" for c in "abcdef"]
+        disk(src)["links"] += old
+        out, _ = self.step(self.drive(), src, dst)
+        self.assertEqual(out.splitlines()[:2], [
+            "        allowed: the label of what had the whole disk before: " + "; ".join(old),
+            '        DIFF storage.fstab.0.options: "x-of={0},quiet" -> "x-of={0},splash"'.format("a" * 160)])
+
     def test_what_cant_be_made(self):
         both = pair("solus49")
         for name, drive, args, why in (

@@ -839,7 +839,7 @@ strict_found() {
         wrong=$(grep -c '^restored wrong: ' "$f")
         other=$(grep -cE '^(backed up wrong|not told apart): ' "$f")
         { grep '^restored wrong: ' "$f"; grep -E '^(backed up wrong|not told apart): ' "$f"; } |
-            head -n 40 | cut -c 1-300 | sed 's/^/        /' | tee -a "$LOG"
+            head -n 40 | sed 's/^/        /' | tee -a "$LOG"
         # The restore's own word on it, the last line; without its "a note".
         strict_out=$(sed -n "s/; a note, which stops nothing\$//; s/^$what: //p" "$f" | tail -n 1)
         strict_out="$what: ${strict_out:-with no word of how it ended}"
@@ -862,7 +862,8 @@ fi
 TMPDIR=$ATTEMPT python3 "$HERE/bs1-layout" ${layout_args[@]+"${layout_args[@]}"} "$RUN/layout.json" "$ATTEMPT/after.json" \
     >"$ATTEMPT/layout-compare.txt" 2>"$ATTEMPT/layout-compare.err" </dev/null
 layout_rc=$?
-grep -E '^(allowed|DIFF)' "$ATTEMPT/layout-compare.txt" | head -n 40 | cut -c 1-300 | sed 's/^/        /' | tee -a "$LOG"
+# (Whole lines: what differs is often at the end of one.)
+grep -E '^(allowed|DIFF)' "$ATTEMPT/layout-compare.txt" | head -n 40 | sed 's/^/        /' | tee -a "$LOG"
 n=$(sed -n 's/^differences: //p' "$ATTEMPT/layout-compare.txt")
 case $layout_rc:$n in
     0:0) layout_out="no differences" ;;

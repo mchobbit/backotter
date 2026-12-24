@@ -495,14 +495,16 @@ chk "put: two 255s are a 255, with no third" eval '((rc == 255 && NSSH == 2))'
 
 # ask: an answer is whole or it is none.  sshk stubbed as a guest whose sh is
 # this machine's, with the stub tools of $T/stubs first: ANS says how each try
-# goes ("" whole; "cut N": its first N lines, then ssh's 255; "lost": 255 and
-# nothing; "slow": cut by timeout, 124).
+# goes ("" whole; "late": whole, but with stderr, ssh's other channel, after all
+# of stdout, and the login shell's own word on it; "cut N": its first N lines,
+# then ssh's 255; "lost": 255 and nothing; "slow": cut by timeout, 124).
 STUBS=$T/stubs; mkdir -p "$STUBS"
 guest_sshk() {
     # shellcheck disable=SC2329,SC2317
     sshk() { local a=${ANS[NASK]-}; NASK=$((NASK + 1))
         case $a in
             "") printf '%s\n' "$2" | PATH=$STUBS:$PATH sh -s ;;
+            late) printf '%s\n' "$2" | PATH=$STUBS:$PATH sh -s 2> "$T/late.err"; a=$?; { cat "$T/late.err"; echo "login: no home"; } >&2; return $a ;;
             cut*) printf '%s\n' "$2" | PATH=$STUBS:$PATH sh -s 2>/dev/null | head -n "${a#cut }"; return 255 ;;
             slow) echo "half a li"; return 124 ;;
             *) return 255 ;;
@@ -524,6 +526,14 @@ aq 'cat; echo after' "$T/ask.out"; rc=$?
 chk "ask: a script that reads its stdin doesn't eat the end's line" eval '((rc == 0)) && [[ $(cat "$T/ask.out") == after ]]'
 aq 'echo out; echo err >&2' "$T/ask.out" "$T/ask.e2"; rc=$?
 chk "ask: with ERR, stderr is there and not in OUT" eval '[[ $(cat "$T/ask.out") == out && $(cat "$T/ask.e2") == err ]]'
+ANS=(late); aq 'echo out; echo "tool: gave up" >&2; exit 1' "$T/ask.out"; rc=$?
+chk "ask: a tool's last message is no cut answer though ssh brings stderr last: whole, the first time" eval '((rc == 0 && NASK == 1)) && [[ $ASK_RC == 1 && $(tail -n 2 "$T/ask.out" | tr "\n" "|") == "out|tool: gave up|" ]]'
+chk "ask: what else came on ssh's stderr is in OUT too, before the answer" eval '[[ $(head -n 1 "$T/ask.out") == "login: no home" ]] && [[ -z $(ls "$T" | grep "^ask\.out\.") ]]'
+# shellcheck disable=SC2016  # (the guest's shell's)
+ANS=(late); aq 'echo out; kill -9 $(sh -c '"'echo \$PPID'"')' "$T/ask.out"; rc=$?
+chk "ask: nor is what the guest's shell says of a killed one" eval '((rc == 0 && NASK == 1)) && [[ $ASK_RC == 137 ]] && hasx "$T/ask.out" out'
+ANS=(late); aq 'echo out; echo err >&2' "$T/ask.out" "$T/ask.e2"; rc=$?
+chk "ask: with ERR, a late stderr is all there" eval '((rc == 0 && NASK == 1)) && [[ $(cat "$T/ask.out") == out && $(tr "\n" "|" < "$T/ask.e2") == "err|login: no home|" ]]'
 ANS=(lost "cut 1" ""); aq 'echo a; echo b' "$T/ask.out"; rc=$?
 chk "ask: no answer, then one cut half way: asked a third time, said on stderr" eval '((rc == 0 && NASK == 3)) && [[ $(tr "\n" " " < "$T/ask.out") == "a b " ]] && has "$T/ask.err" "^ht1-bsd: no whole answer for ask.out \(ssh exit 255\), try 3 of 3$"'
 ANS=("cut 1" "cut 1" "cut 2"); aq 'echo a; echo b' "$T/ask.out"; rc=$?
@@ -574,6 +584,8 @@ for x in freebsd15 netbsd11 alpinebsd openbsd8 dragonfly6 omnios60; do
     chk "$x: a service that didn't come up on the restored system is a FAIL" eval '[[ $(rep) == "FAIL boot state: source , restored down $want "* ]]'
     flag noservice; dst_state
     chk "$x: one whose service tool lists nothing is a FAIL, not \"none down\"" eval '[[ $(rep) == "FAIL boot state: the restored system'"'"'s: exit 1: "* ]]'
+    BOOTSTATE="echo '$x: not found' >&2; $BOOTSTATE"; ANS=(late late late); dst_state; BOOTSTATE=$(bootstate_of "$x"); ANS=()
+    chk "$x: so with a message of the tool's that ssh brings last, not the harness's" eval '[[ $(rep | head -n 1) == "FAIL boot state: the restored system'"'"'s: exit 1: "*" no service"* ]]'
     src_state
     chk "$x: and on the source the harness's, with no state to compare with" eval '[[ $(rep) == "HARN boot state: the source'"'"'s: exit 1: "* && ! -e $R/logs/source-bootstate.txt ]]'
 done
@@ -670,7 +682,9 @@ ANS=(lost "cut 2" ""); tc; rc=$?
 chk "tree_compare: tried again, and then whole" eval '((rc == 0)) && [[ -z $(rep) ]]'
 ANS=(); mt "'extra: var/log/bko-holt' 'mtree: ./usr/lib/x: Input/output error'" 1; tc; rc=$?
 chk "tree_compare: an mtree that gave up (exit 1) is a FAIL that says so" eval '((rc == 1)) && [[ $(rep) == "FAIL mtree: it didn'"'"'t finish: exit 1 after 2 lines: mtree: ./usr/lib/x: Input/output error" ]]'
-stub mtree "exit 0"; tc; rc=$?
+stub mtree "echo 'mtree: ./usr/lib/x: Input/output error' >&2; echo 'extra: var/log/bko-holt'; exit 1"; ANS=(late late late); tc; rc=$?
+chk "tree_compare: the same on stderr, before the report's last lines (a pipe's buffer) and last over ssh" eval '((rc == 1)) && [[ $(rep) == "FAIL mtree: it didn'"'"'t finish: exit 1 after 3 lines: mtree: ./usr/lib/x: Input/output error" ]]'
+ANS=(); stub mtree "exit 0"; tc; rc=$?
 chk "tree_compare: an mtree with nothing to say never saw load's own log: FAIL" eval '((rc == 1)) && [[ $(rep) == "FAIL mtree: the comparison doesn'"'"'t name load'"'"'s own log"*": 0 lines" ]]'
 PUTRC=255; tc; rc=$?
 chk "tree_compare: the source's listing not in the rescuer: a harness FAIL" eval '((rc == 1)) && [[ $(rep) == "HARN mtree: not compared: the source'"'"'s listing into the rescuer: ssh exit 255" ]]'

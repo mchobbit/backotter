@@ -759,25 +759,29 @@ fi
 ASK_RC="" ASK_WHY=""
 ask() {
     local akey=$1 out=$3 err=${4:-} i rc script
-    # (In a subshell, for a script that exits; its stdin isn't sh's own, which holds the rest of this.)
-    script="(
+    # (In a subshell, for a script that exits; its stdin isn't sh's own, which holds the rest of this.
+    # Without an ERR the guest itself puts stderr in with the output: ssh brings the two each on a
+    # channel of its own, so a tool's last message could come after the end's line.)
+    script="$([[ -n $err ]] || echo 'exec 2>&1')
+(
 $2
 ) < /dev/null
 printf '\\nHT1-END %s\\n' \$?"
     ASK_RC="" ASK_WHY=""
     for i in 1 2 3; do
         [[ $i == 1 ]] || { echo "ht1-bsd: no whole answer for ${out##*/} (ssh exit $rc), try $i of 3" >&2; sleep 3; }
-        if [[ -n $err ]]; then sshk "$akey" "$script" > "$out.part" 2> "$err"; rc=$?
-        else sshk "$akey" "$script" > "$out.part" 2>&1; rc=$?; fi
+        sshk "$akey" "$script" > "$out.part" 2> "${err:-$out.ssh}"; rc=$?
         ASK_RC=$(tail -n 1 "$out.part" | tr -d '\r' | sed -n 's/^HT1-END \([0-9][0-9]*\)$/\1/p')
         [[ -n $ASK_RC ]] || continue
-        # (Less the newline printf put before it: a line of its own after a whole last line.)
-        LC_ALL=C awk 'NR > 2 { print b } { b = a; a = $0 } END { if (NR > 1 && b != "") print b }' "$out.part" > "$out"
-        rm -f "$out.part"
+        # (Less the newline printf put before it: a line of its own after a whole last line.  What
+        # sshd or the login shell had to say, on ssh's stderr all the same, goes first.)
+        { [[ -n $err ]] || cat "$out.ssh"
+          LC_ALL=C awk 'NR > 2 { print b } { b = a; a = $0 } END { if (NR > 1 && b != "") print b }' "$out.part"; } > "$out"
+        rm -f "$out.part" "$out.ssh"
         return 0
     done
     ASK_WHY="no whole answer from the guest in 3 tries (ssh exit $rc, $(grep -c . "$out.part") lines, cut)"
-    rm -f "$out.part"; : > "$out"
+    rm -f "$out.part" "$out.ssh"; : > "$out"
     return 1
 }
 # edges_read KEY CMD FILE WANT: the disks' first and last MiB (CMD, which only
@@ -2891,8 +2895,9 @@ tree_compare() {
         *)
             put "$rkey" "$R/src.listing" $RH/src.mtree || { harness "mtree: not compared: the source's listing into the rescuer: ssh exit $?"; return 1; }
             TMO=3600 ask "$rkey" "cd /mnt/dst && mtree -f $RH/src.mtree -p /mnt/dst" "$out" || { harness "mtree: not compared: $ASK_WHY"; return 1; }
-            # (mtree's status: 0 nothing differs, 2 something does, 1 it gave up.)
-            [[ $ASK_RC == [02] ]] || { bad "mtree: it didn't finish: exit $ASK_RC after $(grep -c . "$out") lines: $(tail -n 1 "$out")"; return 1; }
+            # (mtree's status: 0 nothing differs, 2 something does, 1 it gave up.  Its own
+            # message, unbuffered, can be before the last lines of its report.)
+            [[ $ASK_RC == [02] ]] || { e=$(grep '^mtree: ' "$out" | tail -n 1); bad "mtree: it didn't finish: exit $ASK_RC after $(grep -c . "$out") lines: ${e:-$(tail -n 1 "$out")}"; return 1; }
             ;;
     esac
     grep -q 'var/log/bko-holt' "$out" || { bad "mtree: the comparison doesn't name load's own log (var/log/bko-holt), new in every restored tree: $(grep -c . "$out") lines"; return 1; }

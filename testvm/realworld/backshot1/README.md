@@ -3834,8 +3834,10 @@ known; then it gets an entry of its own.
 What the baseline had and the restored system lacks has a list of its own,
 `GONE`, in place of `EXPECTED`: temporary files and caches, databases' side
 files, logs rotated out, the modules load's `grub-install` leaves out, and a
-few programs' files, by name.  Anything else that is gone, from
-`/var/lib`, `/var/spool` or a home too, fails `verify`.  The systems' own lists
+few programs' files, by name.  A Steam client that has updated itself since the
+backup (its `package/` has another manifest) may also lack the files that are
+named for their version or content (`STEAM_VERSIONED`).  Anything else that is
+gone, from `/var/lib`, `/var/spool` or a home too, fails `verify`.  The systems' own lists
 still take what those systems remove.
 
 A few files a boot writes again must keep their content (`REMADE`):

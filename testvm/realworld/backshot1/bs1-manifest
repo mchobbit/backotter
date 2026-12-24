@@ -324,6 +324,9 @@ GONE = [
     # had one yet.
     "home/*/.config/*/blob_storage/*", "home/*/.config/*/GPUPersistentCache/*",
     "home/*/.local/share/Steam/config/htmlcache/*/blob_storage/*", "home/*/.local/share/Steam/*/var/tmp-*",
+    # Steam's caches: what it fetched, and its browser's.  (What an update of
+    # the client removes: STEAM_VERSIONED.)
+    "home/*/.local/share/Steam/appcache/httpcache/*", "home/*/.local/share/Steam/config/htmlcache/*Cache/*",
     # flatpak's lock and unfinished downloads, and the work directories of
     # the overlays of podman's containers, which the kernel empties.
     "home/*/.local/share/flatpak/repo-lock", "home/*/.local/share/flatpak/repo/tmp/*", "home/*/.local/share/flatpak/repo/state/*",
@@ -344,6 +347,28 @@ GONE = [
     # each boot renames it, the last to ID.conf.
     "boot/loader/entries/*+[0-9]*.conf", "boot/efi/loader/entries/*+[0-9]*.conf", "efi/loader/entries/*+[0-9]*.conf",
 ]
+
+# The Steam client updates itself when there is a newer one, so the first boot
+# of a restore made weeks after its backup may do it.  The update's last step
+# ("Cleaning up" in logs/bootstrap_log.txt) removes the packages it replaced,
+# which are named for their SHA-1, and what those had installed and the new
+# ones don't.  Those are, by name, the files of one version: the UI's chunks
+# (steamui/8624.js, chunk~HASH.js), the controllers' firmware, the libraries
+# (.so.62) and the container's runtime.  52 of the 57 files that updates of
+# the image's client left superseded on x13 (steamos-3.9.8-20261215-064141)
+# have such a name; that client had no list of what it had installed, which is
+# probably why they stayed.  One that had, on a Mac, kept none when it went
+# from July 2025's version to August 2026's.
+# Only a client that has updated itself may lack them (steam_updated), and
+# nothing else: config/, userdata/, steamapps/, steam.sh, the client's other
+# files and a user's own are held.
+STEAM_MANIFEST = re.compile(r"(.+/\.local/share/Steam)/package/steam_client_[^/]+\.manifest")
+STEAM_VERSIONED = re.compile(
+    r"package/[^/]+\.zip\.(?:vz\.)?[0-9a-f]{40}(?:_[0-9]+)?"
+    r"|steamui/(?:css/)?(?:[0-9]+|chunk~[0-9a-f]+)\.(?:js|css)|steamui/libraries/libraries~[0-9a-f]+\.js"
+    r"|bin/hardwareupdater/[^/]+_FW_[0-9A-F]{8}\.fw|clientui/images/[0-9a-f]{32}\.png"
+    r"|(?:steamrt|ubuntu12_)(?:32|64)/(?:.*/)?lib[^/]+\.so\.[0-9][^/]*"
+    r"|steamrt(?:32|64)/pv-runtime/[^/]+/(?:[^/]+_platform_[0-9][^/]*(?:/.*)?|pressure-vessel/metadata/[^/]+_[0-9][^/]*\.txt)")
 
 # Rewritten at every boot, so with a new mtime, but they have to be the same
 # otherwise.  machine-id: systemd writes it again from the kernel command
@@ -3327,6 +3352,21 @@ def steam_link_remade(rel, a, b):
             and a[:4] + a[5:6] == b[:4] + b[5:6] and links_same(a, b))
 
 
+def steam_updated(old, new):
+    """The directories of the Steam clients that have updated themselves
+    between OLD and NEW: where package/ has a client's manifest (its version
+    and its packages) that OLD hasn't, or with other bytes.  An update writes
+    it once it has the new packages, before it installs or removes any."""
+    return sorted({m.group(1) for p, r in new.items() if p.endswith(".manifest") and (m := STEAM_MANIFEST.fullmatch(p))
+                   and (p not in old or old[p][5] != r[5])})
+
+
+def steam_versioned(rel, clients):
+    """Whether REL is a file of one of the CLIENTS (steam_updated's) that is
+    named for its version or its content."""
+    return any(rel.startswith(d + "/") and STEAM_VERSIONED.fullmatch(rel, len(d) + 1) for d in clients)
+
+
 def steamos_boot_written(rel, a, b):
     """Whether REL is the booted slot's Wi-Fi backend drop-in in its /etc
     upper, a regular file in both, with the same bytes, size, owner, mode and
@@ -3923,6 +3963,10 @@ def compare(old_path, new_path, reformatted=False, lvm=None, fitted=False):
     if relabelled:
         print(f"SELinux: the baseline has {RELABEL_MARK} and the restored system hasn't, so a boot relabelled every file since: "
               "another label alone is expected")
+    steam = steam_updated(old, new)
+    if steam:
+        print(f"Steam: the client in {' and '.join(steam)} has updated itself since the backup (package/ has another manifest), so "
+              f"{sum(1 for p in missing if steam_versioned(p, steam))} files gone that are named for their version or content are expected")
     mkinitfs = mkinitfs_added(old, new, read_mkinitfs(new_path))
     if mkinitfs:
         print(f"Alpine: load added {mkinitfs!r} to {MKINITFS_CONF}'s features for the disk restored onto: expected, with a new mtime; "
@@ -4058,6 +4102,8 @@ def compare(old_path, new_path, reformatted=False, lvm=None, fitted=False):
         def own(p):
             """Whether a rule about P's metadata itself excuses what of it moved."""
             return (p in known or fwupd_conf_ok(label, p, old, new) or (label == "changed" and eos and easyos_copy_ok(label, p, eos, old, new))
+                    # The updater writes its files 0755; Valve's image had them 0700.
+                    or (label == "changed" and became(meta[p], "0o100700", "0o100755") and steam_versioned(p, steam))
                     or (relabelled and [*meta[p]] == [SELINUX] and meta[p][SELINUX][1])
                     or (label == "xattrs" and (relabeled_boot(p, old[p], new[p]) or p in compressed
                                                or (tmp_first and tmp_relabeled(p, old[p], new[p]))
@@ -4072,6 +4118,7 @@ def compare(old_path, new_path, reformatted=False, lvm=None, fitted=False):
                        and not any(fnmatch.fnmatch(p, pat) for pat in pup_expected)
                        and not (label in ("added", "changed") and any(fnmatch.fnmatch(p, pat) for pat in pup_added))
                        and p not in snapper
+                       and not (label == "missing" and steam_versioned(p, steam))
                        and not (steamos and label == "changed" and p in oc and conf_ok(p, old, new, oc, nc))
                        and p not in qol
                        and not any(fnmatch.fnmatch(p, pat) for pat in slk_expected + mga_expected + pclos_expected + tn_expected + bsd + su_expected + first_boot)

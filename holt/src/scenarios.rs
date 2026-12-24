@@ -114,6 +114,30 @@ fn run_tz(t: &Tree, privileged: bool, runner: FakeRunner, sys_tz: Option<i32>) -
     if let Err(e) = crate::bugreport::check_plan(&v.pretty()) {
         panic!("redaction: {e}");
     }
+    without_sizes(v)
+}
+
+/// The dump V without its marks of a filesystem bigger than its device
+/// (load/sizes.rs, whose own tests check them): most of the samples'
+/// superblocks say more than the small disks of these trees have.
+fn without_sizes(mut v: Value) -> Value {
+    let size = |m: Option<&str>| {
+        m.is_some_and(|m| {
+            m.contains(" bytes), bigger than ") && m.contains(": the dump is inconsistent (")
+        })
+    };
+    if let Some(Value::Arr(w)) = v.get_mut("warnings") {
+        w.retain(|m| !size(m.as_str()));
+    }
+    if let Value::Obj(kv) = &mut v {
+        kv.retain_mut(|(k, r)| match r {
+            Value::Arr(r) if k == "restore_refused" => {
+                r.retain(|m| !size(m.get_str("text")));
+                !r.is_empty()
+            }
+            _ => true,
+        });
+    }
     v
 }
 

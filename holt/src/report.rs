@@ -6098,7 +6098,8 @@ mod tests {
     }
 
     /// The whole dump marks an XFS whose internal log load refuses
-    /// (load/sizes.rs `warn`), and one with mkfs.xfs's own log not.
+    /// (load/sizes.rs `warn`), and one with mkfs.xfs's own log not; and each,
+    /// here of 1 GiB on a disk of a few KiB, for its size.
     #[test]
     fn a_dump_marks_an_xfs_whose_log_load_refuses() {
         for (log, n) in [(16384u32, 0), (65530, 1)] {
@@ -6108,13 +6109,15 @@ mod tests {
             t.disk("vdb", "253:16", &img, 512).file("/proc/self/mountinfo", "");
             let s = Sys::new(t.root(), Box::new(crate::sys::FakeRunner::default()), true);
             let v = build_only(&s, None, "2026-12-24T00:00:00Z", &[]);
-            let marks: Vec<&str> = v
-                .arr_at(&["restore_refused"])
-                .iter()
-                .filter_map(|m| m.get_str("text"))
-                .filter(|m| m.starts_with("vdb: the dump's xfs has an internal log of log_blocks 65530, more than the "))
-                .collect();
-            assert_eq!(marks.len(), n, "{log}: {}", v.at(&["warnings"]).unwrap().compact());
+            let marks = |starts: &str| {
+                let m = v.arr_at(&["restore_refused"]).iter().filter_map(|m| m.get_str("text"));
+                m.filter(|m| m.starts_with(starts)).count()
+            };
+            let got = (
+                marks("vdb: the dump's xfs has an internal log of log_blocks 65530, more than the "),
+                marks("vdb: the dump's xfs is 1 GiB (1073741824 bytes), bigger than vdb itself, "),
+            );
+            assert_eq!(got, (n, 1), "{log}: {}", v.at(&["warnings"]).unwrap().compact());
         }
     }
 

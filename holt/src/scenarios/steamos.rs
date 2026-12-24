@@ -4,7 +4,7 @@
 //! the dump reads them through read-only mounts of its own, whose contents
 //! are the trees under /run/bko-holt/steamos-PARTLABEL here.
 
-use super::{arr, put, s};
+use super::{arr, put, s, warning_texts, without_sizes};
 use crate::json::{Obj, Value};
 use crate::parttable::ESP;
 use crate::parttable::build::{GptSpec, write_gpt};
@@ -550,7 +550,9 @@ fn steamos_dump_fakes(
     if let Err(e) = crate::bugreport::check_plan(&v.pretty()) {
         panic!("redaction: {e}");
     }
-    (v, sys.warnings())
+    let v = without_sizes(v);
+    let warnings = warning_texts(&v);
+    (v, warnings)
 }
 
 fn source<'a>(v: &'a Value, path: &str) -> &'a Value {

@@ -1,9 +1,10 @@
 //! What load makes with no mkfs isn't judged as if it did (sizes.rs
 //! `unmade`): a guest's filesystem in a raw volume, whose image is written
 //! back as it was, what a ZFS volume holds, a leftover under an MBR table and
-//! the rest.  An XFS mkfs.xfs makes none like, a filesystem bigger than its
-//! device and numbers no device has are planned as any other content there,
-//! to the last word, and nothing computes with them.
+//! the rest.  An XFS mkfs.xfs makes none like and numbers no device has are
+//! planned as any other content there, to the last word, and nothing computes
+//! with them.  Only a filesystem bigger than its device is refused there, as
+//! on any other device: the dump is inconsistent.
 
 mod common;
 
@@ -146,32 +147,51 @@ fn plan(layout: &str, pct: u64, extra: &[&str]) -> (u8, String) {
     (p.code, p.out + &p.err)
 }
 
-/// An XFS of BLOCKS blocks in 4 groups of GROUP, with an internal log of LOG.
-fn xfs(blocks: u64, group: u64, log: u64) -> Value {
+/// The problems of the plan TEXT.
+fn problems(text: &str) -> Vec<&str> {
+    text.lines()
+        .skip_while(|l| !l.starts_with("# Problems"))
+        .skip(1)
+        .take_while(|l| l.trim_end() != "#")
+        .filter_map(|l| l.strip_prefix("#   - "))
+        .collect()
+}
+
+/// An XFS of 64 MiB with an internal log of LOG blocks, and MORE.
+fn xfs(log: u64, more: &str) -> Value {
     json::parse(&format!(
-        r#"{{"type": "xfs", "uuid": "0b0b0b0b-0000-4000-8000-000000000001", "block_size": 4096, "blocks": {blocks}, "size_bytes": {}, "sector_size": 512, "inode_size": 512, "ag_count": 4, "ag_blocks": {group}, "log_blocks": {log}, "log_internal": true, "features": ["crc", "finobt", "reflink", "sparse"]}}"#,
-        blocks.saturating_mul(4096)
+        r#"{{"type": "xfs", "uuid": "0b0b0b0b-0000-4000-8000-000000000001", "block_size": 4096, "blocks": 16384, "size_bytes": 67108864, "sector_size": 512, "inode_size": 512, "ag_count": 4, "ag_blocks": 4096, "log_blocks": {log}, "log_internal": true, "features": ["crc", "finobt", "reflink", "sparse"]{more}}}"#
     ))
     .unwrap()
 }
 
+/// Content C, but of N bytes, by each size of it that load holds to its
+/// device.
+fn sized(c: &Value, n: u64) -> Value {
+    let mut c = c.clone();
+    c.put("size_bytes", n);
+    if let Some(d) = c.at_mut(&["device"]) {
+        d.put("total_bytes", n);
+    }
+    c
+}
+
 #[test]
-fn what_load_doesnt_make_isnt_judged() {
-    // One mkfs.xfs has no room for the log of; ones bigger than any disk of
-    // these, and than any there is.
-    let odd = [
-        xfs(262_144, 65_536, 65_530),
-        xfs(1 << 34, 1 << 32, 2560),
-        xfs(1 << 60, 1 << 58, 2560),
-    ];
+fn what_load_doesnt_make_is_held_to_its_devices_size_alone() {
+    // One mkfs.xfs has no room for the log of, and one with a number no
+    // device has: each fits its device.
+    let past = r#", "reserved_blocks": 1152921504606846976"#;
+    let xfs_odd = [xfs(4090, ""), xfs(1024, past)];
     for (what, place) in places() {
-        let fat =
-            |n: u64| json::parse(&format!(r#"{{"type": "vfat", "size_bytes": {n}}}"#)).unwrap();
-        let esp = what == "an imaged ESP";
-        let (fits, odd) = if esp {
-            (fat(1 << 20), vec![fat(1 << 40), fat(1 << 60)])
+        let fat = |more: &str| {
+            json::parse(&format!(
+                r#"{{"type": "vfat", "size_bytes": 1048576{more}}}"#
+            ))
+        };
+        let (fits, odd) = if what == "an imaged ESP" {
+            (fat("").unwrap(), vec![fat(past).unwrap()])
         } else {
-            (xfs(16_384, 4096, 1024), odd.to_vec())
+            (xfs(1024, ""), xfs_odd.to_vec())
         };
         let (code, plain) = plan(&with(&place, &fits), 100, &[]);
         assert_eq!(code, 0, "{what}: {plain}");
@@ -182,6 +202,25 @@ fn what_load_doesnt_make_isnt_judged() {
                 "{what}: {}: {code}\n{text}",
                 c.compact()
             );
+        }
+        // Bigger than any disk of these, and than any there is: refused, for
+        // that alone, whatever else is wrong with it; also with a fit.
+        for c in odd.iter().chain([&fits]) {
+            for (n, says) in [
+                (1 << 44, "is 16 TiB (17592186044416 bytes), bigger than "),
+                (1 << 60, "(1152921504606846976 bytes), bigger than "),
+            ] {
+                let big = with(&place, &sized(c, n));
+                for extra in [&[][..], &["--fit-largest", "50"]] {
+                    let (code, text) = plan(&big, 100, extra);
+                    let p = problems(&text);
+                    assert!(
+                        code == 4 && p.len() == 1 && p[0].contains(says),
+                        "{what}: {} of {n} {extra:?}: {code} {p:?}",
+                        c.compact()
+                    );
+                }
+            }
         }
     }
     // The same on a partition load makes one on.
@@ -201,12 +240,12 @@ fn what_load_doesnt_make_isnt_judged() {
     );
     for (c, code, says) in [
         (
-            &odd[0],
+            &xfs_odd[0],
             4,
-            "has an internal log of log_blocks 65530, more than the ",
+            "has an internal log of log_blocks 4090, more than the ",
         ),
-        (&odd[1], 4, "bigger than "),
-        (&odd[2], 3, "more than any "),
+        (&xfs_odd[1], 3, "more than any "),
+        (&sized(&xfs(1024, ""), 1 << 44), 4, "bigger than "),
     ] {
         let (got, text) = plan(&with(&place, c), 100, &[]);
         assert!(got == code && text.contains(says), "{got}\n{text}");
@@ -216,7 +255,7 @@ fn what_load_doesnt_make_isnt_judged() {
 /// Every content of the stored layouts, once a type, with every number of it
 /// one no device has: on each of these devices nothing is computed with them
 /// (a debug build panics where a sum or a product wraps), and the layout isn't
-/// refused for them.
+/// refused for them, but for a size of the content that is one.
 #[test]
 fn nothing_is_computed_with_what_load_doesnt_make() {
     fn contents(v: &Value, out: &mut BTreeMap<String, Value>) {
@@ -265,7 +304,7 @@ fn nothing_is_computed_with_what_load_doesnt_make() {
         "geli",
     ];
     all.retain(|t, _| !assembled.contains(&t.as_str()));
-    all.insert("xfs".into(), xfs(262_144, 65_536, 2560));
+    all.insert("xfs".into(), xfs(1024, ""));
     let mut odd = Vec::new();
     for c in all.values() {
         for x in [1 << 62, u64::MAX] {
@@ -285,9 +324,17 @@ fn nothing_is_computed_with_what_load_doesnt_make() {
                     let fat = matches!(c.get_str("type"), Some("vfat" | "msdos"));
                     for (what, place) in places.iter().filter(|(w, _)| fat || *w != "an imaged ESP")
                     {
+                        let (code, out) = plan(&with(place, &sized(c, 4096)), 100, &[]);
+                        assert_eq!(code, 0, "{what}: {}\n{out}", c.compact());
                         let text = with(place, c);
                         let (code, out) = plan(&text, 100, &[]);
-                        assert_eq!(code, 0, "{what}: {}\n{out}", c.compact());
+                        let p = problems(&out);
+                        assert!(
+                            code == if p.is_empty() { 0 } else { 4 }
+                                && p.iter().all(|p| p.contains(", bigger than ")),
+                            "{what}: {}: {code} {p:?}",
+                            c.compact()
+                        );
                         // (--fit-largest may refuse the layout, for its own reasons.)
                         plan(&text, 130, &["--fit-largest", "50", "--json"]);
                     }

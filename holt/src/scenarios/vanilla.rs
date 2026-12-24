@@ -1,6 +1,9 @@
 //! Vanilla OS 3 (docs/design/vanillaos.md): its thin LVM disk and `ABRoot`'s A/B roots.
 
-use super::{LINUX, MIB, arr, efi_load_option, put, run, s, set_at, tree_state, u, warning_texts};
+use super::{
+    LINUX, MIB, arr, efi_load_option, put, run, s, set_at, tree_state, u, warning_texts,
+    without_sizes,
+};
 use crate::json::Value;
 use crate::load::RUN_DIR;
 use crate::parttable::ESP;
@@ -1393,7 +1396,8 @@ fn vanilla_future_root_btrfs_profiles() {
         crate::osrel::read(&sys).as_ref(),
         "2026-11-04T00:00:00Z",
     );
-    assert!(sys.warnings().is_empty(), "{:?}", sys.warnings());
+    let v = without_sizes(v);
+    assert_eq!(warning_texts(&v), Vec::<String>::new());
     assert!(
         !t.p(&format!("/sys/fs/btrfs/{VANILLA_B}")).exists(),
         "dump's mount of vos-b is gone, and its sysfs with it"

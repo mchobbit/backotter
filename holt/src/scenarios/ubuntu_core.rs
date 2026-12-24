@@ -1,6 +1,8 @@
 // ---- Ubuntu Core 24 -------------------------------------------------------
 
-use super::{LINUX, MIB, arr, efi_load_option, ext4_with, luks_lvm_tree, put, run, s, u};
+use super::{
+    LINUX, MIB, arr, efi_load_option, ext4_with, luks_lvm_tree, put, run, s, u, without_sizes,
+};
 use crate::bootcode::samples as grub;
 use crate::json::Value;
 use crate::parttable::build::{GptSpec, write_gpt};
@@ -374,7 +376,7 @@ pub(super) fn snapcore_run(sys: &Sys) -> Value {
     if let Err(e) = crate::bugreport::check_plan(&v.pretty()) {
         panic!("redaction: {e}");
     }
-    v
+    without_sizes(v)
 }
 
 fn snapcore_plan(v: &Value, extra: &[&str]) -> crate::load::commands::Built {

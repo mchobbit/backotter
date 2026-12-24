@@ -392,6 +392,10 @@ live on.
   from what the LV holds: zero runs stay unprovisioned and a snapshot keeps
   sharing its origin's blocks.  Without `--repo`, neither snapshots nor raw
   volumes are made, and the plan says so.
+  What is on one is held to no mkfs's rules, since load makes nothing there,
+  but a filesystem bigger than the volume is a plan problem, as on every
+  device (`load/sizes.rs`, which says what else load makes nothing of): the
+  dump is inconsistent then, and says so in its `restore_refused`.
   With `--repo`, `plan` and every run with a stage up to `restore` first
   list the snapshot's `/.bko-holt` (`load/rawlist.rs`: one `ls` of that
   directory alone, rustic's or restic's): a raw volume's or raw partition's

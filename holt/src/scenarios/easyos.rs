@@ -1,6 +1,6 @@
 // ---- EasyOS 7.5.3 -----------------------------------------------------------
 
-use super::{arr, put, s, u};
+use super::{arr, put, s, u, without_sizes};
 use crate::easyos::code;
 use crate::easyos::tests::{DEVUAN, SPECS, cpio, limine_conf, pupstate};
 use crate::fatfs::testimg::{dir, fat16, file};
@@ -406,6 +406,7 @@ fn easyos_offline_second_disk() {
     let sys = Sys::new(t.root(), Box::new(offline_runner()), true);
     let disks = ["/dev/vdb".to_string(), "/dev/vdc".to_string()];
     let v = crate::other::offline::report(&sys, &disks, "2026-12-12T00:00:00Z").unwrap();
+    let v = without_sizes(v);
     let marks = arr(&v, &["restore_refused"]);
     assert_eq!(marks.len(), 1, "{marks:?}");
     assert_eq!(s(&marks[0], &["accept"]), "--leave-out-disk");

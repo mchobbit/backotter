@@ -1,6 +1,6 @@
 // ---- Tiny Hat 1 -------------------------------------------------------------
 
-use super::{arr, put, s, u};
+use super::{arr, put, s, u, without_sizes};
 use crate::bootcode::samples as grub;
 use crate::fatfs::testimg::{dir, fat16, file};
 use crate::json::Value;
@@ -721,6 +721,7 @@ fn offline_run(t: &Tree) -> Result<Value, String> {
 fn offline_run_with(t: &Tree, r: FakeRunner) -> Result<Value, String> {
     let sys = Sys::new(t.root(), Box::new(r), true);
     crate::other::offline::report(&sys, &["/dev/vdb".to_string()], "2026-12-07T00:00:00Z")
+        .map(without_sizes)
 }
 
 /// The device-mapper snapshot dump makes of THDATA (vdb3) to replay its

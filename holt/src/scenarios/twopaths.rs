@@ -2,7 +2,7 @@
 //! them, a copy, or two that were given one.  Nothing tells these apart for
 //! sure, so the dump has them all, and says so (`report::warn_one_wwn`).
 
-use super::{arr, luks_lvm_tree, run, s, warning_texts};
+use super::{arr, luks_lvm_tree, run, s, warning_texts, without_sizes};
 use crate::json::Value;
 use crate::sys::{FakeRunner, Sys};
 use crate::testutil::Tree;
@@ -51,7 +51,7 @@ fn change(t: &Tree, name: &str, at: usize) {
 
 fn dump(t: &Tree) -> Value {
     let sys = Sys::new(t.root(), Box::new(FakeRunner::default()), true);
-    crate::report::build(&sys, None, "2026-12-22T00:00:00Z")
+    without_sizes(crate::report::build(&sys, None, "2026-12-22T00:00:00Z"))
 }
 
 fn disks(v: &Value) -> Vec<&str> {

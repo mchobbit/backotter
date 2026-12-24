@@ -469,8 +469,13 @@ pub(crate) fn unstarted<'a>(sys: &Sys, devs: &[Dev], d: &'a Dev) -> Option<&'a s
 }
 
 /// Says of each md array that isn't started (`unstarted`) that the dump lacks
-/// it, with those of DEVS it holds.
-fn warn_unstarted(sys: &Sys, devs: &[Dev]) {
+/// it, with those of DEVS it holds.  Not of one that has a device IS_SAID says
+/// has its warning: what is on it isn't in the backup.
+pub(crate) fn warn_unstarted(sys: &Sys, devs: &[Dev], is_said: impl Fn(&str) -> bool) {
+    #[cfg(test)]
+    if as_before::on() {
+        return;
+    }
     let mut arrays: Vec<(&str, Vec<&str>)> = Vec::new();
     for d in devs {
         let Some(a) = unstarted(sys, devs, d) else {
@@ -481,6 +486,7 @@ fn warn_unstarted(sys: &Sys, devs: &[Dev]) {
             None => arrays.push((a, vec![&d.b.name])),
         }
     }
+    arrays.retain(|(_, on)| !on.iter().any(|d| is_said(d)));
     for (a, on) in arrays {
         sys.warn(format!(
             "{a}: an md array that is assembled but not started (on {}): this dump has neither it nor what is on it, and a restore makes neither; if that is what is wanted, start it (`mdadm --run /dev/{a}`) and dump again",
@@ -795,7 +801,8 @@ pub(crate) fn way(sys: &Sys, devs: &[Dev], d: &Dev, found: &[Content]) -> Option
 /// says what the dump lacks of one that holds something in no use
 /// (`warn_idle`): of an md member on a disk with no table too; and of an array
 /// that isn't started (`warn_unstarted`).  OWN_TREE: the system's backup is its
-/// own tree (load/unbacked.rs `own_tree_id`).
+/// own tree (load/unbacked.rs `own_tree_id`), where the report says that, once
+/// it has what else is beside the tree (load/apart.rs).
 pub(crate) fn settle(sys: &Sys, devs: &mut [Dev], own_tree: bool) {
     #[cfg(test)]
     if as_before::on() {
@@ -910,7 +917,9 @@ pub(crate) fn settle(sys: &Sys, devs: &mut [Dev], own_tree: bool) {
         d.code_only = code;
         d.beside = beside;
     }
-    warn_unstarted(sys, devs);
+    if !own_tree {
+        warn_unstarted(sys, devs, |_| false);
+    }
 }
 
 /// What `partition_table` of the disk that is a FAT itself (T, from SS-byte

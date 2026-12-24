@@ -248,7 +248,8 @@ fn r2bugreport_a6_refusal_names_its_disks() {
                     .contains("give load --leave-out-disk sdk; or dump again with --only-disk ")
                 && coded[0].field("disks") == Some(&Value::Arr(vec!["sdk".into()]))
                 && coded[0].field("system") == Some(&Value::Arr(vec![system.into()]))
-                && coded[0].str_field("os") == Some(name),
+                && coded[0].str_field("os") == Some(name)
+                && coded[0].field("images") == Some(&Value::Arr(vec![])),
             "{name}: {coded:?}\nall: {:?}",
             b.coded_problems().0
         );

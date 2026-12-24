@@ -670,14 +670,15 @@ references are to files and functions.
   what nothing here has open (`unopened`), a running virtual machine's
   straight on its disk: a closed LUKS container, a member of no md array in
   the dump, a PV of no group in it, or a device of a ZFS pool that isn't
-  imported, for which load refuses the dump (said in a warning of its own,
-  `ZFS: VG/LV (pool NAME): ...`). Of one a guest activated while the dump
+  imported, for which load refuses the dump (said in a warning of its own
+  alone, `ZFS: the ZFS pool NAME (GUID N) on ... isn't imported: ...`,
+  `idle_pool_warnings`). Of one a guest activated while the dump
   ran (left as any running guest's, above), which the dump never read,
   whatever else it holds but swap: a PV of a group the dump has, an XFS's
   external log, a cache device, any other type. Not named: a raw
   volume, an LV of a VG that lies in raw volumes, a layer of an LV, a classic
   snapshot, a volatile volume; nor a pool's with an imported one's name
-  (`stale_pool_warnings` says it). (The rescue stick's backup stops before its
+  (a warning of its own says it). (The rescue stick's backup stops before its
   dump: `source open` refuses a filesystem nothing mounts, `uncovered`.)
 - **Thin usage** (`thin_usage`): `data_used_bytes` and
   `metadata_used_bytes` on each pool and `mapped_bytes` on each thin LV,

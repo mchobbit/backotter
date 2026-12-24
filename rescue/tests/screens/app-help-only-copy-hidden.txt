@@ -1,0 +1,78 @@
+ BackOtter rescue                                                         Review
+  ┌──────────────────── Problem: the plan has a problem ─────────────────────┐  
+  │                                                                          │  
+  │ What happened: bko-holt found a problem with the plan, so the restore    │  
+  │ can't start: sdb2: its ext4 "archive" is on /dev/sdb2 right now, as the  │  
+  │ dump found it, but it was hidden when the dump was made, mounted at      │  
+  │ /srv/archive, with /dev/sdc1 (ext4 "new") mounted over it, so no backup  │  
+  │ of files has what is on it: this is its only copy, and the restore would │  
+  │ erase it and make it anew without those files; mount one of the two      │  
+  │ elsewhere instead, then dump and back up again (or copy off what it      │  
+  │ holds) before restoring onto /dev/sdb, or give --accept-empty sdb2 to    │  
+  │ restore without them                                                     │  
+  │                                                                          │  
+  │ Why: bko-holt checks everything before it writes anything, and stops at  │  
+  │ the first thing it can't do as the backup was.                           │  
+  │                                                                          │  
+  │ What can be done: If you can do without what is on it, let the restore   │  
+  │ erase it and make it anew without its files.  Else stop here: mount one  │  
+  │ of the two elsewhere instead, then back up again, or copy off what it    │  
+  │ v more below                                                             │  
+  │                                                                          │  
+  │ < It may be erased >   < Try again >   < Shell >   < Report >   < Back > │  
+  └──────────────────────────────────────────────────────────────────────────┘  
+ Arrows: text and buttons | Enter: Try again | s: shell | r: report | Esc: back 
+
+bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb
+bbddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddbb
+bbddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddsb
+bbddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddsb
+bbddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddsb
+bbddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddsb
+bbddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddsb
+bbddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddsb
+bbddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddsb
+bbddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddsb
+bbddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddsb
+bbddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddsb
+bbddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddsb
+bbddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddsb
+bbddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddsb
+bbddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddsb
+bbddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddsb
+bbddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddsb
+bbddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddsb
+bbddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddsb
+bbddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddsb
+bbdddddddddddddddddddddddddDDDDDDDDDDDDDddddddddddddddddddddddddddddddddddddddsb
+bbddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddsb
+bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb
+
+D 0;1;7;30;47
+b 0;37;44
+d 0;30;47
+s 0;40
+ BackOtter rescue                                                         Review
+  +-------------------- Problem: the plan has a problem ---------------------+  
+  |                                                                          |  
+  | What happened: bko-holt found a problem with the plan, so the restore    |  
+  | can't start: sdb2: its ext4 "archive" is on /dev/sdb2 right now, as the  |  
+  | dump found it, but it was hidden when the dump was made, mounted at      |  
+  | /srv/archive, with /dev/sdc1 (ext4 "new") mounted over it, so no backup  |  
+  | of files has what is on it: this is its only copy, and the restore would |  
+  | erase it and make it anew without those files; mount one of the two      |  
+  | elsewhere instead, then dump and back up again (or copy off what it      |  
+  | holds) before restoring onto /dev/sdb, or give --accept-empty sdb2 to    |  
+  | restore without them                                                     |  
+  |                                                                          |  
+  | Why: bko-holt checks everything before it writes anything, and stops at  |  
+  | the first thing it can't do as the backup was.                           |  
+  |                                                                          |  
+  | What can be done: If you can do without what is on it, let the restore   |  
+  | erase it and make it anew without its files.  Else stop here: mount one  |  
+  | of the two elsewhere instead, then back up again, or copy off what it    |  
+  | v more below                                                             |  
+  |                                                                          |  
+  | < It may be erased >   < Try again >   < Shell >   < Report >   < Back > |  
+  +--------------------------------------------------------------------------+  
+ Arrows: text and buttons | Enter: Try again | s: shell | r: report | Esc: back 

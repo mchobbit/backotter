@@ -15,6 +15,7 @@ use super::commands::{
     lvm_argv, lvm_size, no_autoactivation, pool_devices, thin_of, zero, zero_disk,
 };
 use super::layout::Layout;
+use super::unbacked::Unbacked;
 use super::{RUN_DIR, Stage, shell_quote};
 use crate::json::Value;
 use crate::qubes::InactiveLv;
@@ -1202,6 +1203,8 @@ impl Builder<'_> {
         self.notes.push(format!(
             "{vg}/{lv}: its {ty} is made anew and stays empty: it was mounted nowhere when the dump was made (a running container's is mounted in the container alone), so no backup of files has what was on it; back that up another way"
         ));
+        // (Beside an own tree it is refused where a target holds it.)
+        self.unbacked.extend(Unbacked::beside(self.layout, src));
     }
 
     /// Whether the backup has files of the filesystem C on SRC: it was
@@ -1289,9 +1292,13 @@ impl Builder<'_> {
             if ty == "crypto_LUKS" && self.names.dev(src).is_some() && !self.is_raw_volume(src)
             {
                 self.closed_luks_note(src);
-            } else if ty == "linux_raid_member" && self.closed_container(src) {
+            } else if ty == "linux_raid_member"
+                && self.closed_container(src)
+                && !self.said_unbacked(&[src.to_string()])
+            {
                 // A member of an array that wasn't running, on a partition
                 // or a whole disk: as much is lost (audit list A item 8).
+                // (Beside an own tree `apart_notes` has said so.)
                 self.closed_md_note(src);
             }
             return;
@@ -1328,9 +1335,21 @@ impl Builder<'_> {
             ),
             None => (String::new(), String::new()),
         };
+        let todo = self.reopen("open it (cryptsetup open)");
         self.notes.push(format!(
-            "{src}: it holds a LUKS container{named} that was closed when the dump was made, so the dump couldn't see inside it and no backup of files has what is in it: load makes {src} anew with nothing on it, not even the LUKS header, so the container and its content don't come back{line}; open it (cryptsetup open), then dump and back up again, or back it up another way"
+            "{src}: it holds a LUKS container{named} that was closed when the dump was made, so the dump couldn't see inside it and no backup of files has what is in it: load makes {src} anew with nothing on it, not even the LUKS header, so the container and its content don't come back{line}; {todo}"
         ));
+    }
+
+    /// What to do about a container that was closed, which WAY opens: opened,
+    /// no backup of a system that has its own tree backed up has it either.
+    fn reopen(&self, way: &str) -> String {
+        match crate::covered::tree_of(&self.layout.v) {
+            Some((os, tree)) => {
+                format!("back it up another way (the backup of {os} is its own tree, {tree})")
+            }
+            None => format!("{way}, then dump and back up again, or back it up another way"),
+        }
     }
 
     /// `closed_lv_note`'s note for SRC, a partition or whole disk load
@@ -1346,8 +1365,9 @@ impl Builder<'_> {
             .and_then(|c| s(c, "uuid"))
             .map(|u| format!(" (UUID {u})"))
             .unwrap_or_default();
+        let todo = self.reopen("assemble it (mdadm --assemble) and mount what it holds");
         self.notes.push(format!(
-            "{src}: it is a member of an md array{name}{uuid} that wasn't running when the dump was made, so the dump couldn't see inside it and no backup of files has what is in it: load makes {src} anew with nothing on it, not even the md superblock, so the array and its content don't come back; assemble it (mdadm --assemble) and mount what it holds, then dump and back up again, or back it up another way"
+            "{src}: it is a member of an md array{name}{uuid} that wasn't running when the dump was made, so the dump couldn't see inside it and no backup of files has what is in it: load makes {src} anew with nothing on it, not even the md superblock, so the array and its content don't come back; {todo}"
         ));
     }
 

@@ -138,6 +138,9 @@ struct Seen {
     /// the scenario's: its argument, how many came before.
     review_plan: Option<fn(usize, String) -> String>,
     review_plans: usize,
+    /// Every plan problem as this makes it of the scenario's (what another
+    /// bko-holt would say).
+    problem: Option<fn(&mut Value)>,
     /// The processes that are there (`alive`), each with its start time
     /// (`proc_start`; None: it can't be read).
     procs: Vec<(u32, Option<&'static str>)>,
@@ -502,6 +505,11 @@ impl Fake {
                             stdout = String::from_utf8(stdout).unwrap().replace(LOVELACE_KEYS, k).into_bytes();
                         }
                         let mut seen = self.seen.borrow_mut();
+                        if let Some(f) = seen.problem {
+                            let mut v = crate::json::parse(&String::from_utf8(stdout).unwrap()).unwrap();
+                            v.get_mut("problems").and_then(Value::as_array_mut).into_iter().flatten().for_each(f);
+                            stdout = v.compact().into_bytes();
+                        }
                         if let (Some(f), true) = (seen.review_plan, a.iter().any(|x| x == "--only-disk")) {
                             stdout = f(seen.review_plans, String::from_utf8(stdout).unwrap()).into_bytes();
                             seen.review_plans += 1;
@@ -890,8 +898,8 @@ fn tt(holt: &str, rustic: &str) -> T {
 /// The scripted Ui, with each dialog's screen kept (UTF-8 colour, as the
 /// goldens are) and its kind and title.  OK on a radio's blocked row also
 /// keeps the screen the full screen's runner then shows: that row
-/// focused, its why as the notice (`notices`).  A view's lines are kept
-/// whole too (`lists`).
+/// focused, its why as the notice (`notices`).  A view's lines and a
+/// message's text are kept whole too (`lists`).
 struct Shots {
     inner: Scripted,
     shots: Vec<(String, Canvas)>,
@@ -908,9 +916,14 @@ impl Shots {
         self.shots.push((title.to_string(), d.canvas()));
     }
 
-    /// The lines of the last view titled `title`.
+    /// The lines of the last view or message titled `title`.
     fn list(&self, title: &str) -> &[String] {
         &self.lists.iter().rev().find(|(t, _)| t == title).unwrap_or_else(|| panic!("no {title:?}: {:?}", self.titles())).1
+    }
+
+    /// The text of the n-th message titled `title`, what is off the screen too.
+    fn whole(&self, title: &str, n: usize) -> String {
+        self.lists.iter().filter(|(t, _)| t == title).nth(n).unwrap_or_else(|| panic!("no {title:?} {n}: {:?}", self.titles())).1.join(" ")
     }
 
     /// The screen of the n-th dialog titled `title`, as text.
@@ -1006,6 +1019,7 @@ impl Ui for Shots {
     }
     fn message(&mut self, d: &Message) -> Answer<()> {
         self.shot(d.chrome.title.as_str(), Dialog::message(d));
+        self.lists.push((d.chrome.title.as_str().to_string(), d.text.as_str().lines().map(str::to_string).collect()));
         self.inner.message(d)
     }
     fn view(&mut self, d: &TextView) -> Answer<()> {
@@ -3539,6 +3553,149 @@ fn a_filesystem_not_in_the_backup_comes_back_empty_on_a_yes() {
     ui.golden("Problem: the plan has a problem", 0, "help-only-copy");
 }
 
+/// The scenario's `only_copy` as bko-holt says it of the other cases: its
+/// WHY and WAY, and in its text HOW it came about.
+fn only_copy_as(p: &mut Value, why: &str, way: Option<&str>, how: &str) {
+    if p.get_str("code") != Some("only_copy") {
+        return;
+    }
+    let (anew, back) = if why == "own_tree" { ("anew, EMPTY", "with it made anew empty") } else { ("anew without those files", "without them") };
+    let todo = way.map_or(format!("back it up another way (or copy off what it holds), then give --accept-empty sdb2 to restore onto /dev/sdb {back}"), |w| {
+        format!("{w}, then dump and back up again (or copy off what it holds) before restoring onto /dev/sdb, or give --accept-empty sdb2 to restore {back}")
+    });
+    p.put("text", format!("sdb2: its ext4 \"archive\" is on /dev/sdb2 right now, as the dump found it, but {how}, and the restore would erase it and make it {anew}; {todo}"));
+    p.put("why", why);
+    p.put("way", way.map_or(Value::Null, Value::from));
+}
+
+/// `only_copy` says why the backup hasn't the files (`why`), and how the next
+/// one would have them (`way`): the help, the question and Review say what is
+/// true of that case, never that a filesystem was mounted nowhere, or that
+/// mounting it helps, where it isn't so.  Of a bko-holt that doesn't say, and
+/// for `unmounted`, the words are the ones for that; for a word this doesn't
+/// know they are true of any.
+#[test]
+fn the_question_of_an_only_copy_says_why_the_backup_has_not_its_files() {
+    const NOWHERE: &str = "it was mounted nowhere when the backup was made, so the backup has none of its files.";
+    const MOUNT: &str = "mount it and back up again, or copy off what it holds.";
+    const ONE: &str = "mount one of the two elsewhere instead, then back up again, or copy off what it holds.";
+    const COPY: &str = "copy off what it holds, or back it up another way";
+    const HID: &str = "it was hidden when the dump was made, mounted at /srv/archive, with /dev/sdc1 (ext4 \"new\") mounted over it, so";
+    struct Case {
+        problem: Option<fn(&mut Value)>,
+        title: &'static str,
+        /// Why the backup hasn't its files; how to keep them; how it comes
+        /// back.
+        says: [&'static str; 3],
+        change: &'static str,
+        golden: Option<&'static str>,
+    }
+    let empty = "the restore erases sdb2 and makes it anew, EMPTY.";
+    let without = "the restore erases sdb2 and makes it anew without them.";
+    let comes_empty = "sdb2 comes back empty: its content isn't in the backup.";
+    let comes_without = "sdb2 comes back without the files the backup doesn't have.";
+    let part = "Erase what the backup lacks?";
+    let cases = [
+        Case { problem: None, title: "Erase its only copy?", says: [NOWHERE, MOUNT, empty], change: comes_empty, golden: None },
+        Case { problem: Some(|p| only_copy_as(p, "unmounted", Some("mount it"), "it was mounted nowhere")), title: "Erase its only copy?", says: [NOWHERE, MOUNT, empty], change: comes_empty, golden: None },
+        Case {
+            problem: Some(|p| only_copy_as(p, "hidden", Some("mount one of the two elsewhere instead"), &format!("{HID} no backup of files has what is on it: this is its only copy"))),
+            title: "Erase its only copy?",
+            says: ["that is its only copy: when the backup was made, something else was mounted over it and hid it, so the backup has none of its files.", ONE, without],
+            change: comes_without,
+            golden: Some("hidden"),
+        },
+        Case {
+            problem: Some(|p| only_copy_as(p, "hidden_part", Some("mount one of the two elsewhere instead"), &format!("{HID} a backup of files has only part of what is on it: this is the only copy of the rest"))),
+            title: part,
+            says: ["the backup has only part of its files: when it was made, something else was mounted over some of them and hid them.  This is the only copy of the files the backup doesn't have.", ONE, without],
+            change: comes_without,
+            golden: Some("part"),
+        },
+        // No simple way to have it in the next backup.
+        Case {
+            problem: Some(|p| only_copy_as(p, "hidden", None, &format!("{HID} no backup of files has what is on it: this is its only copy"))),
+            title: "Erase its only copy?",
+            says: ["something else was mounted over it and hid it", COPY, without],
+            change: comes_without,
+            golden: None,
+        },
+        Case {
+            problem: Some(|p| only_copy_as(p, "own_tree", None, "the backup of Ubuntu Core is its own tree, the gadget's four partitions only, so no backup of files has what is on it, though it was mounted at /srv/archive when the dump was made: this is its only copy")),
+            title: "Erase its only copy?",
+            says: [
+                "that is its only copy: a backup of this system holds the system's own partitions only, and sdb2 isn't one of them.  So the backup has none of its files, though it was mounted.",
+                "copy off what it holds, or back it up another way: a new backup of this system wouldn't have them either.",
+                empty,
+            ],
+            change: comes_empty,
+            golden: Some("own-tree"),
+        },
+        // The same system, and it wasn't mounted: that wouldn't help.
+        Case {
+            problem: Some(|p| only_copy_as(p, "unmounted", None, "it was mounted nowhere when the dump was made, so no backup of files has what is on it: this is its only copy")),
+            title: "Erase its only copy?",
+            says: [NOWHERE, "copy off what it holds, or back it up another way: a new backup of this system wouldn't have them, mounted or not.", empty],
+            change: comes_empty,
+            golden: None,
+        },
+        // (A way isn't taken from a case it may not be right for.)
+        Case {
+            problem: Some(|p| only_copy_as(p, "something_new", Some("do this"), "it is not in the backup")),
+            title: part,
+            says: ["the backup has none of its files, or not all of them.  This is the only copy of the files the backup doesn't have.", COPY, without],
+            change: comes_without,
+            golden: Some("unknown"),
+        },
+    ];
+    for c in &cases {
+        let mut t = disks_t("app-lovelace-only-copy", false);
+        t.seen.borrow_mut().problem = c.problem;
+        let pass = b"two words".to_vec();
+        let serials = || Serials(vec!["F3A9C1".into(), "XK7HPL".into()]);
+        let mut ui = Shots::new(script(&[
+            &to_disks(),
+            &[Pick(0), Pick(0), Pick(0), P, B(B_DONE), P, P, Secrets(vec![pass.clone(), pass.clone()]), P, P],
+            &[serials(), B(20), Reply::Yes],
+            &[P, serials(), B(20), Reply::Yes],
+            &[P, serials(), P, Reply::Quit],
+        ]));
+        assert_eq!(t.app.run(&mut ui), Exit::Quit);
+        ui.done();
+        let [why, keep, back] = c.says;
+        let q = one_spaced(&ui.flat(c.title, 0));
+        // (Longer than the screen: the rest scrolls.)
+        let help = one_spaced(&ui.whole("Problem: the plan has a problem", 0));
+        let end = if back == empty { "Erase sdb2 and restore it empty?" } else { "Erase sdb2 and restore it without them?" };
+        let keep_so = format!("To keep them, say No{} {keep}", if keep.starts_with("copy off") { " and" } else { "," });
+        for says in [why, back, &keep_so, end] {
+            assert!(q.contains(&one_spaced(says)), "{says:?}: {q}");
+        }
+        assert!(help.contains(&format!("Else stop here: {}", keep.split(": ").next().unwrap())), "{help}");
+        // Said only where it is so.
+        for (q, only, so) in [(&q, "mounted nowhere", why == NOWHERE), (&q, "mount it and back up again", keep == MOUNT), (&help, "Else stop here: mount it and", keep == MOUNT)] {
+            assert_eq!(q.contains(only), so, "{only:?}: {q}");
+        }
+        for q in [&q, &help.split("What can be done:").nth(1).unwrap().to_string()] {
+            assert_eq!(q.to_lowercase().contains("empty"), back == empty, "{q}");
+        }
+        // All of it is on the screen the answer is given on.
+        assert!(q.contains("Enter: No | Esc: no") && !q.contains("more"), "{q}");
+        let last = ui.flat("Ready to restore", 2);
+        assert!(last.contains(c.change), "{last}");
+        assert_eq!(last.contains("sdb2 comes back empty"), c.change == comes_empty, "{last}");
+        if let Some(name) = c.golden {
+            ui.golden(c.title, 0, &format!("review-only-copy-{name}"));
+            ui.golden("Problem: the plan has a problem", 0, &format!("help-only-copy-{name}"));
+        }
+    }
+}
+
+/// Two spaces after a full stop are one where the line breaks there.
+fn one_spaced(t: &str) -> String {
+    t.split_whitespace().collect::<Vec<_>>().join(" ")
+}
+
 /// A btrfs's seed device (`only_copy` with `seed_of`, QA 66): the backup has
 /// the files, so the question doesn't say that it has none, but where they
 /// go, and that the device comes back empty.
@@ -3564,7 +3721,154 @@ fn a_seed_device_comes_back_empty_only_on_a_yes() {
     assert!(q.contains("The backup has the files as that btrfs shows them.") && !q.contains("the backup has none") && q.contains("Enter: No | Esc: no"), "{q}");
     assert_eq!(t.app.accept_empty, ["sdb2", "sda4"]);
     let last = ui.flat("Ready to restore", 2);
-    assert!(last.contains("sdb2 comes back empty"), "{last}");
+    assert!(last.contains("sdb2 comes back empty: its files go to the drive that was added to it."), "{last}");
+}
+
+/// Several btrfs on one seed device (`seed_of` names each) are one problem and
+/// one yes: the words are of all of them, and where the backup hasn't the files
+/// of one, never that they go to the added drives, or that it has none.
+#[test]
+fn a_seed_device_of_several_is_asked_about_for_all_of_them() {
+    let cases: [(fn(&mut Value), &str, &[&str], &str); 2] = [
+        (
+            |p| {
+                if p.get_str("code") == Some("only_copy") {
+                    p.put("seed_of", "FS1 FS2");
+                }
+            },
+            "It can put all the files of each on the drive that was added for it, and leave this one empty.",
+            &[
+                "several btrfs are built on it, and the restore can't build those again.",
+                "all the files of each go to the drive that was added for it, which must have room for them, and sdb2 comes back EMPTY, without its label.",
+                "The backup has the files as each of them shows them.",
+            ],
+            "sdb2 comes back empty: its files go to the drives that were added to it.",
+        ),
+        (
+            |p| {
+                if p.get_str("code") == Some("only_copy") {
+                    p.put("seed_of", "FS1 FS2");
+                    p.put("why", "hidden");
+                    p.put("way", "unmount what hides it");
+                }
+            },
+            "It can leave this one empty, but the backup doesn't have all the files.",
+            &[
+                "several btrfs are built on it, and the restore can't build those again.",
+                "The backup has none of its files, or not all of them.",
+                "this may be the only copy of those it doesn't have.",
+                "say No and copy off what it holds, or back it up another way.",
+            ],
+            "sdb2 comes back empty: its content isn't in the backup.",
+        ),
+    ];
+    for (problem, todo, says, change) in cases {
+        let mut t = disks_t("app-lovelace-only-copy", false);
+        t.seen.borrow_mut().problem = Some(problem);
+        let pass = b"two words".to_vec();
+        let serials = || Serials(vec!["F3A9C1".into(), "XK7HPL".into()]);
+        let mut ui = Shots::new(script(&[
+            &to_disks(),
+            &[Pick(0), Pick(0), Pick(0), P, B(B_DONE), P, P, Secrets(vec![pass.clone(), pass.clone()]), P, P],
+            &[serials(), B(20), Reply::Yes],
+            &[P, serials(), B(20), Reply::Yes],
+            &[P, serials(), P, Reply::Quit],
+        ]));
+        assert_eq!(t.app.run(&mut ui), Exit::Quit);
+        ui.done();
+        let help = one_spaced(&ui.whole("Problem: the plan has a problem", 0));
+        assert!(help.contains("Several btrfs are built on this seed device") && help.contains(todo), "{help}");
+        let q = one_spaced(&ui.flat("Leave the seed device empty?", 0));
+        for says in says {
+            assert!(q.contains(says), "{says:?}: {q}");
+        }
+        let last = ui.flat("Ready to restore", 2);
+        assert!(last.contains(change), "{last}");
+    }
+}
+
+/// The same where the backup hasn't the files of what is built on it either, or
+/// not all of them (`why`): never that they go to the added drive, and how to
+/// keep them.  On a No nothing is accepted.
+#[test]
+fn a_seed_device_whose_files_the_backup_lacks_is_said_to_be_the_only_copy() {
+    fn seed(p: &mut Value, why: &str, way: Option<&str>) {
+        if p.get_str("code") == Some("only_copy") {
+            p.put("seed_of", "FS1");
+            p.put("why", why);
+            p.put("way", way.map_or(Value::Null, Value::from));
+        }
+    }
+    let cases: [(fn(&mut Value), [&str; 3]); 4] = [
+        (
+            |p| seed(p, "hidden", Some("mount one of the two elsewhere instead")),
+            [
+                "something else was mounted over it and hid it, so the backup has none of its files.",
+                "this may be their only copy.",
+                "say No, mount one of the two elsewhere instead, then back up again, or copy off what it holds.",
+            ],
+        ),
+        (
+            |p| seed(p, "hidden_part", None),
+            [
+                "so the backup has only part of them.",
+                "this may be the only copy of those it doesn't have.",
+                "say No and copy off what it holds, or back it up another way.",
+            ],
+        ),
+        (
+            |p| seed(p, "own_tree", None),
+            [
+                "sdb2 isn't one of them, so the backup has none of its files.",
+                "this may be their only copy.",
+                "or back it up another way: a new backup of this system wouldn't have them either.",
+            ],
+        ),
+        (
+            |p| seed(p, "left_out", None),
+            [
+                "The backup has none of its files, or not all of them.",
+                "this may be the only copy of those it doesn't have.",
+                "say No and copy off what it holds",
+            ],
+        ),
+    ];
+    for (problem, says) in cases {
+        for yes in [true, false] {
+            let mut t = disks_t("app-lovelace-only-copy", false);
+            t.seen.borrow_mut().problem = Some(problem);
+            let pass = b"two words".to_vec();
+            let serials = || Serials(vec!["F3A9C1".into(), "XK7HPL".into()]);
+            let answers = if yes {
+                vec![B(20), Reply::Yes, P, serials(), B(20), Reply::Yes, P, serials(), P, Reply::Quit]
+            } else {
+                vec![B(20), Reply::No, Reply::Quit]
+            };
+            let mut ui = Shots::new(script(&[
+                &to_disks(),
+                &[Pick(0), Pick(0), Pick(0), P, B(B_DONE), P, P, Secrets(vec![pass.clone(), pass.clone()]), P, P],
+                &[serials()],
+                &answers,
+            ]));
+            assert_eq!(t.app.run(&mut ui), Exit::Quit);
+            ui.done();
+            let help = one_spaced(&ui.whole("Problem: the plan has a problem", 0));
+            assert!(help.contains("It can leave this one empty, but the backup doesn't have all the files."), "{help}");
+            let q = one_spaced(&ui.flat("Leave the seed device empty?", 0));
+            for says in ["sdb2 comes back EMPTY, without its label."].iter().chain(&says) {
+                assert!(q.contains(says), "{says:?}: {q}");
+            }
+            assert!(!q.contains("all the files go") && q.contains("Enter: No | Esc: no"), "{q}");
+            if yes {
+                assert_eq!(t.app.accept_empty, ["sdb2", "sda4"]);
+                let last = ui.flat("Ready to restore", 2);
+                assert!(last.contains("sdb2 comes back empty: its content isn't in the backup."), "{last}");
+            } else {
+                assert!(t.app.accept_empty.is_empty());
+                assert!(holt_lines(&t).iter().all(|(l, _)| !l.contains("--accept-empty")));
+            }
+        }
+    }
 }
 
 /// `/` on a filesystem bko-holt recognises nothing on: no flag takes it,
@@ -3850,14 +4154,15 @@ fn leaving_a_disk_out_forgets_what_was_accepted() {
         let mut t = disks_t("app-lovelace-leave-out", false);
         t.app.accept_empty = vec!["sdb1".into(), "dm-3".into()];
         t.app.accept_empty_pools = vec!["dm-3".into()];
+        t.app.accept_empty_part = vec!["sdb1".into()];
         t.app.accept_empty_boot = vec![("sdb1".into(), None)];
         t.app.accept_luks_defaults = vec!["sdb2".into()];
         let mut ui = Shots::new(script(&[&[if yes { Reply::Yes } else { Reply::No }]]));
         assert_eq!(t.app.leave_out_question(&mut ui, "Review", None, &["sdb".to_string()]).ok(), Some(yes));
         ui.done();
         assert_eq!(t.app.accept_empty_boot.is_empty(), yes);
-        let left = [&t.app.accept_empty, &t.app.accept_empty_pools, &t.app.accept_luks_defaults].map(Vec::len);
-        assert_eq!(left, if yes { [0, 0, 0] } else { [2, 1, 1] });
+        let left = [&t.app.accept_empty, &t.app.accept_empty_pools, &t.app.accept_empty_part, &t.app.accept_luks_defaults].map(Vec::len);
+        assert_eq!(left, if yes { [0; 4] } else { [2, 1, 1, 1] });
     }
 }
 
@@ -3958,6 +4263,87 @@ fn a_disk_left_out_is_taken_back_from_its_row() {
     let lines = holt_lines(&t);
     assert!(lines[1].0.ends_with(" --leave-out-disk sdb") && !lines.last().unwrap().0.contains("--leave-out-disk"), "{lines:#?}");
     assert!(ui.flat("Where each disk goes", 1).contains("-> the same disk, found by its serial WD-WCC4M5XK7HPL"));
+}
+
+/// The scenario's disk to leave out as bko-holt refuses one of which the
+/// backup has a raw volume's image: IMAGES.
+fn left_out_images(p: &mut Value, images: &[&str]) {
+    let on = |n: &&str| crate::json::parse(&format!(r#"{{"name":"{n}","disks":["sdb"]}}"#)).unwrap();
+    let (image, that) = if images.len() == 1 { ("image of the raw volume", "that image") } else { ("images of the raw volumes", "those images") };
+    p.put("text", format!("Ubuntu Core: the dump has sdb (WDC WD20EFRX-68EUZN0, 1.8 TiB) too, of which the backup has only the {image} {}: its files aren't in the backup (the gadget's four partitions only), so a restore would erase its target and write nothing back but {that}, and the ext4 \"share\" on nas/share, which was mounted at /srv, would come back EMPTY; to leave the disk out (no target, nothing erased or written there, so not {that} either), give load --leave-out-disk sdb", images.join(", ")));
+    p.put("images", Value::Arr(images.iter().map(on).collect()));
+}
+
+/// Of a disk to leave out the backup may have the image of a raw volume
+/// (`disk_not_in_backup`'s `images`): the question, the help and Review say so,
+/// and that it isn't written either and stays in the backup; the same when
+/// the disk's row asks again, though no plan names it then.  An empty list is
+/// said as before.
+#[test]
+fn a_disk_to_leave_out_says_which_images_stay_in_the_backup() {
+    let title = "Leave a disk out?";
+    let run = |problem: fn(&mut Value)| {
+        let mut t = disks_t("app-lovelace-leave-out", false);
+        t.seen.borrow_mut().problem = Some(problem);
+        let pass = b"two words".to_vec();
+        let both = || Serials(vec!["F3A9C1".into(), "XK7HPL".into()]);
+        let mut ui = Shots::new(script(&[
+            &to_disks(),
+            // No; Review's problem offers it again: yes.
+            &[Reply::No],
+            &[Pick(0), Pick(0), Pick(0), P],
+            &[B(B_DONE), P, P, Secrets(vec![pass.clone(), pass.clone()]), P, P],
+            &[both(), B(20), Reply::Yes],
+            &[P, Serials(vec!["F3A9C1".into()]), P, Reply::Quit],
+        ]));
+        assert_eq!(t.app.run(&mut ui), Exit::Quit);
+        ui.done();
+        assert_eq!(t.app.leave_out, ["sdb"]);
+        ui
+    };
+    let ui = run(|p| left_out_images(p, &["nas/blob"]));
+    let q = one_spaced(&ui.flat(title, 0));
+    for says in [
+        "Of Old disk 2 (WDC WD20EFRX-68EUZN0, 2.00 TB, /srv) it has only the image of the volume nas/blob, and none of its files, so restoring that disk would erase the disk it goes to and write nothing back but that image.",
+        "nothing is erased or written for it, so not that image either, which stays in the backup.",
+        "The restored system comes back without its files.",
+        "Leave it out of the restore?",
+        "Enter: No | Esc: no",
+    ] {
+        assert!(q.contains(says), "{says:?}: {q}");
+    }
+    assert!(!q.contains("holds none of them") && !q.contains("more"), "{q}");
+    // The same words from Review's problem.
+    assert_eq!(q.split("Leave it out").next().unwrap().replace("Disks", ""), one_spaced(&ui.flat(title, 1)).split("Leave it out").next().unwrap().replace("Review", ""));
+    let help = one_spaced(&ui.flat("Problem: the plan has a problem", 0));
+    assert!(help.contains("leave it out: nothing is erased or written for it. What the backup has an image of isn't written either, and stays in the backup."), "{help}");
+    let review = one_spaced(&ui.flat("Ready to restore", 1));
+    assert!(review.contains("Old disk 2 (WDC WD20EFRX-68EUZN0) is left out: its files aren't in the backup, and the image of the volume nas/blob isn't written."), "{review}");
+    ui.golden(title, 0, "disks-leave-out-image");
+    ui.golden("Problem: the plan has a problem", 0, "review-leave-out-image");
+
+    let ui = run(|p| left_out_images(p, &["nas/blob", "nas/more"]));
+    let q = one_spaced(&ui.flat(title, 0));
+    assert!(q.contains("only the images of the volumes nas/blob and nas/more, and none") && q.contains("so not those images either, which stay in the backup."), "{q}");
+    let review = one_spaced(&ui.flat("Ready to restore", 1));
+    assert!(review.contains("and the images of the volumes nas/blob and nas/more aren't written."), "{review}");
+
+    // None: the words for a disk with nothing of the backup.
+    let ui = run(|p| p.put("images", Value::Arr(Vec::new())));
+    let q = ui.flat(title, 0);
+    assert!(q.contains("holds none of them") && !q.contains("image"), "{q}");
+    assert!(!ui.flat("Ready to restore", 1).contains("image"));
+
+    // Left out, and asked again from its row.
+    let mut t = disks_t("app-lovelace-leave-out", false);
+    t.seen.borrow_mut().problem = Some(|p| left_out_images(p, &["nas/blob"]));
+    let mut ui = Shots::new(script(&[&to_disks(), &[Reply::Yes, P, Pick(1), Reply::Yes, P, Reply::Quit]]));
+    assert_eq!(t.app.run(&mut ui), Exit::Quit);
+    ui.done();
+    let q = ui.flat(title, 1);
+    assert!(q.contains("nas/blob") && q.contains("the backup.  The restored system comes back without"), "{q}");
+    t.app.forget_disks();
+    assert!(t.app.leave_out_images.is_empty());
 }
 
 #[test]

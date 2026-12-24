@@ -515,9 +515,8 @@ fn only_copy(v: &Value, t: &Tree, extra: &[&str]) -> Vec<Problem> {
 /// disk restored in place: the target holds it as the dump found it, its
 /// only copy, so the plan refuses (`only_copy`), naming it and the way on.
 /// Not when the target doesn't hold it as found: blank (a new disk), the
-/// same UUID made anew by an earlier restore (another creation time, or
-/// none and less space used), this session's own table there, or a run
-/// that wipes and formats nothing.  `--accept-empty sdk1` restores with
+/// same UUID made anew by an earlier restore (another creation time), this
+/// session's own table there, or a run that wipes and formats nothing.  `--accept-empty sdk1` restores with
 /// it made anew empty, as before; mounted at the dump, it is backed up and
 /// nothing is said.
 #[test]
@@ -542,6 +541,10 @@ fn r2stacks_3_the_only_copy_of_an_unmounted_filesystem_is_not_erased() {
             Some(String::new())
         )
     );
+    assert_eq!(
+        (f("why"), f("way")),
+        (Some("unmounted".into()), Some("mount it".into()))
+    );
     for w in [
         "sdk1: its ext4 \"data\" is on /dev/vdc1 right now, as the dump found it",
         "mounted nowhere when the dump was made",
@@ -565,7 +568,7 @@ fn r2stacks_3_the_only_copy_of_an_unmounted_filesystem_is_not_erased() {
         let t = rescue_of(&src, name, &img);
         assert!(only_copy(&v, &t, &[]).is_empty(), "{name}");
     }
-    // No creation time: by the space used.
+    // No creation time, as mke2fs always gives one: only the dump's own.
     let src0 = machine("unbacked-only-copy-0", "", "");
     let img0 = mbr_disk(&data_ext4(0, 100));
     src0.disk("sdk", "8:160", &img0, 512)
@@ -573,9 +576,16 @@ fn r2stacks_3_the_only_copy_of_an_unmounted_filesystem_is_not_erased() {
     let v0 = run(&src0, true, FakeRunner::default());
     let t = rescue_of(&src0, "rescue-only-copy-used", &img0);
     assert_eq!(only_copy(&v0, &t, &[]).len(), 1);
-    let mut fresh = data_ext4(MKFS, 16000);
+    let t = rescue_of(&src0, "rescue-only-copy-emptier", &mbr_disk(&data_ext4(0, 16000)));
+    assert_eq!(only_copy(&v0, &t, &[]).len(), 1);
+    // One with a creation time is new, but what is on it since is in no backup
+    // either; one with the inodes that mke2fs uses alone has nothing on it.
+    let new = data_ext4(MKFS, 16000);
+    let mut fresh = new.clone();
     fresh[1024 + 16..1024 + 20].copy_from_slice(&(8192u32 - 12).to_le_bytes());
-    let t = rescue_of(&src0, "rescue-only-copy-emptier", &mbr_disk(&fresh));
+    let t = rescue_of(&src0, "rescue-only-copy-new", &mbr_disk(&new));
+    assert_eq!(only_copy(&v0, &t, &[]).len(), 1);
+    let t = rescue_of(&src0, "rescue-only-copy-fresh", &mbr_disk(&fresh));
     assert!(only_copy(&v0, &t, &[]).is_empty());
 
     // This session's partition stage wrote vdc: load's own.
@@ -1508,8 +1518,17 @@ fn an_only_copy_that_uses_less_now_is_asked_about_unless_empty() {
             assert_eq!(p.len(), usize::from(*asked), "{ty} {i}: {p:?}");
             if let Some(p) = p.first() {
                 assert_eq!(p.str_field("type"), Some(ty));
-                assert!(p.text.contains("it can't be told whether"), "{}", p.text);
-                assert_eq!(p.field("undated"), Some(&Value::from(true)));
+                // (mke2fs gives every ext a creation time: one without, as the
+                // dump's was, isn't an earlier restore's.)
+                let sure = ty == "ext4" && matches!(i, 0 | 3);
+                let (is, copy) = if sure {
+                    (", as the dump found it", "is")
+                } else {
+                    (" (or one that a restore has made there since: it doesn't show which)", "may be")
+                };
+                assert!(p.text.contains(&format!(" right now{is}, but ")), "{}", p.text);
+                assert!(p.text.contains(&format!("this {copy} its only copy")), "{}", p.text);
+                assert_eq!(p.field("undated"), (!sure).then_some(&Value::from(true)));
             }
             assert!(only_copy(&v, &t, &["--accept-empty", "sdk1"]).is_empty());
         }
@@ -1857,8 +1876,7 @@ fn an_only_copy_that_cant_be_told_from_a_restores_own_is_asked_about() {
         "{p:?}"
     );
     for w in [
-        "sdk1: its vfat \"DATA\" is on /dev/vdc1 right now, and it can't be told whether",
-        "an earlier restore made anew",
+        "sdk1: its vfat \"DATA\" is on /dev/vdc1 right now (or one that a restore has made there since: it doesn't show which), but ",
         "this may be its only copy",
         "--accept-empty sdk1",
     ] {

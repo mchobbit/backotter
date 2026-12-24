@@ -122,9 +122,17 @@ CL8 first.
     device here so it is mounted and backed up (`trigger_automounts`), and
     load's plan has a `not_restored` WARNING note (load/unbacked.rs); an
     own-tree system's other disk is a plan problem with `--leave-out-disk`,
-    as SteamOS's.  ESPs and LVs are left out of that note (the boot stage
-    refills an ESP; an LV has its own), but for an ESP that fstab has at
-    /boot, the kernels on it.  Since 2026-12-16 (r2stacks-3 on a
+    as SteamOS's (since 2026-12-24 also one that the backup has a raw
+    volume's image of, where a filesystem beside it was mounted). ESPs
+    and unmounted LVs are left out of that note (the boot stage refills
+    an ESP; such an LV has its own), but for an ESP that fstab has at
+    /boot, the kernels on it; a mounted LV that isn't in an own tree has
+    it since 2026-12-23, and so has a filesystem that another mount hid,
+    which dump warns of too (src/covered.rs, load/covered.rs). Since
+    2026-12-24 load has a last look at each finished plan: a filesystem
+    whose files the backup has, but which don't go back on it, or that
+    gets another's, is said wherever no other note says it
+    (load/landing.rs). Since 2026-12-16 (r2stacks-3 on a
     VM: the note alone let a restore in place erase the only copy, exit 0)
     one a target this run wipes holds right now as the dump found it (the
     source's own disk) is a plan problem, `only_copy`, unless
@@ -136,7 +144,16 @@ CL8 first.
     earlier restore's is made anew), and for a container the dump found
     closed (a LUKS container, an md member of no running array), which load
     makes nothing on; for these too where the container's place can't be
-    read.
+    read.  Since 2026-12-24
+    so is one that another mount hid, and on KDE Linux, Tiny Hat and Ubuntu
+    Core a partition of the user's own on the system's disk, of any type,
+    mounted or not, in LUKS, on LVM or on md too (dump warns of an
+    unmounted one whatever it holds, a LUKS container that wasn't open and
+    what no probe knows too: load/apart.rs).  One
+    that an earlier restore made there isn't refused where something tells
+    it from the dump's own (its creation time, a btrfs's generation),
+    however much space each uses; an XFS made at another time only where
+    nothing is on it, as `xfs_repair` can change that time.
   - zvols: "made empty; archivers back up files, not zvols", a note
     (`load/commands.rs:5016-5030`, `make_dataset`).
   - LVs: already raw when unmounted and holding nothing load makes

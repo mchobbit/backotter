@@ -1256,7 +1256,10 @@ bko-holt load LAYOUT.json [--through STAGE | --only STAGE] [--commit]
   The source disk SRC, which holds none of the tree and so is not in the
   backup (an SD card, a data disk), gets no target and isn't made; a target
   that is that disk is refused.  Without it such a disk is a plan problem,
-  which names the flag.  SRC is the layout's name for it (`sdb`, or
+  which names the flag.  So is, since 2026-12-24, one that the backup has a
+  raw volume's image of (an LV that is a virtual machine's disk) but not the
+  files that were mounted beside it; left out, that image isn't written
+  either.  SRC is the layout's name for it (`sdb`, or
   `disk/by-id/ata-X` where `dump --disk` was given a link).  Each stage
   needs the same.  Any other system's (2026-12-22, load/unmakeable.rs): a
   disk whose partition table load can't make and that the system doesn't
@@ -1625,8 +1628,9 @@ except that the "target is smaller" problem now names the flag.
   mkfs makes), and the screens name the
   partition, not `/` (holt-json.md's open question 37).
 - **Does the data still fit.** For every filesystem that would shrink, the
-  dump's own figures (`storage.mounts`' `size_bytes` and `used_bytes`, else
-  the superblock's free blocks) must leave `shrink + max(1 GiB, 5% of what's
+  dump's own figures (`storage.mounts`' `size_bytes` and `used_bytes`, but
+  not those of a mount that another one hid, which are the other's; else the
+  superblock's free blocks) must leave `shrink + max(1 GiB, 5% of what's
   used)` free, at plan time, before anything is erased.  Figures the dump
   doesn't have refuse the shrink.  Working from free space rather than
   capacity accounts for each filesystem's own overhead.

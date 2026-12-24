@@ -2051,7 +2051,7 @@ pub(crate) mod tests {
         let (_, labels, tools, warned) = zroot_kept(&t, r);
         assert_eq!((labels, tools), (vec!["vtbd0p3.eli".to_string()], (0, 0)));
         assert!(
-            warned.len() == 1 && warned[0].contains("the labels on vtbd0p3.eli have the pool zroot in use, but it isn't imported here"),
+            warned.len() == 1 && warned[0].contains("the ZFS pool zroot (GUID 777) on vtbd0p3.eli of disk vtbd0 isn't imported: nothing in it is in the backup"),
             "{warned:?}"
         );
     }

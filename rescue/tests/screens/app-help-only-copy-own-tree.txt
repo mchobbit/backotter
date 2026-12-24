@@ -1,0 +1,78 @@
+ BackOtter rescue                                                         Review
+  ┌──────────────────── Problem: the plan has a problem ─────────────────────┐  
+  │                                                                          │  
+  │ What happened: bko-holt found a problem with the plan, so the restore    │  
+  │ can't start: sdb2: its ext4 "archive" is on /dev/sdb2 right now, as the  │  
+  │ dump found it, but the backup of Ubuntu Core is its own tree, the        │  
+  │ gadget's four partitions only, so no backup of files has what is on it,  │  
+  │ though it was mounted at /srv/archive when the dump was made: this is    │  
+  │ its only copy, and the restore would erase it and make it anew, EMPTY;   │  
+  │ back it up another way (or copy off what it holds), then give            │  
+  │ --accept-empty sdb2 to restore onto /dev/sdb with it made anew empty     │  
+  │                                                                          │  
+  │ Why: bko-holt checks everything before it writes anything, and stops at  │  
+  │ the first thing it can't do as the backup was.                           │  
+  │                                                                          │  
+  │ What can be done: If you can do without what is on it, let the restore   │  
+  │ erase it and make it anew, empty.  Else stop here: copy off what it      │  
+  │ holds, or back it up another way.                                        │  
+  │                                                                          │  
+  │ Your backup is safe: nothing in it has been changed.                     │  
+  │                                                                          │  
+  │ < It may be erased >   < Try again >   < Shell >   < Report >   < Back > │  
+  └──────────────────────────────────────────────────────────────────────────┘  
+ Left/Right: button | Enter: Try again | s: shell | r: report | Esc: back       
+
+bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb
+bbddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddbb
+bbddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddsb
+bbddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddsb
+bbddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddsb
+bbddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddsb
+bbddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddsb
+bbddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddsb
+bbddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddsb
+bbddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddsb
+bbddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddsb
+bbddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddsb
+bbddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddsb
+bbddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddsb
+bbddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddsb
+bbddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddsb
+bbddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddsb
+bbddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddsb
+bbddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddsb
+bbddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddsb
+bbddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddsb
+bbdddddddddddddddddddddddddDDDDDDDDDDDDDddddddddddddddddddddddddddddddddddddddsb
+bbddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddsb
+bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbssssssb
+
+D 0;1;7;30;47
+b 0;37;44
+d 0;30;47
+s 0;40
+ BackOtter rescue                                                         Review
+  +-------------------- Problem: the plan has a problem ---------------------+  
+  |                                                                          |  
+  | What happened: bko-holt found a problem with the plan, so the restore    |  
+  | can't start: sdb2: its ext4 "archive" is on /dev/sdb2 right now, as the  |  
+  | dump found it, but the backup of Ubuntu Core is its own tree, the        |  
+  | gadget's four partitions only, so no backup of files has what is on it,  |  
+  | though it was mounted at /srv/archive when the dump was made: this is    |  
+  | its only copy, and the restore would erase it and make it anew, EMPTY;   |  
+  | back it up another way (or copy off what it holds), then give            |  
+  | --accept-empty sdb2 to restore onto /dev/sdb with it made anew empty     |  
+  |                                                                          |  
+  | Why: bko-holt checks everything before it writes anything, and stops at  |  
+  | the first thing it can't do as the backup was.                           |  
+  |                                                                          |  
+  | What can be done: If you can do without what is on it, let the restore   |  
+  | erase it and make it anew, empty.  Else stop here: copy off what it      |  
+  | holds, or back it up another way.                                        |  
+  |                                                                          |  
+  | Your backup is safe: nothing in it has been changed.                     |  
+  |                                                                          |  
+  | < It may be erased >   < Try again >   < Shell >   < Report >   < Back > |  
+  +--------------------------------------------------------------------------+  
+ Left/Right: button | Enter: Try again | s: shell | r: report | Esc: back       

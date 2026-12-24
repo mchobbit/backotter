@@ -1213,7 +1213,8 @@ fn steamos_found_only_by_roles() {
     // load refuses such a layout whatever it is given: the dump marks it.
     let t = Tree::new("steamos-no-roles");
     let sys = Sys::new(t.root(), Box::new(FakeRunner::default()), true);
-    assert!(crate::steamos::read(&sys, Some("steamos"), &disks).is_none());
+    let own = crate::covered::OwnPlaces::new(&sys, &[], &|_| None, &|_| None);
+    assert!(crate::steamos::read(&sys, Some("steamos"), &disks, &own).is_none());
     let r = Value::from(sys.restore_refused().unwrap());
     let r = r.as_array().unwrap();
     assert!(
@@ -2426,9 +2427,9 @@ fn steamos_dump_warns_of_another_disk() {
         s(&v, &["storage", "disks", "1", "content", "type"]),
         "zfs_member"
     );
-    // (The pool is refused for itself too: no zpool here says it is imported.)
+    // (The pool is refused for itself too: it isn't imported.)
     let r = super::refusals(&v);
-    assert!(r.len() == 2 && r[1].0.contains("on vdb have the pool tank in use"), "{r:?}");
+    assert!(r.len() == 2 && r[1].0.contains("the ZFS pool tank (GUID 7) on vdb isn't imported"), "{r:?}");
     let (text, option) = r[0].clone();
     assert!(text.starts_with("SteamOS: disk vdb") && option.is_none(), "{text}");
     assert!(

@@ -30,7 +30,7 @@ const VER_SECTORS: u64 = 2048;
 /// dm-verity over B, /etc the confext overlay whose upper is the root's
 /// own etc, 51.1-66's swap file on loop0.  The real PARTUUIDs, types, GPT
 /// names and attributes.
-fn gnomeos_tree(luks_root: bool) -> Tree {
+pub(super) fn gnomeos_tree(luks_root: bool) -> Tree {
     use crate::efi::{GLOBAL, LOADER};
     let t = Tree::new(if luks_root {
         "scn-gnomeos51-tpm"

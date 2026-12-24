@@ -1358,7 +1358,7 @@ class LeaveOut(unittest.TestCase):
         (t / "work").mkdir(mode=0o700)
         exe(t / "bin" / "bko-holt", FAKE_HOLT)
         os.environ["FAKE_T"] = str(t)
-        self.funcs = "".join(function(SCRIPT.read_text(), n) for n in ("src_words", "printable", "leave_out_offer"))
+        self.funcs = "".join(function(SCRIPT.read_text(), n) for n in ("src_words", "printable", "leave_out_offer", "left_out_words"))
         self.layout_name = re.search("(?m)^LAYOUT_NAME=.*$", SCRIPT.read_text())[0]
 
     def plan(self, *problems):
@@ -1370,14 +1370,15 @@ class LeaveOut(unittest.TestCase):
 export LC_ALL=C
 . {LIB}
 BIN={t}/bin WORK={t}/work LOG={t}/work/run.log LAYOUT={t}/layout.json TGT=/mnt/bko-target
-LEAVE_OUT=()
+LEAVE_OUT=() LEFT_IMGS=()
 {self.layout_name}
-DISKS=($'vda\\t64424509440\\tBKOS1D0\\tQEMU HARDDISK' $'sdk\\t4294967296\\t-\\t-')
+DISKS=($'vda\\t64424509440\\tBKOS1D0\\tQEMU HARDDISK' $'sdk\\t4294967296\\t-\\t-' $'sdl\\t8589934592\\t-\\t-')
 say() {{ printf '%s\\n' "$*" >>"$LOG"; }}
 die() {{ echo "DIED: $*"; exit 1; }}
 {self.funcs}
 leave_out_offer
-echo "LEFT=${{LEAVE_OUT[*]}}"
+echo "LEFT=${{LEAVE_OUT[*]-}}"
+for d in ${{LEAVE_OUT[@]+"${{LEAVE_OUT[@]}}"}}; do left_out_words "$d"; done
 """
         exe(t / "s.sh", script)
         return subprocess.run([BASH, str(t / "s.sh")], input=stdin, capture_output=True, text=True, timeout=60)
@@ -1417,6 +1418,56 @@ echo "LEFT=${{LEAVE_OUT[*]}}"
         r = self.run_bash("y\n")
         self.assertIn("LEFT=sdk mmcblk0\n", r.stdout, r.stdout + r.stderr)
 
+    def test_a_disk_with_an_image_says_that_it_stays_in_the_backup(self):
+        """`images`: the backup has the image of a raw volume on the disk.  The
+        question and the confirm screen say so, never that nothing on it is
+        in the backup, and that the image isn't written either."""
+        self.plan(dict(self.PROBLEM, images=[{"name": "nas/blob", "disks": ["sdk"]}]))
+        r = self.run_bash("y\n")
+        self.assertIn("LEFT=sdk\n", r.stdout, r.stdout + r.stderr)
+        self.assertIn(
+            "The backup of this Ubuntu Core holds the system's own files.  Of the backup's disk sdk (4.0 GiB, no serial) it has only the image of the volume nas/blob, and none of its files, so restoring it would erase the disk it goes to and write nothing back but that image.\n"
+            "Left out, it gets no disk here: nothing is erased or written for it, so not that image either, which stays in the backup, and the restored system comes back without its files.  Not left out, bko-holt refuses the restore.\n", r.stdout)
+        self.assertIn("\nLeft out: the backup's disk sdk.  The backup has only the image of the volume nas/blob from it, and none of its files: no disk here is erased or written for it, so that image isn't written either (it stays in the backup), and the restored system comes back without its files.\n", r.stdout)
+        for false in ("nothing on it is in the backup", "holds none of"):
+            self.assertNotIn(false, r.stdout)
+        # Not left out: the question is the same, and nothing is kept.
+        r = self.run_bash("\n")
+        self.assertIn("LEFT=\n", r.stdout)
+        self.assertNotIn("Left out: ", r.stdout)
+
+    def test_one_image_is_one_whatever_its_name(self):
+        self.plan(dict(self.PROBLEM, images=[{"name": "vm/images", "disks": ["sdk"]}]))
+        r = self.run_bash("y\n")
+        self.assertIn("only the image of the volume vm/images, and none of its files", r.stdout, r.stdout + r.stderr)
+        self.assertIn("so not that image either, which stays in the backup", r.stdout)
+        self.assertIn("so that image isn't written either (it stays in the backup)", r.stdout)
+
+    def test_two_disks_with_images_say_which_has_which(self):
+        self.plan(dict(self.PROBLEM, disks=["sdk", "sdl"], images=[{"name": "nas/blob", "disks": ["sdk"]}, {"name": "nas/more", "disks": ["sdk"]}]))
+        r = self.run_bash("y\n")
+        self.assertIn("LEFT=sdk sdl\n", r.stdout, r.stdout + r.stderr)
+        self.assertIn("Of the backup's disks sdk (4.0 GiB, no serial), sdl (8.0 GiB, no serial) it has only the images of the volumes nas/blob and nas/more, and none of their files, so restoring them would erase the disks they go to and write nothing back but those images.", r.stdout)
+        self.assertIn("nothing is erased or written for them, so not those images either, which stay in the backup, and the restored system comes back without their files.", r.stdout)
+        self.assertIn("the backup's disk sdk.  The backup has only the images of the volumes nas/blob and nas/more from it, and none of its files: no disk here is erased or written for it, so those images aren't written either (they stay in the backup)", r.stdout)
+        # Nothing of the other one is in the backup.
+        self.assertIn("the backup's disk sdl.  It holds none of the backup: ", r.stdout)
+
+    def test_no_images_and_an_older_bko_holt_say_what_was_said(self):
+        self.plan(self.PROBLEM)
+        old = self.run_bash("y\n").stdout
+        self.assertIn("holds none of them: nothing on it is in the backup", old)
+        self.assertIn("Left out: the backup's disk sdk.  It holds none of the backup: ", old)
+        self.plan(dict(self.PROBLEM, images=[]))
+        self.assertEqual(self.run_bash("y\n").stdout, old)
+
+    def test_an_image_without_its_name_or_disk_is_still_said(self):
+        self.plan(dict(self.PROBLEM, images=[{"what": 1}]))
+        r = self.run_bash("y\n")
+        self.assertIn("LEFT=sdk\n", r.stdout, r.stdout + r.stderr)
+        self.assertIn("it has only images of volumes, and none of its files", r.stdout)
+        self.assertIn("The backup has only images of volumes from it", r.stdout)
+
     def test_a_disk_named_by_a_link(self):
         self.plan(dict(self.PROBLEM, disks=["disk/by-id/ata-DATA_1", "disk/by-path/pci-0000:00:04.0-ata-1.0"]))
         r = self.run_bash("y\n")
@@ -1447,7 +1498,7 @@ class AcceptEmpty(unittest.TestCase):
         (t / "work").mkdir(mode=0o700)
         exe(t / "bin" / "bko-holt", FAKE_HOLT)
         os.environ["FAKE_T"] = str(t)
-        self.funcs = "".join(function(SCRIPT.read_text(), n) for n in ("accept_empty_words", "accept_empty_confirm"))
+        self.funcs = "".join(function(SCRIPT.read_text(), n) for n in ("accept_empty_words", "accept_empty_screen", "accept_empty_confirm"))
 
     def plan(self, *problems):
         (self.t / "plan.json").write_text(json.dumps({"format": "bko-holt-plan", "schema": 1, "problems": list(problems)}))
@@ -1459,7 +1510,7 @@ class AcceptEmpty(unittest.TestCase):
 export LC_ALL=C
 . {LIB}
 BIN={t}/bin WORK={t}/work LOG={t}/work/run.log REASON=
-ACCEPT=({acc}) ACC_WORDS=()
+ACCEPT=({acc}) ACC_WORDS=() ACC_HOW=()
 LOAD=("$BIN/bko-holt" load {t}/layout.json --target /mnt/bko-target --map sdb=/dev/sdb --erase /dev/sdb)
 say() {{ printf '%s\n' "$*" >>"$LOG"; }}
 die() {{ echo "DIED: $*"; exit 1; }}
@@ -1502,6 +1553,52 @@ for x in ${{ACC_WORDS[@]+"${{ACC_WORDS[@]}}"}}; do echo "WORDS=$x"; done
         self.assertEqual(self.words(r), [
             "vdc is a seed device: another btrfs is built on it, and the restore does not build that again.  All the files go to the drive that was added, which must have room for them, and vdc comes back EMPTY.  What was changed or deleted since is on vdc alone: on the old disk itself, the restore erases it.",
         ], r.stdout + r.stderr)
+
+    def test_a_seed_device_is_asked_about_as_what_it_is(self):
+        """The question for one whose files the backup has doesn't say that they
+        are lost; with why, the backup hasn't them all either, and nothing says
+        that they go to the added drive.  Enter stops."""
+        seed = {"code": "only_copy", "text": "x", "dev": "vdc", "type": "btrfs", "seed_of": "aa85a81f-bb6b-4fdb-84eb-b84cab324975"}
+        then = "accept_empty_words; accept_empty_screen; accept_empty_confirm"
+        self.plan(seed)
+        r = self.run_bash(["vdc"], "y\n", then=then)
+        self.assertIn("LOAD=", r.stdout, r.stderr)
+        self.assertIn("Comes back EMPTY (--accept-empty): vdc is a seed device", r.stdout)
+        self.assertIn("answer: y\n--accept-empty: restoring with the seed device vdc EMPTY, its files on the drive that was added\n", (self.t / "work" / "run.log").read_text())
+        r = self.run_bash(["vdc"], "\n", then=then)
+        self.assertIn("EXIT REASON=not confirmed; nothing was changed", r.stdout)
+        self.assertNotIn("LOAD=", r.stdout)
+        for why, lacks, of in (
+            ("hidden", "When the backup was made, something else was mounted over it and hid it, so the backup has none of its files", "their only copy"),
+            ("hidden_part", "When the backup was made, something else was mounted over some of its files and hid them, so the backup has only part of them", "the only copy of those it doesn't have"),
+            ("own_tree", "A backup of this system holds the system's own partitions only, and vdc isn't one of them, so the backup has none of its files", "their only copy"),
+            ("left_out", "The backup has none of its files, or not all of them", "the only copy of those it doesn't have"),
+        ):
+            self.plan({**seed, "why": why, "way": None})
+            r = self.run_bash(["vdc"], "y\n", then=then)
+            self.assertEqual(self.words(r), [
+                f"vdc is a seed device: another btrfs is built on it, and the restore does not build that again: vdc comes back EMPTY.  {lacks}.  On the old disk itself, the restore erases vdc, and this may be {of}: copy off what it holds first.",
+            ], r.stdout + r.stderr)
+            self.assertIn("Comes back EMPTY (--accept-empty): vdc is a seed device", r.stdout)
+            self.assertIn("--accept-empty: restoring with vdc EMPTY, the files on them lost\n", (self.t / "work" / "run.log").read_text())
+
+    def test_a_seed_device_of_several(self):
+        """seed_of names each btrfs built on it: one line and one yes for all,
+        and with why, which may be of one only, no word that all their files
+        are in the backup, or that none is."""
+        seed = {"code": "only_copy", "text": "x", "dev": "vdc", "type": "btrfs", "seed_of": "aa85a81f-bb6b-4fdb-84eb-b84cab324975 5d1f3c62-0b7a-4a1e-9f0e-6c2d9b1a7e44"}
+        then = "accept_empty_words; accept_empty_screen; accept_empty_confirm"
+        for more, words, asked in (
+            ({}, "vdc is a seed device: several btrfs are built on it, and the restore does not build those again.  All the files of each go to the drive that was added for it, which must have room for them, and vdc comes back EMPTY.  What was changed or deleted since is on vdc alone: on the old disk itself, the restore erases it.",
+             "with the seed device vdc EMPTY, its files on the drives that were added"),
+            ({"why": "hidden", "way": "unmount what hides it"}, "vdc is a seed device: several btrfs are built on it, and the restore does not build those again: vdc comes back EMPTY.  The backup has none of its files, or not all of them.  On the old disk itself, the restore erases vdc, and this may be the only copy of those it doesn't have: copy off what it holds first.",
+             "with vdc EMPTY, the files on them lost"),
+        ):
+            self.plan({**seed, **more})
+            r = self.run_bash(["vdc"], "y\n", then=then)
+            self.assertEqual(self.words(r), [words], r.stdout + r.stderr)
+            self.assertIn(f"Comes back EMPTY (--accept-empty): {words}\n", r.stdout)
+            self.assertIn(f"answer: y\n--accept-empty: restoring {asked}\n", (self.t / "work" / "run.log").read_text())
 
     def test_an_old_pool_in_plain_words(self):
         """zfs_stale_pool (audit 2026-12-14 list A, entry 6; A14): its dev,
@@ -1567,8 +1664,9 @@ for x in ${{ACC_WORDS[@]+"${{ACC_WORDS[@]}}"}}; do echo "WORDS=$x"; done
     def test_no_refusal_or_root_gives_plainer_words(self):
         self.plan(self.ROOT)
         r = self.run_bash(["sda3", "sdz9"])
-        self.assertEqual(self.words(r), ["sda3 comes back EMPTY: what it holds isn't in the backup (the plan below says how).",
-                                         "sdz9 comes back EMPTY: what it holds isn't in the backup (the plan below says how)."], r.stdout + r.stderr)
+        # (Which case it is isn't known: true of any.)
+        self.assertEqual(self.words(r), ["sda3 comes back without the files the backup doesn't have, EMPTY if it has none (the plan below says how).",
+                                         "sdz9 comes back without the files the backup doesn't have, EMPTY if it has none (the plan below says how)."], r.stdout + r.stderr)
         self.assertIn("--accept-empty sda3 --accept-empty sdz9\n", r.stdout)
 
     def test_nothing_without_the_option(self):
@@ -1588,6 +1686,82 @@ for x in ${{ACC_WORDS[@]+"${{ACC_WORDS[@]}}"}}; do echo "WORDS=$x"; done
             self.assertEqual(r.returncode, 1, answer)
             self.assertNotIn("LOAD=", r.stdout, answer)
             self.assertIn("EXIT REASON=not confirmed; nothing was changed", r.stdout, answer)
+
+    ON = "sdb2 (ext4, listed in fstab for /srv/archive) is on /dev/sdb now, and "
+    EMPTY = "The restore erases it and makes it anew, EMPTY: its files are lost."
+    LESS = "The restore erases it and makes it anew without them: they are lost."
+    COPY = "  To keep them, answer no and copy off what it holds, or back it up another way"
+    NOWHERE = "that is its only copy: it was mounted nowhere when the backup was made, so the backup has none of its files.  "
+
+    def only_copy(self, **more):
+        """The words for ONLY_COPY with MORE, and all that is on the screen up
+        to the answer (y) and in the log."""
+        self.plan(dict(self.ONLY_COPY, **more))
+        r = self.run_bash(["sdb2"], "y\n", then="accept_empty_words; accept_empty_screen; accept_empty_confirm")
+        self.assertEqual(r.returncode, 0, r.stdout + r.stderr)
+        [w] = self.words(r)
+        log = (self.t / "work" / "run.log").read_text().splitlines()[-1]
+        return w, r.stdout + r.stderr, log
+
+    def test_only_copy_says_why_the_backup_has_not_its_files(self):
+        """`why` and `way`: what is said is true of that case, and how to
+        keep the files helps in it."""
+        one = "mount one of the two elsewhere instead"
+        hid = "that is its only copy: when the backup was made, something else was mounted over it and hid it, so the backup has none of its files.  "
+        for why, way, says, back, keep in (
+            ("unmounted", "mount it", self.NOWHERE, self.EMPTY, ""),
+            ("unmounted", None, self.NOWHERE, self.EMPTY, ""),
+            ("hidden", one, hid, self.LESS, f"  To keep them, answer no, {one}, then back up again, or copy off what it holds."),
+            ("hidden", None, hid, self.LESS, self.COPY + "."),
+            ("hidden_part", "unmount what hides it",
+             "the backup has only part of its files: when it was made, something else was mounted over some of them and hid them.  This is the only copy of the files the backup doesn't have.  ",
+             self.LESS, "  To keep them, answer no, unmount what hides it, then back up again, or copy off what it holds."),
+            ("own_tree", None,
+             "that is its only copy: a backup of this system holds the system's own partitions only, and sdb2 isn't one of them.  So the backup has none of its files, though it was mounted.  ",
+             self.EMPTY, self.COPY + ": a new backup of this system wouldn't have them either."),
+            # One this doesn't know, whatever its way is.
+            ("something_new", "do this", "the backup has none of its files, or not all of them.  This is the only copy of the files the backup doesn't have.  ", self.LESS, self.COPY + "."),
+            (None, None, "the backup has none of its files, or not all of them.  This is the only copy of the files the backup doesn't have.  ", self.LESS, self.COPY + "."),
+        ):
+            with self.subTest(why=why, way=way):
+                w, screen, log = self.only_copy(why=why, way=way)
+                self.assertEqual(w, self.ON + says + back + keep)
+                self.assertEqual("mounted nowhere" in screen, why == "unmounted", screen)
+                if back == self.EMPTY:
+                    self.assertIn("\nComes back EMPTY (--accept-empty): sdb2 (ext4", "\n" + screen)
+                    self.assertTrue(log.endswith("--accept-empty: restoring with sdb2 EMPTY, the files on them lost"), log)
+                else:
+                    self.assertNotIn("EMPTY", screen)
+                    self.assertIn("\nComes back without the files the backup doesn't have (--accept-empty): sdb2 (ext4", "\n" + screen)
+                    self.assertTrue(log.endswith("--accept-empty: restoring without the files the backup doesn't have of sdb2, those files lost"), log)
+
+    def test_only_copy_of_an_older_bko_holt_says_what_was_said(self):
+        w, screen, _ = self.only_copy()
+        self.assertEqual(w, self.ON + self.NOWHERE + self.EMPTY)
+        self.assertEqual(self.only_copy(why="unmounted", way="mount it")[0], w)
+
+    def test_the_question_is_true_of_all_that_are_named(self):
+        """One that comes back empty and one that may not: the heading of each
+        is its own, and the question says of each what is lost."""
+        self.plan(dict(self.ONLY_COPY, why="hidden", way="mount it elsewhere"), self.UNRECOGNISED)
+        script = "accept_empty_words; accept_empty_screen; read() { [[ $1 == -r && $2 == -p ]] && echo \"ASKS=$3\"; printf -v \"$4\" %s y; }; accept_empty_confirm"
+        for accept, asks in ((["sdb2", "sda4"], "Restore with sda4 EMPTY, the files on them lost, and without the files the backup doesn't have of sdb2, those files lost?"),
+                             (["sda4"], "Restore with sda4 EMPTY, the files on them lost?")):
+            r = self.run_bash(accept, then=script)
+            self.assertIn(f"ASKS={asks}  y: yes   Enter: no \n", r.stdout, r.stdout + r.stderr)
+            self.assertIn("\nComes back EMPTY (--accept-empty): sda4 (reiserfs", r.stdout)
+            self.assertEqual("\nComes back without the files the backup doesn't have (--accept-empty): sdb2 (ext4" in r.stdout, "sdb2" in accept)
+
+    def test_a_plan_that_cannot_be_read_claims_no_case(self):
+        """Nor where nothing could be said at all (no python3)."""
+        script = "accept_empty_words; accept_empty_screen; accept_empty_confirm"
+        for then in (script, "python3() { return 1; }; " + script):
+            (self.t / "plan.json").write_text("not JSON")
+            r = self.run_bash(["sdb2"], "y\n", then=then)
+            self.assertEqual(r.returncode, 0, r.stdout + r.stderr)
+            self.assertNotIn("Comes back EMPTY", r.stdout)
+            log = (self.t / "work" / "run.log").read_text()
+            self.assertIn("--accept-empty: restoring without the files the backup doesn't have of sdb2, those files lost", log)
 
     def test_option_takes_only_layout_names(self):
         for bad in ("-x", "x; rm -rf /", "/dev/sdb2", "a//c", "a/-b", "a/", "/", ""):

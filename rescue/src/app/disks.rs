@@ -431,6 +431,7 @@ impl App {
         if let Some(x) = p.not_in_backup() {
             let ask: Vec<String> = x.disks.iter().filter(|d| !self.leave_out.contains(d) && !self.leave_out_asked.contains(d)).cloned().collect();
             if !ask.is_empty() {
+                self.know_images(x);
                 self.leave_out_asked.extend(ask.iter().cloned());
                 match self.leave_out_question(ui, s::SCR_DISKS, x.os.as_deref().or(p.os_name.as_deref()), &ask) {
                     // Planned again without it.

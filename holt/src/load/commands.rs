@@ -1137,16 +1137,19 @@ pub struct Built {
     /// made on them.  Close's md-lbs and its check of the signatures skip
     /// them (audit cmds-1).
     pub md_left_out: Vec<String>,
-    /// The filesystems (source names) format makes anew that were mounted
-    /// nowhere when the dump was made, so that no backup has their files
-    /// (load/unbacked.rs `unbacked_note`).  The plan checks whether a
-    /// target holds one as the dump found it (`only_copy_problems`).
-    pub unbacked: Vec<String>,
+    /// The filesystems format makes anew that were mounted nowhere when the
+    /// dump was made, or outside the own tree that is the backup, on the
+    /// system's disk (load/unbacked.rs `unbacked_note`), or that another
+    /// mount hid (load/covered.rs `covered_notes`), so that no backup has
+    /// their files, or not all.  The plan checks whether a target holds one
+    /// as the dump found it (`only_copy_problems`).
+    pub unbacked: Vec<super::unbacked::Unbacked>,
     /// The containers (source names) the dump found closed, which load
     /// makes nothing on (load/unbacked.rs `closed_container`: crypto-1's
     /// LUKS, an md member of no running array).  The plan checks whether a
     /// target the partition stage wipes holds one as the dump found it
-    /// (`only_copy_problems`).
+    /// (`only_copy_problems`).  Those beside an own tree are in `unbacked`
+    /// (load/apart.rs).
     pub closed: Vec<String>,
     /// The source devices that steps name and that have none here
     /// (`nowhere_problem`), a problem of theirs or not.
@@ -1515,8 +1518,15 @@ impl NotMade {
 }
 
 pub fn build(layout: &Layout, opts: &Options, mapping: &Mapping) -> Built {
+    // A filesystem that was hidden where fstab has it, but read at another
+    // place, comes back there (load/elsewhere.rs).
+    let mut hidden = crate::covered::Hidden::of(&layout.v);
+    let (settled, moved) = super::elsewhere::settle(layout, &mut hidden).unzip();
+    let dumped = layout;
+    let layout = settled.as_ref().unwrap_or(layout);
     let mut b = Builder {
         layout,
+        dumped,
         opts,
         names: Names {
             layout,
@@ -1561,6 +1571,11 @@ pub fn build(layout: &Layout, opts: &Options, mapping: &Mapping) -> Built {
         noauto_btrfs: BTreeMap::new(),
         left_empty_paths: vec![],
         restore_options: vec![],
+        hidden,
+        moved: moved.unwrap_or_default(),
+        moved_globs: vec![],
+        moved_dirs: vec![],
+        last: super::landing::Last::default(),
     };
     b.be_mounts = b.find_be_mounts();
     b.be_restored = b.find_restored_bes();
@@ -1637,6 +1652,7 @@ pub fn build(layout: &Layout, opts: &Options, mapping: &Mapping) -> Built {
     b.luks_defaults_unknown();
     b.boot_area_problems();
     b.unrecognised_problems();
+    b.apart_notes();
     let mut format = b.format();
     // EasyOS: no running-flag times from an earlier load (load/easyos.rs,
     // `flags_cmd`); then the mark that this format stage made the working
@@ -1661,6 +1677,7 @@ pub fn build(layout: &Layout, opts: &Options, mapping: &Mapping) -> Built {
     let nowhere = b.nowhere_problem(&[
         &partition, &assemble, &format, &mount, &restore, &boot, &close,
     ]);
+    b.landing_notes();
     Built {
         stages: vec![
             (Stage::Partition, partition),
@@ -1697,6 +1714,8 @@ pub fn build(layout: &Layout, opts: &Options, mapping: &Mapping) -> Built {
 
 pub(crate) struct Builder<'a> {
     pub(crate) layout: &'a Layout,
+    /// The layout as the dump has it, before load/elsewhere.rs settled it.
+    pub(crate) dumped: &'a Layout,
     pub(crate) opts: &'a Options,
     pub(crate) names: Names<'a>,
     pub(crate) problems: Vec<String>,
@@ -1774,7 +1793,7 @@ pub(crate) struct Builder<'a> {
     /// Built's `md_left_out`.
     pub(crate) md_left_out: Vec<String>,
     /// Built's `unbacked`.
-    pub(crate) unbacked: Vec<String>,
+    pub(crate) unbacked: Vec<super::unbacked::Unbacked>,
     /// Built's `closed`.
     pub(crate) closed: Vec<String>,
     /// btrfs subvolumes on a noauto fstab line the source hadn't mounted,
@@ -1788,6 +1807,17 @@ pub(crate) struct Builder<'a> {
     pub(crate) left_empty_paths: Vec<String>,
     /// Built's `restore_options`.
     pub(crate) restore_options: Vec<String>,
+    /// The mounts of the dump that others hid (load/covered.rs).
+    pub(crate) hidden: crate::covered::Hidden,
+    /// Those that come back at another place (load/elsewhere.rs).
+    pub(crate) moved: Vec<super::elsewhere::Moved>,
+    /// The restore's exclusions for what was seen in their place, and goes
+    /// back nowhere.
+    pub(crate) moved_globs: Vec<String>,
+    /// The directories that the mount stage makes for those.
+    pub(crate) moved_dirs: Vec<super::elsewhere::MovedDir>,
+    /// What the last look at the plan goes by (load/landing.rs).
+    pub(crate) last: super::landing::Last,
 }
 
 /// Marks the steps OUT[FROM..] that nothing marked yet as made on DISKS
@@ -3478,7 +3508,7 @@ pub(crate) fn guid_text(g: Option<&Value>) -> Option<String> {
 }
 
 /// An imported pool's own GUID (`zpool get`'s guid), where the dump has it.
-fn imported_guid(p: &Value) -> Option<String> {
+pub(crate) fn imported_guid(p: &Value) -> Option<String> {
     guid_text(p.at(&["properties", "guid"]))
 }
 
@@ -3486,7 +3516,7 @@ fn imported_guid(p: &Value) -> Option<String> {
 /// device's: OpenZFS's `vdev_aux_label_generate` gives them no pool name
 /// or GUID, only their own, and the state spare (3) or l2cache (4).  They
 /// are a pool's `spares` and `l2cache` vdevs, not a pool (audit zfs-6).
-fn aux_label(l: &Value) -> bool {
+pub(crate) fn aux_label(l: &Value) -> bool {
     s(l, "name").is_none_or(|n| n.is_empty())
         && guid_text(l.get("pool_guid")).is_none()
         && matches!(l.get("state").and_then(Value::as_u64), Some(3 | 4))
@@ -3527,7 +3557,7 @@ pub(crate) fn label_pool<'a>(l: &Value, pools: &'a [Value]) -> LabelPool<'a> {
 
 /// The label records of the dump's ZFS section ZFS that `Builder::items`
 /// refuses the dump for, as pools that weren't imported; DM, its dm devices.
-/// The dump asks too, to say so (`report::unimported_pool_warnings`).
+/// The dump asks too, to say so (`report::idle_pool_warnings`).
 pub(crate) fn unimported_pools<'a>(zfs: &'a Value, dm: &[Value]) -> Vec<&'a Value> {
     let pools = zfs.arr_at(&["tools", "imported_pools"]);
     zfs.arr_at(&["pools_from_labels"])
@@ -4708,7 +4738,7 @@ impl Builder<'_> {
                     }
                 }
                 self.notes.push(format!(
-                    "WARNING: {t}: it isn't the imported {n} (GUID {}) but another pool of that name (GUID {}, on {}), an earlier install's, say: nothing restores it, and nothing is made on {}; if it holds data, import it (under another name) and dump and back up again; else clear its labels (`zpool labelclear`), or dump again with --exclude-disk naming its disks",
+                    "WARNING: {t}: it isn't the imported {n} (GUID {}) but another pool of that name (GUID {}, on {}), an earlier install's, say: nothing restores it, and nothing is made on {}; if it holds data, dump again on the system that the backup is of, which says how to have it in the next backup (under another name); else clear its labels (`zpool labelclear`), or dump again with --exclude-disk naming its disks",
                     imported_guid(q).unwrap_or_default(),
                     g.clone().unwrap_or_default(),
                     if on.is_empty() { "a disk".to_string() } else { on.join(", ") },
@@ -8906,11 +8936,17 @@ impl Builder<'_> {
             }
         }
         let mut on = OnMark::at(out.len());
+        // Beside an own tree (not on `SteamOS`, whose plan has no way through).
+        let own_tree = super::unbacked::own_tree(&self.layout.v).is_some();
+        let apart = own_tree.then(|| super::apart::all(self.layout));
+        let apart = apart.unwrap_or_default();
         for (src, c) in self.leaves() {
             on.next(&mut out, self.disks_under(&src));
             let ty = s(&c, "type").unwrap_or_default();
             if MADE_BY_ASSEMBLE.contains(&ty.as_str()) {
-                if self.closed_container(&src) && !self.closed.contains(&src) {
+                // (One beside an own tree is among `apart_notes`' already.)
+                let said = self.unbacked.iter().any(|x| x.dev == src);
+                if !said && self.closed_container(&src) && !self.closed.contains(&src) {
                     self.closed.push(src.clone());
                 }
                 self.closed_lv_note(&src, &ty);
@@ -8950,6 +8986,13 @@ impl Builder<'_> {
                 }
                 continue;
             };
+            // (`apart_notes` has said what becomes of it.)
+            if apart.iter().any(|a| a.dev == src) {
+                if let Err(p) = maker(&src, &c, self.fam) {
+                    self.apart_problem(&src, p);
+                }
+                continue;
+            }
             // (A seed device's files are in the backup: `btrfs_seeds`.)
             if !super::seeds::is_seed(&self.layout.v, &src) {
                 self.unmounted_lv_note(&src, &c);
@@ -9988,6 +10031,7 @@ impl Builder<'_> {
             for e in self.layout.arr(&["storage", "fstab"]) {
                 if s(e, "type").as_deref() != Some("btrfs")
                     || !s(e, "resolves_to").is_some_and(|r| devs.contains(&r))
+                    || super::elsewhere::skips(e)
                 {
                     continue;
                 }
@@ -10212,6 +10256,10 @@ impl Builder<'_> {
                 }
             }
             let mut plan = crate::load::shared::plan_among(&subs, &mounts, &others);
+            // (Not where the backup has other files at its own mount:
+            // load/elsewhere.rs.)
+            plan.aliases.retain(|a| !self.has_its_own(a));
+            plan.alias_mounts.retain(|(a, _)| !self.has_its_own(a));
             if share {
                 self.notes
                     .extend(plan.notes.iter().map(|n| format!("btrfs {uuid}: {n}")));
@@ -10743,6 +10791,7 @@ impl Builder<'_> {
 
     fn mounted_device_at(
         &self,
+        layout: &Layout,
         fstab: &[Value],
         file: &str,
         ty: &str,
@@ -10765,7 +10814,7 @@ impl Builder<'_> {
             None if opts.split(',').any(|o| o.starts_with("subvolid=")) => return None,
             None => "/".to_string(),
         };
-        self.layout
+        layout
             .arr(&["storage", "mounts"])
             .iter()
             .filter(|m| s(m, "target").as_deref() == Some(file))
@@ -10781,7 +10830,7 @@ impl Builder<'_> {
 
     /// SRC's filesystem type when the format stage leaves it empty
     /// (`format`'s ntfs and exfat arm: BackOtter makes neither).
-    fn left_empty(&self, src: &str) -> Option<String> {
+    pub(crate) fn left_empty(&self, src: &str) -> Option<String> {
         self.layout
             .content(src)
             .and_then(|c| s(c, "type"))
@@ -10830,7 +10879,7 @@ impl Builder<'_> {
 
     /// The restore's exclusions for `left_empty_paths`: what the backup has
     /// under each, its directory kept.
-    fn left_empty_globs(&self) -> Vec<String> {
+    pub(crate) fn left_empty_globs(&self) -> Vec<String> {
         self.left_empty_paths
             .iter()
             .map(|p| {
@@ -10840,6 +10889,146 @@ impl Builder<'_> {
                 )
             })
             .collect()
+    }
+
+    /// fstab's line at FILE mounts with the options OPTS, one of `view_options`
+    /// among them.
+    fn view_problem(&mut self, file: &str, opts: &str) {
+        let view = view_options(opts);
+        if !view.is_empty() {
+            self.problems.push(format!(
+                "fstab's {file} mounts with {}: a subdirectory or an ID-mapped view of its filesystem, which the restore's mount doesn't make (mount_options drops libmount's X-* options); the backup's files under {file} would go back at the filesystem's root or with other owners",
+                view.join(",")
+            ));
+        }
+    }
+
+    /// Whether SRC, which E, fstab's line at FILE, resolves to, is one of a
+    /// thin pool's own devices, which it refuses. A thin pool's own devices
+    /// (its data and metadata LVs, its -tpool, the visible pool LV, their
+    /// raid1, mirror or cache sub-LVs) show the LV written first into the pool,
+    /// and a dump from before the b1 btrfs-thin rerun's fix (audit D2: the sub-
+    /// LVs) counted them among the devices a UUID names, so udev's link could
+    /// make one fstab's pick: there is no filesystem of its own to mount, and a
+    /// mount of it would write into the pool's data under its thin LVs.
+    fn pool_own_problem(&mut self, e: &Value, file: &str, src: &str) -> bool {
+        if !self.is_pool_own(src) {
+            return false;
+        }
+        let spec = s(e, "spec").unwrap_or_default();
+        self.problems.push(format!(
+            "fstab's {file} ({spec}) is on {src}, one of a thin pool's own devices, which show only what was written first into the pool and hold no filesystem of their own: nothing can be mounted from it (a dump from an older bko-holt, which counted a thin pool's own devices among those a UUID names; dump again)"
+        ));
+        true
+    }
+
+    fn is_pool_own(&self, dev: &str) -> bool {
+        let mut dms = self.layout.arr(&["storage", "dm_devices"]).iter();
+        dms.any(|x| {
+            x.get_str("name") == Some(dev) && super::layout::thin_pool_own(&self.layout.v, x)
+        })
+    }
+
+    /// Whether E, fstab's line at FILE, resolves to SRC, a raw volume (EMPTY:
+    /// one that comes back empty), though load makes the btrfs it is of, which
+    /// it refuses. A dump from before the b1 btrfs-thin rerun's fix took a
+    /// mounted btrfs as mounted nowhere (its mount's device number is the
+    /// filesystem's own), so of the btrfs on a thin origin and an idle thin
+    /// snapshot of it (one UUID) fstab got the snapshot, a raw volume, by
+    /// udev's link: what the backup has under FILE would be restored nowhere.
+    /// Only that: a btrfs load makes that the source had mounted at FILE (in
+    /// its mounts, or a backup source there).  An unmounted filesystem with a
+    /// raw clone (an ext4 LV fstab mounts noauto and a dd copy of it the dump
+    /// activated) has nothing of the backup under FILE: the note as before. (A
+    /// thin pool's own devices, which show the LV written first into the pool,
+    /// are no such device.)  Asked before --accept-empty is: that says the
+    /// volume may come back empty, not that what the backup has under FILE may
+    /// go nowhere. (By the mounts the dump found: `elsewhere::settle` takes
+    /// some out.)
+    fn raw_clone_problem(&mut self, e: &Value, file: &str, src: &str, empty: bool) -> bool {
+        let at = file.trim_end_matches('/');
+        let mounted_here = |d: &str| {
+            let here = |x: &Value, k: &str| {
+                x.get_str("device") == Some(d)
+                    && x.get_str(k).is_some_and(|p| p.trim_end_matches('/') == at)
+            };
+            let has = |list: &str, k: &str| {
+                let mut all = self.dumped.arr(&["storage", list]).iter();
+                all.any(|x| here(x, k))
+            };
+            has("mounts", "target") || has("backup_sources", "path")
+        };
+        let btrfs = |d: &str| {
+            let c = self.layout.content(d);
+            c.and_then(|c| c.get_str("type")) == Some("btrfs")
+        };
+        let made: Vec<&str> = e
+            .at(&["ambiguous", "devices"])
+            .and_then(Value::as_array)
+            .into_iter()
+            .flatten()
+            .filter_map(Value::as_str)
+            .filter(|d| {
+                *d != src
+                    && !self.is_raw_volume(d)
+                    && !self.is_pool_own(d)
+                    && btrfs(d)
+                    && mounted_here(d)
+                    && self.names.dev(d).is_some()
+            })
+            .collect();
+        if made.is_empty() {
+            return false;
+        }
+        let spec = s(e, "spec").unwrap_or_default();
+        let how = if empty {
+            "that comes back empty (--accept-empty)"
+        } else {
+            "written back unmounted"
+        };
+        self.problems.push(format!(
+            "fstab's {file} ({spec}) is on {src}, a raw volume {how}, though load makes {}, where the dump found that filesystem too: the backup's files under {file} would be restored nowhere (a dump from an older bko-holt, which didn't take a mounted btrfs as mounted; dump again)",
+            made.join(" and ")
+        ));
+        true
+    }
+
+    /// The problems of E, a line of FSTAB at FILE, of type TY, that the restore
+    /// doesn't mount, as it goes by what was read where (load/elsewhere.rs): the
+    /// restored fstab has it all the same, so what refuses a line that is
+    /// mounted refuses this one.  Not one that wouldn't be mounted anyway: of a
+    /// device that isn't restored, or noauto and not mounted when the dump was
+    /// made.
+    fn skipped_line_problems(&mut self, fstab: &[Value], e: &Value, file: &str, ty: &str) {
+        let opts = crate::mounts::unescape(&s(e, "options").unwrap_or_default());
+        let has = |o: &str| opts.split(',').any(|x| x == o);
+        let mounts = self.dumped.arr(&["storage", "mounts"]);
+        let was_there = mounts.iter().any(|m| m.get_str("target") == Some(file));
+        let named = s(e, "resolves_to");
+        let fell_back = named.is_none();
+        let src = named.or_else(|| self.mounted_device_at(self.dumped, fstab, file, ty, e));
+        let Some(src) = src.filter(|d| !self.unmade.contains(d)) else {
+            return;
+        };
+        if !fell_back && self.pool_own_problem(e, file, &src) || self.names.dev(&src).is_none() {
+            return;
+        }
+        if self.is_raw_volume(&src) {
+            let raw = self.raw_dms();
+            let its = raw.iter().find(|d| d.get_str("name") == Some(&src));
+            let lv = its.and_then(super::rawvol::raw_lv);
+            let empty = lv.is_some_and(|f| self.accepted.contains(&f));
+            if !fell_back && !self.is_raw_partition(&src) {
+                self.raw_clone_problem(e, file, &src, empty);
+            }
+            return;
+        }
+        if has("noauto") && !has("x-systemd.automount") && !was_there {
+            return;
+        }
+        self.view_problem(file, &opts);
+        self.fstab_type_problem(file, ty, &src);
+        self.mount_point_problem(file, &src);
     }
 
     fn mount(&mut self) -> Vec<Cmd> {
@@ -10909,6 +11098,10 @@ impl Builder<'_> {
                 ));
                 continue;
             }
+            if super::elsewhere::skips(e) {
+                self.skipped_line_problems(fstab, e, &file, &ty);
+                continue;
+            }
             // FreeBSD: mounted where the source had it, below a link's
             // target (fstab_real_mount_point).
             let file = self.fstab_real_mount_point(e, &file).unwrap_or(file);
@@ -10923,7 +11116,7 @@ impl Builder<'_> {
                 if ms.iter().any(|(f, _)| *f == file) {
                     return None;
                 }
-                self.mounted_device_at(fstab, &file, &ty, e)
+                self.mounted_device_at(self.layout, fstab, &file, &ty, e)
             });
             let Some(src) = resolved else {
                 // A legacy ZFS dataset fstab mounts (TrueNAS's boot-pool/grub,
@@ -10958,28 +11151,7 @@ impl Builder<'_> {
             if self.unmade.contains(&src) {
                 continue;
             }
-            // A thin pool's own devices (its data and metadata LVs, its
-            // -tpool, the visible pool LV, their raid1, mirror or cache
-            // sub-LVs) show the LV written first into the pool, and a dump
-            // from before the b1 btrfs-thin rerun's fix (audit D2: the
-            // sub-LVs) counted them among the devices a UUID names, so udev's link
-            // could make one fstab's pick: there is no filesystem of its
-            // own to mount, and a mount of it would write into the pool's
-            // data under its thin LVs.
-            let pool_own = |d: &str| {
-                self.layout
-                    .arr(&["storage", "dm_devices"])
-                    .iter()
-                    .any(|x| {
-                        s(x, "name").as_deref() == Some(d)
-                            && super::layout::thin_pool_own(&self.layout.v, x)
-                    })
-            };
-            if !fell_back && pool_own(&src) {
-                let spec = s(e, "spec").unwrap_or_default();
-                self.problems.push(format!(
-                    "fstab's {file} ({spec}) is on {src}, one of a thin pool's own devices, which show only what was written first into the pool and hold no filesystem of their own: nothing can be mounted from it (a dump from an older bko-holt, which counted a thin pool's own devices among those a UUID names; dump again)"
-                ));
+            if !fell_back && self.pool_own_problem(e, &file, &src) {
                 continue;
             }
             let Some(dev) = self.names.dev(&src) else {
@@ -11016,68 +11188,7 @@ impl Builder<'_> {
             // A raw partition (crate::rawpart) has no filesystem until the
             // restore stage writes its image, and is written unmounted.
             if self.is_raw_volume(&src) && !self.is_raw_partition(&src) {
-                // A dump from before the b1 btrfs-thin rerun's fix took a
-                // mounted btrfs as mounted nowhere (its mount's device
-                // number is the filesystem's own), so of the btrfs on a
-                // thin origin and an idle thin snapshot of it (one UUID)
-                // fstab got the snapshot, a raw volume, by udev's link:
-                // what the backup has under FILE would be restored nowhere.
-                // Only that: a btrfs load makes that the source had mounted
-                // at FILE (in its mounts, or a backup source there).  An
-                // unmounted filesystem with a raw clone (an ext4 LV fstab
-                // mounts noauto and a dd copy of it the dump activated) has
-                // nothing of the backup under FILE: the note as before.
-                // (A thin pool's own devices, which show the LV written
-                // first into the pool, are no such device.)  Asked before
-                // --accept-empty is: that says the volume may come back
-                // empty, not that what the backup has under FILE may go
-                // nowhere.
-                let at = file.trim_end_matches('/');
-                let mounted_here = |d: &str| {
-                    let here = |x: &Value, k: &str| {
-                        s(x, "device").as_deref() == Some(d)
-                            && s(x, k).is_some_and(|p| p.trim_end_matches('/') == at)
-                    };
-                    self.layout
-                        .arr(&["storage", "mounts"])
-                        .iter()
-                        .any(|m| here(m, "target"))
-                        || self
-                            .layout
-                            .arr(&["storage", "backup_sources"])
-                            .iter()
-                            .any(|b| here(b, "path"))
-                };
-                let btrfs = |d: &str| {
-                    self.layout.content(d).and_then(|c| s(c, "type")).as_deref() == Some("btrfs")
-                };
-                let made: Vec<String> = e
-                    .at(&["ambiguous", "devices"])
-                    .and_then(Value::as_array)
-                    .into_iter()
-                    .flatten()
-                    .filter_map(Value::as_str)
-                    .filter(|d| {
-                        *d != src
-                            && !self.is_raw_volume(d)
-                            && !pool_own(d)
-                            && btrfs(d)
-                            && mounted_here(d)
-                            && self.names.dev(d).is_some()
-                    })
-                    .map(str::to_string)
-                    .collect();
-                if !fell_back && !made.is_empty() {
-                    let spec = s(e, "spec").unwrap_or_default();
-                    let how = if empty.is_some() {
-                        "that comes back empty (--accept-empty)"
-                    } else {
-                        "written back unmounted"
-                    };
-                    self.problems.push(format!(
-                        "fstab's {file} ({spec}) is on {src}, a raw volume {how}, though load makes {}, where the dump found that filesystem too: the backup's files under {file} would be restored nowhere (a dump from an older bko-holt, which didn't take a mounted btrfs as mounted; dump again)",
-                        made.join(" and ")
-                    ));
+                if !fell_back && self.raw_clone_problem(e, &file, &src, empty.is_some()) {
                     continue;
                 }
                 if let Some(lv) = empty {
@@ -11103,8 +11214,13 @@ impl Builder<'_> {
                 continue;
             }
             if fell_back {
+                let back = if self.is_hidden_at(&file, &src) {
+                    String::new()
+                } else {
+                    format!(", so that the backup's files under {file} go back on it")
+                };
                 self.notes.push(format!(
-                    "fstab's {file} ({}, {ty}) names no device the dump could resolve; mounted from {src}, which the source had mounted there when it was dumped, so that the backup's files under {file} go back on it",
+                    "fstab's {file} ({}, {ty}) names no device the dump could resolve; mounted from {src}, which the source had mounted there when it was dumped{back}",
                     s(e, "spec").unwrap_or_default()
                 ));
             }
@@ -11114,13 +11230,7 @@ impl Builder<'_> {
             // line decodes nothing (audit records-2).  The dump keeps
             // fstab's spelling, which --reformat writes back.
             let raw = crate::mounts::unescape(&s(e, "options").unwrap_or_default());
-            let view = view_options(&raw);
-            if !view.is_empty() {
-                self.problems.push(format!(
-                    "fstab's {file} mounts with {}: a subdirectory or an ID-mapped view of its filesystem, which the restore's mount doesn't make (mount_options drops libmount's X-* options); the backup's files under {file} would go back at the filesystem's root or with other owners",
-                    view.join(",")
-                ));
-            }
+            self.view_problem(&file, &raw);
             let mut opts = mount_options(&raw);
             // A transactional-update root names no subvolume: the default,
             // which during a pending update isn't the slot the backup's /
@@ -11452,20 +11562,25 @@ impl Builder<'_> {
         // on a filesystem load makes again (load/unlisted.rs): mounted
         // there, so that its files go back on it.
         self.unlisted_mounts(&mut ms);
+        self.mount_hidden_esps(&mut ms);
+        // The NTFS and exFAT lines not mounted: what the backup has under
+        // them left out of the restore, unless a mount point of the tree is
+        // below one (its files are there in the backup too).
+        for (_, file, ..) in &left_empty {
+            let under = format!("{}/", file.trim_end_matches('/'));
+            if !ms.iter().any(|(p, _)| p.starts_with(&under)) {
+                self.left_empty_paths.push(file.clone());
+            }
+        }
+        self.moved_notes(&ms);
         ms.sort_by(|a, b| {
             let depth = |p: &str| if p == "/" { 0 } else { p.matches('/').count() };
             depth(&a.0).cmp(&depth(&b.0)).then(a.0.cmp(&b.0))
         });
-        // The NTFS and exFAT lines not mounted: what the backup has under
-        // them left out of the restore, unless a mount point of the tree is
-        // below one (its files are there in the backup too).
+        self.covered_notes(&ms);
         for (e, file, ty, src, fs) in left_empty {
-            let under = format!("{}/", file.trim_end_matches('/'));
-            let below = ms.iter().any(|(p, _)| p.starts_with(&under));
+            let below = !self.left_empty_paths.contains(&file);
             self.left_empty_note(&e, &file, &ty, &src, &fs, below);
-            if !below {
-                self.left_empty_paths.push(file);
-            }
         }
         if !ms.iter().any(|(p, _)| p == "/")
             && snapcore.is_none()
@@ -11477,6 +11592,7 @@ impl Builder<'_> {
             self.problems
                 .push("nothing in fstab or the ZFS datasets mounts /".into());
         }
+        self.last.mounts.clone_from(&ms);
         let mut out = Vec::new();
         for (p, mut c) in ms {
             let dir = if p == "/" {
@@ -11490,6 +11606,9 @@ impl Builder<'_> {
                 out.push(Cmd::new(&["mkdir", "-p", &dir]));
             }
             out.push(c);
+            for d in self.moved_dirs.iter().filter(|d| d.on == p) {
+                out.push(Cmd::new(&["mkdir", "-p", &format!("{target}{}", d.at)]).why("the place of a filesystem that was hidden there: the backup may have only what was seen there, not this directory"));
+            }
             // Tiny Hat's TINYHAT: no reserve on this mount (load/tinyhat.rs).
             if tinyhat.is_some() && p == crate::tinyhat::BOOT_AT {
                 out.push(super::tinyhat::no_reserve(&dir));
@@ -11503,6 +11622,7 @@ impl Builder<'_> {
     }
 
     fn restore(&mut self) -> Vec<Cmd> {
+        self.last.globs = self.tree_globs(&self.last.mounts);
         let Some(repo) = &self.opts.repo else {
             let mut v = vec![Cmd::note(format!(
                 "no --repo: restore the backup into {} yourself, leaving out {} (the backup tool's own files: the machine's system.json, the disk opener's document and any kept LUKS2 headers' copies, key material), then run `bko-holt load ... --only boot`",
@@ -11536,6 +11656,14 @@ impl Builder<'_> {
                     .iter()
                     .map(|g| Cmd::note(format!("leave out {} too (a filesystem mounted at two paths, its files restored at the other: the plan's notes say which)", g.trim_start_matches('!')))),
             );
+            // What the backup has where one was hidden (load/elsewhere.rs).
+            let moved = self.moved_globs.iter().filter(|g| g.ends_with("/**"));
+            v.extend(moved.map(|g| {
+                Cmd::note(match g.strip_prefix('!') {
+                    Some(g) => format!("leave out {g} too (a filesystem was hidden there, whose files are restored at another place: the plan's notes say which)"),
+                    None => format!("but restore {g} (what was mounted there goes back onto that)"),
+                })
+            }));
             return v;
         };
         // rustic-bko's empty profile (archprofile.rs), in every archiver
@@ -11665,8 +11793,9 @@ impl Builder<'_> {
         }
         let be_globs = self.be_globs();
         let bes = !be_globs.is_empty();
-        // A filesystem's second mount point (load/unlisted.rs).
-        let twice_globs = self.unlisted_globs.clone();
+        // A filesystem's second mount point (load/unlisted.rs), and what was
+        // seen where one was hidden (load/elsewhere.rs).
+        let twice_globs = [&self.unlisted_globs[..], &self.moved_globs].concat();
         let only_twice = !twice_globs.is_empty()
             && globs.is_empty()
             && pool_globs.is_empty()
@@ -11695,6 +11824,7 @@ impl Builder<'_> {
         globs.extend(pool_globs);
         globs.extend(reformat_globs);
         globs.extend(twice_globs);
+        debug_assert_eq!(globs, self.last.globs, "load/landing.rs goes by these");
         globs.extend(raw_globs);
         globs.extend(puppy_globs);
         // ZimaOS (load/zimaos.rs), live: p7's work_etc restored empty.
@@ -11705,7 +11835,10 @@ impl Builder<'_> {
         globs.splice(0..0, be_globs);
         // A glob without `!` lets only what some glob lets through: `**`
         // first, once (illumos' BE globs may have it already).
-        if (alias_mps_any || mounts_let_through) && globs.first().is_none_or(|g| g != "**") {
+        let below_moved = self.moved_globs.iter().any(|g| !g.starts_with('!'));
+        if (alias_mps_any || mounts_let_through || below_moved)
+            && globs.first().is_none_or(|g| g != "**")
+        {
             globs.insert(0, "**".into());
         }
         let aliases = self.btrfs.values().any(|p| !p.aliases.is_empty());
@@ -11788,8 +11921,22 @@ impl Builder<'_> {
                 format!("left out of the restore: {bko_why}")
             } else {
                 let twice_why = "what a filesystem mounted at two paths has at the one that doesn't hold its files (restored at the other)";
-                let base = if only_twice {
+                let moved_why = if below_moved {
+                    "what the backup has where another mount hid a filesystem, whose files are restored at its other place, but not what is mounted below that again"
+                } else {
+                    "what the backup has where another mount hid a filesystem, whose files are restored at its other place"
+                };
+                let twice_why = match (self.unlisted_globs.is_empty(), self.moved_globs.is_empty())
+                {
+                    (_, true) => twice_why.to_string(),
+                    (true, false) => moved_why.to_string(),
+                    (false, false) => format!("{twice_why}; and {moved_why}"),
+                };
+                let only_these = format!("left out of the restore: {twice_why}");
+                let base = if only_twice && self.moved_globs.is_empty() {
                     "left out of the restore: what a filesystem mounted at two paths has at the one that doesn't hold its files (restored at the other; this one stays an empty directory)"
+                } else if only_twice {
+                    &only_these
                 } else if only_puppy && easyos_scratch {
                     "left out of the restore: what EasyOS's .session/tempwork has (overlayfs's work directory, which it wants empty at mount; the directory itself restored)"
                 } else if only_puppy {
@@ -13482,6 +13629,14 @@ impl Builder<'_> {
     /// nor under /dev, /proc, /sys or /run.
     fn mount_point_labels(&self) -> Option<Cmd> {
         let t = self.opts.target.trim_end_matches('/');
+        // Not under the chroot's own /dev, /proc, /sys and /run, which
+        // hide the restored ones (and TrueNAS's other boot environments
+        // at /run/bko-be: load's mounts, not the system's).
+        let shows = |p: &str| {
+            !["/dev", "/proc", "/sys", "/run"]
+                .iter()
+                .any(|d| p == *d || p.starts_with(&format!("{d}/")))
+        };
         let mut mps: Vec<String> = self
             .mount_points
             .iter()
@@ -13493,24 +13648,20 @@ impl Builder<'_> {
                     p.to_string()
                 }
             })
-            // Not under the chroot's own /dev, /proc, /sys and /run, which
-            // hide the restored ones (and TrueNAS's other boot environments
-            // at /run/bko-be: load's mounts, not the system's).
-            .filter(|p| {
-                !["/dev", "/proc", "/sys", "/run"]
-                    .iter()
-                    .any(|d| p == d || p.starts_with(&format!("{d}/")))
-            })
+            .filter(|p| shows(p))
             .collect();
         mps.sort();
         mps.dedup();
         let under = |p: &str, m: &str| p != m && (p == "/" || m.starts_with(&format!("{p}/")));
+        let on = mps.iter().filter(|m| *m != "/").filter_map(|m| {
+            let p = mps.iter().filter(|p| under(p, m)).max_by_key(|p| p.len())?;
+            Some((p, m))
+        });
         // (filesystem's mount point, the mount points directly on it), shallowest first.
         let mut groups: Vec<(String, Vec<String>)> = Vec::new();
-        for m in mps.iter().filter(|m| *m != "/") {
-            let Some(p) = mps.iter().filter(|p| under(p, m)).max_by_key(|p| p.len()) else {
-                continue;
-            };
+        // The places where others were hidden may be bare too.
+        let moved = self.moved_dirs.iter().filter(|d| d.bare && shows(&d.at));
+        for (p, m) in on.chain(moved.map(|d| (&d.on, &d.at))) {
             if self.fstab_type_of(p).is_some_and(|ty| {
                 matches!(
                     ty.as_str(),

@@ -196,7 +196,7 @@ pub(crate) fn is_md(name: &str) -> bool {
         .is_some_and(|n| n.starts_with(|c: char| c == '_' || c.is_ascii_digit()))
 }
 
-fn kind_of(name: &str) -> Kind {
+pub(crate) fn kind_of(name: &str) -> Kind {
     let prefix = |p: &str| {
         name.starts_with(p)
             && name[p.len()..]

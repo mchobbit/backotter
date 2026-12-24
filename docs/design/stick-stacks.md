@@ -628,8 +628,9 @@ Review fixes (2026-12-08, after f676ca61's two reviews):
   `rd.luks.uuid=` and `luks.uuid=` open a volume and don't name it: by
   them it is `luks-<UUID>`, unless crypttab, by /dev/sda2 too, or a line
   with its UUID has a name for it.  One that crypttab has for another
-  volume here isn't its where only a comment has it, or where fstab
-  mounts it as another filesystem than `/`'s.
+  volume here isn't its where only a comment has it; nor is one that
+  fstab mounts as another filesystem than `/`'s, where crypttab or a line
+  that counts has it for another here, or it is the `luks-<UUID>` of one.
   No other volume gets that name, whatever crypttab or an old entry has.
   Another is called as crypttab has it, else as the configuration has.
   An entry may be old, or another system's: its name counts only where
@@ -642,7 +643,11 @@ Review fixes (2026-12-08, after f676ca61's two reviews):
   configuration, or an entry that boots the system, has it by UUID for
   another here that crypttab doesn't name, or where two here have the tag
   on crypttab's line, one may be an old disk, and the open is refused
-  (`names_differ`).  Where the files call two volumes here alike, or one
+  (`names_differ`).  So it is with a name that fstab uses, where the
+  configuration has it for one and an entry that boots the system for
+  another (one of Limine's where that is /etc/default/limine), or where
+  one of the two is the volume `/` is on and no line with that `root=`
+  names it so.  Where the files call two volumes here alike, or one
   that fstab mounts otherwise than it is called, some are of other days:
   another volume than the root's then gets no name of crypttab's or an
   entry's that may be of those (by /dev/sdb1; one that crypttab, or a line

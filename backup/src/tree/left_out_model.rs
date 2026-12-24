@@ -17,8 +17,10 @@ use crate::config::{Config, LeftOut};
 use crate::special;
 use bko_holt::fatfs::testimg::{dir, fat16, file};
 use bko_holt::json::Value;
+use bko_holt::load::commands::Cmd;
 use bko_holt::load::layout::Layout;
-use bko_holt::load::{self, Parsed, parse_args};
+use bko_holt::load::plan::Planned;
+use bko_holt::load::{self, Parsed, Stage, parse_args};
 use bko_holt::parttable::build::{GptSpec, mbr_entry, write_gpt};
 use bko_holt::probe::{geli, misc};
 use bko_holt::sys::{FakeRunner, Sys};
@@ -2077,9 +2079,9 @@ impl Backup<'_> {
         none("partition_table") && none("content")
     }
 
-    /// What the plan of NOW says, its partitions SHOWN on the rescue system,
-    /// with ACCEPT's --accept-empty.
-    fn plan(&self, now: &Restore, shown: bool, accept: &[String]) -> Vec<Said> {
+    /// The plan of NOW, its partitions SHOWN on the rescue system, with
+    /// ACCEPT's --accept-empty.
+    fn check(&self, now: &Restore, shown: bool, accept: &[String]) -> Planned {
         let t = Tree::new("left-out-model-here");
         t.debian13()
             .file("/proc/self/mountinfo", "")
@@ -2103,7 +2105,30 @@ impl Backup<'_> {
             panic!("{args:?}");
         };
         let sys = Sys::new(t.root(), Box::new(FakeRunner::default()), true);
-        let p = load::plan::check(&Layout::from_json(self.kept.clone()).unwrap(), &o, &sys);
+        load::plan::check(&Layout::from_json(self.kept.clone()).unwrap(), &o, &sys)
+    }
+
+    /// The machine's disks whose targets that plan makes something anew on:
+    /// all, or, of one stage, those that a step of it is on.
+    fn erased(&self, now: &Restore, p: &Planned) -> Vec<usize> {
+        let stage = match now.options[..] {
+            ["--only", stage] => Stage::parse(stage),
+            _ => None,
+        };
+        let on = |n: usize| {
+            let step = |c: &Cmd| !c.argv.is_empty() && c.on.contains(&name("sd", n));
+            stage.is_none_or(|s| p.built.stage(s).iter().any(step))
+        };
+        let disks = 0..self.m.disks.len();
+        disks.filter(|&n| !self.idle(n) && on(n)).collect()
+    }
+
+    /// What it says.
+    fn plan(&self, now: &Restore, shown: bool, accept: &[String]) -> Vec<Said> {
+        self.said(&self.check(now, shown, accept))
+    }
+
+    fn said(&self, p: &Planned) -> Vec<Said> {
         let all = p.problems.iter().map(|x| {
             let (code, dev) = (x.code.as_str(), x.str_field("dev"));
             let dev = dev.or_else(|| x.str_field("lv")).unwrap_or_default();
@@ -2338,7 +2363,8 @@ impl Round {
     #[allow(clippy::too_many_lines, reason = "one check after the other")]
     fn judge(&mut self, r: &mut Random, b: &Backup<'_>, now: &Restore, what: &str) {
         let shown = r.yes(70);
-        let said = b.plan(now, shown, &[]);
+        let planned = b.check(now, shown, &[]);
+        let said = b.said(&planned);
         let eg = |x: &str| {
             let disks: Vec<String> = (0..)
                 .zip(&now.disks)
@@ -2396,7 +2422,7 @@ impl Round {
         // ask.
         let (mut asks, mut quiet): (Vec<(Names, String)>, Vec<String>) = (Vec::new(), Vec::new());
         let mut may = Names::new();
-        let targets = (0..b.m.disks.len()).filter(|&n| !b.idle(n));
+        let targets = b.erased(now, &planned).into_iter();
         for (from, to) in targets.map(|n| (n, now.onto[n])) {
             let disk = &now.disks[to];
             let [first, all] = b.are(disk, from);

@@ -19,9 +19,9 @@
 use super::codes::{Problem, ProblemCode};
 use super::commands::{Builder, ZERO_HEAD, guid_text, imported_guid, part_node};
 use super::layout::{self, Disk, Layout};
-use super::target::{self, Mapping, System, TargetDisk};
+use super::target::{self, System, TargetDisk};
 use super::unrecognised::called;
-use super::{Options, Stage, shell_quote};
+use super::{Options, shell_quote};
 use crate::blockdev::BlockDev;
 use crate::bootcode::grub_core_present;
 use crate::bytes::{ByteSource, FileSource, OffsetSource, is_zero};
@@ -1060,31 +1060,25 @@ fn new_question(found: &[&Found<'_, '_>], x: Option<&Value>) -> Problem {
         .with("by", "found")
 }
 
-/// A plan problem for each thing on a target that no backup has (GIVEN is
-/// the layout as the backup has it, LAYOUT the one this run makes), unless
-/// `--accept-empty` names it, or one of the plan's PROBLEMS asks about it.
+/// A plan problem for each thing that no backup has on one of ERASED, the
+/// source's disks and the targets of theirs that this run makes something
+/// anew on (GIVEN is the layout as the backup has it, LAYOUT the one this run
+/// makes), unless `--accept-empty` names it, or one of the plan's PROBLEMS
+/// asks about it.
 pub(crate) fn problems(
     given: &Layout,
     layout: &Layout,
     opts: &Options,
     sys: &Sys,
     system: &System,
-    mapping: &Mapping,
+    erased: impl FnOnce() -> Vec<(String, String)>,
     problems: &[Problem],
 ) -> Vec<Problem> {
-    let Some(source) = Source::of(given) else {
+    let Some(source) = Source::of(given).filter(|_| sys.privileged) else {
         return Vec::new();
     };
-    // (The plan ends in the command that runs them all.)
-    let erases = |s: &Stage| {
-        use Stage::{Assemble, Format, Partition, Plan};
-        matches!(s, Plan | Partition | Assemble | Format)
-    };
-    if !sys.privileged || !opts.stages().iter().any(erases) {
-        return Vec::new();
-    }
     let mut found = Vec::new();
-    for (src, t) in &mapping.pairs {
+    for (src, t) in &erased() {
         let (Some(own), Some(made), Some(t)) = (given.disk(src), layout.disk(src), system.disk(t))
         else {
             continue;

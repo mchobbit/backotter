@@ -657,12 +657,8 @@ fn what_setup_left_out_is_asked_about_whatever_it_is() {
         assert!(only_copy(&marked, &here, &["--only", "mount"]).is_empty(), "{name}");
     }
     let (src, _, v) = marked("left-out-swapped", &signed(DISK, &ntfs()));
-    // Each stage that makes something anew asks.  (Without root nothing can
-    // be read.)
-    let here = rescue_of(&src, "rescue-left-out-stages", &signed(DISK, &ntfs()));
-    for stage in ["partition", "assemble", "format"] {
-        assert_eq!(only_copy(&v, &here, &["--only", stage]).len(), 1, "{stage}");
-    }
+    // (Without root nothing can be read.)
+    let here = rescue_of(&src, "rescue-left-out-no-root", &signed(DISK, &ntfs()));
     let (l, o, _) = run_on(["sda=vdb", "sdk=vdc"], &v, &here, &[]);
     let sys = Sys::new(here.root(), Box::new(FakeRunner::default()), false);
     let p = crate::load::plan::check(&l, &o, &sys).problems.0;
@@ -673,6 +669,44 @@ fn what_setup_left_out_is_asked_about_whatever_it_is() {
         let p = only_copy_on(["sda=vdc", "sdk=vdb"], &v, &here, &[]);
         assert!(p.len() == 1 && p[0].text.starts_with(&says), "{p:?}");
         assert_eq!(p[0].str_field("target"), Some("vdc"));
+    }
+}
+
+/// Only a run that would erase it asks: one that wipes its disk, or makes
+/// something anew on that.  One without --erase that finds all it would make
+/// goes on, and leaves it as it is.
+#[test]
+fn what_setup_left_out_is_asked_about_when_it_would_be_erased() {
+    const DISK: u32 = 0x5eed_000b;
+    for (name, fs, asks) in [
+        // (format can't make that.)
+        ("ntfs", ntfs(), ["partition"].as_slice()),
+        ("ext4", data_ext4(1, 100), &["partition", "format"]),
+    ] {
+        let img = signed(DISK, &fs);
+        let (src, _, v) = marked(&format!("left-out-erased-{name}"), &img);
+        let here = rescue_of(&src, &format!("rescue-left-out-erased-{name}"), &img);
+        for stage in ["partition", "assemble", "format", "mount", "restore", "boot", "close"] {
+            let p = only_copy(&v, &here, &["--repo", "/r", "--only", stage]);
+            assert_eq!(p.len(), usize::from(asks.contains(&stage)), "{name} {stage}: {p:?}");
+        }
+        let kept = |t: &Tree, extra: &[&str]| {
+            let (l, mut o, sys) = run_on(["sda=vdb", "sdk=vdc"], &v, t, extra);
+            o.erase.clear();
+            let p = crate::load::plan::check(&l, &o, &sys).problems.0;
+            p.iter().filter(|p| p.code == ProblemCode::OnlyCopy).count()
+        };
+        // Its partition was moved: this run writes a new table.
+        let moved = rescue_of(&src, &format!("rescue-left-out-moved-{name}"), &[0; 1024]);
+        let mut img = [&img[..], &[0; MIB]].concat();
+        img.copy_within(START as usize * 512..START as usize * 512 + fs.len(), (START as usize + 2048) * 512);
+        img[454..458].copy_from_slice(&(START as u32 + 2048).to_le_bytes());
+        moved
+            .disk("vdc", "253:32", &img, 512)
+            .partition("vdc", "vdc1", "253:33", 1, START + 2048, SECTORS, &img);
+        for extra in [&[][..], &["--repo", "/r", "--through", "boot"], &["--through", "mount"]] {
+            assert_eq!((kept(&here, extra), kept(&moved, extra)), (0, 1), "{name} {extra:?}");
+        }
     }
 }
 

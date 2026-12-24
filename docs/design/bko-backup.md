@@ -532,9 +532,9 @@ root).*  Where this section left it open:
   partition empty.  What no backup has is erased only with
   `--accept-empty` (load/left_out.rs, holt-json.md's `only_copy`).  The
   rule starts from what the restore would erase: from everything that each
-  target it wipes, partitions or formats holds now, the disk itself and
-  each partition, seen by the kernel or only in its table, also when the
-  table is gone.  If the target is one of the source's disks on which
+  target it wipes, makes containers on or formats holds now, the disk
+  itself and each partition, seen by the kernel or only in its table, also
+  when the table is gone.  If the target is one of the source's disks on which
   something was left out (or on which something is that a run only says is
   in no backup), or holds anything that such a thing was in or on, each
   thing on it is either accounted for or asked about.  Accounted for: a

@@ -1197,6 +1197,7 @@ impl<'a> Opener<'a> {
         self.marked = (self.devs.iter().filter(|d| d.ty == "disk"))
             .filter_map(|d| Disk::read(&d.name, &*self.h.direct(&d.name)?, self.sector_size(d)))
             .collect();
+        halves::lost_tables(&mut self.marked, |dev| self.h.direct(dev));
         if !self.o.allow_uncovered {
             self.no_halves(|_| true)?;
         }

@@ -1748,6 +1748,38 @@ fn the_disks_of_a_raid1_that_is_partitioned_inside_are_refused() {
     }
 }
 
+/// One that lost its table shows no partitions, but has all that the other
+/// one has, and may be the newer: that other one was opened, as if it were all.
+#[test]
+fn a_half_that_lost_its_table_is_refused_with_the_other() {
+    for version in ["1.0", "0.90"] {
+        let mut lost = md_half(version, 0);
+        lost[..2048 * 512].fill(0);
+        let vdb = || md_parts(md_disk("/dev/vdb"), "/dev/vdb");
+        let rig = [
+            (md_disk("/dev/vda"), lost, md_export("/dev/vda", 40)),
+            (vdb(), md_half(version, 1), String::new()),
+        ];
+        let array = n("/dev/md127", "raid1", "").uuid("");
+        let runs = [md_holds(md_disk("/dev/vda"), &array), vdb()];
+        let f = md_rig(&rig, &runs).content("/dev/vdb1", &[("EFI/debian/shimx64.efi", "x")]);
+        let f = md_os(
+            f,
+            "/dev/vdb2",
+            "R1",
+            "UUID=E1 /boot/efi vfat defaults 0 1\n",
+        );
+        let f = on_disk(f, "/dev/vdb1", "/dev/vdb");
+        let (c, v) = open(&f, &opts(&["vda", "vdb"], &[]));
+        assert_eq!(c, 1, "{version}: opened {}", v.pretty());
+        let (code, text) = refusal(&v);
+        assert_eq!(code, "md_unhandled", "{version}: {text}");
+        let says = "/dev/vda and /dev/vdb are marked as disks of one RAID1";
+        assert!(text.starts_with(says), "{text}");
+        assert!(!f.called("mdadm"), "{version}");
+    }
+}
+
 /// --allow-uncovered lists what the installed system doesn't mount: not the
 /// other half of what it is on, which may be the one that is up to date.
 #[test]
@@ -1842,8 +1874,12 @@ fn a_disk_with_an_old_raid1_superblock_opens_as_the_disk_it_is() {
         bad[if version == "1.0" { 16368 } else { 16256 } * 512 + 200] ^= 1;
         let mut left = md_half(version, 0);
         crate::probe::md::sample::mark(&mut left, version, 0, &[0, 0xffff], 40, 9);
+        // The kernel cuts that short on the array.
+        let mut past = own(0, &[0, 1]);
+        crate::parttable::build::mbr_entry(&mut past[..512], 1, 0, 0x83, 4096, 12288);
         for (what, bytes, marked, may_be_half) in [
             ("its own MBR since", own(0, &[0, 1]), true, true),
+            ("to the end of the disk", past, true, true),
             ("once a spare", own(2, &[0, 1, 0xffff]), true, false),
             ("a wrong checksum", bad, false, false),
             ("the half that is left", left, true, true),
@@ -2228,19 +2264,19 @@ fn a_spare_with_a_system_of_its_own_is_no_half() {
 #[test]
 fn partitions_that_cant_be_the_arrays_are_the_disks_own() {
     use crate::parttable::build::mbr_entry;
-    let mbr = |version: &str, sectors: u32| {
-        let mut img = crate::probe::md::sample::disk(version, 16384, 1, 16128);
+    let mbr = |version: &str, component: u64, sectors: u32| {
+        let mut img = crate::probe::md::sample::disk(version, 16384, 1, component);
         for (slot, start, n) in [(0, 2048, 2048), (1, 4096, sectors)] {
             mbr_entry(&mut img[..512], slot, 0, 0x83, start, n);
         }
         img
     };
     for (bytes, fstype, said) in [
-        // Past the array's end; its data starts further in.
-        (mbr("1.0", 12200), "linux_raid_member", 1),
-        (mbr("1.2", 10240), "linux_raid_member", 0),
+        // One starts past the array's end; its data starts further in.
+        (mbr("1.0", 4000, 10240), "linux_raid_member", 1),
+        (mbr("1.2", 16128, 10240), "linux_raid_member", 0),
         // The last partition's own, which blkid doesn't give the disk.
-        (mbr("0.90", 12288), "", 0),
+        (mbr("0.90", 12160, 12288), "", 0),
     ] {
         let f = md_of_disks(&[("/dev/vda", bytes)], fstype);
         let (c, v) = open(&f, &opts(&["vda"], &[]));

@@ -1570,10 +1570,11 @@ bootstate_same() {
     local s r; s=$(head -1 "$1"); r=$(head -1 "$2")
     [[ $s == "$r" || ($s == degraded && $r == running) ]] && [[ -z $(comm -13 <(tail -n +2 "$1") <(tail -n +2 "$2")) ]]
 }
-# bootstate_known FILE (a source's bootstate file): it says something, and of
-# an init system BOOTSTATE knows; else a harness FAIL that names it: held to
-# itself it was a PASS on every runit and sysvinit guest (script audit, issue
-# 27).  A restored machine's alone is a difference, bootstate_same's.
+# bootstate_known FILE (a source's bootstate file, of its default boot or of
+# another slot's): it says something, and of an init system BOOTSTATE knows;
+# else a harness FAIL that names it: held to itself it was a PASS on every
+# runit and sysvinit guest (script audit, issue 27).  A restored machine's
+# alone is a difference, bootstate_same's.
 bootstate_known() {
     local s; s=$(head -1 "$1" 2>/dev/null)
     case $s in
@@ -2697,6 +2698,7 @@ ostree_source() {
     vm_reboot "$gkey" || { bad "ostree: the source's rollback entry $id boots (no SSH; logs/source-serial.log)"; return 1; }
     sshk "$gkey" "$OSTREE_STATE" > "$L/source-ostree-rollback.txt" 2>&1
     bootstate "$gkey" > "$L/source-rollback-bootstate.txt"
+    bootstate_known "$L/source-rollback-bootstate.txt" || return 1
     sshk "$gkey" "$OSTREE_UNSET" || { bad "ostree: grub2-editenv unset default on the source"; return 1; }
     vm_down "$gkey"
     gvars source; local vfw=("${VFW[@]}")
@@ -2790,6 +2792,7 @@ guix_source() {
     grep -q 'console-keys.py: typed' "$L/source-serial-prev.log" || { bad "guix: GRUB's menu never showed \"$GUIX_PICK_RE\" on the source's serial console"; return 1; }
     sshk "$gkey" "$GUIX_STATE" > "$L/source-guix-prev.txt" 2>&1
     bootstate "$gkey" > "$L/source-prev-bootstate.txt"
+    bootstate_known "$L/source-prev-bootstate.txt" || return 1
     vm_down "$gkey"
     CONSOLE_KEY=$ckey vm_up "${src[0]}" "$L/source-serial-3.log" "${fw[@]}" "${svfw[@]}" "${extra_src[@]}"
     vm_wait "$gkey" || { bad "guix: the source boots its generation $n again (no SSH; logs/source-serial-3.log)"; return 1; }
@@ -2907,6 +2910,7 @@ abroot_source() {
     grep -q 'console-keys.py: typed' "$L/source-serial-other.log" || { bad "abroot: GRUB's menu never showed \"$ABROOT_OTHER\" on the source's serial console"; return 1; }
     sshk "$gkey" "$ABROOT_STATE" > "$L/source-abroot-other.txt" 2>&1
     bootstate "$gkey" > "$L/source-other-bootstate.txt"
+    bootstate_known "$L/source-other-bootstate.txt" || return 1
     mountsys_check source-other "$L/source-serial-other.log" "$gkey"
     vm_down "$gkey"
     vm_up "${src[0]}" "$L/source-serial-3.log" "${fw[@]}" "${svfw[@]}" "${extra_src[@]}"
@@ -3001,6 +3005,7 @@ kdelinux_source() {
         kdelinux_oneshot source "$v" || return 1
         sshk "$gkey" "$KDELINUX_STATE" > "$L/source-kdelinux-$v.txt" 2>&1
         bootstate "$gkey" > "$L/source-kdelinux-$v-bootstate.txt"
+        bootstate_known "$L/source-kdelinux-$v-bootstate.txt" || return 1
         args+=("$v=$L/source-kdelinux-$v.txt")
     done
     if ((${#others[@]})); then
@@ -3110,6 +3115,7 @@ steamos_source() {
     steamos_reboot_other source "$other" || return 1
     steamos_state source "$other"
     bootstate "$gkey" > "$L/source-steamos-other-bootstate.txt"
+    bootstate_known "$L/source-steamos-other-bootstate.txt" || return 1
     steamos_reboot_other source "$own" || return 1
     steamos_state source "$own"
     cmp -s "$L/source-steamos-first.txt" "$L/source-steamos-$own.txt" ||
@@ -3296,6 +3302,7 @@ gnomeos_source() {
         gnomeos_oneshot source "$v" || return 1
         sshk "$gkey" "$GNOMEOS_STATE" > "$L/source-gnomeos-$v.txt" 2>&1
         bootstate "$gkey" > "$L/source-gnomeos-$v-bootstate.txt"
+        bootstate_known "$L/source-gnomeos-$v-bootstate.txt" || return 1
         args+=("$v=$L/source-gnomeos-$v.txt")
     done
     if ((${#others[@]})); then
@@ -4169,6 +4176,7 @@ zbm_source() {
         IFS=$'\t' read -r _ idx name ds bfs mnt kver words <<<"$l"
         ((!mnt)) || continue
         zbm_menu_boot source "${src[0]}" "$idx" "$name" "${extra_src[@]}" || return 1
+        bootstate_known "$L/source-zbm-$name-bootstate.txt" || return 1
         zbm_judge_boot source "$name" "$ds" "$kver" "$words" "$L/source-zbm-$name-serial.log" "$p" || return 1
     done
 }

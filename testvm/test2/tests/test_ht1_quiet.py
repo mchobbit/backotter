@@ -1,9 +1,9 @@
 """HoltTest1's checks that say nothing when something they go by is missing (script audit issue 17):
 ht_always, what runs of a guest always say, held to the report by ht1-lib.sh's ht_summary; and the
 records of the source's and the restored guest's that must be whole (the embedded lvmid, the key files,
-the btrfs snapshots); and an illumos dump held to the source's own boot environments.  The
-drivers' own functions run in bash over small reports and a fake ssh, the guests' scripts in sh with
-stub tools: no VM, no root, no host.
+the btrfs snapshots); an illumos dump held to the source's own boot environments; and the boot states of
+a source's other slots.  The drivers' own functions run in bash over small reports and a fake ssh, the
+guests' scripts in sh with stub tools: no VM, no root, no host.
 
     python3 -m unittest discover -s testvm/test2/tests -p test_ht1_quiet.py
 """
@@ -393,6 +393,61 @@ sshk() {{ {ssh}; }}
             self.assertRegex("\n".join(rep), rf"\AFAIL boot environments: the source's own list: {why}[^\n]*\Z")
             whole = HEAD.format("oi2610 (illumos)", "source") + "\n".join(rep) + f"\nRESULT: FAIL (1; harness: {rep[0][5:]})\n"
             self.assertEqual(rows_holt.classify(rows_holt.parse_report(whole), "fail: everything kept (exit 1)", 1, 1)[1], "harness")
+
+
+class Slots(Tmp):
+    """The boot state of a source's other slot, which the restored disk's is held to: no answer is the harness's."""
+
+    # Each source's function, and what it calls before its other slot's boot state is asked.
+    SLOTS = {
+        "ostree_source": "", "guix_source": "",
+        "abroot_source": "abroot_pick() { ABROOT_OTHER=B PICK_RE=B PICK_KEYS=x; }\nmountsys_check() { :; }",
+        "kdelinux_source": "kdelinux_oneshot() { :; }\npython3() { echo 1; }",
+        "gnomeos_source": "gnomeos_oneshot() { :; }\ngnomeos_sb_words() { :; }\npython3() { echo 1; }",
+        "steamos_source": "steamos_state() { echo x > $R/logs/$1-steamos-$2.txt; }\nsteamos_reboot_other() { :; }\npython3() { echo A B; }",
+        "zbm_source": function(HT1, "zbm_menu_boot") + "zbm_judge_boot() { :; }\nzbm_pick_keys() { :; }\n"
+                      # (grep -P: GNU's)
+                      "grep() { [[ $1 == -qP ]] || command grep \"$@\"; }\nzbm_list() {\n"
+                      "    printf 'prompts 0\\nbe\\t0\\tvoid\\tz/void\\t1\\t1\\t7\\t\\nbe\\t1\\tvoid-6.18\\tz/old\\t0\\t0\\t6\\t\\n'\n}",
+    }
+
+    def source(self, name, answer):
+        """NAME's exit status and report, the other slot's boot state being ANSWER."""
+        (self.r / "report.txt").write_text("")
+        p = subprocess.run([BASH, "-c", f"""set -uo pipefail
+R={self.r} HERE=/h fails=0 hfails=0 HARNESS_WHY= gkey=k ckey= GVARS= GTPM= ZBM_PICK_RE=s GUIX_PICK_RE=s GUIX_PICK_KEYS=s
+OSTREE_STATE=STATE OSTREE_OTHER=x OSTREE_UNSET=x GUIX_STATE=STATE GUIX_GENS=GENS ABROOT_STATE=STATE ABROOT_MENU=x
+KDELINUX_STATE=STATE GNOMEOS_STATE=STATE GNOMEOS_SB=x ZBM_STATE=STATE NVBOOT=x VFW=() fw=() svfw=() extra_src=() src=(s.qcow2)
+{SAY}{function(HT1, "bootstate_known")}
+sshk() {{ case $2 in STATE) printf 'deployment a\nroot a\nimage_version 2\n' ;; GENS) echo "2 1 /s" ;; *) echo 2 ;; esac; }}
+bootstate() {{ echo '{answer}'; }}
+gvars() {{ :; }}; vm_down() {{ :; }}; vm_wait() {{ :; }}; vm_reboot() {{ :; }}
+vm_up() {{ echo 'console-keys.py: typed' > "$2"; }}
+{self.SLOTS[name]}
+{function(HT1, name)}{name}"""], capture_output=True, text=True, env={"PATH": os.environ["PATH"]})
+        return p.returncode, [x for x in (self.r / "report.txt").read_text().splitlines() if "boot state" in x], p.stderr
+
+    def test_no_answer_stops_the_source_phase(self):
+        for name in self.SLOTS:
+            with self.subTest(name):
+                rc, rep, err = self.source(name, "")
+                self.assertEqual((rc, len(rep)), (1, 1), (rep, err))
+                self.assertRegex(rep[0], r"^FAIL the source's boot state: no answer \(logs/source-.+-bootstate\.txt\)$")
+                self.assertRegex(self.source(name, "unknown init: x (/x)")[1][0], "^FAIL the source's boot state: unknown init: x")
+
+    def test_an_answer_is_kept(self):
+        for name in self.SLOTS:
+            with self.subTest(name):
+                self.assertEqual(self.source(name, "running")[1], [])
+                kept = [f.read_text() for f in (self.r / "logs").glob("source-*-bootstate.txt")]
+                self.assertEqual(kept, ["running\n"] * len(kept))
+                self.assertTrue(kept)
+
+    def test_every_record_of_a_source_s_is_held_to_it(self):
+        found = re.findall(r'^ +bootstate "\$gkey" > ("\$(?:L|R/logs)/source-[^"]*")\n +(.*)$', HT1, re.M)
+        self.assertGreater(len(found), 6)
+        for f, then in found:
+            self.assertTrue(then.startswith(f"bootstate_known {f} || "), (f, then))
 
 
 class Mtree(Tmp):

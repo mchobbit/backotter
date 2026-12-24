@@ -1112,8 +1112,10 @@ Each run also checks, as the plan asks:
   whose own `status` doesn't say 0.  An init system ht1.sh's `BOOTSTATE`
   has no branch for is a HARNESS failure that names it, at the end of the
   source's boot (until 2026-12-23 both machines said `unknown init`, a
-  PASS).  ht1.sh's `FLAKY_UNITS` leaves out, guest by guest, a unit that
-  fails on some boots and not others whatever the restore did
+  PASS), and so is no answer; the source's boot of another slot (a rollback,
+  the other root, version or boot environment) is held to the same.
+  ht1.sh's `FLAKY_UNITS` leaves out, guest by guest, a unit that fails on
+  some boots and not others whatever the restore did
   (`logs/bootstate-raw.txt` has each boot as it was): `peppermint`'s five
   services that give up when they start before dbus's supervisor
   (avahi-daemon, bluetooth, elogind, lightdm, network-manager), `vanilla3`'s

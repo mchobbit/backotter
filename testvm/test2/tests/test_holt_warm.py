@@ -28,6 +28,8 @@ MAC = os.path.join(TESTVM, "holt-warm")
 HOSTS_JSON = os.path.join(TESTVM, "hosts.json")
 SIG = "Signature: 8a477f597d28d172789f06886806bc55\n# This file is a cache directory tag created by cargo.\n"
 DAY = 86400
+# How a stand-in ssh runs its command: without the caller's settings for cargo, which a real ssh doesn't pass on.
+FAR = "env -u CARGO_BUILD_JOBS -u RUST_TEST_THREADS -u CARGO_PROFILE_DEV_DEBUG -u CARGO_PROFILE_TEST_DEBUG bash -c"
 
 
 def wr(path, text, mode=None):
@@ -317,7 +319,7 @@ class MacSide(unittest.TestCase):
         # ssh [-o X]... HOST CMD: CMD here, with HOST logged; rsync with HOST:PATH as PATH.
         wr(os.path.join(self.bin, "ssh"),
            "#!/bin/bash\nwhile [ \"$1\" = -o ]; do shift 2; done\n"
-           f"h=$1; shift; echo \"ssh $h\" >>{self.calls}\nexec bash -c \"$*\"\n", 0o755)
+           f"h=$1; shift; echo \"ssh $h\" >>{self.calls}\nexec {FAR} \"$*\"\n", 0o755)
         wr(os.path.join(self.bin, "rsync"),
            "#!/bin/bash\na=()\nfor x; do case $x in *:/*) x=/${x#*:/} ;; esac; a+=(\"$x\"); done\n"
            f"echo \"rsync ${{a[*]}}\" >>{self.calls}\nexec /usr/bin/rsync \"${{a[@]}}\"\n", 0o755)

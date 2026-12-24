@@ -15,7 +15,7 @@ import unittest
 
 sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
 import test_holt_warm_cap  # noqa: E402  (the module: a test class imported by name would run here too)
-from test_holt_warm import HOST_SH, SIG, HostPrune, MacSide, age, rd, tag, wr  # noqa: E402
+from test_holt_warm import FAR, HOST_SH, SIG, HostPrune, MacSide, age, rd, tag, wr  # noqa: E402
 
 tree = test_holt_warm_cap.tree
 MIN = 1 / 1440   # tag()'s and age()'s DAYS, in minutes
@@ -157,7 +157,7 @@ R={self.root} h=${{1#*@}} cmd=${{*:2}} what=ssh
 [[ $cmd != 'bash -s -- idle '* ]] || what=idle
 echo "$what $1" >>{self.calls}
 [[ $what != idle || -z ${{NO_ANSWER:-}} ]] || exit 255
-exec bash -c "${{cmd//"$R"/$R-${{h%%.*}}}}"
+exec {FAR} "${{cmd//"$R"/$R-${{h%%.*}}}}"
 """, 0o755)
         wr(os.path.join(self.bin, "rsync"), f"""#!/bin/bash
 R={self.root} a=()

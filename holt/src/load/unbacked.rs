@@ -1323,10 +1323,12 @@ fn held_of<'a>(
             continue;
         }
         let shows = if on == src { c } else { layout.content(on) };
-        let Some((shows, ty, uuid)) = shows.and_then(|x| Some((x, s(x, "type")?, s(x, "uuid")?)))
-        else {
+        let Some((shows, ty)) = shows.and_then(|x| Some((x, s(x, "type")?))) else {
             continue;
         };
+        // (One without, a FAT with no volume ID, is found nowhere; but its
+        // place may be one that can't be read.)
+        let uuid = s(shows, "uuid");
         let kept = crate::luksheader::kept(&layout.v, on).is_some();
         let twin = |o: &Disk| had(layout, o, shows);
         // (Not a container that it is in, nor an ESP, which the boot stage fills.)
@@ -1335,8 +1337,8 @@ fn held_of<'a>(
             && !layout.device(src).is_some_and(is_esp);
         // (Linux alone: only its dumps say what was mounted, `unbacked`.)
         let (held, unread) = look_everywhere(None, sys, (d, on), wiped, twin, |here, f| {
-            let same = here.kind == ty
-                && here.uuid.as_deref().is_some_and(|u| u.eq_ignore_ascii_case(&uuid));
+            let ids = here.uuid.as_deref().zip(uuid.as_deref());
+            let same = here.kind == ty && ids.is_some_and(|(a, b)| a.eq_ignore_ascii_case(b));
             same.then(|| {
                 let here = here.to_json();
                 let is = as_dumped(&ty, lack, kept, shows, &here, f);

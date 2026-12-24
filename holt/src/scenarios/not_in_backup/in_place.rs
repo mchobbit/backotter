@@ -550,3 +550,56 @@ fn a_partition_in_luks_beside_an_own_tree_is_refused_by_its_container() {
     let p = only_copies(&v, &itself(&t, &disks), &in_place(&disks), &[]);
     assert_eq!(p.len(), 0, "{p:?}");
 }
+
+/// A FAT that has no volume ID can't be told on a target.  Where its place
+/// can be read, nothing is asked; where it can't, it isn't known whether it is
+/// there still, and it is refused like one that has an ID.
+#[test]
+fn a_fat_without_a_volume_id_is_asked_about_where_its_place_cannot_be_read() {
+    let mut fs = fat::sample::fat32(131_072, 0x1234_5678, "MINE");
+    // (The extended boot signature, by which there is one.)
+    fs[66] = 0;
+    let unread = |dev: &str, at: &str, disk: &str, why: &str, then: &str| {
+        format!(
+            "{dev}: {at} can't be read at byte 0 (Input/output error (os error 5)), so it isn't known whether its vfat \"MINE\" is still on {disk}; {why}, so no backup of files has what is on it: this may be its only copy, and the restore would erase it and make it anew, EMPTY; copy off what can still be read of {disk}, or restore onto another disk, or give --accept-empty {dev} to restore {then}"
+        )
+    };
+    let nowhere = "it was mounted nowhere when the dump was made";
+    let asked = |v: &Value, on: &Tree, disks: &[(&str, &str)], more: &[&str]| -> Vec<String> {
+        let p = only_copies(v, on, &in_place(disks), more).into_iter();
+        p.map(|p| p.text).collect()
+    };
+    let t = machine("not-in-backup-fat-id", "", "");
+    data_disk(&t, "sdk", (8, 160), &mbr_disk(&fs));
+    let v = run(&t, true, FakeRunner::default());
+    let disks = [("sda", "vdc"), ("sdk", "vdd")];
+    let on = itself(&t, &disks);
+    assert_eq!(asked(&v, &on, &disks, &[]), Vec::<String>::new());
+    crate::bytes::fail_read(&on.p("/dev/vdd1"), 0);
+    let anew = "with it made anew empty";
+    assert_eq!(
+        asked(&v, &on, &disks, &[]),
+        [unread("sdk1", "vdd1", "/dev/vdd", nowhere, anew)]
+    );
+    let accept = ["--accept-empty", "sdk1"];
+    assert_eq!(asked(&v, &on, &disks, &accept), Vec::<String>::new());
+
+    // Beside an own tree too.
+    for (os, disk, t) in that_take_extra() {
+        let dev = extra_of(&t, disk, None, [LINUX, ""], &fs);
+        let n = dev.trim_start_matches(disk).trim_start_matches('p');
+        let v = dump_of_os(os, &t);
+        let (_, tree) = crate::load::unbacked::own_tree(&v).unwrap();
+        let disks = [(disk, "vdc")];
+        let on = itself(&t, &disks);
+        assert_eq!(asked(&v, &on, &disks, &[]), Vec::<String>::new(), "{os}");
+        crate::bytes::fail_read(&on.p(&format!("/dev/vdc{n}")), 0);
+        let why = format!("{nowhere}, and the backup of {os} is its own tree, {tree}");
+        let at = format!("vdc{n}");
+        assert_eq!(
+            asked(&v, &on, &disks, &[]),
+            [unread(&dev, &at, "/dev/vdc", &why, anew)],
+            "{os}"
+        );
+    }
+}

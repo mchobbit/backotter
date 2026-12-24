@@ -7182,6 +7182,145 @@ fn a_name_for_two_by_the_kernel_s_lines_stops_the_open() {
 }
 
 #[test]
+fn a_file_of_limine_s_that_is_left_over_gives_no_name() {
+    // The system has another boot loader now, and its data are on another
+    // volume.  /etc/default/limine isn't read at boot: it has the old one,
+    // which was opened as the machine's.
+    let fstab = "UUID=R1 / ext4 defaults 0 1\nUUID=E1 /efi vfat defaults 0 2\n/dev/mapper/data /srv/data ext4 defaults 0 2\nUUID=D2 /srv/vol ext4 nofail 0 2\nUUID=D3 /mnt ext4 nofail 0 2\n";
+    let own = format!("rd.luks.name={L1}=cryptroot root=UUID=R1");
+    let line = |l: &str, name: &str| format!("rd.luks.name={l}={name}");
+    let [old, new, gone] = [L2, L3, "gone"].map(|l| line(l, "data"));
+    let open = |conf: &str, tab: &str, grub: &str, entry: &str, limine: &str| {
+        let [conf, entry, limine] = [conf, entry, limine].map(|l| format!("{own} {l}"));
+        let conf = format!("KERNEL_CMDLINE[default]=\"{conf}\"\n");
+        let entry = format!("options {entry}\n");
+        let limine = format!("/Arch\n    cmdline: {limine}\n");
+        let files = [
+            ("etc/fstab", fstab),
+            ("etc/default/limine", &conf),
+            ("etc/crypttab", tab),
+            ("etc/default/grub", grub),
+            ("mnt/.k", ""),
+        ];
+        let esp = [
+            ("loader/entries/arch.conf", entry.as_str()),
+            ("limine.conf", &limine),
+        ];
+        two_luks_with(&files, &esp, &[])
+    };
+    let right = Ok("cryptroot, luks-L2, data".to_string());
+    assert_eq!(open(&old, "", "", &new, "quiet"), right);
+    // Or it calls the new one otherwise; an old entry may, beside one that has
+    // the same.
+    let both = format!("{} {}", line(L2, "old"), line(L3, "was"));
+    let named = Ok("cryptroot, old, data".to_string());
+    assert_eq!(open(&both, "", "", &new, "quiet"), named);
+    let both = format!("{} {new}", line(L2, "old"));
+    let was = line(L3, "was");
+    assert_eq!(open(&both, "", "", &was, &both), named);
+    // The new one isn't here: the old one isn't it.
+    let tab = "data PARTUUID=part-9 none luks\n";
+    let note = format!("#GRUB_CMDLINE_LINUX=\"{gone}\"\n");
+    for (tab, grub, entry) in [("", "", gone.as_str()), (tab, "", ""), ("", &note, "")] {
+        let got = open(&old, tab, grub, entry, "quiet");
+        assert_eq!(got.unwrap_err().0, "fstab_device_missing", "{tab}{grub}");
+    }
+    // Nor is it, where only limine.conf has the new one.
+    let got = open(&old, "", "", "quiet", &new);
+    assert_eq!(got.unwrap_err().0, "fstab_device_missing");
+    // Where nothing is against it, it is the configuration; and where an
+    // entry has it as well, or the rest of the configuration another, either
+    // may be the old one.
+    assert_eq!(open(&new, "", "", "", "quiet"), right);
+    let grub = format!("GRUB_CMDLINE_LINUX=\"{old}\"\n");
+    for (conf, grub, entry, limine) in [
+        (&old, "", new.as_str(), old.as_str()),
+        (&new, &grub, "quiet", &new),
+        (&new, &grub, "quiet", "quiet"),
+    ] {
+        let got = open(conf, "", grub, entry, limine);
+        assert!(
+            two_for_one_name(&got, &["/dev/vda2", "/dev/vdb3", &old, &new]),
+            "{got:?}"
+        );
+    }
+}
+
+#[test]
+fn a_file_of_the_days_of_another_root_gives_no_name() {
+    // `/` was on L2, which has the data now, and L3 had them.  A file still
+    // says so: L3's were mounted at /srv/data.
+    let now = format!("rd.luks.name={L1}=cryptroot rd.luks.name={L2}=data");
+    let then = format!("rd.luks.name={L2}=cryptroot rd.luks.name={L3}=data");
+    let tab = format!("cryptroot UUID={L2} none luks\ndata UUID={L3} none luks\n");
+    let open = |slash: &str, tab: &str, grub: &str, entry: &str, limine: &str| {
+        let fstab = format!(
+            "{slash} / ext4 defaults 0 1\nUUID=E1 /efi vfat defaults 0 2\n/dev/mapper/data /srv/data ext4 defaults 0 2\nUUID=D3 /mnt ext4 nofail 0 2\n"
+        );
+        let grub = format!("GRUB_CMDLINE_LINUX=\"{grub}\"\n");
+        let entry = format!("options {entry} root=UUID=R1\n");
+        let limine = format!("/Arch\n    cmdline: {limine} root=UUID=R1\n");
+        let files = [
+            ("etc/fstab", fstab.as_str()),
+            ("etc/crypttab", tab),
+            ("etc/default/grub", &grub),
+            ("mnt/.k", ""),
+        ];
+        let esp = [
+            ("loader/entries/arch.conf", entry.as_str()),
+            ("limine.conf", &limine),
+        ];
+        two_luks_with(&files, &esp, &[])
+    };
+    let mut wrong = Vec::new();
+    let [by_uuid, by_name] = ["UUID=R1", "/dev/mapper/cryptroot"];
+    for (slash, tab, grub, entry, limine) in [
+        (by_uuid, tab.as_str(), "", now.as_str(), ""),
+        (by_name, &tab, "", &now, ""),
+        (by_name, &tab, "", "", &now),
+        (by_uuid, "", &then, &now, ""),
+    ] {
+        let got = open(slash, tab, grub, entry, limine);
+        if !two_for_one_name(&got, &["/dev/vda2", "/dev/vdb3"]) {
+            wrong.push(format!("{tab}{grub}{entry}{limine}: {got:?}"));
+        }
+    }
+    assert_eq!(wrong, Vec::<String>::new());
+    let own = format!("rd.luks.name={L1}=cryptroot");
+    for (tab, entry, limine) in [
+        ("", &own, ""),
+        ("data /dev/vdc9 none luks\n", &own, ""),
+        ("", &own, &now),
+    ] {
+        let got = open(by_uuid, tab, &then, entry, limine);
+        assert_eq!(got.unwrap_err().0, "fstab_device_missing", "{tab}{limine}");
+    }
+    // (Where that other volume isn't here, the rest may be of today.)
+    let moved = format!("rd.luks.name=gone=cryptroot rd.luks.name={L2}=data");
+    let got = open(by_uuid, "", &moved, &own, "");
+    assert_eq!(got, Ok("cryptroot, data".into()));
+    // (And a line for another `/` names no volume here.)
+    let theirs = format!("rd.luks.name={L2}=data root=UUID=other");
+    let got = open(by_uuid, "", &theirs, &own, "");
+    assert_eq!(got.unwrap_err().0, "fstab_device_missing");
+    // Or the root's own volume had the data, and what has them now isn't here.
+    for root in ["/dev/mapper/cryptroot", "UUID=D2", "UUID=other"] {
+        let was = format!("rd.luks.name={L1}=data rd.luks.name=gone=old root={root}");
+        for data in ["gone", L2] {
+            let now = format!("{own} rd.luks.name={data}=data");
+            let got = open(by_uuid, "", &was, &now, "");
+            let code = got.as_ref().map_err(|e| e.0.as_str());
+            let want = if data == L2 {
+                "names_differ"
+            } else {
+                "fstab_device_missing"
+            };
+            assert_eq!(code, Err(want), "{was}: {got:?}");
+        }
+    }
+}
+
+#[test]
 fn a_tag_of_two_volumes_here_stops_the_open() {
     // crypttab has the data volume by a tag that the old one has too: the
     // one that was found first was opened as the machine's.
@@ -7348,6 +7487,12 @@ fn with_an_old_disk_here_a_name_in_doubt_goes_to_no_volume() {
     assert_eq!(open(gone, "", &[&new]), want);
     assert_eq!(open(gone, "", &[&new, &old]), missing);
     assert_eq!(open("", "", &[&new, &old]), want);
+    // Nor against a comment's; and no more is crypttab.
+    let note = "#GRUB_CMDLINE_LINUX=\"rd.luks.name=gone=data\"\n";
+    for (tab, line) in [("", &new), (&tab, &own)] {
+        assert_eq!(open(tab, note, &[line]), want);
+        assert_eq!(open(tab, note, &[line, &old]), missing);
+    }
 }
 
 #[test]

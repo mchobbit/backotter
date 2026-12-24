@@ -625,6 +625,11 @@ Review fixes (2026-12-08, after f676ca61's two reviews):
   has its UUID, or is `cryptdevice=` or `cryptroot=` with any tag or
   path of its, as these open no other volume: the kernel numbers
   /dev/sda2 as it finds the disks, on the stick maybe in another order.
+  One whose `root=` is /dev/mapper/NAME doesn't boot the system where it
+  calls the volume `/` is on otherwise.  /etc/default/limine isn't read
+  at boot and may be left over: it doesn't give a volume here a name that
+  an entry or a comment has for another, or crypttab for a disk that is
+  gone, nor one where the entries that boot the system have another.
   `rd.luks.uuid=` and `luks.uuid=` open a volume and don't name it: by
   them it is `luks-<UUID>`, unless crypttab, by /dev/sda2 too, or a line
   with its UUID has a name for it.  One that crypttab has for another
@@ -632,7 +637,8 @@ Review fixes (2026-12-08, after f676ca61's two reviews):
   fstab mounts as another filesystem than `/`'s, where crypttab or a line
   that counts has it for another here, or it is the `luks-<UUID>` of one.
   No other volume gets that name, whatever crypttab or an old entry has.
-  Another is called as crypttab has it, else as the configuration has.
+  Another is called as crypttab has it, else as the configuration has,
+  but for a line that has that name for one here: it is of other days.
   An entry may be old, or another system's: its name counts only where
   neither crypttab nor the configuration has it for another volume, nor
   an earlier line another for this one; a comment's and Limine's, never.
@@ -650,9 +656,10 @@ Review fixes (2026-12-08, after f676ca61's two reviews):
   names it so.  Where the files call two volumes here alike, or one
   that fstab mounts otherwise than it is called, some are of other days:
   another volume than the root's then gets no name of crypttab's or an
-  entry's that may be of those (by /dev/sdb1; one that crypttab, or a line
-  that boots the system, has for a volume that isn't here as well), and
-  what fstab needs is refused as missing.
+  entry's that may be of those (by /dev/sdb1; one that crypttab or a line
+  that boots the system, or without a configuration any file, has for a
+  volume that isn't here as well), and what fstab needs is refused as
+  missing.
   One name never goes to two: a system copied to
   another disk keeps its names, so where `luks-<UUID>` is another
   volume's, or may be, the one with that UUID is opened as

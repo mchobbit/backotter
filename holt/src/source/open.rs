@@ -306,7 +306,8 @@ struct Said {
     conf: Vec<String>,
     entries: Vec<String>,
     limine: Vec<String>,
-    /// /etc/default/limine, of which limine.conf is made; CONF has it too.
+    /// /etc/default/limine, of which limine.conf is made.  CONF has it too,
+    /// without the names in it that are in doubt.
     default: Option<String>,
 }
 
@@ -4639,7 +4640,7 @@ impl<'a> Opener<'a> {
             let free = |n: &String| {
                 !taken.contains(n) && !said.is_slash(n) && (tagged.contains(n) || !nameless(n, l))
             };
-            if let Some(n) = self.other_name(said, l, mixed).filter(free) {
+            if let Some(n) = self.other_name(said, &taken, l, mixed).filter(free) {
                 if self.doubtful(said, &taken, l, &n, mixed) {
                     doubtful.push(l.uuid.clone());
                 }
@@ -4938,9 +4939,7 @@ impl<'a> Opener<'a> {
             crypttab,
             mapped,
         };
-        said.default = said.default.map(|t| parse::uncommented(&t));
         said.conf = said.files.iter().map(|t| parse::uncommented(t)).collect();
-        said.conf.extend(said.default.clone());
         // The rest is read unless crypttab has the volume `/` is on by a tag,
         // and a line for each other, and no name for two.
         let sure = |l: &LuksOpen| {
@@ -4958,7 +4957,34 @@ impl<'a> Opener<'a> {
         said.files.extend(said.entries.iter().cloned());
         let lines = said.entries.iter().flat_map(|t| parse::boot_lines(t));
         said.entries = lines.collect();
+        said.default = said.default.map(|t| parse::uncommented(&t));
+        if let Some(mut line) = said.default.clone() {
+            for (uuid, name) in parse::cmdline_luks_names(&line) {
+                if self.left_over(&said, &uuid, &name) {
+                    line = line.replace(&Self::word(&line, &uuid, &name), "");
+                }
+            }
+            said.conf.push(line);
+        }
         Ok(said)
+    }
+
+    /// Whether NAME, which /etc/default/limine has for the LUKS volume UUID,
+    /// one that is here, may be left over: that file isn't read at boot.  An
+    /// entry or a comment has it for another, or crypttab for one that isn't
+    /// here; or the entries that boot the system and name this one have
+    /// another.
+    fn left_over(&self, said: &Said, uuid: &str, name: &str) -> bool {
+        let names = |t: &String| parse::cmdline_luks_names(t);
+        let other = |t: &String| names(t).iter().any(|(u, n)| u != uuid && n == name);
+        let ours = self.boot_entries(said);
+        let its = ours.iter().flat_map(|t| names(t)).filter(|x| x.0 == uuid);
+        let its: Vec<String> = its.map(|x| x.1).collect();
+        self.luks_open.iter().any(|l| l.uuid == uuid)
+            && (ours.iter().any(|t| other(t))
+                || !its.is_empty() && its.iter().all(|n| n != name)
+                || said.files.iter().any(other) && !said.conf.iter().any(other)
+                || !self.gone(said, name).is_empty())
     }
 
     /// The node of the mapping NAME.
@@ -5196,7 +5222,7 @@ impl<'a> Opener<'a> {
     /// system may have it for one that isn't here as well; crypttab may have
     /// a name of the volume `/` is on, which are in TAKEN, for another, and
     /// no file a name for one of those here; or any file has NAME for
-    /// another, and there is no configuration.
+    /// another, here or not, and there is no configuration.
     fn doubtful(
         &self,
         said: &Said,
@@ -5231,7 +5257,7 @@ impl<'a> Opener<'a> {
                     && others
                         .iter()
                         .any(|o| said.mapped.get(&o.uuid).is_some_and(slash))
-                || !said.configured() && files.any(|t| gives(t, &|u| u != l.uuid && here(u))))
+                || !said.configured() && files.any(|t| gives(t, &|u| u != l.uuid)))
     }
 
     /// The number of the partition that the LUKS volume L is on.
@@ -5243,7 +5269,13 @@ impl<'a> Opener<'a> {
     /// that of a line of the configuration.  An entry may be of other days or
     /// another system's: its name counts only where nothing is against it,
     /// and a comment's never.  MIXED: the files are of different days.
-    fn other_name(&self, said: &Said, l: &LuksOpen, mixed: bool) -> Option<String> {
+    fn other_name(
+        &self,
+        said: &Said,
+        taken: &[String],
+        l: &LuksOpen,
+        mixed: bool,
+    ) -> Option<String> {
         if let Some(n) = said.mapped.get(&l.uuid) {
             return Some(n.clone());
         }
@@ -5252,7 +5284,12 @@ impl<'a> Opener<'a> {
             names.retain(|(_, n)| Self::usable(n));
             names
         };
-        let conf: Vec<(String, String)> = said.conf.iter().flat_map(names).collect();
+        // (Nor is a line of this system what calls another volume here as the
+        // one `/` is on.)
+        let data = |u: &String| !said.on_root(u) && self.luks_open.iter().any(|o| o.uuid == *u);
+        let old = |t: &&String| names(t).iter().any(|(u, n)| taken.contains(n) && data(u));
+        let conf = said.conf.iter().filter(|t| self.boots(said, t) && !old(t));
+        let conf: Vec<(String, String)> = conf.flat_map(names).collect();
         let sure = conf.iter().find(|x| x.0 == l.uuid).map(|x| x.1.clone());
         let first = said.first(&l.uuid);
         let tab = |n: &String| -> Vec<&crate::mounts::CrypttabEntry> {
@@ -5297,32 +5334,44 @@ impl<'a> Opener<'a> {
             }
         }
         // Where they differ, the name stands only if the first file has it;
-        // and only if every entry has it, where the files are MIXED.
+        // and where the files are MIXED, only if every entry has it, and no
+        // file for another, be that here or not.
         let differ = all.iter().any(|n| *n != all[0]);
+        let another = |n: &String| {
+            let other = |t: &String| names(t).iter().any(|(u, c)| *u != l.uuid && c == n);
+            said.files.iter().any(other)
+        };
         let good = |n: &String| {
             !theirs(n)
                 && tab(n).is_empty()
                 && (!differ || first.as_ref() == Some(n))
-                && (!mixed || self.only_entries(said, &l.uuid, n))
+                && (!mixed || self.only_entries(said, &l.uuid, n) && !another(n))
         };
         found.into_iter().find(good)
     }
 
     /// Whether the kernel command line LINE may boot the installed system: its
-    /// `root=` isn't on another volume.
+    /// `root=` isn't on another volume, or a mapping that isn't what it calls
+    /// the one `/` is on.
     fn boots(&self, said: &Said, line: &str) -> bool {
         let root = parse::cmdline_root(line).unwrap_or_default();
-        let mut names = parse::cmdline_luks_names(line);
-        names.retain(|(_, n)| Self::node(n) == root);
-        if !names.is_empty() {
-            return names.iter().any(|(uuid, _)| said.on_root(uuid));
+        let (its, others): (Vec<_>, Vec<_>) = parse::cmdline_luks_names(line)
+            .into_iter()
+            .partition(|(_, n)| Self::node(n) == root);
+        if !its.is_empty() {
+            return its.iter().any(|(uuid, _)| said.on_root(uuid));
         }
         let tags = ["UUID=", "LABEL=", "PARTUUID=", "PARTLABEL="];
         let tagged = tags.iter().any(|k| root.starts_with(k));
-        !tagged
-            || self
-                .resolve_spec(&root)
-                .is_some_and(|d| self.holds_root(&d))
+        let otherwise =
+            root.starts_with("/dev/mapper/") && others.iter().any(|(uuid, _)| said.on_root(uuid));
+        // (A LUKS volume may have that name from the first reading.)
+        let ours = self.luks_open.iter().any(|l| Self::node(&l.name) == root);
+        !tagged && !otherwise
+            || !ours
+                && self
+                    .resolve_spec(&root)
+                    .is_some_and(|d| self.holds_root(&d))
     }
 
     /// Whether `/` is on D itself, with no layer between.

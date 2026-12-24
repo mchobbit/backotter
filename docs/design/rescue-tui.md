@@ -2790,7 +2790,9 @@ built"):
   bko-holt can't tell from the source's never offers Go on; and when Go
   on opens, Review passes over the plan's `remake_after_restore` too (in
   the same session after close, the plan has assemble run again, which
-  Go on never runs).  Tests: plan.rs `go_on_after_a_reboot_opens` (no
+  Go on never runs), and over `only_copy` where none of its stages is
+  partition, assemble or format.  Tests: plan.rs
+  `go_on_after_a_reboot_opens` (no
   `resumable`, or false: no `earlier`), the app test
   `go_on_after_a_close_opens_first` on the new scenario `app-rec-closed`
   (make-disk-fixtures.py's `closed()`).  Practice mode can't go on after

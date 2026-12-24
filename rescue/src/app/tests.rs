@@ -4392,6 +4392,27 @@ fn go_on_after_a_reboot_opens_first() {
     assert!(done.contains("[x] Make it bootable") && done.contains("[x] Finish"), "{done}");
 }
 
+/// Nor does what setup left out, which the disks hold right now: none of
+/// those runs erases it.
+#[test]
+fn go_on_after_a_reboot_leaves_what_no_backup_has() {
+    let mut t = restore_t("app-rec-reboot", false);
+    t.seen.borrow_mut().problems = Some(
+        r#"{"code": "only_copy", "text": "sda9: its ext4 is on /dev/vdb9 right now", "dev": "sda9", "target": "vdb", "type": "ext4", "mount": "", "by": "setup"}"#,
+    );
+    let mut ui = Shots::new(script(&[
+        &to_disks(),
+        &[B(B_DONE), P, P, Secrets(vec![b"for md1".to_vec()]), P],
+        &[B(B_GO_ON), P, Serials(vec!["12.9 GB vdb".into(), "12.9 GB vdc".into()]), P, P, P, P, P, Reply::Quit],
+    ]));
+    assert_eq!(t.app.run(&mut ui), Exit::Quit);
+    ui.done();
+    let review = ui.flat("Ready to restore", 0);
+    assert!(review.contains("Nothing is erased") && review.contains("No problems found."), "{review}");
+    assert!(ui.titles().iter().all(|x| !x.starts_with("Problem")), "{:?}", ui.titles());
+    assert_eq!(t.seen.borrow().started.len(), 5);
+}
+
 #[test]
 fn go_on_after_a_close_opens_first() {
     // In the same session after close, the copy begun (RT10o's review):

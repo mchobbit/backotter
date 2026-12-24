@@ -6380,7 +6380,9 @@ Built 2026-12-07 (86f58c59 holt, c163b53d bko-rescue, 06763951 HoltTest1), after
   (bko-rescue review.rs).  In the same session, after close with the copy
   begun, status offered Go on by opening, but Review's plan, over every
   stage, had assemble run again, and Review blocked.  Go on's runs never
-  run assemble or format.
+  run assemble or format.  So it passes over `only_copy`, too: after a
+  reboot the plan asks about what the first session made for something
+  left out.
 - **Go on reads this session's marks** (status.rs
   `resume_stages_opening`).  With the tree closed, the restore and boot
   rows are unknown.  Now a complete copy (its mark) isn't run again, nor a

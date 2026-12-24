@@ -396,10 +396,9 @@ hand, then `--only boot`.
   dump again.  Clones over LUKS, LVM or md still show as one entry.  One
   built on seed devices (`btrfstune -S 1`, then `btrfs device add`) says
   which in `seeds`, and so does a warning; the seed keeps an entry of its
-  own, as it has its own UUID.  `load` makes one ordinary btrfs of them on
-  all their partitions, with the UUID of the one built on them, which an
-  fstab line that still names the seed's gets too: a restore
-  makes no seed again, which the plan says.
+  own, as it has its own UUID.  `load` doesn't make that again: it stops
+  before it wipes anything, unless `--accept-empty SEEDDEV` leaves the
+  seed's device empty and puts all the files on the other.
   What a `btrfs` query couldn't read is said in `warnings` and marked:
   `readonly` null, `compression_unread` true on the subvolume or
   `top_level`, `default_subvolume` null on a mounted filesystem,

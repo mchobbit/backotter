@@ -5,7 +5,6 @@ use super::{Ctx, Dev};
 use crate::blockdev::Kind;
 use crate::json::{Obj, Value};
 use crate::mounts::Mount;
-use crate::source::parse;
 use crate::sys::Sys;
 use std::collections::BTreeMap;
 use std::path::Path;
@@ -92,227 +91,71 @@ pub(crate) struct Record {
     pub value: Value,
 }
 
-/// A seed device (`btrfstune -S 1`) another btrfs is built on: a device of
-/// it, read-only, though it keeps the UUID of the btrfs it is of.
-#[derive(Debug, Clone, PartialEq, Eq)]
+/// A seed device (`btrfstune -S 1`) that another btrfs is built on.
 pub(super) struct Seed {
-    /// Its ID in the btrfs built on it.
-    pub devid: u64,
-    /// The btrfs it is of.
+    /// The btrfs it is of, which is another one.
     pub uuid: String,
-    /// Its kernel name; None where the dump hasn't got it, or has two.
-    pub device: Option<String>,
+    /// Its kernel name.
+    device: String,
 }
 
-impl Seed {
-    fn to_json(&self) -> Value {
-        Obj::new()
-            .set("devid", self.devid)
-            .set("uuid", self.uuid.as_str())
-            .set("device", self.device.as_deref())
-            .build()
-    }
-}
-
-/// A btrfs built on seeds; one with a device missing has none.
-#[derive(Debug, Clone)]
-pub(super) struct Built {
-    pub seeds: Vec<Seed>,
-    /// Its allocation profiles where sysfs has none, it not being mounted.
-    profiles: Option<Value>,
-    /// How much of its used bytes is metadata, where it is mounted.
-    metadata: Option<u64>,
-}
-
-impl Built {
-    fn to_json(&self) -> Vec<Value> {
-        self.seeds.iter().map(Seed::to_json).collect()
-    }
-
-    fn metadata(&self) -> Option<Value> {
-        let n = self.metadata?;
-        Some(Obj::new().set("bytes_used", n).build())
-    }
-}
-
-/// D's number in the btrfs it is a device of, and how many that counts.
-fn numbers(d: &Dev) -> Option<(u64, u64)> {
-    let get = |k: &str| {
-        let c = d.contents.first()?;
-        c.details.0.iter().find(|(x, _)| x == k).map(|(_, v)| v)
+/// The mounted btrfs that are built on seed devices, by UUID: the kernel
+/// lists those with its devices, though each has a UUID of its own.
+pub(super) fn built_on_seeds(sys: &Sys, ctx: &Ctx<'_>) -> BTreeMap<String, Vec<Seed>> {
+    let seeding = |d: &Dev| {
+        let c = d.contents.first();
+        c.is_some_and(|c| c.details.0.iter().any(|(k, _)| k == "seeding"))
     };
-    Some((
-        get("device")?.get("devid")?.as_u64()?,
-        get("num_devices")?.as_u64()?,
-    ))
-}
-
-/// The btrfs of the dump that are built on seeds, by UUID.  One counts more
-/// devices than have its UUID; which they are, the kernel says while it is
-/// mounted (sysfs: each device's own `fsid`, from Linux 5.17, else the
-/// devices' names), and its chunk tree while it isn't.  A device that is
-/// missing is no seed: where they tell of every device and none is one, the
-/// btrfs is here too, with none.
-pub(super) fn built_on_seeds(sys: &Sys, ctx: &Ctx<'_>) -> BTreeMap<String, Built> {
-    let mut fss: BTreeMap<String, Vec<&Dev>> = BTreeMap::new();
-    let btrfs = |d: &&Dev| d.fs_type().as_deref() == Some("btrfs") && !thin_pool_own(ctx, d);
-    for d in ctx.devs.iter().filter(btrfs) {
-        if let Some(u) = d.fs_uuid() {
-            fss.entry(u).or_default().push(d);
-        }
-    }
     let mut out = BTreeMap::new();
-    for (uuid, devs) in &fss {
-        let ids: BTreeMap<u64, u64> = devs.iter().filter_map(|d| numbers(d)).collect();
-        let count = ids.values().max().copied().unwrap_or(0);
-        if count <= ids.len() as u64 {
-            continue;
-        }
-        let sysfs = format!("/sys/fs/btrfs/{uuid}");
-        let names = sys.list(&format!("{sysfs}/devices"));
-        let (mut profiles, mut told) = (None, 0);
-        let found: Vec<(u64, String)> = if sys.is_dir(&sysfs) {
-            let own: Vec<(u64, String)> = sys
-                .list(&format!("{sysfs}/devinfo"))
-                .iter()
-                .filter_map(|id| {
-                    let fsid = sys.read_trim(&format!("{sysfs}/devinfo/{id}/fsid"))?;
-                    Some((id.parse().ok()?, fsid))
+    for uuid in sys.list("/sys/fs/btrfs") {
+        let names = sys.list(&format!("/sys/fs/btrfs/{uuid}/devices"));
+        let seeds: Vec<Seed> = names
+            .iter()
+            .filter_map(|n| ctx.dev(n).filter(|d| seeding(d)))
+            .filter_map(|d| {
+                let device = d.b.name.clone();
+                Some(Seed {
+                    uuid: d.fs_uuid()?,
+                    device,
                 })
-                .collect();
-            if own.is_empty() {
-                names
-                    .iter()
-                    .filter_map(|n| ctx.dev(n))
-                    .filter_map(|d| Some((numbers(d)?.0, d.fs_uuid()?)))
-                    .collect()
-            } else {
-                told = own.len() as u64;
-                own
-            }
-        } else {
-            let paths: Vec<String> = devs
-                .iter()
-                .chain(fss.iter().filter(|(u, _)| *u != uuid).flat_map(|(_, d)| d))
-                .map(|d| d.b.dev_path())
-                .collect();
-            let tree = chunk_tree(sys, &paths);
-            profiles = tree.as_ref().map(|t| {
-                ["data", "metadata", "system"]
-                    .iter()
-                    .fold(Obj::new(), |o, k| {
-                        o.set(k, parse::btrfs_chunk_profiles(t, &k.to_uppercase()))
-                    })
-                    .build()
-            });
-            let id = devs.first().and_then(|d| numbers(d)).map(|n| n.0);
-            let tree = tree.unwrap_or_default();
-            told = parse::btrfs_chunk_devs(&tree).len() as u64;
-            parse::btrfs_seed_devs(&tree, id)
-        };
-        let mut seeds: Vec<Seed> = found
-            .into_iter()
-            .filter(|(_, u)| !u.eq_ignore_ascii_case(uuid))
-            .map(|(devid, u)| {
-                let mut are: Vec<&Dev> = fss
-                    .get(&u)
-                    .into_iter()
-                    .flatten()
-                    .copied()
-                    .filter(|d| numbers(d).is_some_and(|n| n.0 == devid))
-                    .collect();
-                if are.iter().any(|d| names.contains(&d.b.name)) {
-                    are.retain(|d| names.contains(&d.b.name));
-                } else if are.len() > 1 {
-                    // What a mapping (multipath, md) sits on shows its superblock.
-                    are.retain(|d| d.b.holders.is_empty());
-                }
-                Seed {
-                    devid,
-                    uuid: u,
-                    device: (are.len() == 1).then(|| are[0].b.name.clone()),
-                }
             })
+            .filter(|s| s.uuid != uuid)
             .collect();
-        seeds.sort_by_key(|s| s.devid);
-        if !seeds.is_empty() || told >= count {
-            let metadata = sys
-                .read_trim(&format!("{sysfs}/allocation/metadata/bytes_used"))
-                .and_then(|n| n.parse().ok());
-            let b = Built {
-                seeds,
-                profiles,
-                metadata,
-            };
-            out.insert(uuid.clone(), b);
+        if !seeds.is_empty() {
+            out.insert(uuid, seeds);
         }
     }
     out
 }
 
-/// The chunk tree of the btrfs on the first of PATHS, as btrfs-progs prints
-/// it.  By its root block: `-t chunk` opens the other trees too, which may be
-/// on a seed that isn't here.  The others of PATHS are looked at for its
-/// devices, and no other is (`--noscan`).
-fn chunk_tree(sys: &Sys, paths: &[String]) -> Option<String> {
-    let first = paths.first()?;
-    let dump = sys.run("btrfs", &["inspect-internal", "dump-super", first])?;
-    let root = parse::btrfs_chunk_root(&dump)?;
-    let mut argv = vec!["inspect-internal", "dump-tree", "--noscan"];
-    argv.extend(["--follow", "-b", root]);
-    argv.extend(paths.iter().map(String::as_str));
-    sys.run("btrfs", &argv)
-}
-
-/// The line of the report for each btrfs of BUILT: which devices it is built
-/// on, and what no backup has of them.
-pub(super) fn warn_seeds(sys: &Sys, ctx: &Ctx<'_>, built: &BTreeMap<String, Built>) {
-    for (uuid, b) in built.iter().filter(|(_, b)| !b.seeds.is_empty()) {
-        // A seed that is built on seeds: the line of what is built on it
-        // names them all.
-        let mut seeds = built.values().flat_map(|x| &x.seeds);
-        if seeds.any(|s| s.uuid == *uuid) {
-            continue;
-        }
-        let own: Vec<&Dev> = ctx
+/// The report's line for each seed device of BUILT: a restore stops at it
+/// (load/seeds.rs), and how to be rid of it.  Not for a raw volume of DM
+/// (`storage.dm_devices`), whose image a restore writes back.
+pub(super) fn warn_seeds(
+    sys: &Sys,
+    ctx: &Ctx<'_>,
+    built: &BTreeMap<String, Vec<Seed>>,
+    dm: &[Value],
+) {
+    let raw = |n: &str| {
+        dm.iter().any(|d| {
+            d.get_str("name") == Some(n) && d.get("raw_volume").is_some_and(|r| !r.is_null())
+        })
+    };
+    for (uuid, seeds) in built {
+        let devs: Vec<&Dev> = ctx
             .devs
             .iter()
-            .filter(|d| d.fs_type().as_deref() == Some("btrfs"))
-            .filter(|d| d.fs_uuid().as_ref() == Some(uuid) && !thin_pool_own(ctx, d))
+            .filter(|d| d.fs_uuid().as_ref() == Some(uuid))
             .collect();
-        // (dm-0 is another one after a reboot.)
-        let named = |d: &Dev| match d.b.dm_name.as_ref().filter(|m| **m != d.b.name) {
-            Some(m) => format!("{} ({m})", d.b.name),
-            None => d.b.name.clone(),
-        };
-        let on: Vec<String> = own.iter().map(|d| named(d)).collect();
-        let seeds: Vec<String> = b
-            .seeds
-            .iter()
-            .map(|s| {
-                let at = ctx
-                    .devs
-                    .iter()
-                    .find(|d| Some(&d.b.name) == s.device.as_ref());
-                let at = at.map_or_else(|| "not in this dump".to_string(), &named);
-                format!("{at} (its device {}, btrfs {})", s.devid, s.uuid)
-            })
-            .collect();
-        let has = if sys.is_dir(&format!("/sys/fs/btrfs/{uuid}")) {
-            "a backup has its files as they are now, those on the seed too, but not what it has changed or deleted of the seed's"
-        } else {
-            "nothing had it mounted, so no backup of files has what is on them"
-        };
-        sys.warn(format!(
-            "btrfs {uuid} ({}) is built on {}: {}; {has}, and a restore makes no seed device",
-            on.join(", "),
-            if seeds.len() == 1 {
-                "a seed device"
-            } else {
-                "seed devices"
-            },
-            seeds.join(", ")
-        ));
+        let mounts = mounts_of(sys, ctx, &devs);
+        let at = mounts.first().map_or("MOUNTPOINT", |m| m.target.as_str());
+        for Seed { uuid: seed, device } in seeds.iter().filter(|s| !raw(&s.device)) {
+            let path = ctx.dev(device).map(|d| d.b.dev_path()).unwrap_or_default();
+            sys.warn(format!(
+                "btrfs {uuid}, mounted at {at}, is built on the seed device {device} (btrfs {seed}): a backup has its files, but a restore doesn't make that again, and stops before it wipes anything; to avoid that, take the seed out (btrfs device remove {path} {at}) and back up again"
+            ));
+        }
     }
 }
 
@@ -441,7 +284,7 @@ fn mounts_of<'a>(sys: &Sys, ctx: &Ctx<'a>, devs: &[&Dev]) -> Vec<&'a Mount> {
 pub(super) fn btrfs_json(
     sys: &Sys,
     ctx: &Ctx<'_>,
-    built: &BTreeMap<String, Built>,
+    built: &BTreeMap<String, Vec<Seed>>,
     known: &[Record],
     known_top: &[Record],
 ) -> Value {
@@ -474,7 +317,6 @@ pub(super) fn btrfs_json(
                 .find(|r| r.uuid == uuid && (!twin || devs.iter().any(|d| d.b.name == r.dev)))
                 .map(|r| r.value.clone())
         };
-        let on_seeds = built.get(&uuid);
         let all = mounts_of(sys, ctx, &devs);
         // Of two with one fsid, the kernel gives the name to one (the other
         // gets a temporary one while mounted): sysfs's UUID is this one's
@@ -485,7 +327,6 @@ pub(super) fn btrfs_json(
                 .any(|d| sys.exists(&format!("{sysfs}/devices/{}", d.b.name)));
         let alloc = ours.then(|| btrfs_allocation(sys, &uuid)).flatten();
         let alloc = alloc.or_else(|| record(known));
-        let alloc = alloc.or_else(|| on_seeds?.profiles.clone());
         // The mounts of a subvolume's own root: not binds of a directory in
         // one (ostree's /etc, its FSROOT /root/ostree/deploy/.../etc, carries
         // the same subvol=/root as /sysroot, and may come first).
@@ -643,11 +484,19 @@ pub(super) fn btrfs_json(
                     "devices",
                     devs.iter().map(|d| d.b.name.clone()).collect::<Vec<_>>(),
                 )
-                .set_some("seeds", on_seeds.map(Built::to_json))
+                .set_some(
+                    "seeds",
+                    built.get(&uuid).map(|l| {
+                        let one = |s: &Seed| {
+                            let o = Obj::new().set("uuid", s.uuid.as_str());
+                            o.set("device", s.device.as_str()).build()
+                        };
+                        l.iter().map(one).collect::<Vec<Value>>()
+                    }),
+                )
                 .set("mounted", !all.is_empty())
                 .set("features", features)
                 .set("allocation_profiles", alloc.unwrap_or(Value::Null))
-                .set_some("metadata", on_seeds.and_then(Built::metadata))
                 .set("mounted_subvolumes", {
                     // By mount point: the mount order isn't the layout's.
                     let mut ms: Vec<_> = mounts

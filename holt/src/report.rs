@@ -2558,7 +2558,7 @@ fn warn_unmounted<'a>(
     sources: &[BackupSource],
     fstab: &[(&mounts::FstabEntry, Option<String>)],
     mounts: &[Mount],
-    seeds: &BTreeMap<String, btrfs::Built>,
+    seeds: &BTreeMap<String, Vec<btrfs::Seed>>,
 ) -> Vec<&'a Value> {
     use crate::load::unbacked::FILLED;
     let st = |v: &Value, path: &[&str]| v.at(path).and_then(Value::as_str).map(str::to_string);
@@ -2622,7 +2622,7 @@ fn warn_unmounted<'a>(
     let under: Vec<String> = covered
         .iter()
         .filter_map(|u| seeds.get(u))
-        .flat_map(|b| b.seeds.iter().map(|s| s.uuid.clone()))
+        .flat_map(|l| l.iter().map(|s| s.uuid.clone()))
         .collect();
     covered.extend(under);
     // (A bcachefs's mount names them all, and is no one device's.)
@@ -3985,7 +3985,7 @@ pub fn build_with(
         }
     }
     let seeds = built_on_seeds(sys, &ctx);
-    warn_seeds(sys, &ctx, &seeds);
+    warn_seeds(sys, &ctx, &seeds, &dm);
     let mut lvs = warn_unmounted(
         sys,
         &[&disks, &md, &dm],

@@ -1002,6 +1002,8 @@ impl App {
                 s::LUKS_UNREAD_TODO
             } else if fs.is_some() && x.unread.is_some() {
                 s::UNREAD_TODO
+            } else if fs.is_some() && x.seed_of.is_some() {
+                s::ONLY_COPY_SEED_TODO
             } else if fs.is_some() && x.code == "only_copy" {
                 s::ONLY_COPY_TODO
             } else if fs.is_some() && x.code == "zfs_stale_pool" {
@@ -1087,6 +1089,8 @@ impl App {
             (s::UNREAD_TITLE, s::unread(&dev, ty.as_deref(), mount.as_deref(), disk().as_deref(), &why, pool.as_deref()), s::BTN_ERASE_IT)
         } else if x.code == "only_copy" && x.undated {
             (s::ONLY_COPY_TITLE, s::only_copy_undated(&dev, ty.as_deref(), mount.as_deref(), disk().as_deref()), s::BTN_ERASE_IT)
+        } else if x.seed_of.is_some() {
+            (s::ONLY_COPY_SEED_TITLE, s::only_copy_seed(&dev), s::BTN_ERASE_IT)
         } else if x.code == "only_copy" {
             (s::ONLY_COPY_TITLE, s::only_copy(&dev, ty.as_deref(), mount.as_deref(), disk().as_deref()), s::BTN_ERASE_IT)
         } else if x.code == "zfs_stale_pool" {

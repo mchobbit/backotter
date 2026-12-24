@@ -3539,6 +3539,34 @@ fn a_filesystem_not_in_the_backup_comes_back_empty_on_a_yes() {
     ui.golden("Problem: the plan has a problem", 0, "help-only-copy");
 }
 
+/// A btrfs's seed device (`only_copy` with `seed_of`, QA 66): the backup has
+/// the files, so the question doesn't say that it has none, but where they
+/// go, and that the device comes back empty.
+#[test]
+fn a_seed_device_comes_back_empty_only_on_a_yes() {
+    let mut t = disks_t("app-lovelace-only-copy", false);
+    t.seen.borrow_mut().review_plan = Some(|_, p| p.replace(r#""code": "only_copy","#, r#""code": "only_copy", "seed_of": "FS1","#));
+    let pass = b"two words".to_vec();
+    let serials = || Serials(vec!["F3A9C1".into(), "XK7HPL".into()]);
+    let mut ui = Shots::new(script(&[
+        &to_disks(),
+        &[Pick(0), Pick(0), Pick(0), P, B(B_DONE), P, P, Secrets(vec![pass.clone(), pass.clone()]), P, P],
+        &[serials(), B(20), Reply::Yes],
+        &[P, serials(), B(20), Reply::Yes],
+        &[P, serials(), P, Reply::Quit],
+    ]));
+    assert_eq!(t.app.run(&mut ui), Exit::Quit);
+    ui.done();
+    let help = ui.flat("Problem: the plan has a problem", 0);
+    assert!(help.contains("Another btrfs is built on this seed device, and the restore can't build it so again."), "{help}");
+    let q = ui.flat("Leave the seed device empty?", 0);
+    assert!(q.contains("all the files go to the drive that was added, which must have room for them, and sdb2 comes back EMPTY, without its label."), "{q}");
+    assert!(q.contains("The backup has the files as that btrfs shows them.") && !q.contains("the backup has none") && q.contains("Enter: No | Esc: no"), "{q}");
+    assert_eq!(t.app.accept_empty, ["sdb2", "sda4"]);
+    let last = ui.flat("Ready to restore", 2);
+    assert!(last.contains("sdb2 comes back empty"), "{last}");
+}
+
 /// `/` on a filesystem bko-holt recognises nothing on: no flag takes it,
 /// so its problem offers no way through.
 #[test]

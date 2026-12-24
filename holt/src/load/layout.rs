@@ -539,11 +539,12 @@ pub(crate) fn btrfs_all_raw(fs: &Value, raw: &[String]) -> bool {
 ///   btrfs up by its fsid (its plan of shared snapshots, its mkfs), so it
 ///   goes.
 ///
-/// `Layout::from_json` runs it (first in `seeds::merged`), and so do
-/// `reformat::work_out` and `reformat::apply`, for a dump as read: --reformat
+/// `Layout::from_json` runs it, and so do `reformat::work_out` and
+/// `reformat::apply`, which load runs on the dump as read: --reformat
 /// takes a btrfs as load makes it, as the --json plan's trials on the
 /// layout do.  Running it twice changes nothing.
 pub(crate) fn btrfs_load_makes(v: &mut Value) {
+    super::seeds::mounted_lines(v);
     let pool: Vec<String> = v
         .at(&["storage", "dm_devices"])
         .and_then(Value::as_array)
@@ -951,9 +952,10 @@ impl Layout {
             return Err(e);
         }
         crate::wholedisk::fat_layout(&mut v);
-        super::seeds::merged(&mut v);
+        super::seeds::without_label(&mut v);
         let mut disks = read_disks(&v)?;
         pv_on_md_member(&mut v);
+        btrfs_load_makes(&mut v);
         crate::other::haiku::rename_parts(&mut v, &mut disks);
         mbr_efi_entry_devices(&mut v, &disks);
         dracut_for_an_empty_list(&mut v);

@@ -1726,33 +1726,12 @@ Never the stick's defaults: every feature on or off as the source had it.
 - **btrfs**: `mkfs.btrfs -O` with each of the nine features mkfs.btrfs can
   choose, on (`F`) or off (`^F`); `--mixed` if the source had mixed block
   groups; `--csum`; node and sector size; data and metadata profiles from
-  `allocation_profiles`.  One built on seed devices is made as one
-  ordinary btrfs on all the devices it had, the seeds' too, with its own
-  UUID (`load/seeds.rs`; the dump's `seeds`, holt-json.md, "A btrfs on
-  seed devices"): the backup has its files as mounted, not which device
-  each was on, so no seed comes back.  An fstab line that still names the
-  seed where the source had the new btrfs mounted is the new one's: one by
-  the seed's UUID gets the new one's in the boot stage (`bko-holt rewrite
-  --fstab-uuid`).  A seed stays a btrfs of its own
-  where the source mounted it itself, another fstab line or the boot
-  configuration names it, more than one btrfs is built on it, or it isn't
-  all in the dump.  (Where the boot configuration names it for the root the
-  source had the new one at, the plan refuses.)
-  The btrfs built on it then has only its own devices, or, where fstab's
-  line mounts the seed's, that one's,
-  as has one that counts more devices than the dump lists (an older dump
-  of a seed, or a device that was missing): the plan says so, and refuses
-  before anything is wiped (`data_wont_fit`) when its files don't fit
-  there: beside them it counts 5%, or the metadata and system chunks as
-  often as their profile stores them, each at least as big as mkfs.btrfs
-  makes the first (32 MiB, twice with dup).  It refuses too where one of
-  the devices is smaller than mkfs.btrfs takes (109 MiB with data single
-  and metadata dup), which `btrfs device add` took.  Where the
-  backup leaves out some of its subvolumes (snapshots no mount shows),
-  what the source had used says nothing certain: a WARNING with the
-  numbers, no refusal.  A profile
-  that takes more devices than are left is made as mkfs.btrfs makes it on
-  one (data single, metadata dup), and the plan says that too.
+  `allocation_profiles`.  One that has fewer devices here than it had (a
+  mirror with a dead disk) is made on those, a profile that takes more of
+  them as dup (metadata) or single (data), and the plan warns with the
+  numbers.  One built on a seed device isn't made again: the plan stops, and
+  `--accept-empty` puts all its files on its own devices and leaves the
+  seed's empty (`load/seeds.rs`; holt-json.md, "A btrfs on seed devices").
 - **F2FS**: `mkfs.f2fs -O` with the source's features mkfs.f2fs can set.
   It can't be asked to leave one off (`-O` has no `^`), so a later
   f2fs-tools default would slip through: the read-back is its only guard.

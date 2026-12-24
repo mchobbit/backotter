@@ -8,7 +8,7 @@ use crate::load::commands::{self, Built};
 use crate::load::fit::{self, Target};
 use crate::load::layout::Layout;
 use crate::load::target::Mapping;
-use crate::load::{Parsed, Stage, reformat};
+use crate::load::{Options, Parsed, Stage, reformat, rewrite};
 use crate::parttable::build::{GptSpec, write_gpt};
 use crate::probe::btrfs;
 use crate::sys::FakeRunner;
@@ -168,14 +168,34 @@ fn sprouted(used: usize) -> Tree {
 /// The layout V planned for disks here with names of their own, of BYTES
 /// (a source disk's name, its target's size) where given.
 fn plan(v: &Value, bytes: &[(&str, u64)]) -> Built {
-    let l = Layout::from_json(v.clone()).unwrap();
     let Ok(Parsed::Run(o)) = crate::load::parse_args(&["l.json".to_string()]) else {
         unreachable!()
     };
+    plan_as(v.clone(), bytes, &o)
+}
+
+/// As `plan`, with `--reformat MOUNT=TO`, as `load::run` does it; the source
+/// has ext4's and XFS's tools.
+fn reformatted(v: &Value, mount: &str, to: &str, bytes: &[(&str, u64)]) -> Built {
+    let a = ["--reformat", &format!("{mount}={to}"), "l.json"].map(str::to_string);
+    let Ok(Parsed::Run(o)) = crate::load::parse_args(&a) else {
+        unreachable!()
+    };
+    let mut v = v.clone();
+    for tools in ["e2fsprogs", "xfsprogs"] {
+        set_at(&mut v, &["boot", "packages", tools], "1.47.2-3".into());
+    }
+    crate::load::seeds::merged(&mut v);
+    let r = reformat::work_out(&v, &o.reformats);
+    plan_as(reformat::apply(v, &r), bytes, &o)
+}
+
+fn plan_as(v: Value, bytes: &[(&str, u64)], o: &Options) -> Built {
+    let l = Layout::from_json(v).unwrap();
     let to = |d: &str| (d.to_string(), d.replace("vd", "vt"));
     commands::build(
         &l,
-        &o,
+        o,
         &Mapping {
             pairs: l.disks.iter().map(|d| to(&d.name)).collect(),
             target_bytes: bytes.iter().map(|(d, b)| (d.to_string(), *b)).collect(),
@@ -211,6 +231,14 @@ fn entry<'a>(v: &'a Value, fsid: &str) -> &'a Value {
         .iter()
         .find(|f| s(f, &["uuid"]) == fsid)
         .unwrap_or_else(|| panic!("no btrfs {fsid}"))
+}
+
+/// The line of fstab for FILE, to change.
+fn fstab_line<'a>(v: &'a mut Value, file: &str) -> &'a mut Value {
+    let Some(Value::Arr(a)) = v.at_mut(&["storage", "fstab"]) else {
+        panic!("no fstab")
+    };
+    a.iter_mut().find(|e| s(e, &["file"]) == file).unwrap()
 }
 
 /// As `entry`, to change.
@@ -607,9 +635,17 @@ fn the_boot_configuration_names_the_seed_for_the_root() {
         edit("/proc/self/mountinfo", "/dev/vda6", "/dev/vdd");
         edit("/proc/cmdline", root, boot);
         edit("/boot/grub/grub.cfg", root, boot);
-        plan(&run(&t, true, runner()), &[])
+        run(&t, true, runner())
     };
-    let b = with(SEED);
+    // (--reformat makes no seed either.)
+    let v = with(SEED);
+    let r = reformatted(&v, "/", "ext4", &[]);
+    assert!(
+        r.problems[1].starts_with("--reformat /=ext4: fstab's line for / names the seed device"),
+        "{:#?}",
+        r.problems
+    );
+    let b = plan(&v, &[]);
     assert_eq!(b.problems.len(), 1, "{:#?}", b.problems);
     assert_eq!(
         one(&b.problems, SPROUT),
@@ -617,7 +653,22 @@ fn the_boot_configuration_names_the_seed_for_the_root() {
             "btrfs {SPROUT}, mounted at /, was built on the seed device vdc (btrfs {SEED}), and the boot configuration names the seed for it: a restore makes no seed, and the restored system wouldn't start; on the source, put UUID={SPROUT} in place of the seed's in the boot configuration and fstab, start it once that way, then dump and back up again"
         )
     );
-    let b = with(SPROUT);
+    assert_eq!(r.problems[..1], b.problems);
+    let mut v = v;
+    set_at(
+        fstab_line(&mut v, "/"),
+        &["spec"],
+        format!("UUID={SPROUT}").into(),
+    );
+    set_at(fstab_line(&mut v, "/"), &["resolves_to"], "vdd".into());
+    let r = reformatted(&v, "/", "ext4", &[]);
+    assert_eq!(
+        r.problems[1..],
+        [format!(
+            "--reformat /=ext4: the boot configuration names the seed device that btrfs {SPROUT} was built on, which a restore doesn't make"
+        )]
+    );
+    let b = plan(&with(SPROUT), &[]);
     assert_eq!(b.problems, Vec::<String>::new());
     assert_eq!(mkfs(&b, SPROUT), ["-d single -m dup /dev/vtc /dev/vtd"]);
     assert_eq!(rewrites(&b), [format!("--fstab-uuid {SEED}={SPROUT}")]);
@@ -753,11 +804,7 @@ fn an_older_dump_with_a_device_short() {
     // It took the first with the label both have for fstab's: the files go
     // where they were mounted, not to the seed's disk.
     let mut v = old(60 * MIB);
-    let Some(Value::Arr(a)) = v.at_mut(&["storage", "fstab"]) else {
-        panic!("no fstab")
-    };
-    let line = a.iter_mut().find(|e| s(e, &["file"]) == "/srv").unwrap();
-    line.put("resolves_to", "vdc");
+    fstab_line(&mut v, "/srv").put("resolves_to", "vdc");
     let b = plan(&v, &[]);
     let mount: Vec<String> = b
         .stage(Stage::Mount)
@@ -905,9 +952,9 @@ fn an_unmounted_btrfs_with_a_device_missing() {
 /// The btrfs built on a seed on a partition: --fit and --reformat take a
 /// btrfs on one device, and this is made on two.  Where its seed stays by
 /// itself (fstab mounts it), --fit grows the partition, as the plan says
-/// where the files don't fit it; --reformat still refuses it.
+/// where the files don't fit it.
 #[test]
-fn a_btrfs_on_a_seed_fitted_and_reformatted() {
+fn a_btrfs_on_a_seed_fitted() {
     let on = |fstab: &str| {
         let t = machine(
             &mount("vdd1", "/srv"),
@@ -920,7 +967,7 @@ fn a_btrfs_on_a_seed_fitted_and_reformatted() {
                 LINUX,
                 "11112222-3333-4444-5555-66667777dddd",
                 2048,
-                247807,
+                247_807,
                 0,
                 "",
             )],
@@ -933,7 +980,7 @@ fn a_btrfs_on_a_seed_fitted_and_reformatted() {
         );
         disk(&t, "vdc", DISK, &device(SEED, 1, 1, 40 * MIB, true));
         t.disk("vdd", "254:48", &img, 512)
-            .partition("vdd", "vdd1", "254:49", 1, 2048, 245760, &img);
+            .partition("vdd", "vdd1", "254:49", 1, 2048, 245_760, &img);
         in_sysfs(&t, SPROUT, &[("vdc", 1, SEED), ("vdd1", 2, SPROUT)]);
         run(&t, true, runner())
     };
@@ -946,16 +993,6 @@ fn a_btrfs_on_a_seed_fitted_and_reformatted() {
         let l = Layout::from_json(v.clone()).unwrap();
         fit::fit_each(&l.v, &[(to, fit::By::Fill)])
     };
-    let reformatted = |v: &Value| {
-        let mut v = v.clone();
-        crate::load::seeds::merged(&mut v);
-        let r = reformat::work_out(&v, &[("/srv".to_string(), "ext4".to_string())]);
-        r.problems
-            .iter()
-            .map(|p| p.text.clone())
-            .collect::<Vec<_>>()
-    };
-
     let v = on("");
     let b = plan(&v, &[]);
     assert_eq!(b.problems, Vec::<String>::new());
@@ -966,8 +1003,6 @@ fn a_btrfs_on_a_seed_fitted_and_reformatted() {
         "{:?}",
         fit.problems
     );
-    let r = reformatted(&v);
-    assert!(r.len() == 1 && r[0].contains("is on 2 devices"), "{r:?}");
 
     let v = on(&format!("UUID={SEED} /golden btrfs ro,noauto 0 0\n"));
     let b = plan(&v, &[]);
@@ -978,17 +1013,207 @@ fn a_btrfs_on_a_seed_fitted_and_reformatted() {
             && p.ends_with("or give a bigger disk and let vdd1 grow (--fit vdd=fill)"),
         "{p}"
     );
-    let r = reformatted(&v);
-    assert!(
-        r.len() == 1 && r[0].contains("built on a seed device"),
-        "{r:?}"
-    );
     let fit = fitted(&v);
     assert!(fit.problems.is_empty(), "{:?}", fit.problems);
     let b = plan(&fit.v.unwrap(), &[]);
     assert_eq!(b.problems, Vec::<String>::new());
     assert!(
         one(&b.notes, SPROUT).contains("(its files are 50 MiB and it has 29"),
+        "{:#?}",
+        b.notes
+    );
+}
+
+/// The format stage's commands of B that make a filesystem on DEV.
+fn made_on(b: &Built, dev: &str) -> Vec<String> {
+    let made = |c: &&commands::Cmd| c.argv.first().is_some_and(|a| a.starts_with("mk"));
+    b.stage(Stage::Format)
+        .iter()
+        .filter(made)
+        .filter(|c| c.argv.iter().any(|a| a == dev))
+        .map(|c| c.argv[0].clone())
+        .collect()
+}
+
+/// --reformat makes one that would have been one btrfs with its seed on its
+/// own device alone, where its files fit that; the seed's is left empty,
+/// and fstab's line that named the seed names the new one, whatever by.
+#[test]
+fn a_btrfs_on_a_seed_reformatted() {
+    for (spec, was) in [
+        ("LABEL=seedy".to_string(), None),
+        (format!("UUID={SPROUT}"), None),
+        (format!("UUID={SEED}"), Some(SEED)),
+        ("/dev/vdc".to_string(), Some("/dev/vdc")),
+    ] {
+        let fstab = format!("{spec} /srv btrfs noatime,compress=zstd 0 0\n");
+        let v = named(60 * MIB, &fstab);
+        let b = reformatted(&v, "/srv", "ext4", &[]);
+        assert_eq!(b.problems, Vec::<String>::new(), "{spec}");
+        assert_eq!(made_on(&b, "/dev/vtd"), ["mke2fs"], "{spec}");
+        assert_eq!(made_on(&b, "/dev/vtc"), Vec::<String>::new(), "{spec}");
+        let mounts: Vec<String> = b
+            .stage(Stage::Mount)
+            .iter()
+            .map(commands::Cmd::shell)
+            .filter(|c| c.contains("/srv") && c.starts_with("mount"))
+            .collect();
+        assert_eq!(
+            mounts,
+            ["mount -t ext4 -o noatime /dev/vtd /mnt/bko-target/srv\n"],
+            "{spec}"
+        );
+        let note = format!(
+            "--reformat /srv=ext4: btrfs {SPROUT} was built on the seed device vdc (btrfs {SEED}): its files go to vdd alone (they are 60 MiB and it has 400 MiB); vdc is left empty, and what it had changed or deleted of the files there isn't in the backup"
+        );
+        assert!(b.notes.contains(&note), "{spec}: {:#?}", b.notes);
+
+        // The boot stage's own look at the dump, as the layout has it.
+        let d = crate::testutil::TempDir::new("holt-seed-reformat");
+        let at = |f: &str| d.path().join(f).to_string_lossy().into_owned();
+        std::fs::create_dir_all(at("t/etc")).unwrap();
+        let mut dump = v.clone();
+        set_at(
+            &mut dump,
+            &["boot", "packages", "e2fsprogs"],
+            "1.47.2-3".into(),
+        );
+        std::fs::write(at("l.json"), dump.compact()).unwrap();
+        std::fs::write(at("t/etc/fstab"), &fstab).unwrap();
+        let mut args = vec![at("l.json"), at("t")];
+        let given = was.map(|w| format!("--fstab-uuid {w}={SPROUT} "));
+        let line = rewrites(&b).remove(0);
+        assert_eq!(
+            line,
+            given.unwrap_or_default() + "--reformat /srv=ext4",
+            "{spec}"
+        );
+        args.extend(line.split(' ').map(str::to_string));
+        assert_eq!(rewrite::main(&args), 0, "{spec}");
+        let now = std::fs::read_to_string(at("t/etc/fstab")).unwrap();
+        let by = was.map_or(spec.clone(), |_| format!("UUID={SPROUT}"));
+        assert_eq!(
+            now.split_whitespace().collect::<Vec<_>>(),
+            [by.as_str(), "/srv", "ext4", "noatime", "0", "2"],
+            "{spec}"
+        );
+    }
+
+    // Files that don't fit its own device.
+    let v = named(
+        390 * MIB,
+        &format!("UUID={SPROUT} /srv btrfs defaults 0 0\n"),
+    );
+    let b = reformatted(&v, "/srv", "ext4", &[]);
+    assert_eq!(
+        b.problems,
+        [format!(
+            "--reformat /srv=ext4: btrfs {SPROUT} was built on the seed device vdc (btrfs {SEED}); on vdd alone its files won't fit: they take 390 MiB, need 426 MiB with room to spare, and it has 400 MiB; leave out --reformat, which makes it on all its devices, or make room on the source, or give a bigger disk"
+        )]
+    );
+    let b = reformatted(&v, "/srv", "ext4", &[("vdd", 600 * MIB as u64)]);
+    assert_eq!(b.problems, Vec::<String>::new());
+
+    // One of several devices of its own.
+    let mut v = named(
+        60 * MIB,
+        &format!("UUID={SPROUT} /srv btrfs defaults 0 0\n"),
+    );
+    entry_mut(&mut v, SPROUT).put("devices", vec!["vdd", "vda5"]);
+    let b = reformatted(&v, "/srv", "ext4", &[]);
+    assert!(
+        b.problems.iter().any(|p| p.contains("is on 2 devices")),
+        "{:#?}",
+        b.problems
+    );
+}
+
+/// The same where the seed stays by itself: the new one's own device gets
+/// the files, and the seed's what it gets without --reformat.
+#[test]
+fn a_btrfs_on_a_seed_that_stays_reformatted() {
+    let golden = format!("UUID={SEED} /golden btrfs ro,noauto 0 0\n");
+    let v = named(
+        60 * MIB,
+        &format!("UUID={SPROUT} /srv btrfs defaults 0 0\n{golden}"),
+    );
+    let b = reformatted(&v, "/srv", "xfs", &[]);
+    assert_eq!(b.problems, Vec::<String>::new());
+    assert_eq!(made_on(&b, "/dev/vtd"), ["mkfs.xfs"]);
+    assert_eq!(made_on(&b, "/dev/vtc"), ["mkfs.btrfs"]);
+    let note = format!(
+        "--reformat /srv=xfs: btrfs {SPROUT} was built on the seed device vdc (btrfs {SEED}), which can't be one of its devices here: fstab's line for /golden mounts it by itself: its files go to vdd alone (they are 60 MiB and it has 400 MiB); vdc is made a btrfs of its own, empty and no seed any more"
+    );
+    assert!(b.notes.contains(&note), "{:#?}", b.notes);
+
+    // fstab's line names the seed's device, which isn't the new one's here.
+    let v = named(
+        60 * MIB,
+        &format!("UUID={SEED} /srv btrfs defaults 0 0\n{golden}"),
+    );
+    let b = reformatted(&v, "/srv", "ext4", &[]);
+    assert_eq!(
+        b.problems,
+        [format!(
+            "--reformat /srv=ext4: fstab's line for /srv names the seed device vdc, where the source had btrfs {SPROUT} mounted, which is built on it; give that line UUID={SPROUT} on the source, then dump and back up again"
+        )]
+    );
+}
+
+/// A btrfs that had a device missing, no seed, is reformatted as before
+/// where its files fit the one that is left, or nothing says they don't.
+#[test]
+fn a_degraded_btrfs_reformatted() {
+    let with = |used: u64, snapshot: bool| {
+        let mut v = corpus_dump("debian13");
+        let root = s(&arr(&v, &["storage", "btrfs"])[0], &["uuid"]).to_string();
+        crate::load::layout::for_each_device_mut(&mut v, |d| {
+            if s(d, &["name"]) == "vda3" {
+                set_at(d, &["content", "num_devices"], Value::Int(2));
+                set_at(
+                    d,
+                    &["content", "bytes_used"],
+                    Value::Int((used << 20) as i64),
+                );
+            }
+        });
+        let e = entry_mut(&mut v, &root);
+        e.put("seeds", Vec::<Value>::new());
+        let Some(Value::Arr(subs)) = e.get_mut("subvolumes") else {
+            panic!("no subvolumes")
+        };
+        if snapshot {
+            let mut one = subs[0].clone();
+            one.put("id", Value::Int(300));
+            one.put("path", "<FS_TREE>/old");
+            subs.push(one);
+        }
+        (root, reformatted(&v, "/", "ext4", &[]))
+    };
+    let (root, b) = with(815, false);
+    assert_eq!(b.problems, Vec::<String>::new());
+    let head = format!(
+        "--reformat /=ext4: btrfs {root} counts 2 devices, and the dump has 1 of them (vda3): the rest was missing"
+    );
+    let note = format!("{head}: its files go to vda3 alone (they are 815 MiB and it has 13.1 GiB)");
+    assert!(b.notes.contains(&note), "{:#?}", b.notes);
+
+    let (_, b) = with(13 << 10, false);
+    assert_eq!(b.problems.len(), 1, "{:#?}", b.problems);
+    assert!(
+        b.problems[0].starts_with(&format!(
+            "{head}; on vda3 alone its files won't fit: they take 13 GiB, need 13.7 GiB with room to spare, and it has 13.1 GiB; make room on the source,"
+        )),
+        "{:#?}",
+        b.problems
+    );
+    // (What the backup leaves out may be what is too much.)
+    let (_, b) = with(13 << 10, true);
+    assert_eq!(b.problems, Vec::<String>::new());
+    assert!(
+        b.notes.iter().any(|n| n.starts_with(&head)
+            && n.contains("WARNING: the source's files take 13 GiB, need")
+            && n.contains("the backup leaves out 1 of its subvolume,")),
         "{:#?}",
         b.notes
     );

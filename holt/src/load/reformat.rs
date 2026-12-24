@@ -933,15 +933,25 @@ fn validate_entry<'a>(
             ),
         ));
     }
-    // One on a seed that stays by itself, or with a device missing: its
-    // files may not fit its own device, which only the btrfs's plan counts.
-    if from == "btrfs" && super::seeds::short(&fs, content) {
+    // On or under a seed device (seeds.rs); whether its files fit the one
+    // device it has here, the plan counts (`apply`).
+    if let Some(on_it) = super::seeds::mounted_on(v, mount, &uuid) {
         return Err(refused(
-            "multi_device",
+            "other",
             Some(mount),
             Some(to),
             format!(
-                "{what}: btrfs {uuid} was on more devices than {src}, or built on a seed device; --reformat takes a btrfs on one"
+                "{what}: fstab's line for {mount} names the seed device {src}, where the source had btrfs {on_it} mounted, which is built on it; give that line UUID={on_it} on the source, then dump and back up again"
+            ),
+        ));
+    }
+    if super::seeds::seed_boots(v, &fs).is_some() {
+        return Err(refused(
+            "other",
+            Some(mount),
+            Some(to),
+            format!(
+                "{what}: the boot configuration names the seed device that btrfs {uuid} was built on, which a restore doesn't make"
             ),
         ));
     }
@@ -1500,6 +1510,9 @@ pub fn work_out(v: &Value, reformats: &[(String, String)]) -> Reformat {
         r.problems.push(p);
         return r;
     }
+    let mounts: Vec<&str> = reformats.iter().map(|r| r.0.as_str()).collect();
+    let apart = super::seeds::apart(v, &mounts);
+    let v = apart.as_ref().unwrap_or(v);
     let packages = v.at(&["boot", "packages"]);
     let kernel = oldest_kernel(v);
     for (mount, to) in reformats {
@@ -1564,8 +1577,18 @@ fn content(c: &Change) -> Value {
 /// The layout every stage works from: each change's device holds its new
 /// filesystem, its btrfs entry is gone, its fstab entry is rewritten and its
 /// folded mounts are out, `covering` too.  R's problems and notes go in as
-/// `load_reformat.{problems,notes`}, for the plan.
+/// `load_reformat.{problems,notes}`, for the plan, and what it is to count
+/// for a btrfs that had more devices (`btrfs_short`, seeds.rs).
 pub fn apply(mut v: Value, r: &Reformat) -> Value {
+    let mounts: Vec<&str> = r.changes.iter().map(|c| c.mount.as_str()).collect();
+    if let Some(a) = super::seeds::apart(&v, &mounts) {
+        v = a;
+    }
+    let short: Vec<Value> = r
+        .changes
+        .iter()
+        .filter_map(|c| super::seeds::reformatted(&v, c))
+        .collect();
     for c in &r.changes {
         for_each_device_mut(&mut v, |d| {
             if d.get("name").and_then(Value::as_str) == Some(c.src.as_str()) {
@@ -1610,6 +1633,7 @@ pub fn apply(mut v: Value, r: &Reformat) -> Value {
             .set("problems", problems)
             .set("notes", notes)
             .set("restore_globs", r.restore_globs())
+            .set("btrfs_short", short)
             .build(),
     );
     v

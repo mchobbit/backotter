@@ -2066,7 +2066,7 @@ lists every one.
 | `layout_inconsistent` | sizes.rs; other/haiku.rs `layout_problems` (2026-12-23): a Haiku dump by an older bko-holt, which misnumbered the partitions of a disk with an empty entry before a used one in its table, where which of them is Haiku's own can't be told (any other such dump load renumbers, with a note) | `dev` | report |
 | `fit_refused` | fit.rs `one` (about 50 refusal sites) | `disk`, `target`, `reason` (`other_family`, `no_table`, `no_partition`, `tied`, `logical`, `moves_bytes`, `fat_start`, `mbr_reach`, `table_too_small`, `inodes`, `xfs_ag`, `kept_luks_header`, `swap`, `member` (an md or ZFS member), `multi_device` (btrfs), `fs_unsupported`, `raw_partition` (a raw GPT partition, crate::rawpart: its size is exact), `no_usage`, `other`); an unknown or `other` reason shows the text | another disk |
 | `fit_over_pct` | fit.rs `one` | `disk`, `target`, `needed_pct`, `given_pct` | a second plan with the needed percentage |
-| `data_wont_fit` | fit.rs `data_fits` (new figures); seeds.rs `btrfs_seeds` (2026-12-24): a btrfs with fewer devices here than it had, no `--fit` asked for (where the backup leaves out some of its subvolumes, or the dump doesn't list them, a note with the numbers instead: `bytes_used` counts those too); `dev` is the first device its files go to | `disk`, `target`, `dev`, `mount`, `used_bytes`, `margin_bytes`, `needed_bytes`, `most_bytes` | another disk |
+| `data_wont_fit` | fit.rs `data_fits` (new figures); seeds.rs `btrfs_seeds` (2026-12-24): a btrfs with fewer devices here than it had, or that `--reformat` puts on one, no `--fit` asked for (where the backup leaves out some of its subvolumes, or the dump doesn't list them, a note with the numbers instead: `bytes_used` counts those too); `dev` is the first device its files go to | `disk`, `target`, `dev`, `mount`, `used_bytes`, `margin_bytes`, `needed_bytes`, `most_bytes` | another disk |
 | `data_unknown` | fit.rs `data_fits` | `disk`, `dev` | another disk (where the space used comes from) |
 | `key_needed` | new, `--json` only (cryptsetup, GELI, bioctl with no key); ZFS's existing one | `name`, `group`, `kind` | Passphrases |
 | `kept_header_key_needed` | commands.rs `luks_keep_header` | `name` | Passphrases, "the passphrase this disk had" |
@@ -2912,7 +2912,9 @@ entry's `devices`, and what they were in `merged_seeds`.  An fstab line
 that names the seed by its UUID, where `storage.mounts` has the new btrfs
 mounted, has the new one's in `spec` there and the seed's in `spec_was`;
 the boot stage changes the restored fstab so (`bko-holt rewrite
---fstab-uuid OLD=NEW`).
+--fstab-uuid OLD=NEW`).  `--reformat` takes the seeds' out of `devices`
+again (`apart`): they hold nothing then, `emptied_seeds` has what they were,
+and a line that named one by its device gets the new one's UUID too.
 
 ### Schema
 

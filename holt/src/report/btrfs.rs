@@ -452,7 +452,7 @@ pub(super) fn btrfs_json(
                 .set("mounted", !all.is_empty())
                 .set("features", features)
                 .set("allocation_profiles", alloc.unwrap_or(Value::Null))
-                .set_some("metadata", on_seeds.and_then(|b| b.metadata()))
+                .set_some("metadata", on_seeds.and_then(Built::metadata))
                 .set("mounted_subvolumes", {
                     // By mount point: the mount order isn't the layout's.
                     let mut ms: Vec<_> = mounts

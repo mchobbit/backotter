@@ -3,7 +3,8 @@
 //! for --reformat as docs/design/reformat.md says).
 //!
 //! --fstab-uuid: the restored fstab's lines that name the filesystem OLD by
-//! its UUID name NEW, a seed device's and the btrfs made of it (seeds.rs).
+//! its UUID, or are of OLD itself (/dev/sdb), name NEW by its UUID: a seed
+//! device's and the btrfs made of it (seeds.rs).
 //!
 //! Without --check: the restored system under TARGET has its files that
 //! name the old filesystems rewritten, each a small, exact edit, logged as
@@ -234,14 +235,17 @@ pub(crate) fn by_uuid(spec: &str) -> Option<&str> {
 }
 
 /// fstab with NEW for OLD in the lines that name the filesystem with that
-/// UUID by it.  All else stays byte for byte.
+/// UUID by it, and UUID=NEW in those whose device is OLD.  All else stays
+/// byte for byte.
 pub fn fstab_uuid(text: &str, old: &str, new: &str) -> String {
     text.split_inclusive('\n')
         .map(|line| {
             let spec = line.split_ascii_whitespace().next().unwrap_or_default();
-            by_uuid(spec)
-                .filter(|u| u.eq_ignore_ascii_case(old))
-                .map_or_else(|| line.to_string(), |u| line.replacen(u, new, 1))
+            match by_uuid(spec) {
+                Some(u) if u.eq_ignore_ascii_case(old) => line.replacen(u, new, 1),
+                None if spec == old => line.replacen(spec, &format!("UUID={new}"), 1),
+                _ => line.to_string(),
+            }
         })
         .collect()
 }
@@ -2105,7 +2109,13 @@ pub fn main(args: &[String]) -> u8 {
         match a.as_str() {
             "--check" => check = true,
             "--reformat" | "--fstab-uuid" => {
-                let Some((x, y)) = it.next().and_then(|v| v.split_once('=')) else {
+                // (OLD may have a `=` of its own: PARTUUID=...)
+                let split = if a == "--reformat" {
+                    str::split_once
+                } else {
+                    str::rsplit_once
+                };
+                let Some((x, y)) = it.next().and_then(|v| split(v, '=')) else {
                     eprintln!("{usage}");
                     return 2;
                 };
@@ -2134,6 +2144,9 @@ pub fn main(args: &[String]) -> u8 {
                 return 2;
             }
         };
+    // As `load::run` has it.
+    let mut layout = layout;
+    super::seeds::merged(&mut layout);
     let r = reformat::work_out(&layout, &reformats);
     if !r.problems.is_empty() {
         for p in &r.problems {
@@ -2237,6 +2250,12 @@ UUID={u} /f btrfs x-systemd.requires={OLD} 0 0"
         assert_eq!(fstab_uuid(&upper, OLD, NEW), of(NEW));
         // Run again: as it is.
         assert_eq!(fstab_uuid(&of(NEW), OLD, NEW), of(NEW));
+        let dev = |x: &str| format!("# /dev/vdc\n {x}\t/srv btrfs ro 0 0\n/dev/vdc1 /b ext4 ro\n");
+        for old in ["/dev/vdc", "PARTUUID=1c2d-01"] {
+            let by = format!("UUID={NEW}");
+            assert_eq!(fstab_uuid(&dev(old), old, NEW), dev(&by));
+            assert_eq!(fstab_uuid(&dev(&by), old, NEW), dev(&by));
+        }
 
         let d = crate::testutil::TempDir::new("holt-fstab-uuid");
         let at = |f: &str| d.path().join(f).to_string_lossy().into_owned();

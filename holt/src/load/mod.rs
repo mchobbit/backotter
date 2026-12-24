@@ -1125,7 +1125,7 @@ fn run_raw(opts: &Options, layout_text: &str, sys: &Sys) -> (u8, String, String)
         }
     };
     // A btrfs on seed devices: every stage works from the one a restore makes
-    // of it (seeds.rs), --reformat's refusal too.
+    // of it (seeds.rs), --reformat, which takes some apart again, too.
     let mut json = json;
     seeds::merged(&mut json);
     // --reformat: every stage works from the edited layout (reformat.rs).

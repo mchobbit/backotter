@@ -1,7 +1,7 @@
 use std::borrow::Cow;
 
 use super::ASKED;
-use super::address::{begins_in, redacted};
+use super::address::{asked_for, begins_in, in_pieces, redacted};
 use super::scrub::PASSWORD_MARK;
 use crate::load::plan::{text_repo_redacted, url_end, url_opener, url_passwords};
 
@@ -200,7 +200,9 @@ impl Passwords {
     /// S with every such password as `REDACTED` where it stands between its
     /// login name and its server.
     pub fn hide<'a>(&self, s: &'a str) -> Cow<'a, str> {
-        redacted(s, self.places(s))
+        let mut spans = in_pieces(s, |s| self.places(s));
+        spans.extend(asked_for(s, &spans));
+        redacted(s, spans)
     }
 
     /// Where in S those are.  With one, also what an archiver reads as one
@@ -225,7 +227,8 @@ impl Passwords {
     /// with the password's start as `REDACTED` where that is all there is
     /// of it, or an archiver took it for a port or a server.
     pub fn hide_starts<'a>(&self, s: &'a str) -> Cow<'a, str> {
-        let starts = self.0.iter().flat_map(|a| a.starts(s));
+        let starts = |s: &str| self.0.iter().flat_map(|a| a.starts(s)).collect();
+        let starts = in_pieces(s, starts).into_iter();
         redacted(s, starts.filter(|(from, to)| to > from).collect())
     }
 

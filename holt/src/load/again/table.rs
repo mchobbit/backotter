@@ -730,7 +730,7 @@ impl Disks {
         for x in self.files(disk).chars() {
             self.t.file(&format!("/mnt/bko-target/etc/of-{x}"), "x");
         }
-        if self.whole(disk) {
+        if self.whole(disk) || self.has(disk, "[etc]") {
             self.t
                 .file("/mnt/bko-target/etc/fstab", "")
                 .file("/mnt/bko-target/etc/os-release", "ID=debian\n");
@@ -1744,6 +1744,34 @@ fn a_format_over_a_finished_restore_is_gone_on_with() {
             assert_eq!(code, EXIT_OK, "{}", say(&text));
             let booted = ran.iter().any(|c| c.contains("grub-install"));
             assert!(booted && !copied(&ran), "{}", say(&text));
+        }
+    }
+}
+
+/// Another disk's restore, though the session's last, says nothing of this
+/// one, which stopped in its copy, with the files there that tell a restored
+/// tree, or before its boot stage: both are run to their end.
+#[test]
+fn a_restore_of_another_disk_is_not_its_own() {
+    let close = ["--through", "close", "--commit"];
+    for on in [On::Partition, On::Luks] {
+        for (at, far) in [("rustic-bko", PartWay), ("grub-install", Before)] {
+            for json in JSON {
+                let d = Disks::new("again-table-other", on, ["TARGET-1", "TARGET-2"], true);
+                let all = |dev| [&["--erase", dev][..], &close, json].concat();
+                d.stop.set(Some((at, far)));
+                assert_eq!(d.go("vdc", A, &all("/dev/vdc")).0, EXIT_FAILED);
+                d.add("vdc", "[etc]");
+                d.let_go();
+                d.ok("vdb", A, &all("/dev/vdb")).unwrap();
+                let open = ["--only", "open", "--commit"];
+                d.ok("vdc", A, &[&open, json].concat()).unwrap();
+                let (code, text, ran) = d.go("vdc", A, &[&close[..], json].concat());
+                assert_eq!(code, EXIT_OK, "{on:?} {at} {json:?}: {text}");
+                let booted = ran.iter().any(|c| c.contains("grub-install"));
+                let ended = (d.finished("vdc"), booted);
+                assert_eq!(ended, (true, true), "{on:?} {at} {json:?}: {text}");
+            }
         }
     }
 }

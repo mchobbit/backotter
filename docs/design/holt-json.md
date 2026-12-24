@@ -124,7 +124,7 @@ Read from the code, so the protocol is built on what's there.
   old system on its own disk.  `boot` counts by a mark in RUN_DIR
   (`boot.done`), written after the stage's last command and removed as a
   committed boot stage begins (`boot.started` is written then, with the
-  copy marks' text) or a `format` stage ends.
+  copy marks' text, and says whose both are; QA 3) or a `format` stage ends.
   partition, assemble and format are not done while their
   `RUN_DIR/STAGE.unfinished` mark (written as each begins, removed after
   its last command) is this layout's (audit exec-1, exec-3); mount is
@@ -2624,8 +2624,9 @@ the rigs see nothing new.
   is new).
   `RUN_DIR/copied/DISK` for each target (DISK as in layload.md, "The
   marks") is written and removed with it, and names the
-  snapshot on that disk: `restore.started` is the session's only one, and a
-  run onto another disk removes or replaces it (QA 3).
+  snapshot on that disk, and as the copy ends that it is `whole`:
+  `restore.started` is the session's only one, and a run onto another disk
+  removes or replaces it (QA 3).
   The marks are written in text mode as well
   (in RAM), so a JSON run after a text run sees the truth.
 - `restore.done`, with the same text, is written where `boot.done` is:
@@ -2639,7 +2640,8 @@ the rigs see nothing new.
   both marks, so after one the copy always runs again: the safe answer.
 - Text mode's row and skip read the tree, as before, except that while
   `restore.started` is this layout's on these targets and `restore.done`
-  isn't there, the row is partly and `--through` runs the stage again (a
+  isn't there, or a target's `copied/DISK` doesn't say `whole` (QA 3), the
+  row is partly and `--through` runs the stage again (a
   restore stage that failed after the copy left the tree's files: audit
   meta-3, VM M2-T2).  The stage's own read-back reads the tree alone.
   In both modes, with `--repo`, the row is done only with the thin snapshots

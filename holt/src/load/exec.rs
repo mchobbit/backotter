@@ -1860,8 +1860,9 @@ fn run_core(
         // Whose copy the restore stage makes, and whose is there until that
         // has written something.
         let (mut snap, mut there): (Option<String>, Option<String>) = (None, None);
-        let copy_marks =
-            |of: Option<&str>| status::copy_begun_marks(layout, &p.mapping, &p.system, of, sys);
+        let copy_marks = |ended: bool, of: Option<&str>| {
+            status::marks_of_copy(ended, layout, &p.mapping, &p.system, of, sys)
+        };
         if s == Stage::Restore {
             there = status::copied_snapshot(&p.mapping, &p.system, sys).map(|(x, _)| x);
             let unnamed;
@@ -1922,7 +1923,7 @@ fn run_core(
             // The copy begins: not complete until the stage's end (J10).
             let _ = std::fs::remove_file(sys.p(&status::restore_done_marker()));
             forget_copy(sys, &p);
-            if let Err(e) = write_records(sys, &copy_marks(snap.as_deref())) {
+            if let Err(e) = write_records(sys, &copy_marks(false, snap.as_deref())) {
                 if opts.json {
                     log_line(&mut log, &format!("FAILED: {e}"));
                     ev.fail(
@@ -2112,7 +2113,7 @@ fn run_core(
             // A stop is taken between commands.
             if ev.stop_asked() {
                 if !copied {
-                    nothing_copied(sys, &copy_marks(there.as_deref()), &mut log);
+                    nothing_copied(sys, &copy_marks(false, there.as_deref()), &mut log);
                 }
                 part_way(&mut log, again || any_before(i));
                 return stopped(ev, &mut log, out, err);
@@ -2223,7 +2224,7 @@ fn run_core(
                     ev.emit(done(f.facts.status, f.facts.signal));
                     log_line(&mut log, &format!("FAILED: {}", f.text));
                     if !copied {
-                        nothing_copied(sys, &copy_marks(there.as_deref()), &mut log);
+                        nothing_copied(sys, &copy_marks(false, there.as_deref()), &mut log);
                     }
                     part_way(&mut log, again || any_before(i));
                     // Text mode's stop by a signal (`term_stop`).
@@ -2564,8 +2565,7 @@ fn run_core(
         // snapshots' flags, thin_restore, the atimes' capture all come
         // after the archiver) and its read-back (J10).
         if s == Stage::Restore {
-            let done = status::copy_mark_text(layout, &p.mapping, snap.as_deref());
-            if let Err(e) = write_mark(sys, &status::restore_done_marker(), &done) {
+            if let Err(e) = write_records(sys, &copy_marks(true, snap.as_deref())) {
                 if opts.json {
                     log_line(&mut log, &format!("FAILED: {e}"));
                     ev.fail(
@@ -8359,6 +8359,11 @@ mod tests {
             "after the failed boot stage status asks for the mount stage again: mount {}: {why}",
             st_word(state)
         );
+        // (Another disk's boot stage says nothing of these.)
+        let began = status::boot_started_marker();
+        let is = s.read(&began).unwrap();
+        t.file(&began, is.replace(" vdb\n", " vdc\n"));
+        assert_eq!(mount_row().0, State::Partly);
     }
 
     /// Audit r2rerun-3: format mounts a btrfs top level at

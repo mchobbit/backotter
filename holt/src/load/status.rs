@@ -79,6 +79,20 @@ pub fn boot_started_marker() -> String {
     format!("{RUN_DIR}/boot.started")
 }
 
+/// Whether the session's last boot stage was this layout's on these targets,
+/// which boot.started tells (boot.done alone, an older bko-holt's, doesn't).
+fn boot_began_here(layout: &Layout, mapping: &target::Mapping, sys: &Sys) -> bool {
+    match sys.read(&boot_started_marker()) {
+        Some(t) => t == restore_mark_text(layout, mapping),
+        None => sys.exists(&boot_marker()),
+    }
+}
+
+/// `boot_began_here`, and it ended.
+fn boot_done_here(layout: &Layout, mapping: &target::Mapping, sys: &Sys) -> bool {
+    sys.exists(&boot_marker()) && boot_began_here(layout, mapping, sys)
+}
+
 /// What the boot stage keeps in `RUN_DIR` of the restored tree for its own
 /// run and puts back at its end: LVM's devices directory and its parent's
 /// mtime (commands.rs, `boot`), with their .new names while they're made.
@@ -229,9 +243,10 @@ pub(crate) fn partition_unfinished_on(
 }
 
 /// `disk_marks` written as a copy begins, with the snapshot it is of
-/// (`SNAPSHOT_LINE`), and gone as restore.started is, but only from the
-/// disks made anew: that one is the session's last copy's alone, which may
-/// be onto other disks (`copied_onto`).
+/// (`SNAPSHOT_LINE`), and again as it ends (`WHOLE`), and gone as
+/// restore.started is, but only from the disks made anew: that one is the
+/// session's last copy's alone, which may be onto other disks
+/// (`copied_onto`).
 pub(crate) const COPIED: &str = "copied";
 
 /// A line of a disk's mark: another disk was there with its size, serial and
@@ -526,6 +541,9 @@ pub fn restore_mark_text(layout: &Layout, mapping: &target::Mapping) -> String {
 /// bko-holt's marks have none.
 const SNAPSHOT_LINE: &str = "snapshot ";
 
+/// `COPIED`'s last line once the copy is whole.
+const WHOLE: &str = "whole";
+
 /// What restore.started and restore.done hold: `restore_mark_text`, and
 /// SNAP, which snapshot the disks are filled from (`other_snapshot`).
 pub fn copy_mark_text(layout: &Layout, mapping: &target::Mapping, snap: Option<&str>) -> String {
@@ -533,20 +551,34 @@ pub fn copy_mark_text(layout: &Layout, mapping: &target::Mapping, snap: Option<&
     snap.map_or_else(|| mark.clone(), |s| format!("{mark}{SNAPSHOT_LINE}{s}\n"))
 }
 
-/// What a copy of SNAP writes as it begins: restore.started, and each
-/// target's `COPIED`.
-pub(crate) fn copy_begun_marks(
+/// What a copy of SNAP writes as it begins, or ends (ENDED): restore.started
+/// or restore.done, and each target's `COPIED`.
+pub(crate) fn marks_of_copy(
+    ended: bool,
     layout: &Layout,
     mapping: &target::Mapping,
     system: &target::System,
     snap: Option<&str>,
     sys: &Sys,
 ) -> Vec<(String, String)> {
-    let of = snap.map_or_else(String::new, |s| format!("{SNAPSHOT_LINE}{s}\n"));
+    let mut of = snap.map_or_else(String::new, |s| format!("{SNAPSHOT_LINE}{s}\n"));
+    let mut path = restore_started_marker();
+    if ended {
+        of += &format!("{WHOLE}\n");
+        path = restore_done_marker();
+    }
     let mut marks = disk_marks(COPIED, &of, mapping, system, sys);
-    let started = copy_mark_text(layout, mapping, snap);
-    marks.insert(0, (restore_started_marker(), started));
+    marks.insert(0, (path, copy_mark_text(layout, mapping, snap)));
     marks
+}
+
+/// Whether a copy onto one of these targets began in this session and didn't
+/// end, whichever disk the session's last was onto.
+fn copy_stopped(mapping: &target::Mapping, system: &target::System, sys: &Sys) -> bool {
+    let mut targets = mapping.pairs.iter().filter_map(|(_, t)| system.disk(t));
+    targets.any(|t| {
+        disk_says(COPIED, t, system, sys).is_some_and(|(x, _)| !x.lines().any(|l| l == WHOLE))
+    })
 }
 
 /// Whether the copy mark at PATH is this layout's on these targets,
@@ -1213,7 +1245,7 @@ pub(crate) fn read_as<'a>(
         &unmounted_all,
         &opts.target,
         be_dir,
-        bes_apart || sys.exists(&boot_marker()) || sys.exists(&boot_started_marker()),
+        bes_apart || boot_began_here(layout, &mapping, sys),
     );
     let total = built
         .mount_points
@@ -1272,7 +1304,7 @@ pub(crate) fn read_as<'a>(
         };
     // Not from the tree: a backup of a machine restored before holds that
     // restore's /var/log/bko-holt, so the log there says nothing about this one.
-    let booted = tree_up && sys.exists(&boot_marker());
+    let booted = tree_up && boot_done_here(layout, &mapping, sys);
     let unseen = if tree_up {
         ""
     } else {
@@ -1310,8 +1342,9 @@ pub(crate) fn read_as<'a>(
         ));
     } else if copy_marks
         && restored
-        && copy_marked(&restore_started_marker(), layout, &mapping, sys)
-        && !restore_complete(layout, &mapping, &system, opts, sys)
+        && (copy_stopped(&mapping, &system, sys)
+            || copy_marked(&restore_started_marker(), layout, &mapping, sys)
+                && !restore_complete(layout, &mapping, &system, opts, sys))
     {
         out.push((
             Stage::Restore,
@@ -1598,7 +1631,7 @@ fn restore_left_unfinished(
     let mark = restore_mark_text(layout, mapping);
     let here = |path: String| sys.read(&path).is_some_and(|t| t == mark);
     let complete = restore_complete(layout, mapping, system, opts, sys);
-    let booted = sys.exists(&boot_marker())
+    let booted = boot_done_here(layout, mapping, sys)
         || rows
             .iter()
             .any(|r| r.0 == Stage::Boot && r.1 == State::Nothing);
@@ -1940,7 +1973,7 @@ fn status_doc(given: &Layout, opts: &Options, sys: &Sys) -> Value {
         .filter(|(d, t)| target::load_wrote(layout, d, t, sys))
         .map(|(_, t)| t.b.name.as_str())
         .collect();
-    let booted = sys.exists(&boot_marker());
+    let booted = boot_done_here(layout, &r.mapping, sys);
     let started = restore_started_here(layout, sys);
     let complete = restore_complete(layout, &r.mapping, &r.system, opts, sys);
     // This session's copy complete and its boot run (both marks; a

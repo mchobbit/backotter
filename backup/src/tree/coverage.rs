@@ -555,6 +555,22 @@ pub(super) fn with_open(devs: &[Dev], mut out: BTreeSet<String>) -> BTreeSet<Str
     }
 }
 
+/// The names of SOME, and of all that they are on.
+pub(super) fn beneath<'a>(
+    devs: &'a [Dev],
+    some: impl Iterator<Item = &'a Dev>,
+) -> BTreeSet<&'a str> {
+    let mut out = BTreeSet::new();
+    let mut next: Vec<&str> = some.map(|d| d.name.as_str()).collect();
+    while let Some(name) = next.pop() {
+        if out.insert(name) {
+            let on = devs.iter().filter(|d| d.name == name).flat_map(|d| &d.on);
+            next.extend(on.map(String::as_str));
+        }
+    }
+    out
+}
+
 /// Whether D is only there while something of `LEFT_OUT` is open: all it is
 /// on is of that.
 fn gone_without(d: &Dev, left_out: &BTreeSet<String>) -> bool {
@@ -779,7 +795,7 @@ fn uncovered(d: &Dev, devs: &[Dev], why: String, todo: &str, r: &mut Refusals) {
             Some("geli" | "DM_verity_hash" | "bcache")
         )
     {
-        r.uncovered_unasked(why, todo, way_out);
+        r.uncovered_unasked(std::slice::from_ref(&d.name), why, todo, way_out);
     } else {
         r.uncovered("uncovered", why, todo, way_out);
     }
@@ -951,6 +967,7 @@ pub fn unrecognised(
             continue;
         }
         r.uncovered_unasked(
+            std::slice::from_ref(&d.name),
             format!(
                 "{} holds nothing bko-holt recognises and nothing mounts it, so what may be on it wouldn't be in the backup and a restore would make it empty",
                 shown(d)
@@ -1013,6 +1030,7 @@ pub fn pools(
             e.get_str("file").filter(|f| of && system_mount(f))
         });
         r.uncovered_unasked(
+            &p.on,
             format!(
                 "{what} isn't imported, so nothing in it is in the backup and a restore wouldn't bring it back"
             ),
@@ -1204,7 +1222,7 @@ pub fn target(devs: &[Dev], setup: &Setup<'_>, r: &mut Refusals) {
             d.name
         );
         if d.unasked {
-            r.add_unasked("target_recorded", why);
+            r.add_unasked(std::slice::from_ref(&d.name), "target_recorded", why);
         } else {
             r.add("target_recorded", why);
         }

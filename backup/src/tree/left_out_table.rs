@@ -37,12 +37,12 @@ AAsssssssAAAssssssns.s LV
 AAAAAssssAAAAAsAAAnA.. open LUKS
 AAAAAAAssAAAAAsAAAnA.. ZFS volume
 AAAAAAAAbAAAAAAAAAnA.. ZFS volume's partition
-ssss----bs-AsssssAsns- multipath disk
-AAAAAAAAbAAAAAsAAAnAs. multipath partition
-ssss----bs-AsssssAsns- dmraid disk
-AAAAAAAAbAAAAAsAAAnAs. dmraid partition
---AAsssss--s--s--s-sss firmware RAID
-AAAAAAAAAAAsAAAAAAAAss firmware RAID's partition
+ssss----bs-Asssss-s-s- multipath disk
+--------b-----s-----s. multipath partition
+ssss----bs-Asssss-s-s- dmraid disk
+--------b-----s-----s. dmraid partition
+----sssss--s--s--s-sss firmware RAID
+-----------s--------ss firmware RAID's partition
 ";
 
 const MIB: usize = 1 << 20;

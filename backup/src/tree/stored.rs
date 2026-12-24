@@ -10,9 +10,9 @@
 //! rescue stick's load may be older than this tool, so the layout itself
 //! must be right.
 
-use super::coverage::{self, Dev, Out};
+use super::coverage::{self, Out};
 use super::sources::{LabelPool, label_pools, pool_of};
-use super::{Setup, left_out_by, restorable};
+use super::{Setup, judge, left_out_by, restorable};
 use crate::config::Config;
 use bko_holt::json::Value;
 use std::collections::BTreeSet;
@@ -65,9 +65,14 @@ fn taken(c: &Value) -> bool {
 }
 
 /// `stored` for a run on a machine whose setup wrote CONFIG, of LAYOUT as the
-/// run judges it (`blank::marked`), without those marks.
+/// run judges it (`blank::marked`), without those marks.  What the run of a
+/// setup from before `Config::asked_all` only says (`plan_run`; any other is
+/// refused for it) is marked `left_out` too.
 pub fn of_run(layout: &Value, config: &Config) -> Value {
-    let mut l = stored(layout, &Setup::with(config, &left_out_by(config)));
+    let left_out = left_out_by(config);
+    let setup = Setup::with(config, &left_out);
+    let said = judge(layout, &setup).map(|(_, r)| r.unasked_on);
+    let mut l = kept(layout, &setup, &said.unwrap_or_default());
     if let Value::Obj(top) = &mut l {
         top.retain(|(k, _)| k != "blank");
     }
@@ -84,12 +89,21 @@ pub fn of_run(layout: &Value, config: &Config) -> Value {
 /// RAID shows of it aren't there: the device holds nothing but the mark,
 /// which says what it held.  Nor is a closed volume group that load can't
 /// make.  A volume that every run says, as setup has no name to leave it out
-/// by, is marked too, and has no partition table (`coverage::unnamed`); so
-/// are a dataset and an old pool that setup doesn't ask about
-/// (`coverage::only_said`, `old_pool`).
+/// by, is marked too (`coverage::unnamed`); so are a dataset and an old pool
+/// that setup doesn't ask about (`coverage::only_said`, `old_pool`).  A disk
+/// with something left out on it, and nothing mounted, has no partition
+/// table if the dump has no partitions for it, as of one that firmware RAID
+/// or a multipath mapping has, or of a file system whose boot sector looks
+/// like an MBR: load would stop at a table without partitions, the targets
+/// wiped.  It is in `left_out_table`, by which load knows the disk.
 /// `storage.topology`, a text for people, stays the dump's.
-#[allow(clippy::too_many_lines, reason = "the layout, list by list")]
 pub fn stored(layout: &Value, setup: &Setup<'_>) -> Value {
+    kept(layout, setup, &BTreeSet::new())
+}
+
+/// `stored`, with the devices SAID, which a run only says, marked too.
+#[allow(clippy::too_many_lines, reason = "the layout, list by list")]
+fn kept(layout: &Value, setup: &Setup<'_>, said: &BTreeSet<String>) -> Value {
     let devs = coverage::devices(layout);
     let out = Out::of(layout, &devs, setup);
     let gone: BTreeSet<&str> = devs
@@ -127,9 +141,10 @@ pub fn stored(layout: &Value, setup: &Setup<'_>) -> Value {
     drop_from(&mut l, &["boot", "esps"], &|e| {
         left(e.get_str("device")) && e.get_str("mounted_at").is_some()
     });
-    let unnamed: Vec<&Dev> = devs
+    let unnamed: BTreeSet<&str> = devs
         .iter()
         .filter(|d| coverage::unnamed(d, &devs))
+        .map(|d| d.name.as_str())
         .collect();
     let pools = label_pools(layout);
     let old: BTreeSet<&str> = devs
@@ -137,28 +152,32 @@ pub fn stored(layout: &Value, setup: &Setup<'_>) -> Value {
         .filter(|d| coverage::old_pool(d, &pools))
         .map(|d| d.name.as_str())
         .collect();
+    let marked =
+        |d: &str| unnamed.contains(d) || old.contains(d) || said.contains(d) || left(Some(d));
+    let stays = devs.iter().filter(|d| d.mounted && !marked(&d.name));
+    let stays = coverage::beneath(&devs, stays);
+    let lost = coverage::beneath(&devs, devs.iter().filter(|d| marked(&d.name)));
     let shut = |d: &mut Value| {
-        let name = d.get_str("name");
-        if let Some(u) = unnamed.iter().find(|u| Some(u.name.as_str()) == name) {
-            if d.get("partition_table").is_some() {
-                d.put("partition_table", Value::Null);
-            }
-            // (Load leaves a disk with nothing on it alone.)
-            if !u.disk {
-                d.put("left_out", Value::from(true));
-            }
-        }
-        if d.get_str("name").is_some_and(|d| old.contains(d)) {
+        let Some(name) = d.get_str("name").map(str::to_string) else {
+            return;
+        };
+        if marked(&name) {
             d.put("left_out", Value::from(true));
         }
-        if left(d.get_str("name")) {
-            d.put("left_out", Value::from(true));
-            if d.get_str("name").is_some_and(|d| bare.contains(d)) {
+        if left(Some(&name)) {
+            if bare.contains(name.as_str()) {
                 hide(d);
             }
             drop_from(d, &["mounted_at"], &|_| true);
         }
         drop_from(d, &["holders"], &|h| gone(h.as_str()));
+        let table = d.get("partition_table").filter(|t| !t.is_null()).cloned();
+        let unseen = d.arr_at(&["partitions"]).is_empty();
+        let out = lost.contains(name.as_str()) && !stays.contains(name.as_str());
+        if let (Some(table), true) = (table, unseen && out) {
+            d.put("partition_table", Value::Null);
+            d.put("left_out_table", table);
+        }
     };
     for at in DEVICES.map(|k| ["storage", k]) {
         drop_from(&mut l, &at, &|d| gone(d.get_str("name")));
@@ -1008,6 +1027,64 @@ mod tests {
         }
     }
 
+    /// QA 22: a disk of a multipath mapping has a table, and no partitions in
+    /// the dump.  With one left out it keeps that table only where another is
+    /// mounted; a disk with partitions keeps its own, also with an old
+    /// signature of what was left out.
+    #[test]
+    fn a_table_without_partitions() {
+        let table = r#""partition_table": {"type": "dos", "disk_signature": "5eed0001"}"#;
+        let with_table = |d: String| d.replace(r#""partition_table": null"#, table);
+        let ntfs = fs("ntfs", "01D8");
+        let sdc21 = part(21, "0x07", &ntfs, "").replace("vda", "sdc");
+        let disk = |name: &str, on: &str, content: &str, parts: &str| {
+            let d = with_table(stacked(name, "/dev/x", "", on, content));
+            let parts = format!(r#""partitions": [{parts}]"#);
+            let d = d.replace(r#""kind": "sd""#, r#""kind": "disk""#);
+            (DISKS, d.replace(r#""partitions": []"#, &parts))
+        };
+        let of =
+            |name: &str, content: &str| stacked(name, "/dev/mapper/x", r#""dm-90""#, "", content);
+        let srv = of("dm-92", &fs("ext4", "e-1"));
+        let left_out = [LeftOut {
+            id: LeftOutId::Uuid("01D8".into()),
+            path: None,
+        }];
+        let setup = Setup {
+            left_out: &left_out,
+            target_uuid: None,
+        };
+        for (srv, stays) in [(at(&srv, "/srv"), true), (srv, false)] {
+            let l = with(
+                &[
+                    disk("sdb", r#""dm-90""#, "null", ""),
+                    disk("sdc", "", &ntfs, &sdc21),
+                    (
+                        DM,
+                        with_table(stacked(
+                            "dm-90",
+                            "/dev/mapper/m",
+                            r#""sdb""#,
+                            r#""dm-91", "dm-92""#,
+                            "null",
+                        )),
+                    ),
+                    (DM, of("dm-91", &ntfs)),
+                    (DM, srv),
+                ],
+                &[],
+            );
+            let kept = stored(&l, &setup);
+            let has = |k: &str| {
+                let disks = kept.arr_at(DISKS)[1..].iter();
+                let set = |d: &Value| d.get(k).is_some_and(|t| !t.is_null());
+                disks.map(set).collect::<Vec<_>>()
+            };
+            assert_eq!(has("partition_table"), [stays, true]);
+            assert_eq!(has("left_out_table"), [!stays, false]);
+        }
+    }
+
     /// A LUKS container or an array left out closed that the system has since
     /// been given (an LV, a btrfs or a pool reaches over it): no restore could
     /// make that again without it, so the layout keeps it.
@@ -1241,8 +1318,8 @@ mod tests {
     }
 
     /// The dump of a machine with Linux on sda and Intel's RAID on sdb and
-    /// sdc, a mirror whose volume md126 holds DATA, with a partition when it
-    /// has a table; MOUNTS and FSTAB have more than `/`.
+    /// sdc, a mirror whose volume md126 holds DATA, with the partitions that
+    /// its table has, if any; MOUNTS and FSTAB have more than `/`.
     fn intel_raid(data: &[u8], mounts: &str, fstab: &str) -> Value {
         let linux = disk(0x83, &ext4());
         let t = Tree::new("bkob-stored-raid");
@@ -1261,8 +1338,15 @@ mod tests {
             .file("/sys/block/md127/md/level", "\n")
             .file("/sys/block/md127/md/array_state", "inactive\n");
         t.disk("md126", "9:126", data, 512);
-        if data[450] != 0 {
-            t.partition("md126", "md126p1", "259:0", 1, 2048, 12288, data);
+        for n in 0..2 {
+            let entry = &data[446 + 16 * n..][..16];
+            let sectors = |at: usize| u32::from_le_bytes(entry[at..at + 4].try_into().unwrap());
+            if entry[4] != 0 {
+                let (name, devno) = (format!("md126p{}", n + 1), format!("259:{n}"));
+                let (start, len) = (sectors(8).into(), sectors(12).into());
+                let number = u32::try_from(n).unwrap() + 1;
+                t.partition("md126", &name, &devno, number, start, len, data);
+            }
         }
         t.file("/sys/block/md126/md/level", "raid1\n")
             .file("/sys/block/md126/md/raid_disks", "2\n")
@@ -1289,7 +1373,9 @@ mod tests {
 
     /// QA 22: load can't make Intel's RAID, so it stopped setup, and no
     /// backup was possible.  It goes out with what is on it, once all of that
-    /// was left out: the restore asks about its disks and leaves them empty.
+    /// was left out: the restore leaves its disks alone, and asks before it
+    /// erases one for another.  A partition table of theirs would stop it:
+    /// the dump has no partitions for it.
     #[test]
     fn firmware_raid_can_be_left_out() {
         let mut data = disk(0x07, &ntfs());
@@ -1322,15 +1408,21 @@ mod tests {
             let kept = stored(&l, &setup);
             assert_eq!(kept.arr_at(&["storage", "md_arrays"]), []);
             assert_eq!(marked(&mut kept.clone()), ["sdb", "sdc"]);
+            let given = Layout::from_json(kept.clone()).unwrap();
+            let used: Vec<&str> = given
+                .disks
+                .iter()
+                .filter(|d| d.used)
+                .map(|d| &*d.name)
+                .collect();
+            assert_eq!(used, ["sda"]);
             let here = Tree::new("bkob-stored-raid-here");
             here.debian13();
             here.disk("vda", "8:0", &disk(0x83, &ext4()), 512)
                 .disk("vdb", "8:16", data, 512)
                 .disk("vdc", "8:32", data, 512);
-            let args = "l.json --map sda=vda --map sdb=vdb --map sdc=vdc --erase /dev/vda --erase /dev/vdb --erase /dev/vdc";
-            assert_eq!(only_copies(&kept, &here, args), ["sdb", "sdc"]);
-            let args = format!("{args} --accept-empty sdb --accept-empty sdc");
-            assert_eq!(only_copies(&kept, &here, &args), Vec::<String>::new());
+            let args = "l.json --map sda=vda --erase /dev/vda";
+            assert_eq!(only_copies(&kept, &here, args), Vec::<String>::new());
         }
         // What the system has on it stays, and setup stops on it.
         let l = intel_raid(
@@ -1345,6 +1437,42 @@ mod tests {
                 && !t.contains("leave it out"),
             "{t}"
         );
+    }
+
+    /// QA 22: firmware RAID goes out only with all that is on it: with one
+    /// partition left out it stays, whatever the other holds, but zeros.
+    #[test]
+    fn firmware_raid_with_something_that_stays() {
+        let left_out = [LeftOut {
+            id: LeftOutId::Uuid(NTFS.into()),
+            path: None,
+        }];
+        let setup = Setup {
+            left_out: &left_out,
+            target_uuid: None,
+        };
+        let mounted = "24 22 259:1 / /srv rw,relatime shared:3 - ext4 /dev/md126p2 rw\n";
+        for (what, second, mounts, stays) in [
+            ("mounted", ext4(), mounted, true),
+            ("a file system", ext4(), "", true),
+            ("not recognised", vec![1; 512], "", true),
+            ("zeros", vec![], "", false),
+        ] {
+            let mut data = disk(0x07, &ntfs());
+            data[440] = 2;
+            // The first ends where the second begins.
+            data[446 + 12..446 + 16].copy_from_slice(&8192u32.to_le_bytes());
+            data[462 + 4] = 0x83;
+            data[462 + 8..462 + 12].copy_from_slice(&10240u32.to_le_bytes());
+            data[462 + 12..462 + 16].copy_from_slice(&4096u32.to_le_bytes());
+            data[5 * MIB..5 * MIB + second.len()].copy_from_slice(&second);
+            let l = intel_raid(&data, mounts, "");
+            let l = super::super::blank::marked(l, &mut |_| second.is_empty());
+            let out = coverage::left_out(&coverage::devices(&l), &setup);
+            assert_eq!(out.contains("md126"), !stays, "{what}: {out:?}");
+            let kept = stored(&l, &setup);
+            assert_eq!(!kept.arr_at(MD).is_empty(), stays, "{what}");
+        }
     }
 
     /// QA 9+22: a mirror's disks hold what is on it, so the dump keeps the

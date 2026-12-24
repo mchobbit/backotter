@@ -242,6 +242,8 @@ pub struct Refusals {
     pub items: Vec<Item>,
     /// The texts of those no run was refused for before `Config::asked_all`.
     pub unasked: Vec<String>,
+    /// The devices, by kernel name, that these are about.
+    pub unasked_on: std::collections::BTreeSet<String>,
 }
 
 /// Something on a recorded disk that no backup would have, and that setup
@@ -315,19 +317,27 @@ impl Refusals {
         }
     }
 
-    /// `uncovered`, of what a setup from before `Config::asked_all` never
-    /// asked about: its runs only say it (`plan_run`).
-    pub fn uncovered_unasked(&mut self, why: String, todo: &str, way_out: Result<LeftOut, String>) {
-        self.since(|r| r.uncovered("uncovered", why, todo, way_out));
+    /// `uncovered`, of what is on devices ON, which a setup from before
+    /// `Config::asked_all` never asked about: its runs only say it
+    /// (`plan_run`).
+    pub fn uncovered_unasked(
+        &mut self,
+        on: &[String],
+        why: String,
+        todo: &str,
+        way_out: Result<LeftOut, String>,
+    ) {
+        self.since(on, |r| r.uncovered("uncovered", why, todo, way_out));
     }
 
     /// `add`, of the same.
-    pub fn add_unasked(&mut self, code: &'static str, text: String) {
-        self.since(|r| r.add(code, text));
+    pub fn add_unasked(&mut self, on: &[String], code: &'static str, text: String) {
+        self.since(on, |r| r.add(code, text));
     }
 
     /// REFUSE, what it adds put in `unasked` too.
-    fn since(&mut self, refuse: impl FnOnce(&mut Self)) {
+    fn since(&mut self, on: &[String], refuse: impl FnOnce(&mut Self)) {
+        self.unasked_on.extend(on.iter().cloned());
         let n = self.list.len();
         refuse(self);
         let new = self.list[n..].iter().map(|(_, t)| t.clone());
@@ -527,7 +537,9 @@ fn drop_left_out(
         }
         let what = format!("{} ({} {})", e.path, e.fstype, e.source);
         if out.in_use(&e.path) {
+            // (Its device is left out.)
             r.add_unasked(
+                &[],
                 "uncovered",
                 format!(
                     "{what} is in what setup left out, but the system uses it now: run setup again, to back it up"
@@ -1370,8 +1382,11 @@ pub(crate) mod tests {
     /// The devices of L that the kept layout of a run on it marks as left
     /// out, with nothing left out by setup.
     fn marked(l: &Value) -> Vec<String> {
-        let kept = stored::stored(l, &NONE);
-        let devs = coverage::each(&kept).into_iter();
+        marked_in(&stored::stored(l, &NONE))
+    }
+
+    fn marked_in(kept: &Value) -> Vec<String> {
+        let devs = coverage::each(kept).into_iter();
         devs.filter(|(d, _)| d.get("left_out") == Some(&Value::Bool(true)))
             .filter_map(|(d, _)| d.get_str("name").map(str::to_string))
             .collect()
@@ -1470,8 +1485,7 @@ pub(crate) mod tests {
             assert_eq!(plan(&l, &NONE).unwrap().said, [said], "{dev}");
             let name = bko_holt::json::parse(&dev).unwrap();
             let name = name.str_at(&["0", "name"]).unwrap();
-            let asked: &[&str] = if name == "vdz" { &[] } else { &[name] };
-            assert_eq!(marked(&l), asked);
+            assert_eq!(marked(&l), [name]);
             let kept = stored::stored(&l, &NONE);
             let mut devs = coverage::each(&kept).into_iter();
             let (d, _) = devs.find(|(d, _)| d.get_str("name") == Some(name)).unwrap();
@@ -1940,6 +1954,11 @@ pub(crate) mod tests {
             );
         }
         assert_eq!(again.len(), 2, "{again:?}");
+        // The restore asks about both.  (A look at them adds nothing.)
+        let kept = stored::of_run(&l, &before);
+        assert_eq!(marked_in(&kept), ["vda21", "vda22"]);
+        let looked = blank::marked(l.clone(), &mut |_| false);
+        assert_eq!(stored::of_run(&looked, &before), kept);
         let s = plan_run(&l, &since).unwrap_err();
         assert_eq!((s.exit, s.code), (Exit::Refused, "uncovered"));
         assert_eq!(s.text.lines().count(), 2, "{}", s.text);
@@ -2023,6 +2042,7 @@ pub(crate) mod tests {
                     ) && again[0].contains(&what),
                     "{what}: {again:?}"
                 );
+                assert_eq!(marked_in(&stored::of_run(&l, &before)), [dev], "{what}");
             }
         }
     }

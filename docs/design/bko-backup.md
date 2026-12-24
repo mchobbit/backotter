@@ -570,8 +570,9 @@ root).*  Where this section left it open:
   make on it (GELI, bcache, that XFS) or that bko-holt doesn't recognise,
   by the names above; a closed volume group with such an LV or a disk
   missing, by its physical volumes; firmware RAID with its disks, once all
-  there is on it is left out.  The restore asks whether it may come back
-  empty.  Only said when a mounted file system is on a removable or USB
+  there is on it is left out.  The restore asks before it erases any of
+  that, and leaves those disks of firmware RAID alone unless they are given
+  a target.  Only said when a mounted file system is on a removable or USB
   disk as well as on a recorded one: such a disk can't be recorded.
   Setup's dump keeps no LUKS2 headers, so a volume whose kept header load
   refuses (dm-integrity) is said by the runs only.
@@ -2146,11 +2147,17 @@ listed in the test (`machine.dmi`, `os.secure_boot`,
   file system it finds as dumped, and about one bko-holt doesn't recognise
   that was mounted at the run, whose mount stays in the layout for that).
   A left-out dataset has it too, and so has what every run says and setup
-  has no question for: a volume with nothing recognised on it, which has no
-  name to be left out by (it and such a disk have no `partition_table`
+  has no question for: a volume or a disk with nothing recognised on it,
+  which has no name to be left out by (it has no `partition_table`
   there), a destroyed pool, one with the name of an imported one, and the
   datasets and ZFS volumes that are only said (Run step 4), but for a
-  dataset with nothing in it.
+  dataset with nothing in it; and all that the runs of a setup from before
+  `asked_all` only say.  A disk with something left out on it and nothing
+  mounted has its `partition_table` in `left_out_table` instead when the
+  dump has no partitions for it (firmware RAID or a multipath mapping has
+  them, or it is a file system's boot sector that ends as an MBR does):
+  load makes nothing there, where it would stop at a table without
+  partitions with the targets wiped.
   A left-out pool is none there (so no
   `zfs_not_imported`): its devices hold nothing (`content` null), and
   their mark is what they held.  So does what else load can't make (GELI,

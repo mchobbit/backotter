@@ -16,6 +16,7 @@ use crate::testutil::Tree;
 use std::cell::{Cell, RefCell};
 use std::rc::Rc;
 
+mod mirror;
 mod table;
 
 /// Two backups of the machine.
@@ -117,6 +118,17 @@ fn opts(snap: &str, a: &[&str]) -> Options {
         Parsed::Run(o) => o,
         Parsed::Help => unreachable!(),
     }
+}
+
+/// The bytes of a disk that C, a dd of zeros, writes.
+fn zeroed(c: &super::commands::Cmd) -> std::ops::Range<u64> {
+    let n = |k: &str| {
+        let x = c.argv.iter().find_map(|x| x.strip_prefix(k))?;
+        let (x, by) = x.strip_suffix('M').map_or((x, 1), |x| (x, 1 << 20));
+        Some(x.parse::<u64>().unwrap() * by)
+    };
+    let (bs, seek) = (n("bs=").unwrap(), n("seek=").unwrap_or(0));
+    seek * bs..(seek + n("count=").unwrap()) * bs
 }
 
 /// What the archiver says when asked which snapshot a word names, or why it
@@ -336,14 +348,7 @@ impl Rescue {
                 }
             }
             "dd" if w.contains("if=/dev/zero of=/dev/vdb ") => {
-                let n = |k: &str| {
-                    let x = c.argv.iter().find_map(|x| x.strip_prefix(k))?;
-                    let (x, by) = x.strip_suffix('M').map_or((x, 1), |x| (x, 1 << 20));
-                    Some(x.parse::<u64>().unwrap() * by)
-                };
-                let (bs, seek) = (n("bs=").unwrap(), n("seek=").unwrap_or(0));
-                let zeroed = seek * bs..(seek + n("count=").unwrap()) * bs;
-                if zeroed.contains(&(self.root_at + 0x10000)) {
+                if zeroed(c).contains(&(self.root_at + 0x10000)) {
                     self.root.borrow_mut().clear();
                 }
             }

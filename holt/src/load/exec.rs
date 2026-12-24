@@ -63,10 +63,8 @@ fn run_cmd(c: &Cmd, log: &mut Option<std::fs::File>, sys: &Sys) -> Result<Vec<St
     if c.is_note() {
         return Ok(Vec::new());
     }
-    if let Some((dev, content)) = &c.check {
-        super::readback::check(sys, dev, content)?;
-        log_line(log, &format!("{dev}: read back as the source's"));
-        return Ok(Vec::new());
+    if c.check.is_some() {
+        return read_back(c, log, sys);
     }
     if let Some(path) = &c.write {
         return write_file(path, c.stdin.as_deref().unwrap_or(""), c.private).map(|()| Vec::new());
@@ -142,6 +140,24 @@ fn run_cmd(c: &Cmd, log: &mut Option<std::fs::File>, sys: &Sys) -> Result<Vec<St
         let err = err_redacted(&out.stderr);
         Err(failed_text(c, &c.argv[0], &out.status, &err, &stderr_tail(&err)))
     }
+}
+
+/// The read-back C, and its warning, where a failure of C is only that.
+pub(super) fn read_back(
+    c: &Cmd,
+    log: &mut Option<std::fs::File>,
+    sys: &Sys,
+) -> Result<Vec<String>, String> {
+    let Some((dev, content)) = &c.check else {
+        return Ok(Vec::new());
+    };
+    let (said, warnings) = match super::readback::check(sys, dev, content) {
+        Ok(()) => (format!("{dev}: read back as the source's"), Vec::new()),
+        Err(e) if c.warns => (format!("warning: {e}"), vec![format!("warning: {e}")]),
+        Err(e) => return Err(e),
+    };
+    log_line(log, &said);
+    Ok(warnings)
 }
 
 /// How long a command given text mode's SIGTERM or SIGHUP may take to end
@@ -636,10 +652,10 @@ fn run_cmd_json_out(
     if c.is_note() {
         return Ok((Vec::new(), Printed::default()));
     }
-    if let Some((dev, content)) = &c.check {
-        super::readback::check(sys, dev, content).map_err(StepFail::of_text)?;
-        log_line(log, &format!("{dev}: read back as the source's"));
-        return Ok((Vec::new(), Printed::default()));
+    if c.check.is_some() {
+        return read_back(c, log, sys)
+            .map(|w| (w, Printed::default()))
+            .map_err(StepFail::of_text);
     }
     if let Some(path) = &c.write {
         return write_file(path, c.stdin.as_deref().unwrap_or(""), c.private)

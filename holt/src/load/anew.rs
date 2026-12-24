@@ -16,16 +16,17 @@ use super::plan::WouldRun;
 use super::status::{self, disk_says};
 use super::target::{self, Mapping, System};
 use super::{Options, Stage};
-use crate::bytes::{ByteSource, FileSource, Sha256};
+use crate::bytes::{ByteSource, FileSource, OffsetSource, Sha256};
 use crate::json::Value;
 use crate::other::Family;
+use crate::probe::md::{self, State};
 use crate::sys::Sys;
 use std::collections::{BTreeMap, BTreeSet};
 use std::path::{Path, PathBuf};
 
 /// The marks (`status::disk_marks`) of what load left on each target, one
 /// content a line: `OLDER` than this session's partition stage, `MADE` by
-/// load, or `BEGUN`.  Once a stage from mount on has ended well only the
+/// load, `BEGUN` or `HELD`.  Once a stage from mount on has ended well only the
 /// disk's own line stays: what is there is in use, whoever made it.  None on
 /// a disk this session's load made nothing on.  (In `RUN_DIR`: a reboot
 /// forgets them.)
@@ -36,6 +37,11 @@ const MADE: &str = "made";
 /// An array, container or volume group that an assemble stage had made when
 /// it stopped.
 const BEGUN: &str = "begun";
+/// A member of an array that an assemble stage had made anew when it ended or
+/// stopped, of members that weren't `whole_arrays`'.  Which of a mirror's
+/// halves is read is chance, so no SHA-256 of a file system on it says
+/// whether that is older: it is while the members hold what they held.
+const HELD: &str = "held";
 /// Another line of theirs: no format stage has ended since the partition
 /// stage.
 const DUE: &str = "due";
@@ -57,6 +63,7 @@ pub(crate) struct Left {
     /// None once assemble has ended or format begins: what is in a container
     /// from then on may be too far into it for `CONTAINER_HEAD` to show.
     begun: BTreeSet<String>,
+    held: BTreeSet<String>,
 }
 
 pub(crate) fn left(mapping: &Mapping, system: &System, sys: &Sys) -> Left {
@@ -68,6 +75,7 @@ pub(crate) fn left(mapping: &Mapping, system: &System, sys: &Sys) -> Left {
                 Some((OLDER, sha)) => _ = out.older.insert(sha.into()),
                 Some((MADE, sha)) => _ = out.made.insert(sha.into()),
                 Some((BEGUN, sha)) => _ = out.begun.insert(sha.into()),
+                Some((HELD, sha)) => _ = out.held.insert(sha.into()),
                 None if l == DUE => out.due |= sure,
                 _ => {}
             }
@@ -84,9 +92,9 @@ pub(crate) fn here(mapping: &Mapping, system: &System, sys: &Sys) -> bool {
 
 impl Left {
     fn knows(&self, f: &Found) -> bool {
-        let all = [&self.older, &self.made, &self.begun];
-        let sha = f.sha.as_ref();
-        sha.is_some_and(|s| all.iter().any(|x| x.contains(s)))
+        [&self.older, &self.made, &self.begun]
+            .iter()
+            .any(|x| f.is_of(x))
     }
 
     /// The marks' lines.
@@ -100,6 +108,7 @@ impl Left {
             (OLDER, &self.older),
             (MADE, &self.made),
             (BEGUN, &self.begun),
+            (HELD, &self.held),
         ] {
             for sha in shas {
                 s += &format!("{what} {sha}\n");
@@ -204,6 +213,18 @@ struct Found {
     kind: String,
     sha: Option<String>,
     content: Value,
+    /// An md member's.
+    array: Option<State>,
+    /// Of a mirror's member: the SHA-256 of what the array holds, where it is
+    /// read from this one.
+    half: Option<String>,
+}
+
+impl Found {
+    /// Whether it's one of the contents SHAS.
+    fn is_of(&self, shas: &BTreeSet<String>) -> bool {
+        self.sha.as_ref().is_some_and(|s| shas.contains(s))
+    }
 }
 
 /// What is on NODE.  None: nothing that is recognised, so nothing a stage
@@ -225,13 +246,39 @@ fn found(sys: &Sys, fam: Option<Family>, node: &str) -> Option<Found> {
             kind: "unreadable".into(),
             sha: None,
             content: Value::Null,
+            array: None,
+            half: None,
         });
     };
+    let (kind, content, sha) = held_by(&dev)?;
+    let member = kind == "linux_raid_member";
+    let half = || {
+        let start = data_offset(&content);
+        let size = content.get_u64("component_size_bytes").filter(|n| *n > 0);
+        let array = OffsetSource {
+            inner: &dev,
+            start,
+            len: size.unwrap_or(dev.size().saturating_sub(start)),
+        };
+        held_by(&array)?.2
+    };
+    let mirror = member && content.get_str("level") == Some("raid1");
+    Some(Found {
+        half: mirror.then(half).flatten(),
+        kind,
+        sha,
+        content,
+        array: member.then(|| md::state(&dev)).flatten(),
+    })
+}
+
+/// What DEV holds, for `found`: the kind, what its probe says, and the SHA-256.
+fn held_by(dev: &dyn ByteSource) -> Option<(String, Value, Option<String>)> {
     let softraid = || {
         let at = crate::other::softraid::META_OFFSET;
         dev.read_at(at, 8) == b"marcCRAM"
     };
-    let (kind, content) = match crate::probe::probe_all(&dev).into_iter().next() {
+    let (kind, content) = match crate::probe::probe_all(dev).into_iter().next() {
         Some(c) if c.kind == "swap" => return None,
         Some(c) => (c.kind.clone(), c.to_json()),
         None if softraid() => ("softraid".into(), Value::Null),
@@ -244,11 +291,8 @@ fn found(sys: &Sys, fam: Option<Family>, node: &str) -> Option<Found> {
         "crypto_LUKS" | "LVM2_member" => (0, CONTAINER_HEAD),
         _ => (0, HEAD),
     };
-    Some(Found {
-        kind,
-        sha: sha_of(&dev, from, len),
-        content,
-    })
+    let sha = sha_of(dev, from, len);
+    Some((kind, content, sha))
 }
 
 /// Where the data of the md member CONTENT starts.
@@ -324,13 +368,31 @@ pub(crate) fn older(
     sys: &Sys,
 ) -> Option<String> {
     let known = known(layout, mapping, system, built, sys);
-    if known.older.is_empty() {
+    if known.older.is_empty() && known.held.is_empty() {
         return None;
     }
-    let there = looked_at(&[Stage::Format], layout, mapping, system, built, sys);
-    let is_older = |f: &Found| f.sha.as_ref().is_some_and(|s| known.older.contains(s));
-    let first = there.into_iter().find(|(_, f)| is_older(f));
-    first.map(|(p, _)| p.node)
+    let of = [Stage::Assemble, Stage::Format];
+    let there = looked_at(&of, layout, mapping, system, built, sys);
+    let (members, there): (Vec<_>, Vec<_>) = there
+        .into_iter()
+        .partition(|(p, _)| p.stage == Stage::Assemble);
+    let first = there.into_iter().find(|(_, f)| f.is_of(&known.older));
+    // The disks with an array's member that is as it was when it was made:
+    // the next read of the array may show another half than this one.
+    let held = members.into_iter().filter(|(_, f)| f.is_of(&known.held));
+    let held: Vec<String> = held.flat_map(|(p, _)| p.disks).collect();
+    let on_held = || {
+        let plain = |node: &str| {
+            let mut disks = system.disks.iter();
+            disks.any(|t| t.path() == node || t.parts.iter().any(|p| p.dev_path() == node))
+        };
+        let places = places(layout, mapping, system, built).into_iter();
+        let mut on = places.filter(|p| p.stage == Stage::Format && p.on(&held));
+        on.find(|p| !plain(&p.node) && sys.exists(&p.node))
+    };
+    let first = first.map(|(p, _)| p);
+    let first = first.or_else(|| (!held.is_empty()).then(on_held).flatten());
+    first.map(|p| p.node)
 }
 
 /// The mount stage's, where NODE is `older`: mounted, it would count as made.
@@ -377,11 +439,13 @@ pub(crate) fn problems(
     }
     let known = known(layout, mapping, system, built, sys);
     let mut there = looked_at(&taking, layout, mapping, system, built, sys);
+    let whole = whole_arrays(layout, mapping, built, sys, &known, &there);
     there.retain(|(p, f)| {
         // An array made again as it was holds what it held.
         let again = !would.partition
             && !p.disks.iter().any(|d| built.empties(p.stage, d))
-            && same_array(layout, &p.dev, f);
+            && p.stage == Stage::Assemble
+            && whole.contains(&p.dev);
         !known.knows(f) && !again
     });
     for (src, d, t) in targets {
@@ -418,24 +482,66 @@ pub(crate) fn problems(
     out
 }
 
-/// Whether F is the member of the dump's array that DEV was, so that the
-/// array holds what it holds now when it is made again.
-fn same_array(layout: &Layout, dev: &str, f: &Found) -> bool {
+/// The members (the source's names) of the dump's arrays that hold what they
+/// hold now when they are made again: each member the dump has is there, and
+/// they agree (`State::agree`).  Made again, md takes them all for the same:
+/// where one dropped out, or was put in since, it would read from that one
+/// too.  They agree as well after an assemble stage did so (`HELD`, or it
+/// was killed): then none is.
+fn whole_arrays(
+    layout: &Layout,
+    mapping: &Mapping,
+    built: &Built,
+    sys: &Sys,
+    known: &Left,
+    there: &[(Place, Found)],
+) -> BTreeSet<String> {
+    let mut out = BTreeSet::new();
+    if status::unfinished_here(Stage::Assemble, layout, mapping, sys) {
+        return out;
+    }
+    for a in layout.arr(&["storage", "md_arrays"]) {
+        let members = a.at(&["md", "members"]).and_then(Value::as_array);
+        let members = members.into_iter().flatten().filter_map(|m| {
+            let dev = m.get_str("device")?;
+            (!built.md_left_out.iter().any(|x| x == dev)).then_some((dev, m))
+        });
+        let found: Option<Vec<(&str, &State)>> = members
+            .map(|(dev, m)| {
+                let (_, f) = there.iter().find(|(p, _)| p.dev == dev)?;
+                let state = f.array.as_ref().filter(|_| !f.is_of(&known.held))?;
+                same_member(layout, dev, m, f, state).then_some((dev, state))
+            })
+            .collect();
+        let Some(found) = found else { continue };
+        if State::agree(&found.iter().map(|x| x.1).collect::<Vec<_>>()) {
+            out.extend(found.iter().map(|x| x.0.to_string()));
+        }
+    }
+    out
+}
+
+/// Whether F, whose superblock says STATE, is the member of the dump's array
+/// that DEV was, M there.
+fn same_member(layout: &Layout, dev: &str, m: &Value, f: &Found, state: &State) -> bool {
     let Some(was) = layout.content(dev) else {
         return false;
     };
     let same = |k: &&str| was.get(k).is_none_or(|x| f.content.get(k) == Some(x));
     let level = was.get_str("level").unwrap_or_default();
     let how = |c: &Value| md_layout_name(level, c.get_u64("layout")?);
+    // (None: a hot spare, or a journal.)
+    let place = m.get_str("slot").and_then(|x| x.parse::<usize>().ok());
     // Each member of a mirror holds it all, whichever it is.
     let stripes = || {
-        let keys = ["raid_disks", "chunk_size", "device_role"];
-        keys.iter().all(same) && how(was) == how(&f.content)
+        ["raid_disks", "chunk_size"].iter().all(same)
+            && how(was) == how(&f.content)
+            && place == state.place()
     };
-    f.kind == "linux_raid_member"
-        && was.get_str("uuid") == f.content.get_str("uuid")
+    was.get_str("uuid") == f.content.get_str("uuid")
         && data_offset(was) == data_offset(&f.content)
         && same(&"level")
+        && place.is_some() == state.place().is_some()
         && (level == "raid1" || stripes())
 }
 
@@ -449,6 +555,8 @@ pub(crate) struct Before {
     unknown: BTreeSet<Option<String>>,
     /// Some of that was where assemble or format makes something.
     over_unknown: bool,
+    /// `whole_arrays`, and the members of the arrays that were open.
+    whole: BTreeSet<String>,
 }
 
 impl Before {
@@ -462,7 +570,18 @@ impl Before {
         let known = known(layout, mapping, system, built, sys);
         let there = looked_at(&TAKING, layout, mapping, system, built, sys);
         let unknown: Vec<_> = there.iter().filter(|(_, f)| !known.knows(f)).collect();
+        let mut whole = whole_arrays(layout, mapping, built, sys, &known, &there);
+        for a in layout.arr(&["storage", "md_arrays"]) {
+            let name = a.get_str("name").unwrap_or_default();
+            let mut made = built.made.iter();
+            if made.any(|(src, node)| src == name && sys.exists(node)) {
+                let members = a.at(&["md", "members"]).and_then(Value::as_array);
+                let members = members.into_iter().flatten();
+                whole.extend(members.filter_map(|m| Some(m.get_str("device")?.into())));
+            }
+        }
         Self {
+            whole,
             over_unknown: unknown.iter().any(|(p, _)| p.stage != Stage::Partition),
             unknown: unknown.iter().map(|(_, f)| f.sha.clone()).collect(),
             there: there.iter().map(|(_, f)| f.sha.clone()).collect(),
@@ -521,10 +640,17 @@ impl Before {
                 (Stage::Assemble, Stage::Format) if new && !self.over_unknown => {
                     left.older.insert(sha);
                 }
-                // Run again, assemble makes anew what it had made when it
-                // stopped.
-                (Stage::Assemble, Stage::Assemble) if new && !ended => {
-                    left.begun.insert(sha);
+                (Stage::Assemble, Stage::Assemble) => {
+                    if f.array.is_some() && !self.whole.contains(&p.dev) {
+                        left.held.insert(sha.clone());
+                        // (As below, whichever half is read.)
+                        left.older.extend(f.half.filter(|_| !self.over_unknown));
+                    }
+                    // Run again, assemble makes anew what it had made when it
+                    // stopped.
+                    if new && !ended {
+                        left.begun.insert(sha);
+                    }
                 }
                 (_, Stage::Assemble) => {}
                 // An XFS's log too, in a partition of its own.

@@ -6468,7 +6468,9 @@ every plan, so every golden plan was blessed again for that one flag.
   when it is open already, so open runs again safely:
   - md: `mdadm --assemble NODE --run --uuid=U MEMBERS`, after stopping an
     array the rescue system assembled from those members under another
-    name;
+    name; of an array that can do without a member (RAID 1, 4, 5, 6, 10)
+    the MEMBERS with U alone, and a `warning` names each that it runs
+    without, blank or behind the others (QA 3, `without_some`);
   - LUKS: `cryptsetup open [--key-file=K] DEV NAME` (a kept header's too);
   - LVM: `vgchange --devicesfile "" --devices PVS --activate y
     --ignoreactivationskip VG`, and `lvchange -p rw` first for an LV the
@@ -6501,7 +6503,8 @@ every plan, so every golden plan was blessed again for that one flag.
   layout's container type and identifier (a pool's GUID, or its name
   where the GUID isn't kept); nothing a run changes (md's events, a
   pool's txg).  A difference stops the stage, "left alone, nothing
-  opened on it".
+  opened on it"; of a member that its array can do without it's a
+  `warning`.
 - **The open gate** (target.rs): `resumable` (the layout's table,
   `is_ours`, not `same_identity`) and, under `--json`, `open_gate` in
   place of `erase_gate`: a target with no record that isn't resumable is
@@ -6617,8 +6620,9 @@ Built 2026-12-07 (86f58c59 holt, c163b53d bko-rescue, 06763951 HoltTest1), after
   user opened by hand under the crypttab name, then passed assemble's
   row, and the restore went into it.  Now, after the opening or its
   skip, each member must hold the node (sysfs `holders`), else the stage
-  stops, naming both.  The check also stops an array mdadm started
-  without one of the members (`--run`, a stale member).
+  stops, naming both.  An array that can do without a member may be there
+  without one, as long as nobody else is in it: it's stopped, for mdadm to
+  choose the current ones, and in use it stops the stage.
 - **Review passes over `remake_after_restore` when Go on opens**
   (bko-rescue review.rs).  In the same session, after close with the copy
   begun, status offered Go on by opening, but Review's plan, over every

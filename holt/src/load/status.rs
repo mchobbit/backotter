@@ -1351,6 +1351,7 @@ pub(crate) fn read_as<'a>(
     // label.  The partition stage zeroes each partition's head and tail,
     // so after it alone none does (`Reading::assembled_seen`).
     let mut assembled_seen = false;
+    let mut blank = vec![];
     let illumos = fam == Some(Family::Illumos);
     let mut check_raw = |name: &str, node: String| {
         // A replace's old device, or a spare that was in use: made as
@@ -1408,6 +1409,7 @@ pub(crate) fn read_as<'a>(
                     "{node} ({name}'s LUKS container was closed when the dump was made: load doesn't make it, and its content isn't in the backup)"
                 ));
             } else {
+                blank.push((name.to_string(), node.clone()));
                 unsigned.push(node);
             }
         } else if matches!(
@@ -1429,6 +1431,26 @@ pub(crate) fn read_as<'a>(
         }
         for p in &d.parts {
             check_raw(&p.name, commands::part_node(layout, d, tgt, p.number));
+        }
+    }
+    // An array that can do without a member: so does the open stage.
+    for a in layout.arr(&["storage", "md_arrays"]) {
+        let members = a.at(&["md", "members"]).and_then(Value::as_array);
+        let members = members
+            .into_iter()
+            .flatten()
+            .filter_map(|m| m.get_str("device"));
+        let members: Vec<&str> = members
+            .filter(|m| !built.md_left_out.iter().any(|d| d == m))
+            .collect();
+        let without = || {
+            blank
+                .iter()
+                .filter(|(dev, _)| members.contains(&dev.as_str()))
+        };
+        let level = a.at(&["md", "level"]).and_then(Value::as_str);
+        if without().count() <= super::open::can_miss(level.unwrap_or_default(), members.len()) {
+            unsigned.retain(|n| !without().any(|(_, node)| node == n));
         }
     }
     let partitioned = out

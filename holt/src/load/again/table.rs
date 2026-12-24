@@ -404,15 +404,8 @@ impl Disks {
             }
             "sfdisk" => self.table(&self.disk_of(last)?, true),
             "dd" if w.contains("if=/dev/zero of=/dev/vd") => {
-                let n = |k: &str| {
-                    let x = c.argv.iter().find_map(|x| x.strip_prefix(k))?;
-                    let (x, by) = x.strip_suffix('M').map_or((x, 1), |x| (x, 1 << 20));
-                    Some(x.parse::<u64>().unwrap() * by)
-                };
                 let disk = c.argv.iter().find_map(|x| x.strip_prefix("of=/dev/"));
-                let (disk, bs) = (disk.unwrap(), n("bs=").unwrap());
-                let from = n("seek=").unwrap_or(0) * bs;
-                let zeroed = from..from + n("count=").unwrap() * bs;
+                let (disk, zeroed) = (disk.unwrap(), zeroed(c));
                 for &(i, start, _) in self.parts {
                     let at = u64::from(start) * 512;
                     if zeroed.contains(&at) {

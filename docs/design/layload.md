@@ -113,8 +113,12 @@ made is opened by `--only open` instead (RT10o): each array, container,
 volume group and pool read back as the layout's (type and identifier),
 then `mdadm --assemble`, `cryptsetup open`, `vgchange --activate y`,
 `zpool import -N`, `geli attach` or `bioctl -c C`, each skipped when it
-is open already.  It takes the disks as this session's (their partition
-records), so the stages after it run as they would have.
+is open already.  An array that can do without a member (RAID 1, 4, 5, 6 or
+10) is opened without one that is blank or that mdadm finds behind the
+others, and a warning names it and how to put it back (`mdadm NODE
+--add`); `close` then counts the array as made.  `open` takes the disks as
+this session's (their partition records), so the stages after it run as they
+would have.
 
 With a kept LUKS2 header (below, "Encryption") `assemble` also clears the
 container first, and the header that then goes back opens what was there
@@ -218,15 +222,26 @@ passed over, if `left` had it), as "begun" the arrays, containers, volume
 groups and pools that `assemble` had made when it stopped.  Those go as
 `assemble` ends or `format` begins: what is then put into one (into a volume
 behind the swap one) may be too far in for its first 48 MiB to show.
-Whatever is recognised there (swap isn't) and isn't in it may hold a restore:
+As "held" it has the members of an array that `assemble` made of members
+that didn't agree (below): which half of a mirror is read is chance, so while
+they hold just that, `format` is due and `mount` refused, whatever the array
+shows.  Whatever is recognised there (swap isn't) and isn't in `left` as one
+of the first three may hold a restore:
 
 | Stage | Without `--erase` | With `--erase` naming the disk |
 |---|---|---|
 | `partition` | refused (`erase_required`), unless the disk is blank, or its table is load's and all that is in it is in `left` | wipes it |
-| `assemble`, `format` | refused (`remake_after_restore`) over anything that isn't in `left`; but an md array with the dump's UUID, its data and stripes where the dump has them, is made again, as it holds what it held | make it anew |
+| `assemble`, `format` | refused (`remake_after_restore`) over anything that isn't in `left`; but an md array with the dump's UUID, its data and stripes where the dump has them, is made again, as it holds what it held, while its members agree | make it anew |
 | `mount` | refused while a file system there is "older": `format` is due | the same |
 | `restore` | refused (`other_snapshot`) where `copied` names another backup, and, on a disk this session's load made something on, where files are in the tree and `copied` names none: they were copied by hand | the same: a copy deletes nothing |
 | `open`, `boot`, `close` | make nothing | make nothing |
+
+An array's members agree when each that the dump has is there and their
+superblocks say the same: stopped, with as many events, each in its place
+and nobody else in one, nothing to resync, rebuild or reshape and no bad
+blocks.  `mdadm --create --assume-clean` takes them all for the same, so md
+would read from one that dropped out, or was replaced, too.  `--only open`,
+which the refusal names, starts the array from the others.
 
 It's asked for the plan, and again as each stage's turn comes, as what is in
 an array or a container shows only once that is open: the stages before it

@@ -17,7 +17,10 @@
 //!   `--devices`, `zpool import -N` (and `zfs load-key`), `geli attach`,
 //!   `bioctl -c C` on a chunk with softraid metadata;
 //! - for md and LUKS, after the opening or its skip: the node is open on
-//!   the members just read back (`on_members`), never another disk's.
+//!   the members just read back (`on_members`), never another disk's.  Only
+//!   an array that can do without a member (a mirror, RAID 4, 5, 6 or 10)
+//!   is opened without one that isn't its own any more, or that missed
+//!   something (it dropped out), and that is said (`without_some`).
 //!
 //! Nothing is created, formatted or wiped: no step here takes a `--uuid`,
 //! a `create`, a `-C force` or an `init`.  After its commands the stage's
@@ -57,8 +60,7 @@ pub(crate) fn is_container(ty: &str) -> bool {
 /// old disk's array that udev assembled at the same node (load keeps the
 /// md UUID), or a container the user opened by hand under the crypttab
 /// name.  The stages after open would then write into it, so it stops
-/// here, named.  It also stops an array mdadm started without one of the
-/// members (degraded, a member it found stale).
+/// here, named.
 pub(crate) fn on_members(node: &str, members: &[&str]) -> String {
     let qn = shell_quote(node);
     let ms = members
@@ -70,6 +72,54 @@ pub(crate) fn on_members(node: &str, members: &[&str]) -> String {
         "n=$(basename \"$(readlink -f {qn})\"); for m in {ms}; do b=$(basename \"$(readlink -f \"$m\")\"); [ -e /sys/class/block/\"$b\"/holders/\"$n\" ] || {{ echo \"{} is open, but not on $m (another disk's, or opened without it): left alone; close it, then run open again\" >&2; exit 1; }}; done",
         node.replace(['"', '$', '`'], "").replace('\\', r"\\")
     )
+}
+
+/// How many of its MEMBERS an md array of LEVEL runs without for sure.
+pub(crate) fn can_miss(level: &str, members: usize) -> usize {
+    let most = match level {
+        "raid1" => members,
+        "raid4" | "raid5" | "raid10" => 1,
+        "raid6" => 2,
+        _ => 0,
+    };
+    most.min(members.saturating_sub(1))
+}
+
+/// The opening (sh) of an array that can do without some of MEMBERS: those
+/// that are there with its UUID are put together, by ASSEMBLE and their
+/// names, and mdadm leaves out what missed something of the others'.  One
+/// that is there already without one of them is stopped first, for mdadm to
+/// choose: somebody may have started the wrong half.  Never another disk's
+/// (`on_members`), nor one that has another disk's member too.
+fn without_some(node: &str, uuid: &str, members: &[&str], assemble: &str) -> String {
+    let qn = shell_quote(node);
+    let ms: Vec<String> = members.iter().map(|d| shell_quote(d)).collect();
+    let ms = ms.join(" ");
+    let named = node.replace(['"', '\\', '$', '`'], "");
+    [
+        // What of MEMBERS it is on ($k of them), and what it is without.
+        format!("held() {{ n=$(basename \"$(readlink -f {qn})\"); k=0; out=; for m in {ms}; do b=$(basename \"$(readlink -f \"$m\")\"); if [ -e /sys/class/block/\"$b\"/holders/\"${{n:--}}\" ]; then k=$((k + 1)); else out=\"$out $m\"; fi; done; }}"),
+        format!("set --; for m in {ms}; do mdadm --examine --export \"$m\" 2>/dev/null | grep -qx MD_UUID={uuid} && set -- \"$@\" \"$m\"; done"),
+        format!("[ $# -gt 0 ] || {{ echo \"{named}: none of its members is there: nothing opened\" >&2; exit 1; }}"),
+        format!("held; if [ ! -e {qn} ] || {{ [ $k -gt 0 ] && [ $k -lt $# ]; }}; then {}; {assemble} \"$@\" || exit; held; fi", stop_holders("\"$@\"")),
+        format!("[ $k -gt 0 ] && {{ [ -z \"$out\" ] || [ \"$(ls /sys/class/block/\"$n\"/slaves | wc -l)\" -eq $k ]; }} || {{ echo \"{named} is open, but not on$out (another disk's): left alone; close it, then run open again\" >&2; exit 1; }}"),
+        format!("for m in $out; do echo \"warning: {named} runs without $m, which isn't one of its members any more, or missed what was written to the others: mdadm --zero-superblock $m, then mdadm {named} --add $m, copies it all there again\" >&2; done"),
+    ]
+    .join("; ")
+}
+
+/// Stops (sh) the arrays that MEMBERS, words of a shell, are in.
+fn stop_holders(members: &str) -> String {
+    format!(
+        "for m in {members}; do b=$(basename \"$(readlink -f \"$m\")\"); for h in /sys/class/block/\"$b\"/holders/md*; do [ -e \"$h\" ] || continue; mdadm --stop \"/dev/${{h##*/}}\" || {{ echo \"close what is on /dev/${{h##*/}}, then run open again\" >&2; exit 1; }}; done; done"
+    )
+}
+
+/// The md UUID U as mdadm prints it.
+fn mdadm_uuid(u: &str) -> Option<String> {
+    let hex: String = u.chars().filter(char::is_ascii_hexdigit).collect();
+    let hex = hex.to_ascii_lowercase();
+    (hex.len() == 32).then(|| [&hex[..8], &hex[8..16], &hex[16..24], &hex[24..]].join(":"))
 }
 
 impl Builder<'_> {
@@ -96,10 +146,25 @@ impl Builder<'_> {
     /// UUID onto its node, unless the node is there.  An array the rescue
     /// system assembled by itself from these members (udev's incremental
     /// assembly, under another name, `/dev/md127`) is stopped first: it's
-    /// this array, its members just read back as the layout's.
-    pub(crate) fn open_md(&mut self, name: &str, node: &str, uuid: Option<&str>, members: &[(String, String)]) {
+    /// this array, its members just read back as the layout's.  One of a
+    /// LEVEL that can do without a member goes without one that isn't its
+    /// own any more, or that is behind the others (`without_some`).
+    pub(crate) fn open_md(
+        &mut self,
+        name: &str,
+        node: &str,
+        uuid: Option<&str>,
+        level: &str,
+        members: &[(String, String)],
+    ) {
+        let can = can_miss(level, members.len()) > 0;
+        let without = uuid.and_then(mdadm_uuid).filter(|_| can);
+        let checks = self.openers.len();
         for (src, dev) in members {
             self.open_check(src, dev, true);
+        }
+        for c in &mut self.openers[checks..] {
+            c.warns = without.is_some();
         }
         let devs: Vec<&str> = members.iter().map(|(_, d)| d.as_str()).collect();
         let mut a = vec![
@@ -111,12 +176,25 @@ impl Builder<'_> {
         if let Some(u) = uuid {
             a.push(format!("--uuid={u}"));
         }
+        let words = |a: &[String]| {
+            a.iter()
+                .map(|w| shell_quote(w))
+                .collect::<Vec<_>>()
+                .join(" ")
+        };
+        if let Some(u) = without {
+            let script = without_some(node, &u, &devs, &words(&a));
+            self.openers.push(
+                Cmd::new(&["sh", "-c", &script])
+                    .warns()
+                    .why(format!(
+                        "md array {name}: assembled from its members as they are, nothing made (unless {node} is there already, on all of them); one that is behind the others, or isn't its own any more, is left out and named"
+                    )),
+            );
+            return;
+        }
         a.extend(devs.iter().map(|d| (*d).to_string()));
-        let assemble = a
-            .iter()
-            .map(|w| shell_quote(w))
-            .collect::<Vec<_>>()
-            .join(" ");
+        let assemble = words(&a);
         let qn = shell_quote(node);
         let ms = devs
             .iter()
@@ -124,7 +202,8 @@ impl Builder<'_> {
             .collect::<Vec<_>>()
             .join(" ");
         let script = format!(
-            "[ -e {qn} ] || {{ for m in {ms}; do b=$(basename \"$(readlink -f \"$m\")\"); for h in /sys/class/block/\"$b\"/holders/md*; do [ -e \"$h\" ] || continue; mdadm --stop \"/dev/${{h##*/}}\" || exit; done; done; {assemble} || exit; }}; {}",
+            "[ -e {qn} ] || {{ {}; {assemble} || exit; }}; {}",
+            stop_holders(&ms),
             on_members(node, &devs)
         );
         self.openers.push(
@@ -414,7 +493,7 @@ impl Builder<'_> {
 
 #[cfg(test)]
 mod tests {
-    use super::on_members;
+    use super::{on_members, without_some};
     use std::path::Path;
     use std::process::Command;
 
@@ -456,7 +535,7 @@ mod tests {
         mk("/sys/class/block/sda1/holders/md127");
         let (ok, err) = check(&root, "/dev/md/root", &["/dev/vdb1", "/dev/vdc1"]);
         assert!(!ok && err.contains("/dev/md/root is open, but not on ") && err.contains("/dev/vdb1"), "{err}");
-        // One member in it, the other not (degraded, or a stale member).
+        // One member in it, the other not.
         mk("/sys/class/block/vdb1/holders/md127");
         let (ok, err) = check(&root, "/dev/md/root", &["/dev/vdb1", "/dev/vdc1"]);
         assert!(!ok && err.contains("/dev/vdc1"), "{err}");
@@ -475,5 +554,286 @@ mod tests {
             "{err}"
         );
         let _ = std::fs::remove_dir_all(&root);
+    }
+
+    const U: &str = "a1a1a1a1:00004000:80000000:0000beef";
+
+    /// mdadm, of members that are files in DEV: the array's UUID and how many
+    /// changes they were told of.  It takes those told of the most.
+    const MDADM: &str = r#"mdadm() { case $1 in
+        --examine) set -- $(cat "$3"); echo "MD_UUID=$1" ;;
+        --stop) [ ! -e "$R/busy" ] || { echo "mdadm: Cannot get exclusive access to $2" >&2; return 1; }
+            rm -f "$R"/sys/class/block/*/holders/"${2##*/}" "$R"/dev/md/0; rm -rf "$R/sys/class/block/${2##*/}" ;;
+        --assemble) shift 4; most=$(cat "$@" | cut -d' ' -f2 | sort -n | tail -n1)
+            ln -s ../md127 "$R/dev/md/0"
+            for x; do set -- $(cat "$x"); [ "$2" -ne "$most" ] || holds "${x##*/}"; done ;;
+        esac; }
+        holds() { mkdir -p "$R/sys/class/block/$1/holders" "$R/sys/class/block/md127/slaves"; : >"$R/sys/class/block/$1/holders/md127"; : >"$R/sys/class/block/md127/slaves/$1"; }"#;
+
+    /// An array of vdb3 and vdc3 is opened from the members that have it all.
+    /// So is one that is there already without one of them, as somebody may
+    /// have started the wrong one; but not while it's in use, nor another
+    /// disk's of that name.
+    #[test]
+    fn an_array_opens_without_a_member_that_is_behind() {
+        let t = crate::testutil::TempDir::new("open-without");
+        let root = t.path().to_str().unwrap();
+        for d in ["dev/md", "sys/class/block"] {
+            std::fs::create_dir_all(t.path().join(d)).unwrap();
+        }
+        std::fs::write(t.path().join("dev/md127"), "").unwrap();
+        let node = format!("{root}/dev/md/0");
+        let ms = ["vdb3", "vdc3"].map(|x| format!("{root}/dev/{x}"));
+        let script = without_some(
+            &node,
+            U,
+            &ms.each_ref().map(String::as_str),
+            &format!("mdadm --assemble {node} --run --uuid={U}"),
+        )
+        .replace("/sys/class/block/", &format!("{root}/sys/class/block/"));
+        let sh = |script: &str| {
+            let all = format!("R={root}\n{MDADM}\n{script}");
+            let o = Command::new("sh").args(["-c", &all]).output().unwrap();
+            let err = String::from_utf8(o.stderr).unwrap().replace(root, "");
+            (o.status.code().unwrap(), err)
+        };
+        let holds = || {
+            ["sda3", "vdb3", "vdc3"]
+                .into_iter()
+                .filter(|m| {
+                    t.path()
+                        .join(format!("sys/class/block/{m}/holders/md127"))
+                        .exists()
+                })
+                .collect::<Vec<_>>()
+        };
+        let member = |m: &str, says: &str| {
+            std::fs::write(t.path().join("dev").join(m), format!("{says}\n")).unwrap()
+        };
+        let without = |m: &str| {
+            format!(
+                "warning: /dev/md/0 runs without /dev/{m}, which isn't one of its members any more, or missed what was written to the others: mdadm --zero-superblock /dev/{m}, then mdadm /dev/md/0 --add /dev/{m}, copies it all there again\n"
+            )
+        };
+        let stop = "mdadm --stop /dev/md127";
+        member("vdb3", &format!("{U} 17"));
+        for (second, holding, said) in [
+            (format!("{U} 17"), &["vdb3", "vdc3"][..], String::new()),
+            (format!("{U} 9"), &["vdb3"], without("vdc3")),
+            (format!("{U} 21"), &["vdc3"], without("vdb3")),
+            ("0:0:0:0 40".into(), &["vdb3"], without("vdc3")),
+            (String::new(), &["vdb3"], without("vdc3")),
+        ] {
+            member("vdc3", &second);
+            // Not there yet; there as it left it; then by hand, from vdc3 alone.
+            assert_eq!(sh(&script), (0, said.clone()), "{second}");
+            assert_eq!(sh(&script), (0, said.clone()), "{second}: again");
+            assert_eq!(holds(), holding, "{second}");
+            sh(&format!("{stop}; ln -s ../md127 {node}; holds vdc3"));
+            if second.starts_with(U) {
+                assert_eq!(sh(&script), (0, said), "{second}: by hand");
+                assert_eq!(holds(), holding, "{second}: by hand");
+            }
+            sh(stop);
+        }
+        // In use, it is as it was.
+        member("vdc3", &format!("{U} 21"));
+        sh(&format!(
+            "ln -s ../md127 {node}; holds vdb3; : >{root}/busy"
+        ));
+        let (code, err) = sh(&script);
+        assert!(
+            code == 1 && err.ends_with("close what is on /dev/md127, then run open again\n"),
+            "{err}"
+        );
+        assert_eq!(holds(), ["vdb3"]);
+        // On an old disk, alone or with one of ours.
+        for (ours, said) in [
+            (
+                "true",
+                "/dev/md/0 is open, but not on /dev/vdb3 /dev/vdc3 (another disk's)",
+            ),
+            ("holds vdc3", "close what is on /dev/md127"),
+        ] {
+            sh(&format!(
+                "rm -f {root}/busy; {stop}; ln -s ../md127 {node}; holds sda3; {ours}; : >{root}/busy"
+            ));
+            let (code, err) = sh(&script);
+            assert!(code == 1 && err.contains(said), "{err}");
+        }
+        // Neither is there.
+        sh(&format!("rm -f {root}/busy; {stop}"));
+        member("vdb3", "");
+        member("vdc3", "");
+        assert_eq!(
+            sh(&script),
+            (
+                1,
+                "/dev/md/0: none of its members is there: nothing opened\n".into()
+            )
+        );
+    }
+
+    /// The same with mdadm's own arrays, of each kind that can do without a
+    /// member; and what their members say of one another (`State::agree`) as
+    /// they are stopped, once one dropped out, and copied there again.
+    #[test]
+    #[ignore = "root only: loop devices and mdadm"]
+    fn a_real_array_opens_without_a_member_that_is_behind() {
+        use crate::bytes::FileSource;
+        use crate::probe::md::{State, state};
+        let run = |a: &str| {
+            let o = Command::new("sh").args(["-c", a]).output().unwrap();
+            let text = |b: &[u8]| String::from_utf8_lossy(b).into_owned();
+            (o.status.success(), text(&o.stdout), text(&o.stderr))
+        };
+        let ok = |a: &str| {
+            let (ok, out, err) = run(a);
+            assert!(ok, "{a}: {out}{err}");
+            out
+        };
+        let node = format!("/dev/md/bkotest{}", std::process::id());
+        for (level, n, more) in [
+            (
+                "raid1",
+                2,
+                "--metadata=1.2 --bitmap=internal --data-offset=3072K",
+            ),
+            ("raid1", 2, "--metadata=1.2 --bitmap=none"),
+            ("raid1", 2, "--metadata=1.0 --bitmap=none"),
+            ("raid1", 2, "--metadata=0.90"),
+            ("raid1", 3, "--metadata=1.2 --spare-devices=1"),
+            ("raid4", 3, "--metadata=1.2 --chunk=64K"),
+            ("raid5", 3, "--metadata=1.2 --chunk=64K"),
+            ("raid6", 4, "--metadata=1.2 --chunk=64K"),
+            ("raid10", 4, "--metadata=1.2 --chunk=64K"),
+        ] {
+            let what = format!("{level} {more}");
+            let dir = crate::testutil::TempDir::new("open-real");
+            let loops: Vec<_> = (0..n)
+                .map(|i| {
+                    let img = dir.path().join(format!("{i}.img"));
+                    std::fs::File::create(&img)
+                        .unwrap()
+                        .set_len(96 << 20)
+                        .unwrap();
+                    crate::testutil::Loop::new(&img)
+                })
+                .collect();
+            let devs: Vec<&str> = loops.iter().map(|l| l.0.as_str()).collect();
+            let all = devs.join(" ");
+            let holders = format!(
+                "for d in {all}; do ls /sys/class/block/${{d##*/}}/holders; done | sort -u"
+            );
+            // (udev may put one together too.)
+            let stop = || {
+                ok("udevadm settle");
+                for h in ok(&holders).split_whitespace() {
+                    ok(&format!("mdadm --stop /dev/{h}"));
+                }
+                ok("udevadm settle");
+            };
+            let agree = |of: &[&str]| {
+                let read = |d: &&str| state(&FileSource::open_direct(Path::new(d)).unwrap());
+                let all: Option<Vec<State>> = of.iter().map(read).collect();
+                all.is_some_and(|x| State::agree(&x.iter().collect::<Vec<_>>()))
+            };
+            let write = |byte: &str| {
+                ok(&format!(
+                    "head -c 40M /dev/zero | tr '\\0' '{byte}' | dd of={node} bs=1M oflag=direct status=none"
+                ));
+            };
+            let holds = |byte: &str| {
+                ok(&format!("blockdev --flushbufs {node}"));
+                let got = ok(&format!("head -c 40M {node} | tr -d '{byte}' | wc -c"));
+                assert_eq!(got.trim(), "0", "{what}: not all of it {byte}");
+            };
+            let script = without_some(
+                &node,
+                U,
+                &devs,
+                &format!("mdadm --assemble {node} --run --uuid={U}"),
+            );
+            let open = |without: &[&str]| {
+                let (is_ok, out, err) = run(&script);
+                assert!(is_ok, "{what}: {out}{err}");
+                let said: Vec<&str> = err.lines().filter(|l| l.contains("warning:")).collect();
+                assert_eq!(said.len(), without.len(), "{what}: {err}");
+                assert!(
+                    without
+                        .iter()
+                        .all(|d| err.contains(&format!("runs without {d}, "))),
+                    "{what}: {err}"
+                );
+            };
+            let raid = if more.contains("spare") { n - 1 } else { n };
+            ok(&format!(
+                "mdadm --create {node} --run --assume-clean --level={level} --raid-devices={raid} --uuid={U} {more} {all}"
+            ));
+            stop();
+            assert!(agree(&devs), "{what}: as made");
+            open(&[]);
+            write("a");
+            // While it's written to, one may say so and be behind for a moment.
+            stop();
+            assert!(agree(&devs), "{what}: written");
+            open(&[]);
+            open(&[]);
+            holds("a");
+            if more.contains("spare") {
+                stop();
+                continue;
+            }
+            let (last, others) = devs.split_last().unwrap();
+            ok(&format!("mdadm {node} --fail {last} --remove {last}"));
+            write("b");
+            stop();
+            assert!(!agree(&devs) && !agree(&[last]), "{what}: one dropped out");
+            assert!(agree(others), "{what}: the others");
+            open(&[last]);
+            holds("b");
+            open(&[last]);
+            holds("b");
+            // In use, it stays as it is.
+            let on_it = format!("bkotest{}", std::process::id());
+            ok(&format!(
+                "dmsetup create {on_it} --table \"0 8 linear {node} 0\""
+            ));
+            let (is_ok, _, err) = run(&script);
+            ok(&format!("udevadm settle; dmsetup remove {on_it}"));
+            assert!(
+                !is_ok && err.contains("close what is on /dev/md"),
+                "{what}: {err}"
+            );
+            holds("b");
+            stop();
+            // Nothing of it is there any more.
+            ok(&format!("mdadm --zero-superblock {last}"));
+            open(&[last]);
+            holds("b");
+            // As the warning says.
+            ok(&format!("mdadm {node} --add {last}"));
+            ok(&format!(
+                "while [ \"$(cat /sys/class/block/$(basename $(readlink -f {node}))/md/sync_action)\" != idle ]; do sleep 0.2; done"
+            ));
+            stop();
+            assert!(agree(&devs), "{what}: whole again");
+            open(&[]);
+            holds("b");
+            stop();
+            // Started by hand from a half that is behind.
+            if level == "raid1" {
+                open(&[]);
+                ok(&format!("mdadm {node} --fail {last} --remove {last}"));
+                write("c");
+                stop();
+                ok(&format!("mdadm --assemble {node} --run {last}"));
+                holds("b");
+                open(&[last]);
+                holds("c");
+                stop();
+            }
+            ok(&format!("mdadm --zero-superblock {all}"));
+        }
     }
 }

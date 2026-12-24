@@ -235,7 +235,8 @@ pub struct Cmd {
     /// Environment variables the command runs with (shown before it).
     pub env: Vec<(String, String)>,
     /// Whether the terminal sees its stderr's `warning:` lines when it
-    /// succeeds (the log has all its output either way).
+    /// succeeds (the log has all its output either way).  Of a read-back:
+    /// that its failure is only such a line.
     pub warns: bool,
     /// For a file to write outside `RUN_DIR`: whether it's made 0600, as
     /// `RUN_DIR`'s own are (a copy of a file that can hold a password).
@@ -4579,7 +4580,7 @@ impl Builder<'_> {
             &format!("{node}: not there, nothing to stop"),
             &["mdadm", "--stop", &node],
         ));
-        self.open_md(&name, &node, s(&md, "uuid").as_deref(), &members);
+        self.open_md(&name, &node, s(&md, "uuid").as_deref(), &level, &members);
     }
 
     /// The LUKS2 container on UNDER (DEV here; content C) load makes anew,

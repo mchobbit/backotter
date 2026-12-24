@@ -2000,20 +2000,46 @@ The codes come from two places.  bko-holt's are for `holt-json.md` (D12):
   problem says `accept` false (the flag can't make it).  Another snapshot or
   machine asks again, and so does leaving an old disk out.
 - `only_copy` and `fs_unrecognised` (audit 2026-12-14 A27 and A18; list
-  A, entry 4): plan problems, a filesystem whose files aren't in the
-  backup.  `only_copy`: it was mounted nowhere when the backup was made,
-  and its only copy is on a disk this restore wipes.  `fs_unrecognised`:
+  A, entry 4): plan problems, a filesystem whose files, or some of them,
+  aren't in the backup.  `only_copy`: their only copy is on a disk this
+  restore wipes.  `fs_unrecognised`:
   bko-holt recognises nothing on it.  Fix: < It may be erased > or < It
   may come back empty >, which asks about that `dev` alone ("Erase its
   only copy?" or "Come back empty?", the focus on No, Esc no), naming the
   device, its type and mount point, and for `only_copy` the disk it is on,
   as the problem carries them, and saying that its files are lost.  A yes
   passes `--accept-empty DEV` from then on; Review plans again and lists
-  it under Changes.  (Since 2026-12-24 `only_copy` also refuses one that
-  another mount hid, and on KDE Linux, Tiny Hat and Ubuntu Core a mounted
-  partition of the user's own on the system's disk.  bko-holt's text says so;
-  the question's own words, that it was mounted nowhere and is to be mounted,
-  don't yet.)
+  it under Changes.  `only_copy`'s `why` (2026-12-24, plan.rs `Lack`) says
+  why the backup hasn't the files, and chooses the words of the question,
+  of the help and of the line under Changes:
+  - `unmounted`, or no `why` (an older bko-holt): it was mounted nowhere, so
+    the backup has none of its files; it is made anew, EMPTY.  To keep them:
+    mount it and back up again, or copy off what it holds.  With `way` null
+    (a partition beside a system whose backup is its own tree only) a new
+    backup wouldn't have them, mounted or not: copy them off, or back them up
+    another way.
+  - `hidden`: something else was mounted over it and hid it, so the backup
+    has none of its files; it is made anew without them (not "empty": it may
+    get the files of the one that hid it).  To keep them: `way`, as it is,
+    "then back up again, or copy off what it holds"; with `way` null as for
+    `own_tree`.
+  - `hidden_part`: the backup has only part of its files, as something else
+    was mounted over the others; "Erase what the backup lacks?".  To keep
+    them: as for `hidden`.
+  - `own_tree`: a backup of this system holds the system's own partitions
+    only, and it isn't one, though it was mounted; it is made anew, EMPTY.
+    To keep them: copy them off, or back them up another way, as a new backup
+    of this system wouldn't have them either.
+  - a word bko-rescue doesn't know: the backup has none of its files, or not
+    all of them; "Erase what the backup lacks?"; copy them off, or back them
+    up another way.
+
+  Changes says "sdb2 comes back empty: its content isn't in the backup", or
+  for `hidden`, `hidden_part` and a word it doesn't know "sdb2 comes back
+  without the files the backup doesn't have".  bko-stick-restore says the
+  same on its confirm screen, for each `--accept-empty DEV`, and heads those
+  three "Comes back without the files the backup doesn't have", not "Comes
+  back EMPTY".
   No fix for an `fs_unrecognised` whose `mount` is
   `/`, which bko-holt can't leave out, nor for a `dev` already accepted.
 - `zfs_stale_pool` (audit 2026-12-14 list A, entry 6; A14): a plan
@@ -2029,13 +2055,17 @@ The codes come from two places.  bko-holt's are for `holt-json.md` (D12):
   passes `--accept-empty DEV` from then on; Review plans again and lists
   it under Changes.  Not for a `dev` already accepted.
 - `disk_not_in_backup` (audit 2026-12-14 A6, 2026-12-18): a plan
-  problem, an old disk that holds none of the backup of a system whose
+  problem, an old disk of which the backup has no files, on a system whose
   backup is its own tree only (KDE Linux, Tiny Hat, Puppy, EasyOS, Ubuntu
   Core, ZimaOS, SteamOS); restoring it would erase its new disk and leave it
-  empty.  (Since 2026-12-24 also one that the backup has a raw volume's image
-  of, but no files.  bko-holt's text says so, and that the image isn't
-  written either; the question's own words, that nothing on the disk is in
-  the backup, don't yet.)  Disks asks once, when its first plan has it and before a disk
+  empty.  Since 2026-12-24 the backup may have the image of a raw volume on
+  it (the problem's `images`; none, or an older bko-holt that has no such
+  field: it has nothing of that disk).  The question then says that this image
+  is all it has of the disk, and would be all that is written back; that,
+  left out, the image isn't written either and stays in the backup.  So do
+  the help and the line under Changes ("..., and the image of the volume
+  nas/blob isn't written"), and bko-stick-restore's question and confirm
+  screen.  Disks asks once, when its first plan has it and before a disk
   is chosen for it ("Leave a disk out?", the focus on No, Esc no): a yes
   passes `--leave-out-disk SRC` for each of the problem's `disks` from
   then on, drops their `--map`, and the overview shows the disk "left

@@ -1,0 +1,78 @@
+ BackOtter rescue                                                         Review
+  ┌──────────────────── Problem: the plan has a problem ─────────────────────┐  
+  │                                                                          │  
+  │ What happened: bko-holt found a problem with the plan, so the restore    │  
+  │ can't start: Ubuntu Core: the dump has sdb (WDC WD20EFRX-68EUZN0, 1.8    │  
+  │ TiB) too, of which the backup has only the image of the raw volume       │  
+  │ nas/blob: its files aren't in the backup (the gadget's four partitions   │  
+  │ only), so a restore would erase its target and write nothing back but    │  
+  │ that image, and the ext4 "share" on nas/share, which was mounted at      │  
+  │ /srv, would come back EMPTY; to leave the disk out (no target, nothing   │  
+  │ erased or written there, so not that image either), give load            │  
+  │ --leave-out-disk sdb                                                     │  
+  │                                                                          │  
+  │ Why: bko-holt checks everything before it writes anything, and stops at  │  
+  │ the first thing it can't do as the backup was.                           │  
+  │                                                                          │  
+  │ What can be done: If the restored system can do without what is on that  │  
+  │ disk, leave it out: nothing is erased or written for it.  What the       │  
+  │ backup has an image of isn't written either, and stays in the backup.    │  
+  │ Else go back, or make a report. >                                        │  
+  │                                                                          │  
+  │  < Leave the disk out >  < Try again >  < Shell >  < Report >  < Back >  │  
+  └──────────────────────────────────────────────────────────────────────────┘  
+ Left/Right: button | Enter: Try again | s: shell | r: report | Esc: back       
+
+bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb
+bbddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddbb
+bbddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddsb
+bbddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddsb
+bbddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddsb
+bbddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddsb
+bbddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddsb
+bbddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddsb
+bbddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddsb
+bbddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddsb
+bbddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddsb
+bbddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddsb
+bbddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddsb
+bbddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddsb
+bbddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddsb
+bbddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddsb
+bbddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddsb
+bbddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddsb
+bbddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddsb
+bbddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddsb
+bbddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddsb
+bbdddddddddddddddddddddddddddDDDDDDDDDDDDDddddddddddddddddddddddddddddddddddddsb
+bbddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddsb
+bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbssssssb
+
+D 0;1;7;30;47
+b 0;37;44
+d 0;30;47
+s 0;40
+ BackOtter rescue                                                         Review
+  +-------------------- Problem: the plan has a problem ---------------------+  
+  |                                                                          |  
+  | What happened: bko-holt found a problem with the plan, so the restore    |  
+  | can't start: Ubuntu Core: the dump has sdb (WDC WD20EFRX-68EUZN0, 1.8    |  
+  | TiB) too, of which the backup has only the image of the raw volume       |  
+  | nas/blob: its files aren't in the backup (the gadget's four partitions   |  
+  | only), so a restore would erase its target and write nothing back but    |  
+  | that image, and the ext4 "share" on nas/share, which was mounted at      |  
+  | /srv, would come back EMPTY; to leave the disk out (no target, nothing   |  
+  | erased or written there, so not that image either), give load            |  
+  | --leave-out-disk sdb                                                     |  
+  |                                                                          |  
+  | Why: bko-holt checks everything before it writes anything, and stops at  |  
+  | the first thing it can't do as the backup was.                           |  
+  |                                                                          |  
+  | What can be done: If the restored system can do without what is on that  |  
+  | disk, leave it out: nothing is erased or written for it.  What the       |  
+  | backup has an image of isn't written either, and stays in the backup.    |  
+  | Else go back, or make a report. >                                        |  
+  |                                                                          |  
+  |  < Leave the disk out >  < Try again >  < Shell >  < Report >  < Back >  |  
+  +--------------------------------------------------------------------------+  
+ Left/Right: button | Enter: Try again | s: shell | r: report | Esc: back       

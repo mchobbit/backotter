@@ -46,19 +46,25 @@
 #                         newline), tried for every encrypted volume before
 #                         asking: for test benches.  One or more, in order
 #   --accept-empty DEV    as bko-holt load's: DEV (its name in the backup's
-#                         layout, sda3, or an LV as VG/LV) comes back EMPTY
+#                         layout, sda3, or an LV as VG/LV) comes back EMPTY,
+#                         or without the files the backup doesn't have,
 #                         instead of the plan refusing it.  For the refusals
-#                         that name it: a filesystem mounted nowhere when the
-#                         backup was made, whose only copy is on a disk this
-#                         restore erases (only_copy); one bko-holt recognises
+#                         that name it: a filesystem whose files, or some of
+#                         them, are only on a disk this restore erases
+#                         (only_copy), as when the backup was made it was
+#                         mounted nowhere, or something mounted over it hid
+#                         it, or it isn't one of the system's own partitions
+#                         and a backup of that system has only those; one
+#                         bko-holt recognises
 #                         nothing on (fs_unrecognised, never /); an LV that
 #                         wasn't active (lv_unread); an old exported ZFS pool
 #                         with the backup's pool's name but another GUID, on
 #                         a disk this restore erases, or in a LUKS container
-#                         or md array there (zfs_stale_pool).  Its
-#                         files are not in the backup and are lost.  The
-#                         confirm screen says so in plain words, and asks y
-#                         before ERASE (Enter: no).
+#                         or md array there (zfs_stale_pool).  What the
+#                         backup doesn't have of it is lost.  The confirm
+#                         screen says so in plain words, and how to keep it
+#                         where that depends, and asks y before ERASE (Enter:
+#                         no).
 #                         One for each
 #   --accept-luks-defaults DEV  as bko-holt load's: the LUKS2 volume DEV
 #                         (sda3, or an LV as VG/LV), whose header metadata
@@ -76,12 +82,13 @@
 # PC's disks; with --any-disk always, Enter taking the only one or the only
 # one made on this PC's disks); the password; the newest backup or an older one (o);
 # DEGRADED, for a backup of a degraded array or pool with too few disks here
-# to make it whole; y to leave out a disk of the backup that holds none of it
-# (a system whose backup is its own tree only: KDE Linux, Tiny Hat, Puppy,
-# EasyOS, Ubuntu Core, ZimaOS, SteamOS; bko-holt refuses it otherwise); for
+# to make it whole; y to leave out a disk of the backup of which it has no
+# files (a system whose backup is its own tree only: KDE Linux, Tiny Hat,
+# Puppy, EasyOS, Ubuntu Core, ZimaOS, SteamOS; bko-holt refuses it otherwise),
+# whether it has nothing of it or only the image of a volume; for
 # each disk of the backup that isn't here, which disk takes it; each encrypted
-# volume's passphrase; with --accept-empty, y to restore with it empty; with
-# --accept-luks-defaults, y to use cryptsetup's defaults; ERASE.
+# volume's passphrase; with --accept-empty, y to restore without its files;
+# with --accept-luks-defaults, y to use cryptsetup's defaults; ERASE.
 #
 # A backup of stacked disks (LUKS, LVM, md RAID, btrfs, ZFS: docs/design/
 # stick-stacks.md, S5) is restored as bko-holt load makes them.  Each LUKS2
@@ -155,7 +162,7 @@ ESPCOPY=() ESPLEFT=() NOENTRY=no NOLOADER='' BIOSBOOT='' ESPENTRY=() ENTRYTGT=''
 declare -A NEWDISK=()               # a disk the healed layout adds -> what it takes
 MID= MDIR= MREL= NEWLAYOUT=no SNAPARG= REPO= HOST= OS= SNAP_ID= SNAP_PATH= SNAP_WHEN= SNAP_BYTES= SNAP_TAGS= LAYOUT=
 FIT=no ONLY_DISK=no
-SRCS=() TARGETS=() OTHER=() LOAD=() REDO=no LEAVE_OUT=() ACCEPT=() ACC_WORDS=() LUKSDEF=()
+SRCS=() TARGETS=() OTHER=() LOAD=() REDO=no LEAVE_OUT=() LEFT_IMGS=() ACCEPT=() ACC_WORDS=() ACC_HOW=() LUKSDEF=()
 declare -A OPT_MAP=()
 
 usage() { echo "usage: bko-stick-restore [--any-disk] [--password-file FILE] [--machine ID] [--snapshot ID] [--map SRC=DEV]... [--key-file NAME=FILE]... [--passphrase-file FILE]... [--accept-empty DEV]... [--accept-luks-defaults DEV]... [--dry-run]" >&2; exit 1; }
@@ -572,10 +579,13 @@ mkinitfs_words() {
 # yet (it only reads), names those disks; asked once, before any disk is
 # chosen, No the default.  y puts them in LEAVE_OUT, which load gets as
 # --leave-out-disk on every run: no target, nothing erased or written for
-# them.  A bko-holt without --leave-out-disk, or a plan that can't be read,
+# them.  The backup may have the image of a raw volume on one (its images):
+# that isn't written then either, which the question says, and the confirm
+# screen by LEFT_IMGS ("DISK<tab>the image of ...").  A bko-holt without --leave-out-disk, or a plan that can't be read,
 # asks nothing: the plan below says what it refuses.
 leave_out_offer() {
-    local doc=$WORK/plan-leave-out.json rc line os names words="" n a
+    local doc=$WORK/plan-leave-out.json rc line os names image words="" n a
+    local of=disk it=it gets="it gets" its=its goes="the disk it goes to" that="that image" stay=stays
     [[ $("$BIN/bko-holt" load --help 2>&1) == *"--leave-out-disk"* ]] || return 0
     "$BIN/bko-holt" load "$LAYOUT" --target "$TGT" --json >"$doc" 2>>"$LOG"
     rc=$?
@@ -584,6 +594,12 @@ leave_out_offer() {
         return 0
     fi
     line=$(python3 -c 'import json, re, sys
+def named(l):
+    l = ["".join(c for c in x if c.isprintable() and c != "\t")[:64] for x in l if isinstance(x, str)]
+    l = [x for x in l if x]
+    if not l:
+        return "images of volumes"
+    return "the image of the volume " + l[0] if len(l) == 1 else "the images of the volumes %s and %s" % (", ".join(l[:-1]), l[-1])
 d = json.load(open(sys.argv[1]))
 for p in d.get("problems") or []:
     if not isinstance(p, dict) or p.get("code") != "disk_not_in_backup":
@@ -591,11 +607,18 @@ for p in d.get("problems") or []:
     ds = [x for x in p.get("disks") or [] if isinstance(x, str) and re.fullmatch(r"[A-Za-z0-9][A-Za-z0-9._-]*", x)]
     os = p.get("os") if isinstance(p.get("os"), str) else ""
     os = "".join(c for c in os if c.isprintable() and c != "\t")[:40]
+    # What the backup has an image of; one that doesn'"'"'t say on which of the
+    # disks is on any of them.
+    images = [i for i in p.get("images") or [] if isinstance(i, dict)]
+    on = lambda i: i.get("disks") if isinstance(i.get("disks"), list) and i.get("disks") else ds
     if ds:
-        print(os + "\t" + " ".join(ds))
+        print((os or "system") + "\t" + " ".join(ds) + ("\t" + named([i.get("name") for i in images]) if images else ""))
+        for x in ds:
+            if any(x in on(i) for i in images):
+                print(x + "\t" + named([i.get("name") for i in images if x in on(i)]))
     break' "$doc" 2>>"$LOG") || return 0
     [[ -n $line ]] || return 0
-    IFS=$'\t' read -r os names <<<"$line"
+    IFS=$'\t' read -r os names image <<<"${line%%$'\n'*}"
     for n in $names; do
         local name bytes serial model x
         for x in "${DISKS[@]}"; do
@@ -604,30 +627,57 @@ for p in d.get("problems") or []:
         done
     done
     [[ -n $words ]] || words=$names
+    [[ $names != *" "* || -z $image ]] || { of=disks it=them gets="they get" its=their goes="the disks they go to"; }
+    [[ -z $image || $image == "the image of "* ]] || { that="those images" stay=stay; }
     {
         echo
-        echo "The backup of this ${os:-system} holds the system's own files only.  The backup's disk $words holds none of them: nothing on it is in the backup, so restoring it would erase the disk it goes to and leave it empty."
-        echo "Left out, it gets no disk here: nothing is erased or written for it, and the restored system comes back without its files.  Not left out, bko-holt refuses the restore."
+        if [[ -n $image ]]; then
+            echo "The backup of this $os holds the system's own files.  Of the backup's $of $words it has only $image, and none of $its files, so restoring $it would erase $goes and write nothing back but $that."
+            echo "Left out, $gets no disk here: nothing is erased or written for $it, so not $that either, which $stay in the backup, and the restored system comes back without $its files.  Not left out, bko-holt refuses the restore."
+        else
+            echo "The backup of this ${os:-system} holds the system's own files only.  The backup's disk $words holds none of them: nothing on it is in the backup, so restoring it would erase the disk it goes to and leave it empty."
+            echo "Left out, it gets no disk here: nothing is erased or written for it, and the restored system comes back without its files.  Not left out, bko-holt refuses the restore."
+        fi
     } | tee -p -a "$LOG"
-    read -r -p "Leave it out of the restore?  y: leave it out   Enter: no " a || die "no answer"
+    read -r -p "Leave $it out of the restore?  y: leave $it out   Enter: no " a || die "no answer"
     say "answer: $a"
     case $a in
         y | Y | yes | YES)
             for n in $names; do LEAVE_OUT+=("$n"); done
+            while IFS= read -r n; do [[ -z $n ]] || LEFT_IMGS+=("$n"); done <<<"$(tail -n +2 <<<"$line")"
             say "left out (--leave-out-disk): $names"
             ;;
         *) say "not left out: $names" ;;
     esac
 }
 
+# left_out_words: what the confirm screen says of the backup's disk $1, which
+# is left out.
+left_out_words() {
+    local x image="" that="that image isn't written either (it stays in the backup)"
+    for x in ${LEFT_IMGS[@]+"${LEFT_IMGS[@]}"}; do
+        [[ ${x%%$'\t'*} != "$1" ]] || image=${x#*$'\t'}
+    done
+    [[ -z $image || $image == "the image of "* ]] || that="those images aren't written either (they stay in the backup)"
+    echo
+    if [[ -n $image ]]; then
+        echo "Left out: the backup's disk $1.  The backup has only $image from it, and none of its files: no disk here is erased or written for it, so $that, and the restored system comes back without its files."
+    else
+        echo "Left out: the backup's disk $1.  It holds none of the backup: no disk here is erased or written for it, and the restored system comes back without its files."
+    fi
+}
+
 # accept_empty_words: for each --accept-empty DEV, what it holds and what the
 # restore does to it, in plain words, from the refusal that names it in
 # load's JSON plan (holt-json.md, "Plan problems": only_copy's and
-# fs_unrecognised's dev, type, mount, target and by; zfs_stale_pool's dev,
+# fs_unrecognised's dev, type, mount, target and by; only_copy's why, by which
+# its words are chosen, and way; zfs_stale_pool's dev,
 # target, pool, guid and live_guid, and container and container_at for a pool
 # on LUKS or md; lv_unread's lv), asked
 # of LOAD as it is, without the flag.  Each line goes into ACC_WORDS, which
-# the confirm screen shows, and LOAD gets --accept-empty DEV.  A plan that
+# the confirm screen shows, and LOAD gets --accept-empty DEV.  ACC_HOW has for
+# each EMPTY, or LESS where it may not come back empty: the backup has some of
+# its files, or others for its place.  A plan that
 # can't be read, or no refusal for DEV, gives plainer words.
 accept_empty_words() {
     [[ ${#ACCEPT[@]} -gt 0 ]] || return 0
@@ -636,7 +686,10 @@ accept_empty_words() {
     rc=$?
     [[ ($rc -eq 0 || $rc -eq 4) && -s $doc ]] ||
         say "can't read what the plan says of ${ACCEPT[*]} (bko-holt load --json, exit $rc)"
-    while IFS= read -r line; do ACC_WORDS+=("$line"); done < <(python3 -c 'import json, sys
+    while IFS= read -r line; do
+        ACC_HOW+=("${line%% *}")
+        ACC_WORDS+=("${line#* }")
+    done < <(python3 -c 'import json, sys
 want = sys.argv[2:]
 try:
     d = json.load(open(sys.argv[1]))
@@ -645,7 +698,7 @@ except Exception:
 def c(v, n=64):
     v = v if isinstance(v, str) else ""
     return "".join(x for x in v if x.isprintable() and x != "	")[:n]
-said = {}
+said, less = {}, set()
 for p in (d.get("problems") if isinstance(d, dict) else None) or []:
     if not isinstance(p, dict):
         continue
@@ -657,7 +710,25 @@ for p in (d.get("problems") if isinstance(d, dict) else None) or []:
     if code == "only_copy":
         what = " (%s%s)" % (ty or "a filesystem", ", listed in fstab for " + mount if mount else "") if ty or mount else ""
         on = " on /dev/" + c(p.get("target"), 32) if c(p.get("target"), 32) else " on a disk this restore erases"
-        said[dev] = "%s%s is%s now, and that is its only copy: it was mounted nowhere when the backup was made, so the backup has none of its files.  The restore erases it and makes it anew, EMPTY: its files are lost." % (dev, what, on)
+        # why: a bko-holt that doesn'"'"'t say is from before it refused the
+        # other cases.  The words for one this doesn'"'"'t know are true of any.
+        why, way = p.get("why", "unmounted"), c(p.get("way"), 256)
+        keep = "  To keep them, answer no and copy off what it holds, or back it up another way"
+        if why == "unmounted":
+            has, end = "that is its only copy: it was mounted nowhere when the backup was made, so the backup has none of its files", ""
+        elif why == "own_tree":
+            has, end = "that is its only copy: a backup of this system holds the system'"'"'s own partitions only, and %s isn'"'"'t one of them.  So the backup has none of its files, though it was mounted" % dev, keep + ": a new backup of this system wouldn'"'"'t have them either."
+        else:
+            less.add(dev)
+            has, end = "the backup has none of its files, or not all of them.  This is the only copy of the files the backup doesn'"'"'t have", keep + "."
+            if why == "hidden":
+                has = "that is its only copy: when the backup was made, something else was mounted over it and hid it, so the backup has none of its files"
+            elif why == "hidden_part":
+                has = "the backup has only part of its files: when it was made, something else was mounted over some of them and hid them.  This is the only copy of the files the backup doesn'"'"'t have"
+            if why in ("hidden", "hidden_part") and way:
+                end = "  To keep them, answer no, %s, then back up again, or copy off what it holds." % way
+        lost = "anew without them: they are lost" if dev in less else "anew, EMPTY: its files are lost"
+        said[dev] = "%s%s is%s now, and %s.  The restore erases it and makes it %s.%s" % (dev, what, on, has, lost, end)
     elif code == "fs_unrecognised":
         if mount == "/":
             continue
@@ -674,21 +745,39 @@ for p in (d.get("problems") if isinstance(d, dict) else None) or []:
     else:
         said[dev] = "the LV %s wasn'"'"'t active when the backup'"'"'s layout was made, so its content isn'"'"'t in the backup.  It comes back EMPTY." % dev
 for dev in want:
-    print(said.get(dev, "%s comes back EMPTY: what it holds isn'"'"'t in the backup (the plan below says how)." % dev))' "$doc" "${ACCEPT[@]}" 2>>"$LOG")
+    print(("EMPTY " if dev in said and dev not in less else "LESS ") + said.get(dev, "%s comes back without the files the backup doesn'"'"'t have, EMPTY if it has none (the plan below says how)." % dev))' "$doc" "${ACCEPT[@]}" 2>>"$LOG")
     for d in "${ACCEPT[@]}"; do LOAD+=(--accept-empty "$d"); done
     for line in ${ACC_WORDS[@]+"${ACC_WORDS[@]}"}; do say "--accept-empty: $line"; done
 }
 
+# accept_empty_screen: what the confirm screen says of each --accept-empty DEV.
+accept_empty_screen() {
+    local i=0 x
+    for x in ${ACC_WORDS[@]+"${ACC_WORDS[@]}"}; do
+        echo
+        if [[ ${ACC_HOW[i]} == EMPTY ]]; then
+            echo "Comes back EMPTY (--accept-empty): $x"
+        else
+            echo "Comes back without the files the backup doesn't have (--accept-empty): $x"
+        fi
+        i=$((i + 1))
+    done
+}
+
 # accept_empty_confirm: with --accept-empty, after the confirm screen and
-# before ERASE: y restores with them empty; anything else (Enter) stops,
-# nothing changed.
+# before ERASE: y restores with them empty, or without what the backup lacks
+# of them; anything else (Enter) stops, nothing changed.
 accept_empty_confirm() {
     [[ ${#ACCEPT[@]} -gt 0 ]] || return 0
-    local a
-    read -r -p "Restore with ${ACCEPT[*]} EMPTY, the files on them lost?  y: yes   Enter: no " a || die "no answer"
+    local a ask="Restore with ${ACCEPT[*]} EMPTY, the files on them lost?" how="come back empty"
+    if [[ ${#ACC_WORDS[@]} -eq 0 || " ${ACC_HOW[*]-} " == *" LESS "* ]]; then
+        ask="Restore without the files the backup doesn't have of ${ACCEPT[*]}, those files lost?"
+        how="come back without the files the backup doesn't have"
+    fi
+    read -r -p "$ask  y: yes   Enter: no " a || die "no answer"
     say "answer: $a"
     case $a in
-        y | Y | yes | YES) say "--accept-empty: ${ACCEPT[*]} come back empty" ;;
+        y | Y | yes | YES) say "--accept-empty: ${ACCEPT[*]} $how" ;;
         *) REASON="not confirmed; nothing was changed"; say "$REASON"; exit 1 ;;
     esac
 }
@@ -2183,13 +2272,9 @@ STEP="waiting for confirmation"
         done
     done
     for d in ${LEAVE_OUT[@]+"${LEAVE_OUT[@]}"}; do
-        echo
-        echo "Left out: the backup's disk $d.  It holds none of the backup: no disk here is erased or written for it, and the restored system comes back without its files."
+        left_out_words "$d"
     done
-    for x in ${ACC_WORDS[@]+"${ACC_WORDS[@]}"}; do
-        echo
-        echo "Comes back EMPTY (--accept-empty): $x"
-    done
+    accept_empty_screen
     for d in ${LUKSDEF[@]+"${LUKSDEF[@]}"}; do
         echo
         echo "Encrypted with cryptsetup's defaults (--accept-luks-defaults): $d.  The backup couldn't read how that volume was made, so its cipher, key size, passphrase cost, tokens and options (such as allow-discards) are not kept.  Its old passphrases and recovery key don't open it, and a TPM2, FIDO2 or clevis enrolment it had has to be made again.  Its files are restored."

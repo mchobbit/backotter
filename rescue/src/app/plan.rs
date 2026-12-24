@@ -72,13 +72,14 @@ pub const BYSTANDER_CODES: &[&str] = &["bystander_touched", "target_bystander", 
 /// it: a restore would erase its new disk and leave it empty (holt-json.md,
 /// "Plan problems"; audit 2026-12-14 A6).  Its `disks` may be left out
 /// (`--leave-out-disk`), on an explicit yes: Disks asks once, and
-/// Review's problem offers it.
+/// Review's problem offers it.  Of some the backup has a volume's image
+/// (`images`), which isn't written then either.
 pub const NOT_IN_BACKUP: &str = "disk_not_in_backup";
 
 /// A filesystem whose files aren't in the backup, that the restore would
 /// erase or leave empty (holt-json.md, "Plan problems"; audit 2026-12-14
-/// A27 and A18): `only_copy` (mounted nowhere when the dump was made, its
-/// only copy on a target this run wipes) and `fs_unrecognised` (nothing
+/// A27 and A18): `only_copy` (the only copy of what the backup lacks of it is
+/// on a target this run wipes; `Lack`: why) and `fs_unrecognised` (nothing
 /// bko-holt recognises on it).  Their `dev` may come back empty
 /// (`--accept-empty`), on an explicit yes: Review's problem asks, the
 /// focus on No.  Never `/`, which bko-holt can't leave out.  Also
@@ -86,6 +87,46 @@ pub const NOT_IN_BACKUP: &str = "disk_not_in_backup";
 /// pool with the imported pool's name but another GUID, not in the backup,
 /// on a target this run's partition stage wipes; a yes lets it be erased.
 pub const ACCEPT_EMPTY_CODES: &[&str] = &["only_copy", "fs_unrecognised", "zfs_stale_pool"];
+
+/// Why the backup has none of the files of an `only_copy` filesystem, or not
+/// all: the problem's `why`, by which its words are chosen.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Lack {
+    /// It was mounted nowhere: the backup has none.
+    Unmounted,
+    /// The same, but mounted it is in no backup either.
+    UnmountedApart,
+    /// Something mounted over it hid it: the backup has none.
+    Hidden,
+    /// The same, but the backup has part of its files.
+    HiddenPart,
+    /// It isn't one of the system's own partitions, all that a backup of that
+    /// system has.
+    OwnTree,
+    /// A `why` this doesn't know: the words are true of any.
+    Unknown,
+}
+
+impl Lack {
+    /// (A bko-holt that says no `why` is from before it refused the others.)
+    pub fn of(p: &Problem) -> Lack {
+        match p.why.as_deref() {
+            None => Lack::Unmounted,
+            Some("unmounted") if p.way.is_some() => Lack::Unmounted,
+            Some("unmounted") => Lack::UnmountedApart,
+            Some("hidden") => Lack::Hidden,
+            Some("hidden_part") => Lack::HiddenPart,
+            Some("own_tree") => Lack::OwnTree,
+            Some(_) => Lack::Unknown,
+        }
+    }
+
+    /// Whether the restored filesystem is empty for certain: not where the
+    /// backup has some of its files, or others for its place.
+    pub fn empties(self) -> bool {
+        matches!(self, Lack::Unmounted | Lack::UnmountedApart | Lack::OwnTree)
+    }
+}
 
 /// A LUKS2 volume bko-holt would make anew whose header metadata the
 /// backup couldn't read (holt-json.md, "Plan problems"; the user's
@@ -316,6 +357,8 @@ pub struct Problem {
     /// `disk_not_in_backup`'s: the system, as bko-holt names it (`Ubuntu
     /// Core`, `SteamOS`).
     pub os: Option<String>,
+    /// `disk_not_in_backup`'s: what the backup has images of on `disks`.
+    pub images: Vec<Image>,
     /// `only_copy`'s, `fs_unrecognised`'s and `zfs_stale_pool`'s
     /// (`ACCEPT_EMPTY_CODES`): the device, as `--accept-empty` takes it
     /// (`sda3`, `VG/LV`).  `luks_unread`'s too, as
@@ -328,6 +371,11 @@ pub struct Problem {
     pub mount: Option<String>,
     /// Theirs too: the filesystem's type (json `type`).
     pub fstype: Option<String>,
+    /// `only_copy`'s (`Lack::of`).
+    pub why: Option<String>,
+    /// `only_copy`'s: what to do for the next backup to have the files, words
+    /// within a sentence; None: nothing simple.
+    pub way: Option<String>,
     /// `fs_unrecognised`'s: what names it (`fstab`, `mounted`,
     /// `backup_sources`).
     pub by: Option<String>,
@@ -346,8 +394,20 @@ pub struct Problem {
     pub container_at: Option<String>,
 }
 
+/// One of `disk_not_in_backup`'s `images`: the volume it is of (`VG/LV`), and
+/// the old disks that is on.
+#[derive(Clone, Debug, Default, PartialEq)]
+pub struct Image {
+    pub name: String,
+    pub disks: Vec<String>,
+}
+
 /// A plan problem from bko-holt's JSON (holt-json.md, "Plan problems").
 fn problem(p: &Value) -> Problem {
+    let disks = strs(p, "disks");
+    // (One that doesn't say which disk it is on is on any of them.)
+    let on = |i: &Value| Some(strs(i, "disks")).filter(|d| !d.is_empty()).unwrap_or_else(|| disks.clone());
+    let images = p.arr_at(&["images"]).iter().map(|i| Image { name: st(i, "name").unwrap_or_default(), disks: on(i) }).collect();
     Problem {
         code: st(p, "code").unwrap_or_else(|| "other".into()),
         text: st(p, "text").unwrap_or_default(),
@@ -357,10 +417,14 @@ fn problem(p: &Value) -> Problem {
         name: st(p, "name"),
         disks: strs(p, "disks"),
         os: st(p, "os"),
+        images,
         dev: st(p, "dev"),
         accept: p.get_bool("accept"),
         mount: st(p, "mount"),
         fstype: st(p, "type"),
+        // (One that is there but no word isn't known.)
+        why: p.get("why").map(|w| w.as_str().unwrap_or_default().to_string()),
+        way: st(p, "way").filter(|w| !w.is_empty()),
         by: st(p, "by"),
         pool: st(p, "pool"),
         guid: st(p, "guid"),

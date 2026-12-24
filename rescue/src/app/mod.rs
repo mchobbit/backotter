@@ -346,12 +346,18 @@ pub struct App {
     /// Those of them that hold an old ZFS pool (`zfs_stale_pool`): Review
     /// says each is erased, not that it comes back empty.
     pub(crate) accept_empty_pools: Vec<String>,
+    /// And those of which the backup may have a part, or others' files for
+    /// their place (`only_copy`, plan.rs `Lack::empties`): not empty then.
+    pub(crate) accept_empty_part: Vec<String>,
     /// The LUKS2 volumes (`luks_unread`) the user agreed may be made with
     /// cryptsetup's defaults.
     pub(crate) accept_luks_defaults: Vec<String>,
     /// The old disks that hold none of the backup the user agreed to leave
     /// out (`--leave-out-disk`, plan.rs `NOT_IN_BACKUP`).
     pub(crate) leave_out: Vec<String>,
+    /// What the backup has images of on the disks asked about, which no plan
+    /// names once they are left out.
+    pub(crate) leave_out_images: Vec<plan::Image>,
     /// The old disks Disks has asked about (yes or no): asked once there;
     /// Review's problem and the disk's own row ask again.
     pub(crate) leave_out_asked: Vec<String>,
@@ -485,8 +491,10 @@ impl App {
             reformat: Vec::new(),
             accept_empty: Vec::new(),
             accept_empty_pools: Vec::new(),
+            accept_empty_part: Vec::new(),
             accept_luks_defaults: Vec::new(),
             leave_out: Vec::new(),
+            leave_out_images: Vec::new(),
             leave_out_asked: Vec::new(),
             status: None,
             resume: None,
@@ -896,8 +904,10 @@ impl App {
         self.reformat.clear();
         self.accept_empty.clear();
         self.accept_empty_pools.clear();
+        self.accept_empty_part.clear();
         self.accept_luks_defaults.clear();
         self.leave_out.clear();
+        self.leave_out_images.clear();
         self.leave_out_asked.clear();
         self.status = None;
         self.resume = None;

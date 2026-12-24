@@ -787,6 +787,10 @@ fn urls_redacted(text: &str) -> std::borrow::Cow<'_, str> {
         // (An image's tag, `docker://HOST/NAME:TAG@sha256:...`, is after a
         // `/`.)
         let colon = url.find([':', '/']).filter(|&k| url[k..].starts_with(':'));
+        let sftp = text[..start].ends_with("sftp://");
+        if sftp && address::is_plain_sftp(&format!("sftp://{url}")) {
+            continue;
+        }
         if let Some((colon, last)) = colon.zip(url.rfind('@')).filter(|(k, last)| k < last) {
             out.push_str(&text[done..=start + colon]);
             out.push_str("REDACTED");

@@ -36,8 +36,18 @@ fn password(repo: &str) -> Option<(usize, usize, usize)> {
     Some((k, from, repo.len()))
 }
 
+/// Whether REPO is an sftp address load takes, with a login name: it has no
+/// password, whatever is in its folder.
+pub(crate) fn is_plain_sftp(repo: &str) -> bool {
+    let sftp = crate::sftp::parse(repo).and_then(Result::ok);
+    sftp.is_some_and(|s| repo.starts_with(&format!("sftp://{}@", s.user)))
+}
+
 /// `password`, of the one after a login name.  LOW is REPO in lower case.
 fn login_password(repo: &str, low: &str) -> Option<(usize, usize, usize)> {
+    if is_plain_sftp(repo) {
+        return None;
+    }
     let begins = |at: usize, kind: &str| {
         let rest = low[at..].strip_prefix(kind)?.strip_prefix(':')?;
         (!rest.starts_with("//")).then_some(at + kind.len() + 1)

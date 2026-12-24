@@ -2041,7 +2041,8 @@ in the environment, in a document or in an event.  Only their paths do.
    `pass=` or `secret=` in it to its end.  So a folder with an `@` after a
    port goes too (`https://nas:80/me@home` is `https://nas:REDACTED@home`);
    a remote's or a bucket's name and folder (`rclone:gdrive:me@home`,
-   `b2:bucket:me@home`) and `sftp:HOST:/me@home` stay.  `last-load.json`
+   `b2:bucket:me@home`) and `sftp:HOST:/me@home` stay, as does an `sftp://`
+   address with a login name that load takes, which has no password.  `last-load.json`
    has the run's arguments and its error output so.  Of arguments load
    refuses it, and load's message, have the flags' names and the .json
    layout only: any other may be a password.

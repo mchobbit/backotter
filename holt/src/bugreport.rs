@@ -814,7 +814,14 @@ fn learn_flag(c: &mut Collector, flag: &str, value: &str) {
         // server's address without the `rest:`.
         c.learn_text(&shown);
         if let Some(url) = shown.strip_prefix("rest:") {
-            c.learn_secret(url.trim_end_matches('/'));
+            let url = url.trim_end_matches('/');
+            c.learn_secret(url);
+            // rustic-bko's errors leave the login out.
+            if let (Some((scheme, _)), Some((_, rest))) =
+                (url.split_once("://"), url.split_once("REDACTED@"))
+            {
+                c.learn_secret(&format!("{scheme}://{rest}"));
+            }
         }
         if let Some(Ok(s)) = crate::sftp::parse(value) {
             c.learn_login(Some(&s.user), Some(&s.host));
@@ -2674,6 +2681,22 @@ mod tests {
                 "sftp://zo@nas/navi",
                 "zo@nas: Permission denied (publickey).\n",
                 &["zo@", "@nas", "=zo", "navi"],
+            ),
+            // The folder's `@` ends no password.
+            (
+                "sftp://zelda@hyrule:2222/srv/navi@castle",
+                "sftp://zelda@hyrule:2222/srv/navi@castle: no\n",
+                &["zelda", "hyrule", "navi", "castle"],
+            ),
+            (
+                "sftp://zelda@[fd00::7]/srv/navi@castle",
+                "no config in '/srv/navi@castle'\n",
+                &["zelda", "fd00::7", "navi", "castle"],
+            ),
+            (
+                "rest:https://zelda:s3cret@hyrule.lan:8000/castle",
+                "error sending request for url (https://hyrule.lan:8000/castle/config)\n",
+                &["zelda", "s3cret", "hyrule", "castle"],
             ),
             (
                 "rest:https://zelda:s3cret@hyrule.example.org:8000/castle",

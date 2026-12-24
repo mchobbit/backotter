@@ -20,6 +20,8 @@ fn an_address_is_shown() {
             "rest:https://nas/r?password=p@w",
             "rest:https://nas/r?password=REDACTED",
         ),
+        ("sftp://zelda:p/w@nas/r", "sftp://zelda:REDACTED@nas/r"),
+        ("sftp://zelda:22/w@nas/r", "sftp://zelda:REDACTED@nas/r"),
         // Maybe a password.
         ("https://nas:80/me@home", "https://nas:REDACTED@home"),
     ] {
@@ -28,6 +30,8 @@ fn an_address_is_shown() {
     }
     for repo in [
         "sftp:nas:/srv/me@home",
+        "sftp://zelda@nas:2222/srv/me@home",
+        "sftp://zelda@[fd00::7]/srv/me@home",
         "rclone:gdrive:me@home",
         "b2:bucket:me@home",
         "/srv/a:b/me@home",

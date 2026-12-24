@@ -2429,7 +2429,8 @@ this spec's speedups 2 and 7.
   since 2026-12-23, then room, then load a core, the fleet/store-mirror
   host's counted 4 higher; `BKO_PICK_HOST`
   for tests), and when it gives none or a host outside `--hosts`, the first
-  of them in `hosts.py names --ties` order (cinqcent before chopin). One
+  of them in `hosts.py names --ties` order (cinqcent before chopin; since
+  2026-12-23, by their heat, chopin before cinqcent). One
   host collects its own round, `--dist-only` copies from its one `--hosts`
   as before, and `--split legacy` keeps "Chopin, else the first given". The
   host part is unchanged. promote-bins.sh's `--from` is any enabled amd64

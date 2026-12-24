@@ -1464,3 +1464,34 @@ fn the_dumps_numbers_of_a_btrfs_on_a_seed() {
         Some(&Value::Bool(true))
     );
 }
+
+/// Linux swaps on a file that is on one device only, and the restore may put
+/// one of the merged btrfs on two: the note says so, and what to do.
+#[test]
+fn a_swap_file_on_a_btrfs_on_a_seed() {
+    let line = "/srv/swap/file none swap sw 0 0\n";
+    let with = |fstab: &str, on: bool| {
+        let t = sprouted(60 * MIB);
+        let more = |f: &str, l: &str| {
+            let was = std::fs::read_to_string(t.root().join(&f[1..])).unwrap();
+            t.file(f, was + l);
+        };
+        more("/etc/fstab", fstab);
+        if on {
+            more("/proc/swaps", "/srv/swap/file file 1048572 0 -3\n");
+        }
+        let b = plan(&run(&t, true, runner()), &[]);
+        one(&b.notes, SPROUT).to_string()
+    };
+    let none = with("", false);
+    assert!(!none.contains("swap"), "{none}");
+    // (On another filesystem.)
+    assert_eq!(with("/swapfile none swap sw 0 0\n", false), none);
+    for (fstab, on) in [(line, false), ("", true), (line, true)] {
+        assert_eq!(
+            with(fstab, on),
+            none.clone()
+                + "; the swap file /srv/swap/file may come back on more than one of these devices, and Linux takes one that is on one device only: where swapon refuses it on the restored system, take vdc out of the btrfs (btrfs device remove), if the rest has room for its files, or put the swap on another filesystem"
+        );
+    }
+}

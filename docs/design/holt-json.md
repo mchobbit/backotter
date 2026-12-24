@@ -2183,7 +2183,8 @@ point, where it has a line: format makes it anew and the restore puts
 nothing in it, since no backup of files has its files; an LV's is still
 `other`; load/unbacked.rs; or, since 2026-12-24, `btrfs_seed`, a btrfs's
 seed device, made one of its ordinary devices, or a seed that nothing is
-built on, made an ordinary btrfs, all its files restored:
+built on, made an ordinary btrfs, all its files restored, with what to
+do where a swap file on it comes back on more than one device:
 load/seeds.rs), and `other` (among them, audit B5's
 WARNING notes on BIOS boot code a restore doesn't write back: a disk that
 boots by BIOS too, GRUB in a partition behind another MBR's code, a hybrid

@@ -815,6 +815,42 @@ fn said<T: AsRef<str>>(v: &Value, devs: &[T]) -> String {
     each.join(", ")
 }
 
+/// What the note of the btrfs FS of the layout V, made on the seeds' devices
+/// THEIRS too, says of the source's swap files on it: Linux takes one that is
+/// on one device only, as each was, and the restore writes it wherever there
+/// is room.
+fn swap_words(v: &Value, fs: &Value, theirs: &[&str]) -> String {
+    let devs = strs(fs, "devices");
+    let mounts = v.arr_at(&["storage", "mounts"]);
+    let here = |f: &String| {
+        mounts
+            .iter()
+            .filter_map(|m| Some((s(m, "target")?, m)))
+            .filter(|(at, _)| super::reformat::under(f, at))
+            .max_by_key(|(at, _)| at.len())
+            .is_some_and(|(_, m)| s(m, "device").is_some_and(|d| devs.contains(&d)))
+    };
+    let mut files = super::reformat::all_swap_files(v);
+    files.retain(here);
+    if files.is_empty() {
+        return String::new();
+    }
+    // (More of its own, and it may be on two still.)
+    let out = if devs.len() == theirs.len() + 1 {
+        format!(
+            "take {} out of the btrfs (btrfs device remove), if the rest has room for its files, or ",
+            said(v, theirs)
+        )
+    } else {
+        String::new()
+    };
+    let many = if files.len() == 1 { "" } else { "s" };
+    format!(
+        "; the swap file{many} {} may come back on more than one of these devices, and Linux takes one that is on one device only: where swapon refuses it on the restored system, {out}put the swap on another filesystem",
+        files.join(", ")
+    )
+}
+
 /// The seeds L of the layout V as a line names them.
 fn seed_words(v: &Value, l: &[(String, Option<String>)]) -> String {
     let each: Vec<String> = l
@@ -1096,12 +1132,13 @@ impl Builder<'_> {
             ""
         };
         let text = format!(
-            "btrfs {id} was built on {}: it's made as one ordinary btrfs on {}{files}; {} {} no seed any more, and what it had changed or deleted of the files there isn't in the backup{}",
+            "btrfs {id} was built on {}: it's made as one ordinary btrfs on {}{files}; {} {} no seed any more, and what it had changed or deleted of the files there isn't in the backup{}{}",
             seed_words(&self.layout.v, was),
             said(&self.layout.v, &strs(fs, "devices")),
             said(&self.layout.v, &theirs),
             if theirs.len() == 1 { "is" } else { "are" },
             m.changed.concat(),
+            swap_words(&self.layout.v, fs, &theirs),
         );
         self.coded_note(
             Note::new(NoteCode::NotRestored, text)

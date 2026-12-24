@@ -296,7 +296,7 @@ fn oldest_kernel(v: &Value) -> Option<(u32, u32)> {
     all.iter().filter_map(|k| kernel_version(k)).min()
 }
 
-fn under(path: &str, top: &str) -> bool {
+pub(super) fn under(path: &str, top: &str) -> bool {
     top == "/" || path == top || path.starts_with(&format!("{top}/"))
 }
 
@@ -328,10 +328,17 @@ pub fn holds(v: &Value, c: &Change, path: &str) -> bool {
     owner.is_some_and(|o| o == c.mount || c.folded.contains(&o))
 }
 
-/// The swap files on C's filesystem (`holds`): those swapped on when the
-/// dump was made (`storage.swaps`), then fstab's swap entries that name a
-/// file (not a device), each once.
+/// The swap files on C's filesystem (`holds`).
 pub fn swap_files(v: &Value, c: &Change) -> Vec<String> {
+    let mut out = all_swap_files(v);
+    out.retain(|f| holds(v, c, f));
+    out
+}
+
+/// The source's swap files: those swapped on when the dump was made
+/// (`storage.swaps`), then fstab's swap entries that name a file (not a
+/// device), each once.
+pub(super) fn all_swap_files(v: &Value) -> Vec<String> {
     let on = arr(v, &["storage", "swaps"])
         .iter()
         .filter(|sw| s(sw, "type").as_deref() == Some("file"))
@@ -346,7 +353,7 @@ pub fn swap_files(v: &Value, c: &Change) -> Vec<String> {
         .filter(|p| p.starts_with('/') && !p.starts_with("/dev/"));
     let mut out: Vec<String> = Vec::new();
     for f in on.chain(listed) {
-        if holds(v, c, &f) && !out.contains(&f) {
+        if !out.contains(&f) {
             out.push(f);
         }
     }

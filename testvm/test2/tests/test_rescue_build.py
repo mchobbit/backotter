@@ -56,9 +56,10 @@ class Code(unittest.TestCase):
 
     def test_the_paths(self):
         src = keys.TreeSource(REPO, scope=keys.RESCUE_SCOPE)
-        paths = keys.rescue_code_paths(src.files() + ["rescue/target/x", "rescue/target-1.85/x", "holt/src/main.rs"])
-        left = set(src.files()) - set(paths)
-        self.assertEqual({p for p in left if not re.match(r"rescue/(tests/|abi/|README\.md\Z|\.gitignore\Z)", p)}, set())
+        files = src.files() + ["rescue/target/x", "rescue/target-1.85/x"]     # (a cargo build in the checkout leaves such ones)
+        paths = keys.rescue_code_paths(files + ["holt/src/main.rs"])
+        left = set(files) - set(paths)
+        self.assertEqual({p for p in left if not re.match(r"rescue/(tests/|abi/|target(-[^/]*)?/|README\.md\Z|\.gitignore\Z)", p)}, set())
         self.assertFalse(set(paths) - set(src.files()))
         for p in ("rescue/Cargo.toml", "rescue/Cargo.lock", "rescue/src/main.rs", "rescue/src/bip39-english.txt", "holt/src/json.rs"):
             self.assertIn(p, paths)

@@ -1,7 +1,6 @@
 //! BB4 against bko-store (docs/design/bko-backup.md, build steps):
 //! backups.txt as `bko-store backups-txt` writes it, from the same
-//! `snapshots --json`, line for line, the one difference listed (this
-//! tool adds a snapshot's `partial:N` tags); and a store store.rs wrote
+//! `snapshots --json`, line for line; and a store store.rs wrote
 //! read by bko-store's own scanner (`store_machines`, what `bko-store
 //! scan` lists for each file system), and a store bko-store made taken
 //! as it is.  bko-store itself is run (stick/layer/usr/local/bin/bko-store,
@@ -79,7 +78,8 @@ fn id(c: char) -> String {
 /// snapshot alone too; times with offsets and fractions, two in one
 /// second, one before 1970; hostnames with white space Python's `\s`
 /// and Rust's both take (and a zero-width space neither does), none, and
-/// a missing one; tags null, `excluded:`, `partial:`.
+/// a missing one; tags null, `excluded:`, `partial:`, and those that
+/// bko-stick-backup alone gives.
 fn snapshots_json() -> String {
     format!(
         r#"[{{"group_key": {{"hostname": "lovelace", "label": "", "paths": ["/"]}}, "snapshots": [
@@ -89,7 +89,7 @@ fn snapshots_json() -> String {
     "hostname": "love\u00a0lace\u3000x\u001fy\u0085z\u200bw  \t v", "tags": []}},
   {{"id": "{z}", "time": "2026-12-16T00:02:03.001Z", "tree": "t", "paths": ["/"], "hostname": "same-second", "tags": ["partial:1"]}},
   {{"id": "{c}", "time": "1969-07-20T20:17:40Z", "tree": "t", "paths": ["/"], "hostname": "",
-    "tags": ["excluded:/a", "excluded:/b", "other", "bko-damaged", "bko-unchecked"]}},
+    "tags": ["left-empty:vda3", "excluded:/a", "degraded:md0", "excluded:/b", "other", "bko-damaged", "bko-unchecked"]}},
   {{"id": "{d}", "time": "2026-12-31T23:59:59-05:00", "tree": "t", "paths": ["/"], "hostname": "x", "tags": null,
     "original": "{e}"}}
 ]}},
@@ -123,25 +123,8 @@ fn backups_txt_against_bko_store() {
     assert_eq!(snaps.len(), 6);
     let ours = store::backups_txt(&snaps);
     eprintln!("bko-store's backups.txt:\n{theirs}bko-backup's:\n{ours}");
-    let (a, b): (Vec<&str>, Vec<&str>) = (theirs.lines().collect(), ours.lines().collect());
-    assert_eq!(a.len(), b.len());
-    let mut partial = 0;
-    for (x, y) in a.iter().zip(&b) {
-        if x == y {
-            continue;
-        }
-        // The one difference: a line's partial: tags, added at its end.
-        let rest = y
-            .strip_prefix(x)
-            .unwrap_or_else(|| panic!("{x:?} against {y:?}"));
-        assert!(
-            rest.split("  ").skip(1).all(|w| w.starts_with("partial:")) && rest.starts_with("  "),
-            "{x:?} against {y:?}"
-        );
-        partial += 1;
-    }
-    assert_eq!(partial, 2, "the two snapshots tagged partial:N");
-    assert!(ours.ends_with('\n') && theirs.ends_with('\n'));
+    assert_eq!(ours, theirs);
+    assert!(ours.contains("  partial:3") && ours.ends_with('\n'));
 }
 
 fn machine_with_repo(s: &Store) -> Machine {
@@ -228,16 +211,23 @@ fn bko_store_reads_our_store() {
     assert_eq!(f.get_str("os"), Some("Debian GNU/Linux 13 (trixie)"));
     assert_eq!(f.get_bool("finished"), Some(true));
     assert_eq!(f.get_u64("backups"), Some(6));
-    assert_eq!(f.get_u64("checked"), Some(3));
+    // Three passed their read-back, one of them without a file.
+    assert_eq!(f.get_u64("checked"), Some(2));
+    assert_eq!(f.get_u64("checked_partial"), Some(1));
     // backups.txt's newest line, to the minute, in UTC.
     assert_eq!(f.get_str("newest"), Some("2027-01-01T04:59:00Z"));
     assert_eq!(f.get_str("newest_checked"), Some("2027-01-01T04:59:00Z"));
+    assert_eq!(
+        f.get_str("newest_checked_partial"),
+        Some("2026-12-16T00:02:00Z")
+    );
     // The same through `bko-store machine-info`.
     let (code, out) = command(&["machine-info", m.path().to_str().unwrap()]);
     assert_eq!(code, 0);
     let mi = json(out.trim()).unwrap();
     assert_eq!(mi.get_str("hostname"), Some("lovelace"));
-    assert_eq!(mi.get_u64("checked"), Some(3));
+    assert_eq!(mi.get_u64("checked"), Some(2));
+    assert_eq!(mi.get_u64("checked_partial"), Some(1));
 
     // A README with no hostname: none, as bko-stick-backup's.
     let bare = Readme { hostname: "", ..r };

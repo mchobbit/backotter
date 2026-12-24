@@ -1091,10 +1091,12 @@ pub fn backup_name(secs: i64) -> String {
 
 // ---- backups.txt ------------------------------------------------------------------
 
-/// The snapshot tags backups.txt adds to a line, in this order: the
-/// folders left out (bko-store's), then the files a partial backup
-/// couldn't read (this tool's addition).
-const LINE_TAGS: [&str; 2] = ["excluded:", "partial:"];
+/// The snapshot tags backups.txt adds to a line (bko-store's `LEFT_OUT`):
+/// a folder left out, a partition left empty, files that couldn't be read,
+/// an array or a pool with a member missing.  This tool gives the first and
+/// the third; the others are of bko-stick-backup's snapshots, in the same
+/// repository.
+const LINE_TAGS: [&str; 4] = ["excluded:", "left-empty:", "partial:", "degraded:"];
 
 /// Whether C is white space as Python's `str.isspace` (bko-store's `\s`)
 /// has it: Unicode's, and the four ASCII separators.
@@ -1103,17 +1105,20 @@ fn py_space(c: char) -> bool {
 }
 
 /// backups.txt (bko-store's `backups-txt`, each snapshot's own hostname):
-/// three comment lines, then one line a snapshot, oldest first (by its
+/// six comment lines, then one line a snapshot, oldest first (by its
 /// time to the second, then ID, as bko-store sorts), its name, `checked`
 /// or `unchecked`, its hostname (white space as `_`, none `-`), its ID's
-/// first 8 digits, its `excluded:` tags, then its `partial:` tags (which
-/// bko-store leaves out).
+/// first 8 digits, and those of its tags that are `LINE_TAGS`, in their
+/// own order.
 pub fn backups_txt(snaps: &[Snapshot]) -> String {
     let mut order: Vec<&Snapshot> = snaps.iter().collect();
     order.sort_by(|a, b| a.utc.0.cmp(&b.utc.0).then_with(|| a.id.cmp(&b.id)));
     let mut out = String::from(
         "# BackOtter: this computer's backups, oldest first.  \"checked\": its\n\
          # read-back check passed.  The repository wins where this file differs.\n\
+         # partial:N: N paths couldn't be read whole; degraded:NAME: the array or\n\
+         # pool NAME was backed up with a member missing; left-empty:NAME: the\n\
+         # partition NAME was left empty (a restore makes it again, empty).\n\
          # name  check  computer  snapshot  [what it left out]\n",
     );
     for s in order {
@@ -1146,9 +1151,8 @@ pub fn backups_txt(snaps: &[Snapshot]) -> String {
             host,
             s.id[..8].to_string(),
         ];
-        for prefix in LINE_TAGS {
-            row.extend(s.tags.iter().filter(|t| t.starts_with(prefix)).cloned());
-        }
+        let shown = |t: &&String| LINE_TAGS.iter().any(|p| t.starts_with(p));
+        row.extend(s.tags.iter().filter(shown).cloned());
         out.push_str(&row.join("  "));
         out.push('\n');
     }
@@ -1510,19 +1514,22 @@ mod tests {
                 'c',
                 "2026-12-15T23:59:00Z",
                 "",
-                &["excluded:/b", "excluded:/c"],
+                &["excluded:/b", "left-empty:sda4", "degraded:md0"],
             ),
         ];
         assert_eq!(
             backups_txt(&snaps),
             "# BackOtter: this computer's backups, oldest first.  \"checked\": its\n\
              # read-back check passed.  The repository wins where this file differs.\n\
+             # partial:N: N paths couldn't be read whole; degraded:NAME: the array or\n\
+             # pool NAME was backed up with a member missing; left-empty:NAME: the\n\
+             # partition NAME was left empty (a restore makes it again, empty).\n\
              # name  check  computer  snapshot  [what it left out]\n\
-             bko2612152359  checked  -  cccccccc  excluded:/b  excluded:/c\n\
-             bko2612160002  unchecked  love_lace_x  aaaaaaaa  excluded:/srv/a  partial:3\n\
+             bko2612152359  checked  -  cccccccc  excluded:/b  left-empty:sda4  degraded:md0\n\
+             bko2612160002  unchecked  love_lace_x  aaaaaaaa  partial:3  excluded:/srv/a\n\
              bko2612160002  checked  lovelace  bbbbbbbb\n"
         );
-        assert_eq!(backups_txt(&[]).lines().count(), 3);
+        assert_eq!(backups_txt(&[]).lines().count(), 6);
     }
 
     fn layout() -> Value {

@@ -2417,11 +2417,12 @@ Where this spec left it open:
   itself up keeps it in `/var/lib/backotter`).  Whichever tool makes the
   store writes it, once.
 - backups.txt is bko-store's `backups-txt`, byte for byte, from the same
-  `snapshots --json`, each line with its snapshot's own hostname, plus
-  its `partial:N` tags after the `excluded:` ones (bko-store leaves them
-  out).  The machine's README.txt is written only once a checked
-  snapshot exists (bko-store's scan takes a README.txt to mean one,
-  `finished`): its `Machine: HOST, OS` line (what the scan shows), the
+  `snapshots --json`, each line with its snapshot's own hostname and the
+  tags bko-store shows (`excluded:`, `left-empty:`, `partial:`,
+  `degraded:`; bko-store counts a checked one with `partial:` apart, in
+  `checked_partial`).  The machine's README.txt is written only once a
+  checked snapshot exists (bko-store's scan takes a README.txt to mean
+  one, `finished`): its `Machine: HOST, OS` line (what the scan shows), the
   checked and the newest snapshot, the disks (the dump's names, sizes,
   models, serials), what was excluded or left out, and the restore by
   hand as bko-stick-backup's, adapted: the store mounted by its file

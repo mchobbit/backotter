@@ -6619,6 +6619,7 @@ fn two_luks(files: &[(&str, &str)], esp: &[(&str, &str)]) -> String {
 }
 
 /// `two_luks`, with THEIRS on the filesystem in L2; a refusal's text too.
+#[allow(clippy::too_many_lines)]
 fn two_luks_with(
     files: &[(&str, &str)],
     esp: &[(&str, &str)],

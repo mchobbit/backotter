@@ -366,7 +366,10 @@ class ImgBoot(Guests):
         env = dict(os.environ)
         env.pop("IMG_BOOT_RELAY", None)
         if relay:
-            env["IMG_BOOT_RELAY"] = os.path.join(self.t, "r")
+            # (A socket's path is at most 104 bytes on the Mac, and self.t is in t2 self-test's own directory.)
+            d = tempfile.mkdtemp(prefix="bko-cr-", dir="/tmp")
+            self.addCleanup(shutil.rmtree, d, True)
+            env["IMG_BOOT_RELAY"] = os.path.join(d, "r")
         r = subprocess.run([sys.executable, "-B", IMG_BOOT, os.path.join(self.t, "log"), "linux", key, "--"]
                            + self.guest(*boots), env=env, capture_output=True, text=True, timeout=120)
         return self.seen(), r.stderr

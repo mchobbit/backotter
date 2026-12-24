@@ -154,7 +154,8 @@ runs it again (audit exec-1, exec-3); status's `next` names it even
 once close's row reads done, and `mount` is refused while `assemble`'s or
 `format`'s is there, as nothing would show later what is missing (QA 3).
 An `assemble` or `format` whose first command failed and changed nothing
-removes it too.  Run again, `partition` needs no
+removes it too, and `left/DISK` (below) is as before.  Run again,
+`partition` needs no
 `--erase` for the table its own first attempt wrote: its mark also names
 each target's size and kernel serial and WWID (device/serial or the
 block device's own serial, as virtio-blk gives it; device/wwid or its
@@ -208,7 +209,7 @@ others:
 
 | Mark | Written | Gone | What goes by it |
 |---|---|---|---|
-| `left/DISK` | as `partition` or `format` begins, and as `partition`, `assemble` or `format` ends, stops or fails | its contents, as soon as `mount`, `restore`, `boot` or (with the tree mounted) `close` has ended well: the volumes are there, whoever made them (the file stays: load made something on the disk, and `boot` or `close` ended with files there that load didn't copy) | what may be made anew without `--erase`, and whether `format` is due (below); whether the copy was made by hand, and `boot` has ended on it |
+| `left/DISK` | as `partition` or `format` begins, and as `partition`, `assemble` or `format` ends, stops or fails (not `assemble` or `format` whose first command failed and changed nothing) | its contents, as soon as `mount`, `restore`, `boot` or (with the tree mounted) `close` has ended well: the volumes are there, whoever made them (the file stays: load made something on the disk, and `boot` or `close` ended with files there that load didn't copy) | what may be made anew without `--erase`, and whether `format` is due (below); whether the copy was made by hand, and `boot` has ended on it |
 | `copied/DISK` | as `restore` begins: the snapshot | as `partition` begins or `format` ends; after a copy that wrote nothing it names the one it named before | which backup's files are there |
 | `partitioned/TARGET` | as `partition` ends | as `partition` begins | the target's table is load's ("Safety", 2) |
 | `STAGE.unfinished` (`partition`, `assemble`, `format`) | as STAGE begins; `assemble`'s says too what of what it makes was open then, and the members of the arrays that hold what they held (below) | as it ends, or its first command failed and changed nothing; `assemble`'s and `format`'s also as `partition` begins, and where `left` goes | STAGE's row is "partly", and `--through` runs it again; `mount` is refused (not for `partition`'s) |

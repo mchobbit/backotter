@@ -1795,6 +1795,9 @@ fn run_core(
         // makes nothing: assemble, with partitions alone.)
         let makes = s.makes() && b.stage(s).iter().any(|c| !c.is_note());
         let mut before = makes.then(|| anew::Before::look(layout, m, sy, b, sys));
+        let left_was = status::disk_marked(anew::LEFT, m, sy, sys).into_iter();
+        let left_was = left_was.filter_map(|f| sys.read(&f).map(|text| (f, text)));
+        let left_was: Vec<_> = left_was.collect();
         // What an earlier attempt of assemble that didn't end made and left
         // open comes down first.
         let mut began = status::AssembleBegan::default();
@@ -1829,19 +1832,25 @@ fn run_core(
             if s == Stage::Format {
                 unmount_format_leftovers(layout, sys, log);
             }
-            if let Err(e) = write_left(ran, Some(false)) {
-                log_line(log, &format!("note: {e}"));
-            }
             // It left nothing half done where its first command failed and
             // changed nothing, nor opened anything (else, or after an earlier
             // attempt, it has BEGUN): what is there, a finished restore
-            // maybe, is as it was.
+            // maybe, is as it was, and so is what load knows of it.
             let mut nodes = b.undo.iter().flat_map(|u| &u.nodes);
             let opened = s == Stage::Assemble
                 && nodes.any(|n| n.starts_with('/') && sys.exists(n) && !began.open.contains(n));
             let still = |was: &anew::Before| !opened && was.still(layout, m, sy, b, sys);
-            if !begun && s != Stage::Partition && before.as_ref().is_some_and(still) {
+            let nothing = !begun && s != Stage::Partition && before.as_ref().is_some_and(still);
+            let marked = if nothing {
                 let _ = std::fs::remove_file(sys.p(&status::unfinished_marker(s)));
+                let mut now = status::disk_marked(anew::LEFT, m, sy, sys).into_iter();
+                let gone = now.try_for_each(|f| forget_mark(sys, &f));
+                gone.and_then(|()| write_records(sys, &left_was))
+            } else {
+                write_left(ran, Some(false))
+            };
+            if let Err(e) = marked {
+                log_line(log, &format!("note: {e}"));
             }
         };
         if let Some(sig) = signal {
@@ -8443,6 +8452,58 @@ mod tests {
             );
             assert!(!mounted.get(), "{failing}: the top level is still mounted");
         }
+    }
+
+    /// Assemble run again takes down what an earlier attempt of it opened, the
+    /// last first, but not what was open before that: another run's array, or
+    /// somebody's.  A volume group's labels go, open or not.
+    #[test]
+    fn an_assemble_stage_run_again_leaves_open_what_was() {
+        let l = corpus_layout("debian13-stack");
+        let m = super::super::target::Mapping {
+            pairs: vec![("vda".into(), "vdc".into()), ("vdb".into(), "vdd".into())],
+            ..Default::default()
+        };
+        let built = super::super::commands::build(&l, &opts_of(&[]), &m);
+        let undone = |was: &[&str], open: &[&str]| {
+            let ran = std::cell::RefCell::new(Vec::new());
+            let step =
+                |c: &Cmd, _: &mut Option<std::fs::File>, _: &Sys, _: &mut Events<'_>, _: &At| {
+                    let w = c.argv.join(" ");
+                    let what = [
+                        "--stop /dev/md/0",
+                        "--stop /dev/md/1",
+                        "cryptsetup close md1_crypt",
+                        "--activate n host-1-vg",
+                        "wipefs --all --types LVM2_member",
+                    ];
+                    ran.borrow_mut()
+                        .push(what.into_iter().find(|x| w.contains(x)));
+                    Ok(Vec::new())
+                };
+            let was: Vec<String> = was.iter().map(|x| (*x).to_string()).collect();
+            let is_open = |n: &str| open.contains(&n);
+            let never = || false;
+            let ev = &mut Events::none(&never);
+            undo_assemble(&built, &was, &is_open, &step, &Sys::host(), ev, &mut None);
+            ran.into_inner()
+                .into_iter()
+                .map(Option::unwrap)
+                .collect::<Vec<_>>()
+        };
+        let (md0, md1, crypt) = ("/dev/md/0", "/dev/md/1", "/dev/mapper/md1_crypt");
+        let group = ["--activate n host-1-vg", "wipefs --all --types LVM2_member"];
+        let all = [
+            "cryptsetup close md1_crypt",
+            "--stop /dev/md/1",
+            "--stop /dev/md/0",
+        ];
+        assert_eq!(undone(&[], &[md0, md1, crypt]), [&group[..], &all].concat());
+        assert_eq!(undone(&[], &[md1]), [&group[..], &all[1..2]].concat());
+        assert_eq!(
+            undone(&[md1, crypt], &[md0, md1, crypt]),
+            [&group[..], &all[2..]].concat()
+        );
     }
 
     /// Audit exec-1 as the VM re-run found it: Tumbleweed's format stage

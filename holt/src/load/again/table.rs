@@ -1817,13 +1817,18 @@ fn a_stage_that_stopped_in_its_first_command_has_not_ended() {
 }
 
 /// One whose first command failed and changed nothing left nothing half done:
-/// what was finished there is opened and mounted as before.
+/// what was finished there is opened and mounted as before, and one from
+/// before the machine started is gone on with to its end.
 #[test]
 fn a_stage_that_changed_nothing_leaves_nothing_half_done() {
-    for on in [On::Array, On::Luks, On::Volume] {
-        for (s, at) in [(Stage::Assemble, " /dev/vdb3"), (Stage::Format, "/dev/")] {
+    const MAKING: [(Stage, &str); 2] = [(Stage::Assemble, " /dev/vdb3"), (Stage::Format, "/dev/")];
+    let all = [On::Array, On::Luks, On::Volume].map(|on| MAKING.map(|s| (on, s)));
+    for (on, (s, at)) in all.into_iter().flatten() {
+        for older in [false, true] {
             let d = Disks::new("again-table-still", on, ["TARGET-1", "TARGET-2"], true);
-            onto(&d, "vdb", A, Fate::Whole, &[]).unwrap();
+            if !older {
+                onto(&d, "vdb", A, Fate::Whole, &[]).unwrap();
+            }
             if s == Stage::Format {
                 d.ok("vdb", A, &["--only", "open", "--commit"]).unwrap();
             }
@@ -1834,8 +1839,10 @@ fn a_stage_that_changed_nothing_leaves_nothing_half_done() {
             ran.retain(|c| !c.is_empty() && !c.starts_with("mkdir "));
             assert_eq!((code, ran.len()), (EXIT_FAILED, 1), "{on:?} {s:?}: {text}");
             assert!(!d.unfinished(), "{on:?} {s:?}");
-            for s in ["open", "mount"] {
-                d.ok("vdb", A, &["--only", s, "--commit"]).unwrap();
+            let then = ["open", "mount", "restore", "boot", "close"];
+            for x in &then[..if older { 5 } else { 2 }] {
+                d.ok("vdb", A, &["--only", x, "--commit"])
+                    .unwrap_or_else(|e| panic!("{on:?} {s:?} {x}: {e}"));
             }
             assert!(d.finished("vdb"));
         }

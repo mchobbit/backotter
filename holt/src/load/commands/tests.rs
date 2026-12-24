@@ -16609,16 +16609,16 @@ fn pbkdf2_keyslots_of_several_hashes_lend_a_grub_passphrase_none() {
 }
 
 /// Where the dump (`content.key_files`) or crypttab (its key file and
-/// `key-slot=`) says which keyslot is the key file's, its hash and kind put
-/// the passphrase's in no doubt (8aa4dbe21's review, finding 2): the other
-/// PBKDF2 keyslot's hash and iterations are copied with no note, whatever
-/// GRUB's version, and the key file's own keyslot keeps its own.
+/// `key-slot=`) says which keyslot is the key file's, it puts the
+/// passphrase's in no doubt (8aa4dbe21's review, finding 2), fewer PBKDF2
+/// iterations of the same hash or an argon2 one: the other PBKDF2 keyslot's
+/// hash and iterations are copied with no note, whatever GRUB's version, and
+/// the key file's own keyslot keeps its own.
 #[test]
 fn a_placed_key_files_keyslot_puts_a_grub_passphrases_in_no_doubt() {
     let mut wrong = Vec::new();
-    let sha512 = keyslot(1, "pbkdf2", 1000).replace(r#""sha256""#, r#""sha512""#);
     for (file, its) in [
-        (sha512, ["--pbkdf=pbkdf2", "--pbkdf-force-iterations=1000", "--hash=sha512"]),
+        (keyslot(1, "pbkdf2", 1000), ["--pbkdf=pbkdf2", "--pbkdf-force-iterations=1000", "--hash=sha256"]),
         (keyslot(1, "argon2id", 1_048_576), ["--pbkdf=argon2id", "--pbkdf-memory=1048576", "--pbkdf-force-iterations=4"]),
     ] {
         let slots = format!("{}, {file}", keyslot(0, "pbkdf2", 400_000));
@@ -16649,22 +16649,19 @@ fn a_placed_key_files_keyslot_puts_a_grub_passphrases_in_no_doubt() {
 /// as the dump or crypttab says, may be GRUB's passphrase's still (8aa4dbe21's
 /// review, finding 3).  With more than twice the iterations of the strongest
 /// PBKDF2 one left, that one may be another key's: nothing is copied, and a
-/// note says why, whatever GRUB's version.  sha256, when the two differ in
-/// hash.  With twice as many or fewer, the one left is copied, no note: two
+/// note says why, whatever GRUB's version.  With twice as many or fewer, the
+/// one left is copied, no note: two
 /// benchmarked on one machine differ by chance (F1 of 904f1d11's review:
 /// 2011023 beside the passphrase's 1923992).
 #[test]
 fn a_key_files_stronger_keyslot_leaves_the_cost_of_a_weaker_one_alone() {
-    let sha512 = |k: String| k.replace(r#""sha256""#, r#""sha512""#);
     let p = |i, n| keyslot(i, "pbkdf2", n);
     let more = |a: &str, b: &str| vec![format!("{a}, left out as a key file's"), format!("has more than twice the iterations of {b}, the most of the others"), "benchmarked here".into()];
     let first = more("keyslot 0 (400000 iterations)", "keyslot 1 (1000 iterations)");
-    let mixed = [&first[..], &["(keyslot 0 sha512, keyslot 1 sha256)".into(), "gets PBKDF2 with sha256".into()]].concat();
     let mut wrong = Vec::new();
     // (the keyslots, the key file's in 0; what is copied; what a note says)
     for (slots, cost, says) in [
         (vec![p(0, 400_000), p(1, 1000)], None, first),
-        (vec![sha512(p(0, 400_000)), p(1, 1000)], None, mixed),
         (
             vec![p(0, 400_000), p(1, 1000), p(2, 199_999)],
             None,
@@ -16672,9 +16669,7 @@ fn a_key_files_stronger_keyslot_leaves_the_cost_of_a_weaker_one_alone() {
         ),
         (vec![p(0, 400_000), p(1, 1000), p(2, 200_000)], Some(200_000), vec![]),
         (vec![p(0, 2_011_023), p(1, 1_923_992)], Some(1_923_992), vec![]),
-        (vec![sha512(p(0, 2_011_023)), p(1, 1_923_992)], Some(1_923_992), vec![]),
         (vec![p(0, 1000), p(1, 400_000)], Some(400_000), vec![]),
-        (vec![sha512(p(0, 1000)), p(1, 400_000)], Some(400_000), vec![]),
     ] {
         let slots = slots.join(", ");
         for grub in [GRUB_212, GRUB_214, Some("")] {
@@ -16688,6 +16683,81 @@ fn a_key_files_stronger_keyslot_leaves_the_cost_of_a_weaker_one_alone() {
                 let (got, notes) = grub_passphrase_cost(&built_from(&t, &[]));
                 if got != cost || notes.len() != usize::from(cost.is_none()) || !says.iter().all(|x| notes[0].contains(x)) {
                     wrong.push(format!("{what}, GRUB {grub:?}, {slots}: {got:?}, {notes:?}"));
+                }
+            }
+        }
+    }
+    assert!(wrong.is_empty(), "{wrong:#?}");
+}
+
+/// The key file whose keyslot was left out may hold the typed passphrase
+/// itself, so another hash there puts the one that would be copied in doubt,
+/// however many iterations either has (2a2d402a's review, findings 2 and 3):
+/// counts of two hashes don't compare, and GRUB may know only one of the two.
+/// Nothing is copied: sha256 benchmarked, and a note says why, whatever
+/// GRUB's version and the volume key digest's hash.  Its argon2 keyslot does
+/// so too, where the source's GRUB may open argon2 and the hash to copy isn't
+/// sha256: the digest's then, which GRUB checked.  Its own keyslot, in the
+/// boot stage, keeps the source's cost.
+#[test]
+fn a_key_files_keyslot_of_another_hash_puts_a_grub_passphrases_cost_in_doubt() {
+    let p = |i, n, hash: &str| keyslot(i, "pbkdf2", n).replace("sha256", hash);
+    let argon = keyslot(1, "argon2id", 1_048_576);
+    let mut wrong = Vec::new();
+    for digest in ["sha256", "sha512"] {
+        for grub in [GRUB_212, GRUB_214, Some("")] {
+            // (the passphrase's keyslot, the key file's; the new one's
+            // iterations and hash; what a note says)
+            let other = |f: &str, k: &str| Some(format!("keyslot 1 ({f}), left out as a key file's (as the dump found, or crypttab's key-slot= says), has another hash than keyslot 0 ({k}), whose cost would be copied"));
+            let mut cases = vec![
+                (p(0, 150_000, "sha512"), p(1, 300_000, "sha256"), None, "sha256", other("sha256", "sha512")),
+                (p(0, 2_122_622, "sha512"), p(1, 6_689_480, "sha256"), None, "sha256", other("sha256", "sha512")),
+                (p(0, 400_000, "sha512"), p(1, 1000, "sha256"), None, "sha256", other("sha256", "sha512")),
+                (p(0, 1_000_000, "sha256"), p(1, 1_900_000, "sha512"), None, "sha256", other("sha512", "sha256")),
+                (p(0, 400_000, "sha256"), p(1, 2_000_000, "sha512"), None, "sha256", other("sha512", "sha256")),
+                (p(0, 2_000_000, "sha256"), p(1, 1000, "sha512"), None, "sha256", other("sha512", "sha256")),
+                // One hash, whichever: copied.
+                (p(0, 400_000, "sha512"), p(1, 400_000, "sha512"), Some(400_000), "sha512", None),
+                (p(0, 400_000, "sha256"), argon.clone(), Some(400_000), "sha256", None),
+            ];
+            cases.push(if grub == GRUB_212 {
+                (p(0, 400_000, "sha512"), argon.clone(), Some(400_000), "sha512", None)
+            } else {
+                (p(0, 400_000, "sha512"), argon.clone(), None, digest, Some("GRUB may not know the hash of keyslot 0 (sha512), whose cost would be copied".into()))
+            });
+            for (pass, file, cost, hash, says) in cases {
+                let slots = format!("{pass}, {file}");
+                let f = crate::json::parse(&file).unwrap();
+                let own = match f.get_u64_lenient("kdf_iterations") {
+                    Some(n) => vec![format!("--pbkdf-force-iterations={n} "), format!("--hash={} ", f.get_str("kdf_hash").unwrap())],
+                    None => vec!["--pbkdf=argon2id ".into(), "--pbkdf-memory=1048576 ".into()],
+                };
+                let digests = |t: &str| swapped(t, r#""tokens":[]"#, &format!(r#""tokens":[],"digest_hashes":["{digest}"]"#));
+                let pinned = with_tab_options(&grub_luks_layout(&slots, Some("/etc/keys/root.key"), grub), &["luks", "key-slot=1"]);
+                let mut recorded = crate::json::parse(&grub_luks_layout(&slots, None, grub)).unwrap();
+                recorded
+                    .at_mut(&["storage", "disks", "0", "partitions", "2", "content"])
+                    .unwrap()
+                    .put("key_files", crate::json::parse(r#"[{"key_file": "/crypto_keyfile.bin", "slot": 1}]"#).unwrap());
+                for (what, t) in [("crypttab", pinned), ("the dump", recorded.compact())] {
+                    let b = built_from(&digests(&t), &[]);
+                    assert!(b.problems.is_empty(), "{:?}", b.problems);
+                    let (c, notes) = (root_passphrase(&b), pbkdf_notes(&b));
+                    let its = cost.map_or(String::new(), |n| format!("--pbkdf-force-iterations={n} "));
+                    let noted = match &says {
+                        None => notes.is_empty(),
+                        Some(x) => notes.len() == 1 && notes[0].contains(x) && notes[0].contains(&format!("gets PBKDF2 with {hash}, which GRUB opens")),
+                    };
+                    let boot = boot_key_adds(&b).join("\n");
+                    if !(c.contains("--pbkdf=pbkdf2 ")
+                        && c.contains(&its)
+                        && c.contains("--pbkdf-force-iterations") == cost.is_some()
+                        && c.contains(&format!("--hash={hash} "))
+                        && noted
+                        && own.iter().all(|o| boot.contains(o)))
+                    {
+                        wrong.push(format!("{what}, GRUB {grub:?}, digest {digest}, {slots}: {c}\n{notes:?}\n{boot}"));
+                    }
                 }
             }
         }
@@ -16851,8 +16921,9 @@ fn deepins_token_says_which_keyslot_is_a_grub_passphrases() {
 /// `luks_grub_passphrase_keyslot`: the strongest PBKDF2 keyslot; with a GRUB
 /// that may open argon2 ones, none beside an argon2 one (both kinds' ids).
 /// Tokens' and reencrypt keyslots aren't the passphrase's, nor one left out
-/// of the view as a key file's, of either kind, unless it is a PBKDF2 one
-/// with more than twice the iterations.
+/// of the view as a key file's, of either kind, unless it is a PBKDF2 one of
+/// another hash or with more than twice the iterations, or an argon2 one that
+/// GRUB may open beside another hash than sha256.
 #[test]
 fn luks_grub_passphrase_keyslot_leaves_pbkdf2_beside_argon2_to_doubt() {
     let c = |slots: &[&String], tokens: &str| {
@@ -16865,16 +16936,19 @@ fn luks_grub_passphrase_keyslot_leaves_pbkdf2_beside_argon2_to_doubt() {
             .map(|k| k.get_str("id").unwrap().to_string())
             .map_err(|d| {
                 let said = |w: &String| {
-                    if let Some((_, w)) = w.split_once("so it may be ") {
-                        w.split_once(" a key file's").unwrap().0.to_string()
-                    } else if let Some((w, _)) = w.split_once(", the most of the others") {
-                        w.replace("left out as a key file's (as the dump found, or crypttab's key-slot= says), ", "")
-                    } else if let Some((_, w)) = w.split_once("the same hash (") {
-                        w.split_once(')').unwrap().0.to_string()
-                    } else {
-                        assert!(w.starts_with("the source has no PBKDF2 keyslot of the passphrase's"), "{w}");
-                        "none".into()
-                    }
+                    let w = w.replace(&format!("{KEY_FILES}, "), "");
+                    // (Each reason's own part: from the first to the second.)
+                    [
+                        ("so it may be ", " a key file's"),
+                        ("the same hash (", ")"),
+                        ("", ", the most of the others"),
+                        ("", ", whose cost would be copied: "),
+                        ("", " the passphrase opened"),
+                        ("the source has ", " of the passphrase's"),
+                    ]
+                    .iter()
+                    .find_map(|(a, z)| Some(w.split_once(a)?.1.split_once(z)?.0.to_string()))
+                    .unwrap_or_else(|| panic!("{w}"))
                 };
                 d.why.iter().map(said).collect::<Vec<_>>()
             })
@@ -16882,7 +16956,7 @@ fn luks_grub_passphrase_keyslot_leaves_pbkdf2_beside_argon2_to_doubt() {
     let id = |c: Value, argon2| id_of(&c, &c, argon2);
     let one = |i: &str| Ok(i.to_string());
     let doubt = |a: &str, p: &str| Err(vec![format!("keyslot {a} (argon2), and {p} (PBKDF2)")]);
-    let none = || Err(vec!["none".to_string()]);
+    let none = || Err(vec!["no PBKDF2 keyslot".to_string()]);
     let stronger = |f: &str, n: u64, p: &str, m: u64| format!("keyslot {f} ({n} iterations), has more than twice the iterations of keyslot {p} ({m} iterations)");
     let (a0, p1, p2) = (keyslot(0, "argon2id", 262_144), keyslot(1, "pbkdf2", 100_000), keyslot(2, "pbkdf2", 400_000));
     let i0 = keyslot(0, "argon2i", 262_144);
@@ -16933,16 +17007,36 @@ fn luks_grub_passphrase_keyslot_leaves_pbkdf2_beside_argon2_to_doubt() {
     assert_eq!(id(c(&[&a0, &p1, &re], ""), true), doubt("0", "keyslot 1"));
     assert_eq!(id(c(&[&a0, &p1, &re], ""), false), one("1"));
     // Several hashes among the PBKDF2 ones the passphrase may have opened:
-    // none, one more than twice as strong left out as a key file's too.  Not
-    // a token's, nor a reencrypt one's (its hash isn't recorded here), nor a
-    // weaker one's left out.
+    // none.  Not a token's, nor a reencrypt one's (its hash isn't recorded
+    // here).
     let s2 = keyslot(2, "pbkdf2", 400_000).replace("sha256", "sha512");
     let two = c(&[&a0, &p1, &s2], "");
-    let words = || "keyslot 1 sha256, keyslot 2 sha512".to_string();
-    assert_eq!(id_of(&two, &two, false), Err(vec![words()]));
-    assert_eq!(id_of(&two, &c(&[&a0, &p1], ""), false), Err(vec![stronger("2", 400_000, "1", 100_000), words()]));
-    assert_eq!(id_of(&two, &c(&[&a0, &s2], ""), false), one("2"));
+    let words = || Err(vec!["keyslot 1 sha256, keyslot 2 sha512".to_string()]);
+    assert_eq!(id_of(&two, &two, false), words());
     assert_eq!(id(c(&[&a0, &p1, &s2], &tpm(2)), false), one("1"));
+    // Nor one of another hash left out as a key file's, stronger or weaker;
+    // one more than twice as strong of the same hash is a reason of its own.
+    let other = |f: &str, p: &str| format!("keyslot {f}, has another hash than keyslot {p}");
+    assert_eq!(id_of(&two, &c(&[&a0, &p1], ""), false), Err(vec![other("2 (sha512)", "1 (sha256)")]));
+    assert_eq!(id_of(&two, &c(&[&a0, &s2], ""), false), Err(vec![other("1 (sha256)", "2 (sha512)")]));
+    let p3 = keyslot(3, "pbkdf2", 1000);
+    assert_eq!(
+        id_of(&c(&[&p1, &s2, &p3], ""), &c(&[&p3], ""), false),
+        Err(vec![other("2 (sha512)", "3 (sha256)"), stronger("1", 100_000, "3", 1000)])
+    );
+    // They aren't weighed where those left are in doubt without them.
+    assert_eq!(id_of(&two, &c(&[&a0, &s2], ""), true), doubt("0", "keyslot 2"));
+    assert_eq!(id_of(&c(&[&p1, &s2, &p3], ""), &c(&[&s2, &p3], ""), false), Err(vec!["keyslot 2 sha512, keyslot 3 sha256".into()]));
+    // An argon2 one left out: only with a GRUB that may open it, beside
+    // another hash than sha256; no PBKDF2 one of sha256 left out with it.
+    let argon = || Err(vec!["keyslot 0 (argon2), may be the one".to_string()]);
+    assert_eq!(id_of(&c(&[&a0, &s2], ""), &c(&[&s2], ""), true), argon());
+    assert_eq!(id_of(&c(&[&a0, &s2], ""), &c(&[&s2], ""), false), one("2"));
+    assert_eq!(id_of(&c(&[&a0, &p1], ""), &c(&[&p1], ""), true), one("1"));
+    assert_eq!(id_of(&two, &c(&[&s2], ""), true), Err(vec![other("1 (sha256)", "2 (sha512)")]));
+    // (A hash the dump doesn't record is the digest's, which GRUB checked.)
+    let n2 = s2.replace(r#""kdf_hash": "sha512", "#, "");
+    assert_eq!(id_of(&c(&[&a0, &n2], ""), &c(&[&n2], ""), true), one("2"));
 }
 
 /// Whether GRUB may open argon2 keyslots: from 2.14 on (2.13, its

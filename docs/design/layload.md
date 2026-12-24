@@ -1801,30 +1801,38 @@ The JSON records how each container was made but never a key.
      - when the PBKDF2 ones don't all have the same hash: the one with the
        most iterations may be a key file's, and GRUB may not open a keyslot
        by its hash (`grub-install` and the like take a LUKS2 container to
-       need sha256: read in GRUB's source, not booted);
-     - when a PBKDF2 one left out as a key file's has more than twice the
-       iterations of the one to copy: the key file may hold the typed
-       passphrase itself, and the keyslots left be other keys'.  (Up to
-       twice, it is copied: cryptsetup benchmarks a keyslot's count as the
-       machine is just then, so two made on one machine differ by chance.)
-  4. A benchmarked keyslot's hash, the volume key's digest's too, is the one
-     the PBKDF2 keyslots weighed in 3 have, or sha256 when they have
-     several.  It is the source's digest's, which GRUB checked, when there
-     are none, and where an argon2 keyslot may be the passphrase's and they
-     have another than sha256, which GRUB may not know.
+       need sha256: read in GRUB's source, not booted).
+  4. Where 3 has one to copy, the keyslots left out in 2 are looked at too,
+     as a key file may hold the typed passphrase itself, and the keyslots
+     left be other keys'.  Nothing is copied either:
+     - when a PBKDF2 one of them has another hash than the one to copy,
+       however many iterations each has: GRUB may know only one of the two,
+       and the iterations of two hashes don't compare (sha256 gets about
+       three times as many in the same time as sha512);
+     - when a PBKDF2 one of them, of the same hash, has more than twice the
+       iterations of the one to copy (up to twice, it is copied:
+       cryptsetup benchmarks a keyslot's count as the machine is just then,
+       so two made on one machine differ by chance);
+     - when one of them is argon2, GRUB is as in 3, and the hash to copy
+       isn't sha256, so GRUB may not know it.  (With sha256 it is copied:
+       argon2's cost doesn't compare with PBKDF2's.  Under 100000 iterations
+       a note says that they may be another key's, and how to have them
+       benchmarked afterwards: cryptsetup's benchmark gives millions, or
+       hundreds of thousands on a slow machine, so a lower count was
+       somebody's choice, as for a random key.)
+  5. A benchmarked keyslot's hash, and the volume key's digest's with it:
+     sha256, when a difference of hashes is among the reasons; else the one
+     the PBKDF2 keyslots that may be the passphrase's have.  But the
+     source's digest's, which GRUB checked, when there are none, or when an
+     argon2 keyslot may be the passphrase's and theirs isn't sha256.
 
   Known limits: an older GRUB with argon2 patched in is taken for the
   release when its package has GRUB's usual name, or it isn't in the system
   at all (Libreboot's), so a key file's PBKDF2 cost can then be copied,
-  unsaid; and of several PBKDF2 keyslots of one hash the strongest may be a
-  key file's, which costs GRUB more time than the source's did; and with
-  GRUB 2.14 or later an argon2 keyslot left out as a key file's isn't
-  compared (its cost is of another kind), so should that key file hold the
-  typed passphrase, a cheap PBKDF2 keyslot of another key's lends its cost:
-  under 100000 iterations a note says so, and how to have them benchmarked
-  afterwards (cryptsetup's benchmark gives millions, or hundreds of
-  thousands on a slow machine, so a lower count was somebody's choice, as
-  for a random key).
+  unsaid; of several PBKDF2 keyslots of one hash the strongest may be a key
+  file's, which costs GRUB more time than the source's did; and with two
+  keyslots that deepin's token names, or one that another token names too,
+  rule 2 holds, and those stay out.
 - Tokens (systemd-tpm2, systemd-fido2, clevis) can't be restored: they're
   bound to hardware or to keys the backup doesn't hold.  `plan` lists them,
   and `status` reminds the administrator to enroll them again after the

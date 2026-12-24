@@ -5080,7 +5080,7 @@ impl Builder<'_> {
                 // (The commands stay: only a note.)
                 let n = num(&ks, "kdf_iterations").filter(|&n| n < WEAK_PASSPHRASE_ITERATIONS)?;
                 let kept = keyslots_of(&grub_passphrase_keyslots(&c, &view).1, "argon2");
-                (!kept.is_empty()).then(|| (n, format!("{} (argon2), left out as a key file's (as the dump found, or crypttab's key-slot= says), may be the one it opened: the source's GRUB ({g}) may open argon2 ones too (2.14 and later do), and the key file may hold the typed passphrase itself", keyslots_called(&kept))))
+                (!kept.is_empty()).then(|| (n, format!("{} (argon2), {KEY_FILES}, may be the one it opened: the source's GRUB ({g}) may open argon2 ones too (2.14 and later do), and the key file may hold the typed passphrase itself", keyslots_called(&kept))))
             }) {
                 let k = keyslots_called(std::slice::from_ref(&ks));
                 self.coded_note(Note::new(NoteCode::LuksPbkdf, format!("LUKS2 on {dev}: GRUB reads /boot through it (GRUB_ENABLE_CRYPTODISK=y), and the new passphrase's keyslot gets the cost of the source's {k}, {n} iterations of PBKDF2, which is little for a typed passphrase (cryptsetup's own benchmark gives far more than {WEAK_PASSPHRASE_ITERATIONS}) and may not be what the source's had: {may}. If {k} wasn't the passphrase's, have cryptsetup benchmark the new one's iterations once the system is restored (cryptsetup luksConvertKey --pbkdf=pbkdf2, with the passphrase)")).with("dev", dev.as_str()));
@@ -16451,12 +16451,16 @@ fn keyslots_called(keyslots: &[Value]) -> String {
 }
 
 /// How many times the iterations of the keyslot whose cost a new passphrase
-/// would get a key file's PBKDF2 keyslot may have before that cost is in
-/// doubt (`luks_grub_passphrase_keyslot`).  cryptsetup takes a keyslot's
-/// count from a benchmark of the machine as it is just then, so two made
-/// alike on one machine differ by chance (2011023 and 1923992, say): that
-/// says nothing of whose they are.
+/// would get a key file's PBKDF2 keyslot of the same hash may have before
+/// that cost is in doubt (`luks_grub_passphrase_keyslot`).  cryptsetup takes
+/// a keyslot's count from a benchmark of the machine as it is just then, so
+/// two made alike on one machine differ by chance (2011023 and 1923992, say):
+/// that says nothing of whose they are.  (Of two hashes they differ anyhow:
+/// about three times as many sha256 iterations take as long as sha512's.)
 const KEY_FILE_KEYSLOT_MARGIN: u64 = 2;
+
+/// Why a keyslot isn't taken for the passphrase's, in a note's words.
+const KEY_FILES: &str = "left out as a key file's (as the dump found, or crypttab's key-slot= says)";
 
 /// PBKDF2 iterations below which a copied cost is little for a typed
 /// passphrase, and worth a note when the source's may have had another
@@ -16519,8 +16523,14 @@ pub(crate) fn luks_grub_passphrase_keyslot(
 ) -> Result<Value, KeyslotDoubt> {
     let (left, out) = grub_passphrase_keyslots(c, view);
     let one = |k: &Value| keyslots_called(std::slice::from_ref(k));
+    // "keyslot 1 (sha256), keyslot 2 (sha512)"
+    let each = |v: &[Value], what: &dyn Fn(&Value) -> String| {
+        v.iter().map(|k| format!("{} ({})", one(k), what(k))).collect::<Vec<_>>().join(", ")
+    };
+    let has = |v: &[Value]| if v.len() == 1 { "has" } else { "have" };
     let its = |k: &Value| num(k, "kdf_iterations");
     let hash = |k: &Value| s(k, "kdf_hash");
+    let hash_word = |k: &Value| hash(k).unwrap_or_else(|| "not recorded".into());
     let pbkdf2 = keyslots_of(&left, "pbkdf2");
     let Some((_, most)) = pbkdf2
         .iter()
@@ -16555,49 +16565,56 @@ pub(crate) fn luks_grub_passphrase_keyslot(
         ));
         new_hash = new_hash.filter(|h| h == "sha256");
     }
-    // (The PBKDF2 ones that may be the passphrase's, in the dump's order.)
-    let mut may = pbkdf2.clone();
-    if why.is_empty() && !several_hashes(&pbkdf2) {
-        // A key file can hold the typed passphrase itself, the keyslots left
-        // then being other keys', at any cost.
-        let margin = its(most).map(|m| m.saturating_mul(KEY_FILE_KEYSLOT_MARGIN));
-        let stronger: Vec<Value> = keyslots_of(&out, "pbkdf2")
-            .into_iter()
-            .filter(|k| margin.is_some_and(|m| its(k).is_some_and(|n| n > m)))
-            .collect();
-        if !stronger.is_empty() {
-            let cost = |k: &Value| format!("{} ({} iterations)", one(k), its(k).unwrap_or(0));
-            why.push(format!(
-                "{}, left out as a key file's (as the dump found, or crypttab's key-slot= says), {} more than twice the iterations of {}, the most of the others: the key file may hold the typed passphrase itself, and the others be other keys', whose cost may be far below what a typed passphrase needs and isn't copied",
-                stronger.iter().map(cost).collect::<Vec<_>>().join(", "),
-                if stronger.len() == 1 { "has" } else { "have" },
-                cost(most)
-            ));
-            may = luks_keyslots(c).filter(|k| pbkdf2.contains(k) || stronger.contains(k)).cloned().collect();
-        }
-    }
     // sha256 is what GRUB's install tools take a LUKS2 container to need.
-    if several_hashes(&may) {
-        let named: Vec<String> = may
-            .iter()
-            .map(|k| format!("{} {}", one(k), hash(k).unwrap_or_else(|| "not recorded".into())))
-            .collect();
+    if pbkdf2.iter().any(|k| hash(k) != hash(most)) {
+        let hashes: Vec<String> = pbkdf2.iter().map(|k| format!("{} {}", one(k), hash_word(k))).collect();
         why.push(format!(
             "the source's PBKDF2 keyslots don't all have the same hash ({}), and the dump doesn't say which of them the passphrase opened: another's hash may be one GRUB can't open it with, so neither a hash nor iterations are copied",
-            named.join(", ")
+            hashes.join(", ")
         ));
         new_hash = Some("sha256".into());
+    }
+    // One to copy, but a key file can hold the typed passphrase itself, the
+    // keyslots left then being other keys', at any cost.
+    let out = if why.is_empty() { out } else { Vec::new() };
+    let (same, other): (Vec<Value>, Vec<Value>) =
+        keyslots_of(&out, "pbkdf2").into_iter().partition(|k| hash(k) == hash(most));
+    if !other.is_empty() {
+        why.push(format!(
+            "{}, {KEY_FILES}, {} another hash than {}, whose cost would be copied: the key file may hold the typed passphrase itself, the iterations of two hashes don't compare, and GRUB may know only one of the two, so neither a hash nor iterations are copied",
+            each(&other, &hash_word),
+            has(&other),
+            each(std::slice::from_ref(most), &hash_word)
+        ));
+        new_hash = Some("sha256".into());
+    }
+    let margin = its(most).map(|m| m.saturating_mul(KEY_FILE_KEYSLOT_MARGIN));
+    let stronger: Vec<Value> =
+        same.into_iter().filter(|k| margin.is_some_and(|m| its(k).is_some_and(|n| n > m))).collect();
+    if !stronger.is_empty() {
+        let cost = |k: &Value| format!("{} iterations", its(k).unwrap_or(0));
+        why.push(format!(
+            "{}, {KEY_FILES}, {} more than twice the iterations of {}, the most of the others: the key file may hold the typed passphrase itself, and the others be other keys', whose cost may be far below what a typed passphrase needs and isn't copied",
+            each(&stronger, &cost),
+            has(&stronger),
+            each(std::slice::from_ref(most), &cost)
+        ));
+    }
+    let costly = keyslots_of(&out, "argon2");
+    let unsure = new_hash.as_deref().is_some_and(|h| h != "sha256");
+    if let Some(grub) = argon2.filter(|_| unsure && !costly.is_empty()) {
+        why.push(format!(
+            "{} (argon2), {KEY_FILES}, may be the one the passphrase opened: the source's GRUB ({grub}) may open argon2 ones too (2.14 and later do), the key file may hold the typed passphrase itself, and GRUB may not know the hash of {}, whose cost would be copied, so neither a hash nor iterations are copied",
+            keyslots_called(&costly),
+            each(std::slice::from_ref(most), &hash_word)
+        ));
+        new_hash = None;
     }
     if why.is_empty() {
         Ok(most.clone())
     } else {
         Err(KeyslotDoubt { why, hash: new_hash })
     }
-}
-
-/// Whether KEYSLOTS don't all have the same PBKDF2 hash.
-fn several_hashes(keyslots: &[Value]) -> bool {
-    keyslots.iter().any(|k| s(k, "kdf_hash") != s(&keyslots[0], "kdf_hash"))
 }
 
 /// The LUKS2 content C's keyslots that no token names, in the dump's order.

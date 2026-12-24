@@ -1,12 +1,13 @@
 # MX Linux 25.4 on the A100 (BackShot1)
 
-**2026-12-24: written, not run yet.** On `os/mx`:
-`testvm/realworld/mx-bootstrap.sh`, its rehearsal `mx-bootstrap-qemu.sh`,
-their unit tests (`testvm/test2/tests/test_mx_bootstrap.py`) and the janitor
-row. No VM has run them. Both went through a dry run on Bigfoot, with
-stand-ins for QEMU, SSH and every command of the image. That tests the order
-of the steps and the checks' own logic, not that MX installs or boots. The
-rehearsal comes next, then the A100.
+**2026-12-24: rehearsed once in QEMU, which failed on two faults of
+BackShot1's own checks. Both are fixed; the second half has to run again.**
+MX installed, booted, was adopted, backed up, wiped and restored, and the
+restored system is the source's (see "The first rehearsal"). The A100 comes
+after a rehearsal that passes. On `os/mx`: `testvm/realworld/mx-bootstrap.sh`,
+its rehearsal `mx-bootstrap-qemu.sh`, their unit tests
+(`testvm/test2/tests/test_mx_bootstrap.py`), BackShot1's two fixes
+(`test_bs1_mx.py`, `test_bs1_manifest.py`) and the janitor row.
 
 MX Linux 25.4 "Infinity", Xfce x64, of 20 December 2026, is Debian 13.8 with
 sysvinit as its default init. The script installs it on the A100 from the
@@ -298,11 +299,54 @@ passphrase that can't be typed. A check that can't be made is a refusal too.
 
 ## BackShot1
 
-No change was needed. bs1-luks already has MX's case: family D, decrypt_keyctl
-replaced by `/usr/local/lib/backshot1/unlock-key`, and on sysvinit the volumes
-that cryptdisks opens. The 25.3 run passed that way, with `UNLOCK=drive` for
-both volumes. The run will be named `debian-13-DATE`, since os-release says
-Debian 13.
+bs1-luks already has MX's case: family D, decrypt_keyctl replaced by
+`/usr/local/lib/backshot1/unlock-key`, and on sysvinit the volumes that
+cryptdisks opens. The 25.3 run passed that way, with `UNLOCK=drive` for both
+volumes, and so did the rehearsal. The run will be named `debian-13-DATE`,
+since os-release says Debian 13.
+
+bs1-verify took two fixes (2026-12-24). Both are in the test tools; what a
+restore writes hasn't changed.
+
+**When the boot is over.** MX has systemd installed, but sysvinit is PID 1.
+`systemctl is-system-running` says "offline" there however long one waits.
+bs1-verify waited its 5 minutes and failed; bs1-backup waited as long before
+its baseline and went on. (25.3's run passed because bs1-verify took any
+state but "unknown" for a finished boot until 1 December.) Now
+`system_settled` knows this case: `systemctl` exists, PID 1 is sysvinit's
+init, and `/etc/inittab` has it run Debian's `rc`. The boot is over, state
+`sysv-rc-finished`, when both of these hold:
+
+- No process has `rc` as an argument, under any of its three names. In MX,
+  `/etc/init.d/rc` is a wrapper from `init-diversity-tools` that becomes
+  `/usr/lib/init/rc` at once, so the name in inittab is never in the process
+  list. The rehearsal script looked for that name, so its check that rc had
+  ended could not fail. Its process lists show that rc had in fact ended at
+  both boots. It looks for the right names now.
+- init has started one of inittab's `respawn` entries, the gettys. They come
+  after the line that runs `rc`, and init waits for that one. So a wrapper
+  under a new name can't pass unseen.
+
+`runlevel` doesn't count: it says 5 before `rc` starts. If `rc` still runs
+after 5 minutes, the check fails and says so. "No unit fails that didn't
+before the backup" is now `n/a` under sysvinit. It used to pass, since
+`systemctl --failed` lists nothing there.
+
+Only that case changes. MX started from GRUB's systemd entry is judged by
+systemd as before. A sysvinit system without `systemctl` still gets
+`no-systemd`, so `n/a` for both checks. That is Devuan with sysvinit. antiX
+26.1 has runit and no `systemctl`: the same `n/a`. Slackware, PCLinuxOS,
+Puppy, EasyOS, dinit and 66 are asked before it, as they were.
+
+**`/etc/current_run_level`.** MX's `/usr/bin/lightdm-shutdown` touches this
+file, and LightDM runs that script as root each time a greeter starts
+(`greeter-setup-script` in `/usr/share/lightdm/lightdm.conf.d/02_MX.conf`).
+At runlevel 0 or 6 it also writes the digit in it. In the rehearsal the file
+was empty, 0644 and root's on both sides, without attributes. Only its mtime
+differed, each time that of the boot. bs1-manifest now expects what the
+script does, where the baseline has the script: a new mtime, `0` or `6`
+written in it, or the file made (it isn't in the image). Other bytes, a file
+emptied or gone, and another mode, owner or attribute still fail.
 
 ## bko-holt
 
@@ -351,6 +395,24 @@ bs1-verify compares every file there with the source, `/usr/sbin/init`'s link
 and ufw's rules among them, and the SSH login itself passes ufw. Its guests
 get 6 GiB of RAM, not 8.
 
+### The first rehearsal (2026-12-24, chopin)
+
+**FAILED**, for the two reasons under "BackShot1". Everything before
+bs1-verify passed: the install with its refusals, both boots, bs1-adopt twice,
+the backup, the wipe, the restore, and the restored system's boot from NVRAM
+with the drive's key. The strict comparison before the first boot and the
+layout comparison both found no differences. bs1-verify then had two
+failures: "the boot finished (system state: offline)", and
+`changed: etc/current_run_level`, the one unexpected path of 285,419.
+
+The kept manifests, compared again with the fixed bs1-manifest: exit 0,
+nothing unexpected. The unfixed one gives the run's own `compare.txt` to the
+byte. (They were read from a copy of the drive's image with `debugfs`.) Not
+run yet, because the harness stopped at the failure: step (f), the restored
+system's boot without the drive. The run's files are
+`chopin:/bkoscratch/mx-wt/fail1` (its WORK_DIR, moved there) and
+`/bkoscratch/mx-wt/rehearse`.
+
 ### What is where (looked at on 2026-12-24, nothing copied)
 
 | | |
@@ -391,15 +453,22 @@ ssh "$H" 'cd /mnt/bko-ram && WEAR_TAG=mx:rehearse DISK_DIR=/bkoscratch/mx-wt/reh
 
 It is over when `rehearse.log` ends with `PASS` or a `FAILED:` line. The
 second half alone, after a failure in it (the installed disk is only its
-backing file, so it is still as the first half left it):
+backing file, so it is still as the first half left it). The first rehearsal's
+WORK_DIR is in `fail1` now, and its second half's directory is moved aside,
+not deleted:
 
 ```
+git -C ~/git/backotter-os-mx archive os/mx | ssh "$H" 'mkdir -p ~/backotter-work/mx-wt && tar -x -C ~/backotter-work/mx-wt'
+ssh -n "$H" 'mv -n /bkoscratch/mx-wt/rehearse/bs1 /bkoscratch/mx-wt/rehearse/bs1.fail1'
 ssh "$H" 'cd /mnt/bko-ram && WEAR_TAG=mx:bs1 setsid -f ~/backotter-work/cmp-run.sh --reserve 1 8 \
   python3 ~/backotter-work/mx-wt/testvm/realworld/backshot1/bs1-qemu.py \
     ~/backotter-work/images/linux/test/backotter-live-linux-dev.20261217.2dd7d12-amd64.img \
-    /mnt/bko-ram/mx-wt/guest /bkoscratch/mx-wt/tools /bkoscratch/mx-wt/rehearse/bs1 --port 3036 \
+    /bkoscratch/mx-wt/fail1/guest /bkoscratch/mx-wt/tools /bkoscratch/mx-wt/rehearse/bs1 --port 3036 \
     --adopted --luks-typed --luks-monitor --discard-on-pass >/bkoscratch/mx-wt/bs1.log 2>&1 </dev/null'
 ```
+
+It takes the scripts for the drive from `~/backotter-work/mx-wt`, so the copy
+comes first.
 
 **The reservation is an estimate.** D 8 is for WORK_DIR: the stick's copy
 (1.3 GB) and the USB drive with the 2.8 GB ISO, about 5 GB in all. M 10 is for

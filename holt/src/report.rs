@@ -3472,7 +3472,13 @@ pub fn build_with(
             image_file(sys, &ctx, m).map(|f| f.trim_end_matches(" (deleted)").to_string())
         };
         let arch = crate::arch::machine(sys);
-        let esps_now = own_places.own_first(mounted_esps(&ctx));
+        let started = crate::efi::loader_device_partuuid(sys).and_then(|u| {
+            let is_it = |id: &String| id.eq_ignore_ascii_case(&u);
+            let mut parts = parts.iter();
+            parts.find(|p| p.partuuid.as_ref().is_some_and(is_it))
+        });
+        let started = started.map(|p| p.device.as_str());
+        let esps_now = own_places.own_first(mounted_esps(&ctx), started);
         crate::sysupdate::read(
             sys,
             &crate::sysupdate::Input {

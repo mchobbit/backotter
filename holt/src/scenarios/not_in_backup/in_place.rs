@@ -20,8 +20,9 @@ fn started_from(t: &Tree, partuuid: &str) {
     t.file(&format!("/sys/firmware/efi/efivars/{name}"), b);
 }
 
-/// The PARTUUID of KDE Linux's own ESP.
+/// The PARTUUIDs of KDE Linux's own ESP, and of `extra_of`'s partition.
 const KDES_ESP: &str = "1b5f04ed-e731-4ac6-933e-83ff25657722";
+const MINE: &str = "5a5a5a5a-1111-4222-8333-444455556666";
 
 /// The warnings of dump V that are about DEV.
 fn warned(v: &Value, dev: &str) -> Vec<String> {
@@ -344,4 +345,78 @@ fn a_reformat_of_a_filesystem_in_no_backup_is_refused_all_the_same() {
             }
         }
     }
+}
+
+/// KDE Linux's own ESP at /boot/efi, with another system's on the same disk
+/// mounted before it: the boot loader's word on where it was started from
+/// tells which is its own, so the dump has that one and not the other, which
+/// it says comes back empty, and load refuses in place.
+#[test]
+fn kde_linuxs_esp_is_the_one_its_loader_was_started_from() {
+    let files = fat_with(&[file("a.txt", "mine")]);
+    let with = |at: &str, first: bool, started: &str| {
+        let t = own_machine("KDE Linux");
+        let mi = std::fs::read_to_string(t.p("/proc/self/mountinfo")).unwrap();
+        let of_esp = |l: &&str| l.contains(" /boot ") && l.contains(" vfat ");
+        let esp = mi.lines().find(of_esp).unwrap();
+        let moved = esp.replace(" /boot ", &format!(" {at} "));
+        t.file("/proc/self/mountinfo", mi.replace(esp, &moved));
+        if at != "/boot" {
+            std::fs::rename(t.p("/boot"), t.p("/was")).unwrap();
+            std::fs::create_dir_all(t.p("/boot")).unwrap();
+            std::fs::rename(t.p("/was"), t.p(at)).unwrap();
+        }
+        extra_of(&t, "nvme0n1", Some("/media/OTHER"), [ESP, "vfat"], &files);
+        if first {
+            let mi = std::fs::read_to_string(t.p("/proc/self/mountinfo")).unwrap();
+            let last = mi.lines().next_back().unwrap().to_string();
+            let rest = mi.replace(&format!("{last}\n"), "");
+            t.file("/proc/self/mountinfo", format!("{last}\n{rest}"));
+        }
+        if !started.is_empty() {
+            started_from(&t, started);
+        }
+        (own_dump("KDE Linux", &t, &[]).unwrap(), t)
+    };
+    let its = |v: &Value| {
+        let esp = v.at(&["boot", "sysupdate", "kdelinux", "esp"]).unwrap();
+        esp.get_str("device").unwrap().to_string()
+    };
+    for (at, first) in [
+        ("/boot", false),
+        ("/boot", true),
+        ("/boot/efi", false),
+        ("/boot/efi", true),
+    ] {
+        let (v, t) = with(at, first, KDES_ESP);
+        assert_eq!(its(&v), "nvme0n1p1", "{at} {first}");
+        let disks = [("nvme0n1", "vdc")];
+        let (on, args) = (itself(&t, &disks), in_place(&disks));
+        let p = only_copies(&v, &on, &args, &[]);
+        let devs: Vec<&str> = p.iter().filter_map(|p| p.str_field("dev")).collect();
+        assert_eq!(devs, ["nvme0n1p3"], "{at} {first}");
+        // Without that word, or with one of no partition here, as ever: by
+        // the place, then by the order.
+        for started in ["", MINE] {
+            let own = if at == "/boot/efi" && first {
+                "nvme0n1p3"
+            } else {
+                "nvme0n1p1"
+            };
+            let nowhere = started.replace("5a5a5a5a", "00000000");
+            assert_eq!(its(&with(at, first, &nowhere).0), own, "{at} {first}");
+        }
+    }
+    // Of a system that the rescue stick opened the word is the stick's.
+    let (_, t) = with("/boot/efi", true, KDES_ESP);
+    let by = crate::sys::SourceChroot {
+        altroot: "/mnt/bko-src".into(),
+        ..Default::default()
+    };
+    let r = Box::new(FakeRunner::default());
+    let sys = Sys::new(t.root(), r, true).with_source(Some(by));
+    assert_eq!(crate::efi::loader_device_partuuid(&sys), None);
+    let sys = Sys::new(t.root(), Box::new(FakeRunner::default()), true);
+    let own = crate::efi::loader_device_partuuid(&sys);
+    assert_eq!(own.as_deref(), Some(KDES_ESP));
 }

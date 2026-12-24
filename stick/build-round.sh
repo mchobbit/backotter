@@ -101,8 +101,8 @@
 # known commit where every other commit is this round's is no other build but a
 # copy of this one cut short (a binary goes before its commit file): the round
 # goes on and copies over it, and fails when the collector still has one after
-# the gather (no unit of this run made it).  A host's own part leaves such a copy
-# out of its SHA256SUMS, so that t2 doesn't take the round there for a whole one,
+# the gather (no unit of this run made it).  A host's own part and --sums leave such
+# a copy out of SHA256SUMS, so that t2 doesn't take the round there for a whole one,
 # and --dist-only copies from no host that has one.  --replace takes the name, from a
 # build no run is testing: the other build's bin and check, or the cut copy's,
 # are deleted there first (its logs stay; every build makes src and prepped again),
@@ -1150,13 +1150,12 @@ fi
 
 # SHA256SUMS of BIN: binaries, commit and digest files (every file but the
 # SHA256SUMS and build-* ones), on the arm64 host none; and each arm64
-# directory's own, of its files.  ARM_SUMS: those, relative to BIN.  A host's
-# part leaves a copy cut short ("The name") out: facts_host.py's round_complete
-# takes a binary that is listed for a whole one.  (--sums lists every file: the
-# Mac asks the collector for such a copy first.)
+# directory's own, of its files.  ARM_SUMS: those, relative to BIN.  A copy cut
+# short ("The name") is left out, and named: facts_host.py's round_complete
+# takes a binary that is listed for a whole one.
 shasums() {
-    local d n cut=""
-    [[ $mode == sums ]] || cut=$(held_by "$BIN" | grep ' ? ')
+    local d n cut
+    cut=$(held_by "$BIN" | grep ' ? ')
     [[ -z $cut ]] || log "left out of SHA256SUMS: a copy cut short ($(held_text <<<"$cut"))"
     cut=$(sed 's,^[^ ]* ? ,./,' <<<"$cut")
     if [[ $armhost == yes ]]; then

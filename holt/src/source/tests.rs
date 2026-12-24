@@ -936,6 +936,8 @@ fn luks_lvm_opens_reopens_under_crypttab_names_and_closes() {
     let again = f.index("cryptsetup open --readonly --key-file /run/k /dev/vda3 dm_crypt-0");
     assert!(first < closed && closed < again);
     assert!(f.index("blockdev --setro /dev/vda") < first);
+    // crypttab has it by its UUID: the ESP isn't searched for a name.
+    assert!(!f.called(&format!("/dev/vda1 {WORK}/probe")));
     // LVM: no devices file, only the mapping's PV, read-only, no archive.
     let vgc = f
         .calls
@@ -1205,6 +1207,20 @@ fn a_mapping_name_cryptsetup_refuses_is_passed_over() {
             all_closed(&f, &["/dev/vda"]);
         }
     }
+}
+
+/// Nor is it used where fstab has it for `/`, or for a volume that `/` isn't
+/// on.
+#[test]
+fn a_name_that_cannot_be_used_is_passed_over_for_every_volume() {
+    let long = "\u{437}".repeat(13);
+    let map = "UUID=E1 /efi vfat defaults 0 2\nUUID=D2 /srv/data ext4 defaults 0 2\n";
+    let slash = crate::sys::dm_escaped(&long);
+    let fstab = format!("/dev/mapper/{slash} / ext4 defaults 0 1\n{map}");
+    assert_eq!(two_luks(&[("etc/fstab", &fstab)], &[]), "luks-L1, luks-L2");
+    let grub = format!("GRUB_CMDLINE_LINUX=\"rd.luks.name={L2}={long}\"\n");
+    let files = [("etc/default/grub", grub.as_str())];
+    assert_eq!(two_luks(&files, &[]), "cryptroot, luks-L2");
 }
 
 /// The installed system's crypttab and mdadm.conf are read though a byte in
@@ -7121,6 +7137,17 @@ fn a_name_that_may_be_the_root_s_stops_the_open_too() {
 }
 
 #[test]
+fn the_boot_entries_name_a_volume_that_crypttab_lacks() {
+    // Though it has the one that `/` is on.
+    let fstab = "/dev/mapper/cryptroot / ext4 defaults 0 1\nUUID=E1 /efi vfat defaults 0 2\n/dev/mapper/data /srv/data ext4 defaults 0 2\n";
+    let tab = format!("cryptroot UUID={L1} none luks\n");
+    let files = [("etc/fstab", fstab), ("etc/crypttab", &tab)];
+    let entry = format!("options root=/dev/mapper/cryptroot rd.luks.name={L2}=data\n");
+    let esp = [("loader/entries/arch.conf", entry.as_str())];
+    assert_eq!(two_luks(&files, &esp), "cryptroot, data");
+}
+
+#[test]
 fn with_an_old_disk_here_a_name_in_doubt_goes_to_no_volume() {
     // The system was moved to a new disk, and the old one is in too: a line
     // of its days has the name of the root's volume for L2.  Such a line may
@@ -7677,6 +7704,9 @@ fn a_luks_uuid_that_fstab_uses_may_be_the_name_of_another_volume() {
     }
     let line = format!("rd.luks.name=gone={name}");
     assert_eq!(open(&named, "", &line), missing);
+    let limine = format!("/Arch\n    protocol: linux\n    cmdline: {line} rw\n");
+    let files = [("etc/fstab", named.as_str())];
+    assert_eq!(two_luks(&files, &[("limine.conf", &limine)]), missing);
     // crypttab has the new one by a kernel's name: vdb3 may be another there,
     // unless something calls the old one otherwise.
     let path = format!("{}# {L3}\n", tab("/dev/vdb3"));
@@ -7754,6 +7784,21 @@ fn another_system_s_entry_gives_only_the_names_that_nothing_is_against() {
         two_luks(&[("etc/fstab", &away)], &esp),
         "cryptroot, luks-L2"
     );
+    // Nor is it, if crypttab has the name for another here by the kernel's
+    // name for that, and an earlier file has a different one.
+    let grub = format!("#GRUB_CMDLINE_LINUX=\"rd.luks.name={L2}=old\"\n# {L3}\n");
+    let map = format!("{fstab}UUID=D2 /srv/vol ext4 defaults 0 2\n");
+    let files = [
+        ("etc/fstab", map.as_str()),
+        ("etc/default/grub", &grub),
+        ("etc/crypttab", "data /dev/vdb3 none luks\n"),
+    ];
+    let data = entry(&data);
+    let esp = [
+        ("loader/entries/a.conf", own.as_str()),
+        ("loader/entries/b.conf", &data),
+    ];
+    assert_eq!(two_luks(&files, &esp), "cryptroot, luks-L2, data");
     // But the system's own configuration is sure.
     let entry = entry(&old);
     let esp = [

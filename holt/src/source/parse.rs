@@ -1507,9 +1507,15 @@ mod tests {
                 pair(&second, "c")
             ]
         );
+        // A line's own cryptdm= comes before one that is by itself.
+        let alone = format!("cryptdm=a\ncryptroot=UUID={u}\ncryptroot=UUID={u} cryptdm=b\n");
+        assert_eq!(
+            cmdline_luks_names(&alone),
+            [pair(&first, "b"), pair(&first, "a")]
+        );
         // A loader entry is one command line; of grub.cfg each line is one.
         let entry =
-            "title A\n#options x\nlinux /v\noptions a=1 \\\n b=2\n\toptions c=3 # d\noptional e\n";
+            "title A\n#options x\nlinux /v\noptions a=1 \\\n b=2\n\toptions c=3 # d\noptionse f\n";
         let words = |l: &String| l.split_whitespace().collect::<Vec<_>>().join(" ");
         let lines = |text: &str| boot_lines(text).iter().map(words).collect::<Vec<_>>();
         assert_eq!(lines(entry), ["a=1 b=2 c=3"]);

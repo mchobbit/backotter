@@ -1887,6 +1887,25 @@ fn nothing_is_mounted_while_a_stage_has_not_ended() {
                 say(&resume)
             );
             d.let_go();
+            if s == "format" {
+                // Closed, it has to be opened first (/boot, made as load was
+                // killed, shows all the same).
+                let (code, text, ran) = d.go("vdb", A, &only("mount"));
+                assert_eq!((code, ran.len()), (EXIT_PLAN_PROBLEMS, 0), "{}", say(&text));
+                let (then, way) = if refused && on == On::LuksVolume {
+                    (then, way)
+                } else {
+                    let way = "--only open, then --only format".to_string();
+                    (format!("run {way} again"), way)
+                };
+                assert!(
+                    text.ends_with(&format!(
+                        "may be missing; {then}\nbko-holt load: nothing was mounted; run {way}\n"
+                    )),
+                    "{}",
+                    say(&text)
+                );
+            }
             let close = ["--through", "close", "--commit"];
             let start = format!("; to start again, run {started}, which wipes it first");
             if (on, s) == (On::LuksVolume, "format") {

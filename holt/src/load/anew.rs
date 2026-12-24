@@ -601,6 +601,11 @@ pub(crate) fn unfinished(layout: &Layout, mapping: &Mapping, sys: &Sys) -> Optio
         .find(|s| status::unfinished_here(*s, layout, mapping, sys))
 }
 
+/// Whether something that assemble made is closed.
+fn closed(built: &Built, sys: &Sys) -> bool {
+    built.filesystems.iter().any(|f| !sys.exists(&f.0))
+}
+
 /// The mount stage's, while an assemble or format stage is `unfinished`, and
 /// what to run instead: nothing else shows what that didn't come to, and
 /// mounted, all of it would count as made.
@@ -623,6 +628,9 @@ pub(crate) fn unfinished_problem(
         .filter_map(|p| Some(format!("--erase /dev/{}", p.str_field("target")?)))
         .collect();
     let mut way = format!("--only {}", s.name());
+    if s == Stage::Format && closed(built, sys) {
+        way = format!("--only open, then {way}");
+    }
     let mut then = format!("run {way} again");
     if !erase.is_empty() {
         way = format!("--only partition with {}", erase.join(" "));
@@ -711,14 +719,12 @@ pub(crate) fn problems(
     there.retain(|(p, f)| {
         !known.knows(f) && !again(p) && !(arrays_first && p.stage == Stage::Format)
     });
-    let nodes = || built.filesystems.iter().map(|f| &f.0);
-    // Whether what assemble made is closed.
-    let closed = nodes().any(|n| !sys.exists(n));
-    // Where it made what a file system was in anew (with --erase), beside
-    // one that is there still.
+    // Where assemble made what a file system was in anew (with --erase),
+    // beside one that is there still.
     let empty = || {
         let fam = Family::of_layout(&layout.v);
-        let node = nodes().find(|n| sys.exists(n) && status::kind_at(sys, fam, n).is_none())?;
+        let mut nodes = built.filesystems.iter().map(|f| &f.0);
+        let node = nodes.find(|n| sys.exists(n) && status::kind_at(sys, fam, n).is_none())?;
         Some(format!("there is no file system on {node}"))
     };
     for (src, d, t) in targets {
@@ -744,7 +750,7 @@ pub(crate) fn problems(
                 Stage::Assemble if known.due && known.made.is_empty() => {
                     "--only open, then --only format"
                 }
-                Stage::Format if !closed => "--only mount",
+                Stage::Format if !closed(built, sys) => "--only mount",
                 _ => "--only open, then --only mount",
             };
             let format_too = [None, Some(Stage::Format)];

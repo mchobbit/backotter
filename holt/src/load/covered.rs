@@ -12,7 +12,9 @@
 //!     over /srv, whose line in fstab names the first.  The line may name a
 //!     third as well, or a share or a memory filesystem that isn't mounted
 //!     for the restore.  What was on it goes onto what is mounted there, or
-//!     into the directory, and it comes back empty itself.
+//!     into the directory, and it comes back empty itself.  One that was seen
+//!     through a view of its own place (a bindfs, a union) counts as well: the
+//!     backup's source there is that view, which no restore mounts.
 //!
 //! One that was hidden at one place, but read at another, is neither: it is
 //! mounted where it was read, and gets its own files (load/elsewhere.rs).
@@ -483,8 +485,8 @@ impl Builder<'_> {
     }
 
     /// The filesystems (of a btrfs, the subvolumes) that the backup was read
-    /// from, each with its places.  On a system whose backup is its own tree
-    /// only where it hid another.
+    /// from, each with its places, also through a view of the place itself.  On
+    /// a system whose backup is its own tree only where it hid another.
     fn read_at(&self) -> Vec<Vec<Place<'_>>> {
         let v = &self.layout.v;
         let entries = v.arr_at(&["storage", "mounts"]);
@@ -504,17 +506,26 @@ impl Builder<'_> {
             if covered::own_tree(v, mount).is_some() && !hid(from) {
                 continue;
             }
-            let i = *known.entry(covered::identity(mount)).or_insert(out.len());
-            if i == out.len() {
-                out.push(Vec::new());
+            // (Such a view shows the last one below it that was seen.)
+            let below = self.hidden.found.iter().rev();
+            let mut below = below
+                .filter(|(_, c)| covered::shows_its_place(mount) && !c.seen.lost())
+                .map(|(i, _)| &entries[*i])
+                .filter(|e| !covered::shows_its_place(e));
+            let shown = below.find(|e| e.get_str("target") == Some(from));
+            for mount in std::iter::once(mount).chain(shown) {
+                let i = *known.entry(covered::identity(mount)).or_insert(out.len());
+                if i == out.len() {
+                    out.push(Vec::new());
+                }
+                let of = |k: &str| b.get_str(k) == mount.get_str(k);
+                out[i].push(Place {
+                    path,
+                    from,
+                    mount,
+                    listed: of("device") && of("source"),
+                });
             }
-            let of = |k: &str| b.get_str(k) == mount.get_str(k);
-            out[i].push(Place {
-                path,
-                from,
-                mount,
-                listed: of("device") && of("source"),
-            });
         }
         out
     }
@@ -613,9 +624,11 @@ impl Builder<'_> {
         let Place {
             path, from, mount, ..
         } = p;
-        // (Mounted there twice, it hid itself too.)
+        // (Mounted there twice, it hid itself too; and a view only shows.)
         let entries = v.arr_at(&["storage", "mounts"]);
-        let another = |h: &&Value| covered::identity(h) != covered::identity(e);
+        let another = |h: &&Value| {
+            covered::identity(h) != covered::identity(e) && !covered::shows_its_place(h)
+        };
         let hid = self.hidden.found.iter().map(|(i, _)| &entries[*i]);
         let hid = hid.filter(|h| h.get_str("target") == Some(from));
         let hid: Vec<&Value> = hid.filter(another).collect();

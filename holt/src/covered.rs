@@ -14,7 +14,8 @@
 //!
 //! Nothing is said, as nothing is lost, of
 //!   - one that is seen all the same, at another place or in what covers it:
-//!     a bind of the same tree, systemd-sysext's overlay on a /usr of its own
+//!     a bind of the same tree, systemd-sysext's overlay on a /usr of its own,
+//!     a union (mergerfs) with the place as one of its branches
 //!     (`mounts::shows`);
 //!   - a btrfs's top level, where every subvolume that the dump lists is seen
 //!     so, and it has no files outside them (`own_files`, report/btrfs.rs; an
@@ -124,6 +125,14 @@ impl Cover {
         [&self.target, &self.source]
             .iter()
             .all(|p| trim(p) == trim(at))
+    }
+
+    /// Whether it is a union of directories with AT, which it is mounted on,
+    /// among them.
+    pub(crate) fn is_union_with(&self, at: &str) -> bool {
+        let dirs = mounts::source_dirs(&self.fstype, &self.source);
+        let is_at = |p: &str| trim(p) == trim(at);
+        dirs.len() > 1 && is_at(&self.target) && dirs.into_iter().any(is_at)
     }
 
     fn to_json(&self) -> Value {
@@ -338,9 +347,18 @@ pub(crate) fn is_source(all: &[Mount], m: &Mount) -> bool {
 /// source is what covers it) counts as read where any mount shows it: then
 /// the hidden mount isn't what keeps it out of the backup.
 fn seen(v: &Value, all: &[Mount], e: &Value, m: &Mount, c: &Mount) -> Seen {
-    if mounts::seen_at(all, &m.target).is_some_and(|x| mounts::shows(all, x, m)) {
-        return Seen::Moot;
+    let there = mounts::seen_at(all, &m.target).filter(|x| mounts::shows(all, x, m));
+    match there {
+        None => seen_apart(v, all, e, m, c),
+        // (A union has the files of its other branches as well, so that load is
+        // to know of one that was read at another place too.)
+        Some(x) if x.is_union() && seen_apart(v, all, e, m, c) == Seen::All => Seen::All,
+        Some(_) => Seen::Moot,
     }
+}
+
+/// The same, but for what is seen at its place.
+fn seen_apart(v: &Value, all: &[Mount], e: &Value, m: &Mount, c: &Mount) -> Seen {
     let devs = devices(v, e);
     let sources = v.arr_at(&["storage", "backup_sources"]).iter();
     let its: Vec<&Value> = sources
@@ -410,11 +428,15 @@ fn seen(v: &Value, all: &[Mount], e: &Value, m: &Mount, c: &Mount) -> Seen {
         && c.devno == m.devno
         && c.fstype == m.fstype
         && mounts::below(&m.root, &c.root);
+    // (With a third between them at its place, a view shows that one.)
+    let mut on_it = all.iter().filter(|x| x.parent == m.id && x.id != m.id);
+    let on_it = on_it.find(|x| x.target == m.target);
+    let is_viewed = on_it.is_none_or(|x| x.id == c.id) && c.views_in(&m.target);
     if m.root == "/" && read_inside > 0 && !has_more {
         Seen::All
     } else if some {
         Seen::Subvolumes
-    } else if a_part || c.views_in(&m.target) {
+    } else if a_part || is_viewed {
         Seen::Part
     } else {
         Seen::Nothing
@@ -781,6 +803,15 @@ pub(crate) fn directory(e: &Value) -> String {
         Some(p) if p.starts_with("only") => format!(" ({p})"),
         _ => String::new(),
     }
+}
+
+/// Whether E, an entry of `storage.mounts`, shows what was mounted at its place
+/// before it: a bindfs of that directory on itself, or a union (mergerfs) that
+/// has it as a branch.
+pub(crate) fn shows_its_place(e: &Value) -> bool {
+    let of = |k: &str| e.get_str(k).unwrap_or_default();
+    let dirs = mounts::source_dirs(of("fstype"), of("source"));
+    dirs.iter().any(|d| trim(d) == trim(of("target")))
 }
 
 /// The places where a backup reads the partitions of a system whose backup is

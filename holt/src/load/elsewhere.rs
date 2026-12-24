@@ -146,7 +146,11 @@ pub(crate) fn settle(layout: &Layout, hidden: &mut Hidden) -> Option<(Layout, Ve
     let mut gone = Vec::new();
     for f in found {
         let e = &entries[f.mount];
-        if let Some((read, via)) = comes_from(&bare, &seen, e, f.guessed) {
+        // (A union shows the files of one that was read nowhere else.)
+        let shown = f.by.as_ref().is_some_and(|c| c.is_union_with(target(e)));
+        let from = comes_from(&bare, &seen, e, f.guessed);
+        let from = from.filter(|(read, via)| !shown || !read.is_empty() || via.is_some());
+        if let Some((read, via)) = from {
             gone.push(f.mount);
             moved.push(Moved {
                 entry: e.clone(),

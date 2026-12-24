@@ -4087,6 +4087,14 @@ fn one_that_isnt_put_back_is_said_to_have_its_files_elsewhere() {
     let again = AGAIN.replace("/boot/data", "/boot/x");
     let says = swapped("/boot/x", "a tmpfs was mounted over /boot", &again);
     assert!(b.notes.contains(&says), "{:#?}", b.notes);
+    // Hidden by a disk at that place, whose files it gets, with a line for a
+    // third where it was read, which gets its own.
+    let mounts = at("/var", "8:177 / /var rw - ext4 /dev/sdl1 rw").replace("24 22 ", "24 23 ");
+    let lines = fstab_line(0x33, "/var") + &fstab_line(0x55, "/mnt/old");
+    let b = planned(&hidden_dump(&t, &lines, &mounts, &[]));
+    assert_eq!(places(&b)[1..], ["sdr1 /var", "sdt1 /mnt/old"]);
+    let says = "sdk1: WARNING: its ext4 \"old\" is made anew without the files it had, and whatever the target holds there is erased: it was mounted at /mnt/old when the dump was made, so the backup has its files under /mnt/old, but the restore mounts sdm1 there (fstab's line for /mnt/old), and they go onto that; to have them on it again, mount it elsewhere instead, then dump and back up again before restoring onto that disk, or copy them onto it afterwards";
+    assert!(b.notes.iter().any(|n| n == says), "{:#?}", b.notes);
 }
 
 /// Where fstab has only another at the place of the boot stage's where one was
@@ -4519,6 +4527,137 @@ fn an_overlay_of_directories_in_the_hidden_disk_has_part_of_it() {
         assert_eq!((n.len(), &n[0].text), (1, &says));
         let part = format!("with {by}, and not the rest of its own, which aren't in the backup;");
         assert!(b.notes.iter().any(|n| n.contains(&part)), "{:?}", b.notes);
+    }
+}
+
+/// A view of its own place, a bindfs or a union in user space that has the
+/// place as a branch, shows the disk below it: the backup has its files.  Its
+/// source there is the view, though, which no restore mounts.  So without
+/// fstab's line for the disk they go into the directory, or onto what another
+/// line mounts there, and load says so.
+#[test]
+fn a_disk_seen_through_a_view_of_its_place_has_its_files_in_the_backup() {
+    let t = two_disks();
+    let over = |fs: &str| format!("24 23 0:61 / /srv rw - {fs} rw\n");
+    let goes = |over: &str, but: &str| {
+        let says = goes_onto(over, but).replace("sdl1: ", "sdk1: ");
+        says.replace("\"new\" is", "\"old\" is")
+    };
+    let nothing = "nothing at /srv, so they don't go back on it";
+    let line = "sdl1 there (fstab's line for /srv), and they go onto that";
+    // (sdl1, mounted nowhere, is refused in place for that.)
+    let disks = [("sda", "vdc"), ("sdk", "vdd"), ("sdl", "vde")];
+    let (on, args) = (itself(&t, &disks), in_place(&disks));
+    for (source, over) in [
+        ("/srv", over("fuse.bindfs /srv")),
+        ("/srv/", over("fuse.gocryptfs /srv/")),
+        ("/srv:/mnt/b", over("fuse.mergerfs /srv:/mnt/b")),
+        ("/mnt/b;/srv", over("fuse.mhddfs /mnt/b;/srv")),
+        (
+            "/srv",
+            over("fuse.bindfs /srv") + "25 24 0:62 / /srv rw - fuse.bindfs /srv rw\n",
+        ),
+    ] {
+        for (fstab, says) in [
+            (String::new(), Some(goes("", nothing))),
+            (fstab_line(0x33, "/srv"), None),
+            (fstab_line(0x44, "/srv"), Some(goes("", line))),
+        ] {
+            let v = hidden_dump(&t, &fstab, &format!("{OLD}{over}"), &[]);
+            assert!(hidden_warnings(&v).is_empty() && covers(&v).is_empty());
+            assert!(sources(&v).contains(&(source.to_string(), "/srv")));
+            for v in [&v, &unrecorded(&v)] {
+                let b = planned(v);
+                let n = hidden_notes(&b).into_iter().map(|n| n.text);
+                assert_eq!(
+                    n.collect::<Vec<_>>(),
+                    says.iter().cloned().collect::<Vec<_>>(),
+                    "{fstab}{over}"
+                );
+                let p = only_copies(v, &on, &args, &[]);
+                let of: Vec<_> = p.iter().map(|p| p.str_field("dev")).collect();
+                assert_eq!(of, [Some("sdl1")], "{fstab}{over}");
+            }
+        }
+    }
+    // Read at another place too, it comes back from there, and what a union has
+    // under /srv, the files of its other branch as well, is left out.
+    for fs in ["fuse.mergerfs /srv:/mnt/b", "fuse.mhddfs /mnt/b;/srv"] {
+        let mounts = format!("{OLD}{}{}", over(fs), old_at("/", "/mnt/old"));
+        let v = hidden_dump(&t, &fstab_line(0x33, "/srv"), &mounts, &[]);
+        for v in [&v, &unrecorded(&v)] {
+            let b = planned(v);
+            assert_eq!(places(&b)[1..], ["sdr1 /mnt/old"], "{fs}");
+            assert_eq!(left_out(&b), ["/srv/**"], "{fs}");
+        }
+    }
+}
+
+/// A btrfs's top level under a union that has its place as a branch isn't taken
+/// for one whose subvolumes were read elsewhere: it stays where fstab has it.
+#[test]
+fn a_btrfs_under_a_union_of_its_place_stays_there() {
+    let mut img = btrfs::sample::image("pool", 0x1 | 0x20 | 0x40 | 0x100 | 0x200);
+    for (b, i) in img[0x10020..0x10030].iter_mut().zip(0xe0u8..) {
+        *b = i;
+    }
+    let t = machine(
+        "not-in-backup-top",
+        "UUID=e0e1e2e3-e4e5-e6e7-e8e9-eaebecedeeef /srv btrfs defaults 0 0\n",
+        "23 22 0:33 / /srv rw - btrfs /dev/sdk1 rw,subvolid=5,subvol=/\n24 23 0:61 / /srv rw - fuse.mergerfs /srv:/mnt/b rw\n",
+    );
+    data_disk(&t, "sdk", (8, 160), &mbr_disk(&img));
+    let v = dump(&t, FakeRunner::default(), &[]);
+    assert!(hidden_warnings(&v).is_empty() && covers(&v).is_empty());
+    let b = planned(&v);
+    assert_eq!(places(&b)[1..], ["sdr1 /srv"], "{:?}", b.notes);
+    assert!(left_out(&b).is_empty() && hidden_notes(&b).is_empty());
+}
+
+/// A union of directories in the disk that it hides has only what is in them,
+/// as an overlay has.  One that names others, or that mergerfs named itself,
+/// without what all the paths begin with, isn't known to have any.  Nor has one
+/// what is below another disk at its place: that one was its branch.
+#[test]
+fn a_view_of_a_place_shows_only_what_was_seen_there() {
+    let t = two_disks();
+    let srv = |id: &str, fs: &str| format!("{id} 0:61 / /srv rw - {fs} rw\n");
+    let part = r#","seen":"part"}"#;
+    for (over, has_part) in [
+        (srv("24 23", "fuse.mergerfs /srv/a:/srv/b"), true),
+        (srv("24 23", "fuse.mergerfs /mnt/a:/mnt/b"), false),
+        (srv("24 23", "fuse.mergerfs srv:mnt/b"), false),
+        (srv("24 23", "fuse.sshfs nas:/srv"), false),
+        (
+            format!("{NEW}{}", srv("25 24", "fuse.mergerfs /srv:/mnt/b")),
+            false,
+        ),
+        (
+            format!(
+                "24 23 0:55 / /srv rw - tmpfs tmpfs rw\n{}",
+                srv("25 24", "fuse.bindfs /srv")
+            ),
+            false,
+        ),
+        (
+            format!(
+                "{NEW}{}",
+                srv("25 24", "overlay overlay rw,lowerdir=/srv/a:/b,ro")
+            ),
+            false,
+        ),
+    ] {
+        let v = hidden_dump(&t, "", &format!("{OLD}{over}"), &[]);
+        let said = hidden_warnings(&v);
+        assert!(said[0].starts_with("sdk1 "), "{said:?}");
+        let rest = said[0].contains(": no backup of files has the rest of what is on it, and ");
+        assert_eq!(rest, has_part, "{said:?}");
+        assert_eq!(covers(&v)[0].1.ends_with(part), has_part, "{over}");
+        // Nor is it said that its files go elsewhere.
+        let notes = hidden_notes(&planned(&v));
+        let mut said = whats(&notes);
+        said.retain(|(_, dev)| *dev == "sdk1");
+        assert_eq!(said, [("covered", "sdk1")], "{over}");
     }
 }
 
@@ -6192,7 +6331,15 @@ fn ordinary_stacks_are_quiet() {
             sdk("23 30 8:161 / /usr/local")
         ),
     ] {
-        let v = hidden_dump(&t, "", &mounts, &[]);
+        // (Without a line in fstab a disk below a view comes back empty:
+        // `a_disk_seen_through_a_view_of_its_place_has_its_files_in_the_backup`.)
+        let line = fstab_line(0x33, "/srv");
+        let fstab = if mounts.contains("gocryptfs") {
+            &line
+        } else {
+            ""
+        };
+        let v = hidden_dump(&t, fstab, &mounts, &[]);
         assert!(
             hidden_warnings(&v).is_empty() && covers(&v).is_empty(),
             "{mounts}"

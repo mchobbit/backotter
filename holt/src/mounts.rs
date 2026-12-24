@@ -290,12 +290,16 @@ impl Mount {
             None => true,
         }
     }
-    /// The directories this mount is a view of: an overlay's layers, or the
-    /// one that another filesystem has as its source (ecryptfs, bindfs).
+    /// Whether it is a union in user space of several directories.
+    pub(crate) fn is_union(&self) -> bool {
+        source_dirs(&self.fstype, &self.source).len() > 1
+    }
+    /// The directories this mount is a view of: an overlay's layers, or what
+    /// another filesystem has as its source (`source_dirs`).
     fn views(&self) -> Vec<String> {
         if self.fstype != "overlay" {
-            let dir = self.source.starts_with('/') && !self.source.starts_with("/dev/");
-            return dir.then(|| self.source.clone()).into_iter().collect();
+            let dirs = source_dirs(&self.fstype, &self.source).into_iter();
+            return dirs.map(str::to_string).collect();
         }
         let mut out = Vec::new();
         for (k, v) in self
@@ -340,6 +344,24 @@ impl Mount {
         }
         o.build()
     }
+}
+
+/// The directories that SOURCE, of a mount of the type FSTYPE, names: the one
+/// that it shows (ecryptfs, bindfs), or the several of a union in user space,
+/// each with its whole path (`/a:/b`, as mergerfs has it with fsname=, or
+/// `/a;/b`, mhddfs).  By itself mergerfs leaves out what they all begin with,
+/// and so names none.
+pub(crate) fn source_dirs<'a>(fstype: &str, source: &'a str) -> Vec<&'a str> {
+    let is_dir = |d: &&str| d.starts_with('/') && !d.starts_with("/dev/");
+    let mut out = vec![source];
+    if fstype == "fuse" || fstype.starts_with("fuse.") {
+        let branches: Vec<&str> = source.split([':', ';', ',']).collect();
+        if branches.len() > 1 && branches.iter().all(is_dir) {
+            out.extend(branches);
+        }
+    }
+    out.retain(is_dir);
+    out
 }
 
 /// The directories of an overlay's lowerdir=, a colon in one of them
@@ -901,6 +923,15 @@ bogus line
         ));
         assert!(views("/a:b", "overlay o ro,lowerdir=/x:/a\\134:b"));
         assert!(views("/home/bob", "ecryptfs /home/bob rw"));
+        // A union's branches; not a share's path on its server.
+        assert!(views("/srv", "fuse.mergerfs /mnt/b:/srv rw"));
+        assert!(views("/srv", "fuse.mhddfs /srv;/mnt/b rw"));
+        assert!(views("/a:/b", "fuse.bindfs /a:/b rw"));
+        assert!(!views("/srv", "fuse.mergerfs srv:mnt/b rw"));
+        assert!(!views("/srv", "fuse.mergerfs /srv/a:/srv/b rw"));
+        assert!(!views("/srv", "fuse.sshfs me@nas:/srv rw"));
+        assert!(!views("/srv", "fuse.rclone :local:/srv rw"));
+        assert!(!views("/srv", "nfs4 nas:/srv rw"));
         assert!(!views(
             "/usr",
             "overlay sysext ro,lowerdir=/run/a:/usr/share"
@@ -918,6 +949,8 @@ bogus line
         assert!(within("overlay overlay rw,lowerdir=/a:/srv/base"));
         assert!(within("overlay overlay rw,lowerdir=/a,upperdir=/srv"));
         assert!(within("fuse.bindfs /srv/base rw"));
+        assert!(within("fuse.mergerfs /mnt/b:/srv/a rw"));
+        assert!(!within("fuse.mergerfs /mnt/b:/srv2 rw"));
         assert!(!within(
             "overlay overlay rw,lowerdir=/srv2:/a,workdir=/srv/w"
         ));

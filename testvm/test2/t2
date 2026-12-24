@@ -720,17 +720,22 @@ for s in (signal.SIGHUP, signal.SIGQUIT, signal.SIGTERM):
     signal.signal(s, signal.SIG_DFL)
 signal.signal(signal.SIGINT, signal.default_int_handler)
 tests, name, mode, sel = sys.argv[1], sys.argv[2], sys.argv[3], sys.argv[4:]
-# With T2_SELFTEST_TESTS (a file: gate:selftest's), a line of JSON there at the end: which of these
-# tests failed, and why others were skipped.  Out of the environment: a test's own runs aren't these.
-import atexit, collections, json, os
+# With T2_SELFTEST_TESTS (a file: gate:selftest's), a line of JSON there at the start, and one at the
+# end: which of these tests failed, and why others were skipped.  Out of the environment: a test's own
+# runs aren't these.
+import atexit, collections, json, os, time
 to, r = os.environ.pop("T2_SELFTEST_TESTS", None), None
+def tell(**line):
+    fd = os.open(to, os.O_WRONLY | os.O_APPEND | os.O_CREAT, 0o644)
+    os.write(fd, (json.dumps(dict(line, dir=tests, file=name, mode=mode)) + "\n").encode())
+    os.close(fd)
 def record(pid=os.getpid()):
     if to and r is not None and os.getpid() == pid:
         bad = {k: [t.id() for t, *_ in getattr(r, k)] for k in ("failures", "errors")}
         bad["unexpected"] = [t.id() for t in r.unexpectedSuccesses]
-        line = dict(bad, dir=tests, file=name, mode=mode, run=r.testsRun, skipped=collections.Counter(str(w) for _, w in r.skipped))
-        fd = os.open(to, os.O_WRONLY | os.O_APPEND | os.O_CREAT, 0o644)
-        os.write(fd, (json.dumps(line) + "\n").encode())
+        tell(**bad, run=r.testsRun, skipped=collections.Counter(str(w) for _, w in r.skipped))
+if to:
+    tell(started=time.time())
 atexit.register(record)
 def flat(s):
     for t in s:
@@ -857,6 +862,9 @@ def unit_tests(py, env, tests=None, jobs=None, serial=None):
                 pool.append((d, n, sel))
     rank = {n: i for i, n in enumerate(UNIT_FIRST)}
     order = sorted(pool, key=lambda x: (rank.get(x[1], len(rank)), -os.path.getsize(os.path.join(x[0], x[1])), x[1], x[0]))
+    if env.get("T2_SELFTEST_TESTS"):     # (gate:selftest's: how many there are, for a run that is cut off)
+        with open(env["T2_SELFTEST_TESTS"], "a", encoding="utf-8") as f:
+            f.write(json.dumps({"files": len(pool) + len(alone)}) + "\n")
     cases = tempfile.mkdtemp(prefix="t2-selftest-cases-")
     try:
         with ThreadPoolExecutor(jobs) as ex:

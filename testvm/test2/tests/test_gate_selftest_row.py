@@ -5,6 +5,7 @@ platform, so that one controller's PASS or FAIL is no other's."""
 import json
 import os
 import shutil
+import signal
 import sys
 import tempfile
 import unittest
@@ -116,6 +117,62 @@ class Record(unittest.TestCase):
             env = {k: v for k, v in os.environ.items() if k != "T2_SELFTEST_TESTS"}
             self.assertEqual([r[1] for r in t2.unit_tests(sys.executable, env, tests=d)], [0])
             self.assertEqual(os.listdir(d), ["test_ok.py"])
+
+
+class CutOff(unittest.TestCase):
+    """A self-test that is stopped at its limit: its log and its row say which test files had no result."""
+
+    HANGS = '''import os, signal, time, unittest
+class T(unittest.TestCase):
+    def test_hangs(self):
+        os.killpg(0, signal.SIGTERM)     # (what HostIO.local sends at the limit)
+        time.sleep(600)
+'''
+
+    def test_the_files_with_no_result(self):
+        """t2's own unit_tests, one file at a time (the biggest first), under gate.selftest_results."""
+        top = tempfile.mkdtemp(prefix="t2-selftest-cut-")
+        self.addCleanup(shutil.rmtree, top, True)
+        tests = os.path.join(top, "tests")
+        ok = "import unittest\nclass T(unittest.TestCase):\n    def test_a(self):\n        pass\n"
+        for p, body in (("tests/test_1_done.py", ok + "#" * 4000), ("tests/test_2_hangs.py", self.HANGS + "#" * 2000), ("tests/test_3_waits.py", ok),
+                        ("testvm/test2/t2", f"import os, sys\nsys.path[:0] = [{HERE!r}]\nimport test_selftest\n"
+                                            f"test_selftest.t2.unit_tests(sys.executable, dict(os.environ), tests={tests!r}, jobs=1)\n")):
+            p = os.path.join(top, p)
+            os.makedirs(os.path.dirname(p), exist_ok=True)
+            with open(p, "w", encoding="utf-8") as f:
+                f.write(body)
+        limits = []
+
+        class IO(gate.HostIO):
+            def local(self, argv, cwd=None, env=None, timeout=None):
+                if argv[-1] != "self-test":
+                    return 0, "self-test: all ok\n"
+                limits.append(timeout)
+                rc, text = super().local(argv, cwd=cwd, env=env, timeout=300)
+                return (124, f"timed out after {timeout} s\n") if rc == -signal.SIGTERM else (rc, text)
+        env, _ = tg.env_with(IO(), [CELL])
+        env.checkout = top
+        o = gate.run_selftest(env, 1)
+        want = r"1 of 3 test files done; no result yet from test_2_hangs\.py \(\d+ s\)"
+        self.assertEqual((limits, o.verdict, len(o.fails)), ([gate.SELFTEST_S], "FAIL", 1), o.fails)
+        self.assertRegex(o.fails[0], rf"^t2-self-test: exit 124: timed out after {gate.SELFTEST_S} s \| {want}$")
+        with open(os.path.join(o.logs[len("mac:"):], "t2-self-test.log"), encoding="utf-8") as f:
+            self.assertRegex(f.read(), rf"^exit 124\ntimed out after {gate.SELFTEST_S} s\n{want}$")
+
+    def test_the_words(self):
+        rec = [{"files": 4}] + [{"dir": "/t", "file": f, "mode": m, "started": t} for f, m, t in (
+            ("test_a.py", "pool", 100.2), ("test_b.py", "pool", 100.1), ("test_c.py", "pool", 160), ("test_a.py", "alone", 170))]
+        ends = [{"dir": "/t", "file": f, "mode": m, "run": 1, "skipped": {}} for f, m in (
+            ("test_a.py", "pool"), ("test_b.py", "pool"), ("test_c.py", "pool"), ("test_a.py", "alone"))]
+
+        def said(*recs):
+            return sj.cut_off("".join(json.dumps(r) + "\n" for r in recs) + '{"torn', 200)
+        self.assertEqual(said(*rec[:4], ends[0]), "1 of 4 test files done; no result yet from test_b.py (100 s), test_c.py (40 s)")
+        self.assertEqual(said(*rec, *ends[:3]), "3 of 4 test files done; no result yet from test_a.py (alone) (30 s)")
+        self.assertEqual(said(*rec, *ends), "4 of 4 test files done; the steps after them weren't")
+        self.assertEqual(said(), "0 of ? test files done; none was running")
+        self.assertEqual(sj.records("".join(json.dumps(r) + "\n" for r in rec + ends)), ends)
 
 
 class Tell(unittest.TestCase):

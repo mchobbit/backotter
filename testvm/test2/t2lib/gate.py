@@ -1143,6 +1143,9 @@ def run_loop(env, kind, host, attempt):
 
 EARLY = "early.json"   # gate:selftest's attempt 1, run beside a composite's children (early_selftest)
 TESTS = "tests.jsonl"  # its unit tests, a line per file (T2_SELFTEST_TESTS: t2's UNIT_RUNNER)
+# t2 self-test's limit (s): it ends one that hangs, and is no verdict on a slow machine.  1800 was: over
+# that on Bigfoot (2026-12-22, two FAILs), 2963 s on a Mac at load 40 with 4 jobs (2026-12-24).
+SELFTEST_S = 5400
 
 
 def selftest_results(checkout, d, io):
@@ -1159,8 +1162,11 @@ def selftest_results(checkout, d, io):
     e.pop("T2_LEDGER", None)
     res = {}
     t2 = os.path.join(checkout, "testvm", "test2", "t2")
-    res["t2-self-test"] = (io.local([sys.executable, "-B", t2, "self-test"], cwd=checkout, env=e, timeout=1800)
+    res["t2-self-test"] = (io.local([sys.executable, "-B", t2, "self-test"], cwd=checkout, env=e, timeout=SELFTEST_S)
                            if os.path.exists(t2) else (None, "no testvm/test2/t2"))
+    if res["t2-self-test"][0] == 124:
+        with open(e["T2_SELFTEST_TESTS"], encoding="utf-8", errors="replace") as f:
+            res["t2-self-test"] = (124, res["t2-self-test"][1].rstrip("\n") + "\n" + selftest_judge.cut_off(f.read(), time.time()))
     drive = os.path.join(checkout, "testvm", "stictest1", "drive.py")
     res["drive-self-test"] = io.local([sys.executable, "-B", drive, "--self-test"], cwd=checkout, env=e, timeout=600)
     shutil.rmtree(roots, ignore_errors=True)

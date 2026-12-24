@@ -775,11 +775,15 @@ pub fn text_repo_redacted_all(text: &str) -> std::borrow::Cow<'_, str> {
 }
 
 fn urls_redacted(text: &str, all: bool) -> std::borrow::Cow<'_, str> {
-    let urls = address::redacted(text, url_passwords(text, Vec::new(), &mut [], Some(all)));
-    match wrong_url_parts(&urls) {
-        Some(t) => std::borrow::Cow::Owned(t),
-        None => urls,
+    let find = |t: &str| url_passwords(t, Vec::new(), &mut [], Some(all));
+    let mut spans = address::in_pieces(text, find);
+    spans.extend(address::asked_for(text, &spans));
+    let urls = address::redacted(text, spans);
+    let wrong = address::in_pieces(&urls, wrong_url_parts);
+    if wrong.is_empty() {
+        return urls;
     }
+    std::borrow::Cow::Owned(address::redacted(&urls, wrong).into_owned())
 }
 
 /// Where in TEXT the passwords of the URLs in it are: of each, as an
@@ -855,7 +859,7 @@ fn url_password(
         // Not after a port and a folder, nor after one redacted before.
         let goes_on =
             opener.is_none() && address::password(url, false).is_some() && &url[a..e] != "REDACTED";
-        let last = last_at(text, sep, end).filter(|_| goes_on);
+        let last = goes_on.then(|| last_at(text, sep, end)).flatten();
         return Some((start + a, last.unwrap_or(start + e)));
     }
     let pw = address::not_a_port(url).filter(|_| opener.is_none())?;
@@ -904,12 +908,12 @@ fn last_at(text: &str, sep: usize, end: usize) -> Option<usize> {
     (!mount).then_some(last)
 }
 
-/// TEXT with what Go's url.Parse says is wrong in a URL as `REDACTED`
-/// (`parse "URL": invalid port ":s3c" after host`, `invalid URL escape
-/// "%cr"`): a part of its password where that has a `/`, `#` or `?`, or a
-/// `%`.  But not where the URL still shows it, unless it ends there, as Go
-/// quotes none of what is after a `#`.  None for a TEXT without those words.
-fn wrong_url_parts(text: &str) -> Option<String> {
+/// Where in TEXT is what Go's url.Parse says is wrong in a URL (`parse
+/// "URL": invalid port ":s3c" after host`, `invalid URL escape "%cr"`): a
+/// part of its password where that has a `/`, `#` or `?`, or a `%`.  But not
+/// where the URL still shows it, unless it ends there, as Go quotes none of
+/// what is after a `#`.
+fn wrong_url_parts(text: &str) -> Vec<(usize, usize)> {
     let mut spans = Vec::new();
     for (i, _) in text.match_indices("invalid ") {
         let said = &text[i + "invalid ".len()..];
@@ -950,16 +954,9 @@ fn wrong_url_parts(text: &str) -> Option<String> {
         }
         spans.push((from, from + part.len()));
     }
-    let mut out = String::new();
-    let mut done = 0;
-    for (from, end) in spans {
-        if from >= done {
-            out.push_str(&text[done..from]);
-            out.push_str("REDACTED");
-            done = end;
-        }
-    }
-    (done > 0).then(|| out + &text[done..])
+    // None that begins in the one before it.
+    spans.dedup_by(|next, last| next.0 < last.1);
+    spans
 }
 
 /// The quote the word of the URL whose `://` is at SEP opens with, and

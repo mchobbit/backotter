@@ -256,9 +256,9 @@ impl Collector {
     /// the rest that it is a name.  An address is one wherever it is, and
     /// the thousands in a server's log would each cost a search.
     pub fn learn_cut(&mut self, s: &str) {
-        self.scan(&opened(s));
         let raw = self.shown(s);
         let s = &opened(&raw);
+        self.scan(s);
         self.names(s);
         for l in text_logins(s).iter().chain(&raw_logins(&raw)) {
             self.login(l);
@@ -431,6 +431,8 @@ impl Collector {
             Value::Str(s) if !is_blob_key(key) && !TYPE_KEYS.contains(&key) => s,
             _ => return,
         };
+        // As the report shows it, as in `learn_text`.
+        let s = &self.shown(s);
         self.addresses(s, false);
         self.names(s);
         let key = if key == "value" { parent } else { key };
@@ -598,7 +600,7 @@ impl Collector {
             }
             return;
         }
-        self.scan(s);
+        self.scan(&self.shown(s));
         let t = s.trim();
         // An LVM UUID as the whole value of its own key, whatever its
         // letters: scan's lvm_spans wants a digit and a letter so that words

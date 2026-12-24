@@ -1248,9 +1248,10 @@ impl Layout {
     }
 
     /// DISK and the disks that can only be left out with it: something is on
-    /// both that `drop_disks` can't do half of.
+    /// both that `drop_disks` or `drop_pools` can't do half of.
     pub(crate) fn tied_disks(&self, disk: &str) -> Vec<String> {
-        let mut spans: Vec<Vec<&str>> = Vec::new();
+        use super::commands::{aux_label, pool_devices};
+        let mut spans: Vec<Vec<String>> = Vec::new();
         for (list, devs) in [
             (&["storage", "md_arrays"][..], &["md", "members"][..]),
             (&["storage", "lvm", "volume_groups"], &["physical_volumes"]),
@@ -1260,10 +1261,19 @@ impl Layout {
             spans.extend(self.arr(list).iter().map(|x| {
                 let devs = x.arr_at(devs).iter();
                 devs.filter_map(|d| d.as_str().or(d.get_str("device")))
+                    .map(str::to_string)
                     .collect()
             }));
         }
-        let on = |devs: &[&str], disks: &[String]| devs.iter().any(|d| self.on_disks(d, disks, 0));
+        let pools = self.arr(&["storage", "zfs", "tools", "imported_pools"]);
+        spans.extend(pools.iter().map(|p| pool_devices(self, p).0));
+        // (One record has the spares and caches of every pool.)
+        let labels = self.arr(&["storage", "zfs", "pools_from_labels"]).iter();
+        spans.extend(labels.filter(|l| !aux_label(l)).map(|l| {
+            let on = l.arr_at(&["member_devices"]).iter();
+            on.filter_map(Value::as_str).map(str::to_string).collect()
+        }));
+        let on = |devs: &[String], disks: &[String]| devs.iter().any(|d| self.on_disks(d, disks, 0));
         let mut out = vec![disk.to_string()];
         loop {
             let more = self.disks.iter().map(|d| &d.name).find(|n| {
@@ -1280,7 +1290,7 @@ impl Layout {
     /// Takes `OUT_DISKS` out of V (this layout's JSON), with the md arrays,
     /// volume groups, device-mapper devices and btrfs filesystems on them;
     /// one that is on a kept disk too is a problem of FLAG's
-    /// (`tied_disks` goes by the same four).
+    /// (`tied_disks` goes by the same four, and by `drop_pools`' pools).
     fn drop_disks(
         &self,
         v: &mut Value,
@@ -2037,12 +2047,16 @@ mod tests {
                 r#"{{"name": "{n}", "partitions": [{{"name": "{n}1", "number": 1, "start_lba": 2048, "sectors": 2048, "type": "0x83"}}]}}"#
             )
         };
-        let disks: Vec<String> = ["sda", "sdb", "sdc", "sdd", "sde", "sdf", "sdg"]
-            .map(disk)
-            .to_vec();
+        let disks: Vec<String> = [
+            "sda", "sdb", "sdc", "sdd", "sde", "sdf", "sdg", "sdh", "sdi", "sdj", "sdk",
+        ]
+        .map(disk)
+        .to_vec();
         // An array on sda and sdb, a volume group on it and sdc; a btrfs on
         // sde and on the container on sdd; the group on sdf has another PV,
-        // which is on nothing here.
+        // which is on nothing here.  A pool on the container on sdh and on sdi,
+        // and one known by its labels alone on sdj and sdk; the record of the
+        // spares and caches ties none.
         let l = Layout::from_json(
             crate::json::parse(&format!(
                 r#"{{"format": "bko-holt", "schema": 1, "os": {{"id": "debian", "version_id": "13"}}, "storage": {{"disks": [{}],
@@ -2050,8 +2064,13 @@ mod tests {
                     "lvm": {{"volume_groups": [
                         {{"name": "a", "physical_volumes": [{{"name": "pv0", "device": "md0"}}, {{"name": "pv1", "device": "sdc1"}}]}},
                         {{"name": "b", "physical_volumes": [{{"name": "pv0", "device": "sdf1"}}, {{"name": "pv1", "device": null}}]}}]}},
-                    "dm_devices": [{{"name": "dm-0", "slaves": ["sdd1"]}}],
-                    "btrfs": [{{"uuid": "u", "devices": ["dm-0", "sde1"]}}]}}}}"#,
+                    "dm_devices": [{{"name": "dm-0", "slaves": ["sdd1"]}}, {{"name": "dm-1", "slaves": ["sdh1"], "dm": {{"dm_name": "tank"}}}}],
+                    "btrfs": [{{"uuid": "u", "devices": ["dm-0", "sde1"]}}],
+                    "zfs": {{"tools": {{"imported_pools": [{{"name": "tank", "vdevs": {{"vdevs": {{"tank": {{"vdev_type": "root", "vdevs": {{
+                            "a": {{"vdev_type": "disk", "path": "/dev/mapper/tank"}}, "b": {{"vdev_type": "disk", "path": "/dev/sdi1"}}}}}}}}}}}}]}},
+                        "pools_from_labels": [
+                            {{"name": "old", "pool_guid": "8", "state": 1, "member_devices": ["sdj1", "sdk1"]}},
+                            {{"name": null, "pool_guid": null, "state": 4, "member_devices": ["sdf1", "sdg1"]}}]}}}}}}"#,
                 disks.join(", ")
             ))
             .unwrap(),
@@ -2064,6 +2083,9 @@ mod tests {
             ("sde", &["sde", "sdd"]),
             ("sdf", &["sdf"]),
             ("sdg", &["sdg"]),
+            ("sdh", &["sdh", "sdi"]),
+            ("sdi", &["sdi", "sdh"]),
+            ("sdk", &["sdk", "sdj"]),
         ] {
             assert_eq!(l.tied_disks(disk), with, "{disk}");
         }

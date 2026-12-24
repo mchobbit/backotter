@@ -1346,8 +1346,23 @@ pub(crate) mod tests {
         }
     }
 
+    /// The devices of L that the kept layout of a run on it marks as left
+    /// out, with nothing left out by setup.
+    fn marked(l: &Value) -> Vec<String> {
+        let kept = stored::stored(l, &NONE);
+        let devs = coverage::each(&kept).into_iter();
+        devs.filter(|(d, _)| d.get("left_out") == Some(&Value::Bool(true)))
+            .filter_map(|(d, _)| d.get_str("name").map(str::to_string))
+            .collect()
+    }
+
     /// QA 10: a volume or a whole disk with nothing recognised on it has no
-    /// name setup leaves it out by, so it is said.
+    /// name setup leaves it out by, so it is said.  QA 22: the restore asks
+    /// before it erases such a volume (it leaves such a disk alone), unless
+    /// it holds only zeros.  So with `BitLocker`, whose boot sector ends as an
+    /// MBR does, and with a table on a volume whose partitions nothing shows
+    /// (a virtual machine's disk in a LUKS container): the kept layout has no
+    /// table there, for load to write.
     #[test]
     fn a_volume_of_unknown_content() {
         let volume = |name: &str, link: &str, more: &str| {
@@ -1362,6 +1377,14 @@ pub(crate) mod tests {
                     "partition_table": null, "partitions": [], "content": null{more}}}]"#
             )
         };
+        let table = |dev: String, boot_code: &str| {
+            let t = format!(
+                r#""partition_table": {{"type": "dos", "problems": []}}, "boot_code": {{"kind": "unknown", "first_bytes": "{boot_code}"}}"#
+            );
+            dev.replace(r#""partition_table": null"#, &t)
+        };
+        let bitlocker = |dev| table(dev, "eb58902d4656452d46532d0002080000");
+        let grub = "eb639000000000000000000000000000";
         let luks = r#"{"type": "crypto_LUKS", "usage": "crypto", "uuid": "l-1"}"#;
         let md = r#"{"type": "linux_raid_member", "usage": "raid", "uuid": "md-1"}"#;
         let empty = "nothing bko-holt recognises is on it and nothing mounts it: not in the backup, and a restore makes it empty";
@@ -1394,12 +1417,52 @@ pub(crate) mod tests {
                 volume("vdz", "/dev/disk/by-id/z", ""),
                 "vdz (1 MiB): nothing bko-holt recognises is on it and nothing mounts it: not in the backup".into(),
             ),
+            (
+                "disks",
+                String::new(),
+                bitlocker(volume("vdz", "/dev/disk/by-id/z", "")),
+                "vdz (1 MiB): nothing bko-holt recognises is on it and nothing mounts it: not in the backup".into(),
+            ),
+            (
+                "md_arrays",
+                part(21, DATA, md, r#""md7""#),
+                bitlocker(volume("md7", "/dev/md/data", "")),
+                format!("md7 (1 MiB): {empty}"),
+            ),
+            (
+                "dm_devices",
+                part(21, DATA, luks, r#""dm-7""#),
+                table(volume("dm-7", "/dev/mapper/vm", ""), grub),
+                format!("dm-7 (/dev/mapper/vm, 1 MiB): {empty}"),
+            ),
+            (
+                "disks",
+                String::new(),
+                table(volume("zd0", "/dev/zvol/tank/vm", ""), grub),
+                format!("zd0 (/dev/zvol/tank/vm, 1 MiB): {empty}"),
+            ),
         ] {
             let mut l = corpus("debian13-4kn");
             add(&mut l, PARTS, &format!("[{held}]"));
             add(&mut l, &["storage", list], &dev);
             assert_eq!(plan(&l, &NONE).unwrap().said, [said], "{dev}");
+            let name = bko_holt::json::parse(&dev).unwrap();
+            let name = name.str_at(&["0", "name"]).unwrap();
+            let asked: &[&str] = if name == "vdz" { &[] } else { &[name] };
+            assert_eq!(marked(&l), asked);
+            let kept = stored::stored(&l, &NONE);
+            let mut devs = coverage::each(&kept).into_iter();
+            let (d, _) = devs.find(|(d, _)| d.get_str("name") == Some(name)).unwrap();
+            assert_eq!(d.get("partition_table"), Some(&Value::Null), "{dev}");
+            let zeros = blank::marked(l.clone(), &mut |_| true);
+            assert_eq!(stored::stored(&zeros, &NONE), zeros);
         }
+        // A disk with no partitions yet.
+        let mut l = corpus("debian13-4kn");
+        let disk = volume("vdz", "/dev/disk/by-id/z", "");
+        add(&mut l, &["storage", "disks"], &table(disk, grub));
+        assert_eq!(plan(&l, &NONE).unwrap().said, Vec::<String>::new());
+        assert_eq!(stored::stored(&l, &NONE), l);
         // An LV (this one's swap taken off it), and what isn't one: a thin
         // pool with no thin LV yet.
         let mut l = corpus("elementary8");

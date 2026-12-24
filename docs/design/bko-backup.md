@@ -547,8 +547,11 @@ root).*  Where this section left it open:
   MBR's extended ones).  load's plan notes that it comes back empty.  A
   volume with nothing recognised on it (an
   LV, an md array, what is in an open LUKS container, a ZFS volume: a
-  virtual machine's disk, as a rule) and a disk with no partition table have
-  no name to be left out by: every result says them, and none is refused.
+  virtual machine's disk, as a rule, whose partitions nothing shows) and a
+  disk with no partition table, or with BitLocker's boot sector, which ends
+  as an MBR does, have no name to be left out by: every result says them, and
+  none is refused.  The restore asks before it erases such a volume, as with
+  what setup left out, and leaves such a disk alone (system.json's `layout`).
   Nor is a partition whose first 4 MiB are all zeros (`tree/blank.rs`): it
   holds nothing, setup doesn't ask about it, and both say so.  Every format keeps
   its header, superblock or label there, but for some md arrays, GELI and
@@ -2138,7 +2141,9 @@ listed in the test (`machine.dmi`, `os.secure_boot`,
   the only copy (load/left_out.rs asks; an older stick's asks only about a
   file system it finds as dumped, and about one bko-holt doesn't recognise
   that was mounted at the run, whose mount stays in the layout for that).
-  A left-out dataset has it too.  A left-out pool is none there (so no
+  A left-out dataset has it too, and so has a volume with nothing
+  recognised on it, which has no name to be left out by; it and such a disk
+  have no `partition_table` there.  A left-out pool is none there (so no
   `zfs_not_imported`): its devices hold nothing (`content` null), and
   their mark is what they held.  So does what else load can't make (GELI,
   another system's file system, an XFS with a realtime section), and the

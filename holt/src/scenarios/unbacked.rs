@@ -630,7 +630,7 @@ fn what_setup_left_out_is_asked_about_whatever_it_is() {
         let Some(says) = asked else { continue };
         assert!(p[0].text.starts_with(&says), "{name}: {}", p[0].text);
         assert!(
-            p[0].text.contains("bko-backup's setup left it out")
+            p[0].text.contains("bko-backup left it out")
                 && p[0].text.contains("--accept-empty sdk1"),
             "{name}: {}",
             p[0].text
@@ -890,7 +890,7 @@ fn what_setup_left_out_on_a_multipath_disk_is_asked_about() {
         let b = planned_on(&v, "sda");
         let notes: Vec<&String> = b.notes.iter().filter(|n| n.starts_with("dm-1: ")).collect();
         assert!(
-            notes.len() == 1 && notes[0].contains("bko-backup's setup left") && notes[0].ends_with("it doesn't come back"),
+            notes.len() == 1 && notes[0].contains("bko-backup left") && notes[0].ends_with("it doesn't come back"),
             "{what}: {notes:?}"
         );
     }
@@ -961,7 +961,7 @@ fn what_the_mark_alone_names_is_asked_about_once() {
     let notes: Vec<&String> = b.notes.iter().filter(|n| n.starts_with("sdk1: ")).collect();
     assert_eq!(
         notes,
-        ["sdk1: bko-backup's setup left out its ZFS pool \"tank\": nothing is made there, and it comes back as an empty partition"]
+        ["sdk1: bko-backup left out its ZFS pool \"tank\": nothing is made there, and it comes back as an empty partition"]
     );
 }
 

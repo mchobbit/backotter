@@ -1,6 +1,6 @@
-//! What bko-backup's setup left out of the backup: the layout in its
-//! system.json marks it (`left_out`; docs/design/bko-backup.md,
-//! "system.json"; no dump does).  No backup has it, so a restore onto the
+//! What bko-backup left out of the backup, by its setup or because setup has
+//! no name to leave it out by: the layout in its system.json marks it
+//! (`left_out`; docs/design/bko-backup.md, "system.json"; no dump does).  No backup has it, so a restore onto the
 //! disk it is on now would erase what may be its only copy.  One rule for all
 //! of it, whatever it is, whatever has happened to it since and whatever it
 //! lies on: a plan problem, `only_copy`, unless `--accept-empty` names it.
@@ -565,7 +565,7 @@ fn problem(layout: &Layout, t: &Thing<'_>, now: &[Now<'_>]) -> Option<Problem> {
         .iter()
         .find(|e| e.get_str("resolves_to") == Some(name.as_str()));
     let text = format!(
-        "{name}: {is}, and bko-backup's setup left it out, so no backup has it: this may be its only copy, and the restore would erase it and bring {all} back EMPTY; copy off what it holds before restoring onto {targets}, or give --accept-empty {} to restore without it",
+        "{name}: {is}, and bko-backup left it out, so no backup has it: this may be its only copy, and the restore would erase it and bring {all} back EMPTY; copy off what it holds before restoring onto {targets}, or give --accept-empty {} to restore without it",
         shell_quote(name)
     );
     Some(
@@ -606,12 +606,10 @@ impl Builder<'_> {
                 continue;
             }
             let out = match ty(held) {
-                "" => {
-                    "bko-backup's setup left it out, and bko-holt recognises nothing on it".into()
-                }
+                "" => "bko-backup left it out, and bko-holt recognises nothing on it".into(),
                 ty => {
                     let its = what(ty, held.get_str("label"));
-                    format!("bko-backup's setup left out its {its}")
+                    format!("bko-backup left out its {its}")
                 }
             };
             let kind = match sect {

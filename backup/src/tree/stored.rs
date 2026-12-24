@@ -10,7 +10,7 @@
 //! rescue stick's load may be older than this tool, so the layout itself
 //! must be right.
 
-use super::coverage::{self, Out};
+use super::coverage::{self, Dev, Out};
 use super::sources::{LabelPool, pool_of};
 use super::{Setup, left_out_by, restorable};
 use crate::config::Config;
@@ -83,7 +83,8 @@ pub fn of_run(layout: &Value, config: &Config) -> Value {
 /// load refuses to find (`taken`, `not_refused`) and what a disk of firmware
 /// RAID shows of it aren't there: the device holds nothing but the mark,
 /// which says what it held.  Nor is a closed volume group that load can't
-/// make.
+/// make.  A volume that every run says, as setup has no name to leave it out
+/// by, is marked too, and has no partition table (`coverage::unnamed`).
 /// `storage.topology`, a text for people, stays the dump's.
 #[allow(clippy::too_many_lines, reason = "the layout, list by list")]
 pub fn stored(layout: &Value, setup: &Setup<'_>) -> Value {
@@ -124,7 +125,21 @@ pub fn stored(layout: &Value, setup: &Setup<'_>) -> Value {
     drop_from(&mut l, &["boot", "esps"], &|e| {
         left(e.get_str("device")) && e.get_str("mounted_at").is_some()
     });
+    let unnamed: Vec<&Dev> = devs
+        .iter()
+        .filter(|d| coverage::unnamed(d, &devs))
+        .collect();
     let shut = |d: &mut Value| {
+        let name = d.get_str("name");
+        if let Some(u) = unnamed.iter().find(|u| Some(u.name.as_str()) == name) {
+            if d.get("partition_table").is_some() {
+                d.put("partition_table", Value::Null);
+            }
+            // (Load leaves a disk with nothing on it alone.)
+            if !u.disk {
+                d.put("left_out", Value::from(true));
+            }
+        }
         if left(d.get_str("name")) {
             d.put("left_out", Value::from(true));
             if d.get_str("name").is_some_and(|d| bare.contains(d)) {

@@ -89,12 +89,12 @@ fn each_refusal_accept_empty_answers_has_its_own_words() {
     ] {
         assert_ne!(words(dev, problem), generic(dev), "{problem}");
     }
-    // What bko-backup's setup left out: mounted or not, and by whom, isn't
+    // What bko-backup left out: mounted or not, and by whom, isn't
     // known.
     let left = r#"{"code": "only_copy", "dev": "tank/old", "target": "sda", "type": "", "mount": "", "by": "setup"}"#;
     assert_eq!(
         words("tank/old", left),
-        "tank/old was left out of the backup by bko-backup's setup, and what is on /dev/sda now \
+        "tank/old was left out of the backup by bko-backup, and what is on /dev/sda now \
          may be its only copy.  The restore erases it: tank/old comes back EMPTY, and what it \
          holds is lost."
     );

@@ -328,7 +328,7 @@ fn unknown(d: &Value, pool_parts: &[&str]) -> Option<String> {
     let ty = d.get_str("type");
     let nothing = d.get("content").is_some_and(Value::is_null)
         && matches!(d.get_str("kind"), None | Some("disk" | "md" | "dm"));
-    let as_it_should = set(&["partition_table"])
+    let as_it_should = parted(d)
         || set(&["dm", "lv_layer"])
         || set(&["raw_partition"])
         || set(&["esp_image"])
@@ -349,6 +349,19 @@ fn unknown(d: &Value, pool_parts: &[&str]) -> Option<String> {
         (None, Some(t)) => format!("type {t}, {size}"),
         (None, None) => size,
     })
+}
+
+/// Whether D is a device of partitions, or a disk that has none yet.  Not
+/// one under `BitLocker`, whose boot sector ends as an MBR does, nor a volume
+/// with a table and no partition: the kernel makes none for what is open in a
+/// LUKS container, say, and there may be some.
+fn parted(d: &Value) -> bool {
+    let bitlocker = d
+        .str_at(&["boot_code", "first_bytes"])
+        .is_some_and(|b| b.get(6..22) == Some("2d4656452d46532d"));
+    let disk = d.get_str("kind") == Some("disk") && zfs_volume(d).is_none();
+    let table = d.get("partition_table").is_some_and(|t| !t.is_null());
+    !d.arr_at(&["partitions"]).is_empty() || table && disk && !bitlocker
 }
 
 /// The devices the system needs, by kernel name, each with why, found
@@ -916,11 +929,8 @@ pub fn unrecognised(
             ));
             continue;
         }
-        let out = way_out(d, devs);
-        if out.is_err() && d.needed.is_none() {
-            // A volume, or a copy: no name to leave it out by, and no other
-            // way on for the user, so it is only said.  (load leaves a disk
-            // with nothing recognised on it alone.)
+        if unnamed(d, devs) {
+            // (load leaves a disk with nothing recognised on it alone.)
             let then = if d.disk {
                 ""
             } else {
@@ -938,9 +948,18 @@ pub fn unrecognised(
                 shown(d)
             ),
             "",
-            out,
+            way_out(d, devs),
         );
     }
+}
+
+/// Whether D holds something, which bko-holt doesn't recognise and nothing
+/// uses, and has no name to be left out by: a volume, or a copy.  There is no
+/// other way on for the user, so it is only said, and the kept layout marks
+/// it as it does what setup left out (`stored`).
+pub(super) fn unnamed(d: &Dev, devs: &[Dev]) -> bool {
+    let unused = !d.mounted && d.holders.is_empty();
+    d.unknown.is_some() && unused && !d.blank && d.needed.is_none() && way_out(d, devs).is_err()
 }
 
 /// Every ZFS pool on the recorded disks is imported, or left out by setup

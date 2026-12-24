@@ -85,7 +85,7 @@ pub const NOT_IN_BACKUP: &str = "disk_not_in_backup";
 /// `zfs_stale_pool` (audit 2026-12-14 list A, entry 6; A14): an exported
 /// pool with the imported pool's name but another GUID, not in the backup,
 /// on a target this run's partition stage wipes; a yes lets it be erased.
-/// `only_copy` is also what bko-backup's setup left out (its `by`: `setup`).
+/// `only_copy` is also what bko-backup left out (its `by`: `setup`).
 /// And `zfs_not_imported` (QA 2): a pool that wasn't imported when the dump
 /// was made (bko-backup's setup can leave one out); a yes restores without
 /// it.

@@ -202,7 +202,8 @@ For each cell, in order (`t2lib/plan.py`):
    panel carries), is asked as if every farm host were in the run and could run the cell, its guest
    held or not (since 2026-12-24): a host for which the plan makes no key (`--hosts` leaves it out,
    or it can't run the cell now) counts as the cell's newest result there left it, but for the
-   inputs that the plan knows, which are today's, as all of the checkout's are.
+   inputs that the plan knows, which are today's, as all of the checkout's are.  That is a guess,
+   which may add an open FAIL and hides none that is open by the keys that the plan does make.
    The other families' and layers' cells look only at today's keys and the last PASS's.
 3. No PASS ever: due (`new`, `holt:new` with every variant of a new guest; a PASS
    at its key from an uncommitted copy shows as `pass-uncommitted`).

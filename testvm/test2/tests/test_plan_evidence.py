@@ -355,6 +355,26 @@ class Classes(Case):
             self.assertEqual(([c.cell for c in p.due()], self.cells(out)), ([], sorted(B2[1:])))
             self.assertEqual([(c.cell, c.rule) for c in W.plan(STIC + " plan", rows + out, universe=B2, **one).due()], [])
 
+    def test_an_older_result_on_a_host_that_isnt_in_the_run_hides_no_fail(self):
+        """freebsd15's newest result on cinqcent is of the round before, and it FAILed on chopin with the new one: (a) after a PASS
+        of each, by a FAIL that stands at its key alone; (b) after a FAIL there, and geli passed.  Its image is updated since, and
+        a run on chopin alone brings no verdict of it, or it is held: no class row is written over that FAIL."""
+        new, g = dict(round_commits=W.forks["c2"], round_tag="rel6"), B2[0][5:]
+        was, now = (W.plan(STIC + " plan", self.seeds(), universe=B2, facts=f) for f in (W.facts(), W.facts(**new)))
+
+        def ran(p, cell, verdict="PASS", host="chopin", **kw):
+            return W.row(p.cell(cell), host, verdict=verdict, plan_=p, **kw)
+        there = [dict(r, host="cinqcent") for r in self.seeds()]
+        cases = {f"(a) {n}": there + [ran(now, B2[0]), ran(now, B2[0], "FAIL", **kw)] for n, kw in (
+            ("uncommitted", UNCOMMITTED), ("by hand", {"rule": "test1"}), ("a known flake", {"extra": {"flake": True}}))}
+        cases["(b)"] = self.seeds() + [ran(was, B2[0], "FAIL", "cinqcent"), ran(now, B2[0], "FAIL"), ran(now, B2[1])]
+        facts = W.facts(gens={g: 2}, **new)
+        for name, rows in cases.items():
+            for hosts, kw in (world.HOSTS, {}), (("chopin",), {}), (("chopin",), {"holds": {g: "broken"}}):
+                with self.subTest((name, hosts, sorted(kw))):
+                    p, _, out, _ = self.go(rows, {B2[0]: None}, facts={h: facts[h] for h in hosts}, hosts=hosts, **kw)
+                    self.assertEqual(([st(p, c) for c in B2[2:]], self.cells(out)), ([("due", "fanout:B2")] * 2, []))
+
     def test_a_mates_fail_whose_row_isnt_here_yet(self):
         """geli runs for its own update and FAILs; its host answers no pull after the run, whose result says so."""
         self.shared("# A\n")

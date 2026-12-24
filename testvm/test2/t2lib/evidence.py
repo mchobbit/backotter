@@ -172,8 +172,10 @@ class Evidence:
 
     def speaking(self, cell, keys):
         """CELL's FAILs that are open for what they say of another cell: those that would be if every host of the farm were in
-        the run and could run it, its guest held or not.  No run at KEYS answers one at another host's key."""
-        return self.open_fails(cell, self.everywhere(cell, keys))
+        the run and could run it, its guest held or not.  No run at KEYS answers one at another host's key.  A key that is as
+        CELL's newest result left it is a guess: it adds FAILs, and hides none that is open by the keys that the plan makes."""
+        out, known = self.open_fails(cell, self.everywhere(cell, keys)), dict((self.now(cell) or ({},))[0], **keys)
+        return out + [r for r in (self.open_fails(cell, known) if known else []) if r not in out]
 
     def against(self, cell, keys, moved):
         """An open FAIL of CELL's that speaks against the change MOVED {(group, name): (old, new, what is the same as

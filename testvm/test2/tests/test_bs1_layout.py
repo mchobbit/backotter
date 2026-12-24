@@ -797,7 +797,8 @@ class Step(Compare):
                                      (None, "#   nvme0n1 -> /dev/vdb: fitted with --fit-largest 75%: 64 GiB\n", "--fit-pct 75 ")):
             with self.subTest(opts):
                 out, _ = self.step(self.drive(layout=echo), {}, {}, reformat=reformat, plan=plan)
-                self.assertIn(f"        allowed: {self.t}/attempt {opts}{files}\n", out)
+                line = f"allowed: {self.t}/attempt {opts}{files}"
+                self.assertIn(f"        {line[:300]}\n", out)     # (bs1-verify's cut: the Mac's temp paths are long)
                 for n in ("reformat", "plan.txt"):
                     (self.t / "attempt" / n).unlink(missing_ok=True)
 

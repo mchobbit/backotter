@@ -2548,10 +2548,11 @@ fn no_esp(e: &mounts::FstabEntry) -> String {
 /// (backed up as its image), nor one device of a btrfs mounted by another,
 /// or of a bcachefs that MOUNTS has.
 /// An fstab vfat /efi or /boot/efi was said already, above, and so was an
-/// ESP at /boot, with the kernels on it; any other ESP that nothing mounts
-/// is the rule on Proxmox, `TrueNAS` and a mirror's other ESPs, and load's
-/// boot stage puts the boot loader back into it.  The LVs among them are
-/// given, for a warning of their own (`crate::qubes::warn_unmounted_lvs`).
+/// ESP at /boot, with the kernels on it, unless something else is mounted
+/// there or the backup is the system's own tree; any other ESP that nothing
+/// mounts is the rule on Proxmox, `TrueNAS` and a mirror's other ESPs, and
+/// load's boot stage puts the boot loader back into it.  The LVs among them
+/// are given, for a warning of their own (`crate::qubes::warn_unmounted_lvs`).
 fn warn_unmounted<'a>(
     sys: &Sys,
     sections: &[&'a [Value]],
@@ -2562,6 +2563,8 @@ fn warn_unmounted<'a>(
 ) -> Vec<&'a Value> {
     use crate::load::unbacked::FILLED;
     let st = |v: &Value, path: &[&str]| v.at(path).and_then(Value::as_str).map(str::to_string);
+    // Whether `no_esp` is said of an ESP that fstab has at /boot.
+    let no_esp_said = !has_own_tree(sys) && !mounts.iter().any(|m| m.target == "/boot");
     let mut lvs: Vec<&Value> = Vec::new();
     let mut all: Vec<&Value> = Vec::new();
     // The partitions of an md array (the second section): load makes none.
@@ -2675,7 +2678,7 @@ fn warn_unmounted<'a>(
         }
         if ty == "vfat"
             && (matches!(at, Some("/efi" | "/boot/efi"))
-                || (at == Some("/boot") && (esp || crate::boot::is_gentoo(sys))))
+                || (at == Some("/boot") && ((esp && no_esp_said) || crate::boot::is_gentoo(sys))))
         {
             continue;
         }
@@ -2707,6 +2710,12 @@ fn warn_unmounted<'a>(
         ));
     }
     lvs
+}
+
+/// Whether the backup of this system is its own tree, by its os-release.
+fn has_own_tree(sys: &Sys) -> bool {
+    let os = crate::osrel::read(sys);
+    crate::load::unbacked::own_tree_id(os.as_ref().and_then(|o| o.get("ID")))
 }
 
 /// Each stack the dump records that bko-holt load can't make, and so
@@ -3593,7 +3602,10 @@ pub fn build_with(
     // gentoo-systemd's; elsewhere a vfat /boot may be no ESP, as on a BIOS
     // machine): the dump would have no ESP, a backup none of its files, and
     // load nowhere to put the loader.  Said now.
+    // (Beside an own tree `warn_unmounted` says such a /boot: that may be
+    // another system's, and its files are in no backup, mounted or not.)
     let gentoo = crate::boot::is_gentoo(sys);
+    let own_tree = has_own_tree(sys);
     let idle_esp = |d: &Dev| {
         ctx.is_esp_partition(d)
             && d.fs_type().as_deref() == Some("vfat")
@@ -3604,7 +3616,9 @@ pub fn build_with(
         let at = e.file.trim_end_matches('/');
         if (e.vfstype == "vfat"
             && (matches!(at, "/efi" | "/boot/efi") || (gentoo && at == "/boot"))
-            || at == "/boot" && to.as_deref().and_then(|n| ctx.dev(n)).is_some_and(idle_esp))
+            || at == "/boot"
+                && !own_tree
+                && to.as_deref().and_then(|n| ctx.dev(n)).is_some_and(idle_esp))
             && !mountinfo.iter().any(|m| m.target == at)
         {
             sys.warn(no_esp(e));

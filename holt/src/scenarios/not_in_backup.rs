@@ -3497,15 +3497,25 @@ fn what_to_do_about_a_hidden_disk_brings_both_back() {
 
 /// The restore mounts sdk1 where fstab has it below /boot (`noauto`) as well as
 /// where it was mounted by hand.  Of what the backup has at the first place it
-/// leaves out that directory alone, not what is in it, which goes onto sdk1 too.
+/// leaves out that directory alone, not what is in it, which goes onto sdk1 too:
+/// or onto another that a second line of fstab mounts there.
 #[test]
 fn a_directory_left_out_alone_gives_the_files_in_it() {
     let t = two_disks();
+    data_disk(&t, "sdm", (8, 192), &mbr_disk(&ext4(0x55, "third")));
     let fstab = fstab_line(0x33, "/boot/data").replace("defaults", "noauto");
-    let v = hidden_dump(&t, &fstab, &BELOW.replace("/srv/data", "/srv/x"), &[]);
-    let b = planned(&v);
-    let out = "; the backup's /boot/data (the directory of the filesystem below) is left out, ";
-    assert!(b.notes.iter().any(|n| n.contains(out)), "{:?}", b.notes);
+    let mounts = BELOW.replace("/srv/data", "/srv/x");
+    let out = "; the backup's /boot/data itself (the directory of the filesystem below) is left out, so that it doesn't stand for the filesystem's root, but files in it, if the backup has any, go onto ";
+    let two = format!("{fstab}{}", fstab_line(0x55, "/boot/data"));
+    for (fstab, onto) in [
+        (&two, "what another fstab line mounts over it"),
+        (&fstab, "the ext4 on sdk1"),
+    ] {
+        let b = planned(&hidden_dump(&t, fstab, &mounts, &[]));
+        let out = format!("{out}{onto}");
+        assert!(b.notes.iter().any(|n| n.ends_with(&out)), "{:#?}", b.notes);
+    }
+    let b = planned(&hidden_dump(&t, &fstab, &mounts, &[]));
     let n = hidden_notes(&b);
     assert!(n[0].text.contains("; the restore mounts it at /boot/data and /srv/x, and what the backup has under /boot/data and /srv/x, the files that were seen there without it, goes onto it; "), "{n:?}");
 }

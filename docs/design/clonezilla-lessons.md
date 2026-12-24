@@ -127,7 +127,10 @@ CL8 first.
     boot stage refills an ESP; such an LV has its own); a mounted LV that
     isn't in an own tree has it since 2026-12-23, and so has a filesystem
     that another mount hid, which dump warns of too (src/covered.rs,
-    load/covered.rs).  Since 2026-12-16 (r2stacks-3 on a
+    load/covered.rs).  Since 2026-12-24 load has a last look at each finished
+    plan: a filesystem whose files the backup has, but which don't go back on
+    it, or that gets another's, is said wherever no other note says it
+    (load/landing.rs).  Since 2026-12-16 (r2stacks-3 on a
     VM: the note alone let a restore in place erase the only copy, exit 0)
     one a target this run wipes holds right now as the dump found it (the
     source's own disk) is a plan problem, `only_copy`, unless

@@ -352,7 +352,7 @@ fn seen(v: &Value, all: &[Mount], e: &Value, m: &Mount, c: &Mount) -> Seen {
         None => seen_apart(v, all, e, m, c),
         // (A union has the files of its other branches as well, so that load is
         // to know of one that was read at another place too.)
-        Some(x) if x.is_union() && seen_apart(v, all, e, m, c) == Seen::All => Seen::All,
+        Some(top) if top.is_union() && seen_apart(v, all, e, m, c) == Seen::All => Seen::All,
         Some(_) => Seen::Moot,
     }
 }

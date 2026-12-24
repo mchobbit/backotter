@@ -34,6 +34,8 @@ use crate::sys::{FakeRunner, Sys};
 use crate::testutil::Tree;
 use std::fmt::Write as _;
 
+mod net;
+
 /// The plan's notes that a filesystem comes back with nothing in it
 /// (`not_restored`).
 fn not_restored(b: &Built) -> Vec<Note> {
@@ -3420,6 +3422,7 @@ fn a_directory_left_out_alone_gives_the_files_in_it() {
 /// Of one that gets its files back, or that load/unlisted.rs has a note of,
 /// it says nothing.
 #[test]
+#[allow(clippy::too_many_lines)]
 fn what_was_read_where_the_restore_mounts_another_is_said() {
     let t = two_disks();
     data_disk(&t, "sdm", (8, 192), &mbr_disk(&ext4(0x55, "third")));
@@ -4568,14 +4571,14 @@ fn a_disk_seen_through_a_view_of_its_place_has_its_files_in_the_backup() {
             assert!(sources(&v).contains(&(source.to_string(), "/srv")));
             for v in [&v, &unrecorded(&v)] {
                 let b = planned(v);
-                let n = hidden_notes(&b).into_iter().map(|n| n.text);
+                let notes = hidden_notes(&b).into_iter().map(|n| n.text);
                 assert_eq!(
-                    n.collect::<Vec<_>>(),
+                    notes.collect::<Vec<_>>(),
                     says.iter().cloned().collect::<Vec<_>>(),
                     "{fstab}{over}"
                 );
-                let p = only_copies(v, &on, &args, &[]);
-                let of: Vec<_> = p.iter().map(|p| p.str_field("dev")).collect();
+                let refused = only_copies(v, &on, &args, &[]);
+                let of: Vec<_> = refused.iter().map(|p| p.str_field("dev")).collect();
                 assert_eq!(of, [Some("sdl1")], "{fstab}{over}");
             }
         }
@@ -4735,6 +4738,40 @@ fn a_left_out_pool_that_hid_a_disk_gives_it_nothing() {
     assert_eq!((n.len(), &n[0].text), (1, &comes_empty("/srv", by, OTHER)));
 }
 
+/// Of a filesystem whose files the restore leaves out it says that they are to be
+/// restored by hand, not copied from where they aren't: a dataset, mounted by
+/// hand over a disk that is mounted where it was read.
+#[test]
+fn what_the_restore_leaves_out_is_to_be_restored_by_hand() {
+    let t = two_disks();
+    pool_disk(&t, "sdn", (8, 208), &pool("tank", 888, 0, "sdn1"));
+    let old = [
+        old_at("/", "/srv/data"),
+        old_at("/", "/mnt/old").replace("25 22", "26 22"),
+    ];
+    let set = "27 25 0:51 / /srv/data rw - zfs tank rw\n";
+    hidden_dump(
+        &t,
+        &fstab_line(0x33, "/srv/data"),
+        &(old.concat() + set),
+        &[],
+    );
+    let row = "tank\tfilesystem\t900\t2000\t900\t/tank\ton\tyes\toff\t-\tnone\tnone\t-\t-\tlz4\t131072\t-\t-\tposix\tsa\tauto\tnone\toff\tsensitive\ton\ton\t1\t-\n";
+    let v = run(&t, true, imported("tank", 888, "sdn1").with(ZFS_LIST, row));
+    let b = planned(&v);
+    assert!(
+        left_out(&b).contains(&"/srv/data/**".to_string()),
+        "{:?}",
+        left_out(&b)
+    );
+    let n = hidden_notes(&b);
+    assert!(
+        whats(&n) == [("covering", "tank")]
+            && n[0].text.ends_with(" so the backup has its files under /srv/data, but the restore leaves those out; to have them on it again, restore them onto it by hand afterwards"),
+        "{n:?}"
+    );
+}
+
 /// On other disks only words: the plan of a dump with a hidden filesystem is
 /// the one it had without them, its problems, commands and exit status.  There
 /// is nothing to accept, but `--accept-empty` may name it all the same, as it
@@ -4850,8 +4887,9 @@ fn restored_in_place_a_hidden_filesystem_is_refused() {
         assert!(text.contains("sdk1: WARNING: its ext4 \"old\" is made anew"));
         let (code, was) = load(&unmentioned(&v), &on, &args);
         assert_eq!(code, EXIT_OK, "{was}");
+        // (The notes go by what was seen there.)
         let run = |text: &str| -> Vec<String> {
-            let lines = text.lines().filter(|l| !l.contains("sdk1"));
+            let lines = text.lines().filter(|l| !l.starts_with("#   - "));
             lines.map(str::to_string).collect()
         };
         assert!(run(&was).iter().all(|l| run(&text).contains(l)), "{text}");
@@ -5863,7 +5901,7 @@ fn a_windows_partition_and_another_at_one_place() {
     );
     assert_eq!(
         n[1],
-        "sdk1: WARNING: its ext4 \"old\" is made anew, EMPTY, and whatever the target holds there is erased: it was mounted over the ntfs on sdl1 at /srv when the dump was made, so the backup has its files under /srv, but the restore mounts nothing at /srv, so they don't go back on it; to have them on it again, mount it elsewhere instead, then dump and back up again before restoring onto that disk, or copy them onto it afterwards"
+        "sdk1: WARNING: its ext4 \"old\" is made anew, EMPTY, and whatever the target holds there is erased: it was mounted over the ntfs on sdl1 at /srv when the dump was made, so the backup has its files under /srv, but the restore leaves those out; to have them on it again, mount it elsewhere instead, then dump and back up again before restoring onto that disk, or restore them onto it by hand afterwards"
     );
     let n = notes(&fstab_line(0x33, "/srv"), ext, win);
     let by = "/dev/sdl1 (ntfs3) mounted over it";
@@ -6356,7 +6394,8 @@ fn ordinary_stacks_are_quiet() {
 
 /// With --reformat a btrfs is left with one mount, its other subvolumes
 /// directories of that or gone: a hidden one of those isn't said to be made
-/// anew, and the one it keeps is known by its place.
+/// anew, and the one it keeps is known by its place.  Their files, in those
+/// directories by now, haven't gone astray.
 #[test]
 fn a_hidden_subvolume_of_a_btrfs_made_another_type() {
     let edited = |t: &Tree, r: FakeRunner, at: &str, to: &str| {
@@ -6375,6 +6414,9 @@ fn a_hidden_subvolume_of_a_btrfs_made_another_type() {
     };
     // / and /home of one btrfs, the latter under a disk.
     let t = super::bios_btrfs();
+    let b = planned(&edited(&t, super::bios_btrfs_runner(), "/", "xfs"));
+    assert_eq!(places(&b), ["sdq6 ", "sdq1 /boot"]);
+    assert!(net::last_notes(&b).is_empty(), "{:?}", b.notes);
     data_disk(&t, "sdk", (8, 160), &mbr_disk(&ext4(0x33, "data")));
     mounted(
         &t,
@@ -7036,20 +7078,24 @@ fn a_hidden_partition_with_an_image_is_not_said() {
     );
 }
 
-/// No recorded machine's layout has one, and none's restore mounts another
-/// filesystem where the backup was read from one.  The first says little: a
-/// recorded layout has no mount IDs and no two mounts at one place, so load
-/// has nothing to guess by, and what the dump finds on a real Linux isn't
-/// tried here.  (kinoite44's whole mount table is in mounts.rs' tests, with
-/// nothing hidden; `ordinary_stacks_are_quiet` has made-up ones.)  The BSDs'
-/// and illumos' mount tables have no IDs at all, and never have one.
+/// No recorded machine's layout has one, none's restore mounts another
+/// filesystem where the backup was read from one, and no file of theirs goes
+/// astray.  The first says little: a recorded layout has no mount IDs and no
+/// two mounts at one place, so load has nothing to guess by, and what the dump
+/// finds on a real Linux isn't tried here.  (kinoite44's whole mount table is in
+/// mounts.rs' tests, with nothing hidden; `ordinary_stacks_are_quiet` has
+/// made-up ones.)  The BSDs' and illumos' mount tables have no IDs at all, and
+/// never have one.
 #[test]
 fn no_recorded_machine_has_a_hidden_filesystem() {
     for name in recorded() {
         let v = super::corpus_dump(&name);
         let found = crate::covered::Hidden::of(&v).found;
         assert!(found.is_empty(), "{name}: {found:?}");
-        let n = hidden_notes(&planned(&v));
+        let b = planned(&v);
+        let n = hidden_notes(&b);
+        assert!(n.is_empty(), "{name}: {n:?}");
+        let n = net::last_notes(&b);
         assert!(n.is_empty(), "{name}: {n:?}");
     }
     for name in ["netbsd11", "omnios58"] {

@@ -616,6 +616,13 @@ has it (/boot, /efi, /etc, /usr, /var and the like), nor one that
 --reformat makes another type: a note says what goes where, and how to
 have its own files on it again (`src/load/elsewhere.rs`).
 
+When the plan is done, `load` has a last look at it: at each place where the
+backup has files of a filesystem that the format stage makes anew, and at where
+the restore puts those.  Where they go back onto it from none of these places,
+or go onto another one, a WARNING says so, unless another note does, with where
+they are in the backup; nothing in the plan changes for it
+(`src/load/landing.rs`).
+
 On an ostree system (a dump with `boot.ostree`) the tree is fstab's, as on
 any other: the physical root at the target, with /boot, the ESP, /home and
 /var beneath it (the mount stage leaves out fstab's `ro`, on every system).

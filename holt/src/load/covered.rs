@@ -44,7 +44,8 @@
 use super::codes::{Note, NoteCode};
 use super::commands::{Builder, Cmd};
 use super::elsewhere::skips;
-use super::shared::{glob_literal, under_dir};
+use super::landing::{Goes, Landing, There, Told};
+use super::shared::under_dir;
 use super::unbacked::{Lack, Unbacked};
 use crate::covered::{self, Cover, Seen, trim};
 use crate::json::Value;
@@ -72,6 +73,14 @@ struct Place<'v> {
     listed: bool,
 }
 
+/// What `covering_note` has to do about files that don't come back.
+const AGAIN: &str = "to have them on it again, ";
+const TREE_WAY: &str = "unmount it, then dump and back up again, and back it up another way, before restoring onto that disk";
+const LINE_WAY: &str =
+    "correct that line, then dump and back up again before restoring onto that disk";
+const MOUNT_WAY: &str =
+    "mount it elsewhere instead, then dump and back up again before restoring onto that disk";
+
 /// The FSROOT of E, an entry of `storage.mounts`.
 fn root(e: &Value) -> &str {
     e.get_str("root").unwrap_or("/")
@@ -90,20 +99,17 @@ pub(super) fn as_shown(guessed: bool) -> &'static str {
 impl Builder<'_> {
     /// What hid the mount at AT of the filesystem on DEVICE (of a btrfs, its
     /// subvolume SUBVOL); None too where that was mounted there once more, on
-    /// top.
+    /// top, and not only a directory of it.
     pub(crate) fn hidden_by(&self, at: &str, device: &str, subvol: Option<&str>) -> Option<&Cover> {
         let entries = self.layout.v.arr_at(&["storage", "mounts"]);
         let subvol = subvol.map(covered::bare);
         let is_it = |e: &Value| e.get_str("device") == Some(device) && covered::subvol(e) == subvol;
-        if self.hidden.seen_at(entries, at).is_some_and(is_it) {
-            return None;
-        }
-        let mut found = self.hidden.found.iter();
-        let (_, c) = found.find(|(i, _)| {
-            let e = &entries[*i];
-            e.get_str("target").map(trim) == Some(trim(at)) && is_it(e)
-        })?;
-        Some(c)
+        let is_here = |e: &Value| e.get_str("target").map(trim) == Some(trim(at));
+        let mut found = self.hidden.found.iter().map(|(i, c)| (&entries[*i], c));
+        let (hidden, by) = found.find(|(e, _)| is_here(e) && is_it(e))?;
+        let seen = self.hidden.seen_at(entries, at).filter(|e| is_it(e));
+        let has_it = |seen: &Value| under_dir(root(hidden), trim(root(seen)));
+        (!seen.is_some_and(has_it)).then_some(by)
     }
 
     /// Whether the backup has the files of a filesystem on DEVS because it
@@ -130,7 +136,7 @@ impl Builder<'_> {
 
     /// Whether the format stage makes the filesystem of E (an entry of
     /// `storage.mounts`) again.
-    fn is_made(&self, e: &Value) -> bool {
+    pub(super) fn is_made(&self, e: &Value) -> bool {
         let v = &self.layout.v;
         if e.get_str("fstype") == Some("zfs") {
             return v
@@ -232,7 +238,7 @@ impl Builder<'_> {
 
     /// The filesystem of E as a note's subject has it: its device (an LV as
     /// VG/LV) or dataset, and what is on it.
-    fn subject(&self, e: &Value) -> (String, String) {
+    pub(super) fn subject(&self, e: &Value) -> (String, String) {
         if e.get_str("fstype") == Some("zfs") {
             let ds = e.get_str("source").unwrap_or_default();
             return (ds.to_string(), "the ZFS dataset".into());
@@ -273,7 +279,9 @@ impl Builder<'_> {
             return;
         }
         let tops: Tops<'_> = ms.iter().map(|(p, c)| (trim(p), c)).collect();
+        let landing = self.landing(ms, &self.tree_globs(ms));
         let mut notes = Vec::new();
+        let mut told = Vec::new();
         // By device, what of it was hidden: --accept-empty takes a device.
         let mut lost: Vec<(String, Vec<Group<'_>>)> = Vec::new();
         let entries = v.arr_at(&["storage", "mounts"]);
@@ -285,7 +293,7 @@ impl Builder<'_> {
             if !(self.is_made(e) || self.is_left_empty(e)) || self.said_unbacked(&devs) {
                 continue;
             }
-            notes.push(self.covered_note(&group, &tops));
+            notes.push(self.covered_note(&group, &tops, &landing, &mut told));
             for d in devs.into_iter().filter(|_| self.is_ours(e)) {
                 match lost.iter_mut().find(|(x, _)| *x == d) {
                     Some((_, all)) => all.push(group.clone()),
@@ -294,15 +302,24 @@ impl Builder<'_> {
             }
         }
         for places in self.read_at() {
-            notes.extend(self.covering_note(&places, &tops));
+            notes.extend(self.covering_note(&places, &tops, &landing, &mut told));
         }
         let lost: Vec<Unbacked> = lost
             .into_iter()
             .map(|(dev, groups)| self.only_copy_of(dev, groups))
             .collect();
         self.unbacked.extend(lost);
+        self.last.told.extend(told);
         for n in notes {
             self.coded_note(n);
+        }
+    }
+
+    /// What tells the filesystem that C mounts from others (`fs_of`).
+    pub(super) fn fs_over(&self, c: &Cover) -> String {
+        match &c.device {
+            Some(d) if c.fstype != "zfs" => self.fs_on(d),
+            _ => format!("{} {}", c.fstype, c.source),
         }
     }
 
@@ -392,7 +409,7 @@ impl Builder<'_> {
     }
 
     /// A `not_restored` note, WHAT it is of E, with TEXT.
-    fn covered_coded(&self, e: &Value, what: &str, text: String) -> Note {
+    pub(super) fn covered_coded(&self, e: &Value, what: &str, text: String) -> Note {
         let v = &self.layout.v;
         let devs = covered::devices(v, e);
         let device = devs.first().copied().or(e.get_str("source"));
@@ -409,8 +426,14 @@ impl Builder<'_> {
 
     /// The note of a filesystem that was hidden at each of AT (its mounts,
     /// and what hid each): how it comes back, and with which files where the
-    /// mount stage mounts it (TOPS).
-    fn covered_note(&self, at: &[(&Value, &Cover)], tops: &Tops<'_>) -> Note {
+    /// mount stage mounts it (TOPS), by LANDING; TOLD gets that too.
+    fn covered_note(
+        &self,
+        at: &[(&Value, &Cover)],
+        tops: &Tops<'_>,
+        landing: &Landing<'_>,
+        told: &mut Vec<Told>,
+    ) -> Note {
         let v = &self.layout.v;
         let e = at[0].0;
         let (shown, what) = self.subject(e);
@@ -425,12 +448,21 @@ impl Builder<'_> {
             let from = read(p).and_then(|b| b.get_str("from")).unwrap_or(p);
             at.iter().any(|(e, _)| e.get_str("target") == Some(from))
         };
-        let gives = |p: &str| (read(p).is_some() || !hidden(p)) && !self.left_out(p);
+        let is_out = |p: &str| landing.goes(p) == Goes::Out;
+        let gives = |p: &str| (read(p).is_some() || !hidden(p)) && !is_out(p);
         let gets: Vec<&str> = tops
             .iter()
             .filter(|(p, c)| self.mounts_it(c, e) && gives(p))
             .map(|(p, _)| *p)
             .collect();
+        for p in &gets {
+            told.push(Told {
+                at: (*p).to_string(),
+                there: There::On,
+                of: None,
+                onto: Some(self.fs_of(e)),
+            });
+        }
         let part = at.iter().any(|(_, c)| c.seen == Seen::Part) && gets.iter().any(|p| hidden(p));
         let part = part || !self.inner(e, tops).is_empty();
         let them = if at.iter().any(|(_, c)| c.seen != Seen::Nothing) {
@@ -470,18 +502,6 @@ impl Builder<'_> {
             as_shown(self.hidden.guessed)
         );
         self.covered_coded(e, "covered", text)
-    }
-
-    /// Whether the restore leaves out what the backup has under P: with
-    /// --pools, a left-out disk's; what is restored at another place.  (A glob
-    /// of P itself leaves out only the directory: `unlisted_unheld`.)
-    pub(super) fn left_out(&self, p: &str) -> bool {
-        let pools = self.layout.arr(&["storage", "zfs", "left_out_paths"]);
-        let mut pools = pools.iter().filter_map(Value::as_str);
-        pools.any(|q| under_dir(p, trim(q)))
-            || self
-                .unlisted_globs
-                .contains(&format!("!{}/**", glob_literal(p)))
     }
 
     /// The filesystems (of a btrfs, the subvolumes) that the backup was read
@@ -579,9 +599,15 @@ impl Builder<'_> {
 
     /// The note of a filesystem that the backup was read from at PLACES, where
     /// the mount stage (TOPS) mounts it at none of them, so that its files go
-    /// elsewhere; None: it does, or something else has a note (the module
-    /// doc).
-    fn covering_note(&self, places: &[Place<'_>], tops: &Tops<'_>) -> Option<Note> {
+    /// elsewhere, by LANDING; None: it does, or something else has a note (the
+    /// module doc).  TOLD gets where they go.
+    fn covering_note(
+        &self,
+        places: &[Place<'_>],
+        tops: &Tops<'_>,
+        landing: &Landing<'_>,
+        told: &mut Vec<Told>,
+    ) -> Option<Note> {
         let v = &self.layout.v;
         let e = places[0].mount;
         let on = |p: &Place<'_>| tops.get(p.path).copied();
@@ -593,6 +619,11 @@ impl Builder<'_> {
             .iter()
             .any(|p| on(p).is_none() && self.is_in_place(p, tops))
         {
+            return None;
+        }
+        // Its files come back from another place: a btrfs subvolume's from where
+        // the one that it is in was read.
+        if landing.home(&self.dir_of(e)).is_some() {
             return None;
         }
         // A btrfs's top level whose subvolumes all have their files back:
@@ -619,19 +650,12 @@ impl Builder<'_> {
         let mut all = places.iter();
         let p = all.clone().find(|p| on(p).is_some()).or(all.find(unsaid));
         let Some(p) = p else {
-            return self.swapped_note(places, tops);
+            return self.swapped_note(places, tops, landing, told);
         };
         let Place {
             path, from, mount, ..
         } = p;
-        // (Mounted there twice, it hid itself too; and a view only shows.)
-        let entries = v.arr_at(&["storage", "mounts"]);
-        let another = |h: &&Value| {
-            covered::identity(h) != covered::identity(e) && !covered::shows_its_place(h)
-        };
-        let hid = self.hidden.found.iter().map(|(i, _)| &entries[*i]);
-        let hid = hid.filter(|h| h.get_str("target") == Some(from));
-        let hid: Vec<&Value> = hid.filter(another).collect();
+        let hid = self.hid(e, from);
         let onto = on(p).and_then(|c| Some((c, self.mounts_what(c)?)));
         let its = |h: &&&Value| onto.as_ref().is_some_and(|(c, _)| self.mounts_it(c, h));
         let over = hid.iter().find(its).or(hid.first());
@@ -645,9 +669,10 @@ impl Builder<'_> {
         if is_root && !by_line {
             return None;
         }
+        let to = landing.goes(path);
         let goes = match onto {
             // (Of one moved over another that is mounted at two places.)
-            _ if self.left_out(path) => "leaves those out".to_string(),
+            _ if to == Goes::Out => "leaves those out".to_string(),
             Some((_, (name, _))) => {
                 let by = if by_line {
                     format!(" (fstab's line for {path})")
@@ -656,20 +681,32 @@ impl Builder<'_> {
                 };
                 format!("mounts {name} there{by}, and they go onto that")
             }
-            None => format!("mounts nothing at {path}, so they don't go back on it"),
+            None => format!("mounts nothing at {path}, {}", self.not_back(landing, &to)),
         };
         let movable = super::unlisted::follows_mounts(v)
             && covered::by_hand(v, e.get_str("fstype"), e.get_str("source"))
             && covered::directory(mount).is_empty();
-        let ways = if tree {
-            "unmount it, then dump and back up again, and back it up another way, before restoring onto that disk"
-        } else if is_root {
-            "to have them on it again, correct that line, then dump and back up again before restoring onto that disk"
-        } else if movable {
-            "to have them on it again, mount it elsewhere instead, then dump and back up again before restoring onto that disk, or copy them onto it afterwards"
+        let by_hand = if to == Goes::Out {
+            "restore them onto it by hand afterwards"
         } else {
-            "to have them on it again, copy them onto it afterwards"
+            "copy them onto it afterwards"
         };
+        let ways = match (tree, is_root, movable) {
+            (true, ..) => TREE_WAY.to_string(),
+            (_, true, _) => format!("{AGAIN}{LINE_WAY}"),
+            (.., true) => format!("{AGAIN}{MOUNT_WAY}, or {by_hand}"),
+            (.., false) => format!("{AGAIN}{by_hand}"),
+        };
+        let onto = match &to {
+            Goes::On(q, Some(on)) if *q != "/" => Some(on.fs().to_string()),
+            _ => None,
+        };
+        told.push(Told {
+            at: (*path).to_string(),
+            there: There::of(path, &to),
+            of: Some(self.fs_of(e)),
+            onto,
+        });
         let (shown, what) = self.subject(e);
         let with = tops.values().any(|c| self.mounts_it(c, e));
         let text = format!(
@@ -680,11 +717,39 @@ impl Builder<'_> {
         Some(self.covered_coded(e, "covering", text))
     }
 
+    /// What E hid where it was mounted at FROM: not itself, where it was mounted
+    /// there twice, nor a view, which only shows.
+    fn hid(&self, e: &Value, from: &str) -> Vec<&Value> {
+        let entries = self.layout.v.arr_at(&["storage", "mounts"]);
+        let hid = self.hidden.found.iter().map(|(i, _)| &entries[*i]);
+        let hid = hid.filter(|h| h.get_str("target") == Some(from));
+        hid.filter(|h| covered::identity(h) != covered::identity(e) && !covered::shows_its_place(h))
+            .collect()
+    }
+
+    /// Where files go (TO, by LANDING) at whose place nothing is mounted.
+    fn not_back(&self, landing: &Landing<'_>, to: &Goes<'_>) -> String {
+        match to {
+            Goes::On(q, Some(_)) if *q != "/" => {
+                let on = self.name_of(landing.made_at(q));
+                format!("so they go onto {on}, not back on it")
+            }
+            _ => "so they don't go back on it".to_string(),
+        }
+    }
+
     /// The note of a filesystem that the backup was read from at PLACES, while
     /// the mount stage (TOPS) mounts it where another one hid it, so that it
     /// gets what was seen there; None: it isn't so.  (load/elsewhere.rs has
-    /// it mounted where it was read, but for the places it names.)
-    fn swapped_note(&self, places: &[Place<'_>], tops: &Tops<'_>) -> Option<Note> {
+    /// it mounted where it was read, but for the places it names.)  LANDING and
+    /// TOLD: `covering_note`'s.
+    fn swapped_note(
+        &self,
+        places: &[Place<'_>],
+        tops: &Tops<'_>,
+        landing: &Landing<'_>,
+        told: &mut Vec<Told>,
+    ) -> Option<Note> {
         let v = &self.layout.v;
         let entries = v.arr_at(&["storage", "mounts"]);
         let Place {
@@ -699,7 +764,21 @@ impl Builder<'_> {
             (its(e) && self.mounts_it(on, mount)).then_some((e, at, c))
         })?;
         let (shown, what) = self.subject(mount);
-        let (goes, by_hand) = if self.left_out(path) {
+        let to = landing.goes(path);
+        let own = self.fs_of(mount);
+        told.push(Told {
+            at: (*path).to_string(),
+            there: There::of(path, &to),
+            of: Some(own.clone()),
+            onto: None,
+        });
+        told.push(Told {
+            at: at.to_string(),
+            there: There::On,
+            of: None,
+            onto: Some(own),
+        });
+        let (goes, by_hand) = if to == Goes::Out {
             (
                 "leaves those out",
                 "restore them onto it by hand afterwards",
@@ -726,7 +805,7 @@ impl Builder<'_> {
 
 /// What C, a command of the mount stage, mounts (a device, a ZFS dataset),
 /// with which options, and where; None: it isn't a plain mount.
-fn mounted(c: &Cmd) -> Option<(&str, &str, &str)> {
+pub(super) fn mounted(c: &Cmd) -> Option<(&str, &str, &str)> {
     let argv: Vec<&str> = c.argv.iter().map(String::as_str).collect();
     match argv[..] {
         ["zfs", "mount", .., ds] => Some((ds, "", "")),

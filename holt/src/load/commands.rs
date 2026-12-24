@@ -1096,6 +1096,7 @@ pub fn build(layout: &Layout, opts: &Options, mapping: &Mapping) -> Built {
         moved: moved.unwrap_or_default(),
         moved_globs: vec![],
         moved_dirs: vec![],
+        last: super::landing::Last::default(),
     };
     b.be_mounts = b.find_be_mounts();
     b.be_restored = b.find_restored_bes();
@@ -1185,6 +1186,7 @@ pub fn build(layout: &Layout, opts: &Options, mapping: &Mapping) -> Built {
     b.nowhere_problem(&[
         &partition, &assemble, &format, &mount, &restore, &boot, &close,
     ]);
+    b.landing_notes();
     Built {
         stages: vec![
             (Stage::Partition, partition),
@@ -1310,6 +1312,8 @@ pub(crate) struct Builder<'a> {
     pub(crate) moved_globs: Vec<String>,
     /// The directories that the mount stage makes for those.
     pub(crate) moved_dirs: Vec<super::elsewhere::MovedDir>,
+    /// What the last look at the plan goes by (load/landing.rs).
+    pub(crate) last: super::landing::Last,
 }
 
 /// Marks the steps OUT[FROM..] that nothing marked yet as made on DISKS
@@ -9268,7 +9272,7 @@ impl Builder<'_> {
 
     /// The restore's exclusions for `left_empty_paths`: what the backup has
     /// under each, its directory kept.
-    fn left_empty_globs(&self) -> Vec<String> {
+    pub(crate) fn left_empty_globs(&self) -> Vec<String> {
         self.left_empty_paths
             .iter()
             .map(|p| {
@@ -9747,22 +9751,24 @@ impl Builder<'_> {
         // on a filesystem load makes again (load/unlisted.rs): mounted
         // there, so that its files go back on it.
         self.unlisted_mounts(&mut ms);
+        // The NTFS and exFAT lines not mounted: what the backup has under
+        // them left out of the restore, unless a mount point of the tree is
+        // below one (its files are there in the backup too).
+        for (_, file, ..) in &left_empty {
+            let under = format!("{}/", file.trim_end_matches('/'));
+            if !ms.iter().any(|(p, _)| p.starts_with(&under)) {
+                self.left_empty_paths.push(file.clone());
+            }
+        }
         self.moved_notes(&ms);
         ms.sort_by(|a, b| {
             let depth = |p: &str| if p == "/" { 0 } else { p.matches('/').count() };
             depth(&a.0).cmp(&depth(&b.0)).then(a.0.cmp(&b.0))
         });
         self.covered_notes(&ms);
-        // The NTFS and exFAT lines not mounted: what the backup has under
-        // them left out of the restore, unless a mount point of the tree is
-        // below one (its files are there in the backup too).
         for (e, file, ty, src, fs) in left_empty {
-            let under = format!("{}/", file.trim_end_matches('/'));
-            let below = ms.iter().any(|(p, _)| p.starts_with(&under));
+            let below = !self.left_empty_paths.contains(&file);
             self.left_empty_note(&e, &file, &ty, &src, &fs, below);
-            if !below {
-                self.left_empty_paths.push(file);
-            }
         }
         if !ms.iter().any(|(p, _)| p == "/")
             && snapcore.is_none()
@@ -9774,6 +9780,7 @@ impl Builder<'_> {
             self.problems
                 .push("nothing in fstab or the ZFS datasets mounts /".into());
         }
+        self.last.mounts.clone_from(&ms);
         let mut out = Vec::new();
         for (p, mut c) in ms {
             let dir = if p == "/" {
@@ -9803,6 +9810,7 @@ impl Builder<'_> {
     }
 
     fn restore(&mut self) -> Vec<Cmd> {
+        self.last.globs = self.tree_globs(&self.last.mounts);
         let Some(repo) = &self.opts.repo else {
             let mut v = vec![Cmd::note(format!(
                 "no --repo: restore the backup into {} yourself, leaving out {} (the backup tool's own files: the machine's system.json, the disk opener's document and any kept LUKS2 headers' copies, key material), then run `bko-holt load ... --only boot`",
@@ -10003,6 +10011,7 @@ impl Builder<'_> {
         globs.extend(pool_globs);
         globs.extend(reformat_globs);
         globs.extend(twice_globs);
+        debug_assert_eq!(globs, self.last.globs, "load/landing.rs goes by these");
         globs.extend(raw_globs);
         globs.extend(puppy_globs);
         // ZimaOS (load/zimaos.rs), live: p7's work_etc restored empty.

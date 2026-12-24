@@ -29,6 +29,7 @@
 //! fstab's tree, or mounts nothing else (`unlisted::follows_mounts`).
 
 use super::commands::{Builder, Cmd, safe_target_subpath};
+use super::landing::Landing;
 use super::layout::{Layout, find_device};
 use super::shared::{self, glob_literal, under_dir};
 use crate::covered::{self, Cover, Hidden, Seen, trim};
@@ -80,10 +81,12 @@ fn is_whole(e: &Value) -> bool {
 /// another place.
 #[derive(Debug)]
 pub(crate) struct Moved {
-    /// Its entry of `storage.mounts`, which a settled layout doesn't have.
+    /// Its place in the dump's `storage.mounts`, and its entry there, which a
+    /// settled layout doesn't have.
+    pub mount: usize,
     entry: Value,
     /// What hid it; None: an older dump doesn't tell.
-    by: Option<Cover>,
+    pub by: Option<Cover>,
     /// It is told by the order or the sizes of an older dump's mounts.
     guessed: bool,
     /// Where it was read; empty: through other mounts of its btrfs.
@@ -153,6 +156,7 @@ pub(crate) fn settle(layout: &Layout, hidden: &mut Hidden) -> Option<(Layout, Ve
         if let Some((read, via)) = from {
             gone.push(f.mount);
             moved.push(Moved {
+                mount: f.mount,
                 entry: e.clone(),
                 by: f.by,
                 guessed: f.guessed,
@@ -309,7 +313,7 @@ fn guess(v: &Value, hidden: &Hidden) -> Vec<Found> {
 /// directory above it hides it, but where one of the two was moved.  And what a
 /// dump has of the size of a hidden one is of what was seen in its place, which
 /// `storage.mounts` may not have.
-fn in_doubt(v: &Value, i: usize) -> bool {
+pub(super) fn in_doubt(v: &Value, i: usize) -> bool {
     let entries = v.arr_at(&["storage", "mounts"]);
     over(entries, i).is_some() || fits(v, &entries[i]) == Some(false)
 }
@@ -573,18 +577,24 @@ impl Builder<'_> {
     /// the restore (`moved_globs`), it is always said.  MS: the mount stage's
     /// mounts.
     pub(crate) fn moved_notes(&mut self, ms: &[(String, Cmd)]) {
-        let mut notes = Vec::new();
+        let is_out: Vec<bool> = self.moved.iter().map(|m| self.leaves_out(m, ms)).collect();
         let mut globs = Vec::new();
-        for m in &self.moved {
+        for (m, _) in self.moved.iter().zip(&is_out).filter(|(_, out)| **out) {
+            // (The directory is `dirs_of_moved`'s.)
+            let at = glob_literal(target(&m.entry));
+            globs.extend([format!("!{at}/**"), format!("!{at}")]);
+        }
+        self.moved_globs = globs;
+        let landing = self.landing(ms, &self.tree_globs(ms));
+        let mut notes: Vec<String> = Vec::new();
+        for (m, out) in self.moved.iter().zip(is_out) {
             let line = self.moved_line(m);
-            let out = self.leaves_out(m, ms);
-            if out {
-                // (The directory is `dirs_of_moved`'s.)
-                let at = glob_literal(target(&m.entry));
-                globs.extend([format!("!{at}/**"), format!("!{at}")]);
-            }
             if out || line.is_some() {
-                notes.push(self.moved_note(m, line, ms, out));
+                let n = self.moved_note(m, line, ms, &landing);
+                // (Mounted there twice, it was hidden twice.)
+                if !notes.contains(&n) {
+                    notes.push(n);
+                }
             }
         }
         // fstab's lines for the places where they were read.
@@ -598,26 +608,32 @@ impl Builder<'_> {
             let here = |m: &&Moved| m.read.iter().any(|p| p == file);
             if let Some(m) = self.moved.iter().find(here) {
                 let names = l.get_str("resolves_to").or(l.get_str("spec"));
+                let back = match landing.home(&self.dir_of(&m.entry)) {
+                    _ if landing.is_home(file) => {
+                        format!(", and what the backup has under {file} goes back onto that")
+                    }
+                    Some(at) => format!(", and its files are restored at {at}"),
+                    None => String::new(),
+                };
                 notes.push(format!(
-                    "fstab's {file} ({}) isn't mounted for the restore: {} was mounted there when the source was dumped, and what the backup has under {file} goes back onto that; the restored fstab is the source's",
+                    "fstab's {file} ({}) isn't mounted for the restore: {} was mounted there when the source was dumped{back}; the restored fstab is the source's",
                     names.unwrap_or_default(),
                     self.named(&m.entry)
                 ));
             }
         }
         self.notes.extend(notes);
-        self.moved_globs = globs;
         self.moved_dirs = self.dirs_of_moved(ms);
     }
 
-    /// `moved_notes`' note of M, for whose hidden place fstab has LINE; OUT: what
-    /// was seen there is left out.
+    /// `moved_notes`' note of M, for whose hidden place fstab has LINE, by
+    /// LANDING.
     fn moved_note(
         &self,
         m: &Moved,
         line: Option<&Value>,
         ms: &[(String, Cmd)],
-        out: bool,
+        landing: &Landing<'_>,
     ) -> String {
         let at = target(&m.entry);
         let what = self.named(&m.entry);
@@ -633,35 +649,20 @@ impl Builder<'_> {
         } else {
             format!("{what} was mounted at {at} too when backed up, but hidden there{older}{by}")
         };
-        let its = |p: &&String| {
-            let is_it = |(at, c): &(String, Cmd)| trim(at) == **p && self.mounts_it(c, &m.entry);
+        let mounted = |p: &str| {
+            let is_it = |(at, c): &(String, Cmd)| trim(at) == p && self.mounts_it(c, &m.entry);
             ms.iter().any(is_it)
         };
-        let back = match (m.read.iter().find(its), &m.via) {
-            (Some(p), _) => format!(", but at {p}, where the backup has its files"),
-            (None, Some(p)) => {
-                format!(", and its files come back at {p}, where the backup has them")
-            }
-            (None, None) if m.read.is_empty() => {
+        let back = match landing.home(&self.dir_of(&m.entry)) {
+            Some(p) if mounted(&p) => format!(", but at {p}, where the backup has its files"),
+            Some(p) => format!(", and its files come back at {p}, where the backup has them"),
+            None if m.read.is_empty() && m.via.is_none() => {
                 ", and its subvolumes come back where they were mounted, as the backup has them there"
                     .to_string()
             }
-            (None, None) => String::new(),
+            None => String::new(),
         };
-        // What is mounted where that was seen: there, or above.
-        let over = ms.iter().filter(|(p, _)| under_dir(at, trim(p)));
-        let over = over.max_by_key(|(p, _)| trim(p).len());
-        let over = over.filter(|(p, _)| trim(p) != "/");
-        let goes = match over.and_then(|(p, c)| Some((p, c, self.mounts_what(c)?.0))) {
-            _ if out || self.left_out(at) => "is left out of the restore".to_string(),
-            Some((p, c, name)) => {
-                let entries = self.layout.arr(&["storage", "mounts"]);
-                let there = self.hidden.seen_at(entries, p);
-                let was = there.is_some_and(|x| self.mounts_it(c, x));
-                format!("goes {}onto {name}", if was { "back " } else { "" })
-            }
-            None => "goes into the directory there".to_string(),
-        };
+        let goes = self.goes_where(landing, at);
         let seen = if m.there == There::Nothing {
             String::new()
         } else {

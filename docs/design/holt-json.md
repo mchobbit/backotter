@@ -2110,7 +2110,13 @@ files don't go back on it, and it comes back empty; or one that was hidden
 at one place and read at another, where the restore mounts it at the hidden
 one, as the boot stage needs that (/boot; load/elsewhere.rs has the places):
 it gets what was seen there.  `device` is a ZFS
-one's dataset; load/covered.rs), and
+one's dataset; load/covered.rs.  And, by a last look at the finished plan
+(load/landing.rs), where no other note says it: `astray`, a filesystem that
+the backup has files of which the restore doesn't put back on it, at none of
+the places where they were seen: with where they are in the backup, where they
+go instead, or that they are left out, "(if anything)" where the dump can't
+tell whether there are any; and `mixed`, one that gets files of another, or of
+a share), and
 `other` (among them, audit B5's
 WARNING notes on BIOS boot code a restore doesn't write back: a disk that
 boots by BIOS too, GRUB in a partition behind another MBR's code, a hybrid

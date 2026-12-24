@@ -5048,7 +5048,7 @@ fn found_again() -> Vec<Again> {
     type Figures = (&'static str, [u64; 2], [u64; 2], &'static str, &'static str);
     const MADE: u64 = 1_765_000_000;
     const DAY: u64 = 86_400;
-    let figures: [Figures; 20] = [
+    let figures: [Figures; 23] = [
         // A file less than at the dump.
         ("ext4", [MADE, 100], [MADE, 200], "", FOUND),
         ("xfs", [MADE, 900], [MADE, 800], "", FOUND),
@@ -5061,6 +5061,10 @@ fn found_again() -> Vec<Again> {
         ("xfs", [MADE, 900], [MADE + DAY, 950], "", UNSURE),
         ("xfs", [MADE, 3], [MADE + DAY, 3], "", ""),
         ("btrfs", [51234, 9000], [187, 9500], "", ""),
+        // A young one, which a restore's soon outgrows.
+        ("btrfs", [10, 9000], [10, 9000], "", UNSURE),
+        ("btrfs", [10, 9000], [14, 100], "", UNSURE),
+        ("btrfs", [10, 9000], [9, 100], "", ""),
         // Nothing tells when it was made: one with files on it is refused.
         ("xfs", [0, 900], [0, 800], "", UNSURE),
         ("xfs", [0, 900], [0, 3], "", ""),

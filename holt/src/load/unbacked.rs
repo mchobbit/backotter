@@ -403,6 +403,11 @@ const UNSURE: &str = " (or one that a restore has made there since: it doesn't s
 /// It is a FAT beside an own tree, where a restore puts nothing.
 const WITH_FILES: &str = ", with files on it";
 
+/// The generation below which a btrfs is young: it goes up with each commit,
+/// one in 30 seconds while something is written, so that a new one is there
+/// after some days in use.
+const YOUNG: u64 = 10_000;
+
 /// What `only_copy` says of the filesystem C of the dump, of type TY and
 /// missing from the backup as LACK says, where DEV holds one of its type and
 /// UUID right now, HERE (a probe of it).  None: it isn't C.  An earlier
@@ -416,7 +421,7 @@ const WITH_FILES: &str = ", with files on it";
 ///     more.  With another time than the dump's, only one with nothing on it
 ///     is new: `xfs_repair` can make the root inode anew, whose time it is;
 ///   - btrfs: its `generation`, which only ever rises, and is low in a new
-///     one;
+///     one; a new one soon reaches that of a young one (`YOUNG`);
 ///   - bcachefs: its internal UUID, which format can't choose;
 ///   - NTFS and exFAT: load makes none;
 ///   - FAT: nothing, but one that load made beside an own tree has no files.
@@ -448,7 +453,8 @@ fn as_dumped(
             _ => Some(UNSURE),
         },
         "btrfs" => match both("generation") {
-            (Some(was), Some(is)) => (is >= was).then_some(FOUND),
+            (Some(was), Some(is)) if is < was => None,
+            (Some(YOUNG..), Some(_)) => Some(FOUND),
             _ => Some(UNSURE),
         },
         _ if lack == Lack::Unmounted => None,

@@ -2929,8 +2929,8 @@ not the content.  Now:
   what is taken goes by the signatures.  The warnings do ask (`zpool status`):
   its disk, or the md array it is on, isn't said to be in use by nothing, and
   where the dump has something else of it (an older LUKS header; the older
-  table, kept for its boot code), dump says that the pool uses it.  Where ZFS is loaded and zpool gives
-  no answer, they say that a pool may.
+  table, kept for its boot code), dump says that the pool uses it.  Where ZFS
+  is loaded and zpool gives no answer, they say that a pool may.
   What such a disk holds in no use has no backup of its files, so
   `only_copy` looks for it on the disk itself, whatever table the target has,
   and asks too where that place can't be read.  dump says what it couldn't
@@ -2948,8 +2948,9 @@ not the content.  Now:
     has neither them nor what is on the disk itself, and how to get either
     (of a disk with a good GPT too, whose partitions the kernel doesn't show,
     and of an md array);
-  - sector 0 has boot code (a LUKS header, an XFS's superblock or an md 1.1 one
-    there, in a sector with no 0x55AA at its end, is none);
+  - sector 0 has boot code (a LUKS header, an XFS's superblock (the user's
+    decision, 2026-12-24) or an md 1.1 one there, in a sector with no 0x55AA
+    at its end, is none);
   - an MBR has any entry but 0xee ones;
   - nothing bko-holt recognises is on the disk.
 - **A FAT on the disk itself** (`mkfs.vfat -I`, with its partition entry from

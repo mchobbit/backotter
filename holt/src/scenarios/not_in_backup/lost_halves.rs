@@ -174,16 +174,17 @@ fn the_device_that_the_labels_are_of_is_named() {
     assert!(w.contains(&disk), "{w}");
 }
 
-/// Quiet cases: the labels at the end are another pool's, or of another
-/// device of this one.  The advice is as ever, to import the pool.
+/// Quiet cases: the labels at the end are another pool's, or of a device that
+/// `zpool detach` took out, which ZFS passes over.  The advice is as ever, to
+/// import the pool.
 #[test]
-fn labels_of_another_pool_at_a_devices_end_change_nothing() {
+fn labels_that_zfs_passes_over_at_a_devices_end_change_nothing() {
     let new = ext4(0x33, "new");
     let mut other = of_two("mirror", 0);
     set_in(&mut other, &["pool_guid"], Value::UInt(999));
-    let mut third = of_two("mirror", 0);
-    set_in(&mut third, &["guid"], Value::UInt(12));
-    for cfg in [other, third] {
+    let mut detached = of_two("mirror", 0);
+    set_in(&mut detached, &["txg"], Value::UInt(0));
+    for cfg in [other, detached] {
         let t = lost_half("mirror", &labels_at_the_end(&cfg, &new));
         let w = zfs_warning(&run(&t, true, FakeRunner::default()));
         assert!(w.contains("import it without mounting it"), "{w}");
@@ -192,33 +193,225 @@ fn labels_of_another_pool_at_a_devices_end_change_nothing() {
     }
 }
 
+/// Device I of the pool tank of two top-level vdevs, DEV: a data disk each, or
+/// a LOG.  A label has its own top-level vdev alone, and how many there are.
+fn of_tops(i: u64, dev: &str, log: bool) -> Value {
+    let mut cfg = pool("tank", 888, 1, dev);
+    let log = if log { r#", "is_log": 1"# } else { "" };
+    let tree = format!(
+        r#"{{"type": "disk", "id": {i}, "guid": 1{i}, "path": "/dev/{dev}", "ashift": 12{log}}}"#
+    );
+    set_in(&mut cfg, &["vdev_tree"], crate::json::parse(&tree).unwrap());
+    set_in(&mut cfg, &["vdev_children"], Value::UInt(2));
+    for k in ["guid", "top_guid"] {
+        set_in(&mut cfg, &[k], Value::UInt(10 + i));
+    }
+    cfg
+}
+
+/// A cache (state 4) or spare (3) device's label, of vdev GUID.
+fn aux(state: u64, guid: u64) -> Value {
+    let label = format!(r#"{{"version": 5000, "state": {state}, "guid": {guid}, "ashift": 12}}"#);
+    crate::json::parse(&label).unwrap()
+}
+
+/// How a pool that lacks a top-level vdev is imported.
+fn import_without() -> String {
+    let id = "`zpool import -N 888`";
+    let log = "`zpool import -N 888`, with -m too if a log device of it is missing, which `zpool remove` takes out then";
+    assert!(IMPORT.contains(id));
+    IMPORT.replace(id, log)
+}
+
+/// A whole top-level vdev that was made ext4 since is named by no label of the
+/// others (the fourth review of 2026-12-24): it is known by its own.  Without
+/// one of data the pool can't be imported once its labels are gone, so what is
+/// left in it is to be had before that; without a log it can.
+#[test]
+fn a_lost_top_level_vdev_is_saved_before_the_pool_is_imported() {
+    let new = ext4(0x33, "new");
+    let two = |second: &[u8], log: bool| {
+        let t = machine("not-in-backup-idle-tops", "", "");
+        data_disk(&t, "sdk", (8, 160), &mbr_disk(second));
+        pool_disk(&t, "sdl", (8, 176), &of_tops(0, "sdl1", false));
+        let v = run(&t, true, FakeRunner::default());
+        assert_eq!(refused_pools(&planned(&v)), ["tank"], "{log}");
+        (t, zfs_warning(&v))
+    };
+    let holds = save_first("sdk1 holds ext4 \"new\" now");
+    let salvage = "save what sdk1 holds first (the pool can't be imported without sdk1: if what may be left in it is wanted, import it after that, `zpool import -N 888`, which writes over sdk1, back it up another way and export it again), then clear them";
+    for (log, said) in [
+        (
+            false,
+            holds.replace("save what sdk1 holds first, then clear them", salvage),
+        ),
+        (true, holds.clone()),
+    ] {
+        let (t, w) = two(&labels_at_the_end(&of_tops(1, "sdk1", log), &new), log);
+        assert_eq!(w, format!("{}{said}; {WITHOUT_SDL}", idle_sdl()));
+        leave_out(&t, FakeRunner::default(), &w);
+
+        // The labels cleared: how to import it, without a log too.
+        let (_, w) = two(&new, log);
+        let leave = WITHOUT_SDL.replace("the pool", "it");
+        assert_eq!(w, format!("{}{}; {leave}", idle_sdl(), import_without()));
+    }
+}
+
+/// A former cache or spare device's label doesn't say whose it was: it may be
+/// this pool's, unless an imported pool has it.
+#[test]
+fn a_former_cache_or_spare_device_is_saved_first_too() {
+    let new = ext4(0x33, "new");
+    for state in [3, 4] {
+        let first = labels_at_the_end(&aux(state, 77), &new);
+        let t = machine("not-in-backup-idle-aux", "", "");
+        data_disk(&t, "sdk", (8, 160), &mbr_disk(&first));
+        pool_disk(&t, "sdl", (8, 176), &pool("tank", 888, 1, "sdl1"));
+        let w = zfs_warning(&run(&t, true, FakeRunner::default()));
+        assert_eq!(
+            w,
+            format!(
+                "{}sdk1 was a cache or spare device, maybe of this pool, and still has its labels, but sdk1 holds ext4 \"new\" now: don't import the pool yet, here or elsewhere, as ZFS may take sdk1 back by them and write over that; save what sdk1 holds first, then clear them (`zpool labelclear -f /dev/sdk1`; a new filesystem alone leaves them there), make sdk1 anew, then dump again, which says what to do about the pool; a cache or spare device that was its own is to be taken out of it once it is imported (`zpool remove tank 77`); {WITHOUT_SDL}",
+                idle_sdl()
+            )
+        );
+        leave_out(&t, FakeRunner::default(), &w);
+
+        // With a lost half: both.
+        let t = machine("not-in-backup-idle-aux", "", "");
+        let half = labels_at_the_end(&of_two("mirror", 0), &new);
+        data_disk(&t, "sdk", (8, 160), &mbr_disk(&half));
+        data_disk(&t, "sdm", (8, 192), &mbr_disk(&first));
+        pool_disk(&t, "sdl", (8, 176), &of_two("mirror", 1));
+        let w = zfs_warning(&run(&t, true, FakeRunner::default()));
+        let both = "sdk1 was a device of this pool too, sdm1 was a cache or spare device, maybe of this pool, and they still have their labels, but sdk1 holds ext4 \"new\" now, sdm1 holds ext4 \"new\" now: don't import the pool yet";
+        assert!(w.contains(both), "{w}");
+
+        // An imported pool's, by its GUID or by where it is.
+        for its in [r#""/dev/sdz1": {"guid": 77}"#, r#""/dev/sdk1": {}"#] {
+            let t = machine("not-in-backup-idle-aux", "", "");
+            data_disk(&t, "sdk", (8, 160), &mbr_disk(&first));
+            pool_disk(&t, "sdl", (8, 176), &pool("tank", 888, 1, "sdl1"));
+            pool_disk(&t, "sdm", (8, 192), &pool("vault", 999, 0, "sdm1"));
+            let kind = if state == 3 { "spares" } else { "l2cache" };
+            let r = imported_with("vault", 999, "sdm1", &format!(r#", "{kind}": {{{its}}}"#));
+            let w = zfs_warning(&run(&t, true, r));
+            assert!(w.contains("import it without mounting it"), "{w}");
+            assert!(!w.contains("sdk1"), "{w}");
+        }
+    }
+
+    // One that is whole is what the pool is to have back.
+    let t = machine("not-in-backup-idle-aux", "", "");
+    pool_disk(&t, "sdk", (8, 160), &aux(4, 77));
+    pool_disk(&t, "sdl", (8, 176), &pool("tank", 888, 1, "sdl1"));
+    let w = zfs_warning(&run(&t, true, FakeRunner::default()));
+    assert!(w.contains("import it without mounting it"), "{w}");
+    assert!(!w.contains("sdk1"), "{w}");
+}
+
+/// A disk that ends where the pool's own partition does has that one's labels
+/// at its end: it is no device that the pool has lost.
+#[test]
+fn the_disk_under_a_pools_device_is_not_a_lost_one() {
+    let vdev = zfs::pack::vdev(64 * MIB, &pool("tank", 888, 1, "sdk1"));
+    let mut img = mbr_disk(&vdev);
+    img.truncate(usize::try_from(START).unwrap() * 512 + vdev.len());
+    let labels = crate::probe::zfs::labels_of(&crate::bytes::MemSource(img.clone()));
+    assert_eq!(labels.len(), 2, "{labels:?}");
+    let t = machine("not-in-backup-idle-under", "", "");
+    data_disk(&t, "sdk", (8, 160), &img);
+    let w = zfs_warning(&run(&t, true, FakeRunner::default()));
+    assert!(w.contains("import it without mounting it"), "{w}");
+    assert!(!w.contains("don't import"), "{w}");
+}
+
+/// A pool with an imported one's name takes the same care, and another name:
+/// `zpool import` writes to what it lost, and mounts its datasets over this
+/// system's.
+#[test]
+fn a_pool_with_an_imported_ones_name_is_imported_with_the_same_care() {
+    let new = ext4(0x33, "new");
+    let twin = |first: &[u8], add: &dyn Fn(&Tree)| {
+        let t = lost_half("mirror", first);
+        pool_disk(&t, "sdm", (8, 192), &pool("tank", 999, 0, "sdm1"));
+        add(&t);
+        zfs_warning(&run(&t, true, imported("tank", 999, "sdm1")))
+    };
+    let none = |_: &Tree| {};
+    let said = |then: &str| {
+        format!(
+            "ZFS: an exported ZFS pool tank (GUID 888, on sdl1) has the imported tank's name but isn't it (GUID 999): it isn't imported, so nothing reads it and it isn't in the backup; load makes nothing on it, and refuses to restore in place onto a disk that holds it unless --accept-empty names its device; {then}; if it is an old install's leftover, clear its labels (`zpool labelclear`)"
+        )
+    };
+    let half = labels_at_the_end(&of_two("mirror", 0), &new);
+    let holds = save_first("sdk1 holds ext4 \"new\" now");
+    assert_eq!(twin(&half, &none), said(&holds));
+    let import = IMPORT
+        .replace("import it without", "import it under another name without")
+        .replace("-N 888", "-N 888 NEWNAME")
+        .replace(
+            "then dump",
+            "detach what it has lost, which `zpool status` shows as UNAVAIL (`zpool detach NEWNAME 10`), then dump",
+        );
+    assert_eq!(twin(&new, &none), said(&import));
+
+    // Its own device in use for something else: neither.
+    let w = twin(&new, &|t| {
+        let over = made_over(&of_two("mirror", 1), &new);
+        data_disk(t, "sdl", (8, 176), &mbr_disk(&over));
+        mounted(t, "24 22 8:177 / /srv rw - ext4 /dev/sdl1 rw");
+    });
+    assert!(
+        w.starts_with("ZFS: sdl1 is in use (ext4 mounted at /srv), but still has the labels of an older ZFS pool, tank (GUID 888), that isn't imported: it has the imported tank's name but isn't it (GUID 999), and a restore makes nothing of it; don't import that pool or clear its labels on sdl1 yet, which would destroy what sdl1 holds now: save that first"),
+        "{w}"
+    );
+}
+
+/// OpenBSD has no ZFS to write there, but the system that the disks would be
+/// taken to has.
+#[test]
+fn openbsds_lost_half_is_saved_first_too() {
+    let w = others_lost_half(crate::other::Family::OpenBsd);
+    let said = "sd1p1 was a device of this pool too and still has its labels, but sd1p1 holds ext4 \"new\" now: don't import the pool yet, here or elsewhere, as ZFS would take sd1p1 back by them and write over that; save what sd1p1 holds first, then clear them (`dd if=/dev/zero of=DEVICE bs=1m count=1 && dd if=/dev/zero of=DEVICE bs=256k seek=254 count=2` for sd1p1; a new filesystem alone leaves them there), make sd1p1 anew, then dump again, which says what to do about the pool";
+    assert!(w.ends_with(said), "{w}");
+}
+
 /// On FreeBSD, whose dump reads each partition through its disk.
 #[test]
 fn freebsds_lost_half_is_saved_first_too() {
-    let t = Tree::new("not-in-backup-idle-remade-freebsd");
+    let w = others_lost_half(crate::other::Family::FreeBsd);
+    let said = save_first("sdk1 holds ext4 \"new\" now").replace("sdk1", "sd1p1");
+    assert!(w.contains(&said), "{w}");
+}
+
+/// What the dump of a system FAM says of a mirror whose other half has been
+/// made ext4.
+fn others_lost_half(fam: crate::other::Family) -> String {
+    let t = Tree::new("not-in-backup-idle-remade-other");
     let first = labels_at_the_end(&of_two("mirror", 0), &ext4(0x33, "new"));
     let img = mbr_disk(&first);
-    t.file("/dev/ada1", &img);
+    t.file("/dev/sd1", &img);
     let sys = Sys::new(t.root(), Box::new(FakeRunner::default()), true);
     let p = of_two("mirror", 1);
     let tree = p.get("vdev_tree").unwrap().compact();
     let v = crate::json::parse(&format!(
         r#"{{"storage": {{"disks": [
-            {{"name": "ada1", "path": "/dev/ada1", "size_bytes": {}, "partitions": [
-                {{"name": "ada1s1", "start_bytes": {}, "size_bytes": {}}}]}},
-            {{"name": "ada2", "path": "/dev/ada2", "size_bytes": 1, "partitions": [
-                {{"name": "ada2s1", "content": {{"type": "zfs_member", "vdev_guid": "11"}}}}]}}],
+            {{"name": "sd1", "path": "/dev/sd1", "size_bytes": {}, "partitions": [
+                {{"name": "sd1p1", "start_bytes": {}, "size_bytes": {}}}]}},
+            {{"name": "sd2", "path": "/dev/sd2", "size_bytes": 1, "partitions": [
+                {{"name": "sd2p1", "content": {{"type": "zfs_member", "vdev_guid": "11"}}}}]}}],
           "zfs": {{"pools_from_labels": [
-            {{"name": "tank", "pool_guid": 888, "state": 1, "member_devices": ["ada2s1"],
+            {{"name": "tank", "pool_guid": 888, "state": 1, "member_devices": ["sd2p1"],
               "top_level_vdevs": [{tree}]}}]}}}}}}"#,
         img.len(),
         START * 512,
         SECTORS * 512
     ))
     .unwrap();
-    crate::report::idle_pool_warnings(&sys, Some(crate::other::Family::FreeBsd), &v);
+    crate::report::idle_pool_warnings(&sys, Some(fam), &v);
     let w = sys.warnings();
-    let said = save_first("sdk1 holds ext4 \"new\" now").replace("sdk1", "ada1s1");
     assert_eq!(w.len(), 1, "{w:?}");
-    assert!(w[0].contains(&said), "{w:?}");
+    w[0].clone()
 }

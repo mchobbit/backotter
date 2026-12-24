@@ -594,7 +594,6 @@ pub fn zfs_section(
         }
     });
     let tools = zfs_tools_json(sys, zfs_mounted);
-    stale_pool_warnings(sys, &label_pools, &tools);
     Obj::new()
         .set("pools_from_labels", label_pools)
         .set("zpool_cache", cache)
@@ -602,75 +601,14 @@ pub fn zfs_section(
         .build()
 }
 
-/// A warning for each pool of the labels (LABEL_POOLS) that has an
-/// imported pool's name (TOOLS' `imported_pools`) but another GUID: an
-/// exported pool, an earlier install's rpool or a real one, that nothing
-/// reads, so the backup doesn't have it, and load makes nothing on it
-/// (load/commands.rs's WARNING note) and refuses to wipe it in place
-/// (load/unbacked.rs `stale_pool_problems`; audit list A entry 6).  Said
-/// now, while saving it is cheapest.
-fn stale_pool_warnings(sys: &Sys, label_pools: &[Value], tools: &Value) {
-    let text = |v: Option<&Value>| {
-        v.and_then(|g| {
-            g.as_str()
-                .map(str::to_string)
-                .or_else(|| g.as_u64().map(|n| n.to_string()))
-        })
-        .filter(|t| !t.is_empty() && t != "-")
-    };
-    let imported: Vec<(String, Option<String>)> = tools
-        .get("imported_pools")
-        .and_then(Value::as_array)
-        .into_iter()
-        .flatten()
-        .filter_map(|p| {
-            let n = p.get("name").and_then(Value::as_str)?.to_string();
-            Some((n, text(p.at(&["properties", "guid"]))))
-        })
-        .collect();
-    for l in label_pools {
-        let (Some(name), Some(guid)) = (
-            l.get("name").and_then(Value::as_str).filter(|n| !n.is_empty()),
-            text(l.get("pool_guid")),
-        ) else {
-            continue;
-        };
-        if imported.iter().any(|(_, g)| g.as_deref() == Some(guid.as_str())) {
-            continue;
-        }
-        let Some(live) = imported
-            .iter()
-            .find(|(n, _)| n == name)
-            .and_then(|(_, g)| g.clone())
-        else {
-            continue;
-        };
-        let on: Vec<&str> = l
-            .get("member_devices")
-            .and_then(Value::as_array)
-            .into_iter()
-            .flatten()
-            .filter_map(Value::as_str)
-            .collect();
-        let on = if on.is_empty() {
-            "a disk".to_string()
-        } else {
-            on.join(", ")
-        };
-        sys.warn(format!(
-            "ZFS: an exported ZFS pool {name} (GUID {guid}, on {on}) has the imported {name}'s name but isn't it (GUID {live}): it isn't imported, so nothing reads it and it isn't in the backup; load makes nothing on it, and refuses to restore in place onto a disk that holds it unless --accept-empty names its device; if it holds data, import it under another name (`zpool import {guid} NEWNAME`) and dump and back up again; if it is an old install's leftover, clear its labels (`zpool labelclear`)"
-        ));
-    }
-}
-
 /// A warning for each pool of dump V's labels that isn't imported, for which
 /// load refuses the dump (load/commands.rs: "has labels on disk but wasn't
 /// imported when the dump was made"): no backup has what is in it, and else
 /// only a restore would say so.  FAM is the system, None for Linux.  Load's
 /// own exceptions hold: a spare's or a cache device's label (`aux_label`), a
-/// pool in raw volumes alone, and one with an imported pool's name, which
-/// `stale_pool_warnings` says.  Where the zfs tools failed with ZFS mounted
-/// nobody knows what is imported, and `zfs_tools_json` said that.
+/// pool in raw volumes alone, and one with an imported pool's name, which has
+/// a warning of its own (`Here::stale_pool`).  Where the zfs tools failed with
+/// ZFS mounted nobody knows what is imported, and `zfs_tools_json` said that.
 ///
 /// What it advises must lose nothing when it is followed to the letter:
 ///
@@ -696,12 +634,12 @@ fn stale_pool_warnings(sys: &Sys, label_pools: &[Value], tools: &Value) {
 ///   needs the pool: that destroys it.
 pub(crate) fn idle_pool_warnings(sys: &Sys, fam: Option<Family>, v: &Value) {
     let error = v.at(&["storage", "zfs", "tools", "error"]);
-    if error.is_some_and(|e| !e.is_null()) {
-        return;
-    }
+    let failed = error.is_some_and(|e| !e.is_null());
     let mut here: Option<Here<'_>> = None;
     for p in v.arr_at(&["storage", "zfs", "pools_from_labels"]) {
-        if imported(v, p) || crate::load::commands::aux_label(p) {
+        let stale = stale(v, p);
+        let idle = !failed && !imported(v, p) && !crate::load::commands::aux_label(p);
+        if stale.is_none() && !idle {
             continue;
         }
         let here = here.get_or_insert_with(|| Here {
@@ -720,9 +658,27 @@ pub(crate) fn idle_pool_warnings(sys: &Sys, fam: Option<Family>, v: &Value) {
         };
         let on = members(p);
         if on.is_empty() || !on.iter().all(raw) {
-            sys.warn(here.idle_pool(p));
+            sys.warn(match &stale {
+                Some(live) => here.stale_pool(p, live),
+                None => here.idle_pool(p),
+            });
         }
     }
+}
+
+/// The GUID of the imported pool that has the name of pool P of dump V's
+/// labels but is another; None: P is imported, or has a name of its own.
+fn stale(v: &Value, p: &Value) -> Option<String> {
+    use crate::load::commands::{guid_text, imported_guid};
+    let name = p.get_str("name").filter(|n| !n.is_empty())?;
+    let guid = guid_text(p.get("pool_guid"))?;
+    let pools = v.arr_at(&["storage", "zfs", "tools", "imported_pools"]);
+    let guids: Vec<String> = pools.iter().filter_map(imported_guid).collect();
+    if guids.contains(&guid) {
+        return None;
+    }
+    let mut same = pools.iter().filter(|q| q.get_str("name") == Some(name));
+    same.next().and_then(imported_guid)
 }
 
 /// Whether pool P of dump V's labels is imported, or has the name of one
@@ -754,6 +710,28 @@ fn shown(name: &str) -> String {
     }
 }
 
+/// The name of pool P of a dump's labels as a shell's word; "POOL" where it is
+/// none that a pool can have: letters, digits, -_.: and spaces, a letter first.
+fn pool_word(p: &Value) -> String {
+    let word = |n: &&str| {
+        n.starts_with(|c: char| c.is_ascii_alphabetic())
+            && n.chars()
+                .all(|c| c.is_ascii_alphanumeric() || "-_.: ".contains(c))
+    };
+    let name = p.get_str("name").filter(word);
+    name.map_or_else(|| "POOL".into(), crate::load::shell_quote)
+}
+
+/// What `zpool import` takes to import pool P without mounting it, under the
+/// name NEW if it can't have its own.
+fn import_args(p: &Value, new: Option<&str>) -> String {
+    let destroyed = p.get_u64("state") == Some(2);
+    let id = crate::load::commands::guid_text(p.get("pool_guid"));
+    let id = id.unwrap_or_else(|| pool_word(p));
+    let new = new.map_or_else(String::new, |n| format!(" {n}"));
+    format!("{}-N {id}{new}", if destroyed { "-D " } else { "" })
+}
+
 /// "it" for one of LIST, "them" for more.
 fn it_or_them<T>(list: &[T]) -> &'static str {
     if list.len() == 1 { "it" } else { "them" }
@@ -783,6 +761,12 @@ struct Remade {
     size: u64,
     /// What it holds now, where that shows.
     now: Option<String>,
+    /// It was a cache or spare device, of this GUID: whose, its label doesn't
+    /// say.
+    aux: Option<u64>,
+    /// The pool can't be imported without it: none of the devices here is in
+    /// the same top-level vdev, which was no log.
+    vital: bool,
 }
 
 impl Here<'_> {
@@ -803,10 +787,7 @@ impl Here<'_> {
         let state = p.get_u64("state");
         let destroyed = state == Some(2);
         let refuses = self.refuses(destroyed);
-        let used: Vec<(&str, String)> = on
-            .iter()
-            .filter_map(|n| Some((*n, self.in_use(n)?)))
-            .collect();
+        let used = self.used(&on);
         if !used.is_empty() {
             return self.reused(&who, &on, &used, &disks, &refuses);
         }
@@ -843,8 +824,84 @@ impl Here<'_> {
         )
     }
 
+    /// The warning of pool P of the labels, which has the name of an imported
+    /// one, whose GUID is LIVE, but isn't it: an exported pool, an earlier
+    /// install's rpool or a real one, that nothing reads, so the backup
+    /// doesn't have it, and load makes nothing on it (load/commands.rs's
+    /// WARNING note) and refuses to wipe it in place (load/unbacked.rs
+    /// `stale_pool_problems`; audit list A entry 6).  Said now, while saving
+    /// it is cheapest, and with the care that any pool to be imported takes
+    /// (`idle_pool_warnings`).
+    fn stale_pool(&self, p: &Value, live: &str) -> String {
+        let name = p.get_str("name").unwrap_or_default();
+        let guid = crate::load::commands::guid_text(p.get("pool_guid")).unwrap_or_default();
+        let (all, on) = (members(p), self.top(&members(p)));
+        let used = self.used(&on);
+        let mut disks: Vec<String> = Vec::new();
+        for d in on.iter().flat_map(|n| self.disks(n)) {
+            if !disks.contains(&d) {
+                disks.push(d);
+            }
+        }
+        if !used.is_empty() {
+            let who = format!("{} (GUID {guid})", shown(name));
+            let isnt = format!(
+                "it has the imported {}'s name but isn't it (GUID {live}), and a restore makes nothing of it",
+                shown(name)
+            );
+            return self.reused(&who, &on, &used, &disks, &isnt);
+        }
+        let all = if all.is_empty() {
+            "a disk".to_string()
+        } else {
+            all.join(", ")
+        };
+        let (ways, _) = self.to_keep(p, &on, &disks, Some("NEWNAME"));
+        format!(
+            "ZFS: an exported ZFS pool {name} (GUID {guid}, on {all}) has the imported {name}'s name but isn't it (GUID {live}): it isn't imported, so nothing reads it and it isn't in the backup; load makes nothing on it, and refuses to restore in place onto a disk that holds it unless --accept-empty names its device; {}; if it is an old install's leftover, clear its labels (`zpool labelclear`)",
+            ways.join("; ")
+        )
+    }
+
+    /// Those of a pool's devices ON that are in use, each with what for.
+    fn used<'n>(&self, on: &[&'n str]) -> Vec<(&'n str, String)> {
+        let used = on.iter().filter_map(|n| Some((*n, self.in_use(n)?)));
+        used.collect()
+    }
+
     /// The ways out for pool P, whose devices ON, on DISKS, nothing uses.
     fn ways_out(&self, p: &Value, on: &[&str], disks: &[String]) -> Vec<String> {
+        let (mut ways, it) = self.to_keep(p, on, disks, None);
+        if self.fam == Some(Family::OpenBsd) {
+            return ways;
+        }
+        ways.push(match self.without(disks) {
+            Ok(how) => format!("to leave {it} out, {how}"),
+            Err(why) => {
+                let why = if why.is_empty() {
+                    why
+                } else {
+                    format!(" ({why})")
+                };
+                format!(
+                    "once the pool isn't needed any more (it is backed up another way, or nothing in it is wanted), clear its labels ({}), which destroys it, and dump again{why}",
+                    self.clear(on)
+                )
+            }
+        });
+        ways
+    }
+
+    /// What to do if pool P, whose devices ON, on DISKS, nothing uses, has
+    /// something to keep, and what to call the pool after that.  NEW: the name
+    /// to import it under, where it can't have its own.
+    fn to_keep(
+        &self,
+        p: &Value,
+        on: &[&str],
+        disks: &[String],
+        new: Option<&str>,
+    ) -> (Vec<String>, &'static str) {
         let mut ways = Vec::new();
         let mut it = "it";
         let other = on.iter().find_map(|n| Some((n, self.other_signature(n)?)));
@@ -855,8 +912,13 @@ impl Here<'_> {
             ));
         }
         if self.fam == Some(Family::OpenBsd) {
-            ways.push("this system has no ZFS: if it holds data, save that on one that has; if it isn't wanted, clear its labels there (`zpool labelclear -f DEVICE`), and dump again".into());
-            return ways;
+            let remade = self.remade(p);
+            if !remade.is_empty() {
+                ways.push(self.not_yet(p, &remade, new));
+            } else {
+                ways.push("this system has no ZFS: if it holds data, save that on one that has; if it isn't wanted, clear its labels there (`zpool labelclear -f DEVICE`), and dump again".into());
+            }
+            return (ways, it);
         }
         if disks.iter().any(|d| self.zvol(d).is_some()) {
             ways.push(format!(
@@ -875,8 +937,8 @@ impl Here<'_> {
                 it = "the pool";
             }
             ways.push(match self.in_vain(on) {
-                _ if !remade.is_empty() => format!("{after}{}", self.not_yet(&remade)),
-                None => format!("{after}{}", self.import(p)),
+                _ if !remade.is_empty() => format!("{after}{}", self.not_yet(p, &remade, new)),
+                None => format!("{after}{}", self.import(p, new)),
                 Some(why) => {
                     let want = if p.get_u64("state") == Some(2) {
                         "if what was in it is wanted"
@@ -887,21 +949,7 @@ impl Here<'_> {
                 }
             });
         }
-        ways.push(match self.without(disks) {
-            Ok(how) => format!("to leave {it} out, {how}"),
-            Err(why) => {
-                let why = if why.is_empty() {
-                    why
-                } else {
-                    format!(" ({why})")
-                };
-                format!(
-                    "once the pool isn't needed any more (it is backed up another way, or nothing in it is wanted), clear its labels ({}), which destroys it, and dump again{why}",
-                    self.clear(on)
-                )
-            }
-        });
-        ways
+        (ways, it)
     }
 
     /// Why to import a pool that is on ON has no use here, within a sentence:
@@ -1013,27 +1061,42 @@ impl Here<'_> {
         }
     }
 
-    /// The `absent` devices of pool P that hold something else now but still
-    /// have the pool's labels, at their end where the dump doesn't look
-    /// (probe/zfs.rs), or on a disk that this run leaves out.
+    /// The devices here that ZFS would take for pool P's, or may, by a label of
+    /// theirs, but that aren't its `members` as the dump sees them: those hold
+    /// something else now, and the labels are at their end, where the dump
+    /// doesn't look (probe/zfs.rs), or are on a disk that this run leaves out.
+    /// Whatever the pool's other labels say of its vdevs, which is no more than
+    /// the one that each is in: any label with the pool's GUID counts, and a
+    /// cache or spare device's, which has none, unless an imported pool has it.
     fn remade(&self, p: &Value) -> Vec<Remade> {
-        let absent = self.absent(p);
         let pool = crate::load::commands::guid_text(p.get("pool_guid"));
-        let Some(pool) = pool.and_then(|g| g.parse().ok()) else {
+        let Some(pool) = pool.and_then(|g| g.parse::<u64>().ok()) else {
             return Vec::new();
         };
-        if absent.is_empty() {
-            return Vec::new();
-        }
+        let tops = p.arr_at(&["top_level_vdevs"]);
+        let has = |top: u64| tops.iter().any(|t| t.get_u64("guid") == Some(top));
+        let members = members(p);
         let mut found = Vec::new();
         self.each_device(&mut |name, src| {
-            let mut labels = crate::probe::zfs::labels_of(src, pool);
-            labels.retain(|(_, g)| absent.iter().any(|(a, _)| a == g));
-            if labels.is_empty() {
+            if members.iter().any(|m| self.stacked(m, name)) {
                 return;
             }
+            let mut labels = crate::probe::zfs::labels_of(src);
+            labels.retain(|l| match l.pool {
+                Some(of) => of == pool,
+                None => !self.has_aux(name, l.guid),
+            });
+            // (Its own before one that may be any pool's.)
+            labels.sort_by_key(|l| l.pool.is_none());
+            let Some(first) = labels.first() else {
+                return;
+            };
             let others = crate::probe::probe_all(src).into_iter();
-            let now = others.filter(|c| c.kind != "zfs_member").map(|c| {
+            let others = others.filter(|c| {
+                let of = c.uuid.as_deref();
+                c.kind != "zfs_member" || of.is_some_and(|u| u != pool.to_string())
+            });
+            let now = others.map(|c| {
                 let label = c.label.filter(|l| !l.is_empty());
                 let label = label.map_or_else(String::new, |l| format!(" {l:?}"));
                 format!("{}{label}", c.kind)
@@ -1047,9 +1110,11 @@ impl Here<'_> {
                 dev: name.to_string(),
                 size: src.size(),
                 now: now.or_else(|| parts.then(|| "partitions".to_string())),
+                aux: first.pool.is_none().then_some(first.guid),
+                vital: first.data.is_some_and(|top| !has(top)),
             };
             // One with its labels at the start, and nothing else, is whole.
-            let whole = labels.iter().any(|(front, _)| *front) && remade.now.is_none();
+            let whole = labels.iter().any(|l| l.front) && remade.now.is_none();
             found.push((remade, whole));
         });
         // (A disk ends where its last partition does: that has the labels.)
@@ -1067,6 +1132,37 @@ impl Here<'_> {
         let keep: Vec<bool> = found.iter().map(keep).collect();
         let found = found.into_iter().zip(keep);
         found.filter_map(|((r, _), k)| k.then_some(r)).collect()
+    }
+
+    /// Whether devices A and B are one, or one lies on the other: a disk and
+    /// its partition, or what is on that.
+    fn stacked(&self, a: &str, b: &str) -> bool {
+        let over = |a: &str, b: &str| {
+            let parts = self.dev(a).into_iter();
+            let mut parts = parts.flat_map(|d| d.arr_at(&["partitions"]));
+            parts.any(|q| q.get_str("name") == Some(b))
+                || crate::load::release::stack(&self.all, a)
+                    .iter()
+                    .any(|x| x == b)
+        };
+        a == b || over(a, b) || over(b, a)
+    }
+
+    /// Whether an imported pool has device N, or the vdev GUID, as a cache or
+    /// a spare.
+    fn has_aux(&self, n: &str, guid: u64) -> bool {
+        let pools = self
+            .v
+            .arr_at(&["storage", "zfs", "tools", "imported_pools"]);
+        let lists = pools
+            .iter()
+            .flat_map(|q| ["l2cache", "spares"].map(|k| q.at(&["vdevs", k])));
+        let mut all = lists.flatten().filter_map(Value::as_object).flatten();
+        let path = format!("/dev/{n}");
+        all.any(|(name, d)| {
+            let is = crate::load::commands::guid_text(d.get("guid"));
+            is == Some(guid.to_string()) || *name == path || d.get_str("path") == Some(&path)
+        })
     }
 
     /// Calls F with each device here that may be one of a pool, by its name:
@@ -1108,10 +1204,15 @@ impl Here<'_> {
         }
     }
 
-    /// What to do before a pool is imported that has lost these, `remade`.
-    /// Once their labels are cleared the next dump says how to import it.
-    fn not_yet(&self, remade: &[Remade]) -> String {
-        let named: Vec<String> = remade.iter().map(|r| self.named(&r.dev)).collect();
+    /// What to do before pool P is imported that has lost these, `remade`.
+    /// Once their labels are cleared the next dump says how to import it, as
+    /// NEW if that isn't its own name.
+    fn not_yet(&self, p: &Value, remade: &[Remade], new: Option<&str>) -> String {
+        let named = |aux: bool| -> Vec<String> {
+            let of = remade.iter().filter(|r| r.aux.is_some() == aux);
+            of.map(|r| self.named(&r.dev)).collect()
+        };
+        let (own, aux) = (named(false), named(true));
         let devs: Vec<&str> = remade.iter().map(|r| r.dev.as_str()).collect();
         let now: Vec<String> = remade
             .iter()
@@ -1130,16 +1231,42 @@ impl Here<'_> {
                 }
             })
             .collect();
-        let (were, have, hold) = if remade.len() == 1 {
-            ("was a device", "has", "holds")
+        let (have, hold) = if remade.len() == 1 {
+            ("has", "holds")
         } else {
-            ("were devices", "have", "hold")
+            ("have", "hold")
+        };
+        let of = |its: &[String], one: &str, more: &str| {
+            let were = if its.len() == 1 { one } else { more };
+            format!("{} {were} of this pool", its.join(", "))
+        };
+        let of_it = format!("{} too", of(&own, "was a device", "were devices"));
+        let (one, more) = (
+            "was a cache or spare device, maybe",
+            "were cache or spare devices, maybe",
+        );
+        let maybe = of(&aux, one, more);
+        let (were, would) = match (own.len(), aux.len()) {
+            (_, 0) => (format!("{of_it} and still {have} its labels"), "would"),
+            (0, 1) => (format!("{maybe}, and still has its labels"), "may"),
+            (0, _) => (format!("{maybe}, and still have their labels"), "may"),
+            _ => {
+                let both = format!("{of_it}, {maybe}, and they still have their labels");
+                (both, "would")
+            }
         };
         // (An older wipefs leaves what ZFS goes by, at the end too.)
-        let clear = if self.fam.is_none() && !self.sys.installed("zpool") {
+        let obsd = self.fam == Some(Family::OpenBsd);
+        let clear = if obsd || self.fam.is_none() && !self.sys.installed("zpool") {
             let how = |r: &Remade| {
                 let dev = self.node(&r.dev);
                 let ends = crate::probe::zfs::zero_end_labels(&dev, r.size);
+                if obsd {
+                    // (OpenBSD has a GPT partition by another name.)
+                    let dd = format!("dd if=/dev/zero of={dev} bs=1m count=1 && {ends}");
+                    let dd = dd.replace(&dev, "DEVICE").replace("256K", "256k");
+                    return format!("`{dd}` for {}", r.dev);
+                }
                 format!("`wipefs -a {dev} && dd if=/dev/zero of={dev} bs=1M count=1 && {ends}`")
             };
             let how: Vec<String> = remade.iter().map(how).collect();
@@ -1147,9 +1274,40 @@ impl Here<'_> {
         } else {
             self.clear(&devs)
         };
-        let (named, devs) = (named.join(", "), devs.join(", "));
+        let devs = devs.join(", ");
+        let name = new.map_or_else(|| pool_word(p), str::to_string);
+        // Without the last labels of a stripe's half what is left of the pool
+        // is out of reach.
+        let vital: Vec<&str> = remade
+            .iter()
+            .filter(|r| r.vital)
+            .map(|r| r.dev.as_str())
+            .collect();
+        let salvage = if vital.is_empty() {
+            String::new()
+        } else {
+            let there = " on a system that has ZFS";
+            let there = if obsd { there } else { "" };
+            format!(
+                " (the pool can't be imported without {}: if what may be left in it is wanted, import it after that{there}, `zpool import {}`, which writes over {devs}, back it up another way and export it again)",
+                vital.join(", "),
+                import_args(p, new)
+            )
+        };
+        let taken: Vec<String> = remade
+            .iter()
+            .filter_map(|r| Some(format!("`zpool remove {name} {}`", r.aux?)))
+            .collect();
+        let taken = if taken.is_empty() {
+            String::new()
+        } else {
+            format!(
+                "; a cache or spare device that was its own is to be taken out of it once it is imported ({})",
+                taken.join(", ")
+            )
+        };
         format!(
-            "{named} {were} of this pool too and still {have} its labels, but {}: don't import the pool yet, here or elsewhere, as ZFS would take {devs} back by them and write over that; save what {devs} {hold} first, then clear them ({clear}; a new filesystem alone leaves them there), make {devs} anew, then dump again, which says what to do about the pool",
+            "{were}, but {}: don't import the pool yet, here or elsewhere, as ZFS {would} take {devs} back by them and write over that; save what {devs} {hold} first{salvage}, then clear them ({clear}; a new filesystem alone leaves them there), make {devs} anew, then dump again, which says what to do about the pool{taken}",
             now.join(", ")
         )
     }
@@ -1158,22 +1316,23 @@ impl Here<'_> {
     /// this system's.  A device that it has lost stays in its config, by the
     /// path it was at, which may be another filesystem's now: load would make
     /// both there, or refuse a device that it doesn't know.
-    fn import(&self, p: &Value) -> String {
-        let (want, flags) = if p.get_u64("state") == Some(2) {
-            ("to have it back", "-D -N")
+    /// NEW: the name to import it under, where it can't have its own.
+    fn import(&self, p: &Value, new: Option<&str>) -> String {
+        let want = if p.get_u64("state") == Some(2) {
+            "to have it back"
         } else {
-            ("if it holds data", "-N")
+            "if it holds data"
         };
-        // A pool's name is letters, digits, -_.: and spaces, a letter first.
-        let word = |n: &&str| {
-            n.starts_with(|c: char| c.is_ascii_alphabetic())
-                && n.chars()
-                    .all(|c| c.is_ascii_alphanumeric() || "-_.: ".contains(c))
+        let name = new.map_or_else(|| pool_word(p), str::to_string);
+        let under = new.map_or("", |_| " under another name");
+        // (That counts what has been taken out of the pool too.)
+        let tops = p.arr_at(&["top_level_vdevs"]).len();
+        let all = p.get_u64("vdev_children").unwrap_or(0);
+        let log = if usize::try_from(all).is_ok_and(|n| n > tops) {
+            ", with -m too if a log device of it is missing, which `zpool remove` takes out then"
+        } else {
+            ""
         };
-        let name = p.get_str("name").filter(word);
-        let name = name.map_or_else(|| "POOL".into(), crate::load::shell_quote);
-        let id = crate::load::commands::guid_text(p.get("pool_guid"));
-        let id = id.unwrap_or_else(|| name.clone());
         // (NetBSD's zfs has no encryption.)
         let keys = if self.fam == Some(Family::NetBsd) {
             ""
@@ -1199,7 +1358,8 @@ impl Here<'_> {
             }
         }
         format!(
-            "{want}, import it without mounting it (`zpool import {flags} {id}`) and see where its datasets go (`zfs list -o name,mountpoint,canmount{keys}`): if one would hide files of this system, export the pool again and back it up another way; else load the keys it needs, mount everything in it, {mend}then {dump} and back up again"
+            "{want}, import it{under} without mounting it (`zpool import {}`{log}) and see where its datasets go (`zfs list -o name,mountpoint,canmount{keys}`): if one would hide files of this system, export the pool again and back it up another way; else load the keys it needs, mount everything in it, {mend}then {dump} and back up again",
+            import_args(p, new)
         )
     }
 

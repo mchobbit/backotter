@@ -371,7 +371,11 @@ hand, then `--only boot`.
   (`src/report/zfs.rs` `idle_pool_warnings`).  A device that the pool lost
   and that holds something else now may still have its labels at the end
   (`mke2fs` leaves them there): imported, the pool would take it back and
-  write over that, so what is there is to be saved first.
+  write over that, so what is there is to be saved first.  It is known by
+  those labels, as the pool's others name only the top-level vdev they are
+  of, and a former cache or spare device's doesn't say whose it was.  A pool
+  with an imported one's name is said with the same care, to be imported
+  under another.
 - `storage.btrfs`: per filesystem its devices, allocation profiles,
   features, subvolumes (read-only flag and properties), the default
   subvolume, and quotas with their qgroups.  A top level that is mounted,

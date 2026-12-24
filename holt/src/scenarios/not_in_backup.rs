@@ -2228,6 +2228,11 @@ const ZFS_LIST: &str = "zfs list -H -p -t filesystem,volume -o name,type,used,av
 
 /// What zpool answers of an imported pool NAME with this GUID on DEV.
 fn imported(name: &str, guid: u64, dev: &str) -> FakeRunner {
+    imported_with(name, guid, dev, "")
+}
+
+/// The same of one that has MORE than that.
+fn imported_with(name: &str, guid: u64, dev: &str, more: &str) -> FakeRunner {
     FakeRunner::default()
         .with("zpool list -H -o name", &format!("{name}\n"))
         .with(
@@ -2237,7 +2242,7 @@ fn imported(name: &str, guid: u64, dev: &str) -> FakeRunner {
         .with(
             &format!("zpool status -j --json-int -P {name}"),
             &format!(
-                r#"{{"pools": {{"{name}": {{"name": "{name}", "state": "ONLINE", "vdevs": {{"{name}": {{"name": "{name}", "vdev_type": "root", "vdevs": {{"/dev/{dev}": {{"name": "/dev/{dev}", "vdev_type": "disk", "path": "/dev/{dev}"}}}}}}}}}}}}}}"#
+                r#"{{"pools": {{"{name}": {{"name": "{name}", "state": "ONLINE", "vdevs": {{"{name}": {{"name": "{name}", "vdev_type": "root", "vdevs": {{"/dev/{dev}": {{"name": "/dev/{dev}", "vdev_type": "disk", "path": "/dev/{dev}"}}}}}}}}{more}}}}}}}"#
             ),
         )
         .with(ZFS_LIST, "")

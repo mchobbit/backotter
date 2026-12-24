@@ -3964,7 +3964,7 @@ impl Builder<'_> {
                     }
                 }
                 self.notes.push(format!(
-                    "WARNING: {t}: it isn't the imported {n} (GUID {}) but another pool of that name (GUID {}, on {}), an earlier install's, say: nothing restores it, and nothing is made on {}; if it holds data, import it (under another name) and dump and back up again; else clear its labels (`zpool labelclear`), or dump again with --exclude-disk naming its disks",
+                    "WARNING: {t}: it isn't the imported {n} (GUID {}) but another pool of that name (GUID {}, on {}), an earlier install's, say: nothing restores it, and nothing is made on {}; if it holds data, dump again on the system that the backup is of, which says how to have it in the next backup (under another name); else clear its labels (`zpool labelclear`), or dump again with --exclude-disk naming its disks",
                     imported_guid(q).unwrap_or_default(),
                     g.clone().unwrap_or_default(),
                     if on.is_empty() { "a disk".to_string() } else { on.join(", ") },

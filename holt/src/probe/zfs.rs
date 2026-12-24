@@ -27,17 +27,44 @@ pub fn label_offsets(size: u64) -> Vec<u64> {
     vec![0, LABEL_SIZE, psize - 2 * LABEL_SIZE, psize - LABEL_SIZE]
 }
 
-/// The labels of pool POOL (its GUID) on a device, wherever they are: whether
-/// each is one of the two at its start, and the GUID of the vdev that it says
-/// the device is.  ZFS takes a device by any of them, `probe` by those at the
-/// start alone; mke2fs leaves the two at the end.
-pub(crate) fn labels_of(src: &dyn ByteSource, pool: u64) -> Vec<(bool, u64)> {
+/// One label on a device (`labels_of`).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) struct Label {
+    /// It is one of the two at the start of the device.
+    pub(crate) front: bool,
+    /// The GUID of its pool; None: a cache or spare device's, which doesn't
+    /// say whose it is.
+    pub(crate) pool: Option<u64>,
+    /// The GUID of the vdev that it says the device is.
+    pub(crate) guid: u64,
+    /// The GUID of the top-level vdev which that is or is in, where the pool
+    /// can't be imported without it: not a log's.
+    pub(crate) data: Option<u64>,
+}
+
+/// The labels on a device by which ZFS takes it, wherever they are: any of
+/// the four, where `probe` goes by those at the start alone; mke2fs leaves the
+/// two at the end.  Not those that ZFS passes over (`zpool_read_label`): of a
+/// device that `zpool detach` took out, of txg 0.
+pub(crate) fn labels_of(src: &dyn ByteSource) -> Vec<Label> {
     let offsets = label_offsets(src.size()).into_iter().enumerate();
     let labels = offsets.filter_map(|(i, off)| {
         let at = off.checked_add(NVLIST_OFFSET)?;
         let v = unpack(&src.read_at(at, NVLIST_SIZE)).ok()?;
         let of = |k: &str| v.get(k).and_then(Value::as_u64);
-        (of("pool_guid") == Some(pool)).then_some((i < 2, of("guid")?))
+        let aux = matches!(of("state")?, 3 | 4);
+        let pool = of("pool_guid").filter(|_| !aux);
+        if !aux && (pool.is_none() || of("txg").is_none_or(|t| t == 0)) {
+            return None;
+        }
+        let tree = v.get("vdev_tree");
+        let log = tree.and_then(|t| t.get("is_log")).and_then(Value::as_u64);
+        Some(Label {
+            front: i < 2,
+            pool,
+            guid: of("guid").filter(|g| *g != 0)?,
+            data: of("top_guid").filter(|_| !aux && log.unwrap_or(0) == 0),
+        })
     });
     labels.collect()
 }
@@ -561,14 +588,21 @@ mod tests {
         let pool = cfg().get("pool_guid").and_then(Value::as_u64).unwrap();
         let vdev = cfg().get("guid").and_then(Value::as_u64).unwrap();
         let mut b = pack::vdev(4 << 20, &cfg());
-        let both = |front| [(front, vdev); 2];
-        let all = labels_of(&MemSource(b.clone()), pool);
+        let both = |front| {
+            let one = Label {
+                front,
+                pool: Some(pool),
+                guid: vdev,
+                data: cfg().get("top_guid").and_then(Value::as_u64),
+            };
+            vec![one; 2]
+        };
+        let all = labels_of(&MemSource(b.clone()));
         assert_eq!(all, [both(true), both(false)].concat());
         b[..512 << 10].fill(0);
         let src = MemSource(b);
         assert!(probe(&src).is_none());
-        assert_eq!(labels_of(&src, pool), both(false));
-        assert_eq!(labels_of(&src, pool + 1), []);
+        assert_eq!(labels_of(&src), both(false));
         for size in [4u64 << 20, (4 << 20) + 1000] {
             let first = label_offsets(size)[2] / LABEL_SIZE;
             assert_eq!(

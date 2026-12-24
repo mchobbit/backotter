@@ -71,7 +71,9 @@ read-only mounts):
       mountinfo says, null when it can't be told); each skipped filesystem
       its UUID too.  A btrfs copy (another device with the same UUID and
       device UUID: a dd clone, not another member) is skipped as one, so a
-      reader sees two filesystems with one UUID (bko-rescue's drive.rs)
+      reader sees two filesystems with one UUID (bko-rescue's drive.rs).  A
+      btrfs seed device is one of the btrfs built on it, which has the newer
+      files: listed by itself only when that one isn't
   release [--base DIR] [--keep PATH]
       unmount what scan left mounted under DIR (/run/bko-store), but the
       one holding PATH (the repository chosen); one line each, "released",
@@ -733,6 +735,38 @@ def mount_ro(mnt):
     return "ro" in opts or "ro" in sopts
 
 
+SYS_BTRFS = "/sys/fs/btrfs"
+
+
+def seeding(dev):
+    """Whether DEV's btrfs is a seed (btrfstune -S 1), by its superblock."""
+    try:
+        with open(dev, "rb") as f:
+            f.seek(0x10000)
+            sb = f.read(0x48)
+    except OSError:
+        return False
+    return sb[0x40:0x48] == b"_BHRfS_M" and bool(int.from_bytes(sb[0x38:0x40], "little") >> 32 & 1)
+
+
+def seeds_of(u, nodes):
+    """The UUIDs of the seeds that U, a mounted btrfs, is built on: sysfs has
+    each device's own from Linux 5.17, before that the devices' names (one of
+    NODES, lsblk's)."""
+    d = os.path.join(SYS_BTRFS, u)
+
+    def names(sub):
+        try:
+            return os.listdir(os.path.join(d, sub))
+        except OSError:
+            return []
+    ids = {(read_text(os.path.join(d, "devinfo", n, "fsid"), 64) or "").strip() for n in names("devinfo")} - {""}
+    if not ids:
+        devs = set(names("devices"))
+        ids = {n.get("uuid") for n in nodes if os.path.basename(n.get("kname") or "") in devs}
+    return ids - {u}
+
+
 def scan(base, do_mount=True):
     stores, skipped = [], []
     base = os.path.abspath(base)
@@ -754,6 +788,10 @@ def scan(base, do_mount=True):
         mps = [m for m in (n.get("mountpoints") or []) if m and not foreign(m, base)]
         if n.get("fstype") == "btrfs" and u and mps:
             btrfs_at.setdefault(u, mps[0])
+    # The kernel mounts only one of a seed and the btrfs built on it at a
+    # time: that one first, as its files are the newer ones.
+    nodes.sort(key=lambda x: x[0].get("fstype") == "btrfs" and seeding(x[0].get("name") or ""))
+    under = set()
     seen, seen_fs, subs = set(), {}, {}
 
     def sub(x):
@@ -767,6 +805,8 @@ def scan(base, do_mount=True):
         seen.add(dev)
         fs_uuid = n.get("uuid") or None
         u = fs_uuid if fs == "btrfs" else None
+        if u in under:
+            continue
         if u:
             if u in seen_fs:
                 # Another member of the one filesystem: listed once.  A
@@ -814,6 +854,8 @@ def scan(base, do_mount=True):
                 except OSError:
                     pass
             continue
+        if u:
+            under |= seeds_of(u, [x for x, _ in nodes])
         stores.append({
             "device": dev, "fstype": fs, "label": clean(n.get("label"), 64), "uuid": fs_uuid, "top": mnt,
             "mounted_here": ours,

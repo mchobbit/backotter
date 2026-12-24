@@ -22,7 +22,9 @@ As built, beside the spec:
 - The scan (bko-rescue, Type a location): `bko-store scan --json` mounts each
   filesystem read-only with no log replayed, lists `backotter/` stores (and
   an old stick's `backups/machines/`), and leaves mounted only those that
-  hold one (a btrfs on several devices once).  Before the disks are
+  hold one (a btrfs on several devices once; a btrfs seed device with
+  the btrfs built on it, whose backups are the newer ones, and by itself
+  only when that one holds no store or doesn't mount).  Before the disks are
   planned, and at the session's end, bko-rescue has `bko-store release`
   unmount them all but the chosen repository's, so a store on a target
   disk doesn't make its partition in use; the list is looked for again if

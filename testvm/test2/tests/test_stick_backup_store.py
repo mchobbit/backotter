@@ -20,6 +20,7 @@ import sys
 import tempfile
 import unittest
 from pathlib import Path
+from unittest import mock
 
 TESTS = Path(__file__).resolve().parent
 BIN = TESTS.parent.parent.parent / "stick" / "layer" / "usr" / "local" / "bin"
@@ -643,6 +644,87 @@ print(v) if v else sys.exit(2)
             self.assertEqual(store.uuid_sub({"name": "/dev/sdc1", "maj:min": "8:33"}), "cccc")
         finally:
             store.UDEV_DATA = old
+
+    def test_a_seed_device_is_listed_with_the_btrfs_built_on_it(self):
+        # `btrfstune -S 1 A`, then `btrfs device add B` on its mount, makes a
+        # btrfs with a UUID of its own on both, which has the newer files.
+        # The kernel mounts one of the two at a time, so this mount does too.
+        b = self.t / "bin"
+        self.fake_tools(None)
+        exe(b / "mount", """#!/usr/bin/env python3
+import json, os, sys
+t = "%(t)s"
+dev, mnt = sys.argv[-2:]
+fss = json.load(open(t + "/fss.json"))
+fs = fss[os.path.basename(dev)]
+at = json.load(open(t + "/at.json"))
+used = [u for d in at.values() for u in fss[d]["on"]]
+if set(used) & set(fs["on"]):
+    sys.exit("mount: %%s already mounted or mount point busy." %% dev)
+if fs.get("broken"):
+    sys.exit("mount: wrong fs type, bad option, bad superblock on %%s" %% dev)
+at[mnt] = os.path.basename(dev)
+json.dump(at, open(t + "/at.json", "w"))
+for i, u in enumerate(fs["on"], 1):
+    d = "%%s/sysfs/%%s" %% (t, fs["on"][-1])
+    os.makedirs("%%s/devinfo/%%d" %% (d, i))
+    os.makedirs("%%s/devices/%%s" %% (d, next(n for n, f in fss.items() if f["on"][-1] == u)))
+    if not fs.get("old_kernel"):
+        open("%%s/devinfo/%%d/fsid" %% (d, i), "w").write(u + "\\n")
+if fs["store"]:
+    os.makedirs(mnt + "/backotter/machines/%(u)s/repo")
+    open(mnt + "/backotter/store.json", "w").write('{"format": "backotter-store", "schema": 1}')
+    open(mnt + "/backotter/machines/%(u)s/repo/config", "w").write("x")
+""" % {"t": self.t, "u": UUID})
+        exe(b / "umount", """#!/usr/bin/env python3
+import json, os, shutil, sys
+t = "%s"
+at = json.load(open(t + "/at.json"))
+fs = json.load(open(t + "/fss.json"))[at.pop(sys.argv[-1])]
+json.dump(at, open(t + "/at.json", "w"))
+shutil.rmtree("%%s/sysfs/%%s" %% (t, fs["on"][-1]))
+for f in os.listdir(sys.argv[-1]):
+    shutil.rmtree(os.path.join(sys.argv[-1], f))
+""" % self.t)
+
+        def scan(**fss):
+            nodes = []
+            for n, f in fss.items():
+                sb = bytearray(0x1000)
+                sb[0x40:0x48] = b"_BHRfS_M"
+                sb[0x38:0x40] = (1 | (f["seed"] << 32)).to_bytes(8, "little")
+                (self.t / n).write_bytes(bytes(0x10000) + sb)
+                nodes.append({"name": str(self.t / n), "kname": str(self.t / n), "type": "disk", "fstype": "btrfs",
+                              "uuid": f["on"][-1], "size": 1, "mountpoints": [f.get("at")]})
+            (self.t / "lsblk.json").write_text(json.dumps({"blockdevices": nodes}))
+            (self.t / "fss.json").write_text(json.dumps(fss))
+            (self.t / "at.json").write_text("{}")
+            base = Path(tempfile.mkdtemp(prefix="base", dir=self.t))
+            path = "%s:%s" % (b, os.environ["PATH"])
+            with mock.patch.dict(os.environ, {"PATH": path}), mock.patch.object(store, "SYS_BTRFS", str(self.t / "sysfs")):
+                d = store.scan(str(base))
+            shutil.rmtree(self.t / "sysfs", True)
+            return ([os.path.basename(x["device"]) for x in d["stores"]],
+                    [os.path.basename(x["device"]) for x in d["skipped"]])
+
+        a = {"on": ["aaaa"], "seed": True, "store": True}
+        new = {"on": ["aaaa", "bbbb"], "seed": False, "store": True}
+        for old in (False, True):
+            self.assertEqual(scan(vdc=a, vdd=dict(new, old_kernel=old)), (["vdd"], []), "the newer backups")
+            self.assertEqual(scan(vdd=dict(new, old_kernel=old), vdc=a), (["vdd"], []))
+        top = {"on": ["aaaa", "bbbb", "cccc"], "seed": False, "store": True}
+        self.assertEqual(scan(vdc=a, vdd=dict(new, seed=True), vde=top), (["vde"], []), "a seed on a seed")
+        # What only the seed has is listed still.
+        self.assertEqual(scan(vdc=a, vdd=dict(new, store=False)), (["vdc"], []))
+        self.assertEqual(scan(vdc=a, vdd=dict(new, broken=True)), (["vdc"], ["vdd"]))
+        self.assertEqual(scan(vdc=a), (["vdc"], []), "a seed with nothing built on it")
+        # One that somebody has mounted.
+        mnt = self.t / "already"
+        self.make_store(mnt)
+        for i, u in enumerate(new["on"], 1):
+            (self.t / "sysfs" / "bbbb" / "devinfo" / str(i)).mkdir(parents=True)
+            (self.t / "sysfs" / "bbbb" / "devinfo" / str(i) / "fsid").write_text(u + "\n")
+        self.assertEqual(scan(vdc=a, vdd=dict(new, at=str(mnt))), (["vdd"], []))
 
     def test_release_unmounts_the_scans_mounts_but_the_chosen_one(self):
         base = self.t / "base"

@@ -153,8 +153,9 @@ pub fn probe(src: &dyn ByteSource) -> Option<Content> {
 }
 
 /// When mkfs.xfs made the v5 filesystem of superblock B, in Unix seconds: its
-/// root inode was created then, and the kernel never writes that time again.
-/// None where the root inode isn't what is read at its place.
+/// root inode was created then, and the kernel never writes that time again
+/// (`xfs_repair` does, where it has to make that inode anew).  None where the
+/// root inode isn't what is read at its place.
 fn made_at(src: &dyn ByteSource, b: &[u8]) -> Option<u64> {
     let root = be64(b, 56);
     // Inodes in a block and blocks in a group, as powers of two.

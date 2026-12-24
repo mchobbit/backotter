@@ -140,7 +140,8 @@ CL8 first.
     mounted or not (dump warns of an unmounted one whatever it holds).  One
     that an earlier restore made there isn't refused where something tells
     it from the dump's own (its creation time, a btrfs's generation),
-    however much space each uses.
+    however much space each uses; an XFS made at another time only where
+    nothing is on it, as `xfs_repair` can change that time.
   - zvols: "made empty; archivers back up files, not zvols", a note
     (`load/commands.rs:5016-5030`, `make_dataset`).
   - LVs: already raw when unmounted and holding nothing load makes

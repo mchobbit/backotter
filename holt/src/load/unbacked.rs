@@ -413,7 +413,8 @@ const WITH_FILES: &str = ", with files on it";
 ///     make);
 ///   - XFS: the same; one of the older format has none, and an older dump
 ///     doesn't say it: then one with nothing on it is new, if the dump's had
-///     more;
+///     more.  With another time than the dump's, only one with nothing on it
+///     is new: `xfs_repair` can make the root inode anew, whose time it is;
 ///   - btrfs: its `generation`, which only ever rises, and is low in a new
 ///     one;
 ///   - bcachefs: its internal UUID, which format can't choose;
@@ -440,8 +441,9 @@ fn as_dumped(
             _ => Some(UNSURE),
         },
         "xfs" => match both("mkfs_time") {
-            (Some(was), Some(is)) => (was == is).then_some(FOUND),
+            (Some(was), Some(is)) if was == is => Some(FOUND),
             // (A new one's three inodes: the root, and two for real time.)
+            (Some(_), Some(_)) if in_use(here) == Some(3) => None,
             _ if less && in_use(here) == Some(3) => None,
             _ => Some(UNSURE),
         },

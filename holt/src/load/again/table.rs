@@ -1267,6 +1267,115 @@ fn whose_copy_goes_by_a_name() {
     assert_eq!(["vdb", "vdc"].map(|x| d.files(x)), ["A", "B"]);
 }
 
+/// Files that this session's load didn't copy: the plan and status say so,
+/// and no Go on leads to a copy over them, mounted, after a boot stage that
+/// failed, or closed by load.  Once its boot stage has ended on them, the
+/// restore is done.
+#[test]
+fn a_copy_by_hand_is_finished_by_hand() {
+    let only = |s| ["--only", s, "--commit"];
+    let close = ["--through", "close", "--commit", "--json"];
+    let why = "a copy deletes nothing, so files of two backups might be there; if the backup was copied by hand,";
+    let mounted = "go on with --only boot, then --only close";
+    let done = "nothing is left to do";
+    for on in [On::Partition, On::Array, On::Luks] {
+        for boot in [true, false] {
+            let d = Disks::new("again-table-hand", on, ["TARGET-1", "TARGET-2"], true);
+            // No Go on: the next stage, and how it goes on by hand.
+            let by_hand = |next: Option<&str>, way: &str| {
+                let v = d.status("vdb", B);
+                assert_eq!(v.get_str("next"), next, "{on:?} {boot} {way}");
+                assert_eq!(v.get_bool("all_done"), Some(next.is_none()));
+                let resume = v.at(&["resume"]).unwrap();
+                let says = resume
+                    .compact()
+                    .contains(&format!("{why} {way}; to start again"));
+                let refused = resume.get_bool("go_on") == Some(false);
+                assert!(says && refused, "{on:?} {boot}: {}", resume.compact());
+            };
+            let resume = || d.status("vdb", B).at(&["resume"]).unwrap().compact();
+            let refused = |a: &[&str], way: &str| {
+                let (code, text, ran) = d.go("vdb", B, a);
+                assert_eq!((code, ran.len()), (EXIT_PLAN_PROBLEMS, 0), "{on:?}: {text}");
+                assert!(
+                    text.contains(&format!("{why} {way}; to start again")),
+                    "{on:?}: {text}"
+                );
+            };
+            d.ok(
+                "vdb",
+                A,
+                &["--erase", "/dev/vdb", "--through", "mount", "--commit"],
+            )
+            .unwrap();
+            assert_eq!(
+                resume(),
+                r#"{"go_on":true,"why":[],"stages":["restore","boot","close"]}"#
+            );
+            d.by_hand("vdb", Stage::Restore);
+            if on != On::Luks {
+                // Closed by hand, they show once load has mounted them.
+                d.let_go();
+                let (code, text, ran) = d.go("vdb", B, &close);
+                assert!(code == EXIT_PLAN_PROBLEMS && !ran.is_empty(), "{text}");
+                assert!(
+                    text.ends_with(
+                        "nothing was copied; run --only close before --only partition\n"
+                    ),
+                    "{text}"
+                );
+                assert_eq!(d.files("vdb"), "A");
+            }
+            by_hand(Some("restore"), mounted);
+            refused(&close, mounted);
+            d.stop.set(Some(("grub-install", Before)));
+            assert_eq!(d.go("vdb", A, &only("boot")).0, EXIT_FAILED);
+            by_hand(Some("restore"), mounted);
+            if boot {
+                d.ok("vdb", A, &only("boot")).unwrap();
+            }
+            d.ok("vdb", A, &only("close")).unwrap();
+            if !boot {
+                by_hand(
+                    Some("mount"),
+                    "go on with --only open, --only mount, --only boot, then --only close",
+                );
+                for s in ["open", "mount", "boot", "close"] {
+                    d.ok("vdb", A, &only(s)).unwrap();
+                }
+            }
+            by_hand(None, done);
+            if on == On::Partition {
+                refused(&close, done);
+                refused(&close[..3], done);
+            }
+            // Nor does load say more of the copy where it isn't asked for one.
+            let mut o = d.opts("vdb", "latest", &["--only", "status", "--json"]);
+            o.repo = None;
+            let v = crate::json::parse(&status::json_run(&d.lay, &o, &d.s).1).unwrap();
+            let resume_without = v.at(&["resume"]).unwrap().compact();
+            assert_eq!(resume_without, r#"{"go_on":true,"why":[],"stages":[]}"#);
+            for s in ["open", "mount"] {
+                d.ok("vdb", A, &only(s)).unwrap();
+            }
+            by_hand(Some("close"), mounted);
+            d.ok("vdb", A, &only("close")).unwrap();
+            assert_eq!(d.files("vdb"), "A");
+            // Started again, it's load's.
+            for s in [["--only", "partition"], ["--through", "close"]] {
+                d.ok(
+                    "vdb",
+                    B,
+                    &[&["--erase", "/dev/vdb"], &s[..], &["--commit"]].concat(),
+                )
+                .unwrap();
+            }
+            assert_eq!(resume(), r#"{"go_on":true,"why":[],"stages":[]}"#);
+            assert_eq!(d.files("vdb"), "B");
+        }
+    }
+}
+
 /// What bko-stick-restore goes by (its another_refusal): where another
 /// backup's copy is all that load has against a run, seen in its plan or (on
 /// an array) as the copy's turn came, its JSON plan has the code for that

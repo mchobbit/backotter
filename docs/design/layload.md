@@ -202,7 +202,7 @@ others:
 
 | Mark | Written | Gone | What goes by it |
 |---|---|---|---|
-| `left/DISK` | as `partition` or `format` begins, and as `partition`, `assemble` or `format` ends, stops or fails | its contents, as soon as `mount`, `restore`, `boot` or (with the tree mounted) `close` has ended well: the volumes are there, whoever made them (the file stays: load made something on the disk) | what may be made anew without `--erase`, and whether `format` is due (below) |
+| `left/DISK` | as `partition` or `format` begins, and as `partition`, `assemble` or `format` ends, stops or fails | its contents, as soon as `mount`, `restore`, `boot` or (with the tree mounted) `close` has ended well: the volumes are there, whoever made them (the file stays: load made something on the disk, and `boot` or `close` ended with files there that load didn't copy) | what may be made anew without `--erase`, and whether `format` is due (below); whether the copy was made by hand, and `boot` has ended on it |
 | `copied/DISK` | as `restore` begins: the snapshot | as `partition` begins or `format` ends; after a copy that wrote nothing it names the one it named before | which backup's files are there |
 | `partitioned/TARGET` | as `partition` ends | as `partition` begins | the target's table is load's ("Safety", 2) |
 | `STAGE.unfinished` (`partition`, `assemble`, `format`) | as STAGE begins | as it ends, or its first command failed and changed nothing; `assemble`'s and `format`'s also as `partition` begins, and where `left` goes | STAGE's row is "partly", and `--through` runs it again; `mount` is refused (not for `partition`'s) |
@@ -241,7 +241,7 @@ of the first three may hold a restore:
 | `partition` | refused (`erase_required`), unless the disk is blank, or its table is load's and all that is in it is in `left` | wipes it |
 | `assemble`, `format` | refused (`remake_after_restore`) over anything that isn't in `left`; but an md array with the dump's UUID, its data and stripes where the dump has them, is made again, as it holds what it held, while its members agree | make it anew |
 | `mount` | refused while a file system there is "older": `format` is due; and while `assemble` or `format` stopped or failed: what it didn't come to may be missing | the same |
-| `restore` | refused (`other_snapshot`) where `copied` names another backup, and, on a disk this session's load made something on, where files are in the tree and `copied` names none: they were copied by hand | the same: a copy deletes nothing |
+| `restore` | refused (`other_snapshot`) where `copied` names another backup, and, on a disk this session's load made something on, where files are in the tree, or were as `boot` or `close` ended, and `copied` names none: they were copied by hand | the same: a copy deletes nothing |
 | `open`, `boot`, `close` | make nothing | make nothing |
 
 An array's members agree when each that the dump has is there and their
@@ -253,7 +253,8 @@ which the refusal names, starts the array from the others.
 
 It's asked for the plan, and again as each stage's turn comes, as what is in
 an array or a container shows only once that is open: the stages before it
-have run then, and it has written nothing.
+have run then, and it has written nothing.  Status asks it for Go on, which
+isn't offered over a copy made by hand: `boot` and `close` finish that.
 
 DISK is a hash of the disk's size, serial and WWID, and its kernel name.  A
 disk that came loose and is back under another name is found by the first,
@@ -274,9 +275,11 @@ Known, and so before the marks too:
 - After a reboot no mark says whose files are there: bko-rescue asks
   (rescue-screens.md, "Resume offer"), load by hand goes on over them.
 - Files copied by hand aren't seen where load made nothing in this session
-  or its own copy has begun.  Nor, after an `assemble` that stopped, is what
-  is made by hand in a container past its first 48 MiB, until load's
-  `restore`, `boot` or (with the tree mounted) `close` has ended.
+  or its own copy has begun, nor by a plan or status while a tree that was
+  closed by hand isn't mounted again.  Nor, after an `assemble` that
+  stopped, is what is made by hand in a container past its first 48 MiB,
+  until load's `restore`, `boot` or (with the tree mounted) `close` has
+  ended.
 
 And `--erase` is needed where load can't know its own again: for what it had
 made as it was killed (SIGKILL, a crash; a Ctrl-C, SIGTERM or SIGHUP stops

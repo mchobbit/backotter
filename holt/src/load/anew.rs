@@ -27,9 +27,9 @@ use std::path::{Path, PathBuf};
 /// The marks (`status::disk_marks`) of what load left on each target, one
 /// content a line: `OLDER` than this session's partition stage, `MADE` by
 /// load, `BEGUN` or `HELD`.  Once a stage from mount on has ended well only the
-/// disk's own line stays: what is there is in use, whoever made it.  None on
-/// a disk this session's load made nothing on.  (In `RUN_DIR`: a reboot
-/// forgets them.)
+/// disk's own line stays, and `BY_HAND`: what is there is in use, whoever made
+/// it.  None on a disk this session's load made nothing on.  (In `RUN_DIR`: a
+/// reboot forgets them.)
 pub(crate) const LEFT: &str = "left";
 
 const OLDER: &str = "older";
@@ -45,6 +45,11 @@ const HELD: &str = "held";
 /// Another line of theirs: no format stage has ended since the partition
 /// stage.
 const DUE: &str = "due";
+/// Others: a boot or close stage has ended with files there that this
+/// session's load didn't copy; and the boot stage has.  They show only while
+/// they are mounted.
+const BY_HAND: &str = "by-hand";
+const BOOTED: &str = "booted";
 
 /// How much of a place is looked at: a file system's superblock and its
 /// first files.  Of a container more, for what is in it: LUKS2's header is
@@ -58,6 +63,9 @@ const CONTAINER_HEAD: u64 = 48 << 20;
 pub(crate) struct Left {
     /// `DUE`, of a disk that is surely the mark's.
     pub(crate) due: bool,
+    /// So with `BY_HAND` and `BOOTED`.
+    by_hand: bool,
+    pub(crate) booted: bool,
     older: BTreeSet<String>,
     made: BTreeSet<String>,
     /// None once assemble has ended or format begins: what is in a container
@@ -77,6 +85,8 @@ pub(crate) fn left(mapping: &Mapping, system: &System, sys: &Sys) -> Left {
                 Some((BEGUN, sha)) => _ = out.begun.insert(sha.into()),
                 Some((HELD, sha)) => _ = out.held.insert(sha.into()),
                 None if l == DUE => out.due |= sure,
+                None if l == BY_HAND => out.by_hand |= sure,
+                None if l == BOOTED => out.booted |= sure,
                 _ => {}
             }
         }
@@ -99,11 +109,16 @@ impl Left {
 
     /// The marks' lines.
     fn text(&self) -> String {
-        let mut s = if self.due {
-            format!("{DUE}\n")
-        } else {
-            String::new()
-        };
+        let mut s = String::new();
+        for (line, is) in [
+            (DUE, self.due),
+            (BY_HAND, self.by_hand),
+            (BOOTED, self.booted),
+        ] {
+            if is {
+                s += &format!("{line}\n");
+            }
+        }
         for (what, shas) in [
             (OLDER, &self.older),
             (MADE, &self.made),
@@ -787,6 +802,59 @@ pub(crate) fn all_older(layout: &Layout, opts: &Options, sys: &Sys) {
     }
 }
 
+/// The targets (source, target, its path) that this session's load made
+/// something on and copied nothing onto.
+fn not_copied<'a>(
+    mapping: &'a Mapping,
+    system: &System,
+    sys: &Sys,
+) -> Vec<(&'a String, &'a String, String)> {
+    let mine = |tgt: &String| {
+        let t = system.disk(tgt)?;
+        let made = disk_says(LEFT, t, system, sys).is_some();
+        (made && status::copied_onto(tgt, system, sys).is_none()).then(|| t.path())
+    };
+    let targets = mapping.pairs.iter();
+    targets
+        .filter_map(|(src, tgt)| Some((src, tgt, mine(tgt)?)))
+        .collect()
+}
+
+/// Whether files are in the tree, mounted now, that no copy of this session's
+/// load brought, on a disk it made anew.
+pub(crate) fn by_hand(
+    layout: &Layout,
+    opts: &Options,
+    system: &System,
+    sys: &Sys,
+    mapping: &Mapping,
+    built: &Built,
+) -> bool {
+    !not_copied(mapping, system, sys).is_empty() && {
+        let now = target::prepare(layout, opts, sys).system;
+        a_file(&now, sys, &opts.target, built).is_some()
+    }
+}
+
+/// The marks' lines once stage S, from mount on, has ended well; FOUND: it
+/// began over files `by_hand`.
+pub(crate) fn settled(
+    s: Stage,
+    found: bool,
+    mapping: &Mapping,
+    system: &System,
+    sys: &Sys,
+) -> String {
+    let was = left(mapping, system, sys);
+    let by_hand = (found || was.by_hand) && !not_copied(mapping, system, sys).is_empty();
+    Left {
+        by_hand,
+        booted: by_hand && (s == Stage::Boot || was.booted),
+        ..Left::default()
+    }
+    .text()
+}
+
 /// Why this run's copy may not begin: files are there that no copy of this
 /// session's load brought, on a disk it made anew, and a copy deletes
 /// nothing.  A problem for each such target; SYSTEM as it is now.
@@ -797,26 +865,31 @@ pub(crate) fn copy_problems(
     mapping: &Mapping,
     built: &Built,
 ) -> Vec<Problem> {
-    let mine = |tgt: &String| {
-        let t = system.disk(tgt)?;
-        let made = disk_says(LEFT, t, system, sys).is_some();
-        (made && status::copied_onto(tgt, system, sys).is_none()).then(|| t.path())
-    };
-    let targets = mapping.pairs.iter();
-    let targets: Vec<_> = targets
-        .filter_map(|(src, tgt)| Some((src, tgt, mine(tgt)?)))
-        .collect();
+    let targets = not_copied(mapping, system, sys);
     if opts.repo.is_none() || targets.is_empty() {
         return Vec::new();
     }
-    let Some(file) = a_file(system, sys, &opts.target, built) else {
-        return Vec::new();
+    let was = left(mapping, system, sys);
+    let (what, then) = match a_file(system, sys, &opts.target, built) {
+        Some(file) => (
+            format!("{file} is there, and this session's load didn't copy it"),
+            "go on with --only boot, then --only close",
+        ),
+        None if !was.by_hand => return Vec::new(),
+        None => (
+            "this session's load didn't copy the files that are there".into(),
+            if was.booted {
+                "nothing is left to do"
+            } else {
+                "go on with --only open, --only mount, --only boot, then --only close"
+            },
+        ),
     };
     targets
         .into_iter()
         .map(|(src, tgt, path)| {
             let text = format!(
-                "{src} -> {path}: {file} is there, and this session's load didn't copy it; a copy deletes nothing, so files of two backups might be there; if the backup was copied by hand, go on with --only boot, then --only close; to start again, run --only partition with --erase {path}, which wipes it first"
+                "{src} -> {path}: {what}; a copy deletes nothing, so files of two backups might be there; if the backup was copied by hand, {then}; to start again, run --only partition with --erase {path}, which wipes it first"
             );
             Problem::new(ProblemCode::OtherSnapshot, text)
                 .with("disk", src)

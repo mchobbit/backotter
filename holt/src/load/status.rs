@@ -1534,7 +1534,8 @@ pub(crate) fn read_as<'a>(
 ///   stage ran since (a resume after a reboot that stopped before boot);
 /// - this session's partition stage wrote a target (its record) and the
 ///   copy (restore.done) or the boot stage (boot.done) hasn't ended since:
-///   a lone `--through format`, or a failure whose marks are gone.
+///   a lone `--through format`, or a failure whose marks are gone.  But not
+///   where the boot stage ended on a copy made by hand (`anew::Left`).
 ///
 /// With none of these (a reboot cleared them, or nothing of this
 /// session's is on these targets) the tree decides, as before: a
@@ -1566,7 +1567,10 @@ fn restore_left_unfinished(
     (copy_marked(&restore_started_marker(), layout, mapping, sys) && !complete)
         || (here(boot_started_marker()) && !booted)
         || (opened && !booted)
-        || (recorded && !opened && !(complete && booted))
+        || (recorded
+            && !opened
+            && !(complete && booted)
+            && !anew::left(mapping, system, sys).booted)
 }
 
 /// The stage text mode names after `next:`: before close, the first one
@@ -1897,9 +1901,11 @@ fn status_doc(given: &Layout, opts: &Options, sys: &Sys) -> Value {
     let started = restore_started_here(layout, sys);
     let complete = restore_complete(layout, &r.mapping, &r.system, opts, sys);
     // This session's copy complete and its boot run (both marks; a
-    // restore's start removes them): nothing is left but close, which
-    // needs nothing opened, so Go on never opens (nor needs a key).
-    let finished = complete && booted;
+    // restore's start removes them), or its boot run on a copy made by hand:
+    // nothing is left but close, which needs nothing opened, so Go on never
+    // opens (nor needs a key).
+    let by_hand = anew::left(&r.mapping, &r.system, sys).booted;
+    let finished = complete && booted || by_hand;
 
     let stages: Vec<Value> = if ok {
         r.rows
@@ -2060,6 +2066,11 @@ fn status_doc(given: &Layout, opts: &Options, sys: &Sys) -> Value {
             .unwrap_or_default();
         why.push(format!("the file systems format makes aren't all there ({missing}), and Go on after a reboot opens what's there without making anything; start again"));
     }
+    // (As `resume_stages_opening` has it.)
+    let mut copies =
+        opening && !complete && !matches!(row(Stage::Restore), Some(State::Done | State::Nothing));
+    // Nobody knows whether a copy made by hand is of the backup asked for.
+    copies |= by_hand;
     if !opening {
         let mut through = opts.clone();
         through.only = None;
@@ -2089,6 +2100,11 @@ fn status_doc(given: &Layout, opts: &Options, sys: &Sys) -> Value {
             );
         }
         why.extend(remake.into_iter().chain(kept).map(|p| p.text));
+        copies |= would.copies;
+    }
+    if copies {
+        let not = anew::copy_problems(opts, &r.system, sys, &r.mapping, &r.built);
+        why.extend(not.into_iter().map(|p| p.text));
     }
     let go_on = why.is_empty();
     let runs: Vec<&str> = if !go_on {

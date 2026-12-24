@@ -977,9 +977,10 @@ names resolve): `status::rows`, structured.
   without `restore.done`, `boot.started` (which holds the copy marks'
   text) without `boot.done`, `opened` without `boot.done`, or this
   session's partition record with no `restore.done` and `boot.done`
-  since (audit list A, entry 1: `--only close` after a failed restore or
-  boot stage, or a lone `--through format`, read "nothing; every stage
-  is done").  With no marks (a reboot, a `--only close` repair after
+  since, nor a boot stage that ended on a copy made by hand (`left`,
+  layload.md, "The marks"; QA 3): audit list A, entry 1 (`--only close`
+  after a failed restore or boot stage, or a lone `--through format`, read
+  "nothing; every stage is done").  With no marks (a reboot, a `--only close` repair after
   one) the rows decide, as before.  After a stop in assemble or format
   (its `STAGE.unfinished` mark) and a close that left nothing open
   (close's row says only "not made"), `next` is partition where the rows
@@ -1024,7 +1025,8 @@ names resolve): `status::rows`, structured.
   lost before `boot` ran (when Go on opens: `key_lost`'s texts); and no
   stage `--through` would run next makes something anew over this
   session's restore (`remake_after_restore`); and `marks.snapshot` isn't
-  another than `--snapshot`'s (J10).  `stages` (RT10o): what Go
+  another than `--snapshot`'s (J10), nor was the copy there made by hand
+  (`other_snapshot`), be it finished or not.  `stages` (RT10o): what Go
   on runs, in order, each `--only STAGE --commit`: when it opens, `open`,
   then `mount`, `restore` and `boot` unless done (or nothing, or this
   session's mark says so: a complete copy, a boot that ran), then
@@ -2109,7 +2111,7 @@ lists every one.
 | `repo_has_password` | new, `--json` only | | internal |
 | `erase_required` | new (J19; in text mode too since audit mut-1, where the run would wipe it, or where this session's records, or with no `--map` another attached disk's identifiers, put its source disk on another disk): a target that isn't blank, not in `--erase`, no record of this session (a target with no serial or WWID: no record, or not the disk the record speaks of, which carries the recorded table or, for a source disk with no table, holds nothing but that disk's content: open-findings-A entry 5, review-today P-8); and one with a record, where `partition` would run and a restore may be on it (layload.md, "The marks"; QA 3) | `disk`, `target`, `ours`, `same_identity`; `recorded_on` or `carried_on` (text mode only, the other disks) | Review with the disk in the ERASED list, or Start again |
 | `remake_after_restore` | new, `--json` only (J19): `assemble` or `format` would run again on a target this session's restore has begun on, with no `partition` in the same run wiping it first.  In text mode too, restore begun or not, unless `--erase` names the target: they would make anew what a restore may be in (layload.md, "The marks"; QA 3).  In text mode too, and with no restore begun (`load/keptwipe.rs`; "No remaking under a restore"): `assemble` would clear a container whose LUKS2 header the backup kept, on a target that nothing says was just emptied | `disk`, `target`, `stage` | Resume's Start again, or `--only open` |
-| `other_snapshot` | in text mode too (J10): the run reaches `restore`, on a target this session's copy has begun on from another snapshot, with no `partition` or `format` in the same run making it anew first; it's asked again as `restore`'s turn comes, as `format` may read done by then.  Then also where files are in the tree that this session's load didn't copy, on a disk it made something on | `disk`, `target`, `snapshot` (that copy's; null where that isn't known: files copied by hand, or another disk there has the target's serial and WWID), `given` (this run's) | Resume's Start again, or that `--snapshot` |
+| `other_snapshot` | in text mode too (J10): the run reaches `restore`, on a target this session's copy has begun on from another snapshot, with no `partition` or `format` in the same run making it anew first; it's asked again as `restore`'s turn comes, as `format` may read done by then.  Then also where files are in the tree, or were as a boot or close stage of load's ended, that this session's load didn't copy, on a disk it made something on: a copy made by hand, which the text says how to finish | `disk`, `target`, `snapshot` (that copy's; null where that isn't known: files copied by hand, or another disk there has the target's serial and WWID), `given` (this run's) | Resume's Start again, or that `--snapshot` |
 | `tree_not_targets` | new (audit exec-2-only): `--only restore` or `--only boot`, where the mount a write at `--target` or at a mount point of the tree reaches (the deepest one on top at that place or above it, within `--target`) is on a disk here that is no target, or is a ZFS dataset whose pool's vdevs are on one and on none of the targets (another restore's tree mounted there, over the targets' or with none of theirs mounted; A25's gaps: a ZFS tree, and a place with nothing of the targets' reachable at it): the stage would write into that disk's tree.  A `--through` run isn't refused: its mount row doesn't count such a mount, nor one of the targets' that another mount hides, and its mount stage mounts theirs over it | `path`, `disk` (the disk the mount, or its pool, is on) | Start again (close first), or the mount stage before the stage |
 | `open_refused` | new, `--json` `--only open` (J14, RT10o): a target this session has no partition record of isn't an earlier restore's (`target::resumable`): its table isn't the layout's, it doesn't carry the layout's identifiers, it is the source machine's own disk (`same_identity`), or it can't be told from it (no WWID or serial on either side to compare; RT10o's review) | `disk`, `target`, `why` (`table`, `not_ours`, `same_identity`, `unknown_identity`) | Resume's Start again |
 | `key_lost` | new, `--only open` (J14, RT10o): a container whose only key was load's temporary one (no `--key-file` for it) can't be opened: the key's file is gone (a reboot), or, for LUKS and GELI, this session's boot replaced it with the restored key file | `name`, `kind`, `path` | Start again, or `--key-file NAME=FILE` with a key it opens with |

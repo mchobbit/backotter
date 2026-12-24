@@ -1787,6 +1787,9 @@ fn run_core(
         // Whether the stage's end shows that the file systems it goes on
         // with are there to stay, whoever made them (`anew::LEFT`).
         let settles = keptwipe::ends(s, mounted) && older().is_none();
+        let by_hand = settles
+            && matches!(s, Stage::Boot | Stage::Close)
+            && anew::by_hand(layout, opts, sy, sys, m, b);
         // What load knows of what is there, as a stage that makes something
         // begins, and once it has ended, stopped or failed.  (Not where it
         // makes nothing: assemble, with partitions alone.)
@@ -2496,7 +2499,8 @@ fn run_core(
         // format is due any more, or was left half done.
         if settles && matches!(st, State::Done | State::Nothing) {
             if anew::here(m, sy, sys) {
-                if let Err(e) = mark_left(sys, "", &p) {
+                let text = anew::settled(s, by_hand, m, sy, sys);
+                if let Err(e) = mark_left(sys, &text, &p) {
                     log_line(&mut log, &format!("note: {e}"));
                 }
             }

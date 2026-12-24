@@ -1183,7 +1183,8 @@ fn a_log_that_format_made_is_wiped() {
 }
 
 /// Files that this session's load didn't copy may be another backup's, copied
-/// by hand: nothing is copied over them.  What mkfs and mount leave is none.
+/// by hand: nothing is copied over them, and the plan says so.  What mkfs and
+/// mount leave is none.
 #[test]
 fn nothing_is_copied_over_files_put_there_by_hand() {
     for json in [&[][..], &["--json"]] {
@@ -1196,7 +1197,7 @@ fn nothing_is_copied_over_files_put_there_by_hand() {
         let restore = [&["--only", "restore", "--commit"], json].concat();
         let (code, text, ran) = r.go(B, &restore);
         assert_eq!((code, ran.len()), (EXIT_PLAN_PROBLEMS, 0), "{text}");
-        assert!(text.ends_with("bko-holt load: vda -> /dev/vdb: /mnt/bko-target/boot/etc/hostname is there, and this session's load didn't copy it; a copy deletes nothing, so files of two backups might be there; if the backup was copied by hand, go on with --only boot, then --only close; to start again, run --only partition with --erase /dev/vdb, which wipes it first\nbko-holt load: nothing was copied; run --only close before --only partition\n"), "{text}");
+        assert!(text.ends_with("bko-holt load: vda -> /dev/vdb: /mnt/bko-target/boot/etc/hostname is there, and this session's load didn't copy it; a copy deletes nothing, so files of two backups might be there; if the backup was copied by hand, go on with --only boot, then --only close; to start again, run --only partition with --erase /dev/vdb, which wipes it first\nbko-holt load: nothing was written; `bko-holt load LAYOUT ...` without a stage shows the whole plan\n"), "{text}");
         r.rm("/mnt/bko-target/boot/etc/hostname");
         r.ok(B, &restore);
         // Its own files are there now, and it's copied again over them.

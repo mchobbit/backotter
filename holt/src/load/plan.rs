@@ -1284,18 +1284,26 @@ fn check_listed(
         // Nothing made anew over this session's restore (J19).
         problems.extend(super::status::remake_problems(&mapping, &system, &would, sys));
         problems.extend(super::status::snapshot_problems(&mapping, &system, &would, opts, sys));
+        if would.copies {
+            problems.extend(super::anew::copy_problems(opts, &system, sys, &mapping, &built));
+        }
         notes.extend(super::status::snapshot_note(&mapping, &system, &would, opts, sys));
         remade = super::anew::problems(layout, opts, &system, sys, &mapping, &built, &would);
         kept_wipe = Some(super::keptwipe::problems(layout, opts, &system, sys, &mapping, &built, &would));
         JsonFacts { plan_sha256, recorded, partition_runs: would.partition, writes: would.writes }
     });
-    // Nothing copied over another snapshot's copy, in text mode either, nor
-    // made anew that a restore may be in, without --erase.
+    // Nothing copied over another snapshot's copy, nor over files copied by
+    // hand, in text mode either, nor made anew that a restore may be in,
+    // without --erase.
     let mut targets = mapping.pairs.iter().filter_map(|(_, t)| system.disk(t));
     let used = sys.privileged && targets.any(|t| !t.blank() && !target::is_erased(opts, t, sys));
-    if !opts.json && (used || super::status::copied_snapshot(&mapping, &system, sys).is_some()) {
+    let marked = super::anew::here(&mapping, &system, sys);
+    if !opts.json && (used || marked || super::status::copied_snapshot(&mapping, &system, sys).is_some()) {
         let would = would_run(layout, opts, sys, &system, &mapping, &built, || super::status::rows(given, opts, sys).0);
         problems.extend(super::status::snapshot_problems(&mapping, &system, &would, opts, sys));
+        if would.copies {
+            problems.extend(super::anew::copy_problems(opts, &system, sys, &mapping, &built));
+        }
         notes.extend(super::status::snapshot_note(&mapping, &system, &would, opts, sys));
         remade = super::anew::problems(layout, opts, &system, sys, &mapping, &built, &would);
     }
@@ -1384,6 +1392,9 @@ pub struct WouldRun {
     pub remaking: Vec<Stage>,
     /// Whether it reaches the restore stage.
     pub restore: bool,
+    /// Whether that copies onto what the disks hold: it isn't done, and no
+    /// partition or format stage of the run makes them anew first.
+    pub copies: bool,
     /// Per target, the stages that would make something anew on it.
     pub writes: Vec<(String, Vec<&'static str>)>,
 }
@@ -1449,6 +1460,10 @@ pub(crate) fn would_run(
         .collect();
     WouldRun {
         partition,
+        copies: runs_stage(Stage::Restore)
+            && !skipped(Stage::Restore)
+            && !partition
+            && !remaking.contains(&Stage::Format),
         remaking,
         restore: runs_stage(Stage::Restore),
         writes,

@@ -13,8 +13,13 @@
 //! makes), a container, group, pool or array of the source in which nothing
 //! was left out, swap, zeros, a FAT with no file on it, what this session's
 //! load made, and a `BitLocker` volume or a closed LUKS container that is
-//! the same one as at the backup, which the notes name.  What can't be told
-//! is asked about.  For any other target `--erase` is the consent.
+//! the same one as at the backup, which the notes name.  So is what a probe
+//! doesn't recognise on a partition of a type with nothing to back up (swap,
+//! a boot loader's, a reserved one), in front of the partitions, in
+//! something else that is there, and where the backup has the bytes (an
+//! ESP's image, a raw partition), something was mounted, or swap had a
+//! random key and the bytes are random.  What can't be told is asked about.
+//! For any other target `--erase` is the consent.
 
 use super::codes::{Problem, ProblemCode};
 use super::commands::{Builder, ZERO_HEAD, guid_text, imported_guid, part_node};
@@ -620,7 +625,7 @@ impl<'a> Source<'a> {
         // swap with a random key, which is no more than random bytes.
         let random = || {
             let start = &head[..head.len().min(4096)];
-            !start.windows(8).any(is_zero)
+            !start.is_empty() && !start.windows(8).any(is_zero)
         };
         let kept = |d: &&Dev<'_>| {
             has(d.d, &["esp_image", "raw_partition", "mounted_at"])
@@ -1435,6 +1440,22 @@ mod tests {
             r#""disks": [{"name": "sda", "size_bytes": 5242880, "content": {"type": "ext4", "uuid": "1"}, "left_out": true}]"#,
         );
         assert_eq!(says(&l, &sys, &t), ["/dev/vda can't be read"]);
+
+        // (That isn't random bytes, as swap with a random key is.)
+        let (_tree, sys, mut t) = target(&vec![0; 1 << 20]);
+        t.b.size_bytes = 5 << 20;
+        let l = layout(
+            r#""disks": [{"name": "sda", "size_bytes": 5242880, "partitions": [
+                {"name": "sda1", "number": 1, "start_lba": 2048, "sectors": 2048, "type": "0x83", "content": null, "left_out": true},
+                {"name": "sda2", "number": 2, "start_lba": 4096, "sectors": 2048, "type": "0x83", "content": null, "holders": ["dm-0"]}]}]"#,
+        );
+        assert_eq!(
+            says(&l, &sys, &t),
+            [
+                "/dev/vda:2048 was under it: ",
+                "/dev/vda:4096 can't be read"
+            ]
+        );
     }
 
     /// Which of the source's disks a target is: those with its serial

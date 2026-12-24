@@ -538,12 +538,17 @@ root).*  Where this section left it open:
   something was left out (or on which something is that a run only says is
   in no backup), or holds anything that such a thing was in or on, each
   thing on it is either accounted for or asked about.  Accounted for: a
-  file system the backup has (same type and UUID); a container, group, pool
+  file system the backup has (same UUID, and its type or one that
+  --reformat makes); a container, group, pool
   or array of the source in which nothing was left out; swap, zeros, a FAT
   with no files, load's own earlier work; a BitLocker volume or a closed
   LUKS container that is the same one as at the backup, which the plan only
-  says.  Everything else is asked about, and so is what can't be told.  Any
-  other target is erased as before, by its `--erase`.  A
+  says; and what nothing recognises on a partition of a type with nothing to
+  back up (below), in front of the partitions, in something else that is
+  there, and where the backup has the bytes (an ESP's image, a raw
+  partition), something was mounted, or swap had a random key and the bytes
+  are random.  Everything else is asked about, and so is what can't be told.
+  Any other target is erased as before, by its `--erase`.  A
   pool that wasn't imported and wasn't left out, only forgotten, needs
   `--accept-empty` on any disk (`zfs_not_imported`); bko-rescue asks.
 - A partition with nothing bko-holt recognises on it (`content` null in the

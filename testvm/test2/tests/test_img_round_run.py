@@ -25,6 +25,7 @@ WT = os.path.dirname(os.path.dirname(os.path.dirname(HERE)))
 STICK = os.path.join(WT, "stick")
 sys.path.insert(0, HERE)
 
+import test_img_inputs as TI  # noqa: E402  (img-one.sh's stub builder)
 import test_img_round as TR  # noqa: E402
 
 R = TR.R
@@ -522,6 +523,10 @@ class HostScripts(unittest.TestCase):
     def test_img_refresh_holt_refuses_while_a_round_holds_the_host(self):
         w, hr, code = os.path.join(self.t, "w"), os.path.join(self.t, "state"), "c" * 64
         wr(os.path.join(hr, "holt-bin", code, "netbsd", "bko-holt"), "new\n", 0o755)
+        # (HoltTest2's CODE files, which img-refresh-holt.sh checks the build and COMMIT against.)
+        wr(os.path.join(hr, "holt-bin", code, "SHA256SUMS"),
+           hashlib.sha256(b"new\n").hexdigest() + "  netbsd/bko-holt\n")
+        wr(os.path.join(hr, "holt-bin", code, "BUILD-INFO"), f"bko-holt code {code} (holt bbbbbbb), HoltTest2's builds\n")
         wr(os.path.join(w, "holt-bin", "netbsd", "bko-holt"), "old\n", 0o755)
         e = dict(os.environ, BKO_WORK=w, T2_HOST_ROOT=hr, BKO_IMG_DIR=os.path.join(w, "images"))
         h = subprocess.Popen([sys.executable, "-I", "-B", "-c", R.HOLD_PY, "r8", "mac", "0", "0"], env=e, text=True,
@@ -590,12 +595,15 @@ class PlanSets(unittest.TestCase):
         wr(os.path.join(self.w, "rescue-bin", "netbsd", "bko-rescue"), "rescue\n", 0o755)
         wr(os.path.join(self.w, "rescue-bin", "netbsd", "COMMIT"), "ab" * 20 + "\n")
         wr(os.path.join(self.w, "rescue-bin", "SHA256SUMS"), "sums of rescue-bin\n")
-        wr(os.path.join(self.s, "make-img-bsd.sh"),
-           '#!/bin/sh\nif [ "$1" = --test ]; then d=$3; else d=$2; fi\necho image >"$d/x.img"\necho "Wrote $d/x.img"\n', 0o755)
+        wr(os.path.join(self.s, "make-img-bsd.sh"), TI.BUILD_STUB, 0o755)
         wr(os.path.join(self.s, "boot-test.py"), "print('  ok   tools  all')\n")
         for f in ("img_inputs.py", "img-inputs.tsv", "img-swap.tsv", "boot-modes.sh"):
             shutil.copy2(os.path.join(STICK, f), os.path.join(self.s, f))
+        TI.stub_pair(self.s)
         wr(os.path.join(self.path, "flock"), "#!/bin/sh\nexit 0\n", 0o755)
+        # GNU mv's -t (img-one.sh's move to prev-STAMP), where mv is BSD's.
+        wr(os.path.join(self.path, "mv"), '#!/bin/sh\nif [ "$1" = -t ]; then d=$2; shift 2; set -- "$@" "$d"; fi\n'
+                                          'exec /bin/mv "$@"\n', 0o755)
         self.d = os.path.join(self.w, "images", "netbsd")
         wr(os.path.join(self.d, "done.exit"), "0\n")
         wr(os.path.join(self.d, "old.img"), "old\n")

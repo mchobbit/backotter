@@ -1257,8 +1257,10 @@ class Guest(unittest.TestCase):
         installed = self.installed_grub()
         grub, cfg = self.t / "grub", self.t / "grub.cfg"
         grub.write_text(installed)
-        for f in ("chpasswd", "rm", "id", "hostname"):
-            exe(self.bin / f, "#!/bin/sh\ncat >/dev/null 2>&1 </dev/null; exit 0\n")
+        for f in ("rm", "id", "hostname"):
+            exe(self.bin / f, "#!/bin/sh\nexit 0\n")
+        # It reads its input, as the real one: else printf's SIGPIPE, under pipefail, ends the script (141).
+        exe(self.bin / "chpasswd", "#!/bin/sh\ncat >/dev/null\n")
         exe(self.bin / "update-grub", f"#!/bin/bash\n. {grub} 2>/dev/null\n{{ echo '  cryptomount -u {UUID.replace('-', '')}'\n"
                                       f"echo \"  linux /boot/vmlinuz ro $GRUB_CMDLINE_LINUX_DEFAULT\"; }} >{cfg}\n")
         if subprocess.run(["sed", "--version"], capture_output=True).returncode != 0:

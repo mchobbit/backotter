@@ -516,7 +516,8 @@ What the backup tool must do (not built: it comes with the backup tool):
 
 1. Run `bko-holt dump --luks-header-dir D`, D a new directory of its own,
    mode 0700, in RAM (dump's default, `/run/bko-holt/luks-headers`, is in
-   RAM too).  The dump names each file (`luks2-header-UUID.img`).
+   RAM too).  The dump names each file (`luks2-header-UUID.img`; another
+   container's with that UUID, a cloned disk's, `luks2-header-UUID-sdb3.img`).
 2. Back up those files in the same snapshot as the system's files, at
    `/.bko-holt/luks-headers/FILE` (`luksfetch::REPO_DIR` in bko-holt).
    Same snapshot: the headers and the layout are from one moment.  With a

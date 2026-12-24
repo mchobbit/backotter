@@ -1,6 +1,7 @@
 """og2-wt, the overlay and the leak guard (ottergrind2.md §4.1, §5.1)."""
 
 import os
+import re
 import subprocess
 import unittest
 
@@ -98,6 +99,28 @@ class Wt(og2test.Og2Case):
         got = W.push(rem, ["copland", "cage"], "/x/og2-wt")
         self.assertEqual(got, {"copland": (0, ""), "cage": (0, "")})
         self.assertEqual([c[1] for c in rem.calls], ["copland", "cage"])
+
+
+class TargetsLock(unittest.TestCase):
+    def test_the_inventory_step_needs_no_lock_and_no_dependency(self):
+        """og2-targets' Cargo.lock is not in git, so `og2 self-test` can't ask for it (--locked); it stays offline,
+        and pinned with nothing to pin: og2-targets has path dependencies alone, holt and rescue none."""
+        argv = og2test.load_cli().inventory_argv()
+        self.assertIn("--offline", argv)
+        self.assertNotIn("--locked", argv)
+        want = {"testvm/og2/targets": {"bko-holt": "holt", "bko-rescue": "rescue"}, "holt": {}, "rescue": {}}
+        for crate, deps in want.items():
+            d, got, sec = os.path.join(og2test.REPO, crate), {}, ""
+            with open(os.path.join(d, "Cargo.toml"), encoding="utf-8") as f:
+                for ln in (x.split("#")[0].strip() for x in f):
+                    if ln.startswith("["):
+                        sec = ln.strip("[]")
+                        self.assertNotRegex(sec, r"dependencies\.", crate)       # [dependencies.NAME]
+                    elif ln and sec.endswith("dependencies"):
+                        m = re.fullmatch(r'([\w-]+) = \{ path = "([^"]+)" \}', ln)
+                        self.assertTrue(m, f"{crate}: {ln}: not a path dependency alone")
+                        got[m.group(1)] = os.path.relpath(os.path.join(d, m.group(2)), og2test.REPO)
+            self.assertEqual(got, deps, crate)
 
 
 if __name__ == "__main__":

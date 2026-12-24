@@ -29,6 +29,54 @@ fn stderr(o: &Output) -> String {
     String::from_utf8(o.stderr.clone()).unwrap()
 }
 
+/// dump leaves no core file: its limit is 0, for it and its children.
+/// Looked at while it waits to write to a full socket.
+/// (Under testvm/holt-warm the hard limit is 0 already, which shows
+/// nothing: run the test binary from a login shell there to see it fail.)
+#[cfg(target_os = "linux")]
+#[test]
+fn dump_makes_no_core_file() {
+    use std::io::{ErrorKind, Read, Write};
+    let (mut into, mut from) = std::os::unix::net::UnixStream::pair().unwrap();
+    into.set_nonblocking(true).unwrap();
+    let mut full = 0;
+    loop {
+        match into.write(&[b' '; 4096]) {
+            Ok(n) => full += n,
+            Err(e) if e.kind() == ErrorKind::WouldBlock => break,
+            Err(e) => panic!("{e}"),
+        }
+    }
+    into.set_nonblocking(false).unwrap();
+    let t = Tree::new("cli-core");
+    t.debian13().disk("vda", "254:0", &vec![0u8; 1 << 20], 512);
+    let exe = std::env::var("BKO_HOLT_BIN").unwrap_or_else(|_| env!("CARGO_BIN_EXE_bko-holt").to_string());
+    let mut c = Command::new(exe)
+        .args(["dump", "--sysroot", t.root().to_str().unwrap()])
+        .stdout(std::os::fd::OwnedFd::from(into))
+        .stderr(std::process::Stdio::null())
+        .spawn()
+        .unwrap();
+    let core = || {
+        let l = std::fs::read_to_string(format!("/proc/{}/limits", c.id())).unwrap_or_default();
+        let l = l.lines().find(|l| l.starts_with("Max core file size"))?.to_string();
+        Some(l.split_whitespace().skip(4).take(2).collect::<Vec<_>>().join(" "))
+    };
+    let mut got = None;
+    for _ in 0..200 {
+        got = core();
+        if got.as_deref() == Some("0 0") {
+            break;
+        }
+        std::thread::sleep(std::time::Duration::from_millis(50));
+    }
+    let mut out = Vec::new();
+    from.read_to_end(&mut out).unwrap();
+    c.wait().unwrap();
+    assert_eq!(got.as_deref(), Some("0 0"));
+    assert!(out.len() > full, "it was still to write");
+}
+
 #[test]
 fn help_and_version() {
     for a in ["-h", "--help"] {

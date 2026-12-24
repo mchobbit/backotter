@@ -395,8 +395,9 @@ class HostCtx:
         return {"commit": None, "committed": False, "dirty": None, "copy": "unknown", "path": base}
 
     def source(self, base=None):
-        from . import keys
-        return keys.TreeSource(base or self.base)
+        """The tree's files, those of COMMIT_SCOPE too where gate.put_committed put them in a copy."""
+        from . import COMMIT_SCOPE, SCOPE, keys
+        return keys.TreeSource(base or self.base, scope=SCOPE + COMMIT_SCOPE)
 
     def facts(self, want=None):
         k = json.dumps(want or {}, sort_keys=True)

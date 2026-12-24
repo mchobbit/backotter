@@ -19,29 +19,41 @@ import re
 import subprocess
 import time
 
-from . import DEFAULT_HOSTS, HARD, canonical, gate_hosts, parse_utc, sha256_hex, utc_now
+from . import AUDIT_LEDGER, DEFAULT_HOSTS, HARD, HOLT_SPEC, canonical, gate_hosts, parse_utc, sha256_hex, utc_now
 from . import bko_git as default_bko_git
-from . import carry, copies, estimates, keys, words
+from . import carry, copies, estimates, evidence, keys, rustcode, words
 from . import hosts as hosts_table
 from . import facts as factsmod
+from .evidence import DECISIVE_KINDS, DECISIVE_VERDICTS
 
 STATUSES = ("due", "current", "canary-verified", "awaiting-canaries", "soft-stale", "carried",
             "class-pending", "to-class", "not-runnable")
-DECISIVE_KINDS = ("run", "carried", "class")
-DECISIVE_VERDICTS = ("PASS", "FAIL", "FLAKY-FAIL")
+# own_fail: the rules of rows no plan asked for (rows_holt.py, rows_stic.py), and SticTest2's and HoltTest2's known flakes
+BY_HAND = ("test1", "unplanned")
+# The rules that carry a cell, the strongest first: a row carried by several has the weakest's name
+CARRIES = ("carry:fingerprint", "carry:version-only", "carry:same-code", "carry:dfly-image", "carry:affected-v1", "carry:plan-diff",
+           "carry:rustic-panel")
+FLAKES = "testvm/test2/stic/flakes.json"
 WATCH_ROOTS = ("testvm", "stick", "holt")
 RAM_SIZE = "testvm/holttest1d/ram-size.sh"
 # ram-size.sh's GUEST[+VARIANT] (a name it refuses would fail the whole call)
-RAM_SIZE_NAME = re.compile(r"[A-Za-z0-9][A-Za-z0-9_.-]*([+](bigger|oneshot|degraded|smaller|fitbigger|nearfull|refuse|img|reformat-[a-z0-9]+))?\Z")
+RAM_SIZE_NAME = re.compile(r"[A-Za-z0-9][A-Za-z0-9_.-]*([+](bigger|oneshot|degraded|smaller|fitbigger|nearfull|refuse|img|rescue|json|reformat-[a-z0-9]+))?\Z")
 # The gate layers when the gate spec is missing: the per-host loops on gate_hosts() (the default hosts).
-GATE_FALLBACK = (("holt", "fork:restic", "fork:rustic_core", "fork:rustic", "fork-root:restic", "bin:abi",
-                  "bin:static", "bin:version")
+GATE_FALLBACK = (("holt", "rescue", "holt-root", "fork:restic", "fork:rustic_core", "fork:rustic",
+                  "fork-root:restic", "fork-root:rustic_core", "fork-race:restic", "bin:abi", "bin:static",
+                  "bin:version")
                  + tuple(f"loop:{n}@{h}" for n in ("linux", "sparse") for h in gate_hosts()) + ("selftest",))
 _HEX40 = re.compile(r"\b[0-9a-f]{40}\b")
 # The guests Test2 leaves out for now (testvm/test2/README.md, Holds): {"v": 1, "guests":
 # {GUEST: REASON}}.  Every cell that boots a held guest is not runnable (Planner.held_why).
 HOLDS = "testvm/test2/holds.json"
 _HOLD_NAME = re.compile(r"[a-z0-9][a-z0-9_.-]*\Z")
+# The day an image was built, in its file's name (make-img.sh's and make-img-bsd.sh's dev.YYYYMMDD.COMMIT)
+IMAGE_DAY = re.compile(r"-dev\.(\d{8})\.")
+RESCUE_GAP = "untested at its digest"   # what the plan, an image's row and the report say of such a bko-rescue
+# The HoltTest2 variants with bko-holt files of their own that make them due (classes.json holt.VARIANT.protocol),
+# and what those are.
+PROTOCOL = {"json": "bko-holt's --json code"}
 
 
 class PlanError(Exception):
@@ -118,6 +130,40 @@ def arch_block_names(classes):
     return out
 
 
+_img_round = []
+
+
+def img_round():
+    """stick/img_round.py, beside this t2, as a module: its rescue_check says which bko-holt and
+    bko-rescue an image round puts on an image together."""
+    if not _img_round:
+        path = os.path.join(os.path.dirname(os.path.abspath(__file__)), "..", "..", "..", "stick", "img_round.py")
+        spec = importlib.util.spec_from_file_location("t2_img_round", os.path.realpath(path))
+        mod = importlib.util.module_from_spec(spec)
+        spec.loader.exec_module(mod)
+        _img_round.append(mod)
+    return _img_round[0]
+
+
+def rescue_refresh(commit, plats=""):
+    """How rescue-bin gets COMMIT's bko-rescue: the build too, which img-refresh-rescue.sh only copies."""
+    return (f"build bko-rescue from {commit}, build-holt.sh with HOLT_CRATE=rescue, then stick/img-refresh-rescue.sh {commit}{plats}:"
+            ' docs/design/rescue-tui.md, "The first image round after this", steps 4 and 5')
+
+
+def image_day(im):
+    """The day (YYYYMMDD) in the file name of image IM (facts.images's), or None."""
+    m = IMAGE_DAY.search((im.get("test") or {}).get("name") or (im.get("release") or {}).get("name") or "")
+    return m.group(1) if m else None
+
+
+def ran_build(r, plat, hexd):
+    """Whether holt row R's PLAT/bko-holt was the build HEXD, by the sha256 it records; True when it
+    records none, or was carried (it speaks for a code it never ran)."""
+    used = (((r.get("meta") or {}).get("holt") or {}).get("sha256") or {}).get(plat)
+    return r.get("kind") != "run" or not used or used == hexd
+
+
 def load_drive(checkout):
     """testvm/stictest1/drive.py of the checkout, as a module (P4 keeps all_guests,
     load_specs, simulate and readme_estimates)."""
@@ -171,7 +217,7 @@ class Ctx:
     ledger         the merged rows, ordered by (t, id)
     copy_preview   {"id", "dirty", "commit"} of the copy a run would make
     options        universe [cells] (test only), classes (dict), bko_git, now (epoch), pulled
-                   {host: {t, rows, stale}}, running {cell: run} ("+img": every +img cell's), running_skip
+                   {host: {t, rows, stale}}, running {cell: run} ("+img": every +img and +rescue cell's), running_skip
                    (those cells not-runnable: a holt run's own plan), inputs_fn(cell, host, opts) for
                    tests, heads {repo: commit}, drive (module), plandiff (module), last_sweep (sweep.json's),
                    extra_due (cells or {cell: why}, rule canary:carried), identity_bad {guest: why}
@@ -209,7 +255,9 @@ class Ctx:
     @property
     def src(self):
         if self._src is None:
-            self._src = self.options.get("src") or keys.TreeSource(self.checkout)
+            # (rescue/ is the copies' commit's: CheckoutSource)
+            self._src = self.options.get("src") or keys.CheckoutSource(
+                self.checkout, self.copy_preview.get("commit") or self.head or "HEAD")
         return self._src
 
     @property
@@ -277,13 +325,22 @@ class PlanCell:
         self.placed = None             # the host the estimate placed it on
         self.refused = False           # not-runnable and the word's exit says so: an image a binary keeps from
                                        # running, a named image that can't run, a bare update's stale --try
-        self.binaries = None           # img: {NAME: {state, digest, why, canary}} (real, carried, carried-other, none)
+        self.binaries = None           # img: {NAME: {state, digest, why, canary}} (real, carried, carried-other, none;
+                                       # bko-rescue's untested, its gap, and hosts, {host: its image's}, where the
+                                       # hosts' images differ: Planner.judge_rescue)
         self.fp_carry = False          # its guest change is only the fingerprint's transition (not serialized)
+        self.vouchers = []             # carried or class-pending: what stands for its changes, evidence.Voucher (not serialized)
+        self.shown = None              # to-class: FAIL, where report.shown calls its row that and not TO-CLASS
 
     @property
     def key(self):
         vals = set(self.keys.values())
         return vals.pop() if len(vals) == 1 else None
+
+    @property
+    def own_host(self):
+        """The host it must run on though others may have it too (Planner.run_at: a SticTest guest's), or None."""
+        return self.host if self.host != "any" and len(self.keys) > 1 else None
 
     def to_json(self):
         out = dict(cell=self.cell, status=self.status, rule=self.rule, reasons=list(self.reasons), host=self.host,
@@ -294,6 +351,8 @@ class PlanCell:
             out["refused"] = True
         if self.binaries:
             out["binaries"] = self.binaries
+        if self.shown:
+            out["shown"] = self.shown
         return out
 
 
@@ -305,9 +364,11 @@ class Plan:
         self.notes = []
         self.header = {}
         self.classes = []       # [{class, rep, members}]
+        self.first = {}         # holt: {cell: why its FAIL stops the rest, or None}: Planner.first_wave
         self.unmapped = []
         self.set = None         # the binaries' set: {name, dir, pending, round}
         self.options = {}       # what resume needs back: extra_due, identity_bad, gate_fresh
+        self.now = {}           # {cell: Planner.now's} of what the derived rows ask about (not serialized)
         self.made = utc_now()
 
     def by_status(self, status):
@@ -328,6 +389,8 @@ class Plan:
                    unmapped=self.unmapped, cells=[c.to_json() for c in self.cells])
         if self.options:
             out["options"] = self.options
+        if self.first:      # (a resume may still have the queue to write)
+            out["first"] = self.first
         return out
 
     def render(self):
@@ -343,6 +406,23 @@ def pass_like(r):
 
 def row_t(r):
     return r.get("t") or ""
+
+
+def own_fail(r, name, flakes):
+    """Whether R, a valid and committed row of guest NAME, is a FAIL of its own run that counts at any key: not one that
+    only waits to be classed, a known flake, or a run by hand (HoltTest1, SticTest1), which may have had any settings.
+    A known flake is one that SticTest2 marked, or that its own rule (rows_stic.known_flake) finds in FLAKES, the
+    flakes file as it is now: with no other fault beside it."""
+    from . import rows_stic
+    x = r.get("extra") or {}
+    return r.get("kind") == "run" and r.get("verdict") in ("FAIL", "FLAKY-FAIL") and r.get("rule") not in BY_HAND \
+        and not x.get("to_class_only") and not x.get("flake") \
+        and not rows_stic.known_flake(flakes if isinstance(flakes, list) else [], name, r.get("fails") or [])
+
+
+def moved_of(diffs, binary=None):
+    """{(group, name): (old, new)} of DIFFS [(group, name, old, new)]; with BINARY that one's alone (its #digest too)."""
+    return {(g, n): (a, b) for g, n, a, b in diffs if binary is None or g == "bin" and n.split("#")[0] == binary}
 
 
 def needs_set(r):
@@ -434,6 +514,16 @@ def globmatch(path, patterns):
 
 # --- the planner ---------------------------------------------------------------------------
 
+class Silent(dict):
+    """The facts of a host that tells nothing of itself: every part of its probe is there and failed."""
+
+    def __contains__(self, part):
+        return True
+
+    def __missing__(self, part):
+        return None
+
+
 class View:
     """One cell while it is being planned."""
 
@@ -452,9 +542,13 @@ class View:
         self.allrows = []          # every row of the cell, newest first
         self.P = None
         self.G, self.D = set(), []
-        self.change_set = None
+        self.free = False          # placed as if nothing held its guest (Planner.now)
         self.rescuer_names = []
         self.plan_stages = None
+        self.fp = {}               # its guest change that is only the fingerprint's: {(group, name): (old, new)}
+        self.uncut = None          # its keys on every host that may run it, once run_at has cut them
+        self.unfit = False         # +rescue: no image round ships the two binaries it would test (why_not says why)
+        self.behind = None         # +rescue: (what rescue/ has that rescue-bin hasn't, why the cell doesn't run or None)
 
 
 # The gate's layers run amd64 binaries and guests (cmp-bin, run-all.sh's guests, the forks'
@@ -469,7 +563,8 @@ class Planner:
         self.cls = ctx.classes
         self.policy = self.cls.get("policy", {})
         self.plan = Plan(word, self.fam)
-        self.plan.options = {k: ctx.options[k] for k in ("extra_due", "identity_bad", "gate_fresh") if ctx.options.get(k)}
+        self.plan.options = {k: ctx.options[k] for k in ("extra_due", "identity_bad", "gate_fresh", "cell_hosts")
+                             if ctx.options.get(k)}
         self.notes = self.plan.notes
         self.carry = ctx.options.get("carry") or carry.ArchiverCarry(ctx.checkout, ctx.bko_git)
         self.plandiff = ctx.options.get("plandiff", optional_module("plandiff"))
@@ -479,17 +574,27 @@ class Planner:
                 by.setdefault(r["cell"], []).append(r)
         self.rows_by_cell = by
         self.rows_by_id = {r.get("id"): r for rs in by.values() for r in rs}
-        self._valid = {}
+        self.valid = evidence.counting(ctx)
+        self.ev = evidence.Evidence(by, self.valid, lambda c, r: own_fail(r, keys.Cell(c).name, ctx.specs.json(FLAKES)[0]),
+                                    lambda c: c.split(":", 1)[0] in evidence.OWN_FAILS or bool(self.class_rows(self.view(c))),
+                                    self.now)
         self._views = {}
+        self._rest = {}
         self._named = None
         self._unmapped = {}
         self._golden = {}
+        self._unshipped = {}
+        self._crate = None
         self._changed = {}
         self._wt = {}
         self._gate_holt = None
+        self._gate_holt_keys = {}
         self._binrows = None
         self._holt_codes = {}
         self._tree_holt_code = None
+        self._holt_from = None
+        self._unfit = {}
+        self._behind = {}
         self._estimator = None
         self.heads = ctx.options.get("heads")
         self.opts = {}
@@ -512,22 +617,6 @@ class Planner:
         if k not in self._wt:
             self._wt[k] = self.ctx.git.names(self.ctx.head, None, roots)
         return self._wt[k]
-
-    # --- rows ---
-
-    def committed(self, r):
-        """The committed rule (contract 1.5.6), P1's copies.committed_ok."""
-        if r.get("committed") is True:
-            return True
-        if not isinstance(r.get("dirty"), dict):
-            return False
-        return copies.committed_ok(r, self.ctx.head_sha256)
-
-    def valid(self, r):
-        k = r.get("id"), r.get("c")
-        if k not in self._valid:
-            self._valid[k] = (r.get("valid") is True, r.get("valid") is True and self.committed(r))
-        return self._valid[k]
 
     # --- the binaries' set ---
 
@@ -638,9 +727,42 @@ class Planner:
                                  "pending": self.pending, "heads": heads}
                 self.notes.append(f"the fork heads' round isn't built: round{rid} would be built "
                                   f"(stick/build-round.sh, release profiles)")
+        if self.plan.set.get("round"):
+            self.one_build(reach)
         self.opts = {"set": self.set_name}
         if self.pending:
             self.opts["pending"] = self.pending
+
+    def one_build(self, hosts):
+        """PlanError unless the round is one build on HOSTS.  A name built again reaches some hosts
+        and not others: 26 of the 65 cells of a SticTest2 rel17 (t2s-20261209T0527-113a) ran the
+        older build and passed.  What counts is a binary that two hosts hold with two sums, on each
+        host its own architecture's: arm64 added on some hosts only is no other build."""
+        got = {}
+        for h in hosts:
+            arm = hosts_table.host_arch(h) == "arm64"
+            for n, x in (((self.ctx.facts[h].get("sets") or {}).get(self.set_name) or {}).get("sums") or {}).items():
+                if n.endswith(("/restic-bko", "/rustic-bko")) and n.partition("/")[0].endswith("-arm64") == arm:
+                    got.setdefault(n, {})[h] = x
+        odd = sorted(n for n, by in got.items() if len(set(by.values())) > 1)
+        if not odd:
+            return
+        builds = {}         # {its sums of the ones that differ: [hosts]}
+        for h in hosts:
+            if any(h in got[n] for n in odd):
+                builds.setdefault(tuple(got[n].get(h) for n in odd), []).append(h)
+
+        def commits(h):
+            c = {}
+            for n in odd:
+                for r, x in bin_commits(self.ctx.facts[h]["sets"][self.set_name], n).items():
+                    c.setdefault(r, set()).add(x[:7])
+            return ", ".join(f"{r} {'/'.join(sorted(c[r]))}" for r in ("restic", "rustic", "rustic_core") if r in c) or "no commits named"
+        rnd = self.plan.set["round"]
+        raise PlanError(f"round {rnd} isn't one build on the hosts in use: "
+                        + "; ".join(f"{', '.join(hs)}: {commits(hs[0])}" for hs in builds.values())
+                        + f" (binaries that differ: {len(odd)}, {odd[0]} first).  Name the hosts of one of them (--hosts), or copy "
+                        f"it over the other (stick/build-round.sh --dist-only --replace --hosts FROM --dist-hosts TO {rnd})")
 
     # --- the universe ---
 
@@ -671,6 +793,8 @@ class Planner:
             src = [g for f in h["families"].values() for g in f] + list(h.get("no_family", []))
             cells = [f"holt:{g}" for g in sorted(set(src)) if self.ctx.arch_ok(g)]
             for v, gs in h["variants"].items():
+                if v in ("rescue", "json") and self.w.sweep and not (h.get(v) or {}).get("in_sweep"):
+                    continue
                 cells += [f"holt:{g}+{v}" for g in gs]
             if self.img_asked(u):
                 cells += self.img_cells()
@@ -690,6 +814,7 @@ class Planner:
                     cells += [f"gate:{n}@{h}" for h in gate_hosts(self.ctx.hosts)]
                 else:
                     cells.append(f"gate:{n}")
+        self.whole = cells      # (before a cut)
         if u:
             want = set(u)
             unknown = sorted(want - set(cells))
@@ -747,27 +872,24 @@ class Planner:
 
     # --- per cell ---
 
-    def view(self, cell):
-        if cell in self._views:
-            return self._views[cell]
+    def view(self, cell, free=False):
+        """CELL's View; FREE: as it would be if its guest weren't held and hadn't failed its identity check."""
+        if (cell, free) in self._views:
+            return self._views[cell, free]
         v = View(cell, self.fam if cell.startswith(self.fam + ":") else cell.split(":", 1)[0])
-        self._views[cell] = v
+        self._views[cell, free], v.free = v, free
         allrows = sorted(self.rows_by_cell.get(cell, ()), key=lambda r: (row_t(r), r.get("id", "")), reverse=True)
         v.allrows = allrows
-        cleared = set()     # keys with an uncommitted PASS newer than the rows still to come
-        for r in allrows:
-            if v.family == "guest" and (r.get("extra") or {}).get("merged"):
-                continue    # a merged update's row is no PASS: the merged image hasn't booted yet
-            ok_flag, ok = self.valid(r)
-            if ok:
-                v.rows.append(r)
-            elif ok_flag and pass_like(r):
-                v.unc.append(r)
-                cleared.add(r.get("key"))
-            elif ok_flag and r.get("verdict") in ("FAIL", "FLAKY-FAIL") and r.get("key") not in cleared:
-                v.rows.append(r)    # the committed rule says what counts as a PASS; a FAIL at K is a FAIL
+        v.rows, v.unc = self.ev.rows(cell)      # (what counts: the committed rule, contract 1.5.6)
         v.P = next((r for r in v.rows if pass_like(r)), None)
         self.place(v)
+        only = (self.ctx.options.get("cell_hosts") or {}).get(cell)
+        if only is not None and v.hosts:        # (an image's panel, on the hosts with the image that was booted: img.py)
+            v.hosts = [h for h in v.hosts if h in only]
+            if not v.hosts:
+                v.why_not = f"it runs on {', '.join(only)} only, where it can't"
+            elif len(v.hosts) == 1:
+                v.pc.host = v.hosts[0]
         v.pc.inp = v.inp
         for h in v.hosts:
             res = self.resolve(v, h)
@@ -784,7 +906,21 @@ class Planner:
             v.pc.differ = sorted({f"{g}:{n}" for g, n, x, y in keys.diff_inputs(a, b) if g in HARD})[:20]
         return v
 
+    def now(self, cell):
+        """What evidence.Evidence asks of CELL's keys: ({host: K} on the hosts of the run that can run it, its guest held or
+        not; {host: its inputs} on those that can't, and at None on one that tells nothing of itself, where all that has a
+        value comes from the checkout).  Which rescuer a host lacks isn't told."""
+        v = self.view(cell)
+        if not v.res:
+            v = self.view(cell, free=True)
+        if cell not in self._rest:
+            rest = {h: self.resolve(View(cell, v.family), h) for h in (None, *(h for h in self.ctx.facts if h not in v.res))}
+            self._rest[cell] = {h: dict(r.inputs, rescuer={"": "missing"}) if h else r.inputs for h, r in rest.items() if r is not None}
+        return self.all_keys(v), self._rest[cell]
+
     def facts(self, h):
+        if h is None:
+            return Silent()
         if h == "mac":
             return {}
         f = self.ctx.facts.get(h)
@@ -815,11 +951,11 @@ class Planner:
     def place(self, v):
         """The hosts that may run the cell (pins, R17's UEFI rescuer) and, if none, why."""
         reach = [h for h in self.ctx.hosts if h in self.ctx.facts]
-        held = self.held_why(v)
+        held = None if v.free else self.held_why(v)
         if held:
             v.why_not = held
             return
-        bad = (self.ctx.options.get("identity_bad") or {}).get(v.name)
+        bad = None if v.free else (self.ctx.options.get("identity_bad") or {}).get(v.name)
         if bad is not None and v.family in ("stic", "holt"):
             v.why_not = f"its guest's identity failed: {bad}"
             return
@@ -870,9 +1006,9 @@ class Planner:
             else:
                 v.hosts = list(reach)
             self.fit_capabilities(v)
-            if v.variant == "img":
+            if v.variant in ("img", "rescue"):
                 if not v.why_not:
-                    self.place_img_panel(v)
+                    (self.place_img_panel if v.variant == "img" else self.place_rescue)(v)
             elif self.holt_uefi(v.name) and v.hosts and hosts_table.guest_arch(v.name) == "amd64":
                 with_u = [h for h in v.hosts if self.has_uefi_rescuer(h)]
                 if with_u:
@@ -996,8 +1132,8 @@ class Planner:
         """What of HoltTest's host inputs (facts' caps) holt cell V needs on H: the BIOS
         rescuer (a Linux source, a UEFI one too: ht1.sh refuses a rebuild without it before it
         picks rescuer-uefi.qcow2, as ht1-queue.sh's cant_why; an offline one) and bin/'s debs
-        (a Linux source).  None for +img (the image is both) and the BSDs."""
-        if v.family != "holt" or v.variant == "img":
+        (a Linux source).  None for +img and +rescue (the image is both) and the BSDs."""
+        if v.family != "holt" or v.variant in ("img", "rescue"):
             return []
         sf = self.ctx.specs.get("holt")
         try:
@@ -1017,8 +1153,9 @@ class Planner:
     def holt_files(self, v):
         """The rescuer images holt cell V's own spec entry names beside its kind's, which ht1.sh
         refuses to start without (exit 2) and no run makes: an amd64 Linux source's
-        (pclinuxos-bios: rescuer-uefi.qcow2).  None for +img, whose rescuer the image replaces, the
-        BSDs, whose copies ht1-bsd.sh makes (holt_prep), or an offline or arm64 source (holt_inputs)."""
+        (pclinuxos-bios: rescuer-uefi.qcow2).  None for +img and +rescue, whose rescuer the image
+        replaces, the BSDs, whose copies ht1-bsd.sh makes (holt_prep), or an offline or arm64
+        source (holt_inputs)."""
         if v.family != "holt" or hosts_table.guest_arch(v.name) != "amd64":
             return []
         sf = self.ctx.specs.get("holt")
@@ -1291,7 +1428,7 @@ class Planner:
         """holt_need on H as H's runner reserves it: on a host whose holt_disk_mode is on (the
         host table), a cell over H's RAM-disk ceiling (its D) runs on /bkoscratch there
         (ht1-queue.sh's DISK_OVER: --reserve 0 M), so only its memory is held to the ceiling.
-        Not a +img cell: ht1.sh runs +img only in the RAM disk, so its D stays held to the ceiling.
+        Not a +img or +rescue cell: ht1.sh runs them only in the RAM disk, so its D stays held to the ceiling.
         A host whose scratch_mode is overflow or ssd (RAM first, the SSD for overflow, 2026-11-23)
         does the same, under cmp-run.sh --reserve-ssd D M, and so only with room for the cell's D
         on its SSD (the facts' free space of /bkoscratch above the host's ssd_floor_gib; unknown:
@@ -1303,7 +1440,7 @@ class Planner:
         with no SSD slot is ram, with no RAM slot ssd.  How many jobs run at once is holt_jobs,
         whatever the slots (the estimate's packing, estimates.pack)."""
         n = self.holt_need(v, h)
-        if n is None or v.variant == "img":
+        if n is None or v.variant in ("img", "rescue"):
             return n
         lim = hosts_table.limits(h)
         mode = hosts_table.holt_scratch(h)
@@ -1374,6 +1511,166 @@ class Planner:
         if e.get("blocked"):
             v.hosts, v.why_not = [], f"blocked: {e['blocked']}"
             return
+        self.place_pinned(v, plat)
+
+    def place_rescue(self, v):
+        """A +rescue cell goes to the hosts with its platform's image whose rescue-bin has the
+        platform's bko-rescue, the one the run puts on it, and one an image round would ship with
+        this run's bko-holt (rescue_unfit).  Where rescue/ has changed since that bko-rescue, the
+        cell and a note say so, and it doesn't run where that could tell nothing new (rescue_spent)."""
+        plat = self.spec_plat(v.name)
+        self.place_pinned(v, plat)
+        have = [h for h in v.hosts if self.rescue_bin_of(h, plat)]
+        fit = [h for h in have if not self.rescue_unfit(h, plat)]
+        if v.hosts and not have:
+            v.why_not = (f"no rescue-bin/{plat}/bko-rescue on {', '.join(v.hosts)}: the next image's comes from there"
+                         f" ({rescue_refresh('COMMIT', ' ' + plat)})")
+        elif have and not fit:
+            v.unfit, v.why_not = True, self.rescue_unfit(have[0], plat)
+        elif len(fit) < len(v.hosts):
+            v.pc.reasons_extra = list(getattr(v.pc, "reasons_extra", None) or []) + [
+                f"only {', '.join(fit)} have rescue-bin/{plat}/bko-rescue" +
+                (", one that goes with this bko-holt" if len(fit) < len(have) else "")]
+        old = {h: x for h, x in ((h, self.rescue_behind(h, plat)) for h in fit) if x}
+        spent = {h: x for h, x in ((h, self.rescue_spent(v.cell, h, plat)) for h in old) if x}
+        v.hosts = [h for h in fit if h not in spent]
+        if old and not v.hosts:
+            v.behind = old[fit[0]], spent[fit[0]]
+            v.why_not = f"refresh rescue-bin first ({rescue_refresh(self.ctx.head)}): {v.behind[0]}; {v.behind[1]}"
+        elif v.hosts and all(h in old for h in v.hosts):
+            v.behind = old[v.hosts[0]], None
+            v.pc.reasons_extra = list(getattr(v.pc, "reasons_extra", None) or []) + [f"{v.behind[0]}: refresh rescue-bin to test that"]
+
+    def rescue_bin_of(self, h, plat):
+        """The sha256 of PLAT's bko-rescue in host H's rescue-bin (the next image's), or None."""
+        return (((self.ctx.facts.get(h) or {}).get("rescue_bin") or {}).get("sums") or {}).get(plat)
+
+    def holt_from(self):
+        """The commit this checkout's holt code is from, the oldest a round's holt-bin could name for
+        it; None when it's no commit's (holt/ is uncommitted, or a --holt-bin set is tested)."""
+        if self._holt_from is None:
+            self._holt_from = ""    # (by CODE, which a run's re-plan has as its first plan had it: ctx.src)
+            if not self.opts.get("holt_sha256") and self.holt_code_at(self.ctx.head) == self.tree_holt_code():
+                # (carry.holt_code_paths' paths)
+                self._holt_from = self.ctx.git.run("log", "-1", "--format=%H", self.ctx.head, "--", "holt", ":(exclude)holt/target",
+                                                   ":(exclude)holt/tests", ":(exclude,glob)holt/**/*.md").stdout.decode().strip()
+        return self._holt_from or None
+
+    def rescue_unfit(self, h, plat):
+        """Why no image round would ship host H's rescue-bin's bko-rescue with this run's bko-holt, as
+        img_round.py's rescue_check has it (bko-holt's commit is bko-rescue's or an ancestor of it),
+        or None.  Of two that never ship together a PASS says nothing, and a FAIL (an older bko-rescue
+        doesn't know what a newer bko-holt says) would refuse the images that carry this bko-rescue
+        with the bko-holt it was made for."""
+        rc = (((self.ctx.facts.get(h) or {}).get("rescue_bin") or {}).get("commits") or {}).get(plat)
+        if rc not in self._unfit:
+            self._unfit[rc] = self._rescue_unfit(rc)
+        return self._unfit[rc]
+
+    def _rescue_unfit(self, rc):
+        git, head, hc, rnd = self.ctx.git, self.ctx.head, self.holt_from(), img_round()
+        if hc and rc and git.rev(rc) and not carry.holt_code_paths(git.names(rc, head, ("holt",))):
+            return None         # (the code both were made from, whatever changed and was taken back between)
+
+        def ancestor(a, b):
+            return rnd.is_ancestor(a, b, self.ctx.checkout)
+        why = rnd.rescue_check({"P": {"holt": hc, "holt_bin": True, "rescue": rc, "rescue_bin": True}}, ["P"], ancestor)[0].get("P")
+        if not why:
+            return None
+        do = f"refresh rescue-bin first ({rescue_refresh(head if hc else 'COMMIT')})"
+        if hc and rc and ancestor(rc, hc) is True:
+            return f"{do}: its bko-rescue is {rc[:9]}'s, this bko-holt {hc[:9]}'s, and no image round ships an older bko-rescue"
+        if not hc and not self.opts.get("holt_sha256"):
+            return f"commit holt/ and {do}: this bko-holt is no commit's, so no image round ships it"
+        return f"no image round ships rescue-bin's bko-rescue with this bko-holt: {why}"
+
+    def rescue_behind(self, h, plat):
+        """What HEAD has of bko-rescue's program and host H's rescue-bin's bko-rescue hasn't, in words, or
+        None: nothing but comments, test code and version lines, or a bko-rescue newer than HEAD.  (A round
+        may ship it all the same: rescue_check asks only what bko-holt it goes with.)"""
+        return self._rescue_behind((((self.ctx.facts.get(h) or {}).get("rescue_bin") or {}).get("commits") or {}).get(plat))
+
+    def _rescue_behind(self, rc):
+        git, head = self.ctx.git, self.ctx.head
+        if rc not in self._behind:
+            self._behind[rc] = None
+            if rc and git.rev(rc):
+                def crate(rev):
+                    src = keys.GitSource(self.ctx.checkout, rev, scope=keys.RESCUE_SCOPE)
+                    return rustcode.Crate(src.files(), src.read, "rescue/", keys.RESCUE_SCOPE[1:])
+                paths = keys.rescue_code_paths(git.names(rc, head, keys.RESCUE_SCOPE))
+                same = rustcode.unshipped(crate(rc), crate(head), paths) if paths else {}
+                paths = [p for p in paths if p not in same]
+                if not carry.version_only_files(paths, lambda p: git.show(rc, p), lambda p: git.show(head, p))[0]:
+                    n = int(git.run("rev-list", "--count", f"{rc}..{head}", "--", *paths).stdout)
+                    if n:
+                        self._behind[rc] = (f"rescue-bin's bko-rescue is {rc[:9]}'s, and rescue/ has changed since "
+                                            f"({n} commit{'s' if n > 1 else ''}: {', '.join(paths[:3])}{' ...' if len(paths) > 3 else ''})")
+        return self._behind[rc]
+
+    def rescue_spent(self, cell, h, plat):
+        """Why +rescue CELL can tell nothing new of host H's rescue-bin's bko-rescue, which rescue/ has moved on
+        from (rescue_behind), or None: its newest run of just what it would run now failed (a FAIL that the
+        harness, the judge, the guest or the image may have caused, changed since, another run can answer), or
+        what drives it has changed since too (rescue_moved)."""
+        v, hexd = View(cell, "holt"), self.rescue_bin_of(h, plat)
+        res, made = self.resolve(v, h), {f"rescuer/{n}" for n in self.holt_prep(v.name)}
+
+        def differ(r, now):
+            return {n for g, n, a, b in self.name_diffs(r["inputs"], now.inputs, [g for g in HARD if g != "bin"])} if now else set()
+
+        def as_now(r):      # (each host makes its own of the one-time rescuers: one is held to the disk of the host that ran)
+            return res is not None and r["inputs"]["bin"].get(f"{plat}/bko-holt") == "code:" + self.tree_holt_code() \
+                and not differ(r, res) - made and not differ(r, self.resolve(v, r.get("host"))) & made
+        last = next((r for r in self.rescue_runs(cell, plat, hexd) if pass_like(r) or as_now(r)), None)
+        if last and last.get("verdict") == "FAIL" and self.own_fail(v, last):
+            return f"its newest run of these two binaries, with all else as it is now, is a FAIL ({last.get('id')})"
+        return self.rescue_moved(cell, plat, hexd, self.ctx.facts[h]["rescue_bin"]["commits"][plat])
+
+    def rescue_runs(self, cell, plat, hexd):
+        """+rescue CELL's runs of the bko-rescue whose sha256 is HEXD, newest first."""
+        return [r for r in (self.bin_rows().get(("holt", f"{plat}/bko-rescue", f"sha256:{hexd}")) or {}).get(cell) or ()
+                if r.get("kind") == "run"]
+
+    def rescue_moved(self, cell, plat, hexd, rc):
+        """Why +rescue CELL's run of the bko-rescue HEXD, which is commit RC's, would pair it with what it wasn't
+        made for, or None: what drives bko-rescue in the run (the files its entry has and the +img cell's hasn't:
+        the launcher, the driver) has changed since RC, and its newest run was no PASS with them as they are."""
+        sf, name, rows = self.ctx.specs.get("holt"), keys.Cell(cell).name, self.rescue_runs(cell, plat, hexd)
+        own, img = (keys._list(sf.entry(name, x).get("harness")) for x in ("rescue", "img"))
+        moved = sorted(self.changed_paths(rc, {}, [p for p in own if p not in img]))
+        now = {p: f"sha256:{self.ctx.src.sha256(p)}" for p in moved}
+        was = rows[0] if rows else None
+        if not moved or was and pass_like(was) and now.items() <= ((was.get("inputs") or {}).get("harness") or {}).items():
+            return None
+        return f"{', '.join(moved)} changed since too, and a run would pair {'them' if len(moved) > 1 else 'it'} with the old bko-rescue"
+
+    def rescue_notes(self, views):
+        """The plan's and the report's notes of what the +rescue cells leave untested, however long rescue-bin
+        stays behind: those rescue_unfit keeps from running, and what rescue/ has that rescue-bin hasn't."""
+        by, behind = {}, {}
+        for v in views:
+            if v.unfit:
+                by.setdefault(v.why_not, []).append(v.cell)
+            elif v.behind:
+                behind.setdefault(v.behind[0], {}).setdefault(v.behind[1], []).append(v.cell)
+        for why, cells in by.items():
+            self.notes.append(f"bko-rescue not tested with this bko-holt: {', '.join(cells)} not run ({why})")
+        for what, whys in behind.items():
+            self.notes.append(f"bko-rescue not tested as rescue/ has it now ({what}): " + "; ".join(
+                f"{', '.join(cells)} " + (f"not run ({why})" if why else "on the older one") for why, cells in whys.items()) +
+                f"; to test it, {rescue_refresh(self.ctx.head)}")
+
+    def spec_plat(self, guest):
+        """The platform of holt source GUEST (holt/spec.json's plat; linux without one)."""
+        sf = self.ctx.specs.get("holt")
+        try:
+            return (sf.entry(guest).get("plat") if sf is not None else None) or "linux"
+        except KeyError:
+            return "linux"
+
+    def place_pinned(self, v, plat):
+        """Cell V boots PLAT's pinned rescue image: the hosts with a current one, their pin's binaries the image's."""
         why = self.image_round_why(v.hosts)
         if why:
             v.hosts, v.why_not = [], why
@@ -1560,6 +1857,7 @@ class Planner:
         return f" ({', '.join(mv)})" if mv else ""
 
     def classify(self, v):
+        from . import report
         pc = v.pc
         pc.reasons = list(getattr(pc, "reasons_extra", []))
         fresh = self.fresh.get(v.cell)
@@ -1577,30 +1875,29 @@ class Planner:
             self.explain_current(v)
             return
         ks = set(pc.keys.values())
-        at_k = [r for r in v.rows if r.get("key") in ks and r.get("kind") in DECISIVE_KINDS
-                and r.get("verdict") in DECISIVE_VERDICTS]
+        at_k, failing = self.ev.standing(v.cell, pc.keys)
         if at_k:
             top = at_k[0]
-            failing = []
-            for k in sorted(ks):    # R4 is per key: a newer PASS at the other host's key doesn't answer a FAIL at this one's
-                here = next((r for r in at_k if r.get("key") == k), None)
-                if here is not None and here.get("verdict") in ("FAIL", "FLAKY-FAIL"):
-                    failing.append(here)
             if failing:             # to-class only when every failing key is: a real FAIL at one key still reruns
-                top = next((r for r in failing if not (r.get("extra") or {}).get("to_class_only")), failing[0])
-            if v.family == "img" and self.panel_owed(v, at_k, ks):
+                top = min(failing, key=lambda r: (bool((r.get("extra") or {}).get("to_class_only")),
+                                                  report.shown(r) == report.TO_CLASS))
+            # (a boot that failed on one host is boot-tested again before another one's panel runs)
+            if v.family == "img" and all(self.panel_failed(r) for r in failing) and self.panel_owed(v, at_k, ks):
                 return
             if top.get("verdict") in ("FAIL", "FLAKY-FAIL"):
                 if (top.get("extra") or {}).get("to_class_only"):
                     pc.status, pc.rule = "to-class", None
-                    pc.reasons.append(f"to be classed: {top.get('id')} (t2 guest-lines {top.get('run')}, "
-                                      "or a guest/limits.json entry)")
+                    if report.shown(top) != report.TO_CLASS:    # a standing fault, or a real FAIL's rerun
+                        pc.shown = report.shown(top)
+                    pc.reasons.append(f"{pc.shown + ', ' if pc.shown else ''}to be classed: {top.get('id')} "
+                                      f"(t2 guest-lines {top.get('run')}, or a guest/limits.json entry)")
                     return
                 pc.status, pc.rule = "due", "failed"
                 pc.reasons.append(f"{top.get('verdict')} at this key: {top.get('id')} ({(top.get('t') or '')[:10]})")
                 if any(pass_like(r) and r.get("key") == top.get("key") for r in at_k):
                     pc.reasons.append("verdict changed at an unchanged key")
                     self.verdict_changed.append(v.cell)
+                self.run_at(v, {r.get("key") for r in failing})
                 return
             if v.family in ("guest", "img"):
                 lacking = [h for h, k in pc.keys.items()
@@ -1610,18 +1907,18 @@ class Planner:
                     pc.host = lacking[0]
                     self.changed(v, lacking[0])
                     return
+            if self.unmapped_for(v, top):       # (its class may have had a newer PASS, run with those files)
+                top = self.class_pass(v) or top
             self.at_pass(v, top)
             return
-        # R4 at the last PASS's own key too: a FAIL after it there isn't hidden by a change since
-        if v.P is not None:
-            later = [r for r in v.rows if r.get("key") == v.P.get("key") and r.get("kind") in DECISIVE_KINDS
-                     and r.get("verdict") in ("FAIL", "FLAKY-FAIL") and (row_t(r), r.get("id", "")) >
-                     (row_t(v.P), v.P.get("id", ""))]
-            if later:
-                pc.status, pc.rule = "due", "failed"
-                pc.reasons.append(f"{later[0].get('verdict')} after its last PASS at that key: {later[0].get('id')}; "
-                                  "inputs changed since")
-                return
+        if failing:
+            later = failing[0]
+            word = report.shown(later)      # (new log lines alone are no failure: rule to-class)
+            pc.status, pc.rule = "due", "to-class" if word == report.TO_CLASS else "failed"
+            pc.reasons.append(f"{word} after its last PASS"
+                              f"{' at that key' if later.get('key') == v.P.get('key') else ', at another key'}: "
+                              f"{later.get('id')}; inputs changed since")
+            return
         if v.P is None:
             pc.status = "due"
             pc.rule = {"holt": "img:panel" if v.variant == "img" else "holt:new", "img": "img:new"}.get(v.family, "new")
@@ -1632,7 +1929,45 @@ class Planner:
             else:
                 pc.reasons.append("no PASS yet")
             return
+        R = self.class_pass(v)
+        if R is not None:
+            self.at_pass(v, R)
+            return
+        v.P = self.class_base(v)
+        pc.last_pass = {"id": v.P.get("id"), "t": v.P.get("t"), "key": v.P.get("key"), "host": v.P.get("host")}
         self.changed(v)
+
+    def run_at(self, v, ks):
+        """V, due, runs on the hosts alone whose key is one of KS, where what is asked of it is open: a PASS at another's
+        key would answer nothing.  Its other keys go (every runner takes a cell's hosts from them), but for a SticTest
+        guest's, as drive.py takes no host per guest: that one gets one host, and a drive.py round of its own there (stic.py)."""
+        pc = v.pc
+        on = [h for h, k in pc.keys.items() if k in ks]
+        if not on or len(on) == len(pc.keys):
+            return
+        if v.family == "stic":
+            on = hosts_table.tie_order(on)[:1]
+        else:
+            v.uncut = dict(pc.keys)
+            pc.keys = {h: pc.keys[h] for h in on}
+            v.hosts = [h for h in v.hosts if h in on]
+        if len(on) == 1:
+            pc.host = on[0]
+        pc.reasons.append(f"on {', '.join(on)}: the inputs differ between hosts")
+
+    @staticmethod
+    def all_keys(v):
+        """V's keys now, {host: K}, on every host that may run it."""
+        return dict(v.uncut or v.pc.keys)
+
+    def own_fail(self, v, r):
+        """Whether R is a FAIL of V's own that counts at any key (own_fail says which don't)."""
+        return self.valid(r)[1] and own_fail(r, v.name, self.ctx.specs.json(FLAKES)[0])
+
+    @staticmethod
+    def panel_failed(r):
+        """Whether R, an image's FAIL, is its panel's: its boot had passed."""
+        return ((r.get("extra") or {}).get("panel") or {}).get("result") == "fail"
 
     def panel_owed(self, v, at_k, ks):
         """img:P whose newest decisive row at its key leaves the panel owed, failed, or blocked
@@ -1651,10 +1986,12 @@ class Planner:
             if result in ("owed", "fail") or (result == "blocked" and not blocked):
                 v.pc.status, v.pc.rule = "due", "img:panel-owed"
                 v.pc.reasons.append(f"its panel is {result}: {r.get('id')}")
+                self.run_at(v, {k})
                 return True
             if self.w.release and r is not None and pass_like(r) and result != "pass" and panel.get("guests"):
                 v.pc.status, v.pc.rule = "due", "img:panel-owed"
                 v.pc.reasons.append(f"release requires the panel, and its panel is {result or 'not recorded'}: {r.get('id')}")
+                self.run_at(v, {k})
                 return True
         return False
 
@@ -1683,21 +2020,19 @@ class Planner:
                 pc.reasons.append(f"its class row stands on {via['cell']}, which {top.get('verdict')}ed at that key since: "
                                   f"{top.get('id')}")
                 return
-        h = self.match_host(v, R)
-        g_now = self.groups_on(v, h) or {}
+        if self.fallen(v, R):
+            return
+        now, g_now = self.now_at(v, R)
         rg = R.get("groups") or {}
         pc.last_pass = {"id": R.get("id"), "t": R.get("t"), "key": R.get("key"), "host": R.get("host")}
-        canary = v.cell in self.canaries(v.family)
+        if self.canary_due(v, R):
+            return
         if g_now.get("plumbing") != rg.get("plumbing"):
-            diffs = self.name_diffs(R.get("inputs"), self.inputs_on(v, h), ("plumbing",))
+            diffs = self.name_diffs(R.get("inputs"), now, ("plumbing",))
             self.plumbing_changed = True
             if v.family == "img":   # no canaries: ImgTest2 tests the images built since their PASS
                 pc.status = "soft-stale"
                 pc.reasons.append("plumbing changed" + (": " + "; ".join(self.fmt_diffs(diffs, 2)) if diffs else ""))
-                return
-            if canary:
-                pc.status, pc.rule = "due", "canary:plumbing"
-                pc.reasons += self.fmt_diffs(diffs) or ["plumbing changed"]
                 return
             ok, waiting = self.canary_rows_ok(v.family, g_now.get("plumbing"))
             if ok:
@@ -1708,12 +2043,8 @@ class Planner:
                 pc.reasons.append("plumbing changed: waiting for " + ", ".join(waiting))
             return
         if g_now.get("soft") != rg.get("soft"):
-            diffs = self.name_diffs(R.get("inputs"), self.inputs_on(v, h), ("soft",))
+            diffs = self.name_diffs(R.get("inputs"), now, ("soft",))
             guest_only = bool(diffs) and all(":" in n for _, n, _, _ in diffs)   # a guest's generation or fine fingerprint
-            if canary and not guest_only:
-                pc.status, pc.rule = "due", "canary:host"
-                pc.reasons += self.fmt_diffs(diffs) or ["host versions changed"]
-                return
             pc.status = "soft-stale"
             if guest_only:
                 who = sorted({n.split(":", 1)[0] for _, n, _, _ in diffs})
@@ -1730,6 +2061,35 @@ class Planner:
             pc.reasons.append("identity unknown, treated as changed: " + ", ".join(unk[:4]))
             return
         pc.status = "current"
+        if R.get("cell") != v.cell:     # (class_pass)
+            pc.reasons.append(f"{R.get('host')}'s PASS stands: {R.get('id')} ({(R.get('t') or '')[:10]})")
+
+    def now_at(self, v, R):
+        """(V's inputs, their groups) as they are now where V has the PASS R: a derived row's plumbing and host versions are
+        those of the host that the run it stands on had (evidence.as_ran)."""
+        h, on = self.match_host(v, R), (R.get("extra") or {}).get("ran_on")
+        if on == h or on not in v.inp:
+            return self.inputs_on(v, h), self.groups_on(v, h) or {}
+        now = evidence.as_ran(self.inputs_on(v, h), {"inputs": v.inp[on]})
+        return now, keys.groups(now)
+
+    def canary_due(self, v, R):
+        """Makes V due when it is a canary and the plumbing or the host versions have changed since the run of R, its last PASS
+        or the class mate's by which it would have one: it runs itself then, and isn't carried or covered."""
+        if v.family == "img" or v.cell not in self.canaries(v.family):
+            return False
+        now, g_now = self.now_at(v, R)
+        for g, rule, what in (("plumbing", "canary:plumbing", "plumbing changed"), ("soft", "canary:host", "host versions changed")):
+            if g_now.get(g) != (R.get("groups") or {}).get(g):
+                diffs = self.name_diffs(R.get("inputs"), now, (g,))
+                if g == "soft" and diffs and all(":" in n for _, n, _, _ in diffs):     # (a guest's, no host's)
+                    return False
+                diffs = [d for d in diffs if R.get("cell") == v.cell or ":" not in d[1].split("/")[0]]
+                self.plumbing_changed = self.plumbing_changed or g == "plumbing"
+                v.pc.status, v.pc.rule = "due", rule
+                v.pc.reasons += self.fmt_diffs(diffs) or [what]
+                return True
+        return False
 
     def changed(self, v, host=None):
         pc, P = v.pc, v.P
@@ -1741,8 +2101,7 @@ class Planner:
         empty = sha256_hex(canonical({}))[:16]
         v.G = {g for g in HARD if now_g.get(g, empty) != pg.get(g, empty)}
         v.D = self.name_diffs(P.get("inputs"), now_i, HARD)
-        v.change_set = frozenset((g, n, b) for g, n, a, b in v.D)
-        pc.change = v.change_set
+        pc.change = frozenset((g, n, b) for g, n, a, b in v.D)
         unm = self.unmapped_for(v, P)
         if unm:
             pc.status, pc.rule = "due", "changed:unmapped"
@@ -1760,12 +2119,12 @@ class Planner:
             return
         if v.family in ("stic", "holt") and "guest" in v.G and self.fingerprint_change(v, h):
             pc.fp_carry = True
-            if v.G == {"guest"}:
-                pc.status, pc.rule, pc.via = "carried", "carry:fingerprint", P.get("id")
-                pc.reasons.append("the guest's identity moved to its fingerprint: the same image")
-                return
+            v.fp = moved_of(d for d in v.D if d[0] == "guest")
             v.G = v.G - {"guest"}
             v.D = [d for d in v.D if d[0] != "guest"]
+            if not v.G:
+                self.stand(v, [], ["the guest's identity moved to its fingerprint: the same image"])
+                return
         fn = {"stic": self.stic_rule, "holt": self.holt_rule, "gate": self.gate_rule, "guest": self.guest_rule,
               "img": self.img_rule}[v.family]
         fn(v)
@@ -1825,6 +2184,9 @@ class Planner:
     # --- unmapped paths (R5 (a)) ---
 
     def named_paths(self):
+        """The repo files a cell's spec names: one that changes is that key's business.  All but
+        gate:selftest's: it runs the unit tests alone and has nearly every script in its key for
+        them (gate/layers.json), so a new one that no other cell lists would pass for named."""
         if self._named is None:
             named = set()
             for fam in ("stic", "holt", "gate", "guest", "img"):
@@ -1837,6 +2199,8 @@ class Planner:
                         cells += [f"holt:{g}+{var}" for g in gs]
                     cells += self.img_cells()
                 for c in cells:
+                    if c == "gate:selftest":
+                        continue
                     try:
                         r = keys.resolve(c, self.ctx.src, {}, self.ctx.specs,
                                          {"set": "x", "rustic_set": "x", "gitrepos": self.gitrepos()})
@@ -1890,10 +2254,8 @@ class Planner:
     def stic_rule(self, v):
         pc, G = v.pc, v.G
         if G == {"bin"}:
-            ok, rule, why = self.archiver_carry(v)
-            if ok:
-                pc.status, pc.rule, pc.via = "carried", rule, v.P.get("id")
-                pc.reasons += why
+            proofs, why = self.archiver_carry(v)
+            if proofs and self.stand(v, proofs, why):
                 return
             pc.reasons += why[:2]
         if G == {"judge"} and self.judge_policy() == "soft-stale":
@@ -1903,8 +2265,26 @@ class Planner:
         pc.status, pc.rule = "due", "changed:" + "+".join(g for g in HARD if g in G)
         pc.reasons[:0] = self.fmt_diffs(v.D, v=v)
 
+    def stand(self, v, vouchers, why):
+        """V is carried: VOUCHERS (with the fingerprint's, a proof) stand for its changes; or due, when a class row under
+        this one has fallen, or as a canary.  False, and V as it was, when one of its changed inputs has none, or one that
+        names no cell."""
+        pc = v.pc
+        if {(g, n) for g, n, a, b in v.D} != {k for vo in vouchers for k in vo.moved} or any(vo.cells == {} for vo in vouchers):
+            return False
+        if self.fallen(v, v.P, "carried") or self.canary_due(v, v.P):
+            return True
+        pc.vouchers = list(vouchers) + self.fp_proof(v)
+        pc.status, pc.rule, pc.via = "carried", max((vo.rule for vo in pc.vouchers), key=CARRIES.index), v.P.get("id")
+        pc.reasons += why
+        return True
+
+    @staticmethod
+    def fp_proof(v):
+        return [evidence.Voucher("carry:fingerprint", v.fp)] if v.fp else []
+
     def archiver_carry(self, v):
-        """(ok, rule, reasons) for a bin-only change of an archiver cell."""
+        """(a proof per binary, reasons) for a bin-only change of an archiver cell; no proof: ([], why)."""
         meta = (v.P.get("meta") or {}).get("bin") or {}
         h = self.match_host(v, v.P)
         sf = (((self.ctx.facts.get(h) or {}).get("sets") or {}).get(self.set_name)) or {}
@@ -1914,23 +2294,19 @@ class Planner:
         for n in allbins:
             old_all.update(bin_commits(meta, n))
             new_all.update(dict(self.fork_heads()) if self.pending else bin_commits(sf, n))
-        rules, why = [], []
+        proofs, why = [], []
         for n in names:
             if n.endswith("bko-holt"):
-                return False, None, [f"{n} changed"]
+                return [], [f"{n} changed"]
             old = bin_commits(meta, n)
             new = dict(self.fork_heads()) if self.pending else bin_commits(sf, n)
             rule, w = self.carry.binary(n, old, new, digest_text(meta, n), None if self.pending else digest_text(sf, n),
                                         old_all, new_all)
             if rule is None:
-                return False, None, [w]
-            rules.append(rule)
+                return [], [w]
+            proofs.append(evidence.Voucher(rule, moved_of(v.D, n)))
             why.append(w)
-        if not rules:
-            return False, None, ["no binary changed"]
-        order = ("carry:version-only", "carry:dfly-image", "carry:affected-v1")
-        rule = min(rules, key=lambda r: order.index(r) if r in order else 9)
-        return True, rule, sorted(set(why))
+        return proofs, sorted(set(why)) or ["no binary changed"]
 
     def gate_rule(self, v):
         pc, G = v.pc, v.G
@@ -2030,7 +2406,8 @@ class Planner:
         """{(family, name, value): {cell: [row, newest first]}}: every valid, committed, decisive
         stic and holt row, by the binaries it names.  Never a +img cell's: a panel tests the image
         itself, it is no evidence for letting that image be tested, and its FAIL is the
-        img:panel-owed rule's to answer."""
+        img:panel-owed rule's to answer.  A +rescue cell's row speaks for its bko-rescue alone,
+        and no other cell's does: its bko-holt and rustic-bko are the other cells' to vouch for."""
         if self._binrows is None:
             out = {}
             for cell, rs in self.rows_by_cell.items():
@@ -2040,20 +2417,31 @@ class Planner:
                 for r in sorted(rs, key=lambda x: (row_t(x), x.get("id", "")), reverse=True):
                     if r.get("kind") in DECISIVE_KINDS and r.get("verdict") in DECISIVE_VERDICTS and self.valid(r)[1]:
                         for n, val in ((r.get("inputs") or {}).get("bin") or {}).items():
-                            if "#" not in n:
+                            if "#" not in n and n.endswith("/bko-rescue") == cell.endswith("+rescue"):
                                 out.setdefault((fam, n, val), {}).setdefault(cell, []).append(r)
             self._binrows = out
         return self._binrows
 
-    def carried_chain_ok(self, r):
-        """Walk a carried PASS through via to a run row: every link must be carry:version-only."""
+    def carried_chain_ok(self, r, names):
+        """Whether carried PASS R stands on a run's PASS that counts by carry:version-only as far as the binaries NAMES go:
+        each row on the way there that changed one of them says so of that one (extra.evidence; a row without it, by its
+        rule, when no other binary changed with it)."""
+        def bins(x):
+            return {n: y for n, y in ((x.get("inputs") or {}).get("bin") or {}).items() if "#" not in n}
         seen = set()
-        while r is not None and r.get("kind") == "carried":
-            if r.get("rule") != "carry:version-only" or r.get("id") in seen:
-                return False
+        while r is not None and r.get("kind") == "carried" and r.get("id") not in seen:
             seen.add(r.get("id"))
-            r = self.rows_by_id.get(r.get("via"))
-        return r is not None and r.get("kind") == "run" and pass_like(r)
+            P = self.rows_by_id.get(r.get("via"))
+            if P is None:
+                return False
+            was, now = bins(P), bins(r)
+            changed = {n for n in set(was) | set(now) if was.get(n) != now.get(n)}
+            said = {n: e.get("rule") for e in (r.get("extra") or {}).get("evidence") or () for n in e.get("inputs") or ()}
+            for n in changed & names:
+                if (said.get("bin:" + n) if said else r.get("rule") if len(changed) == 1 else None) != "carry:version-only":
+                    return False
+            r = P
+        return r is not None and r.get("kind") == "run" and pass_like(r) and self.valid(r)[1]
 
     def holt_code_at(self, commit):
         """CODE of the holt tree at COMMIT, or None when it isn't in this repository."""
@@ -2064,18 +2452,19 @@ class Planner:
                 self._holt_codes[commit] = None
         return self._holt_codes[commit]
 
-    def binary_state(self, pairs, row_ok=None):
+    def binary_state(self, pairs, row_ok=None, beside=()):
         """(state, why, failing cells) of a binary from PAIRS [(family, name, value)]: none when
         no row, or when any cell's newest decisive row at that digest failed (every such cell is
         named, sorted, so that one run can answer them all); else real, carried or carried-other.
-        ROW_OK(row): the rows that may speak for it (None: all)."""
+        ROW_OK(row): the rows that may speak for it (None: all).  BESIDE: the other binaries that
+        ROW_OK asks for and that are judged with it, so that a carried PASS must answer for them too."""
         per = {}
         for fam, n, val in pairs:
             for cell, rs in (self.bin_rows().get((fam, n, val)) or {}).items():
                 rs = [r for r in rs if row_ok is None or row_ok(r)]
                 if rs:
                     per.setdefault(cell, []).extend(rs)
-        best, failing = None, []
+        best, failing, judged = None, [], {n for _, n, _ in pairs} | set(beside)
         for cell, rs in sorted(per.items()):
             rs.sort(key=lambda x: (row_t(x), x.get("id", "")), reverse=True)
             if rs[0].get("verdict") in ("FAIL", "FLAKY-FAIL"):
@@ -2088,7 +2477,7 @@ class Planner:
                 if not pass_like(r):
                     continue
                 st = "real" if r.get("kind") == "run" else \
-                    "carried" if r.get("kind") == "carried" and self.carried_chain_ok(r) else "carried-other"
+                    "carried" if r.get("kind") == "carried" and self.carried_chain_ok(r, judged) else "carried-other"
                 rank = ("carried-other", "carried", "real").index(st)
                 if best is None or rank > best[0]:
                     best = (rank, st, r)
@@ -2127,6 +2516,8 @@ class Planner:
                         cells.append(f"holt:{g}")
                 except KeyError:
                     continue
+        elif name == "bko-rescue":
+            cells = [f"holt:{g}+rescue" for g in self.cls["holt"]["variants"].get("rescue", ()) if self.spec_plat(g) == plat]
         else:
             osn = "omnios" if plat == "illumos" else plat
             try:
@@ -2204,10 +2595,81 @@ class Planner:
             self._holt_kinds = holtbuild.kinds(self.ctx.src)[0]
         return self._holt_kinds
 
+    def judge_rescue(self, plat, hexd, im, out):
+        """judge_binary's OUT for an image's bko-rescue, by the rows of its platform's +rescue cell at
+        its digest.  The image's own pair goes first, its bko-rescue with its own bko-holt: their newest
+        run lets the image by or refuses it, whatever another bko-holt did since.  With no run of the
+        two, a newest run that failed (the cell takes the checkout's bko-holt) refuses it, and so does
+        having no PASS of the two, for an image built since one is asked for (classes.json
+        holt.rescue.images_from; a file name with no day in it: since).  What is let by with less than
+        its own PASS has out["gap"], which the plan, the image's row and the report say: an older image,
+        or a platform's with no +rescue cell, with no row at its digest ("untested") or with another
+        bko-holt's PASS alone; and one whose own two passed before another bko-holt's run failed."""
+        pairs, holt, ok = [("holt", f"{plat}/bko-rescue", "sha256:" + hexd)], f"{plat}/bko-holt", ("real", "carried")
+        hhex = (im.get("bins") or {}).get("bko-holt")
+        code = self.holt_code_at(im["holt_commit"]) if im.get("holt_commit") else None
+        own_st, own_why, own_bad = self.binary_state(
+            pairs, lambda r: r["inputs"]["bin"].get(holt) in (f"code:{code}", f"sha256:{hhex}") and ran_build(r, plat, hhex), (holt,))
+        st, why, bad = self.binary_state(pairs)
+        if own_st in ok:
+            out["state"], out["why"] = own_st, None if own_st == "real" else own_why
+            if bad:
+                out["gap"], out["why"] = "failed since with another bko-holt than its image's", why
+            return out
+        cell = (own_bad or bad or [self.canary_cell(plat, "bko-rescue")[0]])[0]
+        since, day = str((self.cls["holt"].get("rescue") or {}).get("images_from") or ""), image_day(im)
+        asked = bool(cell) and not (day and day < since)
+        if own_bad:
+            out["why"] = own_why + ", with the image's own bko-holt"
+        elif own_st == "carried-other" and asked:       # (else as an older image without that row)
+            out["state"], out["why"] = own_st, own_why
+        elif bad or st == "carried-other":
+            out["state"], out["why"] = st, why
+        elif st in ok:
+            out["why"] = f"its PASS, {why}, is with another"
+            if asked:
+                out["lacks"] = "no PASS with its image's own bko-holt"
+            else:
+                out["state"], out["gap"] = st, "not tested with its image's own bko-holt"
+        else:
+            out["why"] = f"no {cell} PASS at it" if cell else f"{plat} has no +rescue cell (classes.json holt.variants)"
+            if not asked:
+                out["state"], out["gap"] = "untested", RESCUE_GAP
+                out["why"] += f", and the image was built {day}, before one was asked for ({since})" if cell else ""
+        if cell is None:
+            return out
+        # How to test it: the cell drives rescue-bin's bko-rescue with the checkout's bko-holt, where a round would
+        # ship the two; a run by hand, the pinned image's own two (with this checkout's launcher: rescue_moved),
+        # which can't answer their own FAIL.  A rebuild takes what rescue-bin and holt-bin have: the same again, or
+        # two that nothing has tested, until they are refreshed and the cell has passed with them.
+        out["canary"], here = cell, self.tree_holt_code()
+        up = [h for h in self.ctx.hosts if h in self.ctx.facts]
+        runs = [h for h in up if self.rescue_bin_of(h, plat) and not self.rescue_unfit(h, plat)
+                and not (self.rescue_behind(h, plat) and self.rescue_spent(cell, h, plat))]
+        have = [h for h in runs if self.rescue_bin_of(h, plat) == hexd]
+        if have and (code == here or not (asked or own_bad or st in ok)):
+            out["command"] = self.cell_command(cell) + (f" --hosts {','.join(have)}" if len(have) < len(up) else "")
+            return out
+        lanes, at = f"stick/img-lanes.sh {plat}", self.ctx.head if self.holt_from() else "COMMIT"
+        rc, ways = im.get("rescue_commit"), []
+        if not own_bad and not (self._rescue_behind(rc) and self.rescue_moved(cell, plat, hexd, rc)):
+            ways.append(f"HT_VARIANT=rescue ht1.sh {cell[5:].split('+')[0]} by hand, on the pinned image's own"
+                        " (testvm/holttest1d/README.md)")
+        passed = runs and all(self.binary_state([("holt", f"{plat}/bko-rescue", f"sha256:{self.rescue_bin_of(h, plat)}")],
+                                                lambda r: r["inputs"]["bin"].get(holt) == f"code:{here}", (holt,))[0] in ok for h in runs)
+        ways.append(("" if passed else self.cell_command(cell)
+                     + ("" if runs else f" once rescue-bin is refreshed ({rescue_refresh(at, ' ' + plat)})") + ", then ")
+                    + (f"stick/img-refresh-holt.sh {at} {here} {plat} and " if code != here else "")
+                    + f"{lanes} to rebuild the image")
+        out["command"] = ", or ".join(ways)
+        return out
+
     def judge_binary(self, plat, name, hexd, im):
         """{state, digest, why, canary, command} of one of an image's binaries (contract 1.7's four
         steps).  canary is the first cell the command runs (the one bko.py's carried canaries take)."""
         out = {"state": "none", "digest": hexd, "why": None, "canary": None}
+        if name == "bko-rescue":
+            return self.judge_rescue(plat, hexd, im, out)
         val = "sha256:" + hexd
         pairs, failing, code = None, [], None
         if name == "bko-holt":
@@ -2234,10 +2696,7 @@ class Planner:
             def row_ok(r, plat=plat, hexd=hexd, vm_only=vm_only):
                 if vm_only and ((r.get("inputs") or {}).get("bin") or {}).get(f"{plat}/bko-holt-build"):
                     return False
-                if r.get("kind") != "run":   # (a carried row speaks for a code it never ran)
-                    return True
-                used = (((r.get("meta") or {}).get("holt") or {}).get("sha256") or {}).get(plat)
-                return not used or used == hexd
+                return ran_build(r, plat, hexd)
         if pairs is not None:
             out["state"], w, failing = self.binary_state(pairs, row_ok)
             if out["state"] != "real":
@@ -2250,13 +2709,14 @@ class Planner:
         return out
 
     def listed_bins(self, plat):
-        """The binaries img/spec.json says PLAT's image holds (restic-bko isn't on Haiku)."""
+        """The binaries img/spec.json says PLAT's image holds (restic-bko isn't on Haiku), and
+        bko-rescue, which every image does (its spec doesn't list it: the image's sha256 covers it)."""
         sf = self.ctx.specs.get("img")
         try:
             bins = sf.entry(plat).get("bins") or () if sf is not None else ()
         except KeyError:
             return ()
-        return [b.split("/", 1)[1] for b in bins if b.endswith(("/restic-bko", "/rustic-bko", "/bko-holt"))]
+        return [b.split("/", 1)[1] for b in bins if b.endswith(("/restic-bko", "/rustic-bko", "/bko-holt"))] + ["bko-rescue"]
 
     def bin_changed(self, v):
         """True when img:P has no PASS, or its bin group differs from the PASS's on any host."""
@@ -2265,34 +2725,58 @@ class Planner:
         then = (v.P.get("groups") or {}).get("bin")
         return any(g.get("bin") != then for g in v.grp.values())
 
+    def rescue_gap_notes(self, v):
+        """The plan's note of an image, due or current, that has a gap of judge_rescue's: never a silent pass."""
+        gaps = {}
+        for h in v.hosts:
+            im = ((self.ctx.facts.get(h) or {}).get("images") or {}).get(v.name) or {}
+            hexd = (im.get("bins") or {}).get("bko-rescue")
+            res = self.judge_binary(v.name, "bko-rescue", hexd, im) if hexd else {}
+            if res.get("gap"):
+                gaps.setdefault((f"bko-rescue {res['gap']}: {v.cell}'s {hexd[:12]}", f" ({res['why']})" + (
+                    f"; run {res['command']}" if res.get("command") else "")), []).append(h)
+        for (what, why), hs in gaps.items():
+            n = what + (f" on {', '.join(hs)}" if len(hs) < len(v.hosts) else "") + why
+            if n not in self.notes:
+                self.notes.append(n)
+
     def img_refuse_pass(self, views):
         """Per img:P that would run: every binary needs a PASS at its digest (contract 1.7)."""
         for v in views:
+            self.rescue_gap_notes(v)
             if v.pc.status != "due":
                 continue
-            bins, bad = {}, []
+            bins, bad, on = {}, [], {}
             for h in v.hosts:
                 im = ((self.ctx.facts.get(h) or {}).get("images") or {}).get(v.name) or {}
                 for name, hexd in sorted((im.get("bins") or {}).items()):
-                    # (bko-rescue: no family writes rows for it until rescue-tui.md's RT13; the
-                    # image's own bko-rescue, rescue-tty and rescue-profile checks vouch for it)
-                    if (name, hexd) in bins or name == "bko-rescue":
+                    # (bko-rescue's verdict is by its image's bko-holt and day too, and the hosts' images can differ)
+                    k = (name, hexd) + ((im["bins"].get("bko-holt") or "", im.get("holt_commit") or "", image_day(im) or "")
+                                        if name == "bko-rescue" else ())
+                    on.setdefault(k, []).append(h)
+                    if k in bins:
                         continue
-                    res = bins[(name, hexd)] = self.judge_binary(v.name, name, hexd, im)
+                    res = bins[k] = self.judge_binary(v.name, name, hexd, im)
                     if res["state"] in ("none", "carried-other"):
-                        bad.append((name, res))
+                        bad.append((k, res))
                 for name in self.listed_bins(v.name):   # one bko-bin.sha256 doesn't list can't be vouched for
                     if name not in (im.get("bins") or {}) and (name, "") not in bins:
                         res = bins[(name, "")] = {"state": "none", "digest": "", "canary": None,
                                                   "why": f"not in images/{v.name}/bko-bin.sha256: rebuild the image"}
-                        bad.append((name, res))
-            v.pc.binaries = {n: r for (n, _), r in sorted(bins.items())}
+                        bad.append(((name, ""), res))
+            v.pc.binaries = {k[0]: r for k, r in sorted(bins.items(), key=lambda x: x[0])}
+            mine = [k for k in on if k[0] == "bko-rescue"]
+            if len(mine) > 1:       # (the worst, and each host's: img.py's binaries_of)
+                worst = min((bins[k] for k in mine), key=lambda r: 0 if r["state"] in ("none", "carried-other") else 1 if r.get("gap") else 2)
+                v.pc.binaries["bko-rescue"] = dict(worst, hosts={h: bins[k] for k in mine for h in on[k]})
             if not bad:
                 continue
             why = []
-            for name, res in bad:
-                what = "only a carried PASS, not by version bumps alone" if res["state"] == "carried-other" else "no PASS at its digest"
-                t = f"{v.name}/{name} {res['digest'][:12]}".rstrip() + f": {what}" + (f" ({res['why']})" if res.get("why") and res["why"] != what else "")
+            for k, res in bad:
+                what = "only a carried PASS, not by version bumps alone" if res["state"] == "carried-other" else \
+                    res.get("lacks") or "no PASS at its digest"
+                where = f" on {', '.join(on[k])}" if len(mine) > 1 and k in mine else ""
+                t = f"{v.name}/{k[0]} {res['digest'][:12]}".rstrip() + f"{where}: {what}" + (f" ({res['why']})" if res.get("why") and res["why"] != what else "")
                 if res.get("command"):
                     t += f"; run {res['command']}"
                 why.append(t)
@@ -2361,18 +2845,22 @@ class Planner:
             if st == "due":
                 sel.append((rule, why))
             elif st == "carry":
-                carried.append((rule, why))
+                moved = {k: x for n in hb for k, x in moved_of(D, n).items()}
+                # (that the golden plans of the cells it doesn't name are unchanged, only gate:holt's PASS at this tree says)
+                carried.append((evidence.Voucher(rule, moved, {"gate:holt": self.gate_holt_keys()}, {}, at_key=True)
+                                if rule == "carry:plan-diff" else evidence.Voucher(rule, moved), why))
             else:
                 soft.append(why)
-        if rb:
-            plats = sorted({self.holt_plat(n) for n in rb})
-            panel = {g for p in plats for g in hpanel.get(p, ())}
-            if v.variant is None and v.name in panel:
-                sel.append(("holt:rustic", f"rustic-bko changed ({', '.join(rb)}): {v.name} is in the "
-                                           f"{'/'.join(plats)} rustic panel"))
-            elif not hb:
-                carried.append(("carry:rustic-panel", f"rustic-bko changed ({', '.join(rb)}); "
-                                                      f"the {'/'.join(plats)} rustic panel covers it"))
+        for n in rb:
+            p = self.holt_plat(n)
+            if not hpanel.get(p):
+                sel.append(("holt:rustic", f"rustic-bko changed ({n}), and {p} has no rustic panel (classes.json)"))
+            elif v.variant is None and v.name in hpanel[p]:
+                sel.append(("holt:rustic", f"rustic-bko changed ({n}): {v.name} is in the {p} rustic panel"))
+            else:   # (beside a change of bko-holt too: what carries that one says nothing of this one)
+                carried.append((evidence.Voucher("carry:rustic-panel", moved_of(D, n), {
+                    f"holt:{g}": self.all_keys(self.view(f"holt:{g}")) for g in hpanel[p]}),
+                    f"rustic-bko changed ({n}); the {p} rustic panel covers it"))
         if ob:
             sel.append(("changed:bin", "binaries changed: " + ", ".join(ob)))
         if "guest" in G:
@@ -2398,18 +2886,15 @@ class Planner:
             pc.status = "rescuer?"          # decided by the rescuer panel, after the pass
             pc.reasons += [w for _, w in carried] + soft
             return
-        if G == {"bin"} and carried and not soft:
-            order = ("carry:version-only", "carry:plan-diff", "carry:rustic-panel")
-            rule = min((r for r, _ in carried), key=lambda r: order.index(r) if r in order else 9)
-            pc.status, pc.rule, pc.via = "carried", rule, P.get("id")
-            pc.reasons += [w for _, w in carried]
+        if G == {"bin"} and carried and not soft and self.stand(v, [vo for vo, _ in carried], [w for _, w in carried]):
             return
         pc.status = "soft-stale"
         pc.reasons.append(f"changed ({'+'.join(g for g in HARD if g in G)}); no rule selects it")
         pc.reasons += soft[:2]
 
     def holt_code_rule(self, v):
-        """bko-holt's code changed: version-only (carried), plan-visible (R15) or all 112 (holt:code)."""
+        """bko-holt's code changed: nothing its program is made from or its version alone (carried),
+        plan-visible (R15) or all 116 (holt:code)."""
         P = v.P
         # R14: rows of a build that isn't CODE's (HoltTest1 runs, --holt-bin sets) count only
         # where equal, whatever the tree's diff says; so does any row when the set is a --holt-bin one.
@@ -2417,26 +2902,37 @@ class Planner:
             return self.holt_all(v, "--holt-bin: a ready set counts only where its binaries are equal (R14)")
         pbin = (P.get("inputs") or {}).get("bin") or {}
         if any(n.endswith("bko-holt") and not str(x).startswith("code:") for n, x in pbin.items()):
-            return self.holt_all(v, "its last PASS used a bko-holt that isn't a CODE build (R14)")
+            return self.holt_unknown(v, "its last PASS used a bko-holt that isn't a CODE build (R14)")
         old = (P.get("meta") or {}).get("holt", {}).get("commit") or P.get("commit")
         full = self.ctx.git.rev(old) if old else None
         if not full:
-            return self.holt_all(v, f"holt code diff unknown (no commit {old or '?'} here)")
+            return self.holt_unknown(v, f"holt code diff unknown (no commit {old or '?'} here)")
         dirty = P.get("dirty") if (P.get("meta") or {}).get("holt", {}).get("commit") in (None, P.get("commit")) else {}
         ch = self.changed_paths(full, dirty or {}, ("holt",))
         paths = carry.holt_code_paths(ch)
         if not paths:
-            return self.holt_all(v, "holt's code digest changed, but no code path differs from its last PASS's tree")
+            return self.holt_unknown(v, "holt's code digest changed, but no code path differs from its last PASS's tree")
+        same, whole = self.unshipped(full, dirty or {}, ch)
+        paths = [p for p in paths if p not in same]
         ok, bad = carry.version_only_files(
             paths, lambda p: carry.old_content(self.ctx.git, self.ctx.head, full, dirty or {}, p),
             self.ctx.git.worktree)
+        if ok and same:
+            return "carry", "carry:same-code", ("holt: comments and test code only" + (", and version lines" if paths else "") +
+                                                f" ({', '.join(sorted(same)[:4])}{' ...' if len(same) > 4 else ''})")
         if ok:
             return "carry", "carry:version-only", f"holt version lines only ({', '.join(paths)})"
+        if v.variant == "rescue":   # (place_rescue: a round may ship these two, and ImgTest2 wants their own PASS)
+            return "due", "holt:pair", (f"holt code changed: {', '.join(paths[:4])}{' ...' if len(paths) > 4 else ''}; "
+                                        "no PASS of these two together")
         visible = self.cls["holt"].get("plan_visible", [])
         # a release bump beside a fix (Cargo.toml's and Cargo.lock's version lines) is
         # version-only on its own: only the other paths decide plan-visible
         vis_paths = [b[:-len(" added")] if b.endswith(" added") else b[:-len(" deleted")] if b.endswith(" deleted")
                      else b for b in bad]
+        proto = [p for p in vis_paths if p in self.protocol(v.variant)]     # (else as +bigger and +oneshot)
+        if proto:
+            return "due", "holt:protocol", f"{PROTOCOL[v.variant]} changed: {', '.join(proto)}"
         golden, known = self.golden_changes(full, dirty or {})
         mine = golden.get(v.name if v.variant is None else f"{v.name}+{v.variant}")
         base = golden.get(v.name)
@@ -2461,7 +2957,8 @@ class Planner:
                     return "due", "holt:variants", (f"{v.name}'s golden plan changed in "
                                                     f"{', '.join(sorted(set(base) & vst)) or 'stages unknown'}")
             return "carry", "carry:plan-diff", "plan-visible change; its golden plans are unchanged"
-        why = "holt code changed: " + ", ".join(paths[:4]) + (" ..." if len(paths) > 4 else "")
+        why = "holt code changed: " + ", ".join(paths[:4]) + (" ..." if len(paths) > 4 else "") + \
+            (f" (comments and tests count too: {whole})" if whole else "")
         if plain:
             r = self.holt_all(v, why)
             if mine is not None:
@@ -2474,6 +2971,60 @@ class Planner:
             return "due", "holt:variants", f"{v.name}'s golden plan changed in {', '.join(sorted(set(base) & vst)) or 'stages unknown'}"
         return "none", None, why + "; the variant's plans are unchanged"
 
+    def first_wave(self, views):
+        """What a run starts first when many cells are due by holt:code (holt.first_wave's cells or
+        more; else {}): {cell: why a FAIL of it stops the others, or None: it only goes first}, the
+        due holt.canaries and the due cells that failed last (one that never passed, too).  Those stop
+        nothing where one more FAIL says nothing of the change: at a key they failed at (so the same
+        word again runs the rest), after a rerun that passed, once more than its fails runs have
+        FAILed since their last PASS, or a +rescue cell's, which may be bko-rescue's own."""
+        wave = self.cls["holt"].get("first_wave")
+        due = [v for v in views if v.pc.status == "due"]
+        code = {v.cell for v in due if v.pc.rule == "holt:code"}
+        if not wave or len(code) < wave["cells"]:
+            return {}
+        first = {c: "a canary" for c in self.canaries("holt") if c in code}
+        for v in due:
+            fails = []      # (its own runs' since the last that passed, newest first)
+            for r in v.rows:
+                if r.get("kind") == "run" and pass_like(r):
+                    break
+                if self.own_fail(v, r):
+                    fails.append(r)
+            if fails:
+                news = v.variant != "rescue" and fails[0].get("verdict") == "FAIL" \
+                    and fails[0].get("key") not in v.pc.keys.values() and len({r.get("run") for r in fails}) <= wave["fails"]
+                first[v.cell] = f"it failed last, too: {fails[0].get('id')}" if news else None
+        stops, only = ([c[5:] for c in sorted(first) if bool(first[c]) == x] for x in (True, False))
+        says = [f"{', '.join(stops)} start first, and a FAIL of one stops the rest"] if stops else []
+        says += [f"{', '.join(only)} failed before: first too, but they stop nothing"] if only else []
+        if says:
+            self.notes.append(f"first wave ({len(code)} cells are due by holt:code): " + "; ".join(says))
+        return first
+
+    def unshipped(self, commit, dirty, ch):
+        """({path: why} of CH, what differs under holt/ since a row's tree (COMMIT, DIRTY), that changes
+        nothing of bko-holt's program, why nothing can be left out or None): rustcode.py.  None is
+        named beside a change of the program outside plan_visible: every plain cell is due then (but
+        a +json one's rule asks about its protocol files)."""
+        k = (commit, canonical(dirty))
+        if k not in self._unshipped:
+            if self._crate is None:
+                self._crate = rustcode.Crate(self.ctx.src.files(), self.ctx.src.read)
+            new, paths = self._crate, carry.holt_code_paths(ch)
+            old = rustcode.Crate((new.files - set(ch)) | {p for p, (was, _) in ch.items() if was}, lambda p: (
+                carry.old_content(self.ctx.git, self.ctx.head, commit, dirty, p) if p in ch else new.bytes(p)))
+            visible = self.cls["holt"].get("plan_visible", [])
+            asked = set(paths) & {p for x in PROTOCOL for p in self.protocol(x)}
+            enough = [] if asked else [p for p in paths if p not in visible]
+            self._unshipped[k] = rustcode.unshipped(old, new, paths, enough), new.whole
+        return self._unshipped[k]
+
+    def protocol(self, variant):
+        """The bko-holt files that make a VARIANT cell due by themselves: classes.json's
+        holt.json.protocol, what no golden plan shows; else none."""
+        return (self.cls["holt"].get(variant) or {}).get("protocol", ()) if variant in PROTOCOL else ()
+
     def has_golden(self, v):
         """Whether the corpus keeps v's own golden plan, GUEST/plan+VARIANT.txt (golden_plans.rs)."""
         return os.path.isfile(os.path.join(self.ctx.checkout, "holt", "tests", "corpus", v.name, f"plan+{v.variant}.txt"))
@@ -2482,6 +3033,14 @@ class Planner:
         if v.variant is None or words.is_reformat(v.variant):   # (+reformat-TYPE: as its guest's plain cell)
             return "due", "holt:code", why
         return "none", None, why + " (a variant runs on its plan diff)"
+
+    def holt_unknown(self, v, why):
+        """holt_all for a change that can't be read: a +rescue or +json cell runs then, too."""
+        if v.variant == "rescue":
+            return "due", "holt:pair", f"{why}; no PASS of these two together"
+        if v.variant in PROTOCOL:
+            return "due", "holt:protocol", f"{why}: whether {PROTOCOL[v.variant]} changed isn't known"
+        return self.holt_all(v, why)
 
     def golden_changes(self, old_commit, old_dirty):
         """{GUEST or GUEST+bigger: [stage...]} whose golden plan changed, from (a) the corpus's
@@ -2530,18 +3089,23 @@ class Planner:
             try:
                 self.opts = {"set": "bko-bin"}
                 self.place(gv)
-                ks = set()
+                gk = {}
                 for h in gv.hosts:
                     res = self.resolve(gv, h, {"set": "bko-bin"})
                     if res is not None:
-                        ks.add(res.key)
+                        gk[h] = res.key
+                ks = set(gk.values())
             finally:
                 self.opts, self.fam = saved
-            rows = sorted((r for r in self.rows_by_cell.get("gate:holt", ()) if r.get("key") in ks
-                           and self.valid(r)[0] and (r.get("extra") or {}).get("plan_diff") is not None),
+            rows = sorted((r for r in self.rows_by_cell.get("gate:holt", ()) if r.get("key") in ks and self.valid(r)[0]),
                           key=lambda r: (row_t(r), r.get("id", "")), reverse=True)
-            self._gate_holt = rows[0] if rows else False
+            self._gate_holt = next((r for r in rows if (r.get("extra") or {}).get("plan_diff") is not None), False)
+            self._gate_holt_keys = gk
         return self._gate_holt or None
+
+    def gate_holt_keys(self):
+        self.gate_holt_row()
+        return self._gate_holt_keys
 
     def holt_rescuer_pass(self, views):
         panels = self.cls["holt"].get("rescuer_panel", {})
@@ -2596,7 +3160,49 @@ class Planner:
         r = next((r for r in v.allrows if r.get("kind") == "run"), None)
         return row_t(r) if r else ""
 
+    def stic_mates(self, vs, want, cell):
+        """{cell: its keys} of the class's guests VS, CELL among them, that had the same checks as CELL before the change
+        WANT: by the need set of each one's last own PASS without it (one with none stands for nobody, nor anybody for it)."""
+        def needs(c):
+            r = self.ev.before(c, want)
+            return needs_set(r) if r is not None else None
+        ns = needs(cell)
+        return {v.cell: self.all_keys(v) for v in vs if ns is not None and needs(v.cell) == ns}
+
+    def fallen(self, v, R, rule=None):
+        """Whether V, a SticTest guest, is due itself though it has the PASS R, or would have one by RULE on it: a class mate
+        has an open FAIL that speaks against one of the class rows it then stands on, back to its last own PASS.  Asked is
+        what they gave it that it has today: an input that changed again since, but by a proof, isn't what failed there."""
+        links, r, same = [] if rule is None else [(rule, v.D)], R, {}
+        while v.family == "stic" and r is not None and r.get("kind") != "run":
+            base = next((x for x in v.rows if pass_like(x) and evidence.when(x) < evidence.when(r) and x.get("run") != r.get("run")), None)
+            if base is not None:
+                links.append((str(r.get("rule")), self.name_diffs(base.get("inputs"), r.get("inputs"), HARD)))
+            r = base
+        members = {m for ms in (self.cls["stic"].get("classes") or {}).values() if v.name in ms for m in ms}
+        for i, (by, diffs) in enumerate(links):
+            moved = {}
+            for g, n, a, b in diffs:
+                now = same.setdefault((g, n), [b])
+                if by.startswith("class:"):
+                    moved[(g, n)] = (a, *now)
+                elif b in now:
+                    now.append(a)
+            mates = self.stic_mates([self.view(f"stic:{m}") for m in sorted(members)], {k: ab[1] for k, ab in moved.items()}, v.cell) \
+                if moved else {}
+            for c, ks in sorted(mates.items()):
+                bad = self.ev.against(c, ks, moved) if c != v.cell else None
+                if bad is not None:
+                    v.pc.status, v.pc.rule = "due", "fanout:" + by[len("class:"):]
+                    v.pc.reasons.append(f"{c} {bad['verdict']}ed with " + (
+                        "this change" if rule and i == 0 else "the change its class row stands for") + f": {bad.get('id')}")
+                    return True
+        return False
+
     def stic_class_pass(self, views):
+        """Of a class's guests with one and the same change the stalest runs, or a canary that must run itself anyway, and the
+        others wait for its PASS (R6), or have one of a mate's that made that change already.  Not beside a mate's open
+        FAIL that speaks against it: each runs itself then."""
         by = {v.name: v for v in views}
         for cname, members in self.cls["stic"].get("classes", {}).items():
             mv = [by[m] for m in members if m in by]
@@ -2612,25 +3218,179 @@ class Planner:
             if split:
                 self.notes.append(f"class {cname} splits by need set: " +
                                   "; ".join(f"{label[ns]} {', '.join(sorted(n))}" for ns, n in need_sets.items()))
-            cand = [v for v in mv if v.pc.status == "due" and (v.pc.rule or "").startswith("changed:")
-                    and v.pc.rule != "changed:unmapped" and "guest" not in v.G and lastrun[v.name] is not None
-                    and v.change_set]
             parts = {}
-            for v in cand:
-                parts.setdefault((v.change_set, needs_set(lastrun[v.name])), []).append(v)
-            for (cs, ns), vs in parts.items():
-                if len(vs) < 2:
+            for v in mv:
+                if v.pc.status == "due" and (v.pc.rule or "").startswith("changed:") and v.pc.rule != "changed:unmapped" \
+                        and "guest" not in v.G and v.D:
+                    mates = self.stic_mates(mv, {(g, n): b for g, n, a, b in v.D}, v.cell)
+                    if mates:       # (a gained input is another change than one that has a new value)
+                        parts.setdefault((frozenset((g, n, b, a is None) for g, n, a, b in v.D), tuple(sorted(mates))),
+                                         (mates, []))[1].append(v)
+            for (cs, _), (mates, vs) in parts.items():
+                lab = label.get(needs_set(self.last_run(vs[0])), cname)
+
+                def vouch(v, rep):
+                    return evidence.Voucher(f"class:{lab}", moved_of(v.D), {rep: mates[rep]}, at_key=True,
+                                            mates={c: ks for c, ks in mates.items() if c != v.cell})
+                # (a mate's run may have stopped before it could run the others: a new one would pass for them)
+                left = [v for v in vs if not self.fallen(v, v.P, f"class:{lab}")]
+                if not left:
                     continue
-                lab = label.get(ns, cname)
-                rep = min(vs, key=lambda v: (self.last_run_t(v), v.cell))
-                others = [v for v in vs if v is not rep]
-                rep.pc.rule, rep.pc.klass = f"class:{lab}", lab
-                rep.pc.reasons.append(f"stalest of {lab} ({', '.join(v.name for v in vs)})")
+                done, by_run = None, None
+                for c in sorted(mates):
+                    got, no = self.ev.lacking([vouch(left[0], c)])
+                    if not no:
+                        done, by_run = c, got[c]
+                        left = [v for v in left if not self.canary_due(v, by_run)]
+                        break
+                if done is None and len(left) < 2:
+                    continue
+                # (a canary runs itself after such a change, so it may as well run for the others: no run more)
+                itself = [v for v in left if self.canary_due(v, v.P)]
+                if done is None:
+                    rep = min(itself or left, key=lambda v: (self.last_run_t(v), v.cell)).cell
+                    pc = by[rep.split(":", 1)[1]].pc
+                    pc.rule, pc.klass = f"class:{lab}", lab
+                    pc.reasons.append(f"{'canary' if itself else 'stalest'} of {lab} ({', '.join(v.name for v in left)})")
+                else:
+                    rep = done
+                others = [v for v in left if v.cell != rep and v not in itself]
                 for v in others:
-                    v.pc.status, v.pc.rule, v.pc.klass, v.pc.rep = "class-pending", f"class:{lab}", lab, rep.cell
-                    v.pc.reasons = [f"{lab}, covered if {rep.cell} passes"] + v.pc.reasons[:2]
-                self.plan.classes.append({"class": lab, "rep": rep.cell, "members": [v.cell for v in others],
-                                          "change": sorted(f"{g}:{n}" for g, n, _ in cs)[:20]})
+                    v.pc.status, v.pc.rule, v.pc.klass, v.pc.rep = "class-pending", f"class:{lab}", lab, rep
+                    v.pc.vouchers = [vouch(v, rep)] + self.fp_proof(v)
+                    v.pc.reasons = [f"{lab}, covered " + (f"by {rep}'s PASS" if done else f"if {rep} passes")] + v.pc.reasons[:2]
+                self.plan.classes.append({"class": lab, "rep": rep, "members": [v.cell for v in others],
+                                          "change": sorted(f"{g}:{n}" for g, n, _, _ in cs)[:20]})
+
+    # --- what a carried cell waits for ---
+
+    def evidence_pass(self, views):
+        """The cells of this plan by which the carried ones' inputs must have passed (the rustic panels') and haven't are
+        due, on a host that has the input: also one that is current, by another host's.  Where no host of the run both
+        has it and can run such a cell, those that would wait for it are due themselves."""
+        if not (self.w.form == "bare" or self.w.stale):     # (only those words write carried rows)
+            return
+        by, asks = {v.cell: v for v in views}, {}
+        for v in [v for v in views if v.pc.status == "carried"]:
+            wants = []
+            got, no = self.ev.lacking(v.pc.vouchers)
+            for cell, why, vo in no:
+                w = by.get(cell)
+                if w is None or w.pc.status == "not-runnable" or cell in got:
+                    continue        # (gate:holt, one left out, one that says why it can't run, or one whose FAIL is on a host
+                    #                 that isn't in the run: the rows wait, run.derived_rows)
+                on = tuple(h for h in w.inp if evidence.has({"inputs": w.inp[h]}, vo.want))
+                if not on:
+                    v.pc.status, v.pc.rule, v.pc.via, v.pc.vouchers = "due", "holt:rustic", None, []
+                    v.pc.reasons.insert(0, f"no host can run {cell} with {self.match_host(v, v.P)}'s rustic-bko")
+                    break
+                wants.append((cell, on, why))
+            else:
+                for cell, on, why in wants:
+                    asks.setdefault(cell, {}).setdefault(on, []).append(why)
+        for cell, hosts in asks.items():
+            w = by[cell]
+            on = max(hosts, key=lambda k: (len(hosts[k]), k))      # (with two of them, the other host's at the next run)
+            if w.pc.status != "due":
+                w.pc.status, w.pc.rule, w.pc.via, w.pc.vouchers = "due", "holt:rustic", None, []
+                w.pc.reasons.insert(0, f"{len(hosts[on])} cells carried past a new rustic-bko wait for it: {hosts[on][0]}")
+            if w.pc.rule != "failed":
+                self.run_at(w, {w.pc.keys[h] for h in on if h in w.pc.keys})
+
+    # --- a gate layer one host of a class runs (gate.class_hosts) ---
+
+    def class_rows(self, v):
+        """The rows of per-host gate cell V's layer on every host of its class, when one of them
+        runs it for the others; else ()."""
+        if v.family != "gate":
+            return ()
+        from . import gate as gatemod
+        return [r for h in gatemod.class_hosts(self.gate_entry(v.name) or {}, v.chost)
+                for r in self.rows_by_cell.get(f"gate:{v.name}@{h}", ())]
+
+    def class_pass(self, v):
+        """The PASS that stands for V at its key, its own host's or another's of its class
+        (gate.class_pass), or None.  classify asks only for a host that has passed the layer
+        before: its first run of it is its own."""
+        rows = self.class_rows(v)
+        if not rows:
+            return None
+        from . import gate as gatemod
+        return gatemod.class_pass(v.cell, gatemod.class_key(v.cell, v.inp[v.chost]), rows, lambda r: self.valid(r)[1])
+
+    def class_base(self, v):
+        """The PASS that V, due, is told apart from: its last one, or a newer one of its class at
+        another key (its own may be weeks old while the others' runs stood for it)."""
+        rows = self.class_rows(v)
+        if not rows:
+            return v.P
+        from . import gate as gatemod
+        now = gatemod.class_key(v.cell, v.inp[v.chost])
+        return max((r for r in rows if pass_like(r) and self.valid(r)[1]
+                    and gatemod.class_key(v.cell, r.get("inputs")) != now),
+                   key=lambda r: (row_t(r), r.get("id", "")), default=v.P)
+
+    def failed_again(self, v):
+        """Whether V, due for a failure of its own, has run again since that failure and not passed (a
+        run is one whatever its attempts, at any key): the failure may be its host's own."""
+        since = [r for r in v.allrows if r.get("kind") == "run" and not pass_like(r) and row_t(r) > row_t(v.P)]
+        bad = [r for r in since if r.get("verdict") in ("FAIL", "FLAKY-FAIL")
+               and (r.get("key") in v.pc.keys.values() or self.valid(r)[1])]
+        return bool(bad) and len({r.get("run") for r in since if row_t(r) >= row_t(bad[-1])}) > 1
+
+    def one_per_class_pass(self, views):
+        """A gate layer due at one key on several hosts of a class that runs it once
+        (gate.class_hosts): one of them runs it (gate.class_place), and the others are
+        class-pending: its PASS stands for them once it is in the ledger (class_pass; no class
+        row is written).  A host runs it itself after a failure of its own and for a fresh word,
+        and the others wait for that run then, but once that run has failed too (failed_again), one
+        of them runs beside it; and before its first PASS, but nobody waits for that one: it can
+        fail for the new host's own sake.  A note says whose PASS stands for which hosts."""
+        from . import gate as gatemod, report
+        due, stands = {}, {}
+        for v in views:
+            if not v.res or not gatemod.class_hosts(self.gate_entry(v.name) or {}, v.chost):
+                continue
+            by = v.pc.last_pass or {}
+            if v.pc.status == "due":
+                due.setdefault((v.name, gatemod.class_key(v.cell, v.inp[v.chost])), []).append(v)
+            elif v.pc.status == "current" and by.get("host") != v.chost:
+                stands.setdefault((v.name, by.get("host"), by.get("id")), []).append(v.chost)
+        if stands:
+            self.notes.append(f"{report.STANDS}: " + "; ".join(f"gate:{n} {h}'s ({i}) for {', '.join(hs)}"
+                                                               for (n, h, i), hs in stands.items()))
+
+        def itself(v):
+            return v.cell in self.fresh or v.pc.rule in ("failed", "new", "pass-uncommitted")
+        need = {v.cell: gatemod.reserve_for(self.gate_entry(v.name), self.rows_by_cell.get(v.cell, ()), v.cell)
+                for vs in due.values() for v in vs}
+        busy = {v.chost for vs in due.values() for v in vs if itself(v)}
+        # the largest reservation first: it has the first pick of the room
+        for (name, key), vs in sorted(due.items(), key=lambda x: (-max(need[v.cell] for v in x[1])[0], x[0])):
+            others = [v for v in vs if not itself(v)]
+            again = [v.chost for v in vs if itself(v) and v.P is not None and self.failed_again(v)]
+            own = [v for v in vs if itself(v) and v.P is not None and v.chost not in again]
+            if own:
+                rep = min(own, key=lambda v: (v.pc.rule != "failed", v.cell))
+            elif others:
+                newest = {v.chost: next((r for r in v.allrows if r.get("kind") == "run"
+                                         and gatemod.class_key(v.cell, r.get("inputs")) == key), None) for v in others}
+                h = gatemod.class_place([v.chost for v in others], {v.chost: need[v.cell] for v in others}, self.ctx.facts,
+                                        {v.chost: self.last_run_t(v) for v in others},
+                                        {h for h, r in newest.items() if r and r.get("verdict") not in DECISIVE_VERDICTS},
+                                        busy)
+                rep = next(v for v in others if v.chost == h)
+                busy.add(h)
+                others.remove(rep)
+                if again:
+                    rep.pc.reasons.append(f"beside {', '.join(again)}, whose rerun of it failed too")
+            for v in others:
+                v.pc.status, v.pc.rep = "class-pending", rep.cell
+                v.pc.klass = f"one {hosts_table.host_class(v.chost)} host runs it"
+                v.pc.reasons = [f"covered if {rep.cell} passes"
+                                + (f" with no new failure on {', '.join(again)}" if again else "")] + v.pc.reasons[:2]
+            if others:
+                rep.pc.reasons.append("for " + ", ".join(v.chost for v in others) + " too")
 
     # --- the word ---
 
@@ -2700,8 +3460,10 @@ class Planner:
         for v in views:
             self.classify(v)
         if self.fam == "holt":
+            self.rescue_notes(views)
             self.holt_rescuer_pass(views)
             self.holt_new_pass(views)
+            self.evidence_pass(views)
         if self.fam == "stic":
             self.stic_class_pass(views)
         if self.fam == "guest":
@@ -2709,6 +3471,9 @@ class Planner:
             self.guest_update_pass(views)
         if self.fam in ("guest", "stic", "holt"):
             self.guest_notes(views)
+        if self.fam == "gate":
+            self.gate_commit_pass(views)
+            self.one_per_class_pass(views)
         if self.fam == "img":
             self.img_refuse_pass(views)     # a refused image is no reason to run a soft-stale one beside it
         self.stale_pass(views)
@@ -2728,7 +3493,7 @@ class Planner:
         running = self.ctx.options.get("running") or {}
         skip = self.ctx.options.get("running_skip")   # (a holt run's own plan: another run has these cells)
         for v in views:
-            r = running.get(v.cell) or (running.get("+img") if v.cell.endswith("+img") else None)
+            r = running.get(v.cell) or (running.get("+img") if v.cell.endswith(("+img", "+rescue")) else None)
             if r:
                 v.pc.running = r
                 if skip and v.pc.status == "due":
@@ -2749,9 +3514,30 @@ class Planner:
             self.notes.append("inputs differ between hosts (a row counts only for the host whose key it matches): "
                               + "; ".join(differ[:10]) + (f"; +{len(differ) - 10} more" if len(differ) > 10 else ""))
         self.plan.cells = [v.pc for v in views]
+        for v in (v for v in views if v.pc.vouchers):       # (asked once the run has ended, by this plan's checkout)
+            for c in {v.cell}.union(*(d or {} for vo in v.pc.vouchers for d in (vo.cells, vo.mates))):
+                self.plan.now[c] = self.plan.now.get(c) or self.now(c)
+        if self.fam == "holt":
+            self.plan.first = self.first_wave(views)
         self.estimate(views)
         self.header()
         return self.plan
+
+    def gate_commit_pass(self, views):
+        """gate:rescue tests rescue/, and gate:holt reads two files of docs/, as the copies' commit has
+        them (keys.CheckoutSource): with something else there in the checkout, the cell's
+        reasons and a note say what isn't tested."""
+        for cell, root in (("gate:rescue", "rescue"), ("gate:holt", HOLT_SPEC), ("gate:holt", AUDIT_LEDGER)):
+            v = next((x for x in views if x.cell == cell and x.res), None)
+            if v is None or not self.ctx.head or not os.path.exists(os.path.join(self.ctx.checkout, root)):
+                continue
+            n = len(self.wt_names((root,)))
+            if n and cell == "gate:holt":
+                v.pc.reasons.append(f"reads {root} at {self.ctx.head[:7]}: its uncommitted edit is not tested")
+                self.notes.append(f"the uncommitted edit of {root} is not tested: {cell} takes it from a commit")
+            elif n:
+                v.pc.reasons.append(f"tests {root}/ at {self.ctx.head[:7]}: {n} uncommitted file(s) there are not tested")
+                self.notes.append(f"{n} uncommitted file(s) in {root}/ are not tested: {cell} takes it from a commit")
 
     def stale_pass(self, views):
         w = self.w
@@ -2795,7 +3581,7 @@ class Planner:
                                                                  for h in have},
                                                     ranks={h: hosts_table.class_rank(h) for h in have})
             for v in due:
-                v.pc.placed = place.get(v.name)
+                v.pc.placed = v.pc.own_host or place.get(v.name)
         elif self.fam in ("guest", "img"):
             reach = [h for h in ties if h in ctx.facts]
             # (An update runs on the fleet host, by its role, never the table's first row.)
@@ -2877,6 +3663,12 @@ class Planner:
             "unreachable": [h for h in ctx.hosts if h not in ctx.facts],
             "sweep": report.sweep_line(self.policy, ctx.options.get("last_sweep"), ctx.now),
         }
+        cells = [c.cell for c in self.plan.cells]
+        others = sorted(set(self.whole) - set(cells))
+        if others:      # (the family's cells this word left out: the run's report counts them too)
+            self.plan.header["others"] = others
+        self.plan.header["fresh"] = report.fresh_line(self.fam, cells + others, ctx.ledger, self.policy, ctx.now,
+                                                       ctx.head_sha256)
         if self.fam == "img" and self.plan.due():
             est = self.estimator()
             cells = [f"holt:{g}+img" for c in self.plan.due() for g in self.img_panel().get(c.cell[4:], {}).get("guests", ())]
@@ -2955,8 +3747,8 @@ def check_classes(ctx, holt_names=None, notes=None):
     src = set(fam) | set(h.get("no_family", []))
     if len(fam) != len(set(fam)):
         errs.append("holt: a guest in two families")
-    if len(src - arch_block_names(c)) != 112:
-        errs.append(f"holt: {len(src - arch_block_names(c))} sources, not 112 (and the arm64 block's)")
+    if len(src - arch_block_names(c)) != 116:
+        errs.append(f"holt: {len(src - arch_block_names(c))} sources, not 116 (and the arm64 block's)")
     known = set(holt_names or ())
     if not known:
         for f in ctx.facts.values():
@@ -2980,6 +3772,10 @@ def check_classes(ctx, holt_names=None, notes=None):
             g, _, var = cell.partition("+")
             if g not in h.get("families", {}).get(x, ()) or g not in h.get("variants", {}).get(var, ()):
                 errs.append(f"holt: family_variants {x}: {cell} isn't a variant of that family's guest")
+    fw = h.get("first_wave")
+    if fw is not None and not (isinstance(fw, dict) and set(fw) == {"cells", "fails"}
+                               and all(type(x) is int and x > 0 for x in fw.values())):
+        errs.append("holt.first_wave: cells and fails, two numbers over 0 (or leave it out: no first wave)")
     for g in list(h.get("canaries", [])) + list(h.get("pins", {})) + list(h.get("uefi", [])):
         if g not in src:
             errs.append(f"holt: {g} (canary, pin or uefi) is no source")

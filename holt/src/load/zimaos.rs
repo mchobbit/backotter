@@ -37,9 +37,11 @@
 //!   hand).
 //! - **Refused**: `--new-uuids`; a dump that refused the system; a plan
 //!   whose table isn't the installer's as the dump has it; another disk
-//!   whose files aren't in the backup; and, at plan time (`host_problems`),
-//!   any disk on this machine other than the targets carrying one of the
-//!   fixed PARTUUIDs: `ZimaOS`'s init needs exactly one (sulogin otherwise).
+//!   whose files aren't in the backup (load/unbacked.rs, as on the other
+//!   systems whose backup is their own tree: `--leave-out-disk` leaves it
+//!   out); and, at plan time (`host_problems`), any disk on this machine
+//!   other than the targets carrying one of the fixed PARTUUIDs: `ZimaOS`'s
+//!   init needs exactly one (sulogin otherwise).
 
 use super::commands::{Builder, Cmd, efi_dedupe, log_copy};
 use super::layout::Layout;
@@ -271,17 +273,16 @@ pub fn host_problems(
         .collect()
 }
 
-impl Builder<'_> {
-    /// The layout's disk holding p1 (by the dump's device name).
-    fn zimaos_disk(&self, z: &Value) -> Option<super::layout::Disk> {
-        let dev = part(z, 0).and_then(|p| s(p, "device"))?;
-        self.layout
-            .disks
-            .iter()
-            .find(|d| d.parts.iter().any(|p| p.name == dev))
-            .cloned()
-    }
+/// The layout's disk holding p1 (by the dump's device name): `ZimaOS`'s.
+pub(crate) fn disk_of<'a>(layout: &'a Layout, z: &Value) -> Option<&'a super::layout::Disk> {
+    let dev = part(z, 0).and_then(|p| s(p, "device"))?;
+    layout
+        .disks
+        .iter()
+        .find(|d| d.parts.iter().any(|p| p.name == dev))
+}
 
+impl Builder<'_> {
     /// p7 (live) and p8 at the backup's tree, which no fstab line mounts.
     pub(crate) fn zimaos_mounts(&mut self, z: &Value) -> Vec<(String, Cmd)> {
         let t = self.opts.target.clone();
@@ -429,37 +430,19 @@ impl Builder<'_> {
             });
         }
         // The table: as the dump has it; only p8's size may change.
-        match self.zimaos_disk(z) {
+        match disk_of(self.layout, z) {
             None => self
                 .problems
                 .push("ZimaOS: the plan has no disk holding the dump's p1 (casaos-boot)".into()),
             Some(d) => {
                 let fitted = self.opts.fit_by(&d.name).is_some();
-                let faults = table_faults(z, &d, fitted);
+                let faults = table_faults(z, d, fitted);
                 if !faults.is_empty() {
                     self.problems.push(format!(
                         "ZimaOS: the plan's table of {} isn't the installer's as the dump has it (only casaos-data, p8, may change size, and only under --fit-largest or --fit): {}",
                         d.name,
                         faults.join("; ")
                     ));
-                }
-                let dn = d.name.clone();
-                let others: Vec<String> = self
-                    .layout
-                    .disks
-                    .iter()
-                    .filter(|o| o.used && o.name != dn)
-                    .map(super::layout::Disk::describe)
-                    .collect();
-                if !others.is_empty() {
-                    let names: Vec<&str> = self
-                        .layout
-                        .disks
-                        .iter()
-                        .filter(|o| o.used && o.name != dn)
-                        .map(|o| o.name.as_str())
-                        .collect();
-                    self.problems.push(format!("ZimaOS: the dump has {} too, which isn't ZimaOS's disk: its files aren't in the backup (p7, p8 and the raw partitions only), so a restore would erase its target and leave it empty; to leave it out, give load --leave-out-disk {}; or dump again with --only-disk {dn}", others.join("; "), names.join(" --leave-out-disk ")));
                 }
             }
         }
@@ -492,8 +475,7 @@ impl Builder<'_> {
         let what = "ZimaOS: p1 (GRUB, GRUB.CFG, grubenv), the slots and the boot state are restored byte for byte, p7 and p8 as files; no grub-install, no initramfs, no chroot (there is no root to chroot into: / is a slot's squashfs): every PARTUUID, the FAT serial and grubenv's MACHINE_ID are kept, so the restored system boots its slot as the source did, with no first boot";
         self.notes.push(what.into());
         out.push(Cmd::note(what));
-        let tdev = self
-            .zimaos_disk(z)
+        let tdev = disk_of(self.layout, z)
             .and_then(|d| self.names.mapping.target_of(&d.name))
             .map(|x| format!("/dev/{x}"));
         let Some(tdev) = tdev else {

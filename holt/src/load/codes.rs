@@ -85,6 +85,7 @@ codes! {
         DataUnknown => "data_unknown",
         KeyNeeded => "key_needed",
         KeptHeaderKeyNeeded => "kept_header_key_needed",
+        KeptHeaderRequirement => "kept_header_requirement",
         KeyFileUnrestorable => "key_file_unrestorable",
         KeyNameUnusable => "key_name_unusable",
         KeyFileUnsafe => "key_file_unsafe",
@@ -92,6 +93,7 @@ codes! {
         RepoHasPassword => "repo_has_password",
         EraseRequired => "erase_required",
         RemakeAfterRestore => "remake_after_restore",
+        OtherSnapshot => "other_snapshot",
         TreeNotTargets => "tree_not_targets",
         OpenRefused => "open_refused",
         KeyLost => "key_lost",
@@ -106,6 +108,9 @@ codes! {
         KernelCannotMount => "kernel_cannot_mount",
         ReformatRefused => "reformat_refused",
         LvUnread => "lv_unread",
+        LuksUnread => "luks_unread",
+        OpalKeySize => "opal_key_size",
+        LuksInlineIntegrity => "luks_inline_integrity",
         FsUnrecognised => "fs_unrecognised",
         OnlyCopy => "only_copy",
         ZfsStalePool => "zfs_stale_pool",
@@ -130,12 +135,16 @@ codes! {
         Release => "release",
         SourceEmpty => "source_empty",
         LuksPbkdf => "luks_pbkdf",
+        LuksDefaults => "luks_defaults",
+        LuksIntegrityDropped => "luks_integrity_dropped",
+        KeptHeaderRequirement => "kept_header_requirement",
         Reformat => "reformat",
         Token => "token",
         StaysAttached => "stays_attached",
         ZfsFeaturesUnchecked => "zfs_features_unchecked",
         KernelMountUnchecked => "kernel_mount_unchecked",
         RawImagesUnchecked => "raw_images_unchecked",
+        SnapshotUnchecked => "snapshot_unchecked",
         DuplicateName => "duplicate_name",
         Bystanders => "bystanders",
         NotRestored => "not_restored",
@@ -526,12 +535,12 @@ mod tests {
     /// Every code in holt-json.md's tables, in their order, and nothing
     /// else, so the spec and this file can't drift apart.  Read from the
     /// repository's docs/ when the tree has it (a copy of holt/ alone
-    /// skips the check).
+    /// skips the check, or fails with BKO_HOLT_NEED_SPEC set).
     #[test]
     fn the_spec_lists_every_code() {
         let path = concat!(env!("CARGO_MANIFEST_DIR"), "/../docs/design/holt-json.md");
         let Ok(spec) = std::fs::read_to_string(path) else {
-            eprintln!("{path} isn't here: the codes aren't checked against the spec");
+            crate::skip::skip_unless(crate::skip::NEED_SPEC, &format!("{path} isn't here"));
             return;
         };
         let section = |from: &str, to: &str| -> String {

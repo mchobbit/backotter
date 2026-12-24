@@ -373,10 +373,17 @@ hand, then `--only boot`.
   from one image, a cloned partition or disk), are one entry each, and
   `load` refuses two of them: dump again with `--exclude-disk` naming a
   clone's disk, or give one a new fsid on the source (`btrfstune -u`) and
-  dump again.  Clones over LUKS, LVM or md still show as one entry.
+  dump again.  Clones over LUKS, LVM or md still show as one entry.  One
+  built on seed devices (`btrfstune -S 1`, then `btrfs device add`) says
+  which in `seeds`, and so does a warning; the seed keeps an entry of its
+  own, as it has its own UUID.  `load` makes one ordinary btrfs of them on
+  all their partitions, with the UUID of the one built on them, which an
+  fstab line that still names the seed's gets too: a restore
+  makes no seed again, which the plan says.
 - `storage.xfs_external_logs`: which device holds each XFS external log.
 - `storage.mounts`, `swaps`, `fstab`, `crypttab`, `mdadm_conf`, each entry
-  resolved to the device it names.  Each mount has `size_bytes`,
+  resolved to the device it names.  An fstab line's mount point is as the
+  kernel names it (`/home/` and `//home` are `/home`).  Each mount has `size_bytes`,
   `used_bytes` and `available_bytes` on every platform (statvfs on Linux,
   `df -Pk` on the BSDs and illumos, `df MOUNT` on Haiku; RT10m), but a
   kernel's, memory's, the automounter's (autofs) or a nullfs, null or
@@ -542,6 +549,23 @@ data partition, LV or md array nothing names only gets a note: it comes back
 empty.  Floppy, CD, loop and memory devices, and a whole disk only a `noauto`
 fstab line names, aren't judged (`src/load/unrecognised.rs`).
 
+A LUKS2 container whose header metadata the dump couldn't read (its content
+has `json_error`) can't be made as it was: `plan` refuses to make it anew
+(`luks_unread`), and `--accept-luks-defaults DEV` (sda3, or VG/LV; every
+stage the same) makes it with cryptsetup's defaults, noting that the source's
+cipher, key size, keyslot cost, tokens and persistent options aren't kept.
+Its data offset and sector size are worked out from the sizes of the device
+and of the container opened on it, so what was in it fits; where the dump
+doesn't show them, the flag is refused too.  A header the dump kept is
+written back as ever, without the flag: load reads its metadata from the
+kept file, and only where that can't be read either does the flag make the
+container anew, without the kept header (`src/load/luksunread.rs`); never
+on Ubuntu Core or GNOME OS, whose TPM and recovery keys open only the
+source's volume key.  Where GRUB reads /boot from the container, its
+passphrase's keyslot is PBKDF2.  A kept header with a LUKS2 requirement no
+cryptsetup restores (`opal`, `offline-reencrypt`) is a problem too
+(`kept_header_requirement`).
+
 A filesystem the source had mounted where no fstab line mounts anything (a
 mount by hand, a `.mount` unit), on a device load formats, is mounted at
 its `backup_sources` path for the restore too, read-write whatever the
@@ -637,15 +661,20 @@ they fail.
 It's redacted unless `--no-redact` (`src/redact.rs`).  Every hostname,
 machine-id, UUID and GUID (ZFS's too), serial number and WWID, label, user
 name (from /home and Ubuntu's USERDATA datasets), key-file path, MAC address,
-MBR disk signature, hostid, repository and password-file path gets a
-pseudonym, the same one in every form it takes: upper and lower case, with
-and without dashes, md's colon form, device-mapper's doubled dashes, GPT's
+MBR disk signature, hostid, repository (its server, with the names in its
+certificate, its login name and folder too), password-file and ssh-key path
+gets a pseudonym, the same one in every form it takes: upper and lower case,
+with and without dashes, md's colon form, device-mapper's doubled dashes, GPT's
 mixed-endian bytes inside EFI load options and boot code.  Sizes, offsets,
 feature flags, partition and filesystem types, kernel device names, models,
 pool, VG and LV names and the topology stay, and so do names that identify
 no one (installers' default hostnames, labels such as EFI or swap0); the
-command prints both lists.  Compressed parts of boot code (GRUB's core.img)
-are left as they are.
+command prints both lists.  A repository's name that is one of the report's
+own words too (a login `restic`, a folder `partitions`) stays where it is
+that word.  A repository's password is `REDACTED` wherever the report has
+it, or a part of it, and in the `command:` line so is what may be one (the
+value of a flag `load` doesn't know), `--no-redact` or not.  Compressed parts
+of boot code (GRUB's core.img) are left as they are.
 
 The plan in the report is the redacted layout's own, checked against the
 original's: mapped back through the pseudonyms it must be the same, byte for
@@ -758,18 +787,54 @@ cargo test
   every `*.json`).
 - `tests/root_stack.rs` (ignored by default): builds md RAID1 + LUKS2 + LVM
   + ext4/XFS and a ZFS mirror on loop devices and checks the dump against
-  mdadm, cryptsetup, lvs and zpool.  It changes the running system, so run
-  it as root in a throwaway guest, a `vm-run --snapshot --memory 3072` of
-  testvm's debian13-zfs, with the test binary and `bko-holt` copied in and
-  mdadm, cryptsetup, lvm2, xfsprogs and dosfstools installed (last passed
-  2026-11-07, bko-holt 0.2.3):
+  mdadm, cryptsetup, lvs and zpool; and that `dump --disk` of a disk in use
+  has what was last written to its ESP.  It changes the running system, so it
+  runs as root in a throwaway guest: GateTest2's layer gate:holt-root does
+  that (`testvm/test2/gate/holt-root.sh`).  By hand, a `vm-run --snapshot
+  --memory 3072` of testvm's debian13-zfs, with the test binary and
+  `bko-holt` copied in and mdadm, cryptsetup, lvm2, xfsprogs and dosfstools
+  installed:
 
   ```
-  BKO_HOLT_BIN=/root/bko-holt ./root_stack-* --ignored --test-threads 1
+  BKO_HOLT_NEED_ROOT=1 BKO_HOLT_BIN=/root/bko-holt ./root_stack-* --ignored --test-threads 1
   ```
 
   `BKO_HOLT_BIN` also lets `tests/cli.rs` and `tests/load_cli.rs` run
   outside the build tree.
+- `tests/suite.rs`: the suite itself.  Every ignored test says why, in one
+  of these forms: `ID: ...`, an open bug it pins (`docs/audit-ledger.md`'s
+  id, or OtterGrind2's `og2 KEY`), so it fails until the bug is fixed, and
+  then loses its `#[ignore]` (GateTest2 runs these too, and FAILs when one
+  passes or its id has no open row there); `root only: ...`; `needs BKO_...`
+  or `run by ...`, run by hand.  `cargo test --test suite -- --show-output`
+  lists them, each with its kind, name, file and reason.
+
+A test that can check nothing where it runs (not root, a tool or a file that
+isn't there) passes, but says so in one line on standard error, which cargo
+shows whatever the test's result (`tests/common/skip.rs`):
+
+```
+BKO-HOLT-TEST-SKIPPED: load::codes::tests::the_spec_lists_every_code: .../docs/design/holt-json.md isn't here
+```
+
+A gate that has what a test needs makes that a failure:
+`BKO_HOLT_NEED_SPEC=1` says docs/design/holt-json.md is there
+(`the_spec_lists_every_code`), `BKO_HOLT_NEED_ROOT=1` that the tests run as
+root with what the root-only ones need (`kernel_flags_cleared_as_root` of
+`src/load/unflag.rs`, which isn't ignored, needs inode flags on `$TMPDIR`'s
+filesystem).  The root-only ones, for a throwaway guest (`--ignored
+--test-threads 1`; gate:holt-root runs them all, and that one):
+
+| test | needs, beside mount, losetup and udevadm |
+|---|---|
+| `md_luks_lvm_stack` (`tests/root_stack.rs`) | sfdisk, mdadm, cryptsetup, lvm2, dosfstools, e2fsprogs, xfsprogs; md, dm-crypt; 2 GiB in /var/tmp (sparse) |
+| `offline_dump_past_the_disks_cache` (`tests/root_stack.rs`) | sfdisk, dosfstools, e2fsprogs, unshare, blockdev; 64 MiB in `$TMPDIR` (sparse); its last part a kernel that makes loop devices of 16 KiB blocks |
+| `zfs_mirror_pool` (`tests/root_stack.rs`) | zfsutils-linux and the zfs module; 1 GiB in /var/tmp (sparse) |
+| `mdsb::tests::superblock_read_past_the_cache` | nothing more |
+| `ovlorigin::tests::decodes_on_the_lower` | `$TMPDIR` on a filesystem with file handles (ext4, btrfs, XFS) |
+| `ovlorigin::tests::open_tree_sees_beneath` | the same |
+| `ovlorigin::tests::restored_btrfs_end_to_end` | btrfs-progs, e2fsprogs; btrfs, overlay; 384 MiB in `$TMPDIR` |
+| `scenarios::zimaos::zimaos_check_past_the_disks_cache` | blockdev |
 
 `BKO_HOLT_TEST_TMP` moves the tests' scratch files (default `$TMPDIR`);
 `SOURCE_DATE_EPOCH` fixes the report's timestamp.

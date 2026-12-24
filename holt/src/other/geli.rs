@@ -2043,6 +2043,85 @@ mod tests {
         );
     }
 
+    /// The same root and a labelled swap on a disk with 4096-byte sectors:
+    /// GELI's metadata and the GEOM label start the last of those, not the
+    /// last 512 bytes.  Both are found, and it plans.
+    #[test]
+    fn a_4kn_disk_is_dumped_as_a_512_byte_one_is() {
+        use crate::parttable::build::{GptSpec, write_gpt};
+        const SS: usize = 4096;
+        let guid: Vec<String> = (1..=4)
+            .map(|n| format!("bc000000-0000-4000-8000-00000000001{n}"))
+            .collect();
+        let mut img = vec![0u8; 2048 * SS];
+        write_gpt(
+            &mut img,
+            SS,
+            &GptSpec {
+                disk_guid: &guid[0],
+                parts: vec![
+                    (ESP_T, &guid[1], 6, 99, 0, "efiboot0"),
+                    (SWAP_T, &guid[2], 100, 255, 0, "swap"),
+                    (UFS_T, &guid[3], 256, 2039, 0, "root0"),
+                ],
+            },
+        );
+        let label = &mut img[255 * SS..256 * SS];
+        label[..12].copy_from_slice(b"GEOM::LABEL\0");
+        label[16] = 2;
+        label[20..25].copy_from_slice(b"swap0");
+        label[36..44].copy_from_slice(&(156 * SS as u64).to_le_bytes());
+        let provsize = 1784 * SS as u64;
+        let sector =
+            probe::geli::sample::sector(7, 0x282, 22, 256, 0, provsize, 4096, 1, 3_031_038, 0);
+        img[2039 * SS..2039 * SS + 512].copy_from_slice(&sector);
+        let (t, r) = freebsd_ufs_on_geli();
+        t.file("/dev/vtbd0", &img);
+        t.file(
+            "/etc/fstab",
+            "/dev/vtbd0p3.eli\t/\tufs\trw\t1\t1\n/dev/label/swap0\tnone\tswap\tsw\t0\t0\n",
+        );
+        let r = r
+            .with("diskinfo -v vtbd0", "vtbd0\n\t4096        \t# sectorsize\n\t8388608     \t# mediasize in bytes (8.0M)\n")
+            .with("mount -p", "/dev/vtbd0p3.eli\t/\tufs\trw\t1 1\n")
+            .with("swapctl -l", "Device:       1024-blocks      Used:\n/dev/label/swap0     620 0\n");
+        let (v, b, lines) = freebsd::tests::dump_and_plan(&t, r);
+        let p = |n: &str| v.at(&["storage", "disks", "0", "partitions", n]).unwrap();
+        assert_eq!(p("1").get("glabel").and_then(Value::as_str), Some("swap0"));
+        assert_eq!(
+            p("2").at(&["content", "type"]).and_then(Value::as_str),
+            Some("geli")
+        );
+        let g = p("2").get("geli").expect("a geli record");
+        assert_eq!(g.get("provsize").and_then(Value::as_u64), Some(provsize));
+        assert_eq!(
+            g.at(&["content", "type"]).and_then(Value::as_str),
+            Some("ufs")
+        );
+        for (list, i) in [("fstab", "1"), ("swaps", "0")] {
+            let e = v.at(&["storage", list, i]).unwrap();
+            assert_eq!(
+                e.get("resolves_to")
+                    .or_else(|| e.get("device"))
+                    .and_then(Value::as_str),
+                Some("vtbd0p2"),
+                "{list}: {}",
+                e.compact()
+            );
+        }
+        assert!(b.problems.is_empty(), "{:?}", b.problems);
+        for want in [
+            "Assemble: geli init -b -g -e AES-XTS -l 256 -s 4096 ",
+            "Format: newfs -O 2 -U -a 32 -b 32768 -j -s 4 -t /dev/vtbd4p3.eli ",
+            "Format: glabel label swap0 /dev/vtbd4p2 ",
+        ] {
+            assert!(
+                lines.iter().any(|l| l.starts_with(want)),
+                "{want:?} not in {lines:#?}"
+            );
+        }
+    }
+
     /// An ESP that isn't mounted (GhostBSD's pc-sysinstall puts none in
     /// fstab) is kept as its bytes (`esp_image`), as the other systems'
     /// dumps keep theirs, so load writes it back with the table; a mounted
@@ -2834,6 +2913,25 @@ mod tests {
         );
         let why = b.stage(Stage::Assemble)[2].why.clone().unwrap();
         assert!(why.starts_with("/dev/vtbd1p3.eli is authenticated (HMAC/SHA256): every sector's checksum is written once, all 14 GiB of it (about 2 min"), "{why}");
+    }
+
+    /// og2 2c5b84305ce2573f: a layout partition whose sectors in bytes don't
+    /// fit in 64 bits overflowed in `providers`: a panic with overflow
+    /// checks, and in a release build a wrapped size in the plan's text.
+    #[test]
+    #[ignore = "og2 2c5b84305ce2573f: a partition size past u64 wraps (changes release output: the user's)"]
+    fn og2_2c5b84305ce2573f_a_provider_size_past_u64() {
+        use crate::load::Stage;
+        let mut v = zfs_on_geli(|r| {
+            put(r, "flags_raw", Value::from("0x52"));
+            put(r, "aalgo_id", Value::from(18u64));
+            put(r, "sectorsize", Value::from(512u64));
+        });
+        let p3 = at_mut(&mut v, &["storage", "disks", "0", "partitions", "2"]);
+        put(p3, "sectors", Value::from(1u64 << 55));
+        let b = plan(v, &["--key-file", "vtbd0p3=/k"]);
+        let why = b.stage(Stage::Assemble)[2].why.clone().unwrap();
+        assert!(why.contains("all 16 EiB of it"), "{why}; problems: {:?}", b.problems);
     }
 
     #[test]

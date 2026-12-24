@@ -49,7 +49,10 @@ class Classes(unittest.TestCase):
 
     def test_seconds_reuse_nothing(self):
         wall = S.holt_rows()["openbsd8"][0]
-        self.assertEqual(S.secs("openbsd8", 1), (max(S.FLOOR_S, int(round(wall))), "est."))
+        self.assertEqual(S.secs("openbsd8", 1), (S.MEASURED["openbsd8"][1], "measured"))   # A4's farm proofs
+        with mock.patch.dict(S.MEASURED, clear=False):
+            del S.MEASURED["openbsd8"]
+            self.assertEqual(S.secs("openbsd8", 1), (max(S.FLOOR_S, int(round(wall))), "est."))
         self.assertEqual(S.secs("debian13", 1)[0] < S.holt_rows()["debian13"][0], True)   # (Linux: REUSE)
 
     def test_content_on_ufs_and_ffs_only(self):
@@ -68,6 +71,9 @@ class Classes(unittest.TestCase):
             self.assertFalse([e for e in es if len(bytes.fromhex(e["path"])) + len(C.DIR) + 9 > 1023])
             long = next(e for e in es if bytes.fromhex(e["path"]) == b"a/long")
             self.assertLessEqual(len(bytes.fromhex(long["to"])), BSD.SYMLINK_MAX)
+            # mtree -c's 1,024-byte keyword buffer: "link=", the target and its NUL fit.
+            self.assertLessEqual(len(b"link=" + bytes.fromhex(long["to"])), 1023)
+            self.assertGreater(len(bytes.fromhex(long["to"])), 1000)
             self.assertTrue(any(b"\xff" in bytes.fromhex(e["path"]) for e in es))   # (rawnames)
 
     def test_geli_slot1_at_tier_0(self):

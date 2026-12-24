@@ -152,9 +152,23 @@ restore() {  # TOOL REPO DST
     else "$RUSTIC" --no-progress --no-cache -r "$2" restore --numeric-id latest "$3" >/dev/null; fi
 }
 NEED="metadata round trip (contents, types, modes, owners, times, xattrs incl. security.*, hard links, sparse files)"
+# Is the tree at DIR as backed up?  If not, cmp.txt has the differences, or why
+# there is no comparison.  Only a record made now counts: after.json goes first,
+# so that a recorder that dies leaves none, never the last tree's in its place.
+as_backed_up() {  # DIR
+    local said rc
+    rm -f "$SCR/after.json"
+    said=$(python3 "$C/fsmeta.py" record "$1" "$SCR/after.json" 2>&1); rc=$?
+    echo "$said"
+    [[ $rc == 0 ]] || { echo "no comparison: fsmeta.py record ended with $rc: ${said##*$'\n'}" >"$SCR/cmp.txt"; return 1; }
+    python3 "$C/fsmeta.py" compare "$SCR/before.json" "$SCR/after.json" >"$SCR/cmp.txt"; rc=$?
+    [[ $rc == 0 ]] && grep -q '^identical: [1-9]' "$SCR/cmp.txt" && return 0
+    # (A Python that dies exits 1 too, with no difference said.)
+    [[ $rc == 1 && -s $SCR/cmp.txt ]] || echo "no comparison: fsmeta.py compare ended with $rc" >"$SCR/cmp.txt"
+    return 1
+}
 cmp_tree() {  # LABEL DIR
-    python3 "$C/fsmeta.py" record "$2$S" "$SCR/after.json"
-    if python3 "$C/fsmeta.py" compare "$SCR/before.json" "$SCR/after.json" >"$SCR/cmp.txt"; then
+    if as_backed_up "$2$S"; then
         ck "$NEED" PASS "$1"
     else ck "$NEED" FAIL "$1: $(head -c 400 "$SCR/cmp.txt" | tr '\n' ' ')"; cat "$SCR/cmp.txt"; fi
 }
@@ -171,8 +185,7 @@ for d in restic:restic rustic:rustic restic:rustic rustic:restic; do
         chmod 600 "$T/etc/hosts"; touch "$T/etc"; chown 1000:1000 "$T/etc/default"
         restore "$b" "$SCR/repos/$b" "$SCR/$n"; rc=$?
         [[ $rc == 0 ]] && ck "restore over an existing changed tree" PASS "$b exit 0" || ck "restore over an existing changed tree" FAIL "$b exit $rc"
-        python3 "$C/fsmeta.py" record "$T" "$SCR/after.json"
-        python3 "$C/fsmeta.py" compare "$SCR/before.json" "$SCR/after.json" >"$SCR/cmp.txt" &&
+        as_backed_up "$T" &&
             ck "restore over an existing changed tree" PASS "$b: tree as backed up" ||
             { ck "restore over an existing changed tree" FAIL "$b: $(head -c 300 "$SCR/cmp.txt" | tr '\n' ' ')"; cat "$SCR/cmp.txt"; }
     fi

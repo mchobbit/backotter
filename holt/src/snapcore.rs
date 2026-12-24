@@ -487,7 +487,8 @@ fn base_os_release(sys: &Sys, base_snap: Option<&str>) -> Value {
 /// The MBR's boot code and the BIOS Boot partition's bytes (pc-boot.img and
 /// pc-core.img, installed by the gadget), for load to write back where they
 /// were: the restored table puts every partition where it was, so core.img's
-/// block list still points at itself.
+/// block list still points at itself.  The partition is read as it is now
+/// (`Sys::open_part`).
 fn boot_areas(sys: &Sys, disk: &Value) -> Value {
     let name = disk.get("name").and_then(Value::as_str).unwrap_or("");
     let path = disk
@@ -514,9 +515,15 @@ fn boot_areas(sys: &Sys, disk: &Value) -> Value {
     let bios_json = bios.map(|p| {
         let start = p.get("start_bytes").and_then(Value::as_u64).unwrap_or(0);
         let size = p.get("size_bytes").and_then(Value::as_u64).unwrap_or(0);
+        let node = Found::s(p, &["path"]).map_or_else(
+            || format!("/dev/{}", Found::s(p, &["name"]).unwrap_or("")),
+            str::to_string,
+        );
+        let part = sys.open_part(&node, &path, start);
+        let (inner, at) = part.as_ref().map_or((&src, start), |(f, at)| (f, *at));
         let img = crate::other::image_b64(&crate::bytes::OffsetSource {
-            inner: &src,
-            start,
+            inner,
+            start: at,
             len: size,
         });
         let bytes = crate::bytes::unbase64(&img).unwrap_or_default();
@@ -872,10 +879,13 @@ pub fn read(sys: &Sys, disks: &[Value], dm: &[Value]) -> Dump {
                 .collect()
         })
         .unwrap_or_default();
-    let state = data
-        .as_ref()
-        .and_then(|d| sys.read(&format!("{d}/{STATE}")))
-        .and_then(|t| crate::json::parse(&t).ok());
+    let state = data.as_ref().and_then(|d| {
+        let path = format!("{d}/{STATE}");
+        let t = sys.read(&path)?;
+        crate::json::parse(&t)
+            .map_err(|e| sys.warn(format!("Ubuntu Core: snapd's {path} can't be read ({e}): the dump lists the snaps by their files only, without their current revisions; the file itself is backed up as it is")))
+            .ok()
+    });
     let from_state = state.as_ref().map(state_snaps).unwrap_or_default();
     let mut snap_names: Vec<String> = snap_files
         .iter()

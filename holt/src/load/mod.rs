@@ -13,6 +13,8 @@
 //! administrator: `--through mount`, restore by hand, then `--only boot`.
 
 pub mod abroot;
+#[cfg(test)]
+mod again;
 pub mod archcap;
 pub mod archprofile;
 pub mod atimesback;
@@ -39,6 +41,7 @@ pub(crate) mod left_out;
 pub mod logcopy;
 pub mod luks1digest;
 pub(crate) mod lukskeys;
+pub(crate) mod luksunread;
 pub mod mkinitfs;
 pub mod mkinitrd_rh;
 pub mod open;
@@ -54,21 +57,25 @@ pub mod reformat;
 pub mod release;
 pub mod rewrite;
 pub mod rootmeta;
+pub(crate) mod seeds;
 pub mod settle;
 pub mod shared;
 pub mod sizes;
 pub mod snapcore;
+pub(crate) mod snapid;
 pub mod status;
 pub mod steamos;
 pub mod target;
 pub mod tinyhat;
 pub mod transactional;
+pub mod treestate;
 pub mod truenas;
 pub mod ugrd;
 pub mod umounttree;
 pub mod unflag;
 pub(crate) mod unbacked;
 pub(crate) mod unlisted;
+pub(crate) mod unmakeable;
 pub(crate) mod unrecognised;
 pub mod writetable;
 pub mod zfs_be;
@@ -260,8 +267,13 @@ pub struct Options {
     /// setup left out may be erased (load/left_out.rs), or a stale same-named
     /// ZFS pool's device a target holds (`stale_pool_problems`).
     pub accept_empty: Vec<String>,
+    /// --accept-luks-defaults DEV: a LUKS2 container whose header metadata
+    /// the dump couldn't read (`json_error`) may be made anew with
+    /// cryptsetup's defaults (commands.rs `luks`; `luks_unread`).
+    pub accept_luks_defaults: Vec<String>,
     /// --leave-out-disk SRC: source disks (kernel names) that get no target
-    /// and aren't made, whose files aren't in the backup (`SteamOS`;
+    /// and aren't made, whose files aren't in the backup (`SteamOS`, and the
+    /// other systems whose backup is their own tree, unbacked.rs `own_tree`;
     /// layout.rs `leave_out_disks`).
     pub leave_out: Vec<String>,
     /// --only-disk DISK: the disks attached here load may use; every other
@@ -295,6 +307,9 @@ pub struct Options {
     /// Not an argument: what the snapshot holds of the raw images, once the
     /// checks listed it (load/rawlist.rs).
     pub raw_images: Option<rawlist::Listing>,
+    /// Not an argument: the ID `snapshot`'s word has, once the archiver was
+    /// asked (load/snapid.rs).
+    pub snapshot_id: snapid::Asked,
 }
 
 impl Options {
@@ -326,6 +341,7 @@ impl Options {
             btrfs_copy: false,
             pools: vec![],
             accept_empty: vec![],
+            accept_luks_defaults: vec![],
             leave_out: vec![],
             only_disks: vec![],
             exclude_disks: vec![],
@@ -337,6 +353,7 @@ impl Options {
             expect_plan: None,
             argv: vec![],
             raw_images: None,
+            snapshot_id: snapid::Asked::default(),
         }
     }
 
@@ -406,6 +423,7 @@ pub const USAGE: &str =
                      [--target DIR] [--new-uuids] [--key-file NAME=FILE]...
                      [--wipe-secret FILE]...
                      [--reformat MOUNT=TYPE]... [--accept-empty VG/LV|DEV]...
+                     [--accept-luks-defaults DEV]...
                      [--no-nvram] [--removable] [--pools NAME[,NAME]]
                      [--luks-header-dir DIR] [--new-machine]
                      [--leave-out-disk SRC]... [--no-inactive-bes]
@@ -489,6 +507,21 @@ Rebuilds the disks LAYOUT.json (from `bko-holt dump`) describes, in stages:
                     anything else no backup has that such a target holds
                     (/dev/vdb3): erased with the rest, rather than being a
                     problem
+  --accept-luks-defaults DEV
+                    a LUKS2 container (sda3, or an LV as VG/LV) whose
+                    header metadata the dump couldn't read is made with
+                    cryptsetup's defaults, rather than being a problem: the
+                    source's cipher, key size, keyslot cost, tokens and
+                    persistent options (such as allow-discards) aren't
+                    known, so they don't come back; its UUID, label and
+                    subsystem do, and its data offset and sector size,
+                    worked out from the opened container (refused where the
+                    dump doesn't show them, and on Ubuntu Core and GNOME OS,
+                    whose TPM and recovery keys open only the source's
+                    volume key).  Not needed where the dump kept
+                    the header, unless its file can't be read either: then
+                    the header isn't written back.  Give every stage the
+                    same
   --key-file NAME=FILE
                     a LUKS container's (crypttab name; for a kept header its
                     LUKS label too, ubuntu-data-enc) or ZFS encryption
@@ -533,13 +566,15 @@ Rebuilds the disks LAYOUT.json (from `bko-holt dump`) describes, in stages:
                     untouched, and a target holding one is refused
   --leave-out-disk SRC
                     a backup that is the system's own tree (SteamOS, KDE
-                    Linux, Tiny Hat, Puppy, EasyOS, Ubuntu Core): the
+                    Linux, Tiny Hat, Puppy, EasyOS, Ubuntu Core, ZimaOS): the
                     source disk SRC (a disk in the layout, not one attached
                     here), which holds none of that tree (a Steam Deck's SD
                     card, a data disk) and whose files aren't in the
                     backup, gets no target and isn't made; a target that is
                     that disk is refused.  Without it, a layout with such a
-                    disk is a problem; give every stage the same
+                    disk is a problem; give every stage the same.  Any other
+                    system's: a disk whose partition table load can't make
+                    (the plan says so) and that the system doesn't need
   --only-disk DISK  a disk attached here that load may use (repeat for
                     more); every other disk here is left alone: never a
                     target, never written.  --only-disk nvme0n1
@@ -620,6 +655,7 @@ pub const VALUE_FLAGS: &[&str] = &[
     "--fit",
     "--reformat",
     "--accept-empty",
+    "--accept-luks-defaults",
     "--key-file",
     "--wipe-secret",
     "--repo",
@@ -841,6 +877,28 @@ pub fn parse_args(args: &[String]) -> Result<Parsed, String> {
                 }
                 if !o.accept_empty.contains(&v) {
                     o.accept_empty.push(v);
+                }
+            }
+            "--accept-luks-defaults" => {
+                let v = value(&mut it, a)?;
+                let ok = match v.split_once('/') {
+                    Some((vg, lv)) => {
+                        crate::sys::safe_lvm_name(vg) && crate::sys::safe_lvm_name(lv)
+                    }
+                    None => {
+                        !v.is_empty()
+                            && !v.starts_with('-')
+                            && v.bytes()
+                                .all(|b| b.is_ascii_alphanumeric() || b"._-".contains(&b))
+                    }
+                };
+                if !ok {
+                    return Err(format!(
+                        "--accept-luks-defaults {v}: give an LV as VG/LV, or a device by its name in the layout (sda3), as the plan names it"
+                    ));
+                }
+                if !o.accept_luks_defaults.contains(&v) {
+                    o.accept_luks_defaults.push(v);
                 }
             }
             "--leave-out-disk" => {
@@ -1118,12 +1176,19 @@ fn run_raw(opts: &Options, layout_text: &str, sys: &Sys) -> (u8, String, String)
             );
         }
     };
+    // A btrfs on seed devices: every stage works from the one a restore makes
+    // of it (seeds.rs), --reformat, which takes some apart again, too.
+    let mut json = json;
+    seeds::merged(&mut json);
     // --reformat: every stage works from the edited layout (reformat.rs).
     let json = if opts.reformats.is_empty() {
         json
     } else {
         reformat::apply(json.clone(), &reformat::work_out(&json, &opts.reformats))
     };
+    // A LUKS2 container whose metadata the dump couldn't read: what its kept
+    // header's file or the opened container tells of it (luksunread.rs).
+    let json = luksunread::completed(&json, opts).unwrap_or(json);
     let layout = match layout::Layout::from_json(json) {
         Ok(l) => l,
         Err(e) => {
@@ -1749,6 +1814,26 @@ mod tests {
         for bad in ["", "-x", "/dev/vg/x", "/dev/", "vg/", "/x", "vg//b", "vg/a\nb"] {
             let e = parse_args(&args(&["l", "--accept-empty", bad])).unwrap_err();
             assert!(e.contains("give an LV as VG/LV"), "{bad}: {e}");
+        }
+    }
+
+    #[test]
+    fn accept_luks_defaults_arguments() {
+        let o = opts(&[
+            "l",
+            "--accept-luks-defaults",
+            "sda3",
+            "--accept-luks-defaults",
+            "vg/data",
+            "--accept-luks-defaults",
+            "sda3",
+        ]);
+        assert_eq!(o.accept_luks_defaults, vec!["sda3", "vg/data"]);
+        assert!(o.accept_empty.is_empty());
+        assert!(opts(&["l", "--accept-empty", "sda3"]).accept_luks_defaults.is_empty());
+        for bad in ["", "-x", "a b", "/dev/sda3", "vg/", "vg/a/b"] {
+            let e = parse_args(&args(&["l", "--accept-luks-defaults", bad])).unwrap_err();
+            assert!(e.starts_with("--accept-luks-defaults") && e.contains("give an LV as VG/LV"), "{bad}: {e}");
         }
     }
 

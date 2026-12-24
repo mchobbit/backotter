@@ -4,9 +4,9 @@
 //!
 //! A backup of files has only what its sources were: the mounts, or on a
 //! system whose backup is its own tree (KDE Linux, Tiny Hat, Puppy,
-//! `EasyOS`, Ubuntu Core) that tree alone.  A filesystem the dump saw but
-//! no source covers (mounted nowhere: no fstab line, `noauto`, an idle
-//! automount; or left out of an own tree) is made again by format, under
+//! `EasyOS`, Ubuntu Core, `ZimaOS`) that tree alone.  A filesystem the dump
+//! saw but no source covers (mounted nowhere: no fstab line, `noauto`, an
+//! idle automount; or left out of an own tree) is made again by format, under
 //! its own UUID, and nothing is restored into it.  On the source's own
 //! disks that erases the only copy.  One format can't make (NTFS, a BSD's
 //! UFS beside Linux) has its partition left empty (`unmakeable`), which
@@ -36,8 +36,9 @@
 //! left to the boot stage, which puts the boot loader back into it (an
 //! unmounted one is the rule on Proxmox, `TrueNAS` and a mirror's other
 //! ESPs), unless bko-backup's setup left it out; an fstab one that wasn't
-//! mounted is said by the dump.  What setup left out is asked about by a
-//! rule of its own (`left_out.rs`).
+//! mounted is said by the dump, and one at /boot, whose kernels nothing puts
+//! back, here too.  What setup left out is asked about by a rule of its own
+//! (`left_out.rs`).
 
 use super::codes::{Note, NoteCode, Problem, ProblemCode};
 use super::commands::{Builder, Built, MADE_BY_ASSEMBLE};
@@ -54,8 +55,7 @@ fn s(v: &Value, k: &str) -> Option<String> {
 }
 
 /// A system whose backup is its own tree, not its mounts: its name and what
-/// that tree is (as its dump's warnings say).  Not `SteamOS`, which has its
-/// own checks.
+/// that tree is.  Not `SteamOS`, which has its own checks.
 pub(crate) fn own_tree(v: &Value) -> Option<(&'static str, &'static str)> {
     if super::kdelinux::of(v).is_some() {
         Some(("KDE Linux", "the btrfs top level and the ESP only"))
@@ -70,6 +70,10 @@ pub(crate) fn own_tree(v: &Value) -> Option<(&'static str, &'static str)> {
         Some(("EasyOS", "the working partition and the FAT only"))
     } else if super::snapcore::of(v).is_some() {
         Some(("Ubuntu Core", "the gadget's four partitions only"))
+    } else if super::zimaos::of(v).is_some_and(|z| super::zimaos::part(z, 0).is_some()) {
+        // (A dump without p1 found no single disk with the eight partitions,
+        // and refused: it has no tree.)
+        Some(("ZimaOS", "the eight ZimaOS partitions only"))
     } else {
         None
     }
@@ -86,8 +90,14 @@ pub(crate) fn source_devices(layout: &Layout) -> Vec<String> {
 }
 
 /// Whether the used disk DISK holds none of the backup's sources (nothing
-/// of an own tree is on it).
+/// of an own tree is on it).  On `ZimaOS`, whether it isn't the disk with p1,
+/// whatever DEVS are: a raw LV on a data disk is a source too (qubes.rs
+/// `raw_volumes`), so that disk would pass for the system's, and a mounted
+/// LV beside it would come back empty with nothing said.
 pub(crate) fn holds_no_source(layout: &Layout, devs: &[String], disk: &str) -> bool {
+    if let Some(z) = super::zimaos::of(&layout.v) {
+        return super::zimaos::disk_of(layout, z).is_none_or(|d| d.name != disk);
+    }
     let d = [disk.to_string()];
     !devs.iter().any(|x| layout.on_disks(x, &d, 0))
 }
@@ -98,6 +108,14 @@ pub(crate) fn is_esp(d: &Value) -> bool {
         .and_then(Value::as_str)
         .map(str::to_ascii_lowercase)
         .is_some_and(|t| matches!(t.as_str(), crate::parttable::ESP | "0xef" | "ef"))
+}
+
+/// Whether fstab mounts the device DEV at /boot (`/boot/` is that too).
+fn at_boot(layout: &Layout, dev: &str) -> bool {
+    layout.arr(&["storage", "fstab"]).iter().any(|e| {
+        s(e, "file").is_some_and(|f| f.trim_end_matches('/') == "/boot")
+            && s(e, "resolves_to").as_deref() == Some(dev)
+    })
 }
 
 /// What format makes and then fills from the backup: a filesystem it
@@ -699,7 +717,8 @@ impl Builder<'_> {
         // starts at its start) is what holds the files, as the dump has it.
         // An ESP: the boot stage puts the boot loader back into it
         // (Proxmox's, TrueNAS's, a mirror's other ESPs are mounted nowhere
-        // as a rule), but not into one left out.
+        // as a rule), but not into one left out, nor the kernels of one
+        // fstab has at /boot.
         let held = d
             .get("holders")
             .and_then(Value::as_array)
@@ -707,7 +726,7 @@ impl Builder<'_> {
         if held
             || d.at(&["dm", "target"]).and_then(Value::as_str) == Some("lvm")
             || d.get("esp_image").is_some()
-            || (is_esp(d) && left_out::held(d).is_none())
+            || (is_esp(d) && left_out::held(d).is_none() && !at_boot(self.layout, src))
         {
             return None;
         }
@@ -742,7 +761,15 @@ impl Builder<'_> {
                     .filter(|x| x != src),
             );
         }
-        if source_devices(self.layout).iter().any(|x| devs.contains(x)) {
+        // A seed device that stays by itself: the backup of what is built on
+        // it has its files, and `btrfs_seeds` says what it is made as.
+        let on_it = uuid
+            .filter(|_| ty == "btrfs")
+            .map_or_else(Vec::new, |u| super::seeds::built_on(&self.layout.v, &u));
+        if source_devices(self.layout)
+            .iter()
+            .any(|x| devs.contains(x) || on_it.contains(x))
+        {
             return None;
         }
         let mounted = devs

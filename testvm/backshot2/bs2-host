@@ -7,8 +7,9 @@ never the shared ~/backotter-work/testvm.
                                          (root) the source prepared for its cases, once per generation
                                          (ht1.sh's source and backup phases, BS2_PREPARE); --tools: and its
                                          tools for tier 0 (a lead's), --drop-tools: none here; older
-                                         preparations nothing uses removed; a tier-0-only source (the
-                                         BSDs, illumos, Haiku, Redox) its corpus dump, no boot
+                                         preparations nothing uses removed; a tier-0-only source
+                                         (omnios58's two) or one of ht1-bsd.sh's case mode (no_prep(): the
+                                         BSDs, illumos' HoltTest2 guests, Haiku) its corpus dump, no boot
   bs2-host room [SOURCE...]              (root) /bkoscratch's free bytes and each source's preparation and
                                          tools here, as JSON (bs2's space preflight)
   bs2-host prepared SOURCE --holt FILE --tier T [--rustic-sha SHA]
@@ -114,21 +115,37 @@ def ram_dir():
     root-owned one is repaired (sudo -n chown).  bs2all-20261128-101037-lo died so: a corpus
     case's tier 1 made it root:root 755 after cinqcent's reboot, and the set's tier 0, as m,
     couldn't make its work directory (PermissionError)."""
+    return own_dir(RAM)
+
+
+def root_dir():
+    """ROOT (/bkoscratch/backshot2), there and m's, as ram_dir() keeps the RAM disk's: as
+    root, SUDO_UID's when it makes it or finds it root's; as m, a root-owned one repaired
+    (sudo -n chown).  Only ROOT itself: what root makes under it (sources/, preparations)
+    stays root's.  2026-12-21: clementi had never had it, bs2 BackShot2All plan's space
+    preflight (sudo -n bs2-host room, as root) made it root:root 755, and bs2 bin, as m,
+    then died on mkdir ROOT/bin (Permission denied).  main() calls it for every command run
+    under sudo, before the command can make ROOT (or anything under it) as root."""
+    return own_dir(ROOT)
+
+
+def own_dir(d):
+    """D there and the invoking user's: ram_dir()'s and root_dir()'s work (their notes)."""
     if os.geteuid() == 0:
-        os.makedirs(RAM, mode=0o755, exist_ok=True)
+        os.makedirs(d, mode=0o755, exist_ok=True)
         su, sg = os.environ.get("SUDO_UID") or "", os.environ.get("SUDO_GID") or ""
-        if su.isdigit() and int(su) != 0 and os.stat(RAM).st_uid == 0:
-            os.chown(RAM, int(su), int(sg) if sg.isdigit() else -1)
-        return RAM
-    if not os.path.isdir(RAM):
-        os.makedirs(RAM, mode=0o755, exist_ok=True)
-    elif not os.access(RAM, os.W_OK | os.X_OK):
+        if su.isdigit() and int(su) != 0 and os.stat(d).st_uid == 0:
+            os.chown(d, int(su), int(sg) if sg.isdigit() else -1)
+        return d
+    if not os.path.isdir(d):
+        os.makedirs(d, mode=0o755, exist_ok=True)
+    elif not os.access(d, os.W_OK | os.X_OK):
         me = f"{os.geteuid()}:{os.getegid()}"
-        r = subprocess.run(["sudo", "-n", "chown", me, RAM], capture_output=True, text=True)
-        if r.returncode or not os.access(RAM, os.W_OK | os.X_OK):
-            die(f"{RAM} isn't writable by {me} (made by root after a reboot?) and sudo -n chown {me} failed: "
+        r = subprocess.run(["sudo", "-n", "chown", me, d], capture_output=True, text=True)
+        if r.returncode or not os.access(d, os.W_OK | os.X_OK):
+            die(f"{d} isn't writable by {me} (made by root?) and sudo -n chown {me} failed: "
                 f"{(r.stderr or r.stdout).strip()[-200:]}")
-    return RAM
+    return d
 
 
 def sh(cmd, **kw):
@@ -934,8 +951,8 @@ def cmd_room(a):
     still uses outlives the next preparing), whether its tools are current (tools_fresh)
     and their bytes.  As root (it reads
     root's files and /proc); changes nothing but the size it records for tools copied
-    before TOOLS_VERSION 2 (tools.json, version 1)."""
-    os.makedirs(ROOT, exist_ok=True)
+    before TOOLS_VERSION 2 (tools.json, version 1), and makes ROOT m's (root_dir())."""
+    root_dir()
     st = os.statvfs(ROOT)
     refs = prep_refs()
     out = {"free": st.f_bavail * st.f_frsize, "size": st.f_blocks * st.f_frsize, "sources": {}}
@@ -1227,7 +1244,8 @@ def cmd_apply(a):
     from bs2lib import reuse as RU
     print(f"BS2_SHARE_BACKUP={1 if RU.backup_shareable(c)[0] else 0}")
     print("BS2_JUDGE=(" + " ".join(q(x) for x in judge) + ")")
-    print("BS2_FSJUDGE=(" + (" --new-uuids" if ex["new_uuids"] else "") + ")")
+    # (--drifted: load may write a store system's kept loader: judge.py esp_stage.)
+    print("BS2_FSJUDGE=(--drifted" + (" --new-uuids" if ex["new_uuids"] else "") + ")")
     # The leftovers set's: the stale layer to seed, and each partition's type.
     from bs2lib import leftovers as LO
     sd = c.get("layer_seed")
@@ -2160,6 +2178,8 @@ def main():
     x = s.add_parser("caps")
     x.add_argument("source", nargs="?", default="alpine324")
     a = p.parse_args()
+    if os.geteuid() == 0:
+        root_dir()   # (SUDO_UID's, before the command makes it, or anything under it, as root)
     {"source": cmd_source, "room": cmd_room, "prepared": cmd_prepared, "rescuer-key": cmd_rescuer_key, "tier0": cmd_tier0, "tier0-cases": cmd_tier0_cases, "gen": cmd_gen, "caps": cmd_caps,
      "tier1": cmd_tier1, "leftovers": cmd_leftovers, "apply": cmd_apply, "plant": cmd_plant, "bsd-scripts": cmd_bsd_scripts, "change": cmd_change, "deep": cmd_deep, "enqueue": cmd_enqueue, "queue": cmd_queue, "shrink": cmd_shrink, "reserve": cmd_reserve, "shared": cmd_shared, "lane": cmd_lane}[a.cmd](a)
 

@@ -551,6 +551,54 @@ class TestCommon(unittest.TestCase):
         self.assertEqual(r.stdout.splitlines()[1], "  root typed")
         self.assertRegex(r.stdout.splitlines()[0], r"^attended: root wasn't opened by its TPM2 token")
 
+    def unlock_no_record(self, journal, names="root", sysupdate=True):
+        # x13, 2026-12-18: GNOME OS's root opened by its TPM2 token with no
+        # /etc/backshot1/luks-unlock; unlock_mode said "attended ... root typed".
+        exe(self.bin / "journalctl", f"#!/bin/sh\necho 'Set cipher aes'\n{journal}\n")
+        exe(self.bin / "systemd-escape", '#!/bin/sh\necho "$1"\n')
+        pre = (f"LUKS_REC={self.t}/no-such-record\nluks_names() {{ printf '%s\\n' {names}; }}\ngrub_luks_boot() {{ :; }}\n"
+               "zfs_passphrase_roots() { :; }\nlayout_zfs_passphrase() { :; }\n"
+               f"is_sysupdate() {{ return {0 if sysupdate else 1}; }}")
+        return self.sh("unlock_mode vda", "luks_rec", "unlock_how", "unlock_mode", pre=pre)
+
+    def test_unlock_by_tpm_with_no_record(self):
+        r = self.unlock_no_record("echo 'Automatically discovered security TPM2 token unlocks volume.'")
+        self.assertEqual(r.returncode, 0, r.stderr)
+        out = r.stdout.splitlines()
+        self.assertEqual(out[1:], ["  root own"])
+        self.assertTrue(out[0].startswith("own: every volume opens with no one typing (by its TPM2 token at this boot: root; no "), out[0])
+        # The verify block reads the volumes back from that line.
+        self.assertEqual(re.sub(r".*\(by its TPM2 token at this boot:([^;)]*).*", r"\1", out[0]).split(), ["root"])
+        # Typed (no token line): attended, as before.
+        r = self.unlock_no_record("echo 'Please enter recovery key for disk root:'")
+        self.assertEqual(r.stdout.splitlines(), ["attended: not set up to unlock from the drive (no %s/no-such-record: bs1-adopt)" % self.t, "  root typed"])
+        # Two volumes, only root's token line: attended, root still own.
+        r = self.unlock_no_record('case "$*" in *systemd-cryptsetup@root.service*) '
+                                  "echo 'Automatically discovered security TPM2 token unlocks volume.' ;; esac",
+                                  names="root home")
+        self.assertEqual(r.returncode, 0, r.stderr)
+        self.assertEqual(r.stdout.splitlines(), ["attended: not set up to unlock from the drive (no %s/no-such-record: bs1-adopt)" % self.t,
+                                                 "  root own", "  home typed"])
+
+    def test_no_record_off_a_sysupdate_image_is_typed(self):
+        # A root enrolled with systemd-cryptenroll --tpm2-device on another
+        # distro, never adopted: dump keeps no header there, so load makes a
+        # new one with no token and the restored first boot asks.  Typed, as
+        # before 2026-12-23 (cycle refuses it), whatever this boot's journal
+        # says; and the journal isn't asked.
+        tpm = "echo 'Automatically discovered security TPM2 token unlocks volume.'"
+        for names, want in (("root", ["  root typed"]), ("root home", ["  root typed", "  home typed"])):
+            with self.subTest(names=names):
+                r = self.unlock_no_record(f'echo "$*" >>"{self.t}/journalctl.log"\n{tpm}', names=names, sysupdate=False)
+                self.assertEqual(r.returncode, 0, r.stderr)
+                self.assertEqual(r.stderr, "")
+                self.assertEqual(r.stdout.splitlines(),
+                                 ["attended: not set up to unlock from the drive (no %s/no-such-record: bs1-adopt)" % self.t, *want])
+                self.assertFalse((self.t / "journalctl.log").exists())
+        # The same journal on a sysupdate image: own (above).
+        r = self.unlock_no_record(tpm)
+        self.assertTrue(r.stdout.startswith("own: "), r.stdout)
+
 
 class TestLuks(unittest.TestCase):
     """bs1-luks's lk_sysupdate: own by the LUKS2 header's systemd-tpm2 token."""
@@ -670,6 +718,8 @@ class TestWiring(unittest.TestCase):
         self.assertIn('python3 "$SYSUPDATE_TOOL" boot-check "$B/sysupdate.txt"', t)
         self.assertIn("sysupdate_raw_same_as_backup", t)
         self.assertIn("was opened by its TPM2 token at this boot", t)
+        # With no record, the baseline's own line names the token's volumes.
+        self.assertIn("s/.*(by its TPM2 token at this boot:\\([^;)]*\\).*/\\1/p", t)
 
     def test_dispatcher_and_qemu(self):
         t = (BS1 / "backshot1").read_text()

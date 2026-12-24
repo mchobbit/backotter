@@ -6,7 +6,8 @@
 #   bs2all build [HOST]   bs2 sync; on HOST (default chopin) build the bko-holt under test
 #                         (build-holt.sh linux) and bs2_plan from this checkout's holt/,
 #                         under a RAM-disk reservation, the old bin kept as bin.prev-DATE,
-#                         then bs2-host caps; then bs2 bin HOST to every other host
+#                         then bs2-host source alpine324 and caps (either failing: the old
+#                         bin back, the new bin.failed-DATE); then bs2 bin HOST to the others
 #   bs2all start [--hosts H,H]   bs2 BackShot2All (on those hosts); the run's name saved in
 #                         ~/backotter-work/bs2all-last, only when it really started
 #   bs2all finish [RUN]   wait for RUN's host queues, then its corpus, its leftovers set
@@ -142,6 +143,8 @@ build() {   # build [HOST]
 set -euo pipefail
 export PATH=$HOME/.cargo/bin:$PATH
 B=/mnt/bko-ram/bs2all-build W=$HOME/backotter-work/$BS2_WT D=/bkoscratch/backshot2
+# (A root-owned $D, made by a step under sudo on a host that never had it, back to m's: bs2's root_mine())
+[ ! -d $D ] || [ -w $D -a -x $D ] || sudo -n chown "$(id -u):$(id -g)" $D
 rm -rf $D/bin.new && mkdir -p $D/bin.new $D/build-log
 WEAR_TAG=bs2all:build ~/backotter-work/cmp-run.sh --reserve 6 4 bash -c "
   set -euo pipefail; mkdir -p $B; cd $W
@@ -150,8 +153,19 @@ WEAR_TAG=bs2all:build ~/backotter-work/cmp-run.sh --reserve 6 4 bash -c "
   cd holt && CARGO_TARGET_DIR=$B/plan RUSTUP_TOOLCHAIN=1.94.1 cargo test --release --no-run --test bs2_plan
   cp \"\$(ls -t $B/plan/release/deps/bs2_plan-* | grep -v '\.d\$' | head -1)\" $D/bin.new/bs2_plan
   rm -rf $B"
-cd $D && { [ ! -d bin ] || mv bin bin.prev-$(date +%Y%m%d-%H%M); } && mv bin.new bin
-cd $W && WEAR_TAG=bs2all:caps ~/backotter-work/cmp-run.sh --reserve 2 2 sudo -E testvm/backshot2/bs2-host caps
+# caps (bs2-host caps: bin/caps.json) reads CAPS_SRC's preparation at its current
+# generation, which nothing above makes: prepared first, as bs2's prep_cmd() does (as root
+# under cmp-run.sh, the room of bs2's prep_room(): nothing to do when ready), with the new
+# bin in place (bs2-host source prepares anew for another bko-holt).  Either failing puts
+# the old bin back (the new one kept as bin.failed-DATE): never a bin/ without caps.json.
+CAPS_SRC=alpine324 S=$(date +%Y%m%d-%H%M)
+cd $D && { [ ! -d bin ] || mv bin bin.prev-$S; } && mv bin.new bin
+if ! { cd $W && WEAR_TAG=bs2all:source ~/backotter-work/cmp-run.sh --reserve 2 3 sudo -E testvm/backshot2/bs2-host source $CAPS_SRC &&
+       WEAR_TAG=bs2all:caps ~/backotter-work/cmp-run.sh --reserve 2 2 sudo -E testvm/backshot2/bs2-host caps $CAPS_SRC; }; then
+  cd $D && rm -rf bin.failed-$S && mv bin bin.failed-$S && { [ ! -d bin.prev-$S ] || mv bin.prev-$S bin; }
+  echo "bs2all: bs2-host source/caps $CAPS_SRC failed: bin/ is the old one again (the new: $D/bin.failed-$S)" >&2
+  exit 1
+fi
 sha256sum $D/bin/bko-holt $D/bin/bs2_plan
 EOF
     echo "$(date +%H:%M) bs2 bin $h"
@@ -181,5 +195,5 @@ case ${1:-} in
     name) resolve "${2:-}" ;;
     wait) run=$(resolve "${2:-}") || exit 2; wait_for "$run" ;;
     report) run=$(resolve "${2:-}") || exit 2; "$bs2" BackShot2All report "$run" ;;
-    *) sed -n '2,32p' "$0" | sed 's/^# \{0,1\}//'; exit 2 ;;
+    *) sed -n '2,34p' "$0" | sed 's/^# \{0,1\}//'; exit 2 ;;
 esac

@@ -332,7 +332,7 @@ pub fn safe_lvm_name(name: &str) -> bool {
 /// (`/dev/mapper/NAME`, `/dev/md/NAME`) and in argv: 1 to 127 bytes (the
 /// kernel's `DM_NAME_LEN` with its NUL), not `.` or `..`, no `/` or control
 /// byte, and not starting with `-`.  Any other byte (`:`, a space, UTF-8) is
-/// the source's and stays.
+/// the source's and stays (a mapping's node has `dm_escaped`'s name).
 pub fn safe_dev_name(name: &str) -> bool {
     !name.is_empty()
         && name.len() <= 127
@@ -340,6 +340,62 @@ pub fn safe_dev_name(name: &str) -> bool {
         && name != ".."
         && !name.starts_with('-')
         && !name.bytes().any(|b| b == b'/' || b.is_ascii_control())
+}
+
+/// The name device-mapper gives the mapping NAME, in the kernel
+/// (`/sys/block/dm-N/dm/name`) and for its node under /dev/mapper:
+/// libdevmapper, which cryptsetup and dmsetup name it through, writes every
+/// byte but ASCII letters, digits and `#+-.:=@_` as `\xNN`, and takes a NAME
+/// with a `\x` in it as written so already.
+pub fn dm_escaped(name: &str) -> String {
+    if name.contains("\\x") {
+        return name.to_string();
+    }
+    let mut out = String::with_capacity(name.len());
+    for b in name.bytes() {
+        if dm_plain(b) {
+            out.push(char::from(b));
+        } else {
+            out.push_str(&format!("\\x{b:02x}"));
+        }
+    }
+    out
+}
+
+/// Whether device-mapper keeps the byte B of a name as it is.
+fn dm_plain(b: u8) -> bool {
+    b.is_ascii_alphanumeric() || b"#+-.:=@_".contains(&b)
+}
+
+/// Whether `cryptsetup open` takes NAME for a LUKS container's mapping: a
+/// `safe_dev_name` that is at most 127 bytes once escaped (`dm_escaped`),
+/// and hasn't both a `\xNN` and a byte still to escape.  The mapping's UUID
+/// ends in NAME, after 45 bytes: cryptsetup cuts it to 128, and it may be
+/// no longer once escaped.  So NAME's first 83 bytes must fit in 83 when
+/// escaped: 10 Cyrillic letters do (80), 11 don't (88).
+pub fn safe_luks_name(name: &str) -> bool {
+    // B's length once escaped; None where libdevmapper refuses it.
+    let escaped = |b: &[u8]| -> Option<usize> {
+        let (mut len, mut done, mut left, mut rest) = (0, false, false, b);
+        while let [c, after @ ..] = rest {
+            if rest.starts_with(br"\x") {
+                rest = rest.get(4..)?;
+                done = true;
+                len += 4;
+            } else {
+                rest = after;
+                left |= !dm_plain(*c);
+                len += if dm_plain(*c) { 1 } else { 4 };
+            }
+        }
+        (!(done && left)).then_some(len)
+    };
+    let b = name.as_bytes();
+    safe_dev_name(name)
+        // Escaped twice, to libdevmapper.
+        && !name.contains(r"\x5cx")
+        && escaped(b).is_some_and(|n| n <= 127)
+        && escaped(&b[..b.len().min(83)]).is_some_and(|n| n <= 83)
 }
 
 /// BUF filled from R as far as it goes; how much was read (less only at
@@ -394,12 +450,19 @@ impl FakeRunner {
     }
 }
 
+/// A command as `FakeRunner`'s answers name it: a descriptor of ours
+/// (`crate::lukscopy`'s private copy) is /proc/PID/fd/N.
+fn fake_key(prog: &str, args: &[&str]) -> String {
+    let ours = format!("/proc/{}/fd/", std::process::id());
+    std::iter::once(prog)
+        .chain(args.iter().map(|a| if a.starts_with(&ours) { "/proc/PID/fd/N" } else { *a }))
+        .collect::<Vec<_>>()
+        .join(" ")
+}
+
 impl Runner for FakeRunner {
     fn run(&self, prog: &str, args: &[&str]) -> Option<String> {
-        let key = std::iter::once(prog)
-            .chain(args.iter().copied())
-            .collect::<Vec<_>>()
-            .join(" ");
+        let key = fake_key(prog, args);
         self.calls.borrow_mut().push(key.clone());
         if !self.installed(prog) {
             return None;
@@ -408,10 +471,7 @@ impl Runner for FakeRunner {
     }
 
     fn run_code(&self, prog: &str, args: &[&str]) -> Option<(String, i32)> {
-        let key = std::iter::once(prog)
-            .chain(args.iter().copied())
-            .collect::<Vec<_>>()
-            .join(" ");
+        let key = fake_key(prog, args);
         match self.run(prog, args) {
             Some(o) => Some((o, 0)),
             None => self.exits.get(&key).map(|&c| (String::new(), c)),
@@ -487,6 +547,8 @@ pub struct Sys {
     /// Set when the dump runs in a source `bko-holt source open` mounted.
     source: Option<SourceChroot>,
     warnings: RefCell<Vec<String>>,
+    /// The LUKS headers the dump has looked at, by node.
+    pub(crate) luks_looks: RefCell<HashMap<String, crate::lukscopy::Looked>>,
     /// The kernel's time zone (`sys_tz`'s `tz_minuteswest`, minutes west of
     /// UTC) when this is the running system: Linux's vfat reads and writes
     /// FAT's local-time stamps through it (`crate::report` records it, load
@@ -514,6 +576,7 @@ impl Sys {
             privileged,
             source: None,
             warnings: RefCell::new(Vec::new()),
+            luks_looks: RefCell::default(),
             sys_tz: None,
             keyboard_desktop: false,
             handles: HashMap::new(),
@@ -1045,6 +1108,54 @@ impl Sys {
                 None
             }
         }
+    }
+
+    /// Partition PART, which starts at byte START of the disk DISK, to read
+    /// what it holds now; and the byte it starts at in what was opened.  Its
+    /// own node is read, past the page cache (`FileSource::open_now`): the
+    /// kernel keeps another cache for DISK, for as long as any partition of
+    /// it is in use, and what is written to PART never gets there.  What
+    /// either node has yet to write is written first.  With no such node (an
+    /// image file's partition) DISK is read.
+    pub fn open_part(&self, part: &str, disk: &str, start: u64) -> Option<(FileSource, u64)> {
+        if !self.privileged {
+            return None;
+        }
+        // PART last: what a file system mounted from it writes stands.
+        self.flush(disk);
+        self.flush(part);
+        if let Ok(f) = FileSource::open_now(&self.p(part)) {
+            return Some((f, 0));
+        }
+        match FileSource::open_now(&self.p(disk)) {
+            Ok(f) => Some((f, start)),
+            Err(e) => {
+                self.warn(format!("{disk}: {e}"));
+                None
+            }
+        }
+    }
+
+    /// Has the kernel write to the disk what NODE, the node of a disk or a
+    /// partition, and a file system mounted from it have yet to write, and
+    /// empty NODE's page cache.  A warning where that can't be done.  Nothing
+    /// is done or said where this kernel has no such device, so that nothing
+    /// was written through it: an image file, a partition it doesn't show.
+    pub fn flush(&self, node: &str) {
+        let name = node.trim_start_matches("/dev/").replace('/', "!");
+        if !self.runs_commands || !self.exists(&format!("/sys/class/block/{name}")) {
+            return;
+        }
+        let (why, what) = if !self.installed("blockdev") {
+            ("blockdev isn't installed".to_string(), "the disks")
+        } else if self.run("blockdev", &["--flushbufs", node]).is_some() {
+            return;
+        } else if let Err(e) = std::fs::File::open(self.p(node)) {
+            (format!("{node} can't be opened ({e})"), node)
+        } else {
+            (format!("`blockdev --flushbufs {node}` failed"), node)
+        };
+        self.warn(format!("{why}, so changes to {what} that weren't synced yet may not have been read: run `sync`, then try again"));
     }
 
     pub fn run(&self, prog: &str, args: &[&str]) -> Option<String> {
@@ -2133,7 +2244,7 @@ mod tests {
                 .is_ok_and(|s| s.success())
         };
         if !set("y") {
-            eprintln!("skipped: no setfattr, or no user.* xattrs here");
+            crate::skip::skip("no setfattr, or no user.* xattrs here");
             return;
         }
         assert!(is_opaque(&d));
@@ -2467,6 +2578,71 @@ mod tests {
         }
     }
 
+    /// What libdevmapper 1.02.205 made of each name: the kernel's name and
+    /// the node of a LUKS container `cryptsetup open` opened under it
+    /// (czerny, 2026-12-23).
+    #[test]
+    fn dm_escaped_is_device_mappers_name() {
+        for (name, node) in [
+            ("plain_1.2", "plain_1.2"),
+            ("#+-.:=@_", "#+-.:=@_"),
+            ("donn\u{e9}es", r"donn\xc3\xa9es"),
+            ("\u{6570}\u{636e}", r"\xe6\x95\xb0\xe6\x8d\xae"),
+            ("data(1)", r"data\x281\x29"),
+            ("a b", r"a\x20b"),
+            (
+                "!\"$%&'()*,;<>?",
+                r"\x21\x22\x24\x25\x26\x27\x28\x29\x2a\x2c\x3b\x3c\x3e\x3f",
+            ),
+            (r"[\]^`{|}~", r"\x5b\x5c\x5d\x5e\x60\x7b\x7c\x7d\x7e"),
+            // Escaped already.
+            (r"donn\xc3\xa9es", r"donn\xc3\xa9es"),
+        ] {
+            assert_eq!(dm_escaped(name), node, "{name}");
+        }
+    }
+
+    /// Which names `cryptsetup open` gave a LUKS container, LUKS1 and LUKS2
+    /// alike, and which it refused (cryptsetup 2.7.5, libdevmapper
+    /// 1.02.205, czerny, 2026-12-23).
+    #[test]
+    fn a_safe_luks_name_is_one_cryptsetup_opens() {
+        let d = |n: usize| "d".repeat(n);
+        let ze = |n: usize| "\u{437}".repeat(n);
+        for (name, opens) in [
+            // Nothing to escape: the name's own 127 bytes are the limit.
+            (d(127), true),
+            (d(128), false),
+            // 83 bytes once escaped, and more.
+            (format!("({}", d(79)), true),
+            (format!("({}", d(80)), false),
+            (format!("ddd{}", ze(10)), true),
+            (ze(11), false),
+            (ze(15) + "ddd", false),
+            // Byte 84 is the first that the UUID doesn't have.
+            (format!("{}({}", d(82), d(17)), false),
+            (format!("{}({}", d(83), d(16)), true),
+            (format!("{}({}", d(83), d(40)), true),
+            (format!("{}({}", d(83), d(41)), false),
+            // Escaped already: as it is, unless the UUID ends inside a
+            // `\xNN`.
+            (r"\x41".to_string() + &d(123), true),
+            (format!(r"{}\x41{}", d(79), d(17)), true),
+            (format!(r"{}\x41{}", d(80), d(16)), false),
+            (format!(r"{}\x41{}", d(82), d(14)), false),
+            (format!(r"{}\x41{}", d(83), d(13)), true),
+            // Only some of it, a `\xNN` cut short, and escaped twice.
+            (r"a\x20b(c)".to_string(), false),
+            (r"(a)\x20".to_string(), false),
+            (r"a\x2".to_string(), false),
+            (r"a\x5cx41".to_string(), false),
+            (r"a\".to_string(), true),
+            ("../sda".to_string(), false),
+        ] {
+            assert_eq!(safe_luks_name(&name), opens, "{name}");
+        }
+    }
+
     #[test]
     fn reads_under_root() {
         let t = Tree::new("sys");
@@ -2504,6 +2680,105 @@ mod tests {
         assert!(priv_.open_dev("/dev/sdb").is_none());
         assert_eq!(priv_.warnings().len(), 1);
         assert!(priv_.warnings()[0].starts_with("/dev/sdb: "));
+    }
+
+    /// A disk and its first partition, as the kernel has them.
+    fn part_tree(tag: &str) -> Tree {
+        let t = Tree::new(tag);
+        t.file("/dev/sda", [1u8; 4096])
+            .file("/dev/sda1", [2u8; 1024])
+            .dir("/sys/class/block/sda")
+            .dir("/sys/class/block/sda1");
+        t
+    }
+
+    const FLUSHES: [&str; 2] = [
+        "blockdev --flushbufs /dev/sda",
+        "blockdev --flushbufs /dev/sda1",
+    ];
+
+    /// Its own node, the disk's and it flushed first; without one, its
+    /// place on the disk.
+    #[test]
+    fn open_part_reads_the_partitions_own_node() {
+        let t = part_tree("sys-part");
+        let r = FakeRunner::default()
+            .with(FLUSHES[0], "")
+            .with(FLUSHES[1], "");
+        let calls = r.calls.clone();
+        let s = Sys::new(t.root(), Box::new(r), true);
+        let read = |part: &str| {
+            let (f, at) = s.open_part(part, "/dev/sda", 2048)?;
+            Some((at, f.read_at(at, 1)))
+        };
+        assert_eq!(read("/dev/sda1"), Some((0, vec![2])));
+        assert_eq!(*calls.borrow(), FLUSHES);
+        // One the kernel doesn't show: nothing is written through its node.
+        assert_eq!(read("/dev/sda2"), Some((2048, vec![1])));
+        assert_eq!(calls.borrow()[2..], FLUSHES[..1]);
+        assert!(s.warnings().is_empty());
+        let unpriv = Sys::new(t.root(), Box::new(FakeRunner::default()), false);
+        assert!(unpriv.open_part("/dev/sda1", "/dev/sda", 2048).is_none());
+    }
+
+    /// What was written to the partition through the disk's node, and isn't
+    /// on the disk yet, is read too.
+    #[test]
+    fn open_part_reads_what_the_disks_node_has_yet_to_write() {
+        struct Kernel(PathBuf);
+        impl Runner for Kernel {
+            fn run(&self, prog: &str, args: &[&str]) -> Option<String> {
+                if fake_key(prog, args) == FLUSHES[0] {
+                    std::fs::write(&self.0, [3u8; 1024]).unwrap();
+                }
+                Some(String::new())
+            }
+        }
+        let t = part_tree("sys-part-disk");
+        let s = Sys::new(t.root(), Box::new(Kernel(t.p("/dev/sda1"))), true);
+        let (f, at) = s.open_part("/dev/sda1", "/dev/sda", 2048).unwrap();
+        assert_eq!((at, f.read_at(0, 1)), (0, vec![3]));
+    }
+
+    /// What may be older than the last write is said: blockdev isn't
+    /// installed or fails, or the partition's node can't be opened, so that
+    /// its place on the disk is read.  Not where nothing can be: a partition
+    /// the kernel doesn't show, an image file, another root (--sysroot).
+    #[test]
+    fn open_part_says_what_it_may_have_missed() {
+        let t = part_tree("sys-part-warn");
+        t.dir("/sys/class/block/sda3").file("/a.img", [4u8; 4096]);
+        let read = |s: &Sys, part: &str, disk: &str| {
+            let (f, at) = s.open_part(part, disk, 2048).unwrap();
+            (at, f.read_at(at, 1), s.warnings())
+        };
+        let runs = |r: FakeRunner| Sys::new(t.root(), Box::new(r.with(FLUSHES[0], "")), true);
+        let said = |why: &str, what: &str| {
+            vec![format!(
+                "{why}, so changes to {what} that weren't synced yet may not have been read: run `sync`, then try again"
+            )]
+        };
+        let s = runs(FakeRunner::default().without("blockdev"));
+        let none = said("blockdev isn't installed", "the disks");
+        assert_eq!(read(&s, "/dev/sda1", "/dev/sda"), (0, vec![2], none));
+        let s = runs(FakeRunner::default());
+        let failed = said("`blockdev --flushbufs /dev/sda1` failed", "/dev/sda1");
+        assert_eq!(read(&s, "/dev/sda1", "/dev/sda"), (0, vec![2], failed));
+        let s = runs(FakeRunner::default());
+        let gone = said(
+            "/dev/sda3 can't be opened (No such file or directory (os error 2))",
+            "/dev/sda3",
+        );
+        assert_eq!(read(&s, "/dev/sda3", "/dev/sda"), (2048, vec![1], gone));
+
+        let s = runs(FakeRunner::default());
+        assert_eq!(read(&s, "/dev/sda2", "/dev/sda"), (2048, vec![1], vec![]));
+        let s = Sys::new(t.root(), Box::new(FakeRunner::default()), true);
+        assert_eq!(read(&s, "/a.img1", "/a.img"), (2048, vec![4], vec![]));
+        let mut s = Sys::new(t.root(), Box::new(FakeRunner::default()), true);
+        s.runs_commands = false;
+        assert_eq!(read(&s, "/dev/sda1", "/dev/sda"), (0, vec![2], vec![]));
+        assert_eq!(read(&s, "/dev/sda3", "/dev/sda"), (2048, vec![1], vec![]));
     }
 
     #[test]

@@ -560,10 +560,20 @@ class RefreshHoltArm64(unittest.TestCase):
         self.t = os.path.realpath(tempfile.mkdtemp(prefix="t2-bb13-holt-"))
         self.addCleanup(shutil.rmtree, self.t, True)
         self.w, self.hr = os.path.join(self.t, "w"), os.path.join(self.t, "hr")
-        for rel in ("bko-holt", "linux-arm64/bko-holt", "netbsd/bko-holt"):
-            wr(os.path.join(self.hr, "holt-bin", self.CODE, rel), rel + "\n", 0o755)
-        self.note = os.path.join(self.hr, "holt-bin", self.CODE, "linux-arm64", "bko-holt.build")
+        self.src = os.path.join(self.hr, "holt-bin", self.CODE)
+        wr(os.path.join(self.src, "linux-arm64", "bko-holt"), "linux-arm64/bko-holt\n", 0o755)
+        # HoltTest2's builds, with its notes on them.
+        self.builds = []
+        self.built("bko-holt", "netbsd/bko-holt")
+        self.note = os.path.join(self.src, "linux-arm64", "bko-holt.build")
         wr(self.note, build_note("linux-arm64/bko-holt\n", H40))
+
+    def built(self, *rels):
+        self.builds += rels
+        for rel in rels:
+            wr(os.path.join(self.src, rel), rel + "\n", 0o755)
+        wr(os.path.join(self.src, "SHA256SUMS"), "".join(f"{sha(rel + chr(10))}  {rel}\n" for rel in self.builds))
+        wr(os.path.join(self.src, "BUILD-INFO"), f"bko-holt code {self.CODE} (holt {H40[:7]}), HoltTest2's builds\n")
 
     def run_it(self, *plats):
         return subprocess.run([BASH, os.path.join(STICK, "img-refresh-holt.sh"), H40, self.CODE] + list(plats),
@@ -597,10 +607,19 @@ class RefreshHoltArm64(unittest.TestCase):
         r = self.run_it()
         self.assertEqual(r.returncode, 2)
         self.assertIn("/freebsd/bko-holt", r.stderr)
-        for p in ("dragonfly", "freebsd", "openbsd", "illumos", "haiku"):
-            wr(os.path.join(self.hr, "holt-bin", self.CODE, p, "bko-holt"), p, 0o755)
+        self.built(*(f"{p}/bko-holt" for p in ("dragonfly", "freebsd", "openbsd", "illumos", "haiku")))
         self.assertEqual(self.run_it().returncode, 0)
         self.assertFalse(os.path.exists(os.path.join(self.w, "holt-bin", "linux-arm64")))
+
+    def test_alone_it_needs_none_of_holttest2s_notes(self):
+        for n in ("SHA256SUMS", "BUILD-INFO"):
+            os.remove(os.path.join(self.src, n))
+        r = self.run_it("linux-arm64")
+        self.assertEqual(r.returncode, 0, r.stderr)
+        self.assertEqual(sorted(os.listdir(os.path.join(self.w, "holt-bin"))), ["SHA256SUMS", "linux-arm64"])
+        r = self.run_it("linux", "linux-arm64")
+        self.assertEqual(r.returncode, 2, r.stdout + r.stderr)
+        self.assertIn("nothing to check the builds against", r.stderr)
 
 
 @unittest.skipUnless(LINUX and RD.REAL_RSYNC, "needs flock, GNU cp and rsync")

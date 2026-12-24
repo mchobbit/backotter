@@ -385,6 +385,14 @@ mod tests {
     }
 
     #[test]
+    fn an_f1_split_across_reads_is_dropped() {
+        // The Linux console's F1, its bytes read one by one, then a key;
+        // and one whose last byte never comes: the next key is taken.
+        let mut e = events(&[(10, b"\x1b"), (60, b"["), (110, b"["), (160, b"A"), (170, b"x"), (300, b"\x1b[["), (450, b"A")]);
+        assert_eq!(just_keys(&all(&mut e, 1000)), [Char('x'), Char('A')]);
+    }
+
+    #[test]
     fn a_split_longer_than_the_timeout_is_esc_then_keys() {
         // The plan's risk: on a slow line ESC [ A read as Esc, [ and A.
         let mut e = events(&[(10, b"\x1b"), (200, b"[A")]);

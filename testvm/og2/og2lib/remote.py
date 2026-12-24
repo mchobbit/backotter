@@ -42,6 +42,29 @@ def table_hosts(table=None):
     return [r["name"] for r in (t or {}).get("hosts") or () if r.get("enabled", True)]
 
 
+def detached_line(cmd, log):
+    """The shell line that starts CMD detached, its output to LOG, and returns at once.  Only the redirected
+    setsid goes to the background: `mkdir && setsid ... & echo` puts the whole list in a subshell that
+    holds ssh's stdout and stderr, and ssh then returns when CMD ends.  A LOG that can't be made: not 0."""
+    lq = shlex.quote(log)
+    return (f"mkdir -p {shlex.quote(os.path.dirname(log))} && : >>{lq} && "
+            f"{{ setsid nohup sh -c {shlex.quote(cmd)} >>{lq} 2>&1 </dev/null & echo started; }}")
+
+
+def unsure(rc):
+    """True for a start's exit that is ssh's or timeout's own: the command may run on the host all the same."""
+    return rc in (124, 137, 143, 255) or rc < 0
+
+
+def landed(remote, host, log, stop=None):
+    """After a start with an unsure() exit: True, HOST has its LOG (it ran, or runs); False, it has not (and the
+    stop file STOP is put there first, so that a start still on its way leaves); None, HOST gives no answer."""
+    put = f"mkdir -p {shlex.quote(os.path.dirname(stop))} && : >{shlex.quote(stop)} && " if stop else ""
+    rc, out, _ = remote.run(host, f"if [ -e {shlex.quote(log)} ]; then echo og2-landed; "
+                                  f"else {put}echo og2-not-landed; fi")
+    return {"og2-landed": True, "og2-not-landed": False}.get((out or "").strip()) if rc == 0 else None
+
+
 class Remote:
     def __init__(self, timeout=120, table=None):
         self.timeout = timeout
@@ -60,10 +83,9 @@ class Remote:
         return r.returncode, r.stdout, r.stderr
 
     def start(self, host, cmd, log):
-        """CMD on HOST detached (setsid nohup, output to LOG there); (exit, stdout, stderr) of the start."""
-        line = (f"mkdir -p {shlex.quote(os.path.dirname(log))} && "
-                f"setsid nohup sh -c {shlex.quote(cmd)} >>{shlex.quote(log)} 2>&1 </dev/null & echo started")
-        return self.run(host, line)
+        """CMD on HOST detached (setsid nohup, output to LOG there); (exit, stdout, stderr) of the start.
+        An exit unsure() names may come of a start that worked: ask landed() before starting CMD again."""
+        return self.run(host, detached_line(cmd, log))
 
     def push(self, host, src, dst, excludes=()):
         """rsync -a --delete SRC/ to HOST:DST/."""

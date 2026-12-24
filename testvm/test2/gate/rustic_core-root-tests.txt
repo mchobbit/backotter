@@ -1,0 +1,86 @@
+# The rustic_core fork's tests that need root, or a file system m's TMPDIR
+# (tmpfs) isn't, which gate:fork-root:rustic_core runs as root
+# (testvm/test2/gate/fork-root-core.sh).  Rust's tests can't skip: these print
+# why and return, or just return, and cargo calls them ok.  The rest of the
+# suite stays m's (testvm/audit/fork-tests.sh).  Only these run as root; a new
+# one runs once it is reviewed and listed here.  The layer's root-list need
+# FAILs for a test in neither a "run" nor an "out" line that printed as m that
+# it was skipped (results.py's SAID_SKIP), or that may return early and says
+# nothing (rust-quiet-tests.py, from the source).  A listed test that prints
+# that it was skipped FAILs.
+#
+#   run BIN TEST [FS]  # what it mounts or writes, and that it touches only
+#                      # loop devices and temporary files it makes itself, or
+#                      # the file systems fork-root-core.sh makes for it; FS
+#                      # (ext4, btrfs, jfs, bcachefs, zfs): the one of those
+#                      # it needs (TMPDIR is there; where it couldn't be made,
+#                      # the test isn't run and FAILs)
+#   out BIN TEST       # why it stays out
+#
+# BIN is the test binary (the crate, or the file in tests/), TEST its whole
+# name.  Reviewed against rustic_core 3cece1b2f (branch backotter) on
+# 2026-12-23: 26 tests, 25 left out.  Every temporary directory below is
+# tempfile::tempdir's, under TMPDIR, in the script's reserved RAM directory;
+# every LoopMount or loop_* image is a sparse file there, mounted with mount -o
+# loop and unmounted when the test drops it; test repositories are in memory.
+# fork-root-core.sh unmounts, detaches and removes by path what is left.  None
+# needs a network, a guest, or a device or pool of the host.
+
+run rustic_core backend::local_destination::bko::tests::selinux_label_never_removed # one file in its tempdir given user.old and security.selinux xattrs (root may set security.* on tmpfs; the hosts run no SELinux), then the xattrs of a node without any; nothing is mounted
+run rustic_core backend::osattrs::linux::tests::fat_attrs_on_vfat # LoopMount: a 64 MiB vfat image (mkfs.vfat); files, directories and FAT attribute ioctls only inside it
+run rustic_core backend::osattrs::linux::tests::restore_takes_off_fat_attrs_the_node_lacks # LoopMount: a 64 MiB vfat image; files, directories and FAT attributes only inside it
+run rustic_core backend::osattrs::linux::tests::restore_leaves_fat_casefolding_quietly # LoopMount: a 64 MiB vfat image; inode flags asked for on two directories, a file and the root directory inside it, which FAT refuses
+run rustic_core backend::osattrs::linux::tests::xfs_options_on_xfs # LoopMount: a 320 MiB XFS image (mkfs.xfs -q -f); xfs_io extsize and chattr and the restore's own calls on files and directories inside it; one tempdir off XFS
+run rustic_core backend::osattrs::linux::tests::xfs_rtinherit_refused_alone # LoopMount: a 320 MiB XFS image (mkfs.xfs -r extsize=64k, no realtime device); XFS options on one directory inside it
+run rustic_core backend::osattrs::linux::tests::restore_takes_off_inherited_flags_on_btrfs # LoopMount: a 256 MiB btrfs image (mkfs.btrfs -q -f); inode flags and the btrfs.compression property on files and directories inside it
+run rustic_core backend::osattrs::linux::tests::restore_leaves_casefolding_the_node_lacks # LoopMount: a 64 MiB ext4 image with casefold (mkfs.ext4 -O casefold); casefolding and nodump on two directories and a file inside it
+run rustic_core backend::osattrs::linux::tests::clear_restricting_flags_clears_i_and_a_only # one file in its tempdir: immutable, append-only and nodump set with FS_IOC_SETFLAGS (CAP_LINUX_IMMUTABLE), cleared, and the file rewritten; it says nothing where they can't be set, which the three chattr +i tests of integration below would, in the same TMPDIR; nothing is mounted
+run rustic_core backend::osattrs::linux::tests::restricting_flags_held_go_back_on_other_names # one file with two names in its tempdir made immutable, cleared, one name removed and the flag put back on the other, then the same for that one; as silent as the one above; nothing is mounted
+run rustic_core backend::osattrs::linux::tests::restore_takes_off_dos_flags_the_node_lacks zfs # a file and a directory in its tempdir on the script's pool: their ZFS DOS flags; silent off ZFS (zfs_holes_left_alone asserts that the pool is ZFS)
+run rustic_core backend::osattrs::linux::tests::zfs_dos_flags_round_trip zfs # a file and its tempdir on the script's pool: their ZFS DOS flags; off ZFS it checks only that there are none
+run rustic_core backend::osattrs::linux::tests::bcachefs_dir_options_inherited bcachefs # in BKO_BCACHEFS_TEST_DIR, on the script's bcachefs: a directory rustic-d with three files, their project IDs and bcachefs options, removed at the end; silent without that variable, which the bcachefs in this line rules out (it asserts bcachefs with it)
+run rustic_core backend::osattrs::sparse::tests::hidden_hole_in_preallocated_file ext4 # in BKO_TEST_FIEMAP_DIR, on the script's ext4: a 4 MiB file preallocated, half written, one block punched out and filled again
+run rustic_core backend::osattrs::sparse::tests::hidden_holes_real_files ext4 # three files of up to 9 MiB (one sparse, one preallocated) in its tempdir on the script's ext4; as m, on tmpfs, it leaves out FIEMAP
+run rustic_core backend::osattrs::sparse::tests::zfs_holes_left_alone zfs # in BKO_TEST_ZFS_DIR, on the script's pool: an 8 MiB file of zeros, made read-only
+run rustic_core backend::osattrs::sparse::tests::btrfs_allocates_only_nocow btrfs # in BKO_TEST_BTRFS_DIR, on the script's btrfs: three 4 MiB files, chattr +C on two
+run rustic_core backend::osattrs::sparse::tests::has_holes_generic_seek_hole jfs # in BKO_TEST_GENERIC_SEEK_HOLE_DIR, on the script's JFS: a sparse 32 MiB file and one of 1 MiB
+run rustic_core commands::restore::fresh::tests::target_fresh_with_a_mount_in_it # two tmpfs mounts (mount -t tmpfs) at directories it makes below its tempdir; files and directories in them; both unmounted before its checks
+run integration integration::restore::test_restore_xfs_options # loop_xfs: a 320 MiB XFS image; two restores into it, xfs_io chattr +t on a restored directory between them
+run integration integration::restore::test_restore_xfs_options_stopped # loop_xfs: a 320 MiB XFS image; restores into it, one planned and dropped, one that fails midway; xfs_io chattr +t on a restored directory
+run integration integration::restore::test_restore_xfs_options_destination # loop_xfs: a 320 MiB XFS image; a restore into a directory made in it with XFS options (xfs_io extsize, chattr +tS)
+run integration integration::restore::test_restore_delete_leaves_a_case_variant # loop_ext4_casefold: a 64 MiB ext4 image with casefold, chattr +F on a directory in it; two restores with --delete, one --exact, into that directory
+run integration integration::restore::test_restore_exact_flags_left_where_nothing_changes # exact restores into its tempdir over a file made immutable and a directory made append-only there (chattr +i, +a); it takes the flags off again; nothing is mounted
+run integration integration::restore::test_restore_exact_flags_back_on_other_names # an exact restore into its tempdir over a file made immutable (chattr +i) that has a name in a second tempdir; it takes the flag off both names; nothing is mounted
+run integration integration::restore::test_restore_exact_delete_link_group_in_the_way # an exact --delete restore into its tempdir over two hard-linked files made immutable there (chattr +i); it takes the flag off every name in that directory; nothing is mounted
+
+# m runs these in full: they return as root, who can read or write what they make unreadable or read-only
+out integration integration::backup::test_backup_counts_what_it_left_out
+out integration integration::backup::test_backup_unreadable_file_sets_error_count
+out integration integration::restore::test_restore_counts_what_delete_left
+out integration integration::restore::test_restore_exact_unbroken_link_left_alone
+out integration integration::restore::test_restore_failed_contents_get_no_mtime
+out integration integration::restore::test_restore_link_failure_goes_on
+# these run themselves again in a child process with a temporary directory of its own; the parent returns once the child has passed
+out integration integration::bko_tmpdir::test_backup_with_tmpdir_in_source
+out integration integration::bko_tmpdir::test_restore_delete_with_tmpdir_in_destination
+out rustic_core commands::restore::prepare::tests::no_entry_after_put_back
+out rustic_core commands::restore::prepare::tests::removal_leaves_the_links_directory_and_its_links
+out walkdir longpath::tests::a_link_directory_not_made_is_reported
+out walkdir longpath::tests::a_long_temporary_directory_serves_the_long_chunk
+out walkdir longpath::tests::a_symlink_in_the_temporary_directory_is_followed_once
+# m's tmpfs has what they return without: holes and SEEK_HOLE, an fallocate that allocates, user.* attributes, no project ID
+out integration integration::restore::test_restore_sparse
+out rustic_core backend::ignore::mapper::tests::xattrs_sorted
+out rustic_core backend::osattrs::linux::tests::no_project_id_no_attribute
+out rustic_core backend::osattrs::linux::tests::xattr_values_are_read_whole
+out rustic_core backend::osattrs::sparse::seek::tests::hole_reader_past_4_gib
+out rustic_core backend::osattrs::sparse::tests::has_holes_finds_holes
+out rustic_core backend::osattrs::sparse::tests::preallocated_has_no_holes
+# they return only where TMPDIR is on a file system they aren't about (FAT or XFS; bcachefs)
+out rustic_core backend::osattrs::linux::tests::fat_attrs_and_xfs_options_elsewhere_are_unsupported
+out rustic_core backend::osattrs::linux::tests::no_options_early_off_bcachefs
+# they return only on another system (no extended attributes; no /sys)
+out integration integration::backup::test_backup_excludes_xattr_entries
+out walkdir tests::recursive::same_file_system
+# the return is of one malformed input's closure, not the test's
+out rustic_core backend::osattrs::haiku_attrs::tests::attrs_malformed

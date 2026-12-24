@@ -540,7 +540,11 @@ class Stopped(Base):
         self.assertEqual((self.t / "args").read_text(), "some args\n")
 
     def test_a_slow_end_is_waited_for(self):
-        p = self.start(f"trap 'sleep 2; echo cleanup >>\"{self.t}/order\"' EXIT\ntouch \"{self.t}/up\"\nsleep 300 & wait\n")
+        # ("up" from the child, once it is a program of its own: a TERM to the group between bash's
+        # fork and exec of a background job runs the EXIT trap in that child too, a second "cleanup".
+        # The real install.sh's can run twice so as well, which its lazy unmounts allow.)
+        p = self.start(f"trap 'sleep 2; echo cleanup >>\"{self.t}/order\"' EXIT\n"
+                       f"{BASH} -c 'touch \"{self.t}/up\"; exec sleep 300' & wait\n")
         self.wait_for("up")
         p.terminate()
         # (install.sh's 2 s cleanup, stop_installer's 1 s polls, then on_exit's own: a loaded

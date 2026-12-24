@@ -320,7 +320,7 @@ class RestoreWork(Common):
         (self.t / "diff.txt").write_text(diff)
         script = (f'RUN="{self.t}"\nATTEMPT="{self.t}"\nchanges=5\nsay() {{ echo "SAY: $*"; }}\ndie() {{ echo "DIE: $*" >&2; exit 1; }}\n'
                   f'{function(COMMON, "easyos_layout")}{function(COMMON, "easyos_flag_said")}{self.block()}echo "changes=$changes"\n')
-        return self.bash(script)
+        return self.bash(script + 'echo "strict: ${strict_left[*]-}"\n')
 
     DIFF = ('-    "mnt/nvme0n1p2/easyos/.session/tempwork/work"\n'
             '-    "mnt/nvme0n1p2/easyos/.session/tempwork/index/x"\n'
@@ -333,6 +333,8 @@ class RestoreWork(Common):
         self.assertEqual(r.returncode, 0, r.stderr)
         self.assertIn("changes=3", r.stdout)
         self.assertIn("2 of the diff's removals are under EasyOS's /mnt/nvme0n1p2/easyos/.session/tempwork/", r.stdout)
+        # Nor for the strict comparison: what is under tempwork, not tempwork itself.
+        self.assertIn("\nstrict: --without mnt/nvme0n1p2/easyos/.session/tempwork/ overlayfs's work directory, ", r.stdout)
 
     def test_working_directory_at_the_root(self):
         lay = layout()
@@ -340,6 +342,7 @@ class RestoreWork(Common):
         r = self.run_block(lay, '-    "mnt/nvme0n1p2/.session/tempwork/work"\n-    "mnt/nvme0n1p2/easyos/.session/tempwork/work"\n')
         self.assertIn("changes=4", r.stdout)
         self.assertIn("EasyOS's /mnt/nvme0n1p2/.session/tempwork/", r.stdout)
+        self.assertIn("\nstrict: --without mnt/nvme0n1p2/.session/tempwork/ ", r.stdout)
 
     def test_the_layouts_path(self):
         r = self.run_block(layout(at="/mnt/sda2"), self.DIFF)
@@ -370,6 +373,7 @@ class RestoreWork(Common):
         self.assertIn("changes=3", r.stdout)
         self.assertIn("EasyOS's running flag /mnt/nvme0n1p2/easyos/.fsckme.flg: removed by load", r.stdout)
         self.assertIn("EasyOS's running flag /mnt/nvme0n1p2/easyos/.XLOADED: true written false by load", r.stdout)
+        self.assertRegex(r.stdout, r"\nstrict: --without mnt/nvme0n1p2/easyos/\.fsckme\.flg a .* --without mnt/nvme0n1p2/easyos/\.XLOADED a ")
 
     def test_running_flags_only_where_the_log_says(self):
         # No such line (an older bko-holt; the command's own text doesn't count).

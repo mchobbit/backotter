@@ -72,8 +72,13 @@ class TestFamily(unittest.TestCase):
         x = dumpx.clone(self.d)
         dumpx.part(dumpx.disk(x), 2)["sectors"] -= 1
         self.assertIn("kept byte for byte", sculpt.esp_keeps_its_size(self.d, x, [])[0][1])
-        # A FAT that isn't kept so takes its new start, as ever.
-        del dumpx.part(dumpx.disk(x), 2)["esp_image"]
+        # A FAT that isn't kept so takes its new start, as ever, when it recorded
+        # its start; one recording 0 (as Sculpt OS's) keeps 0.
+        p = dumpx.part(dumpx.disk(x), 2)
+        del p["esp_image"]
+        self.assertEqual(p["content"]["hidden_sectors"], 0)
+        self.assertEqual(E._moved(x, dumpx.disk(x), {2: 500}), {})
+        p["content"]["hidden_sectors"] = p["start_lba"]
         self.assertEqual(E._moved(x, dumpx.disk(x), {2: 500}), {"vdb2": {"content": {"hidden_sectors": 500}}})
 
     def test_inode_sizes(self):

@@ -14,9 +14,10 @@
 #   NEED_FILTER  a regex: print only the needs it matches
 # In a throwaway overlay of ~/backotter-work/vms/debian13-zfs (vm-run --snapshot,
 # its overlay in /mnt/bko-ram/PREFIX), taken through guest-slot.sh and
-# cmp-run.sh --reserve 13 5 (the overlay grows to about 12 GiB; on a host whose
-# RAM disk can't hold it, --reserve-ssd 13 5 and the overlay in
-# /bkoscratch/PREFIX: scratch.sh):
+# cmp-run.sh --reserve 5.5 5 (13 5 until 2026-12-22, when the overlay grew to
+# about 12 GiB; with the 128 MiB big-random below its peak, the wear log's
+# rdpeak, was 4.16 GiB on Chopin that day; on a host whose RAM disk can't hold
+# it, --reserve-ssd 5.5 5 and the overlay in /bkoscratch/PREFIX: scratch.sh):
 #   0. attr and acl from apt if missing (the image has neither);
 #   1. fs_roundtrip.py zfs-ds (datasets in the guest's own root pool, xattr=sa), zfs
 #      (pools on files) and ext4 (the guest's /boot type): torture.sh's tree
@@ -36,7 +37,7 @@
 # writes results.json and logs in ~/backotter-work/stictest1/debian13-zfs/logs/,
 # exit 0 if nothing FAILs.
 set -uo pipefail
-[[ $# -ge 3 ]] || { sed -n '2,35p' "$0" >&2; exit 2; }
+[[ $# -ge 3 ]] || { sed -n '2,36p' "$0" >&2; exit 2; }
 BIN=$(cd "$1" && pwd) PORT=$2 PREFIX=$3 FILTER=${4:-}
 WORK=$HOME/backotter-work GUEST=debian13-zfs
 SELF=$(readlink -f "$0")
@@ -48,7 +49,7 @@ if [[ -z ${CHECK_RESERVED:-} ]]; then
     . ${BKO_TESTVM:-$WORK/testvm}/compare/guest-slot.sh
     . "$HERE/../scratch.sh"   # RAM first, the SSD for overflow (img-speed F9)
     slot_take 3 "$(slot_range_here)"
-    stic_scratch 13 5
+    stic_scratch 5.5 5
     CHECK_RESERVED=1 STIC_SCRATCH=$STIC_SCRATCH HOT_C=90 $WORK/cmp-run.sh "${STIC_RES[@]}" "$SELF" "$BIN" "$PORT" "$PREFIX" "$FILTER"
     rc=$?
     slot_give
@@ -109,9 +110,15 @@ grep -q "/setfacl$" "$LOGS/guest.txt" || v FAIL harness "no setfacl in the guest
 # loaded Chopin (t2s-20261208T0552-6a22, 3.17 GiB swapped out in 10 min)
 # took 332 s for zfs-ds and ran zfs past the old 420 s (passes take
 # 250-280 s); zfs went on in the guest and ext4, run beside it, timed out too.
+# torture.sh's big-random is 128 MiB here, not 1 GiB (TORTURE_BIG_MB, default
+# 128 since 2026-12-22, the user's choice): fs_roundtrip.py stores it about
+# seven times in the guest (source, restic's and rustic's repositories, a
+# repository copy, the restores), and that filled the overlay.  Measured on
+# ubuntu24 (2026-12-22, Chopin): the RAM disk's peak (rdpeak) went from 10.40
+# to 4.62 GiB, all 49 checks still PASS.
 for fs in zfs-ds zfs ext4; do
     s=$SECONDS
-    T=1000 vm_ssh "cd /root/bko && BKO_FSRT_PREFIX=$PREFIX RESTIC_BKO=$RB RUSTIC_BKO=$UB timeout -k 60 900 python3 -I $C/fs_roundtrip.py $fs" >"$LOGS/fsrt-$fs.log" 2>&1
+    T=1000 vm_ssh "cd /root/bko && TORTURE_BIG_MB=${TORTURE_BIG_MB:-128} BKO_FSRT_PREFIX=$PREFIX RESTIC_BKO=$RB RUSTIC_BKO=$UB timeout -k 60 900 python3 -I $C/fs_roundtrip.py $fs" >"$LOGS/fsrt-$fs.log" 2>&1
     rc=$?
     rm -rf "${LOGS:?}/fsrt-$fs" && mkdir -p "$LOGS/fsrt-$fs"
     T=300 vm_ssh "d=/root/bko/fs-roundtrip/$PREFIX/$fs; [ -d \$d ] || exit 0; (cd \$d && tar -cf - --exclude=./restic-bko --exclude=./rustic-bko --exclude=./restic-to-rustic --exclude=./rustic-to-restic --exclude=./identity .); rm -rf \$d" |

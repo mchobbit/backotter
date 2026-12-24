@@ -158,8 +158,10 @@ fn problems(layout: &Value) -> Vec<Problem> {
             .collect(),
         ..Mapping::default()
     };
-    // A panic there must not cost a run its backup.
-    match std::panic::catch_unwind(|| commands::build(&l, &o, &m).coded_problems().0) {
+    // A panic there must not cost a run its backup (and nothing of these
+    // three is used again after one).
+    let build = || commands::build(&l, &o, &m).coded_problems().0;
+    match std::panic::catch_unwind(std::panic::AssertUnwindSafe(build)) {
         // (Load looks for these as it maps the disks.)
         Ok(p) => p.into_iter().chain(sizes::problems(layout)).collect(),
         Err(_) => vec!["bko-holt load panicked on this layout".to_string().into()],

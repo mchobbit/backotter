@@ -4,8 +4,10 @@ combined input" on an efivarfs file read with -j or -N, where GNU od reads it.
 The bootstraps' refusals have their own tests (shtools.SecureBootRead, in each
 script's test file); here the guests' records, which only report the state and
 keep their format: ht1.sh's GNOMEOS_SB, gnomeos/probe.sh's efivar and
-ubuntu-core/probe.sh's secure_boot; and no SecureBoot or SetupMode read in
-testvm/ or stick/ skips, nor names a wrong GUID.  No VM, no root."""
+ubuntu-core/probe.sh's secure_boot; and no SecureBoot, SetupMode or other
+efivarfs read in testvm/ or stick/ skips, nor names a wrong GUID
+(nvboot-efivars.sh's reads have their own test, test_nvboot_efivars.py).  No
+VM, no root."""
 
 import os
 import re
@@ -147,12 +149,13 @@ class UbuntuCoreProbe(Vars):
 
 
 class NoSkip(unittest.TestCase):
-    """No line in testvm/ or stick/ that reads SecureBoot or SetupMode does so
-    with od's -j or -N, and no file names the wrong GUID (mageia-, gentoo- and
-    pclinuxos-bootstrap.sh's, which hid the variable).  The tests themselves
-    aside."""
+    """No line in testvm/ or stick/ that reads SecureBoot or SetupMode, or
+    another efivarfs variable (a line naming efivars, the EFI global variable
+    GUID, BootCurrent, BootNext or BootOrder), does so with od's -j or -N, and
+    no file names the wrong GUID (mageia-, gentoo- and pclinuxos-bootstrap.sh's,
+    which hid the variable).  The tests themselves aside."""
     READ = re.compile(r"\bod\b[^|;\n]*\s-(?:[jN]|-skip-bytes|-read-bytes)")
-    SB = re.compile(r"(?i)secure_?boot|setupmode|\bsb_var\b")
+    SB = re.compile(r"(?i)secure_?boot|setupmode|\bsb_var\b|efivars|boot(?:current|next|order)|" + shtools.SB_GUID)
 
     @staticmethod
     def files(top):
@@ -184,7 +187,10 @@ class NoSkip(unittest.TestCase):
         # The forms this replaced are caught.
         for line in ('if [[ -f $SB_VAR && $(od -An -t u1 -j 4 -N 1 "$SB_VAR" | tr -d \' \') == 1 ]]; then',
                      '[[ -r $LK_SECUREBOOT ]] && [[ $(od -An -tu1 -j4 -N1 "$LK_SECUREBOOT" 2>/dev/null)',
-                     'for v in SecureBoot SetupMode; do echo "$v $(od -An -tu1 -j4 -N1 /x/$v-G)"; done'):
+                     'for v in SecureBoot SetupMode; do echo "$v $(od -An -tu1 -j4 -N1 /x/$v-G)"; done',
+                     # nvboot-efivars.sh's and guix-bootstrap-qemu.sh's BootCurrent reads.
+                     'c=$(od -An -tx1 -v -j4 -N2 "$v/BootCurrent-$g" | awk \'{ printf "%s%s", toupper($2), toupper($1) }\')',
+                     f"cur=$(on root 'od -An -tx1 -j4 /sys/firmware/efi/efivars/BootCurrent-{shtools.SB_GUID} | tr -d \" \\n\"' || true)"):
             self.assertTrue(self.SB.search(line) and self.READ.search(line), line)
         self.assertFalse(self.READ.search('out=$(od -An -t u1 -v "$1" 2>&1)'))
 

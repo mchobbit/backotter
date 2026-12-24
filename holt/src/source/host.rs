@@ -63,10 +63,13 @@ impl Out {
 pub trait Host {
     /// ARGV run with standard input from /dev/null, in the C locale.
     fn run(&self, argv: &[&str]) -> Out;
-    /// A text file (sysfs, /proc, a file of the opened tree), whole.
+    /// A text file (sysfs, /proc, a file of the opened tree), whole; what
+    /// isn't UTF-8 (Latin-1) is U+FFFD, as in a command's output.
     fn read(&self, path: &str) -> Option<String>;
     /// The first LEN bytes of a device (fewer at its end).
     fn read_dev(&self, path: &str, len: usize) -> Option<Vec<u8>>;
+    /// A device to read past the page cache.
+    fn direct(&self, path: &str) -> Option<Box<dyn crate::bytes::ByteSource>>;
     /// Whether PATH is there, a symbolic link counting as itself (never
     /// followed: a link in the opened tree may point anywhere on the host).
     fn lexists(&self, path: &str) -> bool;
@@ -210,7 +213,8 @@ impl Host for RealHost {
     }
 
     fn read(&self, path: &str) -> Option<String> {
-        crate::bytes::read_to_string_bounded(Path::new(path), 16 << 20).ok()
+        let b = crate::bytes::read_bounded(Path::new(path), 16 << 20).ok()?;
+        Some(String::from_utf8_lossy(&b).into_owned())
     }
 
     fn read_dev(&self, path: &str, len: usize) -> Option<Vec<u8>> {
@@ -218,6 +222,11 @@ impl Host for RealHost {
         let mut buf = Vec::new();
         f.take(len as u64).read_to_end(&mut buf).ok()?;
         Some(buf)
+    }
+
+    fn direct(&self, path: &str) -> Option<Box<dyn crate::bytes::ByteSource>> {
+        let f = crate::bytes::FileSource::open_direct(Path::new(path)).ok()?;
+        Some(Box::new(f))
     }
 
     fn lexists(&self, path: &str) -> bool {

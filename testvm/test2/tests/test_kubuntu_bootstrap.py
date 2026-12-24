@@ -703,8 +703,10 @@ echo "$HOST $TDEV $SIZE"
         grub = self.t / "grub"
         grub.write_text(f"GRUB_DEFAULT=0\nGRUB_CMDLINE_LINUX_DEFAULT='{cmd}'\nGRUB_CMDLINE_LINUX=\"\"\nGRUB_DISTRIBUTOR='Kubuntu'\n")
         cfg = self.t / "grub.cfg"
-        for f in ("chpasswd", "rm", "systemctl", "id", "hostname"):
-            exe(self.bin / f, "#!/bin/sh\ncat >/dev/null 2>&1 </dev/null; exit 0\n")
+        for f in ("rm", "systemctl", "id", "hostname"):
+            exe(self.bin / f, "#!/bin/sh\nexit 0\n")
+        # It reads its input, as the real one: else printf's SIGPIPE, under pipefail, ends the script (141).
+        exe(self.bin / "chpasswd", "#!/bin/sh\ncat >/dev/null\n")
         exe(self.bin / "update-grub", f"#!/bin/sh\nsed -n \"s/^GRUB_CMDLINE_LINUX_DEFAULT='\\(.*\\)'$/  linux \\/vmlinuz \\1/p\" {grub} >{cfg}\n")
         if subprocess.run(["sed", "--version"], capture_output=True).returncode != 0:
             # BSD sed (the Mac's): its -i takes a suffix; the guest's is GNU's.

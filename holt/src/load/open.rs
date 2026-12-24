@@ -68,7 +68,7 @@ pub(crate) fn on_members(node: &str, members: &[&str]) -> String {
         .join(" ");
     format!(
         "n=$(basename \"$(readlink -f {qn})\"); for m in {ms}; do b=$(basename \"$(readlink -f \"$m\")\"); [ -e /sys/class/block/\"$b\"/holders/\"$n\" ] || {{ echo \"{} is open, but not on $m (another disk's, or opened without it): left alone; close it, then run open again\" >&2; exit 1; }}; done",
-        node.replace(['"', '\\', '$', '`'], "")
+        node.replace(['"', '$', '`'], "").replace('\\', r"\\")
     )
 }
 
@@ -137,7 +137,7 @@ impl Builder<'_> {
     /// LUKS: the container read back, then `cryptsetup open` with the key
     /// it was made or written back with (KEY: --key-file's, or load's
     /// temporary key; None asks on the terminal, text mode only), unless
-    /// /dev/mapper/OPEN_AS is there.
+    /// /dev/mapper/OPEN_AS (as `dm_escaped` has it) is there.
     pub(crate) fn open_luks(&mut self, under: &str, dev: &str, open_as: &str, key: Option<&str>) {
         self.open_check(under, dev, true);
         let mut o = vec!["cryptsetup".to_string(), "open".into()];
@@ -147,7 +147,7 @@ impl Builder<'_> {
         o.push(dev.to_string());
         o.push(open_as.to_string());
         let open = o.iter().map(|w| shell_quote(w)).collect::<Vec<_>>().join(" ");
-        let mapper = format!("/dev/mapper/{open_as}");
+        let mapper = format!("/dev/mapper/{}", crate::sys::dm_escaped(open_as));
         let node = shell_quote(&mapper);
         self.openers.push(
             Cmd::new(&[
@@ -467,6 +467,13 @@ mod tests {
         assert!(!ok && err.contains("not on ") && err.contains("/dev/vdb3"), "{err}");
         mk("/sys/class/block/vdb3/holders/dm-0");
         assert_eq!(check(&root, "/dev/mapper/cryptroot", &["/dev/vdb3"]), (true, String::new()));
+        // A name device-mapper escapes is named as its node is.
+        std::os::unix::fs::symlink("../dm-1", root.join(r"dev/mapper/data\x281\x29")).unwrap();
+        let (ok, err) = check(&root, r"/dev/mapper/data\x281\x29", &["/dev/vdb3"]);
+        assert!(
+            !ok && err.contains(r"/dev/mapper/data\x281\x29 is open, but not on "),
+            "{err}"
+        );
         let _ = std::fs::remove_dir_all(&root);
     }
 }

@@ -4,7 +4,8 @@ The driver against a fake backshot1 (BS1ALL_BACKSHOT1), a fake ssh
 (BS1ALL_SSH: the REST free-space probe and the bootstrap inputs' lookup) and
 a hosts.json of its own (BS1ALL_HOSTS): lanes in parallel, park and keep
 going, requeue, resume after a kill (a read-only step runs again, a changing
-one parks), the attended path (NEED-PASSPHRASE), WAIT-USER and its continue
+one parks), the attended path (NEED-PASSPHRASE), a cycle half whose run's
+baseline says attended (parked before cycle runs), WAIT-USER and its continue
 file, the mybig512 relabel, a bootstrap row, one whose installer is started by
 kexec (bootstrap --kexec, wait-install), stop, the journal's format, and
 dry-run (prints, runs nothing, keeps no state).  The controller: Bigfoot's
@@ -41,7 +42,9 @@ STEP = re.compile(r"^(-|[ABIR]\.[a-z0-9-]+|lane\.[a-z-]+|label|stage|inputs|row)
 
 # backshot1, faked: logs each call (JSON lines) and answers by rules.json:
 # [{"lane", "step", "has" (a word of the args), "skip" (matching calls let
-# by first), "times", "rc", "out", "sleep"}], the first rule that applies.
+# by first), "times", "rc", "out", "sleep", "until" (goes on once this file
+# of BS1FAKE is there, or after 30 s)}], the first rule that applies.  A call
+# leaves the file at-LANE-STEP as it starts.
 FAKE = r'''#!/usr/bin/env python3
 import fcntl, json, os, sys, time
 d = os.environ["BS1FAKE"]
@@ -85,6 +88,7 @@ with open(os.path.join(d, "lock"), "a") as lk:
     json.dump(used, open(up, "w"))
     with open(os.path.join(d, "calls.jsonl"), "a") as f:
         f.write(json.dumps(dict(rec, start=True)) + "\n")
+open(os.path.join(d, "at-%s-%s" % (lane, step)), "w").close()
 default = {
     "where": "WHERE=host\nHOST=192.0.2.9",
     "drive-info": "WHERE=host\nLABEL=bs1-x\nMODE=own\nFREE_MIB=90000\nKEY=present\nSTAGED=yes",
@@ -97,6 +101,8 @@ if step == "xcheck":
     default = "\n".join("XCHECK %s PASS fine" % i for i in args[3:])
 rule = rule or {}
 time.sleep(rule.get("sleep", 0))
+while "until" in rule and not os.path.exists(os.path.join(d, rule["until"])) and time.time() < rec["t0"] + 30:
+    time.sleep(0.05)
 print("backshot1 (fake): testbed %s: %s" % (lane, step), file=sys.stderr)
 print(rule.get("out", default))
 with open(os.path.join(d, "calls.jsonl"), "a") as f:
@@ -263,7 +269,7 @@ class Base(unittest.TestCase):
         self.rundir = self.home / rid
         return rid
 
-    def wait_for(self, cond, timeout=40, what="it"):
+    def wait_for(self, cond, timeout=120, what="it"):
         end = time.time() + timeout
         while time.time() < end:
             if cond():
@@ -272,7 +278,7 @@ class Base(unittest.TestCase):
         self.fail(f"timed out waiting for {what}; journal:\n" + self.journal_text()
                   + "\ndriver.log:\n" + self.driver_log())
 
-    def wait_done(self, timeout=40):
+    def wait_done(self, timeout=120):
         self.wait_for(lambda: (self.rundir / "ALL-DONE").exists() and not (self.rundir / "pid").exists(),
                       timeout, "ALL-DONE")
         return (self.rundir / "ALL-DONE").read_text()
@@ -339,6 +345,26 @@ class TestDryRun(Base):
         self.assertIn(f"== skipped ({waiting})", p.stdout)
         self.assertFalse((self.fake / "calls.jsonl").exists())
         self.assertFalse(self.home.exists())
+
+    def test_dry_run_of_the_gnome_os_row(self):
+        """lib-gnomeos-x13 runs in steps mode, unlock own: its run's baseline/unlock.txt is from before
+        unlock_mode knew a TPM2 token with no luks-unlock record (2026-12-23), so it says attended, and
+        backshot1 cycle refuses that.  Steps: each step of A and B by itself, and nobody types."""
+        row = {r["id"]: r for r in json.loads(REAL_ROWS.read_text())["rows"]}["lib-gnomeos-x13"]
+        self.assertEqual((row["mode"], row["unlock"], row["attended"]), ("steps", "own", False))
+        out = self.bs1all("dry-run", "--lanes", "x13", "--only", "lib-gnomeos-x13", check=0).stdout
+        block = out[out.index("  lib-gnomeos-x13: "):out.index("  lane.end:")]
+        run = row["run"]
+        self.assertNotIn(".cycle:", block)
+        self.assertNotIn("typed boot", block)
+        self.assertNotIn("BS1_WAIT_HOST", block)
+        lines = [l.strip() for l in block.splitlines()]
+        for h, r in (("A", run), ("B", "<RUN of phase1>")):
+            lw = " --load-wipes" if h == "B" else ""
+            self.assertIn(f"{h}.plan: backshot1 --on x13 plan {r}{lw}", lines)
+            self.assertIn(f"{h}.phase2: backshot1 --on x13 phase2 {r}{lw}", lines)
+            self.assertIn(f"{h}.wait-host: backshot1 --on x13 wait-host", lines)
+            self.assertIn(f"{h}.verify: backshot1 --on x13 verify {r}", lines)
 
     def test_dry_run_of_the_two_kexec_rows(self):
         out = self.bs1all("dry-run", "--lanes", "g3", "--only", "bs-alma", "bs-centos", check=0).stdout
@@ -468,7 +494,9 @@ class TestStart(Base):
 class TestRun(Base):
     def test_lanes_in_parallel_and_the_run_layout(self):
         rows = self.rows([lib("lib-x", "x13", "x-1", X13), lib("lib-a", "a100", "a-1", A100)])
-        self.rules([{"step": "cycle", "sleep": 1.0}])
+        # Each lane's cycle ends once the other's has begun, however busy the machine is.
+        self.rules([{"lane": "x13", "step": "cycle", "until": "at-a100-cycle"},
+                    {"lane": "a100", "step": "cycle", "until": "at-x13-cycle"}])
         rid = self.start(rows)
         self.assertTrue((self.home / "latest").is_symlink())
         self.assertEqual(os.readlink(self.home / "latest"), rid)
@@ -864,10 +892,11 @@ class TestRun(Base):
 
     def test_stopped_between_the_bootstrap_and_wait_install(self):
         rows = self.rows([kboot("bs-c", "g3")], lanes=("g3",))
-        self.rules([{"step": "bootstrap", "sleep": 1}])
+        self.rules([{"step": "bootstrap", "until": "stopped"}])
         rid = self.start(rows)
         self.wait_for(lambda: self.calls("g3", "bootstrap", ends=False), what="bootstrap to start")
         self.bs1all("stop", check=0)
+        (self.fake / "stopped").touch()
         self.wait_for(lambda: not (self.rundir / "pid").exists(), what="the driver to stop")
         self.assertFalse(self.calls("g3", "wait-install"))
         self.rules([{"step": "where", "out": "WHERE=none"}])
@@ -914,6 +943,48 @@ class TestRun(Base):
         self.assertEqual(p["step"], "lane.start")
         self.assertIn("bs1-import-library", p["reason"])
         self.assertFalse([c for c in self.calls("x13") if "x-1" in c["args"]])
+
+    def test_attended_baseline_parks_a_cycle_half(self):
+        """backshot1 cycle refuses a run whose baseline/unlock.txt says attended ("restore it by hand"),
+        as lib-gnomeos-x13's does (backed up before unlock_mode knew its TPM2 token).  A cycle half parks
+        before cycle runs, saying what to change, by the controller's record: A's, and B's from its
+        phase 1; steps mode runs such a run; a cycle row whose baselines say own runs as ever."""
+        rows = self.rows([lib("lib-x", "x13", "x-1", X13, unlock="own"),
+                          lib("lib-s", "x13", "s-1", X13, unlock="own", mode="steps"),
+                          lib("lib-o", "x13", "o-1", X13, unlock="own"),
+                          lib("lib-b", "x13", "b-1", X13, unlock="own")], lanes=("x13",))
+        attended = ("attended: not set up to unlock from the drive (no /etc/backshot1/luks-unlock: bs1-adopt)\n"
+                    "  root typed\n")
+        own = ("own: every volume opens with no one typing (by its TPM2 token at this boot: root; no "
+               "/etc/backshot1/luks-unlock, which bs1-adopt writes)\n  root own\n")
+        # The phase 1 calls: lib-s's B, lib-o's, lib-b's; lib-b's run is saved with an attended baseline
+        # (backshot1 phase1 keeps its record on the controller).
+        self.rules([{"step": "phase1", "skip": 2, "times": 1, "out": "RUN=b-typed-1"}])
+        for run, text in (("x-1", attended), ("s-1", attended), ("o-1", own), ("b-1", own), ("b-typed-1", attended)):
+            (self.runs / X13 / run / "baseline").mkdir(parents=True)
+            (self.runs / X13 / run / "baseline" / "unlock.txt").write_text(text)
+        out = self.bs1all("dry-run", "--rows", str(rows), check=0).stdout
+        self.assertIn("    A.cycle: PARKED: x-1's baseline/unlock.txt says \"attended: not set up to unlock from the "
+                      "drive (no /etc/backshot1/luks-unlock: bs1-adopt)\", which backshot1 cycle refuses: set the "
+                      "row's mode to steps in rows.json", out)
+        self.assertEqual(out.count("PARKED: "), 1, out)      # (dry-run's B runs are <RUN of phase1>)
+        self.start(rows)
+        self.assertIn("passed=2 parked=2", self.wait_done())
+        st = self.state("x13")
+        self.assertEqual(st["parked"]["lib-x"]["step"], "A.cycle")
+        self.assertIn("set the row's mode to steps", st["parked"]["lib-x"]["reason"])
+        self.assertEqual([c["step"] for c in self.calls("x13") if "x-1" in c["args"]], ["put-run"])
+        s = [c["step"] for c in self.calls("x13") if "s-1" in c["args"]]
+        self.assertEqual(s, ["put-run", "plan", "phase2", "verify"])
+        self.assertTrue(st["done"]["lib-s"]["complete"])
+        self.assertIn("cycle", [c["step"] for c in self.calls("x13") if "o-1" in c["args"]])
+        self.assertTrue(st["done"]["lib-o"]["complete"])
+        self.assertEqual(st["parked"]["lib-b"]["step"], "B.cycle")
+        self.assertIn("b-typed-1's baseline/unlock.txt says \"attended: ", st["parked"]["lib-b"]["reason"])
+        self.assertEqual(st["done"]["lib-b"]["halves"], ["A"])
+        self.assertFalse([c for c in self.calls("x13") if "b-typed-1" in c["args"]])
+        self.assertTrue(any(l[1:4] == ("lib-x", "A.cycle", "PARKED") for l in self.jlines()))
+        self.assert_no_driver_errors()
 
     def test_status(self):
         rows = self.rows([lib("lib-x", "x13", "x-1", X13)], lanes=("x13",))

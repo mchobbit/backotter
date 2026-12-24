@@ -180,7 +180,7 @@ while time.monotonic() < end:
     r, _, _ = select.select([0], [], [], 0.05)
     if r and os.read(0, 1):
         seen.write("early\n"); seen.flush()
-os.write(1, b"Choose [1-4]: ")
+os.write(1, b"BackOtter rescue stick (placeholder console) on backotter\r\n\r\nChoose [1-4]: ")
 wait_for(b"1\n", 10)
 if sys.argv[3] == "hidden":
     os.write(1, b"backotter# Nov 27 17:23:40 backotter login: root on tty ttyE1\r\r\n")
@@ -228,11 +228,16 @@ class ImgBootOnAStalledConsole(unittest.TestCase):
         with open(seen) as f:
             return rc, f.read(), out.getvalue()
 
+    def nudges(self, out):
+        """The notes on OUT, but the one that this console (from before RT13) gets: console-rescue not
+        checked (test_console_rescue.py)."""
+        return [x for x in out.splitlines() if x.startswith("note: ") and not x.startswith("note: console-rescue ")]
+
     def test_the_sshd_echo_that_waits_for_another_byte_is_woken(self):
         rc, seen, out = self.run_main("netbsd")
         self.assertEqual(rc, 0, (seen, out))
         self.assertEqual(seen, "woken\n")      # nothing before the menu, then the ^T
-        notes = [x for x in out.splitlines() if x.startswith("note: ")]
+        notes = self.nudges(out)
         self.assertEqual(len(notes), 2, out)    # the prompt's Enter and the echo's ^T
         self.assertIn("BKO-IMG-SSHD", notes[-1])
         self.assertNotIn("img-boot: ", out)
@@ -247,7 +252,7 @@ class ImgBootOnAStalledConsole(unittest.TestCase):
         rc, seen, out = self.run_main("linux", quiet_before_menu=0.2)
         self.assertEqual(rc, 3)
         self.assertEqual(seen, "never got b'\\r'\n")
-        self.assertNotIn("note: ", out)
+        self.assertEqual(self.nudges(out), [], out)
 
 
 if __name__ == "__main__":

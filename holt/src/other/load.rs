@@ -12,19 +12,20 @@ use crate::load::target::{self, System, TargetDisk};
 use crate::load::{Options, RUN_DIR, shell_quote as q};
 use crate::mounts::{self, Mount};
 use crate::sys::Sys;
+use std::borrow::Cow;
 
 /// The node of partition `n` of target disk `t` (a source partition of `d`).
 /// NetBSD names a GPT's partitions as wedges, dkN in the order it finds
 /// them: they're named by their wedge name (NAME=), which mount and newfs
-/// take: `wedge_names`.  An MBR partition that holds a disklabel has no node
-/// of its own.
+/// take: `wedge_names`, or in a table that stays `find_wedges`.  An MBR
+/// partition that holds a disklabel has no node of its own.
 pub fn part_node(fam: Family, d: &Disk, t: &str, n: u32) -> String {
     match fam {
         Family::FreeBsd | Family::DragonFly => match d.table.as_ref().map(|t| t.kind) {
             Some(TableKind::Mbr) => format!("/dev/{t}s{n}"),
             _ => format!("/dev/{t}p{n}"),
         },
-        Family::Haiku => super::haiku::part_path(t, n),
+        Family::Haiku => super::haiku::target_path(d, t, n),
         Family::Redox | Family::Genode => crate::load::commands::part_path(t, n),
         Family::Illumos => format!("/dev/dsk/{}", super::illumos::slice_name(t, n)),
         Family::NetBsd => match (
@@ -32,7 +33,10 @@ pub fn part_node(fam: Family, d: &Disk, t: &str, n: u32) -> String {
             wedge_names(d)
                 .into_iter()
                 .find(|w| w.part.number == n)
-                .and_then(|w| w.name),
+                .and_then(|w| match &w.part.in_place {
+                    Some(there) => there.clone().ok(),
+                    None => w.name,
+                }),
         ) {
             (Some(TableKind::Gpt), Some(w)) => format!("NAME={w}"),
             _ => format!("/dev/{t}mbr{n}"),
@@ -187,6 +191,63 @@ pub fn wedge_clashes(
     out
 }
 
+/// Finds the wedge of each GPT partition of the NetBSD layout `l` on a target
+/// whose table this run leaves as it is: the one at its sectors there.
+/// `wedge_names` can't tell: an entry made since the dump, before one of the
+/// dump's with its GPT name, may have that name, and the dump's its GUID, or
+/// be gone.  So one that isn't in the table there, or has no wedge there, has
+/// no name; it keeps that of `wedge_names` only where dkctl doesn't say.
+pub(crate) fn find_wedges(
+    l: &mut Cow<'_, Layout>,
+    system: &System,
+    m: &target::Mapping,
+    sys: &Sys,
+) {
+    if m.partition_runs || Family::of_layout(&l.v) != Some(Family::NetBsd) {
+        return;
+    }
+    let gpt = |d: &Disk| d.table.as_ref().map(|t| t.kind) == Some(TableKind::Gpt);
+    for (src, tgt) in &m.pairs {
+        let i = l.disks.iter().position(|d| d.name == *src && gpt(d));
+        let (Some(i), Some(t)) = (i, system.disk(tgt)) else {
+            continue;
+        };
+        // (Nothing on a blank one to take for another, as on Haiku.)
+        if t.blank() {
+            continue;
+        }
+        let said = sys.run("dkctl", &[tgt, "listwedges"]).unwrap_or_default();
+        let wedge = |l: &str| {
+            let (_, name, at) = super::labelled::parse_wedges(l).pop()?;
+            let (_, sectors) = l.rsplit_once(" blocks at ")?.0.rsplit_once(", ")?;
+            Some((name, at, sectors.parse::<u64>().ok()?))
+        };
+        let wedges: Vec<(String, u64, u64)> = said.lines().filter_map(wedge).collect();
+        // Whether those are all: a name with a newline in it can't be read.
+        let head = |l: &str| {
+            let ends = [" wedges:", " wedge:", ": no wedges configured"];
+            ends.iter().any(|e| l.ends_with(e))
+        };
+        let all = !said.is_empty() && said.lines().all(|l| head(l) || wedge(l).is_some());
+        for p in &mut l.to_mut().disks[i].parts {
+            let there = wedges
+                .iter()
+                .find(|w| (w.1, w.2) == (p.start_lba, p.sectors));
+            p.in_place = match there {
+                _ if target::number_in_place(p, t).is_none() => {
+                    Some(Err(target::not_in_place(p, t)))
+                }
+                Some((name, _, _)) => Some(Ok(name.clone())),
+                None => all.then(|| {
+                    Err(format!(
+                        "NetBSD has no wedge of it (`dkctl {tgt} makewedges` looks for them again)"
+                    ))
+                }),
+            };
+        }
+    }
+}
+
 /// The node of the disklabel partition `src` of source disk `d` on target
 /// disk `t` (NetBSD, OpenBSD: /dev/ld1a, /dev/sd1a).
 pub fn label_node(layout: &Layout, d: &Disk, t: &str, src: &str) -> Option<String> {
@@ -230,6 +291,34 @@ fn label64_name(slice: &dyn crate::bytes::ByteSource) -> Option<String> {
         (crate::bytes::le32(&b, 0) == DISKMAGIC64)
             .then(|| crate::bytes::label(crate::bytes::sub(&b, 72, 64)))?
     })
+}
+
+/// OpenBSD's disklabel prototype PROTO (the source's disklabel, SRC_C
+/// sectors in its raw partition c) made to fit a bigger TGT before
+/// `disklabel -R`: where TGT's own sector count (disklabel's, read at run
+/// time) is more than SRC_C, the prototype's "total sectors" and c's size
+/// become that count, every other line as the source's; otherwise it stays
+/// as it is.  OpenBSD's setdisklabel() refuses (EBUSY, "DIOCWDINFO: Device
+/// busy") a label that moves or shrinks an open partition, and disklabel
+/// itself holds c open (/dev/rsdNc), which covers the whole disk: on a
+/// bigger target the source's c shrank it, and every such write failed.
+/// The kernel writes the disk's own total sectors whatever the prototype
+/// says (tried on openbsd8 8.0, 2026-12-21: a prototype with the source's
+/// total and the target's c left 35022848, the target's, on the disk).  A
+/// target no bigger than SRC_C gets the prototype it always got, so what a
+/// restore writes there is unchanged.
+fn openbsd_whole_disk(tgt: &str, proto: &str, src_c: u64) -> Cmd {
+    let (qtgt, qp, qn) = (q(tgt), q(proto), q(&format!("{proto}.fit")));
+    Cmd::new(&[
+        "sh",
+        "-c",
+        &format!(
+            "n=$(disklabel {qtgt} | awk '/^total sectors:/ {{ print $3 }}'); \
+             case $n in ''|*[!0-9]*) echo \"disklabel {tgt}: no total sectors\" >&2; exit 1;; esac; \
+             [ \"$n\" -gt {src_c} ] || exit 0; \
+             sed -e \"s/^total sectors:.*/total sectors: $n/\" -e \"s/^\\( *c: *\\)[0-9][0-9]*/\\1$n/\" {qp} > {qn} && mv {qn} {qp}"
+        ),
+    ])
 }
 
 /// A partition's MBR type ("0xa5"), when it is an MBR's.
@@ -507,7 +596,7 @@ pub fn scan(sys: &Sys, fam: Family, opts: &Options, ours: &[String]) -> System {
                 let (t, f) = read_disk(&src, &d, &|n, t| match fam {
                     Family::FreeBsd => freebsd::part_name(&name, n, t),
                     Family::DragonFly => format!("{name}s{n}"),
-                    Family::Haiku => super::haiku::part_name(&name, n),
+                    Family::Haiku => super::haiku::part_name(&d, n, t),
                     Family::Illumos => super::illumos::slice_name(&name, n),
                     _ => format!("{name}:{n}"),
                 });
@@ -1020,7 +1109,13 @@ impl Builder<'_> {
                             // The source's disklabel, as disklabel printed
                             // it (OpenBSD's DUID line included).
                             let proto = format!("{RUN_DIR}/{}.disklabel", super::safe_run_token(&src, "disk"));
+                            // (OpenBSD's raw partition c, as the source had it.)
+                            let l = super::bsdlabel::parse(&text);
+                            let raw_c = l.parts.iter().find(|p| p.letter == 'c').map_or(l.total_sectors, |p| p.size);
                             out.push(Cmd::write_file(&proto, text));
+                            if fam == Family::OpenBsd {
+                                out.push(openbsd_whole_disk(&tgt, &proto, raw_c).why(format!("{src}'s disklabel: on a bigger target, its c and total sectors the disk's own (OpenBSD's kernel won't shrink c, which disklabel holds open)")));
+                            }
                             out.push(Cmd::new(&["disklabel", "-R", &tgt, &proto]).why(format!("{src}'s disklabel")));
                             // disklabel -R makes a DUID of its own; fstab names the source's.
                             if let Some(duid) = self.layout.device(&src).and_then(|v| s(v, "duid")) {
@@ -1434,7 +1529,7 @@ impl Builder<'_> {
         if uefi {
             // The ESP (not mounted on the source, so not in the backup):
             // the loader on its removable path.
-            for (src, tgt) in self.names.mapping.pairs.clone() {
+            for (src, _) in self.names.mapping.pairs.clone() {
                 let Some(d) = self.layout.disk(&src).cloned() else {
                     continue;
                 };
@@ -1443,7 +1538,7 @@ impl Builder<'_> {
                     .iter()
                     .filter(|p| p.ptype.eq_ignore_ascii_case(crate::parttable::ESP))
                 {
-                    let node = part_node(fam, &d, &tgt, p.number);
+                    let node = self.names.node(&p.name);
                     let mnt = format!("{RUN_DIR}/esp");
                     out.push(
                         Cmd::new(&["sh", "-c", &esp_loader(&node, &mnt)])
@@ -2549,6 +2644,319 @@ mod tests {
         assert!(wedge_clashes(&l, &pairs, &sys()).is_empty());
     }
 
+    /// A GPT entry's GUID, first sector, sectors and name.
+    type Entry = (&'static str, u64, u64, &'static str);
+
+    const EFI: Entry = ("bc000000-0000-4000-8000-000000000002", 34, 2_097_152, "EFI");
+    const SWAP: Entry = (
+        "bc000000-0000-4000-8000-000000000003",
+        2_097_186,
+        2_097_152,
+        "swap",
+    );
+    const ROOT: Entry = (
+        "bc000000-0000-4000-8000-000000000004",
+        6_291_490,
+        27_262_909,
+        "AlpineBSD",
+    );
+    /// One made since the dump, in an entry that was empty, with ROOT's name.
+    const NEW: Entry = (
+        "bc000000-0000-4000-8000-000000000005",
+        4_194_338,
+        2_097_152,
+        "AlpineBSD",
+    );
+
+    /// alpinebsd's dump with an empty third entry, whose place NEW takes.
+    fn alpinebsd_with_room() -> Layout {
+        let mut v = alpinebsd().v;
+        let parts = v.at_mut(&["storage", "disks", "0", "partitions"]);
+        let parts = parts.and_then(Value::as_array_mut).unwrap();
+        parts[1].put("sectors", SWAP.2);
+        parts[2].put("number", 4_u64);
+        Layout::from_json(v).unwrap()
+    }
+
+    /// What dkctl lists for the wedges (name, sectors, first sector).
+    fn listed(wedges: &[(&str, u64, u64)]) -> String {
+        let n = wedges.len();
+        let line = |(i, (name, len, at)): (usize, &(&str, u64, u64))| {
+            format!("dk{i}: {name}, {len} blocks at {at}, type: ffs\n")
+        };
+        let lines: String = wedges.iter().enumerate().map(line).collect();
+        format!("/dev/rsdq: {n} wedges:\n{lines}")
+    }
+
+    /// `load --only ONLY --erase` of L in place, on a disk with the GPT
+    /// entries NOW (none: a blank one) whose wedges dkctl says are SAID: the
+    /// steps of that stage, and the problems of the plan's steps.
+    fn on_wedges(
+        l: &Layout,
+        now: &[Entry],
+        said: Option<&str>,
+        only: crate::load::Stage,
+    ) -> (Vec<String>, Vec<String>) {
+        use crate::parttable::build::{GptSpec, write_gpt};
+        let ty = |i: usize| l.disks[0].parts[i.min(2)].ptype.as_str();
+        let part = |(i, e): (usize, &Entry)| (ty(i), e.0, e.1, e.1 + e.2 - 1, 0, e.3);
+        let parts = now.iter().enumerate().map(part).collect();
+        let disk_guid = "bc000000-0000-4000-8000-000000000001";
+        let mut img = vec![0; 1 << 20];
+        if !now.is_empty() {
+            write_gpt(&mut img, 512, &GptSpec { disk_guid, parts });
+        }
+        let t = Tree::new("wedge-in-place");
+        t.file("/proc/self/mountinfo", "")
+            .file("/proc/swaps", "Filename\tType\tSize\tUsed\tPriority\n")
+            .disk("sdq", "8:0", &img, 512)
+            .file("/sys/block/sdq/size", "33554432\n");
+        // (As NetBSD's scan names them.)
+        for (n, e) in (1..).zip(now) {
+            t.partition(
+                "sdq",
+                &format!("sdq:{n}"),
+                &format!("8:{n}"),
+                n,
+                e.1,
+                e.2,
+                &[],
+            );
+        }
+        let r = FakeRunner::default();
+        let r = match said {
+            Some(said) => r.with("dkctl sdq listwedges", said),
+            None => r,
+        };
+        let sys = Sys::new(t.root(), Box::new(r), true);
+        let mut o = opts();
+        o.maps = vec![("ld0".into(), "sdq".into())];
+        (o.only, o.erase) = (Some(only), vec!["sdq".into()]);
+        let b = crate::load::plan::check(l, &o, &sys).built;
+        let steps = b.stage(only).iter().map(|c| c.argv.join(" "));
+        let problems = b.problems.iter().map(ToString::to_string);
+        (steps.collect(), problems.collect())
+    }
+
+    /// A partition made since the dump, in an entry that was empty, with the
+    /// GPT name of a later one has that one's wedge name, and the later one
+    /// its GUID (found with QA 28).  On a table that stays each partition is
+    /// made and mounted on the wedge at its sectors, whatever its name.
+    #[test]
+    fn a_partition_in_place_is_the_wedge_at_its_sectors() {
+        use crate::load::Stage;
+        let l = alpinebsd_with_room();
+        let wedges = [EFI, SWAP, NEW, (ROOT.0, ROOT.1, ROOT.2, ROOT.0)].map(|e| (e.3, e.2, e.1));
+        for (only, tool) in [(Stage::Format, "newfs "), (Stage::Mount, "mount -t ffs ")] {
+            let now = [EFI, SWAP, NEW, ROOT];
+            let (steps, problems) = on_wedges(&l, &now, Some(&listed(&wedges)), only);
+            let on: Vec<_> = steps.iter().filter(|c| c.starts_with(tool)).collect();
+            let root = |c: &&String| c.split(' ').any(|w| w == format!("NAME={}", ROOT.0));
+            assert!(on.len() == 1 && on.iter().all(root), "{on:?}: {problems:?}");
+        }
+    }
+
+    /// Where dkctl lists a disk's wedges and none is at a partition's place,
+    /// or its table has nothing there, the partition's name is no way to it:
+    /// a new one may have that, and would be formatted or mounted for it (QA
+    /// 28).  A step that needs the partition is refused, which says what is
+    /// there now.  By its name only where dkctl doesn't say.
+    #[test]
+    fn a_partition_with_no_wedge_at_its_place_is_refused() {
+        use crate::load::Stage;
+        const DATA: Entry = (
+            "bc000000-0000-4000-8000-000000000006",
+            6_291_490,
+            2_097_152,
+            "data",
+        );
+        const MORE: Entry = (
+            "bc000000-0000-4000-8000-000000000007",
+            10_485_760,
+            2_097_152,
+            "data",
+        );
+        let l = alpinebsd_with_room();
+        // Two partitions of one name, the second's wedge named by its GUID.
+        let mut two = l.v.clone();
+        let parts = two.at_mut(&["storage", "disks", "0", "partitions"]);
+        let parts = parts.and_then(Value::as_array_mut).unwrap();
+        let root = parts.pop().unwrap();
+        for (i, e) in [NEW, DATA, MORE].iter().enumerate() {
+            let mut p = root.clone();
+            p.put("name", format!("dk{}", i + 2));
+            p.put("number", i as u64 + 3);
+            for (k, x) in [("start_lba", e.1), ("sectors", e.2)] {
+                p.put(k, x);
+            }
+            for (k, x) in [("uuid", e.0), ("partlabel", e.3)] {
+                p.put(k, x);
+            }
+            parts.push(p);
+        }
+        let two = Layout::from_json(two).unwrap();
+        let at = |e: Entry, start: u64, sectors: u64| (e.0, start, sectors, e.3);
+        let by = |e: Entry| (e.3, e.2, e.1);
+        let guid = |e: Entry| (e.0, e.2, e.1);
+        let is = |e: &str| {
+            format!(
+                "dk2: the dump has it at sectors 6291490-33554398, and {e} there now on /dev/sdq, "
+            )
+        };
+        let no_wedge = "dk2: NetBSD has no wedge of it ".to_string();
+        let (moved, small) = (at(ROOT, 10_485_760, 4096), at(ROOT, 6_291_490, 4096));
+        let big = at(ROOT, 4_194_338, 29_360_061);
+        let esp = at(EFI, 2048, 2_095_104);
+        let (format, mount, boot) = (Stage::Format, Stage::Mount, Stage::Boot);
+        let mut wrong = Vec::new();
+        for (what, l, now, said, onlys, want) in [
+            (
+                "root deleted, another of its name",
+                &l,
+                vec![EFI, SWAP, NEW],
+                listed(&[by(EFI), by(SWAP), by(NEW)]),
+                [format, mount],
+                Err(is("no partition is")),
+            ),
+            (
+                "root moved, another of its name",
+                &l,
+                vec![EFI, SWAP, NEW, moved],
+                listed(&[by(EFI), by(SWAP), by(NEW), guid(moved)]),
+                [format, mount],
+                Err(is("partition 4 (sectors 10485760-10489855) is")),
+            ),
+            (
+                "root resized, another of its name",
+                &l,
+                vec![EFI, SWAP, NEW, small],
+                listed(&[by(EFI), by(SWAP), by(NEW), guid(small)]),
+                [format, mount],
+                Err(is("partition 4 (sectors 6291490-6295585) is")),
+            ),
+            (
+                "root grown to its front",
+                &l,
+                vec![EFI, SWAP, big],
+                listed(&[by(EFI), by(SWAP), by(big)]),
+                [format, mount],
+                Err(is("partition 3 (sectors 4194338-33554398) is")),
+            ),
+            (
+                "two where root was",
+                &l,
+                vec![EFI, SWAP, small, moved],
+                listed(&[by(EFI), by(SWAP), by(small)]),
+                [format, mount],
+                Err(is(
+                    "partition 3 (sectors 6291490-6295585), partition 4 (sectors 10485760-10489855) are",
+                )),
+            ),
+            (
+                "another of root's name, and no wedge of root",
+                &l,
+                vec![EFI, SWAP, NEW, ROOT],
+                listed(&[by(EFI), by(SWAP), by(NEW)]),
+                [format, mount],
+                Err(no_wedge.clone()),
+            ),
+            (
+                "root's wedge is of an older table",
+                &l,
+                vec![EFI, SWAP, NEW, ROOT],
+                listed(&[by(EFI), by(SWAP), by(small)]),
+                [format, mount],
+                Err(no_wedge.clone()),
+            ),
+            (
+                "no wedges",
+                &l,
+                vec![EFI, SWAP, NEW, ROOT],
+                "/dev/rsdq: no wedges configured\n".into(),
+                [format, mount],
+                Err(no_wedge),
+            ),
+            (
+                "the first of two of one name deleted",
+                &two,
+                vec![EFI, SWAP, NEW, MORE],
+                listed(&[by(EFI), by(SWAP), by(NEW), by(MORE)]),
+                [format, format],
+                Err("dk3: the dump has it at sectors 6291490-8388641, and no partition is there now on /dev/sdq, ".into()),
+            ),
+            (
+                "the ESP resized",
+                &l,
+                vec![esp, SWAP, NEW, ROOT],
+                listed(&[by(esp), by(SWAP), by(NEW), guid(ROOT)]),
+                [boot, boot],
+                Err("dk0: the dump has it at sectors 34-2097185, and partition 1 (sectors 2048-2097151) is there now on /dev/sdq, ".into()),
+            ),
+            (
+                "the ESP resized, which a mount of root doesn't need",
+                &l,
+                vec![esp, SWAP, NEW, ROOT],
+                listed(&[by(esp), by(SWAP), by(NEW), guid(ROOT)]),
+                [mount, mount],
+                Ok(ROOT.0),
+            ),
+            (
+                "root's name changed",
+                &l,
+                vec![EFI, SWAP, NEW, (ROOT.0, ROOT.1, ROOT.2, "bsd")],
+                listed(&[by(EFI), by(SWAP), by(NEW), ("bsd", ROOT.2, ROOT.1)]),
+                [format, mount],
+                Ok("bsd"),
+            ),
+            (
+                "dkctl doesn't say",
+                &l,
+                vec![EFI, SWAP, NEW, ROOT],
+                String::new(),
+                [format, mount],
+                Ok("AlpineBSD"),
+            ),
+            (
+                "a wedge's line can't be read",
+                &l,
+                vec![EFI, SWAP, NEW, ROOT],
+                listed(&[by(EFI), by(SWAP), ("Alpine\nBSD", ROOT.2, ROOT.1)]),
+                [format, mount],
+                Ok("AlpineBSD"),
+            ),
+            (
+                "a blank disk",
+                &l,
+                vec![],
+                "/dev/rsdq: no wedges configured\n".into(),
+                [format, mount],
+                Ok("AlpineBSD"),
+            ),
+        ] {
+            for only in onlys {
+                let (steps, problems) = on_wedges(l, &now, Some(&said), only);
+                let on = |n: &str| {
+                    let node = format!("NAME={n}");
+                    steps.iter().any(|c| c.split(' ').any(|w| w == node))
+                };
+                let as_wanted = match &want {
+                    Ok(name) => problems.is_empty() && on(name),
+                    Err(why) => {
+                        let way = "with --erase /dev/sdq would make it anew, and lose what is on that disk now";
+                        problems.len() == 1
+                            && problems[0].starts_with(why.as_str())
+                            && problems[0].ends_with(way)
+                    }
+                };
+                if !as_wanted {
+                    let steps: Vec<_> = steps.iter().filter(|c| c.contains("NAME=")).collect();
+                    wrong.push(format!("{what}, {only:?}: {problems:?}, {steps:?}"));
+                }
+            }
+        }
+        assert!(wrong.is_empty(), "{wrong:#?}");
+    }
+
     /// OG4 C-NAMES (and `RustAudit1` H6-04's note): NetBSD's GPT partitions
     /// are named by their wedge names, NAME=W, which `part_node` gives as
     /// they are.  With hostile GPT names (a double quote, ", ", a space,
@@ -3635,5 +4043,74 @@ mod tests {
             ),
             ["/dev/wd0e", "/dev/wd2e"]
         );
+    }
+
+    /// BackShot2 openbsd8-495b8c69e4020c85 (cinqcent, tier 1, a target
+    /// 750 MB bigger): "disklabel: DIOCWDINFO: Device busy".  The source's
+    /// prototype gets the target's own sector count in c and total sectors
+    /// before `disklabel -R`; its other lines stay the source's, and on a
+    /// target of the source's size the prototype is unchanged.  The script
+    /// runs under sh with a stand-in disklabel.
+    #[test]
+    fn openbsd_label_takes_the_target_s_whole_disk() {
+        let t = Tree::new("openbsd-whole-disk");
+        let proto = t.p("/run/sd0.disklabel").to_string_lossy().into_owned();
+        let src = "# /dev/rsd0c:\ntype: SCSI\nduid: 1a4a1728e6a303a2\nbytes/sector: 512\ntotal sectors: 33554432\nboundstart: 64\nboundend: 33554432\n\n16 partitions:\n#                size           offset  fstype [fsize bsize   cpg]\n  a:         29360064               64  4.2BSD   2048 16384 12960 # /\n  b:          4194304         29360128    swap                    # none\n  c:         33554432                0  unused                    \n";
+        let bin = t.p("/bin").to_string_lossy().into_owned();
+        std::fs::create_dir_all(&bin).unwrap();
+        let run = |total: u64| -> (bool, String) {
+            std::fs::create_dir_all(std::path::Path::new(&proto).parent().unwrap()).unwrap();
+            std::fs::write(&proto, src).unwrap();
+            let fake = format!("{bin}/disklabel");
+            std::fs::write(
+                &fake,
+                format!("#!/bin/sh\n[ \"$1\" = sd1 ] || exit 1\nprintf 'bytes/sector: 512\\ntotal sectors: {total}\\nboundstart: 64\\n'\n"),
+            )
+            .unwrap();
+            use std::os::unix::fs::PermissionsExt;
+            std::fs::set_permissions(&fake, std::fs::Permissions::from_mode(0o755)).unwrap();
+            let c = openbsd_whole_disk("sd1", &proto, 33_554_432);
+            assert_eq!(c.argv[..2], ["sh", "-c"]);
+            let ok = std::process::Command::new("sh")
+                .arg("-c")
+                .arg(&c.argv[2])
+                .env("PATH", format!("{bin}:/usr/bin:/bin"))
+                .status()
+                .unwrap()
+                .success();
+            (ok, std::fs::read_to_string(&proto).unwrap())
+        };
+        // The bigger target: c and total sectors are its own, the rest the source's.
+        let (ok, got) = run(35_022_848);
+        assert!(ok, "{got}");
+        let want = src
+            .replace("total sectors: 33554432", "total sectors: 35022848")
+            .replace("  c:         33554432", "  c:         35022848");
+        assert_eq!(got, want);
+        assert!(got.contains("boundend: 33554432\n"), "{got}");
+        assert!(
+            got.contains("  a:         29360064               64  4.2BSD"),
+            "{got}"
+        );
+        // The source's size: unchanged.
+        let (ok, got) = run(33_554_432);
+        assert!(ok);
+        assert_eq!(got, src);
+        // A smaller target: the prototype it always got.
+        let (ok, got) = run(30_000_000);
+        assert!(ok);
+        assert_eq!(got, src);
+        // No count read: it stops, the prototype as it was.
+        std::fs::write(format!("{bin}/disklabel"), "#!/bin/sh\nexit 1\n").unwrap();
+        let c = openbsd_whole_disk("sd1", &proto, 33_554_432);
+        let ok = std::process::Command::new("sh")
+            .arg("-c")
+            .arg(&c.argv[2])
+            .env("PATH", format!("{bin}:/usr/bin:/bin"))
+            .status()
+            .unwrap()
+            .success();
+        assert!(!ok);
+        assert_eq!(std::fs::read_to_string(&proto).unwrap(), src);
     }
 }

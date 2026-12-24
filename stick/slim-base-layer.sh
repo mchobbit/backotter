@@ -11,7 +11,10 @@
 # one).  The ISO's vmlinuz and initrd are for the old kernel, so the new
 # kernel's (signed) vmlinuz and a casper initrd for it, made in a throwaway
 # overlay with casper and initramfs-tools as Ubuntu's live builds make it,
-# go beside the base for make-img.sh.  OUT_DIR receives:
+# go beside the base for make-img.sh.  The base also gets the boot splash's
+# engine (plymouth and its two-step plugin, docs/design/plymouth.md), so that
+# the casper initrd carries it; its theme comes from BackOtter's layer.
+# OUT_DIR receives:
 #   rootfs/                          the slimmed tree
 #   ubuntu-server-minimal.squashfs   the rebuilt layer
 #   ubuntu-server-minimal.manifest   package list, in the format Ubuntu ships
@@ -110,6 +113,24 @@ TIER3_EXCLUDE=(
     'mrvl/prestera/*'                                       # Marvell Prestera switch ASICs
 )
 
+# --- Plymouth -----------------------------------------------------------------
+# The boot splash's engine (docs/design/plymouth.md), installed after the
+# updates with no Recommends.  two-step is in plymouth-theme-spinner, whose
+# Depends bring the pango label plugin (plymouth-label), Ubuntu's fonts, cairo
+# and pango.  No alternatives step: default.plymouth stays the package's
+# (bgrt), plymouth's initramfs hook copies spinner, two-step and label-pango
+# as they are, and the kernel line's plymouth.splash=bko picks BackOtter's
+# theme, which comes from the layer.
+PLYMOUTH_PACKAGES=(plymouth plymouth-theme-spinner)
+# What the casper initrd must hold for two-step to draw; without them plymouth
+# falls back to bgrt or text without a word (make-img.sh checks them again).
+PLYMOUTH_INITRD_FILES=(two-step.so label-pango.so plymouthd)
+# The casper initrd's zstd level.  mkinitramfs's default is 1; plymouth's
+# libraries and fonts make the initrd 7.4 MiB bigger at 1 (plymouth.md, "PL1
+# results"), 0.92 MiB at 19 (PL3's slim-20261220 against a same-day build
+# without plymouth), for about 15 s of build time.
+INITRD_COMPRESSLEVEL=19
+
 # --- Compression -------------------------------------------------------------
 # The highest ratio the kernel can read.  The kernel's squashfs mounts xz,
 # zstd, lz4, lzo and gzip (not lzma), and its xz decoder has the x86 BCJ filter
@@ -156,14 +177,33 @@ has_tier() { [[ " $TIERS " == *" $1 "* ]]; }
 
 [[ $EUID -eq 0 ]] || die "must run as root"
 [[ -f $SOURCE_ISO ]] || die "no such ISO: $SOURCE_ISO"
-for c in xorriso unsquashfs mksquashfs; do
+for c in xorriso unsquashfs mksquashfs findmnt mountpoint; do
     command -v "$c" >/dev/null || die "missing $c"
 done
-# OUT_DIR is wiped on every run, so only reuse one this script created.
-if [[ -e $OUT ]]; then
+# mounts_under DIR: the mount points at or under DIR, one a line (findmnt's
+# TARGETs, their \xHH escapes undone).  Status 1 when findmnt fails.
+mounts_under() {
+    local all t
+    all=$(findmnt -rn -o TARGET) || return 1
+    while IFS= read -r t; do
+        t=$(printf '%b' "$t")
+        if [[ $t == "$1" || $t == "$1"/* ]]; then printf '%s\n' "$t"; fi
+    done <<<"$all"
+}
+# remove_old_out: OUT_DIR is wiped on every run, so only reuse one this
+# script created.  A run that died can leave its chroots' mounts in it (the
+# host's /proc and /sys among them; cleanup says so): with one mounted it is
+# refused, and the rm never leaves OUT_DIR's file system either way.
+remove_old_out() {
+    local left
+    [[ -e $OUT ]] || return 0
     [[ -e $OUT/.slim-base-layer ]] || die "$OUT exists and was not made by this script"
-    rm -rf "$OUT"
-fi
+    left=$(mounts_under "$(realpath "$OUT")") || die "can't list the mounts (findmnt failed)"
+    [[ -z $left ]] ||
+        die "$OUT still has mounts from an earlier run; unmount them first, innermost first:"$'\n'"$left"
+    rm -rf --one-file-system "$OUT"
+}
+remove_old_out
 mkdir -p "$OUT"
 touch "$OUT/.slim-base-layer"
 OUT=$(realpath "$OUT")
@@ -208,10 +248,36 @@ commands_before=$(present_commands)
 
 # --- Chroot setup ---------------------------------------------------------------
 mounts=()
+# cleanup (on any exit before the squashfs, and before it): unmount what is
+# still mounted, innermost first, each recursively and with a few tries (a
+# chroot's mount can stay busy for a moment after its last process), then
+# lazily as the last resort; then say what is still mounted in OUT_DIR, if
+# anything, so that it is no surprise when the next run refuses it.
+# Status 1 then.
 cleanup() {
-    local i
-    for ((i = ${#mounts[@]} - 1; i >= 0; i--)); do umount -R "${mounts[i]}" || true; done
+    local k m n idx=("${!mounts[@]}") left
+    for ((k = ${#idx[@]} - 1; k >= 0; k--)); do
+        m=${mounts[idx[k]]}
+        n=0
+        while mountpoint -q -- "$m" && ((n++ < 5)); do
+            umount -R -- "$m" 2>/dev/null || sleep 1
+        done
+        if mountpoint -q -- "$m"; then
+            echo "slim-base-layer: $m is still busy: unmounting it lazily" >&2
+            umount -R -l -- "$m" || true
+        fi
+    done
+    mounts=()
     rm -f "$ROOT/usr/sbin/policy-rc.d"
+    if ! left=$(mounts_under "$OUT"); then
+        echo "slim-base-layer: can't list the mounts left in $OUT (findmnt failed): check by hand" >&2
+        return 1
+    fi
+    if [[ -n $left ]]; then
+        echo "slim-base-layer: still mounted in $OUT (unmount them by hand before the next run with it):" >&2
+        sed 's/^/  /' <<<"$left" >&2
+        return 1
+    fi
 }
 trap cleanup EXIT
 # api_mounts DIR: the host's /proc, and /sys read-only, in DIR; a /dev of
@@ -301,6 +367,42 @@ log "== Updates, from $ARCHIVE $suite-updates and $suite-security"
 log "Packages updated: $updated"
 log "Kernel: $old_kver -> $kver"
 
+# --- Plymouth ------------------------------------------------------------------------
+# Installing it fires the initramfs trigger, and dracut rebuilds the base's own
+# /boot/initrd.img with plymouth in it (34 to 42 MB).  Nothing in the image
+# boots or reads that file (the image boots casper's initrd, below), so the
+# one from before the install goes back, and the trigger's rebuild never
+# reaches the squashfs.
+log ""
+log "== Plymouth"
+boot_initrd=$ROOT/boot/initrd.img-$kver
+[[ -f $boot_initrd && ! -L $boot_initrd ]] || die "no /boot/initrd.img-$kver"
+boot_names=$(ls -A "$ROOT/boot")
+boot_initrd_sum=$(sha256sum <"$boot_initrd")
+cp -a "$boot_initrd" "$OUT/boot-initrd.saved"
+pkgs_before=$(installed_only | LC_ALL=C sort)
+in_root apt-get "${apt_opts[@]}" -y -q --no-install-recommends install "${PLYMOUTH_PACKAGES[@]}" \
+    >"$OUT/plymouth.log" 2>&1 ||
+    { tail -n 20 "$OUT/plymouth.log" >&2; die "installing ${PLYMOUTH_PACKAGES[*]} failed; see $OUT/plymouth.log"; }
+mapfile -t plymouth_added < <(LC_ALL=C comm -13 <(echo "$pkgs_before") <(installed_only | LC_ALL=C sort))
+[[ ${#plymouth_added[@]} -gt 0 ]] || die "installing ${PLYMOUTH_PACKAGES[*]} added no package: was plymouth in the stock base?"
+# Nothing of casper's or initramfs-tools' may come in with plymouth: they
+# belong only in the initrd's overlay (the final check sees only exact names).
+for p in "${plymouth_added[@]}"; do
+    [[ $p != casper* && $p != initramfs-tools* ]] ||
+        die "installing ${PLYMOUTH_PACKAGES[*]} pulled $p into the base"
+done
+# A copy stays until tier 1's purge is done, which can fire the trigger again.
+cp -a "$OUT/boot-initrd.saved" "$boot_initrd"
+[[ $(sha256sum <"$boot_initrd") == "$boot_initrd_sum" ]] || die "putting the old /boot/initrd.img-$kver back failed"
+[[ $(ls -A "$ROOT/boot") == "$boot_names" ]] ||
+    die "installing plymouth changed /boot's names:"$'\n'"$(diff <(echo "$boot_names") <(ls -A "$ROOT/boot"))"
+log "plymouth $(in_root dpkg-query -W -f '${Version}' plymouth); /boot/initrd.img-$kver kept as it was"
+added=$(in_root dpkg-query -W -f '${Installed-Size}\t${Package}\n' "${plymouth_added[@]}" | sort -rn)
+log "Added packages (KB, name):"
+sed 's/^/  /' <<<"$added" | tee -a "$REPORT"
+log "Total: ${#plymouth_added[@]} packages, $(awk '{ s += $1 } END { printf "%.1f MB", s / 1024 }' <<<"$added")"
+
 # --- TIER 1 ------------------------------------------------------------------------
 if has_tier 1; then
     log ""
@@ -347,6 +449,18 @@ if has_tier 1; then
     sort -rn <<<"$removed" | sed 's/^/  /' | tee -a "$REPORT"
     log "Total: $(awk '{ s += $1 } END { printf "%.1f MB", s / 1024 }' <<<"$removed")"
 fi
+# On arm64's base (26.04.1) the purge fires dracut's trigger too, and plymouth
+# is in by then, so that rebuild has it: the file from before the plymouth
+# install goes back once more.  No later step runs dpkg in the base.
+if [[ $(sha256sum <"$boot_initrd") != "$boot_initrd_sum" ]]; then
+    cp -a "$OUT/boot-initrd.saved" "$boot_initrd"
+    [[ $(sha256sum <"$boot_initrd") == "$boot_initrd_sum" ]] ||
+        die "putting the old /boot/initrd.img-$kver back after tier 1 failed"
+    [[ $(ls -A "$ROOT/boot") == "$boot_names" ]] ||
+        die "tier 1 changed /boot's names:"$'\n'"$(diff <(echo "$boot_names") <(ls -A "$ROOT/boot"))"
+    log "Tier 1's purge rebuilt /boot/initrd.img-$kver; the one from before plymouth went back"
+fi
+rm -f "$OUT/boot-initrd.saved"
 
 # --- TIERS 2 and 3 -----------------------------------------------------------------
 # '*' must match '/' too, as in dpkg's path-exclude; bash's [[ == ]] does that.
@@ -437,8 +551,18 @@ cat >"$conf/hooks/backotter-casper-uuid" <<EOF
 echo $casper_uuid >"\$DESTDIR/conf/uuid.conf"
 EOF
 chmod 755 "$conf/hooks/backotter-casper-uuid"
+# zstd (Ubuntu's default) at INITRD_COMPRESSLEVEL; conf.d is read after initramfs.conf.
+grep -q COMPRESSLEVEL "$ird_root/usr/sbin/mkinitramfs" ||
+    die "this initramfs-tools' mkinitramfs has no COMPRESSLEVEL"
+printf 'COMPRESS=zstd\nCOMPRESSLEVEL=%s\n' "$INITRD_COMPRESSLEVEL" >"$conf/conf.d/backotter-compress.conf"
 in_ird mkinitramfs -o /tmp/initrd "$kver" >>"$OUT/initrd.log" 2>&1 ||
     { tail -n 20 "$OUT/initrd.log" >&2; die "mkinitramfs failed"; }
+# plymouth's hook must have put two-step and its label plugin in.
+ird_files=$(in_ird lsinitramfs /tmp/initrd) || die "lsinitramfs failed"
+for f in "${PLYMOUTH_INITRD_FILES[@]}"; do
+    grep -qE "(^|/)${f//./\\.}\$" <<<"$ird_files" || die "the casper initrd has no $f: plymouth's hook didn't run as expected"
+done
+echo "initrd: zstd -$INITRD_COMPRESSLEVEL; has ${PLYMOUTH_INITRD_FILES[*]}" >>"$OUT/initrd.log"
 cp "$ird_root/tmp/initrd" "$OUT/initrd"
 cp "$ROOT/boot/vmlinuz-$kver" "$OUT/vmlinuz"
 chmod 644 "$OUT/initrd" "$OUT/vmlinuz"
@@ -460,9 +584,19 @@ in_root apt-get check -q >/dev/null || die "apt-get check failed"
 commands_after=$(present_commands)
 lost=$(comm -23 <(sort <<<"$commands_before") <(sort <<<"$commands_after"))
 [[ -z $lost ]] || die "slimming removed required commands: $lost"
+# casper and initramfs-tools stay in the throwaway overlay, plymouth or not
+# (the stock base has initramfs-tools-core and -bin, beside dracut).
+leaked=$(installed_only casper initramfs-tools)
+[[ -z $leaked ]] || die "the base has ${leaked//$'\n'/ }: they belong only in the initrd's overlay"
+for p in "${PLYMOUTH_PACKAGES[@]}"; do
+    [[ -n $(installed_only "$p") ]] || die "$p is not installed in the base"
+done
+[[ $(sha256sum <"$boot_initrd") == "$boot_initrd_sum" ]] ||
+    die "something after the plymouth install rebuilt /boot/initrd.img-$kver"
 
-cleanup
+# (Nothing may be left mounted in the root that mksquashfs packs.)
 trap - EXIT
+cleanup || die "mounts are left in $OUT"
 
 # --- Rebuild the layer ---------------------------------------------------------------
 in_root dpkg-query -W -f '${binary:Package}\t${Version}\n' >"$OUT/$LAYER.manifest"

@@ -4,9 +4,9 @@
 2026-12-13 ("Rehearsal"); every `holt/src` change reviewed; BackShot1 PASS on
 the A100 and HoltTest PASS three times, both approved by the user 2026-12-14
 ("Real run", "HoltTest"). Holt suite on the branch with `main` at its head
-merged in (9d3c6dd3, 7e2cc035 of `main`): 1808 passed, 0 failed. At the merge, the main machine
-drops `waiting` from the `bs-sparky` row of bs1-all's rows.json and moves the
-row up beside `bs-peppermint`.
+merged in (9d3c6dd3, 7e2cc035 of `main`): 1808 passed, 0 failed. Merged into
+`main` (3229ffbd); the `bs-sparky` row of bs1-all's rows.json no longer waits
+and runs after `bs-peppermint` in the g3 lane (2026-12-23).
 
 2026-12-11. `testvm/realworld/sparky-bootstrap.sh` installs SparkyLinux 8.4
 "Seven Sisters", the Xfce edition, on the A100 from the rescue stick. It lays
@@ -1254,3 +1254,12 @@ verify, esp-before/after, restored-boot).
 - **The farm guest**: `testvm/make-sparky.sh` ("The farm guest (sparky)").
   Publishing and registering it is the main machine's (the list in
   docs/design/tuxedo.md, "What only the main machine can do").
+  **Registered on main 2026-12-23**, held (holds.json): classes.json (family
+  Obscure, the UEFI list), holt/spec.json, guest/spec.json (established
+  false), estimates.tsv (holt from spk1's 581 s, guest as peppermint's),
+  holttest1all.batch, rebuild-one.sh's recipe, rescuegrind/img-wide.tsv.
+  Not yet: ram-sizes.tsv's row (D 11, M 4, from the 9.5 GiB peak) and the
+  holttest1d README's 1Obscure row, as testvm/holttest1d/ was another
+  session's that day; the vm-store publish through Chopin, before the
+  janitor's `*-wt` rule prunes chopin's `/bkoscratch/sparky-wt` (21 days,
+  about 2027-01-04); then the first HoltTest2 and its corpus dump.

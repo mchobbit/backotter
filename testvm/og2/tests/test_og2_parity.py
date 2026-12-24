@@ -12,12 +12,14 @@ the round's tools).
 """
 
 import ast
+import errno
 import io
 import json
 import os
 import shutil
 import subprocess
 import sys
+import unittest
 from unittest import mock
 
 import og2test
@@ -127,9 +129,7 @@ class TreeTest(ParityCase):
                 self.assertIn(("user.x", 0), xs)
                 self.assertTrue(any(len(n) == 255 and ln == 0 for n, ln in xs))
                 self.assertTrue(any(len(n) == 255 for n, _ in xs))
-                vmax = max(ln for _, ln in xs)
-                self.assertEqual(vmax, 65536 if fs == "xfs" else min(can["xattr_value_max"],
-                                                                      (can["xattr_total_max"] or 1 << 30) - 24))
+                self.assertEqual(max(ln for _, ln in xs), {"ext4": 4040, "xfs": 65536, "btrfs": 16222}[fs])
                 self.assertTrue(all(len(n) <= can["xattr_name_max"] for n, _ in xs))
                 links = [e for e in es if e["kind"] == "symlink"]
                 self.assertEqual(max(len(e["to"]) // 2 for e in links), can["symlink_max"])
@@ -139,22 +139,112 @@ class TreeTest(ParityCase):
         for fs in T.FSES:
             can = T.FS_CAN[fs]
             seen_mt, seen_x = set(), set()
-            for seed in range(12):
-                for e in T.generate(seed, fs)["entries"]:
+            for seed in range(50):
+                es = T.generate(seed, fs)["entries"]
+                self.assertTrue(any(n.startswith("user.") and T.xlen(v) == 0 for e in es
+                                    for n, v in (e.get("xattrs") or {}).items()), (fs, seed))
+                self.assertEqual(max(len(e["to"]) // 2 for e in es if e["kind"] == "symlink"), can["symlink_max"])
+                for e in es:
                     m = e.get("mtime_ns")
                     if m is not None:
                         self.assertTrue(can["mtime_min_s"] * T.NS <= m <= can["mtime_max_s"] * T.NS + T.NSEC_MAX)
                         seen_mt.add(T.mtime_class(m, fs))
-                    tot = 0
                     for n, v in (e.get("xattrs") or {}).items():
                         self.assertLessEqual(len(n), can["xattr_name_max"])
-                        self.assertLessEqual(T.xlen(v), can["xattr_value_max"])
-                        tot += len(n) + T.xlen(v)
                         seen_x.add(T.xattr_class(n, T.xlen(v)))
-                    if can["xattr_total_max"]:
-                        self.assertLessEqual(tot, can["xattr_total_max"])
+                    self.assertTrue(T.xattrs_fit(fs, e.get("xattrs") or {}), (fs, seed, e["i"]))
             self.assertLessEqual({"negative", "negative-nsec", "plain", "post-2038"}, seen_mt)
-            self.assertIn("empty", seen_x)
+            self.assertLessEqual({"empty", "max"}, seen_x)
+
+    def test_limits_are_the_kernels(self):
+        """The longest value a real filesystem of parity.MKFS's took (probed on clementi, Linux 7.2.12: one
+        byte more is ENOSPC, on xfs E2BIG from the VFS), by the name's length."""
+        names = ("user.x", "user.abcd", "user.abcde", "user." + "n" * 250, "trusted.x", "security.zz")
+        for fs, want in (("ext4", (4040, 4040, 4036, 3792, 4040, 4040)), ("xfs", (65536,) * 6),
+                         ("btrfs", (16222, 16219, 16218, 15973, 16219, 16217))):
+            self.assertEqual(tuple(T.xattr_room(fs, n) for n in names), want)
+            self.assertEqual(max(T.xattr_room(fs, n) for n in names), T.FS_CAN[fs]["xattr_value_max"])
+            for n, ln in zip(names, want):
+                self.assertTrue(T.xattrs_fit(fs, {n: {"len": ln, "fill": 1}}))
+                self.assertFalse(T.xattrs_fit(fs, {n: {"len": ln + 1, "fill": 1}}))
+        self.assertEqual({fs: T.FS_CAN[fs]["mtime_max_s"] for fs in ("ext4", "xfs")},
+                         {"ext4": 15032385535, "xfs": 16299260424})
+        self.assertEqual({fs: T.FS_CAN[fs]["symlink_max"] for fs in T.FSES}, {"ext4": 4095, "xfs": 1023, "btrfs": 4095})
+        self.assertIn(["-b", "4096"], [P.MKFS["ext4"][i:i + 2] for i in range(len(P.MKFS["ext4"]))])
+
+    def test_fit_cuts_the_longest_and_drops_no_name(self):
+        want = {"user.big": 4040, "user.a": 0, "user." + "n" * 250: 150, "user.c": 4040}
+        got = T.fit_xattrs("ext4", want)
+        self.assertEqual(list(got), list(want))
+        self.assertEqual((got["user.a"], got["user." + "n" * 250]), (0, 150))
+        self.assertTrue(got["user.big"] > 3000 and got["user.c"] == 0)
+        self.assertEqual(sum(T.xattr_cost("ext4", n, ln) for n, ln in got.items()), T.EXT4_XATTRS)   # full
+        for fs in ("xfs", "btrfs"):                            # no shared block: nothing cut
+            w = {n: T.xattr_room(fs, n) for n in want}
+            self.assertEqual(T.fit_xattrs(fs, w), w)
+
+    def test_cuts_are_counted_in_the_tree(self):
+        cuts = {fs: [T.generate(s, fs)["cut"].get("xattr-value", 0) for s in range(50)] for fs in T.FSES}
+        self.assertTrue(any(cuts["ext4"]))
+        self.assertFalse(any(cuts["xfs"] + cuts["btrfs"]))
+        self.assertEqual([T.generate(s, "ext4", True)["cut"] for s in range(5)], [{}] * 5)
+
+    def test_short_writes_are_finished_or_fail(self):
+        tree = {"fs": "ext4", "entries": [{"i": 0, "kind": "file", "path": b"f".hex(), "size": 5000, "fill": 9}]}
+        real, left = os.pwrite, [10 ** 9]
+
+        def pwrite(fd, b, pos):
+            if not left[0]:
+                raise OSError(errno.ENOSPC, "No space left on device")
+            n = real(fd, bytes(b[:min(1000, left[0])]), pos)
+            left[0] -= n
+            return n
+        with mock.patch.object(T.os, "pwrite", pwrite):
+            self.assertEqual(T.plant(self.tmp, tree), [])
+            with open(os.path.join(self.tmp, "f"), "rb") as f:
+                self.assertEqual(f.read(), T.data(9, 5000))
+            left[0], refused = 1500, []
+            self.assertEqual([i for i, _ in T.plant(self.tmp, tree, refused=refused)], [0])    # a full disk
+            self.assertEqual(refused, [])
+
+    def test_planter_tells_a_documented_refusal_from_a_failure(self):
+        ino = {"mode": 0o600, "mtime_ns": T.PLAIN_MTIME_NS}
+        big, ok = {"user.a": "", "user.m": {"len": 4044, "fill": 1}, "user.z": "01"}, {"user.m": {"len": 4040, "fill": 1}}
+        tree = {"fs": "ext4", "entries": [
+            {"i": 0, "kind": "symlink", "path": b"over".hex(), "to": (b"x" * 4096).hex()},
+            {"i": 1, "kind": "symlink", "path": b"within".hex(), "to": (b"x" * 4095).hex()},
+            dict(ino, i=2, kind="file", path=b"f2".hex(), size=0, fill=1, xattrs=big),
+            dict(ino, i=3, kind="file", path=b"f3".hex(), size=0, fill=1, xattrs=ok)]}
+        took = []
+
+        def symlink(to, name, dir_fd=None):
+            raise OSError(errno.ENAMETOOLONG, "File name too long")
+
+        def setxattr(o, n, v):
+            if len(v) > 1000:
+                raise OSError(err[0], "refused")
+            took.append((n, len(v)))
+        err = [errno.ENOSPC]
+        for k, (tr, wfails, wrefused) in enumerate((
+                (tree, [1, 3], [(0, "symlink"), (2, "xattr")]),
+                ({"entries": tree["entries"]}, [0, 1, 2, 3], []))):      # no fs said: no limit known
+            root = os.path.join(self.tmp, f"refuse{k}")
+            os.makedirs(root)
+            refused = []
+            del took[:]
+            with mock.patch.object(T.os, "symlink", symlink), \
+                    mock.patch.object(T.os, "setxattr", setxattr, create=True):
+                fails = T.plant(root, tr, refused=refused)
+            self.assertEqual([i for i, _ in fails], wfails)
+            self.assertEqual([r[:2] for r in refused], wrefused)
+            self.assertEqual(took, [("user.a", 0)] + [("user.z", 1)] * (k == 0))     # the others still set
+        err[0] = errno.EIO                                     # another errno: a failure, past the limit or not
+        root = os.path.join(self.tmp, "refuse-eio")
+        os.makedirs(root)
+        refused = []
+        with mock.patch.object(T.os, "setxattr", setxattr, create=True):
+            fails = T.plant(root, dict(tree, entries=tree["entries"][2:]), refused=refused)
+        self.assertEqual(([i for i, _ in fails], refused), ([2, 3], []))
 
     def test_value_classes(self):
         self.assertEqual(T.mtime_class(-1), "negative-nsec")
@@ -204,7 +294,7 @@ class TreeTest(ParityCase):
             json.dump(tree, f)
         r = subprocess.run([sys.executable, os.path.join(og2test.OG2_DIR, "og2lib", "trees.py"), "plant", tf, root,
                             "--fake-xattrs"], capture_output=True, text=True)
-        self.assertEqual((r.returncode, json.loads(r.stdout)), (0, {"fails": []}), r.stderr)
+        self.assertEqual((r.returncode, json.loads(r.stdout)), (0, {"fails": [], "refused": []}), r.stderr)
         bad = dict(tree, entries=[{"i": 0, "kind": "file", "path": b"../x".hex(), "size": 0}])
         with open(tf, "w") as f:
             json.dump(bad, f)
@@ -220,8 +310,40 @@ class RunnerTest(ParityCase):
             mod = ast.parse(f.read())
         table = next(ast.literal_eval(n.value) for n in mod.body if isinstance(n, ast.Assign)
                      and any(getattr(t, "id", None) == "MKFS" for t in n.targets))
+        pinned = {"ext4": ["-b", "4096"]}                      # what its 4 GiB images get unasked
         for fs, argv in P.MKFS.items():
-            self.assertEqual(argv, table[fs])
+            self.assertEqual(argv, table[fs] + pinned.get(fs, []))
+
+    @unittest.skipUnless(sys.platform == "linux", "paths past PATH_MAX, os.listxattr")
+    def test_record_tree_reads_past_path_max(self):
+        root = os.path.join(self.tmp, "deep")
+        os.makedirs(root)
+        self.assertNotIn("deep", P.record_tree(root))
+        deep = [b"deep/" + b"/".join([b"d%02d" % k + b"x" * 57 for k in range(n)]) for n in range(1, 72)]
+        ino = {"kind": "file", "size": 3, "fill": 1}
+        entries = [dict(ino, path=b"top"), {"kind": "hardlink", "path": b"top2", "to": b"top".hex()},
+                   {"kind": "dir", "path": b"deep"}] + [{"kind": "dir", "path": p} for p in deep]
+        entries += [dict(ino, path=deep[-1] + b"/leaf"),
+                    {"kind": "hardlink", "path": deep[-1] + b"/leaf2", "to": (deep[-1] + b"/leaf").hex()}]
+        entries = [dict(e, i=i, path=e["path"].hex()) for i, e in enumerate(entries)]
+        self.assertGreater(len(deep[-1]), 4096)
+        self.assertEqual(T.plant(root, {"entries": entries}), [])
+        with self.assertRaises(OSError):
+            P.fsmeta().record(root)
+        cwd = os.getcwd()
+        rec = P.record_tree(root)
+        self.assertEqual(os.getcwd(), cwd)
+        self.assertEqual(set(rec), {"."} | {os.fsdecode(bytes.fromhex(e["path"])) for e in entries})
+        leaf = os.fsdecode(deep[-1] + b"/leaf")
+        self.assertEqual((rec[leaf]["type"], rec[leaf]["size"], rec[leaf]["mtime"]),
+                         ("file", 3, T.PLAIN_MTIME_NS + entries[-2]["i"]))
+        self.assertEqual((rec[leaf]["links"], rec["top"]["links"]), ([leaf, leaf + "2"], ["top", "top2"]))
+        for e in rec.values():
+            e.pop("atime")
+        plain = os.path.join(root, "deep", os.fsdecode(deep[0][5:]))
+        shutil.rmtree(plain)
+        short, want = P.record_tree(root), P.fsmeta().record(root)      # a shallow tree: fsmeta's own
+        self.assertEqual({k: dict(v, atime=0) for k, v in short.items()}, {k: dict(v, atime=0) for k, v in want.items()})
 
     def test_honest_pair_finds_nothing(self):
         for target in ("bb.P8.ext4", "bb.P9.btrfs"):
@@ -260,6 +382,21 @@ class RunnerTest(ParityCase):
                 return [(3, "symlink: ENAMETOOLONG")]
         self.assertEqual(P.host_job(self.job("bb.P8.ext4"), self.keep, self.ramdir, layer=Broken), 2)
         self.assertFalse(os.path.exists(os.path.join(self.keep, "findings.jsonl")))   # og2's own: no finding
+
+    def test_limits_are_reported(self):
+        class Refusing(P.FakeLayer):
+            def plant(self, tree, mp):
+                fails = super().plant(tree, mp)
+                self.refused = [(3, "symlink", "symlink b'a/long': ENAMETOOLONG")]
+                return fails
+        with mock.patch.object(P.T, "generate", lambda *a, _g=T.generate: dict(_g(*a), cut={"xattr-value": 2})):
+            self.assertEqual(P.host_job(self.job("bb.P8.ext4", trees=2, directions=[P.PARITY]), self.keep, self.ramdir,
+                                        layer=Refusing), 0)
+        out = sys.stdout.getvalue()
+        self.assertIn("  ext4 refused #3 symlink b'a/long': ENAMETOOLONG", out)
+        self.assertIn("tree 1 (seed 6): 0 finding(s), 2 xattr-value cut, 1 symlink refused", out)
+        self.assertEqual(load(os.path.join(self.keep, "artifacts", "parity.json"))["limits"],
+                         {"cut": {"xattr-value": 4}, "refused": {"symlink": 2}})
 
     def test_no_sudo_is_harness_and_runs_nothing(self):
         calls = []

@@ -151,8 +151,8 @@ def own_file(f, func):
 
 
 def fn_name(func):
-    """The last path part of a demangled name, its ::hHASH and generics left out; a closure keeps
-    its function."""
+    """The last path part of a demangled name, its ::hHASH and generics left out; a closure
+    (`{{closure}}`, `{closure#0}`) keeps its function."""
     f = func.strip()
     i = f.rfind("::h")
     if i >= 0 and len(f) - i == 19 and all(c in _HEXDIGITS for c in f[i + 3:]):
@@ -166,7 +166,7 @@ def fn_name(func):
         elif depth == 0:
             out.append(c)
     out = "".join(out)
-    parts = [p for p in out.split("::") if p and not p.startswith("{{")]
+    parts = [p for p in out.split("::") if p and not p.startswith("{")]
     return parts[-1] if parts else out
 
 
@@ -184,9 +184,13 @@ _ADDR = re.compile(r"^0x[0-9a-fA-F]+ - ")
 
 def frame_of(func, file=None):
     """FILE::FN of an own frame, or None when FUNC is not holt's or rescue's (FILE: the stack's
-    FILE:LINE:COL, or None)."""
+    FILE:LINE:COL, or None).  Own: FUNC names their crate, or, as a fuzz build's names have none
+    (nightly's debug info: `read_gpt`, `{closure#0}`), FILE is in their src/; there a closure is no
+    frame of its own, its function's comes below it."""
     func = _ADDR.sub("", func.strip())
-    if not _crate_dir(func):
+    if not _crate_dir(func) and (
+            file is None or fn_name(func).startswith("{")
+            or not repo_path(file.rsplit(":", 2)[0]).startswith(("holt/src/", "rescue/src/"))):
         return None
     ff = own_file(file.rsplit(":", 2)[0], func) if file is not None else file_of_path(func)
     return f"{ff}::{fn_name(func)}"
@@ -209,7 +213,7 @@ def own_frames(text, n=3):
             if " in " in t:
                 rest = t.split(" in ", 1)[1]
                 j = rest.rfind(" ")
-                if j >= 0 and ".rs:" in rest[j + 1:]:
+                if j >= 0 and (".rs:" in rest[j + 1:] or rest.endswith(".rs")):     # ASan: a frame without a line
                     push(rest[:j], rest[j + 1:])
                 else:
                     push(rest, None)
@@ -377,6 +381,13 @@ def of(raw):
     if kind != raw.get("kind"):
         raw = dict(raw, kind=kind)
     return raw, fields, s
+
+
+def same_crash(a, b):
+    """True when two crashes' fields show one bug whatever build each ran in: their class and own frames.  Not
+    their message: the standard library words a panic differently from one Rust to the next, so two builds' SIGs
+    of one bug may differ.  Only a crash replayed in the build that found it is compared by SIG."""
+    return a.get("class") == b.get("class") and list(a.get("frames") or ())[:3] == list(b.get("frames") or ())[:3]
 
 
 def raw_sig(raw):

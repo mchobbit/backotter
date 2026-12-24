@@ -64,7 +64,8 @@ says "leaving the stick for the internal disk", waits 5 s and leaves; renamed
 to `bs1-internal.off`, the stick starts its rescue system.  Tested there the
 same day, four times each way: `bs1-to-stick` (run on g3 through sudo, as its
 Debian isn't adopted, so not by the driver's own `to-stick`), `find-rescue` and
-`reboot`.  **A full BackShot1 run on g3 has not been done yet.**
+`reboot`.  The first full BackShot1 run on g3 passed on 2026-12-13: TUXEDO OS
+24.04, `tuxedo-24.04-20261213-191827` (docs/design/tuxedo.md).
 
 `STICK_SWITCH=yes` in `g3.conf` turns it on; the X13 and the A100 follow
 BootNext and have none.  `bs1-stick-switch` sets it:
@@ -417,6 +418,36 @@ stick by hand (on g3 with Esc: "g3's switch"), then runs `find-rescue`.  It
 needs a UEFI system.  Where there's no `efibootmgr` (AerynOS packages none), `bs1-efi` writes the same
 entry, byte for byte, and BootNext through efivarfs; `BS1_EFI=efivarfs`
 takes that way where `efibootmgr` is there too.
+
+### The drive's check
+
+On g3, 2026-12-20, the drive's staged `bs1-to-stick` had bit flips (`fi`
+read `bi`), found only because bash stopped on them at `to-stick`, after
+BootNext was set (docs/design/nobara.md, "Worth watching"); a flipped
+`bs1-restore` could wipe the wrong way.  So:
+
+- `stage` (each of its ways: over SSH, `--rescue`, the FreeBSD lane) writes
+  `backshot1/SHA256SUMS` on the drive, `sha256sum -c`'s format: the
+  controller's hashes, from the sources here, of every file it sent there
+  but `keys/` (no hash of a secret is kept), `runs/` and media: the
+  scripts, `bs1.conf`, `bin/`.  Then it reads them back on the machine,
+  after `sync` and with the page cache dropped (`drop_caches`, as root;
+  FreeBSD can't, and says so), and fails, naming the files, unless each is
+  what it sent.
+- `to-stick` (before `bs1-to-stick` runs, so before any boot variable
+  changes) and `phase2` (before `bs1-list` and `bs1-restore`), so each
+  `cycle` round, check the drive the same way, and `backshot1 drive-check`
+  does so on its own (it changes nothing).  A script must be this
+  checkout's; `bin/` and `bs1.conf` what `stage` sent (`bs1.conf` may be
+  another conf's: mybig512's, after `drive-label mybig512`, which keeps the
+  staged one as `bs1.conf.own`).  Only the files `SHA256SUMS` lists are
+  checked, so the FreeBSD lane's `bs1-lane`, which the Linux `stage` doesn't
+  send, isn't.  Otherwise they stop, nothing changed, and name each file:
+  changed on the drive (neither stage's nor the checkout's: a flip), as
+  staged but the checkout has changed since, missing, or not a file any
+  stage sends.  Then stage again (`stage --rescue` from the stick); a
+  drive staged before this check has no `SHA256SUMS` and must be staged
+  again too.
 
 ### Pulling the drive
 
@@ -1966,7 +1997,14 @@ Linux later).  Built 2026-12-09 (GN10):
   crypttab): a root whose LUKS2 header has a `systemd-tpm2` token is
   recorded own (`NAME:UUID:tpm2`), and each boot must prove it: its
   `systemd-cryptsetup@NAME` journal says "TPM2 token unlocks volume"
-  (`unlock_how T`), else the run is attended (`UNLOCK=attended`).
+  (`unlock_how T`), else the run is attended (`UNLOCK=attended`).  With
+  no record (bs1-adopt's `luks-unlock` missing, as on x13 2026-12-18), the
+  same journal line still makes the volume own on a sysupdate image
+  (`is_sysupdate`), and the mode own when every volume has it.  On any other
+  system a volume with no record is typed, as before, whatever its journal
+  says: dump keeps a LUKS2 header by default only for GNOME OS's root and
+  Ubuntu Core's, so elsewhere the restore's new header has no token and the
+  restored system's first boot asks (`backshot1 cycle` refuses it).
 - **Phase 1** refuses while an update waits for its reboot, a slot is half
   written, a newer UKI waits for its first good boot, a one-shot entry is
   set, or systemd-sysupdate or fwupd is at work (`bs1-sysupdate preflight`,
@@ -2682,7 +2720,9 @@ mybig512, 2026-12-13: 1 to 134 MiB, Bazzite's 328), nearly all of it
 is under 1 MiB.  Over `BS1_SAVE_LIMIT` MiB (512) baseline's files of 1 MiB or
 more are left out, and it says so, also in the copy (`backshot1-left-out`).  A copy already there that differs is
 never written over: the new one goes beside it.  A run whose repository is on
-the drive isn't copied.
+the drive isn't copied.  Of a restore only its `strict.txt` is copied (what it
+found before the first boot, which nothing can make again): `save-run NAME`
+after a restore adds it to the copy, and `put-run` leaves it here.
 
 If the copy fails, phase 1 has still passed: it warns, and
 
@@ -3647,7 +3687,10 @@ says how many.
   It asks no testbed; `start` refuses while it lists anything.
 - `bs1-all dry-run [--lanes ...] [--only ROW...]` prints the check, every
   lane's steps as backshot1 commands and the rows that have no record yet;
-  nothing runs.
+  nothing runs.  A cycle row whose run's record here says attended in
+  `baseline/unlock.txt` shows `A.cycle: PARKED: ...`: cycle refuses that
+  run, so the driver parks the row there, before cycle runs (such a row
+  wants mode steps, as lib-gnomeos-x13's).
 - The user's part: each testbed on its PSU, lid open, its USB Ethernet in,
   its stick in one of its own ports (never a hub), no other USB stick,
   nobody else's session on them; the controller on power (Bigfoot's UPS).  Then they type a
@@ -3764,6 +3807,41 @@ the time the backup took, and what `bko-holt` remakes on purpose (the initramfs,
 
 It compares each file's extended attributes as well as its content, owner, mode
 and mtime: SELinux labels, capabilities, POSIX ACLs and `user.*` attributes.
+
+These lists excuse the size, mtime and content of a path that was written
+again, and one that is new, never its metadata.  An entry that both sides have,
+with the same type, and that has another mode, owner, group, label, ACL or
+other attribute fails `verify` wherever it is, `/var`, the homes and `/etc`
+included, and whatever else of it moved: a restore that got those wrong looks
+just so, also where a boot has written to the file since, and until 2026-12-23
+the path excused it.  Expected are only changes known to be a boot's or load's
+boot stage's, each by what exactly moved: `META_EXPECTED` (journald's journals
+made anew, gdm's greeter files to nobody's group, AccountsService's users'
+files to 0600, cupsd's two cache directories and, in an overlay,
+`printers.conf`, dnf5's log's label, the label of Bazzite's `plasmalogin` home,
+systemd-tmpfiles' ACLs on an image never booted, dracut's initramfs 0600 and
+grub-install's images 0644), each with its writer (`plasmalogin`'s isn't known
+for sure), and the rules that were there (`/boot`'s labels by load's
+`setfiles`, `/tmp`'s at a first boot, `btrfs.compression`, the overlays'
+origins, `fwupd.conf`'s 0640, EasyOS's copies).  A baseline with
+`/.autorelabel` in it was relabelled by the boot after the restore, so another
+label alone is expected there, but not none or `unlabeled_t`, nor under `/boot`
+another type than the policy's there.  The comparison counts what it expected
+(`metadata: ...`).  In the 122 pairs of manifests kept from 2026-11-16 to
+2026-12-21 nothing else had moved, but for the `btrfs.compression` of one Aeon
+baseline without flags (below).  A new one is a fault until its writer is
+known; then it gets an entry of its own.
+
+What the baseline had and the restored system lacks has a list of its own,
+`GONE`, in place of `EXPECTED`: temporary files and caches, databases' side
+files, logs rotated out, the modules load's `grub-install` leaves out, and a
+few programs' files, by name.  A Steam client that has updated itself since the
+backup (its `package/` has another manifest) may also lack the files that are
+named for their version or content (`STEAM_VERSIONED`), and any file of its own
+that was 0700 may be 0755 (`steam_rewritten`).  Anything else that is
+gone, from `/var/lib`, `/var/spool` or a home too, fails `verify`.  The systems' own lists
+still take what those systems remove.
+
 A few files a boot writes again must keep their content (`REMADE`):
 `/etc/machine-id`, systemd-boot's `entry-token`, and OpenRC's saved console
 keymap and encoding (`/usr/libexec/rc/console/*`, Gentoo's `save-keymaps`).
@@ -3826,6 +3904,118 @@ subvolume, a baseline without the record); no rehearsal has run it yet.
 That's a check on the whole trip, `bko-holt`'s boot stage and the live backup
 included; SticTest1 is what tests `rustic-bko` itself, inode flags too.  A
 baseline taken before this has no attributes, and only the rest is compared.
+
+### Before the first boot: the strict comparison
+
+`verify` comes after a boot, so it has to excuse what a boot may change.
+`phase2` compares once before any (`bs1-manifest --strict`): when its diff with
+the backup has passed, and before load's boot stage, it takes the manifest of
+the restored tree and compares every column with the baseline's, none of the
+lists above applied.  The restore's record is `strict.txt`, and
+`manifest-restored.tsv` if anything differed.
+
+**It is a note to the restore so far: it has never run on a real machine**, so
+what it finds, or that it couldn't be made, is printed, again among the
+restore's last lines, and stops nothing there.  `verify` reads `strict.txt`: an
+entry `restored wrong` (below) is a failed check, and anything else it found,
+or that it couldn't be made, was left out or isn't there, is said, again just
+before the `RESULT`.  `STRICT=check` at the top of `bs1-restore` makes any
+difference, or none being made, fail the restore, before the boot loader is
+redone.
+
+The source keeps running between its baseline and its backup, a minute or
+more, and what it changed meanwhile is no fault.  The snapshot's own metadata
+(`rustic-bko ls --json --long`) tells:
+
+- `restored wrong`: the tree isn't as the snapshot has it (never said of a
+  file's bytes, which the diff has just compared); an entry that came after
+  the baseline has no row there, so all of it is held to its node;
+- the running source's, only counted, with ten names: the tree is as the
+  snapshot has it, and the snapshot has the entry's ctime or mtime after the
+  dump, which comes just before the baseline (for one that came or went, a
+  directory's it was in);
+- `backed up wrong`: the tree is as the snapshot has it, but nothing had
+  changed the entry since the dump;
+- `not told apart`: the snapshot doesn't say (an ACL, flag or attribute on
+  FreeBSD, whose manifest names them its own way; something gone from `/`
+  itself; a listing that ended early).
+
+A line each names what isn't compared: modes, owners and attributes on a FAT,
+which are its mount's; the content of a swap file in use and of a UFS's
+`.sujournal`, which the kernel writes in place without a new time; the
+`btrfs.compression` that a file with the compress flag gains (above);
+SteamOS's `bko.overlay-origin` marks, which load's boot stage makes right; the
+overlay work directory that load empties on Puppy and EasyOS, and the running
+flags it resets on EasyOS; a second boot environment's mount points.  Inode
+flags, a directory's size and hard links outside `ostree/` aren't compared
+either, and nothing is under `--reformat`, nor for a run without its
+`baseline/manifest.tsv`.  ZimaOS has its own check of this kind
+(`bs1-zimaos`'s `manifest_exact`).
+
+### After the first boot: the layout comparison
+
+`verify` holds the restored disk's layout to the source's: `bs1-layout` has
+HoltTest1's `judge.py` compare the restored system's own dump (`after.json`)
+with the run's `layout.json`, field by field: the partitions, LUKS headers,
+volume groups, pools, subvolumes and filesystems, what mounts them, the boot
+loaders and the firmware's entries.  It gets the restore's `--reformat`, its
+`--fit-largest` where load's plan says it fitted the layout, and on a bigger
+disk `--grow`.  The attempt's record is `layout-compare.txt`; of a value over
+500 characters it has only the part around the first difference, marked
+`(cut: ...)`, and the two dumps have the whole.
+
+**It is a note so far: it has never run on a real machine**, so what it finds,
+or that it couldn't be made, is printed, again just before the `RESULT`, and
+stops nothing.  `LAYOUT=check` at the top of `bs1-verify` makes either a failed
+check.
+
+`judge.py` knows what two boots of one virtual machine may differ in.  A real
+machine changes more that isn't the layout's, and `bs1-layout` takes that out
+of both dumps first, by a rule each (`RULES`), saying which it used
+(`allowed: ...`): mounts of other drives; a disk with another kernel name; the
+other testbed's names; the firmware's own `UEFI OS` entry, and on FreeBSD the
+stick's; what a systemd-boot left in the firmware (`LoaderSystemToken`,
+`LoaderConfigTimeout`); a source that ran an older kernel or loader than the
+one it had installed; a ZFS vdev's other name; a swap with a random key.  A
+rule has its condition, and the same field in any other state is a difference.
+A new one is a fault until its cause is known; then it gets a rule, with a test
+of what it allows and one of what it doesn't (`test_bs1_layout.py`).  The
+storage's differences come first: `verify` prints only the first 40 lines.
+
+A backup kept for months was dumped by the `bko-holt` of its day, and the
+restored system is by today's, so a field that the dump gained since is taken
+out by a rule too: `ADDED` in `bs1-layout` has each one since 2026-11-16 with
+its day (`keyboard` and `time`: 2026-12-07).  A field that the source's
+`bko-holt` could have written, or that only the source has, stays a difference.
+**A change of `holt/src` that adds a field to the dump adds it to `ADDED`.**
+
+It needs only the two files, so an attempt that is over can be compared too:
+
+    testvm/realworld/backshot1/bs1-layout RUN/layout.json RUN/restores/STAMP/after.json
+
+with `--reformat MOUNT=TYPE` for each line of the attempt's `reformat`, and
+`--fit-pct PCT` if its `plan.txt` says `fitted with --fit-largest PCT%`.
+
+Of the 80 pairs of dumps kept from 2026-11-16 to 2026-12-21 (on Bigfoot), 54
+have no difference.  26 have, 19 of them runs that passed, and none is the
+machine's doing:
+
+- a volume group's metadata sequence number one too high, on every system with
+  LVM (15; bko-holt until 2026-12-19);
+- a LUKS2 header's flags and sequence number (Fedora 45, AlmaLinux, Omarchy;
+  until 2026-12-12), its key slots and token (Aeon's first run) or a second key
+  slot (Arch, 2026-12-12), a LUKS1 header's iterations (Guix, Manjaro; until
+  2026-11-24);
+- Void's second boot environment, which came back empty in a run that passed
+  (void-20261119-133257; `bs1-backup` refuses such a source now);
+- a ZFS dataset's `atime` (Ubuntu 26.10), TrueNAS's hostname, EasyOS's
+  `lost+found` and mount options, each gone in the next run;
+- the loader at the removable path, shim where the source had GRUB (KDE neon),
+  and btrfs's `metadata_uuid` (Omarchy).
+
+No pair is of FreeBSD, SteamOS, GNOME OS or KDE Linux.  It can be made a check
+once real runs with today's `bko-holt` have said `no differences` for each main
+kind: LUKS2, LVM, ZFS, btrfs, FreeBSD, a sysupdate image and ABRoot.
 
 ## Rehearsal
 

@@ -85,7 +85,7 @@ fn needs(c: &Value) -> Option<(u64, String)> {
 }
 
 /// The device's name as the plan gives it: a dm device with its mapping's.
-fn named(d: &Value) -> String {
+pub(super) fn named(d: &Value) -> String {
     let name = d.get("name").and_then(Value::as_str).unwrap_or("?");
     match d.at(&["dm", "dm_name"]).and_then(Value::as_str) {
         Some(m) if m != name => format!("{name} ({m})"),

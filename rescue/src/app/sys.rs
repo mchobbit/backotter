@@ -51,11 +51,13 @@ pub struct Cmd {
     pub stdout_max: usize,
     /// Killed after this long.
     pub timeout_ms: u64,
+    /// The systemd unit a detached load runs in (`Sys::new_unit`).
+    pub unit: Option<String>,
 }
 
 impl Cmd {
     pub fn new(prog: &Path, args: Vec<OsString>) -> Cmd {
-        Cmd { prog: prog.to_path_buf(), args, env: Vec::new(), repo_file: None, stdin: None, stdout_max: 64 * 1024, timeout_ms: 120_000 }
+        Cmd { prog: prog.to_path_buf(), args, env: Vec::new(), repo_file: None, stdin: None, stdout_max: 64 * 1024, timeout_ms: 120_000, unit: None }
     }
 
     /// The command line, for raw output and tests: the program and its
@@ -118,8 +120,31 @@ pub enum How {
     /// stopped and reaped when bko-rescue is done with it.
     Child,
     /// A restore's: outlives bko-rescue.  A transient unit (`systemd-run`)
-    /// where systemd runs and we are root, else a session of its own.
+    /// where `Cmd::unit` names one, else a session of its own.
     Detached,
+}
+
+/// Why `Sys::start_load` gives no load.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum NotStarted {
+    /// It wasn't started: why.
+    No(String),
+    /// systemd was asked to start it in `unit`, and doesn't say whether it
+    /// did: it may be running, or start yet.  `why`: what came instead of
+    /// an answer.
+    Unsure { unit: String, why: String },
+}
+
+impl From<String> for NotStarted {
+    fn from(why: String) -> NotStarted {
+        NotStarted::No(why)
+    }
+}
+
+impl From<&str> for NotStarted {
+    fn from(why: &str) -> NotStarted {
+        NotStarted::No(why.to_string())
+    }
 }
 
 /// A `bko-holt load` started for the Restore, or found running: its
@@ -147,9 +172,17 @@ pub trait Sys {
     fn start(&mut self, c: Cmd) -> Box<dyn Job>;
     /// Start a load for the Restore, its standard output (the events) to
     /// `events` and its standard error to `stderr`, both new 0600 files.
-    fn start_load(&mut self, c: Cmd, how: How, events: &Path, stderr: &Path) -> Result<Box<dyn Running>, String>;
+    fn start_load(&mut self, c: Cmd, how: How, events: &Path, stderr: &Path) -> Result<Box<dyn Running>, NotStarted>;
+    /// The name of a new unit for a detached load, where systemd runs and
+    /// we are root: known before systemd is asked, so that run.json has it
+    /// by then.
+    fn new_unit(&mut self) -> Option<String> {
+        None
+    }
     /// Follow a load an earlier bko-rescue started (its `run.json`).
-    fn attach(&mut self, events: &Path, stderr: &Path) -> Result<Box<dyn Running>, String>;
+    /// `unit`: the one it runs in, whose end is its end until it says its
+    /// pid.
+    fn attach(&mut self, events: &Path, stderr: &Path, unit: Option<&str>) -> Result<Box<dyn Running>, String>;
     /// Whether a process `pid` is there.
     fn alive(&self, pid: u32) -> bool;
     /// A process's start time as bko-holt's lock records it (Linux:
@@ -233,6 +266,46 @@ pub struct RealSys {
 impl RealSys {
     pub fn new(base: PathBuf, scratch: PathBuf) -> RealSys {
         RealSys { base, scratch, n: 0 }
+    }
+
+    /// Start a detached load's UNIT: RUN is systemd-run, with its
+    /// arguments.  When that fails, or gives no answer, systemd may have
+    /// started the unit all the same, or start it yet: it is asked (CTL is
+    /// systemctl), for LIMIT at most.  The unit of a load that has ended by
+    /// then is gone, or failed, as one's that never ran: but that load
+    /// wrote its EVENTS, which say how it ended.
+    fn start_unit(&mut self, run: Cmd, ctl: &Path, unit: &str, events: &Path, limit: Duration) -> Result<(), NotStarted> {
+        let secs = run.timeout_ms / 1000;
+        let o = wait(self.start(run));
+        if o.code == Some(0) {
+            return Ok(());
+        }
+        let no = |why: &str| Err(format!("systemd-run: {why}").into());
+        if let Some(why) = &o.not_started {
+            return no(why);
+        }
+        let why = if o.timed_out { format!("no answer in {secs} s") } else { o.stderr_text().lines().next().unwrap_or("it failed").to_string() };
+        let t0 = Instant::now();
+        loop {
+            let c = ask_unit(ctl, unit, limit.saturating_sub(t0.elapsed()));
+            match unit_started(&wait(self.start(c)).stdout) {
+                Some(true) => return Ok(()),
+                Some(false) if fs::metadata(events).is_ok_and(|m| m.len() > 0) => return Ok(()),
+                Some(false) => return no(&why),
+                None if t0.elapsed() >= limit => return Err(NotStarted::Unsure { unit: unit.to_string(), why }),
+                None => std::thread::sleep(Duration::from_secs(1)),
+            }
+        }
+    }
+}
+
+/// A program's end, waited for.
+fn wait(mut j: Box<dyn Job>) -> Output {
+    loop {
+        if let Some(o) = j.poll() {
+            return o;
+        }
+        std::thread::sleep(Duration::from_millis(20));
     }
 }
 
@@ -476,9 +549,17 @@ impl Drop for RealJob {
     }
 }
 
+const UNIT_PREFIX: &str = "bko-rescue-load-";
+
 /// A unit's name for a detached load: ours, and new each time.
 fn unit_name(n: u32) -> String {
-    format!("bko-rescue-load-{}-{n}", std::process::id())
+    format!("{UNIT_PREFIX}{}-{n}", std::process::id())
+}
+
+/// Whether NAME is one `unit_name` gives.
+pub fn is_unit_name(name: &str) -> bool {
+    let n = name.strip_prefix(UNIT_PREFIX).and_then(|r| r.split_once('-'));
+    n.is_some_and(|(pid, n)| [pid, n].iter().all(|x| !x.is_empty() && x.bytes().all(|b| b.is_ascii_digit())))
 }
 
 /// Whether a detached load goes in a systemd unit: Linux, systemd as its
@@ -489,6 +570,29 @@ fn use_systemd(scratch: &Path) -> bool {
         && which("systemd-run").is_some()
         && which("systemctl").is_some()
         && fs::metadata(scratch).map(|m| m.uid() == 0).unwrap_or(false)
+}
+
+/// How long systemd is asked whether it started a unit.
+pub const ASK_SYSTEMD: Duration = Duration::from_secs(30);
+
+/// The question for `unit_started`, to CTL, systemctl, for LIMIT at most.
+pub fn ask_unit(ctl: &Path, unit: &str, limit: Duration) -> Cmd {
+    let mut c = Cmd::new(ctl, ["show", "--property=LoadState,ActiveState,Job", unit].iter().map(OsString::from).collect());
+    c.timeout_ms = u64::try_from(limit.as_millis()).unwrap_or(u64::MAX);
+    c
+}
+
+/// Whether systemd started the unit that `systemctl show` says this TEXT
+/// of.  None: it doesn't say, or the unit's start still waits (its job).
+pub fn unit_started(text: &[u8]) -> Option<bool> {
+    let text = String::from_utf8_lossy(text);
+    let get = |k: &str| text.lines().find_map(|l| l.strip_prefix(k)?.strip_prefix('='));
+    match (get("LoadState")?, get("ActiveState")?) {
+        (_, "active" | "activating" | "reloading" | "refreshing" | "deactivating") => Some(true),
+        (_, "failed") | ("not-found", _) => Some(false),
+        (_, "inactive") if matches!(get("Job"), None | Some("" | "0")) => Some(false),
+        _ => None,
+    }
 }
 
 /// `systemd-run`'s arguments for a detached load (holt-json.md, "Stop"):
@@ -629,7 +733,10 @@ impl Drop for ChildLoad {
 /// state, for a unit), its exit status from the unit when it can be had.
 struct OtherLoad {
     ev: Events,
-    unit: Option<String>,
+    /// Its unit, and systemctl to ask of it.
+    unit: Option<(PathBuf, String)>,
+    /// An earlier bko-rescue's: its pid tells its end, once it is known.
+    followed: bool,
     status: Option<Option<i32>>,
     /// When systemctl was last asked.
     asked: Option<Instant>,
@@ -639,12 +746,12 @@ impl OtherLoad {
     /// The unit's state, at most every 2 s: Some(exit status) once it
     /// is inactive or failed.
     fn unit_ended(&mut self) -> Option<Option<i32>> {
-        let unit = self.unit.as_ref()?;
+        let (ctl, unit) = self.unit.as_ref()?;
         if self.asked.is_some_and(|t| t.elapsed() < Duration::from_secs(2)) {
             return None;
         }
         self.asked = Some(Instant::now());
-        let out = Command::new(which("systemctl")?)
+        let out = Command::new(ctl)
             .args(["show", "--property=ActiveState,ExecMainCode,ExecMainStatus", unit])
             .env_clear()
             .envs(small_env(&[]))
@@ -670,13 +777,10 @@ impl Running for OtherLoad {
     }
     fn ended(&mut self, pid: Option<u32>) -> Option<Option<i32>> {
         if self.status.is_none() {
-            if self.unit.is_some() {
-                self.status = self.unit_ended();
-            } else if let Some(p) = pid {
-                if !crate::term::ffi::exists(p) {
-                    self.status = Some(None);
-                }
-            }
+            self.status = match pid {
+                Some(p) if self.followed => (!crate::term::ffi::exists(p)).then_some(None),
+                _ => self.unit_ended(),
+            };
         }
         self.status
     }
@@ -763,36 +867,25 @@ impl Sys for RealSys {
         })
     }
 
-    fn start_load(&mut self, c: Cmd, how: How, events: &Path, stderr: &Path) -> Result<Box<dyn Running>, String> {
+    fn start_load(&mut self, c: Cmd, how: How, events: &Path, stderr: &Path) -> Result<Box<dyn Running>, NotStarted> {
         let made = |p: &Path| OpenOptions::new().write(true).create_new(true).mode(0o600).open(p).map_err(|e| format!("{}: {e}", p.display()));
         let out = made(events)?;
         let err = match made(stderr) {
             Ok(f) => f,
             Err(e) => {
                 wipe_file(events);
-                return Err(e);
+                return Err(e.into());
             }
         };
         let ev = Events::open(events, stderr)?;
-        if how == How::Detached && use_systemd(&self.scratch) {
+        if let (How::Detached, Some(unit)) = (how, c.unit.clone()) {
             drop((out, err));
-            self.n += 1;
-            let unit = unit_name(self.n);
             let prog = which("systemd-run").ok_or("systemd-run isn't here")?;
+            let ctl = which("systemctl").ok_or("systemctl isn't here")?;
             let mut r = Cmd::new(&prog, systemd_run_args(&unit, &c, events, stderr));
             r.timeout_ms = 60_000;
-            let mut j = self.start(r);
-            let o = loop {
-                if let Some(o) = j.poll() {
-                    break o;
-                }
-                std::thread::sleep(Duration::from_millis(20));
-            };
-            if o.code != Some(0) {
-                let why = o.not_started.clone().unwrap_or_else(|| o.stderr_text().lines().next().unwrap_or("it failed").to_string());
-                return Err(format!("systemd-run: {why}"));
-            }
-            return Ok(Box::new(OtherLoad { ev, unit: Some(unit), status: None, asked: None }));
+            self.start_unit(r, &ctl, &unit, events, ASK_SYSTEMD)?;
+            return Ok(Box::new(OtherLoad { ev, unit: Some((ctl, unit)), followed: false, status: None, asked: None }));
         }
         let detached = how == How::Detached;
         let ssh = if detached {
@@ -811,8 +904,16 @@ impl Sys for RealSys {
         Ok(Box::new(ChildLoad { ev, child: Some(child), pid, status: None, detached, ssh }))
     }
 
-    fn attach(&mut self, events: &Path, stderr: &Path) -> Result<Box<dyn Running>, String> {
-        Ok(Box::new(OtherLoad { ev: Events::open(events, stderr)?, unit: None, status: None, asked: None }))
+    fn new_unit(&mut self) -> Option<String> {
+        use_systemd(&self.scratch).then(|| {
+            self.n += 1;
+            unit_name(self.n)
+        })
+    }
+
+    fn attach(&mut self, events: &Path, stderr: &Path, unit: Option<&str>) -> Result<Box<dyn Running>, String> {
+        let unit = unit.and_then(|u| Some((which("systemctl")?, u.to_string())));
+        Ok(Box::new(OtherLoad { ev: Events::open(events, stderr)?, unit, followed: true, status: None, asked: None }))
     }
 
     fn alive(&self, pid: u32) -> bool {
@@ -1316,19 +1417,190 @@ mod tests {
         assert!(line.ends_with("--commit"), "load's own arguments last, as given");
     }
 
+    /// A shell script to run at AT.  A child writes it: a test that forks
+    /// meanwhile would hold it open for writing, and it couldn't be run.
+    fn tool(at: &Path, body: &str) {
+        let made = Command::new("/bin/sh").args(["-c", "printf '#!/bin/sh\\n%s\\n' \"$2\" > \"$1\" && chmod 755 \"$1\"", "sh"]).arg(at).arg(body).status().unwrap();
+        assert!(made.success());
+    }
+
+    /// Fakes of systemd-run and systemctl, in shell; systemctl's
+    /// questions, one a line.
+    struct Unit {
+        base: PathBuf,
+        sys: RealSys,
+    }
+
+    const UNIT: &str = "bko-rescue-load-411-1";
+    /// systemd-run gives no answer; it, or systemd, lost the other.
+    const HANGS: &str = "exec sleep 30";
+    const LOST: &str = "echo 'Failed to start transient service unit: Connection timed out' >&2; echo more >&2; exit 1";
+
+    impl Unit {
+        fn new(name: &str) -> Unit {
+            let base = scratch(name);
+            Unit { sys: RealSys::new(base.clone(), base.clone()), base }
+        }
+
+        /// start_unit with RUN and CTL as their bodies, the load having
+        /// written WROTE; systemd-run gets 1 s, systemctl LIMIT_MS.
+        fn start(&mut self, run: &str, ctl: &str, wrote: &str, limit_ms: u64) -> Result<(), NotStarted> {
+            let (at, asked, events) = (self.base.join("systemctl"), self.base.join("asked"), self.base.join("events-1"));
+            let _ = fs::remove_file(&asked);
+            tool(&at, &format!("echo \"$@\" >> {}; {ctl}", asked.display()));
+            fs::write(&events, wrote).unwrap();
+            let mut c = Cmd::new(Path::new("/bin/sh"), vec!["-c".into(), run.into()]);
+            c.timeout_ms = 1000;
+            self.sys.start_unit(c, &at, UNIT, &events, Duration::from_millis(limit_ms))
+        }
+
+        fn asked(&self) -> Vec<String> {
+            fs::read_to_string(self.base.join("asked")).unwrap_or_default().lines().map(str::to_string).collect()
+        }
+    }
+
+    impl Drop for Unit {
+        fn drop(&mut self) {
+            let _ = fs::remove_dir_all(&self.base);
+        }
+    }
+
+    /// What `systemctl show` prints of the unit: not in the order asked.
+    fn shown(job: &str, load: &str, active: &str) -> String {
+        format!("printf 'Job={job}\\nLoadState={load}\\nActiveState={active}\\n'")
+    }
+
     #[test]
+    fn a_unit_systemd_started_without_saying_so_runs() {
+        let mut u = Unit::new("unit-runs");
+        assert_eq!(u.start("exit 0", "exit 1", "", 5000), Ok(()));
+        assert!(u.asked().is_empty(), "systemd-run said so: no question");
+        for run in [HANGS, LOST, "kill -9 $$"] {
+            assert_eq!(u.start(run, &shown("", "loaded", "active"), "", 5000), Ok(()), "{run}");
+            assert_eq!(u.asked(), [format!("show --property=LoadState,ActiveState,Job {UNIT}")], "{run}");
+        }
+        for state in ["activating", "reloading", "refreshing", "deactivating"] {
+            assert_eq!(u.start(LOST, &shown("", "loaded", state), "", 5000), Ok(()), "{state}");
+        }
+        // Its start waits for its turn; then no answer; then it runs.
+        let n = u.base.join("n");
+        let turns = format!(
+            "echo >> {n}; case $(wc -l < {n} | tr -d ' ') in 1) {};; 2) exit 1;; *) {};; esac",
+            shown("1207", "loaded", "inactive"),
+            shown("", "loaded", "active"),
+            n = n.display()
+        );
+        assert_eq!(u.start(LOST, &turns, "", 20_000), Ok(()));
+        assert_eq!(u.asked().len(), 3);
+    }
+
+    #[test]
+    fn a_unit_that_isnt_there_or_failed_didnt_start() {
+        let mut u = Unit::new("unit-no");
+        let no = |why: &str| Err(NotStarted::No(format!("systemd-run: {why}")));
+        let gone = shown("", "not-found", "inactive");
+        assert_eq!(u.start(LOST, &gone, "", 5000), no("Failed to start transient service unit: Connection timed out"));
+        assert_eq!(u.start("exit 1", &gone, "", 5000), no("it failed"));
+        assert_eq!(u.start(HANGS, &gone, "", 5000), no("no answer in 1 s"));
+        for state in ["failed", "inactive"] {
+            assert_eq!(u.start("exit 1", &shown("", "loaded", state), "", 5000), no("it failed"), "{state}");
+        }
+        // One that ran, and ended before the question: what it wrote says
+        // how, as any load's.
+        for (load, state) in [("not-found", "inactive"), ("loaded", "failed")] {
+            assert_eq!(u.start(LOST, &shown("", load, state), "{\"event\":\"start\"}\n", 5000), Ok(()), "{state}");
+        }
+        // systemd-run itself couldn't be run: nothing to ask about.
+        let _ = fs::remove_file(u.base.join("asked"));
+        let r = u.sys.start_unit(Cmd::new(&u.base.join("none"), Vec::new()), &u.base.join("systemctl"), UNIT, &u.base.join("events-1"), Duration::from_secs(5));
+        assert!(matches!(&r, Err(NotStarted::No(why)) if why.starts_with("systemd-run: ")), "{r:?}");
+        assert!(u.asked().is_empty());
+    }
+
+    #[test]
+    fn a_unit_systemd_says_nothing_of_may_run() {
+        let mut u = Unit::new("unit-unsure");
+        let unsure = |why: &str| Err(NotStarted::Unsure { unit: UNIT.into(), why: why.into() });
+        let queued = shown("1207", "loaded", "inactive");
+        for ctl in ["exit 1", "echo Access denied", "exec sleep 30", queued.as_str()] {
+            let t0 = Instant::now();
+            assert_eq!(u.start(LOST, ctl, "", 500), unsure("Failed to start transient service unit: Connection timed out"), "{ctl}");
+            assert!(t0.elapsed() < Duration::from_secs(20), "{ctl}: {:?}", t0.elapsed());
+        }
+        assert_eq!(u.start(HANGS, "exit 1", "", 500), unsure("no answer in 1 s"));
+        // No systemctl at all.
+        let mut c = Cmd::new(Path::new("/bin/sh"), vec!["-c".into(), "exit 1".into()]);
+        c.timeout_ms = 1000;
+        let r = u.sys.start_unit(c, &u.base.join("none"), UNIT, &u.base.join("events-1"), Duration::from_millis(100));
+        assert_eq!(r, unsure("it failed"));
+    }
+
+    #[test]
+    fn a_followed_load_gone_before_its_start_is_seen_by_its_unit() {
+        let mut u = Unit::new("unit-followed");
+        let at = |name: &str| u.base.join(name);
+        let (ctl, asked, ev, er) = (at("systemctl"), at("asked"), at("events-1"), at("stderr-1"));
+        for f in [&ev, &er] {
+            fs::write(f, "").unwrap();
+        }
+        // How it ended, as far as is known, and whether systemd was asked.
+        let ended = |followed: bool, says: &str, pid: Option<u32>| {
+            let _ = fs::remove_file(&asked);
+            tool(&ctl, &format!("echo \"$@\" >> {}; {says}", asked.display()));
+            let ev = Events::open(&ev, &er).unwrap();
+            let mut l = OtherLoad { ev, unit: Some((ctl.clone(), UNIT.to_string())), followed, status: None, asked: None };
+            (l.ended(pid), asked.exists())
+        };
+        let failed = "printf 'ActiveState=failed\\nExecMainCode=1\\nExecMainStatus=2\\n'";
+        let runs = shown("", "loaded", "active");
+        let here = std::process::id();
+        let mut child = Command::new("/bin/sh").args(["-c", "exit 0"]).spawn().unwrap();
+        let gone = child.id();
+        child.wait().unwrap();
+        assert_eq!(ended(true, failed, None), (Some(Some(2)), true));
+        assert_eq!(ended(true, &shown("", "not-found", "inactive"), None), (Some(None), true));
+        assert_eq!(ended(true, &runs, None), (None, true));
+        // Its pid tells, once it said that.
+        assert_eq!(ended(true, failed, Some(here)), (None, false));
+        assert_eq!(ended(true, &runs, Some(gone)), (Some(None), false));
+        // One we started: always its unit, which has its exit status.
+        assert_eq!(ended(false, failed, Some(here)), (Some(Some(2)), true));
+        // An older bko-rescue's names no unit: only its pid tells.
+        let mut l = u.sys.attach(&ev, &er, None).unwrap();
+        assert_eq!((l.ended(None), l.ended(Some(here)), l.ended(Some(gone))), (None, None, Some(None)));
+    }
+
+    #[test]
+    fn a_units_name_in_run_json_is_one_of_ours() {
+        assert!(is_unit_name(&unit_name(7)) && is_unit_name(UNIT));
+        for x in ["", "bko-rescue-load-", "bko-rescue-load-411", "bko-rescue-load-411-", "bko-rescue-load--1", "bko-rescue-load-411-1-2", "bko-rescue-load-411-1.service", "ssh.service", "--host=nas.local"] {
+            assert!(!is_unit_name(x), "{x:?}");
+        }
+    }
+
+    #[test]
+    #[cfg_attr(target_os = "haiku", ignore = "Haiku's ps has no -o: no session id to read")]
     fn a_dry_runs_load_is_a_child_in_a_session_of_its_own() {
         let base = scratch("load");
         let mut sys = RealSys::new(base.clone(), base.clone());
-        // Its session id (/proc/self/stat's field 6) is its own pid.  No
-        // /proc on macOS (development only), whose ps gives no session id
-        // (sess= is 0): its process group there, and ps's "s" (session
-        // leader) flag, which setpgid alone would not give.
-        let macos = cfg!(target_os = "macos");
-        let script = if macos {
-            "set -- $(ps -o pgid=,stat= -p $$); echo \"{\\\"sid\\\":$1,\\\"pid\\\":$$,\\\"stat\\\":\\\"$2\\\"}\"; echo oops >&2; exit 3"
-        } else {
+        // Its session id is its own pid.  Linux: /proc/self/stat's field
+        // 6.  FreeBSD, NetBSD and illumos: ps's `sid` (no /proc/self/stat;
+        // FreeBSD mounts no /proc).  OpenBSD and DragonFly: ps's `sess`
+        // (their keyword.c: p_sid, and kinfo_proc's sid; neither has a
+        // `sid` keyword; NetBSD's `sess` is a pointer).  macOS (development
+        // only), whose ps gives no session id (sess= is 0): its process
+        // group, and ps's "s" (session leader) flag, which setpgid alone
+        // would not give.  One -o per column: FreeBSD's ps takes all after
+        // the first `=` as that column's header.
+        let leader = cfg!(target_os = "macos");
+        let script = if leader {
+            "set -- $(ps -o pgid= -o stat= -p $$); echo \"{\\\"sid\\\":$1,\\\"pid\\\":$$,\\\"stat\\\":\\\"$2\\\"}\"; echo oops >&2; exit 3"
+        } else if cfg!(target_os = "linux") {
             "read -r st < /proc/self/stat; set -- ${st##*) }; echo \"{\\\"sid\\\":$4,\\\"pid\\\":$$}\"; echo oops >&2; exit 3"
+        } else if cfg!(any(target_os = "openbsd", target_os = "dragonfly")) {
+            "set -- $(ps -o sess= -p $$); echo \"{\\\"sid\\\":$1,\\\"pid\\\":$$}\"; echo oops >&2; exit 3"
+        } else {
+            "set -- $(ps -o sid= -p $$); echo \"{\\\"sid\\\":$1,\\\"pid\\\":$$}\"; echo oops >&2; exit 3"
         };
         let c = Cmd::new(Path::new("/bin/sh"), vec!["-c".into(), script.into()]);
         let (ev, er) = (base.join("events-1"), base.join("stderr-1"));
@@ -1347,7 +1619,7 @@ mod tests {
         let line = String::from_utf8_lossy(&buf).to_string();
         let v = crate::json::parse(line.trim()).unwrap();
         assert_eq!(v.get_u64("sid"), v.get_u64("pid"), "{line}");
-        assert!(!macos || v.get_str("stat").is_some_and(|s| s.contains('s')), "a session leader: {line}");
+        assert!(!leader || v.get_str("stat").is_some_and(|s| s.contains('s')), "a session leader: {line}");
         assert_eq!(j.stderr(), b"oops\n");
         assert_eq!(fs::metadata(&ev).unwrap().permissions().mode() & 0o777, 0o600);
         assert!(sys.start_load(Cmd::new(Path::new("/bin/true"), Vec::new()), How::Child, &ev, &er).is_err(), "never a file that was there");

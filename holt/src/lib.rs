@@ -25,6 +25,7 @@ pub mod fatfs;
 pub mod json;
 pub(crate) mod keyboard;
 pub mod load;
+pub(crate) mod lukscopy;
 pub mod luksfetch;
 pub mod luksheader;
 pub(crate) mod lukskeys;
@@ -48,6 +49,9 @@ pub mod report;
 pub mod rolog;
 #[cfg(test)]
 mod scenarios;
+#[cfg(test)]
+#[path = "../tests/common/skip.rs"]
+mod skip;
 pub mod snapcore;
 pub mod snaplayout;
 pub mod source;

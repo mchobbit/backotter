@@ -548,7 +548,7 @@ mod tests {
     /// guix15-bios's real core.img (GRUB 2.12 from Guix 1.5.0), not kept in
     /// the tree: `BKO_CORE_IMG=PATH cargo test real_core_img -- --ignored`.
     #[test]
-    #[ignore]
+    #[ignore = "needs BKO_CORE_IMG"]
     fn real_core_img() {
         let p = std::env::var("BKO_CORE_IMG").expect("BKO_CORE_IMG");
         let b = std::fs::read(&p).unwrap();

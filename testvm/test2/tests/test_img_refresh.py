@@ -10,14 +10,19 @@ No host, no VM.  Run from the worktree: python3 -m unittest discover testvm/test
 """
 
 import datetime
+import hashlib
+import io
 import json
 import os
 import re
 import struct
 import subprocess
 import sys
+import tarfile
+import time
 import unittest
 import uuid
+import zlib
 
 HERE = os.path.dirname(os.path.abspath(__file__))
 sys.path.insert(0, HERE)
@@ -30,8 +35,8 @@ DATA = "ebd0a0a2-b9e5-4433-87c0-68b6b72699c7"
 
 
 def gpt_image(path, parts, disk_guid=None, sig=b"\x01\x02\x03\x04", total=400, code=b"BOOT"):
-    """A disk image with a protective MBR and a GPT: PARTS is [(type, first, last, attrs, name, bytes)];
-    each partition's unique GUID and the disk's are random unless given."""
+    """A disk image with a protective MBR and a GPT, primary and backup: PARTS is [(type, first, last, attrs, name,
+    bytes)]; each partition's unique GUID and the disk's are random unless given."""
     img = bytearray(total * 512)
     img[0:440] = (code * 110)[:440]
     img[440:444] = sig
@@ -43,10 +48,13 @@ def gpt_image(path, parts, disk_guid=None, sig=b"\x01\x02\x03\x04", total=400, c
                                        + struct.pack("<QQQ", first, last, attrs)
                                        + name.encode("utf-16-le").ljust(72, b"\0"))
         img[first * 512:first * 512 + len(data)] = data
-    img[1024:1024 + len(ents)] = ents
-    hdr = (b"EFI PART" + struct.pack("<IIIIQQQQ", 0x10000, 92, 0, 0, 1, total - 1, 34, total - 34)
-           + uuid.UUID(disk_guid or str(uuid.uuid4())).bytes_le + struct.pack("<QIII", 2, 128, 128, 0))
-    img[512:512 + len(hdr)] = hdr
+    disk = uuid.UUID(disk_guid or str(uuid.uuid4())).bytes_le
+    for cur, alt, elba in ((1, total - 1, 2), (total - 1, 1, total - 33)):
+        hdr = bytearray(b"EFI PART" + struct.pack("<IIIIQQQQ", 0x10000, 92, 0, 0, cur, alt, 34, total - 34)
+                        + disk + struct.pack("<QIII", elba, 128, 128, zlib.crc32(ents)))
+        struct.pack_into("<I", hdr, 16, zlib.crc32(hdr))
+        img[cur * 512:cur * 512 + len(hdr)] = hdr
+        img[elba * 512:elba * 512 + len(ents)] = ents
     with open(path, "wb") as f:
         f.write(img)
 
@@ -64,6 +72,111 @@ def catalog(rbas, platform=0xEF):
     c[102:104] = struct.pack("<H", 10296)
     c[104:108] = struct.pack("<I", rbas[1])
     return bytes(c)
+
+
+# --- Linux's images, as the stubs make and read them (test_img_pair.py's too) --------------------
+
+LAYER = "ubuntu-server-minimal.backotter"
+
+
+def fat(serial, name, data, when):
+    """A FAT file system as far as img_pair.py looks: the volume id (at 39), a file's directory entry with its
+    dates, the file."""
+    b = bytearray(8192)
+    b[39:43] = serial
+    b[512:544] = name.ljust(11) + b"\x20\0" + struct.pack("<Q", when)[:7] + bytes(2) + struct.pack("<Q", when)[:4] + bytes(6)
+    b[1024:1024 + len(data)] = data
+    return bytes(b)
+
+
+def linux_image(path, tree, esp, cfg, **kw):
+    """A hybrid ISO: a GPT, the ISO's files (TREE, {path: bytes}) as a tar at 32 KiB, the EFI and the config partition."""
+    buf = io.BytesIO()
+    with tarfile.open(fileobj=buf, mode="w") as t:
+        for p, data in sorted(tree.items()):
+            m = tarfile.TarInfo("." + p)
+            m.size = len(data)
+            t.addfile(m, io.BytesIO(data))
+    a = 64 + (len(buf.getvalue()) + 511) // 512
+    gpt_image(path, [(DATA, 64, a - 1, 1 << 60 | 1, "ISO9660", buf.getvalue()), (EFI, a, a + 15, 0, "Appended2", esp),
+                     (DATA, a + 16, a + 31, 0, "Appended3", cfg)], total=a + 65, sig=os.urandom(4), **kw)
+
+
+def md5sums(tree):
+    """TREE's md5sum.txt (the stock ISO's has no line for the boot catalog that make-img.sh makes)."""
+    return "".join(f"{hashlib.md5(d).hexdigest()}  .{p}\n" for p, d in sorted(tree.items())
+                   if p not in ("/boot.catalog", "/md5sum.txt")).encode()
+
+
+def linux_menu(test):
+    """make-img.sh's grub.cfg cut down: a top entry, whose console is the serial line's with --test, and one of Other
+    Options.  (test_img_pair.py runs the real script's.)"""
+    default = 'set default="other>bko-rescue-serial"' if test else 'set default=""'
+    payload = 'if [ "$grub_platform" = "pc" ]; then set gfxpayload=text; else set gfxpayload=keep; fi' if test \
+        else "set gfxpayload=keep"
+    words = "console=tty0 console=ttyS0,115200n8 toram bko.restore" if test else \
+        "toram bko.restore quiet splash loglevel=3 systemd.show_status=true plymouth.splash=bko plymouth.use-simpledrm=2"
+    return (f"set timeout={3 if test else -1}\n{default:<64}\n"
+            f'menuentry "Restore this PC" --id bko-restore-ram {{\n    {payload}\n    linux  /casper/vmlinuz {words} ---\n}}\n'
+            'submenu "Other Options..." --id other {\n    menuentry "BackOtter menu" --id bko-rescue {\n'
+            "        set gfxpayload=keep\n        linux  /casper/vmlinuz  ---\n    }\n}\n").encode()
+
+
+def linux_files(kernel, initrd, layer, size, test, own=True):
+    """What one run of make-img.sh puts in an image of a layer: (TREE, EFI partition, config partition, image id).
+    TEST: --test's menu, and an odd position in the boot catalog, where a release image's is even: the clock alone gave
+    a pair of images the same one now and then.  OWN: casper-uuid-generic, the initrd and the EFI partition are the run's
+    own too, as they are."""
+    iid, serial, now = str(uuid.uuid4()), os.urandom(4), time.time_ns()
+    fat_serial = serial[::-1].hex().upper()
+    tree = {
+        "/casper/vmlinuz": kernel, f"/casper/{LAYER}.squashfs": layer, f"/casper/{LAYER}.size": size,
+        "/casper/initrd": initrd + (f"070701{now & 0xffffffff:08X}000081A4conf/uuid.conf\0{iid}\n".encode() if own else b""),
+        "/.disk/backotter.json": json.dumps({
+            "format": "backotter-image", "platform": "linux", "image_id": iid, "built": str(now),
+            "config_partition": {"number": 3, "fat_serial": f"{fat_serial[:4]}-{fat_serial[4:]}"},
+        }).encode(),
+        "/.disk/casper-uuid-generic": (iid if own else "generic").encode() + b"\n", "/boot/grub/grub.cfg": linux_menu(test),
+        "/boot.catalog": catalog((186, now // 1000 % 50000 * 2 + test)),
+    }
+    tree["/md5sum.txt"] = md5sums(tree)
+    return (tree, fat(b"ESP0", b"BOOTX64 EFI", b"shim", now if own else 0),
+            fat(serial, b"STICK   JSO", json.dumps({"image_id": iid}).encode(), now), iid)
+
+
+def make_img(argv):
+    """The stub make-img.sh [--test] ISO SLIM LAYER OUT.  $VMLINUZ is added to the kernel, $TESTONLY to the --test
+    image's alone; with $OWN every run's ids and dates are in it (C2 and C3 refuse such a refresh)."""
+    test = argv[0] == "--test"
+    _, slim, layer, out = argv[test:]
+
+    def get(*p):
+        with open(os.path.join(*p), "rb") as f:
+            return f.read()
+    kernel = get(slim, "vmlinuz") + "".join(os.environ.get(k, "") for k in ["VMLINUZ"] + ["TESTONLY"] * test).encode()
+    tree, esp, cfg, iid = linux_files(kernel, get(slim, "initrd"), get(layer, LAYER + ".squashfs"),
+                                      get(layer, LAYER + ".size"), test, own=bool(os.environ.get("OWN")))
+    linux_image(os.path.join(out, "x.img"), tree, esp, cfg)
+    print(f"Wrote {out}/x.img (1 MiB), image {iid}")
+
+
+MAKE_IMG = f"""#!/bin/sh
+exec python3 -B -c 'import sys; sys.path.insert(0, "{HERE}"); import test_img_refresh as R; R.make_img(sys.argv[1:])' "$@"
+"""
+# xorriso, of such an image: -extract / DIR or FILE OUT, and -extract_boot_images PREFIX.
+XORRISO = f"""#!/bin/sh
+while [ $# -gt 0 ]; do case $1 in
+    -indev) i=$2; shift ;;
+    -extract)
+        if [ "$2" = / ]; then mkdir -p "$3" && tail -c +32769 "$i" | tar -xf - -C "$3"
+        else tail -c +32769 "$i" | tar -xOf - ".$2" >"$3" || rm "$3"; fi; shift 2 ;;
+    -extract_boot_images) b=$2; shift ;;
+esac; shift; done
+[ -n "$b" ] || exit 0
+echo bios >"${{b}}eltorito_img1_bios.img"
+set -- $(python3 -B "{T.STICK}/img_gpt.py" part "$i" 2)
+dd if="$i" bs=512 skip="$1" count="$2" of="${{b}}eltorito_img2_uefi.img" 2>/dev/null
+"""
 
 
 class RepoCase(unittest.TestCase):
@@ -257,20 +370,7 @@ echo "== Archivers, bko-holt and bko-rescue" >>"$OUT/report.txt"
 tar -cf "$OUT/$L.squashfs" -C "$OUT/t" . ; rm -rf "$OUT/t"
 echo "linux-image-7.3.0-1-generic 7.3" >"$OUT/$L.manifest"; echo 1 >"$OUT/$L.size"
 ''', 0o755)
-        # The image: 32 KiB of system area, then the ISO tree as a tar.  $VMLINUZ changes the kernel.
-        wr(os.path.join(s, "make-img.sh"), r'''#!/bin/bash
-set -e
-t=0; [ "$1" = --test ] && { t=1; shift; }
-ISO=$1 SL=$2 LAYER=$3 OUT=$4 L=ubuntu-server-minimal.backotter
-x=$(mktemp -d); mkdir -p "$x/casper" "$x/.disk" "$x/boot/grub"
-cp "$LAYER/$L.squashfs" "$LAYER/$L.size" "$x/casper/"; cp "$SL/vmlinuz" "$SL/initrd" "$x/casper/"
-[ -z "$VMLINUZ" ] || echo "$VMLINUZ" >>"$x/casper/vmlinuz"
-id=$(python3 -c 'import uuid; print(uuid.uuid4())'); echo "{\"image_id\": \"$id\"}" >"$x/.disk/backotter.json"
-echo "timeout test=$t" >"$x/boot/grub/grub.cfg"; date +%s%N >"$x/boot.catalog"
-(cd "$x" && find . -type f | sort | xargs md5 -r 2>/dev/null || true) >"$x/md5sum.txt"
-img=$OUT/x.img; head -c 32768 /dev/zero >"$img"; tar -cf - -C "$x" . >>"$img"; rm -rf "$x"
-echo "Wrote $img (1 MiB), image $id"
-''', 0o755)
+        wr(os.path.join(s, "make-img.sh"), MAKE_IMG, 0o755)
         wr(os.path.join(s, "boot-test.py"), "print('  ok   tools  all')\n")
         wr(os.path.join(self.path, "flock"), "#!/bin/sh\nexit 0\n", 0o755)
         wr(os.path.join(self.path, "sudo"), '#!/bin/sh\n[ "$1" = -n ] && shift\nexec "$@"\n', 0o755)
@@ -279,14 +379,11 @@ echo "Wrote $img (1 MiB), image $id"
         wr(os.path.join(self.path, "mv"), '#!/bin/sh\nif [ "$1" = -t ]; then d=$2; shift 2; set -- "$@" "$d"; fi\n'
                                           'exec /bin/mv "$@"\n', 0o755)
         wr(os.path.join(self.path, "unsquashfs"), '#!/bin/sh\nmkdir -p "$3" && tar -xf "$4" -C "$3"\n', 0o755)
-        wr(os.path.join(self.path, "xorriso"), r'''#!/bin/sh
-while [ $# -gt 0 ]; do case $1 in -indev) i=$2; shift ;; -extract) d=$3; shift 2 ;; -extract_boot_images) b=$2; shift ;; esac; shift; done
-if [ -n "$b" ]; then echo bios >"${b}eltorito_img1_bios.img"; exit 0; fi
-mkdir -p "$d" && tail -c +32769 "$i" | tar -xf - -C "$d"
-''', 0o755)
+        wr(os.path.join(self.path, "xorriso"), XORRISO, 0o755)
 
     def run_one(self, *args, **env):
-        e = dict(os.environ, BKO_IMG_DIR=self.i, CALLS=self.calls, EXTRA="", VMLINUZ="",
+        # (COPYFILE_DISABLE: no ._ files of a Mac's tar in the listings.)
+        e = dict(os.environ, BKO_IMG_DIR=self.i, CALLS=self.calls, EXTRA="", VMLINUZ="", COPYFILE_DISABLE="1",
                  PATH=self.path + ":" + os.environ["PATH"])
         e.update(env)
         return subprocess.run(["bash", os.path.join(self.w, "stick", "img-one.sh"), *args], env=e,
@@ -306,6 +403,33 @@ mkdir -p "$d" && tail -c +32769 "$i" | tar -xf - -C "$d"
     def new_bins(self):
         for p, n in (("bko-bin", "restic-bko"), ("bko-bin", "rustic-bko"), ("holt-bin", "bko-holt")):
             wr(os.path.join(self.w, p, "linux", n), f"new {n}\n", 0o755)
+
+    def test_a_full_build_names_what_its_two_images_differ_in(self):
+        """C2: make-img.sh packs the one layer twice; what each run makes its own is all that may differ."""
+        r = self.run_one("linux", OWN="1")
+        self.assertEqual(r.returncode, 0, r.stderr + rd(self.d("result.txt")))
+        p = self.prov()
+        self.assertEqual((p["pair"]["release_sha256"], p["pair"]["test_sha256"]), (p["release"]["sha256"], p["test"]["sha256"]))
+        self.assertEqual(p["pair"]["differs"], [
+            "iso:/.disk/backotter.json", "iso:/.disk/casper-uuid-generic", "iso:/boot.catalog", "iso:/boot/grub/grub.cfg",
+            "iso:/casper/initrd", "iso:/md5sum.txt", "layout:/gpt/part/2", "layout:/gpt/part/3"])
+
+    def test_two_images_that_differ_elsewhere_fail_the_build_before_anything_boots(self):
+        r = self.run_one("linux", TESTONLY="patched")
+        self.assertEqual(r.returncode, 1)
+        self.assertEqual(rd(self.d("done.exit")), "1\n")
+        self.assertIn("linux FAIL: the release image and the test copy are not one build: their file systems differ in "
+                      "1 entry: iso:/casper/vmlinuz", rd(self.d("result.txt")))
+        for n in ("pair.json", "provenance.json", "test/boot-bios.out"):
+            self.assertFalse(os.path.exists(self.d(n)), n)
+
+    def test_a_listing_that_fails_fails_the_build_before_anything_boots(self):
+        """It was only mentioned in result.txt, and the image went on to its boots with no listing."""
+        wr(os.path.join(self.path, "unsquashfs"), "#!/bin/sh\nexit 1\n", 0o755)
+        r = self.run_one("linux")
+        self.assertEqual(r.returncode, 1)
+        self.assertIn("linux FAIL: the tree listing of ./x.img failed", rd(self.d("result.txt")))
+        self.assertFalse(os.path.exists(self.d("test", "boot-bios.out")))
 
     def test_a_refresh_from_the_test_image(self):
         a = self.full()

@@ -68,8 +68,8 @@ pub const ERASE_CODES: &[&str] = &["held", "not_blank", "erase_required"];
 pub const BYSTANDER_CODES: &[&str] = &["bystander_touched", "target_bystander", "erase_bystander"];
 
 /// A system whose backup is its own tree only (KDE Linux, Tiny Hat, Puppy,
-/// EasyOS, Ubuntu Core, SteamOS) and an old disk that holds none of it: a
-/// restore would erase its new disk and leave it empty (holt-json.md,
+/// EasyOS, Ubuntu Core, ZimaOS, SteamOS) and an old disk that holds none of
+/// it: a restore would erase its new disk and leave it empty (holt-json.md,
 /// "Plan problems"; audit 2026-12-14 A6).  Its `disks` may be left out
 /// (`--leave-out-disk`), on an explicit yes: Disks asks once, and
 /// Review's problem offers it.
@@ -90,6 +90,13 @@ pub const NOT_IN_BACKUP: &str = "disk_not_in_backup";
 /// was made (bko-backup's setup can leave one out); a yes restores without
 /// it.
 pub const ACCEPT_EMPTY_CODES: &[&str] = &["only_copy", "fs_unrecognised", "zfs_stale_pool", "zfs_not_imported"];
+
+/// A LUKS2 volume bko-holt would make anew whose header metadata the
+/// backup couldn't read (holt-json.md, "Plan problems"; the user's
+/// decision, 2026-12-22).  Its `dev` may be made with cryptsetup's
+/// defaults (`--accept-luks-defaults`), on an explicit yes: Review's
+/// problem asks, the focus on No.
+pub const LUKS_UNREAD: &str = "luks_unread";
 
 /// The keys' problems, the Passphrases screen's.
 pub const KEY_CODES: &[&str] = &["key_needed", "kept_header_key_needed", "key_file_unrestorable"];
@@ -316,8 +323,11 @@ pub struct Problem {
     /// `only_copy`'s, `fs_unrecognised`'s, `zfs_stale_pool`'s and
     /// `zfs_not_imported`'s (`ACCEPT_EMPTY_CODES`): the device, as
     /// `--accept-empty` takes it (`sda3`, `VG/LV`; `/dev/sda3` for what is
-    /// there now).
+    /// there now).  `luks_unread`'s too, as `--accept-luks-defaults` takes
+    /// it.
     pub dev: Option<String>,
+    /// `luks_unread`'s: false where `--accept-luks-defaults` can't make it.
+    pub accept: Option<bool>,
     /// Theirs too: the mount point (`only_copy`: fstab's, or empty;
     /// `fs_unrecognised`: the first it is named for).
     pub mount: Option<String>,
@@ -358,6 +368,7 @@ fn problem(p: &Value) -> Problem {
         disks: strs(p, "disks"),
         os: st(p, "os"),
         dev: st(p, "dev"),
+        accept: p.get_bool("accept"),
         mount: st(p, "mount"),
         fstype: st(p, "type"),
         by: st(p, "by"),
@@ -678,6 +689,9 @@ pub struct Status {
     pub all_done: bool,
     pub partitioned: Vec<String>,
     pub restore_started: bool,
+    /// The backup this session's copy there is of, as `--snapshot` named
+    /// it; None when bko-holt can't say (a reboot forgot it).
+    pub snapshot: Option<String>,
     pub recorded: Vec<String>,
     pub go_on: bool,
     pub why_not: Vec<String>,
@@ -720,6 +734,12 @@ impl Status {
         !self.earlier.is_empty() && self.done("partition")
     }
 
+    /// Go on makes the file systems anew, so no file copied before is left
+    /// on them.
+    pub fn makes_anew(&self) -> bool {
+        self.resume_stages.first().or(self.next.as_ref()).is_some_and(|x| ["partition", "assemble", "format"].contains(&x.as_str()))
+    }
+
     /// Go on opens first: an earlier session's work, after a reboot (J14).
     pub fn opens(&self) -> bool {
         self.resume_stages.first().is_some_and(|x| x == "open")
@@ -750,6 +770,7 @@ pub fn read_status(v: &Value) -> Result<Status, String> {
         all_done: v.get_bool("all_done") == Some(true),
         partitioned: v.at(&["marks", "partitioned"]).and_then(Value::as_array).map(|a| a.iter().filter_map(Value::as_str).map(str::to_string).collect()).unwrap_or_default(),
         restore_started: v.at(&["marks", "restore_started"]).and_then(Value::as_bool) == Some(true),
+        snapshot: v.at(&["marks", "snapshot"]).and_then(Value::as_str).map(str::to_string),
         recorded: v.arr_at(&["targets"]).iter().filter(|t| t.get_bool("recorded") == Some(true)).filter_map(|t| st(t, "node")).collect(),
         // Fail closed: Go on only when bko-holt says it is safe.
         go_on: v.at(&["resume", "go_on"]).and_then(Value::as_bool) == Some(true) && unknown.is_empty(),

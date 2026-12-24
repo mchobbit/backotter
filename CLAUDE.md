@@ -19,8 +19,9 @@ docs/ottergrind1.md; a new controller machine: docs/ottergrind1-setup.md).
   and never revert, stash, reset or commit another session's uncommitted work.
   Commit under the lock: `until mkdir /tmp/bko-commit.lock 2>/dev/null; do sleep 3; done; git commit ...; rmdir /tmp/bko-commit.lock`.
 - Source-code changes (bko-holt, the forks, scripts, test tools) are made by
-  High-effort subagents or workflow agents; reviews run at High too. Never use
-  max, xhigh or ultra effort. Every High-effort subagent runs on Opus: pass
+  Max-effort subagents or workflow agents; reviews run at Max too (user,
+  2026-12-23): pass `effort: "max"` on every Agent call and workflow agent.
+  Never use ultra. Every such subagent runs on Opus: pass
   `model: "opus"` on the Agent call (and in workflow agent definitions), never
   inherit the parent's model.
 - Restore fidelity comes first. Whatever a restore writes must keep exactly what
@@ -91,7 +92,7 @@ docs/ottergrind1.md; a new controller machine: docs/ottergrind1-setup.md).
   dirs there.
 
 ## Testing
-- Test loops exist to debug: every FAIL, HARNESS or flake gets a High-effort
+- Test loops exist to debug: every FAIL, HARNESS or flake gets a Max-effort
   fixer at once, grouped by cause. Not fixed: bugs in another session's
   uncommitted work, and items needing the user (report those).
 - Token cuts: never read a whole log, console or report (grep, tail, jq);

@@ -152,6 +152,17 @@ before its sfdisk: the first 4 MiB and the last 1 MiB), so another used
 disk that came up under the kernel name is still refused, a copy of the
 table over data no probe names too.  `format` first unmounts the btrfs top levels and
 keystore that attempt left mounted.
+Nor do the file systems on the disks say that `format` ran: `partition`
+zeroes each partition's first 4 MiB (none on the BSDs, illumos and Haiku),
+and an md array whose data starts past that gives an earlier restore's back,
+UUIDs and all, when `assemble` makes it again.  So `partition` ends by
+writing `RUN_DIR/unformatted/HASH` for each target (HASH is its size's,
+serial's and WWID's, as a disk that came loose may be back under another
+name; its size's and name's where it has neither serial nor WWID; no
+layout, as each backup has its own), which only the end of a
+`format` stage removes (or of a `restore` stage, which then went into file
+systems made by hand), and `format`'s row is "not done" while it's there,
+whichever runs the two stages are in (QA 3).
 The boot stage likewise removes `boot.done` as it begins (audit
 rewrite-6), and writes `boot.started` with the copy marks' text.  Once
 the tree is closed close's row reads done, and the rows of mount, restore
@@ -165,9 +176,20 @@ in text mode `open` when what assemble made is there, closed (audit review
 P-2).  With the copy complete (`restore.done`), Go on's stages from there
 are mount, boot, close, not the copy again (audit review P-1).  An assemble
 or format stage removes `restore.done` as it begins: it makes anew what
-the copy is in (a text `--only format` over a finished restore; under
-`--json` that is refused, `remake_after_restore`).
-A reboot clears these marks, and the rows decide as before.  A shared btrfs snapshot an earlier restore stage made is
+the copy is in (over a finished restore only in text mode, with `--erase`,
+or where `assemble` makes md arrays alone, which hold it still; else such a
+run is refused, `remake_after_restore`); `format` removes
+`restore.started` as it ends.  Both marks name the
+snapshot too, by the ID that `latest` was as the copy began: a later run
+with another `--snapshot` neither skips the copy as done nor copies over
+it, but is refused, saying which one is there, by the disk's own mark
+(`RUN_DIR/copied/HASH`) once a run onto another disk has removed or
+replaced `restore.started`; a copy that wrote nothing
+(a mistyped ID) is no snapshot's (holt-json.md, "The copy marks (J10)").
+A reboot clears these marks, and the rows decide as before (after one
+between `assemble` and `format`'s end, nothing tells what an md array gave
+back from what `format` made).
+A shared btrfs snapshot an earlier restore stage made is
 kept and made exact again (audit meta-3).
 
 So a lost state file (a reboot in the middle) costs nothing, and the state
@@ -233,7 +255,10 @@ the table:
   between the two runs again.  A name with a newline, carriage return or
   NUL is a problem: no plan line holds it.
 - MBR: the disk signature, primaries, the extended partition and its logical
-  partitions at their recorded sectors, types and boot flags.
+  partitions at their recorded sectors, types and boot flags.  The other
+  systems' write-table makes no extended partition, nor a table with a
+  partition past the target's end: the plan refuses both
+  (load/unmakeable.rs).
 - Hybrid MBRs are recreated from `protective_mbr.entries` (audit cmds-4,
   fit-1).  sfdisk writes a plain protective MBR (one 0xEE entry, in slot
   1); after it, the partition stage writes the source's four entries over
@@ -997,7 +1022,8 @@ bko-holt load LAYOUT.json [--through STAGE | --only STAGE] [--commit]
             [--map SRC=DST]... [--erase DEV]... [--fit-largest PCT]
             [--fit SRC=PCT|SRC=fill|SRC=fill-lv]...
             [--target DIR] [--new-uuids] [--key-file NAME=FILE]...
-            [--accept-empty VG/LV]... [--no-inactive-bes]
+            [--accept-empty VG/LV]... [--accept-luks-defaults DEV]...
+            [--no-inactive-bes]
             [--no-nvram] [--removable]
             [--leave-out-disk SRC]...
             [--only-disk DISK]... [--exclude-disk DISK]...
@@ -1036,7 +1062,8 @@ bko-holt load LAYOUT.json [--through STAGE | --only STAGE] [--commit]
   it, or inside LUKS on it), the physical volume's new extents all going to
   one logical volume, the root's (else the largest), and its filesystem
   growing with it.  It only grows, and is refused where no LV can grow (a
-  smaller disk, no LVM, a thin root, a filesystem that didn't fill its LV):
+  smaller disk, no LVM, a thin root, a filesystem that didn't fill its LV
+  or already is the most its mkfs makes):
   holt-json.md's "Fill that grows one LV too".
 - `--target DIR`: where `mount` builds the tree, default `/mnt/bko-target`.
 - `--new-uuids`: give every layer new identifiers, and have `boot` rewrite
@@ -1048,13 +1075,44 @@ bko-holt load LAYOUT.json [--through STAGE | --only STAGE] [--commit]
   (inactive then, and not activated for the dump) comes back empty rather
   than being a problem; `plan` says as what (see `assemble`).  One LV each
   time; a name that isn't such an LV is a problem.
+- `--accept-luks-defaults DEV` (the user's decision, 2026-12-22): a LUKS2
+  container whose header metadata the dump couldn't read (`json_error` in
+  its content) is made with cryptsetup's defaults rather than being a
+  problem (`luks_unread`); `plan` says what isn't kept.  DEV is its name in
+  the layout (`sda3`), or `VG/LV`; one each time, and a name that isn't
+  such a container is a problem.  Its data offset is the device's size less
+  the opened container's, its sector size the opened container's logical
+  one (load/luksunread.rs `geometry`; the same as recorded for every LUKS2
+  container of the corpus), so what was in it fits; where the dump doesn't
+  show them (not exactly one LUKS2 mapping on it, dm-integrity between,
+  no room for a header) the problem stays, with the flag too.  A kept
+  header is written back without it: its metadata is read from the kept
+  file, the copy whose checksum is right, never worked out from sizes,
+  since what is cleared before a kept header goes on (`kept_wipe`) depends
+  on it.  Where neither copy can be read, that is `luks_unread` too, and
+  the flag makes the container anew, the kept header not written back;
+  not for a container Ubuntu Core or GNOME OS seals (its encrypted
+  partitions, its root), whose TPM and recovery keys open only the source's
+  volume key: there the problem stays (another container on such a system,
+  a data disk's, is as anywhere else).  Where GRUB reads /boot from
+  a container made so, its passphrase's keyslot is PBKDF2 (GRUB before 2.14
+  opens no argon2id one).
+  Each stage needs the same.
 - `--leave-out-disk SRC`: a backup that is the system's own tree only:
   SteamOS (steamos.md), and since 2026-12-15 (audit r2bugreport-1, -2;
-  load/unbacked.rs) KDE Linux, Tiny Hat, Puppy, EasyOS and Ubuntu Core.
+  load/unbacked.rs) KDE Linux, Tiny Hat, Puppy, EasyOS and Ubuntu Core,
+  and since 2026-12-23 ZimaOS.
   The source disk SRC, which holds none of the tree and so is not in the
   backup (an SD card, a data disk), gets no target and isn't made; a target
   that is that disk is refused.  Without it such a disk is a plan problem,
-  which names the flag.  Each stage needs the same.
+  which names the flag.  Each stage needs the same.  Any other system's
+  (2026-12-22, load/unmakeable.rs): a disk whose partition table load can't
+  make and that the system doesn't need; what the backup has of it goes into
+  the filesystem above.  A path of the system on a device that the dump has
+  on no disk may be on any of them, so none is left out then: FreeBSD's
+  `/dev/ufs/usr`, in a slice's bsdlabel, or an image file's device, as the
+  file may be there.  Not so FUSE, a CD drive, a memory disk, or a disk that
+  wasn't attached, by its plain name (`/dev/da5p1`).
 - `--only-disk DISK` and `--exclude-disk DISK` (2026-12-05) name disks
   attached here, unlike `--leave-out-disk`, which names one in the layout:
   `--only-disk` the disks load may use, `--exclude-disk` one to leave alone
@@ -1080,7 +1138,8 @@ bko-holt load LAYOUT.json [--through STAGE | --only STAGE] [--commit]
   environments that weren't booted come back empty, not as full copies, and
   the booted one is the bootfs (openindiana.md, FO3).
 - `--repo REPO`: the repository `restore` restores from (rustic-bko's
-  `--repository`), with `--password-file FILE` (else rustic-bko asks),
+  `--repository`), with `--password-file FILE` (else rustic-bko asks, twice
+  with `latest`: which snapshot that is, then the copy),
   `--snapshot ID` (default `latest`) and `--archiver PROGRAM` (default
   `rustic-bko`).  `restore` runs `ARCHIVER --repository REPO restore
   --numeric-id --target-metadata SNAPSHOT TARGET`, BackOtter's restore
@@ -1093,7 +1152,9 @@ bko-holt load LAYOUT.json [--through STAGE | --only STAGE] [--commit]
   path `EFI/BOOT/BOOTX64.EFI`.
 
 Exit status: 0 done, 1 a stage failed, 2 bad arguments, 3 the layout isn't
-one load supports, 4 `plan` found problems.
+one load supports, 4 `plan` found problems (nothing written), or in text
+mode `format` or `restore` was refused as its turn came, after the stages
+before it had run (holt-json.md, "Exit statuses").
 
 ## Safety
 
@@ -1144,7 +1205,13 @@ The tool erases disks.  So:
    `RUN_DIR/partitioned/DISK` (`/run/bko-holt` on Linux), which the stage
    writes once its commands have run (and removes before they start),
    naming the layout (host and dump time), the source disk, the target and
-   the table and partitions written.  A source disk with no table (its
+   the table and partitions written.  A partition made there since the dump
+   doesn't change that, but Haiku numbers it too, and on NetBSD it may have
+   the wedge name of one of the layout's: where a run leaves the table as it
+   is, each of the layout's is the one at its sectors there, and a step on
+   one that isn't there is refused, saying what is there now (other/haiku.rs
+   `find_in_place`; other/load.rs `find_wedges`, by its name only where
+   dkctl doesn't list the wedges).  A source disk with no table (its
    content on the whole disk) has no table to check, but its target is
    wiped and zeroed by the partition stage too: named with `--erase`, it
    counts (in status, as one of the disks the stage is done on or not) only
@@ -1276,8 +1343,12 @@ or order: two same-size disks swapped would put the wrong data on each.
 QEMU guests' disks have QEMU's serials, so test restores always use `--map`.
 
 A bigger target keeps the source's partitions where they were and leaves the
-rest unused.  For GPT that means a new backup header and last usable LBA at
-the new disk's end.  For MBR nothing changes.  `--fit-largest PCT` or `--fit
+rest unused.  For GPT that means a new backup header at the new disk's end,
+and the last usable LBA moved by the growth: the source's tail (the sectors
+from its last usable LBA to its backup header: FreeBSD's 4 KiB-aligned end,
+illumos' 16 KiB entry reserve) is kept, never less than the backup's
+entries and header (`writetable::gpt_last_kept`; user, 2026-12-21).  For
+MBR nothing changes.  `--fit-largest PCT` or `--fit
 SRC=PCT|fill` will grow the largest partition into that space instead; growing a pool, an md array or
 anything else is version 2's job.
 
@@ -1349,7 +1420,18 @@ except that the "target is smaller" problem now names the flag.
   LUKS payload offset (unchanged, so the plaintext device loses the
   difference) and LVM's `dev_size`, `pe_count` and segments.  A filesystem
   the source left smaller than its container keeps that slack; one that
-  filled its container fills it again.  XFS gets one more rule: a last
+  filled its container fills it again, up to the most its mkfs makes: f2fs
+  16 TiB; an ext 2^32 - 1 blocks without `64bit`, or with a `resize_inode`
+  that has no reserved blocks, and without `meta_bg` only as many groups as
+  have their descriptors in 3/4 of one (768 GiB with 1 KiB blocks and
+  `64bit`, 192 TiB with 4 KiB ones) and beside its inode table (a bigalloc's
+  gets smaller as it grows: its inodes stay).  No feature of the source's
+  is changed to go past that: a note gives the reason and what stays unused.
+  A bigalloc that shrinks keeps its inodes as well, and a group has room for
+  32768 at most with 4 KiB blocks, which is what `mkfs.ext4 -O bigalloc`
+  gives it: where they need more groups than are left the plan refuses it
+  (`ext_size`) and says how big it has to be.
+  XFS gets one more rule: a last
   allocation group that would be a stub (under 16 MiB, xfsprogs'
   `XFS_AG_MIN_BYTES`) is left out, because `mkfs.xfs` leaves it out too, and
   the dump has to say what the tool will make.  Where that last group is the
@@ -1376,7 +1458,8 @@ except that the "target is smaller" problem now names the flag.
   in use and no further (a dump without that figure is refused); its thin
   LVs keep their virtual sizes.  So growing never grows what is mounted
   there: the size verdicts say so (`sizes[].grow.mount_stays`, as for a
-  filesystem that didn't fill its device), and the screens name the
+  filesystem that didn't fill its device, or that already is the most its
+  mkfs makes), and the screens name the
   partition, not `/` (holt-json.md's open question 37).
 - **Does the data still fit.** For every filesystem that would shrink, the
   dump's own figures (`storage.mounts`' `size_bytes` and `used_bytes`, else
@@ -1450,7 +1533,12 @@ Never the stick's defaults: every feature on or off as the source had it.
   and `-E resize=` then count clusters a group), flex group
   size (`-G`), reserved blocks (`-m`/`-r`), casefold encoding (`-E
   encoding=`), and the hash seed and default hash (`-E hash_seed=`, through
-  `tune2fs` if mke2fs can't).
+  `tune2fs` if mke2fs can't).  `resize2fs` can grow one past the most that
+  mke2fs makes with its features ("Fitting a disk of another size"), to
+  where its `resize_inode` has no reserved blocks left, say; mke2fs leaves
+  `resize_inode` out then, turns `meta_bg` on, or refuses the size.  The plan
+  refuses such an ext (`ext_size`), fitted or not, and says what to do on the
+  source.
 - **XFS**: every feature xfsprogs 6.18 can choose is named, `0` or `1`:
   `-m crc=,finobt=,rmapbt=,reflink=,inobtcount=,bigtime=,metadir=`,
   `-i sparse=,nrext64=,exchange=`, `-n ftype=,parent=` and `-l
@@ -1465,10 +1553,39 @@ Never the stick's defaults: every feature on or off as the source had it.
 - **btrfs**: `mkfs.btrfs -O` with each of the nine features mkfs.btrfs can
   choose, on (`F`) or off (`^F`); `--mixed` if the source had mixed block
   groups; `--csum`; node and sector size; data and metadata profiles from
-  `allocation_profiles`.
+  `allocation_profiles`.  One built on seed devices is made as one
+  ordinary btrfs on all the devices it had, the seeds' too, with its own
+  UUID (`load/seeds.rs`; the dump's `seeds`, holt-json.md, "A btrfs on
+  seed devices"): the backup has its files as mounted, not which device
+  each was on, so no seed comes back.  An fstab line that still names the
+  seed where the source had the new btrfs mounted is the new one's: one by
+  the seed's UUID gets the new one's in the boot stage (`bko-holt rewrite
+  --fstab-uuid`).  A seed stays a btrfs of its own
+  where the source mounted it itself, another fstab line or the boot
+  configuration names it, more than one btrfs is built on it, or it isn't
+  all in the dump.  (Where the boot configuration names it for the root the
+  source had the new one at, the plan refuses.)
+  The btrfs built on it then has only its own devices, or, where fstab's
+  line mounts the seed's, that one's,
+  as has one that counts more devices than the dump lists (an older dump
+  of a seed, or a device that was missing): the plan says so, and refuses
+  before anything is wiped (`data_wont_fit`) when its files don't fit
+  there: beside them it counts 5%, or the metadata and system chunks as
+  often as their profile stores them, each at least as big as mkfs.btrfs
+  makes the first (32 MiB, twice with dup).  It refuses too where one of
+  the devices is smaller than mkfs.btrfs takes (109 MiB with data single
+  and metadata dup), which `btrfs device add` took.  Where the
+  backup leaves out some of its subvolumes (snapshots no mount shows),
+  what the source had used says nothing certain: a WARNING with the
+  numbers, no refusal.  A profile
+  that takes more devices than are left is made as mkfs.btrfs makes it on
+  one (data single, metadata dup), and the plan says that too.
 - **F2FS**: `mkfs.f2fs -O` with the source's features mkfs.f2fs can set.
   It can't be asked to leave one off (`-O` has no `^`), so a later
   f2fs-tools default would slip through: the read-back is its only guard.
+  On a device of over 16 TiB it is given that size, the most it makes
+  (`-w 512 DEV 34359738368`): a whole disk, or LUKS or an md array on whole
+  disks, may be that big here though the source's wasn't.
 - **NILFS2**: every feature `F` or `^F`; block size, blocks per segment,
   reserved percentage.
 - **JFS**: nothing to choose (mkfs.jfs makes 4 KiB blocks only).  The
@@ -1722,6 +1839,41 @@ The JSON records how each container was made but never a key.
 - ZFS native encryption: each encryption root is created with its recorded
   `encryption` and `keyformat`, and its key as below.
 
+### A LUKS2 header with a read error
+
+With one bad 4 KiB block in either copy of the header, cryptsetup mostly
+refuses the container ("ambiguous signatures"), and `cryptsetup repair` fails
+too ("Blkid scan failed"); where they don't, their exit 0 doesn't say that the
+block can be read again (2.7.5 and 2.8.4, 2026-12-22, a dm device with one bad
+block).  A mapping that is open keeps working: copy the data off it before it
+is closed.  A closed container is opened by a copy of its header:
+
+1. Copy the header area, the first 16 MiB unless the container was made with
+   other header sizes (more does no harm), to a file on another disk, with
+   zeros for what can't be read: `ddrescue -d -b 4096 -s 16777216 DEV FILE
+   MAP`, then `truncate -s 16777216 FILE`.  Not
+   with `dd conv=noerror,sync`: Ubuntu 26.04's (uutils) stops at the bad
+   block, exits 0 and leaves a short file.  With any tool, check the file's
+   size (`stat -c %s FILE`).  FILE has the keyslots in it: only root may read
+   it, and it goes when it is no longer needed.
+2. `cryptsetup open --header FILE DEV NAME`: cryptsetup repairs FILE, and
+   writes nothing to DEV.  Mount it without its journal's replay, which a
+   plain read-only mount writes to DEV: `mount -o ro,noload` for ext4, `-o
+   ro,norecovery` for XFS.  Only if that fails, or files are missing or wrong
+   for want of the replay, use a plain `mount -o ro`.  Copy the data to another
+   disk.  Close it with `cryptsetup close --header FILE NAME`, and don't run
+   `cryptsetup status NAME` before the data is copied: a plain `close` or
+   `status` reads DEV's own header and may write to it.  "No key available"
+   here can mean that the bad block is in that passphrase's keyslot; another
+   keyslot's passphrase may still open it.
+3. Replace the disk.  Only if it must go on for now, and still takes writes:
+   `cryptsetup luksDump FILE` (which repairs FILE), then `cryptsetup
+   luksHeaderRestore DEV --header-backup-file FILE`.  It asks to confirm
+   ("does not contain LUKS2 header. Replacing header can destroy data"):
+   expected here, as DEV's own header can't be read; check that DEV is the
+   right device, then answer YES.  Its exit 0 is no
+   proof: check with `cryptsetup open --test-passphrase DEV`.
+
 ### Keys follow the original system
 
 load asks for keys the way the original system asked for them at boot,
@@ -1785,7 +1937,9 @@ as its crypttab and its encryption roots' `keylocation` recorded it:
   written plainly (no `//`, `/./`, `..` or trailing `/`), not under /dev,
   /proc, /sys or /run, a regular file of 1 byte to 8 MiB, no symbolic link
   on its path) with `cryptsetup open --test-passphrase --verbose
-  --key-file=FILE DEV` (read-only: no mapping, nothing written;
+  --key-file=FILE` on a private copy of its header (`crate::lukscopy`: no
+  mapping, and nothing written to the device, where cryptsetup would repair
+  a damaged header copy;
   `--disable-external-tokens` on a LUKS2 header with tokens, and a slot a
   token holds is never a key file's; a LUKS2 device whose tokens the dump
   hasn't isn't tried).  Exit 2 ("No key available") is "not a key"; any

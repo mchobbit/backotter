@@ -16,9 +16,21 @@
 # build-holt.sh linux-arm64's bko-holt and bko-holt.build in CODE/linux-arm64/
 # first), for backup-bin's arm64 bundle (stick/img-refresh-backup.sh); its
 # directory gets a SHA256SUMS of its own too, as every set's linux-arm64/ has.
-# Every source is checked before anything is written, against CODE/SHA256SUMS
-# when that has its line; linux-arm64's, put there by hand, against its
-# bko-holt.build, which must name this binary and COMMIT.  Refused while a
+# Every source is checked before anything is written.  linux-arm64's, put there
+# by hand, against its bko-holt.build, which must name this binary and COMMIT;
+# every other against its line in CODE/SHA256SUMS: no SHA256SUMS, or no line for
+# it, refuses the refresh.  COMMIT is checked against what HoltTest2 built,
+# never taken on trust: CODE/BUILD-INFO's first line ("bko-holt code CODE
+# (holt SHORT[.dirty]), ...", testvm/test2/t2lib/holt.py's build_info_text)
+# must name CODE, and each PLATFORM's build the commit it was made from: its
+# own line's "commit SHORT[.dirty]" (a build from before builds carried one:
+# the first line's SHORT).  A build from a dirty tree (.dirty) or of an
+# unknown commit (?) is refused; one of a SHORT that COMMIT doesn't start
+# with is taken only when this checkout's git shows bko-holt's code (holt/
+# less tests/ and *.md, what CODE covers) the same at SHORT and COMMIT (a
+# build made at an earlier commit, reused by a later run), said so; else
+# refused.  Each copy is
+# checked against its sum again before it is renamed into place.  Refused while a
 # build of the platform holds images/.lock-PLATFORM, which this script then
 # holds until it ends, and when T2_HOST_ROOT isn't the default and
 # BKO_WORK/holt-bin is the real one, under any of its names (a test writing to
@@ -55,6 +67,26 @@ fi
 SRC=$HR/holt-bin/$CODE
 [[ -d $SRC ]] || die "no $SRC"
 [[ $# -gt 0 ]] || set -- $ALL
+if [[ $* != linux-arm64 ]]; then   # (its bko-holt.build says what it is)
+# What HoltTest2 built CODE from (BUILD-INFO's first line): COMMIT, and a clean tree.
+[[ -f $SRC/SHA256SUMS ]] || die "no $SRC/SHA256SUMS: nothing to check the builds against"
+[[ -f $SRC/BUILD-INFO ]] || die "no $SRC/BUILD-INFO: nothing says which commit CODE was built from"
+info=$(head -n 1 "$SRC/BUILD-INFO")
+[[ $info =~ ^bko-holt\ code\ ([0-9a-f]{64})\ \(holt\ ([0-9a-f]{7}|\?)(\.dirty)?\) ]] ||
+    die "$SRC/BUILD-INFO's first line isn't HoltTest2's: '${info:0:120}'"
+[[ ${BASH_REMATCH[1]} == "$CODE" ]] || die "$SRC/BUILD-INFO names code ${BASH_REMATCH[1]:0:12}, not ${CODE:0:12}"
+first=${BASH_REMATCH[2]}${BASH_REMATCH[3]}
+fi
+GIT=$(cd "$(dirname "$0")/.." && pwd)    # (this checkout: the commits' bko-holt code)
+# same_code A B: whether bko-holt's code (what CODE covers: holt/ less
+# holt/tests/ and *.md) is the same at commits A and B, in this checkout's git.
+same_code() {
+    local a b
+    a=$(git -C "$GIT" rev-parse -q --verify "$1^{commit}" 2>/dev/null) &&
+        b=$(git -C "$GIT" rev-parse -q --verify "$2^{commit}" 2>/dev/null) || return 2
+    git -C "$GIT" diff --quiet "$a" "$b" -- holt ':(exclude)holt/tests' ':(exclude,glob)holt/**/*.md'
+}
+declare -A sum=()   # each source's, as checked
 if [[ -d $I ]]; then   # (C10: a round's lock, shared and held to the end of this script)
     exec {rl}>>"$I/.round.lock" || die "can't open $I/.round.lock"
     flock -n -s "$rl" || die "image round $(head -n 1 "$I/.round.lock" 2>/dev/null | cut -c1-120) holds this host ($I/.round.lock): wait for it to end, or stop it"
@@ -64,18 +96,34 @@ for p; do
     [[ " $KNOWN " == *" $p "* ]] || die "PLATFORM: one of $KNOWN, not '$p'"
     f=$SRC/$(rel "$p")
     [[ -f $f ]] || die "no $f"
-    want=$(awk -v f="$(rel "$p")" '{ n = $2; sub(/^\*/, "", n) } n == f { print $1; exit }' "$SRC/SHA256SUMS" 2>/dev/null)
-    if [[ -n $want ]]; then
-        got=$(sha256sum "$f" | cut -d' ' -f1)
-        [[ $got == "$want" ]] || die "$f is ${got:0:12}, its SHA256SUMS says ${want:0:12}"
-    fi
     if [[ $p == linux-arm64 ]]; then
         [[ -f $f.build ]] || die "no $f.build: HoltTest2 doesn't build linux-arm64's, so what this one is must be said (build-holt.sh writes it beside the binary: bring both)"
-        b=$(awk '$1 == "sha256" { print $2 }' "$f.build") c=$(awk '$1 == "commit" { print $2 }' "$f.build")
+        want=$(awk '$1 == "sha256" { print $2 }' "$f.build") c=$(awk '$1 == "commit" { print $2 }' "$f.build")
         got=$(sha256sum "$f" | cut -d' ' -f1)
-        [[ $got == "$b" ]] || die "$f is ${got:0:12}, bko-holt.build says ${b:0:12}"
+        [[ $got == "$want" ]] || die "$f is ${got:0:12}, bko-holt.build says ${want:0:12}"
         [[ $c == "$COMMIT" ]] || die "$f was built from commit ${c:-none}, not ${COMMIT:0:12} (bko-holt.build)"
+    else
+    # The commit this platform's build was made from: its BUILD-INFO line's
+    # (holt.py's build_info_text: "sha256 HEX REL ... commit SHORT[.dirty]").
+    built=$(awk -v f="$(rel "$p")" '$1 == "sha256" && $3 == f { if ($(NF - 1) == "commit") print $NF; exit }' "$SRC/BUILD-INFO")
+    [[ -n $built ]] || built=$first
+    [[ $built =~ ^([0-9a-f]{7}|\?)(\.dirty)?$ ]] || die "$SRC/BUILD-INFO names no commit this reads for $p's build: '${built:0:40}'"
+    [[ $built != "?"* ]] || die "$p: $SRC was built from an unknown commit ($SRC/BUILD-INFO): build it again from COMMIT"
+    [[ $built != *.dirty ]] || die "$p: $SRC was built from a dirty tree, holt $built ($SRC/BUILD-INFO): build it again from a clean checkout of COMMIT"
+    if [[ $COMMIT != "$built"* ]]; then
+        same_code "$built" "$COMMIT"
+        case $? in
+            0) echo "$p: built from holt $built, whose bko-holt code is ${COMMIT:0:7}'s (git diff -- holt): taken as ${COMMIT:0:7}'s" ;;
+            1) die "$p: $SRC was built from holt $built, not ${COMMIT:0:7}, and bko-holt's code differs between them ($SRC/BUILD-INFO): give the commit it names, or run HoltTest2 at COMMIT" ;;
+            *) die "$p: $SRC was built from holt $built, not ${COMMIT:0:7} ($SRC/BUILD-INFO), and $GIT's git doesn't know both to compare their bko-holt code: give the commit it names, or fetch it" ;;
+        esac
     fi
+    want=$(awk -v f="$(rel "$p")" '{ n = $2; sub(/^\*/, "", n) } n == f { print $1; exit }' "$SRC/SHA256SUMS" 2>/dev/null)
+    [[ $want =~ ^[0-9a-f]{64}$ ]] || die "$SRC/SHA256SUMS has no line for $(rel "$p"): nothing to check $f against"
+    got=$(sha256sum "$f" | cut -d' ' -f1)
+    [[ $got == "$want" ]] || die "$f is ${got:0:12}, its SHA256SUMS says ${want:0:12}"
+    fi
+    sum[$p]=$want
     if [[ -d $I ]]; then   # (held to the end of this script: no build starts under the copy)
         exec {lk}>>"$I/.lock-$p" || die "can't open $I/.lock-$p"
         flock -n "$lk" || die "a build of $p is under way ($I/.lock-$p is held)"
@@ -89,6 +137,7 @@ ex=0
 for p; do
     d=$W/holt-bin/$p
     if mkdir -p "$d" && cp "$SRC/$(rel "$p")" "$d/.bko-holt.tmp.$$" && chmod 755 "$d/.bko-holt.tmp.$$" &&
+       [[ $(sha256sum "$d/.bko-holt.tmp.$$" | cut -d' ' -f1) == "${sum[$p]}" ]] &&   # (no build landed since the checks)
        echo "$COMMIT" >"$d/.COMMIT.tmp.$$" && rm -f "$d/COMMIT" &&
        mv -f "$d/.bko-holt.tmp.$$" "$d/bko-holt" && mv -f "$d/.COMMIT.tmp.$$" "$d/COMMIT" &&
        { [[ $p != linux-arm64 ]] || { (cd "$d" && sha256sum ./COMMIT ./bko-holt) >"$d/.SHA256SUMS.tmp.$$" &&

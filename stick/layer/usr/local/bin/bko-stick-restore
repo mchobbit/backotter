@@ -4,7 +4,7 @@
 # Usage: bko-stick-restore [--any-disk] [--password-file FILE] [--machine ID]
 #                          [--snapshot ID] [--map SRC=DEV]... [--key-file NAME=FILE]...
 #                          [--passphrase-file FILE]... [--accept-empty DEV]...
-#                          [--dry-run]
+#                          [--accept-luks-defaults DEV]... [--dry-run]
 #        (as root: from the stick's shell, menu item 6 or the GRUB entries;
 #        docs/design/stick-restore-boot.md, docs/design/boot-menu.md)
 #
@@ -64,6 +64,14 @@
 #                         backup and are lost.  The confirm screen says so in
 #                         plain words, and asks y before ERASE (Enter: no).
 #                         One for each
+#   --accept-luks-defaults DEV  as bko-holt load's: the LUKS2 volume DEV
+#                         (sda3, or an LV as VG/LV), whose header metadata
+#                         the backup couldn't read (luks_unread), is made with
+#                         cryptsetup's defaults instead of the plan refusing
+#                         it: the cipher, key size, passphrase cost, tokens
+#                         and options (allow-discards) it had aren't kept; its
+#                         files are restored.  The confirm screen says so, and
+#                         asks y before ERASE (Enter: no).  One for each
 #   --dry-run             every check, the plan and the confirm screen, then
 #                         stops: nothing is written
 #
@@ -74,9 +82,10 @@
 # DEGRADED, for a backup of a degraded array or pool with too few disks here
 # to make it whole; y to leave out a disk of the backup that holds none of it
 # (a system whose backup is its own tree only: KDE Linux, Tiny Hat, Puppy,
-# EasyOS, Ubuntu Core, SteamOS; bko-holt refuses it otherwise); for each disk
-# of the backup that isn't here, which disk takes it; each encrypted volume's
-# passphrase; with --accept-empty, y to restore with it empty; ERASE.
+# EasyOS, Ubuntu Core, ZimaOS, SteamOS; bko-holt refuses it otherwise); for
+# each disk of the backup that isn't here, which disk takes it; each encrypted
+# volume's passphrase; with --accept-empty, y to restore with it empty; with
+# --accept-luks-defaults, y to use cryptsetup's defaults; ERASE.
 #
 # A backup of stacked disks (LUKS, LVM, md RAID, btrfs, ZFS: docs/design/
 # stick-stacks.md, S5) is restored as bko-holt load makes them.  Each LUKS2
@@ -150,10 +159,10 @@ ESPCOPY=() ESPLEFT=() NOENTRY=no NOLOADER='' BIOSBOOT='' ESPENTRY=() ENTRYTGT=''
 declare -A NEWDISK=()               # a disk the healed layout adds -> what it takes
 MID= MDIR= MREL= NEWLAYOUT=no SNAPARG= REPO= HOST= OS= SNAP_ID= SNAP_PATH= SNAP_WHEN= SNAP_BYTES= SNAP_TAGS= LAYOUT=
 FIT=no ONLY_DISK=no
-SRCS=() TARGETS=() OTHER=() LOAD=() REDO=no LEAVE_OUT=() ACCEPT=() ACC_WORDS=()
+SRCS=() TARGETS=() OTHER=() LOAD=() REDO=no LEAVE_OUT=() ACCEPT=() ACC_WORDS=() LUKSDEF=()
 declare -A OPT_MAP=()
 
-usage() { echo "usage: bko-stick-restore [--any-disk] [--password-file FILE] [--machine ID] [--snapshot ID] [--map SRC=DEV]... [--key-file NAME=FILE]... [--passphrase-file FILE]... [--accept-empty DEV]... [--dry-run]" >&2; exit 1; }
+usage() { echo "usage: bko-stick-restore [--any-disk] [--password-file FILE] [--machine ID] [--snapshot ID] [--map SRC=DEV]... [--key-file NAME=FILE]... [--passphrase-file FILE]... [--accept-empty DEV]... [--accept-luks-defaults DEV]... [--dry-run]" >&2; exit 1; }
 while [[ $# -gt 0 ]]; do
     case $1 in
         --any-disk) ANY=yes; shift ;;
@@ -174,6 +183,12 @@ while [[ $# -gt 0 ]]; do
                 [[ $x != "$2" ]] || { shift 2; continue 2; }
             done
             ACCEPT+=("$2")
+            shift 2
+            ;;
+        --accept-luks-defaults)
+            # A layout name, or VG/LV, as --accept-empty's.
+            [[ $# -ge 2 && $2 =~ ^[A-Za-z0-9._+][A-Za-z0-9._+-]*(/[A-Za-z0-9._+][A-Za-z0-9._+-]*)?$ ]] || usage
+            [[ " ${LUKSDEF[*]-} " == *" $2 "* ]] || LUKSDEF+=("$2")
             shift 2
             ;;
         --dry-run) DRY=yes; shift ;;
@@ -219,13 +234,25 @@ d = json.load(open(sys.argv[1]))
 def t(v):
     v = str(v).strip() if v is not None else ""
     return " ".join(v.split()) or "-"
-print(t((d.get("host") or {}).get("hostname")) + "\t" + t((d.get("os") or {}).get("pretty_name")))
+def p(v):
+    # Shown only: what a terminal would take as a control (ESC, a cursor move) out.
+    return t("".join(c for c in str(v) if c.isprintable() or c.isspace()) if v is not None else None)
+print(p((d.get("host") or {}).get("hostname")) + "\t" + p((d.get("os") or {}).get("pretty_name")))
 for k in (d.get("storage") or {}).get("disks") or []:
     if k.get("partition_table") is None and k.get("content") is None:
         continue
     if k.get("kind") == "ram" or any(isinstance(l, str) and l.startswith("/dev/zvol/") for l in k.get("links") or []):
         continue
-    print("\t".join([t(k.get("name")), str(k.get("size_bytes") or 0), t(k.get("serial")), t(k.get("model"))]))' "$1"
+    print("\t".join([t(k.get("name")), str(k.get("size_bytes") or 0), t(k.get("serial")), p(k.get("model"))]))' "$1"
+}
+
+# printable TEXT: TEXT without what a terminal would take as a control
+# (ESC, cursor moves, a bell) or any other byte that isn't printable here
+# (LC_ALL=C), as FOUND_TEXT keeps it: words from a backup disk's README.txt
+# and layout, which anyone may have written, never move or hide the screen's
+# own (the confirm screen's list of disks to erase).
+printable() {
+    printf '%s' "$*" | tr -cd '[:print:]'
 }
 
 # serials_of DISK: every serial this disk goes by, one a line, as bko-holt
@@ -238,13 +265,37 @@ serials_of() {
     } | sed 's/^[[:space:]]*//; s/[[:space:]]*$//' | grep -v '^$' | sort -u
 }
 
-# serial_disk SERIAL: the internal disk with that serial, if any.
-serial_disk() {
+# serial_hits SERIAL: the internal disks with that serial, one a line.
+serial_hits() {
     local d
     for d in "${INTERNAL[@]}"; do
-        serials_of "$d" | grep -qxF -- "$1" && { echo "$d"; return 0; }
+        ! serials_of "$d" | grep -qxF -- "$1" || echo "$d"
     done
-    return 1
+}
+
+# serial_disk SERIAL: the internal disk with that serial, if only one has it.
+# Two or more (NVMe namespaces of one controller, no-name SSDs that share
+# one) name none, as bko-holt's disksel::resolve refuses a serial two disks
+# have: the disk is asked for, never guessed (the question names them).
+serial_disk() {
+    local d hit=()
+    while IFS= read -r d; do hit+=("$d"); done < <(serial_hits "$1")
+    [[ ${#hit[@]} -eq 1 ]] || return 1
+    echo "${hit[0]}"
+}
+
+# made_elsewhere DISK SERIAL: the note for the confirm screen when DISK isn't
+# shown to be the disk the backup's disk with SERIAL was: "other" (no serial,
+# or DISK hasn't it), "twin" (DISK has it, and so has another internal disk:
+# serial_disk names none); nothing, status 1, when DISK is the one.
+made_elsewhere() {
+    if [[ $2 == - ]] || ! serials_of "$1" | grep -qxF -- "$2"; then
+        echo other
+    elif [[ $(serial_disk "$2") != "$1" ]]; then
+        echo twin
+    else
+        return 1
+    fi
 }
 
 # matches LAYOUT: true if every disk LAYOUT names is an internal disk here,
@@ -265,7 +316,8 @@ src_words() {
     t="$1 ($(hsize "$2")"
     [[ $4 == - ]] || t+=", $4"
     [[ $3 == - ]] && t+=", no serial" || t+=", serial $3"
-    echo "$t)"
+    printable "$t)"
+    echo
 }
 
 # esp_gone: the missing ESP of ESPLEFT, for a sentence.
@@ -520,8 +572,8 @@ mkinitfs_words() {
 }
 
 # leave_out_offer: on a system whose backup is its own tree only (KDE Linux,
-# Tiny Hat, Puppy, EasyOS, Ubuntu Core, SteamOS), a disk of the layout that
-# holds none of that tree makes bko-holt refuse the restore
+# Tiny Hat, Puppy, EasyOS, Ubuntu Core, ZimaOS, SteamOS), a disk of the layout
+# that holds none of that tree makes bko-holt refuse the restore
 # (disk_not_in_backup, holt-json.md; audit 2026-12-14 A6): it would erase the
 # disk it goes to and leave it empty.  load's JSON plan, with nothing mapped
 # yet (it only reads), names those disks; asked once, before any disk is
@@ -660,6 +712,20 @@ accept_empty_confirm() {
     esac
 }
 
+# luks_defaults_confirm: with --accept-luks-defaults, after the confirm
+# screen and before ERASE: y makes those volumes with cryptsetup's defaults;
+# anything else (Enter) stops, nothing changed.
+luks_defaults_confirm() {
+    [[ ${#LUKSDEF[@]} -gt 0 ]] || return 0
+    local a
+    read -r -p "Make the encrypted ${LUKSDEF[*]} with cryptsetup's default settings?  y: yes   Enter: no " a || die "no answer"
+    say "answer: $a"
+    case $a in
+        y | Y | yes | YES) say "--accept-luks-defaults: ${LUKSDEF[*]} made with cryptsetup's defaults" ;;
+        *) REASON="not confirmed; nothing was changed"; say "$REASON"; exit 1 ;;
+    esac
+}
+
 # machine_layout DIR: the layout a machine folder's disks are told by before
 # the password: its last finished run's (logs/STAMP/layout.json, RESULT PASS,
 # or PARTIAL: stick-stacks D2's, its backup kept and checked), else an old
@@ -704,10 +770,11 @@ machine_id() {
     if [[ $m == *", "* ]]; then
         host=${m%%, *} os=${m#*, }
         [[ $host != "no hostname" ]] || host=-
-        printf '%s\t%s\n' "$host" "$os"
     else
-        layout_info "$(machine_layout "$d")" | head -n 1
+        IFS=$'\t' read -r host os < <(layout_info "$(machine_layout "$d")" | head -n 1)
     fi
+    host=$(printable "$host") os=$(printable "$os")
+    printf '%s\t%s\n' "${host:--}" "${os:--}"
 }
 
 # machine_text ID: "host, OS, newest backup DATE; disks: ..." for the list.
@@ -715,7 +782,8 @@ machine_text() {
     local host os
     IFS=$'\t' read -r host os < <(machine_id "$1")
     [[ $host != - ]] || host="no hostname"
-    echo "$host, $os, $(machine_rest "$1")"
+    printable "$host, $os, $(machine_rest "$1")"
+    echo
 }
 
 # os_release_name ROOT: PRETTY_NAME of the system whose root is mounted at
@@ -856,15 +924,37 @@ for s in sorted(out, key=lambda s: utc(s["time"]), reverse=True):
                      ",".join(s.get("tags") or []) or "-", (s.get("paths") or ["-"])[0]]))' "$1"
 }
 
+# part_info LAYOUT NAME...: each NAME, a partition of LAYOUT's disks (by its
+# name there, the kernel's when the backup was made: sda3), as
+# "NAME<TAB>DISK<TAB>NUMBER<TAB>BYTES", "-" (BYTES 0) for what it can't
+# tell.
+part_info() {
+    [[ $# -gt 1 ]] || return 0
+    python3 -c 'import json, sys
+d = json.load(open(sys.argv[1]))
+found = {}
+for k in (d.get("storage") or {}).get("disks") or []:
+    ss = k.get("logical_sector_size") or 512
+    for p in k.get("partitions") or []:
+        b = p.get("size_bytes")
+        if not isinstance(b, int) and isinstance(p.get("sectors"), int):
+            b = p["sectors"] * ss
+        found.setdefault(str(p.get("name")), (str(k.get("name") or "-"), str(p.get("number") if p.get("number") is not None else "-"), str(b or 0)))
+for n in sys.argv[2:]:
+    print("\t".join([n] + list(found.get(n, ("-", "-", "0")))))' "$@" 2>>"$LOG"
+}
+
 # snap_text BYTES TAGS: "(3.2 GiB, left out: /home)"; a backup of a degraded
 # array or pool (degraded:NAME, stick-stacks D2) says "degraded source: NAME",
-# a PARTIAL one (partial:N) "PARTIAL: N path(s) not backed up whole".
+# a PARTIAL one (partial:N) "PARTIAL: N path(s) not backed up whole", one that
+# left a partition empty (left-empty:NAME, --leave-empty) "left empty: NAME".
 snap_text() {
     local t= p
     [[ -z $1 || $1 == - ]] || t=$(hsize "$1")
     for p in ${2//,/ }; do
         case $p in
             excluded:*) t+="${t:+, }left out: ${p#excluded:}" ;;
+            left-empty:*) t+="${t:+, }left empty: $(printable "${p#left-empty:}")" ;;
             degraded:*) t+="${t:+, }degraded source: ${p#degraded:}" ;;
             partial:*) t+="${t:+, }PARTIAL: ${p#partial:} path(s) not backed up whole" ;;
         esac
@@ -1313,6 +1403,15 @@ kept_refusal() {
          END { exit !(n > 0 && n == want + 0 && !other) }' "$1"
 }
 
+# another_refusal PLAN: the same, of another backup's restore from earlier in
+# this boot, which load won't copy this one over (holt/src/load/status.rs).
+another_refusal() {
+    awk '/^# Problems \([0-9]+\)/ { f = 1; want = $3; gsub(/[^0-9]/, "", want); next }
+         f && /^#   - / { n++; if (!index($0, " restore began on it is of snapshot ")) other = 1; next }
+         f { exit }
+         END { exit !(n > 0 && n == want + 0 && !other) }' "$1"
+}
+
 finish() {
     local rc=$?
     trap - EXIT
@@ -1320,8 +1419,8 @@ finish() {
     [[ $rc -eq 0 ]] || RESULT=FAIL
     [[ -n $REASON || $RESULT != FAIL ]] || REASON="stopped during: $STEP (exit $rc)"
     # A failed restore's tree is let go, so that the restore can run again
-    # in this boot.  Where the backup kept LUKS2 headers, the next run starts
-    # over from the partition stage, after its own ERASE (REDO).  Elsewhere
+    # in this boot.  Where the backup kept LUKS2 headers, and for another
+    # backup, it starts over from the partition stage, after ERASE (REDO); else
     # load skips what it finds done (the partitions by its record of them,
     # file systems that are there), makes closed containers anew and copies
     # everything again.
@@ -1358,7 +1457,7 @@ finish() {
         PASS)
             say "RESULT: PASS"
             say "Restored ${HOST:-the machine} ($OS), the backup of $SNAP_WHEN, onto $(targets_text)."
-            [[ -z $PARTIAL_N ]] || say "This backup was PARTIAL: $PARTIAL_N path(s) couldn't be read whole when it was made: left out, or back without their metadata (its unreadable.txt lists them)."
+            [[ -z $PARTIAL_N ]] || say "This backup was PARTIAL: $PARTIAL_N path(s) couldn't be read whole when it was made: left out, or back without some of their metadata (its unreadable.txt lists them)."
             [[ $HEALED == no ]] || say "The array(s) or pool(s) degraded when the backup was made came back whole: each missing member has a disk of its own again."
             [[ $BUILT_DEGRADED == no ]] || say "Built DEGRADED, as the backup's source was: add a disk for each missing member (mdadm --add, zpool attach) to make it whole."
             [[ $BUILT_DEGRADED == no ]] || while IFS= read -r x; do say "$x"; done < <(esp_words)
@@ -1650,12 +1749,16 @@ fi
 IFS=$'\t' read -r SNAP_ID SNAP_WHEN snap_stamp SNAP_BYTES SNAP_TAGS SNAP_PATH <<<"${SNAPS[$pick]}"
 [[ $SNAP_PATH == /* ]] || die "snapshot $SNAP_ID holds no path to restore from"
 say "restoring snapshot $SNAP_ID of $SNAP_WHEN, $SNAP_PATH"
-EXCLUDED=()
+EXCLUDED=() EMPTIED=()
 for t in ${SNAP_TAGS//,/ }; do
-    [[ $t == excluded:* ]] && EXCLUDED+=("${t#excluded:}")
+    [[ $t != excluded:* ]] || EXCLUDED+=("${t#excluded:}")
+    [[ $t != left-empty:* ]] || EMPTIED+=("${t#left-empty:}")
 done
 for p in "${EXCLUDED[@]}"; do
     say "This backup left out the contents of $p: it comes back as an empty folder."
+done
+for p in ${EMPTIED[@]+"${EMPTIED[@]}"}; do
+    say "This backup left the partition $(printable "$p") empty (bko-stick-backup --leave-empty): it comes back with nothing restored in it."
 done
 
 # The snapshot as load and the compare name it: a snapshot of / (the one
@@ -1702,7 +1805,7 @@ step "what the backup needs"
 for t in ${SNAP_TAGS//,/ }; do
     [[ $t =~ ^partial:([0-9]+)$ ]] && PARTIAL_N=${BASH_REMATCH[1]}
 done
-[[ -z $PARTIAL_N ]] || say "This backup is PARTIAL: $PARTIAL_N path(s) couldn't be read whole when it was made (a failing disk?): left out of it, or in it without their metadata."
+[[ -z $PARTIAL_N ]] || say "This backup is PARTIAL: $PARTIAL_N path(s) couldn't be read whole when it was made (a failing disk?): left out of it, or in it without some of their metadata."
 # The opener's document (bko-stick-backup puts it in the snapshot): the
 # arrays' and pools' full member lists, for a degraded source.
 if [[ $SNAP_PATH == / ]]; then
@@ -1854,8 +1957,15 @@ for line in "${DISKS[@]}"; do
         for d in "${INTERNAL[@]}"; do [[ -n ${USED[$d]+x} || -n ${TAKEN[$d]+x} ]] || free+=("$d"); done
         [[ ${#free[@]} -gt 0 ]] || die "no internal disk is left to restore the backup's $name onto"
         echo
+        twins=()
+        if [[ $serial != - && -z ${OPT_MAP[$name]+x} ]]; then
+            while IFS= read -r d; do twins+=("/dev/$d"); done < <(serial_hits "$serial")
+        fi
         if [[ -n ${NEWDISK[$name]+x} ]]; then
-            echo "The disk $name ($(hsize "$bytes")) takes ${NEWDISK[$name]}: missing when the backup was made, made new."
+            echo "The disk $(printable "$name") ($(hsize "$bytes")) takes ${NEWDISK[$name]}: missing when the backup was made, made new."
+        elif [[ ${#twins[@]} -gt 1 ]]; then
+            # (serial_disk names none: which of them it was can't be told.)
+            echo "The backup's disk $(src_words "$name" "$bytes" "$serial" "$model") may be any of the ${#twins[@]} disks here with that serial (${twins[*]}): which one can't be told from it."
         else
             echo "The backup's disk $(src_words "$name" "$bytes" "$serial" "$model") isn't in this PC."
         fi
@@ -1871,11 +1981,15 @@ for line in "${DISKS[@]}"; do
     SRCS+=("$name") TARGETS+=("$t")
     if [[ -n ${NEWDISK[$name]+x} ]]; then
         OTHER+=("$t NEW:${NEWDISK[$name]}")
-    elif [[ $serial == - ]] || ! serials_of "$t" | grep -qxF -- "$serial"; then
-        OTHER+=("$t $(src_words "$name" "$bytes" "$serial" "$model")")
+    elif why=$(made_elsewhere "$t" "$serial"); then
+        if [[ $why == twin ]]; then
+            OTHER+=("$t TWIN:$(src_words "$name" "$bytes" "$serial" "$model")")
+        else
+            OTHER+=("$t $(src_words "$name" "$bytes" "$serial" "$model")")
+        fi
     fi
     [[ $tbytes -eq $bytes ]] || FIT=yes
-    say "the backup's $name ($bytes bytes, serial $serial) -> /dev/$t ($tbytes bytes)"
+    say "the backup's $(printable "$name") ($bytes bytes, serial $(printable "$serial")) -> /dev/$t ($tbytes bytes)"
 done
 
 LOAD=("$BIN/bko-holt" load "$LAYOUT" --target "$TGT")
@@ -1914,9 +2028,31 @@ sys.exit(0 if isinstance(json.load(open(sys.argv[1])).get("snapshot_root"), dict
         say "WARNING: this backup keeps the root directory's own metadata (owner, mode, times, SELinux label), and this stick's bko-holt ($("$BIN/bko-holt" --version 2>/dev/null | head -n 1)) can't put it back: the restored root keeps what the restore gave it, and the check after the restore fails on it; write a newer image to the stick"
 fi
 for k in ${KEYS[@]+"${KEYS[@]}"}; do LOAD+=(--key-file "$k"); done
+# Each stage needs it again (layload.md, --accept-luks-defaults).
+for d in ${LUKSDEF[@]+"${LUKSDEF[@]}"}; do LOAD+=(--accept-luks-defaults "$d"); done
 # --accept-empty: what each holds, from the plan's refusal, and the flag on
 # every load (as --map).
 accept_empty_words
+# The partitions the backup left empty (left-empty:NAME), for the confirm
+# screen: where each comes back, with nothing in it.
+EMPTIED_WORDS=()
+while IFS=$'\t' read -r p d n b; do
+    [[ -n $p ]] || continue
+    x="The backup left its partition $(printable "$p")"
+    [[ $b == 0 ]] || x+=" ($(hsize "$b"))"
+    x+=" empty (bko-stick-backup --leave-empty)"
+    t=
+    for i in "${!SRCS[@]}"; do [[ ${SRCS[$i]} != "$d" ]] || t=${TARGETS[$i]}; done
+    if [[ -n $t && $n =~ ^[0-9]+$ ]]; then
+        [[ $t == *[0-9] ]] && x+=": /dev/${t}p$n" || x+=": /dev/$t$n"
+        x+=" is made again with nothing restored in it."
+    elif [[ $d == - ]]; then
+        x+=": its layout names no such partition; nothing is restored in it."
+    else
+        x+=": its disk $(printable "$d") isn't restored."
+    fi
+    EMPTIED_WORDS+=("$x")
+done < <(part_info "$LAYOUT" ${EMPTIED[@]+"${EMPTIED[@]}"})
 
 # ---- 4b. The encrypted volumes' keys, before the confirm screen ---------------------------
 
@@ -1931,7 +2067,7 @@ if "$STACKSPY" needs-keys "$LAYOUT"; then
     [[ ($rc -eq 0 || $rc -eq 4) && -s $WORK/plan-keys.json ]] ||
         die "bko-holt load can't plan the restore (exit $rc): $(grep . "$WORK/plan-keys.err" | tail -n 2 | tr '\n' ' '); nothing was changed"
     ask_keys "$WORK/plan-keys.json"
-    "$STACKSPY" tokens "$WORK/plan-keys.json" "$LAYOUT" >"$WORK/tokens.txt" 2>>"$LOG" ||
+    "$STACKSPY" tokens "$WORK/plan-keys.json" "$LAYOUT" "${HDRS:-/run/backotter/none}" >"$WORK/tokens.txt" 2>>"$LOG" ||
         say "WARNING: can't read which enrolments (TPM2, FIDO2, ...) the restore loses; check each encrypted volume's after it"
     while IFS= read -r line; do TOKENS+=("$line"); done <"$WORK/tokens.txt"
     for x in ${TOKENS[@]+"${TOKENS[@]}"}; do
@@ -1950,11 +2086,11 @@ cat "$WORK/plan.txt" >>"$LOG"
 say "  exit $rc (the plan: plan.txt)"
 PLANS=("$WORK/plan.txt")
 # A restore from earlier in this boot is on the disks, and load won't clear
-# its containers, whose LUKS2 headers the backup kept, unless the partition
-# stage wipes the disks first: planned so here (no --commit: nothing is
-# written), and run so only after ERASE.  This plan has load's other checks
-# too, so nothing else is passed over.
-if [[ $rc -eq 4 && $nh -gt 0 ]] && kept_refusal "$WORK/plan.txt"; then
+# its containers, whose LUKS2 headers the backup kept, nor copy another
+# backup over it, unless the partition stage wipes the disks first: planned
+# so here (no --commit: nothing is written), and run so only after ERASE.
+# This plan has load's other checks too, so nothing else is passed over.
+if [[ $rc -eq 4 ]] && { { [[ $nh -gt 0 ]] && kept_refusal "$WORK/plan.txt"; } || another_refusal "$WORK/plan.txt"; }; then
     say "a restore from earlier in this boot, finished or not, is on $(targets_text): load won't restore over it, so the plan is to erase it first, from the partition stage (the Problems in plan.txt are only that)"
     say "\$ ${LOAD[*]} --only partition"
     "${LOAD[@]}" --only partition >"$WORK/plan-erase.txt" 2>&1
@@ -2039,6 +2175,7 @@ STEP="waiting for confirmation"
     for p in "${EXCLUDED[@]}"; do
         echo "This backup left out the contents of $p: it comes back as an empty folder."
     done
+    for x in ${EMPTIED_WORDS[@]+"${EMPTIED_WORDS[@]}"}; do echo "$x"; done
     [[ -z $PARTIAL_N ]] || echo "This backup is PARTIAL: $PARTIAL_N path(s) couldn't be read whole when it was made; they don't come back as they were."
     for x in ${DEG_LINES[@]+"${DEG_LINES[@]}"}; do echo "${x^}."; done
     [[ $HEALED == no ]] || echo "It is restored whole: each missing member gets a disk of its own (below), filled from the others."
@@ -2068,6 +2205,7 @@ STEP="waiting for confirmation"
             [[ ${x%% *} == "$t" ]] || continue
             case ${x#* } in
                 NEW:*) x=${x#* }; echo "  It takes ${x#NEW:}: missing when the backup was made, made new here." ;;
+                TWIN:*) x=${x#* }; echo "  This backup was made on ${x#TWIN:}, and more than one disk here has that serial: it may have been made on another disk." ;;
                 *) echo "  This backup was made on another disk: ${x#* }." ;;
             esac
         done
@@ -2083,6 +2221,10 @@ STEP="waiting for confirmation"
             /dev/*) echo "Erased (--accept-empty): $x" ;;
             *) echo "Comes back EMPTY (--accept-empty): $x" ;;
         esac
+    done
+    for d in ${LUKSDEF[@]+"${LUKSDEF[@]}"}; do
+        echo
+        echo "Encrypted with cryptsetup's defaults (--accept-luks-defaults): $d.  The backup couldn't read how that volume was made, so its cipher, key size, passphrase cost, tokens and options (such as allow-discards) are not kept.  Its old passphrases and recovery key don't open it, and a TPM2, FIDO2 or clevis enrolment it had has to be made again.  Its files are restored."
     done
     echo
     echo "What goes onto them (bko-holt load's plan):"
@@ -2106,6 +2248,7 @@ if [[ $DRY == yes ]]; then
 fi
 echo
 accept_empty_confirm
+luks_defaults_confirm
 confirm_word "Everything on the disks above will be erased.  Type ERASE to go on: " ERASE
 
 # ---- 6. The restore ------------------------------------------------------------------
@@ -2123,7 +2266,18 @@ step "erasing the disks and restoring the backup"
 if [[ $REDO == yes ]]; then
     run "${LOAD[@]}" --only partition --commit || die "bko-holt load --only partition failed (exit $?)"
 fi
-run "${LOAD[@]}" --through restore --commit || die "bko-holt load --through restore failed (exit $?)"
+run "${LOAD[@]}" --through restore --commit
+rc=$?
+# Another backup's restore that the plan couldn't see, as its file systems are
+# on an md array: load made the array again, and stopped before the copy.
+if [[ $rc -eq 4 && $REDO == no ]] && grep -q ' restore began on it is of snapshot ' "$LOG"; then
+    say "a restore of another backup, from earlier in this boot, is on $(targets_text): erasing it first"
+    run "${LOAD[@]}" --only close --commit || die "bko-holt load --only close failed (exit $?)"
+    run "${LOAD[@]}" --only partition --commit || die "bko-holt load --only partition failed (exit $?)"
+    run "${LOAD[@]}" --through restore --commit
+    rc=$?
+fi
+[[ $rc -eq 0 ]] || die "bko-holt load --through restore failed (exit $rc)"
 
 # D8: with the restored tree still mounted, before the boot stage rewrites
 # the boot loader's files.

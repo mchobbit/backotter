@@ -193,7 +193,7 @@ pub fn repo_path(file: &str) -> String {
 
 /// A frame's function as `FN`: the last path part of a demangled name,
 /// its hash (`::h0123456789abcdef`) and generics left out; a closure keeps
-/// its function (`probe::{{closure}}` is `probe`).
+/// its function (`probe::{{closure}}` and `probe::{closure#0}` are `probe`).
 pub fn fn_name(func: &str) -> String {
     let mut f = func.trim().to_string();
     if let Some(i) = f.rfind("::h") {
@@ -212,7 +212,7 @@ pub fn fn_name(func: &str) -> String {
             _ => {}
         }
     }
-    let parts: Vec<&str> = out.split("::").filter(|p| !p.is_empty() && !p.starts_with("{{")).collect();
+    let parts: Vec<&str> = out.split("::").filter(|p| !p.is_empty() && !p.starts_with('{')).collect();
     parts.last().map_or_else(|| out.clone(), |s| (*s).to_string())
 }
 
@@ -252,8 +252,11 @@ pub fn own_file(file: &str, func: &str) -> String {
 }
 
 /// An own frame as `FILE::FN` (FILE: the stack's `FILE:LINE:COL`, or None),
-/// None when the function is not holt's or rescue's.  A leading `0xADDR - `
-/// (a full backtrace's) is left out.
+/// None when the function is not holt's or rescue's: it names their crate,
+/// or, as a fuzz build's names have none (nightly's debug info: `read_gpt`,
+/// `{closure#0}`), FILE is in their src/; there a closure is no frame of
+/// its own, its function's comes below it.  A leading `0xADDR - ` (a full
+/// backtrace's) is left out.
 pub fn frame_of(func: &str, file: Option<&str>) -> Option<String> {
     let mut func = func.trim();
     if let Some(rest) = func.strip_prefix("0x") {
@@ -263,8 +266,14 @@ pub fn frame_of(func: &str, file: Option<&str>) -> Option<String> {
             }
         }
     }
-    crate_dir(func)?;
-    let file = file.map_or_else(|| file_of_path(func), |f| own_file(f.rsplitn(3, ':').last().unwrap_or(f), func));
+    let path = file.map(|f| f.rsplitn(3, ':').last().unwrap_or(f));
+    if crate_dir(func).is_none() {
+        let p = repo_path(path?);
+        if !(p.starts_with("holt/src/") || p.starts_with("rescue/src/")) || fn_name(func).starts_with('{') {
+            return None;
+        }
+    }
+    let file = path.map_or_else(|| file_of_path(func), |f| own_file(f, func));
     Some(format!("{file}::{}", fn_name(func)))
 }
 
@@ -299,9 +308,10 @@ fn frames(log: &str) -> Vec<String> {
         let t = l.trim_start();
         if t.starts_with('#') {
             if let Some(rest) = t.split_once(" in ").map(|x| x.1) {
-                // FUNC FILE:LINE:COL, FUNC may hold spaces (`<a as b>::c`).
+                // FUNC FILE:LINE:COL, or FILE alone; FUNC may hold spaces
+                // (`<a as b>::c`).
                 let (func, file) = match rest.rfind(' ') {
-                    Some(j) if rest[j + 1..].contains(".rs:") => (&rest[..j], Some(&rest[j + 1..])),
+                    Some(j) if rest[j + 1..].contains(".rs:") || rest.ends_with(".rs") => (&rest[..j], Some(&rest[j + 1..])),
                     _ => (rest, None),
                 };
                 push(func, file);

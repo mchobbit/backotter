@@ -48,7 +48,7 @@ VARIANT=${HT_VARIANT:-}
 # t2-only: json
 # "json" (docs/design/holt-json.md, "Testing"; RT10j): ht1.sh's, a plain run
 # whose rebuild and verify run again with --json (ht1-json.sh), in
-# GUEST-json.  (No Test2 cell's: these blocks do nothing in any other run.)
+# GUEST-json: HoltTest2's GUEST+json cells, which alone key these blocks.
 JSON_RUN=""
 [[ $VARIANT != json ]] || JSON_RUN=1 VARIANT=""
 # t2-only-end
@@ -63,6 +63,36 @@ JSON_RUN=""
 ESPFMT=""
 [[ $VARIANT != espfmt ]] || ESPFMT=1 VARIANT=img
 # t2-only-end
+# t2-only: bootunread
+# "bootunread" (the fsmeta/judge comparison 07-B, 2026-12-23; README "Comparison runs"):
+# a plain run, not +img (the run's own bko-holt, HT_HOLT_BIN's, does the load), of a
+# FreeBSD source started by BIOS, in GUEST-bootunread.  Its load reads the dump with its
+# one freebsd-boot partition's boot_code replaced by that of HT_BOOTUNREAD_PART (default
+# vtbd1p1) in HT_BOOTUNREAD_FROM, a real dump of a boot area read with an error (07-R's),
+# copied as it is there (left out when it is absent there): dumps/src-bootunread.json.
+# The source's dump itself, which judge.py reads, is untouched.
+# HT_BOOTUNREAD=base: the load goes on as a plain run's (what it writes is the evidence),
+# and the restored disk's boot is waited for HT_BOOTUNREAD_WAIT polls (default 24, a few
+# minutes, not vm_wait's 120).  HT_BOOTUNREAD=fix: load without --accept-empty must refuse
+# before anything is written (exit 4; --json: boot_area_missing for that partition alone,
+# what boot_code, why unread; logs/rebuild-bootunread.json), within the refusals' first
+# and last MiB check; every other load call gets --accept-empty PART; after close the
+# partition must be all zeros on the new disk, and the plan's note's `gpart bootcode`
+# line runs in the rescuer with DISK the new disk, as a person would run it, before the
+# verify (logs/rebuild-bootunread-again.txt).  (No Test2 cell's: these blocks do nothing
+# in any other run, and it writes no ledger row.)
+BOOTUNREAD="" BU_PART=${HT_BOOTUNREAD_PART:-vtbd1p1} BU_DEV=""
+if [[ $VARIANT == bootunread ]]; then
+    case ${HT_BOOTUNREAD:-} in base|fix) ;; *) echo "HT_VARIANT=bootunread: HT_BOOTUNREAD=base or fix, not ${HT_BOOTUNREAD:-unset}" >&2; exit 2 ;; esac
+    [[ $G == freebsd* || $G == ghostbsd* || $G == hardenedbsd* ]] || { echo "HT_VARIANT=bootunread: a FreeBSD source, not $G" >&2; exit 2; }
+    [[ -n ${HT_BOOTUNREAD_FROM:-} && -f ${HT_BOOTUNREAD_FROM:-} ]] || { echo "HT_VARIANT=bootunread: HT_BOOTUNREAD_FROM=DUMP, a file: not ${HT_BOOTUNREAD_FROM:-unset}" >&2; exit 2; }
+    [[ $BU_PART =~ ^[a-z]+[0-9]+[ps][0-9]+$ ]] || { echo "HT_BOOTUNREAD_PART: a partition's name (vtbd1p1), not $BU_PART" >&2; exit 2; }
+    [[ ${HT_BOOTUNREAD_WAIT:-24} =~ ^[1-9][0-9]{0,2}$ ]] || { echo "HT_BOOTUNREAD_WAIT: 1 to 999 polls, not $HT_BOOTUNREAD_WAIT" >&2; exit 2; }
+    [[ -z ${HT_THROUGH:-} && -z ${HT_RESUME:-} && -z ${HT_QUICK:-} ]] || { echo "HT_VARIANT=bootunread: no HT_THROUGH, HT_RESUME or HT_QUICK (its checks are the rebuild's whole)" >&2; exit 2; }
+    BOOTUNREAD=$HT_BOOTUNREAD VARIANT=""
+    ht_t2_row() { echo "${0##*/}: note: no Test2 ledger row (HT_VARIANT=bootunread is no cell's run)" >&2; }
+fi
+# t2-only-end
 # t2-only: rescue
 # "rescue" (docs/design/rescue-tui.md, RT14; ht1.sh's, which says more): an +img run whose
 # rebuild is bko-rescue's, driven over the image's serial console by rescue-drive.py through
@@ -75,12 +105,14 @@ ESPFMT=""
 # remounted read-write first); img-boot.py gets its sshd again from the launcher's menu.
 # illumos, whose root is in RAM, restarts its serial console's SMF instance instead, the
 # run's sshd first started again in a contract of its own (rescue_rebuild).  Not built yet:
-# GELI or softraid sources (bko-rescue asks for their passphrases).  Its
-# directory is GUEST-rescue (GUEST-rescue-full), and it writes no Test2 ledger row.
+# GELI or softraid sources (bko-rescue asks for their passphrases).
 # HT_RESCUE_BIN=FILE puts FILE on the image as its bko-rescue (as ht1.sh's), and
 # HT_RESCUE_HOLT=FILE puts FILE there as the image's bko-holt (the one bko-rescue runs: its
 # plan and its load), for builds newer than the pin's; both go onto the root with the
-# launcher, before the reboot.  Source, backup and verify keep the pin's bko-holt.
+# launcher, before the reboot.  The source's and verify's dumps are HT_RESCUE_HOLT's too.
+# Plain mode, in GUEST-rescue, is HoltTest2's cell GUEST+rescue, which takes rescue-bin's
+# bko-rescue and the run's own bko-holt for them, as ht1.sh's; full mode, in
+# GUEST-rescue-full, is no cell and writes no Test2 ledger row.
 RESCUE="" RESCUE_UI="" RESCUE_FAILED=""
 if [[ $VARIANT == rescue ]]; then
     RESCUE_UI=${HT_RESCUE_UI:-plain}
@@ -98,7 +130,9 @@ if [[ $VARIANT == rescue ]]; then
         command -v "$c" >/dev/null || { echo "ht1-bsd: HT_VARIANT=rescue: no $c on $(hostname -s) (mtools, qemu-utils)" >&2; exit 2; }
     done
     RESCUE=1 VARIANT=img
-    ht_t2_row() { echo "${0##*/}: note: no Test2 ledger row (HT_VARIANT=rescue is not the +img cell's run)" >&2; }
+    if [[ $RESCUE_UI != plain ]]; then
+        ht_t2_row() { echo "${0##*/}: note: no Test2 ledger row (HT_RESCUE_UI=$RESCUE_UI is no cell's run: the +rescue cells are plain mode's)" >&2; }
+    fi
 fi
 # t2-only-end
 # t2-only: bs2
@@ -109,11 +143,34 @@ fi
 BS2_RUN=""
 [[ $VARIANT != bs2 ]] || BS2_RUN=1 VARIANT=""
 # t2-only-end
+# t2-only: redump
+# HT_SOURCE_REDUMP='NAME=FILE ...' (ht1.sh's, ht1-lib.sh's ht_redump_parse): the source
+# dumped again in the same boot by each FILE, into dumps/src-NAME.json.  No ":off" here:
+# ht1-bsd.sh has no source prep.
+ht_redump_parse nooff
+# t2-only-end
+# t2-only: no-t2-row
+# HT_NO_T2_ROW=1 (ht1.sh's): no Test2 ledger row, whatever else the run sets.
+case ${HT_NO_T2_ROW:-} in
+    "") ;;
+    1) ht_t2_row() { echo "${0##*/}: note: no Test2 ledger row (HT_NO_T2_ROW=1)" >&2; } ;;
+    *) echo "HT_NO_T2_ROW: 1 or unset, not $HT_NO_T2_ROW" >&2; exit 2 ;;
+esac
+# t2-only-end
+# t2-only: key-file-from
+[[ -z ${HT_KEY_FILE_FROM:-} ]] || { echo "HT_KEY_FILE_FROM: ht1.sh's alone (a Linux source's LUKS key files)" >&2; exit 2; }
+# t2-only-end
+# t2-only: new-passphrase
+[[ -z ${HT_NEW_PASSPHRASE:-} ]] || { echo "HT_NEW_PASSPHRASE: ht1.sh's alone (a Linux source's LUKS containers)" >&2; exit 2; }
+# t2-only-end
 case $VARIANT in ""|bigger|oneshot|img) ;; *) echo "HT_VARIANT: bigger, oneshot or img" >&2; exit 2 ;; esac
 GV=$G${VARIANT:+-$VARIANT}
 # t2-only: json
 [[ -z $JSON_RUN ]] || GV=$G-json
 [[ -z $ESPFMT ]] || GV=$G-espfmt
+# t2-only-end
+# t2-only: bootunread
+[[ -z $BOOTUNREAD ]] || GV=$G-bootunread
 # t2-only-end
 # t2-only: rescue
 if [[ -n $RESCUE ]]; then GV=$G-rescue; [[ $RESCUE_UI == plain ]] || GV+=-$RESCUE_UI; fi
@@ -150,18 +207,26 @@ fi
 # own disk is the first (D0), the others follow in attachment order.
 # RAWSFX is the whole-disk partition's letter, where reading the disk goes
 # through one (NetBSD's d, OpenBSD's c).  BOOTSTATE lists the enabled
-# services that aren't running; EXTRA_BOOT_RE what else mtree may see the
-# boot stage change.
+# services that aren't running, "down NAME" each, and exits 1 when it can't
+# ask (no service at all listed: none down says nothing then); EXTRA_BOOT_RE
+# what else mtree may see the boot stage change; ATTR_KINDS the kinds of
+# list_attrs' that each source is given a file of (attrs_plant_sh).
 GPATH=/sbin:/bin:/usr/sbin:/usr/bin:/usr/local/sbin:/usr/local/bin:/usr/pkg/sbin:/usr/pkg/bin
 MTREE_KEYS=type,uid,gid,mode,nlink,size,link,time,flags,sha256digest
-SERVICE_STATE='for s in $(service -e); do o=$($s status 2>&1); case $o in *"is not running"*) echo "down ${s##*/}" ;; esac; done | sort'
-EXTRA_BOOT_RE='^$' KNOWN_RE='^$'
+SERVICE_STATE='l=$(service -e) && [ -n "$l" ] || { echo "service -e lists no service"; exit 1; }; for s in $l; do o=$($s status 2>&1); case $o in *"is not running"*) echo "down ${s##*/}" ;; esac; done | sort'
+EXTRA_BOOT_RE='^$' KNOWN_RE='^$' ATTR_KINDS=()
 case $G in
     freebsd*|hardenedbsd*|ghostbsd*)
-        PLAT=freebsd RG=freebsd15-ufs DISK=vtbd RAWSFX= BOOTSTATE=$SERVICE_STATE ;;
+        PLAT=freebsd RG=freebsd15-ufs DISK=vtbd RAWSFX= BOOTSTATE=$SERVICE_STATE
+        ATTR_KINDS=(acl user system) ;;
     netbsd*|alpinebsd*)
         PLAT=netbsd RG=netbsd11 DISK=ld RAWSFX=d BOOTSTATE=$SERVICE_STATE
-        MTREE_KEYS=type,uid,gid,mode,nlink,size,link,time,flags,sha256 ;;
+        MTREE_KEYS=type,uid,gid,mode,nlink,size,link,time,flags,sha256
+        # AlpineBSD: s6-rc on s6 (alpinebsd-init), no rc.d and no service(8).
+        # Its root is FFSv2ea, which has extended attributes; netbsd11's hasn't.
+        [[ $G != alpinebsd* ]] || ATTR_KINDS=(user system)
+        [[ $G != alpinebsd* ]] ||
+            BOOTSTATE='i=0; while ps ax -o args= | grep -qE "^[^ ]*s6-rc( |\$)" && [ $i -lt 150 ]; do sleep 2; i=$((i + 1)); done; [ -n "$(s6-rc -a list)" ] || { echo "s6-rc lists no service up"; exit 1; }; l=$(s6-rc -da list) || exit 1; printf "%s\n" "$l" | sed -n "s/^./down &/p" | sort' ;;
     dragonfly*)
         PLAT=dragonfly RG=dragonfly6 DISK=vbd RAWSFX= BOOTSTATE=$SERVICE_STATE
         # DragonFly's mtree reports every file's flags as differing ("none"
@@ -175,7 +240,7 @@ case $G in
         # on openbsd8-crypt's source, whose image hadn't booted since its
         # install: rc.firsttime's fw_update held rc up, runs obc1, obc2.
         # reorder_kernel, which rc leaves running, is its own ksh.)
-        BOOTSTATE='i=0; while pgrep -f "^(/bin/)?sh /etc/rc( |\$)" >/dev/null && [ $i -lt 150 ]; do sleep 2; i=$((i + 1)); done; rcctl ls failed | sed "s/^/down /" | sort'
+        BOOTSTATE='i=0; while pgrep -f "^(/bin/)?sh /etc/rc( |\$)" >/dev/null && [ $i -lt 150 ]; do sleep 2; i=$((i + 1)); done; [ -n "$(rcctl ls on)" ] || { echo "rcctl ls on lists no service"; exit 1; }; rcctl ls failed | sed "s/^/down /" | sort'
         # installboot -r puts the rescue system's /boot (the same release's).
         EXTRA_BOOT_RE='^(extra: |missing: )?(\./)?boot( |:|$)' ;;
     omnios*|oi*)
@@ -184,12 +249,12 @@ case $G in
         # since 2026-11-27, for illumos 18322's vioblk fix): its own pool is rpool
         # too, so load makes the target's under another name until close,
         # and this script imports the source's and target's as ht1src.
-        PLAT=illumos RG=omnios60 DISK= RAWSFX=
+        PLAT=illumos RG=omnios60 DISK= RAWSFX= ATTR_KINDS=(acl xattr dos link)
         GPATH=/usr/gnu/bin:/usr/sbin:/usr/bin:/sbin:/opt/ooce/bin
         # Settled: nothing in transition (*) and nothing enabled still
         # offline, waiting on its dependencies (a first boot's NWAM can hold
         # milestone/network and autofs back well after SSH answers), or 120 s.
-        BOOTSTATE='i=0; while svcs -H -o state | grep -q -e "\*" -e "^offline" && [ $i -lt 60 ]; do sleep 2; i=$((i + 1)); done; svcs -H -o state,fmri | awk "\$1 != \"online\" && \$1 != \"disabled\" {print \"down \" \$2}" | sort'
+        BOOTSTATE='i=0; while svcs -H -o state | grep -q -e "\*" -e "^offline" && [ $i -lt 60 ]; do sleep 2; i=$((i + 1)); done; l=$(svcs -H -o state,fmri) && [ -n "$l" ] || { echo "svcs lists no service"; exit 1; }; printf "%s\n" "$l" | awk "\$1 != \"online\" && \$1 != \"disabled\" {print \"down \" \$2}" | sort'
         # bootadm update-archive writes in /etc (system.d, versions) and
         # the root directory; the load log goes in /var/log/bko-holt.  Where
         # the source's archive was out of date (omnios58-mirror's: its own
@@ -198,9 +263,20 @@ case $G in
         # same content: only its metadata line may differ).
         EXTRA_BOOT_RE='/(etc/zfs/zpool\.cache|platform/i86pc(/amd64)?/boot_archive(\.hash)?|platform/i86pc(/amd64)?(/archive_cache(/.*)?)?|boot(/solaris(/filestat\.ramdisk|/timestamp\.cache)?)?|var/log(/bko-holt(/load\.log)?)?|etc/zfs|etc/system\.d|etc/versions|etc/svc)$|^(missing|extra): d [0-9]+ [0-9]+ [0-9]+ [0-9.]+ \.$|^(missing|extra): f [0-9]+ [0-9]+ [0-9]+ [0-9]+ [0-9.]+  \./etc/svc/repository\.db$' ;;
     haiku*)
-        PLAT=haiku RG=haiku6 DISK= RAWSFX= GUSER=user
+        PLAT=haiku RG=haiku6 DISK= RAWSFX= GUSER=user ATTR_KINDS=(attr)
         GPATH=/bin:/boot/system/bin:/boot/system/non-packaged/bin
-        BOOTSTATE='echo haiku'
+        # launch_daemon's enabled services that aren't running, and "up TEAM"
+        # for the servers, sshd, the Deskbar and the Tracker: a desktop that
+        # doesn't come up has neither of those two.  Settled: the same three
+        # times, 5 s apart, with both in it, or 120 s (15 readings over 3 boots
+        # of haiku6 were one and the same, from the first SSH answer on).  Not
+        # the services an application starts on demand (their launch_roster
+        # info's event is "or [demand]"; notify(1) starts the first).
+        BOOTSTATE='E=$(printf "\033"); D="notification_server|midi_server|print_server"
+S() { launch_roster list | sed "s/$E\[[0-9;]*m//g" | awk "\$2 == \"service\" && \$4 == \"yes\" && \$3 != \"running\" {print \"down \" \$1}" | grep -vE "haiku-($D)|be-psrv"
+ps | sed -nE "s/( +[0-9]+){4} *\$//; /servers\/($D)/d; s/^\/boot\/system\/(servers\/|Deskbar|Tracker|bin\/sshd )/up &/p"; }
+launch_roster list | grep -q running || { echo "launch_roster lists no service running"; exit 1; }
+i=0; c=0; n=$(S); while [ $c -lt 2 ] && [ $i -lt 24 ]; do i=$((i + 1)); c=$((c + 1)); o=$n; sleep 5; n=$(S); [ "$n" = "$o" ] && [ "$(echo "$n" | grep -c -e "^up .*/Deskbar" -e "^up .*/Tracker")" = 2 ] || c=0; done; printf "%s\n" "$n" | sort'
         # The boot stage's log goes in system/var/log there (/var is it).
         EXTRA_BOOT_RE='\./system/var/log(/bko-holt(/.*)?)?$' ;;
     *) echo "ht1-bsd: no rescuer for $G yet" >&2; exit 2 ;;
@@ -247,6 +323,19 @@ if ((IMG)); then
         { echo "ht1-bsd: +img: img-boot.d/$PLAT.json doesn't read as JSON" >&2; exit 2; }
     export HT_RUSTIC=$IMG_PIN/rustic-bko HT_HOLT=$IMG_PIN/bko-holt
 fi
+# t2-only: rescue
+# (Its bko-rescue and bko-holt, as ht1.sh's: HT_RESCUE_BIN's and HT_RESCUE_HOLT's files; in a
+# Test2 run rescue-bin's and HT_HOLT_BIN's; else the pin's.  ht_holt_pick, below, then takes
+# the same bko-holt for the dumps.)
+if [[ -n $RESCUE ]]; then
+    if [[ -n ${T2_CELLS:-} ]]; then
+        export HT_RESCUE_BIN=${HT_RESCUE_BIN:-$W/rescue-bin/$PLAT/bko-rescue}
+        [[ -f $HT_RESCUE_BIN && -x $HT_RESCUE_BIN ]] || { echo "ht1-bsd: HT_RESCUE_BIN: no executable $HT_RESCUE_BIN" >&2; exit 2; }
+    fi
+    if [[ -n ${HT_RESCUE_HOLT:-} ]]; then export HT_HOLT=$HT_RESCUE_HOLT
+    elif [[ -n ${T2_CELLS:-} ]]; then unset HT_HOLT; ht_holt_pick "$PLAT"; export HT_RESCUE_HOLT=$HOLT; fi
+fi
+# t2-only-end
 # The pin as this run took it: the image's and the binaries' size, mtime and
 # inode, and rescuer.img.sha256's hash (what the row is keyed to).  A re-pin
 # renames over them; the rebuild checks the pin is still this one, else it
@@ -659,6 +748,42 @@ json.dump(d, open(sys.argv[2], "w")); print("espfmt: %d ESP image(s) left out of
     }
 fi
 # t2-only-end
+# ask KEY SCRIPT OUT [ERR]: SCRIPT, which only reads, run by the guest's sh, its
+# output into OUT (its stderr too, or into ERR), known to be whole: the guest
+# says "HT1-END STATUS" after it, so an answer without that last line was cut
+# half way or never came (ssh's 255, timeout's 124, a guest gone), whatever it
+# holds, and is asked for again, 3 times in all, as ht_status_read does.
+# 0: OUT is the whole answer, that line taken off, and ASK_RC the script's own
+# status, for the caller to judge.  1: no whole answer (ASK_WHY), the
+# harness's problem: OUT is left empty, for what a cut one holds proves nothing.
+ASK_RC="" ASK_WHY=""
+ask() {
+    local akey=$1 out=$3 err=${4:-} i rc script
+    # (In a subshell, for a script that exits; its stdin isn't sh's own, which holds the rest of this.
+    # Without an ERR the guest itself puts stderr in with the output: ssh brings the two each on a
+    # channel of its own, so a tool's last message could come after the end's line.)
+    script="$([[ -n $err ]] || echo 'exec 2>&1')
+(
+$2
+) < /dev/null
+printf '\\nHT1-END %s\\n' \$?"
+    ASK_RC="" ASK_WHY=""
+    for i in 1 2 3; do
+        [[ $i == 1 ]] || { echo "ht1-bsd: no whole answer for ${out##*/} (ssh exit $rc), try $i of 3" >&2; sleep 3; }
+        sshk "$akey" "$script" > "$out.part" 2> "${err:-$out.ssh}"; rc=$?
+        ASK_RC=$(tail -n 1 "$out.part" | tr -d '\r' | sed -n 's/^HT1-END \([0-9][0-9]*\)$/\1/p')
+        [[ -n $ASK_RC ]] || continue
+        # (Less the newline printf put before it: a line of its own after a whole last line.  What
+        # sshd or the login shell had to say, on ssh's stderr all the same, goes first.)
+        { [[ -n $err ]] || cat "$out.ssh"
+          LC_ALL=C awk 'NR > 2 { print b } { b = a; a = $0 } END { if (NR > 1 && b != "") print b }' "$out.part"; } > "$out"
+        rm -f "$out.part" "$out.ssh"
+        return 0
+    done
+    ASK_WHY="no whole answer from the guest in 3 tries (ssh exit $rc, $(grep -c . "$out.part") lines, cut)"
+    rm -f "$out.part" "$out.ssh"; : > "$out"
+    return 1
+}
 # edges_read KEY CMD FILE WANT: the disks' first and last MiB (CMD, which only
 # reads) into FILE, WANT lines, one a disk.  sshk waits SSH_CTO seconds for the
 # sshd to answer, and on a loaded host a slow one answers nothing at all, so an
@@ -709,16 +834,167 @@ vm_up() { local image=$1 log=$2; shift 2
     fi
     setsid -f "$T/vm-run" --serial-log "$log" "$@" "$image" </dev/null >"$log.vm-run" 2>&1 {HT_FD1}>&- {HT_FD2}>&-
 }
-# vm_wait KEY [LOG]: 0 sshd answers, 1 it didn't in ~26 minutes, 2 (with
-# LOG, the VM's console) its kernel panicked first (log_panicked).
+# img_dead LOG: img-boot.py's line when bko-rescue's screen never came up on
+# the image's console: it starts no sshd then (as ht1.sh's).
+img_dead() {
+    grep -a '^img-boot: console-rescue FAIL: ' "$1.vm-run" 2>/dev/null | head -n 1
+}
+# vm_wait KEY [LOG]: 0 sshd answers, 1 it didn't in ~26 minutes (or, with
+# LOG, the VM's console, never will: img_dead), 2 its kernel panicked first
+# (log_panicked).
 vm_wait() { local key=$1 log=${2:-}
     for _ in $(seq 120); do
         TMO=8 sshk "$key" true 2>/dev/null && return 0
         [[ -n $log ]] && log_panicked "$log" && return 2
+        [[ -z $log || -z $(img_dead "$log") ]] || return 1
         sleep 5
     done
     return 1
 }
+# t2-only: bootunread
+# bootunread_py MODE SRC [FROM PART OUT]: the dump SRC's one freebsd-boot partition.
+# dev: "DEV DISK-INDEX NUMBER" (its disk's place in storage.disks, the order the rescuer
+# attaches the targets in).  layout: OUT is SRC with that partition's boot_code
+# FROM's PART's, as it is there (none there: none here), and a line saying what it is.
+bootunread_py() {
+    python3 -I - "$@" <<'PY'
+import copy, hashlib, json, sys
+FREEBSD_BOOT = "83bd6b9d-7f41-11dc-be0b-001560b84f0f"
+mode, src = sys.argv[1], sys.argv[2]
+try:
+    d = json.load(open(src))
+    found = [(i, p) for i, disk in enumerate(d["storage"]["disks"]) for p in disk.get("partitions") or []
+             if str(p.get("type") or "").lower() == FREEBSD_BOOT]
+except (OSError, ValueError, KeyError, TypeError) as e:
+    sys.exit("bootunread: %s can't be read: %s" % (src, e))
+if len(found) != 1:
+    sys.exit("bootunread: the dump has %d freebsd-boot partitions (%s), want one" % (len(found), ", ".join(str(p.get("name")) for _, p in found) or "none"))
+i, part = found[0]
+if mode == "dev":
+    print(part.get("name"), i, part.get("number"))
+    sys.exit(0)
+frm, name, out = sys.argv[3:6]
+try:
+    raw = open(frm, "rb").read()
+    f = json.loads(raw)
+    there = [p for disk in f["storage"]["disks"] for p in disk.get("partitions") or [] if p.get("name") == name]
+except (OSError, ValueError, KeyError, TypeError) as e:
+    sys.exit("bootunread: %s can't be read: %s" % (frm, e))
+if len(there) != 1:
+    sys.exit("bootunread: %s has %d partitions named %s, want one" % (frm, len(there), name))
+bc = there[0].get("boot_code")
+if bc is None:
+    part.pop("boot_code", None)
+    said = "none"
+else:
+    part["boot_code"] = copy.deepcopy(bc)
+    b64 = bc.get("image_b64") if isinstance(bc, dict) else None
+    said = "kind %s, %s%s" % (bc.get("kind") if isinstance(bc, dict) else bc,
+                              "an image of %d base64 characters" % len(b64) if b64 else "no image",
+                              ", error %s" % json.dumps(bc.get("error")) if isinstance(bc, dict) and bc.get("error") else "")
+json.dump(d, open(out, "w"))
+print("note: bootunread: the load's layout.json (dumps/%s) has %s's boot_code from %s's %s (sha256 %s): %s"
+      % (out.rsplit("/", 1)[-1], part.get("name"), frm, name, hashlib.sha256(raw).hexdigest()[:12], said))
+PY
+}
+# BU_DEV, BU_DISKI and BU_NUM: the source's freebsd-boot partition, its disk's place and
+# its number.  Exit 1, a FAIL said, when the dump has none or more than one.
+BU_DISKI="" BU_NUM=""
+bootunread_dev() {
+    local out
+    if ! out=$(bootunread_py dev "$R/dumps/src.json" 2>&1); then bad "${out##*$'\n'}"; return 1; fi
+    read -r BU_DEV BU_DISKI BU_NUM <<<"$out"
+}
+# (The load's layout.json is src-bootunread.json, made at each put; src.json stays the
+# source's, for judge.py.)  With base, the restored disk's boot is waited for
+# HT_BOOTUNREAD_WAIT polls, not 120: with the boot code BASE wrote it may never start.
+if [[ -n $BOOTUNREAD ]]; then
+    eval "put_plain() $(declare -f put | tail -n +2)"
+    put() {
+        local f=$2 out
+        if [[ $f == "$R/dumps/src.json" && $3 == */layout.json ]]; then
+            f=$R/dumps/src-bootunread.json
+            rm -f "$f"
+            if ! out=$(bootunread_py layout "$2" "$HT_BOOTUNREAD_FROM" "$BU_PART" "$f" 2>&1); then
+                bad "${out##*$'\n'}"; return 1
+            fi
+            say "$out"
+        fi
+        put_plain "$1" "$f" "$3"
+    }
+fi
+if [[ $BOOTUNREAD == base ]]; then
+    eval "vm_wait_plain() $(declare -f vm_wait | tail -n +2)"
+    vm_wait() {
+        [[ ${2:-} == "$R/logs/restored-serial.log" ]] || { vm_wait_plain "$@"; return; }
+        local i
+        for ((i = 0; i < ${HT_BOOTUNREAD_WAIT:-24}; i++)); do
+            TMO=8 sshk "$1" true 2>/dev/null && return 0
+            log_panicked "$2" && return 2
+            sleep 5
+        done
+        return 1
+    }
+fi
+# fix: load's plan without --accept-empty (ARGS: the maps and key files), before anything
+# is written, with --json: exit 4, and its one problem boot_area_missing for BU_DEV, what
+# boot_code, why unread (logs/rebuild-bootunread.json).  Exit 1, a FAIL said, else.
+bootunread_refusal() {  # ARG...
+    local f=$R/logs/rebuild-bootunread.json rc why
+    TMO=600 sshk "$rkey" "echo started >&2; $RHOLT load $RH/layout.json $* --json" > "$f" 2> "${f%.json}.err"
+    rc=$?
+    if ! grep -qx started "${f%.json}.err" || [[ $rc == 255 || $rc == 124 ]]; then
+        harness "load without --accept-empty $BU_DEV: ssh got no answer (exit $rc; logs/rebuild-bootunread.err)"; return 1
+    fi
+    if why=$(python3 -I - "$f" "$rc" "$BU_DEV" 2>&1 <<'PY'
+import json, sys
+f, rc, dev = sys.argv[1:4]
+if rc != "4":
+    sys.exit("exit %s, want 4" % rc)
+try:
+    p = json.load(open(f)).get("problems") or []
+except (OSError, ValueError, AttributeError) as e:
+    sys.exit("its --json output can't be read: %s" % e)
+want = {"code": "boot_area_missing", "dev": dev, "what": "boot_code", "why": "unread"}
+if len(p) != 1 or any(p[0].get(k) != v for k, v in want.items()):
+    sys.exit("want boot_area_missing for %s alone (what boot_code, why unread): %s" % (dev, json.dumps(p)[:600]))
+PY
+    ); then
+        ok "load without --accept-empty $BU_DEV refuses (exit 4): boot_area_missing for $BU_DEV (what boot_code, why unread), and no other problem"
+    else
+        bad "load without --accept-empty $BU_DEV: $(tail -n 1 <<<"$why") (logs/rebuild-bootunread.json)"; return 1
+    fi
+}
+# After close: is the freebsd-boot partition all zeros on the new disk (base: a note of
+# what BASE wrote there; fix: --accept-empty must have left it so)?  Then (fix) the
+# plan's note's `gpart bootcode -p /boot/FILE -i N DISK` line, DISK the new disk, run in
+# the rescuer as printed (logs/rebuild-bootunread-again.txt).
+bootunread_again() {
+    local tgt=${RN[BU_DISKI + 1]} dev line rc out=$R/logs/rebuild-bootunread-again.txt
+    dev=/dev/${tgt}p$BU_NUM
+    sshk "$rkey" "test -c $dev || exit 3; n=\$(dd if=$dev bs=64k 2>/dev/null | wc -c); [ \$((n)) -gt 0 ] || exit 3; dd if=$dev bs=64k 2>/dev/null | od -An -v | tr -d ' 0\n' | grep -q ." >/dev/null 2>&1
+    rc=$?
+    case $BOOTUNREAD:$rc in
+        base:0) say "note: bootunread: $BU_DEV on the new disk ($dev) holds what BASE wrote: not all zeros" ;;
+        base:1) say "note: bootunread: $BU_DEV on the new disk ($dev) is all zeros: BASE wrote nothing there" ;;
+        fix:0) bad "bootunread: $BU_DEV on the new disk ($dev) was written, though --accept-empty $BU_DEV leaves it empty" ;;
+        fix:1) ok "bootunread: $BU_DEV on the new disk ($dev) is all zeros, as --accept-empty $BU_DEV leaves it" ;;
+        *) harness "bootunread: $dev on the new disk couldn't be read (exit $rc)" ;;
+    esac
+    [[ $BOOTUNREAD == fix ]] || return 0
+    line=$(cat "$R"/logs/rebuild-*.out "$R"/logs/rebuild-*.err 2>/dev/null | grep -F -- "--accept-empty: " |
+        grep -oE 'gpart bootcode -p /boot/[A-Za-z0-9_.-]+ -i [0-9]+ DISK' | sort -u)
+    if [[ -z $line || $line == *$'\n'* ]]; then
+        bad "bootunread: load's --accept-empty note for $BU_DEV gives $( [[ -z $line ]] && echo "no gpart bootcode line" || echo "more than one: ${line//$'\n'/; }") (logs/rebuild-*.out, .err)"; return 1
+    fi
+    line="${line% DISK} $tgt"
+    if TMO=120 sshk "$rkey" "$line" > "$out" 2>&1; then
+        ok "bootunread: the note's line run in the rescuer, DISK the new disk: $line ($(tail -n 1 "$out"))"
+    else
+        bad "bootunread: the note's line in the rescuer: $line: $(tail -n 1 "$out")"
+    fi
+}
+# t2-only-end
 # 0: the console at LOG has a kernel's panic line: "panic: " at a line's
 # start (FreeBSD, OpenBSD, DragonFly; NetBSD's after its "[ 2.36] "
 # timestamp), illumos' "panic[cpu1]/thread=ADDR: ".  Not "ddb.onpanic: "
@@ -1304,13 +1580,161 @@ PY
 # The tree at DIR listed, for comparing a restore with its source: mtree's
 # spec where there's mtree (sockets left out: no archiver keeps them;
 # mtree -c continues long entries with a backslash, joined first), else
-# (Haiku) GNU find's listing and every file's SHA-256.
+# (Haiku) GNU find's listing and every file's SHA-256.  A tool that failed
+# before the pipe's end, whose status the pipe hides, says so in a line
+# "HT1-LIST-ERR ..." (list_err): such a listing isn't one of the whole tree.
+# What neither shows (list_attrs) is in the same listing, in lines of its own,
+# "# HT1 KIND<TAB>PATH<TAB>VALUE", comments to mtree.
 list_tree() { # DIR
     if [[ $PLAT == haiku || $PLAT == illumos ]]; then
-        echo "cd $1 && { find . ! -type d ! -type s -printf '%y %m %U %G %s %T@ %l %p\n'; find . -type d -printf '%y %m %U %G %T@ %p\n'; find . -type f -exec sha256sum {} +; } | LC_ALL=C sort"
+        echo "cd $1 && { find . ! -type d ! -type s -printf '%y %m %U %G %s %T@ %l %p\n' || e=1; find . -type d -printf '%y %m %U %G %T@ %p\n' || e=1; find . -type f -exec sha256sum {} + || e=1; [ -z \"\$e\" ] || echo 'HT1-LIST-ERR find or sha256sum failed'; $(list_attrs .)
+} | LC_ALL=C sort"
     else
-        echo "cd $1 && mtree -c -k $MTREE_KEYS -p $1 | awk '{ l = l \$0 } /\\\\\$/ { sub(/\\\\\$/, \"\", l); next } { if (l !~ / type=socket( |\$)/) print l; l = \"\" }'"
+        echo "cd $1 && { mtree -c -k $MTREE_KEYS -p $1 || printf '\\nHT1-LIST-ERR mtree -c: exit %s\\n' \$?; } | awk '{ l = l \$0 } /\\\\\$/ { sub(/\\\\\$/, \"\", l); next } { if (l !~ / type=socket( |\$)/) print l; l = \"\" }'
+$(list_attrs .)"
     fi
+}
+# list_attrs DIR: a script that lists what list_tree's tools can't show of the
+# tree at DIR, by the system's own tools:
+#   FreeBSD    acl (getfacl, of the entries find -acl names), user and system
+#              (the extended attributes of both namespaces, CRC and size)
+#   AlpineBSD  user and system, by the rescuer's NetBSD tools
+#   illumos    acl (ls -V), xattr (a named attribute's mode, owner, CRC and
+#              size), dos (ls -/: the system attributes, where they aren't a
+#              new entry's, archive and av_modified), link (the first name of the same file)
+#   Haiku      attr (attrs.py's type, size and hash; BFS has no hard links)
+# Nothing for the others: README, "Systems other than Linux".
+list_attrs() { # DIR
+    case $PLAT:$G in
+        freebsd:*|netbsd:alpinebsd*) cat <<EOF
+cd $1 && {
+A() { find . -fstype msdos$([[ $PLAT == freebsd ]] && echo fs) -prune -o "\$@"; }
+$([[ $PLAT != freebsd ]] || cat <<'EOF2'
+{ A -acl -exec getfacl -hn {} + || echo "HT1-LIST-ERR getfacl"; } | awk '
+/^HT1-LIST-ERR / { print; next }
+/^# file: / { if (p != "") print "# HT1 acl\t" p "\t" v; p = substr($0, 9); v = ""; next }
+/^#/ { next }
+NF { gsub(/[ \t]+/, ""); v = v (v == "" ? "" : ",") $0 }
+END { if (p != "") print "# HT1 acl\t" p "\t" v }'
+EOF2
+)
+EOF
+            cat <<'EOF'
+for ns in user system; do
+    { A \( -type f -o -type d -o -type l \) -exec lsextattr -h $ns {} + || echo "HT1-LIST-ERR lsextattr $ns"; } |
+        awk -F '\t' -v ns=$ns '/^HT1-LIST-ERR / { print; next } { for (i = 2; i <= NF; i++) if ($i != "") print ns "\t" $1 "\t" $i }'
+done | while IFS="$(printf '\t')" read -r ns p a; do
+    case $ns in HT1-LIST-ERR*) echo "$ns"; continue ;; esac
+    v=$(getextattr -h -q -x "$ns" "$a" "$p") || { echo "HT1-LIST-ERR getextattr $ns $a $p"; continue; }
+    printf '# HT1 %s\t%s\t%s %s\n' "$ns" "$p" "$a" "$(printf '%s' "$v" | cksum)"
+done
+} | LC_ALL=C sort
+EOF
+            ;;
+        illumos:*) echo "cd $1 && {"; cat <<'EOF'
+/usr/bin/find . -acl -print > /tmp/ht1-acl.$$ || echo "HT1-LIST-ERR find -acl"
+while IFS= read -r p; do
+    v=$(/usr/bin/ls -dV "$p") || { echo "HT1-LIST-ERR ls -V $p"; continue; }
+    printf '# HT1 acl\t%s\t%s\n' "$p" "$(printf '%s\n' "$v" | awk 'NR > 1 { gsub(/[ \t]+/, ""); v = v (v == "" ? "" : ",") $0 } END { print v }')"
+done < /tmp/ht1-acl.$$
+/usr/bin/find . -xattr -print > /tmp/ht1-xattr.$$ || echo "HT1-LIST-ERR find -xattr"
+while IFS= read -r p; do
+    v=$(runat "$p" 'for a in * .[!.]*; do case $a in SUNWattr_r[ow]) continue ;; esac; [ -f "$a" ] || continue; set -- $(/usr/bin/ls -ln "$a"); echo "$a $1 $3 $4 $(/usr/bin/cksum < "$a")"; done' < /dev/null) || { echo "HT1-LIST-ERR runat $p"; continue; }
+    [ -z "$v" ] || printf '%s\n' "$v" | while IFS= read -r a; do printf '# HT1 xattr\t%s\t%s\n' "$p" "$a"; done
+done < /tmp/ht1-xattr.$$
+rm -f /tmp/ht1-acl.$$ /tmp/ht1-xattr.$$
+{ /usr/bin/find . \( -type f -o -type d \) -exec env LC_ALL=C /usr/bin/ls -d/c {} + || echo "HT1-LIST-ERR ls -/"; } | awk '
+/^HT1-LIST-ERR / { print; next }
+/^[ \t]+\{.*\}$/ { gsub(/[ \t]+/, ""); if ($0 != "{A------m----}" && $0 != "{}") print "# HT1 dos\t" p "\t" $0; next }
+{ p = $0; sub(/^[^ ]+ +[0-9]+ +[^ ]+ +[^ ]+ +[0-9]+ +[A-Z][a-z][a-z] +[0-9]+ +[0-9:]+ /, "", p) }'
+{ find . ! -type d -links +1 -printf '%p\t%D:%i\n' || echo "HT1-LIST-ERR find -links"; } | LC_ALL=C sort | awk -F '\t' '
+/^HT1-LIST-ERR / { print; next }
+$2 in f { print "# HT1 link\t" $1 "\t" f[$2]; next } { f[$2] = $1 }'
+} | LC_ALL=C sort
+EOF
+            ;;
+        haiku:*) echo "export PYTHONIOENCODING=utf-8:surrogateescape; cd $1 && { python3 - dump . <<'HT1PY' || echo 'HT1-LIST-ERR attrs.py'"
+            cat "$T/haiku/attrs.py"; cat <<'EOF'
+HT1PY
+} | python3 -c '
+import json, sys
+for l in sys.stdin:
+    if l.startswith("HT1-LIST-ERR"):
+        print(l, end=""); continue
+    e = json.loads(l)
+    for n, v in (e["attrs"] or {}).items():   # (null: a FIFO, which BFS gives none)
+        print("# HT1 attr", e["path"], " ".join([n] + [str(x) for x in v]), sep="\t")
+'
+EOF
+            ;;
+    esac
+}
+# attrs_plant_sh: a script for the running source that makes ht1-attrs in
+# root's home, with a file of each kind of list_attrs in it (a stock system
+# has next to none, so an empty list would say nothing), and says "HT1-PLANTED
+# KIND" for each, or "HT1-NONE KIND: WHY" for one the root can't hold.
+attrs_plant_sh() {
+    case $PLAT:$G in
+        freebsd:*) cat <<'EOF'
+rm -rf /root/ht1-attrs; mkdir /root/ht1-attrs && cd /root/ht1-attrs || exit 1
+for f in acl user system; do echo "ht1 $f" > $f || exit 1; done
+setextattr user ht1.user "ht1 planted" user && echo "HT1-PLANTED user"
+setextattr system ht1.system "ht1 planted" system && echo "HT1-PLANTED system"
+if e=$(setfacl -m u:1:rw:allow acl 2>&1); then echo "HT1-PLANTED acl"
+elif df -T . | grep -q " ufs " && tunefs -p "$(df . | awk 'NR == 2 { print $1 }')" 2>&1 | grep -c "ACLs.*disabled" | grep -qx 2; then echo "HT1-NONE acl: a UFS with neither kind of ACLs on (tunefs -a, -N)"
+else echo "$e"; fi
+EOF
+            ;;
+        netbsd:alpinebsd*) cat <<'EOF'
+rm -rf root/ht1-attrs; mkdir root/ht1-attrs && cd root/ht1-attrs || exit 1
+for f in user system; do echo "ht1 $f" > $f && setextattr $f ht1.$f "ht1 planted" $f && echo "HT1-PLANTED $f"; done
+EOF
+            ;;
+        illumos:*) cat <<'EOF'
+rm -rf /root/ht1-attrs; mkdir /root/ht1-attrs && cd /root/ht1-attrs || exit 1
+for f in acl xattr dos link; do echo "ht1 $f" > $f || exit 1; done
+/usr/bin/chmod A+user:daemon:read_data/write_data:allow acl && echo "HT1-PLANTED acl"
+runat xattr 'echo "ht1 planted" > ht1.xattr' && echo "HT1-PLANTED xattr"
+/usr/bin/chmod S+cHS dos && echo "HT1-PLANTED dos"
+ln link link2 && echo "HT1-PLANTED link"
+EOF
+            ;;
+        haiku:*) cat <<'EOF'
+rm -rf /boot/home/ht1-attrs; mkdir /boot/home/ht1-attrs && cd /boot/home/ht1-attrs || exit 1
+echo "ht1 attr" > attr && addattr -t string ht1:attr "ht1 planted" attr && addattr -t int32 ht1:int 42 attr && echo "HT1-PLANTED attr"
+EOF
+            ;;
+    esac
+}
+# attrs_planted FILE [KEY SCRIPT]: SCRIPT (attrs_plant_sh's) run by KEY, what it
+# says into FILE; then whether FILE has every one of ATTR_KINDS, planted or
+# said to be none.
+attrs_planted() {
+    local out=$1 k miss=()
+    [[ -z ${2:-} ]] || ask "$2" "$3" "$out" || { harness "attributes: not planted in the source: $ASK_WHY"; rm -f "$out"; return 1; }
+    for k in "${ATTR_KINDS[@]}"; do grep -qE "^HT1-(PLANTED $k$|NONE $k: )" "$out" 2>/dev/null || miss+=("$k"); done
+    ((${#miss[@]})) || return 0
+    harness "attributes: no ${miss[*]} planted in the source: $([[ -f $out ]] && grep -v '^HT1-' "$out" | tail -n 1 || echo "logs/${out##*/} isn't there: run the source phase")"
+    return 1
+}
+# AlpineBSD has none of NetBSD's tools: its attributes are planted in the
+# backup's rescuer, in the source mounted read-write by backup-mount.sh's own
+# lines (unmounted before each try, and after it).
+attrs_plant_resc() {
+    [[ $G == alpinebsd* ]] || return 0
+    local um; um=$(umount_script "$R/dumps/src.json" /mnt/src)
+    attrs_planted "$R/logs/source-attrs.txt" "$rkey" "$um
+( $(sed 's/; mount -r -t /; mount -t /' "$R/logs/backup-mount.sh")
+cd /mnt/src
+$(attrs_plant_sh) )
+$um"
+}
+# list_err LISTING ERR: what the listing's own tools said went wrong; 1: nothing did.
+list_err() {
+    local e; e=$(grep -m 1 '^HT1-LIST-ERR ' "$1" 2>/dev/null) || return 1
+    e=${e#HT1-LIST-ERR }
+    [[ ! -s $2 ]] || e+=": $(tail -n 1 "$2")"
+    echo "$e"
 }
 # illumos: list_tree's listing of DIR into OUT (its stderr into ERR) under a
 # watchdog, not one ssh session that waits up to an hour.  On
@@ -1494,6 +1918,53 @@ rescuer_fma() { # KEY
         say "note: the rescuer's fault manager diagnosed a ZFS fault during the rebuild ($ids): a vdev of the new pool it retired comes back DEGRADED (HT1-RESCUERFMA; logs/rescuer-serial.log, logs/rebuild-fma.txt)"
 }
 
+# The source's boot state and health (gkey, the running source).  One that
+# couldn't be read leaves no file: the verify's has nothing to go by, and
+# neither that nor this is the restore's fault.
+source_state() {
+    if ! ask "$gkey" "$BOOTSTATE" "$R/logs/source-bootstate.txt"; then
+        harness "boot state: the source's: $ASK_WHY"; rm -f "$R/logs/source-bootstate.txt"
+    elif ((ASK_RC != 0)); then
+        harness "boot state: the source's: exit $ASK_RC: $(tail -n 1 "$R/logs/source-bootstate.txt")"; rm -f "$R/logs/source-bootstate.txt"
+    fi
+    if ask "$gkey" "$HEALTH" "$R/logs/source-health.txt"; then
+        # (No load has run on it.)
+        grep -v 'load.log missing' "$R/logs/source-health.txt" > "$R/logs/source-health.t"; mv "$R/logs/source-health.t" "$R/logs/source-health.txt"
+    else
+        harness "health: the source's: $ASK_WHY"; rm -f "$R/logs/source-health.txt"
+    fi
+}
+# The restored system's (gkey, booted by itself), as the source's.
+restored_state() {
+    if ! ask "$gkey" "$BOOTSTATE" "$R/logs/restored-bootstate.txt"; then
+        harness "boot state: the restored system's: $ASK_WHY"
+    elif ((ASK_RC != 0)); then
+        bad "boot state: the restored system's: exit $ASK_RC: $(tail -n 1 "$R/logs/restored-bootstate.txt")"
+    elif [[ ! -f $R/logs/source-bootstate.txt ]]; then
+        harness "boot state: not compared: the source's was never read"
+    elif diff -q "$R/logs/source-bootstate.txt" "$R/logs/restored-bootstate.txt" >/dev/null; then
+        ok "boot state as the source's ($(grep -c '^down ' "$R/logs/restored-bootstate.txt") services down on both$(grep -q '^up ' "$R/logs/restored-bootstate.txt" && echo ", $(grep -c '^up ' "$R/logs/restored-bootstate.txt") teams up"))"
+    else
+        # (Haiku's are 20 lines on each side: the ones both have say nothing.)
+        bad "boot state: source $(grep -vxFf "$R/logs/restored-bootstate.txt" "$R/logs/source-bootstate.txt" | tr '\n' ' '), restored $(grep -vxFf "$R/logs/source-bootstate.txt" "$R/logs/restored-bootstate.txt" | tr '\n' ' ')"
+    fi
+    if ask "$gkey" "$HEALTH" "$R/logs/restored-health.txt"; then
+        # MISSING-TOOL: a check that never ran, a FAIL whatever the source said.
+        local newfails; newfails=$({ grep '^FAIL' "$R/logs/restored-health.txt" | grep -vxFf <(grep '^FAIL' "$R/logs/source-health.txt" 2>/dev/null); grep '^MISSING-TOOL' "$R/logs/restored-health.txt"; } || true)
+        if [[ -n $newfails && ! -f $R/logs/source-health.txt ]]; then
+            harness "health: the source's was never read, to say whether it had this too: $(tr '\n' ' ' <<<"$newfails")"
+        elif [[ -n $newfails ]]; then
+            bad "health: $(tr '\n' ' ' <<<"$newfails")"
+        elif grep -qx "load log kept" "$R/logs/restored-health.txt"; then   # (its last question)
+            ok "health: $(grep -v '^FAIL' "$R/logs/restored-health.txt" | tr '\n' ',' | sed 's/,$//; s/,/, /g')"
+        else
+            bad "health: the check ended early (exit $ASK_RC): $(tail -n 1 "$R/logs/restored-health.txt")"
+        fi
+    else
+        harness "health: the restored system's: $ASK_WHY"
+    fi
+}
+
 phase_source() {
     say "== source: $G"
     for ((i = 0; i < n; i++)); do
@@ -1503,12 +1974,14 @@ phase_source() {
     local wrc; vm_wait "$gkey" "$R/logs/source-serial.log"; wrc=$?
     ((wrc == 0)) || { bad "source boots ($(wait_why $wrc); logs/source-serial.log)"; vm_down "$gkey"; return; }
     ok "source boots"
-    sshk "$gkey" "$BOOTSTATE" > "$R/logs/source-bootstate.txt" 2>&1
-    sshk "$gkey" "$HEALTH" 2>&1 | grep -v 'bko-holt/load.log' > "$R/logs/source-health.txt"
+    source_state
+    # (AlpineBSD's: attrs_plant_resc.)
+    [[ $G == alpinebsd* ]] || ((${#ATTR_KINDS[@]} == 0)) || attrs_planted "$R/logs/source-attrs.txt" "$gkey" "$(attrs_plant_sh)"
     [[ $PLAT != illumos ]] || be_pend || { vm_down "$gkey"; return; }
     put "$gkey" "$HOLT" /tmp/bko-holt
     if sshk "$gkey" /tmp/bko-holt dump > "$R/dumps/src.json" 2> "$R/logs/source-dump.err"; then
         ok "dump on the live source"
+        [[ $PLAT != illumos ]] || be_dump_judge
     else
         bad "dump on the live source: $(tail -1 "$R/logs/source-dump.err")"
     fi
@@ -1519,6 +1992,9 @@ phase_source() {
     if [[ -s $R/dumps/src.json ]] && ! kwhy=$(geli_keys_take "$gkey" "$R/dumps/src.json"); then
         bad "the source's GELI key files for the rescuer: $kwhy"
     fi
+    # t2-only: redump
+    ((${#REDUMP_NAMES[@]} == 0)) || ht_redump "$gkey" /tmp put
+    # t2-only-end
     sshk "$gkey" "rm -f /tmp/bko-holt"
     vm_down "$gkey"
     [[ $PLAT != illumos ]] || be_boot_source
@@ -1562,6 +2038,7 @@ phase_backup() {
     [[ $PLAT != illumos ]] || be_holt_put "$rkey" || { harness "rescuer setup (bko-holt into the backup's rescuer, for its zfs-mount)"; vm_down "$rkey"; return; }
     mount_script "$R/dumps/src.json" 1 /mnt/src > "$R/logs/backup-mount.sh" 2>> "$R/logs/backup-mount.log" ||
         { bad "the mount script (logs/backup-mount.log)"; vm_down "$rkey"; return; }
+    attrs_plant_resc
     if shk "$rkey" < "$R/logs/backup-mount.sh" > "$R/logs/backup-mount.log" 2>&1; then
         ok "the source mounted read-only in the rescuer"
         grep '^HT1-POOL ' "$R/logs/backup-mount.log" | while read -r _ pn rest; do ok "the source's pool $pn imported from all its disks ($rest)"; done
@@ -1602,25 +2079,29 @@ phase_backup() {
         bad "rustic-bko backup (logs/backup.log)"
     fi
     # Sockets aren't backed up (neither archiver keeps them).  The listing
-    # only reads: an ssh that got no answer (255, nothing on either stream)
-    # is tried again, and an empty listing is never one (a tree has its
-    # root's line at least).
-    # (illumos: under list_tree_watched's watchdog.)
-    local lrc li
+    # only reads: one cut half way, or an ssh that got no answer, is tried
+    # again (ask) and then no FAIL of the backup, and an empty listing is
+    # never one (a tree has its root's line at least).  A listing that isn't
+    # whole is emptied: the verify compares with none.  Whatever the reason, it
+    # is the harness's failure, for nothing restored was looked at.
+    # (illumos: under list_tree_watched's watchdog, 255 its no answer.)
+    local lrc lerr
     LIST_WHY=""
     if [[ $PLAT == illumos ]]; then
         list_tree_watched "$rkey" /mnt/src "$R/src.listing" "$R/logs/fsmeta-src.log" "$R/logs/backup-list-stall.txt"; lrc=$?
+    elif TMO=3600 ask "$rkey" "$(list_tree /mnt/src)" "$R/src.listing" "$R/logs/fsmeta-src.log"; then
+        lrc=$ASK_RC
     else
-        for li in 1 2 3; do
-            [[ $li == 1 ]] || { echo "ht1-bsd: no answer listing the source's files (exit $lrc), try $li of 3" >&2; sleep 3; }
-            TMO=3600 sshk "$rkey" "$(list_tree /mnt/src)" > "$R/src.listing" 2> "$R/logs/fsmeta-src.log"; lrc=$?
-            [[ $lrc == 255 && ! -s $R/src.listing && ! -s $R/logs/fsmeta-src.log ]] || break
-        done
+        lrc=255 LIST_WHY=$ASK_WHY
     fi
-    if [[ $lrc != 0 ]]; then
-        bad "the listing of the source's files: exit $lrc${LIST_WHY:+, $LIST_WHY}$([[ -s $R/logs/fsmeta-src.log ]] && echo ": $(tail -1 "$R/logs/fsmeta-src.log")")"
+    if [[ $lrc == 255 ]]; then
+        harness "the listing of the source's files: $LIST_WHY"; : > "$R/src.listing"
+    elif lerr=$(list_err "$R/src.listing" "$R/logs/fsmeta-src.log"); then
+        harness "the listing of the source's files: $lerr"; : > "$R/src.listing"
+    elif [[ $lrc != 0 ]]; then
+        harness "the listing of the source's files: exit $lrc${LIST_WHY:+, $LIST_WHY}$([[ -s $R/logs/fsmeta-src.log ]] && echo ": $(tail -1 "$R/logs/fsmeta-src.log")")"; : > "$R/src.listing"
     elif [[ ! -s $R/src.listing ]]; then
-        bad "the listing of the source's files: empty (logs/fsmeta-src.log)"
+        harness "the listing of the source's files: empty (logs/fsmeta-src.log)"
     fi
     umount_script "$R/dumps/src.json" /mnt/src | shk "$rkey" >> "$R/logs/backup-mount.log" 2>&1
     [[ -z $geli$sr ]] || geli_key_rm "$rkey"
@@ -1749,9 +2230,6 @@ print(hosts[0])' "$R/logs/rescue-snaps.json" 2>>"$log")
 # contract of its own (ctrun).
 rescue_rebuild() {
     local isdecoy=$1 try=$2 con=/usr/local/lib/backotter/console rc pairs=() smap=() i why wrc
-    # (Until bko-rescue reaches Done: a return before it, a harness FAIL's, skips verify too,
-    # which would boot an empty disk.)
-    RESCUE_FAILED=1
     [[ -z $geli$sr ]] || { bad "HT_VARIANT=rescue: not built for GELI or softraid sources yet"; vm_down "$rkey"; return; }
     # (phase_rebuild's decoy test, which nothing but this runs: its strings(1) found no
     # label on NetBSD's image, rt14k, where tr's words do, rt14m.)
@@ -2034,12 +2512,18 @@ phase_rebuild() {
         qemu-img create -q -f qcow2 -b "$IMG_PIN/rescuer.img" -F raw "$R/img.qcow2" 16G
         ssh-keygen -q -t ed25519 -N '' -C ht1-img -f "$R/img-key" || { bad "rescuer setup (the rescue image: no key for the run)"; return; }
         # t2-only: rescue
-        [[ -z $RESCUE ]] || rescue_config || return
+        # (Until bko-rescue reaches Done: a return before it, a harness FAIL's, skips verify too,
+        # which would boot an empty disk.)
+        if [[ -n $RESCUE ]]; then RESCUE_FAILED=1; rescue_config || return; fi
         # t2-only-end
         IMG_BOOT=1 resc_up "$rkey" "$R/img.qcow2" "$R/logs/rescuer-serial.log" "${ifw[@]}" --memory 3072 "${s_decoy[@]}" "${all_dst[@]}" --disk "$R/decoy.qcow2" --disk "$try"
     else
         resc_up "$rkey" "$try" "$R/logs/rescuer-serial.log" "${rfw[@]}" --memory 3072 "${s_decoy[@]}" "${all_dst[@]}" --disk "$R/decoy.qcow2"
-    fi || { bad "rescuer boots"; vm_down "$rkey"; return; }
+    fi || { local why; why=$(img_dead "$R/logs/rescuer-serial.log"); bad "rescuer boots${why:+: $why}"
+        # (No sshd to power it off by: vm_down would wait 180 s for that.)
+        # shellcheck disable=SC2046  # PIDs
+        [[ -z $why ]] || kill $(ht_qemus "$R") 2>/dev/null
+        vm_down "$rkey"; return; }
     if ((IMG)); then
         # (After QEMU opened the image: the pin unchanged now means the
         # inode it booted is the one the run started with.)
@@ -2102,6 +2586,14 @@ phase_rebuild() {
         how+="; ${geli:+GELI}${sr:+softraid}: ${kf[*]}"
     fi
     ok "rescuer up$how"
+    # t2-only: bootunread
+    # (bu_kf: the key files without fix's --accept-empty, for its refusal below.)
+    local bu_kf=("${kf[@]}")
+    if [[ -n $BOOTUNREAD ]]; then
+        [[ -s $R/dumps/src-bootunread.json ]] && bootunread_dev || { vm_down "$rkey"; return; }
+        [[ $BOOTUNREAD != fix ]] || { kf+=(--accept-empty "$BU_DEV"); kf0+=(--accept-empty "$BU_DEV"); }
+    fi
+    # t2-only-end
     # t2-only: json
     [[ -z $JSON_RUN ]] || json_keys_put "$rkey" || { bad "rescuer setup (the password file into $JKEYS)"; vm_down "$rkey"; return; }
     # t2-only-end
@@ -2151,6 +2643,9 @@ phase_rebuild() {
             fi
         done
     fi
+    # t2-only: bootunread
+    if [[ $BOOTUNREAD == fix ]]; then bootunread_refusal "${map[@]}" "${bu_kf[@]}" || { kept_or_down; return; }; fi
+    # t2-only-end
     map+=("${kf[@]}")
     [[ $quick == 1 ]] || {
     load_step 0 dry-partition "${map[@]}" --only partition
@@ -2267,6 +2762,9 @@ phase_rebuild() {
             bad "the decoy changed (logs/edges-before.txt, edges-end.txt)"
         fi
     fi
+    # t2-only: bootunread
+    [[ -z $BOOTUNREAD ]] || bootunread_again
+    # t2-only-end
     sshk "$rkey" "cat /var/run/bko-holt/log/load.log" > "$R/logs/rebuild-load.log"
     rescuer_fma "$rkey"
     # A rebuild that failed keeps the rescuer's sshd log: the overlay it
@@ -2359,8 +2857,86 @@ kept_or_down() {
     fi
 }
 
-# mtree's report, but for what the boot stage writes.
-BOOT_STAGE_RE='^(extra: |missing: )?(\./)?(var/log/bko-holt|var/log|boot/zfs/zpool\.cache|bootpool/boot/zfs/zpool\.cache|etc/zfs/zpool\.cache|boot/zfs|bootpool/boot/zfs|etc/zfs|\.sujournal)( |:|/|$)'
+# mtree's report, but for what the boot stage writes: these entries, not what
+# is below them (but for load's own log directory, all its own).
+BOOT_STAGE_RE='^(extra: |missing: )?(\./)?(var/log/bko-holt(/[^ ]*)?|var/log|boot/zfs/zpool\.cache|bootpool/boot/zfs/zpool\.cache|etc/zfs/zpool\.cache|boot/zfs|bootpool/boot/zfs|etc/zfs|\.sujournal)( |:|$)'
+
+# tree_compare: the restored tree, at /mnt/dst in the verify's rescuer, against
+# src.listing: what differs in logs/fsmeta-compare.txt, for the count by the
+# caller.  1: there is no whole comparison, and the run has said so: a FAIL
+# where the restored tree couldn't be read or a tool failed, the harness's
+# where the rescuer didn't answer or the source was never listed.  load's own
+# log is new in every restored tree, so a comparison that doesn't name it
+# compared nothing.
+tree_compare() {
+    local out=$R/logs/fsmeta-compare.txt rc e
+    : > "$out"
+    # (mtree -f on an empty spec reads the whole restored tree as one "extra: .".)
+    if [[ ! -s $R/src.listing ]]; then harness "mtree: not compared: no listing of the source's files (the backup's)"; return 1; fi
+    if e=$(list_err "$R/src.listing" "$R/logs/fsmeta-src.log"); then harness "mtree: not compared: the listing of the source's files isn't whole: $e"; return 1; fi
+    case $PLAT in
+        illumos|haiku)
+            if [[ $PLAT == illumos ]]; then
+                # (Under list_tree_watched's watchdog, its state of the rescuer in logs/verify-list-stall.txt.)
+                list_tree_watched "$rkey" /mnt/dst "$R/dst.listing" "$R/logs/fsmeta-dst.log" "$R/logs/verify-list-stall.txt"; rc=$?
+            elif TMO=3600 ask "$rkey" "$(list_tree /mnt/dst)" "$R/dst.listing" "$R/logs/fsmeta-dst.log"; then rc=$ASK_RC
+            else rc=255 LIST_WHY=$ASK_WHY; fi
+            if [[ $rc == 255 ]]; then harness "mtree: not compared: the listing of the restored files in the rescuer: $LIST_WHY"; return 1; fi
+            if [[ $rc == 124 || $rc == 125 ]]; then
+                bad "mtree: not compared: the listing of the restored files in the rescuer: $LIST_WHY"; return 1
+            fi
+            if e=$(list_err "$R/dst.listing" "$R/logs/fsmeta-dst.log") || [[ $rc != 0 || ! -s $R/dst.listing ]]; then
+                bad "mtree: not compared: the listing of the restored files in the rescuer: ${e:-exit $rc: $(tail -n 1 "$R/logs/fsmeta-dst.log")}"; return 1
+            fi
+            # (list_attrs' lines are attrs_compare's.)
+            diff <(grep -v '^# HT1 ' "$R/src.listing") <(grep -v '^# HT1 ' "$R/dst.listing") > "$out.diff"; rc=$?
+            sed -n 's/^< /missing: /p; s/^> /extra: /p' "$out.diff" > "$out"; rm -f "$out.diff"
+            ((rc <= 1)) || { harness "mtree: not compared: diff of the two listings: exit $rc"; return 1; }
+            ;;
+        *)
+            put "$rkey" "$R/src.listing" $RH/src.mtree || { harness "mtree: not compared: the source's listing into the rescuer: ssh exit $?"; return 1; }
+            TMO=3600 ask "$rkey" "cd /mnt/dst && mtree -f $RH/src.mtree -p /mnt/dst" "$out" || { harness "mtree: not compared: $ASK_WHY"; return 1; }
+            # (mtree's status: 0 nothing differs, 2 something does, 1 it gave up.  Its own
+            # message, unbuffered, can be before the last lines of its report.)
+            [[ $ASK_RC == [02] ]] || { e=$(grep '^mtree: ' "$out" | tail -n 1); bad "mtree: it didn't finish: exit $ASK_RC after $(grep -c . "$out") lines: ${e:-$(tail -n 1 "$out")}"; return 1; }
+            ;;
+    esac
+    grep -q 'var/log/bko-holt' "$out" || { bad "mtree: the comparison doesn't name load's own log (var/log/bko-holt), new in every restored tree: $(grep -c . "$out") lines"; return 1; }
+    [[ $PLAT != illumos ]] || be_tree_judge
+}
+
+# attrs_compare: list_attrs' lines of the restored tree at /mnt/dst against
+# the source's (after tree_compare, which listed illumos' and Haiku's): the
+# same entries with the same ACLs, extended attributes and links.  The planted
+# ones must be in the source's, so a listing that finds nothing is no PASS.
+attrs_compare() {
+    local src=$R/logs/attrs-src.txt dst=$R/logs/attrs-dst.txt out=$R/logs/attrs-compare.txt k e rc
+    ((${#ATTR_KINDS[@]})) || return 0
+    attrs_planted "$R/logs/source-attrs.txt" || return 0
+    grep '^# HT1 ' "$R/src.listing" > "$src"
+    for k in "${ATTR_KINDS[@]}"; do
+        grep -q "^HT1-NONE $k: " "$R/logs/source-attrs.txt" || grep -q "^# HT1 $k	[^	]*/ht1-attrs/" "$src" ||
+            { harness "attributes: the source's listing doesn't have the $k planted in it"; return 0; }
+    done
+    case $PLAT in
+        illumos|haiku) grep '^# HT1 ' "$R/dst.listing" > "$dst" ;;
+        *)
+            TMO=3600 ask "$rkey" "$(list_attrs /mnt/dst)" "$dst" "$R/logs/attrs-dst.log" ||
+                { harness "attributes: not compared: the restored ones' listing: $ASK_WHY"; return 0; }
+            if e=$(list_err "$dst" "$R/logs/attrs-dst.log") || [[ $ASK_RC != 0 ]]; then
+                bad "attributes: not compared: the restored ones' listing: ${e:-exit $ASK_RC}"; return 0
+            fi ;;
+    esac
+    diff "$src" "$dst" > "$out.diff"; rc=$?
+    sed -n 's/^< # HT1 /missing: /p; s/^> # HT1 /extra: /p' "$out.diff" | tr '\t' ' ' > "$out"; rm -f "$out.diff"
+    ((rc <= 1)) || { harness "attributes: not compared: diff of the two listings: exit $rc"; return 0; }
+    if [[ ! -s $out ]]; then
+        ok "attributes: the source's $(grep -c . "$src") are the restored tree's ($(sed 's/^# HT1 \([a-z]*\).*/\1/' "$src" | sort | uniq -c | awk '{ printf "%s%s %s", s, $1, $2; s = ", " }'))"
+        rm -f "$src" "$dst"   # (src.listing has them)
+    else
+        bad "attributes: $(grep -c . "$out") differences: $(head -n 5 "$out" | cut -c1-120 | tr '\n' ' ')"
+    fi
+}
 
 phase_verify() {
     # A rescuer HT_KEEP left up has the targets open.
@@ -2412,26 +2988,7 @@ phase_verify() {
                 grep '^HT1-POOL ' "$R/logs/verify-mount.log" | while read -r _ pn rest; do ok "the restored pool $pn imported from all its disks ($rest)"; done
                 grep '^HT1-SR ' "$R/logs/verify-mount.log" | while read -r _ vn rest; do ok "the restored softraid volume $vn attached with the passphrase load gave it ($rest)"; done
                 [[ $PLAT != illumos ]] || be_varrun_check restored "$R/logs/verify-mount.log"
-                if [[ ! -s $R/src.listing ]]; then
-                    # No listing of the source to compare with (the backup's FAIL
-                    # says why): mtree -f on an empty spec reads the whole
-                    # restored tree as one "extra: .".
-                    bad "mtree: not compared: no listing of the source's files (the backup's)"
-                elif [[ $PLAT == illumos ]] && { list_tree_watched "$rkey" /mnt/dst "$R/dst.listing" "$R/logs/fsmeta-dst.log" "$R/logs/verify-list-stall.txt"; [[ $? =~ ^(124|125|255)$ ]]; }; then
-                    # (illumos: list_tree_watched's watchdog, its state of the
-                    # rescuer in logs/verify-list-stall.txt.)
-                    bad "mtree: not compared: the listing of the restored files in the rescuer: $LIST_WHY"
-                else
-                    if [[ $PLAT == illumos ]]; then
-                        diff "$R/src.listing" "$R/dst.listing" | sed -n 's/^< /missing: /p; s/^> /extra: /p' > "$R/logs/fsmeta-compare.txt"
-                        be_tree_judge
-                    elif [[ $PLAT == haiku ]]; then
-                        TMO=3600 sshk "$rkey" "$(list_tree /mnt/dst)" > "$R/dst.listing" 2>/dev/null
-                        diff "$R/src.listing" "$R/dst.listing" | sed -n 's/^< /missing: /p; s/^> /extra: /p' > "$R/logs/fsmeta-compare.txt"
-                    else
-                        put "$rkey" "$R/src.listing" $RH/src.mtree
-                        TMO=3600 sshk "$rkey" "cd /mnt/dst && mtree -f $RH/src.mtree -p /mnt/dst" > "$R/logs/fsmeta-compare.txt" 2>&1
-                    fi
+                if tree_compare; then
                     local diffs; diffs=$(grep -vE "$BOOT_STAGE_RE" "$R/logs/fsmeta-compare.txt" | grep -vE "$boot_re" | grep -vE "$KNOWN_RE" | grep -vE '^[[:space:]]' | grep -c .)
                     local known; known=$(grep -cE "$KNOWN_RE" "$R/logs/fsmeta-compare.txt")
                     if [[ $diffs == 0 ]]; then
@@ -2439,6 +2996,7 @@ phase_verify() {
                     else
                         bad "mtree: $diffs differences: $(grep -vE "$BOOT_STAGE_RE" "$R/logs/fsmeta-compare.txt" | grep -vE "$boot_re" | grep -vE "$KNOWN_RE" | grep -vE '^[[:space:]]' | head -5 | tr '\n' ' ')"
                     fi
+                    attrs_compare
                 fi
             else
                 bad "mount the restored disk in the rescuer (logs/verify-mount.log)"
@@ -2449,6 +3007,8 @@ phase_verify() {
             bad "rescuer boots for the mtree comparison"
         fi
         vm_down "$rkey"
+    else
+        harness "mtree: not compared: no ${RESC##*/} (run the backup phase)"
     fi
     # (GELI: SSH answering means the loader took the passphrase load gave
     # the restored provider, and the kernel mounted the pool inside it.)
@@ -2532,16 +3092,7 @@ phase_verify() {
             fi
         done <<<"$onetime"
     fi
-    sshk "$gkey" "$BOOTSTATE" > "$R/logs/restored-bootstate.txt" 2>&1
-    if diff -q "$R/logs/source-bootstate.txt" "$R/logs/restored-bootstate.txt" >/dev/null; then
-        ok "boot state as the source's ($(grep -c . "$R/logs/restored-bootstate.txt") services down on both)"
-    else
-        bad "boot state: source $(tr '\n' ' ' < "$R/logs/source-bootstate.txt"), restored $(tr '\n' ' ' < "$R/logs/restored-bootstate.txt")"
-    fi
-    sshk "$gkey" "$HEALTH" > "$R/logs/restored-health.txt" 2>&1
-    # MISSING-TOOL: a check that never ran, a FAIL whatever the source said.
-    local newfails; newfails=$({ grep '^FAIL' "$R/logs/restored-health.txt" | grep -vxFf <(grep '^FAIL' "$R/logs/source-health.txt" 2>/dev/null); grep '^MISSING-TOOL' "$R/logs/restored-health.txt"; } || true)
-    if [[ -z $newfails ]]; then ok "health: $(grep -v '^FAIL' "$R/logs/restored-health.txt" | tr '\n' ',' | sed 's/,$//; s/,/, /g')"; else bad "health: $(tr '\n' ' ' <<<"$newfails")"; fi
+    restored_state
     # t2-only: json
     [[ -z $JSON_RUN ]] || json_restored_log "$gkey"
     # t2-only-end
@@ -2564,6 +3115,27 @@ phase_verify() {
     # t2-only-end
 }
 
+# What a run of these guests always says, for ht1-lib.sh's ht_always_held (ht1.sh's ht_always says more).
+# Each goes by what the source's dump lists, and says nothing without it: an inactive boot environment,
+# a mirror's pool, a GELI provider with a key file, a onetime swap, a softraid volume.  Not BackShot2's
+# cases, which change the layout, nor a run by hand whose setting takes a check away.
+ht_always() {
+    # t2-only: bs2
+    [[ -z $BS2_RUN ]] || return 0
+    # t2-only-end
+    [[ -z ${HT_THROUGH:-}${HT_BE_MODE:-} ]] || return 0
+    cat <<'EOF'
+verify 1 omnios60(-mirror)?|oi2610(-bios)? mtree: boot environment
+verify 1 omnios60(-mirror)?|oi2610(-bios)? the boot environments' datasets
+verify 1 freebsd15-mirror|omnios58-mirror|omnios60-mirror the restored pool
+verify 1 freebsd15-geli-bios|freebsd15-geli-bootpool swapinfo:
+verify 1 freebsd15-geli-ufs|freebsd15-geli-bootpool geli status:
+verify 1 freebsd15-geli-ufs slot 1 opens the restored
+verify 1 freebsd15-geli-ufs the files on the restored
+verify 1 openbsd8-crypt bioctl
+EOF
+}
+
 say "HoltTest1 $G ($PLAT), run $RUN, $(date -u +%FT%TZ), phases: ${PHASES[*]}"
 ((IMG)) && say "rebuilt in the rescue image $IMG_PIN/rescuer.img (+img)"
 be_sh=(); [[ $PLAT != illumos ]] || be_sh=("$HERE/ht1-illumos-be.sh")
@@ -2571,8 +3143,10 @@ if ((IMG)); then ht_manifest "$rimg" "$IMG_PIN/rescuer.img" "$HERE/img-boot.py" 
 else ht_manifest "$rimg" "${be_sh[@]}"; fi
 # t2-only: rescue
 # (The driver, its helpers and the launchers this copy puts on the image, by their sha256: the
-# manifest's own list has the harness, not them.)
-[[ -z $RESCUE ]] || for f in "${RESCUE_INPUTS[@]}"; do echo "sha256 $(sha256sum "$f" | cut -d' ' -f1) $f"; done >>"$R/logs/manifest.txt"
+# manifest's own list has the harness, not them.  And the bko-rescue the run will drive.)
+[[ -z $RESCUE ]] || for f in "${RESCUE_INPUTS[@]}" "${HT_RESCUE_BIN:-$IMG_PIN/bko-rescue}"; do
+    [[ ! -f $f ]] || echo "sha256 $(sha256sum "$f" | cut -d' ' -f1) $f"
+done >>"$R/logs/manifest.txt"
 # (phases.tsv's rows before this run's phases: a rerun of some phases in R has the others'.)
 rows0=0; [[ -z $RESCUE ]] || rows0=$(awk 'NR > 1' "$R/logs/phases.tsv" 2>/dev/null | grep -c .)
 # t2-only-end

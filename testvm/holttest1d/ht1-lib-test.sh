@@ -105,6 +105,23 @@ if [[ ${1:-} == run ]]; then
         [[ ${T1_UNBOUND:-} != "$1" ]] || echo "$t1_unset"
         # A sampler that won't act on ht_end's TERM (case 58), as one that lost it (cage 2026-11-30).
         [[ ${T1_STOPSAMP:-} != "$1" ]] || kill -STOP "$HT_SAMPLER"
+        # Two parts of a phase at once (case 59), as ht1.sh's phase_verify: 4 s each.
+        if [[ ${T1_BESIDE:-} == "$1" ]]; then
+            if ht_overlap "the fake part" "${T1_NEED:-1024}"; then ht_beside t1_part; else t1_part; fi
+            sleep "${T1_OTHER:-4}"
+            ht_join
+        fi
+    }
+    t1_part() {
+        case $T1_PART in
+            fail) sleep 4; bad "the fake part's own" ;;
+            error) echo "$(($(true) / 512))" ;;   # a shell error
+            mount)   # a vm-mount at work, its mount left for the driver's release, then 120 s of a record
+                (exec -a "$T/vm-mount" bash -c 'trap "" TERM; sleep 5; : >"$1"' _ "$R/logs/mount-done")
+                ok "the fake part went on"; sleep 120 ;;
+            over) dd if=/dev/zero of="$R/big" bs=1M count=64 status=none; sleep 120 ;;
+            long) echo "$BASHPID" >"$R/logs/part.pid"; bad "the fake part's first"; sleep 120; ok "the fake part's end" ;;
+        esac
     }
     t1_wait() { sleep 120; }
     t1_hang() { echo "$HT_STARTED"; sleep 120; }   # a load stage's ssh that started and hangs
@@ -383,7 +400,7 @@ kept_ls="dst-meta.json.zst dumps logs report.txt src-meta.json.zst "
 # 47-49 Test2's ledger rows (ht_t2_row): which runs get one and what it says, a missing, failing or hanging
 # t2-host changing nothing, and none in the default ledger; 50-52 the variant names, ht1-bsd-test.sh and
 # ht_load_try; 53-56 the no-progress watchdog; 57 records the driver wrote compressed (HT_ZIP's .zst);
-# 58 the sampler's stop (ht_stop), bounded.
+# 58 the sampler's stop (ht_stop), bounded; 59 a part of a phase beside the other (ht_beside).
 
 drive c1 source bogus
 chk "exit 2, not $rc" same "$rc" 2
@@ -1467,6 +1484,48 @@ chk "  RESULT: PASS" same "$(tail -n 1 "$k/report.txt")" "RESULT: PASS"
 chk "  ht_end's note on the driver's stderr" hasre "$out" ': note: the sampler \(pid [0-9]+\) didn.t end within 4 s of TERM: KILLed$'
 chk "  the run lock is free, R gone" eval 'unlocked c58 && gone "$HT_WORK/c58"'
 verdict 58 "the sampler's stop: a TERM ends it at once; one that won't take it is KILLed after HT_STOP_SEC, the run ends" "$FX/c58.err" "$out"
+
+# 59: two parts of a phase at once (ht_overlap, ht_beside, ht_join): the same FAILs and
+# RESULT as in turn, in less time; one cut short by a shell error is the harness's FAIL; a run
+# that ends with a part still running (a TERM, the overrun stop) ends the part too, a
+# vm-mount at work in it first, and keeps what it said.
+secs() { awk -F'\t' -v p="$2" '$1 == p { print $3 }' "$HT_RECORDS/$1/fake/logs/phases.tsv"; }   # RUN PHASE
+T1_BESIDE=verify T1_PART=fail drive c59a; rca=$rc oa=$out
+HT_OVERLAP=0 T1_BESIDE=verify T1_PART=fail drive c59b; rcb=$rc ob=$out
+chk "at once: exit 1, not $rca; in turn: 1, not $rcb" same "$rca $rcb" "1 1"
+chk "  the report says which" eval 'hasre "$HT_RECORDS/c59a/fake/report.txt" "^overlap: the fake part: yes \(" && has "$HT_RECORDS/c59b/fake/report.txt" "overlap: the fake part: no, in turn (HT_OVERLAP=0)"'
+for r in c59a c59b; do
+    chk "  $r: the part's FAIL, counted" eval 'has "$HT_RECORDS/$r/fake/report.txt" "FAIL the fake part'"'"'s own" && same "$(tail -n 1 "$HT_RECORDS/$r/fake/report.txt")" "RESULT: FAIL (1)"'
+done
+chk "  the phase took $(secs c59a verify) s at once (under 8), $(secs c59b verify) s in turn (8 or more)" eval '(($(secs c59a verify) < 8 && $(secs c59b verify) >= 8))'
+T1_BESIDE=verify T1_PART=fail T1_NEED=1073741824 drive c59c; oc=$out
+chk "more memory than reserved: in turn, saying so" hasre "$HT_RECORDS/c59c/fake/report.txt" '^overlap: the fake part: no, in turn \(both need 1024\.0 GiB of memory, [0-9.]+ GiB reserved\)$'
+T1_BESIDE=verify T1_PART=error drive c59d; od=$out
+chk "a shell error in the part: exit 1, not $rc, one FAIL, the harness's" eval 'same "$rc" 1 && same "$(grep -c "^FAIL " "$HT_RECORDS/c59d/fake/report.txt")" 1 &&
+    hasre "$HT_RECORDS/c59d/fake/report.txt" "^FAIL the part of the verify phase that ran beside the other ended early, exit [0-9]+: "'
+out=$FX/out-c59e r=$HT_WORK/c59e/fake k=$HT_RECORDS/c59e/fake
+T1_BESIDE=verify T1_PART=mount T1_OTHER=1 "$0" run c59e >"$out" 2>&1 &
+d=$!; KIDS+=("$d"); oe=$out
+waitfor 60 grep -q '^overlap: ' "$r/report.txt"; sleep 2
+kill -TERM "$d"; wait "$d"; rc=$?
+chk "TERM with a vm-mount at work in the part: exit 143, not $rc" same "$rc" 143
+chk "  the vm-mount finished, and the part went no further" eval 'there "$k" logs/mount-done && lacks "$k/report.txt" "PASS the fake part went on"'
+chk "  the report ends with the RESULT line, not '$(tail -n 1 "$k/report.txt")'" same "$(tail -n 1 "$k/report.txt")" "RESULT: FAIL (1; ended by SIGTERM before its RESULT, exit 143)"
+chk "  R is gone, the run lock free" eval 'gone "$HT_WORK/c59e" && unlocked c59e'
+out=$FX/out-c59f r=$HT_WORK/c59f/fake k=$HT_RECORDS/c59f/fake
+T1_BESIDE=verify T1_PART=long T1_OTHER=1 "$0" run c59f >"$out" 2>&1 &
+d=$!; KIDS+=("$d"); of=$out
+waitfor 60 grep -q "^FAIL the fake part's first" "$r/report.txt"
+q=$(cat "$r/logs/part.pid" 2>/dev/null) ph=$(pgrep -P "${q:-0}")
+t=$SECONDS; kill -TERM "$d"; wait "$d"; rc=$?
+chk "TERM with the part at work: exit 143, not $rc, in $((SECONDS - t)) s (under 20)" eval 'same "$rc" 143 && ((SECONDS - t < 20))'
+chk "  the part (pid ${q:-none}) and its command (${ph:-none}) are gone" eval '[[ -n $q && -n $ph ]] && dead "$q" && dead "$ph"'
+chk "  what it had said is kept, and counted: '$(tail -n 1 "$k/report.txt")'" eval 'has "$k/report.txt" "FAIL the fake part'"'"'s first" && same "$(tail -n 1 "$k/report.txt")" "RESULT: FAIL (2; ended by SIGTERM before its RESULT, exit 143)"'
+HT_LIMIT_KIB=32768 T1_BESIDE=verify T1_PART=over T1_OTHER=100 drive c59g; og=$out k=$HT_RECORDS/c59g/fake
+chk "the overrun stop with the part at work: exit 1, not $rc, the harness's RESULT, in $(pk c59g wall_s) s (under 60)" eval \
+    'same "$rc" 1 && tail -n 1 "$k/report.txt" | grep -qE "^RESULT: FAIL \(1; harness: over its reservation: " && (($(pk c59g wall_s) < 60))'
+chk "  R is gone" gone "$HT_WORK/c59g"
+verdict 59 "a part of a phase beside the other: the verdict in turn, sooner; cut short, the harness's; a run's end ends it too" "$oa" "$ob" "$oc" "$od" "$oe" "$of" "$og"
 
 if ((nfail == 0)); then echo "ht1-lib-test: all $ncase cases ok"; exit 0; fi
 echo "ht1-lib-test: $nfail of $ncase cases FAIL"

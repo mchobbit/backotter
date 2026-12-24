@@ -17,6 +17,7 @@ import subprocess
 import sys
 import tempfile
 import unittest
+from unittest import mock
 
 HERE = os.path.dirname(os.path.abspath(__file__))
 T2 = os.path.dirname(HERE)
@@ -412,6 +413,104 @@ class U51RowsHolt(RecordsMixin, unittest.TestCase):
         self.assertEqual(rows_holt.classify({"result": "RESULT: FAIL (2 of 30)"}, None, 1, 1, 2,
                                             rerun_why="rescuer-made")[:2], ("FAIL", "fail"))
 
+    # A shell error in a phase ends the driver's loop over them all, and a driver whose
+    # ht1-lib.sh doesn't count them (test_ht1_phases.py) says RESULT: PASS (2026-12-23).
+    def broken_off(self, name, began, ended):
+        """NAME's records with the report of the phases BEGAN alone, and the phases.tsv rows of ENDED."""
+        k = self.k(name)
+        rep_, tsv = os.path.join(k, "report.txt"), os.path.join(k, "logs", "phases.tsv")
+        out, phase = [], None
+        for line in rd(rep_).splitlines(True):
+            phase = line.split()[1].rstrip(":") if line.startswith("== ") else None if line.startswith("RAM disk") else phase
+            if phase is None or phase in began:
+                out.append(line)
+        wr(rep_, "".join(out))
+        wr(tsv, "".join(x for x in rd(tsv).splitlines(True) if x.split("\t")[0] in ("phase",) + ended))
+        return k
+
+    def test_a_pass_of_phases_that_never_ended_is_harness(self):
+        for name, gv, driver in (("linux-pass", "debian13", "ht1.sh"), ("bsd-pass", "freebsd15", "ht1-bsd.sh"),
+                                 ("offline-pass", "sculpt2610", "ht1-offline.sh")):
+            with self.subTest(driver=driver):
+                all4 = tuple(rows_holt.ALL_PHASES)
+                row = self.build(self.broken_off(name, all4, all4), gv, driver=driver)
+                self.assertEqual((row["verdict"], row["valid"]), ("PASS", True), row["note"])
+                row = self.build(self.broken_off(name, all4[:3], all4[:2]), gv, driver=driver)
+                self.complete_ok(row)
+                self.assertEqual((row["extra"]["result"], row["verdict"], row["class"]), ("RESULT: PASS", "HARNESS", "harness"))
+                self.assertIn("RESULT: PASS, but phase rebuild never ended; phase verify never ran", row["note"])
+                self.assertEqual(row["needs"]["harness"], "FAIL")
+
+    def test_a_pass_without_its_phases_tsv_is_harness(self):
+        for text in (None, "", "\0\0\0"):
+            k = self.k("linux-pass")
+            tsv = os.path.join(k, "logs", "phases.tsv")
+            os.remove(tsv) if text is None else wr(tsv, text)
+            row = self.build(k, "debian13")
+            self.assertEqual(row["verdict"], "HARNESS")
+            self.assertIn("; ".join(f"phase {p} never ended" for p in rows_holt.ALL_PHASES), row["note"])
+
+    def test_a_refusal_variants_two_phases(self):
+        two = ("source", "rebuild")
+        for ended, want in ((two, "PASS"), (("source",), "HARNESS")):
+            k = self.broken_off("linux-pass", two, ended)
+            rep_ = os.path.join(k, "report.txt")
+            wr(rep_, rd(rep_).replace("phases: source backup rebuild verify", "phases: source rebuild"))
+            row = self.build(k, "debian13-nearfull")
+            self.assertEqual(row["verdict"], want, row["note"])
+            self.assertNotIn("not source and rebuild", row["note"] or "")
+
+    def test_a_rerun_in_k_is_judged_by_its_own_phases(self):
+        # HT_RAM=0: a rerun of later phases adds its rows to phases.tsv, and ht1-bsd.sh its lines to
+        # report.txt too: the row is the last run's, never the attempt's before it.
+        for driver, name, gv in (("ht1-bsd.sh", "bsd-pass", "freebsd15"), ("ht1.sh", "linux-pass", "debian13")):
+            with self.subTest(driver=driver):
+                k = self.k(name)
+                rep_, tsv = os.path.join(k, "report.txt"), os.path.join(k, "logs", "phases.tsv")
+                first = rd(rep_).replace("PASS the dumps agree", "FAIL the dumps differ").replace("RESULT: PASS", "RESULT: FAIL (1)")
+                self.assertIn("FAIL the dumps differ", first)
+                again = (f"HoltTest1 {gv}, run r4all, 2026-11-08T03:00:00Z, phases: verify\n== verify\nPASS the dumps agree (0 fields)\n"
+                         "RAM disk: peak 0.1 GiB, reserved 3 GiB; memory: not measured (no reservation's scope)\nRESULT: PASS\n")
+                wr(rep_, (first if driver == "ht1-bsd.sh" else "") + again)
+                row = self.build(k, gv, driver=driver)   # (the rerun's own verify broke off: the row there is the first's)
+                self.assertEqual(row["verdict"], "HARNESS")
+                self.assertIn("RESULT: PASS, but phase verify never ended", row["note"])
+                wr(tsv, rd(tsv) + "verify\t2026-11-08T03:00:01Z\t60\t1024\t1024\t3\tdisk\t0\n")
+                row = self.build(k, gv, driver=driver)
+                self.complete_ok(row)
+                self.assertEqual((row["verdict"], row["valid"], row["start"]), ("PASS", False, "2026-11-08T03:00:00Z"))
+                self.assertIn("phases verify, not all four", row["note"])
+                self.assertEqual((row["counts"]["PASS"], row["counts"]["FAIL"], row["fails"]), (1, 0, []))
+
+    def test_phase_gaps(self):
+        def gaps(asked, began, ended, start="2026-11-08T02:00:00Z"):
+            rep = rows_holt.parse_report(f"HoltTest1 x, run r, 2026-11-08T02:00:00Z, phases: {asked}\n"
+                                         + "".join(f"== {p}: x\n" for p in began.split()) + "RESULT: PASS\n")
+            return rows_holt.phase_gaps(rep, [{"phase": p, "start_utc": start} for p in ended.split()])
+        four = "source backup rebuild verify"
+        self.assertIsNone(gaps(four, four, four))
+        self.assertEqual(gaps(four, four, "source backup rebuild"), "RESULT: PASS, but phase verify never ended")
+        self.assertEqual(gaps(four, "source backup rebuild", four), "RESULT: PASS, but phase verify never ran")
+        # (A run from source has every row: a clock set back as it began takes none away.)
+        self.assertIsNone(gaps(four, four, four, start="2026-11-08T01:59:59Z"))
+        self.assertIsNotNone(gaps("verify", "verify", "verify", start="2026-11-08T01:59:59Z"))
+        # Phases asked for twice (by hand).
+        twice = "source live rebuild verify rebuild verify"
+        self.assertIsNone(gaps(twice, twice, twice))
+        self.assertEqual(gaps(twice, "source live rebuild verify rebuild", "source live rebuild verify"),
+                         "RESULT: PASS, but phase rebuild never ended; phase verify never ran")
+        self.assertIsNone(rows_holt.phase_gaps(rows_holt.parse_report("RESULT: PASS\n"), []))   # (no header: invalid, build() says)
+
+    def test_classify_gaps(self):
+        rep, why = {"result": "RESULT: PASS"}, "RESULT: PASS, but phase verify never ran"
+        for attempt, kw in ((1, {}), (2, {}), (2, {"flake": True}), (2, {"rerun_why": "host-lost"})):
+            self.assertEqual(rows_holt.classify(rep, "pass: records only", 0, 0, attempt, gaps=why, **kw), ("HARNESS", "harness", why))
+        self.assertEqual(rows_holt.classify(rep, "overrun: records only; harness: x", 0, 0, gaps=why), ("HARNESS", "harness", why))
+        # A run that says no PASS is what it was: its phases weren't all to run.
+        self.assertEqual(rows_holt.classify({"result": "RESULT: FAIL (1)"}, None, 1, 1, gaps=why)[:2], ("FAIL", "fail"))
+        self.assertEqual(rows_holt.classify(rep, "swept: records only", None, None, gaps=why)[:2], ("LOST", "lost"))
+        self.assertEqual(rows_holt.classify(rep, None, 143, 143, gaps=why)[:2], ("LOST", "lost"))
+
     def test_the_pins_image_line_is_checked_under_its_key_name(self):
         # (+img keys the pin as rescuer/img-PLAT, keys.py's @image: a re-pin during the run is seen)
         self.assertEqual(rows_holt.rescuer_name("/bkoscratch/test2/img-pin/netbsd/rescuer.img"), "rescuer/img-netbsd")
@@ -568,6 +667,107 @@ class U51RowsHolt(RecordsMixin, unittest.TestCase):
             else:
                 self.assertNotIn("isn't the image's", row["note"] or "")
 
+    # --- +rescue (docs/design/rescue-tui.md "The +rescue cells") ---
+
+    USED = {"linux": "f341270ccedbbe34446f9d4e11595150a7c7cf5a82c63c7458a2d8ed478d661d"}    # the fixtures' bko-holt
+    PIN = "/bkoscratch/test2/img-pin"
+
+    def rescue_facts(self, plat, rescue="5" * 64):
+        """A host whose rescue-bin has bko-rescue RESCUE, and PLAT's image another and another bko-holt."""
+        f = facts_for(["debian13", "freebsd15", "freebsd15-ufs", "netbsd11", "haiku6"])
+        f["rescue_bin"] = {"sums": {plat: rescue}, "commits": {}}
+        f["images"] = {plat: {"bins": {"bko-holt": "a" * 64, "bko-rescue": "b" * 64, "rustic-bko": RUSTIC[plat]},
+                              "pin": {"sha256": "c" * 64, "current": True, "bins_stale": False}}}
+        return f
+
+    def rescue_k(self, plat, rescue="5" * 64, holt=None, now=True, drove=None, code=True):
+        """(K, CODE) of a +rescue run: its manifest, and logs/rescue-image.txt as the drivers write it
+        (ht1.sh sha256sum's lines, ht1-bsd.sh "PATH HEX") with the image's two binaries before and, NOW,
+        as the run drove them.  Not CODE: a run by hand, on the pin's own two."""
+        name, bsd = ("linux-pass", False) if plat == "linux" else ("bsd-pass", True)
+        if bsd:
+            text = rd(os.path.join(FX, name, "logs", "manifest.txt"))
+            self.USED = dict(self.USED, **{plat: re.search(r"(?m)^sha256 ([0-9a-f]{64}) /bkoscratch/\S+/bko-holt$", text).group(1)})
+        code = keys.holt_code(keys.TreeSource(WT)) if code else None
+        hb = os.path.join(self.tmp, "holt-bin", code) if code else f"{self.PIN}/{plat}"
+        rfile = f"/home/m/backotter-work/rescue-bin/{plat}/bko-rescue" if code else f"{self.PIN}/{plat}/bko-rescue"
+        hfile = f"{hb}/{plat}/bko-holt" if code and bsd else f"{hb}/bko-holt"
+        env = {"HT_VARIANT": "rescue", "HT_RUSTIC": f"{self.PIN}/{plat}/rustic-bko"}
+        if not code:
+            env["HT_HOLT"] = hfile
+        else:
+            env.update(HT_HOLT_BIN=hb, HT_RESCUE_BIN=rfile, HT_RESCUE_HOLT=hfile)
+            os.makedirs(hb, exist_ok=True)
+            wr(os.path.join(hb, "SHA256SUMS"), f"{self.USED[plat]} *{plat + '/' if bsd else ''}bko-holt\n")
+        k = self.k(name, env=env, drop_env=("HT_VARIANT", "HT_HOLT", "HT_RUSTIC"))
+        mp = os.path.join(k, "logs", "manifest.txt")
+        wr(mp, rd(mp) + f"sha256 {self.USED[plat]} {hfile}\nsha256 {rescue} {rfile}\n")
+        line = (lambda h, p: f"{p} {h}") if bsd else (lambda h, p: f"{h}  {p}")
+        both = lambda r, h: [line(r, "/usr/local/bin/bko-rescue"), line("9" * 64, "/usr/lib/backotter/console"),
+                             line(h, "/usr/local/bin/bko-holt")]
+        text = ["image: bko-rescue 0.1.0"] + ["holt: bko-holt 0.2.6"] * bsd + both("b" * 64, "a" * 64)
+        if now:
+            text += ["now: bko-rescue 0.1.1"] + ["holt now: bko-holt 0.2.7"] * bsd + both(drove or rescue, holt or self.USED[plat])
+        wr(os.path.join(k, "logs", "rescue-image.txt"), "\n".join(text) + "\n")
+        return k, code
+
+    def test_a_rescue_row_names_the_binaries_its_run_drove(self):
+        src = keys.TreeSource(WT)
+        for plat, g, drv in (("linux", "debian13", "ht1.sh"), ("freebsd", "freebsd15", "ht1-bsd.sh")):
+            k, code = self.rescue_k(plat)
+            f = self.rescue_facts(plat)
+            row = self.build(k, f"{g}-rescue", driver=drv, facts=f)
+            self.complete_ok(row)
+            self.assertEqual((row["verdict"], row["cell"]), ("PASS", f"holt:{g}+rescue"))
+            self.assertTrue(row["valid"], row["note"])
+            self.assertEqual(row["inputs"]["bin"], {f"{plat}/bko-holt": "code:" + code, f"{plat}/bko-rescue": "sha256:" + "5" * 64})
+            self.assertEqual(row["meta"]["rescue"], {"sha256": "5" * 64, "version": "bko-rescue 0.1.1", "ui": "plain",
+                                                     "src": f"/home/m/backotter-work/rescue-bin/{plat}/bko-rescue"})
+            self.assertEqual(row["meta"]["holt"]["sha256"], {plat: self.USED[plat]})
+            self.assertEqual(row["meta"]["img"]["sha256"], "c" * 64)
+            self.assertEqual(row["inputs"]["rescuer"][f"rescuer/img-{plat}"], "sha256:" + "c" * 64)
+            # the plan's key is the row's: a HoltTest2 run's row is valid
+            planned = keys.resolve(row["cell"], src, f, keys.Specs(src), {"rustic_set": "bko-bin"})
+            self.assertEqual(row["inputs"], planned.inputs)
+            self.assertEqual(row["key"], planned.key)
+
+    def test_a_rescue_row_of_another_bko_rescue_than_planned(self):
+        """rescue-bin refreshed between the plan and the run: the row names what the run drove, not the plan's."""
+        k, _ = self.rescue_k("linux", rescue="6" * 64)
+        row = self.build(k, "debian13-rescue", facts=self.rescue_facts("linux"))
+        self.assertEqual(row["inputs"]["bin"]["linux/bko-rescue"], "sha256:" + "6" * 64)
+        planned = keys.resolve(row["cell"], keys.TreeSource(WT), self.rescue_facts("linux"), None, {"rustic_set": "bko-bin"})
+        self.assertNotEqual(row["key"], planned.key)
+
+    def test_a_rescue_pass_that_cant_say_what_it_drove_is_invalid(self):
+        for kw, why in (({"now": False}, "no bko-rescue sha256 in logs/rescue-image.txt"),
+                        ({"holt": "0" * 64}, "the image ran bko-holt 000000000000, not the run's")):
+            k, _ = self.rescue_k("linux", **kw)
+            row = self.build(k, "debian13-rescue", facts=self.rescue_facts("linux"))
+            self.assertFalse(row["valid"], kw)
+            self.assertIn(why, row["note"])
+        # (a run that ended before the rebuild names the one it was to put there: the manifest's)
+        k, _ = self.rescue_k("linux", now=False)
+        os.remove(os.path.join(k, "logs", "rescue-image.txt"))
+        rp = os.path.join(k, "report.txt")
+        wr(rp, rd(rp).replace("RESULT: PASS", "FAIL source boots: no SSH\nRESULT: FAIL (1)"))
+        row = self.build(k, "debian13-rescue", rc=1, code=1, facts=self.rescue_facts("linux"))
+        self.assertEqual((row["verdict"], row["inputs"]["bin"]["linux/bko-rescue"]), ("FAIL", "sha256:" + "5" * 64))
+        self.assertTrue(row["valid"], row["note"])
+        # and a refusal the host's rescue-bin's, as planned
+        row = self.build(k, "debian13-rescue", rc=2, code=2, extra=["--refused"], facts=self.rescue_facts("linux"))
+        self.assertEqual((row["verdict"], row["inputs"]["bin"]["linux/bko-rescue"]), ("HARNESS", "sha256:" + "5" * 64))
+
+    def test_a_rescue_run_by_hand_tests_the_pins_own_two(self):
+        """HoltTest1's, with no HT_RESCUE_BIN or HT_RESCUE_HOLT: evidence for that image's own pair."""
+        k, _ = self.rescue_k("linux", rescue="b" * 64, code=False)
+        row = self.build(k, "debian13-rescue", facts=self.rescue_facts("linux"))
+        self.complete_ok(row)
+        self.assertEqual((row["cell"], row["rule"], row["valid"]), ("holt:debian13+rescue", "test1", True), row["note"])
+        self.assertEqual(row["inputs"]["bin"], {"linux/bko-holt": "sha256:" + self.USED["linux"],
+                                                "linux/bko-rescue": "sha256:" + "b" * 64})
+        self.assertEqual(row["meta"]["rescue"]["src"], self.PIN + "/linux/bko-rescue")
+
     def test_tree_moved(self):
         # The manifest's tree 7a322d1 against the tree's commit now.
         row = self.build(self.k("linux-pass"), "debian13", tree={"commit": "6ad28d7", "committed": True, "dirty": {},
@@ -594,6 +794,8 @@ class U51RowsHolt(RecordsMixin, unittest.TestCase):
             "status after assemble: assemble  todo": "status:assemble",
             "load oneshot (exit 0)": "stage:oneshot",
             "mtree: 3 differences: x": "fsmeta",
+            "attributes: the source's 3 are the restored tree's (1 acl, 1 system, 1 user)": "attributes",
+            "attributes: 1 differences: missing: link ./x/load boot ./mtree: ": "attributes",
             "the restored pool zroot imported from all its disks (ONLINE, 2 of 2 disks)": "verify-pool",
             "restored arrays degraded as the source's: md127 raid1 [U_]": "degraded-arrays",
             "source's arrays degraded: md127 raid1 [U_]": "source-degraded",
@@ -613,6 +815,12 @@ class U51RowsHolt(RecordsMixin, unittest.TestCase):
             "mtree: boot environment oi-1: 2 differences: x": "fsmeta",
             "boot state: source x, restored y": "boot-state",
             "boot state as the source's (0 services down on both)": "boot-state",
+            # HT_VARIANT=rescue's: what bko-rescue did first, whatever a FAIL quotes of its screen
+            "bko-rescue (bko-rescue 0.1.0, sha256 5b7dcf4669cf, the pin's; plain) restored h onto vda=vdb over the serial console (x)": "bko-rescue",
+            "bko-rescue over the serial console (bko-rescue 0.1.0, sha256 5b7dcf4669cf, the pin's; plain): boot state not shown (rc 1; x)": "bko-rescue",
+            "config partition: h's system.json (install ID x, the source's dump as its layout) on the image's BACKOTTER partition": "rescue-config",
+            "rescue image: HT_RESCUE_BIN's bko-rescue couldn't be put on it (logs/rescuer-setup.log)": "rescue-image",
+            "status after bko-rescue's restore: next: format": "status:rescue",
             "something new: odd": "other:something-new",
         }
         for text, want in cases.items():
@@ -665,6 +873,10 @@ class U52Todo(unittest.TestCase):
                  "ubuntu24": 2000, "debian12": 100}
         self.assertEqual(holt.img_longest_first(d_order, walls),
                          ["ubuntu24", "dragonfly6+img", "debian12", "omnios58+img", "guix15+img", "haiku6+img"])
+        # (+rescue lines, the pinned image's too, are in the same order)
+        self.assertEqual(holt.img_longest_first(["guix15+img", "debian13", "omnios60+rescue", "haiku6+rescue"],
+                                                {"guix15+img": 330, "omnios60+rescue": 1286, "haiku6+rescue": 311, "debian13": 9999}),
+                         ["omnios60+rescue", "debian13", "guix15+img", "haiku6+rescue"])
         # (no estimate counts as 0; ties keep the D order; no +img line: as given)
         self.assertEqual(holt.img_longest_first(["a+img", "b+img", "c+img"], {"c+img": 5}), ["c+img", "a+img", "b+img"])
         self.assertEqual(holt.img_longest_first(["x", "y"], {"y": 9}), ["x", "y"])
@@ -714,6 +926,27 @@ class U52Todo(unittest.TestCase):
         if facts_host is not None and hasattr(facts_host, "build_info_sums"):
             self.assertEqual(facts_host.build_info_sums(cd), {"linux": "1" * 64, "freebsd": "2" * 64})
 
+    def test_build_info_names_the_builds_commits(self):
+        # Audit F19: the first line names the commit the builds were made from (ORIGINS),
+        # each platform's line its own; '?' when they differ, .dirty when any is.
+        code = "c" * 64
+        infos = {"linux": {"sha256": "1" * 64}, "freebsd": {"sha256": "2" * 64}}
+        a, b = "a" * 40, "b" * 40
+        t = holt.build_info_text(code, b, True, infos, "r", {"linux": (a, False), "freebsd": (a, False)})
+        self.assertTrue(t.startswith(f"bko-holt code {code} (holt aaaaaaa), "), t)
+        self.assertIn("freebsd/bko-holt rustc ? host ? time ? run r commit aaaaaaa\n", t)
+        t = holt.build_info_text(code, a, False, infos, "r", {"linux": (a, False), "freebsd": (a, True)})
+        self.assertTrue(t.startswith(f"bko-holt code {code} (holt aaaaaaa.dirty), "), t)
+        t = holt.build_info_text(code, a, False, infos, "r", {"linux": (a, False), "freebsd": (b, False)})
+        self.assertTrue(t.startswith(f"bko-holt code {code} (holt ?), "), t)
+        self.assertRegex(t.splitlines()[0], holt.BUILD_INFO_HEAD)
+        d = tempfile.mkdtemp()
+        self.addCleanup(shutil.rmtree, d, True)
+        os.makedirs(os.path.join(d, code, "freebsd"))
+        wr(os.path.join(d, code, "BUILD-INFO"), t)
+        if facts_host is not None and hasattr(facts_host, "build_info_sums"):
+            self.assertEqual(facts_host.build_info_sums(os.path.join(d, code)), {"linux": "1" * 64, "freebsd": "2" * 64})
+
 
 class SpecJson(unittest.TestCase):
     """testvm/test2/holt/spec.json against the drivers and classes.json."""
@@ -727,7 +960,7 @@ class SpecJson(unittest.TestCase):
 
     def test_entries_and_kinds(self):
         names = self.sf.names()
-        self.assertEqual(len(names), 117)   # 112 (tinyhat64, kubuntu2604, pearos2611, kdelinux, gentoo-btrfs, gentoo-sdboot, gentoo-uki, gentoo-luks, gentoo-ugrd, tuxedo, deepin25, ultramarine45, steamos3, debian14, gnomeos51, gnomeos51-tpm), and A6's five arm64 sources
+        self.assertEqual(len(names), 121)   # 116 (tinyhat64, kubuntu2604, pearos2611, kdelinux, gentoo-btrfs, gentoo-sdboot, gentoo-uki, gentoo-luks, gentoo-ugrd, tuxedo, deepin25, ultramarine45, steamos3, debian14, gnomeos51, gnomeos51-tpm, rocky10-thinlvm, lubuntu2604, peppermint, sparky), and A6's five arm64 sources
         text = rd(os.path.join(WT, "testvm", "holttest1d", "ht1.sh"))
         m = re.search(r'case \$G in\n(.*?)\nesac', text, re.S)
         bsd = re.search(r"^\s*(\S+)\)\s*\n\s*exec .*ht1-bsd\.sh", m.group(1), re.M).group(1).split("|")
@@ -1105,12 +1338,12 @@ class F15QueueHost(unittest.TestCase):
         self.assertIsNone(self.q(None))
 
     def test_real_table_default_hosts(self):
-        """On the real table the default amd64 hosts' queue lives off chopin (its cooler, heat 1)."""
+        """On the real table the default amd64 hosts' queue lives on chopin (heat 1; cinqcent, the
+        hotter since 2026-11-24, 2)."""
         from t2lib import hosts as hosts_table
         ds = hosts_table.names(default=True, arch="amd64")
         if "chopin" in ds and "cinqcent" in ds:
-            self.assertNotEqual(holt.queue_host(ds), "chopin")
-            self.assertEqual(holt.queue_host(ds), "cinqcent")
+            self.assertEqual(holt.queue_host(ds), "chopin")
 
 
 class U53HoltRun(unittest.TestCase):
@@ -1167,7 +1400,7 @@ class U53HoltRun(unittest.TestCase):
             self.assertEqual(r.files[h][hb + "/SHA256SUMS"], r.files["chopin"][hb + "/SHA256SUMS"])
             self.assertTrue(r.files[h][hb + "/BUILD-INFO"].startswith("bko-holt code " + "c" * 64))
         # The todo: the canary first, then the rest in --order's order.
-        todo = r.written[("cinqcent", holt.QUEUE + "/t2h-20261108T0300-abcd/todo")].split()
+        todo = r.written[("chopin", holt.QUEUE + "/t2h-20261108T0300-abcd/todo")].split()
         self.assertEqual(todo, ["redox", "openbsd8", "mint22", "freebsd15", "debian13+oneshot", "debian13"])
         qs = [c[0] for h, c in starts if "ht1-queue.sh" in c[0]]
         self.assertEqual(len(qs), 4)   # attempt 1 and the rerun, on both hosts
@@ -1177,8 +1410,8 @@ class U53HoltRun(unittest.TestCase):
                             and "T2_CELLS=/bkoscratch/t2test/runs/t2h-20261108T0300-abcd/cells.json" in c for c in q1))
         self.assertIn("ONLY_ELSEWHERE=redox", q1[0])
         self.assertIn("ONLY_ELSEWHERE=openbsd8", q1[1])
-        self.assertTrue(q1[0].endswith(" cinqcent.local"), "chopin pops from the queue host, cinqcent (F15)")
-        self.assertFalse(q1[1].endswith(".local"), "the queue host's own runner has no QHOST")
+        self.assertFalse(q1[0].endswith(".local"), "the queue host's own runner has no QHOST")
+        self.assertTrue(q1[1].endswith(" chopin.local"), "cinqcent pops from the queue host, chopin (F15)")
         # The job that left no row got one (R7); the FAIL a rerun with cells-r2.json, the
         # HARNESS none (a rerun that passed would read as FLAKY-FAIL).
         bf = [row for _, rows in r.appended for row in rows]
@@ -1396,17 +1629,18 @@ class U53HoltRun(unittest.TestCase):
 
     def test_queue_host_from_holt_json_on_resume(self):
         """F15: a run whose holt.json names its queue host keeps it on resume (its todo is there),
-        even when queue_host would choose another now (a run started before F15 queued on chopin)."""
+        even when queue_host would choose another now (a run started before 2026-12-23, when
+        cinqcent's heat went over chopin's, queued on cinqcent)."""
         os.makedirs(self.rs.mac_dir, exist_ok=True)
         with open(os.path.join(self.rs.mac_dir, "holt.json"), "w", encoding="utf-8") as f:
-            json.dump({"v": 1, "qhost": "chopin"}, f)
+            json.dump({"v": 1, "qhost": "cinqcent"}, f)
         res = self.go({})
         self.assertEqual(res["exit"], 0, res)
-        self.assertIn(("chopin", holt.QUEUE + "/t2h-20261108T0300-abcd/todo"), self.remote.written)
-        self.assertNotIn(("cinqcent", holt.QUEUE + "/t2h-20261108T0300-abcd/todo"), self.remote.written)
+        self.assertIn(("cinqcent", holt.QUEUE + "/t2h-20261108T0300-abcd/todo"), self.remote.written)
+        self.assertNotIn(("chopin", holt.QUEUE + "/t2h-20261108T0300-abcd/todo"), self.remote.written)
         qs = [c[0] for h, op, *c in self.remote.calls if op == "start" and "ht1-queue.sh" in c[0]]
-        self.assertEqual(sorted(c.endswith(" chopin.local") for c in qs), [False, True])
-        self.assertEqual(jload(os.path.join(self.rs.mac_dir, "holt.json"))["qhost"], "chopin")
+        self.assertEqual(sorted(c.endswith(" cinqcent.local") for c in qs), [False, True])
+        self.assertEqual(jload(os.path.join(self.rs.mac_dir, "holt.json"))["qhost"], "cinqcent")
 
     def test_queue_host_pre_f15_resume(self):
         """F15: a holt.json with queues but no qhost (a run started before F15) resumes on its
@@ -1414,7 +1648,8 @@ class U53HoltRun(unittest.TestCase):
         os.makedirs(self.rs.mac_dir, exist_ok=True)
         with open(os.path.join(self.rs.mac_dir, "holt.json"), "w", encoding="utf-8") as f:
             json.dump({"v": 1, "queues": {"t2h-20261108T0300-abcd": {}}}, f)
-        res = self.go({})
+        with mock.patch.object(holt, "queue_host", return_value="cinqcent"):
+            res = self.go({})
         self.assertEqual(res["exit"], 0, res)
         self.assertIn(("chopin", holt.QUEUE + "/t2h-20261108T0300-abcd/todo"), self.remote.written)
         self.assertNotIn(("cinqcent", holt.QUEUE + "/t2h-20261108T0300-abcd/todo"), self.remote.written)
@@ -1423,7 +1658,7 @@ class U53HoltRun(unittest.TestCase):
     def test_queue_host_recorded(self):
         res = self.go({})
         self.assertEqual(res["exit"], 0, res)
-        self.assertEqual(jload(os.path.join(self.rs.mac_dir, "holt.json"))["qhost"], "cinqcent")
+        self.assertEqual(jload(os.path.join(self.rs.mac_dir, "holt.json"))["qhost"], "chopin")
 
     def test_stop_os(self):
         class Stops(FakeStops):
@@ -1490,7 +1725,7 @@ class U53HoltRun(unittest.TestCase):
                             for x in by["holt:openbsd8"]["reasons"]), by["holt:openbsd8"]["reasons"])
         for c in ("holt:debian13", "holt:debian13+oneshot", "holt:freebsd15", "holt:redox", "holt:mint22"):
             self.assertEqual((by[c]["outcome"], by[c]["verdict"]), ("ran", "PASS"), c)
-        todo = r.written[("cinqcent", holt.QUEUE + "/t2h-20261108T0300-abcd/todo")].split()
+        todo = r.written[("chopin", holt.QUEUE + "/t2h-20261108T0300-abcd/todo")].split()
         self.assertNotIn("openbsd8", todo)
         self.assertEqual(sorted(todo), sorted(["redox", "mint22", "freebsd15", "debian13+oneshot", "debian13"]))
         hb = "/bkoscratch/t2test/holt-bin/" + "c" * 64
@@ -1907,7 +2142,7 @@ class U53HoltRun(unittest.TestCase):
         builds = [re.search(r"--reserved \S+ (\S+)", c[0]).group(1) for _, op, *c in r.calls
                   if op == "start" and "build-holt.sh --reserved" in c[0]]
         self.assertEqual(builds, ["linux", "freebsd", "openbsd", "netbsd"])
-        todo = r.written[("cinqcent", holt.QUEUE + "/t2h-20261108T0300-abcd/todo")].split()
+        todo = r.written[("chopin", holt.QUEUE + "/t2h-20261108T0300-abcd/todo")].split()
         self.assertIn("netbsd11", todo)
         self.assertNotIn("mint22", todo)
         self.assertTrue(any(n == "due after the re-plan: holt:netbsd11" for n in res["notes"]), res["notes"])
@@ -1932,6 +2167,64 @@ class U53HoltRun(unittest.TestCase):
         self.assertEqual(r.files["chopin"][hb + "/bko-holt"], old)       # never written over
         self.assertEqual(r.files["cinqcent"][hb + "/bko-holt"], old)     # copied from there
         self.assertIn(info["sha256"] + " *bko-holt", r.files["cinqcent"][hb + "/SHA256SUMS"])
+
+    def reused(self, info, bi):
+        # Audit F19: a run that only reuses CODE's builds (at the same CODE, from a dirty
+        # checkout) never names its own commit in BUILD-INFO.
+        hb = "/bkoscratch/t2test/holt-bin/" + "c" * 64
+        self.ctx.copy_preview = {"commit": "d" * 40, "dirty": {"stick/x": "M"}}
+        self.cells[:] = [pc for pc in self.cells if pc.cell in ("holt:debian13", "holt:mint22")]
+        r = FakeRemote({})
+        old = "bko-holt linux, an earlier run's"
+        info = dict(info, platform="linux", sha256=hashlib.sha256(old.encode()).hexdigest(), host="chopin")
+        for h in ("chopin", "cinqcent"):
+            r.files[h][hb + "/bko-holt"] = old
+            r.files[h][hb + "/build-linux.json"] = json.dumps(info, sort_keys=True) + "\n"
+            r.files[h][hb + "/BUILD-INFO"] = bi
+        res = self.go({}, r)
+        self.assertEqual(res["exit"], 0, res)
+        self.assertFalse([1 for _, op, *c in r.calls if op == "start" and "build-holt.sh --reserved" in c[0]])
+        out = {r.files[h][hb + "/BUILD-INFO"].split("\n")[0] for h in ("chopin", "cinqcent")}
+        self.assertEqual(len(out), 1, out)
+        return out.pop()
+
+    def test_a_run_that_reuses_builds_keeps_their_commit(self):
+        # The builder's, as build-PLAT.json says.
+        head = self.reused({"commit": "a" * 40, "dirty": False}, "")
+        self.assertTrue(head.startswith(f"bko-holt code {'c' * 64} (holt aaaaaaa), "), head)
+
+    def test_a_reused_build_from_before_commits_keeps_build_infos(self):
+        # A build-PLAT.json from before builds carried their commit: what BUILD-INFO said.
+        head = self.reused({}, f"bko-holt code {'c' * 64} (holt 1234567), HoltTest2's builds\n")
+        self.assertTrue(head.startswith(f"bko-holt code {'c' * 64} (holt 1234567), "), head)
+
+    def built_from(self, dirty):
+        hb = "/bkoscratch/t2test/holt-bin/" + "c" * 64
+        self.ctx.copy_preview = {"commit": "d" * 40, "dirty": dirty}
+        res = self.go({})
+        self.assertEqual(res["exit"], 0, res)
+        r = self.remote
+        out = set()
+        for h in ("chopin", "cinqcent"):
+            j = json.loads(r.files[h][hb + "/build-linux.json"])
+            out.add((r.files[h][hb + "/BUILD-INFO"].split(", ")[0], j["commit"], j["dirty"]))
+        self.assertEqual(len(out), 1, out)
+        return out.pop()
+
+    def test_a_build_names_this_runs_commit(self):
+        # Another session's uncommitted files (testvm/, stick/), holt's tests and
+        # *.md: nothing a build reads, so the build is the commit's (audit F19
+        # review 2: a Mac run from the shared checkout made every build .dirty,
+        # and img-refresh-holt.sh refused it for good).
+        dirty = {"stick/x": "M", "testvm/test2/t2lib/x.py": "??", "holt/README.md": "M", "holt/tests/t.rs": "M"}
+        self.assertEqual(self.built_from(dirty), (f"bko-holt code {'c' * 64} (holt ddddddd)", "d" * 40, False))
+
+    def test_a_build_from_uncommitted_code_says_dirty(self):
+        self.assertEqual(self.built_from({"stick/x": "M", "holt/src/main.rs": "M"}),
+                         (f"bko-holt code {'c' * 64} (holt ddddddd.dirty)", "d" * 40, True))
+
+    def test_a_build_by_an_uncommitted_build_script_says_dirty(self):
+        self.assertEqual(self.built_from({"testvm/holttest1d/build-holt.sh": "M"})[1:], ("d" * 40, True))
 
     def test_resume_before_cells_json_keeps_the_copy(self):
         class Slow(FakeRemote):
@@ -2195,6 +2488,131 @@ vm_boot() {
         self.assertEqual((rc, len(calls), err), (0, 1, ""))
 
 
+# --- build-holt.sh: illumos's VM build needs no libgcc_s ------------------------------------------
+
+class BuildHoltNoLibgccS(unittest.TestCase):
+    """2026-12-21, holt:oi2610 "libgcc_s.so.1: open failed": on illumos, no_libgcc_s refuses a
+    VM-built bko-holt or bko-rescue whose DT_NEEDED still names libgcc_s, or can't be read (the
+    .part goes, exit 1: nothing lands); another platform's isn't looked at."""
+
+    BUILD_HOLT = os.path.join(WT, "testvm", "holttest1d", "build-holt.sh")
+
+    def fn(self, path, name):
+        """NAME's definition in PATH, by a sed range (its first line to the next "}" line)."""
+        p = subprocess.run(["sed", "-n", f"/^{name}() {{/,/^}}$/p", path], capture_output=True, text=True, timeout=10)
+        self.assertEqual(p.returncode, 0, p.stderr)
+        self.assertTrue(p.stdout.startswith(f"{name}() {{"), f"{os.path.basename(path)} defines {name}")
+        return p.stdout
+
+    def guard(self, plat, needed=None, data=None):
+        """no_libgcc_s on a .part (a fixture ELF needing NEEDED, else DATA) under PLATFORM PLAT:
+        (rc, stdout, stderr, whether the .part is still there)."""
+        from test_holt_cross import elf
+        d = tempfile.mkdtemp(prefix="t2-bh-gcc-")
+        self.addCleanup(shutil.rmtree, d, True)
+        part, logs = os.path.join(d, "bko-holt.part"), os.path.join(d, "logs")
+        os.makedirs(logs)
+        if needed is not None:
+            elf(part, interp="/usr/lib/amd64/ld.so.1", needed=needed)
+        else:
+            with open(part, "wb") as f:
+                f.write(data)
+        script = "set -euo pipefail\n" + self.fn(self.BUILD_HOLT, "no_libgcc_s") + 'no_libgcc_s "$1"\necho landed\n'
+        env = dict(os.environ, PLATFORM=plat, HERE=os.path.join(WT, "testvm", "holttest1d"), LOGS=logs, BIN="bko-holt")
+        p = subprocess.run(["bash", "-c", script, "bash", part], capture_output=True, text=True, env=env, timeout=60)
+        return p.returncode, p.stdout, p.stderr, os.path.exists(part)
+
+    STATIC = ("librt.so.1", "libpthread.so.1", "libumem.so.1", "libc.so.1")   # (copland's, by hand)
+
+    def test_illumos(self):
+        self.assertEqual(self.guard("illumos", needed=self.STATIC), (0, "landed\n", "", True))
+        rc, out, err, kept = self.guard("illumos", needed=("libgcc_s.so.1",) + self.STATIC)
+        self.assertEqual((rc, out, kept), (1, "", False), err)
+        self.assertIn("build-holt: the illumos bko-holt must need no libgcc_s", err)
+        self.assertIn("DT_NEEDED names libgcc_s.so.1", err)
+        for data in (b"junk", b""):
+            rc, out, err, kept = self.guard("illumos", data=data)
+            self.assertEqual((rc, out, kept), (1, "", False), err)
+            self.assertIn("can't read its DT_NEEDED", err)
+
+    def test_other_platforms_are_not_looked_at(self):
+        for kw in (dict(needed=self.STATIC), dict(needed=("libgcc_s.so.1",) + self.STATIC), dict(data=b"junk")):
+            self.assertEqual(self.guard("freebsd", **kw), (0, "landed\n", "", True), kw)
+
+    def test_both_builds_are_checked_before_they_land(self):
+        with open(self.BUILD_HOLT, encoding="utf-8") as f:
+            text = f.read()
+        for part in ("$OUT/$BIN.part", "$OUT/bko-holt.part"):   # (bko-rescue's, bko-holt's)
+            p = re.escape(f'"{part}"')   # its copy out of the guest, the check, then its chmod and mv
+            self.assertRegex(text, rf" >{p}\n *no_libgcc_s {p}\n *chmod 755 {p}\n *mv {p} ", part)
+
+    # illumos-cc.sh's vm_illumos_cc: the guest's /tmp/bko-cc, for the VM build and E2 step 2's native tests
+    ILLUMOS_CC = os.path.join(WT, "testvm", "holttest1d", "illumos-cc.sh")
+    HOLT_E2 = os.path.join(WT, "testvm", "holttest1d", "holt-e2.sh")
+    WRAPPER = ('#!/bin/sh\n'
+               'for a do shift; if [ "$a" = -lgcc_s ]; then set -- "$@" -lgcc_eh; else set -- "$@" "$a"; fi; done\n'
+               'exec gcc "$@"\n')
+    LINKER = "; CARGO_TARGET_X86_64_UNKNOWN_ILLUMOS_LINKER=/tmp/bko-cc; export CARGO_TARGET_X86_64_UNKNOWN_ILLUMOS_LINKER"
+
+    def cc(self, plat, ssh_rc=0, e=True):
+        """vm_illumos_cc PLAT, illumos-cc.sh sourced, under set -euo pipefail (E; else -uo, holt-e2.sh's,
+        and its rc said), with a vm_ssh that keeps its command and what it was given (what the guest's
+        file would hold), then exits SSH_RC: (rc, stdout: the env after it, the command, the text; None
+        when vm_ssh never ran)."""
+        d = tempfile.mkdtemp(prefix="t2-bh-cc-")
+        self.addCleanup(shutil.rmtree, d, True)
+        stub = 'vm_ssh() { printf %s "$1" >"$D/cmd"; cat >"$D/text"; return "$SSH_RC"; }\n'
+        script = (f"set -{'e' if e else ''}uo pipefail\n" + stub + '. "$2"\n' +
+                  'env="PATH=/g; export PATH"\nvm_illumos_cc "$1"' + ("" if e else ' || echo "rc $?"') +
+                  '\nprintf "%s\\n" "$env"\n')
+        p = subprocess.run(["bash", "-c", script, "bash", plat, self.ILLUMOS_CC], capture_output=True, text=True,
+                           env=dict(os.environ, D=d, SSH_RC=str(ssh_rc)), timeout=30)
+        got = tuple(rd(os.path.join(d, n)) if os.path.exists(os.path.join(d, n)) else None for n in ("cmd", "text"))
+        return (p.returncode, p.stdout) + got
+
+    def test_illumos_cc_writes_the_wrapper(self):
+        self.assertEqual(self.cc("illumos"), (0, "PATH=/g; export PATH" + self.LINKER + "\n",
+                                              "cat >/tmp/bko-cc && chmod 755 /tmp/bko-cc", self.WRAPPER))
+        # The wrapper: each bare -lgcc_s, and nothing else, becomes -lgcc_eh (a gcc that prints its args).
+        d = tempfile.mkdtemp(prefix="t2-bh-cc-")
+        self.addCleanup(shutil.rmtree, d, True)
+        os.makedirs(os.path.join(d, "bin"))
+        wr(os.path.join(d, "bin", "gcc"), '#!/bin/sh\nfor a do printf "[%s]\\n" "$a"; done\n')
+        os.chmod(os.path.join(d, "bin", "gcc"), 0o755)
+        wr(os.path.join(d, "bko-cc"), self.WRAPPER)
+        args = ["-o", "out dir/x", "-lgcc_s", "", "-lgcc_s_x", "-Wl,-lgcc_s", "-lc", "-lgcc_s"]
+        p = subprocess.run(["sh", os.path.join(d, "bko-cc")] + args, capture_output=True, text=True, timeout=30,
+                           env=dict(os.environ, PATH=os.path.join(d, "bin") + os.pathsep + os.environ["PATH"]))
+        self.assertEqual((p.returncode, p.stdout.splitlines()),
+                         (0, [f"[{a}]" for a in ["-o", "out dir/x", "-lgcc_eh", "", "-lgcc_s_x", "-Wl,-lgcc_s", "-lc",
+                                                 "-lgcc_eh"]]), p.stderr)
+
+    def test_illumos_cc_elsewhere_nothing(self):
+        self.assertEqual(self.cc("freebsd"), (0, "PATH=/g; export PATH\n", None, None))
+
+    def test_illumos_cc_failed_write_fails_the_build(self):
+        rc, out, cmd, text = self.cc("illumos", ssh_rc=255)
+        self.assertEqual((rc, out, text), (255, "", self.WRAPPER))   # (set -e: nothing after it ran)
+        rc, out, cmd, text = self.cc("illumos", ssh_rc=255, e=False)   # (holt-e2.sh's || fail_rest)
+        self.assertEqual((rc, out), (0, "rc 255\nPATH=/g; export PATH\n"))
+
+    def test_both_vm_builds_link_through_it(self):
+        # (build-holt.sh's set -e stops on a failed write; holt-e2.sh, set -uo, says so with fail_rest)
+        for path, line, build in ((self.BUILD_HOLT, r'^vm_illumos_cc "\$PLATFORM"$', "cargo build --release --offline"),
+                                  (self.HOLT_E2, r'^vm_illumos_cc "\$PLATFORM" \|\| fail_rest ".+"$',
+                                   "cargo test --no-run --offline")):
+            with open(path, encoding="utf-8") as f:
+                text = f.read()
+            self.assertNotIn("/tmp/bko-cc &&", text, path)   # (the wrapper in one place)
+            src = re.search(r'^\. "\$HERE/illumos-cc\.sh"$', text, re.M)   # (beside the script, as its siblings)
+            call = re.search(line, text, re.M)
+            self.assertIsNotNone(src, path)
+            self.assertIsNotNone(call, path)
+            self.assertLess(src.start(), call.start(), path)
+            self.assertLess(call.start(), text.find(build), path)
+            self.assertLess(text.find('env="PATH=$GUEST_PATH; export PATH"'), call.start(), path)
+
+
 @unittest.skipUnless(modern_bash(), "needs bash 4 or newer with timeout and realpath (the test hosts')")
 class BuildHoltStdin(unittest.TestCase):
     """2026-12-15, the first bko-rescue round: `ssh HOST bash -s <<EOS` ran build-holt.sh for
@@ -2406,7 +2824,7 @@ class Ht1BootStatePid1(unittest.TestCase):
                                      ("shepherd", "/gnu/store/x-guile-3.0.9/bin/guile", "herd", ["shepherd", "down x"])):
             with self.subTest(cmd=cmd, exe=exe):
                 self.assertEqual(self.run_it(comm, exe, (cmd,), rundir=False), want)
-        self.assertEqual(self.run_it("runit", "/usr/bin/runit", (), rundir=False), ["unknown init"])
+        self.assertEqual(self.run_it("newinit", "/usr/bin/newinit", (), rundir=False), ["unknown init: newinit (/usr/bin/newinit)"])
 
 
 class Ht1BootState66(unittest.TestCase):
@@ -2441,9 +2859,10 @@ printf 'Name        : %s\\nVersion     : 0.9.2.0\\nStatus      : \\033[1;32m%s\\
           "boot@system:hwclock": "enabled, done since 4s by boot", "boot@system": "enabled, done since 4s by boot",
           "old": "disabled, down"}
 
-    def run_it(self, status, first=None, comm="66-scandir", shell=None):
+    def run_it(self, status, first=None, comm="66-scandir", shell=None, jump=0):
         """BOOTSTATE's (stdout lines, stderr): PID 1 COMM, `66 status NAME`'s Status STATUS[NAME]
-        (FIRST[NAME] on the first call), under SHELL (the first of shells() by default)."""
+        (FIRST[NAME] on the first call), under SHELL (the first of shells() by default), the first
+        sleep taking JUMP s more than it was asked."""
         shell = shell or self.shells()[0]
         text = re.search(r"^BOOTSTATE='(.*?)'$", self.HT1, re.M | re.S)[1]
         with tempfile.TemporaryDirectory() as d:
@@ -2467,7 +2886,7 @@ printf 'Name        : %s\\nVersion     : 0.9.2.0\\nStatus      : \\033[1;32m%s\\
             with open(os.path.join(d, "s", "clock"), "w") as f:
                 f.write("1000\n")
             for n, body in (("66", self.STUB66), ("timeout", 'shift; exec "$@"'), ("date", 'cat "$S/clock"'),
-                            ("sleep", 'c=$(cat "$S/clock"); echo $((c + $1)) >"$S/clock"')):
+                            ("sleep", f'c=$(cat "$S/clock"); [ $c != 1000 ] || c=$((c + {jump})); echo $((c + $1)) >"$S/clock"')):
                 with open(os.path.join(d, "bin", n), "w") as f:
                     f.write(body if body.startswith("#!") else "#!/bin/sh\n" + body + "\n")
                 os.chmod(os.path.join(d, "bin", n), 0o755)
@@ -2511,8 +2930,10 @@ printf 'Name        : %s\\nVersion     : 0.9.2.0\\nStatus      : \\033[1;32m%s\\
                     self.assertEqual(err, "bootstate: waited 2 s for 66\n")
 
     def test_one_with_no_status_is_waited_for_then_down(self):
+        # The first sleep takes 282 s of the clock, the last 18 s go by twos: 2 s a look all the way
+        # was 150 looks of some 30 processes, 34 s of CPU (2026-12-23).
         st = {**self.UP, "sshd": ""}
-        out, err = self.run_it(st)
+        out, err = self.run_it(st, jump=280)
         self.assertEqual(out, ["66", "down sshd"])
         self.assertIn("bootstate: waited 300 s for 66", err)
 

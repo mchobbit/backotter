@@ -145,13 +145,17 @@ class Churn(unittest.TestCase):
             (self.root / rel).unlink()
         rc, out = self.after((f"home/m/.dbus/session-bus/{BUS}", "DBUS_SESSION_BUS_PID=2995\n"))
         self.assertEqual(rc, 0, out)
-        # A new display's, and one from a different machine ID.
+        # A new display's beside it, and one from a different machine ID; but
+        # nothing removes one.
+        rc, out = self.after(("home/m/.dbus/session-bus/0123-1", "DBUS_SESSION_BUS_PID=2995\n"))
+        self.assertEqual(rc, 0, out)
         a = self.manifest("a.tsv")
-        (self.root / f"home/m/.dbus/session-bus/{BUS}").rename(self.root / "home/m/.dbus/session-bus/0123-1")
+        (self.root / f"home/m/.dbus/session-bus/{BUS}").unlink()
         buf = io.StringIO()
         with contextlib.redirect_stdout(buf):
             rc = M.compare(str(a), str(self.manifest("b.tsv")))
-        self.assertEqual(rc, 0, buf.getvalue())
+        self.assertEqual(rc, 1, buf.getvalue())
+        self.assertIn(f"\nmissing: home/m/.dbus/session-bus/{BUS}\n", buf.getvalue())
 
     def test_dbus_only_session_bus(self):
         put(self.root, "home/m/.dbus/other", "x\n")
@@ -522,20 +526,20 @@ class VoidAdjtime(unittest.TestCase):
         self.assertIn("Void: other bytes expected, same size, mode and owner: etc/adjtime", out)
 
     def test_another_mode(self):
-        self.held(lambda: (self.shutdown(), os.chmod(self.root / "etc/adjtime", 0o600)), "changed: etc/adjtime")
+        self.held(lambda: (self.shutdown(), os.chmod(self.root / "etc/adjtime", 0o600)), "changed: etc/adjtime (mode 0o100644 -> 0o100600)")
 
     def test_another_owner(self):
         rc, out = self.compare(self.shutdown)
         self.assertEqual(rc, 0, out)
         a, b = self.t / "a.tsv", self.t / "b.tsv"
         rows = [ln.split("\t") for ln in b.read_text().splitlines()]
-        for col in (2, 3):
+        for col, what in ((2, "uid"), (3, "gid")):
             with self.subTest(col=col):
                 b.write_text("".join("\t".join([*r[:col], "12345", *r[col + 1:]] if r[0] == "etc/adjtime" else r) + "\n" for r in rows))
                 buf = io.StringIO()
                 with contextlib.redirect_stdout(buf):
                     self.assertEqual(M.compare(str(a), str(b)), 1)
-                self.assertIn("\nchanged: etc/adjtime\n", buf.getvalue())
+                self.assertRegex(buf.getvalue(), rf"\nchanged: etc/adjtime \({what} [0-9]+ -> 12345\)\n")
 
     def test_another_label(self):
         label = [b"system_u:object_r:adjtime_t:s0\x00"]
@@ -630,7 +634,7 @@ class Boot66Churn(unittest.TestCase):
     def test_another_mode_is_held(self):
         rc, out = self.compare(lambda: (self.boot(), os.chmod(self.root / "etc/hostname", 0o600)))
         self.assertEqual(rc, 1, out)
-        self.assertIn("\nchanged: etc/hostname\n", out)
+        self.assertIn("\nchanged: etc/hostname (mode 0o100644 -> 0o100600)\n", out)
         self.assertNotIn("changed: etc/localtime", out)
 
     def test_gone_or_new_is_held(self):
@@ -735,7 +739,7 @@ class LinuxLiteChurn(unittest.TestCase):
     def test_another_mode_is_held(self):
         rc, out = self.compare(lambda: (self.boot(), os.chmod(self.root / self.OS_RELEASE, 0o600)))
         self.assertEqual(rc, 1, out)
-        self.assertIn(f"\nchanged: {self.OS_RELEASE}\n", out)
+        self.assertIn(f"\nchanged: {self.OS_RELEASE} (mode 0o100644 -> 0o100600)\n", out)
         self.assertNotIn(f"changed: {self.ICON}", out)
 
     def test_each_by_its_writer(self):
@@ -881,9 +885,12 @@ class PclinuxosChurn(unittest.TestCase):
                 d.unlink()
             put(self.root, "var/run/ConsoleKit/database", "")
             d.chmod(0o755)
-        rc, out = self.compare(lambda: (shutil.rmtree(user), (self.root / "var/run/new/d").mkdir(parents=True),
-                                        (d / "database").unlink(), (self.root / "var/run/sshd.pid").chmod(0o600)))
+        rc, out = self.compare(lambda: (shutil.rmtree(user), (self.root / "var/run/new/d").mkdir(parents=True), (d / "database").unlink(),
+                                        self.touch("var/run/sshd.pid", "4711\n")))
         self.assertEqual(rc, 0, out)
+        rc, out = self.compare(lambda: (self.touch("var/run/sshd.pid", "4712\n"), (self.root / "var/run/sshd.pid").chmod(0o600)))
+        self.assertEqual(rc, 1, out)
+        self.assertIn("\nchanged: var/run/sshd.pid (mode 0o100644 -> 0o100600)\n", out)
 
     def test_the_config_link_must_lead_where_it_did(self):
         def elsewhere():
@@ -1754,7 +1761,7 @@ class SystemdFirstBoot(unittest.TestCase):
                 buf = io.StringIO()
                 with contextlib.redirect_stdout(buf):
                     self.assertEqual(M.compare(str(self.t / "a.tsv"), str(root)), 1)
-                self.assertIn("\nchanged: tmp\n", buf.getvalue())
+                self.assertIn("\nchanged: tmp (", buf.getvalue())
 
     def test_tmp_other_labels(self):
         for label in (b"system_u:object_r:unlabeled_t:s0\x00", b"unconfined_u:object_r:tmp_t:s0\x00", b"system_u:object_r:tmp_t:s0:c1\x00"):
@@ -2127,7 +2134,9 @@ class LvmBackup(unittest.TestCase):
     etc/lvm/archive"; AlmaLinux, Gentoo, Tumbleweed and Rocky on the A100
     the same, hidden by EXPECTED's etc/lvm/archive/* and etc/lvm/backup/*).
     Now a group's files may differ only where the baseline has no backup of
-    it, or the dumps (--lvm) name it: a thin pool, a fit, a seqno too small."""
+    it, or the dumps (--lvm) name it: a thin pool, a fit (--fitted: sizes that
+    changed where load fitted nothing are the restore's fault), a seqno too
+    small."""
 
     ARCHIVED = ("etc/lvm/archive/vg0_00000-1611826341.vg", "etc/lvm/archive/vg0_00001-2042281237.vg")
 
@@ -2166,7 +2175,7 @@ class LvmBackup(unittest.TestCase):
             paths.append(str(p))
         return tuple(paths)
 
-    def compare(self, change, lvm=None):
+    def compare(self, change, lvm=None, **kw):
         a, b = self.t / "a.tsv", self.t / "b.tsv"
         with mock.patch.object(M, "xattrs", lambda p: "-"):
             M.write(str(self.root), str(a))
@@ -2174,7 +2183,7 @@ class LvmBackup(unittest.TestCase):
             M.write(str(self.root), str(b))
         buf = io.StringIO()
         with contextlib.redirect_stdout(buf):
-            rc = M.compare(str(a), str(b), lvm=lvm)
+            rc = M.compare(str(a), str(b), lvm=lvm, **kw)
         return rc, buf.getvalue()
 
     def test_drift_fails(self):
@@ -2218,13 +2227,45 @@ class LvmBackup(unittest.TestCase):
         for vg in ("vg0", "data"):
             put(self.root, f"etc/lvm/backup/{vg}", "seqno = 3\n")
         lvm = self.dumps([self.group("vg0", 3), self.group("data", 5)], [self.group("vg0", 4, pv=22548578304), self.group("data", 6)])
-        rc, out = self.compare(self.drift, lvm)
+        rc, out = self.compare(self.drift, lvm, fitted=True)
         self.assertEqual(rc, 0, out)
         self.assertIn("LVM: vg0: seqno 3 in the source's dump, 4 restored; fitted", out)
-        rc, out = self.compare(lambda: self.drift("data"), lvm)
+        self.assertNotIn("fitted nothing", out)
+        rc, out = self.compare(lambda: self.drift("data"), lvm, fitted=True)
         self.assertEqual(rc, 1, out)
         self.assertIn("changed: etc/lvm/backup/data\n", out)
         self.assertNotIn("etc/lvm/backup/vg0\n", out)
+
+    def test_other_sizes_without_a_fit_excuse_nothing(self):
+        """A PV of another size, and an LV, where the restore fitted nothing:
+        the group came back wrong, and its line says which it is."""
+        put(self.root, "etc/lvm/backup/vg0", "seqno = 3\n")
+        lv = self.group("vg0", 4)
+        lv["logical_volumes"][0]["size_bytes"] -= 4194304
+        for other in (self.group("vg0", 4, pv=22548578304), lv):
+            rc, out = self.compare(self.drift, self.dumps([self.group("vg0", 3)], [other]))
+            self.assertEqual(rc, 1, out)
+            self.assertIn("changed: etc/lvm/backup/vg0\n", out)
+            self.assertIn("LVM: vg0: seqno 3 in the source's dump, 4 restored; its PV's or LVs' sizes aren't the source's, "
+                          "and the restore fitted nothing\n", out)
+            for rel in (*self.ARCHIVED, "etc/lvm/archive"):
+                p = self.root / rel
+                p.rmdir() if p.is_dir() else p.unlink()
+            put(self.root, "etc/lvm/backup/vg0", "seqno = 3\n")
+
+    def test_command_line_fitted(self):
+        """--fitted, bs1-verify's where load's plan says it fitted the layout."""
+        put(self.root, "etc/lvm/backup/vg0", "seqno = 3\n")
+        a, b = self.t / "a.tsv", self.t / "b.tsv"
+        lvm = self.dumps([self.group("vg0", 3)], [self.group("vg0", 4, pv=22548578304)])
+        with mock.patch.object(M, "xattrs", lambda p: "-"):
+            M.write(str(self.root), str(a))
+            self.drift()
+            M.write(str(self.root), str(b))
+        for args, want in ((["--lvm", *lvm], 1), (["--lvm", *lvm, "--fitted"], 0), (["--fitted"], 1)):
+            with mock.patch.object(sys, "argv", ["bs1-manifest", "--compare", str(a), str(b), *args]), \
+                    contextlib.redirect_stdout(io.StringIO()):
+                self.assertEqual(M.main(), want, args)
 
     def test_small_seqno(self):
         """A read-only LV's lvchange and vgcfgrestore's commit: seqno 1 lands at 2."""

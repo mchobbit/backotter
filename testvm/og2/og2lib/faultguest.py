@@ -190,7 +190,8 @@ def plain_holt(tree, job, runner=None):
         lock = ["--locked"] if os.path.isfile(os.path.join(src, "Cargo.lock")) else []
         rc, log = runner.cmd(["cargo", "build", "--release", "--offline", *lock, "--manifest-path",
                               os.path.join(src, "Cargo.toml"), "--bin", "bko-holt"],
-                             env={"CARGO_TARGET_DIR": os.path.join(d, "target")}, timeout=LC.BUILD_TIMEOUT_S)
+                             env={"CARGO_TARGET_DIR": os.path.join(d, "target"), **LC.stable_env()},
+                             timeout=LC.BUILD_TIMEOUT_S)
         built = os.path.join(d, "target", "release", "bko-holt")
         if rc or not os.path.isfile(built):
             raise Harness(f"S4a's plain bko-holt did not build in {src}: {LC.tail(log, 8)}")
@@ -347,8 +348,9 @@ class Runner:
         self.sock = os.path.join(self.ram, "qmp.sock")
         if len(self.sock) > 100:
             self.sock = os.path.join("/tmp", f"og2-{F.short(self.run_id, self.job_id)}.sock")
-        self.scratch = F.make_scratch(self.ram, int(self.p.get("scratch_n", F.SCRATCH_N)),
-                                      int(self.p.get("scratch_bytes", F.SCRATCH_BYTES)))
+        if not self.scratch:                  # a second boot keeps them (host-check's fault-guest, OG2-1)
+            self.scratch = F.make_scratch(self.ram, int(self.p.get("scratch_n", F.SCRATCH_N)),
+                                          int(self.p.get("scratch_bytes", F.SCRATCH_BYTES)))
         port, self.release = self.layer.claim_port()
         os.makedirs(os.path.join(self.ram, "artifacts"), exist_ok=True)
         serial = os.path.join(self.ram, "artifacts", "serial.log")

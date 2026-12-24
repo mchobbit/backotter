@@ -23,6 +23,9 @@ import sys
 import termios
 import time
 
+sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
+import drive  # noqa: E402  (pty_traits, tty_attrs, sys_path)
+
 BIN = os.path.abspath(sys.argv[1]) if len(sys.argv) > 1 else "bko-rescue"
 FAILS = []
 
@@ -46,9 +49,10 @@ class Pty:
     def __init__(self, args, rows=24, cols=80, env=None):
         self.master, self.slave = os.openpty()
         fcntl.ioctl(self.slave, termios.TIOCSWINSZ, struct.pack("HHHH", rows, cols, 0, 0))
-        e = {"PATH": "/usr/bin:/bin", "TERM": "xterm", "LANG": "C.UTF-8"}
+        e = {"PATH": ":".join(drive.sys_path()), "TERM": "xterm", "LANG": "C.UTF-8"}
         e.update(env or {})
         self.before = termios.tcgetattr(self.slave)
+        self.name = os.ttyname(self.slave)
         self.p = subprocess.Popen(
             [BIN] + args, stdin=self.slave, stdout=self.slave, stderr=subprocess.PIPE,
             env=e, start_new_session=True, preexec_fn=controlling_tty)
@@ -83,15 +87,9 @@ class Pty:
         return code, err
 
     def attrs(self):
-        try:
-            return termios.tcgetattr(self.slave)
-        except termios.error:
-            # macOS (development only) revokes the pty once its session's
-            # leader exits, so our slave fd is dead; its master shares the
-            # one termios and still reads it.
-            if sys.platform != "darwin":
-                raise
-            return termios.tcgetattr(self.master)
+        # Where the run's end revoked our slave fd, from the master
+        # (drive.Traits.revokes).
+        return drive.tty_attrs(self.slave, self.master)
 
     def close(self):
         os.close(self.master)
@@ -155,19 +153,23 @@ def test_check_tty():
     check(p.returncode == 1 and b"not a terminal" in p.stdout, "--check-tty fails without a terminal")
 
 
-def profile(env, rows=24, cols=80, args=()):
+def profile(env, rows=24, cols=80, args=(), name=None):
     t = Pty(["--profile"] + list(args), rows, cols, env)
     code, _ = t.wait()
     t.close()
+    if name is not None:
+        name.append(t.name)
     text = t.out.decode(errors="replace").replace("\r", "")
     return code, dict(l.split(" ", 1) for l in text.splitlines() if " " in l)
 
 
 def test_profile():
-    code, d = profile({})
-    # macOS (development only) names its ptys ttysNNN.
-    check(code == 0 and d.get("tty", "").startswith("ttys" if sys.platform == "darwin" else "pts/"),
-          "--profile names the pty: %r" % d.get("tty"))
+    name = []
+    code, d = profile({}, name=name)
+    # The pty's name as ttyname(3) has it, less /dev/: pts/N on Linux,
+    # FreeBSD, NetBSD and illumos, ttysNNN on macOS, ttypN on OpenBSD.
+    check(code == 0 and name[0] == "/dev/" + d.get("tty", ""),
+          "--profile names the pty: %r (%s)" % (d.get("tty"), name[0]))
     check(d.get("lines", "").startswith("utf8") and d.get("colour", "").startswith("on"),
           "ssh-style pty, C.UTF-8: utf8, colour")
     check(d.get("size") == "80x24", "size 80x24: %r" % d.get("size"))
@@ -182,6 +184,15 @@ def test_profile():
           "overrides from the environment and the flag")
     _, d = profile({"TERM": "dumb"})
     check(d.get("mode", "").startswith("plain"), "TERM=dumb is plain mode")
+    # Read only once it would have exited: as its session's leader its
+    # exit revokes the pty, and FreeBSD throws away what is unread then,
+    # unless bko-rescue drained it first (tty::drain_if_leader).
+    t = Pty(["--profile"])
+    time.sleep(0.5)
+    code, _ = t.wait()
+    t.close()
+    check(code == 0 and b"caps " in t.out and b"esc " in t.out,
+          "--profile's lines reach a reader that comes late (%d bytes)" % len(t.out))
 
 
 def spike_run(name, args, env, utf8, dec=False):

@@ -12,7 +12,8 @@
 //! labels such as EFI or swap0).  A recovery key, a secret's value (a
 //! `password=`, `password2=`, `pass=`, `pass2=`, `passwd=`, `passphrase=`
 //! or `secret=` item, LILO's or a mount's, in its `KEY=VALUE`, `--KEY
-//! VALUE` and `"KEY": "VALUE"` forms; a URL's password; a CIFS user name's
+//! VALUE` and `"KEY": "VALUE"` forms; a URL's password, and a repository's
+//! or its start wherever it stands (`Passwords`); a CIFS user name's
 //! `%PASS`), and a network mount's whole options field
 //! (`scrub::is_network_mount`) are never in a report, `--no-redact` or not.
 //! load hides the same in everything it prints and logs
@@ -26,7 +27,9 @@
 
 use crate::json::Value;
 
+pub(crate) mod address;
 mod collect;
+mod passwords;
 mod redactor;
 mod scrub;
 mod seal;
@@ -36,11 +39,13 @@ mod spans;
 mod tables;
 
 pub use collect::Collector;
+pub use passwords::Passwords;
 pub use redactor::Redactor;
 pub use scrub::{
     MOUNT_OPTIONS_MARK, PASSWORD_MARK, RECOVERY_KEY_MARK, scrub_passwords, scrub_recovery_keys,
     scrub_value,
 };
+pub(crate) use scrub::{scrub_mount_lines, with_items};
 pub use tables::{STRIP_MIN, is_b64_key, is_blob_key};
 
 use spans::{is_alnum, is_hex};
@@ -127,17 +132,77 @@ enum Edge {
     Right,
     /// Not preceded by one (a serial in FreeBSD's DISK-SERIALp2).
     Left,
+    /// A word, but not in a flag's name (`--repo`), nor in that of a
+    /// program of bko-holt's (`restic-bko`).
+    Own,
+    /// A word that is a repository's login name where it stands: before
+    /// `@`, between an address's `//` and `:`, after opendal's
+    /// `OPENDAL_USER` (a command line's or an `env` pair's), or `ASKED`.
+    Login,
+    /// A word that is its server there: after `//` or `@`, or where ssh's
+    /// errors name it ("connect to host HOST port 22", "No ED25519 host
+    /// key is known for [HOST]:2222", "Permanently added 'HOST' ...") or an
+    /// archiver's ("lookup HOST: no such host").
+    Server,
 }
+
+/// Where an archiver and ssh say which server they ask for: the login name
+/// where a password is taken for a port (`https://zelda:12/34@hyrule`).
+const ASKED: [&str; 4] = ["lookup ", "to host ", "hostname ", "address "];
 
 impl Edge {
     fn fits(self, b: &[u8], i: usize, len: usize) -> bool {
         let edge = |c: u8| match self {
             Self::Any => false,
-            Self::Word | Self::Right | Self::Left => is_alnum(c),
             Self::Hex => is_hex(c),
+            _ => is_alnum(c),
+        };
+        let next = b.get(i + len);
+        let after = |said: &[&str]| {
+            let b = b[..i].strip_suffix(b"[").unwrap_or(&b[..i]);
+            said.iter().any(|s| b.ends_with(s.as_bytes()))
         };
         (self == Self::Right || i == 0 || !edge(b[i - 1]))
             && (self == Self::Left || b.get(i + len).is_none_or(|&c| !edge(c)))
+            && match self {
+                Self::Own => {
+                    let name = |c: &u8| is_alnum(*c) || b"-_".contains(c);
+                    let from = b[..i].iter().rposition(|c| !name(c)).map_or(0, |k| k + 1);
+                    !b[from..].starts_with(b"--")
+                        && !b[..i].ends_with(b"bko-")
+                        && !b[i + len..].starts_with(b"-bko")
+                }
+                Self::Login | Self::Server if after(&ASKED) => true,
+                Self::Login => {
+                    next == Some(&b'@')
+                        || next == Some(&b':') && after(&["//"])
+                        || after(&[
+                            "OPENDAL_USER=",
+                            "\"OPENDAL_USER\",\"",
+                            "\"OPENDAL_USER\", \"",
+                        ])
+                }
+                Self::Server => {
+                    after(&[
+                        "//",
+                        "@",
+                        "known for ",
+                        "key for ",
+                        "Connection to ",
+                        "Timeout, server ",
+                        "-R \"",
+                        "valid for ",
+                        "valid for name \"",
+                        "valid for name \\\"",
+                        ", not ",
+                        "to match ",
+                    ]) || after(&["'"])
+                        && [&b"'"[..], b",", b"]", b" ("]
+                            .iter()
+                            .any(|s| b[i + len..].starts_with(s))
+                }
+                _ => true,
+            }
     }
 }
 
@@ -173,6 +238,12 @@ enum Ident {
     /// (`Collector::learn_keyed`): the value, and each form it takes as
     /// [before, the value as written there, after].
     Keyed(Kind, String, Vec<[String; 3]>),
+    /// A repository's login name (`Kind::User`) or server
+    /// (`Kind::Hostname`), which is a `Name` too: replaced where it stands
+    /// as one (`Edge::Login`, `Edge::Server`) even if it is too short, or
+    /// too common a word, for that.  One that is a word of bko-holt's own
+    /// is no `Name`; if true, it is replaced wherever `Edge::Own` fits.
+    Login(Kind, String, bool),
     /// A string given to be stripped (report-bug's `--strip-file`): replaced
     /// wherever it appears, as an other identifier.
     Strip(String),

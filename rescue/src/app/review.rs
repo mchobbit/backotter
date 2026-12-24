@@ -11,7 +11,10 @@
 //!   when a target holds an earlier restore of the layout (`ours`, not the
 //!   source's own disk, unrecorded, and `resumable`: known to be another
 //!   disk).  Go on only when status's `resume.go_on` says so; else Start
-//!   again alone.  Go on's runs are status's `resume.stages`, each `--only
+//!   again alone.  When status can't name the backup the disks were being
+//!   filled from (`marks.snapshot`), Go on is said to be for the chosen
+//!   one alone and doesn't have the focus.
+//!   Go on's runs are status's `resume.stages`, each `--only
 //!   STAGE --commit`: when they begin with `open` (RT10o), which opens
 //!   what the first session made and makes nothing, Review's plan may
 //!   name `erase_required` for those disks (they have no record until
@@ -25,12 +28,18 @@
 //!   list is the plan's `will_erase` (and every target the run writes);
 //!   each is confirmed by the last six characters of its serial, typed
 //!   (case aside), or, with no serial of its own, by its size and kernel
-//!   name.  Restore's run is then Review's arguments with `--through
+//!   name.  What was typed is kept with the disk it confirmed
+//!   (`DiskId`: node, link, path, size, model, serial), so a replan that
+//!   puts another disk at a row asks for that one again; Shell and the
+//!   bystander's help clear them all.  Restore's run is then Review's
+//!   arguments with `--through
 //!   close --commit --expect-plan` (`Load::run_of`): restore.rs runs
 //!   it.
 //! - Start again (J14's interim): Review plans `--through plan` with
 //!   every target in `--erase` and shows each ERASED (with this session's
-//!   record the plan skips partition, so it says no target is wiped), and
+//!   record the plan skips partition, so it says no target is wiped, and
+//!   may name the copy there, `other_snapshot` or `remake_after_restore`:
+//!   passed over), and
 //!   the runs are `--only close` when anything is open, `--only
 //!   partition` (the stage that wipes them), `--through close`.  The
 //!   containers are made anew, so their passphrases are asked again,
@@ -106,6 +115,52 @@ pub fn confirm_by(c: &plan::Disk) -> (String, bool) {
         }
         None => (format!("{} {}", gb(c.size_bytes), Clean::line(&c.node, NODE_MAX).as_str()), false),
     }
+}
+
+/// The disk a typed confirmation confirmed, as Review's plan named it:
+/// a replan that puts another disk at the row (another model of the same
+/// rounded size at the same kernel name, with no serial of its own) is
+/// another disk, and its confirmation is asked again (audit 2026-12-23
+/// F11).
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub(crate) struct DiskId {
+    node: String,
+    by_id: Option<String>,
+    path: String,
+    size_bytes: u64,
+    model: Option<String>,
+    serial: Option<String>,
+}
+
+impl DiskId {
+    pub(crate) fn of(c: &plan::Disk) -> DiskId {
+        DiskId { node: c.node.clone(), by_id: c.by_id.clone(), path: c.path.clone(), size_bytes: c.size_bytes, model: c.model.clone(), serial: c.serial.clone() }
+    }
+}
+
+/// A confirmation typed on Review, with the disk it confirmed.
+#[derive(Clone, Debug)]
+pub(crate) struct Typed {
+    pub(crate) id: DiskId,
+    pub(crate) value: String,
+}
+
+/// Review's fields for the disks SHOWN, a value a row: what was typed for
+/// that same disk (`DiskId`), else nothing.  A row whose disk changed
+/// since is asked again.
+pub(crate) fn typed_for(kept: &[Typed], shown: &[plan::Disk]) -> Vec<String> {
+    shown
+        .iter()
+        .map(|c| {
+            let id = DiskId::of(c);
+            kept.iter().find(|t| t.id == id).map(|t| t.value.clone()).unwrap_or_default()
+        })
+        .collect()
+}
+
+/// What Review's fields TYPED confirmed, each with its row's disk.
+pub(crate) fn typed_of(typed: Vec<String>, shown: &[plan::Disk]) -> Vec<Typed> {
+    typed.into_iter().zip(shown).filter(|(v, _)| !v.is_empty()).map(|(value, c)| Typed { id: DiskId::of(c), value }).collect()
 }
 
 /// Review's row for a disk: `ERASED  1.00 TB  CT1000P3PSSD8  2318E6F3A9C1`,
@@ -481,14 +536,26 @@ impl App {
         }
         text.push_str("\n\n");
         let mut m;
+        // The choices come after the disks: room for every one's line.
+        let room = cap::PROBLEM * (1 + self.map.len());
         if st.go_on {
-            text.push_str(s::RESUME_CHOICES);
-            m = Message::new(Chrome::ours(s::SCR_RESUME, s::RESUME_TITLE), Clean::text(&text, cap::PROBLEM));
+            // The copy deletes nothing: over another backup's it would
+            // leave both backups' files there.
+            let sure = st.makes_anew() || (st.snapshot.is_some() && st.snapshot == self.snap_arg());
+            text.push_str(&if sure { s::RESUME_CHOICES.to_string() } else { s::resume_choices_unsure(&self.snap_when().0) });
+            m = Message::new(
+                Chrome::ours(s::SCR_RESUME, s::RESUME_TITLE),
+                Clean::text(&text, room),
+            );
             m.buttons = vec![Button::other(s::BTN_GO_ON, None, B_GO_ON), Button::other(s::BTN_START_AGAIN, None, B_START_AGAIN), Button::back()];
+            m.focus = if sure { 0 } else { 2 };
         } else {
             let why: Vec<String> = st.why_not.iter().take(4).map(|w| Clean::line(w, cap::LINE).as_str().to_string()).collect();
             text.push_str(&s::resume_only_again(&why.join("; ")));
-            m = Message::new(Chrome::ours(s::SCR_RESUME, s::RESUME_TITLE), Clean::text(&text, cap::PROBLEM));
+            m = Message::new(
+                Chrome::ours(s::SCR_RESUME, s::RESUME_TITLE),
+                Clean::text(&text, room),
+            );
             m.buttons = vec![Button::other(s::BTN_START_AGAIN, None, B_START_AGAIN), Button::back()];
         }
         m.chrome.keys = Some(o(s::RESUME_KEYS));
@@ -553,10 +620,14 @@ impl App {
         // (`remake_after_restore`), which Go on's runs never do (status's
         // `resume.stages`).
         let opens = go_on && self.status.as_ref().is_some_and(plan::Status::opens);
+        // Start again's `--only partition` wipes the copy the plan still
+        // finds there, another backup's (`other_snapshot`) or not
+        // (`remake_after_restore`).
         let problems: Vec<plan::Problem> = p
             .problems
             .iter()
             .filter(|x| !(again && open && x.code == "ours_busy") && !(opens && ["erase_required", "remake_after_restore"].contains(&x.code.as_str())))
+            .filter(|x| !(again && ["other_snapshot", "remake_after_restore"].contains(&x.code.as_str())))
             .cloned()
             .collect();
         let full = ui.full_screen();
@@ -618,13 +689,19 @@ impl App {
             text.push_str(&s::by_size_text(e));
         }
         let mut after: Vec<String> = Vec::new();
+        let mut own: Vec<(String, String)> = Vec::new();
         for pair in &p.disks {
             let Some(t) = &pair.target else { continue };
             if t.same_identity {
                 if let Some(c) = p.candidate(&t.node) {
-                    after.push(s::own_disk_review(&disk_name(c.model.as_deref(), &c.node), &host, &super::disks::role(pair), &date));
+                    own.push((disk_name(c.model.as_deref(), &c.node), super::disks::role(pair)));
                 }
             }
+        }
+        match own.as_slice() {
+            [] => {}
+            [(name, role)] => after.push(s::own_disk_review(name, &host, role, &date)),
+            all => after.push(s::own_disks_review(all, &host, &date)),
         }
         let changes = self.changes(&p);
         let problem = problems.first().map(|x| Clean::line(&x.text, cap::PROBLEM).as_str().to_string());
@@ -663,14 +740,16 @@ impl App {
         plain.push('\n');
         plain.push_str(&after.join("\n"));
         after.push(s::NOTHING_CHANGED.to_string());
+        // Room for every disk's words, however many there are.
+        let room = cap::PROBLEM * (2 + p.candidates.len());
         let mut d = Review {
             chrome: Chrome::ours(s::SCR_REVIEW, s::REVIEW_TITLE),
             text: Clean::text(&text, cap::PROBLEM),
             rows,
-            after: Clean::text(&after.join("\n"), cap::PROBLEM * 2),
+            after: Clean::text(&after.join("\n"), room),
             blocked: blocked.as_deref().map(|b| Clean::text(b, cap::PROBLEM)),
             notice: None,
-            plain: Clean::text(&plain, cap::PROBLEM * 4),
+            plain: Clean::text(&plain, room * 2),
             buttons: Vec::new(),
         };
         // bko-holt refuses --reformat with --fit: no Advanced once
@@ -693,7 +772,10 @@ impl App {
         }
         d.buttons.push(Button::back());
         d.chrome.keys = Some(o(if self.opts.dry_run { s::REVIEW_KEYS_DRY } else { s::REVIEW_KEYS }));
-        let mut typed = std::mem::take(&mut self.serials);
+        // What was typed for each disk shown, kept when it is still the
+        // same disk (`DiskId`): a replan that put another disk at a row
+        // asks for it again.
+        let mut typed = typed_for(&std::mem::take(&mut self.serials), &shown);
         loop {
             let a = ui.review(&d, &mut typed);
             match a {
@@ -709,14 +791,14 @@ impl App {
                         continue;
                     }
                     if let Some(x) = problems.first() {
-                        self.serials = typed;
+                        self.serials = typed_of(typed, &shown);
                         let g = self.review_problem(ui, x);
                         if matches!(g, Go::BackTo(_)) {
                             self.serials.clear();
                         }
                         return g;
                     }
-                    self.serials = typed;
+                    self.serials = typed_of(typed, &shown);
                     self.reviewed = self.runs_of(&l, &p.plan_sha256, open);
                     self.confirmed = shown;
                     self.confirmed_erase = !go_on;
@@ -724,7 +806,7 @@ impl App {
                 }
                 Answer::Button(B_COMMANDS) => {
                     if let Some(g) = self.commands(ui, &p, opens) {
-                        self.serials = typed;
+                        self.serials = typed_of(typed, &shown);
                         return g;
                     }
                 }
@@ -735,7 +817,7 @@ impl App {
                     }
                     Ok(false) => {}
                     Err(g) => {
-                        self.serials = typed;
+                        self.serials = typed_of(typed, &shown);
                         return g;
                     }
                 },
@@ -744,7 +826,7 @@ impl App {
                     return Go::Back;
                 }
                 a => {
-                    self.serials = typed;
+                    self.serials = typed_of(typed, &shown);
                     return Go::of(a);
                 }
             }
@@ -840,6 +922,7 @@ impl App {
             a if a.len() > 2 => v.push(s::come_back_empty(a.len(), a.iter().all(|x| x.contains('/')))),
             a => v.extend(a.iter().map(|lv| s::comes_back_empty(Clean::line(lv, cap::LINE).as_str()))),
         }
+        v.extend(self.accept_luks_defaults.iter().map(|d| s::luks_defaults_change(Clean::line(d, cap::LINE).as_str())));
         for d in &self.leave_out {
             let name = match p.disks.iter().position(|x| x.source.name == *d) {
                 Some(i) => format!("Old disk {} ({})", i + 1, disk_name(p.disks[i].source.model.as_deref(), &p.disks[i].source.name)),
@@ -858,7 +941,7 @@ impl App {
 
     /// A problem the plan still has: its help screen, with the fix its
     /// code has (holt-json.md, "Plan problems").
-    fn review_problem(&mut self, ui: &mut dyn Ui, x: &plan::Problem) -> Go {
+    pub(crate) fn review_problem(&mut self, ui: &mut dyn Ui, x: &plan::Problem) -> Go {
         let first_key = Step::Passphrase(0);
         // One LV at a time, its own words, and its own yes or no.
         let lv = x.lv.clone().filter(|_| x.code == "lv_unread");
@@ -872,21 +955,30 @@ impl App {
             .dev
             .clone()
             .filter(|d| plan::ACCEPT_EMPTY_CODES.contains(&x.code.as_str()) && !d.is_empty() && x.mount.as_deref() != Some("/") && !self.accept_empty.contains(d));
+        // A LUKS2 volume whose metadata the backup couldn't read: made with
+        // cryptsetup's defaults on a yes, and not asked again.
+        let luks = x.dev.clone().filter(|d| x.code == plan::LUKS_UNREAD && x.accept != Some(false) && !d.is_empty() && !self.accept_luks_defaults.contains(d));
         if plan::BYSTANDER_CODES.contains(&x.code.as_str()) {
-            return self.bystander_problem(ui, x);
+            // Its way on is a disk unplugged (or one pulled by mistake):
+            // whatever its answer, every confirmation is typed again.
+            let g = self.bystander_problem(ui, x);
+            self.serials.clear();
+            return g;
         }
         let fixes = match x.code.as_str() {
             "lv_unread" if lv.is_some() => vec![(s::BTN_ACCEPT_EMPTY.to_string(), Go::Swap(Step::Review))],
             "only_copy" if fs.is_some() => vec![(s::BTN_ERASE_ONLY_COPY.to_string(), Go::Swap(Step::Review))],
             "fs_unrecognised" | "zfs_not_imported" if fs.is_some() => vec![(s::BTN_ACCEPT_EMPTY.to_string(), Go::Swap(Step::Review))],
             "zfs_stale_pool" if fs.is_some() => vec![(s::BTN_ERASE_ONLY_COPY.to_string(), Go::Swap(Step::Review))],
+            plan::LUKS_UNREAD if luks.is_some() => vec![(s::BTN_LUKS_DEFAULTS.to_string(), Go::Swap(Step::Review))],
             plan::NOT_IN_BACKUP if out.is_some() => vec![(s::BTN_TO_LEAVE_OUT.to_string(), Go::Swap(Step::Review))],
             // holt-json.md, "Plan problems": a disk's, or a plan that
             // changed since it was shown, goes back to Disks.
             c if plan::DISK_CODES.contains(&c) || c == "plan_changed" => vec![(s::BTN_TO_DISKS.to_string(), Go::BackTo(Step::Disks))],
             c if plan::KEY_CODES.contains(&c) && self.history.contains(&first_key) => vec![(s::BTN_TO_PASSPHRASES.to_string(), Go::BackTo(first_key))],
-            // Made anew over this session's restore: Resume's Start again.
-            "remake_after_restore" if self.history.contains(&Step::Resume) => vec![(s::BTN_TO_RESUME.to_string(), Go::BackTo(Step::Resume))],
+            // Made anew over this session's restore, or another backup
+            // copied over it: Resume's Start again.
+            "remake_after_restore" | "other_snapshot" if self.history.contains(&Step::Resume) => vec![(s::BTN_TO_RESUME.to_string(), Go::BackTo(Step::Resume))],
             _ => Vec::new(),
         };
         let p = super::Problem {
@@ -901,6 +993,8 @@ impl App {
                 s::LEAVE_OUT_TODO
             } else if fs.is_some() && x.code == "only_copy" && matches!(x.by.as_deref(), Some("setup" | "found")) {
                 s::LEFT_OUT_TODO
+            } else if luks.is_some() {
+                s::LUKS_UNREAD_TODO
             } else if fs.is_some() && x.code == "only_copy" {
                 s::ONLY_COPY_TODO
             } else if fs.is_some() && x.code == "zfs_stale_pool" {
@@ -917,7 +1011,11 @@ impl App {
             again: true,
             back: None,
         };
-        match (self.problem(ui, p), lv, out, fs) {
+        let go = self.problem(ui, p);
+        if let (Go::Swap(Step::Review), Some(dev)) = (&go, &luks) {
+            return self.luks_defaults_question(ui, dev);
+        }
+        match (go, lv, out, fs) {
             (Go::Swap(Step::Review), Some(lv), _, _) => {
                 let text = s::accept_empty(Clean::line(&lv, cap::LINE).as_str());
                 self.accept_empty(ui, lv, s::ACCEPT_EMPTY_TITLE, &text, s::BTN_LEAVE_EMPTY)
@@ -1013,6 +1111,13 @@ impl App {
                     self.map.retain(|(src, _, _)| src != d);
                     self.fit.retain(|(src, _, _)| src != d);
                 }
+                // What was accepted may name a device of a disk now left
+                // out, which bko-holt refuses as naming nothing; its name
+                // (`VG/LV`, dm-3) doesn't say which disk it is on.  So all
+                // of it goes, and Review asks again about what is left.
+                self.accept_empty.clear();
+                self.accept_empty_pools.clear();
+                self.accept_luks_defaults.clear();
                 // What will be written changed: the serials go.
                 self.serials.clear();
                 Ok(true)
@@ -1070,6 +1175,30 @@ impl App {
                 if !self.accept_empty.contains(&dev) {
                     self.accept_empty.push(dev);
                 }
+                // What will be written changed: the serials go.
+                self.serials.clear();
+                Go::Stay
+            }
+            Answer::Ok(false) | Answer::Back => Go::Stay,
+            a => Go::of(a),
+        }
+    }
+
+    /// Whether the LUKS2 volume DEV, whose header metadata the backup
+    /// couldn't read (`luks_unread`), may be made with cryptsetup's
+    /// defaults (`--accept-luks-defaults DEV` on every load from then on):
+    /// asked on its own, the focus on No, Esc No.  Review plans again
+    /// either way.
+    fn luks_defaults_question(&mut self, ui: &mut dyn Ui, dev: &str) -> Go {
+        let text = s::luks_unread(Clean::line(dev, cap::LINE).as_str());
+        let mut q = Question::new(Chrome::ours(s::SCR_REVIEW, s::LUKS_UNREAD_TITLE), Clean::text(&text, cap::PROBLEM));
+        q.yes = o(s::BTN_USE_DEFAULTS);
+        q.no = o(s::BTN_DONT);
+        q.no_first = true;
+        q.esc_no = true;
+        match ui.yes_no(&q) {
+            Answer::Ok(true) => {
+                self.accept_luks_defaults.push(dev.to_string());
                 // What will be written changed: the serials go.
                 self.serials.clear();
                 Go::Stay
@@ -1281,6 +1410,24 @@ mod tests {
         assert_eq!(confirm_by(&c).0, "2.00 TB sdb");
         assert!(!ui::matches("", ""), "nothing never confirms");
         assert_eq!(spelled("2318E6"), "2 3 1 8 E 6");
+    }
+
+    #[test]
+    fn a_confirmation_is_kept_for_its_own_disk_only() {
+        let a = plan::Disk { node: "sdb".into(), path: "/dev/sdb".into(), size_bytes: 2_000_398_934_016, model: Some("WDC WD20EFRX-68EUZN0".into()), ..plan::Disk::default() };
+        let nvme = plan::Disk { node: "nvme0n1".into(), path: "/dev/nvme0n1".into(), size_bytes: 1_000_204_886_016, model: Some("CT1000P3PSSD8".into()), serial: Some("2318E6F3A9C1".into()), ..plan::Disk::default() };
+        let kept = typed_of(vec!["F3A9C1".into(), "2.00 TB sdb".into()], &[nvme.clone(), a.clone()]);
+        assert_eq!(typed_for(&kept, &[nvme.clone(), a.clone()]), ["F3A9C1", "2.00 TB sdb"], "the same disks: kept");
+        assert_eq!(typed_for(&kept, &[a.clone(), nvme.clone()]), ["2.00 TB sdb", "F3A9C1"], "each follows its disk");
+        // Another disk at sdb, the same rounded size, no serial: what
+        // confirms it reads the same, but it was typed for the one before.
+        let b = plan::Disk { model: Some("ST2000DM008-2UB102".into()), size_bytes: 2_000_000_000_000, ..a.clone() };
+        assert_eq!(confirm_by(&a).0, confirm_by(&b).0);
+        assert_eq!(typed_for(&kept, &[nvme.clone(), b.clone()]), ["F3A9C1", ""]);
+        for c in [plan::Disk { by_id: Some("/dev/disk/by-id/ata-X".into()), ..a.clone() }, plan::Disk { path: "/dev/sdx".into(), ..a.clone() }, plan::Disk { serial: Some("Z1".into()), ..a.clone() }] {
+            assert_eq!(typed_for(&kept, &[c]), [""], "any part of its identity changed: asked again");
+        }
+        assert!(typed_of(vec![String::new()], &[a]).is_empty(), "nothing typed, nothing kept");
     }
 
     #[test]

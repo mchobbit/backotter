@@ -1,6 +1,6 @@
 # bko-rescue: the terminal layer and its widgets
 
-Status: approved 2026-11-19, with every recommendation (D1-D13); D14 (dry run) added at the user's request 2026-11-24.  RT1 and RT2 built 2026-11-24 (see "What RT1 and RT2 found"), RT4 and RT5 the same day ahead of RT3, with a provisional table (see "What RT4 and RT5 found"), RT6 and RT7 after them (see "What RT6 and RT7 found"), RT8 after those (see "What RT8 found"), RT3 the same day on every console of the seven images, its findings folded into the table (see "What RT3 found"); RT11 on 2026-11-25 (see "What RT11 found"); RT12's first part (Disks, Passphrases, Resume, Review) the same day (see "What RT12 part 1 found"), its second part (Restore, Done, Failure) too (see "What RT12 part 2 found"); the layout from `bko-holt stick --copy` 2026-11-26 (see "What stick --copy changed"); RT9's code 2026-12-08 (see "What RT9 built": bko-rescue an optional tool in every image build, the rescue-bin set, the round's commit check; no rescue-bin filled and no image round yet); required on every image from 2026-12-14 (the user: "Ship bko-rescue from now on"; see "Required on every image"), still a tool, not the console until RT13; RT13 built 2026-12-19 on the branch `bko-rescue` (see "What RT13 built": the launchers, the test hooks, fonts, the dry run's GRUB entry; no image built with it yet); RT14 built 2026-12-19 on the same branch (see "What RT14 built": HoltTest1 `HT_VARIANT=rescue`; Linux plain and full screen PASS; after the review FreeBSD, OpenBSD, NetBSD and DragonFly plain and full screen PASS 2026-12-20 with this branch's bko-rescue and bko-holt put on the image, and again from the committed harness after the second review (`rt16a`, 7f8f0462); illumos (omnios60) plain and full screen PASS the same day, the same way; Haiku (haiku6) built, plain and full screen stopped at Make filesystems (bko-holt's load needs a restart there that neither it nor bko-rescue made); fixed 2026-12-20, plain and full screen PASS (`rt17f`, its logs since deleted; again after the review of 602cbef6, `rt18a`, and of e83e39e6, `rt19a`; with the boot told by its identity, not the clock, `rt20a`, and after that change's review, `rt21a`) (see "Haiku: the restart after partitioning" and "Haiku: the boot's identity"): bko-holt stops after partition on Haiku (exit 6), bko-rescue shows Restart to go on, and Go on resumes after the restart; the disk holding the backup is refused there too).  RT10's own spec (D12), `holt-json.md`, approved 2026-11-24 with every recommendation (J1-J21); D14's first lock amended by J6.
+Status: approved 2026-11-19, with every recommendation (D1-D13); D14 (dry run) added at the user's request 2026-11-24.  RT1 and RT2 built 2026-11-24 (see "What RT1 and RT2 found"), RT4 and RT5 the same day ahead of RT3, with a provisional table (see "What RT4 and RT5 found"), RT6 and RT7 after them (see "What RT6 and RT7 found"), RT8 after those (see "What RT8 found"), RT3 the same day on every console of the seven images, its findings folded into the table (see "What RT3 found"); RT11 on 2026-11-25 (see "What RT11 found"); RT12's first part (Disks, Passphrases, Resume, Review) the same day (see "What RT12 part 1 found"), its second part (Restore, Done, Failure) too (see "What RT12 part 2 found"); the layout from `bko-holt stick --copy` 2026-11-26 (see "What stick --copy changed"); RT9's code 2026-12-08 (see "What RT9 built": bko-rescue an optional tool in every image build, the rescue-bin set, the round's commit check; no rescue-bin filled and no image round yet); required on every image from 2026-12-14 (the user: "Ship bko-rescue from now on"; see "Required on every image"), still a tool, not the console until RT13; RT13 built 2026-12-19 on the branch `bko-rescue` (see "What RT13 built": the launchers, the test hooks, fonts, the dry run's GRUB entry; no image built with it yet); RT14 built 2026-12-19 on the same branch (see "What RT14 built": HoltTest1 `HT_VARIANT=rescue`; Linux plain and full screen PASS; after the review FreeBSD, OpenBSD, NetBSD and DragonFly plain and full screen PASS 2026-12-20 with this branch's bko-rescue and bko-holt put on the image, and again from the committed harness after the second review (`rt16a`, 7f8f0462); illumos (omnios60) plain and full screen PASS the same day, the same way; Haiku (haiku6) built, plain and full screen stopped at Make filesystems (bko-holt's load needs a restart there that neither it nor bko-rescue made); fixed 2026-12-20, plain and full screen PASS (`rt17f`, its logs since deleted; again after the review of 602cbef6, `rt18a`, and of e83e39e6, `rt19a`; with the boot told by its identity, not the clock, `rt20a`, and after that change's review, `rt21a`) (see "Haiku: the restart after partitioning" and "Haiku: the boot's identity"): bko-holt stops after partition on Haiku (exit 6), bko-rescue shows Restart to go on, and Go on resumes after the restart; the disk holding the backup is refused there too).  The `plymouth` branch's PL7 (2026-12-20; docs/design/plymouth.md) added to the Linux launcher the failed-units line in the first notes and on the status screen and the doubled 32x16 font with its step-down rule (see "What RT13 built").  HoltTest2's `GUEST+rescue` cells, and ImgTest2 asking a PASS of them for an image's bko-rescue, 2026-12-23 (see "The +rescue cells").  RT10's own spec (D12), `holt-json.md`, approved 2026-11-24 with every recommendation (J1-J21); D14's first lock amended by J6.
 
 An implementation plan for the stick's terminal UI that `ui.md` describes and
 the user decided on 2026-11-19: one Whiptail-style 80x24 program,
@@ -326,7 +326,10 @@ touches the terminal.
   - Esc: an ESC with nothing after it within the timeout (100 ms est.; RT3
     measures serial and IPMI-style lines, and serial may need longer).
   - Any other CSI or SS3 sequence is read to its final byte and dropped, at
-    most 32 bytes; anything longer is dropped and the decoder resets.
+    most 32 bytes; anything longer is dropped and the decoder resets.  The
+    Linux console's F1 to F5 (`ESC [ [ A-E`) are dropped whole; an `ESC [ [`
+    with anything else after it (a key of its own on some consoles) is
+    dropped alone.
   - Other control bytes are dropped.  Printable bytes, and whole UTF-8
     sequences, are characters.
 - The small key set is for moving around: arrows, Tab, Enter, Esc, Space,
@@ -554,9 +557,9 @@ Whiptail's set, with cursive's Dialog, SelectView and EditView as the model
 | Radio list | the menu's list with `(*)` and `( )`; Space selects | 80-120 |
 | Text box | one line, scrolls sideways when longer than the field, a length limit; typing and Backspace only (D9) | 100-150 |
 | Password box | the text box over a `Secret`, showing `*` per character (D8) | 60-80 |
-| Yes/no, message | wrapped text, `<Yes> <No>` or `<OK>` | 80-100 |
+| Yes/no, message | wrapped text that scrolls where it doesn't fit, `<Yes> <No>` or `<OK>` | 80-100 |
 | Gauge | the bar, the percentage in figures, a line of text, a timer | 60-80 |
-| Text view | scrolling text (the command plan, the log's end); arrows by line, Space by page, Backspace back a page | 120-160 |
+| Text view | scrolling text (the command plan, the log's end, a dialog's own text that doesn't fit); arrows by line, Space by page, Backspace back a page | 120-160 |
 | Focus and runner | Tab cycles body and buttons; Enter presses; Esc is Back; the poll loop with ticks and resizes | 100-150 |
 
 All of them draw into a canvas and take keys; none does I/O.  Each widget
@@ -633,7 +636,7 @@ screen: the type system says so.
     snapshot ("What the LUKS headers' fetch changed").
   - Removed when the program that reads it exits.  Load outlives the UI, so
     a restarted bko-rescue removes key files only once load's process is
-    gone, not at its own start.
+    gone, and the bko-rescue that started it, not at its own start.
   - Wiped sooner, at the restore's `keys_done` (holt-json.md's open
     question 25; approved 2026-12-10 by the user, built 2026-12-10): every
     committing run hands bko-holt the session's `password`,
@@ -644,9 +647,10 @@ screen: the type system says so.
     anything runs from the restored system whatever bko-rescue is doing
     then (the log view, Cancel?, or gone after Shell, Plain or Quit: review
     of 2026-12-10).  On reading `keys_done` bko-rescue wipes whatever of
-    them is left (and an attached earlier session's:
-    `sys::wipe_secrets`) and forgets them; that look comes only when the
-    progress screen ticks, so it is the second line, not the guarantee.  Try again and Install without an entry then pass none of
+    them is left (and a followed session's, once the bko-rescue that
+    started it is gone: `sys::wipe_secrets`) and forgets them; that look
+    comes only when the progress screen ticks, so it is the second line,
+    not the guarantee.  Try again and Install without an entry then pass none of
     them, nor `--repo` or `--snapshot`, and run only boot and close (and
     mount first, when status's Go on gives mount, boot, close: the tree
     unmounted after the failed boot stage, the copy complete; audit review
@@ -856,7 +860,21 @@ boot tests on every image (BIOS and UEFI).
   checked by its header test's `bko-rescue.abi.txt`, with `COMMIT` and
   `SHA256SUMS` written as `img-refresh-holt.sh` writes holt-bin's.
   `RESCUE_BIN` naming another directory is a staging set: no image lock
-  is taken for it.  Eight platforms, linux-arm64 included.
+  is taken for it.  Eight platforms, linux-arm64 included.  Since
+  2026-12-23 it writes production's set only with gate:rescue's valid,
+  committed PASS, with every file the layer is keyed on as at COMMIT:
+  `RESCUE_PASS`, the word `testvm/test2/gate/rescue-pass COMMIT` prints on
+  the controller (step 4 below); `RESCUE_UNTESTED=1` does without, the
+  user's override only.  Since 2026-12-24 the builds must be COMMIT's too
+  (`COMMIT` was the caller's word, and an old build lies on most hosts):
+  build-holt.sh records beside each binary, in `bko-rescue.code`, the digest
+  of the sources it was built from, taken of the tree itself, and
+  `RESCUE_PASS` carries that of COMMIT's (`t2lib/keys.py`'s `rescue_code`:
+  rescue/ less tests/, abi/ and the documents, and holt/src/json.rs).  The
+  script needs no git to compare them, an uncommitted edit matches no commit,
+  and a build made at another commit counts where the sources are the same.
+  No record, or another's, refuses the refresh and says what to build.  Each
+  copy must be the build that was checked, or the set keeps what it had.
 - Every image build takes bko-rescue when the set has the platform, and
   warns when it hasn't (`make-img-bsd.sh`, `build-backotter-layer.sh` with
   the ELF-machine check and `bko-rescue --version` in the chroot, each
@@ -908,7 +926,8 @@ filled and no image round):
   (`BKO_XCOPY_NO_RESCUE`, said in the round's output), so the copy can't
   roll it back.  The fan-out still never refuses a host for bko-rescue,
   and ImgTest2's pin stays never stale for it: with the fan-out carrying
-  it, holders' pins now find it; being stale for it waits for RT13.
+  it, holders' pins now find it.  (Since RT13 too: no cell runs the pin's
+  own, see "The +rescue cells".)
 - **GateTest2.** `gate:bin:abi`, `gate:bin:static` and `gate:bin:version`
   pass `--rescue` with the host's `~/backotter-work/rescue-bin` when it is
   a directory there.  facts_host.py's `rescue_bin` part gives its
@@ -921,9 +940,9 @@ filled and no image round):
   `rescue/PLAT/bko-rescue` line before `--rescue-version`); a missing
   bko-rescue is a SKIP, one the host has must PASS (no expected version,
   no `COMMIT` or no result line FAIL).  No agreement rule across
-  platforms: each is held to its own commit.  OtterGrind2's `rescue`
-  layer (OG2-16: `cargo test` in rescue) is a different check and doesn't
-  cover this; nothing of it was touched.
+  platforms: each is held to its own commit.  The `rescue` layer
+  (gate:rescue, built 2026-12-23: bko-rescue's own tests, "Testing"
+  below) is a different check and doesn't cover this.
 - Tests: `test_rescue_bin.py`'s PromoteRescue, XcopyRescue, FanoutRescue,
   GateFacts, GateKeys, GateRun and BinCheckExpect.
 - Tests: `testvm/test2/tests/test_rescue_bin.py`.
@@ -965,7 +984,8 @@ the console is still the old menu, and RT13's launchers stay unbuilt.
 - **Left lenient, on purpose.** `img-xcopy.sh` still only WARNS when it
   can't bring DEST's rescue-bin in line (the image carries its own;
   DEST's set only feeds a later build there), and ImgTest2's pin is still
-  never stale for bko-rescue (no test runs it from the pin).  GateTest2's
+  never stale for bko-rescue (no cell runs it from the pin; an image's own
+  needs a PASS at its sha256 since 2026-12-23: "The +rescue cells").  GateTest2's
   `gate:bin` layers still SKIP a host without a rescue-bin (they check a
   host's sets, not an image); making that a FAIL is the user's call, and
   `gate_judge.py` and `bincheck.sh`, which still say "optional until
@@ -990,12 +1010,14 @@ the console is still the old menu, and RT13's launchers stay unbuilt.
   reads `$(dirname BKO_HOLT_BIN)/rescue-bin`).  That set is Bigfoot's own
   and touches no amd64 builder.  Carrying linux-arm64 in the farm's set
   instead (as holt-bin's `linux-arm64/` would be, the user's promotion) is
-  more: copy the binary and its `bko-rescue.abi.txt` into an amd64 build
-  host's `/bkoscratch/rescue-build/bin/linux-arm64/`, run
-  `img-refresh-rescue.sh COMMIT linux-arm64` there (it rewrites that
-  rescue-bin's `SHA256SUMS`), then `promote-bins.sh --from THAT --sets
-  rescue-bin all`, or the next round refuses the builders' differing sets
-  (C1, C7).
+  more: copy the binary, its `bko-rescue.abi.txt` and its `bko-rescue.code`
+  into an amd64 build host's `/bkoscratch/rescue-build/bin/linux-arm64/`, ask
+  for gate:rescue's PASS on the controller (`testvm/test2/gate/rescue-pass
+  COMMIT` prints it as one word), run `RESCUE_PASS=WORD img-refresh-rescue.sh
+  COMMIT linux-arm64` on that host (without the word it refuses there: a build
+  host has no ledger; it rewrites that rescue-bin's `SHA256SUMS`), then
+  `promote-bins.sh --from THAT --sets rescue-bin all`, or the next round
+  refuses the builders' differing sets (C1, C7).
 
 **Merge order.**  Every image built before this lacks bko-rescue, and the
 seven `checks.sh` are tests-digest inputs, so from the commit that lands
@@ -1033,33 +1055,42 @@ first, so the shipped bko-rescue has every bko-holt it needs
     ssh "$H" "backotter-work/stick/img-refresh-holt.sh $C $CODE"
 
     # 4. bko-rescue at C for the seven, then rescue-bin; any failure stops before the refresh
+    P=$(testvm/test2/gate/rescue-pass "$C")   # gate:rescue's PASS; none: t2 GateTest2 rescue, then this again
     git archive "$C" rescue holt/src/json.rs |
         ssh "$H" 'd=backotter-work/rescue-src && rm -rf "$d" && mkdir -p "$d" && tar -x -C "$d"'
-    ssh "$H" bash -s -- "$C" <<'EOS'
+    ssh "$H" bash -s -- "$C" "$P" <<'EOS'
     set -euo pipefail
-    C=$1 B=/bkoscratch/rescue-build/bin
+    C=$1 P=${2:?no gate:rescue PASS} B=/bkoscratch/rescue-build/bin
     for p in linux freebsd netbsd openbsd dragonfly illumos haiku; do
         rm -f "$B/$p/bko-rescue" "$B/$p/bko-rescue.abi.txt"    # no older build can pass for C's
         HOLT_CRATE=rescue ~/backotter-work/testvm/holttest1d/build-holt.sh --reserved "rescue-${C:0:8}" "$p" </dev/null
     done
-    ~/backotter-work/stick/img-refresh-rescue.sh "$C" linux freebsd netbsd openbsd dragonfly illumos haiku </dev/null
+    RESCUE_PASS=$P ~/backotter-work/stick/img-refresh-rescue.sh "$C" linux freebsd netbsd openbsd dragonfly illumos haiku </dev/null
     EOS
 
     # 5. both sets from N to every other enabled amd64 host (all: chopin included when N isn't it)
     testvm/promote-bins.sh --from "$N" --sets holt-bin,rescue-bin all
+
+    # 6. (since 2026-12-23, "The +rescue cells") each platform restored by the new bko-rescue, before the
+    #    round: due from the refresh, ~62 guest-minutes; ImgTest2 refuses the new images without these PASSes
+    testvm/test2/t2 HoltTest2 debian13+rescue freebsd15+rescue netbsd11+rescue openbsd8+rescue \
+        dragonfly6+rescue omnios60+rescue haiku6+rescue
 
 Step 4's script comes on bash's stdin, so every command in it takes
 `</dev/null`: one that reads stdin would eat the script's later lines.  On
 2026-12-15 the builds' guest ssh (vm_ssh, no `-n`) took the
 img-refresh-rescue.sh line, which never ran, and the ssh exited 0.
 build-holt.sh now reads no stdin at all; the redirections stay for any
-other command put there.
+other command put there.  rescue-pass runs on the controller, which has
+the commit's git and t2's merged ledger; N has neither, so its answer goes
+along.
 
-The old builds in `/bkoscratch/rescue-build/bin` (2026-11-24, each with an
-"abi: ok" file) are why step 4 clears each platform's before its build:
-img-refresh-rescue.sh checks only that the file is there and passed its
-header test, so a build that failed or hung would otherwise ship the old
-binary under C.  linux-arm64 isn't needed for the round, which builds the
+The old builds in `/bkoscratch/rescue-build/bin` (each with an "abi: ok"
+file) are why step 4 clears each platform's before its build: until
+2026-12-24 img-refresh-rescue.sh checked only that the file is there and
+passed its header test, so a build that failed or hung would have shipped the
+old binary under C.  Now it also refuses a build whose recorded sources
+aren't C's.  linux-arm64 isn't needed for the round, which builds the
 seven.  `img_round.py plan` then sees the same holt-bin and rescue-bin on
 every builder and plans a full build of every platform.
 
@@ -1091,10 +1122,13 @@ keeps OpenBSD's `console-screen` and `console-serial` checks true.
 | pty runs | Python's stdlib `pty`, used by `on-serial.py` | `testvm/rescue/screen.py`: an interpreter of exactly the sequences bko-rescue sends, which fails on anything else and dumps the screen in the golden format; `drive.py`: bko-rescue on a pty of a set size, scripted keys, waits on screen text; `fake-bko-holt`: replays a scenario directory (argv to stdout, stderr and exit; `load --json` streams events with delays) and checks the key files it's given (0600, 0700 directory, no newline, removed after) (RT8) |
 | Image checks | boot-test.py and checks.sh | the three checks above on every image (RT9) |
 | Spike | qubes-drive.py's `shot`, console-type.py's `sendkey` | `testvm/rescue/spike.py`, kept for each new platform release (RT3) |
-| Whole machines | HoltTest1, `HT_VARIANT=img` (img-boot.py) | `HT_VARIANT=rescue`: the image as the rescuer, and bko-rescue driven over the serial console instead of `bko-holt load` over ssh: plain mode, then full screen through `screen.py`; every platform (RT14) |
+| Whole machines | HoltTest1, `HT_VARIANT=img` (img-boot.py) | `HT_VARIANT=rescue`: the image as the rescuer, and bko-rescue driven over the serial console instead of `bko-holt load` over ssh: plain mode, then full screen through `screen.py`; every platform (RT14); plain mode is HoltTest2's `GUEST+rescue` ("The +rescue cells") |
 
 Where they run: `cargo test` and the pty runs on a Linux farm host, in RAM,
-as `gate:holt` does; a `gate:rescue` layer for GateTest2 is open question 5.
+as `gate:holt` does: `gate:rescue`, a layer of GateTest2 and SweepTest2
+since 2026-12-23 (`testvm/test2/gate/rescue-test.sh`: the MSRV check, cargo
+test, the build and the three pty tests, each judged by itself), due
+whenever a file they read changes in a commit.
 The fixtures for RT8 are written by hand from ui.md's examples, and recorded
 again from real runs once RT10 lands.
 
@@ -1107,9 +1141,17 @@ The header test runs there and agrees (54 facts, 10 symbols; check.sh
 drops Mach-O's leading `_`), and the x86_64 SDK gives the same facts.
 `Os::MacOs` has no row in the profile table: its `ttysNNN` ptys take the
 ssh rule.  `cargo test`, the goldens, the byte streams, the fuzz-style
-tests and the three pty runs pass there; the pty tools allow, on darwin
-only, for a pty revoked when its session leader exits, a typed ^D echoed
-as `^D` and two backspaces, and output in 1 KiB pieces.  Nothing ships
+tests and the three pty runs pass there.  The pty tools (drive.py's
+`pty_traits`, 2026-12-20) find by trying this kernel's ptys, not by its
+name, what 4.4BSD's do (macOS, FreeBSD, and so OpenBSD, NetBSD and
+DragonFly): a pty revoked when its session leader exits (its settings
+then read from the master) and a typed ^D echoed as `^D` and two
+backspaces; and every kernel's read comes in pieces (1 KiB on macOS,
+about 2 KiB on FreeBSD, 4 KiB on Linux), so a read takes what follows at
+once.  FreeBSD also throws away a revoked pty's unsent output, so
+bko-rescue, as its session's leader, drains its terminal before it exits
+(`tty::drain_if_leader`): `--profile`'s lines were lost now and then, the
+run got the default rules, and demo-test failed.  Nothing ships
 for macOS (images, build-holt.sh, img-refresh-rescue.sh and bincheck have
 no macOS entry), and the Linux farm run stays the reference
 (rescue/README.md, "On the Mac").
@@ -1938,7 +1980,9 @@ mount that refuses every mount).
     loader and OpenBSD's boot, else the console's layout where `native`
     is named; where none of these is given (`where` `none`, a builder
     bko-holt doesn't know, two prompts in different layouts, a dump
-    before RT10l) the Passphrases line says it isn't known.  `where`
+    before RT10l), or an older dump has US from Debian's initramfs.conf
+    alone (`guessed_us`, QA 29), the Passphrases line says it isn't
+    known.  `where`
     `system` (a container the running system opens after switch-root,
     since the review of RT10l) gives the console's map in its `xkb`.  Its screen has a <
     Back > so Esc is Back, as the mock's text says.  Since open question
@@ -1947,7 +1991,9 @@ mount that refuses every mount).
   - Resume (J14 interim): `status --json` with the map after Disks (a
     resume's passphrase is asked once) and again with the keys; shown
     when this session's records show work (`recorded`, `partitioned`,
-    `restore_started`); Go on only with `resume.go_on`.  Go on's run is
+    `restore_started`); Go on only with `resume.go_on`, and preselected
+    only when `marks.snapshot` is the chosen backup or it makes the file
+    systems anew.  Go on's run is
     `--only` status's `next`, no `--erase`; RT12's second part runs the
     rest stage by stage.
 - **Found, not fixed (for holt):** `load --only plan --json` reports
@@ -1982,7 +2028,8 @@ mount that refuses every mount).
   - Back inside Disks (the start-up keyboard offer, a key it can't ask,
     a failed plan or status) is the overview, not Snapshot; Review's "Go
     back and change it" is Disks (`Go::BackTo`), a key's problem the
-    passphrases, `remake_after_restore` the Resume choice.
+    passphrases, `remake_after_restore` and `other_snapshot` the Resume
+    choice.
   - Review blocks (and says why) a target the plan writes that isn't
     among its candidates, and a plan with nothing to confirm.
   - No Advanced once a shrink or grow is agreed (bko-holt refuses
@@ -2073,11 +2120,38 @@ whole-disk md5 the same before and after, no partition record or lock.
     /proc's; off Linux the start time isn't compared (holt-json.md's BSD
     `ps -o lstart` and illumos `psinfo` aren't read here).  A dry run's
     child (no lock) by its own pid.
+  - `systemd-run` gets 60 s.  When it gives no answer by then, or fails,
+    systemd may have started the unit all the same: `systemctl show` is
+    asked for its state, for 30 s at most (2026-12-23).  A unit that runs
+    is followed as after an ordinary start, and so is a load that ended
+    meanwhile, when its events file isn't empty.  One that isn't there,
+    or failed, is "bko-holt couldn't be started".  With no answer, or the
+    unit's start still queued, the restore may be running: its files and
+    `run.json` stay, and the screen says so (rescue-screens.md, 10b).
+    Before, it was "couldn't be started" each time, and leaving
+    bko-rescue wiped a running restore's files.
   - While a detached load runs the session's files are kept for it, and
-    `run.json` beside the sessions names them and its pid; a bko-rescue
+    `run.json` beside the sessions names them, its unit (written before
+    systemd is asked to start it) and, once known, its pid; a bko-rescue
     started again follows it ("A restore is still running", Follow it),
     with no Try again (its arguments were the other session's), and wipes
-    them once it ends, or at once when its pid is gone.
+    them once it ends, or at once when its pid is gone.  While no pid is
+    known it asks systemd about the unit, as above: one that runs is
+    followed, one that isn't there or failed is gone, and in doubt nothing
+    is wiped and no other restore can be started (rescue-screens.md, 10b).
+    With no unit either (no systemd, or an older bko-rescue's `run.json`)
+    the load counts as gone.  Since 2026-12-23
+    `run.json` also says how many runs come after this one (`steps_left`)
+    and what those before it did (`done`, `skipped`): the runs to come are
+    in the other bko-rescue's memory alone, so a followed run ends in Done
+    only when it was the last (rescue-screens.md, "10d. A followed step's
+    end").  Before, a followed `--only partition` ended in Done, with
+    Restart.  And it names the bko-rescue that wrote it (`owner`, its pid
+    and start time): while that one is open its files are never wiped
+    here, as its next run reads them, and it is only looked on
+    (rescue-screens.md, "10e. A restore another bko-rescue still runs").
+    Before, following one step of a Go on took the password, the key files
+    and the layout away from the next.
 - **Found, fixed:** Start again's Review planned `--only partition`,
   which under `--json` is that stage's run (events), not a plan document:
   against the real bko-holt Review would fail.  It plans `--through plan`
@@ -2100,7 +2174,8 @@ whole-disk md5 the same before and after, no partition record or lock.
   copy there); the per-platform restart, power off and mount commands are
   *Check* at RT13 (`restart_argv`, `power_off_argv`); a full-screen pass of
   the real dry run (plain mode only); the systemd-run path is unit-tested
-  for its arguments only, never run (the pty tests aren't root, and a dry
+  for its arguments and, with fakes of systemd-run and systemctl, for a
+  start without an answer, never run (the pty tests aren't root, and a dry
   run is a direct child).
 
 **RT12 part 2's review (2026-11-25).**  Re-run on czerny and, end to end,
@@ -2626,7 +2701,8 @@ start-up prompts in different layouts.
   kept header's is `luks`) whose `name` is one of the key's `names` or
   whose `device` is one of its `devices` (`plan::Key` reads `devices`
   now).  `At::Layout` when they agree, `At::Differ` (in the prompts'
-  order) when they don't, `At::Unknown` when one has no layout.  No
+  order) when they don't, `At::Unknown` when one has no layout or
+  `guessed_us`'s US.  No
   `prompts` (a dump before it, or null) gives `boot_prompt`'s one
   answer, as before.  A list that names the key nowhere gives
   `At::NotAtStart` (review fixes, 08fe790f): no start-up prompt asks it, so
@@ -2826,7 +2902,17 @@ which a child doesn't inherit as ignored.  Each console first:
   still leaves 80x24 (`pick_font`; nothing on VGA text or a serial line).
   The size of the font in use comes from `showconsolefont -i`, which the
   image's kbd (2.6 and later) prints as `8x16x512`, older kbd as `Font
-  width`/`Font height` lines; both are read.  FreeBSD: on vt(4) on a framebuffer, `terminus-b32` or `spleen-12x24` by
+  width`/`Font height` lines; both are read.  The `plymouth` branch's PL7
+  (2026-12-20; plymouth.md, "Console font", OQ20) added two rules.  The
+  32x16 doubled (`setfont -d`, 64x32 cells) is the first pick when it still
+  leaves 80x24, with the plain pick after it for a kernel or setfont that
+  refuses it; `set_font` loads the first that loads.  So 3840x2160 gives
+  120x33 and 2560x1600 80x25, doubled, while 2560x1440 and 1920x1080 keep
+  the plain 32x16.  And the pick steps down: normally it only goes taller
+  than the font in use, but when that font already leaves less than 80x24
+  (the doubled one picked on a large screen, and the screen since come up
+  at 1920x1080: 60x16) it goes by the pixels alone, smaller fonts too.
+  FreeBSD: on vt(4) on a framebuffer, `terminus-b32` or `spleen-12x24` by
   `vidcontrol -f`, unless the loader picked a font already (`kenv
   screen.font`: loader.efi picks one for the screen itself, and a pick from
   cells alone could make it smaller).  None elsewhere: NetBSD's and
@@ -2850,7 +2936,7 @@ other items are the stick's.  What the menu offers that bko-rescue doesn't:
 
 | The menu's | bko-rescue | Kept reachable by |
 |---|---|---|
-| The status screen: network addresses, the disks, the RAM line (run from RAM, low-RAM mode), the remote-access note, a run on another console | none of it | the menu, as before |
+| The status screen: network addresses, the disks, the RAM line (run from RAM, low-RAM mode), the remote-access note, the failed-units line (since PL7 on the `plymouth` branch), a run on another console | none of it | the menu, as before |
 | 1) Shell (a login shell) | `s`: `/bin/sh -i` | both |
 | 2) Allow remote access (SSH) | none | the menu |
 | 3) Reboot, 4) Power off | only on Done (`restart_argv`, `power_off_argv`) | the menu |
@@ -2881,7 +2967,13 @@ The menu comes up, its last line saying where Enter alone goes:
 menu's status screen says and bko-rescue doesn't, when there is any: the
 RAM line (run from RAM, or "leave it plugged in" after a toram boot short
 of RAM, or low-RAM mode) and the remote-access note (SSH open with the
-stick's keys), up for 8 s or until Enter.
+stick's keys), up for 8 s or until Enter.  Since the `plymouth` branch's PL7
+(2026-12-20; plymouth.md, "Failure visibility", OQ12) also the failed-units
+line, "Boot problems: N failed units (tty2: systemctl --failed)" ("1 failed
+unit" for one), when `systemctl --failed` lists any: a quiet splash boot's
+messages were under the splash.  That line alone is enough to show the
+notes, and the menu's status screen shows it too, since the notes' prompt
+says that "menu" in bko-rescue's shell shows them again.
 
 **Two consoles, two scans.**  Each Linux console's bko-rescue gets its own
 folder for the mounts of its look for backups: the console exports
@@ -2941,6 +3033,21 @@ bko-rescue's `s` (after a Tab off a text field), and the marker's `echo`
 in that shell.  The wait after agetty's autologin is 90 s (was 20):
 bko-rescue asks bko-holt about the stick before its first screen.
 
+**Was it bko-rescue? (`console-rescue`, 2026-12-23).**  The old menu is
+also what the launcher falls back to, and the harnesses drive it the same
+way, so an image whose bko-rescue never comes up passed every other check.
+`console-rescue`, a host check of every boot-test.py boot on every
+platform, FAILs when the serial line never had bko-rescue's first screen or
+plain mode's first question, whatever bko-rescue's exit status was.  The
+status line above the menu tells the image: "BackOtter rescue stick
+(placeholder console) on HOST" is the console from before RT13, which isn't
+checked (a note says so); "BackOtter rescue stick: the menu, on HOST" is
+the launcher; neither on the line is a FAIL, can't tell.
+`--default-restore`'s boot isn't checked either (a note): its own restore
+comes first.  img-boot.py starts no sshd at a menu that fails the check, so
+a `+img` run FAILs at "rescuer boots", and `rescuer-serial.log.vm-run` says
+why.  key-login-test.py has the check in both its cases.
+
 **Tests.**  `testvm/test2/tests/test_console_launcher.py` (71 cases, no
 host): each console sourced with `BKO_CONSOLE_LIB=1` and driven with
 stubs (the loop and its fallback, the slow failure, the end with 0, no
@@ -2951,6 +3058,9 @@ bko-rescue is built, the real one with the fake bko-holt on a pty, through
 boot-test.py's `Console`: its first screen (a Machine list, a Type a
 location), the menu, a shell from it and back, Enter back to bko-rescue.
 test_holt_img.py drives img-boot.py through a scripted first screen.
+`test_console_rescue.py`: `console-rescue` on what the three consoles print
+over a bko-rescue that fails, ends with 0 or isn't there, and through
+boot-test.py, img-boot.py and key-login-test.py on fake guests.
 
 **On the images** (2026-12-19, without a rebuild): the 2026-12-17 `--test`
 images of all seven platforms (2dd7d12, with bko-rescue as a tool) booted
@@ -3034,7 +3144,10 @@ covered by its unit tests), rw1a-qemu.py, RescueGrind's L1.
   its key line is the tests' pattern (`RESCUE_FIRST` allows keys between
   `s: shell` and `L: lines`).
 - `gate_judge.py` and `bincheck.sh` still say "optional until RT13"; their
-  rewording re-keys every gate layer, so it waits for the user's call.
+  rewording re-keys every gate layer, so it waits for the user's call (as
+  does making their SKIP of a host without a rescue-bin a FAIL).  They check
+  a host's sets; an image's own bko-rescue is ImgTest2's to hold ("The
+  +rescue cells").
 
 ## What RT14 built
 
@@ -3071,14 +3184,15 @@ judge.py's dumps).
   the console's rule doesn't allow is a FAIL), and the Done box must draw
   whole, its Restart, Shell and Power off there.  A chooser with nothing to
   offer stops it with the Not offered lines as its why.
-- ht1.sh and ht1-bsd.sh (`t2-only: rescue` blocks: no cell's key changes)
+- ht1.sh and ht1-bsd.sh (`t2-only: rescue` blocks, which key no other cell)
   put this copy's launcher on the image (Linux: in place, the run's sshd moved
   into a scope of its own first, as the getty's restart would take it; the
   BSDs: the root remounted read-write and a reboot into it, img-boot.py's
   sshd started again from the menu), run the driver, then check `load --only
   status` (partition, format, close done; nothing next) and the decoy.  No
   refusals, dry run or stages of their own: bko-rescue's one `load --through
-  close` is the rebuild.  No ledger row.
+  close` is the rebuild.  No ledger row then; a plain run writes one since
+  2026-12-23 ("The +rescue cells").
 - `testvm/test2/tests/test_rescue_drive.py`: the driver's three flows against
   app-test's fake bko-holt (full screen on vt220 and on xterm, plain), the
   secrets, the serial reader's raw-then-screen switch, config-part.py's
@@ -3457,7 +3571,8 @@ both").**  Haiku publishes a new table's partitions only at boot.
   is refused after the restart (heads changed, or held), not formatted.
 - *The backup's disk on every node form (found medium):* `dev_name` names
   a logical partition's node (0_1, 1_0) or one after an empty slot as no
-  scanned partition (the scan names partitions by the table's numbers).
+  scanned partition (the scan named partitions by the table's numbers then;
+  since QA 28 by Haiku's own).
   `holds` on Haiku now also takes any node in the disk's own directory
   (`haiku_node_of`), with tests for 1_0, 0_1 and a gap; the scan's own
   `mounted` already matched them by its name prefix.  `dev_name`'s comment
@@ -3624,6 +3739,164 @@ system UUID and whether its mount is read-only, and each skipped file
 system's UUID (a btrfs copy is skipped as one).  Restore output:
 unchanged.
 
+## The +rescue cells
+
+Built 2026-12-23 (script audit, issue 2).  ImgTest2 wants a PASS at its own
+sha256 for every binary of an image, and its plan left bko-rescue out "until
+RT13".  RT13 and RT14 landed on 2026-12-19 and wrote no row, so an image
+passed with a console program that nothing had tested at that digest.
+
+**The cells.**  HoltTest2 has RT14's run as seven cells, `GUEST+rescue`, one
+BIOS guest per platform (classes.json `holt.variants`): debian13, freebsd15,
+netbsd11, openbsd8, dragonfly6, omnios60 and haiku6.  Plain mode alone: the
+screens' flow and the bko-holt calls are the same in both, and a line of the
+kernel's on the console can't fail it (RT14's zfs lines).  What full screen
+adds is the drawing, which `gate:rescue`'s pty tests hold to the same
+interpreter; `HT_RESCUE_UI=full` stays a run by hand and writes no row.
+
+**What a cell tests** is what the next image will carry, not the pin's own
+two (rescue-bin's bko-rescue is the pin's too until the next refresh):
+
+- The rescuer is the pinned `--test` image (`img-pin/PLAT`), as `+img`'s.
+- ht1.sh and ht1-bsd.sh put two binaries on it, checked by sha256, before
+  bko-rescue starts.  In a Test2 run (`T2_CELLS`) they are rescue-bin's
+  `PLAT/bko-rescue` (img-refresh-rescue.sh's set, which img-one.sh builds
+  from) and the run's own bko-holt (`HT_HOLT_BIN`, CODE's build, which
+  img-refresh-holt.sh takes).  A host without that bko-rescue refuses (exit
+  2), so the plan places the cell only where it is.  `HT_RESCUE_BIN` and
+  `HT_RESCUE_HOLT` name others; by hand with neither, the run drives the
+  pinned image's own two.
+- **Only two that a round would ship together** (since 2026-12-23): the
+  commit that last changed bko-holt's code here must be rescue-bin's `COMMIT`
+  or an ancestor of it, `rescue_check`'s rule for a round ("The set and the
+  images").  An older bko-rescue needn't know what a newer bko-holt says: with
+  the one of 2026-12-17, Haiku's restart (602cbef61, half of it bko-rescue's)
+  could only FAIL, and a FAIL counts against the published image.  So while
+  rescue-bin is behind holt/, as it is between image rounds, the cells are
+  not runnable (`refresh rescue-bin first`, with the build and the command):
+  HoltTest2 runs the rest and neither fails nor stops for them, and a note in
+  its plan and report names them.  So too with holt/ uncommitted and with
+  `--holt-bin`.
+- **An older bko-rescue than rescue/'s** (since 2026-12-24) is still one a
+  round may ship, where holt/ hasn't moved, so its cells run; but each says
+  so, and a note in the plan and the report: `bko-rescue not tested as
+  rescue/ has it now`, with the commits since (not of tests, comments,
+  documents or version lines alone).  Where a run could tell nothing new the
+  cell is not runnable until the refresh: its newest run of the same two
+  binaries is a FAIL (a fix in rescue/ isn't in them) and the harness, the
+  judge, the guest and the image are what they were (once one has changed it
+  runs again: the FAIL may have been that one's; the one-time rescuers of
+  openbsd8, omnios60 and dragonfly6, which each host makes with an ID of its
+  own, count as changed only when the disk of the host that ran it has), or
+  its launcher, bko-store or driver has changed since as well, and the two
+  haven't passed with it as it is.  An image that carries that pair then needs
+  the refresh, a PASS of the cell and a rebuild (which alone would take the
+  same bko-rescue again) or, where its own two haven't failed and the launcher
+  and driver haven't moved on with rescue/ (by hand too the image gets the
+  checkout's launcher), a run by hand.
+- The launcher and bko-store are the checkout's, as the next image's;
+  rustic-bko is the pinned image's.
+- The row (rows_holt.py) has both sha256s as the image gave them once they
+  were in place (`logs/rescue-image.txt`, from its `now:` line), in
+  `inputs.bin` and `meta.rescue`, and the image's in `meta.img`.  A PASS
+  that lacks the bko-rescue's, or whose image ran another bko-holt than the
+  run's, isn't valid.  A run by hand writes its row too (rule `test1`).
+
+**When they are due** (plan.py), where their two binaries go together (above):
+
+| Change | The cells |
+|---|---|
+| no PASS yet; the last run failed | due (not once rescue/ has moved on from the one that failed: above) |
+| rescue-bin's bko-rescue (a refresh) | that platform's due (`changed:bin`) |
+| ht1.sh or ht1-bsd.sh (another variant's blocks aside), rescue-drive.py, config-part.py, img-boot.py, boot-test.py, drive.py, screen.py, the platform's launcher, bko-store; judge.py; the guest | due, as for any HoltTest2 cell's harness, judge and guest |
+| any bko-holt change but comments, tests and version lines, or one git can't show | due (`holt:pair`): ImgTest2 wants a PASS of the two together |
+| a new pinned image | soft-stale |
+
+At first only json.rs, jsonout.rs and the golden plans made them due, since
+holt/src changed on 29 of the 31 days to 2026-12-23.  But exec.rs writes most
+of the events, and now a bko-holt change costs nothing until rescue-bin is
+refreshed: the seven run once per refresh.  The last plain-mode PASS by hand
+took 2.4 guest-minutes on debian13, 6.3 on freebsd15,
+5.1 on netbsd11, 4.7 on openbsd8, 16.8 on dragonfly6, 21.4 on omnios60 and
+5.2 on haiku6: **62 for all seven**, and 21 minutes at least, omnios60's, for
+a run that has them all.  HoltTest2All runs them; SweepTest2 doesn't
+(`holt.rescue.in_sweep`: CLAUDE.md says not to widen it, and it has no
+ImgTest2 child).
+
+**What ImgTest2 asks** (plan.py's `judge_rescue`; the row's
+`refuse:bko-rescue`).  An image built from 2026-12-24 on (its file name's
+day; `holt.rescue.images_from`) needs a PASS of its platform's +rescue cell
+with its own bko-rescue and its own bko-holt together: without one it isn't
+run, and the plan names the command.  That is the cell; or, where no cell can
+run the image's own two, a run by hand, if that can still tell something
+(above), or the way to a new image: rescue-bin's refresh if the cell waits
+for it, the cell unless its two have passed, the rebuild.  The image's own
+two are judged first: their newest run decides, and only where they have none
+does a FAIL of that bko-rescue with another bko-holt refuse the image.  Each
+host's image is judged by itself, and one refused refuses the cell.  Three
+gaps let an image by, and are never silent: the plan's note, the row of the
+host's image (`refuse:bko-rescue` SKIP for the first) and the report say
+
+- `bko-rescue untested at its digest`: no run at all, on an image built
+  before that day, or of a platform with no +rescue cell;
+- `bko-rescue not tested with its image's own bko-holt`: such an image, with
+  only another bko-holt's PASS;
+- `bko-rescue failed since with another bko-holt than its image's`: its own
+  two passed, and a later run with another bko-holt failed.
+
+So the published images of 2026-12-17 still run, and say the first.  No cell
+runs their bko-rescue any more: rescue-bin still has it, but holt/ has moved
+on, and the refresh replaces it.  Only a run by hand on their own two would
+speak for them, and the plan names none: rescue/ and the launchers have moved
+on since, and their bko-holt is older than the fixes RT14's runs led to (the
+disk chooser on the BSDs and illumos, Haiku's restart), so it is expected to
+fail there, and that row would refuse them.
+
+**For a new image,** then: HoltTest2, `img-refresh-holt.sh` and
+`img-refresh-rescue.sh`, the +rescue cells (step 6 of "The first image round
+after this"), `img-round.sh`, ImgTest2All.  The cells boot the pinned images,
+so none runs while a round holds `images/.round.lock` or ImgTest2's panel
+holds the pins.
+
+**Not covered:** full screen on a whole machine, UEFI and arm64 sources,
+GELI and softraid ("Not done", above), and linux-arm64's bko-rescue, which
+no ImgTest2 image carries.  `load --json` off a LUKS and a GELI source, with
+no bko-rescue, is the `+json` cells', below.
+
+## The +json cells
+
+Built 2026-12-23 (script audit, issue 25).  bko-rescue always restores with
+`load --json`, and what held that second path to the first, `HT_VARIANT=json`
+(holt-json.md, "Testing"), was HoltTest1's, run by hand: last on 2026-11-24,
+with 102 commits to exec.rs or jsonout.rs since.  Two such runs are HoltTest2's
+now (classes.json `holt.variants.json`), about 12 guest-minutes together:
+`debian13-stack+json` (LUKS on md RAID, LVM, two disks, UEFI; 5.1) and
+`freebsd15-geli+json` (GELI under ZFS; 7.3).
+
+**Why two, not one per platform.**  The +rescue cells already run `load --json
+--through close` to its end on all seven platforms, and the code is the same on
+each (exec.rs asks only whether it is on Haiku, which haiku6+rescue covers).
+But they restore plain sources, read the events only as far as bko-rescue does,
+and hold nothing to a text run.  So there is a +json cell where one adds
+something: a source with key files (`key_needed`, the private copies, `private`
+writes), on Linux and on FreeBSD, the one other platform with such a HoltTest2
+source.  With it come the checks +rescue has none of: holt_schema.py over every
+event and document; the commands, load.log and verdict the text run's; the
+refusals under `BKO_HOLT_NO_COMMIT`; `plan --json`, `--expect-plan` and
+`status --json` at each stage.  Softraid (openbsd8-crypt) stays by hand: it is
+no HoltTest2 source, having no dump in holt/tests/corpus.
+
+**When they are due** (plan.py): a change of load --json's own
+files (`holt.json.protocol`: json.rs and load's jsonout.rs, exec.rs, codes.rs,
+plan.rs and status.rs; not of comments or tests alone), or of a bko-holt git
+can't show, is `holt:protocol`; the guest's golden plan in partition, assemble
+or close; the guest, the judge, the driver less other variants' `# t2-only`
+blocks, ht1-json.sh, ht1-json.py, holt_schema.py.  Any other bko-holt change
+leaves them soft-stale.  commands.rs, which adds the archiver's
+`--json-progress`, is left out: it changes in nearly every wave.  Of the 20
+waves that holt code made due from 12-08 to 12-17, 12 would have had them.
+HoltTest2All runs them, SweepTest2 doesn't (`holt.json.in_sweep`).
+
 ## The app on top (later)
 
 Scoped here so the order is clear; each gets its design when it starts.
@@ -3674,7 +3947,7 @@ Scoped here so the order is clear; each gets its design when it starts.
 | RT11 | The app's first screens: Keyboard, Machine, Network notice, Repository; strings; the config reader (D11) | `src/app/` (and holt/ if D11) | scripted-Ui tests; pty scenarios with fixtures | 2.5 d | RT6, RT7, D11 |
 | RT12 | Disks, Passphrases, Review, Restore, Done; detached load and following; resume; restore logs; `--dry-run` and `holt_args.rs`'s test (D14) | `src/app/` | scripted tests; pty scenarios on fixtures recorded from RT10, failures included | 3.5 d | RT10, RT11 |
 | RT13 | Launchers on every image; test hooks; fonts; the dry-run GRUB entry (D14) | the RT13 table | boot-test reaching the shell through bko-rescue on every image; ImgTest2's `+img` cells unchanged | 1 d | RT12 (RT11 for a preview) |
-| RT14 | HoltTest1 `HT_VARIANT=rescue` | `testvm/holttest1d/ht1.sh`, `ht1-bsd.sh`, a config-partition writer | one guest per platform, plain and full screen | 2.5 d | RT13 |
+| RT14 | HoltTest1 `HT_VARIANT=rescue` (HoltTest2's `GUEST+rescue` since 2026-12-23) | `testvm/holttest1d/ht1.sh`, `ht1-bsd.sh`, a config-partition writer | one guest per platform, plain and full screen | 2.5 d | RT13 |
 | | *≈ 21-22 d in all; RT1-RT9 ≈ 8.5 d* | | | | |
 
 Source changes go through High-effort subagents, as the rest of bko's code
@@ -3835,7 +4108,8 @@ All approved by the user on 2026-11-19 as recommended.
    (holt-json.md, "bko-holt-stick").
 5. **A GateTest2 layer** (answered: decided by CLAUDE.md, the user,
    2026-12-08: OtterGrind2's `rescue` gate layer joins GateTest2 after
-   OtterGrind2's first run) (`gate:rescue`: the cargo tests and the pty runs),
+   OtterGrind2's first run; brought forward by the user and built
+   2026-12-23) (`gate:rescue`: the cargo tests and the pty runs),
    in Test2's plan, which other sessions are changing?
 6. **The palette** (answered: approved 2026-12-09 by the user: Whiptail's palette):
    Whiptail's (as above), or something of our own?  RT3

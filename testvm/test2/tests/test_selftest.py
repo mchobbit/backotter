@@ -1,5 +1,6 @@
-"""t2 self-test's unit tests, one process per file (2026-11-18): the summary line, the pool,
-each file's own TMPDIR, UNIT_SERIAL's tests alone after the pool, no reruns."""
+"""t2 self-test's unit tests, one process per file (2026-11-18): the summary line, the pool, its
+order and how many run at once, each file's own TMPDIR, UNIT_SERIAL's tests alone after the pool,
+no reruns."""
 
 import importlib.machinery
 import importlib.util
@@ -8,6 +9,7 @@ import shutil
 import sys
 import tempfile
 import unittest
+from unittest import mock
 
 TESTS = os.path.dirname(os.path.abspath(__file__))
 T2 = os.path.dirname(TESTS)
@@ -76,6 +78,29 @@ class UnitTests(unittest.TestCase):
         left = [n for n in os.listdir(tempfile.gettempdir()) if n.startswith(("t2-selftest-test_a-", "t2-selftest-test_b-",
                                                                                "t2-selftest-test_c-"))]
         self.assertEqual(left, [])   # each file's TMPDIR is removed after it
+
+    def test_the_longest_files_start_first(self):
+        """UNIT_FIRST's in its order, then the others, the biggest first; one directory to share."""
+        log = os.path.join(self.d, "log")
+        for n in ("test_a", "test_b", "test_c", "test_d"):
+            with open(os.path.join(self.d, n + ".py"), "w") as f:
+                f.write("import os, unittest\nclass T(unittest.TestCase):\n    def test_t(self):\n"
+                        "        share = os.environ['BS2_TEST_CASES']\n        self.assertTrue(os.path.isdir(share))\n"
+                        f"        with open({log!r}, 'a') as f: f.write({n!r} + ' ' + share + '\\n')\n"
+                        + ("# bigger\n" if n == "test_b" else ""))
+        with mock.patch.object(t2, "UNIT_FIRST", ("test_gone.py", "test_d.py", "test_c.py")):
+            res = t2.unit_tests(sys.executable, dict(os.environ), tests=self.d, jobs=1)
+        self.assertEqual([(n, rc) for n, rc, _, _ in res], [(f"test_{x}.py", 0) for x in "abcd"])
+        with open(log) as f:
+            ran = [l.split() for l in f]
+        self.assertEqual([n for n, _ in ran], ["test_d", "test_c", "test_b", "test_a"])
+        self.assertEqual(len({share for _, share in ran}), 1)
+        self.assertFalse(os.path.exists(ran[0][1]))
+
+    def test_the_real_first_list(self):
+        """UNIT_FIRST names test files there are: another name is one renamed or gone."""
+        have = {f for d in t2.UNIT_DIRS for f in os.listdir(d) if f.startswith("test_") and f.endswith(".py")}
+        self.assertEqual([n for n in t2.UNIT_FIRST if n not in have], [])
 
     def test_a_failure_in_the_pool_is_not_run_again(self):
         """A FAIL that would pass on a second run is a FLAKY-FAIL (docs/design/test2.md): the
@@ -148,8 +173,11 @@ class UnitTests(unittest.TestCase):
         self.assertEqual(t2.unit_summary([t for _, _, t, _ in res]), "FAILED (failures=2, errors=2, skipped=3)")
 
     def test_the_real_dirs(self):
-        """t2 self-test runs test2's unit tests and backshot2's (BS2's own README runs them so too)."""
-        self.assertEqual(t2.UNIT_DIRS, (TESTS, os.path.join(os.path.dirname(os.path.dirname(T2)), "testvm", "backshot2", "tests")))
+        """t2 self-test runs test2's unit tests, backshot2's (BS2's own README runs them so too) and
+        og2's (OtterGrind2 Phase 2, ottergrind2.md §6 decision 4)."""
+        top = os.path.dirname(os.path.dirname(T2))
+        self.assertEqual(t2.UNIT_DIRS, (TESTS, os.path.join(top, "testvm", "backshot2", "tests"),
+                                        os.path.join(top, "testvm", "og2", "tests")))
         self.assertTrue(all(os.path.isdir(d) for d in t2.UNIT_DIRS))
 
     def test_jobs_from_the_environment(self):
@@ -163,6 +191,53 @@ class UnitTests(unittest.TestCase):
             else:
                 os.environ["T2_SELFTEST_JOBS"] = old
         self.assertEqual(len(res), 3)
+
+    def test_selftest_jobs(self):
+        old = os.environ.get("T2_SELFTEST_JOBS")
+        try:
+            os.environ["T2_SELFTEST_JOBS"] = "junk"
+            self.assertEqual(t2.selftest_jobs(), t2.spare_cpus())
+            os.environ["T2_SELFTEST_JOBS"] = "0"
+            self.assertEqual(t2.selftest_jobs(), 1)   # at least one
+            self.assertEqual(t2.selftest_jobs(1), 1)
+            self.assertEqual(t2.selftest_jobs(-3), 1)
+        finally:
+            if old is None:
+                os.environ.pop("T2_SELFTEST_JOBS", None)
+            else:
+                os.environ["T2_SELFTEST_JOBS"] = old
+
+    def test_spare_cpus(self):
+        """The default: the CPUs less two, or what this process is held to when that is fewer."""
+        root = os.path.join(self.d, "cgroup")
+        job = os.path.join(root, "user.slice", "bko.slice", "run-1.scope")
+        os.makedirs(job)
+        at = os.path.join(self.d, "self")
+
+        def spare(cpus, may=None, where="0::/user.slice/bko.slice/run-1.scope\n", quota=None):
+            with open(at, "w") as f:
+                f.write(where)
+            for d, q in ((job, "max 100000"), (os.path.dirname(job), quota)):
+                with open(os.path.join(d, "cpu.max"), "w") as f:
+                    f.write((q or "max 100000") + "\n")
+            with mock.patch.object(t2.os, "cpu_count", lambda: cpus), \
+                    mock.patch.object(t2.os, "sched_getaffinity", lambda pid: set(range(may or cpus)), create=True):
+                return t2.spare_cpus(at, root)
+        self.assertEqual([spare(18), spare(3), spare(2), spare(1), spare(None, 1)], [16, 1, 1, 1, 1])
+        self.assertEqual(spare(12, 8), 8)                            # held to eight of twelve: the rest are the others'
+        self.assertEqual(spare(12, 8, quota="600000 100000"), 6)     # Bigfoot's bko.slice, the job's own scope unlimited
+        self.assertEqual(spare(12, quota="50000 100000"), 1)
+        self.assertEqual(spare(12, quota="600000 100000", where="0::/user.slice\n"), 10)       # not in that slice
+        self.assertEqual(spare(12, quota="600000 100000", where="3:cpu:/a\n"), 10)             # no cgroup v2
+        with mock.patch.object(t2.os, "cpu_count", lambda: 18):
+            self.assertEqual(t2.spare_cpus(os.path.join(self.d, "none"), root),
+                             min(16, len(os.sched_getaffinity(0))) if hasattr(os, "sched_getaffinity") else 16)
+
+    def test_the_steps_run_side_by_side(self):
+        src = open(os.path.join(T2, "t2")).read()
+        body = src[src.index("def cmd_self_test("):]
+        self.assertIn("with ThreadPoolExecutor(max(1, min(len(steps) or 1, selftest_jobs()))) as ex:", body)
+        self.assertNotIn("    for name, cmd in steps:\n", body)
 
     def test_signals_at_their_defaults_whatever_t2_inherited(self):
         """A t2 started as `nohup t2 ... &` from a script inherits SIGHUP, SIGINT and SIGQUIT

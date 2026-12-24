@@ -57,6 +57,7 @@ pub const ARMS: &[Arm] = &[
     }),
     ("other::haiku", |t, _b| {
         d(bko_holt::other::haiku::parse_df(t));
+        d(bko_holt::other::haiku::parse_df_wrapped(t));
         d(bko_holt::other::haiku::parse_df_volume(t, "/boot"));
     }),
     ("other::parse_diskinfo_v", |t, _b| d(bko_holt::other::parse_diskinfo_v(t))),
@@ -227,14 +228,19 @@ pub const ARMS: &[Arm] = &[
         let _ = t;
     })),
     ("sys::parse_df_pk*", |t, _b| overlay(t, |t| {
+        lines(t, |l| d(bko_holt::sys::BootId::parse(l)));
         #[cfg(feature = "overlay")]
         d(bko_holt::fuzz_api::sys_df_pk(t));
         let _ = t;
     })),
-    ("load::rawlist*", |t, _b| overlay(t, |t| {
+    // And rewrite's reading of a restored file as text: unedited, it is written back byte for byte.
+    ("load::rawlist*", |t, b| overlay(t, |t| {
         #[cfg(feature = "overlay")]
-        d(bko_holt::fuzz_api::rawlist_parse(t));
-        let _ = t;
+        {
+            d(bko_holt::fuzz_api::rawlist_parse(t));
+            assert!(bko_holt::fuzz_api::rewrite_raw_keeps(b), "rewrite's Raw: decode then encode isn't the file's bytes");
+        }
+        let _ = (t, b);
     })),
     // Rows inventory.tsv gained after OG2-4 (appended, as every arm).
     ("easyos", |t, _b| {

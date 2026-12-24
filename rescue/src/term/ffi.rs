@@ -358,6 +358,7 @@ unsafe extern "C" {
     fn kill(pid: Pid, sig: c_int) -> c_int;
     fn ttyname(fd: c_int) -> *mut c_char;
     fn setsid() -> Pid;
+    fn getsid(pid: Pid) -> Pid;
     fn dup2(from: c_int, to: c_int) -> c_int;
     // NetBSD renames statvfs for each layout of its struct (10's f_mntfromlabel).
     #[cfg_attr(target_os = "netbsd", link_name = "__statvfs90")]
@@ -385,6 +386,7 @@ const SYMS: &[(&str, &str)] = &[
     ("kill", "kill"),
     ("ttyname", "ttyname"),
     ("setsid", "setsid"),
+    ("getsid", "getsid"),
     ("statvfs", STATVFS_LINK),
     ("dup2", "dup2"),
 ];
@@ -728,6 +730,15 @@ pub fn new_session(cmd: &mut std::process::Command) {
     }
 }
 
+/// Whether this process leads its session (getsid(0) is its own pid):
+/// then its exit is its terminal's hang-up, and on the BSDs and macOS a
+/// revoke of it (`tty::drain_if_leader`).
+pub fn session_leader() -> bool {
+    // SAFETY: getsid() takes any pid; 0 is the caller, which always exists.
+    let sid = unsafe { getsid(0) };
+    sid != -1 && u32::try_from(sid).ok() == Some(std::process::id())
+}
+
 /// `to` made a copy of `from` (dup2), closing what `to` was: `--ui=pipe`
 /// puts /dev/null on fd 0 and stderr on fd 1 once the protocol has fds
 /// of its own (pipe/wire.rs).  The copy isn't close-on-exec.
@@ -932,7 +943,7 @@ mod tests {
         keys.dedup();
         assert_eq!(keys.len(), v.len());
         assert!(v.iter().skip_while(|l| !l.starts_with("sym ")).all(|l| l.starts_with("sym ")));
-        assert_eq!(v.iter().filter(|l| l.starts_with("sym ")).count(), 11);
+        assert_eq!(v.iter().filter(|l| l.starts_with("sym ")).count(), 12);
     }
 
     #[cfg(target_os = "linux")]

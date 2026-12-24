@@ -74,8 +74,38 @@ class Failed(Exception):
     pass
 
 
+_PY_DIR = None
+
+
+def python_dir():
+    """A directory with a `python3` in it, this Python: the fakes'
+    `#!/usr/bin/env python3` finds it on sys_path() where /usr/bin:/bin
+    has none (the BSDs package python3.12 and the like in /usr/local/bin,
+    NetBSD in /usr/pkg/bin), as test_real_rescue.py and pipe_binary.rs
+    do.  Made once, removed at exit."""
+    global _PY_DIR
+    if _PY_DIR is None:
+        import atexit
+        import shutil
+        import tempfile
+        d = tempfile.mkdtemp(prefix="bko-rescue-drive-py-")
+        atexit.register(shutil.rmtree, d, True)
+        with open(os.path.join(d, "python3"), "w") as f:
+            f.write("#!/bin/sh\nexec %s \"$@\"\n" % shlex.quote(sys.executable))
+        os.chmod(os.path.join(d, "python3"), 0o700)
+        _PY_DIR = d
+    return _PY_DIR
+
+
+def sys_path():
+    """The system part of the runs' PATH: /usr/bin and /bin, then
+    python_dir() (last, so a system python3 still wins where there is
+    one, as on Linux)."""
+    return ["/usr/bin", "/bin", python_dir()]
+
+
 def base_env(extra=None):
-    e = {"PATH": "/usr/bin:/bin", "TERM": "xterm", "LANG": "C.UTF-8", "HOME": os.environ.get("HOME", "/")}
+    e = {"PATH": ":".join(sys_path()), "TERM": "xterm", "LANG": "C.UTF-8", "HOME": os.environ.get("HOME", "/")}
     e.update(extra or {})
     return e
 
@@ -84,6 +114,82 @@ def controlling_tty():
     """In the child, after setsid: fd 0 (the slave) as its controlling
     terminal, so ISIG keys and a hang-up send it signals."""
     fcntl.ioctl(0, getattr(termios, "TIOCSCTTY", 0x540E), 0)
+
+
+class Traits:
+    """What this kernel's ptys do that Linux's don't, found by trying them
+    once (pty_traits()), not by the platform's name:
+
+    revokes   the exit of a session's leader revokes its controlling
+              terminal, so our own fd to the slave is dead after a run
+              (ENOTTY), and the master, which shares the one termios,
+              must be read instead.  4.4BSD's exit() revokes the
+              session's terminal: macOS and FreeBSD do (tried), OpenBSD,
+              NetBSD and DragonFly keep that exit() (by their sources,
+              not tried); Linux only hangs it up (tried), as SVR4's
+              illumos should (not tried); Haiku is unknown.  (FreeBSD
+              also throws away what the master hasn't read by then:
+              bko-rescue drains its terminal before it exits, as its
+              session's leader, tty::drain_if_leader.)
+    eof_echo  what a typed EOF (^D) echoes in canonical mode: 4.4BSD's
+              ECHOCTL echoes "^D" and two backspaces (macOS, the BSDs);
+              Linux echoes nothing.  The kernel's bytes, not bko-rescue's,
+              so plain mode's check leaves them out.
+    """
+
+    def __init__(self, revokes, eof_echo):
+        self.revokes = revokes
+        self.eof_echo = eof_echo
+
+    def __repr__(self):
+        return "Traits(revokes=%r, eof_echo=%r)" % (self.revokes, self.eof_echo)
+
+
+_TRAITS = None
+
+
+def pty_traits():
+    """This kernel's Traits, tried on a pty of its own the first time."""
+    global _TRAITS
+    if _TRAITS is None:
+        _TRAITS = probe_traits()
+    return _TRAITS
+
+
+def probe_traits():
+    m, s = os.openpty()
+    try:
+        # A new pty is in canonical mode with echo: EOF, then a letter;
+        # what comes back before the letter's echo is EOF's.
+        os.write(m, b"\x04x")
+        out, end = b"", time.time() + 3
+        while b"x" not in out and time.time() < end:
+            if select.select([m], [], [], 0.1)[0]:
+                out += os.read(m, 256)
+        eof_echo = out[:out.index(b"x")] if b"x" in out else b""
+        # A session's leader with the pty as its terminal, gone at once.
+        subprocess.run([sys.executable, "-c", "pass"], stdin=s, stdout=subprocess.DEVNULL,
+                       start_new_session=True, preexec_fn=controlling_tty, check=True)
+        try:
+            termios.tcgetattr(s)
+            revokes = False
+        except termios.error:
+            revokes = True
+        return Traits(revokes, eof_echo)
+    finally:
+        os.close(m)
+        os.close(s)
+
+
+def tty_attrs(slave, master):
+    """The pty's settings after a run: from our slave fd, or, where the
+    run's end revoked it (Traits.revokes), from the master."""
+    try:
+        return termios.tcgetattr(slave)
+    except termios.error:
+        if not pty_traits().revokes:
+            raise
+        return termios.tcgetattr(master)
 
 
 class Pty:
@@ -112,19 +218,24 @@ class Pty:
             b = os.read(self.master, 65536)
         except OSError:
             return None
-        if sys.platform == "darwin":
-            # macOS's pty (development only) passes 1 KiB at a time, so a
-            # frame comes in pieces a fraction of a millisecond apart,
-            # where Linux's comes whole: take the pieces that follow at
-            # once, so a frame isn't judged half drawn.
-            while b and select.select([self.master], [], [], 0.02)[0]:
-                try:
-                    more = os.read(self.master, 65536)
-                except OSError:
-                    break
-                if not more:
-                    break
-                b += more
+        if not b:
+            # The BSDs' and macOS's master reads EOF where Linux's fails
+            # (EIO): the slave is gone, as at a hang-up.
+            return None
+        # A read takes at most what the kernel's pty holds: 1 KiB on
+        # macOS, about 2 KiB on FreeBSD (its 9600-baud watermark), 4 KiB
+        # on Linux; a bigger frame comes in pieces a fraction of a
+        # millisecond apart.  Take the pieces that follow at once (for
+        # half a second at most), so a frame isn't judged half drawn.
+        stop = time.time() + 0.5
+        while time.time() < stop and select.select([self.master], [], [], 0.02)[0]:
+            try:
+                more = os.read(self.master, 65536)
+            except OSError:
+                break
+            if not more:
+                break
+            b += more
         return b
 
     def hang_up(self):
@@ -185,11 +296,11 @@ class PlainCheck:
         self.dec = codecs.getincrementaldecoder("utf-8")("strict")
 
     def feed(self, data):
-        if sys.platform == "darwin":
-            # macOS's tty (development only) echoes a typed ^D as "^D" and
-            # two backspaces, as 4.4BSD's does; Linux's echoes nothing.
-            # The kernel's bytes, not bko-rescue's.
-            data = data.replace(b"^D\x08\x08", b"")
+        echo = pty_traits().eof_echo
+        if echo:
+            # A typed ^D's echo on 4.4BSD's ttys ("^D" and two
+            # backspaces, Traits): the kernel's bytes, not bko-rescue's.
+            data = data.replace(echo, b"")
         for i, b in enumerate(data):
             if b == 0x1b or (b < 0x20 and b not in (0x09, 0x0a, 0x0d)) or b == 0x7f:
                 raise screen.Fault("plain mode, byte %d: 0x%02x" % (self.n + i, b))
@@ -400,15 +511,7 @@ class Drive:
         return self.code
 
     def attrs(self):
-        try:
-            return termios.tcgetattr(self.t.slave)
-        except termios.error:
-            # macOS (development only) revokes the pty once its session's
-            # leader exits, so our slave fd is dead; its master shares the
-            # one termios and still reads it.
-            if sys.platform != "darwin":
-                raise
-            return termios.tcgetattr(self.t.master)
+        return tty_attrs(self.t.slave, self.t.master)
 
     def settings_back(self):
         return self.attrs() == self.t.before

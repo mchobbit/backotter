@@ -352,7 +352,11 @@ def offline(name):
 # bs2a-20261114-0827): alpine324's 65 is its free-host mean (40.3 s) times the measured
 # contention (1.5-1.7), the others Cinqcent's contended means; tier 2 the top of the measured
 # 52-71 s (uefi, lvm) and 74-98 s (luks), on the free small hosts.  Guix (README,
-# bs2a-20261124-1111, contended big hosts): guix15 ~235 / ~230, guix15-bios ~153.
+# bs2a-20261124-1111, contended big hosts): guix15 ~235 / ~230, guix15-bios ~153.  The BSDs
+# (A4's farm proofs, bs2a-20261221-1312, -1350, -1707, -1816, -1829 and seven replays by hand,
+# docs/design/bs2-all.md "A4's tiers 1 and 2"): each the mean wall_s of its PASS cases on all
+# six hosts, contended (5-8 tier 1 cases, 2-3 tier 2; a case that ran twice, a HARNESS
+# rerun, left out).
 MEASURED = {
     "alpine324": {1: 65},
     "alpine324-uefi": {1: 86, 2: 71},
@@ -360,6 +364,20 @@ MEASURED = {
     "alpine324-luks": {1: 141, 2: 98},
     "guix15": {1: 235, 2: 230},
     "guix15-bios": {1: 153},
+    "freebsd14": {1: 294},
+    "freebsd15": {1: 261},
+    "freebsd15-mirror": {1: 262},
+    "freebsd15-geli": {1: 324, 2: 330},
+    "freebsd15-geli-bios": {1: 311},
+    "freebsd15-geli-ufs": {1: 338, 2: 328},
+    "ghostbsd26": {1: 283},
+    "ghostbsd26-zfs": {1: 269},
+    "hardenedbsd15": {1: 318},
+    "hardenedbsd15-zfs": {1: 330},
+    "alpinebsd": {1: 225, 2: 252},
+    "netbsd11": {1: 258},
+    "openbsd8": {1: 272},
+    "dragonfly6": {1: 919},
 }
 TIER0_S = 0.3        # a tier 0 case (measured 2026-11-10; A0: ~0.28 s)
 # The estimate for the rest: a cold HoltTest1's seconds for the guest (estimates.tsv's

@@ -152,8 +152,8 @@ room)
 # rewritten (img-speed.md §4.2, D1, D2): the UFS label BACKOTTER-<8 hex> by
 # tunefs -L, and both fstabs (/conf/base/etc is /etc hard-linked by pax -l), in
 # place.  The ESP, the boot code, the BSD label and the MBR stay as they are;
-# the host writes config.img into slice 3.  The release and the test copy are
-# each refreshed from their own parent, so TEST plays no part.
+# the host writes config.img into slice 3.  Only the release image is refreshed
+# (stick/img_pair.py makes the test copy from it), so TEST plays no part.
 refresh)
     for f in backotter.json bko-holt refresh-lib.sh; do
         [ -e "in/$f" ] || die "no in/$f"
@@ -317,10 +317,12 @@ EOF
 # (boot_multicons, with uart0 a console through device.hints' flags 0x10), for
 # IPMI serial-over-LAN.  The screen stays the primary console, the one that
 # gets rc's output and prompts, as with the Linux image's default entry.
-# --test images make serial primary and show the loader menu there too, as
+# The test copy makes serial primary and shows the loader menu there too, as
 # the Linux image's --test makes its serial entry the default: naming
 # comconsole in console= does that.  The UEFI loader calls the screen "efi",
-# the BIOS one "vidconsole"; each skips the name it doesn't have.  graid
+# the BIOS one "vidconsole"; each skips the name it doesn't have.  The file's
+# end is boot-tail.release, over which stick/img_pair.py writes boot-tail.test
+# in the test copy (as long as each other; TEST=1 builds with it).  graid
 # (GEOM_RAID, in GENERIC) doesn't taste at boot: tasting started the internal
 # disks' RAID volumes and rebuilt a dirty one, writing metadata and data
 # (docs/design/ro-boot-other.md).  `sysctl kern.geom.raid.enable=1` and a
@@ -332,13 +334,7 @@ EOF
     echo 'boot_multicons="YES"'
     echo 'hint.uart.0.baud="115200"'
     echo "$GRAID_OFF"
-    if [ "${TEST:-0}" = 1 ]; then
-        echo 'autoboot_delay="3"'
-        echo 'comconsole_speed="115200"'
-        echo 'console="comconsole,vidconsole,efi"'
-    else
-        echo 'autoboot_delay="10"'
-    fi
+    cat "in/boot-tail.$([ "${TEST:-0}" = 1 ] && echo test || echo release)"
 } >root/boot/loader.conf
 grep -qxF "$GRAID_OFF" root/boot/loader.conf || die "root/boot/loader.conf lacks $GRAID_OFF"
 

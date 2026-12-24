@@ -5,7 +5,7 @@
 //! once the session's files are gone, and nothing but JSON lines on
 //! stdout.  The app runs on testvm/rescue's fakes, in a dry run.
 
-#![cfg(any(target_os = "linux", target_os = "macos"))]
+#![cfg(any(target_os = "linux", target_os = "macos", target_os = "freebsd"))]
 
 use std::fs;
 use std::io::{BufRead as _, BufReader, Read as _, Write as _};
@@ -24,6 +24,26 @@ const WAIT: Duration = Duration::from_secs(60);
 
 fn fakes() -> PathBuf {
     Path::new(env!("CARGO_MANIFEST_DIR")).join("../testvm/rescue")
+}
+
+/// A directory with a `python3` in it, for the fakes' `#!/usr/bin/env
+/// python3` under the PATH `Run` gives: the BSDs package python3.12 and
+/// the like in /usr/local/bin (NetBSD: /usr/pkg/bin), with no python3 on
+/// /usr/bin:/bin.  A link to the first python3, else python3.N, on this
+/// test's own PATH or in those two.
+fn python_dir(dir: &Path) -> PathBuf {
+    let pb = dir.join("python-bin");
+    fs::create_dir_all(&pb).unwrap();
+    let path = std::env::var_os("PATH").unwrap_or_default();
+    let dirs: Vec<PathBuf> = std::env::split_paths(&path).chain(["/usr/local/bin", "/usr/pkg/bin"].map(PathBuf::from)).collect();
+    let names = std::iter::once("python3".to_string()).chain((11..=20).rev().map(|n| format!("python3.{n}")));
+    for name in names {
+        if let Some(p) = dirs.iter().map(|d| d.join(&name)).find(|p| p.is_file()) {
+            std::os::unix::fs::symlink(p, pb.join("python3")).unwrap();
+            break;
+        }
+    }
+    pb
 }
 
 /// One bko-rescue on the fakes, in a directory of its own.
@@ -48,7 +68,12 @@ impl Run {
         fs::set_permissions(dir.join("holt-run"), fs::Permissions::from_mode(0o700)).unwrap();
         let run_dir = dir.join("run");
         let f = fakes();
-        let path = format!("{}:{}:/usr/bin:/bin", f.join("fake-ssh").display(), f.join("fake-bin").display());
+        let path = format!(
+            "{}:{}:{}:/usr/bin:/bin",
+            f.join("fake-ssh").display(),
+            f.join("fake-bin").display(),
+            python_dir(&dir).display()
+        );
         let mut child = Command::new(env!("CARGO_BIN_EXE_bko-rescue"))
             .arg("--ui=pipe")
             .arg("--dry-run")

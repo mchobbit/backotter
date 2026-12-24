@@ -4,7 +4,7 @@
    "cell": "guest:aeon",
    "differ": [],
    "est": {
-    "gb": 0.0,
+    "gb": 0.5,
     "gm": 1.0,
     "src": "history:1",
     "wall_s": 100
@@ -34,7 +34,7 @@
    "cell": "guest:aerynos",
    "differ": [],
    "est": {
-    "gb": 0.0,
+    "gb": 0.5,
     "gm": 1.0,
     "src": "history:1",
     "wall_s": 100
@@ -64,7 +64,7 @@
    "cell": "guest:alpine324",
    "differ": [],
    "est": {
-    "gb": 0.0,
+    "gb": 0.5,
     "gm": 1.0,
     "src": "history:1",
     "wall_s": 100
@@ -94,7 +94,7 @@
    "cell": "guest:alpine324-luks",
    "differ": [],
    "est": {
-    "gb": 0.0,
+    "gb": 0.5,
     "gm": 1.0,
     "src": "history:1",
     "wall_s": 100
@@ -124,7 +124,7 @@
    "cell": "guest:alpine324-lvm",
    "differ": [],
    "est": {
-    "gb": 0.0,
+    "gb": 0.5,
     "gm": 1.0,
     "src": "history:1",
     "wall_s": 100
@@ -154,7 +154,7 @@
    "cell": "guest:alpine324-uefi",
    "differ": [],
    "est": {
-    "gb": 0.0,
+    "gb": 0.5,
     "gm": 1.0,
     "src": "history:1",
     "wall_s": 100
@@ -184,7 +184,7 @@
    "cell": "guest:alpine325",
    "differ": [],
    "est": {
-    "gb": 0.0,
+    "gb": 0.5,
     "gm": 1.0,
     "src": "history:1",
     "wall_s": 100
@@ -214,7 +214,7 @@
    "cell": "guest:alpinebsd",
    "differ": [],
    "est": {
-    "gb": 0.0,
+    "gb": 0.5,
     "gm": 1.0,
     "src": "history:1",
     "wall_s": 100
@@ -244,7 +244,7 @@
    "cell": "guest:anduinos2",
    "differ": [],
    "est": {
-    "gb": 0.0,
+    "gb": 0.5,
     "gm": 1.0,
     "src": "history:1",
     "wall_s": 100
@@ -274,7 +274,7 @@
    "cell": "guest:arch",
    "differ": [],
    "est": {
-    "gb": 0.0,
+    "gb": 0.5,
     "gm": 1.0,
     "src": "history:1",
     "wall_s": 100
@@ -304,7 +304,7 @@
    "cell": "guest:artix-dinit",
    "differ": [],
    "est": {
-    "gb": 0.0,
+    "gb": 0.5,
     "gm": 1.0,
     "src": "history:1",
     "wall_s": 100
@@ -334,7 +334,7 @@
    "cell": "guest:artix-s6",
    "differ": [],
    "est": {
-    "gb": 0.0,
+    "gb": 0.5,
     "gm": 1.0,
     "src": "history:1",
     "wall_s": 100
@@ -364,7 +364,7 @@
    "cell": "guest:biglinux",
    "differ": [],
    "est": {
-    "gb": 0.0,
+    "gb": 0.5,
     "gm": 1.0,
     "src": "history:1",
     "wall_s": 100
@@ -394,7 +394,7 @@
    "cell": "guest:cachyos",
    "differ": [],
    "est": {
-    "gb": 0.0,
+    "gb": 0.5,
     "gm": 1.0,
     "src": "history:1",
     "wall_s": 100
@@ -424,7 +424,7 @@
    "cell": "guest:cachyos-zfs",
    "differ": [],
    "est": {
-    "gb": 0.0,
+    "gb": 0.5,
     "gm": 1.0,
     "src": "history:1",
     "wall_s": 100
@@ -454,7 +454,7 @@
    "cell": "guest:chimera",
    "differ": [],
    "est": {
-    "gb": 0.0,
+    "gb": 0.5,
     "gm": 1.0,
     "src": "history:1",
     "wall_s": 100
@@ -484,7 +484,7 @@
    "cell": "guest:chimera-uefi",
    "differ": [],
    "est": {
-    "gb": 0.0,
+    "gb": 0.5,
     "gm": 1.0,
     "src": "history:1",
     "wall_s": 100
@@ -514,7 +514,7 @@
    "cell": "guest:chimera-zfs",
    "differ": [],
    "est": {
-    "gb": 0.0,
+    "gb": 0.5,
     "gm": 1.0,
     "src": "history:1",
     "wall_s": 100
@@ -544,7 +544,7 @@
    "cell": "guest:debian12",
    "differ": [],
    "est": {
-    "gb": 0.0,
+    "gb": 0.5,
     "gm": 1.0,
     "src": "history:1",
     "wall_s": 100
@@ -574,7 +574,7 @@
    "cell": "guest:debian13",
    "differ": [],
    "est": {
-    "gb": 0.0,
+    "gb": 0.5,
     "gm": 1.0,
     "src": "history:1",
     "wall_s": 100
@@ -604,7 +604,7 @@
    "cell": "guest:debian13-stack",
    "differ": [],
    "est": {
-    "gb": 0.0,
+    "gb": 0.5,
     "gm": 1.0,
     "src": "history:1",
     "wall_s": 100
@@ -634,7 +634,7 @@
    "cell": "guest:debian13-zfs",
    "differ": [],
    "est": {
-    "gb": 0.0,
+    "gb": 0.5,
     "gm": 1.0,
     "src": "history:1",
     "wall_s": 100
@@ -664,7 +664,7 @@
    "cell": "guest:debian14",
    "differ": [],
    "est": {
-    "gb": 0.0,
+    "gb": 0.5,
     "gm": 1.0,
     "src": "history:1",
     "wall_s": 100
@@ -694,7 +694,7 @@
    "cell": "guest:devuan6",
    "differ": [],
    "est": {
-    "gb": 0.0,
+    "gb": 0.5,
     "gm": 1.0,
     "src": "history:1",
     "wall_s": 100
@@ -724,7 +724,7 @@
    "cell": "guest:dragonfly6",
    "differ": [],
    "est": {
-    "gb": 0.0,
+    "gb": 0.5,
     "gm": 1.0,
     "src": "history:1",
     "wall_s": 100
@@ -754,7 +754,7 @@
    "cell": "guest:elementary8",
    "differ": [],
    "est": {
-    "gb": 0.0,
+    "gb": 0.5,
     "gm": 1.0,
     "src": "history:1",
     "wall_s": 100
@@ -784,7 +784,7 @@
    "cell": "guest:elementary8-luks",
    "differ": [],
    "est": {
-    "gb": 0.0,
+    "gb": 0.5,
     "gm": 1.0,
     "src": "history:1",
     "wall_s": 100
@@ -814,7 +814,7 @@
    "cell": "guest:endeavouros",
    "differ": [],
    "est": {
-    "gb": 0.0,
+    "gb": 0.5,
     "gm": 1.0,
     "src": "history:1",
     "wall_s": 100
@@ -844,7 +844,7 @@
    "cell": "guest:endeavouros-grub",
    "differ": [],
    "est": {
-    "gb": 0.0,
+    "gb": 0.5,
     "gm": 1.0,
     "src": "history:1",
     "wall_s": 100
@@ -874,7 +874,7 @@
    "cell": "guest:fedora44",
    "differ": [],
    "est": {
-    "gb": 0.0,
+    "gb": 0.5,
     "gm": 1.0,
     "src": "history:1",
     "wall_s": 100
@@ -904,7 +904,7 @@
    "cell": "guest:fedora44-raid",
    "differ": [],
    "est": {
-    "gb": 0.0,
+    "gb": 0.5,
     "gm": 1.0,
     "src": "history:1",
     "wall_s": 100
@@ -934,7 +934,7 @@
    "cell": "guest:fedora44-uefi",
    "differ": [],
    "est": {
-    "gb": 0.0,
+    "gb": 0.5,
     "gm": 1.0,
     "src": "history:1",
     "wall_s": 100
@@ -964,7 +964,7 @@
    "cell": "guest:freebsd14",
    "differ": [],
    "est": {
-    "gb": 0.0,
+    "gb": 0.5,
     "gm": 1.0,
     "src": "history:1",
     "wall_s": 100
@@ -994,7 +994,7 @@
    "cell": "guest:freebsd15",
    "differ": [],
    "est": {
-    "gb": 0.0,
+    "gb": 0.5,
     "gm": 1.0,
     "src": "history:1",
     "wall_s": 100
@@ -1024,7 +1024,7 @@
    "cell": "guest:freebsd15-geli",
    "differ": [],
    "est": {
-    "gb": 0.0,
+    "gb": 0.5,
     "gm": 1.0,
     "src": "history:1",
     "wall_s": 100
@@ -1054,7 +1054,7 @@
    "cell": "guest:freebsd15-geli-bios",
    "differ": [],
    "est": {
-    "gb": 0.0,
+    "gb": 0.5,
     "gm": 1.0,
     "src": "history:1",
     "wall_s": 100
@@ -1084,7 +1084,7 @@
    "cell": "guest:freebsd15-geli-ufs",
    "differ": [],
    "est": {
-    "gb": 0.0,
+    "gb": 0.5,
     "gm": 1.0,
     "src": "history:1",
     "wall_s": 100
@@ -1114,7 +1114,7 @@
    "cell": "guest:freebsd15-mirror",
    "differ": [],
    "est": {
-    "gb": 0.0,
+    "gb": 0.5,
     "gm": 1.0,
     "src": "history:1",
     "wall_s": 100
@@ -1144,7 +1144,7 @@
    "cell": "guest:freebsd15-ufs",
    "differ": [],
    "est": {
-    "gb": 0.0,
+    "gb": 0.5,
     "gm": 1.0,
     "src": "history:1",
     "wall_s": 100
@@ -1174,7 +1174,7 @@
    "cell": "guest:garuda",
    "differ": [],
    "est": {
-    "gb": 0.0,
+    "gb": 0.5,
     "gm": 1.0,
     "src": "history:1",
     "wall_s": 100
@@ -1204,7 +1204,7 @@
    "cell": "guest:gentoo",
    "differ": [],
    "est": {
-    "gb": 0.0,
+    "gb": 0.5,
     "gm": 1.0,
     "src": "history:1",
     "wall_s": 100
@@ -1234,7 +1234,7 @@
    "cell": "guest:gentoo-btrfs",
    "differ": [],
    "est": {
-    "gb": 0.0,
+    "gb": 0.5,
     "gm": 1.0,
     "src": "history:1",
     "wall_s": 100
@@ -1264,7 +1264,7 @@
    "cell": "guest:gentoo-luks",
    "differ": [],
    "est": {
-    "gb": 0.0,
+    "gb": 0.5,
     "gm": 1.0,
     "src": "history:1",
     "wall_s": 100
@@ -1294,7 +1294,7 @@
    "cell": "guest:gentoo-sdboot",
    "differ": [],
    "est": {
-    "gb": 0.0,
+    "gb": 0.5,
     "gm": 1.0,
     "src": "history:1",
     "wall_s": 100
@@ -1324,7 +1324,7 @@
    "cell": "guest:gentoo-systemd",
    "differ": [],
    "est": {
-    "gb": 0.0,
+    "gb": 0.5,
     "gm": 1.0,
     "src": "history:1",
     "wall_s": 100
@@ -1354,7 +1354,7 @@
    "cell": "guest:gentoo-ugrd",
    "differ": [],
    "est": {
-    "gb": 0.0,
+    "gb": 0.5,
     "gm": 1.0,
     "src": "history:1",
     "wall_s": 100
@@ -1384,7 +1384,7 @@
    "cell": "guest:gentoo-uki",
    "differ": [],
    "est": {
-    "gb": 0.0,
+    "gb": 0.5,
     "gm": 1.0,
     "src": "history:1",
     "wall_s": 100
@@ -1414,7 +1414,7 @@
    "cell": "guest:ghostbsd26",
    "differ": [],
    "est": {
-    "gb": 0.0,
+    "gb": 0.5,
     "gm": 1.0,
     "src": "history:1",
     "wall_s": 100
@@ -1444,7 +1444,7 @@
    "cell": "guest:ghostbsd26-zfs",
    "differ": [],
    "est": {
-    "gb": 0.0,
+    "gb": 0.5,
     "gm": 1.0,
     "src": "history:1",
     "wall_s": 100
@@ -1474,7 +1474,7 @@
    "cell": "guest:guix15",
    "differ": [],
    "est": {
-    "gb": 0.0,
+    "gb": 0.5,
     "gm": 1.0,
     "src": "history:1",
     "wall_s": 100
@@ -1504,7 +1504,7 @@
    "cell": "guest:guix15-bios",
    "differ": [],
    "est": {
-    "gb": 0.0,
+    "gb": 0.5,
     "gm": 1.0,
     "src": "history:1",
     "wall_s": 100
@@ -1534,7 +1534,7 @@
    "cell": "guest:guix15-luks",
    "differ": [],
    "est": {
-    "gb": 0.0,
+    "gb": 0.5,
     "gm": 1.0,
     "src": "history:1",
     "wall_s": 100
@@ -1564,7 +1564,7 @@
    "cell": "guest:guix15-lvm",
    "differ": [],
    "est": {
-    "gb": 0.0,
+    "gb": 0.5,
     "gm": 1.0,
     "src": "history:1",
     "wall_s": 100
@@ -1594,7 +1594,7 @@
    "cell": "guest:guix15-zfs",
    "differ": [],
    "est": {
-    "gb": 0.0,
+    "gb": 0.5,
     "gm": 1.0,
     "src": "history:1",
     "wall_s": 100
@@ -1624,7 +1624,7 @@
    "cell": "guest:haiku6",
    "differ": [],
    "est": {
-    "gb": 0.0,
+    "gb": 0.5,
     "gm": 1.0,
     "src": "history:1",
     "wall_s": 100
@@ -1654,7 +1654,7 @@
    "cell": "guest:hardenedbsd15",
    "differ": [],
    "est": {
-    "gb": 0.0,
+    "gb": 0.5,
     "gm": 1.0,
     "src": "history:1",
     "wall_s": 100
@@ -1684,7 +1684,7 @@
    "cell": "guest:hardenedbsd15-zfs",
    "differ": [],
    "est": {
-    "gb": 0.0,
+    "gb": 0.5,
     "gm": 1.0,
     "src": "history:1",
     "wall_s": 100
@@ -1714,7 +1714,7 @@
    "cell": "guest:kali",
    "differ": [],
    "est": {
-    "gb": 0.0,
+    "gb": 0.5,
     "gm": 1.0,
     "src": "history:1",
     "wall_s": 100
@@ -1744,7 +1744,7 @@
    "cell": "guest:kdelinux",
    "differ": [],
    "est": {
-    "gb": 0.0,
+    "gb": 0.5,
     "gm": 1.0,
     "src": "history:1",
     "wall_s": 100
@@ -1774,7 +1774,7 @@
    "cell": "guest:kinoite44",
    "differ": [],
    "est": {
-    "gb": 0.0,
+    "gb": 0.5,
     "gm": 1.0,
     "src": "history:1",
     "wall_s": 100
@@ -1804,7 +1804,7 @@
    "cell": "guest:kubuntu2604",
    "differ": [],
    "est": {
-    "gb": 0.0,
+    "gb": 0.5,
     "gm": 1.0,
     "src": "history:1",
     "wall_s": 100
@@ -1834,7 +1834,7 @@
    "cell": "guest:leap16",
    "differ": [],
    "est": {
-    "gb": 0.0,
+    "gb": 0.5,
     "gm": 1.0,
     "src": "history:1",
     "wall_s": 100
@@ -1861,10 +1861,40 @@
    "via": null
   },
   {
+   "cell": "guest:lubuntu2604",
+   "differ": [],
+   "est": {
+    "gb": 0.5,
+    "gm": 1.0,
+    "src": "history:1",
+    "wall_s": 100
+   },
+   "host": "any",
+   "key": "0fe4d6d8b0033850f0cb6243b850884ce0a276e482bb0925cca6ebc8548a9666",
+   "keys": {
+    "chopin": "0fe4d6d8b0033850f0cb6243b850884ce0a276e482bb0925cca6ebc8548a9666",
+    "cinqcent": "0fe4d6d8b0033850f0cb6243b850884ce0a276e482bb0925cca6ebc8548a9666"
+   },
+   "klass": null,
+   "last_pass": {
+    "host": "chopin",
+    "id": "chopin-20261107T000116Z-0000004c",
+    "key": "0fe4d6d8b0033850f0cb6243b850884ce0a276e482bb0925cca6ebc8548a9666",
+    "t": "2026-11-07T00:01:16Z"
+   },
+   "part": null,
+   "reasons": [],
+   "rep": null,
+   "rule": null,
+   "running": null,
+   "status": "current",
+   "via": null
+  },
+  {
    "cell": "guest:mageia10",
    "differ": [],
    "est": {
-    "gb": 0.0,
+    "gb": 0.5,
     "gm": 1.0,
     "src": "history:1",
     "wall_s": 100
@@ -1878,9 +1908,9 @@
    "klass": null,
    "last_pass": {
     "host": "chopin",
-    "id": "chopin-20261107T000116Z-0000004c",
+    "id": "chopin-20261107T000117Z-0000004d",
     "key": "93aace089db227c2d754fd05880a917bbe8bf29aa5a65014e28abda74144de12",
-    "t": "2026-11-07T00:01:16Z"
+    "t": "2026-11-07T00:01:17Z"
    },
    "part": null,
    "reasons": [],
@@ -1894,7 +1924,7 @@
    "cell": "guest:manjaro",
    "differ": [],
    "est": {
-    "gb": 0.0,
+    "gb": 0.5,
     "gm": 1.0,
     "src": "history:1",
     "wall_s": 100
@@ -1908,9 +1938,9 @@
    "klass": null,
    "last_pass": {
     "host": "chopin",
-    "id": "chopin-20261107T000117Z-0000004d",
+    "id": "chopin-20261107T000118Z-0000004e",
     "key": "63bc8574b21970b082a565f659c43e97445c242ca3ea2fbc7be5975b945daaf4",
-    "t": "2026-11-07T00:01:17Z"
+    "t": "2026-11-07T00:01:18Z"
    },
    "part": null,
    "reasons": [],
@@ -1924,7 +1954,7 @@
    "cell": "guest:microos",
    "differ": [],
    "est": {
-    "gb": 0.0,
+    "gb": 0.5,
     "gm": 1.0,
     "src": "history:1",
     "wall_s": 100
@@ -1938,9 +1968,9 @@
    "klass": null,
    "last_pass": {
     "host": "chopin",
-    "id": "chopin-20261107T000118Z-0000004e",
+    "id": "chopin-20261107T000119Z-0000004f",
     "key": "f387be4f25cc56a0bccd2c51010aa49af2a1cc0c003ef05ac687bdd739392ddd",
-    "t": "2026-11-07T00:01:18Z"
+    "t": "2026-11-07T00:01:19Z"
    },
    "part": null,
    "reasons": [],
@@ -1954,7 +1984,7 @@
    "cell": "guest:mint22",
    "differ": [],
    "est": {
-    "gb": 0.0,
+    "gb": 0.5,
     "gm": 1.0,
     "src": "history:1",
     "wall_s": 100
@@ -1968,9 +1998,9 @@
    "klass": null,
    "last_pass": {
     "host": "chopin",
-    "id": "chopin-20261107T000119Z-0000004f",
+    "id": "chopin-20261107T000120Z-00000050",
     "key": "1b564e8aad4c60e09427e3e5b2407bdc12fa4c975d63a6392329659e809f48c0",
-    "t": "2026-11-07T00:01:19Z"
+    "t": "2026-11-07T00:01:20Z"
    },
    "part": null,
    "reasons": [],
@@ -1984,7 +2014,7 @@
    "cell": "guest:mx25",
    "differ": [],
    "est": {
-    "gb": 0.0,
+    "gb": 0.5,
     "gm": 1.0,
     "src": "history:1",
     "wall_s": 100
@@ -1998,9 +2028,9 @@
    "klass": null,
    "last_pass": {
     "host": "chopin",
-    "id": "chopin-20261107T000120Z-00000050",
+    "id": "chopin-20261107T000121Z-00000051",
     "key": "0398ec28e6b34325f4c3d0961471009e03be1aefb2d84e2870916e21d95e7bc2",
-    "t": "2026-11-07T00:01:20Z"
+    "t": "2026-11-07T00:01:21Z"
    },
    "part": null,
    "reasons": [],
@@ -2014,7 +2044,7 @@
    "cell": "guest:neon24",
    "differ": [],
    "est": {
-    "gb": 0.0,
+    "gb": 0.5,
     "gm": 1.0,
     "src": "history:1",
     "wall_s": 100
@@ -2028,9 +2058,9 @@
    "klass": null,
    "last_pass": {
     "host": "chopin",
-    "id": "chopin-20261107T000121Z-00000051",
+    "id": "chopin-20261107T000122Z-00000052",
     "key": "23eebd0cd6d1e6cfbf8136a04d522e6f124ccf977913d76e3128d645c53e9a21",
-    "t": "2026-11-07T00:01:21Z"
+    "t": "2026-11-07T00:01:22Z"
    },
    "part": null,
    "reasons": [],
@@ -2044,7 +2074,7 @@
    "cell": "guest:netbsd11",
    "differ": [],
    "est": {
-    "gb": 0.0,
+    "gb": 0.5,
     "gm": 1.0,
     "src": "history:1",
     "wall_s": 100
@@ -2058,9 +2088,9 @@
    "klass": null,
    "last_pass": {
     "host": "chopin",
-    "id": "chopin-20261107T000122Z-00000052",
+    "id": "chopin-20261107T000123Z-00000053",
     "key": "1b12736bd2e8faba7ca5d9bd16bd8b27390a69d012e786b0a608566fd44e2d55",
-    "t": "2026-11-07T00:01:22Z"
+    "t": "2026-11-07T00:01:23Z"
    },
    "part": null,
    "reasons": [],
@@ -2074,7 +2104,7 @@
    "cell": "guest:nixos2605",
    "differ": [],
    "est": {
-    "gb": 0.0,
+    "gb": 0.5,
     "gm": 1.0,
     "src": "history:1",
     "wall_s": 100
@@ -2088,9 +2118,9 @@
    "klass": null,
    "last_pass": {
     "host": "chopin",
-    "id": "chopin-20261107T000123Z-00000053",
+    "id": "chopin-20261107T000124Z-00000054",
     "key": "9953da194364f5a40d163a73e87add2502c29a8b2779fbf92837d03c9c8e131c",
-    "t": "2026-11-07T00:01:23Z"
+    "t": "2026-11-07T00:01:24Z"
    },
    "part": null,
    "reasons": [],
@@ -2104,7 +2134,7 @@
    "cell": "guest:oi2610",
    "differ": [],
    "est": {
-    "gb": 0.0,
+    "gb": 0.5,
     "gm": 1.0,
     "src": "history:1",
     "wall_s": 100
@@ -2118,9 +2148,9 @@
    "klass": null,
    "last_pass": {
     "host": "chopin",
-    "id": "chopin-20261107T000124Z-00000054",
+    "id": "chopin-20261107T000125Z-00000055",
     "key": "7fcda3e0075fbaaffa497fb1fc1d83f8021f08642e7875ddf13c8fcd58879e0d",
-    "t": "2026-11-07T00:01:24Z"
+    "t": "2026-11-07T00:01:25Z"
    },
    "part": null,
    "reasons": [],
@@ -2134,7 +2164,7 @@
    "cell": "guest:oi2610-bios",
    "differ": [],
    "est": {
-    "gb": 0.0,
+    "gb": 0.5,
     "gm": 1.0,
     "src": "history:1",
     "wall_s": 100
@@ -2148,9 +2178,9 @@
    "klass": null,
    "last_pass": {
     "host": "chopin",
-    "id": "chopin-20261107T000125Z-00000055",
+    "id": "chopin-20261107T000126Z-00000056",
     "key": "8995439d87bda18733c1a65727543f6f5979d3d63e71fbb750f6cac569dc01e9",
-    "t": "2026-11-07T00:01:25Z"
+    "t": "2026-11-07T00:01:26Z"
    },
    "part": null,
    "reasons": [],
@@ -2164,7 +2194,7 @@
    "cell": "guest:omarchy",
    "differ": [],
    "est": {
-    "gb": 0.0,
+    "gb": 0.5,
     "gm": 1.0,
     "src": "history:1",
     "wall_s": 100
@@ -2178,9 +2208,9 @@
    "klass": null,
    "last_pass": {
     "host": "chopin",
-    "id": "chopin-20261107T000126Z-00000056",
+    "id": "chopin-20261107T000127Z-00000057",
     "key": "80c29b6af18af574416b9fbfa6a2574721182920b90388138301c84b85497a8a",
-    "t": "2026-11-07T00:01:26Z"
+    "t": "2026-11-07T00:01:27Z"
    },
    "part": null,
    "reasons": [],
@@ -2194,7 +2224,7 @@
    "cell": "guest:omnios60",
    "differ": [],
    "est": {
-    "gb": 0.0,
+    "gb": 0.5,
     "gm": 1.0,
     "src": "history:1",
     "wall_s": 100
@@ -2208,9 +2238,9 @@
    "klass": null,
    "last_pass": {
     "host": "chopin",
-    "id": "chopin-20261107T000127Z-00000057",
+    "id": "chopin-20261107T000128Z-00000058",
     "key": "c0f409b9cb6cfebef8657d5fb4aa32a4ddc15d3964095a5e8cad3eb438c00964",
-    "t": "2026-11-07T00:01:27Z"
+    "t": "2026-11-07T00:01:28Z"
    },
    "part": null,
    "reasons": [],
@@ -2224,7 +2254,7 @@
    "cell": "guest:omnios60-mirror",
    "differ": [],
    "est": {
-    "gb": 0.0,
+    "gb": 0.5,
     "gm": 1.0,
     "src": "history:1",
     "wall_s": 100
@@ -2238,9 +2268,9 @@
    "klass": null,
    "last_pass": {
     "host": "chopin",
-    "id": "chopin-20261107T000128Z-00000058",
+    "id": "chopin-20261107T000129Z-00000059",
     "key": "9cc7c7d7fc6350e699aca58bc758afc93a7f64c2ae2c1db7e6131bed14adac33",
-    "t": "2026-11-07T00:01:28Z"
+    "t": "2026-11-07T00:01:29Z"
    },
    "part": null,
    "reasons": [],
@@ -2254,7 +2284,7 @@
    "cell": "guest:openbsd8",
    "differ": [],
    "est": {
-    "gb": 0.0,
+    "gb": 0.5,
     "gm": 1.0,
     "src": "history:1",
     "wall_s": 100
@@ -2268,9 +2298,9 @@
    "klass": null,
    "last_pass": {
     "host": "chopin",
-    "id": "chopin-20261107T000129Z-00000059",
+    "id": "chopin-20261107T000130Z-0000005a",
     "key": "86eb44ae690497e049b2a757405898603057e61270d5eb7186cccf4a7a346fe8",
-    "t": "2026-11-07T00:01:29Z"
+    "t": "2026-11-07T00:01:30Z"
    },
    "part": null,
    "reasons": [],
@@ -2284,7 +2314,7 @@
    "cell": "guest:openbsd8-crypt",
    "differ": [],
    "est": {
-    "gb": 0.0,
+    "gb": 0.5,
     "gm": 1.0,
     "src": "history:1",
     "wall_s": 100
@@ -2298,9 +2328,9 @@
    "klass": null,
    "last_pass": {
     "host": "chopin",
-    "id": "chopin-20261107T000130Z-0000005a",
+    "id": "chopin-20261107T000131Z-0000005b",
     "key": "8dddd0e6038fc10d6fb37631adb11e8514111bbcc2e809fd74764e5f9f8ade8f",
-    "t": "2026-11-07T00:01:30Z"
+    "t": "2026-11-07T00:01:31Z"
    },
    "part": null,
    "reasons": [],
@@ -2314,7 +2344,7 @@
    "cell": "guest:pclinuxos",
    "differ": [],
    "est": {
-    "gb": 0.0,
+    "gb": 0.5,
     "gm": 1.0,
     "src": "history:1",
     "wall_s": 100
@@ -2328,9 +2358,9 @@
    "klass": null,
    "last_pass": {
     "host": "chopin",
-    "id": "chopin-20261107T000131Z-0000005b",
+    "id": "chopin-20261107T000132Z-0000005c",
     "key": "e9ed6cc248275bcabf0e1206c8cde397b4a1e0bbebf1754ad43e6bccd1e4283f",
-    "t": "2026-11-07T00:01:31Z"
+    "t": "2026-11-07T00:01:32Z"
    },
    "part": null,
    "reasons": [],
@@ -2344,7 +2374,7 @@
    "cell": "guest:pclinuxos-bios",
    "differ": [],
    "est": {
-    "gb": 0.0,
+    "gb": 0.5,
     "gm": 1.0,
     "src": "history:1",
     "wall_s": 100
@@ -2358,9 +2388,9 @@
    "klass": null,
    "last_pass": {
     "host": "chopin",
-    "id": "chopin-20261107T000132Z-0000005c",
+    "id": "chopin-20261107T000133Z-0000005d",
     "key": "4411cd9529c547e80191bd007daf8a3e7e39a1f30487dd3ac887dda515e59b0d",
-    "t": "2026-11-07T00:01:32Z"
+    "t": "2026-11-07T00:01:33Z"
    },
    "part": null,
    "reasons": [],
@@ -2374,7 +2404,7 @@
    "cell": "guest:pearos2611",
    "differ": [],
    "est": {
-    "gb": 0.0,
+    "gb": 0.5,
     "gm": 1.0,
     "src": "history:1",
     "wall_s": 100
@@ -2388,9 +2418,39 @@
    "klass": null,
    "last_pass": {
     "host": "chopin",
-    "id": "chopin-20261107T000133Z-0000005d",
+    "id": "chopin-20261107T000134Z-0000005e",
     "key": "21bfad7a15ba27eeac652c795b524e07afa51380c9e01a1aa5499c248ad1db10",
-    "t": "2026-11-07T00:01:33Z"
+    "t": "2026-11-07T00:01:34Z"
+   },
+   "part": null,
+   "reasons": [],
+   "rep": null,
+   "rule": null,
+   "running": null,
+   "status": "current",
+   "via": null
+  },
+  {
+   "cell": "guest:peppermint",
+   "differ": [],
+   "est": {
+    "gb": 0.5,
+    "gm": 1.0,
+    "src": "history:1",
+    "wall_s": 100
+   },
+   "host": "any",
+   "key": "3044cedab2a368a6806f954645baf0a939e2ed6a7294f95c051d757f2b3ccac1",
+   "keys": {
+    "chopin": "3044cedab2a368a6806f954645baf0a939e2ed6a7294f95c051d757f2b3ccac1",
+    "cinqcent": "3044cedab2a368a6806f954645baf0a939e2ed6a7294f95c051d757f2b3ccac1"
+   },
+   "klass": null,
+   "last_pass": {
+    "host": "chopin",
+    "id": "chopin-20261107T000135Z-0000005f",
+    "key": "3044cedab2a368a6806f954645baf0a939e2ed6a7294f95c051d757f2b3ccac1",
+    "t": "2026-11-07T00:01:35Z"
    },
    "part": null,
    "reasons": [],
@@ -2404,7 +2464,7 @@
    "cell": "guest:pikaos4",
    "differ": [],
    "est": {
-    "gb": 0.0,
+    "gb": 0.5,
     "gm": 1.0,
     "src": "history:1",
     "wall_s": 100
@@ -2418,9 +2478,9 @@
    "klass": null,
    "last_pass": {
     "host": "chopin",
-    "id": "chopin-20261107T000134Z-0000005e",
+    "id": "chopin-20261107T000136Z-00000060",
     "key": "a85e4997228486ffccad90a4531ad9a9c6bd860adb4836935a65a5af65c9b068",
-    "t": "2026-11-07T00:01:34Z"
+    "t": "2026-11-07T00:01:36Z"
    },
    "part": null,
    "reasons": [],
@@ -2434,7 +2494,7 @@
    "cell": "guest:pikaos4-luks",
    "differ": [],
    "est": {
-    "gb": 0.0,
+    "gb": 0.5,
     "gm": 1.0,
     "src": "history:1",
     "wall_s": 100
@@ -2448,9 +2508,9 @@
    "klass": null,
    "last_pass": {
     "host": "chopin",
-    "id": "chopin-20261107T000135Z-0000005f",
+    "id": "chopin-20261107T000137Z-00000061",
     "key": "d70216d11b46d3ed0ea44d91edcd1d26d142f35ed518c1ad945b60c72d546774",
-    "t": "2026-11-07T00:01:35Z"
+    "t": "2026-11-07T00:01:37Z"
    },
    "part": null,
    "reasons": [],
@@ -2464,7 +2524,7 @@
    "cell": "guest:pop24",
    "differ": [],
    "est": {
-    "gb": 0.0,
+    "gb": 0.5,
     "gm": 1.0,
     "src": "history:1",
     "wall_s": 100
@@ -2478,9 +2538,9 @@
    "klass": null,
    "last_pass": {
     "host": "chopin",
-    "id": "chopin-20261107T000136Z-00000060",
+    "id": "chopin-20261107T000138Z-00000062",
     "key": "a4917dce671e07a25b5ee1abd0d1ecfc0ee829be02a39d1af1f172fc7df21c30",
-    "t": "2026-11-07T00:01:36Z"
+    "t": "2026-11-07T00:01:38Z"
    },
    "part": null,
    "reasons": [],
@@ -2494,7 +2554,7 @@
    "cell": "guest:proxmox9",
    "differ": [],
    "est": {
-    "gb": 0.0,
+    "gb": 0.5,
     "gm": 1.0,
     "src": "history:1",
     "wall_s": 100
@@ -2508,9 +2568,9 @@
    "klass": null,
    "last_pass": {
     "host": "chopin",
-    "id": "chopin-20261107T000137Z-00000061",
+    "id": "chopin-20261107T000139Z-00000063",
     "key": "45296ec5da255e2fc584265d697bb760a88a6110f2fcaf2fd485ac917d22f3b2",
-    "t": "2026-11-07T00:01:37Z"
+    "t": "2026-11-07T00:01:39Z"
    },
    "part": null,
    "reasons": [],
@@ -2524,7 +2584,7 @@
    "cell": "guest:proxmox9-mirror",
    "differ": [],
    "est": {
-    "gb": 0.0,
+    "gb": 0.5,
     "gm": 1.0,
     "src": "history:1",
     "wall_s": 100
@@ -2538,9 +2598,9 @@
    "klass": null,
    "last_pass": {
     "host": "chopin",
-    "id": "chopin-20261107T000138Z-00000062",
+    "id": "chopin-20261107T000140Z-00000064",
     "key": "2eeb97ef565005a5c7c25e1d4e0f5338c3733f45f2b151117be6227703e6eab9",
-    "t": "2026-11-07T00:01:38Z"
+    "t": "2026-11-07T00:01:40Z"
    },
    "part": null,
    "reasons": [],
@@ -2554,7 +2614,7 @@
    "cell": "guest:qubes43",
    "differ": [],
    "est": {
-    "gb": 0.0,
+    "gb": 0.5,
     "gm": 1.0,
     "src": "history:1",
     "wall_s": 100
@@ -2568,9 +2628,9 @@
    "klass": null,
    "last_pass": {
     "host": "chopin",
-    "id": "chopin-20261107T000139Z-00000063",
+    "id": "chopin-20261107T000141Z-00000065",
     "key": "3f7c06f82199cb6eeeca733b5704ae593dcec404fa5f0a51d02a27729e230d43",
-    "t": "2026-11-07T00:01:39Z"
+    "t": "2026-11-07T00:01:41Z"
    },
    "part": null,
    "reasons": [],
@@ -2584,7 +2644,7 @@
    "cell": "guest:redox",
    "differ": [],
    "est": {
-    "gb": 0.0,
+    "gb": 0.5,
     "gm": 1.0,
     "src": "history:1",
     "wall_s": 100
@@ -2598,9 +2658,9 @@
    "klass": null,
    "last_pass": {
     "host": "chopin",
-    "id": "chopin-20261107T000140Z-00000064",
+    "id": "chopin-20261107T000142Z-00000066",
     "key": "5720c0daa43669e5c60a8e22855d6e7e207657ff64a828723078731de2a7e23d",
-    "t": "2026-11-07T00:01:40Z"
+    "t": "2026-11-07T00:01:42Z"
    },
    "part": null,
    "reasons": [],
@@ -2614,7 +2674,7 @@
    "cell": "guest:rocky10",
    "differ": [],
    "est": {
-    "gb": 0.0,
+    "gb": 0.5,
     "gm": 1.0,
     "src": "history:1",
     "wall_s": 100
@@ -2628,9 +2688,9 @@
    "klass": null,
    "last_pass": {
     "host": "chopin",
-    "id": "chopin-20261107T000141Z-00000065",
+    "id": "chopin-20261107T000143Z-00000067",
     "key": "b6ea01bc1c6247728e3ce598eb4e1ffe47030d059d38785269234e34cfa0cb2e",
-    "t": "2026-11-07T00:01:41Z"
+    "t": "2026-11-07T00:01:43Z"
    },
    "part": null,
    "reasons": [],
@@ -2644,7 +2704,7 @@
    "cell": "guest:rocky10-lvm",
    "differ": [],
    "est": {
-    "gb": 0.0,
+    "gb": 0.5,
     "gm": 1.0,
     "src": "history:1",
     "wall_s": 100
@@ -2658,9 +2718,9 @@
    "klass": null,
    "last_pass": {
     "host": "chopin",
-    "id": "chopin-20261107T000142Z-00000066",
+    "id": "chopin-20261107T000144Z-00000068",
     "key": "7eb5aa1b65babbce75b2a10b95bcf7eedc70e0c4ea04008b06b2ea68153918fd",
-    "t": "2026-11-07T00:01:42Z"
+    "t": "2026-11-07T00:01:44Z"
    },
    "part": null,
    "reasons": [],
@@ -2674,7 +2734,7 @@
    "cell": "guest:rocky10-raid5",
    "differ": [],
    "est": {
-    "gb": 0.0,
+    "gb": 0.5,
     "gm": 1.0,
     "src": "history:1",
     "wall_s": 100
@@ -2688,9 +2748,39 @@
    "klass": null,
    "last_pass": {
     "host": "chopin",
-    "id": "chopin-20261107T000143Z-00000067",
+    "id": "chopin-20261107T000145Z-00000069",
     "key": "3a26849d3a2e4e3689048792f1ee0735dce5d974ca09310bf162db09f62f3215",
-    "t": "2026-11-07T00:01:43Z"
+    "t": "2026-11-07T00:01:45Z"
+   },
+   "part": null,
+   "reasons": [],
+   "rep": null,
+   "rule": null,
+   "running": null,
+   "status": "current",
+   "via": null
+  },
+  {
+   "cell": "guest:rocky10-thinlvm",
+   "differ": [],
+   "est": {
+    "gb": 0.5,
+    "gm": 1.0,
+    "src": "history:1",
+    "wall_s": 100
+   },
+   "host": "any",
+   "key": "404af3b72e4cc671442ed2a48b51960c64448bcc4eb09ffc25d95cd35be33bd9",
+   "keys": {
+    "chopin": "404af3b72e4cc671442ed2a48b51960c64448bcc4eb09ffc25d95cd35be33bd9",
+    "cinqcent": "404af3b72e4cc671442ed2a48b51960c64448bcc4eb09ffc25d95cd35be33bd9"
+   },
+   "klass": null,
+   "last_pass": {
+    "host": "chopin",
+    "id": "chopin-20261107T000146Z-0000006a",
+    "key": "404af3b72e4cc671442ed2a48b51960c64448bcc4eb09ffc25d95cd35be33bd9",
+    "t": "2026-11-07T00:01:46Z"
    },
    "part": null,
    "reasons": [],
@@ -2704,7 +2794,7 @@
    "cell": "guest:sculpt2610",
    "differ": [],
    "est": {
-    "gb": 0.0,
+    "gb": 0.5,
     "gm": 1.0,
     "src": "history:1",
     "wall_s": 100
@@ -2718,9 +2808,9 @@
    "klass": null,
    "last_pass": {
     "host": "chopin",
-    "id": "chopin-20261107T000144Z-00000068",
+    "id": "chopin-20261107T000147Z-0000006b",
     "key": "f69c600b3d1dd3a333571839a51a16e0390ebd6d3f52fa17931f49dd286990b5",
-    "t": "2026-11-07T00:01:44Z"
+    "t": "2026-11-07T00:01:47Z"
    },
    "part": null,
    "reasons": [],
@@ -2734,7 +2824,7 @@
    "cell": "guest:slackware15",
    "differ": [],
    "est": {
-    "gb": 0.0,
+    "gb": 0.5,
     "gm": 1.0,
     "src": "history:1",
     "wall_s": 100
@@ -2748,9 +2838,9 @@
    "klass": null,
    "last_pass": {
     "host": "chopin",
-    "id": "chopin-20261107T000145Z-00000069",
+    "id": "chopin-20261107T000148Z-0000006c",
     "key": "dc6155e4612c8d3344bc8e4be6848ac1a54563a5bbe3ce1c78b04b38963f040e",
-    "t": "2026-11-07T00:01:45Z"
+    "t": "2026-11-07T00:01:48Z"
    },
    "part": null,
    "reasons": [],
@@ -2764,7 +2854,7 @@
    "cell": "guest:slackware15-uefi",
    "differ": [],
    "est": {
-    "gb": 0.0,
+    "gb": 0.5,
     "gm": 1.0,
     "src": "history:1",
     "wall_s": 100
@@ -2778,9 +2868,9 @@
    "klass": null,
    "last_pass": {
     "host": "chopin",
-    "id": "chopin-20261107T000146Z-0000006a",
+    "id": "chopin-20261107T000149Z-0000006d",
     "key": "6ef286047f2b78e6e119635e751d59c39818b358080116bf3bf684c191f8bf7a",
-    "t": "2026-11-07T00:01:46Z"
+    "t": "2026-11-07T00:01:49Z"
    },
    "part": null,
    "reasons": [],
@@ -2794,7 +2884,7 @@
    "cell": "guest:solus49",
    "differ": [],
    "est": {
-    "gb": 0.0,
+    "gb": 0.5,
     "gm": 1.0,
     "src": "history:1",
     "wall_s": 100
@@ -2808,9 +2898,39 @@
    "klass": null,
    "last_pass": {
     "host": "chopin",
-    "id": "chopin-20261107T000147Z-0000006b",
+    "id": "chopin-20261107T000150Z-0000006e",
     "key": "d7d1d991ebbe65485aeb9a61d8043c528ce3aebbb8ae6f0c5670d85b1389bb6b",
-    "t": "2026-11-07T00:01:47Z"
+    "t": "2026-11-07T00:01:50Z"
+   },
+   "part": null,
+   "reasons": [],
+   "rep": null,
+   "rule": null,
+   "running": null,
+   "status": "current",
+   "via": null
+  },
+  {
+   "cell": "guest:sparky",
+   "differ": [],
+   "est": {
+    "gb": 0.5,
+    "gm": 1.0,
+    "src": "history:1",
+    "wall_s": 100
+   },
+   "host": "any",
+   "key": "728d8ab039f1020b4d00c449812f8c40912165bd74058d4a716e624777c2287d",
+   "keys": {
+    "chopin": "728d8ab039f1020b4d00c449812f8c40912165bd74058d4a716e624777c2287d",
+    "cinqcent": "728d8ab039f1020b4d00c449812f8c40912165bd74058d4a716e624777c2287d"
+   },
+   "klass": null,
+   "last_pass": {
+    "host": "chopin",
+    "id": "chopin-20261107T000151Z-0000006f",
+    "key": "728d8ab039f1020b4d00c449812f8c40912165bd74058d4a716e624777c2287d",
+    "t": "2026-11-07T00:01:51Z"
    },
    "part": null,
    "reasons": [],
@@ -2824,7 +2944,7 @@
    "cell": "guest:steamos3",
    "differ": [],
    "est": {
-    "gb": 0.0,
+    "gb": 0.5,
     "gm": 1.0,
     "src": "history:1",
     "wall_s": 100
@@ -2838,9 +2958,9 @@
    "klass": null,
    "last_pass": {
     "host": "chopin",
-    "id": "chopin-20261107T000148Z-0000006c",
+    "id": "chopin-20261107T000152Z-00000070",
     "key": "837307c4a39fa227a55eba1fc11d9d5582b9f1e47154b6c2516d3d88d5c8bc10",
-    "t": "2026-11-07T00:01:48Z"
+    "t": "2026-11-07T00:01:52Z"
    },
    "part": null,
    "reasons": [],
@@ -2854,7 +2974,7 @@
    "cell": "guest:tinyhat64",
    "differ": [],
    "est": {
-    "gb": 0.0,
+    "gb": 0.5,
     "gm": 1.0,
     "src": "history:1",
     "wall_s": 100
@@ -2868,9 +2988,9 @@
    "klass": null,
    "last_pass": {
     "host": "chopin",
-    "id": "chopin-20261107T000149Z-0000006d",
+    "id": "chopin-20261107T000153Z-00000071",
     "key": "e4a4c3c8be080bc9a0762f28c9de9343985266be11fa12e7c23e3d6042ade646",
-    "t": "2026-11-07T00:01:49Z"
+    "t": "2026-11-07T00:01:53Z"
    },
    "part": null,
    "reasons": [],
@@ -2884,7 +3004,7 @@
    "cell": "guest:truenas25",
    "differ": [],
    "est": {
-    "gb": 0.0,
+    "gb": 0.5,
     "gm": 1.0,
     "src": "history:1",
     "wall_s": 100
@@ -2898,9 +3018,9 @@
    "klass": null,
    "last_pass": {
     "host": "chopin",
-    "id": "chopin-20261107T000150Z-0000006e",
+    "id": "chopin-20261107T000154Z-00000072",
     "key": "c691f601a6c4b38f0203cadad3ec73f5e78d806921592276ee57f6ef088b41a0",
-    "t": "2026-11-07T00:01:50Z"
+    "t": "2026-11-07T00:01:54Z"
    },
    "part": null,
    "reasons": [],
@@ -2914,7 +3034,7 @@
    "cell": "guest:truenas25-mirror",
    "differ": [],
    "est": {
-    "gb": 0.0,
+    "gb": 0.5,
     "gm": 1.0,
     "src": "history:1",
     "wall_s": 100
@@ -2928,9 +3048,9 @@
    "klass": null,
    "last_pass": {
     "host": "chopin",
-    "id": "chopin-20261107T000151Z-0000006f",
+    "id": "chopin-20261107T000155Z-00000073",
     "key": "4e1ad860c6ba5fcf72b8176d54d842a75857ab184077b29bc16bde609e7209a7",
-    "t": "2026-11-07T00:01:51Z"
+    "t": "2026-11-07T00:01:55Z"
    },
    "part": null,
    "reasons": [],
@@ -2944,7 +3064,7 @@
    "cell": "guest:tumbleweed",
    "differ": [],
    "est": {
-    "gb": 0.0,
+    "gb": 0.5,
     "gm": 1.0,
     "src": "history:1",
     "wall_s": 100
@@ -2958,9 +3078,9 @@
    "klass": null,
    "last_pass": {
     "host": "chopin",
-    "id": "chopin-20261107T000152Z-00000070",
+    "id": "chopin-20261107T000156Z-00000074",
     "key": "5d2a004c95bc96f40b073f11f6caa944977b937c8409b299430ffc5ee171f826",
-    "t": "2026-11-07T00:01:52Z"
+    "t": "2026-11-07T00:01:56Z"
    },
    "part": null,
    "reasons": [],
@@ -2974,7 +3094,7 @@
    "cell": "guest:tuxedo",
    "differ": [],
    "est": {
-    "gb": 0.0,
+    "gb": 0.5,
     "gm": 1.0,
     "src": "history:1",
     "wall_s": 100
@@ -2988,9 +3108,9 @@
    "klass": null,
    "last_pass": {
     "host": "chopin",
-    "id": "chopin-20261107T000153Z-00000071",
+    "id": "chopin-20261107T000157Z-00000075",
     "key": "2fa64fefdce31cdfbdf94201f1594f030512b15dc759da7831a3e83d447bda3d",
-    "t": "2026-11-07T00:01:53Z"
+    "t": "2026-11-07T00:01:57Z"
    },
    "part": null,
    "reasons": [],
@@ -3004,7 +3124,7 @@
    "cell": "guest:ubuntu24",
    "differ": [],
    "est": {
-    "gb": 0.0,
+    "gb": 0.5,
     "gm": 1.0,
     "src": "history:1",
     "wall_s": 100
@@ -3018,9 +3138,9 @@
    "klass": null,
    "last_pass": {
     "host": "chopin",
-    "id": "chopin-20261107T000154Z-00000072",
+    "id": "chopin-20261107T000158Z-00000076",
     "key": "f4e11cd633efb93ac812f7cf16bcbca8c85ca37aa4f0caec2be2b6844c212142",
-    "t": "2026-11-07T00:01:54Z"
+    "t": "2026-11-07T00:01:58Z"
    },
    "part": null,
    "reasons": [],
@@ -3034,7 +3154,7 @@
    "cell": "guest:ubuntu24-luks",
    "differ": [],
    "est": {
-    "gb": 0.0,
+    "gb": 0.5,
     "gm": 1.0,
     "src": "history:1",
     "wall_s": 100
@@ -3048,9 +3168,9 @@
    "klass": null,
    "last_pass": {
     "host": "chopin",
-    "id": "chopin-20261107T000155Z-00000073",
+    "id": "chopin-20261107T000159Z-00000077",
     "key": "81883a2e33a7aadb73403f68d68057c55c4135026f456c4619abe25aa4345e11",
-    "t": "2026-11-07T00:01:55Z"
+    "t": "2026-11-07T00:01:59Z"
    },
    "part": null,
    "reasons": [],
@@ -3064,7 +3184,7 @@
    "cell": "guest:ubuntu24-uefi",
    "differ": [],
    "est": {
-    "gb": 0.0,
+    "gb": 0.5,
     "gm": 1.0,
     "src": "history:1",
     "wall_s": 100
@@ -3078,9 +3198,9 @@
    "klass": null,
    "last_pass": {
     "host": "chopin",
-    "id": "chopin-20261107T000156Z-00000074",
+    "id": "chopin-20261107T000200Z-00000078",
     "key": "d493abadb071fc01ee6e60b432f5052734116e2a02029819313543e0db33ff0f",
-    "t": "2026-11-07T00:01:56Z"
+    "t": "2026-11-07T00:02:00Z"
    },
    "part": null,
    "reasons": [],
@@ -3094,7 +3214,7 @@
    "cell": "guest:ubuntu26-luks",
    "differ": [],
    "est": {
-    "gb": 0.0,
+    "gb": 0.5,
     "gm": 1.0,
     "src": "history:1",
     "wall_s": 100
@@ -3108,9 +3228,9 @@
    "klass": null,
    "last_pass": {
     "host": "chopin",
-    "id": "chopin-20261107T000157Z-00000075",
+    "id": "chopin-20261107T000201Z-00000079",
     "key": "0d774f3f04aa016ac2c416f00edc63ddd8974ca944154a69e793d9b0c2f81ca5",
-    "t": "2026-11-07T00:01:57Z"
+    "t": "2026-11-07T00:02:01Z"
    },
    "part": null,
    "reasons": [],
@@ -3124,7 +3244,7 @@
    "cell": "guest:ubuntu26-raid",
    "differ": [],
    "est": {
-    "gb": 0.0,
+    "gb": 0.5,
     "gm": 1.0,
     "src": "history:1",
     "wall_s": 100
@@ -3138,9 +3258,9 @@
    "klass": null,
    "last_pass": {
     "host": "chopin",
-    "id": "chopin-20261107T000158Z-00000076",
+    "id": "chopin-20261107T000202Z-0000007a",
     "key": "972111394a59f073e3f0518e9c370f1d915f02198b2d3f772cc2dda1d21c4ab9",
-    "t": "2026-11-07T00:01:58Z"
+    "t": "2026-11-07T00:02:02Z"
    },
    "part": null,
    "reasons": [],
@@ -3154,7 +3274,7 @@
    "cell": "guest:ubuntu26-uefi",
    "differ": [],
    "est": {
-    "gb": 0.0,
+    "gb": 0.5,
     "gm": 1.0,
     "src": "history:1",
     "wall_s": 100
@@ -3168,9 +3288,9 @@
    "klass": null,
    "last_pass": {
     "host": "chopin",
-    "id": "chopin-20261107T000159Z-00000077",
+    "id": "chopin-20261107T000203Z-0000007b",
     "key": "48190e4423ee813cd0a456a7dc81ea1b10268ffb22ce6bc8813aa92f79259974",
-    "t": "2026-11-07T00:01:59Z"
+    "t": "2026-11-07T00:02:03Z"
    },
    "part": null,
    "reasons": [],
@@ -3184,7 +3304,7 @@
    "cell": "guest:ubuntu26-zfs",
    "differ": [],
    "est": {
-    "gb": 0.0,
+    "gb": 0.5,
     "gm": 1.0,
     "src": "history:1",
     "wall_s": 100
@@ -3198,9 +3318,9 @@
    "klass": null,
    "last_pass": {
     "host": "chopin",
-    "id": "chopin-20261107T000200Z-00000078",
+    "id": "chopin-20261107T000204Z-0000007c",
     "key": "a67243bab22bf7e26014027e87a1634c2cbe44a5cb0613dccfc1735949b40d12",
-    "t": "2026-11-07T00:02:00Z"
+    "t": "2026-11-07T00:02:04Z"
    },
    "part": null,
    "reasons": [],
@@ -3214,7 +3334,7 @@
    "cell": "guest:ubuntu26-zfsmirror",
    "differ": [],
    "est": {
-    "gb": 0.0,
+    "gb": 0.5,
     "gm": 1.0,
     "src": "history:1",
     "wall_s": 100
@@ -3228,9 +3348,9 @@
    "klass": null,
    "last_pass": {
     "host": "chopin",
-    "id": "chopin-20261107T000201Z-00000079",
+    "id": "chopin-20261107T000205Z-0000007d",
     "key": "4267ddfd569ba9e59e0ded93aa49e1ecd96a8a55e2cb350838ebb3d4810678f8",
-    "t": "2026-11-07T00:02:01Z"
+    "t": "2026-11-07T00:02:05Z"
    },
    "part": null,
    "reasons": [],
@@ -3244,7 +3364,7 @@
    "cell": "guest:uc24",
    "differ": [],
    "est": {
-    "gb": 0.0,
+    "gb": 0.5,
     "gm": 1.0,
     "src": "history:1",
     "wall_s": 100
@@ -3258,9 +3378,9 @@
    "klass": null,
    "last_pass": {
     "host": "chopin",
-    "id": "chopin-20261107T000202Z-0000007a",
+    "id": "chopin-20261107T000206Z-0000007e",
     "key": "358b020cd6b93dde6bd1851656b0786115e9a47a6c8bf38866991b90cb44a5bb",
-    "t": "2026-11-07T00:02:02Z"
+    "t": "2026-11-07T00:02:06Z"
    },
    "part": null,
    "reasons": [],
@@ -3274,7 +3394,7 @@
    "cell": "guest:ultramarine45",
    "differ": [],
    "est": {
-    "gb": 0.0,
+    "gb": 0.5,
     "gm": 1.0,
     "src": "history:1",
     "wall_s": 100
@@ -3288,9 +3408,9 @@
    "klass": null,
    "last_pass": {
     "host": "chopin",
-    "id": "chopin-20261107T000203Z-0000007b",
+    "id": "chopin-20261107T000207Z-0000007f",
     "key": "daf05510f7d7f1a23e86cbd07cdfba76fb4e316cfb37b9bafef273df5cbd79c8",
-    "t": "2026-11-07T00:02:03Z"
+    "t": "2026-11-07T00:02:07Z"
    },
    "part": null,
    "reasons": [],
@@ -3304,7 +3424,7 @@
    "cell": "guest:vanilla3",
    "differ": [],
    "est": {
-    "gb": 0.0,
+    "gb": 0.5,
     "gm": 1.0,
     "src": "history:1",
     "wall_s": 100
@@ -3318,9 +3438,9 @@
    "klass": null,
    "last_pass": {
     "host": "chopin",
-    "id": "chopin-20261107T000204Z-0000007c",
+    "id": "chopin-20261107T000208Z-00000080",
     "key": "1f5c071591352b6749788f76898c22e2f893e497d79d624ae7f7d81b6120fd02",
-    "t": "2026-11-07T00:02:04Z"
+    "t": "2026-11-07T00:02:08Z"
    },
    "part": null,
    "reasons": [],
@@ -3334,7 +3454,7 @@
    "cell": "guest:void-musl",
    "differ": [],
    "est": {
-    "gb": 0.0,
+    "gb": 0.5,
     "gm": 1.0,
     "src": "history:1",
     "wall_s": 100
@@ -3348,9 +3468,9 @@
    "klass": null,
    "last_pass": {
     "host": "chopin",
-    "id": "chopin-20261107T000205Z-0000007d",
+    "id": "chopin-20261107T000209Z-00000081",
     "key": "b0c180bfd2e41384dfcfa57959f297d330d614ed95515d9a5b6f4e2bc4fffce0",
-    "t": "2026-11-07T00:02:05Z"
+    "t": "2026-11-07T00:02:09Z"
    },
    "part": null,
    "reasons": [],
@@ -3364,7 +3484,7 @@
    "cell": "guest:void-zbm",
    "differ": [],
    "est": {
-    "gb": 0.0,
+    "gb": 0.5,
     "gm": 1.0,
     "src": "history:1",
     "wall_s": 100
@@ -3378,9 +3498,9 @@
    "klass": null,
    "last_pass": {
     "host": "chopin",
-    "id": "chopin-20261107T000206Z-0000007e",
+    "id": "chopin-20261107T000210Z-00000082",
     "key": "4adc6d5a5601c82d15b2d00b0c18c0a674c5689897e39c94a8aa8bacca09c066",
-    "t": "2026-11-07T00:02:06Z"
+    "t": "2026-11-07T00:02:10Z"
    },
    "part": null,
    "reasons": [],
@@ -3394,7 +3514,7 @@
    "cell": "guest:void-zbm-enc",
    "differ": [],
    "est": {
-    "gb": 0.0,
+    "gb": 0.5,
     "gm": 1.0,
     "src": "history:1",
     "wall_s": 100
@@ -3408,9 +3528,9 @@
    "klass": null,
    "last_pass": {
     "host": "chopin",
-    "id": "chopin-20261107T000207Z-0000007f",
+    "id": "chopin-20261107T000211Z-00000083",
     "key": "79da5661e39a3a0d66f5f0db988886bb7224fb0f6957875e0632200b05517d4c",
-    "t": "2026-11-07T00:02:07Z"
+    "t": "2026-11-07T00:02:11Z"
    },
    "part": null,
    "reasons": [],
@@ -3424,7 +3544,7 @@
    "cell": "guest:zorin18",
    "differ": [],
    "est": {
-    "gb": 0.0,
+    "gb": 0.5,
     "gm": 1.0,
     "src": "history:1",
     "wall_s": 100
@@ -3438,9 +3558,9 @@
    "klass": null,
    "last_pass": {
     "host": "chopin",
-    "id": "chopin-20261107T000208Z-00000080",
+    "id": "chopin-20261107T000212Z-00000084",
     "key": "57b9ce7bcbe4f1344bc0df4be493cb21e94640f6a4cdaa11c3c7a7455c26d69b",
-    "t": "2026-11-07T00:02:08Z"
+    "t": "2026-11-07T00:02:12Z"
    },
    "part": null,
    "reasons": [],
@@ -3460,7 +3580,8 @@
    "chopin": "2026-11-08T05:00:00Z",
    "cinqcent": "2026-11-08T05:00:00Z"
   },
-  "ledger_rows": 115,
+  "fresh": "fresh: 0 of 119 guests have no PASS by a run of their own in 14 days; the oldest is guest:aeon's, 1 days ago",
+  "ledger_rows": 119,
   "pulled": {
    "chopin": null,
    "cinqcent": null
@@ -3474,13 +3595,13 @@
  ],
  "set": null,
  "totals": {
-  "cells": 115,
+  "cells": 119,
   "counts": {
    "awaiting-canaries": 0,
    "canary-verified": 0,
    "carried": 0,
    "class-pending": 0,
-   "current": 115,
+   "current": 119,
    "due": 0,
    "not-runnable": 0,
    "soft-stale": 0,
@@ -3505,6 +3626,7 @@
   "plan": true,
   "prefixes": [],
   "release": false,
+  "rest": false,
   "round": null,
   "stale": false,
   "sweep": false,

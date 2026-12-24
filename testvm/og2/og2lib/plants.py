@@ -18,8 +18,12 @@ expect: every finding key must match one raw finding of the plant job: "kind" an
 other keys against the finding's SIG fields (else the raw finding's own keys): a string is a
 substring, a list's items are all in it, anything else equal; KEY_prefix: KEY starts with it.
 "min_count" (default 1) such findings.  Job keys: "known_hits" N: KEEP/known-hits.tsv has at
-least N rows (known sites survived, §4.1); "whole_wall" true: the job ran to its wall (a known
-hit did not end it; a minute's slack).
+least N rows; "whole_wall" true: the job ran to its wall (a minute's slack); "known_survived" N:
+known panics did not end the fuzz job (§4.1): its hook caught at least N known sites, and what
+ended it was the finding the proof is for, or its wall (survived_why()).
+A fuzz plant's job gets expect as its `prove`: it ends as soon as it has what expect asks for (not
+with whole_wall, nor under -fork), and any other finding does not end it: those are named too
+(prove.json and proofs.jsonl `others`), and are no reason to miss.
 
 prove_here() runs on the host (og2-host prove; `og2 prove --local` in-process): a patch plant's
 copy host_root()/plant-NAME (a copy of og2-wt keeping its overlay, overlaid when it is not yet;
@@ -58,19 +62,29 @@ SMALL = ("job.json", "result.json", "findings.jsonl", "known-hits.tsv", "prove.j
 SPEC_KEYS = ("kind", "harness", "target", "budget_slot_min", "expect")
 
 
+# A fuzz plant's --reserve: 1.3 GB of build dirs and its corpus in RAM, and the 5 GiB one cold fuzz build of holt
+# peaks at (measured on clementi 2026-12-22; under 2.5 it went to zram, 2.4 GB of it).
+BUILD_ROOM = {"D": 3.0, "M": 5.0}
+
+
 def plants_dir():
     return os.path.join(OG2_DIR, "plants")
 
 
 # --- specs -------------------------------------------------------------------------------------
 
-JOB_EXPECT = ("min_count", "known_hits", "whole_wall")
+JOB_EXPECT = ("min_count", "known_hits", "whole_wall", "known_survived")
 
 
 def unit_of(spec):
     """The plant job's unit: HARNESS a job class, or a budget item whose catalog has TARGET."""
     t = str(spec["target"]).replace("/", ".")
     extra = {"tags": spec.get("tags") or ()}
+    if spec.get("kind") == "patch":
+        cls = spec["harness"] if spec["harness"] in jobs.CLASSES else \
+            next((u["cls"] for u in jobs.CATALOG.get(spec["harness"]) or () if u["target"] == t), None)
+        if cls == "fuzz":                      # it builds the patched holt, fuzz and stable, in its RAM dir
+            spec = dict(spec, params=dict(BUILD_ROOM, **(spec.get("params") or {})))
     if spec["harness"] in jobs.CLASSES:
         return jobs.unit(spec["harness"], t, spec.get("guest"), **extra, **(spec.get("params") or {}))
     for u in jobs.CATALOG.get(spec["harness"]) or ():
@@ -332,6 +346,32 @@ def known_hits(keep):
         return 0
 
 
+def survived_why(keep, need, sigs):
+    """Why KEEP's fuzz job does not show that known panics are survived ([]: it does): the hook itself caught
+    NEED known sites (a crash fuzz.py matched to a known row afterwards is none), and the job ended at its
+    wall or at the finding it is for, one of SIGS, never at a known panic."""
+    rec = read_json(os.path.join(keep, "artifacts", "fuzz.json")) or {}
+    why = []
+    n = (rec.get("known_caught") or {}).get("rows") or 0
+    if n < int(need):
+        why.append(f"the hook caught {n} known site(s), {need} expected")
+    end = rec.get("ended_by") or {}
+    if end.get("why") == "known":
+        why.append(f"a known panic ended the job: {end.get('place')}")
+    elif end.get("why") == "proved":
+        if end.get("sig") not in sigs:
+            why.append(f"the job ended at a finding expect does not name: {end.get('sig')}")
+    elif end.get("why") != "wall":
+        why.append(f"what ended the job is not its finding nor its wall: {end.get('why') or 'no record of it'}")
+    return why
+
+
+def others(raws, hits):
+    """The SIGs of RAWS that no HITS (match()) has: what a plant job found besides its plant."""
+    got = {s for _, s in hits}
+    return sorted({s for _, s in match({}, raws)} - got)
+
+
 def prove_here(name, run, pdir=None, src=None, tools=None, round_bin=None, overlay=None, poll=None):
     """Prove plant NAME here (og2-host prove): its result, also KEEP/prove.json."""
     from . import hostrun, wt_dir
@@ -355,10 +395,14 @@ def prove_here(name, run, pdir=None, src=None, tools=None, round_bin=None, overl
         job["job"], job["wear_tag"], job["plant_kind"] = jid, jobs.wear_tag(run, jid), spec["kind"]
         if round_bin:
             job["round_bin"] = round_bin
+        if job["cls"] == "fuzz":
+            job["prove"] = spec["expect"]
         if spec["kind"] == "patch":
-            c = make_copy(spec, src or wt_dir(), overlay)
-            copy = c["path"]
-            job["wt"] = copy
+            src = src or wt_dir()
+            if os.path.realpath(src) != os.path.realpath(copy_path(name)):   # (make_copy refuses that)
+                copy = copy_path(name)                 # set first: a patch that fails leaves a copy too
+            c = make_copy(spec, src, overlay)
+            job["wt"] = c["path"]
             out["versions"] = c["versions"]
         else:
             real = tools.get(spec["tool"])
@@ -384,19 +428,22 @@ def prove_here(name, run, pdir=None, src=None, tools=None, round_bin=None, overl
                 why.append(f"known-hits.tsv: {n} row(s), {kh} expected")
         if spec["expect"].get("whole_wall") and (res.get("wall_s") or 0) < job["wall_s"] - 60:
             why.append(f"the job ended after {res.get('wall_s')} s of its {job['wall_s']} s wall")
+        if spec["expect"].get("known_survived") is not None:
+            why += survived_why(keep, spec["expect"]["known_survived"], {s for _, s in hits})
         if not found:
             why.insert(0, f"{len(hits)} of {len(raws)} finding(s) match expect ({need} needed)"
                        + (f"; {res['verdict']}: {res['reason']}" if res.get("reason") else ""))
         out.update(verdict=res["verdict"], reason="; ".join(why) or res.get("reason"),
                    wall_s=res.get("wall_s"), findings=len(raws), matched=len(hits), sig=hits[0][1] if hits else None,
-                   sigs=sorted({s for _, s in hits}), found=found and not why)
+                   sigs=sorted({s for _, s in hits}), found=found and not why, others=others(raws, hits))
     except Og2Error as e:
         out.update(verdict="HARNESS", reason=str(e), found=False)
     finally:
-        if copy:
+        if copy:                                       # also a copy whose patch failed
             shutil.rmtree(copy, ignore_errors=True)
         shutil.rmtree(os.path.join(keep, "plant"), ignore_errors=True)
-        out["cleaned"] = not (copy and os.path.exists(copy)) and not os.path.exists(os.path.join(keep, "plant"))
+        out["cleaned"] = not any(os.path.lexists(p) for p in [os.path.join(keep, "plant")]
+                                 + ([copy_path(name)] if spec["kind"] == "patch" else []))
         out["end"] = utc_now()
         write_json(os.path.join(keep, "prove.json"), out)
     return out
@@ -477,7 +524,7 @@ def record(store, host, job_dir, out, canary_run=False, commit=None, root=None):
         e["plant"] = name
     F.add(events, store)
     proof = {k: out.get(k) for k in ("plant", "run", "job", "kind", "harness", "target", "source", "found",
-                                      "verdict", "reason", "sig", "sigs", "matched", "findings", "wall_s",
+                                      "verdict", "reason", "sig", "sigs", "others", "matched", "findings", "wall_s",
                                       "budget_slot_min", "cleaned", "versions")}
     proof.update(t=utc_now(), host=host, canary=bool(canary_run), commit=commit, store=store)
     append_jsonl(proofs_path(root), [proof])

@@ -80,15 +80,37 @@ impl Listing {
     }
 }
 
-/// What names REPO to OPTS's archiver, with FLAG (`crate::repofile::args`).
-fn repo_args(opts: &Options, flag: &str, repo: &str) -> (Vec<String>, Vec<(String, String)>) {
+/// What names REPO to OPTS's archiver, and the variables that go with it
+/// (`crate::repofile::args`): an sftp repository's, rustic-bko's opendal:sftp
+/// (crate::sftp), and --repo-file's, which is in the variables alone.
+fn repo_words(opts: &Options, repo: &str) -> (Vec<String>, Vec<(String, String)>) {
+    let restic = super::rawvol::is_restic(&opts.archiver);
     crate::repofile::args(
         &opts.archiver,
-        flag,
+        if restic { "--repo" } else { "--repository" },
         repo,
         opts.repo_file.as_deref(),
         opts.ssh_key.as_deref(),
     )
+}
+
+/// The archiver's arguments before its command's: its repository, REPO.
+pub(crate) fn repo_args(opts: &Options, repo: &str) -> Vec<String> {
+    // rustic-bko's empty profile first (archprofile.rs).
+    let mut a = super::archprofile::args(&opts.archiver);
+    a.extend(repo_words(opts, repo).0);
+    if let Some(p) = &opts.password_file {
+        a.extend(["--password-file".to_string(), p.clone()]);
+    }
+    a
+}
+
+/// The variables it runs with then: an sftp repository's, --repo-file's,
+/// and the thread cap, as the restore's (archcap.rs).
+pub(crate) fn repo_env(opts: &Options, repo: &str) -> Vec<(String, String)> {
+    let mut env = repo_words(opts, repo).1;
+    env.extend(super::archcap::env(opts.archiver_threads));
+    env
 }
 
 /// The archiver's listing of `/.bko-holt` in the snapshot, as JSON with
@@ -96,15 +118,7 @@ fn repo_args(opts: &Options, flag: &str, repo: &str) -> (Vec<String>, Vec<(Strin
 fn ls_argv(opts: &Options, repo: &str, long: bool) -> Vec<String> {
     let dir = crate::luksfetch::BKO_DIR;
     let restic = super::rawvol::is_restic(&opts.archiver);
-    // rustic-bko's empty profile first (archprofile.rs).
-    let mut a = super::archprofile::args(&opts.archiver);
-    // An sftp repository: rustic-bko's opendal:sftp (crate::sftp; its
-    // variables in `check`'s run); --repo-file's: in the variables alone.
-    let flag = if restic { "--repo" } else { "--repository" };
-    a.extend(repo_args(opts, flag, repo).0);
-    if let Some(p) = &opts.password_file {
-        a.extend(["--password-file".to_string(), p.clone()]);
-    }
+    let mut a = repo_args(opts, repo);
     let (words, end): (&[&str], Vec<String>) = if restic {
         (
             &["ls", "--json", "--recursive"],
@@ -169,6 +183,14 @@ const PASSWORD_VARS: [&str; 6] = [
     "RESTIC_PASSWORD_COMMAND",
 ];
 
+/// Whether the archiver would ask for the password.
+pub(crate) fn asks(opts: &Options) -> bool {
+    opts.password_file.is_none()
+        && !PASSWORD_VARS
+            .iter()
+            .any(|v| std::env::var_os(v).is_some_and(|x| !x.is_empty()))
+}
+
 /// Whether OPTS's run may list at all: under --json not without a password
 /// file, nor a repository with its password in its URL (`password_needed`
 /// and `repo_has_password` are its problems then).
@@ -178,6 +200,15 @@ pub(crate) fn may_list(opts: &Options) -> bool {
         .as_deref()
         .is_some_and(super::plan::repo_has_password);
     !opts.json || (opts.password_file.is_some() && !in_url)
+}
+
+/// Why a plan with OPTS asks the archiver nothing of REPO, where that has
+/// `REDACTED` for its password: report-bug plans a run by its record, and
+/// the server would get a wrong password.  A run that writes has REPO from
+/// its own command line.
+pub(crate) fn hidden(opts: &Options, repo: &str) -> Option<&'static str> {
+    (!opts.commit && crate::redact::address::is_hidden(repo))
+        .then_some("the repository's address here has REDACTED for its password")
 }
 
 /// The listing, or why the archiver didn't give one; listed once for CELL.
@@ -191,7 +222,8 @@ pub(crate) type Listed = OnceCell<Result<Listing, String>>;
 /// weren't looked for instead, with a CELL or without (--json, whose
 /// document and its text then say so as the text plan does; where the text
 /// plan lists but --json may not, they still differ: `may_list`); a run
-/// that writes asks, as its restore stage would.
+/// that writes asks, as its restore stage would.  A text plan whose address
+/// has its password `hidden` says the same, and doesn't ask.
 pub(crate) fn check(
     sys: &Sys,
     layout: &Layout,
@@ -210,22 +242,29 @@ pub(crate) fn check(
         return None;
     }
     let exe = exe?;
-    let asks = opts.password_file.is_none()
-        && !PASSWORD_VARS
-            .iter()
-            .any(|v| std::env::var_os(v).is_some_and(|x| !x.is_empty()));
+    let asks = asks(opts);
+    let unlooked = |why: &str| {
+        Note::new(
+            NoteCode::RawImagesUnchecked,
+            format!(
+                "the {} raw images this layout needs weren't looked for in the backup, as {why}; a run with --commit looks before it writes",
+                want.len()
+            ),
+        )
+    };
     if asks && !opts.commit {
-        notes.push(Note::new(NoteCode::RawImagesUnchecked, format!(
-            "the {} raw images this layout needs weren't looked for in the backup, as the archiver would ask for the password (give --password-file); a run with --commit looks before it writes",
-            want.len()
-        )));
+        notes.push(unlooked(
+            "the archiver would ask for the password (give --password-file)",
+        ));
         return None;
     }
     let cell = cell?;
+    if let Some(why) = hidden(opts, repo) {
+        notes.push(unlooked(why));
+        return None;
+    }
     let listed = cell.get_or_init(|| {
-        let mut env = repo_args(opts, "--repository", repo).1;
-        // The thread cap, as the restore's (archcap.rs).
-        env.extend(super::archcap::env(opts.archiver_threads));
+        let env = repo_env(opts, repo);
         let run = |long: bool| {
             let a = ls_argv(opts, repo, long);
             let args: Vec<&str> = a.iter().map(String::as_str).collect();

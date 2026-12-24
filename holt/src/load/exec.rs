@@ -23,6 +23,7 @@ use super::jsonout::{self, FailFacts};
 use super::keptwipe;
 use super::layout::Layout;
 use super::status::{self, State};
+use super::treestate;
 use super::{
     EXIT_FAILED, EXIT_OK, EXIT_PLAN_PROBLEMS, EXIT_RESTART, EXIT_STOPPED, Options, RUN_DIR, Stage,
     plan,
@@ -971,6 +972,7 @@ fn dry_archiver_cmd(c: &Cmd, archiver: &str, stage: &[Cmd], dest: &str) -> Optio
         env: c.env.clone(),
         why: c.why.clone(),
         archiver: true,
+        repo: c.repo.clone(),
         ..Cmd::default()
     })
 }
@@ -1478,7 +1480,7 @@ fn run_core(
             &format!(
                 "==== bko-holt load {} {:?}",
                 env!("CARGO_PKG_VERSION"),
-                std::env::args().collect::<Vec<_>>()
+                plan::args_shown(&std::env::args().collect::<Vec<_>>())
             ),
         );
     }
@@ -1503,16 +1505,17 @@ fn run_core(
                 .iter()
                 .map(move |n| format!("{} -> {}, fitted: {n}", d.disk, d.target))
         });
-    let note_texts: Vec<String> = if opts.json {
+    let scrubbed = |x: String| {
+        crate::redact::scrub_passwords(&crate::redact::scrub_recovery_keys(&x)).into_owned()
+    };
+    let mut note_texts: Vec<String> = if opts.json {
         Vec::new()
     } else {
         p.notes
             .iter()
             .map(|x| x.text.clone())
             .chain(fit_notes)
-            .map(|x| {
-                crate::redact::scrub_passwords(&crate::redact::scrub_recovery_keys(&x)).into_owned()
-            })
+            .map(scrubbed)
             .collect()
     };
     if !note_texts.is_empty() {
@@ -1546,8 +1549,9 @@ fn run_core(
     // filesystems and files, still there).  A stage the layout needs
     // nothing from is still skipped, and without --erase nothing changes.
     let mut wiped = false;
-    // The copy marks' text (status::restore_mark_text), and the options
-    // the restore's read-back reads the tree with.
+    // The marks' text (status::restore_mark_text; the copy marks add the
+    // snapshot), and the options the restore's read-back reads the tree
+    // with.
     let mark = status::restore_mark_text(layout, &p.mapping);
     // The target disks, by kernel name, for settle.rs's fsync.
     let disks: Vec<String> = p.mapping.pairs.iter().map(|(_, t)| t.clone()).collect();
@@ -1727,18 +1731,77 @@ fn run_core(
                 DryEnd::Failed(e) => return (EXIT_FAILED, out, err + &e),
             }
         }
+        // The plan lets a run copy another snapshot where format is to run
+        // before it (`status::snapshot_problems`), and format reads done
+        // after all where an md array made again gives back what it held:
+        // asked again before anything is copied.  So too before format,
+        // which the plan can't tell would run where a restore finished in
+        // such an array (`status::finished_problems`).  (In text mode: under
+        // --json the plan refuses such a run, `remake_after_restore`.)
+        let now = plan::WouldRun {
+            remaking: Vec::from_iter((s == Stage::Format).then_some(s)),
+            restore: s == Stage::Restore,
+            ..Default::default()
+        };
+        let (m, sy) = (&p.mapping, &p.system);
+        let (again, not) = if s == Stage::Format {
+            let again = status::finished_problems(m, sy, &now, &p.built, opts, sys);
+            (again, "formatted")
+        } else {
+            (status::snapshot_problems(m, sy, &now, opts, sys), "copied")
+        };
+        for x in &again {
+            log_line(&mut log, &format!("FAILED: {x}"));
+            err += &format!("bko-holt load: {x}\n");
+        }
+        if !again.is_empty() {
+            err += &format!(
+                "bko-holt load: nothing was {not}; run --only close before --only partition\n"
+            );
+            ev.end(EXIT_PLAN_PROBLEMS, false, t0);
+            return (EXIT_PLAN_PROBLEMS, out, err);
+        }
+        // Whose copy the restore stage makes, and whose is there until that
+        // has written something.
+        let (mut snap, mut there): (Option<String>, Option<String>) = (None, None);
+        let copy_marks =
+            |of: Option<&str>| status::copy_begun_marks(layout, &p.mapping, &p.system, of, sys);
+        if s == Stage::Restore {
+            there = status::copied_snapshot(&p.mapping, &p.system, sys);
+            let unnamed;
+            (snap, unnamed) = status::copying(&p.mapping, &p.system, opts, sys);
+            // Said here where the plan's notes didn't.
+            let note = status::snapshot_note(&p.mapping, &p.system, &now, opts, sys);
+            for x in note.map(|n| n.text).into_iter().chain(unnamed) {
+                let x = scrubbed(x);
+                if !note_texts.contains(&x) {
+                    out += &format!("# {x}\n");
+                    log_line(&mut log, &format!("note: {x}"));
+                    note_texts.push(x);
+                }
+            }
+        }
         log_line(&mut log, &format!("==== stage {}", s.name()));
         // A new tree (or new disks): no copy the boot stage kept of an
         // earlier one's files is this tree's (audit cmds2-5).
         if matches!(s, Stage::Restore | Stage::Partition) {
             clear_boot_kept_copies(sys);
         }
-        // Assemble or format makes what the copy is in anew (a text
-        // `--only format` over a finished restore, as nothing else here
-        // runs them then): this session's copy is no longer complete, so
+        // Assemble or format makes what the copy is in anew (a text run with
+        // --erase over a finished restore, or an array again, as nothing else
+        // here runs them then): this session's copy is no longer complete, so
         // status's Go on doesn't skip it (audit review P-1).
         if matches!(s, Stage::Assemble | Stage::Format) {
             let _ = std::fs::remove_file(sys.p(&status::restore_done_marker()));
+        }
+        // Nor is a restore that finished on a disk it makes anew.
+        for (src, tgt) in &p.mapping.pairs {
+            let anew = s == Stage::Partition
+                || matches!(s, Stage::Assemble | Stage::Format) && p.built.empties(s, src);
+            if let Some(t) = p.system.disk(tgt).filter(|_| anew) {
+                let mark = status::disk_mark(status::FINISHED, t, sys).0;
+                let _ = std::fs::remove_file(sys.p(&mark));
+            }
         }
         // Haiku (RT14): what's on the targets from here is format's, not
         // as the partition stage left them (`status::format_began_marker`,
@@ -1771,7 +1834,7 @@ fn run_core(
             let _ = std::fs::remove_file(sys.p(&status::keys_done_marker()));
             // The copy begins: not complete until the stage's end (J10).
             let _ = std::fs::remove_file(sys.p(&status::restore_done_marker()));
-            if let Err(e) = write_mark(sys, &status::restore_started_marker(), &mark) {
+            if let Err(e) = write_records(sys, &copy_marks(snap.as_deref())) {
                 if opts.json {
                     log_line(&mut log, &format!("FAILED: {e}"));
                     ev.fail(
@@ -1798,8 +1861,10 @@ fn run_core(
             }
             // The disks are new again: no copy has begun on them, and
             // under --json no boot stage has run for them either.
+            for (m, _) in copy_marks(None) {
+                let _ = std::fs::remove_file(sys.p(&m));
+            }
             for m in [
-                status::restore_started_marker(),
                 status::restore_done_marker(),
                 status::opened_marker(),
                 status::keys_done_marker(),
@@ -1941,9 +2006,17 @@ fn run_core(
         // keys are gone (luksAddKey with one would fail), and nothing is
         // asked for them; the wipe after them still runs.
         let keys_were_done = s == Stage::Boot && status::keys_done_here(layout, &p.mapping, sys);
+        // The restore's copy is its first archiver command but the check of
+        // the archiver's options.  Where it wrote nothing (an ID the archiver
+        // doesn't know, a repository it can't open), what is there isn't of
+        // the snapshot the marks name.
+        let mut copied = s != Stage::Restore || there == snap;
         for (i, c) in cmds.iter().enumerate() {
             // A stop is taken between commands.
             if ev.stop_asked() {
+                if !copied {
+                    nothing_copied(sys, &copy_marks(there.as_deref()), &mut log);
+                }
                 return stopped(ev, &mut log, out, err);
             }
             if keys_were_done && c.key_step {
@@ -1971,6 +2044,9 @@ fn run_core(
                 at.part,
             ));
             hook::note(|h| h.n = Some(at.n));
+            let tree = sys.p(&opts.target);
+            let copy = !copied && c.archiver && !asks_restore_help(c);
+            let held = if copy { treestate::of(&tree) } else { None };
             let cmd_t0 = Instant::now();
             // The wipe after boot's key steps is bko-holt's own (no `rm`
             // to find): each file zeroed, then the directory removed.
@@ -1986,6 +2062,9 @@ fn run_core(
             } else {
                 step(c, &mut log, sys, ev, &at)
             };
+            if copy {
+                copied = ran.is_ok() || held.is_none_or(|h| !treestate::still(&tree, h));
+            }
             let done = |status: Option<i32>, signal: Option<i32>| {
                 jsonout::event("cmd_done")
                     .set("stage", s.name())
@@ -2045,6 +2124,9 @@ fn run_core(
                 Err(f) => {
                     ev.emit(done(f.facts.status, f.facts.signal));
                     log_line(&mut log, &format!("FAILED: {}", f.text));
+                    if !copied {
+                        nothing_copied(sys, &copy_marks(there.as_deref()), &mut log);
+                    }
                     // Stopped: the archiver was interrupted, or the command
                     // that ran on after the stop failed; either way no
                     // `failed`, and nothing after it runs.
@@ -2145,7 +2227,10 @@ fn run_core(
         }
         if s == Stage::Partition {
             // (And, for a kept header's container, that the disks are empty.)
-            let wrote = write_records(sys, &p.mapping.records)
+            // First, that no format stage has run on them since.
+            let unformatted = status::disk_marks(status::UNFORMATTED, &p.mapping, &p.system, sys);
+            let wrote = write_records(sys, &unformatted)
+                .and_then(|()| write_records(sys, &p.mapping.records))
                 .and_then(|()| {
                     if p.built.kept.is_empty() {
                         return Ok(());
@@ -2202,6 +2287,20 @@ fn run_core(
         // under way, and its read-back decides.
         if unfinishing {
             let _ = std::fs::remove_file(sys.p(&status::unfinished_marker(s)));
+        }
+        // Every file system is new: none is older than the partitions (a
+        // mark that won't go fails the read-back below), and no copy an
+        // earlier run began is in them.  Nor is one older that a restore
+        // went into, made by hand if format made none.
+        if matches!(s, Stage::Format | Stage::Restore) {
+            for (m, _) in status::disk_marks(status::UNFORMATTED, &p.mapping, &p.system, sys) {
+                let _ = std::fs::remove_file(sys.p(&m));
+            }
+        }
+        if s == Stage::Format {
+            for (m, _) in copy_marks(None) {
+                let _ = std::fs::remove_file(sys.p(&m));
+            }
         }
         // Read the disks back: the stage must show as done.  The restore's
         // by the tree alone: its row needs the mark written next (under
@@ -2329,9 +2428,14 @@ fn run_core(
         }
         // The copy is complete: after the stage's last command (the shared
         // snapshots' flags, thin_restore, the atimes' capture all come
-        // after the archiver) and its read-back (J10).
+        // after the archiver) and its read-back (J10).  First, that a
+        // restore has finished on the disks.
         if s == Stage::Restore {
-            if let Err(e) = write_mark(sys, &status::restore_done_marker(), &mark) {
+            let finished = status::disk_marks(status::FINISHED, &p.mapping, &p.system, sys);
+            let done = status::copy_mark_text(layout, &p.mapping, snap.as_deref());
+            let wrote = write_records(sys, &finished)
+                .and_then(|()| write_mark(sys, &status::restore_done_marker(), &done));
+            if let Err(e) = wrote {
                 if opts.json {
                     log_line(&mut log, &format!("FAILED: {e}"));
                     ev.fail(
@@ -2363,7 +2467,7 @@ fn run_core(
     for x in note_texts.iter().filter(|x| x.contains("WARNING")) {
         err += &format!("bko-holt load: {x}\n");
     }
-    if let Some(w) = restored_nothing(layout, opts, sys, &p, stages, &skipped, &mark) {
+    if let Some(w) = restored_nothing(layout, opts, sys, &p, stages, &skipped) {
         log_line(&mut log, &format!("WARNING: {w}"));
         err += &format!("bko-holt load: WARNING: {w}\n");
     }
@@ -2379,7 +2483,7 @@ fn run_core(
 /// stage that makes or fills the disks (partition, assemble, format,
 /// restore) was skipped as done already (SKIPPED, of STAGES), and this
 /// session has no record of a restore onto these targets (no partition
-/// record, restore.started not this layout's MARK).  That is the source's
+/// record, restore.started not this layout's).  That is the source's
 /// own disk as found, unchanged, with no --erase, which text mode takes as
 /// it is, as it always did (it wipes nothing, so the erase gate lets it
 /// by); or an earlier session's restore after a reboot.  Either way the
@@ -2394,7 +2498,6 @@ fn restored_nothing(
     p: &plan::Planned,
     stages: &[Stage],
     skipped: &[(Stage, State)],
-    mark: &str,
 ) -> Option<String> {
     opts.through?;
     let making = [Stage::Partition, Stage::Assemble, Stage::Format, Stage::Restore];
@@ -2405,7 +2508,7 @@ fn restored_nothing(
     {
         return None;
     }
-    if sys.read(&status::restore_started_marker()).as_deref() == Some(mark) {
+    if status::copy_marked(&status::restore_started_marker(), layout, &p.mapping, sys) {
         return None;
     }
     // (Against the layout as fitted: the records are of the tables the
@@ -3183,6 +3286,13 @@ fn unmount_format_leftovers(layout: &Layout, sys: &Sys, log: &mut Option<std::fs
     }
 }
 
+/// The restore stage ended before its copy wrote anything: its MARKS name
+/// the snapshot they did before, if any.
+fn nothing_copied(sys: &Sys, marks: &[(String, String)], log: &mut Option<std::fs::File>) {
+    log_line(log, "nothing was copied");
+    let _ = write_records(sys, marks);
+}
+
 /// The partition stage's record of each table it wrote (`target::table_record`),
 /// through SYS as `write_mark`.
 fn write_records(sys: &Sys, records: &[(String, String)]) -> Result<(), String> {
@@ -3920,6 +4030,12 @@ mod tests {
             .iter()
             .map(ToString::to_string)
             .collect();
+        log_line(&mut log, &format!("==== bko-holt load 1.0 {args:?}"));
+        // One with no `://` as well, hidden by itself (third review of QA 30).
+        let mut args = args;
+        args[4] = "rest:me:a pw@nas/r".into();
+        let args = plan::args_shown(&args);
+        assert_eq!(args[4], "rest:me:REDACTED@nas/r");
         log_line(&mut log, &format!("==== bko-holt load 1.0 {args:?}"));
         let restore = Cmd::new(&[
             "restic-bko",
@@ -4975,7 +5091,8 @@ mod tests {
 
     /// The restore stage writes its start mark as it begins (text mode
     /// too) and removes the complete one: a copy that fails leaves none,
-    /// so under --json its row is partly and it runs again.
+    /// so under --json its row is partly and it runs again.  This one wrote
+    /// nothing, so its start mark names no snapshot.
     #[test]
     fn a_failed_copy_leaves_no_complete_mark() {
         let t0 = Tree::new("load-exec-archiver");
@@ -4996,8 +5113,9 @@ mod tests {
         t.file(&archiver, "");
         let lay = Layout::from_json(crate::json::parse(&l).unwrap()).unwrap();
         let m = crate::load::target::prepare(&lay, &opts_of(&["--map", "vda=vdb"]), &s).mapping;
-        let mark = status::restore_mark_text(&lay, &m);
-        assert_eq!(mark, "layout deb13 -\ntarget vda vdb\n");
+        let mark = status::copy_mark_text(&lay, &m, Some("latest"));
+        assert_eq!(mark, "layout deb13 -\ntarget vda vdb\nsnapshot latest\n");
+        let no_copy = status::copy_mark_text(&lay, &m, None);
         let a = [
             "--map",
             "vda=vdb",
@@ -5027,7 +5145,7 @@ mod tests {
                 std::fs::read_to_string(t.p(&status::restore_started_marker()))
                     .ok()
                     .as_deref(),
-                Some(mark.as_str()),
+                Some(no_copy.as_str()),
                 "{json}"
             );
             assert!(!t.p(&status::restore_done_marker()).exists(), "{json}");
@@ -5061,9 +5179,10 @@ mod tests {
         let (t, s, l) = restored("load-exec-meta3-text", "/usr/sbin/rustic-bko");
         t.file("/usr/sbin/rustic-bko", "");
         let lay = Layout::from_json(crate::json::parse(&l).unwrap()).unwrap();
-        let mark = status::restore_mark_text(
+        let mark = status::copy_mark_text(
             &lay,
             &crate::load::target::prepare(&lay, &opts_of(&["--map", "vda=vdb"]), &s).mapping,
+            Some("latest"),
         );
         let archiver = |l: &str| l.contains("rustic-bko -P ") && l.contains(" --repository /srv/r");
         // The copy ran; a step after it failed.
@@ -5134,6 +5253,9 @@ mod tests {
             std::fs::read_to_string(t.p(&status::restore_done_marker())).ok(),
             Some(mark.clone())
         );
+        // (No run formats a finished restore, and these disks show no file
+        // systems.)
+        std::fs::remove_dir_all(t.p(&format!("{RUN_DIR}/finished"))).unwrap();
         assert_eq!(row().0, State::Done);
         assert_eq!(restore_head(), "# ---- restore: done already");
         // Another layout's start mark and no complete one: the tree decides.
@@ -5282,9 +5404,10 @@ mod tests {
         let (t, s, l) = restored("load-exec-done", "/usr/sbin/rustic-bko");
         t.file("/usr/sbin/rustic-bko", "");
         let lay = Layout::from_json(crate::json::parse(&l).unwrap()).unwrap();
-        let mark = status::restore_mark_text(
+        let mark = status::copy_mark_text(
             &lay,
             &crate::load::target::prepare(&lay, &opts_of(&["--map", "vda=vdb"]), &s).mapping,
+            Some("latest"),
         );
         let archiver = |l: &str| l.contains("rustic-bko -P ") && l.contains(" --repository /srv/r");
         let earlier = || {
@@ -7423,6 +7546,7 @@ mod tests {
             .to_vec(),
             env: vec![("RUSTIC_STRICT_EXIT".into(), "true".into())],
             archiver: true,
+            repo: Some("/srv/r".into()),
             ..Cmd::default()
         };
         let globs = Cmd::write_file("/run/bko-holt/restore.globs", "!/b\n!/c/**\n".into());
@@ -7452,7 +7576,7 @@ mod tests {
                 "/run/bko-holt/dry-restore",
             ]
         );
-        assert!(dc.archiver && dc.env == restore.env);
+        assert!(dc.archiver && dc.env == restore.env && dc.repo == restore.repo);
         // The glob file not among the stage's writes: not run.
         assert!(dry_archiver_cmd(&restore, arch, &[restore.clone()], "/d").is_none());
         // Another archiver's name: not run.
@@ -10251,7 +10375,8 @@ mod tests {
             err.contains("WARNING: this run would restore nothing: "),
             "{out}{err}"
         );
-        // After this session's restore onto the disk: a resume, nothing said.
+        // After this session's restore onto the disk: a resume, nothing said
+        // of it (that nothing names the snapshot is said: load/snapid.rs).
         let m = crate::load::target::prepare(&l, &o, &s).mapping;
         t.file(
             &status::restore_started_marker(),
@@ -10260,7 +10385,7 @@ mod tests {
         let o = a(&["--commit"]);
         let (code, out, err) = run_with(&l, &o, &s, &o.stages(), &step);
         assert_eq!(code, EXIT_OK, "{out}{err}");
-        assert!(!err.contains("WARNING"), "{err}");
+        assert!(!err.contains("WARNING: nothing was restored"), "{err}");
         // Under --json the gate refuses it before any stage.
         let p = plan::check(&l, &a(&["--json", "--commit"]), &s);
         assert!(

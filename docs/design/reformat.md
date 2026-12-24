@@ -54,7 +54,14 @@ In:
 Out, refused by `plan` with a reason:
 
 - a btrfs filesystem on more than one device (its RAID profile has no
-  equivalent);
+  equivalent).  One that had more devices, and has one here, is
+  converted (`load/seeds.rs`, 2026-12-24): one with a device missing, and
+  one built on a seed device, whose files go to its own device alone.  The
+  seed's is left empty, unless something else needs that a btrfs of its own,
+  and fstab's line that named the seed names the new one.  `plan` refuses
+  with the numbers (`data_wont_fit`) where the files, 5% and 16 MiB don't
+  fit the one device; where the backup leaves out some of its subvolumes,
+  that is a WARNING;
 - a filesystem on ZFS, or one of the other systems' (UFS, HAMMER2, BFS);
 - the ESP, and swap: they stay what they were;
 - a filesystem the boot loader reads, unless the target type is one that
@@ -73,7 +80,13 @@ Out, refused by `plan` with a reason:
   filesystem is made again by the rewrite (below): btrfs swaps only on a
   file without copy-on-write;
 - a `--reformat` whose mount point isn't in the layout's `fstab`, or whose
-  type the filesystem already has.
+  type the filesystem already has;
+- a mount point of the filesystem's (the mount's, or a folded subvolume's)
+  whose fstab line the rewrite (below) wouldn't find: its type is neither the
+  filesystem's own nor `auto`, alone or in a list (`ext4,auto`), or is one of
+  the latter while one of the filesystem's lines is by a label that isn't
+  UTF-8.  A mount's line that has the new type already, with nothing to fold
+  into it, is left as it is.
 
 ## What happens to btrfs subvolumes
 
@@ -185,7 +198,7 @@ count as that: they are kept byte for byte through the edit (audit r2names-3).
 
 | File | Edit |
 |---|---|
-| `/etc/fstab` | The reformatted filesystem's entries: one for each mount point that's still a mount (`/` here), with the new type, options and pass; the folded subvolume mounts (`/home`, `/var/cache`, `/var/log`) removed.  Comments and every other line kept byte for byte |
+| `/etc/fstab` | The reformatted filesystem's entries: one for each mount point that's still a mount (`/` here), with the new type, options and pass (`auto` stays `auto`, and in a list of types, `ext4,auto`, the new one takes the old one's place); the folded subvolume mounts (`/home`, `/var/cache`, `/var/log`) removed.  Another filesystem's line for the same place stays, by what it names in the dump's fstab: another disk's `btrfs` line for `/home`, whether the disk was there or not.  But at a folded mount one of the old type that is mounted by itself at boot (no `noauto`, or `noauto` with `x-systemd.automount`) goes too, as a note says: it would cover the files restored into that directory, or stop the boot if its disk is missing.  Not where the source had another filesystem on top there: the backup's files are that one's, and go back to it.  Where one of its own says `auto` or has a list, each of its own must name it as the dump's fstab does.  Comments and every other line kept byte for byte |
 | `/etc/kernel/cmdline` (kernel-install) | `rootflags=` cut to its generic options (gone when none are left), `rootfstype=` set to the new type if present |
 | BLS entries: `ESP/loader/entries/*.conf`, `/boot/loader/entries/*.conf` | The same on each `options` line.  Fedora's `$kernelopts` lines are left alone; their value is in `grubenv` |
 | BLS entries on the reformatted btrfs (`/boot/loader/entries/*.conf` with /boot inside a subvolume: Fedora's kernel-install writes `linux /root/boot/vmlinuz-...`) | Each path on a `linux`, `initrd` or `devicetree` line taken out of its subvolume, as for GRUB's ESP stubs (audit rewrite-4); `--check` fails one left inside |
@@ -422,8 +435,9 @@ fitted to main's load.  What had to change, and why:
   snapper, ostree), expecting `etc/default/limine`, `etc/cmdline.d/*`,
   `boot/refind_linux.conf` and the left-out `.snapshots/N/snapshot/*` too.
   GRUB's renewed fallback (`EFI/BOOT/BOOTX64.EFI`) was already expected
-  (`boot/efi/*`, `efi/*`), as judge.py's `BOOT_STAGE` excuses it
-  (`^boot/efi[^/]*/EFI`).
+  (`boot/efi/*`, `efi/*`), as judge.py excuses it (`esp_stage`:
+  where load runs grub-install, and with the bytes of the restored
+  system's own shim or GRUB).
 
 Not done in the port: the space check; `status` showing the leftovers; and
 a Thinkpad run of the ported code.  (judge.py's dump and fs forms were

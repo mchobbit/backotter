@@ -271,6 +271,14 @@ pub struct App {
     /// The store's machines the password opened: each one's index, its
     /// backups and how many of them couldn't be read.
     pub(crate) opened: Vec<(usize, Vec<Snap>, usize)>,
+    /// The store's machines whose backups couldn't be read (not a wrong
+    /// password): each one's index, bko's name for why (`repo_error`) and
+    /// its words, for Which machine? (audit 2026-12-23 F13).
+    pub(crate) store_failed: Vec<(usize, &'static str, &'static str)>,
+    /// Whether one of the store's machines said the password isn't
+    /// theirs, on its last try (open_store): Which machine? says so when
+    /// it opened none.
+    pub(crate) store_wrong: bool,
     /// The device of the store chosen when the stores were released
     /// (`release_stores`): chosen again in the list looked for anew.
     pub(crate) rescan_pick: Option<String>,
@@ -355,6 +363,9 @@ pub struct App {
     /// Those of them that hold an old ZFS pool (`zfs_stale_pool`): Review
     /// says each is erased, not that it comes back empty.
     pub(crate) accept_empty_pools: Vec<String>,
+    /// The LUKS2 volumes (`luks_unread`) the user agreed may be made with
+    /// cryptsetup's defaults.
+    pub(crate) accept_luks_defaults: Vec<String>,
     /// The old disks that hold none of the backup the user agreed to leave
     /// out (`--leave-out-disk`, plan.rs `NOT_IN_BACKUP`).
     pub(crate) leave_out: Vec<String>,
@@ -370,8 +381,10 @@ pub struct App {
     /// twice), Go on's the first time's (once), so a change of answer asks
     /// them again.
     pub(crate) pass_round: Option<bool>,
-    /// Review's fields, as typed.
-    pub(crate) serials: Vec<String>,
+    /// Review's fields, as typed, each with the disk it confirmed
+    /// (review.rs, `DiskId`): kept only for that same disk, and gone
+    /// after Shell and the bystander's help (audit 2026-12-23 F11).
+    pub(crate) serials: Vec<review::Typed>,
     /// The runs Review confirmed, in order (holt_args.rs, `Load::run_of`):
     /// one, or Start again's (J14) `--only close` when anything is open,
     /// `--only partition`, `--through close`.  Empty: none yet.
@@ -419,6 +432,8 @@ pub struct App {
     pub(crate) holt_repo_file: bool,
     /// The Restore: its runs, the one running, how they ended.
     pub(crate) restore: Option<restore::Restore>,
+    /// What bko-holt warned of in the restore's runs, for its last screen.
+    pub(crate) warned: restore::Warned,
     /// Files a bug report attaches (a failed run's events).
     pub(crate) attach: Vec<PathBuf>,
     /// The stick looked for while files wait for it (pending.rs).
@@ -457,6 +472,8 @@ impl App {
             store: None,
             store_machine: None,
             opened: Vec::new(),
+            store_failed: Vec::new(),
+            store_wrong: false,
             rescan_pick: None,
             location: None,
             drive_at: None,
@@ -493,6 +510,7 @@ impl App {
             reformat: Vec::new(),
             accept_empty: Vec::new(),
             accept_empty_pools: Vec::new(),
+            accept_luks_defaults: Vec::new(),
             leave_out: Vec::new(),
             leave_out_asked: Vec::new(),
             status: None,
@@ -513,6 +531,7 @@ impl App {
             holt_ssh_key: false,
             holt_repo_file: false,
             restore: None,
+            warned: restore::Warned::default(),
             attach: Vec::new(),
             watch: pending::Watch::default(),
         }
@@ -576,7 +595,12 @@ impl App {
                     }
                 }
                 Go::Stay => {}
-                Go::Shell => return Exit::Shell,
+                Go::Shell => {
+                    // What Shell does to the disks can't be seen from
+                    // here: Review asks for every confirmation again.
+                    self.serials.clear();
+                    return Exit::Shell;
+                }
                 Go::Plain => return Exit::Plain,
                 Go::Quit => return Exit::Quit,
                 Go::Exit(c) => return Exit::Done(c),
@@ -906,6 +930,7 @@ impl App {
         self.reformat.clear();
         self.accept_empty.clear();
         self.accept_empty_pools.clear();
+        self.accept_luks_defaults.clear();
         self.leave_out.clear();
         self.leave_out_asked.clear();
         self.status = None;
@@ -1009,6 +1034,8 @@ impl App {
         self.store = None;
         self.store_machine = None;
         self.opened.clear();
+        self.store_failed.clear();
+        self.store_wrong = false;
     }
 
     /// To Repository, or to Network first when the server can't be
@@ -1658,10 +1685,17 @@ impl App {
 
     /// The password tried on each machine's repository in the store
     /// chosen (each has its own: backup-store.md's open question 1).
-    /// Which machine? lists those it opens, unless it opens one only.
-    /// It opens none: a wrong password (a try counted) when every one
-    /// said so, else the first other failure's help.  An old stick's
-    /// folder's backups are marked as its README.txt says (scan.rs).
+    /// Which machine? lists those it opens, unless it opens one only and
+    /// every other said the password isn't theirs: one whose backups
+    /// couldn't be read (repo_error, repo_unreachable, a timeout, an
+    /// address that can't be used) is listed there too, with why, never
+    /// passed over in silence (audit 2026-12-23 F13).  It opens none: a
+    /// wrong password (a try counted) when every one said so; the first
+    /// failure's help when one couldn't be read; else, when only addresses
+    /// that can't be used are left (the password tried on none of them),
+    /// Which machine? naming each, none to choose, a try counted only if
+    /// another said the password isn't theirs.  An old stick's folder's
+    /// backups are marked as its README.txt says (scan.rs).
     fn open_store(&mut self, ui: &mut dyn Ui, t: &Target) -> Go {
         let Some(st) = self.store.clone() else { return Go::Stay };
         if self.rustic.is_none() {
@@ -1676,10 +1710,15 @@ impl App {
         self.location = None;
         self.host = None;
         self.opened.clear();
+        self.store_failed.clear();
+        self.store_wrong = false;
         let disk = Clean::line(&st.disk, cap::LINE);
         let mut failed: Option<(Code, Target, Option<String>)> = None;
         for (j, f) in st.machines.iter().enumerate() {
-            let Some(place) = repo::place(&f.repo) else { continue };
+            let Some(place) = repo::place(&f.repo) else {
+                self.store_failed.push((j, "place", s::STORE_PLACE));
+                continue;
+            };
             let mt = Target { name: f.name(), place, repository_id: None };
             let c = repo::cmd(&rustic, &f.repo, &pw, &["cat", "config"], repo::CONFIG_MAX, self.ssh_key.as_deref(), None);
             let out = match self.run_job(ui, s::SCR_REPOSITORY, s::OPENING_TITLE, o(&s::opening_store(mt.name.as_str(), disk.as_str())), c) {
@@ -1687,8 +1726,12 @@ impl App {
                 Err(g) => return g,
             };
             match repo::classify(&out) {
-                Some(Code::WrongPassword) => continue,
+                Some(Code::WrongPassword) => {
+                    self.store_wrong = true;
+                    continue;
+                }
                 Some(code) => {
+                    self.store_failed.push(store_why(j, code, &out, None));
                     failed.get_or_insert((code, mt, None));
                     continue;
                 }
@@ -1700,12 +1743,14 @@ impl App {
                 Err(g) => return g,
             };
             if let Some(code) = repo::classify(&out) {
+                self.store_failed.push(store_why(j, code, &out, None));
                 failed.get_or_insert((code, mt, None));
                 continue;
             }
             let (mut snaps, unread) = match repo::snapshots(&out.stdout) {
                 Ok(x) => x,
                 Err(_) => {
+                    self.store_failed.push(store_why(j, Code::Error, &out, Some(s::STORE_LIST_UNREAD)));
                     failed.get_or_insert((Code::Error, mt, Some(s::UNREADABLE_LIST.to_string())));
                     continue;
                 }
@@ -1718,13 +1763,24 @@ impl App {
         if self.opened.is_empty() {
             return match failed {
                 Some((code, mt, why)) if code != Code::WrongPassword => self.problem(ui, Problem::repo(code, &mt, why)),
+                // Only addresses that can't be used beside any that said
+                // the password isn't theirs: never a wrong password unless
+                // one said so (audit 2026-12-23 F13, review).
+                _ if !self.store_failed.is_empty() => {
+                    if self.store_wrong {
+                        self.wrong_password();
+                    }
+                    Go::To(Step::Which)
+                }
                 _ => self.repo_failed(ui, Code::WrongPassword, t),
             };
         }
         self.tries = 0;
         self.snap = None;
         self.opened_from_recovery();
-        if self.opened.len() == 1 {
+        // One opened and none that failed: its backups.  Any that failed
+        // are named on Which machine?, even beside one opened.
+        if self.opened.len() == 1 && self.store_failed.is_empty() {
             self.take_opened(0);
             return Go::To(Step::Snapshot);
         }
@@ -1749,20 +1805,23 @@ impl App {
 
     fn repo_failed(&mut self, ui: &mut dyn Ui, code: Code, t: &Target) -> Go {
         if code == Code::WrongPassword {
-            if self.step == Step::Recovery {
-                self.recovery_note = Some(s::RECOVERY_NOT_IT.to_string());
-                if let Some(p) = self.password.take() {
-                    sys::wipe_file(&p);
-                }
-                return Go::Stay;
-            }
-            self.tries += 1;
-            if let Some(p) = self.password.take() {
-                sys::wipe_file(&p);
-            }
+            self.wrong_password();
             return Go::Stay;
         }
         self.problem(ui, Problem::repo(code, t, None))
+    }
+
+    /// A password (or recovery key) that isn't the backups': a try
+    /// counted (the key's own note), the password's file wiped.
+    fn wrong_password(&mut self) {
+        if self.step == Step::Recovery {
+            self.recovery_note = Some(s::RECOVERY_NOT_IT.to_string());
+        } else {
+            self.tries += 1;
+        }
+        if let Some(p) = self.password.take() {
+            sys::wipe_file(&p);
+        }
     }
 
     /// An sftp login that failed: its help says why, from ssh's words.  A
@@ -2089,7 +2148,11 @@ impl App {
     fn which_store(&mut self, ui: &mut dyn Ui) -> Go {
         let Some(st) = self.store.clone() else { return Go::Back };
         let names: Vec<Clean> = self.opened.iter().map(|(j, _, _)| st.machines.get(*j).map(scan::Found::name).unwrap_or_default()).collect();
-        let w = names.iter().map(Clean::width).max().unwrap_or(0) + 3;
+        // The machines whose backups couldn't be read: after them, each
+        // with why, never chosen (audit 2026-12-23 F13).  One column for
+        // both lists' names.
+        let failed: Vec<(Clean, &str, &str)> = self.store_failed.iter().map(|(j, code, words)| (st.machines.get(*j).map(scan::Found::name).unwrap_or_default(), *code, *words)).collect();
+        let w = names.iter().chain(failed.iter().map(|(c, _, _)| c)).map(Clean::width).max().unwrap_or(0) + 3;
         let items: Vec<Clean> = self
             .opened
             .iter()
@@ -2100,8 +2163,29 @@ impl App {
                 o(&s::which_row(padded.as_str(), snaps.len(), &newest))
             })
             .collect();
-        let mut r = Radio::new(Chrome::ours(s::SCR_MACHINE, s::WHICH_TITLE), o(&s::which_store_text(self.opened.len())), items, None);
+        let mut items = items;
+        let mut blocked = Vec::new();
+        let mut after = Vec::new();
+        for (c, code, words) in &failed {
+            let padded = c.join(&" ".repeat(w - c.width()), &Clean::default());
+            blocked.push((items.len(), o(&s::which_failed_why(c.as_str(), words, code))));
+            items.push(o(&s::which_failed_row(padded.as_str(), code)));
+            after.push(s::which_failed_line(c.as_str(), words, code));
+        }
+        let text = if failed.is_empty() {
+            s::which_store_text(self.opened.len())
+        } else {
+            let names: Vec<&str> = failed.iter().map(|(c, _, _)| c.as_str()).collect();
+            if self.opened.is_empty() {
+                s::which_store_none_text(self.store_wrong, &names)
+            } else {
+                s::which_store_failed_text(self.opened.len(), &names)
+            }
+        };
+        let mut r = Radio::new(Chrome::ours(s::SCR_MACHINE, s::WHICH_TITLE), o(&text), items, None);
         r.none = o(s::WHICH_PICK_FIRST);
+        r.blocked = blocked;
+        r.after = Clean::text(&after.join("\n"), cap::PROBLEM);
         match ui.radio(&r) {
             Answer::Ok(i) if i < self.opened.len() => {
                 self.take_opened(i);
@@ -2222,13 +2306,47 @@ impl App {
         let out = wait(self.sys.start(c), &mut *self.sys);
         sys::wipe_file(&map);
         if out.code != Some(0) {
+            // It may have changed some of the keys before it failed.
+            if out.not_started.is_none() {
+                self.keyboard.loaded = Xkb::unknown();
+            }
             return Err(first_line(&out));
         }
+        self.keyboard.loaded = x.clone();
         Ok(())
     }
 
+    /// The layout set loaded again, when the console has another: one the
+    /// Keyboard screen tried, or part of one.  Err: it couldn't be, and
+    /// the layout set is now what the console has (`Xkb::unknown` when
+    /// that isn't known).
+    fn layout_back(&mut self) -> Result<(), String> {
+        let set = self.keyboard.set.clone();
+        if self.keyboard.loaded == set {
+            return Ok(());
+        }
+        // Not known, it can't be loaded again: the one tried stays.
+        let r = if set == Xkb::unknown() { Ok(()) } else { self.set_layout(&set) };
+        if self.keyboard.loaded != set {
+            self.keyboard.set = self.keyboard.loaded.clone();
+            self.keyboard.from = keyboard::From::Default;
+        }
+        r
+    }
+
+    /// X couldn't be loaded, for WHY: the layout there was is put back.
     fn layout_failed(&mut self, ui: &mut dyn Ui, x: &Xkb, why: String) -> Go {
-        let text = format!("{}\n\n{}", s::layout_failed(&x.name()), Clean::line(&why, cap::LOG_LINE).as_str());
+        let was = self.keyboard.set.clone();
+        let _ = self.layout_back();
+        self.layout_said(ui, x, &was, &why)
+    }
+
+    /// X didn't load, for WHY: the keyboard is as it was (WAS), or is set
+    /// to another layout now.
+    fn layout_said(&self, ui: &mut dyn Ui, x: &Xkb, was: &Xkb, why: &str) -> Go {
+        let now = &self.keyboard.set;
+        let what = if now == was { s::layout_failed(&x.name()) } else { s::layout_not_back(&x.name(), &now.name()) };
+        let text = format!("{what}\n\n{}", Clean::line(why, cap::LOG_LINE).as_str());
         let m = Message::new(Chrome::ours(s::SCR_KEYBOARD, s::LAYOUT_FAILED_TITLE), Clean::text(&text, cap::PROBLEM));
         match ui.message(&m) {
             Answer::Ok(()) => Go::Stay,
@@ -2240,6 +2358,7 @@ impl App {
     /// the machine's own, then the rest.
     pub(crate) fn layout_rows(&self) -> Vec<(Xkb, Option<String>)> {
         let mut v: Vec<(Xkb, Option<String>)> = vec![(self.keyboard.set.clone(), None)];
+        v.retain(|(x, _)| *x != Xkb::unknown());
         if let Some(m) = self.chosen() {
             let whose = s::whose(m.name().as_str());
             let mut own: Vec<Xkb> = keyboard::password(m.keyboard.as_ref()).into_iter().collect();
@@ -2281,9 +2400,7 @@ impl App {
         let a = {
             let mut moved = |i: usize| {
                 if let Some((x, _)) = rows.get(i) {
-                    if self.set_layout(x).is_ok() {
-                        tried = Some(x.clone());
-                    }
+                    tried = self.set_layout(x).is_ok().then(|| x.clone());
                 }
             };
             ui.radio_live(&r, &mut moved)
@@ -2305,12 +2422,10 @@ impl App {
             }
             a => {
                 // Back and Esc: the layout there was.
-                if tried.is_some() && tried.as_ref() != Some(&before) {
-                    let _ = self.set_layout(&before);
-                }
-                match a {
-                    Answer::Back => Go::Stay,
-                    a => Go::of(a),
+                match (a, self.layout_back()) {
+                    (Answer::Back, Err(e)) => self.layout_said(ui, &before, &before, &e),
+                    (Answer::Back, Ok(())) => Go::Stay,
+                    (a, _) => Go::of(a),
                 }
             }
         }
@@ -2575,7 +2690,8 @@ impl App {
         if self.machines().is_empty() {
             p.fixes.retain(|(_, g)| *g != Go::Reset(Step::Machine));
         }
-        let mut m = Message::new(Chrome::ours(p.screen, &s::problem_title(&p.title)), Clean::text(&p.text(), cap::PROBLEM));
+        // The program's own words, up to PROBLEM of them, and ours after.
+        let mut m = Message::new(Chrome::ours(p.screen, &s::problem_title(&p.title)), Clean::text(&p.text(), cap::PROBLEM * 2));
         m.buttons = Vec::new();
         for (i, (label, _)) in p.fixes.iter().enumerate() {
             m.buttons.push(Button::other(label, None, B_FIX + i));
@@ -2622,6 +2738,22 @@ impl App {
             }
         }
     }
+}
+
+/// Why the store's machine J's backups couldn't be read, for Which
+/// machine?: bko's name for it and its words, the run's timeout, else
+/// CODE's (WORDS when given).
+fn store_why(j: usize, code: Code, out: &Output, words: Option<&'static str>) -> (usize, &'static str, &'static str) {
+    if out.timed_out {
+        return (j, "timeout", s::STORE_TIMED_OUT);
+    }
+    let w = words.unwrap_or(match code {
+        Code::Unreachable => s::STORE_UNREACHABLE,
+        Code::NotFound => s::STORE_NOT_FOUND,
+        Code::LoginFailed => s::STORE_LOGIN,
+        Code::IdMismatch | Code::Error | Code::WrongPassword => s::STORE_ERROR,
+    });
+    (j, code.name(), w)
 }
 
 /// A machine's state, in words.

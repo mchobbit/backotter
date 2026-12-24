@@ -66,7 +66,7 @@ each host. vm-update, vm-lib and SticTest1 already type it from there.
 On the guest (15.1-RELEASE-p6, booted on Chopin on a throwaway snapshot with
 the passphrase typed by console-boot.py, 2026-11-14):
 
-- **The metadata sector** (the provider's last 512-byte sector),
+- **The metadata sector** (the provider's last, of 512 bytes here),
   little-endian and packed:
 
   | Offset | Size | Field | Guest |
@@ -102,7 +102,9 @@ the passphrase typed by console-boot.py, 2026-11-14):
 ## bko-holt dump
 
 **The metadata, read by bko-holt itself.** GELI keeps its metadata in the
-provider's last sector (`struct g_eli_metadata`, sys/geom/eli/g_eli.h). A new
+provider's last sector (`struct g_eli_metadata`, sys/geom/eli/g_eli.h): the
+last 512 bytes or, on a 4Kn disk, the last 4096, where it counts only when its
+provsize is the provider's own size (other disks have data there). A new
 probe, `holt/src/probe/geli.rs`, finds the magic `GEOM::ELI` there and decodes
 only these fields: version, flags, ealgo, keylen, aalgo, provsize,
 sectorsize, keys (the mask of the two key slots in use) and iterations. It

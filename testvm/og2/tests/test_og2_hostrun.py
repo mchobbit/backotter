@@ -53,9 +53,10 @@ class HostRun(og2test.Og2Case):
         self.assertEqual((res["verdict"], res["exit"]), ("HARNESS", 4))
 
     def test_unbuilt_class_is_harness_naming_its_step(self):
-        res = H.run_job(self.job(cls="build"), poll=0.05)       # OG2-6 built guest: build is the last unbuilt
-        self.assertEqual(res["verdict"], "HARNESS")
-        self.assertIn(J.built_in("build"), res["reason"])
+        with mock.patch.dict(J.CLASSES, {"later": (0.5, 0.5, 1, False, False, "OG2-99")}):     # all real ones are built
+            res = H.run_job(self.job(cls="later"), poll=0.05)
+            self.assertEqual(res["verdict"], "HARNESS")
+            self.assertIn(J.built_in("later"), res["reason"])
 
     def test_stop_file_before_start(self):
         p = self.job(seconds=5)
@@ -120,6 +121,9 @@ class HostRun(og2test.Og2Case):
             pr = H.probe("og2-t-c1")
         st = {j["job"]: j["status"] for j in pr["jobs"]}
         self.assertEqual(st, {"done1": "done", "wait1": "waiting", "left1": "left", "dead1": "dead"})
+        ran = {j["job"]: j["wall_s"] for j in pr["jobs"]}
+        self.assertIsInstance(ran.pop("done1"), int)          # what it ran: dispatch gives the rest of its share back
+        self.assertEqual(set(ran.values()), {None})
         self.assertTrue(pr["beacon"])
         self.assertFalse(pr["stop"])
 
@@ -148,8 +152,13 @@ class HostRun(og2test.Og2Case):
 
 class Qmp(unittest.TestCase):
     def test_quit(self):
+        import shutil
         import tempfile
-        d = tempfile.mkdtemp()
+        # A socket's path fits in sun_path (104 bytes on macOS, 108 on Linux): under t2 self-test's
+        # TMPDIR on a Mac (/var/folders/.../T/t2-selftest-.../) it would not, so a long TMPDIR gives /tmp.
+        base = tempfile.gettempdir()
+        d = tempfile.mkdtemp(prefix="qmp-", dir=base if len(base) <= 40 else "/tmp")
+        self.addCleanup(shutil.rmtree, d, True)
         path = os.path.join(d, "qmp.sock")
         srv = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)
         srv.bind(path)

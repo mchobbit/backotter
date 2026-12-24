@@ -97,6 +97,13 @@
 # refresh script writes), by any path, test or not (exit 2).  Exit 3: built
 # and landed, but the header test failed.  HOLT_INFO's JSON adds "crate" and
 # "abi" (ok or FAIL).  --reserved's WEAR_TAG is rescue:RUN:build-PLATFORM.
+# Beside the binary goes bko-rescue.code, one line, "CODE SHA256": the digest
+# of the sources it was built from (t2lib/keys.py's rescue_code, taken of the
+# tree itself, so no commit handed in is trusted and an edit shows) and the
+# binary's own.  stick/img-refresh-rescue.sh takes a build into production's
+# set only when CODE is its COMMIT's.  A build that went on from an earlier
+# one's target/ (--keep, or a TMPDIR used before) gets none: cargo goes by the
+# files' times there, and a commit's can be older than the last build.
 #
 # HOLT_CRATE=backup (docs/design/bko-backup.md, BB13) builds bko-backup, for
 # linux and linux-arm64 only (it backs up Linux systems; exit 2 for another
@@ -385,6 +392,26 @@ is_static() {
     ! grep -q '(NEEDED)' <<<"$d" || { echo "build-holt: $1 needs shared libraries: not static" >&2; return 1; }
 }
 
+# HOLT_CRATE=rescue's record, OUT/bko-rescue.code (the header).  rescue_code DIR: the digest of
+# bko-rescue's sources in DIR, a repo-shaped tree.  record_code CODE: the binary that has just
+# landed is built from CODE; none ("") leaves no record, said.
+rescue_code() {
+    local t2; t2=$(dirname "$HERE")/test2; [[ -f $t2/t2lib/keys.py ]] || t2=$WORK/testvm/test2
+    python3 -I -B -c 'import sys
+sys.path.insert(0, sys.argv[1])
+from t2lib import keys
+print(keys.rescue_code(keys.TreeSource(sys.argv[2], scope=keys.RESCUE_SCOPE)))' "$t2" "$1"
+}
+record_code() {
+    local r=$OUT/$BIN.code
+    rm -f "$r"
+    if [[ -z $1 ]]; then
+        echo "build-holt: no $r: this build can't say which sources it is from (an earlier build's target/, or no digest of them), so img-refresh-rescue.sh won't take it into production's set" >&2
+        return 0
+    fi
+    echo "$1 $(sha256sum "$OUT/$BIN" | cut -d' ' -f1)" >"$r.part" && mv -f "$r.part" "$r"
+}
+
 if [[ $PLATFORM == linux || $PLATFORM == linux-arm64 ]]; then
     [[ -n ${TMPDIR:-} && -d $TMPDIR ]] ||
         { echo "build-holt: $PLATFORM: TMPDIR must name a directory for cargo's target/ (one in the RAM disk, under cmp-run.sh --reserve)" >&2; exit 2; }
@@ -426,6 +453,8 @@ if [[ $PLATFORM == linux || $PLATFORM == linux-arm64 ]]; then
         if [[ $CRATE == rescue ]]; then what=(rescue holt/src/json.rs)
         else what=(backup holt/Cargo.toml holt/Cargo.lock holt/LICENSE holt/src holt/tests stick/config-partition); fi
         tar -C "$SRC" --exclude="$CRATE/target" -cf - "${what[@]}" | tar -C "$tree" -xf -
+        code=
+        [[ $CRATE != rescue || -e $TMPDIR/rescue-target ]] || code=$(rescue_code "$tree") || code=
         rv=$("$(dirname "$cargo")/rustc" --version 2>/dev/null || echo unknown)
         echo "$rv"
         ((${#job[@]} == 0)) || job+=(env HOME="$HOME" PATH="$PATH"
@@ -449,6 +478,7 @@ if [[ $PLATFORM == linux || $PLATFORM == linux-arm64 ]]; then
             ls -l "$OUT/$BIN"
             exit 0
         fi
+        record_code "$code"
         arc=0; (cd "$tree/rescue" && sh abi/check.sh "$OUT/$BIN" ${HOLT_ABI_CC:+"$HOLT_ABI_CC"}) >"$LOGS/abi.log" 2>&1 || arc=$?
         av=ok; [[ $arc == 0 ]] || av=FAIL
         info "$PLATFORM" "$(sha256sum "$OUT/$BIN" | cut -d' ' -f1)" "$rv" "$av"
@@ -488,6 +518,8 @@ VM_LIB=$(dirname "$HERE")/vm-lib.sh; [[ -f $VM_LIB ]] || VM_LIB=$WORK/testvm/vm-
 VM_LIB_DIR=$(dirname "$VM_LIB")
 # shellcheck source=../vm-lib.sh
 . "$VM_LIB"
+# shellcheck source=illumos-cc.sh
+. "$HERE/illumos-cc.sh"
 key=$WORK/vms/$VM/id_ed25519
 [[ -f $WORK/vms-bko-build/$VM-rust.qcow2 ]] && key=$WORK/vms-bko-build/$VM.id_ed25519
 # Boot the build guest (its -rust image when there is one), on a throwaway
@@ -537,6 +569,24 @@ else
     boot_build_guest
 fi
 env="PATH=$GUEST_PATH; export PATH"
+# illumos: libgcc linked statically, so that the binaries need no gcc runtime.  std's unwind
+# crate names -lgcc_s, and omnios60's gcc 15 links it from /usr/gcc/15/lib/amd64 (its runpath),
+# which OpenIndiana 2026.10 lacks, as it lacks /usr/lib/amd64/libgcc_s.so.1 (holt:oi2610:
+# "libgcc_s.so.1: open failed", t2h-20261221T1524-1430).  A wrapper links gcc's libgcc_eh.a
+# for it (-lgcc_eh: there is no libgcc_eh.so), as holt-cross.sh's link does (E2 step 0
+# compares the two); -static-libgcc would do nothing, rustc links with -nodefaultlibs.
+# bko-rescue (HOLT_CRATE=rescue) is linked so too.  gcc, as OmniOS's rustc links (omnios60
+# has no cc).  The wrapper is illumos-cc.sh's vm_illumos_cc, holt-e2.sh's native tests' too.
+vm_illumos_cc "$PLATFORM"
+# illumos: a binary (FILE, a .part) whose DT_NEEDED still names libgcc_s is removed, exit 1, as
+# holt-cross.sh refuses its own (holt_e2.py unneeded): nothing else checks bko-rescue's.
+no_libgcc_s() {  # FILE
+    [[ $PLATFORM == illumos ]] || return 0
+    python3 -I "$HERE/holt_e2.py" unneeded "$1" libgcc_s >>"$LOGS/build.log" 2>&1 && return 0
+    rm -f "$1"
+    echo "build-holt: the illumos $BIN must need no libgcc_s (/tmp/bko-cc's -lgcc_eh): $(tail -n 1 "$LOGS/build.log")" >&2
+    exit 1
+}
 if ! vm_ssh "$env; command -v cargo && command -v cc" >/dev/null 2>&1; then
     echo "Installing Rust"
     # One more try after a failed install: a package fetch fails now and then
@@ -569,15 +619,21 @@ if [[ $CRATE == rescue ]]; then
     # In /tmp/rescue, the repo-shaped tree; --keep keeps its rescue/target.
     clean='rm -rf /tmp/rescue && mkdir /tmp/rescue'
     [[ $keep == yes ]] && clean='mkdir -p /tmp/rescue && rm -rf /tmp/rescue/holt /tmp/rescue/rescue/src /tmp/rescue/rescue/tests /tmp/rescue/rescue/abi'
+    code=
+    [[ $keep == yes ]] || code=$(rescue_code "$SRC") || code=
     tar -C "$SRC" --exclude=rescue/target -czf - rescue holt/src/json.rs | T=600 vm_ssh "$clean && cd /tmp/rescue && gzip -dc | tar -xf -"
+    [[ -z $code || $(rescue_code "$SRC") == "$code" ]] ||
+        { echo "build-holt: $SRC changed while it was copied into the guest: build again" >&2; exit 1; }
     if ! T=3600 vm_ssh "$env; cd /tmp/rescue/rescue && cargo build --release --offline 2>&1" >"$LOGS/build.log"; then
         grep -E "^(error|warning)" -A 6 "$LOGS/build.log" | head -80 >&2
         exit 1
     fi
     vm_ssh "/tmp/rescue/rescue/target/release/bko-rescue --version"
     vm_ssh 'cat /tmp/rescue/rescue/target/release/bko-rescue' >"$OUT/$BIN.part"
+    no_libgcc_s "$OUT/$BIN.part"
     chmod 755 "$OUT/$BIN.part"
     mv "$OUT/$BIN.part" "$OUT/$BIN"
+    record_code "$code"
     # The header test, in this boot, with the guest's own cc and headers.
     arc=0; T=600 vm_ssh "$env; cd /tmp/rescue/rescue && sh abi/check.sh target/release/bko-rescue ${HOLT_ABI_CC:-} 2>&1" >"$LOGS/abi.log" || arc=$?
     av=ok; [[ $arc == 0 ]] || av=FAIL
@@ -597,6 +653,7 @@ if ! T=3600 vm_ssh "$env; cd /tmp/holt && cargo build --release --offline 2>&1" 
 fi
 vm_ssh "/tmp/holt/target/release/bko-holt --version"
 vm_ssh 'cat /tmp/holt/target/release/bko-holt' >"$OUT/bko-holt.part"
+no_libgcc_s "$OUT/bko-holt.part"
 chmod 755 "$OUT/bko-holt.part"
 mv "$OUT/bko-holt.part" "$OUT/bko-holt"
 info "$PLATFORM" "$(sha256sum "$OUT/bko-holt" | cut -d' ' -f1)" "$rv"

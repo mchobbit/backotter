@@ -700,6 +700,11 @@ fn samples() -> Vec<Sample> {
     out.push(dev("luks2", probe::luks::sample::luks2("u", "l")));
     out.push(dev("geli", probe::geli::sample::guest(1 << 20)));
     out.push(dev("lvm", probe::lvm::sample::pv(512, 1 << 20)));
+    // At the start, so the cuts end inside the superblock too.
+    out.push(dev(
+        "md1.1",
+        probe::md::sample::v1(1 << 20, 0, "h:0", 1, 0, 0),
+    ));
     out.push(dev(
         "md1.2",
         probe::md::sample::v1(1 << 20, 4096, "h:0", 1, 0, 0),

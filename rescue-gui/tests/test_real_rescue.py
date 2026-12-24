@@ -31,7 +31,9 @@ exit code and bye.  Skipped when BKO_RESCUE isn't set.
 import html
 import json
 import os
+import platform
 import select
+import shlex
 import shutil
 import subprocess
 import sys
@@ -53,6 +55,9 @@ PASSWORD = "correct horse"
 PASSPHRASE = "for md1"
 BANNER = "DRY RUN: nothing will be written"
 SCENARIO = "app-rec-dry"
+# What bko-rescue's hello says `os` is (rescue/src/term/ffi.rs's OS), by
+# the platform this runs on.
+OS = {"darwin": "macos", "sunos": "illumos"}.get(platform.system().lower(), platform.system().lower())
 
 # The flow, by the dialogs that wait for a person (progress ones come
 # and go between them): (type, title).
@@ -80,6 +85,13 @@ class Run:
         self.log = self.dir / "fake.log"
         holt_run = self.dir / "holt-run"
         holt_run.mkdir(mode=0o700)
+        # The fakes' `#!/usr/bin/env python3` finds this Python, first on
+        # the PATH below: the BSDs' packaged Python is python3.12 and the
+        # like in /usr/local/bin, with no python3 on /usr/bin:/bin.
+        py_bin = self.dir / "python-bin"
+        py_bin.mkdir(mode=0o700)
+        (py_bin / "python3").write_text("#!/bin/sh\nexec %s \"$@\"\n" % shlex.quote(sys.executable), encoding="utf-8")
+        os.chmod(py_bin / "python3", 0o700)
         self.env = {
             "LANG": "C.UTF-8",
             "BKO_RESCUE_RUN_DIR": str(self.run_dir),
@@ -93,7 +105,7 @@ class Run:
             "BKO_RESCUE_ASSUME_REACHABLE": "1",
             # fake-ssh: an ssh-keyscan that finds no key; fake-bin: a mount
             # that refuses every mount, so the restore log stays in RAM.
-            "PATH": ":".join([str(FAKES / "fake-ssh"), str(FAKES / "fake-bin"), "/usr/bin", "/bin"]),
+            "PATH": ":".join([str(FAKES / "fake-ssh"), str(FAKES / "fake-bin"), str(py_bin), "/usr/bin", "/bin"]),
         }
         self.args = ["--dry-run", "--holt", str(FAKES / "fake-bko-holt"), "--rustic", str(FAKES / "fake-rustic-bko")]
 
@@ -175,7 +187,7 @@ class Wire(unittest.TestCase):
 
         hello = next_msg(10)
         protocol.check_hello(hello)
-        self.assertEqual((hello["program"], hello["dry_run"], hello["os"]), ("bko-rescue", True, "linux"))
+        self.assertEqual((hello["program"], hello["dry_run"], hello["os"]), ("bko-rescue", True, OS))
         send(protocol.hello())
 
         seen = []
@@ -223,7 +235,7 @@ class Gui(unittest.TestCase):
 
     def test_flow(self):
         import harness
-        from PySide6.QtCore import Qt, QTimer
+        from harness import Qt, QTimer
         K = Qt.Key
 
         run = Run("gui")
@@ -276,10 +288,14 @@ class Gui(unittest.TestCase):
 
         def at(t, title=None, ms=30000):
             """Wait for the next dialog of type t (and title), drawn, then shoot it."""
-            harness.wait(lambda: b.view == "dialog" and b.dialog.get("type") == t and not b.busy
-                         and (title is None or b.dialog["chrome"]["title"] == title) and g.loaded(),
-                         ms, "%s %r (now %s %s %r)" % (t, title, b.view, b.dialog.get("type"),
-                                                       b.dialog.get("chrome", {}).get("title")))
+            try:
+                harness.wait(lambda: b.view == "dialog" and b.dialog.get("type") == t and not b.busy
+                             and (title is None or b.dialog["chrome"]["title"] == title) and g.loaded(),
+                             ms, "%s %r" % (t, title))
+            except AssertionError as e:
+                # What it shows at the timeout, not when the wait began.
+                raise AssertionError("%s (now %s %s %r)" % (e, b.view, b.dialog.get("type"),
+                                                           b.dialog.get("chrome", {}).get("title"))) from None
             harness.pump(150)
             m = b.dialog
             grab("id%d-%s-%s" % (m["id"], t, m["chrome"]["title"] if t != "view" else "commands"), m["id"])
@@ -386,6 +402,7 @@ class Gui(unittest.TestCase):
         check_after(self, run, stderr, logged + json.dumps(b.sent))
         _index(shots, shot)
         self.assertEqual(harness.QML_WARNINGS, [], "QML warnings")
+        self.assertEqual(harness.SLOT_ERRORS, [], "exceptions in slots")
 
 
 class Tee:

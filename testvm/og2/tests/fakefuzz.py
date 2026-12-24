@@ -4,7 +4,9 @@ them as it would the real ones (no nightly, no libFuzzer, no host).
 
 Scenarios by target name: parttable a clean run with two new units; json a panic (crash- artifact);
 probe known-hits.tsv from the hook (2 rows), or under -fork two crashes of one panic and a known
-panic; time a timeout- artifact; lzma a build failure; layout an oom- artifact.  Every call is
+panic (FAKE_PROBE: the same hook hits, then the job ends at a crash: "mem-file" the oracle's, "known" a
+known panic the hook missed, "gpt" another panic, "gpt-mem-file" that panic until sites.tsv names it, then the
+oracle's); script what FAKE_BUGS says (script()); time a timeout- artifact; lzma a build failure; layout an oom- artifact.  Every call is
 logged (argv, cwd, a few env vars) as JSON lines to FAKE_CARGO_LOG.  A rerun (a file, not a dir,
 as the corpus) prints the report an artifact holds after its REPORT: prefix and exits 1.
 """
@@ -13,6 +15,7 @@ import hashlib
 import json
 import os
 import sys
+import time
 
 PANIC = """thread '<unnamed>' panicked at /w/og2-wt/holt/src/json.rs:541:9:
 index out of bounds: the len is 3 but the index is 7
@@ -28,6 +31,10 @@ PROBE_PANIC = PANIC.replace("json.rs", "probe/gpt.rs").replace("parse_value", "r
 KNOWN_PANIC = """thread '<unnamed>' panicked at /w/og2-wt/holt/src/probe/ext.rs:3:5:
 attempt to multiply with overflow
 ==13== ERROR: libFuzzer: deadly signal
+"""
+MEMFILE = """thread '<unnamed>' panicked at /w/og2-wt/testvm/og2/targets/src/lib.rs:83:9:
+OG2-FINDING oracle=mem-file path=pbc class=differs module=probe: MemSource and FileSource differ
+==16== ERROR: libFuzzer: deadly signal
 """
 TIMEOUT = """==14== ERROR: libFuzzer: timeout after 30 seconds
 SUMMARY: libFuzzer: timeout
@@ -54,6 +61,80 @@ def count(dirs):
     return sum(len([n for n in os.listdir(d) if os.path.isfile(os.path.join(d, n))]) for d in dirs if os.path.isdir(d))
 
 
+def panic(fn, file="json.rs", line=541, msg="index out of bounds: the len is 3 but the index is 7"):
+    """A panic report in FN at holt/src/FILE:LINE."""
+    return (PANIC.replace("json.rs:541", f"{file}:{line}").replace("parse_value", fn)
+            .replace("index out of bounds: the len is 3 but the index is 7", msg))
+
+
+def bug(name, report, site=None, **kw):
+    """One of FAKE_BUGS: NAME its KEY, SITE its SITE (its KEY by default)."""
+    return dict({"key": name, "site": site or name, "place": f"holt/src/{name}.rs:1:1", "report": report}, **kw)
+
+
+def recorded(job, b):
+    """og2-targets' hook (sites.rs): sites.tsv names B, counted; else site.tsv says what is about to abort."""
+    try:
+        with open(os.path.join(job, "sites.tsv")) as f:
+            rows = [ln.split("\t")[0] for ln in f]
+    except OSError:
+        rows = []
+    hit = next((k for k in (b["key"], b["site"]) if k in rows), None)
+    if hit:
+        with open(os.path.join(job, "site-hits.tsv"), "a") as f:
+            f.write(f"4\t{hit}\n")
+        return True
+    with open(os.path.join(job, "site.tsv"), "w") as f:
+        f.write(f"{b['key']}\t{b['site']}\t{b['place']}\n")
+    return False
+
+
+def script(prefix, pos):
+    """A run over FAKE_BUGS (bug()): a corpus or seed file that holds a REPORT crashes before INITED; then the
+    bugs in turn: each ends the run unless the hook has it recorded (never with "abort": no hook survives those;
+    "kind" names the artifact).  "endless": one whose place is new in every run.  "touch": a file made then.
+    "sleep": the run goes on until a SIGINT, or that many seconds.  "exit": it ends so, no artifact."""
+    job = os.environ["OG2_JOB_DIR"]
+    for d in pos:
+        for n in sorted(os.listdir(d)):
+            with open(os.path.join(d, n), "rb") as f:
+                b = f.read()
+            if b.startswith(b"REPORT:"):
+                with open(f"{prefix}crash-{sha1(b)}", "wb") as f:
+                    f.write(b)
+                sys.stdout.write(b[7:].decode())
+                return 77
+    print(f"#2\tINITED cov: 100 ft: 120 corp: {count(pos)}/128b exec/s: 0 rss: 30Mb", flush=True)
+    for b in json.loads(os.environ.get("FAKE_BUGS") or "[]"):
+        if b.get("touch"):
+            open(b["touch"], "a").close()
+            continue
+        if b.get("sleep"):
+            try:
+                time.sleep(b["sleep"])
+            except KeyboardInterrupt:
+                print("==1== libFuzzer: run interrupted; exiting")
+                return 72
+            continue
+        if b.get("exit"):
+            print("error: something else")
+            return b["exit"]
+        if b.get("endless"):
+            n = len(os.listdir(os.path.join(job, "tmp")))
+            open(os.path.join(job, "tmp", f"n{n}"), "w").close()
+            b = bug(f"e{n}", panic(f"fn_{chr(97 + n // 26)}{chr(97 + n % 26)}", line=n + 1))
+        if not b.get("abort") and recorded(job, b):
+            continue
+        units = sorted(os.listdir(pos[0]))
+        art(prefix, b.get("kind", "crash"), b["report"], os.urandom(4))
+        sys.stdout.write(b["report"])
+        print(f"MS: 1 ChangeBit-; base unit: {units[0] if units else '0' * 40}")
+        return 77
+    print("#5000\tDONE   cov: 150 ft: 300 corp: 5/2Kb lim: 4096 exec/s: 1000 rss: 40Mb")
+    print("Done 5000 runs in 5 second(s)\nstat::number_of_executed_units: 5000")
+    return 0
+
+
 def run(target, pos, flags):
     if pos and os.path.isfile(pos[0]):                 # a rerun of one input
         with open(pos[0], "rb") as f:
@@ -77,6 +158,8 @@ def run(target, pos, flags):
     print(f"INFO: seed corpus: files: {count(pos)} min: 1b max: 64b total: 128b rss: 30Mb")
     if fork:
         print(f"INFO: -fork={flags['-fork']}: fuzzing in separate process(s)")
+    elif target == "script":
+        return script(prefix, pos)
     else:
         print(f"#2\tINITED cov: 100 ft: 120 corp: {count(pos)}/128b exec/s: 0 rss: 30Mb")
     if target == "parttable":
@@ -115,6 +198,14 @@ def run(target, pos, flags):
                     "3\tholt/src/probe/xfs.rs: .set(...)\tattempt to multiply with overflow\tknown/probe-4-bb.bin\n")
         with open(os.path.join(job, "weak.tsv"), "w") as f:
             f.write("probe\tother\tan uncoded refusal\n")
+        what = os.environ.get("FAKE_PROBE")
+        if what in ("gpt", "gpt-mem-file"):
+            what = "gpt" if not recorded(job, bug("gpt", "")) else what[4:]
+        end = {"mem-file": MEMFILE, "known": KNOWN_PANIC, "gpt": PROBE_PANIC}.get(what)
+        if end:
+            art(prefix, "crash", end)
+            sys.stdout.write(end)
+            return 77
         print("#900\tDONE   cov: 300 ft: 310 corp: 9/1Kb lim: 4096 exec/s: 100 rss: 50Mb")
         print("Done 900 runs in 9 second(s)")
         return 0
@@ -136,7 +227,7 @@ def main():
     if log:
         with open(log, "a") as f:
             f.write(json.dumps({"argv": a, "cwd": os.getcwd(), "env": {k: os.environ.get(k) for k in (
-                "CARGO_NET_OFFLINE", "CARGO_TARGET_DIR", "OG2_JOB_DIR", "OG2_REPO", "RUST_BACKTRACE")}}) + "\n")
+                "CARGO_NET_OFFLINE", "CARGO_TARGET_DIR", "OG2_JOB_DIR", "OG2_REPO", "RUST_BACKTRACE", "RUSTUP_TOOLCHAIN")}}) + "\n")
     if not a or not a[0].startswith("+") or a[1:2] != ["fuzz"]:
         print("fake cargo: only cargo +TOOLCHAIN fuzz ...", file=sys.stderr)
         return 2

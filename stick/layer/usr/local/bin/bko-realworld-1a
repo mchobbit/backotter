@@ -45,10 +45,13 @@ finish() {
     [[ $rc -eq 0 ]] || RESULT=FAIL
     [[ -n $REASON || $RESULT == PASS ]] || REASON="stopped during: $STEP (exit $rc)"
     # The tree the checks had mounted; a failed restore's stays up to look at.
-    # Only this run's: another run's mounts are never touched (OWN_MNT).
+    # Only this run's: another run's mounts are never touched (OWN_MNT).  The
+    # partitions ro_guard set read-only (the source's, or the restored ones
+    # the last checks mounted) are made writable again (release_src).
     if [[ $OWN_MNT == yes ]]; then
         unbind
         findmnt -rn "$SRC" >/dev/null && umount --recursive "$SRC" 2>&1 | tee -a "$LOG"
+        release_src
     fi
     if [[ -n $LOGDIR ]]; then
         printf '\n' | tee -a "$LOG"
@@ -160,7 +163,8 @@ run findmnt -R "$SRC"
 # without being in the backup.
 refuse_unmounted "this test won't erase it"
 
-os=$( . "$SRC/etc/os-release" 2>/dev/null || . "$SRC/usr/lib/os-release"; echo "${PRETTY_NAME:-unknown}")
+# Read, never sourced, a symlink followed inside the installed system (in_src).
+os=$(os_pretty "$(SRC_VIEW='' in_src /etc/os-release /usr/lib/os-release)")
 host=$(tr -dc 'A-Za-z0-9.-' <"$SRC/etc/hostname" 2>/dev/null)
 
 # ---- The one question --------------------------------------------------------
@@ -206,6 +210,20 @@ must mkdir -p "$REPO_DIR"
 REPO=$REPO_DIR/repo PW=$REPO_DIR/repo-password
 # On the backup drive only: the stick holds no secrets.
 (umask 077; openssl rand -hex 32 | tr -d '\n' >"$PW") || die "can't write the repository's password"
+
+# plan_touches DISK PLAN: whether load's PLAN names DISK or a partition of it
+# (/dev/sdb, /dev/sdb1, /dev/nvme1n1p2).  Without --only-disk (ONLY_DISK
+# no), anywhere in it; with it, where the plan maps to it ("# ... ->
+# /dev/X") or a command names it, not the plan's other comments, which
+# under --only-disk list the disks it leaves alone (bs1-restore's test).
+plan_touches() {
+    local re="/dev/$1(p?[0-9]+)?([^a-z0-9]|\$)"
+    if [[ $ONLY_DISK == no ]]; then
+        grep -qE "$re" "$2"
+    else
+        awk -v re="$re" '(!/^#/ || /^#   .* -> \/dev\//) && $0 ~ re { f = 1 } END { exit !f }' "$2"
+    fi
+}
 
 # Whether wipefs will be able to open them all: it wants them exclusively.
 all_free() {
@@ -258,15 +276,7 @@ rc=$?
 tee -a "$LOG" <"$LOGDIR/plan.txt"
 [[ $rc -eq 0 ]] || die "the restore plan found problems (exit $rc); nothing has been erased"
 for d in "$EXTERNAL" "$STICK"; do
-    if [[ $ONLY_DISK == no ]]; then
-        ! grep -qE "/dev/$d([^a-z0-9]|$)" "$LOGDIR/plan.txt" || die "the plan touches /dev/$d, which must be left alone; nothing has been erased"
-    else
-        # A disk, or a partition of it, that the plan maps to ("# ... ->
-        # /dev/X") or a command names; not the plan's other comments, which
-        # under --only-disk list the disks it leaves alone (bs1-restore's test).
-        ! awk -v re="/dev/$d(p?[0-9]+)?([^a-z0-9]|\$)" '(!/^#/ || /^#   .* -> \/dev\//) && $0 ~ re { f = 1 } END { exit !f }' "$LOGDIR/plan.txt" ||
-            die "the plan touches /dev/$d, which must be left alone; nothing has been erased"
-    fi
+    ! plan_touches "$d" "$LOGDIR/plan.txt" || die "the plan touches /dev/$d, which must be left alone; nothing has been erased"
 done
 
 step "wiping the internal disks"
@@ -337,6 +347,7 @@ find_roots
 mount_installed "$ROOT"
 chroot_dump "$LOGDIR/after.json" || die "the restored system: $DUMP_WHY"
 must umount --recursive "$SRC"
+release_src
 run efibootmgr -v
 
 STEP=done RESULT=PASS REASON=

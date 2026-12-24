@@ -1,3 +1,4 @@
-GuestTest2: nothing due (115 current); base BASE
+GuestTest2: nothing due (119 current); base BASE
 note: not in any spec: gnomeos51, gnomeos51-tpm
+fresh: 0 of 119 guests have no PASS by a run of their own in 14 days; the oldest is guest:aeon's, 1 days ago
 sweep: SweepTest2 never ran, due now

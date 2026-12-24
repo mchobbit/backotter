@@ -16,12 +16,15 @@
 //! their contents are never read here, logged or printed.
 
 pub mod close;
+pub mod halves;
 pub mod host;
+mod logged;
 pub mod open;
 pub mod parse;
 pub mod state;
+mod systemid;
 #[cfg(test)]
-mod tests;
+pub(crate) mod tests;
 pub mod view;
 
 use crate::json::{Obj, Value};
@@ -503,15 +506,15 @@ pub fn main(args: &[String]) -> u8 {
                 match a {
                     "--disk" => o.disks.push(v.clone()),
                     "--altroot" => {
-                        let d = v.trim_end_matches('/');
-                        if !d.starts_with('/') || d.is_empty() || d.split('/').any(|c| c == "..") {
+                        let d = crate::mounts::mount_point(v);
+                        if !d.starts_with('/') || d == "/" || d.split('/').any(|c| c == "..") {
                             return refuse(
                                 2,
                                 E::BadArgs,
                                 say("--altroot needs an absolute directory, not /"),
                             );
                         }
-                        o.altroot = d.to_string();
+                        o.altroot = d;
                     }
                     _ => {
                         let Some((n, f)) = v

@@ -1,5 +1,10 @@
 """Local builds for `og2 regress` and `og2 replay` (ottergrind2.md §5.4, §5.6): an overlaid copy of a
-tree, og2-targets' `og2-replay` built in it on stable, holt's and rescue's tests, offline.
+tree, og2-targets' `og2-replay` built in it on stable (STABLE, §7.2: stable_env()), holt's and
+rescue's tests, offline.
+
+One process at a time has a tree's copy: copy_of() takes OG2_LOCAL/copy-KEY.lock and keeps it until
+the process ends, since a fresh copy replaces the one another may be building or testing in (two
+fixers replaying the checkout at once, smoke 0); the second waits, and says so on stderr.
 
 The base dir is OG2_LOCAL (default ~/backotter-work/og2-local, as plants/check-local.sh).  A tree
 that holds the overlay already (og2-wt, a plant copy) is used as it is; any other tree (the
@@ -12,12 +17,16 @@ Runner: the one place commands run (tests give a fake).  cmd(argv, cwd, env, tim
 output: stdout and stderr together).
 """
 
+import fcntl
+import glob
 import os
 import shutil
 import subprocess
+import sys
 
 from . import OG2_DIR, Og2Error, expand, sha256_hex
 
+STABLE = "1.94.1"                         # §7.2: every stable og2 build (og2-fuzz, plants/check-local.sh too)
 BUILD_TIMEOUT_S = 3600
 RUN_TIMEOUT_S = 300
 
@@ -28,6 +37,27 @@ def local_dir():
 
 def key_of(tree):
     return sha256_hex(os.path.realpath(tree))[:10]
+
+
+def cargo_bin():
+    """Where rustup's cargo is."""
+    return os.path.expanduser(os.environ.get("OG2_CARGO_BIN") or "~/.cargo/bin")
+
+
+def stable_env():
+    """The environment that pins a cargo call to STABLE (§7.2): a build host's default is another version.  A
+    controller without it builds on its own stable (§15); a host job (og2-host sets OG2_JOB) without it is refused.
+    Looked for here, not left to rustup, which would fetch a missing toolchain.  PATH puts rustup's cargo first: a
+    job's PATH (ssh's) finds Debian's in /usr/bin, which knows no RUSTUP_TOOLCHAIN (seen 2026-12-22: 1.96.0)."""
+    home = os.environ.get("RUSTUP_HOME") or "~/.rustup"
+    if glob.glob(os.path.join(glob.escape(expand(home)), "toolchains", STABLE + "-*")):
+        env = {"RUSTUP_TOOLCHAIN": STABLE}
+        if os.path.isfile(os.path.join(cargo_bin(), "cargo")):
+            env["PATH"] = cargo_bin() + os.pathsep + os.environ.get("PATH", "/usr/bin:/bin")
+        return env
+    if os.environ.get("OG2_JOB"):
+        raise Og2Error(f"no Rust {STABLE} toolchain on this host (§7.2; og2 host-check's `stable`)")
+    return {}
 
 
 class Runner:
@@ -59,14 +89,31 @@ def overlaid(tree):
     return False
 
 
+_HELD = {}                                # copy dir -> its lock's fd, until this process ends
+
+
+def hold(dest):
+    """DEST (a copy-KEY dir) is this process's until it ends (its children do not inherit the lock)."""
+    if dest in _HELD:
+        return
+    fd = os.open(dest + ".lock", os.O_RDWR | os.O_CREAT, 0o644)
+    try:
+        fcntl.flock(fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
+    except OSError:
+        print(f"og2: {dest}: another og2 is using this copy: waiting until it ends", file=sys.stderr, flush=True)
+        fcntl.flock(fd, fcntl.LOCK_EX)
+    _HELD[dest] = fd
+
+
 def copy_of(tree, runner, base=None):
     """An overlaid copy of TREE: TREE itself when overlaid, else a fresh OG2_LOCAL/copy-KEY."""
     if overlaid(tree):
         return tree
     base = base or local_dir()
     dest = os.path.join(base, f"copy-{key_of(tree)}")
-    shutil.rmtree(dest, ignore_errors=True)
     os.makedirs(base, exist_ok=True)
+    hold(dest)
+    shutil.rmtree(dest, ignore_errors=True)
     rc, out = runner.cmd(["sh", os.path.join(OG2_DIR, "overlay", "apply.sh"), "--from", tree, dest],
                          timeout=BUILD_TIMEOUT_S)
     if rc:
@@ -74,14 +121,19 @@ def copy_of(tree, runner, base=None):
     return dest
 
 
+# og2-replay's build: checks and panics as a debug build has them, line numbers for its backtraces, no
+# incremental state and no variables' debuginfo (written to a host's SSD for each copy, read by nothing).
+LEAN = {"CARGO_INCREMENTAL": "0", "CARGO_PROFILE_DEV_DEBUG": "line-tables-only"}
+
+
 def replay_bin(tree, runner, base=None):
-    """og2-replay built (--features overlay, offline) in an overlaid copy of TREE: (bin, copy)."""
+    """og2-replay built (--features overlay, offline, on STABLE) in an overlaid copy of TREE: (bin, copy)."""
     base = base or local_dir()
     copy = copy_of(tree, runner, base)
     td = os.path.join(base, f"target-{key_of(copy)}")
     rc, out = runner.cmd(["cargo", "build", "--offline", "--quiet", "--features", "overlay", "--manifest-path",
                           os.path.join(copy, "testvm", "og2", "targets", "Cargo.toml"), "--bin", "og2-replay"],
-                         env={"CARGO_TARGET_DIR": td}, timeout=BUILD_TIMEOUT_S)
+                         env={"CARGO_TARGET_DIR": td, **LEAN, **stable_env()}, timeout=BUILD_TIMEOUT_S)
     if rc:
         raise Og2Error(f"og2-replay did not build in {copy}: {out.strip()[-600:]}")
     return os.path.join(td, "debug", "og2-replay"), copy
@@ -110,7 +162,8 @@ def cargo_test(tree, crate, where, name, runner, base=None):
         argv.append("--locked")
     argv += ["--manifest-path", man] + (["--test", "og2_regress"] if where == "test" else ["--lib"])
     argv += ["--", "--exact", name]
-    rc, out = runner.cmd(argv, env={"CARGO_TARGET_DIR": td, "RUST_BACKTRACE": "1"}, timeout=BUILD_TIMEOUT_S)
+    rc, out = runner.cmd(argv, env={"CARGO_TARGET_DIR": td, "RUST_BACKTRACE": "1", **stable_env()},
+                         timeout=BUILD_TIMEOUT_S)
     ran = " 1 passed" in out or " 1 failed" in out
     if rc == 0 and ran:
         return "pass", out

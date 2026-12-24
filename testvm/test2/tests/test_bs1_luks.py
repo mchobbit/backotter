@@ -39,6 +39,13 @@ import shtools  # noqa: E402
 shtools.gnu_first("readlink", "realpath", "find")
 GNU_FIND = shtools.gnu("find")
 NO_GNU_FIND = "lk_uki_files's find -xtype is GNU's: needs it (on a Mac, Homebrew's findutils)"
+# readlink, faked where a name under a directory this machine lacks (/dev/mapper on a Mac) must resolve as
+# it does on the host: its -f is GNU's -m.  (Not Python's realpath: an adopt asks some 20 times, 23 ms of
+# CPU each, a third of AdoptGptAuto's time; 2026-12-23.)
+READLINK = f'''#!/bin/sh
+[ "$1" != -f ] || {{ shift; set -- -m "$@"; }}
+exec "{shutil.which("readlink")}" "$@"
+'''
 
 
 def modern_bash():
@@ -594,9 +601,8 @@ class AdoptZfsKeystore(Tmp):
         exe(self.bin / "cryptsetup", f'#!/bin/sh\necho "$@" >>"{t}/cryptsetup-calls"\nexit 0\n')
         exe(self.bin / "modinfo", "#!/bin/sh\nexit 1\n")
         exe(self.bin / "sleep", "#!/bin/sh\nexit 0\n")
-        # GNU readlink -f follows the zvol's link to /dev/zd0 whether it is
-        # there or not; macOS's doesn't.
-        exe(self.bin / "readlink", '#!/usr/bin/env python3\nimport os, sys\na = sys.argv[1:]\nprint(os.path.realpath(a[1]) if a[0] == "-f" else os.readlink(a[0]))\n')
+        # The zvol's link to /dev/zd0 resolves whether that is there or not.
+        exe(self.bin / "readlink", READLINK)
         # The remade image's listing: BackShot1's hooks only when its module
         # is there and the drop-in asks for it, as dracut would take them.
         rel = str(t).lstrip("/")
@@ -4091,10 +4097,8 @@ class GptAutoFakes(Tmp):
             exit 0
             """))
         exe(self.bin / "systemd-detect-virt", "#!/bin/sh\nexit 1\n")
-        # / is on /dev/mapper/luks-R, not there: GNU readlink -f names it
-        # as is on a Linux host (its /dev/mapper is), on a Mac it fails.
-        exe(self.bin / "readlink", '#!/usr/bin/env python3\nimport os, sys\na = sys.argv[1:]\n'
-            'print(os.path.realpath(a[1]) if a[0] == "-f" else os.readlink(a[0]))\n')
+        # / is on /dev/mapper/luks-R, not there: it resolves to itself.
+        exe(self.bin / "readlink", READLINK)
 
     def disk(self, name, parts, pttype="gpt", flags=None):
         d = self.dev / name

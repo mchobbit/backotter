@@ -600,6 +600,16 @@ fn raw_images_not_looked_for() {
     assert!(unchecked(&none(&v, &["--repo", url, "--json"])));
     let pw = ["--repo", url, "--password-file", "/pw", "--json"];
     assert!(none(&v, &pw).is_empty());
+    // A plan with the address of a run's record, as report-bug's (QA 30): not
+    // with that, and it says so.  A run that writes has it as it was typed.
+    let hidden = "rest:https://zelda:REDACTED@hyrule/castle";
+    let pw = ["--repo", hidden, "--password-file", "/pw"];
+    let n = none(&v, &pw);
+    let why = "as the repository's address here has REDACTED for its password; a run with";
+    assert!(unchecked(&n) && n[0].text.contains(why), "{n:?}");
+    let commit = [&pw[..], &["--through", "boot", "--commit"]].concat();
+    let (p, _, _, calls) = look(&v, &commit, FakeRunner::default());
+    assert!(p.len() == 1 && calls.len() == 1, "{p:?} {calls:?}");
     let (p, _, _, calls) = look(
         &v,
         &["--repo", "/r", "--through", "boot", "--commit"],
@@ -1206,10 +1216,12 @@ fn thin_snapshots_are_the_restore_stages() {
     let (code, out, err) = stage(&v, &t, &sys, "restore", &REPO, "");
     assert_eq!(code, 0, "{err}");
     assert!(out.ends_with("# restore done\n"), "{out}");
-    for repo in [&REPO[..], &[]] {
+    // (The archiver here doesn't say which snapshot `latest` is.)
+    let latest = "this session's copy there is of snapshot latest, and whether latest is that one isn't known (the archiver didn't say which it was as that copy began)";
+    for (repo, why) in [(&REPO[..], latest), (&[], "")] {
         assert_eq!(
             row(&v, &sys, Stage::Restore, repo),
-            (State::Done, String::new())
+            (State::Done, why.to_string())
         );
         assert_eq!(
             row(&v, &sys, Stage::Assemble, repo),

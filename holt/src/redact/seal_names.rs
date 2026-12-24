@@ -1,8 +1,9 @@
 use super::redactor::Redactor;
 use super::scrub::contains_word;
 use super::seal::Sealer;
+use super::spans::is_alnum;
 use super::tables::{GENERIC_LABELS, release_label, sysupdate_slot_label};
-use super::{Edge, Kind, Sub};
+use super::{Edge, Entry, Kind, Sub};
 use crate::report::udev_encode;
 
 impl Sealer {
@@ -83,6 +84,14 @@ impl Sealer {
         self.name(Kind::Label, l, "label");
     }
 
+    /// Whether the name ORIG is replaced wherever it is a word (`name`).
+    fn wordy(&self, kind: Kind, orig: &str) -> bool {
+        let min = if kind == Kind::Hostname { 3 } else { 4 };
+        orig.len() >= min
+            && !self.c.vocab.contains(orig)
+            && !self.c.os_words.contains(&orig.to_ascii_lowercase())
+    }
+
     /// A name: hostname, label, user or serial.  As a word where it's long
     /// enough to be safe and isn't a word the dump uses for itself; else
     /// only as a whole value and in the places such names go (LABEL=,
@@ -123,10 +132,7 @@ impl Sealer {
         });
         let pseudo = p[0].clone();
         self.entry(kind, orig, &pseudo);
-        let min = if kind == Kind::Hostname { 3 } else { 4 };
-        let wordy = orig.len() >= min
-            && !self.c.vocab.contains(orig)
-            && !self.c.os_words.contains(&orig.to_ascii_lowercase());
+        let wordy = self.wordy(kind, orig);
         if wordy {
             self.sub(orig, &pseudo, Edge::Word);
             self.name_bin(orig, &pseudo);
@@ -344,8 +350,31 @@ impl Sealer {
             self.next("secret", |n| vec![format!("REDACTED{n}")])[0].clone()
         };
         self.entry(kind, orig, &pseudo);
-        self.sub(orig, &pseudo, Edge::Any);
+        // `part`, a repository, isn't in `partition`.
+        let edge = if orig.bytes().all(is_alnum) {
+            Edge::Word
+        } else {
+            Edge::Any
+        };
+        self.sub(orig, &pseudo, edge);
+        self.quoted(orig, &pseudo, edge);
         self.name_bin(orig, &pseudo);
+    }
+
+    /// `sub` for ORIG as it is between a shell's single quotes and in a
+    /// JSON string (or `{:?}`'s, or in one that holds one), where a quote or
+    /// a backslash in it is written another way: how a report has load's
+    /// arguments.
+    fn quoted(&mut self, orig: &str, pseudo: &str, edge: Edge) {
+        let json = |s: &str| {
+            let mut j = String::new();
+            crate::json::escape(s, &mut j);
+            j[1..j.len() - 1].to_string()
+        };
+        let shell = |s: &str| s.replace('\'', "'\\''");
+        self.text_form(shell(orig), shell(pseudo), edge);
+        self.text_form(json(orig), json(pseudo), edge);
+        self.text_form(json(&json(orig)), json(&json(pseudo)), edge);
     }
 
     /// A value too short to replace wherever it appears (an sftp folder,
@@ -373,6 +402,48 @@ impl Sealer {
                 Edge::Right,
             );
         }
+    }
+
+    /// A repository's login name or server ORIG where it stands as one,
+    /// with the pseudonym `name` gave it, or a new one (one of bko-holt's
+    /// own words has no `Ident::Name`); one kept everywhere has none.
+    /// ANYWHERE: such a word also wherever `Edge::Own` fits, but in no JSON
+    /// key.
+    pub(super) fn login(&mut self, kind: Kind, orig: &str, anywhere: bool) {
+        if self.r.kept.iter().any(|(k, w, _)| *k == kind && w == orig) {
+            return;
+        }
+        let (edge, tag) = if kind == Kind::User {
+            (Edge::Login, "user")
+        } else {
+            (Edge::Server, "host")
+        };
+        let entry = |e: &&Entry| e.kind == kind && e.original == orig;
+        let known = self.r.entries.iter().find(entry);
+        let p = if let Some(e) = known {
+            e.pseudonym.clone()
+        } else {
+            let p = self.next(tag, |n| vec![format!("{tag}{n}")])[0].clone();
+            self.entry(kind, orig, &p);
+            p
+        };
+        self.sub(orig, &p, edge);
+        if anywhere && self.wordy(kind, orig) {
+            self.r.subs.push(Sub {
+                from: orig.to_string(),
+                to: p.clone(),
+                edge: Edge::Own,
+                in_keys: false,
+                maps_back: false,
+            });
+        }
+        // `HYRULE\zelda` is no word, wherever it stands.
+        let edge = if orig.contains('\\') {
+            Edge::Word
+        } else {
+            edge
+        };
+        self.quoted(orig, &p, edge);
     }
 
     /// A string to strip: `stripped1`, `stripped2`... anywhere it appears.

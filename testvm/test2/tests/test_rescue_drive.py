@@ -340,6 +340,63 @@ class Prompts(unittest.TestCase):
         self.assertTrue(rd.FULL_NEWEST.search("  | (*) 20 Dec 2026 02:41 UTC   4.5 GB   newest |\n"))
 
 
+class PtyTraits(unittest.TestCase):
+    """drive.py's allowances for 4.4BSD's ptys (macOS, the BSDs), found by trying this
+    kernel's ptys (drive.pty_traits), not by the platform's name."""
+
+    def setUp(self):
+        import drive
+        self.drive = drive
+
+    def test_revokes_as_a_session_leader_found(self):
+        import subprocess
+        import termios
+        t = self.drive.pty_traits()
+        self.assertIsInstance(t.revokes, bool)
+        # A second leader on a pty of its own does as the probe said; tty_attrs reads
+        # the settings either way (the master's where the slave fd is dead).
+        m, s = os.openpty()
+        try:
+            before = termios.tcgetattr(s)
+            subprocess.run([sys.executable, "-c", "pass"], stdin=s, start_new_session=True,
+                           preexec_fn=self.drive.controlling_tty, check=True)
+            try:
+                termios.tcgetattr(s)
+                dead = False
+            except termios.error:
+                dead = True
+            self.assertEqual(dead, t.revokes)
+            self.assertEqual(self.drive.tty_attrs(s, m)[:3], before[:3])
+        finally:
+            os.close(m)
+            os.close(s)
+        if sys.platform.startswith("linux"):
+            self.assertEqual((t.revokes, t.eof_echo), (False, b""))
+        if sys.platform == "darwin" or "bsd" in sys.platform or "dragonfly" in sys.platform:
+            self.assertEqual((t.revokes, t.eof_echo), (True, b"^D\x08\x08"))
+
+    def test_plain_check_leaves_out_only_the_kernels_eof_echo(self):
+        import screen
+        old = self.drive._TRAITS
+        self.addCleanup(setattr, self.drive, "_TRAITS", old)
+        self.drive._TRAITS = self.drive.Traits(True, b"^D\x08\x08")
+        c = self.drive.PlainCheck(screen.Rules("utf8"))
+        c.feed(b"Choose: ^D\x08\x08\nbye\n")
+        with self.assertRaises(screen.Fault):
+            c.feed(b"a\x08")
+        self.drive._TRAITS = self.drive.Traits(False, b"")
+        with self.assertRaises(screen.Fault):
+            self.drive.PlainCheck(screen.Rules("utf8")).feed(b"Choose: ^D\x08\x08\n")
+
+    def test_the_fakes_find_a_python3_on_the_runs_path(self):
+        import subprocess
+        path = ":".join(self.drive.sys_path())
+        self.assertEqual(path.split(":")[:2], ["/usr/bin", "/bin"])
+        p = subprocess.run(["/usr/bin/env", "python3", "-c", "print(6 * 7)"], env={"PATH": path},
+                           capture_output=True, text=True, timeout=30)
+        self.assertEqual((p.returncode, p.stdout), (0, "42\n"), p.stderr)
+
+
 class SerialReader(unittest.TestCase):
     def test_raw_until_the_first_escape_then_the_screen(self):
         a, b = socket.socketpair()

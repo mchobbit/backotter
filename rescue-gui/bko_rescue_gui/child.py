@@ -6,9 +6,8 @@ It does the handshake itself and hands every later message to `message`.
 
 import sys
 
-from PySide6.QtCore import QObject, QProcess, QProcessEnvironment, QTimer, Signal
-
 from . import protocol
+from .qtcompat import QObject, QProcess, QProcessEnvironment, QTimer, Signal
 
 STDERR_KEEP = 64 * 1024
 QUIT_WAIT_MS = 10_000

@@ -35,7 +35,7 @@ class Families(unittest.TestCase):
         self.assertEqual(F.hooks("debian13", K.dump("debian13")).tier1, "ht1")
 
     def test_never_a_smaller_target_or_fit_largest(self):
-        for g in OTHERS:
+        for g in K.shared(OTHERS):
             d = K.dump(g)
             for c in K.cases(g):
                 self.assertNotIn("--fit-largest", c["load_options"], g)

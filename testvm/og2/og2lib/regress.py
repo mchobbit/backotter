@@ -6,15 +6,18 @@ What it writes, in TREE (the checkout by default; a plant copy for og2's proofs)
   fixture   CRATE/tests/fixtures/og2/TARGET/SIG.bin: the minimized input (findings/SIG/min/), else
             the raw one (findings/SIG/input/).  `og2 replay` runs it through og2-replay (§5.4's
             "any fuzz target" row); holt's go under holt/tests (gate:holt only), rescue's under
-            rescue/tests (no Test2 key until OG2-16).
+            rescue/tests (gate:rescue only, from the commit that has it).
   test      where regress-calls.tsv (or the `text` arms it derives) has a call for the target and
             the input's arm:
               pub      CRATE/tests/og2_regress.rs, one #[test] og2_SIG reading the fixture
               lib:FILE a #[cfg(test)] mod og2_regress at FILE's end (a pub(crate) or private
                        parser: the module's own tests, committed with the fix)
-            none: the fixture is the regression test.
+            none, or a crash only a fuzz build shows (fuzz.detected: ASan's memory errors, a leak, an
+            OOM, a timeout): the fixture is the regression test, a cargo test could not fail.
 Then the check: the fixture through og2-replay and the test by `cargo test --exact` (og2lib/
 local.py: an overlaid copy for og2-replay, cargo's target dirs outside the tree), each must fail.
+A SIG that only a fuzz build shows (fuzz_only) is checked in it (`og2-fuzz rerun`) where the nightly
+is; elsewhere it is not checked, and `needs` says "fuzz".
 findings/SIG/regress.json records it ({sig, target, crate, arm, fixture, test, results, fails}),
 findings/SIG/regress.log the failing output's last lines.  A plant's SIG (§10) is written only
 into a plant copy, never the checkout, and recorded in its prove store.
@@ -23,6 +26,7 @@ into a plant copy, never the checkout, and recorded in its prove store.
 import os
 import re
 import shutil
+import subprocess
 
 from . import OG2_DIR, Og2Error, findings, read_json, utc_now, write_json
 from . import local as LC
@@ -172,6 +176,21 @@ def input_of(sig, root=None):
     return None
 
 
+def fuzz_only(rec, root=None):
+    """True when the stable build can't show REC's crash, so its passing there proves nothing: the crash is a
+    sanitizer's or libFuzzer's (fuzz.detected), or stable passed it when it was minimized (min.json `stable`)
+    or when its regress test was checked on the head."""
+    from . import fuzz as FZ
+    if FZ.detected(rec.get("kind"), (rec.get("fields") or {}).get("class")):
+        return True
+    d = findings.sig_dir(rec["sig"], root)
+    st = (read_json(os.path.join(d, "min.json")) or {}).get("stable")
+    if st in ("pass", "fail"):
+        return st == "pass"
+    rg = record(rec["sig"], root) or {}
+    return rg.get("needs") == "fuzz" or (rg.get("results") or {}).get("fixture") == "pass"
+
+
 def target_of(rec):
     for t in rec.get("targets") or ():
         t = (t or "").replace("/", ".")
@@ -200,7 +219,8 @@ def plan(sig, rec, root=None, calls=None, arms=None):
     fn = test_fn(sig)
     out = {"sig": sig, "crate": crate, "target": target, "arm": key[1] if key else None, "input": inp,
            "fixture": f"{crate}/tests/fixtures/og2/{target}/{sig}.bin", "test": None}
-    if key:
+    from . import fuzz as FZ
+    if key and not FZ.detected(rec.get("kind"), (rec.get("fields") or {}).get("class")):
         where, call = calls[key]
         if where == "pub":
             out["test"] = {"where": "test", "file": f"{crate}/tests/og2_regress.rs", "fn": fn, "name": fn,
@@ -234,11 +254,25 @@ def _body(p, rec, indent):
     return "".join(i + x + "\n" for x in lines)
 
 
+def in_git(tree, rel):
+    """True when TREE's git has REL (committed or staged)."""
+    r = subprocess.run(["git", "-C", tree, "ls-files", "--error-unmatch", "--", rel], capture_output=True)
+    return r.returncode == 0
+
+
 def write(p, tree, rec):
-    """The fixture and the test into TREE (idempotent: a test already there is left)."""
+    """The fixture and the test into TREE (idempotent: a test already there is left, and so is a fixture git has:
+    a fixer's test was written for its bytes, and a later, smaller input breaks it).  True: the fixture was written."""
     fx = os.path.join(tree, p["fixture"])
-    os.makedirs(os.path.dirname(fx), exist_ok=True)
-    shutil.copyfile(p["input"], fx)
+    kept = os.path.isfile(fx) and in_git(tree, p["fixture"])
+    if not kept:
+        os.makedirs(os.path.dirname(fx), exist_ok=True)
+        shutil.copyfile(p["input"], fx)
+    _write_test(p, tree, rec)
+    return not kept
+
+
+def _write_test(p, tree, rec):
     t = p["test"]
     if not t:
         return
@@ -273,16 +307,31 @@ def write(p, tree, rec):
 
 # --- checking ------------------------------------------------------------------------------------
 
-def check(p, tree, runner, binp=None):
+def in_fuzz_build(tree, target, path, runner):
+    """fuzz.run_input in an overlaid copy of TREE, or ("skip", why) where no fuzz build can run."""
+    from . import fuzz as FZ
+    why = FZ.lacks(tree)
+    if why:
+        return "skip", f"only a fuzz build shows it: {why}; on a grind host the replay job runs it"
+    return FZ.run_input(LC.copy_of(tree, runner), target, path, runner)
+
+
+def check(p, tree, runner, binp=None, fuzz=False):
     """{fixture: result, test: result|None, output: the failing (or erring) output}: each must
-    fail on the head."""
+    fail on the head.  FUZZ: the fixture in the fuzz build ("skip" where none can run)."""
     out = {"fixture": None, "test": None}
     logs = []
-    if binp is None:
-        binp, _ = LC.replay_bin(tree, runner)
-    r, o = LC.run_input(binp, p["target"], os.path.join(tree, p["fixture"]), runner)
+    if fuzz:
+        r, o = in_fuzz_build(tree, p["target"], os.path.join(tree, p["fixture"]), runner)
+        if r == "skip":
+            out["why"] = o
+    else:
+        if binp is None:
+            binp, _ = LC.replay_bin(tree, runner)
+        r, o = LC.run_input(binp, p["target"], os.path.join(tree, p["fixture"]), runner)
     out["fixture"] = r
-    logs.append(f"== og2-replay run {p['target']} {p['fixture']}: {r}\n{LC.tail(o, 40)}")
+    logs.append(f"== {'og2-fuzz rerun' if fuzz else 'og2-replay run'} {p['target']} {p['fixture']}: {r}\n"
+                f"{LC.tail(o, 40)}")
     if p["test"]:
         r, o = LC.cargo_test(tree, p["crate"], p["test"]["where"], p["test"]["name"], runner)
         out["test"] = r
@@ -326,14 +375,21 @@ def regress(sig, tree=None, root=None, runner=None, do_check=True, binp=None, ca
         alt = t["file"][:-3] + "/mod.rs"
         if os.path.isfile(os.path.join(tree, alt)):
             t.update(file=alt, name=lib_path(alt, t["fn"]))
-    write(p, tree, rec)
+    wrote = write(p, tree, rec)
     res = {"sig": sig, "crate": p["crate"], "target": p["target"], "arm": p["arm"], "fixture": p["fixture"],
            "input": p["input"], "test": ({k: v for k, v in p["test"].items() if k != "call"} if p["test"] else None),
            "tree": tree, "t": utc_now(), "checked": False}
+    if not wrote:
+        res["fixture_kept"] = True
+    fz = fuzz_only(dict(rec, sig=sig), root)
+    if fz:
+        res["needs"] = "fuzz"
     if do_check:
-        c = check(p, tree, runner or LC.Runner(), binp)
-        res.update(checked=True, results={"fixture": c["fixture"], "test": c["test"]})
-        main = c["test"] if p["test"] else c["fixture"]
+        c = check(p, tree, runner or LC.Runner(), binp, fz)
+        res.update(checked=c["fixture"] != "skip", results={"fixture": c["fixture"], "test": c["test"]})
+        if c.get("why"):
+            res["why"] = c["why"]
+        main = c["test"] if p["test"] and not fz else c["fixture"]
         res["fails"] = main == "fail"
         res["error"] = "error" in (c["fixture"], c["test"])
         with open(os.path.join(findings.sig_dir(sig, root), "regress.log"), "w", encoding="utf-8") as f:
@@ -355,4 +411,4 @@ def test_name(rec):
     if rec.get("test"):
         return f"{rec['crate']} {'--test og2_regress' if rec['test']['where'] == 'test' else '--lib'} " \
                f"{rec['test']['name']}"
-    return f"fixture {rec['fixture']} (og2-replay)"
+    return f"fixture {rec['fixture']} ({'og2-fuzz rerun' if rec.get('needs') == 'fuzz' else 'og2-replay'})"

@@ -1,0 +1,78 @@
+ BackOtter rescue                                                           Done
+  ┌────────────────────────── lovelace is restored ──────────────────────────┐  
+  │                                                                          │  
+  │   [x] Make partitions           [x] Set up RAID and encryption           │  
+  │   [x] Make filesystems          [x] Ready the filesystems                │  
+  │   [x] Copy your files back      [x] Make it bootable                     │  
+  │   [x] Finish                                       in 0 s                │  
+  │                                                                          │  
+  │ There were 3 warnings (Warnings shows more):                             │  
+  │   - bko-holt: warning: the disk restored onto needs the mkinitfs feature │  
+  │     nvme, which /etc/mkinitfs/mkinitfs.conf doesn't name, and this       │  
+  │     mkinitfs has no such feature: left as it is; the restored system may │  
+  │     not find its root                                                    │  
+  │                                                                          │  
+  │ At the next start, type the passphrase you chose for the disks.          │  
+  │                                                                          │  
+  │ The log is on the stick, in lovelace's folder.                           │  
+  │                                                                          │  
+  │ Remove the stick, then press Enter to restart into lovelace.             │  
+  │                                                                          │  
+  │        < Restart >    < Warnings >    < Shell >    < Power off >         │  
+  └──────────────────────────────────────────────────────────────────────────┘  
+                                                                                
+ Tab: buttons | Enter: press | s: shell | w: warnings                           
+
+bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb
+bbddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddbb
+bbddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddsb
+bbddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddsb
+bbddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddsb
+bbddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddsb
+bbddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddsb
+bbddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddsb
+bbddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddsb
+bbddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddsb
+bbddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddsb
+bbddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddsb
+bbddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddsb
+bbddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddsb
+bbddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddsb
+bbddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddsb
+bbddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddsb
+bbddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddsb
+bbddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddsb
+bbddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddsb
+bbdddddddddDDDDDDDDDDDddddddddddddddddddddddddddddddddddddddddddddddddddddddddsb
+bbddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddsb
+bbbssssssssssssssssssssssssssssssssssssssssssssssssssssssssssssssssssssssssssssb
+bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb
+
+D 0;1;7;30;47
+b 0;37;44
+d 0;30;47
+s 0;40
+ BackOtter rescue                                                           Done
+  +-------------------------- lovelace is restored --------------------------+  
+  |                                                                          |  
+  |   [x] Make partitions           [x] Set up RAID and encryption           |  
+  |   [x] Make filesystems          [x] Ready the filesystems                |  
+  |   [x] Copy your files back      [x] Make it bootable                     |  
+  |   [x] Finish                                       in 0 s                |  
+  |                                                                          |  
+  | There were 3 warnings (Warnings shows more):                             |  
+  |   - bko-holt: warning: the disk restored onto needs the mkinitfs feature |  
+  |     nvme, which /etc/mkinitfs/mkinitfs.conf doesn't name, and this       |  
+  |     mkinitfs has no such feature: left as it is; the restored system may |  
+  |     not find its root                                                    |  
+  |                                                                          |  
+  | At the next start, type the passphrase you chose for the disks.          |  
+  |                                                                          |  
+  | The log is on the stick, in lovelace's folder.                           |  
+  |                                                                          |  
+  | Remove the stick, then press Enter to restart into lovelace.             |  
+  |                                                                          |  
+  |        < Restart >    < Warnings >    < Shell >    < Power off >         |  
+  +--------------------------------------------------------------------------+  
+                                                                                
+ Tab: buttons | Enter: press | s: shell | w: warnings                           

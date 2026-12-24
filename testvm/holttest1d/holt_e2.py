@@ -5,8 +5,9 @@
                                                 step 0: the ELF shape (SYSROOT: the cross build's,
                                                 holt-cross.sh's cache, for the symbol versions)
   holt_e2.py api VM.json CROSS.json             step 1: `bko-holt --version --json`
-  holt_e2.py tests NATIVE_DIR CROSS_DIR [PLAT]   step 2: the test binaries' results, cross against native
-                                                (each DIR: tests.tsv NAME RC SECS, NAME.log)
+  holt_e2.py tests NATIVE_DIR CROSS_DIR PLATFORM   step 2: the test binaries' results, cross against native
+                                                (each DIR: tests.tsv NAME RC SECS, NAME.log), and
+                                                both against holt-e2-accepted.md
   holt_e2.py dumps PLATFORM VM_RECORDS CROSS_RECORDS GUEST...
                                                 step 3: two HoltTest runs' dumps, by judge.py
   holt_e2.py artifacts CARGO.json               the executables a cargo --message-format=json run made
@@ -16,6 +17,9 @@
                                                 SONAME and DT_NEEDED, sorted (not their addresses)
   holt_e2.py xonly FILE                         (holt-cross.sh, openbsd) mark FILE's code segment
                                                 execute-only, as OpenBSD's own lld links it
+  holt_e2.py unneeded FILE LIB                  (build-holt.sh, holt-cross.sh; illumos) exit 1 when
+                                                FILE's DT_NEEDED names a library LIB*, or FILE can't
+                                                be read (libgcc_s: libgcc is linked statically)
   holt_e2.py fetch DEST RUN GUEST...            (on the Mac) step 3's records: each GUEST's K of
                                                 HoltTest2 run RUN (or its rerun RUN-r2, when that
                                                 is the one that passed), report.txt and dumps/, from
@@ -40,9 +44,11 @@ pads (at least one per 4 KiB) or have none to speak of.
 
 Step 1 compares the two JSON documents, apart from the build fields (features,
 dump_schemas and platform, wherever they are) and generated (the time it was written).  Step 2:
-holt's tests assume Linux in places, so some fail on these systems whatever compiled them; it
-passes when every test that passes built natively (the guest's Rust, in the same guest) passes
-cross-built too, and every binary ran.  Step 3: for each GUEST, the newest K of each records directory
+holt's tests assume Linux in places, so some fail on these systems whatever compiled them:
+holt-e2-accepted.md, beside this file, names them for each system, with why.  It passes when every
+test that passes built natively (the guest's Rust, in the same guest) passes cross-built too, every
+binary ran, and no test fails that the list doesn't name.  A listed one that no longer fails, or is
+gone, is a note: take its line out.  Step 3: for each GUEST, the newest K of each records directory
 (RECORDS/RUN/GUEST/, the run's own) must hold report.txt with RESULT PASS, and judge.py
 must find the two runs' source dumps equal and the two restored dumps equal (its
 normalisation: what differs between two boots of one machine).
@@ -393,6 +399,49 @@ def parse_libtest(lines):
     return t, done
 
 
+# The failures step 2 accepts, by system, in groups with their reasons (its head says the form; a
+# .md, so that no cell's key takes it: classes.json's unmapped_ignore).
+ACCEPTED = os.path.join(os.path.dirname(os.path.abspath(__file__)), "holt-e2-accepted.md")
+TEST_PLATFORMS = {"freebsd", "netbsd", "openbsd", "dragonfly", "illumos"}
+GROUP = re.compile(r"^## ([a-z0-9-]+): ([a-z]+(?: [a-z]+)*)( \(suspected defect\))?$")
+
+
+def accepted(plat):
+    """{(binary, test): group} of the failures ACCEPTED accepts on PLAT, and its groups that are
+    suspected defects.  ValueError for a list not in its form: a failure is accepted by a line in a
+    group that says why, or it isn't."""
+    if plat not in TEST_PLATFORMS:
+        raise ValueError(f"no system {plat!r} in it")
+    acc, suspected, groups, on, why = {}, set(), set(), set(), False
+    with open(ACCEPTED, encoding="utf-8") as f:
+        for i, line in enumerate(f, 1):
+            m, w = GROUP.match(line.rstrip("\n")), line.split()
+            if m and m[1] not in groups and set(m[2].split()) <= TEST_PLATFORMS:
+                name, on, why = m[1], set(m[2].split()), False
+                groups.add(name)
+                if m[3]:
+                    suspected.add(name)
+            elif line.startswith("- ") and why and len(w) == 3 and (plat not in on or (w[1], w[2]) not in acc):
+                if plat in on:
+                    acc[w[1], w[2]] = name
+            elif line.startswith(("##", "- ")):
+                raise ValueError(f"line {i}: {line.strip()}")
+            elif on and w:
+                why = True
+    return acc, suspected
+
+
+def panic_of(d, b, t):
+    """Where test T of D/B.log panicked, and the first line it said: "src/x.rs:12:5: ..."."""
+    try:
+        with open(os.path.join(d, b + ".log"), errors="replace") as f:
+            said = f.read().partition(f"\n---- {t} stdout ----\n")[2].split("\n---- ", 1)[0]
+    except OSError:
+        said = ""
+    m = re.search(r" panicked at (\S+\n.*)", said)
+    return m[1].replace("\n", " ")[:300] if m else "no panic in its output"
+
+
 def test_results(d):
     """{binary: {test: ok|FAILED|ignored}}, {binary: rc} and the set of binaries whose run
     finished (libtest's "test result:" line) from D/tests.tsv (NAME RC SECS) and D/NAME.log
@@ -417,12 +466,19 @@ def test_results(d):
     return res, rcs, done
 
 
-def cmd_tests(native, cross, plat=""):
-    """Step 2: holt's tests, cross-built, against the same tests built natively in the same guest
-    (holt's tests assume Linux in places, so some fail on these systems whatever builds them): every
-    test that passes natively must pass cross-built, every binary must run to its end on both
+def cmd_tests(native, cross, plat):
+    """Step 2: holt's tests, cross-built, against the same tests built natively in the same guest:
+    every test that passes natively must pass cross-built, every binary must run to its end on both
     sides (a run cut short, the guest lost under it, holds only some of its tests), and every
-    test the native build has the cross build has."""
+    test the native build has the cross build has.  A test that fails on either side must be one
+    ACCEPTED names for PLAT (holt's tests assume Linux in places, so some fail on these systems
+    whatever builds them)."""
+    ls = os.path.basename(ACCEPTED)
+    try:
+        acc, suspected = accepted(plat)
+    except (OSError, ValueError) as e:
+        print(f"E2 step 2 {plat}: FAIL ({ls}: {e})")
+        return 1
     n, nrc, ndone = test_results(native)
     x, xrc, xdone = test_results(cross)
     if not x or not n:
@@ -434,7 +490,7 @@ def cmd_tests(native, cross, plat=""):
             why = ""
         print(f"E2 step 2 {plat}: FAIL (no test results: {side}" + (f"; {why}" if why else "") + ")")
         return 1
-    bad, both, tot = [], 0, 0
+    bad, known, tot = [], [], 0
     for b in sorted(set(n) | set(x)):
         nt, xt = n.get(b), x.get(b)
         if xt is None:
@@ -443,13 +499,13 @@ def cmd_tests(native, cross, plat=""):
             continue
         if nt is None:
             print(f"note {b}: no native one (cross: {sum(v == 'ok' for v in xt.values())} ok)")
-            continue
+            nt = {}
         if not xt and xrc.get(b) != "0":
             bad.append(b)
             print(f"DIFF {b}: the cross-built binary ran no test (exit {xrc.get(b)})")
             continue
-        cut = [f"{w} (exit {rc.get(b)})" for w, done, rc in (("native", ndone, nrc), ("cross-built", xdone, xrc))
-               if b not in done]
+        cut = [f"{w} (exit {rc[b]})" for w, done, rc in (("native", ndone, nrc), ("cross-built", xdone, xrc))
+               if b in rc and b not in done]
         if cut:   # (exit 255: ssh's own, the guest lost; 124: T ran out)
             bad.append(b)
             print(f"DIFF {b}: the {' and '.join(cut)} run didn't finish; native {len(nt)} results, cross {len(xt)}")
@@ -457,16 +513,32 @@ def cmd_tests(native, cross, plat=""):
         worse = sorted(t for t, v in nt.items() if v == "ok" and xt.get(t) != "ok")
         nf = sorted(t for t, v in nt.items() if v == "FAILED")
         tot += len(nt)
-        both += sum(1 for t in nf if xt.get(t) == "FAILED")
         better = sorted(t for t in nf if xt.get(t) == "ok")
         for t in worse:
             print(f"DIFF {b} {t}: ok natively, {xt.get(t, 'missing')} cross-built")
         bad += [f"{b} {t}" for t in worse]
+        for t in sorted({t for r in (nt, xt) for t, v in r.items() if v == "FAILED"} - set(worse)):
+            if (b, t) in acc:
+                known.append(acc[b, t])
+                continue
+            on = [(w, d) for w, d, r in (("natively", native, nt), ("cross-built", cross, xt)) if r.get(t) == "FAILED"]
+            print(f"DIFF {b} {t}: FAILED {' and '.join(w for w, _ in on)}, not in {ls}: {panic_of(on[0][1], b, t)}")
+            bad.append(f"{b} {t}")
+        for t, g in sorted((t, g) for (ab, t), g in acc.items() if ab == b):
+            r = {nt.get(t), xt.get(t)}
+            if "FAILED" not in r:
+                says = "passes" if "ok" in r else "is ignored" if "ignored" in r else "isn't there"
+                print(f"note {b} {t}: {says}; {ls} lists it ({g})")
+        if b not in n:
+            continue
         print(f"{'same' if not worse else 'DIFF'} {b}: native {sum(v == 'ok' for v in nt.values())} ok "
               f"{len(nf)} failed, cross {sum(v == 'ok' for v in xt.values())} ok "
               f"{sum(v == 'FAILED' for v in xt.values())} failed" + (f"; ok cross-built only: {better}" if better else ""))
+    for b in sorted({b for b, _ in acc} - set(n) - set(x)):
+        print(f"note {b}: no such test binary; {ls} lists tests of it")
+    defects = sum(g in suspected for g in known)
     print(f"E2 step 2 {plat}: " + ("PASS" if not bad else f"FAIL ({len(bad)}: {', '.join(bad[:8])})")
-          + f", {tot} tests; {both} fail natively too (holt's tests that assume Linux)")
+          + f", {tot} tests; {len(known)} accepted failures ({ls})" + (f", {defects} of them suspected defects" if defects else ""))
     return 0 if not bad else 1
 
 
@@ -622,6 +694,19 @@ def cmd_xonly(path):
     return 0
 
 
+def cmd_unneeded(path, lib):
+    """Exit 0 when FILE's DT_NEEDED names no library starting LIB (none: no dynamic section); 1 when
+    one does, or FILE can't be read as an ELF file: a build refused either way."""
+    try:
+        need = shape(path)["needed"] or []
+    except (OSError, ValueError, LookupError, struct.error) as e:
+        print(f"unneeded {path}: can't read its DT_NEEDED: {e!r}")
+        return 1
+    bad = [n for n in need if n.startswith(lib)]
+    print(f"unneeded {path}: " + (f"DT_NEEDED names {', '.join(bad)}" if bad else f"no {lib}"))
+    return 1 if bad else 0
+
+
 def cmd_artifacts(path):
     """cargo's --message-format=json: NAME<TAB>TEST<TAB>PATH for each executable it made (NAME: the
     target's kind and name, lib-bko_holt, test-cli, bin-bko-holt; TEST 1 for a test binary)."""
@@ -648,12 +733,14 @@ def main(argv):
         return cmd_elf(*argv[1:])
     if len(argv) in (3, 4) and argv[0] == "api":
         return cmd_api(argv[1], argv[2], *(argv[3:]))
-    if len(argv) in (3, 4) and argv[0] == "tests":
-        return cmd_tests(argv[1], argv[2], *(argv[3:]))
+    if len(argv) == 4 and argv[0] == "tests":
+        return cmd_tests(argv[1], argv[2], argv[3])
     if len(argv) == 2 and argv[0] == "linkface":
         return cmd_linkface(argv[1])
     if len(argv) == 2 and argv[0] == "xonly":
         return cmd_xonly(argv[1])
+    if len(argv) == 3 and argv[0] == "unneeded":
+        return cmd_unneeded(argv[1], argv[2])
     if len(argv) == 2 and argv[0] == "artifacts":
         return cmd_artifacts(argv[1])
     if len(argv) >= 4 and argv[0] == "fetch":

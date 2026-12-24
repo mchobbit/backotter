@@ -146,6 +146,22 @@ HTML plan above for the Linux stick's graphical UI:
 - **Order:** it waits until bko-rescue works; the user will say when to
   start it.  Meanwhile `--ui=pipe`'s protocol is kept fit for the GUI.
 
+#### The hand-off from the splash (2026-12-20)
+
+Branch `plymouth`; not a decision of the user's, a rule for whoever builds
+the cage entry.  The Linux screen
+entries now boot quiet behind a Plymouth splash in the GUI's own
+background colour (#1F2937).  The cage entry should take over from it the
+way GDM does.  Its unit conflicts with `plymouth-quit.service` and falls
+back to it on failure.  It runs `plymouth deactivate` before cage starts,
+because cage needs DRM master on the simpledrm card.  Once the first frame
+is up it runs `plymouth quit --retain-splash`, with a 20 s timeout.  The
+splash then goes straight into the GUI, with no text console in between.
+docs/design/plymouth.md, "Hand-off to the GUI (later, not built here)",
+has the unit's lines.  On a splash entry a native driver may already have
+replaced simpledrm by then (plymouth.md, OQ19).  "Safe graphics only"
+above is the GUI's own rule and is unchanged.
+
 #### bko-rescue-gui: the pipe protocol and the skin (2026-12-19)
 
 Status: spec for the first slice, started at the user's word 2026-12-19
@@ -386,8 +402,8 @@ file; controls shown as `?`), and offers:
 - **Text console**: the GUI exits 21.
 
 The launcher (RT13) acts on 20 and 21; the GUI itself runs no system
-command.  It exits 1 on its own failure (QML that won't load, PySide6
-missing) and 0 when its window is closed in development.
+command.  It exits 1 on its own failure (QML that won't load, no Qt
+binding) and 0 when its window is closed in development.
 
 **Quitting.**  The GUI sends `quit`, closes bko-rescue's stdin, waits 10 s,
 then sends SIGTERM to its child's pid (and only that pid), and SIGKILL 50 s
@@ -442,7 +458,8 @@ then bko-rescue is busy (a scan, a bko-holt call) and the GUI shows
 - **`main.rs`**: `--ui tui|pipe` (default `tui`).  `pipe` with `--plain`,
   `--lines`, `--colour` or any mode but the app is a usage error.
   `--ui=pipe` is Linux only for now (elsewhere: "--ui=pipe: Linux only for
-  now"); macOS builds and takes it for development.  A USAGE line, and
+  now"); macOS builds and takes it for development, and FreeBSD for the
+  BSD port's tests (rescue-gui/bsd-test.sh, 2026-12-20).  A USAGE line, and
   cases in the options tests.
 - **`pipe/run.rs`** (built there, not in app/mod.rs, so the terminal's
   path is untouched): `run_pipe(opts) -> i32` repeats `run`'s few lines
@@ -481,7 +498,8 @@ Tests, all `cargo test`, no crates:
   with a peer giving the same replies asks the same `(kind, title)` list.
 - The real fds: `FdWire` on a socket pair (data, a timeout within its
   wait, a write, EOF, a failed write); and `rescue/tests/pipe_binary.rs`,
-  the binary with `--ui=pipe` on testvm/rescue's fakes (Linux and macOS):
+  the binary with `--ui=pipe` on testvm/rescue's fakes (Linux, macOS and
+  FreeBSD):
   another version is bye `version` and exit 3, a closed stdin bye `quit`
   129 with the session's files already gone when it is read, SIGTERM to
   its own pid bye `signal` 143, `quit` 0, and every stdout line a JSON
@@ -498,6 +516,7 @@ Tests, all `cargo test`, no crates:
 rescue-gui/
   README.md            what it is, how to run and test it
   requirements.txt     PySide6-Essentials, pinned with its hashes
+  requirements-pyqt6.txt  PyQt6 instead, pinned, for check.sh's second binding
   check.sh             every test below, on a farm host
   flow-test.sh         from the Mac: bko-rescue built on a farm host, then check.sh's steps there
   bko_rescue_gui/
@@ -506,6 +525,7 @@ rescue-gui/
     protocol.py        framing, hello, decode and encode, caps, redaction (no Qt)
     child.py           bko-rescue as a QProcess: start, restart, stderr ring, quit
     bridge.py          the QObject QML sees: the dialog, answer(), press(), moved()
+    qtcompat.py        the Qt binding, PySide6 or PyQt6: every Qt name comes from here
     qml/
       qmldir  Main.qml  Theme.qml (singleton)  Frame.qml  ButtonRow.qml
       BkoButton.qml  BkoField.qml  ListBox.qml  PText.qml (a Text, PlainText)
@@ -517,11 +537,29 @@ rescue-gui/
       ShellNotice.qml  Working.qml  Fatal.qml
   tests/
     test_protocol.py   test_dialogs.py   test_real_rescue.py   shots.py
-    fake_rescue.py     harness.py        samples.jsonl
+    fake_rescue.py     harness.py        samples.jsonl         shotdiff.py
 ```
 
-- Python 3.11 or newer, stdlib only besides PySide6.  `protocol.py` has
-  no Qt, so its tests run anywhere.
+- Python 3.11 or newer, stdlib only besides a Qt binding.  `protocol.py`
+  has no Qt, so its tests run anywhere.
+- **The Qt binding** (2026-12-20, Approach A of the BSD port study):
+  PySide6 or PyQt6, through `qtcompat.py` only; a test fails if any
+  other file imports either.  `BKO_QT_BINDING=pyside6|pyqt6` forces one;
+  otherwise PySide6 if it imports, else PyQt6.  The Linux stick and
+  FreeBSD use PySide6; OpenBSD 8.0 packages both (pyside6 6.11.2,
+  py3-qt6 6.11.0), NetBSD only PyQt6 (PySide6 is in pkgsrc-wip only;
+  the port study, gui-ports/report.md).
+  `qtcompat` exports PySide6's names (Signal, Slot, Property for PyQt6's
+  pyqtSignal, pyqtSlot, pyqtProperty) and smooths what differs: an
+  exception in a slot is printed and the loop goes on in both (PyQt6
+  aborts under Python's own `sys.excepthook`; `uniform_exceptions()`,
+  which main.py calls, installs one that prints); `image_bytes()` reads a
+  QImage under both (PyQt6's `constBits()` has no size); QTest loads on
+  first use.  QQuickItem has no `boundingRect()` in PyQt6, so code uses
+  `width()` and `height()`.  Scoped enums, `exec()`, QProcess's
+  QByteArray, a QJSValue for a JS object passed as `"QVariant"` and
+  dicts or lists returned through `"QVariant"` properties behave the same.
+  `--debug` prints the binding and Qt versions first.
 - `main.py`: `bko-rescue-gui [--rescue PATH] [--size WxH] [--debug] [--
   ARGS]`, ARGS passed to bko-rescue after `--ui=pipe`.  It sets
   `QT_QUICK_BACKEND=software` when unset, and uses QtQuick.Controls'
@@ -550,7 +588,14 @@ Every pair passes WCAG AA for its text size.
 
 - **Fonts**: Noto Sans (fonts-noto-core; Latin, Greek and Cyrillic, all
   `Clean` lets through), DejaVu Sans as the fallback; Noto Sans Mono,
-  then DejaVu Sans Mono.  Body 15 px at 768 rows, titles 22 px.
+  then DejaVu Sans Mono.  Body 15 px at 768 rows, titles 22 px.  At
+  startup, before the QML loads, the skin looks Theme.qml's families up
+  in QFontDatabase (`fonts.py`); one that is missing gets one warning on
+  stderr and a QFont substitution to its fallback (DejaVu, then
+  Liberation, then GNU FreeFont, then the platform's general or fixed
+  font, then any fixed-pitch family for the mono, then the first family
+  there is), since without it every glyph can be a box with every test
+  passing.  `test_dialogs.Fonts` fails where the tests run without them.
 - **Monospace where the TUI lines things up with spaces**: list items,
   Cycle labels, Review rows, the view, and any paragraph of `text` whose
   lines hold a run of three spaces after a character, or two after one
@@ -596,10 +641,13 @@ All on a Linux farm host picked with `testvm/pick-host --reserve D M`,
 never with system Python packages:
 
 - Copy: rsync the worktree (no `target/`, no venvs) to
-  `~/backotter-work/rescue-gui-wt` on the host.
+  `~/backotter-work/rescue-gui-wt` on the host; `flow-test.sh` and
+  `bsd-test.sh` each use a copy of their own run's,
+  `rescue-gui-wt-TAG` and `rescue-gui-bsd-wt-TAG`, deleted at the end.
 - Venv: `~/backotter-work/rescue-gui-venv`, made with `python3 -m venv`,
-  then `pip install --require-hashes -r rescue-gui/requirements.txt`.
-  Kept between runs; a row in `testvm/janitor-rules.tsv` covers it.  The
+  then `pip install --require-hashes -r rescue-gui/requirements.txt`; for
+  PyQt6, `rescue-gui-venv-pyqt6` from `requirements-pyqt6.txt`.
+  Kept between runs; rows in `testvm/janitor-rules.tsv` cover them.  The
   wheel needs a few system libraries (EGL, xkbcommon, fontconfig);
   `check.sh` names any missing, and installing one on a farm host is the
   user's OK (`apt-get install -y`).
@@ -608,7 +656,12 @@ never with system Python packages:
   bko-rescue's own tests do.
 - Headless: `QT_QPA_PLATFORM=offscreen`, `QT_QUICK_BACKEND=software`.
 
-`rescue-gui/check.sh` runs, in order, all with stdlib `unittest`:
+`rescue-gui/check.sh` runs, in order, all with stdlib `unittest`, under
+one binding (`BKO_QT_BINDING`, default pyside6; `VENV` defaults to that
+binding's venv), its first line the binding, the Qt and the Python it
+used.  Both bindings pass every step; `tests/shotdiff.py A B` compares
+two runs' shots pixel by pixel (PySide6 and PyQt6 give identical PNGs on
+one host).  An exception in a slot fails the step under both.
 
 1. **Protocol** (`test_protocol.py`, no Qt): every line of
    `rescue/tests/pipe-samples.jsonl` decodes; answers encode to the
@@ -627,7 +680,9 @@ never with system Python packages:
    shows the fatal screen and Restart starts a new one, at once or once a
    stopping child has ended; Reboot (`b` or a click) only asks, and only
    its confirm calls the hook, Cancel and Esc going back; a password
-   field is empty after OK, and a paste past 1024 bytes is cut there.
+   field is empty after OK, and a paste past 1024 bytes is cut there;
+   `main()` in its own process exits 20, 21 and 0 for Reboot, Text
+   console and a closed window, its child having had `quit`.
 3. **Screenshots** (`shots.py`): each sample at 1024x768, 800x600 and
    1920x1080, as PNGs with an `index.html`, from the fake peer only (a
    real run's Words would be in them, so main.py has no such option).
@@ -655,6 +710,8 @@ The cargo tests run first, on the same host, as the rescue tests do.
 
 - The boot entry, the launcher, cage, and the image layer with Python,
   PySide6 and the fonts: they wait for RT13 (bko-rescue as the console).
+  The entry's hand-off from the splash is "The hand-off from the splash",
+  above.
 - Translations, and the network UI.
 - Any change to the TUI or plain mode, and any restore logic in the GUI.
 - `--demo --ui=pipe`: later, if cheap.
@@ -966,8 +1023,13 @@ On Linux that takes a unit of its own (`systemd-run`), because tty1's console
 runs inside `getty@tty1`, and systemd kills everything in that unit's control
 group when the unit stops.  Elsewhere it's a new session.  If the UI crashes,
 the console restarts it, it finds `load` still running, and it carries on
-following.  So that this file stays small, `progress` events come at most once
-a second, and load's JSON writer ignores write errors as its log does.
+following.  Where a restore is several runs of `load` (Go on, Start again),
+the ones to come went with the old `bko-rescue`: the new one says the restore
+isn't over, and goes on from the first screen.  While the `bko-rescue` that
+started the restore is still open, another one only looks on: it wipes none of
+its files, and restarts nothing.  So that this file stays small, `progress`
+events come at most once a second, and load's JSON writer ignores write errors
+as its log does.
 
 A shell is always one key away on the first screen (and from the failure
 screen), for administrators who'd rather type `bko-holt load` themselves.

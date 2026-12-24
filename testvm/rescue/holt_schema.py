@@ -291,7 +291,10 @@ STATUS = header(
     exit=INT, target=STR,
     stages=List(Obj({"name": Enum(*STAGES), "state": Enum(*STATES), "why": STR})),
     next=Or(Enum(*STAGES), NULL), all_done=BOOL,
-    marks=Obj({"partitioned": List(STR), "restore_started": BOOL, "restore_complete": BOOL, "boot": BOOL}),
+    # snapshot: the one this session's copy there is of (older recordings
+    # have none).
+    marks=Obj({"partitioned": List(STR), "restore_started": BOOL, "restore_complete": BOOL, "boot": BOOL,
+               "snapshot": Opt(S_)}),
     targets=List(Obj({"source": STR, "node": STR, "ours": BOOL, "same_identity": BOOL, "recorded": BOOL,
                       "resumable": Opt(BOOL)})),
     temporary_keys=List(Obj({"name": STR, "kept": BOOL})),
@@ -459,6 +462,10 @@ EVENTS = {
     "keys_done": Obj({"stage": Const("boot"), "n": INT}),
     "failed": Obj({"stage": S_, "n": I_, "code": Enum(*FAILURE_CODES), "program": S_, "argv": Or(NULL, List(STR)),
                    "status": I_, "signal": I_, "text": STR, "tail": List(STR), "log": S_}),
+    # RT14 (Haiku only): a committed run came to a stage after partition in
+    # the boot partition ran in; NEXT is the stage it would have run.  Never
+    # inside a stage, and the run ends right after it, exit 6.
+    "restart_needed": Obj({"stage": Const("partition"), "next": Enum(*STAGES), "why": STR}),
     "end": Obj({"exit": INT, "stopped": BOOL, "secs": NUM}),
 }
 
@@ -600,6 +607,7 @@ def check_stream(lines, where):
     commit = None       # start's
     done_n = None       # the n of the last cmd_done, while nothing came after it
     keys_done = False
+    restart = False     # a restart_needed came, so end, exit 6, must follow it
     for i, (n, e) in enumerate(evs):
         at = "%s:%d" % (where, n)
         if not isinstance(e, dict) or not isinstance(e.get("event"), str):
@@ -609,6 +617,8 @@ def check_stream(lines, where):
         if ended:
             errs.append("%s: %s after end" % (at, name))
             continue
+        if restart and name != "end":
+            errs.append("%s: %s after restart_needed, not end" % (at, name))
         if i == 0 and name != "start":
             errs.append("%s: %s first, not start" % (at, name))
         t = EVENTS.get(name)
@@ -669,7 +679,23 @@ def check_stream(lines, where):
             continue
         if name == "stopping":
             continue
+        if name == "restart_needed":
+            nx = e["next"]
+            if open_stage is not None or pending is not None:
+                errs.append("%s: restart_needed while %s is still going" % (at, open_stage))
+            if problems:
+                errs.append("%s: restart_needed after problems, when nothing runs" % at)
+            if commit is False:
+                errs.append("%s: restart_needed in a run that doesn't commit" % at)
+            if nx == "partition" or (stages is not None and nx not in stages) or nx in seen:
+                errs.append("%s: restart_needed names next %s, not a stage after partition the run has yet to run" % (at, json.dumps(nx)))
+            restart = True
+            continue
         if name == "end":
+            if restart and e["exit"] != 6:
+                errs.append("%s: end %d after restart_needed, not 6" % (at, e["exit"]))
+            if e["exit"] == 6 and not restart:
+                errs.append("%s: exit 6, but no restart_needed" % at)
             if pending is not None:
                 errs.append("%s: end with command %d of %s still running" % (at, pending, open_stage))
             if problems and e["exit"] != 4:

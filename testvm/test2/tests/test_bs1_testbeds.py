@@ -17,11 +17,15 @@ import shutil
 import signal
 import stat
 import subprocess
+import sys
 import tarfile
 import tempfile
 import time
 import unittest
 from pathlib import Path
+
+sys.path.insert(0, str(Path(__file__).resolve().parent))
+import shtools  # noqa: E402
 
 if os.geteuid() == 0:
     raise unittest.SkipTest("BackShot1's tests don't run as root")
@@ -55,6 +59,11 @@ case "$*" in *IdentitiesOnly*) ;; *) login=old ;; esac
 [ $login = $takes ] || { echo "$who: Permission denied" >&2; exit 255; }
 case $l in
 *'|| exit 96') echo "$who check" >>"$T/log"; SERIALS=$M/serials sh -c "$l"; exit ;;
+# drive_check's: the drive's files match, or with T/drive-check-real, the
+# script for real against T/drive (T/drop_caches the kernel's).
+*'sh -s -- drive-check') echo "$who drivecheck" >>"$T/log"
+    if [ -e "$T/drive-check-real" ]; then sed "s#/proc/sys/vm/drop_caches#$T/drop_caches#g" | PATH=$T/drivebin:$PATH sh -s; exit; fi
+    cat >/dev/null; echo "DRIVE-CHECK OK 1"; exit 0 ;;
 true) exit 0 ;;
 # stage's, with T/stage-for-real: the drive's directory, and what it runs there.
 *'; echo "$d"') [ ! -e "$T/stage-for-real" ] || echo "$T/drive" ;;
@@ -119,6 +128,7 @@ class Case(unittest.TestCase):
         exe(self.t / "bin/scp", '#!/bin/sh\necho "scp" >>"$T/log"\n')
         exe(self.t / "bin/sleep", '#!/bin/sh\n[ ! -x "$T/on-sleep" ] || "$T/on-sleep"\nexit 0\n')
         exe(self.t / "bin/ping", "#!/bin/sh\nexit 1\n")
+        shtools.short_sweep(self.t / "bin")
         exe(self.t / "bin/arp", '#!/bin/sh\ncat "$T/arp" 2>/dev/null\n')
         exe(self.t / "bin/lsblk", '#!/bin/sh\n[ "$*" = "-dno SERIAL" ] || exit 2\ncat "$SERIALS"\n')
         # FreeBSD's, and the stick's mdo.
@@ -1385,6 +1395,42 @@ class Saved(Case):
         self.assertEqual(self.files(self.copy), self.want)
         (self.copy / "run.log").write_text("changed")
         self.assertEqual(self.go("save-run", RUN)[0].returncode, 1)
+
+    def test_save_run_keeps_what_the_strict_comparison_found(self):
+        """Of a restore, its strict.txt alone; over a copy made before the
+        restore too, and the drive never gets it back."""
+        one, two = "restores/20261219-100000/strict.txt", "restores/20261220-100000/strict.txt"
+        self.phase1()
+        self.assertEqual(self.files(self.copy), self.want)
+        want = dict(self.want)
+        for f in (one, two):
+            (self.run_ / f).parent.mkdir()
+            (self.run_ / f).write_text(f"{f}\n")
+            (self.run_ / f).with_name("restore.log").write_text("not this\n")
+            want[f] = f"{f}\n"
+            with self.subTest(over_a_copy=f):
+                r, _ = self.go("save-run", RUN)
+                self.assertEqual(r.returncode, 0, r.stderr)
+                self.assertIn(f"backshot1: {f} added to {RUN}'s record\n", r.stderr)
+                self.assertEqual(self.files(self.copy), want)
+                self.private(self.saved)
+        r, _ = self.go("save-run", RUN)
+        self.assertEqual((r.returncode, "added to" in r.stderr), (0, False), r.stderr)
+        self.assertEqual([p.name for p in self.saved.iterdir()], [RUN])
+        shutil.rmtree(self.saved)
+        r, _ = self.go("save-run", RUN)
+        self.assertEqual(r.returncode, 0, r.stderr)
+        self.assertEqual(self.files(self.copy), want)
+        self.private(self.saved)
+        shutil.rmtree(self.run_)
+        r, _ = self.go("put-run", RUN)
+        self.assertEqual(r.returncode, 0, r.stderr)
+        self.assertEqual(self.files(self.run_), self.want)
+        self.assertFalse((self.run_ / "restores").exists())
+        # The copy is still the same as the run put back.
+        r, _ = self.go("save-run", RUN)
+        self.assertEqual(r.returncode, 0, r.stderr)
+        self.assertEqual(self.files(self.copy), want)
 
     def test_put_run(self):
         self.phase1()

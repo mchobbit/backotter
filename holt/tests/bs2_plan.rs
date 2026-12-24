@@ -27,6 +27,8 @@
 //! as a no-op without `BS2_PLAN_JOBS`.
 
 mod common;
+#[path = "common/skip.rs"]
+mod skip;
 
 use bko_holt::json::{self, Value};
 use std::collections::BTreeMap;
@@ -130,6 +132,7 @@ fn one(line: &str) -> Value {
 #[test]
 fn bs2_plan_jobs() {
     let Ok(jobs) = std::env::var("BS2_PLAN_JOBS") else {
+        skip::skip("BS2_PLAN_JOBS isn't set: no jobs to plan");
         return;
     };
     let out_path = std::env::var("BS2_PLAN_OUT").unwrap_or_else(|_| format!("{jobs}.out"));

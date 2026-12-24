@@ -260,6 +260,12 @@ pub fn rawlist_parse(text: &str) -> String {
     crate::load::rawlist::og2_listing_parse(text)
 }
 
+/// load/rewrite.rs's `Raw`: whether B, read as text and written back
+/// unedited, is B again (true too when it refuses B).
+pub fn rewrite_raw_keeps(b: &[u8]) -> bool {
+    crate::load::rewrite::og2_raw_keeps(b)
+}
+
 /// boot/ugrd.rs's config.toml `cryptsetup` reader (`ugrd` is private to
 /// boot, so the shim sits in boot.rs).
 pub fn ugrd_cryptsetup(text: &str) -> String {

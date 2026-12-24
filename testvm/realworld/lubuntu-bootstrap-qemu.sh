@@ -78,7 +78,25 @@
 # hold the install.  ADD_SSH_KEY=FILE is stick/add-ssh-key.sh, where it
 # isn't ../../stick's.
 #
-# Prints PASS and exits 0 if all of that held.  Not run yet (2026-12-11).
+# LUBUNTU_GUEST=NAME, for testvm/make-lubuntu.sh (a rehearsal never sets
+# it), installs the test guest NAME: the rescue boot as above, its checks
+# made, with the host name NAME, a 32 GiB virtio disk (vda, the same
+# serial: the farm's bus, so the installer's two SSD tests, the mount
+# module's and the fstab module's, both read vda's rotational flag) and
+# OVMF without Secure Boot (vm-run --no-secure-boot's firmware, on the same
+# variable store: grub-install's efibootmgr put the ubuntu entry first in
+# its BootOrder, as for kubuntu2604, so the shell this firmware has comes
+# after it); then the lubuntu boot alone (the disk only, from NVRAM, the
+# passphrase typed), its checks made (the fstab and /tmp ones as the modules
+# decide for vda), and, in BackShot1's adopt's place, the script
+# LUBUNTU_GUEST_SETUP=FILE run as root on it (bash -s, its output in
+# WORK_DIR/guest-setup.log), which makes the later boots ask for the
+# passphrase on the serial console.  No drive or nodrive boot.  Prints
+# INSTALLED in PASS's place; WORK_DIR/keys (id_ed25519, disk-passphrase),
+# WORK_DIR/vars.fd and DISK_DIR/internal.qcow2 are then the guest's.
+#
+# Prints PASS and exits 0 if all of that held.  Passed on 2026-12-11
+# (docs/design/lubuntu.md).
 
 # shellcheck disable=SC2016,SC2029  # strings expanded on the guest, by design
 set -euo pipefail
@@ -89,7 +107,13 @@ PORT=${4:-2999}                  # a default no other bootstrap rehearsal uses (
 HERE=$(cd "$(dirname "$0")" && pwd)
 OVMF=/usr/share/OVMF
 SERIAL=BKOLUBTEST HOST=lubtest
+GUEST=${LUBUNTU_GUEST:-}        # a guest's install (above)
 TDEV=nvme0n1 SIZE=40G           # the target disk
+if [[ -n $GUEST ]]; then
+    [[ -n ${LUBUNTU_GUEST_SETUP:-} && -s $LUBUNTU_GUEST_SETUP ]] ||
+        { echo "lubuntu-bootstrap-qemu: LUBUNTU_GUEST needs LUBUNTU_GUEST_SETUP, the guest's setup script" >&2; exit 2; }
+    HOST=$GUEST TDEV=vda SIZE=32G
+fi
 BIG=mybig512                   # bs1.conf's BACKUP_LABEL, as the A100's was
 B=/mnt/bs1-backup               # where the stick has it, as backshot1's $DRIVE
 P=$B/backshot1/lubuntu
@@ -162,10 +186,14 @@ vm() {      # vm NAME [rescue|drive]: starts QEMU in the background
     local d=(-drive "if=none,id=internal,format=qcow2,file=$INTERNAL" -device "nvme,drive=internal,serial=$SERIAL")
     local big=(-drive "if=none,id=big,format=raw,file=$W/$BIG.raw" -device "usb-storage,bus=usb.0,drive=big,serial=BKOMYBIG512")
     # Secure Boot's firmware with an empty store (off, but supported, as on
-    # the A100).
+    # the A100); a guest's: vm-run --no-secure-boot's.
     # shellcheck disable=SC2054  # QEMU's own commas
     local fw=(-machine q35,smm=on -global driver=cfi.pflash01,property=secure,value=on
               -drive "if=pflash,format=raw,unit=0,readonly=on,file=$OVMF/OVMF_CODE_4M.secboot.fd")
+    if [[ -n $GUEST ]]; then
+        d=(-drive "if=none,id=internal,format=qcow2,file=$INTERNAL" -device "virtio-blk-pci,drive=internal,serial=$SERIAL")
+        fw=(-machine q35 -drive "if=pflash,format=raw,unit=0,readonly=on,file=$OVMF/OVMF_CODE_4M.fd")
+    fi
     case ${2:-} in
     rescue) d+=(-drive "if=none,id=stick,format=qcow2,file=$W/stick.qcow2" -device "usb-storage,bus=usb.0,drive=stick,bootindex=1" "${big[@]}") ;;
     drive) d+=("${big[@]}") ;;
@@ -369,8 +397,13 @@ booted() {
 
 if ((${#fails[@]} == 0)); then
     t0=$SECONDS
-    echo "== lubuntu: the disk and $BIG, from NVRAM, the passphrase typed"
-    vm lubuntu drive
+    if [[ -n $GUEST ]]; then
+        echo "== lubuntu: the guest's disk alone, from NVRAM, the passphrase typed"
+        vm lubuntu
+    else
+        echo "== lubuntu: the disk and $BIG, from NVRAM, the passphrase typed"
+        vm lubuntu drive
+    fi
     typer lubuntu 30 45 60 80 100 130 160 200 240
     if wait_ssh root 500; then
         typer_stop
@@ -395,11 +428,28 @@ if ((${#fails[@]} == 0)); then
             on root 'b=$(findmnt -no SOURCE /boot); test "$(findmnt -no FSTYPE /boot)" = ext4 &&
                      test "$(lsblk -no LABEL "$b")" = lubuntu_boot && test "$(lsblk -no PARTLABEL "$b")" = lubuntu_boot &&
                      test "$(findmnt -no FSTYPE /boot/efi)" = vfat && test "$(findmnt -no FSTYPE /tmp)" = tmpfs'
+        if [[ -z $GUEST ]]; then
         check "fstab has the mount module's options on an NVMe (no discard), / check 1, the swap file, /tmp" \
             on root 'grep -qE "^/dev/mapper/luks-\S+ +/ +ext4 +defaults +0 1$" /etc/fstab &&
                      grep -qE "^UUID=\S+ +/boot +ext4 +defaults +0 2$" /etc/fstab &&
                      grep -qE "^/swapfile +swap +swap +defaults +0 0$" /etc/fstab &&
                      grep -qE "^tmpfs +/tmp +tmpfs +defaults,noatime,mode=1777 +0 0$" /etc/fstab && ! grep -q discard /etc/fstab'
+        else
+        # vda: both modules read vda's own flag (no NVMe slip): an SSD's
+        # options (/ and /boot discard; the ESP defaults, which has no SSD
+        # options) and fstab's /tmp tmpfs line, or a hard disk's (defaults)
+        # and no /tmp line.  /tmp is a tmpfs either way (checked above):
+        # without the line, Ubuntu 26.04's systemd mounts one (tmp.mount).
+        rot=$(on root "cat /sys/block/$TDEV/queue/rotational" || true)
+        if [[ $rot == 0 ]]; then gro=discard gtmp=1; else gro=defaults gtmp=0; fi
+        check "fstab has the mount module's options for $TDEV (rotational $rot): / and /boot $gro, / check 1, the swap file, $gtmp /tmp line" \
+            on root "grep -qE '^/dev/mapper/luks-\S+ +/ +ext4 +$gro +0 1\$' /etc/fstab &&
+                     grep -qE '^UUID=\S+ +/boot +ext4 +$gro +0 2\$' /etc/fstab &&
+                     grep -qE '^UUID=\S+ +/boot/efi +vfat +defaults +0 2\$' /etc/fstab &&
+                     grep -qE '^/swapfile +swap +swap +defaults +0 0\$' /etc/fstab &&
+                     test \"\$(grep -cE '^tmpfs +/tmp +tmpfs +defaults,noatime,mode=1777 +0 0\$' /etc/fstab)\" = $gtmp &&
+                     test \"\$(grep -c '^tmpfs ' /etc/fstab)\" = $gtmp"
+        fi
         check "/swapfile is the swap, 512 MiB, mode 600" \
             on root 'test "$(swapon --show=NAME,TYPE --noheadings --raw)" = "/swapfile file" &&
                      test "$(stat -c %s /swapfile)" = 536870912 && test "$(stat -c %a /swapfile)" = 600'
@@ -429,9 +479,21 @@ if ((${#fails[@]} == 0)); then
         check "the passphrase is in no file of /etc, /root or /boot" no_leak /etc /root /boot
         cur=$(on root "efibootmgr | sed -n 's/^BootCurrent: //p'")
         check "the firmware booted Boot$cur, \\EFI\\ubuntu\\shimx64.efi" sh -c "grep -E '^Boot$cur' '$W/lubuntu-facts.txt' | grep -qi 'EFI.ubuntu.shimx64.efi'"
-        echo "== lubuntu: BackShot1's bs1-adopt, twice"
-        adopt lubuntu
-        on root "umount $B" || true
+        if [[ -n $GUEST ]]; then
+            echo "== $GUEST: the guest's setup (guest-setup.log)"
+            if ((${#fails[@]} == 0)); then
+                set +e
+                ON_TIMEOUT=1800 on root 'bash -s' <"$LUBUNTU_GUEST_SETUP" >"$W/guest-setup.log" 2>&1
+                rc=$?
+                set -e
+                check "the guest's setup ran (exit $rc)" test "$rc" = 0
+                check "the passphrase is not in guest-setup.log" sh -c "! grep -qaF -f '$PASS' '$W/guest-setup.log'"
+            fi
+        else
+            echo "== lubuntu: BackShot1's bs1-adopt, twice"
+            adopt lubuntu
+            on root "umount $B" || true
+        fi
         vm_off root 'systemctl poweroff'
     else
         typer_stop
@@ -439,6 +501,11 @@ if ((${#fails[@]} == 0)); then
         fails+=(lubuntu-boot)
     fi
     vm_kill
+fi
+if [[ -n $GUEST ]]; then
+    if ((${#fails[@]})); then echo "FAILED: ${fails[*]}"; exit 1; fi
+    echo INSTALLED
+    exit 0
 fi
 
 if ((${#fails[@]} == 0)); then

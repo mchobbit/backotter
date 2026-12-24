@@ -1,0 +1,7 @@
+== test_screen_py_faults
+ok   screen.py: DEC line letters read as box glyphs
+ok   screen.py: a stream split anywhere reads the same
+ok   screen.py: the cursor hidden
+== test_plain_check_faults
+ok   resize: the cursor shown at the end
+0 failed

@@ -116,11 +116,29 @@ What the script does:
   `9.5 5`, each D about 1.1 x rdpeak and D + M over 1.1 x upeak, with no
   memory.high event in their proving runs; pikaos4's `3 6` covers its upeak
   (4.2 GiB; its 13.6 GiB peaks were page cache).  Their D is over the small
-  hosts' RAM-disk ceiling (9.0), so they run on Chopin and Cinqcent only.
+  hosts' RAM-disk ceiling (9.0), so they ran on Chopin and Cinqcent only.
+  Since 2026-12-22 (the user's choice) guix15, guix15-bios, guix15-luks,
+  nixos2605, ubuntu24, ubuntu26-zfs and debian13-zfs take the 128 MiB
+  big-random too (TORTURE_BIG_MB in their check.sh): ubuntu24's rdpeak went
+  from 10.40 to 4.62 GiB, all 49 checks still PASS.  Measured with it that
+  day (all PASS), each D is the rdpeak rounded up to a half GiB plus 1 (a
+  pair sharing one check.sh takes the larger), M unchanged (D + M still over
+  1.1 x upeak): ubuntu24 `5.5 5` (rdpeak 4.14), debian13-zfs `5.5 5` (4.16),
+  guix15 and guix15-bios `4.5 5` (3.01, 2.82), guix15-luks `4 5` (2.81),
+  guix15-lvm and guix15-zfs `4.5 5` (3.15, 2.90), nixos2605 `3 5` (1.70), and
+  ubuntu26-zfs `5.5 5` (4.33, Chopin, 49 PASS; its first run went to the SSD,
+  with no RAM-disk room for 13 GiB, so it was measured again later that day),
+  all within a small host's ceiling now.
 - It boots a throwaway `vm-run --snapshot` overlay, so it never writes the
   guest's own disk image.
 - It prints one line per checklist item: `PASS need: detail`, `FAIL need: detail`,
   or `LIMIT need: reason` (an OS or file system limit documented in BACKOTTER.md).
+- It judges only what the step it judges wrote. A recorder's or a comparison's
+  output goes before the step that writes it (or has a name of its own), and
+  one that isn't there, or whose tool ended with an error, is a FAIL that says
+  so (of `harness`, or of the need it was for), never a PASS. A list of faults
+  fetched from the guest ends with a line the check looks for: lost or cut
+  short, it would name no fault. testvm/test2/tests/test_stic_records.py.
 - It writes results.json and logs to `~/backotter-work/stictest1/GUEST/logs/`,
   outside the synced tree, or to `$STC_LOGS` if it is set. `$STC_LOGS`
   replaces that one guest's logs directory, so set it per guest. Most also
@@ -161,12 +179,13 @@ What the script does:
   `trusted.overlay.*` xattrs, and the /etc each slot composes of them. The
   restored top levels' `ro` and the compressed sizes are measured only
   (LIMIT lines): load sets `ro`.
-- debian13-zfs, ubuntu24, ubuntu26-zfs (`13 5`) and ubuntu26-zfsmirror
-  (`23 MEM`) reserve through `scratch.sh`'s `stic_scratch DISK MEM`: RAM
-  first, the SSD for overflow (docs/design/img-speed.md F9). On a host whose
-  scratch_mode is overflow, a reservation over its RAM-disk ceiling (a small
-  host's 9.0), or one the RAM disk has no room for now while /bkoscratch
-  has, runs under `cmp-run.sh --reserve-ssd DISK MEM` with its scratch in
+- debian13-zfs, ubuntu24, ubuntu26-zfs (`5.5 5` since 2026-12-22, `13 5`
+  before) and ubuntu26-zfsmirror (`23 MEM`) reserve through
+  `scratch.sh`'s `stic_scratch DISK MEM`: RAM first, the SSD for overflow
+  (docs/design/img-speed.md F9). On a host whose scratch_mode is overflow,
+  a reservation over its RAM-disk ceiling (a small host's 9.0), or one the
+  RAM disk has no room for now while /bkoscratch has, runs under
+  `cmp-run.sh --reserve-ssd DISK MEM` with its scratch in
   `/bkoscratch/PREFIX/GUEST` (the wear log's scratch=ssd); drive.py offers
   such a check to the small hosts. qubes43 (`16 4`) stays big-only.
 - Most guests finish in 2 to 15 minutes.

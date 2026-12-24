@@ -25,6 +25,7 @@ import shtools  # noqa: E402
 shtools.gnu_first("du")
 
 BASH, SCRIPT, exe, function = stacks.BASH, stacks.SCRIPT, stacks.exe, stacks.function
+RW1A = stacks.BIN / "bko-realworld-1a"
 BASH4 = bool(BASH) and subprocess.run([BASH, "-c", "((BASH_VERSINFO[0] >= 4))"]).returncode == 0
 
 EXT = "09d731ac2630ab9a03bc35dc245413e639c5b4db38e75457255ed8e732e5f53d.0"
@@ -37,6 +38,22 @@ VIEW = [{"at": d, "dirs": [f"{UPPER}/{d}", f"{LOWER}/{d}-upper", f"{CHECKOUT}/{d
         for d in ("usr", "etc", "opt")]
 VIEW += [{"at": d, "dirs": [f"persistent/{d}"]} for d in ("var", "home", "root")]
 LIVE_ID, RAW_ID = "0b7e3c52-8d1f-4a6e-9c3b-2f5d7a1e4b90", "ffffffff-0000-4000-8000-000000000000"
+
+
+def fake_blockdev(t):
+    """blockdev --getro/--setro/--setrw DEV, each device's flag a file in
+    T/ro, every call in T/blockdev.calls."""
+    (Path(t) / "ro").mkdir(exist_ok=True)
+    return f"""#!/bin/bash
+echo "$*" >>{t}/blockdev.calls
+f={t}/ro/${{2//\\//_}}
+case $1 in
+--getro) [[ -e $f ]] && echo 1 || echo 0 ;;
+--setro) touch "$f" ;;
+--setrw) rm -f "$f" ;;
+*) exit 1 ;;
+esac
+"""
 
 
 def put(root, files):
@@ -156,6 +173,10 @@ esac
             make(self.t / f"vda{i}")
         exe(self.t / "bin" / "mount", f'#!/bin/bash\necho "mount $*" >>{self.t}/mounts\nln -s {self.t}/"${{5##*/}}" "$6"\n')
         exe(self.t / "bin" / "umount", '#!/bin/bash\nrm "$1"\n')
+        # find_roots sets each partition read-only for its probe (ro_guard),
+        # and writable again after; nothing here is mounted anywhere else.
+        exe(self.t / "bin" / "findmnt", "#!/bin/bash\nexit 1\n")
+        exe(self.t / "bin" / "blockdev", fake_blockdev(self.t))
 
     def fork(self):
         """The fork, its two ends faked: what it went on to."""
@@ -311,6 +332,39 @@ class Names(Base):
         self.assertEqual(self.names()[0], "no hostname, Ubuntu 26.04, folder root-1234-abcd")
 
 
+    def test_os_release_followed_inside_the_source_never_sourced(self):
+        # F21: NixOS's absolute chain, resolved in $SRC (the stick's own root
+        # has no /etc/static), and a file that would run as shell, read.
+        plain(self.src)
+        os.unlink(self.src / "etc/os-release")
+        put(self.src, {"etc/os-release": ("/etc/static/os-release",), "etc/static": ("/nix/store/abc-etc/etc",),
+                       "nix/store/abc-etc/etc/os-release": ("/nix/store/def-os-release",),
+                       "nix/store/def-os-release": 'ID=nixos\nPRETTY_NAME="NixOS 26.05 (Yarara)"\n'})
+        self.assertEqual(self.names(False)[0], f"lovelace, NixOS 26.05 (Yarara), folder {RAW_ID}")
+        pwned = self.t / "pwned"
+        os.unlink(self.src / "etc/os-release")
+        (self.src / "etc/os-release").write_text(f'touch {pwned}\nPRETTY_NAME="Evil $(touch {pwned})\x1b[2J"\n')
+        got, out = self.names(False)
+        self.assertFalse(pwned.exists(), out)
+        self.assertEqual(got, f"lovelace, Evil $(touch {pwned})[2J, folder {RAW_ID}")
+        os.unlink(self.src / "etc/os-release")
+        os.unlink(self.src / "usr/lib/os-release")
+        self.assertEqual(self.names(False)[0], f"lovelace, unknown, folder {RAW_ID}")
+
+    def test_realworld_1a_reads_it_the_same_way(self):
+        line = re.search(r"^os=.*$", RW1A.read_text(), re.M)
+        self.assertTrue(line, "bko-realworld-1a's os= line moved")
+        self.assertNotRegex(line.group(0), r"\. \"")
+        plain(self.src)
+        os.unlink(self.src / "etc/os-release")
+        put(self.src, {"etc/os-release": ("/usr/lib/os-release",)})
+        pwned = self.t / "pwned"
+        (self.src / "usr/lib/os-release").write_text(f'PRETTY_NAME="Ubuntu 26.04"\n$(touch {pwned})\n')
+        r = self.run_bash(line.group(0) + '\necho "OS=$os"\n')     # bko-stick-lib's in_src and os_pretty
+        self.assertIn("OS=Ubuntu 26.04\n", r.stdout, r.stderr)
+        self.assertFalse(pwned.exists())
+
+
 @unittest.skipUnless(BASH4, "needs bash 4")
 class LeaveOut(Base):
     """The folders a backup that doesn't fit may leave out."""
@@ -339,11 +393,31 @@ class LeaveOut(Base):
         self.assertEqual(re.findall("ASKED (.*)", out), ["/persistent/home/ada", "/persistent/home", "/persistent/var"])
 
     def test_a_plain_system_offers_what_it_did(self):
+        # As before, but for /ostree and /var (F7): /var's folders outside
+        # /var/lib instead.
         plain(self.src)
         (self.src / "persistent/home/x").mkdir(parents=True)
         got, out = self.offered(False, ["", "/boot", "/home"])
-        self.assertEqual(got, ["/home", "/home/ada", "/opt", "/ostree", "/persistent", "/srv", "/var"], out)
+        self.assertEqual(got, ["/home", "/home/ada", "/opt", "/persistent", "/srv", "/var/log"], out)
         self.assertIn("HOME=/home", out)
+
+    def test_never_what_the_system_boots_or_runs_from(self):
+        # F7: the stores and deployments, /var and /var/lib, and any folder
+        # holding (or where a link leads to) init, the kernel's modules or
+        # the package database; a folder of /var/lib only when it is a
+        # mount point of its own, and not a package database's even then.
+        plain(self.src)
+        put(self.src, {"nix/store/abc-init/init": "x", "gnu/store/def/f": "x", "sysroot/ostree/f": "x",
+                       "var/cache/big/f": "x", "var/db/xbps/pkgdb-0.38.plist": "x", "var/lib/docker/f": "x",
+                       "var/lib/plain/f": "x", "var/lib/dpkg/status": "x", "var/lib/libvirt/images/vm.qcow2": "x",
+                       "var/home/u/f": "x", "data/init/systemd": "x", "sbin/init": ("../data/init/systemd",),
+                       "pkgs/packages/bash": "x", "var/spool/f": "x"})
+        os.makedirs(self.src / "var/log/x")
+        os.symlink("../../pkgs/packages", self.src / "var/log/packages")
+        got, out = self.offered(False, ["", "/nix", "/var/lib/docker", "/var/lib/dpkg", "/var/lib/libvirt/images",
+                                        "/var/cache"])
+        self.assertEqual(got, ["/home", "/home/ada", "/opt", "/srv", "/var/cache", "/var/home", "/var/lib/docker",
+                               "/var/lib/libvirt/images", "/var/spool"], out)
 
 
 @unittest.skipUnless(BASH, "needs bash")

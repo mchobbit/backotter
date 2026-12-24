@@ -127,9 +127,12 @@ Read from the code, so the protocol is built on what's there.
   copy marks' text).
   partition, assemble and format are not done while their
   `RUN_DIR/STAGE.unfinished` mark (written as each begins, removed after
-  its last command) is this layout's (audit exec-1, exec-3).
+  its last command) is this layout's (audit exec-1, exec-3).  Nor is format
+  between a partition stage's end and a format stage's, or a restore
+  stage's, on the same disk (`RUN_DIR/unformatted/HASH`, layload.md; QA 3).
 - `exec::run`: the same checks first (exit 4 on any problem, nothing
-  written); `--commit` refused under `--sysroot` or not root (exit 1);
+  written; text mode asks two of them again later, "Exit statuses"
+  below); `--commit` refused under `--sysroot` or not root (exit 1);
   `--through` skips a stage status shows done or nothing to do (no skip
   after a partition stage on an `--erase` disk); `--only` does what it's
   told, every time.  Without `--commit` each stage prints its commands.
@@ -383,7 +386,8 @@ keeps today's behaviour.
 5. **The restore stage is done only with its mark** (`restore.done`), in
    status's row and in `--through`'s skip (J10).  The copy marks are
    written in text mode too, where the row reads them only to see a copy
-   that began and didn't end (audit meta-3); under `--json` a
+   that began and didn't end (audit meta-3) or is another snapshot's
+   (J10); under `--json` a
    mark that can't be written fails the run (exit 1), where text mode
    goes on without it.  A partition stage that runs removes both marks in
    either mode, and under `--json` `boot.done` as well (J10).
@@ -437,7 +441,9 @@ keeps today's behaviour.
   wipe, a thin snapshot made as a thin LV).  bko-rescue passes it for each
   LV the user agreed to on Review.  `--accept-empty DEV` (2026-12-07,
   unrecognised.rs) names a device, or an LV by `VG/LV`, that `fs_unrecognised`
-  refuses (its `dev`): it gets no filesystem and no mount.  It also names an
+  refuses (its `dev`), a disk that has a GPT and is named as a whole
+  included: it gets no filesystem and no mount; that disk's table and its
+  partitions are made all the same.  It also names an
   `only_copy` refusal's `dev`: made anew, empty (for what bko-backup left
   out, the name a person knows it by: `vg0/root`, `mapper/vault`,
   `md/data`, a dataset's or ZFS volume's `tank/old`; for what else no
@@ -451,12 +457,26 @@ keeps today's behaviour.
   entries 4 and 6; never for an `fs_unrecognised` whose `mount` is `/`), and
   bko-stick-restore passes its own `--accept-empty DEV` through to every
   load, saying first, from these refusals' fields, what each holds.
+- `--accept-luks-defaults DEV` (2026-12-22, layload.md "Command line")
+  answers `luks_unread` (its `dev` is the argument): the container is made
+  with cryptsetup's defaults, with a `luks_defaults` note of what isn't
+  kept.  A name that isn't such a container is a problem coded `other`.  Its
+  luksFormat gets the data offset and sector size of the opened container;
+  where the dump doesn't show them the problem stays (`accept` false).  A
+  header size cryptsetup makes none of is left out.  bko-rescue passes it
+  for each such `dev` the user agreed to on Review, and bko-stick-restore
+  passes its own through to every load.
 - `--leave-out-disk SRC` (2026-12-03, layload.md "Command line") likewise:
   its own notes and problems are coded `other`; the problem it answers is
   `disk_not_in_backup` (its `disks`, audit 2026-12-14 A6).  bko-rescue
   passes it for each disk the user agreed to leave out (Disks' question,
   or Review's problem), on every plan and run after the yes, and drops
-  that disk's `--map`.
+  that disk's `--map`.  Any other system's (2026-12-22, load/unmakeable.rs):
+  a disk whose table load can't make and that the system doesn't need, the
+  `unsupported` problem with `disk`.  Neither bko-rescue nor
+  bko-stick-restore offers that (their question says that the disk's files
+  aren't in the backup, which isn't so of one that was mounted): the
+  problem's text says to run load by hand.
 - `--no-inactive-bes` (2026-12-03, illumos) is another, in `args` when given;
   its notes and problems are coded `other`, and bko-rescue doesn't pass it yet.
 - `--only-disk DISK` and `--exclude-disk DISK` (2026-12-05; dump has both
@@ -505,7 +525,7 @@ Unchanged, plus 5 under `--json` only and 6 on Haiku:
 | 1 | a stage failed; `--commit` not allowed here; another load is running (J8) | `failed`, then `end` |
 | 2 | bad arguments, an unreadable layout, `BKO_HOLT_NO_COMMIT` refusing `--commit` | `bko-holt-error` |
 | 3 | a layout load can't take (not JSON, another format or schema, unsupported OS, another architecture) | `bko-holt-error` |
-| 4 | plan problems: nothing written | the plan with `problems`; for a writing run, `start`, `problems`, `end` |
+| 4 | plan problems: nothing written.  In text mode also when `format` or `restore`, as its turn comes, would write over a restore that finished or another backup's copy, which an md array showed only once it was made again (J10, J19): the stages before it ran, and it wrote nothing | the plan with `problems`; for a writing run, `start`, `problems`, `end` |
 | 5 | stopped on request (SIGTERM, SIGHUP or SIGINT, J7) | `end` with `stopped: true` |
 | 6 | on a system that sees a new table's partitions only once restarted (Haiku; RT14), a committed run came to a stage after partition in the boot a partition stage ran in (its restart mark, `RUN_DIR/partitioned.boot`, names the boot by its identity, kept in rootfs at `/.bko-holt-boot-id`, not by the clock), whatever the run's shape: a `--through` past partition, one that skipped partition as done, an `--only format`.  Restart, then run the same load again, which goes on (partition done, by its records in `RUN_DIR`, which Haiku keeps on the boot volume).  `--only partition` ends 0.  Text mode too, its stderr saying so | `restart_needed`, then `end` |
 | 101 | bko-holt panicked (Rust's own status) | `failed` with `internal`, then `end` (the panic hook, new under `--json`) |
@@ -794,7 +814,8 @@ Field by field:
   and `--expect-plan` added (`rescue-screens.md`, "The full argument
   list").  Paths only, no secrets (J3); a `--repo` URL with a user's
   password in it is refused under `--json` (`repo_has_password`), so it
-  never reaches `args`, the log or `last-load.json`.
+  never reaches `args`, the log or `last-load.json`; nor does one in an
+  address that isn't a URL (`rest:user:pass@...`), `REDACTED` there.
 - `source`: from the dump.  `family` is `linux`, or `crate::other`'s
   family name (`freebsd`, `openbsd`, `illumos`, `haiku`, ...).
   `reformat_possible` is false where `--reformat` isn't built (not Linux;
@@ -944,7 +965,7 @@ names resolve): `status::rows`, structured.
    {"name": "close", "state": "not_done", "why": "not made: …"}
  ],
  "next": "assemble", "all_done": false,
- "marks": {"partitioned": ["nvme0n1"], "restore_started": true, "restore_complete": false, "boot": false},
+ "marks": {"partitioned": ["nvme0n1"], "restore_started": true, "restore_complete": false, "boot": false, "snapshot": "3a91f0c2…"},
  "targets": [{"source": "sda", "node": "nvme0n1", "ours": true, "same_identity": false, "recorded": true, "resumable": true}],
  "temporary_keys": [{"name": "cryptsrv", "kept": true}],
  "resume": {"go_on": false, "why": ["vda -> /dev/nvme0n1: assemble would make what it makes anew there, over the copy this session's restore began on it; to start again, run --only partition with --erase /dev/nvme0n1, which wipes it first"], "stages": []},
@@ -997,6 +1018,12 @@ names resolve): `status::rows`, structured.
 - `marks`: what this RAM session recorded: the partition stage's table
   records, the copy's start and complete marks (new, J10) and
   `boot.done`.  All are in RUN_DIR, so a reboot forgets them.
+  `snapshot`: the one the copy begun on these targets is of, by its ID
+  (`--snapshot`'s word where the archiver didn't say which it was), whatever
+  its layout (each backup of a machine has its own); null when no copy
+  began on them in this session, or its mark names none (an older
+  bko-holt's, or a copy that wrote nothing).  With another `--snapshot`,
+  `restore_complete` is false.
 - `targets`: per target, `ours` (`TargetDisk::is_ours`), `same_identity`
   and `recorded`, as the plan's.  `ours` alone is no evidence of load's
   work: the source machine's own disk is "ours" too.  `resumable`
@@ -1015,7 +1042,8 @@ names resolve): `status::rows`, structured.
   (RT10o); and no temporary key is
   lost before `boot` ran (when Go on opens: `key_lost`'s texts); and no
   stage `--through` would run next makes something anew over this
-  session's restore (`remake_after_restore`).  `stages` (RT10o): what Go
+  session's restore (`remake_after_restore`); and `marks.snapshot` isn't
+  another than `--snapshot`'s (J10).  `stages` (RT10o): what Go
   on runs, in order, each `--only STAGE --commit`: when it opens, `open`,
   then `mount`, `restore` and `boot` unless done (or nothing, or this
   session's mark says so: a complete copy, a boot that ran), then
@@ -1031,7 +1059,10 @@ names resolve): `status::rows`, structured.
   (`Reading::openable`).  With nothing to open, file systems not all
   there are no Go on (the first run stopped before format ended); behind
   containers that can't be told until they're open, and mount then fails
-  on what's missing.  Otherwise the Resume screen offers only Start
+  on what's missing.  Nor is there one, in the session the partition stage
+  ran in, before a format stage has ended (`RUN_DIR/unformatted/HASH`): the
+  file systems there may be an earlier restore's.
+  Otherwise the Resume screen offers only Start
   again: `--only close` if anything is open, then `--only partition` with
   every target in `--erase` (it wipes, and clears the copy marks), then
   `--through close`, `--erase` kept.  bko-rescue never works this out
@@ -1057,7 +1088,10 @@ names resolve): `status::rows`, structured.
   `partly`, why "the copy didn't finish in this session" (`marks` says
   whether it started).  `--through` under `--json`
   skips by this same row, so a stopped or failed copy always runs again.
-  Text mode's row is unchanged.
+  Text mode's row is unchanged.  In both, with another snapshot's copy
+  there, it is `partly`, why "this session's copy there is of snapshot
+  3a91f0c2"; where nothing says whether it is another's (J10), `done`, why
+  says so.
 
 ### `bko-holt-events`
 
@@ -1127,7 +1161,9 @@ Every event has `event`.  The rest:
 `bko-holt stick --json`: the config partition of the disk this system
 booted from, read the way `stick-config.md`'s "Finding the config at
 boot" says (the boot disk only, never a scan for the label), mounted
-nowhere: read through the whole disk's device at the partition's offset by
+nowhere: read through the whole disk's device at the partition's offset (on
+Linux through the partition's own, past the page cache: the whole disk's
+keeps an old copy when the partition is written to between two reads) by
 a FAT reader of bko-holt's own (`src/fatfs.rs`: the dump's `probe/fat.rs`
 reads boot sectors only, the *Check* settled at RT10k).
 
@@ -1628,12 +1664,26 @@ clonezilla-lessons.md's CL8).  Root and Linux only (else exit 2,
   subvolume or the non-snapshot one, refused when that one's fstab
   mounts / from another subvolume holding a root; a btrfs root inside
   another, such as an nspawn machine, is its content); two are
-  `two_roots`.  The names are read from the root, and from the
-  installed system's /boot, /efi and /boot/efi (loader entries,
-  grub.cfg) when the root doesn't name a mapping.  When the installed
+  `two_roots`.  The names are read from the root, and from the installed
+  system's /boot, /efi and /boot/efi (loader entries, grub.cfg,
+  limine.conf) unless crypttab names every LUKS volume, each otherwise,
+  and the one `/` is on by a tag.  That has fstab's name for `/`, else
+  crypttab's by a
+  tag, else that of a kernel command line with its UUID, or with another
+  tag or a path of its (`cryptdevice=`, `cryptroot=`), else crypttab's by
+  /dev/sda2, which goes before an entry's where a line that boots the
+  system has no name for it (`rd.luks.uuid=` gives none); no other gets
+  that name, or one from limine.conf, or from an entry one that crypttab
+  or the configuration has for another (but for a disk that is gone, if
+  every entry agrees and the configuration has no command line), or,
+  where the files are of different days (they call two volumes alike, or
+  one that fstab mounts otherwise than it is called), one that may be an
+  old disk's.
+  When the installed
   system's crypttab, mdadm.conf or kernel command line names a mapping or array
   otherwise, everything is closed and opened again under those names, so
-  that a dump sees what the system sees.  Then the rest by fstab (devices
+  that a dump sees what the system sees; a mapping name that cryptsetup
+  refuses is passed over.  Then the rest by fstab (devices
   that resolve outside the named disks refused; only ext2/3/4, XFS,
   btrfs and vfat, the types with a write-free read-only mount S1 proved)
   and the pools' datasets, in one list in path order, so that a parent
@@ -1719,36 +1769,82 @@ clonezilla-lessons.md's CL8).  Root and Linux only (else exit 2,
   less those `extra`'s `zfs_be` mounted; mountpoint `legacy` with no
   fstab line or `none`, holding files, its key not loaded or not
   mountable to look),
+  `volume` (a ZFS volume, such as a VM's disk or a swap, with its size in
+  `why`; not a keystore, which is opened),
   `lv` (`VG/LV` LVM skips at activation, such as a thin snapshot),
   `swap`, `missing` (a nofail or noauto fstab entry whose device isn't
-  here), `filesystem` (ABRoot's other root; with `--allow-uncovered`, a
+  here, or any entry that mounts an image file or directory the tree hasn't),
+  `filesystem` (ABRoot's other root; one fstab has on a ZFS volume, or in
+  a LUKS volume there, named by its spec, on a nofail or noauto line, on
+  a degraded machine or with `--allow-uncovered`; with `--allow-uncovered`, a
   filesystem nothing mounts or one of a type with no proven write-free
-  mount, with `fstype`).
+  mount, with `fstype`; likewise a PV, `fstype` `LVM2_member`, of a
+  volume group LVM passes over, which is never opened: another host's
+  (system ID), a shared (lock type) or exported one, one whose metadata is
+  on a PV that isn't here, or a PV `pvs` doesn't list (a clustered one's).
+  One whose every LV has only noauto, nofail or swap lines in fstab, or is
+  one LVM skips, is listed without `--allow-uncovered`; not one with an
+  opened volume group's name.  For one with the installed system's own
+  system ID, worked out from its LVM configuration, hostname and machine
+  ID, or where that can't be, a nofail line doesn't count: the installed
+  system mounts it.  Likewise a disk, `fstype` `gpt`, whose GPT the kernel
+  doesn't take, or `unknown`, that can't be read).
+- `notes`: what else there is to know, a line of text each; one that
+  starts with `WARNING: ` says what the backup, or a restore of it, may
+  lack.  Such a one is given for a btrfs that is a seed device with no
+  btrfs built on it here (QA 66): another disk may hold one, with newer
+  files; the seed is opened, and its own state is what is backed up.
 - Refusals, exit 1, everything opened closed again (`closed`,
   `close_problems`): `refused` is `[{"code", "text", "dev"}]`, one of
   `key_file_unsafe`, `no_such_disk`, `not_a_disk`, `is_stick` (a disk
-  with a BACKOTTER partition), `in_use` (anything mounted or open on it),
+  with a BACKOTTER partition), `in_use` (anything mounted or open on it, a
+  multipath map too), `partitions_unread` (a partition table none of whose
+  partitions the kernel shows: a multipath path taken back without
+  `blockdev --rereadpt`, a disk of a stopped RAID1 that is partitioned
+  inside, a Windows dynamic disk; without
+  `--allow-uncovered` also a GPT the kernel doesn't take: its primary copy
+  damaged, made for another sector size or for a larger disk),
   `altroot_unsafe`, `already_open` (a state file is there: close first;
   the other open's things are left alone), `busy` (another `source open`
   or `close` is running: each holds `/run/bko-holt/source.json.lock`
   throughout), `state_unwritable`,
   `guard_failed`, `md_unreadable`, `md_unhandled` (IMSM and DDF
-  containers), `md_snapshot_failed` (no snapshot of a member to assemble
-  from: no dm-snapshot, losetup or room in RAM), `needs_force`,
+  containers, two copies of one member, and two or more disks of a RAID1
+  that is partitioned inside), `md_snapshot_failed` (no
+  snapshot of a member to assemble from: no dm-snapshot, losetup or room
+  in RAM), `needs_force`,
   `not_read_only`, `md_busy`,
   `luks_machine_only` (D5: no passphrase keyslot, only TPM2, FIDO2,
-  PKCS#11 or clevis tokens), `luks_unhandled` (LUKS2 with integrity),
-  `luks_unreadable`, `no_key`, `name_unsafe`, `lvm_failed`,
+  PKCS#11 or clevis tokens), `luks_unhandled` (LUKS2 with integrity, or
+  an online re-encryption that was interrupted),
+  `luks_unreadable` (also LUKS2 metadata that isn't JSON bko-holt
+  reads), `no_key`, `name_unsafe`, `lvm_failed`,
   `lvm_unhandled` (a RAID, mirror, snapshot, cache, VDO, integrity or
   pvmove LV, which LVM keeps writable), `vg_partial`,
   `thin_pool_unhealthy` (`needs_check` set, or `thin_check` failing),
   `pool_import_failed`,
-  `keystore_missing`, `zfs_failed`, `command_failed`, `log_replay` (D3:
+  `keystore_missing`, `zfs_failed`, `zfs_unhandled` (an fstab line on a
+  ZFS volume, or on a LUKS volume there: volumes aren't opened;
+  `--allow-uncovered` lists it in `unmounted` instead), `command_failed`,
+  `log_replay` (D3:
   an ext3/4 journal needing recovery, a dirty XFS log, a btrfs log tree),
-  `log_unknown`, `btrfs_missing_device`, `no_root`, `two_roots`,
+  `log_unknown`, `btrfs_missing_device` (a seed device it is built on
+  too), `btrfs_unhandled` (two built on one seed device, or an fstab
+  line for a seed that another btrfs here is built on: Linux mounts one of
+  them at a time; `--allow-uncovered` lists the seed in `unmounted`
+  instead; or one built on a seed that was changed since, which Linux
+  doesn't mount), `btrfs_copies` (two devices with
+  one filesystem's UUID and the same device ID, or one that can't be
+  read: a copy, one disk by two paths, or an LV and its snapshot),
+  `no_root`, `two_roots` (also a btrfs built on a seed device where the
+  boot entries' `root=` or fstab's `/` names the seed, which holds a system
+  too, and none names that btrfs),
   `puppy_frugal` (no installed root but a Puppy Linux frugal install:
   read it with `dump --disk`), `easyos_wkg` (no installed root but
-  EasyOS's working partition: read it with `dump --disk`), `mount_failed`, `close_failed`, `names_differ`, `not_internal`,
+  EasyOS's working partition: read it with `dump --disk`), `mount_failed`, `close_failed`,
+  `names_differ` (two LUKS volumes here would have one name, by crypttab
+  and the kernel command lines or by a tag that both have; or the names
+  differ still after opening again), `not_internal`,
   `fstab_device_missing`, `target_unsafe`, `fs_unhandled` (an fstab type
   other than ext2/3/4, XFS, btrfs, vfat; `--allow-uncovered` lists it in
   `unmounted` instead), `uncovered` (a filesystem on
@@ -1894,10 +1990,32 @@ in the environment, in a document or in an event.  Only their paths do.
    every `--json` line gets the same redaction once more
    (`jsonout::line`).  A quoted URL (`{:?}`'s and Go's `"..."`, a
    shell's `'...'`, a JSON string of either) ends at its closing quote,
-   so a password typed with a space or a quote in it is redacted whole;
-   an argument that is a URL is redacted whole in `last-load.json`.
-   The plan text mode prints still shows `--repo` as
-   given: it is the user's own command line, to run by hand.
+   so a password typed with a space or a quote in it is redacted whole.
+   So is one with a `/`, `#` or `?` in it, where a URL's server part
+   ends, and its start where Go says what is wrong with it (`invalid
+   port ":…" after host`, `invalid URL escape "%…"`; review of QA 30).
+   Where no quotes say where such a URL ends (an archiver's error), all
+   that may be its password goes, to the last `@` in the line.  Load's own
+   lines don't depend on that: an address load knows (`--repo`'s value
+   among the arguments, in a step's command and in its reason) is redacted
+   by itself before it goes into one, whatever its form.  Only what is
+   shown is: the archiver is given it as it is, and `plan_sha256` is of
+   that.
+   A mistyped port with no `@` after it is no password, and stays
+   (`https://nas:80OO/castle`); so do a remote's or a bucket's name and
+   folder (`rclone:gdrive:me@home`, `b2:bucket:me@home`), which have none
+   but in an rclone remote's options (`pass=`, a URL's).
+   An argument that is an address, however
+   mistyped (`res:https://`), is redacted whole in `last-load.json`, as
+   is one in several arguments (a password with a space, no quotes around
+   it): to the last `@` that may end its password, in `https://nas:80/a@b`
+   too, which may be a server, its port and a folder, and which load's
+   output has as given.  So is, in the archiver's errors there, what it
+   took for the server and the folder of a password with an `@` and then
+   a `/` in it (`lookup ss: no such host` for `p@ss/w0rd`).  The whole
+   rule is in one place, `redact/address.rs`.
+   The plan text mode prints has it `REDACTED` too: whoever runs its
+   commands by hand puts it back.
 10. **Core dumps:** under `--json` bko-holt sets `RLIMIT_CORE` to 0 for
     itself and its children (cryptsetup and the archiver hold keys), and
     bko-rescue's unit has `-p LimitCORE=0`.  The `luks1-digest` helper,
@@ -1993,9 +2111,9 @@ lists every one.
 | `target_too_small` | target.rs `check_target` (smaller, no fit flag) | `disk`, `target`, `target_bytes`, `source_bytes` | the size offer (`sizes`) |
 | `sector_size` | target.rs `check_target` | `disk`, `target`, `here`, `source` | another disk |
 | `read_only` | target.rs `check_target` | `disk`, `target` | another disk |
-| `in_use` | target.rs `check_target` (mounted, swap) | `disk`, `target`, `uses` | another disk, or the shell |
+| `in_use` | target.rs `check_target` (mounted, swap; or, 2026-12-22, a target this session's restore wrote that is held by something not told for the restore's own: never `held`, whose `--erase` would wipe the restore) | `disk`, `target`, `uses` | another disk, or the shell |
 | `held` | target.rs `check_target` (without `--erase`) | `disk`, `target`, `uses` | `--erase` (Review's typed serial) |
-| `not_blank` | target.rs `check_target` | `disk`, `target`, `contents` | `--erase` (Review's typed serial) |
+| `not_blank` | target.rs `check_target` (not of a target this session's restore wrote: that is `other`, with no `--erase`) | `disk`, `target`, `contents` | `--erase` (Review's typed serial) |
 | `held_unreleasable` | target.rs `release_holders` | `disk`, `target`, `why` | the shell |
 | `ours_busy` | target.rs `release_holders` ("load's own is on it") | `disk`, `target` | `--only close` first (Try again offers it) |
 | `fitted_other_pct` | target.rs `fitted_already` (a table this layout's fit wrote with another percentage, or with `fill`) | `disk`, `target`, `partition`, `bytes`, `flag` (the flag that wrote it, always one flag a client can pass back: the record's `fit` line, else the least `--fit SRC=PCT` or `--fit SRC=fill` that gives that table; the text adds "or --fit-largest 8 on this disk" where that writes the same) | the same fit as before, or `--erase` to start again |
@@ -2006,20 +2124,22 @@ lists every one.
 | `bystander_touched` | target.rs `bystander_problems`: a node the layout makes (`/dev/md/NAME`, an inactive array's too, `/dev/mapper/NAME`, `/dev/VG/LV`; OpenBSD's `DUID.a`, by the disklabel UID of a bystander or of a softraid volume on one) is there already on a bystander, or a Proxmox ESP's volume ID is on one (proxmox-boot-tool finds ESPs by `/dev/disk/by-uuid`) | `target` (the bystander), `flag`, `dev` | disconnect that disk, or the shell |
 | `pool_left_out` | target.rs `left_out_pool_problems` | `disk`, `pool` | another disk |
 | `wedge_clash` | other/load.rs | `disk`, `target` | the shell |
-| `layout_inconsistent` | sizes.rs | `dev` | report |
+| `layout_inconsistent` | sizes.rs; other/haiku.rs `layout_problems` (2026-12-23): a Haiku dump by an older bko-holt, which misnumbered the partitions of a disk with an empty entry before a used one in its table, where which of them is Haiku's own can't be told (any other such dump load renumbers, with a note) | `dev` | report |
 | `fit_refused` | fit.rs `one` (about 50 refusal sites) | `disk`, `target`, `reason` (`other_family`, `no_table`, `no_partition`, `tied`, `logical`, `moves_bytes`, `fat_start`, `mbr_reach`, `table_too_small`, `inodes`, `xfs_ag`, `kept_luks_header`, `swap`, `member` (an md or ZFS member), `multi_device` (btrfs), `fs_unsupported`, `raw_partition` (a raw GPT partition, crate::rawpart: its size is exact), `no_usage`, `other`); an unknown or `other` reason shows the text | another disk |
 | `fit_over_pct` | fit.rs `one` | `disk`, `target`, `needed_pct`, `given_pct` | a second plan with the needed percentage |
-| `data_wont_fit` | fit.rs `data_fits` (new figures) | `disk`, `target`, `dev`, `mount`, `used_bytes`, `margin_bytes`, `needed_bytes`, `most_bytes` | another disk |
+| `data_wont_fit` | fit.rs `data_fits` (new figures); seeds.rs `btrfs_seeds` (2026-12-24): a btrfs with fewer devices here than it had, or that `--reformat` puts on one, no `--fit` asked for (where the backup leaves out some of its subvolumes, or the dump doesn't list them, a note with the numbers instead: `bytes_used` counts those too); `dev` is the first device its files go to | `disk`, `target`, `dev`, `mount`, `used_bytes`, `margin_bytes`, `needed_bytes`, `most_bytes` | another disk |
 | `data_unknown` | fit.rs `data_fits` | `disk`, `dev` | another disk (where the space used comes from) |
 | `key_needed` | new, `--json` only (cryptsetup, GELI, bioctl with no key); ZFS's existing one | `name`, `group`, `kind` | Passphrases |
 | `kept_header_key_needed` | commands.rs `luks_keep_header` | `name` | Passphrases, "the passphrase this disk had" |
+| `kept_header_requirement` | commands.rs `kept_requirements`: a kept LUKS2 header with a requirement (`config.requirements`) no cryptsetup restores (`opal`, `offline-reencrypt`): luksHeaderRestore would refuse it after the wipe | `dev`, `requirements` | report |
 | `key_file_unrestorable` | commands.rs `needs_key_file` | `name`, `key_file` | Passphrases (a key must be given) |
 | `key_name_unusable` | commands.rs (temp key name) | `name` | report |
 | `key_file_unsafe` | new, `--json` only, among the plan's checks | `name`, `path`, `check` | internal (bko-rescue's files) |
 | `password_needed` | new, `--json` only (`--repo` without `--password-file`) | | Repository |
 | `repo_has_password` | new, `--json` only | | internal |
 | `erase_required` | new (J19; in text mode too since audit mut-1, where the run would wipe it, or where this session's records, or with no `--map` another attached disk's identifiers, put its source disk on another disk): a target that isn't blank, not in `--erase`, no record of this session (a target with no serial or WWID: no record, or not the disk the record speaks of, which carries the recorded table or, for a source disk with no table, holds nothing but that disk's content: open-findings-A entry 5, review-today P-8) | `disk`, `target`, `ours`, `same_identity`; `recorded_on` or `carried_on` (text mode only, the other disks) | Review with the disk in the ERASED list, or Start again |
-| `remake_after_restore` | new, `--json` only (J19): `assemble` or `format` would run again on a target this session's restore has begun on, with no `partition` in the same run wiping it first.  In text mode too, and with no restore begun (`load/keptwipe.rs`; "No remaking under a restore"): `assemble` would clear a container whose LUKS2 header the backup kept, on a target that nothing says was just emptied | `disk`, `target`, `stage` | Resume's Start again, or `--only open` |
+| `remake_after_restore` | new, `--json` only (J19): `assemble` or `format` would run again on a target this session's restore has begun on, with no `partition` in the same run wiping it first.  Once a restore there has finished, in text mode too, unless `--erase` names the target (QA 3).  In text mode too, and with no restore begun (`load/keptwipe.rs`; "No remaking under a restore"): `assemble` would clear a container whose LUKS2 header the backup kept, on a target that nothing says was just emptied | `disk`, `target`, `stage` | Resume's Start again, or `--only open` |
+| `other_snapshot` | in text mode too (J10): the run reaches `restore`, on a target this session's copy has begun on from another snapshot, with no `partition` or `format` in the same run making it anew first; text mode asks again as `restore`'s turn comes, as `format` may read done by then | `disk`, `target`, `snapshot` (that copy's), `given` (this run's) | Resume's Start again, or that `--snapshot` |
 | `tree_not_targets` | new (audit exec-2-only): `--only restore` or `--only boot`, where the mount a write at `--target` or at a mount point of the tree reaches (the deepest one on top at that place or above it, within `--target`) is on a disk here that is no target, or is a ZFS dataset whose pool's vdevs are on one and on none of the targets (another restore's tree mounted there, over the targets' or with none of theirs mounted; A25's gaps: a ZFS tree, and a place with nothing of the targets' reachable at it): the stage would write into that disk's tree.  A `--through` run isn't refused: its mount row doesn't count such a mount, nor one of the targets' that another mount hides, and its mount stage mounts theirs over it | `path`, `disk` (the disk the mount, or its pool, is on) | Start again (close first), or the mount stage before the stage |
 | `open_refused` | new, `--json` `--only open` (J14, RT10o): a target this session has no partition record of isn't an earlier restore's (`target::resumable`): its table isn't the layout's, it doesn't carry the layout's identifiers, it is the source machine's own disk (`same_identity`), or it can't be told from it (no WWID or serial on either side to compare; RT10o's review) | `disk`, `target`, `why` (`table`, `not_ours`, `same_identity`, `unknown_identity`) | Resume's Start again |
 | `key_lost` | new, `--only open` (J14, RT10o): a container whose only key was load's temporary one (no `--key-file` for it) can't be opened: the key's file is gone (a reboot), or, for LUKS and GELI, this session's boot replaced it with the restored key file | `name`, `kind`, `path` | Start again, or `--key-file NAME=FILE` with a key it opens with |
@@ -2032,17 +2152,20 @@ lists every one.
 | `zfs_feature_unknown` | plan.rs `zfs_problems` | `pool`, `features` | a newer image |
 | `zfs_compat_missing` | plan.rs `zfs_problems` | `pool`, `file` | a newer image |
 | `kernel_cannot_mount` | kernelfs.rs `problems` (the running kernel can't mount what format would make) | `dev`, `type`, `mount`, `features` (empty: the kernel has no `type` at all; "the V4 format": an XFS without crc), `kernel`, `needs` (a text) | a newer image |
-| `reformat_refused` | reformat.rs | `mount`, `type`, `reason` (`not_linux`, `own_tools`, `grub_reads`, `refind_reads`, `not_convertible`, `same_type`, `multi_device`, `mounted_elsewhere`, `no_fsck`, `old_kernel`, `hibernation`, `no_uuid`, `twice`, `edited`, `other`: the mount isn't one --reformat finds, never offered by bko-rescue) | Advanced |
+| `reformat_refused` | reformat.rs | `mount`, `type`, `reason` (`not_linux`, `own_tools`, `grub_reads`, `refind_reads`, `not_convertible`, `same_type`, `multi_device`, `mounted_elsewhere`, `no_fsck`, `old_kernel`, `hibernation`, `no_uuid`, `twice`, `edited`, `other`: the mount isn't one --reformat finds, never offered by bko-rescue, or fstab gives it another type than its filesystem's) | Advanced |
 | `lv_unread` | rawvol.rs `unread_problems`, `thin_problems`: an LV that wasn't active when the dump was made, so its content isn't in the backup | `lv` (`VG/LV`), `bytes` | Review: `--accept-empty` with that LV, on an explicit yes |
-| `fs_unrecognised` | unrecognised.rs `unrecognised_problems`: a device with nothing recognised on it (`content` null) that fstab, the mounts or `backup_sources` name, on a disk being restored, or a whole disk with no partition table (which gets no target) | `dev` (the device or `VG/LV`, as `--accept-empty` takes it), `mount`, `type`, `by` (`fstab`, `mounted`, `backup_sources`) | report, or the shell: `--accept-empty` with `dev` (never for `/`): bko-rescue's < It may come back empty > asks about that `dev` alone, the focus on No; bko-stick-restore `--accept-empty DEV` |
+| `luks_unread` | commands.rs `luks_defaults` (the user's decision, 2026-12-22): a LUKS2 container assemble would make anew whose header metadata the dump couldn't read (its content has `json_error`), so its cipher, key size, keyslot cost, tokens and persistent options aren't known; not LUKS1, and not a header the dump kept (written back whole, its metadata read from the kept file) unless neither copy in that file can be read | `dev` (the device or `VG/LV`, as `--accept-luks-defaults` takes it), `json_error`, `accept` (whether that flag can make it: false where the dump doesn't show its data offset and sector size, so what was in it can't be shown to fit, and for the containers Ubuntu Core and GNOME OS seal (its encrypted partitions, its root), whose TPM and recovery keys a new volume key would leave useless; not for another container there, a data disk's) | Review: unless `accept` is false, `--accept-luks-defaults` with `dev`, on an explicit yes (bko-rescue's < Use the defaults >, the focus on No); bko-stick-restore `--accept-luks-defaults DEV` |
+| `opal_key_size` | commands.rs `luks` (`opal_key_too_big`): a LUKS2 container assemble would make anew that the cipher and the drive (OPAL) encrypt together (a `hw-opal-crypt` segment), whose recorded key is both keys', more than the cipher takes (768 bits for XTS's 512 and the drive's 256): luksFormat would refuse it after the wipe | `dev`, `key_bits` | report |
+| `luks_inline_integrity` | commands.rs `luks` (`inline_integrity_refused`): a LUKS2 container assemble would make anew that has inline integrity (the requirement `inline-hw-tags`, cryptsetup 2.8), whose cipher works only with integrity (`aes-gcm-random`), or whose recorded key has the integrity's key in it and is more than the cipher takes (768 bits for XTS's 512 and HMAC-SHA256's 256): luksFormat without integrity would refuse it after the wipe | `dev` | report |
+| `fs_unrecognised` | unrecognised.rs `unrecognised_problems`: a device with nothing recognised on it (`content` null) that fstab, the mounts or `backup_sources` name, on a disk being restored, or a whole disk with no partition table (which gets no target), or (2026-12-22) a whole disk with a GPT, of which a dump has the table alone (it gets its target): one with something made over an older table, or a partitioned one that a line of fstab names by mistake; not for a `noauto` line, and `nofail` spares only a disk with no table | `dev` (the device or `VG/LV`, as `--accept-empty` takes it), `mount`, `type`, `by` (`fstab`, `mounted`, `backup_sources`) | report, or the shell: `--accept-empty` with `dev` (never for `/`): bko-rescue's < It may come back empty > asks about that `dev` alone, the focus on No; bko-stick-restore `--accept-empty DEV` |
 | `only_copy` | unbacked.rs `only_copy_problems` (audit r2stacks-3): a filesystem format makes anew, or can't make and leaves empty (NTFS, another system's), that was mounted nowhere when the dump was made (the `not_restored` note's `unmounted_fs`) is on a target this run wipes or formats right now, as the dump found it (its type and UUID, and an ext's creation time or a used space at least the dump's): the source's own disk restored in place, where it is the only copy; not on a target this session's partition stage wrote.  And left_out.rs `problems` (QA 22), where bko-backup marked something in its layout (`left_out`): a target this run wipes, partitions or formats that is one of the source's disks with such a thing on it, or that holds anything such a thing was in or on, holds something now that isn't accounted for.  Accounted for: a file system the backup has (same type and UUID); a container, group, pool or array of the source in which nothing was left out; swap, zeros, a FAT with no files, load's own earlier work; a BitLocker volume or a closed LUKS container that is the same one as at the backup, which the notes name.  What can't be told isn't.  One for each thing (a pool's datasets are one, and an array's or a pool's members), but for one that the plan has another problem for that `--accept-empty` answers | `dev` (the source device, or the name a person knows it by, or, for what the layout doesn't know, where it is on the target: `/dev/vda4`, `/dev/vda:2048` for a sector where no partition begins any more; as `--accept-empty` takes it), `target`, `type`, `mount` (fstab's mount point, or the dataset's, or empty), `by` (`setup` for what bko-backup left out, `found` for what else is there), `more` (how many other datasets of `dev`'s pool it is about, when it is) | the shell: mount it and back up again, or `--accept-empty` with `dev` on an explicit yes: bko-rescue's < It may be erased > asks about that `dev` alone ("Erase its only copy?", the focus on No); bko-stick-restore `--accept-empty DEV` |
 | `zfs_stale_pool` | unbacked.rs `stale_pool_problems` (audit 2026-12-14 list A, entry 6; FIXES A14, Batch 3 concern 2): an exported pool with an imported pool's name but another GUID (the WARNING note "isn't the imported POOL ... but another pool of that name"; nothing restores it, no backup has it) holds its label right now on a target this run's partition stage wipes: the source's own disk restored in place with `--erase`, which would erase that pool and end with exit 0; for a pool on LUKS or md (review-today P-5, `stacked_stale_problem`), the target holds right now the container under it whose wipe erases it (the same type and UUID, an md member's creation time too): a LUKS container load formats anew (also under LVM or md), or the members of an md array whose data begins in the first 4 MiB and ends in the last 1 MiB of each (so the stage zeroes all four labels; for a pool on a partition of the array, md9p1 as ZFS makes it on an md device given whole, the array's table goes with its front, and load makes no partitions inside an md array); not an LV on a plain PV, a LUKS2 header the dump kept, or an md array whose data begins past 4 MiB (they are put back where they were, the pool's front labels kept); not on a blank target or one holding something else (the note alone), not on a target this session's partition stage wrote, not on a run whose partition stage doesn't run | `dev` (the source device, as `--accept-empty` takes it: for a pool on LUKS or md, the device-mapper or md device the pool is on, or the array's partition), `target`, `pool` (its name, the imported pool's too), `guid` (the stale pool's), `live_guid` (the imported pool's); for a pool on LUKS or md, `container` (`crypto_LUKS` or `linux_raid_member`, the container found) and `container_at` (the target's device that holds it, kernel name) | the shell: import it under another name (`zpool import GUID NEWNAME`) and dump and back up again, or restore onto another disk, or `zpool labelclear` it; or `--accept-empty` with `dev` on an explicit yes, which erases it as before: bko-rescue's < It may be erased > asks about that `dev` alone ("Erase an old pool?", naming the disk it is on, `pool` and both GUIDs, the focus on No); bko-stick-restore `--accept-empty DEV` |
 | `zfs_not_imported` | unbacked.rs `pool_not_imported` (QA 2): a ZFS pool the dump found by its labels that wasn't imported when it was made, nor another of its name (that one: `zfs_stale_pool`): no backup has it, and the dump doesn't say what it was made of. On any target. A destroyed pool's labels (state 2) are a note | `dev` (a device of the pool, as `--accept-empty` takes it; any of its devices is taken), `pool` (its name), `guid` | import it and dump and back up again, or `--accept-empty` with `dev` on an explicit yes, after which nothing is made on its devices: bko-rescue's < It may come back empty > asks about that pool alone ("Restore without a pool?", the focus on No); bko-stick-restore `--accept-empty DEV` |
-| `disk_not_in_backup` | unbacked.rs `other_disk_problems` (audit 2026-12-14 A6: KDE Linux, Tiny Hat, Puppy, EasyOS, Ubuntu Core) and load/steamos.rs `steamos_layout_problems`: a system whose backup is its own tree only, and a used disk of the layout that holds none of that tree, so a restore would erase its target and leave it empty; one problem for all such disks (coded 2026-12-18; `other` before) | `disks` (the layout's disks, as `--leave-out-disk` takes them), `system` (the disks that hold the tree, as `dump --only-disk` takes them), `os` (`KDE Linux`, `Tiny Hat`, `Puppy`, `EasyOS`, `Ubuntu Core`, `SteamOS`) | Disks (asked once, before a target is chosen) or Review: `--leave-out-disk` with each of `disks`, on an explicit yes (No is the default); else dump again with `--only-disk` |
+| `disk_not_in_backup` | unbacked.rs `other_disk_problems` (audit 2026-12-14 A6: KDE Linux, Tiny Hat, Puppy, EasyOS, Ubuntu Core; ZimaOS since 2026-12-23) and load/steamos.rs `steamos_layout_problems`: a system whose backup is its own tree only, and a used disk of the layout that holds none of that tree, so a restore would erase its target and leave it empty; one problem for all such disks (coded 2026-12-18; `other` before) | `disks` (the layout's disks, as `--leave-out-disk` takes them), `system` (the disks that hold the tree, as `dump --only-disk` takes them), `os` (`KDE Linux`, `Tiny Hat`, `Puppy`, `EasyOS`, `Ubuntu Core`, `ZimaOS`, `SteamOS`) | Disks (asked once, before a target is chosen) or Review: `--leave-out-disk` with each of `disks`, on an explicit yes (No is the default); else dump again with `--only-disk` |
 | `raw_image_missing` | rawlist.rs `check`: `--repo`'s snapshot, listed before anything is written, doesn't hold a raw volume's or raw partition's image as the plan needs it | `path` (the image; null: all of them), `why` (`missing`, `size`, `unlisted`: the listing failed); with `size`, `have_bytes` and `need_bytes` | another snapshot, or report |
 | `from_bug_report` | plan.rs | | restore from the dump itself |
 | `not_root` | plan.rs | | internal |
-| `unsupported` | commands.rs and the families: a layout feature load doesn't build | `what`: the feature, among them `--new-uuids`, a filesystem type load can't make (its name), `bcachefs_encrypted`, `bcachefs_multi_device`, `jfs_external_log`, and (audit B2, each one the dump warns of too) `md_external_metadata` (an md array of firmware RAID: `external:` metadata, Intel IMSM or DDF, which `mdadm --create` refuses after the wipe), `bcache` (a bcache backing or cache device; also a bcachefs with `nr_devices` 0, which an older dump took bcache's superblock for), `xfs_realtime` (an XFS with `realtime_blocks` > 0: mkfs.xfs would get no `-r rtdev=`) | report |
+| `unsupported` | commands.rs and the families: a layout feature load doesn't build | `what`: the feature, among them `--new-uuids`, a filesystem type load can't make (its name), `bcachefs_encrypted`, `bcachefs_multi_device`, `jfs_external_log`, and (audit B2, each one the dump warns of too) `md_external_metadata` (an md array of firmware RAID: `external:` metadata, Intel IMSM or DDF, which `mdadm --create` refuses after the wipe), `bcache` (a bcache backing or cache device; also a bcachefs with `nr_devices` 0, which an older dump took bcache's superblock for), `xfs_realtime` (an XFS with `realtime_blocks` > 0: mkfs.xfs would get no `-r rtdev=`), `btrfs_seed_boot` (seeds.rs, 2026-12-24, as the next: the boot configuration names a seed device's btrfs for the root, or /boot, where the source had the one built on it), `btrfs_device_too_small` (`dev`; a device of a btrfs with seeds, or with fewer devices here, on which mkfs.btrfs makes none).  `ext_size`: an ext2/3/4 bigger than mke2fs makes with its features, as `resize2fs` can grow one (dump doesn't warn of it), or a bigalloc one that a fit makes too small for its inodes.  Without `what` (2026-12-22, unmakeable.rs, dump warns of each): `disk`, a disk whose table load can't make (on Linux an MBR with no partition; a partition from sector 0; on the other systems (2026-12-23) an extended partition, or a table `write-table` can't put on the target, as one that goes past its end: refused only where this run writes the table, but an extended partition with Haiku's `/` in it always, other/haiku.rs), or `vg`, a volume group with a PV that is on no device of the dump, as one on a disk that keeps an older GPT, or a group none of whose PVs is in the dump for that reason | report; for `disk`, `--leave-out-disk` with it where the system doesn't need that disk, by hand only (the text says whether, and what to do else) |
 | `other` | every site not yet coded | | its text; blocks; Try again, Shell, Report |
 
 ### Notes
@@ -2054,7 +2177,13 @@ writes it, as since RT10n each disk has its own `--fit` and a shrink
 never grows another disk), `pool_renamed` (`pool`, `as`),
 `partition_runs` (`--erase` and no record: the disk is let go of and
 wiped), `release` (what holds a target is stopped first), `source_empty`
-(`disk`), `luks_pbkdf`, `reformat` (`mount`, `from`, `to`), `token`
+(`disk`), `luks_pbkdf`, `luks_defaults` (`dev`: `--accept-luks-defaults`'s
+container, and what of the source's isn't kept),
+`luks_integrity_dropped` (`dev`: a LUKS2 container with inline integrity,
+the requirement `inline-hw-tags`, made anew without it),
+`kept_header_requirement` (`dev`, `requirements`: a kept LUKS2 header's
+that not every cryptsetup restores), `reformat` (`mount`,
+`from`, `to`), `token`
 (a token not restored), `stays_attached` (softraid),
 `zfs_features_unchecked` (`pools`: `zpool upgrade -v` answered with no
 feature table bko-holt can read, so `zfs_feature_unknown` wasn't checked),
@@ -2062,11 +2191,16 @@ feature table bko-holt can read, so `zfs_feature_unknown` wasn't checked),
 `driver`, `memory` or `trial`; `kernel_cannot_mount` couldn't be checked),
 `raw_images_unchecked` (a plan that would have the archiver ask for the
 password, so `raw_image_missing` wasn't checked; in `--json` documents
-too since GN8, as the plain plan has it. Where the plain plan lists the
+too since GN8, as the plain plan has it; in the plain plan alone, one
+whose repository's address has `REDACTED` for its password, as
+report-bug's plan of a recorded run. Where the plain plan lists the
 images but `--json` doesn't (a password variable set, or one in the repo
 URL beside `--password-file`), the document's `text` still lacks the
 listing; those documents are refused by `password_needed` or
 `repo_has_password` anyway),
+`snapshot_unchecked` (the run goes on with this session's copy, and nothing
+says whether that is of `--snapshot`'s, as one of the two is a word such as
+`latest` and the archiver didn't say which snapshot it is; J10),
 `duplicate_name` (`spec`, `mount` or `name`, `devices`, `picked`,
 `picked_by`, `link`: an fstab or crypttab tag, or udev's link of one,
 that more than one filesystem, LUKS header, swap area or partition held on
@@ -2077,16 +2211,20 @@ renaming one), `bystanders` (`disks`: the disks attached here that
 written; plan and status list them), `not_restored` (`device`, `what`:
 `unmounted_fs`, a filesystem the dump saw mounted nowhere, or
 `not_in_tree`, one mounted but outside the own tree that is the backup of
-KDE Linux, Tiny Hat, Puppy, EasyOS or Ubuntu Core; `mount`, fstab's mount
-point, where it has a line: format makes it anew, or leaves its
+KDE Linux, Tiny Hat, Puppy, EasyOS, Ubuntu Core or ZimaOS; `mount`, fstab's
+mount point, where it has a line: format makes it anew, or leaves its
 partition empty where it can't make one (NTFS, another system's), and the
-restore puts nothing in it, since no backup of files has its files; an
-LV's is still
-`other`; load/unbacked.rs), and `other` (among them, audit B5's
+restore puts nothing in it, since no backup of files has its files; an LV's
+is still `other`; load/unbacked.rs; or, since 2026-12-24, `btrfs_seed`, a
+btrfs's seed device, made one of its ordinary devices, or a seed that
+nothing is built on, made an ordinary btrfs, all its files restored:
+load/seeds.rs), and `other` (among them, audit B5's
 WARNING notes on BIOS boot code a restore doesn't write back: a disk that
 boots by BIOS too, GRUB in a partition behind another MBR's code, a hybrid
 MBR, a Puppy booted by BIOS; layload.md, "BIOS boot code that isn't
-written back").  Done's
+written back"; and, of a Haiku dump by an older bko-holt, the partitions
+load renumbered, and a WARNING where that dump lacks the EFI system
+partition's files: other/haiku.rs `layout_notes`).  Done's
 "after the first start" lines come from `token`, `pool_renamed`,
 `reformat` and the `tokens` list.
 
@@ -2136,7 +2274,7 @@ fit's own (one rule, fit's, so the stick never does its own sums):
 | `most_bytes` | the most the file system could get on this disk: the disk less the other partitions as they are, rounded down to fit's MiB, less what its container takes (LUKS header, LVM metadata) |
 | `data_fits` | fit's own data test (the `data_fits` fit::one calls) on the shrink this disk needs, whatever the percentage: so `smaller` with `fill` has it true and `data_wont_fit` false.  Null when fit has no usage (`reason` `no_usage`).  A unit test holds it equal to `needed_bytes <= most_bytes` over the corpus |
 | `reason` | for `cant_resize` and `data_wont_fit`, `fit_refused`'s reason code (or `data`), else null |
-| `grow` | for a bigger disk, `{"possible", "to_bytes", "why", "mount_stays", "unused_bytes"}`: `possible` true and `to_bytes` the largest partition's size with `--fit SRC=fill` (J16), or `possible` false and `why`, fit's sentence (ZFS, another family, a partition at an MBR entry's limit, no room past a whole MiB).  Null for any other disk (built RT10n).  `mount_stays` (since its review fixes): fit's sentence where what is mounted on the largest keeps its size and only the partition grows (an LVM physical volume: the new extents stay free in the volume group; a thin pool, which takes them; a filesystem that didn't fill its partition), else null; so a screen names the partition, not `mount`, as what grows.  `unused_bytes`: what fill still leaves unused past the last partition (an MBR entry's reach), 0 where the largest takes the whole disk |
+| `grow` | for a bigger disk, `{"possible", "to_bytes", "why", "mount_stays", "unused_bytes"}`: `possible` true and `to_bytes` the largest partition's size with `--fit SRC=fill` (J16), or `possible` false and `why`, fit's sentence (ZFS, another family, a partition at an MBR entry's limit, no room past a whole MiB).  Null for any other disk (built RT10n).  `mount_stays` (since its review fixes): fit's sentence where what is mounted on the largest keeps its size and only the partition grows (an LVM physical volume: the new extents stay free in the volume group; a thin pool, which takes them; a filesystem that didn't fill its partition, or already is the most its mkfs makes), else null; so a screen names the partition, not `mount`, as what grows.  `unused_bytes`: what fill still leaves unused past the last partition (an MBR entry's reach), 0 where the largest takes the whole disk |
 | `why` | a sentence, bko-holt's, for `cant_resize`, `data_wont_fit` (and an older bko-holt's `beyond_limit`) |
 
 - Worked out by calling `fit::one` (private today: made `pub(crate)`)
@@ -2273,7 +2411,8 @@ built" after the open points; the farm proof is the user's, below.
   size (`resize_fs`'s rule, restore fidelity), so growing the LV would
   only add room inside it: `fill-lv` is refused for it ("the ext4 on
   vg/root was 40 GB in a 50 GB LV at the backup, so it keeps its size")
-  and the screen doesn't offer it.  Nothing shrinks, so no data check.
+  and the screen doesn't offer it.  The same for one that already is the
+  most its mkfs makes.  Nothing shrinks, so no data check.
 - **What the plan says.**  `sizes[].grow` gains `lv`: null where `fill`
   already grows what is mounted (`mount_stays` null), where the largest
   partition holds no LVM, or where `grow.possible` is false; else
@@ -2505,15 +2644,25 @@ the rigs see nothing new.
 
 - When `restore` starts, load removes `RUN_DIR/restore.done` and writes
   `RUN_DIR/restore.started` (beside `boot.done`), naming the layout (host
-  and dump time) and the targets.  A `partition` stage that runs removes
+  and dump time), the targets and the snapshot (its ID, below; the other
+  marks with "the copy marks' text" name none).  A `partition` stage
+  that runs removes
   both before its first command (the disks are new again), and under
-  `--json` `boot.done` too.  The marks are written in text mode as well
+  `--json` `boot.done` too; a `format` stage that ended removes
+  `restore.started` (what the copy was in is new).
+  `RUN_DIR/copied/HASH` for each target (HASH as in layload.md's
+  `unformatted/HASH`) is written and removed with it, and names the
+  snapshot on that disk: `restore.started` is the session's only one, and a
+  run onto another disk removes or replaces it (QA 3).
+  The marks are written in text mode as well
   (in RAM), so a JSON run after a text run sees the truth.
 - `restore.done`, with the same text, is written where `boot.done` is:
   after the stage's last command (the shared snapshots' read-only flags,
   `thin_restore`'s raw volumes and LV snapshots, the atimes' capture all
   come after the archiver) and after the stage's read-back.  Neither is
-  ever written into the restored tree (Principle 3).
+  ever written into the restored tree (Principle 3).  With it goes
+  `RUN_DIR/finished/HASH` for each target, which stays until a stage makes
+  the disk anew (J19).
 - Under `--json`, status's restore row is done only with `restore.done`
   (see `bko-holt-status`), and `--through`'s skip reads that row, so a
   stopped, failed or half-done copy always runs again.  A reboot forgets
@@ -2525,6 +2674,44 @@ the rigs see nothing new.
   meta-3, VM M2-T2).  The stage's own read-back reads the tree alone.
   In both modes, with `--repo`, the row is done only with the thin snapshots
   the stage makes (layload.md, "`assemble`").
+- A copy is gone on with, and is done, only for the snapshot it is of, in
+  both modes: the archiver deletes nothing, so another's over it would
+  leave both backups' files there.  With `--repo` and another
+  `--snapshot` than the marks', on any of the same targets, status has no
+  Go on and a run that would copy there is `other_snapshot`, exit 4,
+  nothing written, `--only restore` too.  A text run whose plan has format
+  make the disks anew first may still find it done: an md array made again
+  gives back what it held.  So it asks again before the copy: exit 4, the
+  tree mounted, nothing copied.  It is another snapshot with another path,
+  or with two IDs neither of which is the start of the other; one reached
+  through a copy of the repository has another ID, so it is another.
+  Without `--repo`, or with marks that name none (an older bko-holt's), the
+  layout and the targets alone decide.  After a reboot nothing says which
+  it was: bko-rescue's Resume says so (rescue-screens.md, "7. Resume
+  offer").
+- `latest`, or another word (`latest~1`), is the ID the archiver gives for
+  it (`load/snapid.rs`; `snapshots --json WORD`, once a run): the marks name
+  that ID as the copy begins, and a later run compares the ID its own word
+  has by then, so a `latest` that is a newer backup by now is another
+  snapshot.  A run with an ID never asks, nor one that copies nothing.
+  Where the archiver doesn't say (it fails, an older one, an answer load
+  can't read; one that would ask for the password in a run without
+  `--commit`; in such a run, an address with `REDACTED` for its password,
+  which it isn't asked with: report-bug's plan and status of a recorded run
+  have that; a password from a pipe, read only once, which the copy needs),
+  the restore runs all the same: the mark names the word (an ID it named
+  already stays), a word and an ID count as one snapshot, as the same word
+  twice does, and two words that differ as two.  The run says so: a WARNING
+  as the copy begins, and the note `snapshot_unchecked` in a run that goes
+  on with such a copy.  So in text mode without `--password-file` the
+  archiver asks for the password twice.
+- A copy that ended before it wrote anything (the archiver knows no such ID,
+  or can't open the repository) is no snapshot's: `restore.started` then
+  names the one it named before the stage, or none, and another snapshot
+  goes on.  Load compares what lstat says of every path in the tree before
+  the archiver's command and after it (`load/treestate.rs`; only where the
+  mark would change, so on a first copy into file systems just made); where
+  it can't read one, the mark stays.
 
 ### Never over the old system (J19)
 
@@ -2550,6 +2737,18 @@ mut-1, for a run that would wipe (below):
   `remake_after_restore`.  The ways on are `--only open` and
   `--only mount`, or Start again (`--only partition` with `--erase`, then
   `--through`), which wipes first.
+- **Nor under a finished one, in text mode too** (QA 3), whose users run
+  single stages and make things by hand: once a restore stage has ended
+  (`RUN_DIR/finished/HASH`, by the target's size, serial and WWID, as
+  `unformatted/HASH`; gone as a stage that makes the disk anew begins), a
+  run in which `assemble` or `format` would make anew what is on a target
+  that `--erase` doesn't name, with no `partition` stage of its own, has the
+  same code.  Without this, `--through mount` after `--only close` made the
+  containers and pools a finished restore was in anew, and one over file
+  systems made by hand formatted them.  An md array made again holds what
+  it held, so where `assemble` makes arrays alone it runs, and the question
+  is asked again if `format`'s turn does come: exit 4, the arrays open,
+  nothing formatted.
 - **Nor under a kept LUKS2 header, restore begun or not**
   (`load/keptwipe.rs`; layload.md, "Stages check the disks").  `assemble` clears such a
   container before its header goes back, so a run or plan in which it would
@@ -2565,10 +2764,11 @@ mut-1, for a run that would wipe (below):
   two.  bko-stick-restore and bs1-restore take the second: refused for this
   alone, they plan `--only partition` (no `--commit`), and after their own
   confirmation to erase the disk run it, then `--through restore`.
+  bko-stick-restore does the same for `other_snapshot`.
 - The plan shows both ahead (`will_erase`, `writes`, and the problems), so
   Review's ERASED list is bko-holt's.
-- Text mode got the erase gate (not `remake_after_restore`'s
-  restore-begun check; the kept LUKS2 header's, above, it has too) after
+- Text mode got the erase gate (of `remake_after_restore`'s checks it has
+  the finished restore's and the kept LUKS2 header's, above) after
   audit mut-1 and mut-10 (2026-12-15): without it a `--commit` with no
   `--erase` onto the source's own disk wiped it when the partition stage
   ran (its table changed since the dump, or for another target's sake),
@@ -2634,7 +2834,8 @@ mut-1, for a run that would wipe (below):
 disks the first run made, that's a new `luksFormat`, `mdadm --create`,
 `pvcreate`, `zpool create`, losing what the first run restored.  After a
 reboot nothing is open, so assemble's row is not done and `--through`
-would do the same.  J19's gate refuses both under `--json`; Resume's "open
+would do the same.  J19's gate refuses both under `--json`, and text mode
+over a restore that finished in the same session; Resume's "open
 what exists" needs a stage that only opens:
 
 - `open`, not in `Stage::WRITING` (so `--through` never runs it), run as
@@ -2749,6 +2950,35 @@ them, as an aligned mkfs.fat makes it; one that isn't keeps its count:
 its heads, with the sectors per track load chose before.  A dump without
 them (older), or with a zero: as before (`fat_geometry`).
 Both are compared by HoltTest's judge, like the other FAT fields.
+
+### A btrfs on seed devices (2026-12-24)
+
+`btrfstune -S 1 A` makes a btrfs a seed; `btrfs device add B` on its mount
+then makes a new one, with a UUID of its own, whose devices are both.  Its
+`storage.btrfs` entry has `seeds`, absent for one that has all its devices
+itself, and empty for one that lacks some, none of them a seed: each one's
+`devid` in it, the `uuid` of the btrfs it is of, and its `device` (null
+where the dump hasn't got it, or has two).  A seed under a seed is listed
+too.  `devices` stays those with the entry's own UUID, and the seed keeps
+its own entry, so an older load does as it did.  A seed's content has
+`seeding: true` (its superblock's flag).  Where the kernel has the btrfs
+mounted, sysfs says it (`devinfo/N/fsid`, from Linux 5.17; before, the
+names in `devices/`); mounted nowhere, its chunk tree does (`btrfs
+inspect-internal dump-tree`), and gives its `allocation_profiles` as well.
+Mounted, such an entry also has `metadata.bytes_used`: how much of the
+superblock's `bytes_used` is metadata, which it counts once however often
+the profile stores it.
+One line of `warnings` says it, and what no backup has: what was changed or
+deleted of the seed's since.
+
+load's layout (`load/seeds.rs` `merged`) has the seed's devices in the
+entry's `devices`, and what they were in `merged_seeds`.  An fstab line
+that names the seed by its UUID, where `storage.mounts` has the new btrfs
+mounted, has the new one's in `spec` there and the seed's in `spec_was`;
+the boot stage changes the restored fstab so (`bko-holt rewrite
+--fstab-uuid OLD=NEW`).  `--reformat` takes the seeds' out of `devices`
+again (`apart`): they hold nothing then, `emptied_seeds` has what they were,
+and a line that named one by its device gets the new one's UUID too.
 
 ### Schema
 
@@ -2928,6 +3158,34 @@ once.
   point stay; on another line that names such a type as a word (findmnt
   with more columns), each list of options (`a=b,c`) is.  load's own
   output and log hide the same (Common rules).
+- The password in an address among the reported run's own arguments is
+  `REDACTED` wherever the report, its summary or its notes have it,
+  `--no-redact` or not (`redact::Passwords`; review of QA 30).  It is
+  found by its place, after the login name and before the server, after
+  its option's name for an rclone remote's (`pass=`), and wherever the
+  address stands as it was given; and
+  never replaced as a word: one that is a word of the report's too would
+  be told by the gaps.  So is its start, as far as it is named, where a
+  URL's server part, or what Go quotes of a URL, ends at
+  a `/`, `#` or `?`: the archivers and ssh then take the login name for
+  the server, and digits for its port (`connect to host USER port 1234`).
+  An address that can be read in two ways (`https://nas:80/a@b`: a login
+  and its password, or a server, its port and a folder) is read in both,
+  and the summary doesn't print what that teaches.  `--repo`'s value may
+  lack its scheme, or a slash of it (`zelda:PASSWORD@hyrule:/castle`,
+  `https:/zelda:...`).  In the `command:` line and the plan's, the value
+  of a flag load doesn't know (`-p PASSWORD`) and a second layout file are
+  `REDACTED`, unless it is a `.json` file, a device or an address with its
+  scheme; so are they where load refuses them.
+- A repository's login name, server or folder, or a relative key file's
+  name, that is a word of bko-holt's help or of the dump's is replaced
+  only where it stands as that (`restic@`, `//repo.`, `'storage'`,
+  `--ssh-key disk`; review of QA 30): `restic-bko`, `--repo` and the JSON
+  keys stay.  Those three do too for an sftp repository's login name and
+  server, a log's `OPENDAL_USER=restic` among them, which are replaced
+  wherever else they are a word (`authentication failures for restic`).
+  The names a certificate error lists (`valid for A, not B`) are
+  hostnames, the server's own.
 
 ## What each screen needs, and where it comes from
 
@@ -3033,7 +3291,8 @@ RT10h:
      (J17); `part`/`parts` restart the bar per archiver run ("part 2 of
      21").
   4. `failed` gains `code`, `program`, `tail`; `end` gains `stopped`; new
-     `stopping`, `warning`, `problems` (shown, the run blocked).
+     `stopping`, `warning` (its text on the restore's last screen:
+     rescue-screens.md, "10a. Done"), `problems` (shown, the run blocked).
   5. `end` with exit 5 reads as stopped, and 101 as bko-holt's own
      failure ("bko-holt stopped on an internal error: report it"), not as
      a stage's failure.
@@ -3118,6 +3377,8 @@ RT10h:
   overlay's disk images compared before and after) and end 0.
 - **HoltTest2 and OtterGrind1:** unchanged; RT10 lands in small commits,
   each with the text goldens passing, and none during a freeze run.
+  (HoltTest2 has two of the `HT_VARIANT=json` runs since 2026-12-23:
+  rescue-tui.md, "The +json cells".)
 
 ## Code changes in holt
 
@@ -3340,10 +3601,11 @@ fixtures and every scenario (199 files), pass.
     its count of differences (and judge.py fs's on Linux).  What it
     ignored, a boot's own fields, may differ: omnios58's text run ignored
     45 fields, its `--json` run 43, with 0 differences each.
-  - No Test2 cell is a json one: the drivers' json lines are `# t2-only:
-    json` blocks, the json files are `kinds.linux/bsd.variants.json`'s
-    harness in holt/spec.json (not in `variants_run`) and in
-    policy.unmapped_ignore, so no cell is re-keyed or made due.
+  - No Test2 cell was a json one (two are since 2026-12-23: rescue-tui.md,
+    "The +json cells"): the drivers' json lines are `# t2-only: json`
+    blocks, the json files `kinds.linux/bsd.variants.json`'s harness in
+    holt/spec.json (then not in `variants_run`) and in
+    policy.unmapped_ignore, so no cell was re-keyed or made due.
 - **Found, not fixed (for RT10o and RT12):** on OpenBSD the plan's hash
   changes after the partition stage.  The target's "kernel serial" there
   is its disklabel's DUID (`other/labelled.rs`: `RawDisk.serial` from
@@ -4980,7 +5242,9 @@ the backup tool: it writes the dump as it is.
   or with null, takes `boot_prompt`'s one answer; a key a list names
   nowhere isn't asked at start-up (since the review fixes; first it took
   `boot_prompt`'s too) (`keyboard::key_prompt`,
-  rescue/src/app/keyboard.rs); one passphrase at
+  rescue/src/app/keyboard.rs); a US that an older dump took from
+  Debian's initramfs.conf alone isn't known (`guessed_us`, the same
+  file; QA 29); one passphrase at
   prompts of different layouts gets the line, not an offer
   (`kb_start_differs`, rescue/src/app/strings.rs; open question 47); with
   more than one passphrase the offer names what it opens, by its mount
@@ -5796,7 +6060,11 @@ Tiny Hat) get neither.  The schema stays 1.
   map.  Linux: none unless crypttab, a LUKS container or a ZFS
   `keylocation=prompt` says one is asked; then GRUB (cryptodisk; US
   unless grub.cfg loads a keymap) or the initramfs, by builder:
-  initramfs-tools `KEYMAP=y`, dracut's i18n module, mkinitcpio's
+  initramfs-tools `KEYMAP=y` from the last file mkinitramfs reads (a
+  package's `conf-hooks.d` comes after initramfs.conf) with
+  console-setup installed (`/etc/default/keyboard`'s layout, not X11's
+  own; not known where its `KMAP` names a map instead), dracut's i18n
+  module, mkinitcpio's
   keymap or sd-vconsole hook before encrypt, booster `vconsole: true`,
   mkinitfs's keymap feature.  FreeBSD with GELI: the loader, US.
   OpenBSD with softraid CRYPTO: boot, US.  `boot_prompt.xkb` is new to
@@ -5908,7 +6176,8 @@ Built 2026-12-07 (d7bffdb1), from two reviews of aa54ac78 and 52cfda14.
   running system asks after switch-root, with the console's map, for
   crypttab's other entries and for other ZFS keys read at a prompt:
   `boot_prompt.where` `system` (new), its `xkb` the console's keymap,
-  else Debian's setupcon map, else US.  Nothing is asked for a crypttab
+  else Debian's setupcon map (as in the initramfs), else US.  Nothing is
+  asked for a crypttab
   entry with `noauto` or with a key (a key file, random keys for swap),
   or for a LUKS container no one opens at start-up.  Both prompts in one
   layout: the initramfs's answer, its `why` naming both.  In different
@@ -5988,12 +6257,22 @@ warnings in stick.rs's tests (26a79e4a).
   and `time.*` enter the layout digest (`LAYOUT_DROP`), so every guest's
   `holt.digest` moves once, when the next image round's dumps carry the
   sections.
-- Ubuntu 24.04 (initramfs-tools): whether its initramfs loads a keymap
-  with `KEYMAP=n` is unverified.  packages.ubuntu.com's noble file lists
-  of console-setup and console-setup-linux show no initramfs hook;
-  initramfs-tools' own list didn't load.  Ubuntu 26.04 and later use
-  dracut.  Check on ubuntu24-luks before an image round ships the
-  sections.
+- Ubuntu 24.04 (initramfs-tools), whether its initramfs loads a keymap
+  with `KEYMAP=n`: answered 2026-12-23 from the packages' sources (QA 29;
+  no guest was booted to see it).  It does, and so does Debian's,
+  wherever the initramfs asks for a passphrase:
+  - mkinitramfs reads the packages' `conf-hooks.d` last, and
+    cryptsetup-initramfs's says `KEYMAP=y` and `FRAMEBUFFER=y`, whatever
+    initramfs.conf says (sources.debian.org, cryptsetup 2:2.6.1 and
+    2:2.7.5; noble's 2:2.7.0 has the file).  OpenZFS's `zfs` says the
+    same (contrib/initramfs).
+  - Debian: initramfs-tools' `hooks/keymap` then has setupcon
+    (console-setup) compile the map from `/etc/default/keyboard`.
+  - Ubuntu: its initramfs-tools has no such hook, but
+    keyboard-configuration has: `hooks/console_setup` and an `init-top`
+    script load the map setupcon saved wherever `FRAMEBUFFER` is set
+    (packages.ubuntu.com's noble file list; patches.ubuntu.com,
+    console-setup).
 - An image and release round, as for RT10l.
 
 **Tested:**
@@ -7265,8 +7544,8 @@ Built 2026-12-07 (RT10N_FIX).
     over a US console is caught.
 34. **Two start-up prompts in different layouts** (from the review of
     RT10l, 2026-12-07; answered: approved 2026-12-07 by the user, the recommendation; built 2026-12-08, 3f96935f and 6072e989; review fixes 08fe790f and "holt-json, rescue-tui, rescue-screens, stick-config, holt: review fixes for oq34": "What open question 34 built").  One `boot_prompt` per machine can't say
-    which passphrase takes which layout.  Debian with LUKS / (the
-    initramfs asks, US with `KEYMAP=n`) and LUKS /home in crypttab
+    which passphrase takes which layout.  Arch with LUKS / and no `keymap`
+    hook (the initramfs asks, in US) and LUKS /home in crypttab
     (systemd-cryptsetup asks, in German) is one such machine.  Today the
     dump gives no layout there and bko-rescue offers neither.
     *Recommended:* a `prompts` list beside `boot_prompt`, one entry per
@@ -7607,11 +7886,16 @@ Built 2026-12-07 (RT10N_FIX).
     always set, root when the address names none.  restic-bko keeps its
     own `sftp:` backend: an address goes to it as it is, and `--ssh-key`
     is refused.  `report-bug` takes `--ssh-key`'s and `OPENDAL_KEY`'s
-    paths as key files and an sftp repository's host and login name (root
+    paths as key files and a repository's host and login name (root
     kept) as a hostname and a user name, its folder as a secret when 8
-    characters or more (a shorter one only where it is named as
-    `OPENDAL_ROOT`: `OPENDAL_ROOT=R` and the env pair, e8943e2a), from
-    `--repo` and from the `OPENDAL_*` variables alone.  The ssh masters
+    characters or more (a shorter one, or a word of the report's own, only
+    where it is named as `OPENDAL_ROOT`: `OPENDAL_ROOT=R` and the env
+    pair, e8943e2a, or follows its host), from any address (`rest:` and
+    restic's `sftp:`
+    too, percent-encoded or not) and from the `OPENDAL_*` variables
+    alone: in the documents, the logs and the run's own arguments,
+    `--flag VALUE` or `--flag=VALUE`, whether load takes them or not
+    (QA 30).  The ssh masters
     opendal's ssh leaves (`ssh -M -f -o ControlPersist=yes`, a daemon out
     of the archiver's group) are ended after each run however it ended:
     each sftp run gets its own `XDG_STATE_HOME` and its sockets get `ssh
@@ -7669,9 +7953,9 @@ Built 2026-12-07 (RT10N_FIX).
       from the same commit (22704182); `--accept-empty DEV` likewise only
       for its `fs_unrecognised`, `only_copy`, `zfs_stale_pool` and
       `zfs_not_imported` problems, which only a bko-holt that takes it
-      writes.
+      writes; `--accept-luks-defaults` only for its `luks_unread` problem.
     - `--leave-out-disk`: only for bko-holt's own `disk_not_in_backup`
-      problem (coded 2026-12-18; the flag is older, 2026-12-03).
+      problem, not for `unsupported` with `disk` (coded 2026-12-18; the flag is older, 2026-12-03).
     - Not covered before: load's `--only-disk` (3997e3e5, 2026-12-05,
       after `snapshot_layout` and before `open_stage`), passed on every
       plan from Review on, dry runs too; `--wipe-secret` (e6ad44ee,

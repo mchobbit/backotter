@@ -58,8 +58,9 @@ pub fn table_id(t: &Table) -> String {
 impl TargetDisk {
     /// Whether an earlier stage of this layout wrote what's here: the
     /// source's partition table identifier, or only the source's own
-    /// filesystem and container UUIDs.
-    pub fn is_ours(&self, src: &Disk, layout_uuids: &[String]) -> bool {
+    /// filesystem and container UUIDs (on a member of one of its md arrays
+    /// what is in the array too: `LayoutUuids`).
+    pub fn is_ours(&self, src: &Disk, layout: &LayoutUuids) -> bool {
         // An MBR's signature of 0 is no identity: a FAT boot sector has one.
         let table = match (
             &self.table,
@@ -71,7 +72,9 @@ impl TargetDisk {
             (Some(t), Some(id)) => table_id(t).eq_ignore_ascii_case(id),
             _ => false,
         };
-        table || (!self.uuids.is_empty() && self.uuids.iter().all(|u| layout_uuids.contains(u)))
+        table
+            || (!self.uuids.is_empty()
+                && (self.uuids.iter()).all(|u| layout.contains(u) || layout.in_array(u, self)))
     }
 
     pub fn path(&self) -> String {
@@ -544,6 +547,10 @@ pub struct Mapping {
     /// GPT's protective MBR entry reaches the end of a bigger target
     /// (`hybrid_mbr`, load/biosboot.rs).
     pub target_bytes: Vec<(String, u64)>,
+    /// Whether this run's partition stage runs (`partition_runs`), and so
+    /// writes each disk's table (load/unmakeable.rs, other/haiku.rs); of the
+    /// plan and status, given with --only too, whether the whole run's would.
+    pub partition_runs: bool,
 }
 
 /// The in-core name a layout's pool takes when the name is taken here.
@@ -764,7 +771,9 @@ fn map_disks(layout: &Layout, opts: &Options, system: &System, sys: &Sys) -> Map
             t,
             sys,
         );
-        check_target(d, t, opts, &ours, own, recorded, &mut m, sys);
+        let wrote = load_wrote(layout, d, t, sys)
+            && (has_kernel_identity(sys, t) || still_as_recorded(layout, d, t, sys));
+        check_target(d, t, opts, &ours, own, recorded, wrote, &mut m, sys);
         m.pairs.push((d.name.clone(), t.b.name.clone()));
         m.target_bytes.push((d.name.clone(), t.b.size_bytes));
     }
@@ -1180,6 +1189,51 @@ pub fn partition_done(d: &Disk, t: &TargetDisk) -> bool {
         })
 }
 
+/// The number, in T's table, of the partition at P's sectors: P's own, or
+/// another when the table was changed since the dump.
+pub(crate) fn number_in_place(p: &super::layout::Part, t: &TargetDisk) -> Option<u32> {
+    let there = t.table.as_ref().map(Table::extents).unwrap_or_default();
+    let at = there
+        .iter()
+        .filter(|x| (x.1, x.2) == (p.start_lba, p.sectors));
+    at.map(|x| x.0).min_by_key(|n| *n != p.number)
+}
+
+/// For the user, of a partition P that isn't in T's table
+/// (`number_in_place`): where the dump has it, and what is there now.
+pub(crate) fn not_in_place(p: &super::layout::Part, t: &TargetDisk) -> String {
+    let last = |start: u64, sectors: u64| start.saturating_add(sectors.saturating_sub(1));
+    let end = last(p.start_lba, p.sectors);
+    // (An extended partition is only room for logical ones.)
+    let room = |n: u32| {
+        let Some(Table::Mbr(m)) = &t.table else {
+            return false;
+        };
+        m.parts.iter().any(|x| x.number == n && x.is_extended())
+    };
+    let there = t.table.as_ref().map(Table::extents).unwrap_or_default();
+    let there: Vec<String> = there
+        .iter()
+        .filter(|x| x.1 <= end && last(x.1, x.2) >= p.start_lba && !room(x.0))
+        .map(|&(n, start, sectors)| {
+            // (Haiku's, which has another number; not the scan's "wd1:4".)
+            let named = |x: &&BlockDev| x.partition_number == Some(n) && !x.name.contains(':');
+            let x = t.parts.iter().find(named);
+            let name = x.map_or_else(|| format!("partition {n}"), |x| x.name.clone());
+            format!("{name} (sectors {start}-{})", last(start, sectors))
+        })
+        .collect();
+    let now = match there.len() {
+        0 => "no partition is".to_string(),
+        1 => format!("{} is", there[0]),
+        _ => format!("{} are", there.join(", ")),
+    };
+    format!(
+        "the dump has it at sectors {}-{end}, and {now} there now",
+        p.start_lba
+    )
+}
+
 /// Where the partition stage records what it did to target disk TGT (a
 /// kernel name): the table it wrote, or, for a source disk with no table,
 /// the wipe its content goes on.  `RUN_DIR` is the rescue system's tmpfs: a
@@ -1211,9 +1265,45 @@ pub fn table_record(tgt: &str) -> String {
 /// target load wrote, and a hot-swap mid-restore isn't one load supports.
 /// Off Linux, which has no sysfs, the serial and WWID are the scan's
 /// (`kernel_identity`), so a disk swapped in under the same node and size
-/// there is told apart by them too.
+/// there is told apart by them too.  The size is the kernel's
+/// (`kernel_size`), not one the partition stage itself rewrites.
 pub fn table_record_text(layout: &Layout, d: &Disk, t: &TargetDisk, sys: &Sys) -> String {
-    record_text(layout, d, t, &kernel_identity(sys, t))
+    record_text(layout, d, t, kernel_size(sys, t), &kernel_identity(sys, t))
+}
+
+/// Target T's size as its partition record (`table_record_text`) and the
+/// partition stage's unfinished mark name it: the scan's, but on NetBSD the
+/// kernel's own sector count (drvctl's disk-info geometry).  NetBSD's scan
+/// sizes a disk by its disklabel's total sectors (other/load.rs
+/// `labelled_size`), and the partition stage writes the source's disklabel
+/// as it was, total sectors and all: on a bigger target the size read back
+/// after the stage was the source's, never the one the record was written
+/// with, so the stage it had just finished read "not done" (BackShot2
+/// netbsd11-a19cf419eb0b1d37, bs2a-20261221-1829: `target_size` +435 MiB,
+/// "the source's table, but no record that load wrote it").  As the DUID
+/// (`identity_on`).  Where drvctl gives no answer (not root, a driver
+/// without disk-info), the scan's, as before.
+pub fn kernel_size(sys: &Sys, t: &TargetDisk) -> u64 {
+    size_on(crate::other::Family::current(), sys, t)
+}
+
+/// `kernel_size` as it is on FAM (None: Linux).
+fn size_on(fam: Option<crate::other::Family>, sys: &Sys, t: &TargetDisk) -> u64 {
+    if fam != Some(crate::other::Family::NetBsd) {
+        return t.b.size_bytes;
+    }
+    let geo = |k: &str| {
+        sys.run(
+            "drvctl",
+            &["-p", &t.b.name, &format!("disk-info/geometry/{k}")],
+        )
+        .and_then(|o| o.trim().parse::<u64>().ok())
+        .filter(|&n| n > 0)
+    };
+    geo("sectors-per-unit")
+        .zip(geo("sector-size"))
+        .and_then(|(n, b)| n.checked_mul(b))
+        .unwrap_or(t.b.size_bytes)
 }
 
 /// What target T's kernel identity is, as its partition record
@@ -1256,20 +1346,21 @@ fn identity_on(fam: Option<crate::other::Family>, sys: &Sys, t: &TargetDisk) -> 
     (attr("serial"), attr("wwid"))
 }
 
-/// The record of D on T, T's kernel identity being (SERIAL, WWID).
+/// The record of D on T, T's size being SIZE (`kernel_size`) and its
+/// kernel identity (SERIAL, WWID).
 fn record_text(
     layout: &Layout,
     d: &Disk,
     t: &TargetDisk,
+    size: u64,
     (serial, wwid): &(String, String),
 ) -> String {
     let mut s = format!(
-        "layout {} {}\nsource {}\ntarget {} size={} serial={serial} wwid={wwid}\n",
+        "layout {} {}\nsource {}\ntarget {} size={size} serial={serial} wwid={wwid}\n",
         layout.hostname(),
         layout.str_at(&["generated"]).unwrap_or("-"),
         d.name,
         t.b.name,
-        t.b.size_bytes,
     );
     match &d.table {
         Some(tb) => s += &format!("table {}\n", tb.id.as_deref().unwrap_or("-")),
@@ -1721,10 +1812,9 @@ fn holds_on(
 
 /// Whether SPEC is a /dev/disk node of Haiku disk DISK (`haiku::name_of`'s
 /// name): its raw device, or any node in its directory (a partition's,
-/// whatever its index: a logical one's 0_1 or 1_0, or after a gap in the
-/// table), as df names a mount's device.  The scan names partitions by the
-/// table's numbers (`haiku::part_name`), which Haiku's own indices need not
-/// follow, so the disk's directory, not the partition's name, tells it.
+/// whatever its index, a logical one's 0_1 or 1_0 too), as df names a
+/// mount's device.  The disk's directory tells it, whether or not the scan
+/// has a partition of that name (`haiku::part_name`).
 fn haiku_node_of(disk: &str, spec: &str) -> bool {
     let dir = crate::other::haiku::dir_of(disk);
     spec.strip_prefix(dir.as_str())
@@ -2082,11 +2172,11 @@ fn zeroed_as_partition_left_it(layout: &Layout, d: &Disk, t: &TargetDisk, sys: &
 /// record names (by kernel name and size alone), still is the disk that
 /// record speaks of: it carries D's table (`partition_done`), or, for a
 /// source disk with no table, `as_load_left_tableless`.
-fn still_as_recorded(d: &Disk, t: &TargetDisk, sys: &Sys) -> bool {
+fn still_as_recorded(layout: &Layout, d: &Disk, t: &TargetDisk, sys: &Sys) -> bool {
     if d.table.is_some() {
         partition_done(d, t)
     } else {
-        as_load_left_tableless(d, t, sys)
+        as_load_left_tableless(layout, d, t, sys)
     }
 }
 
@@ -2094,7 +2184,8 @@ fn still_as_recorded(d: &Disk, t: &TargetDisk, sys: &Sys) -> bool {
 /// disk with no table: no table and no partitions, and every signature on
 /// it D's content as the dump has it (its type, and its UUID where the dump
 /// gives one; a ZFS member's pool by its name, since a pool made anew gets
-/// a new GUID), or none at all.  The partition stage wipes such a target
+/// a new GUID), or what the md array D is a member of has (`LayoutUuids`),
+/// or none at all.  The partition stage wipes such a target
 /// and zeroes its first 4 MiB and last 1 MiB, and format (or assemble)
 /// makes D's content there under the source's UUID, so a disk the record
 /// names holds that or nothing; another disk of that size that came up
@@ -2102,17 +2193,23 @@ fn still_as_recorded(d: &Disk, t: &TargetDisk, sys: &Sys) -> bool {
 /// a table) isn't it (review-today P-8, LA5's residual for source disks
 /// with no table).  A disk that can't be read counts only when the scan
 /// found no signature on it.
-fn as_load_left_tableless(d: &Disk, t: &TargetDisk, sys: &Sys) -> bool {
+fn as_load_left_tableless(layout: &Layout, d: &Disk, t: &TargetDisk, sys: &Sys) -> bool {
     use crate::json::Value;
     if t.table.is_some() || !t.parts.is_empty() {
         return false;
     }
     let want = |k: &str| d.content.get(k).and_then(Value::as_str);
+    let uuids = layout_uuids(layout);
+    let in_array = |x: &crate::probe::Content| {
+        want("type") == Some("linux_raid_member")
+            && (x.uuid.as_ref()).is_some_and(|u| uuids.in_array(&u.to_ascii_lowercase(), t))
+    };
     let Some(f) = sys.open_dev(&t.path()) else {
         return t.signatures.is_empty();
     };
     crate::probe::probe_all(&f).iter().all(|x| {
-        Some(x.kind.as_str()) == want("type")
+        in_array(x)
+            || Some(x.kind.as_str()) == want("type")
             && match want("uuid") {
                 None => true,
                 Some(_) if x.kind == "zfs_member" => {
@@ -2195,7 +2292,7 @@ pub fn erase_gate(
         let known = has_kernel_identity(sys, t);
         if t.blank()
             || is_erased(opts, t, sys)
-            || (load_wrote(layout, d, t, sys) && (known || still_as_recorded(d, t, sys)))
+            || (load_wrote(layout, d, t, sys) && (known || still_as_recorded(layout, d, t, sys)))
             || (super::status::partition_unfinished_on(layout, src, t, sys)
                 && (known || as_partition_left_it(layout, d, t, sys)))
         {
@@ -2519,11 +2616,11 @@ fn names(layout: &Layout) -> String {
 }
 
 /// Every identifier the layout gives a filesystem, container or member.
-pub fn layout_uuids(layout: &Layout) -> Vec<String> {
-    let mut out = Vec::new();
+pub fn layout_uuids(layout: &Layout) -> LayoutUuids {
+    let mut disks = Vec::new();
     let mut add = |c: &crate::json::Value| {
         if let Some(u) = c.get("uuid").and_then(crate::json::Value::as_str) {
-            out.push(u.to_ascii_lowercase());
+            disks.push(u.to_ascii_lowercase());
         }
     };
     for d in &layout.disks {
@@ -2532,7 +2629,47 @@ pub fn layout_uuids(layout: &Layout) -> Vec<String> {
             add(&p.content);
         }
     }
-    out
+    let uuid = |c: &crate::json::Value| {
+        c.get("uuid")
+            .and_then(crate::json::Value::as_str)
+            .map(str::to_ascii_lowercase)
+    };
+    let mut arrays = Vec::new();
+    for a in layout.arr(&["storage", "md_arrays"]) {
+        let name = a.get("name").and_then(crate::json::Value::as_str);
+        let Some(inside) = a.get("content").and_then(uuid) else {
+            continue;
+        };
+        for m in layout.slaves(name.unwrap_or_default()) {
+            if let Some(member) = layout.content(&m).and_then(uuid) {
+                arrays.push((member, inside.clone()));
+            }
+        }
+    }
+    LayoutUuids { disks, arrays }
+}
+
+/// `layout_uuids`'.
+pub struct LayoutUuids {
+    /// Those on its disks and their partitions.
+    disks: Vec<String>,
+    /// An md array's, as its members have it, and what is in the array: a
+    /// member whose superblock is at its end (metadata 1.0 and 0.90) begins
+    /// with the array's data, so the filesystem in the array shows on it.
+    arrays: Vec<(String, String)>,
+}
+
+impl LayoutUuids {
+    pub fn contains(&self, u: &str) -> bool {
+        self.disks.iter().any(|x| x == u)
+    }
+
+    /// Whether U is in an array of the layout's that T is a member of.
+    fn in_array(&self, u: &str, t: &TargetDisk) -> bool {
+        self.arrays
+            .iter()
+            .any(|(member, inside)| inside == u && t.uuids.contains(member))
+    }
 }
 
 /// Whether T counts as an earlier stage's of this layout by load's own
@@ -2637,14 +2774,17 @@ pub(crate) fn partition_heads(record: &str, tgt: &str, ss: u64, sys: &Sys) -> Op
 /// there.  Neither need be in `in_use` (load's own mounts aren't, and a
 /// pool takes no holders), and wipefs can't have the disk while it's there.
 /// RECORDED: T is this layout's by this session's record (`recorded_ours`).
+/// WROTE: this session's partition stage wrote T for SRC: --erase, which
+/// would wipe the restore, is never the way on from what is there now.
 #[allow(clippy::too_many_arguments)]
 fn check_target(
     src: &Disk,
     t: &TargetDisk,
     opts: &Options,
-    ours: &[String],
+    ours: &LayoutUuids,
     own: bool,
     recorded: bool,
+    wrote: bool,
     m: &mut Mapping,
     sys: &Sys,
 ) {
@@ -2730,6 +2870,20 @@ fn check_target(
             );
             return;
         }
+        if !erase && wrote {
+            m.problems.push(
+                about(
+                    ProblemCode::InUse,
+                    format!(
+                        "{who}: this session's restore wrote the target, and it is held now by something that isn't told for the restore's own ({}; on it: {}); nothing is done to it: if what holds it is the restore's, take that down by hand (umount, then `mdadm --stop`, `vgchange -an`, `cryptsetup close` or `zpool export`), else let go of it with the tool that made it, and run this again",
+                        t.in_use.join("; "),
+                        t.signatures.join("; ")
+                    ),
+                )
+                .with("uses", t.in_use.clone()),
+            );
+            return;
+        }
         if !erase {
             m.problems.push(
                 about(ProblemCode::Held, format!("{who}: the target is held ({}); give --erase {} to let go of what holds it and wipe it", t.in_use.join("; "), t.path())).with("uses", t.in_use.clone()),
@@ -2746,6 +2900,15 @@ fn check_target(
         } else {
             t.signatures.join("; ")
         };
+        if wrote {
+            m.problems.push(about(
+                ProblemCode::Other,
+                format!(
+                    "{who}: this session's restore wrote the target, and what is on it now isn't told for the restore's own ({what}): nothing is done to it; if something else wrote there since, the restore on it is damaged, and is to be made again from the start"
+                ),
+            ));
+            return;
+        }
         m.problems.push(
             about(
                 ProblemCode::NotBlank,
@@ -2808,6 +2971,12 @@ pub fn prepare<'a>(layout: &'a Layout, opts: &Options, sys: &Sys) -> Prepared<'a
     // NetBSD: a disk that isn't a target with a target partition's wedge name.
     let clashes = crate::other::load::wedge_clashes(src, &mapping.pairs, sys);
     mapping.problems.extend(clashes);
+    // Haiku: a dump by an older bko-holt, its partitions renamed or no
+    // telling which is which; and / on a logical one.
+    mapping
+        .problems
+        .extend(crate::other::haiku::layout_problems(src));
+    mapping.notes.extend(crate::other::haiku::layout_notes(src));
     // A filesystem bigger than its device: the dump is inconsistent, and
     // nothing is planned to fit it (sizes.rs).  Checked on the source's
     // sizes, before --fit-largest changes them.
@@ -2896,6 +3065,16 @@ pub fn prepare<'a>(layout: &'a Layout, opts: &Options, sys: &Sys) -> Prepared<'a
     }
     release_holders(&out, &o2, &system, sys, &mut mapping);
     mapping.records = records(&out, &system, &mapping, sys, &fit);
+    let whole = Options {
+        only: o2
+            .only
+            .filter(|s| !matches!(s, Stage::Plan | Stage::Status)),
+        ..o2.clone()
+    };
+    mapping.partition_runs = partition_runs(&out, &whole, &system, sys, &mapping);
+    // Haiku, NetBSD: their own nodes in a table this run leaves as it is.
+    crate::other::haiku::find_in_place(&mut out, &system, &mapping);
+    crate::other::load::find_wedges(&mut out, &system, &mapping, sys);
     mapping.windows_found = windows_found(&out, &o2, &system, sys, &mapping);
     Prepared {
         system,
@@ -3899,7 +4078,8 @@ mod tests {
             identity_on(bsd, &s, &new),
             ("NEW-2".to_string(), "naa.5000c500a1b2c3d4".to_string())
         );
-        let rec = |x: &TargetDisk| record_text(&l, d, x, &identity_on(bsd, &s, x));
+        let rec =
+            |x: &TargetDisk| record_text(&l, d, x, size_on(bsd, &s, x), &identity_on(bsd, &s, x));
         assert!(
             rec(&old).contains(&format!(
                 "\ntarget vdb size={} serial=OLD-1 wwid=\n",
@@ -3916,7 +4096,13 @@ mod tests {
         );
         assert_eq!(
             table_record_text(&l, d, &old, &s),
-            record_text(&l, d, &old, &kernel_identity(&s, &old))
+            record_text(
+                &l,
+                d,
+                &old,
+                kernel_size(&s, &old),
+                &kernel_identity(&s, &old)
+            )
         );
         if crate::other::Family::current().is_none() {
             assert_eq!(
@@ -3940,7 +4126,15 @@ mod tests {
                 (String::new(), "naa.5000c500a1b2c3d4".to_string()),
                 "{fam:?}"
             );
-            let rec = |x: &TargetDisk| record_text(&l, d, x, &identity_on(Some(fam), &s, x));
+            let rec = |x: &TargetDisk| {
+                record_text(
+                    &l,
+                    d,
+                    x,
+                    size_on(Some(fam), &s, x),
+                    &identity_on(Some(fam), &s, x),
+                )
+            };
             assert_eq!(
                 rec(&duid("0000000000000000")),
                 rec(&duid("52fcb0b7cd1d05e5")),
@@ -3953,6 +4147,92 @@ mod tests {
                 )),
                 "{}",
                 rec(&old)
+            );
+        }
+    }
+
+    /// BackShot2 netbsd11-a19cf419eb0b1d37 (bs2a-20261221-1829): NetBSD's
+    /// scan sizes a disk by its disklabel's total sectors, and the
+    /// partition stage writes the source's disklabel, total sectors and
+    /// all.  On a bigger target the size read back after the stage was the
+    /// source's, so the record written before it never matched and the
+    /// stage read "not done".  The record names the kernel's size
+    /// (drvctl's geometry) there; elsewhere, and where drvctl gives none,
+    /// the scan's, as before.
+    #[test]
+    fn a_netbsd_record_keeps_the_kernels_size_over_a_rewritten_label() {
+        let t = tree();
+        let l = layout();
+        let d = l.disk("vda").unwrap();
+        let base = scan(&sys(&t), &opts(&["--map", "vda=vdb"]), &[])
+            .disks
+            .into_iter()
+            .find(|d| d.b.name == "vdb")
+            .unwrap();
+        // The target as the scan read it before the stage (its real size,
+        // 34445185 sectors) and after (the source's label: 33554432).
+        let sized = |bytes: u64| TargetDisk {
+            b: crate::blockdev::BlockDev {
+                size_bytes: bytes,
+                ..base.b.clone()
+            },
+            parts: base.parts.clone(),
+            table: None,
+            signatures: vec![],
+            uuids: vec![],
+            in_use: vec![],
+            hard_use: vec![],
+            boot_medium: false,
+            holds_root: false,
+            mounted: vec![],
+        };
+        let (before, after) = (sized(34_445_185 * 512), sized(33_554_432 * 512));
+        let drvctl = Sys::new(
+            t.root(),
+            Box::new(
+                FakeRunner::default()
+                    .with(
+                        "drvctl -p vdb disk-info/geometry/sectors-per-unit",
+                        "34445185\n",
+                    )
+                    .with("drvctl -p vdb disk-info/geometry/sector-size", "512\n"),
+            ),
+            false,
+        );
+        let nbsd = Some(crate::other::Family::NetBsd);
+        let rec = |s: &Sys, fam, x: &TargetDisk| {
+            record_text(&l, d, x, size_on(fam, s, x), &identity_on(fam, s, x))
+        };
+        assert_eq!(size_on(nbsd, &drvctl, &after), 34_445_185 * 512);
+        assert_eq!(rec(&drvctl, nbsd, &before), rec(&drvctl, nbsd, &after));
+        assert!(
+            rec(&drvctl, nbsd, &after).contains("\ntarget vdb size=17635934720 serial= wwid=\n"),
+            "{}",
+            rec(&drvctl, nbsd, &after)
+        );
+        // No drvctl answer (or a broken one): the scan's size, as before.
+        let half = Sys::new(
+            t.root(),
+            Box::new(FakeRunner::default().with(
+                "drvctl -p vdb disk-info/geometry/sectors-per-unit",
+                "34445185\n",
+            )),
+            false,
+        );
+        for s in [&sys(&t), &half] {
+            assert_eq!(size_on(nbsd, s, &after), 33_554_432 * 512);
+        }
+        // Other systems: the scan's, drvctl or not.
+        for fam in [
+            None,
+            Some(crate::other::Family::OpenBsd),
+            Some(crate::other::Family::FreeBsd),
+        ] {
+            assert_eq!(size_on(fam, &drvctl, &after), 33_554_432 * 512, "{fam:?}");
+            assert_ne!(
+                rec(&drvctl, fam, &before),
+                rec(&drvctl, fam, &after),
+                "{fam:?}"
             );
         }
     }
@@ -4299,8 +4579,29 @@ mod tests {
         }
         // Each partition's name is the scan's (`part_name`), and each
         // disk's directory and raw node the scan's disk (`name_of`).
-        assert_eq!(haiku(&crate::other::haiku::part_path("scsi_2_3_0", 1)), crate::other::haiku::part_name("scsi_2_3_0", 1));
-        assert_eq!(haiku(&crate::other::haiku::part_path("virtual_virtio_block_1", 2)), crate::other::haiku::part_name("virtual_virtio_block_1", 2));
+        let mut mbr = [0u8; 512];
+        for slot in [0, 2] {
+            parttable::build::mbr_entry(&mut mbr, slot, 0, 0xeb, 1 + slot as u32, 1);
+        }
+        let table = parttable::read_table(&crate::bytes::MemSource(mbr.to_vec()), 512).unwrap();
+        for (disk, n, name) in [
+            ("scsi_2_3_0", 1, "scsi_2_3_0_0"),
+            ("virtual_virtio_block_1", 3, "virtual_virtio_block_1_1"),
+        ] {
+            let d = crate::other::RawDisk {
+                name: disk.into(),
+                path: String::new(),
+                size: 1 << 20,
+                sector: 512,
+                model: None,
+                serial: None,
+            };
+            assert_eq!(
+                haiku(&crate::other::haiku::part_path(&d, n, &table).unwrap()),
+                name
+            );
+            assert_eq!(crate::other::haiku::part_name(&d, n, &table), name);
+        }
         assert_eq!(haiku(&format!("{}/raw", crate::other::haiku::dir_of("ata_0_master"))), "ata_0_master");
         // What isn't a /dev/disk node goes as before.
         assert_eq!(haiku("scsi_2_3_0_0"), "scsi_2_3_0_0");
@@ -4370,7 +4671,7 @@ mod tests {
         assert!(!tg.is_ours(d, &ours), "a signature of 0 is no identity");
         let codes = |recorded: bool| {
             let mut m = Mapping::default();
-            check_target(d, tg, &o, &ours, false, recorded, &mut m, &s);
+            check_target(d, tg, &o, &ours, false, recorded, false, &mut m, &s);
             m.problems.iter().map(|p| p.code).collect::<Vec<_>>()
         };
         assert!(codes(false).contains(&C::NotBlank));
@@ -4539,11 +4840,9 @@ mod tests {
         let sy = with_repo("/dev/disk/scsi/2/1/0/raw");
         assert_eq!(code(Some(Haiku), &sy, "scsi_2_1_0"), Some(R::BackupDrive));
         assert_eq!(code(Some(Haiku), &sy, "scsi_2_3_0"), None);
-        // A logical partition's node (1_0, 0_1) and one after an empty
-        // slot (2, the table's partition 4 with 2 and 3 empty): the scan
-        // names partitions by the table's numbers, which Haiku's indices
-        // needn't follow, so the disk's directory tells it (the review of
-        // 602cbef6).  Linux's reading as before.
+        // Any partition's node of the disk, a logical one's (1_0, 0_1)
+        // too: the disk's directory tells it, whatever the scan has for it
+        // (the review of 602cbef6).  Linux's reading as before.
         for dev in ["/dev/disk/scsi/2/3/0/1_0", "/dev/disk/scsi/2/3/0/0_1", "/dev/disk/scsi/2/3/0/2"] {
             let sy = with_repo(dev);
             assert_eq!(code(Some(Haiku), &sy, "scsi_2_3_0"), Some(R::BackupDrive), "{dev}");
@@ -5377,6 +5676,7 @@ mod tests {
                 bootable: false,
                 extended: false,
                 logical: false,
+                in_place: None,
                 content: crate::json::Value::Null,
             };
         let d = Disk {
@@ -5391,6 +5691,7 @@ mod tests {
                 id: Some(guid.to_ascii_lowercase()),
                 first_usable_lba: None,
                 last_usable_lba: None,
+                backup_lba: None,
                 entry_count: None,
             }),
             parts: vec![

@@ -37,6 +37,9 @@ pub struct Table {
     pub id: Option<String>,
     pub first_usable_lba: Option<u64>,
     pub last_usable_lba: Option<u64>,
+    /// GPT's backup header, where the source had it (its last sector, but
+    /// on a disk grown without moving the table).
+    pub backup_lba: Option<u64>,
     pub entry_count: Option<u64>,
 }
 
@@ -55,6 +58,11 @@ pub struct Part {
     pub bootable: bool,
     pub extended: bool,
     pub logical: bool,
+    /// Where this run leaves the target's table as it is, on Haiku its node
+    /// in the target's directory (other/haiku.rs `find_in_place`), on NetBSD
+    /// its wedge's name (other/load.rs `find_wedges`), or why it has none
+    /// there.
+    pub in_place: Option<Result<String, String>>,
     pub content: Value,
 }
 
@@ -157,6 +165,7 @@ pub(super) fn table(v: &Value) -> Option<Table> {
         id,
         first_usable_lba: v.get_u64_lenient("first_usable_lba"),
         last_usable_lba: v.get_u64_lenient("last_usable_lba"),
+        backup_lba: v.get_u64_lenient("backup_lba"),
         entry_count: v.get_u64_lenient("entry_count"),
     })
 }
@@ -185,6 +194,7 @@ fn part(v: &Value, sector: u64) -> Option<Part> {
         bootable: b(v, "bootable"),
         extended: b(v, "extended"),
         logical: b(v, "logical"),
+        in_place: None,
         content: v.get("content").cloned().unwrap_or(Value::Null),
     })
 }
@@ -387,9 +397,60 @@ fn pv_on_md_member(v: &mut Value) {
     }
 }
 
+/// The disks of the dump V that load may write.
+fn read_disks(v: &Value) -> Result<Vec<Disk>, String> {
+    let mut disks = Vec::new();
+    for d in v
+        .at(&["storage", "disks"])
+        .and_then(Value::as_array)
+        .into_iter()
+        .flatten()
+    {
+        // A RAM disk; a ZFS volume (zdN), made inside its pool, not
+        // mapped to a disk.
+        if crate::rawpart::unmapped_kind(d) {
+            continue;
+        }
+        let sector = d
+            .get_u64_lenient("logical_sector_size")
+            .unwrap_or(512)
+            .max(512);
+        let tv = d.get("partition_table").cloned().unwrap_or(Value::Null);
+        let table = table(&tv);
+        if !tv.is_null() && table.is_none() {
+            let t = tv.get("type").and_then(Value::as_str).unwrap_or("?");
+            return Err(format!(
+                "{}: partition table type {t:?} isn't one bko-holt load can make",
+                s(d, "name").unwrap_or_default()
+            ));
+        }
+        let parts: Vec<Part> = d
+            .get("partitions")
+            .and_then(Value::as_array)
+            .into_iter()
+            .flatten()
+            .filter_map(|p| part(p, sector))
+            .collect();
+        let content = d.get("content").cloned().unwrap_or(Value::Null);
+        disks.push(Disk {
+            name: s(d, "name").unwrap_or_default(),
+            size_bytes: d.get_u64_lenient("size_bytes").unwrap_or(0),
+            sector_size: sector,
+            model: s(d, "model"),
+            serial: s(d, "serial"),
+            wwid: s(d, "wwid"),
+            used: table.is_some() || !content.is_null(),
+            table,
+            parts,
+            content,
+        });
+    }
+    Ok(disks)
+}
+
 impl Layout {
     /// Checks the document is a dump `load` can read, and reads its disks.
-    pub fn from_json(v: Value) -> Result<Self, String> {
+    pub fn from_json(mut v: Value) -> Result<Self, String> {
         let format = v.get("format").and_then(Value::as_str).unwrap_or("");
         if format == "backotter-system" {
             // A stick's system.json: the dump is inside it (open question 8).
@@ -450,54 +511,10 @@ impl Layout {
         if v.get("privileged").and_then(Value::as_bool) == Some(false) {
             return Err("the dump wasn't made as root, so it has udev's view of the disks only; dump again as root".into());
         }
-        let mut disks = Vec::new();
-        for d in v
-            .at(&["storage", "disks"])
-            .and_then(Value::as_array)
-            .into_iter()
-            .flatten()
-        {
-            // A RAM disk; a ZFS volume (zdN), made inside its pool, not
-            // mapped to a disk.
-            if crate::rawpart::unmapped_kind(d) {
-                continue;
-            }
-            let sector = d
-                .get_u64_lenient("logical_sector_size")
-                .unwrap_or(512)
-                .max(512);
-            let tv = d.get("partition_table").cloned().unwrap_or(Value::Null);
-            let table = table(&tv);
-            if !tv.is_null() && table.is_none() {
-                let t = tv.get("type").and_then(Value::as_str).unwrap_or("?");
-                return Err(format!(
-                    "{}: partition table type {t:?} isn't one bko-holt load can make",
-                    s(d, "name").unwrap_or_default()
-                ));
-            }
-            let parts: Vec<Part> = d
-                .get("partitions")
-                .and_then(Value::as_array)
-                .into_iter()
-                .flatten()
-                .filter_map(|p| part(p, sector))
-                .collect();
-            let content = d.get("content").cloned().unwrap_or(Value::Null);
-            disks.push(Disk {
-                name: s(d, "name").unwrap_or_default(),
-                size_bytes: d.get_u64_lenient("size_bytes").unwrap_or(0),
-                sector_size: sector,
-                model: s(d, "model"),
-                serial: s(d, "serial"),
-                wwid: s(d, "wwid"),
-                used: table.is_some() || !content.is_null(),
-                table,
-                parts,
-                content,
-            });
-        }
-        let mut v = v;
+        super::seeds::merged(&mut v);
+        let mut disks = read_disks(&v)?;
         pv_on_md_member(&mut v);
+        crate::other::haiku::rename_parts(&mut v, &mut disks);
         mbr_efi_entry_devices(&mut v, &disks);
         Ok(Self { v, disks })
     }
@@ -596,14 +613,17 @@ impl Layout {
     }
 
     /// The crypttab line for a LUKS container, found by the name it was
-    /// opened under or by its UUID; else OpenRC's dmcrypt entry for it
+    /// opened under (as device-mapper writes it, or as crypttab does) or by
+    /// its UUID; else OpenRC's dmcrypt entry for it
     /// (`storage.dmcrypt`, gentoo-finish.md GF6a), which the dump writes
     /// in crypttab's shape: its key file is restored and given a keyslot
     /// as crypttab's is; else ugrd's container for it
     /// (`boot.initramfs.ugrd.cryptsetup`, GF7), likewise.
     pub fn crypttab_entry(&self, dm_name: &str, luks_uuid: Option<&str>) -> Option<&Value> {
         let names_it = |e: &&Value| {
-            e.get("name").and_then(Value::as_str) == Some(dm_name)
+            e.get("name")
+                .and_then(Value::as_str)
+                .is_some_and(|n| n == dm_name || crate::sys::dm_escaped(n) == dm_name)
                 || luks_uuid.is_some_and(|u| {
                     e.get("device")
                         .and_then(Value::as_str)
@@ -724,15 +744,21 @@ pub struct LeftOut {
 }
 
 impl Layout {
-    /// Whether DEV is on one of DISKS: a disk of them, a partition of one, or
-    /// what sits on one (md, device-mapper: its slaves).
+    /// Whether DEV is on one of DISKS: a disk of them, a partition of one
+    /// (its BSD disklabel's too), or what sits on one (md, device-mapper: its
+    /// slaves).
     pub(crate) fn on_disks(&self, dev: &str, disks: &[String], depth: usize) -> bool {
+        let mut label = disks
+            .iter()
+            .filter_map(|d| self.device(d))
+            .flat_map(|d| d.arr_at(&["label_partitions"]));
         if disks.iter().any(|d| d == dev)
             || self
                 .disks
                 .iter()
                 .filter(|d| disks.contains(&d.name))
                 .any(|d| d.parts.iter().any(|p| p.name == dev))
+            || label.any(|p| p.get_str("name") == Some(dev))
         {
             return true;
         }
@@ -845,7 +871,9 @@ impl Layout {
     /// docs/design/steamos.md): `SteamOS`'s only, whose backup is its eight
     /// partitions, and only a disk that holds none of those; likewise the
     /// other systems whose backup is their own tree (load/unbacked.rs), a
-    /// disk that holds none of `backup_sources`.
+    /// disk that holds none of it (`holds_no_source`); any other's, a disk
+    /// whose table load can't make and the system doesn't need
+    /// (load/unmakeable.rs).
     pub fn leave_out_disks(&self, names: &[String]) -> LeftOut {
         let mut v = self.v.clone();
         let mut notes = Vec::new();
@@ -861,6 +889,7 @@ impl Layout {
                 problems.push(format!("--leave-out-disk {n}: the layout has no disk {n}"));
                 continue;
             };
+            let mut then = String::from("; its files aren't in the backup, and lines of the restored fstab that mount it stay");
             let os = match (st, own) {
                 (Some(st), _) => {
                     let holds = super::steamos::roles_on(st, d);
@@ -892,10 +921,20 @@ impl Layout {
                     }
                     os
                 }
-                (None, None) => {
-                    problems.push(format!("--leave-out-disk {n}: only SteamOS's backup, which is its eight partitions, and the others that are the system's own tree (KDE Linux, Tiny Hat, Puppy, EasyOS, Ubuntu Core) leave a disk out; dump this system again with --only-disk naming the disks to restore"));
-                    continue;
-                }
+                (None, None) => match super::unmakeable::leave_out(self, n) {
+                    Some(Ok(said)) => {
+                        then = said;
+                        "this system"
+                    }
+                    Some(Err(need)) => {
+                        problems.push(format!("--leave-out-disk {n}: {need}"));
+                        continue;
+                    }
+                    None => {
+                        problems.push(format!("--leave-out-disk {n}: only SteamOS's backup, which is its eight partitions, and the others that are the system's own tree (KDE Linux, Tiny Hat, Puppy, EasyOS, Ubuntu Core, ZimaOS) leave a disk out, and any other's a disk whose partition table load can't make; dump this system again with --only-disk naming the disks to restore"));
+                        continue;
+                    }
+                },
             };
             if std::iter::once(&d.content)
                 .chain(d.parts.iter().map(|p| &p.content))
@@ -905,7 +944,7 @@ impl Layout {
                 continue;
             }
             notes.push(format!(
-                "--leave-out-disk: source disk {} gets no target and isn't made; its files aren't in the backup, and lines of the restored fstab that mount it stay",
+                "--leave-out-disk: source disk {} gets no target and isn't made{then}",
                 d.describe()
             ));
             left.push(d.clone());

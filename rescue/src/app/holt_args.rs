@@ -107,6 +107,10 @@ pub struct Load {
     /// `--accept-empty VG/LV`: the LVs whose content the dump couldn't
     /// read that the user agreed may come back empty (Review's problem).
     pub accept_empty: Vec<String>,
+    /// `--accept-luks-defaults DEV`: the LUKS2 volumes whose header
+    /// metadata the backup couldn't read (`luks_unread`) that the user
+    /// agreed may be made with cryptsetup's defaults.
+    pub accept_luks_defaults: Vec<String>,
     /// `--leave-out-disk SRC`: the old disks that hold none of the backup
     /// (`disk_not_in_backup`) the user agreed to leave out: no target,
     /// nothing erased or written for them, on every plan and run after the
@@ -137,6 +141,7 @@ impl Load {
             fit: Vec::new(),
             reformat: Vec::new(),
             accept_empty: Vec::new(),
+            accept_luks_defaults: Vec::new(),
             leave_out_disk: Vec::new(),
             removable: false,
             commit: false,
@@ -308,6 +313,9 @@ pub fn argv(cmd: &HoltCmd, dry_run: bool) -> Vec<OsString> {
             for lv in &l.accept_empty {
                 v.extend([os("--accept-empty"), os(lv)]);
             }
+            for d in &l.accept_luks_defaults {
+                v.extend([os("--accept-luks-defaults"), os(d)]);
+            }
             for d in &l.leave_out_disk {
                 v.extend([os("--leave-out-disk"), os(d)]);
             }
@@ -330,8 +338,9 @@ pub fn argv(cmd: &HoltCmd, dry_run: bool) -> Vec<OsString> {
 /// arguments `argv` makes of CMD need, beyond what every bko-holt that
 /// passes `api` takes: a bko-holt without one refuses the flag as an
 /// unknown argument (holt-json.md's open question 50).  `--accept-empty`,
-/// `--leave-out-disk` and `--only open` are left out: they are passed only
-/// for bko-holt's own `lv_unread` and `disk_not_in_backup` problems and
+/// `--accept-luks-defaults`, `--leave-out-disk` and `--only open` are left
+/// out: they are passed only for bko-holt's own `lv_unread`, `luks_unread`
+/// and `disk_not_in_backup` problems (`--accept-empty`'s others too) and
 /// status's `resume.stages`, which a bko-holt without them never writes.
 pub fn needs(cmd: &HoltCmd, dry_run: bool) -> Vec<&'static str> {
     let mut v = Vec::new();
@@ -411,6 +420,7 @@ mod tests {
             l.fit.push(("sdb".into(), Fit::Fill));
             l.reformat.push(("/srv".into(), "xfs".into()));
             l.accept_empty.push("pve/vm-101-disk-0".into());
+            l.accept_luks_defaults.push("sda3".into());
             l.removable = true;
             // Every screen asks for --commit: the dry run still never
             // passes it.
@@ -473,7 +483,7 @@ mod tests {
                 "load /run/bko-rescue/layout.json --json --through close --repo sftp://nas.local/backotter/lovelace \
                  --password-file /run/bko-rescue/s-1-0/password --ssh-key /run/bko-rescue/s-1-0/ssh-key --key-file cryptroot=/run/bko-rescue/s-1-0/k0 \
                  --map sda=nvme0n1 --erase nvme0n1 --only-disk nvme0n1 --snapshot 1a2b3c4d --luks-header-dir /run/bko-rescue/s-1-0/h \
-                 --expect-plan {} --fit sda=5 --fit sdb=fill --reformat /srv=xfs --accept-empty pve/vm-101-disk-0 --removable --no-nvram",
+                 --expect-plan {} --fit sda=5 --fit sdb=fill --reformat /srv=xfs --accept-empty pve/vm-101-disk-0 --accept-luks-defaults sda3 --removable --no-nvram",
                 "ab".repeat(32)
             )
         );

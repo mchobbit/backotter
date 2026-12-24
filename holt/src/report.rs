@@ -18,8 +18,8 @@ mod btrfs;
 mod sources;
 mod zfs;
 
-use btrfs::btrfs_json;
 pub(crate) use btrfs::{Record, btrfs_allocation, top_level_json};
+use btrfs::{btrfs_json, built_on_seeds, warn_seeds};
 pub use btrfs::{btrfs_reachable_path, parse_btrfs_qgroups, parse_btrfs_subvol_line};
 pub use sources::{
     BackupSource, MountHint, backup_sources, not_backed_up, unmatched_fstab, zfs_mounted_twice,
@@ -239,6 +239,10 @@ fn examine(sys: &Sys, b: BlockDev) -> Dev {
     if matches!(d.b.kind, Kind::Rom | Kind::Floppy) {
         return d;
     }
+    // No /dev node to open: nothing is wrong with it.
+    if d.b.kind == Kind::Disk && blockdev::hidden(|p| sys.read(p), &d.b.name) {
+        return d;
+    }
     let Some(src) = sys.open_dev(&d.b.dev_path()) else {
         return d;
     };
@@ -260,6 +264,18 @@ fn examine(sys: &Sys, b: BlockDev) -> Dev {
     // table is an isohybrid's MBR on top of an ISO).
     if !whole || d.table.is_none() || matches!(d.table, Some(Table::Mbr(_))) {
         d.contents = probe::probe_all(&src);
+    }
+    // The scan for an XFS external log's records reads the device's first
+    // 256 KiB, which on a whole disk reaches into a partition that starts
+    // below that (an MBR's first at sector 63): a record at or past the
+    // first partition's start is that partition's log, not the disk's.
+    if let Some(first) = d.first_partition_lba {
+        let start = first.saturating_mul(d.ss());
+        d.contents.retain(|c| {
+            let at = c.details.0.iter().find(|(k, _)| k == "record_offset");
+            c.kind != "xfs_external_log"
+                || !at.and_then(|(_, v)| v.as_u64()).is_some_and(|o| o >= start)
+        });
     }
     d
 }
@@ -485,7 +501,7 @@ impl Ctx<'_> {
         val: &str,
         at: Option<&str>,
     ) -> (Option<&Dev>, Option<Ambiguous>) {
-        let mounted = |d: &Dev| self.mounts.iter().any(|m| m.devno == d.b.devno);
+        let mounted = |d: &Dev| self.mounts.iter().any(|m| self.mounts_it(sys, m, d));
         let (blkid, systemd) = tag_value(val);
         let a = blkid.and_then(|v| self.tag(sys, key, v, at));
         let b = (blkid != Some(systemd))
@@ -558,7 +574,7 @@ impl Ctx<'_> {
         val: &str,
         at: Option<&str>,
     ) -> Option<(&Dev, Option<Ambiguous>)> {
-        let mounted = |d: &&Dev| self.mounts.iter().any(|m| m.devno == d.b.devno);
+        let mounted = |d: &&Dev| self.mounts.iter().any(|m| self.mounts_it(sys, m, d));
         let pick = |want: &dyn Fn(&Dev) -> bool| {
             let first = self.devs.iter().find(|d| want(d));
             match first {
@@ -640,7 +656,7 @@ impl Ctx<'_> {
             at.is_some_and(|a| {
                 self.mounts
                     .iter()
-                    .any(|m| m.devno == d.b.devno && m.target == a)
+                    .any(|m| m.target == a && self.mounts_it(sys, m, d))
             })
         };
         let in_use = |d: &&Dev| !d.b.holders.is_empty();
@@ -671,6 +687,16 @@ impl Ctx<'_> {
                 link,
             }),
         ))
+    }
+
+    /// Whether M is a mount of D: by its device number, which of a btrfs
+    /// mount is no device's, so that by its source (a seed device has the
+    /// label of the btrfs built on it).
+    fn mounts_it(&self, sys: &Sys, m: &Mount, d: &Dev) -> bool {
+        m.devno == d.b.devno
+            || m.fstype == "btrfs"
+                && m.source.starts_with("/dev/")
+                && self.resolve(sys, &m.source).as_deref() == Some(d.b.name.as_str())
     }
 
     /// Whether LOWER is under UPPER: one of its holders, theirs, and so on.
@@ -794,7 +820,7 @@ impl Ctx<'_> {
 /// value as it is).  Neither knows an escape, and a quote inside the value,
 /// or at its end only, is the name's own.  The two differ only for a value
 /// that starts with a quote and doesn't end with it.
-fn tag_value(val: &str) -> (Option<&str>, &str) {
+pub(crate) fn tag_value(val: &str) -> (Option<&str>, &str) {
     let b = val.as_bytes();
     match b.first() {
         Some(&q @ (b'"' | b'\'')) => {
@@ -1220,7 +1246,11 @@ fn lvm_json(ctx: &Ctx<'_>) -> Value {
 
 /// Each XFS filesystem with an external log, and the device holding that
 /// log: by the filesystem UUID in the log's record headers, or the logdev=
-/// mount option when the log device couldn't be read.
+/// mount option when the log device couldn't be read.  A device under the
+/// log's can show its records too (an md 1.0 member; a PV whose first
+/// extent, the log LV's, starts in its first 256 KiB; a disk whose partition
+/// holding the log does): of the devices that show them, the log's is the
+/// one logdev= names, else the first that none of the others is on.
 fn xfs_external_logs(sys: &Sys, ctx: &Ctx<'_>) -> Value {
     let mut out = Vec::new();
     for d in ctx.devs {
@@ -1237,15 +1267,30 @@ fn xfs_external_logs(sys: &Sys, ctx: &Ctx<'_>) -> Value {
             continue;
         }
         let uuid = c.uuid.clone().unwrap_or_default();
-        let by_uuid = ctx.devs.iter().find(|l| {
-            l.contents.iter().any(|lc| {
-                lc.kind == "xfs_external_log"
-                    && lc.details.0.iter().any(|(k, v)| {
-                        k == "filesystem_uuid"
-                            && v.as_str().is_some_and(|u| u.eq_ignore_ascii_case(&uuid))
-                    })
+        let shown: Vec<&Dev> = ctx
+            .devs
+            .iter()
+            .filter(|l| {
+                l.contents.iter().any(|lc| {
+                    lc.kind == "xfs_external_log"
+                        && lc.details.0.iter().any(|(k, v)| {
+                            k == "filesystem_uuid"
+                                && v.as_str().is_some_and(|u| u.eq_ignore_ascii_case(&uuid))
+                        })
+                })
             })
-        });
+            .collect();
+        // UPPER is on LOWER: a partition of that disk, or a device made of
+        // it (an md array of its member, an LV of its PV).
+        let on = |upper: &Dev, lower: &Dev| {
+            upper.b.parent.as_deref() == Some(lower.b.name.as_str())
+                || upper.b.slaves.contains(&lower.b.name)
+        };
+        let by_uuid = shown
+            .iter()
+            .copied()
+            .find(|&l| !shown.iter().any(|&o| on(o, l)))
+            .map(|l| l.b.name.clone());
         let option = ctx
             .mounts_of(sys, d)
             .iter()
@@ -1253,14 +1298,15 @@ fn xfs_external_logs(sys: &Sys, ctx: &Ctx<'_>) -> Value {
             .find_map(|o| o.strip_prefix("logdev="))
             .map(str::to_string);
         let by_option = option.as_deref().and_then(|o| ctx.resolve(sys, o));
+        // The device the kernel opened for the log, where it shows them.
+        let opened = by_option
+            .clone()
+            .filter(|o| shown.iter().any(|l| l.b.name == *o));
         out.push(
             Obj::new()
                 .set("filesystem_uuid", uuid.as_str())
                 .set("filesystem_device", d.b.name.as_str())
-                .set(
-                    "log_device",
-                    by_uuid.map(|l| l.b.name.clone()).or(by_option),
-                )
+                .set("log_device", opened.or(by_uuid).or(by_option))
                 .set("logdev_option", option)
                 .build(),
         );
@@ -2053,6 +2099,170 @@ fn pools_left_out(sys: &Sys, only: &[String]) -> Vec<String> {
         .collect()
 }
 
+/// A warning for each disk or md array (firmware RAID's too) whose partitions
+/// the kernel doesn't show, so that the dump lacks them and a restore makes a
+/// table with none; and for a GPT whose primary copy is damaged though they
+/// are shown.  Not for one that is used or holds something as a whole (a
+/// filesystem or a RAID, LVM or pool member may keep an older table; a
+/// multipath map has the partitions of its paths), nor a ZFS volume
+/// (`volmode=dev`) or an LV: the kernel shows none of a guest's disk.
+fn warn_unshown(sys: &Sys, ctx: &Ctx<'_>) {
+    if !sys.privileged {
+        return;
+    }
+    for d in ctx
+        .devs
+        .iter()
+        .filter(|d| matches!(d.b.kind, Kind::Disk | Kind::Md) && zvol_pool(&d.b).is_none())
+    {
+        let name = &d.b.name;
+        if ctx.devs.iter().any(|p| p.b.parent.as_ref() == Some(name)) {
+            if matches!(&d.table, Some(Table::Gpt { gpt, .. }) if !gpt.primary_ok) {
+                sys.warn(format!("{name}: the primary copy of its GPT is damaged and the backup copy is good: the kernel may show none of its partitions at the next boot; repair the table"));
+            }
+            continue;
+        }
+        // (No size: a card reader with no card, an array that isn't started.)
+        if d.b.size_bytes == 0
+            || !d.b.holders.is_empty()
+            || !ctx.mounts_of(sys, d).is_empty()
+            || blockdev::hidden(|p| sys.read(p), name)
+        {
+            continue;
+        }
+        let path = d.b.dev_path();
+        let src = sys.open_dev(&path);
+        let udev = d.b.udev.get("ID_FS_TYPE");
+        // (What a GPT left of an older FAT is no filesystem.)
+        let old_fat = |t: Option<&str>| {
+            (src.as_ref().zip(t)).is_some_and(|(s, t)| parttable::under_gpt(s, t))
+        };
+        let holds = |c: &[probe::Content]| c.iter().any(|c| !old_fat(Some(&c.kind)));
+        if udev.is_some() && !old_fat(udev) || holds(&d.contents) {
+            continue;
+        }
+        let why = match &src {
+            None => Some((parttable::Unshown::Unreadable, 0)),
+            Some(src) => parttable::unshown(src, d.ss(), d.b.size_bytes)
+                .filter(|_| !holds(&probe::probe_all(src))),
+        };
+        if let Some((why, n)) = why {
+            let (what, way) = why.says(n, &[&path]);
+            // (`unmakeable`'s, a disk's MBR with none of them: it says so.)
+            let made = if d.b.kind == Kind::Disk && matches!(d.table, Some(Table::Mbr(_))) {
+                String::new()
+            } else {
+                format!(", and a restore would make {name} without them")
+            };
+            sys.warn(format!("{name}: {what}: this dump has none of its partitions, nothing on them is backed up{made}; {way}, and dump again"));
+        }
+    }
+}
+
+/// A warning for each disk that holds something as a whole under a GPT with
+/// no partition, an older one's remains most likely: OUT, the report, has
+/// that table alone (`examine`).  What is mounted from such a disk is
+/// `unrecognised::named`'s to say, and a volume group's PV
+/// `unmakeable::lost_pvs`'.  (Not of an md member: its array is in
+/// the report and is made again.)
+fn warn_over_gpt(sys: &Sys, ctx: &Ctx<'_>, out: &Value) {
+    let named = crate::load::unrecognised::named(out);
+    let pvs = crate::load::unmakeable::disks_of_lost_pvs(out);
+    for d in ctx.devs.iter().filter(|d| d.b.kind == Kind::Disk) {
+        let name = &d.b.name;
+        if !matches!(d.table, Some(Table::Gpt { .. }))
+            || ctx.devs.iter().any(|p| p.b.parent.as_ref() == Some(name))
+            || named.iter().any(|n| n.dev == *name)
+            || pvs.contains(name)
+        {
+            continue;
+        }
+        let Some(src) = sys.open_dev(&d.b.dev_path()) else {
+            continue;
+        };
+        let on: Vec<String> = probe::probe_all(&src)
+            .into_iter()
+            .map(|c| c.kind)
+            .filter(|k| k != "linux_raid_member" && !parttable::under_gpt(&src, k))
+            .collect();
+        if on.is_empty() {
+            continue;
+        }
+        let at = ctx.mounts_of(sys, d);
+        let at: Vec<&str> = at.iter().map(|m| m.target.as_str()).collect();
+        let swap = out.at(&["storage", "swaps"]).and_then(Value::as_array);
+        let swap = swap.is_some_and(|a| a.iter().any(|e| e.get_str("device") == Some(name)));
+        let used = if !at.is_empty() {
+            format!("mounted at {}", at.join(", "))
+        } else if swap {
+            "in use as swap".to_string()
+        } else if !d.b.holders.is_empty() {
+            format!("in use by {}", d.b.holders.join(", "))
+        } else {
+            "not mounted".to_string()
+        };
+        sys.warn(format!(
+            "{name}: {} is on the disk itself ({used}), over a GPT with no partition here, an older one's remains most likely: this dump has only that table, so a restore can't bring back what is on the disk as it is; if that is wanted, {}, and dump again",
+            on.join(" and "),
+            crate::load::unmakeable::clear_table(name)
+        ));
+    }
+}
+
+/// A warning for the disks that have one WWN: one disk by two paths (and no
+/// multipath map over them), a copy, or two that were given one.  Nothing
+/// tells these apart for sure, so the dump has them all: a disk left out of
+/// a backup is the worst it could do.  Nor does anything here tell which
+/// path is unused (an external journal, another mount namespace and a guest
+/// don't show), so it never says which to take away.  And one for a disk
+/// ONLY (`devices`) leaves out that has the WWN of one it keeps.
+fn warn_one_wwn(sys: &Sys, devs: &[Dev], only: &[String]) {
+    let mpath = |d: &Dev| {
+        d.b.udev.get("ID_FS_TYPE") == Some("mpath_member")
+            || d.b.holders.iter().any(|h| {
+                let map = devs.iter().find(|x| x.b.name == *h);
+                map.and_then(|x| x.b.dm_uuid.as_deref())
+                    .is_some_and(|u| u.contains("mpath-"))
+            })
+    };
+    let wwn = |name: &str| blockdev::wwn(|p| sys.read(p), name);
+    let mut groups: BTreeMap<String, Vec<&str>> = BTreeMap::new();
+    for d in devs.iter().filter(|d| d.b.kind == Kind::Disk) {
+        let name = d.b.name.as_str();
+        if !devs
+            .iter()
+            .any(|p| (p.b.name == name || p.b.parent.as_deref() == Some(name)) && mpath(p))
+        {
+            if let Some(w) = wwn(name) {
+                groups.entry(w).or_default().push(name);
+            }
+        }
+    }
+    if !only.is_empty() {
+        for out in sys.list("/sys/block") {
+            let twin = wwn(&out).and_then(|w| groups.get(&w));
+            if let Some(kept) = twin.filter(|_| !devs.iter().any(|d| d.b.name == out)) {
+                sys.warn(format!(
+                    "{out}, left out of this dump, has the WWN of {}: if it is that disk by another path, nothing is missing; if it is a copy, what was changed on it isn't in the backup",
+                    kept.join(" and ")
+                ));
+            }
+        }
+    }
+    for (wwn, names) in groups.iter().filter(|(_, g)| g.len() > 1) {
+        let tell = match names[..] {
+            [a, b] => format!(
+                " (`cmp /dev/{a} /dev/{b}` tells, while neither is in use: a difference means a copy)"
+            ),
+            _ => String::new(),
+        };
+        sys.warn(format!(
+            "{} have one WWN ({wwn}): they may be one disk by two paths, or one is a copy of the other{tell}. Each is in this dump, and a restore asks for a target for each; if they are one disk, shut the machine down, disconnect one path and dump again",
+            names.join(" and ")
+        ));
+    }
+}
+
 /// storage.swaps: /proc/swaps, with each swap partition's device.
 fn swaps_json(sys: &Sys, ctx: &Ctx<'_>) -> Vec<Value> {
     sys.read("/proc/swaps")
@@ -2188,14 +2398,16 @@ fn trigger_automounts(sys: &Sys, devs: &[Dev]) -> Vec<Mount> {
 /// a LUKS container: what is inside it is the one to say), a raw partition
 /// (backed up as its image), an LV (load's own note: rawvol.rs
 /// `unmounted_lv_note`), nor one device of a btrfs mounted by another.  An
-/// fstab vfat /efi or /boot/efi was said already, above; an ESP that
-/// nothing mounts is the rule on Proxmox, `TrueNAS` and a mirror's other
-/// ESPs, and load's boot stage puts the boot loader back into it.
+/// fstab vfat /efi or /boot/efi was said already, above, and so was an ESP
+/// at /boot, with the kernels on it; any other ESP that nothing mounts is
+/// the rule on Proxmox, `TrueNAS` and a mirror's other ESPs, and load's
+/// boot stage puts the boot loader back into it.
 fn warn_unmounted(
     sys: &Sys,
     sections: &[&[Value]],
     sources: &[BackupSource],
     fstab: &[(&mounts::FstabEntry, Option<String>)],
+    seeds: &BTreeMap<String, btrfs::Built>,
 ) {
     use crate::load::unbacked::FILLED;
     let st = |v: &Value, path: &[&str]| v.at(path).and_then(Value::as_str).map(str::to_string);
@@ -2237,12 +2449,19 @@ fn warn_unmounted(
     };
     let name = |x: &Value| st(x, &["name"]).unwrap_or_default();
     // The filesystems a mounted (or backed-up) device has: a btrfs of
-    // several devices is mounted by one of them.
-    let covered: Vec<String> = all
+    // several devices is mounted by one of them, and shows the files on the
+    // seeds it is built on.
+    let mut covered: Vec<String> = all
         .iter()
         .filter(|x| mounted(x) || source_devs.contains(&name(x).as_str()))
         .filter_map(|x| st(x, &["content", "uuid"]))
         .collect();
+    let under: Vec<String> = covered
+        .iter()
+        .filter_map(|u| seeds.get(u))
+        .flat_map(|b| b.seeds.iter().map(|s| s.uuid.clone()))
+        .collect();
+    covered.extend(under);
     for x in all.iter().copied() {
         let Some(ty) = st(x, &["content", "type"]).filter(|t| FILLED.contains(&t.as_str())) else {
             continue;
@@ -2256,7 +2475,6 @@ fn warn_unmounted(
             || mounted(x)
             || source_devs.contains(&n.as_str())
             || x.get("raw_partition").is_some()
-            || crate::load::unbacked::is_esp(x)
             || st(x, &["dm", "target"]).as_deref() == Some("lvm")
             || (ty == "btrfs" && st(x, &["content", "uuid"]).is_some_and(|u| covered.contains(&u)))
         {
@@ -2266,6 +2484,11 @@ fn warn_unmounted(
             .iter()
             .find(|(_, r)| r.as_deref() == Some(n.as_str()))
             .map(|(e, _)| (e.file.as_str(), e.options.split(',').collect::<Vec<_>>()));
+        let at = line.as_ref().map(|(f, _)| f.trim_end_matches('/'));
+        let esp = crate::load::unbacked::is_esp(x);
+        if esp && at != Some("/boot") {
+            continue;
+        }
         // An automount: trigger_automounts listed it, and said so if it
         // stayed unmounted.
         if line
@@ -2274,11 +2497,10 @@ fn warn_unmounted(
         {
             continue;
         }
-        if line.as_ref().is_some_and(|(f, _)| {
-            ty == "vfat"
-                && (matches!(*f, "/efi" | "/boot/efi")
-                    || (*f == "/boot" && crate::boot::is_gentoo(sys)))
-        }) {
+        if ty == "vfat"
+            && (matches!(at, Some("/efi" | "/boot/efi"))
+                || (at == Some("/boot") && (esp || crate::boot::is_gentoo(sys))))
+        {
             continue;
         }
         let how = match &line {
@@ -2314,7 +2536,11 @@ fn warn_unmounted(
 /// a bcache backing or cache device, an XFS with a realtime section.  The
 /// files are backed up as usual; it is the restore of the layout that
 /// can't be done.  A firmware RAID container is said through its volumes.
-fn warn_unbuildable(sys: &Sys, sections: &[&[Value]]) {
+/// Also a LUKS2 container whose metadata can't be read (load's
+/// `luks_unread`), unless its header is one of KEPT (`storage.luks_headers`),
+/// which load writes back whole.  One that isn't open load doesn't make at
+/// all, and nothing in it is backed up.
+fn warn_unbuildable(sys: &Sys, sections: &[&[Value]], kept: &[Value]) {
     let st = |v: &Value, path: &[&str]| v.at(path).and_then(Value::as_str).map(str::to_string);
     let mut all: Vec<&Value> = Vec::new();
     for sec in sections {
@@ -2364,6 +2590,43 @@ fn warn_unbuildable(sys: &Sys, sections: &[&[Value]]) {
                         "{n} holds an XFS with a realtime section ({rt} blocks, on a realtime device of its own): bko-holt load can't make an XFS realtime section, and refuses to restore this filesystem; its files are backed up as usual"
                     ));
                 }
+            }
+            Some("crypto_LUKS") => {
+                let Some(e) = st(x, &["content", "json_error"]) else {
+                    continue;
+                };
+                if kept
+                    .iter()
+                    .any(|h| h.str_at(&["device"]) == Some(n.as_str()))
+                {
+                    continue;
+                }
+                let node = st(x, &["path"]).unwrap_or_else(|| format!("/dev/{n}"));
+                let hands_off = crate::lukscopy::hands_off(sys, &node);
+                let n = crate::load::unrecognised::called(x, &n);
+                let open = x
+                    .get("holders")
+                    .and_then(Value::as_array)
+                    .is_some_and(|a| !a.is_empty());
+                // (What is to be done, as warn_bad_copies says it.)
+                sys.warn(if open {
+                    let then = hands_off.map_or_else(
+                        || format!("check that header (cryptsetup luksDump), then dump (with --keep-luks-header {n} its own header is written back) and back up again"),
+                        |(why, _)| format!("{why}: keep the container open and don't reboot, and copy its data to another disk before any cryptsetup command on it"),
+                    );
+                    format!(
+                        "{n}: its LUKS2 header's metadata can't be read ({e}), so what the container was made with (its cipher, key size, keyslot cost (PBKDF), tokens and persistent options (such as allow-discards)) isn't in the dump: bko-holt load refuses this layout; {then}; load's --accept-luks-defaults {n} can make it with cryptsetup's defaults only where its data offset and sector size can be worked out from the opened container's; the files mounted from it are backed up as usual"
+                    )
+                } else {
+                    let then = match hands_off {
+                        None => "check that header (cryptsetup luksDump)".to_string(),
+                        Some((why, false)) => why,
+                        Some((why, true)) => format!("{why}, so it doesn't open without a backup of its header: copy what can still be read of it (the start of {node}) before anything is tried on it"),
+                    };
+                    format!(
+                        "{n}: its LUKS2 header's metadata can't be read ({e}), and the container isn't open: nothing in it is backed up; {then}"
+                    )
+                });
             }
             _ => {}
         }
@@ -2846,6 +3109,8 @@ pub fn build_with(
         devs: &devs,
         mounts: &mountinfo,
     };
+    warn_unshown(sys, &ctx);
+    warn_one_wwn(sys, &devs, only);
 
     let section = |kinds: &[Kind],
                    extra: &dyn Fn(&Dev) -> Option<(&'static str, Value)>|
@@ -2974,15 +3239,24 @@ pub fn build_with(
         None => Value::Null,
     };
     // An ESP that fstab mounts but that isn't mounted (Gentoo's /efi, after
-    // a boot that didn't mount it, or on Gentoo only a vfat /boot,
+    // a boot that didn't mount it, or a /boot that is one by its partition's
+    // type, the kernels on it, or on Gentoo any vfat /boot,
     // gentoo-systemd's; elsewhere a vfat /boot may be no ESP, as on a BIOS
     // machine): the dump would have no ESP, a backup none of its files, and
     // load nowhere to put the loader.  Said now.
     let gentoo = crate::boot::is_gentoo(sys);
-    for e in fstab_entries.iter().flatten() {
-        if e.vfstype == "vfat"
-            && (matches!(e.file.as_str(), "/efi" | "/boot/efi") || (gentoo && e.file == "/boot"))
-            && !mountinfo.iter().any(|m| m.target == e.file)
+    let idle_esp = |d: &Dev| {
+        ctx.is_esp_partition(d)
+            && d.fs_type().as_deref() == Some("vfat")
+            && ctx.mounts_of(sys, d).is_empty()
+    };
+    for (e, to, _) in &fstab_noted {
+        // mount takes `/boot/` for /boot.
+        let at = e.file.trim_end_matches('/');
+        if (e.vfstype == "vfat"
+            && (matches!(at, "/efi" | "/boot/efi") || (gentoo && at == "/boot"))
+            || at == "/boot" && to.as_deref().and_then(|n| ctx.dev(n)).is_some_and(idle_esp))
+            && !mountinfo.iter().any(|m| m.target == at)
         {
             sys.warn(format!(
                 "fstab mounts a vfat {} ({}), but nothing is mounted there: this dump has no ESP and a backup would have none of its files; mount {} and dump again",
@@ -3338,8 +3612,10 @@ pub fn build_with(
             sys.warn(format!("ostree: {why}, so backup_sources has no `/`, storage.physical_root is null and boot.ostree read {}", crate::ostree::SYSROOT));
         }
     }
-    warn_unmounted(sys, &[&disks, &md, &dm], &sources, &fstab_resolved);
-    warn_unbuildable(sys, &[&disks, &md, &dm]);
+    let seeds = built_on_seeds(sys, &ctx);
+    warn_seeds(sys, &ctx, &seeds);
+    warn_unmounted(sys, &[&disks, &md, &dm], &sources, &fstab_resolved, &seeds);
+    warn_unbuildable(sys, &[&disks, &md, &dm], &luks_headers);
     let crypttab: Value = match sys.read("/etc/crypttab") {
         Some(t) => Value::Arr(
             mounts::parse_crypttab(&t)
@@ -3353,8 +3629,8 @@ pub fn build_with(
         None => Value::Null,
     };
     // Key files that open a LUKS container crypttab gives no key
-    // (Calamares's /crypto_keyfile.bin beside a `none`), each tried
-    // read-only and recorded with its key slot (crate::lukskeys).
+    // (Calamares's /crypto_keyfile.bin beside a `none`), each tried on a
+    // copy of the header and recorded with its key slot (crate::lukskeys).
     {
         let hook = crate::keyboard::encrypt_hook_key(sys)
             .filter(|k| k.get("present").and_then(Value::as_bool) == Some(true))
@@ -3395,6 +3671,30 @@ pub fn build_with(
         )
     });
     let swaps = swaps_json(sys, &ctx);
+    {
+        // What each uses, but for crypttab's (dmcrypt's) LUKS containers.
+        let on = |v: &[Value], key: &str, all: bool| -> Vec<String> {
+            v.iter()
+                .filter(|e| all || crate::lukscopy::opens_otherwise(e))
+                .filter_map(|e| e.get_str(key).map(str::to_string))
+                .collect()
+        };
+        let list = |v: Option<&Value>| v.and_then(Value::as_array).cloned().unwrap_or_default();
+        let mounted = mounts_json.iter().filter_map(|m| m.get_str("device").map(str::to_string));
+        let in_use: Vec<String> = mounted
+            .chain(on(&swaps, "device", true))
+            .chain(fstab_resolved.iter().filter_map(|(_, d)| d.clone()))
+            .chain(on(&list(Some(&crypttab)), "resolves_to", false))
+            .chain(dmcrypt.iter().flat_map(|d| on(&list(d.get("entries")), "resolves_to", false)))
+            .collect();
+        let in_use: Vec<&str> = in_use.iter().map(String::as_str).collect();
+        let mut elsewhere: Vec<(String, String)> =
+            list(Some(&crypttab)).iter().filter_map(crate::lukscopy::header_elsewhere).collect();
+        for d in &dmcrypt {
+            elsewhere.extend(list(d.get("entries")).iter().filter_map(crate::lukscopy::header_elsewhere));
+        }
+        crate::lukscopy::warn_bad_copies(sys, &[&disks, &md, &dm], &in_use, &elsewhere);
+    }
     let mdadm_conf = sys
         .read("/etc/mdadm/mdadm.conf")
         .or_else(|| sys.read("/etc/mdadm.conf"))
@@ -3435,6 +3735,7 @@ pub fn build_with(
     let btrfs = btrfs_json(
         sys,
         &ctx,
+        &seeds,
         &known,
         steamos
             .as_ref()
@@ -3601,6 +3902,7 @@ pub fn build_with(
         .set("time", time);
     drop(activated); // deactivated before the warnings are taken
     let mut out = out.build();
+    warn_over_gpt(sys, &ctx, &out);
     for w in crate::load::unrecognised::dump_warnings(&out) {
         sys.warn(w);
     }
@@ -5092,6 +5394,172 @@ mod tests {
         }
     }
 
+    /// A LUKS2 header whose JSON area can't be read: the dump has none of
+    /// what it says, so it warns (only `json_error` said it).
+    #[test]
+    fn a_leftover_luks2_copy_on_a_used_device_is_not_warned_of() {
+        // A partition that was LUKS2, its first copy written over since.
+        let said = |files: &[(&str, &str)], what: &str| {
+            let mut img = vec![0u8; 8 * 512];
+            img.extend_from_slice(&crate::luksheader::sample::backup(
+                "a3a3a3a3-0000-4000-8000-000000000003",
+                &crate::luksheader::sample::json(1 << 20, 256 << 10),
+                true,
+            ));
+            img[8 * 512..8 * 512 + 4096].fill(0x5a);
+            let sectors = img.len() as u64 / 512 - 8;
+            let t = crate::testutil::Tree::new("luks2-leftover");
+            t.disk("sda", "8:0", &img, 512)
+                .partition("sda", "sda1", "8:1", 1, 8, sectors, &img);
+            for (file, text) in files {
+                t.file(file, *text);
+            }
+            let s = Sys::new(t.root(), Box::new(crate::sys::FakeRunner::default()), true);
+            build_only(&s, None, "2026-12-22T00:00:00Z", &[])
+                .get("warnings")
+                .and_then(Value::as_array)
+                .into_iter()
+                .flatten()
+                .filter_map(Value::as_str)
+                .filter(|w| w.contains(what))
+                .count()
+        };
+        let warned = |file: &str, text: &str| said(&[(file, text)], "old LUKS2 header copy");
+        assert_eq!(warned("/etc/issue", ""), 1);
+        assert_eq!(warned("/etc/crypttab", "swap /dev/sda1 /dev/urandom swap\n"), 0);
+        assert_eq!(warned("/etc/crypttab", "data /dev/sda1 none luks\n"), 1);
+        assert_eq!(warned("/etc/conf.d/dmcrypt", "swap=swap\nsource='/dev/sda1'\n"), 0);
+        assert_eq!(warned("/etc/fstab", "/dev/sda1 /x ext4 noauto 0 0\n"), 0);
+        assert_eq!(warned("/proc/swaps", "Filename Type Size Used Priority\n/dev/sda1 partition 1024 0 -2\n"), 0);
+        assert_eq!(warned("/sys/block/sda/sda1/holders/dm-0", ""), 0);
+        // Its open LUKS2 mapping, by the dm uuid: the container.
+        for (uuid, n) in [
+            ("CRYPT-LUKS2-a3a3a3a3000040008000000000000003-data", 1),
+            ("CRYPT-LUKS2-b3a3a3a3000040008000000000000003-data", 0),
+            ("CRYPT-PLAIN-data", 0),
+        ] {
+            let files = [
+                ("/sys/block/sda/sda1/holders/dm-0", ""),
+                ("/sys/block/dm-0/dev", "253:0"),
+                ("/sys/block/dm-0/size", "1024"),
+                ("/sys/block/dm-0/slaves/sda1", ""),
+                ("/sys/block/dm-0/dm/name", "data"),
+                ("/sys/block/dm-0/dm/uuid", uuid),
+            ];
+            assert_eq!(said(&files, "sda1: the first copy of its LUKS2 header is gone"), n, "{uuid}");
+            assert_eq!(said(&files, "old LUKS2 header copy"), 0, "{uuid}");
+            let lost = "sda1: a LUKS2 mapping (dm-0) is open on it, but this dump doesn't know sda1 for a LUKS container";
+            assert_eq!(said(&files, lost), usize::from(uuid.starts_with("CRYPT-LUKS2-b")), "{uuid}");
+            // Its header elsewhere, by crypttab or dmcrypt: said so, with no
+            // word of a repair or of a mapping that may not open again.
+            for (file, text) in [
+                ("/etc/crypttab", "data /dev/sda1 none luks,header=/boot/h.img\n"),
+                ("/etc/conf.d/dmcrypt", "target=data\nsource='/dev/sda1'\nheader='/boot/h.img'\n"),
+            ] {
+                let files: Vec<(&str, &str)> = files.iter().copied().chain([(file, text)]).collect();
+                let luks = usize::from(uuid.starts_with("CRYPT-LUKS2"));
+                assert_eq!(said(&files, "sda1: the container on it (data, open) has its LUKS header elsewhere (header=/boot/h.img)"), luks, "{uuid} {file}");
+                assert_eq!(said(&files, "may not open again") + said(&files, "the first copy of"), 0, "{uuid} {file}");
+            }
+            // A name device-mapper escapes, which crypttab has as it is.
+            let named = [
+                ("/sys/block/dm-0/dm/name", r"donn\xc3\xa9es"),
+                (
+                    "/etc/crypttab",
+                    "donn\u{e9}es /dev/sda1 none luks,header=/boot/h.img\n",
+                ),
+            ];
+            let files: Vec<(&str, &str)> = files.into_iter().chain(named).collect();
+            let luks = usize::from(uuid.starts_with("CRYPT-LUKS2"));
+            assert_eq!(
+                said(
+                    &files,
+                    "sda1: the container on it (donn\u{e9}es, open) has its LUKS header elsewhere (header=/boot/h.img)"
+                ),
+                luks,
+                "{uuid}"
+            );
+        }
+    }
+
+    #[test]
+    fn unreadable_luks2_metadata_is_warned_of() {
+        let warned_of = |bad: &[usize], open: bool| {
+            let mut luks = crate::luksheader::sample::backup(
+                "a3a3a3a3-0000-4000-8000-000000000003",
+                &crate::luksheader::sample::json(1 << 20, 256 << 10),
+                true,
+            );
+            for &at in bad {
+                luks[at] = b'x';
+            }
+            let mut img = vec![0u8; 8 * 512];
+            img.extend_from_slice(&luks);
+            img.resize(img.len().next_multiple_of(512), 0);
+            let sectors = img.len() as u64 / 512 - 8;
+            let t = crate::testutil::Tree::new("luks2-unreadable");
+            t.disk("sda", "8:0", &img, 512)
+                .partition("sda", "sda1", "8:1", 1, 8, sectors, &img);
+            if open {
+                t.file("/sys/block/sda/sda1/holders/dm-0", "");
+            }
+            let s = Sys::new(t.root(), Box::new(crate::sys::FakeRunner::default()), true);
+            build_only(&s, None, "2026-12-22T00:00:00Z", &[])
+                .get("warnings")
+                .and_then(Value::as_array)
+                .into_iter()
+                .flatten()
+                .filter_map(Value::as_str)
+                .filter(|w| w.contains("LUKS2 header's metadata"))
+                .map(str::to_string)
+                .collect::<Vec<_>>()
+        };
+        let warned = |bad: bool, open: bool| warned_of(if bad { &[4096] } else { &[] }, open);
+        assert!(warned(false, true).is_empty());
+        let w = warned(true, true);
+        assert_eq!(w.len(), 1, "{w:?}");
+        assert!(
+            w[0].starts_with(
+                "sda1: its LUKS2 header's metadata can't be read (unexpected character at 0)"
+            ) && w[0].contains("(its cipher, key size, keyslot cost (PBKDF), tokens and persistent options (such as allow-discards))")
+                && w[0].contains("refuses this layout;")
+                // Where the sizes can't be told, load takes no flag.
+                && w[0].contains("--accept-luks-defaults sda1 can make it with cryptsetup's defaults only where")
+                && w[0].contains("--keep-luks-header sda1")
+                && w[0].contains("check that header (cryptsetup luksDump)")
+                && w[0].contains("backed up as usual"),
+            "{w:?}"
+        );
+        // Not open: load makes no container, and no file of it is there.
+        let w = warned(true, false);
+        assert_eq!(w.len(), 1, "{w:?}");
+        assert!(
+            w[0].contains("nothing in it is backed up")
+                && !w[0].contains("--accept-luks-defaults")
+                && !w[0].contains("as usual"),
+            "{w:?}"
+        );
+        // The second copy damaged too: no cryptsetup command, open or not.
+        let second = 16384 + 4096;
+        for (open, want) in [(true, "neither copy of that header is whole: keep the container open and don't reboot"), (false, "neither copy of that header is whole, so it doesn't open without a backup")] {
+            let w = warned_of(&[4096, second], open);
+            assert_eq!(w.len(), 1, "{w:?}");
+            assert!(w[0].contains(want) && !w[0].contains("luksDump") && !w[0].contains("--keep-luks-header"), "{w:?}");
+        }
+        // A kept header is written back whole: nothing to say.
+        let dev = crate::json::parse(
+            r#"{"name":"sda1","holders":["dm-0"],"content":{"type":"crypto_LUKS","version":"2","json_error":"x"}}"#,
+        )
+        .unwrap();
+        let kept = crate::json::parse(r#"{"device":"sda1","file":"f"}"#).unwrap();
+        let t = crate::testutil::Tree::new("luks2-kept");
+        let s = Sys::new(t.root(), Box::new(crate::sys::FakeRunner::default()), true);
+        warn_unbuildable(&s, &[std::slice::from_ref(&dev)], &[kept]);
+        assert_eq!(s.warnings(), Vec::<String>::new());
+        warn_unbuildable(&s, &[&[dev]], &[]);
+        assert_eq!(s.warnings().len(), 1);
+    }
+
     /// fstab's UUID= and LABEL= of a filesystem no probe knows (`ReiserFS`
     /// here) resolve by udev's record, mounted or not, so the dump warns of
     /// them as fstab's (load/unrecognised.rs).  Two with one name: neither.
@@ -5838,5 +6306,110 @@ mod tests {
             Some("0b5f04ed-e731-4ac6-933e-83ff25657722")
         );
         assert_eq!(luks_uuid_from_dm("0b5f04ed"), None);
+    }
+
+    /// An XFS external log's device where devices under it show its
+    /// records too.  A whole MBR disk whose partition holding the log
+    /// starts in the disk's first 256 KiB (sector 63) has no content of its
+    /// own, and the partition is the log's device, not the disk listed
+    /// before it, which load would give mkfs.xfs as -l logdev= (over the
+    /// table the partition stage writes).  A device made of another (dm-1
+    /// on dm-0, as an LV on a PV whose first extent is in its first 256
+    /// KiB) is the log's, not the one under it.  Of two unrelated copies,
+    /// the one the mount's logdev= names.  A record in a disk's room before
+    /// its first partition stays the disk's.
+    #[test]
+    fn an_xfs_logs_device_is_the_one_nothing_else_is_on() {
+        use crate::parttable::build::mbr_entry;
+        use crate::probe::xfs::sample;
+        let fs = |id: u8| {
+            let mut x = sample::image("x");
+            x[48..56].fill(0);
+            for (i, b) in x[32..48].iter_mut().enumerate() {
+                *b = id + i as u8;
+            }
+            let mut img = vec![0u8; 1 << 20];
+            img[..x.len()].copy_from_slice(&x);
+            img
+        };
+        // An image of 2 MiB with a log record naming filesystem ID at byte AT.
+        let log_at = |id: u8, at: usize| {
+            let mut img = vec![0u8; 2 << 20];
+            img[at..at + 512].copy_from_slice(&sample::log_record(id)[1024..1536]);
+            img
+        };
+        let mbr = |start: u32, id: u8, gap: Option<u8>| {
+            let mut img = log_at(id, start as usize * 512);
+            mbr_entry(&mut img[..512], 0, 0, 0x83, start, 1024);
+            if let Some(g) = gap {
+                img[4096..4608].copy_from_slice(&sample::log_record(g)[1024..1536]);
+            }
+            img
+        };
+        let t = crate::testutil::Tree::new("xfs-logs");
+        let (sdc, sdh) = (mbr(63, 0xa0, None), mbr(2048, 0xd0, Some(0x10)));
+        t.disk("sda", "8:0", &fs(0xa0), 512)
+            .disk("sdc", "8:32", &sdc, 512)
+            .partition("sdc", "sdc1", "8:33", 1, 63, 1024, &sdc)
+            .disk("sdb", "8:16", &fs(0xb0), 512)
+            .disk("dm-0", "253:0", &log_at(0xb0, 192 << 10), 512)
+            .file("/sys/block/dm-0/dm/name", "under\n")
+            .file("/sys/block/dm-0/holders/dm-1", "")
+            .disk("dm-1", "253:1", &log_at(0xb0, 0), 512)
+            .file("/sys/block/dm-1/dm/name", "log\n")
+            .file("/sys/block/dm-1/slaves/dm-0", "")
+            .disk("sde", "8:64", &fs(0xc0), 512)
+            .disk("sdf", "8:80", &log_at(0xc0, 0), 512)
+            .disk("sdg", "8:96", &log_at(0xc0, 0), 512)
+            .disk("sdd", "8:48", &fs(0xd0), 512)
+            .disk("sdh", "8:112", &sdh, 512)
+            .partition("sdh", "sdh1", "8:113", 1, 2048, 1024, &sdh);
+        t.file("/etc/fstab", "");
+        let run = |mounts: &str| {
+            t.file("/proc/self/mountinfo", mounts);
+            let s = Sys::new(t.root(), Box::new(crate::sys::FakeRunner::default()), true);
+            build_only(&s, None, "2026-12-23T00:00:00Z", &[])
+        };
+        let log_of = |v: &Value, fs: &str| {
+            let l = v.at(&["storage", "xfs_external_logs"]).unwrap();
+            l.as_array()
+                .unwrap()
+                .iter()
+                .find(|l| l.get_str("filesystem_device") == Some(fs))
+                .unwrap_or_else(|| panic!("no log of {fs}"))
+                .get("log_device")
+                .and_then(Value::as_str)
+                .map(str::to_string)
+        };
+        // The content at AT of disk NAME's entry.
+        let content = |v: &Value, name: &str, at: &[&str]| {
+            let d = v.at(&["storage", "disks"]).unwrap().as_array().unwrap();
+            let d = d.iter().find(|d| d.get_str("name") == Some(name)).unwrap();
+            d.at(at).cloned().unwrap()
+        };
+        let (whole, part) = (&["content"][..], &["partitions", "0", "content"][..]);
+        let v = run("");
+        assert_eq!(log_of(&v, "sda").as_deref(), Some("sdc1"));
+        assert_eq!(content(&v, "sdc", whole), Value::Null);
+        let c = content(&v, "sdc", part);
+        assert_eq!(c.get_str("type"), Some("xfs_external_log"));
+        assert_eq!(c.get("record_offset").and_then(Value::as_u64), Some(0));
+        assert_eq!(log_of(&v, "sdb").as_deref(), Some("dm-1"));
+        assert_eq!(log_of(&v, "sde").as_deref(), Some("sdf"));
+        assert_eq!(log_of(&v, "sdd").as_deref(), Some("sdh1"));
+        let c = content(&v, "sdh", whole);
+        assert_eq!(c.get_str("type"), Some("xfs_external_log"));
+        assert_eq!(
+            c.get("filesystem_uuid").and_then(Value::as_str),
+            Some("10111213-1415-1617-1819-1a1b1c1d1e1f")
+        );
+        // Mounted with logdev=: the copy it names; a device that shows no
+        // record is taken only where none does.
+        let v = run("30 1 8:64 / /x rw - xfs /dev/sde rw,logdev=/dev/sdg\n");
+        assert_eq!(log_of(&v, "sde").as_deref(), Some("sdg"));
+        let v = run("30 1 8:64 / /x rw - xfs /dev/sde rw,logdev=/dev/sdd\n");
+        assert_eq!(log_of(&v, "sde").as_deref(), Some("sdf"));
+        let v = run("30 1 8:0 / /x rw - xfs /dev/sda rw,logdev=/dev/sdc1\n");
+        assert_eq!(log_of(&v, "sda").as_deref(), Some("sdc1"));
     }
 }

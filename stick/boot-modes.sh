@@ -36,6 +36,34 @@
 # which must skip the RAM copy and run from the stick in low-RAM mode (the console's line,
 # the thread cap, zram all of RAM), and in a 4 GiB one, which must still run from RAM; both
 # need a --test image (its top items' console is on the serial line).
+# The splash's modes (Linux; docs/design/plymouth.md, "Tests"; boot-test.py --screen): the
+# entries whose console is the screen, booted with the screen transport (a getty on the
+# serial line, no kernel console there), screendumps every second as PNGs in
+# OUT/boot-MODE.screens/: uefi-splash boots BackOtter menu (other>bko-rescue) and checks GRUB's
+# theme, the splash, Esc during it (its boot messages), plymouth's quit before the console,
+# the splash watchdog's lines in the kernel log (it watched, and killed nothing), tty1's font
+# and the shutdown splash; uefi-secureboot-splash and bios-splash the same entry under Secure Boot and BIOS (there also simpledrm from GRUB's VBE framebuffer), without Esc;
+# uefi-toram-splash the run from RAM twin (other>bko-rescue-toram): the same, the copy's bar
+# (/run/backotter-toram-progress up to 100) and the toram checks, the stick pulled; bios-safe
+# the safe graphics entry under BIOS: no splash, no quiet, plymouth skipped, VGA text.
+# By hand only (plymouth.md's table; boot-test.py directly, its screendumps to look at):
+# uefi-safe (boot-test.py IMG uefi --screen safe); uefi-splash-slow (--screen splash, with
+# the stick throttled by hand in boot-test.py's QEMU line: throttling.bps-total, kernel to
+# console over 2 minutes); uefi-toram-splash-slow (--screen splash --toram, throttled so that
+# the copy takes over 240 s: the bar stays, splash-watchdog passes); uefi-splash-emergency (--screen
+# splash --emergency: the word emergency, systemd's short one for the spec's systemd.unit=emergency.target, which doesn't
+# fit; checked by screendumps alone, since emergency.target leaves the transport's serial getty
+# out (PL10): GRUB's theme, the splash, then systemd's prompt on tty1 by 60 s); uefi-splash-panic
+# (--test-args layerfs-path=x, a second, bogus one: the panic shell's text screen);
+# uefi-splash-lowmem (--screen splash --toram, the guest's -m set by hand to boot-test.py's
+# low_memory_mib, 896 MiB for PL10's image, so the copy doesn't fit: 2 GiB holds it; no copy,
+# plymouth's "Not enough RAM to copy the stick: running from it; leave it plugged in", the
+# console's low-RAM line); uefi-release-top-splash
+# (a release image's "Back up this PC" made the default by hand, the transport as above);
+# uefi-dryrun-splash (other>bko-rescue-dry-run, likewise); uefi-com2-menu (OVMF's terminal on
+# COM2 alone: the release image's menu absent there, and present with bko_menu=text in
+# boot.env).  Their words go in the menu's comment line before "export bko_test_args", after
+# the transport's: 67 bytes in all (boot-test.py's test_args_patches says when they don't fit).
 # Every Linux mode also checks the image's menu (its top items Restore this PC, Back up
 # this PC and Other Options..., bko.lowmem=auto on those two only, every path the harness
 # boots) and
@@ -112,9 +140,10 @@ for m in "${MODES[@]}"; do
     bios-2stick|uefi-2stick|uefi-secureboot-2stick|uefi-2stick-oldmenu|\
     bios-toram|uefi-toram|uefi-secureboot-toram|bios-toram-lowmem|uefi-toram-lowmem|uefi-secureboot-toram-lowmem|\
     bios-toram-repo|uefi-toram-repo|uefi-secureboot-toram-repo|\
-    uefi-backup-ram|uefi-restore-ram-otherdisk|uefi-boot-env|bios-boot-env|uefi-default-restore-2g|uefi-default-restore-4g)
+    uefi-backup-ram|uefi-restore-ram-otherdisk|uefi-boot-env|bios-boot-env|uefi-default-restore-2g|uefi-default-restore-4g|\
+    uefi-splash|uefi-secureboot-splash|bios-splash|uefi-toram-splash|bios-safe)
         [[ $P == linux ]] || { echo "boot-modes: $m is for the Linux image" >&2; exit 2; } ;;
-    *) echo "boot-modes: MODE: bios, uefi, uefi-secureboot, cdrom, cdrom-uefi, bios-2stick, uefi-2stick, uefi-secureboot-2stick, uefi-2stick-oldmenu, {bios,uefi,uefi-secureboot}-toram, {bios,uefi,uefi-secureboot}-toram-lowmem, {bios,uefi,uefi-secureboot}-toram-repo, uefi-backup-ram, uefi-restore-ram-otherdisk, {uefi,bios}-boot-env or uefi-default-restore-{2g,4g}, not '$m'" >&2; exit 2 ;;
+    *) echo "boot-modes: MODE: bios, uefi, uefi-secureboot, cdrom, cdrom-uefi, bios-2stick, uefi-2stick, uefi-secureboot-2stick, uefi-2stick-oldmenu, {bios,uefi,uefi-secureboot}-toram, {bios,uefi,uefi-secureboot}-toram-lowmem, {bios,uefi,uefi-secureboot}-toram-repo, uefi-backup-ram, uefi-restore-ram-otherdisk, {uefi,bios}-boot-env, uefi-default-restore-{2g,4g}, {uefi,uefi-secureboot,bios,uefi-toram}-splash or bios-safe, not '$m'" >&2; exit 2 ;;
     esac
 done
 [[ -f $IMG ]] || { echo "boot-modes: no $IMG" >&2; exit 2; }
@@ -216,6 +245,11 @@ boot() {
     bios-boot-env) mm=bios; set -- --boot-env "$@" ;;
     uefi-default-restore-2g) mm=uefi; set -- --default-restore 2048 "$@" ;;
     uefi-default-restore-4g) mm=uefi; set -- --default-restore 4096 "$@" ;;
+    uefi-splash) mm=uefi; set -- --screen splash --esc "$@" ;;
+    uefi-secureboot-splash) mm=uefi-secureboot; set -- --screen splash "$@" ;;
+    bios-splash) mm=bios; set -- --screen splash "$@" ;;
+    uefi-toram-splash) mm=uefi; set -- --screen splash --toram "$@" ;;
+    bios-safe) mm=bios; set -- --screen safe "$@" ;;
     esac
     [[ $P != linux || ! $m =~ ^(uefi|.*-toram|.*-toram-repo)$ ]] || set -- --swap-disk "$@"
     [[ -z $ZDIR ]] || nozoo "$m" || set -- --zoo "$ZDIR" "$@"

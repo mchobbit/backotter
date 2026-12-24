@@ -124,6 +124,19 @@ class ProbeCeiling(unittest.TestCase):
             f.write("/dev/nvme0n1p1 /bkoscratch xfs rw 0 0\n")
         self.assertIsNone(self.probe()["preflight"]["ram"]["ceiling"])
 
+    def test_the_room_the_host_has_now(self):
+        """preflight.ram.room and .waiting: cmp-run.sh --free's line "after" (behind the jobs in line)
+        and its count of them; neither when it can't say."""
+        self.cmp_run('#!/usr/bin/env bash\n[ "$*" = --free ] || exit 3\necho "4.9 9.6"\necho "waiting 2"\necho "after 1.9 3.0"\n')
+        ram = self.probe()["preflight"]["ram"]
+        self.assertEqual((ram["room"], ram["waiting"]), ([1.9, 3.0], 2))
+        for text in ('echo "9.0 22.1"\n', 'echo "waiting 0"\necho "after 9.0 22.1"\nexit 1\n', "exit 2\n"):
+            self.cmp_run(text)
+            self.assertFalse({"room", "waiting"} & set(self.probe()["preflight"]["ram"]), text)
+        with open(os.path.join(REPO, "testvm", "compare", "cmp-run.sh")) as f:
+            text = f.read()
+        self.assertIn('    echo "waiting $FREE_WAITING"\n    echo "after $FREE_AFTER"\n', text)
+
     def test_the_real_ceiling_is_one_function(self):
         """facts_host.py and drive.py's status read the same function out of cmp-run.sh."""
         with open(os.path.join(REPO, "testvm", "compare", "cmp-run.sh")) as f:

@@ -770,8 +770,10 @@ class Guest(unittest.TestCase):
         (self.t / "grub.d").mkdir(exist_ok=True)
         (self.t / "grub.d" / "90-tuxedo.cfg").write_text(grub_d)
         cfg = self.t / "grub.cfg"
-        for f in ("chpasswd", "rm", "id", "hostname", "systemctl"):
-            exe(self.bin / f, "#!/bin/sh\ncat >/dev/null 2>&1 </dev/null; exit 0\n")
+        for f in ("rm", "id", "hostname", "systemctl"):
+            exe(self.bin / f, "#!/bin/sh\nexit 0\n")
+        # It reads its input, as the real one: else printf's SIGPIPE, under pipefail, ends the script (141).
+        exe(self.bin / "chpasswd", "#!/bin/sh\ncat >/dev/null\n")
         exe(self.bin / "update-grub", f"#!/bin/bash\n. {g}; for x in {g}.d/*.cfg; do . \"$x\"; done\n"
                                       f"echo \"  linux /vmlinuz root=/dev/mapper/system-root ro $GRUB_CMDLINE_LINUX_DEFAULT\" >{cfg}\n")
         if subprocess.run(["sed", "--version"], capture_output=True).returncode != 0:

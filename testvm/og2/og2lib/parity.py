@@ -19,7 +19,9 @@ Per tree (trees.generate(seed + k, FS, boundary=P9)), on loop images in the job'
 Tools only by the job's `tools` paths ({"restic": ABS, "rustic": ABS}), inside `sudo -n sh -c`;
 every root child noted in KEEP/pids as "PID root" (hostrun's convention).  Without `sudo -n`:
 HARNESS (exit 3).  A failure of og2's own (generator, planter, runner, oracle): HARNESS (exit 2),
-never a finding.
+never a finding.  What the filesystem's documented limits took from a tree is neither, but said: the
+draws the generator cut ("cut") and the entries the filesystem refused ("refused"), in each tree's
+line of the log and summed in artifacts/parity.json's "limits".
 
 Every difference is a raw finding of kind "guest" (sig.FIELDS["guest"]: os "linux-host", fs,
 direction, fsmeta_kind, entry_kind, attr, value_class) with "fork" {"tool", "version"}: the tool to
@@ -67,9 +69,11 @@ DIRECTIONS = {"restic-bko->restic-bko": ("restic", "restic"), "rustic-bko->rusti
 PARITY = "restic-bko|rustic-bko"
 ALL = (PARITY,) + tuple(DIRECTIONS)
 PROPS = ("P8", "P9")
-# fs_roundtrip.py's MKFS rows (tests check they agree).
+# fs_roundtrip.py's MKFS rows (tests check they agree), and ext4's block size: fs_roundtrip.py's 4 GiB
+# images get 4 KiB blocks from mke2fs.conf, these smaller ones would get 1 KiB (trees.py's FS_CAN).
 MKFS = {
-    "ext4": ["mkfs.ext4", "-q", "-F", "-I", "256", "-O", "project,quota,casefold", "-E", "encoding=utf8"],
+    "ext4": ["mkfs.ext4", "-q", "-F", "-I", "256", "-O", "project,quota,casefold", "-E", "encoding=utf8",
+             "-b", str(T.EXT4_BLOCK)],
     "xfs": ["mkfs.xfs", "-q", "-f"],
     "btrfs": ["mkfs.btrfs", "-q", "-f"],
 }
@@ -108,6 +112,36 @@ def fsmeta():
         spec.loader.exec_module(m)
         _FSMETA.append(m)
     return _FSMETA[0]
+
+
+RECORD_CUT = 3000                          # bytes: a name of 255 more is still well inside PATH_MAX
+
+
+def record_tree(root):
+    """fsmeta.record(ROOT), also of a tree with paths past PATH_MAX (trees.py's "deep"), which it can't
+    lstat by their whole path: the directories whose path passes RECORD_CUT bytes are left out of its
+    walk and recorded from inside, their entries put back under their paths.  (fsmeta.py itself is a
+    digest input of other loops' cells.)  Hard links are grouped within each part."""
+    root = os.path.abspath(root)
+    cuts = []
+    for dp, dns, _ in os.walk(root):
+        far = [n for n in dns if len(os.fsencode(os.path.join(dp, n))) > RECORD_CUT]
+        cuts += [os.path.relpath(os.path.join(dp, n), root) for n in far if not os.path.islink(os.path.join(dp, n))]
+        dns[:] = [n for n in dns if n not in far]
+    out = fsmeta().record(root, skip=cuts)
+    here = os.open(".", os.O_RDONLY | os.O_DIRECTORY)
+    try:
+        for cut in cuts:
+            os.chdir(os.path.join(root, cut))
+            for rel, e in fsmeta().record(".").items():
+                if "links" in e:
+                    e["links"] = [os.path.join(cut, p) for p in e["links"]]
+                out[cut if rel == "." else os.path.join(cut, rel)] = e
+            os.fchdir(here)
+    finally:
+        os.fchdir(here)
+        os.close(here)
+    return out
 
 
 REPLAY_FILES = (os.path.abspath(__file__), os.path.join(HERE, "trees.py"))
@@ -173,6 +207,7 @@ class RealLayer:
         self.work, self.keep = os.path.abspath(work), keep
         self.python = python or sys.executable
         self.mps = {}
+        self.refused = []                   # the last plant()'s [(index, what, why)] (trees.plant)
 
     def _inside(self, path):
         p = os.path.abspath(path)
@@ -262,14 +297,16 @@ class RealLayer:
         rc, out, err = self.root([self.python, os.path.join(HERE, "trees.py"), "plant", tf, mp], check=False,
                                  what="trees.py plant")
         try:
-            return [tuple(x) for x in json.loads(out)["fails"]]
+            res = json.loads(out)
+            self.refused = [tuple(x) for x in res.get("refused") or []]
+            return [tuple(x) for x in res["fails"]]
         except (ValueError, KeyError, TypeError):
             raise Harness(f"trees.py plant: exit {rc}: {(err or out).strip()[-300:]}")
 
     def record(self, mp):
-        code = ("import json, sys; sys.path.insert(0, sys.argv[1]); import fsmeta; "
-                "json.dump(fsmeta.record(sys.argv[2]), sys.stdout)")
-        _, out, _ = self.root([self.python, "-c", code, os.path.dirname(fsmeta_path()), mp], what="fsmeta record")
+        code = ("import json, sys; sys.path.insert(0, sys.argv[1]); import parity; "
+                "json.dump(parity.record_tree(sys.argv[2]), sys.stdout)")
+        _, out, _ = self.root([self.python, "-B", "-c", code, HERE, mp], what="fsmeta record")
         try:
             return json.loads(out)
         except ValueError:
@@ -302,6 +339,7 @@ class FakeLayer:
     def __init__(self, work, keep=None):
         self.work, self.keep = os.path.abspath(work), keep
         self.calls = []
+        self.refused = []
 
     def check(self):
         pass
@@ -327,7 +365,8 @@ class FakeLayer:
                           utf8_names=True, casefold=True, symlink_max=1000)
 
     def plant(self, tree, mp):
-        return T.plant(mp, self.restricted(tree, mp), fake_xattrs=True)
+        self.refused = []
+        return T.plant(mp, self.restricted(tree, mp), fake_xattrs=True, refused=self.refused)
 
     def record(self, mp):
         return fake_record(mp)
@@ -681,8 +720,24 @@ def parity_findings(fs, nodes, before, versions):
 
 # --- one tree ----------------------------------------------------------------------------------------
 
-def run_tree(tree, directions, tools, versions, layer, work, deadline=None, clock=time.time, log=print):
-    """TREE through DIRECTIONS: {direction: [raw findings]} (PARITY and "backup:TOOL" included)."""
+def add_limits(limits, tree, refused=()):
+    """TREE's generator cuts and the entries the filesystem REFUSED, added to LIMITS ({"cut": {what: n},
+    "refused": {what: n}})."""
+    for k, what, n in ([("cut", w, n) for w, n in (tree.get("cut") or {}).items()]
+                       + [("refused", r[1], 1) for r in refused]):
+        d = limits.setdefault(k, {})
+        d[what] = d.get(what, 0) + n
+    return limits
+
+
+def limits_text(limits):
+    """", N xattr-value cut, N symlink refused" (a line's end), or ""."""
+    return "".join(f", {n} {w} {k}" for k in ("cut", "refused") for w, n in sorted((limits.get(k) or {}).items()))
+
+
+def run_tree(tree, directions, tools, versions, layer, work, deadline=None, clock=time.time, log=print, limits=None):
+    """TREE through DIRECTIONS: {direction: [raw findings]} (PARITY and "backup:TOOL" included).
+    LIMITS: a dict what the filesystem's limits took from the tree is added to (add_limits)."""
     probs = T.valid(tree)
     if probs:
         raise Harness(f"tree: {'; '.join(probs[:3])}")
@@ -703,6 +758,10 @@ def run_tree(tree, directions, tools, versions, layer, work, deadline=None, cloc
         if fails:
             raise Harness(f"planting {len(fails)} entr{'y' if len(fails) == 1 else 'ies'} failed: "
                           + "; ".join(f"#{i} {w}" for i, w in fails[:3]))
+        for i, _, why in layer.refused:
+            log(f"  {fs} refused #{i} {why}")
+        if limits is not None:
+            add_limits(limits, tree, layer.refused)
         before = layer.record(src)
         need = {t for d in directions if d in DIRECTIONS for t in DIRECTIONS[d][:1]}
         if PARITY in directions:
@@ -839,6 +898,7 @@ def _host_job(job, keep, ram, layer, clock):
     os.makedirs(cases, exist_ok=True)
     n = len([x for x in os.listdir(cases) if x.endswith(".case")])
     done = found = 0
+    limits = {"cut": {}, "refused": {}}
     try:
         versions = {t: tool_version(layer, tools[t], t) for t in ("restic", "rustic")}
         print(f"parity {prop} {fs}: seed {seed}, {TOOL['restic']} {versions['restic']}, "
@@ -849,8 +909,12 @@ def _host_job(job, keep, ram, layer, clock):
             if k and clock() > stop_at:
                 break
             tree = T.generate(seed + k, fs, prop == "P9")
-            res = run_tree(tree, directions, tools, versions, layer, work, hard, clock)
+            here = {}
+            res = run_tree(tree, directions, tools, versions, layer, work, hard, clock, limits=here)
             done += 1
+            for how, d in here.items():
+                for what, c in d.items():
+                    limits[how][what] = limits[how].get(what, 0) + c
             for d, raws in sorted(res.items()):
                 n += 1
                 rel = f"artifacts/cases/{n}.case"
@@ -865,12 +929,13 @@ def _host_job(job, keep, ram, layer, clock):
                 with open(os.path.join(keep, "findings.jsonl"), "a", encoding="utf-8") as f:
                     f.write("".join(r + "\n" for r in rows))
                 found += len(raws)
-            print(f"tree {k} (seed {seed + k}): {sum(len(v) for v in res.values())} finding(s)", flush=True)
+            print(f"tree {k} (seed {seed + k}): {sum(len(v) for v in res.values())} finding(s)"
+                  f"{limits_text(here)}", flush=True)
     finally:
         layer.cleanup()
         with open(os.path.join(keep, "artifacts", "parity.json"), "w", encoding="utf-8") as f:
             json.dump({"prop": prop, "fs": fs, "seed": seed, "trees": done, "cases": n, "findings": found,
-                       "directions": directions}, f, sort_keys=True)
+                       "directions": directions, "limits": limits}, f, sort_keys=True)
     return 0
 
 

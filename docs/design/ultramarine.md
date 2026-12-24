@@ -381,8 +381,11 @@ so the drive and nodrive boots did not run:
   rehearsal's `labels adopt` check doesn't cover the path yet.
 - Also on the disk, not seen by the check: two AVC denials at boot
   (`nnp_transition` and `connectto` for `udevadm settle` in
-  `ultramarine-dgpu-detect.service`). They are in the journal only,
-  logged before auditd started, so `ausearch -ts boot` missed them.
+  `ultramarine-dgpu-detect.service`). They are the image's own at every
+  boot. `ausearch -ts boot` missed them, as it would any denial: under ssh
+  it reads its empty stdin, not the log, without `--input-logs`. Since
+  2026-12-24 the check has that and excuses these two, with the
+  `SELINUX_ERR` between them, alone (`no_denial`).
   Saved state: czerny:/bkoscratch/um45-rehearsal-fail4-20261212.
 
 ## The farm guest (ultramarine45)

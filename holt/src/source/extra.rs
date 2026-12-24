@@ -252,12 +252,17 @@ impl Opener<'_> {
     }
 
     /// The whole disks under the root's device (none for a ZFS root).
-    fn root_disks(&self, root: &Root) -> Vec<String> {
+    pub(super) fn root_disks(&self, root: &Root) -> Vec<String> {
         let dev = match &root.at {
             RootAt::Dev { dev, .. } | RootAt::Btrfs { dev, .. } => dev.clone(),
             RootAt::Zfs { .. } => return Vec::new(),
         };
-        let o = self.cmd(&["lsblk", "-J", "-s", "-p", "-o", "NAME,KNAME,TYPE", &dev]);
+        self.disks_of(&dev)
+    }
+
+    /// The whole disks under DEV (none where lsblk can't say).
+    pub(super) fn disks_of(&self, dev: &str) -> Vec<String> {
+        let o = self.cmd(&["lsblk", "-J", "-s", "-p", "-o", "NAME,KNAME,TYPE", dev]);
         if !o.ok() {
             return Vec::new();
         }

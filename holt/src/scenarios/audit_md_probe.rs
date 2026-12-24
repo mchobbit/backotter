@@ -408,10 +408,11 @@ fn probe_3_a_nofail_whole_disk_is_named_only_when_mounted() {
     assert!(refused(&planned(&whole_reiserfs("defaults", false, None))));
 }
 
-/// The dump reads no filesystem on a whole GPT disk, so one with no
-/// partitions isn't said to have nothing recognised: it stays as it was.
+/// The dump reads no filesystem on a whole GPT disk: one mounted from it all
+/// the same would fail to mount once the disks were wiped, so it is refused
+/// too, for that reason (scenarios/wholedisk.rs).
 #[test]
-fn probe_3_a_whole_gpt_disk_is_left_as_it_was() {
+fn probe_3_a_whole_gpt_disk_is_refused_for_its_table() {
     let mut v = whole_reiserfs("defaults", true, None);
     if let Value::Obj(o) = disk_mut(&mut v, "sdb") {
         o.retain(|(k, _)| k != "partition_table");
@@ -420,5 +421,7 @@ fn probe_3_a_whole_gpt_disk_is_left_as_it_was() {
             crate::json::parse(r#"{"type": "gpt"}"#).unwrap(),
         ));
     }
-    assert!(!refused(&planned(&v)));
+    let b = planned(&v);
+    assert!(refused(&b));
+    assert!(b.problems.iter().any(|p| p.contains("it has a GPT, an older one's remains")));
 }

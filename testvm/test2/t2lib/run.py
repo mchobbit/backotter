@@ -24,6 +24,7 @@ module's RunState as ctx.run):
 
 import errno
 import fcntl
+import fnmatch
 import importlib
 import json
 import os
@@ -34,8 +35,9 @@ import threading
 import time
 
 from . import HARD, harness_stop, harness_stop_line
-from . import copies, hostrun, host_root as default_host_root, keys, ledger, mac_root as default_mac_root, notify
-from . import utc_now
+from . import copies, evidence, hostrun, host_root as default_host_root, keys, ledger, mac_root as default_mac_root, notify
+from . import hosts as hosts_table
+from . import parse_utc, utc_now
 from . import plan as planmod
 from . import report
 
@@ -47,6 +49,7 @@ PREFLIGHT = {"tctl_c": 90.0, "scratch_free_gb": 80.0}
 EXIT_OK, EXIT_FAIL, EXIT_REFUSED, EXIT_INTERNAL = 0, 1, 2, 3
 STOP_ORDER = ("ok", "stop-starts", "stop-os", "stop-family", "stop-run")
 FAILING = ("FAIL", "FLAKY-FAIL")
+UNPASSED = ("FAIL", "FLAKY-FAIL", "HARNESS", "LOST")    # what a run's "due and not passed" names first, in this order
 GIB = 1 << 30
 UNFINISHED_S = 12 * 3600   # an unfinished run younger than this may still have host processes
 _MADE_MU = threading.Lock()
@@ -195,7 +198,7 @@ def read_json(path, default=None):
 # that needs the whole family (ImgTest2's panel, BkoTest2, SweepTest2, GuestTest2 update) still
 # takes it exclusive, which waits out (refuses on) every shared holder.
 CELL_LOCKED = ("holt",)
-IMG_UNIT = "+img"     # every +img cell's second unit: the pins (HOST_ROOT/img-pin/P) are one per platform
+IMG_UNIT = "+img"     # every +img and +rescue cell's second unit: the pins (HOST_ROOT/img-pin/P) are one per platform
 
 
 def pid_alive(pid):
@@ -340,8 +343,8 @@ def unit_file(unit):
 
 
 def cell_units(cell):
-    """The lock units of CELL: itself, and a +img cell IMG_UNIT too."""
-    return [cell, IMG_UNIT] if cell.endswith("+img") else [cell]
+    """The lock units of CELL: itself, and a +img or +rescue cell IMG_UNIT too."""
+    return [cell, IMG_UNIT] if cell.endswith(("+img", "+rescue")) else [cell]
 
 
 class CellLocks:
@@ -642,7 +645,7 @@ def run_hosts(run, mac_root=None):
 def running_cells(family, mac_root=None, exclude=()):
     """{cell: run} of the live runs of FAMILY, less EXCLUDE's (R21: plan shows them as running
     RUN; a CELL_LOCKED family's run plans them not-runnable).  A CELL_LOCKED family's held units
-    count, IMG_UNIT among them (the plan reads it for every +img cell), and the due cells of a run
+    count, IMG_UNIT among them (the plan reads it for every +img and +rescue cell), and the due cells of a run
     holding the family's lock exclusive."""
     lk = FamilyLock(family, mac_root)
     out = {}
@@ -1273,7 +1276,7 @@ class StopEngine:
     """Runners feed it each cell's result as it lands:
 
         feed({cell, family, part ("fast"/"slow" for gate layers, else None), verdict, class,
-              needs {need: v}, os, host, flake, net, host_lost})
+              needs {need: v}, os, host, flake, net, host_lost, first})
                                                                net: a harness result stalled on the
                                                                network, the family's own stop at
                                                                harness_max, never the run-wide count;
@@ -1283,6 +1286,8 @@ class StopEngine:
                                                                rule (the runner requeues it once);
                                                                lost_again: why it was lost on a second
                                                                host after that requeue: it counts
+                                                               first: why a FAIL of it stops what
+                                                               hasn't started (Planner.first_wave)
         feed_seen(host, seen)                                  a look at HOST (HostWatch.feed): the host
                                                                rule's holds; a hold that lasts is stop-starts
         feed_host(host, swap_out_bytes=..., ours_bytes=..., allowed=..., kept=...)
@@ -1397,6 +1402,10 @@ class StopEngine:
             if not self.stop_starts:
                 self.stop_starts = True
                 out = self._worse(out, self._stop("stop-starts", f"slow gate {res.get('cell')} {verdict}"))
+        elif res.get("first") and verdict in FAILING and klass != "known-flake" and not self.stop_starts:
+            self.stop_starts = True
+            out = self._worse(out, self._stop("stop-starts", f"first wave: {res.get('cell')} {verdict} ({res['first']}): "
+                                                             "the cells not started stay due"))
         if klass in ("harness", "lost") and res.get("lost_again") and verdict not in FAILING:
             # its host went away under it again, on another host than the first time (the runner
             # requeues once): two hosts lost under one cell is the cell's as much as theirs, so it
@@ -1648,20 +1657,31 @@ def driver_id(cell):
 
 # --- the run's state, for the runners -------------------------------------------------------------
 
-def prev_needs_of(pc, host, rows):
+# The checks a PASS may lack though the cell's last one made them, {CELL or a pattern: {NEED: why}}
+# under "cells": a check that went for a good reason is accepted here (README, "A check that went").
+NEEDS_GONE = "testvm/test2/needs-gone.json"
+# What no PASS is asked for again: HoltTest's lines on a by-hand run's preparation (HT_PREP), and
+# the need of the second row ImgTest2 writes once an image's panel ran.
+UNMISSED = re.compile(r"other:source-(prepared-by|rebooted-after)-|panel\Z")
+
+
+def prev_needs_of(pc, host, rows, gone=None):
     """The needs a cell's newest valid PASS run row passed, while the row's own check and judge
     are the cell's now; else None (a resumed plan.json has no pc.res, so it says None too).
+    Not a run by hand's (HoltTest1, SticTest1): its settings may have made checks no plan's run makes.
     Not its LIMITs: some checks print one only when the guest shows the condition, and a
-    limit that stopped applying has lost nothing."""
+    limit that stopped applying has lost nothing.  Nor UNMISSED's, nor the ones GONE
+    (needs-gone.json's cells) accepts for the cell."""
     now = getattr(getattr(pc, "res", None) or {}, "get", lambda _h: None)(host)
     now = getattr(now, "groups", None) or {}
     found = [r for r in rows or () if r.get("cell") == pc.cell and r.get("kind") == "run"
-             and r.get("verdict") == "PASS" and r.get("valid") is True]
+             and r.get("verdict") == "PASS" and r.get("valid") is True and r.get("rule") not in planmod.BY_HAND]
     best = max(found, key=lambda r: (r.get("t") or "", r.get("id", "")), default=None)
     g = (best or {}).get("groups") or {}
     if not (best and now and all(g.get(x) == now.get(x) for x in ("harness", "judge"))):
         return None
-    return sorted(n for n, v in best["needs"].items() if v != "LIMIT")
+    ok = {n for pat, needs in (gone or {}).items() if fnmatch.fnmatchcase(pc.cell, pat) for n in needs}
+    return sorted(n for n, v in best["needs"].items() if v != "LIMIT" and n not in ok and not UNMISSED.match(n))
 
 
 class RunState:
@@ -1670,7 +1690,7 @@ class RunState:
         run, word, family, mac_dir (MAC_ROOT/runs/RUN), host_root, hosts
         copy           {host: {id, path, commit, dirty}} once lifecycle step 5 made it
         stops          the StopEngine
-        flakes         flakes.json's entries; limits: limits.json
+        flakes         flakes.json's entries; limits: limits.json; needs_gone: needs-gone.json's cells
         write_cells(plan, attempt=1, name="cells.json", reruns=None)   R1's step 6, on every host
         replan(facts, ledger_rows)   R1's step 5a: (plan, added, dropped) after a build
         cell_locks     a holt run's own CellLocks (the re-plan holds what it adds), else None
@@ -1703,6 +1723,7 @@ class RunState:
         if isinstance(self.flakes, dict):
             self.flakes = self.flakes.get("flakes") or []
         self.limits = read_json(os.path.join(ctx.checkout, "testvm", "test2", d, "limits.json"), {}) or {}
+        self.needs_gone = (read_json(os.path.join(ctx.checkout, NEEDS_GONE), {}) or {}).get("cells") or {}
         self._log = log
         os.makedirs(self.mac_dir, exist_ok=True)
         notify.begun(run, word.word)
@@ -1758,12 +1779,14 @@ class RunState:
                    "attempt": int((rr or {}).get("attempt") or attempt),
                    "rerun_of": (rr or {}).get("rerun_of"), "flake": (rr or {}).get("flake"),
                    "limits_classed": limits_classed(pc.cell, self.limits, rows) if pc.family == "stic" else []}
-            if pc.family == "stic":
-                ent["prev_needs"] = prev_needs_of(pc, host, rows)
+            if pc.family in ("stic", "holt"):
+                ent["prev_needs"] = prev_needs_of(pc, host, rows, self.needs_gone)
             if rr and rr.get("rule"):
                 ent["rule"] = rr["rule"]
             if rr and rr.get("rerun_why"):   # (HoltTest2's rescuer-made: not after a FAIL)
                 ent["rerun_why"] = rr["rerun_why"]
+            if rr and rr.get("first_fails"):   # attempt 1's, which a FLAKY-FAIL row keeps
+                ent["first_fails"] = list(rr["first_fails"])[:20]
             out["cells"][driver_id(pc.cell)] = ent
         return out
 
@@ -1889,26 +1912,51 @@ def _of_run(row_run, run):
     return row_run == run or bool(row_run and re.fullmatch(re.escape(run) + r"-r\d", row_run))
 
 
-def derived_rows(plan, run, word, ctx, result=None, rows=None, notes=None):
-    """Complete carried rows (bare runs; contract 1.6 rule 4) and class rows (a representative's
-    PASS covers its class-pending members, 1.6.2), for MAC_ROOT/ledger/mac.jsonl.
+def evidence_of(rows, ctx, base, now):
+    """evidence.Evidence of ROWS for rows written now from the copy BASE names: a PASS that ran from that same copy counts
+    as much as they do, committed or not.  NOW: the plan's (Plan.now)."""
+    by = {}
+    for r in rows:
+        by.setdefault(r.get("cell"), []).append(r)
 
-    PLAN is the run's final plan (after the runner's re-plans).  No row is derived for a cell
-    this run ran, for a host whose inputs differ from the judged change or aren't known, or,
-    for carried rows, when a fast gate or a stop-run stopped the family.  A class row needs
-    the representative's decisive row: a valid, committed PASS at its planned key."""
+    def mine(r):
+        return (r.get("commit"), r.get("dirty")) == (base.get("commit"), base.get("dirty"))
+    flakes = ctx.specs.json(planmod.FLAKES)[0]
+    return evidence.Evidence(by, evidence.counting(ctx, mine), lambda c, r: planmod.own_fail(r, keys.Cell(c).name, flakes),
+                             now=now.get)
+
+
+WAITS = {"carry:rustic-panel": "no rows for {n} cells carried past a new rustic-bko: the panel didn't pass ({who})",
+         "carry:plan-diff": "no rows for {n} cells carried by their golden plans: gate:holt hasn't passed at this bko-holt "
+                            "(t2 GateTest2 holt): {who}"}
+
+
+def derived_rows(plan, run, word, ctx, result=None, rows=None, notes=None):
+    """Complete carried rows (bare runs; contract 1.6 rule 4) and class rows (1.6.2), for MAC_ROOT/ledger/mac.jsonl.
+
+    PLAN is the run's final plan (after the runner's re-plans), whose cells carry what stands for each of their changed
+    inputs (cell.vouchers); by ROWS, the ledger after the run, all of that must stand (evidence.Evidence.lacking), and RESULT only
+    takes away: what it says didn't pass.  A row says what stood for it, and the plumbing and the host versions that this ran
+    with (evidence.as_ran; extra.ran_on: where).  No row is derived for a cell this run ran or that has an open
+    FAIL, for a host whose inputs differ from the judged change or aren't known, or, for carried rows, when a fast gate or a
+    stop-run stopped the family.  extra.evidence says which row vouched for which input."""
     out = []
     notes = notes if notes is not None else []
     base = _copy_fields(ctx)
     rows = list(rows if rows is not None else ctx.ledger)
     by_id = {r.get("id"): r for r in rows}
+    ev = evidence_of(rows, ctx, base, plan.now)
     rcells = (result or {}).get("cells") or []
     ran = {c.get("cell") for c in rcells if c.get("rows") and c.get("outcome", "ran") == "ran"}
     ran |= {r.get("cell") for r in rows if r.get("kind") == "run" and _of_run(r.get("run"), run)}
+    failed = {c.get("cell"): (c["verdict"], decisive_id(c)) for c in rcells if c.get("verdict") not in ("PASS", None)}
     stopped = [s for s in (result or {}).get("stops") or [] if str(s).startswith(("stop-family", "stop-run"))]
 
-    def emit(pc, kind, extra):
-        made = 0
+    def emit(pc, kind, extra, ran=None):
+        bad = ev.open_fails(pc.cell, pc.keys)
+        if bad:
+            notes.append(f"no {kind} row for {pc.cell}: a run of its own failed since: {bad[0].get('id')}")
+            return
         for h, k in sorted(pc.keys.items()):
             if k in [x["key"] for x in out if x["cell"] == pc.cell]:
                 continue
@@ -1917,12 +1965,9 @@ def derived_rows(plan, run, word, ctx, result=None, rows=None, notes=None):
             if inputs is None:
                 notes.append(f"no {kind} row for {pc.cell} at {h}'s key: {why}")
                 continue
-            if kind == "carried":   # not in the key, and nothing ran with the new ones: the next plan sees the change
-                soft = (P.get("inputs") or {}).get("soft") or {}
-                if getattr(pc, "fp_carry", False):    # the guest soft inputs are the image as it is
-                    soft = dict({n: x for n, x in soft.items() if ":" not in n},
-                                **{n: x for n, x in (inputs.get("soft") or {}).items() if ":" in n})
-                inputs = dict(inputs, plumbing=(P.get("inputs") or {}).get("plumbing") or {}, soft=soft)
+            if not getattr(pc, "fp_carry", False):    # (with it the guest soft inputs are the image as it is)
+                inputs = dict(inputs, soft=(P.get("inputs") or {}).get("soft") or {})
+            inputs, on = evidence.as_ran(inputs, ran or P), evidence.ran_on(ran or P)
             res = pc.res.get(h)
             name = kind if len(set(pc.keys.values())) == 1 else f"{kind}@{h}"
             r = dict(base, origin=f"derived:{run}:{pc.cell}:{name}", family=pc.family, cell=pc.cell, kind=kind,
@@ -1930,78 +1975,71 @@ def derived_rows(plan, run, word, ctx, result=None, rows=None, notes=None):
                      spec=getattr(res, "spec", None), planned_key=None, valid=True, verdict="PASS",
                      meta=_meta_now(ctx, pc, h, plan), host="mac", start=None, **extra(P))
             r["class"] = "pass"
+            if on:
+                r["extra"]["ran_on"] = on
             r = ledger.complete(r, host="mac")
             if r.get("key") != k:
                 notes.append(f"no {kind} row for {pc.cell} at {h}'s key: its inputs key as {str(r.get('key'))[:12]}")
                 continue
             out.append(r)
-            made += 1
-        return made
+    waits = {}      # {rule: ({cells without a row}, {who doesn't vouch: why})}
 
+    def stands(pc):
+        """{cell: the PASS by which it vouches for PC's changes}, or None when one that must doesn't."""
+        if pc.cell in ran or not pc.vouchers:
+            return None
+        got, no = ev.lacking(pc.vouchers, failed)
+        for c, why, vo in no:
+            cells, who = waits.setdefault(vo.rule, (set(), {}))
+            cells.add(pc.cell)
+            at = plan.cell(c)
+            who.setdefault(c, why + (", not-runnable" if at is not None and at.status == "not-runnable" else ""))
+        return None if no else got
+
+    def said(pc, got):
+        return {"evidence": [dict(rule=vo.rule, inputs=sorted(f"{g}:{n}" for g, n in vo.moved),
+                                  **({"rows": {c: got[c]["id"] for c in sorted(vo.cells)}} if vo.cells else {})) for vo in pc.vouchers]}
     if (word.form == "bare" or word.stale) and not stopped:
-        def panel_passed(pc):
-            r = by_id.get(decisive_id(next((c for c in rcells if c.get("cell") == pc.cell), {})))
-            return r is not None and r.get("verdict") == "PASS" and r.get("valid") is True and r.get("key") in pc.keys.values()
-        panel_bad = [pc.cell for pc in plan.by_status("due") if pc.rule == "holt:rustic" and not panel_passed(pc)]
-        if panel_bad and any(pc.rule == "carry:rustic-panel" for pc in plan.by_status("carried")):
-            notes.append(f"no carry:rustic-panel rows: the panel didn't pass ({', '.join(panel_bad[:8])})")
         for pc in plan.by_status("carried"):
-            if pc.cell in ran or (pc.rule == "carry:rustic-panel" and panel_bad):
-                continue
-            emit(pc, "carried", lambda P, pc=pc: dict(
-                rule=pc.rule or "carry", reasons=list(pc.reasons)[:20], needs=dict((P or {}).get("needs") or {}),
-                counts=dict((P or {}).get("counts") or {}), via=pc.via, note=f"carried from {pc.via}"))
+            got = stands(pc)
+            if got is not None:
+                emit(pc, "carried", lambda P, pc=pc, got=got: dict(
+                    rule=pc.rule, reasons=list(pc.reasons)[:20], needs=dict((P or {}).get("needs") or {}),
+                    counts=dict((P or {}).get("counts") or {}), via=pc.via, note=f"carried from {pc.via}", extra=said(pc, got)))
     elif stopped and plan.by_status("carried"):
         notes.append(f"no carried rows: {stopped[0]}")
-    reps = {}
-    for c in rcells:
-        reps[c.get("cell")] = c
-    for cl in plan.classes:
-        rep_pc, c = plan.cell(cl["rep"]), reps.get(cl["rep"])
-        if rep_pc is None or not c or c.get("verdict") != "PASS":
-            continue
-        rid = decisive_id(c)
-        rrow = by_id.get(rid)
-        why = None
-        if rrow is None:
-            why = f"its decisive row {rid} isn't in the pulled rows"
-        elif rrow.get("kind") != "run" or rrow.get("verdict") != "PASS":
-            why = f"{rid} is {rrow.get('kind')} {rrow.get('verdict')}"
-        elif rrow.get("valid") is not True:
-            why = f"{rid} is invalid"
-        elif not (rrow.get("committed") is True or copies.committed_ok(rrow, ctx.head_sha256)):
-            why = f"{rid} ran from an uncommitted copy"
-        elif rrow.get("key") != rep_pc.keys.get(rrow.get("host")):
-            why = f"{rid}'s key isn't {cl['rep']}'s planned key on {rrow.get('host')}"
-        if why:
-            notes.append(f"no class rows for {cl['class']}: {why}")
-            continue
-        for m in cl["members"]:
-            pc = plan.cell(m)
-            if pc is None or pc.status != "class-pending" or m in ran:
-                continue
-            emit(pc, "class", lambda P, cl=cl, rid=rid, rrow=rrow: dict(
-                rule=f"class:{cl['class']}", reasons=[f"{cl['rep']} passed for {cl['class']}"],
-                needs=dict(rrow.get("needs") or {}), counts=dict(rrow.get("counts") or {}), via=rid))
+    for pc in plan.by_status("class-pending"):
+        got = stands(pc)
+        if got is not None:     # (what stood for it says who, not the plan's rep: a resumed one's is of before the run)
+            vo = next(x for x in pc.vouchers if x.mates is not None)
+            by = got[next(iter(vo.cells))]
+            emit(pc, "class", lambda P, pc=pc, got=got, by=by, vo=vo: dict(
+                rule=vo.rule, reasons=[f"{by['cell']} passed for {vo.rule.split(':', 1)[1]}"], needs=dict(by.get("needs") or {}),
+                counts=dict(by.get("counts") or {}), via=by["id"], extra=said(pc, got)), by)
+    for rule, (cells, who) in sorted(waits.items()):
+        notes.append(WAITS.get(rule, "no {rule} rows for {n} cells: {who}").format(
+            rule=rule, n=len(cells), who="; ".join(f"{c}: {why}" for c, why in sorted(who.items())[:8])))
     return out
 
 
 def outcome_exit(plan, result, rows, derived=()):
-    """(exit, [cell]) from the final plan: 1 unless every due cell has a valid PASS as its
+    """(exit, [cell and why]) from the final plan: 1 unless every due cell has a valid PASS as its
     decisive row (by the pulled rows; the runner's verdict when the row isn't there), or a
-    derived row.  HARNESS, LOST, an invalid PASS and a due cell that never ran all fail."""
+    derived row.  HARNESS, LOST, an invalid PASS and a due cell that never ran all fail.  What
+    failed comes first in the list (UNPASSED's order), TO-CLASS last: the report's note names
+    only the first 12, and a guest update round can end with 60 TO-CLASS and one FAIL."""
     by_id = {r.get("id"): r for r in rows or ()}
     got = {r.get("cell") for r in derived or ()}
     cells = {}
     for c in (result or {}).get("cells") or []:
         cells[c.get("cell")] = c
-    bad = []
+    bad = []        # [(its rank, its text)]
     for pc in plan.due():
         if pc.cell in got:
             continue
         c = cells.get(pc.cell)
         if not c or (not c.get("rows") and c.get("outcome", "ran") not in ("carried", "class")):
-            bad.append(f"{pc.cell} {(c or {}).get('outcome') or 'not run'}")
+            bad.append((len(UNPASSED), f"{pc.cell} {(c or {}).get('outcome') or 'not run'}"))
             continue
         r = by_id.get(decisive_id(c))
         if r is not None:
@@ -2009,9 +2047,11 @@ def outcome_exit(plan, result, rows, derived=()):
         else:
             ok = c.get("verdict") == "PASS" and c.get("valid") is not False
         if not ok:
-            bad.append(f"{pc.cell} {(r or c).get('verdict') or 'no verdict'}"
-                       + (" (invalid)" if r is not None and r.get("valid") is not True else ""))
-    return (EXIT_FAIL if bad else EXIT_OK), bad
+            v = report.shown(r or c)
+            bad.append((UNPASSED.index(v) if v in UNPASSED else len(UNPASSED) + (v == report.TO_CLASS),
+                        f"{pc.cell} {v or 'no verdict'}" + (" (invalid)" if r is not None and r.get("valid") is not True else "")))
+    bad.sort(key=lambda x: x[0])        # (stable: the plan's order within each)
+    return (EXIT_FAIL if bad else EXIT_OK), [text for _, text in bad]
 
 
 def write_derived(rows, mac_root=None):
@@ -2119,8 +2159,11 @@ def lifecycle(word, ctx, mac_root=None, host_root=None, out=print, pull=None, sh
         plan = shared.plan if shared is not None and shared.plan is not None else planmod.make(word, ctx)
         miss = (plan.set or {}).get("missing_on")
         if miss:
+            # (built again there it could be another build: its forks' HEADs have moved on)
+            has = [h for h in hosts_table.names(role="build", arch="amd64") if h in ctx.facts and h not in miss]
             out(f"t2: {plan.set['dir']} isn't on {', '.join(miss)}: a ROUND must be on every host in use "
-                "(stick/build-round.sh ROUND, or --hosts)")
+                f"(stick/build-round.sh --dist-only --hosts {has[0] if has else 'HOST'} --dist-hosts {','.join(miss)} "
+                f"{plan.set['round']} copies it from a host that has it; or --hosts)")
             return EXIT_REFUSED
         run = new_run_id(fam, stamp=shared.stamp if shared is not None else None,
                          suffix=shared.suffix if shared is not None else None)
@@ -2148,13 +2191,15 @@ def lifecycle(word, ctx, mac_root=None, host_root=None, out=print, pull=None, sh
             rows = derived_rows(plan, run, word, ctx, notes=notes)
             write_derived(rows, mac_root)
             out(report.nothing_due_line(plan).rstrip() + (f"; {len(rows)} carried row(s) written" if rows else ""))
-            for n in notes[:10]:
+            for n in notes[:10] + [n for n in plan.notes if n.startswith((report.STANDS, "bko-rescue "))]:
                 out("note: " + n)
             for pc in plan.by_status("to-class"):
                 out(f"to-class: {pc.cell}: " + "; ".join(pc.reasons))
             for pc in nr:
                 if getattr(pc, "refused", False):
                     out(f"refused: {pc.cell}: " + "; ".join(pc.reasons))
+            if plan.header.get("fresh"):
+                out(plan.header["fresh"])
             if shared is None:
                 out(report.sweep_line(ctx.classes.get("policy"), last_sweep(mac_root), ctx.now))
             return plan_exit(plan, EXIT_OK)
@@ -2347,12 +2392,12 @@ def finish(word, ctx, plan, run, result, mac_root=None, out=print, pull=None):
         pass
     result["notes"] = list(result.get("notes") or []) + notes
     result.setdefault("last_sweep", last_sweep(mac_root))
-    text = report.render_report(result, plan, rows, ctx.classes.get("policy"), ctx.now)
+    text = report.render_report(result, plan, rows, ctx.classes.get("policy"), ctx.now, ctx.head_sha256)
     write_text(os.path.join(run_dir(run, mac_root), "report.txt"), text)
     counts = {}
     for c in result.get("cells") or []:
         if c.get("verdict"):
-            counts[c["verdict"]] = counts.get(c["verdict"], 0) + 1
+            counts[report.shown(c)] = counts.get(report.shown(c), 0) + 1
     notify.outcome(run, ", ".join(f"{n} {v}" for v, n in sorted(counts.items())))
     out(text.rstrip())
     return plan_exit(plan, max(int(ex), ex2))
@@ -2368,13 +2413,14 @@ def _is_default_root(mac_root=None):
 
 def last_sweep(mac_root=None):
     """The newest complete SweepTest2's sweep.json, with "first_t" (the first complete one's t),
-    or None.  An incomplete sweep doesn't count."""
+    or None.  An incomplete sweep doesn't count: one later than that is under "tried", its
+    sweep.json (alone, with no "t", when none ever was complete)."""
     d = runs_dir(mac_root)
     try:
         names = sorted(n for n in os.listdir(d) if n.startswith("t2w-"))
     except OSError:
         return None
-    done = []
+    done, tried = [], None
     real = _is_default_root(mac_root)
     for n in names:
         doc = read_json(os.path.join(d, n, "sweep.json"))
@@ -2385,10 +2431,33 @@ def last_sweep(mac_root=None):
             if isinstance(hs, list) and set(planmod.DEFAULT_HOSTS) - set(hs):   # a --hosts subset is no sweep
                 continue
             done.append(doc)
+            tried = None
+        elif isinstance(doc, dict) and doc.get("complete") is False and doc.get("t") and not (real and doc.get("universe")):
+            tried = doc
     if not done:
-        return None
+        return {"tried": tried} if tried else None
     done.sort(key=lambda x: str(x.get("t")))
-    return dict(done[-1], first_t=done[0].get("t"))
+    return dict(done[-1], first_t=done[0].get("t"), **({"tried": tried} if tried else {}))
+
+
+def open_sweep(mac_root=None, policy=None, now=None):
+    """The sweep SweepTest2 rest goes on with: {"run", "t" (when its first part ended), "parts" (the
+    stamps that have its results), "round"}.  Refused unless the newest sweep ended incomplete
+    and its first part did at most policy.sweep.days ago: by then its results are as old as
+    another sweep's would be due, and a new one starts."""
+    last = last_sweep(mac_root) or {}
+    doc = last.get("tried")
+    if not doc:
+        raise Refused("SweepTest2 rest: " + (f"the last sweep ({last.get('run')}) is complete" if last.get("t") else
+                                             "no SweepTest2 has run") + ": there is no rest of one to run")
+    days = float(((policy or {}).get("sweep") or {}).get("days", 7))
+    t = parse_utc(doc["t"])
+    if t is None or (now or time.time()) - t > days * 86400:
+        raise Refused(f"SweepTest2 rest: the last sweep ({doc.get('run')}) is from {str(doc['t'])[:10]}, and one stays open for "
+                      f"{days:g} days (policy.sweep.days): its results are stale. Run SweepTest2")
+    conductor = read_json(os.path.join(run_dir(doc["run"], mac_root), "bko.json"), {}) or {}
+    return {"run": doc["run"], "t": doc["t"], "parts": list(doc.get("parts") or []) + [doc["stamp"]],
+            "round": (conductor.get("word") or {}).get("round")}
 
 
 def adopt_inputs(saved, fresh):
@@ -2397,6 +2466,7 @@ def adopt_inputs(saved, fresh):
     the same keys.  The others keep none, so no row is derived for them."""
     if fresh is None:
         return saved
+    saved.now = fresh.now
     for pc in saved.cells:
         if pc.status not in ("carried", "class-pending"):
             continue
@@ -2405,7 +2475,8 @@ def adopt_inputs(saved, fresh):
             continue
         pc.res, pc.inp, pc.change = f.res, getattr(f, "inp", {}), getattr(f, "change", None)
         pc.fp_carry = getattr(f, "fp_carry", False)     # (not serialized: its derived row takes the new guest soft inputs)
-        pc.last_pass = pc.last_pass or f.last_pass
+        pc.vouchers = f.vouchers     # (nor are these: what its derived row waits for)
+        pc.rule, pc.via, pc.last_pass = f.rule, f.via, f.last_pass      # (the PASS that the change is from, and what carries it)
     return saved
 
 
@@ -2508,10 +2579,11 @@ def plan_from_json(pj, word):
     p.header, p.set, p.totals = pj.get("header") or {}, pj.get("set"), pj.get("totals") or {}
     p.notes, p.classes, p.unmapped = list(pj.get("notes") or []), list(pj.get("classes") or []), list(pj.get("unmapped") or [])
     p.options = dict(pj.get("options") or {})
+    p.first = dict(pj.get("first") or {})
     for c in pj.get("cells") or []:
         pc = planmod.PlanCell(c["cell"], c["cell"].split(":", 1)[0])
         for k in ("status", "rule", "reasons", "host", "keys", "last_pass", "est", "rep", "klass", "running", "via",
-                  "differ", "part", "placed", "refused", "binaries"):
+                  "differ", "part", "placed", "refused", "binaries", "shown"):
             if k in c:
                 setattr(pc, k, c[k])
         p.cells.append(pc)

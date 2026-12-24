@@ -8,7 +8,12 @@ use crate::sys::FakeRunner;
 /// The elementary fixture's LUKS1 container (vda3, `luks1_header`: slot 0
 /// at 7598376 PBKDF2 iterations, slot 1 at 1000000).
 const UUID: &str = "e1e01005-6b0a-4d6c-9a2e-8f7e1d2c3b4a";
-const TEST: &str = "cryptsetup open --test-passphrase --verbose --key-file=/crypto_keyfile.bin /dev/vda3";
+/// (On Linux on a private copy of the header, `crate::lukscopy`.)
+const TEST: &str = if cfg!(target_os = "linux") {
+    "cryptsetup open --test-passphrase --verbose --key-file=/crypto_keyfile.bin /proc/PID/fd/N"
+} else {
+    "cryptsetup open --test-passphrase --verbose --key-file=/crypto_keyfile.bin /dev/vda3"
+};
 const KEY_FILES: [&str; 5] = ["storage", "disks", "0", "partitions", "2"];
 
 /// The source: crypttab's key field `none` (Linux Lite's Calamares), the
@@ -86,7 +91,7 @@ fn plan(v: &Value, extra: &[&str]) -> Plan {
 /// Linux Lite 8.2's Calamares (docs/design/linuxlite.md, "The key file's
 /// key slot"): /crypto_keyfile.bin in key slot 1 of each LUKS1 volume
 /// beside the passphrase's slot 0, crypttab's key field `none`.  The dump
-/// tries the file read-only and records the slot it opened (with that
+/// tries the file and records the slot it opened (with that
 /// slot's iterations, read from the header); load puts it back there.
 /// Without --key-file: the temporary key in slot 7, the new passphrase in
 /// slot 0 at slot 0's cost, the key file in slot 1 at its cost in the boot

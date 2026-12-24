@@ -66,6 +66,32 @@ ht_holt_pick linux
 VARIANT=${HT_VARIANT:-}
 case $VARIANT in ""|bigger|oneshot|refuse) ;; *) echo "HT_VARIANT: bigger, oneshot or refuse" >&2; exit 2 ;; esac
 GV=$G${VARIANT:+-$VARIANT}
+# t2-only: no-t2-row
+# The comparison runs' settings (README "Comparison runs"; ht1.sh hands these guests here
+# before it reads them): HT_NO_T2_ROW as ht1.sh's, the others refused, never ignored.  (No
+# Test2 cell sets them: these blocks key no cell.)  HT_NO_T2_ROW=1: no Test2 ledger row,
+# whatever else the run sets.
+case ${HT_NO_T2_ROW:-} in
+    "") ;;
+    1) ht_t2_row() { echo "${0##*/}: note: no Test2 ledger row (HT_NO_T2_ROW=1)" >&2; } ;;
+    *) echo "HT_NO_T2_ROW: 1 or unset, not $HT_NO_T2_ROW" >&2; exit 2 ;;
+esac
+# t2-only-end
+# t2-only: redump
+[[ -z ${HT_SOURCE_REDUMP:-} ]] || { echo "HT_SOURCE_REDUMP: ht1.sh's and ht1-bsd.sh's, not ht1-offline.sh's" >&2; exit 2; }
+# t2-only-end
+# t2-only: key-file-from
+[[ -z ${HT_KEY_FILE_FROM:-} ]] || { echo "HT_KEY_FILE_FROM: ht1.sh's alone, not ht1-offline.sh's" >&2; exit 2; }
+# t2-only-end
+# t2-only: new-passphrase
+[[ -z ${HT_NEW_PASSPHRASE:-} ]] || { echo "HT_NEW_PASSPHRASE: ht1.sh's alone, not ht1-offline.sh's" >&2; exit 2; }
+# t2-only-end
+# t2-only: guest-key
+[[ -z ${HT_GUEST_KEY:-} ]] || { echo "HT_GUEST_KEY: ht1.sh's alone, not ht1-offline.sh's" >&2; exit 2; }
+# t2-only-end
+# t2-only: probe
+[[ -z ${HT_PROBE:-} ]] || { echo "HT_PROBE: ht1.sh's alone, not ht1-offline.sh's" >&2; exit 2; }
+# t2-only-end
 # "refuse" here is the fitting variants' check that a layout of another family
 # is still refused on a smaller target: Redox's and Sculpt's tables are load's
 # own write-table's, not the sfdisk script --fit-largest rewrites.  The target

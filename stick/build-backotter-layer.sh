@@ -88,6 +88,19 @@
 #     masked by empty files in /etc/udev/rules.d (make-img.sh puts the same
 #     files in the initrd), and so are e2scrub, fstrim, xfs_scrub, and the
 #     services that delete firmware crash records and the hibernation variable
+#   - the boot splash's theme, bko (docs/design/plymouth.md): stick/layer's
+#     bko.plymouth and watermark.png, and every PNG of the base's spinner
+#     theme (plymouth-theme-spinner, which the slim installs) but
+#     emblem-warning.png, copied in; the build fails if the base has no
+#     spinner theme, or lacks lock.png, entry.png, bullet.png or the throbber
+#     frames, without which two-step silently shows no splash.  And
+#     drop-ins that put plymouth-start's, plymouth-quit's and
+#     plymouth-read-write's client calls under timeout(1), so a stuck daemon
+#     leaves none of them failed; the daemon itself is killed at 240 s of
+#     uptime by the initrd's splash watchdog (make-img.sh, stick/initrd),
+#     since a stuck daemon blocks PID 1 and no unit could
+#   - the base's /boot/initrd.img-KVER, not the packages' triggers' rebuild of
+#     it, which the layer drops (keep_base_initrd; plymouth.md)
 #   - cloud-init disabled; the ISO's package repository source removed
 #     (make-img.sh drops pool/ and dists/), and so are the build's own
 #     sources for Ubuntu's archive and apt.bcachefs.org
@@ -155,11 +168,28 @@ MASK_UNITS=(
     # RAM and deletes them, and hibernate-clear deletes HibernateLocation, so a
     # hibernated system would no longer find its image.
     systemd-pstore.service systemd-hibernate-clear.service
+    # Nor its hardware clock (RTC_DIRECTIVES): timesyncd has no setting that
+    # keeps the kernel from copying the clock to the RTC once it syncs.
+    systemd-timesyncd.service
 )
+# The machine's hardware clock (docs/design/ro-boot.md, "The RTC"): the stick
+# never sets it.  chrony's rtcsync (Ubuntu's chrony.conf has it) tells the
+# kernel the clock is synced, and the kernel then copies the system time to
+# the RTC every 11 minutes, in UTC: a machine whose RTC keeps local time (one
+# that also boots Windows) comes back with its clock off by its time zone.
+# chrony keeps NTP for the stick's own clock; no_rtc_sync comments these out
+# of every file in /etc/chrony (rtcfile and rtcautotrim write the RTC too).
+# chrony's directives are case-insensitive.
+RTC_DIRECTIVES='rtcsync|rtcfile|rtcautotrim'
 # udev rules masked by stick/layer's empty files of the same name (see them).
 MASK_RULES=(64-md-raid-assembly.rules 69-lvm.rules 69-bcache.rules)
 DISABLE_UNITS=(ssh.service ssh.socket)     # remote-access and key-access start ssh.service
 ENABLE_UNITS=(backotter-key-access.service)
+# The boot splash's theme (docs/design/plymouth.md, "Where everything goes"):
+# bko.plymouth and watermark.png are stick/layer's; the rest is copied from
+# the base's spinner theme at build time (plymouth_theme).
+SPINNER_THEME=usr/share/plymouth/themes/spinner
+BKO_THEME=usr/share/plymouth/themes/bko
 # The only base files the layer may hide (as overlay whiteouts).
 ALLOWED_WHITEOUTS=(/etc/apt/sources.list.d/cdrom.sources)
 # Same settings as slim-base-layer.sh; see the comment there.
@@ -206,9 +236,15 @@ OUT=$3
 [[ $EUID -eq 0 ]] || die "must run as root"
 [[ -f $SOURCE_ISO ]] || die "no such ISO: $SOURCE_ISO"
 [[ -d $SLIM/rootfs ]] || die "$SLIM has no rootfs/ (run slim-base-layer.sh first)"
+# A full build needs the base's spinner theme (plymouth_theme): refused here,
+# not after the apt install and the DKMS build.  (plymouth_theme checks again.)
+[[ -n $REFRESH_FROM || -d $SLIM/rootfs/$SPINNER_THEME ]] ||
+    die "the base has no $SPINNER_THEME: build the slim with plymouth (slim-base-layer.sh; docs/design/plymouth.md, PL3)"
 [[ -d $here/layer ]] || die "missing $here/layer"
 [[ -f $here/$BCACHEFS_KEY ]] || die "missing $here/$BCACHEFS_KEY"
-command -v mksquashfs >/dev/null || die "missing mksquashfs"
+for c in mksquashfs findmnt mountpoint; do
+    command -v "$c" >/dev/null || die "missing $c"
+done
 # The four binaries, for a full build and a refresh alike: each there, and an
 # ELF of BKO_ARCH's machine (that each is static shows when it runs in the
 # image's root, check_bins_run).  Checked before anything is made, so a
@@ -233,10 +269,31 @@ check_bin_files
 kernels=("$SLIM"/rootfs/lib/modules/*/)
 [[ ${#kernels[@]} -eq 1 && -d ${kernels[0]} ]] || die "the base must have exactly one kernel in /lib/modules"
 KVER=$(basename "${kernels[0]}")
-if [[ -e $OUT ]]; then
+# mounts_under DIR: the mount points at or under DIR, one a line (findmnt's
+# TARGETs, their \xHH escapes undone).  Status 1 when findmnt fails.
+mounts_under() {
+    local all t
+    all=$(findmnt -rn -o TARGET) || return 1
+    while IFS= read -r t; do
+        t=$(printf '%b' "$t")
+        if [[ $t == "$1" || $t == "$1"/* ]]; then printf '%s\n' "$t"; fi
+    done <<<"$all"
+}
+# remove_old_out: an OUT_DIR an earlier run of this script made goes, and
+# nothing else.  A run that died can leave its chroots' binds in it, the
+# build host's own /dev among them (cleanup says so): with one mounted it is
+# refused, and the rm never leaves OUT_DIR's file system either way, so it
+# can't unlink the host's device nodes.
+remove_old_out() {
+    local left
+    [[ -e $OUT ]] || return 0
     [[ -e $OUT/.build-backotter-layer ]] || die "$OUT exists and was not made by this script"
-    rm -rf "$OUT"
-fi
+    left=$(mounts_under "$(realpath "$OUT")") || die "can't list the mounts (findmnt failed)"
+    [[ -z $left ]] ||
+        die "$OUT still has mounts from an earlier run; unmount them first, innermost first:"$'\n'"$left"
+    rm -rf --one-file-system "$OUT"
+}
+remove_old_out
 mkdir -p "$OUT"
 touch "$OUT/.build-backotter-layer"
 OUT=$(realpath "$OUT")
@@ -249,10 +306,34 @@ upper=$work/upper
 root=$work/merged
 
 mounts=()
+# cleanup (on any exit before the end): unmount what is still mounted,
+# innermost first, each with a few tries (a chroot's /dev stays busy for a
+# moment after its last process, as unmount_from says), then lazily as the
+# last resort; then say what is still mounted in OUT_DIR, if anything, so
+# that it is no surprise when the next run refuses it.  Status 1 then.
 cleanup() {
-    local i
-    for ((i = ${#mounts[@]} - 1; i >= 0; i--)); do umount "${mounts[i]}" || true; done
+    local k m n idx=("${!mounts[@]}") left
+    for ((k = ${#idx[@]} - 1; k >= 0; k--)); do
+        m=${mounts[idx[k]]}
+        n=0
+        while mountpoint -q -- "$m" && ((n++ < 5)); do
+            umount -- "$m" 2>/dev/null || sleep 1
+        done
+        if mountpoint -q -- "$m"; then
+            echo "build-backotter-layer: $m is still busy: unmounting it lazily" >&2
+            umount -l -- "$m" || true
+        fi
+    done
     mounts=()
+    if ! left=$(mounts_under "$OUT"); then
+        echo "build-backotter-layer: can't list the mounts left in $OUT (findmnt failed): check by hand" >&2
+        return 1
+    fi
+    if [[ -n $left ]]; then
+        echo "build-backotter-layer: still mounted in $OUT (unmount them by hand before the next run with it):" >&2
+        sed 's/^/  /' <<<"$left" >&2
+        return 1
+    fi
 }
 trap cleanup EXIT
 mount_on() { mount "$@"; mounts+=("${!#}"); }
@@ -286,6 +367,49 @@ chroot_api() {
     mount_on -t tmpfs tmpfs "$1/run"
     mkdir -p "$1/run/systemd/resolve"
     cp -L /etc/resolv.conf "$1/run/systemd/resolve/stub-resolv.conf"
+}
+# rtc_lines ROOT: the lines of ROOT's chrony configuration that would have
+# the RTC set (RTC_DIRECTIVES), as FILE:LINE:TEXT; none when it has no chrony.
+rtc_lines() {
+    local f files
+    [[ -d $1/etc/chrony ]] || return 0
+    mapfile -d '' -t files < <(find "$1/etc/chrony" -type f -print0 | sort -z)
+    for f in "${files[@]}"; do
+        awk -v f="${f#"$1"}" -v re="^[[:space:]]*($RTC_DIRECTIVES)([[:space:]]|\$)" \
+            'tolower($0) ~ re { print f ":" FNR ":" $0 }' "$f"
+    done
+}
+# no_rtc_sync ROOT: RTC_DIRECTIVES commented out of ROOT's chrony
+# configuration, each with a note (each file rewritten in place: its owner and
+# mode stay).  Refused when chrony.conf reads settings from outside
+# /etc/chrony (an include or confdir elsewhere), or /etc/chrony holds a
+# symbolic link: neither is looked at here.
+no_rtc_sync() {
+    local f files out n=0
+    if [[ ! -f $1/etc/chrony/chrony.conf ]]; then
+        log ""
+        log "== RTC: no chrony.conf; systemd-timesyncd masked"
+        return 0
+    fi
+    out=$(find "$1/etc/chrony" -type l)
+    [[ -z $out ]] || die "/etc/chrony holds symbolic links, which no_rtc_sync doesn't follow:"$'\n'"$out"
+    out=$(awk 'tolower($1) ~ /^(include|confdir)$/ { for (i = 2; i <= NF; i++) if ($i !~ /^\/etc\/chrony\//) print $i }' \
+        "$1/etc/chrony/chrony.conf") || die "can't read $1/etc/chrony/chrony.conf"
+    [[ -z $out ]] || die "chrony.conf reads settings from outside /etc/chrony (${out//$'\n'/ }): no_rtc_sync doesn't look there"
+    mapfile -d '' -t files < <(find "$1/etc/chrony" -type f -print0 | sort -z)
+    for f in "${files[@]}"; do
+        [[ -n $(awk -v re="^[[:space:]]*($RTC_DIRECTIVES)([[:space:]]|\$)" 'tolower($0) ~ re { print; exit }' "$f") ]] ||
+            continue
+        awk -v re="^[[:space:]]*($RTC_DIRECTIVES)([[:space:]]|\$)" \
+            'tolower($0) ~ re { print "# BackOtter: the stick never sets the machine'"'"'s RTC (docs/design/ro-boot.md)"; print "#" $0; next }
+             { print }' "$f" >"$f.bko-rtc" &&
+            cat "$f.bko-rtc" >"$f" && rm -f "$f.bko-rtc" || die "can't rewrite $f"
+        n=$((n + 1))
+    done
+    out=$(rtc_lines "$1")
+    [[ -z $out ]] || die "chrony would still set the RTC:"$'\n'"$out"
+    log ""
+    log "== RTC: chrony keeps NTP, with no ${RTC_DIRECTIVES//|/, } ($n file(s) changed); systemd-timesyncd masked"
 }
 # write_source DIR NAME URI SUITES KEY [COMPONENTS]: a deb822 apt source, for
 # component main unless COMPONENTS says otherwise.
@@ -342,6 +466,98 @@ holt_api() {
     grep -q '"features":\[[^]]*"snapshot_layout"' "$OUT/$LAYER.holt-api.json" ||
         die "the layer's bko-holt lists no snapshot_layout in its features: refresh holt-bin (img-refresh-holt.sh) to a bko-holt at or after 134286f"
 }
+# plymouth_theme ROOT: the bko theme's PNGs into ROOT/$BKO_THEME, which
+# stick/layer's files are in already, from the base's spinner theme
+# (ROOT/$SPINNER_THEME: the slim's plymouth-theme-spinner).  Copied, not
+# linked: Ubuntu's initramfs hook and make-img.sh's cpio take only the chosen
+# theme's own directory.  Every PNG but emblem-warning.png (two-step draws
+# its Secure-Boot-off badge only when the file is there; the look has none)
+# and the names stick/layer has (the spinner's watermark.png is a link to
+# Ubuntu's logo; ours wins).  A link is followed, but only a relative one: an
+# absolute one would name a file on the build host (ROOT is an overlay mount,
+# not a chroot).  So is a relative one, or a link in the spinner directory's
+# own path, that leads out of ROOT: each PNG and the directory must resolve
+# inside it.  Then two-step's must-haves: without lock.png, entry.png or
+# bullet.png, or with no throbber frames, it fails with no error and plymouth
+# shows bgrt (PL1b).
+plymouth_theme() {
+    local src=$1/$SPINNER_THEME dst=$1/$BKO_THEME p n r top copied=0 frames
+    [[ -f $dst/bko.plymouth && -f $dst/watermark.png ]] ||
+        die "no $BKO_THEME/bko.plymouth or watermark.png: stick/layer's files are missing"
+    [[ -d $src ]] ||
+        die "the base has no $SPINNER_THEME: build the slim with plymouth (slim-base-layer.sh; docs/design/plymouth.md, PL3)"
+    top=$(realpath "$1")
+    r=$(realpath "$src")
+    [[ $r == "$top"/* ]] || die "$SPINNER_THEME resolves to $r, outside the base's tree here"
+    for p in "$src"/*.png; do
+        [[ -e $p || -L $p ]] || continue
+        n=${p##*/}
+        [[ $n == emblem-warning.png || -e $dst/$n ]] && continue
+        if [[ -L $p && $(readlink "$p") == /* ]]; then
+            die "$SPINNER_THEME/$n is a link to $(readlink "$p"), outside the base's tree here"
+        fi
+        # (realpath fails on a dangling link on macOS, where the unit test runs too.)
+        r=$(realpath "$p" 2>/dev/null) || r=""
+        [[ -n $r && -f $r ]] || die "$SPINNER_THEME/$n is no file"
+        [[ $r == "$top"/* ]] || die "$SPINNER_THEME/$n resolves to $r, outside the base's tree here"
+        install -o root -g root -m 644 "$r" "$dst/$n"
+        copied=$((copied + 1))
+    done
+    for n in lock.png entry.png bullet.png throbber-0001.png; do
+        [[ -f $dst/$n ]] || die "$BKO_THEME has no $n (the base's $SPINNER_THEME has none): two-step would show no splash"
+    done
+    frames=("$dst"/throbber-[0-9]*.png)
+    log ""
+    log "== Plymouth theme bko: $copied PNGs from the base's spinner theme (${#frames[@]} throbber frames)"
+}
+# overlay_opaque DIR: true if DIR, in an overlay's upper, hides the lower's
+# directory (trusted.overlay.opaque y; x only marks xwhiteouts inside).  Read
+# with Python, which needs no attr package; a host whose Python has no
+# getxattr (not Linux) has no overlay xattrs to read.
+overlay_opaque() {
+    local v
+    v=$(python3 -c 'import os, sys
+try:
+    print(os.getxattr(sys.argv[1], "trusted.overlay.opaque").decode())
+except (AttributeError, OSError):
+    pass' "$1") || die "cannot read $1's overlay xattrs"
+    [[ $v == y ]]
+}
+# keep_base_initrd UPPER BASE: the base's /boot/initrd.img* show through, not
+# the layer's.  The packages' initramfs triggers make dracut rebuild the base's
+# /boot/initrd.img-KVER in the merged root, and the rebuild lands in the upper
+# (39 MB in the image of 2026-12-17; more with plymouth in the base).  Nothing
+# in the image boots or reads it (the image boots casper's initrd), so the
+# layer keeps the base's, as slim-base-layer.sh keeps its own old one
+# (docs/design/plymouth.md, "The base's /boot/initrd.img").  Here that means
+# dropping the upper's copy, with the overlay unmounted: putting the old file
+# back through the overlay would leave a full copy of it in the upper.  Only
+# files and links go (a whiteout is check_whiteouts' to refuse), and /boot
+# with them if nothing else of the layer's is in it, so the base's /boot shows
+# through whole.  A /boot that stays must not be opaque (trusted.overlay.opaque
+# y, from a delete and re-create): the base's initrd would not show through it.
+keep_base_initrd() {
+    local up=$1/boot base=$2/boot p n dropped=()
+    [[ -f $base/initrd.img-$KVER ]] || die "the base has no /boot/initrd.img-$KVER"
+    if [[ -d $up ]]; then
+        for p in "$up"/initrd.img*; do
+            [[ -f $p || -L $p ]] || continue
+            n=${p##*/}
+            if [[ -L $p ]]; then dropped+=("$n"); else dropped+=("$n ($(du -k "$p" | cut -f1) KB)"); fi
+            rm -f "$p"
+        done
+        rmdir "$up" 2>/dev/null || true
+        if [[ -d $up ]] && overlay_opaque "$up"; then
+            die "the layer's /boot is opaque: the base's initrd.img-$KVER would not show through"
+        fi
+    fi
+    log ""
+    if ((${#dropped[@]})); then
+        log "== /boot: the base's initrd.img-$KVER; the layer's rebuild dropped: ${dropped[*]}"
+    else
+        log "== /boot: the base's initrd.img-$KVER; the layer had none of its own"
+    fi
+}
 # Everything in the layer must be additions; overlay whiteouts are character devices.
 check_whiteouts() {
     mapfile -t whiteouts < <(cd "$upper" && find . -type c | sed 's#^\.##' | sort)
@@ -393,6 +609,13 @@ if [[ -n $REFRESH_FROM ]]; then
     install_bins "$upper"
     # The image's root, as casper stacks it: the layer on the base, read-only.
     mount_on -t overlay overlay -o "ro,lowerdir=$upper:$SLIM/rootfs" "$root"
+    # (A refresh changes nothing but the binaries, img_inputs.py's C2: a parent
+    # from before no_rtc_sync keeps its RTC sync until a full layer build.)
+    rtc=$(rtc_lines "$root")
+    if [[ -n $rtc ]]; then
+        log ""
+        log "== RTC: the parent's layer lets chrony set the machine's RTC (${rtc%%$'\n'*}): a full layer build stops it (no_rtc_sync)"
+    fi
     chroot_api "$root"
     check_bins_run
     holt_api
@@ -554,12 +777,14 @@ while IFS= read -r -d '' f; do
     [[ -x $f ]] && mode=755
     install -D -o root -g root -m "$mode" "$f" "$root/$rel"
 done < <(find "$here/layer" -type f -print0)
+plymouth_theme "$root"
 install_bins "$root"
 chmod 600 "$root/etc/netplan/50-backotter-wired.yaml"   # netplan warns otherwise
 chmod 440 "$root/etc/sudoers.d/backotter"
 in_root visudo -cq -f /etc/sudoers.d/backotter || die "sudoers file rejected"
 
 in_root systemctl mask "${MASK_UNITS[@]}" >/dev/null 2>&1
+no_rtc_sync "$root"
 in_root systemctl disable "${DISABLE_UNITS[@]}" >/dev/null 2>&1
 in_root systemctl enable "${ENABLE_UNITS[@]}" >/dev/null 2>&1
 # openssh-server's postinst generated host keys; every stick makes its own.
@@ -585,6 +810,29 @@ grep -qE '^ExecStart=.*/zram-generator --setup-device' \
 grep -qx 'ExecStartPre=-/usr/lib/backotter/lowmem-zram' \
     "$root/etc/systemd/system/systemd-zram-setup@zram0.service.d/60-backotter-lowmem.conf" 2>/dev/null ||
     die "systemd-zram-setup@zram0.service's lowmem-zram drop-in is missing, or isn't stick/layer's"
+# A stuck plymouthd must leave no failed unit (docs/design/plymouth.md,
+# "Failure visibility"; PL10): stick/layer's 60-backotter-stuck-splash.conf
+# drop-ins run the base's own plymouth-quit, plymouth-read-write and
+# plymouth-start (its ExecStartPost) commands under "timeout -k 2 15", which
+# must end (17 s) before the unit's start timeout.  A base whose command or
+# timeout differs gets them looked at again.
+for spec in "plymouth-quit:ExecStart:/usr/bin/plymouth quit" \
+            "plymouth-read-write:ExecStart:/usr/bin/plymouth update-root-fs --read-write" \
+            "plymouth-start:ExecStartPost:/usr/bin/plymouth show-splash"; do
+    u=${spec%%:*}.service key=${spec#*:} cmd=${spec#*:*:}
+    key=${key%%:*}
+    grep -qx "$key=-$cmd" "$root/usr/lib/systemd/system/$u" 2>/dev/null ||
+        die "$u's $key is not \"-$cmd\": its stuck-splash drop-in replaces that command"
+    # The drop-in's empty "$key=" clears every $key= of the base: one is all it may drop.
+    [[ $(grep -c "^$key=" "$root/usr/lib/systemd/system/$u") -eq 1 ]] ||
+        die "$u has more than one $key=: its stuck-splash drop-in would drop the others"
+    grep -qx "$key=-/usr/bin/timeout -k 2 15 $cmd" \
+        "$root/etc/systemd/system/$u.d/60-backotter-stuck-splash.conf" 2>/dev/null ||
+        die "$u's stuck-splash drop-in is missing, or isn't stick/layer's"
+    t=$(sed -n 's/^Timeout\(Start\)\{0,1\}Sec=//p' "$root/usr/lib/systemd/system/$u" | tail -n 1)
+    [[ -z $t || $t == 0 || $t == infinity || ( $t =~ ^[0-9]+s?$ && ${t%s} -gt 17 ) ]] ||
+        die "$u's start timeout ($t) is not over 17 s: its stuck-splash drop-in's client would outlast it"
+done
 vermagic=$(in_root modinfo -k "$KVER" -F vermagic bcachefs) || die "no bcachefs module for $KVER"
 [[ $vermagic == "$KVER "* ]] || die "the bcachefs module is for ${vermagic%% *}, not $KVER"
 for u in "${MASK_UNITS[@]}"; do
@@ -620,6 +868,7 @@ trap - EXIT
 # apt's caches, package lists and AppStream's catalog are just caches: drop
 # the layer's copies so the base's show through unchanged.
 rm -rf "$upper/var/cache/apt" "$upper/var/lib/apt/lists" "$upper/var/lib/swcatalog"
+keep_base_initrd "$upper" "$SLIM/rootfs"
 check_whiteouts
 
 # --- Pack the layer -------------------------------------------------------------------

@@ -9,6 +9,7 @@ too) and python3; the degraded build's lines (an associative array, ${x^})
 want bash 4.4 or newer, as the rescue image has, and skip without it."""
 
 import copy
+import hashlib
 import json
 import os
 import re
@@ -985,6 +986,39 @@ class KeysTokens(unittest.TestCase):
         self.assertEqual(r.stdout.splitlines(), ["cryptsrv\tsystemd-fido2\tno", "cryptroot\tsystemd-tpm2\tyes"],
                          "a kept header's recovery key still works: not listed")
 
+    def test_tokens_of_a_kept_header_the_dump_couldnt_read(self):
+        # Its metadata isn't in the layout: its tokens come from its file,
+        # from the copy a restore uses.
+        def copy(at, seq, *kinds):
+            h = bytearray(16384)
+            h[:6] = b"SKUL\xba\xbe" if at else b"LUKS\xba\xbe"
+            h[8:16], h[16:24] = (16384).to_bytes(8, "big"), seq.to_bytes(8, "big")
+            j = json.dumps({"tokens": {str(i): {"type": k} for i, k in enumerate(kinds)}}).encode()
+            h[4096:4096 + len(j)] = j
+            h[448:480] = hashlib.sha256(h).digest()
+            return bytes(h)
+
+        def damaged(c):
+            return c[:5000] + b"x" + c[5001:]
+
+        layout = {"storage": {
+            "luks_headers": [{"device": "vda3", "file": "h.img", "label": None}],
+            "disks": [{"name": "vda", "partitions": [{"name": "vda3", "content": {
+                "type": "crypto_LUKS", "json_error": "bad"}}]}],
+            "dm_devices": [{"name": "dm-0", "slaves": ["vda3"], "dm": {"target": "crypt", "dm_name": "cryptroot"}}]}}
+        (self.t / "p.json").write_text("{}")
+        (self.t / "l.json").write_text(json.dumps(layout))
+        tpm, fido = "systemd-tpm2", "systemd-fido2"
+        for one, two, want in (
+                (damaged(copy(0, 9, fido)), copy(1, 3, tpm, "systemd-recovery"), [tpm]),
+                (copy(0, 3, fido), copy(1, 4, tpm), [tpm]),
+                (copy(0, 4, tpm), copy(1, 3, fido), [tpm]),
+                (damaged(copy(0, 3, tpm)), damaged(copy(1, 3, tpm)), [])):
+            (self.t / "h.img").write_bytes(one + two)
+            r = stacks("tokens", self.t / "p.json", self.t / "l.json", self.t)
+            self.assertEqual((r.returncode, r.stdout.splitlines()),
+                             (0, ["cryptroot\t%s\tyes" % k for k in want]), r.stderr)
+
     def test_luks1_other_keyslots(self):
         # LUKS1 is made anew with one passphrase: its other keyslots are listed.
         layout = {"storage": {"disks": [{"name": "vda", "partitions": [
@@ -1027,7 +1061,7 @@ class Ask(unittest.TestCase):
         text = SCRIPT.read_text()
         self.funcs = "".join(function(text, n) for n in (
             "key_test", "new_keyfile", "key_note", "key_bytes", "key_old", "key_given", "key_new", "ask_keys",
-            "token_words", "snap_text"))
+            "token_words", "printable", "snap_text", "part_info"))
         for h in ("h1", "h2"):
             (t / f"{h}.img").write_text("header")
             (t / f"{h}.img.pass").write_text(OLD)
@@ -1166,6 +1200,49 @@ hsize() {{ echo "$1 B"; }}
         r = self.run_bash('snap_text 100 "bko-unchecked,degraded:md0,partial:3,excluded:/home"')
         self.assertEqual(r.stdout.strip(), "(100 B, degraded source: md0, PARTIAL: 3 path(s) not backed up whole, left out: /home)")
 
+    def test_snap_text_names_a_partition_left_empty(self):
+        # bko-stick-backup --leave-empty's tag (audit 2026-12-23 review, c979130b).
+        r = self.run_bash('snap_text 100 "left-empty:sda3,excluded:/srv"')
+        self.assertEqual(r.stdout.strip(), "(100 B, left empty: sda3, left out: /srv)")
+
+    def test_part_info_finds_each_partition_by_its_name(self):
+        lay = {"storage": {"disks": [
+            {"name": "sda", "logical_sector_size": 512, "partitions": [
+                {"name": "sda1", "number": 1, "sectors": 2048},
+                {"name": "sda3", "number": 3, "size_bytes": 1048576}]},
+            {"name": "nvme0n1", "partitions": [{"name": "nvme0n1p2", "number": 2, "sectors": 4096}]}]}}
+        (self.t / "layout.json").write_text(json.dumps(lay))
+        r = self.run_bash(f'part_info {self.t}/layout.json sda3 nvme0n1p2 sdz9; echo "NONE=$(part_info {self.t}/layout.json)"')
+        self.assertEqual(r.stdout.splitlines(), ["sda3\tsda\t3\t1048576", "nvme0n1p2\tnvme0n1\t2\t2097152",
+                                                 "sdz9\t-\t-\t0", "NONE="], r.stderr)
+
+    def test_the_confirm_screen_says_where_each_partition_left_empty_comes_back(self):
+        text = SCRIPT.read_text()
+        i = text.index("EMPTIED_WORDS=()\n")
+        end = 'done < <(part_info "$LAYOUT" ${EMPTIED[@]+"${EMPTIED[@]}"})\n'
+        block = text[i:text.index(end, i) + len(end)]
+        lay = {"storage": {"disks": [
+            {"name": "sda", "partitions": [{"name": "sda3", "number": 3, "size_bytes": 1048576}]},
+            {"name": "sdb", "partitions": [{"name": "sdb1", "number": 1, "size_bytes": 512}]},
+            {"name": "nvme0n1", "partitions": [{"name": "nvme0n1p2", "number": 2, "sectors": 4096}]}]}}
+        (self.t / "layout.json").write_text(json.dumps(lay))
+        r = self.run_bash(f"LAYOUT={self.t}/layout.json EMPTIED=(sda3 nvme0n1p2 sdz9 sdb1) SRCS=(sda nvme0n1) "
+                          f"TARGETS=(vdb nvme2n1)\n{block}" + 'printf "%s\\n" "${EMPTIED_WORDS[@]}"')
+        self.assertEqual(r.stdout.splitlines(), [
+            "The backup left its partition sda3 (1048576 B) empty (bko-stick-backup --leave-empty): /dev/vdb3 is made again with nothing restored in it.",
+            "The backup left its partition nvme0n1p2 (2097152 B) empty (bko-stick-backup --leave-empty): /dev/nvme2n1p2 is made again with nothing restored in it.",
+            "The backup left its partition sdz9 empty (bko-stick-backup --leave-empty): its layout names no such partition; nothing is restored in it.",
+            "The backup left its partition sdb1 (512 B) empty (bko-stick-backup --leave-empty): its disk sdb isn't restored.",
+        ], r.stderr)
+        # None left empty: no line, and no python run.
+        r = self.run_bash(f"LAYOUT={self.t}/nothing.json EMPTIED=() SRCS=(sda) TARGETS=(vdb)\n{block}" + 'echo "N=${#EMPTIED_WORDS[@]}"')
+        self.assertEqual(r.stdout.strip(), "N=0", r.stderr)
+        # The notice before the disks are chosen, and the confirm screen's lines.
+        self.assertIn('say "This backup left the partition $(printable "$p") empty (bko-stick-backup --leave-empty): '
+                      'it comes back with nothing restored in it."', text)
+        self.assertIn('for x in ${EMPTIED_WORDS[@]+"${EMPTIED_WORDS[@]}"}; do echo "$x"; done', text)
+        self.assertLess(text.index("\naccept_empty_words\n"), i)
+
     def test_token_words_luks1(self):
         r = self.run_bash('token_words cryptold luks1-keyslots:2 no')
         self.assertEqual(r.stdout.strip(), "cryptold: made anew (LUKS1 keeps no header), with only the passphrase "
@@ -1267,7 +1344,7 @@ class LeaveOut(unittest.TestCase):
         (t / "work").mkdir(mode=0o700)
         exe(t / "bin" / "bko-holt", FAKE_HOLT)
         os.environ["FAKE_T"] = str(t)
-        self.funcs = "".join(function(SCRIPT.read_text(), n) for n in ("src_words", "leave_out_offer"))
+        self.funcs = "".join(function(SCRIPT.read_text(), n) for n in ("src_words", "printable", "leave_out_offer"))
 
     def plan(self, *problems):
         (self.t / "plan.json").write_text(json.dumps({"format": "bko-holt-plan", "schema": 1, "problems": list(problems)}))
@@ -1455,6 +1532,42 @@ for x in ${{ACC_WORDS[@]+"${{ACC_WORDS[@]}}"}}; do echo "WORDS=$x"; done
         self.assertIn("--accept-empty DEV", r.stdout)
 
 
+class AcceptLuksDefaults(unittest.TestCase):
+    """--accept-luks-defaults DEV (luks_unread, 2026-12-22): y is asked
+    before ERASE, Enter being no, and only layout names are taken."""
+
+    def run_bash(self, luks, stdin=""):
+        with tempfile.TemporaryDirectory(prefix="bko-luks-defaults-") as d:
+            names = " ".join(f"'{x}'" for x in luks)
+            exe(Path(d) / "s.sh", f"""set -uo pipefail
+REASON= LUKSDEF=({names})
+say() {{ :; }}
+die() {{ echo "DIED: $*"; exit 1; }}
+trap 'echo "EXIT REASON=$REASON"' EXIT
+{function(SCRIPT.read_text(), "luks_defaults_confirm")}
+luks_defaults_confirm
+echo GOES-ON
+""")
+            return subprocess.run([BASH, str(Path(d) / "s.sh")], input=stdin, capture_output=True, text=True, timeout=60)
+
+    def test_y_goes_on_enter_stops(self):
+        self.assertIn("GOES-ON", self.run_bash([]).stdout, "nothing asked without the option")
+        self.assertIn("GOES-ON", self.run_bash(["sda3", "vg0/data"], "y\n").stdout)
+        for answer in ("\n", "n\n", "ERASE\n"):
+            r = self.run_bash(["sda3"], answer)
+            self.assertEqual(r.returncode, 1, answer)
+            self.assertNotIn("GOES-ON", r.stdout, answer)
+            self.assertIn("EXIT REASON=not confirmed; nothing was changed", r.stdout, answer)
+
+    def test_option_takes_only_layout_names(self):
+        for bad in ("-x", "x; rm -rf /", "/dev/sda3", "a/b/c", ""):
+            r = subprocess.run([BASH, str(SCRIPT), "--accept-luks-defaults", bad], capture_output=True, text=True, timeout=60)
+            self.assertEqual(r.returncode, 1, bad)
+            self.assertIn("[--accept-luks-defaults DEV]...", r.stderr)
+        r = subprocess.run([BASH, str(SCRIPT), "--help"], capture_output=True, text=True, timeout=60)
+        self.assertIn("--accept-luks-defaults DEV", r.stdout)
+
+
 class Script(unittest.TestCase):
     """What bko-stick-restore does with a stacked backup, read off its text."""
 
@@ -1491,6 +1604,12 @@ class Script(unittest.TestCase):
         self.assertLess(t.index('    STEP=done RESULT=DRY REASON=\n    exit 0\nfi'), ask)
         self.assertLess(ask, erase)
         self.assertIn('echo "Comes back EMPTY (--accept-empty): $x"', t)
+        # --accept-luks-defaults: on LOAD before the first plan it runs, and
+        # y asked before ERASE too.
+        self.assertLess(t.index('for d in ${LUKSDEF[@]+"${LUKSDEF[@]}"}; do LOAD+=(--accept-luks-defaults "$d"); done'), words)
+        luks = t.index("\nluks_defaults_confirm\n")
+        self.assertLess(ask, luks)
+        self.assertLess(luks, erase)
 
     GRUB = "chroot /mnt/bko-target grub-install --efi-directory=/boot/efi\n"
     MOUNT = "sh -c 'mountpoint -q /mnt/bko-target/boot/efi || mount -t vfat /dev/nvme7n1p1 /mnt/bko-target/boot/efi'\n"
@@ -1555,6 +1674,7 @@ layout_info() {{ printf 'x\\n1\\n2\\n3\\n'; }}
 confirm_word() {{ echo "ASK: $1"; read -r w; [[ $w == "$2" ]] || die "not confirmed"; }}
 efivars_rw() {{ {"true" if efivars else "false"}; }}
 {function(t, "src_words")}
+{function(t, "printable")}
 {function(t, "esp_gone")}
 {function(t, "esp_words")}
 {function(t, "espcopy_words")}
@@ -2065,6 +2185,116 @@ esac
             self.assertIn("printf '%s' \"$pp\" >\"$KEYFILE\"", f)
             self.assertNotRegex(f, r"say [^\n]*\$pp")
             self.assertNotRegex(f, r"echo [^\n]*\$pp")
+
+
+
+# rustic-bko ls --json --long: $FAKE_T/snap.json for the snapshot (--recursive),
+# $FAKE_T/tree.json for the restored tree.  zfs get canmount: $FAKE_T/canmount.json.
+FAKE_RUSTIC = r"""#!/usr/bin/env python3
+import json, os, sys
+T = os.environ["FAKE_T"]
+print(open(os.path.join(T, "snap.json" if "--recursive" in sys.argv else "tree.json")).read())
+"""
+FAKE_ZFS = r"""#!/usr/bin/env python3
+import json, os, sys
+T = os.environ["FAKE_T"]
+a = sys.argv[1:]
+cm = json.load(open(os.path.join(T, "canmount.json")))
+if a[:5] != ["get", "-H", "-o", "value", "canmount"] or a[5] not in cm:
+    sys.exit(1)
+print(cm[a[5]])
+"""
+
+
+@unittest.skipUnless(BASH, "needs bash")
+class MetaCompare(unittest.TestCase):
+    """meta_compare's mounts (audit 2026-12-23 F5): a ZFS dataset of the restored
+    pool that load mounts over the tree (/home on Ubuntu ZFS-on-root, Proxmox,
+    TrueNAS) is the restored system and is compared; only binds and an inactive
+    boot environment under /run/bko-be are not."""
+
+    TREE = "/mnt/bko-target"
+
+    def setUp(self):
+        self.t = t = Path(tempfile.mkdtemp(prefix="bko-metacmp-"))
+        self.addCleanup(shutil.rmtree, t, True)
+        (t / "bin").mkdir()
+        (t / "out").mkdir()
+        exe(t / "bin" / "rustic-bko", FAKE_RUSTIC)
+        exe(t / "bin" / "zfs", FAKE_ZFS)
+        os.environ["FAKE_T"] = str(t)
+        self.func = function(LIB.read_text(), "meta_compare")
+        self.canmount = {"rpool/ROOT/ubuntu_new": "noauto", "rpool/USERDATA/home": "on",
+                         "rpool/ROOT/ubuntu_old": "noauto", "rpool/srv": "noauto"}
+
+    @staticmethod
+    def e(path, kind="dir", size=0, mode=0o40755):
+        d = {"path": path, "type": kind, "mode": mode, "uid": 0, "gid": 0, "mtime": "2026-12-01T00:00:00Z"}
+        if kind == "file":
+            d["size"] = size
+        return d
+
+    def go(self, mounts, snap, tree):
+        T = self.TREE
+        (self.t / "mounts").write_text("".join(" ".join(m) + "\n" for m in mounts))
+        (self.t / "snap.json").write_text(json.dumps([self.e(*x) for x in snap]))
+        (self.t / "tree.json").write_text(json.dumps([self.e(T + "/" + x[0], *x[1:]) for x in tree]))
+        (self.t / "canmount.json").write_text(json.dumps(self.canmount))
+        exe(self.t / "bin" / "findmnt", f"#!/bin/sh\ncat {self.t}/mounts\n")
+        script = f"""set -uo pipefail
+export PATH={self.t}/bin:$PATH LOG={self.t}/log BIN={self.t}/bin
+{self.func}
+meta_compare repo pw snap:/ {T} {self.t}/out
+echo "RC=$?"
+"""
+        exe(self.t / "s.sh", script)
+        r = subprocess.run([BASH, str(self.t / "s.sh")], capture_output=True, text=True, timeout=60)
+        return r, (self.t / "out" / "compare-unexpected.txt").read_text(), (self.t / "out" / "compare-expected.txt").read_text()
+
+    def ubuntu(self):
+        T = self.TREE
+        mounts = [(T, "zfs", "rpool/ROOT/ubuntu_new"), (T + "/home", "zfs", "rpool/USERDATA/home"),
+                  (T + "/dev", "devtmpfs", "udev"), (T + "/run/bko-be/ubuntu_old", "zfs", "rpool/ROOT/ubuntu_old")]
+        snap = [("dev",), ("etc",), ("home",), ("home/u",), ("home/u/notes", "file", 5, 0o100644),
+                ("run",), ("srv",)]
+        tree = [("dev",), ("dev/null", "char"), ("etc",), ("home",), ("home/u",), ("home/u/notes", "file", 6, 0o100600),
+                ("run",), ("run/bko-be",), ("run/bko-be/ubuntu_old",), ("run/bko-be/ubuntu_old/etc",), ("srv",)]
+        return mounts, snap, tree
+
+    def test_a_dataset_of_the_restored_pool_is_compared(self):
+        r, unexpected, expected = self.go(*self.ubuntu())
+        self.assertIn("RC=1", r.stdout, r.stdout + r.stderr)
+        self.assertIn("home/u/notes: size 5, restored 6; mode 644, restored 600", unexpected, r.stdout)
+        self.assertNotIn("home: mounted over", expected)
+        self.assertNotIn("home/u/notes", expected)
+
+    def test_binds_and_an_inactive_boot_environment_are_not(self):
+        r, unexpected, expected = self.go(*self.ubuntu())
+        self.assertIn("dev: mounted over (devtmpfs), not the restored system", expected)
+        self.assertIn("run/bko-be/ubuntu_old: mounted over (zfs), not the restored system", expected)
+        self.assertIn("run/bko-be: a mount point bko-holt load made for a boot environment", expected)
+        self.assertNotIn("run/bko-be", unexpected)
+        self.assertNotIn("dev/null", unexpected + expected)
+        self.assertEqual(unexpected.splitlines(), ["home/u/notes: size 5, restored 6; mode 644, restored 600"])
+
+    def test_a_whole_restore_passes(self):
+        mounts, snap, tree = self.ubuntu()
+        tree = [x if x[0] != "home/u/notes" else ("home/u/notes", "file", 5, 0o100644) for x in tree]
+        r, unexpected, _ = self.go(mounts, snap, tree)
+        self.assertIn("RC=0", r.stdout, r.stdout + r.stderr)
+        self.assertEqual(unexpected, "")
+
+    def test_noauto_outside_the_be_dir_or_unknown_is_compared(self):
+        # A canmount=noauto dataset the source had mounted (load mounts it at
+        # its own place) is the system's; so is one whose canmount zfs can't tell.
+        T = self.TREE
+        mounts, snap, tree = self.ubuntu()
+        mounts += [(T + "/srv", "zfs", "rpool/srv"), (T + "/run/bko-be/ghost", "zfs", "rpool/ROOT/ghost")]
+        tree += [("srv/x", "file", 1, 0o100644), ("run/bko-be/ghost",)]
+        r, unexpected, expected = self.go(mounts, snap, tree)
+        self.assertIn("srv/x: restored, not in the backup (file)", unexpected, r.stdout)
+        self.assertIn("run/bko-be/ghost: restored, not in the backup (dir)", unexpected)
+        self.assertNotIn("srv: mounted over", expected)
 
 
 if __name__ == "__main__":

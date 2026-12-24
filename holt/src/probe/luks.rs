@@ -144,7 +144,9 @@ fn summarize(v: &Value, d: &mut Obj) {
                     .set("type", s(k, "type"))
                     .set(
                         "key_bits",
-                        k.get("key_size").and_then(Value::as_u64).map(|n| n * 8),
+                        k.get("key_size")
+                            .and_then(Value::as_u64)
+                            .map(|n| n.saturating_mul(8)),
                     )
                     .set("priority", k.get("priority").and_then(Value::as_u64))
                     .set("cipher", k.get("area").and_then(|a| s(a, "encryption")))
@@ -236,7 +238,7 @@ pub mod sample {
     }
 
     /// Both binary headers (16 KiB each) with JSON as their metadata.
-    fn with_json(uuid: &str, label: &str, json: &str) -> Vec<u8> {
+    pub(super) fn with_json(uuid: &str, label: &str, json: &str) -> Vec<u8> {
         let mut img = vec![0u8; 1 << 20];
         for off in [0usize, 16384] {
             let h = &mut img[off..off + 4096];
@@ -253,7 +255,20 @@ pub mod sample {
             h[168..168 + uuid.len()].copy_from_slice(uuid.as_bytes());
             img[off + 4096..off + 4096 + json.len()].copy_from_slice(json.as_bytes());
         }
+        seal(&mut img);
         img
+    }
+
+    /// Both copies in IMG made whole: each one's offset and checksum, after
+    /// a change of its metadata too.
+    pub fn seal(img: &mut [u8]) {
+        for off in [0usize, 16384] {
+            let h = &mut img[off..off + 16384];
+            h[256..264].copy_from_slice(&(off as u64).to_be_bytes());
+            h[448..512].fill(0);
+            let sum = crate::bytes::sha256(h);
+            h[448..480].copy_from_slice(&sum);
+        }
     }
 }
 
@@ -336,6 +351,20 @@ mod tests {
         assert_eq!(
             d.at(&["keyslots", "0", "kdf_time"]).and_then(Value::as_u64),
             Some(6)
+        );
+    }
+
+    #[test]
+    fn luks2_key_size_past_u64_bits() {
+        let img = sample::with_json(
+            "a3a3a3a3-0000-4000-8000-000000000004",
+            "",
+            r#"{"keyslots":{"0":{"type":"luks2","key_size":18446744073709551615}},"tokens":{},"segments":{},"digests":{},"config":{}}"#,
+        );
+        let d = probe(&MemSource(img)).unwrap().details.build();
+        assert_eq!(
+            d.get_arr("keyslots").unwrap()[0].get_u64("key_bits"),
+            Some(u64::MAX)
         );
     }
 

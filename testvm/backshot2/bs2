@@ -643,7 +643,13 @@ REUSE_VARS = ("BS2_REUSE_SOURCE", "BS2_REUSE_BACKUP", "BS2_REPO_BIND", "BS2_RESC
 # planner of 2026-12-01 refused deepin25's every tier 0 case.  SSD_FLOOR_GIB too (ssd_floor():
 # the plan's floor), so the cmp-run.sh that admits a case's --reserve-ssd (bs2-host queue's,
 # lane's, shrink's: their environment) keeps the same floor; for one run live with the user only.
-PASS_VARS = REUSE_VARS + ("BS2_HOLT", "BS2_PLANNER", "BS2_WORD", "BS2_LEDGER", "SSD_FLOOR_GIB")
+# HT_HOLT_BIN as well: a holt-bin set on the hosts (DIR/PLATFORM/bko-holt, DIR/SHA256SUMS), the
+# bko-holt the cases of a source of another platform run in place of the promoted
+# ~/backotter-work/holt-bin's: ht1-bsd.sh's ht_holt_pick (bs2-host holt_for() gives those cases
+# no HT_HOLT) and bs2-host bins(), the rows' PLAT/bko-holt key, read it on the host (through
+# cmp-run.sh and sudo -E, checked on clementi 2026-12-21).  Linux sources' cases are not
+# steered by it: theirs is BS2_HOLT (tier 1's HT_HOLT; a preparation drops HT_HOLT_BIN).
+PASS_VARS = REUSE_VARS + ("BS2_HOLT", "BS2_PLANNER", "BS2_WORD", "BS2_LEDGER", "SSD_FLOOR_GIB", "HT_HOLT_BIN")
 
 
 def reuse_env():
@@ -1016,7 +1022,7 @@ def prep_cmd(h, ss, run, tools=(), serve=()):
     fails says no."""
     # (The RAM disk's dir as m: made first by a root job after a reboot, it was
     # root's, and tier 0, which runs as m, couldn't write there.)
-    c = [f"mkdir -p {ROOT}/logs {ROOT}/runs /mnt/bko-ram/backshot2"]
+    c = [root_mine(), f"mkdir -p {ROOT}/logs {ROOT}/runs /mnt/bko-ram/backshot2"]
     c += [root(f"{HOST_BS2} source {s} {'--tools' if s in tools else '--drop-tools'}", prep_room(s),
                f"bs2:{run}:source-{s}") for s in ss]
     c += [f'echo "gen {s} $(cat {ROOT}/sources/{s}/gen)"' for s in ss]
@@ -1395,6 +1401,15 @@ def status(run):
         print(f"{'all':9} queue: {started} of {queued} started")
 
 
+def root_mine():
+    """A shell step, as m on a host, that makes a root-owned ROOT m's again (sudo -n chown;
+    a missing or writable one is left alone) before m makes anything under it.  bs2-host
+    root_dir() keeps ROOT m's when a step under sudo makes it; this repairs one made
+    before that (2026-12-21: clementi's, made root:root by bs2-host room, and bs2 bin
+    died on mkdir ROOT/bin: Permission denied)."""
+    return f'{{ [ ! -d {ROOT} ] || [ -w {ROOT} -a -x {ROOT} ] || sudo -n chown "$(id -u):$(id -g)" {ROOT}; }}'
+
+
 def bin_words(frm):
     """FROM's ROOT/bin (bko-holt, bs2_plan, caps.json) to the other hosts."""
     frm = HOSTS_TABLE.short(frm)
@@ -1405,7 +1420,8 @@ def bin_words(frm):
             continue
         src = subprocess.Popen(SSH + ssh_dest(frm) + [f"tar -C {ROOT}/bin -cf - bko-holt bs2_plan caps.json"],
                                stdout=subprocess.PIPE)
-        dst = subprocess.run(SSH + ssh_dest(h) + [f"mkdir -p {ROOT}/bin && tar -C {ROOT}/bin -xf -"], stdin=src.stdout)
+        dst = subprocess.run(SSH + ssh_dest(h) + [f"{root_mine()} && mkdir -p {ROOT}/bin && tar -C {ROOT}/bin -xf -"],
+                             stdin=src.stdout)
         src.stdout.close()
         if src.wait() or dst.returncode:
             sys.exit(f"bs2: bin: from {frm} to {h} failed")
@@ -1452,7 +1468,7 @@ def leftovers_start(h, name, run):
     RUN/leftovers.jsonl, its log in logs/RUN.log), with PASS_VARS (reuse_env(): the
     bko-holt under test, the reuse switches, the word) as every other case has them."""
     log = f"/bkoscratch/backshot2/logs/{run}.log"
-    ssh(h, f"mkdir -p /bkoscratch/backshot2/logs && cd ~/backotter-work && {reuse_env()}PYTHONUNBUFFERED=1 setsid -f "
+    ssh(h, f"{root_mine()} && mkdir -p /bkoscratch/backshot2/logs && cd ~/backotter-work && {reuse_env()}PYTHONUNBUFFERED=1 setsid -f "
            f"{HOST_BS2} leftovers {name} --run {run} > {log} 2>&1 < /dev/null")
     print(f"{h}: started the {name} set as {run} (log {log}; rows /bkoscratch/backshot2/runs/{run}/leftovers.jsonl)")
 
@@ -1640,7 +1656,7 @@ def write_manifest(m, hosts, run):
     bad = []
     for h in hosts:
         r = ssh(h, f'if [ -e {rd} ]; then echo "{rd} is there already"; exit 3; fi; '
-                   f"mkdir -p {ROOT}/runs && mkdir {rd} && cat > {rd}/bs2all.json",
+                   f"{root_mine()} && mkdir -p {ROOT}/runs && mkdir {rd} && cat > {rd}/bs2all.json",
                 check=False, capture=True, input=json.dumps(m) + "\n")
         if r.returncode:
             bad.append(f"{h}: exit {r.returncode}: {((r.stdout or '') + (r.stderr or '')).strip()[-200:]}")
@@ -1761,7 +1777,7 @@ def queue_restart(h, run):
     from its queue.taken, with the run's word (reuse_env(): BS2_WORD) so its rows are written."""
     log = f"{ROOT}/logs/{run}-resume-{h}.log"
     c = f"{reuse_env()}{HOST_BS2} queue {run} --slots {slots(h)}"
-    r = ssh(h, f"mkdir -p {ROOT}/logs && setsid -f bash -c {shlex.quote(c)} >> {log} 2>&1 < /dev/null", check=False)
+    r = ssh(h, f"{root_mine()} && mkdir -p {ROOT}/logs && setsid -f bash -c {shlex.quote(c)} >> {log} 2>&1 < /dev/null", check=False)
     return r.returncode == 0
 
 

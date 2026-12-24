@@ -21,6 +21,7 @@ use super::codes::{Note, NoteCode, Notes, Problem, ProblemCode, Problems};
 use super::layout::{find_device, for_each_device_mut};
 use crate::json::{Obj, Value};
 use crate::load::shared::{self, Mount};
+use crate::mounts::mount_point;
 
 /// The types --reformat converts between.
 pub const TYPES: [&str; 3] = ["ext4", "xfs", "btrfs"];
@@ -216,10 +217,21 @@ pub struct Change {
     pub compat_ro: Vec<String>,
     /// Where the features came from, for the plan.
     pub features_from: String,
-    /// The kept fstab entry's options, and those dropped from it.
+    /// The kept fstab entry's type (`fstab_type`), its options, and those
+    /// dropped from it.
+    pub fstab_type: String,
     pub options: String,
     pub dropped: Vec<String>,
     pub passno: u64,
+    /// What fstab's entries name it by (`UUID=...`): how `bko-holt rewrite`
+    /// tells one whose type is `auto` from another filesystem's.
+    pub specs: Vec<String>,
+    /// What the other entries name theirs by, on another device or on none:
+    /// how it tells one of the old type for the same place.
+    pub other_specs: Vec<String>,
+    /// Another filesystem's entries that go with `folded`'s, each as `fields`
+    /// has it: what would be mounted there at boot instead.
+    pub covering: Vec<[String; 4]>,
 }
 
 #[derive(Debug, Clone, PartialEq, Default)]
@@ -468,6 +480,25 @@ pub fn generic_options(o: &str) -> (String, Vec<String>) {
     )
 }
 
+/// Whether mount finds a filesystem of type FS by an fstab entry's type TY:
+/// FS itself or `auto`, alone or in a list (`ext4,auto`), which it tries in
+/// turn.
+pub fn finds(ty: &str, fs: &str) -> bool {
+    ty.split(',').any(|t| t == fs || t == "auto")
+}
+
+/// An fstab entry's type TY, its filesystem being TO now instead of FROM: TO
+/// in FROM's place, so `auto` stays as it is.
+pub fn fstab_type(ty: &str, from: &str, to: &str) -> String {
+    let mut out: Vec<&str> = Vec::new();
+    for t in ty.split(',').map(|t| if t == from { to } else { t }) {
+        if t != to || !out.contains(&to) {
+            out.push(t);
+        }
+    }
+    out.join(",")
+}
+
 /// A btrfs mount's subvolume path from its options (subvol=/@ -> "@"), or
 /// by subvolid= from the filesystem's list; "" for the top level.
 fn mounted_subvolume(options: &str, fs: &Value) -> String {
@@ -641,11 +672,16 @@ fn layout_refusal(v: &Value) -> Option<Problem> {
             "--reformat is for Linux sources only".into(),
         ));
     }
-    // Their boot stages aren't the one that runs `bko-holt rewrite`, and
-    // each keeps what names its filesystems elsewhere: ostree's and ABRoot's
-    // own configuration, NixOS's and Guix's in the store.
+    own_tools(v).map(|o| refused("own_tools", None, None, format!("--reformat isn't built for {o}: its fstab and boot configuration come from its own tools, which load's boot stage doesn't rewrite")))
+}
+
+/// The system of layout V, where its own tools write its fstab and boot
+/// configuration: its boot stage isn't the one that runs `bko-holt
+/// rewrite`, and it keeps what names its filesystems elsewhere (ostree's
+/// and `ABRoot`'s own configuration, NixOS's and Guix's in the store).
+pub(crate) fn own_tools(v: &Value) -> Option<String> {
     let id = v.at(&["os", "id"]).and_then(Value::as_str);
-    let other = if crate::load::deepin::of(v).is_some() {
+    if crate::load::deepin::of(v).is_some() {
         Some("deepin".to_string())
     } else if crate::load::ostree::of(v).is_some() {
         Some("an ostree system".to_string())
@@ -667,8 +703,7 @@ fn layout_refusal(v: &Value) -> Option<Problem> {
         Some("EasyOS".to_string())
     } else {
         crate::store::system(id).map(|st| st.name.to_string())
-    };
-    other.map(|o| refused("own_tools", None, None, format!("--reformat isn't built for {o}: its fstab and boot configuration come from its own tools, which load's boot stage doesn't rewrite")))
+    }
 }
 
 /// Why / can't be made another type on layout V for what boots it (WHAT,
@@ -898,6 +933,29 @@ fn validate_entry<'a>(
             ),
         ));
     }
+    // On or under a seed device (seeds.rs); whether its files fit the one
+    // device it has here, the plan counts (`apply`).
+    if let Some(on_it) = super::seeds::mounted_on(v, mount, &uuid) {
+        return Err(refused(
+            "other",
+            Some(mount),
+            Some(to),
+            format!(
+                "{what}: fstab's line for {mount} names the seed device {}, where the source had btrfs {on_it} mounted, which is built on it; give that line UUID={on_it} on the source, then dump and back up again",
+                find_device(v, &src).map_or_else(|| src.clone(), super::sizes::named)
+            ),
+        ));
+    }
+    if super::seeds::seed_boots(v, &fs).is_some() {
+        return Err(refused(
+            "other",
+            Some(mount),
+            Some(to),
+            format!(
+                "{what}: the boot configuration names the seed device that btrfs {uuid} was built on, which a restore doesn't make"
+            ),
+        ));
+    }
     Ok(Named {
         entry,
         src,
@@ -917,11 +975,15 @@ struct Folds {
     mounted_subs: Vec<String>,
     /// Every mount of it, MOUNT's included, as shared.rs takes them.
     mounts: Vec<Mount>,
+    /// `Change::fstab_type` and `specs`.
+    fstab_type: String,
+    specs: Vec<String>,
 }
 
 /// N's mounts (Folds), or None, with a problem pushed for each, when one
 /// isn't under MOUNT: every other mount of the same filesystem becomes a
-/// directory of this one, so each must be under it.
+/// directory of this one, so each must be under it.  Nor when the boot stage
+/// (`rewrite::fstab`) wouldn't find a mount point's entry by its type.
 fn fold_mounts(
     v: &Value,
     n: &Named<'_>,
@@ -937,7 +999,14 @@ fn fold_mounts(
             &n.fs,
         )],
         mounts: Vec::new(),
+        fstab_type: String::new(),
+        specs: Vec::new(),
     };
+    // Each entry's mount point and type, and whether every spec is as fstab
+    // has it (not where bytes in it aren't UTF-8): the boot stage goes by
+    // them all, where it finds one by `auto`.
+    let mut types: Vec<(String, String)> = Vec::new();
+    let mut told = true;
     let mut bad = false;
     for e in arr(v, &["storage", "fstab"]).iter().filter(|e| {
         s(e, "resolves_to").as_deref() == Some(n.src.as_str())
@@ -949,6 +1018,13 @@ fn fold_mounts(
             target: file.clone(),
             subvol: subvol.clone(),
         });
+        let spec = s(e, "spec").unwrap_or_default();
+        types.push((
+            file.clone(),
+            s(e, "type").unwrap_or_else(|| n.from.clone()),
+        ));
+        told &= !spec.contains('\u{fffd}');
+        f.specs.push(spec);
         if file == mount {
             continue;
         }
@@ -960,6 +1036,27 @@ fn fold_mounts(
         f.mounted_subs.push(subvol);
         f.folded.push(file);
     }
+    // The type FILE's entry is found by: the old one, else one mount finds
+    // it by.  MOUNT's may have the new one already, where there is nothing
+    // to fold.
+    let found = |file: &str| {
+        let of = || types.iter().filter(|(at, _)| at == file);
+        of().find(|(_, ty)| *ty == n.from)
+            .or_else(|| of().find(|(_, ty)| told && finds(ty, &n.from)))
+            .or_else(|| of().find(|(_, ty)| f.folded.is_empty() && ty == to))
+            .map(|(_, ty)| ty)
+            .ok_or_else(|| of().map(|(_, ty)| ty.as_str()).next().unwrap_or_default())
+    };
+    for file in std::iter::once(mount).chain(f.folded.iter().map(String::as_str)) {
+        if let Err(ty) = found(file) {
+            let (src, from) = (&n.src, &n.from);
+            problems.push(refused("other", Some(mount), Some(to), format!("{what}: fstab mounts {file} as {ty}, but {src} holds {from}; make that {from} on the source and back up again")));
+            bad = true;
+        }
+    }
+    f.fstab_type = found(mount)
+        .map(|ty| fstab_type(ty, &n.from, to))
+        .unwrap_or_default();
     (!bad).then_some(f)
 }
 
@@ -1140,6 +1237,8 @@ fn one_change(
         folded,
         mounted_subs,
         mounts,
+        fstab_type,
+        specs,
     } = fold_mounts(v, &n, mount, to, &what, &mut r.problems)?;
     // The subvolumes: those mounted (gone into directories), those below
     // a mount (the backup holds them there), and those it doesn't hold.
@@ -1232,6 +1331,11 @@ fn one_change(
     if swap_refused(v, mount, to, &what, r) {
         return None;
     }
+    let other_specs = arr(v, &["storage", "fstab"])
+        .iter()
+        .filter(|e| s(e, "resolves_to").as_deref() != Some(n.src.as_str()))
+        .filter_map(|e| s(e, "spec"))
+        .collect();
     Some(Change {
         mount: mount.to_string(),
         src: n.src,
@@ -1249,10 +1353,51 @@ fn one_change(
         features,
         compat_ro,
         features_from,
+        fstab_type,
         options,
         dropped,
         passno,
+        specs,
+        other_specs,
+        covering: Vec::new(),
     })
+}
+
+/// Fstab entry E's first four fields, as the dump has them, but its mount
+/// point as the kernel names it (an older dump has it as written).
+fn fields(e: &Value) -> [String; 4] {
+    let [spec, file, ty, options] =
+        ["spec", "file", "type", "options"].map(|k| s(e, k).unwrap_or_default());
+    [spec, mount_point(&file), ty, options]
+}
+
+/// Fstab's entries for change C's folded mounts that name another filesystem
+/// and are mounted by themselves at boot: with C's own gone, over the files
+/// restored there, or holding the boot up for a disk that isn't there.  Of
+/// C's old type only, and none on SRCS, the devices --reformat makes again (a
+/// change sees to its own).  Nor where the source had another filesystem on
+/// top: the backup's files there are that one's, and go back to it.
+fn covering(v: &Value, c: &Change, srcs: &[String]) -> Vec<[String; 4]> {
+    let own_on_top = |file: &str| {
+        arr(v, &["storage", "mounts"])
+            .iter()
+            .rfind(|m| s(m, "target").as_deref() == Some(file))
+            .is_none_or(|m| {
+                s(m, "device").as_deref() == Some(c.src.as_str()) && m.get("alias_of").is_none()
+            })
+    };
+    arr(v, &["storage", "fstab"])
+        .iter()
+        .filter(|e| s(e, "resolves_to").is_none_or(|d| !srcs.contains(&d)))
+        .map(fields)
+        .filter(|[_, file, ty, options]| {
+            let o: Vec<&str> = options.split(',').collect();
+            *ty == c.from
+                && c.folded.iter().any(|f| mount_point(f) == *file)
+                && (!o.contains(&"noauto") || o.contains(&"x-systemd.automount"))
+                && own_on_top(file)
+        })
+        .collect()
 }
 
 /// The plan's notes on change C: what it becomes, then each fstab entry,
@@ -1281,7 +1426,7 @@ fn change_notes(v: &Value, c: &Change, notes: &mut Notes) {
     n.push(format!(
         "fstab's {}: {} with {} (pass {}){}",
         c.mount,
-        c.to,
+        c.fstab_type,
         c.options,
         c.passno,
         if c.dropped.is_empty() {
@@ -1294,6 +1439,11 @@ fn change_notes(v: &Value, c: &Change, notes: &mut Notes) {
         n.push(format!(
             "fstab's {f}: a directory of {} now (--reformat {}={})",
             c.mount, c.mount, c.to
+        ));
+    }
+    for [spec, file, ty, _] in &c.covering {
+        n.push(format!(
+            "fstab's other line for {file} ({spec}, {ty}) goes too: at boot it would cover the files restored there, or stop the boot if its disk is missing"
         ));
     }
     if !c.nested.is_empty() {
@@ -1361,12 +1511,19 @@ pub fn work_out(v: &Value, reformats: &[(String, String)]) -> Reformat {
         r.problems.push(p);
         return r;
     }
+    let mounts: Vec<&str> = reformats.iter().map(|r| r.0.as_str()).collect();
+    let apart = super::seeds::apart(v, &mounts);
+    let v = apart.as_ref().unwrap_or(v);
     let packages = v.at(&["boot", "packages"]);
     let kernel = oldest_kernel(v);
     for (mount, to) in reformats {
         if let Some(c) = one_change(v, &mut r, packages, kernel, mount, to) {
             r.changes.push(c);
         }
+    }
+    let srcs: Vec<String> = r.changes.iter().map(|c| c.src.clone()).collect();
+    for c in &mut r.changes {
+        c.covering = covering(v, c, &srcs);
     }
     for c in &r.changes {
         change_notes(v, c, &mut r.notes);
@@ -1420,9 +1577,19 @@ fn content(c: &Change) -> Value {
 
 /// The layout every stage works from: each change's device holds its new
 /// filesystem, its btrfs entry is gone, its fstab entry is rewritten and its
-/// folded mounts are out.  R's problems and notes go in as
-/// `load_reformat.{problems,notes`}, for the plan.
+/// folded mounts are out, `covering` too.  R's problems and notes go in as
+/// `load_reformat.{problems,notes}`, for the plan, and what it is to count
+/// for a btrfs that had more devices (`btrfs_short`, seeds.rs).
 pub fn apply(mut v: Value, r: &Reformat) -> Value {
+    let mounts: Vec<&str> = r.changes.iter().map(|c| c.mount.as_str()).collect();
+    if let Some(a) = super::seeds::apart(&v, &mounts) {
+        v = a;
+    }
+    let short: Vec<Value> = r
+        .changes
+        .iter()
+        .filter_map(|c| super::seeds::reformatted(&v, c))
+        .collect();
     for c in &r.changes {
         for_each_device_mut(&mut v, |d| {
             if d.get("name").and_then(Value::as_str) == Some(c.src.as_str()) {
@@ -1444,6 +1611,7 @@ pub fn apply(mut v: Value, r: &Reformat) -> Value {
                     && e.get("file")
                         .and_then(Value::as_str)
                         .is_some_and(|f| c.folded.iter().any(|x| x == f)))
+                    && !c.covering.contains(&fields(e))
             });
             for e in list.iter_mut() {
                 if e.get("resolves_to").and_then(Value::as_str) == Some(c.src.as_str())
@@ -1466,6 +1634,7 @@ pub fn apply(mut v: Value, r: &Reformat) -> Value {
             .set("problems", problems)
             .set("notes", notes)
             .set("restore_globs", r.restore_globs())
+            .set("btrfs_short", short)
             .build(),
     );
     v
@@ -1954,14 +2123,7 @@ mod tests {
     fn btrfs_features_and_other_systems() {
         let ext4 = eos()
             .compact()
-            .replace(
-                r#""type":"btrfs","uuid":"1b64"#,
-                r#""type":"ext4","uuid":"1b64"#,
-            )
-            .replace(
-                r#""file":"/","type":"btrfs""#,
-                r#""file":"/","type":"ext4""#,
-            );
+            .replace(r#""type":"btrfs""#, r#""type":"ext4""#);
         let r = work_out(&crate::json::parse(&ext4).unwrap(), &re(&[("/", "btrfs")]));
         assert!(r.problems.is_empty(), "{:?}", r.problems);
         let v = apply(crate::json::parse(&ext4).unwrap(), &r);
@@ -2021,6 +2183,166 @@ mod tests {
                 edited.at(&["storage", "btrfs"]),
                 v.at(&["storage", "btrfs"])
             );
+        }
+    }
+
+    /// Another filesystem's line that would be mounted at boot over a mount
+    /// that is a directory now (QA 54): the restored fstab loses it, and the
+    /// edited layout too, or the mount stage would put /home's files on that
+    /// one.  It stays with `noauto` alone, of another type, and where the
+    /// source had that one mounted there: the backup's files are its.
+    #[test]
+    fn a_line_over_a_folded_mount_goes_from_the_layout() {
+        // V's line for /home, with /home's MOUNTS on the source: left in the
+        // layout, or not, as the plan says.
+        let stays = |ty: &str, options: &str, mounts: &[&str]| {
+            let mounts: Vec<String> = mounts
+                .iter()
+                .map(|m| format!(r#"{{"target": "/home", {m}}}"#))
+                .collect();
+            let text = eos().compact().replace(
+                r#""fstab":["#,
+                &format!(
+                    r#""mounts": [{}], "fstab": [{{"spec": "UUID=v", "file": "/home", "type": "{ty}", "options": "{options}", "resolves_to": "sda1"}}, "#,
+                    mounts.join(", ")
+                ),
+            );
+            let v = crate::json::parse(&text).unwrap();
+            let r = work_out(&v, &re(&[("/", "xfs")]));
+            assert!(r.problems.is_empty(), "{:?}", r.problems);
+            let v = apply(v, &r);
+            let fstab = arr(&v, &["storage", "fstab"]);
+            let left = fstab
+                .iter()
+                .any(|e| s(e, "spec").as_deref() == Some("UUID=v"));
+            assert_eq!(fstab.len(), 2 + usize::from(left));
+            let said = r.notes.iter().any(|n| n.contains("UUID=v"));
+            assert_ne!(left, said, "{:?}", r.notes);
+            left
+        };
+        let own = r#""device": "nvme0n1p2""#;
+        let theirs = r#""device": "sda1""#;
+        // Not on the dump's disks, and a bind mount of a directory of `/`.
+        let (elsewhere, bind) = (
+            r#""device": null"#,
+            r#""device": "nvme0n1p2", "alias_of": "/""#,
+        );
+        for (options, plain) in [
+            ("defaults", false),
+            ("nofail", false),
+            ("noauto", true),
+            ("noauto,x-systemd.automount", false),
+        ] {
+            for mounts in [&[][..], &[own], &[theirs, own]] {
+                assert_eq!(
+                    stays("btrfs", options, mounts),
+                    plain,
+                    "{options} {mounts:?}"
+                );
+                assert!(stays("ext4", options, mounts), "{options} {mounts:?}");
+            }
+            for mounts in [
+                &[theirs][..],
+                &[own, theirs],
+                &[own, elsewhere],
+                &[own, bind],
+            ] {
+                assert!(stays("btrfs", options, mounts), "{options} {mounts:?}");
+            }
+        }
+    }
+
+    /// However fstab writes /home for either of them: a dump from before QA
+    /// 24 has it as written, a later one as the kernel names it.
+    #[test]
+    fn a_line_over_a_folded_mount_goes_however_it_is_written() {
+        let own = "UUID=1b64a017-659b-4484-bf36-b97f639c3c35";
+        for [ours, theirs] in [
+            ["/home", "/home/"],
+            ["/home/", "/home"],
+            ["//home", "/./home"],
+        ] {
+            let other = format!("UUID=v {theirs} btrfs defaults 0 0\n");
+            let text = format!(
+                "{own} / btrfs subvol=/@ 0 0\n{own} {ours} btrfs subvol=/@home 0 0\n{other}"
+            );
+            for (older, on_top, goes) in [
+                (true, "nvme0n1p2", true),
+                (true, "sda1", false),
+                (false, "nvme0n1p2", true),
+                (false, "sda1", false),
+            ] {
+                let lines = crate::mounts::parse_fstab(&text);
+                let lines = lines.iter().zip(["/", ours, theirs]).map(|(e, file)| {
+                    let on = if e.spec == own { "nvme0n1p2" } else { "sda1" };
+                    let mut e = e.to_json(Some(on));
+                    if older {
+                        e.put("file", file);
+                    }
+                    e
+                });
+                let mut v = eos();
+                let st = v.get_mut("storage").unwrap();
+                st.put("fstab", lines.collect::<Vec<_>>());
+                let mount = format!(r#"[{{"target": "/home", "device": "{on_top}"}}]"#);
+                st.put("mounts", crate::json::parse(&mount).unwrap());
+                let what = format!("{ours}, {theirs}, older {older}, on top {on_top}");
+                let r = work_out(&v, &re(&[("/", "xfs")]));
+                assert!(r.problems.is_empty(), "{what}: {:?}", r.problems);
+                let said = r.notes.iter().any(|n| n.contains("UUID=v"));
+                let v = apply(v, &r);
+                let left = arr(&v, &["storage", "fstab"]).len();
+                let fstab = crate::load::rewrite::fstab(&text, &r.changes[0]).unwrap();
+                let root = format!("{own}\t/\txfs\tdefaults\t0\t0\n");
+                let want = if goes { root } else { root + &other };
+                assert_eq!(
+                    (fstab, left, said),
+                    (want, 2 - usize::from(goes), goes),
+                    "{what}"
+                );
+            }
+        }
+    }
+
+    /// Nor one of a filesystem that is reformatted too: its own change keeps
+    /// it.
+    #[test]
+    fn a_line_over_a_folded_mount_may_be_reformatted_too() {
+        let text = eos()
+            .compact()
+            .replace(
+                r#""disks":["#,
+                r#""disks": [{"name": "sda", "partitions": [{"name": "sda1", "number": 1, "content": {"type": "btrfs", "uuid": "v"}}]}, "#,
+            )
+            .replace(
+                r#""fstab":["#,
+                r#""fstab": [{"spec": "UUID=v", "file": "/home", "type": "btrfs", "options": "defaults", "resolves_to": "sda1"}, "#,
+            );
+        let v = crate::json::parse(&text).unwrap();
+        for a in [
+            [("/", "xfs"), ("/home", "ext4")],
+            [("/home", "ext4"), ("/", "xfs")],
+        ] {
+            let r = work_out(&v, &re(&a));
+            assert!(r.problems.is_empty(), "{:?}", r.problems);
+            let mut fstab = "UUID=v /home btrfs defaults 0 0\n\
+                UUID=1b64a017-659b-4484-bf36-b97f639c3c35 / btrfs subvol=/@,noatime 0 0\n\
+                UUID=1b64a017-659b-4484-bf36-b97f639c3c35 /home btrfs subvol=/@home 0 0\n\
+                UUID=1b64a017-659b-4484-bf36-b97f639c3c35 /var/cache btrfs subvol=/@cache 0 0\n\
+                UUID=1b64a017-659b-4484-bf36-b97f639c3c35 /var/log btrfs subvol=/@log 0 0\n"
+                .to_string();
+            for c in &r.changes {
+                fstab = crate::load::rewrite::fstab(&fstab, c).unwrap();
+            }
+            let want = "UUID=v\t/home\text4\tdefaults\t0\t2\n\
+                UUID=1b64a017-659b-4484-bf36-b97f639c3c35\t/\txfs\tnoatime\t0\t0\n";
+            assert_eq!(fstab, want);
+            let v = apply(v.clone(), &r);
+            let fstab = arr(&v, &["storage", "fstab"]).iter().map(fields);
+            let fstab: Vec<String> = fstab
+                .map(|[_, file, ty, _]| format!("{file} {ty}"))
+                .collect();
+            assert_eq!(fstab, ["/home ext4", "/efi vfat", "/ xfs"]);
         }
     }
 
@@ -2096,18 +2418,8 @@ mod tests {
         assert_eq!(grub_path(&def, &c, "/boot/grub2", true), None);
         assert_eq!(grub_path(&def, &c, "/boot/grub2", false), None);
         // Off ext4 or XFS, nothing moves.
-        let ext4 = crate::json::parse(
-            &v.compact()
-                .replace(
-                    r#""type":"btrfs","uuid":"1b64"#,
-                    r#""type":"ext4","uuid":"1b64"#,
-                )
-                .replace(
-                    r#""file":"/","type":"btrfs""#,
-                    r#""file":"/","type":"ext4""#,
-                ),
-        )
-        .unwrap();
+        let ext4 = v.compact().replace(r#""type":"btrfs""#, r#""type":"ext4""#);
+        let ext4 = crate::json::parse(&ext4).unwrap();
         let c2 = work_out(&ext4, &re(&[("/", "btrfs")])).changes.remove(0);
         assert_eq!(grub_path(&ext4, &c2, "/boot/grub", false), None);
     }

@@ -11,7 +11,7 @@ use crate::testutil::Tree;
 /// no NVRAM entry for it boots (vm-run's fresh UEFI variables): through
 /// Limine's copy at EFI/BOOT/BOOTX64.EFI, so no boot entry names Limine
 /// and, with `loader_info` false, no `LoaderInfo` either.
-fn limine_fallback(loader_info: bool) -> Tree {
+pub(super) fn limine_fallback(loader_info: bool) -> Tree {
     use crate::efi::{GLOBAL, LOADER};
     let t = Tree::new(if loader_info {
         "scn-limine-fallback"

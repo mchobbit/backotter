@@ -109,6 +109,7 @@ holt	holt:pop24	9.17	550	0.00	20.66	ht_rows.json r3all chopin PASS; r3all_files.
 holt	holt:redox	2.50	150	0.00	0.43	ht_rows.json r3all cinqcent PASS; r3all_files.tsv left 0.34 GiB
 holt	holt:rocky10	4.23	254	0.00	3.57	ht_rows.json r3all chopin PASS; r3all_files.tsv left 2.81 GiB
 holt	holt:rocky10-lvm	3.53	212	0.00	3.18	ht_rows.json r3all chopin PASS; r3all_files.tsv left 2.51 GiB
+holt	holt:rocky10-thinlvm	3.53	212	0.00	-	as holt:rocky10-lvm (the same install with / on a thin LV), until its first run (est.)
 holt	holt:sculpt2610	2.92	175	0.00	0.18	ht_rows.json r3all cinqcent PASS; r3all_files.tsv left 0.15 GiB
 holt	holt:tumbleweed	3.23	194	0.00	4.72	ht_rows.json r3all cinqcent PASS; r3all_files.tsv left 3.73 GiB
 holt	holt:ubuntu24	3.82	229	0.00	5.69	ht_rows.json r3all cinqcent PASS; r3all_files.tsv left 4.49 GiB
@@ -155,6 +156,9 @@ holt	holt:anduinos2	5.63	338	0.00	-	anduinos.md A3: as holt:ubuntu26-uefi (r3all
 holt	holt:kdelinux	24.30	1458	30.15	30.15	kde-linux.md K7: chopin k7e PASS 2026-12-12, its phases 1458 s (cinqcent's k7f 603 s), ht1.sh on /bkoscratch only (HT_RAM=0, D 32 over every RAM-disk ceiling): gb and gb_disk its disk peak, 29,447,496 KiB (ram-sizes.tsv kdelinux)
 holt	holt:steamos3	11.92	715	0.00	14.94	steamos.md S7: chopin s7b PASS 2026-12-14, its phases 715 s (source 140, backup 209, rebuild 217, verify 149; cinqcent's s7c 614 s), in the RAM disk (D 16): gb_disk its disk peak, 14,591,728 KiB (ram-sizes.tsv steamos3)
 holt	holt:kubuntu2604	6.32	379	0.00	-	as holt:neon24 (Plasma on Ubuntu; pikaos4-luks's LUKS2 Btrfs took 376 s), until measured
+holt	holt:lubuntu2604	6.32	379	0.00	-	as holt:kubuntu2604 (itself holt:neon24's; an Ubuntu 26.04 desktop on LUKS2, here LXQt on ext4; HoltTest1 lub1 PASS on chopin 2026-12-13, RAM-disk peak 13.2 GiB, its wall not copied from chopin:/bkoscratch/holttest1d/lub1; docs/design/lubuntu.md), until measured
+holt	holt:peppermint	5.38	323	0.00	-	as holt:mx25 (Xfce on Debian: Peppermint's Devuan edition, LUKS1 ext4 with /boot inside; HoltTest1 pep1 on cinqcent and pep2 on chopin PASS 2026-12-12, RAM-disk peak 8.3 GiB, a 1.9 GiB repository, their walls not copied from /bkoscratch/holttest1d/pep1 and pep2; docs/design/peppermint.md), until measured
+holt	holt:sparky	9.68	581	0.00	-	chopin spk1 PASS 2026-12-14, all four phases in 555 and 581 s (spk1, spk2; ht1.sh in RAM; RAM-disk peak 9.5 GiB; os/sparky's bko-holt; docs/design/sparky.md HoltTest), until Test2's own runs
 holt	holt:tuxedo	5.63	338	0.00	-	cinqcent tux1 PASS 2026-12-12, all four phases in 338 s (peaks.tsv wall_s; ht1.sh in RAM; RAM-disk peak 15.3 GiB; os/tuxedo's bko-holt; docs/design/tuxedo.md HoltTest), until Test2's own runs
 holt	holt:deepin25	20.00	1200	0.00	-	est. (no run yet): above holt:omarchy (LUKS, 15.4 GiB left, 561 s): deepin.md's c10 cycle backed up 642,135 files, 14.8 GiB in use (6.4 GiB into the repository), so ~2.3x omarchy's files, and a source boot that waits out usec-askpass's typed passphrase; until Test2's own runs
 holt	holt:ultramarine45	6.45	387	0.00	-	cinqcent um1 PASS 2026-12-14, all four phases in 387 s (peaks.tsv wall_s; ht1.sh in RAM; RAM-disk peak 10.2 GiB; os/ultramarine's bko-holt; docs/design/ultramarine.md "The farm guest"), until Test2's own runs
@@ -193,10 +197,14 @@ holt	holt:pclinuxos-bios+reformat-ext4	6.93	416	0.00	17.24	pclinuxos.md PC6: cho
 holt	holt:debian13-stack+degraded	4.65	279	0.00	-	test2.md HoltTest2All: degraded x 4.65 (r3all's mean per guest)
 holt	holt:ubuntu26-raid+degraded	4.65	279	0.00	-	test2.md HoltTest2All: degraded x 4.65 (r3all's mean per guest)
 gate	gate:holt	0.00	360	0.00	-	contract 4 T3.1 (6 min)
+gate	gate:rescue	0.00	330	0.00	-	clementi, idle, 2026-12-23: 329 s (rescue-test.sh by hand)
+gate	gate:holt-root	0.00	80	0.00	-	cage, idle, 2026-12-23: 78 s (holt-root.sh by hand), its guest up for 40 of them
 gate	gate:fork:restic	0.00	530	0.50	-	cheap.md (a): 97 s warm, 8.8 min for new trees; T3.3a <= 1.0 GB
 gate	gate:fork:rustic_core	0.00	530	0.50	-	cheap.md (a): 8.8 min for new trees; T3.3b <= 1.5 GB for two
 gate	gate:fork:rustic	0.00	530	0.50	-	cheap.md (a): 8.8 min for new trees; T3.3b <= 1.5 GB for two
 gate	gate:fork-root:restic	0.00	120	0.00	-	cheap.md (d) F: about 2 min warm
+gate	gate:fork-root:rustic_core	0.00	60	0.00	-	clementi, 2026-12-23: 4 s after fork:rustic_core's run there; a cold build adds about 200 s
+gate	gate:fork-race:restic	0.00	130	0.50	-	cage, 2026-12-23: 123 s with nothing of the race build cached
 gate	gate:bin:abi	0.00	30	0.00	-	cheap.md (d) I: seconds
 gate	gate:bin:static	0.00	30	0.00	-	cheap.md (d) I: seconds
 gate	gate:bin:version	0.00	60	0.00	-	cheap.md (d) I: seconds
@@ -204,7 +212,7 @@ gate	gate:loop:linux@chopin	0.00	1800	0.05	-	test2.md GateTest2 Cost: slow part 
 gate	gate:loop:linux@cinqcent	0.00	1800	0.05	-	test2.md GateTest2 Cost: slow part ~30-35 min per host
 gate	gate:loop:sparse@chopin	0.00	900	0.05	-	cheap.md (a): sparse-rt.sh 10-20 min per filesystem (est.)
 gate	gate:loop:sparse@cinqcent	0.00	900	0.05	-	cheap.md (a): sparse-rt.sh 10-20 min per filesystem (est.)
-gate	gate:selftest	0.00	60	0.00	-	t2 self-test and drive.py --self-test: about a minute (est.)
+gate	gate:selftest	0.00	960	0.00	-	the Mac, busy, 2026-12-23: 822 to 1,107 s (t2 self-test, six runs at 16 test files at once)
 guest	guest:aerynos	1.80	108	0.00	-	test2.md GuestTest2 Cost: 1.26 + ~0.5 for checks
 guest	guest:alpine324	1.80	108	0.00	-	test2.md GuestTest2 Cost: 1.26 + ~0.5 for checks
 guest	guest:alpine325	3.30	198	0.00	-	as guest:alpine324 (1.8) + 1.5 for a new guest's smoke backup, until measured
@@ -261,6 +269,9 @@ guest	guest:mx25	1.80	108	0.00	-	test2.md GuestTest2 Cost: 1.26 + ~0.5 for check
 guest	guest:kdelinux	25.00	1500	0.00	-	kde-linux.md K4: vm-update --try 23 min on chopin 2026-12-03 (a whole ~8 GB version) + 0.5 for checks + 1.5 for a new guest's smoke backup (est.)
 guest	guest:steamos3	4.00	240	0.00	-	steamos.md S5: the image into the other slot in 59 s (2 MiB downloaded thanks to the seed), its boots ~1 min more, + 0.5 for checks + 1.5 for a new guest's smoke backup (est.)
 guest	guest:kubuntu2604	13.98	839	0.00	-	as guest:pikaos4-luks (a Plasma desktop on LUKS2 Btrfs, apt: its vm-update --try 719 s + checks + a new guest's smoke backup), until measured
+guest	guest:lubuntu2604	13.98	839	0.00	-	as guest:kubuntu2604 (an Ubuntu 26.04 desktop on LUKS2, apt, here LXQt on ext4: kubuntu2604's figure, itself pikaos4-luks's vm-update --try + checks + a new guest's smoke backup), until measured
+guest	guest:peppermint	13.98	839	0.00	-	as guest:lubuntu2604 (a desktop on LUKS, apt, here Xfce on Devuan with GRUB's passphrase at every boot: lubuntu2604's figure, itself kubuntu2604's, pikaos4-luks's vm-update --try + checks + a new guest's smoke backup), until measured
+guest	guest:sparky	13.98	839	0.00	-	as guest:peppermint (Xfce on LUKS1 with /boot inside, apt, here Debian 13 and Sparky's archive: lubuntu2604's figure, itself kubuntu2604's, pikaos4-luks's vm-update --try + checks + a new guest's smoke backup), until measured
 guest	guest:tuxedo	13.98	839	0.00	-	as guest:kubuntu2604 (a Plasma desktop on LUKS2, apt, on Ubuntu's base and TUXEDO's archive: kubuntu2604's figure, itself pikaos4-luks's vm-update --try + checks + a new guest's smoke backup), until measured
 guest	guest:ultramarine45	13.98	839	0.00	-	as guest:kubuntu2604 (a Plasma desktop on LUKS2 Btrfs, here Fedora 45's dnf with Terra and RPM Fusion: kubuntu2604's figure, itself pikaos4-luks's vm-update --try + checks + a new guest's smoke backup), until measured
 guest	guest:neon24	3.30	198	0.00	-	test2.md 1.8 + 1.5 for a new guest's smoke backup
@@ -296,6 +307,7 @@ guest	guest:redox	1.80	108	0.00	-	test2.md GuestTest2 Cost: 1.26 + ~0.5 for chec
 guest	guest:rocky10	1.80	108	0.00	-	test2.md GuestTest2 Cost: 1.26 + ~0.5 for checks
 guest	guest:rocky10-lvm	1.80	108	0.00	-	test2.md GuestTest2 Cost: 1.26 + ~0.5 for checks
 guest	guest:rocky10-raid5	3.30	198	0.00	-	test2.md 1.8 + 1.5 for a new guest's smoke backup
+guest	guest:rocky10-thinlvm	3.30	198	0.00	-	test2.md 1.8 + 1.5 for a new guest's smoke backup
 guest	guest:qubes43	4.50	270	0.00	-	qubes.md Q1: the check boot ~3 min on Cage (2026-11-14) + ~1.5 for dom0's login, shutdown and --check (no GuestTest2 run yet, est.)
 guest	guest:sculpt2610	1.80	108	0.00	-	test2.md GuestTest2 Cost: 1.26 + ~0.5 for checks
 guest	guest:solus49	2.00	120	0.00	-	solus.md S1: vm-update --try 51 s on chopin (0.85, nothing to upgrade) + 0.5 for checks + ~0.65 toward a new guest's smoke backup, until measured (est.)
@@ -346,6 +358,15 @@ holt	holt:dragonfly6+img	15.38	922	0.00	-	test2.md ImgTest2 Cost: the panel's fi
 holt	holt:omnios60+img	5.62	337	0.00	-	test2.md ImgTest2 Cost: the panel's figure
 holt	holt:oi2610+img	5.63	338	0.00	-	openindiana.md: as holt:omnios58+img (the panel's figure), until measured (est.)
 holt	holt:haiku6+img	3.35	201	0.00	-	test2.md ImgTest2 Cost: the panel's figure
+holt	holt:debian13+rescue	2.42	145	0.00	-	peaks.tsv: debian13-rescue PASS, run bb12c on chopin, 12-22
+holt	holt:freebsd15+rescue	6.33	380	0.00	-	peaks.tsv: freebsd15-rescue PASS, run rt16a on cinqcent, 12-20
+holt	holt:netbsd11+rescue	5.05	303	0.00	-	peaks.tsv: netbsd11-rescue PASS, run rt16a on chopin, 12-20
+holt	holt:openbsd8+rescue	4.73	284	0.00	-	peaks.tsv: openbsd8-rescue PASS, run rt16a on cage, 12-20
+holt	holt:dragonfly6+rescue	16.80	1008	0.00	-	peaks.tsv: dragonfly6-rescue PASS, run rt16a on clementi, 12-20
+holt	holt:omnios60+rescue	21.43	1286	0.00	-	peaks.tsv: omnios60-rescue PASS, run rt16a on cinqcent, 12-20
+holt	holt:haiku6+rescue	5.18	311	0.00	-	peaks.tsv: haiku6-rescue PASS, run rt21a on cinqcent, 12-20
+holt	holt:debian13-stack+json	5.05	303	0.00	6.10	peaks.tsv and the ledger: debian13-stack-json PASS, run rt10jr2 on chopin, 11-24; gb_disk its RAM-disk peak
+holt	holt:freebsd15-geli+json	7.32	439	0.00	1.70	peaks.tsv and the ledger: freebsd15-geli-json PASS, run rt10jr2 on cinqcent, 11-24; gb_disk its RAM-disk peak
 holt	holt:endeavouros	4.00	240	0.00	-	contract: about one Linux source, 11-09
 holt	holt:endeavouros-grub	4.00	240	0.00	-	contract: about one Linux source, 11-09
 holt	holt:manjaro	4.00	240	0.00	-	contract: about one Linux source, 11-09

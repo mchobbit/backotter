@@ -1,7 +1,7 @@
 {
  "v": 1,
  "family": "gate",
- "notes": "GateTest2's layers (testvm/test2/t2lib/gate.py runs them; keys.py reads this file like every spec, contract 1.3). An entry's bins, harness, judge, host, host_inputs and gitrepos are its cell's inputs; part, per_host, pin, place_with, families, reserve, host_reserve, peak_reserve, timeout_s, runs and needs aren't. host_reserve {CLASS: [D, M]} is a small host's reserve before its own peaks (the small hosts' run-all.sh profile runs one fs_roundtrip.py and one sparse-rt.sh at a time, JOBS_CAP 1, so the loop fits their cmp-run.sh ceiling, 9.0 9.2), in place of reserve: CLASS is the host's class in testvm/hosts.json (a HOST name as key is read too, and comes first). bins are the set under test's (OS/NAME, globs), PLAT/bko-holt bko-holt's HOST_ROOT/holt-bin/CODE build (sha256, or absent until it is built: R14). No fast layer is pinned (F7, docs/design/img-speed.md FD6): the plan places each where it can run, the shared host (Chopin) last and the forks spread (gate.fast_place); a host input {\"path\", \"need\": true} is one the layer can't run without, and the plan keeps the layer off a host whose facts say it is absent (gate.needed_inputs); place_with W runs a layer where W's run is (fork-root:restic beside fork:restic, whose m run its root-list need reads). gate:holt has no host input since F7: the raw dumps (h1-raw, collect-dumps.sh's OUT) are on no host, and holt-test.sh skips redact-raw without --raw. The fork layers' judge inputs include the hosts' stock baselines (testvm/audit/stock-baseline.sh --host H --restic-host H makes them on any host): a new STOCK in audit-lib.sh needs its paths here too (test_gate checks). Their reserve is fork-tests.sh's RESERVE (audit-lib.sh's default 6 12), host_reserve's on a small host, whose ceiling (MEM 10.1) 12 is over.",
+ "notes": "GateTest2's layers (testvm/test2/t2lib/gate.py runs them; keys.py reads this file like every spec, contract 1.3). An entry's bins, harness, judge, host, host_inputs and gitrepos are its cell's inputs; part, per_host, one_per_class, pin, place_with, families, reserve, host_reserve, peak_reserve, timeout_s, runs and needs aren't. one_per_class [CLASS, ...] names the classes (testvm/hosts.json) whose hosts all run the same share of a per_host layer: at one key one of them runs it, and its PASS stands for the others (gate.class_pass); a host of another class runs its own share. host_reserve {CLASS: [D, M]} is a small host's reserve before its own peaks (the small hosts' run-all.sh profile runs one fs_roundtrip.py and one sparse-rt.sh at a time, JOBS_CAP 1, so the loop fits their cmp-run.sh ceiling, 9.0 9.2), in place of reserve: CLASS is the host's class in testvm/hosts.json (a HOST name as key is read too, and comes first). bins are the set under test's (OS/NAME, globs), PLAT/bko-holt bko-holt's HOST_ROOT/holt-bin/CODE build (sha256, or absent until it is built: R14). No fast layer is pinned (F7, docs/design/img-speed.md FD6): the plan places each where it can run, the shared host (Chopin) last and the forks spread (gate.fast_place); a host input {\"path\", \"need\": true} is one the layer can't run without, and the plan keeps the layer off a host whose facts say it is absent (gate.needed_inputs); place_with W runs a layer where W's run is (fork-root:restic beside fork:restic, fork-root:rustic_core beside fork:rustic_core, whose m run its root-list need reads; fork-race:restic beside fork:restic, whose tree and caches it takes). gate:holt has no host input since F7: the raw dumps (h1-raw, collect-dumps.sh's OUT) are on no host, and holt-test.sh skips redact-raw without --raw. gate:rescue reads rescue/ and gate:holt docs/design/holt-json.md and docs/audit-ledger.md, which are in no private copy, as a commit has them (keys.CheckoutSource, gate.put_committed); the whole of both is keyed: holt-json.md changed without holt/ between only 2 of 120 consecutive runs (2026-11-20 to 12-22), and one commit of audit-ledger.md's five has no change of holt/. The fork layers' judge inputs include the hosts' stock baselines (testvm/audit/stock-baseline.sh --host H --restic-host H makes them on any host): a new STOCK in audit-lib.sh needs its paths here too (test_gate checks). Their reserve is fork-tests.sh's RESERVE (audit-lib.sh's default 6 12), host_reserve's on a small host, whose ceiling (MEM 10.1) 12 is over.",
  "plumbing": [],
  "soft": [],
  "layers": {
@@ -11,13 +11,15 @@
     "gate",
     "holt"
    ],
-   "runs": "gate/holt-test.sh under cmp-run.sh --reserve 2 4 (fixed: the whole job peaks at 1.1 GiB since the tests write sparse images and build one scenario at a time, 2026-11-17; before, 19 GiB of dense images; its own 0.2 s sampler reads 0.84, so a learned peak would undercount), every cargo step on one pinned rustup toolchain, whatever the host's default (HOLT_RUST_TOOLCHAIN, 1.94.1, holt-warm's): msrv, cargo +1.85.1 check --lib --bins (HOLT_MSRV_TOOLCHAIN, which must be holt/Cargo.toml's rust-version: a FAIL is holt no longer building on its declared rust-version, Debian trixie's rustc); cargo test -- --skip golden_; the golden plans (BKO_HOLT_GOLDEN=report); redact_dumps over the corpus",
+   "runs": "gate/holt-test.sh under cmp-run.sh --reserve 2 4 (fixed: the whole job peaks at 1.1 GiB since the tests write sparse images and build one scenario at a time, 2026-11-17; before, 19 GiB of dense images; its own 0.2 s sampler reads 0.84, so a learned peak would undercount), every cargo step on one pinned rustup toolchain, whatever the host's default (HOLT_RUST_TOOLCHAIN, 1.94.1, holt-warm's): msrv, cargo +1.85.1 check --lib --bins (HOLT_MSRV_TOOLCHAIN, which must be holt/Cargo.toml's rust-version: a FAIL is holt no longer building on its declared rust-version, Debian trixie's rustc); cargo test -- --skip golden_; its ignored tests that pin an open bug, each of which must fail (13 s); the golden plans (BKO_HOLT_GOLDEN=report); redact_dumps over the corpus. docs/design/holt-json.md and docs/audit-ledger.md are the copy's commit's, put into the copy by gate.put_committed: cargo test compares holt's codes with the first (BKO_HOLT_NEED_SPEC=1), and the judge the pinned bugs with the second",
    "needs": [
     "msrv",
     "cargo-test",
     "golden-plans",
     "invariants",
-    "redact-dumps"
+    "redact-dumps",
+    "skips",
+    "pinned"
    ],
    "reserve": [
     2,
@@ -27,10 +29,14 @@
    "harness": [
     "testvm/test2/gate/holt-test.sh",
     "tree:holt/tests/corpus/**",
-    "holt/**"
+    "tree:holt/tests/fixtures/**",
+    "holt/**",
+    "docs/design/holt-json.md",
+    "docs/audit-ledger.md"
    ],
    "judge": [
-    "testvm/test2/t2lib/gate_judge.py"
+    "testvm/test2/t2lib/gate_judge.py",
+    "testvm/test2/t2lib/gate_judge_holt.py"
    ],
    "host": [
     "pkg:util-linux",
@@ -52,6 +58,94 @@
      "need": true
     }
    ]
+  },
+  "rescue": {
+   "part": "fast",
+   "families": [
+    "gate"
+   ],
+   "runs": "gate/rescue-test.sh under cmp-run.sh --reserve 1 4, every cargo step on one pinned rustup toolchain as gate:holt's (HOLT_RUST_TOOLCHAIN, 1.94.1; HOLT_MSRV_TOOLCHAIN, 1.85.1, which must be rescue/Cargo.toml's rust-version): msrv, cargo check --lib --bins; cargo-test, cargo test --no-fail-fast; build, the bko-rescue the terminal tests drive; pty-test, demo-test and app-test, testvm/rescue's tests on ptys of their own, against the fake bko-holt and rustic-bko. rescue/ is the copy's commit's, put into the copy by gate.put_rescue: an uncommitted edit there is not tested and changes no key",
+   "needs": [
+    "msrv",
+    "cargo-test",
+    "build",
+    "pty-test",
+    "demo-test",
+    "app-test"
+   ],
+   "reserve": [
+    1,
+    4
+   ],
+   "timeout_s": 2700,
+   "harness": [
+    "testvm/test2/gate/rescue-test.sh",
+    "rescue/Cargo.toml",
+    "rescue/Cargo.lock",
+    "tree:rescue/src/**",
+    "tree:rescue/tests/**",
+    "holt/src/json.rs",
+    "holt/src/bip39-english.txt",
+    "holt/src/stick.rs",
+    "holt/tests/rest-addresses.txt",
+    "tree:holt/tests/corpus/**/plan.json",
+    "tree:holt/tests/fixtures/**/*-json/*.json",
+    "tree:testvm/rescue/**"
+   ],
+   "judge": [
+    "testvm/test2/t2lib/gate_judge_rescue.py",
+    "testvm/test2/t2lib/gate_judge.py"
+   ],
+   "host_inputs": [
+    {
+     "path": "~/.rustup/toolchains/1.94.1-x86_64-unknown-linux-gnu/bin/rustc",
+     "need": true
+    },
+    {
+     "path": "~/.rustup/toolchains/1.85.1-x86_64-unknown-linux-gnu/bin/rustc",
+     "need": true
+    }
+   ],
+   "notes": "rescue/README.md, abi/ and .gitignore are read by no step (tests/test_gate_rescue.py checks that every other file of rescue/ is an input). holt/src/json.rs is compiled in (#[path]); bip39-english.txt and stick.rs are compared with bko-rescue's own; rest-addresses.txt holds the rest-server addresses that it and bko-backup's setup take; the corpus' plans and the fixtures' *-json documents are what demo-test.py's holt_schema.py reads under holt/tests. Measured on clementi, idle, 2026-12-23: 329 s, its RAM directory 0.23 GiB at its peak; the timeout leaves every terminal test its own 600 s"
+  },
+  "holt-root": {
+   "part": "fast",
+   "families": [
+    "gate"
+   ],
+   "runs": "gate/holt-root.sh under cmp-run.sh --reserve 2 4: bko-holt's tests that only root can run (those ignored as \"root only: ...\", and load/unflag.rs's kernel_flags_cleared_as_root), built as m on gate:holt's pinned toolchain and run as root, with BKO_HOLT_NEED_ROOT=1, in a debian13-zfs guest that is thrown away (vm-run --ram --memory 3072), whose missing tools apt-get installs from Debian's mirror. A guest that doesn't boot, gets no packages or goes away is HARNESS",
+   "needs": [
+    "build",
+    "one per root-only test"
+   ],
+   "reserve": [
+    2,
+    4
+   ],
+   "timeout_s": 3600,
+   "harness": [
+    "testvm/test2/gate/holt-root.sh",
+    "testvm/vm-lib.sh",
+    "testvm/vm-run",
+    "testvm/console-boot.py",
+    "testvm/holttest1d/holt_e2.py",
+    "tree:holt/**"
+   ],
+   "judge": [
+    "testvm/test2/t2lib/gate_judge_holt_root.py",
+    "testvm/test2/t2lib/gate_judge.py"
+   ],
+   "host_inputs": [
+    {
+     "path": "~/backotter-work/vms/debian13-zfs/id_ed25519.pub",
+     "need": true
+    },
+    {
+     "path": "~/.rustup/toolchains/1.94.1-x86_64-unknown-linux-gnu/bin/rustc",
+     "need": true
+    }
+   ],
+   "notes": "The guest's id_ed25519.pub stands for the guest: it outlives an update, so that a new kernel or tool there makes nothing due (GateTest2All and SweepTest2 run the layer whatever its key). Measured on cage, idle, 2026-12-23: 78 s (build 39, boot 15, packages 13, the 8 tests 10), its RAM directory 0.81 GiB at its peak"
   },
   "fork:restic": {
    "part": "fast",
@@ -218,6 +312,7 @@
     "testvm/test2/gate/restic-root-tests.txt"
    ],
    "judge": [
+    "testvm/test2/t2lib/gate_judge_fork.py",
     "testvm/test2/t2lib/gate_judge.py"
    ],
    "gitrepos": [
@@ -234,6 +329,90 @@
    ],
    "host_inputs": [
     "/bkoscratch/tools/arch-root/usr/bin/bcachefs"
+   ],
+   "place_with": "fork:restic"
+  },
+  "fork-root:rustic_core": {
+   "part": "fast",
+   "families": [
+    "gate",
+    "stic"
+   ],
+   "runs": "gate/fork-root-core.sh under cmp-run.sh --reserve 2 4: the tests rustic_core-root-tests.txt lists, compiled as m, run as root with TMPDIR in RAM and a ZFS pool, btrfs, ext4, JFS and bcachefs of its own there",
+   "needs": [
+    "one per listed test",
+    "root-list"
+   ],
+   "reserve": [
+    2,
+    4
+   ],
+   "timeout_s": 3600,
+   "harness": [
+    "testvm/test2/gate/fork-root-core.sh",
+    "testvm/test2/gate/rust-quiet-tests.py",
+    "testvm/test2/gate/rustic_core-root-tests.txt"
+   ],
+   "judge": [
+    "testvm/test2/t2lib/gate_judge_fork.py",
+    "testvm/test2/t2lib/gate_judge.py"
+   ],
+   "gitrepos": [
+    "rustic_core"
+   ],
+   "host": [
+    "kernel",
+    "pkg:btrfs-progs",
+    "pkg:dosfstools",
+    "pkg:e2fsprogs",
+    "pkg:jfsutils",
+    "pkg:util-linux",
+    "pkg:xfsprogs",
+    "pkg:zfsutils-linux"
+   ],
+   "host_inputs": [
+    {
+     "path": "~/.rustup/toolchains/1.94.1-x86_64-unknown-linux-gnu/bin/rustc",
+     "need": true
+    },
+    "/usr/sbin/mkfs.bcachefs"
+   ],
+   "place_with": "fork:rustic_core"
+  },
+  "fork-race:restic": {
+   "part": "fast",
+   "families": [
+    "gate"
+   ],
+   "runs": "gate/fork-race.sh under cmp-run.sh --reserve 2 6: go test -race -count=1 on the packages of restic-race.txt (cmd/restic, internal/archiver, internal/fs, internal/restorer), as m, with fork-tests.sh's toolchain and caches and TMPDIR in RAM. A data race FAILs its package, but for upstream's own that the list names. GateTest2's (and SweepTest2's) alone",
+   "needs": [
+    "one per package"
+   ],
+   "reserve": [
+    2,
+    6
+   ],
+   "timeout_s": 1800,
+   "harness": [
+    "testvm/test2/gate/fork-race.sh",
+    "testvm/test2/gate/go-races.py",
+    "testvm/test2/gate/restic-race.txt"
+   ],
+   "judge": [
+    "testvm/test2/t2lib/gate_judge_fork.py",
+    "testvm/test2/t2lib/gate_judge.py"
+   ],
+   "gitrepos": [
+    "restic"
+   ],
+   "host": [
+    "go"
+   ],
+   "host_inputs": [
+    {
+     "path": "/usr/bin/gcc",
+     "need": true
+    }
    ],
    "place_with": "fork:restic"
   },
@@ -344,11 +523,14 @@
   "loop:linux": {
    "part": "slow",
    "per_host": true,
+   "one_per_class": [
+    "small"
+   ],
    "families": [
     "gate",
     "stic"
    ],
-   "runs": "gate/loop.sh linux: run-all.sh --platforms linux (fs_roundtrip.py on the host's share of file systems, nonroot-rt.sh linux), RT_RAM=1, HOST_JOBS=2 (1 on a small host: run-all.sh's JOBS_CAP), under cmp-run.sh --reserve D 4 (host_reserve's D on a small host until its own peaks)",
+   "runs": "gate/loop.sh linux: run-all.sh --platforms linux (fs_roundtrip.py on the host's share of file systems, nonroot-rt.sh linux), RT_RAM=1, HOST_JOBS=2 (1 on a small host: run-all.sh's JOBS_CAP), TORTURE_BIG_MB=1024 (128 on a small host), under cmp-run.sh --reserve D 4 (host_reserve's D on a small host until its own peaks)",
    "needs": [
     "one per run-all.sh row"
    ],
@@ -415,11 +597,14 @@
    "host_inputs": [
     "/bkoscratch/tools/arch-root/usr/bin/bcachefs"
    ],
-   "notes": "run-all.sh's own scripts and what they source, its guest platforms' too (the static checker reads run-all.sh whole; --platforms linux runs only the linux steps)"
+   "notes": "run-all.sh's own scripts and what they source, its guest platforms' too (the static checker reads run-all.sh whole; --platforms linux runs only the linux steps); the old builds that the snapshot identity compares with are the host's own (loop.sh's old_build) and not in this key: the row's meta.loop names them, and an old-TOOL need is SKIP where there was none"
   },
   "loop:sparse": {
    "part": "slow",
    "per_host": true,
+   "one_per_class": [
+    "small"
+   ],
    "families": [
     "gate",
     "stic"
@@ -483,7 +668,7 @@
     "pkg:zfsutils-linux",
     "pkg:util-linux"
    ],
-   "notes": "run-all.sh's own scripts and what they source, its guest platforms' too (the static checker reads run-all.sh whole; --platforms linux runs only the sparse steps); when the set isn't bko-bin, sparse-rt.sh's --identity step compares against bko-bin's linux restic-bko and rustic-bko (OLD_BIN), which this key doesn't hold: a promotion that changes bko-bin makes it due only through GateTest2All or the sweep"
+   "notes": "run-all.sh's own scripts and what they source, its guest platforms' too (the static checker reads run-all.sh whole; --platforms linux runs only the sparse steps); the old builds that the snapshot identity compares with are the host's own (loop.sh's old_build) and not in this key: the row's meta.loop names them, and an old-TOOL need is SKIP where there was none"
   },
   "selftest": {
    "part": "fast",
@@ -496,34 +681,105 @@
     "t2-self-test",
     "drive-self-test"
    ],
-   "notes": "Its key is the self-tests' code, the specs they read and the unit tests' fixtures (which leakscan scans), not every repo file the spec checker reads through them (a row holds at most 64 KiB); the unit tests and their fixtures are two tree: inputs (keys.py), and the host table they model (tests/farm/hosts.json, 2026-11-29) a third, so a test file added grows no row, and so is testvm/backshot2/** (the self-test runs its unit tests too: t2 UNIT_DIRS); holt/tests/corpus/** is gate:holt's (one tree: input there, so a dump added grows no row either); the live host table testvm/hosts.json is a plain input (2026-12-01): the live-table tests, drive.py --self-test and the p2 world (tests/fixtures/p2/world.py) read it, and so does testvm/backshot2/bs2all (hosts()); the scripts testvm/backshot2/bs2-offline.sh uses, and those they use, are plain inputs (2026-12-04): test_family_sculpt.py runs its refusals and hashes its drivers",
+   "notes": "Its key is every file that git has in testvm/, stick/ and holt/ (test_gate_selftest_key.py fails for one it lacks): the self-tests' code, the specs they read, the unit tests and their fixtures (which leakscan scans), and what those tests open or run, whose words and functions they hold to each other (script audit issue 17). They name most scripts by a bare name or by parts, and test_secureboot_reads reads each file of testvm/ and stick/, so no list of what they name was whole. A directory is one tree: input (keys.py): a file added there grows no row (a row holds at most 64 KiB), and a new directory in testvm/ needs its line here. The layer runs on the controller alone, so one run too many costs no host anything, though the controller 14 to 18 minutes when it is busy (the Mac, December 2026; past 90, gate.SELFTEST_S, it is ended). No pattern takes og2's build output, which git ignores (targets/Cargo.lock, targets/target, fuzz/target): a build is no edit. holt/** is gate:holt's too, by file. Not keyed: the files of docs/, rescue/ and rescue-gui/ that a few of the tests read, which are outside what a cell's key takes from a checkout (t2lib SCOPE)",
    "harness": [
     "testvm/test2/t2",
     "testvm/test2/t2-host",
     "testvm/test2/*.json",
     "testvm/test2/*.tsv",
+    "testvm/test2/*.py",
     "testvm/test2/t2lib/*.py",
     "tree:testvm/test2/tests/*.py",
     "testvm/test2/*/*.json",
     "?testvm/test2/*/*.py",
-    "testvm/stictest1/drive.py",
+    "tree:testvm/test2/*/*.sh",
+    "tree:testvm/test2/gate/*.txt",
+    "testvm/test2/gate/freebsd-14.5.abi",
+    "testvm/test2/gate/rescue-pass",
+    "testvm/test2/batch-keeper.sh",
+    "tree:testvm/test2/*.md",
+    "tree:testvm/test2/batches/*",
     "tree:testvm/test2/tests/fixtures/**",
     "tree:testvm/test2/tests/farm/**",
     "tree:testvm/backshot2/**",
-    "testvm/hosts.json",
-    "testvm/compare/fsmeta.py",
-    "testvm/go-netbsd-fix.sh",
-    "testvm/holttest1d/ht1-lib.sh",
-    "testvm/holttest1d/judge.py",
-    "testvm/hosts.sh",
-    "testvm/promote-bins.sh",
-    "stick/backup-set.sh",
-    "testvm/redox/console.py",
-    "testvm/sculpt-check.sh",
-    "testvm/vm-run"
+    "testvm/og2/og2lib/*.py",
+    "tree:testvm/og2/*",
+    "tree:testvm/og2/fuzz/*",
+    "tree:testvm/og2/fuzz/*/Cargo.toml",
+    "tree:testvm/og2/fuzz/*/fuzz_targets/*.rs",
+    "tree:testvm/og2/og2-plant/**",
+    "tree:testvm/og2/overlay/**",
+    "tree:testvm/og2/phase2/**",
+    "tree:testvm/og2/plants/**",
+    "tree:testvm/og2/s3/**",
+    "testvm/og2/targets/.gitignore",
+    "testvm/og2/targets/Cargo.toml",
+    "tree:testvm/og2/targets/src/**",
+    "tree:testvm/og2/targets/tests/**",
+    "tree:testvm/og2/tests/**",
+    "tree:holt/**",
+    "tree:stick/**",
+    "tree:testvm/*",
+    "tree:testvm/aerynos/**",
+    "tree:testvm/anduinos/**",
+    "tree:testvm/arch/**",
+    "tree:testvm/arm64/**",
+    "tree:testvm/audit/**",
+    "tree:testvm/bootstrap/**",
+    "tree:testvm/compare/**",
+    "tree:testvm/debian/**",
+    "tree:testvm/debian-stack/**",
+    "tree:testvm/dragonfly/**",
+    "tree:testvm/farm-monitor/**",
+    "tree:testvm/fedora/**",
+    "tree:testvm/freebsd/**",
+    "tree:testvm/ghostbsd/**",
+    "tree:testvm/gnomeos/**",
+    "tree:testvm/guix/**",
+    "tree:testvm/haiku/**",
+    "tree:testvm/hardenedbsd/**",
+    "tree:testvm/holttest1d/**",
+    "tree:testvm/janitor-units/**",
+    "tree:testvm/kdelinux/**",
+    "tree:testvm/ksm/**",
+    "tree:testvm/mageia/**",
+    "tree:testvm/midnightbsd/**",
+    "tree:testvm/netbsd/**",
+    "tree:testvm/omarchy/**",
+    "tree:testvm/omnios/**",
+    "tree:testvm/openbsd/**",
+    "tree:testvm/openindiana/**",
+    "tree:testvm/opensuse/**",
+    "tree:testvm/ottergrind/**",
+    "tree:testvm/pclinuxos/**",
+    "tree:testvm/pika/**",
+    "tree:testvm/proxmox/**",
+    "tree:testvm/qubes/**",
+    "tree:testvm/realworld/**",
+    "tree:testvm/redox/**",
+    "tree:testvm/rescue/**",
+    "tree:testvm/rescuegrind/**",
+    "tree:testvm/restmem/**",
+    "tree:testvm/rocky/**",
+    "tree:testvm/rolog/**",
+    "tree:testvm/solus/**",
+    "tree:testvm/steamos/**",
+    "tree:testvm/stictest1/**",
+    "tree:testvm/store/**",
+    "tree:testvm/telemetry/**",
+    "tree:testvm/tinyhat/**",
+    "tree:testvm/truenas/**",
+    "tree:testvm/ubuntu/**",
+    "tree:testvm/ubuntu-core/**",
+    "tree:testvm/update/**",
+    "tree:testvm/ups/**",
+    "tree:testvm/vanilla/**"
    ],
    "judge": [
     "testvm/test2/t2lib/gate_judge.py"
+   ],
+   "host": [
+    "controller"
    ]
   }
  }

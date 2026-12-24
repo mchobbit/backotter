@@ -200,6 +200,7 @@ bs2_phase_backup() {
     put "$rkey" "$R/repo-password" $RH/repo-password
     mount_script "$R/dumps/src.json" 1 /mnt/src > "$R/logs/backup-mount.sh" 2>> "$R/logs/backup-mount.log" ||
         { bad "the mount script (logs/backup-mount.log)"; bs2_backup_end "$geli$sr"; return; }
+    attrs_plant_resc   # (ht1-bsd.sh's)
     # Read-write, to plant: the same mounts and GELI attaches, without -r.
     sed -e 's/; mount -r -t /; mount -t /' -e 's/geli attach -r /geli attach /' "$R/logs/backup-mount.sh" > "$R/logs/backup-mount-rw.sh"
     local rus="$RH/rustic-bko -r $RH/repo --password-file $RH/repo-password --no-progress --no-cache" r
@@ -223,11 +224,11 @@ bs2_phase_backup() {
             ok "rustic-bko backup $((r + 1)) of $BS2_SNAPS ($(sshk "$rkey" "du -sh $RH/repo" | cut -f1))"
         else
             bad "rustic-bko backup $((r + 1)) (logs/backup.log)"
-            umount_script "$R/dumps/src.json" /mnt/src | shk "$rkey" >> "$R/logs/backup-mount.log" 2>&1
+            bs2_umount_script "$R/dumps/src.json" /mnt/src | shk "$rkey" >> "$R/logs/backup-mount.log" 2>&1
             bs2_backup_end "$geli$sr"; return
         fi
         ((r == BS2_RESTORE)) && bs2_listing
-        umount_script "$R/dumps/src.json" /mnt/src | shk "$rkey" >> "$R/logs/backup-mount.log" 2>&1
+        bs2_umount_script "$R/dumps/src.json" /mnt/src | shk "$rkey" >> "$R/logs/backup-mount.log" 2>&1
     done
     # The snapshot the case restores, by its index, oldest first, as ID:PATH.
     if TMO=600 sshk "$rkey" "$rus snapshots --json" > "$R/bs2-snapshots.json" 2>> "$R/logs/backup.log" &&
@@ -241,6 +242,29 @@ bs2_phase_backup() {
     bs2_backup_end "$geli$sr"
 }
 bs2_backup_end() { [[ -z $1 ]] || geli_key_rm "$rkey"; vm_down "$rkey"; }   # GELI|SOFTRAID
+
+# umount_script's, each pool's export made sure of (tried again until the pool
+# is gone, its last error said), before the next backup's import of it, and
+# before the GELI detaches that follow it.  umount_script's own export ("-f
+# 2>/dev/null || true") can fail unseen: on bs2a-20261221-1829 every ZFS
+# --snapshot case (freebsd15, freebsd15-mirror) met backup 2's read-only import
+# with "cannot import ID: a pool with that name already exists", nothing in the
+# log after backup 1's unmounts.  Most likely a pool imported readonly=on
+# doesn't sync, so its export (spa_export_common) doesn't wait for the objsets
+# the unmounts left evicting and finds the pool busy just after; the loop's
+# last error says if not.  (HoltTest1 exports once, before the rescuer goes
+# down, which hides it; ht1-bsd.sh's umount_script is shared.)
+bs2_umount_script() { # LAYOUT MP
+    local line
+    umount_script "$1" "$2" | while IFS= read -r line; do
+        if [[ $line =~ ^zpool\ export\ -f\ ([^ ]+)\ 2\>/dev/null\ \|\|\ true$ ]]; then
+            local pn=${BASH_REMATCH[1]}
+            printf '%s\n' "i=0; while zpool list -H -o name $pn >/dev/null 2>&1; do i=\$((i + 1)); e=\$(zpool export -f $pn 2>&1) && break; [ \$i -lt 30 ] || { echo \"bs2: the pool $pn is still imported after \$i exports: \$e\"; break; }; sleep 2; done"
+        else
+            printf '%s\n' "$line"
+        fi
+    done
+}
 
 # bs2_drift R: round R's drift on the source, mounted read-write: the content
 # planted (R 0), change R (R > 0).  Exit 1: a FAIL said, the backup stops.
@@ -260,7 +284,7 @@ bs2_drift() {
     else
         echo "the payload $what.bin into the rescuer's $RH/$pay: ssh failed" > "$R/logs/bs2-$what.log"; rc=1
     fi
-    umount_script "$R/dumps/src.json" /mnt/src | shk "$rkey" >> "$R/logs/backup-mount-rw.log" 2>&1
+    bs2_umount_script "$R/dumps/src.json" /mnt/src | shk "$rkey" >> "$R/logs/backup-mount-rw.log" 2>&1
     rm -f "$BS2_DIR/$what.bin"
     if ((rc != 0)); then
         bad "content planting (logs/bs2-$what.log): $(grep -c '^could not plant' "$R/logs/bs2-$what.log") not made: $(grep -v '^could not plant' "$R/logs/bs2-$what.log" | tail -1)"

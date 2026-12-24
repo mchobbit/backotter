@@ -1745,7 +1745,7 @@ def self_test():
             check(False, f"{g}: BIN_DIR bin/{spec[g].os}, want bin/{w}")
     check(all(spec[g].os == arch_bin_os(g, want_os.get(g, "linux")) for g in guests),
           f"BIN_DIR of {len(guests)} guests as their usage says (Linux guests and sculpt2610: bin/linux; the -arm64 ones bin/linux-arm64)")
-    for g, d, m, n, sl in (("debian13-zfs", 13, 5, 1, 1), ("ubuntu26-zfsmirror", 23, 4.5, 1, 1),
+    for g, d, m, n, sl in (("debian13-zfs", 5.5, 5, 1, 1), ("ubuntu26-zfs", 5.5, 5, 1, 1), ("ubuntu26-zfsmirror", 23, 4.5, 1, 1),
                            ("freebsd15-ufs", 3, 6, 3, 3), ("sculpt2610", 2, 2, 1, 0), ("mint22", 2, 4, 1, 1)):
         if g in spec:
             s = spec[g]
@@ -1807,7 +1807,8 @@ def self_test():
     for g, want in (("debian13-zfs", True), ("ubuntu24", True), ("ubuntu26-zfs", True),
                     ("ubuntu26-zfsmirror", True), ("qubes43", False), ("mint22", False)):
         if g in spec:
-            check(spec[g].overflow == want and (spec[g].d >= 13) == (g not in ("mint22",)),
+            # (debian13-zfs, ubuntu24 and ubuntu26-zfs within a small host's 9.0 since 2026-12-22: 5.5 5)
+            check(spec[g].overflow == want and (spec[g].d > 9.0) == (g not in ("mint22", "debian13-zfs", "ubuntu24", "ubuntu26-zfs")),
                   f"{g}: {'stic_scratch' if want else 'a plain --reserve'} {spec[g].d:g} {spec[g].m:g}")
     ov, sm = Spec("linux", 13, 5, overflow=True), (9.0, 10.1, 300.0)
     check(not over_ceiling(ov, sm) and over_ceiling(ov, (9.0, 10.1)) and over_ceiling(ov, (9.0, 10.1, 0.0))

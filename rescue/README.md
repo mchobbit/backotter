@@ -29,10 +29,13 @@ typed serials, Commands, Advanced).  RT12's second part
 (`src/app/restore.rs`): the Restore (Review's runs started on their own:
 detached, `systemd-run` or a session of its own, in a restore, a direct
 child in a dry run; their events followed, `l` for the log, Cancel asking
-first, Stop by SIGTERM to the pid bko-holt's lock names), Done (the log
-gzipped onto the stick, Restart, Power off), Failure with each stage's
-help, Try again and Install without an entry, and a restore an earlier
-bko-rescue started, followed again (`run.json`).
+first, Stop by SIGTERM to the pid bko-holt's lock names), Done (what
+bko-holt warned of, the log gzipped onto the stick, Restart, Power off),
+Failure with each stage's help, Try again and Install without an entry, and
+a restore an earlier bko-rescue started, followed again (`run.json`): Done
+only when its run was the last, else back to the first screen to go on.
+While that bko-rescue is open, this one only looks on: it wipes and
+restarts nothing.
 
 ## Rules
 
@@ -133,7 +136,9 @@ cd ~/backotter-work && HOLT_CRATE=rescue HOLT_SRC=TREE \
 ```
 
 The binary lands in `/bkoscratch/rescue-build/bin/PLATFORM/bko-rescue`, the
-header test's output beside it (`bko-rescue.abi.txt`) and in
+digest of its sources beside it (`bko-rescue.code`, which
+`stick/img-refresh-rescue.sh` holds to its COMMIT's), the header test's output
+too (`bko-rescue.abi.txt`) and in
 `/bkoscratch/rescue-build/build-PLATFORM/abi.log`; exit 3 means built but the
 header test failed.  With no `cc` on PATH (omnios58), check.sh takes `gcc`,
 `clang` or `/opt/gcc-*/bin/gcc`; `HOLT_ABI_CC` names one.  Then

@@ -20,6 +20,12 @@ sshd's BKO-IMG-SSHD-n echo, so a stalled sshd line is woken there; each nudge is
 a "note: " line on stderr ($log.vm-run).  It re-arms at every "Choose [1-4]: ":
 a rescuer that reboots during a rebuild (Haiku's does) gets it again.  Exits with
 the command's status.
+
+An image whose console runs bko-rescue (since RT13) must have shown bko-rescue's own
+screen by then: its menu alone is the fallback for one that doesn't come up.  Then no
+sshd is started, so that the run FAILs (its rescuer never answers), and stderr says why:
+"img-boot: console-rescue FAIL: ..." (stick/boot-test.py's check of that name, with its
+rules; an image from before RT13 isn't checked, a "note: " line).
 """
 import importlib.util
 import json
@@ -121,6 +127,18 @@ def bootstrap(con, bt, lines, wait_prompt=30.0, wait_sshd=None, say=None):
     return True
 
 
+def rescue_up(con, bt, say):
+    """At a menu that has just been matched: boot-test.py's console-rescue on all the console has
+    said so far.  False (SAY is told why): an image that carries bko-rescue never showed it, or
+    can't tell; bootstrap() is not to go on."""
+    ok, why = bt.console_rescue(bt.log_contents(con.log.name))
+    if ok is None:
+        con.notes.append(f"console-rescue not checked: {why}")
+    elif not ok:
+        say(f"console-rescue FAIL: {why}; no sshd started")
+    return ok is not False
+
+
 def serve(con, bt, lines, out=None):
     """The console's thread: at each menu, bootstrap(), its sshd echo awaited; then con.notes
     (boot-test.py's nudges) and what failed as lines on OUT (stderr: $log.vm-run under both
@@ -154,7 +172,7 @@ def serve(con, bt, lines, out=None):
         except (EOFError, OSError, ValueError):
             return
         try:
-            again = bootstrap(con, bt, lines, wait_sshd=SSHD_WAIT_S, say=say) is None
+            again = rescue_up(con, bt, say) and bootstrap(con, bt, lines, wait_sshd=SSHD_WAIT_S, say=say) is None
         except (EOFError, OSError, ValueError):
             return
         finally:
@@ -266,7 +284,7 @@ def serve_relay(con, bt, lines, out=None, listener=None):
         except (EOFError, OSError, ValueError):
             return
         try:
-            again = bootstrap(con, bt, lines, wait_sshd=SSHD_WAIT_S, say=say) is None
+            again = rescue_up(con, bt, say) and bootstrap(con, bt, lines, wait_sshd=SSHD_WAIT_S, say=say) is None
         except (EOFError, OSError, ValueError):
             return
         finally:
@@ -277,7 +295,14 @@ if os.environ.get("IMG_BOOT_RELAY"):
     _RELAY_PATH = os.environ["IMG_BOOT_RELAY"]
 
     def serve(con, bt, lines, out=None):  # noqa: F811 (the relay's serve, IMG_BOOT_RELAY only)
-        return serve_relay(con, bt, lines, out=out, listener=relay_listener(_RELAY_PATH))
+        try:
+            listener = relay_listener(_RELAY_PATH)
+        except OSError as e:
+            # (As rescue_up says it: ht1.sh's img_dead then waits no more for the rescuer.)
+            print(f"img-boot: console-rescue FAIL: no socket for rescue-drive.py at {_RELAY_PATH}: {e}; no sshd started",
+                  file=out or sys.stderr, flush=True)
+            return None
+        return serve_relay(con, bt, lines, out=out, listener=listener)
 
 
 # t2-only-end

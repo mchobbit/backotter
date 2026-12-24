@@ -322,7 +322,8 @@ def churn(mf, old, new):
     """What differs between two manifests' rows (bs1-manifest's read()),
     sorted the way the comparison sees it: {key: [paths]}, KEY a pattern of
     FREEBSD_EXPECTED or "remade:" one of FREEBSD_REMADE (the mtime alone),
-    "general" (the general lists: EXPECTED, ADDED), or "unexpected"."""
+    "general" (the general lists: EXPECTED, ADDED, GONE, META_EXPECTED), or
+    "unexpected" (a mode or owner that moved too: no path excuses it)."""
     out = {}
     bsd, remade = mf.freebsd_lists(old)
 
@@ -341,10 +342,14 @@ def churn(mf, old, new):
             if r:
                 put(r, p)
             continue
+        moved = mf.meta_moved("changed", old[p], new[p]) if p in old and p in new else {}
+        if moved:
+            put("general" if mf.meta_expected(p, old[p], new[p], moved) else "unexpected", p)
+            continue
         pat = next((pat for pat in bsd if fnmatch.fnmatch(p, pat)), None)
         if pat:
             put(pat, p)
-        elif mf.expected(p, None, None, p not in old):
+        elif mf.expected(p, None, None, p not in old, missing=p not in new):
             put("general", p)
         else:
             put("unexpected", p)

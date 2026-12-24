@@ -173,7 +173,7 @@ const CMDLINE_A: &str = "BOOT_IMAGE=(hd0,gpt2)/bzImage rootwait net.naming-schem
 
 /// ZimaOS 1.8.1 running from slot A of zimaos-bootstrap.sh's disk (vda),
 /// /mnt/boot remounted read-only (as BackShot1 does for a live run).
-fn live_tree(more: bool) -> Tree {
+pub(super) fn live_tree(more: bool) -> Tree {
     live_tree_on(more, 40960 * 512, EXTENTS[7].1)
 }
 
@@ -220,7 +220,7 @@ fn live_tree_on(more: bool, bytes: usize, p8: u64) -> Tree {
 
 /// The report of the tree, as `crate::dump_with` builds it, with the
 /// refusal lib would make of it.
-fn live_run(t: &Tree) -> (Value, Option<String>) {
+pub(super) fn live_run(t: &Tree) -> (Value, Option<String>) {
     let sys = Sys::new(t.root(), Box::new(FakeRunner::default()), true);
     let os = crate::osrel::read(&sys);
     assert_eq!(os.as_ref().and_then(|o| o.get("ID")), Some("zimaos"));
@@ -427,6 +427,25 @@ fn zimaos_live() {
     let sys = Sys::new(t.root(), Box::new(FakeRunner::default()), true);
     let e = crate::dump(&sys).unwrap_err();
     assert!(e.contains("supports ZimaOS 1.8 (1.8.x) only"), "{e}");
+}
+
+/// grubenv changed since another dump in this boot (slot A tried once
+/// more): p1 is read through its own node, as it is now and as its raw
+/// image is, not through the whole disk's, whose cache (vda here) the
+/// mounted partitions have kept: load's check holds the two to each other.
+#[test]
+fn zimaos_live_reads_p1_as_it_is_now() {
+    let t = live_tree(false);
+    let now = boot_vfat(&good_env().replace("A_TRY=0", "A_TRY=1"));
+    t.file("/dev/vda1", &now);
+    let (v, refused) = live_run(&t);
+    assert_eq!(refused, None, "{}", zz(&v).pretty());
+    assert_eq!(s(zz(&v), &["boot", "grubenv", "vars", "A_TRY"]), "1");
+    let p1 = &arr(&v, &["storage", "disks", "0", "partitions"])[0];
+    assert_eq!(
+        s(p1, &["raw_partition", "sha256"]),
+        crate::bytes::sha256_hex(&now)
+    );
 }
 
 /// Each live refusal, coded, saying why; the rest of the dump as it was,
@@ -1659,51 +1678,314 @@ fn zimaos_load_refusals() {
     );
 }
 
-/// Another disk in the dump (its files not in the backup) refused, with
-/// --leave-out-disk offered.
+/// Dumps with a second disk (sdk, a NAS's data disk: an ext4 on an MBR), each
+/// with the dump that has `ZimaOS`'s disk alone: live, sdk mounted or not, and
+/// `dump --disk`, which refuses a second one
+/// (`zimaos_offline_refuses_another_given_disk`), so there it's put in by hand.
+fn with_data_disk() -> [(&'static str, Value, Value); 3] {
+    let t = live_tree(false);
+    super::audit_r2bugreport::add_data_disk(&t, "/media/data");
+    let (mounted, r) = live_run(&t);
+    assert_eq!(r, None, "{}", zz(&mounted).pretty());
+    t.file("/proc/self/mountinfo", mountinfo("ro,relatime"));
+    let (idle, r) = live_run(&t);
+    assert_eq!(r, None, "{}", zz(&idle).pretty());
+    let live = live_dump();
+    let alone = offline_dump(&good_env());
+    let mut offline = alone.clone();
+    let Some(Value::Arr(disks)) = offline.at_mut(&["storage", "disks"]) else {
+        panic!("disks")
+    };
+    disks.extend(
+        arr(&idle, &["storage", "disks"])
+            .iter()
+            .filter(|d| s(d, &["name"]) == "sdk")
+            .cloned(),
+    );
+    [
+        ("live, mounted", mounted, live.clone()),
+        ("live, not mounted", idle, live),
+        ("offline", offline, alone),
+    ]
+}
+
+/// The plan's problems about a disk the backup doesn't have, coded.
+fn other_disks(b: &crate::load::commands::Built) -> Vec<crate::load::codes::Problem> {
+    let mut p = b.coded_problems().0;
+    p.retain(|p| p.code == crate::load::codes::ProblemCode::DiskNotInBackup);
+    p
+}
+
+/// Whether the plan says that a filesystem comes back empty (`not_restored`).
+fn says_empty(b: &crate::load::commands::Built) -> bool {
+    use crate::load::codes::NoteCode;
+    b.coded_notes()
+        .iter()
+        .any(|n| n.code == NoteCode::NotRestored)
+}
+
+/// Another disk in the dump (docs/design/zimaos.md, M8), whose files aren't in
+/// the backup: one problem, coded as every such system's (load/unbacked.rs).
+/// --leave-out-disk leaves it out: the plan is then that of a dump without it.
 #[test]
 fn zimaos_load_other_disk() {
+    for (what, v, alone) in with_data_disk() {
+        let system = s(zz(&v), &["partitions", "0", "device"]).trim_end_matches('1');
+        let b = super::audit_r2bugreport::planned_on(&v, system);
+        let p = other_disks(&b);
+        assert!(
+            b.problems.len() == 1
+                && p.len() == 1
+                && p[0].field("disks") == Some(&Value::Arr(vec!["sdk".into()]))
+                && p[0].field("system") == Some(&Value::Arr(vec![system.into()]))
+                && p[0].str_field("os") == Some("ZimaOS")
+                && p[0]
+                    .text
+                    .contains("aren't in the backup (the eight ZimaOS partitions only)"),
+            "{what}: {:?}",
+            b.coded_problems()
+        );
+        // And its filesystem is said to come back empty.
+        assert!(says_empty(&b), "{what}: {:?}", b.notes);
+        let l = crate::load::layout::Layout::from_json(v).unwrap();
+        let left = l.leave_out_disks(&["sdk".to_string()]);
+        assert!(left.problems.is_empty(), "{what}: {:?}", left.problems);
+        for extra in [&[][..], &["--repo", "/run/x/repo", "--snapshot", "latest"]] {
+            let (b, plain) = (plan_of(&left.layout.v, extra), plan_of(&alone, extra));
+            assert!(
+                b.problems.is_empty() && !says_empty(&b),
+                "{what}: {:?} {:?}",
+                b.problems,
+                b.notes
+            );
+            assert_eq!(
+                (&b.problems, &b.notes, &b.stages),
+                (&plain.problems, &plain.notes, &plain.stages),
+                "{what}"
+            );
+        }
+    }
+}
+
+/// A data disk with LVM: vg0's `root` is a mounted ext4, and its `swap_1`,
+/// which holds nothing known, a raw volume: one of the backup's sources.  The
+/// disk is refused all the same, and can be left out.
+#[test]
+fn zimaos_other_disk_with_a_raw_lv() {
     let t = live_tree(false);
-    let mut other = vec![0u8; 4096 * 512];
-    write_gpt(
-        &mut other,
-        512,
-        &GptSpec {
-            disk_guid: "11111111-0000-4000-8000-000000000000",
-            parts: vec![(
-                LINUX,
-                "11111111-0000-4000-8000-000000000001",
-                2048,
-                4000,
-                0,
-                "data",
-            )],
-        },
+    let pv = crate::probe::lvm::sample::pv(512, 1 << 20);
+    t.disk("sdk", "8:160", &pv, 512);
+    for (i, lv, id, img) in [
+        (0, "root", "r00t00", super::audit_probe::ext4(0x33, "share")),
+        (1, "swap_1", "sw4p00", vec![0; super::MIB]),
+    ] {
+        let dm = format!("dm-{i}");
+        let uuid = format!("LVM-Yb3kFa0Pz1AbCdEfGhIjKlMnOpQrStUv{id}aaaabbbbccccddddeeeeffffff\n");
+        t.disk(&dm, &format!("253:{i}"), &img, 512)
+            .file(&format!("/sys/block/{dm}/dm/name"), format!("vg0-{lv}\n"))
+            .file(&format!("/sys/block/{dm}/dm/uuid"), uuid)
+            .file(&format!("/sys/block/{dm}/slaves/sdk"), "")
+            .file(&format!("/sys/block/sdk/holders/{dm}"), "");
+    }
+    let share = "90 1 253:0 / /media/share rw,relatime - ext4 /dev/mapper/vg0-root rw\n";
+    t.file("/proc/self/mountinfo", mountinfo("ro,relatime") + share);
+    let (v, _) = live_run(&t);
+    let raw = "/.bko-holt/raw/vg0/swap_1.img";
+    assert!(sources(&v).iter().any(|x| x.0 == raw), "{:?}", sources(&v));
+    let b = super::audit_r2bugreport::planned_on(&v, "vda");
+    let p = other_disks(&b);
+    assert!(
+        p.len() == 1 && p[0].field("disks") == Some(&Value::Arr(vec!["sdk".into()])),
+        "{:?} {:?}",
+        b.problems,
+        b.notes
     );
-    put(
-        &mut other,
-        2048,
-        &ext4_zima("usb", "c0ffee00-0000-4000-8000-000000000001"),
+    let left = crate::load::layout::Layout::from_json(v)
+        .unwrap()
+        .leave_out_disks(&["sdk".to_string()]);
+    assert!(left.problems.is_empty(), "{:?}", left.problems);
+    let b = plan_of(&left.layout.v, &[]);
+    assert!(b.problems.is_empty(), "{:?}", b.problems);
+}
+
+/// `ZimaOS`'s disk is the one with p1, also in a layout without the backup's
+/// sources.  The other disk is refused all the same, and it alone can be left
+/// out.
+#[test]
+fn zimaos_other_disk_whatever_the_sources() {
+    let t = live_tree(false);
+    super::audit_r2bugreport::add_data_disk(&t, "/media/data");
+    let (v, _) = live_run(&t);
+    for (what, sources) in [("missing", Value::Null), ("none", Value::Arr(Vec::new()))] {
+        let mut e = v.clone();
+        set(&mut e, &["storage", "backup_sources"], sources);
+        let b = super::audit_r2bugreport::planned_on(&e, "vda");
+        let p = other_disks(&b);
+        assert!(
+            p.len() == 1
+                && p[0].field("disks") == Some(&Value::Arr(vec!["sdk".into()]))
+                && p[0].field("system") == Some(&Value::Arr(vec!["vda".into()])),
+            "{what}: {:?}",
+            b.coded_problems()
+        );
+        let l = crate::load::layout::Layout::from_json(e).unwrap();
+        let left = |d: &str| l.leave_out_disks(&[d.to_string()]);
+        assert_eq!(left("sdk").problems, Vec::<String>::new(), "{what}");
+        assert_eq!(left("sdk").layout.disks.len(), 1, "{what}");
+        assert_eq!(left("vda").problems.len(), 1, "{what}");
+        assert_eq!(left("vda").layout.disks.len(), 2, "{what}");
+    }
+    // A dump that refused the layout before it named a p1 (two disks have
+    // ZimaOS's PARTUUIDs): refused for that, and the plan says of no disk or
+    // filesystem that it isn't in the backup.
+    let t = live_tree(false);
+    host_disk(&t, "vdz", "", &disk(&good_env(), false), &EXTENTS);
+    let (v, _) = live_run(&t);
+    assert_eq!(codes(&v, "refusal_codes"), [code::DUPLICATE]);
+    let b = plan_of(&v, &[]);
+    problem(&b, "the plan has no disk holding the dump's p1");
+    assert!(
+        other_disks(&b).is_empty() && !says_empty(&b),
+        "{:?} {:?}",
+        b.problems,
+        b.notes
     );
-    t.disk("vdz", "254:16", &other, 512)
-        .partition("vdz", "vdz1", "254:17", 1, 2048, 1953, &other);
-    let (v, r) = live_run(&t);
-    assert_eq!(r, None, "{}", zz(&v).pretty());
-    use crate::load::{Parsed, commands, layout::Layout, target::Mapping};
-    let l = Layout::from_json(v.clone()).unwrap();
-    let Ok(Parsed::Run(o)) = crate::load::parse_args(&["/run/x/l.json".to_string()]) else {
-        unreachable!()
-    };
-    let b = commands::build(
-        &l,
-        &o,
-        &Mapping {
-            pairs: vec![("vda".into(), "vdc".into()), ("vdz".into(), "vdd".into())],
-            ..Mapping::default()
-        },
+}
+
+/// The whole command line with a second disk in the dump, on a machine with a
+/// blank target for each: without --leave-out-disk exit 4, naming it; with it
+/// exit 0, one target, and nothing printed names the other target or a
+/// partition of the disk left out.  `ZimaOS`'s own disk can't be left out.
+#[test]
+fn zimaos_leave_out_disk() {
+    use crate::load::{EXIT_OK, EXIT_PLAN_PROBLEMS, Parsed, layout::Layout, target};
+    let t = Tree::new("scn-zimaos-leave-out");
+    t.file("/proc/self/mountinfo", "")
+        .file("/proc/swaps", "Filename\tType\tSize\tUsed\tPriority\n");
+    let blank = vec![0u8; 72 * super::MIB];
+    t.disk("vdc", "253:32", &blank, 512)
+        .disk("vdd", "253:48", &blank, 512);
+    // The rescue's tools, so that nothing else is a plan problem.
+    for p in [
+        "wipefs",
+        "dd",
+        "sh",
+        "udevadm",
+        "sfdisk",
+        "mke2fs",
+        "tune2fs",
+        "mkdir",
+        "mount",
+        "efibootmgr",
+        "bash",
+        "umount",
+    ] {
+        t.file(&format!("/usr/sbin/{p}"), "");
+    }
+    t.bko_holt();
+    let sys = Sys::new(t.root(), Box::new(FakeRunner::default()), true);
+    for (what, v, _) in with_data_disk() {
+        let system = s(zz(&v), &["partitions", "0", "device"]).trim_end_matches('1');
+        let map = format!("{system}=vdc");
+        let opts = |a: &[&str]| {
+            let mut x = vec!["l.json".to_string(), "--map".to_string(), map.clone()];
+            x.extend(a.iter().map(ToString::to_string));
+            let Ok(Parsed::Run(o)) = crate::load::parse_args(&x) else {
+                panic!("{x:?}")
+            };
+            o
+        };
+        let text = v.pretty();
+        let run = |a: &[&str]| crate::load::run(&opts(a), &text, &sys);
+        // --commit: refused before anything is written.
+        for commit in [&[][..], &["--through", "mount", "--commit"]] {
+            let (code, out, err) = run(&[&["--map", "sdk=vdd"], commit].concat());
+            assert!(
+                code == EXIT_PLAN_PROBLEMS
+                    && format!("{out}{err}").contains("give load --leave-out-disk sdk; or dump"),
+                "{what}: {code} {out}{err}"
+            );
+        }
+        let (code, out, err) = run(&["--leave-out-disk", "sdk"]);
+        assert!(
+            code == EXIT_OK
+                && !out.contains("# Problems")
+                && out.contains("--leave-out-disk: source disk sdk (")
+                && out.contains("/dev/vdc8"),
+            "{what}: {code} {out}{err}"
+        );
+        for no in ["vdd", "sdk1"] {
+            assert!(!out.contains(no), "{what}: {no}: {out}");
+        }
+        // Its own disk named too: refused, not passed by.
+        let (code, out, err) = run(&["--leave-out-disk", "sdk", "--leave-out-disk", system]);
+        let why = format!("--leave-out-disk {system}: it holds ZimaOS's backup tree (");
+        assert!(
+            code == EXIT_PLAN_PROBLEMS && format!("{out}{err}").contains(&why),
+            "{what}: {code} {out}{err}"
+        );
+        let l = Layout::from_json(v.clone()).unwrap();
+        let p = target::prepare(&l, &opts(&["--leave-out-disk", "sdk"]), &sys);
+        assert_eq!(p.mapping.pairs, [(system.to_string(), "vdc".to_string())]);
+    }
+}
+
+/// A NAS has several data disks, and a bay may hold a blank one: one problem
+/// names all those in use, since bko-rescue and bko-stick-restore read only
+/// the first such problem; with them left out the plan is that of a dump
+/// without them.  With one of two left out the other is still refused.  A
+/// blank disk needs no target and is no problem.
+#[test]
+fn zimaos_several_data_disks() {
+    let t = live_tree(false);
+    super::audit_r2bugreport::add_data_disk(&t, "/media/data");
+    let more = super::audit_probe::ext4(0x44, "more");
+    t.disk("vdx", "254:32", &more, 512)
+        .disk("vdy", "254:48", &[0; 4096], 512);
+    let (v, _) = live_run(&t);
+    let p = other_disks(&super::audit_r2bugreport::planned_on(&v, "vda"));
+    assert!(
+        p.len() == 1
+            && p[0].field("disks") == Some(&Value::Arr(vec!["sdk".into(), "vdx".into()]))
+            && p[0].field("system") == Some(&Value::Arr(vec!["vda".into()]))
+            && p[0].text.contains(
+                "give load --leave-out-disk sdk --leave-out-disk vdx; or dump again with --only-disk vda"
+            ),
+        "{p:?}"
     );
-    let p = problem(&b, "isn't ZimaOS's disk");
-    assert!(p.contains("--leave-out-disk vdz"), "{p}");
+    let layout = crate::load::layout::Layout::from_json(v).unwrap();
+    let left = layout.leave_out_disks(&["sdk".to_string(), "vdx".to_string()]);
+    assert!(left.problems.is_empty(), "{:?}", left.problems);
+    let (b, plain) = (plan_of(&left.layout.v, &[]), plan_of(&live_dump(), &[]));
+    assert!(b.problems.is_empty(), "{:?}", b.problems);
+    assert_eq!((&b.notes, &b.stages), (&plain.notes, &plain.stages));
+    let left = layout.leave_out_disks(&["sdk".to_string()]);
+    let p = other_disks(&plan_of(&left.layout.v, &[]));
+    assert!(
+        p.len() == 1 && p[0].field("disks") == Some(&Value::Arr(vec!["vdx".into()])),
+        "{p:?}"
+    );
+}
+
+/// A data disk with a FAT on the whole of it, which the dump has as an MBR with
+/// no partition, a table load can't make: both problems about it name
+/// --leave-out-disk, and neither sends to a shell, since bko-rescue and
+/// bko-stick-restore offer it (`disk_not_in_backup`).
+#[test]
+fn zimaos_leave_out_a_whole_disk_fat() {
+    let t = live_tree(false);
+    let mut fat = crate::probe::fat::sample::fat32(16384, 7, "DATA");
+    fat.resize(72 * super::MIB, 0);
+    t.disk("sdk", "8:160", &fat, 512);
+    let (v, _) = live_run(&t);
+    let b = super::audit_r2bugreport::planned_on(&v, "vda");
+    assert_eq!(other_disks(&b).len(), 1, "{:?}", b.problems);
+    let p = problem(&b, "load can't make such a table");
+    assert!(
+        p.contains("give load --leave-out-disk sdk to restore without that disk")
+            && !p.contains("in a shell"),
+        "{p}"
+    );
 }
 
 /// `bko-holt zimaos-check`: the source's own disk passes as its restore;

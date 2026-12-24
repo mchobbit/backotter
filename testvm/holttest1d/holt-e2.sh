@@ -25,7 +25,7 @@
 #           and built natively there by the guest's own Rust (cargo test --no-run), each
 #           test binary run as root with --test-threads=2; holt_e2.py tests compares
 #           them (OUT/cross/ and OUT/native/: tests.tsv NAME RC SECS, NAME.log, NAME.err)
-#           OUT/step2.txt
+#           and accepts no failure that holt-e2-accepted.md doesn't name  OUT/step2.txt
 # The guest: a throwaway (-snapshot) copy of the image the VM build builds in,
 # WORK/vms-bko-build/VM-rust.qcow2 (the test guest freebsd14, netbsd11 or openbsd8 with Rust
 # and a C compiler), else of the test guest (dragonfly6 and omnios60, which have no build
@@ -101,6 +101,8 @@ trc=0
 VM_LIB=$(dirname "$HERE")/vm-lib.sh; [[ -f $VM_LIB ]] || VM_LIB=$WORK/testvm/vm-lib.sh
 # shellcheck source=../vm-lib.sh
 . "$VM_LIB"
+# shellcheck source=illumos-cc.sh
+. "$HERE/illumos-cc.sh"
 port="" plk=""
 mkdir -p /tmp/bko-ht1-ports
 for p in $(seq 2600 2689); do
@@ -119,6 +121,8 @@ else
     vm_boot "$VM" "$port" "$OUT" --snapshot --cpus 4 --memory "$MEM" || fail_rest "the $VM guest didn't come up"
 fi
 env="PATH=$GUEST_PATH; export PATH"
+# illumos: step 2's native tests link libgcc statically, as the VM build does (build-holt.sh).
+vm_illumos_cc "$PLATFORM" || fail_rest "couldn't write the $VM guest's /tmp/bko-cc"
 if ! vm_ssh "$env; command -v cargo" >/dev/null 2>&1; then
     # One more try, as build-holt.sh does: a package fetch fails now and then.
     if ! vm_ssh "$env; $RUST" >"$OUT/rust-install.log" 2>&1; then

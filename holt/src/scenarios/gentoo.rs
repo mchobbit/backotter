@@ -7,7 +7,7 @@ use super::{
 use crate::json::Value;
 use crate::load::RUN_DIR;
 use crate::parttable::ESP;
-use crate::parttable::build::{GptSpec, write_gpt};
+use crate::parttable::build::{GptSpec, mbr_entry, write_gpt};
 use crate::probe::{btrfs, ext, fat, lvm, misc};
 use crate::sys::FakeRunner;
 use crate::testutil::Tree;
@@ -1246,9 +1246,10 @@ fn gentoo_dump_without_generator_field() {
     );
 }
 
-/// GF1 review: an unmounted vfat /boot in fstab is taken for an ESP only
-/// on Gentoo (gentoo-systemd's layout); elsewhere (a BIOS machine's vfat
-/// /boot, say) it isn't warned about.  /efi still is.
+/// GF1 review: an unmounted vfat /boot in fstab that isn't an ESP by its
+/// partition's type is taken for one only on Gentoo (gentoo-systemd's
+/// layout); elsewhere (a BIOS machine's vfat /boot, say) it isn't warned
+/// about.  /efi still is.
 #[test]
 fn unmounted_vfat_boot_warns_only_on_gentoo() {
     let t = gentoo_thinkpad();
@@ -1264,6 +1265,20 @@ fn unmounted_vfat_boot_warns_only_on_gentoo() {
     let fstab = std::fs::read_to_string(t.p("/etc/fstab")).unwrap();
     std::fs::write(t.p("/etc/fstab"), fstab.replace(" /efi ", " /boot ")).unwrap();
     std::fs::remove_file(t.p("/etc/gentoo-release")).unwrap();
+    // A BIOS machine's disk: an MBR, and no ESP by its types.
+    let mut img = std::fs::read(t.p("/dev/nvme0n1")).unwrap();
+    let last = img.len() - 512;
+    img[..1024].fill(0);
+    img[last..].fill(0);
+    let table = [
+        (0x0c, 2048, 71680),
+        (0x82, 73728, 8192),
+        (0x8e, 81920, 8192),
+    ];
+    for (i, (ptype, start, sectors)) in table.into_iter().enumerate() {
+        mbr_entry(&mut img[..512], i, 0, ptype, start, sectors);
+    }
+    t.file("/dev/nvme0n1", &img);
     let warned = |t: &Tree, at: &str| {
         arr(&run(t, true, FakeRunner::default()), &["warnings"])
             .iter()
@@ -1271,6 +1286,12 @@ fn unmounted_vfat_boot_warns_only_on_gentoo() {
             .any(|w| w.starts_with(&format!("fstab mounts a vfat {at} ")))
     };
     assert!(!warned(&t, "/boot"));
-    std::fs::write(t.p("/etc/fstab"), &fstab).unwrap();
-    assert!(warned(&t, "/efi"));
+    for on in ["/efi", "/efi/"] {
+        std::fs::write(
+            t.p("/etc/fstab"),
+            fstab.replace(" /efi ", &format!(" {on} ")),
+        )
+        .unwrap();
+        assert!(warned(&t, "/efi"), "{on}");
+    }
 }

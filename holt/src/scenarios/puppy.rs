@@ -252,6 +252,18 @@ fn puppy_live_pupmode_12() {
     }
 }
 
+/// The shim put back on the ESP, as a dump without it said to: the next
+/// dump reads the ESP through its own node, as it is now, not through the
+/// whole disk's, whose cache (vda here) the mounted ext4 has kept.
+#[test]
+fn puppy_live_reads_the_esp_as_it_is_now() {
+    let t = live_tree_on(12, false, &disk_with(false, false));
+    t.file("/dev/vda1", esp(SAVE_UUID, true));
+    let (v, refused) = live_run(&t);
+    assert_eq!(refused, None, "{}", pp(&v).pretty());
+    assert_eq!(pp(&v).at(&["esp", "shim"]), Some(&Value::Bool(true)));
+}
+
 /// PUPMODE 13 and 5 refused live, each saying why; a third partition on
 /// the disk refused as a layout this module doesn't restore.
 #[test]

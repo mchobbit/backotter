@@ -9,7 +9,7 @@
 # commit).  call: Rust statements over `data: Vec<u8>` (the input), `rest: &[u8]` (after its
 # first byte), `t: String` (rest as text) and `s: String` (data as text); a panic or a failed
 # assert is the finding.  A target or arm with no row: the fixture alone is its regression test.
-json	-	pub	let _ = bko_holt::json::parse(&s);
+json	-	pub	if let Ok(v) = bko_holt::json::parse(&s) { for out in [v.compact(), v.pretty()] { assert_eq!(bko_holt::json::parse(&out).as_ref(), Ok(&v), "printed {out:?}"); } }
 text_secrets	0/4	pub	for (nl, c) in [(true, bko_rescue::text::Clean::text(&t, usize::MAX)), (false, bko_rescue::text::Clean::line(&t, usize::MAX))] { let v = c.as_str(); assert!(!v.chars().any(|ch| (ch.is_control() && !(nl && ch == '\n')) || ch == '\u{1b}' || ch == '\u{7f}'), "Clean kept a control character: {v:?}"); }
 repo_restore	0/4	pub	let _ = bko_rescue::app::repo::config_id(rest);
 repo_restore	1/4	pub	let _ = bko_rescue::app::repo::snapshots(rest);

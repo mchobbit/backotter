@@ -1,0 +1,2 @@
+autoboot_delay="10"
+# (Room for the test copy's serial console: see img_pair.py)

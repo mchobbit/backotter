@@ -1313,9 +1313,9 @@ excused for centos):
   console shows GDM, points here.
 - **The swap's crypttab line** in the remade initramfs (above): fsmeta and
   judge don't see it. `initramfs-compare.sh` does (next section).
-- **SELinux:** ht1.sh's SELinux note covers `rocky*` and `fedora*` only,
-  so `centos` gets none. The build checks enforcing and no AVC on the
-  source.
+- **SELinux:** ht1.sh's SELinux check, which FAILs `rocky*`, `fedora*` and
+  others, doesn't name `centos*`, so `centos` gets none. The build
+  checks enforcing and no AVC on the source.
 - **kdump's image** (`initramfs-…kdump.img`) is rebuilt by kdumpctl at the
   restored boot, after fsmeta.
 

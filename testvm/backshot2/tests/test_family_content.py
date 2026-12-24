@@ -289,12 +289,12 @@ class TestRecipes(unittest.TestCase):
 
 
 class TestSmoke(unittest.TestCase):
-    """The smoke's cases (test_families.TestSmoke), with what each plants:
+    """The smoke's cases (test_family_smoke.TestSmoke), with what each plants:
     most draw content where there's a recipe, and rule 1, given the planted
     share (generate.planted_of), refuses none of them."""
 
     def test_rule1_with_what_is_planted(self):
-        for g in K.linux_guests():
+        for g in K.shared(K.linux_guests()):
             d = K.dump(g)
             h = F.hooks(g, d)
             cs = K.cases(g)

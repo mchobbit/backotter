@@ -17,7 +17,10 @@ Usage: sudo fs_roundtrip.py FSTYPE [--onto FSTYPE2] [TOOL ...]
          TOOL:   restic-bko rustic-bko restic-to-rustic rustic-to-restic (default: all)
 
 Besides torture.sh's files, the source gets a few more for BackOtter's own
-rules (extras(), below).  Per tool it checks:
+rules (extras(), below).  Each archiver backs it up once, into a repository
+of its own that nothing else adds to, and a crossed TOOL restores the
+other's: restic-to-rustic is restic-bko's backup, restored by rustic-bko.
+Per TOOL it checks:
   - the restored tree against the source (fsmeta.py compare);
   - that the backup left the source's atimes alone: the source is mounted
     strictatime during the backup, read only otherwise;
@@ -35,12 +38,13 @@ destination's block size B, "over" if more; a failure if more than the
 source's plus a block per blob).  With $BKO_OLD_RESTIC (an earlier
 restic-bko), SPEC3 2's snapshot identity: in a copy of restic-bko's
 repository, the source backed up again with it and with rustic-bko gives
-every file restic-bko's content blob IDs ("identity").  Sockets: both
-tools skip them (restic always has, rustic since rustic_core 1a2a4a4), so
-torture.sh's socket must be "missing" after every restore, with no socket
-node in any snapshot, nothing said about it at backup or restore, and the
-first restore's exit 0 (results.json "sockets", SPEC3 1); a source without
-one (torture.sh made none) fails that check too.
+every file restic-bko's content blob IDs ("identity"); with none for it,
+rustic-bko's alone are compared.  Sockets: both tools skip them (restic
+always has, rustic since rustic_core 1a2a4a4), so torture.sh's socket must
+be "missing" after every restore, with no socket node in any snapshot,
+nothing said about it at backup or restore, and the first restore's exit 0
+(results.json "sockets", SPEC3 1); a source without one (torture.sh made
+none) fails that check too.
 
 restic-bko and rustic-bko are found as compare.py finds them ($RESTIC_BKO,
 $RUSTIC_BKO).  Results go to ~/backotter-work/fs-roundtrip/RUN/, where RUN is
@@ -69,6 +73,7 @@ results.json too, and exit status 0.
 from __future__ import annotations
 
 import fcntl
+import hashlib
 import json
 import os
 import re
@@ -77,6 +82,7 @@ import shutil
 import signal
 import subprocess
 import sys
+from collections.abc import Callable
 from pathlib import Path
 
 sys.path.insert(0, str(Path(__file__).resolve().parent))
@@ -353,9 +359,14 @@ def env() -> dict:
     return dict(os.environ, RESTIC_PASSWORD=compare.PASSWORD, RUSTIC_PASSWORD=compare.PASSWORD)
 
 
+def archiver(tool: str) -> str:
+    """The archiver whose backup the direction tool restores."""
+    return compare.CROSS.get(tool, (tool, tool))[0]
+
+
 def restore(tool: str, work: Path) -> dict:
     """compare.restore()'s commands, keeping what the tool says."""
-    repo = str(work / tool)
+    repo = str(work / archiver(tool))
     restorer = compare.CROSS.get(tool, (tool, tool))[1]
     if restorer == "restic-bko":
         cmd = [compare.restic_exe(restorer), "-r", repo, "restore", f"latest:{SRC}", "--target", str(DST)]
@@ -419,21 +430,56 @@ def reset_atimes(before: dict, paths: list[str]) -> None:
             print(f"  can't reset atime of {rel}: {ex}")
 
 
-def snapshot_nodes(repo: Path, contents: dict[str, list[str]] | None = None,
-                   tree: str = "") -> dict[str, dict]:
-    """Every node of the latest snapshot (or of the snapshot whose tree is
-    tree; read with restic-bko, whichever tool wrote it), without content and
-    subtree ids, which differ per repo; contents, if given, gets each file's
-    content blob IDs."""
+def tree_reader(repo: Path) -> Callable[[str], dict]:
+    """A function giving the tree with an ID in repo, its JSON as the tool
+    that wrote it wrote it.  Every restic start derives the key again (init
+    tunes that to half a second), and torture.sh's tree has some 60
+    directories: so rustic-bko reads them, given the master key, which takes
+    one restic start (as rt-common.sh's rt_nodes does).  A blob's ID is the
+    SHA-256 of its bytes: what rustic-bko prints is used only if it has the
+    ID, so it is what restic's "cat blob" prints.  Else restic reads that
+    tree and the rest, a start each, and a line says so."""
     restic = compare.restic_exe("restic-bko")
+    try:
+        rustic = shutil.which(compare.rustic_exe())
+    except SystemExit:  # none here: a run of restic-bko alone
+        rustic = None
+    key_env = env()
+    if rustic:
+        key_env["RUSTIC_KEY"] = run([restic, "-r", str(repo), "cat", "masterkey"], quiet=True, env=env()).stdout
+
+    def read(tree: str) -> dict:
+        nonlocal rustic
+        if rustic:
+            r = subprocess.run([rustic, "-r", str(repo), "--no-progress", "--no-cache", "cat", "tree-blob", tree],
+                               capture_output=True, env=key_env)
+            blob = r.stdout[:-1]  # the newline it ends its output with
+            if hashlib.sha256(blob).hexdigest() == tree:
+                return json.loads(blob)
+            said = " ".join(r.stderr.decode(errors="replace").split())[-300:]
+            print(f"  {repo.name}: rustic-bko didn't give tree {tree} (exit {r.returncode}: {said}): "
+                  "restic-bko reads the trees", flush=True)
+            rustic = None
+        return json.loads(run([restic, "-r", str(repo), "cat", "blob", tree], quiet=True, env=env()).stdout)
+
+    return read
+
+
+def snapshot_nodes(repo: Path, contents: dict[str, list[str]] | None = None,
+                   tree: str = "", read: Callable[[str], dict] | None = None) -> dict[str, dict]:
+    """Every node of the latest snapshot (or of the snapshot whose tree is
+    tree), without content and subtree ids, which differ per repo; contents,
+    if given, gets each file's content blob IDs.  read: repo's tree_reader(),
+    if there is one already."""
+    restic = compare.restic_exe("restic-bko")
+    read = read or tree_reader(repo)
     if not tree:
         tree = json.loads(run([restic, "-r", str(repo), "snapshots", "--json", "latest"], quiet=True,
                               env=env()).stdout)[0]["tree"]
     nodes: dict[str, dict] = {}
 
     def walk(tree: str, prefix: str) -> None:
-        t = json.loads(run([restic, "-r", str(repo), "cat", "blob", tree], quiet=True, env=env()).stdout)
-        for n in t.get("nodes") or []:
+        for n in read(tree).get("nodes") or []:
             path = f"{prefix}/{n['name']}" if prefix else n["name"]
             sub = n.pop("subtree", None)
             content = n.pop("content", None)
@@ -493,14 +539,15 @@ def sparse_blocks(before: dict, after: dict, marked: dict[str, list[str]], maps:
     return res
 
 
-def identity(work: Path, old_restic: str) -> dict:
+def identity(work: Path, old_restic: str | None) -> dict:
     """SPEC3 2: a file with holes read by its data extents gives the chunker
     the bytes plain reading gives.  In a copy of restic-bko's repository
     (one chunker polynomial), SRC backed up again with old_restic (a
-    restic-bko from before, reading every byte) and with rustic-bko (whose
-    chunker cuts where restic's does, rustic_core 9f88530): every file's
-    content blob IDs must be those of restic-bko's own backup.  An old
-    rustic-bko isn't a reference: its chunker cut elsewhere."""
+    restic-bko from before, reading every byte; None: there is none) and
+    with rustic-bko (whose chunker cuts where restic's does, rustic_core
+    9f88530): every file's content blob IDs must be those of restic-bko's
+    own backup.  An old rustic-bko isn't a reference: its chunker cut
+    elsewhere."""
     repo = work / "identity"
     shutil.rmtree(repo, ignore_errors=True)
     shutil.copytree(work / "restic-bko", repo)
@@ -508,9 +555,12 @@ def identity(work: Path, old_restic: str) -> dict:
     res: dict = {"old_restic": old_restic, "failures": []}
     # old_restic as it is (its own defaults: it may predate --with-atime);
     # rustic-bko with BackOtter's --set-atime yes, as compare.backup().
-    for tag, cmd in (("bko-old", [old_restic, "-r", str(repo), "backup", "-q", "--force"]),
-                     ("bko-rustic", [compare.rustic_exe(), "-r", str(repo), "--no-progress", "--no-cache",
-                                     "backup", "--set-atime", "yes", "--force"])):
+    again = {"bko-old": [old_restic, "-r", str(repo), "backup", "-q", "--force"],
+             "bko-rustic": [compare.rustic_exe(), "-r", str(repo), "--no-progress", "--no-cache",
+                            "backup", "--set-atime", "yes", "--force"]}
+    if not old_restic:
+        del again["bko-old"]
+    for tag, cmd in again.items():
         r = run(cmd + ["--tag", tag, str(SRC)], check=False, env=env())
         res[f"{tag} exit"] = r.returncode
         if r.returncode:
@@ -518,16 +568,17 @@ def identity(work: Path, old_restic: str) -> dict:
     snaps = json.loads(run([restic, "-r", str(repo), "snapshots", "--json"], quiet=True, env=env()).stdout)
     trees = {(s.get("tags") or ["new"])[0]: s["tree"] for s in snaps}
     contents: dict[str, dict[str, list[str]]] = {}
-    for tag in ("new", "bko-old", "bko-rustic"):
+    read = tree_reader(repo)
+    for tag in ("new", *again):
         if tag in trees:
             contents[tag] = {}
-            snapshot_nodes(repo, contents[tag], trees[tag])
+            snapshot_nodes(repo, contents[tag], trees[tag], read)
         else:
             res["failures"].append(f"no {tag} snapshot")
     new = contents.get("new", {})
     res["files"] = len(new)
     res["blobs"] = sum(map(len, new.values()))
-    for tag in ("bko-old", "bko-rustic"):
+    for tag in again:
         other = contents.get(tag, {})
         for p in sorted(new.keys() | other.keys()):
             if new.get(p) != other.get(p):
@@ -668,29 +719,36 @@ def main() -> int:
                 print(f"  no data map of {p}: {ex}")
     results = {"fs": fs, "onto": onto, "torture_skipped": skipped, "tools": {}}
     reset: set[str] = set()  # the paths whose atimes were put back
+    # What each archiver's backup said and changed: one backup each, in a
+    # repository of its own, which the crossed direction restores too (a
+    # restore leaves it as it was).
+    backups: dict[str, dict] = {}
     try:
         for tool in tools:
-            print(f"== {fs}: {tool}", flush=True)
-            res = results["tools"][tool] = {}
-            # The backup, on a source that records every read in its atimes.
-            remount(SRC, "rw", "strictatime")
-            try:
-                res["backup_messages"] = backup(tool, work)
-            finally:
-                remount(SRC, "ro")
-            run(fsmeta + ["record", str(SRC), f"src-after-{tool}.json"])
-            changed = full_diff("before.json", f"src-after-{tool}.json")
-            res["source_changed_by_backup"] = {k: v[:8] for k, v in changed.items()}
-            if changed:
-                remount(SRC, "rw")
-                paths = {p for v in changed.values() for p in v if p in before}
-                # Every name of a hard-linked file: putting its atime back
-                # changes the inode's ctime, which the snapshot comparison
-                # must then skip under each of its names.
-                paths |= {q for p in list(paths) for q in before[p].get("links", [])}
-                reset_atimes(before, sorted(paths))
-                reset |= paths
-                remount(SRC, "ro")
+            by = archiver(tool)
+            print(f"== {fs}: {tool}" + (f" ({by}'s backup)" if by in backups else ""), flush=True)
+            if by not in backups:
+                # The backup, on a source that records every read in its atimes.
+                remount(SRC, "rw", "strictatime")
+                try:
+                    said = backup(by, work)
+                finally:
+                    remount(SRC, "ro")
+                run(fsmeta + ["record", str(SRC), f"src-after-{by}.json"])
+                changed = full_diff("before.json", f"src-after-{by}.json")
+                backups[by] = {"backup_messages": said,
+                               "source_changed_by_backup": {k: v[:8] for k, v in changed.items()}}
+                if changed:
+                    remount(SRC, "rw")
+                    paths = {p for v in changed.values() for p in v if p in before}
+                    # Every name of a hard-linked file: putting its atime back
+                    # changes the inode's ctime, which the snapshot comparison
+                    # must then skip under each of its names.
+                    paths |= {q for p in list(paths) for q in before[p].get("links", [])}
+                    reset_atimes(before, sorted(paths))
+                    reset |= paths
+                    remount(SRC, "ro")
+            res = results["tools"][tool] = dict(backups[by])
 
             make_fs(onto, dst_img, DST)
             try:
@@ -728,10 +786,11 @@ def main() -> int:
             finally:
                 unmount(DST)
                 dst_img.unlink(missing_ok=True)
-        # SPEC3 2, with $BKO_OLD_RESTIC (an earlier restic-bko).
-        if os.environ.get("BKO_OLD_RESTIC") and (work / "restic-bko").is_dir() and "restic-bko" in tools:
+        # SPEC3 2, with $BKO_OLD_RESTIC (an earlier restic-bko, or none).
+        old_restic = os.environ.get("BKO_OLD_RESTIC")
+        if old_restic and (work / "restic-bko").is_dir() and "restic-bko" in tools:
             print(f"== {fs}: snapshot identity (SPEC3 2)", flush=True)
-            results["identity"] = identity(work, os.environ["BKO_OLD_RESTIC"])
+            results["identity"] = identity(work, None if old_restic == "none" else old_restic)
     finally:
         unmount(SRC)
         src_img.unlink(missing_ok=True)
@@ -739,8 +798,10 @@ def main() -> int:
     # Sockets are skipped: none in any snapshot, none restored, nothing said,
     # the first restore's exit 0 (those over a tree may fail for reasons of
     # their own: an immutable file in the way).  Each snapshot read once.
-    contents: dict[str, dict[str, list[str]]] = {t: {} for t in tools}
-    snaps = {t: snapshot_nodes(work / t, contents[t]) for t in tools if (work / t).is_dir()}
+    blobs: dict[str, dict[str, list[str]]] = {by: {} for by in backups}
+    trees = {by: snapshot_nodes(work / by, blobs[by]) for by in backups}
+    contents = {t: blobs[archiver(t)] for t in tools}
+    snaps = {t: trees[archiver(t)] for t in tools}
     socks = {"source": sockets("before.json"), "failures": []}
     if not socks["source"]:
         socks["failures"].append("no socket in the source (torture.sh made none)")
@@ -840,7 +901,9 @@ def main() -> int:
     print("snapshot identity (SPEC3 2): " + (
         "not run (BKO_OLD_RESTIC unset)" if idn is None else
         f"{'as expected' if not idn['failures'] else 'NOT AS EXPECTED'}; {idn.get('files')} files, "
-        f"{idn.get('blobs')} blobs: old restic-bko ({idn['old_restic']}) and rustic-bko give restic-bko's"
+        f"{idn.get('blobs')} blobs: " + (f"old restic-bko ({idn['old_restic']}) and rustic-bko give"
+                                         if idn["old_restic"] else "rustic-bko gives (no old restic-bko)")
+        + " restic-bko's"
         + "".join(f"; {m}" for m in idn["failures"][:12])))
     nd = results.get("snapshot_node_diff (restic-bko vs rustic-bko)")
     if nd is not None:

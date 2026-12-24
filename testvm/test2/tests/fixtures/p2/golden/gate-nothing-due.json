@@ -4,7 +4,7 @@
    "cell": "gate:bin:abi",
    "differ": [],
    "est": {
-    "gb": 0.0,
+    "gb": 0.5,
     "gm": 1.0,
     "src": "history:1",
     "wall_s": 100
@@ -33,7 +33,7 @@
    "cell": "gate:bin:static",
    "differ": [],
    "est": {
-    "gb": 0.0,
+    "gb": 0.5,
     "gm": 1.0,
     "src": "history:1",
     "wall_s": 100
@@ -62,7 +62,7 @@
    "cell": "gate:bin:version",
    "differ": [],
    "est": {
-    "gb": 0.0,
+    "gb": 0.5,
     "gm": 1.0,
     "src": "history:1",
     "wall_s": 100
@@ -91,7 +91,7 @@
    "cell": "gate:fork-root:restic",
    "differ": [],
    "est": {
-    "gb": 0.0,
+    "gb": 0.5,
     "gm": 1.0,
     "src": "history:1",
     "wall_s": 100
@@ -207,21 +207,21 @@
    "cell": "gate:holt",
    "differ": [],
    "est": {
-    "gb": 0.0,
+    "gb": 0.5,
     "gm": 1.0,
     "src": "history:1",
     "wall_s": 100
    },
    "host": "chopin",
-   "key": "900930961f84bb6ab1727be6c8efb112593e081928987203f453151eaa1c366d",
+   "key": "f17ef90c95158cc82964f48dbca119ff8a52ba04fa7e23c72ba3d2c9edc54728",
    "keys": {
-    "chopin": "900930961f84bb6ab1727be6c8efb112593e081928987203f453151eaa1c366d"
+    "chopin": "f17ef90c95158cc82964f48dbca119ff8a52ba04fa7e23c72ba3d2c9edc54728"
    },
    "klass": null,
    "last_pass": {
     "host": "chopin",
     "id": "chopin-20261107T000008Z-00000008",
-    "key": "900930961f84bb6ab1727be6c8efb112593e081928987203f453151eaa1c366d",
+    "key": "f17ef90c95158cc82964f48dbca119ff8a52ba04fa7e23c72ba3d2c9edc54728",
     "t": "2026-11-07T00:00:08Z"
    },
    "part": "fast",
@@ -236,7 +236,7 @@
    "cell": "gate:loop:linux@chopin",
    "differ": [],
    "est": {
-    "gb": 0.05,
+    "gb": 0.5,
     "gm": 1.0,
     "src": "history:1",
     "wall_s": 100
@@ -265,7 +265,7 @@
    "cell": "gate:loop:linux@cinqcent",
    "differ": [],
    "est": {
-    "gb": 0.05,
+    "gb": 0.5,
     "gm": 1.0,
     "src": "history:1",
     "wall_s": 100
@@ -390,7 +390,7 @@
    "cell": "gate:loop:sparse@chopin",
    "differ": [],
    "est": {
-    "gb": 0.05,
+    "gb": 0.5,
     "gm": 1.0,
     "src": "history:1",
     "wall_s": 100
@@ -419,7 +419,7 @@
    "cell": "gate:loop:sparse@cinqcent",
    "differ": [],
    "est": {
-    "gb": 0.05,
+    "gb": 0.5,
     "gm": 1.0,
     "src": "history:1",
     "wall_s": 100
@@ -544,21 +544,21 @@
    "cell": "gate:selftest",
    "differ": [],
    "est": {
-    "gb": 0.0,
+    "gb": 0.5,
     "gm": 1.0,
     "src": "history:1",
     "wall_s": 100
    },
    "host": "mac",
-   "key": "cb89b9fca3b5115402ac6488405bf5b59f47776d92ea506212e486aa60a3fc28",
+   "key": "d3226537f4569d6356e95f95751d068ddee6c64bb43ff52c5112af0de838b5ff",
    "keys": {
-    "mac": "cb89b9fca3b5115402ac6488405bf5b59f47776d92ea506212e486aa60a3fc28"
+    "mac": "d3226537f4569d6356e95f95751d068ddee6c64bb43ff52c5112af0de838b5ff"
    },
    "klass": null,
    "last_pass": {
     "host": "mac",
     "id": "mac-20261107T000013Z-0000000d",
-    "key": "cb89b9fca3b5115402ac6488405bf5b59f47776d92ea506212e486aa60a3fc28",
+    "key": "d3226537f4569d6356e95f95751d068ddee6c64bb43ff52c5112af0de838b5ff",
     "t": "2026-11-07T00:00:13Z"
    },
    "part": "fast",
@@ -579,6 +579,7 @@
    "chopin": "2026-11-08T05:00:00Z",
    "cinqcent": "2026-11-08T05:00:00Z"
   },
+  "fresh": "fresh: 8 of 21 layers have no PASS by a run of their own in 14 days (8 never had one); the oldest is gate:bin:abi's, 1 days ago",
   "ledger_rows": 13,
   "pulled": {
    "chopin": null,
@@ -628,6 +629,7 @@
   "plan": true,
   "prefixes": [],
   "release": false,
+  "rest": false,
   "round": null,
   "stale": false,
   "sweep": false,

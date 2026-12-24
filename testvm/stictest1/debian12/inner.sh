@@ -152,8 +152,10 @@ for t in restic rustic; do
 done
 
 # --- same repository format: node identity, ancestors included -------------
-rt_nodes $RS $W/repo-restic /mnt >$L/nodes.restic 2>$L/nodes.err
-rt_nodes $RS $W/repo-rustic /mnt >$L/nodes.rustic 2>>$L/nodes.err
+nolist=""       # the tools with no listing of their snapshot, or a part of one
+for t in restic rustic; do
+    rt_nodes $RS $W/repo-$t /mnt >$L/nodes.$t && [ -s $L/nodes.$t ] || nolist="$nolist $t"
+done 2>$L/nodes.err
 if [ -s $L/nodes.restic ] && rt_node_diff $L/nodes.restic $L/nodes.rustic >$L/nodes.diff 2>&1; then
     res PASS "Same repository format: snapshots node-identical" "$(wc -l <$L/nodes.restic) nodes from /mnt down"
 else
@@ -214,9 +216,11 @@ done
 # --- sockets ------------------------------------------------------------------
 sk=0; for d in restic-restic rustic-rustic restic-rustic rustic-restic; do
     [ -e $M/$d$M/src/anc/data/root/bko-torture/socket ] && sk=$((sk+1)); done
-nsock=$(grep -c 'type=socket' $L/nodes.restic $L/nodes.rustic | awk -F: '{s+=$2} END {print s+0}')
-[ $sk = 0 ] && [ $nsock = 0 ] && res PASS "Sockets skipped by both tools" "no socket node, none restored" ||
-    res FAIL "Sockets skipped by both tools" "$sk restored, $nsock nodes"
+nsock=$(cat $L/nodes.restic $L/nodes.rustic | grep -c 'type="socket"')
+if [ ! -S $M/src/anc/data/root/bko-torture/socket ]; then res FAIL "Sockets skipped by both tools" "no socket in the source (see torture.err)"
+elif [ -n "$nolist" ]; then res FAIL "Sockets skipped by both tools" "no whole listing of the snapshot by:$nolist (see nodes.err)"
+elif [ $sk = 0 ] && [ $nsock = 0 ]; then res PASS "Sockets skipped by both tools" "no socket node, none restored"
+else res FAIL "Sockets skipped by both tools" "$sk restored, $nsock nodes"; fi
 
 # --- one non-root run (uid 4321 backs up its own tree and restores it) -------
 mkext4 nonroot

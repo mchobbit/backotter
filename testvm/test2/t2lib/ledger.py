@@ -9,17 +9,19 @@ pull.json the pulls' state and wear-HOST.json the wear join's cache.
 
 A row is one canonical JSON object (keys sorted, no spaces, ASCII) and a
 newline, at most 64 KiB.  Writing (Ledger.append):
-  1. open O_RDWR|O_APPEND|O_CREAT (read access: for the last byte), flock
-     LOCK_EX (retried for 30 s, else LockTimeout), read the last byte;
+  1. open O_RDWR|O_APPEND|O_CREAT (read access: for the origins and the last
+     byte), flock LOCK_EX (retried for 30 s, else LockTimeout), read the file
+     once for the batch's origins, and its last byte;
   2. a non-empty file not ending in a newline has a killed writer's torn
      line: the write starts with a newline (when that line is a whole row
      that lost only its newline, its origin counts: see below);
-  3. the row and its newline in one os.write (looped on a short write),
-     fsync, unlock.
+  3. the batch's new rows, each with its newline, in one os.write (looped on
+     a short write), fsync, unlock.
 A row whose origin is already in the file (a valid row) is not appended
 again: its old id comes back.  A reader skips, and counts, a line that isn't
 valid JSON, lacks v or id, or whose c doesn't match; a torn last line with no
-newline is skipped silently.
+newline is skipped silently.  view() leaves out BackShot2's rows, 19 in 20 of
+them all, which no planner reads: ask for them (bs2=True).
 
 A writer running as root creates missing directories (0755) and the file
 (0644) with owner SUDO_UID:SUDO_GID when those are set, else the owner of
@@ -33,6 +35,7 @@ meta) before it is written.
 
 import errno
 import fcntl
+import hashlib
 import json
 import os
 import random
@@ -48,6 +51,9 @@ MAX_LINE = 65536
 LOCK_WAIT = 30.0
 REASONS_MAX, TEXT_MAX = 20, 200
 WEAR_WINDOW = (60, 900)   # R26: a jobs.log line counts for a row when it ends in [start - 60 s, t + 900 s]
+
+BS2_LINE = re.compile(rb'\{"attempt":\d+,"c":"[0-9a-f]{16}","cell":"bs2:')   # how a BackShot2 row's line begins
+JSON_STR = re.compile(rb'"[^"\\]*(?:\\.[^"\\]*)*"')
 
 ID_RE = re.compile(r"[A-Za-z0-9][A-Za-z0-9.-]*-\d{8}T\d{6}Z-[0-9a-f]{8}\Z")
 COMMIT_RE = re.compile(r"[0-9a-f]{7,40}\Z")
@@ -290,7 +296,7 @@ def validate(row, check_c=True):
     if row["planned_key"] is not None and not HEX64.match(row["planned_key"]):
         err.append("planned_key: not 64 hex")
     elif row["valid"] and row["planned_key"] is not None and row["planned_key"] != row["key"]:
-        made = (row.get("extra") or {}).get("made")   # inputs its check made itself, absent when planned
+        made = (row.get("extra") or {}).get("made")   # inputs absent when planned, made by its check or built since
         if not (isinstance(made, list) and made and all(isinstance(n, str) for n in made)
                 and keys.key_absent(row["cell"], inputs, made) == row["planned_key"]):
             err.append("valid: true, but the key isn't planned_key (such a row is valid: false)")
@@ -442,15 +448,18 @@ def parse_line(b):
     return r
 
 
-def find_origin(fd, size, origin, chunk=8 << 20):
-    """The id of the valid row with ORIGIN in the first SIZE bytes of FD, or None.
-    It reads in chunks with pread (an mmap of a writable fd costs ~3 ms on macOS),
-    and only whole lines count: a torn tail never matches."""
-    if size <= 0:
-        return None
-    needle = b'"origin":' + json.dumps(origin, ensure_ascii=True).encode("ascii")
-    pos, carry = 0, b""
-    while pos < size:
+def find_origins(fd, size, origins, chunk=8 << 20):
+    """{origin: the id of its first valid row} for those of ORIGINS that have one in the first
+    SIZE bytes of FD, read once however many they are.  It reads in chunks with pread (an mmap
+    of a writable fd costs ~3 ms on macOS), and only whole lines count: a torn tail never
+    matches."""
+    want = {json.dumps(o, ensure_ascii=True).encode("ascii"): o for o in origins}
+    if not want:
+        return {}
+    key = b'"origin":'
+    needle = key + (next(iter(want)) if len(want) == 1 else b'"')   # (one alone is found quicker by its own text)
+    have, pos, carry = {}, 0, b""
+    while pos < size and len(have) < len(want):
         b = os.pread(fd, min(chunk, size - pos), pos)
         if not b:
             break
@@ -463,13 +472,14 @@ def find_origin(fd, size, origin, chunk=8 << 20):
         whole, carry = buf[:nl + 1], buf[nl + 1:]
         i = whole.find(needle)
         while i >= 0:
-            s = whole.rfind(b"\n", 0, i) + 1
-            e = whole.find(b"\n", i)
-            r = parse_line(whole[s:e])
-            if r is not None and r.get("origin") == origin:
-                return r["id"]
-            i = whole.find(needle, e + 1)
-    return None
+            m = JSON_STR.match(whole, i + len(key))
+            o = want.get(m.group()) if m else None
+            if o is not None and o not in have:
+                r = parse_line(whole[whole.rfind(b"\n", 0, i) + 1:whole.find(b"\n", i)])
+                if r is not None and r.get("origin") == o:
+                    have[o] = r["id"]
+            i = whole.find(needle, i + len(needle))
+    return have
 
 
 def _torn_row(fd, size, chunk=1 << 16):
@@ -498,41 +508,33 @@ class Ledger:
         return self.append_rows([row])[0]
 
     def append_rows(self, rows):
-        """Append ROWS under one lock: [(id, appended)] in order."""
+        """Append ROWS under one lock, the file read and written once: [(id, appended)] in order."""
         rows = [check(r) for r in rows]
         lines = [encode(r) for r in rows]
         fd = open_for_append(self.path)
-        out = []
+        out, new = [], []
         try:
             _lock(fd, self.lock_wait)
             try:
-                written = {}
+                size = os.fstat(fd).st_size
+                have = find_origins(fd, size, {r["origin"] for r in rows})
+                if size > 0 and os.pread(fd, 1, size - 1) != b"\n":
+                    # A killed writer's torn line ends here.  The newline makes it a
+                    # whole line: when it is a whole row (it lost only its newline),
+                    # its origin counts as present.
+                    new.append(b"\n")
+                    tr = _torn_row(fd, size)
+                    if tr is not None:
+                        have.setdefault(tr.get("origin"), tr["id"])
                 for r, line in zip(rows, lines):
-                    if r["origin"] in written:
-                        out.append((written[r["origin"]], False))
-                        continue
-                    size = os.fstat(fd).st_size
-                    old = find_origin(fd, size, r["origin"])
-                    if old is not None:
-                        out.append((old, False))
-                        continue
-                    data = line
-                    if size > 0 and os.pread(fd, 1, size - 1) != b"\n":
-                        # A killed writer's torn line ends here.  The newline makes it a
-                        # whole line: when it is a whole row (it lost only its newline),
-                        # its origin counts as present.
-                        tr = _torn_row(fd, size)
-                        if tr is not None and tr.get("origin") == r["origin"]:
-                            _write_all(fd, b"\n")   # it is that origin's row: finish its line
-                            os.fsync(fd)
-                            written[r["origin"]] = tr["id"]
-                            out.append((tr["id"], False))
-                            continue
-                        data = b"\n" + line
-                    _write_all(fd, data)
+                    old = have.get(r["origin"])
+                    if old is None:
+                        have[r["origin"]] = r["id"]
+                        new.append(line)
+                    out.append((old or r["id"], old is None))
+                if new:
+                    _write_all(fd, b"".join(new))
                     os.fsync(fd)
-                    written[r["origin"]] = r["id"]
-                    out.append((r["id"], True))
             finally:
                 fcntl.flock(fd, fcntl.LOCK_UN)
         finally:
@@ -580,6 +582,35 @@ def read(path):
             return parse(f.read())
     except FileNotFoundError:
         return Read([], 0, False, 0)
+
+
+_parsed = {}   # {sha256 of a line: its row}, of the lines read_without_bs2() has parsed in this process
+
+
+def read_without_bs2(path):
+    """read() without BackShot2's rows.  A line that begins as theirs do is passed over unparsed
+    (so a bad one isn't counted); one written another way goes by its family.  A line this
+    process has parsed before isn't parsed again, whatever became of its file since: the text
+    is the key.  The dicts are the caller's own, but what they hold is shared: don't change it."""
+    rows, bad, torn, size = [], 0, False, 0
+    try:
+        with open(path, "rb") as f:
+            for ln in f:
+                if not ln.endswith(b"\n"):   # the last line (what a writer adds to it now is no line)
+                    torn = True
+                    break
+                if ln.strip() and not (BS2_LINE.match(ln) and ln.endswith(b"}\n")):
+                    k = hashlib.sha256(ln).digest()
+                    r = _parsed.get(k) or parse_line(ln)
+                    if r is None:
+                        bad += 1
+                    elif r.get("family") != "bs2":
+                        _parsed[k] = r
+                        rows.append(dict(r))
+            size = f.tell()
+    except FileNotFoundError:
+        pass
+    return Read(rows, bad, torn, size)
 
 
 def merge(sources):
@@ -659,15 +690,17 @@ class View:
         return sorted(h for h, s in (self.pull or {}).items() if isinstance(s, dict) and not s.get("ok", True))
 
 
-def view(root=None, fill_wear=True):
+def view(root=None, fill_wear=True, bs2=False):
     """The merged view of MAC_ROOT/ledger: mac.jsonl, then the HOST.jsonl
-    mirrors and HOST.lost.jsonl files in name order."""
+    mirrors and HOST.lost.jsonl files in name order.  BackShot2's rows only
+    with BS2 (every line is then parsed anew: 218,000 of the 231,000 rows on
+    2026-12-23 were BackShot2's)."""
     d = ledger_dir(root)
     names = sorted(n for n in os.listdir(d) if n.endswith(".jsonl")) if os.path.isdir(d) else []
     names.sort(key=lambda n: (n != "mac.jsonl", n.endswith(".lost.jsonl"), n))
     sources, bad, files = [], {}, []
     for n in names:
-        rd = read(os.path.join(d, n))
+        rd = (read if bs2 else read_without_bs2)(os.path.join(d, n))
         host = n[:-len(".lost.jsonl")] if n.endswith(".lost.jsonl") else n[:-len(".jsonl")]
         if fill_wear and host != "mac":
             cache = _read_json(os.path.join(d, f"wear-{host}.json"), {}).get("rows", {})
@@ -807,8 +840,9 @@ def pull_one(host, root=None, remote_root=None, timeout=30, now=None):
                         add = [r for r in lost if r["id"] not in known]
                         if add:
                             _write_atomic(lostf, b"".join(encode(r) for r in prior + add))
-            _write_atomic(mirror, new)
-            kept = len(read(lostf).rows)
+            if new != old or not old:   # (nothing new: a mirror of 300 MB isn't written again)
+                _write_atomic(mirror, new)
+            kept = _mirror_bytes(lostf).count(b"\n")   # (its rows: only the lines above write it)
             rec.update(ok=True, t=utc_now(now), mode=h["mode"], size=h["upto"], tail=h["tail"], rows=nrows,
                        bad=nbad, file=h.get("path"), remote_host=h.get("host"), error=None, lost=kept)
             rec.pop("note", None)
@@ -855,7 +889,8 @@ def fill_wear(host, root=None, timeout=30, now=None, jobs_log=None):
     entries are final once its window has closed (t + 900 s) and aren't asked again."""
     from . import hostrun
     d = ledger_dir(root)
-    rows = read(os.path.join(d, f"{host}.jsonl")).rows + read(os.path.join(d, f"{host}.lost.jsonl")).rows
+    rows = [r for n in (f"{host}.jsonl", f"{host}.lost.jsonl")   # (BackShot2's rows have no wear tags)
+            for r in read_without_bs2(os.path.join(d, n)).rows]
     cpath = os.path.join(d, f"wear-{host}.json")
     cache = _read_json(cpath, {})
     ent = cache.setdefault("rows", {})

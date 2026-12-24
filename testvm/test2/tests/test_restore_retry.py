@@ -73,6 +73,11 @@ problems = list(d["other_problems"])
 blank = not d["table"] and not d["holds"]
 if d["kept"] and remakes and not blank and not partition and not d["emptied"]:
     problems.append(open(T + "/refusal").read())
+# Another backup's copy is never copied over.  A closed array doesn't show it: load says so
+# when the restore stage's turn comes.
+another = open(T + "/another").read() if d["another"] and d["holds"] and "restore" in todo and not partition else ""
+if another and not d["array"]:
+    problems.append(another)
 if "--json" in a:
     assert not only and not through, a
     print(json.dumps({"format": "bko-holt-plan", "disks": [
@@ -100,7 +105,7 @@ rc = 0
 os.makedirs(T + "/holt-run/log", exist_ok=True)
 log = open(T + "/holt-run/log/load.log", "a")
 for s in todo:
-    if through and (s == "partition" and not partition or s == "restore" and d["holds"] == "a whole restore"):
+    if through and (s == "partition" and not partition or s == "restore" and d["holds"] == "a whole restore" and not another):
         print("# ---- %s: done already" % s)
     else:
         print("# ---- %s ----" % s)
@@ -109,13 +114,17 @@ for s in todo:
             log.write("wipefs --all /dev/vdb\ndd if=/dev/zero of=/dev/vdb bs=1M count=4 conv=fsync\n")
     if s == "partition" and partition:
         assert not d["open"] and not d["mounted"], "the disk is busy"
-        d.update(table=True, recorded=True, holds="", emptied=d["kept"])
+        d.update(table=True, recorded=True, holds="", another=False, emptied=d["kept"])
     elif s == "assemble" and not d["open"]:
         if d["kept"]:
             assert not d["holds"], "a restore was cleared"
         d.update(open=True, holds="")
     elif s == "mount":
         d.update(mounted=True, emptied=False)
+    elif s == "restore" and another:
+        print("bko-holt load: " + another, file=sys.stderr)
+        rc = 4
+        break
     elif s == "restore" and not d["holds"] == "a whole restore":
         if os.path.exists(T + "/fail-copy"):
             os.unlink(T + "/fail-copy")
@@ -185,6 +194,16 @@ def refusals():
     return out
 
 
+def another_backups():
+    """status.rs's text for a disk that holds another backup's copy, filled in."""
+    text = (LOAD_SRC / "status.rs").read_text()
+    m, = re.findall(r'"(\{src\} -> \{path\}: the copy this session\'s restore began on it is of [^"]*)"', text)
+    for k, v in (("src", "vda"), ("path", "/dev/vdb"), ("of", "3a91f0c2"), ("given", "b70d52e4")):
+        m = m.replace("{%s}" % k, v)
+    assert "{" not in m, m
+    return m
+
+
 @unittest.skipUnless(BASH, "needs bash")
 class Base(unittest.TestCase):
     SHELL = BASH
@@ -201,10 +220,12 @@ class Base(unittest.TestCase):
         (t / "holt.py").write_text(FAKE_HOLT)
         exe(t / "holt" / "bko-holt", f'#!{BASH}\nexec python3 "{t}/holt.py" "$@"\n')
         (t / "refusal").write_text(refusals()[0])
+        (t / "another").write_text(another_backups())
         (t / "run" / "layout.json").write_text("{}")
         (t / "run" / "repo-password").write_text("pw\n")
         self.disk(kept=True, table=True, recorded=False, emptied=False, open=False, mounted=False,
-                  holds="the old system", other_problems=[], partition_plan="wipefs --all /dev/vdb")
+                  holds="the old system", another=False, array=False, other_problems=[],
+                  partition_plan="wipefs --all /dev/vdb")
 
     def disk(self, **kw):
         p = self.t / "disk.json"
@@ -239,9 +260,9 @@ class Stick(Base):
         t, kept = self.t, self.disk()["kept"]
         shutil.rmtree(t / "work")
         (t / "work").mkdir()
-        own = "".join(function(STICK, n) for n in ("say", "run", "targets_text", "kept_refusal", "finish", "src_words",
+        own = "".join(function(STICK, n) for n in ("say", "run", "targets_text", "kept_refusal", "another_refusal", "finish", "src_words", "printable",
                                                      "esp_gone", "esp_words", "espcopy_words", "mkinitfs_words",
-                                                     "accept_empty_confirm"))
+                                                     "accept_empty_confirm", "luks_defaults_confirm"))
         own += re.search(r"^ESPCOPY=.*\n", STICK.read_text(), re.M).group(0)       # as the script starts them
         own += "".join(function(LIB, n) for n in ("step", "die", "confirm_word"))
         return self.bash(f"""set -uo pipefail
@@ -249,7 +270,7 @@ WORK={t}/work LOG={t}/work/run.log BIN={t}/holt STACKSPY={BIN}/bko-stick-stacks 
 STEP=starting RESULT=FAIL REASON= DRY={'yes' if dry else 'no'} ERASING=no LOADED=no REDO=no TO_MENU=no BK_MNT=no OWN_MNT=no PW_OURS=no
 ANY=no BKPART=p4 BKDISK= STICK=sdz MID=m MREL=m HOST=h OS=Deepin SNAP_ID=1 SNAP_WHEN=now SNAP_BYTES=1 SNAPARG=1:/
 PARTIAL_N= HEALED=no BUILT_DEGRADED=no ROOTMETA=no ONLY_DISK=yes REPO=/r PW=/p LAYOUT={t}/run/layout.json
-DEG_LINES=() TOKENS=() KEYSAID=() OTHER=() EXCLUDED=() DISKS=() SRCS=(vda) TARGETS=(vdb) LEAVE_OUT=() ACCEPT=() ACC_WORDS=() nh={2 if kept else 0}
+DEG_LINES=() TOKENS=() KEYSAID=() OTHER=() EXCLUDED=() DISKS=() SRCS=(vda) TARGETS=(vdb) LEAVE_OUT=() ACCEPT=() ACC_WORDS=() LUKSDEF=() nh={2 if kept else 0}
 LOAD=("$BIN/bko-holt" load "$LAYOUT" --map vda=/dev/vdb --erase /dev/vdb --only-disk vdb)
 {own}
 snap_text() {{ :; }}
@@ -315,6 +336,28 @@ trap finish EXIT
         r, load = self.go()
         self.assertEqual((r.returncode, load), (0, self.AGAIN), r.stdout + r.stderr)
 
+    def test_another_backup_is_erased_first(self):
+        """A backup, then another one, in one boot: load won't copy it over the first."""
+        self.disk(kept=False)
+        self.go()
+        self.disk(another=True)
+        r, load = self.go(answer="", dry=True)
+        self.assertEqual((r.returncode, load), (0, [PLAN, PART]), r.stdout + r.stderr)
+        r, load = self.go()
+        self.assertEqual((r.returncode, load), (0, self.AGAIN), r.stdout + r.stderr)
+        self.assertIn(self.EARLIER, r.stdout)
+        self.assertEqual((self.disk()["holds"], self.disk()["another"]), ("a whole restore", False))
+
+    def test_another_backup_that_an_array_gives_back(self):
+        """The plan can't see it: load stops when it has made the array again, before the copy."""
+        self.disk(kept=False, array=True)
+        self.go()
+        self.disk(another=True)
+        r, load = self.go()
+        self.assertEqual((r.returncode, load), (0, [PLAN, RESTORE_W, LET_GO, PART_W, RESTORE_W, CLOSE_W, STATUS]),
+                         r.stdout + r.stderr)
+        self.assertEqual((self.disk()["holds"], self.disk()["another"]), ("a whole restore", False))
+
     def test_any_other_problem_still_refuses(self):
         self.go()
         self.disk(other_problems=["vda3: no key for it"])
@@ -322,6 +365,9 @@ trap finish EXIT
         self.assertEqual((r.returncode, load), (1, [PLAN]), r.stdout + r.stderr)
         self.assertIn("vda3: no key for it", r.stdout)
         self.assertEqual(self.disk()["holds"], "a whole restore")
+        self.disk(kept=False, another=True)
+        r, load = self.go()
+        self.assertEqual((r.returncode, load), (1, [PLAN]), r.stdout + r.stderr)
 
     def test_an_erase_that_names_another_disk_is_refused(self):
         self.go()

@@ -486,8 +486,8 @@ if ((${#fails[@]} == 0)); then
                      passwd -S root | grep -qE "^root (L|LK) "'
         check "no Red Hat registration: no consumer certificate" on root 'test -z "$(ls -A /etc/pki/consumer 2>/dev/null)"'
         check "the passphrase is in no file of /etc, /root, /boot or /var/log" no_leak /etc /root /boot /var/log
-        on root 'ausearch -m AVC,USER_AVC -ts boot -i 2>/dev/null; command -v ausearch >/dev/null || echo "no ausearch"' >"$W/rhel-avc.txt" 2>&1 || true
-        check "no SELinux denial this boot (ausearch; rhel-avc.txt)" test ! -s "$W/rhel-avc.txt"
+        on root 'ausearch --input-logs -m AVC,USER_AVC -ts boot -i 2>&1' >"$W/rhel-avc.txt" 2>&1 || true
+        check "no SELinux denial this boot (ausearch; rhel-avc.txt)" grep -q '<no matches>' "$W/rhel-avc.txt"
         check "tester's password is in no file of /etc, /boot or /var/log" no_leak_pw /etc /boot /var/log
         on root 'grep -rlaF -f /root/tester-password /root' >"$W/rhel-tester-pw-in-root.txt" 2>&1 || true
         cur=$(on root "efibootmgr | sed -n 's/^BootCurrent: //p'" || true)

@@ -38,7 +38,8 @@
 #                 until root's SSH answers with the fixed host key; then the
 #                 boot finished with no failed unit (but mcelog.service where
 #                 mcelog refuses an AMD CPU: no_failed_unit), SELinux enforcing with
-#                 no AVC, the firmware booted \EFI\fedora\shimx64.efi, and
+#                 no AVC (but the image's own: no_denial), the firmware booted
+#                 \EFI\fedora\shimx64.efi, and
 #                 the installer's layout: the ESP vfat 600 MiB ("EFI System
 #                 Partition") at /boot/efi, /boot ext4 2 GiB, / and /home the
 #                 btrfs subvolumes root and home (label ultramarine,
@@ -423,6 +424,20 @@ no_failed_unit() {
     check "no unit failed: $(tr '\n' ' ' <"$f")$excused" test ! -s "$f"
 }
 
+# no_denial FILE: the check that this boot has no denial (FILE: ausearch's
+# output), with three records excused, the image's own at every boot:
+# ultramarine-dgpu-detect.service runs udevadm under NoNewPrivileges, so it
+# can't enter udev_t, and as init_t may not talk to udevd.
+no_denial() {
+    local init='system_u:system_r:init_t:s0' udev='system_u:system_r:udev_t:s0-s0:c0\.c1023' own other
+    own="denied  \\{ nnp_transition \\} for .* comm=\"\\(udevadm\\)\" scontext=$init tcontext=$udev tclass=process2 "
+    own+="|op=security_bounded_transition seresult=denied oldcontext=$init newcontext=$udev"
+    own+="|denied  \\{ connectto \\} for .* comm=\"udevadm\" path=\"/run/udev/io\.systemd\.Udev\" scontext=$init tcontext=$udev "
+    other=$(grep -E '^type=(AVC|USER_AVC|SELINUX_ERR) ' "$1" | grep -vE "$own" | tr '\n' ' ' || true)
+    [[ -n $other ]] || grep -qE '^type=|<no matches>' "$1" || other="no answer from ausearch: $(tr '\n' ' ' <"$1")"
+    check "no AVC, USER_AVC or SELINUX_ERR this boot but ultramarine-dgpu-detect.service's own${other:+: ${other:0:300}}" test -z "$other"
+}
+
 # booted NAME: a later boot's checks (facts in WORK_DIR/NAME-facts.txt).
 booted() {
     local n=$1 cur
@@ -460,13 +475,13 @@ if ((${#fails[@]} == 0)); then
                  grep -E "^GRUB_" /etc/default/grub; btrfs subvolume list /; systemctl get-default; firewall-cmd --list-all;
                  id tester; getent passwd tester; mokutil --sb-state; ls -la /root; readlink /etc/systemd/system/display-manager.service;
                  grep -m 1 "^vendor_id" /proc/cpuinfo; journalctl -b -u mcelog.service --no-pager | tail -n 5' >"$W/ultramarine-facts.txt" 2>&1 || true
-        on root 'ausearch -m AVC,USER_AVC,SELINUX_ERR -ts boot 2>&1' >"$W/ultramarine-avc.txt" || true
+        on root 'ausearch --input-logs -m AVC,USER_AVC,SELINUX_ERR -ts boot 2>&1' >"$W/ultramarine-avc.txt" || true
         check "the boot finished: $(cat "$W/state.txt")" grep -qxE 'running|degraded' "$W/state.txt"
         no_failed_unit "$W/failed.txt"
         check "os-release says Ultramarine 45" sh -c "grep -qx 'ID=ultramarine' '$W/ultramarine-facts.txt' && grep -qx 'VERSION_ID=45' '$W/ultramarine-facts.txt'"
         check "hostname is $HOST" test "$(on root cat /proc/sys/kernel/hostname)" = "$HOST"
         check "getenforce: Enforcing" test "$(on root getenforce)" = Enforcing
-        check "no AVC, USER_AVC or SELINUX_ERR this boot ($(head -c 200 "$W/ultramarine-avc.txt" | tr '\n' ' '))" grep -q '<no matches>' "$W/ultramarine-avc.txt"
+        no_denial "$W/ultramarine-avc.txt"
         check "GPT: p1 the ESP, 600 MiB, \"EFI System Partition\", vfat at /boot/efi; p2 ext4 2 GiB at /boot; p3 LUKS2; three partitions, the first at 1 MiB" \
             on root "d=/dev/$TDEV n=$TDEV$PS; "'test "$(lsblk -dno PTTYPE $d)" = gpt && test "$(lsblk -nro TYPE $d | grep -c part)" = 3 &&
                      test "$(findmnt -nro SOURCE /boot/efi)" = /dev/${n}1 && test "$(lsblk -dno FSTYPE /dev/${n}1)" = vfat &&

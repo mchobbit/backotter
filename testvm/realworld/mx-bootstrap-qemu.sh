@@ -84,6 +84,23 @@
 # 127.0.0.1.  ADD_SSH_KEY=FILE is stick/add-ssh-key.sh, where it isn't
 # ../../stick's.
 #
+# MX_GUEST=NAME, for testvm/make-mx.sh (a rehearsal never sets it), installs
+# the test guest NAME: the rescue boot as above with all its checks, the host
+# name NAME, and a 64 GiB virtio disk (vda, the same serial), the farm's bus.
+# 64 GiB because / gets 27 % and mx-bootstrap.sh wants 16384 MiB for it: that
+# takes a disk of 61 GiB, and of 64 GiB / gets 17349 MiB and /home 46905.
+# QEMU's virtio disk calls itself rotational, on which minstall would leave
+# two options out of crypttab, so the rescue is told that it isn't: the
+# guest's crypttab is the a100's.  Then the mx boot, of the disk alone, on
+# OVMF_CODE_4M.fd (vm-run --no-secure-boot's firmware) and the rescue boot's
+# variable store, which every later boot of the guest is on: its checks as
+# above, and, in bs1-adopt's place, the script MX_GUEST_SETUP=FILE run as
+# root on it (bash -s, its output in WORK_DIR/guest-setup.log).  No mx-drive
+# boot and no bs1-qemu.py, so TOOLS_DIR isn't looked at ("-" will do), nor
+# PORT+1.  Prints INSTALLED in PASS's place; WORK_DIR/keys (id_ed25519,
+# disk-passphrase), WORK_DIR/vars.fd and DISK_DIR/internal.qcow2 are then the
+# guest's.
+#
 # Run it under `cmp-run.sh --reserve 8 10` with WEAR_TAG=mx:rehearse,
 # WORK_DIR /mnt/bko-ram/mx-wt and DISK_DIR=/bkoscratch/mx-wt/rehearse (never
 # /bkoscratch itself), from the ~/backotter-work/mx-wt copy of this branch
@@ -120,6 +137,13 @@ B=/mnt/bs1-backup               # where the stick has the drive, as backshot1's 
 P=$B/backshot1/mx
 KD=$B/backshot1/keys
 R=/run/mx-rehearse              # on the stick: this rehearsal's own files
+GUEST=${MX_GUEST:-}             # a guest's install (above)
+TDEV=/dev/nvme0n1 TP=/dev/nvme0n1p      # the target disk; its partitions, less the number
+if [[ -n $GUEST ]]; then
+    [[ -n ${MX_GUEST_SETUP:-} && -s $MX_GUEST_SETUP ]] ||
+        { echo "mx-bootstrap-qemu: MX_GUEST needs MX_GUEST_SETUP, the guest's setup script" >&2; exit 2; }
+    HOST=$GUEST TDEV=/dev/vda TP=/dev/vda SIZE=68719476736
+fi
 # Typed blind: after GRUB's 5 s, then again for a slow boot (seconds after
 # power-on), until sshd answers.
 TYPE_AT=(30 45 60 80 100 130 160 200 240)
@@ -136,9 +160,14 @@ TABLE='1 2048 524288 C12A7328-F81F-11D2-BA4B-00A0C93EC93B primary
 2 526336 2097152 0FC63DAF-8483-4772-8E79-3D69D8477DE4 primary
 3 2623488 269350912 0FC63DAF-8483-4772-8E79-3D69D8477DE4 primary
 4 271974400 728238080 0FC63DAF-8483-4772-8E79-3D69D8477DE4 primary'
+# By the same rule, on a guest's 64 GiB.
+[[ -z $GUEST ]] || TABLE='1 2048 524288 C12A7328-F81F-11D2-BA4B-00A0C93EC93B primary
+2 526336 2097152 0FC63DAF-8483-4772-8E79-3D69D8477DE4 primary
+3 2623488 35530752 0FC63DAF-8483-4772-8E79-3D69D8477DE4 primary
+4 38154240 96061440 0FC63DAF-8483-4772-8E79-3D69D8477DE4 primary'
 # table_of: sfdisk -d's output on stdin, as TABLE has it.
 table_of() {
-    sed -n 's/^[^ ]*p\([0-9]\) : start= *\([0-9]*\), size= *\([0-9]*\), type=\([0-9A-F-]*\),.* name="\([^"]*\)".*/\1 \2 \3 \4 \5/p'
+    sed -n 's/^[^ ]*[a-z]\([0-9]\) : start= *\([0-9]*\), size= *\([0-9]*\), type=\([0-9A-F-]*\),.* name="\([^"]*\)".*/\1 \2 \3 \4 \5/p'
 }
 # want_fstab ROOT_LUKS BOOT_UUID ESP_UUID HOME_LUKS: minstall's /etc/fstab.
 want_fstab() {
@@ -206,8 +235,8 @@ PID1='[ "$(cat /proc/1/comm)" = init ] && [ "$(readlink /proc/1/exe)" = /usr/lib
 MOUNTED='dev() { readlink -f "$(findmnt -no SOURCE "$1")"; }
 under() { cryptsetup status "luks-$1" | sed -n "s/^ *device: *//p"; }
 [ "$(dev /)" = "$(readlink -f "/dev/mapper/luks-$1")" ] && [ "$(dev /home)" = "$(readlink -f "/dev/mapper/luks-$2")" ] &&
-    [ "$(under "$1") $(under "$2")" = "/dev/nvme0n1p3 /dev/nvme0n1p4" ] &&
-    [ "$(dev /boot) $(dev /boot/efi)" = "/dev/nvme0n1p2 /dev/nvme0n1p1" ] &&
+    [ "$(under "$1") $(under "$2")" = "'"${TP}3 ${TP}4"'" ] &&
+    [ "$(dev /boot) $(dev /boot/efi)" = "'"${TP}2 ${TP}1"'" ] &&
     [ "$(for m in / /home /boot /boot/efi; do findmnt -no FSTYPE "$m"; done | paste -sd " " -)" = "ext4 ext4 ext4 vfat" ]'
 # $1: ufw's rules, as UFW_INSTALLED has them.
 UFW='export LC_ALL=C; ufw status | grep -qx "Status: active" &&
@@ -238,13 +267,13 @@ mkdir -p "$W"
 W=$(cd "$W" && pwd)
 [[ -s $IMG && -s $ISO ]] || die "no $IMG or $ISO"
 [[ $(stat -Lc %s "$ISO") == "$ISO_BYTES" ]] || die "$ISO isn't $ISO_NAME: $(stat -Lc %s "$ISO") bytes, not $ISO_BYTES"
-[[ -x $TOOLS/bko-holt && -x $TOOLS/rustic-bko ]] || die "no $TOOLS/bko-holt or $TOOLS/rustic-bko"
-for f in OVMF_CODE_4M.secboot.fd OVMF_VARS_4M.fd; do [[ -s $OVMF/$f ]] || die "no $OVMF/$f"; done
+[[ -n $GUEST || ( -x $TOOLS/bko-holt && -x $TOOLS/rustic-bko ) ]] || die "no $TOOLS/bko-holt or $TOOLS/rustic-bko"
+for f in OVMF_CODE_4M.secboot.fd OVMF_VARS_4M.fd ${GUEST:+OVMF_CODE_4M.fd}; do [[ -s $OVMF/$f ]] || die "no $OVMF/$f"; done
 for c in qemu-system-x86_64 qemu-img ssh-keygen openssl sfdisk mkfs.ext4 python3; do command -v $c >/dev/null || die "no $c"; done
 port_free() {
     python3 -c 'import socket, sys; s = socket.socket(); s.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR, 1); s.bind(("127.0.0.1", int(sys.argv[1]))); s.listen()' "$1" 2>/dev/null
 }
-port_free "$((PORT + 1))" || die "127.0.0.1:$((PORT + 1)) (bs1-qemu.py's) is taken: give another PORT"
+[[ -n $GUEST ]] || port_free "$((PORT + 1))" || die "127.0.0.1:$((PORT + 1)) (bs1-qemu.py's) is taken: give another PORT"
 
 K=$W/keys
 rm -rf "$K"; mkdir -m 700 "$K"
@@ -304,9 +333,22 @@ on() { local who=$1; shift; timeout --foreground "${ON_TIMEOUT:-900}" ssh "${OPT
 put() { ON_TIMEOUT=3600 on backotter "sudo -n sh -c 'umask 077 && mkdir -p \"\$(dirname $2)\" && cat >$2 && chmod $3 $2'" <"$1"; }
 
 qemu_pid=
-vm() {      # vm NAME rescue|drive: starts QEMU in the background
-    local d=(-drive "if=none,id=internal,format=qcow2,file=$INTERNAL" -device "nvme,drive=internal,serial=$SERIAL"
-             -drive "if=none,id=drive,format=raw,file=$W/drive.raw" -device "usb-storage,bus=usb.0,drive=drive,serial=$LABEL") n
+vm() {      # vm NAME rescue|drive|-: starts QEMU in the background (-: the disk alone)
+    local d=(-drive "if=none,id=internal,format=qcow2,file=$INTERNAL" -device "nvme,drive=internal,serial=$SERIAL") n
+    # Secure Boot's firmware with an empty store (off, but supported, as on
+    # the a100).
+    # shellcheck disable=SC2054  # QEMU's own commas
+    local fw=(-machine q35,smm=on -global driver=cfi.pflash01,property=secure,value=on
+              -drive "if=pflash,format=raw,unit=0,readonly=on,file=$OVMF/OVMF_CODE_4M.secboot.fd")
+    # A guest's: a virtio disk, and, once it is installed, the firmware that
+    # vm-run --no-secure-boot gives it.
+    if [[ -n $GUEST ]]; then
+        d[3]="virtio-blk-pci,drive=internal,serial=$SERIAL"
+        [[ $2 == rescue ]] ||
+            fw=(-machine q35 -drive "if=pflash,format=raw,unit=0,readonly=on,file=$OVMF/OVMF_CODE_4M.fd")
+    fi
+    [[ $2 == - ]] ||
+        d+=(-drive "if=none,id=drive,format=raw,file=$W/drive.raw" -device "usb-storage,bus=usb.0,drive=drive,serial=$LABEL")
     if [[ $2 == rescue ]]; then
         d+=(-drive "if=none,id=stick,format=qcow2,file=$W/stick.qcow2" -device "usb-storage,bus=usb.0,drive=stick,bootindex=1")
         for n in dup1 dup2 holder; do
@@ -325,9 +367,7 @@ vm() {      # vm NAME rescue|drive: starts QEMU in the background
     # shellcheck disable=SC2054  # QEMU's own commas
     qemu-system-x86_64 -enable-kvm -cpu host -smp 4 -m "$MEMORY" -display none \
         -monitor "unix:$W/monitor-$1.sock,server,nowait" -qmp "unix:$W/qmp-$1.sock,server,nowait" \
-        -machine q35,smm=on -global driver=cfi.pflash01,property=secure,value=on \
-        -drive "if=pflash,format=raw,unit=0,readonly=on,file=$OVMF/OVMF_CODE_4M.secboot.fd" \
-        -drive "if=pflash,format=raw,unit=1,file=$W/vars.fd" \
+        "${fw[@]}" -drive "if=pflash,format=raw,unit=1,file=$W/vars.fd" \
         -device qemu-xhci,id=usb -device virtio-rng-pci "${d[@]}" \
         -netdev "user,id=n,hostfwd=tcp:127.0.0.1:$PORT-:22" -device virtio-net-pci,netdev=n \
         -serial "file:$W/console-$1.log" </dev/null >"$W/qemu-$1.log" 2>&1 &
@@ -342,11 +382,14 @@ wait_ssh() {     # wait_ssh USER SECONDS
     done
     return 1
 }
-# vm_off USER CMD: CMD powers it off; then waits, and kills only this QEMU.
+# vm_off USER CMD: CMD powers it off; then waits, and kills only this QEMU
+# (OFF: whether it went off by itself).
+OFF=
 vm_off() {
+    OFF=yes
     ON_TIMEOUT=60 on "$1" "$2" >/dev/null 2>&1 || true
     for _ in $(seq 180); do kill -0 "$qemu_pid" 2>/dev/null || break; sleep 1; done
-    ! kill -0 "$qemu_pid" 2>/dev/null || echo "  (QEMU didn't power off in 180 s: killed)"
+    ! kill -0 "$qemu_pid" 2>/dev/null || { OFF=no; echo "  (QEMU didn't power off in 180 s: killed)"; }
     vm_kill
 }
 # vm_kill: this QEMU surely gone (TERM, then KILL) and reaped, its
@@ -464,8 +507,10 @@ else
     echo "  note  lsblk gives the drive no serial: the USB refusal not tried"
 fi
 refused "the disk holding KEYS_DIR" "$R/holder is on /dev/vd[a-z]" "$HOLDER" "$P/$ISO_NAME" "$R/holder"
-check "the target is still blank" on backotter "sudo -n cmp -s -n 16777216 /dev/zero /dev/nvme0n1 && ! ls /dev/nvme0n1p* >/dev/null 2>&1"
+check "the target is still blank" on backotter "sudo -n cmp -s -n 16777216 /dev/zero $TDEV && ! ls ${TP}[1-9]* >/dev/null 2>&1"
 on backotter "sudo -n umount $R/holder" || true
+[[ -z $GUEST ]] || check "the guest's disk passes for one that doesn't rotate, as the a100's" \
+    on backotter "sudo -n sh -c 'q=/sys/block/${TDEV##*/}/queue/rotational; echo 0 >\$q && grep -qx 0 \$q'"
 
 echo "== rescue: the install (bootstrap.log)"
 t0=$SECONDS
@@ -480,7 +525,7 @@ check "mx-bootstrap.sh ran to the end" grep -qx BKO-MX-INSTALL-OK "$W/bootstrap.
 on backotter "sudo -n sh -c 'touch $R/pw-stop; sleep 1; cat $R/pw-hits'" >"$W/pw-hits.txt" 2>&1 || echo "the watch never ran" >>"$W/pw-hits.txt"
 check "no process had the passphrase in its command line or environment: $(sort -u "$W/pw-hits.txt" | tr '\n' ' ')" test ! -s "$W/pw-hits.txt"
 check "the passphrase is in neither log" no_pass "$W/bootstrap.log" "$W/console-rescue.log"
-check "nothing of the target is still mounted" on backotter "! findmnt -rn -o SOURCE | grep -qE '/dev/nvme0n1|/dev/mapper/luks-'"
+check "nothing of the target is still mounted" on backotter "! findmnt -rn -o SOURCE | grep -qE '$TDEV|/dev/mapper/luks-'"
 check "no luks- mapping is left" on backotter "! ls /dev/mapper | grep -q '^luks-'"
 check "nothing of the bootstrap's /run/bko-mx is left" on backotter "! findmnt -rn -o TARGET | grep -qE '^/run/bko-mx(/|\$)' && ! test -e /run/bko-mx"
 check "no process's mount namespace still holds it" on backotter "sudo -n sh -c '! grep -qsE \" /run/bko-mx[ /]\" /proc/[0-9]*/mountinfo'"
@@ -496,8 +541,8 @@ nvram_first() {
 on backotter 'sudo -n efibootmgr -v' >"$W/efibootmgr-rescue.txt" 2>&1 || true
 check "the boot order starts with the one entry \"MX Linux\", \\EFI\\MX\\shimx64.efi" nvram_first "$W/efibootmgr-rescue.txt"
 if ((${#fails[@]} == 0)); then
-    on backotter "sudo -n sh -c 'mkdir -p $R/esp && mount -o ro /dev/nvme0n1p1 $R/esp'" || true
-    refused "the target with its ESP mounted" "something on /dev/nvme0n1 is mounted" "$SERIAL" "$P/$ISO_NAME" "$KD"
+    on backotter "sudo -n sh -c 'mkdir -p $R/esp && mount -o ro ${TP}1 $R/esp'" || true
+    refused "the target with its ESP mounted" "something on $TDEV is mounted" "$SERIAL" "$P/$ISO_NAME" "$KD"
     check "the ESP is as it was after that" on backotter "sudo -n test -s $R/esp/EFI/MX/shimx64.efi"
     on backotter "sudo -n umount $R/esp" || true
 fi
@@ -510,8 +555,8 @@ check "the refusals wrote nothing on the scratch disks" test "$(scratch_sums)" =
 ROOT_LUKS='' HOME_LUKS=''
 booted() {
     local n=$1 cur
-    ROOT_LUKS=$(on root 'cryptsetup luksUUID /dev/nvme0n1p3' || true)
-    HOME_LUKS=$(on root 'cryptsetup luksUUID /dev/nvme0n1p4' || true)
+    ROOT_LUKS=$(on root "cryptsetup luksUUID ${TP}3" || true)
+    HOME_LUKS=$(on root "cryptsetup luksUUID ${TP}4" || true)
     check "$n: runlevel 5 is reached, and sysvinit's rc has ended" on root "$BOOT_DONE"
     on root "$FACTS" >"$W/$n-facts.txt" 2>&1 || true
     check "$n: PID 1 is sysvinit's init, as in the ISO's default boot" on root "$PID1"
@@ -527,13 +572,14 @@ booted() {
 
 # installed: the first boot's checks of what the installer makes.
 installed() {
-    local uuids f
-    on root 'sfdisk -d /dev/nvme0n1' >"$W/sfdisk.txt" 2>&1 || true
-    check "the partition table is minstall's on the a100's disk (sfdisk.txt)" test "$(table_of <"$W/sfdisk.txt")" = "$TABLE"
-    check "p3 and p4 are LUKS2" on root 'for p in 3 4; do cryptsetup luksDump /dev/nvme0n1p$p | grep -qE "^Version:[[:space:]]+2$" || exit 1; done'
+    local uuids f disk="the a100's disk"
+    [[ -z $GUEST ]] || disk="a 64 GiB disk"
+    on root "sfdisk -d $TDEV" >"$W/sfdisk.txt" 2>&1 || true
+    check "the partition table is minstall's on $disk (sfdisk.txt)" test "$(table_of <"$W/sfdisk.txt")" = "$TABLE"
+    check "p3 and p4 are LUKS2" on root "for p in 3 4; do cryptsetup luksDump $TP\$p | grep -qE '^Version:[[:space:]]+2\$' || exit 1; done"
     check "the labels are EFI-SYSTEM, boot, rootMX25 and homeMX" \
-        test "$(on root "for d in /dev/nvme0n1p1 /dev/nvme0n1p2 /dev/mapper/luks-$ROOT_LUKS /dev/mapper/luks-$HOME_LUKS; do blkid -s LABEL -o value \$d; done" | paste -sd ' ' -)" = "EFI-SYSTEM boot rootMX25 homeMX"
-    uuids=$(on root 'for p in 2 1; do blkid -s UUID -o value /dev/nvme0n1p$p; done' | paste -sd ' ' - || true)
+        test "$(on root "for d in ${TP}1 ${TP}2 /dev/mapper/luks-$ROOT_LUKS /dev/mapper/luks-$HOME_LUKS; do blkid -s LABEL -o value \$d; done" | paste -sd ' ' -)" = "EFI-SYSTEM boot rootMX25 homeMX"
+    uuids=$(on root "for p in 2 1; do blkid -s UUID -o value $TP\$p; done" | paste -sd ' ' - || true)
     on root 'cat /etc/fstab' >"$W/fstab" 2>&1 || true
     on root 'cat /etc/crypttab' >"$W/crypttab" 2>&1 || true
     want_fstab "$ROOT_LUKS" "${uuids% *}" "${uuids#* }" "$HOME_LUKS" >"$W/fstab.want"
@@ -610,9 +656,14 @@ adopt() {
 }
 
 if ((${#fails[@]} == 0)); then
-    echo "== mx: the disk and the drive, from NVRAM, the passphrase typed"
     t0=$SECONDS
-    vm mx drive
+    if [[ -n $GUEST ]]; then
+        echo "== mx: the guest's disk alone, from NVRAM, the passphrase typed"
+        vm mx -
+    else
+        echo "== mx: the disk and the drive, from NVRAM, the passphrase typed"
+        vm mx drive
+    fi
     typer mx "${TYPE_AT[@]}"
     shots mx 20 40 70 120
     if wait_ssh root 500; then
@@ -621,17 +672,33 @@ if ((${#fails[@]} == 0)); then
         booted mx "$UFW_INSTALLED"
         installed
         if ((${#fails[@]} == 0)); then
-            echo "== mx: BackShot1's bs1-adopt, twice"
-            adopt
-            on root "umount $B" || true
+            if [[ -n $GUEST ]]; then
+                echo "== $GUEST: the guest's setup (guest-setup.log)"
+                set +e
+                ON_TIMEOUT=1800 on root 'bash -s' <"$MX_GUEST_SETUP" >"$W/guest-setup.log" 2>&1
+                rc=$?
+                set -e
+                check "the guest's setup ran (exit $rc)" test "$rc" = 0
+                check "the passphrase is not in guest-setup.log" no_pass "$W/guest-setup.log"
+            else
+                echo "== mx: BackShot1's bs1-adopt, twice"
+                adopt
+                on root "umount $B" || true
+            fi
         fi
         vm_off root poweroff
+        [[ -z $GUEST ]] || check "the guest powered off by itself" test "$OFF" = yes
     else
         typer_stop
         echo "  FAIL  the installed disk never answered on SSH (screen-mx-*.png, typer-mx.log)"
         fails+=(mx-boot)
     fi
     vm_kill
+fi
+if [[ -n $GUEST ]]; then
+    if ((${#fails[@]})); then echo "FAILED: ${fails[*]}"; exit 1; fi
+    echo INSTALLED
+    exit 0
 fi
 
 if ((${#fails[@]} == 0)); then

@@ -14,8 +14,10 @@ boots, its firmware, what it hands to bs1-qemu.py, what it expects of the
 installed system (the same table, fstab and crypttab as the bootstrap's
 functions make), its checks on the guest run here with fake tools, and
 bs1-luks's luks_adopt (family D) on a fake root with the bootstrap's
-crypttab.  No root, no disk: the script stops at its root check.  Runs on
-bash 3.2 (the luks_adopt test: bash 4)."""
+crypttab.  The mx254luks guest: the rehearsal's MX_GUEST mode, which a
+rehearsal never enters, and make-mx.sh around it.  No root, no disk: the
+script stops at its root check.  Runs on bash 3.2 (the luks_adopt test:
+bash 4)."""
 
 import os
 import re
@@ -130,10 +132,12 @@ FUNCTIONS = ["die", "check_passphrase", "available", "portion", "mkpart_args", "
              "apt_refused", "package_changes", "ufw_allow_ssh"]
 PRELUDE = "set -euo pipefail\n" + CONSTANTS + "".join(function(f) for f in FUNCTIONS)
 
-# The rehearsal's expectations and its checks for the guest: assignments and
-# functions only, up to where it starts to write.
-EXPECT = ("LABEL=BKOBACKUPA\n" + QTEXT[QTEXT.index("# --- What must come out"):QTEXT.index('\nmkdir -p "$W"\n')] + "\n"
-          + "B=/mnt/bs1-backup\n" + re.search(r"^BS1=\$B/backshot1\n.*?^LUKS_FILES='[^']*'\n", QTEXT, re.M | re.S).group(0))
+# The rehearsal's settings, MX_GUEST's among them, then its expectations and
+# its checks for the guest: assignments and functions only, up to where it
+# starts to write.
+HEAD = f"HERE={SCRIPT.parent}\n" + re.search(r"^SERIAL=BKOMXTEST.*?^fi\n", QTEXT, re.M | re.S).group(0)
+EXPECT = (HEAD + QTEXT[QTEXT.index("# --- What must come out"):QTEXT.index('\nmkdir -p "$W"\n')] + "\n"
+          + re.search(r"^BS1=\$B/backshot1\n.*?^LUKS_FILES='[^']*'\n", QTEXT, re.M | re.S).group(0))
 
 
 def bash(body, stdin=None, env=None, shell=None):
@@ -141,9 +145,11 @@ def bash(body, stdin=None, env=None, shell=None):
     return r.returncode, r.stdout, r.stderr
 
 
-def expect(body):
-    """BODY's output, with the rehearsal's expectations defined."""
-    rc, out, err = bash("set -euo pipefail\n" + EXPECT + body)
+def expect(body, guest=""):
+    """BODY's output, with the rehearsal's expectations defined; GUEST's
+    install's (its setup script is any file that isn't empty)."""
+    mode = f"MX_GUEST={guest} MX_GUEST_SETUP={SCRIPT}\n" if guest else ""
+    rc, out, err = bash("set -euo pipefail\n" + mode + EXPECT + body)
     assert rc == 0, err
     return out
 
@@ -154,6 +160,8 @@ def exe(path, text):
 
 
 class Tmp(unittest.TestCase):
+    """A temporary directory, with a bin/ first on PATH for fake tools."""
+
     def setUp(self):
         self.t = Path(tempfile.mkdtemp(prefix="mx-bootstrap-"))
         self.addCleanup(shutil.rmtree, self.t, True)
@@ -174,6 +182,19 @@ class Tmp(unittest.TestCase):
 
     def sh(self, body, stdin=None):
         return bash(PRELUDE + body, stdin, self.env())
+
+    def vm(self, args, guest=""):
+        """The rehearsal's vm ARGS with a fake python3 (the port is free) and
+        QEMU: its argv."""
+        log = self.t / "argv"
+        log.unlink(missing_ok=True)
+        exe(self.bin / "python3", "#!/bin/sh\nexit 0\n")
+        exe(self.bin / "qemu-system-x86_64", f"#!/bin/sh\nprintf '%s\\n' \"$@\" >{log}\n")
+        mode = f"MX_GUEST={guest} MX_GUEST_SETUP={SCRIPT}\n" if guest else ""
+        rc, out, err = bash(f"set -euo pipefail\n{mode}{HEAD}W={self.t} OVMF=/o PORT=3035 INTERNAL=/i.qcow2\n"
+                            f"{function('die', QTEXT)}{function('vm', QTEXT)}vm {args}\nwait\n", env=self.env())
+        self.assertEqual(rc, 0, err)
+        return log.read_text().splitlines()
 
     def out(self, body, stdin=None):
         rc, out, err = self.sh(body, stdin)
@@ -770,11 +791,14 @@ class Rehearsal(Tmp):
         self.assertFalse("/run/mx-rehearse".startswith(pinned("W")))
 
     def test_boots(self):
-        self.assertEqual(re.findall(r"^\s*vm (\S+) (\S+)$", QCODE, re.M), [("rescue", "rescue"), ("mx", "drive"), ("mx-drive", "drive")])
+        # ("mx", "-"): a guest's only (class Guest).
+        self.assertEqual(re.findall(r"^\s*vm (\S+) (\S+)$", QCODE, re.M),
+                         [("rescue", "rescue"), ("mx", "-"), ("mx", "drive"), ("mx-drive", "drive")])
         # The passphrase is typed at the first boot only.
         self.assertEqual(re.findall(r"^\s*typer (\S+)", QCODE, re.M), ["mx"])
         self.assertEqual(re.findall(r"^\s*booted (\S+) \"\$(\S+)\"", QCODE, re.M), [("mx", "UFW_INSTALLED"), ("mx-drive", "UFW_ADOPTED")])
         self.assertEqual(len(re.findall(r'^    on root "sh \$BS1/bs1-adopt" ', QCODE, re.M)), 2)
+        self.assertEqual(expect('echo "$HOST $TDEV $TP $SIZE"'), f"mxtest /dev/nvme0n1 /dev/nvme0n1p {A100}\n")
 
     def test_port_is_its_own(self):
         port = re.search(r"^PORT=\$\{5:-(\d+)\}$", QTEXT, re.M).group(1)
@@ -797,20 +821,8 @@ class Rehearsal(Tmp):
             if re.search(r"(^|[\s;&|(])(ssh|scp) \"\$\{", line):
                 self.assertRegex(line, r"timeout --foreground \S+ (ssh|scp) ", line)
 
-    def vm(self, args):
-        """vm ARGS with a fake python3 (the port is free) and QEMU: its argv."""
-        log = self.t / "argv"
-        log.unlink(missing_ok=True)
-        exe(self.bin / "python3", "#!/bin/sh\nexit 0\n")
-        exe(self.bin / "qemu-system-x86_64", f"#!/bin/sh\nprintf '%s\\n' \"$@\" >{log}\n")
-        head = re.search(r"^SERIAL=BKOMXTEST.*?\n", QTEXT, re.M).group(0)
-        rc, out, err = bash(f"set -euo pipefail\nW={self.t} OVMF=/o PORT=3035 INTERNAL=/i.qcow2 MEMORY=8192 LABEL=BKOBACKUPA\n{head}"
-                            f"{function('die', QTEXT)}{function('vm', QTEXT)}vm {args}\nwait\n", env=self.env())
-        self.assertEqual(rc, 0, err)
-        return log.read_text().splitlines()
-
     def test_vm(self):
-        for args, rescue in (("rescue rescue", True), ("mx drive", False)):
+        for args, rescue in (("rescue rescue", True), ("mx drive", False), ("mx-drive drive", False)):
             argv = self.vm(args)
             text = " ".join(argv)
             self.assertIn("nvme,drive=internal,serial=BKOMXTEST", argv)
@@ -820,7 +832,8 @@ class Rehearsal(Tmp):
                              ["virtio-blk-pci,drive=dup1,serial=BKODUPSERIAL", "virtio-blk-pci,drive=dup2,serial=BKODUPSERIAL",
                               "virtio-blk-pci,drive=holder,serial=BKOHOLDER"] if rescue else [])
             self.assertIn("if=pflash,format=raw,unit=0,readonly=on,file=/o/OVMF_CODE_4M.secboot.fd", argv)
-            self.assertIn("q35,smm=on", argv)
+            self.assertEqual([a for a in argv if a.startswith("q35")], ["q35,smm=on"])
+            self.assertIn("driver=cfi.pflash01,property=secure,value=on", argv)
             self.assertIn("user,id=n,hostfwd=tcp:127.0.0.1:3035-:22", argv)
             self.assertEqual(argv[argv.index("-m") + 1], "8192")
         self.assertIn('cp "$OVMF/OVMF_VARS_4M.fd" "$W/vars.fd"', QTEXT)
@@ -828,7 +841,7 @@ class Rehearsal(Tmp):
     def test_refusals_match_the_scripts_words(self):
         """What the script says at each refusal, its own words with the
         rehearsal's names in, fits the pattern the rehearsal looks for."""
-        names = ("ISO_BYTES=2795870208 ISO_NAME=x.iso ISO_SHA256=y R=/run/mx-rehearse DUP=BKODUPSERIAL drive_serial=BKOBACKUPA\n"
+        names = ("ISO_BYTES=2795870208 ISO_NAME=x.iso ISO_SHA256=y R=/run/mx-rehearse DUP=BKODUPSERIAL drive_serial=BKOBACKUPA TDEV=/dev/nvme0n1\n"
                  "stat() { echo 2; }\n")
         want = dict(re.findall(r'^\s*refused "([^"]*)" "((?:[^"\\]|\\.)*)"', QTEXT, re.M))
         self.assertEqual(len(want), 7)
@@ -1192,6 +1205,446 @@ class AdoptFamilyD(Tmp):
 
         self.adopt("luks_off")
         self.assertEqual((t / "crypttab").read_text(), self.tab, "--luks-off brings the installer's crypttab back")
+
+
+class Guest(Tmp):
+    """The mx254luks test guest: the rehearsal's MX_GUEST mode (a virtio disk
+    of 64 GiB that passes for one that doesn't rotate; the first boot on
+    vm-run --no-secure-boot's firmware, of the disk alone, with a setup
+    script in bs1-adopt's place), and make-mx.sh around it: the setup script,
+    the check boot's checks, a whole build with stand-ins for the rehearsal
+    and the VM.  Without MX_GUEST the rehearsal is as it was (Rehearsal), and
+    mx-bootstrap.sh has no guest case."""
+
+    NAME = "mx254luks"
+    SIZE = 64 << 30
+    MAKE = TESTVM / "make-mx.sh"
+    KARGS = "console=tty0 console=ttyS0,115200n8 plymouth.enable=0"
+    PASSPHRASE = "abcdefghij0123456789wxyz"
+
+    @property
+    def make(self):
+        return self.MAKE.read_text()
+
+    def test_target(self):
+        self.assertEqual(expect('echo "$HOST $TDEV $TP $SIZE"', self.NAME), f"mx254luks /dev/vda /dev/vda {self.SIZE}\n")
+        # No partition is named by hand.
+        self.assertEqual(QCODE.count("nvme0n1"), 2)
+        self.assertNotIn("vda1", QCODE)
+        mounted = expect('printf %s "$MOUNTED"', self.NAME)
+        self.assertEqual(sorted(re.findall(r"/dev/(?:vda|nvme)\w*", mounted)), ["/dev/vda1", "/dev/vda2", "/dev/vda3", "/dev/vda4"])
+
+    def test_the_disks_table(self):
+        parts = Layout.sectors(self.out(f"mkpart_args {self.SIZE}"))
+        table = expect('printf %s "$TABLE"', self.NAME)
+        self.assertEqual([tuple(int(x) for x in line.split()[:3]) for line in table.splitlines()], parts)
+        a100 = expect('printf %s "$TABLE"')
+        self.assertEqual([line.split()[3:] for line in table.splitlines()], [line.split()[3:] for line in a100.splitlines()])
+        dump = "".join(f'/dev/vda{n} : start= {s}, size= {z}, type={line.split()[3]}, uuid=X, name="primary"\n'
+                       for (n, s, z), line in zip(parts, table.splitlines()))
+        rc, out, err = bash("set -euo pipefail\n" + EXPECT + "table_of", dump)
+        self.assertEqual((rc, out.rstrip("\n")), (0, table), err)
+
+    def test_why_64_gib(self):
+        # 61 GiB is the least that gives / the installer's minimum; the
+        # numbers are in both scripts' comments.
+        def root_mib(gib):
+            return Layout.sectors(self.out(f"mkpart_args {gib << 30}"))[2][2] // 2048
+        least = int(pinned("ROOT_MIN_MIB"))
+        self.assertLess(root_mib(60), least)
+        self.assertGreaterEqual(root_mib(61), least)
+        parts = Layout.sectors(self.out(f"mkpart_args {self.SIZE}"))
+        self.assertEqual([z // 2048 for _, _, z in parts[2:]], [17349, 46905])
+        for text in (QTEXT, self.make):
+            words = re.sub(r"\n# *", " ", text)
+            for number in (str(least) + " MiB", "61 GiB", "17349 MiB", "46905"):
+                self.assertIn(number, words)
+
+    def test_its_crypttab_is_the_a100s(self):
+        # On a disk that rotates, as QEMU's virtio disk says, minstall leaves two options out.
+        self.assertEqual(self.out("crypttab_options 1 512"), "luks,keyscript=decrypt_keyctl,discard\n")
+        self.assertEqual(self.out("crypttab_options 0 512"), OPTIONS + "\n")
+        flag = QCODE.index("queue/rotational; echo 0 >")
+        self.assertLess(QCODE.index("vm rescue rescue"), flag)
+        self.assertLess(flag, QCODE.index("bash $P/mx-bootstrap.sh $SERIAL $P/$ISO_NAME $KD $HOST"))
+        line = next(x for x in QCODE.splitlines() if "the guest's disk passes for one" in x)
+        self.assertTrue(line.startswith("[[ -z $GUEST ]] || check "), line)
+
+    def test_hardware(self):
+        store = f"if=pflash,format=raw,unit=1,file={self.t}/vars.fd"
+        secboot = "if=pflash,format=raw,unit=0,readonly=on,file=/o/OVMF_CODE_4M.secboot.fd"
+        disk = "virtio-blk-pci,drive=internal,serial=BKOMXTEST"
+        # The rescue boot: the rehearsal's, but for the disk, which stays the first virtio disk (vda).
+        argv = self.vm("rescue rescue", self.NAME)
+        self.assertEqual([a.replace(disk, "nvme,drive=internal,serial=BKOMXTEST") for a in argv], self.vm("rescue rescue"))
+        self.assertEqual([a for a in argv if a.startswith("virtio-blk-pci")][0], disk)
+        # The first boot: the disk alone, vm-run --no-secure-boot's firmware, the same store.
+        argv = self.vm("mx -", self.NAME)
+        self.assertEqual([a for a in argv if re.match(r"(virtio-blk-pci|nvme|usb-storage),", a)], [disk])
+        self.assertEqual([a for a in argv if a.startswith("q35")], ["q35"])
+        self.assertIn("if=pflash,format=raw,unit=0,readonly=on,file=/o/OVMF_CODE_4M.fd", argv)
+        self.assertIn(store, argv)
+        for never in (secboot, "driver=cfi.pflash01,property=secure,value=on"):
+            self.assertNotIn(never, argv)
+        self.assertFalse([a for a in argv if "bootindex" in a], argv)
+        # vm-run's own words for that firmware, and one store from the rescue boot on.
+        self.assertRegex((TESTVM / "vm-run").read_text(), r"OVMF_CODE_4M\.fd, built without SMM, on a plain q35 machine")
+        self.assertEqual(QTEXT.count('cp "$OVMF/OVMF_VARS_4M.fd"'), 1)
+
+    def test_needs_its_setup_script(self):
+        empty = self.file("empty", "")
+        for setup in ("", f"MX_GUEST_SETUP={self.t}/none", f"MX_GUEST_SETUP={empty}"):
+            rc, out, err = bash(f"set -euo pipefail\nunset MX_GUEST_SETUP\nMX_GUEST={self.NAME}\n{setup}\n{HEAD}echo went on")
+            self.assertEqual((rc, out), (2, ""), setup)
+            self.assertIn("MX_GUEST needs MX_GUEST_SETUP", err)
+
+    def test_stops_before_backshot1s_half(self):
+        setup = QCODE.index("ON_TIMEOUT=1800 on root 'bash -s' <\"$MX_GUEST_SETUP\"")
+        stop = QCODE.index("    echo INSTALLED\n    exit 0\nfi\n")
+        self.assertLess(QCODE.index("        vm mx -\n"), setup)
+        self.assertLess(QCODE.index("        installed\n"), setup)
+        self.assertLess(setup, stop)
+        self.assertLess(stop, QCODE.index("vm mx-drive drive"))
+        self.assertLess(stop, QCODE.index("backshot1/bs1-qemu.py\""))
+        block = QCODE[QCODE.index('            if [[ -n $GUEST ]]; then\n                echo "== $GUEST'):stop]
+        self.assertRegex(block, r"            else\n                echo \"== mx: BackShot1's bs1-adopt, twice\"\n                adopt\n")
+        self.assertEqual(len(re.findall(r"^\s*adopt$", QCODE, re.M)), 1)
+        self.assertIn('no_pass "$W/guest-setup.log"', block)
+        self.assertTrue(block.endswith('if [[ -n $GUEST ]]; then\n    if ((${#fails[@]})); then echo "FAILED: ${fails[*]}"; exit 1; fi\n'))
+        # TOOLS_DIR and PORT+1 are bs1-qemu.py's.
+        self.assertIn("[[ -n $GUEST || ( -x $TOOLS/bko-holt && -x $TOOLS/rustic-bko ) ]] || die", QCODE)
+        self.assertIn('[[ -n $GUEST ]] || port_free "$((PORT + 1))" || die', QCODE)
+
+    def test_the_bootstrap_has_no_guest_case(self):
+        for word in ("GUEST", "console=ttyS0", "plymouth.enable", "vda"):
+            self.assertNotIn(word, CODE)
+
+    def constants(self):
+        return "".join(re.search(rf"^{n}=.*\n", self.make, re.M).group(0) for n in ("USERNAME", "KARGS"))
+
+    def test_setup_script(self):
+        rc, s, err = bash("set -euo pipefail\n" + self.constants() + function("setup_script", self.make) + "setup_script '$6$salt$h4sh/x.y'")
+        self.assertEqual(rc, 0, err)
+        self.assertTrue(s.startswith("HASH=") and "set -euo pipefail\n" in s)
+        # As little as that: init, the desktop, Plymouth's packages and GRUB's own settings stay.
+        for word in ("update-initramfs", "apt", "systemctl", "lightdm", "GRUB_TERMINAL", "grub-install", "ufw"):
+            self.assertNotIn(word, s)
+        installed = 'GRUB_DEFAULT=0\nGRUB_TIMEOUT=5\nGRUB_CMDLINE_LINUX_DEFAULT="quiet splash"\nGRUB_CMDLINE_LINUX=""\nGRUB_DISABLE_OS_PROBER=false\n'
+        gettys = "1:2345:respawn:/sbin/getty --noclear 38400 tty1\n#T0:23:respawn:/sbin/getty -L ttyS0 9600 vt100\n"
+        grub, tab, cfg = self.file("grub", installed), self.file("inittab", gettys), self.t / "grub.cfg"
+        password = self.file("tester-password", "x\n")
+        for f in ("id", "hostname"):
+            exe(self.bin / f, "#!/bin/sh\nexit 0\n")
+        # It reads its input, as the real one: else printf's SIGPIPE, under pipefail, ends the script (141).
+        exe(self.bin / "chpasswd", f"#!/bin/sh\necho \"$*\" >{self.t}/chpasswd.args\ncat >{self.t}/chpasswd.in\n")
+        exe(self.bin / "update-grub", f"#!/bin/bash\n. {grub}\necho \"  linux /vmlinuz ro $GRUB_CMDLINE_LINUX_DEFAULT\" >{cfg}\ncat {self.t}/more >>{cfg}\n")
+        self.file("more", "")
+        if GNU_SED and GNU_SED != shutil.which("sed"):
+            os.symlink(GNU_SED, self.bin / "sed")
+        body = s
+        for old, new in (("/etc/default/grub", grub), ("/boot/grub/grub.cfg", cfg), ("/etc/inittab", tab), ("/root/tester-password", password)):
+            self.assertIn(old, body)
+            body = body.replace(old, str(new))
+        # Twice: the farm's words and the getty once each, and nothing else moved.
+        for _ in range(2):
+            rc, out, err = bash(body, env=self.env())
+            self.assertEqual(rc, 0, out + err)
+            self.assertNotIn("$6$salt", out + err)
+        self.assertEqual(grub.read_text(), installed.replace("quiet splash", f"quiet splash {self.KARGS}"))
+        self.assertIn(f"ro quiet splash {self.KARGS}\n", cfg.read_text())
+        self.assertEqual(tab.read_text(), gettys + "T0:2345:respawn:/sbin/getty -L ttyS0 115200 vt100\n")
+        self.assertFalse(password.exists())
+        self.assertEqual((self.t / "chpasswd.in").read_text(), "root:$6$salt$h4sh/x.y\ntester:$6$salt$h4sh/x.y\n")
+        self.assertEqual((self.t / "chpasswd.args").read_text(), "-e\n")
+        # What the installer didn't leave is refused.
+        other = "menuentry 'Windows (on /dev/vdb1)' {\n"
+        for what, text, more, why in (("two lines", installed + 'GRUB_CMDLINE_LINUX_DEFAULT="quiet"\n', "", "not one GRUB_CMDLINE_LINUX_DEFAULT line"),
+                                      ("single quotes", installed.replace('"quiet splash"', "'quiet splash'"), "", "no GRUB_CMDLINE_LINUX_DEFAULT="),
+                                      ("another system", installed, other, "names another system")):
+            with self.subTest(what=what):
+                grub.write_text(text)
+                self.file("more", more)
+                rc, out, err = bash(body, env=self.env())
+                self.assertNotEqual(rc, 0)
+                self.assertIn(why, out)
+        self.file("more", "")
+        grub.write_text(installed)
+        tab.write_text(gettys + "T0:23:respawn:/sbin/getty -L ttyS1 9600 vt100\n")
+        rc, out, err = bash(body, env=self.env())
+        self.assertNotEqual(rc, 0)
+        self.assertIn("not one getty on ttyS0", out)
+
+    def check_boot(self, **change):
+        """The check boot's script, run here as the guest's shell would, on a
+        fake guest with CHANGE: its exit status and its lines."""
+        t = self.t
+        g = {"cmdline": f"BOOT_IMAGE=/vmlinuz-6.12.122+deb13-amd64 root=UUID={ROOT} ro quiet splash {self.KARGS}\n",
+             "crypttab": f"luks-{ROOT} UUID={ROOT} none {OPTIONS}\nluks-{HOME} UUID={HOME} none {OPTIONS}\n",
+             "lsb-release": "DISTRIB_ID=MX\nDISTRIB_RELEASE=25.4\n", "hostname": self.NAME, "boot_done": 0, "pid1": 0, "version": 2,
+             "home": f"/dev/mapper/luks-{HOME}", "boot": "/dev/vda2", "swap": "/swap/swap\\n/dev/zram0", "current": "0004",
+             "ps": ["init", "lightdm", "NetworkManager", "cron", "sshd"], "root": "$6$a$b", "tester": "$6$a$b", "password": False, "rc5": "S03ssh"}
+        g.update(change)
+        shutil.rmtree(t / "guest", True)
+        for d in ("rcS.d", "rc5.d", "init.d"):
+            (t / "guest" / d).mkdir(parents=True)
+        for f in ("cmdline", "crypttab", "lsb-release"):
+            self.file(f"guest/{f}", g[f])
+        if g["password"]:
+            self.file("guest/tester-password", "x\n")
+        for n, rc in (("ssh", 0), ("ufw", 0), ("bootlogs", 3)):
+            exe(t / "guest/init.d" / n, f"#!/bin/sh\n[ \"$1\" = status ] && exit {rc}\nexit 99\n")
+        exe(t / "guest/rcS.d/S13ufw", "#!/bin/sh\n")
+        exe(t / "guest/rc5.d/S07bootlogs", "#!/bin/sh\n")
+        exe(t / "guest/rc5.d" / g["rc5"], "#!/bin/sh\n")
+        efi = ("BootCurrent: %s\\nBootOrder: 0004,0001\\nBoot0001* UiApp\\tFvVol(x)\\n"
+               "Boot0004* MX Linux\\tHD(1,GPT,5,0x800,0x80000)/\\\\EFI\\\\MX\\\\shimx64.efi\\n" % g["current"])
+        for name, text in {
+                "hostname": f"echo {g['hostname']}", "efibootmgr": f"printf '{efi}'", "runlevel": "echo N 5", "uname": "echo 6.12.122+deb13-amd64",
+                "ps": "printf '%s\\n' " + " ".join(g["ps"]), "swapon": f"[ $# = 1 ] || printf '{g['swap']}\\n'",
+                "readlink": 'echo "$2"', "lsblk": ":", "find": ":", "df": ":",
+                "findmnt": f"case \"$2 $3\" in\n'SOURCE /') echo /dev/mapper/luks-{ROOT} ;;\n'SOURCE /home') echo {g['home']} ;;\n"
+                           f"'SOURCE /boot') echo {g['boot']} ;;\n'SOURCE /boot/efi') echo /dev/vda1 ;;\n"
+                           "'FSTYPE /'|'FSTYPE /home') echo ext4 ;;\nesac",
+                "cryptsetup": f"case \"$1 $2\" in\n'luksUUID /dev/vda3') echo {ROOT} ;;\n'luksUUID /dev/vda4') echo {HOME} ;;\n"
+                              f"'luksDump /dev/vda'*) printf 'LUKS header information\\nVersion:       \\t{g['version']}\\n' ;;\nesac",
+                "getent": f"case \"$3$2\" in\nroot) echo 'root:{g['root']}:20000::::::' ;;\ntester) echo 'tester:{g['tester']}:20000::::::' ;;\nesac"}.items():
+            exe(self.bin / name, f"#!/bin/sh\n{text}\n")
+        # (function() would end at the first of the script's own functions.)
+        fn = re.search(r"^check_script\(\) {\n.*?^SH\n}\n", self.make, re.M | re.S).group(0)
+        rc, s, err = bash(f"set -euo pipefail\nREHEARSAL={QEMU} name={self.NAME}\n{self.constants()}{fn}check_script")
+        self.assertEqual(rc, 0, err)
+        # The rehearsal's own two checks, tried in GuestChecks; here they say what they are told.
+        for n in ("BOOT_DONE", "PID1"):
+            text = expect('printf %s "$' + n + '"')
+            own = f"{n}='{text}'\n"
+            self.assertIn(own, s)
+            s = s.replace(own, f"{n}='exit {g[n.lower()]}'\n")
+        for old, new in (("/proc/cmdline", "cmdline"), ("/etc/crypttab", "crypttab"), ("/etc/lsb-release", "lsb-release"), ("/etc/rcS.d", "rcS.d"),
+                         ("/etc/rc5.d", "rc5.d"), ("/etc/init.d", "init.d"), ("/root/tester-password", "tester-password")):
+            self.assertIn(old, s)
+            s = re.sub(rf"(?<![\w]){re.escape(old)}", str(t / "guest" / new), s)
+        r = subprocess.run([BASH, "-s"], input=s, capture_output=True, text=True, timeout=60, env=self.env())
+        self.assertEqual(r.stderr, "")
+        return r.returncode, r.stdout.splitlines()
+
+    def test_check_boot(self):
+        rc, lines = self.check_boot()
+        self.assertEqual((rc, [x for x in lines if x.startswith("FAIL")]), (0, []))
+        self.assertEqual(len([x for x in lines if x.startswith("ok    ")]), 12)
+        self.assertIn("ok    the firmware booted \\EFI\\MX\\shimx64.efi", lines)
+        self.assertIn(f"root volume: luks-{ROOT}", lines)
+        self.assertIn(f"home volume: luks-{HOME}", lines)
+        # The scripts whose status isn't 0, as ht1.sh's boot state names them.
+        self.assertEqual([x for x in lines if x.startswith("down ")], ["down bootlogs"])
+
+    def test_check_boot_fails_one_by_one(self):
+        cmdline = f"BOOT_IMAGE=/vmlinuz-6.12.122+deb13-amd64 root=UUID={ROOT} ro quiet splash {self.KARGS}\n"
+        tab = f"luks-{ROOT} UUID={ROOT} none {OPTIONS}\nluks-{HOME} UUID={HOME} none {OPTIONS}\n"
+        for change, what in (
+                ({"boot_done": 1}, "rc has ended"), ({"pid1": 1}, "PID 1 is sysvinit"), ({"hostname": "mx1"}, "hostname"),
+                ({"lsb-release": "DISTRIB_ID=MX\nDISTRIB_RELEASE=25.3\n"}, "lsb-release"),
+                ({"cmdline": cmdline.replace(" plymouth.enable=0", "")}, "the command line"),
+                ({"cmdline": cmdline.replace("ro quiet", "ro init=/lib/systemd/systemd quiet")}, "the command line"),
+                ({"version": 1}, "/ and /home are ext4"), ({"home": f"/dev/mapper/luks-{ROOT}"}, "/ and /home are ext4"),
+                ({"boot": "/dev/vda1"}, "/ and /home are ext4"),
+                ({"crypttab": tab.replace(",no-read-workqueue,no-write-workqueue", "")}, "crypttab"),
+                ({"crypttab": tab.replace("keyscript=decrypt_keyctl,", "", 1)}, "crypttab"),
+                ({"crypttab": tab + "swap /dev/vda5 /dev/urandom swap\n"}, "crypttab"),
+                ({"swap": "/swap/swap"}, "the swap file and zram"), ({"ps": ["init", "NetworkManager", "cron"]}, "LightDM"),
+                ({"ps": ["init", "lightdm", "NetworkManager", "cron", "plymouthd"]}, "LightDM"), ({"current": "0001"}, "the firmware booted"),
+                ({"tester": "$6$a$c"}, "rc5 starts sshd"), ({"root": "!", "tester": "!"}, "rc5 starts sshd"),
+                ({"rc5": "K01ssh"}, "rc5 starts sshd"), ({"password": True}, "no ")):
+            with self.subTest(change=change):
+                rc, lines = self.check_boot(**change)
+                failed = [x[6:] for x in lines if x.startswith("FAIL")]
+                self.assertEqual((rc, len(failed)), (1, 1), failed)
+                self.assertTrue(failed[0].startswith(what), failed)
+
+    # A stand-in for the rehearsal's guest mode, and one for vm-run: the
+    # serial console asks as decrypt_keyctl does, and SSH answers once the
+    # passphrase came.
+    REHEARSAL = r"""#!/bin/bash
+BOOT_DONE='exit 0'
+PID1='exit 0'
+set -eu
+[ "$MX_GUEST" = mx254luks ] && [ -s "$MX_GUEST_SETUP" ] && [ "$3" = - ]
+mkdir -p "$4/keys"
+printf '%s' "$KEY" >"$4/keys/disk-passphrase"; echo k >"$4/keys/id_ed25519"; echo p >"$4/keys/id_ed25519.pub"
+echo vars >"$4/vars.fd"
+for f in bootstrap console-rescue console-mx guest-setup; do echo "$f" >"$4/$f.log"; done
+echo disk >"$DISK_DIR/internal.qcow2"
+[ "$MODE" != install ] || { echo "FAILED: x"; exit 1; }
+echo INSTALLED
+"""
+    VM_RUN = r"""#!/usr/bin/env python3
+import os, select, sys, time
+t, mode, key = os.environ["T"], os.environ["MODE"], os.environ["KEY"].encode()
+open(t + "/vm-run.args", "w").write(" ".join(sys.argv[1:]))
+def ask(prompt, wait=20):
+    os.write(1, prompt)
+    got = b""
+    while not got.endswith(b"\r"):
+        if not select.select([0], [], [], wait)[0]:
+            sys.exit("nothing is typed")
+        got += os.read(0, 1)
+    assert got[:-1] == key, got
+if mode == "words":
+    ask(b"\nThe passphrase of luks-x, please: ", 1)
+if mode == "grub":
+    ask(b"Enter passphrase for hd0,gpt2 (x): ")
+if mode != "silent":
+    ask(b"\nCaching passphrase for luks-%s: " % os.environ["ROOT_U"].encode())
+if mode == "home":
+    ask(b"\nCaching passphrase for luks-%s: " % os.environ["HOME_U"].encode())
+os.write(1, b"\nUsing cached passphrase for luks-%s.\n" % os.environ["HOME_U"].encode())
+if mode == "leak":
+    os.write(1, key + b"\n")
+if mode != "nologin":
+    os.write(1, b"\nmx254luks login: ")
+open(t + "/up", "w").close()
+end = time.time() + 60
+while not os.path.exists(t + "/off") and time.time() < end:
+    time.sleep(0.05)
+"""
+    SSH = r"""#!/bin/sh
+for a; do cmd=$a; done
+[ -e "$T/up" ] || exit 255
+case $cmd in
+true) ;;
+"bash -s") cat >"$T/check-script"; echo "root volume: luks-$ROOT_U"; echo "home volume: luks-$HOME_U"; echo "ok    all"
+    [ "$MODE" != check ] || { echo "FAIL  one"; exit 1; } ;;
+"sync; poweroff") : >"$T/off" ;;
+*) exit 9 ;;
+esac
+"""
+
+    def build(self, mode="good"):
+        """make-mx.sh with MODE's stand-ins, in a new WORK_DIR: its exit
+        status, its output and that directory."""
+        t = self.t / f"build-{mode}"
+        tv, fakes, tmp = t / "testvm", t / "bin", t / "tmp"
+        for d in (tv / "realworld", fakes, tmp):
+            d.mkdir(parents=True)
+        shutil.copy(self.MAKE, tv / "make-mx.sh")
+        # The real one, its waits scaled down (as test_console_boot.py's).
+        boot = (TESTVM / "console-boot.py").read_text()
+        for name, short in (("GUARD_S", "1"), ("SETTLE_S", "0.2")):
+            boot, n = re.subn(rf"(?m)^{name} = \d+", f"{name} = {short}", boot)
+            self.assertEqual(n, 1, name)
+        exe(tv / "console-boot.py", boot)
+        exe(tv / "realworld/mx-bootstrap-qemu.sh", self.REHEARSAL)
+        exe(tv / "vm-run", self.VM_RUN)
+        exe(tv / "add-ssh-key.sh", "#!/bin/sh\n")
+        exe(fakes / "ssh", self.SSH)
+        exe(fakes / "sleep", f"#!/bin/sh\nexec {shutil.which('sleep')} 0.05\n")
+        exe(fakes / "qemu-img", f"#!/bin/sh\necho \"$@\" >>{t}/qemu-img.args\n")
+        exe(fakes / "virt-fw-vars", "#!/bin/sh\necho 'Boot0004 : attr=1 title=\"MX Linux\" devpath=Partition(1,x)/FilePath(x)'\n")
+        for f in ("qemu-system-x86_64", "mkfs.ext4", "sfdisk", "ssh-keygen"):
+            exe(fakes / f, "#!/bin/sh\n")
+        if not shutil.which("setsid"):
+            exe(fakes / "setsid", '#!/bin/sh\nexec "$@"\n')
+        iso, img = self.file(f"build-{mode}/MX-25.4_Xfce_x64.iso", "x"), self.file(f"build-{mode}/rescue.img", "x")
+        r = subprocess.run([BASH, str(tv / "make-mx.sh"), self.NAME, str(iso), str(img), str(t / "w")], capture_output=True, text=True, timeout=120,
+                           env={**os.environ, "PATH": f"{fakes}{os.pathsep}{os.environ['PATH']}", "TMPDIR": str(tmp), "ADD_SSH_KEY": str(tv / "add-ssh-key.sh"),
+                                "T": str(t), "MODE": mode, "KEY": self.PASSPHRASE, "ROOT_U": ROOT, "HOME_U": HOME})
+        self.assertEqual(list(tmp.iterdir()), [], "the scratch is left")
+        self.assertNotIn(self.PASSPHRASE, r.stdout + r.stderr)
+        return r.returncode, r.stdout + r.stderr, t / "w"
+
+    @unittest.skipUnless(shutil.which("timeout"), "no timeout(1) here")
+    def test_a_build(self):
+        rc, out, w = self.build()
+        self.assertEqual(rc, 0, out)
+        self.assertIn('snapshot "fresh-install"', out.splitlines()[-1])
+        self.assertIn("ok    the initramfs asked for the passphrase on the serial port, for /'s volume only", out)
+        self.assertEqual(sorted(p.name for p in w.iterdir()), [
+            "bootstrap.log", "check-boot-serial.log", "check-boot.txt", "console-passphrase", "first-boot-serial.log", "guest-setup.log", "id_ed25519",
+            "id_ed25519.pub", "install-serial.log", "install.log", "mx254luks.qcow2", "root-password", "uefi-vars.fd", "vm-run-options"])
+        # What the farm reads, as it reads it; the secrets are the owner's only.
+        self.assertEqual((w / "console-passphrase").read_text(), self.PASSPHRASE)
+        for f in ("console-passphrase", "id_ed25519", "root-password"):
+            self.assertEqual((w / f).stat().st_mode & 0o777, 0o600, f)
+        options = "--uefi --no-secure-boot --guest-vars uefi-vars.fd --disk-serials BKOMXTEST --memory 4096"
+        self.assertEqual((w / "vm-run-options").read_text(), options + "\n")
+        self.assertEqual((w.parent / "vm-run.args").read_text(), f"{options} --snapshot mx254luks.qcow2")
+        self.assertEqual((w.parent / "qemu-img.args").read_text(), "snapshot -c fresh-install mx254luks.qcow2\n")
+        self.assertIn("checks </dev/null 2>&1; exit $fail\n", (w.parent / "check-script").read_text())
+        # A built guest is never overwritten.
+        before = {p.name: p.read_bytes() for p in w.iterdir()}
+        r = subprocess.run([BASH, str(w.parent / "testvm/make-mx.sh"), self.NAME, str(w.parent / "MX-25.4_Xfce_x64.iso"), str(w.parent / "rescue.img"), str(w)],
+                           capture_output=True, text=True, timeout=30, env={**os.environ, "PATH": f"{w.parent}/bin{os.pathsep}{os.environ['PATH']}",
+                                                                            "ADD_SSH_KEY": str(w.parent / "testvm/add-ssh-key.sh")})
+        self.assertEqual(r.returncode, 1)
+        self.assertIn("already exists; move it away", r.stderr)
+        self.assertEqual({p.name: p.read_bytes() for p in w.iterdir()}, before)
+
+    @unittest.skipUnless(shutil.which("timeout"), "no timeout(1) here")
+    def test_builds_that_fail(self):
+        for mode, why in (("install", "the install failed (exit 1)"), ("check", "the check boot isn't right"),
+                          ("words", "the guest never answered on SSH"),
+                          ("silent", "prompt never showed on the serial console"), ("home", "asked for /home's volume too"),
+                          ("grub", "GRUB asked for a passphrase"), ("nologin", "no login prompt on ttyS0"),
+                          ("leak", "the passphrase is in ./check-boot-serial.log")):
+            with self.subTest(mode=mode):
+                rc, out, w = self.build(mode)
+                self.assertEqual(rc, 1, out)
+                self.assertIn(why, out)
+                self.assertFalse((w.parent / "qemu-img.args").exists(), "a snapshot of a guest that isn't right")
+                # The evidence is kept, with the keys while the disk has no other copy of them.
+                kept = [p for p in w.iterdir() if p.name.startswith("failed-")]
+                self.assertEqual(len(kept), 1)
+                names = sorted(p.name for p in kept[0].iterdir())
+                if mode == "install":
+                    self.assertTrue({"disk-passphrase", "id_ed25519", "vars.fd", "bootstrap.log"} <= set(names), names)
+                    self.assertEqual((kept[0] / "disk-passphrase").stat().st_mode & 0o777, 0o600)
+                else:
+                    self.assertEqual(names, ["vm-run.log"])
+                self.assertNotIn("setup.sh", names)
+
+    def test_the_prompt_is_console_boots(self):
+        # The words the builder counts are decrypt_keyctl's, which the VM's
+        # console-boot.py answers (test_console_boot.py types at them).
+        boot = (TESTVM / "console-boot.py").read_text()
+        lines = re.findall(r"^PROMPT = .*$", boot, re.M)
+        self.assertEqual(len(lines), 2)
+        ns = {"re": re}
+        exec("\n".join(lines), ns)      # our own file's two regular expressions
+        self.assertTrue(ns["PROMPT"].search(f"\r\nCaching passphrase for luks-{ROOT}: ".encode()))
+        self.assertIn('grep -aoE "Caching passphrase for $1" check-boot-serial.log', self.make)
+        # In a block that keys no registered guest's cell.
+        self.assertRegex(boot, r"(?s)\n# t2-only: mx254luks\n(?:# [^\n]*\n)+PROMPT = re\.compile\(PROMPT\.pattern [^\n]*\n# t2-only-end\n")
+        for spec in (TESTVM / "test2/holt/spec.json", TESTVM / "test2/guest/spec.json", TESTVM / "test2/classes.json"):
+            self.assertNotIn(self.NAME, spec.read_text(), "registered: console-boot.py's t2-only markers have to go")
+
+    def test_builder_refuses(self):
+        self.assertTrue(os.access(self.MAKE, os.X_OK))
+        other, iso, img, w = self.file("other.iso", "x"), self.file("MX-25.4_Xfce_x64.iso", "x"), self.file("rescue.img", "x"), self.t / "w"
+        for args, why in ((["mx25", "/x", "/y", "/z"], "NAME is mx254luks"), ([self.NAME], "usage:"),
+                          ([self.NAME, "/nonexistent.iso", "/y", "/z"], "no such ISO"),
+                          ([self.NAME, other, "/y", w], "the ISO should be MX-25.4_Xfce_x64.iso"),
+                          ([self.NAME, iso, self.t / "none.img", w], "no such rescue image")):
+            r = subprocess.run([BASH, str(self.MAKE), *map(str, args)], capture_output=True, text=True, timeout=30)
+            self.assertEqual(r.returncode, 1)
+            self.assertIn(why, r.stderr)
+            self.assertFalse(w.exists())
+        self.assertEqual(re.search(r"^ISO_NAME=(\S+)$", self.make, re.M).group(1), pinned("ISO_NAME"))
+        self.assertRegex(QTEXT, r"(?m)^SERIAL=BKOMXTEST ")
+
+    def test_what_ht1_reads(self):
+        # ht1.sh types a guest's console-passphrase at every boot, boots it on
+        # copies of uefi-vars.fd with --no-secure-boot (GVARS), and reads its
+        # vm-run-options and id_ed25519 from ~/backotter-work/vms/GUEST.
+        ht1 = (TESTVM / "holttest1d" / "ht1.sh").read_text()
+        for f in ("console-passphrase", 'gkey=$W/vms/$G/id_ed25519', '$W/vms/$G/vm-run-options', "W=/home/m/backotter-work",
+                  '--guest-vars) d=${o[++i]}', "devpath=Partition\\(", '" --no-secure-boot "'):
+            self.assertIn(f, ht1)
+        # Its words for a crypttab entry with a key file, which neither volume is.
+        self.assertIn("grep -aq 'Please unlock disk'", ht1)
+
+    @unittest.skipUnless(shutil.which("shellcheck"), "no shellcheck here")
+    def test_shellcheck(self):
+        r = subprocess.run(["shellcheck", "-S", "warning", str(self.MAKE)], capture_output=True, text=True, timeout=120)
+        self.assertEqual(r.returncode, 0, r.stdout)
 
 
 if __name__ == "__main__":

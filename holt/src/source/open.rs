@@ -3744,9 +3744,14 @@ impl<'a> Opener<'a> {
             1 => {
                 let root = cands.remove(0).0;
                 if let RootAt::Dev { dev, .. } | RootAt::Btrfs { dev, .. } = &root.at {
-                    // (--allow-uncovered lets another array's halves by.)
-                    let on = self.disk_of(dev).map(|d| &d.name);
-                    self.no_halves(|d| on == Some(&d.dev))?;
+                    // (--allow-uncovered lets another array's halves by.)  The
+                    // seeds of a btrfs have files of the system too.
+                    let f = self.btrfs.iter().find(|f| f.members.contains(dev));
+                    let seeds = f.map_or(&[][..], |f| &f.seeds);
+                    let on: Vec<&str> = (seeds.iter().chain([dev]))
+                        .filter_map(|d| Some(self.disk_of(d)?.name.as_str()))
+                        .collect();
+                    self.no_halves(|d| on.contains(&d.dev.as_str()))?;
                 }
                 Ok(root)
             }

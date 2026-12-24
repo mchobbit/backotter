@@ -1806,6 +1806,111 @@ fn allow_uncovered_opens_no_half_of_the_systems_own_array() {
     refused(&f, "md_unhandled");
 }
 
+/// A btrfs built on a seed device has files of the system on that one's disk
+/// as well (QA 66).  Of a seed on a RAID1 that is partitioned inside, the array
+/// is looked at first: its disks' seeds are no copies to disconnect, nor is the
+/// seed away where its disk shows no partitions.  And --allow-uncovered opened
+/// the system with one disk's seed, though the other had only lost its table.
+#[test]
+fn a_seed_device_on_a_raid1_is_the_arrays_first() {
+    let marked = "/dev/vdb and /dev/vdc are marked as disks of one RAID1";
+    let disk = |d: &str| {
+        let mut img = md_own_mbr("1.0", 1, u32::from(d != "/dev/vdb"), &[0, 1], 40);
+        let seed = crate::probe::btrfs::sample::image("", 0);
+        img[4096 * 512..][..seed.len()].copy_from_slice(&seed);
+        (md_disk(d), img, md_export(d, 40))
+    };
+    let shows = |d: &str| {
+        let (node, img, export) = disk(d);
+        let seed = n(&format!("{d}2"), "part", "btrfs").uuid("SEED");
+        (node.kid(seed), img, export)
+    };
+    let lost = |d: &str| {
+        let (node, mut img, export) = disk(d);
+        img[..512].fill(0);
+        (node, img, export)
+    };
+    let both = || vec![shows("/dev/vdb"), shows("/dev/vdc")];
+    for (seeds, allow_uncovered, code, says) in [
+        (both(), false, "md_unhandled", marked),
+        (both(), true, "btrfs_copies", marked),
+        (
+            vec![shows("/dev/vdb"), lost("/dev/vdc")],
+            true,
+            "md_unhandled",
+            marked,
+        ),
+        (
+            vec![disk("/dev/vdb")],
+            false,
+            "partitions_unread",
+            "blockdev --rereadpt /dev/vdb",
+        ),
+        (vec![shows("/dev/vdb")], false, "", ""),
+    ] {
+        let vda = n("/dev/vda", "disk", "").kid(n("/dev/vda2", "part", "btrfs").uuid("FS1"));
+        let mut rig = vec![(vda, vec![0; 512], String::new())];
+        rig.extend(seeds);
+        let names: Vec<String> = (rig.iter())
+            .flat_map(|d| d.0.kids.iter())
+            .map(|k| k.o[0].1.as_str().unwrap().to_string())
+            .collect();
+        let names: Vec<&str> = names.iter().map(String::as_str).collect();
+        let devs: Vec<SeededDev<'_>> = (names.iter())
+            .map(|d| match *d {
+                "/dev/vda2" => (*d, "FS1", 2, 23, &[(1, "SEED"), (2, "FS1")][..]),
+                _ => (*d, "SEED", 1, 10, &[(1, "SEED")][..]),
+            })
+            .collect();
+        let array = n("/dev/md127", "raid1", "").uuid("");
+        let runs: Vec<N> = (rig.iter())
+            .map(|d| match d.0.kids.len() {
+                0 => md_holds(d.0.clone(), &array),
+                _ => d.0.clone(),
+            })
+            .collect();
+        let top = format!("{WORK}/top-FS1");
+        let f = md_rig(&rig, &runs)
+            .text(
+                &["btrfs", "subvolume", "get-default", &top],
+                "ID 5 (FS_TREE)\n",
+            )
+            .text(&["btrfs", "subvolume", "list", "-q", &top], "")
+            .text(&["btrfs", "inspect-internal", "rootid", ALT], "5\n")
+            .content(
+                "/dev/vda2",
+                &[
+                    ("etc/fstab", "UUID=FS1 / btrfs defaults 0 0\n"),
+                    ("etc/os-release", "ID=debian\n"),
+                ],
+            );
+        let f = seeded_devs(on_disk(f, "/dev/vda2", "/dev/vda"), &names, &devs);
+        let disks: Vec<&str> = (rig.iter())
+            .map(|d| &d.0.o[0].1.as_str().unwrap()[5..])
+            .collect();
+        let o = Opts {
+            allow_uncovered,
+            ..opts(&disks, &[])
+        };
+        let (c, v) = open(&f, &o);
+        if code.is_empty() {
+            ok_or_show(c, &v, &f);
+            assert_eq!(v.str_at(&["root", "dev"]), Some("/dev/vda2"));
+            let notes = v.get("notes").unwrap().compact();
+            assert!(
+                notes.contains("/dev/vdb is marked as a disk of a RAID1 ("),
+                "{notes}"
+            );
+            continue;
+        }
+        assert_eq!(c, 1, "{code}: opened {}", v.pretty());
+        let (is, text) = refusal(&v);
+        assert_eq!(is, code, "{text}");
+        assert!(text.contains(says), "{says}: {text}");
+        all_closed(&f, &["/dev/vda", "/dev/vdb"]);
+    }
+}
+
 /// mdadm takes the partitions away from a disk whose array it assembles, and
 /// to stop it doesn't bring them back.
 #[test]

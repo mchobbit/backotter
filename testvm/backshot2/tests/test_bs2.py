@@ -1247,6 +1247,8 @@ class TestJudgeExpect(unittest.TestCase):
                 lines = r.stdout.splitlines()
                 self.assertIn(flags, lines)
                 self.assertIn(reformat, lines)
+                # (judge.py fs: load may set the prefix of a store system's GRUB for the case's layout.)
+                self.assertIn("BS2_FSJUDGE=(--drifted --new-uuids)", lines)
                 self.assertNotIn("--reformat", r.stdout)
 
     def test_bs2_reformat_sets_ht_reformat(self):

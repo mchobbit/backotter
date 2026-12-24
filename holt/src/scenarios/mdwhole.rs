@@ -7,10 +7,12 @@ use crate::json::Value;
 use crate::load::codes::ProblemCode;
 use crate::load::layout::Layout;
 use crate::load::target::{erase_gate, prepare, table_record, table_record_text};
+use crate::load::unmakeable::NEWER;
 use crate::load::{Options, Parsed, parse_args};
 use crate::probe::md;
 use crate::sys::{FakeRunner, Sys};
 use crate::testutil::Tree;
+use crate::wholedisk::as_before::unmarked;
 
 const SIZE: usize = 8 << 20;
 
@@ -156,7 +158,9 @@ fn erase_is_never_said_of_what_this_restore_wrote() {
 }
 
 /// An old MBR in front of a 1.2 member, which doesn't use that sector: the
-/// table goes, the array needn't be made again.
+/// table goes, the array needn't be made again.  The dump says that this
+/// bko-holt made it, so load doesn't say to dump again with this one: it
+/// would only of an older one's.
 #[test]
 fn an_empty_mbr_before_a_member_is_cleared_in_place() {
     let mbr = |i: u16, at_end: bool, loader: bool| {
@@ -176,6 +180,16 @@ fn an_empty_mbr_before_a_member_is_cleared_in_place() {
         let v = dump(|i| mbr(i, version == "1.0", loader), version);
         let w = warning_texts(&v);
         let p = planned(&v).problems;
+        assert_eq!(
+            v.at(&["tool", "features"]),
+            Some(&Value::from(vec!["whole_disk_content"]))
+        );
+        let old = planned(&unmarked(v)).problems;
+        let newer = |x: &String| x.ends_with(NEWER);
+        assert_eq!(p.iter().filter(|x| newer(x)).count(), 0, "{p:?}");
+        // (Of a boot loader's MBR, an older dump lacks nothing.)
+        let of = if loader { 0 } else { 2 };
+        assert_eq!(old.iter().filter(|x| newer(x)).count(), of, "{old:?}");
         for n in ["sdb", "sdc"] {
             let what = format!("{n}: its table in the dump is an MBR with no partition");
             for list in [&w, &p] {

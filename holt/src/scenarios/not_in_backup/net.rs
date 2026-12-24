@@ -1146,7 +1146,7 @@ fn sized(v: &Value, of: &[(&str, u64)]) -> Value {
 #[test]
 fn sizes_leave_nothing_open_in_a_new_dump() {
     let t = machine();
-    let disk = |at| fstab_line(0x66, at);
+    let (k, h) = (|at| fstab_line(0x66, at), |at| subvol_line("/@h", at));
     let sizes = [
         ("sda1", 60),
         ("sdk1", 20),
@@ -1167,15 +1167,15 @@ fn sizes_leave_nothing_open_in_a_new_dump() {
     let tmpfs = "tmpfs /srv tmpfs noauto 0 0\n".to_string();
     for (fstab, mounts, says) in [
         // A share was mounted where fstab has a disk, or above.
-        (disk("/srv"), &[('n', "/", "/srv")][..], vec![theirs(FIRST, "/srv")]),
+        (k("/srv"), &[('n', "/", "/srv")][..], vec![theirs(FIRST, "/srv")]),
         (
-            disk("/srv/data"),
+            k("/srv/data"),
             &[('n', "/", "/srv")],
             vec![theirs(FIRST, "/srv/data (if anything)")],
         ),
         // The whole btrfs was, and one of its subvolumes has a line.
         (
-            subvol_line("/@h", "/srv/data"),
+            h("/srv/data"),
             &[('b', "/", "/mnt/x")],
             vec![astray(
                 TOP,

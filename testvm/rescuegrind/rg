@@ -588,15 +588,24 @@ def ceil_tenth(x):
     return math.ceil(round(x * 10, 6)) / 10
 
 
-def twostick_modes(stick, plat):
-    """How many of img-one.sh's boot modes for PLAT are *-2stick* (as img-lanes.sh counts)."""
+# uefi-restore-ram-otherdisk's backup and restored disks, in TMPDIR: img-lanes.sh's modetmp.
+OTHERDISK_TMP_GIB = 5.5
+
+
+def boot_modes(stick, plat):
+    """img-one.sh's boot modes for PLAT ([] when it can't be read)."""
     var = "MODES_linux" if plat == "linux" else "MODES_other"
     try:
         with open(os.path.join(stick, "img-one.sh"), encoding="utf-8") as f:
             m = re.search(rf'^{var}="([^"]*)"', f.read(), re.M)
     except OSError:
-        return 0
-    return sum(1 for x in (m.group(1).split() if m else ()) if "-2stick" in x)
+        return []
+    return m.group(1).split() if m else []
+
+
+def twostick_modes(stick, plat):
+    """How many of img-one.sh's boot modes for PLAT are *-2stick* (as img-lanes.sh counts)."""
+    return sum(1 for x in boot_modes(stick, plat) if "-2stick" in x)
 
 
 def _int_file(p):
@@ -624,7 +633,8 @@ def ram_gib(w, plat, stick, width):
     n = min(twostick_modes(stick, plat), width)
     if n > 0 and b == 0:
         b = 1_600_000_000
-    img = (1 + n) * b / GIB + 0.5 if b > 0 else 0
+    x = OTHERDISK_TMP_GIB if "uefi-restore-ram-otherdisk" in boot_modes(stick, plat) else 0
+    img = (1 + n) * b / GIB + 0.5 + x if b > 0 or x > 0 else 0
     if k:
         return max(1.0, ceil_tenth(max(1.1 * k / 1048576 + 0.25, img)))
     return ceil_tenth(max(1.0 if plat == "linux" else 6.0, img))

@@ -229,6 +229,19 @@ pub(crate) fn gpt_last_kept(
 /// device's end, and its last usable LBA follows it there when the device
 /// is bigger, as far before it as the source's was.
 pub fn plan(disk: &Value, size: u64) -> Result<Vec<(u64, Vec<u8>)>, String> {
+    writes(disk, size, true)
+}
+
+/// Whether write-table takes `disk` for a device of `size` bytes, the bytes
+/// of its imaged ESPs apart: load's plan asks before the disks are wiped.
+/// (A bug report's copy has other bytes there, and is planned as the dump.)
+pub(crate) fn check(disk: &Value, size: u64) -> Result<(), String> {
+    writes(disk, size, false)?;
+    zero_spans(disk, size).map(|_| ())
+}
+
+/// `plan`'s writes, without the imaged ESPs' unless IMAGES.
+fn writes(disk: &Value, size: u64, images: bool) -> Result<Vec<(u64, Vec<u8>)>, String> {
     let t = disk
         .get("partition_table")
         .filter(|t| !t.is_null())
@@ -314,7 +327,7 @@ pub fn plan(disk: &Value, size: u64) -> Result<Vec<(u64, Vec<u8>)>, String> {
                     .iter()
                     .filter_map(|p| {
                         u(p, "end_lba").or_else(|| {
-                            Some(u(p, "start_lba")? + u(p, "sectors")?.checked_sub(1)?)
+                            Some(u(p, "start_lba")?.saturating_add(u(p, "sectors")?.checked_sub(1)?))
                         })
                     })
                     .max()
@@ -550,7 +563,7 @@ pub fn plan(disk: &Value, size: u64) -> Result<Vec<(u64, Vec<u8>)>, String> {
     // An unmounted ESP's bytes (other/'s esp_image), where they were, in
     // whole sectors (`esp_writes`).
     for p in &parts {
-        if let Some(img) = p.get("esp_image") {
+        if let Some(img) = p.get("esp_image").filter(|_| images) {
             out.extend(esp_writes(p, img, ss, size)?);
         }
     }
@@ -788,7 +801,7 @@ impl WriteAt for &std::fs::File {
 }
 
 /// The sector size write-table writes DISK's table in (`plan` checks it).
-fn sector_size(disk: &Value) -> u64 {
+pub(crate) fn sector_size(disk: &Value) -> u64 {
     disk.get("partition_table")
         .and_then(|t| u(t, "sector_size"))
         .unwrap_or(512)

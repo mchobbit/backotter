@@ -295,7 +295,14 @@ if os.environ.get("IMG_BOOT_RELAY"):
     _RELAY_PATH = os.environ["IMG_BOOT_RELAY"]
 
     def serve(con, bt, lines, out=None):  # noqa: F811 (the relay's serve, IMG_BOOT_RELAY only)
-        return serve_relay(con, bt, lines, out=out, listener=relay_listener(_RELAY_PATH))
+        try:
+            listener = relay_listener(_RELAY_PATH)
+        except OSError as e:
+            # (As rescue_up says it: ht1.sh's img_dead then waits no more for the rescuer.)
+            print(f"img-boot: console-rescue FAIL: no socket for rescue-drive.py at {_RELAY_PATH}: {e}; no sshd started",
+                  file=out or sys.stderr, flush=True)
+            return None
+        return serve_relay(con, bt, lines, out=out, listener=listener)
 
 
 # t2-only-end

@@ -921,9 +921,14 @@ impl<'a> OwnPlaces<'a> {
 
     /// ESPS, the mounted ones and where each is, with the system's own first:
     /// on a disk of what is mounted at /, as gpt-auto has it, and of two there
+    /// STARTED, the one that the boot loader says it was started from, else
     /// the one at gpt-auto's place.  Another's may be mounted anywhere, and
     /// before it.
-    pub(crate) fn own_first(&self, mut esps: Vec<(String, String)>) -> Vec<(String, String)> {
+    pub(crate) fn own_first(
+        &self,
+        mut esps: Vec<(String, String)>,
+        started: Option<&str>,
+    ) -> Vec<(String, String)> {
         if esps.len() < 2 {
             return esps;
         }
@@ -933,7 +938,8 @@ impl<'a> OwnPlaces<'a> {
         let own = root.map(|d| disks_of(&all, &d)).unwrap_or_default();
         esps.sort_by_key(|(dev, at)| {
             let beside = disks_of(&all, dev).iter().any(|d| own.contains(d));
-            (!beside, !["/boot", "/efi"].contains(&at.as_str()))
+            let place = ["/boot", "/efi"].contains(&at.as_str());
+            (!beside, started != Some(dev.as_str()), !place)
         });
         esps
     }

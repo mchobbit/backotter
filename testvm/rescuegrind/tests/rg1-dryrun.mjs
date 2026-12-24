@@ -42,6 +42,8 @@ const answer = (label, prompt) => {
 const agent = async (prompt, o) => {
   calls.push({ label: o.label, model: o.model || '', effort: o.effort || '', phase: o.phase || '', n: prompt.length,
     fbsd: /freebsd only on [^.]*pick-host --all --reserve \d+ \d+ --guest freebsd15-builder'/.test(prompt),
+    big: /linux only on [^.]*pick-host --all --reserve \d+ \d+' prints/.test(prompt),   // (the big hosts)
+    reserve: [...prompt.matchAll(/--reserve (\d[\d.]*) (\d[\d.]*)([^;,.')]*)/g)].map(m => [+m[1], +m[2], m[3].trim()]),
     push: /git -C \S+ push /.test(prompt), never_push: prompt.includes('NEVER git push'), merge: /merge --no-edit/.test(prompt),
     words: (prompt.match(/rg --host H (l\d) (\w+)/g) || []).concat(prompt.match(/rg l2 run/g) || []),
     plats: (/Platforms to build: (\[.*?\]) \(mode/.exec(prompt) || [null, ''])[1] })

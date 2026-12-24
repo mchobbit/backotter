@@ -14,6 +14,7 @@
 //! the same table.
 
 use super::codes::{Note, NoteCode, Notes, Problem, ProblemCode, Problems};
+use super::commands::{F2FS_MOST, ext_cluster_ratio, resize_for};
 use crate::json::Value;
 use crate::report::human;
 
@@ -86,6 +87,8 @@ struct ExtResized {
     inodes: u64,
     reserved_gdt_blocks: Option<u64>,
     reserved_blocks: Option<u64>,
+    /// The feature that stops it short of the size asked for (`ext_most`).
+    stopped: Option<&'static str>,
 }
 
 /// Whether ext block group G holds a superblock backup (`ext2fs_bg_has_super)`:
@@ -107,13 +110,172 @@ fn ext_has_super(g: u64, feats: &[&str]) -> bool {
     })
 }
 
+/// The inode table blocks a group of the ext filesystem C has in GROUPS
+/// groups, its inodes kept: as many inodes a group as mke2fs -N gives it
+/// (enough for them all, whole blocks of them, a multiple of 8, and 2^32 - 1
+/// in all at most).  0 where the dump doesn't give what it takes.
+fn ext_inode_blocks(c: &Value, groups: u64) -> u64 {
+    let n = |k: &str| u(c, k).filter(|&x| x > 0);
+    let (Some(bs), Some(isz), Some(inodes)) = (n("block_size"), n("inode_size"), n("inodes"))
+    else {
+        return 0;
+    };
+    let groups = groups.max(1);
+    let per = (bs / isz).max(1);
+    let ipg = inodes.div_ceil(groups).div_ceil(per).saturating_mul(per);
+    let ipg = ipg.max(8).min(u64::from(u32::MAX) / groups);
+    (ipg / per.max(8) * per.max(8)).div_ceil(per)
+}
+
+/// Whether the ext filesystem C has the feature F.
+fn ext_has(c: &Value, f: &str) -> bool {
+    c.get("features")
+        .and_then(Value::as_array)
+        .is_some_and(|a| a.iter().any(|x| x.as_str() == Some(f)))
+}
+
+/// How many of TO blocks mke2fs makes of the ext filesystem C with the
+/// features it has, and the feature that stops it there, "" where it makes
+/// them all (e2fsprogs misc/mke2fs.c and lib/ext2fs/initialize.c); RSV, the
+/// reserved GDT blocks load asks for, and ITB, the inode table's blocks a
+/// group, by the number of groups.
+/// Past 2^32 - 1 blocks it refuses one without `64bit`, and leaves
+/// `resize_inode` out where none are asked for.  Without `meta_bg` a group
+/// holds all the group descriptors and the reserved GDT blocks (mke2fs's own
+/// number of them, where none are asked for): past 3/4 of it mke2fs turns
+/// `meta_bg` on, and past what the inode table and 3 blocks leave it refuses.
+fn ext_most(c: &Value, to: u64, rsv: u64, itb: impl Fn(u64) -> u64) -> (u64, &'static str) {
+    let has = |f: &str| ext_has(c, f);
+    let max = u64::from(u32::MAX);
+    let mut most = if to > max && !has("64bit") {
+        (max, "no 64bit")
+    } else if to > max && has("resize_inode") && rsv == 0 {
+        (max, "resize_inode")
+    } else {
+        (to, "")
+    };
+    // bigalloc: whole clusters.
+    let ratio = ext_cluster_ratio(c);
+    most.0 = most.0 / ratio * ratio;
+    let bs = u(c, "block_size").unwrap_or(0);
+    let bpg = u(c, "blocks_per_group").unwrap_or(0);
+    if bs == 0 || bpg == 0 || has("meta_bg") {
+        return most;
+    }
+    let first = u(c, "first_data_block").unwrap_or(u64::from(bs == 1024));
+    let desc = u(c, "descriptor_size").filter(|&d| d >= 32).unwrap_or(64);
+    let gdpb = (bs / if has("64bit") { desc } else { 32 }).max(1);
+    let groups = |n: u64| n.saturating_sub(first).div_ceil(bpg);
+    // More groups have more descriptors, but smaller inode tables where the
+    // inodes stay: from the size asked for down, the first that fits.
+    loop {
+        let n = groups(most.0);
+        let db = n.div_ceil(gdpb);
+        // Its own number is what 1024 times the size would need, 2^32 - 1
+        // blocks at most, and a block's worth of pointers at most.
+        let own = groups(most.0.saturating_mul(1024).min(max)).div_ceil(gdpb);
+        let rsv = if has("resize_inode") && rsv == 0 {
+            own.saturating_sub(db).min(bs / 4)
+        } else {
+            rsv
+        };
+        let room = (bpg - bpg.div_ceil(4)).min(bpg.saturating_sub(itb(n).saturating_add(3)));
+        if n == 0 || db.saturating_add(rsv) <= room {
+            return most;
+        }
+        let blocks = room.saturating_sub(rsv) * gdpb * bpg;
+        most = (blocks + first, "no meta_bg");
+    }
+}
+
+/// `ext_most` of the ext filesystem C as load makes it, its inodes and its
+/// reserved GDT blocks as they are.
+pub(super) fn ext_made(c: &Value, to: u64) -> (u64, &'static str) {
+    let rsv = resize_for(c).and_then(|_| u(c, "reserved_gdt_blocks"));
+    ext_most(c, to, rsv.unwrap_or(0), |groups| {
+        ext_inode_blocks(c, groups)
+    })
+}
+
+/// The most of BLOCKS blocks that mke2fs makes of the ext filesystem C once
+/// resize2fs has made it that small: its inodes a group stay, and it has
+/// reserved GDT blocks again, at most as many as a block has pointers.
+pub(super) fn ext_shrunk(c: &Value, blocks: u64) -> u64 {
+    let n = |k: &str| u(c, k).unwrap_or(0);
+    let bs = n("block_size").max(1);
+    let itb = n("inodes_per_group").saturating_mul(n("inode_size"));
+    let rsv = if ext_has(c, "resize_inode") {
+        bs / 4
+    } else {
+        0
+    };
+    ext_most(c, blocks, rsv, |_| itb.div_ceil(bs)).0
+}
+
+/// The fewest blocks on which mke2fs makes the bigalloc ext filesystem C with
+/// the inodes it has; 0 for any other, whose inodes go with its groups
+/// (`ext_resized`).  A group holds as many as a bitmap block has bits, at
+/// most, and their table beside its own blocks (`ext_most`); a last group is
+/// dropped unless it has 50 blocks more than its own.
+pub(super) fn ext_least(c: &Value) -> u64 {
+    let feats: Vec<&str> = c
+        .get("features")
+        .and_then(Value::as_array)
+        .into_iter()
+        .flatten()
+        .filter_map(Value::as_str)
+        .collect();
+    let n = |k: &str| u(c, k).unwrap_or(0);
+    let (bs, bpg, inodes) = (n("block_size"), n("blocks_per_group"), n("inodes"));
+    let fits = |groups: u64| {
+        inodes.div_ceil(groups) <= bs.saturating_mul(8)
+            // With meta_bg, a group's own blocks are 4 at most.
+            && ext_inode_blocks(c, groups).saturating_add(4) <= bpg
+            && ext_made(c, groups.saturating_mul(bpg)).1 != "no meta_bg"
+    };
+    // They fit the groups the source has: from there down to the fewest.
+    let mut groups = inodes.checked_div(n("inodes_per_group")).unwrap_or(0);
+    if !feats.contains(&"bigalloc") || groups == 0 || !fits(groups) {
+        return 0;
+    }
+    let mut few = 0;
+    while groups - few > 1 {
+        let half = few + (groups - few) / 2;
+        if fits(half) {
+            groups = half;
+        } else {
+            few = half;
+        }
+    }
+    let mut own = 2 + ext_inode_blocks(c, groups);
+    if ext_has_super(groups - 1, &feats) {
+        let desc = u(c, "descriptor_size").filter(|&d| d >= 32).unwrap_or(64);
+        let gdpb = bs / if feats.contains(&"64bit") { desc } else { 32 };
+        own += 1 + groups.div_ceil(gdpb.max(1));
+        if feats.contains(&"resize_inode") {
+            own = own.saturating_add(n("reserved_gdt_blocks"));
+        }
+    }
+    let ratio = ext_cluster_ratio(c);
+    let last = own.saturating_add(50).div_ceil(ratio).saturating_mul(ratio);
+    (groups - 1)
+        .saturating_mul(bpg)
+        .saturating_add(last.min(bpg))
+}
+
+/// `ext_most`'s feature as the note says it.
+fn ext_stop(feature: &str) -> String {
+    format!("mke2fs makes with the source's features ({feature})")
+}
+
 /// The ext filesystem C on BLOCKS blocks, as resize2fs leaves it
 /// (e2fsprogs resize/resize2fs.c `adjust_fs_info)`: the same blocks and inodes
 /// a group, as many groups as the blocks need, a last group too small for
 /// its own overhead and 50 blocks dropped (mke2fs drops it too), the inodes
 /// those groups have, the reserved GDT blocks taking up or giving back what
 /// the descriptors do, the reserved blocks keeping their share.  mke2fs -N
-/// (groups x inodes a group) -g makes exactly that.  None where the dump
+/// (groups x inodes a group) -g makes exactly that.  Growing, it stops at
+/// what mke2fs makes with the features C has (`ext_most`).  None where the dump
 /// doesn't give what it takes (or for bigalloc, whose groups count
 /// clusters); Err where no group would be left.
 fn ext_resized(c: &Value, blocks: u64) -> Result<Option<ExtResized>, String> {
@@ -150,6 +312,11 @@ fn ext_resized(c: &Value, blocks: u64) -> Result<Option<ExtResized>, String> {
     };
     let old_db = old.saturating_sub(first).div_ceil(bpg).div_ceil(gdpb);
     let itb = (ipg * isz).div_ceil(bs);
+    let reserved = |db: u64| (rsv + old_db).saturating_sub(db).min(bs / 4);
+    // One mke2fs doesn't make as it is has no most to stop at: the plan
+    // refuses it (`ext_size_problem`).
+    let made = ext_made(c, old).1.is_empty();
+    let mut stopped = None;
     let mut n = blocks;
     let (groups, db) = loop {
         if n <= first {
@@ -179,15 +346,30 @@ fn ext_resized(c: &Value, blocks: u64) -> Result<Option<ExtResized>, String> {
             n = first + (groups - 1) * bpg;
             continue;
         }
+        if made && n > old {
+            let (mut most, why) = ext_most(c, n, reserved(db), |_| itb);
+            if reserved(db) == 0 && why != "no 64bit" {
+                // At least as far as one reserved block of the source's is
+                // left to ask for.
+                most = most.max(first + (rsv + old_db).saturating_sub(1) * gdpb * bpg);
+            }
+            if n > most {
+                n = most.max(old);
+                stopped = Some(why);
+                continue;
+            }
+        }
         break (groups, db);
     };
-    let reserved_gdt_blocks = feats
-        .contains(&"resize_inode")
-        .then(|| (rsv + old_db).saturating_sub(db).min(bs / 4));
-    // resize2fs's own arithmetic, in doubles.
-    let reserved_blocks = u(c, "reserved_blocks")
-        .filter(|_| old > 0)
-        .map(|r| ((r as f64 * 100.0) / old as f64 * n as f64 / 100.0) as u64);
+    let reserved_gdt_blocks = feats.contains(&"resize_inode").then(|| reserved(db));
+    // resize2fs's own arithmetic, in doubles (which can lose one: not from a
+    // filesystem that keeps its size).
+    let reserved_blocks = u(c, "reserved_blocks").filter(|_| old > 0).map(|r| {
+        if stopped.is_some() && n == old {
+            return r;
+        }
+        ((r as f64 * 100.0) / old as f64 * n as f64 / 100.0) as u64
+    });
     Ok(Some(ExtResized {
         blocks: n,
         groups,
@@ -195,6 +377,7 @@ fn ext_resized(c: &Value, blocks: u64) -> Result<Option<ExtResized>, String> {
         inodes: groups * ipg,
         reserved_gdt_blocks,
         reserved_blocks,
+        stopped,
     }))
 }
 
@@ -203,9 +386,10 @@ const MIB: u64 = 1 << 20;
 /// What a shrinking filesystem must have free beyond the shrink itself.
 const SPARE_BYTES: u64 = 1 << 30;
 const SPARE_PCT: u64 = 5;
-/// xfsprogs' `XFS_AG_MIN_BYTES`: mkfs.xfs refuses a size whose last allocation
-/// group is a stub smaller than this, so the fit leaves that stub out.
-const XFS_AG_MIN_BYTES: u64 = 16 << 20;
+/// xfsprogs' `XFS_AG_MIN_BYTES`: mkfs.xfs leaves out a last allocation group
+/// smaller than this, with its blocks (commands.rs `xfs_made`), so the fit
+/// leaves that stub out itself.
+pub(crate) const XFS_AG_MIN_BYTES: u64 = 16 << 20;
 /// The last sector an MBR partition entry can reach: both its start and its
 /// sector count are 32-bit.
 const MBR_LAST: u64 = (1 << 32) - 1;
@@ -309,6 +493,9 @@ pub struct Fit {
     pub notes: Notes,
     /// Source disks whose table now ends where the target does, so the GPT
     /// backup header and last usable LBA go there (commands' `same_size`).
+    /// One whose fit is refused on a bigger target too: nothing is written
+    /// there, but what else the plan says of its table is of one that ends
+    /// where that target does.
     pub new_end: Vec<String>,
     pub disks: Vec<DiskFit>,
 }
@@ -341,7 +528,8 @@ pub struct DiskFit {
     /// On a bigger target, fit's words where what sits on the largest
     /// partition keeps its size and the room goes elsewhere: free extents
     /// in the volume group, a thin pool, or the partition past a
-    /// filesystem that didn't fill it.  None where the filesystem grows.
+    /// filesystem that didn't fill it, or is as big as its mkfs makes it.
+    /// None where the filesystem grows.
     pub stays: Option<String>,
     /// `--fit SRC=fill-lv`: the logical volume that took the physical
     /// volume's new extents, and its filesystem with it.  None for any
@@ -552,7 +740,12 @@ pub fn fit_each(v: &Value, targets: &[(Target, By)]) -> Fit {
     let mut out = v.clone();
     for (t, by) in targets {
         match one_by(v, t, *by) {
-            Err(problems) => f.problems.extend(problems),
+            Err(problems) => {
+                f.problems.extend(problems);
+                if t.size_bytes > source_size(v, &t.disk) {
+                    f.new_end.push(t.disk.clone());
+                }
+            }
             Ok(Outcome::Same) => {}
             Ok(Outcome::Unused(note)) => {
                 f.new_end.push(t.disk.clone());
@@ -1507,9 +1700,10 @@ fn one_raw(v: &Value, t: &Target, by: By, strict: bool) -> Result<Outcome, Vec<P
     // Where the last partition may end: a GPT keeps the source's table
     // length, so its backup header and entries take the same room at the
     // new end; an MBR's last sector is the disk's.
-    let entry_sectors = (u(table, "entry_count").unwrap_or(128)
-        * u(table, "entry_size").unwrap_or(128))
-    .div_ceil(sector);
+    let entry_sectors = u(table, "entry_count")
+        .unwrap_or(128)
+        .saturating_mul(u(table, "entry_size").unwrap_or(128))
+        .div_ceil(sector);
     let tail = if gpt { 2 + entry_sectors } else { 1 };
     if total <= tail {
         return no(why(
@@ -1520,13 +1714,19 @@ fn one_raw(v: &Value, t: &Target, by: By, strict: bool) -> Result<Outcome, Vec<P
             ),
         ));
     }
-    // The report's figure only.  A dump may call the source disk smaller
-    // than its table: wrapping, as the release build always did, never a
-    // panic.
-    let old_last = if gpt {
-        u(table, "last_usable_lba").unwrap_or_else(|| (old_size / sector).wrapping_sub(tail))
-    } else {
-        (old_size / sector).wrapping_sub(1)
+    // The report's figure only.  A disk too small for its own table has
+    // none, unless the table says it.
+    let Some(old_last) = u(table, "last_usable_lba")
+        .filter(|_| gpt)
+        .or_else(|| (old_size / sector).checked_sub(tail))
+    else {
+        return no(why(
+            "other",
+            format!(
+                "--fit-largest: the dump gives {} a size_bytes of {old_size}, too small for its own partition table",
+                t.disk
+            ),
+        ));
     };
     // A bigger GPT target keeps the source's tail past its last usable LBA
     // (write-table's and the sfdisk script's rule, writetable::gpt_last_kept):
@@ -1562,6 +1762,13 @@ fn one_raw(v: &Value, t: &Target, by: By, strict: bool) -> Result<Outcome, Vec<P
                 "--fit-largest: a partition without a number, a start or a size".into(),
             ));
         };
+        // No dump has one; `P::end` and the largest's shares count on it.
+        if sectors == 0 {
+            return no(why(
+                "other",
+                format!("--fit-largest: the layout gives partition {number} a size of 0"),
+            ));
+        }
         parts.push(P {
             i,
             number: number as u32,
@@ -1796,6 +2003,21 @@ fn one_raw(v: &Value, t: &Target, by: By, strict: bool) -> Result<Outcome, Vec<P
     }
     let delta = shrink as i64 - grow as i64;
     let new_sectors = (big.sectors as i64 - delta) as u64;
+    // One that would move to before the disk's start starts inside the
+    // largest: no table has that.
+    if let Some(m) = moved.iter().find(|m| m.start.checked_add_signed(-delta).is_none()) {
+        return no(why(
+            "other",
+            format!(
+                "--fit-largest: {} starts at sector {}, inside {} (sectors {} to {}): the dump's partitions overlap",
+                m.name,
+                m.start,
+                big.name,
+                big.start,
+                big.end()
+            ),
+        ));
+    }
 
     // A hybrid MBR's entries (beside a GPT's 0xEE one) follow the partition
     // each names: the largest's its new length, a moved one's its new
@@ -2275,8 +2497,12 @@ impl One<'_> {
     ) -> Result<(), Why> {
         let kind = s(c, "type").unwrap_or_default();
         let fills = FS_FILLS.contains(&kind.as_str());
+        // A btrfs with fewer devices here than it counts (seeds.rs): its
+        // total_bytes is all of theirs, its device's its own.
+        let own = c.get("device").and_then(|d| u(d, "total_bytes"));
         let size = u(c, "size_bytes")
             .or_else(|| Some(u(c, "blocks")? * u(c, "block_size")?))
+            .or_else(|| own.filter(|_| kind == "btrfs"))
             .or_else(|| u(c, "total_bytes"))
             .unwrap_or(0);
         if size == 0 {
@@ -2306,10 +2532,29 @@ impl One<'_> {
                 ),
             ));
         }
+        // Counts of 32 bits at most in the superblock (from_json holds them
+        // to 64 PiB only); what follows multiplies them.
+        let narrow: &[&str] = match kind.as_str() {
+            "ext2" | "ext3" | "ext4" => &["blocks_per_group", "inodes_per_group", "inode_size", "inodes", "free_inodes", "reserved_gdt_blocks", "first_data_block"],
+            "xfs" => &["ag_blocks", "log_blocks"],
+            _ => &[],
+        };
+        let wide = narrow
+            .iter()
+            .find_map(|k| Some((k, u(c, k).filter(|&n| n > u64::from(u32::MAX))?)));
+        if let Some((k, n)) = wide {
+            return Err(why("other", format!("--fit-largest: the {kind} on {dev} has {k} {n} in the dump, more than any {kind} has")));
+        }
         match kind.as_str() {
             "ext2" | "ext3" | "ext4" | "f2fs" => {
                 let bs = u(c, "block_size").filter(|&b| b > 0).ok_or_else(|| why("other", format!("--fit-largest: the dump doesn't give the block size of the {kind} on {dev}")))?;
                 let mut blocks = want / bs;
+                // What stops it short of the device, where something does.
+                let mut most = None;
+                if kind == "f2fs" && blocks > F2FS_MOST / bs {
+                    blocks = F2FS_MOST / bs;
+                    most = Some("mkfs.f2fs makes".to_string());
+                }
                 if kind != "f2fs" && u(c, "blocks") != Some(blocks) {
                     // As resize2fs would leave it: the same blocks and inodes
                     // a group, so the inodes go with the groups.  Kept, the
@@ -2319,9 +2564,10 @@ impl One<'_> {
                         why("other", format!("--fit-largest: the {kind} on {dev} {e}"))
                     })? {
                         blocks = e.blocks;
+                        most = e.stopped.map(ext_stop);
                         if let (Some(old), Some(free)) = (u(c, "inodes"), u(c, "free_inodes")) {
                             let used = old.saturating_sub(free);
-                            if e.inodes != old && used + used * SPARE_PCT / 100 > e.inodes {
+                            if e.inodes != old && used.saturating_add(used.saturating_mul(SPARE_PCT) / 100) > e.inodes {
                                 return Err(why(
                                     "inodes",
                                     format!(
@@ -2341,9 +2587,27 @@ impl One<'_> {
                         if let Some(r) = e.reserved_blocks {
                             self.put(c, at, "reserved_blocks", r);
                         }
+                    } else if new > old {
+                        let (n, why) = ext_made(c, blocks);
+                        if !why.is_empty() && n >= size / bs {
+                            blocks = n;
+                            most = Some(ext_stop(why));
+                        }
                     }
                 }
                 want = blocks * bs;
+                if let Some(most) = most {
+                    let does = if want > size { "stops at" } else { "keeps its" };
+                    let note = format!(
+                        "{dev}: the {kind} {does} {}, the most {most}: {} of {dev} stays unused",
+                        human(want),
+                        human(new - want)
+                    );
+                    if want <= size {
+                        self.stays = Some(note.clone());
+                    }
+                    self.notes.push(note);
+                }
                 self.put(c, at, "blocks", blocks);
             }
             "xfs" => {
@@ -2374,11 +2638,14 @@ impl One<'_> {
                         least
                     };
                     let rem = blocks % ag;
-                    // One group, which mkfs.xfs refuses ("at least 2
-                    // superblocks") unless it runs under fstests' variables
-                    // (`mkfs_xfs`: a filesystem under 300 MiB or an internal
-                    // log under 64 MiB): whether they apply to an XFS of
-                    // BLOCKS.
+                    // One group: mkfs.xfs refuses it ("at least 2 superblocks")
+                    // but under fstests' variables, under which `mkfs_xfs`
+                    // runs it for any XFS of one group, a source's own.  One
+                    // that --fit-largest leaves of several would lose the
+                    // second superblock the source has, so it is made only
+                    // where the variables are there for its size or its log
+                    // alone (under 300 MiB, an internal log under 64 MiB):
+                    // whether they are, for an XFS of BLOCKS.
                     let bytes = |k: &str| u(c, k).map(|n| n * bs);
                     let internal = c.get("log_internal").and_then(Value::as_bool) != Some(false);
                     let env = |blocks: u64| {
@@ -2432,9 +2699,8 @@ impl One<'_> {
                     // Still one group where the source had more (two halves
                     // can't hold the log, or, with the log on a device of
                     // its own, can't be made in whole stripe units), and
-                    // fstests' variables don't apply: mkfs.xfs would refuse
-                    // it at commit, after the partition stage, so the plan
-                    // does.
+                    // fstests' variables aren't there for its size or log:
+                    // refused, not made with one superblock behind them.
                     if blocks.div_ceil(ag) == 1 && source_groups > 1 && !env(blocks) {
                         let log = bytes("log_blocks")
                             .filter(|_| log_in_data)
@@ -2504,7 +2770,8 @@ impl One<'_> {
             );
             return Err(Why::coded(ProblemCode::DataUnknown, text).with("dev", dev));
         };
-        let need = shrink + SPARE_BYTES.max(used * SPARE_PCT / 100);
+        // (A mount's numbers aren't held to a device's: layout.rs.)
+        let need = shrink.saturating_add(SPARE_BYTES.max(used.saturating_mul(SPARE_PCT) / 100));
         self.fits.push(DataFit {
             dev: dev.to_string(),
             kind: kind.to_string(),
@@ -2644,6 +2911,13 @@ impl One<'_> {
         };
         let vg = vgs[vi].clone();
         let name = s(&vg, "name").unwrap_or_default();
+        // No sum or product of the group's extents below is past a u64 then.
+        if let Some(w) = super::sizes::vg_impossible(&vg) {
+            return Err(why(
+                "other",
+                format!("--fit-largest: the volume group {name}: {w}"),
+            ));
+        }
         let pvs = vg
             .get("physical_volumes")
             .and_then(Value::as_array)
@@ -3104,7 +3378,8 @@ impl One<'_> {
 
     /// The VG grew by GAIN extents: its largest thin pool (by data) takes
     /// them, its data LV's last segment and the pool both GAIN longer.
-    /// None when the group has no thin pool.
+    /// None when the group has no thin pool, or the dump doesn't give the
+    /// extents it would grow (the room stays free in the group then).
     fn grow_pool(&mut self, vg: &Value, vp: &[String], gain: u64, extent: u64) -> Option<String> {
         let name = s(vg, "name").unwrap_or_default();
         let lvs = vg
@@ -3139,17 +3414,23 @@ impl One<'_> {
         let last = dsegs.len().checked_sub(1)?;
         let dp = under(vp, &["logical_volumes", &di.to_string()]);
         let pp = under(vp, &["logical_volumes", &pi.to_string()]);
-        let n = u(&dsegs[last], "extent_count").unwrap_or(0);
+        // Its size now, from its extents where the dump leaves it unknown
+        // (probe/lvm.rs `vg_summary`'s null); neither known, it isn't grown.
+        let had = u(&lvs[di], "size_bytes").or_else(|| {
+            let of: Option<Vec<u64>> = dsegs.iter().map(|g| u(g, "extent_count")).collect();
+            of?.iter().sum::<u64>().checked_mul(extent)
+        })?;
+        let n = u(&dsegs[last], "extent_count")?;
+        let pseg = pool.at(&["segments", "0"]).cloned().unwrap_or(Value::Null);
+        let pn = u(&pseg, "extent_count")?;
+        let total = had.checked_add(gain.checked_mul(extent)?)?;
         self.put(
             &dsegs[last],
             &under(&dp, &["segments", &last.to_string()]),
             "extent_count",
             n + gain,
         );
-        let total = u(&lvs[di], "size_bytes").unwrap_or(0) + gain * extent;
         self.put(&lvs[di], &dp, "size_bytes", total);
-        let pseg = pool.at(&["segments", "0"]).cloned().unwrap_or(Value::Null);
-        let pn = u(&pseg, "extent_count").unwrap_or(0);
         self.put(
             &pseg,
             &under(&pp, &["segments", "0"]),
@@ -3412,6 +3693,7 @@ impl One<'_> {
         // growing the LV would only add room inside it.
         let size = u(&fs, "size_bytes")
             .or_else(|| Some(u(&fs, "blocks")? * u(&fs, "block_size")?))
+            .or_else(|| u(fs.get("device").filter(|_| kind == "btrfs")?, "total_bytes"))
             .or_else(|| u(&fs, "total_bytes"))
             .unwrap_or(0);
         if !FS_FILLS.contains(&kind.as_str()) && size != room {
@@ -3464,6 +3746,14 @@ impl One<'_> {
         let what = self
             .resize_lv_dev(&p.vg, &p.lv, old_b, new_b)?
             .unwrap_or_else(|| kind.clone());
+        if self.stays.is_some() {
+            return Err(why(
+                "other",
+                format!(
+                    "{flag}: the {kind} on {full} is as big as its mkfs makes it, so it keeps its size"
+                ),
+            ));
+        }
         let note = format!(
             "{full} grows by {} (all {gain} new extents), and its {what} with it",
             human(gain * extent)
@@ -3706,6 +3996,9 @@ pub fn fill_lv_at(v: &Value, disk: &str) -> Option<LvAt> {
             })
     })?;
     let p = pick_lv(v, vi, "", "").ok()?;
+    if super::sizes::vg_impossible(&vgs[vi]).is_some() {
+        return None;
+    }
     let extent = u(&vgs[vi], "extent_size_bytes")?;
     let extents: u64 = vgs[vi]
         .at(&["logical_volumes", &p.li.to_string(), "segments"])
@@ -4566,6 +4859,232 @@ mod tests {
         assert_eq!(ext_resized(&bare, 3_424_947), Ok(None));
     }
 
+    /// An ext4 of BLOCKS blocks of BS bytes with FEATS, 4096 inodes and RSV
+    /// reserved GDT blocks: a big one, as the dump has it.
+    fn ext4_big(bs: u64, blocks: u64, feats: &str, rsv: u64) -> String {
+        let first = u64::from(bs == 1024);
+        let bpg = (bs * 8).min(65528);
+        let names: Vec<String> = feats.split(' ').map(|f| format!("\"{f}\"")).collect();
+        format!(
+            r#"{{"type": "ext4", "usage": "filesystem", "uuid": "0b0e2c6e-1111-4222-8333-444455556666", "label": null,
+                 "block_size": {bs}, "blocks": {blocks}, "size_bytes": {}, "free_blocks": {}, "blocks_per_group": {bpg},
+                 "first_data_block": {first}, "inode_size": 256, "inodes_per_group": 4096, "inodes": {},
+                 "reserved_gdt_blocks": {rsv}, "descriptor_size": {}, "features": ["extent", "sparse_super", {}]}}"#,
+            blocks * bs,
+            blocks / 2,
+            (blocks - first).div_ceil(bpg) * 4096,
+            if feats.contains("64bit") { 64 } else { 32 },
+            names.join(", ")
+        )
+    }
+
+    /// `--fit vda=fill` of vda1, which the filesystem C of BYTES fills, onto
+    /// a disk MORE bytes bigger: its content then, and the disk's fit.
+    fn filled(c: &str, bytes: u64, more: u64) -> (Value, DiskFit) {
+        let total = 2048 + bytes / 512 + 34;
+        let v = D::gpt(total)
+            .part(1, 2048, bytes / 512, c, "")
+            .mount("vda1", bytes, bytes / 2)
+            .build();
+        let mut f = fit_by(&v, total * 512 + more, By::Fill);
+        assert!(f.problems.is_empty(), "{:?}", f.problems);
+        let out = f.v.unwrap();
+        assert_eq!(
+            geom(&out)[0],
+            (1, 2048, (bytes + more) / 512),
+            "the partition takes it all"
+        );
+        let c = out.at(&["storage", "disks", "0", "partitions", "0", "content"]);
+        (c.unwrap().clone(), f.disks.remove(0))
+    }
+
+    /// An ext grows to what mke2fs makes with the source's features, and no
+    /// further (QA 53): past it mke2fs refuses the size, or turns
+    /// `resize_inode` off or `meta_bg` on, which format's read-back refuses,
+    /// both after the disk is wiped.  The figures are mke2fs 1.47.2's own.
+    #[test]
+    fn a_growing_ext_stops_where_mke2fs_does() {
+        const TIB: u64 = 1 << 40;
+        const MAX: u64 = u32::MAX as u64;
+        let mut wrong = vec![];
+        // (what, block size, its features, blocks, reserved GDT blocks, the
+        // TiB more, the blocks it gets, and the feature that stops it)
+        #[rustfmt::skip]
+        let cases = [
+            ("no 64bit, 4 KiB", 4096, "resize_inode", 9 << 28, 448, 8, MAX, "no 64bit"),
+            ("no 64bit, nor resize_inode", 4096, "flex_bg", 9 << 28, 0, 8, MAX, "no 64bit"),
+            ("no 64bit, 2 KiB", 2048, "resize_inode", 1 << 30, 512, 8, MAX, "no 64bit"),
+            // 65528 blocks a group: the last 63 are no group.
+            ("no 64bit, 64 KiB", 65536, "resize_inode", 1 << 31, 16, 200, MAX - 63, "no 64bit"),
+            ("64bit, resize_inode", 4096, "64bit resize_inode", 9 << 28, 896, 8, MAX, "resize_inode"),
+            // The descriptors and the reserved blocks fill 3/4 of a group.
+            ("no 64bit, 1 KiB", 1024, "flex_bg", 1 << 30, 0, 1, 1 + 6144 * 32 * 8192, "no meta_bg"),
+            ("1 KiB, resize_inode", 1024, "resize_inode", 1 << 30, 256, 1, 1 + 5888 * 32 * 8192, "no meta_bg"),
+            ("1 KiB, 64bit", 1024, "64bit", 1 << 29, 0, 1, 1 + 6144 * 16 * 8192, "no meta_bg"),
+            // mke2fs would reserve 256: the source's own go further.
+            ("1 KiB, 64bit, resize_inode", 1024, "64bit resize_inode", 756_957_184, 256, 1, 1 + 6031 * 16 * 8192, "no meta_bg"),
+            // Those mke2fs makes whole, as before.
+            ("64bit alone", 4096, "64bit flex_bg", 9 << 28, 0, 8, 17 << 28, ""),
+            ("meta_bg, 1 KiB", 1024, "64bit meta_bg", 1 << 29, 0, 1, 3 << 29, ""),
+            ("no 64bit, to 16 TiB less a GiB", 4096, "resize_inode", (3 << 30) - (1 << 18), 256, 4, (1 << 32) - (1 << 18), ""),
+            // More reserved than mke2fs's own (its -E resize=): 128 are left
+            // at 17 TiB, load asks for them, and mke2fs keeps the feature.
+            ("64bit, resize_inode, 1024 reserved", 4096, "64bit resize_inode", 10 << 28, 1024, 7, 17 << 28, ""),
+            ("the same, until one is left", 4096, "64bit resize_inode", 10 << 28, 1024, 9, 2303 * 64 * 32768, "resize_inode"),
+        ];
+        for (what, bs, feats, blocks, rsv, more, want, why) in cases {
+            let c = ext4_big(bs, blocks, feats, rsv);
+            let (c, d) = filled(&c, blocks * bs, more * TIB);
+            let (got, left) = (at(&c, &["blocks"]), blocks * bs + more * TIB);
+            let unused: Vec<&String> = d.notes.iter().filter(|n| n.contains("unused")).collect();
+            let says = match unused.as_slice() {
+                [] => why.is_empty(),
+                [n] => {
+                    !why.is_empty()
+                        && n.contains(&format!("({why})"))
+                        && n.ends_with(&format!(
+                            ": {} of vda1 stays unused",
+                            human(left - got * bs)
+                        ))
+                }
+                _ => false,
+            };
+            if got != want || !says || at(&c, &["size_bytes"]) != got * bs || d.stays.is_some() {
+                wrong.push(format!("{what}: {got} blocks, want {want}; {:?}", d.notes));
+            }
+        }
+        assert!(wrong.is_empty(), "{wrong:#?}");
+    }
+
+    /// A growing bigalloc ext keeps the inodes it has, so it has fewer a group
+    /// as its groups go up, and smaller inode tables: it stops where mke2fs
+    /// does with those, not where the source's would have it (QA 53).  The
+    /// figures are mke2fs 1.47.2's own.
+    #[test]
+    fn a_growing_bigalloc_ext_stops_where_mke2fs_does() {
+        // (what, blocks, blocks a group, inodes, the blocks it's to have, the
+        // blocks it gets, and the feature that stops it)
+        #[rustfmt::skip]
+        let cases = [
+            // 1 TiB to 2.5 TiB: inode tables of 3272 blocks, not 8192.
+            ("-i 2048", 1_u64 << 30, 16384, 1 << 29, 5 << 29, 5 << 29, ""),
+            ("-g 2048", 114_755_584, 4096, 28_689_408, 184_353_792, 184_353_792, ""),
+            // The descriptors and the reserved blocks fill 3/4 of a group.
+            ("-i 2048, to 4 TiB", 1 << 30, 16384, 1 << 29, 1 << 32, 12032 * 16 * 16384, "no meta_bg"),
+            // They and the inode table fill one.
+            ("-g 2048, more inodes", 114_755_584, 4096, 49_309_920, 184_353_792, 2701 * 16 * 4096, "no meta_bg"),
+        ];
+        let mut wrong = vec![];
+        for (what, blocks, bpg, inodes, to, want, why) in cases {
+            let bytes = blocks * 1024;
+            let c = format!(
+                r#"{{"type": "ext4", "usage": "filesystem", "uuid": "0b0e2c6e-1111-4222-8333-444455557777", "label": null,
+                     "block_size": 1024, "cluster_size": 2048, "blocks": {blocks}, "size_bytes": {bytes}, "free_blocks": {},
+                     "blocks_per_group": {bpg}, "first_data_block": 0, "inode_size": 1024, "inodes": {inodes},
+                     "inodes_per_group": {}, "reserved_gdt_blocks": 256, "descriptor_size": 64,
+                     "features": ["extent", "sparse_super", "64bit", "resize_inode", "bigalloc"]}}"#,
+                blocks / 2,
+                inodes / blocks.div_ceil(bpg),
+            );
+            let (c, d) = filled(&c, bytes, (to - blocks) * 1024);
+            let got = at(&c, &["blocks"]);
+            let says = match d.notes.as_slice() {
+                [] => why.is_empty(),
+                [n] => !why.is_empty() && n.contains(&format!("({why})")),
+                _ => false,
+            };
+            if got != want || !says || at(&c, &["inodes"]) != inodes || d.stays.is_some() {
+                wrong.push(format!("{what}: {got} blocks, want {want}; {:?}", d.notes));
+            }
+        }
+        assert!(wrong.is_empty(), "{wrong:#?}");
+    }
+
+    /// The same for f2fs, whose mkfs refuses a device of over 16 TiB, and
+    /// inside an LV that `--fit vda=fill-lv` grows.  One that is as big as
+    /// its mkfs makes it keeps its size: the verdict says so, and fill-lv
+    /// refuses it, as one that didn't fill its LV.
+    #[test]
+    fn a_filesystem_as_big_as_its_mkfs_makes_it_keeps_its_size() {
+        const TIB: u64 = 1 << 40;
+        let f2fs = |bytes: u64| {
+            format!(
+                r#"{{"type": "f2fs", "usage": "filesystem", "uuid": "0b0e2c6e-1111-4222-8333-444455558888", "label": null,
+                     "block_size": 4096, "blocks": {}, "size_bytes": {bytes}, "sector_size": 512, "features": []}}"#,
+                bytes / 4096
+            )
+        };
+        let (c, d) = filled(&f2fs(10 * TIB), 10 * TIB, 8 * TIB);
+        assert_eq!(
+            (at(&c, &["blocks"]), at(&c, &["size_bytes"])),
+            (1 << 32, 16 * TIB)
+        );
+        let note =
+            "vda1: the f2fs stops at 16 TiB, the most mkfs.f2fs makes: 2 TiB of vda1 stays unused";
+        assert_eq!((d.notes, d.stays), (vec![note.to_string()], None));
+        let (c, d) = filled(&f2fs(16 * TIB), 16 * TIB, 8 * TIB);
+        assert_eq!(at(&c, &["blocks"]), 1 << 32);
+        let note =
+            "vda1: the f2fs keeps its 16 TiB, the most mkfs.f2fs makes: 8 TiB of vda1 stays unused";
+        assert_eq!(
+            (d.notes, d.stays.as_deref()),
+            (vec![note.to_string()], Some(note))
+        );
+        let max = u64::from(u32::MAX);
+        let (c, d) = filled(&ext4_big(4096, max, "resize_inode", 0), max * 4096, 8 * TIB);
+        assert_eq!(at(&c, &["blocks"]), max);
+        let note = "vda1: the ext4 keeps its 16 TiB, the most mke2fs makes with the source's features (no 64bit): 8 TiB of vda1 stays unused";
+        assert_eq!(
+            (d.notes, d.stays.as_deref()),
+            (vec![note.to_string()], Some(note))
+        );
+
+        // vda1 a PV with one LV of BYTES on all of it, holding FS; and a
+        // disk 8 TiB bigger.
+        let lvm = |fs: &str, bytes: u64| {
+            let pv_bytes = bytes + EXT;
+            let total = 2048 + pv_bytes / 512 + 34;
+            let v = D::gpt(total)
+                .part(1, 2048, pv_bytes / 512, &pv(), "")
+                .vg(vg(
+                    "vda1",
+                    pv_bytes,
+                    bytes / EXT,
+                    &[("root", bytes / EXT, vec![0])],
+                ))
+                .dm(lv_dm("dm-0", "root", "vda1", bytes, fs))
+                .mount_on("dm-0", "/", bytes, TIB)
+                .build();
+            (v, total * 512 + 8 * TIB)
+        };
+        let (v, size) = lvm(&ext4_big(4096, 9 << 28, "resize_inode", 448), 9 * TIB);
+        let f = fit_by(&v, size, By::FillLv);
+        assert!(f.problems.is_empty(), "{:?}", f.problems);
+        let dm =
+            f.v.as_ref()
+                .unwrap()
+                .at(&["storage", "dm_devices", "0"])
+                .unwrap();
+        assert_eq!(
+            (at(dm, &["size_bytes"]), at(dm, &["content", "blocks"])),
+            (17 * TIB, max)
+        );
+        assert!(
+            f.disks[0]
+                .notes
+                .iter()
+                .any(|n| n.starts_with("dm-0: the ext4 stops at 16 TiB, ")
+                    && n.ends_with(": 1 TiB of dm-0 stays unused")),
+            "{:?}",
+            f.disks[0].notes
+        );
+        let (v, size) = lvm(&f2fs(16 * TIB), 16 * TIB);
+        assert_eq!(
+            lv_refused(&v, size),
+            "vda -> /dev/sdb: --fit vda=fill-lv: the f2fs on vg0/root is as big as its mkfs makes it, so it keeps its size"
+        );
+    }
+
     #[test]
     fn ext_backups_are_in_groups_0_1_and_powers_of_3_5_7() {
         let sparse = ["sparse_super"];
@@ -4615,6 +5134,47 @@ mod tests {
             .build();
         let e = refused(&v, (total - 464_835_584 / 512) * 512, 9).is("inodes");
         assert!(e.contains("inodes in use"), "{e}");
+    }
+
+    /// Numbers no dump holds, in a damaged or edited layout: a problem, not
+    /// a division by zero.
+    #[test]
+    fn sizes_of_0_are_refused() {
+        let blocks = 20 * G / 8;
+        let total = 2048 + 20 * G + 34;
+        let smaller = (total - 2 * G) * 512;
+        for (ty, size) in [("ext4", smaller), ("f2fs", smaller), ("xfs", smaller), ("ext4", (total + 2 * G) * 512)] {
+            let c = if ty == "xfs" {
+                xfs(blocks, blocks / 4)
+            } else {
+                ext4(blocks, Some(blocks / 2)).replace("ext4", ty)
+            };
+            let c = c.replace(r#""block_size": 4096"#, r#""block_size": 0"#);
+            let v = D::gpt(total)
+                .part(1, 2048, 20 * G, &c, "")
+                .mount("vda1", blocks * 4096, 6 * GIB)
+                .build();
+            let e = refused(&v, size, 50).is("other");
+            assert!(e.contains("doesn't give the block size of the") && e.contains("on vda1"), "{ty}: {e}");
+        }
+        // The largest, another one, and one that only its bytes give.
+        for (n, sectors) in [(1, 0), (2, 0), (2, 1)] {
+            let mut d = D::gpt(total)
+                .part(1, 2048, 1, &ext4_on(8, 0), "")
+                .part(2, 4096, 1, &ext4_on(8, 0), "");
+            if n == 2 {
+                d.parts[0] = d.parts[0].replace(r#""sectors": 1,"#, &format!(r#""sectors": {},"#, 10 * G));
+            } else {
+                d.parts[0] = d.parts[0].replace(r#""sectors": 1,"#, r#""sectors": 0,"#);
+            }
+            d.parts[1] = if sectors == 0 {
+                d.parts[1].replace(r#""sectors": 1,"#, r#""sectors": 0,"#)
+            } else {
+                d.parts[1].replace(r#""sectors": 1,"#, "").replace(r#""size_bytes": 512,"#, r#""size_bytes": 511,"#)
+            };
+            let e = refused(&d.build(), smaller, 50).is("other");
+            assert!(e.contains(&format!("gives partition {n} a size of 0")), "{e}");
+        }
     }
 
     #[test]
@@ -5762,6 +6322,70 @@ mod tests {
                 ("most_bytes", (4607 * EXT).to_string()),
             ]
         );
+    }
+
+    /// A thin pool takes a bigger PV's new extents: its data LV's size is
+    /// counted from its extents where the dump leaves it unknown (probe/lvm.rs
+    /// `vg_summary`'s null), never from 0; with its extents unknown too, the
+    /// room stays free in the group (the review of og2 322f48a8244e45ed's
+    /// fix, fit.rs `grow_pool`).
+    #[test]
+    fn a_thin_pool_grows_from_what_it_had() {
+        let data = 5119 - 256;
+        let g = vg(
+            "vda1",
+            20 * G * 512,
+            5119,
+            &[("pool_tdata", data, vec![0]), ("swap_1", 256, vec![data])],
+        );
+        let pool = format!(
+            r#", {{"name": "pool", "id": "bkoLVM-0000-0000-0000-0000-0000-000009", "status": ["READ", "WRITE", "VISIBLE"], "flags": [], "size_bytes": {},
+                 "segments": [{{"start_extent": 0, "extent_count": {data}, "type": "thin-pool", "pool": "pool_tdata"}}]}}]}}"#,
+            data * EXT
+        );
+        let v = D::gpt(LVM_TOTAL)
+            .part(1, 2048, 20 * G, &pv(), "")
+            .vg(format!("{}{pool}", g.strip_suffix("]}").unwrap()))
+            .dm(lv_dm("dm-1", "swap_1", "vda1", 256 * EXT, &swap()))
+            .build();
+        let tdata = |k: &[&str]| {
+            let mut p = vec!["storage", "lvm", "volume_groups", "0", "logical_volumes", "0"];
+            p.extend(k);
+            path(&p)
+        };
+        let made = format!("all of it to thin pool vg0/pool, whose data is made {}", crate::report::human((data + 256) * EXT));
+        let mut unknown = v.clone();
+        set_path(&mut unknown, &tdata(&["size_bytes"]), Value::Null).unwrap();
+        for v in [&v, &unknown] {
+            let (out, f) = fitted(v, (LVM_TOTAL + G) * 512, 10);
+            assert!(f.disks[0].notes.iter().any(|n| n.contains(&made)), "{made}: {:?}", f.disks[0].notes);
+            assert_eq!(vg_at(&out, &["logical_volumes", "0", "size_bytes"]), (data + 256) * EXT);
+            assert_eq!(vg_at(&out, &["logical_volumes", "0", "segments", "0", "extent_count"]), data + 256);
+        }
+        set_path(&mut unknown, &tdata(&["segments", "0", "extent_count"]), Value::Null).unwrap();
+        let (out, f) = fitted(&unknown, (LVM_TOTAL + G) * 512, 10);
+        assert!(f.disks[0].notes.iter().any(|n| n.contains("stay free in it")), "{:?}", f.disks[0].notes);
+        assert_eq!(
+            unknown.at(&["storage", "lvm", "volume_groups", "0", "logical_volumes"]),
+            out.at(&["storage", "lvm", "volume_groups", "0", "logical_volumes"])
+        );
+    }
+
+    /// Counts a superblock holds in 32 bits, past them in a dump, are
+    /// refused with the field named, not multiplied (fit.rs `resize_fs`).
+    #[test]
+    fn superblock_counts_past_32_bits_are_refused() {
+        for (fs, k) in [("ext4", "inodes_per_group"), ("ext4", "blocks_per_group"), ("xfs", "ag_blocks"), ("xfs", "log_blocks")] {
+            let (total, d) = one_root(2 * GIB);
+            let mut v = d.build();
+            let c = path(&["storage", "disks", "0", "partitions", "0", "content"]);
+            let c: Vec<&str> = c.iter().map(String::as_str).collect();
+            let c = v.at_mut(&c).unwrap();
+            c.put("type", Value::from(fs));
+            c.put(k, Value::from(1u64 << 32));
+            let why = refused(&v, (total + G) * 512, 10).is("other");
+            assert!(why.contains(&format!("the {fs} on vda1 has {k} 4294967296 in the dump, more than any {fs} has")), "{fs} {k}: {}", &*why);
+        }
     }
 
     #[test]
@@ -7678,7 +8302,8 @@ mod tests {
     /// og2 7a06a2b590d77187: a dump whose source disk is smaller than its own
     /// table (4 KiB, a GPT's tail 34 sectors) is fitted by the table's own
     /// last usable LBA; without one, or with an MBR on less than a sector,
-    /// nothing panics either.
+    /// there is no last sector to report, and the fit is refused (it was
+    /// given as 2^64 - 34).
     #[test]
     fn a_source_disk_smaller_than_its_table_is_no_panic() {
         let total = 2048 + 8 * G + 34;
@@ -7698,20 +8323,25 @@ mod tests {
         let mut none = v.clone();
         let lu = path(&["storage", "disks", "0", "partition_table", "last_usable_lba"]);
         set_path(&mut none, &lu, Value::Null).unwrap();
-        assert_eq!(geom(&fitted(&none, big, 50).0), [(1, 2048, 9 * G)]);
-
-        let mbr = sized(D::mbr(total), 100);
-        assert_eq!(fitted(&mbr, big, 50).1.disks[0].new_last, total + G - 1);
+        for (v, size) in [(none, 4096), (sized(D::mbr(total), 100), 100)] {
+            let why = refused(&v, big, 50).is("other");
+            assert!(
+                why.contains(&format!("gives vda a size_bytes of {size}, too small")),
+                "{why}"
+            );
+        }
     }
 
     /// A largest partition of no sectors, past a smaller target's end: a
-    /// refusal, not a division by zero (og2 7a06a2b590d77187's sweep).
+    /// refusal, not a division by zero (og2 7a06a2b590d77187's sweep); since
+    /// top-20 fix 19 one before any fitting, for any partition of size 0.
     #[test]
     fn a_largest_partition_of_no_sectors_is_refused() {
         let total = 8 * G;
         let v = D::gpt(total).part(1, total - 2048, 0, "null", "").build();
         let small = (total - G) * 512;
-        assert!(refused(&v, small, 50).is("other").contains("vda1 is only"));
+        let e = refused(&v, small, 50).is("other");
+        assert!(e.contains("the layout gives partition 1 a size of 0"), "{e}");
         assert_eq!(verdict(&v, "vda", "sdb", small).verdict, "cant_resize");
     }
 

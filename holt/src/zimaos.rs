@@ -183,6 +183,9 @@ pub mod code {
     pub const HOST_DISK_UNREAD: &str = "host_disk_unread";
     /// p8 couldn't be read for boot.zimaos.data (whether `.log` is there).
     pub const DATA_UNREAD: &str = "data_unread";
+    /// Offline: p8 was read and has no `.log` (ZimaOS never booted from
+    /// the disk), which load refuses as it does `DATA_UNREAD`.
+    pub const DATA_NO_LOG: &str = "data_no_log";
     pub const GRUB_CFG: &str = "grub_cfg";
     /// GRUB.CFG isn't 1.8.1's (`super::GRUB_CFG_SHA256`), whose slot
     /// selection `next_boot` follows.
@@ -466,7 +469,11 @@ impl Said {
 
     fn warn(&mut self, sys: &Sys, code: &'static str, msg: impl Into<String>) {
         let msg = msg.into();
-        sys.warn(msg.clone());
+        if code == code::DATA_UNREAD || code == code::DATA_NO_LOG {
+            sys.warn_refused(msg.clone(), None); // load/zimaos.rs: its gate needs p8's .log
+        } else {
+            sys.warn(msg.clone());
+        }
         if !self.warnings.iter().any(|(_, m)| *m == msg) {
             self.warnings.push((code, msg));
         }
@@ -665,7 +672,7 @@ fn boot_read(sys: &Sys, disk: &Value, p: &Value) -> Boot {
         env: None,
         entries: Vec::new(),
     };
-    let Some(src) = sys.open_dev(&node(disk)) else {
+    let Some((src, start)) = sys.open_part(&node(p), &node(disk), start) else {
         return unread(format!("{} can't be opened (not root?)", node(disk)));
     };
     let part = OffsetSource {
@@ -879,6 +886,12 @@ fn data_offline(sys: &Sys, p: &Value, said: &mut Said) -> Value {
         && !said.warnings.iter().any(|(c, _)| *c == code::DATA_UNREAD)
     {
         said.warn(sys, code::DATA_UNREAD, format!("ZimaOS: {} (casaos-data) couldn't be read, so whether it has {DATA_LOG} (the restore's boot gate) isn't known; load refuses such a dump", name(p)));
+    }
+    if v.get("read") == Some(&Value::Bool(true))
+        && v.get("log") != Some(&Value::Bool(true))
+        && sys.privileged
+    {
+        said.warn(sys, code::DATA_NO_LOG, format!("ZimaOS: {} (casaos-data) has no {DATA_LOG} (ZimaOS's /var/log, made on its first boot), which the restore's boot gate needs: ZimaOS never booted from this disk, and load refuses such a dump; boot it once, then dump and back up again", name(p)));
     }
     v
 }
@@ -1864,7 +1877,7 @@ fn under(sys: &Sys, names: &[String]) -> Vec<String> {
 
 /// The kernel name of the disk node PATH (`/dev/disk/by-id/...` too, as
 /// the system has it: the link followed).
-fn kernel_name(sys: &Sys, path: &str) -> String {
+pub(crate) fn kernel_name(sys: &Sys, path: &str) -> String {
     std::fs::canonicalize(sys.p(path))
         .ok()
         .and_then(|p| p.file_name().map(|n| n.to_string_lossy().into_owned()))
@@ -2073,6 +2086,9 @@ pub fn report(
         .set("storage", storage)
         .set("boot", boot);
     out.put("warnings", sys.warnings());
+    if let Some(r) = sys.restore_refused() {
+        out.put("restore_refused", r);
+    }
     out.build()
 }
 

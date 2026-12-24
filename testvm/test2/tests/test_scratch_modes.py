@@ -248,7 +248,8 @@ class Place(Fakes):
         self.assertEqual(self.place(27, 4, rs=0, ss=0), "wait no slot free")
         self.assertEqual(self.place(30, 4, rs=0, ss=0),
                          "wait no SSD slot free (its D is over the RAM-disk ceiling 29.0 23.2)")
-        self.assertEqual(self.place(4, 4, "img", rs=0, ss=0), "wait no RAM slot free (+img works only in the RAM disk)")
+        for v in ("img", "rescue"):     # (a +rescue line's rescuer is the image too)
+            self.assertEqual(self.place(4, 4, v, rs=0, ss=0), "wait no RAM slot free (+img works only in the RAM disk)")
 
     def test_the_ram_disk_full_on_the_ssd(self):
         """truenas25 holds 27 of the 29: what doesn't fit now takes an SSD slot, what does stays."""
@@ -317,9 +318,10 @@ class Place(Fakes):
 
     def test_img_and_the_other_modes(self):
         """+img only in the RAM disk; the modes ssd and ram count no slots; HT_RAM=0."""
-        self.assertEqual(self.place(30, 4, "img"), "ram", "+img: the RAM disk's (cant_why gives one over the ceiling back)")
-        self.assertEqual(self.place(15, 4, "img", after="2.0 21.2"), "ram")
-        self.assertEqual(self.place(15, 4, "img", ss=0), "ram")
+        for v in ("img", "rescue"):
+            self.assertEqual(self.place(30, 4, v), "ram", "+img: the RAM disk's (cant_why gives one over the ceiling back)")
+            self.assertEqual(self.place(15, 4, v, after="2.0 21.2"), "ram")
+            self.assertEqual(self.place(15, 4, v, ss=0), "ram")
         self.assertEqual(self.place(15, 4, "bigger", after="2.0 21.2"), "ssd overflow: " + self.NOROOM.format("2.0", 15))
         for rs, ss in ((1, 1), (0, 0)):
             self.assertEqual(self.place(2, 4, mode="ssd", rs=rs, ss=ss), "ssd scratch_mode ssd")

@@ -487,19 +487,23 @@ fn base_os_release(sys: &Sys, base_snap: Option<&str>) -> Value {
 /// The MBR's boot code and the BIOS Boot partition's bytes (pc-boot.img and
 /// pc-core.img, installed by the gadget), for load to write back where they
 /// were: the restored table puts every partition where it was, so core.img's
-/// block list still points at itself.
-fn boot_areas(sys: &Sys, disk: &Value) -> Value {
+/// block list still points at itself.  The partition is read as it is now
+/// (`Sys::open_part`).  Err: they couldn't be read whole, and why
+/// (`boot_areas_error`, which load/bootarea.rs warns of and refuses).
+fn boot_areas(sys: &Sys, disk: &Value) -> Result<Value, String> {
     let name = disk.get("name").and_then(Value::as_str).unwrap_or("");
     let path = disk
         .get("path")
         .and_then(Value::as_str)
         .map_or_else(|| format!("/dev/{name}"), str::to_string);
-    let Some(src) = sys.open_dev(&path) else {
-        sys.warn(format!("Ubuntu Core: {path} couldn't be read, so the dump has neither the MBR's boot code nor the BIOS Boot partition's core.img (BIOS boot of the restored disk needs them; UEFI doesn't)"));
-        return Value::Null;
-    };
+    let src = sys
+        .open_dev(&path)
+        .ok_or_else(|| format!("{path} couldn't be opened"))?;
     use crate::bytes::ByteSource;
-    let mbr = src.read_at(0, 440);
+    let sector = src
+        .read_exact_at(0, 512)
+        .ok_or("the MBR's sector couldn't be read")?;
+    let mbr = crate::bytes::sub(&sector, 0, 440).to_vec();
     let code = (!crate::bytes::is_zero(&mbr)).then(|| mbr.clone());
     let bios = disk
         .get("partitions")
@@ -514,28 +518,34 @@ fn boot_areas(sys: &Sys, disk: &Value) -> Value {
     let bios_json = bios.map(|p| {
         let start = p.get("start_bytes").and_then(Value::as_u64).unwrap_or(0);
         let size = p.get("size_bytes").and_then(Value::as_u64).unwrap_or(0);
+        let node = Found::s(p, &["path"]).map_or_else(
+            || format!("/dev/{}", Found::s(p, &["name"]).unwrap_or("")),
+            str::to_string,
+        );
+        let part = sys.open_part(&node, &path, start);
+        let (inner, at) = part.as_ref().map_or((&src, start), |(f, at)| (f, *at));
         let img = crate::other::image_b64(&crate::bytes::OffsetSource {
-            inner: &src,
-            start,
+            inner,
+            start: at,
             len: size,
-        });
+        })?;
         let bytes = crate::bytes::unbase64(&img).unwrap_or_default();
-        Obj::new()
-            .set("partition", p.get("name").cloned().unwrap_or(Value::Null))
-            .set("number", p.get("number").cloned().unwrap_or(Value::Null))
-            .set("start_bytes", start)
-            .set("size_bytes", size)
-            .set("image_bytes", bytes.len())
-            .set("sha256", crate::bytes::sha256_hex(&bytes))
-            .set("image_b64", img)
-            .build()
-    });
-    Obj::new()
-        .set("disk", name)
-        .set(
-            "mbr_code_kind",
-            crate::bootcode::identify(&src.read_at(0, 512)).kind,
+        Ok::<_, String>(
+            Obj::new()
+                .set("partition", p.get("name").cloned().unwrap_or(Value::Null))
+                .set("number", p.get("number").cloned().unwrap_or(Value::Null))
+                .set("start_bytes", start)
+                .set("size_bytes", size)
+                .set("image_bytes", bytes.len())
+                .set("sha256", crate::bytes::sha256_hex(&bytes))
+                .set("image_b64", img)
+                .build(),
         )
+    });
+    let bios_json = bios_json.transpose()?;
+    Ok(Obj::new()
+        .set("disk", name)
+        .set("mbr_code_kind", crate::bootcode::identify(&sector).kind)
         .set(
             "mbr_code_sha256",
             code.as_ref().map(|c| crate::bytes::sha256_hex(c)),
@@ -545,7 +555,7 @@ fn boot_areas(sys: &Sys, disk: &Value) -> Value {
             code.as_ref().map(|c| crate::bytes::base64(c)),
         )
         .set("bios_boot", bios_json)
-        .build()
+        .build())
 }
 
 /// boot.snapcore of a running Ubuntu Core.  DISKS and DM are the dump's
@@ -956,7 +966,11 @@ pub fn read(sys: &Sys, disks: &[Value], dm: &[Value], own: &crate::covered::OwnP
         .set("save", save_json)
         .set("snaps", snaps)
         .set("changes_in_progress", changes.map(|c| c.len()))
-        .set("boot_areas", areas)
+        .set(
+            "boot_areas",
+            areas.as_ref().and_then(|a| a.as_ref().ok()).cloned(),
+        )
+        .set_some("boot_areas_error", areas.and_then(Result::err))
         .set("refusals", refusals.clone())
         .build();
     Dump {

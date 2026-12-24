@@ -1,6 +1,8 @@
 // ---- Ubuntu Core 24 -------------------------------------------------------
 
-use super::{LINUX, MIB, arr, efi_load_option, ext4_with, luks_lvm_tree, put, run, s, u};
+use super::{
+    LINUX, MIB, arr, efi_load_option, ext4_with, luks_lvm_tree, put, run, s, u, without_sizes,
+};
 use crate::bootcode::samples as grub;
 use crate::json::Value;
 use crate::parttable::build::{GptSpec, write_gpt};
@@ -374,7 +376,7 @@ pub(super) fn snapcore_run(sys: &Sys) -> Value {
     if let Err(e) = crate::bugreport::check_plan(&v.pretty()) {
         panic!("redaction: {e}");
     }
-    v
+    without_sizes(v)
 }
 
 fn snapcore_plan(v: &Value, extra: &[&str]) -> crate::load::commands::Built {
@@ -680,6 +682,25 @@ fn snapcore_guest() {
     );
 }
 
+/// pc-core.img written anew (a gadget's update) since another dump in this
+/// boot: BIOS Boot is read through its own node, as it is now, not through
+/// the whole disk's, whose cache (vda here) the mounted ones have kept.
+#[test]
+fn snapcore_reads_bios_boot_as_it_is_now() {
+    let t = snapcore_tree(false);
+    let mut now = std::fs::read(t.p("/dev/vda1")).unwrap();
+    now[2047] = 0xa5;
+    t.file("/dev/vda1", &now);
+    let v = snapcore_run(&snapcore_sys(&t, ""));
+    assert_eq!(
+        s(
+            &v,
+            &["boot", "snapcore", "boot_areas", "bios_boot", "sha256"]
+        ),
+        crate::bytes::sha256_hex(&now[..2048])
+    );
+}
+
 /// uc24-fde: both LUKS2 headers kept (dump writes them beside the layout,
 /// their SHA-256 in `storage.luks_headers`), written back by
 /// luksHeaderRestore and opened with the recovery key's key file: no
@@ -775,20 +796,21 @@ fn snapcore_fde_guest() {
             .starts_with("vda5: its kept LUKS2 header's data segment needs 1000016777215 bytes")),
         "{p:?}"
     );
-    // ext-audit 011: an offset and size past 2^64 bytes is the most
-    // there is, still too big, not wrapped round to a small need.
+    // ext-audit 011: an offset and size past 2^64 bytes is not wrapped
+    // round to a small need: a size no device has refuses the layout
+    // (layout.rs `impossible_size`).
     let huge = crate::json::parse(&v.compact().replace(
         "\"size\":\"dynamic\"",
         &format!("\"size\":\"{}\"", u64::MAX),
     ))
     .unwrap();
-    let p = snapcore_plan(&huge, &kf).problems;
+    let e = crate::load::layout::Layout::from_json(huge).err().unwrap_or_default();
     assert!(
-        p.iter().any(|x| x.starts_with(&format!(
-            "vda5: its kept LUKS2 header's data segment needs {} bytes",
+        e.starts_with(&format!(
+            "vda4: the layout gives size \"{}\", more than any device has",
             u64::MAX
-        ))),
-        "{p:?}"
+        )),
+        "{e}"
     );
     let text = |b: &crate::load::commands::Built, st: Stage| {
         b.stage(st).iter().map(Cmd::shell).collect::<String>()
@@ -938,6 +960,29 @@ fn snapcore_unreadable_state_is_warned_of() {
     assert_eq!(crate::snapcore::refusal(&v), None);
 }
 
+/// A bad sector in BIOS Boot (here past the end of the disk's image cut
+/// short): no boot areas, why, and a warning.
+#[test]
+fn snapcore_boot_areas_read_short_are_said() {
+    let t = snapcore_tree(false);
+    let img = std::fs::read(t.p("/dev/vda")).unwrap();
+    t.file("/dev/vda", &img[..2050 * 512])
+        .file("/dev/vda1", &img[2048 * 512..2050 * 512]);
+    let v = snapcore_run(&snapcore_sys(&t, ""));
+    let sc = v.at(&["boot", "snapcore"]).unwrap();
+    assert_eq!(sc.get("boot_areas"), Some(&Value::Null));
+    assert_eq!(
+        s(sc, &["boot_areas_error"]),
+        "reading stopped at byte 1024 of 1048576"
+    );
+    let w: Vec<&str> = arr(&v, &["warnings"])
+        .iter()
+        .filter_map(Value::as_str)
+        .filter(|w| w.starts_with("Ubuntu Core: the dump has no copy of vda's boot areas"))
+        .collect();
+    assert_eq!(w.len(), 1, "{:?}", v.get("warnings"));
+}
+
 /// What the dump refuses (docs/design/ubuntu-core.md, "dump", v1): not run
 /// mode, a kernel being tried, changes in progress, another gadget, a
 /// locked ubuntu-data; and load's own refusal of a resized seed.
@@ -1044,4 +1089,12 @@ fn snapcore_refusals() {
     .unwrap();
     let p = snapcore_plan(&v, &[]).problems;
     assert!(p.iter().any(|x| x.starts_with("Ubuntu Core: ubuntu-seed (vda2) would be 37740032 bytes (36 MiB, 8.5 KiB smaller) instead of the gadget's 37748736 bytes")), "{p:?}");
+}
+
+/// Ubuntu Core with a directory rpm left when it was used as a tool.
+#[test]
+fn ubuntu_core_with_a_stray_rpm_database() {
+    super::stray_rpm_database(&snapcore_tree(false), |t| {
+        snapcore_run(&snapcore_sys(t, ""))
+    });
 }

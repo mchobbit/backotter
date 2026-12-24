@@ -96,7 +96,12 @@ impl Sealer {
     /// `unredact` never gives back.
     pub(super) fn text_form(&mut self, from: impl Into<String>, to: impl Into<String>, edge: Edge) {
         let (from, to) = (from.into(), to.into());
-        if from.is_empty() || from == to || self.r.subs.iter().any(|s| s.from == from) {
+        // (A repository's own places, `Edge::User` and `Server`, are no
+        // other's.)
+        let there = |s: &Sub| {
+            s.from == from && (s.edge == edge || !matches!(s.edge, Edge::User | Edge::Server))
+        };
+        if from.is_empty() || from == to || self.r.subs.iter().any(there) {
             return;
         }
         self.r.subs.push(Sub {
@@ -357,11 +362,19 @@ impl Sealer {
             }
         }
         // A keyed value last: one also learned whole (a path) keeps that
-        // pseudonym, and the path's own replacement is still made.
-        let (keyed, idents): (Vec<Ident>, Vec<Ident>) = idents
-            .into_iter()
-            .partition(|i| matches!(i, Ident::Keyed(..)));
-        for id in idents.into_iter().chain(keyed) {
+        // pseudonym, and the path's own replacement is still made.  And a
+        // login, once its name has a pseudonym or is kept.  An address
+        // before them: one that is a label too keeps the label's
+        // (LABEL=zelda@example.org).  A string to strip after all: one that
+        // is a name too has the name's pseudonym where it is a word.
+        let mut idents = idents;
+        idents.sort_by_key(|i| match i {
+            Ident::Strip(_) => 3,
+            Ident::Keyed(..) | Ident::Login(..) => 2,
+            Ident::Name(Kind::Address, _) => 1,
+            _ => 0,
+        });
+        for id in idents {
             match id {
                 Ident::Name(Kind::Hostname, _) | Ident::Dec(..) => {}
                 Ident::Uuid(b, kind) => self.uuid(b, kind),
@@ -376,9 +389,17 @@ impl Sealer {
                     }
                 }
                 Ident::Name(Kind::Serial, s) => self.name(Kind::Serial, &s, "serial"),
+                Ident::Name(Kind::KeyFile, s) => self.name(Kind::KeyFile, &s, "keyfile"),
+                Ident::Name(Kind::Address, a) => {
+                    if !self.word_sub(&a) {
+                        self.name(Kind::Address, &a, "address");
+                        self.unspaced(&a);
+                    }
+                }
                 Ident::Name(k, s) => self.name(k, &s, "name"),
                 Ident::Path(k, p) => self.path(k, &p),
                 Ident::Keyed(k, v, forms) => self.keyed(k, &v, &forms),
+                Ident::Login(k, n, anywhere) => self.login(k, &n, anywhere),
                 Ident::Strip(t) => self.strip(&t),
             }
         }
@@ -410,6 +431,8 @@ impl Sealer {
                 .then_with(|| a.from.cmp(&b.from))
         });
         self.r.bin.sort_by(|a, b| b.0.len().cmp(&a.0.len()));
+        self.r.passwords = std::mem::take(&mut self.c.passwords);
+        self.r.unlisted = std::mem::take(&mut self.c.unlisted);
         self.r.index();
         self.r
     }

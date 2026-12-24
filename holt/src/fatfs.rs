@@ -1,6 +1,6 @@
 //! Reading files off a FAT12, FAT16 or FAT32 file system without mounting
 //! it: the rescue stick's config partition (stick.rs, holt-json.md's
-//! `bko-holt-stick`), read through the boot disk's own device.
+//! `bko-holt-stick`), read through its own device or the boot disk's.
 //!
 //! Read-only, and nothing on the disk is trusted: every size and cluster
 //! number is checked against the volume before it's used, a cluster chain

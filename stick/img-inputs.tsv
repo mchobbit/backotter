@@ -70,6 +70,7 @@ all	stick/*/build-rustic.sh	none	builds rustic-bko, which the bins digest covers
 -	stick/img-inputs.tsv	none	this list: a change to it shows in the input list it gives
 -	stick/img_inputs.py	none	computes the digests and the tree listing; reads the image, never writes it
 -	stick/img-digest.sh	none	prints the digests
+-	stick/img_pair_linux.py	none	holds Linux's release image and test copy to one build; reads them, never writes them
 -	stick/img-swap.tsv	none	the swap list, read by the provenance; not by any build
 -	stick/slim-base-layer.sh	none	makes slim, which enters by its own files (base.slim)
 -	stick/art/**	none	the boot art's source (logo.svg) and generator (make-art.py), not installed; its PNGs in stick/grub/ (and the layer's copy of watermark.png) are inputs there

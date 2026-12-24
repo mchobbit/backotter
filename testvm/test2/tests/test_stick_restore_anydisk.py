@@ -493,6 +493,19 @@ class Texts(unittest.TestCase):
         self.assertLess(t.index("\nchoose_backup\n"), t.index('step "the tools"'))
         self.assertLess(t.index("\nchoose_backup\n"), t.index('step "finding this PC\'s backup"'))
 
+    @unittest.skipUnless(BASH, "needs bash")
+    def test_what_a_stopped_backup_left_is_not_listed(self):
+        def snap(n, *paths):
+            return {"id": str(n), "time": "2026-12-22T0%d:00:00Z" % n, "tree": "t", "paths": list(paths), "tags": ["bko-unchecked"]}
+        snaps = [snap(1, "/"), snap(2, "/run/bko-esp"), snap(3, "/run/bko-be"), snap(4, "/", "/run/bko-be", "/run/bko-esp"),
+                 snap(5, "/mnt/bko-src"), snap(6), snap(7, "/run/bko-espx")]
+        with tempfile.NamedTemporaryFile("w", suffix=".json") as f:
+            json.dump([{"group_key": {}, "snapshots": snaps}], f)
+            f.flush()
+            r = subprocess.run([BASH, "-c", function(SCRIPT.read_text(), "snapshot_list") + 'snapshot_list "$1"', "x", f.name],
+                               capture_output=True, text=True, timeout=60)
+        self.assertEqual([line.split("\t")[0] for line in r.stdout.splitlines()], ["7", "6", "5", "4", "1"], r.stderr)
+
     def test_console(self):
         c = CONSOLE.read_text()
         self.assertIn("RESTORE_ANY_ARG=bko.restore", c)

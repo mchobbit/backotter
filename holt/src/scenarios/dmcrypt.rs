@@ -68,7 +68,7 @@ fn dmcrypt_volume_restored_with_its_key_file() {
         "{asm}"
     );
     assert!(
-        bt.contains(&format!("# cryptdata: the restored key file /etc/keys/data.key, unless it opens /dev/vdb3 already\nsh -c 'cryptsetup open --test-passphrase --key-file=/mnt/bko-target/etc/keys/data.key /dev/vdb3 2>/dev/null; s=$?; case $s in 0) : ;; 2) cryptsetup luksAddKey --key-file={RUN_DIR}/keys/cryptdata /dev/vdb3 /mnt/bko-target/etc/keys/data.key ;;")),
+        bt.contains(&format!("# cryptdata: the restored key file /etc/keys/data.key, unless it opens /dev/vdb3 already\nsh -c '{}cryptsetup open --test-passphrase --key-file=\"$k\" /dev/vdb3 2>/dev/null; s=$?; case $s in 0) : ;; 2) cryptsetup luksAddKey --key-file={RUN_DIR}/keys/cryptdata /dev/vdb3 \"$k\" ;;", super::key_or_fail("/etc/keys/data.key", "cryptdata", "/dev/vdb3"))),
         "{bt}"
     );
     assert!(bt.contains("luksRemoveKey /dev/vdb3"), "{bt}");

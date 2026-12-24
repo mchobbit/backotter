@@ -26,7 +26,9 @@ holt/src/bugreport.rs	read_any	waiver	a bounded file reader; its text goes to th
 holt/src/bugreport.rs	read_tail_lines	waiver	a bounded file reader (a log's tail); its text goes to the dump/redact parsers
 holt/src/bytes.rs	read_at	probe	the ByteSource readers: MemSource/FileSource/OffsetSource (probe's Mem/File differential; D9)
 holt/src/bytes.rs	read_bounded	waiver	a bounded file reader; no parsing
+holt/src/bytes.rs	read_error	waiver	says which of FileSource's reads failed; reads nothing
 holt/src/bytes.rs	read_exact_at	probe	ByteSource's read_exact_at over read_at
+holt/src/bytes.rs	read_some	waiver	one positioned read for FileSource's read_at; no parsing
 holt/src/bytes.rs	read_tail	waiver	a bounded file reader; no parsing
 holt/src/bytes.rs	read_to_string_bounded	waiver	a bounded file reader; no parsing
 holt/src/easyos.rs	parse_cmdline	text	
@@ -47,11 +49,14 @@ holt/src/load/codes.rs	from_json	jsonin	arm 4: Problem/Note::from_json, round tr
 holt/src/load/codes.rs	parse	jsonin	a code's name, through from_json (arm 4)
 holt/src/load/commands.rs	read_back	layout	builds a stage's expected read-back from the dump while load plans
 holt/src/load/efidedupe.rs	parse_verbose	text	
+holt/src/load/exec.rs	read_back	waiver	checks a written device against the source's content (readback::check) during a writing run; no parsing
 holt/src/load/fatset.rs	parse	text	
 holt/src/load/fatset.rs	parse_id	text	
 holt/src/load/fatset.rs	parse_oem	text	
 holt/src/load/fit.rs	read_lvs	layout	a VG's LVs from the dump's JSON while load fits
 holt/src/load/layout.rs	from_json	layout	the dump load reads (load::run)
+holt/src/load/layout.rs	read_disks	layout	the dump's disks, for from_json
+holt/src/load/layout.rs	read_only_by_property	layout	an older dump's btrfs subvolumes, for from_json
 holt/src/load/luks1digest.rs	read_key	waiver	reads a key file of at most 1024 bytes; no parsing
 holt/src/load/mod.rs	parse	waiver	a --stage name from the command line
 holt/src/load/mod.rs	parse_args	waiver	load's command line
@@ -63,10 +68,12 @@ holt/src/load/rootmeta.rs	parse	text	Ts::parse (text arm load::archcap+rootmeta)
 holt/src/load/status.rs	read_as	waiver	status's rows from the system through Sys; no parsing here
 holt/src/load/status.rs	read_path	waiver	a device path through Sys (sysfs); no parsing
 holt/src/load/target.rs	parse_zpool_status	text	
+holt/src/load/target.rs	read_dev	waiver	opens a target's device through Sys; its bytes go to parttable and probe
 holt/src/load/unlisted.rs	read_only	waiver	a predicate on a mount's options (parsed by parse_mountinfo, text); reads nothing
 holt/src/load/zfsmount.rs	parse_args	waiver	a command line's arguments
 holt/src/lukscopy.rs	read_at	waiver	the private header copy's ByteSource read_at, over read_back; no parsing
 holt/src/lukscopy.rs	read_back	waiver	a positioned read of the private header copy, to compare it with the source; no parsing
+holt/src/lukscopy.rs	read_error	waiver	a read error's text; reads nothing
 holt/src/luksfetch.rs	read_capped	waiver	the archiver's pipe, capped; its bytes go to check_bytes (luksfetch)
 holt/src/luksheader.rs	read_kept	waiver	picks one of the two header copies in a file whose SHA-256 the dump gives, by magic and checksum over bounds-checked slices; its metadata goes to probe::luks::probe (luks)
 holt/src/lzma.rs	decode	lzma	
@@ -96,6 +103,7 @@ holt/src/other/illumos.rs	parse_iostat_en	text
 holt/src/other/illumos.rs	parse_mnttab	text	
 holt/src/other/labelled.rs	parse_wedges	text	
 holt/src/other/mod.rs	parse_diskinfo_v	text	
+holt/src/other/mod.rs	read_at	waiver	a boot area's ByteSource read_at, a wrapper noting a short read; no parsing
 holt/src/other/mod.rs	read_disk	parttable	read_table on a BSD's disk, then probe_all per partition (probe)
 holt/src/other/softraid.rs	parse_bioctl	text	
 holt/src/ovlorigin.rs	decode	waiver	FFI-bound: open_by_handle_at(2) on a mounted lower; its handle comes from parse (text arm ovlorigin)
@@ -125,6 +133,7 @@ holt/src/qubes.rs	parse_thin_status	text
 holt/src/qubes.rs	parse_xml	text	
 holt/src/recovery.rs	decode	secrets	words to entropy, under recovery::check (arms 2, 3)
 holt/src/redact/scrub.rs	scrub_keys	secrets	under scrub_passwords (arm 0)
+holt/src/redact/scrub.rs	scrub_logins	secrets	under scrub_passwords (arm 0)
 holt/src/redact/scrub.rs	scrub_mount_lines	secrets	under scrub_passwords (arm 0)
 holt/src/redact/scrub.rs	scrub_passwords	secrets	
 holt/src/redact/scrub.rs	scrub_recovery_keys	secrets	
@@ -132,7 +141,6 @@ holt/src/redact/scrub.rs	scrub_secrets_as	secrets	under scrub_passwords (arm 0)
 holt/src/redact/scrub.rs	scrub_value	layout	over every --json document (load::jsonout::line)
 holt/src/report/btrfs.rs	parse_btrfs_qgroups	text	
 holt/src/report/btrfs.rs	parse_btrfs_subvol_line	text	
-holt/src/report/zfs.rs	parse_zfs_get	text	
 holt/src/report/zfs.rs	parse_zpool_status_text	text	
 holt/src/rolog.rs	parse_args	waiver	a command line's arguments
 holt/src/rolog.rs	parse_dump_super	text	
@@ -182,6 +190,7 @@ holt/src/tinyhat.rs	read_super	waiver	reads a squashfs head through Sys; parsed 
 holt/src/transactional.rs	parse_state	text	
 holt/src/tz.rs	parse	text	
 holt/src/tz.rs	parse_utc	text	
+holt/src/wholedisk.rs	read_at	waiver	Blank's ByteSource read_at, a wrapper zeroing a disk's start; no parsing
 holt/src/xfslog.rs	parse_args	waiver	a command line's arguments
 holt/src/xfslog.rs	parse_logprint	text	
 holt/src/zfsbootmenu.rs	read_at	waiver	a positioned file read; the PE head goes to pe_sections (text, zfsbootmenu*)
@@ -198,6 +207,8 @@ rescue/src/app/plan.rs	read_plan	plan_stick
 rescue/src/app/plan.rs	read_status	plan_stick	
 rescue/src/app/restore.rs	read_lock	repo_restore	
 rescue/src/app/restore.rs	scan_tail	repo_restore	
+rescue/src/app/strings.rs	scan_failed	waiver	a screen's text; reads nothing
+rescue/src/app/strings.rs	scan_skipped	waiver	a screen's text; reads nothing
 rescue/src/app/sys.rs	read_capped	waiver	a bounded file reader; its bytes to the plan, status and events parsers
 rescue/src/app/sys.rs	read_tail	waiver	a file's tail; its bytes to scan_tail (repo_restore)
 rescue/src/app/time.rs	parse	time	

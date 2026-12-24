@@ -1,15 +1,17 @@
 """Cases drawn from the corpus dumps, shared by the golden, smoke and
-family tests (unittest runs them in one process: each dump's cases are
-drawn once).
+family tests: each dump's cases are drawn once a process, and once a run
+of t2 self-test, whose files (a process each) share them (once()).
 
 cases(guest) -> 300 cases, seeds 0-299, caps {}, source GUEST, no generation.
 """
 
+import fcntl
 import functools
 import glob
 import hashlib
 import json
 import os
+import pickle
 import sys
 
 HERE = os.path.dirname(os.path.abspath(__file__))
@@ -21,6 +23,17 @@ GOLDEN = os.path.join(HERE, "golden")
 SEEDS = 300
 
 from bs2lib import dumpx, families as F, generate as G  # noqa: E402
+
+CLONE = dumpx.clone           # the real one: test_families.TestShared holds it to what quick_clone does
+
+
+def quick_clone(d):
+    """dumpx.clone()'s copy of a dump, ~3 times as fast: half of these tests' time went to
+    copy.deepcopy.  (Not in dumpx.py itself: bs2lib's code is in every BackShot2 row's key.)"""
+    return pickle.loads(pickle.dumps(d, pickle.HIGHEST_PROTOCOL))
+
+
+dumpx.clone = quick_clone
 
 
 @functools.lru_cache(maxsize=None)
@@ -41,10 +54,63 @@ def of_family(name):
     return [g for g in guests() if (F.family_of(g, dump(g)) or F.Family("")).name == name]
 
 
-@functools.lru_cache(maxsize=None)
-def cases(guest):
-    d = dump(guest)
-    return tuple(G.generate(guest, None, d, seed, caps={}) for seed in range(SEEDS))
+def once(name, draw, wait=True):
+    """DRAW()'s value, drawn once for all the test files of a t2 self-test, which has a directory
+    for them (BS2_TEST_CASES, removed after the run): under NAME's lock the first of them draws
+    and keeps it, the others read it.  None: another is drawing it now, and not WAIT."""
+    d = os.environ.get("BS2_TEST_CASES")
+    if not d:
+        return draw()
+    path = os.path.join(d, name)
+    if not os.path.exists(path):
+        with open(path + ".lock", "w") as lock:
+            try:
+                fcntl.flock(lock, fcntl.LOCK_EX | (0 if wait else fcntl.LOCK_NB))
+            except BlockingIOError:
+                return None
+            if not os.path.exists(path):
+                with open(path + ".new", "wb") as f:
+                    pickle.dump(draw(), f)
+                os.replace(path + ".new", path)
+    with open(path, "rb") as f:
+        return pickle.load(f)
+
+
+# The generator's sources as this process has them: a part of the kept cases' name, so that a file
+# started after an edit of them draws its own.
+SOURCES = hashlib.sha256(b"".join(open(p, "rb").read() for p in sorted(
+    glob.glob(os.path.join(BS2, "bs2lib", "**", "*.py"), recursive=True)))).hexdigest()
+_CASES = {}
+
+
+def kept(guest):
+    return f"cases-{guest}-{SOURCES[:16]}-{dump_sum(guest)[:16]}"
+
+
+def cases(guest, wait=True):
+    """GUEST's cases, once(): four test files read every Linux dump's, 300 s of CPU to draw them
+    all, and a dozen some of them (2026-12-23)."""
+    if guest not in _CASES:
+        def draw():
+            d = dump(guest)
+            return tuple(G.generate(guest, None, d, seed, caps={}) for seed in range(SEEDS))
+        got = once(kept(guest), draw, wait)
+        if got is None:
+            return None
+        _CASES[guest] = got
+    return _CASES[guest]
+
+
+def shared(guests):
+    """GUESTS, for a test that reads the cases of them all.  In a self-test, in the order that has
+    the files that want the same ones draw them between them, the one with the least else to do
+    the most: one already drawn, else one no other file is drawing now, else the first left."""
+    todo, d = list(guests), os.environ.get("BS2_TEST_CASES")
+    while todo:
+        drawn = [g for g in todo if d and os.path.exists(os.path.join(d, kept(g)))]
+        g = next((g for g in drawn[:1] or todo if cases(g, wait=False)), todo[0])
+        todo.remove(g)
+        yield g
 
 
 def case_digest(case):
@@ -57,9 +123,9 @@ def golden_of(family, seeds=200):
     return {g: [case_digest(c) for c in cases(g)[:seeds]] for g in of_family(family)}
 
 
+@functools.lru_cache(maxsize=None)
 def dump_sum(guest):
     """The sha256 of GUEST's corpus dump: a golden holds only for the dump it was drawn from."""
-    import hashlib
     with open(os.path.join(CORPUS, guest, "src.json"), "rb") as f:
         return hashlib.sha256(f.read()).hexdigest()
 

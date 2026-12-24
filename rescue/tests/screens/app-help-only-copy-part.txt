@@ -17,11 +17,11 @@
   │ What can be done: If you can do without the files the backup doesn't     │  
   │ have, let the restore erase it and make it anew without them.  Else stop │  
   │ here: mount one of the two elsewhere instead, then back up again, or     │  
-  │ copy off what it holds. >                                                │  
+  │ v more below                                                             │  
   │                                                                          │  
   │ < It may be erased >   < Try again >   < Shell >   < Report >   < Back > │  
   └──────────────────────────────────────────────────────────────────────────┘  
- Left/Right: button | Enter: Try again | s: shell | r: report | Esc: back       
+ Arrows: text and buttons | Enter: Try again | s: shell | r: report | Esc: back 
 
 bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb
 bbddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddbb
@@ -46,7 +46,7 @@ bbddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddsb
 bbddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddsb
 bbdddddddddddddddddddddddddDDDDDDDDDDDDDddddddddddddddddddddddddddddddddddddddsb
 bbddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddsb
-bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbssssssb
+bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb
 
 D 0;1;7;30;47
 b 0;37;44
@@ -71,8 +71,8 @@ s 0;40
   | What can be done: If you can do without the files the backup doesn't     |  
   | have, let the restore erase it and make it anew without them.  Else stop |  
   | here: mount one of the two elsewhere instead, then back up again, or     |  
-  | copy off what it holds. >                                                |  
+  | v more below                                                             |  
   |                                                                          |  
   | < It may be erased >   < Try again >   < Shell >   < Report >   < Back > |  
   +--------------------------------------------------------------------------+  
- Left/Right: button | Enter: Try again | s: shell | r: report | Esc: back       
+ Arrows: text and buttons | Enter: Try again | s: shell | r: report | Esc: back 

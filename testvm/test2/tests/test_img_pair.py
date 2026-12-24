@@ -1,10 +1,10 @@
-"""stick/img_pair.py (docs/design/img-speed.md, C2): a rescue image and its test copy, the only one of the two that is
-booted, are one build.
+"""stick/img_pair.py and img_pair_linux.py (docs/design/img-speed.md, C2): a rescue image and its test copy, the only one
+of the two that is booted, are one build.
 
 `copy` makes the six VM platforms' test copy from the release image, `check` holds every build to it, Linux's two images
 of one layer too.  Here both run over small images with the real stick/P/boot-tail.*, and what they refuse; the boot
 loader's file as the real build.sh writes it, and the GRUB menu as the real make-img.sh does, with and without --test, so
-that a change there which img_pair.py doesn't know fails here, not in the next image round; and make-img-bsd.sh, with this
+that a change there which they don't know fails here, not in the next image round; and make-img-bsd.sh, with this
 machine as its build VM, when the image's listing fails.  img-one.sh's use of them is in test_img_inputs.py,
 test_img_refresh*.py.
 
@@ -35,6 +35,7 @@ import test_img_refresh_bsd as B  # noqa: E402
 
 rd, wr, STICK = T.rd, T.wr, T.STICK
 P = B._load("img_pair_t", os.path.join(STICK, "img_pair.py"))
+import img_pair_linux as L  # noqa: E402  (from stick/, which img_pair.py puts on the path, as it does to import it)
 IID = "0123abcd-0000-4000-8000-000000000000"
 VM = [p for p in T.II.PLATFORMS if p != "linux"]
 SAME = [p for p in VM if p not in P.BOOT_FILE]
@@ -339,8 +340,8 @@ class LinuxPair(Case):
                 ("/.disk/casper-uuid-generic", lambda b: b"0" * 36 + b"\n", True),
                 ("/boot.catalog", lambda b: R.catalog((186, 9), platform=0), True),
                 ("/boot/grub/grub.cfg", lambda b: b.replace(b"toram bko.restore", b"bko.restore"), True),
-                ("/boot/grub/grub.cfg", lambda b: b.replace(P.SERIAL, b""), True),
-                ("/boot/grub/grub.cfg", lambda b: b.replace(P.TEXT, b"    set gfxpayload=text"), True),
+                ("/boot/grub/grub.cfg", lambda b: b.replace(L.SERIAL, b""), True),
+                ("/boot/grub/grub.cfg", lambda b: b.replace(L.TEXT, b"    set gfxpayload=text"), True),
                 ("/boot/grub/grub.cfg", lambda b: b.replace(b"vmlinuz  ---", b"vmlinuz quiet ---"), True),
                 ("/boot/grub/grub.cfg", lambda b: b + b"set x=1\n", True),
                 ("/casper/initrd", lambda b: b.replace(b"initrd", b"INITRD"), True),
@@ -349,19 +350,42 @@ class LinuxPair(Case):
                 ("/md5sum.txt", lambda b: re.sub(rb"\S+  ./casper/initrd\n", b"", b), False)):
             with self.subTest(path=path):
                 self.image("test", tree=sets(path, fn), sums=sums)
-                self.refused("check", "linux", re.escape(path) + r" differs in more than [^;]*\n")
+                self.refused("check", "linux", re.escape(path) + (r" isn't what make-img.sh writes: .*\n" if path == L.MENU
+                                                                  else r" differs in more than [^;]*\n"))
+
+    def test_the_release_images_menu_is_held_to_its_own_words(self):
+        """The test copy's menu is the one that boots, and right here.  The release image's own timeout, default and top
+        entries' console no boot sees: each must be a release's, not only another than the copy's."""
+        self.ok("linux")
+        good = R.linux_menu(False)
+        for what, menu, why in (
+                ("no wait", good.replace(b"timeout=-1", b"timeout=0"), "line 1 is 'set timeout=0' in the release image and "
+                                                                       "'set timeout=3' in the test copy"),
+                ("a default", good.replace(L.CHOICE[0], b'set default="bko-restore-ram"'.ljust(64)),
+                 "line 2 is 'set default=\"bko-restore-ram\"' in the release image and"),
+                ("a default field too short to patch", good.replace(L.CHOICE[0], b'set default=""'),
+                 "line 2 is 'set default=\"\"' in the release image and"),
+                ("no splash", good.replace(L.SCREEN, b""), "line 5 is 'linux  /casper/vmlinuz toram bko.restore ---' in"),
+                ("the serial line's too", good.replace(b"vmlinuz toram", b"vmlinuz" + L.SERIAL + b" toram"), "line 5 is "),
+                ("VGA text", good.replace(L.KEEP, L.TEXT, 1), "line 4 is 'if .*' in the release image and 'if "),
+                ("--test's, whole", R.linux_menu(True), "line 1 is 'set timeout=3' in the release image and"),
+                ("a line less", good[:-2], "11 lines in the release image and 12 in the test copy")):
+            with self.subTest(what=what):
+                self.assertNotEqual(menu, good)
+                self.image("", tree=lambda t: t.update({L.MENU: menu}))
+                self.refused("check", "linux", f"{L.MENU} isn't what make-img.sh writes: {why}")
 
     def test_the_serial_console_is_the_tests_only(self):
         """The two images swapped: a release image made with --test."""
-        self.image("", tree=lambda t: t.update({P.MENU: R.linux_menu(True)}))
-        self.image("test", tree=lambda t: t.update({P.MENU: R.linux_menu(False)}))
-        self.refused("check", "linux", f"{P.MENU} differs in more than --test's timeout, default and its top two "
-                                       "entries' console")
+        self.image("", tree=lambda t: t.update({L.MENU: R.linux_menu(True)}))
+        self.image("test", tree=lambda t: t.update({L.MENU: R.linux_menu(False)}))
+        self.refused("check", "linux", f"{L.MENU} isn't what make-img.sh writes: line 1 is 'set timeout=3' in the release "
+                                       "image and 'set timeout=-1' in the test copy")
 
     @unittest.skipUnless(T.BASH, "no bash")
     def test_the_menu_as_the_real_make_img_sh_writes_it(self):
         """make-img.sh's own lines, from its options to grub.cfg, run here with and without --test.  When this fails,
-        --test changes something img_pair.py doesn't name, and it would refuse the next Linux build."""
+        --test changes something img_pair_linux.py doesn't name, and it would refuse the next Linux build."""
         src = rd(os.path.join(STICK, "make-img.sh"))
         parts = [re.search(x, src, re.M | re.S).group(0) for x in (
             r"^TIMEOUT=.*?^DEFAULT_FIELD=[^\n]*\n", r"^if \[\[ \$\{1:-\} == --test \]\]; then\n.*?^fi\n",
@@ -376,12 +400,14 @@ class LinuxPair(Case):
             self.assertEqual((r.returncode, r.stderr), (0, ""))
             cfg.append(rb(os.path.join(self.t, "grub.cfg")))
         lines = [(x, y) for x, y in zip(*(c.splitlines() for c in cfg)) if x != y]
-        self.assertTrue(P.same_menu(*cfg), b"\n".join(b"-%s\n+%s" % z for z in lines).decode())
-        self.assertFalse(P.same_menu(*cfg[::-1]))
-        # The timeout, the default, and two entries' video mode and kernel line, in img_pair.py's very words.
+        self.assertIsNone(L.menu_fault(*cfg))
+        for z in (cfg[::-1], cfg[:1] * 2, cfg[1:] * 2):
+            self.assertRegex(L.menu_fault(*z), "^line 1 is 'set timeout=")
+        # The timeout, the default, and two entries' video mode and kernel line, in img_pair_linux.py's very words.
         self.assertEqual(len(lines), 6)
-        self.assertEqual([(x, y) for x, y in lines if b"gfxpayload" in x], [(P.KEEP, P.TEXT)] * 2)
-        self.assertEqual([P.SCREEN in x and P.SERIAL in y for x, y in lines if x.startswith(b"    linux ")], [True] * 2)
+        self.assertEqual(lines[:2], [L.WAIT, L.CHOICE])
+        self.assertEqual([(x, y) for x, y in lines if b"gfxpayload" in x], [(L.KEEP, L.TEXT)] * 2)
+        self.assertEqual([L.SCREEN in x and L.SERIAL in y for x, y in lines if x.startswith(b"    linux ")], [True] * 2)
 
     def test_the_efi_partition_may_differ_in_its_files_dates_only(self):
         self.image("test", esp=lambda b: b.replace(b"shim", b"SHIM"))
@@ -410,12 +436,12 @@ class LinuxPair(Case):
 
     def test_fat_dates_only_in_directory_entries(self):
         a = R.fat(b"ESP0", b"BOOTX64 EFI", b"shim", 1)
-        self.assertTrue(P.same_fat(a, R.fat(b"ESP0", b"BOOTX64 EFI", b"shim", 2**40)))
+        self.assertTrue(L.same_fat(a, R.fat(b"ESP0", b"BOOTX64 EFI", b"shim", 2**40)))
         for at in (0, 38, 511, 512 + 11, 512 + 12, 512 + 20, 512 + 26, 512 + 31, 1024, len(a) - 1):
             b = bytearray(a)
             b[at] ^= 0x40
-            self.assertFalse(P.same_fat(a, bytes(b)), at)
-        self.assertFalse(P.same_fat(a, a + bytes(512)))
+            self.assertFalse(L.same_fat(a, bytes(b)), at)
+        self.assertFalse(L.same_fat(a, a + bytes(512)))
 
 
 @unittest.skipIf(getattr(A.MakeImgMenu, "__unittest_skip__", False) or not shutil.which("unsquashfs"),

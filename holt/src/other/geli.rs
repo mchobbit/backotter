@@ -19,7 +19,7 @@ use super::{Found, RawDisk};
 use crate::bytes::FileSource;
 use crate::json::{Obj, Value};
 use crate::load::RUN_DIR;
-use crate::load::commands::{Builder, Cmd, OnMark};
+use crate::load::commands::{Builder, Cmd, OnMark, Undo};
 use crate::load::layout::{Layout, TableKind};
 use crate::mounts::FstabEntry;
 use crate::probe::geli::{self as meta, Meta};
@@ -248,7 +248,7 @@ impl Source {
             }
         }
         Self {
-            attached: parse_list(&sys.run("geli", &["list"]).unwrap_or_default()),
+            attached: parse_list(&sys.ask("geli", &["list"]).unwrap_or_default()),
             loader: parse_conf(&sys.read("/boot/loader.conf").unwrap_or_default()),
             rc,
         }
@@ -311,6 +311,12 @@ pub fn dump_partition(
     });
     let provider = att.map_or_else(|| format!("{}.eli", f.name), |a| a.name.clone());
     let mut names = names_of(f, glabel);
+    let open = |n: &&String| sys.exists(&format!("/dev/{n}.eli"));
+    if let Some(n) = names.iter().find(open).filter(|_| att.is_none()) {
+        sys.warn(format!(
+            "/dev/{n}.eli: `geli list` doesn't list it: what is in it isn't in the dump"
+        ));
+    }
     if let Some(a) = att {
         if !names.contains(&a.consumer) {
             names.push(a.consumer.clone());
@@ -323,7 +329,10 @@ pub fn dump_partition(
         let size = provider_size(sys, &dev, f.size, m);
         if sys.privileged {
             match FileSource::open_sized(&sys.p(&dev), size) {
-                Ok(s) => inner = probe::probe_all(&s),
+                Ok(s) => {
+                    inner = probe::probe_all(&s);
+                    sys.warn_unread(&dev, &s);
+                }
                 Err(e) => sys.warn(format!("{dev}: {e}")),
             }
         }
@@ -373,7 +382,20 @@ pub fn dump_partition(
     rec.put("onetime", att.is_some_and(|a| a.onetime));
     rec.put("content", probe::content_json(&inner));
     rec.put("keyed_by", keyed_by.as_str());
+    // A key file with a symbolic link on its path: where it leads in the
+    // source's tree (docs/design/geli-zfs-key-link.md), so load can refuse
+    // one the restore can't set a key slot from before `geli init`.
+    let links: Vec<Value> = files
+        .iter()
+        .filter_map(|k| {
+            crate::keylink::of_path(sys, k)
+                .map(|l| l.into_entry(Obj::new().set("key_file", k.as_str()).into()))
+        })
+        .collect();
     rec.put("keyfiles", files);
+    if !links.is_empty() {
+        rec.put("keyfile_links", links);
+    }
     for (k, v) in ufs.0 {
         rec.put(&k, v);
     }
@@ -491,6 +513,36 @@ impl Prov {
             .flatten()
             .filter_map(|x| x.as_str().map(str::to_string))
             .collect()
+    }
+
+    /// The link the dump found on key file K's path (`keyfile_links`), if
+    /// any: none in a dump made before it was recorded (2026-12-21).
+    fn keyfile_link(&self, k: &str) -> Option<crate::keylink::Link> {
+        self.rec
+            .get("keyfile_links")?
+            .as_array()?
+            .iter()
+            .find(|e| e.get("key_file").and_then(Value::as_str) == Some(k))
+            .and_then(crate::keylink::Link::recorded)
+    }
+
+    /// Why the restore can't set key slot 0 from key file K, a path under
+    /// the target (`safe_target_subpath`): it is under /dev, /proc, /sys or
+    /// /run, which the restore doesn't bring back (a raw key device the
+    /// rescue system would read as its own; `bko-holt key-path` refuses it
+    /// too), or the dump found a link on its path that leads to nothing the
+    /// restore brings back (`keylink::Link::refusal`).  None for a path
+    /// that isn't under the target, which `geli_refusals` names as such.
+    fn keyfile_refusal(&self, k: &str) -> Option<String> {
+        if !crate::load::commands::safe_target_subpath(k) {
+            return None;
+        }
+        if !crate::keylink::in_restored_tree(k) {
+            return Some(format!(
+                "{k} is under /dev, /proc, /sys or /run, which the restore doesn't bring back"
+            ));
+        }
+        self.keyfile_link(k).and_then(|l| l.refusal(k))
     }
 }
 
@@ -655,6 +707,58 @@ pub(crate) fn tmp_key(src: &str) -> String {
     format!("{RUN_DIR}/keys/{}.key", super::safe_run_token(src, "prov"))
 }
 
+/// The boot stage's setkey words for SRC's restored key file K (keyed by
+/// KEYED): K resolved inside the restored tree T into the shell variable
+/// VAR (`bko-holt key-path`, docs/design/geli-zfs-key-link.md), as the
+/// restored system's loader and rc.d/geli read it (a chroot at T's root),
+/// never followed in the rescue system: an absolute link, or `..` past /,
+/// would key the provider with the rescuer's file.  A refusal, or a
+/// `key-path` that can't run, fails the step there, before setkey and
+/// before the step after it removes the temporary key, with a text saying
+/// what still opens the provider and how to go on.  `key-path` runs as
+/// `"${BKO_HOLT:-bko-holt}"`: exec gives a key step `BKO_HOLT`, the
+/// bko-holt running the plan (on FreeBSD, the rescue image's own build).
+fn setkey_key_path(t: &str, k: &str, var: &str, src: &str, keyed: KeyedBy) -> String {
+    use crate::keylink::{REFUSED, REFUSED_LINK, Why, call};
+    use crate::load::shell_quote as q;
+    let failed = format!(
+        "{src}: bko-holt key-path (BKO_HOLT, else the bko-holt on PATH) could not be run, so GELI key slot 0 was not set and nothing was changed; exit status"
+    );
+    format!(
+        "{var}=$({}) || {{ s=$?; case $s in {REFUSED}) echo {} >&2 ;; {REFUSED_LINK}) echo {} >&2 ;; *) echo {} \"$s\" >&2 ;; esac; exit $s; }}; ",
+        call(t, k, false, Why::Stderr),
+        q(&setkey_refused(src, k, keyed, false)),
+        q(&setkey_refused(src, k, keyed, true)),
+        q(&failed),
+    )
+}
+
+/// The text of a refused key file K of SRC's provider (`setkey_key_path`);
+/// LINKED: refused with a symbolic link on its path (`REFUSED_LINK`).
+/// Before setkey the provider holds only the temporary key: assemble made
+/// it with `-P -K` that key whether keyed by key files alone or by both
+/// (boot's setkey sets the passphrase too).
+fn setkey_refused(src: &str, k: &str, keyed: KeyedBy, linked: bool) -> String {
+    let tmp = tmp_key(src);
+    let go_on = match (linked, keyed) {
+        (false, KeyedBy::Both) => format!(
+            "To go on, put {k} back in the restored tree as the source had it (the backup may not hold it), and run the boot stage again"
+        ),
+        (false, _) => format!(
+            "To go on, put {k} back in the restored tree as the source had it (the backup may not hold it), and run the boot stage again; or start again from the format stage with --key-file {src}=FILE (FILE: the key the source's key file held): the provider is then made with FILE's key, no key slot is set from {k}, and it stays as restored"
+        ),
+        (true, KeyedBy::Both) => format!(
+            "To go on, put the file the link leads to back in the restored tree as the source had it (on a filesystem the restore brings back), and run the boot stage again: --key-file gives a provider keyed by a passphrase and key files only its passphrase, so nothing else can set its key slot 0"
+        ),
+        (true, _) => format!(
+            "To go on, if the backup lacks the file the link leads to (on a filesystem the restore brings back), put that file back in the restored tree as the source had it and run the boot stage again; or start again from the format stage with --key-file {src}=FILE (FILE: the key the source's key file held): the provider is then made with FILE's key, no key slot is set from {k}, and it stays as restored"
+        ),
+    };
+    format!(
+        "{src}: GELI key slot 0 not set: bko-holt key-path refused the restored key file {k} (above). Nothing was changed: the provider still opens only with the temporary key {tmp}, while this run has it (in RAM: after a reboot nothing opens it, and the restore starts again from the format stage). {go_on}"
+    )
+}
+
 impl Builder<'_> {
     /// The key the source's slot `slot` takes here from --key-file, by any
     /// of the provider's names (NAME, or NAME:1 for slot 1).
@@ -759,7 +863,12 @@ impl Builder<'_> {
             // key file with a new passphrase: one to ask for.
             let unlock = match keyed {
                 KeyedBy::Passphrase | KeyedBy::Both => "passphrase",
-                KeyedBy::Keyfile if p.keyfiles().is_empty() => "key_file_elsewhere",
+                KeyedBy::Keyfile
+                    if p.keyfiles().is_empty()
+                        || p.keyfiles().iter().any(|k| p.keyfile_refusal(k).is_some()) =>
+                {
+                    "key_file_elsewhere"
+                }
                 KeyedBy::Keyfile | KeyedBy::Unknown => "temporary",
             };
             self.key_asks.push(crate::load::commands::KeyAsk {
@@ -922,7 +1031,13 @@ impl Builder<'_> {
                 argv: at,
                 ..Cmd::default()
             });
-            self.closers.push(Cmd::new(&["geli", "detach", &eli]));
+            let detach = Cmd::new(&["geli", "detach", &eli]);
+            self.undo.push(Undo {
+                nodes: vec![eli.clone()],
+                close: detach.clone(),
+                wipe: Vec::new(),
+            });
+            self.closers.push(detach);
             self.open_geli(&p.src, &dev, &eli, &open_key);
             if m.auth() {
                 let ss = m.sectorsize.max(512);
@@ -1032,6 +1147,18 @@ impl Builder<'_> {
                     self.problems.push(format!(
                         "{src}: GELI key file path {k:?} isn't an absolute path under the target"
                     ));
+                } else if let Some(why) = p.keyfile_refusal(&k) {
+                    // Before `geli init`: the boot stage's `key-path` would
+                    // refuse it after the provider was made with a
+                    // temporary key (docs/design/geli-zfs-key-link.md).
+                    let go_on = if p.keyed_by() == KeyedBy::Both {
+                        "--key-file gives a provider keyed by a passphrase and key files only its passphrase, so none covers it".to_string()
+                    } else {
+                        format!("give --key-file {src}=FILE (the key the source's key file held)")
+                    };
+                    self.problems.push(format!(
+                        "{src}: GELI key file {why}: the restore can't set the provider's key slot 0 from it; {go_on}"
+                    ));
                 }
             }
         }
@@ -1062,11 +1189,18 @@ impl Builder<'_> {
                     .iter()
                     .all(|k| crate::load::commands::safe_target_subpath(k))
             {
-                let mut a: Vec<String> =
-                    vec!["geli".into(), "setkey".into(), "-n".into(), "0".into()];
-                for k in p.keyfiles() {
-                    a.extend(["-K".into(), format!("{t}{k}")]);
+                // Each key file resolved inside T as the restored system
+                // reads it (`bko-holt key-path`), never followed in the
+                // rescue system: a refusal fails the step before setkey,
+                // and the temporary key stays (setkey_key_path).
+                let mut resolve = String::new();
+                let mut words = String::from("geli setkey -n 0");
+                for (i, k) in p.keyfiles().iter().enumerate() {
+                    let var = format!("k{}", i.saturating_add(1));
+                    resolve += &setkey_key_path(&t, k, &var, &p.src, keyed);
+                    words += &format!(" -K \"${var}\"");
                 }
+                let mut a: Vec<String> = Vec::new();
                 let mut pass = None;
                 if keyed == KeyedBy::Both {
                     let f = match self.geli_key(&p, 0) {
@@ -1090,20 +1224,23 @@ impl Builder<'_> {
                     a.push("-P".into());
                 }
                 a.push(dev.clone());
+                for w in &a {
+                    words.push(' ');
+                    words += &q(w);
+                }
                 // The key steps (holt-json.md's open question 25): first
                 // in the stage, before RUN_DIR/keys is wiped.  Each can run
                 // again: setkey and delkey set a slot, never add one.
-                out.push(Cmd {
-                    argv: a,
-                    why: Some(format!(
-                        "{}: the restored key file{} {}",
-                        p.src,
-                        if p.keyfiles().len() == 1 { "" } else { "s" },
-                        p.keyfiles().join(", ")
-                    )),
-                    key_step: true,
-                    ..Cmd::default()
-                });
+                out.push(
+                    Cmd::new(&["sh", "-c", &format!("{resolve}{words}")])
+                        .why(format!(
+                            "{}: the restored key file{} {}",
+                            p.src,
+                            if p.keyfiles().len() == 1 { "" } else { "s" },
+                            p.keyfiles().join(", ")
+                        ))
+                        .key_step(),
+                );
                 out.push(Cmd::new(&["rm", "-f", &tmp_key(&p.src)]).key_step());
                 if keyed == KeyedBy::Both {
                     out.extend(self.geli_slot1(&p, &m, &dev).into_iter().map(Cmd::key_step));
@@ -1377,7 +1514,7 @@ fn backup_script(bs: &[Backup], meta: &str) -> String {
 }
 
 #[cfg(test)]
-mod tests {
+pub(crate) mod tests {
     use super::*;
 
     /// `keyed_by`'s words, typed (`RustAudit1` H9-15): each the dump writes
@@ -1701,6 +1838,7 @@ mod tests {
         };
         let r = r
             .with("sysctl -n kern.disks", "da0 vtbd1 vtbd0 cd0")
+            .with("sysctl -n kern.geom.conftxt", "")
             .with("diskinfo -v vtbd1", &disk("vtbd1"))
             .with("diskinfo -v da0", &disk("da0"))
             .with(
@@ -1813,6 +1951,55 @@ mod tests {
             r#"{"pools_from_labels":[{"name":"zroot"}],"zpool_cache":{"zroot":{},"laneX":{}},"tools":{"imported_pools":[{"name":"zroot"}],"datasets":[{"name":"zroot/ROOT"},{"name":"laneX/a"}]}}"#
         );
         assert_eq!(freebsd::drop_pools(zfs.clone(), &[]), zfs);
+    }
+
+    /// The pool of a disk left out has no say in whether load refuses the
+    /// dump, which has nothing of it (F5 of 904f1d11's review): an encrypted
+    /// clone outside its encryption root, a `zpool status` or `zpool get`
+    /// that fails.  With the disk in the dump, each is marked.
+    #[test]
+    fn a_left_out_pools_troubles_arent_marked() {
+        const COLS: &str = "zfs list -H -p -t filesystem,volume -o name,type,used,available,referenced,mountpoint,canmount,mounted,encryption,encryptionroot,keyformat,keylocation,keystatus,origin,compression,recordsize,volsize,volblocksize,acltype,xattr,dnodesize,normalization,utf8only,casesensitivity,atime,relatime,copies";
+        let report = |healthy: bool, only: &[&str]| {
+            let (t, r) = freebsd_ufs_on_geli();
+            let cfg = crate::json::parse(r#"{"name": "lane", "pool_guid": 700, "guid": 9, "state": 0}"#).unwrap();
+            let mut img = vec![0u8; 8192 * 512];
+            let vdev = probe::zfs::pack::vdev(img.len(), &cfg);
+            img[..vdev.len()].copy_from_slice(&vdev);
+            t.file("/dev/vtbd1", img);
+            let row = |name: &str, root: &str| {
+                format!("{name}\tfilesystem\t1\t1000\t96\tnone\ton\tno\taes-256-gcm\t{root}\tpassphrase\tprompt\tavailable\t-\tlz4\t131072\t-\t-\tposix\tsa\tauto\tnone\toff\tsensitive\ton\ton\t1\n")
+            };
+            let list = row("lane", "lane") + &row("lane/a", "lane/a") + &row("lane/clone", "lane/a");
+            let mut r = r
+                .with("sysctl -n kern.disks", "vtbd1 vtbd0")
+                .with("diskinfo -v vtbd1", "vtbd1\n\t512         \t# sectorsize\n\t4194304     \t# mediasize in bytes (4.0M)\n")
+                .with("zpool list -H -o name", "lane\n")
+                .with(COLS, &list)
+                .with_zfs_props("lane\tmountpoint\tnone\tlocal\n");
+            if healthy {
+                r = r
+                    .with("zpool get -H -p -o property,value,source all lane", "guid\t700\t-\n")
+                    .with("zpool status -j --json-int -P lane", r#"{"pools": {"lane": {"vdevs": {"lane": {"vdevs": {}}}}}}"#);
+            }
+            let sys = Sys::new(t.root(), Box::new(r), true);
+            let only: Vec<String> = only.iter().map(ToString::to_string).collect();
+            let v = freebsd::report_only(&sys, super::super::Family::FreeBsd, None, "x", &only);
+            let zfs = |k: &str| v.arr_at(&["storage", "zfs", "tools", k]).len();
+            let marks: Vec<String> =
+                v.arr_at(&["restore_refused"]).iter().filter_map(|m| m.get_str("text")).filter(|m| m.contains("lane")).map(str::to_string).collect();
+            let error = v.at(&["storage", "zfs", "tools", "error"]).is_some();
+            (marks, (zfs("imported_pools"), zfs("datasets"), error))
+        };
+        let (marks, has) = report(true, &[]);
+        assert!(marks.len() == 1 && marks[0].contains("lane/clone is encrypted with the key of lane/a"), "{marks:?}");
+        assert_eq!(has, (1, 3, false));
+        let (marks, has) = report(false, &[]);
+        assert!(marks.len() == 3 && marks[0].contains("none of pool lane's settings") && marks[1].starts_with("zpool status lane failed"), "{marks:?}");
+        assert_eq!(has, (1, 3, true));
+        for healthy in [true, false] {
+            assert_eq!(report(healthy, &["vtbd0"]), (vec![], (0, 0, false)), "healthy: {healthy}");
+        }
     }
 
     /// cnames-3, end to end: a dump's fstab entries that name a partition
@@ -2043,6 +2230,85 @@ mod tests {
         );
     }
 
+    /// The same root and a labelled swap on a disk with 4096-byte sectors:
+    /// GELI's metadata and the GEOM label start the last of those, not the
+    /// last 512 bytes.  Both are found, and it plans.
+    #[test]
+    fn a_4kn_disk_is_dumped_as_a_512_byte_one_is() {
+        use crate::parttable::build::{GptSpec, write_gpt};
+        const SS: usize = 4096;
+        let guid: Vec<String> = (1..=4)
+            .map(|n| format!("bc000000-0000-4000-8000-00000000001{n}"))
+            .collect();
+        let mut img = vec![0u8; 2048 * SS];
+        write_gpt(
+            &mut img,
+            SS,
+            &GptSpec {
+                disk_guid: &guid[0],
+                parts: vec![
+                    (ESP_T, &guid[1], 6, 99, 0, "efiboot0"),
+                    (SWAP_T, &guid[2], 100, 255, 0, "swap"),
+                    (UFS_T, &guid[3], 256, 2039, 0, "root0"),
+                ],
+            },
+        );
+        let label = &mut img[255 * SS..256 * SS];
+        label[..12].copy_from_slice(b"GEOM::LABEL\0");
+        label[16] = 2;
+        label[20..25].copy_from_slice(b"swap0");
+        label[36..44].copy_from_slice(&(156 * SS as u64).to_le_bytes());
+        let provsize = 1784 * SS as u64;
+        let sector =
+            probe::geli::sample::sector(7, 0x282, 22, 256, 0, provsize, 4096, 1, 3_031_038, 0);
+        img[2039 * SS..2039 * SS + 512].copy_from_slice(&sector);
+        let (t, r) = freebsd_ufs_on_geli();
+        t.file("/dev/vtbd0", &img);
+        t.file(
+            "/etc/fstab",
+            "/dev/vtbd0p3.eli\t/\tufs\trw\t1\t1\n/dev/label/swap0\tnone\tswap\tsw\t0\t0\n",
+        );
+        let r = r
+            .with("diskinfo -v vtbd0", "vtbd0\n\t4096        \t# sectorsize\n\t8388608     \t# mediasize in bytes (8.0M)\n")
+            .with("mount -p", "/dev/vtbd0p3.eli\t/\tufs\trw\t1 1\n")
+            .with("swapctl -l", "Device:       1024-blocks      Used:\n/dev/label/swap0     620 0\n");
+        let (v, b, lines) = freebsd::tests::dump_and_plan(&t, r);
+        let p = |n: &str| v.at(&["storage", "disks", "0", "partitions", n]).unwrap();
+        assert_eq!(p("1").get("glabel").and_then(Value::as_str), Some("swap0"));
+        assert_eq!(
+            p("2").at(&["content", "type"]).and_then(Value::as_str),
+            Some("geli")
+        );
+        let g = p("2").get("geli").expect("a geli record");
+        assert_eq!(g.get("provsize").and_then(Value::as_u64), Some(provsize));
+        assert_eq!(
+            g.at(&["content", "type"]).and_then(Value::as_str),
+            Some("ufs")
+        );
+        for (list, i) in [("fstab", "1"), ("swaps", "0")] {
+            let e = v.at(&["storage", list, i]).unwrap();
+            assert_eq!(
+                e.get("resolves_to")
+                    .or_else(|| e.get("device"))
+                    .and_then(Value::as_str),
+                Some("vtbd0p2"),
+                "{list}: {}",
+                e.compact()
+            );
+        }
+        assert!(b.problems.is_empty(), "{:?}", b.problems);
+        for want in [
+            "Assemble: geli init -b -g -e AES-XTS -l 256 -s 4096 ",
+            "Format: newfs -O 2 -U -a 32 -b 32768 -j -s 4 -t /dev/vtbd4p3.eli ",
+            "Format: glabel label swap0 /dev/vtbd4p2 ",
+        ] {
+            assert!(
+                lines.iter().any(|l| l.starts_with(want)),
+                "{want:?} not in {lines:#?}"
+            );
+        }
+    }
+
     /// An ESP that isn't mounted (GhostBSD's pc-sysinstall puts none in
     /// fstab) is kept as its bytes (`esp_image`), as the other systems'
     /// dumps keep theirs, so load writes it back with the table; a mounted
@@ -2102,6 +2368,50 @@ mod tests {
                 back[off..off + b.len()].copy_from_slice(&b);
             }
             assert!(back == fat);
+        }
+    }
+
+    /// A freebsd-boot partition whose read falls short (its last sectors are
+    /// past the end of the image) is "unread", with why and no bytes, not
+    /// the "empty" its zeros so far would make it.
+    #[test]
+    fn a_boot_partition_read_short_is_unread_not_empty() {
+        use crate::parttable::build::{GptSpec, write_gpt};
+        for (sectors, kind) in [(8192usize, "empty"), (8154, "unread")] {
+            let (t, r) = freebsd_ufs_on_geli();
+            let mut img = std::fs::read(t.p("/dev/vtbd0")).unwrap();
+            write_gpt(
+                &mut img,
+                512,
+                &GptSpec {
+                    disk_guid: "bc000000-0000-4000-8000-000000000001",
+                    parts: vec![
+                        (ESP_T, "bc000000-0000-4000-8000-000000000002", 40, 99, 0, "efiboot0"),
+                        (SWAP_T, "bc000000-0000-4000-8000-000000000003", 100, 2047, 0, "swap0"),
+                        (UFS_T, "bc000000-0000-4000-8000-000000000004", 2048, 8150, 0, "root0"),
+                        (freebsd::FREEBSD_BOOT, "bc000000-0000-4000-8000-000000000005", 8151, 8158, 0, "boot0"),
+                    ],
+                },
+            );
+            t.file("/dev/vtbd0", &img[..sectors * 512]);
+            let sys = Sys::new(t.root(), Box::new(r), true);
+            let v = freebsd::report(&sys, super::super::Family::FreeBsd, None, "x");
+            let code = v
+                .at(&["storage", "disks", "0", "partitions", "3", "boot_code"])
+                .unwrap();
+            assert_eq!(code.str_at(&["kind"]), Some(kind));
+            assert_eq!(
+                code.str_at(&["error"]),
+                (kind == "unread").then_some("reading stopped at byte 1536 of 4096")
+            );
+            let warned = v
+                .get("warnings")
+                .and_then(Value::as_array)
+                .into_iter()
+                .flatten()
+                .filter_map(Value::as_str)
+                .any(|w| w.starts_with("vtbd0p4: the dump has no copy of this partition's boot code"));
+            assert_eq!(warned, kind == "unread", "{:?}", v.get("warnings"));
         }
     }
 
@@ -2323,7 +2633,7 @@ mod tests {
             g.get("keyfiles") == Some(&Value::from(vec!["/root/data.key"]))
                 && setkey
                     .iter()
-                    .any(|l| l.contains("-K /mnt/bko-target/root/data.key")),
+                    .any(|l| l.contains("key-path /mnt/bko-target /root/data.key")),
             "rc.d/geli attaches vtbd1p1 with -k /root/data.key, but the dump says keyed_by {:?}, keyfiles {:?}, and load sets {setkey:?}; plan problems {:?}",
             g.get("keyed_by"),
             g.get("keyfiles"),
@@ -2373,7 +2683,7 @@ mod tests {
             ),
             (
                 "the key file set back",
-                has("Boot: geli setkey", &["-K /mnt/bko-target/root/ada1.key"]),
+                has("Boot: sh -c ", &["geli setkey", "key-path /mnt/bko-target /root/ada1.key"]),
             ),
         ]
         .into_iter()
@@ -2504,7 +2814,7 @@ mod tests {
         v
     }
 
-    fn put(v: &mut Value, key: &str, x: Value) {
+    pub(crate) fn put(v: &mut Value, key: &str, x: Value) {
         let Value::Obj(o) = v else {
             panic!("not an object")
         };
@@ -2556,7 +2866,7 @@ mod tests {
 
     /// The same disk with UFS as / on vtbd0p3.eli (no pool), and fstab's
     /// swap onetime on vtbd0p2.eli.
-    fn ufs_on_geli(change: impl Fn(&mut Value)) -> Value {
+    pub(crate) fn ufs_on_geli(change: impl Fn(&mut Value)) -> Value {
         let mut v = zfs_on_geli(|r| {
             put(
                 r,
@@ -2614,6 +2924,43 @@ mod tests {
                     .join(" ")
             })
             .collect()
+    }
+
+    /// The boot stage's setkey step: its index among the stage's commands
+    /// that aren't notes (as `stage` lists them), and its script.
+    fn setkey_script(b: &crate::load::commands::Built) -> (usize, String) {
+        let cmds: Vec<&Cmd> = b
+            .stage(crate::load::Stage::Boot)
+            .iter()
+            .filter(|c| !c.is_note())
+            .collect();
+        let i = cmds
+            .iter()
+            .position(|c| c.argv.get(2).is_some_and(|a| a.contains("geli setkey")))
+            .unwrap_or_else(|| panic!("no setkey step: {cmds:#?}"));
+        assert!(cmds[i].key_step, "{:?}", cmds[i]);
+        assert_eq!(&cmds[i].argv[..2], ["sh", "-c"]);
+        (i, cmds[i].argv[2].clone())
+    }
+
+    /// SCRIPT (`setkey_script`) resolves each of KEYS inside the target
+    /// with `bko-holt key-path`, in order, then runs SETKEY with them.
+    fn assert_setkey(script: &str, keys: &[&str], setkey: &str) {
+        let mut at = 0;
+        for (n, k) in keys.iter().enumerate() {
+            let call = format!(
+                "k{}=$(\"${{BKO_HOLT:-bko-holt}}\" key-path /mnt/bko-target {k}) || {{ s=$?; case $s in 3) echo ",
+                n + 1
+            );
+            let i = script[at..]
+                .find(&call)
+                .unwrap_or_else(|| panic!("{call}: {script}"));
+            at += i + call.len();
+        }
+        assert!(
+            script.ends_with(&format!("exit $s; }}; {setkey}")),
+            "{setkey}: {script}"
+        );
     }
 
     #[test]
@@ -2839,20 +3186,27 @@ mod tests {
     /// og2 2c5b84305ce2573f: a layout partition whose sectors in bytes don't
     /// fit in 64 bits overflowed in `providers`: a panic with overflow
     /// checks, and in a release build a wrapped size in the plan's text.
+    /// Such a layout is refused before anything is worked out from it
+    /// (layout.rs `impossible_numbers`), with the partition and the field
+    /// named; one of 2^49 bytes is a provider of that size.
     #[test]
-    #[ignore = "og2 2c5b84305ce2573f: a partition size past u64 wraps (changes release output: the user's)"]
     fn og2_2c5b84305ce2573f_a_provider_size_past_u64() {
-        use crate::load::Stage;
-        let mut v = zfs_on_geli(|r| {
-            put(r, "flags_raw", Value::from("0x52"));
-            put(r, "aalgo_id", Value::from(18u64));
-            put(r, "sectorsize", Value::from(512u64));
-        });
-        let p3 = at_mut(&mut v, &["storage", "disks", "0", "partitions", "2"]);
-        put(p3, "sectors", Value::from(1u64 << 55));
-        let b = plan(v, &["--key-file", "vtbd0p3=/k"]);
-        let why = b.stage(Stage::Assemble)[2].why.clone().unwrap();
-        assert!(why.contains("all 16 EiB of it"), "{why}; problems: {:?}", b.problems);
+        let sized = |sectors: u64| {
+            let mut v = zfs_on_geli(|r| {
+                put(r, "flags_raw", Value::from("0x52"));
+                put(r, "aalgo_id", Value::from(18u64));
+                put(r, "sectorsize", Value::from(512u64));
+            });
+            let p3 = at_mut(&mut v, &["storage", "disks", "0", "partitions", "2"]);
+            put(p3, "sectors", Value::from(sectors));
+            Layout::from_json(v)
+        };
+        let why = sized(1 << 55).err().unwrap();
+        assert!(
+            why.starts_with("vtbd0p3: the layout gives sectors 36028797018963968, more than any device has"),
+            "{why}"
+        );
+        assert_eq!(providers(&sized(1 << 40).unwrap())[0].size, 1 << 49);
     }
 
     #[test]
@@ -2975,13 +3329,11 @@ mod tests {
         );
         assert_eq!(a[3], format!("geli attach -p -k {tmp} /dev/vtbd1p3"));
         let bt = stage(&b, Stage::Boot);
-        let i = bt
-            .iter()
-            .position(|x| x.starts_with("geli setkey"))
-            .unwrap();
-        assert_eq!(
-            bt[i],
-            "geli setkey -n 0 -K /mnt/bko-target/boot/keys/root.key -P /dev/vtbd1p3"
+        let (i, script) = setkey_script(&b);
+        assert_setkey(
+            &script,
+            &["/boot/keys/root.key"],
+            "geli setkey -n 0 -K \"$k1\" -P /dev/vtbd1p3",
         );
         assert_eq!(bt[i + 1], format!("rm -f {tmp}"));
         // The key steps, then RUN_DIR/keys wiped (holt-json.md's open
@@ -3011,21 +3363,21 @@ mod tests {
             "geli init -b -g -e AES-XTS -l 256 -s 4096 -V 7 -P -K {tmp} -B none /dev/vtbd1p3"
         )));
         let bt = stage(&b, Stage::Boot);
-        let i = bt
-            .iter()
-            .position(|x| x.starts_with("geli setkey"))
-            .unwrap();
+        let (i, script) = setkey_script(&b);
         assert!(bt[i - 1].contains("stty -echo"), "{bt:?}");
         let pass = format!("{RUN_DIR}/keys/vtbd0p3.pass");
-        assert_eq!(
-            bt[i],
-            format!(
-                "geli setkey -n 0 -K /mnt/bko-target/boot/keys/root.key -i 3031038 -J {pass} /dev/vtbd1p3"
-            )
+        assert_setkey(
+            &script,
+            &["/boot/keys/root.key"],
+            &format!("geli setkey -n 0 -K \"$k1\" -i 3031038 -J {pass} /dev/vtbd1p3"),
         );
         assert_eq!(bt[i + 2], format!("rm -f {pass}"));
         let b = plan(ufs_on_geli(kf(true)), &["--key-file", "gpt/zfs0=/p"]);
-        assert!(stage(&b, Stage::Boot).contains(&"geli setkey -n 0 -K /mnt/bko-target/boot/keys/root.key -i 3031038 -J /p /dev/vtbd1p3".to_string()));
+        assert_setkey(
+            &setkey_script(&b).1,
+            &["/boot/keys/root.key"],
+            "geli setkey -n 0 -K \"$k1\" -i 3031038 -J /p /dev/vtbd1p3",
+        );
         assert_eq!((b.keys[0].unlock, b.keys[0].given), ("passphrase", true));
         // Both under --json: the passphrase is a question (keys, and
         // key_needed without --key-file), and no /dev/tty prompt is built.
@@ -3042,17 +3394,270 @@ mod tests {
             .flat_map(|s| stage(&b, *s))
             .collect();
         assert!(!all.iter().any(|x| x.contains("/dev/tty")), "{all:?}");
-        assert!(stage(&b, Stage::Boot).contains(&format!("geli setkey -n 0 -K /mnt/bko-target/boot/keys/root.key -i 3031038 -J {pass} /dev/vtbd1p3")));
+        assert_setkey(
+            &setkey_script(&b).1,
+            &["/boot/keys/root.key"],
+            &format!("geli setkey -n 0 -K \"$k1\" -i 3031038 -J {pass} /dev/vtbd1p3"),
+        );
         let b = plan(
             ufs_on_geli(kf(true)),
             &["--json", "--key-file", "gpt/zfs0=/p"],
         );
         assert!(b.coded_problems().is_empty(), "{:?}", b.problems);
-        assert!(stage(&b, Stage::Boot).contains(&"geli setkey -n 0 -K /mnt/bko-target/boot/keys/root.key -i 3031038 -J /p /dev/vtbd1p3".to_string()));
+        assert_setkey(
+            &setkey_script(&b).1,
+            &["/boot/keys/root.key"],
+            "geli setkey -n 0 -K \"$k1\" -i 3031038 -J /p /dev/vtbd1p3",
+        );
         // A key file alone: nothing to ask, a temporary key.
         assert_eq!(
             plan(ufs_on_geli(kf(false)), &["--json"]).keys[0].unlock,
             "temporary"
+        );
+    }
+
+    /// docs/design/geli-zfs-key-link.md: the boot stage's setkey step run
+    /// by sh, with a fake bko-holt (`BKO_HOLT`, as exec gives a key step)
+    /// and geli.  Each key file is resolved inside the target, in order,
+    /// and setkey gets what `key-path` printed.  A refusal (3: no link on
+    /// the path; 4: a link) or a `key-path` that can't run fails the step
+    /// before setkey, saying why, what still opens the provider and how to
+    /// go on; the temporary key's removal is the next step, so it stays.
+    #[test]
+    fn setkey_resolves_the_key_files_inside_the_target_under_sh() {
+        use std::os::unix::fs::PermissionsExt;
+        let two = |both: bool| {
+            move |r: &mut Value| {
+                put(r, "keyed_by", Value::from(if both { "both" } else { "keyfile" }));
+                put(r, "keyfiles", Value::from(vec!["/boot/keys/a.key", "/boot/keys/b.key"]));
+                if !both {
+                    put(r, "iterations", Value::from(-1i64));
+                }
+            }
+        };
+        let d = crate::testutil::TempDir::new("geli-setkey-sh");
+        let bin = d.path().join("bin");
+        std::fs::create_dir_all(&bin).unwrap();
+        let log = d.path().join("log");
+        let fake = |name: &str, body: String| {
+            let f = bin.join(name);
+            std::fs::write(&f, format!("#!/bin/sh\n{body}\n")).unwrap();
+            std::fs::set_permissions(&f, std::fs::Permissions::from_mode(0o755)).unwrap();
+        };
+        fake("geli", format!("echo \"geli $*\" >> {}", log.display()));
+        // key-path T K: refuses B.key with $CODE, else prints T/r/K.
+        fake(
+            "holt",
+            "[ \"$1\" = key-path ] || exit 9; case \"$3\" in /boot/keys/b.key) [ \"$CODE\" = 0 ] || { echo \"bko-holt key-path: $3: why\" >&2; exit \"$CODE\"; } ;; esac; echo \"$2/r$3\"".into(),
+        );
+        let run = |script: &str, holt: &str, code: u8| {
+            let _ = std::fs::remove_file(&log);
+            let o = std::process::Command::new("/bin/sh")
+                .args(["-c", script])
+                .env("BKO_HOLT", holt)
+                .env("CODE", code.to_string())
+                .env("PATH", format!("{}:/usr/bin:/bin", bin.display()))
+                .output()
+                .unwrap();
+            (
+                o.status.code(),
+                String::from_utf8_lossy(&o.stderr).into_owned(),
+                std::fs::read_to_string(&log).unwrap_or_default(),
+            )
+        };
+        let holt = bin.join("holt").display().to_string();
+        let tmp = format!("{RUN_DIR}/keys/vtbd0p3.key");
+        for both in [false, true] {
+            let given: &[&str] = if both { &["--key-file", "vtbd0p3=/p"] } else { &[] };
+            let b = plan(ufs_on_geli(two(both)), given);
+            assert!(b.problems.is_empty(), "{:?}", b.problems);
+            let (i, script) = setkey_script(&b);
+            let rest = if both { "-i 3031038 -J /p" } else { "-P" };
+            assert_setkey(
+                &script,
+                &["/boot/keys/a.key", "/boot/keys/b.key"],
+                &format!("geli setkey -n 0 -K \"$k1\" -K \"$k2\" {rest} /dev/vtbd1p3"),
+            );
+            // The temporary key goes only in the step after it.
+            assert_eq!(stage(&b, crate::load::Stage::Boot)[i + 1], format!("rm -f {tmp}"));
+            // Resolved: setkey takes the files key-path printed.
+            let (code, err, geli) = run(&script, &holt, 0);
+            assert_eq!(code, Some(0), "{err}");
+            assert_eq!(
+                geli,
+                format!("geli setkey -n 0 -K /mnt/bko-target/r/boot/keys/a.key -K /mnt/bko-target/r/boot/keys/b.key {rest} /dev/vtbd1p3\n")
+            );
+            // Refused, no link (3) and a link (4): no setkey, and the text.
+            for code in [3u8, 4] {
+                let (c, err, geli) = run(&script, &holt, code);
+                assert_eq!((c, geli.as_str()), (Some(i32::from(code)), ""), "{err}");
+                assert!(
+                    err.starts_with("bko-holt key-path: /boot/keys/b.key: why\nvtbd0p3: GELI key slot 0 not set: bko-holt key-path refused the restored key file /boot/keys/b.key (above). Nothing was changed: the provider still opens only with the temporary key ")
+                        && err.contains(&tmp),
+                    "{both} {code}: {err}"
+                );
+                let go_on = match (code, both) {
+                    (3, _) => "To go on, put /boot/keys/b.key back in the restored tree",
+                    (_, true) => "--key-file gives a provider keyed by a passphrase and key files only its passphrase",
+                    _ => "or start again from the format stage with --key-file vtbd0p3=FILE",
+                };
+                assert!(err.contains(go_on), "{both} {code}: {err}");
+                // --key-file is a way on for a provider keyed by key files
+                // alone, missing key file or link; never for one keyed by
+                // both (it would give only the passphrase).
+                assert_eq!(
+                    err.contains("or start again from the format stage with --key-file vtbd0p3=FILE"),
+                    !both,
+                    "{both} {code}: {err}"
+                );
+                assert!(!err.contains("warning"), "{err}");
+            }
+            // key-path can't run (no bko-holt): that, with its status.
+            let (c, err, geli) = run(&script, "/nonexistent/bko-holt", 0);
+            assert_eq!((c, geli.as_str()), (Some(127), ""), "{err}");
+            assert!(
+                err.ends_with("vtbd0p3: bko-holt key-path (BKO_HOLT, else the bko-holt on PATH) could not be run, so GELI key slot 0 was not set and nothing was changed; exit status 127\n"),
+                "{err}"
+            );
+        }
+    }
+
+    /// docs/design/geli-zfs-key-link.md: `key-path` reads a GELI key file
+    /// as the restored loader and rc.d/geli do, a chroot at the target's
+    /// root, never through the rescue system: bsdinstall's relative /boot
+    /// -> bootpool/boot is followed into the target's boot pool, an
+    /// absolute link from the target's root, `..` past / stays at it; a
+    /// link into /dev (a raw key device the rescuer's /dev would answer)
+    /// and a loop are refused with `REFUSED_LINK`.
+    #[test]
+    fn key_path_reads_geli_key_files_inside_the_target() {
+        use crate::keylink::resolve;
+        let t = crate::testutil::Tree::new("geli-key-path");
+        let root = t.root().display().to_string();
+        let at = |k: &str| {
+            let p = resolve(&root, k, None).unwrap_or_else(|e| panic!("{k}: {e:?}"));
+            format!("/{}", p.strip_prefix(t.root()).unwrap().display())
+        };
+        t.file("/bootpool/boot/encryption.key", "k")
+            .symlink("/boot", "bootpool/boot");
+        assert_eq!(at("/boot/encryption.key"), "/bootpool/boot/encryption.key");
+        t.file("/root/geli.key", "k")
+            .symlink("/etc/geli/abs.key", "/root/geli.key");
+        assert_eq!(at("/etc/geli/abs.key"), "/root/geli.key");
+        t.symlink("/etc/geli/up.key", "../../../../../root/geli.key");
+        assert_eq!(at("/etc/geli/up.key"), "/root/geli.key");
+        // The restored tree's /dev: an empty directory (the restore
+        // doesn't bring back what is below it).
+        t.dir("/dev");
+        for (k, to, why) in [
+            ("/etc/geli/dev.key", "/dev/da1", "under /dev, /proc, /sys or /run"),
+            ("/etc/geli/loop.key", "/etc/geli/loop.key", "loops"),
+        ] {
+            t.symlink(k, to);
+            let e = resolve(&root, k, None).unwrap_err();
+            assert!(e.linked && e.text.contains(why), "{k}: {e:?}");
+        }
+        // A `:` is a name's, not crypttab's path:device.
+        t.file("/etc/geli/a:b.key", "k");
+        assert_eq!(at("/etc/geli/a:b.key"), "/etc/geli/a:b.key");
+    }
+
+    /// docs/design/geli-zfs-key-link.md: the dump records where a key
+    /// file's link leads (`keyfile_links`, only for one with a link), and
+    /// load refuses one the restore can't set key slot 0 from at plan
+    /// time, before `geli init`: a link into /run, dangling, a loop, and a
+    /// key file under /dev; not one into the target's own tree (bsdinstall's
+    /// /boot), nor any with --key-file for a provider keyed by key files
+    /// alone (no restored key file is used).
+    #[test]
+    fn a_geli_key_files_link_is_recorded_and_refused_in_the_plan() {
+        let (t, r) = freebsd_ufs_on_geli();
+        t.file("/boot/loader.conf", "geli_vtbd0p3_keyfile0_load=\"YES\"\ngeli_vtbd0p3_keyfile0_type=\"vtbd0p3:geli_keyfile0\"\ngeli_vtbd0p3_keyfile0_name=\"/boot/keys/root.key\"\ngeli_vtbd0p3_keyfile1_load=\"YES\"\ngeli_vtbd0p3_keyfile1_type=\"vtbd0p3:geli_keyfile1\"\ngeli_vtbd0p3_keyfile1_name=\"/boot/run.key\"\ngeli_vtbd0p3_keyfile2_load=\"YES\"\ngeli_vtbd0p3_keyfile2_type=\"vtbd0p3:geli_keyfile2\"\ngeli_vtbd0p3_keyfile2_name=\"/boot/plain.key\"\n");
+        t.file("/bootpool/keys/root.key", "k")
+            .symlink("/boot/keys", "../bootpool/keys")
+            .symlink("/boot/run.key", "/run/geli/k")
+            .file("/run/geli/k", "the dump system's")
+            .file("/boot/plain.key", "k");
+        let os = crate::osrel::parse("ID=freebsd\nVERSION_ID=\"15.1\"\n");
+        let v = freebsd::report(
+            &Sys::new(t.root(), Box::new(r), true),
+            super::super::Family::FreeBsd,
+            Some(&os),
+            "x",
+        );
+        let g = v
+            .at(&["storage", "disks", "0", "partitions", "2", "geli"])
+            .unwrap()
+            .clone();
+        assert_eq!(
+            g.get("keyfile_links").map(Value::compact).as_deref(),
+            Some(
+                r#"[{"key_file":"/boot/keys/root.key","key_file_resolved":"/bootpool/keys/root.key","key_file_regular":true},{"key_file":"/boot/run.key","key_file_resolved":"/run/geli/k","key_file_regular":false}]"#
+            )
+        );
+        // Redacted for a bug report, the paths go too.
+        let (rv, _) = crate::redact::redact(&v);
+        assert!(!rv.compact().contains("root.key"), "{}", rv.compact());
+        // The plan: the link into /run refused, nothing else.
+        let refusal = |b: &crate::load::commands::Built| -> Vec<String> {
+            b.problems
+                .iter()
+                .filter(|p| p.contains("GELI key file"))
+                .cloned()
+                .collect()
+        };
+        let b = plan(v.clone(), &[]);
+        assert_eq!(
+            refusal(&b),
+            ["vtbd0p3: GELI key file /boot/run.key is a symbolic link to /run/geli/k, under /dev, /proc, /sys or /run, which the restore doesn't bring back: the restore can't set the provider's key slot 0 from it; --key-file gives a provider keyed by a passphrase and key files only its passphrase, so none covers it"]
+        );
+        // A dump made before keyfile_links: the boot stage refuses it.
+        let mut old = v.clone();
+        let Value::Obj(o) = at_mut(&mut old, &["storage", "disks", "0", "partitions", "2", "geli"]) else {
+            unreachable!()
+        };
+        o.retain(|(k, _)| k != "keyfile_links");
+        assert_eq!(refusal(&plan(old, &[])), Vec::<String>::new());
+        // Keyed by key files alone: the same, else --key-file.
+        let keyfile = |links: Value, keyfiles: Vec<&str>| {
+            ufs_on_geli(move |r| {
+                put(r, "keyed_by", Value::from("keyfile"));
+                put(r, "iterations", Value::from(-1i64));
+                put(r, "keyfiles", Value::from(keyfiles.clone()));
+                put(r, "keyfile_links", links.clone());
+            })
+        };
+        for (k, link, why) in [
+            ("/etc/geli/k", r#"{"key_file":"/etc/geli/k","key_file_resolved":"/etc/geli/gone","key_file_regular":false}"#, "/etc/geli/k is a symbolic link to /etc/geli/gone, which wasn't a regular file when the dump was made (a dangling link, or a directory, FIFO or device)"),
+            ("/etc/geli/k", r#"{"key_file":"/etc/geli/k","key_file_resolved":null,"key_file_regular":false}"#, "/etc/geli/k is a symbolic link that loops"),
+            ("/dev/da1", "null", "/dev/da1 is under /dev, /proc, /sys or /run, which the restore doesn't bring back"),
+        ] {
+            let links = if link == "null" { Value::Arr(vec![]) } else { Value::Arr(vec![j(link)]) };
+            let b = plan(keyfile(links.clone(), vec![k]), &[]);
+            assert_eq!(
+                refusal(&b),
+                [format!("vtbd0p3: GELI key file {why}: the restore can't set the provider's key slot 0 from it; give --key-file vtbd0p3=FILE (the key the source's key file held)")]
+            );
+            // --key-file covers it: its key is the one asked for.
+            let b = plan(keyfile(links, vec![k]), &["--key-file", "vtbd0p3=/media/k"]);
+            assert!(b.problems.is_empty(), "{:?}", b.problems);
+            assert_eq!((b.keys[0].unlock, b.keys[0].given), ("key_file_elsewhere", true), "{k}");
+            assert!(!stage(&b, crate::load::Stage::Boot).iter().any(|x| x.contains("setkey")));
+        }
+        // A link into the target's own tree plans as a plain key file.
+        let b = plan(
+            keyfile(
+                Value::Arr(vec![j(r#"{"key_file":"/boot/encryption.key","key_file_resolved":"/bootpool/boot/encryption.key","key_file_regular":true}"#)]),
+                vec!["/boot/encryption.key"],
+            ),
+            &[],
+        );
+        assert!(b.problems.is_empty(), "{:?}", b.problems);
+        assert_eq!(b.keys[0].unlock, "temporary");
+        assert_setkey(
+            &setkey_script(&b).1,
+            &["/boot/encryption.key"],
+            "geli setkey -n 0 -K \"$k1\" -P /dev/vtbd1p3",
         );
     }
 
@@ -3119,13 +3724,11 @@ mod tests {
             stage(&b, Stage::Assemble)
         );
         let bt = stage(&b, Stage::Boot);
-        let i = bt
-            .iter()
-            .position(|x| x.starts_with("geli setkey"))
-            .unwrap_or_else(|| panic!("{bt:?}"));
-        assert_eq!(
-            bt[i],
-            "geli setkey -n 0 -K /mnt/bko-target/boot/geli.key -i 3031038 -J /k/geli.pass /dev/vtbd1p3"
+        let (i, script) = setkey_script(&b);
+        assert_setkey(
+            &script,
+            &["/boot/geli.key"],
+            "geli setkey -n 0 -K \"$k1\" -i 3031038 -J /k/geli.pass /dev/vtbd1p3",
         );
         assert_eq!(bt[i + 1], format!("rm -f {tmp}"));
         // Text mode: attended, boot asks for it on the terminal, before setkey.
@@ -3133,16 +3736,14 @@ mod tests {
         assert!(b.problems.is_empty(), "{:?}", b.problems);
         assert_eq!(b.keys[0].unlock, "passphrase");
         let bt = stage(&b, Stage::Boot);
-        let i = bt
-            .iter()
-            .position(|x| x.starts_with("geli setkey"))
-            .unwrap_or_else(|| panic!("{bt:?}"));
+        let (i, script) = setkey_script(&b);
         assert!(bt[i - 1].contains("stty -echo </dev/tty"), "{bt:?}");
-        assert_eq!(
-            bt[i],
-            format!(
-                "geli setkey -n 0 -K /mnt/bko-target/boot/geli.key -i 3031038 -J {RUN_DIR}/keys/vtbd0p3.pass /dev/vtbd1p3"
-            )
+        assert_setkey(
+            &script,
+            &["/boot/geli.key"],
+            &format!(
+                "geli setkey -n 0 -K \"$k1\" -i 3031038 -J {RUN_DIR}/keys/vtbd0p3.pass /dev/vtbd1p3"
+            ),
         );
     }
 
@@ -3165,13 +3766,11 @@ mod tests {
         );
         assert!(b.problems.is_empty(), "{:?}", b.problems);
         let bt = stage(&b, Stage::Boot);
-        let setkey = bt
-            .iter()
-            .position(|x| x.starts_with("geli setkey"))
-            .unwrap_or_else(|| panic!("{bt:?}"));
-        assert_eq!(
-            bt[setkey],
-            "geli setkey -n 0 -K /mnt/bko-target/boot/encryption.key -i 3031038 -J /k/geli.pass /dev/vtbd1p3"
+        let (setkey, script) = setkey_script(&b);
+        assert_setkey(
+            &script,
+            &["/boot/encryption.key"],
+            "geli setkey -n 0 -K \"$k1\" -i 3031038 -J /k/geli.pass /dev/vtbd1p3",
         );
         let var = bt
             .iter()

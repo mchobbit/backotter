@@ -145,6 +145,74 @@ class NetScript(unittest.TestCase):
                                "ipadm create-if -t vioif1", "ipadm create-addr -t -T dhcp vioif1/bkonet"])
 
 
+class ListTree(unittest.TestCase):
+    """bs2_list_tree, list_tree's illumos listing with a block or character device's size
+    "-": that size is the one the rescuer's kernel gives the device its dev_t names, not
+    the node's (bs2a-20261221-1036, omnios60-mirror grown by --grow: the whole-disk nodes
+    under the source root's /devices "differed" by the target's size, nothing else).
+    Every other line stays ht1-bsd.sh's, and ht1-illumos-be.sh's path_of reads the new one."""
+    SNIPPET = r'''
+set -euo pipefail
+PLAT=illumos
+eval "$(sed -n '/^list_tree() {/,/^}$/p' "$BSD")"
+ht_die() { echo "die: $*" >&2; exit 2; }
+eval "$(sed -n '/^BS2_LIST_ANY=/p; /^BS2_LIST_DEV=/p; /^bs2_list_tree() {/,/^}$/p' "$HOOK")"
+eval "bs2_plain_list_tree() $(declare -f list_tree | tail -n +2)"
+[[ $(bs2_list_tree "$DIR") == *"$BS2_LIST_DEV"* ]] || ht_die "not the one it knows"
+case $WHICH in plain) bs2_plain_list_tree "$DIR" ;; *) bs2_list_tree "$DIR" ;; esac
+'''
+
+    def cmd(self, which, d):
+        env = dict(os.environ, BSD=BSD, HOOK=HOOK, DIR=d, WHICH=which)
+        r = subprocess.run([BASH, "-c", self.SNIPPET], capture_output=True, text=True, env=env)
+        self.assertEqual(r.returncode, 0, r.stderr)
+        return r.stdout.strip()
+
+    def gnu_find(self):
+        r = subprocess.run(["find", ".", "-maxdepth", "0", "-printf", ""], capture_output=True)
+        if r.returncode != 0:
+            self.skipTest("no GNU find (-printf)")
+
+    def test_the_hook_takes_list_tree_s_place(self):
+        with open(HOOK) as f:
+            hook = f.read()
+        self.assertIn("list_tree() { bs2_list_tree \"$@\"; }", hook)
+        self.assertIn('eval "bs2_plain_list_tree() $(declare -f list_tree | tail -n +2)"', hook)
+
+    def test_other_types_list_as_before(self):
+        self.gnu_find()
+        with tempfile.TemporaryDirectory() as d:
+            os.makedirs(f"{d}/a/b")
+            with open(f"{d}/a/f", "w") as f:
+                f.write("x" * 100)
+            os.symlink("f", f"{d}/a/l")
+            os.mkfifo(f"{d}/a/b/p")
+            outs = {w: subprocess.run(["sh", "-c", self.cmd(w, d)], capture_output=True, text=True) for w in ("plain", "bs2")}
+            for w, r in outs.items():
+                self.assertEqual(r.returncode, 0, (w, r.stderr))
+            self.assertEqual(outs["bs2"].stdout, outs["plain"].stdout)
+            self.assertRegex(outs["bs2"].stdout, r"(?m)^f 644 \d+ \d+ 100 [0-9.]+  \./a/f$")
+
+    def test_a_device_s_size_left_out(self):
+        self.gnu_find()
+        c = self.cmd("bs2", "/dev")
+        self.assertNotIn("find . ! -type d ! -type s -printf", c)
+        dev = re.search(r"find \. (\\\( -type b -o -type c \\\)) -printf '([^']*)'", c)
+        self.assertIsNotNone(dev, c)
+        # (Only /dev's own entries: the listing's device clause, -maxdepth 1 put first.)
+        r = subprocess.run(["sh", "-c", f"cd /dev && find . -maxdepth 1 {dev.group(1)} -printf '{dev.group(2)}'"],
+                           capture_output=True, text=True)
+        null = [ln for ln in r.stdout.splitlines() if ln.endswith(" ./null")]
+        self.assertEqual(len(null), 1, r.stdout[-500:])
+        self.assertRegex(null[0], r"^c 666 0 0 - [0-9.]+  \./null$")
+        # ht1-illumos-be.sh's path_of (be_py tree: which boot environment a line is in) reads it.
+        with open(os.path.join(TESTVM, "holttest1d", "ht1-illumos-be.sh")) as f:
+            src = re.search(r"(?ms)^def path_of\(line\):.*?(?=^def )", f.read()).group(0)
+        ns = {"re": re}
+        exec(src, ns)
+        self.assertEqual(ns["path_of"](null[0]), "./null")
+
+
 # One case's phases: ht1-bsd.sh's own four (and the helpers they call that aren't stood
 # in), cut out of it, wrapped by the hook file's bs2_wrap, with every host tool stood in:
 # ssh's (sshk, shk, put), QEMU's (vm_up, resc_up, qemu-img, size_of) and the rescuer's
@@ -153,7 +221,7 @@ class NetScript(unittest.TestCase):
 DRIVER = r'''
 set -uo pipefail
 helpers=""
-for f in phase_source phase_backup phase_rebuild phase_verify load_step backup_failed rdev rraw; do
+for f in phase_source phase_backup phase_rebuild phase_verify load_step backup_failed rdev rraw list_tree list_err source_state restored_state tree_compare; do
     one=$(grep -m 1 "^$f() {.*; }$" "$BSD")
     [[ -n $one ]] || one=$(sed -n "/^$f() {/,/^}$/p" "$BSD")
     [[ -n $one ]] || { echo "no $f in ht1-bsd.sh" >&2; exit 3; }
@@ -168,9 +236,9 @@ R=$WD/$NAME; mkdir -p "$R/logs" "$R/dumps" "$R/tmp"
 printf '%s\n' "$CASE" > "$R/x.case"
 G=$SOURCE PLAT=illumos HERE=$TV/holttest1d T=$TV RUN=t BS2_RUN=1 PHASES=(source backup rebuild verify)
 RH=/root RHOLT=/root/bko-holt RARCH=/root/rustic-bko RREPO=/root IMG=0 IMG_ID="" JSON_RUN="" ESPFMT="" VARIANT="" RESCUE="" RESCUE_UI="" RESCUE_FAILED=""
-BOOTUNREAD="" REDUMP_NAMES=()
+BOOTUNREAD="" REDUMP_NAMES=() ASK_RC="" ASK_WHY=""
 HT_QUICK=1 HT_STARTED=1 HT_BULK=() GPATH=/usr/bin GUSER=root PORT=2690 gpass="" BOOTSTATE="state" HEALTH="health"
-EXTRA_BOOT_RE='^$' KNOWN_RE='^$' BOOT_STAGE_RE='^$' BACKUP_STATE="" LIST_WHY="" GELI_DIR=/tmp/g fails=0 hfails=0 HARNESS_WHY=""
+EXTRA_BOOT_RE='^$' KNOWN_RE='^$' BOOT_STAGE_RE='var/log/bko-holt' ATTR_KINDS=() BACKUP_STATE="" LIST_WHY="" GELI_DIR=/tmp/g fails=0 hfails=0 HARNESS_WHY=""
 HOLT=$WD/bko-holt RUSTIC=$WD/rustic-bko; echo holt > "$HOLT"; echo rustic > "$RUSTIC"
 gkey=$WD/gkey rkey=$WD/rkey rimg=$WD/rescuer.qcow2
 dump=$CORPUS/$SOURCE/src.json
@@ -207,7 +275,16 @@ put() { calls "put $2 $3"; }
 shk() { local s; s=$(cat); [[ $s != *"echo BS2-NET-OK"* ]] || echo BS2-NET-OK; calls "shk"; }
 size_of() { echo 17179869184; }
 mount_script() { echo true; }; umount_script() { echo true; }
-list_tree_watched() { echo "d 755 0 0 ." > "$3"; calls "list $2"; }
+# (load's own log is new in every restored tree: tree_compare's proof that it compared.)
+list_tree_watched() {
+    echo "d 755 0 0 ." > "$3"; calls "list $2"
+    [[ $2 != /mnt/dst ]] || echo "d 700 0 0 0 ./var/log/bko-holt" >> "$3"
+}
+# A whole answer each time: no service down, the health check's last line.
+ask() {
+    calls "ask ${3##*/}"; ASK_RC=0 ASK_WHY=""; : > "$3"
+    [[ $2 != "$HEALTH" ]] || echo "load log kept" > "$3"
+}
 for f in be_pend be_boot_source be_holt_put be_varrun_check be_tree_judge be_boot_restored be_judge \
     geli_provs sr_vols geli_keys_take geli_key_rm geli_slot1_check onetime_swaps; do eval "$f() { :; }"; done
 ht_load_try() { calls "load ${*:3}"; : > "$1"; : > "$2"; }
@@ -245,6 +322,7 @@ for p in "${PHASES[@]}"; do "phase_$p"; done
 echo "fails=$fails"
 declare -F size_of | grep -q . && size_of "${imgs[0]}" > "$R/size-after"
 echo "${rfw[*]}" > "$R/rfw-after"
+list_tree /mnt/dst > "$R/list-cmd"
 '''
 
 
@@ -287,6 +365,7 @@ class Phases(unittest.TestCase):
         self.assertEqual(len(reb), 1, calls)
         self.assertIn("--memory 3072 --disk-serials bkoresc,bkodisk-0,bkodisk-1,bkodecoy --disk-slots 16,4,5,6 ", reb[0])
         self.assertNotIn("--uefi", calls)
+        self.assertNotIn("--qemu-options", calls)   # (tier 2's restored boot only: bs2_noshell)
         # Two backups: ht1-bsd.sh's, then a rescuer of the rounds' own; round 1's change; the listing at 0.
         self.assertEqual(len([ln for ln in calls.splitlines() if ln.startswith("resc_up") and f"{R}/rescuer.qcow2 " in ln
                               and "--snapshot" not in ln]), 2, calls)
@@ -305,6 +384,8 @@ class Phases(unittest.TestCase):
         self.assertIn("ht1-bsd-bs2-illumos.sh", m)
         self.assertIn("bs2lib/illumos_t1.py", m)
         self.assertIn("bs2-case ", m)
+        # The listing is bs2_list_tree's: a device node's size left out (ListTree).
+        self.assertIn("find . \\( -type b -o -type c \\) -printf '%y %m %U %G - %T@ %l %p\\n' || e=1;", read("list-cmd"))
 
     def test_tier_2_oi2610_three_snapshots(self):
         case = {"source": "oi2610", "seed": 14, "generator": "13",
@@ -331,8 +412,12 @@ class Phases(unittest.TestCase):
         self.assertEqual(len(others), 3, calls)   # (the backup's, the rounds', the verify's: BIOS)
         self.assertFalse([ln for ln in others if "--uefi" in ln], others)
         self.assertEqual(read("rfw-after").strip(), "")   # (ht1-bsd.sh's rfw again)
+        # The restored boot: the rescuer's NVRAM, and OVMF's EFI Internal Shell off (bs2a-20261221-0946:
+        # the target's new boot option came after the shell's, which never returns).
         self.assertIn(f"vm_up {R}/dst-0.qcow2 {R}/logs/restored-serial.log --snapshot --uefi --no-secure-boot --uefi-vars {R}/vars.fd "
-                      "--disk-serials bkodisk-0", calls)
+                      f"--qemu-options {R}/bs2-noshell.qopts --disk-serials bkodisk-0", calls)
+        self.assertEqual(read("bs2-noshell.qopts").split(), ["-fw_cfg", "name=opt/org.tianocore/EFIShellSupport,string=no"])
+        self.assertNotIn("--qemu-options", "\n".join(ln for ln in calls.splitlines() if "restored-serial" not in ln))
         restore = [ln for ln in calls.splitlines() if ln.startswith("load ") and "--only restore" in ln]
         self.assertEqual(len(restore), 1, calls)
         self.assertIn("--no-nvram --removable", restore[0])

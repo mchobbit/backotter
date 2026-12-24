@@ -38,10 +38,14 @@ impl Opener<'_> {
     /// `/persistent`, which is mounted here, from the raw fstab.
     pub(super) fn deepin_view(&mut self) -> R<()> {
         let alt = self.o.altroot.clone();
+        // No going on without it, whatever --allow-uncovered says.
+        if let Some(text) = self.unreadable_config("etc/fstab", "where its deployments are") {
+            return refuse("config_unreadable", text);
+        }
         let fstab = self.read_in(&alt, "etc/fstab").unwrap_or_default();
         let Some(e) = crate::mounts::parse_fstab(&fstab)
             .into_iter()
-            .find(|e| e.file == PERSISTENT)
+            .find(|e| e.file.trim_end_matches('/') == PERSISTENT)
         else {
             return refuse(
                 "no_root",

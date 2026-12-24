@@ -1,8 +1,9 @@
 """F14's tests (docs/design/img-speed.md §12 F14): testvm/holt-warm, the warm bko-holt build dirs
-on any build host (chosen by pick-host --reserve 2 4, recorded per tag), and
+on any build host (chosen by pick-host --reserve 1 4, recorded per tag), and
 testvm/holt-warm-host.sh, its host side: the warm cargo test, and the prune of stale tags and, over
 --cap GIB, of those idle longest (only cargo's target dirs, or --whole tags, and never a tag in use,
 open, locked or named on a command line), which holt-warm test starts by itself.
+(test_holt_warm_cap.py: the prune to a cap; test_holt_warm_move.py: a tag that leaves its host.)
 
 No host, no ssh: ssh, rsync, pick-host, cmp-run.sh, rustup and cargo are stand-ins that work in a
 temporary directory.  Run from the worktree: python3 -m unittest discover testvm/test2/tests.
@@ -27,6 +28,8 @@ MAC = os.path.join(TESTVM, "holt-warm")
 HOSTS_JSON = os.path.join(TESTVM, "hosts.json")
 SIG = "Signature: 8a477f597d28d172789f06886806bc55\n# This file is a cache directory tag created by cargo.\n"
 DAY = 86400
+# How a stand-in ssh runs its command: without the caller's settings for cargo, which a real ssh doesn't pass on.
+FAR = "env -u CARGO_BUILD_JOBS -u RUST_TEST_THREADS -u CARGO_PROFILE_DEV_DEBUG -u CARGO_PROFILE_TEST_DEBUG bash -c"
 
 
 def wr(path, text, mode=None):
@@ -49,6 +52,11 @@ def age(top, days):
         for n in files + dirs:
             os.utime(os.path.join(d, n), (t, t), follow_symlinks=False)
         os.utime(d, (t, t))
+
+
+def without_cargos(env):
+    """ENV less what cargo and the tests it runs read, so that the caller's own settings don't count."""
+    return {k: v for k, v in env.items() if not k.startswith(("CARGO_", "RUST_"))}
 
 
 def tag(root, name, target="target", src=True, days=10, kib=4):
@@ -236,14 +244,16 @@ class HostTest(unittest.TestCase):
         wr(os.path.join(bin_, "rustup"), "#!/bin/sh\n[ \"$1 $2\" = \"run 1.94.1\" ] || exit 1\necho rustc 1.94.1\n", 0o755)
         wr(os.path.join(bin_, "cargo"),
            f"#!/bin/sh\n{{ echo \"pwd=$(pwd -P)\"; echo \"tc=$RUSTUP_TOOLCHAIN\"; echo \"target=$CARGO_TARGET_DIR\";"
-           f" echo \"tmp=$TMPDIR\"; [ -d \"$TMPDIR\" ] && echo tmpdir-exists; echo \"args=$*\"; }} >>{self.log}\n"
+           f" echo \"tmp=$TMPDIR\"; [ -d \"$TMPDIR\" ] && echo tmpdir-exists; echo \"args=$*\";"
+           f" echo \"cpus=$CARGO_BUILD_JOBS,$RUST_TEST_THREADS debug=$CARGO_PROFILE_DEV_DEBUG\"; }} >>{self.log}\n"
            "exit ${CARGO_RC:-0}\n", 0o755)
         self.dir = os.path.join(os.path.realpath(self.t), "holt-warm", "f14")
         wr(os.path.join(self.dir, "src", "holt", "Cargo.toml"), "[package]\n")
 
-    def run_test(self, *args, tc="1.94.1", rc="0"):
-        env = dict(os.environ, HOME=self.home, BKO_HOLT_WARM_TMP=self.ram, CARGO_RC=rc,
-                   BKO_TESTVM=os.path.join(self.t, "no-testvm"))
+    def run_test(self, *args, tc="1.94.1", rc="0", **extra):
+        env = without_cargos(os.environ)
+        env.update(HOME=self.home, BKO_HOLT_WARM_TMP=self.ram, CARGO_RC=rc,
+                   BKO_TESTVM=os.path.join(self.t, "no-testvm"), **extra)
         return subprocess.run(["bash", HOST_SH, "test", self.dir, tc, *args], env=env,
                               capture_output=True, text=True, timeout=60)
 
@@ -259,6 +269,16 @@ class HostTest(unittest.TestCase):
         self.assertIn("args=test --offline --lib stick::\n", log)
         self.assertTrue(os.path.isfile(os.path.join(self.dir, ".last-used")))
         self.assertEqual(os.listdir(self.ram), [], "TMPDIR left behind")
+
+    def test_half_the_cpus_and_line_tables_unless_set(self):
+        """One job leaves half the host to the others, and builds what a backtrace needs; the
+        environment's own settings win."""
+        half = (os.cpu_count() + 1) // 2
+        self.assertEqual(self.run_test().returncode, 0)
+        self.assertIn(f"cpus={half},{half} debug=line-tables-only\n", rd(self.log))
+        self.assertEqual(self.run_test(CARGO_BUILD_JOBS="3", RUST_TEST_THREADS="1",
+                                       CARGO_PROFILE_DEV_DEBUG="2").returncode, 0)
+        self.assertIn("cpus=3,1 debug=2\n", rd(self.log))
 
     def test_cargo_failure_is_the_status(self):
         r = self.run_test(rc="101")
@@ -276,10 +296,10 @@ class HostTest(unittest.TestCase):
         self.assertEqual(self.run_test().returncode, 2)
 
 
-class Mac(unittest.TestCase):
-    """testvm/holt-warm on the Mac: the host is pick-host --reserve 2 4's, recorded per tag; test
-    syncs the tree, starts the host's prune to the cap (off here, but in the tests of it) and runs
-    the host side under cmp-run.sh --reserve 2 4; prune runs on each host."""
+class MacSide(unittest.TestCase):
+    """What the tests of testvm/holt-warm share: a copy of it in a small repository, and stand-ins
+    for all it calls.  Every host is this machine.  The prune to the cap is off but where a test
+    turns it on."""
 
     def setUp(self):
         self.t = os.path.realpath(tempfile.mkdtemp(prefix="holt-warm-"))
@@ -299,35 +319,45 @@ class Mac(unittest.TestCase):
         # ssh [-o X]... HOST CMD: CMD here, with HOST logged; rsync with HOST:PATH as PATH.
         wr(os.path.join(self.bin, "ssh"),
            "#!/bin/bash\nwhile [ \"$1\" = -o ]; do shift 2; done\n"
-           f"h=$1; shift; echo \"ssh $h\" >>{self.calls}\nexec bash -c \"$*\"\n", 0o755)
+           f"h=$1; shift; echo \"ssh $h\" >>{self.calls}\nexec {FAR} \"$*\"\n", 0o755)
         wr(os.path.join(self.bin, "rsync"),
            "#!/bin/bash\na=()\nfor x; do case $x in *:/*) x=/${x#*:/} ;; esac; a+=(\"$x\"); done\n"
            f"echo \"rsync ${{a[*]}}\" >>{self.calls}\nexec /usr/bin/rsync \"${{a[@]}}\"\n", 0o755)
         wr(os.path.join(self.bin, "nice"), '#!/bin/sh\nshift 2\nexec "$@"\n', 0o755)   # (HostPrune)
+        # pick-host: PICKED, or with --json what the test put in ranked.json (none: it fails).
         self.pick = os.path.join(self.t, "pick-host")
-        wr(self.pick, f"#!/bin/sh\necho \"pick $*\" >>{self.calls}\necho ${{PICKED:-m@copland.local}}\n", 0o755)
+        self.ranked = os.path.join(self.t, "ranked.json")
+        wr(self.pick, f"#!/bin/sh\necho \"pick $*\" >>{self.calls}\n"
+                      f"case \" $* \" in *' --json '*) exec cat {self.ranked} ;; esac\n"
+                      "echo ${PICKED:-m@copland.local}\n", 0o755)
         self.cmp = os.path.join(self.t, "cmp-run.sh")
         wr(self.cmp, f"#!/bin/bash\necho \"cmp $1 $2 $3 tag=$WEAR_TAG\" >>{self.calls}\n"
-                     "[ \"$1 $2 $3\" = \"--reserve 2 4\" ] || exit 9\nshift 3\nexec \"$@\"\n", 0o755)
+                     "[ \"$1 $2 $3\" = \"--reserve 1 4\" ] || exit 9\nshift 3\nexec \"$@\"\n", 0o755)
         self.home = os.path.join(self.t, "home")
         cb = os.path.join(self.home, ".cargo", "bin")
         wr(os.path.join(cb, "rustup"), "#!/bin/sh\necho rustc\n", 0o755)
-        wr(os.path.join(cb, "cargo"), f"#!/bin/sh\necho \"cargo $* in $(pwd -P)\" >>{self.calls}\n", 0o755)
+        wr(os.path.join(cb, "cargo"), f"#!/bin/sh\necho \"cargo $* in $(pwd -P)\" >>{self.calls}\n"
+                                      f"echo \"cpus=$CARGO_BUILD_JOBS,$RUST_TEST_THREADS debug=$CARGO_PROFILE_DEV_DEBUG,"
+                                      f"${{CARGO_PROFILE_TEST_DEBUG:-}}\" >>{self.calls}\n", 0o755)
         self.root = os.path.join(self.t, "host" + os.path.basename(self.t))   # (its own: HostPrune)
         self.state = os.path.join(self.t, "state")
         self.ram = os.path.join(self.t, "ram")
         os.makedirs(self.ram)
 
-    def hw(self, *args, **extra):
-        env = dict(os.environ, PATH=f"{self.bin}:{os.environ['PATH']}", HOME=self.home,
+    def hw_env(self, **extra):
+        """holt-warm's environment here, with EXTRA (None: unset)."""
+        env = without_cargos(os.environ)
+        env.update(PATH=f"{self.bin}:{os.environ['PATH']}", HOME=self.home,
                    BKO_PICK_HOST=self.pick, BKO_CMP_RUN=self.cmp, BKO_HOLT_WARM_ROOT=self.root,
                    BKO_HOLT_WARM_STATE=self.state, BKO_HOLT_WARM_TMP=self.ram,
                    BKO_TESTVM=os.path.join(self.t, "no-testvm"),
                    BKO_HOSTS_JSON=HOSTS_JSON, BKO_HOLT_WARM_CAP="0")
         env.update(extra)
-        env = {k: v for k, v in env.items() if v is not None}
-        return subprocess.run(["bash", os.path.join(self.repo, "testvm", "holt-warm"), *args], env=env,
-                              capture_output=True, text=True, timeout=60)
+        return {k: v for k, v in env.items() if v is not None}
+
+    def hw(self, *args, **extra):
+        return subprocess.run(["bash", os.path.join(self.repo, "testvm", "holt-warm"), *args],
+                              env=self.hw_env(**extra), capture_output=True, text=True, timeout=60)
 
     def hosts_names(self, *args):
         """hosts.py names ARGS on the table holt-warm reads."""
@@ -342,18 +372,34 @@ class Mac(unittest.TestCase):
     def calls_(self):
         return rd(self.calls).splitlines() if os.path.exists(self.calls) else []
 
+    def pruned(self, root=None):
+        """The log of the prune a test started in the background in ROOT, once that has ended."""
+        log = os.path.join(root or self.root, ".prune.log")
+        for _ in range(600):
+            text = rd(log) if os.path.exists(log) else ""
+            if re.search(r"(?m)^freed \d+ KiB$", text):
+                return text
+            time.sleep(0.1)
+        self.fail("the prune hasn't ended: " + text)
+
+
+class Mac(MacSide):
+    """testvm/holt-warm on the Mac: the host is pick-host --reserve 1 4's, recorded per tag; test
+    syncs the tree, starts the host's prune to the cap and runs the host side under cmp-run.sh
+    --reserve 1 4; prune runs on each host."""
+
     def test_host_picked_once_then_recorded(self):
         r = self.hw("host", "f14")
         self.assertEqual((r.returncode, r.stdout), (0, "m@copland.local\n"), r.stderr)
-        self.assertEqual(self.calls_(), ["pick --reserve 2 4 --hosts " + self.build_hosts()])
+        self.assertEqual(self.calls_(), ["pick --reserve 1 4 --hosts " + self.build_hosts()])
         self.assertNotIn("choubox", self.build_hosts(), "choubox has no build role")
-        self.assertEqual(rd(os.path.join(self.state, "f14.host")), "m@copland.local\n")
+        self.assertEqual(rd(os.path.join(self.state, "f14.host")), "m@copland.local\npicked\n")
         r = self.hw("host", "f14", PICKED="m@cage.local")
         self.assertEqual(r.stdout, "m@copland.local\n")
         self.assertEqual(len(self.calls_()), 1, "pick-host asked again for a recorded tag")
         r = self.hw("host", "f14", "--repick", PICKED="m@cage.local")
         self.assertEqual(r.stdout, "m@cage.local\n")
-        self.assertEqual(rd(os.path.join(self.state, "f14.host")), "m@cage.local\n")
+        self.assertEqual(rd(os.path.join(self.state, "f14.host")), "m@cage.local\npicked\n")
 
     def test_bad_tags_refused(self):
         for bad in ("", "-x", ".hidden", "a/b", "a b", ".."):
@@ -372,8 +418,8 @@ class Mac(unittest.TestCase):
         self.assertTrue(os.path.isfile(os.path.join(d, ".holt-warm-host.sh")))
         self.assertTrue(os.path.isfile(os.path.join(d, ".last-used")))
         c = self.calls_()
-        self.assertEqual(c[0], "pick --reserve 2 4 --hosts " + self.build_hosts())
-        self.assertIn("cmp --reserve 2 4 tag=holt-warm:f14", c)
+        self.assertEqual(c[0], "pick --reserve 1 4 --hosts " + self.build_hosts())
+        self.assertIn("cmp --reserve 1 4 tag=holt-warm:f14", c)
         self.assertIn(f"cargo test --offline --lib stick:: in {d}/src/holt", c)
         self.assertEqual({x for x in c if x.startswith("ssh ")}, {"ssh m@copland.local"})
 
@@ -404,6 +450,14 @@ class Mac(unittest.TestCase):
         self.assertFalse([x for x in self.calls_() if x.startswith("pick ")])
         self.assertIn("ssh m@czerny.local", self.calls_())
         self.assertEqual(rd(os.path.join(self.state, "f14.host")), "m@czerny.local\n")
+
+    def test_the_callers_settings_go_with_the_run(self):
+        half = (os.cpu_count() + 1) // 2
+        self.assertEqual(self.hw("test", "f14").returncode, 0)
+        self.assertIn(f"cpus={half},{half} debug=line-tables-only,", self.calls_())
+        self.assertEqual(self.hw("test", "f14", CARGO_BUILD_JOBS="3", RUST_TEST_THREADS="1",
+                                 CARGO_PROFILE_DEV_DEBUG="2", CARGO_PROFILE_TEST_DEBUG="0").returncode, 0)
+        self.assertIn("cpus=3,1 debug=2,0", self.calls_())
 
     def test_tag_stamped_before_the_reservation(self):
         """.last-used is there before cmp-run.sh's wait for room, so a prune meanwhile keeps the tag."""
@@ -438,16 +492,6 @@ class Mac(unittest.TestCase):
         r = self.hw("test", "f14")
         self.assertEqual(r.returncode, 101)
 
-    def pruned(self):
-        """The log of the prune a test started in the background, once that has ended."""
-        log = os.path.join(self.root, ".prune.log")
-        for _ in range(600):
-            text = rd(log) if os.path.exists(log) else ""
-            if re.search(r"(?m)^freed \d+ KiB$", text):
-                return text
-            time.sleep(0.1)
-        self.fail("the prune hasn't ended: " + text)
-
     def test_test_keeps_the_host_within_the_cap(self):
         for name, days in (("f14", 30), ("old", 20), ("used", 0)):
             tag(self.root, name, days=days)
@@ -461,7 +505,7 @@ class Mac(unittest.TestCase):
                          [True, False, True], log)
         self.assertTrue(os.path.isdir(os.path.join(self.root, "old", "src")))
         c = self.calls_()
-        self.assertIn("cmp --reserve 2 4 tag=holt-warm:f14", c)
+        self.assertIn("cmp --reserve 1 4 tag=holt-warm:f14", c)
         self.assertIn(f"cargo test --offline in {self.root}/f14/src/holt", c)
 
     def test_cap_from_the_environment(self):

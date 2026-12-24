@@ -21,7 +21,7 @@ pub(super) fn kdelinux_tree(esp_mounted: bool) -> Tree {
 
 /// KDE Linux, its btrfs in a LUKS2 volume (the installer's "Encrypt
 /// system": opened by gpt-auto as `root`, no crypttab) when LUKS.
-fn kdelinux_tree_with(esp_mounted: bool, luks: bool) -> Tree {
+pub(super) fn kdelinux_tree_with(esp_mounted: bool, luks: bool) -> Tree {
     use crate::efi::LOADER;
     use crate::sysupdate::tests as kde;
     let t = Tree::new("scn-kdelinux");
@@ -839,4 +839,10 @@ fn nested_subvolume_older_than_its_parent() {
         !f.contains(&format!("mkdir -p {top}/@system/srv/a\n")),
         "{f}"
     );
+}
+
+/// KDE Linux with a directory rpm left when it was used as a tool.
+#[test]
+fn kdelinux_with_a_stray_rpm_database() {
+    super::stray_rpm_database(&kdelinux_tree(true), |t| run(t, true, kdelinux_runner()));
 }

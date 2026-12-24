@@ -381,13 +381,13 @@ replace the ram-sizes.tsv estimate.
 
 - judge.py's BOOT_STAGE already covers what load's EL path writes:
   dracut's images (`^boot/initramfs-…`, `var/lib/dracut`), grub2-mkconfig's
-  `/boot/grub2` and the BLS entries' options (`^boot/loader`), the ESP
-  (`^boot/efi[^/]*/EFI`; shim and GRUB come back as restored, only
-  grub.cfg is remade), `/boot`'s times and bko-holt's log, with the
-  policy's SELinux labels for what it wrote (setfiles on `/boot`,
-  `/var/log/bko-holt`, `/etc/kernel`). Not excused: a mode change (EL's
-  initramfs images are 0600, as dracut makes them), `/etc/kernel/cmdline`,
-  and `/etc/lvm/devices` (load puts it back as restored). rocky10 and
+  `/boot/grub2` and the BLS entries' options (`^boot/loader`), `/boot`'s
+  times and bko-holt's log, with the policy's SELinux labels for what it
+  wrote (setfiles on `/boot`, `/var/log/bko-holt`, `/etc/kernel`). Not
+  excused: anything on the ESP (`esp_stage`: load installs no loader
+  beside `/boot/grub2`), a mode change (EL's initramfs images are 0600,
+  as dracut makes them), `/etc/kernel/cmdline`, and `/etc/lvm/devices`
+  (load puts it back as restored). rocky10 and
   rocky10-lvm (the same EL10 dracut, grub2 and BLS) pass under these
   rules. No judge rule is planned: a judge.py change re-keys every
   HoltTest cell.
@@ -420,9 +420,10 @@ replace the ram-sizes.tsv estimate.
   boot) is rebuilt by kdumpctl at a boot that finds it older than what it
   watches: on the restored boot, after fsmeta, so only the dumps could see
   it.
-- ht1.sh's SELinux line (enforcing, no relabel pending, no AVC) is a note
-  for `rocky*` and `fedora*` only; `alma` gets none until ht1.sh's case
-  names it. The rehearsal checks enforcing and no AVC on the source.
+- ht1.sh's SELinux check (enforcing, no relabel pending, no kind of AVC
+  denial that the source's own boot lacked) FAILs `rocky*`, `fedora*` and
+  others; `alma` gets none until ht1.sh's case names it. The rehearsal
+  checks enforcing and no AVC on the source.
 - No holt scenario for AlmaLinux yet: its EL10 path is Rocky 10's, which
   is a HoltTest guest already. One pinning autopart's LUKS2 header
   (argon2id, the key slot and the volume key kept) would be kaos.rs's

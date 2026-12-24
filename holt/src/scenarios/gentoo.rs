@@ -7,7 +7,7 @@ use super::{
 use crate::json::Value;
 use crate::load::RUN_DIR;
 use crate::parttable::ESP;
-use crate::parttable::build::{GptSpec, write_gpt};
+use crate::parttable::build::{GptSpec, mbr_entry, write_gpt};
 use crate::probe::{btrfs, ext, fat, lvm, misc};
 use crate::sys::FakeRunner;
 use crate::testutil::Tree;
@@ -590,12 +590,8 @@ fn gentoo_btrfs_subvolumes() {
     assert_eq!(s(&v, &["boot", "esps", "0", "mounted_at"]), "/efi");
     assert_eq!(s(&v, &["boot", "initramfs", "generator"]), "dracut");
     assert_eq!(s(&v, &["boot", "packages", "btrfs-progs"]), "6.17");
-    // The last word of /proc/cmdline keeps its newline (shell_words splits
-    // on blanks only); load trims the words it reads.
-    assert_eq!(
-        s(&v, &["boot", "cmdline", "storage", "rootflags"]).trim(),
-        "subvol=@"
-    );
+    // The last word of /proc/cmdline: cmdline_json trims the file's newline.
+    assert_eq!(s(&v, &["boot", "cmdline", "storage", "rootflags"]), "subvol=@");
     let subs: Vec<&str> = arr(&v, &["storage", "btrfs", "0", "subvolumes"])
         .iter()
         .map(|x| s(x, &["path"]))
@@ -1169,6 +1165,15 @@ fn gentoo_missing_esp_refused() {
     for at in ["/efi", "/boot/efi", "/boot"] {
         let (v, b) = gentoo_plan(|t| unmount(t, at));
         assert!(arr(&v, &["boot", "esps"]).is_empty());
+        let r = super::refusals(&v);
+        assert!(
+            r.len() == 1
+                && r[0].0.starts_with(&format!(
+                    "fstab mounts a vfat {at} (UUID=1234-ABCD), but nothing"
+                ))
+                && r[0].1.is_none(),
+            "{r:?}"
+        );
         assert_eq!(
             b.problems,
             vec![format!(
@@ -1176,8 +1181,90 @@ fn gentoo_missing_esp_refused() {
             )]
         );
     }
+    // The other states around it: the dump marks a refusal exactly when load
+    // refuses.  At /run/bko-esp is a copy `source open` made, no ESP of the
+    // plan's; a mounted vfat /boot of another partition type is no ESP to the
+    // dump, and mounting it is no advice; /boot/grub2 is another arm's.
+    let to = |t: &Tree, from: &str, to: &str, file: &str| {
+        let x = std::fs::read_to_string(t.p(file)).unwrap();
+        assert!(x.contains(from));
+        std::fs::write(t.p(file), x.replace(from, to)).unwrap();
+    };
+    let mounted_boot = |t: &Tree| {
+        to(t, " /efi ", " /boot ", "/proc/self/mountinfo");
+        to(t, " /efi ", " /boot ", "/etc/fstab");
+        let mut img = std::fs::read(t.p("/dev/nvme0n1")).unwrap();
+        write_gpt(
+            &mut img,
+            512,
+            &GptSpec {
+                disk_guid: "6f1c2c3d-0000-4000-8000-00000000eeee",
+                parts: vec![(LINUX, GENTOO_ESP, 2048, 73727, 0, "")],
+            },
+        );
+        std::fs::write(t.p("/dev/nvme0n1"), img).unwrap();
+    };
+    let refused = |b: &crate::load::commands::Built| {
+        b.problems
+            .iter()
+            .any(|p| p.contains("but the dump has no ESP"))
+    };
+    let copy = "/run/bko-esp/nvme0n1p1";
+    let (v, b) = gentoo_plan(|t| to(t, " /efi ", &format!(" {copy} "), "/proc/self/mountinfo"));
+    assert_eq!(s(&v, &["boot", "esps", "0", "mounted_at"]), copy);
+    assert!(refused(&b), "{:?}", b.problems);
+    assert_eq!(super::refusals(&v).len(), 1);
+    let (v, b) = gentoo_plan(mounted_boot);
+    assert!(refused(&b), "{:?}", b.problems);
+    let r = super::refusals(&v);
+    assert!(
+        r.len() == 1
+            && r[0]
+                .0
+                .contains("is mounted, but its partition isn't of the ESP type"),
+        "{r:?}"
+    );
+    // An automount whose mount failed is no mount, and of two lines it is
+    // the unmounted one's ESP that is missing.
+    let autofs = |t: &Tree| {
+        unmount(t, "/efi");
+        let mi = std::fs::read_to_string(t.p("/proc/self/mountinfo")).unwrap();
+        std::fs::write(t.p("/proc/self/mountinfo"), format!("{mi}99 26 0:40 / /efi rw,relatime shared:9 - autofs systemd-1 rw,fd=50,pgrp=1,timeout=120,minproto=5,maxproto=5,direct\n")).unwrap();
+    };
+    let two_lines = |t: &Tree| {
+        mounted_boot(t);
+        to(
+            t,
+            " /boot ",
+            " /boot vfat defaults 0 2\nUUID=5678-ABCD /efi ",
+            "/etc/fstab",
+        );
+    };
+    for (change, spec) in [
+        (&autofs as &dyn Fn(&Tree), "UUID=1234-ABCD"),
+        (&two_lines, "UUID=5678-ABCD"),
+    ] {
+        let (v, b) = gentoo_plan(change);
+        assert!(refused(&b), "{:?}", b.problems);
+        let r = super::refusals(&v);
+        assert!(
+            r.len() == 1
+                && r[0].0.starts_with(&format!(
+                    "fstab mounts a vfat /efi ({spec}), but nothing is mounted there"
+                )),
+            "{r:?}"
+        );
+    }
+    let (v, b) = gentoo_plan(|t| {
+        unmount(t, "/efi");
+        std::fs::rename(t.p("/boot/grub"), t.p("/boot/grub2")).unwrap();
+    });
+    assert_eq!(s(&v, &["boot", "loader", "name"]), "grub");
+    assert!(!refused(&b), "{:?}", b.problems);
+    assert_eq!(super::refusals(&v), []);
     // No ESP in fstab either: the plan falls back to /boot/efi, as before.
-    let (_, b) = gentoo_plan(|t| unmount(t, "/mnt/stick"));
+    let (v, b) = gentoo_plan(|t| unmount(t, "/mnt/stick"));
+    assert_eq!(super::refusals(&v), []);
     assert!(
         !b.problems.iter().any(|p| p.contains("but the dump has no ESP")),
         "{:?}",
@@ -1246,9 +1333,10 @@ fn gentoo_dump_without_generator_field() {
     );
 }
 
-/// GF1 review: an unmounted vfat /boot in fstab is taken for an ESP only
-/// on Gentoo (gentoo-systemd's layout); elsewhere (a BIOS machine's vfat
-/// /boot, say) it isn't warned about.  /efi still is.
+/// GF1 review: an unmounted vfat /boot in fstab that isn't an ESP by its
+/// partition's type is taken for one only on Gentoo (gentoo-systemd's
+/// layout); elsewhere (a BIOS machine's vfat /boot, say) it isn't warned
+/// about.  /efi still is.
 #[test]
 fn unmounted_vfat_boot_warns_only_on_gentoo() {
     let t = gentoo_thinkpad();
@@ -1264,6 +1352,28 @@ fn unmounted_vfat_boot_warns_only_on_gentoo() {
     let fstab = std::fs::read_to_string(t.p("/etc/fstab")).unwrap();
     std::fs::write(t.p("/etc/fstab"), fstab.replace(" /efi ", " /boot ")).unwrap();
     std::fs::remove_file(t.p("/etc/gentoo-release")).unwrap();
+    // A BIOS machine's disk: an MBR, and no ESP by its types.
+    let mut img = std::fs::read(t.p("/dev/nvme0n1")).unwrap();
+    let last = img.len() - 512;
+    img[..1024].fill(0);
+    img[last..].fill(0);
+    let table = [
+        (0x0c, 2048, 71680),
+        (0x82, 73728, 8192),
+        (0x8e, 81920, 8192),
+    ];
+    for (i, (ptype, start, sectors)) in table.into_iter().enumerate() {
+        mbr_entry(&mut img[..512], i, 0, ptype, start, sectors);
+    }
+    t.file("/dev/nvme0n1", &img);
+    // (load goes by os-release's ID, and so does the refusal's mark.)
+    let os = std::fs::read_to_string(t.p("/etc/os-release")).unwrap();
+    std::fs::write(
+        t.p("/etc/os-release"),
+        os.replace("ID='gentoo'", "ID='debian'")
+            .replace("'2.18'", "'13'"),
+    )
+    .unwrap();
     let warned = |t: &Tree, at: &str| {
         arr(&run(t, true, FakeRunner::default()), &["warnings"])
             .iter()
@@ -1271,6 +1381,12 @@ fn unmounted_vfat_boot_warns_only_on_gentoo() {
             .any(|w| w.starts_with(&format!("fstab mounts a vfat {at} ")))
     };
     assert!(!warned(&t, "/boot"));
-    std::fs::write(t.p("/etc/fstab"), &fstab).unwrap();
-    assert!(warned(&t, "/efi"));
+    for on in ["/efi", "/efi/"] {
+        std::fs::write(
+            t.p("/etc/fstab"),
+            fstab.replace(" /efi ", &format!(" {on} ")),
+        )
+        .unwrap();
+        assert!(warned(&t, "/efi"), "{on}");
+    }
 }

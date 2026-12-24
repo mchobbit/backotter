@@ -148,8 +148,12 @@ $rt_awk -F'|' 'BEGIN{OFS="|"} NR == FNR { m[$1] = $2; next } $1 ~ /^\/dev\// && 
     /tmp/dev.mtime /tmp/src.lst >/tmp/src.lst2 && mv /tmp/src.lst2 /tmp/src.lst
 ndiff /usr/mdec; [ -s /tmp/n.diff ] && echo "/usr/mdec nodes differ: $(head -3 /tmp/n.diff)"
 need="Sockets skipped (no node)"
-cat /tmp/n.restic /tmp/n.rustic | grep -q 'type=socket' && res FAIL "$need" "socket node" || {
-    rt_nodes $R /root/repo-rustic $D | grep -q 'type=socket' && res FAIL "$need" "socket node" || res PASS "$need" "none in either snapshot"; }
+sk=""           # (/tmp/n.restic and n.rustic are /usr/mdec's by now)
+for t in restic rustic; do
+    rt_nodes $R /root/repo-$t $D >/tmp/n.sock && [ -s /tmp/n.sock ] || sk="$sk no whole listing of $t's snapshot;"
+    grep -q 'type="socket"' /tmp/n.sock && sk="$sk socket node in $t's snapshot;"
+done
+[ -z "$sk" ] && res PASS "$need" "none in either snapshot" || res FAIL "$need" "${sk# }"
 
 # ---- four directions into fresh FFS2, then once more over the restored tree
 restore() {  # TOOL REPO TARGET

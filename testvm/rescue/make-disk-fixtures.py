@@ -57,6 +57,10 @@ Review screens (rescue-tui.md, RT12), written into scenarios/:
   app-lovelace-stale-pool-luks  the same, the old pool on dm-3, in a LUKS
                      container on sdb2 (review-today P-5), gone once
                      --accept-empty dm-3 names it
+  app-lovelace-may-be-there  the same three ways for what may be there, on
+                     a disk that can't be read or one that can't be told
+                     from a restore's own (only_copy's and zfs_stale_pool's
+                     unread, only_copy's undated; 2026-12-22)
   app-lovelace-luks-unread  app-lovelace, its Review plan refused for sda3,
                      a LUKS2 volume whose header metadata the dump couldn't
                      read (luks_unread, 2026-12-22), gone once
@@ -1577,16 +1581,15 @@ def refused(problems):
     return edit
 
 
-def lovelace_only_copy():
-    scen = "app-lovelace-only-copy"
-    lovelace(scen, review=refused(EMPTY_FS))
+def lovelace_only_copy(scen="app-lovelace-only-copy", problems=EMPTY_FS):
+    lovelace(scen, review=refused(problems))
     keys = ("cryptroot", "cryptsrv")
     cands = [CT1000, WDRED_HERE, KINGSTON, STICK]
     both = {"sda": (CT1000, "map"), "sdb": (WDRED_HERE, "map")}
-    for i, n in enumerate((1, 2)):
+    for i in range(len(problems)):
         doc = plan(cands, both, maps=[1, 2], keys_given=True, only=True)
-        refused(EMPTY_FS[n:])(doc)
-        write(scen, "3%d" % i, load("plan", keys, [("sda", CT), ("sdb", WD)], 2, empty=[x["dev"] for x in EMPTY_FS[:n]], only=True), doc)
+        refused(problems[i + 1:])(doc)
+        write(scen, "3%d" % i, load("plan", keys, [("sda", CT), ("sdb", WD)], 2, empty=[x["dev"] for x in problems[:i + 1]], only=True), doc)
 
 
 # A14's in-place refusal (holt-json.md's zfs_stale_pool; unbacked.rs's
@@ -1603,6 +1606,23 @@ STALE_POOL_LUKS = {"code": "zfs_stale_pool",
                    "text": "dm-3: the exported ZFS pool rpool (GUID 9999999999999999999) is on dm-3, over the LUKS container sdb2 (UUID 5ca1ab1e-0000-4000-8000-0000000000aa), which is on /dev/sdb2 right now, and it is not the imported rpool (GUID 15105800815207446011) that the backup has: it wasn't imported when the dump was made, so no backup has it, and the restore would erase it (the partition stage wipes /dev/sdb, and with it that LUKS container); if it holds data, open what it is on, import it under another name (`zpool import 9999999999999999999 NEWNAME`) and dump and back up again, or restore onto another disk; if it is an old install's leftover, clear its labels (`zpool labelclear`) or give --accept-empty dm-3 to restore with it erased",
                    "dev": "dm-3", "target": "sdb", "pool": "rpool", "guid": "9999999999999999999", "live_guid": "15105800815207446011",
                    "container": "crypto_LUKS", "container_at": "sdb2"}
+
+
+# Both where the WD Red can't be read (`unread`), and an only copy that may
+# be an earlier restore's (`undated`); 2026-12-22, unbacked.rs's texts.
+UNREAD = "sdb2 can't be read at byte 0 (Input/output error (os error 5))"
+MAY_BE_THERE = [
+    {"code": "only_copy",
+     "text": "sdb2: " + UNREAD + ", so it isn't known whether its ext4 \"archive\" is still on /dev/sdb; it was mounted nowhere when the dump was made (fstab's line for /srv/archive, noauto), so no backup of files has what was on it: this may be its only copy, and the restore would erase it and make it anew, EMPTY; copy off what can still be read of /dev/sdb, or restore onto another disk, or give --accept-empty sdb2 to restore with it made anew empty",
+     "dev": "sdb2", "target": "sdb", "type": "ext4", "mount": "/srv/archive", "unread": UNREAD},
+    {"code": "only_copy",
+     "text": "sdb3: its vfat \"DATA\" is on /dev/sdb3 right now, and it can't be told whether that is the one the dump found or one that an earlier restore made anew, empty; it was mounted nowhere when the dump was made, so no backup of files has what was on it: this may be its only copy, and the restore would erase it and make it anew, EMPTY; mount it to see what it holds, and back up again (or copy that off) before restoring onto /dev/sdb, or give --accept-empty sdb3 to restore with it made anew empty",
+     "dev": "sdb3", "target": "sdb", "type": "vfat", "mount": "", "undated": True},
+    {"code": "zfs_stale_pool",
+     "text": "dm-3: " + UNREAD + ", so it isn't known whether the LUKS container sdb2 (UUID 5ca1ab1e-0000-4000-8000-0000000000aa) is still there, with the exported ZFS pool rpool (GUID 9999999999999999999) in it; it is not the imported rpool (GUID 15105800815207446011) that the backup has: it wasn't imported when the dump was made, so no backup has it, and the restore would erase it (the partition stage wipes /dev/sdb, and with it that LUKS container); copy off what can still be read of that disk, or restore onto another one, or give --accept-empty dm-3 to restore with it erased",
+     "dev": "dm-3", "target": "sdb", "pool": "rpool", "guid": "9999999999999999999", "live_guid": "15105800815207446011",
+     "container": "crypto_LUKS", "unread": UNREAD},
+]
 
 
 def lovelace_stale_pool(scen="app-lovelace-stale-pool", problem=STALE_POOL):
@@ -1871,6 +1891,7 @@ if __name__ == "__main__":
     lovelace("app-lovelace-root-unrecognised", review=refused([ROOT_UNRECOGNISED]))
     lovelace_stale_pool()
     lovelace_stale_pool("app-lovelace-stale-pool-luks", STALE_POOL_LUKS)
+    lovelace_only_copy("app-lovelace-may-be-there", MAY_BE_THERE)
     lovelace_luks_unread()
     lovelace("app-lovelace-unshown", review=unshown)
     lovelace("app-lovelace-stays", tweak=stays)

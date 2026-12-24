@@ -11,7 +11,14 @@
 #       disk (/mnt/bko-ram, BKO_HOLT_WARM_TMP), removed after.  It stamps
 #       DIR/.last-used first, so prune sees the tag in use however old its
 #       files (rsync skips a file whose content is unchanged).  testvm/holt-warm runs it
-#       under cmp-run.sh --reserve 2 4, which holds that room meanwhile.
+#       under cmp-run.sh --reserve 1 4, which holds that room meanwhile.
+#       Unless the environment has them already (or, for the first two, the
+#       arguments: -j N, and -- --test-threads N):
+#         CARGO_BUILD_JOBS, RUST_TEST_THREADS  half the host's CPUs, so that
+#           one job doesn't take a whole host others are testing on;
+#         CARGO_PROFILE_DEV_DEBUG  line-tables-only: a backtrace has its
+#           file:line, a debugger no variables (2: all of it).  Another setting
+#           than the last builds everything anew, beside the old files.
 #   holt-warm-host.sh prune ROOT DAYS|- [--cap GIB] [--own TAG] [--whole] [--dry-run]
 #       Each tag ROOT/TAG is stale when neither its .last-used nor any file or
 #       directory in it changed in DAYS days (-: no such rule, --cap alone).
@@ -43,8 +50,16 @@
 #       background, its output added to ROOT/.prune.log (at 1 MiB a new one is
 #       begun, the old one kept as .prune.log.1), and returns at once, 0
 #       whatever comes of it.
+#   holt-warm-host.sh idle ROOT TAG MINUTES
+#       For testvm/holt-warm, before it moves a tag to another host: exit 0
+#       when nothing used or changed tag ROOT/TAG in MINUTES minutes and it is
+#       not in use, by prune's signs, or when it isn't there; else 1, also when
+#       there is no telling.  Says "free", "not there" or why not, and writes
+#       nothing.  (ROOT and TAG apart, so that no command line of the question
+#       names the tag.)
 #
-# prune reads and deletes at the lowest CPU and IO priority.
+# prune reads and deletes at the lowest CPU and IO priority; idle reads at the
+# normal one, since a test waits for its answer, on a host that is overloaded.
 # BKO_HOLT_WARM_PROC (/proc) is for tests.
 # Exit 0 when done, 1 on a failure (a test that failed: cargo's status), 2 on
 # bad usage.
@@ -78,8 +93,22 @@ do_test() {
     WARM_TMP=$(mktemp -d "$tb/holt-warm-$(basename "$dir").XXXXXX") || return 1
     trap 'rm -rf "$WARM_TMP"' EXIT
     export CARGO_TARGET_DIR=$dir/target TMPDIR=$WARM_TMP
+    # Half the CPUs is a thread a core on every build host.  On cage (16 CPUs, 2026-12-23, medians of
+    # 3) the whole suite took 130 s with it, 119 without, and 960 CPU seconds instead of 1390; the
+    # build the same.  Line tables: target/ 2.2 GiB instead of 3.8, a cold build 55 s instead of 65,
+    # and the suite 119 s instead of 157.
+    local half=$((($(getconf _NPROCESSORS_ONLN) + 1) / 2))
+    export CARGO_BUILD_JOBS=${CARGO_BUILD_JOBS:-$half} RUST_TEST_THREADS=${RUST_TEST_THREADS:-$half}
+    export CARGO_PROFILE_DEV_DEBUG=${CARGO_PROFILE_DEV_DEBUG:-line-tables-only}
     echo "holt-warm: $(hostname -s) $dir rust $tc: cargo test --offline $*"
     (cd "$dir/src/holt" && cargo test --offline "$@")
+}
+
+# ROOT, the real path of the tags' directory $1, and GIVEN, its last name as given: busy() needs both.
+set_root() {
+    export LC_ALL=C
+    ROOT=$(cd "$1" && pwd -P) || return 1
+    GIVEN=${1%/} GIVEN=${GIVEN##*/}
 }
 
 # Every path some process of ours has open or runs, its cwd and root, one a line (lsof: those under $1).
@@ -283,9 +312,7 @@ do_prune() {
     [[ $given == /* && -d $given ]] || die "no $given"
     [[ $days =~ ^[1-9][0-9]*$ || ($days == - && -n $cap) ]] ||
         die "DAYS must be a whole number of days, 1 or more, or - with --cap"
-    export LC_ALL=C
-    ROOT=$(cd "$given" && pwd -P) || die "can't enter $given"
-    GIVEN=${given%/} GIVEN=${GIVEN##*/}
+    set_root "$given" || die "can't enter $given"
     if ((!DRY)); then
         { exec 9<"$ROOT"; } 2>/dev/null || die "can't read $ROOT"
         lock_fd 9 2>/dev/null || { echo "another prune is at work in $ROOT: nothing done" >&2; return 1; }
@@ -315,10 +342,29 @@ do_cap() {
     return 0
 }
 
+# Whether nothing uses tag TAG of ROOT, nor did in the last MINS minutes: 0 only when ROOT can be read
+# and has no such tag, or when busy() says "free" and nothing else.  What it can't tell it calls in
+# use; when it dies or complains there is no telling either.
+do_idle() {
+    local root=$1 tag=$2 mins=$3 why
+    LOW=(env)   # (no nice: a test waits)
+    if why=$(ls -A "$root" 2>/dev/null) && [[ $'\n'$why$'\n' != *$'\n'"$tag"$'\n'* ]]; then
+        echo "not there"
+        return 0
+    fi
+    if [[ ! -d $root/$tag || -L $root/$tag ]]; then echo "no directory, or it can't be looked at"; return 1; fi
+    why=$({ set_root "$root" && busy "$ROOT/$tag" "$mins" "$mins minutes"; } 2>&1)
+    echo "${why:-no telling whether it is in use}"
+    [[ $why == free ]]
+}
+
 case ${1:-} in
     test) [[ $# -ge 3 ]] || die "usage: test DIR TOOLCHAIN [CARGO_TEST_ARG...]"; shift; do_test "$@" ;;
     prune) [[ $# -ge 3 ]] || die "usage: prune ROOT DAYS|- [--cap GIB] [--own TAG] [--whole] [--dry-run]"
            shift; do_prune "$@" </dev/null ;;   # (stdin can be this script)
     cap) [[ $# -eq 4 ]] || die "usage: cap ROOT GIB TAG"; shift; do_cap "$@" ;;
-    *) die "usage: test DIR TOOLCHAIN [ARG...] | prune ROOT DAYS|- [--cap GIB] [--own TAG] [--whole] [--dry-run] | cap ROOT GIB TAG" ;;
+    idle) [[ $# -eq 4 && $2 == /* && $3 =~ ^[A-Za-z0-9_][A-Za-z0-9._-]*$ && $4 =~ ^[1-9][0-9]*$ ]] ||
+              die "usage: idle ROOT TAG MINUTES"
+          shift; do_idle "$@" </dev/null ;;
+    *) die "usage: test DIR TOOLCHAIN [ARG...] | prune ROOT DAYS|- [--cap GIB] [--own TAG] [--whole] [--dry-run] | cap ROOT GIB TAG | idle ROOT TAG MINUTES" ;;
 esac

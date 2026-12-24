@@ -11,7 +11,8 @@ For every changed binary of a cell one of these must hold, else nothing is carri
   that exclude the binary's OS, and its .digest lines other than the sources are unchanged
   (haiku never: affected.sh has no Haiku);
 - dfly-image: dragonfly/rustic-bko's .digest differs only in its build image (sysroot) line;
-- rustic-panel and plan-diff: HoltTest2's, decided in plan.py.
+- rustic-panel, plan-diff and same-code (comments and test code alone, rustcode.py):
+  HoltTest2's, decided in plan.py.
 A binary whose sha256 changed while its source commits didn't is never carried, except
 under dfly-image.  Everything here reads only (git, affected.sh); nothing is written.
 """

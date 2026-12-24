@@ -188,7 +188,15 @@ impl BlockDev {
     }
 }
 
-fn kind_of(name: &str) -> Kind {
+/// Whether NAME is one the kernel gives an md array: `md127`, an old
+/// partitionable one's `md_d0`, or a name of mdadm's choice (`CREATE
+/// names=yes` in mdadm.conf: `md_home`).
+pub(crate) fn is_md(name: &str) -> bool {
+    name.strip_prefix("md")
+        .is_some_and(|n| n.starts_with(|c: char| c == '_' || c.is_ascii_digit()))
+}
+
+pub(crate) fn kind_of(name: &str) -> Kind {
     let prefix = |p: &str| {
         name.starts_with(p)
             && name[p.len()..]
@@ -198,7 +206,7 @@ fn kind_of(name: &str) -> Kind {
     };
     if prefix("dm-") {
         Kind::Dm
-    } else if prefix("md") {
+    } else if is_md(name) {
         Kind::Md
     } else if prefix("loop") {
         Kind::Loop
@@ -461,6 +469,8 @@ mod tests {
         assert_eq!(kind_of("vda"), Kind::Disk);
         assert_eq!(kind_of("dm-0"), Kind::Dm);
         assert_eq!(kind_of("md127"), Kind::Md);
+        assert_eq!(kind_of("md_home"), Kind::Md);
+        assert_eq!(kind_of("md_d0"), Kind::Md);
         assert_eq!(kind_of("mdx"), Kind::Disk);
         assert_eq!(kind_of("loop7"), Kind::Loop);
         assert_eq!(kind_of("zram0"), Kind::Zram);

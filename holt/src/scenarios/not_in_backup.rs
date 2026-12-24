@@ -34,7 +34,11 @@ use crate::sys::{FakeRunner, Sys};
 use crate::testutil::Tree;
 use std::fmt::Write as _;
 
+mod apart;
 mod boot;
+mod in_place;
+mod layers;
+mod lost_halves;
 mod net;
 
 /// The plan's notes that a filesystem comes back with nothing in it
@@ -106,6 +110,8 @@ fn itself(t: &Tree, disks: &[(&str, &str)]) -> Tree {
 
 /// The type of a partition with a Linux filesystem.
 const LINUX: &str = "0fc63daf-8483-4772-8e79-3d69d8477de4";
+/// And of one with swap.
+const SWAP: &str = "0657fd6d-a4ab-43c4-84e5-0933c84b4f4f";
 
 /// T's disk DISK with one more partition after its last, by the disk's own
 /// table: the ext4 "mine".  Its name; mounted at AT, where one is given.
@@ -142,7 +148,11 @@ fn extra_of(t: &Tree, disk: &str, at: Option<&str>, [ty, fstype]: [&str; 2], fs:
     } else {
         let n = (0..4).find(|i| img[446 + i * 16 + 4] == 0).unwrap();
         let (first, sectors) = (u32::try_from(start).unwrap(), 131_072);
-        let id = if ty == LINUX { 0x83 } else { 0xef };
+        let id = match ty {
+            LINUX => 0x83,
+            SWAP => 0x82,
+            _ => 0xef,
+        };
         mbr_entry(&mut img[..512], n, 0, id, first, sectors);
         n + 1
     };
@@ -1045,23 +1055,98 @@ fn stacked(t: &Tree, lower: &str, upper: &str) {
         .file(&format!("/sys/block/{upper}/slaves/{lower}"), "");
 }
 
+/// R, where it lists a btrfs's subvolumes, with what else the dump asks of that,
+/// if it has no answer: none of them is read-only, the default one or has a
+/// compression property.  It is asked at a mount point that is a directory, so T
+/// gets those: the ones that it hadn't.
+fn plain_btrfs(t: &Tree, mut r: FakeRunner) -> (FakeRunner, Vec<String>) {
+    let mounts = std::fs::read_to_string(t.p("/proc/self/mountinfo")).unwrap_or_default();
+    let mounts = mounts.lines().filter(|l| l.contains(" - btrfs "));
+    let mounts: Vec<(String, String)> = mounts
+        .map(|l| {
+            let mut of = l.split(' ').skip(3).map(|p| p.replace("\\040", " "));
+            (of.next().unwrap(), of.next().unwrap())
+        })
+        .collect();
+    let lists: Vec<(String, String)> = r
+        .answers
+        .iter()
+        .filter_map(|(k, v)| {
+            Some((
+                k.strip_prefix("btrfs subvolume list -a -p -u -q ")?.into(),
+                v.clone(),
+            ))
+        })
+        .collect();
+    let mut add = |k: String, v: &str| {
+        r.answers.entry(k).or_insert_with(|| v.to_string());
+    };
+    let mut paths = std::collections::BTreeSet::from([String::new()]);
+    for (at, list) in &lists {
+        add(format!("btrfs subvolume list -a -r {at}"), "");
+        add(
+            format!("btrfs subvolume get-default {at}"),
+            "ID 5 (FS_TREE)\n",
+        );
+        let of = list.lines().filter_map(|l| l.split_once(" path "));
+        paths.extend(of.map(|(_, p)| format!("/{}", p.trim_start_matches("<FS_TREE>/"))));
+    }
+    let mut made = Vec::new();
+    for (root, at) in &mounts {
+        let mut dirs: Vec<&std::path::Path> = std::path::Path::new(at).ancestors().collect();
+        dirs.reverse();
+        for dir in dirs.iter().filter_map(|d| d.to_str()) {
+            if !t.p(dir).exists() {
+                t.dir(dir);
+                made.push(dir.to_string());
+            }
+        }
+        for p in &paths {
+            let rest = p.strip_prefix(root.trim_end_matches('/'));
+            if let Some(rest) = rest.filter(|r| r.is_empty() || r.starts_with('/')) {
+                let at = format!("{}{rest}", at.trim_end_matches('/'));
+                let at = if at.is_empty() { "/" } else { &at };
+                add(format!("btrfs property get -t s {at}"), "ro=false\n");
+                add(format!("btrfs property get -t i {at}"), "");
+            }
+        }
+    }
+    (r, made)
+}
+
 /// `bko-holt dump` of T, its commands answered by R, of the disks ONLY
 /// (--only-disk; every one for none) without the disks OUT
 /// (--exclude-disk).
 fn dump_of(t: &Tree, r: FakeRunner, only: &[&str], out: &[&str]) -> Value {
+    let (r, made) = plain_btrfs(t, r);
     let sys = Sys::new(t.root(), Box::new(r), true);
     let list = |l: &[&str]| -> Vec<String> { l.iter().map(ToString::to_string).collect() };
     let (only, exclude) = crate::report::choose_disks(&sys, &list(only), &list(out)).unwrap();
     let os = crate::osrel::read(&sys);
     let luks = crate::luksheader::Options::default();
-    crate::report::build_with(
+    let v = crate::report::build_with(
         &sys,
         os.as_ref(),
         "2026-11-04T00:00:00Z",
         &only,
         &exclude,
         &luks,
-    )
+    );
+    let mut v = v.unwrap();
+    // (Those have the size of what the test runs on, which load would take for
+    // that of something else mounted there: load/elsewhere.rs, `in_doubt`.)
+    if let Some(Value::Arr(mounts)) = v.at_mut(&["storage", "mounts"]) {
+        let is_made = |m: &Value| made.iter().any(|at| m.get_str("target") == Some(at));
+        for m in mounts.iter_mut().filter(|m| is_made(m)) {
+            if let Value::Obj(o) = m {
+                o.retain(|(k, _)| !k.ends_with("_bytes"));
+            }
+        }
+    }
+    for at in made.iter().rev() {
+        std::fs::remove_dir(t.p(at)).unwrap();
+    }
+    v
 }
 
 /// That dump without the disks OUT.
@@ -1120,7 +1205,7 @@ fn idle(state: u64) -> &'static str {
             "ZFS: the exported ZFS pool tank (GUID 888) on sdk1 of disk sdk isn't imported: nothing in it is in the backup, and bko-holt load refuses this dump as it stands; "
         }
         2 => {
-            "ZFS: the ZFS pool tank (GUID 888) on sdk1 of disk sdk was destroyed, but its labels are still there: nothing that was in it is in the backup, and bko-holt load may refuse this dump as it stands; "
+            "ZFS: the ZFS pool tank (GUID 888) on sdk1 of disk sdk was destroyed, but its labels are still there: nothing that was in it is in the backup, and bko-holt load refuses this dump as it stands; "
         }
         _ => {
             "ZFS: the ZFS pool tank (GUID 888) on sdk1 of disk sdk isn't imported: nothing in it is in the backup, and bko-holt load refuses this dump as it stands; "
@@ -1149,8 +1234,6 @@ fn a_pool_that_isnt_imported_is_said_by_the_dump() {
         };
         let w = zfs_warning(&v);
         assert_eq!(w, format!("{}{import}; {WITHOUT_SDK}", idle(state)));
-        // (It says of a destroyed one's dump that load may refuse it: today
-        // it does.)
         let b = planned_on(&v, "sda");
         assert_eq!(refused_pools(&b), ["tank"], "{state}: {:?}", b.problems);
         let (code, text) = load(&v, &rescue, &maps);
@@ -1387,7 +1470,7 @@ fn a_pool_on_an_lv_may_be_a_virtual_machines() {
 fn a_pool_on_a_zfs_volume_is_a_virtual_machines() {
     let r = || {
         let r = imported("media", 555, "sdl1");
-        let vol = "media/vm-100-disk-0\tvolume\t900\t2000\t900\t-\t-\t-\toff\t-\tnone\tnone\t-\t-\tlz4\t-\t75497472\t16384\t-\t-\t-\t-\t-\t-\t-\t-\t1\t-\n";
+        let vol = "media/vm-100-disk-0\tvolume\t900\t2000\t900\t-\t-\t-\toff\t-\tnone\tnone\t-\t-\tlz4\t-\t75497472\t16384\t-\t-\t-\t-\t-\t-\t-\t-\t1\n";
         r.with(ZFS_LIST, vol)
     };
     let t = machine("not-in-backup-idle-zvol", "", "");
@@ -1498,21 +1581,21 @@ fn an_old_pools_labels_under_what_is_in_use_are_not_to_be_cleared() {
     let mount = "24 22 8:161 / /srv rw,relatime shared:3 - xfs /dev/sdk1 rw\n";
     let fstab = "/dev/sdk1 /srv xfs defaults 0 2\n";
     // What is said of sdk1 in use as NOW.
-    let said = |now: &str, refuses: &str, or: &str| {
+    let said = |now: &str, or: &str| {
         format!(
-            "ZFS: sdk1 is in use ({now}), but still has the labels of an older ZFS pool, tank (GUID 888), that isn't imported: bko-holt load {refuses} this dump as it stands; don't import that pool or clear its labels on sdk1 yet, which would destroy what sdk1 holds now: save that first, then clear them (`zpool labelclear -f /dev/sdk1`; a new filesystem alone leaves them there), make sdk1 anew, then dump and back up again{or}"
+            "ZFS: sdk1 is in use ({now}), but still has the labels of an older ZFS pool, tank (GUID 888), that isn't imported: bko-holt load refuses this dump as it stands; don't import that pool or clear its labels on sdk1 yet, which would destroy what sdk1 holds now: save that first, then clear them (`zpool labelclear -f /dev/sdk1`; a new filesystem alone leaves them there), make sdk1 anew, then dump and back up again{or}"
         )
     };
     let without =
         "; or dump again without that disk (--exclude-disk sdk), which leaves out everything on it";
     // Destroyed or not.
-    for (state, refuses) in [(0, "refuses"), (2, "may refuse")] {
+    for state in [0, 2] {
         let t = machine("not-in-backup-idle-xfs", fstab, mount);
         let cfg = pool("tank", 888, state, "sdk1");
         data_disk(&t, "sdk", (8, 160), &mbr_disk(&made_over(&cfg, &srv)));
         let v = run(&t, true, FakeRunner::default());
         let w = zfs_warning(&v);
-        assert_eq!(w, said("xfs mounted at /srv", refuses, without));
+        assert_eq!(w, said("xfs mounted at /srv", without));
         assert_eq!(refused_pools(&planned_on(&v, "sda")), ["tank"]);
         leave_out(&t, FakeRunner::default(), &w);
     }
@@ -1529,7 +1612,7 @@ fn an_old_pools_labels_under_what_is_in_use_are_not_to_be_cleared() {
         "Filename\tType\tSize\tUsed\tPriority\n/dev/sdk1 partition 65532 0 -2\n",
     );
     let w = zfs_warning(&run(&t, true, FakeRunner::default()));
-    assert_eq!(w, said("active swap", "refuses", ""));
+    assert_eq!(w, said("active swap", ""));
     // Label 1 of a pool that once had the whole of sda, below partition 1.
     let t = machine("not-in-backup-idle-whole", "", "");
     let mut img = std::fs::read(t.p("/dev/sda")).unwrap();
@@ -1542,7 +1625,7 @@ fn an_old_pools_labels_under_what_is_in_use_are_not_to_be_cleared() {
     let w = zfs_warning(&run(&t, true, FakeRunner::default()));
     assert_eq!(
         w,
-        said("it has partitions", "refuses", "").replace("sdk1", "sda")
+        said("it has partitions", "").replace("sdk1", "sda")
     );
     // The same label in a PV with an active LV.
     let t = machine("not-in-backup-idle-pv", "", "");
@@ -1553,7 +1636,7 @@ fn an_old_pools_labels_under_what_is_in_use_are_not_to_be_cleared() {
     let w = zfs_warning(&run(&t, true, FakeRunner::default()));
     assert_eq!(
         w,
-        said("LVM2_member, with dm-20, dm-21 on it", "refuses", "")
+        said("LVM2_member, with dm-20, dm-21 on it", "")
     );
 }
 
@@ -1782,6 +1865,61 @@ fn a_pool_where_load_makes_none_is_to_be_backed_up_another_way() {
     let v = run(&on(&cleared), true, FakeRunner::default());
     assert_eq!(zfs_warnings(&v), Vec::<String>::new());
     assert_eq!(planned(&v).problems, Vec::<String>::new());
+}
+
+/// Load leaves no disk with a pool's label out, so its refusal of such a data
+/// disk beside an own tree doesn't say to, and names none for bko-rescue and
+/// bko-stick-restore to offer; it says to dump again without, which works.
+#[test]
+fn a_disk_with_a_pool_is_not_one_to_leave_out() {
+    let only = |t: &Tree, system: &str| {
+        let sys = Sys::new(t.root(), Box::new(FakeRunner::default()), true);
+        crate::report::choose_disks(&sys, &[system.to_string()], &[])
+    };
+    let one = |v: &Value| {
+        let mut p = refused_disks(&planned(v));
+        assert_eq!(p.len(), 1, "{p:?}");
+        assert!(!p[0].text.contains("--leave-out-disk"), "{}", p[0].text);
+        assert_eq!(disks_in(&p[0], "disks"), Vec::<String>::new());
+        p.remove(0)
+    };
+    for (os, _) in OWN_DATA {
+        let system = if os == "KDE Linux" { "nvme0n1" } else { "vda" };
+        // (Exported, or in use when it was last written.)
+        for state in [1, 0] {
+            let t = own_machine(os);
+            pool_disk(&t, "sdk", (8, 160), &pool("tank", 888, state, "sdk1"));
+            let v = own_dump(os, &t, &[]).unwrap();
+            let l = Layout::from_json(v.clone()).unwrap();
+            let left = l.leave_out_disks(&["sdk".to_string()]).problems;
+            assert!(!left.is_empty(), "{os}");
+            let p = one(&v);
+            let todo = format!(
+                "so a restore would erase its target and leave it empty; load can't leave it out, as a ZFS pool's vdev is on sdk: dump again with --only-disk {system}"
+            );
+            assert!(p.text.ends_with(&todo), "{os}: {}", p.text);
+            assert_eq!(disks_in(&p, "system"), [system], "{os}");
+            let (kept, _) = only(&t, system).unwrap();
+            assert_eq!(kept, [system], "{os}");
+            let v = own_dump(os, &t, &["sdk"]).unwrap();
+            assert!(refused_disks(&planned(&v)).is_empty(), "{os}");
+        }
+    }
+    // Beside a disk that the backup has a raw volume's image of: dump leaves
+    // out no volume group that is in use.
+    for (os, system) in [("KDE Linux", "nvme0n1"), ("SteamOS", "vda")] {
+        let t = own_machine(os);
+        share_disk(&t, true);
+        pool_disk(&t, "sdl", (8, 176), &pool("tank", 888, 1, "sdl1"));
+        let p = one(&own_dump(os, &t, &[]).unwrap());
+        let todo = format!(
+            " would come back EMPTY; load can't leave them out, as a ZFS pool's vdev is on sdl: dump again with --only-disk {system} once no volume group there is in use (`vgchange -an nas`)"
+        );
+        assert!(p.text.ends_with(&todo), "{os}: {}", p.text);
+        assert_eq!(images_in(&p), one_image("nas/blob", "sdk"), "{os}");
+        let e = only(&t, system).unwrap_err();
+        assert!(e.contains("volume group nas"), "{os}: {e}");
+    }
 }
 
 /// A system whose backup is its own tree never has a pool's files in it, and
@@ -2221,10 +2359,15 @@ fn what_names_a_machine_is_redacted_there_too() {
 }
 
 /// `zfs list` as the dump asks for it.
-const ZFS_LIST: &str = "zfs list -H -p -t filesystem,volume -o name,type,used,available,referenced,mountpoint,canmount,mounted,encryption,encryptionroot,keyformat,keylocation,keystatus,origin,compression,recordsize,volsize,volblocksize,acltype,xattr,dnodesize,normalization,utf8only,casesensitivity,atime,relatime,copies,com.sun:auto-snapshot";
+const ZFS_LIST: &str = "zfs list -H -p -t filesystem,volume -o name,type,used,available,referenced,mountpoint,canmount,mounted,encryption,encryptionroot,keyformat,keylocation,keystatus,origin,compression,recordsize,volsize,volblocksize,acltype,xattr,dnodesize,normalization,utf8only,casesensitivity,atime,relatime,copies";
 
 /// What zpool answers of an imported pool NAME with this GUID on DEV.
 fn imported(name: &str, guid: u64, dev: &str) -> FakeRunner {
+    imported_with(name, guid, dev, "")
+}
+
+/// The same of one that has MORE than that.
+fn imported_with(name: &str, guid: u64, dev: &str, more: &str) -> FakeRunner {
     FakeRunner::default()
         .with("zpool list -H -o name", &format!("{name}\n"))
         .with(
@@ -2234,19 +2377,19 @@ fn imported(name: &str, guid: u64, dev: &str) -> FakeRunner {
         .with(
             &format!("zpool status -j --json-int -P {name}"),
             &format!(
-                r#"{{"pools": {{"{name}": {{"name": "{name}", "state": "ONLINE", "vdevs": {{"{name}": {{"name": "{name}", "vdev_type": "root", "vdevs": {{"/dev/{dev}": {{"name": "/dev/{dev}", "vdev_type": "disk", "path": "/dev/{dev}"}}}}}}}}}}}}}}"#
+                r#"{{"pools": {{"{name}": {{"name": "{name}", "state": "ONLINE", "vdevs": {{"{name}": {{"name": "{name}", "vdev_type": "root", "vdevs": {{"/dev/{dev}": {{"name": "/dev/{dev}", "vdev_type": "disk", "path": "/dev/{dev}"}}}}}}}}{more}}}}}}}"#
             ),
         )
         .with(ZFS_LIST, "")
-        .with("zfs get -H -p -t filesystem,volume -s local,received -o name,property,value,source all", "")
+        .with_zfs_props("")
 }
 
 /// The dump keeps quiet where load does: a pool that is imported (by its
 /// GUID: it may have been renamed), a spare's or a cache device's label,
 /// which has no pool's name, and a pool on an LV the backup has an image of.
 /// One with an imported pool's name keeps the warning it had, and where
-/// zpool failed with ZFS mounted that failure's is all: what is imported
-/// isn't known.
+/// zpool failed with ZFS mounted that failure is said, and of each pool that
+/// it isn't known whether it is imported.
 #[test]
 fn a_pool_load_takes_is_not_said() {
     let quiet = |what: &str, add: &dyn Fn(&Tree), r: FakeRunner| {
@@ -2294,8 +2437,16 @@ fn a_pool_load_takes_is_not_said() {
         &t,
         "24 22 0:41 / /tank rw,relatime shared:3 - zfs tank rw,xattr,noacl",
     );
-    let w = zfs_warning(&run(&t, true, FakeRunner::default()));
-    assert!(w.starts_with("ZFS file systems are mounted, but "), "{w}");
+    let w = zfs_warnings(&run(&t, true, FakeRunner::default()));
+    assert!(
+        w.len() == 2
+            && w[0].starts_with("ZFS file systems are mounted, but ")
+            && w[1].starts_with(
+                "ZFS: the labels on sdk1 have the pool tank in use, but `zpool list` failed, "
+            )
+            && !w[1].contains("import it"),
+        "{w:?}"
+    );
     // Not where they only say that there is none: it isn't imported.
     let none = FakeRunner::default().with("zpool list -H -o name", "");
     let t = machine("not-in-backup-idle-none", "", "");
@@ -2358,12 +2509,15 @@ fn freebsd_dump(t: &Tree, r: FakeRunner, out: &[&str]) -> Value {
         format!("{n}\n\t512         \t# sectorsize\n\t8388608     \t# mediasize in bytes (8.0M)\n")
     };
     let mounts = r.answers.get("mount -p").cloned().unwrap_or_default();
+    let swaps = r.answers.get("swapctl -l").cloned().unwrap_or_default();
     let r = r
+        .with("swapctl -l", &swaps)
         .with("uname -s", "FreeBSD\n")
         .with("uname -r", "15.0-RELEASE\n")
         .with("sysctl -n kern.disks", "ada1 ada0")
         .with("sysctl -n kern.hostname", "fbsd\n")
         .with("sysctl -n machdep.bootmethod", "BIOS")
+        .with("sysctl -n kern.geom.conftxt", "")
         .with("diskinfo -v ada0", &disk("ada0"))
         .with("diskinfo -v ada1", &disk("ada1"))
         .with(
@@ -3805,6 +3959,40 @@ fn one_hidden_and_read_elsewhere_has_its_own_files_back() {
     }
 }
 
+/// What refuses a line of fstab that the restore mounts refuses one that it
+/// doesn't, as the place was hidden: the restored fstab has it too.  Not one of
+/// a disk that isn't restored.
+#[test]
+fn a_line_that_isnt_mounted_as_its_place_was_hidden_is_still_checked() {
+    let t = two_disks();
+    let mounts = format!("{OLD}{NEW}{}", old_at("/", "/mnt/old"));
+    let v = hidden_dump(&t, &fstab_line(0x33, "/srv"), &mounts, &[]);
+    let with = |k: &str, x: &str| {
+        let mut v = v.clone();
+        let Some(Value::Arr(all)) = v.at_mut(&["storage", "fstab"]) else {
+            panic!("no fstab");
+        };
+        let line = all.iter_mut().find(|l| l.get_str("file") == Some("/srv"));
+        *line.unwrap().at_mut(&[k]).unwrap() = Value::from(x);
+        v
+    };
+    let said = |v: &Value| {
+        let b = planned(v);
+        let says = moved_notes(&b);
+        assert!(says.iter().any(|n| n.starts_with("fstab's /srv (")), "{says:?}");
+        b.problems.iter().map(|p| p.to_string()).collect::<Vec<_>>()
+    };
+    assert!(said(&v).is_empty());
+    let p = said(&with("options", "X-mount.subdir=a"));
+    assert!(p.len() == 1 && p[0].contains("mounts with X-mount.subdir=a"), "{p:?}");
+    let p = said(&with("type", "data"));
+    assert!(p.len() == 1 && p[0].contains("isn't a filesystem type"), "{p:?}");
+    // (Its disk left out: nothing is mounted at either place.)
+    let mut v = with("type", "data");
+    *v.at_mut(&["storage", "fstab", "1", "resolves_to"]).unwrap() = Value::from("sdz9");
+    assert!(planned(&v).problems.is_empty());
+}
+
 /// Where one was hidden below another such, that one's own files have the
 /// directory: none is made on what is below both.
 #[test]
@@ -4784,7 +4972,7 @@ fn a_left_out_pool_that_hid_a_disk_gives_it_nothing() {
     pool_disk(&t, "sdn", (8, 208), &pool("tank", 888, 0, "sdn1"));
     let row = |name: &str, at: &str| {
         format!(
-            "{name}\tfilesystem\t900\t2000\t900\t{at}\ton\tyes\toff\t-\tnone\tnone\t-\t-\tlz4\t131072\t-\t-\tposix\tsa\tauto\tnone\toff\tsensitive\ton\ton\t1\t-\n"
+            "{name}\tfilesystem\t900\t2000\t900\t{at}\ton\tyes\toff\t-\tnone\tnone\t-\t-\tlz4\t131072\t-\t-\tposix\tsa\tauto\tnone\toff\tsensitive\ton\ton\t1\n"
         )
     };
     let of_media = |k: &str| k.replace("tank", "media");
@@ -4866,7 +5054,7 @@ fn what_the_restore_leaves_out_is_to_be_restored_by_hand() {
         &(old.concat() + set),
         &[],
     );
-    let row = "tank\tfilesystem\t900\t2000\t900\t/tank\ton\tyes\toff\t-\tnone\tnone\t-\t-\tlz4\t131072\t-\t-\tposix\tsa\tauto\tnone\toff\tsensitive\ton\ton\t1\t-\n";
+    let row = "tank\tfilesystem\t900\t2000\t900\t/tank\ton\tyes\toff\t-\tnone\tnone\t-\t-\tlz4\t131072\t-\t-\tposix\tsa\tauto\tnone\toff\tsensitive\ton\ton\t1\n";
     let v = run(&t, true, imported("tank", 888, "sdn1").with(ZFS_LIST, row));
     let b = planned(&v);
     assert!(
@@ -4920,6 +5108,59 @@ fn a_hidden_filesystem_is_no_problem_on_other_disks() {
             }
         }
     }
+}
+
+/// A filesystem on a whole disk, with no partition table, is as one on a
+/// partition: hidden, hidden but read elsewhere, and mounted nowhere, in the
+/// dump, the plan, and a restore onto the disks it is on.
+#[test]
+fn a_whole_disks_filesystem_is_as_a_partitions() {
+    let machine = |whole: bool| {
+        let t = machine("not-in-backup-disks", "", "");
+        for (d, nr, id, label) in [("sdk", 160, 0x33, "old"), ("sdl", 176, 0x44, "new")] {
+            let fs = ext4(id, label);
+            data_disk(&t, d, (8, nr), &if whole { fs } else { mbr_disk(&fs) });
+        }
+        t
+    };
+    let whole = |s: &str| {
+        ["sdk", "sdl", "vdd", "vde", "sdr", "sds"]
+            .iter()
+            .fold(s.to_string(), |s, d| s.replace(&format!("{d}1"), d))
+            .replace(" 8:161 ", " 8:160 ")
+            .replace(" 8:177 ", " 8:176 ")
+    };
+    let disks = [("sda", "vdc"), ("sdk", "vdd"), ("sdl", "vde")];
+    let args = in_place(&disks);
+    let line = fstab_line(0x33, "/srv");
+    let away = old_at("/", "/mnt/old");
+    let mut refused = Vec::new();
+    for (fstab, mounts) in [
+        (String::new(), format!("{OLD}{NEW}")),
+        (line.clone(), format!("{OLD}{NEW}")),
+        (line.clone(), BELOW.to_string()),
+        (line.clone(), format!("{OLD}{NEW}{away}")),
+        (line, String::new()),
+        (String::new(), NEW.replace("24 23", "24 22")),
+    ] {
+        let [part, disk] = [false, true].map(|is_whole| {
+            let t = machine(is_whole);
+            let of = |s: &str| if is_whole { whole(s) } else { s.to_string() };
+            let v = hidden_dump(&t, &fstab, &of(mounts.as_str()), &[]);
+            let warnings: Vec<String> = hidden_warnings(&v).iter().map(|w| whole(w)).collect();
+            let b = planned(&v);
+            let notes = [hidden_notes(&b), not_restored(&b)].concat();
+            let notes = notes.iter().map(|n| whole(&n.text));
+            let notes: Vec<String> = notes.chain(moved_notes(&b).iter().map(|n| whole(n))).collect();
+            let places: Vec<String> = places(&b).iter().map(|p| whole(p)).collect();
+            let only = only_copies(&v, &itself(&t, &disks), &args, &[]);
+            let only: Vec<String> = only.iter().map(|p| whole(&p.text)).collect();
+            (warnings, notes, places, only)
+        });
+        assert_eq!(part, disk, "{fstab}{mounts}");
+        refused.push(disk.3.len());
+    }
+    assert_eq!(refused, [1, 1, 1, 0, 2, 1]);
 }
 
 /// On the source's own disks the restore would erase the only copy of what is
@@ -5059,6 +5300,8 @@ fn xfs_of(made: u64, used: u64) -> Vec<u8> {
     let mut fs = xfs::sample::made("old", made, used);
     fs[8..16].copy_from_slice(&16_384u64.to_be_bytes());
     fs[84..88].copy_from_slice(&4096u32.to_be_bytes());
+    // (And a log that fits in a group: the sample's is as big as the disk.)
+    fs[96..100].copy_from_slice(&1024u32.to_be_bytes());
     fs[144..152].copy_from_slice(&(16_384 - used).to_be_bytes());
     if made == 0 {
         fs.truncate(65536);
@@ -5100,10 +5343,13 @@ fn fat_with(files: &[Node]) -> Vec<u8> {
 const FOUND: &str = ", as the dump found it";
 const UNSURE: &str = " (or one that a restore has made there since: it doesn't show which)";
 const WITH_FILES: &str = ", with files on it";
+/// Not the dump's, but it doesn't show that nothing came onto it since: that is
+/// refused where the filesystem was mounted nowhere, `UNSURE`.
+const NEWER: &str = "newer";
 
 /// A filesystem as the dump found it and as a target holds it: the type it is
 /// mounted as, the two, a field that an older dump doesn't have, and what is
-/// said of it ("": it isn't refused).
+/// said of it ("": it isn't refused; or `NEWER`).
 type Again = (&'static str, Vec<u8>, Vec<u8>, &'static str, &'static str);
 
 fn found_again() -> Vec<Again> {
@@ -5112,17 +5358,23 @@ fn found_again() -> Vec<Again> {
     type Figures = (&'static str, [u64; 2], [u64; 2], &'static str, &'static str);
     const MADE: u64 = 1_765_000_000;
     const DAY: u64 = 86_400;
-    let figures: [Figures; 19] = [
+    let figures: [Figures; 23] = [
         // A file less than at the dump.
         ("ext4", [MADE, 100], [MADE, 200], "", FOUND),
         ("xfs", [MADE, 900], [MADE, 800], "", FOUND),
         ("btrfs", [51234, 9000], [51240, 8000], "", FOUND),
         // An earlier restore's, as it was made, and in use since.
         ("xfs", [MADE, 900], [MADE + DAY, 3], "", ""),
-        ("btrfs", [51234, 9000], [9, 100], "", ""),
+        ("btrfs", [51234, 9000], [9, 100], "", NEWER),
         ("ext4", [MADE, 200], [MADE + DAY, 100], "", ""),
-        ("xfs", [MADE, 900], [MADE + DAY, 950], "", ""),
-        ("btrfs", [51234, 9000], [187, 9500], "", ""),
+        // (Or the dump's own, which xfs_repair gave a new root inode.)
+        ("xfs", [MADE, 900], [MADE + DAY, 950], "", UNSURE),
+        ("xfs", [MADE, 3], [MADE + DAY, 3], "", NEWER),
+        ("btrfs", [51234, 9000], [187, 9500], "", NEWER),
+        // A young one, which a restore's soon outgrows.
+        ("btrfs", [10, 9000], [10, 9000], "", UNSURE),
+        ("btrfs", [10, 9000], [14, 100], "", UNSURE),
+        ("btrfs", [10, 9000], [9, 100], "", NEWER),
         // Nothing tells when it was made: one with files on it is refused.
         ("xfs", [0, 900], [0, 800], "", UNSURE),
         ("xfs", [0, 900], [0, 3], "", ""),
@@ -5134,8 +5386,8 @@ fn found_again() -> Vec<Again> {
         ("ext4", [MADE, 100], [MADE + DAY, 200], "mkfs_time", UNSURE),
         // (mke2fs gives every one a time: that without isn't a restore's.)
         ("ext4", [0, 100], [0, 200], "", FOUND),
-        ("ext4", [0, 200], [MADE, 100], "", ""),
-        ("ext4", [MADE, 100], [0, 100], "", ""),
+        ("ext4", [0, 200], [MADE, 100], "", NEWER),
+        ("ext4", [MADE, 100], [0, 100], "", NEWER),
     ];
     let ext = |made: u64, free: u64| {
         let mut fs = ext4(0x33, "old");
@@ -5163,13 +5415,13 @@ fn found_again() -> Vec<Again> {
     let mine = || fat_with(&[file("a.txt", "mine")]);
     all.extend([
         ("bcachefs", bcachefs(1), bcachefs(1), "", FOUND),
-        ("bcachefs", bcachefs(1), bcachefs(2), "", ""),
+        ("bcachefs", bcachefs(1), bcachefs(2), "", NEWER),
         // Load makes neither of these, and the others show nothing.
         ("ntfs3", ntfs(), ntfs(), "", FOUND),
         ("exfat", exfat(), exfat(), "", FOUND),
         ("f2fs", f2fs(), f2fs(), "", UNSURE),
         ("vfat", mine(), mine(), "", UNSURE),
-        ("vfat", mine(), fat_with(&[]), "", ""),
+        ("vfat", mine(), fat_with(&[]), "", NEWER),
     ]);
     all
 }
@@ -5178,8 +5430,7 @@ fn found_again() -> Vec<Again> {
 /// which one a restore has made since: a mounted one uses less now and then,
 /// and an earlier restore's more than the dump's did.  By what a new one has
 /// anew; with nothing to tell them apart by, it is refused, in words that
-/// don't claim that it is the dump's.  Mounted nowhere, only those are that
-/// were.
+/// don't claim that it is the dump's.
 #[test]
 fn what_a_restore_made_anew_is_told_from_the_dumps_own() {
     let disks = [("sda", "vdc"), ("sdk", "vdd"), ("sdl", "vde")];
@@ -5205,7 +5456,15 @@ fn what_a_restore_made_anew_is_told_from_the_dumps_own() {
             std::fs::write(on.p("/dev/vdd1"), &now).unwrap();
             let p = only_copies(&v, &on, &args, &[]).into_iter();
             let p: Vec<Problem> = p.filter(|p| p.str_field("dev") == Some("sdk1")).collect();
-            let refused = !says.is_empty() && (hidden || ["ext4", "xfs", "btrfs"].contains(&ty));
+            // (Load leaves the partition of the last two empty; mounted nowhere,
+            // a note alone says it.)
+            let makes = !["ntfs3", "exfat"].contains(&ty);
+            let says = match says {
+                NEWER if hidden => "",
+                NEWER => UNSURE,
+                says => says,
+            };
+            let refused = !says.is_empty() && (hidden || makes);
             let what = format!("{i} {ty} {hidden}: {p:?}");
             assert_eq!(p.len(), usize::from(refused), "{what}");
             let Some(p) = p.first() else {
@@ -5266,7 +5525,7 @@ fn a_hidden_btrfs_is_refused_in_place_with_all_that_was_hidden() {
             &["@rootfs", "@old"],
             Some(ONE),
             Some(format!(
-                "it was hidden when the dump was made, mounted at /mnt, {BY} it, so a backup of files has only part of what is on it: this is the only copy of the rest, and the restore would erase it and make it anew without those files; {ONE}, then dump and back up again (or copy off what it holds) before restoring onto /dev/vdc, or give --accept-empty vda6 to restore without them"
+                "it was hidden when the dump was made, mounted at /mnt, {BY} it, so a backup of files has only part of what is on it: this may be the only copy of the rest, and the restore would erase it and make it anew without those files; {ONE}, then dump and back up again (or copy off what it holds) before restoring onto /dev/vdc, or give --accept-empty vda6 to restore without them"
             )),
         ),
         (
@@ -5274,7 +5533,7 @@ fn a_hidden_btrfs_is_refused_in_place_with_all_that_was_hidden() {
             &["@rootfs", "@old", "@media"],
             Some(ELSEWHERE),
             Some(format!(
-                "its subvolume @old was hidden when the dump was made, mounted at /mnt/old, {BY} /mnt, and so was its subvolume @media, mounted at /mnt/media, {BY} /mnt, so no backup of files has what is on those: this is its only copy, and the restore would erase it and make it anew without those files; {ELSEWHERE}, then dump and back up again (or copy off what it holds) before restoring onto /dev/vdc, or give --accept-empty vda6 to restore without them"
+                "its subvolume @old was hidden when the dump was made, mounted at /mnt/old, {BY} /mnt, and so was its subvolume @media, mounted at /mnt/media, {BY} /mnt, so no backup of files has what is on those: this may be its only copy, and the restore would erase it and make it anew without those files; {ELSEWHERE}, then dump and back up again (or copy off what it holds) before restoring onto /dev/vdc, or give --accept-empty vda6 to restore without them"
             )),
         ),
     ] {
@@ -5293,7 +5552,8 @@ fn a_hidden_btrfs_is_refused_in_place_with_all_that_was_hidden() {
         }
         let said: Vec<String> = said.into_iter().map(|p| p.text).collect();
         let whole = says.map(|s| {
-            format!("vda6: its btrfs is on /dev/vdc6 right now, as the dump found it, but {s}")
+            // (A young one: a restore's could be at its generation.)
+            format!("vda6: its btrfs is on /dev/vdc6 right now{UNSURE}, but {s}")
         });
         assert_eq!(said, whole.into_iter().collect::<Vec<_>>(), "{mounts:?}");
     }
@@ -5384,9 +5644,10 @@ fn a_hidden_filesystem_that_the_backup_has_some_of_is_said_to_be_that() {
 /// `disk_not_in_backup`'s).
 #[test]
 fn an_own_trees_hidden_partition_is_refused_in_place() {
-    for (os, disk, dev, at) in [
-        ("SteamOS", "vda", "vda8", "/home"),
-        ("KDE Linux", "nvme0n1", "nvme0n1p2", "/system"),
+    // (Whether its young btrfs is the dump's can't be told.)
+    for (os, disk, dev, at, is) in [
+        ("SteamOS", "vda", "vda8", "/home", "is"),
+        ("KDE Linux", "nvme0n1", "nvme0n1p2", "/system", "may be"),
     ] {
         let (t, v) = dumped_over_own_data(os, at);
         let disks = [
@@ -5401,7 +5662,7 @@ fn an_own_trees_hidden_partition_is_refused_in_place() {
         assert_eq!(p[0].str_field("dev"), Some(dev));
         assert_eq!(why_and_way(&p[0]), ("hidden", Some(UNMOUNT)), "{dev}");
         let says = format!(
-            "it was hidden when the dump was made, mounted at {at}, with /dev/sdk1 (ext4 \"stick\") mounted over it, so no backup of files has what is on it: this is its only copy, and the restore would erase it and make it anew without those files; {UNMOUNT}, then dump and back up again (or copy off what it holds) before restoring onto /dev/vdc, or give --accept-empty {dev} to restore without them"
+            "it was hidden when the dump was made, mounted at {at}, with /dev/sdk1 (ext4 \"stick\") mounted over it, so no backup of files has what is on it: this {is} its only copy, and the restore would erase it and make it anew without those files; {UNMOUNT}, then dump and back up again (or copy off what it holds) before restoring onto /dev/vdc, or give --accept-empty {dev} to restore without them"
         );
         assert!(p[0].text.ends_with(&says), "{}", p[0].text);
         let mut given = args.clone();
@@ -5608,8 +5869,8 @@ fn an_extra_partition_of_any_type_is_refused_in_place() {
 }
 
 /// Another system's ESP that wasn't mounted has the note, as the boot stage
-/// puts nothing back into it.  It is another's where the backup has an ESP of
-/// that disk: the system's own has no such note.
+/// puts nothing back into it, and is refused in place.  It is another's where
+/// the backup has an ESP of that disk: the system's own has no such note.
 #[test]
 fn another_systems_esp_is_said_to_come_back_empty() {
     for (os, disk, t) in that_take_extra() {
@@ -5617,8 +5878,11 @@ fn another_systems_esp_is_said_to_come_back_empty() {
         let dev = extra_of(&t, disk, None, [crate::parttable::ESP, "vfat"], &fs);
         let mut v = dump_of_os(os, &t);
         let disks = [(disk, "vdc")];
-        let p = only_copies(&v, &itself(&t, &disks), &in_place(&disks), &[]);
-        assert_eq!(p.len(), 0, "{os}: {p:?}");
+        let refused = |v: &Value| {
+            let p = only_copies(v, &itself(&t, &disks), &in_place(&disks), &[]);
+            p.len()
+        };
+        assert_eq!(refused(&v), 1, "{os}");
         let notes = |v: &Value| {
             let layout = Layout::from_json(v.clone()).unwrap();
             not_restored(&plan_on(&layout, &disks))
@@ -5645,7 +5909,37 @@ fn another_systems_esp_is_said_to_come_back_empty() {
         };
         own.retain(|b| !esps.iter().any(|e| b.get_str("device") == Some(e)));
         assert!(!whats(&notes(&v)).contains(&("unmounted_fs", &dev)), "{os}");
+        assert_eq!(refused(&v), 0, "{os}");
     }
+}
+
+/// Another system's ESP that fstab has at /boot, unmounted: the dump says it once,
+/// as any partition beside the tree, and not that it has no ESP or that mounting
+/// this one helps.
+#[test]
+fn another_systems_esp_at_boot_is_said_once_by_the_dump() {
+    let mut n = 0;
+    for (os, disk, t) in that_take_extra() {
+        let fs = fat_with(&[file("a.txt", "mine")]);
+        let dev = extra_of(&t, disk, None, [crate::parttable::ESP, "vfat"], &fs);
+        let fstab = std::fs::read_to_string(t.p("/etc/fstab")).unwrap_or_default();
+        let own = |l: &&str| l.split_whitespace().nth(1) != Some("/boot");
+        let fstab: Vec<&str> = fstab.lines().filter(own).collect();
+        for (at, ty) in [("/boot", "vfat"), ("/boot/", "auto")] {
+            let line = format!("/dev/{dev} {at} {ty} noauto 0 2");
+            t.file("/etc/fstab", format!("{}\n{line}\n", fstab.join("\n")));
+            let v = dump_of_os(os, &t);
+            let warnings = v.arr_at(&["warnings"]).iter().filter_map(Value::as_str);
+            let its = |w: &&str| w.contains(&dev) || w.contains("fstab mounts a vfat");
+            let w: Vec<&str> = warnings.filter(its).collect();
+            let starts = format!(
+                "{dev} holds vfat \"OLD\" that nothing had mounted (fstab's line for /boot, noauto): no backup of files has what is on it, and a restore makes it anew, empty; if another system starts from it, back it up another way (the backup of {os} is its own tree, "
+            );
+            assert!(w.len() == 1 && w[0].starts_with(&starts), "{os}: {w:#?}");
+            n += 1;
+        }
+    }
+    assert!(n > 0);
 }
 
 /// One that wasn't mounted is refused too, in words that don't say to mount it
@@ -6392,7 +6686,11 @@ fn a_btrfs_is_asked_where_it_is_seen() {
                 "btrfs subvolume get-default /pool",
                 "ID 256 gen 9 top level 5 path others",
             )
-            .with("btrfs subvolume get-default /sv1", "ID 5 (FS_TREE)");
+            .with("btrfs subvolume get-default /sv1", "ID 5 (FS_TREE)")
+            .with("btrfs subvolume list -a -r /sv1", "");
+        for at in ["/sv1", "/sv2", &own] {
+            r = r.with(&format!("btrfs property get -t i {at}"), "");
+        }
         if mounts {
             r = r
                 .with(
@@ -6473,7 +6771,7 @@ fn a_btrfs_is_asked_where_it_is_seen() {
     assert_eq!(
         said(&v),
         [format!(
-            "btrfs {FSID}: another mount hides it at /pool: its subvolumes aren't listed"
+            "btrfs {FSID}: another mount covers it at /pool: its subvolumes and its default subvolume aren't recorded; unmount what covers it and dump again"
         )]
     );
     assert!(hidden_warnings(&v)[0].contains(": no backup of files has what is on it, "));
@@ -6652,7 +6950,7 @@ fn a_hidden_subvolume_of_a_btrfs_made_another_type() {
 /// nothing is said of it.
 #[test]
 fn a_hidden_zfs_dataset_is_said() {
-    let list = "zfs list -H -p -t filesystem,volume -o name,type,used,available,referenced,mountpoint,canmount,mounted,encryption,encryptionroot,keyformat,keylocation,keystatus,origin,compression,recordsize,volsize,volblocksize,acltype,xattr,dnodesize,normalization,utf8only,casesensitivity,atime,relatime,copies,com.sun:auto-snapshot";
+    let list = "zfs list -H -p -t filesystem,volume -o name,type,used,available,referenced,mountpoint,canmount,mounted,encryption,encryptionroot,keyformat,keylocation,keystatus,origin,compression,recordsize,volsize,volblocksize,acltype,xattr,dnodesize,normalization,utf8only,casesensitivity,atime,relatime,copies";
     let of = |key: &str, mounts: [&str; 2], fstab: &str| {
         let (t, r) = super::zfs_root_tree();
         data_disk(&t, "sdk", (8, 160), &mbr_disk(&ext4(0x33, "data")));
@@ -6661,7 +6959,7 @@ fn a_hidden_zfs_dataset_is_said() {
         t.file("/etc/fstab", fstab);
         let row = |name: &str, at: &str, mount: &str| {
             format!(
-                "{name}\tfilesystem\t900\t2000\t900\t{at}\t{mount}\t{key}\t-\tlz4\t131072\t-\t-\tposix\tsa\tauto\tformD\ton\tsensitive\ton\ton\t1\t-\n"
+                "{name}\tfilesystem\t900\t2000\t900\t{at}\t{mount}\t{key}\t-\tlz4\t131072\t-\t-\tposix\tsa\tauto\tformD\ton\tsensitive\ton\ton\t1\n"
             )
         };
         let all = [
@@ -6782,14 +7080,7 @@ fn own_dump(os: &str, t: &Tree, out: &[&str]) -> Result<Value, String> {
         let easy = crate::easyos::live_os(&sys);
         let luks = crate::luksheader::Options::default();
         let at = "2026-12-12T00:00:00Z";
-        Ok(crate::report::build_with(
-            &sys,
-            easy.as_ref(),
-            at,
-            &only,
-            &exclude,
-            &luks,
-        ))
+        crate::report::build_with(&sys, easy.as_ref(), at, &only, &exclude, &luks)
     })
 }
 

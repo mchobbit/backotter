@@ -4,7 +4,7 @@
 //! the dump reads them through read-only mounts of its own, whose contents
 //! are the trees under /run/bko-holt/steamos-PARTLABEL here.
 
-use super::{arr, put, s};
+use super::{arr, put, s, warning_texts, without_sizes};
 use crate::json::{Obj, Value};
 use crate::parttable::ESP;
 use crate::parttable::build::{GptSpec, write_gpt};
@@ -550,7 +550,9 @@ fn steamos_dump_fakes(
     if let Err(e) = crate::bugreport::check_plan(&v.pretty()) {
         panic!("redaction: {e}");
     }
-    (v, sys.warnings())
+    let v = without_sizes(v);
+    let warnings = warning_texts(&v);
+    (v, warnings)
 }
 
 fn source<'a>(v: &'a Value, path: &str) -> &'a Value {
@@ -856,7 +858,16 @@ fn steamos_other_slot_not_cleanly_unmounted() {
             && text.contains("it isn't read"),
         "{text}"
     );
-    assert_eq!(w, vec![text.to_string()]);
+    // load refuses a dump without it, and the dump says so.
+    assert_eq!(w.len(), 2, "{w:?}");
+    assert_eq!(w[0], text);
+    assert!(
+        w[1].starts_with("SteamOS: var-B couldn't be read, so "),
+        "{w:?}"
+    );
+    assert_eq!(super::refusals(&v), vec![(w[1].clone(), None)]);
+    let p = plan(&v, &[]).problems;
+    assert!(has(&p, "SteamOS: the dump couldn't read var-B ("), "{p:?}");
     let calls = calls.borrow();
     assert!(
         !calls
@@ -1173,6 +1184,27 @@ fn steamos_found_only_by_roles() {
         .unwrap()
         .put("partlabel", "root");
     assert!(crate::steamos::find(&disks).is_none());
+    // load refuses such a layout whatever it is given: the dump marks it.
+    let t = Tree::new("steamos-no-roles");
+    let sys = Sys::new(t.root(), Box::new(FakeRunner::default()), true);
+    let own = crate::covered::OwnPlaces::new(&sys, &[], &|_| None, &|_| None);
+    assert!(crate::steamos::read(&sys, Some("steamos"), &disks, &own).is_none());
+    let r = Value::from(sys.restore_refused().unwrap());
+    let r = r.as_array().unwrap();
+    assert!(
+        r.len() == 1
+            && s(&r[0], &["text"]).contains("refuses this one")
+            && r[0].get("accept") == Some(&Value::Null),
+        "{r:?}"
+    );
+    let mut v = v;
+    *v.at_mut(&["storage", "disks"]).unwrap() = Value::Arr(disks);
+    v.at_mut(&["boot"]).unwrap().put("steamos", Value::Null);
+    let p = plan(&v, &[]).problems;
+    assert!(
+        has(&p, "SteamOS: / wasn't on a partition named rootfs-A"),
+        "{p:?}"
+    );
 }
 
 /// The load plan of V: vda onto vdb.
@@ -1205,6 +1237,32 @@ fn argvs(b: &crate::load::commands::Built, st: crate::load::Stage) -> Vec<Vec<St
 
 fn has(list: &[String], what: &str) -> bool {
     list.iter().any(|x| x.contains(what))
+}
+
+/// The rootfs's read-only flag that the dump couldn't read: said there, and
+/// refused by load.
+#[test]
+fn steamos_rootfs_flag_not_read_is_refused() {
+    let st = Steam::default();
+    let mut r = steamos_runner(st);
+    r.answers
+        .retain(|k, _| !k.starts_with("btrfs property get -t s "));
+    let (v, warnings) = steamos_dump_with(st, r);
+    assert!(
+        has(
+            &warnings,
+            "SteamOS: whether its rootfs is read-only couldn't be read"
+        ),
+        "{warnings:?}"
+    );
+    let b = plan(&v, &[]);
+    for x in ["A", "B"] {
+        assert!(
+            has(&b.problems, &format!("whether rootfs-{x} was read-only")),
+            "{:?}",
+            b.problems
+        );
+    }
 }
 
 /// Every state S4 restores (docs/design/steamos.md, "load"): the table as
@@ -2324,6 +2382,38 @@ fn steamos_dump_warns_of_another_disk() {
     put(&mut img, 0, &ext4(0x90, "games", false));
     t.disk("vdb", "254:16", &img, 512);
     assert!(warned(&dump()));
+    let accept = |v: &Value| {
+        let r = super::refusals(v);
+        assert_eq!(r.len(), 1, "{r:?}");
+        r[0].clone().1
+    };
+    assert_eq!(accept(&dump()).as_deref(), Some("--leave-out-disk"));
+    // One with a ZFS vdev load can't leave out: no option named.
+    let cfg = Obj::new()
+        .set("name", "tank")
+        .set("pool_guid", 7u64)
+        .set("guid", 8u64)
+        .build();
+    let img = crate::probe::zfs::pack::vdev(4 * super::MIB, &cfg);
+    t.disk("vdb", "254:16", &img, 512);
+    let v = dump();
+    assert_eq!(
+        s(&v, &["storage", "disks", "1", "content", "type"]),
+        "zfs_member"
+    );
+    // (The pool is refused for itself too: it isn't imported.)
+    let r = super::refusals(&v);
+    assert!(r.len() == 2 && r[1].0.contains("the ZFS pool tank (GUID 7) on vdb isn't imported"), "{r:?}");
+    let (text, option) = r[0].clone();
+    assert!(text.starts_with("SteamOS: disk vdb") && option.is_none(), "{text}");
+    assert!(
+        !text.contains("--leave-out-disk") && text.contains("--only-disk vda"),
+        "{text}"
+    );
+    let x = crate::load::layout::Layout::from_json(v)
+        .unwrap()
+        .leave_out_disks(&["vdb".to_string()]);
+    assert!(has(&x.problems, "a ZFS pool's vdev"), "{:?}", x.problems);
 }
 
 /// A boot record's own loader, in the dump: a program on that slot's efi

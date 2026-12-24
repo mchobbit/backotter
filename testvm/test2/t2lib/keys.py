@@ -32,8 +32,9 @@ working tree or a private copy, MapSource([...]) for Test1 rows whose
 testvm/stictest1 came from one tree and testvm from another.  Sources see
 only testvm/, stick/ and holt/, less __pycache__/, *.pyc, .DS_Store and
 holt/target/: what a private copy holds.  CheckoutSource (the planner's) and
-the source of a copy (hostrun.HostCtx.source) see rescue/ too, which only
-gate:rescue names, as a commit has it.
+the source of a copy (hostrun.HostCtx.source) see COMMIT_SCOPE's too, as a
+commit has them: rescue/, which only gate:rescue names, and
+docs/design/holt-json.md, which only gate:holt does.
 
 Spec files (one per family; P3, P4 and P5 own them):
     stic  testvm/test2/stic/manifests.json   one entry per check (stic:GUEST)
@@ -60,7 +61,7 @@ is Linux).  In strings, the path segments GUEST, PLAT and KIND (or {guest}, {pla
     bins         binaries: "OS/NAME" ("linux/restic-bko"), "OS" (that OS's *-bko
                  binaries in the set), globs ("freebsd/*-bko"), "PLAT/bko-holt",
                  "PLAT/bko-rescue" (the host's rescue-bin's, facts.rescue_bin: its sha256,
-                 or absent; missing when that facts part failed).
+                 or absent; missing when that facts part failed; opts.rescue_sha256's, given).
                  Each archiver binary NAME also keys "NAME#digest": ver: of the
                  digest line of its .digest file (R2), or absent.  Holt keys
                  PLAT/bko-holt as code:CODE (R14); other families as the sha256 of
@@ -87,7 +88,9 @@ is Linux).  In strings, the path segments GUEST, PLAT and KIND (or {guest}, {pla
                  a UEFI guest where the host has it, "@image": rescuer/img-PLAT, the
                  pinned rescue image), "bin/*.deb", "bin/bcachefs",
                  guest names (a live rescuer's generation)
-    host         host facts, hard: kernel, zfs, qemu, ovmf, rustc, go, pkg:NAME
+    host         host facts, hard: kernel, zfs, qemu, ovmf, rustc, go, pkg:NAME; "controller", the
+                 platform of the machine t2 runs on (gate:selftest: a PASS on another controller's
+                 platform is another fact, and each controller's own stands beside it)
     host_inputs  host paths (dir: digests), group host unless {"path", "group"} says
     gitrepos     restic, rustic_core, rustic: git: of branch backotter in BKO_GIT (harness)
     plumbing     more plumbing files for this entry (beside the family's list)
@@ -107,6 +110,8 @@ A facts dict is one host's facts_host.py output.  Options (opts) a caller can gi
     holt_code    CODE, when the caller has it (else computed from the source)
     holt_sha256  {PLAT: sha256} of the bko-holt binaries a HoltTest1 or --holt-bin run used:
                  holt then keys sha256: (R14), not code:
+    rescue_sha256  {PLAT: sha256} of the bko-rescue a HoltTest +rescue run drove (rows_holt.py), not
+                 the host's rescue-bin's
     holt_build   {PLAT: KIND}: how holt's PLAT/bko-holt of CODE is built (docs/design/img-speed.md
                  §8.2a, D17).  "vm" (and a platform not named, every one until I12's switch) keys
                  nothing more, so the rows of a VM build keep their keys; any other kind (holt-cross.sh's
@@ -117,9 +122,11 @@ A facts dict is one host's facts_host.py output.  Options (opts) a caller can gi
 
 import ast
 import fnmatch
+import functools
 import io
 import json
 import os
+import platform
 import re
 import subprocess
 import threading
@@ -215,7 +222,8 @@ def diff_inputs(old, new):
 # --- sources ----------------------------------------------------------------------
 
 def _in_scope(path, scope):
-    return not scope or path.split("/", 1)[0] in scope
+    """Whether PATH is under one of SCOPE's top-level names, or is one of its files."""
+    return not scope or path.split("/", 1)[0] in scope or path in scope
 
 
 class TreeSource:
@@ -380,7 +388,7 @@ class GitSource:
 
 class CheckoutSource(TreeSource):
     """A checkout as a run of it would read it: SCOPE's files from the working tree, whose
-    private copies hold them so, and COMMIT_SCOPE's (rescue/) as COMMIT has them, whatever the
+    private copies hold them so, and COMMIT_SCOPE's (rescue/, ...) as COMMIT has them, whatever the
     working tree has there.  No such files where ROOT is no git checkout, or COMMIT isn't in it."""
 
     def __init__(self, root, commit="HEAD"):
@@ -620,6 +628,26 @@ def holt_code(src):
     return sha256_hex("".join(f"{p}\t{src.sha256(p)}\n" for p in holt_code_paths(src.files())))
 
 
+# --- bko-rescue's ---
+
+RESCUE_SCOPE = ("rescue", "holt/src/json.rs")       # what build-holt.sh's HOLT_CRATE=rescue copies
+
+
+def rescue_code_paths(paths):
+    """The paths bko-rescue is built from: rescue/** less its target directories, tests/, abi/ (the header
+    test), *.md, .gitignore and COMMIT (which git archive fills in, so a build's tree never has git's own),
+    and the file of holt/ it compiles in."""
+    return sorted(p for p in paths if p == RESCUE_SCOPE[1] or p.startswith("rescue/") and not p.startswith(
+        ("rescue/target/", "rescue/target-", "rescue/tests/", "rescue/abi/")) and not p.endswith((".md", "/.gitignore"))
+                  and p != "rescue/COMMIT")
+
+
+def rescue_code(src):
+    """The digest of bko-rescue's sources, made as CODE is.  build-holt.sh records it of the tree it built,
+    gate/rescue-pass prints a commit's, and img-refresh-rescue.sh wants the two the same."""
+    return sha256_hex("".join(f"{p}\t{src.sha256(p)}\n" for p in rescue_code_paths(src.files())))
+
+
 # --- inputs ------------------------------------------------------------------------------
 
 class Resolved:
@@ -690,8 +718,14 @@ def _part_failed(facts, part):
     return facts[part] is None or any(str(e).startswith(part + ":") for e in facts.get("errors") or [])
 
 
+CONTROLLER = "controller"
+
+
 def _host_fact(facts, name):
-    """A host or soft fact's value: ver:..., absent, or missing when the versions part failed."""
+    """A host or soft fact's value: ver:..., absent, or missing when the versions part failed.
+    CONTROLLER's is this machine's own: its cell (gate:selftest) is planned and run here."""
+    if name == CONTROLLER:
+        return ver(f"{platform.system()} {platform.machine()}")
     if _part_failed(facts, "versions"):
         return "missing"
     return ver(_fact_version(facts, name))
@@ -957,6 +991,9 @@ def _docs_unread(tree):
     return True
 
 
+# Kept for the last few files: every GuestTest2 cell keys testvm/vm-update, and its code worked out
+# anew each time (0.16 s of CPU) was 20 of the 21 s of test_keys' guest spec test (2026-12-23).
+@functools.lru_cache(maxsize=8)
 def python_code(data):
     """The bytes of Python source DATA less what can't change what it does: comments (all but a
     first-line #! and a PEP 263 coding line), docstrings nothing reads (_docs_unread), and the
@@ -1081,7 +1118,7 @@ def _bin_inputs(r, c, entry, facts, src, opts, plat, guest, kind):
             _holt_bin(r, c, p, facts, src, opts)
             continue
         if item.endswith("/bko-rescue"):
-            _rescue_bin(r, item[:-len("/bko-rescue")], facts)
+            _rescue_bin(r, item[:-len("/bko-rescue")], facts, opts)
             continue
         if c.family == "holt" and item.endswith("rustic-bko"):
             sname, pending = opts.get("rustic_set") or "bko-bin", None   # a built set: never pending
@@ -1137,12 +1174,15 @@ def _holt_bin(r, c, plat, facts, src, opts):
     r.put("bin", name, sha(v) if v else "absent")
 
 
-def _rescue_bin(r, plat, facts):
+def _rescue_bin(r, plat, facts, opts):
     """PLAT/bko-rescue: the host's rescue-bin's (facts.rescue_bin, docs/design/rescue-tui.md RT9) by
     sha256, absent when the set hasn't it (a host may lack one: the images need it since 2026-12-14,
     a host's set doesn't; facts from before the part, as _holt_bin reads them), missing when the
-    part failed."""
+    part failed.  With opts.rescue_sha256, the one a +rescue run drove (missing when it isn't known)."""
     name = f"{plat}/bko-rescue"
+    if opts.get("rescue_sha256") is not None:
+        r.put("bin", name, sha(opts["rescue_sha256"].get(plat)))
+        return
     if _part_failed(facts, "rescue_bin"):
         r.put("bin", name, "missing")
         return
@@ -1286,8 +1326,8 @@ def measure(cell, src, facts, specs=None, opts=None):
 def wants(specs, families=("stic", "holt", "gate"), sets=()):
     """What facts_host.py must be asked for (its --want) to resolve these
     families' cells: the shared: plumbing files, host inputs, sets, and images when
-    the img family is asked for.  (t2 adds holt_bin_dirs for a HoltTest2 --holt-bin
-    DIR, and images for a word with +img cells.)"""
+    the img family is asked for, or holt (its +rescue cells boot the pinned images).
+    (t2 adds holt_bin_dirs for a HoltTest2 --holt-bin DIR.)"""
     shared, host_inputs = set(), set()
     for fam in families:
         sf = specs.get(fam)
@@ -1310,6 +1350,6 @@ def wants(specs, families=("stic", "holt", "gate"), sets=()):
             elif x.startswith("host:"):
                 host_inputs.add(x[len("host:"):])
     out = {"sets": sorted(set(sets) | {"bko-bin"}), "plumbing": sorted(shared), "host_inputs": sorted(host_inputs)}
-    if "img" in families:
+    if "img" in families or "holt" in families:
         out["images"] = True
     return out

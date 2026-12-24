@@ -509,6 +509,21 @@ class Import(Base):
         self.assertEqual(len(beside), 1)
         self.assertEqual((self.saved / SERIAL / run / "phase1.log").read_text(), "phase 1 passed\n")
 
+    def test_a_restores_record_is_no_difference(self):
+        """save-run adds each restore's strict.txt to the record here
+        (backshot1's save_run); the source's own restores aren't copied."""
+        run, strict = "arch-20261118-180236", "restores/20261221-100000/strict.txt"
+        self.assertEqual(self.run_import("--only", run).returncode, 0)
+        rec = self.saved / SERIAL / run
+        (rec / strict).parent.mkdir(parents=True)
+        (rec / strict).write_text("differences: 0\n")
+        r = self.run_import("--only", run)
+        self.assertEqual(r.returncode, 0, r.stdout + r.stderr)
+        self.assertEqual((rec / strict).read_text(), "differences: 0\n")
+        self.assertFalse(list((self.saved / SERIAL).glob(run + ".differs-*")))
+        (rec / "baseline" / "restores").write_text("x")
+        self.assertIn("is there already and differs", self.run_import("--only", run).stdout, "a baseline's own of that name still counts")
+
     def test_left_out_rule(self):
         run = "arch-20261118-180236"
         d = self.src / "runs" / run

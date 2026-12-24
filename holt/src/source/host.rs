@@ -63,8 +63,15 @@ impl Out {
 pub trait Host {
     /// ARGV run with standard input from /dev/null, in the C locale.
     fn run(&self, argv: &[&str]) -> Out;
-    /// A text file (sysfs, /proc, a file of the opened tree), whole.
+    /// A text file (sysfs, /proc, a file of the opened tree), whole.  A byte
+    /// that isn't UTF-8 (a Latin-1 comment) becomes U+FFFD, as in the dump
+    /// (`Sys::read`) and in a command's output.
     fn read(&self, path: &str) -> Option<String>;
+    /// Why PATH, a file that is there, can't be read; None when it can, or
+    /// isn't there (an overlay's whiteout says so too).
+    fn unreadable(&self, _path: &str) -> Option<String> {
+        None
+    }
     /// The first LEN bytes of a device (fewer at its end).
     fn read_dev(&self, path: &str, len: usize) -> Option<Vec<u8>>;
     /// A device to read past the page cache.
@@ -120,6 +127,9 @@ const TIME_LIMIT: Duration = Duration::from_secs(600);
 /// Standard output and error kept of a command, each.
 const MAX_OUT: u64 = 64 << 20;
 
+/// The longest text file read.
+const MAX_TEXT: u64 = 16 << 20;
+
 pub struct RealHost {
     pub log_path: String,
 }
@@ -129,6 +139,26 @@ impl RealHost {
         let Some((prog, args)) = argv.split_first() else {
             return Out::default();
         };
+        let reader = || {
+            let (tx, rx) = std::sync::mpsc::channel();
+            let aside = crate::sys::Aside::new(move |r: Box<dyn Read + Send>| {
+                let mut buf = Vec::new();
+                let _ = r.take(MAX_OUT).read_to_end(&mut buf);
+                let _ = tx.send(buf);
+            });
+            aside.map(|a| (a, rx))
+        };
+        let ((out_a, out), (err_a, err)) =
+            match reader().and_then(|out| reader().map(|err| (out, err))) {
+                Ok(r) => r,
+                Err(e) => {
+                    return Out {
+                        code: None,
+                        stdout: String::new(),
+                        stderr: format!("{prog}: not started, no thread for it: {e}"),
+                    };
+                }
+            };
         let Ok(mut child) = Command::new(prog)
             .args(args)
             .env("PATH", PATH)
@@ -144,24 +174,13 @@ impl RealHost {
                 stderr: format!("{prog}: can't be run (not installed?)"),
             };
         };
-        let reader = |r: Option<Box<dyn Read + Send>>| {
-            let (tx, rx) = std::sync::mpsc::channel();
-            std::thread::spawn(move || {
-                let mut buf = Vec::new();
-                if let Some(r) = r {
-                    let _ = r.take(MAX_OUT).read_to_end(&mut buf);
-                }
-                let _ = tx.send(buf);
-            });
-            rx
-        };
-        let out = reader(
+        out_a.with(
             child
                 .stdout
                 .take()
                 .map(|s| Box::new(s) as Box<dyn Read + Send>),
         );
-        let err = reader(
+        err_a.with(
             child
                 .stderr
                 .take()
@@ -212,7 +231,17 @@ impl Host for RealHost {
     }
 
     fn read(&self, path: &str) -> Option<String> {
-        crate::bytes::read_to_string_bounded(Path::new(path), 16 << 20).ok()
+        crate::bytes::read_bounded(Path::new(path), MAX_TEXT)
+            .ok()
+            .map(|b| String::from_utf8_lossy(&b).into_owned())
+    }
+
+    fn unreadable(&self, path: &str) -> Option<String> {
+        use std::io::ErrorKind::{NotADirectory, NotFound};
+        let e = crate::bytes::read_bounded(Path::new(path), MAX_TEXT).err()?;
+        let absent = matches!(e.kind(), NotFound | NotADirectory)
+            || std::fs::symlink_metadata(path).is_ok_and(|m| crate::sys::is_whiteout(&m));
+        (!absent).then(|| e.to_string())
     }
 
     fn read_dev(&self, path: &str, len: usize) -> Option<Vec<u8>> {

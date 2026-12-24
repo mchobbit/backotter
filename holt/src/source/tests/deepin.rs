@@ -341,6 +341,14 @@ fn deepin_unencrypted_and_broken() {
         assert!(code == "no_root" && text.contains(want), "{code}: {text}");
         all_closed(&f, &["/dev/vda"]);
     }
+    // A slash at the mount point's end is nothing to mount, nor here.
+    let mut root = roota();
+    root[0].1 = FSTAB.replace("UUID=DD /persistent", "UUID=DD /persistent/");
+    let f = plain(&root, &dde_data());
+    let (c, v) = open(&f, &opts(&["vda"], &[]));
+    ok_or_show(c, &v, &f);
+    assert_eq!(State::load(&f, STATE).unwrap().unwrap().view, want_view());
+
     let mut root = roota();
     root[0].1 = FSTAB.replace("UUID=DD /persistent", "UUID=DD /data");
     let f = plain(&root, &dde_data());
@@ -349,6 +357,33 @@ fn deepin_unencrypted_and_broken() {
         code == "no_root" && text.contains("has no /persistent"),
         "{code}: {text}"
     );
+    // A file that is there and can't be read: Roota's fstab stops it either
+    // way, a layer's crypttab unless --allow-uncovered.
+    let layer = format!("persistent/ostree/data/{ID0}/checkout/etc/crypttab");
+    for (rel, allow, want) in [
+        ("etc/fstab", false, Some("/etc/fstab of the")),
+        ("etc/fstab", true, Some("/etc/fstab of the")),
+        (layer.as_str(), false, Some("/etc/crypttab of the")),
+        (layer.as_str(), true, None),
+    ] {
+        let mut f = plain(&roota(), &dde_data());
+        f.bad
+            .insert(format!("{ALT}/{rel}"), "Input/output error".into());
+        let mut o = opts(&["vda"], &[]);
+        o.allow_uncovered = allow;
+        let (c, v) = open(&f, &o);
+        let Some(want) = want else {
+            ok_or_show(c, &v, &f);
+            assert!(v.pretty().contains("WARNING: /etc/crypttab of the"));
+            continue;
+        };
+        let (code, text) = refusal(&v);
+        assert!(
+            code == "config_unreadable" && text.starts_with(want),
+            "{code}: {text}"
+        );
+        all_closed(&f, &["/dev/vda"]);
+    }
 }
 
 /// Every other system's state has no view, and one with a path that isn't

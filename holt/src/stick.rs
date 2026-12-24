@@ -10,7 +10,8 @@
 //! `two_sticks`.  On Linux the disk found is held to bko-stick-lib's
 //! two-stick guard (`two_sticks_linux`; ro-boot.md, "Two sticks"): another
 //! stick that could be the one this system came from is `two_sticks` too.
-//! It is read through that disk's own device by fatfs.rs,
+//! It is read through that disk's own device (on Linux the partition's, as
+//! it is now: `Sys::open_part`) by fatfs.rs,
 //! mounted nowhere, and nothing on it is trusted: each file has its limit,
 //! each machine's system.json its checksum.
 //!
@@ -49,7 +50,7 @@
 
 pub mod boot;
 
-use crate::bytes::{ByteSource, OffsetSource};
+use crate::bytes::{ByteSource, FileSource, OffsetSource};
 use crate::fatfs::{Entry, Volume};
 use crate::json::{Obj, Value};
 use crate::load::jsonout;
@@ -552,6 +553,17 @@ struct Located {
     dev: Option<String>,
 }
 
+impl Located {
+    /// The partition, to read, and the byte it starts at in what was opened:
+    /// its own device on Linux (`Sys::open_part`), elsewhere its disk's.
+    fn open(&self, sys: &Sys, fam: Option<Family>) -> Option<(FileSource, u64)> {
+        match &self.dev {
+            Some(dev) if fam.is_none() => sys.open_part(dev, &self.disk.path, self.start),
+            _ => Some((crate::other::open(sys, &self.disk)?, self.start)),
+        }
+    }
+}
+
 /// The `bko-holt-stick` document for this system (FAM: Linux when None),
 /// and the exit status: 0 when the config partition was read, else 1.
 pub fn document(sys: &Sys, fam: Option<Family>) -> (Value, u8) {
@@ -1021,7 +1033,7 @@ fn read_stick(
         .set("found_by", loc.found_by)
         .build();
     d.dev = loc.dev.clone();
-    let src = crate::other::open(sys, &loc.disk).ok_or_else(|| {
+    let (src, start) = loc.open(sys, fam).ok_or_else(|| {
         (
             not_ok(
                 "unreadable",
@@ -1032,7 +1044,7 @@ fn read_stick(
     })?;
     let part = OffsetSource {
         inner: &src,
-        start: loc.start,
+        start,
         len: loc.size,
     };
     let want = m.sectors.saturating_mul(512);
@@ -3255,7 +3267,7 @@ fn part_dev(
             crate::other::freebsd::part_name(&d.name, n, t)
         )),
         Family::DragonFly => Some(format!("/dev/{}s{n}", d.name)),
-        Family::Haiku => Some(crate::other::haiku::part_path(&d.name, n)),
+        Family::Haiku => crate::other::haiku::part_path(d, n, t),
         Family::Illumos => Some(format!(
             "/dev/dsk/{}",
             crate::other::illumos::slice_name(&d.name, n)
@@ -3295,7 +3307,7 @@ pub mod sample {
     /// 32768 sectors (16 MiB) with serial 3F2A-9C71.
     pub fn marker(n: u32) -> String {
         format!(
-            "{{\n  \"format\": \"backotter-image\",\n  \"schema\": 1,\n  \"image_id\": \"{IMAGE_ID}\",\n  \"built\": \"2026-11-20T10:00:00Z\",\n  \"platform\": \"linux\",\n  \"system_schemas\": [1],\n  \"dump_schemas\": [1],\n  \"holt_features\": [\"no_commit_env\", \"stop\", \"progress\", \"candidates\", \"sizes\", \"stick\", \"recovery_words\", \"stick_copy\", \"luks_headers\", \"snapshot_layout\", \"open_stage\", \"fit_per_disk\", \"fit_fill_lv\", \"layouts_since\", \"stick_boot_default\", \"only_disk\", \"wipe_secret\", \"ssh_key\"],\n  \"config_partition\": {{\"number\": {n}, \"sectors\": 32768, \"label\": \"BACKOTTER\", \"fat_serial\": \"3F2A-9C71\"}}\n}}\n"
+            "{{\n  \"format\": \"backotter-image\",\n  \"schema\": 1,\n  \"image_id\": \"{IMAGE_ID}\",\n  \"built\": \"2026-11-20T10:00:00Z\",\n  \"platform\": \"linux\",\n  \"system_schemas\": [1],\n  \"dump_schemas\": [1],\n  \"holt_features\": [\"no_commit_env\", \"stop\", \"progress\", \"candidates\", \"sizes\", \"stick\", \"recovery_words\", \"stick_copy\", \"luks_headers\", \"snapshot_layout\", \"open_stage\", \"fit_per_disk\", \"fit_fill_lv\", \"layouts_since\", \"stick_boot_default\", \"only_disk\", \"wipe_secret\", \"ssh_key\", \"loop_mounts\"],\n  \"config_partition\": {{\"number\": {n}, \"sectors\": 32768, \"label\": \"BACKOTTER\", \"fat_serial\": \"3F2A-9C71\"}}\n}}\n"
         )
     }
 
@@ -3502,6 +3514,18 @@ mod tests {
             Some("4c4c4544-0000-1111-2222-333344445555")
         );
         crate::testutil::golden_json("stick-json", "three", &v);
+    }
+
+    /// Machines backed up to the stick since an earlier look in this boot:
+    /// the partition is read through its own node, as it is now, not through
+    /// the whole disk's, whose cache (sdc here) /cdrom has kept.
+    #[test]
+    fn reads_the_partition_as_it_is_now() {
+        let t = linux_tree(&config(vec![]), None);
+        t.file("/dev/sdc3", config(three()));
+        let (v, code) = doc(&t);
+        assert_eq!(code, 0, "{}", v.pretty());
+        assert_eq!(v.arr_at(&["machines"]).len(), 3);
     }
 
     /// `config(three())` with FILES in backotter/ in place of the shipped
@@ -4930,7 +4954,7 @@ mod tests {
         );
         // An image from 134286f up to open question 32 (round-20261206,
         // the mybig512 rescue disk): snapshot_layout, but not layouts_since.
-        let mid = parse_marker(&marker(3).replace(", \"layouts_since\", \"stick_boot_default\", \"only_disk\", \"wipe_secret\", \"ssh_key\"]", "]")).unwrap();
+        let mid = parse_marker(&marker(3).replace(", \"layouts_since\", \"stick_boot_default\", \"only_disk\", \"wipe_secret\", \"ssh_key\", \"loop_mounts\"]", "]")).unwrap();
         assert!(mid.holt_features.as_ref().is_some_and(|f| f.iter().any(|x| x == STICK_FEATURE) && !f.iter().any(|x| x == SINCE_FEATURE)));
         assert_eq!(
             schema_warnings(&mid, &sys).iter().map(|w| w.code).collect::<Vec<_>>(),
@@ -6593,7 +6617,16 @@ mod tests {
             Some("/dev/da8s2")
         );
         assert_eq!(
-            pd(&quiet, Family::Haiku, "usb_0_0", 2, &mbr_t).as_deref(),
+            pd(&quiet, Family::Haiku, "usb_0_0", 1, &mbr_t).as_deref(),
+            Some("/dev/disk/usb/0/0/0")
+        );
+        // Haiku counts no empty entry: the table's 3 is its second here.
+        let mut gap = vec![0u8; 1 << 20];
+        mbr_entry(&mut gap[..512], 1, 0x80, 0xeb, 8, 56);
+        mbr_entry(&mut gap[..512], 2, 0, 0x0c, 64, 1024);
+        let gap_t = crate::parttable::read_table(&crate::bytes::MemSource(gap), 512).unwrap();
+        assert_eq!(
+            pd(&quiet, Family::Haiku, "usb_0_0", 3, &gap_t).as_deref(),
             Some("/dev/disk/usb/0/0/1")
         );
         assert_eq!(

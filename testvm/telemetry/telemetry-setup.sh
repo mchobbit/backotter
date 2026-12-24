@@ -67,7 +67,7 @@ die() { printf 'telemetry-setup.sh: %s\n' "$*" >&2; exit 1; }
 host_ssh() {  # HOST CMD...
     local h=$1; shift
     case $h in
-        chopin) ssh "${SSHO[@]}" -o HostKeyAlias=chopin.local m@192.168.68.194 "$@" ;;  # chopin.local doesn't always resolve
+        chopin) ssh "${SSHO[@]}" -o HostKeyAlias=chopin.local m@192.168.68.184 "$@" ;;  # chopin.local doesn't always resolve
         *) ssh "${SSHO[@]}" "m@$h.local" "$@" ;;
     esac
 }

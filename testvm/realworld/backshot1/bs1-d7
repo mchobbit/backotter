@@ -915,7 +915,7 @@ except ValueError as e:
     fail("not JSON (%s)" % e)
 if not isinstance(doc, dict) or doc.get("format") != "backotter-stick-restorable" or doc.get("schema") != 1:
     fail("not format backotter-stick-restorable, schema 1")
-for k in ("partial", "degraded"):
+for k in ("partial", "degraded", "restore"):
     if k in doc:
         fail("the backup is %s (%r)" % (k, doc[k]))
 machine, stamp, snap = doc.get("machine"), doc.get("stamp"), doc.get("snapshot")
@@ -2504,7 +2504,8 @@ install)
     row_key
     src=$RUNS_ROOT/$ORIGIN/$RUNNAME
     if [[ -e $SAVED/$RUNNAME ]]; then
-        diff -r -q "$src" "$SAVED/$RUNNAME" >/dev/null || refuse "$SAVED/$RUNNAME is there and differs from $src"
+        # Not what save-run adds of each machine's own restores (strict.txt).
+        diff -r -q -x restores "$src" "$SAVED/$RUNNAME" >/dev/null || refuse "$SAVED/$RUNNAME is there and differs from $src"
     else
         mkdir -p -m 700 "$SAVED" && cp -Rp "$src" "$SAVED/" || die "can't copy $src"
     fi

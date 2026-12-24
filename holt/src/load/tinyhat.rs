@@ -315,7 +315,9 @@ impl Builder<'_> {
         }
         self.notes.push("Tiny Hat: boot the restored disk with the source's disk detached: every Tiny Hat disk has the same disk id, TINYHAT label and UUID, and THDATA label, and GRUB and the initramfs take the first they find".into());
         if i686 {
-            self.notes.push("Tiny Hat i686 (the 32-bit image): boots by BIOS only (its kernel has no EFI): what boots it is the MBR's boot code and GRUB's core.img in the gap, which the boot stage writes back; boot the target machine by BIOS (legacy or CSM)".into());
+            if th.get("boot_areas").is_some_and(|a| !a.is_null()) {
+                self.notes.push("Tiny Hat i686 (the 32-bit image): boots by BIOS only (its kernel has no EFI): what boots it is the MBR's boot code and GRUB's core.img in the gap, which the boot stage writes back; boot the target machine by BIOS (legacy or CSM)".into());
+            }
         } else {
             self.notes.push("Tiny Hat: under Secure Boot a new machine needs the image's certificate (TINY_HAT_SECURE_BOOT.cer on the ESP) enrolled in MokManager first: the enrolment is in the machine's NVRAM, not on the disk".into());
         }
@@ -325,6 +327,10 @@ impl Builder<'_> {
     /// said at plan time.  I686: the 32-bit image, which boots by them only.
     fn tinyhat_area_problems(&mut self, th: &Value, i686: bool) {
         let Some(a) = th.get("boot_areas").filter(|a| !a.is_null()) else {
+            // The dump couldn't read them: load/bootarea.rs says it.
+            if th.get("boot_areas_error").is_some() {
+                return;
+            }
             if i686 {
                 self.problems.push("Tiny Hat i686 (the 32-bit image): the dump has neither the MBR's boot code nor GRUB's core.img in the gap after it, and the image boots by BIOS only (its kernel has no EFI): the restored disk wouldn't boot".into());
             } else {

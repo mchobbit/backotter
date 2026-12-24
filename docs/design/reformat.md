@@ -66,14 +66,31 @@ Out, refused by `plan` with a reason:
   filesystem it reads them from (`/boot`, or `/` with no `/boot`) is refused
   (`refind_reads`) when the dump's ESP inventory has a driver for its type
   and none for the new one, and only noted when the dump lists no ESP files
-  or no driver for either (audit rewrite-3);
+  or no driver for either (audit rewrite-3).  The inventory lists about
+  500 files of an ESP: what the old walk listed (it stops at the first
+  directory it starts with 500 listed), and on top the `drivers*`
+  directories' and loader/entries' files and the ESP's own kernels it
+  missed, and says `truncated` (with `truncated_drivers`, the drivers
+  directories not listed whole) when it leaves any file out, a non-empty
+  directory deeper than it walks included, however short the list
+  (`truncated: false` alone on a list of 500 or more that left nothing out;
+  neither key otherwise, as in older dumps); with no driver for either type
+  listed and no kernel on the ESP, a drivers directory not listed whole, or
+  a dump older than the flag that lists 500 files or more, is refused too
+  (`refind_reads`; audit list A item 13);
 - hibernation into a swap file on the reformatted filesystem: the file would
   move, and `resume_offset=` with it.  A swap file elsewhere, or a swap
   partition, is fine.  Onto btrfs a swap file on the reformatted
   filesystem is made again by the rewrite (below): btrfs swaps only on a
   file without copy-on-write;
 - a `--reformat` whose mount point isn't in the layout's `fstab`, or whose
-  type the filesystem already has.
+  type the filesystem already has;
+- a mount point of the filesystem's (the mount's, or a folded subvolume's)
+  whose fstab line the rewrite (below) wouldn't find: its type is neither the
+  filesystem's own nor `auto`, alone or in a list (`ext4,auto`), or is one of
+  the latter while one of the filesystem's lines is by a label that isn't
+  UTF-8.  A mount's line that has the new type already, with nothing to fold
+  into it, is left as it is.
 
 ## What happens to btrfs subvolumes
 
@@ -185,7 +202,7 @@ count as that: they are kept byte for byte through the edit (audit r2names-3).
 
 | File | Edit |
 |---|---|
-| `/etc/fstab` | The reformatted filesystem's entries: one for each mount point that's still a mount (`/` here), with the new type, options and pass; the folded subvolume mounts (`/home`, `/var/cache`, `/var/log`) removed.  Comments and every other line kept byte for byte |
+| `/etc/fstab` | The reformatted filesystem's entries: one for each mount point that's still a mount (`/` here), with the new type, options and pass (`auto` stays `auto`, and in a list of types, `ext4,auto`, the new one takes the old one's place); the folded subvolume mounts (`/home`, `/var/cache`, `/var/log`) removed.  Another filesystem's line for the same place stays, by what it names in the dump's fstab: another disk's `btrfs` line for `/home`, whether the disk was there or not.  But at a folded mount one of the old type that is mounted by itself at boot (no `noauto`, or `noauto` with `x-systemd.automount`) goes too, as a note says: it would cover the files restored into that directory, or stop the boot if its disk is missing.  Not where the source had another filesystem on top there: the backup's files are that one's, and go back to it.  Where one of its own says `auto` or has a list, each of its own must name it as the dump's fstab does.  Comments and every other line kept byte for byte |
 | `/etc/kernel/cmdline` (kernel-install) | `rootflags=` cut to its generic options (gone when none are left), `rootfstype=` set to the new type if present |
 | BLS entries: `ESP/loader/entries/*.conf`, `/boot/loader/entries/*.conf` | The same on each `options` line.  Fedora's `$kernelopts` lines are left alone; their value is in `grubenv` |
 | BLS entries on the reformatted btrfs (`/boot/loader/entries/*.conf` with /boot inside a subvolume: Fedora's kernel-install writes `linux /root/boot/vmlinuz-...`) | Each path on a `linux`, `initrd` or `devicetree` line taken out of its subvolume, as for GRUB's ESP stubs (audit rewrite-4); `--check` fails one left inside |
@@ -422,8 +439,9 @@ fitted to main's load.  What had to change, and why:
   snapper, ostree), expecting `etc/default/limine`, `etc/cmdline.d/*`,
   `boot/refind_linux.conf` and the left-out `.snapshots/N/snapshot/*` too.
   GRUB's renewed fallback (`EFI/BOOT/BOOTX64.EFI`) was already expected
-  (`boot/efi/*`, `efi/*`), as judge.py's `BOOT_STAGE` excuses it
-  (`^boot/efi[^/]*/EFI`).
+  (`boot/efi/*`, `efi/*`), as judge.py excuses it (`esp_stage`:
+  where load runs grub-install, and with the bytes of the restored
+  system's own shim or GRUB).
 
 Not done in the port: the space check; `status` showing the leftovers; and
 a Thinkpad run of the ported code.  (judge.py's dump and fs forms were

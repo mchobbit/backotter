@@ -89,7 +89,9 @@ writing, and records what it opened in `/run/bko-holt/source.json` for
   note.  A dataset with mountpoint `legacy` (no fstab line) or `none`
   is looked into read-only: one holding files is named in `unmounted`
   (nothing says where the installed system has it), an empty one noted
-  (audit open-3).  The root dataset is the pool's `bootfs`,
+  (audit open-3).  Volumes (a VM's disk, a swap) aren't opened, but
+  Ubuntu's keystore: each is named in `unmounted` with its size, and an
+  fstab line on one stops the run.  The root dataset is the pool's `bootfs`,
   or ZFSBootMenu's `org.zfsbootmenu` properties, else the one dataset
   with mountpoint `/` and canmount not off (Ubuntu sets no `bootfs`).  A DEGRADED pool is
   imported the same way and backed up (D2); no resilver, scrub, `clear`
@@ -109,7 +111,7 @@ writing, and records what it opened in `/run/bko-holt/source.json` for
 - **Coverage:** as v1: every filesystem on the internal disks, through the
   stack, must be mounted by the installed system's fstab or ZFS
   properties, else the run stops naming it.  The exceptions are D8's
-  subvolumes, `canmount=off` datasets, and swap.  D9 (the user,
+  subvolumes, `canmount=off` datasets, ZFS volumes, and swap.  D9 (the user,
   2026-12-08): the filesystems the installed system never mounts but
   needs to boot (ESP copies, ESPs outside fstab, ABRoot's `init`) are
   mounted read-only by the opener itself and backed up.
@@ -293,16 +295,19 @@ on the hosts; full commands in each script's header):
   root, then fstab's options less the writing and control ones plus
   `ro,rescue=nologreplay`.  Close: umount, `btrfs device scan --forget`.
 - **ZFS:** `zpool import -f -N -o readonly=on -R /mnt/bko-src -d DEV...
-  POOL` (internal devices only); `zfs load-key` (void: `-L
+  ID` (internal devices only; refused while a pool of that name is
+  imported here already); `zfs load-key` (void: `-L
   file:///run/...`, its keylocation is inside the encrypted root; Ubuntu:
   `cryptsetup open --readonly` of the keystore zvol, ext4 `ro,noload` on
   /run/keystore/rpool, then `zfs load-key`); `zfs mount` the root, then
   canmount=on datasets parents first, in path order with fstab's lines.  Close: keystore umount and close,
-  `zpool export`.
+  `zpool export`, only while the pool of that name has the ID imported.
 - **Mounts:** ext `ro,noload` (after `dumpe2fs`: no needs_recovery), XFS
   `ro,norecovery` (after `xfs_logprint -t`: clean), btrfs
   `ro,rescue=nologreplay`, vfat `ro`.  Internal = every disk under it
-  by `lsblk -s`.
+  by `lsblk -s`.  A mount point is taken as the kernel names it (fstab's
+  or a dataset's `/home/`, `//home` and `/./home` are /home): the close
+  looks for it in mountinfo (QA 24).
 - **Names:** pass 1 under neutral names, mount the root alone, read
   crypttab and mdadm.conf, `release_mnt`, close everything, pass 2 under
   the installed names, then mount by fstab.  Held on luks, md and stack.
@@ -349,7 +354,10 @@ on the hosts; full commands in each script's header):
   multi-device btrfs is in scope (D2).
 - Take LUKS names from crypttab, else `cryptdm=`, `rd.luks.name=`,
   `luks.name=`, Arch's `cryptdevice=` (grub defaults, kernel cmdline,
-  loader entries, grub.cfg), else `luks-<UUID>`; alpine has no crypttab.
+  loader entries, grub.cfg; for the volume `/` is on Limine's files
+  too), else `luks-<UUID>`; alpine has no crypttab.
+  `cryptdevice=` and `cryptroot=` may give the device by any tag or path,
+  and mean the volume `/` is on.
   Reopening costs 2-3 s of KDF a LUKS2 volume; the key stays in RAM.
 - md: `--config=none`, assemble under mdadm.conf's names (else the dump
   carries the invented ones), stop any inactive leftover of a failed
@@ -405,6 +413,10 @@ on the hosts; full commands in each script's header):
   unmounted ESP copies and ABRoot's `init` are mounted and backed up;
   ABRoot's future root and ZFS noauto boot environments (void-zbm-enc's
   `void-6.18`) are named in run.log like D8.
+- Since 2026-12-22 the backup also holds the layout's own `backup_sources`
+  against what is open (bko-store `gaps`): one that isn't, and that the opener
+  didn't name, is on the confirm screen and in the last line (stick-backup.md,
+  "Raw volumes").
 - D2 gap: a plain partition fstab needs, on the missing disk
   (debian13-stack drop 0: /boot/efi, not nofail).  stack.sh warns and
   skips it when an array is degraded; decide.
@@ -447,11 +459,16 @@ Where it departs from the plan:
 - A filesystem on the disks that the installed system doesn't mount
   stops the open (`uncovered`) unless `--allow-uncovered`, which lists it
   in `unmounted` instead.
+- An fstab, crypttab or mdadm.conf that is there but can't be read stops it
+  too (`config_unreadable`); with `--allow-uncovered` it counts as empty, and
+  a note says so.  Unsaid, an all-btrfs machine's /home would only be listed
+  as not mounted.  deepin's fstab stops it either way.
 - Refusals are the `bko-holt-source` document itself (`ok` false,
   `refused`, exit 1), not a `bko-holt-error`; bad arguments and
   `not_root` (new) are `bko-holt-error`, exit 2.
 - Refused for now: a partial VG (`vg_partial`), a multi-device btrfs with
-  a device missing, IMSM and DDF md containers (`md_unhandled`).  A stale
+  a device missing, one built on a seed, here or not (`btrfs_unhandled`: the
+  layout can't record it), IMSM and DDF md containers (`md_unhandled`).  A stale
   md member (fewer events) is left out and named in `degraded`.
 - D3 is checked up front for every ext3/4, XFS and btrfs on the stack,
   mounted or not; D5 for LUKS2 from `luksDump --dump-json-metadata`, for
@@ -459,6 +476,40 @@ Where it departs from the plan:
 - md names: mdadm.conf's, else the superblock's name (`/dev/md/NAME`),
   else `/dev/md/bko-<uuid8>`.  ABRoot's present root from `vos-boot`'s
   grub.cfg, as lvm.sh does.
+- md arrays of whole disks, partitioned inside (QA 25, 2026-12-24): with
+  metadata 1.0 and 0.90 the array's data starts where the disk does, so
+  the kernel shows the array's partitions on each disk of a RAID1 until
+  mdadm, which removes them, assembles from the disk itself.  blkid gives
+  the disk `linux_raid_member` and leaves its table out (util-linux 2.41.5
+  on image files, GPT and MBR).
+- Two or more whole disks whose md superblocks name one such RAID1, by its
+  UUID, are refused together (`md_unhandled`) before anything is opened,
+  with `--allow-uncovered` too: one may be out of date, and load makes no
+  partitions in an array (`md_partitions`).  What is on them isn't
+  compared, and none is named as the one to take: the way is to back up
+  the running system, or, if that no longer starts, to connect only the one
+  known to be current.  So are disks that have long been used by themselves
+  and still have the old array's superblock, as `parted mklabel` leaves a
+  0.90 one; backing up the running system works there too.
+- A disk counts for that where it shows partitions, or did until its array
+  was stopped.  Beside such a one a disk with nothing on it counts too, as
+  it may have lost its table; one with a file system of its own doesn't, as
+  the array went on with that and without partitions.
+- One of its disks alone is opened as the disk it looks like, with a note
+  that names the array and when the superblock was last written, and says
+  that if the machine does run on that array, the backup is of one half,
+  maybe an old or incomplete one, which load restores as a plain disk (with
+  the same partitions, UUIDs and files, seen on real arrays).
+- An array that ran and was stopped leaves its disks without partitions.
+  One of them alone is refused until its table is read again
+  (`partitions_unread`, which says how).  Where the installed system's
+  fstab names a partition of the array (`/dev/md0p1`), no disk has it: the
+  refusal says to name it by its UUID there.
+- As before are metadata 1.1 and 1.2, whose disks show no partitions, so
+  that there is no other way to back them up, and other levels, firmware
+  RAID and arrays on partitions.  A note warns of each array that is
+  opened and has partitions: its files are backed up, but load makes no
+  partitions in an array, so it doesn't restore that layout.
 - Inactive boot environments (canmount noauto, mountpoint /) are listed in
   `unmounted`, so the caller can say they aren't backed up.
 
@@ -505,7 +556,9 @@ Review fixes (2026-12-08, after f676ca61's two reviews):
 - A disk with a partition table and none of its partitions is refused
   (`partitions_unread`): nothing on it would be opened or named.  Not one
   that holds something as a whole (FAT, a RAID or pool member), nor one
-  whose table is empty.  All the disk's paths are named at once.
+  whose table is empty; but one disk of a RAID1 that is partitioned inside
+  is, until its table is read again.  All the disk's paths are named at
+  once.
 - A GPT the kernel doesn't take (`parttable::unshown`) is named by what is
   wrong: its primary copy damaged and the backup good (`partx -u DISK` shows
   the partitions with nothing written), made for another sector size (a dock)
@@ -528,11 +581,26 @@ Review fixes (2026-12-08, after f676ca61's two reviews):
   hidden LVs).  Two that could both be opened are refused.
 - Only ext2/3/4, XFS, btrfs and vfat are mounted from fstab; any other
   type (bcachefs, f2fs, ...) is `fs_unhandled`, or listed with
-  `--allow-uncovered`.
+  `--allow-uncovered`.  A line whose device is neither a tag nor in /dev is
+  passed over with a note: a mount of an image file or a directory, or of
+  the directories mergerfs pools, which
+  the tree has as it is, or a share (GlusterFS, Ceph, 9p, ...).
 - `source open` and `close` hold a lock (`source.json.lock`) for their
   whole run; one meeting the other's is `busy`.
-- Names: when the root names no mapping, the installed system's /boot,
-  /efi and /boot/efi are probed for loader entries and grub.cfg.
+- Names: a LUKS volume has crypttab's, else that of the first line with
+  its UUID, in grub's defaults, /etc/kernel/cmdline, grub.cfg or a loader
+  entry.  The installed system's /boot, /efi and /boot/efi are probed for
+  the last two only where the root leaves a volume without a name.
+- The volume `/` is on, if it is only one and has no name then, gets the
+  first of these that no other volume here has: its name by UUID in
+  Limine's files (/etc/default/limine, limine.conf); fstab's for `/`, if
+  that is no LV and `/` lies on the volume itself; the name in
+  `cryptdevice=` or `cryptroot=` with any tag or link of its; the same with
+  /dev/sda2, if it is that partition of its disk: the kernel numbers the
+  disks as it finds them, on the stick maybe in another order.  None of
+  these names another volume.  One without a name is `luks-<UUID>`.
+- Two volumes that would have one name are refused (`names_differ`): one
+  may be an old disk's, whose files would be backed up as the machine's.
 - Roots: a btrfs root inside another (nspawn, containers) is content; with
   several ZFS boot environments at `/` and no bootfs, the canmount=on one;
   other boot environments' children are left unmounted and listed.
@@ -830,6 +898,8 @@ it, python) does the layout work.  In the order the restore runs:
 - **PARTIAL and degraded marks.**  The list and the newest backup's line say
   "degraded source: NAME" for a `degraded:NAME` tag and "PARTIAL: N file(s)
   missing" for `partial:N`; the confirm screen and RESULT say it again.
+  `restore-refused` and `restore-asks` are said in the list (stick-backup.md,
+  "What the dump warns of").
 - **D2, a degraded source.**  The opener's document comes from the snapshot
   (/.bko-holt/source-open.json; absent is fine).  `bko-stick-stacks heal`
   writes two layouts.  The healthy one adds a disk for each missing member: a

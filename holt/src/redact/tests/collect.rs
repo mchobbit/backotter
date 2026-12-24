@@ -1,5 +1,119 @@
 use super::*;
 
+/// A string to strip that something else names too (a login name, a server,
+/// an address), learned before it or after: replaced inside words as well.
+#[test]
+fn stripped_strings_that_are_names() {
+    let t = "locked by PID 1 on h1 by zelda (UID 1000, GID 1000) in /srv/zeldaphotos/x\n\
+             mail amy@example.org, xamy@example.orgy, oldbox.example.net and http://h1/\n";
+    for strip_first in [false, true] {
+        let mut c = Collector::new();
+        let strip = |c: &mut Collector| {
+            for x in ["zelda", "amy@example.org", "oldbox"] {
+                assert!(c.learn_strip(x));
+            }
+        };
+        if strip_first {
+            strip(&mut c);
+        }
+        c.learn_text(t);
+        c.learn_login(None, Some("oldbox.example.net"));
+        if !strip_first {
+            strip(&mut c);
+        }
+        let r = c.seal();
+        let out = r.text(t);
+        for gone in ["zelda", "amy@", "example.org", "oldbox"] {
+            assert!(!out.contains(gone), "{gone} in:\n{out}");
+        }
+        assert!(out.contains("photos/x"), "{out}");
+        assert_eq!(r.unredact(&out), t);
+    }
+}
+
+/// The terminal shows no original that holds a string to strip, nor does the
+/// list of what is kept, which the file has too.
+#[test]
+fn stripped_names_are_not_shown() {
+    let mut c = Collector::new();
+    c.learn_text("locked by PID 1 on h1 by zelda (UID 1000, GID 1000), amy@example.org");
+    c.learn_login(None, Some("oldbox.example.net"));
+    for x in ["zelda", "amy@example.org", "oldbox"] {
+        assert!(c.learn_strip(x));
+    }
+    let shown = c.seal().summary(true);
+    for gone in ["zelda", "amy@", "oldbox"] {
+        assert!(!shown.contains(gone), "{gone} in:\n{shown}");
+    }
+    assert!(shown.contains("h1 -> host"), "{shown}");
+    assert!(
+        shown.contains("  3 strings given to strip (--strip-file)\n"),
+        "{shown}"
+    );
+    let mut c = Collector::new();
+    c.learn_login(None, Some("localhost"));
+    let kept = |c: Collector| c.seal().summary(false).contains("\"localhost\"");
+    assert!(kept(c));
+    let mut c = Collector::new();
+    c.learn_login(None, Some("localhost"));
+    assert!(c.learn_strip("localhost"));
+    assert!(!kept(c));
+}
+
+/// No part of a password that could begin with a port is a name, in a text
+/// or in a JSON event: neither in the report nor in the terminal's list.  A
+/// login name and a server before a real port and a folder with an `@`,
+/// which are hidden like one, are names wherever they are.
+#[test]
+fn a_part_of_a_password_is_no_name() {
+    for (t, want) in [
+        (
+            "at rest:https://zelda:12/Gan0n!forcePw@hyrule.example.org:8000/x: no",
+            "at rest:https://user1:REDACTED@host1:8000/x: no",
+        ),
+        (
+            "at https://zelda:/Gan0nforcePw@hyrule.example.org/x: no",
+            "at https://user1:REDACTED@host1/x: no",
+        ),
+        (
+            "at https://zelda:12/Gan0n/run/media/forcePw/x@hyrule.example.org/x: no",
+            "at https://user1:REDACTED@host1/x: no",
+        ),
+        (
+            "at https://zelda@hyrule.example.org:8000/x@y/: hyrule.example.org is down for zelda",
+            "at https://address1:REDACTED@y/: host1 is down for user1",
+        ),
+    ] {
+        for json in [false, true] {
+            let mut c = Collector::new();
+            if json {
+                c.learn(&parse(&format!(r#"{{"event": "output", "text": "{t}"}}"#)).unwrap());
+            } else {
+                c.learn_text(t);
+            }
+            let r = c.seal();
+            assert_eq!(r.text(t), want, "{json}");
+            let shown = r.summary(true);
+            for part in ["Gan0n", "forcePw"] {
+                assert!(!shown.contains(part), "{part} in:\n{shown}");
+            }
+        }
+    }
+}
+
+/// A string to strip in a key file's folder, whose own name is still
+/// replaced.
+#[test]
+fn stripped_strings_in_a_key_files_folder() {
+    let mut c = Collector::new();
+    c.learn_key_file("/srv/zelda/my.key");
+    assert!(c.learn_strip("zelda"));
+    let r = c.seal();
+    let out = r.text("--key-file x=/srv/zelda/my.key");
+    assert_eq!(out, "--key-file x=/srv/stripped1/keyfile1.key");
+    assert_eq!(r.unredact(&out), "--key-file x=/srv/zelda/my.key");
+}
+
 /// report-bug's --strip-file (RT10i): each string replaced wherever it
 /// is, inside words too, as an other identifier whose original the
 /// terminal's summary never shows; a short one is refused.
@@ -78,9 +192,79 @@ fn stripped_strings() {
             | Kind::User
             | Kind::KeyFile
             | Kind::Mac
+            | Kind::Address
             | Kind::Id
             | Kind::Secret => {}
         }
+    }
+}
+
+/// A repository's login name and server that are too short, or a word of
+/// the dump's, to be replaced wherever they are (QA 30): where they stand
+/// as that, with the pseudonym they have there; root and an installer's
+/// hostname are kept.
+#[test]
+fn a_login_and_a_server_where_they_stand() {
+    let mut c = Collector::new();
+    c.learn(&dump());
+    c.learn_login(Some("bko"), Some("storage"));
+    c.learn_login(Some("root"), Some("debian"));
+    let r = c.seal();
+    for (t, want) in [
+        (
+            "OPENDAL_ENDPOINT=ssh://storage:22 OPENDAL_USER=bko x",
+            "OPENDAL_ENDPOINT=ssh://host2:22 OPENDAL_USER=user2 x",
+        ),
+        (
+            "[\"OPENDAL_USER\", \"bko\"],[\"OPENDAL_USER\",\"bko\"]",
+            "[\"OPENDAL_USER\", \"user2\"],[\"OPENDAL_USER\",\"user2\"]",
+        ),
+        (
+            "bko@storage: no https://bko:x@storage/bko",
+            "user2@host2: no https://user2:REDACTED@host2/bko",
+        ),
+        (
+            "ssh: connect to host storage port 22",
+            "ssh: connect to host host2 port 22",
+        ),
+        (
+            "hostname storage: no. Connection to storage closed.",
+            "hostname host2: no. Connection to host2 closed.",
+        ),
+        (
+            "host key is known for [storage]:2222 and",
+            "host key is known for [host2]:2222 and",
+        ),
+        (
+            "Host key for storage has changed",
+            "Host key for host2 has changed",
+        ),
+        (
+            "host 'storage (192.0.2.7)' can't, added 'storage' (ED25519), 'storage,192.0.2.7'",
+            "host 'host2 (192.0.2.7)' can't, added 'host2' (ED25519), 'host2,192.0.2.7'",
+        ),
+        (
+            "lookup storage: no. ssh-keygen -R \"storage\". Timeout, server storage not responding.",
+            "lookup host2: no. ssh-keygen -R \"host2\". Timeout, server host2 not responding.",
+        ),
+        (
+            "certificate is valid for storage, x, not storage; not valid for name \\\"storage\\\"",
+            "certificate is valid for host2, x, not host2; not valid for name \\\"host2\\\"",
+        ),
+        (
+            "no room for storage on the host, //bko/x",
+            "no room for storage on the host, //bko/x",
+        ),
+        (
+            "bko-holt: /run/bko, storage: abko@a, bkos@a, @storages",
+            "bko-holt: /run/bko, storage: abko@a, bkos@a, @storages",
+        ),
+        (
+            "ssh://debian:22 OPENDAL_USER=root root@debian",
+            "ssh://debian:22 OPENDAL_USER=root root@debian",
+        ),
+    ] {
+        assert_eq!(r.text(t), want);
     }
 }
 

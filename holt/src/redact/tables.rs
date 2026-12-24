@@ -294,6 +294,84 @@ pub(super) fn generic_qube(q: &str) -> bool {
 /// `USERDATA/root_ID`.
 pub(super) const GENERIC_USERS: [&str; 3] = ["root", "home", "lost+found"];
 
+/// Login names that say what an account is for, not whose it is
+/// (`generic_login`).  Most are words of the logs and of paths too.
+const GENERIC_LOGINS: [&str; 64] = [
+    "root",
+    "admin",
+    "administrator",
+    "alert",
+    "alerts",
+    "anonymous",
+    "archive",
+    "backup",
+    "bko",
+    "data",
+    "disk",
+    "docker",
+    "download",
+    "downloads",
+    "files",
+    "ftp",
+    "git",
+    "guest",
+    "host",
+    "local",
+    "login",
+    "mail",
+    "mdadm",
+    "media",
+    "mirror",
+    "monitor",
+    "monitoring",
+    "mount",
+    "music",
+    "nas",
+    "nfs",
+    "nobody",
+    "operator",
+    "photos",
+    "postmaster",
+    "public",
+    "raid",
+    "remote",
+    "repo",
+    "repository",
+    "restic",
+    "restore",
+    "rsync",
+    "rustic",
+    "server",
+    "service",
+    "sftp",
+    "share",
+    "shared",
+    "snapshot",
+    "snapshots",
+    "ssh",
+    "storage",
+    "store",
+    "sync",
+    "system",
+    "target",
+    "test",
+    "toor",
+    "user",
+    "video",
+    "videos",
+    "webdav",
+    "webmaster",
+];
+
+/// Whether U, a login name on a server or a folder under /media, is an
+/// account's purpose, a system's name or a layout's word: kept, as it would
+/// be replaced wherever the word is.
+pub(super) fn generic_login(u: &str) -> bool {
+    let l = u.to_ascii_lowercase();
+    let l = l.as_str();
+    GENERIC_LOGINS.contains(&l) || GENERIC_HOSTS.contains(&l) || GENERIC_LABELS.contains(&l)
+}
+
 /// A systemd-sysupdate slot's GPT name, which names a version, not anyone:
 /// GNOME OS's `gnomeos_usr_<version>` and `gnomeos_usr_v_<version>`
 /// (51.1-66, or "empty", its installer's empty pair), and sysupdate's own

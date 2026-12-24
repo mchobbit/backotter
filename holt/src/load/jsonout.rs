@@ -46,6 +46,8 @@ pub const NO_COMMIT_VAR: &str = "BKO_HOLT_NO_COMMIT";
 /// `--wipe-secret` (e6ad44ee; any listing `stick_boot_default` has it);
 /// `ssh_key`: `--ssh-key` on load, luks-headers and snapshot-layout, and an
 /// sftp repository through rustic-bko's opendal:sftp (open question 49).
+/// And `loop_mounts`, which the image build asks for: a disk whose file
+/// system bko-store mounted through a loop device counts as mounted.
 pub const FEATURES: &[&str] = &[
     "no_commit_env",
     "stop",
@@ -65,6 +67,7 @@ pub const FEATURES: &[&str] = &[
     "only_disk",
     "wipe_secret",
     "ssh_key",
+    "loop_mounts",
 ];
 
 /// The documents this bko-holt writes, each with the schemas it writes.
@@ -390,14 +393,15 @@ pub(crate) fn env_of(c: &Cmd) -> Value {
 /// text is never in it: its size and SHA-256 stand for it.
 fn cmd_json(c: &Cmd) -> Value {
     let stdin = c.stdin.as_deref();
+    let shown = c.shown_stdin().filter(|_| !c.private);
     Obj::new()
         .set("kind", kind(c))
-        .set("argv", c.argv.clone())
+        .set("argv", c.shown_argv())
         .set("env", env_of(c))
         .set("why", c.why.clone())
         .set("path", c.write.clone())
         .set("dev", c.check.as_ref().map(|(d, _)| d.clone()))
-        .set("stdin", if c.private { None } else { stdin })
+        .set("stdin", shown)
         .set("stdin_bytes", stdin.map(str::len))
         .set(
             "stdin_sha256",
@@ -431,7 +435,9 @@ fn kernel_identity(sys: &Sys, t: &TargetDisk) -> (String, String) {
 /// size, kernel serial and WWID.  Not over the time, the text, the notes or
 /// the candidates; and not over whether the backup has a raw image's SHA-256
 /// beside it (`planned_argv`), which a stage after restore, alone, doesn't
-/// look for.
+/// look for, nor over where a kept LUKS2 header's file is (`planned_argv`
+/// again: the SHA-256 the dump kept stands for it), so a plan has the same
+/// hash on every run of it.
 pub fn plan_sha256(
     built: &super::commands::Built,
     mapping: &Mapping,
@@ -496,7 +502,7 @@ pub fn plan_sha256(
 
 /// What a disk here is, as the plan's targets and candidates both say it.
 fn disk_json(t: &TargetDisk) -> Obj {
-    Obj::new()
+    let mut o = Obj::new()
         .set("node", t.b.name.as_str())
         .set("path", t.path())
         .set("by_id", target::by_id(t))
@@ -506,7 +512,9 @@ fn disk_json(t: &TargetDisk) -> Obj {
         .set("wwid", t.b.wwid.clone())
         .set("sector", t.b.logical_block_size.max(512))
         .set("transport", t.b.transport())
-        .set("removable", t.b.removable)
+        .set("removable", t.b.removable);
+    o.put_some("unread", t.unread.clone());
+    o
 }
 
 /// This machine (`here`): its DMI UUID as the dump reads it, how it booted,
@@ -1195,7 +1203,7 @@ pub fn plan_doc(
     // stages' (J20); empty when there is nothing to open.
     let open: Vec<Value> = p.built.open.iter().map(cmd_json).collect();
     let mut args = vec!["load".to_string()];
-    args.extend(opts.argv.iter().cloned());
+    args.extend(super::plan::args_shown(&opts.argv));
     let doc = header("bko-holt-plan")
         .set("ok", p.problems.is_empty())
         .set("exit", code)
@@ -1225,13 +1233,14 @@ pub fn plan_doc(
     line(&doc)
 }
 
-/// Writes TEXT on standard output, ignoring errors: a reader gone or a
-/// full RAM disk must not panic the run (`print!` would), as the log's
-/// writes ignore theirs.
+/// Writes TEXT on standard output.  An error stops nothing here (a reader
+/// gone or a full RAM disk must not end a run): the program's end tells it
+/// and judges by it (`crate::print::lost`; main.rs, `load::main`).
 pub fn write_stdout(text: &str) {
     let mut out = std::io::stdout().lock();
-    let _ = out.write_all(text.as_bytes());
-    let _ = out.flush();
+    if let Err(e) = out.write_all(text.as_bytes()).and_then(|()| out.flush()) {
+        crate::print::keep(e);
+    }
 }
 
 // ---- the events (RT10f, RT10g) -------------------------------------------
@@ -1309,7 +1318,8 @@ pub fn event_line(v: Value) -> String {
 /// A step's argv in an event: each element over `EVENT_TEXT_MAX` by size
 /// and hash.
 fn argv_json(c: &Cmd) -> Value {
-    Value::Arr(c.argv.iter().map(|a| bounded(a, EVENT_TEXT_MAX)).collect())
+    let argv = c.shown_argv();
+    Value::Arr(argv.iter().map(|a| bounded(a, EVENT_TEXT_MAX)).collect())
 }
 
 /// The `start` event.  STAGES: the stages the run asks for, with the
@@ -3137,6 +3147,54 @@ mod tests {
             ("s3:https://h/b", false),
         ] {
             assert_eq!(crate::load::plan::repo_has_password(r), has, "{r}");
+        }
+    }
+
+    /// A password in --repo that isn't refused, as the address isn't a URL's,
+    /// is nowhere in the document either (third review of QA 30).  Its hash
+    /// is of what would run.
+    #[test]
+    fn a_password_that_is_not_refused_is_not_shown() {
+        let t = rescue("json-repo-password");
+        let s = sys_of(&t);
+        let l = sample::bios_mbr();
+        let doc = |repo: &str| {
+            let base = ["--map", "vda=vdb", "--json", "--password-file", "/k/0"];
+            let (_, v, err) = plan(&l, &[&base[..], &["--repo", repo]].concat(), &s);
+            assert!(!codes(&v).contains(&"repo_has_password".to_string()));
+            (v.get_str("plan_sha256").unwrap().to_string(), v, err)
+        };
+        for (repo, shown) in [
+            (
+                "rest:me:my Tr1f@0rce w1sdom@nas:8000/r",
+                "rest:me:REDACTED@nas:8000/r",
+            ),
+            (
+                "rclone::smb,host=nas,pass=Tr1f@0rce w1sdom:r",
+                "rclone::smb,host=nas,pass=<password>",
+            ),
+        ] {
+            let (hash, v, err) = doc(repo);
+            let all = v.compact() + &err;
+            for word in ["Tr1f", "0rce", "w1sdom"] {
+                assert!(!all.contains(word), "{word}: {all}");
+            }
+            assert!(all.contains(&format!(r#""--repo","{shown}""#)), "{all}");
+            assert!(
+                all.contains(&format!(r#""--repository","{shown}""#)),
+                "{all}"
+            );
+            assert!(
+                all.contains(&format!("snapshot latest of {shown}, with")),
+                "{all}"
+            );
+            assert_ne!(hash, doc(shown).0);
+            // Nor where a step writes it to a file.
+            let mut cmd = Cmd::write_file("/run/bko-holt/a.sh", format!("-r '{repo}'"));
+            cmd.repo = Some(repo.into());
+            let shown = shown.replace("<password>", "REDACTED:r");
+            let json = cmd_json(&cmd);
+            assert_eq!(json.get_str("stdin"), Some(&*format!("-r {shown}")));
         }
     }
 

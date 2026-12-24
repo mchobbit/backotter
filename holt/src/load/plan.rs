@@ -6,6 +6,7 @@ use super::commands::{self, Built};
 use super::layout::Layout;
 use super::target::{self, Mapping};
 use super::{EXIT_OK, EXIT_PLAN_PROBLEMS, Options, Stage};
+use crate::redact::{address, scrub_mount_lines, with_items};
 use crate::sys::Sys;
 
 /// Where `plan` looks for the programs the stages run.  Haiku's own come
@@ -76,9 +77,75 @@ fn missing_tools(sys: &Sys, built: &Built) -> Vec<Problem> {
     out
 }
 
+/// The tools that are installed here and don't work, for a run that wipes
+/// the targets: `lvm version` fails and BUILT makes volume groups, `lvm
+/// segtypes` fails and it makes thin pools, or `zpool upgrade -v` fails and
+/// it makes pools (not those that come back with a raw volume's bytes).
+/// None of the three touches a disk.  The assemble stage's commands of the
+/// same tool would fail too, once the partition stage has erased
+/// everything; so it is said before, as for a tool that isn't installed
+/// (`missing_tools`), and no option goes on (the user's decision,
+/// 2026-12-22).  On Linux, zpool answers only once the zfs module is loaded,
+/// which nothing may have done yet: loaded first, as the filesystems' are
+/// (kernelfs.rs `has_driver`).  Not for a run that wipes nothing: a later
+/// stage must not be kept from disks that are erased already.
+fn failing_tools(sys: &Sys, built: &Built) -> Vec<Problem> {
+    let steps = |prog: &'static str| {
+        let assemble = built.stage(Stage::Assemble).iter();
+        assemble.filter(move |c| c.argv.first().is_some_and(|a| a == prog))
+    };
+    // (vgcfgrestore's last argument is the group.)
+    let groups: Vec<&str> = steps("vgcfgrestore")
+        .filter_map(|c| c.argv.last().map(String::as_str))
+        .collect();
+    let problem = |prog: &str, args: &[&str], text: String| {
+        Problem::new(ProblemCode::ToolFailed, text)
+            .with("program", prog)
+            .with("command", format!("{prog} {}", args.join(" ")))
+    };
+    let mut out = Vec::new();
+    // lvcreate makes the thin pools; the other LVs are vgcfgrestore's.
+    let asked = [
+        (!groups.is_empty()).then_some("version"),
+        steps("lvcreate").next().map(|_| "segtypes"),
+    ];
+    let failed = asked
+        .into_iter()
+        .flatten()
+        .find(|a| sys.fails("lvm", &[*a]));
+    if let Some(arg) = failed {
+        let thin = if arg == "segtypes" {
+            "thin pools of the "
+        } else {
+            ""
+        };
+        out.push(problem("lvm", &[arg], format!(
+            "LVM doesn't work here: `lvm {arg}` fails, so the {thin}volume group(s) {} couldn't be made, and the restore would stop with the disks already erased; run it to see why, or start a current rescue stick, then plan again",
+            groups.join(", ")
+        )));
+    }
+    if built.pools.is_empty() || !sys.installed("zpool") {
+        return out;
+    }
+    let linux = crate::other::Family::current().is_none();
+    if linux && sys.runs_commands() && !sys.exists("/sys/module/zfs") {
+        let _ = sys.run("modprobe", &["-q", "zfs"]);
+    }
+    let args = ["upgrade", "-v"];
+    if sys.fails("zpool", &args) {
+        let how = if linux { " (`modprobe zfs`)" } else { "" };
+        out.push(problem("zpool", &args, format!(
+            "ZFS doesn't work here: `zpool upgrade -v` fails, so the pool(s) {} couldn't be made, and the restore would stop with the disks already erased; run it to see why, load ZFS's kernel module{how} or start a current rescue stick, then plan again",
+            built.pools.join(", ")
+        )));
+    }
+    out
+}
+
 /// load's LVM commands take --devices and --devicesfile, which lvm2 has had
 /// since 2.03.12: an older one is a problem for a layout with volume groups.
-/// (An lvm that won't say its version is left to `missing_tools`.)
+/// (An lvm that won't say its version is left to `missing_tools` and
+/// `failing_tools`.)
 fn lvm_problem(sys: &Sys, layout: &Layout) -> Option<Problem> {
     if layout
         .v
@@ -106,7 +173,8 @@ fn lvm_problem(sys: &Sys, layout: &Layout) -> Option<Problem> {
 /// lvm2 with thin support (`lvm segtypes` lists thin-pool), `thin_check`
 /// (thin-provisioning-tools: lvm2 runs it on a pool's metadata when it
 /// activates the pool) and the kernel's dm-thin-pool.  What can't be asked
-/// (no lvm, no kernel release) is left to `missing_tools`.
+/// (no lvm, no kernel release) is left to `missing_tools`, an lvm that fails
+/// to `failing_tools`.
 fn thin_problems(sys: &Sys, layout: &Layout) -> Vec<Problem> {
     use crate::json::Value;
     let thin = layout
@@ -417,9 +485,9 @@ fn zfs_problems(sys: &Sys, layout: &Layout, notes: &mut Notes) -> Vec<Problem> {
         return out;
     }
     // No zpool here, or one that fails: nothing can be said about its
-    // features, and a missing zpool is missing_tools' to report.  One that
-    // answers (exit 0) with no table we can read, or with nothing at all,
-    // leaves them unchecked: a note says so, as no reason to refuse.
+    // features, and that is missing_tools' or failing_tools' to report.
+    // One that answers (exit 0) with no table we can read, or with nothing
+    // at all, leaves them unchecked: a note says so, as no reason to refuse.
     let ran = sys.run("zpool", &["upgrade", "-v"]);
     let known = ran.as_deref().map(zpool_features);
     let mut unchecked: Vec<&str> = Vec::new();
@@ -684,63 +752,236 @@ pub fn repo_redacted(repo: &str) -> String {
 /// TEXT with the password of every repository URL in it as `REDACTED`:
 /// `repo_redacted`'s rule for each `SCHEME://`, not only the first (a
 /// load.log line, a command as `Cmd::shell` writes it, an archiver's
-/// stderr: ext-audit 006).  In text a URL's authority ends at its first
-/// `/`, and, as `url_authority_end` says, at its closing quote when the
-/// URL's word opens with one (`{:?}`'s and Go's `%q`'s `"`, a shell's
-/// `'`), else at white space or `"`: a password typed with a space or a
-/// quote in it (rustic-bko takes one, percent-encoding it) is redacted
-/// whole where it is quoted.  TEXT with no such URL is given back as it
-/// is.
+/// stderr: ext-audit 006), and for a password with a `/` in it, by which
+/// what is before that can't be a port (`redact::address`, review of QA
+/// 30).  It is for the text of others: load hides the password of an
+/// address it knows before that goes into a line (`address::shown`).  In
+/// text a URL ends, as `url_end` says, at its closing quote when
+/// its word opens with one (`{:?}`'s and Go's `%q`'s `"`, a shell's `'`),
+/// else at white space or `"`: a password typed with a space or a quote in
+/// it (rustic-bko takes one, percent-encoding it) is redacted whole where
+/// it is quoted, and elsewhere with all that may be a part of it
+/// (`last_at`).  What Go says of a part of it goes too
+/// (`wrong_url_parts`).  TEXT with no such URL is given back as it is.
 pub fn text_repo_redacted(text: &str) -> std::borrow::Cow<'_, str> {
-    let mut out = String::new();
-    // TEXT's bytes before DONE are in OUT; the next `://` is looked for
-    // from AT.
-    let mut done = 0;
-    let mut at = 0;
-    while let Some(i) = text[at..].find("://") {
-        let start = at + i + 3;
-        let rest = &text[start..];
-        let end = url_authority_end(text, at, at + i, start) - start;
-        let userinfo = rest[..end].rsplit_once('@').map(|(u, _)| u);
-        if let Some((userinfo, user)) =
-            userinfo.and_then(|u| u.split_once(':').map(|(user, _)| (u, user)))
-        {
-            // Up to and with the colon after the user name.
-            out.push_str(&text[done..=start + user.len()]);
-            out.push_str("REDACTED");
-            done = start + userinfo.len();
-        }
-        // On from this `://`: a quoted authority's span can run up to the
-        // next URL's `//`.
-        at = done.max(start);
-    }
-    if done == 0 {
-        return std::borrow::Cow::Borrowed(text);
-    }
-    out.push_str(&text[done..]);
-    std::borrow::Cow::Owned(out)
+    urls_redacted(text, false)
 }
 
-/// Where in TEXT the authority of the URL whose `://` is at SEP (its
-/// authority from START) ends, for `text_repo_redacted`.  Always at a `/`
-/// or a line's end.  Else by the quote the URL's word opens with (the
-/// nearest `"` or `'` before SEP, after FROM, the last URL's end, with no
-/// white space between):
+/// `text_repo_redacted` for a bug report, which is public: with all that
+/// may be a password (`https://u:12/34@h`), though it may be a port and a
+/// folder (`sftp://h:22/a@b`).
+pub fn text_repo_redacted_all(text: &str) -> std::borrow::Cow<'_, str> {
+    urls_redacted(text, true)
+}
+
+fn urls_redacted(text: &str, all: bool) -> std::borrow::Cow<'_, str> {
+    let find = |t: &str| url_passwords(t, Vec::new(), &mut [], Some(all));
+    let mut spans = address::in_pieces(text, find);
+    spans.extend(address::asked_for(text, &spans));
+    let urls = address::redacted(text, spans);
+    let wrong = address::in_pieces(&urls, wrong_url_parts);
+    if wrong.is_empty() {
+        return urls;
+    }
+    std::borrow::Cow::Owned(address::redacted(&urls, wrong).into_owned())
+}
+
+/// Where in TEXT the passwords of the URLs in it are: of each, as an
+/// archiver reads it, and what else may be its password (`url_password`),
+/// unless ALL is None.  With them those known already: READ, which an
+/// archiver reads too, and KNOWN, which may be one (`with_items`); and what
+/// it took for a server of one (`address::asked_for`).
+pub(crate) fn url_passwords(
+    text: &str,
+    read: Vec<(usize, usize)>,
+    known: &mut [(usize, usize)],
+    all: Option<bool>,
+) -> Vec<(usize, usize)> {
+    let mut spans = read;
+    let mut more = Vec::new();
+    // The next `://` is looked for from AT.
+    let mut at = 0;
+    while let Some(i) = text[at..].find("://") {
+        let (sep, start) = (at + i, at + i + 3);
+        let opener = url_opener(text, at, sep);
+        let end = url_end(text, opener, start);
+        let server = text[start..end].split('/').next().unwrap_or_default();
+        let written = address::password(server, false).map(|(a, e)| (start + a, start + e));
+        // On from this `://`, or from that password: a quoted one can run up
+        // to the next URL's `//`.  A URL in what else may be the password
+        // is looked at too.
+        at = written.map_or(start, |(_, e)| e);
+        spans.extend(written);
+        more.extend(all.and_then(|all| url_password(text, sep, opener, at..end, all)));
+    }
+    with_items(text, &spans, &mut more, true);
+    with_items(text, &spans, known, false);
+    spans.extend(more);
+    spans.extend_from_slice(known);
+    spans.extend(address::asked_for(text, &spans));
+    spans
+}
+
+/// Where in TEXT the password may be of the URL whose `://` is at SEP and
+/// whose word, from OPENER on, ends with REST, what is after its password
+/// as an archiver reads it: as `redact::address` has it, the longest it
+/// may be if ALL.  One with a space in it, no quotes around the URL, goes
+/// on after that (`last_at`), if the URL has a password or what can't be a
+/// port.
+fn url_password(
+    text: &str,
+    sep: usize,
+    opener: Option<(usize, char)>,
+    rest: std::ops::Range<usize>,
+    all: bool,
+) -> Option<(usize, usize)> {
+    let mut end = rest.end;
+    // Another URL in the same quotes.
+    let quoted = &text[rest.clone()];
+    if let Some(space) = quoted
+        .match_indices("://")
+        .find_map(|(k, _)| quoted[..k].rfind(char::is_whitespace))
+    {
+        end = rest.start + space;
+    }
+    let url = text[sep + 3..end].trim_start_matches(['/', '\\']);
+    let start = end - url.len();
+    let server = url.split('/').next().unwrap_or(url);
+    // An image's name has a tag or a digest (`@sha256:`).
+    let image = ["docker", "ostree"]
+        .iter()
+        .any(|s| text[..sep].ends_with(s))
+        && !server.contains('@');
+    if image {
+        return None;
+    }
+    if let Some((a, e)) = address::password(url, all) {
+        // Not after a port and a folder, nor after one redacted before.
+        let goes_on =
+            opener.is_none() && address::password(url, false).is_some() && &url[a..e] != "REDACTED";
+        let last = goes_on.then(|| last_at(text, sep, end)).flatten();
+        return Some((start + a, last.unwrap_or(start + e)));
+    }
+    let pw = address::not_a_port(url).filter(|_| opener.is_none())?;
+    // Digits and what a text goes on with, `HOST:PORT` in a usage text, and
+    // a password redacted before.
+    let port = &server[pw..];
+    let rest = port.trim_start_matches(|c: char| c.is_ascii_digit());
+    if rest.len() < port.len() && !rest.starts_with(char::is_alphanumeric)
+        || rest.starts_with(['\'', '`', '\\', ',', ';', '.', ')', ']', '}', '>'])
+        || port.starts_with("REDACTED")
+        || port.trim_end_matches(']').eq_ignore_ascii_case("port")
+    {
+        return None;
+    }
+    Some((start + pw, last_at(text, sep, end)?))
+}
+
+/// Where in TEXT the password may end of the URL whose `://` is at SEP and
+/// whose word ends at END, if there is a space in it: its end can't be told,
+/// so at the last `@` in the line that a server may be after, but before
+/// what can't be the password's: a JSON string's end, the next URL and, in
+/// a command's line, the next flag.  None in a mount's line, whose options
+/// are hidden by all of its fields.
+fn last_at(text: &str, sep: usize, end: usize) -> Option<usize> {
+    let from = text[..sep].rfind('\n').map_or(0, |k| k + 1);
+    let line = text[from..].split('\n').next()?;
+    let mut rest = line.get(end - from..)?;
+    let closes = |s: &str| s.is_empty() || s.starts_with([',', ':', ']', '}']);
+    let mut quotes = rest.match_indices('"').map(|(k, _)| k);
+    rest = &rest[..quotes
+        .find(|&k| closes(&rest[k + 1..]))
+        .unwrap_or(rest.len())];
+    rest = &rest[..address::next_in(rest).unwrap_or(rest.len())];
+    let flag = |s: &str| {
+        let s = s.strip_prefix('-');
+        s.is_some_and(|s| s.starts_with(|c: char| c == '-' || c.is_alphanumeric()))
+    };
+    if text[from..sep].split_whitespace().any(flag) {
+        let mut flags = rest.match_indices(" -").map(|(k, _)| k);
+        rest = &rest[..flags.find(|&k| flag(&rest[k + 1..])).unwrap_or(rest.len())];
+    }
+    let server = |s: &str| s.starts_with(|c: char| c.is_alphanumeric() || c == '[');
+    let mut ats = rest.match_indices('@').map(|(k, _)| k).rev();
+    let last = end + ats.find(|&k| server(&rest[k + 1..]))?;
+    let mount = matches!(scrub_mount_lines(line), std::borrow::Cow::Owned(_));
+    (!mount).then_some(last)
+}
+
+/// Where in TEXT is what Go's url.Parse says is wrong in a URL (`parse
+/// "URL": invalid port ":s3c" after host`, `invalid URL escape "%cr"`): a
+/// part of its password where that has a `/`, `#` or `?`, or a `%`.  But not
+/// where the URL still shows it, unless it ends there, as Go quotes none of
+/// what is after a `#`.
+fn wrong_url_parts(text: &str) -> Vec<(usize, usize)> {
+    let mut spans = Vec::new();
+    for (i, _) in text.match_indices("invalid ") {
+        let said = &text[i + "invalid ".len()..];
+        let Some((colon, rest)) = said
+            .strip_prefix("port ")
+            .map(|rest| (":", rest))
+            .or_else(|| Some(("", said.strip_prefix("URL escape ")?)))
+        else {
+            continue;
+        };
+        // Its quotes, escaped where the whole is in a JSON string.
+        let quote = text.len() - rest.trim_start_matches('\\').len();
+        let Some(part) = text[quote..].strip_prefix('"') else {
+            continue;
+        };
+        let part = part.strip_prefix(colon).unwrap_or(part);
+        let from = text.len() - part.len();
+        let end = url_end(text, Some((quote, '"')), from);
+        let part = text[from..end].trim_end_matches('\\');
+        if part.is_empty() {
+            continue;
+        }
+        let line = text[..i].rfind('\n').map_or(0, |k| k + 1);
+        let start = text[line..i].rfind("://").map_or(i, |k| line + k);
+        let url = text[start..i]
+            .trim_end_matches([':', ' '])
+            .trim_end_matches(['"', '\\']);
+        let said = format!("{colon}{part}");
+        let shows = |(k, _): (usize, &str)| {
+            let after = url[k + said.len()..].chars().next();
+            colon.is_empty() || !after.is_some_and(char::is_alphanumeric)
+        };
+        if !colon.is_empty() && url.ends_with(&said) && !url.contains(":REDACTED@") {
+            let end = start + url.len();
+            spans.push((end - part.len(), end));
+        } else if url.match_indices(&said).any(shows) {
+            continue;
+        }
+        spans.push((from, from + part.len()));
+    }
+    // None that begins in the one before it.
+    spans.dedup_by(|next, last| next.0 < last.1);
+    spans
+}
+
+/// The quote the word of the URL whose `://` is at SEP opens with, and
+/// where: the nearest `"` or `'` before SEP, after FROM, the last URL's
+/// end, with no white space between.
+pub(crate) fn url_opener(text: &str, from: usize, sep: usize) -> Option<(usize, char)> {
+    text[from..sep]
+        .char_indices()
+        .map(|(i, c)| (from + i, c))
+        .rev()
+        .find(|&(_, c)| c.is_whitespace() || c == '"' || c == '\'')
+        .filter(|&(_, c)| c == '"' || c == '\'')
+}
+
+/// Where in TEXT the word of a URL (from START) ends.  Always at a line's
+/// end.  Else by OPENER, the quote its word opens with (`url_opener`):
 /// - `"`, after K backslashes (K is 1 in a JSON string's `\"`): at the
 ///   first `"` after no more than K backslashes; one after more is a quote
 ///   escaped inside the string (`{:?}`'s and `%q`'s `\"`, JSON's `\\\"`).
 /// - `'` (`shell_quote`): at the first `'` that doesn't begin `'\''` (in
 ///   a JSON string `'\\''`), the shell's quote inside a quoted word.
 /// - none: at white space or `"`.
-fn url_authority_end(text: &str, from: usize, sep: usize, start: usize) -> usize {
+pub(crate) fn url_end(text: &str, opener: Option<(usize, char)>, start: usize) -> usize {
     let b = text.as_bytes();
     let backslashes = |k: usize| b[..k].iter().rev().take_while(|&&c| c == b'\\').count();
-    let opener = text[from..sep]
-        .char_indices()
-        .map(|(i, c)| (from + i, c))
-        .rev()
-        .find(|&(_, c)| c.is_whitespace() || c == '"' || c == '\'')
-        .filter(|&(_, c)| c == '"' || c == '\'');
     // The length of the shell's `'\''` at E (`'\\''` in a JSON string),
     // or 0.
     let inner_quote = |e: usize| {
@@ -749,8 +990,7 @@ fn url_authority_end(text: &str, from: usize, sep: usize, start: usize) -> usize
     };
     let mut e = start;
     while let Some(c) = text[e..].chars().next() {
-        let end = c == '/'
-            || c == '\n'
+        let end = c == '\n'
             || match opener {
                 Some((q, '"')) => c == '"' && backslashes(e) <= backslashes(q),
                 Some(_) => c == '\'' && inner_quote(e) == 0,
@@ -771,6 +1011,19 @@ fn url_authority_end(text: &str, from: usize, sep: usize, start: usize) -> usize
 /// (`repo_redacted)`: a --json run's `args` and its last-load.json.
 pub fn args_redacted(args: &[String]) -> Vec<String> {
     args.iter().map(|a| repo_redacted(a)).collect()
+}
+
+/// ARGS as the log's first line and a document's `args` have them: --repo's
+/// value with its password hidden by itself (`address::shown`), whatever is
+/// in it.
+pub(crate) fn args_shown(args: &[String]) -> Vec<String> {
+    let mut args = args.to_vec();
+    for i in 1..args.len() {
+        if args[i - 1] == "--repo" {
+            args[i] = address::shown(&args[i]);
+        }
+    }
+    args
 }
 
 /// The first of the key-file checks PATH fails (holt-json.md, "Secrets"
@@ -911,7 +1164,9 @@ fn check_listed(
         opts,
         &system,
         sys,
+        &mapping,
         &built.made,
+        &built.pools,
     ));
     // ZimaOS: its fixed PARTUUIDs on a disk here that isn't a target.
     problems.extend(super::zimaos::host_problems(layout, &system, &mapping));
@@ -921,14 +1176,32 @@ fn check_listed(
     problems.extend(missing_tools(sys, &built));
     // A filesystem mounted nowhere at the dump, its only copy on a target
     // this run wipes (load/unbacked.rs, audit r2stacks-3).
-    problems.extend(super::unbacked::only_copy_problems(
-        layout, opts, sys, &system, &mapping, &built,
-    ));
+    let only = super::unbacked::only_copy_problems(
+        crate::other::Family::current(),
+        layout,
+        opts,
+        sys,
+        &system,
+        &mapping,
+        &built,
+    );
+    problems.retain(|p| !super::apart::said_by(p, &only));
+    problems.extend(only);
     // A same-named stale ZFS pool's label on a target this run wipes
     // (load/unbacked.rs, audit list A entry 6).
     problems.extend(super::unbacked::stale_pool_problems(
-        layout, opts, sys, &system, &mapping, &built,
+        crate::other::Family::current(),
+        layout,
+        opts,
+        sys,
+        &system,
+        &mapping,
+        &built,
     ));
+    // Before zpool is asked for its features: this loads its module.
+    if sys.privileged && target::partition_runs(layout, opts, &system, sys, &mapping) {
+        problems.extend(failing_tools(sys, &built));
+    }
     problems.extend(lvm_problem(sys, layout));
     problems.extend(thin_problems(sys, layout));
     // `--only restore` and `--only boot` write into whatever is mounted at
@@ -1067,6 +1340,7 @@ fn check_listed(
         }
     }
     let mut kept_wipe = None;
+    let mut remade = Vec::new();
     let json = opts.json.then(|| {
         if only_open {
             problems.extend(target::open_gate(layout, &system, sys, &mapping));
@@ -1091,18 +1365,38 @@ fn check_listed(
         let would = would_run(layout, opts, sys, &system, &mapping, &built, || super::status::rows(given, opts, sys).0);
         // Nothing made anew over this session's restore (J19).
         problems.extend(super::status::remake_problems(&mapping, &system, &would, sys));
+        problems.extend(super::status::snapshot_problems(&mapping, &system, &would, opts, sys));
+        if would.copies {
+            problems.extend(super::anew::copy_problems(opts, &system, sys, &mapping, &built));
+        }
+        notes.extend(super::status::snapshot_note(&mapping, &system, &would, opts, sys));
+        remade = super::anew::problems(layout, opts, &system, sys, &mapping, &built, &would);
         kept_wipe = Some(super::keptwipe::problems(layout, opts, &system, sys, &mapping, &built, &would));
         JsonFacts { plan_sha256, recorded, partition_runs: would.partition, writes: would.writes }
     });
+    // Nothing copied over another snapshot's copy, nor over files copied by
+    // hand, in text mode either, nor made anew that a restore may be in,
+    // without --erase.
+    let mut targets = mapping.pairs.iter().filter_map(|(_, t)| system.disk(t));
+    let used = sys.privileged && targets.any(|t| !t.blank() && !target::is_erased(opts, t, sys));
+    let marked = super::anew::here(&mapping, &system, sys);
+    if !opts.json && (used || marked || super::status::copied_snapshot(&mapping, &system, sys).is_some()) {
+        let would = would_run(layout, opts, sys, &system, &mapping, &built, || super::status::rows(given, opts, sys).0);
+        problems.extend(super::status::snapshot_problems(&mapping, &system, &would, opts, sys));
+        if would.copies {
+            problems.extend(super::anew::copy_problems(opts, &system, sys, &mapping, &built));
+        }
+        notes.extend(super::status::snapshot_note(&mapping, &system, &would, opts, sys));
+        remade = super::anew::problems(layout, opts, &system, sys, &mapping, &built, &would);
+    }
     // Nothing cleared under a kept LUKS2 header but what this session has
-    // just emptied (load/keptwipe.rs): in text mode too, which makes no other
-    // check of a remake.
+    // just emptied (load/keptwipe.rs): in text mode too.
     if !opts.json && !built.kept.is_empty() {
         let would = would_run(layout, opts, sys, &system, &mapping, &built, || super::status::rows(given, opts, sys).0);
         kept_wipe = Some(super::keptwipe::problems(layout, opts, &system, sys, &mapping, &built, &would));
     }
-    for p in kept_wipe.into_iter().flatten() {
-        // (Under --json a target refused for the same already isn't twice.)
+    for p in kept_wipe.into_iter().flatten().chain(remade) {
+        // (A target refused for the same already isn't twice.)
         let said = problems.iter().any(|q| {
             matches!(q.code, ProblemCode::EraseRequired | ProblemCode::RemakeAfterRestore)
                 && q.str_field("target") == p.str_field("target")
@@ -1163,7 +1457,7 @@ pub(crate) fn keys_done_late(
             s,
             Stage::Plan | Stage::Status | Stage::Mount | Stage::Boot | Stage::Close
         )
-    }) && super::status::restore_complete(layout, mapping, sys)
+    }) && super::status::restore_complete(layout, mapping, system, opts, sys)
         && !target::partition_runs(layout, opts, system, sys, mapping)
 }
 
@@ -1178,6 +1472,11 @@ pub struct WouldRun {
     /// Of assemble and format, the ones that run, with a command that
     /// makes something.
     pub remaking: Vec<Stage>,
+    /// Whether it reaches the restore stage.
+    pub restore: bool,
+    /// Whether that copies onto what the disks hold: it isn't done, and no
+    /// partition or format stage of the run makes them anew first.
+    pub copies: bool,
     /// Per target, the stages that would make something anew on it.
     pub writes: Vec<(String, Vec<&'static str>)>,
 }
@@ -1243,7 +1542,12 @@ pub(crate) fn would_run(
         .collect();
     WouldRun {
         partition,
+        copies: runs_stage(Stage::Restore)
+            && !skipped(Stage::Restore)
+            && !partition
+            && !remaking.contains(&Stage::Format),
         remaking,
+        restore: runs_stage(Stage::Restore),
         writes,
     }
 }
@@ -1413,6 +1717,159 @@ mod tests {
         );
         assert!(lvm_version("  LVM version:     2.03.11(2) (2021-01-08)\n").unwrap() < (2, 3, 12));
         assert_eq!(lvm_version("nothing"), None);
+    }
+
+    /// What a restore of L onto vdb runs, on S.
+    fn built_of(l: &Layout, s: &Sys) -> Built {
+        let o = opts(&["--map", "vda=vdb"]);
+        let p = target::prepare(l, &o, s);
+        commands::build(&p.layout, &o, &p.mapping)
+    }
+
+    /// `check`'s `tool_failed` problems for L onto vdb with ARGS, on a
+    /// system whose tools are RUNNER's.
+    fn failed_tools(t: &Tree, runner: FakeRunner, l: &Layout, args: &[&str]) -> Vec<Problem> {
+        let s = Sys::new(t.root(), Box::new(runner), true);
+        let mut a = vec!["--map", "vda=vdb"];
+        a.extend(args);
+        let p = check(l, &opts(&a), &s).problems.0;
+        p.into_iter()
+            .filter(|x| x.code == ProblemCode::ToolFailed)
+            .collect()
+    }
+
+    /// An lvm or a zpool that is installed and fails is refused before the
+    /// wipe, for a layout that needs it: naming what it couldn't make.  Not
+    /// for one that doesn't (never asked), a group or pool that assemble
+    /// doesn't make, a tool that isn't installed (`missing_tools`), nor in a
+    /// run that wipes nothing.
+    #[test]
+    fn a_tool_that_fails_is_refused_before_the_wipe() {
+        let t = tree();
+        // (Its PV on a device of the layout, as a dump finds it: a PV on
+        // none is refused on its own account, `unmakeable::lost_pvs`.)
+        let vg = crate::probe::lvm::sample::thin_vg().compact();
+        let on = vg.replacen(r#""device_hint":"/dev/vda3""#, r#""device":"vda3","device_hint":"/dev/vda3""#, 1);
+        assert_ne!(on, vg);
+        let vgs = format!(r#""lvm": {{"volume_groups": [{on}]}}"#);
+        let text = sample::bios_mbr().replace(r#""lvm": {"volume_groups": []}"#, &vgs);
+        let vg = Layout::from_json(crate::json::parse(&text).unwrap()).unwrap();
+        let zfs = zfs_made("{}");
+        let broken = |cmd: &str| FakeRunner::default().exits(cmd, 1);
+        for (cmd, l, prog, words) in [
+            (
+                "lvm version",
+                &vg,
+                "lvm",
+                "LVM doesn't work here: `lvm version` fails, so the volume group(s) vos-root couldn't be made",
+            ),
+            (
+                "lvm segtypes",
+                &vg,
+                "lvm",
+                "LVM doesn't work here: `lvm segtypes` fails, so the thin pools of the volume group(s) vos-root couldn't be made",
+            ),
+            (
+                "zpool upgrade -v",
+                &zfs,
+                "zpool",
+                "ZFS doesn't work here: `zpool upgrade -v` fails, so the pool(s) rpool couldn't be made",
+            ),
+        ] {
+            for args in [&[][..], &["--only", "partition"]] {
+                let p = failed_tools(&t, broken(cmd), l, args);
+                assert_eq!(p.len(), 1, "{cmd} {args:?}: {p:?}");
+                assert!(p[0].text.starts_with(words), "{}", p[0].text);
+                assert!(
+                    p[0].text
+                        .contains("the restore would stop with the disks already erased"),
+                    "{}",
+                    p[0].text
+                );
+                assert_eq!(p[0].str_field("program"), Some(prog));
+                assert_eq!(p[0].str_field("command"), Some(cmd));
+            }
+            // A later stage, on disks that are erased already.
+            for stage in ["assemble", "format", "mount", "restore", "boot", "close"] {
+                let a = ["--only", stage, "--repo", "/srv/r"];
+                let p = failed_tools(&t, broken(cmd), l, &a);
+                assert!(p.is_empty(), "{cmd}, {stage}: {p:?}");
+            }
+            // Not installed; a layout that doesn't need it.
+            let runner = broken(cmd).without(prog);
+            assert!(failed_tools(&t, runner, l, &[]).is_empty(), "{cmd}");
+            let runner = broken(cmd);
+            let calls = runner.calls.clone();
+            assert!(failed_tools(&t, runner, &layout(), &[]).is_empty(), "{cmd}");
+            let calls = calls.borrow();
+            assert!(
+                !calls.iter().any(|c| c == cmd || c == "modprobe -q zfs"),
+                "{calls:?}"
+            );
+        }
+        // The layout has them, and assemble makes none.
+        let s = Sys::new(
+            t.root(),
+            Box::new(broken("lvm version").exits("zpool upgrade -v", 1)),
+            true,
+        );
+        for l in [&vg, &zfs] {
+            let mut b = built_of(l, &s);
+            assert_eq!(failing_tools(&s, &b).len(), 1);
+            b.stages.retain(|(stage, _)| *stage != Stage::Assemble);
+            b.pools.clear();
+            assert!(failing_tools(&s, &b).is_empty());
+        }
+        // One that works.
+        let ok = FakeRunner::default().with("lvm version", "  LVM version:     2.03.31(2)\n");
+        assert!(failed_tools(&t, ok, &vg, &[]).is_empty());
+        let ok = FakeRunner::default().with("zpool upgrade -v", UPGRADE_V);
+        assert!(failed_tools(&t, ok, &zfs, &[]).is_empty());
+        // Not root: `not_root` says it.
+        let s = Sys::new(t.root(), Box::new(broken("zpool upgrade -v")), false);
+        let p = check(&zfs, &opts(&["--map", "vda=vdb"]), &s).problems;
+        assert!(
+            !p.iter().any(|x| x.code == ProblemCode::ToolFailed),
+            "{p:?}"
+        );
+    }
+
+    /// zpool fails until the zfs module is loaded, which nothing on the
+    /// rescue system may have done: the plan loads it, and refuses nothing.
+    #[test]
+    fn zfs_module_is_loaded_before_zpool_is_asked() {
+        #[derive(Default)]
+        struct Unloaded(std::cell::Cell<bool>);
+        impl crate::sys::Runner for Unloaded {
+            fn run(&self, prog: &str, args: &[&str]) -> Option<String> {
+                match (prog, args) {
+                    ("modprobe", ["-q", "zfs"]) => {
+                        self.0.set(true);
+                        Some(String::new())
+                    }
+                    ("zpool", ["upgrade", "-v"]) if self.0.get() => Some(UPGRADE_V.into()),
+                    _ => None,
+                }
+            }
+        }
+        let t = tree();
+        let s = Sys::new(t.root(), Box::new(Unloaded::default()), true);
+        let b = built_of(&zfs_made("{}"), &s);
+        assert_eq!(b.pools, ["rpool"]);
+        assert!(failing_tools(&s, &b).is_empty());
+        // In a plan, before zpool is asked which features it has.
+        let s = Sys::new(t.root(), Box::new(Unloaded::default()), true);
+        let newer = zfs_made(r#"{"from_the_future": "active"}"#);
+        let p = check(&newer, &opts(&["--map", "vda=vdb"]), &s).problems;
+        let has = |c: ProblemCode| p.iter().any(|x| x.code == c);
+        assert!(
+            has(ProblemCode::ZfsFeatureUnknown) && !has(ProblemCode::ToolFailed),
+            "{p:?}"
+        );
+        // Loaded already, and zpool fails all the same: said, not loaded again.
+        t.file("/sys/module/zfs/initstate", "live\n");
+        let s = Sys::new(t.root(), Box::new(Unloaded::default()), true);
+        assert_eq!(failing_tools(&s, &b).len(), 1);
     }
 
     /// A thin pool needs lvm2's thin-pool, `thin_check` and dm-thin-pool; a
@@ -1782,8 +2239,8 @@ mod tests {
             assert!(zfs_problems(&s, &none, &mut notes).is_empty());
             assert!(notes.0.is_empty(), "{:?}", notes.0);
         }
-        // A zpool that fails, or isn't there, is no note: missing_tools
-        // has the second.
+        // A zpool that fails, or isn't there, is no note: failing_tools
+        // and missing_tools have those.
         let mute = Sys::new(t.root(), Box::new(FakeRunner::default()), true);
         let mut notes = Notes::new();
         assert!(zfs_problems(&mute, &older, &mut notes).is_empty());
@@ -1820,8 +2277,19 @@ mod tests {
     /// A dump with one pool, rpool, carrying FEATURES and LOCAL: all
     /// `zfs_problems` looks at.
     fn zfs_dump(features: &str, local: &str) -> Layout {
+        zfs_dump_on(features, local, "{}")
+    }
+
+    /// `zfs_dump`'s pool on vda2, so that assemble makes it.
+    fn zfs_made(features: &str) -> Layout {
+        let vda2 = r#"{"/dev/vda2": {"vdev_type": "disk", "path": "/dev/vda2"}}"#;
+        let vdevs = format!(r#"{{"vdevs": {{"rpool": {{"vdevs": {vda2}}}}}}}"#);
+        zfs_dump_on(features, "{}", &vdevs)
+    }
+
+    fn zfs_dump_on(features: &str, local: &str, vdevs: &str) -> Layout {
         let pool = format!(
-            "{{\"name\": \"rpool\", \"features\": {features}, \"local_properties\": {local}, \"vdevs\": {{}}}}"
+            "{{\"name\": \"rpool\", \"features\": {features}, \"local_properties\": {local}, \"vdevs\": {vdevs}}}"
         );
         let text = sample::bios_mbr().replace(
             "\"zfs\": {\"pools_from_labels\": [], \"tools\": null}",
@@ -1874,7 +2342,7 @@ mod tests {
         );
         assert!(zfs_problems(&s, &off, &mut Notes::new()).is_empty());
         // No answer from zpool (none installed, or one that fails):
-        // missing_tools has the first, and neither is a reason to refuse
+        // missing_tools' and failing_tools' to say, not this one's
         // (zfs_feature_table_unread has a table we can't read).
         let mute = Sys::new(t.root(), Box::new(FakeRunner::default()), true);
         assert!(zfs_problems(&mute, &older, &mut Notes::new()).is_empty());
@@ -2606,6 +3074,13 @@ mod tests {
             args_redacted(&a),
             ["l", "--repo", "rest:https://me:REDACTED@nas/r", "--json"]
         );
+        // As a line shows them, --repo's whatever it is, and nothing else.
+        let a = ["l@me:x@y", "--repo", "rest:me:p w@nas/r", "--json"].map(String::from);
+        assert_eq!(
+            args_shown(&a),
+            ["l@me:x@y", "--repo", "rest:me:REDACTED@nas/r", "--json"]
+        );
+        assert_eq!(args_shown(&["--repo".to_string()]), ["--repo"]);
     }
 
     /// Every URL in a text has its password redacted, not only the first
@@ -2710,6 +3185,148 @@ mod tests {
             back.get_str("text"),
             Some("parse \"https://u:REDACTED@h/r\": invalid; 'sftp://a:REDACTED@h/'")
         );
+    }
+
+    /// A password with a `/`, `#` or `?` in it, where a URL's authority
+    /// ends (review of QA 30): redacted whole, and so is its start where Go
+    /// says that it is no port, or a bad escape in it.  A port, IPv6, an
+    /// image's name and a usage text's placeholder stay; only
+    /// `text_repo_redacted_all` takes a port or a server before a later `@`
+    /// for a part of a password.
+    #[test]
+    fn text_repo_redacted_authority_ends_early() {
+        let said = |t: &str| format!("Fatal: parse {t} after host");
+        let json = |t: &str| crate::json::Value::Str(t.into()).compact();
+        for (t, want) in [
+            (
+                "--repo rest:https://u:pa/ss@h:80/r --commit",
+                "--repo rest:https://u:REDACTED@h:80/r --commit",
+            ),
+            (
+                "at `https://u:pa/s@s/x@h/r`. Please",
+                "at `https://u:REDACTED@h/r`. Please",
+            ),
+            (
+                "'https://u:p/a s'\\''s@h/r' x",
+                "'https://u:REDACTED@h/r' x",
+            ),
+            (
+                "# latest of rest:https://u:pa ss@h/r, with",
+                "# latest of rest:https://u:REDACTED@h/r, with",
+            ),
+            // Another URL in the same quotes, or a scheme too many.
+            (
+                "'https://u:pa ss@https://h/r, http://v:q@h/r'",
+                "'https://u:REDACTED@https://h/r, http://v:REDACTED@h/r'",
+            ),
+            (
+                &said("\"https://u:pa/ss@h/r/\": invalid port \":pa\""),
+                &said("\"https://u:REDACTED@h/r/\": invalid port \":REDACTED\""),
+            ),
+            (
+                &said("\"https://u:p\\\"a\": invalid port \":p\\\"a\""),
+                &said("\"https://u:REDACTED\": invalid port \":REDACTED\""),
+            ),
+            (
+                "\"https://u:p%zz@h\": invalid URL escape \"%zz\"",
+                "\"https://u:REDACTED@h\": invalid URL escape \"REDACTED\"",
+            ),
+        ] {
+            for (t, want) in [(t.to_string(), want.to_string()), (json(t), json(want))] {
+                assert_eq!(text_repo_redacted(&t), want, "{t}");
+                assert_eq!(text_repo_redacted_all(&want), want);
+            }
+        }
+        // A URL in what may be the first one's password.
+        assert_eq!(
+            text_repo_redacted("'https://u:docker://p@:x'y@h'"),
+            "'https://u:REDACTED@:REDACTED@h'"
+        );
+        for t in [
+            "https://h:8000/r, https://h:80: refused, 'https://h:80', https://h:",
+            "https://h:80OO/r, https://h:x: no, https://h:80OO",
+            "http://[fd00::7]:80/a@b http://fd00::7/x@y",
+            "docker://quay.io:tag/a@b ostree-image:docker://quay.io/x:tag",
+            "sftp://[USER@]HOST[:PORT]/PATH https://HOST:PORT/x",
+            "https://u:REDACTED@h https://u:REDACTED https://u:RED",
+        ] {
+            assert_eq!(text_repo_redacted(t), t);
+            assert_eq!(text_repo_redacted_all(t), t);
+        }
+        for (t, want, all) in [
+            (
+                "https://u:12/34@h/r sftp://h:22/a@b",
+                "https://u:12/34@h/r sftp://h:22/a@b",
+                "https://u:REDACTED@h/r sftp://h:REDACTED@b",
+            ),
+            (
+                "https://u:p@s/x@h/r http://u@h/a@b",
+                "https://u:REDACTED@s/x@h/r http://u@h/a@b",
+                "https://u:REDACTED@h/r http://u@h/a@b",
+            ),
+            // What the archiver took for its server.
+            (
+                "\"https://u:***@s/x@h/r\": lookup s: no such host, lookup st, lookup h",
+                "\"https://u:REDACTED@s/x@h/r\": lookup s: no such host, lookup st, lookup h",
+                "\"https://u:REDACTED@h/r\": lookup REDACTED: no such host, lookup st, lookup h",
+            ),
+        ] {
+            assert_eq!(text_repo_redacted(t), want);
+            assert_eq!(text_repo_redacted_all(t), all);
+        }
+    }
+
+    /// A password with a space in it, no quotes around its URL (third
+    /// review of QA 30): redacted to the last `@` that may end it, whatever
+    /// is before the space, but not into the next flag, URL or JSON string,
+    /// nor in a mount's options; and to the end of a `pass=` item's value
+    /// in it.
+    #[test]
+    fn text_repo_redacted_password_with_a_space() {
+        let json = |t: &str| crate::json::Value::Str(t.into()).compact();
+        for (t, want) in [
+            (
+                "Fatal: unable to open rest:https://u:my p@ss w0rd@nas:8000/r: no such host",
+                "Fatal: unable to open rest:https://u:REDACTED@nas:8000/r: no such host",
+            ),
+            (
+                "The backend at `https://u:my p@ss w0rd@nas:8000/r`. Please check",
+                "The backend at `https://u:REDACTED@nas:8000/r`. Please check",
+            ),
+            (
+                "at https://u:p@ss w0rd@nas/r: no, https://u:p/a@ss w@nas: no",
+                "at https://u:REDACTED@nas/r: no, https://u:REDACTED@nas: no",
+            ),
+            (
+                "at https://u:a - b, c: \"d@e\" f@nas/r: no",
+                "at https://u:REDACTED@nas/r: no",
+            ),
+            (
+                "at https://nas:80x/r?pass=a@b c: no",
+                "at https://nas:REDACTED c: no",
+            ),
+            (
+                "restic-bko -r https://u:a b@nas/r -p /root/me@home",
+                "restic-bko -r https://u:REDACTED@nas/r -p /root/me@home",
+            ),
+            (
+                "https://u:a@nas/r /mnt davfs rw,uid=me@home 0 0",
+                "https://u:REDACTED@nas/r /mnt davfs rw,uid=me@home 0 0",
+            ),
+        ] {
+            for (t, want) in [(t.to_string(), want.to_string()), (json(t), json(want))] {
+                assert_eq!(text_repo_redacted(&t), want, "{t}");
+                assert_eq!(text_repo_redacted(&want), want);
+            }
+        }
+        for t in [
+            "rustic-bko --repository https://nas:80OO/r --password-file /root/me@home check",
+            "# latest of rest:https://u:REDACTED@nas:8000/r, for me@home",
+            "https://nas:80OO/r is not for me @ home",
+            "{\"text\":\"no https://nas:80OO/r\",\"by\":\"me@home\"}",
+        ] {
+            assert_eq!(text_repo_redacted(t), t);
+        }
     }
 
     /// OG4 cnames-2: an fstab or crypttab entry the dump marks `ambiguous`

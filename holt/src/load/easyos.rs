@@ -588,6 +588,10 @@ impl Builder<'_> {
     /// gap after it, up to the FAT at sector 2048).
     fn easyos_area_problems(&mut self, e: &Value) {
         let Some(a) = e.get("boot_areas").filter(|a| !a.is_null()) else {
+            // The dump couldn't read them: load/bootarea.rs says it.
+            if e.get("boot_areas_error").is_some() {
+                return;
+            }
             self.notes.push("EasyOS: the dump has neither the MBR's boot code nor Limine's stage 2 in the gap after it, so the restored disk boots by UEFI only".into());
             return;
         };

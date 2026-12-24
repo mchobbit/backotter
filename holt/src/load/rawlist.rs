@@ -26,11 +26,18 @@ use std::collections::BTreeMap;
 pub struct Listing(BTreeMap<String, Option<u64>>);
 
 /// An image the restore stage will ask for: its path in the snapshot, the
-/// exact size it must have, and what it is the image of, for a message.
+/// exact size it must have, what it is the image of, for a message, and a
+/// raw volume's `VG/LV`, as --accept-empty names it.
 struct Image {
     path: String,
     bytes: Option<u64>,
     of: String,
+    lv: Option<String>,
+    /// Whether load makes something on that raw volume: a missing image is
+    /// `raw_stack_problems`' to refuse then, as --accept-empty is no answer.
+    under_made: bool,
+    /// Where fstab mounts a raw volume, which --accept-empty leaves in it.
+    mount: Option<String>,
 }
 
 /// The sidecar of IMAGE, if whoever made the image made one: its SHA-256 as
@@ -80,15 +87,13 @@ impl Listing {
     }
 }
 
-/// The archiver's listing of `/.bko-holt` in the snapshot, as JSON with
-/// sizes (with LONG, which restic does without): its arguments.
-fn ls_argv(opts: &Options, repo: &str, long: bool) -> Vec<String> {
-    let dir = crate::luksfetch::BKO_DIR;
+/// The archiver's arguments before its command's: its repository, REPO.
+pub(crate) fn repo_args(opts: &Options, repo: &str) -> Vec<String> {
     let restic = super::rawvol::is_restic(&opts.archiver);
     // rustic-bko's empty profile first (archprofile.rs).
     let mut a = super::archprofile::args(&opts.archiver);
     // An sftp repository: rustic-bko's opendal:sftp (crate::sftp; its
-    // variables in `check`'s run).
+    // variables: `repo_env`).
     let (repo, _) = crate::sftp::archiver_repo(&opts.archiver, repo, opts.ssh_key.as_deref());
     a.extend([
         if restic { "--repo" } else { "--repository" }.to_string(),
@@ -97,6 +102,23 @@ fn ls_argv(opts: &Options, repo: &str, long: bool) -> Vec<String> {
     if let Some(p) = &opts.password_file {
         a.extend(["--password-file".to_string(), p.clone()]);
     }
+    a
+}
+
+/// The variables it runs with then: an sftp repository's, and the thread
+/// cap, as the restore's (archcap.rs).
+pub(crate) fn repo_env(opts: &Options, repo: &str) -> Vec<(String, String)> {
+    let mut env = crate::sftp::archiver_repo(&opts.archiver, repo, opts.ssh_key.as_deref()).1;
+    env.extend(super::archcap::env(opts.archiver_threads));
+    env
+}
+
+/// The archiver's listing of `/.bko-holt` in the snapshot, as JSON with
+/// sizes (with LONG, which restic does without): its arguments.
+fn ls_argv(opts: &Options, repo: &str, long: bool) -> Vec<String> {
+    let dir = crate::luksfetch::BKO_DIR;
+    let restic = super::rawvol::is_restic(&opts.archiver);
+    let mut a = repo_args(opts, repo);
     let (words, end): (&[&str], Vec<String>) = if restic {
         (
             &["ls", "--json", "--recursive"],
@@ -122,11 +144,20 @@ fn images(layout: &Layout) -> Vec<Image> {
         .iter()
         .filter_map(|d| {
             let r = d.get("raw_volume").filter(|r| !r.is_null())?;
-            let dm = |k: &str| d.at(&["dm", k]).and_then(Value::as_str).unwrap_or("?");
+            let lv = super::rawvol::raw_lv(d);
+            let made = lv.is_some() && get(d, "name").is_some_and(|n| layout.under_made(&n));
             Some(Image {
                 path: get(r, "image").unwrap_or_default(),
                 bytes: d.get("size_bytes").and_then(Value::as_u64),
-                of: format!("raw volume {}/{}", dm("vg"), dm("lv")),
+                of: format!("raw volume {}", lv.as_deref().unwrap_or("?/?")),
+                lv,
+                under_made: made,
+                mount: layout
+                    .arr(&["storage", "fstab"])
+                    .iter()
+                    .find(|e| get(e, "resolves_to").is_some_and(|n| get(d, "name") == Some(n)))
+                    .and_then(|e| get(e, "file"))
+                    .filter(|f| f.starts_with('/')),
             })
         })
         .collect();
@@ -138,6 +169,9 @@ fn images(layout: &Layout) -> Vec<Image> {
             path: get(&r, "image").unwrap_or_default(),
             bytes: r.get("size_bytes").and_then(Value::as_u64),
             of: format!("raw partition {name}"),
+            lv: None,
+            under_made: false,
+            mount: None,
         });
     }
     out
@@ -172,6 +206,15 @@ pub(crate) fn may_list(opts: &Options) -> bool {
     !opts.json || (opts.password_file.is_some() && !in_url)
 }
 
+/// Why a plan with OPTS asks the archiver nothing of REPO, where that has
+/// `REDACTED` for its password: report-bug plans a run by its record, and
+/// the server would get a wrong password.  A run that writes has REPO from
+/// its own command line.
+pub(crate) fn hidden(opts: &Options, repo: &str) -> Option<&'static str> {
+    (!opts.commit && crate::redact::address::is_hidden(repo))
+        .then_some("the repository's address here has REDACTED for its password")
+}
+
 /// The listing, or why the archiver didn't give one; listed once for CELL.
 pub(crate) type Listed = OnceCell<Result<Listing, String>>;
 
@@ -183,7 +226,8 @@ pub(crate) type Listed = OnceCell<Result<Listing, String>>;
 /// weren't looked for instead, with a CELL or without (--json, whose
 /// document and its text then say so as the text plan does; where the text
 /// plan lists but --json may not, they still differ: `may_list`); a run
-/// that writes asks, as its restore stage would.
+/// that writes asks, as its restore stage would.  A text plan whose address
+/// has its password `hidden` says the same, and doesn't ask.
 pub(crate) fn check(
     sys: &Sys,
     layout: &Layout,
@@ -206,18 +250,28 @@ pub(crate) fn check(
         && !PASSWORD_VARS
             .iter()
             .any(|v| std::env::var_os(v).is_some_and(|x| !x.is_empty()));
+    let unlooked = |why: &str| {
+        Note::new(
+            NoteCode::RawImagesUnchecked,
+            format!(
+                "the {} raw images this layout needs weren't looked for in the backup, as {why}; a run with --commit looks before it writes",
+                want.len()
+            ),
+        )
+    };
     if asks && !opts.commit {
-        notes.push(Note::new(NoteCode::RawImagesUnchecked, format!(
-            "the {} raw images this layout needs weren't looked for in the backup, as the archiver would ask for the password (give --password-file); a run with --commit looks before it writes",
-            want.len()
-        )));
+        notes.push(unlooked(
+            "the archiver would ask for the password (give --password-file)",
+        ));
         return None;
     }
     let cell = cell?;
+    if let Some(why) = hidden(opts, repo) {
+        notes.push(unlooked(why));
+        return None;
+    }
     let listed = cell.get_or_init(|| {
-        let mut env = crate::sftp::archiver_repo(&opts.archiver, repo, opts.ssh_key.as_deref()).1;
-        // The thread cap, as the restore's (archcap.rs).
-        env.extend(super::archcap::env(opts.archiver_threads));
+        let env = repo_env(opts, repo);
         let run = |long: bool| {
             let a = ls_argv(opts, repo, long);
             let args: Vec<&str> = a.iter().map(String::as_str).collect();
@@ -231,7 +285,18 @@ pub(crate) fn check(
             } else {
                 Err(e)
             }
-        })?;
+        });
+        // A backup without the directory (one made by hand): it has none of
+        // the images, and each volume is a problem of its own.
+        let out = match out {
+            Err(e)
+                if e.trim_end()
+                    .ends_with("Node `.bko-holt` not found in tree.") =>
+            {
+                return Ok(Listing::default());
+            }
+            out => out?,
+        };
         Listing::parse(&out).ok_or_else(|| "its listing isn't one bko-holt can read".into())
     });
     let dir = crate::luksfetch::BKO_DIR;
@@ -252,22 +317,49 @@ pub(crate) fn check(
             return None;
         }
     };
-    if want.iter().all(|w| !l.holds(&w.path)) {
+    let none = want.iter().all(|w| !l.holds(&w.path));
+    // Without the volumes whose image isn't there and that --accept-empty
+    // names, which come back empty (load/rawvol.rs `unstored`), or that load
+    // makes something on, which are refused there (`raw_stack_problems`).
+    let want_len = want.len();
+    let want: Vec<Image> = want
+        .into_iter()
+        .filter(|w| {
+            let empty = |f| opts.accept_empty.contains(f);
+            l.holds(&w.path) || !(w.under_made || w.lv.as_ref().is_some_and(empty))
+        })
+        .collect();
+    if none && !want.is_empty() && want.iter().all(|w| w.lv.is_none()) {
         problems.push(problem(None, "missing", format!(
-            "snapshot {snap} holds none of the {} raw images this layout needs ({} for {}, say): it isn't the backup this dump goes with, or the backup was made without them; nothing else gives those volumes back",
-            want.len(),
+            "snapshot {snap} holds none of the {want_len} raw images this layout needs ({} for {}, say): it isn't the backup this dump goes with, or the backup was made without them; nothing else gives those volumes back",
             want[0].path,
             want[0].of
         )));
         return Some(l.clone());
     }
     for w in &want {
-        match (l.0.get(&w.path), w.bytes) {
-            (None, _) => problems.push(problem(Some(&w.path), "missing", format!(
+        match (l.0.get(&w.path), w.bytes, &w.lv) {
+            // One problem a volume, however many: each is its own answer.
+            (None, _, Some(lv)) => {
+                let how = if none {
+                    format!("which holds none of the {want_len} raw images this layout needs: it isn't the backup this dump goes with, or the backup was made without them; nothing else gives its content back: choose another snapshot")
+                } else {
+                    "and nothing else gives its content back: back up again with it (the dump's storage.backup_sources lists it)".to_string()
+                };
+                problems.push(
+                    problem(Some(&w.path), "missing", format!(
+                        "{}: its raw image {} isn't in snapshot {snap}, {how}, or give --accept-empty {lv} if it may come back empty",
+                        w.of, w.path
+                    ))
+                    .with("lv", lv.as_str())
+                    .with("mount", w.mount.as_deref().map_or(Value::Null, Value::from)),
+                );
+            }
+            (None, _, None) => problems.push(problem(Some(&w.path), "missing", format!(
                 "{}: its raw image {} isn't in snapshot {snap}, and nothing else gives its content back: back up again with it (the dump's storage.backup_sources lists it)",
                 w.of, w.path
             ))),
-            (Some(Some(have)), Some(need)) if *have != need => problems.push(
+            (Some(Some(have)), Some(need), _) if *have != need => problems.push(
                 problem(Some(&w.path), "size", format!(
                     "{}: its raw image {} in snapshot {snap} is {have} bytes, not the {need} this plan needs: it isn't the one the dump goes with, or the plan changed its size",
                     w.of, w.path

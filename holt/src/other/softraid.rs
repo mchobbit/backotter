@@ -219,7 +219,7 @@ pub const UMOUNT_BUSY: &str = "umount \"$m\" || { o=$(fstat) && ! printf '%s\\n'
 
 /// A node named by DUID (739d98841b65e745.a): its DUID and letter.  load
 /// names a softraid volume's partitions so, and nothing else.
-fn duid_node(node: &str) -> Option<(&str, &str)> {
+pub(crate) fn duid_node(node: &str) -> Option<(&str, &str)> {
     let (duid, letter) = node.split_once('.')?;
     (duid.len() == 16
         && duid.bytes().all(|c| c.is_ascii_hexdigit())

@@ -6,7 +6,7 @@ exits 1 if any field outside IGNORED differs.
 Usage: judge.py [--expect] [--new-uuids] [--removable] [--nvram-kept] [--disk-ports] [--reformat MOUNT=TYPE]...
                 [--steamos-preboot DST-ORIGINS.json] [--steamos-source SRC-ORIGINS.json]
                 [--grow BYTES | --fit BYTES [--fit-pct PCT | --fit-lv] | --degraded] SRC.json DST.json
-       judge.py fs FSMETA.py SRC-META.json DST-META.json [--no-atime] [--new-uuids] [--reformat MOUNT=TYPE]...
+       judge.py fs FSMETA.py SRC-META.json DST-META.json [--no-atime] [--new-uuids] [--drifted] [--reformat MOUNT=TYPE]...
                [--swap-files-of SRC.json] [--tinyhat-booted [--tinyhat-grow]] [--tinyhat-dump SRC.json]
                [--kdelinux VERSION|newest] [--gnomeos] [--easyos-dump SRC.json]
                [--steamos-origins SRC-ORIGINS.json DST-ORIGINS.json]
@@ -199,7 +199,7 @@ def load_json(path):
 # they may differ.
 IGNORED = [
     (r"^generated$", "when the dump was made"),
-    (r"^tool\.version$", "the bko-holt build"),
+    (r"^tool\.(version$|features\.)", "the bko-holt build"),
     (r"(^|\.)(used_bytes|available_bytes|free_blocks|free_inodes|bytes_used)$", "usage changes as the machine runs"),
     (r"(^|\.)(mkfs_time|creation_time|update_time|generation|events)$", "when a filesystem or array was made or last written"),
     (r"^storage\.btrfs\.\d+\.(subvolumes\.\d+|default_subvolume)\.gen$", "a btrfs subvolume's last-written generation"),
@@ -214,6 +214,7 @@ IGNORED = [
     (r"(^|\.)state$", "a mounted filesystem's clean flag"),
     (r"(^|\.)(last_mounted_on)$", "ext4 records where it was last mounted; the restore mounted it under /mnt/bko-target"),
     (r"^warnings$", "compared separately"),
+    (r"^restore_refused(\.|$)", "the warnings that say load refuses the dump, again"),
     (r"(^|\.)(sync_action|degraded)$", "md's background state"),
     (r"^storage\.loop_devices\.", "loop devices are attached at run time (snaps), in no fixed order"),
     (r"^storage\.mounts\.\d+\.(devno|size_bytes)$", "a mount's device number and size are the running system's (ZFS's change at each boot)"),
@@ -249,7 +250,8 @@ EXPECT_IGNORED = [
 ]
 
 # What --new-uuids rewrites on the restored system, for the fs form.
-NEW_UUIDS_FILES = (r"^etc/(fstab|crypttab|mdadm\.conf|mdadm/mdadm\.conf|default/grub|kernel/cmdline|initramfs-tools/conf\.d/resume)$",)
+NEW_UUIDS_FILES = (r"^etc/(fstab|crypttab|mdadm\.conf|mdadm/mdadm\.conf|default/grub|kernel/cmdline|initramfs-tools/conf\.d/resume)$",
+                   r"^boot/(grub2?/grubenv|efi/EFI/[^/]+/grub\.cfg)$")
 
 # Identifier fields: what --new-uuids changes.
 ID_FIELD = re.compile(r"(^|\.)(uuid|disk_guid|disk_signature|hash_seed|luks_uuid|vg_uuid|lv_uuid|id|dm_uuid)$")
@@ -594,8 +596,21 @@ NEW_FIELDS = [r"^boot\.grub\.dir$", r"^boot\.grub\.grub_cfg\.lang$", r"\.content
 # (A file the boot stage writes gets the SELinux policy's label for its path,
 # system_u, where the source's had the user that last wrote it.)
 _WRITTEN = {"content", "mtime", "mtime (dirs)", "atime", "atime (dirs)", "extra", "selinux"}
+_DIR_TIMES = {"mtime (dirs)", "atime (dirs)"}
+GRUB_PLATFORM = r"(?:i386-pc|(?:x86_64|i386|arm64)-efi)"
+GRUB_WHY = "grub-install and update-grub rewrite /boot/grub (Fedora's /boot/grub2)"
 BOOT_STAGE = [
-    (r"^boot/grub2?(/|$)", _WRITTEN | {"missing"}, "grub-install and update-grub rewrite /boot/grub (Fedora's /boot/grub2)"),
+    # In /boot/grub and /boot/grub2 only the files the two write, each held by
+    # boot_stage_holds to what they put there: GRUB's user.cfg (its password),
+    # custom.cfg, device.map, another theme or font are the restore's (script
+    # audit issue 12).  grubenv: grub-install makes one where there is none;
+    # its bytes only --reformat changes (REFORMAT_FILES).
+    (r"^boot/grub2?(/(fonts|locale|themes(/starfield)?|" + GRUB_PLATFORM + r"))?$", _DIR_TIMES | {"extra"}, GRUB_WHY),
+    (r"^boot/grub2?/(grub\.cfg|fonts/unicode\.pf2|themes/starfield/[^/]+)$", _WRITTEN, GRUB_WHY),
+    (r"^boot/grub2?/(locale/[^/]+\.mo|" + GRUB_PLATFORM + r"/[^/]+)$", _WRITTEN | {"missing"}, GRUB_WHY),
+    (r"^boot/grub2?/grubenv$", {"mtime", "atime", "extra"}, GRUB_WHY),
+    (r"^boot/grub2/install\.sh$", {"content", "mtime", "atime"}, "load names the new disk, by its /dev/disk/by-id name, in drakx's install.sh (Mageia, PCLinuxOS)"),
+    (r"^boot/grub2?/grub-btrfs\.cfg$", _WRITTEN | {"missing"}, "update-grub's 41_snapshots-btrfs lists the restored snapshots again (openMamba), or takes its menu away where load left them out (BigLinux's Timeshift)"),
     (r"^boot/loader(/entries(/[^/]+)?)?$", _WRITTEN, "grub2-mkconfig rewrites Fedora's BLS entries' options lines"),
     (r"^boot/(initrd\.img-[^/]+|initramfs-[^/]+|initrd-[^/]+)$", _WRITTEN, "the boot stage rebuilds every initramfs (Alpine's have no .img; openSUSE's are initrd-VERSION)"),
     # Garuda: load runs dracut-rebuild, whose dracut-install-garuda does
@@ -620,16 +635,8 @@ BOOT_STAGE = [
     # AnduinOS (a5-1, a5-2): the source's own dracut run left the module's
     # mktemp file behind; the boot stage's run makes the directory afresh.
     (r"^var/lib/dracut/console-setup-dir/etc/console-setup/tmpkbd\.[A-Za-z0-9]+$", {"missing", "extra"}, "dracut's console-setup module leaves its temporary tmpkbd.XXXXXX behind, and its run in the boot stage remakes the directory"),
-    # openSUSE (Leap 16): the ESP's grub.cfg stub may change as
-    # /boot/grub2/grub.cfg does; OPENSUSE_KEPT holds the rest of the ESP.
-    (r"^boot/efi/EFI/opensuse/grub\.cfg$", _WRITTEN, "openSUSE's grub.cfg stub on the ESP, which only finds /boot/grub2's grub.cfg, may change with it (grub2-mkconfig)"),
-    (r"^boot/efi[^/]*/EFI(/|$)", _WRITTEN, "grub-install writes the ESPs' loaders (a second ESP by the distribution's hook)"),
-    (r"^(boot/)?efi/EFI(/(BOOT|Boot|systemd|Linux)(/.*)?)?$", _WRITTEN, "bootctl install rewrites systemd-boot and makes EFI/Linux in an ESP at /efi (AerynOS)"),
-    (r"^(boot/)?efi/loader(/(random-seed|keys))?$", _WRITTEN, "bootctl install writes a new random seed and makes loader/keys"),
-    # An ESP mounted as /boot itself (Chimera): its EFI/ is boot/EFI, which
-    # nothing but an ESP has, and its loader/ is boot/loader.
-    (r"^boot/EFI/(BOOT(/BOOT[A-Z0-9]+\.EFI)?|systemd(/systemd-boot[a-z0-9]+\.efi)?)$", _WRITTEN, "bootctl install rewrites systemd-boot in an ESP at /boot (Chimera)"),
-    (r"^boot/loader/random-seed$", _WRITTEN, "bootctl install writes a new random seed in an ESP at /boot"),
+    # (The ESPs' loaders: esp_stage, by what the source has there.)
+    (r"^boot/efi/EFI/ubuntu/grub(/grub\.cfg)?$", _WRITTEN - {"extra"}, "elementary's update-grub writes distinst's second grub.cfg, on the ESP, again"),
     (r"^etc/kernel/entry-token$", _WRITTEN, "bootctl install writes the entry token (all it writes in /etc/kernel; install.conf it only reads)"),
     (r"^etc/kernel$", {"mtime (dirs)", "atime (dirs)"}, "bootctl install replaces etc/kernel/entry-token"),
     # Proxmox: `proxmox-boot-tool init` adds each ESP's line, and load writes
@@ -638,23 +645,14 @@ BOOT_STAGE = [
     (r"^etc/apt/apt\.conf\.d/76pveconf$", {"mtime", "atime"}, "Proxmox's kernel postinst hook (proxmox-auto-removal), run by proxmox-boot-tool, writes its list of kernels apt keeps again"),
     (r"^etc/apt/apt\.conf\.d$", {"mtime (dirs)", "atime (dirs)"}, "proxmox-auto-removal replaces 76pveconf"),
     (r"^var/tmp/espmounts$", {"mtime (dirs)", "atime (dirs)"}, "proxmox-boot-tool mounts each ESP under /var/tmp/espmounts/ID while it works"),
-    (r"^efi/EFI/endeavouros(/|$)", _WRITTEN, "grub-install writes the loader in an ESP at /efi (EndeavourOS with GRUB)"),
-    # Load renews GRUB's fallback copy after grub-install (bko-holt e8986b2,
-    # BackShot2 fail-002): EndeavourOS's Calamares made it as EFI/boot/
-    # bootx64.efi, lower case, which bootctl's rule (EFI/BOOT, EFI/Boot)
-    # doesn't reach; vfat matches it by any case.
-    (r"^efi/EFI/(?i:boot/bootx64\.efi)$", _WRITTEN, "load renews GRUB's fallback copy, EFI/BOOT/BOOTX64.EFI (vfat: any case), after grub-install in an ESP at /efi (EndeavourOS with GRUB)"),
-    (r"^efi/EFI/gentoo(/|$)", _WRITTEN, "grub-install writes the loader in an ESP at /efi (Gentoo)"),
-    (r"^boot/EFI/gentoo(/|$)", _WRITTEN, "grub-install writes the loader in an ESP at /boot (Gentoo with systemd)"),
-    (r"^boot/EFI/obarun(/|$)", _WRITTEN, "grub-install writes the loader in an ESP at /boot (Obarun: obinstall's --bootloader-id=obarun)"),
     (r"^(boot/)?efi/[0-9a-f]{32}/[^/]+/initrd$", _WRITTEN, "dracut --regenerate-all rebuilds a Type 1 entry's initrd, on the ESP under the machine id (EndeavourOS)"),
     (r"^(boot/)?efi/[0-9a-f]{32}/[^/]+$", {"mtime (dirs)", "atime (dirs)"}, "dracut replaces the initrd in its directory"),
     (r"^(tmp|var/tmp)$", {"mtime (dirs)", "atime (dirs)"}, "update-initramfs and update-grub work in temporary directories"),
     (r"^var/lib/os-prober(/|$)", _WRITTEN, "update-grub runs os-prober (GRUB_DISABLE_OS_PROBER=false)"),
     (r"^(var/log/kernelstub\.log|etc/kernelstub/configuration)$", _WRITTEN, "Pop!_OS's kernelstub, run after update-initramfs, logs and rewrites its configuration"),
-    (r"^boot/efi/loader/entries/[^/]+$", _WRITTEN, "kernelstub rewrites systemd-boot's entries"),
+    (r"^boot/efi/(loader/entries(/Pop_OS-[^/]+\.conf)?|EFI/Pop_OS-[^/]+(/(cmdline|initrd\.img(-previous)?|vmlinuz(-previous)?\.efi))?)$", _WRITTEN, "Pop!_OS's kernelstub copies the kernels and initrds to the ESP and rewrites systemd-boot's entries"),
     (r"^usr/lib/modules/[^/]+(/modules\.[^/]+)?$", _WRITTEN, "depmod, run by the initramfs rebuild (Pop!_OS), rewrites modules.*"),
-    (r"^boot(/EFI/Linux(/[^/]+\.efi)?|/limine\.conf(\.old)?)$", _WRITTEN, "Omarchy's mkinitcpio hook rebuilds the unified kernel image and Limine's entries"),
+    (r"^boot(/EFI/Linux(/omarchy[^/]*\.efi)?|/limine\.conf(\.old)?)$", _WRITTEN, "Omarchy's mkinitcpio hook rebuilds the unified kernel image and Limine's entries"),
     (r"^boot(/|$)", {"selinux"}, "the boot stage relabels /boot (setfiles): the policy's labels, where the source's can be stale (tumbleweed's update left its new kernel's files modules_object_t)"),
     # Qubes OS (ht1-offline.sh's backup): the raw volumes' images go in the
     # backup under /.bko-holt/raw, which load writes into their LVs instead.
@@ -665,6 +663,174 @@ BOOT_STAGE = [
     # source backed up with its mount point there has the bare directory.
     (r"^\.bko-holt/luks-headers$", {"missing", "extra", "mtime (dirs)", "atime (dirs)"}, "the backup's directory of the kept LUKS2 headers (/.bko-holt/luks-headers, holt-json.md's open question 12), which load fetches with bko-holt luks-headers and leaves out of the restored tree"),
 ]
+# The ESP load installs a boot loader on, and the loaders by which the source
+# shows it: GRUB's in its bootloader-id's directory, systemd-boot's.
+ESP_LOADER = re.compile(r"^(boot/efi|efi|boot)/EFI/([^/]+)/(grub|systemd-boot)(?:x64|aa64|ia32)\.efi$")
+ESP_GRUB_FILES = r"(?i:(?:boot|shim|grub|mm|fb)(?:x64|aa64|ia32)\.efi|boot(?:x64|aa64|ia32)\.csv|grub\.cfg)"
+ESP_GRUB_WHY = "grub-install writes the source's own loaders on the ESP, and load renews their fallback copy"
+ESP_BOOTCTL_WHY = "bootctl install puts systemd-boot on the ESP again and makes EFI/Linux and loader/keys"
+
+
+def esp_stage(before, drifted=False):
+    """BOOT_STAGE's rules for the source BEFORE's ESP (at /boot/efi, /efi or
+    /boot; script audit issue 12): what grub-install writes in the source's
+    own bootloader-id directory and in EFI/BOOT, or bootctl install there and
+    in EFI/systemd and loader/.  None where load runs neither: GRUB 2 through
+    shim (/boot/grub2: Fedora, Rocky, openSUSE), systemd-boot through shim,
+    NixOS and Guix, Limine; a second ESP isn't written either
+    (debian13-stack's /boot/efi2).  DRIFTED (--drifted: BackShot2's case, its
+    partitions perhaps numbered otherwise, load given --removable): what load
+    itself then does to NixOS's or Guix's loader.  boot_stage_holds judges
+    the bytes."""
+    found = [(m, p) for p, m in ((p, ESP_LOADER.match(p)) for p in before) if m]
+    if "nix/store" in before or "gnu/store" in before:
+        return [r for m, p in found if drifted and m.group(2).lower() != "boot" for r in (
+            (rf"^{re.escape(p)}$", {"content"} if "gnu/store" in before else set(), "load sets the partition number in the prefix of Guix's GRUB (bko-holt grub-prefix)"),
+            (rf"^{m.group(1)}/EFI(?:/(?i:boot(?:/boot(?:x64|aa64|ia32)\.efi)?))?$", _WRITTEN - {"mtime"}, "load's fallback copy of the store system's loader (--removable's, or its prefix set too)"))]
+    grubs = [(m, p) for m, p in found if m.group(3) == "grub"] if any(re.match(r"boot/grub/[^/]+-efi$", p) for p in before) else []
+    if len({m.group(1, 2) for m, _ in grubs if m.group(2).lower() != "boot"}) > 1:
+        # Another system's GRUB beside this one's, whose bytes are its own packages'.
+        made = set().union(*boot_copies(before)[1].values())
+        own = [(m, p) for m, p in grubs if before[p].get("sha256") in made]
+        grubs = own if any(m.group(2).lower() != "boot" for m, _ in own) else grubs
+    out = []
+    for esp in sorted({m.group(1) for m, _ in grubs}):
+        ids = "|".join(sorted({re.escape(m.group(2)) for m, _ in grubs if m.group(1) == esp}))
+        out += [(rf"^{esp}/EFI$", _DIR_TIMES, ESP_GRUB_WHY),
+                (rf"^{esp}/EFI/(?:{ids}|(?i:boot))(?:/{ESP_GRUB_FILES})?$", _WRITTEN, ESP_GRUB_WHY)]
+    for esp in sorted({m.group(1) for m, p in found if m.group(3) == "systemd-boot" and m.group(2) == "systemd"
+                       and not any(f"{p.rsplit('/', 1)[0]}/shim{a}.efi" in before for a in ("", "x64", "aa64"))}):
+        out += [(rf"^{esp}/(?:EFI(?:/(?i:boot)|/systemd|/Linux)?|loader(?:/keys)?)$", _DIR_TIMES | {"extra"}, ESP_BOOTCTL_WHY),
+                (rf"^{esp}/EFI/(?:(?i:boot/boot(?:x64|aa64|ia32)\.efi)|systemd/systemd-boot(?:x64|aa64|ia32)\.efi)$", _WRITTEN, ESP_BOOTCTL_WHY),
+                (rf"^{esp}/loader/random-seed$", _WRITTEN, "bootctl install writes a new random seed on the ESP")]
+    return out
+
+
+# The packages' own files that grub-install copies into /boot/grub, by their
+# name there; what it makes there itself; and the EFI binaries it, bootctl and
+# load copy to the ESP (shim, the signed GRUB, systemd-boot).
+GRUB_PACKAGED = re.compile(r"^(?:usr|(?:nix|gnu)/store/[^/]+)/(?:share|lib(?:64|exec)?)/(?:grub2?/(?:(" + GRUB_PLATFORM + r"/[^/]+|themes/starfield/[^/]+)|(unicode\.pf2))"
+                           r"|locale[^/]*/([^/]+)/LC_MESSAGES/grub2?\.mo)$")
+GRUB_MADE = re.compile(r"^" + GRUB_PLATFORM + r"/(?:core\.(?:img|efi)|grub\.efi|load\.cfg)$")
+EFI_PACKAGED = re.compile(r"(?i)^(?:(?:usr|(?:nix|gnu)/store)/(?:.*/)?[^/]+\.(?:efi|csv)[^/]*|boot/grub2?/[^/]+-efi/(?:core|grub)\.efi)$")
+
+
+def boot_copies(rec):
+    """What the boot tools copy, in the record REC: {name below /boot/grub:
+    its packages' sha256s}, and the same of the EFI binaries, by their names
+    in lower case (core.efi by its platform's directory too)."""
+    grub, efi = {}, {}
+    for p, e in rec.items():
+        if e.get("type") != "file":
+            continue
+        m = GRUB_PACKAGED.match(p)
+        if m:
+            grub.setdefault(m.group(1) or (f"fonts/{m.group(2)}" if m.group(2) else f"locale/{m.group(3)}.mo"), set()).add(e.get("sha256"))
+        elif e.get("size") and EFI_PACKAGED.match(p):
+            efi.setdefault("/".join(p.lower().split("/")[-2 if p.startswith("boot/") else -1:]), set()).add(e.get("sha256"))
+    return grub, efi
+
+
+def loader_bytes(kind, arch, efi):
+    """The sha256s the boot tools may give the loader KIND + ARCH + ".efi"
+    (shimx64.efi, systemd-bootaa64.efi) on the ESP, of boot_copies' EFI: its
+    own package's, the signed one's alone where there is one, as Debian's and
+    Ubuntu's grub-install and bootctl take it.  GRUB with no signed one is
+    the core.efi that grub-install made, beside an old shim too."""
+    own = [n for n in efi if n.startswith(f"{kind}{arch}.")]
+    signed = [n for n in own if "signed" in n]
+    if kind == "grub" and not signed:
+        own = [f"{({'x64': 'x86_64', 'aa64': 'arm64', 'ia32': 'i386'})[arch]}-efi/{f}.efi" for f in ("core", "grub")]
+    return set().union(*(efi.get(n, ()) for n in signed or own))
+
+
+def ubuntu_csv(arch, e, efi):
+    """Whether the record E can be the BOOT*.CSV of Ubuntu's grub-install
+    (its shim package alone has shim*.efi.signed.latest).  Debian's copies
+    the package's; Ubuntu's writes "shimx64.efi,NAME,,This is the boot entry
+    for NAME" in UTF-16, NAME being GRUB_DISTRIBUTOR's value of the day, so
+    a source renamed since its last grub-install gets other bytes.  No
+    record says NAME: the text's size, for one of 1 to 64 characters, is
+    what can be held (the other architectures' shim*.efi makes another)."""
+    name, rest = divmod((e.get("size") or 0) - 2 * len(f"shim{arch}.efi,,,This is the boot entry for \n"), 4)
+    return f"shim{arch}.efi.signed.latest" in efi and not rest and 1 <= name <= 64
+
+
+def loader_holds(p, before, after, efi):
+    """Whether the loader P on the ESP has in AFTER the bytes of what its
+    name says (loader_bytes, from boot_copies(AFTER)'s EFI).  EFI/BOOT's
+    boot*.efi is systemd-boot's copy where bootctl installs it; with GRUB it
+    is shim, or GRUB itself where the source's was (Linux Lite's and Sparky's
+    installer copies GRUB there, their shim in its own directory) or where
+    grub-install lacks shim or a signed GRUB (Kali, Arch)."""
+    name, sha = p.rsplit("/", 1)[1].lower(), (after.get(p) or {}).get("sha256")
+    m = re.match(r"(.+?)(x64|aa64|ia32)\.efi$", name)
+    if not m:   # BOOTX64.CSV
+        return sha in efi.get(name, ()) or ubuntu_csv(name[4:-4], after.get(p) or {}, efi)
+    kind, arch = m.groups()
+    if kind != "boot":
+        return sha in loader_bytes(kind, arch, efi)
+    there = {(x.group(3), e.get("sha256")) for q, e in before.items() for x in [ESP_LOADER.match(q)] if x and p.startswith(f"{x.group(1)}/EFI/")}
+    kinds = {k for k, _ in there}
+    if "grub" in kinds:
+        kinds.add("shim")
+        if ("grub", (before.get(p) or {}).get("sha256")) not in there and all(
+                any(n.startswith(f"{k}{arch}.") and "signed" in n for n in efi) for k in ("shim", "grub")):
+            kinds.remove("grub")
+    return any(sha in loader_bytes(k, arch, efi) for k in kinds)
+
+
+def selinux_type(e):
+    """The type in the SELinux label of the record E (fsmeta.py's hex), or None."""
+    try:
+        return bytes.fromhex((e.get("xattrs") or {}).get("security.selinux") or "").rstrip(b"\0").decode().split(":")[2]
+    except (IndexError, TypeError, ValueError):
+        return None
+
+
+def boot_stage_holds(kind, p, before, after, copies):
+    """Whether P, whose difference KIND a BOOT_STAGE rule excuses, is in the
+    restored record AFTER as the tool named there leaves it (script audit
+    issue 12); COPIES() is boot_copies(AFTER).  Its mode and owner no rule
+    excuses.  Asked of /boot and the ESPs only."""
+    if not re.match(r"(boot|efi)(/|$)", p):
+        return True
+    b, a = before.get(p) or {}, after.get(p) or {}
+    if kind == "selinux":
+        # setfiles gives the policy's type (never none, or unlabeled_t); a
+        # tool that wrote the file again, the source's type, another user.
+        t = selinux_type(a)
+        return t in ("boot_t", "system_map_t") or t not in (None, "unlabeled_t") and t == selinux_type(b)
+    if kind not in ("content", "extra", "missing"):
+        return True
+    if kind == "extra" and ((a.get("uid"), a.get("gid")) != (0, 0) or a.get("type") != "symlink" and a.get("mode", 0) & 0o022
+                            or selinux_type(after.get(p.rpartition("/")[0]) or {}) and selinux_type(a) in (None, "unlabeled_t")):
+        return False
+    if a.get("type") == "dir":
+        return True
+    name = re.sub(r"^boot/grub2?/", "", p)
+    if name == "grub-btrfs.cfg":
+        return "etc/grub.d/41_snapshots-btrfs" in after
+    if name == "install.sh":
+        return "boot/grub2/i386-pc" in before
+    if kind == "missing":
+        # A module or a translation the restored system's GRUB package has no
+        # more (its platform's others are there).
+        plat = name.split("/")[0] + "/"
+        return not GRUB_MADE.match(name) and name not in copies()[0] and (plat == "locale/" or any(n.startswith(plat) for n in copies()[0]))
+    if re.match(r"(fonts|locale|themes|" + GRUB_PLATFORM + r")/", name) and not GRUB_MADE.match(name):
+        return a.get("sha256") in copies()[0].get(name, ())
+    m = re.match(r"boot/efi/EFI/Pop_OS-[^/]+/(initrd\.img|vmlinuz)", p)
+    if m:
+        return any(e.get("sha256") == a.get("sha256") for q, e in after.items() if q.startswith(f"boot/{m.group(1)}-"))
+    if "nix/store" in before or "gnu/store" in before:   # (esp_stage's, with --drifted)
+        return a.get("size") == b.get("size") if not re.search(r"(?i)/EFI/BOOT/", p) else any(
+            e.get("sha256") == a.get("sha256") for q, e in after.items() if q != p and ESP_LOADER.match(q))
+    if re.search(r"/EFI/(?!Linux/)[^/]+/[^/]+\.(?i:efi|csv)$", p):
+        return loader_holds(p, before, after, copies()[1])
+    return True
+
+
 # A rEFInd source (PikaOS: EFI/refind, or "BOOTX64 mode"'s EFI/BOOT alone),
 # and what load must leave as the restore made it there.
 REFIND_SOURCE = r"(?i)^boot/(refind_linux\.conf|efi/EFI/[^/]+/refind(_x64\.efi|\.conf))$"
@@ -715,8 +881,8 @@ SOLUS_GLOBS = ((r"^boot/EFI/com\.solus-project/kernel-com\.solus-project\.[^/]+$
 # remakes only /boot/grub2/grub.cfg, then the NVRAM entry.  So every file in
 # EFI/opensuse (SUSE's signed shim, GRUB and MokManager, boot.csv) and in
 # the fallback EFI/boot must be byte for byte the source's: no ESP rule
-# excuses them.  The grub.cfg stub there is the one exception: like
-# /boot/grub2/grub.cfg it may change (BOOT_STAGE's rule for it).
+# excuses them.  The grub.cfg stub there changes only with --reformat
+# (REFORMAT_FILES).
 # EFI/opensuse's shim, GRUB and MokManager and EFI/boot/bootx64.efi must be
 # in the source's record.  (A transactional source, MicroOS, has its own
 # rules: TU_STAGE excuses nothing there.)
@@ -2805,6 +2971,77 @@ def dm_by_name(d):
     return d
 
 
+# A zvol's kernel name (zdN) or its partition's (zdNpM), bare or under /dev,
+# the whole of a string.
+ZD_NAME = re.compile(r"(/dev/)?(zd\d+)(?:p(\d+))?")
+# storage's records of a configuration file: their words are the file's, but
+# for the devices the dump found a line to name.
+CONF_FILES = ("fstab", "vfstab", "crypttab", "dmcrypt", "mdadm_conf")
+CONF_FOUND = ("resolves_to", "ambiguous")
+
+
+def zvol_names(d):
+    """{zdN: its dataset} of the dump's zvols (storage.disks), by udev's
+    /dev/zvol/DATASET link, as load finds them."""
+    out = {}
+    for x in (d.get("storage") or {}).get("disks") or []:
+        ds = next((v[len("/dev/zvol/"):] for v in x.get("links") or [] if isinstance(v, str) and v.startswith("/dev/zvol/")), None)
+        if ds and re.fullmatch(r"zd\d+", x.get("name") or ""):
+            out[x["name"]] = ds
+    return out
+
+
+def zvols_by_link(src, dst):
+    """A zvol's kernel number (zdN) is the order its pool's zvols came up in
+    at this import: it changes from one import of a pool to the next (R11-A,
+    2026-12-23: rpool/r11/thinafter was zd0 on the source, zd48 restored),
+    and load doesn't choose it.  So where the two dumps number their zvols
+    differently, a zvol is compared with the one of its dataset, by the
+    /dev/zvol/DATASET link: storage.disks has the zvols after the other
+    disks, first those both dumps have, in the order of their datasets, then
+    those only one has (each a DIFF); a zdN is called zvol:DATASET and
+    /dev/zdN /dev/zvol/DATASET wherever storage names it (a partition's
+    zdNpM: ...-partM; the words of CONF_FILES stay the file's), and its
+    device number is that name's.  Its by-diskseq link is main's to ignore,
+    as any disk's.  Which zvols there are, their sizes, block sizes and
+    contents, and what is on them, stay compared.  Changes SRC and DST; the
+    note, or None when their numbers agree or they share no zvol."""
+    ns, nd = zvol_names(src), zvol_names(dst)
+    both = set(ns.values()) & set(nd.values())
+    if ns == nd or not both:
+        return None
+    for d, names in ((src, ns), (dst, nd)):
+        def named(v):
+            m = ZD_NAME.fullmatch(v)
+            ds = names.get(m.group(2)) if m else None
+            if ds is None:
+                return v
+            return ("/dev/zvol/" if m.group(1) else "zvol:") + ds + (f"-part{m.group(3)}" if m.group(3) else "")
+
+        def walk(v, conf):
+            if isinstance(v, dict):
+                return {(k if conf else named(k)): walk(x, conf and k not in CONF_FOUND) for k, x in v.items()}
+            if isinstance(v, list):
+                return [walk(x, conf) for x in v]
+            return named(v) if isinstance(v, str) and not conf else v
+
+        def place(x):
+            ds = names.get(x.get("name"))
+            if ds in both:
+                return 1, ds
+            return (2, ds or x["name"]) if re.fullmatch(r"zd\d+", x.get("name") or "") else (0, "")
+
+        st = d["storage"]
+        st["disks"].sort(key=place)
+        for x in st["disks"]:
+            for y in [x] + (x.get("partitions") or []) if x.get("name") in names else []:
+                y["devno"] = f"<{named(y['name'])}'s>"
+        d["storage"] = {k: walk(x, k in CONF_FILES) for k, x in st.items()}
+    rs, rd = {v: k for k, v in ns.items()}, {v: k for k, v in nd.items()}
+    return ("zvols compared by their /dev/zvol links: their zdN differ ("
+            + ", ".join(f"{ds} {rs.get(ds, 'none')} -> {rd.get(ds, 'none')}" for ds in sorted(set(rs) | set(rd)) if rs.get(ds) != rd.get(ds)) + ")")
+
+
 def lvcreate_made(d):
     """The LVs load makes anew by lvcreate, which vgcfgrestore can't
     (docs/design/vanillaos.md, V3): each thin pool, its data and metadata
@@ -3126,7 +3363,7 @@ def root_alias_live(kind, p, before, after, diff, slots):
 
 
 def judge_fs(fsmeta_py, src_path, dst_path, no_atime=False, new_uuids=False, reforms=(), swaps=(), th_booted=False, th_grow=False, th_arch="x86_64", kdelinux=None,
-             gnomeos=False, eos_dump=(False, ()), sos_origins=None):
+             gnomeos=False, eos_dump=(False, ()), sos_origins=None, drifted=False):
     import importlib.util
     spec = importlib.util.spec_from_file_location("fsmeta", fsmeta_py)
     fsmeta = importlib.util.module_from_spec(spec)
@@ -3288,9 +3525,17 @@ def judge_fs(fsmeta_py, src_path, dst_path, no_atime=False, new_uuids=False, ref
             or (gos and re.search(GNOMEOS_KEPT, q) and not (renamed and q == "boot/EFI/Linux" and kind in GNOMEOS_RENAMED[1])) \
             or (mageia and ((re.search(MAGEIA_KEPT, q) and q not in renewed) or (q == MAGEIA_GRUBENV and kind in MAGEIA_GRUBENV_HELD)))
 
+    # (The loaders load keeps: no rule for the ESP they are on.)
+    boot_stage = BOOT_STAGE + ([] if refind or anduin or abroot or solus or opensuse or elilo else esp_stage(before, drifted))
+    made = functools.lru_cache(None)(lambda: boot_copies(after))
+
     def stage_why(kind, q):
-        return next((w for r, kinds, w in own_stage + (TU_STAGE if tu else SNAPCORE_STAGE if snapcore else DEEPIN_STAGE if deepin else [] if own_only else BOOT_STAGE)
-                     if kind in kinds and re.search(r, q)), None)
+        why = next((w for r, kinds, w in own_stage + (TU_STAGE if tu else SNAPCORE_STAGE if snapcore else DEEPIN_STAGE if deepin else [])
+                    if kind in kinds and re.search(r, q)), None)
+        if why or tu or snapcore or deepin or own_only:
+            return why
+        why = next((w for r, kinds, w in boot_stage if kind in kinds and re.search(r, q)), None)
+        return why if why and boot_stage_holds(kind, q, before, after, made) else None
     alias_slots = set() if tu else root_alias_slots(before, after)
     for kind, paths in diff.items():
         for p in paths:
@@ -3303,7 +3548,7 @@ def judge_fs(fsmeta_py, src_path, dst_path, no_atime=False, new_uuids=False, ref
                 # Load's cp and touch -r of the remade initrd; its bytes are judged above.
                 why = "load copies the remade /boot/initrd.gz over the ESP's (as eliloconfig does)" if kind in ("content", "mtime", "atime") else None
             elif not why and not kept:
-                why = next((w for r, kinds, w in (TU_STAGE if tu else SNAPCORE_STAGE if snapcore else DEEPIN_STAGE if deepin else [] if own_only else BOOT_STAGE) if kind in kinds and re.search(r, p)), None)
+                why = stage_why(kind, p)
             if not why and not kept and not tu:
                 # The booted root seen again through its snapper slot
                 # (openSUSE's / is the subvolume .snapshots/N/snapshot, and
@@ -4601,7 +4846,8 @@ def reformat_expect(src, dst, reforms):
 # The fs form's --reformat: what load's rewrite of the restored system
 # writes (rewrite.rs's files), whatever the type.
 REFORMAT_FILES = (r"^etc/(fstab|kernel/cmdline|cmdline\.d/[^/]+|default/grub|default/limine|mkinitcpio\.conf|mkinitcpio\.conf\.d/[^/]+|systemd/system/[^/]+\.mount)$",
-                  r"^(boot/|efi/|boot/efi/)?(loader/entries/[^/]+\.conf|limine\.conf|EFI/[^/]+/limine\.conf|refind_linux\.conf|EFI/[^/]+/refind\.conf)$")
+                  r"^(boot/|efi/|boot/efi/)?(loader/entries/[^/]+\.conf|limine\.conf|EFI/[^/]+/limine\.conf|refind_linux\.conf|EFI/[^/]+/refind\.conf"
+                  r"|grub2?/grubenv|EFI/[^/]+/(grubenv|grub\.cfg))$")
 # btrfs's inode flags no other type keeps: no-copy-on-write (C), compress (c), no-compress.
 BTRFS_ONLY_FLAGS = 0x00800000 | 0x4 | 0x400
 # A snapper snapshot (and the root's own alias among them): left out of a
@@ -5221,6 +5467,63 @@ def judge_qubes_check(src_path, dst_path):
     sys.exit(1 if bad else 0)
 
 
+def cmdline_newline(src, dst):
+    """bko-holt before 6b752c0d kept /proc/cmdline's trailing newline: on
+    boot.cmdline.words's last word, the storage value picked from it
+    (resume_offset "N\\n") and boot.ostree.karg.  Trailing blanks under
+    boot.cmdline and boot.ostree are dropped on both sides.  What the
+    newline hid is filled in from the other side, only where it agrees: a
+    bare last word (`ro\\n`) older holt couldn't pick into storage, when the
+    other side's words have it and its storage holds it as ""; and an
+    ostree= karg older holt couldn't resolve (stateroot, booted_deployment
+    and that deployment's booted null or false), when the other side's
+    karg is the same.  The note, or None when neither dump had a newline."""
+    def rstrip(v):
+        if isinstance(v, str):
+            return v.rstrip()
+        if isinstance(v, list):
+            return [rstrip(x) for x in v]
+        if isinstance(v, dict):
+            return {k: rstrip(x) for k, x in v.items()}
+        return v
+    old = {}
+    for side, d in (("source", src), ("restored", dst)):
+        boot = d.get("boot")
+        for k in ("cmdline", "ostree") if isinstance(boot, dict) else ():
+            new = rstrip(boot.get(k))
+            if new != boot.get(k):
+                old[side, k] = boot[k]
+                boot[k] = new
+    if not old:
+        return None
+    filled = []
+    for (side, k), was in old.items():
+        mine, theirs = (src, dst) if side == "source" else (dst, src)
+        me, them = mine["boot"][k], (theirs.get("boot") or {}).get(k)
+        if not (isinstance(me, dict) and isinstance(them, dict)):
+            continue
+        if k == "cmdline":
+            words = was.get("words")
+            last = words[-1] if isinstance(words, list) and words and isinstance(words[-1], str) else ""
+            st, ts = me.get("storage"), them.get("storage")
+            w = last.rstrip()
+            if (w and w != last and "=" not in w and isinstance(st, dict) and w not in st
+                    and isinstance(ts, dict) and ts.get(w) == "" and w in (them.get("words") or [])):
+                st[w] = ""
+                filled.append(f"{side} boot.cmdline.storage.{w}")
+        elif (isinstance(was.get("karg"), str) and was["karg"] != me.get("karg") and me.get("karg") == them.get("karg")
+              and me.get("stateroot") is None and me.get("booted_deployment") is None
+              and them.get("stateroot") is not None and them.get("booted_deployment") is not None):
+            me["stateroot"], me["booted_deployment"] = them["stateroot"], them["booted_deployment"]
+            for dep in me.get("deployments") or []:
+                if isinstance(dep, dict) and dep.get("path") == them["booted_deployment"] and dep.get("booted") is False:
+                    dep["booted"] = True
+            filled.append(f"{side} boot.ostree's booted deployment")
+    return ("/proc/cmdline's trailing newline (older bko-holt's dump) dropped from the "
+            + " and ".join(sorted({f"{side} boot.{k}" for side, k in old}))
+            + (f"; filled in from the other dump: {', '.join(filled)}" if filled else ""))
+
+
 def main():
     if sys.argv[1] == "esp":
         judge_esp(sys.argv[2])
@@ -5251,7 +5554,7 @@ def main():
                  reforms=reformat_args(rest), swaps=swap_files_of(swaps_dump),
                  th_booted="--tinyhat-booted" in rest, th_grow="--tinyhat-grow" in rest, th_arch=tinyhat_arch(th_dump),
                  kdelinux=rest[rest.index("--kdelinux") + 1] if "--kdelinux" in rest[:-1] else None,
-                 gnomeos="--gnomeos" in rest, eos_dump=easyos_dump(eos_dump),
+                 gnomeos="--gnomeos" in rest, eos_dump=easyos_dump(eos_dump), drifted="--drifted" in rest,
                  sos_origins=tuple(load_json(p) for p in rest[rest.index("--steamos-origins") + 1:][:2]) if "--steamos-origins" in rest[:-2] else None)
     grow, fit, pct, plan_only = 0, None, None, None
     flags = set()
@@ -5303,11 +5606,18 @@ def main():
     src = btrfs_by_path(md_by_name(illumos_normalise(load_json(sys.argv[1]))))
     dst = btrfs_by_path(md_by_name(illumos_normalise(load_json(sys.argv[2]))))
     illumos_clones(src, dst)
+    nl = cmdline_newline(src, dst)
+    if nl:
+        print(nl)
     # The same device-mapper devices numbered in another order: by name.
     ns, nd = dm_names(src), dm_names(dst)
     if ns != nd and sorted(ns.values()) == sorted(nd.values()):
         src, dst = dm_by_name(src), dm_by_name(dst)
         print(f"device-mapper devices compared by name: their dm-N differ ({', '.join(f'{v} {k}' for k, v in sorted(ns.items()) if nd.get(k) != v)} on the source)")
+    # The same zvols numbered in another order: by their datasets.
+    zv = zvols_by_link(src, dst)
+    if zv:
+        print(zv)
     tu_bad, tu_notes = transactional_judge(src, dst)
     so_bad, so_notes = steamos_dump_judge(src, dst, preboot, disk)
     rf_bad, rf_notes = reformat_expect(src, dst, reforms) if reforms else ([], [])
@@ -5393,6 +5703,7 @@ def main():
 # t2-only-end
     port_moves = set()
     geli = geli_records(src)
+    luks_kept = {h.get("device") for h in ((src.get("storage") or {}).get("luks_headers") or []) if isinstance(h, dict)}
     for k in sorted(set(a) | set(b)):
         if a.get(k, "<absent>") == b.get(k, "<absent>"):
             continue
@@ -5402,6 +5713,13 @@ def main():
         if not why and luks_at:
             why = luks_defaults_why(k, luks_at)
 # t2-only-end
+        # A LUKS header's format_id (probe/luks.rs: a hash of the salt
+        # luksFormat wrote once) names the luksFormat that made it: load's
+        # makes another, so it is compared only for a header the source's
+        # dump kept (storage.luks_headers), which load puts back as it was.
+        fid = k[: -len(".content.format_id")] + ".name" if k.endswith(".content.format_id") else None
+        if not why and fid in a and a[fid] not in luks_kept:
+            why = "which luksFormat made a LUKS header (a hash of its salt, probe/luks.rs): load's luksFormat makes another; a header the dump kept comes back with the source's (compared)"
         # GELI's provsize is its consumer's size: it may differ where the
         # partition's own size does, which is compared (or allowed) itself.
         gh = next((h for h, r in geli if k in (r + ".provsize", r + ".provsize_bytes")), None)

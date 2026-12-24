@@ -280,6 +280,13 @@ class StandIn(BbCase):
             if op.startswith("restore") and fault != "eio":
                 self.assertIn("rerestore", obs)
 
+    def test_a_tool_that_ends_just_before_its_kill(self):
+        """No group left to kill, as on a busy Mac now and then (2026-12-23): not fired, its own exit."""
+        for err in (PermissionError, ProcessLookupError):
+            with mock.patch.object(BF.os, "killpg", side_effect=err):
+                r = self.env("ends").run("restic", ["version"], kill_at=0)
+            self.assertEqual((r["rc"], r["fired"]), (0, False), r["out"])
+
 
 class HostJob(BbCase):
     def job(self, target="bb.kill", **params):

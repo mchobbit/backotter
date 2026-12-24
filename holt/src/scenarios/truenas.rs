@@ -333,7 +333,7 @@ pub(super) fn truenas(mirror: bool) -> (Tree, FakeRunner) {
     // keystatus origin compression ... (report::zfs_tools_json).
     let fs = |name: &str, mp: &str, canmount: &str, mounted: &str, origin: &str| {
         format!(
-            "{name}\tfilesystem\t900\t2000\t96\t{mp}\t{canmount}\t{mounted}\toff\t-\tnone\tnone\t-\t{origin}\ton\t131072\t-\t-\toff\tsa\tauto\tformD\ton\tsensitive\ton\ton\t1\t-\n"
+            "{name}\tfilesystem\t900\t2000\t96\t{mp}\t{canmount}\t{mounted}\toff\t-\tnone\tnone\t-\t{origin}\ton\t131072\t-\t-\toff\tsa\tauto\tformD\ton\tsensitive\ton\ton\t1\n"
         )
     };
     let mut list = fs("boot-pool", "none", "off", "no", "-")
@@ -409,10 +409,10 @@ pub(super) fn truenas(mirror: bool) -> (Tree, FakeRunner) {
             &format!("size\t31138512896\t-\nashift\t12\tlocal\ncachefile\tnone\tlocal\ncompatibility\tgrub2\tlocal\nbootfs\tboot-pool/ROOT/{active}\tlocal\nfree\t1\t-\nfeature@async_destroy\tenabled\tlocal\nfeature@lz4_compress\tactive\tlocal\n"),
         )
         .with(
-            "zfs list -H -p -t filesystem,volume -o name,type,used,available,referenced,mountpoint,canmount,mounted,encryption,encryptionroot,keyformat,keylocation,keystatus,origin,compression,recordsize,volsize,volblocksize,acltype,xattr,dnodesize,normalization,utf8only,casesensitivity,atime,relatime,copies,com.sun:auto-snapshot",
+            "zfs list -H -p -t filesystem,volume -o name,type,used,available,referenced,mountpoint,canmount,mounted,encryption,encryptionroot,keyformat,keylocation,keystatus,origin,compression,recordsize,volsize,volblocksize,acltype,xattr,dnodesize,normalization,utf8only,casesensitivity,atime,relatime,copies",
             &list,
         )
-        .with("zfs get -H -p -t filesystem,volume -s local,received -o name,property,value,source all", &props)
+        .with_zfs_props(&props)
         .with("zpool status -j --json-int -P boot-pool", &status_of("boot-pool", vdevs));
     if mirror {
         runner = runner
@@ -1161,6 +1161,11 @@ fn truenas_bootfs_and_targets() {
         .filter_map(Value::as_str)
         .collect();
     assert!(w.iter().any(|x| x.starts_with("ZFS pool boot-pool: its bootfs is boot-pool/ROOT/25.10.7, but the booted boot environment is boot-pool/ROOT/25.10.8")), "{w:?}");
+    let r = arr(&v, &["restore_refused"]);
+    assert!(
+        r.len() == 1 && s(&r[0], &["text"]).starts_with("ZFS pool boot-pool: its bootfs is"),
+        "{r:?}"
+    );
     assert!(
         !arr(&v, &["storage", "backup_sources"])
             .iter()

@@ -12,11 +12,14 @@
 use super::Content;
 use crate::bytes::{ByteSource, hex, le16, le32, le64, sub, uuid};
 use crate::json::Obj;
+use std::collections::BTreeSet;
 
 const MAGIC: u32 = 0xa92b_4efc;
 /// What the kernel and mdadm read of a member's superblock, whole or not at
 /// all: a 1.x one's roles end here at the latest, a 0.90 one is this long.
 const SB_SIZE: usize = 4096;
+/// The most devices an array has: the roles a 1.x superblock has room for.
+pub const MAX_DISKS: u32 = 1920;
 
 pub fn level_name(level: i32) -> String {
     match level {
@@ -47,6 +50,15 @@ fn locations(size: u64) -> Vec<(&'static str, u64)> {
 }
 
 pub fn probe(src: &dyn ByteSource) -> Option<Content> {
+    let (version, b) = superblock(src)?;
+    Some(match version {
+        "0.90" => v090(&b),
+        _ => v1(&b, version),
+    })
+}
+
+/// The member's superblock, and its version.
+fn superblock(src: &dyn ByteSource) -> Option<(&'static str, Vec<u8>)> {
     let size = src.size();
     for (version, off) in locations(size) {
         // One the device's end cuts short is no member's: its missing fields
@@ -61,8 +73,10 @@ pub fn probe(src: &dyn ByteSource) -> Option<Content> {
             continue;
         }
         if version == "0.90" {
-            if le32(&b, 4) == 0 {
-                return Some(v090(&b));
+            // (One for more than there is before it is the disk's whose last
+            // partition this is; blkid has it so too.)
+            if le32(&b, 4) == 0 && size_090(&b) <= off {
+                return Some((version, b));
             }
             continue;
         }
@@ -72,16 +86,187 @@ pub fn probe(src: &dyn ByteSource) -> Option<Content> {
         if le32(&b, 4) != 1 || le64(&b, 144).checked_mul(512) != Some(off) {
             continue;
         }
-        return Some(v1(&b, version));
+        return Some((version, b));
     }
     None
+}
+
+/// What the md superblock of a whole disk says of its array, a RAID1 whose
+/// data starts where the disk does.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Member {
+    version: &'static str,
+    /// As mdadm writes it.
+    pub uuid: String,
+    /// "homehost:name"; one of metadata 0.90 has none.
+    name: Option<String>,
+    level: u32,
+    created: u64,
+    /// When it was last written, in seconds since 1970.
+    pub updated: u64,
+    /// Where the array's data starts on the disk, in sectors.
+    start: u64,
+}
+
+/// The md superblock of SRC, a whole disk with sectors of SS bytes, if it is
+/// such an array's.  None for one whose checksum is wrong, which the kernel
+/// doesn't take, and for the last partition's own, which with metadata 0.90 is
+/// where the disk's would be, but for no more than that has room for.  Of
+/// several, the newest array's, as mdadm takes it.
+pub fn member(src: &dyn ByteSource, ss: u64) -> Option<Member> {
+    let table = crate::parttable::read_table(src, ss);
+    let parts = table.map(|t| t.extents()).unwrap_or_default();
+    (locations(src.size()).into_iter())
+        .filter_map(|(version, at)| {
+            let b = src.read_exact_at(at, SB_SIZE)?;
+            if le32(&b, 0) != MAGIC {
+                return None;
+            }
+            if version != "0.90" {
+                let own = le32(&b, 4) == 1 && le64(&b, 144).checked_mul(512) == Some(at);
+                let whole = crate::mdsb::csum(&b) == Some(le32(&b, crate::mdsb::CSUM));
+                return (own && whole).then(|| Member {
+                    version,
+                    uuid: mdadm_uuid(sub(&b, 16, 16)),
+                    name: crate::bytes::label(sub(&b, 32, 32)),
+                    level: le32(&b, 72),
+                    created: le64(&b, 64) & 0xff_ffff_ffff,
+                    updated: le64(&b, 192) & 0xff_ffff_ffff,
+                    start: le64(&b, 128),
+                });
+            }
+            let last = |(_, start, n): &(u32, u64, u64)| {
+                let at = at.checked_sub(start.saturating_mul(ss));
+                let places = locations(n.saturating_mul(ss));
+                let own = |o: u64| Some(o) == at && size_090(&b) <= o;
+                places.iter().any(|(v, o)| *v == version && own(*o))
+            };
+            let own = le32(&b, 4) == 0 && !parts.iter().any(last);
+            (own && whole_090(&b)).then(|| Member {
+                version,
+                uuid: uuid_090(&b),
+                name: None,
+                level: le32(&b, 28),
+                created: u64::from(le32(&b, 24)),
+                updated: u64::from(le32(&b, 128)),
+                start: 0,
+            })
+        })
+        .max_by_key(|m| m.created)
+        .filter(|m| m.level == 1 && m.start == 0)
+}
+
+/// Whether the 0.90 superblock B has the checksum the kernel wants
+/// (`calc_sb_csum`, `md_csum_fold`): of its words, that field as zero, the
+/// carry folded in, and compared as 16 bits.
+fn whole_090(b: &[u8]) -> bool {
+    let fold = |n: u32| {
+        let n = (n & 0xffff).saturating_add(n >> 16);
+        (n & 0xffff).saturating_add(n >> 16)
+    };
+    let has = le32(b, 152);
+    let words: u64 = b.chunks_exact(4).map(|w| u64::from(le32(w, 0))).sum();
+    let sum = words.saturating_sub(u64::from(has));
+    let (low, carry) = (le32(&sum.to_le_bytes(), 0), le32(&sum.to_le_bytes(), 4));
+    fold(low.wrapping_add(carry)) == fold(has)
+}
+
+impl Member {
+    /// The array, for people.
+    pub fn array(&self) -> String {
+        let name = self.name.as_ref().map(|n| format!(" {n}"));
+        format!(
+            "md array{}, metadata {}, UUID {}",
+            name.unwrap_or_default(),
+            self.version,
+            self.uuid
+        )
+    }
+}
+
+/// The feature bits of a member that is rebuilt up to somewhere, reshaped,
+/// has bad blocks, replaces another or gets another data offset.
+const BUSY: u32 = 2 | 4 | 8 | 16 | 32 | 64 | 128;
+
+/// What a member's superblock says of its array as it was last written, for
+/// `State::agree`.
+#[derive(Debug, Clone, PartialEq)]
+pub(crate) struct State {
+    /// Counted up with each change the members were told of: one that
+    /// dropped out stays behind.
+    events: u64,
+    /// Stopped with nothing left to do (no resync, rebuild or reshape), and
+    /// this member has no bad blocks.
+    clean: bool,
+    /// Its number in the array, and the place each number has there: None a
+    /// spare's, a journal's, or one that is gone's.
+    number: usize,
+    places: Vec<Option<usize>>,
+}
+
+pub(crate) fn state(src: &dyn ByteSource) -> Option<State> {
+    let (version, b) = superblock(src)?;
+    if version == "0.90" {
+        // Each device: number, major, minor, place, state (faulty 1, active
+        // 2, in sync 4, removed 8).  This one's is there again at the end.
+        let device = |at: usize| {
+            (
+                le32(&b, at) as usize,
+                le32(&b, at + 12) as usize,
+                le32(&b, at + 16),
+            )
+        };
+        let place = |n: usize| {
+            let (_, place, state) = device(512 + 128 * n);
+            (state & 15 == 6).then_some(place)
+        };
+        return Some(State {
+            events: le64(&b, 156),
+            // (A minor version of 91: it is being reshaped.)
+            clean: le32(&b, 132) & 1 != 0 && le32(&b, 8) == 90,
+            number: device(3968).0,
+            places: (0..27).map(place).collect(),
+        });
+    }
+    let place = |n: usize| Some(le16(&b, 256 + 2 * n).into()).filter(|x| *x < 0xff00);
+    Some(State {
+        events: le64(&b, 200),
+        clean: le64(&b, 208) == u64::MAX && le32(&b, 8) & BUSY == 0,
+        number: le32(&b, 160) as usize,
+        places: (0..le32(&b, 220).min(1920) as usize).map(place).collect(),
+    })
+}
+
+impl State {
+    /// Its place in the array, by its own superblock.
+    pub(crate) fn place(&self) -> Option<usize> {
+        self.places.get(self.number).copied().flatten()
+    }
+
+    /// Whether ALL, an array's members, hold the same as it: none missed
+    /// what was written to the others, and each has all of them, and nobody
+    /// else, in their places.
+    pub(crate) fn agree(all: &[&State]) -> bool {
+        let Some(one) = all.first() else { return false };
+        let numbers: BTreeSet<usize> = all.iter().map(|m| m.number).collect();
+        let in_place = all.iter().filter(|m| m.place().is_some()).count();
+        numbers.len() == all.len()
+            && all.iter().all(|m| {
+                let there = m.places.iter().flatten().count();
+                let place = |n: usize| m.places.get(n).copied().flatten();
+                m.clean
+                    && m.events == one.events
+                    && there == in_place
+                    && all.iter().all(|x| place(x.number) == x.place())
+            })
+    }
 }
 
 fn v1(b: &[u8], version: &str) -> Content {
     let level = le32(b, 72) as i32;
     let dev_number = le32(b, 160);
     let max_dev = le32(b, 220);
-    let role = if dev_number < max_dev.min(1920) {
+    let role = if dev_number < max_dev.min(MAX_DISKS) {
         Some(le16(b, 256 + 2 * dev_number as usize))
     } else {
         None
@@ -135,6 +320,22 @@ fn v1(b: &[u8], version: &str) -> Content {
     }
 }
 
+/// How much of each disk the array of the 0.90 superblock B takes.
+fn size_090(b: &[u8]) -> u64 {
+    u64::from(le32(b, 32)).saturating_mul(1024)
+}
+
+/// The UUID in the 0.90 superblock B, as mdadm writes it.
+fn uuid_090(b: &[u8]) -> String {
+    format!(
+        "{:08x}:{:08x}:{:08x}:{:08x}",
+        le32(b, 20),
+        le32(b, 52),
+        le32(b, 56),
+        le32(b, 60)
+    )
+}
+
 fn v090(b: &[u8]) -> Content {
     let mut raw = Vec::with_capacity(16);
     raw.extend_from_slice(sub(b, 20, 4));
@@ -147,16 +348,7 @@ fn v090(b: &[u8]) -> Content {
         .set("md_minor", le32(b, 44))
         .set("layout", le32(b, 256))
         .set("chunk_size", le32(b, 260))
-        .set(
-            "mdadm_uuid",
-            format!(
-                "{:08x}:{:08x}:{:08x}:{:08x}",
-                le32(b, 20),
-                le32(b, 52),
-                le32(b, 56),
-                le32(b, 60)
-            ),
-        )
+        .set("mdadm_uuid", uuid_090(b))
         .set("creation_time", le32(b, 24))
         .set("update_time", le32(b, 128));
     Content {
@@ -200,10 +392,83 @@ pub mod sample {
         b[160..164].copy_from_slice(&dev_number.to_le_bytes());
         b[168] = 0x99;
         b[200..208].copy_from_slice(&17u64.to_le_bytes());
+        b[208..216].fill(0xff); // no resync due
         b[220..224].copy_from_slice(&2u32.to_le_bytes());
+        b[256..260].fill(0xff); // spares
         let r = 256 + 2 * dev_number as usize;
         b[r..r + 2].copy_from_slice(&role.to_le_bytes());
         img
+    }
+
+    /// When `disk`'s superblock was last written: 2026-11-04T21:44:05Z.
+    pub const UPDATED: u32 = 1_793_828_645;
+
+    /// A blank disk of `sectors` sectors but for a member superblock of
+    /// metadata `version` (1.0, 1.2 or 0.90): of a `level` array that takes
+    /// `component` sectors of each disk.
+    #[allow(clippy::cast_possible_truncation, clippy::cast_sign_loss)]
+    pub fn disk(version: &str, sectors: usize, level: i32, component: u64) -> Vec<u8> {
+        let size = sectors * 512;
+        if version == "0.90" {
+            let mut img = vec![0u8; size];
+            edit(&mut img, version, |sb| {
+                for (i, v) in [
+                    (0, super::MAGIC),
+                    (20, 0x3031_3233),
+                    (28, level as u32),
+                    (32, (component / 2) as u32),
+                    (128, UPDATED),
+                ] {
+                    sb[i..][..4].copy_from_slice(&v.to_le_bytes());
+                }
+            });
+            return img;
+        }
+        let mut img = v1(size, place(version, size), "host:0", level, 0, 0);
+        edit(&mut img, version, |sb| {
+            sb[80..88].copy_from_slice(&component.to_le_bytes());
+            if version == "1.0" {
+                sb[128..136].fill(0);
+            }
+            sb[192..196].copy_from_slice(&UPDATED.to_le_bytes());
+        });
+        img
+    }
+
+    #[allow(clippy::cast_possible_truncation)]
+    fn place(version: &str, size: usize) -> usize {
+        let places = super::locations(size as u64);
+        let own = places.iter().find(|l| l.0 == version);
+        own.map_or(0, |l| l.1 as usize)
+    }
+
+    /// `change` made to `disk`'s superblock, and its checksum right again.
+    #[allow(clippy::arithmetic_side_effects, clippy::cast_possible_truncation)]
+    pub fn edit(img: &mut [u8], version: &str, change: impl FnOnce(&mut [u8])) {
+        let off = place(version, img.len());
+        let sb = &mut img[off..][..4096];
+        change(sb);
+        if version == "0.90" {
+            sb[152..156].fill(0);
+            let words = sb.chunks_exact(4).map(|w| u64::from(super::le32(w, 0)));
+            let sum: u64 = words.sum();
+            let sum = (sum as u32).wrapping_add((sum >> 32) as u32);
+            sb[152..156].copy_from_slice(&sum.to_le_bytes());
+        } else {
+            let sum = crate::mdsb::csum(sb).unwrap_or_default();
+            sb[crate::mdsb::CSUM..][..4].copy_from_slice(&sum.to_le_bytes());
+        }
+    }
+
+    /// The same, of the array whose devices have the roles ROLES, told of
+    /// EVENTS changes.
+    pub fn v1_of(img: &mut [u8], off: usize, events: u64, roles: &[u16]) {
+        let b = &mut img[off..off + 4096];
+        b[200..208].copy_from_slice(&events.to_le_bytes());
+        b[220..224].copy_from_slice(&(roles.len() as u32).to_le_bytes());
+        for (r, role) in b[256..].chunks_mut(2).zip(roles) {
+            r.copy_from_slice(&role.to_le_bytes());
+        }
     }
 }
 
@@ -349,7 +614,7 @@ mod tests {
         b[52..56].copy_from_slice(&0x0506_0708u32.to_le_bytes());
         b[256..260].copy_from_slice(&2u32.to_le_bytes());
         b[260..264].copy_from_slice(&65536u32.to_le_bytes());
-        let c = probe(&MemSource(img)).unwrap();
+        let c = probe(&MemSource(img.clone())).unwrap();
         assert_eq!(c.version.as_deref(), Some("0.90"));
         assert_eq!(
             c.uuid.as_deref(),
@@ -366,6 +631,149 @@ mod tests {
             Some(960 * 1024)
         );
         assert_eq!(d.get("chunk_size").and_then(Value::as_u64), Some(65536));
+        // For more than there is: the disk's, not its last partition's (QA 25).
+        img[off + 32] += 1;
+        assert!(probe(&MemSource(img)).is_none());
+    }
+
+    /// QA 25: until its array runs, a whole disk of a RAID1 whose data starts
+    /// where the disk does shows the partitions that are inside.
+    #[test]
+    fn a_member_is_of_a_raid1_that_starts_where_the_disk_does() {
+        const N: usize = 16384;
+        let of = |img: &[u8]| member(&MemSource(img.to_vec()), 512);
+        // An MBR's partition from sector 2048 to the disk's end.
+        let to_the_end = |mut img: Vec<u8>| {
+            crate::parttable::build::mbr_entry(&mut img[..512], 0, 0, 0x83, 2048, 14336);
+            img
+        };
+        for (version, at, sum, array) in [
+            (
+                "1.0",
+                N - 16,
+                217,
+                "md array host:0, metadata 1.0, UUID 30313233:34353637:38393a3b:3c3d3e3f",
+            ),
+            (
+                "0.90",
+                N - 128,
+                153,
+                "md array, metadata 0.90, UUID 30313233:00000000:00000000:00000000",
+            ),
+        ] {
+            let disk = sample::disk(version, N, 1, 16128);
+            let m = of(&disk).unwrap();
+            assert_eq!(m.array(), array);
+            assert_eq!(m.updated, u64::from(sample::UPDATED));
+            assert_eq!(of(&to_the_end(disk.clone())), Some(m), "{version}");
+            assert_eq!(of(&sample::disk(version, N, 5, 16128)), None, "{version}");
+            // A superblock that isn't whole: in what it says, or in its sum.
+            for byte in [40, sum] {
+                let mut bad = disk.clone();
+                bad[at * 512 + byte] ^= 2;
+                assert_eq!(of(&bad), None, "{version} {byte}");
+            }
+        }
+        assert_eq!(of(&sample::disk("1.2", N, 1, 14080)), None);
+        assert_eq!(of(&vec![0; N * 512]), None);
+        // The last partition's own 0.90 superblock is where the disk's is.
+        let last = to_the_end(sample::disk("0.90", N, 1, 14208));
+        assert_eq!(of(&last), None);
+        // Of two superblocks, the one of the array that was made last.
+        for (made, last) in [(1, "1.0"), (3, "0.90")] {
+            let mut both = sample::disk("1.0", N, 1, 16128);
+            let at = (N - 128) * 512;
+            both[at..][..4096].copy_from_slice(&sample::disk("0.90", N, 1, 16128)[at..][..4096]);
+            sample::edit(&mut both, "0.90", |sb| sb[24] = made);
+            sample::edit(&mut both, "1.0", |sb| sb[64] = 2);
+            assert_eq!(of(&both).unwrap().version, last);
+        }
+    }
+
+    /// The members of an array agree when it was stopped with all of them in
+    /// it, and not once one of them missed something, or something was still
+    /// to do.
+    #[test]
+    fn members_that_agree() {
+        const GONE: u16 = 0xfffe;
+        const SPARE: u16 = 0xffff;
+        let one = |number: u32, events, roles: &[u16], change: &dyn Fn(&mut [u8])| {
+            let mut img = sample::v1(1 << 16, 4096, "x", 1, number.min(1), 0);
+            img[4096 + 160..4096 + 164].copy_from_slice(&number.to_le_bytes());
+            sample::v1_of(&mut img, 4096, events, roles);
+            change(&mut img[4096..]);
+            state(&MemSource(img)).unwrap()
+        };
+        let as_is: &dyn Fn(&mut [u8]) = &|_| {};
+        let agree = |all: &[State]| State::agree(&all.iter().collect::<Vec<_>>());
+        let first = || one(0, 4711, &[0, 1], as_is);
+        assert_eq!(first().place(), Some(0));
+        assert!(agree(&[first(), one(1, 4711, &[0, 1], as_is)]));
+        for (what, second) in [
+            ("stale", one(1, 17, &[0, 1], as_is)),
+            ("ran alone too", one(1, 4711, &[GONE, 1], as_is)),
+            ("a spare", one(1, 4711, &[0, SPARE], as_is)),
+            (
+                "being resynced",
+                one(1, 4711, &[0, 1], &|b| b[208..216].fill(0)),
+            ),
+            ("being rebuilt", one(1, 4711, &[0, 1], &|b| b[8] |= 2)),
+            ("with bad blocks", one(1, 4711, &[0, 1], &|b| b[8] |= 8)),
+            ("the same member", first()),
+        ] {
+            assert!(!agree(&[first(), second.clone()]), "{what}");
+            assert!(!agree(&[second, first()]), "{what}, the other way round");
+        }
+        assert!(!agree(&[first()]) && !agree(&[]));
+        assert!(agree(&[one(0, 4711, &[0], as_is)]));
+        // The other is gone from the one that ran on alone.
+        assert!(!agree(&[
+            one(0, 4711, &[0, GONE], as_is),
+            one(1, 4711, &[0, 1], as_is)
+        ]));
+        // One that came back has a number of its own; a spare has no place.
+        let back = [0, GONE, 1, SPARE];
+        let all = [0, 2, 3].map(|n| one(n, 9, &back, as_is));
+        assert!(agree(&all));
+        assert_eq!(all.each_ref().map(State::place), [Some(0), Some(1), None]);
+        assert!(!agree(&[one(0, 9, &back, as_is), one(3, 9, &back, as_is)]));
+    }
+
+    /// The same of a 0.90 member, whose devices have their state beside them.
+    #[test]
+    fn v090_members_that_agree() {
+        const SYNC: u32 = 6;
+        let one = |me: usize, minor: u32, clean: u32, events: u64, states: [u32; 2]| {
+            let size = 1 << 20;
+            let off = size - 128 * 512;
+            let mut img = vec![0u8; size];
+            let b = &mut img[off..off + 4096];
+            let mut put = |at: usize, x: u32| b[at..at + 4].copy_from_slice(&x.to_le_bytes());
+            put(0, MAGIC);
+            put(8, minor);
+            put(132, clean);
+            put(156, events as u32);
+            for (at, n) in [(512, 0), (640, 1), (3968, me)] {
+                for (i, x) in [(0, n as u32), (12, n as u32), (16, states[n])] {
+                    put(at + i, x);
+                }
+            }
+            state(&MemSource(img)).unwrap()
+        };
+        let agree = |a: State, b: State| State::agree(&[&a, &b]);
+        let whole = |me| one(me, 90, 1, 8, [SYNC; 2]);
+        assert_eq!((whole(1).place(), whole(0).events), (Some(1), 8));
+        assert!(agree(whole(0), whole(1)));
+        for (what, second) in [
+            ("stale", one(1, 90, 1, 6, [SYNC; 2])),
+            ("not clean", one(1, 90, 0, 8, [SYNC; 2])),
+            ("reshaping", one(1, 91, 1, 8, [SYNC; 2])),
+            ("the other faulty", one(1, 90, 1, 8, [1, SYNC])),
+            ("not in sync", one(1, 90, 1, 8, [SYNC, 0])),
+            ("the same member", whole(0)),
+        ] {
+            assert!(!agree(whole(0), second), "{what}");
+        }
     }
 
     #[test]

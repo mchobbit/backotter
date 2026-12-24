@@ -66,7 +66,7 @@ each host. vm-update, vm-lib and SticTest1 already type it from there.
 On the guest (15.1-RELEASE-p6, booted on Chopin on a throwaway snapshot with
 the passphrase typed by console-boot.py, 2026-11-14):
 
-- **The metadata sector** (the provider's last 512-byte sector),
+- **The metadata sector** (the provider's last, of 512 bytes here),
   little-endian and packed:
 
   | Offset | Size | Field | Guest |
@@ -102,7 +102,9 @@ the passphrase typed by console-boot.py, 2026-11-14):
 ## bko-holt dump
 
 **The metadata, read by bko-holt itself.** GELI keeps its metadata in the
-provider's last sector (`struct g_eli_metadata`, sys/geom/eli/g_eli.h). A new
+provider's last sector (`struct g_eli_metadata`, sys/geom/eli/g_eli.h): the
+last 512 bytes or, on a 4Kn disk, the last 4096, where it counts only when its
+provsize is the provider's own size (other disks have data there). A new
 probe, `holt/src/probe/geli.rs`, finds the magic `GEOM::ELI` there and decodes
 only these fields: version, flags, ealgo, keylen, aalgo, provsize,
 sectorsize, keys (the mask of the two key slots in use) and iterations. It
@@ -144,6 +146,8 @@ plus:
   `keyed_by` is `passphrase`, `keyfile` or `both`, and `keyfiles` lists their
   paths. The paths are configuration, not secrets (as crypttab's key field
   is), and `redact.rs` already treats key-file paths as identifying.
+  `keyfile_links` (only when one has a link on its path) records where each
+  such key file leads (docs/design/geli-zfs-key-link.md).
 - **Names.** `resolve()` (other/freebsd.rs) gains `/dev/X.eli`: the partition
   `X` resolves to, with `eli: true`. That covers fstab, `mount -p` and
   `swapctl -l` (`/dev/vtbd0p2.eli` for onetime swap, `/dev/gpt/zfs0.eli`).
@@ -181,7 +185,11 @@ steps in load/commands.rs that already take this system's device names):
    key file. `init` and `attach` use a temporary random key under
    `RUN_DIR/keys`. After the restore, `geli setkey -n 0 -K RESTORED_KEYFILE
    [-J FILE | -P]` puts in the restored key file. `--key-file` overrides the
-   temporary key.
+   temporary key. Each key file is first resolved inside the restored tree
+   by `bko-holt key-path` (a link followed as the restored loader reads
+   it, never through the rescue system's root), and a refusal fails the
+   step before setkey; the dump's `keyfile_links` lets the plan refuse a
+   link it can't follow first (docs/design/geli-zfs-key-link.md).
 6. **Onetime swap:** only the partition is made. The `.eli` in fstab does the
    rest at boot, so there is nothing to do and nothing to report.
 7. **Refusals.** Load refuses, in the plan and before any write:

@@ -571,7 +571,9 @@ noted; 7 is moot after step 0):
   restore failed it: Linux caches `/dev/sda` and `/dev/sda1` apart, the
   partition stage's zeros were still in the disk's cache, and raw-write had
   written p1 through its own node. `zimaos-check` now opens the disk with
-  `O_DIRECT` (`FileSource::open_direct`); raw-write has synced by then. A
+  `O_DIRECT` (`FileSource::open_direct`); raw-write has synced by then. (The
+  dump reads p1 so too, through p1's own node, and `dump --disk` the disk,
+  what their nodes have yet to write flushed first: `Sys::open_part`.) A
   disk that can't be opened so fails the check (exit 3). An image file is
   read as before. The tests of the stale cache need root and a loop device,
   so they are ignored by default: `zimaos_check_past_the_disks_cache`, and
@@ -602,7 +604,9 @@ noted; 7 is moot after step 0):
   is there (`boot.zimaos.data.log`), as GNOME OS records
   `restored_marker_present`. load refuses an offline dump without it (or
   one that couldn't read p8), so the gate always opens after a complete
-  restore; an empty MACHINE_ID alone is no longer refused.
+  restore; an empty MACHINE_ID alone is no longer refused. The dump says
+  either case at its end, in `restore_refused` (`data_unread`,
+  `data_no_log`).
 - **MACHINE_ID in bug reports.** boot.zimaos.boot.grubenv also has
   `machine_id`, the key the redactor learns machine ids by, so a redacted
   dump has no MACHINE_ID (grubenv's or the command line's).
@@ -628,9 +632,10 @@ noted; 7 is moot after step 0):
   `--leave-out-disk`, which bko-rescue and bko-stick-restore offer (or the
   dump is made with `--only-disk`). `--leave-out-disk` works on ZimaOS since
   2026-12-23: before, the problem named it and load refused it. A disk with
-  a ZFS pool's vdev can't be left out, on ZimaOS as on the other systems
-  (steamos.md). Mounted over p7 or p8 itself, a data disk refuses the live
-  dump (`covered`, since 2026-12-24).
+  a ZFS pool's label in the dump can't be left out, on ZimaOS as on the
+  other systems (steamos.md); a pool in a LUKS container on it, or over an
+  older table, goes with it. Mounted over p7 or p8 itself, a data disk
+  refuses the live dump (`covered`, since 2026-12-24).
 
 ## Open questions
 

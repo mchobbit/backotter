@@ -70,15 +70,16 @@ Exit 0; 2 on bad usage, and when a shipped unit has no host that meets its
 requirement (the reason names every host and what it lacks).
 
 Image units (stick/img-round.sh plan, docs/design/img-speed.md §5.2 step 3).  A platform the
-plan builds is one unit: img-one.sh's release and test builds and its boot tests, under one
-img-lanes.sh reservation.  Measured minutes (§1.2, the second set of 2026-11-26 on Chopin,
-compression left out) and est. 4 for a refresh (§5.2: 3-5):
+plan builds is one unit: img-one.sh's build and its boot tests, under one img-lanes.sh
+reservation.  Measured minutes (§1.2, the second set of 2026-11-26 on Chopin, compression left
+out, and the VM platforms' test build, which there is none of since 2026-12-23: C2) and est. 4
+for a refresh (§5.2: 3-5):
 
     platform   full  refresh      platform   full  refresh
-    linux       8.5    4          openbsd     5.0    4
-    freebsd    10.1    4          illumos    16.8    4
-    dragonfly   8.2    4          haiku       3.0    4
-    netbsd      3.8    4
+    linux       8.5    4          openbsd     3.0    4
+    freebsd     7.1    4          illumos     9.1    4
+    dragonfly   5.2    4          haiku       1.9    4
+    netbsd      2.5    4
 
 A big host runs two image units at once, a small host one (memory 10 of 10.1; D4), and no
 host more than one FreeBSD unit (its builder's port 2400).  A host's estimated finish is its
@@ -262,10 +263,10 @@ def parse_host(arg):
 
 # --- Image units (img-round.sh plan) ------------------------------------------------------------
 
-# platform: (full minutes, refresh minutes).  Full: §1.2's release build + test build + boot
-# tests; refresh: est. (§5.2).
-IMG_MINUTES = {"linux": (8.5, 4.0), "freebsd": (10.1, 4.0), "dragonfly": (8.2, 4.0), "netbsd": (3.8, 4.0),
-               "openbsd": (5.0, 4.0), "illumos": (16.8, 4.0), "haiku": (3.0, 4.0)}
+# platform: (full minutes, refresh minutes).  Full: §1.2's release build + boot tests (and Linux's
+# test image, 0.1: the VM platforms' is made from the release image, C2); refresh: est. (§5.2).
+IMG_MINUTES = {"linux": (8.5, 4.0), "freebsd": (7.1, 4.0), "dragonfly": (5.2, 4.0), "netbsd": (2.5, 4.0),
+               "openbsd": (3.0, 4.0), "illumos": (9.1, 4.0), "haiku": (1.9, 4.0)}
 IMG_ACTIONS = ("full", "refresh")
 IMG_LANES = {"big": 2, "small": 1}
 # The minutes a unit is taken to wait when its reservation doesn't fit the host's room now.

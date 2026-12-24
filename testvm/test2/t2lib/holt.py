@@ -38,6 +38,8 @@ the copy on each host, write_cells(), replan(), the StopEngine).  In order:
   0. +img cells (ImgTest2's panel) run on the pinned rescue image's own binaries: no CODE
      build for them, and no fast gate when they are all there is.  The pin of their
      platforms (`t2-host tool img pin P...`) is made on each host before the image sums.
+     +rescue cells boot the pin too, but the image gets CODE's bko-holt and rescue-bin's
+     bko-rescue: they have the build and the gate, as a plain cell.
   1a. Image sums: a due cell's guest with no generation, or one-time rescuer copy
      with no .sha256, gets its sum cached by `t2-host imgsum` on each host that may
      run it (contract 1.4), and ctx.facts get it, so the re-plan keys it as the
@@ -49,9 +51,10 @@ the copy on each host, write_cells(), replan(), the StopEngine).  In order:
   3. cells.json on every host (RunState.write_cells, the rekeyed plan: R1).
   4. The queue: the due cells' GVs as todo lines on the queue host's (queue_host: the
      run's default host first, then hosts.tie_key's order, kept in holt.json: F15)
-     /bkoscratch/holttest1d/queue/RUN/todo, canaries first, then the guests whose
-     golden plan changed, then the rest, each part biggest first
-     (ht1-queue.sh --order), its +img lines among themselves longest first
+     /bkoscratch/holttest1d/queue/RUN/todo, canaries and the plan's first wave first
+     (Planner.first_wave), then the guests whose golden plan changed, then the rest,
+     each part biggest first
+     (ht1-queue.sh --order), its +img and +rescue lines among themselves longest first
      (img_longest_first); a runner on every host from the copy, as m,
      detached (BASEPORT 2600, MAXJOBS the host's holt_jobs in testvm/hosts.json, 3 by
      default; the others with QHOST the queue host),
@@ -69,7 +72,8 @@ the copy on each host, write_cells(), replan(), the StopEngine).  In order:
      (1800 s; 0: no rule) has hung, as copland's did on 2026-11-27: the queue's stop is
      touched on its host alone and a problem names it (idle_check).  Every new done row's ledger row
      feeds the stop rules (stop-os OS takes that OS's lines out of the todo, an
-     offline guest being an OS of its own; stop-starts, stop-family and stop-run
+     offline guest being an OS of its own; stop-starts, a FAIL of the first wave
+     among them, stop-family and stop-run
      touch /bkoscratch/holttest1d/queue/RUN/stop on every host, the file ht1-queue.sh
      reads; not HOST_ROOT/runs/RUN/stop).  Ctrl-C, TERM or HUP on the Mac's t2 (in the
      main thread: a composite's child has its guards) writes that stop too, its line
@@ -216,6 +220,12 @@ def is_img(cell):
     return cell.endswith("+img")
 
 
+def on_pin(cell):
+    """A +img or +rescue cell: the pinned rescue image rebuilds (a +rescue one with this run's
+    bko-holt and rescue-bin's bko-rescue put on it)."""
+    return cell.endswith(("+img", "+rescue"))
+
+
 def spec_of(ctx):
     sf = ctx.specs.get("holt") if getattr(ctx, "specs", None) is not None else None
     return sf
@@ -319,14 +329,14 @@ def holt_build_hosts(hosts, table=None):
     return [h for h in hosts if h in role]
 
 
-def order_groups(pcs):
-    """The due cells in three parts: the canaries (canary:plumbing, canary:host), the guests
-    whose golden plan changed (holt:plan-diff, holt:variants), the rest.  ht1-queue.sh
-    --order then puts each part biggest first."""
+def order_groups(pcs, wave=()):
+    """The due cells in three parts: the canaries (canary:plumbing, canary:host) and the first
+    wave (WAVE: Planner.first_wave's cells), the guests whose golden plan changed (holt:plan-diff,
+    holt:variants), the rest.  ht1-queue.sh --order then puts each part biggest first."""
     first, diff, rest = [], [], []
     for pc in pcs:
         rule = pc.rule or ""
-        if rule.startswith("canary:"):
+        if rule.startswith("canary:") or pc.cell in wave:
             first.append(pc.cell)
         elif rule in ("holt:plan-diff", "holt:variants") or any("holt:plan-diff" in r for r in pc.reasons or ()):
             diff.append(pc.cell)
@@ -336,12 +346,12 @@ def order_groups(pcs):
 
 
 def img_longest_first(lines, walls):
-    """LINES (ht1-queue.sh's order: biggest D first) with their +img lines, among themselves,
-    longest estimated wall first (WALLS: {line: wall_s}), in the places the +img lines held:
-    the other lines keep theirs.  A +img line has a small D and runs in a RAM slot only, so
+    """LINES (ht1-queue.sh's order: biggest D first) with their +img and +rescue lines, among
+    themselves, longest estimated wall first (WALLS: {line: wall_s}), in the places those lines
+    held: the other lines keep theirs.  Such a line has a small D and runs in a RAM slot only, so
     the D order put the panel's longest line (dragonfly6+img, 16 gm, a D of 3) last, and a
     panel spread over six hosts ended a line's length after the rest (img-speed.md §10, I9)."""
-    at = [i for i, x in enumerate(lines) if x.endswith("+img")]
+    at = [i for i, x in enumerate(lines) if on_pin(x)]
     img = sorted((lines[i] for i in at), key=lambda x: -(walls.get(x) or 0))   # (stable: ties keep the D order)
     out = list(lines)
     for i, x in zip(at, img):
@@ -772,8 +782,8 @@ def queue_host(hosts, table=None):
     """The host a run's queues live on (img-speed.md F15): its todo, the lines every other
     host's runner pops over ssh (QHOST).  Of HOSTS, a default host before one that is not,
     then hosts.tie_key's order (a big host before a small one, the cooler before the hotter,
-    then the table's): cinqcent before chopin, whose cooler throttles, so a throttling or
-    rebooting Chopin no longer stalls every host's pops.  None for no hosts."""
+    then the table's): the one least likely to throttle or reboot, which stalls every host's
+    pops.  None for no hosts."""
     hs = list(hosts or [])
     if not hs:
         return None
@@ -1484,15 +1494,15 @@ class Runner:
                 self.notes.append(f"{h}: t2-host imgsum gave no sum for {', '.join(miss[:5])}")
         return added
 
-    # --- 0. the pins of +img cells ---------------------------------------------------------------------
+    # --- 0. the pins of +img and +rescue cells ---------------------------------------------------------
     def ensure_pins(self, pcs):
-        """The rescue image pinned on each host that may run a +img cell, as ensure_imgsums
-        does the sums: HoltTest2 G+img works alone, and the re-plan keys what the jobs will
-        boot.  A host where the pin was refused keeps the cell out of its queue
-        (self.pin_bad), and a cell no host can pin says why."""
+        """The rescue image pinned on each host that may run a +img or +rescue cell, as
+        ensure_imgsums does the sums: HoltTest2 G+img works alone, and the re-plan keys what the
+        jobs will boot.  A host where the pin was refused keeps the cell out of its queue
+        (self.pin_bad: its line, not its guest's others), and a cell no host can pin says why."""
         wanted = {}
         for pc in pcs:
-            if is_img(pc.cell):
+            if on_pin(pc.cell):
                 for h in self.hosts:
                     if not getattr(pc, "keys", None) or h in pc.keys:
                         wanted.setdefault(h, set()).add(plat_of(self.sf, pc.cell))
@@ -1519,7 +1529,7 @@ class Runner:
                 self.notes.append(f"{h}: {p}'s rescue image isn't usable here: {why}")
         self.pin_bad = {}
         for h, by in fails.items():
-            self.pin_bad[h] = sorted({base_guest(pc.cell) for pc in pcs if is_img(pc.cell)
+            self.pin_bad[h] = sorted({todo_line(pc.cell) for pc in pcs if on_pin(pc.cell)
                                       and plat_of(self.sf, pc.cell) in by})
         self.state["pin_bad"] = self.pin_bad
 
@@ -1657,11 +1667,12 @@ class Runner:
         if not q.get("todo_written"):
             lines = []
             walls = {todo_line(pc.cell): (getattr(pc, "est", None) or {}).get("wall_s") for pc in pcs}
-            for part in order_groups(pcs):
+            wave = getattr(self.plan, "first", None) or {}
+            for part in order_groups(pcs, wave):
                 lines += img_longest_first(self.remote.order(self.qhost, self.tool(self.qhost, "ht1-queue.sh"),
                                                              [todo_line(c) for c in part]), walls)
             self.remote.write(self.qhost, f"{QUEUE}/{qrun}/todo", "".join(x + "\n" for x in lines))
-            q.update(todo=lines, todo_written=utc_now())
+            q.update(todo=lines, todo_written=utc_now(), first=dict(wave))
             q.setdefault("runners", {})
             self.state.save()
         q.setdefault("runners", {})
@@ -1846,7 +1857,8 @@ class Runner:
     def feed(self, row, host):
         res = {"cell": row.get("cell"), "family": "holt", "part": None, "verdict": row.get("verdict"),
                "class": row.get("class"), "needs": row.get("needs") or {}, "os": os_of(self.sf, row.get("cell") or ""),
-               "host": host, "flake": row.get("class") == "known-flake", "start": row.get("start"), "end": row.get("t")}
+               "host": host, "flake": row.get("class") == "known-flake", "start": row.get("start"), "end": row.get("t"),
+               "first": self.first_why(row)}
         try:
             res["host_lost"] = self.judge_lost(row, host)
         except Exception:   # noqa: BLE001 - a rule that can't be asked: the row counts as it would
@@ -1855,6 +1867,13 @@ class Runner:
             return self.rs.stops.feed(res)
         except Exception:   # a stop engine that fails stops nothing
             return "ok"
+
+    def first_why(self, row):
+        """Why a FAIL of ROW's cell stops what hasn't started, or None: by the plan's first wave
+        as its queue's todo was made."""
+        o = (row.get("origin") or "").split(":")        # ht1:QRUN:GV:ATTEMPT
+        q = (self.state["queues"] or {}).get(o[1] if len(o) > 1 else None) or {}
+        return (q.get("first") or {}).get(row.get("cell"))
 
     def act(self, qrun, what):
         """A stop rule's answer for queue QRUN."""
@@ -2376,9 +2395,9 @@ class Runner:
                 self.stops.append("stop-family: " + why)
                 return self.result(start, pcs, exit_=1)
             self.replan()
-            # (A re-plan can add +img cells: their pins, then their sums.)
+            # (A re-plan can add +img and +rescue cells: their pins, then their sums.)
             first = {pc.cell for pc in pcs}
-            if any(is_img(pc.cell) and pc.cell not in first for pc in self.due()):
+            if any(on_pin(pc.cell) and pc.cell not in first for pc in self.due()):
                 self.ensure_pins(self.due())
             # (Cells the re-plan added may need image sums of their own: then once more.)
             if self.ensure_imgsums(self.due()):
@@ -2435,7 +2454,7 @@ class Runner:
             reruns = {}
             for cell, (host, gv) in failed.items():
                 r1 = self.rows.get(f"ht1:{q1}:{gv}:1") or {}
-                reruns[cell] = {"attempt": 2, "rerun_of": r1.get("id"), "flake": None}
+                reruns[cell] = {"attempt": 2, "rerun_of": r1.get("id"), "flake": None, "first_fails": r1.get("fails")}
                 if cell in made:
                     reruns[cell]["rerun_why"] = "rescuer-made"
                 elif cell in hlost:

@@ -107,7 +107,10 @@ def facts(host="chopin", holt_code=None, pkgs=None, stock=True):
                                          STOCK_TSV["rustic"]: "sha256:" + H["e"] if stock else "absent",
                                          "~/.rustup/toolchains/1.94.1-x86_64-unknown-linux-gnu/bin/rustc": "sha256:" + H["f"],
                                          "~/.rustup/toolchains/1.85.1-x86_64-unknown-linux-gnu/bin/rustc": "sha256:" + H["b"],
-                                         "/bkoscratch/tools/arch-root/usr/bin/bcachefs": "absent"}}
+                                         "~/backotter-work/vms/debian13-zfs/id_ed25519.pub": "sha256:" + H["a"],
+                                         "/bkoscratch/tools/arch-root/usr/bin/bcachefs": "absent",
+                                         "/usr/sbin/mkfs.bcachefs": "sha256:" + H["a"],
+                                         "/usr/bin/gcc": "sha256:" + H["c"]}}
     if holt_code:
         f["holt_bins"] = {holt_code: {"path": f"/bkoscratch/test2/holt-bin/{holt_code}",
                                       "sums": {"linux": H["1"], "freebsd": H["2"], "netbsd": H["3"]}}}
@@ -150,22 +153,24 @@ class LayersJson(unittest.TestCase):
         self.layers = gate.load_layers(REPO)
 
     def test_universe_is_the_layers_and_a_loop_per_default_host(self):
-        """Ten layers of one cell, and the two per-host loops once per default host (four
-        amd64 hosts since 2026-11-14): 18 cells."""
+        """Thirteen layers of one cell, and the two per-host loops once per default host (four
+        amd64 hosts since 2026-11-14): 21 cells."""
         u = gate.universe(self.layers)
         loops = [f"gate:loop:{n}@{h}" for n in ("linux", "sparse") for h in t2lib.DEFAULT_HOSTS]
-        self.assertEqual(len(u), 10 + len(loops), u)
-        self.assertEqual(u, ["gate:holt", "gate:rescue", "gate:fork:restic", "gate:fork:rustic_core", "gate:fork:rustic",
-                             "gate:fork-root:restic", "gate:bin:abi", "gate:bin:static", "gate:bin:version"]
+        self.assertEqual(len(u), 13 + len(loops), u)
+        self.assertEqual(u, ["gate:holt", "gate:rescue", "gate:holt-root", "gate:fork:restic", "gate:fork:rustic_core",
+                             "gate:fork:rustic", "gate:fork-root:restic", "gate:fork-root:rustic_core", "gate:fork-race:restic",
+                             "gate:bin:abi", "gate:bin:static", "gate:bin:version"]
                          + loops + ["gate:selftest"])
 
     def test_family_layers(self):
         self.assertEqual(gate.family_layers("stic", self.layers),
-                         {"fast": ["fork:restic", "fork:rustic_core", "fork:rustic", "fork-root:restic", "bin:abi",
-                                   "bin:static", "bin:version"], "slow": ["loop:linux", "loop:sparse"]})
+                         {"fast": ["fork:restic", "fork:rustic_core", "fork:rustic", "fork-root:restic",
+                                   "fork-root:rustic_core", "bin:abi", "bin:static", "bin:version"],
+                          "slow": ["loop:linux", "loop:sparse"]})
         self.assertEqual(gate.family_layers("holt", self.layers), {"fast": ["holt"], "slow": []})
         g = gate.family_layers("gate", self.layers)
-        self.assertEqual(len(g["fast"]) + len(g["slow"]), 12)
+        self.assertEqual(len(g["fast"]) + len(g["slow"]), 15)
         self.assertEqual(g["slow"], ["loop:linux", "loop:sparse"])
 
     def test_pins_and_parts_as_the_planner_reads_them(self):
@@ -184,8 +189,9 @@ class LayersJson(unittest.TestCase):
             self.assertTrue(e[n]["per_host"])
             self.assertEqual(e[n]["part"], "slow")
         self.assertEqual(sorted(n for n, x in e.items() if x["part"] == "fast"),
-                         sorted(["holt", "rescue", "fork:restic", "fork:rustic_core", "fork:rustic",
-                                 "fork-root:restic", "bin:abi", "bin:static", "bin:version", "selftest"]))
+                         sorted(["holt", "rescue", "holt-root", "fork:restic", "fork:rustic_core", "fork:rustic",
+                                 "fork-root:restic", "fork-root:rustic_core", "fork-race:restic", "bin:abi", "bin:static",
+                                 "bin:version", "selftest"]))
         self.assertEqual(e["holt"]["reserve"], [2, 4])   # fixed; the whole job peaks at 1.1 GiB (2026-11-17)
         self.assertFalse(e["holt"].get("peak_reserve"))
         self.assertEqual(e["loop:linux"]["reserve"], [14, 4])   # 6 x HOST_JOBS + 2, HOST_JOBS 2
@@ -218,11 +224,13 @@ class LayersJson(unittest.TestCase):
             self.assertEqual(r.inputs.get("plumbing", {}), {}, cell)   # nor plumbing
             row = {"inputs": r.inputs, "groups": r.groups, "key": r.key}
             # gate:holt keys every file of holt/** but the corpus (~110 B each), and the corpus
-            # (309 files, 2026-11-27, two or so a guest) and og2's fixtures as one tree: input each, so
-            # a dump or a finding added grows no row: its budget is larger.  gate:selftest's unit tests and fixtures are two tree:
+            # (309 files, 2026-11-27, two or so a guest) and the tests' fixtures as one tree: input each,
+            # so a dump or a finding added grows no row: its budget is larger (44 KiB since J's merge of
+            # top-20 and the 12-14 audit, 2026-12-23: 388 files took 41372 B, the whole row below
+            # 50347; each side alone was just under 40 KiB).  gate:selftest's unit tests and fixtures are two tree:
             # inputs, so a test added grows no row (6.9 KiB, 2026-11-19; one input a file took 40
             # KiB).  Each whole row, at the most fails a row holds, still fits a ledger line.
-            budget = 40 * 1024 if cell == "gate:holt" else 24 * 1024
+            budget = 44 * 1024 if cell == "gate:holt" else 24 * 1024
             self.assertLess(len(canonical(row)), budget, f"{cell}: its inputs alone take {len(canonical(row))} B")
             if cell in ("gate:selftest", "gate:holt"):
                 o = gate.Outcome({n: "FAIL" for n in gate.layer_entry(self.layers, "holt")["needs"]}
@@ -245,11 +253,11 @@ class LayersJson(unittest.TestCase):
         h = r.inputs["harness"]
         self.assertTrue(h.get("tree:holt/tests/corpus/**", "").startswith("dir:"), h.get("tree:holt/tests/corpus/**"))
         self.assertEqual([p for p in h if p.startswith("holt/tests/corpus/")], [])
-        # og2's fixtures too (one or more a finding): smoke 0's new ones took the row over its budget
-        og2 = "tree:holt/tests/fixtures/og2/**"
-        self.assertTrue(h.get(og2, "").startswith("dir:"), h.get(og2))
-        self.assertEqual([p for p in h if p.startswith("holt/tests/fixtures/og2/")], [])
-        self.assertTrue([p for p in h if p.startswith("holt/tests/fixtures/d9/")])
+        # the tests' fixtures too (og2's: one or more a finding), which took the row over its budget
+        fixtures = "tree:holt/tests/fixtures/**"
+        self.assertTrue(h.get(fixtures, "").startswith("dir:"), h.get(fixtures))
+        self.assertEqual([p for p in h if p.startswith("holt/tests/fixtures/")], [])
+        self.assertIn("holt/tests/common/skip.rs", h)
         self.assertIn("holt/src/boot.rs", h)
         self.assertIn("holt/Cargo.toml", h)
         self.assertIn("testvm/test2/gate/holt-test.sh", h)
@@ -272,6 +280,11 @@ class LayersJson(unittest.TestCase):
         # tests, one tree: input
         self.assertTrue(h.get("tree:testvm/backshot2/**", "").startswith("dir:"))
         self.assertEqual([n for n in h if n.startswith("testvm/backshot2/")], [])
+        # and, since 2026-12-22, those of the stick stacks' harness, vm-store, RescueGrind1, the
+        # OtterGrind tools and judge.py; stick/, whose scripts the tests run, read and lint, is one too
+        for tree in ("testvm/realworld/**", "testvm/store/**", "testvm/rescuegrind/**", "testvm/ottergrind/**",
+                     "testvm/holttest1d/**", "stick/**"):
+            self.assertTrue(h.get("tree:" + tree, "").startswith("dir:"), tree)
         self.assertIn("testvm/test2/stic/check-manifests.py", h)         # ?testvm/test2/*/*.py's other hits
         self.assertIn("testvm/test2/t2lib/plan.py", h)
 
@@ -484,10 +497,12 @@ class LayerInputs(unittest.TestCase):
     def test_selftest_keys_the_test2_code_and_specs(self):
         r = self.res("gate:selftest", {"host": "mac"})
         self.assertIn("testvm/test2/t2lib/x.py", r.inputs["harness"])
-        self.assertIn("testvm/stictest1/drive.py", r.inputs["harness"])
         self.assertIn("testvm/test2/gate/layers.json", r.inputs["harness"])
-        self.assertNotIn("holt/tests/corpus/debian13/src.json", r.inputs["harness"])   # gate:holt's, by holt/**
-        self.assertNotIn("host", r.inputs)
+        # drive.py with stictest1's others, and holt/** (its corpus too), as one tree: input each
+        for tree in ("tree:testvm/stictest1/**", "tree:holt/**"):
+            self.assertTrue(r.inputs["harness"].get(tree, "").startswith("dir:"), tree)
+        self.assertEqual([n for n in r.inputs["harness"] if n.startswith(("holt/", "testvm/stictest1/"))], [])
+        self.assertEqual(list(r.inputs["host"]), ["controller"])        # (no farm host's facts)
 
 
 # --- U3.2 ----------------------------------------------------------------------------------
@@ -519,7 +534,7 @@ class Parsers(unittest.TestCase):
         in the tree that is a broken copy, a FAIL, never a PASS on cargo test alone."""
         o = self.holt("steps-pass.tsv")
         self.assertEqual(o.needs, {"msrv": "FAIL", "cargo-test": "PASS", "golden-plans": "FAIL", "invariants": "FAIL",
-                                   "redact-dumps": "FAIL"})
+                                   "redact-dumps": "FAIL", "skips": "PASS", "pinned": "PASS"})
         self.assertEqual(o.verdict, "FAIL")
         self.assertIn("msrv: didn't run", o.fails)            # a steps.tsv from before the msrv step
         self.assertTrue(any(f.startswith("golden-plans: skipped") for f in o.fails), o.fails)
@@ -530,7 +545,7 @@ class Parsers(unittest.TestCase):
     def test_holt_full_pass_and_diff(self):
         o = self.holt("steps-full.tsv", diff="diff-clean.json", corpus="redact-corpus-pass.log", raw="redact-raw-pass.tsv")
         self.assertEqual(o.needs, {"msrv": "PASS", "cargo-test": "PASS", "golden-plans": "PASS", "invariants": "PASS",
-                                   "redact-dumps": "PASS"})
+                                   "redact-dumps": "PASS", "skips": "PASS", "pinned": "PASS"})
         self.assertEqual(o.verdict, "PASS")
         self.assertEqual(o.extra["plan_diff"], {})
         self.assertEqual(o.extra["redact"], "raw 3 ok; corpus 3 ok")
@@ -538,7 +553,7 @@ class Parsers(unittest.TestCase):
         self.assertEqual(d.needs["golden-plans"], "DIFF")
         self.assertEqual(d.verdict, "PASS")                              # R23: a DIFF doesn't fail the gate
         self.assertEqual(sorted(d.extra["plan_diff"]), ["fedora44", "rocky10-raid5"])
-        self.assertEqual(d.note, "plan diff not yet accepted: fedora44, rocky10-raid5")
+        self.assertTrue(d.note.startswith("plan diff not yet accepted: fedora44, rocky10-raid5; "), d.note)
         self.assertEqual(d.extra["invariants_skipped"], {"debian13": 1})   # counts; messages stay on the host
 
     def test_holt_on_the_h1_corpus_from_chopin(self):
@@ -551,7 +566,7 @@ class Parsers(unittest.TestCase):
                               gate.parse_kv(fx("holt", "corpus", "info.txt")))
         self.assertEqual(o.verdict, "PASS")
         self.assertEqual(o.needs, {"msrv": "PASS", "cargo-test": "PASS", "golden-plans": "PASS", "invariants": "PASS",
-                                   "redact-dumps": "PASS"})
+                                   "redact-dumps": "PASS", "skips": "PASS", "pinned": "PASS"})
         self.assertEqual(o.extra["cargo"]["passed"], 249)
         self.assertEqual(o.extra["corpus"], 45)
         self.assertEqual(o.extra["redact"], "corpus 45 ok")
@@ -586,7 +601,7 @@ class Parsers(unittest.TestCase):
         o = gate.holt_outcome(gate.parse_steps(steps), logs, fx_json("holt", "diff-clean.json"),
                               fx("holt", "redact-raw-pass.tsv"), info)
         self.assertEqual(o.needs, {"msrv": "FAIL", "cargo-test": "PASS", "golden-plans": "PASS", "invariants": "PASS",
-                                   "redact-dumps": "PASS"})
+                                   "redact-dumps": "PASS", "skips": "PASS", "pinned": "PASS"})
         self.assertEqual(o.verdict, "FAIL")
         self.assertEqual(o.fails, ["msrv: holt no longer builds on its rust-version 1.85 (rustc 1.85.1 (4eb161250 "
                                    "2025-03-15)): `let` expressions in this position are unstable"])
@@ -719,7 +734,7 @@ class Parsers(unittest.TestCase):
     def test_root_list_is_reviewed(self):
         text = read_file(os.path.join(REPO, gate.ROOT_LIST_PATH))
         runs, outs = gate.parse_root_list(text)
-        self.assertEqual(len(runs), 30)
+        self.assertEqual(len(runs), 32)
         self.assertEqual(sorted({p for p, _ in runs}), ["internal/fs", "internal/restorer"])
         for line in text.splitlines():
             if line.startswith("run "):
@@ -737,7 +752,7 @@ class Parsers(unittest.TestCase):
         self.assertEqual(o.needs["TestNodeProjectIDBcachefs"], "PASS")
         self.assertEqual(o.needs["TestRestorerOverRestrictingFlags"], "PASS")
         self.assertEqual(o.needs["root-list"], "PASS")
-        self.assertEqual(len(o.needs), 31)
+        self.assertEqual(len(o.needs), 33)
         self.assertEqual(o.verdict, "PASS")
         self.assertEqual(o.extra["cleanup"], "nothing was left mounted or attached")
         self.assertIsNone(o.note)
@@ -882,7 +897,7 @@ class FakeIO:
             if data.get("append"):
                 self.rows += data["append"]
                 return {"ids": [[f"{host}-20261108T050000Z-{len(self.rows):08x}", True] for _ in data["append"]]}
-        return {}
+        return {"tree": {"commit": "c" * 40, "dirty": {}}}
 
     def local(self, argv, cwd=None, env=None, timeout=None):
         return 0, ""
@@ -1541,7 +1556,7 @@ class RunnerFailures(unittest.TestCase):
         self.assertEqual(r.stdout.strip(), "rc=7", r.stderr)
 
     def test_cleanup_is_not_cut_by_the_stops_second_signal(self):
-        for f in ("fork-root.sh", "holt-test.sh", "loop.sh"):
+        for f in ("fork-root.sh", "fork-root-core.sh", "fork-race.sh", "holt-test.sh", "loop.sh"):
             text = read_file(os.path.join(REPO, "testvm", "test2", "gate", f))
             body = text[text.index("cleanup() {\n") + len("cleanup() {\n"):]
             self.assertTrue(body.lstrip().startswith("trap '' INT TERM HUP"), f)
@@ -1641,7 +1656,7 @@ class RunnerFailures(unittest.TestCase):
         self.assertEqual(row["extra"]["reserve_gib"][0], row["extra"]["peaks"]["reserved_gib"])
         start = [c for c in io.calls if c[0] == "start"][0][2]
         self.assertIn("T2_LOOP_LINUX_FS=xfs", start)
-        self.assertIn("--prefix bkog05004f2al ", start)
+        self.assertRegex(start, r"--prefix bkog05004f2al\b")
         self.assertEqual(gate.loop_prefix("t2g-20261108T0500-4f2a", "sparse", 2), "bkog05004f2as2")
 
     def test_an_unwritten_row_is_lost(self):
@@ -1726,8 +1741,8 @@ class HostScript(unittest.TestCase):
         self.assertEqual(json.loads(again.text)["ids"][0], [rid, False])
 
         def rows_of(c, since="", **env):        # (gate.rows_since: one cell's rows, no other's)
-            q = {"test2": data["test2"], "rows_of": {"cell": c, "since": since}, "env": dict(env_vars, **env)}
-            return [r["id"] for r in json.loads(hostrun.ssh("local", script=gate.HOST_SCRIPT, data=q, timeout=120).text)["rows_of"]]
+            q = {"copy": "~/none", "rows_of": {"cell": c, "since": since}, "env": dict(env_vars, **env)}
+            return [json.loads(x)["id"] for x in json.loads(hostrun.ssh("local", script=gate.ROWS_SCRIPT, data=q, timeout=120).text)["lines"]]
         with open(led, "a") as f:
             other = {k: v for k, v in rows[0].items() if k != "c"}
             other.update(cell="gate:bin:abi", id=rid[:-8] + "00000000", origin="other", reasons=[cell])
@@ -1876,7 +1891,8 @@ class HoltTestScript(unittest.TestCase):
         text = read_file(self.SCRIPT)
         joined = re.sub(r"\\\n\s*", "", text)                        # continuation lines as one
         steps = [l.strip() for l in joined.splitlines() if re.match(r"\s*step [a-z-]+ ", l)]
-        self.assertEqual([l.split()[1] for l in steps], ["msrv", "cargo-test", "golden-plans", "redact-raw", "redact-corpus"])
+        self.assertEqual([l.split()[1] for l in steps], ["msrv", "cargo-test", "pinned", "golden-plans", "redact-raw",
+                                                          "redact-corpus"])
         self.assertIn('step msrv "$out/msrv.log" "$msrv_tc" "${M[@]}"', steps)
         for l in steps[1:]:
             self.assertRegex(l, r'^step \S+ \S+ "\$tc" .*"\$\{C\[@\]\}"', l)

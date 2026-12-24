@@ -253,6 +253,18 @@ fn r2bugreport_a6_refusal_names_its_disks() {
             "{name}: {coded:?}\nall: {:?}",
             b.coded_problems().0
         );
+        // The dump says it before any restore, with the option (SteamOS's in
+        // steamos.rs, in its own words).
+        let says = match name {
+            "SteamOS" => "SteamOS: disk sdk isn't the system's, so its files are not in the backup",
+            _ => "nothing of the backup's tree is on sdk (",
+        };
+        let marks: Vec<_> = arr(&v, &["restore_refused"])
+            .iter()
+            .filter(|x| s(x, &["text"]).contains(says))
+            .map(|x| s(x, &["accept"]).to_string())
+            .collect();
+        assert_eq!(marks, ["--leave-out-disk"], "{name}");
         // The JSON a plan document carries.
         let j = coded[0].to_json();
         assert_eq!(j.get("code").and_then(Value::as_str), Some("disk_not_in_backup"), "{name}");

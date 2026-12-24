@@ -85,10 +85,10 @@ const USER_KEYS: &[&str] = &["username", "user"];
 /// Where a secret's value ends.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(super) enum Values {
-    /// Free text: `"VALUE"`, `'VALUE'`, `\"VALUE\"`, the rest of a JSON
-    /// string that starts with the item, or a word: to white space, or to
-    /// a quote or backslash that ends it (`text_value_end`); in a list of
-    /// options (the key after a `,`) to its `,` too.
+    /// Free text: `"VALUE"`, `'VALUE'`, `\"VALUE\"`, `'\''VALUE'\''`, the
+    /// rest of a JSON string that starts with the item, or a word: to white
+    /// space, or to a quote or backslash that ends it (`text_value_end`); in
+    /// a list of options (the key after a `,`) to its `,` too.
     Text,
     /// As `Text`, and S is one item (a JSON string of boot.lilo's options,
     /// `password=my pass phrase`), whose value at its start runs to its end.
@@ -109,6 +109,8 @@ pub(super) enum Values {
 ///   mount's options scrubbed as mount options (`scrub_mount_lines`);
 /// - a URL's password, `SCHEME://USER:PASS@`, as `REDACTED`
 ///   (`load::plan::text_repo_redacted`, ext-audit 006);
+/// - dracut's iSCSI password, `netroot=iscsi:USER:PASS@`, and curlftpfs's,
+///   `curlftpfs#USER:PASS@`, as `PASSWORD_MARK` (`scrub_logins`);
 /// - the value of a `KEYS` item as `PASSWORD_MARK`: `KEY=VALUE`,
 ///   `--KEY VALUE`, `"KEY": "VALUE"`, a line's `KEY: VALUE` (`COLON_KEYS`),
 ///   and a user name's password in a list of options (`USER_KEYS`).
@@ -128,14 +130,65 @@ pub fn scrub_passwords(s: &str) -> Cow<'_, str> {
 pub(super) fn scrub_secrets_as(s: &str, mode: Values) -> Cow<'_, str> {
     let m = scrub_mount_lines(s);
     let u = crate::load::plan::text_repo_redacted(&m);
-    let k = scrub_keys(&u, mode);
+    let logins = scrub_logins(&u);
+    let k = scrub_keys(&logins, mode);
     if matches!(
-        (&m, &u, &k),
-        (Cow::Borrowed(_), Cow::Borrowed(_), Cow::Borrowed(_))
+        (&m, &u, &logins, &k),
+        (
+            Cow::Borrowed(_),
+            Cow::Borrowed(_),
+            Cow::Borrowed(_),
+            Cow::Borrowed(_)
+        )
     ) {
         return Cow::Borrowed(s);
     }
     Cow::Owned(k.into_owned())
+}
+
+/// S with the password as `PASSWORD_MARK` in the two logins that are no
+/// URL's: an iSCSI root's on a kernel command line,
+/// `netroot=iscsi:USER:PASS[:USER:PASS]@SERVER:...`, in quotes or not, and
+/// fstab's `curlftpfs#USER:PASS@HOST`.
+fn scrub_logins(s: &str) -> Cow<'_, str> {
+    const BEFORE: [&str; 5] = [
+        "root=iscsi:",
+        "root=\"iscsi:",
+        "root='iscsi:",
+        "root=\\\"iscsi:",
+        "curlftpfs#",
+    ];
+    let mut starts: Vec<usize> = BEFORE
+        .iter()
+        .flat_map(|pre| s.match_indices(pre).map(|(i, _)| i + pre.len()))
+        .collect();
+    starts.sort_unstable();
+    let mut out = String::new();
+    let mut copied = 0;
+    for st in starts {
+        // curlftpfs's as a URL's: to the folder (`curlftpfs#ftp://...` is
+        // one, hidden already).
+        let share = s[..st].ends_with('#');
+        let word = s[st..]
+            .split(|c: char| c.is_whitespace() || c == '"' || share && c == '/')
+            .next()
+            .unwrap_or("");
+        let Some((login, _)) = word.rsplit_once('@') else {
+            continue;
+        };
+        if let (true, Some((user, pass))) = (st >= copied, login.split_once(':')) {
+            if !pass.is_empty() {
+                out.push_str(&s[copied..=st + user.len()]);
+                out.push_str(PASSWORD_MARK);
+                copied = st + login.len();
+            }
+        }
+    }
+    if copied == 0 {
+        return Cow::Borrowed(s);
+    }
+    out.push_str(&s[copied..]);
+    Cow::Owned(out)
 }
 
 /// V with every secret hidden, for a JSON document load prints or logs
@@ -209,12 +262,28 @@ const SHORTEST: usize = 4;
 /// `COLON_KEYS`, `USER_KEYS`) replaced by `PASSWORD_MARK`, values ended as
 /// MODE says.  Not mount lines nor URLs (`scrub_secrets_as`).
 pub(super) fn scrub_keys(s: &str, mode: Values) -> Cow<'_, str> {
-    let b = s.as_bytes();
-    if b.len() <= SHORTEST || !has_key(b) {
-        return Cow::Borrowed(s);
-    }
     let mut out = String::new();
     let mut copied = 0;
+    for (_, a, e) in items(s, mode) {
+        out.push_str(&s[copied..a]);
+        out.push_str(PASSWORD_MARK);
+        copied = e;
+    }
+    if copied == 0 {
+        return Cow::Borrowed(s);
+    }
+    out.push_str(&s[copied..]);
+    Cow::Owned(out)
+}
+
+/// Where in TEXT those items are: each one's key, and its value's start and
+/// end.
+fn items(text: &str, mode: Values) -> Vec<(usize, usize, usize)> {
+    let b = text.as_bytes();
+    let mut all = Vec::new();
+    if b.len() <= SHORTEST || !has_key(b) {
+        return all;
+    }
     let mut i = 0;
     while i + SHORTEST < b.len() {
         // Every key starts with p, s or u (a quick test).
@@ -231,24 +300,50 @@ pub(super) fn scrub_keys(s: &str, mode: Values) -> Cow<'_, str> {
             // is in: `scrub_mount_lines`; a second pass).
             i = a + PASSWORD_MARK.len();
         } else if e > a {
-            out.push_str(&s[copied..a]);
-            out.push_str(PASSWORD_MARK);
-            copied = e;
+            all.push((i, a, e));
             i = e;
         } else {
             i = a.max(i + 1);
         }
     }
-    if copied == 0 {
-        return Cow::Borrowed(s);
+    all
+}
+
+/// SPANS of S, each what may be a repository's password: one with an item's
+/// key in it goes on to the end of that one's value, of which `scrub_keys`
+/// finds nothing without its key (`https://h:80x/?pass=a@b` would show the
+/// `b`).  Not for a key that is a part of the password (`zelda:a&pass=b@h`):
+/// no `/`, `?` or `,` is before it, nor, in a TEXT, a space, by which a span
+/// may be more than a password.  Nor for one in the spans HIDDEN, which an
+/// archiver reads as a password whatever is in them.
+pub(crate) fn with_items(
+    s: &str,
+    hidden: &[(usize, usize)],
+    spans: &mut [(usize, usize)],
+    text: bool,
+) {
+    if spans.is_empty() || !has_key(s.as_bytes()) {
+        return;
     }
-    out.push_str(&s[copied..]);
-    Cow::Owned(out)
+    let mut left = s.to_string();
+    for &(from, to) in hidden {
+        left.replace_range(from..to, &"x".repeat(to - from));
+    }
+    let apart = |c: char| c == '/' || c == '?' || text && c.is_whitespace();
+    for (key, _, end) in items(&left, Values::Text) {
+        for (from, to) in spans.iter_mut() {
+            if (*from..*to).contains(&key)
+                && (s[*from..key].contains(apart) || s[..key].ends_with(','))
+            {
+                *to = end.max(*to);
+            }
+        }
+    }
 }
 
 /// Whether a key may start at I in B: not inside a word or a path; after
-/// `_`, after `--` (not `-` alone), and after a JSON string's `\n`, `\t`
-/// and `\r` it may.
+/// `_`, after `--` (not `-` alone), after a JSON string's `\n`, `\t` and
+/// `\r`, and after dracut's `rd.iscsi.`, `rd.iscsi.in.` and `cifs` it may.
 fn key_starts(b: &[u8], i: usize) -> bool {
     let Some(&p) = i.checked_sub(1).and_then(|j| b.get(j)) else {
         return true;
@@ -258,6 +353,8 @@ fn key_starts(b: &[u8], i: usize) -> bool {
         b'_' => true,
         b'-' => at(2) == Some(b'-'),
         b'n' | b't' | b'r' => at(2) == Some(b'\\'),
+        b'.' => b[..i].ends_with(b"rd.iscsi.") || b[..i].ends_with(b"rd.iscsi.in."),
+        b's' => b[..i].ends_with(b"cifs") && at(5).is_none_or(|c| !c.is_ascii_alphanumeric()),
         c => !(c.is_ascii_alphanumeric() || c == b'.' || c == b'/'),
     }
 }
@@ -310,6 +407,17 @@ fn item_at(b: &[u8], i: usize, mode: Values) -> Option<(usize, usize)> {
     keys_at(b, i, COLON_KEYS).find_map(|k| colon_value(b, i, k))
 }
 
+/// How long the `'` in a shell's `'...'` is that S begins with
+/// (`load::shell_quote`'s `'\''`, in a JSON string with its `\` twice).
+fn quote_in_quotes(s: &[u8]) -> Option<usize> {
+    let slashes = s
+        .strip_prefix(b"'")?
+        .iter()
+        .take_while(|&&c| c == b'\\')
+        .count();
+    (slashes > 0 && s[slashes + 1..].starts_with(b"''")).then_some(slashes + 3)
+}
+
 /// The span of a `KEY=VALUE` item's value, which starts at V (its key at
 /// I), as MODE ends it.
 fn eq_value(b: &[u8], i: usize, v: usize, mode: Values) -> Option<(usize, usize)> {
@@ -337,6 +445,11 @@ fn eq_value(b: &[u8], i: usize, v: usize, mode: Values) -> Option<(usize, usize)
             return None;
         }
         (1, find(1, &|r| r[0] == b'"' || r[0] == b'\n'))
+    } else if let Some(n) = quote_in_quotes(rest) {
+        (
+            n,
+            find(n, &|r| r[0] == b'\n' || quote_in_quotes(r).is_some()),
+        )
     } else if rest.first() == Some(&b'\'') {
         (1, quoted_end(rest, b'\'')?)
     } else {
@@ -619,7 +732,7 @@ pub(super) fn is_network_mount(fstype: &str, source: &str) -> bool {
 /// list of options (`a=b,c`).  The other fields, and the line's spacing,
 /// stay.
 #[must_use = "the scrubbed copy is the one to show; the original still holds the secret"]
-pub(super) fn scrub_mount_lines(s: &str) -> Cow<'_, str> {
+pub(crate) fn scrub_mount_lines(s: &str) -> Cow<'_, str> {
     let mut out = String::new();
     let mut copied = 0;
     let mut at = 0;

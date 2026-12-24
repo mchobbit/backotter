@@ -98,7 +98,7 @@ class S66(Base):
             (self.st / n).write_text(s + "\n")
         self.root = self.t / "root"
 
-    def bash(self, script, shell=None, timeout=30):
+    def bash(self, script, shell=None, timeout=120):
         return subprocess.run([shell or BASH, "-c", "set -euo pipefail\n" + script], capture_output=True, text=True,
                               timeout=timeout, env={"PATH": f"{self.bin}:/usr/bin:/bin:/usr/sbin:/sbin",
                                                     "LC_ALL": "C", "HOME": str(self.t), "T": str(self.t)})
@@ -379,10 +379,14 @@ class Boot66(S66):
         self.assertEqual((r.returncode, r.stdout), (0, "66-finished\n"), r.stderr)
 
     def test_still_changing(self):
+        # Three services in the tree: all 60 passes ask about each (the whole tree's took 12 s of
+        # CPU, and on a busy Mac more than bash()'s 30 s, 2026-12-23).
+        (self.t / "tree").write_text("".join(ln + "\n" for ln in TREE.splitlines() if re.search(r"-(dbus|sshd|boot@system:udevd) ", ln)))
         (self.st / "dbus").write_text("enabled, stopping\n")
         (self.st / "boot@system:udevd").write_text("enabled, restarting\n")
         r = self.bash(self.lib() + "system_settled\n")
         self.assertEqual((r.returncode, r.stdout), (1, "66: dbus boot@system:udevd changing\n"), r.stderr)
+        self.assertEqual(self.logged().count("66 status sshd"), 60)
 
     def test_nothing_listed(self):
         (self.t / "tree").write_text("")

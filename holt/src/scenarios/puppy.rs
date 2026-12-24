@@ -252,6 +252,18 @@ fn puppy_live_pupmode_12() {
     }
 }
 
+/// The shim put back on the ESP, as a dump without it said to: the next
+/// dump reads the ESP through its own node, as it is now, not through the
+/// whole disk's, whose cache (vda here) the mounted ext4 has kept.
+#[test]
+fn puppy_live_reads_the_esp_as_it_is_now() {
+    let t = live_tree_on(12, false, &disk_with(false, false));
+    t.file("/dev/vda1", esp(SAVE_UUID, true));
+    let (v, refused) = live_run(&t);
+    assert_eq!(refused, None, "{}", pp(&v).pretty());
+    assert_eq!(pp(&v).at(&["esp", "shim"]), Some(&Value::Bool(true)));
+}
+
 /// PUPMODE 13 and 5 refused live, each saying why; a third partition on
 /// the disk refused as a layout this module doesn't restore.
 #[test]
@@ -749,4 +761,10 @@ fn b5_bios_booted_puppy_is_warned_of() {
     assert!(!arr(&v, &["warnings"]).iter().any(|x| x.as_str().is_some_and(|x| x.contains("booted by BIOS"))));
     let b = plan_of(&v, &[]);
     assert!(!b.notes.iter().any(|n| n.contains("booted by BIOS")), "{:#?}", b.notes);
+}
+
+/// Puppy with a directory rpm left when it was used as a tool.
+#[test]
+fn puppy_with_a_stray_rpm_database() {
+    super::stray_rpm_database(&live_tree(12, false), |t| live_run(t).0);
 }

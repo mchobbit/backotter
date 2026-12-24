@@ -13,12 +13,25 @@
 //!   - a filesystem: a WARNING note, `not_restored` (`unbacked_note`, from
 //!     format); one mounted nowhere that a target this run wipes holds
 //!     right now as the dump found it (the source's own disk: its only
-//!     copy), a plan problem, `only_copy`, unless `--accept-empty` names it
-//!     (`only_copy_problems`, audit r2stacks-3).  So are, since 2026-12-24
-//!     (the user's calls), one that was mounted but that another mount hid,
-//!     or whose rest no backup has (its note is load/covered.rs's), and on
-//!     KDE Linux, Tiny Hat and Ubuntu Core one on the system's own disk that
-//!     was mounted outside its tree, whatever its type (`extra_partition`);
+//!     copy), or may hold (it can't be read, or it can't be told whether
+//!     that one is there or one an earlier restore made), a plan problem,
+//!     `only_copy`, unless `--accept-empty` names it
+//!     (`only_copy_problems`, audit r2stacks-3); on an md array or in a
+//!     LUKS container, where a target holds that container right now as
+//!     the dump found it, or may hold it (its place can't be read; audit
+//!     list A item 8, A27's md and LUKS exclusions).  So are, since
+//!     2026-12-24 (the user's calls), one that was mounted but that another
+//!     mount hid, or whose rest no backup has (its note is
+//!     load/covered.rs's), and on KDE Linux, Tiny Hat and Ubuntu Core one on
+//!     the system's own disk that isn't of its tree, mounted or not, whatever
+//!     its type (`extra_partition`), in LUKS, on LVM or on md too, and what
+//!     load makes nothing of there (apart.rs);
+//!   - a container the dump found closed (a LUKS container no crypt device
+//!     was open on, crypto-1; an md member of no running array), which load
+//!     makes nothing on: a note (rawvol.rs `closed_lv_note`); where a target
+//!     this run wipes holds it right now as the dump found it, or may hold
+//!     it (its place can't be read), `only_copy` too (`closed_problems`;
+//!     beside an own tree it is one of apart.rs's);
 //!   - an exported ZFS pool under an imported pool's name but with another
 //!     GUID (nothing restores it, commands.rs's WARNING note): where a
 //!     target this run wipes holds its label right now, or, for a pool on
@@ -34,14 +47,16 @@
 //!     `outside`).
 //!
 //! `SteamOS` has its own of both (load/steamos.rs `steamos_layout_problems`).
-//! An LV mounted nowhere has its own note (rawvol.rs `unmounted_lv_note`);
-//! a mounted one left out of an own tree gets `unbacked_note`'s.  One that
-//! another mount hid, mounted but not read, is load/covered.rs's.  An ESP is
-//! left to the boot stage, which puts the boot loader back into it (an
-//! unmounted one is the rule on Proxmox, `TrueNAS` and a mirror's other
-//! ESPs), but for another system's beside an own tree (`extra_esp`); an
-//! fstab one that wasn't mounted is said by the dump.
+//! An LV mounted nowhere has its own note (rawvol.rs `unmounted_lv_note`),
+//! and beside an own tree the same refusal; a mounted one left out of an own
+//! tree gets `unbacked_note`'s.  One that another mount hid, mounted but not
+//! read, is load/covered.rs's.  An ESP is left to the boot stage, which puts
+//! the boot loader back into it (an unmounted one is the rule on Proxmox,
+//! `TrueNAS` and a mirror's other ESPs), but for another system's beside an own
+//! tree (`extra_esp`); an fstab one that wasn't mounted is said by the dump,
+//! and one at /boot, whose kernels nothing puts back, here too.
 
+use super::apart::{self, Apart, Holds};
 use super::codes::{Note, NoteCode, Problem, ProblemCode};
 use super::commands::{Builder, Built};
 use super::layout::{Disk, Layout};
@@ -50,6 +65,9 @@ use super::{Options, Stage};
 use crate::blockdev::BlockDev;
 use crate::bytes::ByteSource;
 use crate::json::{Obj, Value};
+use crate::other::Family;
+use crate::parttable::Table;
+use crate::probe::Content;
 use crate::sys::Sys;
 
 fn s(v: &Value, k: &str) -> Option<String> {
@@ -60,6 +78,14 @@ fn s(v: &Value, k: &str) -> Option<String> {
 /// beside the system's.  (The dump refuses such a disk of Puppy, `EasyOS` and
 /// `ZimaOS`.)
 const TAKES_EXTRA: [&str; 3] = ["KDE Linux", "Tiny Hat", "Ubuntu Core"];
+
+/// The system of dump V, if its disk may have such partitions, and what its
+/// tree is: one of those, whose plan refuses to erase them where they are, or
+/// `SteamOS`, whose plan only warns of them (the user's call).
+pub(crate) fn has_extra(v: &Value) -> Option<(&'static str, &'static str)> {
+    let warns = |os: &str| os == "SteamOS";
+    crate::covered::tree_of(v).filter(|(os, _)| TAKES_EXTRA.contains(os) || warns(os))
+}
 
 /// A system whose backup is its own tree, not its mounts: its name and what
 /// that tree is.  Not `SteamOS`, which has its own checks.
@@ -84,6 +110,22 @@ pub(crate) fn own_tree(v: &Value) -> Option<(&'static str, &'static str)> {
     } else {
         None
     }
+}
+
+/// Whether the backup of a system whose os-release's ID is ID is its own tree
+/// (`own_tree`, and `SteamOS`), so that load makes no other disk of it, and can
+/// only leave one out: for dump, which looks at the disks first.
+pub(crate) fn own_tree_id(id: Option<&str>) -> bool {
+    let ids = [
+        crate::sysupdate::KDE_OS_ID,
+        crate::tinyhat::OS_ID,
+        crate::puppy::OS_ID,
+        crate::easyos::OS_ID,
+        crate::snapcore::OS_ID,
+        crate::zimaos::OS_ID,
+        crate::steamos::OS_ID,
+    ];
+    id.is_some_and(|id| ids.contains(&id))
 }
 
 /// The devices the backup's sources are on (`storage.backup_sources`'
@@ -155,6 +197,64 @@ pub(crate) fn outside(layout: &Layout) -> Vec<String> {
         .filter(|d| holds_no_source(layout, &devs, d) || refused(d))
         .map(str::to_string)
         .collect()
+}
+
+/// The used disks of an own-tree system that a restore isn't to make
+/// (`outside`; name and `describe`) and the names of the others; None when
+/// there are none of either.
+fn other_disks(layout: &Layout) -> Option<(Vec<(String, String)>, Vec<String>)> {
+    let out = outside(layout);
+    let mut others = Vec::new();
+    let mut system = Vec::new();
+    for d in layout.disks.iter().filter(|d| d.used) {
+        if out.contains(&d.name) {
+            others.push((d.name.clone(), d.describe()));
+        } else {
+            system.push(d.name.clone());
+        }
+    }
+    (!others.is_empty() && !system.is_empty()).then_some((others, system))
+}
+
+/// `dump`'s warning for the report V, whose backup is its system's own tree,
+/// of the used disks that load refuses it for (`other_disk_problems`), with
+/// the option that answers it (`Sys::warn_refused`): none where load can't
+/// leave them out (one with a ZFS pool's label, or with a part of what is on
+/// the system's disk too).  `SteamOS` says it itself.
+pub(crate) fn dump_warning(v: &Value) -> Option<(String, Option<&'static str>)> {
+    let (os, _) = own_tree(v)?;
+    let layout = Layout::from_json(v.clone()).ok()?;
+    let (others, system) = other_disks(&layout)?;
+    let (names, what): (Vec<String>, Vec<String>) = others.into_iter().unzip();
+    let accept = layout
+        .leave_out_disks(&names)
+        .problems
+        .is_empty()
+        .then_some("--leave-out-disk");
+    let flag = accept.map_or_else(String::new, |a| {
+        format!(" unless given {a} {}", names.join(&format!(" {a} ")))
+    });
+    // (dump --only-disk refuses to leave out a volume group in use, as one with
+    // raw volumes is.)
+    let (images, again) = match raw_images_on(&layout, &names) {
+        Some((images, _)) => (
+            format!(", and the backup has only the {images}"),
+            String::new(),
+        ),
+        None => (
+            String::new(),
+            format!(
+                ";{} dump again with --only-disk {}",
+                if accept.is_some() { " or" } else { "" },
+                system.join(" --only-disk ")
+            ),
+        ),
+    };
+    let text = format!(
+        "{os}: nothing of the backup's tree is on {}{images}: its files aren't in the backup, and bko-holt load refuses this layout{flag}{again}",
+        what.join("; ")
+    );
+    Some((text, accept))
 }
 
 /// The devices of LAYOUT's raw volumes, whose images the backup has
@@ -253,42 +353,231 @@ fn mounted_outside(layout: &Layout, esps: bool) -> Vec<(Vec<String>, Vec<String>
     out
 }
 
-/// Whether SRC is a disk or partition of the disk that the tree of a system is
-/// on that has partitions of the user's own beside it (`TAKES_EXTRA`).
-fn beside_the_tree(layout: &Layout, src: &str) -> bool {
-    own_tree(&layout.v).is_some_and(|(os, _)| TAKES_EXTRA.contains(&os))
-        && disk_of(layout, src)
-            .is_some_and(|d| !holds_no_source(layout, &tree_devices(layout), &d.name))
+/// The disks and partitions that SRC is on, through the LUKS containers, LVs
+/// and md arrays (or the partition of one) between; SRC, if it is one itself.
+fn under(layout: &Layout, src: &str) -> Vec<String> {
+    let array = array_of_partition(layout, src);
+    let mut out = Vec::new();
+    leaves(layout, array.as_deref().unwrap_or(src), 0, &mut out);
+    out
 }
 
-/// Where SRC was mounted when the dump was made, if it is a partition of the
-/// user's own on the system's disk (`beside_the_tree`): no backup of that
-/// system ever has its files.
+/// Whether SRC is a disk or partition of the disk that the tree of a system is
+/// on that has partitions of the user's own beside it (`has_extra`), or what
+/// is on one, however many layers up.
+fn on_the_trees_disk(layout: &Layout, src: &str) -> bool {
+    if has_extra(&layout.v).is_none() {
+        return false;
+    }
+    let tree = tree_devices(layout);
+    let under = under(layout, src);
+    let mut disks = under.iter().filter_map(|n| disk_of(layout, n));
+    disks.any(|d| !holds_no_source(layout, &tree, &d.name))
+}
+
+/// Whether a restore empties SRC where load makes nothing on it: a partition,
+/// whose start and end are zeroed, or what a LUKS container has inside, as that
+/// gets another key (or, with its header kept, is cleared: load/keptwipe.rs).
+/// An LV or an md array is put back where it was, with what is left there of its
+/// content.
+pub(crate) fn emptied(layout: &Layout, src: &str) -> bool {
+    is_leaf(layout, src) || in_luks(layout, src)
+}
+
+/// Whether SRC is an opened LUKS container.
+fn in_luks(layout: &Layout, src: &str) -> bool {
+    let uuid = layout.device(src).and_then(|d| d.at(&["dm", "luks_uuid"]));
+    uuid.is_some_and(|u| !u.is_null())
+}
+
+/// What `--accept-empty` may call SRC, a filesystem beside an own tree
+/// (`beside_the_tree`) that is refused where it is: SRC, or what it is on, each
+/// by its name, a LUKS container's by the one it was opened under too, an LV's
+/// as VG/LV.
+pub(crate) fn names_of(layout: &Layout, src: &str) -> Vec<String> {
+    let mut on = vec![src.to_string()];
+    let mut i = 0;
+    while beside_the_tree(layout, src) && i < on.len() {
+        if !is_leaf(layout, &on[i]) {
+            let under = layout.slaves(&on[i]).into_iter();
+            for x in under.chain(array_of_partition(layout, &on[i])) {
+                if !on.contains(&x) {
+                    on.push(x);
+                }
+            }
+        }
+        i += 1;
+    }
+    let also = |n: &String| {
+        let d = layout.device(n);
+        let mapped = d.and_then(|d| d.str_at(&["dm", "dm_name"]));
+        [mapped.map(str::to_string), lv_name(layout, n)]
+    };
+    let mut names: Vec<String> = on.iter().flat_map(also).flatten().collect();
+    names.extend(on);
+    names
+}
+
+/// The same of a system whose plan refuses to erase one where it is
+/// (`TAKES_EXTRA`).
+fn beside_the_tree(layout: &Layout, src: &str) -> bool {
+    own_tree(&layout.v).is_some_and(|(os, _)| TAKES_EXTRA.contains(&os))
+        && on_the_trees_disk(layout, src)
+}
+
+/// `extra_at` of a system whose plan refuses to erase one where it is.
 fn extra_partition(layout: &Layout, src: &str) -> Option<Vec<String>> {
-    let esp = layout.device(src).is_some_and(is_esp);
-    if !beside_the_tree(layout, src) || (esp && !extra_esp(layout, src)) {
+    extra_at(layout, src).filter(|_| beside_the_tree(layout, src))
+}
+
+/// Where SRC was mounted when the dump was made (empty: nowhere), if it is a
+/// partition of the user's own on the system's disk (`on_the_trees_disk`): no
+/// backup of that system ever has its files.
+pub(crate) fn extra_at(layout: &Layout, src: &str) -> Option<Vec<String>> {
+    let d = layout.device(src)?;
+    if !on_the_trees_disk(layout, src) || (is_esp(d) && !extra_esp(layout, src)) {
+        return None;
+    }
+    // (Its bytes are in the backup; or it is one of LVM's own layers.)
+    let set = |k: &[&str]| d.at(k).is_some_and(|x| !x.is_null());
+    if set(&["raw_volume"]) || set(&["dm", "lv_layer"]) {
         return None;
     }
     let mut outside = mounted_outside(layout, true).into_iter();
-    outside
-        .find(|(on, _)| on.iter().any(|d| d == src))
-        .map(|(_, at)| at)
+    if let Some((_, at)) = outside.find(|(on, _)| on.iter().any(|d| d == src)) {
+        return Some(at);
+    }
+    // One read at a place of the tree's own is mounted too; and what is on a
+    // device with holders isn't a filesystem's files.
+    let none = |k: &str| d.get(k).and_then(Value::as_array).map(Vec::is_empty);
+    let read = source_devices(layout).iter().any(|x| x == src);
+    let mut mounts = layout.arr(&["storage", "mounts"]).iter();
+    let nowhere = none("mounted_at") == Some(true)
+        && !mounts.any(|e| crate::covered::devices(&layout.v, e).contains(&src));
+    let its = !read && !is_held(layout, d) && d.get("esp_image").is_none();
+    (nowhere && its).then(Vec::new)
+}
+
+/// Whether something sits on device D: not an md array that isn't running,
+/// which udev may have begun with the one member that is here.  (That has no
+/// size, so the dump doesn't have it.)
+fn is_held(layout: &Layout, d: &Value) -> bool {
+    let mut holders = d.arr_at(&["holders"]).iter().filter_map(Value::as_str);
+    holders.any(|n| match layout.device(n) {
+        Some(h) => h.str_at(&["md", "array_state"]) != Some("inactive"),
+        None => crate::blockdev::kind_of(n) != crate::blockdev::Kind::Md,
+    })
 }
 
 /// Whether SRC is an ESP beside the system's own on its disk
-/// (`beside_the_tree`), mounted or not: another system's, which the boot stage
-/// puts nothing back into.
+/// (`on_the_trees_disk`), mounted or not: another system's, which the boot
+/// stage puts nothing back into.
 fn extra_esp(layout: &Layout, src: &str) -> bool {
-    let esp = |x: &str| layout.device(x).is_some_and(is_esp);
-    let own = source_devices(layout);
-    esp(src)
-        && beside_the_tree(layout, src)
-        && !own.iter().any(|x| x == src)
-        && own.iter().any(|x| esp(x))
+    layout.device(src).is_some_and(is_esp)
+        && on_the_trees_disk(layout, src)
+        && !source_devices(layout).iter().any(|x| x == src)
+        && own_esp(layout).is_some_and(|x| x != src)
+}
+
+/// The own ESP of a system whose backup is its own tree: the one that the
+/// backup reads.  KDE Linux's dump reads the ESP that was mounted, which is
+/// another system's where its own wasn't: there it is the one it was started
+/// from (its boot loader's `LoaderDevicePartUUID`), else that one if it has
+/// KDE Linux's UKIs.  None: that can't be told.
+fn own_esp(layout: &Layout) -> Option<String> {
+    if let Some(k) = super::kdelinux::of(&layout.v) {
+        let from = ["boot", "efi", "loader_interface", "loader_device_partuuid"];
+        let from = layout.str_at(&from).filter(|u| !u.is_empty());
+        let mut parts = layout.disks.iter().flat_map(|d| &d.parts);
+        let from = from.and_then(|u| {
+            let is_it = |id: &String| id.eq_ignore_ascii_case(u);
+            parts.find(|p| p.uuid.as_ref().is_some_and(is_it))
+        });
+        if let Some(p) = from {
+            return Some(p.name.clone());
+        }
+        let mut images = k.arr_at(&["images"]).iter();
+        images.find(|i| i.get_str("uki").is_some())?;
+    }
+    let mut own = source_devices(layout).into_iter();
+    own.find(|x| layout.device(x).is_some_and(is_esp))
+}
+
+/// What a restore does to SRC, whose files no backup has: within a sentence,
+/// and as `--accept-empty` has it.
+pub(crate) fn becomes(layout: &Layout, src: &str) -> (&'static str, &'static str) {
+    let ty = layout.content(src).and_then(|c| s(c, "type"));
+    if ty.is_some_and(|t| FILLED.contains(&t.as_str())) {
+        let then = if extra_esp(layout, src) {
+            "erase it and make it anew, EMPTY, so that a system that starts from it wouldn't any more"
+        } else {
+            "erase it and make it anew, EMPTY"
+        };
+        (then, "with it made anew empty")
+    } else if in_luks(layout, src) {
+        (
+            "erase it and leave its LUKS container EMPTY",
+            "with its LUKS container left empty",
+        )
+    } else if is_leaf(layout, src) {
+        (
+            "erase it and leave its partition EMPTY",
+            "with its partition left empty",
+        )
+    } else {
+        (
+            "erase it, or some of it, and put nothing of it back",
+            "without it",
+        )
+    }
+}
+
+/// What a restore does to SRC, which load makes nothing on, as the dump says
+/// it.
+pub(crate) fn left(layout: &Layout, src: &str) -> &'static str {
+    if in_luks(layout, src) {
+        "a restore leaves its LUKS container empty"
+    } else if is_leaf(layout, src) {
+        "a restore leaves its partition empty"
+    } else {
+        "a restore puts nothing of it back"
+    }
+}
+
+/// What the dump says of a partition SRC that nothing had mounted, if it is
+/// one of the user's own on the disk of a system that has its own tree backed
+/// up (`extra_at`): what a restore makes of it, and what to do.  Mounting it
+/// doesn't help there.
+pub(crate) fn extra_unmounted(layout: &Layout, src: &str) -> Option<(&'static str, String)> {
+    let (os, tree) = has_extra(&layout.v)?;
+    extra_at(layout, src).filter(Vec::is_empty)?;
+    let ty = layout.content(src).and_then(|c| s(c, "type"))?;
+    let (left, filled) = (
+        LEFT_EMPTY.contains(&ty.as_str()),
+        FILLED.contains(&ty.as_str()),
+    );
+    let anew = if left {
+        self::left(layout, src)
+    } else {
+        "a restore makes it anew, empty"
+    };
+    let if_used = if extra_esp(layout, src) {
+        "if another system starts from it"
+    } else {
+        "if it holds data"
+    };
+    (left || filled).then(|| {
+        (
+            anew,
+            format!(
+                "{if_used}, back it up another way (the backup of {os} is its own tree, {tree})"
+            ),
+        )
+    })
 }
 
 /// The LV that SRC is, as VG/LV; None: it isn't one.
-fn lv_name(layout: &Layout, src: &str) -> Option<String> {
+pub(crate) fn lv_name(layout: &Layout, src: &str) -> Option<String> {
     let d = layout.device(src)?;
     let dm = |k: &str| d.at(&["dm", k]).and_then(Value::as_str);
     (dm("target")? == "lvm").then(|| match (dm("vg"), dm("lv")) {
@@ -305,6 +594,14 @@ pub(crate) fn is_esp(d: &Value) -> bool {
         .is_some_and(|t| matches!(t.as_str(), crate::parttable::ESP | "0xef" | "ef"))
 }
 
+/// Whether fstab mounts the device DEV at /boot (`/boot/` is that too).
+fn at_boot(layout: &Layout, dev: &str) -> bool {
+    layout.arr(&["storage", "fstab"]).iter().any(|e| {
+        s(e, "file").is_some_and(|f| f.trim_end_matches('/') == "/boot")
+            && s(e, "resolves_to").as_deref() == Some(dev)
+    })
+}
+
 /// What format makes and then fills from the backup: a filesystem it
 /// records (`Builder::filesystems`), swap aside.
 pub(crate) const FILLED: [&str; 11] = [
@@ -313,15 +610,52 @@ pub(crate) const FILLED: [&str; 11] = [
 
 /// The filesystems whose partition format leaves empty: `BackOtter` makes
 /// neither.
-const LEFT_EMPTY: [&str; 2] = ["ntfs", "exfat"];
+pub(crate) const LEFT_EMPTY: [&str; 2] = ["ntfs", "exfat"];
 
-/// What `only_copy` says of a filesystem that a target holds: it is the one
-/// that the dump found.
-const FOUND: &str = ", as the dump found it";
+/// What `as_dumped` says of what a target holds: in `only_copy`'s words, and
+/// whether it is what the dump found, or that can't be told (`undated`).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+struct Is {
+    says: &'static str,
+    sure: bool,
+}
+
+const fn sure(says: &'static str) -> Is {
+    Is { says, sure: true }
+}
+
+const fn unsure(says: &'static str) -> Is {
+    Is { says, sure: false }
+}
+
+/// It is the one that the dump found.
+const FOUND: Is = sure(", as the dump found it");
 /// It may be that one, or one that an earlier restore made in its place.
-const UNSURE: &str = " (or one that a restore has made there since: it doesn't show which)";
+const UNSURE: Is =
+    unsure(" (or one that a restore has made there since: it doesn't show which)");
+/// Of the LUKS container that it is in, whose header says which luksFormat
+/// made it (`format_id`); and where that isn't known, or load puts the source's
+/// header back: load makes it with the source's UUID too.
+const SAME_LUKS: Is = sure(", in the LUKS container that the dump found");
+const IN_LUKS: Is =
+    unsure(", in LUKS (or one that a restore has made there since: it doesn't show which)");
+/// Of the LVM physical volume that it is on, whose UUID load gives it too.
+const ON_LVM: Is =
+    unsure(", on LVM (or one that a restore has made there since: it doesn't show which)");
+/// Of the md array that it is on: a member says when that was made, but for one
+/// in a dump that was made without root.
+const ON_MD: Is = sure(", on the md array that the dump found");
+const ON_SOME_MD: Is =
+    unsure(", on md (or one that a restore has made there since: it doesn't show which)");
 /// It is a FAT beside an own tree, where a restore puts nothing.
-const WITH_FILES: &str = ", with files on it";
+const WITH_FILES: Is = sure(", with files on it");
+/// It is a partition's content that no probe knows.
+const THERE: Is = sure("");
+
+/// The generation below which a btrfs is young: it goes up with each commit,
+/// one in 30 seconds while something is written, so that a new one is there
+/// after some days in use.
+const YOUNG: u64 = 10_000;
 
 /// What `only_copy` says of the filesystem C of the dump, of type TY and
 /// missing from the backup as LACK says, where DEV holds one of its type and
@@ -333,23 +667,31 @@ const WITH_FILES: &str = ", with files on it";
 ///     make);
 ///   - XFS: the same; one of the older format has none, and an older dump
 ///     doesn't say it: then one with nothing on it is new, if the dump's had
-///     more;
+///     more.  With another time than the dump's, only one with nothing on it
+///     is new: `xfs_repair` can make the root inode anew, whose time it is;
 ///   - btrfs: its `generation`, which only ever rises, and is low in a new
-///     one;
+///     one; a new one soon reaches that of a young one (`YOUNG`);
 ///   - bcachefs: its internal UUID, which format can't choose;
 ///   - NTFS and exFAT: load makes none;
-///   - FAT: nothing, but one that load made beside an own tree has no files.
+///   - what a filesystem beside an own tree is in or on: a member of an md
+///     array by the time that was made, a LUKS container by its `format_id`
+///     unless KEPT (the dump kept its header, which load puts back), an LVM
+///     physical volume by nothing;
+///   - FAT: nothing, but one that load made and put no files on has none.
 ///
-/// Where that can't tell, it is taken for C, and the text says so.  Of one
-/// that was mounted nowhere, only an ext, XFS or btrfs: the note alone says
-/// the others.
+/// Not by the space used, which grows with the size, and falls once a file is
+/// deleted (the user's decision, 2026-12-22: `undated`).  Where that can't
+/// tell, it is taken for C, and the text says so.
+/// One that was mounted nowhere is asked about beyond this
+/// (`may_hold_more`).
 fn as_dumped(
     ty: &str,
     lack: Lack,
+    kept: bool,
     c: &Value,
     here: &Value,
     dev: &dyn ByteSource,
-) -> Option<&'static str> {
+) -> Option<Is> {
     let n = |v: &Value, k: &str| v.get(k).and_then(Value::as_u64);
     let both = |k: &str| (n(c, k), n(here, k));
     let used = |v: &Value| super::target::used_bytes(ty, v);
@@ -357,19 +699,20 @@ fn as_dumped(
     match ty {
         "ext2" | "ext3" | "ext4" => match both("mkfs_time") {
             (Some(was), Some(is)) => (was == is).then_some(FOUND),
+            _ if less && as_made(ty, here) => None,
             _ => Some(UNSURE),
         },
         "xfs" => match both("mkfs_time") {
-            (Some(was), Some(is)) => (was == is).then_some(FOUND),
-            // (A new one's three inodes: the root, and two for real time.)
-            _ if less && in_use(here) == Some(3) => None,
+            (Some(was), Some(is)) if was == is => Some(FOUND),
+            (Some(_), Some(_)) if as_made(ty, here) => None,
+            _ if less && as_made(ty, here) => None,
             _ => Some(UNSURE),
         },
         "btrfs" => match both("generation") {
-            (Some(was), Some(is)) => (is >= was).then_some(FOUND),
+            (Some(was), Some(is)) if is < was => None,
+            (Some(YOUNG..), Some(_)) => Some(FOUND),
             _ => Some(UNSURE),
         },
-        _ if lack == Lack::Unmounted => None,
         "bcachefs" => match (s(c, "internal_uuid"), s(here, "internal_uuid")) {
             (Some(was), Some(is)) => (was == is).then_some(FOUND),
             _ => Some(UNSURE),
@@ -380,34 +723,393 @@ fn as_dumped(
             Ok(_) if lack == Lack::OwnTree => Some(WITH_FILES),
             _ => Some(UNSURE),
         },
-        "f2fs" | "nilfs2" | "jfs" => Some(UNSURE),
-        _ => None,
+        "crypto_LUKS" => match (s(c, "format_id"), s(here, "format_id")) {
+            (Some(was), Some(is)) if was != is => None,
+            (Some(_), Some(_)) if !kept => Some(SAME_LUKS),
+            _ => Some(IN_LUKS),
+        },
+        "LVM2_member" => Some(ON_LVM),
+        "linux_raid_member" => match both("creation_time") {
+            (Some(was), Some(is)) => (was == is).then_some(ON_MD),
+            _ => Some(ON_SOME_MD),
+        },
+        _ => Some(UNSURE),
     }
 }
 
-/// How many inodes the XFS of probe V has in use.
-fn in_use(v: &Value) -> Option<u64> {
-    let n = |k: &str| v.get(k).and_then(Value::as_u64);
-    n("inodes")?.checked_sub(n("free_inodes")?)
+/// Whether a filesystem of type TY that has the UUID of C, which was mounted
+/// nowhere when the dump was made, is asked about before it is erased though it
+/// is a newer one (`as_dumped`): HERE, a probe of it, doesn't say that it holds
+/// nothing, and what came onto it since an earlier restore is in no backup
+/// either.  Not an ext that was made at another time.
+fn may_hold_more(ty: &str, c: &Value, here: &Value) -> bool {
+    let made = |v: &Value| v.get("mkfs_time").and_then(Value::as_u64).filter(|&t| t != 0);
+    if ty.starts_with("ext") && made(c).is_some() && made(here).is_some() {
+        return false;
+    }
+    let used = |v: &Value| super::target::used_bytes(ty, v);
+    match (used(c), used(here)) {
+        (Some(was), Some(is)) if is < was => !as_made(ty, here),
+        _ => true,
+    }
 }
 
-/// The device of target T (the disk itself or one of its partitions) that
-/// holds right now what is filesystem C (`as_dumped`), missing from the backup
-/// as LACK says, and what to say of that: same type, same UUID.  None where
-/// nothing does, or nothing can be read.
-fn holding(sys: &Sys, t: &TargetDisk, c: &Value, lack: Lack) -> Option<(String, &'static str)> {
-    let ty = s(c, "type")?;
-    let uuid = s(c, "uuid")?.to_ascii_lowercase();
-    std::iter::once(&t.b).chain(t.parts.iter()).find_map(|b| {
-        let path = b.dev_path();
-        let f = sys.open_dev(&path)?;
-        let is = crate::probe::probe_all(&f).into_iter().find_map(|x| {
-            let of_it = x.kind == ty
-                && x.uuid.as_deref().map(str::to_ascii_lowercase).as_deref() == Some(uuid.as_str());
-            of_it.then(|| as_dumped(&ty, lack, c, &x.to_json(), &f))?
-        })?;
-        Some((path, is))
-    })
+/// Whether HERE, a filesystem of type TY, is known to hold no more than
+/// mkfs puts there, as an earlier restore's does.  By the inodes in use: an
+/// ext's first ten, lost+found and the orphan file, XFS's root and its
+/// realtime part's two.  Not by the space used, which grows with the size (a
+/// fresh XFS's log takes 64 MiB of 20 GiB, 2 GiB of 4 TiB).  An ext only
+/// with a creation time (mke2fs, so load, always gives one) and no log to
+/// replay (the counts may be old; an XFS's superblock doesn't say so).
+/// (Image files of 100 MiB to 10 TiB, 2026-12-22: mkfs.xfs 6.13.0, mke2fs
+/// 1.47.2.)  Never a btrfs: its superblock, all the probe reads, counts no
+/// inodes, and neither its nodes in use nor its generation tell small files,
+/// which are inside those nodes, from the subvolumes format makes in it
+/// (`btrfs_inside`).
+fn as_made(ty: &str, here: &Value) -> bool {
+    let n = |v: &Value, k: &str| v.get(k).and_then(Value::as_u64);
+    let features = here.get("features").and_then(Value::as_array);
+    let has = |k: &str| features.is_some_and(|f| f.iter().any(|x| x.as_str() == Some(k)));
+    let most = if ty == "xfs" {
+        3
+    } else if !ty.starts_with("ext")
+        || n(here, "mkfs_time").unwrap_or(0) == 0
+        || has("needs_recovery")
+    {
+        return false;
+    } else {
+        11 + u64::from(has("orphan_file"))
+    };
+    let used = n(here, "inodes").zip(n(here, "free_inodes"));
+    let used = used.and_then(|(all, free)| all.checked_sub(free));
+    used.is_some_and(|u| (1..=most).contains(&u))
+}
+
+/// Where target T holds what IS knows by its probe: each device (the disk
+/// itself or one of its partitions) with IS's answer.  Beside them, why it
+/// can't be said that T hasn't what was on SRC, source disk D or a
+/// partition of it: a device where it would be can't be read, and nothing
+/// was recognised there.  That is the partition that begins where SRC did.
+/// T has none there: any, or the disk itself (whatever is recognised on it),
+/// whose table may name one this system doesn't show: a GPT read from its
+/// backup, which Linux doesn't use, a logical partition whose link can't be
+/// read.  A table that does name it says so with no read error too.  Not
+/// where T is known to be another disk than D (the user's decision,
+/// 2026-12-22).  Off Linux (FAM), where a partition of the scan has no such
+/// node in /dev as a rule, by the scan's own reading.
+fn look_for<T>(
+    fam: Option<Family>,
+    sys: &Sys,
+    (d, src): (&Disk, &str),
+    t: &TargetDisk,
+    is: impl Fn(&Content, &dyn ByteSource) -> Option<T>,
+) -> (Vec<(String, T)>, Option<String>) {
+    let begins = d.parts.iter().find(|p| p.name == src);
+    let begins = begins.map(|p| p.start_lba.saturating_mul(d.sector_size / 512));
+    let there = |b: &BlockDev| begins.is_some() && b.start_sectors == begins;
+    let own = t.parts.iter().find(|p| there(p));
+    let (mut held, mut unread) = (Vec::new(), None);
+    for b in std::iter::once(&t.b).chain(&t.parts) {
+        let (found, why) = super::target::read_dev(sys, b, |f| {
+            let found = crate::probe::probe_all(f);
+            let its: Vec<T> = found.iter().filter_map(|x| is(x, f)).collect();
+            (found, its)
+        });
+        let (found, its) = found.unwrap_or_default();
+        held.extend(its.into_iter().map(|x| (b.name.clone(), x)));
+        if b.name == t.b.name {
+            // (The scan's: it read the table too.)
+            let of_disk = |w: &&String| w.starts_with(&format!("{} ", b.name));
+            let table = t.unread.as_ref().filter(of_disk).cloned();
+            // (Beside a table only what was on the disk itself is looked
+            // for there: over an older one, `wholedisk`.)
+            let itself = t.table.is_none() || src == d.name;
+            let why = table.or(why.filter(|_| itself));
+            let asked = own.is_none() && (begins.is_some() || found.is_empty());
+            unread = why.filter(|_| asked);
+        } else if found.is_empty() && begins.is_some() && (own.is_none() || there(b)) {
+            unread = unread.or(why);
+        }
+    }
+    let unit = t.b.logical_block_size.max(512) / 512;
+    let listed = |x: &Table| {
+        let mut starts = x.extents().into_iter().map(|e| e.1.saturating_mul(unit));
+        starts.any(|s| Some(s) == begins)
+    };
+    if own.is_none() && t.table.as_ref().is_some_and(listed) {
+        let why = "table lists a partition there that this system doesn't show";
+        unread = unread.or(Some(format!("{}'s {why}", t.b.name)));
+    }
+    if fam.is_some() {
+        let own = own.or(Some(&t.b).filter(|_| src == d.name));
+        let seen = own.map(|p| format!("{}: ", p.name));
+        let seen = seen.is_some_and(|n| t.signatures.iter().any(|x| x.starts_with(&n)));
+        unread = t.unread.clone().filter(|_| !seen);
+    }
+    (held, unread.filter(|_| !super::target::other_disk(d, &t.b)))
+}
+
+/// Whether DEV is source disk D or a partition of it.
+fn is_on(d: &Disk, dev: &str) -> bool {
+    d.name == dev || d.parts.iter().any(|p| p.name == dev)
+}
+
+/// Whether source disk O held C (a device's content, as the dump has it) itself: a clone (by
+/// its UUID, all there is to tell them apart by), another device of C's
+/// btrfs or md array.
+fn had(layout: &Layout, o: &Disk, c: &Value) -> bool {
+    let id = |x: &Value| (s(x, "type"), s(x, "uuid"));
+    let mut names = std::iter::once(&o.name).chain(o.parts.iter().map(|p| &p.name));
+    names.any(|n| super::reformat::dumped_content(layout, n).is_some_and(|x| id(x) == id(c)))
+}
+
+/// The targets of MAPPING this run wipes, each with its source disk: not
+/// those this session's partition stage wrote.
+fn wiped<'a>(
+    layout: &'a Layout,
+    sys: &Sys,
+    system: &'a System,
+    mapping: &Mapping,
+) -> Vec<(&'a Disk, &'a TargetDisk)> {
+    let pairs = mapping.pairs.iter();
+    pairs
+        .filter_map(|(d, t)| Some((layout.disk(d)?, system.disk(t)?)))
+        .filter(|(d, t)| !super::target::load_wrote(layout, d, t, sys))
+        .collect()
+}
+
+/// `look_for` on every target of WIPED, D's own first, each find with its
+/// target: kernel names move, so the disk SRC was on may be another source
+/// disk's target here, and is wiped all the same.  Not on the target of a
+/// source disk that had the same itself (TWIN): that is in the backup, or
+/// looked for there on its own account.  What can't be read (with its
+/// target) counts on D's own alone: elsewhere it says nothing of SRC.
+fn look_everywhere<'a, T>(
+    fam: Option<Family>,
+    sys: &Sys,
+    (d, src): (&Disk, &str),
+    wiped: &[(&'a Disk, &'a TargetDisk)],
+    twin: impl Fn(&Disk) -> bool,
+    is: impl Fn(&Content, &dyn ByteSource) -> Option<T>,
+) -> (
+    Vec<(&'a TargetDisk, String, T)>,
+    Option<(&'a TargetDisk, String)>,
+) {
+    let (mut held, mut unread) = (Vec::new(), None);
+    if let Some((_, t)) = wiped.iter().find(|(o, _)| o.name == d.name) {
+        let (found, why) = look_for(fam, sys, (d, src), t, &is);
+        unread = why.filter(|_| found.is_empty()).map(|w| (*t, w));
+        held.extend(found.into_iter().map(|(n, x)| (*t, n, x)));
+    }
+    for (o, t) in wiped {
+        if o.name != d.name && !twin(o) {
+            let (found, _) = look_for(fam, sys, (o, ""), t, &is);
+            held.extend(found.into_iter().map(|(n, x)| (*t, n, x)));
+        }
+    }
+    (held, unread)
+}
+
+/// Whether HERE (a probe of a target's device now) is container C (the
+/// content of a disk or partition in the dump: an md member's superblock, a
+/// LUKS header) as the dump found it: the same type and UUID, and made at
+/// the same time where both say when (an md member's `creation_time`, a
+/// LUKS header's `format_id`).  REMADE: load makes that container again
+/// under the source's UUID, so an earlier restore's carries it too; then
+/// the time is needed (not said: can't be told, false).
+pub(super) fn same_container(c: &Value, here: &Value, remade: bool) -> bool {
+    let (Some(ty), Some(uuid)) = (s(c, "type"), s(c, "uuid")) else {
+        return false;
+    };
+    if s(here, "type").as_deref() != Some(ty.as_str())
+        || !s(here, "uuid").is_some_and(|u| u.eq_ignore_ascii_case(&uuid))
+    {
+        return false;
+    }
+    let when = match ty.as_str() {
+        "linux_raid_member" => "creation_time",
+        "crypto_LUKS" => "format_id",
+        _ => return !remade,
+    };
+    let at = |v: &Value| v.get(when).filter(|x| !x.is_null()).cloned();
+    match (at(c), at(here)) {
+        (Some(a), Some(b)) => a == b,
+        _ => !remade,
+    }
+}
+
+/// Whether the dump has the array running that SRC, a member of one, is of (by
+/// the array's UUID): SRC was removed from it or kicked out at assembly (a
+/// degraded array), and holds a stale copy of what the running array has, so
+/// it isn't the only copy.
+pub(super) fn array_runs(layout: &Layout, src: &str) -> bool {
+    let uuid = layout.content(src).and_then(|c| s(c, "uuid"));
+    let Some(u) = uuid.map(|u| crate::source::parse::norm_uuid(&u)) else {
+        return false;
+    };
+    let arrays = layout.arr(&["storage", "md_arrays"]).iter();
+    arrays
+        .filter_map(|a| a.at(&["md", "uuid"]).and_then(Value::as_str))
+        .any(|a| crate::source::parse::norm_uuid(a) == u)
+}
+
+/// The disks and partitions whose content right now tells whether DEV's
+/// container (an md array, a LUKS container's crypt device, or DEV itself
+/// when it is a disk or partition) is the one the dump found, each by
+/// `same_container`: an md array's members (an earlier restore's
+/// `mdadm --create` gives them another creation time); a LUKS container's
+/// device (luksFormat gives it another `format_id`), or the array it is
+/// on.  None for a LUKS header the dump kept (luksHeaderRestore puts the
+/// same header back, so an earlier restore's is not told apart from the
+/// source's), nor through LVM or another device-mapper target
+/// (vgcfgrestore puts the same metadata back).
+fn marked_under(layout: &Layout, dev: &str, depth: usize) -> Vec<String> {
+    let mut out = Vec::new();
+    if is_leaf(layout, dev) {
+        out.push(dev.to_string());
+        return out;
+    }
+    if depth > 8 {
+        return out;
+    }
+    let d = layout.device(dev);
+    let slaves = layout.slaves(dev);
+    if d.and_then(|d| d.at(&["md", "members"])).is_some() {
+        for x in &slaves {
+            for l in marked_under(layout, x, depth + 1) {
+                if !out.contains(&l) {
+                    out.push(l);
+                }
+            }
+        }
+        return out;
+    }
+    let crypt = d.and_then(|d| d.at(&["dm", "target"])).and_then(Value::as_str) == Some("crypt");
+    if let ([x], true) = (slaves.as_slice(), crypt) {
+        let luks = layout.content(x).and_then(|c| s(c, "type")).as_deref() == Some("crypto_LUKS");
+        if !luks || (is_leaf(layout, x) && crate::luksheader::kept(&layout.v, x).is_some()) {
+            return out;
+        }
+        return marked_under(layout, x, depth + 1);
+    }
+    out
+}
+
+/// Where `held_now` found a container: the target's device that holds it
+/// (its node in /dev, or the name only the scan has, `scanned`), or why its
+/// place there can't be read.
+enum Place {
+    At(String),
+    Unread(String),
+}
+
+/// `Place::At`'s AT, a problem's `container_at`: the device's name.
+fn at_name(at: &str) -> &str {
+    at.strip_prefix("/dev/").unwrap_or(at)
+}
+
+/// Where one of LEAVES (source disks or partitions) holds its container
+/// right now as the dump found it (`same_container`, REMADE), on a target
+/// this run wipes (WIPED, `wiped`: the leaf's own disk's, or another source
+/// disk's, `look_everywhere`): the leaf, the target disk, `Place::At` the
+/// device, the container's type and UUID.  Where none does, the first leaf
+/// whose place on its own disk's target can't be read, with nothing of the
+/// container's type and UUID recognised there (`look_for`): `Place::Unread`,
+/// why.  FAM: the system load runs on (None: Linux); off Linux also by what
+/// the scan read (`scanned`), which doesn't say when a container was made,
+/// so not where REMADE needs that.
+fn held_now<'a>(
+    fam: Option<Family>,
+    layout: &Layout,
+    sys: &Sys,
+    wiped: &[(&'a Disk, &'a TargetDisk)],
+    leaves: &[String],
+    remade: bool,
+) -> Option<(String, &'a TargetDisk, Place, String, String)> {
+    let mut unread = None;
+    let found = leaves.iter().find_map(|leaf| {
+        let c = layout.content(leaf)?;
+        let (ty, uuid) = (s(c, "type")?, s(c, "uuid")?);
+        let d = layout.disks.iter().find(|d| is_on(d, leaf))?;
+        let twin = |o: &Disk| had(layout, o, c);
+        let (held, why) = look_everywhere(fam, sys, (d, leaf), wiped, twin, |x, _| {
+            let same = x
+                .uuid
+                .as_deref()
+                .is_some_and(|u| u.eq_ignore_ascii_case(&uuid));
+            (x.kind == ty && same).then(|| same_container(c, &x.to_json(), remade))
+        });
+        let at = held.iter().find(|(.., same)| *same);
+        let at = at.map(|(t, n, _)| (*t, format!("/dev/{n}")));
+        let at = at.or_else(|| {
+            if fam.is_none() || remade || !held.is_empty() {
+                return None;
+            }
+            // (Its own disk's target first, as `look_everywhere`.)
+            let own = wiped.iter().filter(|(o, _)| o.name == d.name);
+            let others = wiped.iter().filter(|(o, _)| o.name != d.name && !twin(o));
+            let mut all = own.chain(others);
+            all.find_map(|(_, t)| Some((*t, scanned(t, &ty, &uuid)?)))
+        });
+        let Some((t, at)) = at else {
+            if let Some((t, why)) = why {
+                unread.get_or_insert((leaf.clone(), t, Place::Unread(why), ty, uuid));
+            }
+            return None;
+        };
+        Some((leaf.clone(), t, Place::At(at), ty, uuid))
+    });
+    found.or(unread)
+}
+
+/// A container's type in words.
+fn container_words(ty: &str) -> &'static str {
+    match ty {
+        "crypto_LUKS" => "LUKS container",
+        "linux_raid_member" => "md array member",
+        _ => "container",
+    }
+}
+
+/// fstab's line for SRC, in words (" (fstab's line for /x, noauto)"), and
+/// its mount point; empty where none names it.
+fn fstab_line(layout: &Layout, src: &str) -> (String, String) {
+    match layout
+        .arr(&["storage", "fstab"])
+        .iter()
+        .find(|e| s(e, "resolves_to").as_deref() == Some(src))
+        .and_then(|e| Some((s(e, "file")?, s(e, "options").unwrap_or_default())))
+    {
+        Some((file, o)) => {
+            let how = if o.split(',').any(|x| x == "noauto") {
+                ", noauto"
+            } else {
+                ""
+            };
+            (format!(" (fstab's line for {file}{how})"), file)
+        }
+        None => (String::new(), String::new()),
+    }
+}
+
+/// Whether the partition stage, restoring in place, zeroes the start of
+/// the data of md array MD's members MEMBERS on every member that is a
+/// disk or partition (it zeroes their first `ZERO_HEAD` bytes; metadata
+/// 0.90 and 1.0 have no data offset): what sits at the array's start (a
+/// LUKS header) goes with it.  Assemble makes the array again with the
+/// source's data offset and --assume-clean, so what begins past that is
+/// still there afterwards.  A figure the dump lacks counts as zeroed.
+fn md_front_zeroed(layout: &Layout, members: &[String]) -> bool {
+    use super::commands::ZERO_HEAD;
+    let disks: Vec<&String> = members.iter().filter(|m| is_leaf(layout, m)).collect();
+    !disks.is_empty()
+        && disks.iter().all(|m| {
+            layout
+                .content(m)
+                .and_then(|c| c.get("data_offset_bytes"))
+                .and_then(Value::as_u64)
+                .is_none_or(|o| o < ZERO_HEAD)
+        })
 }
 
 /// Why no backup has the files of a filesystem, or not all of them:
@@ -447,9 +1149,12 @@ pub struct Unbacked {
     /// Fstab's mount point for it; empty: it has none.
     pub mount: String,
     pub lack: Lack,
-    /// Within a sentence: why they are in no backup, and what the restore
-    /// would do to them.
+    /// Within a sentence: why they are in no backup.
     pub why: String,
+    /// What this is, then, of what is on it: "its only copy", say.
+    pub copy: &'static str,
+    /// Within a sentence: what the restore would do to it.
+    pub then: String,
     /// Within a sentence: what to do for the next backup to have them; None:
     /// there is no simple way.
     pub way: Option<String>,
@@ -458,23 +1163,64 @@ pub struct Unbacked {
 }
 
 impl Unbacked {
+    /// Why they are in no backup, and what the restore would do to them:
+    /// within a sentence.  SURE: it is known to be what the dump found.
+    fn reason(&self, sure: bool) -> String {
+        let is = if sure { "is" } else { "may be" };
+        let (why, copy, then) = (&self.why, self.copy, &self.then);
+        format!("{why}: this {is} {copy}, and the restore would {then}")
+    }
+
+    /// What to do about DEV, its name for `--accept-empty`, before a restore
+    /// onto ON.  SURE: as `reason`'s.
+    fn todo(&self, dev: &str, on: &str, sure: bool) -> String {
+        let accepted = self.accepted;
+        let (then, off) = match self.lack {
+            Lack::Unmounted if sure => (" and", "copy off what it holds"),
+            Lack::Unmounted => (" to see what it holds, and", "copy that off"),
+            _ => (", then dump and", "copy off what it holds"),
+        };
+        match &self.way {
+            Some(way) => format!(
+                "{way}{then} back up again (or {off}) before restoring onto {on}, or give --accept-empty {dev} to restore {accepted}"
+            ),
+            // (A new backup hasn't it either, so that it is refused again.)
+            None => format!(
+                "back it up another way (or copy off what it holds), then give --accept-empty {dev} to restore onto {on} {accepted}"
+            ),
+        }
+    }
+
+    /// `only_copy`, TEXT, of what target T holds: DEV, its name, of type TY.
+    fn problem(&self, text: String, dev: &str, t: &TargetDisk, ty: &str) -> Problem {
+        Problem::new(ProblemCode::OnlyCopy, text)
+            .with("dev", dev)
+            .with("target", t.b.name.as_str())
+            .with("type", ty)
+            .with("mount", self.mount.as_str())
+            .with("why", self.lack.as_str())
+            .with("way", self.way.clone())
+    }
+
+    /// A of LAYOUT, which load leaves empty (load/apart.rs).
+    pub(crate) fn apart(layout: &Layout, a: &Apart) -> Self {
+        if a.at.is_empty() {
+            Self::nowhere(layout, &a.dev, a.holds.unread())
+        } else {
+            Self::extra(layout, &a.dev, &a.at)
+        }
+    }
+
     /// SRC of LAYOUT, mounted nowhere when the dump was made.
     fn unmounted(layout: &Layout, src: &str) -> Self {
-        let mut fstab = layout.arr(&["storage", "fstab"]).iter();
-        let line = fstab
-            .find(|e| s(e, "resolves_to").as_deref() == Some(src))
-            .and_then(|e| Some((s(e, "file")?, s(e, "options").unwrap_or_default())));
-        let (line, mount) = match line {
-            Some((file, o)) => {
-                let how = if o.split(',').any(|x| x == "noauto") {
-                    ", noauto"
-                } else {
-                    ""
-                };
-                (format!(" (fstab's line for {file}{how})"), file)
-            }
-            None => (String::new(), String::new()),
-        };
+        Self::nowhere(layout, src, "it was mounted nowhere when the dump was made")
+    }
+
+    /// SRC of LAYOUT, which nothing had read when the dump was made, as UNREAD
+    /// says.
+    fn nowhere(layout: &Layout, src: &str, unread: &str) -> Self {
+        let (then, accepted) = becomes(layout, src);
+        let (line, mount) = fstab_line(layout, src);
         // (Mounted, one beside an own tree is in no backup either: `extra`.)
         let tree = own_tree(&layout.v);
         let and = tree.map_or_else(String::new, |(os, tree)| {
@@ -484,11 +1230,11 @@ impl Unbacked {
             dev: src.to_string(),
             mount,
             lack: Lack::Unmounted,
-            why: format!(
-                "it was mounted nowhere when the dump was made{line}{and}, so no backup of files has what is on it: this is its only copy, and the restore would erase it and make it anew, EMPTY"
-            ),
+            why: format!("{unread}{line}{and}, so no backup of files has what is on it"),
+            copy: "its only copy",
+            then: then.to_string(),
             way: tree.is_none().then(|| "mount it".to_string()),
-            accepted: "with it made anew empty",
+            accepted,
         }
     }
 
@@ -498,28 +1244,30 @@ impl Unbacked {
         let (os, tree) = own_tree(&layout.v).unwrap_or_default();
         let mut fstab = layout.arr(&["storage", "fstab"]).iter();
         let line = fstab.find(|e| s(e, "resolves_to").as_deref() == Some(src));
-        let ty = layout.content(src).and_then(|c| s(c, "type"));
-        let (then, accepted) = if ty.is_some_and(|t| LEFT_EMPTY.contains(&t.as_str())) {
-            ("leave its partition EMPTY", "with its partition left empty")
-        } else if extra_esp(layout, src) {
-            (
-                "make it anew, EMPTY, so that a system that starts from it wouldn't any more",
-                "with it made anew empty",
-            )
-        } else {
-            ("make it anew, EMPTY", "with it made anew empty")
-        };
+        let (then, accepted) = becomes(layout, src);
         Self {
             dev: src.to_string(),
             mount: line.and_then(|e| s(e, "file")).unwrap_or_default(),
             lack: Lack::OwnTree,
             why: format!(
-                "the backup of {os} is its own tree, {tree}, so no backup of files has what is on it, though it was mounted at {} when the dump was made: this is its only copy, and the restore would erase it and {then}",
+                "the backup of {os} is its own tree, {tree}, so no backup of files has what is on it, though it was mounted at {} when the dump was made",
                 at.join(", ")
             ),
+            copy: "its only copy",
+            then: then.to_string(),
             way: None,
             accepted,
         }
+    }
+
+    /// SRC of LAYOUT, if it is an `extra_partition`.
+    pub(super) fn beside(layout: &Layout, src: &str) -> Option<Self> {
+        let at = extra_partition(layout, src)?;
+        Some(if at.is_empty() {
+            Self::unmounted(layout, src)
+        } else {
+            Self::extra(layout, src, &at)
+        })
     }
 }
 
@@ -530,21 +1278,140 @@ fn disk_of<'a>(layout: &'a Layout, dev: &str) -> Option<&'a Disk> {
     disks.find(|d| d.name == dev || d.parts.iter().any(|p| p.name == dev))
 }
 
+/// The target of WIPED that holds right now what no backup has of X, and the
+/// device there with what that says of it (`as_dumped`); or, where none does,
+/// one whose place for it can't be read (`look_for`'s reason), so that isn't
+/// known.  C: what the dump has on X's device; HOLDS: what that is, if load
+/// makes nothing of it (apart.rs).
+fn held_of<'a>(
+    layout: &Layout,
+    sys: &Sys,
+    wiped: &[(&'a Disk, &'a TargetDisk)],
+    x: &Unbacked,
+    c: Option<&Value>,
+    holds: Option<&Holds>,
+) -> Option<(&'a TargetDisk, Result<(String, Is), String>)> {
+    let src = &x.dev;
+    // (Beside an own tree nothing is put back, mounted or not.)
+    let beside = beside_the_tree(layout, src);
+    let lack = match x.lack {
+        Lack::Unmounted if beside => Lack::OwnTree,
+        lack => lack,
+    };
+    // In LUKS there, on LVM or on md, that is what a target shows.
+    let on = if beside {
+        under(layout, src)
+    } else {
+        vec![src.clone()]
+    };
+    let mut all = Vec::new();
+    for on in &on {
+        // The source disk it is on: that disk's target first.
+        let Some(d) = disk_of(layout, on) else {
+            continue;
+        };
+        let part = d.parts.iter().find(|p| p.name == *src);
+        if let (Some(holds), Some(part)) = (holds, part) {
+            let is = match holds {
+                Holds::Unknown(_) => THERE,
+                _ => FOUND,
+            };
+            let twin = |o: &Disk| c.is_some_and(|c| had(layout, o, c)) || apart::cloned(d, part, o);
+            let own = wiped.iter().filter(|(o, _)| o.name == d.name);
+            let others = wiped.iter().filter(|(o, _)| o.name != d.name && !twin(o));
+            let mut there = own.chain(others);
+            let at = there.find_map(|(_, t)| Some((*t, apart::found(sys, t, d, part, holds)?)));
+            let nothing = |_: &Content, _: &dyn ByteSource| None::<()>;
+            all.push(match at {
+                Some((t, at)) => (t, Ok((at, is))),
+                None => match look_everywhere(None, sys, (d, on), wiped, |_| true, nothing).1 {
+                    Some((t, why)) => (t, Err(why)),
+                    None => continue,
+                },
+            });
+            continue;
+        }
+        let shows = if on == src { c } else { layout.content(on) };
+        let Some((shows, ty)) = shows.and_then(|x| Some((x, s(x, "type")?))) else {
+            continue;
+        };
+        // (One without, a FAT with no volume ID, is found nowhere; but its
+        // place may be one that can't be read.)
+        let uuid = s(shows, "uuid");
+        let kept = crate::luksheader::kept(&layout.v, on).is_some();
+        let twin = |o: &Disk| had(layout, o, shows);
+        // (Not a container that it is in, nor an ESP, which the boot stage fills.)
+        let asked = x.lack == Lack::Unmounted
+            && on == src
+            && !layout.device(src).is_some_and(is_esp);
+        // (Linux alone: only its dumps say what was mounted, `unbacked`.)
+        let (held, unread) = look_everywhere(None, sys, (d, on), wiped, twin, |here, f| {
+            let ids = here.uuid.as_deref().zip(uuid.as_deref());
+            let same = here.kind == ty && ids.is_some_and(|(a, b)| a.eq_ignore_ascii_case(b));
+            same.then(|| {
+                let here = here.to_json();
+                let is = as_dumped(&ty, lack, kept, shows, &here, f);
+                is.or((asked && may_hold_more(&ty, shows, &here)).then_some(UNSURE))
+            })
+        });
+        let held = held.into_iter();
+        let mut held: Vec<_> = held
+            .filter_map(|(t, n, is)| Some((t, Ok((format!("/dev/{n}"), is?)))))
+            .collect();
+        if held.is_empty() {
+            all.extend(unread.map(|(t, why)| (t, Err(why))));
+        }
+        all.append(&mut held);
+    }
+    let rank = |x: &Result<(String, Is), String>| match x {
+        Ok((_, is)) if is.sure => 0,
+        Ok(_) => 1,
+        Err(_) => 2,
+    };
+    all.into_iter().min_by_key(|(_, x)| rank(x))
+}
+
 /// A plan problem, `only_copy`, for each filesystem format makes anew whose
 /// files are in no backup, or not all (BUILT's `unbacked`: mounted nowhere
 /// when the dump was made, hidden by another mount, or outside the system's
-/// own tree), when the target this run wipes or formats holds it right now
-/// as the dump found it: the source's own disk, restored in place, where it
-/// is the only copy (no backup of files has it).  The restore would erase
-/// it and report
-/// success (audit r2stacks-3: a data partition back with 0 of its files; a
-/// noauto /boot back without its kernels, stopping at `grub>`).  Not where
-/// the target is blank or holds something else (new disks, or the old one
-/// dead: the note says what comes back empty), nor where this session's
-/// partition stage wrote the target, nor on a run that wipes and formats
-/// nothing (a resume of later stages).  `--accept-empty DEV` makes it
-/// anew empty all the same; the note still says so.
+/// own tree), when a target this run wipes or formats holds it right now as
+/// the dump found it: the source's own disk, restored in place or as another
+/// source disk's target (`look_everywhere`), where it is the only copy (no
+/// backup of files has it).  The restore would erase it and report success
+/// (audit r2stacks-3: a data partition back with 0 of its files; a noauto
+/// /boot back without its kernels, stopping at `grub>`).  Not where the
+/// target is blank or holds something else (new disks, or the old one dead:
+/// the note says what comes back empty), nor where this session's partition
+/// stage wrote the target, nor on a run that wipes and formats nothing (a
+/// resume of later stages).  `--accept-empty DEV` makes it anew empty all the
+/// same; the note still says so.  Refused as well where that can't be told:
+/// the place it was in can't be read (`unread`, why; `look_for`), or one of
+/// its type and UUID is there and it doesn't show whether an earlier restore
+/// made it (`undated`: `as_dumped`; the user's decisions, 2026-12-22).
+///
+/// A filesystem on an md array or in a LUKS container (audit list A item
+/// 8, A27's md and LUKS exclusions) by the container under it
+/// (`marked_under`): refused where a target holds that container right now
+/// as the dump found it, made at the same time (`same_container`; an
+/// earlier restore's is made anew).  Not through LVM, nor in a LUKS
+/// container whose header the dump kept, nor for a LUKS header from a dump
+/// that doesn't say which luksFormat made it (`format_id`): the note alone.
+/// Beside an own tree those are refused too (`held_of`).
+///
+/// And a container the dump found closed, which load makes nothing on
+/// (BUILT's `closed`: a LUKS container no crypt device was open on, crypto-1;
+/// an md member of no running array), where a target this run's partition
+/// stage wipes holds it right now as the dump found it: the dump couldn't
+/// see inside it, so this is its only copy, and the stage erases it (on an
+/// md array, a LUKS header in the array's first `ZERO_HEAD` bytes,
+/// `md_front_zeroed`).  `--accept-empty DEV` lets it be erased.
+///
+/// Both by `held_now`: on any target this run wipes, as the plain one, and
+/// refused as well where no target holds the container and its place can't
+/// be read (`unread`, as the plain one's).  FAM: the system load runs on
+/// (None: Linux).
 pub(crate) fn only_copy_problems(
+    fam: Option<Family>,
     layout: &Layout,
     opts: &Options,
     sys: &Sys,
@@ -553,66 +1420,226 @@ pub(crate) fn only_copy_problems(
     built: &Built,
 ) -> Vec<Problem> {
     let mut out = Vec::new();
-    let wipes = super::target::partition_runs(layout, opts, system, sys, mapping);
-    if built.unbacked.is_empty() || !(wipes || opts.only == Some(Stage::Format)) {
+    if built.unbacked.is_empty() && built.closed.is_empty() {
         return out;
     }
+    let wipes = super::target::partition_runs(layout, opts, system, sys, mapping);
+    if !(wipes || opts.only == Some(Stage::Format)) {
+        return out;
+    }
+    let wiped = wiped(layout, sys, system, mapping);
+    if wipes {
+        out.extend(closed_problems(fam, layout, opts, sys, &wiped, built));
+    }
+    let apart = apart::all(layout);
     for x in &built.unbacked {
         let src = &x.dev;
+        let holds = apart.iter().find(|a| a.dev == *src).map(|a| &a.holds);
+        let names = names_of(layout, src);
+        if names.iter().any(|n| opts.accept_empty.contains(n)) {
+            continue;
+        }
+        // (As the dump has it, not as --reformat makes it: that is what the
+        // target still holds.)
+        let c = super::reformat::dumped_content(layout, src);
+        let ty = c.and_then(|c| s(c, "type"));
+        let ty = ty
+            .or(holds.map(|h| h.kind().to_string()))
+            .unwrap_or_default();
+        // (Format makes nothing on it.)
+        if !wipes && !FILLED.contains(&ty.as_str()) {
+            continue;
+        }
+        if disk_of(layout, src).is_none() && !beside_the_tree(layout, src) {
+            out.extend(c.and_then(|c| stacked_only_copy(layout, sys, &wiped, x, c)));
+            continue;
+        }
+        let Some((t, held)) = held_of(layout, sys, &wiped, x, c, holds) else {
+            continue;
+        };
+        let dev = lv_name(layout, src).unwrap_or_else(|| src.clone());
+        let label = c
+            .and_then(|c| s(c, "label"))
+            .map(|l| format!(" \"{l}\""))
+            .unwrap_or_default();
+        let (on, accepted) = (t.path(), x.accepted);
+        let text = match &held {
+            Ok((at, is)) => {
+                let is_on = match holds {
+                    Some(h) => h.on(at, is.says),
+                    None => format!("its {ty}{label} is on {at} right now{}", is.says),
+                };
+                format!(
+                    "{dev}: {is_on}, but {}; {}",
+                    x.reason(is.sure),
+                    x.todo(&dev, &on, is.sure)
+                )
+            }
+            Err(why) => {
+                let its = holds.map_or_else(|| format!("its {ty}{label}"), Holds::its);
+                format!(
+                    "{dev}: {why}, so it isn't known whether {its} is still on {on}; {}; copy off what can still be read of {on}, or restore onto another disk, or give --accept-empty {dev} to restore {accepted}",
+                    x.reason(false)
+                )
+            }
+        };
+        let mut p = x.problem(text, &dev, t, &ty);
+        match held {
+            Ok((_, is)) if !is.sure => p = p.with("undated", true),
+            Ok(_) => {}
+            Err(why) => p = p.with("unread", why),
+        }
+        out.push(p);
+    }
+    out
+}
+
+/// `only_copy_problems`' problem for X, a filesystem C on an md array or in a
+/// LUKS container: where a target of WIPED holds the container under it as the
+/// dump found it (`marked_under`, `held_now`), or none does and its place can't
+/// be read (`unread`).  Its fields as the plain one's, and the container's
+/// type and where it is (`container`, `container_at`; not with `unread`),
+/// as `zfs_stale_pool`'s.
+fn stacked_only_copy(
+    layout: &Layout,
+    sys: &Sys,
+    wiped: &[(&Disk, &TargetDisk)],
+    x: &Unbacked,
+    c: &Value,
+) -> Option<Problem> {
+    let src = &x.dev;
+    let leaves = marked_under(layout, src, 0);
+    // (Linux alone, as `held_of`.)
+    let (leaf, t, place, cty, uuid) = held_now(None, layout, sys, wiped, &leaves, true)?;
+    let ty = s(c, "type").unwrap_or_default();
+    let label = s(c, "label")
+        .map(|l| format!(" \"{l}\""))
+        .unwrap_or_default();
+    let what = container_words(&cty);
+    let path = t.path();
+    let text = match &place {
+        Place::At(at) => format!(
+            "{src}: its {ty}{label} is on {src}, over the {what} {leaf} (UUID {uuid}), which is on {at} right now, as the dump found it, but {}; {}",
+            x.reason(true),
+            x.todo(src, &path, true)
+        ),
+        Place::Unread(why) => format!(
+            "{src}: {why}, so it isn't known whether the {what} {leaf} (UUID {uuid}) under its {ty}{label} is still on {path}; {}; copy off what can still be read of {path}, or restore onto another disk, or give --accept-empty {src} to restore {}",
+            x.reason(false),
+            x.accepted
+        ),
+    };
+    let p = x.problem(text, src, t, &ty).with("container", cty.as_str());
+    Some(match place {
+        Place::At(at) => p.with("container_at", at_name(&at)),
+        Place::Unread(why) => p.with("unread", why),
+    })
+}
+
+/// `only_copy_problems`' problems for the containers the dump found closed
+/// (BUILT's `closed`), on a run whose partition stage wipes: where a target
+/// of WIPED holds one right now as the dump found it, or none does and its
+/// place can't be read (`held_now`, `unread`).  Not Linux's alone: a Linux
+/// disk beside another system's own has its containers closed there.  FAM:
+/// the system load runs on (None: Linux).
+fn closed_problems(
+    fam: Option<Family>,
+    layout: &Layout,
+    opts: &Options,
+    sys: &Sys,
+    wiped: &[(&Disk, &TargetDisk)],
+    built: &Built,
+) -> Vec<Problem> {
+    let mut out = Vec::new();
+    for src in &built.closed {
         if opts.accept_empty.contains(src) {
             continue;
         }
         let Some(c) = layout.content(src) else { continue };
         let ty = s(c, "type").unwrap_or_default();
-        // (Format makes nothing on it.)
-        if !wipes && LEFT_EMPTY.contains(&ty.as_str()) {
-            continue;
-        }
-        // The source disk it is on, and that disk's target.
-        let Some(d) = disk_of(layout, src) else {
+        // On a disk or partition, itself; on an md array (a closed LUKS
+        // container there), its members, where the stage zeroes the
+        // array's start.
+        let leaves = if is_leaf(layout, src) {
+            vec![src.clone()]
+        } else {
+            let members = layout.slaves(src);
+            if layout.device(src).and_then(|d| d.at(&["md", "members"])).is_none()
+                || !md_front_zeroed(layout, &members)
+            {
+                continue;
+            }
+            marked_under(layout, src, 0)
+        };
+        let Some((leaf, t, place, cty, cuuid)) = held_now(fam, layout, sys, wiped, &leaves, false)
+        else {
             continue;
         };
-        let Some(t) = mapping.target_of(&d.name).and_then(|n| system.disk(n)) else {
-            continue;
-        };
-        if super::target::load_wrote(layout, d, t, sys) {
-            continue;
-        }
-        let Some((at, is)) = holding(sys, t, c, x.lack) else {
-            continue;
-        };
-        let label = s(c, "label")
-            .map(|l| format!(" \"{l}\""))
-            .unwrap_or_default();
-        let (on, accepted) = (t.path(), x.accepted);
-        let then = match x.lack {
-            Lack::Unmounted => " and",
-            _ => ", then dump and",
-        };
-        let todo = match &x.way {
-            Some(way) => format!(
-                "{way}{then} back up again (or copy off what it holds) before restoring onto {on}, or give --accept-empty {src} to restore {accepted}"
-            ),
-            // (A new backup hasn't it either, so that it is refused again.)
-            None => format!(
-                "back it up another way (or copy off what it holds), then give --accept-empty {src} to restore onto {on} {accepted}"
-            ),
-        };
-        out.push(
-            Problem::new(
-                ProblemCode::OnlyCopy,
-                format!(
-                    "{src}: its {ty}{label} is on {at} right now{is}, but {}; {todo}",
-                    x.why
-                ),
+        let uuid = s(c, "uuid").unwrap_or_default();
+        let (what, gone, way) = if ty == "crypto_LUKS" {
+            let tab = layout
+                .arr(&["storage", "crypttab"])
+                .iter()
+                .find(|e| {
+                    s(e, "resolves_to").as_deref() == Some(src.as_str())
+                        || s(e, "device").is_some_and(|d| {
+                            !uuid.is_empty() && d.eq_ignore_ascii_case(&format!("UUID={uuid}"))
+                        })
+                })
+                .and_then(|e| s(e, "name"))
+                .map(|n| format!(" (crypttab's {n})"))
+                .unwrap_or_default();
+            (
+                format!("it holds a LUKS container{tab} (UUID {uuid}) that was closed when the dump was made"),
+                "the LUKS header",
+                "open it (cryptsetup open)",
             )
+        } else {
+            let name = s(c, "label")
+                .map(|l| format!(" \"{l}\""))
+                .unwrap_or_default();
+            (
+                format!("it is a member of an md array{name} (UUID {uuid}) that wasn't running when the dump was made"),
+                "the md superblock",
+                "assemble the array (mdadm --assemble)",
+            )
+        };
+        let under = if leaf == *src {
+            "it".to_string()
+        } else {
+            format!(
+                "the {} {leaf} (UUID {cuuid}) under it",
+                container_words(&cty)
+            )
+        };
+        let path = t.path();
+        // (Opened, no backup of such a system has it either.)
+        let way = match crate::covered::tree_of(&layout.v) {
+            None => format!(
+                "{way} and mount what it holds, then dump and back up again (or copy off what it holds) before restoring onto {path}, or"
+            ),
+            Some((os, tree)) => format!(
+                "the backup of {os} is its own tree, {tree}: {way} and copy off what it holds, then"
+            ),
+        };
+        let text = match &place {
+            Place::At(at) => format!(
+                "{src}: {what}, and {under} is on {at} right now, as the dump found it; the dump couldn't see inside it, so no backup of files has what is in it: this is its only copy, and the restore would erase it (load makes {src} anew with nothing on it, not even {gone}); {way} give --accept-empty {src} to restore with it erased"
+            ),
+            Place::Unread(why) => format!(
+                "{src}: {what}, and {why}, so it isn't known whether {under} is still on {path}; the dump couldn't see inside it, so no backup of files has what is in it: this may be its only copy, and the restore would erase it (load makes {src} anew with nothing on it, not even {gone}); copy off what can still be read of {path}, or restore onto another disk, or give --accept-empty {src} to restore with it erased"
+            ),
+        };
+        let p = Problem::new(ProblemCode::OnlyCopy, text)
             .with("dev", src.as_str())
             .with("target", t.b.name.as_str())
             .with("type", ty.as_str())
-            .with("mount", x.mount.as_str())
-            .with("why", x.lack.as_str())
-            .with("way", x.way.clone()),
-        );
+            .with("mount", "")
+            .with("container", cty.as_str());
+        out.push(match place {
+            Place::At(at) => p.with("container_at", at_name(&at)),
+            Place::Unread(why) => p.with("unread", why),
+        });
     }
     out
 }
@@ -630,9 +1657,10 @@ pub struct StalePool {
 }
 
 /// A plan problem, `zfs_stale_pool`, for each device of such a pool
-/// (BUILT's `zfs_stale`) whose target this run's partition stage wipes
-/// while it holds that pool's label right now (a `zfs_member` of the
-/// stale GUID): the source's own disk restored in place with --erase.
+/// (BUILT's `zfs_stale`) where a target this run's partition stage wipes
+/// holds that pool's label right now (a `zfs_member` of the stale GUID):
+/// the source's own disk restored in place with --erase, or as another
+/// source disk's target (`look_everywhere`).
 /// No backup has that pool (the dump didn't read it: it wasn't imported),
 /// and the partition stage zeroes its labels, so the restore would erase
 /// it and report success (audit list A entry 6, FIXES Batch 3 concern 2).
@@ -643,8 +1671,11 @@ pub struct StalePool {
 /// note alone, as before), nor where this session's partition stage wrote
 /// the target, nor on a run whose partition stage doesn't run (nothing
 /// else touches the device: nothing is made on it).  `--accept-empty DEV`
-/// lets it be erased; the note still says so.
+/// lets it be erased; the note still says so.  Refused as well where the
+/// place it was in can't be read (`unread`, why; `look_for`).  FAM: the
+/// system load runs on (None: Linux).
 pub(crate) fn stale_pool_problems(
+    fam: Option<Family>,
     layout: &Layout,
     opts: &Options,
     sys: &Sys,
@@ -658,44 +1689,54 @@ pub(crate) fn stale_pool_problems(
     {
         return out;
     }
+    let wiped = wiped(layout, sys, system, mapping);
     for z in &built.zfs_stale {
         if opts.accept_empty.contains(&z.dev) || z.guid.is_empty() {
             continue;
         }
-        let Some(d) = layout
-            .disks
-            .iter()
-            .find(|d| d.name == z.dev || d.parts.iter().any(|p| p.name == z.dev))
-        else {
+        let Some(d) = layout.disks.iter().find(|d| is_on(d, &z.dev)) else {
             // On LUKS, md or LVM: what is under it (review-today P-5).
-            out.extend(stacked_stale_problem(layout, sys, system, mapping, z));
+            out.extend(stacked_stale_problem(fam, layout, sys, &wiped, z));
             continue;
         };
-        let Some(t) = mapping.target_of(&d.name).and_then(|n| system.disk(n)) else {
-            continue;
+        // (The pool's other devices.)
+        let twin = |o: &Disk| {
+            let mut pool = built.zfs_stale.iter().filter(|x| x.guid == z.guid);
+            o.name != d.name && pool.any(|x| is_on(o, &x.dev))
         };
-        if super::target::load_wrote(layout, d, t, sys) {
-            continue;
-        }
-        let Some(at) = std::iter::once(&t.b)
-            .chain(t.parts.iter())
-            .find(|b| {
-                sys.open_dev(&b.dev_path()).is_some_and(|f| {
-                    crate::probe::probe_all(&f).iter().any(|x| {
-                        x.kind == "zfs_member" && x.uuid.as_deref() == Some(z.guid.as_str())
-                    })
-                })
-            })
-            .map(BlockDev::dev_path)
-        else {
-            continue;
-        };
+        let (held, unread) = look_everywhere(fam, sys, (d, &z.dev), &wiped, twin, |x, _| {
+            (x.kind == "zfs_member" && x.uuid.as_deref() == Some(z.guid.as_str())).then_some(())
+        });
+        let at = held.first().map(|(t, n, ())| (*t, format!("/dev/{n}")));
+        let at = at.or_else(|| {
+            let mut there = wiped.iter().filter(|(o, _)| !twin(o));
+            there.find_map(|(_, t)| Some((*t, scanned(t, "zfs_member", &z.guid)?)))
+        });
         let (dev, pool, guid, live) = (&z.dev, &z.pool, &z.guid, &z.live_guid);
+        let Some((t, at)) = at else {
+            let Some((t, why)) = unread else { continue };
+            out.push(
+                Problem::new(
+                    ProblemCode::ZfsStalePool,
+                    format!(
+                        "{dev}: {why}, so it isn't known whether the exported ZFS pool {pool} (GUID {guid}) is still there; it is not the imported {pool} (GUID {live}) that the backup has: it wasn't imported when the dump was made, so no backup has it, and the restore would erase it (the partition stage wipes {}); copy off what can still be read of that disk, or restore onto another one, or give --accept-empty {dev} to restore with it erased",
+                        t.path()
+                    ),
+                )
+                .with("dev", dev.as_str())
+                .with("target", t.b.name.as_str())
+                .with("pool", pool.as_str())
+                .with("guid", guid.as_str())
+                .with("live_guid", live.as_str())
+                .with("unread", why),
+            );
+            continue;
+        };
         out.push(
             Problem::new(
                 ProblemCode::ZfsStalePool,
                 format!(
-                    "{dev}: the exported ZFS pool {pool} (GUID {guid}) is on {at} right now, and it is not the imported {pool} (GUID {live}) that the backup has: it wasn't imported when the dump was made, so no backup has it, and the restore would erase it (the partition stage wipes {}); if it holds data, import it under another name (`zpool import {guid} NEWNAME`) and dump and back up again, or restore onto another disk; if it is an old install's leftover, clear its labels (`zpool labelclear`) or give --accept-empty {dev} to restore with it erased",
+                    "{dev}: the exported ZFS pool {pool} (GUID {guid}) is on {at} right now, and it is not the imported {pool} (GUID {live}) that the backup has: it wasn't imported when the dump was made, so no backup has it, and the restore would erase it (the partition stage wipes {}); if it holds data, dump again on the system that the backup is of: that says how to have it in the next backup, under another name (`zpool import -N {guid} NEWNAME`), or restore onto another disk; if it is an old install's leftover, clear its labels (`zpool labelclear`) or give --accept-empty {dev} to restore with it erased",
                     t.path()
                 ),
             )
@@ -707,6 +1748,19 @@ pub(crate) fn stale_pool_problems(
         );
     }
     out
+}
+
+/// The device of T on which the scan found what has the type TY and UUID (a
+/// ZFS pool's label: its GUID): on illumos and NetBSD a partition's name
+/// isn't one in /dev, nor NetBSD's name of a whole disk, and only the scan
+/// has read it.
+fn scanned(t: &TargetDisk, ty: &str, uuid: &str) -> Option<String> {
+    t.signatures.iter().find_map(|x| {
+        let (name, rest) = x.split_once(": ")?;
+        let id = rest.strip_prefix(ty)?.strip_prefix(" UUID=")?;
+        let id = id.split(' ').next()?;
+        id.eq_ignore_ascii_case(uuid).then(|| name.to_string())
+    })
 }
 
 /// Whether DEV is one of LAYOUT's disks or partitions.
@@ -836,75 +1890,59 @@ fn erased_under(layout: &Layout, dev: &str, depth: usize) -> Vec<String> {
     out
 }
 
-/// Whether container C as the dump found it and HERE (a probe of it now)
-/// were made at the same time, where both say when (an md member's
-/// superblock does: an earlier restore's `mdadm --create` gives a new one;
-/// a LUKS header doesn't say).
-fn same_creation(c: &Value, here: &Value) -> bool {
-    let n = |v: &Value| v.get("creation_time").and_then(Value::as_u64);
-    match (n(c), n(here)) {
-        (Some(a), Some(b)) => a == b,
-        _ => true,
-    }
-}
-
 /// LA6's `zfs_stale_pool` for a stale pool whose device Z is no disk or
 /// partition (ZFS on LUKS, on md; review-today P-5): refused when a
 /// disk or partition under it whose wipe erases the pool (`erased_under`)
 /// is on a target this run's partition stage wipes, not written by this
 /// session's partition stage, and holds right now the container it held
 /// when the dump was made (its LUKS header or md superblock: the same type
-/// and UUID; an md member's creation time too, `same_creation`).  What is
-/// inside a LUKS container can't be read without its key, so the container
-/// stands for the pool: an earlier restore's disk, which carries the
-/// source's LUKS UUID too, is refused as well, and `--accept-empty DEV`
-/// goes on.  Plain dm-crypt (no header to know it by)
-/// isn't something load restores.
+/// and UUID; an md member's creation time and a LUKS header's `format_id`
+/// too, where both say, `same_container`).  What is inside a LUKS
+/// container can't be read without its key, so the container stands for
+/// the pool: an earlier restore's disk, which carries the source's LUKS
+/// UUID too, is refused as well where the dump doesn't say which
+/// luksFormat made it (dumps before `format_id`), and `--accept-empty DEV`
+/// goes on.  Plain dm-crypt (no header to know it by) isn't something load
+/// restores.  Refused as well where the container isn't found and its
+/// place can't be read (`unread`, `held_now`).  WIPED: the targets this
+/// run wipes (`wiped`).
 fn stacked_stale_problem(
+    fam: Option<Family>,
     layout: &Layout,
     sys: &Sys,
-    system: &System,
-    mapping: &Mapping,
+    wiped: &[(&Disk, &TargetDisk)],
     z: &StalePool,
 ) -> Option<Problem> {
-    let found = erased_under(layout, &z.dev, 0)
-        .into_iter()
-        .find_map(|leaf| {
-            let c = layout.content(&leaf)?;
-            let (ty, uuid) = (s(c, "type")?, s(c, "uuid")?);
-            let d = layout
-                .disks
-                .iter()
-                .find(|d| d.name == leaf || d.parts.iter().any(|p| p.name == leaf))?;
-            let t = mapping.target_of(&d.name).and_then(|n| system.disk(n))?;
-            if super::target::load_wrote(layout, d, t, sys) {
-                return None;
-            }
-            let at = std::iter::once(&t.b).chain(t.parts.iter()).find(|b| {
-                sys.open_dev(&b.dev_path()).is_some_and(|f| {
-                    crate::probe::probe_all(&f).iter().any(|x| {
-                        x.kind == ty
-                            && x.uuid
-                                .as_deref()
-                                .is_some_and(|u| u.eq_ignore_ascii_case(&uuid))
-                            && same_creation(c, &x.to_json())
-                    })
-                })
-            })?;
-            Some((leaf, t, at.name.clone(), at.dev_path(), ty, uuid))
-        })?;
-    let (leaf, t, at_name, at, ty, uuid) = found;
-    let what = match ty.as_str() {
-        "crypto_LUKS" => "LUKS container",
-        "linux_raid_member" => "md array member",
-        _ => "container",
-    };
+    let leaves = erased_under(layout, &z.dev, 0);
+    let (leaf, t, place, ty, uuid) = held_now(fam, layout, sys, wiped, &leaves, false)?;
+    let what = container_words(&ty);
     let (dev, pool, guid, live) = (&z.dev, &z.pool, &z.guid, &z.live_guid);
+    let at = match place {
+        Place::At(at) => at,
+        Place::Unread(why) => {
+            return Some(
+                Problem::new(
+                    ProblemCode::ZfsStalePool,
+                    format!(
+                        "{dev}: {why}, so it isn't known whether the {what} {leaf} (UUID {uuid}) is still there, with the exported ZFS pool {pool} (GUID {guid}) in it; it is not the imported {pool} (GUID {live}) that the backup has: it wasn't imported when the dump was made, so no backup has it, and the restore would erase it (the partition stage wipes {}, and with it that {what}); copy off what can still be read of that disk, or restore onto another one, or give --accept-empty {dev} to restore with it erased",
+                        t.path()
+                    ),
+                )
+                .with("dev", dev.as_str())
+                .with("target", t.b.name.as_str())
+                .with("pool", pool.as_str())
+                .with("guid", guid.as_str())
+                .with("live_guid", live.as_str())
+                .with("container", ty.as_str())
+                .with("unread", why),
+            );
+        }
+    };
     Some(
         Problem::new(
             ProblemCode::ZfsStalePool,
             format!(
-                "{dev}: the exported ZFS pool {pool} (GUID {guid}) is on {dev}, over the {what} {leaf} (UUID {uuid}), which is on {at} right now, and it is not the imported {pool} (GUID {live}) that the backup has: it wasn't imported when the dump was made, so no backup has it, and the restore would erase it (the partition stage wipes {}, and with it that {what}); if it holds data, open what it is on, import it under another name (`zpool import {guid} NEWNAME`) and dump and back up again, or restore onto another disk; if it is an old install's leftover, clear its labels (`zpool labelclear`) or give --accept-empty {dev} to restore with it erased",
+                "{dev}: the exported ZFS pool {pool} (GUID {guid}) is on {dev}, over the {what} {leaf} (UUID {uuid}), which is on {at} right now, and it is not the imported {pool} (GUID {live}) that the backup has: it wasn't imported when the dump was made, so no backup has it, and the restore would erase it (the partition stage wipes {}, and with it that {what}); if it holds data, open what it is on and dump again on the system that the backup is of: that says how to have it in the next backup, under another name (`zpool import -N {guid} NEWNAME`), or restore onto another disk; if it is an old install's leftover, clear its labels (`zpool labelclear`) or give --accept-empty {dev} to restore with it erased",
                 t.path()
             ),
         )
@@ -914,29 +1952,89 @@ fn stacked_stale_problem(
         .with("guid", guid.as_str())
         .with("live_guid", live.as_str())
         .with("container", ty.as_str())
-        .with("container_at", at_name.as_str()),
+        .with("container_at", at_name(&at)),
     )
 }
 
 impl Builder<'_> {
     /// Whether --accept-empty's DEV names a filesystem format makes anew
     /// that `only_copy` may refuse: it was mounted nowhere when the dump was
-    /// made, or another mount hid it, or it is an `extra_partition`.
+    /// made, or another mount hid it, or it is an `extra_partition`, by any of
+    /// `names_of`; or a container the dump found closed, or a btrfs's seed
+    /// device (load/seeds.rs).
     pub(crate) fn accepts_unbacked(&self, dev: &str) -> bool {
         self.layout.content(dev).is_some_and(|c| {
             let ty = s(c, "type").unwrap_or_default();
-            let left = LEFT_EMPTY.contains(&ty.as_str());
-            let extra = || extra_partition(self.layout, dev).is_some();
             let hidden = || {
-                (left || FILLED.contains(&ty.as_str()))
-                    && disk_of(self.layout, dev).is_some()
+                (LEFT_EMPTY.contains(&ty.as_str()) || FILLED.contains(&ty.as_str()))
+                    && !marked_under(self.layout, dev, 0).is_empty()
                     && self.is_hidden(dev)
             };
-            self.unbacked(dev, c)
-                .is_some_and(|(_, _, mounted)| !mounted || extra())
-                || (left && extra())
-                || hidden()
+            let lost = self.unbacked(dev, c);
+            lost.is_some_and(|(_, _, mounted)| !mounted) || hidden()
+        }) || self.closed_container(dev)
+            || self.accepts_beside(dev)
+            || super::seeds::is_seed(&self.layout.v, dev)
+    }
+
+    /// The same of what is beside an own tree.
+    fn accepts_beside(&self, dev: &str) -> bool {
+        if own_tree(&self.layout.v).is_none() {
+            return false;
+        }
+        let apart = apart::all(self.layout);
+        let made = |n: &str| {
+            let ty = self.layout.content(n).and_then(|c| s(c, "type"));
+            ty.is_some_and(|t| FILLED.contains(&t.as_str()) || LEFT_EMPTY.contains(&t.as_str()))
+                && extra_partition(self.layout, n).is_some()
+        };
+        let parts = self.layout.disks.iter().flat_map(|d| &d.parts);
+        let over = ["md_arrays", "dm_devices"].into_iter();
+        let over = over.flat_map(|k| self.layout.arr(&["storage", k]));
+        let mut all = parts
+            .map(|p| p.name.as_str())
+            .chain(over.filter_map(|d| d.get_str("name")));
+        all.any(|n| {
+            (apart.iter().any(|a| a.dev == n) || made(n))
+                && names_of(self.layout, n).iter().any(|x| x == dev)
         })
+    }
+
+    /// Whether SRC, a disk, partition or md array load makes, holds a
+    /// container the dump found closed, which assemble doesn't make and
+    /// format makes nothing on: a LUKS container no crypt device was open
+    /// on (crypto-1), or, on a disk or partition, a member of no md array
+    /// the dump has (one that wasn't running; not a member removed or
+    /// kicked out of an array the dump has running, by the array's UUID:
+    /// a stale copy of what that array holds).  Not an LV's (`closed_lv_note`
+    /// says that: vgcfgrestore puts the LV back where it was), nor a raw
+    /// volume's (its bytes come back).
+    pub(crate) fn closed_container(&self, src: &str) -> bool {
+        let Some(ty) = self.layout.content(src).and_then(|c| s(c, "type")) else {
+            return false;
+        };
+        let on = |sect: &str, crypt: bool| {
+            self.layout
+                .arr(&["storage", sect])
+                .iter()
+                .filter(|d| {
+                    !crypt || d.at(&["dm", "target"]).and_then(Value::as_str) == Some("crypt")
+                })
+                .filter_map(|d| s(d, "name"))
+                .any(|n| self.sits_on(&n, src, 0))
+        };
+        let leaf = is_leaf(self.layout, src);
+        let md = self
+            .layout
+            .device(src)
+            .and_then(|d| d.at(&["md", "members"]))
+            .is_some();
+        let made = self.names.dev(src).is_some() && !self.is_raw_volume(src);
+        made && match ty.as_str() {
+            "crypto_LUKS" => (leaf || md) && !on("dm_devices", true),
+            "linux_raid_member" => leaf && !on("md_arrays", false) && !array_runs(self.layout, src),
+            _ => false,
+        }
     }
 
     /// On an own-tree system, a plan problem for the used disks that hold
@@ -948,33 +2046,33 @@ impl Builder<'_> {
         let Some((os, tree)) = own_tree(&self.layout.v) else {
             return;
         };
-        let out = outside(self.layout);
-        let mut others = Vec::new();
-        let mut system = Vec::new();
-        for d in self.layout.disks.iter().filter(|d| d.used) {
-            if out.contains(&d.name) {
-                others.push((d.name.clone(), d.describe()));
-            } else {
-                system.push(d.name.clone());
-            }
-        }
         // No disk holds the tree: the dump's own problems say why (its
         // refusals); every filesystem gets the note below.
-        if others.is_empty() || system.is_empty() {
+        let Some((others, system)) = other_disks(self.layout) else {
             return;
-        }
-        let text = self.images_text(os, tree, &others).unwrap_or_else(|| {
+        };
+        let out: Vec<String> = others.iter().map(|(n, _)| n.clone()).collect();
+        let stuck = self.cant_leave_out(&out, &system);
+        let text = self.images_text(os, tree, &others, stuck.as_deref());
+        let text = text.unwrap_or_else(|| {
             let what: Vec<&str> = others.iter().map(|(_, d)| d.as_str()).collect();
+            let todo = stuck.clone().unwrap_or_else(|| {
+                format!(
+                    "to leave it out (no target, nothing erased or written there), give load --leave-out-disk {}; or dump again with --only-disk {}",
+                    out.join(" --leave-out-disk "),
+                    system.join(" --only-disk ")
+                )
+            });
             format!(
-                "{os}: the dump has {} too, which holds nothing of the backup's tree: its files aren't in the backup ({tree}), so a restore would erase its target and leave it empty; to leave it out (no target, nothing erased or written there), give load --leave-out-disk {}; or dump again with --only-disk {}",
-                what.join("; "),
-                out.join(" --leave-out-disk "),
-                system.join(" --only-disk ")
+                "{os}: the dump has {} too, which holds nothing of the backup's tree: its files aren't in the backup ({tree}), so a restore would erase its target and leave it empty; {todo}",
+                what.join("; ")
             )
         });
         // `disks`: what --leave-out-disk takes, one a disk (bko-rescue's
         // offer to leave them out, holt-json.md "Plan problems").
+        // None where load leaves them all in: nothing to offer.
         let images = images_on(self.layout, &out);
+        let out = if stuck.is_some() { Vec::new() } else { out };
         self.coded(
             Problem::new(ProblemCode::DiskNotInBackup, text)
                 .with("disks", out)
@@ -984,15 +2082,53 @@ impl Builder<'_> {
         );
     }
 
+    /// What to do about the disks NAMES, which `disk_not_in_backup` refuses,
+    /// where load can't leave them out (`Layout::leave_out_disks`: one has a
+    /// ZFS pool's label): why, and to dump again with the system's, SYSTEM,
+    /// alone; within a sentence.  None: it can.
+    pub(crate) fn cant_leave_out(&self, names: &[String], system: &[String]) -> Option<String> {
+        let l = self.layout;
+        if l.leave_out_disks(names).problems.is_empty() {
+            return None;
+        }
+        let of = |d: &&Disk| names.contains(&d.name) && d.has_pool_label();
+        let zfs = l.disks.iter().filter(of).map(|d| d.name.as_str());
+        let zfs: Vec<&str> = zfs.collect();
+        let why = if zfs.is_empty() {
+            String::new()
+        } else {
+            format!(", as a ZFS pool's vdev is on {}", zfs.join(" and on "))
+        };
+        // (dump --only-disk refuses to leave out a volume group in use.)
+        let on = |g: &&Value| {
+            let mut pvs = g.arr_at(&["physical_volumes"]).iter();
+            pvs.any(|p| s(p, "device").is_some_and(|d| l.on_disks(&d, names, 0)))
+        };
+        let vgs = l.arr(&["storage", "lvm", "volume_groups"]).iter();
+        let vgs: Vec<String> = vgs.filter(on).filter_map(|g| s(g, "name")).collect();
+        let first = if vgs.is_empty() {
+            String::new()
+        } else {
+            let vgs = vgs.join(" ");
+            format!(" once no volume group there is in use (`vgchange -an {vgs}`)")
+        };
+        Some(format!(
+            "load can't leave {} out{why}: dump again with --only-disk {}{first}",
+            if names.len() == 1 { "it" } else { "them" },
+            system.join(" --only-disk ")
+        ))
+    }
+
     /// What `disk_not_in_backup` says of OTHERS, disks that system OS's backup,
     /// TREE, has only images of (each one's name, and its description): those
-    /// images, and what would come back empty beside them.  None: the backup
-    /// has no image of what is on them.
+    /// images, what would come back empty beside them, and what to do (STUCK:
+    /// `cant_leave_out`'s).  None: the backup has no image of what is on them.
     pub(crate) fn images_text(
         &self,
         os: &str,
         tree: &str,
         others: &[(String, String)],
+        stuck: Option<&str>,
     ) -> Option<String> {
         let names: Vec<String> = others.iter().map(|(n, _)| n.clone()).collect();
         let what: Vec<&str> = others.iter().map(|(_, d)| d.as_str()).collect();
@@ -1015,10 +2151,18 @@ impl Builder<'_> {
             format!(", and {}, would come back EMPTY", lost.join(", and "))
         };
         // (dump --only-disk refuses to leave out a volume group in use.)
+        let todo = stuck.map_or_else(
+            || {
+                format!(
+                    "to leave {disks} out (no target, nothing erased or written there, so not {that} either), give load --leave-out-disk {}",
+                    names.join(" --leave-out-disk ")
+                )
+            },
+            str::to_string,
+        );
         Some(format!(
-            "{os}: the dump has {} too, of which the backup has only the {images}: {its} files aren't in the backup ({tree}), so a restore would erase {targets} and write nothing back but {that}{empty}; to leave {disks} out (no target, nothing erased or written there, so not {that} either), give load --leave-out-disk {}",
-            what.join("; "),
-            names.join(" --leave-out-disk ")
+            "{os}: the dump has {} too, of which the backup has only the {images}: {its} files aren't in the backup ({tree}), so a restore would erase {targets} and write nothing back but {that}{empty}; {todo}",
+            what.join("; ")
         ))
     }
 
@@ -1059,12 +2203,13 @@ impl Builder<'_> {
         // starts at its start) is what holds the files, as the dump has it.
         // An ESP: the boot stage puts the boot loader back into it
         // (Proxmox's, TrueNAS's, a mirror's other ESPs are mounted nowhere
-        // as a rule), but not into another system's beside an own tree.
+        // as a rule), but not into another system's beside an own tree, nor
+        // the kernels into one that fstab has at /boot.
         let held = d
             .get("holders")
             .and_then(Value::as_array)
             .is_some_and(|a| !a.is_empty());
-        let left_to_boot = is_esp(d) && !extra_esp(self.layout, src);
+        let left_to_boot = is_esp(d) && !extra_esp(self.layout, src) && !at_boot(self.layout, src);
         if held || d.get("esp_image").is_some() || left_to_boot {
             return None;
         }
@@ -1138,10 +2283,12 @@ impl Builder<'_> {
         devs.iter().any(|n| self.lv_name(n).is_some())
     }
 
-    /// Whether a `not_restored` note names one of DEVS already.
+    /// Whether a `not_restored` note names one of DEVS already (a seed
+    /// device's says what it comes back as, not whether its files do).
     pub(crate) fn said_unbacked(&self, devs: &[String]) -> bool {
         self.note_codes.iter().any(|n| {
             n.code == NoteCode::NotRestored
+                && n.str_field("what") != Some(super::seeds::WHAT)
                 && n.str_field("device")
                     .is_some_and(|d| devs.iter().any(|x| x == d))
         })
@@ -1153,9 +2300,7 @@ impl Builder<'_> {
     /// the others named.  Of an NTFS or exFAT format says it itself.
     pub(crate) fn unbacked_note(&mut self, src: &str, c: &Value) {
         if s(c, "type").is_some_and(|t| LEFT_EMPTY.contains(&t.as_str())) {
-            if let Some(at) = extra_partition(self.layout, src) {
-                self.unbacked.push(Unbacked::extra(self.layout, src, &at));
-            }
+            self.unbacked.extend(Unbacked::beside(self.layout, src));
             return;
         }
         let Some((devs, at, mounted)) = self.unbacked(src, c) else {
@@ -1165,6 +2310,14 @@ impl Builder<'_> {
         // (load/covered.rs says so).
         if mounted && self.read_as_cover(&devs) {
             return;
+        }
+        let lost = if mounted {
+            Unbacked::beside(self.layout, src)
+        } else {
+            Some(Unbacked::unmounted(self.layout, src))
+        };
+        if !self.unbacked.iter().any(|x| x.dev == src) {
+            self.unbacked.extend(lost);
         }
         let once = mounted && self.on_lv(&devs);
         if once && self.said_unbacked(&devs) {
@@ -1178,6 +2331,7 @@ impl Builder<'_> {
         } else {
             String::new()
         };
+        let c = super::reformat::dumped_content(self.layout, src).unwrap_or(c);
         let ty = s(c, "type").unwrap_or_default();
         let label = s(c, "label")
             .map(|l| format!(" \"{l}\""))
@@ -1236,14 +2390,6 @@ impl Builder<'_> {
         } else {
             "if it holds data"
         };
-        let lost = if mounted {
-            extra_partition(self.layout, src).map(|at| Unbacked::extra(self.layout, src, &at))
-        } else {
-            Some(Unbacked::unmounted(self.layout, src))
-        };
-        if !self.unbacked.iter().any(|x| x.dev == src) {
-            self.unbacked.extend(lost);
-        }
         let text = format!(
             "{shown}: WARNING: its {ty}{label}{too} is made anew, EMPTY: {why}, so no backup of files has what was on it, and whatever the target holds there is erased; {if_used}, {how} before restoring onto that disk"
         );

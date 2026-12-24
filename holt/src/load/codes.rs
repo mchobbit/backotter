@@ -66,6 +66,7 @@ codes! {
         SectorSize => "sector_size",
         ReadOnly => "read_only",
         InUse => "in_use",
+        UseUnknown => "use_unknown",
         Held => "held",
         NotBlank => "not_blank",
         HeldUnreleasable => "held_unreleasable",
@@ -93,6 +94,7 @@ codes! {
         RepoHasPassword => "repo_has_password",
         EraseRequired => "erase_required",
         RemakeAfterRestore => "remake_after_restore",
+        OtherSnapshot => "other_snapshot",
         TreeNotTargets => "tree_not_targets",
         OpenRefused => "open_refused",
         KeyLost => "key_lost",
@@ -100,6 +102,7 @@ codes! {
         ArchiverMissing => "archiver_missing",
         ArchiverNotBko => "archiver_not_bko",
         ToolMissing => "tool_missing",
+        ToolFailed => "tool_failed",
         LvmTooOld => "lvm_too_old",
         ThinUnsupported => "thin_unsupported",
         ZfsFeatureUnknown => "zfs_feature_unknown",
@@ -111,10 +114,12 @@ codes! {
         OpalKeySize => "opal_key_size",
         LuksInlineIntegrity => "luks_inline_integrity",
         FsUnrecognised => "fs_unrecognised",
+        BootAreaMissing => "boot_area_missing",
         OnlyCopy => "only_copy",
         ZfsStalePool => "zfs_stale_pool",
         DiskNotInBackup => "disk_not_in_backup",
         RawImageMissing => "raw_image_missing",
+        DumpMisread => "dump_misread",
         FromBugReport => "from_bug_report",
         NotRoot => "not_root",
         Unsupported => "unsupported",
@@ -126,6 +131,7 @@ codes! {
     /// Plan notes: holt-json.md's "Notes".
     NoteCode {
         TargetBigger => "target_bigger",
+        TargetUnread => "target_unread",
         FitChange => "fit_change",
         FitGrowElsewhere => "fit_grow_elsewhere",
         PoolRenamed => "pool_renamed",
@@ -142,6 +148,7 @@ codes! {
         ZfsFeaturesUnchecked => "zfs_features_unchecked",
         KernelMountUnchecked => "kernel_mount_unchecked",
         RawImagesUnchecked => "raw_images_unchecked",
+        SnapshotUnchecked => "snapshot_unchecked",
         DuplicateName => "duplicate_name",
         Bystanders => "bystanders",
         NotRestored => "not_restored",
@@ -159,6 +166,7 @@ pub enum RefusalCode {
     BootDisk,
     RunningRoot,
     InUse,
+    UseUnknown,
     BackupDrive,
     ReadOnly,
     SectorSize,
@@ -166,10 +174,11 @@ pub enum RefusalCode {
 }
 
 impl RefusalCode {
-    pub const ALL: [Self; 7] = [
+    pub const ALL: [Self; 8] = [
         Self::BootDisk,
         Self::RunningRoot,
         Self::InUse,
+        Self::UseUnknown,
         Self::BackupDrive,
         Self::ReadOnly,
         Self::SectorSize,
@@ -181,6 +190,7 @@ impl RefusalCode {
             Self::BootDisk => "boot_disk",
             Self::RunningRoot => "running_root",
             Self::InUse => "in_use",
+            Self::UseUnknown => "use_unknown",
             Self::BackupDrive => "backup_drive",
             Self::ReadOnly => "read_only",
             Self::SectorSize => "sector_size",
@@ -580,6 +590,36 @@ mod tests {
         }
         for r in REFORMAT_REASONS {
             assert!(ref_row.contains(&format!("`{r}`")), "{r}");
+        }
+        // Every field sizes.rs gives its problems, whose one code is
+        // layout_inconsistent, is in that row (og2 review 2026-12-23).
+        let sizes = include_str!("sizes.rs")
+            .split("#[cfg(test)]")
+            .next()
+            .unwrap();
+        assert!(
+            sizes
+                .split("ProblemCode::")
+                .skip(1)
+                .all(|x| x.starts_with("LayoutInconsistent")),
+            "sizes.rs gives another code too: its fields aren't all this row's"
+        );
+        // (The literal may start on the next line: rustfmt wraps.)
+        let fields: Vec<&str> = sizes
+            .split(".with(")
+            .skip(1)
+            .filter_map(|x| x.trim_start().strip_prefix('"')?.split('"').next())
+            .collect();
+        assert!(
+            fields.contains(&"dev") && fields.contains(&"last_usable_lba"),
+            "{fields:?}"
+        );
+        let inconsistent = row("layout_inconsistent");
+        for f in fields {
+            assert!(
+                inconsistent.contains(&format!("`{f}`")),
+                "sizes.rs gives layout_inconsistent the field {f}, not in its row"
+            );
         }
         // The candidates' refusals, as the plan document's field list
         // gives them.

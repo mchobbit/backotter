@@ -587,10 +587,10 @@ Built on the Mac 2026-12-09; run in QEMU on two farm hosts 2026-12-10 to
   Among them, whatever of the system's ZFS the dump couldn't learn and load
   then refuses (2026-12-24): a `zpool` or `zfs` that fails or hangs with ZFS
   mounted or pools imported (`storage.zfs.tools.error`, or a pool without its
-  vdev tree), a pool its labels show in use where `zpool list` gives no
-  answer and no ZFS is mounted, and an encrypted clone outside its encryption
-  root.  A pool that was exported or destroyed isn't one, though load refuses
-  it too.
+  vdev tree), an encrypted clone outside its encryption root, and any pool
+  whose labels are on the disks but that isn't imported, exported and
+  destroyed ones too: the warning says to import it, or to leave its disks
+  out (`--exclude-disk`) or clear its labels.
   `bko-store warnings LAYOUT` sorts them: `refused`, `ask` (the restore
   needs a decision: it asks about `--leave-out-disk`, and stops, naming the
   option, without `--accept-empty` or `--accept-luks-defaults`),

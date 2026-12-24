@@ -3141,6 +3141,51 @@ fn aux_label(l: &Value) -> bool {
         && matches!(l.get("state").and_then(Value::as_u64), Some(3 | 4))
 }
 
+/// What label record L (`storage.zfs.pools_from_labels`) is beside POOLS,
+/// the imported ones (`label_pool`).
+pub(crate) enum LabelPool<'a> {
+    /// No pool of its own: a hot spare's or a cache device's (`aux_label`).
+    Aux,
+    /// One of POOLS.
+    Imported,
+    /// Another pool than this one of POOLS, which has its name.
+    Namesake(&'a Value),
+    /// None of POOLS: the dump has none of its settings or datasets, so
+    /// load refuses it.
+    NotImported,
+}
+
+/// By GUID where both have one: a stale exported pool of the same name (an
+/// earlier install's rpool) isn't the imported one (audit zfs-3).
+pub(crate) fn label_pool<'a>(l: &Value, pools: &'a [Value]) -> LabelPool<'a> {
+    if aux_label(l) {
+        return LabelPool::Aux;
+    }
+    let n = s(l, "name").unwrap_or_default();
+    let named = |q: &Value| s(q, "name").as_deref() == Some(n.as_str());
+    let g = guid_text(l.get("pool_guid"));
+    let is = |q: &Value| match (&g, imported_guid(q)) {
+        (Some(g), Some(qg)) => *g == qg,
+        _ => named(q),
+    };
+    if pools.iter().any(is) {
+        return LabelPool::Imported;
+    }
+    pools.iter().find(|q| named(q)).map_or(LabelPool::NotImported, LabelPool::Namesake)
+}
+
+/// The label records of the dump's ZFS section ZFS that `Builder::items`
+/// refuses the dump for, as pools that weren't imported; DM, its dm devices.
+/// The dump asks too, to say so (`report::unimported_pool_warnings`).
+pub(crate) fn unimported_pools<'a>(zfs: &'a Value, dm: &[Value]) -> Vec<&'a Value> {
+    let pools = zfs.arr_at(&["tools", "imported_pools"]);
+    zfs.arr_at(&["pools_from_labels"])
+        .iter()
+        .filter(|l| !super::rawvol::pool_in_raw_volumes(dm, l))
+        .filter(|l| matches!(label_pool(l, pools), LabelPool::NotImported))
+        .collect()
+}
+
 /// Dataset properties `zfs create -o` can't take.
 const DS_PROPS_SKIP: [&str; 7] = [
     "pbkdf2salt",
@@ -4197,27 +4242,19 @@ impl Builder<'_> {
             if self.pool_in_raw_volumes(p) {
                 continue;
             }
-            if aux_label(p) {
+            // (`unimported_pools` tells the dump which these refuse.)
+            let pool = label_pool(p, &pools);
+            if matches!(pool, LabelPool::Aux) {
                 self.aux_note(p, &pools);
                 continue;
             }
-            // By GUID where both have one: a stale exported pool of the
-            // same name (an earlier install's rpool) isn't the imported one
-            // (audit zfs-3).
-            let g = guid_text(p.get("pool_guid"));
-            let is = |q: &Value| match (&g, imported_guid(q)) {
-                (Some(g), Some(qg)) => *g == qg,
-                _ => s(q, "name").as_deref() == Some(n.as_str()),
-            };
-            if !pools.iter().any(is) {
+            if !matches!(pool, LabelPool::Imported) {
                 let t = format!("ZFS pool {n} has labels on disk but wasn't imported when the dump was made, so its properties and datasets weren't recorded");
-                let Some(q) = pools
-                    .iter()
-                    .find(|q| s(q, "name").as_deref() == Some(n.as_str()))
-                else {
+                let LabelPool::Namesake(q) = pool else {
                     self.problems.push(t);
                     continue;
                 };
+                let g = guid_text(p.get("pool_guid"));
                 // Another pool of an imported pool's name (an earlier
                 // install's rpool): the imported one is made from its own
                 // labels (`pool_labels`, by GUID), and this one isn't made,

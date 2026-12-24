@@ -2087,9 +2087,12 @@ five were closed on 2026-11-05 (bko-holt 0.2.0):
    When `zpool` or `zfs` fails, or runs out of its 10 minutes for a walk
    through the datasets, the dump says so in `storage.zfs.tools.error`, and
    load refuses the layout.  It also refuses one without a pool's vdev tree
-   (`zpool status` failed), one with a pool that the labels on disk show in
-   use while `zpool list` gave no answer (`tools` is null then, with no ZFS
-   mounted), and one with an encrypted clone outside its encryption root.
+   (`zpool status` failed), one with a pool that wasn't imported, whose
+   labels alone are on the disks (`commands::unimported_pools`, which the
+   dump asks too: exported and destroyed ones, and any while `zpool list`
+   gave no answer; not a hot spare's or cache device's label, an imported
+   pool's namesake or a pool inside raw volumes), and one with an encrypted
+   clone outside its encryption root.
    Each is a warning that is also in the layout's `restore_refused`
    (`Sys::warn_refused`), so `dump` prints it on standard error and
    bko-stick-backup says it before it asks and ends PARTIAL

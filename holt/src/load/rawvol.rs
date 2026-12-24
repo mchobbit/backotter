@@ -250,6 +250,23 @@ enum RawUnder {
     Zfs,
 }
 
+/// Whether every device of NAMES (one at least) is a raw volume of DM, the
+/// dump's dm devices.
+fn all_raw<'v>(dm: &[Value], names: impl Iterator<Item = &'v str>) -> bool {
+    let raw = |n: &str| {
+        dm.iter()
+            .any(|d| d.get_str("name") == Some(n) && d.get("raw_volume").is_some_and(|r| !r.is_null()))
+    };
+    let mut names = names.peekable();
+    names.peek().is_some() && names.all(raw)
+}
+
+/// Whether the ZFS pool of label record P (`pools_from_labels`) lies in raw
+/// volumes of DM alone: it comes back with their bytes.
+pub(crate) fn pool_in_raw_volumes(dm: &[Value], p: &Value) -> bool {
+    all_raw(dm, p.arr_at(&["member_devices"]).iter().filter_map(Value::as_str))
+}
+
 impl Builder<'_> {
     /// The dm devices the dump took as raw volumes (`raw_volume` set).
     pub(crate) fn raw_dms(&self) -> Vec<Value> {
@@ -886,12 +903,7 @@ impl Builder<'_> {
 
     /// Whether every device of NAMES (one at least) is a raw volume.
     fn all_raw<'v>(&self, names: impl Iterator<Item = &'v str>) -> bool {
-        let names: Vec<&str> = names.collect();
-        let raw = self.raw_dms();
-        !names.is_empty()
-            && names
-                .iter()
-                .all(|n| raw.iter().any(|d| s(d, "name").as_deref() == Some(n)))
+        all_raw(self.layout.arr(&["storage", "dm_devices"]), names)
     }
 
     /// Whether volume group VG lies in raw volumes alone (a virtual
@@ -905,11 +917,9 @@ impl Builder<'_> {
         )
     }
 
-    /// Whether the ZFS pool of label record P (`pools_from_labels`) lies in
-    /// raw volumes alone.
+    /// `pool_in_raw_volumes`, of this layout.
     pub(crate) fn pool_in_raw_volumes(&self, p: &Value) -> bool {
-        let devs = p.get("member_devices").and_then(Value::as_array);
-        self.all_raw(devs.into_iter().flatten().filter_map(Value::as_str))
+        pool_in_raw_volumes(self.layout.arr(&["storage", "dm_devices"]), p)
     }
 
     /// The dump's device of LV VG/LV itself (not a layer of it).

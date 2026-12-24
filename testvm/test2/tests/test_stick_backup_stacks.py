@@ -432,9 +432,10 @@ sync() { :; }
         self.assertIn("Also: a restore will refuse", out)
 
     def test_a_failed_zfs_from_the_layout_to_the_result(self):
-        # What the dump marks when the system's zpool or zfs gave no answer
-        # (holt/src/report/zfs.rs) ends PARTIAL, never powered off; a layout
-        # without ZFS, or with one that answers, ends as before.
+        # What the dump marks when the system's zpool or zfs gave no answer,
+        # or a pool isn't imported (holt/src/report/zfs.rs), ends PARTIAL,
+        # never powered off; a layout without ZFS, or with one that answers,
+        # ends as before.
         t = SCRIPT.read_text()
         read = re.search(r'^"\$STOREPY" warnings "\$WORK/layout.json".*?^fi\n', t, re.M | re.S).group(0)
         ends = re.search(r"^\[\[ \$PARTIAL -eq 0 && -z \$RESTORE \]\] \|\| RESULT=PARTIAL$", t, re.M).group(0)
@@ -446,6 +447,7 @@ sync() { :; }
         pool = {"imported_pools": [{"name": "rpool"}], "datasets": []}
         lost = ["zpool status rpool failed: the pool's vdev tree isn't recorded",
                 "ZFS: the labels on sda4 have the pool tank in use, but `zpool list` failed",
+                "ZFS: the labels on sdb1 have the pool old exported, and it isn't imported here",
                 "ZFS: rpool/work is encrypted with the key of rpool/secure"]
         for why, tools in [(w, pool) for w in lost] + [(None, None), (None, pool)]:
             layout = {"storage": {"zfs": {"tools": tools}}, "warnings": ["something else"] + [why] * bool(why)}

@@ -24,7 +24,7 @@ pub use btrfs::{btrfs_reachable_path, parse_btrfs_qgroups, parse_btrfs_subvol_li
 pub use sources::{
     BackupSource, MountHint, backup_sources, not_backed_up, unmatched_fstab, zfs_mounted_twice,
 };
-pub(crate) use zfs::unlisted_pool_warnings;
+pub(crate) use zfs::unimported_pool_warnings;
 use zfs::zfs_json;
 pub use zfs::{parse_zpool_status_text, zfs_section, zfs_tools_json};
 
@@ -3487,10 +3487,6 @@ pub fn build_with(
         crate::qubes::unmark(&mut dm, &mut raw_sources, &theirs);
     }
     crate::qubes::warn_activated(sys, &dm, &activated);
-    // (Once the raw volumes are settled: a pool in them comes back with them.)
-    let raw = |d: &&Value| d.get("raw_volume").is_some_and(|r| !r.is_null());
-    let raw: Vec<String> = dm.iter().filter(raw).filter_map(|d| d.get_str("name")).map(str::to_string).collect();
-    unlisted_pool_warnings(sys, &zfs, &raw);
     // SteamOS (crate::steamos): the backup's tree is its eight partitions at
     // post-install's paths, the other slot's three with the read-only mount
     // a backup makes for them; nothing else (an SD card's mount is said).
@@ -3761,7 +3757,9 @@ pub fn build_with(
         &mountinfo,
     );
     lvs.extend(crate::qubes::unopened(&dm, &md, &lvm, &zfs, &activated.taken()));
-    crate::qubes::warn_unmounted_lvs(sys, &lvm, &dm, &lvs, only, qubes.as_ref(), dom0);
+    let said = crate::qubes::warn_unmounted_lvs(sys, &lvm, &dm, &lvs, only, qubes.as_ref(), dom0);
+    // (Once the raw volumes are settled: a pool in them comes back with them.)
+    unimported_pool_warnings(sys, &zfs, &dm, &said, true);
     warn_unbuildable(sys, &[&disks, &md, &dm], &luks_headers, &fstab_resolved);
     warn_unread_vgs(sys, &[&disks, &md, &dm], &lvm);
     let crypttab: Value = match sys.read("/etc/crypttab") {

@@ -48,16 +48,25 @@ pub(crate) enum Seen {
     Part,
     /// Some of a btrfs's subvolumes, which are mounted elsewhere too.
     Subvolumes,
-    /// All of them, or they aren't this dump's to say: nothing is lost.
+    /// All of them, at another place.
     All,
+    /// All of them, in its own place or by a mount of the backup's own; or
+    /// they aren't this dump's to say.
+    Moot,
 }
 
 impl Seen {
-    const WORDS: [(Self, &'static str); 3] = [
+    const WORDS: [(Self, &'static str); 4] = [
         (Self::Part, "part"),
         (Self::Subvolumes, "subvolumes"),
         (Self::All, "all"),
+        (Self::Moot, "all"),
     ];
+
+    /// Whether some of them are in no backup.
+    pub(crate) fn lost(self) -> bool {
+        !matches!(self, Self::All | Self::Moot)
+    }
 }
 
 /// What hides a mount: the mount over it, named as `storage.mounts` does.
@@ -215,7 +224,7 @@ fn find(
         if let Some(c) = mounts::covered_by(all, m) {
             let its = !on_the_disks(v, e) || is_for_the_dump(c) || is_keystore(v, &m.target);
             let seen = if its {
-                Seen::All
+                Seen::Moot
             } else {
                 seen(v, all, e, m, c)
             };
@@ -281,6 +290,9 @@ fn is_keystore(v: &Value, at: &str) -> bool {
 /// source is what covers it) counts as read where any mount shows it: then
 /// the hidden mount isn't what keeps it out of the backup.
 fn seen(v: &Value, all: &[Mount], e: &Value, m: &Mount, c: &Mount) -> Seen {
+    if mounts::seen_at(all, &m.target).is_some_and(|x| mounts::shows(all, x, m)) {
+        return Seen::Moot;
+    }
     let devs = devices(v, e);
     let sources = v.arr_at(&["storage", "backup_sources"]).iter();
     let its: Vec<&Value> = sources
@@ -307,11 +319,15 @@ fn seen(v: &Value, all: &[Mount], e: &Value, m: &Mount, c: &Mount) -> Seen {
         .filter(itself)
         .map(|s| sv(s.get_str("subvol")))
         .collect();
-    let is_read = |m: &Mount| {
+    let is_itself = |m: &Mount| {
         let of = sv(m.btrfs_subvol().as_deref());
-        read.iter().any(|x| mounts::shows(all, x, m) && is_seen(x))
-            || itself.iter().any(|o| *o == of || mounts::below(o, &of))
+        itself.iter().any(|o| *o == of || mounts::below(o, &of))
     };
+    if is_itself(m) {
+        return Seen::Moot;
+    }
+    let is_read =
+        |m: &Mount| read.iter().any(|x| mounts::shows(all, x, m) && is_seen(x)) || is_itself(m);
     if is_read(m) {
         return Seen::All;
     }
@@ -851,7 +867,8 @@ fn disks_of(all: &[BlockDev], name: &str) -> Vec<String> {
 
 /// A warning for each filesystem of dump V that was mounted, but hidden, so
 /// that files of it are in no backup (`find`), and `covered_by`, what hides
-/// it, in the entries of its mounts.  Of two mounts at one place each entry
+/// it, in the entries of its mounts, also where its files are read at another
+/// place.  Of two mounts at one place each entry
 /// has it, null for one that is seen, so that load needn't guess which was on
 /// top.  MOUNTS are those of `storage.mounts`, in its order, of ALL the
 /// system's.  None for what the dump is refused for (OWN).
@@ -875,7 +892,7 @@ pub(crate) fn warn(
     for (i, e) in entries.iter().enumerate() {
         let shared = e.get_str("target").is_some_and(|t| places[t] > 1);
         match found.remove(&i) {
-            Some(c) if shared || c.seen != Seen::All => record.push((i, c.to_json())),
+            Some(c) if shared || c.seen != Seen::Moot => record.push((i, c.to_json())),
             None if shared => record.push((i, Value::Null)),
             _ => {}
         }
@@ -903,7 +920,7 @@ pub(crate) fn groups<'a>(
     found: &'a [(usize, Cover)],
 ) -> Vec<Vec<(&'a Value, &'a Cover)>> {
     let mut out: Vec<Vec<(&Value, &Cover)>> = Vec::new();
-    for (i, c) in found.iter().filter(|(_, c)| c.seen != Seen::All) {
+    for (i, c) in found.iter().filter(|(_, c)| c.seen.lost()) {
         let e = &entries[*i];
         match out.iter_mut().find(|g| identity(g[0].0) == identity(e)) {
             Some(g) => g.push((e, c)),
@@ -917,7 +934,8 @@ pub(crate) fn groups<'a>(
 #[derive(Debug, Default)]
 pub(crate) struct Hidden {
     /// Their places in `storage.mounts`, and what covers each.  (One that
-    /// nothing is lost of only where another mount is at its place.)
+    /// nothing is lost of, `Seen::Moot`, only where another mount is at its
+    /// place.)
     pub found: Vec<(usize, Cover)>,
     /// By mount point, the place there of the one that was seen at it; None
     /// where the dump can't tell which of two that is.

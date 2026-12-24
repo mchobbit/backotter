@@ -388,13 +388,14 @@ hand, then `--only boot`.
   (`alias_of`).  On Linux a mount that another one hides, mounted over it
   or over a directory above it, says which (`covered_by`: its `target`,
   `source`, `fstype`, `device`, null where the dump has none, `root`, a
-  btrfs's `subvol`, and `seen` where a backup has some of its files all the
-  same: `part` of them, some of its `subvolumes`), unless a backup has all
-  of them: `dump` warns of it, and `load` says what comes back, and refuses
-  to erase the only copy, on the source's own disk, unless `--accept-empty`
-  names it (`src/covered.rs`, `src/load/covered.rs`).  Of two mounts at one
-  place each has `covered_by`: null for the one that was seen, `seen` `all`
-  for a hidden one that loses nothing.  Where the backup is the system's own
+  btrfs's `subvol`, and `seen` where a backup has files of it all the same:
+  `part` of them, some of its `subvolumes`, or `all`, as it was read at
+  another place).  Where it hasn't all of them `dump` warns of it, and
+  `load` says what comes back, and refuses to erase the only copy, on the
+  source's own disk, unless `--accept-empty` names it (`src/covered.rs`,
+  `src/load/covered.rs`).  Of two mounts at one place
+  each has `covered_by`: null for the one that was seen, `seen` `all` for a
+  hidden one that loses nothing.  Where the backup is the system's own
   partitions (KDE Linux, Tiny Hat, Puppy, EasyOS, Ubuntu Core, ZimaOS,
   SteamOS), `dump` refuses (exit 3) when another disk is mounted over one of
   them: the backup would have that disk's files as the system's.  An fstab

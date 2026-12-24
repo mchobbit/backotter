@@ -691,7 +691,7 @@ impl Builder<'_> {
             c.over(&u.from),
             match c.seen {
                 Seen::Nothing => ", and not its own, which aren't in the backup",
-                Seen::All => "",
+                Seen::All | Seen::Moot => "",
                 _ => ", and not the rest of its own, which aren't in the backup",
             }
         ))

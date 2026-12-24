@@ -472,11 +472,7 @@ impl Builder<'_> {
         let v = &self.layout.v;
         let entries = v.arr_at(&["storage", "mounts"]);
         let hid = |from: &str| {
-            let mut lost = self
-                .hidden
-                .found
-                .iter()
-                .filter(|(_, c)| c.seen != Seen::All);
+            let mut lost = self.hidden.found.iter().filter(|(_, c)| c.seen.lost());
             lost.any(|(i, _)| entries[*i].get_str("target") == Some(from))
         };
         let mut out: Vec<Vec<Place<'_>>> = Vec::new();

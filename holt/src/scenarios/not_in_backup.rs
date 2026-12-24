@@ -4602,6 +4602,38 @@ fn a_hidden_mount_that_loses_nothing_is_not_said() {
     quiet("the stick's /run", run, &[]);
 }
 
+/// What hid a mount is recorded where its filesystem was seen at another place
+/// too, so that load can tell what the backup has where; not where nothing of it
+/// is the dump's to say (a loop mount's file is on a filesystem that is).
+#[test]
+fn what_hid_one_seen_elsewhere_is_recorded() {
+    let t = two_disks();
+    t.disk("loop0", "7:0", &ext4(0x55, "image"), 512)
+        .file("/sys/block/loop0/loop/backing_file", "/var/image.img\n");
+    let away = old_at("/", "/mnt/old");
+    let by_new = r#"{"target":"/srv","source":"/dev/sdl1","fstype":"ext4","device":"sdl1","root":"/","seen":"all"}"#;
+    let by_memory = r#"{"target":"/srv","source":"tmpfs","fstype":"tmpfs","device":null,"root":"/","seen":"all"}"#;
+    let looped = BELOW.replace("8:161", "7:0").replace("sdk1", "loop0");
+    for (mounts, by) in [
+        (format!("{BELOW}{away}"), Some(by_new)),
+        (
+            format!("{BELOW}{away}").replace(
+                "8:177 / /srv rw,relatime shared:3 - ext4 /dev/sdl1",
+                "0:55 / /srv rw - tmpfs tmpfs",
+            ),
+            Some(by_memory),
+        ),
+        (looped, None),
+    ] {
+        let v = hidden_dump(&t, "", &mounts, &[]);
+        assert!(hidden_warnings(&v).is_empty() && covers(&v).is_empty());
+        let of = |m: &Value| m.get("covered_by").map(Value::compact);
+        let all: Vec<Option<String>> = v.arr_at(&["storage", "mounts"]).iter().map(of).collect();
+        assert_eq!(all[1].as_deref(), by, "{mounts}");
+        assert!(all.iter().skip(2).all(Option::is_none), "{mounts}{all:?}");
+    }
+}
+
 /// The start of an NTFS of 64 MiB.
 fn ntfs() -> Vec<u8> {
     let mut b = vec![0u8; 65536];

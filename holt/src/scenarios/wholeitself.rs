@@ -19,7 +19,7 @@ use crate::sys::{FakeRunner, Sys};
 use crate::testutil::Tree;
 use crate::wholedisk::as_before;
 
-const SIZE: usize = 8 << 20;
+pub(super) const SIZE: usize = 8 << 20;
 
 fn gpt(parts: usize) -> Vec<u8> {
     gpt_of(512, parts)
@@ -1016,7 +1016,7 @@ fn an_array_that_isnt_started() {
 
 /// IMG with the labels of a vdev of the ZFS pool tank, which leaves a disk's
 /// first 8 KiB as they are.
-fn vdev(mut img: Vec<u8>) -> Vec<u8> {
+pub(super) fn vdev(mut img: Vec<u8>) -> Vec<u8> {
     let cfg = r#"{"version": 5000, "name": "tank", "state": 0, "txg": 4, "pool_guid": 777, "hostname": "deb13", "top_guid": 1, "guid": 1,
         "vdev_children": 1, "vdev_tree": {"type": "disk", "id": 0, "guid": 1, "path": "/dev/sdb", "whole_disk": 0, "ashift": 12}}"#;
     let labels = zfs::pack::vdev(SIZE, &crate::json::parse(cfg).unwrap());

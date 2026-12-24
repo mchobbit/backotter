@@ -138,11 +138,12 @@ pub(crate) fn dump_warning(v: &Value) -> Option<(String, Option<&'static str>)> 
         .problems
         .is_empty()
         .then_some("--leave-out-disk");
-    let flag = accept.map_or_else(String::new, |a| {
-        format!(" unless given {a} {}", names.join(&format!(" {a} ")))
-    });
+    let flag = accept.map_or_else(
+        || ";".to_string(),
+        |a| format!(" unless given {a} {}; or", names.join(&format!(" {a} "))),
+    );
     let text = format!(
-        "{os}: nothing of the backup's tree is on {}: its files aren't in the backup, and bko-holt load refuses this layout{flag}; or dump again with --only-disk {}",
+        "{os}: nothing of the backup's tree is on {}: its files aren't in the backup, and bko-holt load refuses this layout{flag} dump again with --only-disk {}",
         what.join("; "),
         system.join(" --only-disk ")
     );

@@ -1812,6 +1812,33 @@ fn zimaos_data_disk_over_an_older_table() {
     }
 }
 
+/// A data disk that is a pool's, with no table: load leaves no such disk out,
+/// so dump's mark names no option, and says what is left to do.
+#[test]
+fn zimaos_a_pools_disk() {
+    use super::wholeitself::{SIZE, vdev};
+    let t = live_tree(false);
+    t.disk("sdk", "8:160", &vdev(vec![0u8; SIZE]), 512);
+    let (v, _) = live_run(&t);
+    let marks = super::refusals(&v);
+    let (said, accept) = marks
+        .iter()
+        .find(|m| m.0.contains("nothing of the backup's tree"))
+        .unwrap();
+    assert_eq!(accept, &None);
+    assert!(
+        said.ends_with("bko-holt load refuses this layout; dump again with --only-disk vda"),
+        "{said}"
+    );
+    // With one that can be left out, there is a choice.
+    let t = live_tree(false);
+    super::audit_r2bugreport::add_data_disk(&t, "/media/data");
+    let marks = super::refusals(&live_run(&t).0);
+    let end =
+        "refuses this layout unless given --leave-out-disk sdk; or dump again with --only-disk vda";
+    assert!(marks.iter().any(|m| m.0.ends_with(end)), "{marks:?}");
+}
+
 /// A data disk with LVM: vg0's `root` is a mounted ext4, and its `swap_1`,
 /// which holds nothing known, a raw volume: one of the backup's sources.  The
 /// disk is refused all the same, and can be left out.

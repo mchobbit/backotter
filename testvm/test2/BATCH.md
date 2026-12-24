@@ -79,6 +79,12 @@ batch dir first: it has this batch's numbers and names the logs worth reading.
    trouble.  Read a log only when three or more cells share one reason head,
    or when they outnumber the `fail` cells.  Count `to-class` cells apart and
    open no log for them: `t2 guest-lines RUN --show GUEST` prints their lines.
+   RUN is the cell's `run` in `summary.tsv`.  For a cell that was planned and
+   not run, whose reason there starts `to be classed`, RUN is instead the run
+   that this reason names, `(t2 guest-lines RUN, ...)`: the batch's own run has
+   no lines of it, and the command would print nothing.  The report cuts the
+   reason before that name; `awk -F'\t' '$2 == "guest:GUEST"' summary.tsv`
+   prints it whole.
 4. **Known failures are the baseline's.**  `since=known` means the previous
    batch had that cell failing with the same reason head.  Group them, name
    them, and do not open them unless the user asks.

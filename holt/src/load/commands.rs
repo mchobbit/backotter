@@ -10616,19 +10616,18 @@ impl Builder<'_> {
     }
 
     /// The target device of the btrfs UUID (FS its storage.btrfs entry):
-    /// the first of its `devices` this load maps, else a leaf whose content
+    /// the first of its `devices` this load maps (not one that was a seed's,
+    /// where it has its own: `seeds::by_its_own`), else a leaf whose content
     /// is that btrfs (a dump without the btrfs tools lists no devices), else
     /// a layout problem and None, never an empty device argument.  For
     /// `shared_snapshots`, `boot_tail` and `transactional_boot`, which mount
     /// a btrfs `format` made from its own devices.
     pub(crate) fn btrfs_dev(&mut self, uuid: &str, fs: Option<&Value>) -> Option<String> {
         if let Some(dev) = fs
-            .and_then(|f| f.get("devices"))
-            .and_then(Value::as_array)
-            .into_iter()
-            .flatten()
-            .filter_map(|d| d.as_str().and_then(|n| self.names.dev(n)))
-            .next()
+            .map(super::seeds::by_its_own)
+            .unwrap_or_default()
+            .iter()
+            .find_map(|n| self.names.dev(n))
         {
             return Some(dev);
         }

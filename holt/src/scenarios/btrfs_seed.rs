@@ -4,14 +4,16 @@
 
 use super::{LINUX, MIB, arr, bios_btrfs, bios_btrfs_runner, corpus_dump, put, run, s, set_at, u};
 use crate::json::Value;
+use crate::load::codes::{Problem, ProblemCode};
 use crate::load::commands::{self, Built};
 use crate::load::fit::{self, Target};
 use crate::load::layout::Layout;
+use crate::load::plan::Planned;
 use crate::load::target::Mapping;
 use crate::load::{Options, Parsed, Stage, reformat, rewrite};
 use crate::parttable::build::{GptSpec, write_gpt};
 use crate::probe::btrfs;
-use crate::sys::FakeRunner;
+use crate::sys::{FakeRunner, Sys};
 use crate::testutil::Tree;
 
 /// The seed's UUID, and that of the btrfs built on it (the sprout).
@@ -531,7 +533,7 @@ fn fstab_names_the_seed_where_the_new_btrfs_is_mounted() {
         assert_eq!(mkfs(&b, SEED), Vec::<String>::new(), "{spec}");
         assert_eq!(
             at_srv(&b),
-            ["mount -t btrfs -o defaults /dev/vtc /mnt/bko-target/srv\n"],
+            ["mount -t btrfs -o defaults /dev/vtd /mnt/bko-target/srv\n"],
             "{spec}"
         );
         let said: Vec<&String> = b
@@ -1463,6 +1465,76 @@ fn the_dumps_numbers_of_a_btrfs_on_a_seed() {
         c("vdc").at(&["content", "seeding"]),
         Some(&Value::Bool(true))
     );
+}
+
+/// Dump V planned on the machine T that it is of, booted from a rescue
+/// stick: each disk goes to itself, with EXTRA.
+fn in_place(v: &Value, t: &Tree, extra: &[&str]) -> Planned {
+    t.file("/proc/self/mountinfo", "")
+        .file("/proc/swaps", "Filename\tType\tSize\tUsed\tPriority\n");
+    let _ = std::fs::remove_dir_all(t.p(&format!("/sys/fs/btrfs/{SPROUT}")));
+    let mut args = ["/run/x/l.json", "--repo", "/srv/r"]
+        .map(str::to_string)
+        .to_vec();
+    for d in ["vda", "vdc", "vdd"] {
+        args.extend(["--map".to_string(), format!("{d}={d}")]);
+    }
+    args.extend(extra.iter().map(ToString::to_string));
+    let o = match crate::load::parse_args(&args) {
+        Ok(Parsed::Run(o)) => o,
+        other => panic!("{other:?}"),
+    };
+    let mut v = v.clone();
+    crate::load::seeds::merged(&mut v);
+    let change = reformat::work_out(&v, &o.reformats);
+    let v = reformat::apply(v, &change);
+    let sys = Sys::new(t.root(), Box::new(FakeRunner::default()), true);
+    let p = crate::load::plan::check(&Layout::from_json(v).unwrap(), &o, &sys);
+    let named = |x: &Problem| x.text.starts_with("--accept-empty ");
+    assert!(!p.problems.iter().any(named), "{:?}", p.problems);
+    p
+}
+
+/// The devices of P's problems of CODE.
+fn devs_of(p: &Planned, code: ProblemCode) -> Vec<&str> {
+    let of = p.problems.iter().filter(|x| x.code == code);
+    of.map(|x| x.str_field("dev").or(x.str_field("disk")).unwrap())
+        .collect()
+}
+
+/// The stages that make no table or filesystem take the source's own disks
+/// as they are, the seed too, and mount the btrfs built on it by its own
+/// device: the seed's would mount the seed.
+#[test]
+fn later_stages_on_the_sources_own_disks() {
+    for spec in [
+        format!("UUID={SPROUT}"),
+        format!("UUID={SEED}"),
+        "/dev/vdc".into(),
+    ] {
+        let t = sprouted(60 * MIB);
+        let was = std::fs::read_to_string(t.root().join("etc/fstab")).unwrap();
+        t.file("/etc/fstab", was.replace("LABEL=seedy", &spec));
+        let v = run(&t, true, runner());
+        for stage in ["mount", "open", "restore", "boot", "close"] {
+            let p = in_place(&v, &t, &["--only", stage]);
+            assert_eq!(
+                devs_of(&p, ProblemCode::NotBlank),
+                Vec::<&str>::new(),
+                "{spec} {stage}: {:?}",
+                p.problems
+            );
+            assert_eq!(
+                at_srv(&p.built),
+                ["mount -t btrfs -o defaults /dev/vdd /mnt/bko-target/srv\n"],
+                "{spec}"
+            );
+        }
+        // Not another btrfs there.
+        disk(&t, "vdc", DISK, &device(OTHER, 1, 1, 40 * MIB, true));
+        let p = in_place(&v, &t, &["--only", "mount"]);
+        assert_eq!(devs_of(&p, ProblemCode::NotBlank), ["vdc"], "{spec}");
+    }
 }
 
 /// Linux swaps on a file that is on one device only, and the restore may put

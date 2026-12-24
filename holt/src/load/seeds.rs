@@ -170,6 +170,21 @@ fn rename(v: &mut Value, old: &str, new: &str) {
     }
 }
 
+/// Fstab's lines of the layout V for one of the seeds' devices THEIRS mount
+/// it by its own OWN: on the source's own disks a seed's mounts the seed.
+/// `resolves_was` keeps the seed's.
+fn by_own(v: &mut Value, theirs: &[String], own: &str) {
+    let Some(Value::Arr(a)) = v.at_mut(&["storage", "fstab"]) else {
+        return;
+    };
+    for e in a {
+        if let Some(d) = s(e, "resolves_to").filter(|d| theirs.contains(d)) {
+            e.put("resolves_to", own);
+            e.put("resolves_was", d);
+        }
+    }
+}
+
 /// What `rename` and `apart` did in V: what the lines named, by UUID the
 /// UUID alone, the UUID they name now, and their mount points.  The boot
 /// stage does it in the restored fstab.
@@ -207,6 +222,26 @@ pub(crate) fn built_on(v: &Value, seed: &str) -> Vec<String> {
         })
         .flat_map(|f| strs(f, "devices"))
         .collect()
+}
+
+/// The UUIDs of the layout V's seeds that `merged` or `apart` made something
+/// else of: the source's own disks have them.
+pub(super) fn were(v: &Value) -> Vec<String> {
+    v.arr_at(&["storage", "btrfs"])
+        .iter()
+        .flat_map(|f| [seeds(f, "merged_seeds"), seeds(f, "emptied_seeds")].concat())
+        .map(|x| x.0)
+        .collect()
+}
+
+/// The devices of the `storage.btrfs` entry FS, those that weren't a seed's
+/// first: they mount it on the source's own disks too, where a seed's mounts
+/// the seed.
+pub(super) fn by_its_own(fs: &Value) -> Vec<String> {
+    let theirs: Vec<Option<String>> = seeds(fs, "merged_seeds").into_iter().map(|x| x.1).collect();
+    let mut devs = strs(fs, "devices");
+    devs.sort_by_key(|d| theirs.contains(&Some(d.clone())));
+    devs
 }
 
 /// The btrfs of the layout V that stay by themselves, by UUID, each seed
@@ -301,11 +336,15 @@ pub(crate) fn merged(v: &mut Value) {
                     }
                 }
             });
-            devs.extend(theirs);
+            let first = devs.first().cloned();
+            devs.extend(theirs.clone());
             devs.sort_by_key(|d| devid(v, d));
             one_name(v, &devs);
             for u in taken.iter().filter_map(|x| s(x, "uuid")) {
                 rename(v, &u, &me);
+            }
+            if let Some(first) = first {
+                by_own(v, &theirs, &first);
             }
             fs.put("devices", devs);
             fs.put("seeds", kept);
@@ -342,8 +381,10 @@ pub(super) fn apart(v: &Value, mounts: &[&str]) -> Option<Value> {
             .filter(|d| !theirs.contains(d))
             .cloned()
             .collect();
-        let Some(first) = own.first() else { continue };
-        if own.len() == all.len() || !v.arr_at(&["storage", "fstab"]).iter().any(|e| its(&e)) {
+        if own.is_empty()
+            || own.len() == all.len()
+            || !v.arr_at(&["storage", "fstab"]).iter().any(|e| its(&e))
+        {
             continue;
         }
         let v = out.get_or_insert_with(|| v.clone());
@@ -354,10 +395,9 @@ pub(super) fn apart(v: &Value, mounts: &[&str]) -> Option<Value> {
         });
         if let Some(Value::Arr(a)) = v.at_mut(&["storage", "fstab"]) {
             for e in a {
-                if !s(e, "resolves_to").is_some_and(|d| theirs.contains(&d)) {
+                if !s(e, "resolves_was").is_some_and(|d| theirs.contains(&d)) {
                     continue;
                 }
-                e.put("resolves_to", first.as_str());
                 // (The label was both's.)
                 let was = s(e, "spec").unwrap_or_default();
                 if by_uuid(&was).is_none() && !was.starts_with("LABEL=") {

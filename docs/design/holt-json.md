@@ -2940,12 +2940,15 @@ deleted of the seed's since.
 
 load's layout (`load/seeds.rs` `merged`) has the seed's devices in the
 entry's `devices`, and what they were in `merged_seeds`.  An fstab line
-that names the seed by its UUID, where `storage.mounts` has the new btrfs
-mounted, has the new one's in `spec` there and the seed's in `spec_was`;
-the boot stage changes the restored fstab so (`bko-holt rewrite
---fstab-uuid OLD=NEW`).  `--reformat` takes the seeds' out of `devices`
-again (`apart`): they hold nothing then, `emptied_seeds` has what they were,
-and a line that named one by its device gets the new one's UUID too.
+for a seed's device has the btrfs's own in `resolves_to` (on the
+source's own disks the seed's would mount the seed) and the seed's in
+`resolves_was`.  A line that names the seed by its UUID, where
+`storage.mounts` has the new btrfs mounted, has the new one's in `spec`
+there and the seed's in `spec_was`; the boot stage changes the restored
+fstab so (`bko-holt rewrite --fstab-uuid OLD=NEW`). `--reformat` takes
+the seeds' out of `devices` again (`apart`): they hold nothing then,
+`emptied_seeds` has what they were, and a line that named one by its
+device gets the new one's UUID too.
 
 ### Schema
 

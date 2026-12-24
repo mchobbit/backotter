@@ -2608,7 +2608,8 @@ fn names(layout: &Layout) -> String {
         .join(", ")
 }
 
-/// Every identifier the layout gives a filesystem, container or member.
+/// Every identifier the layout gives a filesystem, container or member; a
+/// btrfs's seed's too, which the source's own disk has.
 pub fn layout_uuids(layout: &Layout) -> LayoutUuids {
     let mut disks = Vec::new();
     let mut add = |c: &crate::json::Value| {
@@ -2622,6 +2623,7 @@ pub fn layout_uuids(layout: &Layout) -> LayoutUuids {
             add(&p.content);
         }
     }
+    disks.extend(super::seeds::were(&layout.v));
     let uuid = |c: &crate::json::Value| {
         c.get("uuid")
             .and_then(crate::json::Value::as_str)

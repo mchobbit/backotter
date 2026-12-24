@@ -108,7 +108,7 @@ fn clear_mbr(d: &Value) -> Option<String> {
 
 /// Why `write-table` can't put the table of the disk D of V on a disk of
 /// SIZE bytes, for another reason than `why`, and what to do then.
-fn misfit(v: &Value, d: &Value, size: u64) -> Option<(String, String)> {
+pub(crate) fn misfit(v: &Value, d: &Value, size: u64) -> Option<(String, String)> {
     Family::of_layout(v).filter(|_| !crate::rawpart::unmapped_kind(d))?;
     let kind = d.at(&["partition_table", "type"]).and_then(Value::as_str);
     kind.filter(|k| matches!(*k, "gpt" | "dos" | "mbr"))?;
@@ -653,26 +653,6 @@ impl Builder<'_> {
                 .with("disk", n),
             );
         }
-    }
-
-    /// What to do where a step needs a partition of the disk N that isn't in
-    /// the target's table, which this run leaves as it is: what it takes to
-    /// have load write N's there, if it can, and what that loses.
-    pub(crate) fn way_to_table(&self, n: &str) -> String {
-        let (v, m) = (&self.layout.v, self.names.mapping);
-        let size = m.target_bytes.iter().find(|(src, _)| src == n);
-        let d = self.layout.device(n);
-        if d.is_some_and(|d| extended(v, d).is_some()) {
-            return format!("{NO_EXTENDED}, then dump and back up again");
-        }
-        let unfit = d.zip(size).and_then(|(d, (_, size))| misfit(v, d, *size));
-        unfit.map_or_else(
-            || {
-                let to = m.target_of(n).unwrap_or_default();
-                format!("a run from the partition stage on with --erase /dev/{to} would make it anew, and lose what is on that disk now")
-            },
-            |(_, way)| way,
-        )
     }
 
     /// The plan's problem for each disk whose table load can't make.

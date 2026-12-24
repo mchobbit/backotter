@@ -1349,12 +1349,6 @@ impl Names<'_> {
                 return Some(n);
             }
             if let Some(p) = d.parts.iter().find(|p| p.name == src) {
-                if matches!(p.in_place, Some(Err(_))) {
-                    // Refused only for a step that needs it: an ESP the dump
-                    // kept the bytes of has none.
-                    self.nowhere.borrow_mut().insert(src.to_string());
-                    return Some(format!("<{src}>"));
-                }
                 return Some(part_node(self.layout, d, t, p.number));
             }
         }
@@ -1826,26 +1820,12 @@ impl Builder<'_> {
     /// must never run.  What makes one says why itself; this is for what
     /// doesn't, so only where nothing else refuses the plan.  (A name asked
     /// for before what makes it was planned, a GELI provider's, is in none
-    /// of the STAGES, `Stage::WRITING`'s.)  Returns those devices.
+    /// of the STAGES.)  Returns those devices.
     fn nowhere_problem(&mut self, stages: &[&Vec<Cmd>]) -> Vec<String> {
         let mut at = self.names.nowhere.take();
-        // A partition that isn't in a table this run leaves as it is (Haiku,
-        // NetBSD): its disk, and why.  It stops this run's own steps only.
-        let disks = &self.layout.disks;
-        let lost = |src: &str| {
-            disks.iter().find_map(|d| {
-                let p = d.parts.iter().find(|p| p.name == src)?;
-                Some((d.name.as_str(), p.in_place.as_ref()?.as_ref().err()?))
-            })
-        };
-        let run = self.opts.stages();
-        let runs = |s: &Stage| run.contains(s) || run == [Stage::Plan];
         at.retain(|src| {
             let named = format!("<{src}>");
-            let lost = lost(src).is_some();
-            let all = Stage::WRITING.iter().zip(stages);
-            let all = all.filter(|(s, _)| !lost || runs(s));
-            let mut all = all.flat_map(|(_, s)| s.iter());
+            let mut all = stages.iter().flat_map(|s| s.iter());
             all.any(|c| {
                 let mut words = c.argv.iter().chain(&c.stdin);
                 words.any(|w| w.contains(&named))
@@ -1853,14 +1833,6 @@ impl Builder<'_> {
         });
         let nowhere: Vec<String> = at.iter().cloned().collect();
         if at.is_empty() || !self.problems.is_empty() {
-            return nowhere;
-        }
-        if let Some((p, (disk, why))) = at.iter().find_map(|p| Some((p, lost(p)?))) {
-            self.problems.push(format!(
-                "{p}: {why} on /dev/{}, whose table this run leaves as it is, so its filesystem can't be made or mounted there: {}",
-                self.names.mapping.target_of(disk).unwrap_or_default(),
-                self.way_to_table(disk)
-            ));
             return nowhere;
         }
         let what = |d: &String| {

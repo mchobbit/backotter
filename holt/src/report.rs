@@ -2198,11 +2198,17 @@ fn warn_unshown(sys: &Sys, ctx: &Ctx<'_>) -> Vec<String> {
 /// `unmakeable::lost_pvs`'.  (Not of an md member: its array is in
 /// the report and is made again, or `wholedisk` says that it isn't.  Nor of
 /// what an array that isn't started holds: started, it explains what is there.
-/// Nor of SAID, which `warn_unshown` has.)
+/// Nor of SAID, which `warn_unshown` has.)  Of an md array, only where a ZFS
+/// pool has it or may have it: `wholedisk::beside` leaves a pool's device to
+/// this one, whatever it is, and what else is on an array to `warn_unshown`.
 fn warn_over_gpt(sys: &Sys, ctx: &Ctx<'_>, out: &Value, said: &[String]) {
     let named = crate::load::unrecognised::named(out);
     let pvs = crate::load::unmakeable::disks_of_lost_pvs(out);
-    for d in ctx.devs.iter().filter(|d| d.b.kind == Kind::Disk) {
+    for d in ctx
+        .devs
+        .iter()
+        .filter(|d| matches!(d.b.kind, Kind::Disk | Kind::Md))
+    {
         let name = &d.b.name;
         if !matches!(d.table, Some(Table::Gpt { .. }))
             || ctx.devs.iter().any(|p| p.b.parent.as_ref() == Some(name))
@@ -2225,6 +2231,12 @@ fn warn_over_gpt(sys: &Sys, ctx: &Ctx<'_>, out: &Value, said: &[String]) {
         if on.is_empty() {
             continue;
         }
+        let pool = crate::wholedisk::in_pool(sys, d, &found);
+        let thing = match d.b.kind {
+            Kind::Md if pool == Ok(None) => continue,
+            Kind::Md => "array",
+            _ => "disk",
+        };
         let at = ctx.mounts_of(sys, d);
         let at: Vec<&str> = at.iter().map(|m| m.target.as_str()).collect();
         let swap = out.at(&["storage", "swaps"]).and_then(Value::as_array);
@@ -2236,14 +2248,14 @@ fn warn_over_gpt(sys: &Sys, ctx: &Ctx<'_>, out: &Value, said: &[String]) {
         } else if !d.b.holders.is_empty() {
             format!("in use by {}", d.b.holders.join(", "))
         } else {
-            match crate::wholedisk::in_pool(sys, d, &found) {
+            match pool {
                 Ok(Some(pool)) => format!("in use by the ZFS pool {pool}"),
                 Err(why) => format!("in use by a ZFS pool perhaps: {why}"),
                 Ok(None) => "not mounted".to_string(),
             }
         };
         sys.warn(format!(
-            "{name}: {} is on the disk itself ({used}), over a GPT with no partition here, an older one's remains most likely: this dump has only that table, so a restore can't bring back what is on the disk as it is; if that is wanted, {}, and dump again",
+            "{name}: {} is on the {thing} itself ({used}), over a GPT with no partition here, an older one's remains most likely: this dump has only that table, so a restore can't bring back what is on the {thing} as it is; if that is wanted, {}, and dump again",
             on.join(" and "),
             crate::load::unmakeable::clear_table(name)
         ));

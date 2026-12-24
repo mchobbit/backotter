@@ -2927,9 +2927,9 @@ not the content.  Now:
   device.)
   A ZFS pool that has the disk is no use here, as its mounts name no device:
   what is taken goes by the signatures.  The warnings do ask (`zpool status`):
-  its disk isn't said to be in use by nothing, and where the dump has something
-  else of it (an older LUKS header; the older table, kept for its boot code),
-  dump says that the pool uses the disk.  Where ZFS is loaded and zpool gives
+  its disk, or the md array it is on, isn't said to be in use by nothing, and
+  where the dump has something else of it (an older LUKS header; the older
+  table, kept for its boot code), dump says that the pool uses it.  Where ZFS is loaded and zpool gives
   no answer, they say that a pool may.
   What such a disk holds in no use has no backup of its files, so
   `only_copy` looks for it on the disk itself, whatever table the target has,

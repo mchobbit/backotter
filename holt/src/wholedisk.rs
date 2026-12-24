@@ -322,7 +322,8 @@ fn content(sys: &Sys, devs: &[Dev], d: &Dev, src: &dyn ByteSource) -> Option<(Ve
 /// The types of what the disk D of DEVS, which SRC reads and whose table
 /// `content` keeps, holds itself in no use, beside a GPT that lists
 /// partitions, none of which the kernel shows.  Either may be what is wanted,
-/// and the dump has neither (report.rs, `warn_unshown`).
+/// and the dump has neither (report.rs, `warn_unshown`).  None where a ZFS
+/// pool has D, or may have it: that is `warn_over_gpt`'s to say.
 fn beside(sys: &Sys, devs: &[Dev], d: &Dev, src: &dyn ByteSource) -> Vec<String> {
     let found = match &d.table {
         Some(Table::Gpt { gpt, .. }) if !gpt.parts.is_empty() => signatures(src),

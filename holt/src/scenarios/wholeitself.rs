@@ -1111,6 +1111,66 @@ fn a_pool_in_use() {
     }
 }
 
+/// A pool straight on an md array, over an older GPT that lists a partition
+/// and has GRUB's code: the table stays, and the dump has that alone.  It is
+/// said of the array too, once, that the pool isn't in the dump, whether zpool
+/// tells of the pool or not, and never that nothing uses the array.
+#[test]
+fn a_pool_on_an_array_under_a_kept_table() {
+    let tank = || {
+        FakeRunner::default()
+            .with("zpool list -H -o name,altroot", "tank\t-\n")
+            .with(
+                "zpool status -P",
+                "  pool: tank\n state: ONLINE\nconfig:\n\n\tNAME        STATE     READ WRITE CKSUM\n\ttank        ONLINE       0     0     0\n\t  /dev/md0  ONLINE       0     0     0\n\nerrors: No known data errors\n",
+            )
+    };
+    let dump = |img: &[u8], runner: FakeRunner| {
+        let t = machine("wholeitself-pool-md", "", "");
+        t.file("/sys/module/zfs/version", "2.4.4\n");
+        for (n, no) in [("sdb", "8:16"), ("sdc", "8:32")] {
+            t.disk(n, no, &md_at(vec![0u8; SIZE], 4096), 512);
+        }
+        array(&t, "md0", "1.2", Some(img), &["sdb", "sdc"]);
+        run(&t, true, runner)
+    };
+    let grub = |parts| {
+        let mut img = damaged(gpt(parts));
+        img[..440].copy_from_slice(&crate::bootcode::samples::grub2_boot_img(1)[..440]);
+        img
+    };
+    let (known, unknown) = (
+        "in use by the ZFS pool tank",
+        "in use by a ZFS pool perhaps: `zpool list -H -o name,altroot` gives no answer",
+    );
+    for (runner, used) in [
+        (&tank as &dyn Fn() -> FakeRunner, known),
+        (&FakeRunner::default, unknown),
+    ] {
+        let v = dump(&vdev(grub(1)), runner());
+        let md = v.at(&["storage", "md_arrays", "0"]).unwrap();
+        assert_eq!(md.at(&["partition_table", "type"]), Some(&Value::from("gpt")));
+        assert_eq!(md.get("content"), Some(&Value::Null));
+        let w = warning_texts(&v);
+        let md0 = of(&w, "md0");
+        assert_eq!(md0.len(), 1, "{used}: {w:?}");
+        let said = format!("md0: zfs_member is on the array itself ({used}), over a GPT");
+        assert!(md0[0].starts_with(&said), "{used}: {w:?}");
+        for n in ["sdb", "sdc"] {
+            assert!(of(&w, n).is_empty(), "{used}: {w:?}");
+        }
+        // With no pool's label there, nothing is said of a pool.
+        let none = dump(&grub(1), runner());
+        assert!(!warning_texts(&none).iter().any(|w| w.contains("ZFS pool")));
+    }
+    // Where the dump has the pool's vdev, nothing is missing.
+    let v = dump(&vdev(damaged(gpt(1))), tank());
+    let md = v.at(&["storage", "md_arrays", "0"]).unwrap();
+    assert_eq!(md.at(&["content", "type"]), Some(&Value::from("zfs_member")));
+    let w = warning_texts(&v);
+    assert!(of(&w, "md0").is_empty(), "{w:?}");
+}
+
 /// ZFS is loaded and zpool gives no answer, so a pool may have the disk whose
 /// labels say so: it isn't said that nothing uses it.  Load refuses the dump
 /// that has the vdev, which says it (report/zfs.rs), and what the dump has of

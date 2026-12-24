@@ -1813,8 +1813,9 @@ The JSON records how each container was made but never a key.
        iterations of the one to copy (up to twice, it is copied:
        cryptsetup benchmarks a keyslot's count as the machine is just then,
        so two made on one machine differ by chance);
-     - when one of them is argon2, GRUB is as in 3, and the hash to copy
-       isn't sha256, so GRUB may not know it.  (With sha256 it is copied:
+     - when one of them is argon2, GRUB is as in 3, and the hash to copy is
+       neither sha256 nor the source's volume key digest's, which GRUB
+       checked, so GRUB may not know it.  (With either of those it is copied:
        argon2's cost doesn't compare with PBKDF2's.  Under 100000 iterations
        a note says that they may be another key's, and how to have them
        benchmarked afterwards: cryptsetup's benchmark gives millions, or

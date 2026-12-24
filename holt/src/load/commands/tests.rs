@@ -16696,9 +16696,10 @@ fn a_key_files_stronger_keyslot_leaves_the_cost_of_a_weaker_one_alone() {
 /// counts of two hashes don't compare, and GRUB may know only one of the two.
 /// Nothing is copied: sha256 benchmarked, and a note says why, whatever
 /// GRUB's version and the volume key digest's hash.  Its argon2 keyslot does
-/// so too, where the source's GRUB may open argon2 and the hash to copy isn't
-/// sha256: the digest's then, which GRUB checked.  Its own keyslot, in the
-/// boot stage, keeps the source's cost.
+/// so too, where the source's GRUB may open argon2 and the hash to copy is
+/// neither sha256 nor the digest's: the digest's then, which GRUB checked.
+/// One that is the digest's is copied, as GRUB knows it (bc3342b1's review,
+/// finding 1).  Its own keyslot, in the boot stage, keeps the source's cost.
 #[test]
 fn a_key_files_keyslot_of_another_hash_puts_a_grub_passphrases_cost_in_doubt() {
     let p = |i, n, hash: &str| keyslot(i, "pbkdf2", n).replace("sha256", hash);
@@ -16720,7 +16721,7 @@ fn a_key_files_keyslot_of_another_hash_puts_a_grub_passphrases_cost_in_doubt() {
                 (p(0, 400_000, "sha512"), p(1, 400_000, "sha512"), Some(400_000), "sha512", None),
                 (p(0, 400_000, "sha256"), argon.clone(), Some(400_000), "sha256", None),
             ];
-            cases.push(if grub == GRUB_212 {
+            cases.push(if grub == GRUB_212 || digest == "sha512" {
                 (p(0, 400_000, "sha512"), argon.clone(), Some(400_000), "sha512", None)
             } else {
                 (p(0, 400_000, "sha512"), argon.clone(), None, digest, Some("GRUB may not know the hash of keyslot 0 (sha512), whose cost would be copied".into()))
@@ -16923,7 +16924,7 @@ fn deepins_token_says_which_keyslot_is_a_grub_passphrases() {
 /// Tokens' and reencrypt keyslots aren't the passphrase's, nor one left out
 /// of the view as a key file's, of either kind, unless it is a PBKDF2 one of
 /// another hash or with more than twice the iterations, or an argon2 one that
-/// GRUB may open beside another hash than sha256.
+/// GRUB may open beside another hash than sha256 and the volume key digest's.
 #[test]
 fn luks_grub_passphrase_keyslot_leaves_pbkdf2_beside_argon2_to_doubt() {
     let c = |slots: &[&String], tokens: &str| {
@@ -17037,6 +17038,12 @@ fn luks_grub_passphrase_keyslot_leaves_pbkdf2_beside_argon2_to_doubt() {
     // (A hash the dump doesn't record is the digest's, which GRUB checked.)
     let n2 = s2.replace(r#""kdf_hash": "sha512", "#, "");
     assert_eq!(id_of(&c(&[&a0, &n2], ""), &c(&[&n2], ""), true), one("2"));
+    // Nor beside a recorded one that is the digest's.
+    for (digest, want) in [("sha512", one("2")), ("sha256", argon())] {
+        let mut all = c(&[&a0, &s2], "");
+        all.put("digest_hashes", Value::Arr(vec![digest.into()]));
+        assert_eq!(id_of(&all, &c(&[&s2], ""), true), want, "{digest}");
+    }
 }
 
 /// Whether GRUB may open argon2 keyslots: from 2.14 on (2.13, its

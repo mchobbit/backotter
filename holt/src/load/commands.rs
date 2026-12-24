@@ -16601,7 +16601,10 @@ pub(crate) fn luks_grub_passphrase_keyslot(
         ));
     }
     let costly = keyslots_of(&out, "argon2");
-    let unsure = new_hash.as_deref().is_some_and(|h| h != "sha256");
+    // (The volume key digest's hash is one GRUB knows: it checked it,
+    // whatever keyslot it opened.)
+    let digest = luks2_digest_hash(c);
+    let unsure = new_hash.as_deref().is_some_and(|h| h != "sha256" && digest.as_deref() != Some(h));
     if let Some(grub) = argon2.filter(|_| unsure && !costly.is_empty()) {
         why.push(format!(
             "{} (argon2), {KEY_FILES}, may be the one the passphrase opened: the source's GRUB ({grub}) may open argon2 ones too (2.14 and later do), the key file may hold the typed passphrase itself, and GRUB may not know the hash of {}, whose cost would be copied, so neither a hash nor iterations are copied",
@@ -16695,6 +16698,11 @@ fn inline_integrity_refused(c: &Value, ks: &Value) -> Option<String> {
         .then(|| format!("its recorded key, {bits} bits, has the integrity's key in it and is more than {cipher} takes"))
 }
 
+/// The hash of the LUKS2 content C's volume key digest.
+fn luks2_digest_hash(c: &Value) -> Option<String> {
+    c.at(&["digest_hashes", "0"]).and_then(Value::as_str).map(str::to_string)
+}
+
 /// The PBKDF arguments that give a new LUKS2 keyslot the cost of the
 /// source's keyslot KS (no benchmark): an unlock takes what it took there,
 /// and needs no more memory than it did.  `--hash` is PBKDF2's hash, or else
@@ -16713,13 +16721,7 @@ pub(crate) fn luks2_keyslot_cost(c: &Value, ks: &Value) -> Vec<String> {
     if let Some(t) = num(ks, "kdf_time").or_else(|| num(ks, "kdf_iterations")) {
         a.push(format!("--pbkdf-force-iterations={t}"));
     }
-    let digest = c
-        .get("digest_hashes")
-        .and_then(Value::as_array)
-        .and_then(|d| d.first())
-        .and_then(Value::as_str)
-        .map(str::to_string);
-    if let Some(h) = s(ks, "kdf_hash").or(digest) {
+    if let Some(h) = s(ks, "kdf_hash").or_else(|| luks2_digest_hash(c)) {
         a.push(format!("--hash={h}"));
     }
     a

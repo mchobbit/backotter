@@ -16,7 +16,10 @@
 //! It is silent on what the dump doesn't tell:
 //!   - of whom the files are that were seen where a mount was that the dump
 //!     doesn't list (a memory filesystem), or that is no source of the backup (a
-//!     bind mount);
+//!     bind mount).  But the backup doesn't have there what that was over;
+//!   - of a mount that looks hidden by its place in the order, or by its size,
+//!     where the dump records of none what hid it, or that nothing did (an older
+//!     one does so);
 //!   - of files in a directory that the system itself mounts something on, by
 //!     fstab: such a mount point is empty as a rule (`bare`).  But what was
 //!     mounted by hand over a directory above may have had files at its place.
@@ -26,8 +29,8 @@
 
 use super::codes::{Note, NoteCode};
 use super::commands::{Builder, Cmd};
-use super::covered::mounted;
-use super::elsewhere::in_doubt;
+use super::covered::{as_shown, mounted};
+use super::elsewhere::{in_doubt, over};
 use super::layout::all_devices;
 use super::shared::{Plan, let_through_in_order, under_dir};
 use super::unlisted::{Twice, follows_mounts};
@@ -176,6 +179,9 @@ pub(super) struct Landing<'v> {
     /// The places that the backup was read from, by their paths in it.  None:
     /// the dump doesn't tell whose files are there.
     places: BTreeMap<String, Option<Place<'v>>>,
+    /// Those of them that it wasn't read from: a mount was there that is no source
+    /// of it.  Whatever that was mounted on, the backup doesn't have there.
+    unread: HashSet<String>,
     /// Those of each filesystem.
     of: HashMap<String, Vec<String>>,
     /// The places of the restore.  None: the plan doesn't tell.
@@ -373,7 +379,12 @@ impl<'v> Landing<'v> {
 
     /// Whether the dump doesn't tell of one of them if DIR was seen there.
     fn is_unsure(&self, dir: &Dir) -> bool {
-        self.paths_of(dir).any(|(_, at)| self.place(&at).is_none())
+        let is_unread = |p: &str| {
+            let place = nearest(&self.places, p);
+            place.is_some_and(|(at, _)| self.unread.contains(at))
+        };
+        let mut all = self.paths_of(dir);
+        all.any(|(_, at)| self.place(&at).is_none() && !is_unread(&at))
     }
 
     /// Where the backup has the files of DIR that the restore puts back into it.
@@ -538,7 +549,7 @@ impl<'a> Builder<'a> {
     /// GLOBS, the restore's.
     pub(super) fn landing(&self, ms: &[(String, Cmd)], globs: &[String]) -> Landing<'a> {
         let v = &self.layout.v;
-        let places = self.places();
+        let (places, unread) = self.places();
         let mut of: HashMap<String, Vec<String>> = HashMap::new();
         for (at, place) in &places {
             if let Some(p) = place {
@@ -559,6 +570,7 @@ impl<'a> Builder<'a> {
         Landing {
             bare: self.bare(&places),
             places,
+            unread,
             of,
             mounts: self.made_places(ms),
             apart,
@@ -567,8 +579,9 @@ impl<'a> Builder<'a> {
         }
     }
 
-    /// `Landing::places`, by the dump as it is, and not by load's copy.
-    fn places(&self) -> BTreeMap<String, Option<Place<'a>>> {
+    /// `Landing::places` and `unread`, by the dump as it is, and not by load's
+    /// copy.
+    fn places(&self) -> (BTreeMap<String, Option<Place<'a>>>, HashSet<String>) {
         let layout = self.dumped;
         let entries = layout.arr(&["storage", "mounts"]);
         let at = |e: &'a Value| e.get_str("target").unwrap_or_default();
@@ -629,17 +642,32 @@ impl<'a> Builder<'a> {
         let covers = known.found.iter().map(|(_, c)| c);
         let covers = covers.chain(self.moved.iter().filter_map(|m| m.by.as_ref()));
         let covers = covers.filter(|c| !listed.contains(&(&c.target, &c.source)));
-        let others = entries.iter().filter(|e| !is_share(e)).map(at);
-        let others = others.filter(|p| !paths.contains_key(trim(p)) && seen_at(p).is_some());
+        let covers = covers.map(|c| (&c.target[..], true));
+        // (Of what is on none of its disks, a share's directory say, no dump
+        // records what hid it.  The order tells that.)
+        let is_under = |e: &Value| {
+            let i = entries.iter().position(|x| std::ptr::eq(x, e));
+            let i = i.filter(|_| !covered::on_the_disks(&layout.v, e));
+            i.is_some_and(|i| over(entries, i).is_some())
+        };
+        let others = entries.iter().filter(|e| !is_share(e) && !is_under(e));
+        let others =
+            others.filter(|e| !paths.contains_key(trim(at(e))) && seen_at(at(e)).is_some());
+        let others = others.map(|e| (at(e), !is_unsure(e)));
         // (Nor does an older dump tell what hid each.)
         let by_none = self.moved.iter().filter(|m| m.by.is_none());
-        let others = others.chain(by_none.map(|m| at(&entries[m.mount])));
-        for p in covers.map(|c| &c.target[..]).chain(others) {
+        let by_none = by_none.map(|m| (at(&entries[m.mount]), false));
+        let mut unread = HashSet::new();
+        for (p, is_sure) in covers.chain(others).chain(by_none) {
             if let Some((at, path)) = nearest(&paths, trim(p)) {
-                out.entry(join(path, from(trim(p), at))).or_insert(None);
+                let p = join(path, from(trim(p), at));
+                if !out.contains_key(&p) {
+                    out.insert(p.clone(), None);
+                    unread.extend(is_sure.then_some(p));
+                }
             }
         }
-        out
+        (out, unread)
     }
 
     /// Whether the system doesn't itself mount E, an entry of `storage.mounts`,
@@ -831,6 +859,12 @@ impl<'a> Builder<'a> {
         }
     }
 
+    /// What a note adds where the order of an older dump's mounts says which of
+    /// them the backup was read from.
+    fn by_order(&self) -> &'static str {
+        as_shown(self.hidden.guessed || self.moved.iter().any(|m| m.guessed))
+    }
+
     /// Those of DIRS, LANDING's, that don't get their files back, and of which no
     /// note says so.
     fn astray(&self, landing: &Landing<'_>, dirs: &Dirs<'_>) -> BTreeSet<Dir> {
@@ -902,8 +936,9 @@ impl<'a> Builder<'a> {
             let places: Vec<String> = places.iter().map(place).collect();
             let (shown, what) = self.subject(e);
             let text = format!(
-                "{shown}: WARNING: {what} is made anew, but what the backup has of it {}; to have that on it again, restore it there by hand afterwards",
-                places.join(", and ")
+                "{shown}: WARNING: {what} is made anew, but what the backup has of it {}{}; to have that on it again, restore it there by hand afterwards",
+                places.join(", and "),
+                self.by_order()
             );
             self.covered_coded(e, "astray", text)
         };
@@ -954,8 +989,9 @@ impl<'a> Builder<'a> {
             let places: Vec<String> = places.iter().map(place).collect();
             let (shown, what) = self.subject(e);
             let text = format!(
-                "{shown}: WARNING: {what} gets files that aren't its own: what the backup has {}, goes onto it",
-                places.join(", and ")
+                "{shown}: WARNING: {what} gets files that aren't its own: what the backup has {}, goes onto it{}",
+                places.join(", and "),
+                self.by_order()
             );
             self.covered_coded(e, "mixed", text)
         };

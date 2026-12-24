@@ -347,14 +347,20 @@ fn subvolumes(was: &Table) -> FakeRunner {
 struct Backup<'t> {
     was: &'t Table,
     sources: BTreeSet<String>,
+    /// The dump records of no mount what hid it, or that nothing did.
+    is_older: bool,
 }
 
 impl<'t> Backup<'t> {
     fn of(v: &Value, was: &'t Table) -> Self {
         let sources = v.arr_at(&["storage", "backup_sources"]).iter();
         let sources = sources.filter_map(|s| s.get_str("from"));
-        let sources = sources.map(str::to_string).collect();
-        Self { was, sources }
+        let mut mounts = v.arr_at(&["storage", "mounts"]).iter();
+        Self {
+            was,
+            sources: sources.map(str::to_string).collect(),
+            is_older: mounts.all(|e| e.get("covered_by").is_none()),
+        }
     }
 
     /// The mount that it has the files at P of.
@@ -365,17 +371,21 @@ impl<'t> Backup<'t> {
             .top(all.find(|d| self.sources.contains(**d)).unwrap())
     }
 
-    /// Whether load can't count on whose files it has at P: a mount is there, or
-    /// above, that is no source and that load knows of.
+    /// Whether load can't count on what was seen at P: in such a dump, another was
+    /// mounted later over a directory above that mount.
     fn is_unsure(&self, p: &str) -> bool {
+        let on = self.source(p);
+        let is_over = |m: &Mount| m.id > on.id && m.at != on.at && is_under(&on.at, &m.at);
+        self.is_older && self.was.0.iter().any(is_over)
+    }
+
+    /// Whether it has nothing at P: a mount is there, or above, that is no source,
+    /// and load knows of that.
+    fn is_unread(&self, p: &str) -> bool {
         let source = self.source(p);
         let over = self.was.under(self.was.top(p)).into_iter();
         let mut over = over.take_while(|m| m.id != source.id);
-        let is_listed = |m: &Mount| {
-            let is_there = is_under(p, &m.at) && is_under(&m.at, &source.at);
-            is_there && m.is_no_disks() && !self.sources.contains(&m.at)
-        };
-        over.any(|m| m.files.0 != 't' || self.hides(m)) || self.was.0.iter().any(is_listed)
+        over.any(|m| m.files.0 != 't' || self.hides(m))
     }
 
     /// Whether T, a memory filesystem's mount, which has no line in the dump,
@@ -552,7 +562,8 @@ impl Case {
             };
             (p, place)
         };
-        let (files, paths) = backup.to_look_at();
+        let (files, mut paths) = backup.to_look_at();
+        paths.retain(|p| !backup.is_unread(p));
         Self {
             files,
             places: paths.into_iter().map(place).collect(),
@@ -571,8 +582,7 @@ impl Case {
     fn lost(&self) -> BTreeMap<&Files, Vec<&String>> {
         let mut all: BTreeMap<&Files, Vec<&String>> = BTreeMap::new();
         for (p, x) in &self.places {
-            let is_one = device(x.files.0).is_some() && self.files.contains(&x.files);
-            if is_one && !self.is_point(&x.files) {
+            if device(x.files.0).is_some() && self.files.contains(&x.files) {
                 all.entry(&x.files).or_default().push(p);
             }
         }
@@ -610,7 +620,7 @@ impl Case {
         let mut out = Vec::new();
         for (f, places) in self.lost() {
             let is_known = |p: &&String| self.places[*p].is_unsure || self.is_warned(f.0, p);
-            if !places.iter().any(is_known) {
+            if !self.is_point(f) && !places.iter().any(is_known) {
                 out.push(format!("{f:?}, at {places:?} in the backup, aren't back"));
             }
         }
@@ -762,7 +772,25 @@ fn dump_of(t: &Tree, fstab: &str, was: &Table) -> Value {
         "/proc/self/mountinfo",
         mounts.to_string() + &was.mountinfo(),
     );
-    dump(t, subvolumes(was), &[])
+    let mut v = dump(t, subvolumes(was), &[]);
+    // (On Linux the dump has the size of the build host's disk for each mount
+    // whose directory T has.)
+    for_mounts(&mut v, |e| {
+        e.retain(|(k, _)| k != "size_bytes" && k != "used_bytes")
+    });
+    v
+}
+
+/// Does F to each entry of V's `storage.mounts`.
+fn for_mounts(v: &mut Value, f: impl Fn(&mut Vec<(String, Value)>)) {
+    let Some(Value::Arr(all)) = v.at_mut(&["storage", "mounts"]) else {
+        panic!("no mounts");
+    };
+    for e in all {
+        if let Value::Obj(e) = e {
+            f(e);
+        }
+    }
 }
 
 /// What to say of a state that has FAULTS.
@@ -801,6 +829,48 @@ fn one_that_was_moved_over_another_is_what_was_seen_there() {
         assert_eq!(places(&b)[1..], ["sds1 /srv", "sdr1 /mnt/x"], "{disk}");
         assert_eq!(whats(&hidden_notes(&b)), [("covered", disk)]);
         assert!(last_notes(&b).is_empty(), "{:#?}", b.notes);
+    }
+}
+
+/// An older dump has only the order of its mounts, and their sizes, to tell which
+/// of two was seen.  Where it has two such, the last look's notes say so.
+#[test]
+fn what_goes_by_an_older_dumps_order_says_so() {
+    let t = machine();
+    let fstab = [
+        "tmpfs /mnt/y tmpfs defaults 0 0\n".to_string(),
+        subvol_line("/@b", "/srv"),
+        fstab_line(0x66, "/home/data"),
+    ];
+    let mounts = [
+        ('m', "/", "/opt"),
+        ('m', "/", "/mnt/y"),
+        ('b', "/", "/mnt/x"),
+    ];
+    let notes = |more: &[(char, &str, &str)], is_older: bool| {
+        let v = dump_with(&t, &(fstab.concat(), &[&mounts[..], more].concat()));
+        last_notes(&planned(&if is_older { unrecorded(&v) } else { v }))
+    };
+    let says = |older: &str| {
+        [
+            format!(
+                "sdn1: WARNING: its btrfs \"old\" is made anew, but what the backup has of it under /mnt/x/@b (if anything) is left out of the restore{older}; to have that on it again, restore it there by hand afterwards"
+            ),
+            format!(
+                "sda1: WARNING: its ext4 gets files that aren't its own: what the backup has under /mnt/y, of the ext4 \"third\" on sdm1, goes onto it{older}"
+            ),
+        ]
+    };
+    assert_eq!(notes(&[], true), says(""));
+    let at_one = [('k', "/", "/boot/data"), ('l', "/", "/boot/data")];
+    let below = [
+        ('k', "/", "/home/data"),
+        ('l', "/", "/home"),
+        ('k', "/", "/boot/data"),
+    ];
+    for two in [&at_one[..], &below] {
+        assert_eq!(notes(two, false), says(""), "{two:?}");
+        assert_eq!(notes(two, true), says(AS_SHOWN), "{two:?}");
     }
 }
 
@@ -925,6 +995,30 @@ fn files_that_dont_come_back_are_said() {
             FIRST,
             "under /srv/data goes into the directory there".to_string(),
         ),
+        // Where it comes back, something was mounted over that directory: one of
+        // the root's, or a memory filesystem that the dump has as it hid another.
+        (
+            (String::new(), &[('l', "/", "/mnt/x"), ('l', "/", "/srv"), ('r', "/opt", "/mnt/x/data")]),
+            SECOND,
+            "under /srv/data (if anything) is left out of the restore".to_string(),
+        ),
+        (
+            (
+                String::new(),
+                &[('l', "/", "/mnt/x"), ('l', "/", "/srv"), ('k', "/", "/mnt/x/data"), ('t', "/", "/mnt/x/data")],
+            ),
+            SECOND,
+            "under /srv/data (if anything) is left out of the restore".to_string(),
+        ),
+        // A share's that it was itself mounted over hides none of its files.
+        (
+            (
+                fstab_line(0x44, "/boot/data"),
+                &[('n', "/", "/home"), ('n', "/local", "/boot/data"), ('l', "/", "/boot")],
+            ),
+            SECOND,
+            "under /boot/data (if anything) goes into another directory of it".to_string(),
+        ),
         // The subvolume that fstab has there was seen in the whole btrfs only.
         (
             (h("/srv/data"), &[('b', "/", "/mnt/top")]),
@@ -952,6 +1046,57 @@ fn files_that_dont_come_back_are_said() {
             "{subject} is made anew, but what the backup has of it {places}; to have that on it again, restore it there by hand afterwards"
         );
         assert_eq!(last_notes(&b), [text], "{layout:?}{:#?}", b.notes);
+    }
+}
+
+/// fstab has sdk1, or a subvolume, at /srv/data, where nothing was mounted, and
+/// sdl1 was mounted by hand at /srv, with files of its own in data/.  Those go onto
+/// what fstab has there, whether that was mounted elsewhere or nowhere: a WARNING
+/// says so.
+#[test]
+fn files_at_an_unmounted_fstab_place_are_said() {
+    let t = machine();
+    let astray = |what: &str, goes: &str| {
+        format!(
+            "{what} is made anew, but what the backup has of it {goes}; to have that on it again, restore it there by hand afterwards"
+        )
+    };
+    let onto = |to: &str| {
+        astray(
+            SECOND,
+            &format!("under /srv/data (if anything) goes onto {to}"),
+        )
+    };
+    let over = ('l', "/", "/srv");
+    let left_out = "under /mnt/old/@a (if anything) is left out of the restore";
+    for (fstab, mounts, says) in [
+        // It was mounted elsewhere, and has its own files back from there.
+        (
+            fstab_line(0x66, "/srv/data"),
+            &[over, ('k', "/", "/mnt/old")][..],
+            vec![onto("sdk1")],
+        ),
+        // The subvolume was seen in the whole btrfs, and doesn't get its own back.
+        (
+            subvol_line("/@a", "/srv/data"),
+            &[over, ('b', "/", "/mnt/old")],
+            vec![onto("subvolume @a of sdn1"), astray(TOP, left_out)],
+        ),
+        // It was mounted nowhere.
+        (fstab_line(0x66, "/srv/data"), &[over], vec![onto("sdk1")]),
+    ] {
+        let v = dump_with(&t, &(fstab, mounts));
+        // As a real machine's dump has it, with the sizes of the filesystems.
+        let mut sized = v.clone();
+        for_mounts(&mut sized, |e| {
+            e.push(("size_bytes".into(), Value::from(60_u64 << 20)));
+            e.push(("used_bytes".into(), Value::from(1_u64 << 20)));
+        });
+        for v in [v, sized] {
+            let b = planned(&v);
+            assert!(b.problems.is_empty(), "{:?}", b.problems);
+            assert_eq!(last_notes(&b), says, "{mounts:?}{:#?}", b.notes);
+        }
     }
 }
 
@@ -1069,22 +1214,61 @@ fn a_plan_without_a_fault_says_nothing_of_files() {
             a_at_x + &subvol_line("/", "/mnt/top"),
             &[('b', "/@a", "/mnt/x"), ('b', "/", "/mnt/top")],
         ),
-        // (sdl1's own files below that mount of a directory of the root's, which
-        // the dump doesn't list as a source, are back.)
-        (
-            String::new(),
-            &[
-                ('l', "/", "/mnt/x"),
-                ('l', "/", "/srv"),
-                ('r', "/srv", "/mnt/x/data"),
-            ],
-        ),
         // "… is made again empty: …; what the backup has under /srv goes into the
         // filesystem below it".
         (String::new(), &[('l', "/sub", "/srv")]),
     ] {
         let b = plan_of(&t, &layout);
         assert!(last_notes(&b).is_empty(), "{layout:?}{:#?}", b.notes);
+    }
+}
+
+/// Nor where an older dump leaves open what was seen: one of the root's directories
+/// that sdl1 was mounted over, as the order has it, or sdl1's own; or what hid one
+/// that was seen elsewhere, where only the size says that it was hidden.
+#[test]
+fn what_an_older_dump_leaves_open_isnt_said() {
+    let t = machine();
+    let l = |at| fstab_line(0x44, at);
+    let astray = |of: &str| {
+        format!(
+            "{SECOND} is made anew, but what the backup has of it {of}; to have that on it again, restore it there by hand afterwards"
+        )
+    };
+    let below = [
+        ('r', "/opt", "/srv/data"),
+        ('l', "/", "/srv"),
+        ('l', "/", "/home"),
+    ];
+    let boot = [('r', "/opt", "/boot/data"), ('l', "/", "/boot")];
+    let twice = [
+        ('l', "/", "/srv"),
+        ('k', "/", "/srv/data"),
+        ('t', "/", "/srv/data"),
+        ('k', "/", "/mnt/x"),
+        ('l', "/", "/home"),
+    ];
+    let into = "under /boot/data (if anything) goes into another directory of it";
+    let out = "under /home/data (if anything) is left out of the restore";
+    // (The sizes in MiB, the root's first.)
+    let sizes = [40_u64, 60, 1024, 60, 60];
+    for (fstab, mounts, says, sizes) in [
+        (l("/srv"), &below[..], vec![], &sizes[..0]),
+        (l("/boot/data"), &boot, vec![astray(into)], &sizes[..0]),
+        (l("/srv"), &twice, vec![astray(out)], &sizes),
+    ] {
+        let v = dump_with(&t, &(fstab, mounts));
+        assert_eq!(last_notes(&planned(&v)), says);
+        let mut v = unrecorded(&v);
+        if let Some(Value::Arr(all)) = v.at_mut(&["storage", "mounts"]) {
+            for (e, size) in all.iter_mut().zip(sizes) {
+                e.put("size_bytes", size << 20);
+                e.put("used_bytes", 0_u64);
+            }
+        }
+        let b = planned(&v);
+        assert!(last_notes(&b).is_empty(), "{:#?}", b.notes);
+        assert_eq!(moved_notes(&b).len(), usize::from(!sizes.is_empty()));
     }
 }
 

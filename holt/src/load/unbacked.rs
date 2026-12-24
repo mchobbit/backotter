@@ -47,6 +47,7 @@ use super::layout::{Disk, Layout};
 use super::target::{Mapping, System, TargetDisk};
 use super::{Options, Stage};
 use crate::blockdev::BlockDev;
+use crate::bytes::ByteSource;
 use crate::json::{Obj, Value};
 use crate::sys::Sys;
 
@@ -290,49 +291,100 @@ pub(crate) const FILLED: [&str; 11] = [
     "ext2", "ext3", "ext4", "xfs", "btrfs", "f2fs", "bcachefs", "nilfs2", "jfs", "vfat", "msdos",
 ];
 
-/// Whether `HERE` (a probe of a target's device now) is filesystem C as the
-/// dump found it, of type TY: not one an earlier restore made under the
-/// same UUID (format gives the source's UUID, and an ext's hash seed, but
-/// a new creation time).  An ext by its creation time (`mkfs_time`, when
-/// both have one); else, an ext, XFS or btrfs whose space used is at least
-/// what the dump saw (an earlier restore's, which nothing was restored
-/// into, uses less, unless the source's was as empty).  Another type, or
-/// figures missing, can't be told: false, and the note alone says it.
-fn as_dumped(ty: &str, c: &Value, here: &Value) -> bool {
-    let n = |v: &Value, k: &str| v.get(k).and_then(Value::as_u64).filter(|&x| x != 0);
-    if ty.starts_with("ext") {
-        if let (Some(a), Some(b)) = (n(c, "mkfs_time"), n(here, "mkfs_time")) {
-            return a == b;
-        }
-    }
-    match (
-        super::target::used_bytes(ty, c),
-        super::target::used_bytes(ty, here),
-    ) {
-        (Some(was), Some(is)) => is >= was,
-        _ => false,
+/// The filesystems whose partition format leaves empty: `BackOtter` makes
+/// neither.
+const LEFT_EMPTY: [&str; 2] = ["ntfs", "exfat"];
+
+/// What `only_copy` says of a filesystem that a target holds: it is the one
+/// that the dump found.
+const FOUND: &str = ", as the dump found it";
+/// It may be that one, or one that an earlier restore made in its place.
+const UNSURE: &str = " (or one that a restore has made there since: it doesn't show which)";
+
+/// What `only_copy` says of the filesystem C of the dump, of type TY and
+/// missing from the backup as LACK says, where DEV holds one of its type and
+/// UUID right now, HERE (a probe of it).  None: it isn't C.  An earlier
+/// restore made it anew, under the same UUID (format gives the source's, and
+/// an ext's hash seed), and what no backup had isn't on it.  Told by what a
+/// new filesystem has anew:
+///   - ext: the time it was made (`mkfs_time`; 0 in one that mke2fs didn't
+///     make);
+///   - XFS: the same; one of the older format has none, and an older dump
+///     doesn't say it: then one with nothing on it is new, if the dump's had
+///     more;
+///   - btrfs: its `generation`, which only ever rises, and is low in a new
+///     one;
+///   - bcachefs: its internal UUID, which format can't choose;
+///   - NTFS and exFAT: load makes none;
+///   - FAT: nothing, but one without files holds nothing to lose.
+///
+/// Where that can't tell, it is taken for C, and the text says so.  Of one
+/// that was mounted nowhere, only an ext, XFS or btrfs: the note alone says
+/// the others.
+fn as_dumped(
+    ty: &str,
+    lack: Lack,
+    c: &Value,
+    here: &Value,
+    dev: &dyn ByteSource,
+) -> Option<&'static str> {
+    let n = |v: &Value, k: &str| v.get(k).and_then(Value::as_u64);
+    let both = |k: &str| (n(c, k), n(here, k));
+    let used = |v: &Value| super::target::used_bytes(ty, v);
+    let less = matches!((used(c), used(here)), (Some(was), Some(is)) if is < was);
+    match ty {
+        "ext2" | "ext3" | "ext4" => match both("mkfs_time") {
+            (Some(was), Some(is)) => (was == is).then_some(FOUND),
+            _ => Some(UNSURE),
+        },
+        "xfs" => match both("mkfs_time") {
+            (Some(was), Some(is)) => (was == is).then_some(FOUND),
+            // (A new one's three inodes: the root, and two for real time.)
+            _ if less && in_use(here) == Some(3) => None,
+            _ => Some(UNSURE),
+        },
+        "btrfs" => match both("generation") {
+            (Some(was), Some(is)) => (is >= was).then_some(FOUND),
+            _ => Some(UNSURE),
+        },
+        _ if lack == Lack::Unmounted => None,
+        "bcachefs" => match (s(c, "internal_uuid"), s(here, "internal_uuid")) {
+            (Some(was), Some(is)) => (was == is).then_some(FOUND),
+            _ => Some(UNSURE),
+        },
+        "ntfs" | "exfat" => Some(FOUND),
+        "vfat" | "msdos" => match crate::fatfs::Volume::open(dev).and_then(|v| v.read_dir(None)) {
+            Ok(files) if files.is_empty() => None,
+            _ => Some(UNSURE),
+        },
+        "f2fs" | "nilfs2" | "jfs" => Some(UNSURE),
+        _ => None,
     }
 }
 
+/// How many inodes the XFS of probe V has in use.
+fn in_use(v: &Value) -> Option<u64> {
+    let n = |k: &str| v.get(k).and_then(Value::as_u64);
+    n("inodes")?.checked_sub(n("free_inodes")?)
+}
+
 /// The device of target T (the disk itself or one of its partitions) that
-/// holds filesystem C right now as the dump found it (`as_dumped`): same
-/// type, same UUID.  None where nothing does, or nothing can be read.
-fn holding(sys: &Sys, t: &TargetDisk, c: &Value) -> Option<String> {
+/// holds right now what is filesystem C (`as_dumped`), missing from the backup
+/// as LACK says, and what to say of that: same type, same UUID.  None where
+/// nothing does, or nothing can be read.
+fn holding(sys: &Sys, t: &TargetDisk, c: &Value, lack: Lack) -> Option<(String, &'static str)> {
     let ty = s(c, "type")?;
     let uuid = s(c, "uuid")?.to_ascii_lowercase();
-    std::iter::once(&t.b)
-        .chain(t.parts.iter())
-        .find(|b| {
-            sys.open_dev(&b.dev_path()).is_some_and(|f| {
-                crate::probe::probe_all(&f).iter().any(|x| {
-                    x.kind == ty
-                        && x.uuid.as_deref().map(str::to_ascii_lowercase).as_deref()
-                            == Some(uuid.as_str())
-                        && as_dumped(&ty, c, &x.to_json())
-                })
-            })
-        })
-        .map(BlockDev::dev_path)
+    std::iter::once(&t.b).chain(t.parts.iter()).find_map(|b| {
+        let path = b.dev_path();
+        let f = sys.open_dev(&path)?;
+        let is = crate::probe::probe_all(&f).into_iter().find_map(|x| {
+            let of_it = x.kind == ty
+                && x.uuid.as_deref().map(str::to_ascii_lowercase).as_deref() == Some(uuid.as_str());
+            of_it.then(|| as_dumped(&ty, lack, c, &x.to_json(), &f))?
+        })?;
+        Some((path, is))
+    })
 }
 
 /// Why no backup has the files of a filesystem, or not all of them:
@@ -462,10 +514,8 @@ pub(crate) fn only_copy_problems(
     built: &Built,
 ) -> Vec<Problem> {
     let mut out = Vec::new();
-    if built.unbacked.is_empty()
-        || !(super::target::partition_runs(layout, opts, system, sys, mapping)
-            || opts.only == Some(Stage::Format))
-    {
+    let wipes = super::target::partition_runs(layout, opts, system, sys, mapping);
+    if built.unbacked.is_empty() || !(wipes || opts.only == Some(Stage::Format)) {
         return out;
     }
     for x in &built.unbacked {
@@ -474,6 +524,11 @@ pub(crate) fn only_copy_problems(
             continue;
         }
         let Some(c) = layout.content(src) else { continue };
+        let ty = s(c, "type").unwrap_or_default();
+        // (Format makes nothing on it.)
+        if !wipes && LEFT_EMPTY.contains(&ty.as_str()) {
+            continue;
+        }
         // The source disk it is on, and that disk's target.
         let Some(d) = disk_of(layout, src) else {
             continue;
@@ -484,8 +539,9 @@ pub(crate) fn only_copy_problems(
         if super::target::load_wrote(layout, d, t, sys) {
             continue;
         }
-        let Some(at) = holding(sys, t, c) else { continue };
-        let ty = s(c, "type").unwrap_or_default();
+        let Some((at, is)) = holding(sys, t, c, x.lack) else {
+            continue;
+        };
         let label = s(c, "label")
             .map(|l| format!(" \"{l}\""))
             .unwrap_or_default();
@@ -509,7 +565,7 @@ pub(crate) fn only_copy_problems(
             Problem::new(
                 ProblemCode::OnlyCopy,
                 format!(
-                    "{src}: its {ty}{label} is on {at} right now, as the dump found it, but {}; {todo}",
+                    "{src}: its {ty}{label} is on {at} right now{is}, but {}; {todo}",
                     x.why
                 ),
             )
@@ -831,14 +887,18 @@ impl Builder<'_> {
     /// made, or another mount hid it, or it is an `extra_partition`.
     pub(crate) fn accepts_unbacked(&self, dev: &str) -> bool {
         self.layout.content(dev).is_some_and(|c| {
+            let ty = s(c, "type").unwrap_or_default();
+            let left = LEFT_EMPTY.contains(&ty.as_str());
             let hidden = || {
-                s(c, "type").is_some_and(|t| FILLED.contains(&t.as_str()))
+                (left || FILLED.contains(&ty.as_str()))
                     && disk_of(self.layout, dev).is_some()
                     && self.is_hidden(dev)
             };
-            self.unbacked(dev, c).is_some_and(|(_, _, mounted)| {
-                !mounted || extra_partition(self.layout, dev).is_some()
-            }) || hidden()
+            self.unbacked(dev, c)
+                .is_some_and(|(_, _, mounted)| {
+                    !mounted || extra_partition(self.layout, dev).is_some()
+                })
+                || hidden()
         })
     }
 

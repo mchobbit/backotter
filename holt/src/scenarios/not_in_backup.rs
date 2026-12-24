@@ -20,6 +20,7 @@ use super::{
     MIB, easyos, kdelinux, puppy, put, run, set_in, steamos, tinyhat, ubuntu_core, warning_texts,
     zimaos,
 };
+use crate::fatfs::testimg::{Node, fat16, file};
 use crate::json::Value;
 use crate::load::codes::{Note, NoteCode, Problem, ProblemCode};
 use crate::load::commands::{Built, Cmd};
@@ -27,7 +28,7 @@ use crate::load::layout::Layout;
 use crate::load::target::Mapping;
 use crate::load::{Parsed, Stage, parse_args, reformat};
 use crate::parttable::build::{GptSpec, mbr_entry, write_gpt};
-use crate::probe::{btrfs, fat, lvm, ufs, xfs, zfs};
+use crate::probe::{bcachefs, btrfs, f2fs, fat, lvm, ufs, xfs, zfs};
 use crate::sys::{FakeRunner, Sys};
 use crate::testutil::Tree;
 use std::fmt::Write as _;
@@ -3799,6 +3800,190 @@ fn only_what_the_target_holds_as_it_was_is_refused() {
     let too = format!("{OLD}{NEW}{}", old_at("/", "/mnt/old"));
     let v = hidden_dump(&t, "", &too, &[]);
     assert_eq!(only_copies(&v, &on, &args, &[]).len(), 0);
+}
+
+/// An XFS "old" of 64 MiB made at MADE, with USED inodes and as many blocks in
+/// use; at 0: one that doesn't show when (a v4).
+fn xfs_of(made: u64, used: u64) -> Vec<u8> {
+    let mut fs = xfs::sample::made("old", made, used);
+    fs[8..16].copy_from_slice(&16_384u64.to_be_bytes());
+    fs[84..88].copy_from_slice(&4096u32.to_be_bytes());
+    fs[144..152].copy_from_slice(&(16_384 - used).to_be_bytes());
+    if made == 0 {
+        fs.truncate(65536);
+    }
+    fs
+}
+
+/// A btrfs "old" of 64 MiB at GENERATION, with USED bytes in use, and a UUID
+/// of its own.
+fn btrfs_of(generation: u64, used: u64) -> Vec<u8> {
+    let mut fs = btrfs::sample::image("old", 0x1 | 0x20 | 0x40 | 0x100 | 0x200);
+    let s = &mut fs[0x10000..];
+    s[0x20..0x30].fill(0x33);
+    s[0x48..0x50].copy_from_slice(&generation.to_le_bytes());
+    s[0x70..0x78].copy_from_slice(&(64 * MIB as u64).to_le_bytes());
+    s[0x78..0x80].copy_from_slice(&used.to_le_bytes());
+    fs
+}
+
+/// The start of an exFAT of 64 MiB.
+fn exfat() -> Vec<u8> {
+    let mut b = vec![0u8; 65536];
+    b[3..11].copy_from_slice(b"EXFAT   ");
+    b[72..80].copy_from_slice(&SECTORS.to_le_bytes());
+    b[100..104].copy_from_slice(&0x1234_5678u32.to_le_bytes());
+    b[105] = 1;
+    b[108..110].copy_from_slice(&[9, 3]);
+    b[510..512].copy_from_slice(&[0x55, 0xaa]);
+    b
+}
+
+/// A FAT "OLD" with FILES in it.
+fn fat_with(files: &[Node]) -> Vec<u8> {
+    fat16(20_000, 7, "OLD", files)
+}
+
+/// What `only_copy` says of a filesystem that a target holds: that it is the
+/// dump's, or that it may be.
+const FOUND: &str = ", as the dump found it";
+const UNSURE: &str = " (or one that a restore has made there since: it doesn't show which)";
+
+/// A filesystem as the dump found it and as a target holds it: the type it is
+/// mounted as, the two, a field that an older dump doesn't have, and what is
+/// said of it ("": it isn't refused).
+type Again = (&'static str, Vec<u8>, Vec<u8>, &'static str, &'static str);
+
+fn found_again() -> Vec<Again> {
+    // An ext's creation time and free blocks, an XFS's and its inodes in use,
+    // and a btrfs's generation and bytes in use.
+    type Figures = (&'static str, [u64; 2], [u64; 2], &'static str, &'static str);
+    const MADE: u64 = 1_765_000_000;
+    const DAY: u64 = 86_400;
+    let figures: [Figures; 19] = [
+        // A file less than at the dump.
+        ("ext4", [MADE, 100], [MADE, 200], "", FOUND),
+        ("xfs", [MADE, 900], [MADE, 800], "", FOUND),
+        ("btrfs", [51234, 9000], [51240, 8000], "", FOUND),
+        // An earlier restore's, as it was made, and in use since.
+        ("xfs", [MADE, 900], [MADE + DAY, 3], "", ""),
+        ("btrfs", [51234, 9000], [9, 100], "", ""),
+        ("ext4", [MADE, 200], [MADE + DAY, 100], "", ""),
+        ("xfs", [MADE, 900], [MADE + DAY, 950], "", ""),
+        ("btrfs", [51234, 9000], [187, 9500], "", ""),
+        // Nothing tells when it was made: one with files on it is refused.
+        ("xfs", [0, 900], [0, 800], "", UNSURE),
+        ("xfs", [0, 900], [0, 3], "", ""),
+        ("xfs", [0, 3], [0, 3], "", UNSURE),
+        ("xfs", [MADE, 900], [MADE, 900], "mkfs_time", UNSURE),
+        ("xfs", [MADE, 900], [MADE + DAY, 3], "mkfs_time", ""),
+        ("btrfs", [51234, 9000], [9, 100], "generation", UNSURE),
+        ("ext4", [MADE, 100], [MADE, 100], "mkfs_time", UNSURE),
+        ("ext4", [MADE, 100], [MADE + DAY, 200], "mkfs_time", UNSURE),
+        // (mke2fs gives every one a time: that without isn't a restore's.)
+        ("ext4", [0, 100], [0, 200], "", FOUND),
+        ("ext4", [0, 200], [MADE, 100], "", ""),
+        ("ext4", [MADE, 100], [0, 100], "", ""),
+    ];
+    let ext = |made: u64, free: u64| {
+        let mut fs = ext4(0x33, "old");
+        for (at, figure) in [(12, free), (264, made)] {
+            let figure = u32::try_from(figure).unwrap();
+            fs[1024 + at..][..4].copy_from_slice(&figure.to_le_bytes());
+        }
+        fs
+    };
+    let image = |ty: &str, [first, second]: [u64; 2]| match ty {
+        "ext4" => ext(first, second),
+        "xfs" => xfs_of(first, second),
+        _ => btrfs_of(first, second),
+    };
+    let figures = figures.into_iter();
+    let mut all: Vec<_> = figures
+        .map(|(ty, was, now, lacks, says)| (ty, image(ty, was), image(ty, now), lacks, says))
+        .collect();
+    let bcachefs = |internal: u8| {
+        let mut fs = bcachefs::sample::image("old", 0);
+        fs[4096 + 40] = internal;
+        fs
+    };
+    let f2fs = || f2fs::sample::image("old", 0);
+    let mine = || fat_with(&[file("a.txt", "mine")]);
+    all.extend([
+        ("bcachefs", bcachefs(1), bcachefs(1), "", FOUND),
+        ("bcachefs", bcachefs(1), bcachefs(2), "", ""),
+        // Load makes neither of these, and the others show nothing.
+        ("ntfs3", ntfs(), ntfs(), "", FOUND),
+        ("exfat", exfat(), exfat(), "", FOUND),
+        ("f2fs", f2fs(), f2fs(), "", UNSURE),
+        ("vfat", mine(), mine(), "", UNSURE),
+        ("vfat", mine(), fat_with(&[]), "", ""),
+    ]);
+    all
+}
+
+/// Which filesystem of the same type and UUID on a target is the dump's, and
+/// which one a restore has made since: a mounted one uses less now and then,
+/// and an earlier restore's more than the dump's did.  By what a new one has
+/// anew; with nothing to tell them apart by, it is refused, in words that
+/// don't claim that it is the dump's.  Mounted nowhere, only those are that
+/// were.
+#[test]
+fn what_a_restore_made_anew_is_told_from_the_dumps_own() {
+    let disks = [("sda", "vdc"), ("sdk", "vdd"), ("sdl", "vde")];
+    let args = in_place(&disks);
+    let accept = ["--accept-empty", "sdk1"];
+    let t = two_disks();
+    let on = itself(&t, &disks);
+    for (i, (ty, was, now, lacks, says)) in found_again().into_iter().enumerate() {
+        let old = match ty {
+            "btrfs" => {
+                "23 22 0:77 / /srv rw - btrfs /dev/sdk1 rw,subvolid=5,subvol=/\n".to_string()
+            }
+            _ => OLD.replace("ext4", ty),
+        };
+        for (mounts, hidden) in [(format!("{old}{NEW}"), true), (String::new(), false)] {
+            std::fs::write(t.p("/dev/sdk1"), &was).unwrap();
+            let mut v = hidden_dump(&t, "", &mounts, &[]);
+            let of = ["storage", "disks", "1", "partitions", "0", "content"];
+            assert!(v.at(&of).and_then(|c| c.get_str("type")).is_some());
+            if !lacks.is_empty() {
+                set_in(&mut v, &[&of[..], &[lacks]].concat(), Value::Null);
+            }
+            std::fs::write(on.p("/dev/vdd1"), &now).unwrap();
+            let p = only_copies(&v, &on, &args, &[]).into_iter();
+            let p: Vec<Problem> = p.filter(|p| p.str_field("dev") == Some("sdk1")).collect();
+            let refused = !says.is_empty() && (hidden || ["ext4", "xfs", "btrfs"].contains(&ty));
+            let what = format!("{i} {ty} {hidden}: {p:?}");
+            assert_eq!(p.len(), usize::from(refused), "{what}");
+            let Some(p) = p.first() else {
+                continue;
+            };
+            let is = |says: &str| {
+                p.text
+                    .contains(&format!(" is on /dev/vdd1 right now{says}, but"))
+            };
+            assert!(is(says), "{what}");
+            let then = match ty {
+                "ntfs3" | "exfat" => "would erase it and leave its partition EMPTY; ",
+                _ if hidden => "would erase it and make it anew without those files; ",
+                _ => "would erase it and make it anew, EMPTY; ",
+            };
+            assert!(p.text.contains(then), "{what}");
+            let (lack, way) = if hidden {
+                ("hidden", ONE)
+            } else {
+                ("unmounted", "mount it")
+            };
+            assert_eq!(why_and_way(p), (lack, Some(way)), "{what}");
+            let given = problems(&v, &on, &args, &accept);
+            let no = |p: &Problem| {
+                p.str_field("why").is_some() && p.str_field("dev") == Some("sdk1")
+                    || p.text.starts_with("--accept-empty sdk1: ")
+            };
+            assert!(!given.iter().any(no), "{what}: {given:?}");
+        }
+    }
 }
 
 /// Of a btrfs one problem for each device, as `--accept-empty` takes those,

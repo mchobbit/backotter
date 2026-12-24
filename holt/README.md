@@ -345,8 +345,8 @@ hand, then `--only boot`.
   core.img is in place); and what each device holds (`content`).
 - `content` is parsed from the superblocks: ext2/3/4 (feature names as
   dumpe2fs prints them, and the RAID stride and stripe width), XFS (as
-  mkfs.xfs/xfs_db name them, and external log devices), btrfs, FAT, exFAT,
-  NTFS, JFS, ISO9660, swap (and hibernation images), LUKS1/2 (cipher, sector
+  mkfs.xfs/xfs_db name them, when it was made, and external log devices),
+  btrfs, FAT, exFAT, NTFS, JFS, ISO9660, swap (and hibernation images), LUKS1/2 (cipher, sector
   size, KDF, data offset; never salts or digests), LVM PVs, md 0.90/1.x
   members, ZFS vdevs.
 - `storage.lvm`: each volume group from its PVs' metadata (extents, PVs,

@@ -334,6 +334,11 @@ impl Builder<'_> {
         } else {
             Lack::Hidden
         };
+        let then = if self.is_left_empty(all[0].0) {
+            "leave its partition EMPTY"
+        } else {
+            "make it anew without those files"
+        };
         Unbacked {
             dev,
             mount: line
@@ -342,7 +347,7 @@ impl Builder<'_> {
                 .to_string(),
             lack,
             why: format!(
-                "{}, so {none}, and the restore would erase it and make it anew without those files",
+                "{}, so {none}, and the restore would erase it and {then}",
                 hidden.join(", and ")
             ),
             way,

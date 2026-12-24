@@ -332,9 +332,8 @@ fn only_copy(v: &Value, t: &Tree, extra: &[&str]) -> Vec<Problem> {
 /// disk restored in place: the target holds it as the dump found it, its
 /// only copy, so the plan refuses (`only_copy`), naming it and the way on.
 /// Not when the target doesn't hold it as found: blank (a new disk), the
-/// same UUID made anew by an earlier restore (another creation time, or
-/// none and less space used), this session's own table there, or a run
-/// that wipes and formats nothing.  `--accept-empty sdk1` restores with
+/// same UUID made anew by an earlier restore (another creation time), this
+/// session's own table there, or a run that wipes and formats nothing.  `--accept-empty sdk1` restores with
 /// it made anew empty, as before; mounted at the dump, it is backed up and
 /// nothing is said.
 #[test]
@@ -386,7 +385,7 @@ fn r2stacks_3_the_only_copy_of_an_unmounted_filesystem_is_not_erased() {
         let t = rescue_of(&src, name, &img);
         assert!(only_copy(&v, &t, &[]).is_empty(), "{name}");
     }
-    // No creation time: by the space used.
+    // No creation time, as mke2fs always gives one: only the dump's own.
     let src0 = machine("unbacked-only-copy-0", "", "");
     let img0 = mbr_disk(&data_ext4(0, 100));
     src0.disk("sdk", "8:160", &img0, 512)
@@ -395,6 +394,12 @@ fn r2stacks_3_the_only_copy_of_an_unmounted_filesystem_is_not_erased() {
     let t = rescue_of(&src0, "rescue-only-copy-used", &img0);
     assert_eq!(only_copy(&v0, &t, &[]).len(), 1);
     let t = rescue_of(&src0, "rescue-only-copy-emptier", &mbr_disk(&data_ext4(0, 16000)));
+    assert_eq!(only_copy(&v0, &t, &[]).len(), 1);
+    let t = rescue_of(
+        &src0,
+        "rescue-only-copy-new",
+        &mbr_disk(&data_ext4(MKFS, 16000)),
+    );
     assert!(only_copy(&v0, &t, &[]).is_empty());
 
     // This session's partition stage wrote vdc: load's own.

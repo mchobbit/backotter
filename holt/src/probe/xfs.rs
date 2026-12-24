@@ -130,6 +130,11 @@ pub fn probe(src: &dyn ByteSource) -> Option<Content> {
         .set("version_flags", version_flags)
         .set("features", features)
         .set("log_incompat_features", log_features);
+    if v5 {
+        if let Some(t) = made_at(src, &b) {
+            d.put("mkfs_time", t);
+        }
+    }
     if v5 && inc & 0x04 != 0 {
         d.put("meta_uuid", uuid(sub(&b, 248, 16)));
     }
@@ -145,6 +150,41 @@ pub fn probe(src: &dyn ByteSource) -> Option<Content> {
         details: d,
         extra: None,
     })
+}
+
+/// When mkfs.xfs made the v5 filesystem of superblock B, in Unix seconds: its
+/// root inode was created then, and the kernel never writes that time again.
+/// None where the root inode isn't what is read at its place.
+fn made_at(src: &dyn ByteSource, b: &[u8]) -> Option<u64> {
+    let root = be64(b, 56);
+    // Inodes in a block and blocks in a group, as powers of two.
+    let (inodes, blocks) = (u32::from(u8_at(b, 123)), u32::from(u8_at(b, 124)));
+    let low = |x: u64, bits: u32| x.checked_shr(bits).map_or(x, |high| x ^ (high << bits));
+    let at = root.checked_shr(inodes)?;
+    let group = at.checked_shr(blocks)?;
+    let block = group
+        .checked_mul(u64::from(be32(b, 84)))?
+        .checked_add(low(at, blocks))?;
+    // The whole block: raw devices are read in sectors.
+    let size = be32(b, 4);
+    let read = src.read_exact_at(
+        block.checked_mul(u64::from(size))?,
+        usize::try_from(size).ok()?,
+    )?;
+    let nth = usize::try_from(low(root, inodes)).ok()?;
+    let i = sub(&read, nth.checked_mul(usize::from(be16(b, 104)))?, 176);
+    if sub(i, 0, 2) != b"IN" || u8_at(i, 4) != 3 || be64(i, 152) != root {
+        return None;
+    }
+    // With bigtime (the inode's flag, bit 3) nanoseconds since 1901 (2^31
+    // seconds before 1970), else seconds and nanoseconds.
+    let time = be64(i, 144);
+    let secs = if be64(i, 120) & 8 == 0 {
+        time >> 32
+    } else {
+        (time / 1_000_000_000).checked_sub(1 << 31)?
+    };
+    (secs != 0).then_some(secs)
 }
 
 /// An XFS external log device: no superblock of its own, but log records
@@ -211,6 +251,26 @@ pub mod sample {
         s[200..204].copy_from_slice(&0x18au32.to_be_bytes());
         s[212..216].copy_from_slice(&0xfu32.to_be_bytes());
         s[216..220].copy_from_slice(&0x2bu32.to_be_bytes());
+        s
+    }
+
+    /// `image`'s made at MADE (Unix seconds), with USED inodes and as many
+    /// blocks in use: its root inode is 128, in the first group's block 16.
+    pub fn made(label: &str, made: u64, used: u64) -> Vec<u8> {
+        let mut s = image(label);
+        s.resize(17 * 4096, 0);
+        s[56..64].copy_from_slice(&128u64.to_be_bytes());
+        s[122..125].copy_from_slice(&[9, 3, 16]);
+        s[128..136].copy_from_slice(&used.saturating_add(61).to_be_bytes());
+        s[136..144].copy_from_slice(&61u64.to_be_bytes());
+        s[144..152].copy_from_slice(&262_144u64.saturating_sub(used).to_be_bytes());
+        let nanos = made.saturating_add(1 << 31).saturating_mul(1_000_000_000);
+        let i = &mut s[16 * 4096..][..176];
+        i[0..2].copy_from_slice(b"IN");
+        i[4] = 3;
+        i[120..128].copy_from_slice(&8u64.to_be_bytes());
+        i[144..152].copy_from_slice(&nanos.saturating_add(7).to_be_bytes());
+        i[152..160].copy_from_slice(&128u64.to_be_bytes());
         s
     }
 
@@ -306,6 +366,48 @@ mod tests {
             vec!["nlink", "align", "logv2", "extflg", "dirv2", "morebits"]
         );
         assert!(d.get("meta_uuid").is_none());
+    }
+
+    /// The root inode's creation time: with bigtime, without it, in a later
+    /// group and further on in its block; none where that isn't the root
+    /// inode, or in a v4 filesystem.
+    #[test]
+    fn made_when_its_root_inode_was() {
+        const MADE: u64 = 1_765_000_000;
+        let time = |img: Vec<u8>| {
+            let d = probe(&MemSource(img)).unwrap().details.build();
+            d.get("mkfs_time").and_then(Value::as_u64)
+        };
+        let img = sample::made("data", MADE, 9);
+        assert_eq!(time(img.clone()), Some(MADE));
+        let root = 16 * 4096;
+        let mut old = img.clone();
+        old[root + 120..root + 128].fill(0);
+        old[root + 144..root + 152].copy_from_slice(&(MADE << 32 | 7).to_be_bytes());
+        assert_eq!(time(old), Some(MADE));
+        // Inode 2^19 + 130: the third of block 16 of group 1.
+        let mut far = img.clone();
+        let ino = (1u64 << 19) + 130;
+        far[84..88].copy_from_slice(&20u32.to_be_bytes());
+        far[56..64].copy_from_slice(&ino.to_be_bytes());
+        far.resize(37 * 4096, 0);
+        far.copy_within(root..root + 176, 36 * 4096 + 2 * 512);
+        far[36 * 4096 + 1024 + 152..][..8].copy_from_slice(&ino.to_be_bytes());
+        assert_eq!(time(far), Some(MADE));
+        for (at, byte) in [(root, 0), (root + 4, 2), (root + 159, 129), (100, 0xb4)] {
+            let mut no = img.clone();
+            no[at] = byte;
+            if at == 100 {
+                no[101] = 0xa4;
+            }
+            assert_eq!(time(no), None, "{at}");
+        }
+        assert_eq!(time(img[..65536].to_vec()), None);
+        for odd in [56, 123, 124] {
+            let mut no = img.clone();
+            no[odd] = 0xff;
+            assert_eq!(time(no), None, "{odd}");
+        }
     }
 
     #[test]

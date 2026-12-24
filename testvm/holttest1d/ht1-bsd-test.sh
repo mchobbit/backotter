@@ -720,6 +720,35 @@ LWRC=1; tc; rc=$?
 chk "tree_compare: illumos, one that failed: FAIL" eval '((rc == 1)) && [[ $(rep) == "FAIL mtree: not compared: "*": exit 1: "* ]]'
 LWRC=0; tc; rc=$?
 chk "tree_compare: illumos, a whole one compared, the boot environments' part last" eval '((rc == 0)) && [[ $(rep) == "BEs judged" ]] && cmpis "extra: d 755 0 0 1.0 ./var/log/bko-holt|"'
+# The backup's listing of the source (the driver's own lines, cut out): none that is
+# whole is the harness's, whoever's fault, and there is no half of one to compare with.
+source_listing=$(awk '/^    local lrc/{on=1} on{print} on && /^    umount_script /{exit}' "$BSD" | sed '$d')
+eval "source_list() { $source_listing
+}"
+sl() { norep; echo stale > "$R/src.listing"; source_list 2>/dev/null; }
+slis() { [[ $(rep) == "$1" && $(cat "$R/src.listing") == "${2-}" ]]; }
+chk "the backup's listing lines were found" eval '[[ $source_listing == *"the listing of the source"* ]]'
+PLAT=freebsd
+list_tree() { echo "cat $T/dst"; }
+echo ". type=dir" > "$T/dst"; sl
+chk "the source's listing: whole, and nothing said" slis "" ". type=dir"
+printf '%s\n' ". type=dir" "HT1-LIST-ERR getfacl" > "$T/dst"; sl
+chk "the source's listing: a tool of it that failed: a harness FAIL, and no listing" slis "HARN the listing of the source's files: getfacl"
+norep; tree_compare 2>/dev/null
+chk "  and the verify's is the harness's too" eval '[[ $(rep) == "HARN mtree: not compared: no listing of the source"* ]]'
+list_tree() { echo "echo half; echo 'sh: Killed' >&2; exit 137"; }; sl
+chk "the source's listing: ended early: the same" slis "HARN the listing of the source's files: exit 137: sh: Killed"
+list_tree() { echo true; }; sl
+chk "the source's listing: empty: the same" slis "HARN the listing of the source's files: empty (logs/fsmeta-src.log)"
+ANS=(lost "cut 1" lost); sl; ANS=()
+chk "the source's listing: never whole: the same" eval '[[ $(rep) == "HARN the listing of the source'"'"'s files: no whole answer from the guest in 3 tries"* && ! -s $R/src.listing ]]'
+PLAT=illumos; echo "d 755 0 0 1.0 ." > "$T/dst"
+for LWRC in 124 1 255; do
+    sl
+    chk "the source's listing: illumos' watched one, exit $LWRC: the same" eval '[[ $(rep) == "HARN the listing of the source'"'"'s files: "*"why $LWRC"* && ! -s $R/src.listing ]]'
+done
+list_tree() { echo "cat $T/dst"; }
+
 # The ACLs, extended attributes and links.  list_attrs' own scripts, over stub
 # tools that print what each system's do (freebsd15, alpinebsd's rescuer,
 # omnios60 and haiku6, 2026-12-23).

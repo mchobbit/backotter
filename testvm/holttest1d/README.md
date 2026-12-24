@@ -620,7 +620,7 @@ no CPU and the pools but the rescuer's `rpool` read nothing for
 `HT_LIST_STALL_SEC` (300) s, or it runs past `HT_LIST_MAX_SEC` (3600), the
 run FAILs at once ("mtree: not compared: the listing of the restored files
 in the rescuer: no progress for ...", or the backup's "the listing of the
-source's files: exit 124, ...") with the rescuer's state in
+source's files: exit 124, ...", a harness FAIL) with the rescuer's state in
 `logs/verify-list-stall.txt` (`backup-list-stall.txt`): the listing's kernel
 stacks and open files (mdb, which a process stuck in `zio_wait` can't stop
 as pstack and pfiles would), `::stacks`, `::zio_state`, every vioblk queue's
@@ -666,7 +666,8 @@ the restore's FAIL.  What the tools say of themselves counts too: an mtree
 that gave up (exit 1; 0 and 2 are its two verdicts), a find or sha256sum
 that failed, a service tool that lists no service at all, or a health check
 that ended before its last question is a FAIL that says so (a harness one on
-the source), and a comparison that doesn't name `var/log/bko-holt`, load's
+the source, whose listing is then emptied: the verify compares with none),
+and a comparison that doesn't name `var/log/bko-holt`, load's
 own log and new in every restored tree, compared nothing: a FAIL.
 
 Neither listing shows ACLs, extended attributes or (find's) hard links, so

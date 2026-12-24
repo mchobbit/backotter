@@ -2082,7 +2082,8 @@ phase_backup() {
     # only reads: one cut half way, or an ssh that got no answer, is tried
     # again (ask) and then no FAIL of the backup, and an empty listing is
     # never one (a tree has its root's line at least).  A listing that isn't
-    # whole is emptied: the verify compares with none.
+    # whole is emptied: the verify compares with none.  Whatever the reason, it
+    # is the harness's failure, for nothing restored was looked at.
     # (illumos: under list_tree_watched's watchdog, 255 its no answer.)
     local lrc lerr
     LIST_WHY=""
@@ -2096,11 +2097,11 @@ phase_backup() {
     if [[ $lrc == 255 ]]; then
         harness "the listing of the source's files: $LIST_WHY"; : > "$R/src.listing"
     elif lerr=$(list_err "$R/src.listing" "$R/logs/fsmeta-src.log"); then
-        bad "the listing of the source's files: $lerr"; : > "$R/src.listing"
+        harness "the listing of the source's files: $lerr"; : > "$R/src.listing"
     elif [[ $lrc != 0 ]]; then
-        bad "the listing of the source's files: exit $lrc${LIST_WHY:+, $LIST_WHY}$([[ -s $R/logs/fsmeta-src.log ]] && echo ": $(tail -1 "$R/logs/fsmeta-src.log")")"
+        harness "the listing of the source's files: exit $lrc${LIST_WHY:+, $LIST_WHY}$([[ -s $R/logs/fsmeta-src.log ]] && echo ": $(tail -1 "$R/logs/fsmeta-src.log")")"; : > "$R/src.listing"
     elif [[ ! -s $R/src.listing ]]; then
-        bad "the listing of the source's files: empty (logs/fsmeta-src.log)"
+        harness "the listing of the source's files: empty (logs/fsmeta-src.log)"
     fi
     umount_script "$R/dumps/src.json" /mnt/src | shk "$rkey" >> "$R/logs/backup-mount.log" 2>&1
     [[ -z $geli$sr ]] || geli_key_rm "$rkey"

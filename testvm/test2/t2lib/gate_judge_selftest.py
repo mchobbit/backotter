@@ -9,9 +9,10 @@ import platform
 import re
 
 from . import short_host
-from .gate_judge import cut, tail
+from .gate_judge import TEXT_MAX, cut, tail
 
 NAMED = 20              # a row's fails (ledger.REASONS_MAX)
+ROOM = TEXT_MAX - 50    # cut_off's, in a fail after "t2-self-test: exit 124: timed out after 5400 s; "
 UNUSUAL = "unusual skips"
 BAD = (("failures", "FAIL"), ("errors", "ERROR"), ("unexpected", "UNEXPECTED SUCCESS"))
 # A failed test file's line in t2 self-test's output: "     test_x.py: exit 1", or, told as it
@@ -28,9 +29,10 @@ KNOWN = {"": re.compile(r"\bOG2_\w+=1|refreshes now|has no /run fallback|an aarc
 
 
 def lines_of(text):
-    """The unit tests' record (T2_SELFTEST_TESTS): t2's unit_tests writes how many files there are and
-    each file's exit, its UNIT_RUNNER a line at the start of each file's process and one with its results
-    at the end, which a process that dies doesn't write.  A torn line is left out."""
+    """The unit tests' record (T2_SELFTEST_TESTS), a line of JSON each, with the time it was written ("at"):
+    t2's unit_tests writes how many files there are, and each file's exit once its process has gone and
+    nobody holds its output; its UNIT_RUNNER a line at the start of each file's process and one with its
+    results at the end, which a process that dies doesn't write.  A torn line is left out."""
     out = []
     for line in (text or "").splitlines():
         try:
@@ -47,28 +49,51 @@ def records(text):
     return [r for r in lines_of(text) if not {"started", "files", "exit"} & set(r)]
 
 
-def cut_off(text, now):
-    """What a self-test that ended at NOW, its limit, hadn't done, by its record: the test files with
-    no result, the longest first.  (One that hangs is the first; on a slow machine they are young.)
-    One whose process died is done, and named for that."""
-    of, begun, ended, exits = "?", {}, set(), {}
+# The states of a test file.  LEFT: its results are in, and t2 waits for it all the same: its process hasn't
+# gone, or a child that it left holds its output (the record can't tell which).
+WAITS, RUNS, LEFT, ENDED, DIED = "waits", "runs", "left", "ended", "died"
+
+
+def state(started=None, results=None, exit=None):
+    """A test file's state, by which of its lines are there (none while it waits for its turn).  Its runner
+    exits 0 or 1, after its results."""
+    if exit is not None:
+        return ENDED if results and exit in (0, 1) else DIED
+    return LEFT if results else RUNS if started is not None else WAITS
+
+
+def cut_off(text, limit):
+    """What a self-test that was ended at LIMIT, its time limit, hadn't done, by its record as it stood
+    then: the test files that it waited for, the longest first (one that hangs is the first; on a slow
+    machine they are young), and after them those that died; of each as many as ROOM has, at least one.
+    A line of LIMIT or later is left out: it may be the limit's own doing, whose TERM ends a file's process
+    before t2's, and t2 can still tell of it.  (A line without a time, as an older t2 wrote it, counts.)"""
+    of, files = "?", {}
     for r in lines_of(text):
-        k = (r.get("dir"), r.get("file"), r.get("mode"))
+        if r.get("at", 0) >= limit:
+            continue
         if "files" in r:
             of = r["files"]
-        elif "started" in r:
-            begun[k] = r["started"]
-        elif "exit" in r:
-            exits[k] = r["exit"]
-        else:
-            ended.add(k)
+            continue
+        k = next((k for k in ("started", "exit") if k in r), "results")
+        files.setdefault((r.get("dir"), r.get("file"), r.get("mode")), {})[k] = r.get(k, True)
+    by = {k: state(**f) for k, f in files.items()}
+    age = {k: limit - f.get("started", limit) for k, f in files.items()}
     name = lambda k: f"{k[1]}{' (alone)' if k[2] == 'alone' else ''}"
-    died = [f"{name(k)} (exit {rc})" for k, rc in exits.items() if k not in ended]
-    ended |= set(exits)
-    left = [f"{name(k)} ({now - t:.0f} s)" for k, t in sorted(begun.items(), key=lambda x: (x[1], x[0][1:])) if k not in ended]
-    return f"{len(ended)} of {of} test files done; " + (
-        "no result yet from " + ", ".join(left) if left else "the steps after them weren't" if len(ended) == of else "none was running") + (
-        "; died: " + ", ".join(died) if died else "")
+    waited = [f"{name(k)} ({age[k]:.0f} s{'; results in, not gone' if by[k] == LEFT else ''})"
+              for k in sorted(files, key=lambda k: (-age[k], k[1:])) if by[k] in (RUNS, LEFT)]
+    died = [f"{name(k)} (exit {f['exit']})" for k, f in files.items() if by[k] == DIED]
+    done = sum(s in (ENDED, DIED) for s in by.values())
+    some = lambda names, n: ", ".join(names[:n]) + (f" and {len(names) - n} more" if n < len(names) else "")
+
+    def words(w, d):
+        return f"{done} of {of} test files done; " + (
+            "waited for " + some(waited, w) if waited else "the steps after them weren't" if done == of else "none was running") + (
+            "; died: " + some(died, d) if died else "")
+    w, d = len(waited), len(died)
+    while len(words(w, d)) > ROOM and max(w, d) > 1:
+        w, d = (w - 1, d) if w >= d else (w, d - 1)
+    return words(w, d)
 
 
 def failed_tests(recs):

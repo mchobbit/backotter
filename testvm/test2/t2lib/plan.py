@@ -564,7 +564,8 @@ class Planner:
         self.rows_by_id = {r.get("id"): r for rs in by.values() for r in rs}
         self.valid = evidence.counting(ctx)
         self.ev = evidence.Evidence(by, self.valid, lambda c, r: own_fail(r, keys.Cell(c).name, ctx.specs.json(FLAKES)[0]),
-                                    lambda c: c.split(":", 1)[0] in evidence.OWN_FAILS or bool(self.class_rows(self.view(c))))
+                                    lambda c: c.split(":", 1)[0] in evidence.OWN_FAILS or bool(self.class_rows(self.view(c))),
+                                    evidence.away(ctx))
         self._views = {}
         self._named = None
         self._unmapped = {}
@@ -1993,21 +1994,17 @@ class Planner:
                 return
         if self.fallen(v, R):
             return
-        h = self.match_host(v, R)
-        g_now = self.groups_on(v, h) or {}
+        now, g_now = self.now_at(v, R)
         rg = R.get("groups") or {}
         pc.last_pass = {"id": R.get("id"), "t": R.get("t"), "key": R.get("key"), "host": R.get("host")}
-        canary = v.cell in self.canaries(v.family)
+        if self.canary_due(v, R):
+            return
         if g_now.get("plumbing") != rg.get("plumbing"):
-            diffs = self.name_diffs(R.get("inputs"), self.inputs_on(v, h), ("plumbing",))
+            diffs = self.name_diffs(R.get("inputs"), now, ("plumbing",))
             self.plumbing_changed = True
             if v.family == "img":   # no canaries: ImgTest2 tests the images built since their PASS
                 pc.status = "soft-stale"
                 pc.reasons.append("plumbing changed" + (": " + "; ".join(self.fmt_diffs(diffs, 2)) if diffs else ""))
-                return
-            if canary:
-                pc.status, pc.rule = "due", "canary:plumbing"
-                pc.reasons += self.fmt_diffs(diffs) or ["plumbing changed"]
                 return
             ok, waiting = self.canary_rows_ok(v.family, g_now.get("plumbing"))
             if ok:
@@ -2018,12 +2015,8 @@ class Planner:
                 pc.reasons.append("plumbing changed: waiting for " + ", ".join(waiting))
             return
         if g_now.get("soft") != rg.get("soft"):
-            diffs = self.name_diffs(R.get("inputs"), self.inputs_on(v, h), ("soft",))
+            diffs = self.name_diffs(R.get("inputs"), now, ("soft",))
             guest_only = bool(diffs) and all(":" in n for _, n, _, _ in diffs)   # a guest's generation or fine fingerprint
-            if canary and not guest_only:
-                pc.status, pc.rule = "due", "canary:host"
-                pc.reasons += self.fmt_diffs(diffs) or ["host versions changed"]
-                return
             pc.status = "soft-stale"
             if guest_only:
                 who = sorted({n.split(":", 1)[0] for _, n, _, _ in diffs})
@@ -2042,6 +2035,33 @@ class Planner:
         pc.status = "current"
         if R.get("cell") != v.cell:     # (class_pass)
             pc.reasons.append(f"{R.get('host')}'s PASS stands: {R.get('id')} ({(R.get('t') or '')[:10]})")
+
+    def now_at(self, v, R):
+        """(V's inputs, their groups) as they are now where V has the PASS R: a derived row's plumbing and host versions are
+        those of the host that the run it stands on had (evidence.as_ran)."""
+        h, on = self.match_host(v, R), (R.get("extra") or {}).get("ran_on")
+        if on == h or on not in v.inp:
+            return self.inputs_on(v, h), self.groups_on(v, h) or {}
+        now = evidence.as_ran(self.inputs_on(v, h), {"inputs": v.inp[on]})
+        return now, keys.groups(now)
+
+    def canary_due(self, v, R):
+        """Makes V due when it is a canary and the plumbing or the host versions have changed since the run of R, its PASS or
+        the class mate's by which it would have one: it runs itself then, and isn't carried or covered."""
+        if v.family == "img" or v.cell not in self.canaries(v.family):
+            return False
+        now, g_now = self.now_at(v, R)
+        for g, rule, what in (("plumbing", "canary:plumbing", "plumbing changed"), ("soft", "canary:host", "host versions changed")):
+            if g_now.get(g) != (R.get("groups") or {}).get(g):
+                diffs = self.name_diffs(R.get("inputs"), now, (g,))
+                if g == "soft" and diffs and all(":" in n for _, n, _, _ in diffs):     # (a guest's, no host's)
+                    return False
+                diffs = [d for d in diffs if R.get("cell") == v.cell or ":" not in d[1].split("/")[0]]
+                self.plumbing_changed = self.plumbing_changed or g == "plumbing"
+                v.pc.status, v.pc.rule = "due", rule
+                v.pc.reasons += self.fmt_diffs(diffs) or [what]
+                return True
+        return False
 
     def changed(self, v, host=None):
         pc, P = v.pc, v.P
@@ -2219,11 +2239,12 @@ class Planner:
 
     def stand(self, v, vouchers, why):
         """V is carried: VOUCHERS (with the fingerprint's, a proof) stand for its changes; or due, when a class row under
-        this one has fallen.  False, and V as it was, when one of its changed inputs has none, or one that names no cell."""
+        this one has fallen, or as a canary.  False, and V as it was, when one of its changed inputs has none, or one that
+        names no cell."""
         pc = v.pc
         if {(g, n) for g, n, a, b in v.D} != {k for vo in vouchers for k in vo.moved} or any(vo.cells == {} for vo in vouchers):
             return False
-        if self.fallen(v, v.P, "carried"):
+        if self.fallen(v, v.P, "carried") or self.canary_due(v, v.P):
             return True
         pc.vouchers = list(vouchers) + self.fp_proof(v)
         pc.status, pc.rule, pc.via = "carried", max((vo.rule for vo in pc.vouchers), key=CARRIES.index), v.P.get("id")
@@ -2403,18 +2424,19 @@ class Planner:
                 self._holt_codes[commit] = None
         return self._holt_codes[commit]
 
-    def binary_state(self, pairs, row_ok=None):
+    def binary_state(self, pairs, row_ok=None, beside=()):
         """(state, why, failing cells) of a binary from PAIRS [(family, name, value)]: none when
         no row, or when any cell's newest decisive row at that digest failed (every such cell is
         named, sorted, so that one run can answer them all); else real, carried or carried-other.
-        ROW_OK(row): the rows that may speak for it (None: all)."""
+        ROW_OK(row): the rows that may speak for it (None: all).  BESIDE: the other binaries that
+        ROW_OK asks for and that are judged with it, so that a carried PASS must answer for them too."""
         per = {}
         for fam, n, val in pairs:
             for cell, rs in (self.bin_rows().get((fam, n, val)) or {}).items():
                 rs = [r for r in rs if row_ok is None or row_ok(r)]
                 if rs:
                     per.setdefault(cell, []).extend(rs)
-        best, failing = None, []
+        best, failing, judged = None, [], {n for _, n, _ in pairs} | set(beside)
         for cell, rs in sorted(per.items()):
             rs.sort(key=lambda x: (row_t(x), x.get("id", "")), reverse=True)
             if rs[0].get("verdict") in ("FAIL", "FLAKY-FAIL"):
@@ -2427,7 +2449,7 @@ class Planner:
                 if not pass_like(r):
                     continue
                 st = "real" if r.get("kind") == "run" else \
-                    "carried" if r.get("kind") == "carried" and self.carried_chain_ok(r, {n for _, n, _ in pairs}) else "carried-other"
+                    "carried" if r.get("kind") == "carried" and self.carried_chain_ok(r, judged) else "carried-other"
                 rank = ("carried-other", "carried", "real").index(st)
                 if best is None or rank > best[0]:
                     best = (rank, st, r)
@@ -2559,7 +2581,7 @@ class Planner:
         hhex = (im.get("bins") or {}).get("bko-holt")
         code = self.holt_code_at(im["holt_commit"]) if im.get("holt_commit") else None
         own_st, own_why, own_bad = self.binary_state(
-            pairs, lambda r: r["inputs"]["bin"].get(holt) in (f"code:{code}", f"sha256:{hhex}") and ran_build(r, plat, hhex))
+            pairs, lambda r: r["inputs"]["bin"].get(holt) in (f"code:{code}", f"sha256:{hhex}") and ran_build(r, plat, hhex), (holt,))
         st, why, bad = self.binary_state(pairs)
         if own_st in ok:
             out["state"], out["why"] = own_st, None if own_st == "real" else own_why
@@ -2606,7 +2628,7 @@ class Planner:
             ways.append(f"HT_VARIANT=rescue ht1.sh {cell[5:].split('+')[0]} by hand, on the pinned image's own"
                         " (testvm/holttest1d/README.md)")
         passed = runs and all(self.binary_state([("holt", f"{plat}/bko-rescue", f"sha256:{self.rescue_bin_of(h, plat)}")],
-                                                lambda r: r["inputs"]["bin"].get(holt) == f"code:{here}")[0] in ok for h in runs)
+                                                lambda r: r["inputs"]["bin"].get(holt) == f"code:{here}", (holt,))[0] in ok for h in runs)
         ways.append(("" if passed else self.cell_command(cell)
                      + ("" if runs else f" once rescue-bin is refreshed ({rescue_refresh(at, ' ' + plat)})") + ", then ")
                     + (f"stick/img-refresh-holt.sh {at} {here} {plat} and " if code != here else "")
@@ -3186,7 +3208,13 @@ class Planner:
                 left = [v for v in vs if not self.fallen(v, v.P, f"class:{lab}")]
                 if not left:
                     continue
-                done = next((c for c in sorted(mates) if not self.ev.lacking([vouch(left[0], c)])[1]), None)
+                done, by_run = None, None
+                for c in sorted(mates):
+                    got, no = self.ev.lacking([vouch(left[0], c)])
+                    if not no:
+                        done, by_run = c, got[c]
+                        left = [v for v in left if not self.canary_due(v, by_run)]
+                        break
                 if done is None and len(left) < 2:
                     continue
                 if done is None:
@@ -3215,10 +3243,12 @@ class Planner:
         by, asks = {v.cell: v for v in views}, {}
         for v in [v for v in views if v.pc.status == "carried"]:
             wants = []
-            for cell, why, vo in self.ev.lacking(v.pc.vouchers)[1]:
+            got, no = self.ev.lacking(v.pc.vouchers)
+            for cell, why, vo in no:
                 w = by.get(cell)
-                if w is None or w.pc.status == "not-runnable":
-                    continue        # (gate:holt, one left out, or one that says why it can't run: the rows wait, run.derived_rows)
+                if w is None or w.pc.status == "not-runnable" or cell in got:
+                    continue        # (gate:holt, one left out, one that says why it can't run, or one whose FAIL is on a host
+                    #                 that isn't in the run: the rows wait, run.derived_rows)
                 on = tuple(h for h in w.inp if evidence.has({"inputs": w.inp[h]}, vo.want))
                 if not on:
                     v.pc.status, v.pc.rule, v.pc.via, v.pc.vouchers = "due", "holt:rustic", None, []

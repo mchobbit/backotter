@@ -1922,7 +1922,8 @@ def evidence_of(rows, ctx, base):
     def mine(r):
         return (r.get("commit"), r.get("dirty")) == (base.get("commit"), base.get("dirty"))
     flakes = ctx.specs.json(planmod.FLAKES)[0]
-    return evidence.Evidence(by, evidence.counting(ctx, mine), lambda c, r: planmod.own_fail(r, keys.Cell(c).name, flakes))
+    return evidence.Evidence(by, evidence.counting(ctx, mine), lambda c, r: planmod.own_fail(r, keys.Cell(c).name, flakes),
+                             away=evidence.away(ctx))
 
 
 WAITS = {"carry:rustic-panel": "no rows for {n} cells carried past a new rustic-bko: the panel didn't pass ({who})",
@@ -1935,7 +1936,8 @@ def derived_rows(plan, run, word, ctx, result=None, rows=None, notes=None):
 
     PLAN is the run's final plan (after the runner's re-plans), whose cells carry what stands for each of their changed
     inputs (cell.vouchers); by ROWS, the ledger after the run, all of that must stand (evidence.Evidence.lacking), and RESULT only
-    takes away: a cell it says didn't pass vouches for nothing.  No row is derived for a cell this run ran or that has an open
+    takes away: what it says didn't pass.  A row says what stood for it, and the plumbing and the host versions that this ran
+    with (evidence.as_ran; extra.ran_on: where).  No row is derived for a cell this run ran or that has an open
     FAIL, for a host whose inputs differ from the judged change or aren't known, or, for carried rows, when a fast gate or a
     stop-run stopped the family.  extra.evidence says which row vouched for which input."""
     out = []
@@ -1947,10 +1949,10 @@ def derived_rows(plan, run, word, ctx, result=None, rows=None, notes=None):
     rcells = (result or {}).get("cells") or []
     ran = {c.get("cell") for c in rcells if c.get("rows") and c.get("outcome", "ran") == "ran"}
     ran |= {r.get("cell") for r in rows if r.get("kind") == "run" and _of_run(r.get("run"), run)}
-    failed = {c.get("cell"): c["verdict"] for c in rcells if c.get("verdict") not in ("PASS", None)}
+    failed = {c.get("cell"): (c["verdict"], decisive_id(c)) for c in rcells if c.get("verdict") not in ("PASS", None)}
     stopped = [s for s in (result or {}).get("stops") or [] if str(s).startswith(("stop-family", "stop-run"))]
 
-    def emit(pc, kind, extra):
+    def emit(pc, kind, extra, ran=None):
         bad = ev.open_fails(pc.cell, pc.keys)
         if bad:
             notes.append(f"no {kind} row for {pc.cell}: a run of its own failed since: {bad[0].get('id')}")
@@ -1963,12 +1965,9 @@ def derived_rows(plan, run, word, ctx, result=None, rows=None, notes=None):
             if inputs is None:
                 notes.append(f"no {kind} row for {pc.cell} at {h}'s key: {why}")
                 continue
-            if kind == "carried":   # not in the key, and nothing ran with the new ones: the next plan sees the change
-                soft = (P.get("inputs") or {}).get("soft") or {}
-                if getattr(pc, "fp_carry", False):    # the guest soft inputs are the image as it is
-                    soft = dict({n: x for n, x in soft.items() if ":" not in n},
-                                **{n: x for n, x in (inputs.get("soft") or {}).items() if ":" in n})
-                inputs = dict(inputs, plumbing=(P.get("inputs") or {}).get("plumbing") or {}, soft=soft)
+            if not getattr(pc, "fp_carry", False):    # (with it the guest soft inputs are the image as it is)
+                inputs = dict(inputs, soft=(P.get("inputs") or {}).get("soft") or {})
+            inputs, on = evidence.as_ran(inputs, ran or P), evidence.ran_on(ran or P)
             res = pc.res.get(h)
             name = kind if len(set(pc.keys.values())) == 1 else f"{kind}@{h}"
             r = dict(base, origin=f"derived:{run}:{pc.cell}:{name}", family=pc.family, cell=pc.cell, kind=kind,
@@ -1976,6 +1975,8 @@ def derived_rows(plan, run, word, ctx, result=None, rows=None, notes=None):
                      spec=getattr(res, "spec", None), planned_key=None, valid=True, verdict="PASS",
                      meta=_meta_now(ctx, pc, h, plan), host="mac", start=None, **extra(P))
             r["class"] = "pass"
+            if on:
+                r["extra"]["ran_on"] = on
             r = ledger.complete(r, host="mac")
             if r.get("key") != k:
                 notes.append(f"no {kind} row for {pc.cell} at {h}'s key: its inputs key as {str(r.get('key'))[:12]}")
@@ -1987,8 +1988,7 @@ def derived_rows(plan, run, word, ctx, result=None, rows=None, notes=None):
         """{cell: the PASS by which it vouches for PC's changes}, or None when one that must doesn't."""
         if pc.cell in ran or not pc.vouchers:
             return None
-        got, no = ev.lacking(pc.vouchers)
-        no += [(c, f"{failed[c]} in this run", vo) for vo in pc.vouchers for c in vo.cells or () if c in failed]
+        got, no = ev.lacking(pc.vouchers, failed)
         for c, why, vo in no:
             cells, who = waits.setdefault(vo.rule, (set(), {}))
             cells.add(pc.cell)
@@ -2010,11 +2010,12 @@ def derived_rows(plan, run, word, ctx, result=None, rows=None, notes=None):
         notes.append(f"no carried rows: {stopped[0]}")
     for pc in plan.by_status("class-pending"):
         got = stands(pc)
-        if got is not None:
-            by = got[pc.rep]
-            emit(pc, "class", lambda P, pc=pc, got=got, by=by: dict(
-                rule=pc.rule, reasons=[f"{pc.rep} passed for {pc.klass}"], needs=dict(by.get("needs") or {}),
-                counts=dict(by.get("counts") or {}), via=by["id"], extra=said(pc, got)))
+        if got is not None:     # (what stood for it says who, not the plan's rep: a resumed one's is of before the run)
+            vo = next(x for x in pc.vouchers if x.mates is not None)
+            by = got[next(iter(vo.cells))]
+            emit(pc, "class", lambda P, pc=pc, got=got, by=by, vo=vo: dict(
+                rule=vo.rule, reasons=[f"{by['cell']} passed for {vo.rule.split(':', 1)[1]}"], needs=dict(by.get("needs") or {}),
+                counts=dict(by.get("counts") or {}), via=by["id"], extra=said(pc, got)), by)
     for rule, (cells, who) in sorted(waits.items()):
         notes.append(WAITS.get(rule, "no {rule} rows for {n} cells: {who}").format(
             rule=rule, n=len(cells), who="; ".join(f"{c}: {why}" for c, why in sorted(who.items())[:8])))
@@ -2474,7 +2475,7 @@ def adopt_inputs(saved, fresh):
         pc.res, pc.inp, pc.change = f.res, getattr(f, "inp", {}), getattr(f, "change", None)
         pc.fp_carry = getattr(f, "fp_carry", False)     # (not serialized: its derived row takes the new guest soft inputs)
         pc.vouchers = f.vouchers     # (nor are these: what its derived row waits for)
-        pc.last_pass = pc.last_pass or f.last_pass
+        pc.rule, pc.via, pc.last_pass = f.rule, f.via, f.last_pass      # (the PASS that the change is from, and what carries it)
     return saved
 
 

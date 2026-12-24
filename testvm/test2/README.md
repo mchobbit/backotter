@@ -185,6 +185,8 @@ For each cell, in order (`t2lib/plan.py`):
    `canary:plumbing`; the others wait, `awaiting-canaries`, until every runnable
    canary passed with it, `canary-verified`), or the host versions changed (a canary
    is due, `canary:host`; the others are soft-stale).  Else it is current.
+   No key has these two, so a derived row has the ones of the run it stands on, and a canary
+   is neither carried nor covered by its class past such a change.
    A FAIL or FLAKY-FAIL at another key since its last PASS makes a stic or holt guest run itself
    too (`failed`), whatever changed since, until a run of its own passes: no class or carried
    PASS answers it, at today's key either, and none is written over it.  (An older PASS of its
@@ -214,9 +216,10 @@ their PASSes before it equal; the others are class-pending, and get a `class` ro
 passes, or run themselves (`fanout:B2`) when it fails, in the next run when that one stopped
 before it could.  No member runs for the others when one has already passed with the change,
 at its key of today (a held guest has none): beside a change of its own too, or in a run that
-stopped before its class rows.  A FAIL of any member's own that ran with the change sends
-the others to run themselves, whoever passed, and class rows that are written already fall
-(since 2026-12-24).  A check that must pass on one host (rule 2) runs in a drive.py round of its
+stopped before its class rows.  An open FAIL of any member's (rule 2; at its key, one by hand
+or from an uncommitted copy too) that ran with the change sends the others to run themselves,
+whoever passed, and class rows that are written already fall (since 2026-12-24).  A member's own
+`limits.json` entry is an input that no other has: it runs itself for that.  A check that must pass on one host (rule 2) runs in a drive.py round of its
 own there (`--hosts HOST`), after the others' round and under the same mark.
 
 **HoltTest2.** bko-holt keys as `code:CODE`, built or not.  A version-only holt
@@ -524,16 +527,21 @@ for golden plans that didn't change, the guest of its class that passed.  Such a
 run of its own passed with that very input (gate:holt, and a guest for its class, at its key of
 today; for an input that the cell gained or dropped, one that did so too), that PASS counts, or ran from
 the very copy that the row is written from, and it has no open FAIL, by rule 2 above; and none of
-the class has one that ran with the change.  Where that isn't so, no row is written: the cell
+the class has one that ran with the change.  On a farm host that the run leaves out (`--hosts`)
+no key of today is known: the newest result there, a FAIL with that input at none of the keys
+known here, is open too, but only says that the rows wait.  Where that isn't so, no row is written: the cell
 that owes the PASS is due, or not runnable with its reason, and a note names it.  An input for which nothing
 is named makes the cell itself due.  The row's `rule` is the weakest of what stood for it, and `extra.evidence`
-says what stood for which input, by which rows; ImgTest2 takes a carried row for a binary only
+says what stood for which input, by which rows, all by one plan (a resumed run's: the one made on
+resuming).  Its plumbing and host versions are those of the run it stands on, the class mate's or the cell's
+last, whose host is `extra.ran_on`, never today's, which nothing ran with.  ImgTest2 takes a carried row for a binary only
 when each row behind it, down to a run's PASS that counts, either didn't change that binary or
-says `carry:version-only` of it.  Carried rows stay when a cell that vouched for them FAILs later (that
+says `carry:version-only` of it; for an image's own bko-rescue and bko-holt together, of both.  Carried rows stay when a cell that vouched for them FAILs later (that
 cell is due), class rows don't.  A carried or class row goes to a host's key only when that host's
 change against the cell's last PASS is the change the plan judged, and none of its
 inputs is pending, img:unknown or missing; so a round not built yet derives nothing.
-A cell whose final verdict in this run isn't PASS stands for nothing.  No carried row is written
+A cell whose final verdict in this run isn't PASS stands for nothing, and a class mate's FAIL counts
+before its row is pulled.  No carried row is written
 after a failed fast gate or a stop-run.  The run's exit is 1 unless every due cell of
 the final plan has a valid PASS or a derived row.
 
@@ -749,8 +757,11 @@ Each file's time (and CPU time) is printed as it ends, a failing one's last 30 l
 A whole run took 14 to 18 minutes on the Mac, busy with other sessions (23 December 2026; up
 to 64 before that, 6 at once).  gate:selftest ends one that takes over 90 (`gate.SELFTEST_S`), with
 a TERM to its whole process group: `t2-self-test.log` then has all it had said, and which files still
-ran; the log and the row say how many test files were done, which had no result yet, the longest
-first (one that hangs, or, on a machine too slow, those of the last minutes), and which died.
+ran.  The log and the row say how many test files were done, which it waited for, the longest
+first (one that hangs, or, on a machine too slow, those of the last minutes), and which died
+before that.  "results in, not gone" is a file whose tests have ended but whose process hasn't, or left
+a child that holds its output.  Where more ran or died than the row has room for, `tests.jsonl` beside
+the log has them all.
 A Ctrl-C stops it at once: nothing more starts, and the files still running end with it.
 The tests in `UNIT_SERIAL` (t2) leave the pool and run after it, alone: test_plan.Performance,
 whose 2 s plan limits took 2.49 s beside the other files and 1.56 s alone (~6 s).  Since

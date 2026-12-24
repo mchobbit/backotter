@@ -919,10 +919,13 @@ class Runner:
         if not p.get("cells"):
             p["cells"] = [f"holt:{g}+img" for g in cfg.get("guests") or ()]
         ex["panel"] = p
+        booted = src.get("host")    # (the panel tests the image that booted: not there, if that host has another one now)
+        if booted not in self.hosts or (getattr(pc, "keys", None) or {}).get(booted) != src.get("key"):
+            booted = host
         st.update(verdict="PASS", klass="pass", attempt=int(src.get("attempt") or 1), needs=dict(src.get("needs") or {}),
                   fails=list(src.get("fails") or []), extra=ex, wall_s=0, boot_wall_s=int(src.get("wall_s") or 0),
                   boot_waits_s=int(src.get("waits_s") or 0), owed_from=src.get("id"), key=src.get("key"),
-                  host=src.get("host") if src.get("host") in self.hosts else host, done=utc_now())
+                  host=booted, done=utc_now())
         st["needs"].pop("panel", None)
         self.state.save()
         return st

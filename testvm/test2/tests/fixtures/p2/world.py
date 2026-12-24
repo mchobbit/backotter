@@ -825,6 +825,15 @@ class World:
                 out.append(self.row(pc, h, age_h=(age or {}).get(pc.cell, 24.0), plan_=p, **kw))
         return out
 
+    def derived(self, rows):
+        """ROWS, a run's derived ones, at this world's time: after the rows made so far, before any later one (by the real
+        clock, two runs' may have one second, and then either is the newer)."""
+        self._tick += 1
+        for n, r in enumerate(rows):
+            r["t"] = __import__("time").strftime("%Y-%m-%dT%H:%M:%SZ", __import__("time").gmtime(T0 + 7 * 86400 + self._tick))
+            r["id"] = f"mac-20261108T000000Z-{self._tick:06x}{n:02x}"
+        return rows
+
     def edit(self, rel, text, commit=False):
         write(self.repo, rel, text)
         if commit:

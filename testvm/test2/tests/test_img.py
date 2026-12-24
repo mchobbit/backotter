@@ -20,6 +20,7 @@ import sys
 import tempfile
 import time
 import unittest
+import unittest.mock
 
 HERE = os.path.dirname(os.path.abspath(__file__))
 T2 = os.path.dirname(HERE)
@@ -1467,6 +1468,33 @@ class Flow(unittest.TestCase):
                 img.run(c, plan, io=io, sleep=lambda s: None, poll=0.01, pull=lambda: None)
                 self.assertEqual(got, {"images": {"holt:netbsd11+img": sha * 64}, "hosts": {"holt:netbsd11+img": [on]}})
                 self.assertEqual((io.rows[0]["extra"]["boot_row"], io.rows[0]["extra"]["panel"]["result"]), (on, "pass"))
+
+    def test_an_owed_panel_is_of_the_image_that_booted(self):
+        """chopin booted it and has another image now, and cinqcent still has it: that one's panel, there."""
+        class F(IO):
+            def sh(self, host, cmd, timeout=60, input=None):
+                rc, out, err = super().sh(host, cmd, timeout, input)
+                return rc, out.replace("d" * 64, "e" * 64) if " tool img pin " in cmd and host == "chopin" else out, err
+        boot = dict(passrow(manifest(), cell="img:netbsd"), key="2" * 64, id="b", host="chopin", attempt=1, origin="img:t2i-x:netbsd:1",
+                    needs={"boot:bios:tools": "PASS"}, fails=[])
+        boot["extra"]["panel"] = {"needed": True, "why": "no earlier panel", "cells": ["holt:netbsd11+img"], "result": "owed"}
+        got = {}
+
+        def run_panel(self, cells):
+            got.update(self.panel_images)
+            return {c: "PASS" for c in cells}
+        for keys_ in ({"cinqcent": "2" * 64}, {"chopin": "1" * 64, "cinqcent": "2" * 64}):    # (as run_at leaves them, and all)
+            with self.subTest(len(keys_)), unittest.mock.patch.object(img.Runner, "run_panel", run_panel):
+                self.setUp()    # (a new run's dir)
+                pc = PC("img:netbsd", rule="img:panel-owed", keys_=keys_)
+                pc.placed = "cinqcent"
+                io, plan = F({}, manifest()), Plan([pc])
+                c = self.ctx(plan, [boot])
+                self.rs.hosts = ["chopin", "cinqcent"]
+                self.rs.copy = {h: {"id": "c", "path": "/copy/c"} for h in self.rs.hosts}
+                img.run(c, plan, io=io, sleep=lambda s: None, poll=0.01, pull=lambda: None)
+                self.assertEqual(got, {"holt:netbsd11+img": "d" * 64})
+                self.assertEqual([(r["extra"]["boot_row"], r["extra"]["panel"]["result"]) for r in io.rows], [("b", "pass")])
 
     def test_the_panel_row_carries_the_boots_cost(self):
         io = IO({1: passing()}, manifest())

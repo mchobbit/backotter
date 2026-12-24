@@ -555,9 +555,10 @@ class Classes(WorldCase):
             ctx = w.ctx(self.r_stic, fa)
             wd = w.word("SticTest2 rel4", ctx)
             p = plan.make(wd, ctx)
-            self.assertEqual(len(p.by_status("carried")), N_STIC)
+            # (the canaries run at once, as they would after their rows)
+            self.assertEqual((len(p.by_status("carried")), [c.rule for c in p.due()]), (N_STIC - 9, [rule] * 9))
             rows = run.derived_rows(p, "t2s-20261109T0000-abcd", wd, ctx, {"cells": [], "stops": []}, self.r_stic)
-            self.assertEqual(len(rows), N_STIC)
+            self.assertEqual(len(rows), N_STIC - 9)
             now = w.plan("SticTest2 rel4 plan", self.r_stic + rows, facts=fa)
             self.assertEqual(sum(1 for c in now.due() if c.rule == rule), 9, rule)
 

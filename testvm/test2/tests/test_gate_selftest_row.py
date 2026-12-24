@@ -2,12 +2,16 @@
 the unusual ones by reason, the controller that ran it; and its key, which holds the controller's
 platform, so that one controller's PASS or FAIL is no other's."""
 
+import glob
 import json
 import os
+import re
 import shutil
 import signal
+import subprocess
 import sys
 import tempfile
+import time
 import unittest
 from types import SimpleNamespace
 from unittest import mock
@@ -104,7 +108,7 @@ class Record(unittest.TestCase):
         self.assertEqual((len(self.recs), sorted(by)), (4, [("test_bad.py", "pool"), ("test_gone.py", "pool"), ("test_ok.py", "alone"), ("test_ok.py", "pool")]))
         self.assertEqual((by["test_ok.py", "pool"]["run"], by["test_ok.py", "pool"]["skipped"]), (3, {"needs flock and bash 4": 1, "no zstd": 1}))
         self.assertEqual(by["test_ok.py", "alone"]["skipped"], {"no zstd": 1})
-        self.assertEqual(sj.cut_off(self.text, 0), "5 of 5 test files done; the steps after them weren't; died: test_dies.py (exit 9)")
+        self.assertEqual(sj.cut_off(self.text, time.time()), "5 of 5 test files done; the steps after them weren't; died: test_dies.py (exit 9)")
 
     def test_the_failures_by_name(self):
         self.assertEqual(sorted(sj.failed_tests(self.recs)), [
@@ -122,94 +126,230 @@ class Record(unittest.TestCase):
 
 
 class CutOff(unittest.TestCase):
-    """A self-test that is stopped at its limit: its log and its row say which test files had no result."""
+    """A self-test that is stopped at its limit: its log and its row say which test files it waited for,
+    and which had died."""
 
-    HANGS = '''import os, signal, time, unittest
+    # t2's own self-test over five test files, two at once, the biggest first: one is done, one dies, one leaves a
+    # child that holds its output, one hangs and one waits for its turn.
+    REAL = {
+        "testvm/test2/t2": f"""import os, signal, sys, time
+sys.path[:0] = [{HERE!r}]
+import test_selftest
+t2, record = test_selftest.t2, os.environ["T2_SELFTEST_TESTS"]
+#LATE
+t2.CHECKOUT, t2.UNIT_DIRS, t2.UNIT_SERIAL, t2.UNIT_FILES = os.getcwd(), (os.path.join(os.getcwd(), "tests"),), (), ()
+os.environ["T2_SELFTEST_JOBS"] = "2"
+sys.exit(t2.cmd_self_test([]))
+""",
+        "tests/test_0_done.py": "import unittest\nclass T(unittest.TestCase):\n    def test_a(self):\n        pass\n" + "#" * 5000,
+        "tests/test_1_dies.py": """import os, time, unittest
+class T(unittest.TestCase):
+    def test_dies(self):
+        while not os.path.exists("the second has begun"):
+            time.sleep(0.02)
+        os._exit(9)
+""" + "#" * 4000,
+        "tests/test_2_left.py": """import subprocess, unittest
+class T(unittest.TestCase):
+    def test_leaves_a_child(self):
+        subprocess.Popen(["sleep", "600"])
+        open("the second has begun", "w").close()
+""" + "#" * 3000,
+        "tests/test_3_hangs.py": """import time, unittest
 class T(unittest.TestCase):
     def test_hangs(self):
-        os.killpg(0, signal.SIGTERM)     # (what HostIO.local sends at the limit)
         time.sleep(600)
-'''
+""" + "#" * 2000,
+        "tests/test_4_waits.py": "import unittest\nclass T(unittest.TestCase):\n    def test_a(self):\n        pass\n"}
+    # A t2 that takes the limit's TERM as badly as it can, in #LATE's place: its own handler never comes to it (t2's
+    # stop()), the TERM ends the files first, and t2 lives to tell of all five.
+    LATE = """def term(*_):
+    while open(record).read().count('"exit"') < 5:
+        time.sleep(0.02)
+    os._exit(1)
+signal.signal(signal.SIGTERM, term)
+own = signal.signal
+signal.signal = lambda s, h: None if s == signal.SIGTERM else own(s, h)
+"""
 
-    OK = "import unittest\nclass T(unittest.TestCase):\n    def test_a(self):\n        pass\n"
-
-    # drive.py --self-test, the first step after the unit tests
-    STEP = {"holt/tests/corpus/x.json": "", "testvm/stictest1/drive.py": "import os, signal\nos.killpg(0, signal.SIGTERM)\n"}
-
-    def cut_off(self, files, want, last="", more=()):
-        """t2's own self-test over FILES (one file at a time, the biggest first), stopped in one of them,
-        under gate.run_selftest: the row and the log tell WANT where they say that it timed out.  MORE: the
-        row's other fails."""
+    def cut_off(self, t2_):
+        """gate.run_selftest and HostIO.local with their real processes, T2_ for t2, but the limit comes when the
+        record says that the files are where this test wants them, and the gate's clock is then put to it: nothing
+        here is a matter of how busy the machine is.  (the row's fails, the log, {file: exit} of the record)"""
         top = tempfile.mkdtemp(prefix="t2-selftest-cut-")
         self.addCleanup(shutil.rmtree, top, True)
-        t2_ = (f"import os, sys\nsys.path[:0] = [{HERE!r}]\nimport test_selftest\nt2 = test_selftest.t2\n"
-               f"t2.CHECKOUT, t2.UNIT_DIRS, t2.UNIT_SERIAL, t2.UNIT_FILES = {top!r}, ({os.path.join(top, 'tests')!r},), (), ()\n"
-               "os.environ['T2_SELFTEST_JOBS'] = '1'\nsys.exit(t2.cmd_self_test([]))\n")
-        for p, body in dict(files, **{"testvm/test2/t2": t2_}).items():
-            p = os.path.join(top, p)
-            os.makedirs(os.path.dirname(p), exist_ok=True)
-            with open(p, "w", encoding="utf-8") as f:
-                f.write(body)
-        limits = []
+        for p, body in dict(self.REAL, **{"testvm/test2/t2": t2_}).items():
+            world.write(top, p, body)
+        clock, ahead, record = time.monotonic, [0], []
+        asked = [clock()]
+
+        def monotonic():
+            asked.append(clock() + ahead[0])
+            return asked[-1]
+
+        def lines():
+            with open(record[0], encoding="utf-8") as f:
+                return f.read().splitlines()
+
+        class Popen(subprocess.Popen):
+            def communicate(self, input=None, timeout=None):
+                if timeout != gate.SELFTEST_S:      # (after the TERM, local's minute till a KILL)
+                    return super().communicate(input, 300)
+                # how many files, the first's start, results and exit, the second's start and exit, the third's start
+                # and results, the fourth's start
+                while len(lines()) < 9 and self.poll() is None and clock() < asked[-1] + 300:
+                    time.sleep(0.02)
+                ahead[0] = asked[-1] + timeout - clock()
+                raise subprocess.TimeoutExpired(self.args, timeout)
 
         class IO(gate.HostIO):
             def local(self, argv, cwd=None, env=None, timeout=None):
                 if argv[-1] != "self-test":
                     return 0, "self-test: all ok\n"
-                limits.append(timeout)
-                rc, text = super().local(argv, cwd=cwd, env=env, timeout=300)
-                # (143: t2 stops the unit tests itself on a TERM; one in the steps after them ends it)
-                return (124, f"timed out after {timeout} s\n{text}") if rc in (143, -signal.SIGTERM) else (rc, text)
+                record.append(env["T2_SELFTEST_TESTS"])
+                with mock.patch.object(subprocess, "Popen", Popen):
+                    return super().local(argv, cwd=cwd, env=env, timeout=timeout)
         env, _ = tg.env_with(IO(), [CELL])
         env.checkout = top
-        o = gate.run_selftest(env, 1)
-        self.assertEqual((limits, o.verdict, o.fails[1:]), ([gate.SELFTEST_S], "FAIL", list(more)))
-        self.assertRegex(o.fails[0], rf"^t2-self-test: exit 124: timed out after {gate.SELFTEST_S} s; {want}{last}$")
+        with mock.patch.object(gate, "time", mock.Mock(wraps=time, monotonic=monotonic)):
+            o = gate.run_selftest(env, 1)
+        want = (rf"timed out after {gate.SELFTEST_S} s; 2 of 5 test files done; waited for test_2_left\.py \(\d+ s; results in, not gone\), "
+                r"test_3_hangs\.py \(\d+ s\); died: test_1_dies\.py \(exit 9\)")
+        self.assertEqual(o.verdict, "FAIL")
+        self.assertRegex(o.fails[0], rf"^t2-self-test: exit 124: {want} \| ")
         with open(os.path.join(o.logs[len("mac:"):], "t2-self-test.log"), encoding="utf-8") as f:
             log = f.read()
-        self.assertRegex(log, rf"^exit 124\ntimed out after {gate.SELFTEST_S} s; {want}\n")
-        return log
+        self.assertRegex(log, rf"^exit 124\n{want}\n")
+        # t2 has said of each file as it ended how it did
+        self.assertRegex(log, r"(?m)^     ok .* test_0_done\.py$")
+        self.assertRegex(log, r"(?m)^     FAIL .* test_1_dies\.py: exit 9$")
+        return o.fails, log, {r["file"]: r["exit"] for r in map(json.loads, lines()) if "exit" in r}
 
-    def test_the_files_with_no_result(self):
-        log = self.cut_off({"tests/test_1_done.py": self.OK + "#" * 4000, "tests/test_2_hangs.py": self.HANGS + "#" * 2000, "tests/test_3_waits.py": self.OK},
-                           r"1 of 3 test files done; no result yet from test_2_hangs\.py \(\d+ s\)", r" \| self-test: FAILED")
-        self.assertRegex(log, r"(?m)^     ok .* test_1_done\.py$")     # (t2 says so too)
-        self.assertRegex(log, r"(?m)^FAIL unit tests: stopped after [\d.]+ s; still running: test_2_hangs\.py \(\d+ s\)$")
+    def test_the_real_thing(self):
+        """t2 stops the unit tests itself at the TERM, and says which files still ran."""
+        fails, log, exits = self.cut_off(self.REAL["testvm/test2/t2"])
+        self.assertRegex(fails[0], r" \| self-test: FAILED$")
+        self.assertEqual(fails[1:], ["test_1_dies.py: exit 9, no test named"])
+        self.assertRegex(log, r"(?m)^FAIL unit tests: stopped after [\d.]+ s; still running: .*test_3_hangs\.py \(\d+ s\)")
+        # what it stops itself, it writes no exit of: the TERM may end the child that holds test_2_left.py's output,
+        # and the last file start in its place, a moment before t2 has it (the row is the same)
+        self.assertIn(exits.pop("test_2_left.py", None), (None, 0))
+        self.assertIn(exits.pop("test_4_waits.py", None), (None, 0))
+        self.assertEqual(exits, {"test_0_done.py": 0, "test_1_dies.py": 9})
+
+    def test_the_real_thing_told_late(self):
+        """The row goes by the record as it stood at the limit, whatever t2 has told of since."""
+        fails, _, exits = self.cut_off(self.REAL["testvm/test2/t2"].replace("#LATE\n", self.LATE))
+        self.assertIn("test_1_dies.py: exit 9, no test named", fails[1:])
+        # its results are in before its Python has shut down: the TERM may still find it (the row is the same)
+        self.assertIn(exits.pop("test_2_left.py"), (0, -signal.SIGTERM))
+        self.assertEqual(exits, {"test_0_done.py": 0, "test_1_dies.py": 9, "test_3_hangs.py": -signal.SIGTERM, "test_4_waits.py": 0})
+
+    def test_every_state(self):
+        for lines, want in (({}, sj.WAITS),
+                            ({"started": 100}, sj.RUNS),
+                            ({"started": 100, "results": True}, sj.LEFT),
+                            ({"started": 100, "results": True, "exit": 0}, sj.ENDED),
+                            ({"started": 100, "results": True, "exit": 1}, sj.ENDED),
+                            ({"started": 100, "results": True, "exit": -11}, sj.DIED),      # (as Python shut down)
+                            ({"started": 100, "exit": -15}, sj.DIED),
+                            ({"started": 100, "exit": 1}, sj.DIED),
+                            ({"started": 100, "exit": 0}, sj.DIED),
+                            ({"exit": 1}, sj.DIED)):                                        # (before its runner began)
+            with self.subTest(lines=lines):
+                self.assertEqual(sj.state(**lines), want)
+
+    @staticmethod
+    def record(of, *files):
+        """A record of OF files, and of FILES: (name, when it started, when its results came, its exit, when)."""
+        out = [{"files": of, "at": 90}]
+        for name, started, results, rc, gone in files:
+            k = {"dir": "/t", "file": name.partition(" ")[0], "mode": "alone" if " " in name else "pool"}
+            out += [dict(k, started=started, at=started)] if started else []
+            out += [dict(k, run=1, failures=[], skipped={}, at=results)] if results else []
+            out += [dict(k, exit=rc, at=gone)] if gone else []
+        return out
+
+    @staticmethod
+    def said(recs, limit=200):
+        return sj.cut_off("".join(json.dumps(r) + "\n" for r in recs) + '{"torn', limit)
+
+    def test_the_words(self):
+        """Every state, and mixtures of them, in a self-test that got its TERM at 200."""
+        ok, ok2 = ("test_ok.py", 100, 110, 0, 110.1), ("test_ok2.py", 100, 111, 1, 111.1)
+        dead, crash = ("test_dead.py", 100, None, -9, 120), ("test_crash.py", 101, 130, -11, 130.1)
+        hangs, late, left = ("test_hangs.py", 100.1, None, None, None), ("test_late.py", 160, None, None, None), ("test_left.py", 120, 125, None, None)
+        steps = "the steps after them weren't"
+        for of, files, want in (
+                (4, [], "0 of 4 test files done; none was running"),
+                (4, [ok, ok2], "2 of 4 test files done; none was running"),
+                (4, [ok, late, hangs], "1 of 4 test files done; waited for test_hangs.py (100 s), test_late.py (40 s)"),
+                (3, [ok, ok2, ("test_ok.py alone", 170, None, None, None)], "2 of 3 test files done; waited for test_ok.py (alone) (30 s)"),
+                (2, [ok, ok2], f"2 of 2 test files done; {steps}"),
+                (2, [ok, left], "1 of 2 test files done; waited for test_left.py (80 s; results in, not gone)"),
+                (4, [ok, late, left, hangs], "1 of 4 test files done; waited for test_hangs.py (100 s), test_left.py (80 s; results in, not gone), test_late.py (40 s)"),
+                (3, [ok, dead, ok2], f"3 of 3 test files done; {steps}; died: test_dead.py (exit -9)"),
+                (3, [ok, dead, crash], f"3 of 3 test files done; {steps}; died: test_dead.py (exit -9), test_crash.py (exit -11)"),
+                (3, [dead, ok], "2 of 3 test files done; none was running; died: test_dead.py (exit -9)"),
+                (4, [ok, dead, hangs], "2 of 4 test files done; waited for test_hangs.py (100 s); died: test_dead.py (exit -9)"),
+                (3, [dead, left, hangs], "1 of 3 test files done; waited for test_hangs.py (100 s), test_left.py (80 s; results in, not gone); died: test_dead.py (exit -9)"),
+                # a TERM long before the limit isn't the limit's; what the limit's does comes at it or later
+                (2, [ok, ("test_dead.py", 100, None, -15, 150)], f"2 of 2 test files done; {steps}; died: test_dead.py (exit -15)"),
+                (2, [ok, hangs[:3] + (-15, 200)], "1 of 2 test files done; waited for test_hangs.py (100 s)"),
+                (3, [ok, hangs[:3] + (-15, 200.01), ("test_next.py", 200.02, 200.3, 0, 200.4)], "1 of 3 test files done; waited for test_hangs.py (100 s)"),
+                (2, [ok, left[:3] + (0, 200.01)], "1 of 2 test files done; waited for test_left.py (80 s; results in, not gone)"),
+                (2, [dead, ("test_catches.py", 150, 200.5, 1, 200.6)], "1 of 2 test files done; waited for test_catches.py (50 s); died: test_dead.py (exit -9)")):
+            with self.subTest(files=files):
+                self.assertEqual(self.said(self.record(of, *files)), want)
+        self.assertEqual(self.said([]), "0 of ? test files done; none was running")
+
+    def test_a_record_without_times(self):
+        """An older t2's, whose every line counts; and records() has the results alone, of either."""
+        recs = self.record(3, ("test_ok.py", 100, 110, 0, 110.1), ("test_dead.py", 100, None, -9, 120), ("test_hangs.py", 150, None, None, None))
+        old = [{k: v for k, v in r.items() if k != "at"} for r in recs]
+        for r in (recs, old):
+            self.assertEqual(self.said(r), "2 of 3 test files done; waited for test_hangs.py (50 s); died: test_dead.py (exit -9)")
+            self.assertEqual(sj.records("".join(json.dumps(x) + "\n" for x in r)), [r[2]])
+
+    def test_the_row_has_room_for_both(self):
+        """However many files run and died, a fail has the longest waited for and the first dead by name: with the
+        longest names there are, too."""
+        names = sorted({os.path.basename(p) for d in t2.UNIT_DIRS for p in glob.glob(os.path.join(d, "test_*.py"))}, key=lambda n: (-len(n), n))
+        for n_run, n_dead in ((1, 1), (3, 1), (16, 1), (16, 12), (1, 12), (0, 12), (16, 0)):
+            for left in (None, 5000):
+                run, dead = names[1:1 + n_run], names[20:20 + n_dead]
+                recs = self.record(len(names), *[(n, 1 + i, left, None, None) for i, n in enumerate(run)], *[(n, 1, None, -15, 99) for n in dead])
+                res = {"t2-self-test": (124, f"timed out after {gate.SELFTEST_S} s; {self.said(recs, gate.SELFTEST_S)}\n")}
+                o = sj.tell(gate.selftest_outcome(res), res, [], "Darwin")
+                with self.subTest(run=n_run, dead=n_dead, left=left):
+                    self.assertEqual(len(o.fails), 1)
+                    self.assertLessEqual(len(o.fails[0]), 200)
+                    said, _, died = o.fails[0].partition("; died: ")
+                    self.assertRegex(said, r"waited for " + re.escape(run[0]) if run else "none was running")
+                    self.assertTrue(died.startswith(dead[0]) if dead else not died, o.fails[0])
+        self.assertRegex(self.said(self.record(300, *[(f"test_{n:02}.py", 100 + n, None, None, None) for n in range(16)], ("test_dead.py", 100, None, -9, 120))),
+                         r"^1 of 300 test files done; waited for test_00\.py \(100 s\), test_01\.py \(99 s\).* and \d+ more; died: test_dead\.py \(exit -9\)$")
 
     def test_in_the_steps_after_the_unit_tests(self):
         """t2 has said by then that the unit tests are OK: the row doesn't read as if all went well."""
-        log = self.cut_off({"tests/test_1.py": self.OK, "tests/test_2.py": self.OK, **self.STEP},
-                           "2 of 2 test files done; the steps after them weren't", r" \| longest: test_\d\.py .*")
-        self.assertRegex(log, r"(?m)^ok   unit tests .*: OK\n     longest: ")
+        said = "ok   unit tests (tests/test_*.py) (3.1 s, 2 at once): OK\n     longest: test_ok.py 2 s, test_ok2.py 1 s\n"
 
-    def test_a_file_whose_process_died(self):
-        """It is done: not the one that hangs, nor in the way of the steps being named."""
-        dies = FILES["test_dies.py"] + "#" * 4000
-        self.cut_off({"tests/test_1_dies.py": dies, "tests/test_2_hangs.py": self.HANGS},
-                     r"1 of 2 test files done; no result yet from test_2_hangs\.py \(\d+ s\); died: test_1_dies\.py \(exit 9\)",
-                     r" \| self-test: FAILED", ["test_1_dies.py: exit 9, no test named"])     # (t2 told it as it ended)
-        self.cut_off({"tests/test_1_dies.py": dies, "tests/test_2.py": self.OK, **self.STEP},
-                     r"2 of 2 test files done; the steps after them weren't; died: test_1_dies\.py \(exit 9\)", r" \| .*",
-                     ["test_1_dies.py: exit 9, no test named"])
-
-    def test_the_words(self):
-        rec = [{"files": 4}] + [{"dir": "/t", "file": f, "mode": m, "started": t} for f, m, t in (
-            ("test_a.py", "pool", 100.2), ("test_b.py", "pool", 100.1), ("test_c.py", "pool", 160), ("test_a.py", "alone", 170))]
-        ends = [{"dir": "/t", "file": f, "mode": m, "run": 1, "skipped": {}} for f, m in (
-            ("test_a.py", "pool"), ("test_b.py", "pool"), ("test_c.py", "pool"), ("test_a.py", "alone"))]
-
-        def said(*recs):
-            return sj.cut_off("".join(json.dumps(r) + "\n" for r in recs) + '{"torn', 200)
-        self.assertEqual(said(*rec[:4], ends[0]), "1 of 4 test files done; no result yet from test_b.py (100 s), test_c.py (40 s)")
-        self.assertEqual(said(*rec, *ends[:3]), "3 of 4 test files done; no result yet from test_a.py (alone) (30 s)")
-        self.assertEqual(said(*rec, *ends), "4 of 4 test files done; the steps after them weren't")
-        exits = [{"dir": "/t", "file": f, "mode": m, "exit": rc} for f, m, rc in (
-            ("test_a.py", "pool", 0), ("test_b.py", "pool", -9), ("test_c.py", "pool", 1), ("test_a.py", "alone", -11))]
-        self.assertEqual(said(*rec[:4], ends[0], *exits[:2]), "2 of 4 test files done; no result yet from test_c.py (40 s); died: test_b.py (exit -9)")
-        self.assertEqual(said(*rec, ends[0], ends[2], *exits),
-                         "4 of 4 test files done; the steps after them weren't; died: test_b.py (exit -9), test_a.py (alone) (exit -11)")
-        self.assertEqual(said(), "0 of ? test files done; none was running")
-        self.assertEqual(sj.records("".join(json.dumps(r) + "\n" for r in rec + ends + exits)), ends)
+        class IO(tg.FakeIO):
+            def local(self, argv, cwd=None, env=None, timeout=None):
+                if argv[-1] != "self-test":
+                    return 0, "self-test: all ok\n"
+                now = time.time()
+                recs = CutOff.record(2, ("test_ok.py", now - 9, now - 8, 0, now - 8), ("test_ok2.py", now - 7, now - 6, 0, now - 6))
+                with open(env["T2_SELFTEST_TESTS"], "a", encoding="utf-8") as f:
+                    f.write("".join(json.dumps(r) + "\n" for r in recs))
+                return 124, f"timed out after {timeout} s\n{said}"
+        with tempfile.TemporaryDirectory() as d:
+            world.write(d, "testvm/test2/t2", "")
+            res = gate.selftest_results(d, os.path.join(d, "out"), IO())
+        want = f"timed out after {gate.SELFTEST_S} s; 2 of 2 test files done; the steps after them weren't"
+        self.assertEqual(res["t2-self-test"], (124, f"{want}\n{said}"))
+        self.assertEqual(sj.tell(gate.selftest_outcome(res), res, [], "Darwin").fails,
+                         [f"t2-self-test: exit 124: {want} | longest: test_ok.py 2 s, test_ok2.py 1 s"])
 
 
 class Tell(unittest.TestCase):

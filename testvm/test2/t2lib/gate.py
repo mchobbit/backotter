@@ -1163,12 +1163,14 @@ def selftest_results(checkout, d, io):
     e.pop("T2_LEDGER", None)
     res = {}
     t2 = os.path.join(checkout, "testvm", "test2", "t2")
+    t0 = time.monotonic()       # (HostIO.local's limit goes by this clock, which stands still in a Mac's sleep)
     res["t2-self-test"] = (io.local([sys.executable, "-B", t2, "self-test"], cwd=checkout, env=e, timeout=SELFTEST_S)
                            if os.path.exists(t2) else (None, "no testvm/test2/t2"))
     if res["t2-self-test"][0] == 124:       # what it hadn't done, on the line that says it timed out (HostIO.local's first)
+        limit = time.time() - (time.monotonic() - t0 - SELFTEST_S)      # its TERM came then or just after, never before
         with open(e["T2_SELFTEST_TESTS"], encoding="utf-8", errors="replace") as f:
             timed_out, _, text = res["t2-self-test"][1].partition("\n")
-            res["t2-self-test"] = (124, f"{timed_out}; {selftest_judge.cut_off(f.read(), time.time())}\n{text}")
+            res["t2-self-test"] = (124, f"{timed_out}; {selftest_judge.cut_off(f.read(), limit)}\n{text}")
     drive = os.path.join(checkout, "testvm", "stictest1", "drive.py")
     res["drive-self-test"] = io.local([sys.executable, "-B", drive, "--self-test"], cwd=checkout, env=e, timeout=600)
     shutil.rmtree(roots, ignore_errors=True)

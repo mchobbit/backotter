@@ -121,8 +121,52 @@ pub(crate) fn unfinished_here(
     mapping: &target::Mapping,
     sys: &Sys,
 ) -> bool {
+    if s == Stage::Assemble {
+        return assemble_began(layout, mapping, sys).is_some();
+    }
     sys.read(&unfinished_marker(s))
         .is_some_and(|t| t == restore_mark_text(layout, mapping))
+}
+
+/// How things were as an assemble stage began that hasn't ended, in its
+/// first attempt: what of all that it makes was open (`commands::Undo`'s
+/// nodes), and the members of the arrays that hold what they held when they
+/// are made again (`anew`'s `whole_arrays`).
+#[derive(Default)]
+pub(crate) struct AssembleBegan {
+    pub open: Vec<String>,
+    pub whole: Vec<String>,
+}
+
+/// What assemble.unfinished says: `restore_mark_text`, then BEGAN, a line
+/// for each.
+pub(crate) fn assemble_unfinished_text(
+    layout: &Layout,
+    mapping: &target::Mapping,
+    began: &AssembleBegan,
+) -> String {
+    let open = began.open.iter().map(|x| format!("open {x}\n"));
+    let whole = began.whole.iter().map(|x| format!("whole {x}\n"));
+    restore_mark_text(layout, mapping) + &open.chain(whole).collect::<String>()
+}
+
+/// Its BEGAN, where one is there that is this layout's on these targets.
+pub(crate) fn assemble_began(
+    layout: &Layout,
+    mapping: &target::Mapping,
+    sys: &Sys,
+) -> Option<AssembleBegan> {
+    let text = sys.read(&unfinished_marker(Stage::Assemble))?;
+    let lines = text.strip_prefix(&restore_mark_text(layout, mapping))?;
+    let mut began = AssembleBegan::default();
+    for line in lines.lines() {
+        match line.split_once(' ')? {
+            ("open", x) => began.open.push(x.into()),
+            ("whole", x) => began.whole.push(x.into()),
+            _ => return None,
+        }
+    }
+    Some(began)
 }
 
 /// What partition.unfinished says: `restore_mark_text`, then a `disk`

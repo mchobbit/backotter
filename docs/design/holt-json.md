@@ -984,7 +984,7 @@ names resolve): `status::rows`, structured.
   one) the rows decide, as before.  After a stop in assemble or format
   (its `STAGE.unfinished` mark) and a close that left nothing open
   (close's row says only "not made"), `next` is partition where the rows
-  give assemble, in text mode too: assemble can't make again over what it
+  give assemble, in text mode too: assemble wouldn't know a closed pool it
   made, and close's note names `--only partition --erase` (audit review
   P-3).  The same after an assemble that ended (no mark: a `--through
   assemble`, then `--only close`) when a target's raw device carries an md,

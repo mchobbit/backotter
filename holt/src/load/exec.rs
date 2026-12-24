@@ -1794,30 +1794,60 @@ fn run_core(
         // begins, and once it has ended, stopped or failed.  (Not where it
         // makes nothing: assemble, with partitions alone.)
         let makes = s.makes() && b.stage(s).iter().any(|c| !c.is_note());
-        let before = makes.then(|| anew::Before::look(layout, m, sy, b, sys));
-        let write_left = |ended: Option<bool>| {
+        let mut before = makes.then(|| anew::Before::look(layout, m, sy, b, sys));
+        // What an earlier attempt of assemble that didn't end made and left
+        // open comes down first.
+        let mut began = status::AssembleBegan::default();
+        let mut signal = None;
+        if s == Stage::Assemble {
+            // (A partition stage before it let go of the pools the plan saw.)
+            let now = (!b.pools.is_empty()).then(|| super::target::prepare(layout, opts, sys));
+            let is_open = |n: &str| {
+                let pools = now.iter().flat_map(|now| &now.system.pools);
+                n.starts_with('/') && sys.exists(n) || pools.into_iter().any(|p| p.name == n)
+            };
+            if let Some(was) = status::assemble_began(layout, m, sys) {
+                signal = undo_assemble(b, &was.open, &is_open, step, sys, ev, &mut log);
+                before = before.map(|x| x.undone(layout, m, sy, b, sys));
+                began = was;
+            } else {
+                let nodes = b.undo.iter().flat_map(|u| &u.nodes);
+                began.open.extend(nodes.filter(|n| is_open(n)).cloned());
+                let whole = before.iter().flat_map(|x| &x.agreed);
+                began.whole.extend(whole.cloned());
+            }
+        }
+        let write_left = |ran: &[Cmd], ended: Option<bool>| {
             let Some(was) = &before else { return Ok(()) };
             let text = match ended {
                 None => was.begins(s),
-                Some(ended) => was.after(s, ended, layout, m, sy, b, sys),
+                Some(ended) => was.after(s, ran, ended, layout, m, sy, b, sys),
             };
             mark_left(sys, &text, &p)
         };
-        let part_way = |log: &mut Option<std::fs::File>, begun: bool| {
+        let part_way = |log: &mut Option<std::fs::File>, ran: &[Cmd], begun: bool| {
             if s == Stage::Format {
                 unmount_format_leftovers(layout, sys, log);
             }
-            if let Err(e) = write_left(Some(false)) {
+            if let Err(e) = write_left(ran, Some(false)) {
                 log_line(log, &format!("note: {e}"));
             }
             // It left nothing half done where its first command failed and
-            // changed nothing (else, or after an earlier attempt, it has
-            // BEGUN): what is there, a finished restore maybe, is as it was.
-            let still = |was: &anew::Before| was.still(layout, m, sy, b, sys);
+            // changed nothing, nor opened anything (else, or after an earlier
+            // attempt, it has BEGUN): what is there, a finished restore
+            // maybe, is as it was.
+            let mut nodes = b.undo.iter().flat_map(|u| &u.nodes);
+            let opened = s == Stage::Assemble
+                && nodes.any(|n| n.starts_with('/') && sys.exists(n) && !began.open.contains(n));
+            let still = |was: &anew::Before| !opened && was.still(layout, m, sy, b, sys);
             if !begun && s != Stage::Partition && before.as_ref().is_some_and(still) {
                 let _ = std::fs::remove_file(sys.p(&status::unfinished_marker(s)));
             }
         };
+        if let Some(sig) = signal {
+            part_way(&mut log, &[], true);
+            crate::sys::die_of(sig);
+        }
         // Whose copy the restore stage makes, and whose is there until that
         // has written something.
         let (mut snap, mut there): (Option<String>, Option<String>) = (None, None);
@@ -1961,10 +1991,12 @@ fn run_core(
         // reads partly after any close): `closed_before_made`.
         let format_before = (s == Stage::Close && opts.commit)
             .then(|| state_of(layout, opts, sys, Stage::Format).0);
-        let umark = if s == Stage::Partition {
-            status::partition_unfinished_text(layout, &p.mapping, &p.system, sys)
-        } else {
-            mark.clone()
+        let umark = match s {
+            Stage::Partition => {
+                status::partition_unfinished_text(layout, &p.mapping, &p.system, sys)
+            }
+            Stage::Assemble => status::assemble_unfinished_text(layout, &p.mapping, &began),
+            _ => mark.clone(),
         };
         let again = unfinishing
             && sys.read(&status::unfinished_marker(s)).as_deref() == Some(umark.as_str());
@@ -2054,7 +2086,7 @@ fn run_core(
         // asked for them; the wipe after them still runs.
         let keys_were_done = s == Stage::Boot && status::keys_done_here(layout, &p.mapping, sys);
         if matches!(s, Stage::Partition | Stage::Format) {
-            if let Err(e) = write_left(None) {
+            if let Err(e) = write_left(&[], None) {
                 log_line(&mut log, &format!("note: {e}"));
             }
         }
@@ -2073,7 +2105,7 @@ fn run_core(
                 if !copied {
                     nothing_copied(sys, &copy_marks(there.as_deref()), &mut log);
                 }
-                part_way(&mut log, again || any_before(i));
+                part_way(&mut log, &cmds[..i], again || any_before(i));
                 return stopped(ev, &mut log, out, err);
             }
             if keys_were_done && c.key_step {
@@ -2184,7 +2216,7 @@ fn run_core(
                     if !copied {
                         nothing_copied(sys, &copy_marks(there.as_deref()), &mut log);
                     }
-                    part_way(&mut log, again || any_before(i));
+                    part_way(&mut log, &cmds[..=i], again || any_before(i));
                     // Text mode's stop by a signal (`term_stop`).
                     if let Some(sig) = crate::sys::term_taken() {
                         crate::sys::die_of(sig);
@@ -2197,8 +2229,16 @@ fn run_core(
                     }
                     err += &format!("bko-holt load: {}: {}\n", s.name(), f.text);
                     // A rerun can't make over what it made before (pvcreate
-                    // refuses a group's PV).
+                    // refuses a group's PV), but where it takes that down
+                    // first (`undo_assemble`).
                     if s == Stage::Assemble {
+                        let was = status::assemble_began(layout, &p.mapping, sys);
+                        let own = was.is_some_and(|was| was.open.is_empty());
+                        let then = if own && !p.built.undo.is_empty() {
+                            "run again, it first takes down what it made"
+                        } else {
+                            "it can't make again what an earlier run of it made"
+                        };
                         let erase: Vec<String> = disks
                             .iter()
                             .map(|d| {
@@ -2216,12 +2256,12 @@ fn run_core(
                         // 2, exec-3's reguid stop).
                         if p.built.pools.is_empty() {
                             err += &format!(
-                                "bko-holt load: assemble: it can't make again what an earlier run of it made; to start again, run --only partition with {}, which lets go of that and wipes it\n",
+                                "bko-holt load: assemble: {then}; to start again, run --only partition with {}, which lets go of that and wipes it\n",
                                 erase.join(" ")
                             );
                         } else {
                             err += &format!(
-                                "bko-holt load: assemble: it can't make again what an earlier run of it made; to start again, run --only close, which exports the {} it made ({}), then --only partition with {}, which wipes it\n",
+                                "bko-holt load: assemble: {then}; to start again, run --only close, which exports the {} it made ({}), then --only partition with {}, which wipes it\n",
                                 if p.built.pools.len() == 1 { "pool" } else { "pools" },
                                 p.built.pools.join(", "),
                                 erase.join(" ")
@@ -2289,7 +2329,7 @@ fn run_core(
         }
         // First, what is there now: what an array gives back, or a partition
         // stage leaves, is older than the partitions, and format is due.
-        if let Err(e) = write_left(Some(true)) {
+        if let Err(e) = write_left(cmds, Some(true)) {
             log_line(&mut log, &format!("FAILED: {e}"));
             ev.fail(
                 jsonout::failed_event(
@@ -3328,6 +3368,48 @@ fn clear_boot_kept_copies(sys: &Sys) {
             Err(_) => {}
         }
     }
+}
+
+/// Assemble run again over an earlier attempt of it that didn't end (QA 3):
+/// what of BUILT's that one made comes down first, the last made first, as
+/// nothing is made anew where it is in use, nor by pvcreate over a group's
+/// physical volume.  Not what was open as that one began (WAS), nor, where
+/// one won't come down or load is to stop, the rest: the command that makes
+/// that anew says so.  The signal that stopped it, if one did (text mode).
+fn undo_assemble(
+    built: &super::commands::Built,
+    was: &[String],
+    is_open: &dyn Fn(&str) -> bool,
+    step: Step<'_>,
+    sys: &Sys,
+    ev: &mut Events<'_>,
+    log: &mut Option<std::fs::File>,
+) -> Option<i32> {
+    log_line(
+        log,
+        "what an earlier attempt of the assemble stage left comes down first:",
+    );
+    let at = At {
+        stage: Stage::Assemble,
+        n: 0,
+        part: None,
+    };
+    for u in built.undo.iter().rev() {
+        if u.nodes.iter().any(|n| was.contains(n)) {
+            continue;
+        }
+        let open = !u.wipe.is_empty() || u.nodes.iter().any(|n| is_open(n));
+        for c in open.then_some(&u.close).into_iter().chain(&u.wipe) {
+            if ev.stop_asked() {
+                return None;
+            }
+            if let Err(e) = step(c, log, sys, ev, &at) {
+                log_line(log, &format!("FAILED: {}", e.text));
+                return crate::sys::term_taken();
+            }
+        }
+    }
+    None
 }
 
 /// Format run again over an earlier attempt of it that didn't end (audit
@@ -5069,7 +5151,7 @@ mod tests {
         let (code, out, err) = run_with(&l, &a, &s, &[Stage::Partition, Stage::Assemble], &step);
         assert_eq!(code, EXIT_FAILED, "{out}{err}");
         assert!(
-            err.contains("bko-holt load: assemble: it can't make again what an earlier run of it made; to start again, run --only close, which exports the pool it made (rpool), then --only partition with --erase /dev/vdb, which wipes it\n"),
+            err.contains("bko-holt load: assemble: run again, it first takes down what it made; to start again, run --only close, which exports the pool it made (rpool), then --only partition with --erase /dev/vdb, which wipes it\n"),
             "{err}"
         );
         assert_eq!(wiped.get(), 1);
@@ -5088,6 +5170,18 @@ mod tests {
             ),
             true,
         );
+        // The same stage again exports it before it makes it anew.
+        let ran = RefCell::new(Vec::new());
+        let note = |c: &Cmd, f: &mut Option<std::fs::File>, x: &Sys| {
+            ran.borrow_mut().push(c.argv.join(" "));
+            step(c, f, x)
+        };
+        let assemble = opts_of(&["--map", "vda=vdb", "--only", "assemble", "--commit"]);
+        let (code, out, err) = run_with(&l, &assemble, &with_pool, &[Stage::Assemble], &note);
+        assert_eq!(code, EXIT_FAILED, "{out}{err}");
+        let nth = |what: &str| ran.borrow().iter().position(|c| c.contains(what));
+        let (export, create) = (nth("zpool export rpool"), nth("zpool create "));
+        assert!(export.is_some() && export < create, "{ran:?}");
         let again = opts_of(&["--map", "vda=vdb", "--only", "partition", "--erase", "/dev/vdb", "--commit"]);
         let (code, out, err) = run_with(&l, &again, &with_pool, &[Stage::Partition], &step);
         assert_eq!(code, EXIT_PLAN_PROBLEMS, "{out}{err}");

@@ -19,7 +19,7 @@ use super::{Found, RawDisk};
 use crate::bytes::FileSource;
 use crate::json::{Obj, Value};
 use crate::load::RUN_DIR;
-use crate::load::commands::{Builder, Cmd, OnMark};
+use crate::load::commands::{Builder, Cmd, OnMark, Undo};
 use crate::load::layout::{Layout, TableKind};
 use crate::mounts::FstabEntry;
 use crate::probe::geli::{self as meta, Meta};
@@ -922,7 +922,13 @@ impl Builder<'_> {
                 argv: at,
                 ..Cmd::default()
             });
-            self.closers.push(Cmd::new(&["geli", "detach", &eli]));
+            let detach = Cmd::new(&["geli", "detach", &eli]);
+            self.undo.push(Undo {
+                nodes: vec![eli.clone()],
+                close: detach.clone(),
+                wipe: Vec::new(),
+            });
+            self.closers.push(detach);
             self.open_geli(&p.src, &dev, &eli, &open_key);
             if m.auth() {
                 let ss = m.sectorsize.max(512);

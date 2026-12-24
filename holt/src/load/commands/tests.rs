@@ -7521,6 +7521,7 @@ fn leap16_uefi_grub_through_shim() {
         note_codes: vec![],
         closers: vec![],
         openers: vec![],
+        undo: vec![],
         kept: vec![],
         pools: vec![],
         filesystems: vec![],
@@ -10156,6 +10157,7 @@ fn zfs_create_time_properties() {
         note_codes: vec![],
         closers: vec![],
         openers: vec![],
+        undo: vec![],
         kept: vec![],
         pools: vec![],
         filesystems: vec![],
@@ -11141,6 +11143,7 @@ fn vg_plan_fitted(vg: &Value, fitted: &[&str]) -> (Vec<String>, Vec<Cmd>) {
         note_codes: vec![],
         closers: vec![],
         openers: vec![],
+        undo: vec![],
         kept: vec![],
         pools: vec![],
         filesystems: vec![],
@@ -17115,6 +17118,60 @@ esac"#
     gone("busy-rpool");
     let (ok, err, _) = close();
     assert!(ok && closed(), "the pool no longer busy: {err}");
+}
+
+/// What assemble made comes down again for its next attempt (`Undo`), each
+/// by its own command, and a group's physical volumes lose their labels:
+/// arrays, a container in one, a group in that; a pool; `FreeBSD`'s GELI
+/// provider under one.
+#[test]
+fn what_assemble_makes_comes_down_again() {
+    let undo = |guest: &str, pairs: &[(&str, &str)]| -> Vec<String> {
+        let l = Layout::from_json(crate::json::parse(&corpus_json(guest)).unwrap()).unwrap();
+        let o = match crate::load::parse_args(&["l.json".into()]).unwrap() {
+            crate::load::Parsed::Run(o) => o,
+            _ => unreachable!(),
+        };
+        let pairs = pairs.iter().map(|(a, b)| ((*a).into(), (*b).into()));
+        let m = Mapping {
+            pairs: pairs.collect(),
+            ..Mapping::default()
+        };
+        let all = build(&l, &o, &m).undo;
+        // (In a script that asks first whether it's there, and tries again.)
+        let runs = |c: &Cmd| {
+            let all = c.argv.join(" ");
+            let script = all.strip_prefix("sh -c ").unwrap_or(&all);
+            let first = script.split("; do ").next().unwrap();
+            first.rsplit("; ").next().unwrap().to_string()
+        };
+        all.iter()
+            .map(|u| {
+                let wipe: String = u.wipe.iter().map(|c| format!(", {}", runs(c))).collect();
+                format!("{}: {}{wipe}", u.nodes.join(" "), runs(&u.close))
+            })
+            .collect()
+    };
+    assert_eq!(
+        undo("debian13-stack", &[("vda", "vdc"), ("vdb", "vdd")]),
+        [
+            "/dev/md/0: mdadm --stop /dev/md/0",
+            "/dev/md/1: mdadm --stop /dev/md/1",
+            "/dev/mapper/md1_crypt: cryptsetup close md1_crypt",
+            "/dev/mapper/host--1--vg-root /dev/mapper/host--1--vg-srv /dev/mapper/host--1--vg-swap_1: vgchange --devicesfile '' --devices /dev/mapper/md1_crypt --activate n host-1-vg, wipefs --all --types LVM2_member /dev/mapper/md1_crypt",
+        ]
+    );
+    assert_eq!(
+        undo("debian13-zfs", &[("vda", "vdb")]),
+        ["rpool: zpool export rpool"]
+    );
+    assert_eq!(
+        undo("freebsd15-geli", &[("vtbd0", "vtbd1")]),
+        [
+            "/dev/vtbd1p3.eli: geli detach /dev/vtbd1p3.eli",
+            "zroot: zpool export zroot"
+        ]
+    );
 }
 
 /// r2rerun-1 on md, LUKS and LVM (open-findings-A 2): debian13-stack's

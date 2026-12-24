@@ -10,7 +10,7 @@
 //! wiped or made anew only while it holds just that.
 
 use super::codes::{Problem, ProblemCode};
-use super::commands::{Built, Cmd, Names, md_layout_name};
+use super::commands::{Built, Cmd, Names, lv_ends, md_layout_name};
 use super::layout::Layout;
 use super::plan::WouldRun;
 use super::status::{self, disk_says};
@@ -53,9 +53,24 @@ const BOOTED: &str = "booted";
 
 /// How much of a place is looked at: a file system's superblock and its
 /// first files.  Of a container more, for what is in it: LUKS2's header is
-/// 16 MiB, and LVM's volumes start behind 1 MiB of its own.
+/// 16 MiB, and LVM's volumes start behind 1 MiB of its own (`volumes_in`
+/// those too that are further in).
 const HEAD: u64 = 8 << 20;
 const CONTAINER_HEAD: u64 = 48 << 20;
+
+#[cfg(test)]
+thread_local! {
+    /// Less than that, for a sample whose volumes are further in.
+    pub(crate) static SHORT_HEAD: std::cell::Cell<Option<u64>> = const { std::cell::Cell::new(None) };
+}
+
+fn container_head() -> u64 {
+    #[cfg(test)]
+    if let Some(len) = SHORT_HEAD.get() {
+        return len;
+    }
+    CONTAINER_HEAD
+}
 
 /// What the `LEFT` marks of a run's targets say, all of them together: a
 /// content is known on whichever disk it is.
@@ -135,12 +150,14 @@ impl Left {
 
 /// Somewhere STAGE (assemble or format) makes something, or (partition) no
 /// later stage does: the node, the source's name of it ("": a file system's,
-/// or a partition's that the source hasn't), and the source disks it is on.
+/// or a partition's that the source hasn't), the source disks it is on, and
+/// `volumes_in` it.
 struct Place {
     stage: Stage,
     node: String,
     dev: String,
     disks: Vec<String>,
+    volumes: Vec<(u64, u64)>,
 }
 
 impl Place {
@@ -190,6 +207,7 @@ fn places(layout: &Layout, mapping: &Mapping, system: &System, built: &Built) ->
                 node,
                 dev: dev.into(),
                 disks: vec![d.name.clone()],
+                volumes: volumes_in(layout, dev),
             });
         }
     }
@@ -203,9 +221,53 @@ fn places(layout: &Layout, mapping: &Mapping, system: &System, built: &Built) ->
                 .filter(|c| names_node(c, node))
                 .flat_map(|c| c.on.clone())
                 .collect(),
+            volumes: Vec::new(),
         });
     }
     out
+}
+
+/// Where the logical volumes start and end that are in the source's device
+/// DEV, be it in a container on it or in an array (`lv_ends`): from a byte on
+/// so many.
+fn volumes_in(layout: &Layout, dev: &str) -> Vec<(u64, u64)> {
+    let mut out = Vec::new();
+    for vg in layout.arr(&["storage", "lvm", "volume_groups"]) {
+        let pvs = vg.get("physical_volumes").and_then(Value::as_array);
+        for pv in pvs.into_iter().flatten() {
+            let at = pv
+                .get_str("device")
+                .and_then(|x| start_in(layout, x, dev, 0));
+            let ends = at.map(|at| lv_ends(vg, pv).into_iter().map(move |(_, o, n)| (at, o, n)));
+            let ends = ends.into_iter().flatten();
+            out.extend(ends.filter_map(|(at, o, n)| Some((at.checked_add(o)?, n))));
+        }
+    }
+    out
+}
+
+/// How far into the source's device DEV the source's device X starts that is
+/// on it, DEPTH below another.  None: it isn't, or in stripes.
+fn start_in(layout: &Layout, x: &str, dev: &str, depth: usize) -> Option<u64> {
+    if x == dev {
+        return Some(0);
+    }
+    let on = layout.slaves(x);
+    on.iter().filter(|_| depth < 8).find_map(|under| {
+        let at = start_in(layout, under, dev, depth + 1)?;
+        let c = layout.content(under)?;
+        let start = match c.get_str("type")? {
+            "linux_raid_member" if c.get_str("level") != Some("raid1") => return None,
+            "linux_raid_member" => data_offset(c),
+            "crypto_LUKS" => {
+                let segment = c.at(&["segments", "0"]);
+                let segment = segment.and_then(|s| s.get_u64_lenient("offset"));
+                segment.unwrap_or(data_offset(c))
+            }
+            _ => return None,
+        };
+        at.checked_add(start)
+    })
 }
 
 /// Whether the command C has NODE among its words, or in a script, or
@@ -242,10 +304,10 @@ impl Found {
     }
 }
 
-/// What is on NODE.  None: nothing that is recognised, so nothing a stage
-/// could take from anybody, or swap, or no such node (it's in what isn't
-/// open).
-fn found(sys: &Sys, fam: Option<Family>, node: &str) -> Option<Found> {
+/// What is on NODE, with VOLUMES in it (`volumes_in`).  None: nothing that is
+/// recognised, so nothing a stage could take from anybody, or swap, or no
+/// such node (it's in what isn't open).
+fn found(sys: &Sys, fam: Option<Family>, node: &str, volumes: &[(u64, u64)]) -> Option<Found> {
     let path = status::read_path(sys, fam, node);
     if !sys.exists(&path) {
         return None;
@@ -265,7 +327,7 @@ fn found(sys: &Sys, fam: Option<Family>, node: &str) -> Option<Found> {
             half: None,
         });
     };
-    let (kind, content, sha) = held_by(&dev)?;
+    let (kind, content, sha) = held_by(&dev, volumes)?;
     let member = kind == "linux_raid_member";
     let half = || {
         let start = data_offset(&content);
@@ -275,7 +337,7 @@ fn found(sys: &Sys, fam: Option<Family>, node: &str) -> Option<Found> {
             start,
             len: size.unwrap_or(dev.size().saturating_sub(start)),
         };
-        held_by(&array)?.2
+        held_by(&array, &[])?.2
     };
     let mirror = member && content.get_str("level") == Some("raid1");
     Some(Found {
@@ -288,7 +350,10 @@ fn found(sys: &Sys, fam: Option<Family>, node: &str) -> Option<Found> {
 }
 
 /// What DEV holds, for `found`: the kind, what its probe says, and the SHA-256.
-fn held_by(dev: &dyn ByteSource) -> Option<(String, Value, Option<String>)> {
+fn held_by(
+    dev: &dyn ByteSource,
+    volumes: &[(u64, u64)],
+) -> Option<(String, Value, Option<String>)> {
     let softraid = || {
         let at = crate::other::softraid::META_OFFSET;
         dev.read_at(at, 8) == b"marcCRAM"
@@ -300,11 +365,12 @@ fn held_by(dev: &dyn ByteSource) -> Option<(String, Value, Option<String>)> {
         None => return None,
     };
     let head = (0, HEAD);
+    let container = |from: u64| [&[(from, container_head())], volumes].concat();
     let parts = match kind.as_str() {
         // What is in the array: md writes to the superblock before it
         // whenever the array is started or stopped.
-        "linux_raid_member" => vec![(data_offset(&content), CONTAINER_HEAD)],
-        "crypto_LUKS" | "LVM2_member" => vec![(0, CONTAINER_HEAD)],
+        "linux_raid_member" => container(data_offset(&content)),
+        "crypto_LUKS" | "LVM2_member" => container(0),
         // Their first use need not show in the head: only in an F2FS's
         // checkpoints, and in a FAT12's or FAT16's behind its reserved
         // sectors.
@@ -382,7 +448,7 @@ fn looked_at(
     let places = places(layout, mapping, system, built).into_iter();
     places
         .filter(|p| of.contains(&p.stage))
-        .filter_map(|p| found(sys, fam, &p.node).map(|f| (p, f)))
+        .filter_map(|p| found(sys, fam, &p.node, &p.volumes).map(|f| (p, f)))
         .collect()
 }
 
@@ -597,7 +663,7 @@ pub(crate) fn problems(
 /// they agree (`State::agree`).  Made again, md takes them all for the same:
 /// where one dropped out, or was put in since, it would read from that one
 /// too.  They agree as well after an assemble stage did so (`HELD`, or it
-/// was killed): then none is.
+/// was killed): then only those are that were as that stage began.
 fn whole_arrays(
     layout: &Layout,
     mapping: &Mapping,
@@ -607,9 +673,12 @@ fn whole_arrays(
     there: &[(Place, Found)],
 ) -> BTreeSet<String> {
     let mut out = BTreeSet::new();
-    if status::unfinished_here(Stage::Assemble, layout, mapping, sys) {
-        return out;
-    }
+    let began = status::assemble_began(layout, mapping, sys);
+    let was = |dev: &str| {
+        began
+            .as_ref()
+            .is_none_or(|x| x.whole.iter().any(|y| y == dev))
+    };
     for a in layout.arr(&["storage", "md_arrays"]) {
         let members = a.at(&["md", "members"]).and_then(Value::as_array);
         let members = members.into_iter().flatten().filter_map(|m| {
@@ -618,7 +687,7 @@ fn whole_arrays(
         });
         let found: Option<Vec<(&str, &State)>> = members
             .map(|(dev, m)| {
-                let (_, f) = there.iter().find(|(p, _)| p.dev == dev)?;
+                let (_, f) = there.iter().find(|(p, _)| p.dev == dev && was(dev))?;
                 let state = f.array.as_ref().filter(|_| !f.is_of(&known.held))?;
                 same_member(layout, dev, m, f, state).then_some((dev, state))
             })
@@ -665,7 +734,11 @@ pub(crate) struct Before {
     unknown: BTreeSet<Option<String>>,
     /// Some of that was where assemble or format makes something.
     over_unknown: bool,
-    /// `whole_arrays`, and the members of the arrays that were open.
+    /// An assemble stage began before and didn't end (`undone`).
+    again: bool,
+    /// `whole_arrays`.
+    pub(crate) agreed: BTreeSet<String>,
+    /// Those, and the members of the arrays that were open.
     whole: BTreeSet<String>,
 }
 
@@ -678,9 +751,47 @@ impl Before {
         sys: &Sys,
     ) -> Self {
         let known = known(layout, mapping, system, built, sys);
+        Self::with(known, layout, mapping, system, built, sys)
+    }
+
+    /// The same once what an earlier attempt of assemble left has come down
+    /// (exec.rs, `undo_assemble`): what that changed of load's own is its own
+    /// still.
+    pub(crate) fn undone(
+        self,
+        layout: &Layout,
+        mapping: &Mapping,
+        system: &System,
+        built: &Built,
+        sys: &Sys,
+    ) -> Self {
+        let mut known = self.known.clone();
+        let was = |p: &Place| {
+            let mut all = self.there.iter();
+            all.any(|(q, f)| q.node == p.node && self.known.knows(f))
+        };
+        let now = looked_at(&[Stage::Assemble], layout, mapping, system, built, sys);
+        let own = now.into_iter().filter(|(p, _)| was(p));
+        known.begun.extend(own.filter_map(|(_, f)| f.sha));
+        let mut now = Self::with(known, layout, mapping, system, built, sys);
+        now.unknown.extend(self.unknown);
+        now.over_unknown |= self.over_unknown;
+        now.again = true;
+        now
+    }
+
+    fn with(
+        known: Left,
+        layout: &Layout,
+        mapping: &Mapping,
+        system: &System,
+        built: &Built,
+        sys: &Sys,
+    ) -> Self {
         let there = looked_at(&TAKING, layout, mapping, system, built, sys);
         let unknown: Vec<_> = there.iter().filter(|(_, f)| !known.knows(f)).collect();
-        let mut whole = whole_arrays(layout, mapping, built, sys, &known, &there);
+        let agreed = whole_arrays(layout, mapping, built, sys, &known, &there);
+        let mut whole = agreed.clone();
         for a in layout.arr(&["storage", "md_arrays"]) {
             let name = a.get_str("name").unwrap_or_default();
             let mut made = built.made.iter();
@@ -691,9 +802,11 @@ impl Before {
             }
         }
         Self {
+            agreed,
             whole,
             over_unknown: unknown.iter().any(|(p, _)| p.stage != Stage::Partition),
             unknown: unknown.iter().map(|(_, f)| f.sha.clone()).collect(),
+            again: false,
             there,
             known,
         }
@@ -736,12 +849,13 @@ impl Before {
         }
     }
 
-    /// The marks' lines after stage S, at its end (ENDED) or where it
-    /// stopped or failed.
+    /// The marks' lines after stage S, which ran RAN of its commands, at its
+    /// end (ENDED) or where it stopped or failed.
     #[allow(clippy::too_many_arguments)]
     pub(crate) fn after(
         &self,
         s: Stage,
+        ran: &[Cmd],
         ended: bool,
         layout: &Layout,
         mapping: &Mapping,
@@ -775,9 +889,17 @@ impl Before {
                         left.older.extend(f.half.filter(|_| !self.over_unknown));
                     }
                     // Run again, assemble makes anew what it had made when it
-                    // stopped.
-                    if new && !ended {
+                    // stopped.  Not a volume group that it hadn't come to:
+                    // that came back with an array, and is older as above,
+                    // but after an earlier attempt somebody may have made it.
+                    let vg = |c: &Cmd| c.argv.first().is_some_and(|p| p == "vgcfgrestore");
+                    let mut made = ran.iter().filter(|c| vg(c));
+                    let is_ours = f.content.get_str("vg_name").is_none()
+                        || made.any(|c| names_node(c, &p.node));
+                    if new && !ended && is_ours {
                         left.begun.insert(sha);
+                    } else if new && !ended && !self.over_unknown && !self.again {
+                        left.older.insert(sha);
                     }
                 }
                 (_, Stage::Assemble) => {}
@@ -964,11 +1086,43 @@ mod tests {
             .file("/dev/vdb1", vec![0u8; 64 << 10])
             .file("/dev/vdb2", crate::probe::misc::sample::swap(16, ""));
         let s = Sys::new(t.root(), Box::new(FakeRunner::default()), true);
-        let kind = |fam, node| found(&s, fam, node).map(|f| f.kind);
+        let kind = |fam, node| found(&s, fam, node, &[]).map(|f| f.kind);
         let softraid = kind(Some(Family::OpenBsd), "/dev/sd1a");
         assert_eq!(softraid.as_deref(), Some("softraid"));
         for node in ["/dev/vdb1", "/dev/vdb2", "/dev/vdb3"] {
             assert_eq!(kind(None, node), None, "{node}");
+        }
+    }
+
+    /// Where a group's volumes are in what it is on: in its partition, in a
+    /// container on an array and on that one's members, and on an array of
+    /// stripes, but not where on the members.
+    #[test]
+    fn where_the_volumes_are_in_a_container() {
+        // In MiB: the first 8 of each and the last.
+        let at = |guest: &str, dev: &str| -> Vec<u64> {
+            let file = format!(
+                "{}/tests/corpus/{guest}/src.json",
+                env!("CARGO_MANIFEST_DIR")
+            );
+            let v = crate::json::parse(&std::fs::read_to_string(file).unwrap()).unwrap();
+            let all = volumes_in(&Layout::from_json(v).unwrap(), dev);
+            assert!(
+                all.iter()
+                    .map(|x| x.1 >> 20)
+                    .eq([8, 1].into_iter().cycle().take(all.len()))
+            );
+            all.iter().map(|x| x.0 >> 20).collect()
+        };
+        let stack = |dev| at("debian13-stack", dev);
+        let volumes = [1, 7168, 7169, 9216, 9217, 10240];
+        assert_eq!(stack("dm-0"), volumes);
+        assert_eq!(stack("md1"), volumes.map(|x| x + 16));
+        assert_eq!(stack("vda3"), volumes.map(|x| x + 16 + 9));
+        assert_eq!(stack("vdb3"), stack("vda3"));
+        assert_eq!(at("rocky10-raid5", "md127"), [1, 28652, 28653, 30696]);
+        for (guest, dev) in [("debian13-stack", "vda2"), ("rocky10-raid5", "vda2")] {
+            assert!(at(guest, dev).is_empty(), "{guest} {dev}");
         }
     }
 
@@ -978,7 +1132,7 @@ mod tests {
     #[test]
     fn the_first_use_shows_further_in() {
         use crate::bytes::MemSource;
-        let sha = |img: &[u8]| held_by(&MemSource(img.to_vec())).unwrap().2.unwrap();
+        let sha = |img: &[u8]| held_by(&MemSource(img.to_vec()), &[]).unwrap().2.unwrap();
         let mut f2fs = crate::probe::f2fs::sample::image("", 0);
         for (at, block) in [(76, 4096u32), (80, 5120)] {
             f2fs[1024 + at..][..4].copy_from_slice(&block.to_le_bytes());

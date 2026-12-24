@@ -106,10 +106,16 @@ decides from what is actually there:
 - Something else is there (a disk that isn't blank, a filesystem with another
   UUID): it refuses unless that disk was named with `--erase`.
 
-`assemble` is the exception: partly done, it can't make again what it made
-(pvcreate refuses a group's PV), so it fails, and the failure says how to
-start again (`--only partition` with `--erase`).  After a reboot, what it
-made is opened by `--only open` instead (RT10o): each array, container,
+`assemble` is the exception: it can't make again what it made (mdadm and
+cryptsetup need it closed, pvcreate refuses a group's PV).  Run again over
+an attempt that stopped or failed, it first takes down what that one opened,
+the last made first: `vgchange --activate n` and the physical volumes'
+labels off, `cryptsetup close`, `mdadm --stop`, `zpool export`, `geli
+detach`.  Not what was open as that attempt began (`assemble.unfinished`
+names it), nor a softraid volume: over those it fails, as over what an
+`assemble` made that ended, and the failure says how to start again (`--only
+partition` with `--erase`).  After a reboot, what it made is opened by
+`--only open` instead (RT10o): each array, container,
 volume group and pool read back as the layout's (type and identifier),
 then `mdadm --assemble`, `cryptsetup open`, `vgchange --activate y`,
 `zpool import -N`, `geli attach` or `bioctl -c C`, each skipped when it
@@ -205,7 +211,7 @@ others:
 | `left/DISK` | as `partition` or `format` begins, and as `partition`, `assemble` or `format` ends, stops or fails | its contents, as soon as `mount`, `restore`, `boot` or (with the tree mounted) `close` has ended well: the volumes are there, whoever made them (the file stays: load made something on the disk, and `boot` or `close` ended with files there that load didn't copy) | what may be made anew without `--erase`, and whether `format` is due (below); whether the copy was made by hand, and `boot` has ended on it |
 | `copied/DISK` | as `restore` begins: the snapshot | as `partition` begins or `format` ends; after a copy that wrote nothing it names the one it named before | which backup's files are there |
 | `partitioned/TARGET` | as `partition` ends | as `partition` begins | the target's table is load's ("Safety", 2) |
-| `STAGE.unfinished` (`partition`, `assemble`, `format`) | as STAGE begins | as it ends, or its first command failed and changed nothing; `assemble`'s and `format`'s also as `partition` begins, and where `left` goes | STAGE's row is "partly", and `--through` runs it again; `mount` is refused (not for `partition`'s) |
+| `STAGE.unfinished` (`partition`, `assemble`, `format`) | as STAGE begins; `assemble`'s says too what of what it makes was open then, and the members of the arrays that hold what they held (below) | as it ends, or its first command failed and changed nothing; `assemble`'s and `format`'s also as `partition` begins, and where `left` goes | STAGE's row is "partly", and `--through` runs it again; `mount` is refused (not for `partition`'s) |
 | `emptied` | as `partition` ends, where a kept LUKS2 header is to go back | as `mount`, `restore`, `boot` or (with the tree mounted) `close` is reached, and as `partition` begins | `assemble` may clear that container |
 | `restore.started`, `restore.done` | as `restore` begins, and ends: the snapshot | as `partition` begins; the first also as `format` ends, the second as `assemble`, `format` or `restore` begins | whether the session's last copy is whole; `next` |
 | `boot.started`, `boot.done` | as `boot` begins, and ends | as `restore` begins (under `--json`, `partition` too); the second also as `boot` begins | `boot`'s row; `next` |
@@ -219,17 +225,21 @@ the machine, load's own half-made one and one finished by hand look the
 same.  So `left` has the SHA-256 of what is in each file system of the
 layout, in each partition of the disk (one that the backup doesn't have or
 restore too) and on the disk itself: the first 8 MiB, or a container's first
-48 MiB (an md member's from where its data starts).  The first use of any file
-system shows there (each kind made with load's options, mounted and given one
-file, 2026-12-24), but for an F2FS, whose checkpoints big zones put further
-in, and a FAT12 or FAT16 behind many reserved sectors: of an F2FS it is its
-checkpoints too, and of a FAT 8 MiB from its first FAT on.
+48 MiB (an md member's from where its data starts) and, further in, the first
+8 MiB and the last one of each logical volume in it, where the dump has them
+(of the members of an array of stripes not: load doesn't work out where on
+them that is).  The first use of any file system shows there (each kind made
+with load's options, mounted and given one file, 2026-12-24), but for an
+F2FS, whose checkpoints big zones put further in, and a FAT12 or FAT16 behind
+many reserved sectors: of an F2FS it is its checkpoints too, and of a FAT
+8 MiB from its first FAT on.
 As "older" it has what `partition` found or an array gave back, as "made" what
 `format` made (or passed over, if `left` had it), as "begun" the arrays,
 containers, volume groups and pools that `assemble` had made when it stopped.
 Those go as `assemble` ends or `format` begins: what is then put into one
-(into a volume behind the swap one) may be too far in for its first 48 MiB to
-show.
+may not show (in an array of stripes).  A volume group that came back with an
+array isn't "begun" but "older", and neither where an earlier attempt had
+stopped: somebody may have made it since.
 As "held" it has the members of an array that `assemble` made of members
 that didn't agree (below): which half of a mirror is read is chance, so while
 they hold just that, `format` is due and `mount` refused, whatever the array
@@ -280,17 +290,18 @@ Known, and so before the marks too:
 - Files copied by hand aren't seen where load made nothing in this session
   or its own copy has begun, nor by a plan or status while a tree that was
   closed by hand isn't mounted again.  Nor, after an `assemble` that
-  stopped, is what is made by hand in a container past its first 48 MiB,
-  until load's `restore`, `boot` or (with the tree mounted) `close` has
-  ended.
+  stopped, is what is made by hand past the first 48 MiB of a LUKS container
+  in an array of stripes, once that is stopped, until load's `restore`,
+  `boot` or (with the tree mounted) `close` has ended.
 
 And `--erase` is needed where load can't know its own again: for what it had
 made as it was killed (SIGKILL, a crash; a Ctrl-C, SIGTERM or SIGHUP stops
 it), for the arrays, containers, groups and pools of an `assemble` that
 ended (another `--only assemble`, or `--only partition`), and for a ZFS pool
-or a softraid volume that a stopped `assemble` made, once it was exported or
-detached.  What somebody finished by hand after a stopped `assemble` or
-`format` is mounted by hand too.
+or a softraid volume that a stopped `assemble` made, once anything but the
+next `assemble` exported or detached it (`--only close` too).  What somebody
+finished by hand after a stopped `assemble` or `format` is mounted by hand
+too.
 
 `load/again/table.rs` runs every stage by load, stopped and by hand, onto one
 disk and two, and then each stage once more.

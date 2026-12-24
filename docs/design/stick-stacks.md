@@ -632,10 +632,12 @@ Review fixes (2026-12-08, after f676ca61's two reviews):
   No other volume gets that name, whatever crypttab or an old entry has.
   Another is called as crypttab has it, else as the configuration has.
   An entry may be old, or another system's: its name counts only where
-  neither crypttab (but for a `nofail` line) nor the configuration has
-  it for another volume, nor an earlier line another for this one; a
-  comment's, only where crypttab has a mapping of that name as well;
-  Limine's, never.  Where crypttab has a name for a volume here and the
+  neither crypttab nor the configuration has it for another volume, nor
+  an earlier line another for this one; a comment's and Limine's, never.
+  Where the configuration has no command line, a name that every entry
+  booting the system has, and no file for another volume here, counts as
+  the configuration's, also against crypttab's line for a disk that is
+  gone.  Where crypttab has a name for a volume here and the
   configuration, or an entry that boots the system, has it by UUID for
   another here that crypttab doesn't name, or where two here have the tag
   on crypttab's line, one may be an old disk, and the open is refused

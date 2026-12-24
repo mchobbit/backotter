@@ -4992,17 +4992,23 @@ impl<'a> Opener<'a> {
             names.iter().any(|(u, n)| *u != l.uuid && *n == l.own)
         };
         let mut lines = said.conf.iter().chain(&said.entries).chain(&said.limine);
+        let called = said.first(&l.uuid).is_some_and(|n| n != l.own);
         !said.mapped.contains_key(&l.uuid)
             && !said.maps_other(&l.own, &l.uuid)
             && gone.iter().all(|d| self.may_be(d, dev))
             && !lines.any(others)
-            && (said.first(&l.uuid).is_none() || !rootless && gone.is_empty())
+            && (!called || !rootless && gone.is_empty())
+    }
+
+    /// The number of the partition that the LUKS volume L is on.
+    fn part(&self, l: &LuksOpen) -> Option<u32> {
+        parse::partition_number(&self.luks_dev(l)?.kname)
     }
 
     /// The name of the LUKS volume L, which `/` isn't on: crypttab's, else
     /// that of a line of the configuration.  An entry may be of other days or
     /// another system's: its name counts only where nothing is against it,
-    /// and a comment's, only where crypttab has a mapping of that name.
+    /// and a comment's never.
     fn other_name(&self, said: &Said, l: &LuksOpen) -> Option<String> {
         if let Some(n) = said.mapped.get(&l.uuid) {
             return Some(n.clone());
@@ -5015,6 +5021,36 @@ impl<'a> Opener<'a> {
         let conf: Vec<(String, String)> = said.conf.iter().flat_map(names).collect();
         let sure = conf.iter().find(|x| x.0 == l.uuid).map(|x| x.1.clone());
         let first = said.first(&l.uuid);
+        let tab = |n: &String| -> Vec<&crate::mounts::CrypttabEntry> {
+            said.crypttab.iter().filter(|e| e.name == *n).collect()
+        };
+        // Entries that agree are the configuration, but where crypttab has the
+        // name by a number that isn't this one's, or, with one entry only, that
+        // another may have had.
+        let dev = self.luks_dev(l)?;
+        let only = |n: &String| {
+            let mut numbers = tab(n);
+            numbers.retain(|e| Self::numbered(&e.device));
+            let its = |o: &LuksOpen| o.uuid == l.uuid || said.on_root(&o.uuid);
+            let mut others = self.luks_open.iter().filter(|o| !its(o));
+            self.only_entries(said, &l.uuid, n)
+                && numbers.iter().all(|e| self.may_be(&e.device, dev))
+                && (numbers.is_empty()
+                    || self.boot_entries(said).len() > 1
+                    || !others.any(|o| self.part(o) == self.part(l)))
+        };
+        let sure = sure.or_else(|| first.clone().filter(only));
+        // Against a name: the configuration has it for another volume, which
+        // crypttab doesn't call otherwise; or crypttab has it for another, be
+        // that here or, if the name isn't the configuration's, not.
+        let theirs = |n: &String| {
+            let other = |u: &String| *u != l.uuid && !said.mapped.contains_key(u);
+            conf.iter().any(|(u, c)| c == n && other(u))
+        };
+        if sure.is_some() {
+            let gone = |n: &String| tab(n).iter().all(|e| self.luks_at(&e.device).is_none());
+            return sure.filter(|n| gone(n) && !theirs(n));
+        }
         let (mut all, mut found) = (Vec::new(), Vec::new());
         for t in &said.entries {
             // What another system calls the volume of its own `/` is
@@ -5029,36 +5065,12 @@ impl<'a> Opener<'a> {
                 all.push(n);
             }
         }
-        let mapping = |n: &String| said.crypttab.iter().any(|e| e.name == *n);
-        found.extend(first.clone().filter(mapping));
-        let differ = sure.is_none() && all.iter().any(|n| *n != all[0]);
-        let found = sure.as_ref().map_or(found, |n| vec![n.clone()]);
-        // Against a name: the configuration has it for another volume; or
-        // crypttab has, and the system waits for that one.  Where that isn't
-        // here, a kernel's name (/dev/sda2) may be of this one, and the
-        // configuration may be right: then, as where the lines differ, the
-        // name stands if the first file has it.
-        let dev = self.luks_dev(l)?;
+        // Where they differ, the name stands only if the first file has it.
+        let differ = all.iter().any(|n| *n != all[0]);
         let good = |n: &String| {
-            let theirs =
-                |(u, c): &(String, String)| c == n && *u != l.uuid && !said.mapped.contains_key(u);
-            let waits = |e: &&crate::mounts::CrypttabEntry| {
-                e.name == *n
-                    && !e.options.split(',').any(|o| o == "nofail")
-                    && self.luks_at(&e.device).as_ref() != Some(&l.uuid)
-            };
-            let maybe = |e: &&crate::mounts::CrypttabEntry| {
-                let number = Self::numbered(&e.device);
-                match self.luks_at(&e.device) {
-                    // (Both have it then, so neither gets it.)
-                    Some(u) => number && !said.on_root(&u),
-                    None => sure.is_some() || number && self.may_be(&e.device, dev),
-                }
-            };
-            let tab: Vec<_> = said.crypttab.iter().filter(waits).collect();
-            !conf.iter().any(theirs)
-                && tab.iter().all(maybe)
-                && (tab.is_empty() && !differ || first.as_ref() == Some(n))
+            !theirs(n)
+                && tab(n).is_empty()
+                && (!differ || first.as_ref() == Some(n))
         };
         found.into_iter().find(good)
     }

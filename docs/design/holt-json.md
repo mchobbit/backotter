@@ -1641,7 +1641,9 @@ clonezilla-lessons.md's CL8).  Root and Linux only (else exit 2,
   /dev/sda2, which goes before an entry's where a line that boots the
   system has no name for it (`rd.luks.uuid=` gives none); no other gets
   that name, or one from limine.conf, or from an entry one that crypttab
-  or the configuration has for another.  When the installed
+  or the configuration has for another (but for a disk that is gone, if
+  every entry agrees and the configuration has no command line).
+  When the installed
   system's crypttab, mdadm.conf or kernel command line names a mapping or array
   otherwise, everything is closed and opened again under those names, so
   that a dump sees what the system sees; a mapping name that cryptsetup

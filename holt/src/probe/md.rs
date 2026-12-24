@@ -233,11 +233,9 @@ impl Member {
         self.bad_blocks.then_some("a disk with bad blocks")
     }
 
-    /// Whether the array went on with this disk and without D's, by what both
-    /// say.
+    /// Whether the array went on without D's disk, by what this one says.
     pub fn outlived(&self, d: &Self) -> bool {
-        let on = |a: &Self, b: &Self| a.ran_on.contains_key(&b.number);
-        self.events > d.events && on(d, self) && !on(self, d)
+        self.events > d.events && !self.ran_on.contains_key(&d.number)
     }
 
     /// The array, for people.

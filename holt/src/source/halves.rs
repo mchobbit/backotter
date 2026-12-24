@@ -739,6 +739,11 @@ mod tests {
                 vec![two(0, &ext4, &btrfs), half(1)],
                 "vda vdb",
             ),
+            (
+                "one at another place",
+                vec![two(0, &ext4, &btrfs), two(1, &own, &ext4)],
+                "",
+            ),
             // (The kernel cuts that short on the array.)
             (
                 "a partition past the array's end",
@@ -783,6 +788,23 @@ mod tests {
             };
             let sets: Vec<String> = sets(&disks).into_iter().map(devs).collect();
             assert_eq!(sets.join("; "), are, "{what}");
+        }
+    }
+
+    /// That the array went on without a disk, only another of its own says.
+    #[test]
+    fn a_note_goes_by_the_disks_of_its_array() {
+        let mut other = image(0, &[]);
+        sample::mark(&mut other, "1.0", 0, &[0, 0xfffe], 47, sample::UPDATED);
+        for (uuid, left) in [(0, true), (1, false)] {
+            sample::edit(&mut other, "1.0", |sb| sb[16] ^= uuid);
+            let disks = read(&[other.clone(), image(1, &[])]);
+            let note = note(&disks[1], &disks);
+            assert_eq!(
+                note.contains("), which went on without it,"),
+                left,
+                "{note}"
+            );
         }
     }
 

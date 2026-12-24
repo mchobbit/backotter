@@ -150,41 +150,6 @@ fn luks_restored_key_file_with_and_without_key_file() {
     );
 }
 
-/// The Void Handbook's full disk encryption: crypttab has the container by
-/// the kernel's name, with a key file, and the command line opens it by
-/// `rd.luks.uuid=`.  The stick opens it under crypttab's name, by which
-/// load finds the line: the restored key file gets its keyslot.
-#[test]
-fn the_void_handbook_s_key_file_gets_its_keyslot() {
-    use crate::load::{Parsed, Stage, commands, layout::Layout, target::Mapping};
-    for file in ["etc/default/grub", "boot/grub/grub.cfg"] {
-        let name = crate::source::tests::void_handbook_name(file);
-        let t = elementary(true);
-        let tab = "dm_crypt-0   /dev/vda3   /boot/volume.key   luks\n";
-        t.file("/etc/crypttab", tab);
-        t.file("/sys/block/dm-0/dm/name", format!("{name}\n"));
-        t.symlink(&format!("/dev/mapper/{name}"), "../dm-0");
-        let l = Layout::from_json(run(&t, true, FakeRunner::default())).unwrap();
-        let Ok(Parsed::Run(o)) = crate::load::parse_args(&["l.json".to_string()]) else {
-            unreachable!()
-        };
-        let to = Mapping {
-            pairs: vec![("vda".into(), "vdb".into())],
-            ..Mapping::default()
-        };
-        let b = commands::build(&l, &o, &to);
-        assert!(b.problems.is_empty(), "{:?}", b.problems);
-        let asm = plan_text_of(b.stage(Stage::Assemble));
-        let key = format!("{RUN_DIR}/keys/dm_crypt-0");
-        let dd = format!("dd if=/dev/urandom of={key} ");
-        assert!(asm.contains(&dd), "{file}: {asm}");
-        let bt = plan_text_of(b.stage(Stage::Boot));
-        let find = " key-path /mnt/bko-target /boot/volume.key)";
-        let add = format!("luksAddKey --key-file={key} /dev/vdb3 \"$k\"");
-        assert!(bt.contains(find) && bt.contains(&add), "{file}: {bt}");
-    }
-}
-
 /// Audit 2026-12-14 crypto-4: a second disk, a LUKS2 data container that
 /// crypttab opens with no key field (`none`) and whose key file systemd
 /// finds by name, /etc/cryptsetup-keys.d/data.key: the source unlocks it

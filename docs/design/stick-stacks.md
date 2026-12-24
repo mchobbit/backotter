@@ -354,8 +354,8 @@ on the hosts; full commands in each script's header):
   multi-device btrfs is in scope (D2).
 - Take LUKS names from crypttab, else `cryptdm=`, `rd.luks.name=`,
   `luks.name=`, Arch's `cryptdevice=` (grub defaults, kernel cmdline,
-  /etc/default/limine, loader entries, grub.cfg; for the volume `/` is
-  on limine.conf too), else `luks-<UUID>`; alpine has no crypttab.
+  loader entries, grub.cfg; for the volume `/` is on Limine's files
+  too), else `luks-<UUID>`; alpine has no crypttab.
   `cryptdevice=` and `cryptroot=` may give the device by any tag or path,
   and mean the volume `/` is on.
   Reopening costs 2-3 s of KDF a LUKS2 volume; the key stays in RAM.
@@ -588,64 +588,20 @@ Review fixes (2026-12-08, after f676ca61's two reviews):
   the tree has as it is, or a share (GlusterFS, Ceph, 9p, ...).
 - `source open` and `close` hold a lock (`source.json.lock`) for their
   whole run; one meeting the other's is `busy`.
-- Names: unless crypttab names every LUKS volume, each otherwise, and the
-  one `/` is on by a tag, the installed system's /boot, /efi and
-  /boot/efi are probed for
-  loader entries, grub.cfg and limine.conf (Limine's lines don't choose
-  the btrfs root).  Under a wrong name another disk's files are backed
-  up as the machine's: a volume gets only a name that is certain, and
-  else stays `luks-<UUID>`.  The volume `/` is on, known by where `/`
-  was found, has fstab's name for `/`, if that is no LV that `/` is on
-  as well (a btrfs on both).  Where fstab has a tag there, it
-  is called as crypttab has it by a tag, then as the configuration has
-  (grub's defaults, /etc/kernel/cmdline, /etc/default/limine), then an
-  entry or Limine's line that boots it, then crypttab by /dev/sda2, and
-  a comment last; crypttab by /dev/sda2 goes before the entries where a
-  line that boots the system has no name for it, or none was read.  Such
-  a line
-  has its UUID, or is `cryptdevice=` or `cryptroot=` with any tag or
-  path of its, as these open no other volume: the kernel numbers
-  /dev/sda2 as it finds the disks, on the stick maybe in another order.
-  One whose `root=` is /dev/mapper/NAME doesn't boot the system where it
-  calls the volume `/` is on otherwise, nor does one with its `root=` on
-  a seed device of the root's btrfs.  /etc/default/limine isn't read
-  at boot and may be left over: it doesn't give a volume here a name that
-  an entry or a comment has for another, or crypttab for a disk that is
-  gone, nor one where the entries that boot the system have another.
-  `rd.luks.uuid=` and `luks.uuid=` open a volume and don't name it: by
-  them it is `luks-<UUID>`, unless crypttab, by /dev/sda2 too, or a line
-  with its UUID has a name for it.  One that crypttab has for another
-  volume here isn't its where only a comment has it; nor is one that
-  fstab mounts as another filesystem than `/`'s, where crypttab or a line
-  that counts has it for another here, or it is the `luks-<UUID>` of one.
-  No other volume gets that name, whatever crypttab or an old entry has.
-  Another is called as crypttab has it, else as the configuration has,
-  but for a line that has that name for one here: it is of other days.
-  An entry may be old, or another system's: its name counts only where
-  neither crypttab nor the configuration has it for another volume, nor
-  an earlier line another for this one; a comment's and Limine's, never.
-  Where the configuration has no command line, a name that every entry
-  booting the system has, and no file for another volume here, counts as
-  the configuration's, also against crypttab's line for a disk that is
-  gone.  Where crypttab has a name for a volume here and the
-  configuration, or an entry that boots the system, has it by UUID for
-  another here that crypttab doesn't name, or where two here have the tag
-  on crypttab's line, one may be an old disk, and the open is refused
-  (`names_differ`).  So it is with a name that fstab uses, where the
-  configuration has it for one and an entry that boots the system for
-  another (one of Limine's where that is /etc/default/limine), or where
-  one of the two is the volume `/` is on and no line with that `root=`
-  names it so.  Where the files call two volumes here alike, or one
-  that fstab mounts otherwise than it is called, some are of other days:
-  another volume than the root's then gets no name of crypttab's or an
-  entry's that may be of those (by /dev/sdb1; one that crypttab or a line
-  that boots the system, or without a configuration any file, has for a
-  volume that isn't here as well), and what fstab needs is refused as
-  missing.
-  One name never goes to two: a system copied to
-  another disk keeps its names, so where `luks-<UUID>` is another
-  volume's, or may be, the one with that UUID is opened as
-  `bko-luks-<UUID>`.
+- Names: a LUKS volume has crypttab's, else that of the first line with
+  its UUID, in grub's defaults, /etc/kernel/cmdline, grub.cfg or a loader
+  entry.  The installed system's /boot, /efi and /boot/efi are probed for
+  the last two only where the root leaves a volume without a name.
+- The volume `/` is on, if it is only one and has no name then, gets the
+  first of these that no other volume here has: its name by UUID in
+  Limine's files (/etc/default/limine, limine.conf); fstab's for `/`, if
+  that is no LV and `/` lies on the volume itself; the name in
+  `cryptdevice=` or `cryptroot=` with any tag or link of its; the same with
+  /dev/sda2, if it is that partition of its disk: the kernel numbers the
+  disks as it finds them, on the stick maybe in another order.  None of
+  these names another volume.  One without a name is `luks-<UUID>`.
+- Two volumes that would have one name are refused (`names_differ`): one
+  may be an old disk's, whose files would be backed up as the machine's.
 - Roots: a btrfs root inside another (nspawn, containers) is content; with
   several ZFS boot environments at `/` and no bootfs, the canmount=on one;
   other boot environments' children are left unmounted and listed.

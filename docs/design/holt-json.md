@@ -1680,19 +1680,11 @@ clonezilla-lessons.md's CL8).  Root and Linux only (else exit 2,
   another, such as an nspawn machine, is its content); two are
   `two_roots`.  The names are read from the root, and from the installed
   system's /boot, /efi and /boot/efi (loader entries, grub.cfg,
-  limine.conf) unless crypttab names every LUKS volume, each otherwise,
-  and the one `/` is on by a tag.  That has fstab's name for `/`, else
-  crypttab's by a
-  tag, else that of a kernel command line with its UUID, or with another
-  tag or a path of its (`cryptdevice=`, `cryptroot=`), else crypttab's by
-  /dev/sda2, which goes before an entry's where a line that boots the
-  system has no name for it (`rd.luks.uuid=` gives none); no other gets
-  that name, or one from limine.conf, or from an entry one that crypttab
-  or the configuration has for another (but for a disk that is gone, if
-  every entry agrees and the configuration has no command line), or,
-  where the files are of different days (they call two volumes alike, or
-  one that fstab mounts otherwise than it is called), one that may be an
-  old disk's.
+  limine.conf) where the root leaves a LUKS volume without one: crypttab's,
+  else that of the first kernel command line with the volume's UUID.  The
+  volume `/` is on, if it has none by then, gets one from Limine's lines,
+  fstab's `/` or `cryptdevice=` or `cryptroot=` with another tag or a path
+  of its, if no other volume has it (docs/design/stick-stacks.md, "Names").
   When the installed
   system's crypttab, mdadm.conf or kernel command line names a mapping or array
   otherwise, everything is closed and opened again under those names, so
@@ -1833,7 +1825,7 @@ clonezilla-lessons.md's CL8).  Root and Linux only (else exit 2,
   `luks_machine_only` (D5: no passphrase keyslot, only TPM2, FIDO2,
   PKCS#11 or clevis tokens), `luks_unhandled` (LUKS2 with integrity,
   an online re-encryption that was interrupted, or two volumes with one
-  UUID or name),
+  UUID),
   `luks_unreadable` (also LUKS2 metadata that isn't JSON bko-holt
   reads), `no_key`, `name_unsafe` (a LUKS, LVM or ZFS pool name its own
   tools wouldn't give, or a pool ID that isn't a number), `lvm_failed`,
@@ -1862,8 +1854,8 @@ clonezilla-lessons.md's CL8).  Root and Linux only (else exit 2,
   read it with `dump --disk`), `easyos_wkg` (no installed root but
   EasyOS's working partition: read it with `dump --disk`), `mount_failed`, `close_failed`,
   `names_differ` (two LUKS volumes here would have one name, by crypttab
-  and the kernel command lines or by a tag that both have; or the names
-  differ still after opening again), `not_internal`,
+  or the kernel command lines; or the names differ still after opening
+  again), `not_internal`,
   `config_unreadable` (the installed system's fstab, crypttab or
   mdadm.conf is there but can't be read, a disk error or more than 16 MiB;
   `--allow-uncovered` goes on, with a note, as if it were empty, but not

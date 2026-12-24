@@ -189,6 +189,8 @@ For each cell, in order (`t2lib/plan.py`):
    is neither carried nor covered by its class past such a change: it runs itself, and for its
    class when that is due.  While it is held or no host can run it, another member runs for the
    class, `canary-verified` goes by the canaries that can run, and it is due once it can.
+   When its run ends without a result (HARNESS, LOST, or a PASS from an uncommitted copy), the
+   class goes on waiting for it: each new plan runs it again, until it has one or is held.
    A FAIL or FLAKY-FAIL at another key since its last PASS makes a stic or holt guest run itself
    too (`failed`), whatever changed since, until a run of its own passes: no class or carried
    PASS answers it, at today's key either, and none is written over it.  (An older PASS of its

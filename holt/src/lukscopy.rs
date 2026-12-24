@@ -712,7 +712,9 @@ pub(crate) fn warn_bad_copies(sys: &Sys, sections: &[&[Value]], in_use: &[&str],
         let bad = s.as_ref().and_then(|s| s.bad.first());
         let kept = mapped.iter().find_map(|m| {
             let dm_name = m.str_at(&["dm", "dm_name"])?;
-            elsewhere.iter().find(|(n, _)| n == dm_name)
+            elsewhere
+                .iter()
+                .find(|(n, _)| n == dm_name || crate::sys::dm_escaped(n) == dm_name)
         });
         if !known {
             let uuid = s.as_ref().and_then(|s| s.uuid.as_deref());

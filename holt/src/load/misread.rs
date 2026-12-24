@@ -319,6 +319,10 @@ impl Builder<'_> {
         if to == at {
             return;
         }
+        // A seed device: `btrfs_seeds` refuses that line.
+        if super::seeds::is_seed(&self.layout.v, &to) {
+            return;
+        }
         // Two devices of one filesystem (a btrfs on two disks) are one.
         let uuid = |d: &str| {
             self.layout

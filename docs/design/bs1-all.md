@@ -680,8 +680,10 @@ mybig512 conf). New and changed:
   Without kept headers the text plan passes over that restore, and with
   `--load-wipes` load's `--json` plan refuses it instead
   (`remake_after_restore`: the restore began on the disk this session,
-  its table recorded, so no partition stage). Refused for that alone (every
-  problem that code, on the internal disk; bs1-restore's
+  its table recorded, so no partition stage), or `other_snapshot` where that
+  restore was of another backup (the text plan refuses that too, and stops
+  bs1-restore without `--load-wipes`). Refused for that alone (every
+  problem one of those codes, on the internal disk; bs1-restore's
   `remake_refusal`), bs1-restore takes the same way, `plan-erase.txt`
   and `--only partition --commit` first; any other problem in the `--json`
   plan still stops it before anything is erased.

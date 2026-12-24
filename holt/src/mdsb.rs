@@ -19,13 +19,13 @@ use std::path::Path;
 
 const MAGIC: u32 = 0xa92b_4efc;
 const LBS: usize = 224;
-const CSUM: usize = 216;
+pub(crate) const CSUM: usize = 216;
 const MAX_DEV: usize = 220;
 
 /// The kernel's `calc_sb_1_csum`: 32-bit words over 256 + 2 * `max_dev` bytes,
 /// the checksum field as zero, the carry folded in.  None when `sb` is
 /// shorter than that (a `max_dev` too big for the superblock read).
-fn csum(sb: &[u8]) -> Option<u32> {
+pub(crate) fn csum(sb: &[u8]) -> Option<u32> {
     let size = (le32(sb, MAX_DEV) as usize)
         .checked_mul(2)?
         .checked_add(256)?;

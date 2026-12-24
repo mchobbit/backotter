@@ -54,14 +54,33 @@ pub fn file_name(uuid: Option<&str>, dev: &str) -> String {
     };
     match uuid.filter(|u| safe(u)) {
         Some(u) => format!("luks2-header-{u}.img"),
-        None => format!(
-            "luks2-header-{}.img",
-            dev.replace(
-                |c: char| !(c.is_ascii_alphanumeric() || c == '-' || c == '_'),
-                "_"
-            )
-        ),
+        None => format!("luks2-header-{}.img", plain(dev)),
     }
+}
+
+/// DEV with a `_` for what a header file's name doesn't have.
+fn plain(dev: &str) -> String {
+    dev.replace(
+        |c: char| !(c.is_ascii_alphanumeric() || c == '-' || c == '_'),
+        "_",
+    )
+}
+
+/// `file_name`, with the device's name after it when one of USED, this
+/// dump's other header files, has that name: a cloned disk's container has
+/// the same UUID.
+fn unused_name(uuid: Option<&str>, dev: &str, used: &[String]) -> String {
+    let file = file_name(uuid, dev);
+    let long = format!(
+        "{}-{}",
+        file.strip_suffix(".img").unwrap_or(&file),
+        plain(dev)
+    );
+    std::iter::once(file.clone())
+        .chain(std::iter::once(format!("{long}.img")))
+        .chain((2..=used.len()).map(|i| format!("{long}-{i}.img")))
+        .find(|f| !used.contains(f))
+        .unwrap_or(file)
 }
 
 /// Every device in the dump that holds LUKS: (name, node, aliases, content).
@@ -217,6 +236,7 @@ pub fn capture(sys: &Sys, sections: &[&[Value]], want: &[String], opts: &Options
     }
     let dir = opts.dir.clone().unwrap_or_else(|| DEFAULT_DIR.to_string());
     let mut out = Vec::new();
+    let mut files: Vec<String> = Vec::new();
     for n in names {
         let Some((_, node, _, c)) = all.iter().find(|(x, _, _, _)| *x == n) else {
             continue;
@@ -237,7 +257,8 @@ pub fn capture(sys: &Sys, sections: &[&[Value]], want: &[String], opts: &Options
             sys.warn(format!("{n}: `cryptsetup luksHeaderBackup {node}` failed: its LUKS2 header isn't kept, so a restore can't bring back its volume key, keyslots and tokens (load makes a new container, or refuses where the system opens it by them: Ubuntu Core, GNOME OS)"));
             continue;
         }
-        let file = file_name(uuid, &n);
+        let file = unused_name(uuid, &n, &files);
+        files.push(file.clone());
         let path = format!("{}/{file}", dir.trim_end_matches('/'));
         let made = make_header_dir(sys, &dir);
         if let Err(e) = made {
@@ -772,6 +793,19 @@ mod tests {
         );
         assert_eq!(file_name(None, "vda5"), "luks2-header-vda5.img");
         assert_eq!(file_name(Some("../x"), "md/x"), "luks2-header-md_x.img");
+        // Another container's of the same UUID, or named as if it were.
+        let mut used = Vec::new();
+        for (uuid, dev, want) in [
+            ("aa", "sda3", "luks2-header-aa.img"),
+            ("aa-sdc3", "sdb3", "luks2-header-aa-sdc3.img"),
+            ("aa", "sdc3", "luks2-header-aa-sdc3-2.img"),
+            ("aa", "md/x", "luks2-header-aa-md_x.img"),
+            ("bb", "sdd3", "luks2-header-bb.img"),
+        ] {
+            used.push(unused_name(Some(uuid), dev, &used));
+            assert_eq!(used.last().unwrap(), want);
+            assert!(crate::luksfetch::file_ok(want));
+        }
         assert_eq!(
             path_at_load(None, "/run/x/layout.json", "h.img"),
             "/run/x/h.img"
@@ -1052,6 +1086,63 @@ mod tests {
         );
         assert_eq!(h.len(), 1);
         assert!(sys.warnings().iter().any(|w| w.contains("vda6: its LUKS header is LUKS1")));
+    }
+
+    /// `--keep-luks-header all` with a cloned disk attached, its container
+    /// of the same UUID: each header has a file of its own, the first one's
+    /// name as ever, and one that can't be saved leaves the others' alone.
+    #[test]
+    fn keep_all_gives_a_clones_header_its_own_file() {
+        const U: &str = "6c3e5f0e-6b0a-4d6c-9a2e-8f7e1d2c3b4a";
+        let t = Tree::new("luksheader-clones");
+        let disk = |name: &str| {
+            let part = format!("{name}3");
+            let img = crate::probe::luks::sample::luks2(U, name);
+            t.file(&format!("/dev/{part}"), &img);
+            let mut c = crate::probe::probe_all(&crate::bytes::MemSource(img))[0].to_json();
+            *c.get_mut("keyslots_size").unwrap() = Value::from("4096");
+            let p = Obj::new()
+                .set("name", part.as_str())
+                .set("path", format!("/dev/{part}"))
+                .set("content", c);
+            Obj::new()
+                .set("name", name)
+                .set("partitions", vec![p.build()])
+                .build()
+        };
+        let disks = [disk("sda"), disk("sdb"), disk("sdc")];
+        let opts = Options {
+            keep: vec![ALL.into()],
+            dir: Some("/hdr".into()),
+        };
+        let mut want = vec![
+            format!("sda3 luks2-header-{U}.img"),
+            format!("sdb3 luks2-header-{U}-sdb3.img"),
+            format!("sdc3 luks2-header-{U}-sdc3.img"),
+        ];
+        for lost in [false, true] {
+            if lost {
+                std::fs::remove_file(t.p("/dev/sdb3")).unwrap();
+                want.remove(1);
+            }
+            let root = t.root().to_path_buf();
+            let sys = Sys::new(t.root(), Box::new(Backup { root }), true);
+            let kept = capture(&sys, &[&disks], &[], &opts);
+            let said = sys.warnings();
+            assert_eq!(said.len(), usize::from(lost), "{said:?}");
+            assert!(said.iter().all(|w| w.starts_with("sdb3: ")), "{said:?}");
+            for h in &kept {
+                let file = t.p(h.get_str("written_to").unwrap());
+                assert_eq!(check_file(file.to_str().unwrap(), h), None);
+            }
+            let l = Obj::new().set("storage", Obj::new().set("luks_headers", kept));
+            let got: Vec<String> = crate::luksfetch::entries(&l.build())
+                .unwrap()
+                .iter()
+                .map(|e| format!("{} {}", e.device, e.file))
+                .collect();
+            assert_eq!(got, want);
+        }
     }
 
     /// A --luks-header-dir that is a link, or another user's directory:

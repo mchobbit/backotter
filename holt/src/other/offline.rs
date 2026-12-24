@@ -37,7 +37,8 @@ pub fn report(sys: &Sys, devs: &[String], generated: &str) -> Result<Value, Stri
     let mut evidence =
         vec!["read off the disks: their boot areas are kept byte for byte".to_string()];
     for dev in devs {
-        let src = FileSource::open(&sys.p(dev)).map_err(|e| format!("{dev}: {e}"))?;
+        flush_disk(sys, dev);
+        let src = FileSource::open_now(&sys.p(dev)).map_err(|e| format!("{dev}: {e}"))?;
         let name = dev.trim_start_matches("/dev/").to_string();
         let d = RawDisk {
             name: name.clone(),
@@ -262,6 +263,20 @@ pub fn report(sys: &Sys, devs: &[String], generated: &str) -> Result<Value, Stri
         .set("storage", storage)
         .set("boot", boot);
     Ok(with_warnings(sys, out))
+}
+
+/// Has the kernel write what the disk DEV's node and those of its partitions
+/// have yet to write (`Sys::flush`): the disk is read through its own node,
+/// past the page cache, for each of them has a cache of its own.
+fn flush_disk(sys: &Sys, dev: &str) {
+    let disk = crate::zimaos::kernel_name(sys, dev);
+    sys.flush(&format!("/dev/{disk}"));
+    let at = format!("/sys/class/block/{disk}");
+    for part in sys.list(&at) {
+        if sys.exists(&format!("{at}/{part}/partition")) {
+            sys.flush(&format!("/dev/{part}"));
+        }
+    }
 }
 
 /// Whether TABLE and FOUND are a Tiny Hat disk's: an MBR with its id and
@@ -555,13 +570,15 @@ mod tests {
     use crate::fatfs::testimg::{Geometry, Node, dir, fat, file};
     use crate::load::layout::Layout;
     use crate::parttable::build::{GptSpec, write_gpt};
-    use crate::sys::FakeRunner;
+    use crate::sys::{FakeRunner, Runner};
     use crate::testutil::Tree;
+    use std::cell::RefCell;
+    use std::rc::Rc;
 
-    /// The dump of a Sculpt disk laid out as its image is (a BIOS boot
-    /// partition, a 2.5 MiB FAT12 ESP holding ESP's nodes, GENODE* with
-    /// ext2), with MBR boot code or none.
-    fn sculpt(mbr: bool, esp: &[u8]) -> Value {
+    /// A Sculpt disk laid out as its image is (a BIOS boot partition, a
+    /// 2.5 MiB FAT12 ESP holding ESP's nodes, GENODE* with ext2), with MBR
+    /// boot code or none.
+    fn sculpt_disk(mbr: bool, esp: &[u8]) -> Vec<u8> {
         let mut img = vec![0u8; 8 << 20];
         let spec = GptSpec {
             disk_guid: "11111111-2222-3333-4444-555555555555",
@@ -599,10 +616,29 @@ mod tests {
         img[141 * 512..141 * 512 + esp.len()].copy_from_slice(esp);
         let ext = crate::probe::ext::sample::image(0, 2, 1, "GENODE");
         img[5552 * 512..5552 * 512 + ext.len()].copy_from_slice(&ext);
+        img
+    }
+
+    /// The dump of the disk IMG, commands run by R; with SHOWN, sysfs has it
+    /// and its three partitions.
+    fn dump_by(img: &[u8], shown: bool, r: impl FnOnce(&Tree) -> Box<dyn Runner>) -> Value {
         let t = Tree::new("offline");
-        t.file("/dev/vdb", &img);
-        let sys = Sys::new(t.root(), Box::new(FakeRunner::default()), true);
+        t.file("/dev/vdb", img);
+        for n in (1..=3).filter(|_| shown) {
+            t.file(
+                &format!("/sys/class/block/vdb/vdb{n}/partition"),
+                format!("{n}\n"),
+            )
+            .dir(&format!("/sys/class/block/vdb{n}"));
+        }
+        let sys = Sys::new(t.root(), r(&t), true);
         report(&sys, &["/dev/vdb".to_string()], "2026-12-03T00:00:00Z").unwrap()
+    }
+
+    /// The dump of `sculpt_disk`.
+    fn sculpt(mbr: bool, esp: &[u8]) -> Value {
+        let r = |_: &Tree| Box::new(FakeRunner::default()) as Box<dyn Runner>;
+        dump_by(&sculpt_disk(mbr, esp), false, r)
     }
 
     fn esp(nodes: &[Node]) -> Vec<u8> {
@@ -637,6 +673,59 @@ mod tests {
             .map(|b| b.as_str().unwrap().to_string())
             .collect();
         (mode, boots, l.boots())
+    }
+
+    /// The ESP was written to (grub.cfg changed, the UEFI loader added) and
+    /// the disk doesn't have that yet: the kernel writes it out when the
+    /// ESP's own node is flushed, so the disk is read only then.
+    #[test]
+    fn an_esp_just_written_to_is_read_as_it_is_now() {
+        struct Kernel {
+            disk: std::path::PathBuf,
+            now: Vec<u8>,
+            calls: Rc<RefCell<Vec<String>>>,
+        }
+        impl Runner for Kernel {
+            fn run(&self, prog: &str, args: &[&str]) -> Option<String> {
+                let call = format!("{prog} {}", args.join(" "));
+                if call == "blockdev --flushbufs /dev/vdb2" {
+                    std::fs::write(&self.disk, &self.now).unwrap();
+                }
+                self.calls.borrow_mut().push(call);
+                Some(String::new())
+            }
+        }
+        let grub = |cfg: &str| dir("boot", vec![dir("grub", vec![file("grub.cfg", cfg)])]);
+        let old = sculpt_disk(true, &esp(&[grub("set timeout=5")]));
+        let efi = dir("efi", vec![dir("boot", vec![file("bootx64.efi", "MZ")])]);
+        let now = sculpt_disk(true, &esp(&[grub("set timeout=9"), efi]));
+        let calls = Rc::new(RefCell::new(Vec::new()));
+        let v = dump_by(&old, true, |t| {
+            Box::new(Kernel {
+                disk: t.p("/dev/vdb"),
+                now: now.clone(),
+                calls: calls.clone(),
+            })
+        });
+        let r = |_: &Tree| Box::new(FakeRunner::default()) as Box<dyn Runner>;
+        assert_eq!(v.pretty(), dump_by(&now, false, r).pretty());
+        assert_ne!(v.pretty(), dump_by(&old, false, r).pretty());
+        assert_eq!(firmware(&v).1, ["bios", "uefi"]);
+        let node = |n: &str| format!("blockdev --flushbufs /dev/vdb{n}");
+        assert_eq!(*calls.borrow(), ["", "1", "2", "3"].map(node));
+
+        // Without blockdev the dump says what it may lack.
+        let v = dump_by(&old, true, |_| {
+            Box::new(FakeRunner::default().without("blockdev"))
+        });
+        let w = v.get_arr("warnings").unwrap();
+        let before = dump_by(&old, false, r);
+        assert!(
+            w[1..] == before.get_arr("warnings").unwrap()[..]
+                && w[0].as_str().is_some_and(|w| w
+                    .starts_with("blockdev isn't installed, so changes to the disks that weren't")),
+            "{w:?}"
+        );
     }
 
     /// What the disks boot with is read off them: Sculpt's image (GRUB in

@@ -12,11 +12,11 @@
       "where": "initramfs",
       "builder": "initramfs-tools",
       "native": null,
-      "us_fallback": true,
-      "why": "initramfs.conf KEYMAP=n (cryptroot)",
+      "us_fallback": false,
+      "why": "conf-hooks.d/cryptsetup KEYMAP=y (cryptroot)",
       "xkb": {
-        "layout": "us",
-        "variant": null
+        "layout": "de",
+        "variant": "nodeadkeys"
       }
     },
     "prompts": [
@@ -27,8 +27,8 @@
         "device": "vda2",
         "where": "initramfs",
         "xkb": {
-          "layout": "us",
-          "variant": null
+          "layout": "de",
+          "variant": "nodeadkeys"
         }
       }
     ],
@@ -46,7 +46,7 @@
       "variant": "nodeadkeys",
       "from": "xkb"
     },
-    "notes": ["the start-up prompt uses US: initramfs.conf KEYMAP=n (cryptroot)"]
+    "notes": []
   },
   "time": {
     "zone": "Europe/Berlin",

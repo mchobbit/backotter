@@ -413,6 +413,15 @@ fn secrets_in_every_form_are_scrubbed() {
             r#"{"a":"--password=x\"y z","b":1}"#.into(),
             format!(r#"{{"a":"--password={m} z","b":1}}"#),
         ),
+        // a shell's quotes in its quotes, and those in a JSON string
+        (
+            r"x 'nas,pass='\''my, pass'\'':a' y".into(),
+            format!(r"x 'nas,pass='\''{m}'\'':a' y"),
+        ),
+        (
+            r#"{"t":"x 'pass='\\''my \"pass\" '\\'':a' y"}"#.into(),
+            format!(r#"{{"t":"x 'pass='\\''{m}'\\'':a' y"}}"#),
+        ),
         // KEY: VALUE
         ("password: hunter2\n".into(), format!("password: {m}\n")),
         (

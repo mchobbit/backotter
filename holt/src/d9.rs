@@ -485,6 +485,12 @@ const DEV_UNITS: &[(&str, DevUnit)] = &[
     }),
     ("fatfs", |s, _| fat_walk(s)),
     ("mdsb", mdsb),
+    ("md::state", |s, _| {
+        probe::md::state(s).map(|x| format!("{x:?}"))
+    }),
+    ("f2fs::checkpoints", |s, _| {
+        probe::f2fs::checkpoints(s).map(|x| format!("{x:?}"))
+    }),
 ];
 
 /// What a byte-string sample is, and so which parser reads it.

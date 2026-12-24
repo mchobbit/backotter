@@ -22,6 +22,8 @@
 # written: there, against RESCUE_BUILD/SHA256SUMS when that has its line, and
 # its header test passed (build-holt.sh's PLATFORM/bko-rescue.abi.txt beside
 # it says "abi: ok" and no "abi: FAIL"; build-holt.sh exits 3 otherwise).
+# Each copy must be the binary that was checked before it is renamed into place:
+# a build can land in RESCUE_BUILD while this one waits for another refresh.
 # COMMIT goes before the new binary lands and comes back after it: a refresh
 # cut short leaves no COMMIT, and the image round's check (img_round.py's
 # rescue_check: holt-bin/P/COMMIT must be rescue-bin/P/COMMIT or an ancestor
@@ -83,15 +85,16 @@ if [[ $real == yes && -d $I ]]; then   # (C10: a round's lock, shared and held t
     exec {rl}>>"$I/.round.lock" || die "can't open $I/.round.lock"
     flock -n -s "$rl" || die "image round $(head -n 1 "$I/.round.lock" 2>/dev/null | cut -c1-120) holds this host ($I/.round.lock): wait for it to end, or stop it"
 fi
+declare -A sum=()   # each source's, as checked
 for p; do
     [[ " $ALL " == *" $p "* ]] || die "PLATFORM: one of $ALL, not '$p'"
     f=$SRC/$p/bko-rescue
     [[ -f $f ]] || die "no $f"
+    got=$(sha256sum "$f" | cut -d' ' -f1)
+    [[ $got =~ ^[0-9a-f]{64}$ ]] || die "can't read $f"
+    sum[$p]=$got
     want=$(awk -v f="$p/bko-rescue" '{ n = $2; sub(/^\*/, "", n) } n == f { print $1; exit }' "$SRC/SHA256SUMS" 2>/dev/null)
-    if [[ -n $want ]]; then
-        got=$(sha256sum "$f" | cut -d' ' -f1)
-        [[ $got == "$want" ]] || die "$f is ${got:0:12}, its SHA256SUMS says ${want:0:12}"
-    fi
+    [[ -z $want || $got == "$want" ]] || die "$f is ${got:0:12}, its SHA256SUMS says ${want:0:12}"
     a=$f.abi.txt
     [[ -f $a ]] || die "no $a: its header test's output (build-holt.sh HOLT_CRATE=rescue writes it beside the binary)"
     if grep -q '^abi: FAIL' "$a" || ! grep -q '^abi: ok' "$a"; then
@@ -118,11 +121,11 @@ elif [[ $prod == yes ]]; then
     echo "gate:rescue: PASS for ${COMMIT:0:7}'s bko-rescue, row ${BASH_REMATCH[1]}"
     # Each build is of those sources, by what build-holt.sh recorded beside it.
     for p; do
-        f=$SRC/$p/bko-rescue is="" sum=""
+        f=$SRC/$p/bko-rescue is="" of=""
         again="build it from that commit's (git archive $COMMIT rescue holt/src/json.rs, unpacked into an empty HOLT_SRC, then HOLT_CRATE=rescue build-holt.sh --reserved RUN $p: docs/design/rescue-tui.md, \"The first image round after this\", step 4) and run this again"
         [[ -f $f.code ]] || die "no $f.code, so nothing says that $f is from ${COMMIT:0:7}'s sources: $again"
-        read -r is sum <"$f.code"
-        [[ $sum == "$(sha256sum "$f" | cut -d' ' -f1)" ]] || die "$f.code is another binary's than $f, so nothing says that this one is from ${COMMIT:0:7}'s sources: $again"
+        read -r is of <"$f.code"
+        [[ $of == "${sum[$p]}" ]] || die "$f.code is another binary's than $f, so nothing says that this one is from ${COMMIT:0:7}'s sources: $again"
         [[ $is == "$code" ]] || die "$f was built from other sources than ${COMMIT:0:7}'s (digest ${is:0:12}, not ${code:0:12}): $again"
     done
     echo "built from ${COMMIT:0:7}'s sources, ${code:0:12}: $*"
@@ -135,6 +138,8 @@ ex=0
 for p; do
     d=$DST/$p
     if mkdir -p "$d" && cp "$SRC/$p/bko-rescue" "$d/.bko-rescue.tmp.$$" && chmod 755 "$d/.bko-rescue.tmp.$$" &&
+       { [[ $(sha256sum "$d/.bko-rescue.tmp.$$" | cut -d' ' -f1) == "${sum[$p]}" ]] ||
+         { echo "img-refresh-rescue: $SRC/$p/bko-rescue isn't the build that was checked any more: run this again" >&2; false; }; } &&
        echo "$COMMIT" >"$d/.COMMIT.tmp.$$" && rm -f "$d/COMMIT" &&
        mv -f "$d/.bko-rescue.tmp.$$" "$d/bko-rescue" && mv -f "$d/.COMMIT.tmp.$$" "$d/COMMIT"; then
         echo "$p: bko-rescue $(sha256sum "$d/bko-rescue" | cut -c1-12), commit ${COMMIT:0:7}"

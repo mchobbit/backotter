@@ -851,6 +851,28 @@ class RefreshAsks(unittest.TestCase):
         self.assertEqual(r.returncode, 0, r.stderr)
         self.assertIn("built from ccccccc's sources, eeeeeeeeeeee: linux", r.stdout)
 
+    def test_a_build_that_lands_after_the_checks_isnt_taken(self):
+        """While this refresh waits for another's lock: with a record as good as the one before it."""
+        flock, late = shutil.which("flock") or "true", os.path.join(self.d, "late")
+        world.write(self.bin, "flock", f"""#!/bin/sh
+[ "$1" != -w ] || [ ! -d "{late}" ] || cp "{late}"/bko-rescue* "{self.src}/linux/"
+exec {flock} "$@"
+""", 0o755)
+        self.assertEqual(self.run_it(RESCUE_PASS=self.PASS).returncode, 0)
+        d = os.path.join(self.prod, "rescue-bin")
+        was = {f: tg.read_file(os.path.join(d, f)) for f in ("linux/bko-rescue", "linux/COMMIT", "SHA256SUMS")}
+        other = "another commit's\n"
+        world.write(late, "bko-rescue", other, 0o755)
+        world.write(late, "bko-rescue.code", f"{'a' * 64} {keys.sha256_hex(other)}\n")
+        for env in ({"RESCUE_PASS": self.PASS}, {"RESCUE_UNTESTED": "1"}):
+            world.write(self.src, "linux/bko-rescue", "a newer build\n", 0o755)
+            self.record(self.CODE, "a newer build\n")
+            r = self.run_it(**env)
+            self.assertEqual(r.returncode, 1, r.stdout + r.stderr)
+            self.assertIn("linux/bko-rescue isn't the build that was checked any more: run this again", r.stderr)
+            self.assertEqual({f: tg.read_file(os.path.join(d, f)) for f in was}, was)       # (the set is as it was)
+            self.assertEqual(sorted(os.listdir(os.path.join(d, "linux"))), ["COMMIT", "bko-rescue"])
+
     def test_the_override_is_said(self):
         for v in ("", "0", "yes"):
             self.refused(self.run_it(RESCUE_UNTESTED=v), "no gate:rescue PASS")

@@ -2157,8 +2157,9 @@ listed in the test (`machine.dmi`, `os.secure_boot`,
   has no question for: a volume or a disk with nothing recognised on it,
   which has no name to be left out by (it has no `partition_table`
   there), a destroyed pool, one with the name of an imported one, and the
-  datasets and ZFS volumes that are only said (Run step 4), but for a
-  dataset with nothing in it; and all that the runs of a setup from before
+  datasets and ZFS volumes that are only said (Run step 4), also one that
+  references so little that it may be empty (no size tells: the question
+  only says so); and all that the runs of a setup from before
   `asked_all` only say.  The mark of a BitLocker volume, which the dump
   doesn't recognise, is `{"type": "BitLocker", "uuid": ...}`, with the
   volume's GUID: load knows it again by that.  A disk with something left

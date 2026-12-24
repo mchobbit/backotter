@@ -2386,9 +2386,10 @@ pub(crate) mod tests {
     /// QA 22: what setup doesn't ask about of a pool, as it can't be mounted
     /// by itself, every run says, and the restore asks before it erases it: a
     /// dataset nothing mounts, with no mount point of its own (one with next
-    /// to nothing in it is said only when it is `mountpoint=legacy`, and one
-    /// with nothing not asked about), and a volume with no device.  Not one
-    /// that the dump has a way to mount, or that is of a pool elsewhere.
+    /// to nothing in it is said only when it is `mountpoint=legacy`: 96 KiB
+    /// may be one without files, or one whose files are in its snapshots), and
+    /// a volume with no device.  Not one that the dump has a way to mount, or
+    /// that is of a pool elsewhere.
     #[test]
     fn what_is_only_said_of_a_pool() {
         let base = corpus("void-zbm-enc");
@@ -2456,7 +2457,13 @@ pub(crate) mod tests {
             left_out
                 .filter_map(|d| d.get_str("name"))
                 .collect::<Vec<_>>(),
-            ["zroot/b", "zroot/off", "zroot/received", "zroot/shut"]
+            [
+                "zroot/a",
+                "zroot/b",
+                "zroot/off",
+                "zroot/received",
+                "zroot/shut"
+            ]
         );
         // (Where udev says of no device which volume it is.)
         let links = l.at_mut(&["storage", "disks", "1"]).unwrap();

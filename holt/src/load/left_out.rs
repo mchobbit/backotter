@@ -28,6 +28,7 @@ use crate::bytes::{ByteSource, FileSource, OffsetSource, is_zero};
 use crate::json::Value;
 use crate::parttable::{MbrPart, NOTHING_TO_BACK_UP, Table};
 use crate::probe::Content;
+use crate::report::human;
 use crate::sys::Sys;
 use std::collections::BTreeSet;
 
@@ -605,11 +606,11 @@ impl<'a> Source<'a> {
         let file = fstab.and_then(|e| e.get_str("file"));
         let line = file.map_or(String::new(), |f| format!(" ({f} in fstab)"));
         let datasets = self.layout.arr(&["storage", "zfs", "tools", "datasets"]);
-        let its = |d: &&Value| dataset && d.get_str("name") == Some(&t.all[0]);
-        let at = datasets
-            .iter()
-            .find(its)
-            .and_then(|d| d.get_str("mountpoint"));
+        let set = |name: &str| {
+            let mut its = datasets.iter().filter(|_| dataset);
+            its.find(|d| d.get_str("name") == Some(name))
+        };
+        let at = set(&t.all[0]).and_then(|d| d.get_str("mountpoint"));
         // (An old boot environment's `/` isn't the restored system's.)
         let mount = file.or(at.filter(|at| at.starts_with('/') && at.len() > 1));
         let its = what(t.held);
@@ -631,7 +632,14 @@ impl<'a> Source<'a> {
             }
             _ => format!("its {its}{line} is {places} right now"),
         };
-        let mut all = list(t.all.iter().take(NAMED).cloned());
+        // (How much one with no file in it references depends on its pool.)
+        let sized = |name: &String| {
+            let n = set(name)?.get_u64("referenced")?;
+            let maybe = if n > 1 << 20 { "" } else { ": maybe empty" };
+            Some(format!("{name} ({}{maybe})", human(n)))
+        };
+        let first = t.all.iter().take(NAMED);
+        let mut all = list(first.map(|x| sized(x).unwrap_or_else(|| x.clone())));
         if t.all.len() > NAMED {
             all = format!("{all} and {} more", t.all.len() - NAMED);
         }

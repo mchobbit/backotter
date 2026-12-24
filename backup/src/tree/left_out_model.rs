@@ -244,8 +244,8 @@ enum Set {
     Noauto,
     /// `mountpoint=legacy`, with a file: every run says so.
     Legacy,
-    /// `mountpoint=legacy`, with nothing in it.
-    Empty,
+    /// The same, with as much in it as one without files may have.
+    Small,
 }
 
 /// What a place holds, by its number.
@@ -1002,7 +1002,7 @@ impl Open {
                     Set::Mounted => (format!("/{ds}"), "on", "yes", 9_000_000),
                     Set::Noauto => (format!("/{ds}"), "noauto", "no", 9_000_000),
                     Set::Legacy => ("legacy".into(), "on", "no", 106_496),
-                    Set::Empty => ("legacy".into(), "on", "no", 98304),
+                    Set::Small => ("legacy".into(), "on", "no", 98304),
                 };
                 _ = writeln!(
                     list,
@@ -1111,7 +1111,7 @@ impl Maker {
                         Set::Mounted,
                         Set::Noauto,
                         Set::Legacy,
-                        Set::Empty,
+                        Set::Small,
                     ])
                 };
                 Thing::Pool {
@@ -1686,9 +1686,7 @@ fn lost(m: &Machine, thing: &Thing, within: bool) -> (Vec<u32>, bool) {
         Thing::Group { volumes, .. } => all(&volumes.iter().map(|(_, x)| x).collect::<Vec<_>>()),
         Thing::Half { .. } => all(&[&m.mirror.as_ref().unwrap().holds]),
         Thing::Pool { id, sets, volume } => {
-            let sets = (0..)
-                .zip(sets)
-                .filter(|(_, s)| matches!(s, Set::Noauto | Set::Legacy));
+            let sets = (0..).zip(sets).filter(|(_, s)| **s != Set::Mounted);
             let ids = sets.map(|(n, _)| id * 1000 + n).collect();
             let (more, closed) = all(&volume.iter().map(|x| &**x).collect::<Vec<_>>());
             ([ids, more].concat(), closed)
@@ -1884,7 +1882,7 @@ impl Backup<'_> {
                     let on = volume.as_deref();
                     let its = |x: &Thing| lost(m, x, true).0.contains(&id);
                     let under = id / 1000 == *pool || on.is_some_and(its);
-                    if under && matches!(sets[0], Set::Noauto | Set::Legacy) {
+                    if under && sets[0] != Set::Mounted {
                         Some(dataset(*pool, 0))
                     } else {
                         within(m, on?, id)
@@ -1969,6 +1967,8 @@ impl Backup<'_> {
             };
             let all = x.text.split(from).nth(1).and_then(|t| t.split(to).next());
             let all = all.unwrap_or_default().split(", ").chain([dev]);
+            // (A dataset's with its size.)
+            let all = all.filter_map(|d| d.split(" (").next());
             let called = |d: &str| {
                 let called = self.open.called.get(d).filter(|_| code != "only_copy");
                 called.map_or(d, |c| c).to_string()

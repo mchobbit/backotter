@@ -951,13 +951,20 @@ fn what_setup_left_out_in_a_pool_is_asked_about_at_once() {
     let mut sets = vec!["tank/vm".to_string(), "tank/a".into(), "tank/a/under".into()];
     sets.extend((0..6).map(|n| format!("tank/docker/{n}")));
     for (name, ty) in sets.iter().zip(std::iter::once("volume").chain(std::iter::repeat("filesystem"))) {
-        let set = format!(r#"{{"name": "{name}", "type": "{ty}", "mounted": "no", "left_out": true}}"#);
+        let size = match &**name {
+            "tank/a" => 98_304,
+            "tank/docker/0" => 5 << 20,
+            _ => 0,
+        };
+        let size = Some(size).filter(|n| *n > 0).map_or("null".into(), |n: u64| n.to_string());
+        let set = format!(r#"{{"name": "{name}", "type": "{ty}", "mounted": "no", "referenced": {size}, "left_out": true}}"#);
         over_sdk1(&mut v, &["storage", "zfs", "tools", "datasets"], &set);
     }
     let here = rescue_of(&src, "rescue-left-out-in-a-pool", &img);
     let p = only_copy(&v, &here, &[]);
     assert_eq!(p.len(), 1, "{p:?}");
-    let all = "tank/vm, tank/a, tank/docker/0, tank/docker/1, tank/docker/2 and 3 more";
+    // (One without files has that much, or one with a few.)
+    let all = "tank/vm, tank/a (96 KiB: maybe empty), tank/docker/0 (5 MiB), tank/docker/1, tank/docker/2 and 3 more";
     for says in ["tank/vm: the ZFS pool ", &format!(" and bring {all} back EMPTY; "), "--accept-empty tank/vm "] {
         assert!(p[0].text.contains(says), "{says:?}: {}", p[0].text);
     }

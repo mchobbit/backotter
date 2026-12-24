@@ -1229,17 +1229,6 @@ pub fn target(devs: &[Dev], setup: &Setup<'_>, r: &mut Refusals) {
     }
 }
 
-/// What a dataset holds, by the bytes that it references.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub enum Holds {
-    /// As much as a new one does.
-    Nothing,
-    /// No more than one without files may.
-    Little,
-    /// More than that (load's `unmounted_note`).
-    Files,
-}
-
 /// One dataset of the layout, as coverage needs it.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Dataset {
@@ -1249,7 +1238,8 @@ pub struct Dataset {
     pub mounted: bool,
     /// Its key isn't loaded (`keystatus` `unavailable`).
     pub locked: bool,
-    pub holds: Holds,
+    /// It holds more than one with no files does (load's `unmounted_note`).
+    pub files: bool,
 }
 
 impl Dataset {
@@ -1260,8 +1250,7 @@ impl Dataset {
     /// from elsewhere; without files, as a rule the parent of others.
     fn unplaced(&self) -> Option<&'static str> {
         let legacy = self.mountpoint == "legacy" && self.canmount != "off";
-        let files = self.holds == Holds::Files;
-        if self.mounted || !legacy && !files || legacy && self.locked {
+        if self.mounted || !legacy && !self.files || legacy && self.locked {
             return None;
         }
         match self.mountpoint.as_str() {
@@ -1271,10 +1260,6 @@ impl Dataset {
         }
     }
 }
-
-/// What a new dataset references, on 512-byte and on 4-KiB sectors; twice as
-/// much with encryption.
-const NEW: [u64; 2] = [24_576, 98_304];
 
 /// The filesystem datasets of the recorded disks' pools.
 pub fn datasets(layout: &Value) -> Vec<Dataset> {
@@ -1288,18 +1273,12 @@ pub fn datasets(layout: &Value) -> Vec<Dataset> {
             if !pools.contains(pool_of(&name)) {
                 return None;
             }
-            let encrypted = !matches!(d.get_str("encryption"), None | Some("off" | "-"));
-            let holds = match d.get("referenced").and_then(Value::as_u64) {
-                Some(n) if n > 1 << 20 => Holds::Files,
-                Some(n) if NEW.map(|x| x << u32::from(encrypted)).contains(&n) => Holds::Nothing,
-                _ => Holds::Little,
-            };
             Some(Dataset {
                 mountpoint: d.get_str("mountpoint").unwrap_or("none").to_string(),
                 canmount: d.get_str("canmount").unwrap_or("on").to_string(),
                 mounted: d.get_str("mounted") == Some("yes"),
                 locked: d.get_str("keystatus") == Some("unavailable"),
-                holds,
+                files: d.get("referenced").and_then(Value::as_u64) > Some(1 << 20),
                 name,
             })
         })
@@ -1327,13 +1306,12 @@ pub fn shut_volumes(layout: &Value, devs: &[Dev]) -> Vec<String> {
 }
 
 /// The datasets of LAYOUT, whose devices are DEVS, that no backup has and
-/// setup doesn't ask about, only said by every run (`zfs`): but for those
-/// with nothing in them.
+/// setup doesn't ask about, only said by every run (`zfs`).
 pub(super) fn only_said(layout: &Value, devs: &[Dev]) -> BTreeSet<String> {
     let sources = layout.arr_at(&["storage", "backup_sources"]);
     let read = |n: &str| sources.iter().any(|s| s.get_str("source") == Some(n));
     let sets = datasets(layout).into_iter();
-    sets.filter(|d| d.unplaced().is_some() && d.holds != Holds::Nothing && !read(&d.name))
+    sets.filter(|d| d.unplaced().is_some() && !read(&d.name))
         .map(|d| d.name)
         .chain(shut_volumes(layout, devs))
         .collect()
@@ -1842,40 +1820,12 @@ mod tests {
             canmount: canmount.into(),
             mounted,
             locked,
-            holds: Holds::Little,
+            files: false,
         }
     }
 
     fn files(d: Dataset) -> Dataset {
-        let holds = Holds::Files;
-        Dataset { holds, ..d }
-    }
-
-    /// QA 22: what a dataset with no files references on real pools: 96 KiB
-    /// on 4-KiB sectors, 24 KiB on 512-byte ones, twice as much with
-    /// encryption.  Three small files made that 124 and 26.5 KiB.
-    #[test]
-    fn a_dataset_with_no_files() {
-        for (referenced, encryption, empty) in [
-            (98_304, "off", true),
-            (24_576, "off", true),
-            (196_608, "aes-256-gcm", true),
-            (49_152, "aes-256-gcm", true),
-            (196_608, "off", false),
-            (98_304, "aes-256-gcm", false),
-            (126_976, "off", false),
-            (27_136, "off", false),
-        ] {
-            let mut l = crate::tree::tests::corpus("void-zbm-enc");
-            let set = format!(
-                r#"[{{"name": "zroot/x", "type": "filesystem", "mountpoint": "legacy", "canmount": "on",
-                    "mounted": "no", "referenced": {referenced}, "encryption": "{encryption}"}}]"#
-            );
-            let zfs = l.at_mut(&["storage", "zfs", "tools"]).unwrap();
-            zfs.put("datasets", json(&set).unwrap());
-            let holds = datasets(&l)[0].holds;
-            assert_eq!(holds == Holds::Nothing, empty, "{referenced} {encryption}");
-        }
+        Dataset { files: true, ..d }
     }
 
     #[test]

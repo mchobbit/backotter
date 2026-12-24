@@ -493,24 +493,25 @@ Where it departs from the plan:
   (`source/logged.rs`); in LVM each of them does; and an XFS and a btrfs
   count what was written.  A disk that is a spare, still being rebuilt or
   not reached yet by a sync from the first one, or that lists bad blocks,
-  is never the one: the refusal says so, and names the other if nothing
-  tells against that.  Either will do, if the machine runs on the array,
-  where events, lists, times and counts are the same and no sync is left to
-  do.  Else (LUKS, a clock that was set back, RAID given up, a power cut)
-  it can't be told: back up from the disk that the machine runs on now.
-  Each of these also names the running system as another way.  (By
-  reckoning, 15 ms to get to a place and 7 to read a MiB, a hard disk with
-  100 logical volumes takes no more than some eight seconds to tell.)
+  is never the one: the refusal says so, and names the other, unless
+  something tells that it is the older one, or nothing that they have in
+  common tells.  Either will do, if the machine runs on the array, where
+  events, lists, times and counts are the same and no sync is left to do.
+  Else (nothing but LUKS in common, a clock that was set back, RAID given
+  up, a power cut) it can't be told: back up from the disk that the machine
+  runs on now.  Each of these also names the running system as another way.
+  (By reckoning, 15 ms to get to a place and 7 to read a MiB, a hard disk
+  with 100 logical volumes takes no more than some eight seconds to tell.)
 - One of its disks alone is opened as the disk it looks like.  So is any
   that an older array left its superblock on (`parted mklabel` leaves a
   0.90 one): by itself no disk tells which it is.  A note names the array
   and when the superblock was last written, and says that if the machine
   does run on that array, the backup is of one half, maybe an old one,
-  which load restores as a plain disk; that the disk is a spare, an
-  unfinished copy (with metadata 0.90 a spare may be one) or one with bad
-  blocks; and that the array went on without it, if another disk that is
-  opened says that.  Two such disks with nothing in common, so with uses of
-  their own, aren't refused for it.
+  which load restores as a plain disk.  It adds what else is known: that the
+  disk is a spare, an unfinished copy (with metadata 0.90 a spare may be
+  one) or one with bad blocks, and that the array went on without it, if
+  another disk that is opened says so.  Two such disks with nothing in
+  common, so with uses of their own, aren't refused for it.
 - An array that ran and was stopped leaves its disks without partitions.
   One of them alone is refused until its table is read again
   (`partitions_unread`, which says how).  Where the installed system's

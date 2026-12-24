@@ -164,6 +164,38 @@ impl Table {
         });
     }
 
+    /// What `mount --move` makes of it, with all that is mounted below AT.
+    fn shift(&mut self, at: &str, to: &str) {
+        let (id, under) = (self.top(at).id, self.top(to).id);
+        let mut all = vec![id];
+        // (What was mounted on one that was moved there may come before it.)
+        while let Some(m) = self.0.iter().find(|m| {
+            let is_in = |id: u32| all.contains(&id);
+            is_in(m.parent) && !is_in(m.id)
+        }) {
+            all.push(m.id);
+        }
+        if self.top(at).at != at || all.contains(&under) || all.contains(&22) {
+            return;
+        }
+        for m in self.0.iter_mut().filter(|m| all.contains(&m.id)) {
+            m.at = join(to, from(&m.at, at));
+            if m.id == id {
+                m.parent = under;
+            }
+        }
+    }
+
+    /// Whether each was mounted where it is, one after the other: none was moved.
+    fn is_in_order(&self) -> bool {
+        let mut out = Self::new();
+        for m in &self.0[1..] {
+            out.mount(m.files.clone(), &m.at);
+        }
+        let parents = |t: &Self| t.0.iter().map(|m| m.parent).collect::<Vec<u32>>();
+        parents(&out) == parents(self)
+    }
+
     /// Its mounts but the root's, as /proc/self/mountinfo has them.
     fn mountinfo(&self) -> String {
         let mut out = String::new();
@@ -245,7 +277,7 @@ fn lines(any: &mut Random, places: &[&'static str]) -> Vec<Line> {
 }
 
 /// A system's fstab, and its mounts: it has mounted most of those lines, and its
-/// user has mounted and bound more.
+/// user has mounted, bound and moved more.
 fn state(any: &mut Random) -> (Vec<Line>, Table) {
     let few = match any.below(10) {
         0 | 1 => &PLACES[..],
@@ -261,14 +293,18 @@ fn state(any: &mut Random) -> (Vec<Line>, Table) {
     }
     for _ in 0..=any.below(5) {
         let (at, to) = (any.of(few), any.of(few));
-        if any.below(7) < 5 {
-            let fs = any.of(&['k', 'l', 'm', 'k', 'l', 'm', 't', 'n', 'b', 'b']);
-            let dir = any.of(&["/", "/", "/@a", "/@b", "/@a/in", "/@h"]);
-            let dir = if fs == 'b' { dir } else { "/" };
-            table.mount((fs, dir.into()), at);
-        } else {
-            let at = join(at, any.of(&["", "", "sub"]));
-            table.mount(table.top(&at).files_at(&at), to);
+        match any.below(8) {
+            0..=4 => {
+                let fs = any.of(&['k', 'l', 'm', 'k', 'l', 'm', 't', 'n', 'b', 'b']);
+                let dir = any.of(&["/", "/", "/@a", "/@b", "/@a/in", "/@h"]);
+                let dir = if fs == 'b' { dir } else { "/" };
+                table.mount((fs, dir.into()), at);
+            }
+            5 | 6 => {
+                let at = join(at, any.of(&["", "", "sub"]));
+                table.mount(table.top(&at).files_at(&at), to);
+            }
+            _ => table.shift(at, to),
         }
     }
     (lines, table)
@@ -284,8 +320,8 @@ pub(super) fn machine() -> Tree {
     t
 }
 
-/// The btrfs's subvolumes, asked for wherever it may be mounted.
-fn subvolumes() -> FakeRunner {
+/// The btrfs's subvolumes, asked for wherever WAS shows it.
+fn subvolumes(was: &Table) -> FakeRunner {
     let mut list = String::new();
     for (i, p) in SUBVOLUMES.iter().enumerate() {
         let (parent, path) = match p.rsplit_once('/') {
@@ -298,8 +334,9 @@ fn subvolumes() -> FakeRunner {
             "ID {id} gen 99 parent {parent} top level {parent} parent_uuid - uuid 6c8a1b2c-0000-4000-8000-00000000000{i} path {path}"
         );
     }
-    let places = PLACES.iter().chain(&BOOTS).flat_map(|p| down(p));
-    let places: BTreeSet<&str> = places.collect();
+    let places: BTreeSet<&str> = was.0.iter().map(|m| m.at.as_str()).collect();
+    let mut places: Vec<&str> = places.into_iter().collect();
+    places.retain(|p| was.top(p).files.0 == 'b');
     places.into_iter().fold(FakeRunner::default(), |r, p| {
         r.with(&format!("btrfs subvolume list -a -p -u -q {p}"), &list)
     })
@@ -725,7 +762,7 @@ fn dump_of(t: &Tree, fstab: &str, was: &Table) -> Value {
         "/proc/self/mountinfo",
         mounts.to_string() + &was.mountinfo(),
     );
-    dump(t, subvolumes(), &[])
+    dump(t, subvolumes(was), &[])
 }
 
 /// What to say of a state that has FAULTS.
@@ -737,6 +774,34 @@ fn shown(i: usize, faults: &[String], fstab: &str, was: &Table, b: &Built) -> St
         "state {i}: {faults:#?}\n{fstab}{table}{globs:?}\n{mounts:#?}\n{:#?}",
         b.notes
     )
+}
+
+/// `mount --move` puts one over what was mounted at that place later.  It is
+/// what was seen there, so that it has its own files back from there if fstab's
+/// place for it was hidden; the other is in no backup.  So it is where one of
+/// its directories was under that other.
+#[test]
+fn one_that_was_moved_over_another_is_what_was_seen_there() {
+    let t = machine();
+    let fstab = fstab_line(0x66, "/srv");
+    for (under, disk) in [
+        (&[('m', "/")][..], "sdm1"),
+        (&[('b', "/@a")], "sdn1"),
+        (&[('k', "/sub"), ('b', "/@a")], "sdn1"),
+    ] {
+        let mut was = Table::new();
+        for (fs, at) in [('k', "/srv"), ('l', "/srv"), ('k', "/mnt/y")] {
+            was.mount((fs, "/".to_string()), at);
+        }
+        for (fs, dir) in under {
+            was.mount((*fs, dir.to_string()), "/mnt/x");
+        }
+        was.shift("/mnt/y", "/mnt/x");
+        let b = planned(&dump_of(&t, &fstab, &was));
+        assert_eq!(places(&b)[1..], ["sds1 /srv", "sdr1 /mnt/x"], "{disk}");
+        assert_eq!(whats(&hidden_notes(&b)), [("covered", disk)]);
+        assert!(last_notes(&b).is_empty(), "{:#?}", b.notes);
+    }
 }
 
 /// Over random layouts: no filesystem ends up without files that the backup has
@@ -758,9 +823,9 @@ fn no_file_goes_elsewhere_in_silence() {
         assert!(faults.is_empty(), "{}", shown(i, &faults, &fstab, &was, &b));
         let is_astray = |n: &String| n.contains(" is made anew, but what the backup has of it ");
         warned += usize::from(b.notes.iter().any(is_astray));
-        // An older dump leaves some of that open (and shows no memory filesystem):
-        // what the last look says of the rest is so.
-        if i % 5 == 0 && was.0.iter().all(|m| m.files.0 != 't') {
+        // An older dump leaves some of that open, and shows no memory filesystem,
+        // nor that one was moved.  What the last look says of the rest is so.
+        if i % 5 == 0 && was.is_in_order() && was.0.iter().all(|m| m.files.0 != 't') {
             let v = unrecorded(&v);
             let b = planned_with(&v, &["--repo", "/r"]);
             let (last, mut faults) = (last_notes(&b), Case::new(&lines, &was, &v, &b).untrue());

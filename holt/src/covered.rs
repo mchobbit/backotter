@@ -971,8 +971,9 @@ fn disks_of(all: &[BlockDev], name: &str) -> Vec<String> {
 /// it, in the entries of its mounts, also where its files are read at another
 /// place: load restores it from there.  Of two mounts at one place each entry
 /// has it, null for one that is seen, so that load needn't guess which was on
-/// top.  MOUNTS are those of `storage.mounts`, in its order, of ALL the
-/// system's.  None for what the dump is refused for (OWN).
+/// top; and so has one that load would take for hidden without it.  MOUNTS are
+/// those of `storage.mounts`, in its order, of ALL the system's.  None for what
+/// the dump is refused for (OWN).
 pub(crate) fn warn(
     sys: &Sys,
     all: &[Mount],
@@ -997,6 +998,13 @@ pub(crate) fn warn(
             None if shared => record.push((i, Value::Null)),
             _ => {}
         }
+    }
+    // (Where nothing is recorded, load goes by the order of the mounts, and by
+    // their sizes.  The backup sources that it takes for hidden were seen:
+    // `mount --move` brought one there, or only the rescue stick's /run hid it.)
+    if record.is_empty() {
+        let seen = crate::load::elsewhere::taken_for_hidden(v).into_iter();
+        record.extend(seen.map(|i| (i, Value::Null)));
     }
     if let Some(Value::Arr(entries)) = v.at_mut(&["storage", "mounts"]) {
         for (i, by) in record {

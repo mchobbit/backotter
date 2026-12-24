@@ -20,7 +20,8 @@
 //! of its files (`covered_by`'s `seen`: `all`).  A dump made before that was
 //! recorded has two mounts at one place in their order; one below a covered
 //! directory, or under a memory filesystem, is told by the order and by the
-//! sizes (`guess`).
+//! sizes (`guess`).  Of one that this would take for hidden, but that wasn't, as
+//! `mount --move` had brought it there, a new dump says so.
 //!
 //! Where the boot stage needs what fstab has at the hidden place (`stays`:
 //! /boot, an ESP, /usr), that is mounted there all the same, and where it was
@@ -200,6 +201,7 @@ pub(crate) fn settle(layout: &Layout, hidden: &mut Hidden) -> Option<(Layout, Ve
     let mut to = without(&v, |i| gone.contains(&i));
     for m in &mut moved {
         m.there = put_right(&mut to, &bare, &seen, m);
+        put_on_top(&mut to, m);
     }
     skip_lines(&mut to, &moved);
     *hidden = hidden.again(&to);
@@ -310,10 +312,21 @@ fn seen_elsewhere(v: &Value, hidden: &Hidden) -> Vec<Found> {
     out
 }
 
+/// The places in the `storage.mounts` of dump V of those that it records as
+/// hidden, or that load takes for that where it records none.
+pub(crate) fn taken_for_hidden(v: &Value) -> Vec<usize> {
+    let hidden = Hidden::of(v);
+    let mut all: Vec<usize> = hidden.found.iter().map(|(i, _)| *i).collect();
+    if settles(v) {
+        all.extend(guess(v, &hidden).into_iter().map(|f| f.mount));
+    }
+    all
+}
+
 /// The mounts of V that were hidden (HIDDEN has the others) though it doesn't
 /// say so, being made before it was recorded of one whose filesystem was read
 /// at another place too: those `in_doubt`, of a filesystem with another mount
-/// that isn't.
+/// that isn't.  (A new one records of those that they weren't, `covered::warn`.)
 fn guess(v: &Value, hidden: &Hidden) -> Vec<Found> {
     let entries = v.arr_at(&["storage", "mounts"]);
     let sources = v.arr_at(&["storage", "backup_sources"]);
@@ -515,6 +528,34 @@ fn put_right(to: &mut Value, bare: &Value, seen: &Hidden, m: &Moved) -> There {
         Some(c) if listed(c) => There::Mounts,
         _ if is_claim => There::Nothing,
         _ => There::Foreign,
+    }
+}
+
+/// Makes the mount by which M was read the last of those at its place in TO,
+/// load's copy of the dump: load takes that for the one on top, but
+/// `mount --move` puts one over what was mounted later.  Nor does that claim the
+/// place any more (`covered::put_back`).
+fn put_on_top(to: &mut Value, m: &Moved) {
+    for at in &m.read {
+        if let Some(Value::Arr(all)) = to.at_mut(&["storage", "mounts"]) {
+            let is_seen = |x: &Value| {
+                x.get("covered_by").is_none_or(Value::is_null)
+                    && covered::identity(x) == covered::identity(&m.entry)
+            };
+            let one = all.iter().rposition(|x| target(x) == at && is_seen(x));
+            let last = all.iter().rposition(|x| target(x) == at);
+            if let (Some(one), Some(last)) = (one, last) {
+                all[one..=last].rotate_left(1);
+            }
+        }
+        if let Some(Value::Arr(sources)) = to.at_mut(&["storage", "backup_sources"]) {
+            let its = |s: &&mut Value| s.get_str("path").map(trim) == Some(at);
+            for s in sources.iter_mut().filter(its) {
+                if let Some(own) = s.get(covered::INSTEAD).filter(|x| !x.is_null()) {
+                    *s = own.clone();
+                }
+            }
+        }
     }
 }
 

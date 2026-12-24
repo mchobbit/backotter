@@ -5903,6 +5903,75 @@ fn what_hid_one_seen_elsewhere_is_recorded() {
     }
 }
 
+/// What dump V records of what hid each of its mounts but the root's.
+fn records(v: &Value) -> Vec<String> {
+    let of = |m: &Value| m.get("covered_by").map_or("-".to_string(), Value::compact);
+    let all = v.arr_at(&["storage", "mounts"]).iter();
+    all.skip(1).map(of).collect()
+}
+
+/// One that `mount --move` brought below a disk that was mounted later isn't
+/// hidden, though the order of the mounts looks like that.  The dump says so of
+/// it, where load would take it for hidden, and the plan is that of the same
+/// mounts made in their order.  No other dump says anything new.
+#[test]
+fn one_that_was_moved_there_is_recorded_as_seen() {
+    let t = two_disks();
+    let old = |ids: &str, at: &str| format!("{ids} 8:161 / {at} rw - ext4 /dev/sdk1 rw\n");
+    let new = |ids: &str, at: &str| format!("{ids} 8:177 / {at} rw - ext4 /dev/sdl1 rw\n");
+    let fstab = [
+        fstab_line(0x33, "/home"),
+        fstab_line(0x44, "/srv"),
+        fstab_line(0x33, "/srv/data"),
+    ];
+    let dump = |mounts: &[String]| hidden_dump(&t, &fstab.concat(), &mounts.concat(), &[]);
+    let home = [old("23 22", "/home")];
+    let below = [old("24 25", "/srv/data"), new("25 22", "/srv")];
+    let moved = dump(&[&home[..], &below].concat());
+    assert_eq!(records(&moved), ["-", "null", "-"]);
+    let in_order = [new("24 22", "/srv"), old("25 24", "/srv/data")];
+    let in_order = dump(&[&home[..], &in_order].concat());
+    assert_eq!(records(&in_order), ["-"; 3]);
+    // Mounted once, or where load goes by what else the dump records.
+    assert_eq!(records(&dump(&below)), ["-"; 2]);
+    let two = [old("27 22", "/mnt/z"), new("28 27", "/mnt/z")];
+    let said = records(&dump(&[&home[..], &below, &two].concat()));
+    assert_eq!([&said[..3], &said[4..]], [&["-"; 3][..], &["null"]]);
+
+    let (b, was) = (planned(&moved), planned(&in_order));
+    let all = ["sdr1 /home", "sds1 /srv", "sdr1 /srv/data"];
+    assert_eq!(places(&b)[1..], all);
+    assert!(
+        same_plan(&b, &was) && b.notes == was.notes,
+        "{:#?}",
+        b.notes
+    );
+    assert!(hidden_warnings(&moved).is_empty() && moved_notes(&b).is_empty());
+    // An older dump can't tell.
+    let mut older = unrecorded(&moved);
+    assert_eq!(places(&planned(&older))[1..], all[..2]);
+    assert_eq!(crate::load::elsewhere::taken_for_hidden(&older), [2]);
+    let ostree = crate::json::Obj::new().set("deployment", "x").build();
+    older.at_mut(&["boot"]).unwrap().put("ostree", ostree);
+    let none = crate::load::elsewhere::taken_for_hidden(&older);
+    assert!(none.is_empty(), "{none:?}");
+}
+
+/// So it says of one that only the rescue stick's own /run is over, while it
+/// dumps the tree of a system: the size there is another filesystem's.
+#[test]
+fn what_only_the_sticks_run_is_over_is_recorded_as_seen() {
+    let t = two_disks();
+    let mounts = "23 22 8:161 / /run/media/old rw - ext4 /dev/sdk1 rw\n24 22 0:22 / /run rw - tmpfs tmpfs rw\n25 22 8:161 / /home rw - ext4 /dev/sdk1 rw\n";
+    assert_eq!(records(&hidden_dump(&t, "", mounts, &[])), ["-"; 2]);
+    // (Linux asks the kernel, any other system df.)
+    t.dir("/run/media/old");
+    let df = format!("df -Pk {}", t.root().join("run/media/old").display());
+    let size = "Filesystem 1024-blocks Used Available Capacity Mounted on\ntmpfs 900000000 0 900000000 0% /run\n";
+    let v = dump(&t, FakeRunner::default().with(&df, size), &[]);
+    assert_eq!(records(&v), ["null", "-"]);
+}
+
 /// The start of an NTFS of 64 MiB.
 fn ntfs() -> Vec<u8> {
     let mut b = vec![0u8; 65536];

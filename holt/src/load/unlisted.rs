@@ -590,17 +590,16 @@ impl Builder<'_> {
                 .filter(|p| *p != u.path)
                 .collect();
             let shown = shown_at(ms, &sv, &cover);
+            let is_read =
+                |m: &&shared::Mount| held.contains(&m.target) && !self.isnt_read_by(m, &u);
             if shown.iter().any(|(at, _)| *at == u.path) {
                 out.push((u.path.clone(), BtrfsWay::Through));
-            } else if let Some(m) = ms
-                .iter()
-                .find(|m| m.subvol == sv && held.contains(&m.target))
-            {
+            } else if let Some(m) = ms.iter().filter(is_read).find(|m| m.subvol == sv) {
                 out.push((u.path.clone(), BtrfsWay::Twice(m.target.clone())));
-            } else if let Some((at, _)) = shown.into_iter().find(|(_, via)| {
-                let on = ms.iter().find(|m| m.target == *via);
-                held.contains(via) && !on.is_some_and(|m| self.is_hidden_parent(m, &u))
-            }) {
+            } else if let Some((at, _)) = shown_at(ms, &sv, &[cover, self.not_read_at(&u)].concat())
+                .into_iter()
+                .find(|(_, via)| ms.iter().filter(is_read).any(|m| m.target == *via))
+            {
                 // Reached at its own path through a parent mounted when
                 // backed up (a snapper snapshot under /.snapshots):
                 // restored there, as without the mount by hand (a shared

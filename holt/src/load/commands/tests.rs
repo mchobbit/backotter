@@ -16706,6 +16706,47 @@ fn a_benchmarked_grub_passphrase_gets_the_hash_its_keyslots_agree_on() {
     assert!(wrong.is_empty(), "{wrong:#?}");
 }
 
+/// An argon2 keyslot left out as a key file's may be the typed passphrase's
+/// still, when the key file holds it and GRUB opens argon2 keyslots: the
+/// PBKDF2 one left lends its cost as ever, but a count too low for a
+/// passphrase gets a note (F7 of 904f1d11's review: 1000).  None with a GRUB
+/// before 2.14, whose passphrase opened a PBKDF2 one, nor for a count a
+/// benchmark may have given, nor with no argon2 keyslot left out.
+#[test]
+fn a_weak_cost_beside_a_key_files_argon2_keyslot_gets_a_note() {
+    let argon = keyslot(1, "argon2id", 1_048_576);
+    let mut wrong = Vec::new();
+    for (n, file, grub, noted) in [
+        (1000, &argon, GRUB_214, true),
+        (1000, &argon, Some(""), true),
+        (99_999, &argon, GRUB_214, true),
+        (100_000, &argon, GRUB_214, false),
+        (2_000_000, &argon, GRUB_214, false),
+        (1000, &argon, GRUB_212, false),
+        (1000, &keyslot(1, "pbkdf2", 1000), GRUB_214, false),
+    ] {
+        let slots = format!("{}, {file}", keyslot(0, "pbkdf2", n));
+        let pinned = with_tab_options(&grub_luks_layout(&slots, Some("/etc/keys/root.key"), grub), &["luks", "key-slot=1"]);
+        let mut recorded = crate::json::parse(&grub_luks_layout(&slots, None, grub)).unwrap();
+        recorded
+            .at_mut(&["storage", "disks", "0", "partitions", "2", "content"])
+            .unwrap()
+            .put("key_files", crate::json::parse(r#"[{"key_file": "/crypto_keyfile.bin", "slot": 1}]"#).unwrap());
+        for (what, t) in [("crypttab", pinned), ("the dump", recorded.compact())] {
+            let (cost, notes) = grub_passphrase_cost(&built_from(&t, &[]));
+            let said = [
+                format!("the cost of the source's keyslot 0, {n} iterations of PBKDF2"),
+                "keyslot 1 (argon2), left out as a key file's".into(),
+                "cryptsetup luksConvertKey --pbkdf=pbkdf2".into(),
+            ];
+            if cost != Some(n) || notes.len() != usize::from(noted) || !notes.iter().all(|x| said.iter().all(|y| x.contains(y))) {
+                wrong.push(format!("{what}, GRUB {grub:?}, {slots}: {cost:?}, {notes:?}"));
+            }
+        }
+    }
+    assert!(wrong.is_empty(), "{wrong:#?}");
+}
+
 /// `luks_grub_passphrase_keyslot`: the strongest PBKDF2 keyslot; with a GRUB
 /// that may open argon2 ones, none beside an argon2 one (both kinds' ids).
 /// Tokens' and reencrypt keyslots aren't the passphrase's, nor one left out

@@ -1805,8 +1805,11 @@ The JSON records how each container was made but never a key.
   which costs GRUB more time than the source's did; and with GRUB 2.14 or
   later an argon2 keyslot left out as a key file's isn't compared (its cost
   is of another kind), so should that key file hold the typed passphrase, a
-  cheap PBKDF2 keyslot of another key's lends its cost, unsaid.  The keys
-  follow how the original system unlocked itself (below).
+  cheap PBKDF2 keyslot of another key's lends its cost: under 100000
+  iterations a note says so, and how to have them benchmarked afterwards
+  (cryptsetup's benchmark gives millions, or hundreds of thousands on a slow
+  machine, so a lower count was somebody's choice, as for a random key).
+  The keys follow how the original system unlocked itself (below).
 - Tokens (systemd-tpm2, systemd-fido2, clevis) can't be restored: they're
   bound to hardware or to keys the backup doesn't hold.  `plan` lists them,
   and `status` reminds the administrator to enroll them again after the

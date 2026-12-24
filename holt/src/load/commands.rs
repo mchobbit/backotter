@@ -5078,6 +5078,14 @@ impl Builder<'_> {
                 let why = why.join("; and ");
                 let hash = cost.iter().find_map(|o| o.strip_prefix("--hash=")).map_or(String::new(), |h| format!(" with {h}"));
                 self.coded_note(Note::new(NoteCode::LuksPbkdf, format!("LUKS2 on {dev}: GRUB reads /boot through it (GRUB_ENABLE_CRYPTODISK=y), and {why}: the new passphrase's keyslot gets PBKDF2{hash}, which GRUB opens, with cryptsetup's iterations benchmarked here, not the source's (GRUB may take longer to open it than the source's did, and on a machine slower than the source there may be fewer of them than the source had)")).with("dev", dev.as_str()));
+            } else if let Some((n, may)) = argon2.as_deref().and_then(|g| {
+                // (The commands stay: only a note.)
+                let n = num(&ks, "kdf_iterations").filter(|&n| n < WEAK_PASSPHRASE_ITERATIONS)?;
+                let kept = argon2_keyslots_left_out(&c, &view);
+                (!kept.is_empty()).then(|| (n, format!("{} (argon2), left out as a key file's (as the dump found, or crypttab's key-slot= says), may be the one it opened: the source's GRUB ({g}) may open argon2 ones too (2.14 and later do), and the key file may hold the typed passphrase itself", keyslots_called(&kept))))
+            }) {
+                let k = keyslots_called(&[s(&ks, "id").unwrap_or_else(|| "?".into())]);
+                self.coded_note(Note::new(NoteCode::LuksPbkdf, format!("LUKS2 on {dev}: GRUB reads /boot through it (GRUB_ENABLE_CRYPTODISK=y), and the new passphrase's keyslot gets the cost of the source's {k}, {n} iterations of PBKDF2, which is little for a typed passphrase (cryptsetup's own benchmark gives far more than {WEAK_PASSPHRASE_ITERATIONS}) and may not be what the source's had: {may}. If {k} wasn't the passphrase's, have cryptsetup benchmark the new one's iterations once the system is restored (cryptsetup luksConvertKey --pbkdf=pbkdf2, with the passphrase)")).with("dev", dev.as_str()));
             } else if ks.is_null()
                 && c.get("keyslots")
                     .and_then(Value::as_array)
@@ -16439,6 +16447,29 @@ fn keyslots_called(ids: &[String]) -> String {
 /// alike on one machine differ by chance (2011023 and 1923992, say): that
 /// says nothing of whose they are.
 const KEY_FILE_KEYSLOT_MARGIN: u64 = 2;
+
+/// PBKDF2 iterations below which a copied cost is little for a typed
+/// passphrase, and worth a note when the source's may have had another
+/// (`argon2_keyslots_left_out`).  cryptsetup's benchmark, two seconds of
+/// PBKDF2, gives millions on the farm's machines (4.4 to 7.2 million sha256
+/// a second, 1.3 to 2.5 million sha512) and hundreds of thousands on one ten
+/// times slower, so a count under this one is no benchmark's: somebody chose
+/// it, as for a random key, which needs none (1000 is cryptsetup's least,
+/// and what systemd-cryptenroll gives its own).
+const WEAK_PASSPHRASE_ITERATIONS: u64 = 100_000;
+
+/// The ids of the argon2 keyslots of C, the whole LUKS2 content, that no
+/// token names and VIEW (`Builder::passphrase_cost_view`) leaves out as key
+/// files'.  `luks_grub_passphrase_keyslot` can't weigh them against the
+/// PBKDF2 one it copies, their cost being of another kind.
+fn argon2_keyslots_left_out(c: &Value, view: &Value) -> Vec<String> {
+    let left = luks_untokened_keyslots(view);
+    luks_untokened_keyslots(c)
+        .iter()
+        .filter(|k| s(k, "kdf").is_some_and(|d| d.starts_with("argon2")) && !left.contains(k))
+        .map(|k| s(k, "id").unwrap_or_else(|| "?".into()))
+        .collect()
+}
 
 /// Why `luks_grub_passphrase_keyslot` copies no keyslot's cost.
 #[derive(Debug, Clone, PartialEq)]

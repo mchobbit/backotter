@@ -49,8 +49,14 @@ impl<'a> Log<'a> {
             let first = be32(&b, 0);
             Some(if first == MAGIC { be32(&b, 4) } else { first })
         };
-        let newest = round(0)?;
-        let (mut from, mut end) = (0u64, blocks.checked_sub(1)?);
+        // (An unmount logs the superblock almost last of all, and that says
+        // where: a dozen places less for a hard disk to get to.)
+        let near = u64::from(be32(&sb, 244));
+        let near = (near, near.saturating_add(2048));
+        let drops = |&(a, b): &(u64, u64)| a > 0 && b < blocks && round(a) != round(b);
+        let all = (0, blocks.checked_sub(1)?);
+        let (mut from, mut end) = Some(near).filter(drops).unwrap_or(all);
+        let newest = round(from)?;
         if round(end)? == newest {
             end = blocks;
         } else {
@@ -85,8 +91,13 @@ impl<'a> Log<'a> {
             let len = usize::try_from(n.checked_mul(512)?).ok()?;
             self.part.read_exact_at(at, len)
         };
-        // (What was written before its first block is at its end.)
-        let n = n.min(self.blocks);
+        // (What was written before its first block is at its end, but for in
+        // the first round.)
+        let n = n.min(if self.round > 1 {
+            self.blocks
+        } else {
+            self.end
+        });
         let before = n.saturating_sub(self.end);
         let old = read(self.blocks.checked_sub(before)?, before)?;
         let n = n.checked_sub(before)?;
@@ -344,6 +355,12 @@ mod tests {
         for end in [1, 2, 5, 8, 9, 512] {
             let img = xfs(512, end, &record(3, 32 << 10, &ops));
             assert_eq!(when(&img), Some(600), "{end}");
+        }
+        // Whatever the superblock says of where that is.
+        for near in [0, 1, 1000, 3744, 3996, 4000, 4001, 6143, 8191, u32::MAX] {
+            let mut img = xfs(8192, 4000, &record(3, 32 << 10, &ops));
+            img[244..248].copy_from_slice(&near.to_be_bytes());
+            assert_eq!(when(&img), Some(600), "{near}");
         }
         for before in (120_000..121_100).step_by(4) {
             let ops = [other(before), format.clone(), core.clone()];

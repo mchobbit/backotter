@@ -79,7 +79,7 @@ use super::commands::{Builder, Cmd, safe_target_subpath};
 use super::elsewhere::skips;
 use super::landing::{Dir, Landing, There, Told};
 use super::shared::{self, glob_literal, under_dir};
-use crate::covered::Seen;
+use crate::covered::{self, Seen};
 use crate::json::Value;
 use std::collections::BTreeSet;
 
@@ -844,6 +844,11 @@ impl Builder<'_> {
     /// so that its metadata isn't put on the filesystem's root, but no files
     /// in it: they go ONTO what is mounted there.  SAME: OTHER's mount takes U's
     /// options (`unlisted_same_options`).
+    ///
+    /// Or it was mounted at OTHER as well, but the backup has none of its files
+    /// from there: what was mounted over it hid it, an overlay of its own
+    /// directories, say, which the dump doesn't list.  Or only a directory of it
+    /// was mounted there.
     fn unlisted_unheld(&mut self, u: &Unlisted, what: &str, other: &str, same: bool, onto: &str) {
         let opts = if same {
             format!(" (with the options of its mount at {})", u.path)
@@ -852,8 +857,25 @@ impl Builder<'_> {
         };
         let mounts = self.layout.arr(&["storage", "mounts"]);
         let seen = self.hidden.seen_at(mounts, other);
+        let is_it =
+            |e: &Value| e.get_str("device") == Some(&u.device) && covered::subvol(e) == u.subvol;
+        let is_there = |e: &Value| {
+            is_it(e)
+                && covered::directory(e).is_empty()
+                && s(e, "target").is_some_and(|t| trim(&t) == other)
+        };
+        let was_hidden = self.dumped.arr(&["storage", "mounts"]).iter().any(is_there);
+        let was = if was_hidden {
+            "where another mount hid it when backed up"
+        } else if seen.is_some_and(is_it) {
+            "though only a directory of it was mounted there when backed up"
+        } else {
+            "though it wasn't mounted there when backed up"
+        };
         let below = match seen {
-            Some(e) => format!("{} was mounted there", self.named(e)),
+            Some(e) if !is_it(e) => format!("{} was mounted there", self.named(e)),
+            _ if was_hidden => "what was mounted over it".into(),
+            Some(_) => "that directory".into(),
             None => "the directory of the filesystem below".into(),
         };
         let files = if seen.is_none() && self.is_left_out_below(other) {
@@ -862,7 +884,7 @@ impl Builder<'_> {
             format!(", but files in it, if the backup has any, go onto {onto}")
         };
         self.notes.push(format!(
-            "{what} is mounted at {other} by an fstab line, though it wasn't mounted there when backed up, and was mounted at {} by none: mounted at both for the restore{opts}, its files restored at {}; the backup's {other} itself ({below}) is left out, so that it doesn't stand for the filesystem's root{files}",
+            "{what} is mounted at {other} by an fstab line, {was}, and was mounted at {} by none: mounted at both for the restore{opts}, its files restored at {}; the backup's {other} itself ({below}) is left out, so that it doesn't stand for the filesystem's root{files}",
             u.path, u.path
         ));
         self.unlisted_globs

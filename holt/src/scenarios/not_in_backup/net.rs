@@ -1238,6 +1238,60 @@ fn the_root_isnt_taken_for_hidden() {
     assert!(moved_notes(&b).is_empty(), "{:#?}", b.notes);
 }
 
+/// The note on a filesystem that fstab mounts at one place, and that was read at
+/// another, says of the first what was so: it was mounted there, but an overlay of
+/// its own directory hid it, which the dump doesn't list; or only a directory of
+/// it was.
+#[test]
+fn what_was_at_an_unread_fstab_place_is_said_as_it_was() {
+    let t = machine();
+    let overlay =
+        "31 30 0:58 / /srv rw - overlay overlay rw,lowerdir=/srv,upperdir=/var/u,workdir=/var/w\n";
+    let root = "22 1 8:1 / / rw,relatime shared:1 - ext4 /dev/sda1 rw\n";
+    let first = "30 22 8:161 / /srv rw - ext4 /dev/sdk1 rw\n";
+    let second = "32 22 8:161 / /mnt/k rw - ext4 /dev/sdk1 rw\n";
+    let bind = "30 22 8:161 /sub /srv rw - ext4 /dev/sdk1 rw\n";
+    let fstab = format!(
+        "UUID={} / ext4 errors=remount-ro 0 1\n{}",
+        uuid(0x11),
+        fstab_line(0x66, "/srv")
+    );
+    let not_there = "though it wasn't mounted there when backed up";
+    let of_it = "though only a directory of it was mounted there when backed up";
+    for (at_srv, was, below) in [
+        (
+            format!("{first}{overlay}"),
+            "where another mount hid it when backed up",
+            "what was mounted over it",
+        ),
+        (bind.to_string(), of_it, "that directory"),
+        (
+            String::new(),
+            not_there,
+            "the directory of the filesystem below",
+        ),
+    ] {
+        t.file("/etc/fstab", fstab.clone());
+        t.file("/proc/self/mountinfo", format!("{root}{at_srv}{second}"));
+        let b = planned(&dump(&t, FakeRunner::default(), &[]));
+        let is_it = |n: &&String| n.starts_with("the ext4 on sdk1 is mounted at /srv ");
+        let n = b.notes.iter().find(is_it);
+        let n = n.unwrap_or_else(|| panic!("{at_srv}{:#?}", b.notes));
+        for part in [
+            format!(" at /srv by an fstab line, {was}, and was mounted at /mnt/k by none: "),
+            format!("; the backup's /srv itself ({below}) is left out, "),
+        ] {
+            assert!(n.contains(&part), "{n}");
+        }
+    }
+    let mounts = [('l', "/", "/srv"), ('b', "/@h", "/mnt/k")];
+    let b = plan_of(&t, &(subvol_line("/@h", "/srv"), &mounts));
+    let said = format!(
+        " at /srv by an fstab line, {not_there}, and was mounted at /mnt/k by none: mounted at both for the restore, its files restored at /mnt/k; the backup's /srv itself (the ext4 \"new\" on sdl1 was mounted there) is left out, "
+    );
+    assert!(b.notes.iter().any(|n| n.contains(&said)), "{:#?}", b.notes);
+}
+
 /// What the backup has of one filesystem, or of a share, goes onto another that
 /// the restore makes, and nothing else says so: a WARNING does.
 #[test]

@@ -809,8 +809,12 @@ reach the restored labels.
 When the source's dump lists an inactive boot environment (BE) among its
 `storage.backup_sources`, at `/var/run/bko-be/NAME`, load restores it as a
 full copy (a plain dataset, also where the source's is a clone), and the run
-checks it.  With a dump that lists none (an older bko-holt's, a guest with
-one BE) there is nothing here to do.
+checks it.  With a dump that lists none (a guest with one BE) there is
+nothing more to do here than the first check:
+- Right after the dump the running source is asked for its own list
+  (`beadm list -H`, `logs/source-beadm.txt`), and an inactive BE of it that
+  the dump lacks is a FAIL that names it, an older bko-holt's dump, which
+  has none, included.  A list that couldn't be read is a harness FAIL.
 - The mount script puts a tmpfs at `MP/var/run`, as the running system has,
   and each BE dataset on it as the dump's hint says: `bko-holt zfs-mount -r`
   (the run's bko-holt, put into the backup's and the verify's rescuers) or

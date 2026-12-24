@@ -1,8 +1,9 @@
 """HoltTest1's checks that say nothing when something they go by is missing (script audit issue 17):
 ht_always, what runs of a guest always say, held to the report by ht1-lib.sh's ht_summary; and the
 records of the source's and the restored guest's that must be whole (the embedded lvmid, the key files,
-the btrfs snapshots).  The drivers' own functions run in bash over small reports and a fake ssh, the
-guests' scripts in sh with stub tools: no VM, no root, no host.
+the btrfs snapshots); and an illumos dump held to the source's own boot environments.  The
+drivers' own functions run in bash over small reports and a fake ssh, the guests' scripts in sh with
+stub tools: no VM, no root, no host.
 
     python3 -m unittest discover -s testvm/test2/tests -p test_ht1_quiet.py
 """
@@ -275,6 +276,58 @@ class Records(Tmp):
         self.assertEqual(self.bash(run).stdout, "")
         src.write_text("== status --json\n{}\n")
         self.assertRegex(self.bash(run).stdout, "^note: harness: the snapshot manager's CLI said nothing on the restored system")
+
+
+class BootEnvironments(Tmp):
+    """An illumos source's dump against the source's own list (be_dump_judge, in the source phase)."""
+
+    A, B, ON = "oi-2026:11:16;u1;;;9;static;10\n", "oi-2026:12:02;u2;;;9;static;20\n", "oi-2026:12:14;u3;NR;/;9;static;30\n"
+
+    def judge(self, beadm, dumped, status=0):
+        """What the source phase says after its dump: BEADM is the source's list (None: ssh is cut), DUMPED the BEs in the dump."""
+        (self.r / "dumps").mkdir(exist_ok=True)
+        srcs = [{"path": f"/var/run/bko-be/{n}", "source": f"rpool/ROOT/{n}", "mount": {"fstype": "zfs"}} for n in dumped]
+        (self.r / "dumps/src.json").write_text(json.dumps({"storage": {"backup_sources": srcs}}))
+        (self.t / "list").write_text(beadm or "")
+        (self.r / "report.txt").unlink(missing_ok=True)
+        ssh = "return 255" if beadm is None else 'bash -c "$2"'
+        said = BSD[BSD.index('        ok "dump on the live source"\n'):]
+        p = subprocess.run([BASH, "-c", f"""set -uo pipefail
+R={self.r} PLAT=illumos gkey=k fails=0 hfails=0 HARNESS_WHY=
+{SAY}{function(BSD, "ask")}. {HOLT}/ht1-illumos-be.sh
+sleep() {{ :; }}
+beadm() {{ [[ "$*" == "list -H" ]] && cat {self.t}/list; return {status}; }}
+export -f beadm
+sshk() {{ {ssh}; }}
+{said[:said.index("    else")]}"""], capture_output=True, text=True, env={"PATH": os.environ["PATH"]})
+        rep = (self.r / "report.txt").read_text().splitlines()
+        self.assertEqual(rep.pop(0), "PASS dump on the live source", p.stderr)
+        return rep
+
+    def test_every_one_in_the_dump(self):
+        self.assertEqual(self.judge(self.A + self.B + self.ON, ["oi-2026:12:02", "oi-2026:11:16"]),
+                         ["PASS boot environments: the dump has the source's inactive ones, by beadm's list: oi-2026:11:16 oi-2026:12:02"])
+
+    def test_one_of_two_lost(self):
+        self.assertEqual(self.judge(self.A + self.B + self.ON, ["oi-2026:12:02"]),
+                         ["FAIL boot environments: the dump lacks oi-2026:11:16, which the source's beadm lists: not backed up (logs/source-beadm.txt)"])
+        self.assertRegex(self.judge(self.A + self.B + self.ON, [])[0], "^FAIL .* lacks oi-2026:11:16 oi-2026:12:02, ")
+
+    def test_one_activated_and_not_booted_is_inactive(self):
+        rep = self.judge(self.A + self.B.replace(";u2;;", ";u2;R;") + self.ON.replace("NR", "N"), ["oi-2026:11:16"])
+        self.assertRegex("\n".join(rep), r"\AFAIL [^\n]* lacks oi-2026:12:02, [^\n]*\Z")
+
+    def test_the_booted_one_alone_says_nothing(self):
+        self.assertEqual(self.judge(self.ON, []), [])
+
+    def test_a_list_that_could_not_be_read_is_the_harness_s(self):
+        for beadm, status, why in ((None, 0, "no whole answer from the guest in 3 tries"), ("", 0, "beadm list -H gave none"),
+                                   ("Unable to list boot environments\n", 1, "beadm list -H gave none"), (self.A, 0, "beadm list -H gave none"),
+                                   (self.A + self.ON, 1, "beadm list -H gave none")):
+            rep = self.judge(beadm, ["oi-2026:11:16"], status)
+            self.assertRegex("\n".join(rep), rf"\AFAIL boot environments: the source's own list: {why}[^\n]*\Z")
+            whole = HEAD.format("oi2610 (illumos)", "source") + "\n".join(rep) + f"\nRESULT: FAIL (1; harness: {rep[0][5:]})\n"
+            self.assertEqual(rows_holt.classify(rows_holt.parse_report(whole), "fail: everything kept (exit 1)", 1, 1)[1], "harness")
 
 
 class Mtree(Tmp):

@@ -1977,6 +1977,7 @@ phase_source() {
     put "$gkey" "$HOLT" /tmp/bko-holt
     if sshk "$gkey" /tmp/bko-holt dump > "$R/dumps/src.json" 2> "$R/logs/source-dump.err"; then
         ok "dump on the live source"
+        [[ $PLAT != illumos ]] || be_dump_judge
     else
         bad "dump on the live source: $(tail -1 "$R/logs/source-dump.err")"
     fi

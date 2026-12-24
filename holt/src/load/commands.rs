@@ -5026,7 +5026,12 @@ impl Builder<'_> {
             } else {
                 (luks_passphrase_keyslot(&view), None)
             };
-            if let Some((bits, max, cipher)) = opal_key_too_big(&c, &ks) {
+            // Whose recorded key size is the volume key's.  With nothing
+            // copied, a keyslot that may be the passphrase's still, which
+            // opens the container: the dump's first may be an unbound one
+            // (cryptsetup's --unbound), its key of another size.
+            let sized = doubt.as_ref().map_or(&ks, |d| &d.first);
+            if let Some((bits, max, cipher)) = opal_key_too_big(&c, sized) {
                 let n = self.luks_called(&under);
                 self.coded(
                     Problem::new(
@@ -5038,7 +5043,7 @@ impl Builder<'_> {
                 );
                 return;
             }
-            if let Some(why) = inline_integrity_refused(&c, &ks) {
+            if let Some(why) = inline_integrity_refused(&c, sized) {
                 let n = self.luks_called(&under);
                 self.coded(
                     Problem::new(
@@ -5094,7 +5099,7 @@ impl Builder<'_> {
             if let Some(e) = s(&seg, "encryption") {
                 a.push(format!("--cipher={e}"));
             }
-            if let Some(k) = luks2_key_bits(&c, &ks) {
+            if let Some(k) = luks2_key_bits(&c, sized) {
                 a.push(format!("--key-size={k}"));
             }
             if let Some(ss) = num(&seg, "sector_size").or(geometry.map(|g| g.1)) {
@@ -16506,6 +16511,9 @@ pub(crate) struct KeyslotDoubt {
     /// The hash for the new keyslot.  None for the volume key digest's,
     /// which GRUB checks whatever keyslot it opens.
     hash: Option<String>,
+    /// The first keyslot that may be the passphrase's, of any KDF, for the
+    /// container's key size (`luks2_key_bits`); Null when there is none.
+    first: Value,
 }
 
 /// The keyslot whose cost and hash a new passphrase that GRUB asks for gets
@@ -16522,6 +16530,7 @@ pub(crate) fn luks_grub_passphrase_keyslot(
     argon2: Option<&str>,
 ) -> Result<Value, KeyslotDoubt> {
     let (left, out) = grub_passphrase_keyslots(c, view);
+    let first = left.first().cloned().unwrap_or(Value::Null);
     let one = |k: &Value| keyslots_called(std::slice::from_ref(k));
     // "keyslot 1 (sha256), keyslot 2 (sha512)"
     let each = |v: &[Value], what: &dyn Fn(&Value) -> String| {
@@ -16550,6 +16559,7 @@ pub(crate) fn luks_grub_passphrase_keyslot(
         return Err(KeyslotDoubt {
             why: vec![format!("the source has no PBKDF2 keyslot of the passphrase's to take the cost of ({none})")],
             hash: None,
+            first,
         });
     };
     let mut why = Vec::new();
@@ -16616,7 +16626,7 @@ pub(crate) fn luks_grub_passphrase_keyslot(
     if why.is_empty() {
         Ok(most.clone())
     } else {
-        Err(KeyslotDoubt { why, hash: new_hash })
+        Err(KeyslotDoubt { why, hash: new_hash, first })
     }
 }
 
@@ -16629,8 +16639,10 @@ fn luks_untokened_keyslots(c: &Value) -> Vec<Value> {
         .collect()
 }
 
-/// The key size load gives luksFormat for the LUKS2 content C, KS the
-/// keyslot whose cost the new passphrase's takes: the volume key's.
+/// The key size load gives luksFormat for the LUKS2 content C, the volume
+/// key's: KS's, the keyslot whose cost the new passphrase's takes, or with
+/// none taken one that may be the passphrase's (`KeyslotDoubt::first`); the
+/// dump's first keyslot's when KS is Null.
 fn luks2_key_bits(c: &Value, ks: &Value) -> Option<u64> {
     num(ks, "key_bits").or_else(|| c.at(&["keyslots", "0"]).and_then(|k| num(k, "key_bits")))
 }

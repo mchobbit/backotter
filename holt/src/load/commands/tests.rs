@@ -16809,6 +16809,56 @@ fn a_benchmarked_grub_passphrase_gets_the_hash_its_keyslots_agree_on() {
     assert!(wrong.is_empty(), "{wrong:#?}");
 }
 
+/// Nothing copied, the container keeps the volume key's size still: a
+/// keyslot's that may be the passphrase's (the first), not the dump's first
+/// one's, which can be unbound, its key of another size (bc3342b1's review,
+/// finding 3).  With none that may be the passphrase's, the dump's first.  A
+/// key luksFormat refuses (OPAL's, the cipher's and the drive's together) is
+/// looked for in the same keyslot, before the wipe.
+#[test]
+fn a_container_whose_cost_isnt_copied_keeps_the_passphrases_keyslots_key_size() {
+    let bits = |k: String, n: u32| swapped(&k, r#""key_bits": 512"#, &format!(r#""key_bits": {n}"#));
+    let sha512 = |k: String| swapped(&k, r#""sha256""#, r#""sha512""#);
+    let (p, a) = (|i, n| keyslot(i, "pbkdf2", n), |i| keyslot(i, "argon2id", 262_144));
+    let unbound = || bits(p(0, 1000), 256);
+    let tpm = |i: &str| format!(r#"{{"id": "0", "type": "systemd-tpm2", "keyslots": [{i}]}}"#);
+    let deepin = r#", {"id": "1", "type": "usec-full-crypt", "keyslots": ["1"]}"#;
+    let plan = |slots: &[String], tokens: &str, grub, segment: &str| {
+        let mut v = crate::json::parse(&grub_luks_layout(&slots.join(", "), None, grub)).unwrap();
+        let c = v.at_mut(&["storage", "disks", "0", "partitions", "2", "content"]).unwrap();
+        c.put("tokens", crate::json::parse(&format!("[{tokens}]")).unwrap());
+        c.put("key_files", crate::json::parse(r#"[{"key_file": "/crypto_keyfile.bin", "slot": 2}]"#).unwrap());
+        if !segment.is_empty() {
+            c.put("segments", crate::json::parse(&format!("[{segment}]")).unwrap());
+        }
+        built_from(&v.compact(), &[])
+    };
+    let mut wrong = Vec::new();
+    // (the keyslots, a TPM's in 0 and a key file's in 2; the tokens; GRUB; the
+    // key size; whether a cost is copied)
+    for (slots, tokens, grub, size, copied) in [
+        (vec![unbound(), p(1, 400_000), sha512(p(2, 400_000))], tpm(r#""0""#), GRUB_212, 512, false),
+        (vec![unbound(), p(1, 1000), p(2, 400_000)], tpm(r#""0""#), GRUB_212, 512, false),
+        (vec![unbound(), a(1)], tpm(r#""0""#), GRUB_212, 512, false),
+        (vec![unbound(), a(1), p(3, 400_000)], tpm(r#""0""#), GRUB_214, 512, false),
+        (vec![unbound(), a(1), p(3, 400_000)], tpm(r#""0""#) + deepin, GRUB_212, 512, false),
+        (vec![unbound(), p(1, 400_000)], tpm(r#""0""#), GRUB_212, 512, true),
+        (vec![unbound(), p(1, 400_000)], tpm(r#""0", "1""#), GRUB_212, 256, false),
+    ] {
+        let b = plan(&slots, &tokens, grub, "");
+        assert!(b.problems.is_empty(), "{:?}", b.problems);
+        let c = luks_format_of(&b).join(" ");
+        if !c.contains(&format!("--key-size={size} ")) || c.matches("--key-size=").count() != 1 || pbkdf_notes(&b).is_empty() != copied {
+            wrong.push(format!("GRUB {grub:?}, {tokens}, {slots:?}: {c}\n{:?}", pbkdf_notes(&b)));
+        }
+    }
+    assert!(wrong.is_empty(), "{wrong:#?}");
+    let opal = r#"{"id": "0", "type": "hw-opal-crypt", "offset": "16777216", "size": "dynamic", "encryption": "aes-xts-plain64", "sector_size": 512}"#;
+    let slots = [unbound(), bits(p(1, 400_000), 768), sha512(p(2, 400_000))];
+    let codes: Vec<ProblemCode> = plan(&slots, &tpm(r#""0""#), GRUB_212, opal).coded_problems().0.iter().map(|p| p.code).collect();
+    assert_eq!(codes, [ProblemCode::OpalKeySize]);
+}
+
 /// An argon2 keyslot left out as a key file's may be the typed passphrase's
 /// still, when the key file holds it and GRUB opens argon2 keyslots: the
 /// PBKDF2 one left lends its cost as ever, but a count too low for a

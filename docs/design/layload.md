@@ -1826,14 +1826,24 @@ The JSON records how each container was made but never a key.
      the PBKDF2 keyslots that may be the passphrase's have.  But the
      source's digest's, which GRUB checked, when there are none, or when an
      argon2 keyslot may be the passphrase's and theirs isn't sha256.
+  6. The container's key size is the copied keyslot's, or with none copied
+     the first's, in the dump's order, of those that may be the
+     passphrase's (1 and 2).  Only when there are none is it the dump's
+     first keyslot's: that one can be unbound (`cryptsetup luksAddKey
+     --unbound`), with a key of its own, of another size than the volume
+     key.
 
   Known limits: an older GRUB with argon2 patched in is taken for the
   release when its package has GRUB's usual name, or it isn't in the system
   at all (Libreboot's), so a key file's PBKDF2 cost can then be copied,
   unsaid; of several PBKDF2 keyslots of one hash the strongest may be a key
-  file's, which costs GRUB more time than the source's did; and with two
+  file's, which costs GRUB more time than the source's did; with two
   keyslots that deepin's token names, or one that another token names too,
-  rule 2 holds, and those stay out.
+  rule 2 holds, and those stay out; and rule 1 copies deepin's keyslot with
+  whatever hash it has, unsaid also where GRUB may not know it (sha512, say,
+  beside another keyslot's sha256 and a sha256 digest), though deepin's
+  installer itself writes sha256 and makes a /boot of its own, outside the
+  container.
 - Tokens (systemd-tpm2, systemd-fido2, clevis) can't be restored: they're
   bound to hardware or to keys the backup doesn't hold.  `plan` lists them,
   and `status` reminds the administrator to enroll them again after the

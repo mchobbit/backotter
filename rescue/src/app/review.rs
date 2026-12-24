@@ -839,7 +839,7 @@ impl App {
         let (here, empty): (Vec<&String>, Vec<&String>) = empty.into_iter().partition(|d| d.starts_with("/dev/"));
         v.extend(here.iter().map(|d| s::is_erased(Clean::line(d, cap::LINE).as_str())));
         match empty.as_slice() {
-            a if a.len() > 2 => v.push(s::come_back_empty(a.len(), a.iter().all(|x| x.contains('/')))),
+            a if a.len() > 2 => v.push(s::come_back_empty(a.len())),
             a => v.extend(a.iter().map(|lv| s::comes_back_empty(Clean::line(lv, cap::LINE).as_str()))),
         }
         for d in &self.leave_out {

@@ -1230,18 +1230,14 @@ pub fn pool_is_erased(dev: &str) -> String {
 }
 /// The same for what else is at AT now (`/dev/sda3`), no part of the backup.
 pub fn is_erased(at: &str) -> String {
-    format!("{at} is erased: what is on it isn't in the backup.")
+    format!("{at} is erased: what is on it may be in no backup.")
 }
 pub fn comes_back_empty(lv: &str) -> String {
     format!("{lv} comes back empty: its content isn't in the backup.")
 }
-/// N of them, LVS when every one is an LV (`VG/LV`).
-pub fn come_back_empty(n: usize, lvs: bool) -> String {
-    if lvs {
-        format!("{n} LVs come back empty: their content isn't in the backup.")
-    } else {
-        format!("{n} filesystems and LVs come back empty: their content isn't in the backup.")
-    }
+/// N of them.
+pub fn come_back_empty(n: usize) -> String {
+    format!("{n} filesystems and volumes come back empty: their content isn't in the backup.")
 }
 pub const CHANGE_PASSPHRASE: &str = "The encrypted disks open with the passphrase you typed.";
 pub const NO_OTHER_FS: &str = "Another filesystem: not for this system.";
@@ -1305,12 +1301,15 @@ pub fn left_out(dev: &str, ty: Option<&str>, mount: Option<&str>, disk: Option<&
     )
 }
 /// And for what else no backup has there (`by`: `found`): DEV is where it
-/// is now, `/dev/sda3`.
+/// is now, `/dev/sda3`.  Without TY nothing says what it is.
 pub fn not_in_backup(dev: &str, ty: Option<&str>, disk: Option<&str>) -> String {
-    let what = ty.map(|t| format!(" ({t})")).unwrap_or_default();
+    let what = ty.map_or_else(
+        || "bko-holt can't recognise, so it can't tell whether the backup has it: this may be its only copy".to_string(),
+        |t| format!("the backup doesn't have ({t}), and this may be its only copy"),
+    );
     let on = disk.map(|d| format!(", on {d},")).unwrap_or_default();
     format!(
-        "{dev}{on} holds something that the backup doesn't have{what}, and this may be its only copy.\n\n\
+        "{dev}{on} holds something that {what}.\n\n\
          If you go on, the restore erases it.  Nothing can give back what it holds after that.  To keep it, say No and copy it off first.\n\n\
          Erase what is on {dev}?"
     )
@@ -2135,7 +2134,7 @@ mod tests {
             stale_pool_container("other", None),
             zfs_not_imported("vdb1", Some("tank"), Some("900")),
             zfs_not_imported("vdb1", None, None),
-            come_back_empty(3, false),
+            come_back_empty(3),
             left_out_change("Old disk 2 (WDC WD20EFRX-68EUZN0)"),
             opens_disks(&["the system disk (CT1000P3PSSD8)".to_string(), "the /srv disk (WDC WD20EFRX-68EUZN0)".to_string()]),
             headers_failed("x"),

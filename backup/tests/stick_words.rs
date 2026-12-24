@@ -109,9 +109,12 @@ fn each_refusal_accept_empty_answers_has_its_own_words() {
             "{dev} comes back EMPTY: what it holds isn't in the backup (the plan below says how)."
         )
     };
+    let other = r#"{"code": "other", "text": "x"}"#;
+    assert_eq!(words("sda9", other), generic("sda9"));
+    // (Nothing is made in such a place.)
     assert_eq!(
-        words("sda9", r#"{"code": "other", "text": "x"}"#),
-        generic("sda9")
+        words("/dev/sda9", other),
+        "/dev/sda9 is erased: what it holds isn't in the backup (the plan below says how)."
     );
     for (dev, problem) in [
         (
@@ -159,15 +162,24 @@ fn each_refusal_accept_empty_answers_has_its_own_words() {
         words("tank/old", left).replacen("tank/old", "tank/old (zfs, /old)", 1)
     );
     // What else no backup has there.
-    for (ty, what) in [("ext4", " (ext4)"), ("", "")] {
+    for (ty, what) in [
+        (
+            "ext4",
+            "the backup doesn't have (ext4), and this may be its only copy",
+        ),
+        (
+            "",
+            "bko-holt can't recognise, so it can't tell whether the backup has it: this may be \
+             its only copy",
+        ),
+    ] {
         let p = format!(
             r#"{{"code": "only_copy", "dev": "/dev/sda3", "target": "sda", "type": "{ty}", "mount": "", "by": "found"}}"#
         );
         assert_eq!(
             words("/dev/sda3", &p),
             format!(
-                "/dev/sda3 holds something the backup doesn't have{what}, and this may be its \
-                 only copy.  The restore erases it: what it holds is lost."
+                "/dev/sda3 holds something {what}.  The restore erases it: what it holds is lost."
             )
         );
     }

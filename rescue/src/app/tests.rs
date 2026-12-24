@@ -3396,13 +3396,14 @@ fn what_setup_left_out_is_erased_only_on_a_yes() {
 /// by its place now, and doesn't come back at all.
 #[test]
 fn what_no_backup_has_is_erased_only_on_a_yes() {
-    for (ty, what) in [("ext4", " (ext4)"), ("", "")] {
+    let unknown = "bko-holt can't recognise, so it can't tell whether the backup has it: this may be its only copy";
+    for (ty, what) in [("ext4", "the backup doesn't have (ext4), and this may be its only copy"), ("", unknown)] {
         let problem = format!(
             r#"{{"code": "only_copy", "text": "/dev/sdb2: the backup doesn't have what is there", "dev": "/dev/sdb2", "target": "sdb", "type": "{ty}", "mount": "", "by": "found"}}"#
         );
         let q = left_out_question(problem.leak(), "/dev/sdb2");
         let says = format!(
-            "/dev/sdb2, on the WDC WD20EFRX-68EUZN0 (sdb), holds something that the backup doesn't have{what}, and this may be its only copy."
+            "/dev/sdb2, on the WDC WD20EFRX-68EUZN0 (sdb), holds something that {what}."
         );
         assert!(q.contains(&says) && q.contains("Erase what is on /dev/sdb2?") && !q.contains("EMPTY"), "{q}");
     }
@@ -3429,7 +3430,7 @@ fn left_out_question(problem: &'static str, dev: &str) -> String {
     assert_eq!(only_run(&t).accept_empty, [dev]);
     let last = ui.flat("Ready to restore", ui.titles().iter().filter(|x| *x == "Ready to restore").count() - 1);
     let here = dev.starts_with("/dev/");
-    let says = if here { "is erased: what is on it isn't in the backup." } else { "comes back empty: its content isn't in the backup." };
+    let says = if here { "is erased: what is on it may be in no backup." } else { "comes back empty: its content isn't in the backup." };
     assert!(last.contains(&format!("{dev} {says}")) && !last.contains("Problem:"), "{last}");
     q
 }

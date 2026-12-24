@@ -839,9 +839,9 @@ fn degraded(count: i64, used: i64, snapshots: &[&str]) -> Value {
     let Some(Value::Arr(subs)) = all[0].get_mut("subvolumes") else {
         panic!("no subvolumes")
     };
-    for (i, path) in snapshots.iter().enumerate() {
+    for (i, path) in (0_i64..).zip(snapshots) {
         let mut one = subs[0].clone();
-        one.put("id", Value::Int(300 + i as i64));
+        one.put("id", Value::Int(300 + i));
         one.put("path", format!("<FS_TREE>/{path}"));
         one.put("uuid", format!("bc000000-0000-4000-8000-0000000003{i:02}"));
         one.put("readonly", true);
@@ -850,7 +850,7 @@ fn degraded(count: i64, used: i64, snapshots: &[&str]) -> Value {
     v
 }
 
-/// A btrfs with a dead device, no seed: its bytes_used counts snapshots that
+/// A btrfs with a dead device, no seed: its `bytes_used` counts snapshots that
 /// the backup leaves out, and what is left may well fit, so the numbers are a
 /// warning; where the backup has it all, they refuse.  What to do needs no
 /// dead disk.
@@ -1164,17 +1164,13 @@ fn a_btrfs_on_a_seed_that_stays_reformatted() {
 /// where its files fit the one that is left, or nothing says they don't.
 #[test]
 fn a_degraded_btrfs_reformatted() {
-    let with = |used: u64, snapshot: bool| {
+    let with = |used: i64, snapshot: bool| {
         let mut v = corpus_dump("debian13");
         let root = s(&arr(&v, &["storage", "btrfs"])[0], &["uuid"]).to_string();
         crate::load::layout::for_each_device_mut(&mut v, |d| {
             if s(d, &["name"]) == "vda3" {
                 set_at(d, &["content", "num_devices"], Value::Int(2));
-                set_at(
-                    d,
-                    &["content", "bytes_used"],
-                    Value::Int((used << 20) as i64),
-                );
+                set_at(d, &["content", "bytes_used"], Value::Int(used << 20));
             }
         });
         let e = entry_mut(&mut v, &root);

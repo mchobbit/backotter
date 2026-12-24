@@ -2948,6 +2948,39 @@ impl<'a> Opener<'a> {
         out
     }
 
+    /// The first of ON, seed devices that the btrfs on M is built on, that
+    /// is no longer as M's chunk tree has it, its btrfs and what was done to
+    /// it.  The kernel mounts M's only on a seed with the flag of one and the
+    /// generation it had.
+    fn changed_seed(
+        &self,
+        m: &str,
+        on: &[String],
+        members: &[(String, String)],
+    ) -> Option<(String, String, &'static str)> {
+        if on.is_empty() {
+            return None;
+        }
+        let generations = parse::btrfs_dev_generations(&self.btrfs_chunk_tree(m, members).0);
+        on.iter().find_map(|s| {
+            let now = self
+                .cmd(&["btrfs", "inspect-internal", "dump-super", s])
+                .stdout;
+            let id = parse::btrfs_devid(&now);
+            let had = generations.iter().find(|g| Some(g.0) == id).map(|g| g.1);
+            let has = parse::btrfs_generation(&now);
+            let why = if parse::btrfs_flags(&now).is_some() && !parse::btrfs_seeding(&now) {
+                "it is no seed any more"
+            } else if had.is_some() && has.is_some() && had != has {
+                "it was written to"
+            } else {
+                return None;
+            };
+            let of = members.iter().find(|x| x.0 == *s)?.1.clone();
+            Some((s.clone(), of, why))
+        })
+    }
+
     /// Whether D is a device of the btrfs UUID, one of its seeds or its own.
     fn of_btrfs(&self, d: &Dev, uuid: &str) -> bool {
         d.uuid == uuid
@@ -3120,6 +3153,15 @@ impl<'a> Opener<'a> {
                         ),
                     );
                 }
+            }
+            if let Some((seed, of, why)) = self.changed_seed(m, &on, &members) {
+                return refuse_dev(
+                    "btrfs_unhandled",
+                    m,
+                    format!(
+                        "btrfs {uuid} ({m}) is built on the seed device {seed} (btrfs {of}), which was changed since ({why}), so Linux can't mount btrfs {uuid} any more: not opened; to open btrfs {of}, leave the disk of btrfs {uuid} out (--disk with the others only), or disconnect it, and try again"
+                    ),
+                );
             }
             if sb.num_devices > here as u64 {
                 return refuse_dev(
@@ -3914,9 +3956,9 @@ impl<'a> Opener<'a> {
             .flat_map(|t| crate::mounts::parse_fstab(&t))
             .filter(|e| e.file == "/")
             .map(|e| e.spec)
-            .collect();
+            .collect::<Vec<_>>();
         let lines = texts.iter().chain(&limine);
-        if let Some(text) = self.seed_boots(uuid, lines, slash) {
+        if let Some(text) = self.seed_boots(uuid, lines, &slash) {
             return refuse("two_roots", text);
         }
         let mut named: Vec<(u64, String, bool)> = Vec::new();
@@ -4036,7 +4078,7 @@ impl<'a> Opener<'a> {
         &self,
         uuid: &str,
         lines: impl Iterator<Item = &'t String>,
-        slash: Vec<String>,
+        slash: &[String],
     ) -> Option<String> {
         let f = self.btrfs.iter().find(|f| f.uuid == uuid)?;
         let seeds: Vec<&Dev> = f.seeds.iter().filter_map(|d| self.dev(d)).collect();
@@ -4050,7 +4092,9 @@ impl<'a> Opener<'a> {
         };
         let boot = lines.flat_map(|t| {
             let t = parse::uncommented(t);
-            t.lines().filter_map(parse::cmdline_root).collect::<Vec<_>>()
+            t.lines()
+                .filter_map(parse::cmdline_root)
+                .collect::<Vec<_>>()
         });
         let boot: Vec<String> = boot.filter_map(|r| named(&r)).collect();
         let slash: Vec<String> = slash.iter().filter_map(named).collect();
@@ -5406,7 +5450,10 @@ impl<'a> Opener<'a> {
                     return refuse_dev(
                         "btrfs_unhandled",
                         &d.name,
-                        format!("{why}: not opened; {way}, or go on without what is on {} (--allow-uncovered), and try again", e.file),
+                        format!(
+                            "{why}: not opened; {way}, or go on without what is on {} (--allow-uncovered), and try again",
+                            e.file
+                        ),
                     );
                 }
                 self.unmounted.push(

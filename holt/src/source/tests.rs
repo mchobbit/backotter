@@ -3506,7 +3506,15 @@ fn seeded_fake(fstab: &str) -> Fake {
                 .set("label", "L"),
         )]);
     let above = tree(&[n("/dev/vda3", "part", "").kid(n("/dev/vda", "disk", ""))]);
-    let of = ["lsblk", "-J", "-s", "-p", "-o", "NAME,KNAME,TYPE", "/dev/vda3"];
+    let of = [
+        "lsblk",
+        "-J",
+        "-s",
+        "-p",
+        "-o",
+        "NAME,KNAME,TYPE",
+        "/dev/vda3",
+    ];
     let f = btrfs_fake(0)
         .content("/dev/vda2", &[("root/etc/fstab", fstab)])
         .exact(&lsblk_key(&[]), Out::text(&t))
@@ -3528,7 +3536,7 @@ type SeededDev<'a> = (&'a str, &'a str, u32, u32, &'a [(u32, &'a str)]);
 
 /// F with the superblocks and chunk trees of DEVS, those of SEED with the
 /// flag of one.  NAMES: every btrfs device on the disk, in its order.
-fn seeded_devs(mut f: Fake, names: &[&str], devs: &[SeededDev]) -> Fake {
+fn seeded_devs(mut f: Fake, names: &[&str], devs: &[SeededDev<'_>]) -> Fake {
     for (dev, uuid, id, generation, on) in devs {
         let flags = match *uuid {
             "SEED" => SEED_FLAGS,
@@ -3589,8 +3597,7 @@ fn a_seed_that_boots_beside_a_btrfs_built_on_it_is_two_roots() {
         ("LABEL=L", format!("# {}", grub("UUID=SEED")), ""),
     ] {
         let what = format!("{fstab}, {entry:?}");
-        let lines =
-            format!("{fstab} / btrfs subvol=root 0 0\nUUID=BOOT /boot ext4 defaults 1 2\n");
+        let lines = format!("{fstab} / btrfs subvol=root 0 0\nUUID=BOOT /boot ext4 defaults 1 2\n");
         for at in ["/dev/vda1", "/dev/vda2"] {
             let file = if at == "/dev/vda1" {
                 "grub2/grub.cfg"
@@ -3627,8 +3634,14 @@ fn an_fstab_line_for_the_seed_itself_is_refused_for_that() {
     // The other is nothing's.
     let data = "UUID=BOOT / ext4 defaults 0 1\nUUID=SEED /data btrfs ro 0 0\n";
     for (at, way) in [
-        ("/home", "take that line out of fstab in the installed system"),
-        ("/data", "leave the disk of btrfs FS1 out (--disk with the others only), or disconnect it"),
+        (
+            "/home",
+            "take that line out of fstab in the installed system",
+        ),
+        (
+            "/data",
+            "leave the disk of btrfs FS1 out (--disk with the others only), or disconnect it",
+        ),
     ] {
         let go = |o: &Opts| {
             let mut f = seeded_fake(lines);
@@ -3664,7 +3677,8 @@ fn an_fstab_line_for_the_seed_itself_is_refused_for_that() {
         let one = un.iter().find(|u| u.get_str("name") == Some("/dev/vda3"));
         let why = one.and_then(|u| u.get_str("why")).unwrap_or_default();
         assert!(
-            why.starts_with(&format!("fstab: {at} is btrfs SEED")) && why.ends_with("not backed up"),
+            why.starts_with(&format!("fstab: {at} is btrfs SEED"))
+                && why.ends_with("not backed up"),
             "{at}: {}",
             v.pretty()
         );
@@ -3717,6 +3731,46 @@ fn a_device_taken_out_of_a_btrfs_on_a_seed_is_passed_over() {
             "{dev}"
         );
         assert_eq!(super::close(&f, STATE).0, 0);
+    }
+}
+
+/// Linux doesn't mount a btrfs whose seed was changed since it was built on
+/// it: said before it is tried.
+#[test]
+fn a_seed_changed_since_a_btrfs_was_built_on_it_is_refused_for_that() {
+    let lines = "UUID=FS1 / btrfs subvol=root 0 0\nUUID=BOOT /boot ext4 defaults 1 2\n";
+    for (flags, generation, why) in [
+        ("flags\t\t\t0x1\n", 11, "it is no seed any more"),
+        ("flags\t\t\t0x1\n", 10, "it is no seed any more"),
+        (SEED_FLAGS, 14, "it was written to"),
+        (SEED_FLAGS, 10, ""),
+        // (No flags line: nothing to go by.)
+        ("", 10, ""),
+    ] {
+        let f = seeded_fake(lines).text(
+            &["btrfs", "inspect-internal", "dump-super", "/dev/vda3"],
+            &format!(
+                "{flags}generation\t\t{generation}\n{}",
+                seeded_superblock("SEED", 1, 1)
+            ),
+        );
+        let (c, v) = open(&f, &any_uncovered());
+        if why.is_empty() {
+            ok_or_show(c, &v, &f);
+            assert_eq!(super::close(&f, STATE).0, 0);
+            continue;
+        }
+        assert_eq!(c, 1, "{}", v.pretty());
+        let (code, text) = refusal(&v);
+        assert_eq!(code, "btrfs_unhandled", "{text}");
+        assert_eq!(
+            text,
+            format!(
+                "btrfs FS1 (/dev/vda2) is built on the seed device /dev/vda3 (btrfs SEED), which was changed since ({why}), so Linux can't mount btrfs FS1 any more: not opened; to open btrfs SEED, leave the disk of btrfs FS1 out (--disk with the others only), or disconnect it, and try again"
+            )
+        );
+        assert!(!f.called("mount "));
+        all_closed(&f, &["/dev/vda"]);
     }
 }
 

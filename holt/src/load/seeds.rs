@@ -393,7 +393,9 @@ pub(super) fn mounted_on(v: &Value, file: &str, seed: &str) -> Option<String> {
 /// other.
 pub(super) fn reformatted(v: &Value, c: &Change) -> Option<Value> {
     let all = v.arr_at(&["storage", "btrfs"]);
-    let fs = all.iter().find(|f| s(f, "uuid").as_ref() == Some(&c.uuid))?;
+    let fs = all
+        .iter()
+        .find(|f| s(f, "uuid").as_ref() == Some(&c.uuid))?;
     let content = find_device(v, &c.src)?.get("content")?;
     if c.from != "btrfs" || !short(fs, content) {
         return None;
@@ -630,7 +632,9 @@ fn leaves_out(fs: &Value, n: usize) -> Option<String> {
     }
     (n > 0).then(|| {
         let many = if n == 1 { "" } else { "s" };
-        format!("the backup leaves out {n} of its subvolume{many}, so whether the rest fits isn't known")
+        format!(
+            "the backup leaves out {n} of its subvolume{many}, so whether the rest fits isn't known"
+        )
     })
 }
 
@@ -1039,8 +1043,9 @@ impl Builder<'_> {
             } else {
                 let mut way = "make room on the source".to_string();
                 if is("all_devices") {
-                    way =
-                        format!("leave out --reformat, which makes it on all its devices, or {way}");
+                    way = format!(
+                        "leave out --reformat, which makes it on all its devices, or {way}"
+                    );
                 }
                 let text = format!("{what}; on {dev} alone its files won't fit");
                 self.wont_fit(&text, "", &way, &[dev], &m);

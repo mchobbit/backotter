@@ -356,13 +356,17 @@ pub fn btrfs_generation(out: &str) -> Option<u64> {
 /// Whether its flags, in the same output, mark the btrfs as a seed device
 /// (`btrfstune -S 1`).
 pub fn btrfs_seeding(out: &str) -> bool {
+    btrfs_flags(out).is_some_and(|f| f & crate::probe::btrfs::SEEDING != 0)
+}
+
+/// Those flags.
+pub fn btrfs_flags(out: &str) -> Option<u64> {
     out.lines()
         .find_map(|l| {
             let mut w = l.split_whitespace();
             (w.next()? == "flags").then(|| w.next()?.strip_prefix("0x"))?
         })
         .and_then(|f| u64::from_str_radix(f, 16).ok())
-        .is_some_and(|f| f & crate::probe::btrfs::SEEDING != 0)
 }
 
 /// Where the chunk tree's root block is, in the same output.
@@ -384,6 +388,22 @@ pub fn btrfs_chunk_devs(out: &str) -> Vec<(u64, String)> {
         match (w.next(), w.next()) {
             (Some("devid"), Some(n)) => id = n.parse().ok(),
             (Some("fsid"), Some(u)) => devs.extend(id.take().map(|i| (i, u.to_string()))),
+            _ => {}
+        }
+    }
+    devs
+}
+
+/// In the same output, each device's ID and generation: a seed's superblock
+/// had that one when the btrfs was built on it.
+pub fn btrfs_dev_generations(out: &str) -> Vec<(u64, u64)> {
+    let mut devs = Vec::new();
+    let mut id = None;
+    for l in out.lines() {
+        let mut w = l.split_whitespace();
+        match (w.next(), w.next()) {
+            (Some("devid"), Some(n)) => id = n.parse().ok(),
+            (Some("generation"), Some(g)) => devs.extend(id.take().zip(g.parse().ok())),
             _ => {}
         }
     }

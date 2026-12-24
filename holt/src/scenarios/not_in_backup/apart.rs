@@ -527,6 +527,40 @@ fn a_member_of_an_md_array_that_did_not_start_is_not_held() {
     }
 }
 
+/// Such an array has one warning: beside an own tree that of its member, which
+/// doesn't say to start it, as that gets it into no backup; on another disk, as
+/// on any other system, that it wasn't started.
+#[test]
+fn an_array_that_did_not_start_beside_an_own_tree_is_said_once() {
+    for os in ["KDE Linux", "SteamOS", "Tiny Hat", "Ubuntu Core"] {
+        for is_beside in [true, false] {
+            let t = own_machine(os);
+            let raid = md::sample::v1(64 * MIB, 4096, "nas:0", 1, 0, 0);
+            let (disk, dev) = if is_beside {
+                let disk = sysdisk(os);
+                (disk, extra_of(&t, disk, None, [LINUX, ""], &raid))
+            } else {
+                data_disk(&t, "sdk", (8, 160), &mbr_disk(&raid));
+                ("sdk", "sdk1".to_string())
+            };
+            array(&t, "1.2", &[], &[]);
+            t.file("/sys/block/md0/md/array_state", "inactive\n")
+                .file(&format!("/sys/block/md0/md/dev-{dev}/slot"), "0\n")
+                .file(&format!("/sys/block/md0/slaves/{dev}"), "")
+                .file(&format!("/sys/block/{disk}/{dev}/holders/md0"), "");
+            let v = own_dump(os, &t, &[]).unwrap();
+            let start = if is_beside {
+                format!("{dev} holds a member of an md array that wasn't running")
+            } else {
+                format!("md0: an md array that is assembled but not started (on {dev})")
+            };
+            let mut w = warning_texts(&v);
+            w.retain(|w| w.contains(&dev) || w.contains("md0"));
+            assert!(w.len() == 1 && w[0].starts_with(&start), "{os}: {w:?}");
+        }
+    }
+}
+
 /// `SteamOS` has its warnings for any of them, and no refusal (the user's
 /// call); they don't say to mount it, which gets it into no backup.  (In place
 /// load refuses a LUKS container that was closed for itself, here as on any

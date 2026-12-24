@@ -4159,6 +4159,11 @@ pub fn build_with(
     for (_, w) in &apart {
         sys.warn(w.as_str());
     }
+    // (`wholedisk::settle` has said it of any other system.)
+    if crate::load::unbacked::own_tree_id(os.and_then(|o| o.get("ID"))) {
+        let is_said = |d: &str| apart.iter().any(|(a, _)| a == d);
+        crate::wholedisk::warn_unstarted(sys, ctx.devs, is_said);
+    }
     crate::qubes::warn_unmounted_lvs(sys, &lvm, &dm, &lvs, only, qubes.as_ref(), dom0);
     warn_unbuildable(sys, &[&disks, &md, &dm], &luks_headers, &fstab_resolved);
     warn_unread_vgs(sys, &[&disks, &md, &dm], &lvm);

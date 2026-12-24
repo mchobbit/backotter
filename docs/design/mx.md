@@ -541,7 +541,9 @@ console-boot.py didn't know those words, so ht1.sh would have waited at the
 prompt until its time was up, on the source and on the restored disk. It knows
 them now, in a block marked `# t2-only: mx254luks`. That way no registered
 guest's cell gets a new key: a plain edit gives 34 cells one, this only
-`gate:selftest`. If the guest is ever registered, the two marker lines have to
+`gate:selftest`. SticTest2 has the file in its plumbing, though, and counts it
+whole: once this is on `main`, its canaries are due again, and its other cells
+wait for them. If the guest is ever registered, the two marker lines have to
 go, and vm-update and compare.py need the words too, in patterns of their own.
 
 There is one prompt per boot. The volume of /home opens with the copy in

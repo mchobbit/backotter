@@ -353,8 +353,8 @@ on the hosts; full commands in each script's header):
   multi-device btrfs is in scope (D2).
 - Take LUKS names from crypttab, else `cryptdm=`, `rd.luks.name=`,
   `luks.name=`, Arch's `cryptdevice=` (grub defaults, kernel cmdline,
-  loader entries, grub.cfg; for the volume `/` is on then limine.conf and
-  /etc/default/limine), else `luks-<UUID>`; alpine has no crypttab.
+  /etc/default/limine, loader entries, grub.cfg; for the volume `/` is
+  on limine.conf too), else `luks-<UUID>`; alpine has no crypttab.
   `cryptdevice=` and `cryptroot=` may give the device by any tag or path,
   and mean the volume `/` is on.
   Reopening costs 2-3 s of KDF a LUKS2 volume; the key stays in RAM.
@@ -608,21 +608,24 @@ Review fixes (2026-12-08, after f676ca61's two reviews):
   the tree has as it is, or a share (GlusterFS, Ceph, 9p, ...).
 - `source open` and `close` hold a lock (`source.json.lock`) for their
   whole run; one meeting the other's is `busy`.
-- Names: when the root names no mapping, the installed system's /boot,
-  /efi and /boot/efi are probed for loader entries, grub.cfg and
-  limine.conf (Limine's lines, old entries and other systems' among them,
-  name only the volume `/` is on, and only those that boot from it do; they
-  don't choose the btrfs root, and give way to the other loaders').  A line
-  with the volume's UUID goes before any other, in whichever file; one that
-  is a comment counts only where fstab uses its name, or when nothing else
-  names the volume.  `cryptdevice=` and `cryptroot=` with another tag or a
-  path name the volume `/` is on, the only one they open, and only when all
-  of them give it one name: the kernel numbers /dev/sda2 as it finds the
-  disks, on the stick maybe in another order.  The name on fstab's `/` line
-  is of a volume `/` is on: from a command line, in whichever file, no
-  other gets it.  Nor does another get a name that crypttab has, by a tag
-  or a link, for a volume here; the one `/` is on may, but not from Limine.
-  In doubt a volume stays `luks-<UUID>`, and one name never goes to two.
+- Names: unless crypttab names every LUKS volume, the one `/` is on by a
+  tag, the installed system's /boot, /efi and /boot/efi are probed for
+  loader entries, grub.cfg and limine.conf (Limine's lines don't choose
+  the btrfs root).  Under a wrong name another disk's files are backed
+  up as the machine's: a volume gets only a name that is certain, and
+  else stays `luks-<UUID>`.  The volume `/` is on, known by where `/`
+  was found, has fstab's name for `/`.  Where fstab has a tag there, it
+  is called as crypttab has it by a tag, then as the configuration has
+  (grub's defaults, /etc/kernel/cmdline, /etc/default/limine), then an
+  entry or Limine's line that boots it, and a comment last.  Such a line
+  has its UUID, or is `cryptdevice=` or `cryptroot=` with any tag or
+  path of its, as these open no other volume: the kernel numbers
+  /dev/sda2 as it finds the disks, on the stick maybe in another order.
+  No other volume gets that name, whatever crypttab or an old entry has.
+  Another is called as crypttab has it, else as the first line with its
+  UUID, a comment's last.  One name never goes to two: a system copied
+  to another disk keeps its names, so where `luks-<UUID>` is another
+  volume's, the one with that UUID is opened as `bko-luks-<UUID>`.
 - Roots: a btrfs root inside another (nspawn, containers) is content; with
   several ZFS boot environments at `/` and no bootfs, the canmount=on one;
   other boot environments' children are left unmounted and listed.

@@ -3960,7 +3960,9 @@ with the run's `layout.json`, field by field: the partitions, LUKS headers,
 volume groups, pools, subvolumes and filesystems, what mounts them, the boot
 loaders and the firmware's entries.  It gets the restore's `--reformat`, its
 `--fit-largest` where load's plan says it fitted the layout, and on a bigger
-disk `--grow`.  The attempt's record is `layout-compare.txt`.
+disk `--grow`.  The attempt's record is `layout-compare.txt`; of a value over
+500 characters it has only the part around the first difference, marked
+`(cut: ...)`, and the two dumps have the whole.
 
 **It is a note so far: it has never run on a real machine**, so what it finds,
 or that it couldn't be made, is printed, again just before the `RESULT`, and

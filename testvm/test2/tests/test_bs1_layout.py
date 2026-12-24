@@ -695,6 +695,63 @@ class Rest(Compare):
         self.assertEqual(sorted(p.name for p in d.iterdir()), ["bs1-layout", "judge.py"])
 
 
+class LongValues(Compare):
+    """judge.py cuts each value at 200 characters and doesn't mark it: two that
+    differ only after that were printed alike."""
+
+    def sides(self, src, dst, key):
+        """The two values and the rest of the only DIFF line, which is KEY's."""
+        out = self.differs(src, dst, key + ": ")
+        return re.fullmatch(r'DIFF \S+: (.*) -> (.*?)( \(cut: .*\))?', one(r"^DIFF .*$", out, "the difference")).groups()
+
+    def test_a_kernel_command_lines_last_word(self):
+        for guest in ("deepin25", "guix15-luks", "mageia10", "nixos2605", "pearos2611", "truenas25"):
+            with self.subTest(guest):
+                src, dst = pair(guest)
+                g = dst["boot"]["grub"]["grub_cfg"]
+                old = g["default_linux"]
+                self.assertGreater(len(old), 200)
+                g["default_linux"] += " bko.extra=1"
+                self.assertEqual(self.sides(src, dst, "boot.grub.grub_cfg.default_linux"),
+                                 (json.dumps(old), json.dumps(old + " bko.extra=1"), None))
+
+    def test_what_judge_compares_under_another_name(self):
+        """judge.py sorts the mounts, and drops and sorts boot entries: neither side's line in the dump has the number it says."""
+        src, dst = pair("solus49")
+        long = "rw,lowerdir=" + "/l" * 120
+        for d, at, last in ((src, 0, "a"), (dst, len(dst["storage"]["mounts"]), "b")):
+            d["storage"]["mounts"].insert(at, {"source": "overlay", "target": "/~", "fstype": "overlay", "options": long + last})
+        n = len(src["storage"]["mounts"]) - 1
+        self.assertEqual(self.sides(src, dst, f"storage.mounts.{n}.options"), (f'"{long}a"', f'"{long}b"', None))
+
+    def test_a_very_long_one(self):
+        """An ESP's image is 700 KB: only what is around the first difference, and that it was cut."""
+        src, dst = pair("solus49")
+        head, tail = "h" * 5000, "t" * 90000
+        for d, own in ((src, "OLD"), (dst, "NEWER")):
+            d["storage"]["fstab"][0]["options"] = head + own + tail
+        a, b, cut = self.sides(src, dst, "storage.fstab.0.options")
+        self.assertEqual(a, "..." + "h" * 60 + "OLD" + "t" * 197 + "...")
+        self.assertEqual(b, "..." + "h" * 60 + "NEWER" + "t" * 195 + "...")
+        self.assertEqual(cut, " (cut: from character 4942 of 95005 and 95007)")
+        # At its very start, at its end, and one the other dump hasn't got.
+        src["storage"]["fstab"][0]["options"] = "x" + tail
+        dst["storage"]["fstab"][0]["options"] = "y" + tail
+        self.assertEqual(self.sides(src, dst, "storage.fstab.0.options")[:2], tuple(f'"{c}' + "t" * 258 + "..." for c in "xy"))
+        src["storage"]["fstab"][0]["options"] = tail
+        dst["storage"]["fstab"][0]["options"] = tail + ",ro"
+        self.assertEqual(self.sides(src, dst, "storage.fstab.0.options")[:2], ("..." + "t" * 60 + '"', "..." + "t" * 60 + ',ro"'))
+        del src["storage"]["fstab"][0]["options"]
+        self.assertEqual(self.sides(src, dst, "storage.fstab.0.options")[:2], ('"<absent>"', '"' + "t" * 259 + "..."))
+
+    def test_words_that_look_like_the_lines_own(self):
+        src, dst = pair("solus49")
+        text = 'a: "b" -> "c" (cut: d), ' + "e" * 600
+        src["storage"]["fstab"][0]["options"], dst["storage"]["fstab"][0]["options"] = text + "1", text + "2"
+        line = one(r"^DIFF .*$", self.differs(src, dst, "storage.fstab.0.options"), "the difference")
+        self.assertEqual(line, 'DIFF storage.fstab.0.options: ...{0}1" -> ...{0}2" (cut: from character 570 of 631 and 631)'.format("e" * 60))
+
+
 class Step(Compare):
     """bs1-verify's step: a note that can't fail a run or stop it, until
     LAYOUT=check."""
@@ -772,13 +829,13 @@ class Step(Compare):
         """What differs may be at the end of one, and the words of a rule are said nowhere else."""
         src, dst = pair("solus49")
         for d, last in ((src, "quiet"), (dst, "splash")):
-            d["storage"]["fstab"][0]["options"] = "x-of=" + "a" * 160 + "," + last
+            d["storage"]["fstab"][0]["options"] = "x-of=" + "a" * 230 + "," + last
         old = [f"/dev/disk/by-label/{c * 60}" for c in "abcdef"]
         disk(src)["links"] += old
         out, _ = self.step(self.drive(), src, dst)
         self.assertEqual(out.splitlines()[:2], [
             "        allowed: the label of what had the whole disk before: " + "; ".join(old),
-            '        DIFF storage.fstab.0.options: "x-of={0},quiet" -> "x-of={0},splash"'.format("a" * 160)])
+            '        DIFF storage.fstab.0.options: "x-of={0},quiet" -> "x-of={0},splash"'.format("a" * 230)])
 
     def test_what_cant_be_made(self):
         both = pair("solus49")

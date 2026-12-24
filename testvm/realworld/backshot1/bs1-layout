@@ -22,8 +22,9 @@ the 80 kept pairs of dumps (README.md, "After the first boot: the layout
 comparison").
 
 Prints the rules' lines and judge.py's (DIFF KEY: SOURCE -> RESTORED; the
-storage's before the boot's, as bs1-verify shows only the first 40), and last
-"differences: N".  Exit 0: none; 1: some; 2: it couldn't be made.
+storage's before the boot's, as bs1-verify shows only the first 40; of a value
+over LONG characters only the part around the first difference, "(cut: ...)"),
+and last "differences: N".  Exit 0: none; 1: some; 2: it couldn't be made.
 """
 
 import json
@@ -571,6 +572,49 @@ def judge():
     raise FileNotFoundError("judge.py isn't beside this script")
 
 
+# Runs judge.py as it is, but for its cut of a difference's two values at 200
+# characters each, which it doesn't mark: a word more at the end of a kernel
+# command line gave the same text twice.  They are judge.py's values, not looked
+# up in the dumps, because it sorts lists, drops boot entries and renames dm-N
+# and md-N before it compares.  (Without the cut in judge.py itself nearly every
+# HoltTest2 cell would be due again.)
+WHOLE = """
+import json, runpy, sys
+class Whole(str):
+    def __getitem__(self, at):
+        return self if at == slice(200) else str(self)[at]
+dumps = json.dumps
+json.dumps = lambda *a, **k: Whole(dumps(*a, **k))
+del sys.argv[0]
+runpy.run_path(sys.argv[0], run_name="__main__")
+"""
+LONG, BEFORE, AFTER = 500, 60, 200
+
+
+def values(line):
+    """A DIFF line's name, and its two values as JSON; None where it hasn't two."""
+    end = json.JSONDecoder().raw_decode
+    for m in re.finditer(": ", line):
+        try:
+            mid = end(line, m.end())[1]
+            if line.startswith(" -> ", mid) and end(line, mid + 4)[1] == len(line):
+                return line[:m.end()], line[m.end():mid], line[mid + 4:]
+        except ValueError:
+            pass
+    return None
+
+
+def cut(line):
+    """LINE; with a value over LONG characters, only the part of both around the first difference, and says so."""
+    found = values(line) if len(line) > LONG else None
+    if not found or max(map(len, found[1:])) <= LONG:
+        return line
+    name, *both = found
+    at = max(len(os.path.commonprefix(both)) - BEFORE, 0)
+    a, b = ("..." * (at > 0) + v[at:at + BEFORE + AFTER] + "..." * (len(v) > at + BEFORE + AFTER) for v in both)
+    return f"{name}{a} -> {b} (cut: from character {at + 1} of {len(both[0])} and {len(both[1])})"
+
+
 def main():
     args, opts, pct = sys.argv[1:], ["--nvram-kept"], None
     while len(args) > 2 and args[0] in ("--reformat", "--fit-pct"):
@@ -602,11 +646,11 @@ def main():
         for p, d in zip(paths, both):
             with open(p, "w", encoding="utf-8") as f:
                 json.dump(d, f)
-        r = subprocess.run([sys.executable, "-B", judge(), *opts, *paths], stdin=subprocess.DEVNULL, stdout=subprocess.PIPE,
+        r = subprocess.run([sys.executable, "-IBc", WHOLE, judge(), *opts, *paths], stdin=subprocess.DEVNULL, stdout=subprocess.PIPE,
                            stderr=subprocess.PIPE, encoding="utf-8", errors="backslashreplace", timeout=300)
     lines = r.stdout.rstrip("\n").split("\n")
     diffs = sorted((x for x in lines if x.startswith("DIFF ")), key=lambda x: bool(re.match(r"DIFF (host|os|firmware|boot|keyboard|time)\.", x)))
-    print(f"judge.py {' '.join(opts)}:", *diffs, *(x for x in lines if not x.startswith("DIFF ")), sep="\n")
+    print(f"judge.py {' '.join(opts)}:", *map(cut, diffs), *(x for x in lines if not x.startswith("DIFF ")), sep="\n")
     # (judge.py exits 1 for a difference, and for a crash.)
     m = re.search(r"^(\d+) differences, \d+ ignored, of \d+ fields$", r.stdout, re.M)
     if not m or r.returncode != min(int(m.group(1)), 1):

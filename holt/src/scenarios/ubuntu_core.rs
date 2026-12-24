@@ -682,6 +682,25 @@ fn snapcore_guest() {
     );
 }
 
+/// pc-core.img written anew (a gadget's update) since another dump in this
+/// boot: BIOS Boot is read through its own node, as it is now, not through
+/// the whole disk's, whose cache (vda here) the mounted ones have kept.
+#[test]
+fn snapcore_reads_bios_boot_as_it_is_now() {
+    let t = snapcore_tree(false);
+    let mut now = std::fs::read(t.p("/dev/vda1")).unwrap();
+    now[2047] = 0xa5;
+    t.file("/dev/vda1", &now);
+    let v = snapcore_run(&snapcore_sys(&t, ""));
+    assert_eq!(
+        s(
+            &v,
+            &["boot", "snapcore", "boot_areas", "bios_boot", "sha256"]
+        ),
+        crate::bytes::sha256_hex(&now[..2048])
+    );
+}
+
 /// uc24-fde: both LUKS2 headers kept (dump writes them beside the layout,
 /// their SHA-256 in `storage.luks_headers`), written back by
 /// luksHeaderRestore and opened with the recovery key's key file: no
@@ -947,7 +966,8 @@ fn snapcore_unreadable_state_is_warned_of() {
 fn snapcore_boot_areas_read_short_are_said() {
     let t = snapcore_tree(false);
     let img = std::fs::read(t.p("/dev/vda")).unwrap();
-    t.file("/dev/vda", &img[..2050 * 512]);
+    t.file("/dev/vda", &img[..2050 * 512])
+        .file("/dev/vda1", &img[2048 * 512..2050 * 512]);
     let v = snapcore_run(&snapcore_sys(&t, ""));
     let sc = v.at(&["boot", "snapcore"]).unwrap();
     assert_eq!(sc.get("boot_areas"), Some(&Value::Null));

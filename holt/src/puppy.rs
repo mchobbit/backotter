@@ -533,7 +533,7 @@ fn esp_json(sys: &Sys, disk_path: &str, p: &Value) -> Value {
         .set("fstype", fstype(p))
         .set("volume_id", s(p, &["content", "uuid"]))
         .set("label", s(p, &["content", "label"]));
-    let Some(src) = sys.open_dev(disk_path) else {
+    let Some((src, start)) = sys.open_part(&node(p), disk_path, start) else {
         return base.set("read", false).build();
     };
     let part = OffsetSource {

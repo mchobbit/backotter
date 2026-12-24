@@ -8,6 +8,7 @@
 
 use super::audit_probe::{SECTORS, START, ext4, machine, mbr_disk, planned, uuid};
 use super::audit_r2bugreport::{add_data_disk, planned_on};
+use super::cachyos::limine_fallback;
 use super::kdelinux::{kdelinux_runner, kdelinux_tree};
 use super::{MIB, arr, run, ubuntu_core};
 use crate::json::Value;
@@ -88,6 +89,156 @@ fn an_unmounted_noauto_filesystem_is_said_and_a_mounted_one_is_not() {
             "{}",
             n.text
         );
+    }
+}
+
+/// load's `not_restored` notes for dump V, each "DEVICE MOUNT WHAT", in a
+/// plan with no problem.
+fn not_restored(v: &Value) -> Vec<String> {
+    let b = planned(v);
+    assert!(b.problems.is_empty(), "{:?}", b.problems);
+    b.coded_notes()
+        .iter()
+        .filter(|n| n.code == NoteCode::NotRestored)
+        .map(|n| {
+            let f = |k: &str| n.field(k).and_then(Value::as_str).unwrap_or("-");
+            format!("{} {} {}", f("device"), f("mount"), f("what"))
+        })
+        .collect()
+}
+
+/// The ESP as /boot, the kernels on it (`CachyOS`'s Limine), that fstab
+/// mounts but this boot didn't: the dump says so as on Gentoo, once and
+/// whatever type fstab's line has, and load's plan has its note.  Nothing
+/// is said of one that is mounted, at /boot or elsewhere, that fstab
+/// doesn't name (as on Proxmox), or whose place has no kernels.  fstab's
+/// `/boot/` or `//boot` is /boot, and said so; in a dump made before QA 24,
+/// which has it as fstab does, too.
+#[test]
+fn an_unmounted_esp_is_said_where_fstab_has_it_at_boot() {
+    const SPEC: &str = "PARTUUID=1b5f04ed-e731-4ac6-933e-83ff25657722";
+    const ROOT: &str = "UUID=10111213-1415-1617-1819-1a1b1c1d1e1f / ext4 defaults 0 1";
+    for (line, at, said) in [
+        ("/boot vfat umask=0077 0 2", None, true),
+        ("/boot auto noauto,nofail 0 2", None, true),
+        ("/boot/ vfat umask=0077 0 2", None, true),
+        ("//boot vfat umask=0077 0 2", None, true),
+        ("/boot vfat umask=0077 0 2", Some("/boot"), false),
+        ("/boot/ vfat umask=0077 0 2", Some("/boot"), false),
+        ("/boot vfat noauto 0 2", Some("/mnt/esp"), false),
+        ("/efi auto noauto 0 2", None, false),
+        ("", None, false),
+    ] {
+        let t = limine_fallback(true);
+        let esp = if line.is_empty() { "#" } else { SPEC };
+        t.file("/etc/fstab", format!("{ROOT}\n{esp} {line}\n"));
+        let mut mounts = "26 1 254:2 / / rw shared:1 - ext4 /dev/vda2 rw\n".to_string();
+        if let Some(at) = at {
+            mounts += &format!("27 26 254:1 / {at} rw shared:2 - vfat /dev/vda1 rw,fmask=0077\n");
+        }
+        t.file("/proc/self/mountinfo", mounts);
+        if at != Some("/boot") {
+            std::fs::remove_dir_all(t.p("/boot")).unwrap();
+            t.dir("/boot");
+        }
+        let v = run(&t, true, FakeRunner::default());
+        let w: Vec<&str> = arr(&v, &["warnings"])
+            .iter()
+            .filter_map(Value::as_str)
+            .filter(|w| w.contains("vfat") || w.contains("vda1"))
+            .collect();
+        let notes = not_restored(&v);
+        if said {
+            let text = format!(
+                "fstab mounts a vfat /boot ({SPEC}), but nothing is mounted there: this dump has no ESP and a backup would have none of its files; mount /boot and dump again"
+            );
+            assert_eq!(w, [text], "{line}");
+            assert_eq!(notes, ["vda1 /boot unmounted_fs"], "{line}");
+            let old = v
+                .compact()
+                .replace(r#""file":"/boot""#, r#""file":"/boot/""#);
+            let old = not_restored(&crate::json::parse(&old).unwrap());
+            assert_eq!(old, ["vda1 /boot/ unmounted_fs"], "{line}");
+        } else {
+            assert!(w.is_empty(), "{line}, at {at:?}: {w:?}");
+            assert!(notes.is_empty(), "{line}, at {at:?}: {notes:?}");
+        }
+    }
+}
+
+/// The same with something else mounted at /boot, so that this dump may have
+/// another ESP: said as any other filesystem.
+#[test]
+fn an_unmounted_esp_is_said_where_another_is_mounted_at_boot() {
+    let t = limine_fallback(true);
+    let fstab = "UUID=10111213-1415-1617-1819-1a1b1c1d1e1f / ext4 defaults 0 1\nPARTUUID=1b5f04ed-e731-4ac6-933e-83ff25657722 /boot vfat umask=0077 0 2\n";
+    t.file("/etc/fstab", fstab);
+    let mounts =
+        "26 1 254:2 / / rw shared:1 - ext4 /dev/vda2 rw\n27 26 0:50 / /boot rw - tmpfs tmpfs rw\n";
+    t.file("/proc/self/mountinfo", mounts);
+    let v = run(&t, true, FakeRunner::default());
+    let w = warned(&v, "vda1");
+    let what = "vda1 holds vfat";
+    let how =
+        " that nothing had mounted (fstab's line for /boot): no backup of files has what is on it";
+    assert!(
+        w.len() == 1 && w[0].starts_with(what) && w[0].contains(how),
+        "{w:?}"
+    );
+}
+
+/// Another system's ESP, on a disk of its own, that fstab has at /boot and
+/// nothing had mounted, beside a system whose backup is its own tree: said
+/// once, as any other filesystem there, and not that the dump has no ESP or
+/// that mounting this one helps.
+#[test]
+fn another_systems_esp_at_boot_is_said_once_beside_an_own_tree() {
+    let mut img = mbr_disk(&crate::probe::fat::sample::fat16(20_000, 7, "OLD"));
+    img[446 + 4] = 0xef;
+    for line in ["/boot vfat", "/boot/ auto"] {
+        for kde in [true, false] {
+            let t = if kde {
+                kdelinux_tree(true)
+            } else {
+                ubuntu_core::snapcore_tree(false)
+            };
+            t.disk("sdk", "8:160", &img, 512)
+                .partition("sdk", "sdk1", "8:161", 1, START, SECTORS, &img);
+            let fstab = std::fs::read_to_string(t.p("/etc/fstab")).unwrap_or_default();
+            t.file(
+                "/etc/fstab",
+                format!("{fstab}/dev/sdk1 {line} noauto 0 2\n"),
+            );
+            let v = if kde {
+                run(&t, true, kdelinux_runner())
+            } else {
+                ubuntu_core::snapcore_run(&ubuntu_core::snapcore_sys(&t, ""))
+            };
+            let w = warned(&v, "sdk1");
+            let what = "sdk1 holds vfat \"OLD\" that nothing had mounted (fstab's line for /boot, noauto): no backup of files has what is on it";
+            assert!(w.len() == 1 && w[0].starts_with(what), "{line}: {w:#?}");
+        }
+    }
+}
+
+/// An ext4 /boot in a partition of the ESP's type (parted's `boot` flag on
+/// a GPT gives it that), unmounted when the dump was made: said as any
+/// other filesystem, by the dump and by load.
+#[test]
+fn an_unmounted_ext4_boot_typed_as_an_esp_is_said() {
+    for on in ["/boot", "/boot/"] {
+        let fstab = format!("UUID={} {on} ext4 noauto 0 2\n", uuid(0x33));
+        let t = machine("unbacked-ext4-esp", &fstab, "");
+        let mut img = mbr_disk(&ext4(0x33, "boot"));
+        img[446 + 4] = 0xef;
+        t.disk("sdk", "8:160", &img, 512)
+            .partition("sdk", "sdk1", "8:161", 1, START, SECTORS, &img);
+        let v = run(&t, true, FakeRunner::default());
+        let w = warned(&v, "/boot");
+        let what =
+            "sdk1 holds ext4 \"boot\" that nothing had mounted (fstab's line for /boot, noauto): ";
+        assert!(w.len() == 1 && w[0].starts_with(what), "{on}: {w:?}");
+        assert_eq!(not_restored(&v), ["sdk1 /boot unmounted_fs"], "{on}");
     }
 }
 

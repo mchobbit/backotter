@@ -67,7 +67,6 @@ pub const ARMS: &[Arm] = &[
     }),
     ("xfslog::parse_logprint", |t, _b| d(bko_holt::xfslog::parse_logprint(t))),
     ("report::zfs", |t, _b| {
-        d(bko_holt::report::parse_zfs_get(t));
         d(bko_holt::report::parse_zpool_status_text(t, "rpool").map(|v| v.compact()));
     }),
     ("report::btrfs", |t, _b| {

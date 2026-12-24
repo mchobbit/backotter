@@ -103,21 +103,71 @@ pub fn cmdline(line: &str, c: &Change) -> String {
     format!("{lead}{}{trail}", new.join(" "))
 }
 
+/// TEXT of fstab's as the dump has it, which reads what isn't UTF-8 as
+/// U+FFFD: one for a byte, or for up to three that start a longer character.
+fn as_dumped(text: &str) -> String {
+    String::from_utf8_lossy(&Raw::bytes(text)).into_owned()
+}
+
+/// Whether fstab's line of the fields F names change C's filesystem: as the
+/// dump's fstab does, or by its UUID, once rewritten.  None where the dump's
+/// fstab doesn't tell: it hasn't that spec, or only one of this filesystem's
+/// that a byte that isn't UTF-8 (U+FFFD there) makes look alike.
+fn names_it(f: &[&str], c: &Change) -> Option<bool> {
+    let spec = mounts::unescape(f[0]);
+    if c.specs.contains(&spec) || spec == format!("UUID={}", c.uuid) {
+        return Some(true);
+    }
+    let spec = mounts::unescape(&as_dumped(f[0]));
+    (c.other_specs.contains(&spec) && !c.specs.contains(&spec)).then_some(false)
+}
+
+/// The type fstab's line of the fields F gets, where it is one of change C's
+/// filesystem: of the old type, unless it names another, or, with AUTO, one
+/// that names it and is of a type mount finds it by: the old one, `auto` or a
+/// list (the new one's, once rewritten).
+fn new_fstab_type(f: &[&str], c: &Change, auto: bool) -> Option<String> {
+    let finds = reformat::finds(f[2], &c.from) || reformat::finds(f[2], &c.to);
+    let ours = f[2] == c.from || auto && f[2] != c.to && finds;
+    (ours && names_it(f, c).unwrap_or(!auto)).then(|| reformat::fstab_type(f[2], &c.from, &c.to))
+}
+
+/// Whether fstab's LINE is one of change C's `covering`: another
+/// filesystem's, which goes with C's folded mounts.
+fn covers(line: &str, c: &Change) -> bool {
+    mounts::parse_fstab(&as_dumped(line))
+        .into_iter()
+        .any(|e| c.covering.contains(&[e.spec, e.file, e.vfstype, e.options]))
+}
+
 /// fstab with the reformatted filesystem's entries rewritten: its kept
-/// mount gets the new type, options and pass; its folded mounts go.  Every
-/// other line stays byte for byte.
+/// mount gets the new type, options and pass; its folded mounts go, with
+/// what would cover them.  Every other line stays byte for byte.
 pub fn fstab(text: &str, c: &Change) -> Result<String, String> {
+    // By `auto` and lists only where the old type's name doesn't find them
+    // all: beside a line of that type, another for the same place stays.
+    // Each is told by its spec then, one of the old type too.
+    fstab_by(text, c, false).or_else(|e| fstab_by(text, c, true).map_err(|_| e))
+}
+
+/// `fstab`, its entries as `new_fstab_type` finds them.
+fn fstab_by(text: &str, c: &Change, auto: bool) -> Result<String, String> {
+    // The mount points as mounts::parse_fstab has them, and so the dump (an
+    // older one has them as written).
+    let mount = mounts::mount_point(&c.mount);
+    let folded: Vec<String> = c.folded.iter().map(|f| mounts::mount_point(f)).collect();
     let mut out = String::new();
     let (mut kept, mut gone) = (false, Vec::new());
     for line in text.split_inclusive('\n') {
         let body = line.trim_end_matches('\n');
         // Fields as mounts::parse_fstab splits them (ASCII white space).
         let f: Vec<&str> = body.split_ascii_whitespace().collect();
-        if f.len() >= 3 && !f[0].starts_with('#') && f[2] == c.from {
+        let entry = f.len() >= 3 && !f[0].starts_with('#');
+        if let Some(ty) = entry.then(|| new_fstab_type(&f, c, auto)).flatten() {
             // fstab(5)'s octal escapes (\040, \011, \012, \134, any \NNN)
             // decoded for the match; the line keeps its own spelling.
-            let file = mounts::unescape(f[1]);
-            if file == c.mount {
+            let file = mounts::mount_point(&mounts::unescape(f[1]));
+            if file == mount {
                 let dump = f.get(4).copied().unwrap_or("0");
                 // By its UUID, which stays, where it named the label that
                 // is cut (not by the cut one: two can be cut alike).
@@ -127,18 +177,25 @@ pub fn fstab(text: &str, c: &Change) -> Result<String, String> {
                 } else {
                     f[0]
                 };
-                out += &format!(
+                let new = format!(
                     "{}\t{}\t{}\t{}\t{}\t{}",
-                    spec, f[1], c.to, c.options, dump, c.passno
+                    spec, f[1], ty, c.options, dump, c.passno
                 );
-                out += if line.ends_with('\n') { "\n" } else { "" };
                 kept = true;
-                continue;
+                // One that says all that already stays as it is.
+                if f.join("\t") != new {
+                    out += &new;
+                    out += if line.ends_with('\n') { "\n" } else { "" };
+                    continue;
+                }
             }
-            if c.folded.contains(&file) {
+            if folded.contains(&file) {
                 gone.push(file);
                 continue;
             }
+        }
+        if covers(line, c) {
+            continue;
         }
         out += line;
     }
@@ -150,15 +207,20 @@ pub fn fstab(text: &str, c: &Change) -> Result<String, String> {
             let f: Vec<&str> = l.split_ascii_whitespace().collect();
             f.len() >= 3
                 && !f[0].starts_with('#')
-                && mounts::unescape(f[1]) == c.mount
+                && mounts::mount_point(&mounts::unescape(f[1])) == mount
                 && f[2] == c.to
+                && names_it(&f, c) != Some(false)
         });
         if done && gone.is_empty() {
             return Ok(text.to_string());
         }
         return Err(format!("no {} line for {} in it", c.from, c.mount));
     }
-    if let Some(f) = c.folded.iter().find(|f| !gone.contains(f)) {
+    if let Some(f) = folded.iter().find(|f| !gone.contains(f)) {
+        // Run again too: a kept line that says `auto` is still one of its.
+        if gone.is_empty() && out == text {
+            return Ok(out);
+        }
         return Err(format!("no {} line for {f} in it", c.from));
     }
     Ok(out)
@@ -996,9 +1058,15 @@ impl Raw {
 
     /// TEXT (this file's, edited) as bytes, each stand-in its byte again.
     fn encode(&self, text: &str) -> Vec<u8> {
-        if !self.mapped {
-            return text.as_bytes().to_vec();
+        if self.mapped {
+            Self::bytes(text)
+        } else {
+            text.as_bytes().to_vec()
         }
+    }
+
+    /// TEXT as bytes, each stand-in in it its byte again.
+    fn bytes(text: &str) -> Vec<u8> {
         let mut out = Vec::with_capacity(text.len());
         for ch in text.chars() {
             if Self::is_stand_in(ch) {
@@ -2117,9 +2185,13 @@ mod tests {
             features: vec![],
             compat_ro: vec![],
             features_from: String::new(),
+            fstab_type: "xfs".into(),
             options: "noatime".into(),
             dropped: vec![],
             passno: 0,
+            specs: vec![],
+            other_specs: vec![],
+            covering: vec![],
         }
     }
 
@@ -2155,6 +2227,356 @@ tmpfs                                     /tmp           tmpfs   defaults,noatim
                 .unwrap_err()
                 .contains("no btrfs line for /")
         );
+    }
+
+    /// Specs `reformatted`'s dump finds no device for: a disk that isn't
+    /// there, one by a label that isn't UTF-8, a bind mount.
+    const NOWHERE: [&str; 3] = ["UUID=w", "LABEL=W\u{fffd}", "/srv/w"];
+
+    /// `--reformat MOUNT=xfs` of a system whose fstab is TEXT, its lines of
+    /// UUID=u or LABEL=longer-than-xfs on vda2 (a FROM, btrfs with a
+    /// subvolume a line), UUID=v on vda3, NOWHERE's and those of labels that
+    /// start with W on no device: the fstab the boot stage leaves, twice run,
+    /// or the plan's refusal.  What isn't UTF-8 is U+FFFD in TEXT, as in the
+    /// dump: there for one byte, and for two that start a longer character.
+    fn reformatted(from: &str, mount: &str, text: &str) -> Result<String, String> {
+        let [one, two] = [&b"\xf6"[..], b"\xe2\x80"].map(|bad| {
+            let bytes = |text: &str| {
+                let parts: Vec<&[u8]> = text.split('\u{fffd}').map(str::as_bytes).collect();
+                parts.join(bad)
+            };
+            let out = reformatted_bytes(from, mount, &bytes(text))?;
+            let shown = String::from_utf8_lossy(&out).into_owned();
+            assert_eq!(out, bytes(&shown), "{shown}");
+            Ok(shown)
+        });
+        assert_eq!(one, two, "{text}");
+        one
+    }
+
+    /// `reformatted`, of fstab's bytes RAW.
+    fn reformatted_bytes(from: &str, mount: &str, raw: &[u8]) -> Result<Vec<u8>, String> {
+        let text = &*String::from_utf8_lossy(raw);
+        let on = |e: &mounts::FstabEntry| match e.spec.as_str() {
+            "UUID=v" => Some("vda3"),
+            spec if spec.starts_with("LABEL=W") || NOWHERE.contains(&spec) => None,
+            _ => Some("vda2"),
+        };
+        let lines = mounts::parse_fstab(text);
+        let lines: Vec<String> = lines.iter().map(|e| e.to_json(on(e)).compact()).collect();
+        let v = crate::json::parse(&format!(
+            r#"{{"format": "bko-holt", "schema": 1, "os": {{"id": "arch"}},
+                "storage": {{"disks": [{{"name": "vda", "partitions": [
+                    {{"name": "vda2", "number": 2, "content": {{"type": "{from}", "uuid": "u", "label": "longer-than-xfs"}}}},
+                    {{"name": "vda3", "number": 3, "content": {{"type": "ext4", "uuid": "v"}}}}]}}],
+                  "btrfs": [], "fstab": [{}]}},
+                "boot": {{"loader": {{"name": "systemd-boot"}}, "kernels": {{"installed": [{{"version": "6.18.60"}}]}},
+                          "packages": {{"xfsprogs": "6.13.0"}}}}}}"#,
+            lines.join(", ")
+        ))
+        .unwrap();
+        let r = reformat::work_out(&v, &[(mount.to_string(), "xfs".to_string())]);
+        if let Some(p) = r.problems.iter().next() {
+            return Err(format!("plan: {p}"));
+        }
+        let raw = Raw::decode(raw.to_vec()).unwrap();
+        let out = fstab(&raw.text, &r.changes[0]).map_err(|e| format!("boot: {e}"))?;
+        assert_eq!(
+            fstab(&out, &r.changes[0]).as_ref(),
+            Ok(&out),
+            "run again: {text}"
+        );
+        // The plan's note says what the line gets.
+        let lines = mounts::parse_fstab(&out);
+        let ty = &lines.iter().find(|e| e.file == mount).unwrap().vfstype;
+        let note = format!("fstab's {mount}: {ty} with ");
+        assert!(
+            r.notes.iter().any(|n| n.starts_with(&note)),
+            "{note}: {:?}",
+            r.notes
+        );
+        let out = raw.encode(&out);
+        // And names each line of another filesystem that goes, and no other.
+        let left = mounts::parse_fstab(&String::from_utf8_lossy(&out));
+        let gone: Vec<String> = mounts::parse_fstab(text)
+            .iter()
+            .filter(|e| on(e) != Some("vda2") && !left.contains(e))
+            .map(|e| format!("{} ({}, {})", e.file, e.spec, e.vfstype))
+            .collect();
+        let named: Vec<&str> = r
+            .notes
+            .iter()
+            .filter_map(|n| {
+                n.strip_prefix("fstab's other line for ")?
+                    .split_once(" goes too")
+            })
+            .map(|(line, _)| line)
+            .collect();
+        assert_eq!(named, gone, "{text}");
+        Ok(out)
+    }
+
+    /// An fstab line's type may be `auto`, or a list mount tries in turn
+    /// (QA 54): the boot stage finds the filesystem's line by either, and
+    /// leaves what finds the new type.  Where it wouldn't, by any other
+    /// type, the plan refuses, before anything is erased.
+    #[test]
+    fn fstab_lines_of_auto_and_of_several_types() {
+        for (ty, want) in [
+            ("ext4", "xfs"),
+            ("auto", "auto"),
+            ("ext4,auto", "xfs,auto"),
+            ("auto,ext4", "auto,xfs"),
+            ("ext3,ext4", "ext3,xfs"),
+            ("ext4,xfs", "xfs"),
+        ] {
+            assert_eq!(
+                reformatted(
+                    "ext4",
+                    "/home",
+                    &format!("# a line\nUUID=u /home {ty} noatime,data=ordered 0 2\n")
+                ),
+                Ok(format!("# a line\nUUID=u\t/home\t{want}\tnoatime\t0\t0\n")),
+                "{ty}"
+            );
+        }
+        // However it writes its mount point, which the dump has as the
+        // kernel does (QA 24): what is kept keeps its spelling.
+        assert_eq!(
+            reformatted("ext4", "/home", "UUID=u //home/ auto noatime 0 2\n").as_deref(),
+            Ok("UUID=u\t//home/\tauto\tnoatime\t0\t0\n")
+        );
+        assert_eq!(
+            reformatted(
+                "btrfs",
+                "/srv",
+                "UUID=u /srv/ btrfs,auto noatime,subvol=/@ 0 0\nUUID=u /srv//a/ auto subvol=/@a 0 0\nUUID=v /./srv/a btrfs noauto 0 0\n"
+            )
+            .as_deref(),
+            Ok("UUID=u\t/srv/\txfs,auto\tnoatime\t0\t0\nUUID=v /./srv/a btrfs noauto 0 0\n")
+        );
+        // The new type's already: as it is.
+        let new = "UUID=u /home xfs defaults 0 2\n";
+        assert_eq!(reformatted("ext4", "/home", new).as_deref(), Ok(new));
+        // Nor by a label that isn't UTF-8, which the boot stage reads
+        // otherwise than the dump.
+        for (spec, ty) in [
+            ("UUID=u", "ext3"),
+            ("UUID=u", "ext2,ext3"),
+            ("UUID=u", "xfs,ext3"),
+            ("LABEL=D\u{fffd}", "auto"),
+        ] {
+            assert_eq!(
+                reformatted(
+                    "ext4",
+                    "/home",
+                    &format!("{spec} /home {ty} defaults 0 2\n")
+                ),
+                Err(format!(
+                    "plan: --reformat /home=xfs: fstab mounts /home as {ty}, but vda2 holds ext4; make that ext4 on the source and back up again"
+                ))
+            );
+        }
+        // By the label that is cut, so by its UUID now; and another
+        // filesystem's line for the same place stays.
+        assert_eq!(
+            reformatted(
+                "ext4",
+                "/mnt",
+                "LABEL=longer-than-xfs /mnt auto noauto 0 2\nUUID=v /mnt auto noauto,user 0 0\n"
+            ),
+            Ok("UUID=u\t/mnt\tauto\tnoauto\t0\t0\nUUID=v /mnt auto noauto,user 0 0\n".to_string())
+        );
+        // Beside one of the old type, its own second line stays too.
+        let two = "UUID=u /home ext4 defaults 0 2\nUUID=u /home auto noauto 0 0\n";
+        assert_eq!(
+            reformatted("ext4", "/home", two).as_deref(),
+            Ok("UUID=u\t/home\txfs\tdefaults\t0\t0\nUUID=u /home auto noauto 0 0\n")
+        );
+        // A btrfs's other mounts, now directories.
+        let btrfs = |a: &str, b: &str, c: &str| {
+            format!(
+                "UUID=u / {a} subvol=/@,noatime 0 0\nUUID=u /home {b} subvol=/@home 0 0\nUUID=u /var/log {c} subvol=/@log 0 0\n"
+            )
+        };
+        for (a, b, c, want) in [
+            ("btrfs", "btrfs", "btrfs", "xfs"),
+            ("auto", "auto", "auto", "auto"),
+            ("btrfs", "auto", "btrfs,auto", "xfs"),
+            ("btrfs,auto", "btrfs", "auto", "xfs,auto"),
+        ] {
+            assert_eq!(
+                reformatted("btrfs", "/", &btrfs(a, b, c)),
+                Ok(format!("UUID=u\t/\t{want}\tnoatime\t0\t0\n")),
+                "{a} {b} {c}"
+            );
+        }
+        let two = btrfs("btrfs", "btrfs", "btrfs") + "UUID=u /home ext4 noauto 0 0\n";
+        assert_eq!(
+            reformatted("btrfs", "/", &two).as_deref(),
+            Ok("UUID=u\t/\txfs\tnoatime\t0\t0\nUUID=u /home ext4 noauto 0 0\n")
+        );
+        for (a, b, c, file) in [
+            ("auto", "xfs", "auto", "/home"),
+            ("xfs", "auto", "auto", "/"),
+            ("xfs", "btrfs", "btrfs", "/"),
+        ] {
+            assert_eq!(
+                reformatted("btrfs", "/", &btrfs(a, b, c)),
+                Err(format!(
+                    "plan: --reformat /=xfs: fstab mounts {file} as xfs, but vda2 holds btrfs; make that btrfs on the source and back up again"
+                )),
+                "{a} {b} {c}"
+            );
+        }
+    }
+
+    /// Where a line is found by `auto` or a list, each must name the
+    /// filesystem as the dump has it, one of the old type too (QA 54):
+    /// another disk's btrfs for /home, not mounted at boot, stays.  A label
+    /// that isn't UTF-8 can't be told then, so the plan refuses the `auto`
+    /// line beside it.
+    #[test]
+    fn an_auto_fstab_line_leaves_another_filesystems_alone() {
+        let other = "UUID=v /home btrfs noauto,user 0 0\n";
+        let mine = |a: &str, spec: &str, b: &str| {
+            format!("UUID=u / {a} subvol=/@,noatime 0 0\n{spec} /home {b} subvol=/@home 0 0\n")
+        };
+        for (a, b, want) in [
+            ("auto", "auto", "auto"),
+            ("auto", "btrfs", "auto"),
+            ("btrfs,auto", "btrfs", "xfs,auto"),
+        ] {
+            let want = format!("UUID=u\t/\t{want}\tnoatime\t0\t0\n{other}");
+            let text = mine(a, "UUID=u", b) + other;
+            assert_eq!(reformatted("btrfs", "/", &text), Ok(want), "{a} {b}");
+        }
+        let label = "LABEL=D\u{fffd}";
+        assert_eq!(
+            reformatted("btrfs", "/", &mine("btrfs", label, "btrfs")).as_deref(),
+            Ok("UUID=u\t/\txfs\tnoatime\t0\t0\n")
+        );
+        let no = "plan: --reformat /=xfs: fstab mounts / as auto, but vda2 holds btrfs; make that btrfs on the source and back up again";
+        assert_eq!(
+            reformatted("btrfs", "/", &mine("auto", label, "btrfs")),
+            Err(no.to_string())
+        );
+    }
+
+    /// A line of the old type for the same place that names another
+    /// filesystem is that one's (QA 54), and stays: another disk's, there or
+    /// not, or a bind mount's.  It was rewritten too, or in place of this
+    /// one's `auto` line, or went from a mount that is a directory now.  And
+    /// another's of the new type isn't this one's, rewritten before.
+    #[test]
+    fn a_line_of_the_old_type_may_be_another_filesystems() {
+        for other in std::iter::once("UUID=v").chain(NOWHERE) {
+            for (ty, want) in [("auto", "auto"), ("ext4", "xfs"), ("ext4,auto", "xfs,auto")] {
+                for theirs in ["ext4", "xfs"] {
+                    let other = format!("{other} /data {theirs} noauto,user 0 0\n");
+                    let text = format!("UUID=u /data {ty} data=ordered 0 2\n{other}");
+                    let want = format!("UUID=u\t/data\t{want}\tdefaults\t0\t0\n{other}");
+                    assert_eq!(reformatted("ext4", "/data", &text), Ok(want), "{text}");
+                }
+            }
+            for (a, b, want) in [
+                ("btrfs", "btrfs", "xfs"),
+                ("btrfs", "auto", "xfs"),
+                ("auto", "btrfs", "auto"),
+            ] {
+                for at in ["/", "/home"] {
+                    let other = format!("{other} {at} btrfs noauto,user 0 0\n");
+                    let text = format!(
+                        "UUID=u / {a} subvol=/@ 0 0\nUUID=u /home {b} subvol=/@home 0 0\n{other}"
+                    );
+                    let want = format!("UUID=u\t/\t{want}\tdefaults\t0\t0\n{other}");
+                    assert_eq!(reformatted("btrfs", "/", &text), Ok(want), "{text}");
+                }
+            }
+            // One with nothing to change stays as it is.
+            let text =
+                format!("UUID=u  /data  auto  noatime  0  0\n{other} /data xfs noauto 0 0\n");
+            assert_eq!(reformatted("ext4", "/data", &text).as_ref(), Ok(&text));
+        }
+        // Its own label looks like another's where neither is UTF-8: by type.
+        let c = Change {
+            folded: vec![],
+            specs: vec!["LABEL=\u{fffd}".into()],
+            other_specs: vec!["LABEL=\u{fffd}".into()],
+            ..change()
+        };
+        let out = fstab("LABEL=\u{10ffe4} / btrfs subvol=/@ 0 0\n", &c);
+        let want = "LABEL=\u{10ffe4}\t/\txfs\tnoatime\t0\t0\n";
+        assert_eq!(out.as_deref(), Ok(want));
+    }
+
+    /// Another filesystem's line for a mount that is a directory now goes
+    /// too (QA 54) where it would be mounted by itself at boot: over the
+    /// files restored there, or holding the boot up without its disk.  One
+    /// with `noauto` alone stays, and so does one of another type, or for the
+    /// mount that is still one.
+    #[test]
+    fn a_line_mounted_over_a_folded_mount_goes() {
+        for other in std::iter::once("UUID=v").chain(NOWHERE) {
+            for (options, goes) in [
+                ("compress=zstd", true),
+                ("nofail", true),
+                ("noauto", false),
+                ("noauto,x-systemd.automount", true),
+            ] {
+                for (a, b, want) in [
+                    ("btrfs", "btrfs", "xfs"),
+                    ("btrfs", "auto", "xfs"),
+                    ("auto", "btrfs", "auto"),
+                ] {
+                    for theirs in ["btrfs", "ext4", "xfs", "auto", "btrfs,auto"] {
+                        let home = format!("{other} /home {theirs} {options} 0 0\n");
+                        let root = format!("{other} / {theirs} {options} 0 0\n");
+                        let text = format!(
+                            "{home}UUID=u / {a} subvol=/@ 0 0\nUUID=u /home {b} subvol=/@home 0 0\n{root}"
+                        );
+                        let home = if goes && theirs == "btrfs" { "" } else { &home };
+                        let want = format!("{home}UUID=u\t/\t{want}\tdefaults\t0\t0\n{root}");
+                        assert_eq!(reformatted("btrfs", "/", &text), Ok(want), "{text}");
+                    }
+                }
+            }
+        }
+    }
+
+    /// What isn't UTF-8 in another filesystem's line is told as the dump has
+    /// it, up to three bytes one U+FFFD there: the line that the plan says
+    /// goes does, and those beside it stay byte for byte.  It stayed, and one
+    /// that says noauto went as this filesystem's own.
+    #[test]
+    fn a_line_with_bytes_that_arent_utf8_is_told_as_in_the_dump() {
+        // One byte, two and three of a longer character, one that starts
+        // none, and two that are each by themselves.
+        for bad in [
+            &b"\xe9"[..],
+            b"\xe9\xbb",
+            b"\xf0\x9f\x92",
+            b"\x80",
+            b"\xe9\xe9",
+        ] {
+            let label = [&b"LABEL=W"[..], bad, b"x"].concat();
+            let dumped = String::from_utf8_lossy(&label).into_owned();
+            let line = |rest: &str| [&label[..], rest.as_bytes()].concat();
+            let own = "UUID=u / btrfs subvol=/@ 0 0\nUUID=u /home btrfs subvol=/@home 0 0\n";
+            // The same filesystem's other lines, and a comment.
+            let stay = [
+                &b"# Datenpl\xe4tte \xe9\xbb\n"[..],
+                &line(" /home btrfs noauto 0 0\n"),
+                &line("  /home\text4 defaults 0 0\n"),
+                &line(" /srv btrfs compress=zstd 0 0\n"),
+                &line("y /home btrfs noauto,user 0 0 # \u{e9}\n"),
+            ]
+            .concat();
+            let goes = line(" /home btrfs compress=zstd 0 0\n");
+            let raw = [&goes, own.as_bytes(), &stay].concat();
+            let want = [&b"UUID=u\t/\txfs\tdefaults\t0\t0\n"[..], &stay].concat();
+            assert_eq!(reformatted_bytes("btrfs", "/", &raw), Ok(want), "{dumped}");
+        }
     }
 
     // Mount points and a spec with fstab(5)'s octal escapes: a space, a tab,
@@ -2227,6 +2649,25 @@ LABEL=My\\040Data /mnt/my\\040dat btrfs subvol=/@other 0 0\n\
         let out3 = fstab("UUID=x /mnt/trailing\\040 btrfs subvol=@ 0 0\n", &c3).unwrap();
         assert_eq!(out3, "UUID=x\t/mnt/trailing\\040\txfs\tnoatime\t0\t0\n");
         assert_eq!(fstab(&out3, &c3).unwrap(), out3);
+    }
+
+    /// QA 24: a line whose mount point has slashes or dots too many is
+    /// found by a dump's (clean, or an older one's as written), and what
+    /// is kept of it keeps its spelling.
+    #[test]
+    fn fstab_with_slashes_and_dots() {
+        let text = "UUID=x /srv/ btrfs subvol=/@ 0 0\nUUID=x /srv//a btrfs subvol=/@a 0 0\nUUID=x /./srv/b/ btrfs subvol=/@b 0 0\n";
+        for folded in [["/srv/a", "/srv/b"], ["/srv//a", "/./srv/b/"]] {
+            let c = Change {
+                mount: "/srv".into(),
+                folded: folded.map(String::from).to_vec(),
+                ..change()
+            };
+            let out = fstab(text, &c).unwrap();
+            assert_eq!(out, "UUID=x\t/srv/\txfs\tnoatime\t0\t0\n");
+            // Run again: left as it is.
+            assert_eq!(fstab(&out, &c).unwrap(), out);
+        }
     }
 
     /// A Slackware initrd's /rootfs, read back by rewrite --check: the new

@@ -341,6 +341,14 @@ fn deepin_unencrypted_and_broken() {
         assert!(code == "no_root" && text.contains(want), "{code}: {text}");
         all_closed(&f, &["/dev/vda"]);
     }
+    // A slash at the mount point's end is nothing to mount, nor here.
+    let mut root = roota();
+    root[0].1 = FSTAB.replace("UUID=DD /persistent", "UUID=DD /persistent/");
+    let f = plain(&root, &dde_data());
+    let (c, v) = open(&f, &opts(&["vda"], &[]));
+    ok_or_show(c, &v, &f);
+    assert_eq!(State::load(&f, STATE).unwrap().unwrap().view, want_view());
+
     let mut root = roota();
     root[0].1 = FSTAB.replace("UUID=DD /persistent", "UUID=DD /data");
     let f = plain(&root, &dde_data());

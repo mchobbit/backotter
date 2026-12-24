@@ -4,16 +4,16 @@
   "platform": "linux-two-prompts",
   "keyboard": {
     "console": {
-      "source": "/etc/default/keyboard",
-      "native": null,
+      "source": "/etc/vconsole.conf",
+      "native": "de-latin1",
       "cmdline": null
     },
     "boot_prompt": {
       "where": "initramfs",
-      "builder": "initramfs-tools",
+      "builder": "mkinitcpio",
       "native": null,
       "us_fallback": null,
-      "why": "two start-up prompts in different layouts: initramfs us (initramfs.conf KEYMAP=n (cryptroot)), then the running system de (home_crypt: asked after start-up, with the console's map)",
+      "why": "two start-up prompts in different layouts: initramfs us (mkinitcpio HOOKS has neither keymap nor sd-vconsole (cryptroot)), then the running system de (home_crypt: asked after start-up, with the console's map)",
       "xkb": null
     },
     "prompts": [
@@ -40,19 +40,13 @@
         }
       }
     ],
-    "xkb": {
-      "source": "/etc/default/keyboard",
-      "model": null,
-      "layout": "de",
-      "variant": null,
-      "options": null
-    },
+    "xkb": null,
     "desktop": null,
     "at_setup": null,
     "canonical": {
       "layout": "de",
       "variant": null,
-      "from": "xkb"
+      "from": "console"
     },
     "notes": ["two start-up prompts take different layouts: prompts says which takes which"]
   },

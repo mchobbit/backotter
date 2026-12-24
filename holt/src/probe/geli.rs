@@ -1,4 +1,4 @@
-//! FreeBSD's GELI (`geom_eli`) metadata, in the provider's last 512-byte
+//! FreeBSD's GELI (`geom_eli`) metadata, at the start of the provider's last
 //! sector (struct `g_eli_metadata`, `sys/geom/eli/g_eli.h)`: what `geli init`
 //! needs to make the same provider again.  Only the fields before the salt
 //! are read (offsets 0..47); the salt, the encrypted master keys and the
@@ -91,15 +91,19 @@ pub struct Meta {
     pub iterations: i32,
 }
 
-/// The metadata in `src`'s last sector, if it holds GELI's.
+/// The metadata in `src`'s last sector, if it holds GELI's.  `src` doesn't
+/// say how big its sectors are, so that's the last 512 bytes or, on a 4Kn
+/// disk, the last 4096.  With 512-byte sectors the latter are the provider's
+/// data: metadata there counts only when it's of a provider of `src`'s very
+/// size, as FreeBSD wants of any.
 pub fn read(src: &dyn ByteSource) -> Option<Meta> {
     let size = src.size();
-    if size < 512 {
-        return None;
-    }
-    let sector = src.read_exact_at(size - 512, 512)?;
-    // Only the fields before the salt are looked at, or kept.
-    decode(&sector[..KEPT])
+    let at = |sector: u64| {
+        let b = src.read_exact_at(size.checked_sub(sector)?, 512)?;
+        // Only the fields before the salt are looked at, or kept.
+        decode(b.get(..KEPT)?)
+    };
+    at(512).or_else(|| at(4096).filter(|m| m.provsize == size))
 }
 
 /// The fields of a metadata sector's first 47 bytes (version 0's layout has
@@ -391,6 +395,52 @@ mod tests {
         // The metadata 512 bytes from a truncated provider's end isn't there.
         let img = sample::guest(8192);
         assert!(probe(&MemSource(img[..8192 - 100].to_vec())).is_none());
+    }
+
+    /// A 4Kn disk's last sector is 4096 bytes.  On another disk that place
+    /// is the provider's data, so metadata counts there only when it's of a
+    /// provider of this very size.
+    #[test]
+    fn the_last_sector_of_4096_bytes() {
+        const N: usize = 1 << 20;
+        let at_4096 = |version: u32, provsize: usize| {
+            let mut img = vec![0u8; N];
+            img[N - 4096..N - 4096 + 512].copy_from_slice(&sample::sector(
+                version,
+                0x200,
+                22,
+                256,
+                0,
+                provsize as u64,
+                4096,
+                1,
+                1000,
+                0xa5,
+            ));
+            img
+        };
+        for version in [0, 7] {
+            let m = read(&MemSource(at_4096(version, N))).expect("4096-byte sectors");
+            assert_eq!(
+                (m.version, m.provsize, m.sectorsize, m.iterations),
+                (version, N as u64, 4096, 1000)
+            );
+            // Another provider's (a file `geli backup` wrote, say).
+            for other in [N - 4096, N - 512, N + 4096, 0] {
+                assert_eq!(read(&MemSource(at_4096(version, other))), None, "{other}");
+            }
+        }
+        // With 512-byte sectors, the last one's is the provider's.
+        let mut img = at_4096(7, N);
+        img[N - 512..].copy_from_slice(&sample::sector(
+            7, 0x200, 22, 128, 0, N as u64, 512, 1, 2000, 0xa5,
+        ));
+        let m = read(&MemSource(img)).unwrap();
+        assert_eq!((m.keylen, m.sectorsize, m.iterations), (128, 512, 2000));
+        // One sector, and less than one.
+        let img = at_4096(7, 4096)[N - 4096..].to_vec();
+        assert!(read(&MemSource(img.clone())).is_some());
+        assert!(read(&MemSource(img[..4095].to_vec())).is_none());
     }
 
     #[test]

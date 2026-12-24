@@ -106,15 +106,25 @@ decides from what is actually there:
 - Something else is there (a disk that isn't blank, a filesystem with another
   UUID): it refuses unless that disk was named with `--erase`.
 
-`assemble` is the exception: partly done, it can't make again what it made
-(pvcreate refuses a group's PV), so it fails, and the failure says how to
-start again (`--only partition` with `--erase`).  After a reboot, what it
-made is opened by `--only open` instead (RT10o): each array, container,
+`assemble` is the exception: it can't make again what it made (mdadm and
+cryptsetup need it closed, pvcreate refuses a group's PV).  Run again over
+an attempt that stopped or failed, it first takes down what that one opened,
+the last made first: `vgchange --activate n` and the physical volumes'
+labels off, `cryptsetup close`, `mdadm --stop`, `zpool export`, `geli
+detach`.  Not what was open as that attempt began (`assemble.unfinished`
+names it), nor a softraid volume: over those it fails, as over what an
+`assemble` made that ended, and the failure says how to start again (`--only
+partition` with `--erase`).  After a reboot, what it made is opened by
+`--only open` instead (RT10o): each array, container,
 volume group and pool read back as the layout's (type and identifier),
 then `mdadm --assemble`, `cryptsetup open`, `vgchange --activate y`,
 `zpool import -N`, `geli attach` or `bioctl -c C`, each skipped when it
-is open already.  It takes the disks as this session's (their partition
-records), so the stages after it run as they would have.
+is open already.  An array that can do without a member (RAID 1, 4, 5, 6 or
+10) is opened without one that is blank or that mdadm finds behind the
+others, and a warning names it and how to put it back (`mdadm NODE
+--add`); `close` then counts the array as made.  `open` takes the disks as
+this session's (their partition records), so the stages after it run as they
+would have.
 
 With a kept LUKS2 header (below, "Encryption") `assemble` also clears the
 container first, and the header that then goes back opens what was there
@@ -141,7 +151,11 @@ subvolumes, default and quotas, keystores).  So each writes
 it begins and removes it after its last command: while it's there, its
 row is "partly" whatever the disks show, and `--through` or Try again
 runs it again (audit exec-1, exec-3); status's `next` names it even
-once close's row reads done.  Run again, `partition` needs no
+once close's row reads done, and `mount` is refused while `assemble`'s or
+`format`'s is there, as nothing would show later what is missing (QA 3).
+An `assemble` or `format` whose first command failed and changed nothing
+removes it too, and `left/DISK` (below) is as before.  Run again,
+`partition` needs no
 `--erase` for the table its own first attempt wrote: its mark also names
 each target's size and kernel serial and WWID (device/serial or the
 block device's own serial, as virtio-blk gives it; device/wwid or its
@@ -152,6 +166,12 @@ before its sfdisk: the first 4 MiB and the last 1 MiB), so another used
 disk that came up under the kernel name is still refused, a copy of the
 table over data no probe names too.  `format` first unmounts the btrfs top levels and
 keystore that attempt left mounted.
+Nor do the file systems on the disks say that `format` ran: `partition`
+zeroes each partition's first 4 MiB (none on the BSDs, illumos and Haiku),
+and an md array whose data starts past that gives an earlier restore's back,
+UUIDs and all, when `assemble` makes it again.  So `format`'s row is "not
+done" while one there is older than this session's `partition`, by its
+contents (`RUN_DIR/left`, "The marks" below; QA 3).
 The boot stage likewise removes `boot.done` as it begins (audit
 rewrite-6), and writes `boot.started` with the copy marks' text.  Once
 the tree is closed close's row reads done, and the rows of mount, restore
@@ -159,19 +179,137 @@ and boot can't see the tree, so status's `next` reads the marks too: while
 this session's restore stage began and didn't end (`restore.started`
 without `restore.done`), its boot stage did (`boot.started` without
 `boot.done`), the open stage took the disks and no boot stage ended since,
-or its partition stage wrote them and the copy and the boot stage haven't
+or load made something on them and the copy and the boot stage haven't
 both ended since, `next` is mount, not "nothing" (audit list A, entry 1);
 in text mode `open` when what assemble made is there, closed (audit review
 P-2).  With the copy complete (`restore.done`), Go on's stages from there
-are mount, boot, close, not the copy again (audit review P-1).  An assemble
-or format stage removes `restore.done` as it begins: it makes anew what
-the copy is in (a text `--only format` over a finished restore; under
-`--json` that is refused, `remake_after_restore`).
-A reboot clears these marks, and the rows decide as before.  A shared btrfs snapshot an earlier restore stage made is
+are mount, boot, close, not the copy again (audit review P-1).  Both marks
+name the snapshot too, by the ID that `latest` was as the copy began: a
+later run with another `--snapshot` neither skips the copy as done nor
+copies over it, but is refused, saying which one is there; a copy that
+wrote nothing (a mistyped ID) is no snapshot's (holt-json.md, "The copy
+marks (J10)").
+A reboot clears these marks, and the rows decide as before (after one
+between `assemble` and `format`'s end, nothing tells what an md array gave
+back from what `format` made).  All of them are in "The marks", below.
+A shared btrfs snapshot an earlier restore stage made is
 kept and made exact again (audit meta-3).
 
 So a lost state file (a reboot in the middle) costs nothing, and the state
 file mainly helps `status` explain what happened.
+
+### The marks
+
+load's stages may be run one by one, each by load or by hand, onto one disk
+or several in a session.  Two rules hold however that goes (QA 3): nothing
+that a restore may be in is made anew without `--erase` naming the disk, and
+nothing is copied over another backup's files.  The marks in `RUN_DIR`
+(`/run/bko-holt`; a reboot clears it, but on Haiku) that they need, and the
+others:
+
+| Mark | Written | Gone | What goes by it |
+|---|---|---|---|
+| `left/DISK` | as `partition` or `format` begins, and as `partition`, `assemble` or `format` ends, stops or fails (not `assemble` or `format` whose first command failed and changed nothing) | its contents, as soon as `mount`, `restore`, `boot` or (with the tree mounted) `close` has ended well: the volumes are there, whoever made them (the file stays: load made something on the disk, and `boot` or `close` ended with files there that load didn't copy) | what may be made anew without `--erase`, and whether `format` is due (below); whether the copy was made by hand, and `boot` has ended on it; `next` |
+| `copied/DISK` | as `restore` begins: the snapshot; as it ends, that the copy is whole | as `partition` begins or `format` ends; after a copy that wrote nothing it names the one it named before | which backup's files are there; in text mode, whether the copy of them ended |
+| `partitioned/TARGET` | as `partition` ends | as `partition` begins | the target's table is load's ("Safety", 2) |
+| `STAGE.unfinished` (`partition`, `assemble`, `format`) | as STAGE begins; `assemble`'s says too what of what it makes was open then, and the members of the arrays that hold what they held (below) | as it ends, or its first command failed and changed nothing; `assemble`'s and `format`'s also as `partition` begins, and where `left` goes | STAGE's row is "partly", and `--through` runs it again; `mount` is refused (not for `partition`'s) |
+| `emptied` | as `partition` ends, where a kept LUKS2 header is to go back | as `mount`, `restore`, `boot` or (with the tree mounted) `close` is reached, and as `partition` begins | `assemble` may clear that container |
+| `restore.started`, `restore.done` | as `restore` begins, and ends: the snapshot | as `partition` begins; the first also as `format` ends, the second as `assemble`, `format` or `restore` begins | whether the session's last copy is whole; `next` |
+| `boot.started`, `boot.done` | as `boot` begins, and ends: the session's last one, whose the first says | as `restore` begins (under `--json`, `partition` too) or `format` ends; the second also as `boot` begins | `boot`'s row; `next` |
+| `keys.done` | once `boot`'s key steps have run | as `partition`, `assemble` or `restore` begins | they aren't run again |
+| `opened` | as `open` ends | as `partition` begins | `next` |
+| `partitioned.boot`, `format.began` (Haiku) | as `partition`, or `format`, begins and ends | the second as `partition` begins | whether the system restarted since; which disk it is; that what is in the partitions is older |
+
+`left` goes by contents (`load/anew.rs`).  A UUID or a name doesn't tell who
+made what is there, nor what was put into it since: an earlier restore of
+the machine, load's own half-made one and one finished by hand look the
+same.  So `left` has the SHA-256 of what is in each file system of the
+layout, in each partition of the disk (one that the backup doesn't have or
+restore too) and on the disk itself: the first 8 MiB, or a container's first
+48 MiB (an md member's from where its data starts) and, further in, where the
+dump has them, the first 8 MiB of what is in a container or an array inside
+it and of each logical volume there (as much more as a container in one goes
+in), and that one's last; on the members of an array of stripes, all of the
+rows that are part of it.  The first use of any file system shows there (each
+kind made with load's options, mounted and given one file, 2026-12-24), but
+for an F2FS, whose checkpoints big zones put further in, and a FAT12 or FAT16
+behind many reserved sectors: of an F2FS it is its checkpoints too, and of a
+FAT 8 MiB from its first FAT on.
+As "older" it has what `partition` found or an array gave back, as "made" what
+`format` made (or passed over, if `left` had it), as "begun" the arrays,
+containers, volume groups and pools that `assemble` had made when it stopped
+(not one where load can't tell where a volume in it is: past the smallest
+member of a raid0, in a linear array, or in a group in another's volume).
+Those go as `assemble` ends or `format` begins: from then on a restore may be
+in one.
+As "held" it has the members of an array that `assemble` made of members
+that didn't agree (below): which half of a mirror is read is chance, so while
+they hold just that, `format` is due and `mount` refused, whatever the array
+shows.  Whatever is recognised there (swap isn't) and isn't in `left` as one
+of the first three may hold a restore:
+
+| Stage | Without `--erase` | With `--erase` naming the disk |
+|---|---|---|
+| `partition` | refused (`erase_required`), unless the disk is blank, or its table is load's and all that is in it is in `left` | wipes it |
+| `assemble`, `format` | refused (`remake_after_restore`) over anything that isn't in `left`; but an md array with the dump's UUID, its data and stripes where the dump has them, is made again, as it holds what it held, while its members agree | make it anew |
+| `mount` | refused while a file system there is "older": `format` is due; and while `assemble` or `format` stopped or failed: what it didn't come to may be missing | the same |
+| `restore` | refused (`other_snapshot`) where `copied` names another backup, and, on a disk this session's load made something on, where files are in the tree, or were as `boot` or `close` ended, and `copied` names none: they were copied by hand | the same: a copy deletes nothing |
+| `open`, `boot`, `close` | make nothing | make nothing |
+
+An array's members agree when each that the dump has is there and their
+superblocks say the same: stopped, with as many events, each in its place
+and nobody else in one, nothing to resync, rebuild or reshape and no bad
+blocks.  `mdadm --create --assume-clean` takes them all for the same, so md
+would read from one that dropped out, or was replaced, too.  `--only open`,
+which the refusal names, starts the array from the others.
+
+It's asked for the plan, and again as each stage's turn comes, as what is in
+an array or a container shows only once that is open: the stages before it
+have run then, and it has written nothing.  Where all that `assemble` does is
+make arrays again that hold what they held, the plan leaves `format`'s to its
+turn, for the file systems beside them too: all may be there by then, and
+`format` is done.  Status asks it for Go on, which
+isn't offered over a copy made by hand: `boot` and `close` finish that.
+
+DISK is a hash of the disk's size, serial and WWID, and its kernel name.  A
+disk that came loose and is back under another name is found by the first,
+unless another disk that is there has the same, or had as the mark was
+written (USB bridges may give every disk one serial).  Then, as for a disk
+with neither serial nor WWID, the name alone tells, and with such a twin the
+mark isn't sure: a refusal by it names no snapshot to go on with, and
+status none.
+
+Known, and so before the marks too:
+
+- Equal disks that nothing tells apart (no serial and WWID, or the same ones)
+  whose names swap in the session: `copied` is read for the wrong one, so
+  one backup may be copied over the other, or taken for it.  (Nothing is
+  made anew, as that goes by the contents.)
+- A `latest` whose snapshot isn't known: a run warns (WARNING), and takes
+  it and an ID for one backup.
+- After a reboot no mark says whose files are there, nor that a stage
+  hadn't ended: bko-rescue asks (rescue-screens.md, "Resume offer"), load
+  by hand goes on over them.
+- Files copied by hand aren't seen where load made nothing in this session
+  or its own copy has begun, nor by a plan or status while a tree that was
+  closed by hand isn't mounted again.
+- `STAGE.unfinished` is the session's last run's alone: that `format` stopped
+  on one disk between its last mkfs and its end (subvolumes, their default,
+  quotas) isn't seen once another disk's `format` has begun.
+
+And `--erase` is needed where load can't know its own again: for what it had
+made as it was killed (SIGKILL, a crash; a Ctrl-C, SIGTERM or SIGHUP stops
+it), for the arrays, containers, groups and pools of an `assemble` that
+ended (another `--only assemble`, or `--only partition`), and for a ZFS pool
+or a softraid volume that a stopped `assemble` made, once anything but the
+next `assemble` exported or detached it (`--only close` too).  What somebody
+finished by hand after a stopped `assemble` or `format` is mounted by hand
+too.
+
+`load/again/table.rs` runs every stage by load, stopped and by hand, onto one
+disk and two, and then each stage once more.  `random.rs` there, and beside
+`mirror.rs`, does all that in any order, by chance, and what may happen to a
+mirror's halves; its `--ignored` tests do so for `BKO_HOLT_RANDOM=SECONDS`.
 
 ### `plan`
 
@@ -241,7 +379,9 @@ the table:
   partitions at their recorded sectors, types and boot flags.  One with no
   partition is written as a sector where the dump has its boot code, and is
   refused where it hasn't; a FAT on a whole disk has no table to write
-  (holt-json.md "What a disk holds itself").
+  (holt-json.md "What a disk holds itself").  The other systems'
+  write-table makes no extended partition, nor a table with a partition past
+  the target's end: the plan refuses both (load/unmakeable.rs).
 - Hybrid MBRs are recreated from `protective_mbr.entries` (audit cmds-4,
   fit-1).  sfdisk writes a plain protective MBR (one 0xEE entry, in slot
   1); after it, the partition stage writes the source's four entries over
@@ -1064,7 +1204,8 @@ bko-holt load LAYOUT.json [--through STAGE | --only STAGE] [--commit]
   it, or inside LUKS on it), the physical volume's new extents all going to
   one logical volume, the root's (else the largest), and its filesystem
   growing with it.  It only grows, and is refused where no LV can grow (a
-  smaller disk, no LVM, a thin root, a filesystem that didn't fill its LV):
+  smaller disk, no LVM, a thin root, a filesystem that didn't fill its LV
+  or already is the most its mkfs makes):
   holt-json.md's "Fill that grows one LV too".
 - `--target DIR`: where `mount` builds the tree, default `/mnt/bko-target`.
 - `--new-uuids`: give every layer new identifiers, and have `boot` rewrite
@@ -1119,7 +1260,12 @@ bko-holt load LAYOUT.json [--through STAGE | --only STAGE] [--commit]
   `disk/by-id/ata-X` where `dump --disk` was given a link).  Each stage
   needs the same.  Any other system's (2026-12-22, load/unmakeable.rs): a
   disk whose partition table load can't make and that the system doesn't
-  need; what the backup has of it goes into the filesystem above.
+  need; what the backup has of it goes into the filesystem above.  A path of
+  the system on a device that the dump has on no disk may be on any of them,
+  so none is left out then: FreeBSD's `/dev/ufs/usr`, in a slice's bsdlabel,
+  or an image file's device, as the file may be there.  Not so FUSE, a CD
+  drive, a memory disk, or a disk that wasn't attached, by its plain name
+  (`/dev/da5p1`).
 - `--only-disk DISK` and `--exclude-disk DISK` (2026-12-05) name disks
   attached here, unlike `--leave-out-disk`, which names one in the layout:
   `--only-disk` the disks load may use, `--exclude-disk` one to leave alone
@@ -1129,10 +1275,14 @@ bko-holt load LAYOUT.json [--through STAGE | --only STAGE] [--commit]
   written; a `--map` to one or an `--erase` of one is a problem
   (`target_bystander`, `erase_bystander`), and so is a layout whose making
   would touch one where load's commands can't be kept off it
-  (`bystander_touched`: a node the layout makes already there on one, a
-  Proxmox ESP's volume ID on one).  DISK is a kernel name, a /dev path, a
+  (`bystander_touched`: a Proxmox ESP's volume ID on one, or, as for any
+  disk that is no target, a node the layout makes already there on one;
+  "Safety", 3).  DISK is a kernel name, a /dev path, a
   /dev/disk/by-* link or the disk's serial; a partition, no such disk, a
   serial of none or of two, or one disk in both lists is refused (exit 2).
+  A path the kernel hides under an NVMe disk (nvme0c0n1 under nvme0n1) is
+  no disk here, with or without the flags: never a target, not by --map
+  either.
   `plan` and `status` list the bystanders.  `dump` takes both flags too.
   Each stage needs the same.  bko-rescue passes `--only-disk` for each
   disk confirmed on Review, from Review's plan on (holt-json.md's open
@@ -1155,7 +1305,9 @@ bko-holt load LAYOUT.json [--through STAGE | --only STAGE] [--commit]
   path `EFI/BOOT/BOOTX64.EFI`.
 
 Exit status: 0 done, 1 a stage failed, 2 bad arguments, 3 the layout isn't
-one load supports, 4 `plan` found problems.
+one load supports, 4 `plan` found problems (nothing written), or in text
+mode `format` or `restore` was refused as its turn came, after the stages
+before it had run (holt-json.md, "Exit statuses").
 
 ## Safety
 
@@ -1175,6 +1327,14 @@ The tool erases disks.  So:
      `--target`);
    - any disk holding the running system's `/`;
    - any disk whose holders (below) can't all be let go of.
+   The plan is refused, for every stage, while a node the layout makes
+   (`/dev/md/NAME`, an inactive array's too, `/dev/mapper/NAME`, an LV, a
+   pool by its name here) is there and isn't wholly on the targets: an
+   older restore's container left open on another disk, the old disk's array
+   that a rescue system started, an array with one member on a target
+   (`bystander_touched`; QA 3).  It isn't what `assemble` makes, and the
+   stages would write to it, mount it and close it.  The problem names the
+   node, its disk and the commands that close it.
    And the plan is refused when a volume group with a name or UUID the
    layout's has, or a PV with one of its PVs' UUIDs, is on a disk that
    isn't a target (most often the source's own disk, still attached):
@@ -1207,7 +1367,13 @@ The tool erases disks.  So:
    `RUN_DIR/partitioned/DISK` (`/run/bko-holt` on Linux), which the stage
    writes once its commands have run (and removes before they start),
    naming the layout (host and dump time), the source disk, the target and
-   the table and partitions written.  A source disk with no table (its
+   the table and partitions written.  A partition made there since the dump
+   doesn't change that, but Haiku numbers it too, and on NetBSD it may have
+   the wedge name of one of the layout's: where a run leaves the table as it
+   is, each of the layout's is the one at its sectors there, and a step on
+   one that isn't there is refused, saying what is there now (other/haiku.rs
+   `find_in_place`; other/load.rs `find_wedges`, by its name only where
+   dkctl doesn't list the wedges).  A source disk with no table (its
    content on the whole disk) has no table to check, but its target is
    wiped and zeroed by the partition stage too: named with `--erase`, it
    counts (in status, as one of the disks the stage is done on or not) only
@@ -1233,7 +1399,8 @@ The tool erases disks.  So:
    and no partitions and holds nothing but that disk's content (its type
    and UUID; a ZFS member's pool by its name) or nothing at all
    (review-today P-8), so another disk of that size that came up under the
-   name is refused without `--erase`.
+   name is refused without `--erase`.  Nor is a record enough where a
+   restore may be on the disk ("The marks", above).
    RUN_DIR is a tmpfs: a reboot forgets the records along with the
    session's mounts, imports and activations, so after one the disks count
    as found again and `--erase` starts over; so does a disk that comes back
@@ -1416,7 +1583,18 @@ except that the "target is smaller" problem now names the flag.
   LUKS payload offset (unchanged, so the plaintext device loses the
   difference) and LVM's `dev_size`, `pe_count` and segments.  A filesystem
   the source left smaller than its container keeps that slack; one that
-  filled its container fills it again.  XFS gets one more rule: a last
+  filled its container fills it again, up to the most its mkfs makes: f2fs
+  16 TiB; an ext 2^32 - 1 blocks without `64bit`, or with a `resize_inode`
+  that has no reserved blocks, and without `meta_bg` only as many groups as
+  have their descriptors in 3/4 of one (768 GiB with 1 KiB blocks and
+  `64bit`, 192 TiB with 4 KiB ones) and beside its inode table (a bigalloc's
+  gets smaller as it grows: its inodes stay).  No feature of the source's
+  is changed to go past that: a note gives the reason and what stays unused.
+  A bigalloc that shrinks keeps its inodes as well, and a group has room for
+  32768 at most with 4 KiB blocks, which is what `mkfs.ext4 -O bigalloc`
+  gives it: where they need more groups than are left the plan refuses it
+  (`ext_size`) and says how big it has to be.
+  XFS gets one more rule: a last
   allocation group that would be a stub (under 16 MiB, xfsprogs'
   `XFS_AG_MIN_BYTES`) is left out, because `mkfs.xfs` leaves it out too, and
   the dump has to say what the tool will make.  Where that last group is the
@@ -1443,7 +1621,8 @@ except that the "target is smaller" problem now names the flag.
   in use and no further (a dump without that figure is refused); its thin
   LVs keep their virtual sizes.  So growing never grows what is mounted
   there: the size verdicts say so (`sizes[].grow.mount_stays`, as for a
-  filesystem that didn't fill its device), and the screens name the
+  filesystem that didn't fill its device, or that already is the most its
+  mkfs makes), and the screens name the
   partition, not `/` (holt-json.md's open question 37).
 - **Does the data still fit.** For every filesystem that would shrink, the
   dump's own figures (`storage.mounts`' `size_bytes` and `used_bytes`, else
@@ -1522,7 +1701,12 @@ Never the stick's defaults: every feature on or off as the source had it.
   and `-E resize=` then count clusters a group), flex group
   size (`-G`), reserved blocks (`-m`/`-r`), casefold encoding (`-E
   encoding=`), and the hash seed and default hash (`-E hash_seed=`, through
-  `tune2fs` if mke2fs can't).
+  `tune2fs` if mke2fs can't).  `resize2fs` can grow one past the most that
+  mke2fs makes with its features ("Fitting a disk of another size"), to
+  where its `resize_inode` has no reserved blocks left, say; mke2fs leaves
+  `resize_inode` out then, turns `meta_bg` on, or refuses the size.  The plan
+  refuses such an ext (`ext_size`), fitted or not, and says what to do on the
+  source.
 - **XFS**: every feature xfsprogs 6.18 can choose is named, `0` or `1`:
   `-m crc=,finobt=,rmapbt=,reflink=,inobtcount=,bigtime=,metadir=`,
   `-i sparse=,nrext64=,exchange=`, `-n ftype=,parent=` and `-l
@@ -1542,10 +1726,18 @@ Never the stick's defaults: every feature on or off as the source had it.
 - **btrfs**: `mkfs.btrfs -O` with each of the nine features mkfs.btrfs can
   choose, on (`F`) or off (`^F`); `--mixed` if the source had mixed block
   groups; `--csum`; node and sector size; data and metadata profiles from
-  `allocation_profiles`.
+  `allocation_profiles`.  One that has fewer devices here than it had (a
+  mirror with a dead disk) is made on those, a profile that takes more of
+  them as dup (metadata) or single (data), and the plan warns with the
+  numbers.  One built on a seed device isn't made again: the plan stops, and
+  `--accept-empty` puts all its files on its own devices and leaves the
+  seed's empty (`load/seeds.rs`; holt-json.md, "A btrfs on seed devices").
 - **F2FS**: `mkfs.f2fs -O` with the source's features mkfs.f2fs can set.
   It can't be asked to leave one off (`-O` has no `^`), so a later
   f2fs-tools default would slip through: the read-back is its only guard.
+  On a device of over 16 TiB it is given that size, the most it makes
+  (`-w 512 DEV 34359738368`): a whole disk, or LUKS or an md array on whole
+  disks, may be that big here though the source's wasn't.
 - **NILFS2**: every feature `F` or `^F`; block size, blocks per segment,
   reserved percentage.
 - **JFS**: nothing to choose (mkfs.jfs makes 4 KiB blocks only).  The

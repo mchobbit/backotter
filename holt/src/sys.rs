@@ -39,6 +39,17 @@ pub trait Runner {
             .ok_or_else(|| format!("{path} failed"))
     }
 
+    /// `run_archiver` for an answer load can do without: it asks nothing on
+    /// the terminal, and is stopped after `ANSWER_LIMIT`.
+    fn ask_archiver(
+        &self,
+        path: &str,
+        args: &[&str],
+        env: &[(String, String)],
+    ) -> Result<String, String> {
+        self.run_archiver(path, args, env, false)
+    }
+
     /// The command's standard output whatever its exit status, for a tool
     /// that prints what's wanted and fails anyway (NetBSD's disklabel on a
     /// disk without a label: it prints the made-up one).
@@ -126,6 +137,10 @@ pub const TIME_LIMIT: Duration = Duration::from_secs(30);
 /// running system (the user, 2026-12-22).
 const SLOW: u32 = 10;
 
+/// How long `Runner::ask_archiver` waits: rustic tries a repository that
+/// doesn't answer again for minutes.
+const ANSWER_LIMIT: Duration = Duration::from_secs(20);
+
 /// Runs real commands, from the system directories only (NixOS's
 /// /run/current-system/sw and Guix's /run/current-system/profile among
 /// them), in the C locale,
@@ -168,16 +183,17 @@ impl Runner for RealRunner {
         env: &[(String, String)],
         asks: bool,
     ) -> Result<String, String> {
-        let argv: Vec<String> = std::iter::once(&path)
-            .chain(args)
-            .map(ToString::to_string)
-            .collect();
-        crate::luksfetch::run_dump(&argv, env, MAX_STDOUT, !asks, asks)
-            .map(|b| String::from_utf8_lossy(&b).into_owned())
-            .map_err(|e| match e {
-                crate::luksfetch::DumpFailed::Fetch { why, .. }
-                | crate::luksfetch::DumpFailed::TooBig(why) => why,
-            })
+        archiver_said(path, args, env, asks, None)
+    }
+
+    fn ask_archiver(
+        &self,
+        path: &str,
+        args: &[&str],
+        env: &[(String, String)],
+    ) -> Result<String, String> {
+        let limit = ANSWER_LIMIT.min(self.timeout);
+        archiver_said(path, args, env, false, Some(limit))
     }
 
     fn run_any(&self, prog: &str, args: &[&str]) -> Option<String> {
@@ -244,6 +260,26 @@ impl Runner for RealRunner {
     fn stopped(&self) -> Option<i32> {
         stop_signal()
     }
+}
+
+/// `Runner::run_archiver` for real, for as long as LIMIT where there is one.
+fn archiver_said(
+    path: &str,
+    args: &[&str],
+    env: &[(String, String)],
+    asks: bool,
+    limit: Option<Duration>,
+) -> Result<String, String> {
+    let argv: Vec<String> = std::iter::once(&path)
+        .chain(args)
+        .map(ToString::to_string)
+        .collect();
+    crate::luksfetch::run_dump_within(&argv, env, MAX_STDOUT, !asks, asks, limit)
+        .map(|b| String::from_utf8_lossy(&b).into_owned())
+        .map_err(|e| match e {
+            crate::luksfetch::DumpFailed::Fetch { why, .. }
+            | crate::luksfetch::DumpFailed::TooBig(why) => why,
+        })
 }
 
 impl RealRunner {
@@ -448,7 +484,7 @@ pub fn safe_lvm_id(id: &str) -> bool {
 /// (`/dev/mapper/NAME`, `/dev/md/NAME`) and in argv: 1 to 127 bytes (the
 /// kernel's `DM_NAME_LEN` with its NUL), not `.` or `..`, no `/` or control
 /// byte, and not starting with `-`.  Any other byte (`:`, a space, UTF-8) is
-/// the source's and stays.
+/// the source's and stays (a mapping's node has `dm_escaped`'s name).
 pub fn safe_dev_name(name: &str) -> bool {
     !name.is_empty()
         && name.len() <= 127
@@ -456,6 +492,62 @@ pub fn safe_dev_name(name: &str) -> bool {
         && name != ".."
         && !name.starts_with('-')
         && !name.bytes().any(|b| b == b'/' || b.is_ascii_control())
+}
+
+/// The name device-mapper gives the mapping NAME, in the kernel
+/// (`/sys/block/dm-N/dm/name`) and for its node under /dev/mapper:
+/// libdevmapper, which cryptsetup and dmsetup name it through, writes every
+/// byte but ASCII letters, digits and `#+-.:=@_` as `\xNN`, and takes a NAME
+/// with a `\x` in it as written so already.
+pub fn dm_escaped(name: &str) -> String {
+    if name.contains("\\x") {
+        return name.to_string();
+    }
+    let mut out = String::with_capacity(name.len());
+    for b in name.bytes() {
+        if dm_plain(b) {
+            out.push(char::from(b));
+        } else {
+            out.push_str(&format!("\\x{b:02x}"));
+        }
+    }
+    out
+}
+
+/// Whether device-mapper keeps the byte B of a name as it is.
+fn dm_plain(b: u8) -> bool {
+    b.is_ascii_alphanumeric() || b"#+-.:=@_".contains(&b)
+}
+
+/// Whether `cryptsetup open` takes NAME for a LUKS container's mapping: a
+/// `safe_dev_name` that is at most 127 bytes once escaped (`dm_escaped`),
+/// and hasn't both a `\xNN` and a byte still to escape.  The mapping's UUID
+/// ends in NAME, after 45 bytes: cryptsetup cuts it to 128, and it may be
+/// no longer once escaped.  So NAME's first 83 bytes must fit in 83 when
+/// escaped: 10 Cyrillic letters do (80), 11 don't (88).
+pub fn safe_luks_name(name: &str) -> bool {
+    // B's length once escaped; None where libdevmapper refuses it.
+    let escaped = |b: &[u8]| -> Option<usize> {
+        let (mut len, mut done, mut left, mut rest) = (0, false, false, b);
+        while let [c, after @ ..] = rest {
+            if rest.starts_with(br"\x") {
+                rest = rest.get(4..)?;
+                done = true;
+                len += 4;
+            } else {
+                rest = after;
+                left |= !dm_plain(*c);
+                len += if dm_plain(*c) { 1 } else { 4 };
+            }
+        }
+        (!(done && left)).then_some(len)
+    };
+    let b = name.as_bytes();
+    safe_dev_name(name)
+        // Escaped twice, to libdevmapper.
+        && !name.contains(r"\x5cx")
+        && escaped(b).is_some_and(|n| n <= 127)
+        && escaped(&b[..b.len().min(83)]).is_some_and(|n| n <= 83)
 }
 
 /// Whether NAME is a name ZFS itself would give a pool (OpenZFS's
@@ -498,7 +590,7 @@ fn fill(r: &mut impl Read, buf: &mut [u8]) -> std::io::Result<usize> {
 
 /// How long a command killed for running out of time, or its output, is
 /// waited for before `RealRunner` gives up on it.
-const KILL_GRACE: Duration = Duration::from_secs(2);
+pub(crate) const KILL_GRACE: Duration = Duration::from_secs(2);
 
 /// The dump's two readings of the datasets' own properties
 /// (`crate::report::zfs`), as `FakeRunner`'s answers name them: the values,
@@ -1305,6 +1397,54 @@ impl Sys {
         true
     }
 
+    /// Partition PART, which starts at byte START of the disk DISK, to read
+    /// what it holds now; and the byte it starts at in what was opened.  Its
+    /// own node is read, past the page cache (`FileSource::open_now`): the
+    /// kernel keeps another cache for DISK, for as long as any partition of
+    /// it is in use, and what is written to PART never gets there.  What
+    /// either node has yet to write is written first.  With no such node (an
+    /// image file's partition) DISK is read.
+    pub fn open_part(&self, part: &str, disk: &str, start: u64) -> Option<(FileSource, u64)> {
+        if !self.privileged {
+            return None;
+        }
+        // PART last: what a file system mounted from it writes stands.
+        self.flush(disk);
+        self.flush(part);
+        if let Ok(f) = FileSource::open_now(&self.p(part)) {
+            return Some((f, 0));
+        }
+        match FileSource::open_now(&self.p(disk)) {
+            Ok(f) => Some((f, start)),
+            Err(e) => {
+                self.warn(format!("{disk}: {e}"));
+                None
+            }
+        }
+    }
+
+    /// Has the kernel write to the disk what NODE, the node of a disk or a
+    /// partition, and a file system mounted from it have yet to write, and
+    /// empty NODE's page cache.  A warning where that can't be done.  Nothing
+    /// is done or said where this kernel has no such device, so that nothing
+    /// was written through it: an image file, a partition it doesn't show.
+    pub fn flush(&self, node: &str) {
+        let name = node.trim_start_matches("/dev/").replace('/', "!");
+        if !self.runs_commands || !self.exists(&format!("/sys/class/block/{name}")) {
+            return;
+        }
+        let (why, what) = if !self.installed("blockdev") {
+            ("blockdev isn't installed".to_string(), "the disks")
+        } else if self.run("blockdev", &["--flushbufs", node]).is_some() {
+            return;
+        } else if let Err(e) = std::fs::File::open(self.p(node)) {
+            (format!("{node} can't be opened ({e})"), node)
+        } else {
+            (format!("`blockdev --flushbufs {node}` failed"), node)
+        };
+        self.warn(format!("{why}, so changes to {what} that weren't synced yet may not have been read: run `sync`, then try again"));
+    }
+
     pub fn run(&self, prog: &str, args: &[&str]) -> Option<String> {
         self.runner.run(prog, args)
     }
@@ -1370,6 +1510,16 @@ impl Sys {
         asks: bool,
     ) -> Result<String, String> {
         self.runner.run_archiver(path, args, env, asks)
+    }
+
+    /// Asks load's archiver; see `Runner::ask_archiver`.
+    pub fn ask_archiver(
+        &self,
+        path: &str,
+        args: &[&str],
+        env: &[(String, String)],
+    ) -> Result<String, String> {
+        self.runner.ask_archiver(path, args, env)
     }
 
     /// Whether a system tool `run` would run is installed; see
@@ -2181,7 +2331,7 @@ pub fn end_if_stopped(line: &str) {
 
 /// Text mode's guard: 0 no command running, so SIGTERM or SIGHUP ends the
 /// process at once, as with no handler; 1 one running; 2 one of them came
-/// while it ran (`TERM_SIGNAL` which).
+/// while it ran (`TERM_SIGNAL` which).  (SIGINT too: `catch_interrupt`.)
 static TERM_STATE: std::sync::atomic::AtomicU8 = std::sync::atomic::AtomicU8::new(0);
 
 /// The signal `TERM_STATE` 2 is for.
@@ -2210,7 +2360,8 @@ pub fn die_of(sig: i32) -> ! {
 /// Text mode's SIGTERM and SIGHUP handler: with no command running, the
 /// signal ends the process as before (`die_of_raw`); with one running, it
 /// is only recorded, and `run_cmd` passes it on to the command, waits for
-/// it, ends its ssh masters (crate::sftp::Masters), and then dies of it.
+/// it and ends its ssh masters (crate::sftp::Masters), and then the run
+/// dies of it.
 extern "C" fn on_term_signal(sig: std::os::raw::c_int) {
     use std::sync::atomic::Ordering::SeqCst;
     if TERM_STATE.load(SeqCst) == 0 {
@@ -2234,8 +2385,9 @@ extern "C" fn on_term_signal(sig: std::os::raw::c_int) {
 /// at the start (`nohup`), go to `on_term_signal`, so a signal sent to
 /// bko-holt alone while a command runs doesn't leave that command (the
 /// archiver, still writing to the target) and its ssh masters behind.
-/// SIGINT stays as it is: a Ctrl-C reaches the command too.  Whether every
-/// handler went in.  The real program only.
+/// SIGINT stays as it is: a Ctrl-C reaches the command too (but see
+/// `catch_interrupt`).  Whether every handler went in.  The real program
+/// only.
 pub fn catch_term_signals() -> bool {
     [SIGTERM, SIGHUP].iter().fold(true, |all, &sig| {
         // SAFETY: on_term_signal only uses atomics, signal(2) and kill(2),
@@ -2249,6 +2401,25 @@ pub fn catch_term_signals() -> bool {
         }
         all && old != usize::MAX
     })
+}
+
+/// Text mode, before a command: whether SIGINT is to go to `on_term_signal`
+/// too, for a stage that writes down what it has made before it ends (ON),
+/// or is as it was.  Ignored at the start, it stays ignored.
+pub fn catch_interrupt(on: bool) {
+    let handler = if on {
+        on_term_signal as extern "C" fn(std::os::raw::c_int) as usize
+    } else {
+        0
+    };
+    // SAFETY: as in catch_term_signals; SIG_DFL (0) has no precondition.
+    let old = unsafe { signal(SIGINT, handler) };
+    if old == SIG_IGN {
+        // SAFETY: as above.
+        unsafe {
+            signal(SIGINT, SIG_IGN);
+        }
+    }
 }
 
 /// A command starts (`catch_term_signals`): a signal now waits for it.
@@ -2267,6 +2438,15 @@ pub fn term_pending() -> Option<i32> {
 pub fn term_end() -> Option<i32> {
     use std::sync::atomic::Ordering::SeqCst;
     (TERM_STATE.swap(0, SeqCst) == 2).then(|| TERM_SIGNAL.load(SeqCst))
+}
+
+/// The signal a command was stopped by (`term_end`), if one was: what the
+/// process is to die of.
+pub fn term_taken() -> Option<i32> {
+    match TERM_SIGNAL.load(std::sync::atomic::Ordering::SeqCst) {
+        0 => None,
+        sig => Some(sig),
+    }
 }
 
 /// Sends SIG to PID (a negative PID: that process group).  Whether it was
@@ -2975,6 +3155,71 @@ mod tests {
         }
     }
 
+    /// What libdevmapper 1.02.205 made of each name: the kernel's name and
+    /// the node of a LUKS container `cryptsetup open` opened under it
+    /// (czerny, 2026-12-23).
+    #[test]
+    fn dm_escaped_is_device_mappers_name() {
+        for (name, node) in [
+            ("plain_1.2", "plain_1.2"),
+            ("#+-.:=@_", "#+-.:=@_"),
+            ("donn\u{e9}es", r"donn\xc3\xa9es"),
+            ("\u{6570}\u{636e}", r"\xe6\x95\xb0\xe6\x8d\xae"),
+            ("data(1)", r"data\x281\x29"),
+            ("a b", r"a\x20b"),
+            (
+                "!\"$%&'()*,;<>?",
+                r"\x21\x22\x24\x25\x26\x27\x28\x29\x2a\x2c\x3b\x3c\x3e\x3f",
+            ),
+            (r"[\]^`{|}~", r"\x5b\x5c\x5d\x5e\x60\x7b\x7c\x7d\x7e"),
+            // Escaped already.
+            (r"donn\xc3\xa9es", r"donn\xc3\xa9es"),
+        ] {
+            assert_eq!(dm_escaped(name), node, "{name}");
+        }
+    }
+
+    /// Which names `cryptsetup open` gave a LUKS container, LUKS1 and LUKS2
+    /// alike, and which it refused (cryptsetup 2.7.5, libdevmapper
+    /// 1.02.205, czerny, 2026-12-23).
+    #[test]
+    fn a_safe_luks_name_is_one_cryptsetup_opens() {
+        let d = |n: usize| "d".repeat(n);
+        let ze = |n: usize| "\u{437}".repeat(n);
+        for (name, opens) in [
+            // Nothing to escape: the name's own 127 bytes are the limit.
+            (d(127), true),
+            (d(128), false),
+            // 83 bytes once escaped, and more.
+            (format!("({}", d(79)), true),
+            (format!("({}", d(80)), false),
+            (format!("ddd{}", ze(10)), true),
+            (ze(11), false),
+            (ze(15) + "ddd", false),
+            // Byte 84 is the first that the UUID doesn't have.
+            (format!("{}({}", d(82), d(17)), false),
+            (format!("{}({}", d(83), d(16)), true),
+            (format!("{}({}", d(83), d(40)), true),
+            (format!("{}({}", d(83), d(41)), false),
+            // Escaped already: as it is, unless the UUID ends inside a
+            // `\xNN`.
+            (r"\x41".to_string() + &d(123), true),
+            (format!(r"{}\x41{}", d(79), d(17)), true),
+            (format!(r"{}\x41{}", d(80), d(16)), false),
+            (format!(r"{}\x41{}", d(82), d(14)), false),
+            (format!(r"{}\x41{}", d(83), d(13)), true),
+            // Only some of it, a `\xNN` cut short, and escaped twice.
+            (r"a\x20b(c)".to_string(), false),
+            (r"(a)\x20".to_string(), false),
+            (r"a\x2".to_string(), false),
+            (r"a\x5cx41".to_string(), false),
+            (r"a\".to_string(), true),
+            ("../sda".to_string(), false),
+        ] {
+            assert_eq!(safe_luks_name(&name), opens, "{name}");
+        }
+    }
+
     /// What ZFS itself takes passes, blanks too; anything that could leave
     /// a directory or be read as an option doesn't.
     #[test]
@@ -3072,6 +3317,105 @@ mod tests {
         assert!(priv_.open_dev("/dev/sdb").is_none());
         assert_eq!(priv_.warnings().len(), 1);
         assert!(priv_.warnings()[0].starts_with("/dev/sdb: "));
+    }
+
+    /// A disk and its first partition, as the kernel has them.
+    fn part_tree(tag: &str) -> Tree {
+        let t = Tree::new(tag);
+        t.file("/dev/sda", [1u8; 4096])
+            .file("/dev/sda1", [2u8; 1024])
+            .dir("/sys/class/block/sda")
+            .dir("/sys/class/block/sda1");
+        t
+    }
+
+    const FLUSHES: [&str; 2] = [
+        "blockdev --flushbufs /dev/sda",
+        "blockdev --flushbufs /dev/sda1",
+    ];
+
+    /// Its own node, the disk's and it flushed first; without one, its
+    /// place on the disk.
+    #[test]
+    fn open_part_reads_the_partitions_own_node() {
+        let t = part_tree("sys-part");
+        let r = FakeRunner::default()
+            .with(FLUSHES[0], "")
+            .with(FLUSHES[1], "");
+        let calls = r.calls.clone();
+        let s = Sys::new(t.root(), Box::new(r), true);
+        let read = |part: &str| {
+            let (f, at) = s.open_part(part, "/dev/sda", 2048)?;
+            Some((at, f.read_at(at, 1)))
+        };
+        assert_eq!(read("/dev/sda1"), Some((0, vec![2])));
+        assert_eq!(*calls.borrow(), FLUSHES);
+        // One the kernel doesn't show: nothing is written through its node.
+        assert_eq!(read("/dev/sda2"), Some((2048, vec![1])));
+        assert_eq!(calls.borrow()[2..], FLUSHES[..1]);
+        assert!(s.warnings().is_empty());
+        let unpriv = Sys::new(t.root(), Box::new(FakeRunner::default()), false);
+        assert!(unpriv.open_part("/dev/sda1", "/dev/sda", 2048).is_none());
+    }
+
+    /// What was written to the partition through the disk's node, and isn't
+    /// on the disk yet, is read too.
+    #[test]
+    fn open_part_reads_what_the_disks_node_has_yet_to_write() {
+        struct Kernel(PathBuf);
+        impl Runner for Kernel {
+            fn run(&self, prog: &str, args: &[&str]) -> Option<String> {
+                if fake_key(prog, args) == FLUSHES[0] {
+                    std::fs::write(&self.0, [3u8; 1024]).unwrap();
+                }
+                Some(String::new())
+            }
+        }
+        let t = part_tree("sys-part-disk");
+        let s = Sys::new(t.root(), Box::new(Kernel(t.p("/dev/sda1"))), true);
+        let (f, at) = s.open_part("/dev/sda1", "/dev/sda", 2048).unwrap();
+        assert_eq!((at, f.read_at(0, 1)), (0, vec![3]));
+    }
+
+    /// What may be older than the last write is said: blockdev isn't
+    /// installed or fails, or the partition's node can't be opened, so that
+    /// its place on the disk is read.  Not where nothing can be: a partition
+    /// the kernel doesn't show, an image file, another root (--sysroot).
+    #[test]
+    fn open_part_says_what_it_may_have_missed() {
+        let t = part_tree("sys-part-warn");
+        t.dir("/sys/class/block/sda3").file("/a.img", [4u8; 4096]);
+        let read = |s: &Sys, part: &str, disk: &str| {
+            let (f, at) = s.open_part(part, disk, 2048).unwrap();
+            (at, f.read_at(at, 1), s.warnings())
+        };
+        let runs = |r: FakeRunner| Sys::new(t.root(), Box::new(r.with(FLUSHES[0], "")), true);
+        let said = |why: &str, what: &str| {
+            vec![format!(
+                "{why}, so changes to {what} that weren't synced yet may not have been read: run `sync`, then try again"
+            )]
+        };
+        let s = runs(FakeRunner::default().without("blockdev"));
+        let none = said("blockdev isn't installed", "the disks");
+        assert_eq!(read(&s, "/dev/sda1", "/dev/sda"), (0, vec![2], none));
+        let s = runs(FakeRunner::default());
+        let failed = said("`blockdev --flushbufs /dev/sda1` failed", "/dev/sda1");
+        assert_eq!(read(&s, "/dev/sda1", "/dev/sda"), (0, vec![2], failed));
+        let s = runs(FakeRunner::default());
+        let gone = said(
+            "/dev/sda3 can't be opened (No such file or directory (os error 2))",
+            "/dev/sda3",
+        );
+        assert_eq!(read(&s, "/dev/sda3", "/dev/sda"), (2048, vec![1], gone));
+
+        let s = runs(FakeRunner::default());
+        assert_eq!(read(&s, "/dev/sda2", "/dev/sda"), (2048, vec![1], vec![]));
+        let s = Sys::new(t.root(), Box::new(FakeRunner::default()), true);
+        assert_eq!(read(&s, "/a.img1", "/a.img"), (2048, vec![4], vec![]));
+        let mut s = Sys::new(t.root(), Box::new(FakeRunner::default()), true);
+        s.runs_commands = false;
+        assert_eq!(read(&s, "/dev/sda1", "/dev/sda"), (0, vec![2], vec![]));
+        assert_eq!(read(&s, "/dev/sda3", "/dev/sda"), (2048, vec![1], vec![]));
     }
 
     #[test]
@@ -3225,6 +3569,28 @@ mod tests {
             "a\ttype\t-\na\tx:y\treceived\na/b\ttype\t-\na/b\tatime\tlocal\n"
         );
         assert_eq!(r.with(ZFS_NAMES, "z\n").run("zfs", &names).as_deref(), Some("z\n"));
+    }
+
+    /// An archiver that doesn't answer is ended, with SIGTERM, though a
+    /// program it ran still has its output; one that answers in time is
+    /// heard, and `run_archiver` waits as long as it takes.
+    #[test]
+    fn an_answer_is_not_waited_for_long() {
+        let r = RealRunner {
+            timeout: Duration::from_millis(500),
+        };
+        let t = crate::testutil::TempDir::new("sys-ask-archiver");
+        let ended = t.path().join("ended");
+        let sh = |script: &str| r.ask_archiver("/bin/sh", &["-c", script], &[]);
+        assert_eq!(sh("echo yes; echo no >&2"), Ok("yes\n".into()));
+        let e = "/bin/sh exited 3: no".to_string();
+        assert_eq!(sh("echo no >&2; exit 3"), Err(e));
+        let start = Instant::now();
+        let script = format!("trap 'echo > {}; exit' TERM; sleep 20 & wait", ended.display());
+        assert_eq!(sh(&script), Err("/bin/sh gave no answer in 0 s".into()));
+        assert!(start.elapsed() < Duration::from_secs(15) && ended.exists());
+        let slow = ["-c", "sleep 1; echo late"];
+        assert_eq!(r.run_archiver("/bin/sh", &slow, &[], false), Ok("late\n".into()));
     }
 
     #[test]

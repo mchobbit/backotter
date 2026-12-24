@@ -8,16 +8,17 @@
 
 use super::host::Host;
 use super::state::{State, Step};
-use crate::mounts::parse_mountinfo;
+use crate::mounts::{mount_point, parse_mountinfo};
+use crate::sys::dm_escaped;
 
 /// `zpool export`'s tries while the pool is busy, a second apart.
 const POOL_EXPORT_TRIES: u32 = 5;
 
-/// Whether TARGET is a mount point here (this namespace's mountinfo).  No
-/// link in it is followed: one of the installed system's may lead to a mount
-/// that isn't TARGET's.
+/// Whether TARGET is a mount point here (this namespace's mountinfo),
+/// however its slashes are.  No link in it is followed: one of the installed
+/// system's may lead to a mount that isn't TARGET's.
 pub fn is_mounted(h: &dyn Host, target: &str) -> bool {
-    let target = super::parse::plain_path(target);
+    let target = mount_point(target);
     h.read("/proc/self/mountinfo")
         .is_some_and(|t| parse_mountinfo(&t).iter().any(|m| m.target == target))
 }
@@ -25,12 +26,15 @@ pub fn is_mounted(h: &dyn Host, target: &str) -> bool {
 /// Whether there is a device-mapper device NAME here.  Before the open
 /// makes it, that is another's (`name_taken`).
 pub fn name_there(h: &dyn Host, name: &str) -> bool {
-    h.lexists(&format!("/dev/mapper/{name}"))
+    h.lexists(&format!("/dev/mapper/{}", dm_escaped(name)))
 }
 
 /// Why nothing of the disks' is opened as NAME.
 pub fn name_taken(name: &str) -> String {
-    format!("/dev/mapper/{name} is in use on this system already: close that one first")
+    format!(
+        "/dev/mapper/{} is in use on this system already: close that one first",
+        dm_escaped(name)
+    )
 }
 
 /// Undoes STEP if its thing is still there.
@@ -147,9 +151,9 @@ pub fn undo(h: &dyn Host, step: &Step) -> Result<(), String> {
     }
 }
 
-/// The md arrays (kernel names, `md127`) holding any of MEMBERS, from
-/// sysfs: the internal disks had no holder when the open began, so any
-/// array on a member is one this open assembled.
+/// The md arrays (kernel names, `md127` or `md_home`) holding any of
+/// MEMBERS, from sysfs: the internal disks had no holder when the open
+/// began, so any array on a member is one this open assembled.
 pub fn md_holders(h: &dyn Host, members: &[String]) -> Vec<String> {
     let mut out: Vec<String> = Vec::new();
     for m in members {
@@ -158,10 +162,7 @@ pub fn md_holders(h: &dyn Host, members: &[String]) -> Vec<String> {
             continue;
         };
         for x in h.list(&format!("/sys/class/block/{k}/holders")) {
-            let md = x
-                .strip_prefix("md")
-                .is_some_and(|n| !n.is_empty() && n.bytes().all(|b| b.is_ascii_digit()));
-            if md && !out.contains(&x) {
+            if crate::blockdev::is_md(&x) && !out.contains(&x) {
                 out.push(x);
             }
         }

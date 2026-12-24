@@ -1061,6 +1061,16 @@ fn raw_images_not_looked_for() {
     assert!(unchecked(&none(&v, &["--repo", url, "--json"])));
     let pw = ["--repo", url, "--password-file", "/pw", "--json"];
     assert!(none(&v, &pw).is_empty());
+    // A plan with the address of a run's record, as report-bug's (QA 30): not
+    // with that, and it says so.  A run that writes has it as it was typed.
+    let hidden = "rest:https://zelda:REDACTED@hyrule/castle";
+    let pw = ["--repo", hidden, "--password-file", "/pw"];
+    let n = none(&v, &pw);
+    let why = "as the repository's address here has REDACTED for its password; a run with";
+    assert!(unchecked(&n) && n[0].text.contains(why), "{n:?}");
+    let commit = [&pw[..], &["--through", "boot", "--commit"]].concat();
+    let (p, _, _, calls) = look(&v, &commit, FakeRunner::default());
+    assert!(p.len() == 1 && calls.len() == 1, "{p:?} {calls:?}");
     let (p, _, _, calls) = look(
         &v,
         &["--repo", "/r", "--through", "boot", "--commit"],
@@ -1553,8 +1563,10 @@ fn rescue_with(name: &str, root: bool, lvs: Option<&str>, listed: Option<&str>) 
     (t, sys)
 }
 
-/// The source's tree mounted and restored under --target.
+/// The source's tree mounted and restored under --target, before a reboot:
+/// no mark of it is left.
 fn tree_up(t: &Tree) {
+    let _ = std::fs::remove_dir_all(t.p("/run/bko-holt"));
     t.file("/proc/self/mountinfo", "36 1 253:50 / /mnt/bko-target rw - ext4 /dev/mapper/qubes_dom0-root rw\n37 36 253:18 / /mnt/bko-target/boot rw - ext4 /dev/vdb2 rw\n38 37 253:17 / /mnt/bko-target/boot/efi rw - vfat /dev/vdb1 rw\n")
         .file("/mnt/bko-target/etc/fstab", "")
         .file("/mnt/bko-target/etc/os-release", "ID=qubes\n");
@@ -1674,10 +1686,12 @@ fn thin_snapshots_are_the_restore_stages() {
     let (code, out, err) = stage(&v, &t, &sys, "restore", &REPO, "");
     assert_eq!(code, 0, "{err}");
     assert!(out.ends_with("# restore done\n"), "{out}");
-    for repo in [&REPO[..], &[]] {
+    // (The archiver here doesn't say which snapshot `latest` is.)
+    let latest = "this session's copy there is of snapshot latest, and whether latest is that one isn't known (the archiver didn't say which it was as that copy began)";
+    for (repo, why) in [(&REPO[..], latest), (&[], "")] {
         assert_eq!(
             row(&v, &sys, Stage::Restore, repo),
-            (State::Done, String::new())
+            (State::Done, why.to_string())
         );
         assert_eq!(
             row(&v, &sys, Stage::Assemble, repo),
@@ -2178,6 +2192,122 @@ fn a_btrfs_on_a_mounted_thin_origin_keeps_its_snapshot_raw() {
         "btrfs {BTRFS_FSID}: two separate filesystems have this fsid ({o} and {sn}), and a restore finds a btrfs by its fsid; dump the source again with --exclude-disk naming a clone's disk, or give one a new fsid on the source (btrfstune -u) and dump again"
     );
     assert!(p.contains(&twins), "{p:#?}");
+}
+
+/// A btrfs mounted at /srv whose seed device is a thin snapshot: that is a
+/// raw volume, so the seed comes back as it was, from its image, and the
+/// btrfs is made on its own LV.  Nothing to ask or to warn of in the dump.
+#[test]
+fn a_btrfs_on_a_seed_that_is_a_raw_volume() {
+    use super::btrfs_seed::{SEED, SPROUT, device_of};
+    let node = |lv: &str| format!("/dev/mapper/qubes_dom0-{}", lv.replace('-', "--"));
+    let snap = "vm-fedora-44-xfce-private";
+    let (t, r) = host();
+    let (sd, on) = (dm_of(snap), dm_of(VAULT));
+    let old = std::fs::read_to_string(t.p("/proc/self/mountinfo")).unwrap();
+    let seed = device_of(2048 * MIB, SEED, 1, 1, 40 * MIB, true);
+    let sprout = device_of(2048 * MIB, SPROUT, 2, 2, 60 * MIB, false);
+    t.file(&format!("/dev/{sd}"), &seed)
+        .file(&format!("/dev/{on}"), &sprout)
+        .file(&format!("/sys/fs/btrfs/{SPROUT}/devices/{sd}"), "")
+        .file(&format!("/sys/fs/btrfs/{SPROUT}/devices/{on}"), "")
+        .file(&format!("/sys/block/{on}/size"), format!("{}\n", 4 * MIB))
+        .dir("/srv")
+        .file(
+            "/proc/self/mountinfo",
+            format!(
+                "{old}30 26 0:52 / /srv rw,relatime shared:5 - btrfs {} rw,subvol=/\n",
+                node(VAULT)
+            ),
+        );
+    let fstab = std::fs::read_to_string(t.p("/etc/fstab")).unwrap_or_default();
+    t.file(
+        "/etc/fstab",
+        format!("{fstab}UUID={SPROUT} /srv btrfs defaults 0 0\n"),
+    );
+    let v = run(&t, true, r);
+    assert!(raw_lvs(&v).iter().any(|l| l == snap));
+    let fs = arr(&v, &["storage", "btrfs"]).iter();
+    let has: Vec<String> = fs
+        .filter_map(|f| f.get("seeds").map(Value::compact))
+        .collect();
+    assert_eq!(has, [format!(r#"[{{"uuid":"{SEED}","device":"{sd}"}}]"#)]);
+    let w = warning_texts(&v);
+    assert!(!w.iter().any(|w| w.contains("seed device")), "{w:#?}");
+    let b = qubes_plan(&loadable(&v));
+    assert!(b.problems.is_empty(), "{:#?}", b.problems);
+    let n: Vec<_> = b.notes.iter().filter(|n| n.contains("seed")).collect();
+    assert!(
+        n.len() == 1 && n[0].contains("which comes back as it was, from its image"),
+        "{n:#?}"
+    );
+    let all: Vec<String> = Stage::WRITING
+        .into_iter()
+        .flat_map(|st| b.stage(st))
+        .map(|c| c.argv.join(" "))
+        .collect();
+    let mkfs: Vec<_> = all.iter().filter(|l| l.starts_with("mkfs.btrfs")).collect();
+    assert!(
+        mkfs.len() == 1
+            && mkfs[0].contains(SPROUT)
+            && mkfs[0].ends_with(&format!(" {}", node(VAULT))),
+        "{mkfs:#?}"
+    );
+    let image = format!(" {}; ", node(snap));
+    assert!(
+        all.iter()
+            .any(|l| l.contains("raw-write") && l.contains(&image)),
+        "{all:#?}"
+    );
+}
+
+/// A btrfs on raw volumes alone isn't made by load, so none of the plan's
+/// words for one with fewer devices, too small or a seed are for it.
+#[test]
+fn a_btrfs_on_raw_volumes_is_not_judged_as_made() {
+    use super::btrfs_seed::{OTHER, SEED, SPROUT, device_of};
+    let (one, two) = ("vm-fedora-44-xfce-private", "vm-debian-13-xfce-private");
+    let quiet = |imgs: &[(&str, Vec<u8>)], mib: usize, seeds: bool| {
+        let (t, r) = host();
+        for (lv, img) in imgs {
+            t.file(&format!("/dev/{}", dm_of(lv)), img);
+        }
+        let mut v = run(&t, true, r);
+        for (lv, _) in imgs {
+            assert!(raw_lvs(&v).iter().any(|l| l == lv), "{lv}");
+            let mut all = arr(&v, &["storage", "dm_devices"]).iter();
+            let i = all.position(|d| s(d, &["name"]) == dm_of(lv)).unwrap();
+            let at = ["storage", "dm_devices", &i.to_string(), "size_bytes"];
+            set_in(&mut v, &at, Value::Int((mib * MIB) as i64));
+        }
+        if seeds {
+            let mut all = arr(&v, &["storage", "btrfs"]).iter();
+            let i = all.position(|f| s(f, &["uuid"]) == SPROUT).unwrap();
+            let on = format!(r#"[{{"uuid":"{SEED}","device":"{}"}}]"#, dm_of(one));
+            let Some(Value::Arr(a)) = v.at_mut(&["storage", "btrfs"]) else {
+                unreachable!()
+            };
+            a[i].put("seeds", crate::json::parse(&on).unwrap());
+        }
+        let b = qubes_plan(&loadable(&v));
+        assert!(b.problems.is_empty(), "{:#?}", b.problems);
+        let of = |n: &&String| {
+            [SEED, SPROUT, OTHER].iter().any(|u| n.contains(u)) || n.contains("seed device")
+        };
+        let n: Vec<_> = b.notes.iter().filter(of).collect();
+        assert!(n.is_empty(), "{n:#?}");
+    };
+    for mib in [64, 2048] {
+        let dev = |fsid, id, n, seed| device_of(mib * MIB, fsid, id, n, 9 * MIB, seed);
+        quiet(&[(one, dev(OTHER, 1, 2, false))], mib, false);
+        quiet(&[(one, dev(SEED, 1, 1, true))], mib, false);
+        let both = [
+            (one, dev(SEED, 1, 1, true)),
+            (two, dev(SPROUT, 2, 2, false)),
+        ];
+        quiet(&both, mib, false);
+        quiet(&both, mib, true);
+    }
 }
 
 /// audit b1 btrfs-thin rerun: fstab mounts the btrfs on the thin origin by

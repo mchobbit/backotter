@@ -291,7 +291,10 @@ STATUS = header(
     exit=INT, target=STR,
     stages=List(Obj({"name": Enum(*STAGES), "state": Enum(*STATES), "why": STR})),
     next=Or(Enum(*STAGES), NULL), all_done=BOOL,
-    marks=Obj({"partitioned": List(STR), "restore_started": BOOL, "restore_complete": BOOL, "boot": BOOL}),
+    # snapshot: the one this session's copy there is of (older recordings
+    # have none).
+    marks=Obj({"partitioned": List(STR), "restore_started": BOOL, "restore_complete": BOOL, "boot": BOOL,
+               "snapshot": Opt(S_)}),
     targets=List(Obj({"source": STR, "node": STR, "ours": BOOL, "same_identity": BOOL, "recorded": BOOL,
                       "resumable": Opt(BOOL)})),
     temporary_keys=List(Obj({"name": STR, "kept": BOOL})),
@@ -668,7 +671,8 @@ def check_stream(lines, where):
             last_n = 0
             continue
         if name == "problems":
-            if seen:
+            # Before any stage, or as one's turn comes: it runs nothing.
+            if seen and (open_stage is None or last_n):
                 errs.append("%s: problems after a stage began" % at)
             problems = True
             continue

@@ -129,9 +129,14 @@ pub(crate) fn assert_declared(c: &Cmd, archiver: &str) {
 }
 
 /// The commands of the scripts C gives a shell on this system: not of
-/// what runs in the restored one (`chroot`'s), and not C's own program.
+/// what runs in the restored one (`chroot`'s), and not C's own program.  A
+/// script too long for an argument is the step's that writes it (`Cmd::sh`).
 fn programs(c: &Cmd) -> Vec<String> {
     let mut out = Vec::new();
+    if let Some(script) = c.written_script() {
+        in_script(script, &[], &mut out);
+        return out;
+    }
     in_argv(&c.argv, &mut out);
     if !out.is_empty() {
         out.remove(0);
@@ -154,13 +159,18 @@ fn in_argv(argv: &[String], out: &mut Vec<String>) {
     let Some(at) = argv[..here].windows(2).position(shell) else {
         return;
     };
+    let script = argv.get(at + 2).map_or("", String::as_str);
+    in_script(script, argv.get(at + 4..).unwrap_or_default(), out);
+}
+
+/// The programs of SCRIPT, which has ARGS as its `"$@"`.
+fn in_script(script: &str, args: &[String], out: &mut Vec<String>) {
     let mut r = Reader::default();
-    r.read(argv.get(at + 2).map_or("", String::as_str));
+    r.read(script);
     for w in r.words {
         if w == ARGS {
             // Behind what the script takes off them first (a disk, the
             // target), the chroot's is the only command.
-            let args = argv.get(at + 4..).unwrap_or_default();
             let from = args.iter().position(|a| a == "chroot").unwrap_or(0);
             in_argv(&args[from..], out);
         } else if !r.functions.contains(&w) {
@@ -517,6 +527,18 @@ mod tests {
         let c = Cmd::new(&["sh", "-c", "flock 9; modprobe zfs; zpool list; zpool create x"]);
         assert_eq!(needed(&c), ["flock", "modprobe", "zpool"]);
         assert_eq!(needed(&c.may_lack(&["flock", "modprobe"])), ["zpool"]);
+    }
+
+    /// A script too long for an argument, in a file: read as the others are.
+    #[test]
+    fn a_written_scripts_tools() {
+        let script = format!("blockdev x; {}gzip y", ": z\n".repeat(40_000));
+        let mut out = Vec::new();
+        let c = Cmd::sh(&script, &mut out);
+        assert_eq!(c.argv.len(), 2);
+        out.push(c);
+        let found: Vec<_> = out.iter().flat_map(needed).collect();
+        assert_eq!(found, ["blockdev", "gzip"]);
     }
 
     /// What every test that plans a step does: a tool nobody named in

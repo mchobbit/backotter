@@ -58,6 +58,11 @@ pub struct Part {
     pub bootable: bool,
     pub extended: bool,
     pub logical: bool,
+    /// Where this run leaves the target's table as it is, on Haiku its node
+    /// in the target's directory (other/haiku.rs `find_in_place`), on NetBSD
+    /// its wedge's name (other/load.rs `find_wedges`), or why it has none
+    /// there.
+    pub in_place: Option<Result<String, String>>,
     pub content: Value,
 }
 
@@ -189,6 +194,7 @@ fn part(v: &Value, sector: u64) -> Option<Part> {
         bootable: b(v, "bootable"),
         extended: b(v, "extended"),
         logical: b(v, "logical"),
+        in_place: None,
         content: v.get("content").cloned().unwrap_or(Value::Null),
     })
 }
@@ -538,6 +544,7 @@ pub(crate) fn btrfs_all_raw(fs: &Value, raw: &[String]) -> bool {
 /// takes a btrfs as load makes it, as the --json plan's trials on the
 /// layout do.  Running it twice changes nothing.
 pub(crate) fn btrfs_load_makes(v: &mut Value) {
+    super::seeds::mounted_lines(v);
     let pool: Vec<String> = v
         .at(&["storage", "dm_devices"])
         .and_then(Value::as_array)
@@ -629,6 +636,17 @@ fn pv_on_md_member(v: &mut Value) {
             }
         }
     }
+}
+
+/// The disks of the dump V that load may write.
+fn read_disks(v: &Value) -> Result<Vec<Disk>, String> {
+    v.arr_at(&["storage", "disks"])
+        .iter()
+        // Not a RAM disk, nor a ZFS volume (zdN): made inside its pool, not
+        // mapped to a disk.
+        .filter(|d| !crate::rawpart::unmapped_kind(d))
+        .map(disk_in)
+        .collect()
 }
 
 /// What a partition of an md array is needed for (`Layout::md_partition_use`).
@@ -869,7 +887,7 @@ fn read_only_by_property(v: &mut Value) {
 
 impl Layout {
     /// Checks the document is a dump `load` can read, and reads its disks.
-    pub fn from_json(v: Value) -> Result<Self, String> {
+    pub fn from_json(mut v: Value) -> Result<Self, String> {
         let format = v.get("format").and_then(Value::as_str).unwrap_or("");
         if format == "backotter-system" {
             // A stick's system.json: the dump is inside it (open question 8).
@@ -933,24 +951,12 @@ impl Layout {
         if let Some(e) = impossible_numbers(&v) {
             return Err(e);
         }
-        let mut v = v;
         crate::wholedisk::fat_layout(&mut v);
-        let mut disks = Vec::new();
-        for d in v
-            .at(&["storage", "disks"])
-            .and_then(Value::as_array)
-            .into_iter()
-            .flatten()
-        {
-            // A RAM disk; a ZFS volume (zdN), made inside its pool, not
-            // mapped to a disk.
-            if crate::rawpart::unmapped_kind(d) {
-                continue;
-            }
-            disks.push(disk_in(d)?);
-        }
+        super::seeds::without_label(&mut v);
+        let mut disks = read_disks(&v)?;
         pv_on_md_member(&mut v);
         btrfs_load_makes(&mut v);
+        crate::other::haiku::rename_parts(&mut v, &mut disks);
         mbr_efi_entry_devices(&mut v, &disks);
         dracut_for_an_empty_list(&mut v);
         read_only_by_property(&mut v);
@@ -1053,14 +1059,17 @@ impl Layout {
     }
 
     /// The crypttab line for a LUKS container, found by the name it was
-    /// opened under or by its UUID; else OpenRC's dmcrypt entry for it
+    /// opened under (as device-mapper writes it, or as crypttab does) or by
+    /// its UUID; else OpenRC's dmcrypt entry for it
     /// (`storage.dmcrypt`, gentoo-finish.md GF6a), which the dump writes
     /// in crypttab's shape: its key file is restored and given a keyslot
     /// as crypttab's is; else ugrd's container for it
     /// (`boot.initramfs.ugrd.cryptsetup`, GF7), likewise.
     pub fn crypttab_entry(&self, dm_name: &str, luks_uuid: Option<&str>) -> Option<&Value> {
         let names_it = |e: &&Value| {
-            e.get("name").and_then(Value::as_str) == Some(dm_name)
+            e.get("name")
+                .and_then(Value::as_str)
+                .is_some_and(|n| n == dm_name || crate::sys::dm_escaped(n) == dm_name)
                 || luks_uuid.is_some_and(|u| {
                     e.get("device")
                         .and_then(Value::as_str)
@@ -1227,15 +1236,21 @@ pub struct LeftOut {
 }
 
 impl Layout {
-    /// Whether DEV is on one of DISKS: a disk of them, a partition of one, or
-    /// what sits on one (md, device-mapper: its slaves).
+    /// Whether DEV is on one of DISKS: a disk of them, a partition of one
+    /// (its BSD disklabel's too), or what sits on one (md, device-mapper: its
+    /// slaves).
     pub(crate) fn on_disks(&self, dev: &str, disks: &[String], depth: usize) -> bool {
+        let mut label = disks
+            .iter()
+            .filter_map(|d| self.device(d))
+            .flat_map(|d| d.arr_at(&["label_partitions"]));
         if disks.iter().any(|d| d == dev)
             || self
                 .disks
                 .iter()
                 .filter(|d| disks.contains(&d.name))
                 .any(|d| d.parts.iter().any(|p| p.name == dev))
+            || label.any(|p| p.get_str("name") == Some(dev))
         {
             return true;
         }

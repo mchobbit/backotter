@@ -669,7 +669,7 @@ fn boot_read(sys: &Sys, disk: &Value, p: &Value) -> Boot {
         env: None,
         entries: Vec::new(),
     };
-    let Some(src) = sys.open_dev(&node(disk)) else {
+    let Some((src, start)) = sys.open_part(&node(p), &node(disk), start) else {
         return unread(format!("{} can't be opened (not root?)", node(disk)));
     };
     let part = OffsetSource {
@@ -1857,7 +1857,7 @@ fn under(sys: &Sys, names: &[String]) -> Vec<String> {
 
 /// The kernel name of the disk node PATH (`/dev/disk/by-id/...` too, as
 /// the system has it: the link followed).
-fn kernel_name(sys: &Sys, path: &str) -> String {
+pub(crate) fn kernel_name(sys: &Sys, path: &str) -> String {
     std::fs::canonicalize(sys.p(path))
         .ok()
         .and_then(|p| p.file_name().map(|n| n.to_string_lossy().into_owned()))

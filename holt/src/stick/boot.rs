@@ -214,7 +214,7 @@ fn failed(line: String) -> Refusal {
 /// marker M's size, FAT serial and label, and `backotter/` on it, read off
 /// its device as `stick --json` reads it.
 fn check_partition(sys: &Sys, m: &Marker, loc: &Located) -> Result<(), NotOk> {
-    let src = crate::other::open(sys, &loc.disk).ok_or_else(|| {
+    let (src, start) = loc.open(sys, None).ok_or_else(|| {
         not_ok(
             "unreadable",
             format!("{} can't be opened for reading", loc.disk.path),
@@ -222,7 +222,7 @@ fn check_partition(sys: &Sys, m: &Marker, loc: &Located) -> Result<(), NotOk> {
     })?;
     let part = OffsetSource {
         inner: &src,
-        start: loc.start,
+        start,
         len: loc.size,
     };
     let want = m.sectors.saturating_mul(512);
@@ -741,6 +741,17 @@ mod tests {
         assert_eq!(v.get_str("done"), Some("not_there"));
         assert_eq!(v.get_bool("replaced"), Some(false));
         assert!(text(&v).contains("waits for a key already"));
+    }
+
+    /// The partition is checked through its own node, as it is now, not
+    /// through the whole disk's, whose cache (sdc here) /cdrom has kept.
+    #[test]
+    fn checks_the_partition_as_it_is_now() {
+        let t = stick();
+        t.file("/dev/sdc", vec![0u8; 4096]);
+        let (sys, _) = mounting(&t, true, true);
+        let v = set(&sys, &default("other>bko-rescue", 10)).unwrap();
+        assert_eq!(v.get_str("done"), Some("written"));
     }
 
     #[test]

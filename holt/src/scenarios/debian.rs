@@ -403,6 +403,12 @@ fn luks_lvm_tags() {
 
 /// Cinqcent-style md RAID1 over two disks' partitions, ext4 on md0.
 pub(super) fn md_raid1_tree() -> Tree {
+    md_raid1_tree_as("md0", "0")
+}
+
+/// `md_raid1_tree` with its array KNAME to the kernel, NAME to mdadm.
+pub(super) fn md_raid1_tree_as(kname: &str, name: &str) -> Tree {
+    let sysfs = |f: &str| format!("/sys/block/{kname}/{f}");
     let t = Tree::new("scn-md");
     t.debian13();
     let mut a = vec![0u8; 16 * MIB];
@@ -424,7 +430,7 @@ pub(super) fn md_raid1_tree() -> Tree {
         let member = md::sample::v1(
             30687 * 512,
             4096,
-            "cinqcent:0",
+            &format!("cinqcent:{name}"),
             1,
             if g == "a" { 0 } else { 1 },
             if g == "a" { 0 } else { 1 },
@@ -435,25 +441,25 @@ pub(super) fn md_raid1_tree() -> Tree {
     t.disk("sda", "8:0", &a, 512)
         .partition("sda", "sda1", "8:1", 1, 34, 2014, &a)
         .partition("sda", "sda2", "8:2", 2, 2048, 30687, &a)
-        .file("/sys/block/sda/sda2/holders/md0", "")
+        .file(&format!("/sys/block/sda/sda2/holders/{kname}"), "")
         .disk("sdb", "8:16", &b, 512)
         .partition("sdb", "sdb1", "8:17", 1, 34, 2014, &b)
         .partition("sdb", "sdb2", "8:18", 2, 2048, 30687, &b)
-        .file("/sys/block/sdb/sdb2/holders/md0", "")
-        .disk("md0", "9:0", &array, 512)
-        .file("/sys/block/md0/slaves/sda2", "")
-        .file("/sys/block/md0/slaves/sdb2", "")
-        .file("/sys/block/md0/md/level", "raid1\n")
-        .file("/sys/block/md0/md/raid_disks", "2\n")
-        .file("/sys/block/md0/md/metadata_version", "1.2\n")
-        .file("/sys/block/md0/md/array_state", "clean\n")
-        .file("/sys/block/md0/md/degraded", "0\n")
-        .file("/sys/block/md0/md/dev-sda2/slot", "0\n")
-        .file("/sys/block/md0/md/dev-sda2/state", "in_sync\n")
-        .file("/sys/block/md0/md/dev-sdb2/slot", "1\n")
-        .file("/sys/block/md0/md/dev-sdb2/state", "in_sync\n")
-        .file("/run/udev/data/b9:0", "S:md/0\nE:MD_UUID=30313233:34353637:38393a3b:3c3d3e3f\nE:MD_NAME=cinqcent:0\nE:MD_DEVNAME=0\n")
-        .file("/etc/mdadm/mdadm.conf", "HOMEHOST <system>\nARRAY /dev/md/0 metadata=1.2 UUID=30313233:34353637:38393a3b:3c3d3e3f name=cinqcent:0\n");
+        .file(&format!("/sys/block/sdb/sdb2/holders/{kname}"), "")
+        .disk(kname, "9:0", &array, 512)
+        .file(&sysfs("slaves/sda2"), "")
+        .file(&sysfs("slaves/sdb2"), "")
+        .file(&sysfs("md/level"), "raid1\n")
+        .file(&sysfs("md/raid_disks"), "2\n")
+        .file(&sysfs("md/metadata_version"), "1.2\n")
+        .file(&sysfs("md/array_state"), "clean\n")
+        .file(&sysfs("md/degraded"), "0\n")
+        .file(&sysfs("md/dev-sda2/slot"), "0\n")
+        .file(&sysfs("md/dev-sda2/state"), "in_sync\n")
+        .file(&sysfs("md/dev-sdb2/slot"), "1\n")
+        .file(&sysfs("md/dev-sdb2/state"), "in_sync\n")
+        .file("/run/udev/data/b9:0", format!("S:md/{name}\nE:MD_UUID=30313233:34353637:38393a3b:3c3d3e3f\nE:MD_NAME=cinqcent:{name}\nE:MD_DEVNAME={name}\n"))
+        .file("/etc/mdadm/mdadm.conf", format!("HOMEHOST <system>\nARRAY /dev/md/{name} metadata=1.2 UUID=30313233:34353637:38393a3b:3c3d3e3f name=cinqcent:{name}\n"));
     t
 }
 

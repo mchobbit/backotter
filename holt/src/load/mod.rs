@@ -496,7 +496,9 @@ Rebuilds the disks LAYOUT.json (from `bko-holt dump`) describes, in stages:
                     LV or md array there), so not in the backup,
                     whose only copy a target holds now (the source's own
                     disk): made anew, without those files, rather than being
-                    a problem.  Or a device of an exported ZFS pool with an
+                    a problem.  Such a partition of your own of a type that
+                    load can't make (UFS) is left empty, on any target.  Or
+                    a device of an exported ZFS pool with an
                     imported pool's name but another GUID (not in the
                     backup) whose label a target this run wipes holds now:
                     erased with the rest, rather than being a problem.  Or a

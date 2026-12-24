@@ -54,11 +54,12 @@ fn entry<'v>(v: &'v Value, dev: &str) -> &'v Value {
         .unwrap()
 }
 
-/// The notes of `load` in plan B that are about DEV.
+/// The notes of `load` in plan B that are about DEV (its problems aside).
 fn noted(v: &Value, on: &Tree, args: &[String], dev: &str) -> Vec<String> {
     let args: Vec<&str> = args.iter().map(String::as_str).collect();
     let (_, text) = load(v, on, &args);
-    let of = |l: &&str| l.contains(&format!("- {dev}: ")) && !l.contains("right now");
+    let problem = |l: &str| l.contains("right now") || l.contains("load can make;");
+    let of = |l: &&str| l.contains(&format!("- {dev}: ")) && !problem(l);
     let l = text.lines().filter(of);
     l.map(|l| l.trim_start_matches(['#', ' ', '-']).to_string())
         .collect()
@@ -69,9 +70,25 @@ fn number<'d>(dev: &'d str, disk: &str) -> &'d str {
     dev.trim_start_matches(disk).trim_start_matches('p')
 }
 
+/// The start of an ISO 9660.
+fn iso9660() -> Vec<u8> {
+    let mut b = vec![0u8; 0x9000];
+    b[0x8000..0x8007].copy_from_slice(b"\x01CD001\x01");
+    b[0x8028..0x802c].copy_from_slice(b"DISC");
+    b
+}
+
+/// The plan's problems of V that name DEV.
+fn about(v: &Value, on: &Tree, args: &[String], more: &[&str], dev: &str) -> Vec<Problem> {
+    let mut p = problems(v, on, args, more);
+    p.retain(|p| p.text.contains(dev));
+    p
+}
+
 /// Whatever load makes nothing of there: the dump warns of it, load refuses to
 /// erase it where it is, `--accept-empty` goes on, and on another disk load
-/// says that it comes back empty.
+/// says that it comes back empty.  What it refuses for its type anywhere it
+/// refuses there too, until `--accept-empty` names it.
 #[test]
 fn a_partition_that_load_leaves_empty_beside_an_own_tree_is_refused_in_place() {
     // What it is, by udev; the partition's type and what is on it.
@@ -179,9 +196,27 @@ fn a_partition_that_load_leaves_empty_beside_an_own_tree_is_refused_in_place() {
             );
             assert_eq!(why_and_way(&p[0]), ("unmounted", None), "{os} {what}");
             assert_eq!(p[0].str_field("type"), Some(what), "{os}");
+            // (One problem, not its type's too.)
+            assert_eq!(about(&v, &on, &args, &[], &dev).len(), 1, "{os} {what}");
             let accept = ["--accept-empty", dev.as_str()];
             let given = problems(&v, &on, &args, &accept);
             assert!(!given.iter().any(|p| p.text.contains(&dev)), "{given:?}");
+            let by_type: Vec<String> = if ["ufs", "erofs"].contains(&what) {
+                vec![format!(
+                    "{dev}: {what} isn't a filesystem bko-holt load can make; if it holds data, back it up another way, then give --accept-empty {dev} to restore with its partition left empty"
+                )]
+            } else {
+                Vec::new()
+            };
+            let refused = |on: &Tree, args: &[String]| {
+                let p = about(&v, on, args, &[], &dev);
+                for p in &p {
+                    assert_eq!(p.code, ProblemCode::Unsupported, "{os} {what}");
+                    let of = (p.str_field("what"), p.str_field("dev"));
+                    assert_eq!(of, (Some(what), Some(dev.as_str())), "{os}");
+                }
+                p.into_iter().map(|p| p.text).collect::<Vec<_>>()
+            };
             if os == "KDE Linux" {
                 let args: Vec<&str> = args.iter().map(String::as_str).collect();
                 assert_eq!(load(&v, &on, &args).0, EXIT_PLAN_PROBLEMS, "{what}");
@@ -189,10 +224,10 @@ fn a_partition_that_load_leaves_empty_beside_an_own_tree_is_refused_in_place() {
                 assert_eq!(code, EXIT_OK, "{what}: {text}");
             }
 
-            // Another disk: the note alone.
+            // Another disk: the note alone, but for its type's refusal.
             let blank = rescue(&["vdc"]);
             let map = ["--map".to_string(), format!("{disk}=vdc")];
-            assert_eq!(only_copies(&v, &blank, &map, &[]).len(), 0, "{os} {what}");
+            assert_eq!(refused(&blank, &map), by_type, "{os} {what}");
             let given = problems(&v, &blank, &map, &accept);
             assert!(!given.iter().any(|p| p.text.contains(&dev)), "{given:?}");
             let notes = noted(&v, &blank, &map, &dev);
@@ -216,7 +251,52 @@ fn a_partition_that_load_leaves_empty_beside_an_own_tree_is_refused_in_place() {
             let at = on.p(&format!("/dev/vdc{n}"));
             for now in [vec![0u8; 64 * MIB], ext4(0x77, "since")] {
                 std::fs::write(&at, now).unwrap();
-                assert_eq!(only_copies(&v, &on, &args, &[]).len(), 0, "{os} {what}");
+                assert_eq!(refused(&on, &args), by_type, "{os} {what}");
+                assert_eq!(about(&v, &on, &args, &accept, &dev).len(), 0, "{os}");
+            }
+        }
+    }
+}
+
+/// The same in LUKS there, by any name that `--accept-empty` takes; mounted or
+/// not, as nothing of it is in the backup either way.
+#[test]
+fn what_load_cannot_make_in_luks_beside_an_own_tree_is_refused_on_any_disk() {
+    for at in [None, Some("/media/mine")] {
+        for (os, disk, t) in that_take_extra() {
+            let dev = extra_of(&t, disk, None, [LINUX, ""], &luks::sample::luks2(ID, ""));
+            let dm = format!("CRYPT-LUKS2-{}-mine", ID.replace('-', ""));
+            let mut inside = vec![0u8; 48 * MIB];
+            put(&mut inside, 0, &iso9660());
+            mapped(&t, 40, ["mine", &dm, &dev], &inside);
+            t.file(&format!("/sys/block/{disk}/{dev}/holders/dm-40"), "");
+            if let Some(at) = at {
+                let line = format!("980 1 251:40 / {at} rw - iso9660 /dev/mapper/mine rw");
+                mounted(&t, &line);
+            }
+            let v = dump_of_os(os, &t);
+            let (blank, disks) = (rescue(&["vdc"]), [(disk, "vdc")]);
+            let map = ["--map".to_string(), format!("{disk}=vdc")];
+            let p = about(&v, &blank, &map, &[], "dm-40");
+            let p: Vec<_> = p.iter().map(|p| (p.code, p.text.as_str())).collect();
+            assert_eq!(
+                p,
+                [(
+                    ProblemCode::Unsupported,
+                    "dm-40: iso9660 isn't a filesystem bko-holt load can make; if it holds data, back it up another way, then give --accept-empty dm-40 to restore with its LUKS container left empty"
+                )],
+                "{os}"
+            );
+            let (on, args) = (itself(&t, &disks), in_place(&disks));
+            let p = about(&v, &on, &args, &[], "dm-40");
+            let p: Vec<_> = p.iter().map(|p| p.code).collect();
+            assert_eq!(p, [ProblemCode::OnlyCopy], "{os}");
+            for name in ["dm-40", "mine", dev.as_str()] {
+                let accept = ["--accept-empty", name];
+                for (on, args) in [(&blank, &map[..]), (&on, &args[..])] {
+                    let p = about(&v, on, args, &accept, "dm-40");
+                    assert_eq!(p.len(), 0, "{os} {name}: {p:?}");
+                }
             }
         }
     }
@@ -561,14 +641,15 @@ fn an_array_that_did_not_start_beside_an_own_tree_is_said_once() {
     }
 }
 
-/// `SteamOS` has its warnings for any of them, and no refusal (the user's
-/// call); they don't say to mount it, which gets it into no backup.  (In place
-/// load refuses a LUKS container that was closed for itself, here as on any
-/// other system: `closed_problems`.)
+/// `SteamOS` has its warnings for any of them, and no refusal of its own (the
+/// user's call); they don't say to mount it, which gets it into no backup.  (In
+/// place load refuses a LUKS container that was closed for itself, here as on
+/// any other system: `closed_problems`; and one of a type that it can't make
+/// anywhere: the next test.)
 #[test]
 fn a_partition_beside_steamos_is_warned_of_whatever_it_holds() {
     let own = "the backup of SteamOS is its own tree, the eight SteamOS partitions only";
-    let cases: [(&str, Vec<u8>, &str, &str); 4] = [
+    let cases: [(&str, Vec<u8>, &str, &str); 3] = [
         (
             "BitLocker",
             bitlocker(),
@@ -579,12 +660,6 @@ fn a_partition_beside_steamos_is_warned_of_whatever_it_holds() {
             "crypto_LUKS",
             luks::sample::luks2(ID, ""),
             "a LUKS container that wasn't open",
-            "a restore leaves its partition empty",
-        ),
-        (
-            "ufs",
-            ufs::sample::image("u"),
-            "ufs that nothing had mounted",
             "a restore leaves its partition empty",
         ),
         (
@@ -633,6 +708,48 @@ fn a_partition_beside_steamos_is_warned_of_whatever_it_holds() {
     let v = own_dump("SteamOS", &t, &[]).unwrap();
     assert_eq!(warned(&v, &dev), Vec::<String>::new());
     assert!(!v.compact().contains("unrecognised"));
+}
+
+/// A partition there of a type that load can't make refuses the plan, as on any
+/// other system, whatever the target, and `--accept-empty` isn't for it: load
+/// makes nothing of it, and would erase it.
+#[test]
+fn a_type_that_load_cannot_make_beside_steamos_is_refused() {
+    let own = "the backup of SteamOS is its own tree, the eight SteamOS partitions only";
+    let types = [
+        ("ufs", ufs::sample::image("u")),
+        ("iso9660", iso9660()),
+        ("erofs", misc::sample::erofs(16, 12, "e")),
+    ];
+    for (what, fs) in types {
+        for at in [None, Some("/media/mine")] {
+            let t = own_machine("SteamOS");
+            let dev = extra_of(&t, "vda", at, [LINUX, what], &fs);
+            let v = own_dump("SteamOS", &t, &[]).unwrap();
+            if at.is_none() {
+                assert_eq!(
+                    warned(&v, &dev),
+                    [format!(
+                        "{dev} holds {what} that nothing had mounted: no backup of files has what is on it, and bko-holt load can't make {what}, so it refuses this dump; if it holds data, back it up another way ({own})"
+                    )]
+                );
+            }
+            let disks = [("vda", "vdc")];
+            let here = (itself(&t, &disks), in_place(&disks));
+            let map = vec!["--map".to_string(), "vda=vdc".to_string()];
+            for (on, args) in [here, (rescue(&["vdc"]), map)] {
+                for more in [&[][..], &["--accept-empty", dev.as_str()]] {
+                    let mut p = about(&v, &on, &args, more, &dev);
+                    p.retain(|p| p.code != ProblemCode::Other);
+                    assert_eq!(p.len(), 1, "{what} {at:?} {more:?}: {p:?}");
+                    let said = format!("{dev}: {what} isn't a filesystem bko-holt load can make");
+                    assert_eq!((p[0].code, &p[0].text), (ProblemCode::Unsupported, &said));
+                }
+                let args: Vec<&str> = args.iter().map(String::as_str).collect();
+                assert_eq!(load(&v, &on, &args).0, EXIT_PLAN_PROBLEMS, "{what}");
+            }
+        }
+    }
 }
 
 /// Elsewhere all is as it was: the dump has no word on one that no probe knows,

@@ -8444,7 +8444,10 @@ impl Builder<'_> {
             }
         }
         let mut on = OnMark::at(out.len());
-        let empty = super::apart::all(self.layout);
+        // Beside an own tree (not on `SteamOS`, whose plan has no way through).
+        let own_tree = super::unbacked::own_tree(&self.layout.v).is_some();
+        let apart = own_tree.then(|| super::apart::all(self.layout));
+        let apart = apart.unwrap_or_default();
         for (src, c) in self.leaves() {
             on.next(&mut out, self.disks_under(&src));
             let ty = s(&c, "type").unwrap_or_default();
@@ -8455,10 +8458,6 @@ impl Builder<'_> {
                     self.closed.push(src.clone());
                 }
                 self.closed_lv_note(&src, &ty);
-                continue;
-            }
-            // (`apart_notes` has said so.)
-            if empty.iter().any(|a| a.dev == src) {
                 continue;
             }
             // A raw volume (load/rawvol.rs) gets its bytes in the restore
@@ -8495,6 +8494,13 @@ impl Builder<'_> {
                 }
                 continue;
             };
+            // (`apart_notes` has said what becomes of it.)
+            if apart.iter().any(|a| a.dev == src) {
+                if let Err(p) = maker(&src, &c, self.fam) {
+                    self.apart_problem(&src, p);
+                }
+                continue;
+            }
             self.unmounted_lv_note(&src, &c);
             self.unbacked_note(&src, &c);
             let why = format!(

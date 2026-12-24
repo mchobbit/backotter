@@ -567,13 +567,15 @@ hand, then `--only boot`.
   on the source's own disk unless `--accept-empty` names it, whatever its type
   (another system's ESP too, one in LUKS, on LVM or on md, and a LUKS
   container that wasn't open); there it takes the partition's name too, or
-  that of a container, LV or array on it, for all that is on that.  What
+  that of a container, LV or array on it, for all that is on that.  A
+  filesystem there of a type that `load` can't make (UFS, erofs) is refused on
+  any disk, as on other systems, and `--accept-empty` lets it be left empty.  What
   nothing here recognises (BitLocker, ReiserFS, HFS+) has `unrecognised` in
   its entry then, with the name udev or its mount has for it (`type`, or
   null), which a blank partition hasn't.  (A partition of swap's or a reserved
   type has it only where udev names what is there; closed LUKS on one is
   refused too, unless crypttab opens it for swap.)  Beside SteamOS's `load`
-  only warns of one (`src/load/apart.rs`).  On any system a whole disk without
+  only warns of one, and refuses a type that it can't make (`src/load/apart.rs`).  On any system a whole disk without
   a partition table has `unrecognised` too, where udev names what is on it:
   `dump` warns that no backup has that, and a restore needs no target for the
   disk, so it doesn't erase it.

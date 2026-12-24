@@ -393,7 +393,7 @@ fn in_luks(layout: &Layout, src: &str) -> bool {
 /// (`beside_the_tree`) that is refused where it is: SRC, or what it is on, each
 /// by its name, a LUKS container's by the one it was opened under too, an LV's
 /// as VG/LV.
-fn names_of(layout: &Layout, src: &str) -> Vec<String> {
+pub(crate) fn names_of(layout: &Layout, src: &str) -> Vec<String> {
     let mut on = vec![src.to_string()];
     let mut i = 0;
     while beside_the_tree(layout, src) && i < on.len() {
@@ -504,7 +504,7 @@ fn own_esp(layout: &Layout) -> Option<String> {
 
 /// What a restore does to SRC, whose files no backup has: within a sentence,
 /// and as `--accept-empty` has it.
-fn becomes(layout: &Layout, src: &str) -> (&'static str, &'static str) {
+pub(crate) fn becomes(layout: &Layout, src: &str) -> (&'static str, &'static str) {
     let ty = layout.content(src).and_then(|c| s(c, "type"));
     if ty.is_some_and(|t| FILLED.contains(&t.as_str())) {
         let then = if extra_esp(layout, src) {

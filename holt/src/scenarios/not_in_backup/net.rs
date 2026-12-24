@@ -783,7 +783,7 @@ fn dump_of(t: &Tree, fstab: &str, was: &Table) -> Value {
     // (On Linux the dump has the size of the build host's disk for each mount
     // whose directory T has.)
     for_mounts(&mut v, |e| {
-        e.retain(|(k, _)| k != "size_bytes" && k != "used_bytes")
+        e.retain(|(k, _)| k != "size_bytes" && k != "used_bytes");
     });
     v
 }
@@ -829,7 +829,7 @@ fn one_that_was_moved_over_another_is_what_was_seen_there() {
             was.mount((fs, "/".to_string()), at);
         }
         for (fs, dir) in under {
-            was.mount((*fs, dir.to_string()), "/mnt/x");
+            was.mount((*fs, (*dir).to_string()), "/mnt/x");
         }
         was.shift("/mnt/y", "/mnt/x");
         let b = planned(&dump_of(&t, &fstab, &was));

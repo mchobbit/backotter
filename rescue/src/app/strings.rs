@@ -1435,16 +1435,39 @@ fn type_and_line(ty: Option<&str>, mount: Option<&str>) -> String {
         (None, None) => String::new(),
     }
 }
-/// The fix and the question of an `only_copy` for a btrfs's seed device (`seed_of`): the
-/// backup has the files, but not that btrfs's make-up.
+/// The fix and the question of an `only_copy` for a btrfs's seed device
+/// (`seed_of`): the backup has the files, but not that btrfs's make-up; or, with
+/// a LACK, not the files either (WAY: `only_copy_keep`'s).
 pub const ONLY_COPY_SEED_TODO: &str = "Another btrfs is built on this seed device, and the restore can't build it so again.  It can put all its files on the drive that was added, and leave this one empty.";
+pub fn only_copy_seed_todo(lacks: bool) -> String {
+    if lacks {
+        "Another btrfs is built on this seed device, and the restore can't build it so again.  It can leave this one empty, but the backup doesn't have all the files.".to_string()
+    } else {
+        ONLY_COPY_SEED_TODO.to_string()
+    }
+}
 pub const ONLY_COPY_SEED_TITLE: &str = "Leave the seed device empty?";
-pub fn only_copy_seed(dev: &str) -> String {
+pub fn only_copy_seed(lack: Option<Lack>, dev: &str, way: Option<&str>) -> String {
+    if let Some(lack) = lack {
+        let (why, of) = lacks(lack, dev);
+        let keep = only_copy_keep(lack, way);
+        let say_no = if keep.starts_with("copy off") { "say No and" } else { "say No," };
+        return format!(
+            "{dev} is a seed device: another btrfs is built on it, and the restore can't build that again.  {why}.  If you go on, {dev} comes back EMPTY, without its label.\n\n\
+             On the old disk itself, the restore erases {dev}, and this may be {of}.  To keep them, {say_no} {keep}{}.\n\n\
+             Go on, with {dev} left empty?",
+            kept_by_none(lack)
+        );
+    }
     format!(
         "{dev} is a seed device: another btrfs is built on it, and the restore can't build that again.  If you go on, all the files go to the drive that was added, which must have room for them, and {dev} comes back EMPTY, without its label.\n\n\
          The backup has the files as that btrfs shows them.  What was changed or deleted there since is on {dev} alone: on the old disk itself, the restore erases it.\n\n\
          Go on, with {dev} left empty?"
     )
+}
+/// An accepted seed device whose files the backup has (Review's changes).
+pub fn seed_comes_back_empty(dev: &str) -> String {
+    format!("{dev} comes back empty: its files go to the drive that was added to it.")
 }
 /// Why the backup hasn't the files of DEV, a sentence without its end, and what
 /// this may be the only copy of.
@@ -2497,7 +2520,13 @@ mod tests {
             only_copy_todo(Lack::OwnTree, None),
             comes_back_without("sdb2"),
             come_back_without(3),
-            only_copy_seed("sdb2"),
+            only_copy_seed(None, "sdb2", None),
+            only_copy_seed(Some(Lack::Hidden), "sdb2", Some("mount it elsewhere")),
+            only_copy_seed(Some(Lack::HiddenPart), "sdb2", None),
+            only_copy_seed(Some(Lack::OwnTree), "sdb2", None),
+            only_copy_seed(Some(Lack::Unknown), "sdb2", None),
+            only_copy_seed_todo(true),
+            seed_comes_back_empty("sdb2"),
             only_copy_undated(Lack::Unmounted, "sdb2", Some("vfat"), Some("/data"), Some("the WDC WD20EFRX-68EUZN0 (sdb)"), None),
             only_copy_undated(Lack::Hidden, "sdb2", None, None, None, Some("mount it elsewhere")),
             only_copy_undated(Lack::HiddenPart, "sdb2", None, None, None, None),

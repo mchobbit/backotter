@@ -713,7 +713,8 @@ for p in json.load(open(sys.argv[1])).get("problems") or []:
 # restore does to it, in plain words, from the refusal that names it in
 # load's JSON plan (holt-json.md, "Plan problems": only_copy's and
 # fs_unrecognised's dev, type, mount, target and by; only_copy's why, by which
-# its words are chosen, way, and seed_of for a btrfs's seed device;
+# its words are chosen, way, and seed_of for a btrfs's seed device (with why
+# only where the backup hasn't the files of what is built on it either);
 # zfs_stale_pool's dev,
 # target, pool, guid and live_guid, and container and container_at for a pool
 # on LUKS or md; unread and undated of the first and the last, where it isn't
@@ -723,7 +724,8 @@ for p in json.load(open(sys.argv[1])).get("problems") or []:
 # of LOAD as it is, without the flag.  Each line goes into ACC_WORDS, which
 # the confirm screen shows, and LOAD gets --accept-empty DEV.  ACC_HOW has for
 # each EMPTY, or LESS where it may not come back empty: the backup has some of
-# its files, or others for its place.  A plan that
+# its files, or others for its place; or SEED, a seed device that comes back
+# empty, but whose files the backup has.  A plan that
 # can't be read, or no refusal for DEV, gives plainer words.
 accept_empty_words() {
     [[ ${#ACCEPT[@]} -gt 0 ]] || return 0
@@ -756,7 +758,7 @@ def lacks(why, dev, none):
     if why == "hidden_part":
         return "When the backup was made, something else was mounted over some of its files and hid them, so the backup has only part of them"
     return "The backup has none of its files, or not all of them"
-said, less = {}, set()
+said, less, seeds = {}, set(), set()
 for p in (d.get("problems") if isinstance(d, dict) else None) or []:
     if not isinstance(p, dict):
         continue
@@ -768,7 +770,7 @@ for p in (d.get("problems") if isinstance(d, dict) else None) or []:
     # why: a bko-holt that doesn'"'"'t say is from before it refused the other
     # cases.  The words for one this doesn'"'"'t know are true of any.
     why = p.get("why", "unmounted")
-    if code == "only_copy" and why not in ("unmounted", "own_tree"):
+    if code == "only_copy" and why not in ("unmounted", "own_tree") and not c(p.get("seed_of")):
         less.add(dev)
     if p.get("unread"):
         held, has = "", lacks(why, dev, "none of its files")
@@ -777,7 +779,11 @@ for p in (d.get("problems") if isinstance(d, dict) else None) or []:
         elif why == "unmounted":
             has = lacks(why, dev, "nothing of it")
         said[dev] = "It isn'"'"'t known whether %s%s is still on %s: %s.  %s, and this may be the only copy%s.  The restore erases that disk: what was on it is lost." % (held, dev, "/dev/" + c(p.get("target"), 32) if c(p.get("target"), 32) else "a disk this restore erases", c(p.get("unread"), 200), has, " of the others" if code == "only_copy" and why not in WHOLE else "")
+    elif code == "only_copy" and c(p.get("seed_of")) and "why" in p:
+        of = "their only copy" if why in WHOLE else "the only copy of those it doesn'"'"'t have"
+        said[dev] = "%s is a seed device: another btrfs is built on it, and the restore does not build that again: %s comes back EMPTY.  %s.  On the old disk itself, the restore erases %s, and this may be %s: copy off what it holds first." % (dev, dev, lacks(why, dev, "none of its files"), dev, of)
     elif code == "only_copy" and c(p.get("seed_of")):
+        seeds.add(dev)
         said[dev] = "%s is a seed device: another btrfs is built on it, and the restore does not build that again.  All the files go to the drive that was added, which must have room for them, and %s comes back EMPTY.  What was changed or deleted since is on %s alone: on the old disk itself, the restore erases it." % (dev, dev, dev)
     elif code == "only_copy" and p.get("undated") is True:
         lost = "anew without them: they are lost" if dev in less else "anew, EMPTY: its files are lost"
@@ -831,7 +837,7 @@ for p in (d.get("problems") if isinstance(d, dict) else None) or []:
     else:
         said[dev] = "the LV %s wasn'"'"'t active when the backup'"'"'s layout was made, so its content isn'"'"'t in the backup.  It comes back EMPTY." % dev
 for dev in want:
-    print(("EMPTY " if dev in said and dev not in less else "LESS ") + said.get(dev, "%s comes back without the files the backup doesn'"'"'t have, EMPTY if it has none (the plan below says how)." % dev))' "$doc" "${ACCEPT[@]}" 2>>"$LOG")
+    print(("SEED " if dev in seeds else "EMPTY " if dev in said and dev not in less else "LESS ") + said.get(dev, "%s comes back without the files the backup doesn'"'"'t have, EMPTY if it has none (the plan below says how)." % dev))' "$doc" "${ACCEPT[@]}" 2>>"$LOG")
     for d in "${ACCEPT[@]}"; do LOAD+=(--accept-empty "$d"); done
     for line in ${ACC_WORDS[@]+"${ACC_WORDS[@]}"}; do say "--accept-empty: $line"; done
 }
@@ -858,7 +864,7 @@ accept_empty_screen() {
 # stops, nothing changed.  The volumes volumes_missing found are a question of
 # their own: a script's y for its --accept-empty isn't one for them.
 accept_empty_confirm() {
-    local a d i what q told empty= less= boot=
+    local a d i what q told empty= less= boot= seed=
     for i in "${!ACCEPT[@]}"; do
         d=${ACCEPT[i]}
         if [[ " ${MISSING[*]-} " == *" $d "* ]]; then continue; fi
@@ -866,6 +872,8 @@ accept_empty_confirm() {
             boot+=" $d"
         elif [[ ${ACC_HOW[i]-LESS} == LESS ]]; then
             less+=" $d"
+        elif [[ ${ACC_HOW[i]} == SEED ]]; then
+            seed+=" $d"
         else
             empty+=" $d"
         fi
@@ -875,6 +883,7 @@ accept_empty_confirm() {
         if [[ $what == named ]]; then
             [[ -z $empty ]] || told=" with$empty EMPTY, the files on them lost"
             [[ -z $less ]] || told+="${told:+, and} without the files the backup doesn't have of$less, those files lost"
+            [[ -z $seed ]] || told+="${told:+, and} with the seed device$seed EMPTY, its files on the drive that was added"
             [[ -z $boot ]] || told+="${told:+, and} without the boot files or boot code of$boot"
             [[ -z $told ]] || q="Restore$told?" told="restoring$told"
         elif [[ -n ${MISSING[*]-} ]]; then

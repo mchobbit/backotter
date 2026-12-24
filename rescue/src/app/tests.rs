@@ -3721,7 +3721,91 @@ fn a_seed_device_comes_back_empty_only_on_a_yes() {
     assert!(q.contains("The backup has the files as that btrfs shows them.") && !q.contains("the backup has none") && q.contains("Enter: No | Esc: no"), "{q}");
     assert_eq!(t.app.accept_empty, ["sdb2", "sda4"]);
     let last = ui.flat("Ready to restore", 2);
-    assert!(last.contains("sdb2 comes back empty"), "{last}");
+    assert!(last.contains("sdb2 comes back empty: its files go to the drive that was added to it."), "{last}");
+}
+
+/// The same where the backup hasn't the files of what is built on it either, or
+/// not all of them (`why`): never that they go to the added drive, and how to
+/// keep them.  On a No nothing is accepted.
+#[test]
+fn a_seed_device_whose_files_the_backup_lacks_is_said_to_be_the_only_copy() {
+    fn seed(p: &mut Value, why: &str, way: Option<&str>) {
+        if p.get_str("code") == Some("only_copy") {
+            p.put("seed_of", "FS1");
+            p.put("why", why);
+            p.put("way", way.map_or(Value::Null, Value::from));
+        }
+    }
+    let cases: [(fn(&mut Value), [&str; 3]); 4] = [
+        (
+            |p| seed(p, "hidden", Some("mount one of the two elsewhere instead")),
+            [
+                "something else was mounted over it and hid it, so the backup has none of its files.",
+                "this may be their only copy.",
+                "say No, mount one of the two elsewhere instead, then back up again, or copy off what it holds.",
+            ],
+        ),
+        (
+            |p| seed(p, "hidden_part", None),
+            [
+                "so the backup has only part of them.",
+                "this may be the only copy of those it doesn't have.",
+                "say No and copy off what it holds, or back it up another way.",
+            ],
+        ),
+        (
+            |p| seed(p, "own_tree", None),
+            [
+                "sdb2 isn't one of them, so the backup has none of its files.",
+                "this may be their only copy.",
+                "or back it up another way: a new backup of this system wouldn't have them either.",
+            ],
+        ),
+        (
+            |p| seed(p, "left_out", None),
+            [
+                "The backup has none of its files, or not all of them.",
+                "this may be the only copy of those it doesn't have.",
+                "say No and copy off what it holds",
+            ],
+        ),
+    ];
+    for (problem, says) in cases {
+        for yes in [true, false] {
+            let mut t = disks_t("app-lovelace-only-copy", false);
+            t.seen.borrow_mut().problem = Some(problem);
+            let pass = b"two words".to_vec();
+            let serials = || Serials(vec!["F3A9C1".into(), "XK7HPL".into()]);
+            let answers = if yes {
+                vec![B(20), Reply::Yes, P, serials(), B(20), Reply::Yes, P, serials(), P, Reply::Quit]
+            } else {
+                vec![B(20), Reply::No, Reply::Quit]
+            };
+            let mut ui = Shots::new(script(&[
+                &to_disks(),
+                &[Pick(0), Pick(0), Pick(0), P, B(B_DONE), P, P, Secrets(vec![pass.clone(), pass.clone()]), P, P],
+                &[serials()],
+                &answers,
+            ]));
+            assert_eq!(t.app.run(&mut ui), Exit::Quit);
+            ui.done();
+            let help = one_spaced(&ui.whole("Problem: the plan has a problem", 0));
+            assert!(help.contains("It can leave this one empty, but the backup doesn't have all the files."), "{help}");
+            let q = one_spaced(&ui.flat("Leave the seed device empty?", 0));
+            for says in ["sdb2 comes back EMPTY, without its label."].iter().chain(&says) {
+                assert!(q.contains(says), "{says:?}: {q}");
+            }
+            assert!(!q.contains("all the files go") && q.contains("Enter: No | Esc: no"), "{q}");
+            if yes {
+                assert_eq!(t.app.accept_empty, ["sdb2", "sda4"]);
+                let last = ui.flat("Ready to restore", 2);
+                assert!(last.contains("sdb2 comes back empty: its content isn't in the backup."), "{last}");
+            } else {
+                assert!(t.app.accept_empty.is_empty());
+                assert!(holt_lines(&t).iter().all(|(l, _)| !l.contains("--accept-empty")));
+            }
+        }
+    }
 }
 
 /// `/` on a filesystem bko-holt recognises nothing on: no flag takes it,

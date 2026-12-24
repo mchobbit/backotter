@@ -515,7 +515,7 @@ impl Builder<'_> {
             .filter_map(|b| {
                 let x = self.hidden.seen_at(entries, b.get_str("from")?)?;
                 let on = tops.get(trim(b.get_str("path")?))?;
-                let of_it = x.get_str("devno") == e.get_str("devno")
+                let of_it = covered::filesystem(x) == covered::filesystem(e)
                     && x.get_str("fstype") == Some("btrfs")
                     && below(root(e), root(x));
                 (of_it && self.mounts_it(on, x)).then(|| root(x))

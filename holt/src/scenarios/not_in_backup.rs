@@ -3379,6 +3379,51 @@ fn of_two_at_one_place_the_dump_says_which_was_seen() {
     assert!(hidden_warnings(&v).is_empty() && n.is_empty(), "{n:?}");
 }
 
+/// Mounts that have no device number in the dump (all have one on Linux) go
+/// by their devices: two filesystems aren't taken for one, which would leave
+/// out a note, or make a false one.
+#[test]
+fn mounts_without_device_numbers_go_by_their_devices() {
+    let t = two_disks();
+    let numberless = |v: &Value, all: bool| {
+        let mut v = v.clone();
+        if let Some(Value::Arr(mounts)) = v.at_mut(&["storage", "mounts"]) {
+            for m in mounts.iter_mut().skip(if all { 0 } else { 2 }) {
+                m.put("devno", Value::Null);
+            }
+        }
+        v
+    };
+    let both = format!("{OLD}{NEW}");
+    let twice = format!(
+        "{}26 22 8:161 / /srv rw - ext4 /dev/sdk1 rw\n27 26 8:177 / /srv/data rw - ext4 /dev/sdl1 rw\n",
+        old_at("/", "/mnt/old")
+    );
+    let (covered, covering) = (("covered", "sdk1"), ("covering", "sdl1"));
+    for (fstab, mounts, all, says) in [
+        (String::new(), &both, true, vec![covered]),
+        (
+            fstab_line(0x33, "/srv"),
+            &both,
+            true,
+            vec![covered, covering],
+        ),
+        // (sdk1 as it was at /mnt/old has its number.)
+        (fstab_line(0x33, "/mnt/old"), &twice, false, vec![]),
+    ] {
+        let v = hidden_dump(&t, &fstab, mounts, &[]);
+        let told = |v: &Value| -> Vec<String> {
+            let notes = hidden_notes(&planned(v));
+            assert_eq!(whats(&notes), says, "{fstab}{mounts}{notes:?}");
+            notes.into_iter().map(|n| n.text).collect()
+        };
+        let as_ever = told(&v);
+        let v = numberless(&v, all);
+        assert_eq!(told(&v), as_ever, "{fstab}{mounts}");
+        assert_eq!(told(&unrecorded(&v)), as_ever, "{fstab}{mounts}");
+    }
+}
+
 /// An older dump's hidden mounts are found once for a plan, and only among
 /// those that share a place: a machine with thousands of mounts (datasets,
 /// containers) isn't kept waiting for them.

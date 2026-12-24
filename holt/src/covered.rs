@@ -558,10 +558,19 @@ pub(crate) fn ways(v: &Value, at: &[(&Value, &Cover)]) -> Option<String> {
     }
 }
 
+/// What tells the filesystem of E, an entry of `storage.mounts`, from others:
+/// its device number, which Linux's dumps have; without it its device, or its
+/// source.
+pub(crate) fn filesystem(e: &Value) -> Option<&str> {
+    let number = e.get_str("devno").filter(|n| !n.is_empty());
+    let named = || e.get_str("device").or(e.get_str("source"));
+    number.or_else(named)
+}
+
 /// What the entries of `storage.mounts` of one filesystem (of a btrfs, one
 /// subvolume) have in common.
 pub(crate) fn identity(e: &Value) -> (Option<&str>, Option<&str>, Option<String>) {
-    (e.get_str("devno"), e.get_str("fstype"), subvol(e))
+    (filesystem(e), e.get_str("fstype"), subvol(e))
 }
 
 /// The system of dump V, one whose backup is its own tree: its name, and what
@@ -1008,7 +1017,7 @@ fn by_order(entries: &[Value]) -> Vec<Mount> {
             Mount {
                 id: id(i),
                 parent: on.map_or(0, id),
-                devno: s("devno"),
+                devno: filesystem(e).unwrap_or_default().to_string(),
                 root: s("root"),
                 target: at.to_string(),
                 options: s("options"),

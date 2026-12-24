@@ -432,21 +432,18 @@ Those most likely to break in the rehearsal come first.
 1. The image's tools work in a chroot on the rescue's kernel: grub-install,
    update-initramfs, and `mx-dkms-newkey`, which signs modules with the
    image's kbuild tools.
-2. openssh-server installs without a download from what the live root's apt
-   fetched, and Debian's archive has one that fits the image's openssh-client
-   (1:10.0p1-7+deb13u4). If it is newer, apt upgrades the client too, and the
-   output says so.
-3. ufw takes the rule written into `user.rules` as its own: SSH gets in at the
-   first boot, and bs1-adopt's `ufw allow 22/tcp` finds the rule there and adds
-   no second one.
-4. Plymouth's prompt takes the passphrase typed through QEMU's monitor. Keys
+2. Plymouth's prompt takes the passphrase typed through QEMU's monitor. Keys
    typed after the disk is open could land in the login screen.
-5. Without the drive, /home's prompt follows root's: `cryptdisks-early` asks
+3. Without the drive, /home's prompt follows root's: `cryptdisks-early` asks
    again, since BackShot1's keyscript keeps no copy for it. bs1-qemu.py types
    three times (75, 105 and 135 s), which has to cover both prompts.
-6. At the first boot, before adopt, `cryptdisks-early` runs within the 60 s
+4. At the first boot, before adopt, `cryptdisks-early` runs within the 60 s
    that decrypt_keyctl keeps the passphrase, so it is asked for once. The
    rehearsal types blindly and more than once, so it can't show this.
+5. The target's `apt-get --no-download` installs openssh-server from what the
+   live root's apt fetched. Which packages come is known, see below.
+6. sysvinit starts ufw, with the script's rule, at the first boot. That ufw
+   takes the rule is known, see below.
 7. QEMU's NVMe and the A100's report a discard granularity, so crypttab gets
    `discard`. The A100's did for 25.3.
 8. The rescue's kernel mounts the ESP with `iocharset=ascii`. The dev image of
@@ -456,3 +453,17 @@ Those most likely to break in the rehearsal come first.
 10. en_US gives the 12-hour clock: Qt's en_US `timeFormat()` starts with "h".
 11. The A100 shows the rescue between 12.25 and 20.25 GiB of RAM, so the swap
     file is 4096 MiB. 25.3's was.
+
+Checked on 2026-12-24 without a VM, on Bigfoot with Debian's own tools:
+
+- **openssh-server fits the image.** apt's simulation, with the image's
+  package list and Debian's index, installs three new packages:
+  openssh-server and openssh-sftp-server 1:10.0p1-7+deb13u4, the version of
+  the image's openssh-client, and libwtmpdb0. It upgrades and removes nothing.
+  Once the archive has a newer version, apt upgrades the client too, and the
+  output says so.
+- **ufw takes the script's rule as its own.** Debian's ufw 0.36.2-9 is the
+  image's version, and the image's rule files are the package's. In a private
+  network namespace port 22 was open and port 23 closed, over IPv4 and IPv6.
+  `ufw allow 22/tcp`, bs1-adopt's command, found the rule there. The
+  rehearsal's check told both right states from four wrong ones.

@@ -394,6 +394,29 @@ class RescueBehind(T.WorldCase):
         there = self.w.row(p.cell(cell), "cinqcent", verdict="FAIL", plan_=p, age_h=-1)
         self.assertEqual(T.st(self.plan(rows + [bad, there], facts=f), cell)[0], "not-runnable")
 
+    def test_a_fail_stands_for_the_hosts_whose_one_time_rescuer_is_another(self):
+        """ht1-bsd.sh makes openbsd8-newduid, omnios60-reguid and dragonfly6-newfsid once on each host, each with an ID of
+        its own: no two hosts have the same, and that is nothing a run on the next host could answer."""
+        self.change(self.MAIN)
+        f = self.w.facts(rescue_commit=self.base)
+
+        def made(host, tag):
+            for n in ("openbsd8-newduid", "omnios60-reguid", "dragonfly6-newfsid"):
+                f[host]["rescuers"]["images"][n + ".qcow2"] = {"sha256": world.H(f"{tag} {n}")}
+        made("cinqcent", "its own")
+        for g in ("openbsd8", "omnios60", "dragonfly6"):
+            cell, bad = f"holt:{g}+rescue", self.ran("FAIL", f"holt:{g}+rescue")
+            p = self.plan([bad], facts=f)
+            self.assertEqual(T.st(p, cell)[0], "not-runnable", g)
+            self.assertIn(f"is a FAIL ({bad['id']})", "; ".join(p.cell(cell).reasons))
+            # (and where the host that ran it doesn't answer, or another's is made anew)
+            self.assertEqual(T.st(self.plan([bad], facts={"cinqcent": f["cinqcent"]}), cell)[0], "not-runnable", g)
+        made("cinqcent", "made anew")
+        self.assertEqual(T.st(self.plan([bad], facts=f), cell)[0], "not-runnable")
+        # the disk that failed, made anew since, may have been what failed
+        made("chopin", "made anew")
+        self.assertEqual(T.st(self.plan([bad], facts=f), cell), ("due", "holt:new"))
+
     def test_a_fail_that_another_run_could_answer_runs(self):
         cell = "holt:haiku6+rescue"
         self.change(self.MAIN)

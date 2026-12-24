@@ -243,7 +243,8 @@ the first and the platform's image.  It runs only two that an image round would 
 (`refresh rescue-bin first`), which fails and stops nothing, and a note in the plan and the
 report names it.  With rescue-bin behind rescue/ alone it runs, and it and a note say which
 bko-rescue it tests; not where that one's newest run is a FAIL with the harness, judge, guest
-and image as they are now, or its launcher or driver has changed since too.  Any code change
+and image as they are now (a FAIL on one host stops it on every host with the same image, though
+each made its own one-time rescuer), or its launcher or driver has changed since too.  Any code change
 makes it due (`holt:pair`), as ImgTest2 wants a PASS of an image's own two; a new image alone
 leaves it soft-stale.  All seven take ~62 gm; SweepTest2 has none of them (`holt.rescue.in_sweep`).  A `+json` cell (`HT_VARIANT=json`, since
 2026-12-23; docs/design/rescue-tui.md, "The +json cells": debian13-stack, freebsd15-geli)

@@ -1595,10 +1595,14 @@ class Planner:
         v, name = View(cell, "holt"), f"{plat}/bko-rescue"
         rows = (self.bin_rows().get(("holt", name, f"sha256:{self.rescue_bin_of(h, plat)}")) or {}).get(cell) or ()
         rows, res = [r for r in rows if r.get("kind") == "run"], self.resolve(v, h)
+        made = {f"rescuer/{n}" for n in self.holt_prep(v.name)}
 
-        def as_now(r):
+        def differ(r, now):
+            return {n for g, n, a, b in self.name_diffs(r["inputs"], now.inputs, [g for g in HARD if g != "bin"])} if now else set()
+
+        def as_now(r):      # (each host makes its own of the one-time rescuers: one is held to the disk of the host that ran)
             return res is not None and r["inputs"]["bin"].get(f"{plat}/bko-holt") == "code:" + self.tree_holt_code() \
-                and not self.name_diffs(r["inputs"], res.inputs, [g for g in HARD if g != "bin"])
+                and not differ(r, res) - made and not differ(r, self.resolve(v, r.get("host"))) & made
         last = next((r for r in rows if pass_like(r) or as_now(r)), None)
         if last and last.get("verdict") == "FAIL" and self.own_fail(v, last):
             return f"its newest run of these two binaries, with all else as it is now, is a FAIL ({last.get('id')})"

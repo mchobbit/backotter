@@ -3730,9 +3730,11 @@ two (rescue-bin's bko-rescue is the pin's too until the next refresh):
   cell is not runnable until the refresh: its newest run of the same two
   binaries is a FAIL (a fix in rescue/ isn't in them) and the harness, the
   judge, the guest and the image are what they were (once one has changed it
-  runs again: the FAIL may have been that one's), or its launcher, bko-store
-  or driver has changed since as well, and the two haven't passed with it as
-  it is.  An image that carries that pair then needs the refresh and after it
+  runs again: the FAIL may have been that one's; the one-time rescuers of
+  openbsd8, omnios60 and dragonfly6, which each host makes with an ID of its
+  own, count as changed only when the disk of the host that ran it has), or
+  its launcher, bko-store or driver has changed since as well, and the two
+  haven't passed with it as it is.  An image that carries that pair then needs the refresh and after it
   a rebuild (which alone would take the same bko-rescue again) or, where the
   pair hasn't failed, a run by hand.
 - The launcher and bko-store are the checkout's, as the next image's;

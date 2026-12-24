@@ -1569,7 +1569,10 @@ Never the stick's defaults: every feature on or off as the source had it.
   as has one that counts more devices than the dump lists (an older dump
   of a seed, or a device that was missing): the plan says so, and refuses
   before anything is wiped (`data_wont_fit`) when its files, and 5% or
-  mkfs.btrfs's own first chunks beside them, don't fit there.  A profile
+  mkfs.btrfs's own first chunks beside them, don't fit there.  Where the
+  backup leaves out some of its subvolumes (snapshots no mount shows),
+  what the source had used says nothing certain: a WARNING with the
+  numbers, no refusal.  A profile
   that takes more devices than are left is made as mkfs.btrfs makes it on
   one (data single, metadata dup), and the plan says that too.
 - **F2FS**: `mkfs.f2fs -O` with the source's features mkfs.f2fs can set.

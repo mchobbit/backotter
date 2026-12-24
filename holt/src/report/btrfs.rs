@@ -82,7 +82,7 @@ impl Seed {
     }
 }
 
-/// A btrfs built on seeds.
+/// A btrfs built on seeds; one with a device missing has none.
 #[derive(Debug, Clone)]
 pub(super) struct Built {
     pub seeds: Vec<Seed>,
@@ -112,7 +112,8 @@ fn numbers(d: &Dev) -> Option<(u64, u64)> {
 /// devices than have its UUID; which they are, the kernel says while it is
 /// mounted (sysfs: each device's own `fsid`, from Linux 5.17, else the
 /// devices' names), and its chunk tree while it isn't.  A device that is
-/// missing is no seed.
+/// missing is no seed: where they tell of every device and none is one, the
+/// btrfs is here too, with none.
 pub(super) fn built_on_seeds(sys: &Sys, ctx: &Ctx<'_>) -> BTreeMap<String, Built> {
     let mut fss: BTreeMap<String, Vec<&Dev>> = BTreeMap::new();
     let btrfs = |d: &&Dev| d.fs_type().as_deref() == Some("btrfs");
@@ -124,12 +125,13 @@ pub(super) fn built_on_seeds(sys: &Sys, ctx: &Ctx<'_>) -> BTreeMap<String, Built
     let mut out = BTreeMap::new();
     for (uuid, devs) in &fss {
         let ids: BTreeMap<u64, u64> = devs.iter().filter_map(|d| numbers(d)).collect();
-        if ids.values().max().is_none_or(|n| *n <= ids.len() as u64) {
+        let count = ids.values().max().copied().unwrap_or(0);
+        if count <= ids.len() as u64 {
             continue;
         }
         let sysfs = format!("/sys/fs/btrfs/{uuid}");
         let names = sys.list(&format!("{sysfs}/devices"));
-        let mut profiles = None;
+        let (mut profiles, mut told) = (None, 0);
         let found: Vec<(u64, String)> = if sys.is_dir(&sysfs) {
             let own: Vec<(u64, String)> = sys
                 .list(&format!("{sysfs}/devinfo"))
@@ -146,6 +148,7 @@ pub(super) fn built_on_seeds(sys: &Sys, ctx: &Ctx<'_>) -> BTreeMap<String, Built
                     .filter_map(|d| Some((numbers(d)?.0, d.fs_uuid()?)))
                     .collect()
             } else {
+                told = own.len() as u64;
                 own
             }
         } else {
@@ -164,7 +167,9 @@ pub(super) fn built_on_seeds(sys: &Sys, ctx: &Ctx<'_>) -> BTreeMap<String, Built
                     .build()
             });
             let id = devs.first().and_then(|d| numbers(d)).map(|n| n.0);
-            tree.map_or_else(Vec::new, |t| parse::btrfs_seed_devs(&t, id))
+            let tree = tree.unwrap_or_default();
+            told = parse::btrfs_chunk_devs(&tree).len() as u64;
+            parse::btrfs_seed_devs(&tree, id)
         };
         let mut seeds: Vec<Seed> = found
             .into_iter()
@@ -191,7 +196,7 @@ pub(super) fn built_on_seeds(sys: &Sys, ctx: &Ctx<'_>) -> BTreeMap<String, Built
             })
             .collect();
         seeds.sort_by_key(|s| s.devid);
-        if !seeds.is_empty() {
+        if !seeds.is_empty() || told >= count {
             out.insert(uuid.clone(), Built { seeds, profiles });
         }
     }
@@ -215,7 +220,7 @@ fn chunk_tree(sys: &Sys, paths: &[String]) -> Option<String> {
 /// The line of the report for each btrfs of BUILT: which devices it is built
 /// on, and what no backup has of them.
 pub(super) fn warn_seeds(sys: &Sys, ctx: &Ctx<'_>, built: &BTreeMap<String, Built>) {
-    for (uuid, b) in built {
+    for (uuid, b) in built.iter().filter(|(_, b)| !b.seeds.is_empty()) {
         // A seed that is built on seeds: the line of what is built on it
         // names them all.
         let mut seeds = built.values().flat_map(|x| &x.seeds);

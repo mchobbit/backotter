@@ -491,6 +491,26 @@ struct Made {
     changed: Vec<String>,
 }
 
+impl Made {
+    /// Whether the files fit, or aren't known not to.
+    fn fits(&self) -> bool {
+        self.used == 0 || self.need <= self.room
+    }
+
+    /// What they take and what there is, after `they take`.
+    fn numbers(&self) -> String {
+        format!(
+            "{}, need {} with room to spare, and it has {}",
+            human(self.used),
+            human(self.need),
+            human(self.room)
+        )
+    }
+}
+
+/// What to do on the source about a btrfs whose files don't fit.
+const MORE_ROOM: &str = "make room on the source, or add a device to it there (btrfs device add), and dump and back it up again";
+
 /// Where the restore puts the files of a btrfs whose seeds stay by
 /// themselves: fstab's lines that the source had it mounted at may mount a
 /// seed's device.
@@ -723,7 +743,15 @@ impl Builder<'_> {
             String::new()
         };
         let (what, way) = if under.is_empty() {
-            let others = self.other_btrfs(&devs);
+            // (A dump that says `seeds`, none, has looked.)
+            let mut others = self.other_btrfs(&devs);
+            others.retain(|_| fs.get("seeds").is_none());
+            let mut way = MORE_ROOM.to_string();
+            if !others.is_empty() {
+                way = format!(
+                    "dump the source again with this bko-holt, which says whether it is, or {way}"
+                );
+            }
             let may = if others.is_empty() {
                 String::new()
             } else {
@@ -738,7 +766,7 @@ impl Builder<'_> {
                     counts(c),
                     devs.len(),
                 ),
-                "dump the source again with this bko-holt and all its disks there",
+                way,
             )
         } else {
             let stay = staying(&self.layout.v);
@@ -754,7 +782,7 @@ impl Builder<'_> {
                     seed_words(&under),
                     why.join("; ")
                 ),
-                "change that on the source, or add a device to it there (btrfs device add), and dump it again",
+                "change that on the source, or add a device to it there (btrfs device add), and dump it again".to_string(),
             )
         };
         let goes = self.goes(fs, &under);
@@ -774,10 +802,13 @@ impl Builder<'_> {
                 " is made a btrfs of its own, empty and no seed any more"
             };
         }
+        let end = profiles.clone() + &then;
         if let Some(g) = goes {
-            self.at_seed_note(&g, (&id, &on), &what, &(profiles + &then), m);
-        } else if m.used == 0 || m.need <= m.room {
-            let fits = if m.used == 0 {
+            self.at_seed_note(&g, (&id, &on), &what, &end, m);
+        } else if m.fits() || !self.btrfs_mounted(&id) {
+            let fits = if !self.btrfs_mounted(&id) {
+                "the backup has none of its files".to_string()
+            } else if m.used == 0 {
                 "the dump doesn't say how big its files are".to_string()
             } else {
                 format!(
@@ -787,12 +818,32 @@ impl Builder<'_> {
                 )
             };
             self.notes.push(format!(
-                "{what}; it's made as an ordinary btrfs on {on} alone ({fits}){profiles}{then}"
+                "{what}; it's made as an ordinary btrfs on {on} alone ({fits}){end}"
+            ));
+        } else if let Some(but) = self.left_out(&id) {
+            self.notes.push(format!(
+                "{what}; it's made as an ordinary btrfs on {on} alone{end}; WARNING: the source's files take {}; {but}",
+                m.numbers()
             ));
         } else {
             let text = format!("{what}; on {on} alone its files won't fit");
-            self.wont_fit(&text, &profiles, way, &devs, m);
+            self.wont_fit(&text, &profiles, &way, &devs, m);
         }
+    }
+
+    /// Why the used bytes of the btrfs UUID aren't what the backup has of
+    /// it: None where the backup has it all.
+    fn left_out(&self, u: &str) -> Option<String> {
+        let all = self.layout.v.arr_at(&["storage", "btrfs"]);
+        let fs = all.iter().find(|f| uuid(f) == u)?;
+        if !matches!(fs.get("subvolumes"), Some(Value::Arr(_))) {
+            return Some("the dump doesn't list its subvolumes, so whether the backup leaves some out, and the rest fits, isn't known".into());
+        }
+        let n = *self.btrfs_left_out.get(&s(fs, "uuid")?)?;
+        (n > 0).then(|| {
+            let many = if n == 1 { "" } else { "s" };
+            format!("the backup leaves out {n} of its subvolume{many}, so whether the rest fits isn't known")
+        })
     }
 
     /// `short_note` of the btrfs ID on its own devices ON, where fstab's
@@ -805,10 +856,10 @@ impl Builder<'_> {
         let c = self.layout.content(&g.dev).cloned().unwrap_or(Value::Null);
         let its = self.counted(&fs, &c, Some(m.used).filter(|u| *u > 0));
         let to = format!("{what}; {} {}", lines(&g.at, "mount"), g.dev);
-        let fits = its.used == 0 || its.need <= its.room;
+        let fits = its.fits();
         if g.own {
             // Which files are where isn't in the dump.
-            let warning = if fits && (m.used == 0 || m.need <= m.room) {
+            let warning = if fits && m.fits() {
                 ""
             } else {
                 ", so whether they fit isn't known: WARNING: the restore may run out of space"
@@ -833,6 +884,11 @@ impl Builder<'_> {
             self.notes.push(format!(
                 "{to}, so its files go there ({size}); {on} is made a btrfs of its own, empty{then}"
             ));
+        } else if let Some(but) = self.left_out(id) {
+            self.notes.push(format!(
+                "{to}, so its files go there; {on} is made a btrfs of its own, empty{then}; WARNING: the source's files take {}; {but}",
+                its.numbers()
+            ));
         } else {
             let way = format!("give that line UUID={id} on the source and dump it again");
             let text = format!("{to}, so its files go there, and won't fit");
@@ -848,19 +904,16 @@ impl Builder<'_> {
         let disk = disk.find(|d| self.layout.on_disks(&first, std::slice::from_ref(d), 0));
         // (A whole disk's fills the target by itself; --fit refuses one of
         // several devices.)
+        let whole = |x: &String| self.layout.disks.iter().any(|d| d.name == *x);
         let grow = match (devs.len(), &disk) {
             (1, Some(d)) if *d == first => ", or give a bigger disk".to_string(),
             (1, Some(d)) => {
                 format!(", or give a bigger disk and let {first} grow (--fit {d}=fill)")
             }
+            _ if devs.iter().all(whole) => ", or give bigger disks".to_string(),
             _ => String::new(),
         };
-        let text = format!(
-            "{text}: they take {}, need {} with room to spare, and it has {}{then}; {way}{grow}",
-            human(m.used),
-            human(m.need),
-            human(m.room),
-        );
+        let text = format!("{text}: they take {}{then}; {way}{grow}", m.numbers());
         self.coded(
             Problem::new(ProblemCode::DataWontFit, text)
                 .with("disk", disk.as_deref())

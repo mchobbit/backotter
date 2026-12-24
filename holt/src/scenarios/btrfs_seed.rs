@@ -2,7 +2,7 @@
 //! `mkfs.btrfs -L seedy A`, `btrfstune -S 1 A`, A mounted, `btrfs device add
 //! B`, on Linux 7.2 with btrfs-progs 7.3 (2026-12-24, two loop devices).
 
-use super::{LINUX, MIB, arr, bios_btrfs, bios_btrfs_runner, put, run, s, set_at, u};
+use super::{LINUX, MIB, arr, bios_btrfs, bios_btrfs_runner, corpus_dump, put, run, s, set_at, u};
 use crate::json::Value;
 use crate::load::commands::{self, Built};
 use crate::load::fit::{self, Target};
@@ -11,6 +11,7 @@ use crate::load::target::Mapping;
 use crate::load::{Parsed, Stage, reformat};
 use crate::parttable::build::{GptSpec, write_gpt};
 use crate::probe::btrfs;
+use crate::sys::FakeRunner;
 use crate::testutil::Tree;
 
 /// The seed's UUID, and that of the btrfs built on it (the sprout).
@@ -88,6 +89,14 @@ fn device(fsid: &str, id: u64, count: u64, used: usize, seed: bool) -> Vec<u8> {
     sb[0xd1..0xd9].copy_from_slice(&size.to_le_bytes());
     sb[0x10b] = 0xd0 + u8::try_from(id).unwrap();
     img
+}
+
+/// `bios_btrfs_runner`, and no subvolumes in what is mounted at /srv and
+/// /srv2.
+fn runner() -> FakeRunner {
+    ["/srv", "/srv2"].iter().fold(bios_btrfs_runner(), |r, at| {
+        r.with(&format!("btrfs subvolume list -a -p -u -q {at}"), "")
+    })
 }
 
 /// The btrfs FSID as sysfs has it while it is mounted: its devices, each a
@@ -213,7 +222,7 @@ fn one<'a>(l: &'a [String], fsid: &str) -> &'a str {
 /// partitions the source's had, and the plan says what doesn't come back.
 #[test]
 fn a_btrfs_on_a_seed_comes_back_as_one() {
-    let v = run(&sprouted(6 * MIB), true, bios_btrfs_runner());
+    let v = run(&sprouted(6 * MIB), true, runner());
     assert_eq!(
         seeds(&v, SPROUT),
         format!(r#"[{{"devid":1,"uuid":"{SEED}","device":"vdc"}}]"#)
@@ -272,7 +281,7 @@ fn a_btrfs_on_a_seed_of_an_older_kernel() {
         .disk("vdd", "254:48", &device(SPROUT, 2, 2, 6 * MIB, false), 512)
         .dir(&format!("/sys/fs/btrfs/{SPROUT}/devices/vdc"))
         .dir(&format!("/sys/fs/btrfs/{SPROUT}/devices/vdd"));
-    let v = run(&t, true, bios_btrfs_runner());
+    let v = run(&t, true, runner());
     assert_eq!(
         seeds(&v, SPROUT),
         format!(r#"[{{"devid":1,"uuid":"{SEED}","device":"vdc"}}]"#)
@@ -298,7 +307,7 @@ fn an_unmounted_btrfs_on_a_seed() {
     let t = machine("", "LABEL=seedy /srv btrfs noauto 0 0\n");
     t.disk("vdc", "254:32", &device(SEED, 1, 1, 4 * MIB, true), 512)
         .disk("vdd", "254:48", &device(SPROUT, 2, 2, 6 * MIB, false), 512);
-    let r = bios_btrfs_runner()
+    let r = runner()
         .with(
             "btrfs inspect-internal dump-super /dev/vdd",
             "chunk_root_generation\t19\nchunk_root\t\t248578048\ndev_item.devid\t\t2\n",
@@ -348,7 +357,7 @@ fn two_btrfs_on_one_seed() {
             .disk("vde", "254:64", &device(OTHER, 2, 2, used, false), 512);
         in_sysfs(&t, SPROUT, &[("vdc", 1, SEED), ("vdd", 2, SPROUT)]);
         in_sysfs(&t, OTHER, &[("vdc", 1, SEED), ("vde", 2, OTHER)]);
-        run(&t, true, bios_btrfs_runner())
+        run(&t, true, runner())
     };
     let v = two(6 * MIB);
     let b = plan(&v, &[]);
@@ -397,7 +406,7 @@ fn a_seed_that_fstab_mounts_too() {
         "/etc/fstab",
         was + &format!("UUID={SEED} /golden btrfs ro,noauto 0 0\n"),
     );
-    let v = run(&t, true, bios_btrfs_runner());
+    let v = run(&t, true, runner());
     let b = plan(&v, &[]);
     assert_eq!(b.problems, Vec::<String>::new());
     assert_eq!(mkfs(&b, SEED).len(), 1);
@@ -438,7 +447,7 @@ fn named(used: usize, fstab: &str) -> Value {
         was.replace("LABEL=seedy /srv btrfs defaults 0 0\n", fstab),
     )
     .symlink(&format!("/dev/disk/by-uuid/{SEED}"), "../../vdc");
-    run(&t, true, bios_btrfs_runner())
+    run(&t, true, runner())
 }
 
 /// fstab's line of the days before the device was added names the seed; the
@@ -471,7 +480,11 @@ fn fstab_names_the_seed_where_the_new_btrfs_is_mounted() {
             ["mount -t btrfs -o defaults /dev/vtc /mnt/bko-target/srv\n"],
             "{spec}"
         );
-        let said: Vec<&String> = b.notes.iter().filter(|n| n.starts_with("fstab's line")).collect();
+        let said: Vec<&String> = b
+            .notes
+            .iter()
+            .filter(|n| n.starts_with("fstab's line"))
+            .collect();
         if by_uuid {
             assert_eq!(
                 rewrites(&b),
@@ -480,7 +493,9 @@ fn fstab_names_the_seed_where_the_new_btrfs_is_mounted() {
             );
             assert_eq!(
                 said,
-                [&format!("fstab's line for /srv names the seed {SEED}, where the source had btrfs {SPROUT} mounted: the boot stage gives the line that UUID")],
+                [&format!(
+                    "fstab's line for /srv names the seed {SEED}, where the source had btrfs {SPROUT} mounted: the boot stage gives the line that UUID"
+                )],
                 "{spec}"
             );
         } else {
@@ -570,7 +585,7 @@ fn the_boot_configuration_names_the_seed_for_the_root() {
         edit("/proc/self/mountinfo", "/dev/vda6", "/dev/vdd");
         edit("/proc/cmdline", root, boot);
         edit("/boot/grub/grub.cfg", root, boot);
-        plan(&run(&t, true, bios_btrfs_runner()), &[])
+        plan(&run(&t, true, runner()), &[])
     };
     let b = with(SEED);
     assert_eq!(b.problems.len(), 1, "{:#?}", b.problems);
@@ -595,7 +610,7 @@ fn a_seed_the_boot_configuration_names() {
         "/proc/cmdline",
         was.trim_end().to_string() + &format!(" backdrop=UUID={SEED}\n"),
     );
-    let b = plan(&run(&t, true, bios_btrfs_runner()), &[]);
+    let b = plan(&run(&t, true, runner()), &[]);
     assert_eq!(mkfs(&b, SEED).len(), 1);
     assert!(
         one(&b.notes, SPROUT).contains(": the boot configuration names it; "),
@@ -621,7 +636,7 @@ fn a_chain_of_seeds_and_a_seed_of_two_devices() {
         &[("vdc", 1, SEED), ("vdd", 2, SPROUT), ("vde", 3, OTHER)],
     );
     let r = || {
-        bios_btrfs_runner()
+        runner()
             .with(
                 "btrfs inspect-internal dump-super /dev/vdd",
                 "chunk_root\t\t248578048\ndev_item.devid\t\t2\n",
@@ -669,7 +684,7 @@ fn a_chain_of_seeds_and_a_seed_of_two_devices() {
         OTHER,
         &[("vdc", 1, SEED), ("vdd", 2, SEED), ("vde", 3, OTHER)],
     );
-    let b = plan(&run(&t, true, bios_btrfs_runner()), &[]);
+    let b = plan(&run(&t, true, runner()), &[]);
     assert_eq!(b.problems, Vec::<String>::new());
     assert_eq!(
         mkfs(&b, OTHER),
@@ -684,7 +699,7 @@ fn a_chain_of_seeds_and_a_seed_of_two_devices() {
 #[test]
 fn an_older_dump_with_a_device_short() {
     let old = |used: usize| {
-        let mut v = run(&sprouted(used), true, bios_btrfs_runner());
+        let mut v = run(&sprouted(used), true, runner());
         if let Value::Obj(kv) = entry_mut(&mut v, SPROUT) {
             kv.retain(|(k, _)| k != "seeds");
         }
@@ -705,7 +720,7 @@ fn an_older_dump_with_a_device_short() {
     let p = one(&b.problems, SPROUT);
     assert!(p.contains("on vdd alone its files won't fit: they take 36 MiB, need 60 MiB with room to spare, and it has 40 MiB"), "{p}");
     assert!(
-        p.contains("dump the source again with this bko-holt and all its disks there"),
+        p.ends_with("; dump the source again with this bko-holt, which says whether it is, or make room on the source, or add a device to it there (btrfs device add), and dump and back it up again, or give a bigger disk"),
         "{p}"
     );
     let b = plan(&old(36 * MIB), &[("vdd", 200 * MIB as u64)]);
@@ -729,6 +744,136 @@ fn an_older_dump_with_a_device_short() {
     assert_eq!(
         mount,
         ["mount -t btrfs -o defaults /dev/vtd /mnt/bko-target/srv\n"]
+    );
+}
+
+/// The corpus's Fedora on a btrfs mirror, as one of COUNT devices that has
+/// USED bytes in it, two of them here, and these SNAPSHOTS, which no mount
+/// shows.
+fn degraded(count: i64, used: i64, snapshots: &[&str]) -> Value {
+    let mut v = corpus_dump("fedora44-raid");
+    crate::load::layout::for_each_device_mut(&mut v, |d| {
+        if let Some(c) = d
+            .get_mut("content")
+            .filter(|c| c.get("num_devices").is_some())
+        {
+            c.put("num_devices", Value::Int(count));
+            c.put("bytes_used", Value::Int(used));
+        }
+    });
+    let Some(Value::Arr(all)) = v.at_mut(&["storage", "btrfs"]) else {
+        panic!("no storage.btrfs")
+    };
+    all[0].put("seeds", Vec::<Value>::new());
+    let Some(Value::Arr(subs)) = all[0].get_mut("subvolumes") else {
+        panic!("no subvolumes")
+    };
+    for (i, path) in snapshots.iter().enumerate() {
+        let mut one = subs[0].clone();
+        one.put("id", Value::Int(300 + i as i64));
+        one.put("path", format!("<FS_TREE>/{path}"));
+        one.put("uuid", format!("bc000000-0000-4000-8000-0000000003{i:02}"));
+        one.put("readonly", true);
+        subs.push(one);
+    }
+    v
+}
+
+/// A btrfs with a dead device, no seed: its bytes_used counts snapshots that
+/// the backup leaves out, and what is left may well fit, so the numbers are a
+/// warning; where the backup has it all, they refuse.  What to do needs no
+/// dead disk.
+#[test]
+fn a_degraded_btrfs_whose_backup_leaves_snapshots_out() {
+    const ROOT: &str = "bc000000-0000-4000-8000-000000000009";
+    const USED: i64 = 14848 << 20;
+    let v = degraded(3, USED, &["ts", "ts/1", "ts/2"]);
+    let b = plan(&v, &[]);
+    assert_eq!(b.problems, Vec::<String>::new());
+    let about = |l: &[String]| -> Vec<String> {
+        let of = format!("btrfs {ROOT} counts");
+        l.iter().filter(|n| n.starts_with(&of)).cloned().collect()
+    };
+    assert_eq!(
+        about(&b.notes),
+        [format!(
+            "btrfs {ROOT} counts 3 devices, and the dump has 2 of them (vda3, vdb3): the rest was missing; it's made as an ordinary btrfs on vda3, vdb3 alone; WARNING: the source's files take 14.5 GiB, need 15.2 GiB with room to spare, and it has 13.4 GiB; the backup leaves out 3 of its subvolumes, so whether the rest fits isn't known"
+        )]
+    );
+    // Its list of subvolumes not in the dump: the same.
+    let mut unread = v.clone();
+    set_at(entry_mut(&mut unread, ROOT), &["subvolumes"], Value::Null);
+    let b = plan(&unread, &[]);
+    assert_eq!(b.problems, Vec::<String>::new());
+    assert!(
+        about(&b.notes)[0].ends_with("; the dump doesn't list its subvolumes, so whether the backup leaves some out, and the rest fits, isn't known"),
+        "{:#?}",
+        b.notes
+    );
+
+    let b = plan(&degraded(3, USED, &[]), &[]);
+    assert_eq!(b.problems.len(), 1, "{:#?}", b.problems);
+    assert_eq!(
+        about(&b.problems),
+        [format!(
+            "btrfs {ROOT} counts 3 devices, and the dump has 2 of them (vda3, vdb3): the rest was missing; on vda3, vdb3 alone its files won't fit: they take 14.5 GiB, need 15.2 GiB with room to spare, and it has 13.4 GiB; make room on the source, or add a device to it there (btrfs device add), and dump and back it up again"
+        )]
+    );
+    // Files that fit are only counted.
+    let b = plan(&degraded(3, 5 << 30, &["ts"]), &[]);
+    assert_eq!(b.problems, Vec::<String>::new());
+    assert!(
+        about(&b.notes)[0].ends_with(" alone (its files are 5 GiB and it has 13.4 GiB)"),
+        "{:#?}",
+        b.notes
+    );
+}
+
+/// One with a device missing that nothing had mounted: the backup has none
+/// of its files, so none have to fit.  The dump says that it is on no seed
+/// (its chunk tree does), and a data disk of its own only has to be bigger.
+#[test]
+fn an_unmounted_btrfs_with_a_device_missing() {
+    let missing = TREE.replace(SEED, SPROUT);
+    let dumped = |mounts: &str| {
+        let t = machine(mounts, &format!("UUID={SPROUT} /srv btrfs noauto 0 0\n"));
+        t.disk("vdd", "254:48", &device(SPROUT, 2, 2, 36 * MIB, false), 512);
+        if !mounts.is_empty() {
+            in_sysfs(&t, SPROUT, &[("vdd", 2, SPROUT)]);
+            t.file(
+                &format!("/sys/fs/btrfs/{SPROUT}/devinfo/1/fsid"),
+                format!("{SPROUT}\n"),
+            );
+        }
+        let r = runner()
+            .with(
+                "btrfs inspect-internal dump-super /dev/vdd",
+                "chunk_root\t\t248578048\ndev_item.devid\t\t2\n",
+            )
+            .with(
+                "btrfs inspect-internal dump-tree --noscan --follow -b 248578048 /dev/vdd /dev/vda6",
+                &missing,
+            );
+        run(&t, true, r)
+    };
+    let v = dumped("");
+    assert_eq!(seeds(&v, SPROUT), "[]");
+    assert!(!warnings(&v).iter().any(|w| w.contains("seed device")));
+    let b = plan(&v, &[]);
+    assert_eq!(b.problems, Vec::<String>::new());
+    assert!(
+        b.notes.contains(&format!("btrfs {SPROUT} counts 2 devices, and the dump has 1 of them (vdd): the rest was missing; it's made as an ordinary btrfs on vdd alone (the backup has none of its files)")),
+        "{:#?}",
+        b.notes
+    );
+
+    let v = dumped(&mount("vdd", "/srv"));
+    assert_eq!(seeds(&v, SPROUT), "[]");
+    let b = plan(&v, &[]);
+    let p = one(&b.problems, SPROUT);
+    assert!(
+        p.ends_with("; make room on the source, or add a device to it there (btrfs device add), and dump and back it up again, or give a bigger disk"),
+        "{p}"
     );
 }
 
@@ -761,7 +906,7 @@ fn a_btrfs_on_a_seed_fitted_and_reformatted() {
             .disk("vdd", "254:48", &img, 512)
             .partition("vdd", "vdd1", "254:49", 1, 2048, 81920, &img);
         in_sysfs(&t, SPROUT, &[("vdc", 1, SEED), ("vdd1", 2, SPROUT)]);
-        run(&t, true, bios_btrfs_runner())
+        run(&t, true, runner())
     };
     let fitted = |v: &Value| {
         let to = Target {
@@ -832,7 +977,7 @@ fn profiles_with_fewer_devices() {
             "/etc/fstab",
             was + &format!("UUID={SEED} /golden btrfs ro,noauto 0 0\n"),
         );
-        let mut v = run(&t, true, bios_btrfs_runner());
+        let mut v = run(&t, true, runner());
         for (k, p) in [("data", data), ("metadata", meta)] {
             let p = Value::from(p.split(' ').collect::<Vec<_>>());
             set_at(entry_mut(&mut v, SPROUT), &["allocation_profiles", k], p);
@@ -864,7 +1009,7 @@ fn profiles_with_fewer_devices() {
 /// says it is one.
 #[test]
 fn the_dumps_numbers_of_a_btrfs_on_a_seed() {
-    let v = run(&sprouted(6 * MIB), true, bios_btrfs_runner());
+    let v = run(&sprouted(6 * MIB), true, runner());
     let disks = arr(&v, &["storage", "disks"]);
     let c = |n: &str| disks.iter().find(|d| s(d, &["name"]) == n).unwrap();
     assert_eq!(u(c("vdd"), &["content", "num_devices"]), 2);

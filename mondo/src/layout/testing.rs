@@ -7,8 +7,8 @@ use super::fdisk::{Disk, Form, Part, PartKind, TableKind};
 use super::grubcfg::GrubFacts;
 use super::lvm::{LvmCommands, LvmGroup, LvmVolume, VgText};
 use super::mountlist::{MountRow, RowSize};
-use super::tables::{DfRow, FstabLine, Mbr, Mounted, Swap};
-use super::{Answers, Bad, Found, Stop, make, volumes};
+use super::tables::{DfRow, FstabLine, InodeRow, Mbr, Mounted, Swap};
+use super::{Answers, Bad, Found, Stop, make, names, volumes};
 use crate::json::{self, Value};
 use std::collections::{BTreeMap, BTreeSet};
 
@@ -128,6 +128,16 @@ pub(crate) fn free(
     });
 }
 
+/// A row of `df -i`.
+pub(crate) fn inodes(f: &mut Facts, device: &str, all: u64, used: u64) {
+    here(&mut f.df_inodes).push(InodeRow {
+        device: device.into(),
+        target: String::new(),
+        all,
+        used: Some(used),
+    });
+}
+
 /// A block of fdisk's: PARTS as `NUMBER START SECTORS TYPE`, a `*` before
 /// the number for the active one.
 pub(crate) fn disk(device: &str, bytes: u64, table: TableKind, id: &str, parts: &[&str]) -> Disk {
@@ -176,6 +186,7 @@ pub(crate) fn no_table(device: &str, bytes: u64) -> Disk {
 
 fn grub(modules: &str, uuids: &str, line: &str, lang: Option<&str>) -> Found<GrubFacts> {
     Found::Here(GrubFacts {
+        lang_odd: false,
         modules: modules.split_whitespace().map(Into::into).collect(),
         fs_uuids: uuids.split_whitespace().map(Into::into).collect(),
         cmdline: cmdline(line),
@@ -236,9 +247,11 @@ fn machine(uefi: bool, serial: &str, made: &str) -> Facts {
         crypttab: Found::Absent,
         fstab: Found::Here(Vec::new()),
         mounts: Found::Here(Vec::new()),
+        include: Some("/".into()),
         ..Facts::default()
     };
     keep(&mut f, "etc/fstab");
+    keep(&mut f, &names::TOP.join(" "));
     for (dir, n) in [("", 40), ("usr", 90_000), ("etc", 1500), ("var", 4000)] {
         below(&mut f, dir, n);
     }
@@ -256,6 +269,7 @@ pub(crate) fn deb() -> Facts {
         core_sector: 1,
         grub: true,
     });
+    f.exclude = Some("|/mnt/work".into());
     f.fdisk = Found::Here(vec![
         disk(
             "/dev/vda",
@@ -282,10 +296,8 @@ pub(crate) fn deb() -> Facts {
     f.partitions = Found::Here(kib.map(|(n, k)| (n.into(), k)).into());
     free(&mut f, "/dev/vda3", "/", 13_453_016, 1_932_948, 10_814_892);
     free(&mut f, "/dev/vda1", "/boot", 964_900, 93_608, 804_940);
-    f.df_inodes = Found::Here(vec![
-        ("/dev/vda3".into(), 861_568),
-        ("/dev/vda1".into(), 62464),
-    ]);
+    inodes(&mut f, "/dev/vda3", 861_568, 42053);
+    inodes(&mut f, "/dev/vda1", 62464, 356);
     f.swaps = Found::Here(vec![Swap {
         path: "/dev/vda2".into(),
         kind: "partition".into(),
@@ -357,6 +369,7 @@ pub(crate) fn ubuefi() -> Facts {
     let mut f = machine(true, "ubuefi-1", "Tue Dec 22 10:45:58 AM UTC 2026");
     row(&mut f, &format!("/dev/vda2 / ext4 15993856 {UROOT}"));
     row(&mut f, "/dev/vda1 /boot/efi vfat 781312 DF75-11F7");
+    f.exclude = Some("|/mnt/work".into());
     f.fdisk = Found::Here(vec![
         disk(
             "/dev/vda",
@@ -379,7 +392,8 @@ pub(crate) fn ubuefi() -> Facts {
     f.partitions = Found::Here(kib.map(|(n, k)| (n.into(), k)).into());
     free(&mut f, "/dev/vda2", "/", 15_636_320, 5_814_688, 9_005_556);
     free(&mut f, "/dev/vda1", "/boot/efi", 779_748, 6288, 773_460);
-    f.df_inodes = Found::Here(vec![("/dev/vda2".into(), 999_744), ("/dev/vda1".into(), 0)]);
+    inodes(&mut f, "/dev/vda2", 999_744, 141_854);
+    inodes(&mut f, "/dev/vda1", 0, 0);
     f.swaps = Found::Here(vec![Swap {
         path: "/swap.img".into(),
         kind: "file".into(),
@@ -487,6 +501,7 @@ pub(crate) fn rlvm() -> Facts {
         core_sector: 2048,
         grub: true,
     });
+    f.exclude = Some("|/mnt/work".into());
     f.fdisk = Found::Here(vec![
         disk(
             "/dev/vda",
@@ -657,6 +672,8 @@ pub(crate) fn no_log(mut f: Facts) -> Facts {
     f.partitions = Found::Absent;
     f.df = Found::Absent;
     f.df_inodes = Found::Absent;
+    (f.include, f.own_list) = (None, None);
+    (f.exclude, f.left_out) = (None, None);
     f
 }
 
@@ -729,6 +746,14 @@ fn codes<'a>(v: &'a Value, key: &str) -> Vec<&'a str> {
     let mut all: Vec<&str> = all.filter_map(|o| o.get_str("code")).collect();
     all.sort_unstable();
     all
+}
+
+/// The KEY (`what`, `why`, `risk`) of V's open point CODE, which must be there.
+pub(crate) fn told<'a>(v: &'a Value, code: &str, key: &str) -> &'a str {
+    let mut all = v.arr_at(&["mondo", "open"]).iter();
+    let o = all.find(|o| o.get_str("code") == Some(code));
+    let o = o.unwrap_or_else(|| panic!("no {code}"));
+    o.get_str(key).unwrap()
 }
 
 /// V's value at the JSON pointer PATH.

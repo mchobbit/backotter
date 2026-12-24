@@ -1,3 +1,4 @@
+3 bin
 93 boot/System.map-6.1.0-57-amd64
 92 boot/System.map-6.1.0-58-amd64
 92 boot/config-6.1.0-57-amd64
@@ -344,6 +345,8 @@
 94 boot/lost+found
 94 boot/vmlinuz-6.1.0-57-amd64
 94 boot/vmlinuz-6.1.0-58-amd64
+100 dev
+92 etc/debian_version
 92 etc/default/grub
 92 etc/default/grub.d/init-select.cfg
 92 etc/fstab
@@ -352,6 +355,17 @@
 92 etc/mdadm/mdadm.conf
 92 etc/mke2fs.conf
 92 etc/os-release
+92 home
+0 lib
+3 lib64
+0 opt
+92 proc
+0 root
+95 run
+3 sbin
+3 srv
+0 sys
+3 tmp
 43 usr/lib/modules/6.1.0-57-amd64
 20 usr/lib/modules/6.1.0-58-amd64
 8 usr/lib/os-release

@@ -15,10 +15,10 @@
 //! out: `cargo test -- --skip layout::model`, which cargo then counts.
 
 use super::gather::{Backup, fixture};
-use super::judge::{Class, Finding, Judged, NEVER, judge, never_had, short};
+use super::judge::{Class, Finding, Judged, NEVER, judge, never_had, short, value};
 use super::silent::{self, without};
-use super::testing::set;
-use super::{Answers, facts, make, signs};
+use super::testing::{here as here_mut, set};
+use super::{Answers, Small, facts, make, signs};
 use crate::json::{self, Value};
 use std::collections::{BTreeMap, BTreeSet};
 use std::fmt::Write as _;
@@ -294,19 +294,31 @@ fn real(dir: &Path) -> Vec<Run> {
             continue;
         };
         let name = d.file_name().unwrap().to_str().unwrap();
-        let own = all_rows().any(|r| r.guest == name && r.own);
+        // The same installation, which ran one of its older kernels.
+        let guest = name.strip_suffix("-old-kernel").unwrap_or(name);
+        let own = all_rows().any(|r| r.guest == guest && r.own);
         let dump = json::parse(&text).unwrap();
         both(2, name, &fixture::read(&d), &dump, own, &mut out);
     }
     out
 }
 
-/// The guests whose real records are among the fixtures, and agreed with the model.
+/// The guests whose real records agreed with the model.
 pub(super) fn calibrated_guests() -> impl Iterator<Item = &'static str> {
     const DONE: &str = include_str!("model/calibrated.tsv");
     let lines = DONE.lines().filter(|l| !l.starts_with('#')).skip(1);
     lines.filter_map(|l| l.split('\t').next())
 }
+
+/// Those of them whose records aren't here: they had nothing that another's
+/// don't.
+pub(super) const NOT_KEPT: [&str; 5] = [
+    "kali",
+    "mint22-ext4",
+    "neon24",
+    "rocky10-old",
+    "zorin18-ext4",
+];
 
 /// The kinds of disks (`WORDS` in src/layout/grade.rs) for which a real backup's
 /// records had the text that make.py writes: `model/calibrated.tsv`, which
@@ -544,6 +556,141 @@ fn proxmox_is_known_by_itself_and_not_by_its_disks() {
     }
 }
 
+/// The two other Proxmox systems, on a Debian of ours: nobody here has one.  Their
+/// server's client is on many a Debian.
+#[test]
+fn a_backup_server_and_a_mail_gateway_are_refused_but_no_client() {
+    let mut all = BTreeMap::new();
+    for package in ["proxmox-backup-server", "pmg-api", "proxmox-backup-client"] {
+        let mut d = json::parse(&dump_text("debian13-4kn").unwrap()).unwrap();
+        let packages = d.at_mut(&["boot", "packages"]).unwrap();
+        packages.put(package, "4.1.0-1");
+        all.insert(package.to_string(), d.compact());
+    }
+    for (package, m) in run(&all, &[]) {
+        let of = |b: &Backup| one_run(1, &package, "", b, &m.dump, false).result;
+        let (code, text) = of(&m.backup);
+        let system = match &package[..] {
+            "pmg-api" => "Proxmox Mail Gateway",
+            "proxmox-backup-server" => "Proxmox Backup Server",
+            _ => {
+                assert_eq!(code, "made", "{text}");
+                continue;
+            }
+        };
+        assert_eq!(code, "os_unsupported", "{text}");
+        let start = format!("the system is {system}, though it calls itself Debian");
+        assert!(text.starts_with(&start), "{text}");
+        // The tool or dpkg's word is enough, and nothing else tells it.
+        let marks = super::names::MARKS.iter().filter(|m| m.1 == system);
+        let marks: Vec<String> = marks.map(|m| format!("missing file {}", m.0)).collect();
+        assert_eq!(marks.len(), 2);
+        for one in &marks {
+            let mut b = m.backup.clone();
+            without(&mut b, one);
+            assert_eq!(of(&b).0, "os_unsupported", "{one}");
+        }
+        let mut b = m.backup.clone();
+        for m in &marks {
+            without(&mut b, m);
+        }
+        assert_eq!(of(&b).0, "made");
+    }
+}
+
+/// On every machine that is taken: without os-release it isn't, the other files
+/// give the right hint, and with the right answer the disks are the same ones.
+#[test]
+fn without_os_release_the_user_can_name_every_system() {
+    let made = runs()
+        .iter()
+        .filter(|r| r.tier == 1 && r.judged.is_some() && r.how.is_empty());
+    let made: BTreeSet<&str> = made.map(|r| r.guest.as_str()).collect();
+    let mut out = Vec::new();
+    for guest in &made {
+        let m = &models()[*guest];
+        let was = make::make(&facts::read(&m.backup), &Answers::default()).unwrap();
+        let mut b = m.backup.clone();
+        for name in ["etc/os-release", "usr/lib/os-release"] {
+            without(&mut b, &format!("missing file {name}"));
+        }
+        let f = facts::read(&b);
+        let make = |set: &str| make::make(&f, &Answers::parse(&[set]).unwrap());
+        let (id, version) = (
+            was.str_at(&["os", "id"]).unwrap(),
+            was.str_at(&["os", "version_id"]).unwrap(),
+        );
+        let given = format!("{id}:{version}");
+
+        let why = make::make(&f, &Answers::default()).unwrap_err().why;
+        assert_eq!(why.code, "os_unknown", "{guest}: {}", why.text);
+        let major = version.split('.').next().unwrap();
+        let hint = [format!("os={id}:{major}"), format!("({id}:{major}")];
+        let kali = id == "kali" && why.text.contains("os=kali");
+        let hinted = hint.iter().any(|h| why.text.contains(h.as_str())) || kali;
+        assert!(hinted, "{guest}: {}", why.text);
+
+        // The other family has nothing in common with it.
+        let red_hat = ["rocky", "almalinux", "centos", "fedora"].contains(&id);
+        let other = if red_hat { "debian:13" } else { "rocky:10" };
+        let no = make(&format!("os={other}")).unwrap_err().why;
+        assert_eq!(no.code, make::USAGE, "{guest}: {}", no.text);
+
+        let v = make(&format!("os={given}")).unwrap_or_else(|e| panic!("{guest}: {e:?}"));
+        for part in ["storage", "boot", "firmware"] {
+            assert_eq!(v.get(part), was.get(part), "{guest}: {part}");
+        }
+        let open = v.arr_at(&["mondo", "open"]).iter();
+        let mut open = open.filter_map(|o| Some((o.get_str("code")?, o.get_str("level")?)));
+        assert!(open.any(|o| o == ("os_answered", "start")), "{guest}");
+        let judged = judge(&v, &m.dump, &[]);
+        out.extend(judged.silent().iter().map(|s| format!("{guest}: {s}")));
+    }
+    assert!(made.len() >= 13);
+    assert_eq!(out, [""; 0]);
+}
+
+/// A line of fstab for a USB disk that wasn't there: with files where it would
+/// be mounted, and without.
+#[test]
+fn a_line_for_a_disk_that_was_not_there_stops_no_restore() {
+    let mut d = json::parse(&dump_text("debian13-4kn").unwrap()).unwrap();
+    let fstab = d.at_mut(&["storage", "fstab"]).unwrap();
+    let mut l = fstab.as_array_mut().unwrap()[0].clone();
+    // With a UUID that no disk has Mindi stops: "you lack the tool to support it".
+    set(&mut l, "/spec", "/dev/sdb1");
+    set(&mut l, "/file", "/mnt/usb");
+    set(&mut l, "/options", "noauto,user");
+    set(&mut l, "/resolves_to", Value::Null);
+    fstab.as_array_mut().unwrap().push(l);
+    let all = [("usb".to_string(), d.compact())];
+    let (_, usb) = run(&all.into(), &[]).pop_first().unwrap();
+    assert_eq!(usb.stops, "");
+    let of = |b: &Backup| make::make(&facts::read(b), &Answers::default());
+    let levels = |v: &Value| {
+        let all = v.arr_at(&["mondo", "open"]).iter();
+        let of = all.filter(|o| o.get_str("code") == Some("mount_missing"));
+        of.map(|o| o.get_str("level").unwrap().to_string())
+            .collect::<Vec<_>>()
+    };
+    let layout = of(&usb.backup).unwrap();
+    assert_eq!(levels(&layout), [""; 0]);
+    let mut b = usb.backup.clone();
+    b.names.below.insert("mnt/usb".into(), 40);
+    let layout = of(&b).unwrap();
+    assert_eq!(levels(&layout), ["loss"]);
+    // The page has it broken into lines.
+    let page = page(&layout);
+    let page: Vec<&str> = page.split_whitespace().collect();
+    let why = "there. Mondo left /dev/sdb1 out: noauto option in fstab";
+    assert!(page.join(" ").contains(why), "{page:?}");
+    assert_eq!(judge(&layout, &usb.dump, &[]).silent(), [""; 0]);
+    // Whose the files are only the log's list of mounts can say.
+    without(&mut b, "missing log mounts");
+    let why = of(&b).unwrap_err().why;
+    assert_eq!(why.code, "reference", "{}", why.text);
+}
+
 /// They are written on demand: see `results`.
 #[test]
 fn the_tables_in_tests_model_are_so() {
@@ -611,6 +758,108 @@ fn a_gap_hides_no_volume_no_loader_and_no_boot_program() {
     }
 }
 
+/// LVM's hint may have another device's name, and nothing else: no text that is no
+/// device, no lack of it, and no other field beside it.
+#[test]
+fn only_a_devices_name_passes_for_another_as_a_hint() {
+    let pv = "/storage/lvm/volume_groups/0/physical_volumes/0";
+    let m = &models()["rocky10-lvm"];
+    let layout = make::make(&facts::read(&m.backup), &Answers::default()).unwrap();
+    // The fault is in the layout or in the dump.
+    let silent = |key: &str, new: Value, ours: bool| {
+        let (mut v, mut dump) = (layout.clone(), m.dump.clone());
+        let of = if ours { &mut v } else { &mut dump };
+        let was = of.at(&format!("{pv}/{key}")[1..].split('/').collect::<Vec<_>>());
+        assert!(was.is_some_and(|w| *w != new), "{key}");
+        set(of, &format!("{pv}/{key}"), new);
+        judge(&v, &dump, &[]).silent()
+    };
+    assert_eq!(judge(&layout, &m.dump, &[]).silent(), [""; 0]);
+    for ours in [true, false] {
+        for name in ["/dev/loop0p2", "/dev/mapper/cryptdata"] {
+            assert_eq!(silent("device_hint", name.into(), ours), [""; 0]);
+        }
+        let others: [Value; 5] = [
+            "".into(),
+            "/dev/".into(),
+            "vda3".into(),
+            "/dev/vda3 /dev/vdb".into(),
+            Value::Null,
+        ];
+        for bad in others {
+            let found = silent("device_hint", bad.clone(), ours);
+            assert_eq!(found.len(), 1, "{} {ours}: {found:?}", bad.compact());
+        }
+        let id = silent("id", "/dev/loop0p2".into(), ours);
+        assert!(!id.is_empty(), "{ours}");
+    }
+}
+
+/// A block size that `df` doesn't disprove is a guess.  Where it is wrong, what
+/// goes by it is the page's to say, and only what really does passes for that.
+#[test]
+fn what_goes_by_a_wrong_block_size_is_told_with_it() {
+    let dir = here("tests/fixtures/layout/debian13-old");
+    let mut f = facts::read(&fixture::read(&dir));
+    let dump = json::parse(&std::fs::read_to_string(dir.join("dump.json")).unwrap()).unwrap();
+    let right = make::make(&f, &Answers::default()).unwrap();
+    assert_eq!(judge(&right, &dump, &[]).silent(), [""; 0]);
+    // As it is once in 64 times with blocks of 1024.
+    let rows = here_mut(&mut f.df);
+    let boot = rows.iter_mut().find(|r| r.target == "/boot").unwrap();
+    (boot.total, boot.available) = (988_716, 823_052);
+    let v = make::make(&f, &Answers::default()).unwrap();
+    let content = "/storage/disks/0/partitions/0/content";
+    let of = |v: &Value, key: &str| {
+        let path = format!("{content}/{key}");
+        value(v, &path).and_then(Value::as_u64)
+    };
+    assert_eq!(of(&v, "block_size"), Some(4096));
+    let judged = judge(&v, &dump, &[]);
+    assert_eq!(judged.silent(), [""; 0]);
+    let wrong: BTreeSet<&str> = judged
+        .of(Class::Wrong)
+        .filter(|f| f.of.contains("vda1"))
+        .filter_map(|f| f.kind.rsplit('/').next())
+        .collect();
+    let all = [
+        "block_size",
+        "blocks",
+        "features",
+        "free_blocks",
+        "reserved_blocks",
+    ];
+    assert_eq!(wrong, all.into());
+    // Another count than the same bytes in larger blocks is a fault.
+    for (key, by) in [
+        ("blocks", 1),
+        ("free_blocks", 40_000),
+        ("reserved_blocks", 5000),
+    ] {
+        let mut v = v.clone();
+        let n = of(&v, key).unwrap() - by;
+        set(&mut v, &format!("{content}/{key}"), n);
+        let silent = judge(&v, &dump, &[]).silent();
+        assert!(silent.len() == 1 && silent[0].contains(key), "{silent:?}");
+    }
+    // So is each where the page doesn't say what goes by the block size.
+    let mut v = v;
+    let open = v.arr_at(&["mondo", "open"]).iter();
+    let mut open = open.map(|o| o.get_str("code"));
+    let i = open.position(|c| c == Some("ext_features")).unwrap();
+    set(&mut v, &format!("/mondo/open/{i}/risk"), "it may not start");
+    assert_eq!(judge(&v, &dump, &[]).silent().len(), 4);
+    // With the right block size nothing else passes for mke2fs's own.
+    let mut dump = dump;
+    let disks = dump.arr_at(&["storage", "disks"]).iter();
+    let k = disks
+        .map(|d| d.get_str("name"))
+        .position(|n| n == Some("vda"));
+    let at = format!("/storage/disks/{}/partitions/0/content", k.unwrap());
+    set(&mut dump, &format!("{at}/blocks_per_group"), 32768u64);
+    assert_eq!(judge(&right, &dump, &[]).silent().len(), 1);
+}
+
 /// Every reason to let a difference pass is needed by some machine, a modelled
 /// or a real one: else it only hides the next fault.
 #[test]
@@ -639,7 +888,8 @@ fn every_reason_for_a_gap_is_needed() {
 #[test]
 fn less_in_the_records_is_told_or_changes_nothing() {
     let made: BTreeSet<&str> = {
-        let of = runs().iter().filter(|r| r.judged.is_some());
+        let of = runs().iter();
+        let of = of.filter(|r| r.tier == 1 && r.judged.is_some());
         of.map(|r| r.guest.as_str()).collect()
     };
     let mut out = Vec::new();
@@ -719,9 +969,20 @@ fn the_calibration_sees_every_change() {
     assert!(!out.status.success());
 }
 
+/// cut.py unpacks what afio packed in each of the ways Mondo has, and says so where
+/// lzop is missing.
+#[test]
+fn a_fixture_is_cut_from_any_kind_of_set() {
+    let mut python = Command::new("python3");
+    python.arg("-I").arg(here("tests/fixtures/layout/cut.py"));
+    let out = python.arg("--self-test").output().unwrap();
+    let error = String::from_utf8_lossy(&out.stderr);
+    assert!(out.status.success(), "{error}");
+}
+
 /// Every real backup among the fixtures that came with a dump has the text that
 /// make.py writes, but for what calibrate.py allows with a reason, and is in its
-/// list.
+/// list.  That has two more.
 #[test]
 fn the_real_records_are_as_the_model_writes_them() {
     let all = std::fs::read_dir(here("tests/fixtures/layout")).unwrap();
@@ -747,7 +1008,41 @@ fn the_real_records_are_as_the_model_writes_them() {
     let names: BTreeSet<&str> = names.collect();
     assert!(names.len() >= 11);
     let listed: BTreeSet<&str> = calibrated_guests().collect();
-    assert_eq!(names, listed);
+    assert_eq!(names, &listed - &NOT_KEPT.into());
+}
+
+/// A dump has the size of the small grub.cfg on the ESP, but not its text.  What
+/// make.py writes there has that size on every machine that is taken: so it is
+/// known where GRUB's own directory is without a real backup of each.
+/// Red Hat's is written by its installer, and make.py has no words for it.
+#[test]
+fn the_small_grub_cfg_on_the_esp_has_the_size_that_the_dump_says() {
+    let (mut wrong, mut right) = (Vec::new(), BTreeSet::new());
+    for (guest, m) in taken() {
+        for esp in m.dump.arr_at(&["boot", "esps"]) {
+            let at = esp.get_str("mounted_at").unwrap_or_default();
+            for f in esp.arr_at(&["contents", "files"]) {
+                let path = f.get_str("path").unwrap();
+                let small = path.ends_with("/grub.cfg") && path.split('/').count() == 3;
+                if !small || path.contains("/fedora/") {
+                    continue;
+                }
+                let name = format!("{}/{path}", at.trim_start_matches('/'));
+                let ours = match m.backup.files.get(&name) {
+                    Some(Small::Bytes(text)) => Some(text.len() as u64),
+                    _ => None,
+                };
+                if ours == f.get_u64("size") {
+                    right.insert(guest);
+                } else {
+                    wrong.push(format!("{guest}: {name}: {ours:?}"));
+                }
+            }
+        }
+    }
+    assert_eq!(wrong, [""; 0]);
+    let both = ["elementary8", "ubuntu24-uefi", "debian13-4kn"];
+    assert!(both.iter().all(|g| right.contains(g)), "{right:?}");
 }
 
 /// `autotests = false`, for this file's sake, would leave out a new test program

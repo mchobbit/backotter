@@ -1206,7 +1206,7 @@ pub(crate) mod tests {
         b
     }
 
-    fn pax(records: &[(&str, &[u8])]) -> Vec<u8> {
+    pub(crate) fn pax(records: &[(&str, &[u8])]) -> Vec<u8> {
         let mut data = Vec::new();
         for (k, v) in records {
             let more = k.len() + v.len() + 3;

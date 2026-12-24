@@ -7,9 +7,9 @@ use super::gather::{Backup, has_children};
 use super::grubcfg::{self, GrubFacts};
 use super::lvm::{self, LvmCommands, VgText};
 use super::mountlist::{self, MountRow};
-use super::names::{esp, vendor};
-use super::tables::{self, DfRow, FstabLine, Mbr, Mounted, Swap};
-use super::{Bad, Found, Names, NotUnderstood, Note, Small};
+use super::names::{RELEASES, esp, vendor};
+use super::tables::{self, DfRow, FstabLine, InodeRow, Mbr, Mounted, Swap};
+use super::{Bad, Found, Names, NotUnderstood, Note, Small, system};
 use crate::media::{IS_DIR, IS_LINK};
 use crate::sha256;
 use std::collections::BTreeMap;
@@ -36,9 +36,14 @@ pub struct Facts {
     pub mdstat: Found<Vec<String>>,
     pub partitions: Found<Vec<(String, u64)>>,
     pub df: Found<Vec<DfRow>>,
-    pub df_inodes: Found<Vec<(String, u64)>>,
+    pub df_inodes: Found<Vec<InodeRow>>,
+    /// The paths that the backup was made of.
     pub include: Option<String>,
+    /// The list of files that it was made from in their place.
+    pub own_list: Option<String>,
     pub exclude: Option<String>,
+    /// All paths that Mondo left out.
+    pub left_out: Option<String>,
     /// Devices Mindi left out of the mountlist, and why.
     pub excluded: Vec<(String, String)>,
 
@@ -53,6 +58,12 @@ pub struct Facts {
     pub os_release: Found<Shell>,
     /// Why it is the second of them, where the first isn't a link to it.
     pub os_copy: Option<String>,
+    /// Where neither says what system it is, and the user has: then `os_release`
+    /// has that answer.  Never from the backup.
+    pub os_set: Option<system::Set>,
+    /// What is in the other files that say it, by path: `/etc/debian_version` and
+    /// its like.
+    pub releases: BTreeMap<String, String>,
     pub hostname: Found<String>,
     pub default_grub: Found<Shell>,
     /// The files of `/etc/default/grub.d`, by their names there.
@@ -204,7 +215,9 @@ pub fn read(backup: &Backup) -> Facts {
         df: parsed(&log.df, tables::df),
         df_inodes: parsed(&log.df_inodes, tables::df_inodes),
         include: log.include.clone(),
+        own_list: log.own_list.clone(),
         exclude: log.exclude.clone(),
+        left_out: log.left_out.clone(),
         excluded: log.excluded.iter().cloned().collect(),
 
         fstab: b.fstab(&mut notes),
@@ -215,6 +228,8 @@ pub fn read(backup: &Backup) -> Facts {
         }),
         os_release,
         os_copy,
+        os_set: None,
+        releases: b.releases(),
         hostname: b.hostname(),
         default_grub: b.shell("etc/default/grub"),
         grub_drop_ins: b.below(GRUB_D, |name, t| {
@@ -329,6 +344,9 @@ impl Source<'_> {
             let why = why(files.get(path)).filter(|_| there(first) && !link);
             out.extend(why.map(|w| (format!("/{path}"), w)));
         }
+        for path in RELEASES {
+            out.extend(why(files.get(path)).map(|w| (format!("/{path}"), w)));
+        }
         out
     }
 
@@ -420,6 +438,15 @@ impl Source<'_> {
         names
             .map(|(path, n)| (n.to_owned(), self.file(path, |t| f(n, t))))
             .collect()
+    }
+
+    /// Only `system` asks for them.
+    fn releases(&self) -> BTreeMap<String, String> {
+        let text = |name: &&str| match self.0.files.get(*name)? {
+            Small::Bytes(b) => Some((format!("/{name}"), conf::legible(b))),
+            _ => None,
+        };
+        RELEASES.iter().filter_map(text).collect()
     }
 
     /// The sets' copy is the one that comes back.
@@ -588,8 +615,18 @@ mod tests {
         );
         // Often a link to the first.
         let link = Small::Unreadable(IS_LINK.into());
-        b.files.insert("etc/mdadm.conf".into(), link);
+        b.files.insert("etc/mdadm.conf".into(), link.clone());
         assert_eq!(read(&b).unread.len(), 1);
+        // Nor is another file that says what system it is missed in silence.
+        b.files.insert("etc/redhat-release".into(), link);
+        assert_eq!(read(&b).releases["/etc/debian_version"].trim(), "12.15");
+        b.files.insert("etc/debian_version".into(), small());
+        let names: Vec<String> = read(&b).unread.into_iter().map(|u| u.0).collect();
+        let want = ["Mondo's copy of /etc/mke2fs.conf", "/etc/debian_version"];
+        assert_eq!(
+            (names, read(&b).releases.len()),
+            (want.map(String::from).to_vec(), 0)
+        );
     }
 
     /// What holds for all three, each from two places.

@@ -47,7 +47,7 @@ do_packages() {
         export DEBIAN_FRONTEND=noninteractive NEEDRESTART_SUSPEND=1
         local apt=(apt-get -y -q -o DPkg::Lock::Timeout=600)
         "${apt[@]}" update && "${apt[@]}" install --no-install-recommends \
-            gcc make libc6-dev libnewt-dev perl gawk parted file attr acl bc \
+            gcc make libc6-dev libnewt-dev perl gawk parted fdisk file attr acl bc \
             psmisc cpio binutils bzip2 dosfstools eject kbd pciutils xorriso
     elif command -v dnf; then
         # crb: Rocky's own repository of -devel packages (Fedora has none, and

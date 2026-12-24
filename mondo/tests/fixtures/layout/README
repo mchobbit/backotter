@@ -34,20 +34,51 @@ the same boot, and `layout` takes only the first three:
 These backups were made with `-I /etc`, so the media have the records, the log and
 /etc alone.  `names`, `below`, `bigs`, `files/`, `odd` and `loaders` were read in the
 guest itself just before (testvm/mondo/facts.sh), all names are in set 0, and the
-line of the log about `-I /etc` is left out: they are as a backup of the whole
-system would have them.  Each was made by
+line of the log about `-I /etc` is as Mondo writes it without: they are as a backup of
+the whole system would have them.  `names` has /dev, /proc, /run, /sys and /tmp too,
+which facts.sh doesn't look at.  Each was made by
 
   python3 -I ../../model/calibrate.py --keep DIR RECORDS-OF-THE-GUEST
+
+And seven of the whole system, each restored in a test (docs/design/mondo-testing.md,
+"Stage 2").  `layout` takes them all:
+
+  debian13-4kn      Debian 13, UEFI, a disk with sectors of 4096 bytes
+  debian13-old      Debian 13 on a disk that an older system had made: /boot with blocks
+                    of 1024 bytes, no newer ext4 feature, an empty /home, logical
+                    partitions; star, bzip2
+  devuan6           Devuan 6, BIOS, / on ext3; afio, bzip2
+  elementary8       elementary OS 8, UEFI, / and swap on LVM; 608 sets.  Its files
+                    didn't fit on a disk of the old size: hard links
+  kali-old-kernel   Kali 2026.4, UEFI, with three kernels, of which the second newest
+                    ran; afio, nothing packed
+  mx25              MX Linux 25, which calls itself Debian, BIOS, / on ext2; afio, lzop
+  ubuntu26-uefi     Ubuntu 26.04, UEFI, three snaps mounted
+
+They were cut from the medium's records, lists and slices 0 by the same calibrate.py.
+kali-old-kernel's medium is gone: the names of the directories at the top, which the
+filter didn't take then, have the sets of the same guest's other backup, in which all
+386 names that both have are in the same set.  It has none of the files that say which
+release a system is but os-release (`etc/debian_version`, `etc/lsb-release` and the like):
+the filter takes them only since then.  All others have those their system has, but for
+fedora44's `usr/lib/fedora-release`, to which `etc/redhat-release` is a link: the guest's
+record doesn't have what is in it, so it isn't in `names` either.  Backups of kali, mint22-ext4, neon24,
+rocky10-old and zorin18-ext4 gave nothing that these don't have, so only their names are
+in ../../model/calibrated.tsv.
 
   serial    archives/SERIAL-STRING
   records/  members of images/all.tar.gz
   log       the sections of archives/0.mondoarchive.log with three lines around
-            each, RAM disks and all, and the lines about paths left out
+            each, RAM disks and all, and the lines about what the backup was made of and
+            what was left out
   names     the names the filter keeps, each after the last set that has it
             (`-`: a big file)
   below     how many names are below each directory that something was mounted
             on, and below /usr, /etc and /var
   bigs      the same of the files that are kept as big ones
+  room      only of whole backups: `sets N DIR...` for each group of the directories in
+            `below` how many sets have files of just these, without the last set, and
+            `big BYTES DIR` what the big files in one take on the disk
   files/    small files of the system, from the sets
   odd       names in the lists that are no regular files: `l` a symbolic link,
             `d` a directory

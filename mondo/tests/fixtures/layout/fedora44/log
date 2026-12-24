@@ -1,4 +1,6 @@
 DBG1: [Main] libmondo-devices.c->mr_make_devlist_from_pathlist#2114: exclude_paths is now '|/mnt/work'
+DBG2: [Main] libmondo-filelist.c->mondo_makefilelist#1549: include_paths = '/'
+DBG2: [Main] libmondo-filelist.c->mondo_makefilelist#1570: Excluding paths = '/var/cache/mondo||/mnt/work/tmp/mondo.tmp.FFiylD|/mnt/work/scratch/mondo.scratch.OCbaaf|.|..|/mnt/cdrom|/mnt/floppy|/media|/tmp|/selinux|/proc|/sys|/run|/dev/shm|/var/cache/mindi||/mnt/work|'
 INFO: Found isolinux.bin at /usr/share/syslinux/isolinux.bin
 INFO: LVM set to v2
 ----------

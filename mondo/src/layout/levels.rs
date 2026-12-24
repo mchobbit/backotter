@@ -65,6 +65,14 @@ fn overruled() -> Vec<Machine> {
 /// doesn't.
 fn mounted() -> Vec<Machine> {
     vec![
+        // Files are where a disk would be that wasn't there.
+        (
+            case(deb(), |f| {
+                line(f, &format!("UUID={ID} /mnt/usb ext4 nofail"));
+                below(f, "mnt/usb", 7);
+            }),
+            &[],
+        ),
         // Its log was on a disk that isn't made.
         (
             case(data_disk(0, ID), |f| {
@@ -85,12 +93,58 @@ fn mounted() -> Vec<Machine> {
     ]
 }
 
+/// Numbers in `df` that nothing else in the log goes with.
+fn odd_df() -> Vec<Machine> {
+    vec![
+        (case(deb(), |f| here(&mut f.df)[1].available = 480_000), &[]),
+        (
+            case(deb(), |f| {
+                here(&mut f.df)[0].used += 1;
+                let d = vda(f);
+                d.sector_size = Some(4096);
+                for p in &mut d.parts {
+                    (p.start, p.sectors) = (p.start / 8, p.sectors / 8);
+                }
+            }),
+            &[],
+        ),
+    ]
+}
+
+/// Backups of less than the whole system.
+fn partial() -> Vec<Machine> {
+    let only = |f: &mut Facts, list: &str| {
+        f.include = Some(format!("|{list}"));
+        let own = |n: &String| n.contains('/') || list.split('|').any(|l| l[1..] == *n);
+        f.names.kept.retain(|n, _| own(n));
+    };
+    let some = "/bin|/boot|/etc|/lib|/lib64|/sbin|/usr|/var";
+    vec![
+        (case(deb(), |f| only(f, some)), &[]),
+        (
+            case(deb(), |f| only(f, &format!("{some}|/dev|/proc|/run|/sys"))),
+            &[],
+        ),
+        (
+            case(deb(), |f| f.own_list = Some("/root/files".into())),
+            &[],
+        ),
+        (case(deb(), |f| f.include = None), &[]),
+    ]
+}
+
 /// Machines whose layouts have every other code between them.
 fn guessed() -> Vec<Machine> {
     vec![
         (deb(), &[]),
         (ubuefi(), &[]),
         (rlvm(), &[]),
+        (
+            case(deb(), |f| {
+                here(&mut f.mounts)[0].source = "/dev/vda1".into();
+            }),
+            &[],
+        ),
         (no_log(deb()), &[]),
         (no_log(ubuefi()), &[]),
         (no_log(rlvm()), &[]),
@@ -203,11 +257,26 @@ fn lost() -> Facts {
     })
 }
 
+/// F with N sets of files in each of DIRS, which are its file systems' tops.
+fn full(f: Facts, dirs: &[&str], n: u64) -> Facts {
+    case(f, |f| {
+        let of = |d: &&str| (vec![d.to_string()], n);
+        f.names.sets = dirs.iter().map(of).collect();
+    })
+}
+
 fn machines() -> Vec<Machine> {
     let mut all = overruled();
     all.append(&mut guessed());
     all.append(&mut mounted());
+    all.append(&mut partial());
+    all.append(&mut odd_df());
     all.push((lost(), &[]));
+    // What the user says it is, and the kernel's name says otherwise once.
+    let nameless = |f: Facts| case(f, |f| f.os_release = Found::Absent);
+    all.push((nameless(deb()), &["os=debian:12"]));
+    all.push((nameless(deb()), &["os=debian:13"]));
+    all.push((nameless(rlvm()), &["os=rocky:10"]));
     all.push((
         case(ubuefi(), |f| {
             let own = |e: &EspFile| e.path == "EFI/ubuntu/grubx64.efi";
@@ -215,6 +284,36 @@ fn machines() -> Vec<Machine> {
             f.os_copy = Some("set 3 is damaged".into());
         }),
         &[],
+    ));
+    // More files than fit: on the one volume that can get a larger disk's room, on
+    // a partition that can't, and on both.
+    all.push((full(rlvm(), &[""], 2000), &[]));
+    all.push((full(rlvm(), &["boot"], 100), &[]));
+    all.push((full(rlvm(), &["", "boot"], 2000), &[]));
+    all.push((
+        case(rlvm(), |f| {
+            for v in f.lvm_backups.values_mut() {
+                let Found::Here(v) = v else { panic!() };
+                let start = "/physical_volumes/0/pe_start_bytes";
+                set(&mut v.group, start, 384u64 * 512);
+            }
+        }),
+        &[],
+    ));
+    // `df` proves the size of every block, and hints at one.
+    all.push((
+        case(deb(), |f| {
+            for r in here(&mut f.df) {
+                (r.total, r.used) = (r.total | 1, r.used | 1);
+            }
+        }),
+        &[],
+    ));
+    all.push((case(deb(), |f| here(&mut f.df)[1].total |= 1), &[]));
+    // It wasn't empty.
+    all.push((
+        case(data_disk(0, ID), |f| inodes(f, "/dev/vdb1", 65536, 500)),
+        &["vdb.use=yes"],
     ));
     // Red Hat's way of restoring doesn't put GRUB back.
     all.push((
@@ -237,7 +336,22 @@ fn machines() -> Vec<Machine> {
 /// Code, level and what a wrong guess leads to.  Who changes a text reads
 /// here whether its level is still right; more than one line of a code is more
 /// than one text.
-const TABLE: [(&str, Level, &str); 55] = [
+const TABLE: [(&str, Level, &str); 68] = [
+    (
+        "may_not_fit",
+        Level::Stop,
+        "`unpack` stops for want of room, with the disks already erased.  Before that, `bko-mondo check --layout FILE` counts how much room the files need: it reads the whole backup, about as long as `unpack`, and writes nothing.  If they don't fit, restore onto a larger disk, with `--fit vda=fill-lv` in each `bko-holt load` command: / gets the new room",
+    ),
+    (
+        "may_not_fit",
+        Level::Stop,
+        "`unpack` stops for want of room, with the disks already erased.  Before that, `bko-mondo check --layout FILE` counts how much room the files need: it reads the whole backup, about as long as `unpack`, and writes nothing.  If they don't fit, a larger disk alone doesn't help /boot: bko-mondo knows no `--fit` that makes it larger.  The files can be restored by themselves: mount a larger, empty file system, and give its mount point to `bko-mondo unpack --target DIR`, without --layout",
+    ),
+    (
+        "may_not_fit",
+        Level::Stop,
+        "`unpack` stops for want of room, with the disks already erased.  Before that, `bko-mondo check --layout FILE` counts how much room the files need: it reads the whole backup, about as long as `unpack`, and writes nothing.  If they don't fit, restore onto a larger disk, with `--fit vda=fill-lv` in each `bko-holt load` command: / gets the new room.  And a larger disk alone doesn't help /boot: bko-mondo knows no `--fit` that makes it larger.  The files can be restored by themselves: mount a larger, empty file system, and give its mount point to `bko-mondo unpack --target DIR`, without --layout",
+    ),
     (
         "ext_inodes",
         Level::Stop,
@@ -299,6 +413,11 @@ const TABLE: [(&str, Level, &str); 55] = [
         "the system doesn't start if its GRUB or its kernel can't read one of them",
     ),
     (
+        "ext_features",
+        Level::Start,
+        "the system doesn't start if its GRUB or its kernel can't read one of them; if the blocks of a file system had another size, its numbers of blocks (all, free, kept for root), the groups of blocks and inodes, the first block and the room to grow were others too",
+    ),
+    (
         "xfs_features",
         Level::Start,
         "the system doesn't start if its GRUB or its kernel can't read one of them",
@@ -341,6 +460,11 @@ const TABLE: [(&str, Level, &str); 55] = [
     (
         "sector_size",
         Level::Start,
+        "if the sectors were smaller, the partitions aren't where the table says",
+    ),
+    (
+        "sector_size",
+        Level::Start,
         "on a disk with 4096-byte sectors the partitions aren't where the table says",
     ),
     (
@@ -377,6 +501,11 @@ const TABLE: [(&str, Level, &str); 55] = [
         "mount_missing",
         Level::Start,
         "the restored system can't mount it at boot, and may stop there: take that option out of /etc/fstab before the first start",
+    ),
+    (
+        "mount_missing",
+        Level::Loss,
+        "what is on that disk isn't in this backup.  The files that the backup has from there go into the file system above, where the log says they were",
     ),
     (
         "no_labels",
@@ -417,6 +546,11 @@ const TABLE: [(&str, Level, &str); 55] = [
         "os_release_copy",
         Level::Start,
         "a system that was made from this one can start in another way, and then doesn't start",
+    ),
+    (
+        "os_answered",
+        Level::Start,
+        "GRUB is put back in the way of the system that you named, and another one may not start with that.  The restored system has no os-release that says what it is, until the package with that file is installed again",
     ),
     (
         "overruled",
@@ -464,9 +598,24 @@ const TABLE: [(&str, Level, &str); 55] = [
         "what was there is lost: it must come from another backup",
     ),
     (
+        "mount_empty",
+        Level::Loss,
+        "if something was there, it is lost: it must come from another backup",
+    ),
+    (
         "empty_partition",
         Level::Loss,
         "what was there is lost: it must come from another backup",
+    ),
+    (
+        "part_saved",
+        Level::Loss,
+        "whatever wasn't saved is gone after a restore: it must come from another backup",
+    ),
+    (
+        "part_saved",
+        Level::Start,
+        "the restored system may not start before the missing directories are there again.  And whatever else wasn't saved is gone: it must come from another backup",
     ),
     (
         "empty_lv",
@@ -489,6 +638,11 @@ const TABLE: [(&str, Level, &str); 55] = [
         "what names one of the old ids doesn't find it",
     ),
     (
+        "lvm_start",
+        Level::Differs,
+        "the volumes lie elsewhere on the disk than they did.  Their files are the same, but can be slower to read and write",
+    ),
+    (
         "disk_id",
         Level::Differs,
         "what names the old one doesn't find it",
@@ -499,14 +653,24 @@ const TABLE: [(&str, Level, &str); 55] = [
         "PARTUUID=, as fstab or the kernel command line has it, is made of the old one, and doesn't find its partition",
     ),
     (
+        "much_kept",
+        Level::Differs,
+        "programs find the file system full while there is room.  `tune2fs -m 5` on it makes that 5 %, also later",
+    ),
+    (
         "running_kernel",
         Level::Differs,
-        "only the layout says it wrongly: which one starts is up to GRUB's menu",
+        "only the layout says it wrongly: which one starts is up to GRUB's menu, usually the newest",
     ),
     (
         "not_known",
         Level::Differs,
         "no file is lost by it; where `load` wants to know one of these, it goes by its own default",
+    ),
+    (
+        "not_known",
+        Level::Differs,
+        "one of these records is damaged.  The layout goes by mountlist.txt and /etc/fstab, so compare what is above with what you know of the system",
     ),
     (
         "not_understood",
@@ -539,7 +703,7 @@ fn a_code_has_one_level_and_its_text_says_why() {
         let line = TABLE.iter().any(|t| (t.0, t.1) == (code, level));
         assert!(line, "{code}");
     }
-    assert_eq!(LEVELS.len(), 42);
+    assert_eq!(LEVELS.len(), 47);
 }
 
 /// A console has 80 columns, and breaks a longer line in a word.
@@ -584,7 +748,7 @@ fn an_offer_of_the_same_value_is_called_that() {
                     continue;
                 };
                 let bare = |v: &Value| {
-                    let parts = ["storage", "boot", "firmware"];
+                    let parts = ["storage", "boot", "firmware", "os"];
                     parts.map(|k| v.get(k).map(Value::compact))
                 };
                 // One volume's size alone can move the others.

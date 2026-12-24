@@ -8,20 +8,31 @@ use crate::lists::{AclList, ListError, XattrList, unread};
 use crate::media::{Format, Media, Place, SetFile};
 use crate::progress::Progress;
 use crate::report::{Code, Item, Report};
+use crate::room::{Both, Room};
 use crate::set::{DataError, NullSink, SetDamage, SetEnd, SetReader, SinkError, Step};
 use crate::slices::{self, BigFile, Slice0};
-use crate::write::root_no_dir;
+use crate::unpack::Same;
+use crate::write::{Holes, root_no_dir};
 use std::collections::HashSet;
 
 /// Reads every set, list and slice of MEDIA.  What is damaged is on the
-/// report under the codes `unpack` would give it.
-pub fn run(media: &Media, tools: &Tools, progress: &mut Progress) -> Report {
+/// report under the codes `unpack` would give it.  ROOM counts what the files
+/// would take.
+pub fn run(
+    media: &Media,
+    tools: &Tools,
+    progress: &mut Progress,
+    mut room: Option<&mut Room>,
+) -> Report {
     let mut r = Report::default();
     known(media, &mut r);
     let mut done = 0u64;
     for s in &media.sets {
+        if let Some(room) = room.as_deref_mut() {
+            room.next_set();
+        }
         progress.at(&format!("file set {}", s.number), done, true);
-        set(media, s, tools, &mut r, &mut |at| {
+        set(media, s, tools, &mut r, room.as_deref_mut(), &mut |at| {
             progress.at(
                 &format!("file set {}", s.number),
                 done.saturating_add(at),
@@ -30,19 +41,22 @@ pub fn run(media: &Media, tools: &Tools, progress: &mut Progress) -> Report {
         });
         done = done.saturating_add(s.size);
     }
+    if let Some(room) = room.as_deref_mut() {
+        room.next_set();
+    }
     for b in &media.bigs {
         progress.at(&format!("big file {}", b.number), done, true);
-        big(media, b, tools, &mut r);
+        big(media, b, tools, &mut r, room.as_deref_mut());
         let parts = b.parts.iter().map(|p| p.size);
         done = parts.fold(done, u64::saturating_add);
     }
     progress.at("attribute lists", done, true);
     for s in &media.sets {
         let (x, a) = (s.xattrs.as_ref(), s.acls.as_ref());
-        lists(media, x, a, Some(s.number), &mut r);
+        lists(media, x, a, Some(s.number), &mut r, room.as_deref_mut());
     }
     let (x, a) = (media.big_xattrs.as_ref(), media.big_acls.as_ref());
-    lists(media, x, a, None, &mut r);
+    lists(media, x, a, None, &mut r, room);
     no_checksum(media, &mut r);
     r
 }
@@ -153,8 +167,16 @@ fn known_lists(media: &Media, report: &mut Report) {
     }
 }
 
-fn set(media: &Media, s: &SetFile, tools: &Tools, r: &mut Report, at: &mut dyn FnMut(u64)) {
+fn set(
+    media: &Media,
+    s: &SetFile,
+    tools: &Tools,
+    r: &mut Report,
+    room: Option<&mut Room>,
+    at: &mut dyn FnMut(u64),
+) {
     let n = s.number;
+    let room = room.map(|room| (room, Holes::of(s.format)));
     let mut listing = match media.names(s) {
         Ok(names) => names.map(Listing::new),
         Err(e) => {
@@ -165,7 +187,7 @@ fn set(media: &Media, s: &SetFile, tools: &Tools, r: &mut Report, at: &mut dyn F
     };
     let end = media
         .reader(s, tools)
-        .and_then(|mut reader| members(&mut *reader, n, listing.as_mut(), r, at));
+        .and_then(|mut reader| members(&mut *reader, n, listing.as_mut(), r, room, at));
     let damaged = end.is_err();
     match end {
         Ok(end) => {
@@ -199,6 +221,7 @@ pub(crate) fn members(
     n: u32,
     mut listing: Option<&mut Listing>,
     r: &mut Report,
+    mut room: Option<(&mut Room, Holes)>,
     at: &mut dyn FnMut(u64),
 ) -> Result<SetEnd, SetDamage> {
     // The damaged files, for the links to them.
@@ -230,7 +253,7 @@ pub(crate) fn members(
                 count(&e, r);
                 match &e.kind {
                     Kind::File => {
-                        let bad = !file(reader, &e, n, r);
+                        let bad = !file(reader, &e, n, r, &mut room);
                         // Past the report's limit its links aren't listed
                         // either, so it needn't grow.
                         if bad && r.incomplete_list().unlisted() == 0 {
@@ -242,6 +265,13 @@ pub(crate) fn members(
                         r.incomplete(item.in_set(n));
                     }
                     _ => {}
+                }
+                if let Some((room, _)) = room.as_mut().filter(|_| e.kind != Kind::File) {
+                    room.other(&e);
+                }
+                if let Some((room, _)) = room.as_mut().filter(|_| !e.xattrs.is_empty()) {
+                    // Where a list has them too they count twice: it is the most.
+                    room.attributes(&e.path, &e.xattrs);
                 }
             }
         }
@@ -289,10 +319,21 @@ fn count(e: &Entry, r: &mut Report) {
 }
 
 /// False if its data are damaged.
-fn file(reader: &mut dyn SetReader, e: &Entry, n: u32, r: &mut Report) -> bool {
+fn file(
+    reader: &mut dyn SetReader,
+    e: &Entry,
+    n: u32,
+    r: &mut Report,
+    room: &mut Option<(&mut Room, Holes)>,
+) -> bool {
     let mut sink = NullSink::default();
     let path = e.path.bytes();
-    let end = reader.data(&mut sink);
+    let end = match room {
+        None => reader.data(&mut sink),
+        Some((room, holes)) => room.file(&e.path, e.file, *holes, &mut |out| {
+            reader.data(&mut Both(&mut sink, out))
+        }),
+    };
     r.counts
         .data(sink.bytes, end.as_ref().is_ok_and(|e| e.unsummed));
     match end {
@@ -327,10 +368,10 @@ pub(crate) fn no_data(info: &Slice0) -> Item {
     Item::about(Code::Unsupported, no_slash(&info.name), text)
 }
 
-fn big(media: &Media, b: &BigFile, tools: &Tools, r: &mut Report) {
+fn big(media: &Media, b: &BigFile, tools: &Tools, r: &mut Report, room: Option<&mut Room>) {
     let path = no_slash(&b.info.name);
+    let clean = RelPath::clean(&b.info.name);
     if !b.info.is_image() {
-        let clean = RelPath::clean(&b.info.name);
         match (&clean, b.info.mode >> 12) {
             (Err(e), _) => r.incomplete(Item::about(Code::BadName, path, e)),
             (Ok(p), 0o10) if p.is_root() => return r.incomplete(root_no_dir()),
@@ -338,13 +379,31 @@ fn big(media: &Media, b: &BigFile, tools: &Tools, r: &mut Report) {
             (Ok(_), _) => return r.incomplete(no_data(&b.info)),
         }
     }
+    // An image is never written.
+    let mut room = room.filter(|_| !b.info.is_image()).zip(clean.ok());
     if b.info.mode >> 12 == 0o04 {
         r.counts.dirs += 1;
+        if let Some((room, path)) = room {
+            room.directory(&path);
+        }
         return;
     }
     r.counts.big_files += 1;
     let mut sink = NullSink::default();
-    match slices::copy(media, b, tools, &mut sink) {
+    let end = match &mut room {
+        None => slices::copy(media, b, tools, &mut sink),
+        Some((room, path)) => {
+            let (same, holes) = (Same::of(&b.info), Holes::of_big(b));
+            room.big(path, same, holes, &mut |out| {
+                slices::copy(media, b, tools, &mut Both(&mut sink, out))
+            })
+        }
+    };
+    let right = end.as_ref().is_ok_and(|end| b.info.differs(end).is_none());
+    if let Some((room, path)) = room.filter(|_| !right) {
+        room.spoilt(&path);
+    }
+    match end {
         // An image's length and sum are whatever its device had.
         Ok(_) if b.info.is_image() => {}
         Ok(end) => {
@@ -366,6 +425,7 @@ fn lists(
     acls: Option<&Place>,
     n: Option<u32>,
     r: &mut Report,
+    mut room: Option<&mut Room>,
 ) {
     let mut fail = |mut item: Item| {
         item.set = n;
@@ -385,6 +445,9 @@ fn lists(
                             let n = b.attrs.iter().filter(|(name, _)| acl(name)).count();
                             with_acl += n as u64;
                             attrs += (b.attrs.len() - n) as u64;
+                            if let (Some(r), Ok(p)) = (&mut room, RelPath::clean(&b.path)) {
+                                r.attributes(&p, &b.attrs);
+                            }
                         }
                         Err(e) => {
                             let ends = matches!(e, ListError::End(_));

@@ -64,6 +64,22 @@ pub enum PartKind {
     Gpt(String),
 }
 
+/// The names that fdisk prints beside the types of an MBR disk that matter here: a row
+/// where the two don't go together is damaged.  Any other name says nothing.
+const NAMES: [(&str, u8); 11] = [
+    ("Extended", 0x05),
+    ("HPFS/NTFS/exFAT", 0x07),
+    ("W95 FAT32", 0x0b),
+    ("W95 FAT32 (LBA)", 0x0c),
+    ("W95 Ext'd (LBA)", 0x0f),
+    ("Linux swap / Solaris", 0x82),
+    ("Linux", 0x83),
+    ("Linux LVM", 0x8e),
+    ("GPT", 0xee),
+    ("EFI (FAT-12/16/32)", 0xef),
+    ("Linux raid autodetect", 0xfd),
+];
+
 /// # Errors
 ///
 /// There is text and not one block in it.  What is wrong in a block is that
@@ -356,6 +372,10 @@ impl Block {
             let hex = id.len() <= 2 && id.bytes().all(|b| b.is_ascii_hexdigit());
             PartKind::Mbr(u8::from_str_radix(id, 16).ok().filter(|_| hex)?)
         };
+        let known = NAMES.iter().find(|(name, _)| *name == rest.trim());
+        if let (PartKind::Mbr(id), Some((_, its))) = (&kind, known) {
+            (id == its).then_some(())?;
+        }
         (!rest.trim().is_empty()).then(|| Part {
             device: device.into(),
             number: number_,
@@ -585,6 +605,34 @@ Disk identifier: 0x000a1b2c
             .iter()
             .map(|p| (p.number, p.start, p.sectors))
             .collect()
+    }
+
+    /// One wrong bit makes 83 an 82; the name beside it stays.
+    #[test]
+    fn a_type_that_is_not_its_name_is_damage() {
+        let text = |row: &str| {
+            format!(
+                "Disk /dev/vda: 1 GiB, 1073741824 bytes, 2097152 sectors\n\
+                 Units: sectors of 1 * 512 = 512 bytes\n\
+                 Sector size (logical/physical): 512 bytes / 512 bytes\n\
+                 I/O size (minimum/optimal): 512 bytes / 512 bytes\n\
+                 Disklabel type: dos\nDisk identifier: 0x6fbfc5dc\n\n\
+                 Device     Boot Start     End Sectors  Size Id Type\n\
+                 /dev/vda1        2048 2097151 2095104 1023M {row}\n"
+            )
+        };
+        for (row, right) in [
+            ("83 Linux", true),
+            ("82 Linux", false),
+            ("82 Linux swap / Solaris", true),
+            ("80 Linux swap / Solaris", false),
+            // A name of another fdisk's.
+            ("82 Linux swap", true),
+            ("83 Something else", true),
+        ] {
+            let all = parse(text(row).as_bytes()).unwrap();
+            assert_eq!(all[0].fault.is_none(), right, "{row}: {:?}", all[0].fault);
+        }
     }
 
     #[test]

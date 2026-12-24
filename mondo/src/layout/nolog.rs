@@ -126,7 +126,10 @@ pub(super) fn disk(
 fn needs_log(why: &str) -> Refusal {
     Refusal::new(
         "needs_log",
-        format!("the partition table can't be worked out without Mondo's log: {why}"),
+        format!(
+            "the partition table can't be worked out without the list of partition tables in \
+             Mondo's log: {why}"
+        ),
     )
 }
 
@@ -728,6 +731,9 @@ mod tests {
         let mut f = no_log(deb());
         here(&mut f.mountlist)[0].device = "/dev/vda5".into();
         refused(&f, &[], "needs_log", "logical partitions");
+        // The log can be there without it.
+        let list = "without the list of partition tables in Mondo's log";
+        refused(&f, &[], "needs_log", list);
         let mut f = no_log(deb());
         here(&mut f.mountlist)[0].size = RowSize::Kib(3 << 30);
         refused(&f, &[], "needs_log", "too big for an MBR");

@@ -1,3 +1,4 @@
+0 bin
 0 boot/amd-ucode.img
 0 boot/grub
 0 boot/grub/fonts
@@ -405,6 +406,7 @@
 0 boot/initramfs-linux.img
 0 boot/intel-ucode.img
 0 boot/vmlinuz-linux
+0 dev
 0 efi/EFI
 0 efi/EFI/boot
 0 efi/EFI/boot/bootx64.efi
@@ -414,9 +416,21 @@
 0 etc/default/grub
 0 etc/fstab
 0 etc/hostname
+0 etc/lsb-release
 0 etc/mdadm.conf
 0 etc/mke2fs.conf
 0 etc/os-release
+0 home
+0 lib
+0 lib64
+0 opt
+0 proc
+0 root
+0 run
+0 sbin
+0 srv
+0 sys
+0 tmp
 0 usr/bin/dracut
 0 usr/lib/modules/7.3.8-arch1-1
 0 usr/lib/os-release

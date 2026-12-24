@@ -46,6 +46,7 @@ pub mod ids;
 pub mod meta;
 pub mod progress;
 pub mod render;
+pub mod room;
 pub mod sys;
 pub mod target;
 pub mod unpack;

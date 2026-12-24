@@ -5,7 +5,7 @@ doesn't say" to "makes an educated guess and says so", and how that is tested
 with every Linux system bko-holt supports.  It builds on mondo-layout.md,
 mondo-unpack.md and mondo-options.md.
 
-Status, 2026-12-23: stage 0 is built, with the strict rule in
+Status, 2026-12-24: stage 0 is built, with the strict rule in
 `mondo/src/layout/silent.rs` ("Never silent").
 What was run for it: the unit and command tests, the rule in full (183,365 runs,
 none silent), holt's plan of the three accepted layouts and its refusal of the
@@ -19,7 +19,9 @@ started alone.  The last fixes of the reviews came after that; they changed
 nothing in these three layouts.  Stage 1 is done too: records modelled for every
 guest with a dump, and held against eleven small real backups made for it ("The
 calibration: what came out", "Tier 1: what came out").  Nothing new was restored in
-it, so still three of the 19 are proven.  Stages 2 to 7 are a plan.  "Today" below means before stage 0, unless a line says
+it.  Stage 2 has run: all eleven cells pass ("Stage 2: what came out").  The user hasn't
+approved yet what these restores write, so `matrix.tsv` still has three of the 19 as proven;
+with the approval it is eleven.  Stages 3 to 7 are a plan.  "Today" below means before stage 0, unless a line says
 otherwise.
 
 ## In one screen
@@ -202,10 +204,10 @@ at all.
 
 | Level | Codes |
 |---|---|
-| `stop` | ext_inodes, lvm_layout, lvm_unchecked, disk_size, not_mounted, an overruled size |
-| `start` | ext_features, xfs_features, fat_bits, fs_uuid, boot_disk, efi_entry, efi_fallback, generator, table, sector_size, types, bios_boot, bootable, hardware_name, device_name, mount_missing, fstab_differs, kernel_missing, no_entries, efi_shim, efi_grub, no_labels, os_release_copy, system_unproven, disk_left_out where the system waits for the disk, everything else overruled |
-| `loss` | starts, disk_left_out, mount_empty, empty_partition, empty_lv, efi_fallback_owner, encrypted_home |
-| `differs` | lvm_uuids, running_kernel, not_known, disk_id, not_understood |
+| `stop` | ext_inodes, lvm_layout, lvm_unchecked, disk_size, not_mounted, may_not_fit, an overruled size |
+| `start` | ext_features, xfs_features, fat_bits, fs_uuid, boot_disk, efi_entry, efi_fallback, generator, table, sector_size, types, bios_boot, bootable, hardware_name, device_name, mount_missing, fstab_differs, kernel_missing, no_entries, efi_shim, efi_grub, no_labels, os_release_copy, os_answered, system_unproven, disk_left_out where the system waits for the disk, part_saved where a directory is missing that the system needs to start, everything else overruled |
+| `loss` | part_saved, starts, disk_left_out, mount_missing where the system starts without the disk, mount_empty, empty_partition, empty_lv, efi_fallback_owner, encrypted_home |
+| `differs` | lvm_uuids, lvm_start, running_kernel, not_known, disk_id, much_kept, not_understood |
 
 This table first had everything overruled at `start`.  But a size given too
 small (`VG/LV.extents`, a partition's or a disk's `sectors`) stops the restore
@@ -233,6 +235,25 @@ A recheck on the same day widened two, and no level changed:
   dictionaries, and that is an ordinary, sound system.
 - `mount_missing` is also about a data disk that is made empty with `--set
   vdb.use=yes`, though fstab mounts it with its log on another device.
+
+Stage 2 has three new codes and a second level for `mount_missing` (`loss`).
+`os_answered` (`start`) and that level are in "The two of stage 2" below.
+`lvm_start` (`differs`) is about a volume group that doesn't begin where LVM usually has it
+begin: a damaged number passed unseen ("Never silent").
+`may_not_fit` (`stop`) came out of the cell `elementary8`: hard links across Mondo's
+sets come back as separate files, and 9.7 GiB of files became 12.5 GiB on a root file
+system of 11.4 GiB.  `unpack` stopped after 76 s, with the disk already erased.  Now the
+page warns before that, but only where the number of sets makes it likely; of the
+fixtures and the whole backups there are so far, that is `elementary8` alone.
+mondo-layout.md, "Room".
+
+Two came out of a review on 2026-12-24.  `part_saved` (`loss` or `start`): a backup of some
+directories alone (`-I`), or from a list of files (`-J`), was taken without a word about all
+that wasn't saved (mondo-layout.md, "Paths that Mondo leaves out").  At first it told only
+of what was missing altogether; since a third review also where a part of `/usr`, `/etc`,
+`/boot`, `/var` or of a mounted disk was saved (`-I /usr/lib`).  `much_kept`
+(`differs`): one damaged digit of `df` could give root nearly half of a file system.  And
+`sector_size` can also come up with a log now, where `df` contradicts it.
 
 This follows each code's own text on what a wrong guess leads to (seen:
 `ext_inodes` "the restore can run out of inodes", `starts` "a partition that
@@ -322,7 +343,55 @@ one is missing (seen, `key_needed`).
 | `needs_log`, `needs_answer` | stay: they are questions, not refusals | |
 | `self_check`, `not_a_layout`, `layout_other_backup`, `layout_bad`, `hash`, `output`, `usage`, `layout_not_accepted` | stay: they are about the file or the program | |
 
-New names above (`os`, `subvolumes`, `left-out`) are proposed.
+Of the new names above `os` is built; `subvolumes` and `left-out` are proposed.
+
+**The two of stage 2** are built (2026-12-23), and no real backup has needed
+either yet: they are tested on the fixtures and on modelled records.  Each of the 13
+modelled machines that are taken is also tried without os-release: the refusal
+names the right system among those it offers, an answer of the other family is
+refused, and with the right one the disks are the same as before.
+
+`os_unknown`.  The refusal now says what the other files say of the system: the
+name of the newest kernel, the directories in `EFI/`, `/etc/mx-version`, and what
+only one of the two families has.  Missing parts, encryption, RAID, btrfs and ZFS
+are looked for first, so nobody answers for nothing there.  A refusal about the
+loader, a place or a size can still come after the answer.
+
+- `--set os=ID:VERSION` takes only what `layout` takes (`SYSTEMS` in `refuse.rs`),
+  Kali also without a version.  It is no way round an os-release that can be
+  read: there the answer is a wrong argument.  Nor round Proxmox, TrueNAS and
+  image-based systems, which are known by their files without os-release too.
+- An answer of the **other family** is refused: `rocky:10` where only dpkg's lists
+  or Debian's place for the loader of programs are, `debian:12` where only Red Hat's
+  `grub2` is.  So is one of a family of which nothing is there, as in a system
+  that is of neither, and one against a `VERSION_ID` that the file still has.  Within a
+  family nothing is that sure: a kernel's name that speaks for another system, or
+  another release, is held against the answer in the open point, `os_answered`.
+- **What a wrong answer does**: `load` picks its way of making GRUB and the
+  initramfs by the `ID` (read in `holt/src/load/commands.rs`), so another system
+  may not start.  And the backup has no os-release that can be used, so neither
+  has the restored system, until the package with that file is installed again.
+- The grade is always `unsure`: nobody's word is a test.
+- An os-release that is there and isn't understood keeps its code,
+  `not_understood`, and takes the same answer.
+
+`reference`.  It is taken where the log's list of mounts is there and has nothing
+at that place, nor has the mountlist or `df`.  Then the files that the backup has
+from there were on the file system above, and go there again.  The refusal stays
+
+- for the system's own directories, whatever the options say;
+- where something was mounted there, `x-systemd.automount` too;
+- without that list: Mindi leaves a disk that was opened by hand, by a name without
+  a digit, out of the mountlist (source), so the files could be from an
+  encrypted one.  The refusal says so.  Nothing in `signs.rs` is softer than before.
+
+Without files at that place it was a note before, and is one still: many sound
+machines have a line for a USB disk.  How seldom this helps (source, `mindi`
+1208 to 1289): for a `UUID=` or `LABEL=` that no disk has Mindi stops, before it
+looks at the options, so there is no backup.  A device's name that isn't there
+gets a row in the mountlist with the size -1, unless the line has `noauto`; that row
+is refused as `not_understood`, as before.  What is left is mostly `noauto`: the
+disk was attached and not mounted, or the line has a device's name.
 
 **One text was wrong** before stage 0 (seen, `mondo/src/layout/refuse.rs`).  Nine
 systems that bko-holt restores were in neither of its two lists: `guix`,
@@ -335,7 +404,7 @@ or UUID": os-release with a line that isn't understood (it decides the system),
 `mondorestore.cfg` (the firmware and what the backup holds), and a crypttab that
 can't be read (nothing else says for certain that nothing was encrypted).
 
-**Systems that say they are another.**  MX Linux, Proxmox and TrueNAS have
+**Systems that say they are another.**  MX Linux, Proxmox VE and TrueNAS have
 Debian's name in os-release (seen in the dumps), and `layout` looks no further.
 Before stage 1 Proxmox and TrueNAS were refused only because of our guests'
 disks: ZFS, and an ESP that isn't mounted.  A Proxmox on LVM (its installer
@@ -344,19 +413,26 @@ volumes.  Now each is known by its own files, whatever is on its disks:
 
 | System | By | Then |
 |---|---|---|
-| Proxmox | `/usr/bin/pveversion`, which our scripts run in both guests | `os_unsupported`, with its name |
+| Proxmox VE | `/usr/bin/pveversion`, which our scripts run in both guests | `os_unsupported`, with its name |
+| Proxmox Backup Server | `/usr/sbin/proxmox-backup-manager`, or dpkg's `proxmox-backup-server.md5sums` (**knowledge, not seen on a machine**) | the same, but bko-holt can't restore it from its own backups either (docs/design/proxmox.md) |
+| Proxmox Mail Gateway | `/usr/bin/pmgversion`, or dpkg's `pmg-api.md5sums` (**knowledge, not seen on a machine**) | the same |
 | TrueNAS | `/data/freenas-v1.db` or `/usr/local/bin/truenas-grub.py`, as bko-holt knows it (`holt/src/truenas.rs`) | the same |
 | MX Linux | `/etc/mx-version` | restored as the Debian it is, with a line on the page and rows of its own in the matrix: a proven Debian 13 says nothing of MX, nor MX of Debian |
 
 **That MX has `/etc/mx-version` is knowledge, not seen**: a dump has no list of
 files, so `make.py` puts it there, and no test here can tell whether the guest has
 it.  Look in the `mx25` cell of stage 2.  Without it MX passes as Debian 13, as
-before.  Three more have Debian's `ID` too and still pass as Debian (knowledge;
-none was ever seen here): antiX, Proxmox Backup Server and Proxmox Mail Gateway.
-Files that should mark the last two are `/usr/sbin/proxmox-backup-manager` and
-`/usr/bin/pmgversion`.  Once a real one has shown them they belong beside
-`PROXMOX` in `names.rs`: Backup Server 3 is made from Debian 12, so today it can
-even get the grade `proven`.
+before.  antiX has Debian's `ID` too and still passes as Debian (knowledge; none
+was ever seen here).
+
+Since stage 2 Backup Server and Mail Gateway are refused.  Before that, Backup
+Server 3, made from Debian 12, could even get the grade `proven`.  No such machine
+was ever seen here, so their marks are from knowledge of the packages, two for
+each.  If both are wrong it passes as Debian, as before.  Of dpkg it is the
+`.md5sums`, not the `.list`, which stays when a package is removed and its settings
+are kept.  A Debian that only has the **client**, `proxmox-backup-client`, is
+taken: a test has its files.  A Proxmox VE with a Backup Server on it is called
+Proxmox VE.  The matrix has a row for each, without a guest.
 
 ### Encrypted disks
 
@@ -641,7 +717,9 @@ Rescue can't back up systems of this kind, so this backup can't be complete`
 The same for `kinoite44`, `truenas25` and Proxmox, whose os-release says
 Fedora or Debian: they must not pass as the plain system.  For Proxmox two more
 modelled backups have LVM instead of ZFS, one of them with a thin volume; else
-ZFS alone would get it refused, and the test would prove nothing.
+ZFS alone would get it refused, and the test would prove nothing.  Backup Server,
+Mail Gateway and a Debian with Backup Server's client are modelled on `debian13-4kn`
+by the names of their packages; the first two must be refused, the third made.
 
 **Counted**: 19 + 19 + 7 + 16 = 61.  By the column "Mondo", for each system's
 first guest: 31 native (19 + 11 + 1), 14 workaround (0 + 8 + 6), 16 no.
@@ -735,8 +813,9 @@ compared with the dump.  No guest and no Mondo needed.
   with a reason each; a UUID, a kernel or a size may not be on it, as they are
   the same in one boot.
 - **Until then** a result of this tier is "uncalibrated" for that kind.  Since
-  2026-12-23 that is so only for sectors of 4096 bytes, ext2 and ext3 (until stage
-  2), NILFS2 (3), JFS (6) and ZFS (refused in any case).  Else the model and the
+  2026-12-24 that is so only for NILFS2 (3), JFS (6) and ZFS (refused in any case).
+  Sectors of 4096 bytes left the list with the cell `debian13-4kn`, ext3 with `devuan6`,
+  ext2 with `mx25`.  Else the model and the
   parser could share one misreading of Mondo's source and agree.
 - **Guests without a dump**: 13 that have a cell, marked in the matrix.  They
   get their dump in that cell, so for them tier 2 comes first.
@@ -830,6 +909,14 @@ order of lines in os-release and `mdadm.conf`; `/etc/default/grub` without its
 drop-ins; F2FS's inodes, which no dump has.  None of the eleven is let off a UUID, a
 kernel or a size.
 
+**The cells of stage 2** (2026-12-24): `debian13-4kn`, `elementary8`, `debian13-old`,
+`devuan6`, `kali` with its newest and with an older kernel, `mint22-ext4`, `mx25`,
+`neon24`, `rocky10-old`, `ubuntu26-uefi` and `zorin18-ext4` agree with the model too.  They
+brought two things it didn't have: the log's line `Excluding paths`, with all that Mondo
+leaves out, and that Mondo counts the files of mounted snaps, which a dump leaves out.  And
+one harmless difference: `memtest86+`'s files in `/boot` and its two entries in GRUB's menu,
+which a dump doesn't have, and which are no kernel for `layout` either.
+
 **What the real records, and the model corrected by them, showed of `layout`**:
 
 | Fault | Now |
@@ -849,8 +936,8 @@ five rows were corrected:
 | refused for their disks | 17 | `luks` 5, `btrfs` 4, `zfs` 4, `md` 2, `fs_unsupported` 2 |
 | refused by name | 54 | `os_unsupported` |
 
-Of the 13 that are made, `debian13-4kn`, `mx25` and `devuan6` have a kind that is still
-uncalibrated.  The corrected rows:
+All 13 are of kinds that are calibrated, since 2026-12-24 `mx25`'s ext2 too.
+The corrected rows:
 
 | Row | Was | Is | Why |
 |---|---|---|---|
@@ -883,10 +970,16 @@ kernels and modules, its UUIDs and its sizes it does hold, and those are compare
 The real `mondoarchive` runs in the guest.  Its records become a fixture.
 
 - **Where**: `mondo/tests/fixtures/layout/NAME/`, cut by the `cut.py` that is
-  there.  NAME is the guest's.  Up to 200 KB each, as now.
+  there.  NAME is the guest's.  Up to 300 KB each.
 - **There now**: beside `deb`, `ubuefi` and `rlvm` the eleven of stage 1, each under
   190 KB with its whole dump.  Three are made (`debian12`, `rocky10-lvm`,
   `ubuntu24-uefi`), eight refused for their true reason; all join in "Never silent".
+  And seven whole backups of stage 2, all made: `debian13-4kn` (212 KB), `elementary8`
+  (280), `debian13-old` (176), `devuan6` (168), `kali-old-kernel` (180), `mx25` (184) and
+  `ubuntu26-uefi` (224).  Those of `kali`, `mint22-ext4`, `neon24`, `rocky10-old` and
+  `zorin18-ext4` have nothing that these don't, and aren't kept.  `elementary8` was refused at first: without fdisk on the guest
+  Mindi has no size for a PV (mondo-layout.md, "A size of -1").  Of a whole backup the
+  fixture also has `room`: how many sets have files on which directories.
 - **With each**: `truth.txt`, as today, and `dump.json`, a `bko-holt dump` of
   the guest taken just before the backup.  Not `src.json`: in the trials that is
   fsmeta's list.
@@ -936,9 +1029,15 @@ One cell is one guest:
   script deletes it) and `~/backotter-work/mondo-files` (kept).  The hosts get
   those rules only from `main`, so until the merge these directories are
   cleaned by hand; the janitor leaves what no rule names alone.
+- **The rescue images share file system ids with two guests**: the one for UEFI with
+  `ubuntu26-uefi`, the one for BIOS with `debian13`.  With such a guest's disk beside it
+  a UUID could mean either.  So for `ubuntu26-uefi` the rescue system gets new ids first,
+  alone in its machine (`testvm/mondo/new-ids.sh`), and a disk that is made from
+  `debian13` is made by the other image.
 - `testvm/holttest1d/judge.py` compares two dumps, and two fsmeta lists (its
-  header, seen).  It is called as it is; `testvm/mondo/judge.py` only sorts its
-  `DIFF` lines into the classes below.  Not tried.
+  header, seen).  It is called as it is.  `testvm/mondo/judge.py` sorts its
+  `DIFF` lines into the classes below, and holds the restored machine against the
+  layout besides ("The judge of a cell").
 
 ### The backup recipe
 
@@ -966,6 +1065,9 @@ So one fixed set of all these files goes to every guest, with its checksums in
 systems a wrapper answers Mindi's `mount /boot/efi` by binding the ESP there,
 because a new line in fstab would change a record.  Tried on `endeavouros-grub`: Mindi
 finishes, and the mountlist still has the ESP at `/efi` alone.
+
+- **fdisk** on the guest.  elementary OS has none, and then the backup can't be restored
+  with its disk (mondo-layout.md, "A size of -1").
 
 None of these changes what a record says, but for `mr-parted2fdisk`: the real
 one can print another table.  One cell of stage 2 also runs the original and
@@ -1007,7 +1109,7 @@ how often wrong, on which systems.
 - "If wrong" on the page must describe what the wrong ones really did.  The
   sources made to defeat a guess are there to show that.
 
-**The first table**, from tier 1 and the three real backups that are made, is
+**The first table**, from tier 1 and the five real backups that are made, is
 `mondo/tests/model/guesses.tsv`, written and checked like `results.tsv`.  In short, on
 the 13 machines; a machine counts once for each guess, as wrong if one of its values
 was:
@@ -1037,12 +1139,68 @@ that are wrong more than one time in five are looked at: `disk_size` and `disk_i
 so by design, and the third does nothing.  A wrong `sector_size`
 stops at `load`, which refuses a disk with other sectors.
 
+The cells of stage 2 are in `guesses.tsv` too.  New there, on real machines:
+
+| Guess | Wrong on | What it was, and what it did |
+|---|---|---|
+| `running_kernel`, without the log | `kali-old-kernel` | an older kernel than the newest was running.  The page names it as one that may have been it |
+| `ext_features`: features | `debian13-old`, `devuan6`, `kali-old-kernel`, `ubuntu26-uefi` | `orphan_file` that it hadn't, or no `metadata_csum_seed` that it had: mondo-layout.md, "Not decided: what else tells the features".  All of them started |
+| the same: block size | none | `/boot` of `debian13-old` had 1024 and not 4096: by `df`, so it isn't a guess any more.  `free_blocks`, `reserved_blocks` and the size of the groups went by the wrong one, in silence |
+
+**What follows from a guessed block size** counts as wrong in the same way as the block
+size, and not as silent: the numbers of blocks, if they come to the same number of bytes,
+and what only mke2fs makes (the groups, the first block, the room to grow).  But only
+if the page says so at that guess, which the test asks (`Blocks` in `judge.rs`).  With
+the right block size mke2fs's own number of blocks in a group is ordinary: eight for each
+byte of a block.
+
 **Known gaps** are in `judge.rs`, each with a reason, and one that no machine needs
-fails the tests: `GAPS` (5 kinds of value that nobody could notice, or that `load`
+fails the tests: `GAPS` (6 kinds of value that nobody could notice, or that `load`
 works out itself), `NEVER` (what no backup has, so that it is always null) and
 `NOTED` (labels, and names of partitions, that only a note tells of).  What an open
 point is about isn't a gap where the layout lacks a whole volume or segment, and a
 loader's size and the disk's boot program are never one.
+
+### The judge of a cell
+
+`testvm/mondo/judge.py cell` reads what a cell left and gives each difference a class and
+its reason.  It ends with 0, with 3 for SILENT, with 4 for COMPARE, or with 5 for HARNESS.
+
+- **HARNESS, exit 5: the evidence itself is no good.**  A record is missing, cut short, or
+  of another guest or another backup: `unpack`'s report without its end, a `check` that
+  didn't read every set, a state of the system without its last section, a row of
+  `judge_these` for another guest, a start of the backup that doesn't go with the dump.
+  Such a cell proves nothing, whatever else it says.  It counts as failed, and is the
+  test's to mend.
+- **The restored machine is held against the accepted layout.**  Wherever that has a value,
+  the restored machine must have the same one.
+- **An open point excuses only a difference between the source and the layout**: a guess
+  that was wrong.  It never excuses one between the layout and the restored machine.  There
+  `load` didn't make what the page said, and that is SILENT, with an open point or without.
+- **The judge has a test of its own**, `testvm/mondo/judge-test.py`.  It takes the kept
+  records of real cells, first judges them as they are, and then plants one fault after the
+  other in a copy: another block size, a partition too many, a lost link, half an initrd, a
+  report that is cut, a record of another guest.  The judge must find each, in its class and
+  for its own reason.  The records aren't in the repository.
+
+**A class for what the source changed meanwhile: "as Mondo read it".**  The source runs
+while it is backed up, and its record is made after that.  So a file can have another mode,
+owner or ACL in that record than Mondo saw, though the restore is right.  It counts as named,
+and as no fault, only if both of this is so:
+
+1. the file was changed on the source after the backup began, by its `ctime`;
+2. the backup's own records of the file, its header in the set and Mondo's ACL list, both
+   have exactly the value that was restored.  For an ACL they are Mondo's two lists.
+
+The `ctime` alone is no reason: a restore that got a mode wrong would hide behind it.
+Seen on `ubuntu26-uefi`: `/etc/fwupd/fwupd.conf` has mode 0640 in the source's record and
+0644 after the restore.  Mondo's list for its set has 0644 too: fwupd set the other one
+while the backup ran.
+
+The SELinux label of a mount point itself is judged the same way, without the `ctime`: the
+backup has the label of what was mounted there (mondo-unpack.md, "Mount points").  It counts
+as named where Mondo's list has exactly the label that was restored, or none for a directory
+that the backup left out and that came back without one.  What is below it isn't excused.
 
 ### Never silent
 
@@ -1066,7 +1224,8 @@ Before stage 0 `mondo/src/layout/whole.rs` tested a weaker rule (seen):
    the new value in it.  Without the second, `ext_features`, which is there for
    every ext4 backup and names three paths, would excuse all damage to
    `mke2fs.conf`.  A value that is gone, null, true or false needs no words of
-   its own.  A volume counts by its group and name, a PV by its device, as the
+   its own.  Nor does what goes by a block size that is a guess now, by the same rule
+   as in `judge.rs` ("Judging a guess").  A volume counts by its group and name, a PV by its device, as the
    pages have them.  And the text of a guess must have its values even where they
    are the right ones, as the starts are on all these machines; else a text that
    says nothing would pass here and fail a user.  Of a volume group, a volume or
@@ -1083,7 +1242,9 @@ Before stage 0 `mondo/src/layout/whole.rs` tested a weaker rule (seen):
    `layout` only counts go by their directory, not one by one.  Damage is one at
    a time: two damaged sources at once, or one damaged and one missing, aren't
    tried.
-   A refusal passes only for one of seven reasons (`REASONS` in the test), and
+   A refusal passes only for one of seven reasons (`REASONS` in the test), or as
+   a `reference` that says that the list of mounts is missing, where it is, or as
+   `needs_log` for logical partitions, where the log's list of tables is gone; and
    where one source can't be read, the refusal names it.  A plain machine that
    is called encrypted for want of a file fails the test.
 3. An open point that has **no path** (`not_understood`, `encrypted_home`,
@@ -1099,18 +1260,21 @@ Before stage 0 `mondo/src/layout/whole.rs` tested a weaker rule (seen):
    fails until the page or the list says something about it.
 5. An undamaged backup has exactly the open points listed for it.  One more is a
    failure too, or the warnings stop being read.
-6. All of it on the three first fixtures and on nine machines made from them, one
-   with an encrypted stick.  One
+6. All of it on the three first fixtures and on twelve machines made from them, one
+   with an encrypted stick, one that was backed up only in part and one from a list of
+   files, and on two without os-release, with the user's
+   answer.  One
    pair and one damage in eleven in the normal test, all with `--ignored`.
    "All" is every source
    and pair, and of each file every line, but no more than 150 places to cut it
    and 250 bits to flip.  Since stage 1 the 13 modelled machines that `layout`
-   takes join in ("Tier 1"), and stage 1's three real backups that it takes: each
-   source of them alone in the normal test, all the rest with `--ignored`.
-7. Twenty-two machines that must be refused.  Eight are the real backups of stage 1
-   with LUKS, btrfs, md, F2FS, a thin pool or a system that isn't taken.  Fourteen are
+   takes join in ("Tier 1"), and the real backups that it takes, three of stage 1 and
+   seven of stage 2: each source of them alone in the normal test, all the rest with `--ignored`.
+7. Twenty-three machines that must be refused.  Eight are the real backups of stage 1
+   with LUKS, btrfs, md, F2FS, a thin pool or a system that isn't taken.  Fifteen are
    made: LUKS below LVM (four ways of naming
-   it), below `/`, `/boot`, `/home/ann` and swap, and open but unused; `/` on
+   it), below `/`, `/boot`, `/home/ann`, swap and a data disk that fstab has by its
+   UUID with `nofail`, and open but unused; `/` on
    md, btrfs and ZFS, and a data pool.  Each source of them is taken away, and
    each pair.  Whatever is missing, the result is a refusal, or the page has the
    word: encrypted, RAID, btrfs, ZFS, F2FS, thin, or that it isn't sure which system
@@ -1123,36 +1287,56 @@ The full test had 183,365 runs at the end of stage 0, none silent, and with the 
 modelled machines 295,866.  With the real backups of stage 1 it is 385,499 runs, in
 478 s (2026-12-23).  The first time one of them was silent: on Ubuntu 26.04 with both
 `/usr/bin/dracut` and dpkg's list of dracut gone (the table below).  Since that was
-mended, none.
+mended, none.  With what stage 2 added it is 421,736 runs, in 527 s, none silent.
+With the first two whole backups of stage 2 it is 447,019, in 615 s.  One of them was
+silent the first time: a digit of `pe_start` in LVM's file, which on `elementary8` has
+room behind its last extent.  At first that went on the list below, and since 2026-12-24
+any number but LVM's usual one has an open point (`lvm_start`).  With all six, one was
+silent the first time too: a flipped bit in the name of the kernel that ran, so that it was
+none (the table below).
+
+250 bits of a file are few for a log of 20 KB.  So once, by hand, with up to 8000 flips for
+each file (979,799 runs, 2026-12-24; damage alone, on the machines that are taken).  That
+found what the fewer had always missed: a type of an MBR partition, the device of a mount,
+three numbers of LVM's, the language of GRUB's menu and a swap on a disk that isn't made
+(the table below).  All are told of now, refused, or on the list.  And the test flips each
+bit of each digit where the layout goes by numbers: in the log's lines that begin with a
+device (`mount`, `df`, `df -i`, fdisk, `/proc/swaps`), and in the group's own numbers in
+LVM's file.  That made 518,359 runs, in 744 s, none silent; and by
+hand, with up to 8000 flips, 1,014,824 runs of damage alone, none silent either.  With the
+two backups of less than a whole system it is 557,686 runs.  One was silent the first time:
+the log of a backup with `-J`, cut off in its second line (the table below).  Since that was
+mended, none, in about 15 minutes; nor in 203,532 runs with up to 8000 flips and 6000 cuts, on
+those two and on `deb`, `ubuefi` and `rlvm`.
 
 **The lists.**  Both say why, by source and kind of value, and an entry that no
 run of the full test needs is a failure.  A note is enough for one kind: a
 `RESUME=` that names no swap of the layout (`not_found`); at worst the first
 start waits half a minute.  In two cases an open point with another path tells of it:
 `shimx64.efi` that is gone (`efi_shim`, or `efi_fallback` if GRUB is gone too) and
-`grubx64.efi` where there is no shim (`efi_fallback`).  Nothing at all is said in 32
+`grubx64.efi` where there is no shim (`efi_fallback`).  Nothing at all is said in 37
 cases:
 
 | What was done | Value | Why nobody can notice, or needs to |
 |---|---|---|
 | `conf.d/resume` is missing | `resume` | many systems have no such file, and the restored one hasn't either |
 | `mmx64.efi`, `fbx64.efi`, `BOOTX64.EFI` or `BOOTX64.CSV` on the ESP is missing | its line in `esps[].contents`, and that another is its copy | the backup's own list of names is the only one; what isn't in it doesn't come back, and the entry that is made starts without it.  Of any other file there it is told: `efi_shim`, `efi_grub`, `efi_fallback` |
-| a file of GRUB's below `EFI/ubuntu/grub` is missing | the same | elementary OS has all of GRUB on the ESP; `load` installs it again, in `/boot/grub` (docs/design/elementary.md) |
+| a file of GRUB's below `EFI/ubuntu/grub` is missing | the same | only elementary OS has all of GRUB on the ESP, in that directory; `load` installs it again, in `/boot/grub` (docs/design/elementary.md) |
 | a file of `/etc/default/grub.d` is missing | `GRUB_DISTRIBUTOR` | as with `conf.d/resume` |
 | `/etc/lvm/backup` is missing or can't be read | the device hint | LVM doesn't go by it, and on a disk that was made on another machine it is the name it had there |
 | `/etc/default/grub` damaged, so that the line is gone | `GRUB_ENABLE_CRYPTODISK` | many systems have no such line, the restored file has none either, and `load` asks for it only about an encrypted disk, which no layout has: other sources say that there was none |
 | `/etc/hostname`, `/etc/default/grub`, `grub.cfg`, os-release altered | the name, `GRUB_DISTRIBUTOR`, the menu's language, `version_codename`, `version_id` after the dot | the restored file says the same |
-| the log altered | the GPT disk GUID, the options of a mount, the free and reserved blocks of an ext file system | only the log has them.  `df`'s three numbers and `Use%` must still agree |
+| the log altered | the GPT disk GUID, the options of a mount, the free and reserved blocks of an ext file system | only the log has them.  `df`'s three numbers and `Use%` must still agree, to the percent, and what is kept for root can be a tenth of the file system at most |
 | the log altered | a mount at a place that isn't in fstab, with no files below it | `load` mounts by fstab, and nothing is written there; with files `not_mounted` says so |
 | the mountlist altered | the UUID of a file system on a volume that fstab and the command line have by its name, and that GRUB doesn't look for | nothing looks for it by the UUID.  The test asks each time whether that is so |
-| `/etc/lvm/backup` altered | ids of the group and its volumes, who made them and when, `max_pv`, the device hint | LVM's file alone has them |
+| `/etc/lvm/backup` altered | ids of the group and its volumes, who made them and when, `max_pv`, `max_lv`, `seqno`, `metadata_copies`, the device hint; `dev_size` by less than 1 KiB | LVM's file alone has them, and none says where data lie: two are limits that the group keeps to (one that it doesn't keep to is refused), one counts its changes, one is on how many disks LVM keeps its records.  The volume gets the size of its partition, not `dev_size` |
 
 **What can't be noticed** is one class: a value that a single source has, altered
 into another that is just as possible there.  A lost one isn't in it: that is
 told, also when the line, the file or the section is gone, but for the first
 six rows of the table.  Sizes, places, types,
 file system UUIDs that something names, features, mount points and what `/` is
-on aren't in it either: they have a second source, or it is refused.  fstab's second source is
+on on aren't in it either: they have a second source, or it is refused.  fstab's second source is
 Mondo's own copy: a mount point damaged in the same way in both would pass, and
 so would a changed option if there is no copy.
 
@@ -1168,6 +1352,7 @@ so would a changed option if there is no copy.
 | a line of fstab that is null because its disk or group isn't made | `disk_left_out` has its path |
 | the mountlist cut off before `/boot`, where fstab has `/` by a device's name: `/` got `/boot`'s UUID, the one in `grub.cfg` | refused, `needs_uuid` |
 | the running kernel, or the command line: another one was called the running one | `running_kernel` |
+| the running kernel's name in the command line, so that it is no version (`vmlinuz-&.17.0-...`): then no kernel ran, by the layout.  Red Hat's rescue entry is such a name | `running_kernel` (2026-12-24, when a line more in the modelled logs moved the bits that are flipped) |
 | the image or the modules of a kernel | `kernel_missing` |
 | `shimx64.efi` | `efi_shim`; with GRUB gone too, `efi_fallback` |
 | `grubx64.efi` or `grub.cfg` beside shim | `efi_grub` |
@@ -1185,6 +1370,19 @@ so would a changed option if there is no copy.
 | `/etc/lvm/backup`: LVM's host, time and version, and where the volumes lie, were made up without a word | `lvm_uuids`, `lvm_layout` |
 | single lines of `/etc/lvm/backup` (`max_pv`, `creation_host`, a PV's `device`) | refused |
 | a digit in a row of `df` | the row isn't used |
+| a digit of `df`'s column of available blocks, with which the numbers still agreed: nearly half of `/boot` was kept for root (2026-12-24) | the percentage must be exact, and `much_kept` tells of more than a tenth |
+| `df`'s numbers on 4096-byte sectors, so that they weren't whole blocks (2026-12-24) | `sector_size` |
+| the log's line with the directories that the backup was made of (`-I`), or with the user's list of files (`-J`) (2026-12-24) | `part_saved`, by what the file lists have and by the note `left_out` |
+| the log cut off behind its first line, which has what was excluded and not yet what the backup was made of (the full test found it, 2026-12-24) | `part_saved`, that the log doesn't say it |
+| a digit of `pe_start` in `/etc/lvm/backup`, where there is room behind the last extent (`elementary8`) | `lvm_start` for any that isn't LVM's 1 MiB; refused if it is where LVM has its label |
+| one bit of a number of `df`, so that it was odd: blocks of 1024 bytes were taken as proven | two of the three numbers must be odd; with one, `ext_features` says that it is only a hint |
+| the device in a line of `mount`: `/` on `/boot`'s | `not_known`, with what `df` has |
+| the type of an MBR partition in fdisk's list, 83 to 82 | refused: the name beside it is another's |
+| the number of an extended or a BIOS boot partition there | refused: `/proc/partitions` has another |
+| `max_lv` in LVM's file, less than the volumes there are | refused; LVM takes no such group |
+| the end of the line `set lang=` in `grub.cfg` | `not_known` |
+| the device of a swap in the mountlist, so that it is on a disk that isn't made | `disk_left_out` says that the disk had swap |
+| `df`, on a machine with blocks of 1024 bytes (`debian13-old`): 4096 was taken | `ext_features` says what goes by the block size |
 | `/etc/default/grub` cut off inside a command | the line isn't understood |
 | `/etc/selinux/config` gone, or its word damaged, in a backup without labels | `no_labels` stays |
 | a second copy that can't be read (Mondo's of fstab and `mke2fs.conf`, `/etc/mdadm.conf`) | in the note `not_read` |
@@ -1209,7 +1407,8 @@ error line:
 | SILENT | a silent difference | fixed before any other failure of that cause; no further stage starts |
 | BACKUP | Mondo couldn't make the backup | our recipe, or a fact about Mondo for the matrix |
 | LAYOUT, LOAD, UNPACK, BOOT, COMPARE | the step that failed | bko-mondo or bko-holt |
-| HARNESS | our scripts | the test |
+| ROOM | the page's own count (`bko-mondo check --layout`) says that the files don't fit on the layout's file systems, or that it isn't certain; stopped before any disk was written.  The cell goes on from the same backup with a larger disk and the report's `--fit` words, and has that result too | expected where hard links or a full disk explain it; else a fault in the count |
+| HARNESS | our scripts; or the cell's evidence is missing, cut short or of another guest ("The judge of a cell") | the test |
 
 Each failure becomes a fixture or a unit test before it is fixed, if records
 alone can show it.  A cell is run again only for what the fix touched.
@@ -1292,15 +1491,15 @@ code and fixtures may go ahead.
   - Each of the 84 rows with a dump gives its result, and the table of guesses is
     made ("Tier 1: what came out", "Judging a guess").
   - **Not calibrated**: sectors of 4096 bytes, ext2, ext3, NILFS2, JFS, ZFS.  The
-    first three come with stage 2.
+    first three came with stage 2 (`debian13-4kn`, `mx25`, `devuan6`).
 
 ### Stage 2: the 19, plain disks
 
 - **Cells**: `mx25`, `debian13-4kn`, `ubuntu26-uefi`, `neon24`, `elementary8`,
   `devuan6`, `kali`, Mint and Zorin with ext4, `debian13-old`, `rocky10-old`.
   Records only: `rocky10`.
-- **Code**: `testvm/mondo/`; `os_unknown` and `reference` as in the table;
-  what the cells turn up.
+- **Code**: `testvm/mondo/`; `os_unknown` and `reference` as in the table (built:
+  "The two of stage 2"); what the cells turn up.
 - **Done when** all eleven pass.  Then 11 of the 19 are proven: Debian 12 and
   Rocky 10 (before), Ubuntu 24 (before) and 26, Debian 13 (by `debian13-4kn`,
   not by `mx25`), Mint, Zorin, neon, elementary, Devuan, Kali.
@@ -1309,6 +1508,61 @@ code and fixtures may go ahead.
 - **Order**: `debian13-4kn` first: small, and it times the recipe.  Then
   `elementary8`: big, and FAT and LVM together, listed as not proven.  After
   these two the estimates are made again, before the rest is promised.
+
+#### Stage 2: what came out
+
+2026-12-24.  Each cell is a real Mondo backup of the guest, restored onto blank disks by the
+steps that the page prints, started alone, and compared with the source by `judge.py`.  The
+records aren't in the repository.
+
+| Cell | Result |
+|---|---|
+| `debian13-4kn`, `debian13-old`, `devuan6`, `mx25`, `rocky10-old`, `zorin18-ext4` | pass |
+| `elementary8` | on disks of the old size `bko-mondo check --layout` says that the files don't fit, before anything is written; on a disk 4 GiB larger, with `--fit vda=fill-lv`, pass |
+| `kali`, `mint22-ext4`, `neon24`, `ubuntu26-uefi` | pass |
+
+- **Which code**: `devuan6`, `zorin18-ext4` and `elementary8` were restored with the final
+  code (`elementary8`'s backup was made before it).  `debian13-4kn`, `debian13-old`, `mx25`
+  and `rocky10-old` were restored with the code just before; what differs is the room count,
+  the warning `part_saved`, tests and documents, not what is written.  The last row was
+  restored with the first code of the stage, before the changes for holes and for the block
+  size.  Its layouts were made again with the final code and judged again; it wasn't restored
+  again.
+- **In the first round three failed**: `debian13-old` (`/boot` got blocks of 4096 bytes, not
+  1024), `rocky10-old` and `mx25` (a lost hole each).  All three are mended.
+- **No unit failed that hadn't before**, and mounts, swap and packages are the same.
+- **Never tried in a cell**: a target with too few inodes; real Proxmox Backup Server and Mail
+  Gateway machines; an old kernel on file systems that got newer features.
+
+**What differs after a restore**, on every one of them:
+
+- Files that changed while Mondo ran are as Mondo read them.  Those made after its list are
+  missing, and some deleted meanwhile are back.
+- The contents of `/tmp`, `/run` and other mounted places, and a file with a newline in its
+  name, aren't in the backup.
+- Access times and `chattr` flags are lost.  Other times lose the fraction of a second, but
+  not with star.
+- Hard links whose names are in different sets come back as separate files.
+- Holes of files up to 64 MiB are filled (mondo-unpack.md, "Holes").
+- 340 to 490 device nodes lie in the on-disk `/dev`, below the mounted one.
+- Initramfs and GRUB's files are made anew.  Hash seeds of ext4 and, on GPT, the partitions'
+  GUIDs are new.
+
+And by system (the files that the test itself planted aren't counted):
+
+| Cell | Besides |
+|---|---|
+| `ubuntu26-uefi` | 11,243 files (391 MiB) of mounted snaps, kept; 743 MB more by hard links; 74 files' holes filled; `metadata_csum_seed` off |
+| `neon24` | `orphan_file` and `metadata_csum_seed` off; labels that nothing uses lost; 7 files' holes filled |
+| `kali` | `metadata_csum_seed` off; 30 MB more by hard links; 1 file's holes filled |
+| `mint22-ext4` | 332 files' holes filled, 64 MiB; one of them is the 4 KiB hole of `libwebkit2gtk`, a big file |
+| `debian13-old` | newer features of ext4: `orphan_file` on three file systems, `metadata_csum_seed` on two |
+| `rocky10-old` | newer features of XFS on two file systems: `rmapbt`, `inobtcount`, `bigtime`, `nrext64`; the labels of `/dev`, `/proc`, `/run` and `/sys` are those of what was mounted there |
+| `mx25` | `metadata_csum_seed` off; `locale-archive` has more holes than before |
+| `elementary8` | 36,712 names of hard links are separate files, 2.95 GB more; `orphan_file` and `metadata_csum_seed` off; 5 files' holes filled |
+| `debian13-4kn` | `metadata_csum_seed` off; the partitions' names and two labels lost |
+| `zorin18-ext4` | 185 files' holes filled, 73 MiB |
+| `devuan6` | `metadata_csum_seed` off; 1 file's holes filled |
 
 ### Stage 3: btrfs, F2FS, NILFS2
 
@@ -1382,30 +1636,40 @@ code and fixtures may go ahead.
 | Part | Minutes | Basis |
 |---|---|---|
 | Mindi | 1.5 | the logs of `ubuefi` and `rlvm` |
-| packages and building Mondo | 8 | a guess: never timed |
+| packages and building Mondo | 1 | 40 to 87 s in six runs of stage 2.  3 to 5 on `debian13-old` and `rocky10-old`; on Rocky star has to be built too |
 | dump; the restored system's boot and dump; the rescue VM | 4.5 | `estimates.tsv`: bko-holt's whole own test takes 2.65 for `debian12`, 9.13 for `mint22` |
 | fsmeta twice, second boot | 3 | a guess |
-| **for every cell** | **17** | the sum |
+| **for every cell** | **10** | the sum |
 | writing the backup, for each GiB used | 2.5 | 2.0 on `debian12` (1.5 GiB in 3), 2.8 on `rlvm` (1.8 GiB; 6.6 with Mindi), at most 2.2 on `ubuefi` (5.0 GiB; 12.4 with Mindi and its retries) |
 | unpack, check and the rest, for each GiB used | 1 | unpack 14 to 131 s |
 
-A cell is 17 minutes and 3.5 for each GiB used: 19 for `debian13-4kn` (0.6 GiB),
-46 for `neon24` (8.2).  A RAID cell counts 10 more.  Used space is from the
+A cell is 10 minutes and 3.5 for each GiB used: 12 for `debian13-4kn` (0.6 GiB),
+39 for `neon24` (8.2), and more with bzip2.  A RAID cell counts 10 more.  Used space is from the
 dumps, or the size of the guest's image; for Nobara 44 and Fedora 45 it is a
 guess.  Compressed btrfs holds more than it shows.
 
 **Measured in stage 1**: the guest's start took 9 to 54 s, the packages and Mondo's
 build 18 to 196 s (star, which has to be built on Rocky, 143 of them), the dump and the
-lists 2 to 27 s, `mondoarchive -I /etc` 47 to 237 s, and copying up to 55 s.  So "packages
-and building Mondo" is 0.3 to 3.3 minutes and not 8, and a cell nearer to 11 than to 17.
-The table stays until stage 2's first two cells have timed the rest.
+lists 2 to 27 s, `mondoarchive -I /etc` 47 to 237 s, and copying up to 55 s.
+
+**Measured in stage 2's first two cells**: `debian13-4kn` 7 minutes, `elementary8` 28, of
+which 15 for writing the backup of 9.7 GiB.  So the table is on the safe side for gzip.
+"Packages and building Mondo" was 8 minutes there, a guess, and is about 1.  bzip2,
+Mondo's default, takes about twice gzip's time for each set: on one host, Mindi
+included, 6.4 s (`debian13-old`) against 3.5 (`debian13-4kn`).
+
+**Measured in the last cells of stage 2**, with bzip2 in some and the building of
+`bko-mondo` not counted: 11 minutes (`debian13-4kn`) to 65 (`zorin18-ext4`), 23 to 44 for the
+others.  RAM: 4 to 27 GiB.
 
 **Room.**  A cell needs what HoltTest1 needs for that guest
 (`testvm/holttest1d/ram-sizes.tsv`, seen: 2 to 24 GiB) and the ISOs besides, as
 Mondo needs the archives and the finished ISO at the same time: this broke the
 `ubuefi` trial (seen, its log: an ISO of 3.3 GiB, 2.5 free).  An ISO was 0.7 to
-0.9 of the used space.  A backup in ISOs of 2 GB may need less (not tried).
-Even one of `/etc` alone was 1.0 to 1.5 GB on six of the eleven guests of stage 1 (70 to
+0.9 of the used space.  **Small ISOs need more room, not less**: each of them can be
+started from, so each has the kernel and Mindi's `initrd.img` with the system's firmware
+files, up to 1.4 GB.  Of an ISO of 2 GB that leaves little for the archives.  The cells
+use `-s 4480m`.  Even one of `/etc` alone was 1.0 to 1.5 GB on six of the eleven guests of stage 1 (70 to
 450 MB on the others): Mindi puts the system's firmware files into its `initrd.img`.
 With the guest it took up to 11 GiB of the RAM disk.
 

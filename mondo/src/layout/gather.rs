@@ -1,5 +1,6 @@
 //! All that is known of a backup, unparsed.
 
+use super::left::IMAGE;
 use super::logfile::{self, Log};
 use super::names::{self, Counter, LOADERS_MAX, esp, is_loader, wanted};
 use super::{Names, Note, Small, mountlist, tables};
@@ -7,6 +8,7 @@ use crate::codec::Tools;
 use crate::gzip::Gunzip;
 use crate::media::{IS_DIR, Media, SetFile};
 use crate::report::Refusal;
+use crate::room;
 use crate::sha256;
 use crate::slices::is_device;
 use crate::source::Range;
@@ -71,13 +73,30 @@ pub fn backup(media: &Media, tools: &Tools) -> Result<Backup, Refusal> {
     let empty = maybe.filter(|(_, s)| *s == Small::Unreadable(IS_DIR.into()));
     b.dirs = empty.map(|(n, _)| n).collect();
     b.loaders = loaders(media, tools, &b.names);
-    let mut counter = Counter::new(mount_points(&b));
+    count(media, mount_points(&b), &mut b.names)?;
+    Ok(b)
+}
+
+/// Counts all that NAMES has of the directories DIRS.
+///
+/// # Errors
+///
+/// A file list that can't be read.
+fn count(
+    media: &Media,
+    dirs: impl IntoIterator<Item = String>,
+    names: &mut Names,
+) -> Result<(), Refusal> {
+    let mut counter = Counter::new(dirs);
     each_name(media, |n, set| {
-        counter.add(n, set.is_none());
+        counter.add(n, set);
         Ok(())
     })?;
-    (b.names.below, b.names.bigs) = counter.done();
-    Ok(b)
+    for (name, bytes) in room::bigs(media) {
+        counter.room(name, bytes);
+    }
+    counter.done(names);
+    Ok(())
 }
 
 /// The log's sections, or why there are none.
@@ -101,7 +120,7 @@ fn log(media: &Media) -> Result<Log, String> {
 
 /// Every name in the file lists and of the big files, without its first
 /// slash, and its set.
-fn each_name(
+pub(crate) fn each_name(
     media: &Media,
     mut f: impl FnMut(&[u8], Option<u32>) -> Result<(), Refusal>,
 ) -> Result<(), Refusal> {
@@ -206,8 +225,11 @@ fn mount_points(b: &Backup) -> BTreeSet<String> {
         );
     }
     // One made by hand is only in the log.  What is neither on a device nor a
-    // share (`/proc`) keeps its files with the file system above it.
-    let on = |device: &str, kind: &str| device.starts_with("/dev/") || tables::share(device, kind);
+    // share (`/proc`) keeps its files with the file system above it.  An image has
+    // its file's name there, or a loop device.
+    let on = |device: &str, kind: &str| {
+        device.starts_with("/dev/") || tables::share(device, kind) || kind == IMAGE
+    };
     if let Some(Ok(mounts)) = b.log.mounts.here().map(|t| tables::mounts(t)) {
         all.extend(
             mounts
@@ -240,19 +262,21 @@ mod tests {
         let mounts = b"proc on /proc type proc (rw)\n\
                        /dev/vda1 on / type ext4 (rw)\n\
                        /dev/vdc1 on /mnt/by hand type ext4 (rw)\n\
-                       box:/x on /srv type nfs (rw)\n";
+                       box:/x on /srv type nfs (rw)\n\
+                       /var/lib/snapd/snaps/a_1.snap on /snap/a/1 type squashfs (ro)\n";
         b.log.mounts = Found::Here(mounts.to_vec());
         let all: Vec<_> = mount_points(&b).into_iter().collect();
-        assert_eq!(all, ["", "home", "mnt/by hand", "srv"]);
+        assert_eq!(all, ["", "home", "mnt/by hand", "snap/a/1", "srv"]);
         // Without that list: by the other one in the log.
         b.log.mounts = Found::Here(b"?".to_vec());
         assert_eq!(mount_points(&b).len(), 2);
         let df = b"Filesystem Type 1K-blocks Used Available Use% Mounted on\n\
                    /dev/vdc1 ext4 100 40 50 45% /mnt/by hand\n\
-                   box:/x nfs 100 40 60 40% /srv\n";
+                   box:/x nfs 100 40 60 40% /srv\n\
+                   none squashfs 100 100 0 100% /snap/a/1\n";
         b.log.df = Found::Here(df.to_vec());
         let all: Vec<_> = mount_points(&b).into_iter().collect();
-        assert_eq!(all, ["", "home", "mnt/by hand", "srv"]);
+        assert_eq!(all, ["", "home", "mnt/by hand", "snap/a/1", "srv"]);
     }
 }
 
@@ -334,6 +358,19 @@ pub(crate) mod fixture {
         for (file, to) in [("below", &mut b.names.below), ("bigs", &mut b.names.bigs)] {
             let count = |(n, d): (String, String)| (d[1..].to_owned(), n.parse().unwrap());
             to.extend(split(file).into_iter().map(count));
+        }
+        // Only of a backup of the whole system.
+        if dir.join("room").exists() {
+            for (what, rest) in split("room") {
+                let (n, dirs) = rest.split_once(' ').unwrap();
+                let n = n.parse().unwrap();
+                let mut dirs: Vec<String> = dirs.split('\t').map(|d| d[1..].into()).collect();
+                match &what[..] {
+                    "sets" => b.names.sets.insert(dirs, n),
+                    "big" => b.names.big_bytes.insert(dirs.remove(0), n),
+                    _ => panic!("{}: room: {what}", dir.display()),
+                };
+            }
         }
         let odd: BTreeMap<_, _> = split("odd").into_iter().map(|(k, n)| (n, k)).collect();
         for (n, set) in &b.names.kept {

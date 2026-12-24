@@ -38,7 +38,9 @@ pub struct Slice0 {
     pub uid: u32,
     pub gid: u32,
     pub size: u64,
-    /// In 512-byte units.  Fewer than `size` needs: the file had holes.
+    /// The file system's, on ext2 to ext4 and XFS.
+    pub block_size: u64,
+    /// In 512-byte units.  What the file system needs to find the file's blocks is in it.
     pub blocks: u64,
     pub atime: Time,
     pub mtime: Time,
@@ -59,8 +61,24 @@ impl Slice0 {
         self.ntfs || is_device(&self.name)
     }
 
-    pub fn had_holes(&self) -> bool {
-        self.blocks.saturating_mul(512) < self.size
+    /// Whether the file took less room than a full one of its length.
+    ///
+    /// The file system's own blocks for the file count too, and can hide small holes.  On
+    /// ext2 and ext3, for which `on_map` stands, a full file has a certain number of them:
+    /// `map_blocks`.  On ext4 that number goes by the pieces the file is in, which nothing
+    /// in the backup tells: the same file with the same count had a hole on one machine
+    /// and none on another.  It counts as full there.
+    ///
+    /// `on_map` is only what Mondo's list of mounts says.  A file on another file system
+    /// that isn't in it has hardly ever two such blocks: that takes over 340 pieces.
+    pub fn had_holes(&self, on_map: bool) -> bool {
+        let took = self.blocks.saturating_mul(512);
+        if took < self.size {
+            return true;
+        }
+        let full = self.size.div_ceil(self.block_size);
+        let took = took / self.block_size;
+        on_map && took >= full + 2 && took < full + map_blocks(full, self.block_size / 4)
     }
 
     /// How what the slices gave isn't the file this describes.
@@ -74,6 +92,20 @@ impl Slice0 {
         let differs = self.md5.is_some_and(|m| m != got.md5);
         differs.then(|| "its MD5 isn't the one Mondo took before reading it".into())
     }
+}
+
+/// The blocks that ext2 and ext3 need to find N blocks of a full file, with PER of them in
+/// one: the first 12 are in the inode, then come one, two and three levels.
+pub(crate) fn map_blocks(n: u64, per: u64) -> u64 {
+    let (mut left, mut all) = (n.saturating_sub(12), 0);
+    for levels in 1..=3 {
+        let here = left.min(per.saturating_pow(levels));
+        all += (1..=levels)
+            .map(|l| here.div_ceil(per.saturating_pow(l)))
+            .sum::<u64>();
+        left -= here;
+    }
+    all
 }
 
 /// # Errors
@@ -135,6 +167,7 @@ pub fn parse_slice0(b: &[u8]) -> Result<Slice0, String> {
         uid: l.uid.small(b),
         gid: l.gid.small(b),
         size: positive(l.size, "size")?,
+        block_size,
         blocks: positive(l.blocks, "number of blocks")?,
         atime: time(l.atime)?,
         mtime: time(l.mtime)?,
@@ -271,6 +304,8 @@ pub struct BigFile {
     /// Why the parts aren't all of it: a slice missing before the empty one
     /// that ends a file.
     pub cut: Option<String>,
+    /// `Slice0::had_holes`, by the file system it was on.
+    pub had_holes: bool,
 }
 
 /// What `copy` found, for the comparison with slice 0.
@@ -393,7 +428,62 @@ pub(crate) mod tests {
             nsec: 987_654_321,
         };
         assert_eq!(s.mtime, mtime);
-        assert!(s.md5.is_some() && !s.is_image() && !s.had_holes());
+        assert!(s.md5.is_some() && !s.is_image() && !s.had_holes(false));
+    }
+
+    /// The files over 64 MiB of mx25, whose `/` is ext2, of devuan6 (ext3) and of
+    /// systems with ext4: size, blocks, and whether it had holes there.
+    #[test]
+    fn the_map_of_ext2_tells_of_small_holes() {
+        let had = |size, blocks, on_map| {
+            let mut s = parse_slice0(REAL).unwrap();
+            (s.size, s.blocks) = (size, blocks);
+            s.had_holes(on_map)
+        };
+        for (size, blocks, holes) in [
+            // locale-archive, 36 KiB of holes.
+            (74_216_944, 145_040, true),
+            (314_572_800, 615_008, false),
+            (389_740_544, 761_968, false),
+            (70_828_753, 138_488, false),
+            (96_173_872, 188_032, false),
+            (196_910_712, 384_976, false),
+            (191_973_944, 375_328, false),
+        ] {
+            assert_eq!(had(size, blocks, true), holes, "{size}");
+            // Elsewhere nobody can say.
+            assert!(!had(size, blocks, false), "{size}");
+        }
+        // libwebkit2gtk: a hole on mint22, none on elementary8, and the same count.
+        assert!(!had(94_901_008, 185_360, false));
+        // On ext4 after all, in one piece or in some, though the list has ext3.
+        for blocks in [185_360, 185_368] {
+            assert!(!had(94_901_008, blocks, true));
+        }
+        // One block fewer than the whole map, and all of it.
+        let full = 23_170 + 24;
+        assert!(had(94_901_008, (full - 1) * 8, true));
+        assert!(!had(94_901_008, full * 8, true));
+        // An attribute's block on top.
+        assert!(!had(94_901_008, (full + 1) * 8, true));
+    }
+
+    #[test]
+    fn a_full_files_map_has_so_many_blocks() {
+        for (n, want) in [
+            (0, 0),
+            (12, 0),
+            (13, 1),
+            (12 + 1024, 1),
+            (12 + 1024 + 1, 3),
+            (18_120, 19),
+            (76_800, 76),
+            (12 + 1024 + (1 << 20), 1 + 1 + 1024),
+            (12 + 1024 + (1 << 20) + 1, 1 + 1025 + 3),
+        ] {
+            assert_eq!(map_blocks(n, 1024), want, "{n}");
+        }
+        assert_eq!(map_blocks(12 + 256 + 1, 256), 3);
     }
 
     #[test]
@@ -404,7 +494,8 @@ pub(crate) mod tests {
             (s.mode, s.uid, s.gid, s.nlink, s.ino),
             (0o100_640, 1, 4, 1, 2)
         );
-        assert_eq!((s.size, s.blocks, s.had_holes()), (100_001, 8, true));
+        assert_eq!((s.size, s.blocks, s.had_holes(false)), (100_001, 8, true));
+        assert_eq!(s.block_size, 4096);
         let when = Time {
             sec: 1_580_702_706,
             nsec: 123_456_789,
@@ -421,7 +512,7 @@ pub(crate) mod tests {
         assert_eq!((s.abi, s.dev, s.ino), (Abi::I386, 0x0801, 7 << 32));
         assert_eq!((s.mode, s.uid, s.gid), (0o100_640, 1000, 100));
         assert_eq!((s.size, s.blocks), (5_000_000_000, 9_765_600));
-        assert!(s.had_holes());
+        assert!(s.had_holes(false));
         assert_eq!((s.mtime.sec, s.mtime.nsec), (-5, 999_999_999));
         assert_eq!(s.md5, None);
     }

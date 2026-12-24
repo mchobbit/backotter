@@ -5,15 +5,17 @@
 use crate::acl;
 use crate::entry::{Entry, Kind, RelPath, Time, show};
 use crate::links::Acls;
+use crate::media::Format;
 use crate::meta::Later;
 use crate::report::{Code, Item, Report};
 use crate::set::{DataEnd, DataError, DataSink, SinkError, push};
+use crate::slices::BigFile;
 use crate::sys;
 use crate::target::Target;
 use std::fmt::Display;
 use std::fs::{File, Metadata};
 use std::io;
-use std::os::unix::fs::{FileExt as _, MetadataExt as _};
+use std::os::unix::fs::{FileExt, MetadataExt as _};
 use std::rc::Rc;
 
 /// Mondo's limit between a set's files and big files, in bytes on disk.  A
@@ -31,11 +33,30 @@ pub enum Holes {
     /// Nothing (afio): none up to `MONDO_BIG`, zero blocks after all if it
     /// turns out longer.
     Unknown,
-    /// It had some (slice 0's block count).
+    /// It had some (`Slice0::had_holes`).
     Had,
     /// None but the ones the archive names (star's map; a big file with all
     /// its blocks).
     AsGiven,
+}
+
+impl Holes {
+    /// Of the files in a set.
+    pub(crate) fn of(format: Format) -> Self {
+        match format {
+            Format::Afio => Self::Unknown,
+            Format::Star => Self::AsGiven,
+        }
+    }
+
+    /// Of a big file.
+    pub(crate) fn of_big(b: &BigFile) -> Self {
+        if b.had_holes {
+            Self::Had
+        } else {
+            Self::AsGiven
+        }
+    }
 }
 
 /// What stops the whole run: no space, or a target that no longer works.
@@ -735,7 +756,8 @@ impl Job<'_> {
         } else if sparse && holes != Holes::AsGiven {
             self.note(
                 Code::MadeSparse,
-                "it had holes on the source, so its blocks of zeros are holes",
+                "it took less room on the source than a full file of its length, so its blocks of \
+                 zeros weren't written: they are holes, where the file system can have any",
             );
         }
         self.replaced(old);
@@ -935,10 +957,61 @@ fn has_swap_signature(head: &[u8]) -> bool {
     })
 }
 
+/// Where a `FileSink` puts what it doesn't make a hole.
+pub(crate) trait Out {
+    /// # Errors
+    ///
+    /// Not all of it is there.
+    fn write_all_at(&self, buf: &[u8], at: u64) -> io::Result<()>;
+    /// # Errors
+    ///
+    /// The file is as long as it was.
+    fn set_len(&self, len: u64) -> io::Result<()>;
+    /// Writes LEN zeros at AT.
+    ///
+    /// # Errors
+    ///
+    /// Not all of them are there.
+    fn zeros(&self, mut at: u64, mut len: u64) -> io::Result<()> {
+        static ZEROS: [u8; HEAD] = [0; HEAD];
+        while len > 0 {
+            let n = usize::try_from(len).map_or(HEAD, |n| n.min(HEAD));
+            self.write_all_at(&ZEROS[..n], at)?;
+            at += n as u64;
+            len -= n as u64;
+        }
+        Ok(())
+    }
+    /// Only whole ones of this many bytes can be given back.
+    fn block(&self) -> u64;
+    /// Gives back the room of LEN bytes at AT, to which nothing was written.
+    ///
+    /// # Errors
+    ///
+    /// They have what they had.
+    fn punch(&self, at: u64, len: u64) -> io::Result<()>;
+}
+
+impl Out for File {
+    fn write_all_at(&self, buf: &[u8], at: u64) -> io::Result<()> {
+        FileExt::write_all_at(self, buf, at)
+    }
+    fn set_len(&self, len: u64) -> io::Result<()> {
+        Self::set_len(self, len)
+    }
+    fn block(&self) -> u64 {
+        // Network file systems name what they send at once, up to 1 MiB.
+        sys::block_size(self).map_or(4096, |n| n.clamp(1, HEAD as u64))
+    }
+    fn punch(&self, at: u64, len: u64) -> io::Result<()> {
+        sys::punch_hole(self, at, len)
+    }
+}
+
 /// Writes a file's data and decides about its holes.  The first `HEAD` bytes
 /// are held back until the swap signature is known.
-struct FileSink<'a> {
-    file: &'a File,
+pub(crate) struct FileSink<'a> {
+    file: &'a dyn Out,
     holes: Holes,
     /// `None` once it's written.
     head: Option<Vec<u8>>,
@@ -954,6 +1027,10 @@ struct FileSink<'a> {
     /// Zero blocks passed over in a file that may turn out to have had no
     /// holes: at most every other one of `MONDO_BIG`'s blocks.
     passed: Vec<(u64, u64)>,
+    /// What is a hole for sure, and may have got room all the same: at most `PUNCHES`.
+    skipped: Vec<(u64, u64)>,
+    /// Whether the file system has holes, as far as it has said.
+    punches: bool,
     sparse: bool,
     failed: Option<SinkError>,
 }
@@ -995,7 +1072,7 @@ impl DataSink for FileSink<'_> {
 }
 
 impl<'a> FileSink<'a> {
-    fn new(file: &'a File, holes: Holes) -> Self {
+    pub(crate) fn new(file: &'a dyn Out, holes: Holes) -> Self {
         Self {
             file,
             holes,
@@ -1006,6 +1083,8 @@ impl<'a> FileSink<'a> {
             part: Vec::new(),
             written: 0,
             passed: Vec::new(),
+            skipped: Vec::new(),
+            punches: true,
             sparse: false,
             failed: None,
         }
@@ -1058,14 +1137,9 @@ impl<'a> FileSink<'a> {
         Ok(())
     }
 
-    fn zeros(&mut self, mut at: u64, mut len: u64) -> Result<(), SinkError> {
-        static ZEROS: [u8; HEAD] = [0; HEAD];
-        while len > 0 {
-            let n = usize::try_from(len).map_or(HEAD, |n| n.min(HEAD));
-            self.write(&ZEROS[..n], at)?;
-            at += n as u64;
-            len -= n as u64;
-        }
+    fn zeros(&mut self, at: u64, len: u64) -> Result<(), SinkError> {
+        self.file.zeros(at, len).map_err(|e| failure(&e))?;
+        self.written = self.written.max(at + len);
         Ok(())
     }
 
@@ -1076,7 +1150,7 @@ impl<'a> FileSink<'a> {
             self.zeros(self.pos, len)?;
         } else if len > 0 {
             self.flush_part()?;
-            self.sparse = true;
+            self.skip(self.pos, len)?;
         }
         self.pos = end;
         Ok(())
@@ -1140,7 +1214,7 @@ impl<'a> FileSink<'a> {
             let (zero, start, end) = run;
             let from = at + start as u64;
             if zero {
-                self.zero_run(from, (end - start) as u64);
+                self.zero_run(from, (end - start) as u64)?;
             } else {
                 self.write(&buf[start..end], from)?;
             }
@@ -1148,19 +1222,68 @@ impl<'a> FileSink<'a> {
         Ok(())
     }
 
-    fn zero_run(&mut self, at: u64, len: u64) {
+    fn zero_run(&mut self, at: u64, len: u64) -> Result<(), SinkError> {
         if self.holes == Holes::Had || at + len > MONDO_BIG {
-            self.sparse = true;
-            return;
+            return self.skip(at, len);
         }
-        match self.passed.last_mut() {
-            Some((start, n)) if *start + *n == at => *n += len,
-            _ => self.passed.push((at, len)),
+        add(&mut self.passed, at, len);
+        Ok(())
+    }
+
+    /// LEN bytes at AT are a hole, and nothing is written to them.  XFS has given them
+    /// room all the same, if they come soon after the end of what was written: while a
+    /// file grows it sets some aside behind its end.
+    fn skip(&mut self, at: u64, len: u64) -> Result<(), SinkError> {
+        self.sparse = true;
+        if self.punches {
+            add(&mut self.skipped, at, len);
         }
+        if self.skipped.len() < PUNCHES {
+            return Ok(());
+        }
+        // Behind the last one more can still be set aside.
+        let last = self.skipped.pop();
+        self.punch(None)?;
+        self.skipped.extend(last);
+        Ok(())
+    }
+
+    /// The room of what was skipped goes back, in whole blocks.  Without that the file is
+    /// as good, but larger.  END is the file's, once nothing more is written: the block a
+    /// hole ends in there has nothing else in it.
+    fn punch(&mut self, end: Option<u64>) -> Result<(), SinkError> {
+        if self.skipped.is_empty() {
+            return Ok(());
+        }
+        let block = self.file.block();
+        for (at, len) in std::mem::take(&mut self.skipped) {
+            let mut to = at + len;
+            let up = to.checked_next_multiple_of(block);
+            match up.filter(|&n| Some(to) == end && i64::try_from(n).is_ok()) {
+                Some(up) => to = up,
+                None if Some(to) == end => {}
+                None => to -= to % block,
+            }
+            let Some(at) = at.checked_next_multiple_of(block).filter(|&at| at < to) else {
+                continue;
+            };
+            match self.file.punch(at, to - at) {
+                Ok(()) => {}
+                // The rest of the disk isn't in order either.
+                Err(e) if matches!(e.raw_os_error(), Some(sys::EIO | sys::EROFS)) => {
+                    return Err(failure(&e));
+                }
+                Err(_) => {
+                    self.punches = false;
+                    break;
+                }
+            }
+        }
+        Ok(())
     }
 
     /// The end of the file, or of what could be read of it.
-    fn finish(&mut self) -> Result<(), SinkError> {
+    pub(crate) fn finish(&mut self) -> Result<(), SinkError> {
         self.guard(|s| {
             if s.holes == Holes::Unknown {
                 if let Some(head) = &s.head {
@@ -1174,18 +1297,36 @@ impl<'a> FileSink<'a> {
             s.settle()?;
             s.flush_part()?;
             let passed = std::mem::take(&mut s.passed);
-            if s.pos > MONDO_BIG {
-                s.sparse |= !passed.is_empty();
-            } else {
+            if s.pos <= MONDO_BIG {
                 for (at, len) in passed {
                     s.zeros(at, len)?;
+                }
+            } else if !passed.is_empty() {
+                s.sparse = true;
+                if s.punches {
+                    // They come before what is known to be a hole.
+                    let after = std::mem::replace(&mut s.skipped, passed);
+                    for (at, len) in after {
+                        add(&mut s.skipped, at, len);
+                    }
                 }
             }
             if s.written < s.pos {
                 s.file.set_len(s.pos).map_err(|e| failure(&e))?;
             }
-            Ok(())
+            s.punch(Some(s.pos))
         })
+    }
+}
+
+/// So many ranges are remembered before their room goes back, 16 bytes each.
+const PUNCHES: usize = 8192;
+
+/// LEN bytes at AT to ALL, together with the last if they come right after it.
+fn add(all: &mut Vec<(u64, u64)>, at: u64, len: u64) {
+    match all.last_mut() {
+        Some((start, n)) if *start + *n == at => *n += len,
+        _ => all.push((at, len)),
     }
 }
 
@@ -1200,8 +1341,11 @@ fn failure(e: &io::Error) -> SinkError {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::md5::Md5;
     use crate::meta::{Names, finish};
+    use crate::room::Volume;
     use crate::target::testing::{Tmp, as_root, mount_tmpfs, rel, target};
+    use std::cell::RefCell;
     use std::collections::BTreeMap;
     use std::fs;
     use std::os::unix::ffi::OsStrExt as _;
@@ -1434,6 +1578,94 @@ mod tests {
         assert_eq!(w.codes()[5..], [Code::LinkTarget; 2]);
         w.finish();
         assert_eq!(meta(&w.at("d")).mtime(), 1_000_000_000);
+    }
+
+    /// `room` counts what is made here: whatever comes, in whatever order, on two file
+    /// systems.  A tmpfs says how many inodes and pages it has given away.
+    #[test]
+    fn what_is_counted_before_is_what_is_made() {
+        let name = "write::tests::what_is_counted_before_is_what_is_made";
+        let Some(t) = as_root(name) else {
+            return;
+        };
+        // xorshift, so that each run is the same.
+        let mut seed = 0x9e37_79b9_7f4a_7c15_u64;
+        let mut next = |n: u64| {
+            seed ^= seed << 13;
+            seed ^= seed >> 7;
+            seed ^= seed << 17;
+            seed % n
+        };
+        let int = |n: u64| usize::try_from(n).unwrap();
+        for round in 0..60 {
+            let top = t.0.join(round.to_string());
+            mount_tmpfs(&top, "size=16m,nr_inodes=1000,mode=755");
+            mount_tmpfs(&top.join("m"), "size=16m,nr_inodes=1000");
+            let mut w = World {
+                target: Target::open(&top, &[]).unwrap(),
+                later: Later::default(),
+                report: Report::default(),
+                files: BTreeMap::new(),
+            };
+            let volumes = ["", "m"].map(|at| Volume {
+                at: vec![at.into()],
+                ..Volume::new("tmpfs", 4096)
+            });
+            let mut room = crate::room::Room::new(volumes.into());
+            let dirs = ["", "m"].map(|d| File::open(top.join(d)).unwrap());
+            let free = || dirs.each_ref().map(|d| sys::free(d).unwrap());
+            let new = free();
+            let (mut files, mut first, mut told) = (0, 0, String::new());
+            for _ in 0..100 {
+                let parts = (0..=next(3)).map(|_| ["a", "b", "c", "m"][int(next(4))]);
+                let path = parts.collect::<Vec<_>>().join("/");
+                // As long as its number says.
+                let data = |file: u64| vec![1; int(file * 2741 % 9000)];
+                let old = first + next(files - first + 1);
+                let (kind, file, has_data) = match next(9) {
+                    0 | 1 => (Kind::Dir, None, false),
+                    2 => (Kind::Symlink { target: "a".into() }, None, false),
+                    3 => (Kind::Fifo, None, false),
+                    4..6 => (Kind::File, Some(files), false),
+                    // Of the last number there is no file yet.
+                    n => (Kind::HardLink { to: rel("x") }, Some(old), n == 8),
+                };
+                files += u64::from(kind == Kind::File || file == Some(files));
+                let own = data(file.unwrap_or(0));
+                let e = Entry {
+                    file,
+                    has_data,
+                    size: has_data.then_some(own.len() as u64),
+                    ..entry(&path, kind)
+                };
+                told = format!("{told}\n{path} {:?} {file:?} {has_data}", e.kind);
+                let fill = &mut |out: &mut dyn DataSink| {
+                    out.data(&own)?;
+                    Ok(DataEnd {
+                        bytes: own.len() as u64,
+                        ..DataEnd::default()
+                    })
+                };
+                let (later, report) = (&mut w.later, &mut w.report);
+                put(&mut w.target, &e, Holes::Unknown, fill, later, report).unwrap();
+                if e.kind == Kind::File {
+                    room.file(&e.path, file, Holes::Unknown, fill).unwrap();
+                } else {
+                    room.other(&e);
+                }
+                let now = free();
+                for (i, need) in room.needs().enumerate() {
+                    let made = (new[i].files - now[i].files, new[i].bytes - now[i].bytes);
+                    assert_eq!((need.files, need.least), made, "{round} {i}:{told}");
+                    assert_eq!(need.least_files, need.files);
+                }
+                if next(40) == 0 {
+                    w.later.links_mut().next_set();
+                    room.next_set();
+                    first = files;
+                }
+            }
+        }
     }
 
     #[test]
@@ -1968,7 +2200,7 @@ mod tests {
     }
 
     /// What a sink makes of PIECES (`Err`: a hole), and the 4 KiB blocks it
-    /// takes on the disk.
+    /// takes on the disk, which are as many as `room` counts without a disk.
     fn sunk(holes: Holes, pieces: &[Result<&[u8], u64>]) -> (Vec<u8>, u64, bool, bool) {
         use std::sync::atomic::{AtomicU32, Ordering};
         static N: AtomicU32 = AtomicU32::new(0);
@@ -1986,6 +2218,8 @@ mod tests {
         let m = f.metadata().unwrap();
         assert_eq!(m.len(), pos);
         let data = fs::read(t.0.join("f")).unwrap();
+        let counted = crate::room::tests::blocks(4096, holes, pieces);
+        assert_eq!(m.blocks() / 8, counted);
         (data, m.blocks() / 8, sparse, swap)
     }
 
@@ -2045,6 +2279,385 @@ mod tests {
         }
         let (got, blocks, ..) = sunk(Holes::AsGiven, &[Err(100_000)]);
         assert_eq!((got.len(), blocks), (100_000, 0));
+    }
+
+    /// What a sink writes and gives back, in its order: a file system that answers each
+    /// punch with SAYS.
+    struct Told {
+        all: RefCell<Calls>,
+        says: Option<i32>,
+    }
+
+    impl Out for Told {
+        fn write_all_at(&self, buf: &[u8], at: u64) -> io::Result<()> {
+            let all = &mut *self.all.borrow_mut();
+            all.push(("write", at, buf.len() as u64));
+            Ok(())
+        }
+        fn set_len(&self, len: u64) -> io::Result<()> {
+            self.all.borrow_mut().push(("length", len, 0));
+            Ok(())
+        }
+        fn block(&self) -> u64 {
+            4096
+        }
+        fn punch(&self, at: u64, len: u64) -> io::Result<()> {
+            self.all.borrow_mut().push(("punch", at, len));
+            self.says
+                .map_or(Ok(()), |e| Err(io::Error::from_raw_os_error(e)))
+        }
+    }
+
+    type Calls = Vec<(&'static str, u64, u64)>;
+
+    fn told(
+        holes: Holes,
+        says: Option<i32>,
+        pieces: &[Result<&[u8], u64>],
+    ) -> (Calls, Result<(), SinkError>) {
+        let all = RefCell::default();
+        let out = Told { all, says };
+        let mut s = FileSink::new(&out, holes);
+        let mut end = Ok(());
+        for p in pieces {
+            end = end.and_then(|()| match p {
+                Ok(b) => s.data(b),
+                Err(n) => s.hole(*n),
+            });
+        }
+        let end = end.and_then(|()| s.finish());
+        (out.all.into_inner(), end)
+    }
+
+    /// XFS gives a growing file more room than was asked for.
+    #[test]
+    fn what_was_passed_over_is_given_back_at_the_end() {
+        let one = vec![1; 65_536];
+        let zeros = vec![0; 65_536];
+        let (all, end) = told(
+            Holes::Had,
+            None,
+            &[Ok(&one), Ok(&zeros), Ok(&zeros), Ok(&one), Ok(&zeros)],
+        );
+        end.unwrap();
+        let want = [
+            ("write", 0, 65_536),
+            ("write", 196_608, 65_536),
+            ("length", 327_680, 0),
+            ("punch", 65_536, 131_072),
+            ("punch", 262_144, 65_536),
+        ];
+        assert_eq!(all, want);
+        // By the archive's own map too.
+        let (all, end) = told(Holes::AsGiven, None, &[Ok(&one), Err(8192), Ok(&zeros)]);
+        end.unwrap();
+        assert_eq!(all.last(), Some(&("punch", 65_536, 8192)));
+        // Nothing where nothing is a hole.
+        for (holes, pieces) in [
+            (Holes::AsGiven, [Ok(&one[..]), Ok(&zeros[..])]),
+            (Holes::Unknown, [Ok(&one[..]), Ok(&zeros[..])]),
+        ] {
+            let (all, end) = told(holes, None, &pieces);
+            end.unwrap();
+            assert!(all.iter().all(|a| a.0 == "write"), "{all:?}");
+        }
+    }
+
+    /// The punches of a file with PIECES, by the archive's own map.
+    fn given(pieces: &[Result<&[u8], u64>]) -> Vec<(u64, u64)> {
+        let (all, end) = told(Holes::AsGiven, None, pieces);
+        end.unwrap();
+        let all = all.into_iter().filter(|a| a.0 == "punch");
+        all.map(|a| (a.1, a.2)).collect()
+    }
+
+    /// `Told` has blocks of 4 KiB.
+    #[test]
+    fn only_whole_blocks_are_given_back() {
+        let one = [1; 100];
+        for (lead, hole, want) in [
+            (0, 4096, Some((0, 4096))),
+            (0, 4095, None),
+            (100, 8091, None),
+            (100, 8092, Some((4096, 4096))),
+            (100, 20_000, Some((4096, 12_288))),
+        ] {
+            let got = given(&[Ok(&one[..lead]), Err(hole), Ok(&one)]);
+            assert_eq!(got, Vec::from_iter(want), "{lead} {hole}");
+        }
+    }
+
+    /// Of the last block nothing but zeros is in the file, and it takes no room either.
+    #[test]
+    fn a_hole_at_the_end_is_given_back_with_the_block_it_ends_in() {
+        let one = [1; 100];
+        for (pieces, want) in [
+            (vec![Ok(&one[..]), Err(5000)], vec![(4096, 4096)]),
+            (vec![Ok(&one[..]), Err(8092)], vec![(4096, 4096)]),
+            (vec![Ok(&one[..]), Err(8093)], vec![(4096, 8192)]),
+            // It has something in it.
+            (vec![Ok(&one[..]), Err(3000)], vec![]),
+            (vec![Err(1)], vec![(0, 4096)]),
+            // Not the ones before.
+            (
+                vec![Err(5000), Ok(&one), Err(9000)],
+                vec![(0, 4096), (8192, 8192)],
+            ),
+        ] {
+            let got = given(&pieces);
+            assert_eq!(got, want, "{pieces:?}");
+        }
+        // As far as a file can go.
+        let most = i64::MAX.unsigned_abs();
+        assert_eq!(given(&[Err(most)]), [(0, most)]);
+    }
+
+    /// More zeros at the start than can be remembered one by one, then the end.
+    #[test]
+    fn the_last_hole_stays_the_last() {
+        let mut two = vec![0; 8192];
+        two[0] = 1;
+        let half = usize::try_from(MONDO_BIG).unwrap() / two.len();
+        let mut pieces = vec![Ok(&two[..]); half + 1];
+        let tail = [vec![1; 4096], vec![0; 8192]].concat();
+        pieces.push(Ok(&tail));
+        let (all, end) = told(Holes::Unknown, None, &pieces);
+        end.unwrap();
+        let length = all.iter().position(|a| a.0 == "length").unwrap();
+        assert!(all[length..].iter().skip(1).all(|a| a.0 == "punch"));
+        let size = all[length].1;
+        assert_eq!(all.last(), Some(&("punch", size - 8192, 8192)));
+        assert_eq!(all.iter().filter(|a| a.0 == "punch").count(), half + 2);
+    }
+
+    /// A set's file is known to have had holes only once it is past Mondo's limit.
+    #[test]
+    fn the_first_zeros_of_a_long_file_are_given_back_too() {
+        let zeros = vec![0; 32 << 20];
+        let one = [1; 4096];
+        let pieces = [Ok(&one[..]), Ok(&zeros[..]), Ok(&one[..]), Ok(&zeros[..])];
+        let (all, end) = told(Holes::Unknown, None, &pieces);
+        end.unwrap();
+        let n = 32 << 20;
+        let given = all.iter().filter(|a| a.0 == "punch");
+        let mut given: Vec<_> = given.map(|a| (a.1, a.2)).collect();
+        given.sort_unstable();
+        assert_eq!(given.iter().map(|g| g.1).sum::<u64>(), 2 * n);
+        assert_eq!((given[0], given[1].0), ((4096, n), n + 8192));
+    }
+
+    /// Not one more than fit in `PUNCHES`, and each once and never where data are.
+    #[test]
+    fn many_holes_are_given_back_as_they_come() {
+        let mut two = vec![0; 8192];
+        two[0] = 1;
+        let n = PUNCHES * 2 + 5;
+        let pieces = vec![Ok(&two[..]); n];
+        let (all, end) = told(Holes::Had, None, &pieces);
+        end.unwrap();
+        let given: Vec<_> = all.iter().filter(|a| a.0 == "punch").collect();
+        assert_eq!(given.len(), n);
+        for (i, g) in given.iter().enumerate() {
+            assert_eq!((g.1, g.2), (i as u64 * 8192 + 4096, 4096));
+        }
+        // Something was written behind each that is given back before the end.
+        let end = all.iter().position(|a| a.0 == "length").unwrap();
+        let mut written = 0;
+        for a in &all[..end] {
+            match a.0 {
+                "write" => written = a.1 + a.2,
+                _ => assert!(a.1 + a.2 <= written, "{a:?}"),
+            }
+        }
+        assert!(all[..end].iter().any(|a| a.0 == "punch"));
+    }
+
+    /// Skipped, with a word, where the directory for temporary files is on a file system
+    /// without holes.
+    #[test]
+    fn a_range_of_a_file_becomes_a_hole() {
+        let path = std::env::temp_dir().join(format!("bko-mondo-punch-{}", std::process::id()));
+        let mut f = File::options();
+        let f = f.read(true).write(true).create_new(true).open(&path);
+        fs::remove_file(&path).unwrap();
+        let f = f.unwrap();
+        FileExt::write_all_at(&f, &vec![7; 1 << 20], 0).unwrap();
+        let before = sys::data_bytes(&f).unwrap();
+        match Out::punch(&f, 1 << 18, 1 << 19) {
+            Err(e) if e.raw_os_error() == Some(sys::EOPNOTSUPP) => {
+                eprintln!("skipped: no holes on {}", path.display());
+                return;
+            }
+            r => r.unwrap(),
+        }
+        assert_eq!(sys::data_bytes(&f).unwrap(), before - (1 << 19));
+        assert_eq!(f.metadata().unwrap().len(), 1 << 20);
+        let mut got = vec![1; 1 << 20];
+        FileExt::read_exact_at(&f, &mut got, 0).unwrap();
+        let zero = |i: usize| ((1 << 18)..(1 << 18) + (1 << 19)).contains(&i);
+        assert!((0..got.len()).all(|i| got[i] == if zero(i) { 0 } else { 7 }));
+    }
+
+    #[test]
+    fn without_holes_the_file_is_as_good() {
+        let one = vec![1; 65_536];
+        let zeros = vec![0; 65_536];
+        let pieces = [Ok(&one[..]), Ok(&zeros[..]), Ok(&one[..]), Ok(&zeros[..])];
+        for says in [sys::EOPNOTSUPP, sys::ENOSYS, sys::ENOSPC] {
+            let (all, end) = told(Holes::Had, Some(says), &pieces);
+            assert!(end.is_ok(), "{says}");
+            // It is asked once.
+            assert_eq!(all.iter().filter(|a| a.0 == "punch").count(), 1);
+        }
+        let (_, end) = told(Holes::Had, Some(sys::EIO), &pieces);
+        assert!(matches!(end, Err(SinkError::Stop(_))), "{end:?}");
+    }
+
+    /// The files of `on_a_real_file_system`: a name, what is known of its holes, and its
+    /// pieces of 4 KiB, `0` for zeros and `1` for data, each so many times.
+    type Runs = &'static [(u8, usize)];
+    const REAL: [(&str, Holes, Runs); 9] = [
+        // rpmdb.sqlite of rocky10-old: 74.5 MiB with a hole of 4 KiB.
+        ("rpmdb", Holes::Had, &[(1, 9000), (0, 1), (1, 10_078)]),
+        ("ends-in-a-hole", Holes::Had, &[(1, 5000), (0, 3000)]),
+        ("starts-with-one", Holes::Had, &[(0, 3000), (1, 5000)]),
+        ("holes-only", Holes::Had, &[(0, 5000)]),
+        ("many", Holes::Had, &[(9, 6000)]),
+        (
+            "afio-long",
+            Holes::Unknown,
+            &[(1, 100), (0, 9000), (1, 9000)],
+        ),
+        // These two keep their room.
+        ("afio-short", Holes::Unknown, &[(1, 100), (0, 9000)]),
+        ("zeros-on-purpose", Holes::AsGiven, &[(1, 100), (0, 20_000)]),
+        ("swap", Holes::Had, &[(0, 20_000)]),
+    ];
+
+    /// Files as star has them: bytes of data and of a hole by turns.  Their ends are within
+    /// a block.
+    const STARS: [(&str, &[usize]); 5] = [
+        ("star-tail", &[5 << 20, 1_234_567]),
+        ("star-small", &[100, 70_001]),
+        ("star-two", &[10_000, 1 << 20, 10_000, 3_000_001]),
+        ("star-short", &[9000, 100]),
+        ("star-data-last", &[10_000, 3_000_001, 5000]),
+    ];
+
+    /// The files of `STARS` in DIR have no more room than the blocks with data in them.
+    fn stars_on(dir: &Path) {
+        let all: Vec<u8> = (1..=255).cycle().take(5 << 20).collect();
+        for (name, runs) in STARS {
+            let turns = runs.iter().enumerate();
+            let pieces: Vec<_> = turns
+                .map(|(i, &n)| {
+                    if i % 2 == 0 {
+                        Ok(&all[..n])
+                    } else {
+                        Err(n as u64)
+                    }
+                })
+                .collect();
+            let f = File::create_new(dir.join(name)).unwrap();
+            let mut s = FileSink::new(&f, Holes::AsGiven);
+            let mut want = Vec::new();
+            for p in &pieces {
+                match p {
+                    Ok(b) => {
+                        s.data(b).unwrap();
+                        want.extend_from_slice(b);
+                    }
+                    Err(n) => {
+                        s.hole(*n).unwrap();
+                        want.resize(want.len() + usize::try_from(*n).unwrap(), 0);
+                    }
+                }
+            }
+            s.finish().unwrap();
+            f.sync_all().unwrap();
+            drop(f);
+            let f = File::open(dir.join(name)).unwrap();
+            assert!(fs::read(dir.join(name)).unwrap() == want, "{name}");
+            let size = sys::block_size(&f).unwrap();
+            let counted = crate::room::tests::blocks(size, Holes::AsGiven, &pieces) * size;
+            let has = f.metadata().unwrap().blocks() * 512;
+            eprintln!(
+                "{name}: {} bytes, {counted} with data, {has} in all",
+                want.len()
+            );
+            let map = match sys::fs_type(&f).unwrap() {
+                0xef53 => counted / (size / 4) + 4 * size,
+                _ => 0,
+            };
+            assert!((counted..=counted + map).contains(&has), "{name}: {has}");
+        }
+    }
+
+    /// On the empty file system mounted at `BKO_MONDO_HOLES_DIR`, once each on XFS, ext4,
+    /// ext3, ext2 and btrfs with blocks of 4 KiB, and on XFS and ext4 with 1 KiB.  What it
+    /// expects of the file system's own blocks holds there only: not on ext2 with 1 KiB,
+    /// nor with clusters (`bigalloc`, FAT) or larger blocks, where all this is right and it
+    /// fails.  Its files stay there, for a look with `filefrag -v`.
+    #[test]
+    #[ignore = "needs a directory on a file system of its own"]
+    fn on_a_real_file_system() {
+        let dir = std::env::var_os("BKO_MONDO_HOLES_DIR").expect("BKO_MONDO_HOLES_DIR");
+        let dir = Path::new(&dir);
+        let mut files = Vec::new();
+        for (name, holes, runs) in REAL {
+            let f = File::create_new(dir.join(name)).unwrap();
+            let mut s = FileSink::new(&f, holes);
+            let mut sum = Md5::new();
+            let mut full = 0;
+            let mut at = 0_usize;
+            let mut block = vec![0; 4096];
+            for &(what, n) in runs {
+                for i in 0..n {
+                    // 9: every other one is zeros.
+                    let data = what == 1 || what == 9 && i % 2 == 0;
+                    block.fill(0);
+                    if data {
+                        block[at % 4096] = u8::try_from(at % 255).unwrap() + 1;
+                    }
+                    if name == "swap" && at == 0 {
+                        block[4086..].copy_from_slice(b"SWAPSPACE2");
+                    }
+                    full += u64::from(data);
+                    at += 1;
+                    sum.update(&block);
+                    s.data(&block).unwrap();
+                }
+            }
+            s.finish().unwrap();
+            if holes == Holes::AsGiven || matches!(name, "swap" | "afio-short") {
+                full = at as u64;
+            }
+            f.sync_all().unwrap();
+            drop(f);
+            files.push((name, at as u64, full, sum.finish()));
+        }
+        for (name, blocks, full, want) in files {
+            let f = File::open(dir.join(name)).unwrap();
+            let m = f.metadata().unwrap();
+            let mut sum = Md5::new();
+            let data = fs::read(dir.join(name)).unwrap();
+            sum.update(&data);
+            assert!(sum.finish() == want, "{name}: the contents");
+            assert_eq!(m.len(), blocks * 4096, "{name}");
+            let (has, map) = (sys::data_bytes(&f).unwrap() / 4096, m.blocks() / 8);
+            eprintln!("{name}: {blocks} blocks, {full} with data; {has} of them, {map} in all");
+            assert_eq!(has, full, "{name}");
+            // The file system's own come on top: on ext2 its map, elsewhere those for the
+            // many pieces of one file.
+            let ext = sys::fs_type(&f).unwrap() == 0xef53;
+            let own = match name {
+                "many" => 40,
+                _ if ext => blocks / 1000 + 2,
+                _ => 0,
+            };
+            assert!((full..=full + own).contains(&map), "{name}: {map}");
+        }
+        stars_on(dir);
     }
 
     #[test]

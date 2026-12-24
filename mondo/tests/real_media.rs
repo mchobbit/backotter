@@ -18,7 +18,12 @@ fn a_real_backup_reads_whole() {
     let tools = Tools::find(&TOOL_DIRS.map(Path::new));
     let media = Media::open(&dirs, &tools).unwrap();
     println!("{:?}, serial {:?}", media.records, media.serial);
-    let r = check::run(&media, &tools, &mut Progress::new("check", media.total()));
+    let r = check::run(
+        &media,
+        &tools,
+        &mut Progress::new("check", media.total()),
+        None,
+    );
     println!("{:?}", r.counts);
     for i in r.incomplete_list().items() {
         println!("incomplete: {i:?}");

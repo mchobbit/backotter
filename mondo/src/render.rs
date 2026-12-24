@@ -3,9 +3,11 @@
 use crate::entry::{self, show};
 use crate::json::{Obj, Value};
 use crate::layout::Stop;
+use crate::layout::room::{Fill, WHY};
 use crate::layout::show::afterwards;
 use crate::media::Media;
 use crate::report::{EXIT_INCOMPLETE, Item, List, Report};
+use crate::room::Fits;
 use std::fmt::Write as _;
 use std::io::{self, Write};
 use std::os::unix::ffi::OsStrExt as _;
@@ -29,6 +31,8 @@ pub struct Run<'a> {
     /// What of an accepted layout has to be looked at in the restored system:
     /// `None` without a layout, and where nothing was restored.
     pub look_at: Option<&'a [Value]>,
+    /// How full the files make a layout's file systems: `None` without one.
+    pub room: Option<&'a [Fill]>,
 }
 
 /// Every path and its reason, one a line, then the counts, then one line
@@ -83,6 +87,24 @@ pub fn text(run: &Run<'_>, out: &mut dyn Write) -> io::Result<()> {
         };
         writeln!(out, "\n{what}: {}", all.join(", "))?;
     }
+    if let Some(all) = run.room {
+        writeln!(out, "\nRoom for the files:")?;
+        for f in all {
+            writeln!(out, "  {}", f.text())?;
+        }
+        let short: Vec<&Fill> = all.iter().filter(|f| f.fits() != Fits::Yes).collect();
+        if !short.is_empty() {
+            writeln!(
+                out,
+                "  That can be more than on the old machine, since {WHY}."
+            )?;
+        }
+        for f in short {
+            if let Some(remedy) = f.remedy() {
+                writeln!(out, "  What to do: {remedy}.")?;
+            }
+        }
+    }
     if let Some(points) = run.look_at.filter(|p| !p.is_empty()) {
         writeln!(out, "\nCheck these now:")?;
         afterwards(points, out)?;
@@ -91,7 +113,6 @@ pub fn text(run: &Run<'_>, out: &mut dyn Write) -> io::Result<()> {
 }
 
 fn verdict(run: &Run<'_>) -> String {
-    let check = run.command == "check";
     if let Some(why) = run.stopped {
         return format!(
             "Stopped: {}.  The rest wasn't tried, and the target can't be used as it is: make \
@@ -99,20 +120,48 @@ fn verdict(run: &Run<'_>) -> String {
             plain(why)
         );
     }
-    let ok = run.exit != EXIT_INCOMPLETE;
-    match (run.dry_run, check, ok) {
-        (true, _, true) => "Dry run: nothing was written.  The restore could start.",
-        (true, _, false) => {
+    if run.command == "check" {
+        return checked(run);
+    }
+    match (run.dry_run, run.exit != EXIT_INCOMPLETE) {
+        (true, true) => "Dry run: nothing was written.  The restore could start.",
+        (true, false) => {
             "Dry run: nothing was written.  The restore could start, but the backup isn't whole."
         }
-        (_, true, true) => "No damage found in the backup.",
-        (_, true, false) => "Something is damaged or missing in the backup: see above.",
-        (_, false, true) => "Everything in the backup was restored.",
-        (_, false, false) => {
+        (false, true) => "Everything in the backup was restored.",
+        (false, false) => {
             "Finished, but the restore is incomplete: not everything is as in the backup, see above."
         }
     }
     .into()
+}
+
+/// What `check` found.  With a layout a line for each of its two questions: they have
+/// nothing to do with each other, and most backups lack something.
+fn checked(run: &Run<'_>) -> String {
+    let whole = run.report.exit() != EXIT_INCOMPLETE;
+    let Some(all) = run.room else {
+        return if whole {
+            "No damage found in the backup."
+        } else {
+            "Something is damaged or missing in the backup: see above."
+        }
+        .into();
+    };
+    let backup = if whole {
+        "no damage found"
+    } else {
+        "something is damaged or missing: see above"
+    };
+    let has = |fits| all.iter().any(|f| f.fits() == fits);
+    let room = if has(Fits::No) {
+        "the files DON'T FIT on the layout's file systems.  What to do is above"
+    } else if has(Fits::Unsure) {
+        "it ISN'T CERTAIN that the files fit on the layout's file systems.  What to do is above"
+    } else {
+        "the files fit on the layout's file systems"
+    };
+    format!("Backup: {backup}.\nRoom: {room}.")
 }
 
 fn count(n: u64, one: &str, many: &str) -> String {
@@ -203,6 +252,9 @@ pub fn json(run: &Run<'_>) -> Value {
         .set("bytes", c.bytes)
         .set("no_checksum", c.unsummed)
         .set("no_checksum_bytes", c.unsummed_bytes);
+    let room = run
+        .room
+        .map(|r| r.iter().map(Fill::json).collect::<Vec<_>>());
     let target = run.target.map(|t| t.to_string_lossy().into_owned());
     head(&format!("bko-mondo-{}", run.command), run.exit)
         .set("dry_run", run.dry_run)
@@ -213,6 +265,7 @@ pub fn json(run: &Run<'_>) -> Value {
         .set("incomplete", items(run.report.incomplete_list()))
         .set("notes", items(run.report.note_list()))
         .set("check_now", run.look_at.map(<[Value]>::to_vec))
+        .set("room", room)
         .build()
 }
 
@@ -293,8 +346,10 @@ pub(crate) fn rfc3339(secs: u64) -> String {
 #[cfg(test)]
 pub(crate) mod tests {
     use super::*;
+    use crate::layout::room::Place;
     use crate::media::Records;
-    use crate::report::{Code, EXIT_FAILED, EXIT_OK, Refusal};
+    use crate::report::{Code, EXIT_FAILED, EXIT_NO_ROOM, EXIT_OK, Refusal};
+    use crate::room::{Holds, Need, Volume};
     use std::collections::BTreeMap;
 
     pub(crate) fn no_media() -> Media {
@@ -305,6 +360,7 @@ pub(crate) mod tests {
             sets: Vec::new(),
             bigs: Vec::new(),
             missing_bigs: Vec::new(),
+            short_lists: false,
             big_xattrs: None,
             big_acls: None,
             log: None,
@@ -323,6 +379,93 @@ pub(crate) mod tests {
             stopped: None,
             exit,
             look_at: None,
+            room: None,
+        }
+    }
+
+    /// A file system, and files that take so many percent of it.
+    pub(crate) fn fill(percent: u64) -> Fill {
+        Fill {
+            place: Place {
+                at: "/".into(),
+                also: Vec::new(),
+                called: "ext4 on vda1".into(),
+                volume: Volume {
+                    at: vec![Vec::new()],
+                    ..Volume::new("ext4", 1)
+                },
+                holds: Holds {
+                    bytes: 10_000,
+                    most: 10_000,
+                    files: 100,
+                    most_files: 100,
+                },
+                used: None,
+                fit: Some("vda=fill".into()),
+            },
+            need: Need {
+                likely: percent * 100,
+                least: percent * 100,
+                most: percent * 100,
+                files: 100,
+                least_files: 100,
+            },
+        }
+    }
+
+    #[test]
+    fn the_end_says_whether_the_files_fit() {
+        let (media, good) = (no_media(), Report::default());
+        let mut bad = Report::default();
+        bad.incomplete(Item::general(Code::SetDamaged, "x"));
+        let (yes, unsure, no) = (fill(97), fill(98), fill(101));
+        let whole = "Backup: no damage found.";
+        let broken = "Backup: something is damaged or missing: see above.";
+        let fit = "Room: the files fit on the layout's file systems.";
+        let perhaps = "Room: it ISN'T CERTAIN that the files fit on the layout's file systems.  \
+                       What to do is above.";
+        let not = "Room: the files DON'T FIT on the layout's file systems.  What to do is above.";
+        for (report, fills, want) in [
+            (&good, None, ["", "No damage found in the backup."]),
+            (&good, Some(vec![yes.clone()]), [whole, fit]),
+            (
+                &good,
+                Some(vec![yes.clone(), unsure.clone()]),
+                [whole, perhaps],
+            ),
+            (&good, Some(vec![unsure, no.clone()]), [whole, not]),
+            (
+                &bad,
+                None,
+                [
+                    "",
+                    "Something is damaged or missing in the backup: see above.",
+                ],
+            ),
+            (&bad, Some(vec![yes]), [broken, fit]),
+            (&bad, Some(vec![no]), [broken, not]),
+        ] {
+            let fits = fills.iter().flatten().all(|f| f.fits() == Fits::Yes);
+            let run = Run {
+                command: "check",
+                target: None,
+                room: fills.as_deref(),
+                ..sample(
+                    &media,
+                    report,
+                    if fits { report.exit() } else { EXIT_NO_ROOM },
+                )
+            };
+            let mut out = Vec::new();
+            text(&run, &mut out).unwrap();
+            let out = String::from_utf8(out).unwrap();
+            let all: Vec<&str> = out.lines().collect();
+            assert_eq!(all[all.len() - 2..], want);
+            assert_eq!(out.contains("What to do: "), !fits, "{out}");
+            assert_eq!(out.contains("Room for the files:"), fills.is_some());
+            let doc = json(&run);
+            let room = doc.get("room").unwrap();
+            assert_eq!(room.as_array().map(Vec::len), fills.map(|f| f.len()));
         }
     }
 

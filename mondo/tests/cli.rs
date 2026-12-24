@@ -646,12 +646,46 @@ fn a_full_target_stops_the_run_and_says_where() {
     let Some(tmp) = as_root("a_full_target_stops_the_run_and_says_where") else {
         return;
     };
-    let b = Backup::new(tmp.join("m"), 1, 1, &["/big"], false);
+    let b = Backup::new(tmp.join("m"), 1, 2, &["/big"], false);
     b.put(1, "0.afio.gz", fixture("afio/tree.afio.gz"));
     b.put(1, "filelist.0", tree_list());
+    let long = member(9, 0o120_777, "long", &[b'a'; 300]);
+    b.put(1, "1.afio.gz", archive(&[long]));
+    b.put(1, "filelist.1", "/long\n");
     b.big(0, "/big", &[&vec![7; 3 << 20]]);
+    // How many inodes and bytes are in use.
+    let used = |at: &Path| {
+        let out = run(
+            Command::new("stat")
+                .args(["-f", "-c", "%c %d %b %f %S"])
+                .arg(at),
+            b"",
+        );
+        let out = String::from_utf8(out).unwrap();
+        let n = |s: &str| s.parse::<u64>().unwrap();
+        let [inodes, no_inodes, blocks, free, size] =
+            out.split_whitespace().map(n).collect::<Vec<_>>()[..]
+        else {
+            panic!("{out}")
+        };
+        (inodes - no_inodes, (blocks - free) * size, size)
+    };
+    let whole = tmp.join("whole");
+    mount(&whole, "size=16m,mode=755");
+    assert_eq!(b.unpack(&whole).0.exit, 0);
+    let (inodes, bytes, block) = used(&whole);
+
+    // That it can't make as many files is known before: each name of a link counts.
+    let few = tmp.join("few");
+    mount(&few, &format!("size=16m,mode=755,nr_inodes={}", inodes - 1));
+    let (ran, doc) = b.unpack(&few);
+    assert_eq!((ran.exit, doc.get_str("code")), (3, Some("no_room")));
+    assert_eq!(used(&few).0, 1);
+
+    // Where a long link's target lies is each file system's own affair.  Here it takes the
+    // block that the last file needs.
     let t = tmp.join("t");
-    mount(&t, "size=1m,mode=755");
+    mount(&t, &format!("size={},mode=755", bytes - block));
     let (ran, doc) = b.unpack(&t);
     assert_eq!(ran.exit, 1);
     let why = doc.get_str("stopped").unwrap();
@@ -661,7 +695,127 @@ fn a_full_target_stops_the_run_and_says_where() {
         "{}",
         ran.err
     );
-    assert_eq!(doc.u64_at(&["counts", "sets"]), Some(1));
+    assert_eq!(doc.u64_at(&["counts", "sets"]), Some(2));
+}
+
+/// One file with a name in each of two sets, which comes back as two files.
+fn split_link(top: PathBuf) -> Backup {
+    let b = Backup::new(top, 1, 2, &[], false);
+    let data = vec![7; 600 << 10];
+    for (n, name) in ["a", "b"].into_iter().enumerate() {
+        let set = [member(5, 0o100_644, name, &data)];
+        b.put(1, &format!("{n}.afio.gz"), archive(&set));
+        b.put(1, &format!("filelist.{n}"), format!("/{name}\n"));
+    }
+    b
+}
+
+#[test]
+fn what_does_not_fit_is_refused_before_the_first_file() {
+    let Some(tmp) = as_root("what_does_not_fit_is_refused_before_the_first_file") else {
+        return;
+    };
+    let b = split_link(tmp.join("m"));
+    let t = tmp.join("t");
+    // The file would fit once.
+    mount(&t, "size=1m,mode=755");
+    for more in [&[][..], &["--dry-run"]] {
+        let args = [&["--json", "--target", arg(&t)][..], more].concat();
+        let ran = b.mondo("unpack", &args);
+        let doc = ran.json();
+        assert_eq!((ran.exit, doc.get_str("code")), (3, Some("no_room")));
+        assert_eq!(fs::read_dir(&t).unwrap().count(), 0);
+        let text = doc.get_str("text").unwrap();
+        for part in [
+            "the files don't fit on / (tmpfs): they take about 1.2 MiB (1228800 bytes), and 1 MiB \
+             (1048576 bytes) are free.",
+            "one file for each of Mondo's sets that has a name of it",
+            "restore into a larger one",
+            "Nothing was unpacked",
+        ] {
+            assert!(text.contains(part), "{text}");
+        }
+        assert!(ran.err.contains("bko-mondo: the files don't fit on / "));
+        assert!(
+            ran.err.contains("before anything is written"),
+            "{}",
+            ran.err
+        );
+    }
+    // With very little to spare it is tried, and said.
+    let close = tmp.join("close");
+    mount(&close, "size=1216k,mode=755");
+    let ran = b.mondo("unpack", &["--json", "--dry-run", "--target", arg(&close)]);
+    assert_eq!(ran.exit, 0, "{}", ran.err);
+    let notes = items(&ran.json(), "notes");
+    assert!(notes.contains(&("little_room".into(), None)), "{notes:?}");
+    let (ran, doc) = b.unpack(&close);
+    assert_eq!(ran.exit, 0, "{}", ran.err);
+    let said = "the files may not fit on / (tmpfs): they take about 1.2 MiB (1228800 bytes), and";
+    assert!(ran.err.contains(said), "{}", ran.err);
+    // It is over, and did fit.
+    let notes = items(&doc, "notes");
+    assert!(!notes.contains(&("little_room".into(), None)), "{notes:?}");
+    assert_eq!(fs::read(close.join("b")).unwrap().len(), 600 << 10);
+    // Enough: only the count, and nothing to say.
+    let enough = tmp.join("enough");
+    mount(&enough, "size=2m,mode=755");
+    let (ran, _) = b.unpack(&enough);
+    assert!(ran.exit == 0 && !ran.err.contains("may not fit on"));
+    // Far more than the sets can hold: nothing is counted first.
+    let large = tmp.join("large");
+    mount(&large, "size=64m,mode=755");
+    let (ran, _) = b.unpack(&large);
+    assert!(ran.exit == 0 && !ran.err.contains("ounting"), "{}", ran.err);
+}
+
+/// Of two file systems the one that is too small is named, and the other's room
+/// doesn't help.
+#[test]
+fn each_file_system_has_room_of_its_own() {
+    let Some(tmp) = as_root("each_file_system_has_room_of_its_own") else {
+        return;
+    };
+    let b = Backup::new(tmp.join("m"), 1, 1, &["/srv/big"], false);
+    b.put(1, "0.afio.gz", archive(&[member(5, 0o100_644, "a", b"x")]));
+    b.put(1, "filelist.0", "/a\n");
+    b.big(0, "/srv/big", &[&vec![7; 3 << 20]]);
+    let t = tmp.join("t");
+    mount(&t, "size=64m,mode=755");
+    mount(&t.join("srv"), "size=1m,mode=755");
+    let (ran, doc) = b.unpack(&t);
+    assert_eq!((ran.exit, doc.get_str("code")), (3, Some("no_room")));
+    let text = doc.get_str("text").unwrap();
+    let start = "the files don't fit on /srv (tmpfs): they take about 3 MiB (3145728 bytes)";
+    assert!(text.starts_with(start), "{text}");
+    assert!(!t.join("a").exists());
+}
+
+/// Most sets hold about 20 MiB, but those of `/boot` more: its kernels and their
+/// initramfs are large.  How long the set is on the medium says so.
+#[test]
+fn a_set_that_holds_more_than_most_is_counted() {
+    let Some(tmp) = as_root("a_set_that_holds_more_than_most_is_counted") else {
+        return;
+    };
+    let b = Backup::new(tmp.join("m"), 1, 1, &[], false);
+    let data = vec![7; 30 << 20];
+    let all = [
+        member(5, 0o100_644, "a", &data),
+        member(6, 0o040_755, "d", b""),
+        member(7, 0o120_777, "l", &[b'x'; 60]),
+    ];
+    b.put(1, "0.afio.", archive(&all));
+    b.put(1, "filelist.0", "/a\n/d\n/l\n");
+    let t = tmp.join("t");
+    mount(&t, "size=26m,mode=755");
+    let (ran, doc) = b.unpack(&t);
+    let refused = (3, Some("no_room"));
+    assert_eq!((ran.exit, doc.get_str("code")), refused, "{}", ran.err);
+    assert!(!t.join("a").exists());
+    // A directory and a long symbolic link have a block each.
+    let bytes = format!("({} bytes), and", (30 << 20) + 2 * 4096);
+    assert!(doc.get_str("text").unwrap().contains(&bytes), "{}", ran.err);
 }
 
 /// What a tree holds, by path, and which names are one file.  Without
@@ -1732,6 +1886,79 @@ fn each_real_backup_goes_through_all_three_forms() {
     }
 }
 
+/// The real records and one made up big file: whether that fits on /boot.
+#[test]
+fn check_says_whether_the_files_fit_on_a_layouts_file_systems() {
+    let tmp = Tmp::new("layout-room");
+    let b = real_backup(tmp.join("m"), "deb");
+    b.big(0, "/boot/big", &[&vec![7; 9 << 20]]);
+    // Else nobody could give it a smaller /boot.
+    let log = String::from_utf8(fixture("layout/deb/log")).unwrap();
+    let used = "  93608    804940  11%";
+    assert!(log.contains(used));
+    b.put(
+        1,
+        "0.mondoarchive.log",
+        log.replace(used, " 3608 894940 1%"),
+    );
+    // It needn't be accepted for this.
+    let made = |name: &str, more: &[&str]| {
+        let file = tmp.join(name);
+        let ran = b.mondo("layout", &[&["--output", arg(&file)], more].concat());
+        assert_eq!(ran.exit, 4, "{}{}", ran.out, ran.err);
+        file
+    };
+    let file = made("deb.json", &[]);
+    let ran = b.mondo("check", &["--layout", arg(&file)]);
+    let room = "\nRoom for the files:\n  \
+                / (ext4 on vda3): the files take about 68 KiB, and it holds 12.8 GiB: they fit\n  \
+                /boot (ext4 on vda1): the files take about 9 MiB, and it holds 926.3 MiB: they \
+                fit\n\n";
+    assert!(ran.out.contains(room), "{}", ran.out);
+    let missing = "\n\nBackup: something is damaged or missing: see above.\nRoom: ";
+    let end = format!("{missing}the files fit on the layout's file systems.\n");
+    assert!(ran.out.ends_with(&end), "{}", ran.out);
+    assert_eq!(ran.exit, 4);
+    let doc = |b: &Backup, more: &[&str]| b.mondo("check", &[&["--json"], more].concat()).json();
+    let of = |doc: &Value| -> Vec<(String, String)> {
+        let get = |r: &Value, k| r.get_str(k).unwrap().to_string();
+        let all = doc.arr_at(&["room"]).iter();
+        all.map(|r| (get(r, "mounted_at"), get(r, "fits")))
+            .collect()
+    };
+    let want = |boot: &str| [("/".into(), "yes".into()), ("/boot".into(), boot.into())];
+    let got = doc(&b, &["--layout", arg(&file)]);
+    assert_eq!(of(&got), want("yes"));
+    // Without a layout there is nothing to compare with.
+    assert!(doc(&b, &[]).get("room").unwrap().is_null());
+
+    // By the user's answer /boot is too small.
+    let small = made("small.json", &["--set", "vda1.sectors=16384"]);
+    let ran = b.mondo("check", &["--layout", arg(&small)]);
+    // Something is missing too, as nearly always, but this comes first.
+    assert_eq!(ran.exit, 7);
+    let room = "\n  /boot (ext4 on vda1): the files take about 9 MiB, and it holds 5.3 MiB: they \
+                don't fit\n  \
+                That can be more than on the old machine, since a file with several names (hard \
+                links) comes back as one file for each of Mondo's sets that has a name of it.\n  \
+                What to do: a larger disk alone doesn't help /boot: ";
+    assert!(ran.out.contains(room), "{}", ran.out);
+    let missing = "\n\nBackup: something is damaged or missing: see above.\nRoom: ";
+    let end = format!(
+        "{missing}the files DON'T FIT on the layout's file systems.  What to do is above.\n"
+    );
+    assert!(ran.out.ends_with(&end), "{}", ran.out);
+    let got = doc(&b, &["--layout", arg(&small)]);
+    assert_eq!(got.get_u64("exit"), Some(7));
+    assert_eq!(of(&got), want("no"));
+
+    // A layout of another backup says nothing of this one.
+    let other = real_backup(tmp.join("n"), "ubuefi");
+    let got = doc(&other, &["--layout", arg(&file)]);
+    assert_eq!(got.get_u64("exit"), Some(3));
+    assert_eq!(got.get_str("code"), Some("layout_other_backup"));
+}
+
 /// What every refusal ends with: `the_way_on_of_a_refusal_leads_somewhere`.
 const WAY_ON: &str = ".  The files in the backup can still be restored: mount an empty file system, \
                       and give its mount point to `bko-mondo unpack --target DIR`";
@@ -1920,6 +2147,48 @@ fn an_answer_is_kept_and_an_edit_needs_a_new_yes() {
         (ran.exit, ran.json().get_str("code")),
         (3, Some("layout_bad"))
     );
+}
+
+/// A backup without os-release is asked for its system, and takes only a true
+/// answer; the restored system is then what the user has accepted.
+#[test]
+fn a_system_without_a_name_is_named_by_the_user() {
+    let tmp = Tmp::new("layout-os");
+    let b = real_backup(tmp.join("m"), "deb");
+    let list = b.dir(1).join("archives/filelist.0");
+    let text = fs::read_to_string(&list).unwrap();
+    let kept = text.split_inclusive('\n');
+    let kept: String = kept.filter(|l| !l.contains("os-release")).collect();
+    fs::write(&list, kept).unwrap();
+    let file = tmp.join("a.json");
+    let make = |set: &str| b.mondo("layout", &["--json", "--set", set, "--output", arg(&file)]);
+
+    let ran = b.mondo("layout", &[]);
+    assert_eq!(ran.exit, 3, "{}", ran.out);
+    let way = "it looks like Debian 12: if that is so, give --set os=debian:12.  ";
+    // The text is broken into lines, or not.
+    let err = ran.err.split_whitespace().collect::<Vec<_>>().join(" ");
+    assert!(err.contains(way.trim()), "{err}");
+    let ran = make("os=rocky:10");
+    assert_eq!(ran.exit, 2, "{}", ran.err);
+    assert_eq!(make("os=debian:11").exit, 2);
+    assert!(!file.exists());
+
+    let ran = make("os=debian:12");
+    assert_eq!(ran.exit, 4, "{}", ran.err);
+    let ran = b.mondo("layout", &["--json", "--check", arg(&file)]);
+    assert_eq!(ran.exit, 4, "{}", ran.err);
+    let doc = ran.json();
+    assert_eq!(doc.arr_at(&["edits"]).len(), 0);
+    let token = doc.get_str("token").unwrap().to_string();
+    let ran = b.mondo("layout", &["--accept", arg(&file), "--hash", &token]);
+    assert_eq!(ran.exit, 0, "{}", ran.err);
+    // An edit can't put in what the answers don't give.
+    let text = fs::read_to_string(&file).unwrap();
+    assert!(text.contains("\"os=debian:12\""));
+    fs::write(&file, text.replace("\"os=debian:12\"", "\"os=debian:11\"")).unwrap();
+    let ran = b.mondo("layout", &["--json", "--check", arg(&file)]);
+    assert_eq!(ran.exit, 3, "{}", ran.out);
 }
 
 /// `bko-mondo ARGS` on a terminal of its own (`script`), with ANSWER typed

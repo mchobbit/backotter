@@ -7,7 +7,7 @@ use super::make::{Words, Work, efi_dir};
 use super::names::DPKG;
 use super::refs::Refs;
 use super::refuse::{self, Family};
-use super::{Found, NotUnderstood, Whence};
+use super::{Found, NotUnderstood, Whence, system};
 use crate::entry::show;
 use crate::json::{Obj, Value};
 use crate::report::Refusal;
@@ -81,18 +81,31 @@ pub(super) fn plan(work: &mut Work<'_>, refs: Refs) -> Result<Boot, Refusal> {
         (Vec::new(), Value::Null, false)
     };
     let all = kernels(facts);
-    let ran = facts.cmdline.here().and_then(|c| {
+    let image = facts.cmdline.here().and_then(|c| {
         let image = c.iter().find(|(k, _)| k == "BOOT_IMAGE")?.1.as_deref()?;
         Some(image.rsplit_once("vmlinuz-")?.1)
     });
+    // Red Hat's `0-rescue-...` is a copy of one: of which, nothing says.
+    let ran = image.filter(|v| super::fs::is_kernel(v));
     parts(work, ran, &all);
     entries(work, &all);
     let kernel = all.iter().find(|v| Some(v.as_str()) == ran);
     let kernel = kernel.or(all.last()).cloned();
     let running = match ran {
         Some(ran) => kernel.clone().filter(|k| k == ran),
-        None => newest(work, &all),
+        None => newest(work, &all, image),
     };
+    if let (Some(ran), Some(newest)) = (ran.and(running.as_ref()), all.last()) {
+        if by_number(ran, newest) == Ordering::Less {
+            let text = format!(
+                "{} was running, but {} is newer and installed too: GRUB usually starts the \
+                 newest, so the restored system may run another kernel than the old one did",
+                show(ran.as_bytes()),
+                show(newest.as_bytes())
+            );
+            work.marks.note("newer_kernel", text);
+        }
+    }
     let installed: Vec<Value> = all
         .iter()
         .map(|v| {
@@ -153,22 +166,39 @@ pub(super) fn plan(work: &mut Work<'_>, refs: Refs) -> Result<Boot, Refusal> {
     })
 }
 
-/// The newest of ALL, for the kernel that was running.
-fn newest(work: &mut Work<'_>, all: &[String]) -> Option<String> {
-    let newest = all.last()?;
+/// The newest of ALL, for the kernel that was running.  That is a guess at each
+/// of them: whether it was that one.  IMAGE is what the log calls it, where that
+/// is no version.
+fn newest(work: &mut Work<'_>, all: &[String], image: Option<&str>) -> Option<String> {
+    let (newest, older) = all.split_last()?;
+    let name = |v: &String| show(v.as_bytes());
+    let mut what = format!(
+        "{}, the newest kernel, is taken for the one that was running",
+        name(newest)
+    );
+    if !older.is_empty() {
+        let some: Vec<String> = older.iter().rev().take(KERNELS_MAX).map(name).collect();
+        what = format!("{what}; it may have been {}", some.join(" or "));
+        if some.len() < older.len() {
+            what.push_str(" or an older one");
+        }
+    }
     let words = Words {
-        what: format!(
-            "{}, the newest kernel, is taken for the one that was running",
-            show(newest.as_bytes())
-        ),
-        why: "Mondo's log doesn't say which it was".into(),
-        risk: "only the layout says it wrongly: which one starts is up to GRUB's menu".into(),
+        what,
+        why: match image {
+            Some(i) => format!(
+                "Mondo's log has vmlinuz-{} for it, which isn't the version of a kernel",
+                show(i.as_bytes())
+            ),
+            None => "Mondo's log doesn't say which it was".into(),
+        },
+        risk: "only the layout says it wrongly: which one starts is up to GRUB's menu, usually \
+               the newest"
+            .into(),
         ..Words::default()
     };
-    let paths = vec![
-        format!("/boot/kernels/installed/{}/running", all.len() - 1),
-        "/os/kernel_release".into(),
-    ];
+    let paths = (0..all.len()).map(|i| format!("/boot/kernels/installed/{i}/running"));
+    let paths = paths.chain(["/os/kernel_release".into()]).collect();
     let from = (Whence::Derived, "the installed kernels");
     work.marks.guess("running_kernel", paths, from, words);
     Some(newest.clone())
@@ -326,11 +356,19 @@ fn os(work: &mut Work<'_>, kernel: Option<String>) -> Value {
         .set("machine", "x86_64")
         .set("kernel_release", kernel)
         .build();
+    let set = work.facts.os_set.as_ref();
+    let given = set.map_or(&[][..], |s| &s.keys);
     for key in ["id", "version_id", "version_codename"] {
         if value.get_str(key).is_some() {
-            work.marks.value(format!("/os/{key}"), Whence::File, source);
+            let path = format!("/os/{key}");
+            if given.contains(&key) {
+                work.marks.value(path, Whence::User, "--set");
+            } else {
+                work.marks.value(path, Whence::File, source);
+            }
         }
     }
+    system::say(work);
     if let Some(why) = &work.facts.os_copy {
         let all = ["id", "version_id", "version_codename"];
         let words: Vec<String> = all
@@ -1031,6 +1069,55 @@ mod tests {
         let is = at(&v, "/boot/kernels/installed/1/running");
         assert_eq!(is.as_bool(), Some(true));
         assert_eq!(v.str_at(&["os", "kernel_release"]), Some("6.1.0-58-amd64"));
+        // Each could have been the one.
+        for i in 0..2 {
+            let path = format!("/boot/kernels/installed/{i}/running");
+            assert_eq!(from(&v, &path), "derived", "{path}");
+        }
+        let text = "6.1.0-58-amd64, the newest kernel, is taken for the one that was running; it \
+                    may have been 6.1.0-57-amd64";
+        assert_eq!(told(&v, "running_kernel", "what"), text);
+        f.names.kept.remove("boot/vmlinuz-6.1.0-57-amd64");
+        let v = made(&f, &[]);
+        assert!(told(&v, "running_kernel", "what").ends_with("the one that was running"));
+    }
+
+    /// Red Hat's rescue entry, and a damaged name.
+    #[test]
+    fn a_running_kernel_without_a_version_is_a_guess() {
+        for image in ["0-rescue-0123456789abcdef", "&.1.0-58-amd64"] {
+            let mut f = deb();
+            f.cmdline = Found::Here(cmdline(&format!("BOOT_IMAGE=/vmlinuz-{image} ro quiet")));
+            let v = made(&f, &[]);
+            assert_eq!(open(&v), ["ext_features", "running_kernel"], "{image}");
+            let want = format!(
+                "Mondo's log has vmlinuz-{image} for it, which isn't the version of a kernel"
+            );
+            assert_eq!(told(&v, "running_kernel", "why"), want);
+            let is = at(&v, "/boot/kernels/installed/1/running");
+            assert_eq!(is.as_bool(), Some(true));
+        }
+    }
+
+    /// kali-old-kernel: the restored system started another one.
+    #[test]
+    fn a_newer_kernel_than_the_one_that_ran_is_told_of() {
+        let note = |ran: &str| {
+            let mut f = deb();
+            f.cmdline = Found::Here(cmdline(&format!("BOOT_IMAGE=/vmlinuz-{ran} ro quiet")));
+            let v = made(&f, &[]);
+            let all = v.arr_at(&["mondo", "notes"]).iter();
+            let mut all = all.filter(|n| n.get_str("code") == Some("newer_kernel"));
+            all.next().map(|n| n.get_str("text").unwrap().to_string())
+        };
+        let text = note("6.1.0-57-amd64").unwrap();
+        assert!(
+            text.starts_with("6.1.0-57-amd64 was running, but 6.1.0-58-amd64 is newer"),
+            "{text}"
+        );
+        assert_eq!(note("6.1.0-58-amd64"), None);
+        // One that isn't in the backup is an open point.
+        assert_eq!(note("6.1.0-56-amd64"), None);
     }
 
     #[test]
@@ -1428,6 +1515,13 @@ mod tests {
             here(&mut of_it.os_release).insert(key.into(), value.into());
             assert_eq!(said(&made(&of_it, &[]), "efi_grub").0, what, "{key}");
         }
+        // One that only the user has named is made from Ubuntu all the same.
+        let mut nameless = f.clone();
+        nameless.os_release = Found::Absent;
+        for (set, there) in [("os=zorin:18", true), ("os=debian:13", false)] {
+            let v = made(&nameless, &[set]);
+            assert_eq!(all_open(&v).contains(&"efi_grub"), there, "{set}");
+        }
         f.esps[0].files.push(EspFile {
             path: "EFI/ubuntu/grub.cfg".into(),
             size: None,
@@ -1577,12 +1671,16 @@ mod tests {
     fn the_notes_of_the_real_machines() {
         let all = |f: Facts| made(&f, &[]);
         let deb = all(deb());
-        assert_eq!(notes(&deb), ["debconf_device", "disk_left_out", "no_label"]);
+        assert_eq!(
+            notes(&deb),
+            ["debconf_device", "disk_left_out", "left_out", "no_label"]
+        );
         let ubuefi = all(ubuefi());
         assert_eq!(
             notes(&ubuefi),
             [
                 "disk_left_out",
+                "left_out",
                 "multipath_conf",
                 "no_label",
                 "not_recorded"
@@ -1593,6 +1691,7 @@ mod tests {
             notes(&rlvm),
             [
                 "disk_left_out",
+                "left_out",
                 "lvm_devices",
                 "no_label",
                 "not_recorded",

@@ -5,7 +5,7 @@ use crate::check::{Listing, NO_MD5, known, no_checksum, no_data};
 use crate::codec::Tools;
 use crate::entry::{Entry, Kind, RelPath, Time, no_slash, show};
 use crate::json::Value;
-use crate::media::{Format, Media, SetFile};
+use crate::media::{Media, SetFile};
 use crate::meta::{self, Later, Names};
 use crate::progress::Progress;
 use crate::report::{Code, Item, Refusal, Report};
@@ -155,12 +155,8 @@ impl Run<'_> {
             None
         });
         let mut listed = Listing::new(names.unwrap_or_default());
-        let holes = match s.format {
-            Format::Afio => Holes::Unknown,
-            Format::Star => Holes::AsGiven,
-        };
         let end = match media.reader(s, tools) {
-            Ok(mut r) => self.members(&mut *r, holes, &mut listed, what)?,
+            Ok(mut r) => self.members(&mut *r, Holes::of(s.format), &mut listed, what)?,
             Err(e) => Err(e),
         };
         self.set_end(end, &listed);
@@ -245,10 +241,10 @@ impl Run<'_> {
                 return Ok(());
             }
         };
-        let (kind, holes) = match (info.mode & 0o170_000, info.had_holes()) {
-            (0o040_000, _) => (Kind::Dir, Holes::AsGiven),
-            (0o100_000, true) => (Kind::File, Holes::Had),
-            (0o100_000, false) => (Kind::File, Holes::AsGiven),
+        let holes = Holes::of_big(b);
+        let kind = match info.mode & 0o170_000 {
+            0o040_000 => Kind::Dir,
+            0o100_000 => Kind::File,
             _ => {
                 self.report.incomplete(no_data(info));
                 return Ok(());
@@ -357,7 +353,7 @@ fn split_link(names: &[RelPath], nlink: u64, report: &mut Report) {
 /// All that has to be the same for two big files to have been one: slice 0
 /// is the source's own `lstat`.
 #[derive(Debug, Clone, PartialEq, Eq, Hash)]
-struct Same {
+pub(crate) struct Same {
     dev: u64,
     ino: u64,
     size: u64,
@@ -370,7 +366,7 @@ struct Same {
 }
 
 impl Same {
-    fn of(i: &Slice0) -> Option<Self> {
+    pub(crate) fn of(i: &Slice0) -> Option<Self> {
         let time = |t: Time| (t.sec, t.nsec);
         Some(Self {
             dev: i.dev,
@@ -428,7 +424,7 @@ pub(crate) mod tests {
     use super::*;
     use crate::check;
     use crate::codec::Codec;
-    use crate::media::{Medium, Place};
+    use crate::media::{Format, Medium, Place};
     use crate::render::tests::no_media;
     use crate::set::SplitLink;
     use crate::slices::Abi;
@@ -468,6 +464,7 @@ pub(crate) mod tests {
         use crate::layout::testing;
         let mount = |at: &str, fstype: &str| Mount {
             at: rel(at),
+            dev: Vec::new(),
             fstype: fstype.into(),
             dir: fs::File::open("/").unwrap(),
             fat: false,
@@ -613,6 +610,7 @@ pub(crate) mod tests {
                 uid: 7,
                 gid: 8,
                 size,
+                block_size: 4096,
                 blocks: 0,
                 atime: Time { sec: 5, nsec: 6 },
                 mtime: Time { sec: 7, nsec: 8 },
@@ -621,6 +619,7 @@ pub(crate) mod tests {
             },
             parts: Vec::new(),
             cut: None,
+            had_holes: true,
         }
     }
 
@@ -818,7 +817,7 @@ pub(crate) mod tests {
         // `check`, which writes nothing, says the same.
         let checked = |reader: &mut dyn SetReader| {
             let mut r = Report::default();
-            check::members(reader, 0, None, &mut r, &mut |_| {}).unwrap();
+            check::members(reader, 0, None, &mut r, None, &mut |_| {}).unwrap();
             items(r.incomplete_list())
         };
         let lost = members_of(&mut run, &mut afio(&set));

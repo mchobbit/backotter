@@ -8,7 +8,7 @@ use super::refuse::{self, Family};
 use super::volumes::{self, Volumes};
 use super::{
     Answers, Bad, Found, Level, Need, NotUnderstood, Note, Open, OpenKind, Origin, Stop, Whence,
-    assemble, boot, disks, fs, grade, homes, nolog, refs, unknown, verify,
+    assemble, boot, disks, fs, grade, homes, left, nolog, refs, room, system, unknown, verify,
 };
 use crate::entry::show;
 use crate::json::Value;
@@ -51,12 +51,13 @@ pub(super) struct Words {
 
 /// The level of every code: docs/design/mondo-testing.md, "The levels of
 /// today's codes".  The tests hold each to its text.
-pub(super) const LEVELS: [(&str, Level); 42] = [
+pub(super) const LEVELS: [(&str, Level); 47] = [
     ("ext_inodes", Level::Stop),
     ("lvm_layout", Level::Stop),
     ("lvm_unchecked", Level::Stop),
     ("disk_size", Level::Stop),
     ("not_mounted", Level::Stop),
+    ("may_not_fit", Level::Stop),
     ("system_unproven", Level::Start),
     ("ext_features", Level::Start),
     ("xfs_features", Level::Start),
@@ -75,6 +76,7 @@ pub(super) const LEVELS: [(&str, Level); 42] = [
     ("device_name", Level::Start),
     ("mount_missing", Level::Start),
     ("os_release_copy", Level::Start),
+    ("os_answered", Level::Start),
     ("no_labels", Level::Start),
     ("fstab_differs", Level::Start),
     ("kernel_missing", Level::Start),
@@ -84,18 +86,23 @@ pub(super) const LEVELS: [(&str, Level); 42] = [
     // Worse for a size: `risk`.
     ("overruled", Level::Start),
     ("starts", Level::Loss),
-    // Worse where the restored system would wait for it: `refs::not_made`.
+    // Worse where the restored system would wait for it: `refs::not_made`.  As
+    // `mount_missing` is better where it doesn't, but files are concerned.
     ("disk_left_out", Level::Loss),
     ("mount_empty", Level::Loss),
+    // Worse without what a system starts with: `left::part`.
+    ("part_saved", Level::Loss),
     ("empty_partition", Level::Loss),
     ("empty_lv", Level::Loss),
     ("efi_fallback_owner", Level::Loss),
     ("encrypted_home", Level::Loss),
     ("lvm_uuids", Level::Differs),
+    ("lvm_start", Level::Differs),
     ("running_kernel", Level::Differs),
     ("not_known", Level::Differs),
     // Worse where a PARTUUID is made from it: `nolog::guesses`.
     ("disk_id", Level::Differs),
+    ("much_kept", Level::Differs),
     ("not_understood", Level::Differs),
 ];
 
@@ -347,6 +354,7 @@ fn form(name: &str, value: &str) -> Result<String, String> {
     };
     let guid = || guid(value).ok_or_else(|| "it needs a GUID".to_string());
     match name {
+        system::OS => return system::form(value),
         "boot.entry" if efi_dir(value) => return Ok(value.into()),
         "boot.entry" => return Err("it needs the name of a directory in EFI/".into()),
         "boot.generator" => return one(&["initramfs-tools", "dracut"]),
@@ -551,9 +559,14 @@ pub fn make(facts: &Facts, answers: &Answers) -> Result<Value, Stop> {
 }
 
 fn make_it(facts: &Facts, answers: &Answers) -> Result<Value, Stop> {
-    let right = fs::put_right(facts);
+    let asked = Asked {
+        answers,
+        used: RefCell::default(),
+    };
+    let right = system::answered(fs::put_right(facts), &asked)?;
     let facts: &Facts = &right;
     let family = refuse::check(facts)?;
+    system::ruled_out(facts, family)?;
     let config = facts.config.needed()?;
     let boot_type = config.and_then(|c| c.boot_type.as_deref());
     let uefi = refuse::is_uefi(boot_type);
@@ -579,10 +592,7 @@ fn make_it(facts: &Facts, answers: &Answers) -> Result<Value, Stop> {
     }
     let mut work = Work {
         facts,
-        asked: Asked {
-            answers,
-            used: RefCell::default(),
-        },
+        asked,
         marks: Marks::default(),
         system: refuse::known_as(facts),
         grade: Value::Null,
@@ -608,7 +618,8 @@ fn make_it(facts: &Facts, answers: &Answers) -> Result<Value, Stop> {
         let text = format!("--set {name}: this layout has nothing it could set");
         return Err(Refusal::new(USAGE, text).into());
     }
-    let layout = assemble::layout(&work, boot, answers);
+    let mut layout = assemble::layout(&work, boot, answers);
+    room::plan(&mut work, &mut layout, answers);
     if let Some(path) = layout.as_object().into_iter().flatten().find_map(|(k, v)| {
         let v = Some(v).filter(|_| k != "mondo")?;
         unusable(v, &format!("/{k}"))
@@ -682,6 +693,7 @@ fn decide(work: &mut Work<'_>) -> Result<boot::Boot, Refusal> {
     let boot = boot::plan(work, refs)?;
     unknown::plan(work, &boot.section, &boot.refs.mounts);
     homes::plan(work);
+    left::plan(work);
     work.grade = grade::plan(work);
     Ok(boot)
 }

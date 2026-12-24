@@ -24,9 +24,14 @@ pub struct Log {
     pub df: Found<Vec<u8>>,
     pub df_inodes: Found<Vec<u8>>,
     pub fdisk: Found<Vec<u8>>,
-    /// The last `include_paths is now '...'`.
+    /// What the backup was made of (`-I`): the last `include_paths is now '...'` or
+    /// `include_paths = '...'`, and what `Including ... in filelist` adds.
     pub include: Option<String>,
+    /// The file that the user named with `-J`: a list of what to save.
+    pub own_list: Option<String>,
     pub exclude: Option<String>,
+    /// `Excluding paths = '...'`: these, and those that Mondo leaves out itself.
+    pub left_out: Option<String>,
     /// `Excluding DEV from mountlist (due to ...)`: device and reason.
     pub excluded: BTreeSet<(String, String)>,
 }
@@ -57,6 +62,7 @@ impl Log {
         for (name, slot) in [
             ("include_paths", &mut self.include),
             ("exclude_paths", &mut self.exclude),
+            ("Excluding paths", &mut self.left_out),
         ] {
             let value = line.split_once(name).and_then(|(_, v)| {
                 let v = v
@@ -68,7 +74,25 @@ impl Log {
                 *slot = Some(v.into());
             }
         }
-        if self.excluded.len() >= EXCLUDED_MAX || line.len() > EXCLUDED_LINE_MAX {
+        if line.len() > EXCLUDED_LINE_MAX {
+            return;
+        }
+        let between = |before: &str, after: &str| {
+            let (_, rest) = line.split_once(before)?;
+            rest.rsplit_once(after).map(|(v, _)| v)
+        };
+        // Of these two one is there with a lower loglevel (`-K 1`) too.
+        if let Some(v) = between("Using the user-specified filelist - ", " - instead of ") {
+            self.own_list = Some(v.into());
+        }
+        if let Some(v) = between("Including ", " in filelist ").filter(|v| v.starts_with('/')) {
+            let all = self.include.get_or_insert_default();
+            if all.len() < EXCLUDED_LINE_MAX && !all.split('|').any(|p| p == v) {
+                all.push('|');
+                all.push_str(v);
+            }
+        }
+        if self.excluded.len() >= EXCLUDED_MAX {
             return;
         }
         let excluded = line.split_once("Excluding ").and_then(|(_, rest)| {
@@ -293,6 +317,46 @@ mod tests {
                 .include
                 .is_none()
         );
+    }
+
+    /// The lines of a backup with `-I /etc|/srv/a`, of one with a lower loglevel, and
+    /// of one with `-J`.
+    #[test]
+    fn what_it_was_made_of() {
+        let at = "DBG1: [Main] libmondo-filelist.c->mondo_makefilelist#1587: ";
+        let including = |p: &str| format!("{at}Including {p} in filelist /tmp/x/filelist.full\n");
+        let all = ["", "/etc", "/srv/a"].map(including).concat();
+        let list = "a#1549: include_paths = '|/etc|/srv/a'\n";
+        for (text, include, own) in [
+            (format!("{list}{all}"), Some("|/etc|/srv/a"), None),
+            (all, Some("|/etc|/srv/a"), None),
+            (including("/"), Some("|/"), None),
+            // `include_paths` was empty.
+            ("a#1: Including only '/' in /tmp/x\n".into(), None, None),
+            (
+                "a#1: include_paths is now '/root/files'\na#1: Using the user-specified filelist - \
+                 /root/files - instead of calculating one\n"
+                    .into(),
+                Some("/root/files"),
+                Some("/root/files"),
+            ),
+        ] {
+            let l = log(&text);
+            assert_eq!(l.include.as_deref(), include, "{text}");
+            assert_eq!(l.own_list.as_deref(), own, "{text}");
+        }
+        let many = (0..5000).map(|i| including(&format!("/{i}")));
+        assert!(log(&many.collect::<String>()).include.unwrap().len() < 5000);
+    }
+
+    /// The list that Mondo worked with: its own paths, and the user's.
+    #[test]
+    fn all_that_was_left_out_is_read() {
+        let l = log("a#1: Excluding paths = '/media|/tmp||/srv/films|'\n");
+        assert_eq!(l.left_out.as_deref(), Some("/media|/tmp||/srv/films|"));
+        assert_eq!(l.exclude, None);
+        assert!(l.excluded.is_empty());
+        assert_eq!(log("Excluding /dev/x from mountlist\n").left_out, None);
     }
 
     #[test]

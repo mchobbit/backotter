@@ -1,7 +1,7 @@
 //! Which names of the file lists matter, and how much is below a directory.
 
 use super::homes::{fscrypt, mark};
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 
 /// Without the first slash, everywhere.
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
@@ -15,6 +15,12 @@ pub struct Names {
     /// The same of the files that Mondo kept as big ones, those over 64 MiB,
     /// without the directories that have none.
     pub bigs: BTreeMap<String, u64>,
+    /// How many sets there are, by the directories of `below` that have names of
+    /// theirs.  Not the last one, which can be as small as it likes.
+    pub sets: BTreeMap<Vec<String>, u64>,
+    /// How much room the big files take, by the same directories; one with several
+    /// names once.
+    pub big_bytes: BTreeMap<String, u64>,
 }
 
 impl Names {
@@ -28,8 +34,15 @@ const MIB: u64 = 1 << 20;
 /// The loaders on the ESP, all together.
 pub(super) const LOADERS_MAX: u64 = 16 * MIB;
 
+/// What stands at the top of the file tree of every system that was seen here.  A
+/// backup of the whole system has each by name, even those that Mondo doesn't look
+/// into: so one that isn't there wasn't saved.
+pub(super) const TOP: [&str; 13] = [
+    "bin", "dev", "home", "lib", "lib64", "opt", "proc", "root", "run", "sbin", "srv", "sys", "tmp",
+];
+
 /// Names that are wanted for being there.
-pub(super) const THERE: [&str; 15] = [
+pub(super) const THERE: [&str; 19] = [
     "ostree",
     "etc/multipath.conf",
     "etc/zfs/zpool.cache",
@@ -40,12 +53,20 @@ pub(super) const THERE: [&str; 15] = [
     DPKG[0],
     DPKG[1],
     "usr/lib64/ld-linux-x86-64.so.2",
-    "usr/lib/x86_64-linux-gnu/ld-linux-x86-64.so.2",
-    PROXMOX,
-    TRUENAS[0],
-    TRUENAS[1],
+    DEBIAN_LOADER,
+    MARKS[0].0,
+    MARKS[1].0,
+    MARKS[2].0,
+    MARKS[3].0,
+    MARKS[4].0,
+    MARKS[5].0,
+    MARKS[6].0,
     MX,
 ];
+
+/// Where Debian and what is made from it have the loader of programs, and no
+/// other system.
+pub(super) const DEBIAN_LOADER: &str = "usr/lib/x86_64-linux-gnu/ld-linux-x86-64.so.2";
 
 /// That the package dracut or initramfs-tools is installed, by dpkg.  Its tool
 /// is in dracut-core or initramfs-tools-core, which stay when it goes.
@@ -54,12 +75,31 @@ pub(super) const DPKG: [&str; 2] = [
     "var/lib/dpkg/info/initramfs-tools.md5sums",
 ];
 
-/// What tells three systems that have Debian's name in os-release: `refuse`
-/// and `grade` ask for these.  Proxmox VE's own version tool, of its package
-/// pve-manager.
-pub(super) const PROXMOX: &str = "usr/bin/pveversion";
-/// `MARKS` in holt/src/truenas.rs.
-pub(super) const TRUENAS: [&str; 2] = ["data/freenas-v1.db", "usr/local/bin/truenas-grub.py"];
+/// Files that only the system after each has.  In os-release all of these have
+/// Debian's name, and `refuse` asks for the files.
+///
+/// Proxmox VE's own version tool, of its package pve-manager, was seen in the test
+/// guests, and the two of `TrueNAS` are `MARKS` in holt/src/truenas.rs.  The four of
+/// Backup Server and Mail Gateway are known from their packages: no such machine
+/// was ever seen here.  Of their packages only these two are wanted: Backup
+/// Server's client is for any Debian.  And dpkg's md5sums, not its `.list`, which
+/// stays when a package is removed.
+pub(super) const MARKS: [(&str, &str); 7] = [
+    // First, for a Proxmox VE can have a Backup Server beside it.
+    ("usr/bin/pveversion", "Proxmox VE"),
+    ("data/freenas-v1.db", "TrueNAS"),
+    ("usr/local/bin/truenas-grub.py", "TrueNAS"),
+    ("usr/sbin/proxmox-backup-manager", BACKUP_SERVER),
+    (
+        "var/lib/dpkg/info/proxmox-backup-server.md5sums",
+        BACKUP_SERVER,
+    ),
+    ("usr/bin/pmgversion", MAIL_GATEWAY),
+    ("var/lib/dpkg/info/pmg-api.md5sums", MAIL_GATEWAY),
+];
+pub(super) const BACKUP_SERVER: &str = "Proxmox Backup Server";
+pub(super) const MAIL_GATEWAY: &str = "Proxmox Mail Gateway";
+/// What tells MX Linux, which has Debian's name too: `grade` asks for it.
 pub(super) const MX: &str = "etc/mx-version";
 
 /// And for what is in them.
@@ -78,6 +118,18 @@ pub(super) const SMALL: [&str; 14] = [
     "etc/initramfs-tools/conf.d/resume",
     "etc/lvm/devices/system.devices",
     "etc/mke2fs.conf",
+];
+
+/// The files beside os-release that say what system it is.  One that is a link leads
+/// to another of them.
+pub(super) const RELEASES: [&str; 7] = [
+    "etc/debian_version",
+    "etc/lsb-release",
+    "etc/redhat-release",
+    "etc/rocky-release",
+    "etc/almalinux-release",
+    "etc/centos-release",
+    "usr/lib/fedora-release",
 ];
 
 /// Whether NAME is a key of an encrypted disk that the system opens by itself,
@@ -116,7 +168,12 @@ pub fn wanted(name: &[u8]) -> bool {
         || std::str::from_utf8(name).is_ok_and(|n| grub_drop_in(n).is_some())
         || std::str::from_utf8(name)
             .is_ok_and(|n| key(n) || mark(n).is_some() || fscrypt(n).is_some())
-        || THERE.iter().chain(&SMALL).any(|n| n.as_bytes() == name)
+        || THERE
+            .iter()
+            .chain(&SMALL)
+            .chain(&TOP)
+            .chain(&RELEASES)
+            .any(|n| n.as_bytes() == name)
 }
 
 /// The most bytes of NAME that are read, if what is in it matters.
@@ -135,7 +192,8 @@ pub(super) fn small(name: &str) -> Option<u64> {
                 .any(|n| file.eq_ignore_ascii_case(n))
         });
     let grub = grub_drop_in(name).is_some();
-    (entry || volumes || on_esp || grub || SMALL.contains(&name)).then_some(MIB)
+    let own = SMALL.contains(&name) || RELEASES.contains(&name);
+    (entry || volumes || on_esp || grub || own).then_some(MIB)
 }
 
 /// The ESP's mount point that NAME is below the `EFI/` of, and its path from
@@ -168,8 +226,27 @@ pub(super) fn is_loader(path: &str) -> bool {
         || matches!(&file[..], "bootx64.efi" | "bootmgfw.efi")
 }
 
+/// What is counted for one directory.
+#[derive(Default)]
+struct Count {
+    all: u64,
+    big: u64,
+    /// The room its big files take.
+    bytes: u64,
+}
+
 /// Counts names for the deepest of some directories: all, and the big files.
-pub(super) struct Counter(BTreeMap<Vec<u8>, (u64, u64)>);
+pub(super) struct Counter {
+    dirs: BTreeMap<Vec<u8>, Count>,
+    /// The set that names are from, and which of the directories had one.
+    set: Option<(u32, BTreeSet<Vec<u8>>)>,
+    /// `Names::sets`, of those before it.
+    sets: BTreeMap<Vec<String>, u64>,
+}
+
+fn text(dir: &[u8]) -> String {
+    String::from_utf8_lossy(dir).into_owned()
+}
 
 impl Counter {
     /// DIRS without slashes at either end; `/`, `/usr`, `/etc` and `/var`
@@ -177,40 +254,74 @@ impl Counter {
     pub(super) fn new(dirs: impl IntoIterator<Item = String>) -> Self {
         let own = ["", "usr", "etc", "var"].map(String::from);
         let all = dirs.into_iter().chain(own);
-        Self(all.map(|d| (d.into_bytes(), (0, 0))).collect())
+        Self {
+            dirs: all.map(|d| (d.into_bytes(), Count::default())).collect(),
+            set: None,
+            sets: BTreeMap::new(),
+        }
     }
 
-    pub(super) fn add(&mut self, name: &[u8], big: bool) {
+    /// The deepest of the directories that NAME is below.
+    fn dir<'n>(&self, name: &'n [u8]) -> &'n [u8] {
         let mut dir = name;
         while let Some(i) = dir.iter().rposition(|&b| b == b'/') {
             dir = &dir[..i];
-            if self.count(dir, name, big) {
-                return;
+            if self.dirs.contains_key(dir) {
+                return dir;
             }
         }
-        if !name.is_empty() {
-            self.count(b"", name, big);
-        }
+        b""
     }
 
-    fn count(&mut self, dir: &[u8], name: &[u8], big: bool) -> bool {
-        let Some(n) = self.0.get_mut(dir) else {
-            return false;
-        };
+    /// A name of SET, whose names come one after the other; `None` for a big file.
+    pub(super) fn add(&mut self, name: &[u8], set: Option<u32>) {
+        if name.is_empty() {
+            return;
+        }
+        let dir = self.dir(name);
+        if let Some(set) = set {
+            self.in_set(set, dir);
+        }
         // mkfs makes it, not a user.
         let rest = &name[dir.len()..];
         let made = rest.strip_prefix(b"/").unwrap_or(rest) == b"lost+found";
-        n.0 += u64::from(!made);
-        n.1 += u64::from(!made && big);
-        true
+        if let Some(n) = self.dirs.get_mut(dir).filter(|_| !made) {
+            n.all += 1;
+            n.big += u64::from(set.is_none());
+        }
     }
 
-    /// `Names::below` and `Names::bigs`.
-    pub(super) fn done(self) -> (BTreeMap<String, u64>, BTreeMap<String, u64>) {
-        let text = |d: &[u8]| String::from_utf8_lossy(d).into_owned();
-        let big = self.0.iter().filter(|(_, n)| n.1 > 0);
-        let big = big.map(|(d, n)| (text(d), n.1)).collect();
-        (self.0.iter().map(|(d, n)| (text(d), n.0)).collect(), big)
+    fn in_set(&mut self, set: u32, dir: &[u8]) {
+        if self.set.as_ref().is_none_or(|(n, _)| *n != set) {
+            let before = self.set.replace((set, BTreeSet::new()));
+            if let Some((_, dirs)) = before {
+                let dirs = dirs.iter().map(|d| text(d)).collect();
+                *self.sets.entry(dirs).or_default() += 1;
+            }
+        }
+        if let Some((_, dirs)) = self.set.as_mut().filter(|(_, d)| !d.contains(dir)) {
+            dirs.insert(dir.to_vec());
+        }
+    }
+
+    /// The big file NAME takes BYTES.  Only for the first of its names.
+    pub(super) fn room(&mut self, name: &[u8], bytes: u64) {
+        let dir = self.dir(name);
+        if let Some(n) = self.dirs.get_mut(dir) {
+            n.bytes = n.bytes.saturating_add(bytes);
+        }
+    }
+
+    /// All that is counted, into NAMES.
+    pub(super) fn done(self, names: &mut Names) {
+        let some = |of: fn(&Count) -> u64| {
+            let all = self.dirs.iter().map(move |(d, n)| (text(d), of(n)));
+            all.filter(|(_, n)| *n > 0).collect()
+        };
+        names.bigs = some(|n| n.big);
+        names.big_bytes = some(|n| n.bytes);
+        names.below = self.dirs.iter().map(|(d, n)| (text(d), n.all)).collect();
+        names.sets = self.sets;
     }
 }
 
@@ -234,6 +345,10 @@ mod tests {
             ".fscrypt",
             "home/.fscrypt",
             "home/.ecryptfs/ann",
+            "usr/sbin/proxmox-backup-manager",
+            "var/lib/dpkg/info/pmg-api.md5sums",
+            "home",
+            "lib64",
         ] {
             assert!(wanted(name.as_bytes()), "{name}");
         }
@@ -252,6 +367,10 @@ mod tests {
             "home/etc/fstab",
             "/etc/fstab",
             "ostree/repo",
+            // The client is on many an ordinary system.
+            "usr/bin/proxmox-backup-client",
+            "var/lib/dpkg/info/proxmox-backup-client.md5sums",
+            "var/lib/dpkg/info/proxmox-backup-server.list",
         ] {
             assert!(!wanted(name.as_bytes()), "{name}");
         }
@@ -361,13 +480,52 @@ mod tests {
             "usr/lib/x",
             "home/a/b",
         ] {
-            c.add(name.as_bytes(), name.starts_with("home") || name == "srv");
+            let big = name.starts_with("home") || name == "srv";
+            c.add(name.as_bytes(), (!big).then_some(0));
         }
-        let (n, big) = c.done();
-        let of = |d: &str| n[d];
+        let mut n = Names::default();
+        c.done(&mut n);
+        let of = |d: &str| n.below[d];
         assert_eq!((of("boot/efi"), of("boot"), of("srv")), (2, 2, 0));
         // bin, boot, #12, srv, b.
         assert_eq!((of(""), of("usr"), of("etc"), of("var")), (5, 1, 0, 0));
-        assert_eq!(big, [(String::new(), 2)].into());
+        assert_eq!(n.bigs, [(String::new(), 2)].into());
+    }
+
+    #[test]
+    fn a_set_counts_for_all_the_directories_that_it_has_names_of() {
+        let mut c = Counter::new(["home".into(), "boot".into()]);
+        for (set, names) in [
+            (0, "bin etc/a etc/b"),
+            (1, "etc/c"),
+            (2, "etc/d"),
+            // The root of the file system is in its parent, as for `below`.
+            (3, "home"),
+            (4, "home/a home/b/c usr/d"),
+            (5, "boot/x"),
+        ] {
+            for n in names.split(' ') {
+                c.add(n.as_bytes(), Some(set));
+            }
+        }
+        // In no set.
+        c.add(b"home/film", None);
+        c.room(b"home/film", 70 << 20);
+        c.room(b"home/b/film", 1);
+        c.room(b"swapfile", 5);
+        let mut n = Names::default();
+        c.done(&mut n);
+        let dirs = |d: &str| d.split(' ').map(|d| d.replace('/', "")).collect::<Vec<_>>();
+        // The last one isn't there.
+        let want = [("/ etc", 1), ("etc", 2), ("/", 1), ("home usr", 1)];
+        assert_eq!(n.sets, want.map(|(d, n)| (dirs(d), n)).into());
+        let want = [(String::new(), 5), ("home".into(), (70 << 20) + 1)];
+        assert_eq!(n.big_bytes, want.into());
+        assert_eq!(n.bigs, [("home".to_string(), 1)].into());
+        // Of one set nothing is known.
+        let mut c = Counter::new([]);
+        c.add(b"bin", Some(0));
+        c.done(&mut n);
+        assert_eq!((n.sets.len(), n.big_bytes.len()), (0, 0));
     }
 }

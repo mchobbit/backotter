@@ -53,6 +53,8 @@ const PSEUDO: [&str; 25] = [
 pub struct Mount {
     /// Below the target; the root for the target itself.
     pub at: RelPath,
+    /// `major:minor`.  Two with the same are one file system, mounted twice.
+    pub dev: Vec<u8>,
     pub fstype: String,
     /// Opened before anything is written: `sys::sync_fs` on it then gives
     /// every write error of the run.
@@ -250,7 +252,7 @@ impl Target {
 
 /// PATH's part below BASE, both without a trailing slash; empty where they
 /// are the same.
-fn below<'a>(base: &[u8], path: &'a [u8]) -> Option<&'a [u8]> {
+pub(crate) fn below<'a>(base: &[u8], path: &'a [u8]) -> Option<&'a [u8]> {
     if base.is_empty() || base == b"/" {
         return Some(path.strip_prefix(b"/").unwrap_or(path));
     }
@@ -399,6 +401,7 @@ fn open_mounts(root: &File, table: &[Row], top: &[u8]) -> Result<Vec<Mount>, Str
         let kind = sys::fs_type(&dir).map_err(fail)?;
         mounts.push(Mount {
             at,
+            dev: row.dev.clone(),
             fstype: row.fstype.clone(),
             dir,
             fat: [sys::MSDOS_SUPER_MAGIC, sys::EXFAT_SUPER_MAGIC].contains(&kind),

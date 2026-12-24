@@ -1,2 +1,3 @@
 d boot/efi/EFI/rocky
 l etc/os-release
+l etc/redhat-release

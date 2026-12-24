@@ -3,6 +3,7 @@
 use super::accept::{self, Judged};
 use super::assemble::READY;
 use super::file::{self, Spot};
+use super::room::{self, Place};
 use super::{Answers, Facts, Level, Stop, facts, gather, make, refuse, show};
 use crate::codec::Tools;
 use crate::entry;
@@ -239,6 +240,20 @@ pub struct Usable {
     /// The open points, accepted, whose outcome only the restored system
     /// shows: those of the levels `start` and `loss`.
     pub look_at: Vec<Value>,
+    /// The file systems it has.
+    pub places: Vec<Place>,
+}
+
+/// The file systems of the layout FILE, which is of MEDIA's backup, accepted or not.
+///
+/// # Errors
+///
+/// `--check`'s.
+pub fn places(file: &Path, media: &Media, tools: &Tools) -> Result<Vec<Place>, Stop> {
+    let read = Read::open(file)?;
+    let facts = facts(media, tools)?;
+    accept::judge(&read.layout, &facts)?;
+    Ok(room::places(&facts, &read.layout))
 }
 
 /// The layout FILE is good for MEDIA and nothing in it waits for a yes: what
@@ -249,7 +264,8 @@ pub struct Usable {
 /// `--check`'s, and `layout_not_accepted`.
 pub fn usable(file: &Path, dirs: &[PathBuf], media: &Media, tools: &Tools) -> Result<Usable, Stop> {
     let read = Read::open(file)?;
-    let judged = accept::judge(&read.layout, &facts(media, tools)?)?;
+    let facts = facts(media, tools)?;
+    let judged = accept::judge(&read.layout, &facts)?;
     if judged.open() {
         let what = if judged.slipped() {
             "the layout isn't accepted, though its format says it is (it was changed by hand, or \
@@ -268,6 +284,7 @@ pub fn usable(file: &Path, dirs: &[PathBuf], media: &Media, tools: &Tools) -> Re
         .collect();
     look_at.sort_by_key(show::level_of);
     Ok(Usable {
+        places: room::places(&facts, &read.layout),
         layout: read.layout,
         look_at,
     })
@@ -625,6 +642,14 @@ fn steps(layout: &Value, file: &Path, media: &[PathBuf], check: bool) -> String 
         let look = "looks at the file and the backup once more; writes nothing";
         all.push((command("--check", file, media), look.to_string()));
     }
+    let mut open = layout.arr_at(&["mondo", "open"]).iter();
+    if open.any(|o| o.get_str("code") == Some(room::CODE)) {
+        let count = with_media("check --layout", file, media);
+        let does = "counts how much room the files need; writes nothing.  It reads the whole\n      \
+                    backup, about as long as unpack.  Go on only if its last line says that\n      \
+                    the files fit.  It ends with exit status 7 if they don't, or may not";
+        all.push((count, does.into()));
+    }
     all.extend([
         (
             load.clone(),
@@ -665,7 +690,11 @@ fn steps(layout: &Value, file: &Path, media: &[PathBuf], check: bool) -> String 
 }
 
 fn command(form: &str, file: &Path, media: &[PathBuf]) -> String {
-    let mut out = format!("bko-mondo layout {form} {}", quoted(file));
+    with_media(&format!("layout {form}"), file, media)
+}
+
+fn with_media(command: &str, file: &Path, media: &[PathBuf]) -> String {
+    let mut out = format!("bko-mondo {command} {}", quoted(file));
     for m in media {
         let _ = write!(out, " --media {}", quoted(m));
     }
@@ -766,6 +795,18 @@ disk each one is), or like /dev/sdb if it has no link there.  If a disk isn't
 blank, bko-holt says so and wants --erase with its name too.
 ";
         assert_eq!(got, want);
+        // Where the files may not fit, that is found out before a disk is erased.
+        let mut f = ubuefi();
+        f.names.sets = [(vec![String::new()], 5000)].into();
+        let got = steps(&made(&f, &[]), Path::new("a"), &["/m".into()], true);
+        let look = "
+  bko-mondo check --layout a --media /m
+      counts how much room the files need; writes nothing.  It reads the whole
+      backup, about as long as unpack.  Go on only if its last line says that
+      the files fit.  It ends with exit status 7 if they don't, or may not
+  bko-holt load a --map vda=TARGET
+      shows";
+        assert!(got.contains(look), "{got}");
         // After --check it isn't said again.
         let got = steps(&v, Path::new("a"), &["/m".into()], false);
         assert!(got.starts_with("Next, as root, one after the other:\n  bko-holt load a "));

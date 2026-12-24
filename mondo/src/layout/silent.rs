@@ -3,7 +3,9 @@
 //! value that changed.  docs/design/mondo-testing.md, "Never silent".
 
 use super::gather::{Backup, fixture};
-use super::judge::{Change, Gap, Said, changes, in_sectors_of, judge, mute, named, says, value};
+use super::judge::{
+    Blocks, Change, Gap, LVM_HINT, Said, changes, in_sectors_of, judge, mute, named, says, value,
+};
 use super::logfile::{self, Log};
 use super::testing::{all_open, at};
 use super::{
@@ -45,7 +47,7 @@ const TOLD: [(&str, &str, &[&str]); 2] = [
 /// source is the only one that has the value, and what it says after the damage
 /// is as good as what it said before.  `unreadable`: that it can't be read is
 /// told in any case, only not what became of this value.
-const QUIET: [(&str, &str, &str); 32] = [
+const QUIET: [(&str, &str, &str); 37] = [
     (
         "missing file etc/initramfs-tools/conf.d/resume",
         "/boot/initramfs/resume",
@@ -60,8 +62,16 @@ const QUIET: [(&str, &str, &str); 32] = [
     (ESP_EXTRA[1], ESP_FILES, NOT_NEEDED),
     (ESP_EXTRA[2], ESP_FILES, NOT_NEEDED),
     (ESP_EXTRA[3], ESP_FILES, NOT_NEEDED),
-    ("missing file boot/efi/EFI/*/grub/", ESP_FILES, GRUB_ON_ESP),
-    ("missing files boot/efi/EFI/*/grub", ESP_FILES, GRUB_ON_ESP),
+    (
+        "missing file boot/efi/EFI/ubuntu/grub/",
+        ESP_FILES,
+        GRUB_ON_ESP,
+    ),
+    (
+        "missing files boot/efi/EFI/ubuntu/grub",
+        ESP_FILES,
+        GRUB_ON_ESP,
+    ),
     (
         "missing file boot/efi/EFI/",
         "/boot/esps/*/contents/files/*/same_as",
@@ -115,17 +125,22 @@ const QUIET: [(&str, &str, &str); 32] = [
     (
         "damaged log",
         "/storage/disks/*/partitions/*/content/free_blocks",
-        "`df`'s numbers still agree with each other, to one part in a hundred",
+        DF_FREE,
     ),
     (
         "damaged log",
         "/storage/disks/*/partitions/*/content/reserved_blocks",
-        "`df`'s numbers still agree with each other, to one part in a hundred",
+        DF_KEPT,
+    ),
+    (
+        "damaged log",
+        "/storage/dm_devices/*/content/free_blocks",
+        DF_FREE,
     ),
     (
         "damaged log",
         "/storage/dm_devices/*/content/reserved_blocks",
-        "`df`'s numbers still agree with each other, to one part in a hundred",
+        DF_KEPT,
     ),
     (
         "damaged log",
@@ -170,6 +185,26 @@ const QUIET: [(&str, &str, &str); 32] = [
     ),
     (
         LVM_FILE,
+        "/storage/lvm/volume_groups/*/max_lv",
+        "another limit that the group keeps to: one with more volumes is refused",
+    ),
+    (
+        LVM_FILE,
+        "/storage/lvm/volume_groups/*/seqno",
+        "how often the group was changed; LVM counts on from any number",
+    ),
+    (
+        LVM_FILE,
+        "/storage/lvm/volume_groups/*/metadata_copies",
+        "on how many of its disks LVM keeps the group's records; with a number too high, on all",
+    ),
+    (
+        LVM_FILE,
+        "/storage/lvm/volume_groups/*/physical_volumes/*/dev_size_bytes",
+        "less than 1 KiB; the volume gets the size of its partition",
+    ),
+    (
+        LVM_FILE,
         LVM_HINT,
         "a hint that LVM itself doesn't go by: `device` is by the id",
     ),
@@ -191,11 +226,14 @@ const ESP_EXTRA: [&str; 4] = [
     "missing file boot/efi/EFI/*/BOOTX64.CSV",
 ];
 const NOT_NEEDED: &str = "it doesn't come back, and the entry that is made starts without it";
+const DF_FREE: &str = "`df`'s numbers still go together: no more than the device has, and the \
+                       percentage is right.  `load` goes by it only for a smaller disk";
+const DF_KEPT: &str = "the same, and it is no more than a tenth of the file system: `much_kept` \
+                       tells of more";
 const LVM_FILE: &str = "damaged file etc/lvm/backup/";
-const GRUB_ON_ESP: &str = "all of GRUB is there on elementary OS; `load` installs it again, in \
-                           /boot/grub, and that one starts";
+const GRUB_ON_ESP: &str = "only elementary OS has all of GRUB there, in the directory named after \
+                           Ubuntu; `load` installs it again, in /boot/grub, and that one starts";
 const MOUNTS: &str = "/storage/mounts/*";
-const LVM_HINT: &str = "/storage/lvm/volume_groups/*/physical_volumes/*/device_hint";
 const LVM_OLD_NAME: &str = "a hint that LVM itself doesn't go by.  Of a system whose disk was \
                             made on another machine the file has the name it had there";
 const LVM_ID: &str = "another id in LVM's own form; no other record has it";
@@ -311,10 +349,18 @@ fn wrong_reason(s: &Stop, sources: &[&str]) -> Option<String> {
     let crypttab = |s: &&str| s.ends_with(" etc/crypttab");
     let unsure = why.code == "luks" && why.text.contains("GRUB_ENABLE_CRYPTODISK=y in ");
     let unsure = unsure && sources.iter().any(lists) && sources.iter().any(crypttab);
-    if stick || unsure || sources.iter().any(|s| s.starts_with("damaged ")) {
+    // Files where fstab has a disk that nothing else has: that they were on none only
+    // the list of mounts says.
+    let whose = why.code == "reference" && why.text.contains("without the log's list of mounts");
+    let whose = whose && sources.iter().any(lists);
+    // Where a logical partition lies nothing else says.
+    let tables = |s: &&str| s.ends_with(" log fdisk") || s.ends_with(" log");
+    let logical = why.code == "needs_log" && why.text.contains(" has logical partitions.");
+    let logical = logical && sources.iter().any(tables);
+    if stick || unsure || whose || sources.iter().any(|s| s.starts_with("damaged ")) {
         return None;
     }
-    if !REASONS.contains(&why.code) {
+    if !logical && !REASONS.contains(&why.code) {
         return Some(format!("refused as {}: {}", why.code, why.text));
     }
     let [one] = sources else { return None };
@@ -322,6 +368,8 @@ fn wrong_reason(s: &Stop, sources: &[&str]) -> Option<String> {
     let named = why.text.contains(name_on_page(one));
     (!named).then(|| format!("the refusal doesn't name it: {}", why.text))
 }
+
+const NO_LOG_SAYS: &str = "more was left out when the backup was made isn't known without";
 
 /// How a run with SOURCES changed went against GOOD, the undamaged one: what
 /// is wrong with it.
@@ -349,7 +397,13 @@ fn faults(
         let mut dirs = sources
             .iter()
             .filter_map(|s| s.strip_prefix("missing files "));
-        if *code == "not_mounted" && dirs.any(|d| text.contains(&format!("/{d}"))) {
+        let of_files = ["not_mounted", "mount_missing"].contains(&&code[..]);
+        if of_files && dirs.any(|d| text.contains(&format!("/{d}"))) {
+            continue;
+        }
+        // That it was made from a list of files only the log says, and the note says that.
+        let unknown = |n: &&(String, String)| n.0 == "left_out" && n.1.contains(NO_LOG_SAYS);
+        if code == "part_saved" && now.notes.iter().any(|n| unknown(&n)) {
             continue;
         }
         let here = |p: &String| {
@@ -374,8 +428,15 @@ fn faults(
     }
     let mut good = good.clone();
     in_sectors_of(v, &mut good);
-    for c in changes(v, &good) {
+    let all = changes(v, &good);
+    let blocks = Blocks::of(v, &all);
+    for c in all {
         if named(&new, &c.path, c.new.as_ref(), &c.kind) {
+            continue;
+        }
+        // Another number only since the block size is a guess now.
+        let by = blocks.explain(&c);
+        if by.is_some_and(|code| new.open.iter().any(|o| o.0 == code)) {
             continue;
         }
         if let Some(e) = excused(b, &c, &new, sources) {
@@ -441,7 +502,14 @@ fn sources(b: &Backup, each: bool) -> Vec<String> {
         made: _,
         records,
         log,
-        names: Names { kept, below, bigs },
+        names:
+            Names {
+                kept,
+                below,
+                bigs,
+                sets,
+                big_bytes,
+            },
         files,
         loaders,
         dirs,
@@ -457,12 +525,17 @@ fn sources(b: &Backup, each: bool) -> Vec<String> {
         df_inodes: _,
         fdisk: _,
         include: _,
+        own_list: _,
         exclude: _,
+        left_out: _,
         excluded: _,
     } = log;
     assert!(notes.is_empty());
     // They go with their directory.
     assert!(bigs.keys().all(|d| below.contains_key(d)));
+    // Without a file list there is no layout: `gather::count`.
+    let mut dirs_of = sets.keys().flatten().chain(big_bytes.keys());
+    assert!(dirs_of.all(|d| below.contains_key(d)));
     let mut read = files.keys().chain(loaders.keys());
     assert!(read.all(|n| kept.contains_key(n) && looked_for(n)));
 
@@ -542,7 +615,8 @@ pub(super) fn without(b: &mut Backup, source: &str) {
         ("log", "df_inodes") => b.log.df_inodes = section(),
         ("log", "fdisk") => b.log.fdisk = section(),
         ("log", "remarks") => {
-            (b.log.include, b.log.exclude) = (None, None);
+            (b.log.include, b.log.own_list) = (None, None);
+            (b.log.exclude, b.log.left_out) = (None, None);
             b.log.excluded.clear();
         }
         ("file", n) if !missing => {
@@ -597,24 +671,40 @@ fn forget(b: &mut Backup, name: &str) {
 }
 
 fn made_of(b: &Backup) -> Result<Value, Stop> {
-    make::make(&facts::read(b), &Answers::default())
+    made_with(b, &[])
+}
+
+/// With the answers SET, as `--set` has them.
+fn made_with(b: &Backup, set: &[&str]) -> Result<Value, Stop> {
+    make::make(&facts::read(b), &Answers::parse(set).unwrap())
 }
 
 /// What went wrong, and how often; which entries of `QUIET` were needed; how
 /// many runs there were.
 #[derive(Default)]
 struct Tally {
+    /// The answers that each run has.
+    set: Set,
     wrong: BTreeMap<String, (usize, String)>,
     used: Used,
     runs: usize,
 }
 
+type Set = &'static [&'static str];
+
 impl Tally {
+    fn with(set: Set) -> Self {
+        Self {
+            set,
+            ..Self::default()
+        }
+    }
+
     /// One run of B, with SOURCES changed.  HOW says more of it, if there is
     /// more.
     fn run(&mut self, b: &Backup, good: &Value, sources: &[&str], how: impl Fn() -> String) {
         self.runs += 1;
-        for f in faults(b, &made_of(b), good, sources, &mut self.used) {
+        for f in faults(b, &made_with(b, self.set), good, sources, &mut self.used) {
             let (what, example) = f.split_once('|').unwrap_or((&f, ""));
             let text = format!("{}: {what}", sources.join(" + "));
             let example = || format!("{example}{}", how());
@@ -640,9 +730,9 @@ impl Tally {
 }
 
 /// Every source gone and unreadable, by itself.
-fn one_gone(b: &Backup, each: bool) -> Tally {
-    let good = made_of(b).unwrap();
-    let mut t = Tally::default();
+fn one_gone(b: &Backup, set: Set, each: bool) -> Tally {
+    let good = made_with(b, set).unwrap();
+    let mut t = Tally::with(set);
     for s in sources(b, each) {
         let mut c = b.clone();
         without(&mut c, &s);
@@ -662,10 +752,10 @@ fn undoes(a: &str, b: &str) -> bool {
 }
 
 /// Every STEP-th pair of sources gone or unreadable.
-fn two_gone(b: &Backup, step: usize) -> Tally {
-    let good = made_of(b).unwrap();
+fn two_gone(b: &Backup, set: Set, step: usize) -> Tally {
+    let good = made_with(b, set).unwrap();
     let all = sources(b, false);
-    let mut t = Tally::default();
+    let mut t = Tally::with(set);
     let mut n = 0;
     for (i, one) in all.iter().enumerate() {
         let mut first = b.clone();
@@ -702,10 +792,38 @@ fn first_change(text: &[u8], bad: &[u8]) -> String {
     format!(" (line {}: {} -> {})", n + 1, line(text, n), line(bad, n))
 }
 
+/// TEXT with one digit altered by one bit, of the lines whose numbers go into the layout:
+/// in a log those of `mount`, `df`, `df -i` and fdisk about a device, in LVM's file the
+/// group's own.  Of a whole log `damaged` tries only 250 bits.
+fn wrong_digits(text: &[u8], mut f: impl FnMut(Vec<u8>)) {
+    let own = [
+        "/dev/",
+        "seqno =",
+        "max_lv =",
+        "metadata_copies =",
+        "dev_size =",
+    ];
+    let mut at = 0;
+    for line in text.split_inclusive(|&b| b == b'\n') {
+        let words = line.trim_ascii_start();
+        if own.iter().any(|w| words.starts_with(w.as_bytes())) {
+            for (i, bit) in (0..line.len()).flat_map(|i| (0..4).map(move |bit| (i, bit))) {
+                let digit = line[i] ^ 1 << bit;
+                if line[i].is_ascii_digit() && digit.is_ascii_digit() {
+                    let mut t = text.to_vec();
+                    t[at + i] = digit;
+                    f(t);
+                }
+            }
+        }
+        at += line.len();
+    }
+}
+
 /// Every STEP-th way to damage each source of B whose name has ONLY in it; LOG is
 /// its log, whole.
-fn damaged(b: &Backup, log: Option<Vec<u8>>, step: usize, only: &str) -> Tally {
-    let good = made_of(b).unwrap();
+fn damaged(b: &Backup, set: Set, log: Option<Vec<u8>>, step: usize, only: &str) -> Tally {
+    let good = made_with(b, set).unwrap();
     let small = |m: &BTreeMap<String, Small>, of: &str| -> Vec<(String, Vec<u8>)> {
         let bytes = m.iter().filter_map(|(n, s)| match s {
             Small::Bytes(b) => Some((format!("damaged {of} {n}"), b.clone())),
@@ -717,9 +835,9 @@ fn damaged(b: &Backup, log: Option<Vec<u8>>, step: usize, only: &str) -> Tally {
     all.extend(small(&b.files, "file"));
     all.extend(log.map(|l| ("damaged log".into(), l)));
     all.retain(|(source, _)| source.contains(only));
-    let (mut t, mut n) = (Tally::default(), 0);
+    let (mut t, mut n) = (Tally::with(set), 0);
     for (source, text) in all {
-        fixture::damaged(&text, |bad| {
+        let mut one = |bad: Vec<u8>| {
             n += 1;
             if n % step != 0 {
                 return;
@@ -734,7 +852,11 @@ fn damaged(b: &Backup, log: Option<Vec<u8>>, step: usize, only: &str) -> Tally {
                 _ => c.log = logfile::read(&mut bad.as_slice()).unwrap_or_default(),
             }
             t.run(&c, &good, &[&source], || how.clone());
-        });
+        };
+        fixture::damaged(&text, &mut one);
+        if source == "damaged log" || source.starts_with(LVM_FILE) {
+            wrong_digits(&text, one);
+        }
     }
     t
 }
@@ -765,6 +887,7 @@ fn swap_text(m: &mut BTreeMap<String, Small>, name: &str, from: &str, to: &str) 
 
 /// Machines with what the three don't have, and their open points: those
 /// without a path, and lines of fstab for what isn't made.
+#[allow(clippy::too_many_lines)]
 fn others() -> Vec<(&'static str, Backup, &'static [&'static str])> {
     let mut all = Vec::new();
 
@@ -875,7 +998,96 @@ fn others() -> Vec<(&'static str, Backup, &'static [&'static str])> {
         swap_text(m, "etc/fstab", id, link);
     }
     all.push(("a volume by its link", b, &["xfs_features"]));
+
+    // It was attached, and not mounted.
+    let mut b = fixture::load("deb");
+    let line = "UUID=5dac49a0-9320-405a-8aea-000000000002 /mnt/usb ext4 noauto 0 0\n";
+    let (files, records) = (&mut b.files, &mut b.records);
+    add_to([files, records], "etc/fstab", line);
+    b.names.below.insert("mnt/usb".into(), 40);
+    let open = &["ext_features", "mount_missing"];
+    all.push(("files where a disk would be", b, open));
     all
+}
+
+/// What B is made of, by its LOG and its names, is LIST and not everything.
+fn made_only_of(b: &mut Backup, log: &[u8], list: &str) -> Vec<u8> {
+    let log = String::from_utf8(log.into()).unwrap();
+    let line = "include_paths = '/'\n";
+    assert!(log.contains(line));
+    let log = log.replace(line, &format!("include_paths = '|{list}'\n"));
+    b.log = logfile::read(&mut log.as_bytes()).unwrap();
+    let kept = |n: &String| n.contains('/') || list.split('|').any(|l| l[1..] == *n);
+    b.names.kept.retain(|n, _| kept(n));
+    log.into()
+}
+
+/// Backups of less than the whole system, with their logs and their open points.
+fn partial() -> Vec<(&'static str, Backup, Vec<u8>, &'static [&'static str])> {
+    // It has all that `refuse` asks for.
+    let mut some = fixture::load("devuan6");
+    let list = "/bin|/boot|/etc|/lib|/lib64|/sbin|/usr|/var";
+    let some_log = made_only_of(&mut some, &fixture::log("devuan6"), list);
+    // By `-J`: the names are those of everything, so nothing but the log tells.
+    let mut listed = fixture::load("deb");
+    let log = String::from_utf8(fixture::log("deb")).unwrap();
+    let lines = log.split_inclusive('\n').map(|l| {
+        if l.contains("include_paths = ") {
+            "DBG1: [Main] libmondo-devices.c->mr_make_devlist_from_pathlist#2111: include_paths \
+             is now '/root/files'\nDBG1: [Main] libmondo-filelist.c->mondo_makefilelist#1544: \
+             Using the user-specified filelist - /root/files - instead of calculating one\n"
+        } else if l.contains("Excluding paths") {
+            ""
+        } else {
+            l
+        }
+    });
+    let listed_log: String = lines.collect();
+    listed.log = logfile::read(&mut listed_log.as_bytes()).unwrap();
+    vec![
+        (
+            "some directories alone",
+            some,
+            some_log,
+            &["ext_features", "part_saved", "system_unproven"],
+        ),
+        (
+            "a list of files",
+            listed,
+            listed_log.into(),
+            &["ext_features", "part_saved"],
+        ),
+    ]
+}
+
+/// Machines of which no file says what they are: the user's answers, and then
+/// the open points.
+fn answered() -> Vec<(&'static str, Backup, Set, &'static [&'static str])> {
+    let nameless = |name: &str| {
+        let mut b = fixture::load(name);
+        without(&mut b, "missing file usr/lib/os-release");
+        without(&mut b, "missing file etc/os-release");
+        b
+    };
+    vec![
+        (
+            "deb by its user's word",
+            nameless("deb"),
+            &["os=debian:12"],
+            &[
+                "ext_features",
+                "os_answered",
+                "not_known",
+                "system_unproven",
+            ],
+        ),
+        (
+            "rlvm by its user's word",
+            nameless("rlvm"),
+            &["os=rocky:10"],
+            &["xfs_features", "os_answered", "system_unproven"],
+        ),
+    ]
 }
 
 /// FROM becomes TO in everything B says of the machine.
@@ -1040,6 +1252,21 @@ fn refused() -> Vec<(&'static str, Backup, &'static str)> {
     add_device(&mut b, "/dev/mapper/ann", "dm-0", 4_194_304);
     all.push(("/home/ann on LUKS", b, "luks"));
 
+    // In fstab by its UUID, and the system starts without it.  Without crypttab and
+    // the log nothing says that it was encrypted, but files are there.
+    let mut b = fixture::load("deb");
+    let line = "UUID=5dac49a0-9320-405a-8aea-000000000003 /data ext4 nofail 0 2\n";
+    let (files, records) = (&mut b.files, &mut b.records);
+    add_to([files, records], "etc/fstab", line);
+    let mount = "/dev/mapper/secret on /data type ext4 (rw,relatime)\n";
+    add_lines(&mut b.log.mounts, mount);
+    let row = "/dev/mapper/secret ext4 4046560 24 3820440 1% /data\n";
+    add_lines(&mut b.log.df, row);
+    b.names.below.insert("data".into(), 400);
+    crypttab(&mut b, "secret");
+    add_device(&mut b, "/dev/mapper/secret", "dm-0", 4_194_304);
+    all.push(("/data on LUKS, with nofail", b, "luks"));
+
     // Open, but nothing on it was mounted; and one that wasn't even open.
     let mut b = fixture::load("deb");
     crypttab(&mut b, "secret");
@@ -1100,13 +1327,59 @@ fn refused() -> Vec<(&'static str, Backup, &'static str)> {
 /// The real backups with a dump that a layout is made of, among the fixtures:
 /// the name, what the tests call it, as there are modelled guests too, and the
 /// open points it has.
-const MADE: [(&str, &str, &[&str]); 3] = [
+const MADE: [(&str, &str, &[&str]); 10] = [
     ("debian12", "the real debian12", &["ext_features"]),
+    (
+        "debian13-4kn",
+        "the real debian13-4kn",
+        &[
+            "ext_features",
+            "fat_bits",
+            "efi_entry",
+            "not_known",
+            "system_unproven",
+        ],
+    ),
+    (
+        "debian13-old",
+        "the real debian13-old",
+        &["ext_features", "system_unproven"],
+    ),
+    (
+        "devuan6",
+        "the real devuan6",
+        &["ext_features", "system_unproven"],
+    ),
+    (
+        "elementary8",
+        "the real elementary8",
+        &[
+            "ext_features",
+            "efi_entry",
+            "system_unproven",
+            "may_not_fit",
+        ],
+    ),
+    (
+        "kali-old-kernel",
+        "the real kali-old-kernel",
+        &["ext_features", "efi_entry", "system_unproven"],
+    ),
+    (
+        "mx25",
+        "the real mx25",
+        &["ext_features", "system_unproven"],
+    ),
     ("rocky10-lvm", "the real rocky10-lvm", &["xfs_features"]),
     (
         "ubuntu24-uefi",
         "the real ubuntu24-uefi",
         &["ext_features", "efi_entry"],
+    ),
+    (
+        "ubuntu26-uefi",
+        "the real ubuntu26-uefi",
+        &["ext_features", "efi_entry", "system_unproven"],
     ),
 ];
 
@@ -1143,12 +1416,12 @@ enum How {
 }
 
 impl How {
-    /// LOG is B's, whole, if there is one.
-    fn run(self, b: &Backup, log: Option<Vec<u8>>) -> Tally {
+    /// SET is what the user answers.  LOG is B's, whole, if there is one.
+    fn run(self, b: &Backup, set: Set, log: Option<Vec<u8>>) -> Tally {
         match self {
-            Self::One { each } => one_gone(b, each),
-            Self::Two(step) => two_gone(b, step),
-            Self::Damage(step) => damaged(b, log, step, ""),
+            Self::One { each } => one_gone(b, set, each),
+            Self::Two(step) => two_gone(b, set, step),
+            Self::Damage(step) => damaged(b, set, log, step, ""),
             Self::Refused(code, step) => still_refused(b, code, step),
         }
     }
@@ -1164,7 +1437,7 @@ fn some(name: &str) {
         How::Two(SHARE),
         How::Damage(SHARE),
     ] {
-        how.run(&b, Some(fixture::log(name))).end(name);
+        how.run(&b, &[], Some(fixture::log(name))).end(name);
     }
 }
 
@@ -1188,7 +1461,79 @@ fn nothing_of_rlvm_goes_in_silence() {
 #[test]
 fn damage_of_a_uuid_that_only_grub_looks_for_is_told_of() {
     let (_, m) = model::taken().find(|t| t.0 == "elementary8").unwrap();
-    damaged(&m.backup, None, 1, "record tmp/mountlist.txt").end("elementary8");
+    damaged(&m.backup, &[], None, 1, "record tmp/mountlist.txt").end("elementary8");
+}
+
+/// An odd number of KiB rules out all blocks but the smallest, and one wrong bit makes
+/// it odd; another makes one device another, or a partition's type.
+#[test]
+fn damage_of_the_logs_numbers_is_told_of() {
+    let dfs = |guest: &str, b: &Backup, log: Vec<u8>| {
+        let good = made_of(b).unwrap();
+        let mut t = Tally::default();
+        wrong_digits(&log, |bad| {
+            let how = first_change(&log, &bad);
+            let mut c = b.clone();
+            c.log = logfile::read(&mut bad.as_slice()).unwrap();
+            t.run(&c, &good, &["damaged log"], || how.clone());
+        });
+        t.end(guest);
+        t.used
+    };
+    for guest in ["deb", "debian13-old"] {
+        dfs(guest, &fixture::load(guest), fixture::log(guest));
+    }
+    let (_, m) = model::taken().find(|t| t.0 == "elementary8").unwrap();
+    let used = dfs("elementary8", &m.backup, m.log.clone());
+    for quiet in ["free_blocks", "reserved_blocks"] {
+        let quiet = format!("/storage/dm_devices/*/content/{quiet}");
+        assert!(used.contains(&("damaged log", &quiet[..])), "{used:?}");
+    }
+}
+
+/// The numbers of LVM's file that only LVM goes by.
+#[test]
+fn damage_of_what_lvm_counts_is_told_of() {
+    let b = fixture::load("rlvm");
+    let good = made_of(&b).unwrap();
+    let (name, text) = b
+        .files
+        .iter()
+        .find_map(|(n, s)| match s {
+            Small::Bytes(t) if n.starts_with("etc/lvm/backup/") => Some((n.clone(), t.clone())),
+            _ => None,
+        })
+        .unwrap();
+    let source = format!("damaged file {name}");
+    let mut t = Tally::default();
+    wrong_digits(&text, |bad| {
+        let how = first_change(&text, &bad);
+        let mut c = b.clone();
+        c.files.insert(name.clone(), Small::Bytes(bad));
+        t.run(&c, &good, &[&source], || how.clone());
+    });
+    t.end("rlvm");
+    for quiet in ["max_lv", "seqno", "metadata_copies"] {
+        let quiet = format!("/storage/lvm/volume_groups/*/{quiet}");
+        assert!(t.used.contains(&(LVM_FILE, &quiet[..])), "{:?}", t.used);
+    }
+}
+
+/// One wrong bit makes a kernel's version none.
+#[test]
+fn damage_of_the_running_kernels_name_is_told_of() {
+    let (_, m) = model::taken().find(|t| t.0 == "elementary8").unwrap();
+    let good = made_of(&m.backup).unwrap();
+    let mut b = m.backup.clone();
+    let Found::Here(line) = &mut b.log.cmdline else {
+        panic!("no command line");
+    };
+    let text = String::from_utf8(line.clone()).unwrap();
+    assert!(text.contains("vmlinuz-6."), "{text}");
+    *line = text.replace("vmlinuz-6.", "vmlinuz-&.").into();
+    let mut t = Tally::default();
+    t.run(&b, &good, &["damaged log"], String::new);
+    assert!(t.wrong.is_empty(), "{:#?}", t.wrong);
 }
 
 /// One wrong bit makes the version of Ubuntu 26.04 that of the release that was
@@ -1212,7 +1557,14 @@ fn damage_that_makes_another_release_of_it_is_told_of() {
 #[test]
 fn nothing_of_odder_machines_goes_in_silence() {
     for (name, b, _) in others() {
-        How::One { each: false }.run(&b, None).end(name);
+        How::One { each: false }.run(&b, &[], None).end(name);
+    }
+    for (name, b, set, _) in answered() {
+        How::One { each: false }.run(&b, set, None).end(name);
+        How::Two(SHARE).run(&b, set, None).end(name);
+    }
+    for (name, b, _, _) in partial() {
+        How::One { each: true }.run(&b, &[], None).end(name);
     }
 }
 
@@ -1220,7 +1572,7 @@ fn nothing_of_odder_machines_goes_in_silence() {
 #[test]
 fn nothing_of_the_modelled_guests_goes_in_silence() {
     for (name, m) in model::taken() {
-        How::One { each: false }.run(&m.backup, None).end(name);
+        How::One { each: false }.run(&m.backup, &[], None).end(name);
     }
 }
 
@@ -1228,12 +1580,13 @@ fn nothing_of_the_modelled_guests_goes_in_silence() {
 fn nothing_of_the_real_guests_goes_in_silence() {
     for (guest, name, _) in MADE {
         How::One { each: false }
-            .run(&fixture::load(guest), None)
+            .run(&fixture::load(guest), &[], None)
             .end(name);
     }
     // None is forgotten here.
     let made = MADE.map(|m| m.0).into_iter();
-    let all: BTreeSet<&str> = made.chain(REFUSED.map(|r| r.0)).collect();
+    let made = made.chain(REFUSED.map(|r| r.0));
+    let all: BTreeSet<&str> = made.chain(model::NOT_KEPT).collect();
     assert_eq!(all, model::calibrated_guests().collect());
 }
 
@@ -1281,6 +1634,34 @@ fn still_refused(b: &Backup, code: &str, step: usize) -> Tally {
     t
 }
 
+/// Every bit of the lines that say what the backup was made of.
+#[test]
+fn damage_of_what_was_saved_is_told_of() {
+    for (name, b, log, _) in partial() {
+        let good = made_of(&b).unwrap();
+        let mut t = Tally::with(&[]);
+        let mut at = 0;
+        for line in log.split_inclusive(|&c| c == b'\n') {
+            let text = String::from_utf8_lossy(line);
+            if ["include_paths", "user-specified"]
+                .iter()
+                .any(|w| text.contains(w))
+            {
+                for (i, bit) in (0..line.len()).flat_map(|i| (0..8).map(move |bit| (i, bit))) {
+                    let mut bad = log.clone();
+                    bad[at + i] ^= 1 << bit;
+                    let mut c = b.clone();
+                    c.log = logfile::read(&mut bad.as_slice()).unwrap();
+                    let how = || first_change(&log, &bad);
+                    t.run(&c, &good, &["damaged log"], how);
+                }
+            }
+            at += line.len();
+        }
+        t.end(name);
+    }
+}
+
 /// The reason for a refusal can't go with the records that have it.
 #[test]
 fn what_is_refused_stays_so_whatever_is_missing() {
@@ -1296,12 +1677,21 @@ fn what_is_refused_stays_so_whatever_is_missing() {
 #[ignore = "takes minutes: every pair and all damage, not one of eleven"]
 fn nothing_at_all_goes_in_silence() {
     let started = std::time::Instant::now();
-    let real = fixture::ALL.map(|n| (n, fixture::load(n), Some(fixture::log(n))));
-    let odd = others().into_iter().map(|(n, b, _)| (n, b, None));
-    let modelled = model::taken().map(|(n, m)| (n, m.backup.clone(), Some(m.log.clone())));
-    let guests = MADE.map(|(n, name, _)| (name, fixture::load(n), Some(fixture::log(n))));
-    let machines = real.into_iter().chain(guests).chain(odd).chain(modelled);
-    let mut machines: Vec<(&str, Backup, Option<Vec<u8>>)> = machines.collect();
+    let none: Set = &[];
+    let whole = |name, guest| (name, fixture::load(guest), none, Some(fixture::log(guest)));
+    let real = fixture::ALL.map(|n| whole(n, n));
+    let odd = others().into_iter().map(|(n, b, _)| (n, b, none, None));
+    let named = answered()
+        .into_iter()
+        .map(|(n, b, set, _)| (n, b, set, None));
+    let modelled = model::taken().map(|(n, m)| (n, m.backup.clone(), none, Some(m.log.clone())));
+    let guests = MADE.map(|(n, name, _)| whole(name, n));
+    let partial = partial()
+        .into_iter()
+        .map(|(n, b, log, _)| (n, b, none, Some(log)));
+    let machines = real.into_iter().chain(guests).chain(odd);
+    let machines = machines.chain(named).chain(modelled).chain(partial);
+    let mut machines: Vec<(&str, Backup, Set, Option<Vec<u8>>)> = machines.collect();
     // The longest first.
     let all = [How::Damage(1), How::Two(1), How::One { each: true }];
     let mut jobs: Vec<(How, usize)> = all
@@ -1310,7 +1700,7 @@ fn nothing_at_all_goes_in_silence() {
         .collect();
     for (name, b, code) in all_refused() {
         jobs.push((How::Refused(code, 1), machines.len()));
-        machines.push((name, b, None));
+        machines.push((name, b, none, None));
     }
     let next = std::sync::Mutex::new(jobs.into_iter());
     let whole = std::sync::Mutex::new(Tally::default());
@@ -1321,8 +1711,8 @@ fn nothing_at_all_goes_in_silence() {
                     let Some((how, m)) = next.lock().unwrap().next() else {
                         return;
                     };
-                    let (name, b, log) = &machines[m];
-                    let t = how.run(b, log.clone());
+                    let (name, b, set, log) = &machines[m];
+                    let t = how.run(b, set, log.clone());
                     let (n, wrong) = (t.runs, t.wrong.len());
                     let after = started.elapsed().as_secs();
                     eprintln!("{name}: {how:?}: {n} runs, {wrong} silent; after {after} s");
@@ -1368,6 +1758,14 @@ fn an_undamaged_backup_has_its_own_open_points_and_no_more() {
     }
     for (name, b, want) in others() {
         assert_eq!(codes(&b), want, "{name}");
+    }
+    for (name, b, _, want) in partial() {
+        assert_eq!(codes(&b), want, "{name}");
+    }
+    for (name, b, set, want) in answered() {
+        let all = Said::of(&made_with(&b, set).unwrap()).open;
+        let all: Vec<String> = all.into_iter().map(|o| o.0).collect();
+        assert_eq!(all, want, "{name}");
     }
 }
 

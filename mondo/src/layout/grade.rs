@@ -230,8 +230,9 @@ pub(super) fn plan(work: &mut Work<'_>) -> Value {
         version,
         mx: facts.names.kept.contains_key(MX),
     };
-    let (name, line) = if facts.os_copy.is_some() {
-        // It may be one that was made from the one that was tested.
+    let (name, line) = if facts.os_copy.is_some() || facts.os_set.is_some() {
+        // It may be one that was made from the one that was tested.  And of the
+        // user's word nothing can be held against the release's codename.
         (
             "unsure",
             "It isn't sure which system this is, so nothing can be said of tests with it.".into(),
@@ -289,6 +290,7 @@ mod tests {
     use super::super::fdisk::{Disk, TableKind};
     use super::super::gather::fixture;
     use super::super::mountlist::RowSize;
+    use super::super::names::{BACKUP_SERVER, MAIL_GATEWAY};
     use super::super::testing::*;
     use super::super::{Facts, Found, Small, facts, refuse};
     use super::*;
@@ -349,7 +351,7 @@ mod tests {
             let [
                 id,
                 major,
-                _,
+                system,
                 guest,
                 mondo,
                 disks,
@@ -383,7 +385,7 @@ mod tests {
             assert_eq!(taken, grade != "-", "{l:?}");
             let names = ["kinoite44", "truenas25", "proxmox9", "proxmox9-mirror"];
             // These call themselves Fedora or Debian, and are known by a file.
-            let other = names.contains(&guest);
+            let other = names.contains(&guest) || [BACKUP_SERVER, MAIL_GATEWAY].contains(&system);
             assert_eq!(!taken || other, expect == "os_unsupported", "{l:?}");
         }
     }

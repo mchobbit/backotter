@@ -20,6 +20,8 @@ pub struct GrubFacts {
     pub cmdline: Cmdline,
     /// The first `set lang=`, before the first entry.
     pub lang: Option<String>,
+    /// There is such a line, and its language can't be used.
+    pub lang_odd: bool,
     /// It has a menu, or loads one: what stands before that was read whole.
     pub menu: bool,
     /// Its menu is made of the files in `/boot/loader/entries`.
@@ -32,7 +34,8 @@ impl GrubFacts {
     /// Its menu has a language, but the line with it isn't there or can't be
     /// used; or the file is cut off before its menu.
     pub(super) fn lang_lost(&self) -> bool {
-        self.lang.is_none() && (self.modules.contains("gettext") || !self.menu)
+        let named = self.lang_odd || self.modules.contains("gettext");
+        self.lang.is_none() && (named || !self.menu)
     }
 }
 
@@ -94,6 +97,7 @@ pub fn scan(what: &str, text: &[u8]) -> Result<GrubFacts, NotUnderstood> {
                 } else if let (true, Some(v)) = (before, rest.strip_prefix("lang=")) {
                     if out.lang.is_none() {
                         out.lang = language(&unquoted(v.trim_ascii()));
+                        out.lang_odd = out.lang.is_none();
                     }
                 }
             }
@@ -395,6 +399,21 @@ mod tests {
         let line = |n| "a ".repeat(n);
         assert!(super::super::conf::cmdline("x", line(WORDS_MAX).as_bytes()).is_ok());
         assert!(super::super::conf::cmdline("x", line(WORDS_MAX + 1).as_bytes()).is_err());
+    }
+
+    /// With the end of its line damaged, the line has the next one's words too.
+    #[test]
+    fn a_language_that_is_damaged_is_lost() {
+        let menu = "menuentry 'A' {\n}\n";
+        for (text, lost) in [
+            ("set lang=en_US\ninsmod gettext\n", false),
+            ("set lang=en_USJ  insmod gettext\n", true),
+            ("insmod gettext\n", true),
+            ("set root=x\n", false),
+        ] {
+            let g = scan("x", format!("{text}{menu}").as_bytes()).unwrap();
+            assert_eq!(g.lang_lost(), lost, "{text}");
+        }
     }
 
     #[test]

@@ -168,6 +168,7 @@ fn walk(name: &str, cfg: &Value) -> Result<Vec<(String, String)>, String> {
     for key in ["seqno", "max_lv", "max_pv"] {
         number(vg, name, key)?;
     }
+    limit(name, vg)?;
     // LVM before 2.02.69, of 2010, didn't write it.
     if vg.get("metadata_copies").is_some() {
         number(vg, name, "metadata_copies")?;
@@ -413,6 +414,18 @@ fn flags(v: &Value, of: &str, allowed: &[&str]) -> Result<(), String> {
                 return Err(format!("{of} has the flag {f}, which isn't known"));
             }
         }
+    }
+    Ok(())
+}
+
+/// LVM itself takes no group with more volumes than its limit (`vg_validate`); 0 is
+/// none.
+fn limit(name: &str, vg: &Value) -> Result<(), String> {
+    let most = number(vg, name, "max_lv")?;
+    let all = vg.get("logical_volumes").and_then(Value::as_object);
+    let seen = all.map_or(0, |all| all.iter().filter(|(_, v)| !hidden(v)).count());
+    if most != 0 && most < seen as u64 {
+        return Err(format!("{name} has more volumes than its limit, {most}"));
     }
     Ok(())
 }
@@ -677,6 +690,7 @@ mod tests {
             ("extent_size = 8192", "extent_size = 9223372036854775807"),
             ("pe_count = 3839", "pe_count = 9007199254740991"),
             ("dev_size = 31451136", "dev_size = 9223372036854775807"),
+            ("max_lv = 0", "max_lv = 1"),
             ("Wfc2aK-2Gx5", "Wfc2aK2Gx5"),
             ("Kz85h6-WNR2", "Kz85h6/WNR2"),
             ("swap {", "\"../x\" {"),

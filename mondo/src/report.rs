@@ -15,6 +15,9 @@ pub const EXIT_REFUSED: u8 = 3;
 /// It ran to its end, and something is missing or not as in the backup
 /// (`check`: something is damaged).
 pub const EXIT_INCOMPLETE: u8 = 4;
+/// `check --layout`: the files don't fit, or that isn't certain, whatever else it found.
+/// 5 and 6 are `bko-holt load`'s, whose commands stand on the same page.
+pub const EXIT_NO_ROOM: u8 = 7;
 
 /// Why something is on the report.  The names are the JSON's codes: one,
 /// once published, keeps its meaning.
@@ -82,6 +85,9 @@ pub enum Code {
     Records,
     /// What the backup holds without a checksum: damage there can't be seen.
     NoChecksum,
+    /// The files may not fit into the target: too close to say.  Only of a dry run,
+    /// for after a real one it is known.
+    LittleRoom,
 }
 
 impl Code {
@@ -119,6 +125,7 @@ impl Code {
             Self::OwnerNameDiffers => "owner_name_differs",
             Self::Records => "records",
             Self::NoChecksum => "no_checksum",
+            Self::LittleRoom => "little_room",
         }
     }
 }

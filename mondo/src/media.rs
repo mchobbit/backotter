@@ -2,11 +2,12 @@
 //! them each set, list and slice is.  All of it before anything is written.
 
 use crate::codec::{Codec, STREAM_MAX, Tools};
-use crate::entry::{Kind, show};
+use crate::entry::{Kind, no_slash, show};
 use crate::gzip::Gunzip;
-use crate::layout::{Names, Small};
+use crate::layout::{Names, Small, mountlist};
 use crate::lists::{self, FILELIST_MAX};
 use crate::report::{Code, Item, Refusal};
+use crate::room;
 use crate::set::{self, DataError, DataSink, SetDamage, SetReader, SinkError, Step};
 use crate::slices::{BigFile, Part, is_device, parse_slice0};
 use crate::source::{FileSource, Range, Source, open_regular};
@@ -100,6 +101,8 @@ pub struct Media {
     pub bigs: Vec<BigFile>,
     /// Lines of `biggielist.txt` no slice 0 has the name of.
     pub missing_bigs: Vec<Vec<u8>>,
+    /// The file lists have fewer names than the records count, or nobody can say.
+    pub short_lists: bool,
     pub big_xattrs: Option<Place>,
     pub big_acls: Option<Place>,
     /// `archives/0.mondoarchive.log` of the last medium that has one: the
@@ -126,6 +129,7 @@ impl Media {
             sets: Vec::new(),
             bigs: Vec::new(),
             missing_bigs: Vec::new(),
+            short_lists: false,
             big_xattrs: None,
             big_acls: None,
             log: None,
@@ -448,7 +452,22 @@ impl Media {
         Ok(())
     }
 
+    /// The mount points of the file systems that find a file's blocks by a map, as ext2
+    /// does, and those of all others, by Mondo's list.
+    fn mounts(&self) -> Vec<(Vec<u8>, bool)> {
+        let list = self.record_files.get("tmp/mountlist.txt");
+        let rows = match list {
+            Some(Small::Bytes(b)) => mountlist::parse(b).unwrap_or_default(),
+            _ => Vec::new(),
+        };
+        let rows = rows.into_iter().filter(|r| r.mount.starts_with('/'));
+        let on_map = |f: &str| matches!(f, "ext2" | "ext3");
+        rows.map(|r| (r.mount.as_bytes()[1..].to_vec(), on_map(&r.format)))
+            .collect()
+    }
+
     fn take_bigs(&mut self, found: &Found) -> Result<(), Refusal> {
+        let mounts = self.mounts();
         for (&number, slices) in &found.slices {
             let no = |text: String| {
                 Refusal::new("slice0", format!("slice 0 of big file {number}: {text}"))
@@ -482,7 +501,10 @@ impl Media {
                     size,
                 });
             }
+            let at = mounts.iter().map(|(at, _)| &at[..]);
+            let on = room::deepest(at, no_slash(&info.name));
             self.bigs.push(BigFile {
+                had_holes: info.had_holes(on.is_some_and(|i| mounts[i].1)),
                 number,
                 info,
                 parts,
@@ -511,7 +533,9 @@ impl Media {
         } else if extra > 0 {
             self.note(format!("{extra} big files aren't in Mondo's list of them"));
         }
-        if let (Some(files), Some(there)) = (self.records.files, self.count_listed(big_names)) {
+        let there = self.count_listed(big_names);
+        self.short_lists = there.is_none_or(|n| self.records.files.is_some_and(|all| n < all));
+        if let (Some(files), Some(there)) = (self.records.files, there) {
             if files != there {
                 self.note(format!(
                     "the records count {files} files, the file lists {there}"
@@ -1037,6 +1061,7 @@ mod tests {
     use crate::md5::Md5;
     use crate::progress::Progress;
     use crate::report::Report;
+    use crate::room::{Room, Volume, at_worst};
     use crate::slices::tests::REAL;
     use crate::{afio::tests as afio, star::tests as tar};
     use std::fs;
@@ -1149,6 +1174,7 @@ mod tests {
                 &self.open().unwrap(),
                 &tools,
                 &mut Progress::new("check", 0),
+                None,
             )
         }
     }
@@ -1269,6 +1295,124 @@ mod tests {
         assert_eq!(b.refused(), "no_records");
     }
 
+    /// What `unpack` goes by before it counts has to be more than the files can take.
+    #[test]
+    fn the_quick_count_takes_no_list_for_more_than_it_says() {
+        const MIB: u64 = 1 << 20;
+        let b = Backup::new();
+        let all = [("ext4", ""), ("xfs", "srv")].map(|(kind, at)| Volume {
+            at: vec![at.into()],
+            ..Volume::new(kind, 4096)
+        });
+        let count = || at_worst(&b.open().unwrap(), &all);
+        // In MiB, without the 15 % and what the names take.
+        let mib = |n: u64| (n / 23 * 20 + MIB / 2) / MIB;
+        let all_names = count().unwrap();
+        assert_eq!((mib(all_names[0].0), all_names[0].1), (40, 7));
+        assert_eq!(all_names[1], (0, 0));
+
+        // Fewer names than the records count: the lists say nothing.
+        b.put(2, "filelist.1", "/c\n/dev/gone\n");
+        assert!(b.open().unwrap().short_lists);
+        assert_eq!(count(), None);
+        let any = CFG.replace("files-in-filelist 7\n", "");
+        b.put(1, "../images/all.tar.gz", records(&any, Some("/big\n")));
+        assert_eq!(mib(count().unwrap()[0].0), 40);
+        // An empty one doesn't say where its set belongs.
+        b.put(2, "filelist.1", "");
+        let empty = count().unwrap();
+        assert_eq!([mib(empty[0].0), mib(empty[1].0)], [40, 20]);
+        b.remove(2, "filelist.1");
+        assert_eq!(count(), None);
+
+        // Mondo counts nothing for a file that is in its inode, so a set can have any
+        // number of them.
+        let names: Vec<String> = (0..20_000).map(|n| format!("/srv/{n}\n")).collect();
+        b.put(2, "filelist.1", names.concat());
+        let small = count().unwrap();
+        assert_eq!(small[1].1, 20_000);
+        assert!(small[1].0 > 16 * MIB + 20_000 * (4096 + 512), "{small:?}");
+
+        // A big file by its length: the source can have had it compressed.
+        let mut long = slice0("/big", b"12345678");
+        long[632..640].copy_from_slice(&(1000 * MIB).to_le_bytes());
+        b.put(1, "slice-0000000.00000.dat", long);
+        assert!(count().unwrap()[0].0 > 1000 * MIB);
+    }
+
+    /// The second count goes the way of `check`, and tells the files of each set, and the
+    /// big ones, apart.
+    #[test]
+    fn the_whole_count_is_of_each_set_by_itself() {
+        let b = Backup::new();
+        let count = || {
+            let volumes = [("ext4", ""), ("ext4", "home")].map(|(kind, at)| Volume {
+                at: vec![at.into()],
+                packs: false,
+                ..Volume::new(kind, 4096)
+            });
+            let tools = Tools::find(&TOOL_DIRS.map(Path::new));
+            let mut room = Room::new(volumes.into());
+            let progress = &mut Progress::new("check", 0);
+            check::run(&b.open().unwrap(), &tools, progress, Some(&mut room));
+            let [root, home] = room.needs().collect::<Vec<_>>()[..] else {
+                panic!()
+            };
+            (root, home)
+        };
+        let file = |ino, name: &[u8], data: &[u8]| {
+            afio::old([1, ino, 0o100_644, 0, 0, 2, 0, 5], name, data)
+        };
+        let data = [1; 5000];
+        let end = || afio::trailer(0);
+        b.put(1, "0.afio.gz", [file(7, b"a", &data), end()].concat());
+        b.put(1, "filelist.0", "/a\n");
+        // The first file of this set too, but another one: /b is a copy of it.
+        let set1 = [file(8, b"home/x", &data), file(8, b"b", b""), end()];
+        b.put(2, "1.afio.gz", set1.concat());
+        b.put(2, "filelist.1", "/home/x\n/b\n");
+        // Two names of one big file, which is no file of the last set.
+        let big = |name: &str| {
+            let mut slice = slice0(name, b"12345678");
+            slice[600..608].copy_from_slice(&2_u64.to_le_bytes());
+            slice
+        };
+        b.put(1, "slice-0000000.00000.dat", big("/big"));
+        b.put(2, "slice-0000001.00000.dat", big("/big2"));
+        b.put(2, "slice-0000001.00001.dat", "12345678");
+        b.put(2, "slice-0000001.00002.dat", "");
+        let lists = "/big\n/big2\n";
+        for m in [1, 2] {
+            b.put(m, "biggielist.txt", lists);
+        }
+        b.put(1, "../images/all.tar.gz", records(CFG, Some(lists)));
+        let (root, home) = count();
+        assert_eq!((root.least, home.least), (5 * 4096, 2 * 4096));
+        assert_eq!((root.files, home.files), (3, 1));
+        // With other data than its MD5 says, the second name gets its own.
+        b.put(2, "slice-0000000.00002.dat", "567_");
+        assert_eq!((count().0.least, count().0.files), (6 * 4096, 4));
+
+        // What the lists say that a file has besides.
+        let long = "7".repeat(400);
+        let list = format!("# file: home/x\nuser.x=0x{long}\n\n");
+        b.put(2, "xattr_list.1.gz", pack(list.as_bytes()));
+        let (_, with) = count();
+        assert_eq!((with.likely, with.most), (home.likely, home.most + 4096));
+        // And star's own, which come with it.
+        b.remove(2, "1.afio.gz");
+        b.put(2, "xattr_list.1.gz", pack(b""));
+        for (n, value) in [(0, &[7; 10][..]), (4096, &[7; 200])] {
+            let set = [
+                tar::pax(&[("SCHILY.xattr.user.x", value)]),
+                tar::member(b'0', b"home/x", &data),
+                tar::end(),
+            ];
+            b.put(2, "1.star.gz", set.concat());
+            assert_eq!(count().1.most, home.most + n);
+        }
+    }
+
     #[test]
     fn a_set_missing_or_there_twice_is_refused() {
         let b = Backup::new();
@@ -1377,6 +1521,44 @@ mod tests {
         let items = r.incomplete_list().items();
         assert_eq!(items[1].path.as_deref(), Some(&b"b"[..]));
         assert!(items[1].text.contains("same file as /a"));
+    }
+
+    /// The length and the blocks of `mx25`'s `locale-archive`, which had holes on ext2.
+    /// On another file system as many say nothing.
+    #[test]
+    fn the_blocks_of_a_big_file_count_by_its_file_system() {
+        let had_holes = |name: &str, list: Option<&str>| {
+            let b = Backup::new();
+            let mut first = slice0(name, b"");
+            for (at, n) in [(632, 74_216_944u64), (640, 4096), (648, 145_040)] {
+                first[at..at + 8].copy_from_slice(&n.to_le_bytes());
+            }
+            b.put(1, "slice-0000000.00000.dat", first);
+            if let Some(list) = list {
+                let mut t = tar::member(b'0', b"./tmp/mondorestore.cfg", CFG.as_bytes());
+                t.extend(tar::member(b'0', b"./tmp/mountlist.txt", list.as_bytes()));
+                t.extend(tar::end());
+                b.put(1, "../images/all.tar.gz", pack(&t));
+            }
+            b.open().unwrap().bigs[0].had_holes
+        };
+        let list = |root: &str, srv: &str| {
+            format!("/dev/vda1 / {root} 1048576 x\n/dev/vda2 /srv {srv} 1048576 y\n")
+        };
+        for (root, srv, at_root, at_srv) in [
+            ("ext2", "ext4", true, false),
+            ("ext3", "xfs", true, false),
+            ("ext4", "ext2", false, true),
+            ("btrfs", "ext3", false, true),
+        ] {
+            let list = list(root, srv);
+            for (name, want) in [("/usr/x", at_root), ("/srv/x", at_srv), ("/srv2", at_root)] {
+                assert_eq!(had_holes(name, Some(&list)), want, "{name}: {list}");
+            }
+        }
+        // Not known: as few as the length needs would be holes, more aren't.
+        assert!(!had_holes("/usr/x", None));
+        assert!(!had_holes("/usr/x", Some("?")));
     }
 
     #[test]

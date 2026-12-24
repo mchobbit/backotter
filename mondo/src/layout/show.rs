@@ -106,7 +106,9 @@ const NO_LOG: &str = "Mondo's log is missing or can't be used.  What only the lo
 fn intro(open: &[Value]) -> String {
     let kind = |o: &Value, k| o.get_str("kind") == Some(k);
     let guesses = open.iter().filter(|o| kind(o, "guess")).count();
-    let gone = |o: &&Value| kind(o, "left_out") && level_of(o) == Level::Loss;
+    // Of a part of the system too, where it won't start without the rest.
+    let part = |o: &Value| o.get_str("code") == Some("part_saved");
+    let gone = |o: &&Value| kind(o, "left_out") && (level_of(o) == Level::Loss || part(o));
     let gone = open.iter().filter(gone).count();
     let things = |n: usize| match n {
         1 => "1 thing".to_string(),
@@ -145,7 +147,7 @@ fn point(o: &Value, out: &mut dyn Write) -> io::Result<()> {
     wrap(out, "  ", "    ", &get("what"))?;
     let (from, source, why) = (get("from"), get("source"), get("why"));
     let from = match from.as_str() {
-        _ if o.get_str("kind") == Some("unproven") => String::new(),
+        _ if matches!(o.get_str("kind"), Some("unproven" | "possible")) => String::new(),
         "user" => String::new(),
         _ if source == NO_RECORD => String::new(),
         _ if source == MADE_UP => format!(" ({source})"),
@@ -425,7 +427,7 @@ pub(super) fn type_name(kind: &str) -> String {
 }
 
 /// BYTES to three digits or so.
-pub(super) fn size(bytes: u64) -> String {
+pub(crate) fn size(bytes: u64) -> String {
     const UNITS: [(&str, u64); 5] = [
         ("PiB", 1 << 50),
         ("TiB", 1 << 40),
@@ -482,17 +484,22 @@ If one of these is wrong, the restored system may not start:
   ext4 on vda2: block size 4096, inode size 256, features has_journal ext_attr
     resize_inode dir_index filetype extent 64bit flex_bg sparse_super
     large_file huge_file dir_nlink extra_isize metadata_csum
-      why:       Mondo doesn't record which features a file system had (from
-                 /etc/mke2fs.conf)
+      why:       Mondo doesn't record which features a file system had.  Nor
+                 does it record other settings, such as what the kernel does
+                 after an error (`tune2fs -e`): the new file system has the
+                 usual ones (from /etc/mke2fs.conf)
       if wrong:  the system doesn't start if its GRUB or its kernel can't read
-                 one of them
+                 one of them; if the blocks of a file system had another size,
+                 its numbers of blocks (all, free, kept for root), the groups
+                 of blocks and inodes, the first block and the room to grow
+                 were others too
   the firmware's entry Ubuntu for EFI/ubuntu/shimx64.efi
       why:       Mondo doesn't record the firmware's boot entries (worked out
                  from EFI/ubuntu/BOOTX64.CSV)
       if wrong:  the firmware may not find the system by itself, or show it by
                  another name
 
-Notes (4):
+Notes (5):
   ";
         let got = of(&ubuefi());
         assert!(got.starts_with(want), "{got}");
@@ -522,12 +529,17 @@ Notes (4):
         let guess = || point("guess", "start").build();
         let gone = || point("left_out", "loss").build();
         let other = || point("left_out", "start").build();
+        let part = || point("left_out", "start").set("code", "part_saved").build();
         let one = "Mondo didn't record everything that is needed to make this machine again.  \
                    bko-mondo filled in ";
         for (open, want) in [
             (vec![other()], "Read this before you erase a disk.".into()),
             (
                 vec![gone()],
+                "1 thing will be missing.  Read this before you erase a disk.".into(),
+            ),
+            (
+                vec![part()],
                 "1 thing will be missing.  Read this before you erase a disk.".into(),
             ),
             (

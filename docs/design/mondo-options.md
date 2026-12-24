@@ -341,11 +341,24 @@ apply:
   (`libmondo-cli.c:524`).  3.2.2 is right.  The xattr list should still hold
   them as `system.posix_acl_*`, as 3.2.2's did in the trial; a 3.3 backup
   hasn't been read.
-- afio's times are whole seconds (big files keep nanoseconds).
+- afio's times are whole seconds (big files keep nanoseconds).  Mostly nobody sees that.
+  One case was seen: fontconfig keeps the exact time of each font directory in its
+  cache, and makes the cache of a directory anew whose time had a fraction.  On `mx25`
+  that was 1 of 31, and it is made while bko-holt gets the system ready to start, as
+  after any change to the fonts.
 - Hard links whose names fall in different file sets come back as separate
   files: 9 of 11 linked names in the trial, `perl` and `bzip2` among them.
   `bko-mondo` could not tell them from ordinary copies with certainty.
-- Holes in sparse files, and inode flags such as immutable.
+- Holes in files of up to 64 MiB, but for what star saved as sparse.  Larger files get
+  theirs back, though one that was on ext4 not always one of a few KiB (mondo-unpack.md,
+  "Holes").  The contents are the same; the file takes the room of a full one.
+- Inode flags such as immutable.
+- What a swap file held.  It comes back as Mondo read it, and the system wrote on into it
+  without changing its time, so it can differ from the source's at the same time and
+  length (`neon24`, `/swapfile`).  Nothing reads it again: swap starts empty.
+- What was in `/media`, `/tmp`, `/run` and Mondo's other fixed paths, and in the paths that
+  the user excluded: Mondo never saves them.  `bko-mondo layout` names them
+  (mondo-layout.md, "Paths that Mondo leaves out").
 - A file whose name has a newline: Mondo's file list is one name per line, so
   the file is never backed up.
 - Mondo's layout code handles neither LUKS nor ZFS.  The first version refuses

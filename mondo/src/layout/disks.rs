@@ -471,10 +471,12 @@ fn left_out(work: &mut Work<'_>, list: &[fdisk::Disk], name: &str, on: &[&MountR
     let size = block(list, name).map_or_else(String::new, |d| format!(" ({})", short(d.bytes)));
     let at = on.iter().filter(|r| r.mount.starts_with('/'));
     let shown: Vec<String> = at.map(|r| show(r.mount.as_bytes())).collect();
-    let mounted = if shown.is_empty() {
-        "it had no mount point".to_string()
-    } else {
-        format!("it was mounted at {}", shown.join(", "))
+    let swap = on.iter().any(|r| r.mount == "swap");
+    let mounted = match (shown.join(", "), swap) {
+        (at, true) if at.is_empty() => "it had swap".to_string(),
+        (at, false) if at.is_empty() => "it had no mount point".to_string(),
+        (at, true) => format!("it was mounted at {at}, and had swap"),
+        (at, false) => format!("it was mounted at {at}"),
     };
     let what = format!("the disk {name}{size} isn't made: {mounted}");
     let set = Some(format!("{name}.use=yes"));
@@ -671,6 +673,7 @@ fn exact(work: &mut Work<'_>, d: &fdisk::Disk, name: &str, at: usize) -> Result<
         )?);
     }
     parts.sort_by_key(|p| p.number);
+    same_numbers(work.facts, name, &parts)?;
     Ok(Disk {
         name: name.into(),
         bytes,
@@ -681,6 +684,29 @@ fn exact(work: &mut Work<'_>, d: &fdisk::Disk, name: &str, at: usize) -> Result<
         parts,
         grub: false,
     })
+}
+
+/// # Errors
+///
+/// `/proc/partitions` lacks one of the PARTS of the disk NAME, and has another that isn't
+/// there: a number is wrong.  Of an extended or a BIOS boot partition no other record
+/// has it.
+fn same_numbers(facts: &Facts, name: &str, parts: &[Part]) -> Result<(), Refusal> {
+    let all = facts.partitions.here().into_iter().flatten();
+    let kernel = all.map(|(n, _)| n.as_str());
+    let kernel = kernel.filter(|n| split(n).is_some_and(|(disk, _)| disk == name));
+    let kernel: BTreeSet<&str> = kernel.collect();
+    let table: BTreeSet<&str> = parts.iter().map(|p| p.name.as_str()).collect();
+    let more = |a: &BTreeSet<&str>, b| a.difference(b).copied().collect::<Vec<_>>().join(", ");
+    let (ours, theirs) = (more(&table, &kernel), more(&kernel, &table));
+    if ours.is_empty() || theirs.is_empty() {
+        return Ok(());
+    }
+    let text = format!(
+        "of the partitions of {name}, fdisk in Mondo's log has {ours}, but not {theirs}, which \
+         /proc/partitions there has instead: one of the two is damaged"
+    );
+    Err(Refusal::new("records_disagree", text))
 }
 
 /// `sector-size`, where it is given.  BACKUP is what it goes against.
@@ -1215,6 +1241,17 @@ mod tests {
             "the disk vdb (12 GiB) isn't made: it was mounted at /srv"
         );
         assert!(at(&v, "/storage/fstab/5/resolves_to").is_null());
+        for (swap, had) in [
+            ("vdb2", "it was mounted at /srv, and had swap"),
+            ("vdb1", "it had swap"),
+        ] {
+            let mut f = two_disks(0);
+            let device = format!("/dev/{swap}");
+            here(&mut f.mountlist).retain(|r| r.device != device);
+            row(&mut f, &format!("{device} swap swap 1000"));
+            let what = format!("the disk vdb (12 GiB) isn't made: {had}");
+            assert_eq!(out(&made(&f, &[])).0, what);
+        }
 
         let v = made(&f, &["vdb.use=yes"]);
         assert_eq!(v.arr_at(&["storage", "disks"]).len(), 2);
@@ -1224,6 +1261,80 @@ mod tests {
         let v = made(&f, &["vdb.use=no"]);
         assert_eq!(v.arr_at(&["storage", "disks"]).len(), 1);
         assert_eq!(open(&v), ["ext_features"]);
+    }
+
+    /// debian13-old's `/home`: made empty, and it was.
+    #[test]
+    fn what_was_empty_before_isnt_called_lost() {
+        const LOST: &str = "what was there is lost";
+        const PERHAPS: &str = "if something was there, it is lost";
+        // The inodes in use, or none said, and what whoever made the backup excluded.
+        let of = |kind: &str, used: Option<u64>, excluded: Option<&str>| {
+            let mut f = two_disks(0);
+            for r in here(&mut f.mountlist) {
+                if r.mount == "/srv" {
+                    r.format = kind.into();
+                }
+            }
+            for l in here(&mut f.fstab) {
+                if l.file == "/srv" {
+                    l.fstype = kind.into();
+                }
+            }
+            for m in here(&mut f.mounts) {
+                if m.target == "/srv" {
+                    m.fstype = kind.into();
+                }
+            }
+            f.exclude = excluded.map(Into::into);
+            if let Some(used) = used {
+                inodes(&mut f, "/dev/vdb1", 65536, used);
+            }
+            let v = made(&f, &["vdb.use=yes"]);
+            let note = v.arr_at(&["mondo", "notes"]).iter();
+            let mut note = note.filter(|n| n.get_str("code") == Some("was_empty"));
+            if let Some(n) = note.next() {
+                assert!(!open(&v).contains(&"mount_empty"));
+                return n.get_str("text").unwrap().to_string();
+            }
+            let part = |key| told(&v, "mount_empty", key);
+            assert_eq!(part("what"), "vdb1 (/srv) gets a new, empty file system");
+            format!("{}: {}", part("risk"), part("why"))
+        };
+        let looked = Some("/mnt/work");
+        let was = |kind| {
+            format!(
+                "vdb1 (/srv) is made empty, as it was: `df -i` in Mondo's log shows no more \
+                 inodes in use there than an empty {kind} has"
+            )
+        };
+        assert_eq!(of("ext4", Some(11), looked), was("ext4"));
+        assert_eq!(of("ext2", Some(11), looked), was("ext2"));
+        assert_eq!(of("xfs", Some(3), looked), was("xfs"));
+        // Whether it was one of the user's or the file system's own.
+        for (kind, used) in [("ext4", 12), ("ext4", 13), ("xfs", 4), ("xfs", 6)] {
+            let text = of(kind, Some(used), looked);
+            assert!(text.starts_with(PERHAPS), "{text}");
+            let may = format!("It may have been empty: `df -i` in Mondo's log shows {used} ");
+            assert!(text.contains(&may), "{text}");
+        }
+        for (kind, used) in [("ext4", 14), ("ext3", 12), ("xfs", 7)] {
+            let text = of(kind, Some(used), looked);
+            assert!(text.starts_with(LOST), "{text}");
+            let some = format!("There were some: `df -i` in Mondo's log shows {used} inodes");
+            assert!(text.contains(&some), "{text}");
+        }
+        for (kind, used) in [("ext4", None), ("vfat", Some(0))] {
+            let text = of(kind, used, looked);
+            assert!(text.starts_with(PERHAPS), "{text}");
+            assert!(text.ends_with("and nothing shows whether there were any"));
+        }
+        // Mondo didn't look, or nobody knows whether it did: `lost+found` may have
+        // been removed and a file made.
+        let text = of("ext4", Some(11), Some("|/srv"));
+        assert!(text.starts_with(PERHAPS), "{text}");
+        assert!(text.contains("it was mounted, but excluded when"), "{text}");
+        assert!(of("ext4", Some(11), None).starts_with(PERHAPS));
     }
 
     /// WHAT, the level and what follows of the first `disk_left_out`.
@@ -1410,6 +1521,17 @@ mod tests {
     }
 
     #[test]
+    fn no_block_is_smaller_than_a_sector() {
+        let mut f = four_k();
+        // An odd number, which can't be true there.
+        free(&mut f, "/dev/vda2", "/boot", 988_715, 110_368, 823_051);
+        let v = made(&f, &[]);
+        let path = "/storage/disks/0/partitions/1/content/block_size";
+        assert_eq!(at(&v, path).as_u64(), Some(4096));
+        assert_ne!(from(&v, path), "log");
+    }
+
+    #[test]
     fn nvme_names() {
         let mut f = deb();
         let old = vda(&mut f).clone();
@@ -1439,7 +1561,7 @@ mod tests {
             to(&mut r.device);
         }
         for r in here(&mut f.df_inodes) {
-            to(&mut r.0);
+            to(&mut r.device);
         }
         f.partitions = Found::Absent;
         if let Found::Here(c) = &mut f.config {
@@ -1470,6 +1592,11 @@ mod tests {
                 "records_disagree",
                 |f| here(&mut f.partitions)[3].1 += 1,
                 "vda3 is 13775872 KiB by fdisk, but 13775873 KiB by /proc/partitions",
+            ),
+            (
+                "records_disagree",
+                |f| here(&mut f.partitions)[2].0 = "vda4".into(),
+                "fdisk in Mondo's log has vda2, but not vda4, which /proc/partitions there has",
             ),
             (
                 "records_disagree",

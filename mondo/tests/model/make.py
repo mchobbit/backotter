@@ -806,6 +806,11 @@ def log(m, fdisk, tab, mdadm_conf):
     out = [f"DBG1: [Main] libmondo-devices.c->mr_make_devlist_from_pathlist#2114:"
            f" exclude_paths is now '|{WORK}'",
            "DBG2: [Main] libmondo-filelist.c->mondo_makefilelist#1549: include_paths = '/'",
+           # In mondo_makefilelist: its own, then those of `-E`.
+           "DBG2: [Main] libmondo-filelist.c->mondo_makefilelist#1570: Excluding paths = '"
+           f"/var/cache/mondo||{WORK}/tmp/mondo.tmp.XXXXXX|{WORK}/scratch/mondo.scratch.XXXXXX"
+           "|.|..|/mnt/cdrom|/mnt/floppy|/media|/tmp|/selinux|/proc|/sys|/run|/dev/shm"
+           f"|/var/cache/mindi||{WORK}|'",
            *m.excluded,
            "INFO: LVM set to " + ("v2" if m.lvm else "false"),
            "----------", "mount result:", line, *mount_lines(m)]
@@ -1037,15 +1042,21 @@ def lvm_backup(m, g):
     return "\n".join([*out, "}", "}"]) + "\n"
 
 
-def esp_grub_cfg(m):
-    """The grub.cfg in the system's directory on the ESP, as Debian's and Ubuntu's
-    grub-install writes it (util/grub-install.c): it opens what /boot is on, and has a
-    name for the device only where that isn't a plain partition.  Red Hat's is written
-    by the installer, in other words; no real backup had one yet."""
-    on = m.devices.get(m.on("/boot", "/")) or {}
-    opens, hint = grub_access(m, (m.boot.get("grub") or {}).get("default_grub") or {})
-    hint = "" if hint.startswith("hd") else hint + " "
-    here = "/grub" if any(x["target"] == "/boot" for x in m.mounts) else "/boot/grub"
+def esp_grub_cfg(m, esp, folder):
+    """The grub.cfg in FOLDER, the system's directory on ESP, as Debian's and Ubuntu's
+    grub-install writes it (util/grub-install.c): it opens what GRUB's own directory is
+    on, and has a name for the device only where that isn't a plain partition.  That
+    directory is below /boot, or beside this file (`--boot-directory`: elementary's
+    installer).  Red Hat's is written by the installer, in other words; no real backup
+    had one yet."""
+    files = {f["path"] for f in (esp.get("contents") or {}).get("files") or []}
+    if folder + "/grub/grub.cfg" in files:
+        on, here, opens, hint = m.devices.get(esp.get("device")) or {}, f"/{folder}/grub", "", ""
+    else:
+        on = m.devices.get(m.on("/boot", "/")) or {}
+        opens, hint = grub_access(m, (m.boot.get("grub") or {}).get("default_grub") or {})
+        hint = "" if hint.startswith("hd") else hint + " "
+        here = "/grub" if any(x["target"] == "/boot" for x in m.mounts) else "/boot/grub"
     uuid = (on.get("content") or {}).get("uuid") or ""
     return (f"{opens}search.fs_uuid {uuid} root {hint}\nset prefix=($root)'{here}'\n"
             "configfile $prefix/grub.cfg\n")
@@ -1088,7 +1099,9 @@ class Tree:
 
 
 def system_files(m, t):
-    """/etc and /usr, as far as a dump tells what is there."""
+    """/etc and /usr, as far as a dump tells what is there, and what every system has."""
+    for name in "bin dev home lib lib64 opt proc root run sbin srv sys tmp".split():
+        t.add(name)
     t.add("etc/fstab", "".join(" ".join(l) + "\n" for l in m.fstab))
     t.add("usr/lib/os-release", os_release(m))
     t.link("etc/os-release")
@@ -1137,6 +1150,15 @@ def system_files(m, t):
         t.add("usr/bin/pveversion")
     if product.startswith("TrueNAS"):
         t.add("data/freenas-v1.db")
+    # No such machine was seen here: a tool of each package, and what dpkg has of
+    # it.  The client is for any system that sends its backups to the server.
+    for package, tool in (("proxmox-backup-server", "usr/sbin/proxmox-backup-manager"),
+                          ("proxmox-backup-client", "usr/bin/proxmox-backup-client"),
+                          ("pmg-api", "usr/bin/pmgversion")):
+        if package in m.packages:
+            t.add(tool)
+            t.add(f"var/lib/dpkg/info/{package}.list")
+            t.add(f"var/lib/dpkg/info/{package}.md5sums")
     if m.name.startswith("mx"):
         # Nothing in a dump tells MX Linux from Debian.
         t.add("etc/mx-version")
@@ -1249,7 +1271,7 @@ def boot_files(m, t):
                 data = csv(m, folder[1], f.get("size"))
                 m.templates.append(name)
             elif on_esp and base == "grub.cfg":
-                data = esp_grub_cfg(m)
+                data = esp_grub_cfg(m, esp, "/".join(folder[:2]))
                 m.templates.append("the frame of " + name)
             elif name.startswith("boot/loader/entries/") and base.endswith(".conf"):
                 # An ESP at /boot has the entries as well.

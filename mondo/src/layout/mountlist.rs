@@ -27,7 +27,8 @@ pub enum RowSize {
     Lvm,
     Raid,
     /// `-1`, Mindi's own sign that it found none: of an array for one whose
-    /// partitions aren't of RAID's type.
+    /// partitions aren't of RAID's type, and of any other where fdisk isn't
+    /// installed or the disk isn't there.  `refuse::no_size` tells which.
     Unknown,
 }
 
@@ -36,6 +37,11 @@ impl MountRow {
     /// gets a made-up one.
     pub(super) fn swap_size(&self) -> bool {
         self.listed.as_ref().unwrap_or(&self.mount) == "swap"
+    }
+
+    /// What is said of an odd one for which there is nothing better to say.
+    pub(super) fn not_understood(&self) -> NotUnderstood {
+        bad(WHAT, self.line, self.odd.as_deref().unwrap_or_default())
     }
 }
 
@@ -88,12 +94,11 @@ pub fn parse(text: &[u8]) -> Result<Vec<MountRow>, NotUnderstood> {
     Ok(out)
 }
 
-const WHAT: &str = "mountlist.txt";
+pub(super) const WHAT: &str = "mountlist.txt";
 
 /// The row that nothing can be made from, if ROWS have one.
-pub(super) fn odd(rows: &[MountRow]) -> Option<NotUnderstood> {
-    rows.iter()
-        .find_map(|r| Some(bad(WHAT, r.line, r.odd.as_deref()?)))
+pub(super) fn odd(rows: &[MountRow]) -> Option<&MountRow> {
+    rows.iter().find(|r| r.odd.is_some())
 }
 
 fn row(words: &[&str], line: u32) -> Option<MountRow> {

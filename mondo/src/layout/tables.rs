@@ -48,6 +48,15 @@ pub struct DfRow {
     pub available: u64,
 }
 
+/// `df -i`: a device, all its inodes and those in use, where these are known.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct InodeRow {
+    pub device: String,
+    pub target: String,
+    pub all: u64,
+    pub used: Option<u64>,
+}
+
 /// `/proc/swaps`.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Swap {
@@ -380,10 +389,12 @@ fn df_row(line: &str) -> Option<(&str, Numbers, &str)> {
 }
 
 /// The rows of either `df`, as F takes them.  Its header is in the language
-/// of whoever made the backup, so it is told by not being a row.
+/// of whoever made the backup, so it is told by not being a row; but it has one
+/// of UNITS in any, if there are some.
 fn df_rows<T>(
     what: &str,
     text: &[u8],
+    units: &[&str],
     f: impl Fn(&str, Numbers, &str) -> Option<Option<T>>,
 ) -> Result<Vec<T>, NotUnderstood> {
     let mut out = Vec::new();
@@ -397,7 +408,7 @@ fn df_rows<T>(
         let row = df_row(line);
         if !header {
             header = true;
-            if row.is_some() {
+            if row.is_some() || !units.is_empty() && !units.iter().any(|u| line.contains(u)) {
                 return Err(bad(what, n, line));
             }
             continue;
@@ -413,40 +424,55 @@ fn df_rows<T>(
 /// users, so the two are the whole, but for so many KiB.
 fn adds_up([total, used, available, percent]: [u64; 4], exact: Option<u64>) -> bool {
     let all = used.saturating_add(available);
-    let share = used.saturating_mul(100).div_ceil(all.max(1));
-    share.abs_diff(percent) <= 1 && exact.map_or(all <= total, |by| all.abs_diff(total) <= by)
+    let used = used.saturating_mul(100);
+    let share = used.div_ceil(all.max(1));
+    // `df` counts in the file system's own blocks, which are whole KiB everywhere but in
+    // a FAT.  The one of the uutils works with fractions, and can round a whole number up.
+    let off = match exact {
+        Some(1) => share.abs_diff(percent) <= 1,
+        _ => percent == share || percent == share + 1 && used % all.max(1) == 0,
+    };
+    off && exact.map_or(all <= total, |by| all.abs_diff(total) <= by)
 }
 
 /// Rows without numbers aren't in it (`-`, as systemd's automounts), nor those
-/// whose numbers contradict each other: one of them is damaged.
+/// whose numbers contradict each other: one of them is damaged.  A variable such
+/// as `BLOCK_SIZE` makes `df` count in other units than KiB, which the header
+/// shows: that isn't read.
 ///
 /// # Errors
 ///
 /// As `fstab`.
 pub fn df(text: &[u8]) -> Result<Vec<DfRow>, NotUnderstood> {
-    df_rows("the log's df section", text, |head, numbers, target| {
-        let (device, kind) = head.rsplit_once(' ')?;
-        let [Some(total), Some(used), Some(available), Some(percent)] = numbers else {
-            return Some(None);
-        };
-        let exact = match kind {
-            "xfs" => Some(0),
-            // Clusters can be of 512 bytes, and `df` rounds each number up.
-            "vfat" => Some(1),
-            _ => None,
-        };
-        if !adds_up([total, used, available, percent], exact) {
-            return Some(None);
-        }
-        Some(Some(DfRow {
-            device: device.trim_end().into(),
-            kind: kind.into(),
-            target: target.into(),
-            total,
-            used,
-            available,
-        }))
-    })
+    let units = ["1K", "1024"];
+    df_rows(
+        "the log's df section",
+        text,
+        &units,
+        |head, numbers, target| {
+            let (device, kind) = head.rsplit_once(' ')?;
+            let [Some(total), Some(used), Some(available), Some(percent)] = numbers else {
+                return Some(None);
+            };
+            let exact = match kind {
+                "xfs" => Some(0),
+                // Clusters can be of 512 bytes, and `df` rounds each number up.
+                "vfat" => Some(1),
+                _ => None,
+            };
+            if !adds_up([total, used, available, percent], exact) {
+                return Some(None);
+            }
+            Some(Some(DfRow {
+                device: device.trim_end().into(),
+                kind: kind.into(),
+                target: target.into(),
+                total,
+                used,
+                available,
+            }))
+        },
+    )
 }
 
 /// Each device and all its inodes; 0 where the file system has no count.
@@ -455,14 +481,25 @@ pub fn df(text: &[u8]) -> Result<Vec<DfRow>, NotUnderstood> {
 /// # Errors
 ///
 /// As `fstab`.
-pub fn df_inodes(text: &[u8]) -> Result<Vec<(String, u64)>, NotUnderstood> {
-    df_rows("the log's df -i section", text, |head, numbers, _| {
-        let [all, Some(used), Some(free), _] = numbers else {
-            return Some(numbers[0].map(|all| (head.into(), all)));
-        };
-        let all = all.filter(|all| used.checked_add(free) == Some(*all));
-        Some(all.map(|all| (head.into(), all)))
-    })
+pub fn df_inodes(text: &[u8]) -> Result<Vec<InodeRow>, NotUnderstood> {
+    df_rows(
+        "the log's df -i section",
+        text,
+        &[],
+        |head, numbers, target| {
+            let row = |all, used| InodeRow {
+                device: head.into(),
+                target: target.into(),
+                all,
+                used,
+            };
+            let [all, Some(used), Some(free), _] = numbers else {
+                return Some(numbers[0].map(|all| row(all, None)));
+            };
+            let all = all.filter(|all| used.checked_add(free) == Some(*all));
+            Some(all.map(|all| row(all, Some(used))))
+        },
+    )
 }
 
 /// `/proc/partitions`: names without `/dev/`, and KiB.
@@ -651,7 +688,7 @@ mod tests {
             let ok = n == ROWS_MAX;
             let mount = "/dev/vda1 on / type ext4 (rw)\n".repeat(n);
             assert_eq!(mounts(mount.as_bytes()).is_ok(), ok);
-            let text = rows("Filesystem x", "/dev/vda1 ext4 9 5 4 56% /\n", n);
+            let text = rows("Filesystem 1K", "/dev/vda1 ext4 9 5 4 56% /\n", n);
             assert_eq!(df(&text).is_ok(), ok);
             let text = rows("major minor  #blocks  name", " 8 0 5 vda\n", n);
             assert_eq!(partitions(&text).is_ok(), ok);
@@ -760,7 +797,8 @@ mod tests {
         assert!(!all.iter().any(|r| r.device == "systemd-1"));
         let inodes = df_inodes(section(&log.df_inodes)).unwrap();
         for all in [("/dev/vda3", 861_568), ("/dev/vda1", 62464)] {
-            assert!(inodes.contains(&(all.0.into(), all.1)));
+            let own = |i: &InodeRow| (&i.device[..], i.all) == all && i.used.is_some();
+            assert!(inodes.iter().any(own), "{all:?}");
         }
 
         let german = "Dateisystem Typ 1K-Blöcke Benutzt Verfügbar Verw% Eingehängt auf\n\
@@ -775,22 +813,39 @@ mod tests {
         assert_eq!(rows[1].target, "/mnt/my 1 2 3 4% disk");
         for bad in [
             "/dev/sda1 ext4 10 4 6 40% /\n",
-            "Filesystem Type\n/dev/sda1 ext4 10 4 6 40%\n",
-            "Filesystem Type\n/dev/sda1 ext4 10 4 6 40 /\n",
-            "Filesystem Type\n/dev/sda1 ext4 10 4 -6 40% /\n",
-            "Filesystem Type\n/dev/sda1 10 4 6 40% /\n",
-            "Filesystem Type\n/dev/sda1 ext4 99999999999999999999 4 6 40% /\n",
+            "Filesystem Type 1K-blocks\n/dev/sda1 ext4 10 4 6 40%\n",
+            "Filesystem Type 1K-blocks\n/dev/sda1 ext4 10 4 6 40 /\n",
+            "Filesystem Type 1K-blocks\n/dev/sda1 ext4 10 4 -6 40% /\n",
+            "Filesystem Type 1K-blocks\n/dev/sda1 10 4 6 40% /\n",
+            "Filesystem Type 1K-blocks\n/dev/sda1 ext4 99999999999999999999 4 6 40% /\n",
         ] {
             assert!(df(bad.as_bytes()).is_err(), "{bad}");
         }
         assert_eq!(df(b"").unwrap(), []);
     }
 
+    #[test]
+    fn df_counts_in_kib_or_isnt_read() {
+        // LC_ALL, BLOCK_SIZE and POSIXLY_CORRECT are root's own.
+        for (header, good) in [
+            ("Filesystem Type 1K-blocks", true),
+            ("Sys. de fichiers Type blocs de 1K", true),
+            ("Filesystem Type 1024-blocks", true),
+            ("Filesystem Type 1M-blocks", false),
+            ("Filesystem Type 512B-blocks", false),
+            ("Filesystem Type Size", false),
+        ] {
+            let text = format!("{header}\n/dev/sda1 ext4 10 4 6 40% /\n");
+            assert_eq!(df(text.as_bytes()).is_ok(), good, "{header}");
+        }
+        assert!(df_inodes(b"Filesystem Inodes\n/dev/sda1 10 4 6 40% /\n").is_ok());
+    }
+
     /// A digit that is wrong would be a size nobody can check else.
     #[test]
     fn rows_of_df_that_contradict_themselves_are_left_out() {
         let there = |row: &str| {
-            let text = format!("Filesystem Type\n/dev/a {row} /\n");
+            let text = format!("Filesystem Type 1K-blocks\n/dev/a {row} /\n");
             df(text.as_bytes()).unwrap().len() == 1
         };
         for good in [
@@ -810,7 +865,13 @@ mod tests {
             assert!(!there(bad), "{bad}");
         }
         let text = b"Filesystem Inodes\n/dev/a 10 4 6 40% /\n/dev/b 10 4 5 40% /b\n";
-        assert_eq!(df_inodes(text).unwrap(), [("/dev/a".into(), 10)]);
+        let one = InodeRow {
+            device: "/dev/a".into(),
+            target: "/".into(),
+            all: 10,
+            used: Some(4),
+        };
+        assert_eq!(df_inodes(text).unwrap(), [one]);
     }
 
     #[test]
@@ -865,6 +926,31 @@ mod tests {
         assert_eq!((empty.signature, empty.grub), (0, false));
         for n in [0, 0x5c, 443] {
             assert!(mbr(&vec![0; n]).is_err(), "{n}");
+        }
+    }
+
+    /// A percentage that is off by one is a damaged digit, but for what a `df` does.
+    #[test]
+    fn the_percentage_is_rounded_as_df_rounds_it() {
+        // 10.4 % of it.
+        let boot = |percent| [999_320, 93_608, 804_940, percent];
+        let half = |percent| [1000, 500, 500, percent];
+        for (row, exact, want) in [
+            (boot(11), None, true),
+            (boot(10), None, false),
+            (boot(12), None, false),
+            (boot(11), Some(4), false),
+            (half(50), None, true),
+            (half(51), None, true),
+            (half(49), None, false),
+            (half(52), None, false),
+            (half(50), Some(4), true),
+            // A FAT's numbers are rounded before.
+            (half(49), Some(1), true),
+            (half(51), Some(1), true),
+            (half(52), Some(1), false),
+        ] {
+            assert_eq!(adds_up(row, exact), want, "{row:?} {exact:?}");
         }
     }
 }

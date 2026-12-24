@@ -425,6 +425,38 @@ fn extents(lv: &Value, group: &str) -> Result<(Vec<Run>, u64), Refusal> {
 /// with its end.
 type Used = (String, u64, Vec<(u64, u64)>);
 
+/// LVM's label is in the first four sectors, and what follows it is on the next
+/// page.
+const LVM_LABEL: u64 = 4096;
+/// Where LVM has the first extent, unless it was told otherwise or the disk
+/// asks for more: since 2.02.73, of 2010.
+const LVM_START: u64 = 1 << 20;
+
+/// How many extents of EXTENT bytes the PV P has, if DEVICE, with sectors of SECTOR
+/// bytes, has room for them.
+fn pv_extents(
+    p: &Value,
+    group: &str,
+    extent: u64,
+    device: &str,
+    sector: u64,
+) -> Result<u64, Refusal> {
+    let number = |key| number_of(p, key, group);
+    let (size, start) = (number("dev_size_bytes")?, number("pe_start_bytes")?);
+    let count = number("pe_count")?;
+    let end = count.checked_mul(extent).and_then(|n| n.checked_add(start));
+    let why = if start < LVM_LABEL {
+        "its extents begin where LVM has its own label on"
+    } else if start % sector != 0 {
+        "its extents begin inside a sector of"
+    } else if end.is_none_or(|e| e > size) {
+        "its extents don't fit on"
+    } else {
+        return Ok(count);
+    };
+    Err(stale(group, &format!("{why} {device}")))
+}
+
 /// The group as its file has it, once nothing speaks against the file.
 fn from_file(
     work: &mut Work<'_>,
@@ -481,15 +513,7 @@ fn from_file(
                 ),
             ));
         }
-        let start = number_of(p, "pe_start_bytes", &g.name)?;
-        let count = number_of(p, "pe_count", &g.name)?;
-        let end = count.checked_mul(extent).and_then(|n| n.checked_add(start));
-        if end.is_none_or(|e| e > size) {
-            return Err(stale(
-                &g.name,
-                &format!("its extents don't fit on {device}"),
-            ));
-        }
+        let count = pv_extents(p, &g.name, extent, &device, disk.sector)?;
         let name = p.get_str("name").unwrap_or("").to_string();
         used.insert(name, (device.clone(), count, Vec::new()));
         pvs.push(with_device(p, &device));
@@ -527,11 +551,41 @@ fn from_file(
     let path = format!("/storage/lvm/volume_groups/{}", work.volumes.groups.len());
     if sure {
         work.marks
-            .checked(path, Whence::File, &source, &["mountlist", "fdisk"]);
+            .checked(path.clone(), Whence::File, &source, &["mountlist", "fdisk"]);
     } else {
-        unchecked(work, &g.name, &listing(&volumes, extent), (path, &source));
+        let volumes = listing(&volumes, extent);
+        unchecked(work, &g.name, &volumes, (path.clone(), &source));
     }
+    odd_starts(work, &value, &path, &source);
     Ok((value, volumes))
+}
+
+/// An open point for each PV of the GROUP at PATH, from the file SOURCE, that has
+/// its first extent where LVM usually doesn't.  Nothing else in a backup has
+/// the number, and any that fits will do for `load`: so that is all that
+/// can show that it is a wrong one.
+fn odd_starts(work: &mut Work<'_>, group: &Value, path: &str, source: &str) {
+    for (i, p) in group.arr_at(&["physical_volumes"]).iter().enumerate() {
+        let start = p.get_u64("pe_start_bytes");
+        let Some(start) = start.filter(|s| *s != LVM_START) else {
+            continue;
+        };
+        let device = p.get_str("device").unwrap_or_default();
+        let words = Words {
+            what: format!(
+                "LVM's room for volumes on {device} begins {start} bytes from its start, as {source} has it"
+            ),
+            why: format!("LVM's usual is {LVM_START}, and nothing else in the backup says it"),
+            risk:
+                "the volumes lie elsewhere on the disk than they did.  Their files are the same, \
+                   but can be slower to read and write"
+                    .into(),
+            ..Words::default()
+        };
+        let at = format!("{path}/physical_volumes/{i}/pe_start_bytes");
+        let from = (Whence::File, source);
+        work.marks.guess("lvm_start", vec![at], from, words);
+    }
 }
 
 /// The VOLUMES of GROUP at PATH are SOURCE's, and nothing says that it is new.
@@ -1066,10 +1120,49 @@ mod tests {
             change(&mut f);
             refused(&f, &[], "lvm_stale", text);
         }
+        // Inside a sector of 4096 bytes: the kernel makes no volume there.
+        let mut f = rlvm();
+        let disk = &mut here(&mut f.fdisk)[0];
+        disk.sector_size = Some(4096);
+        for p in &mut disk.parts {
+            (p.start, p.sectors) = (p.start / 8, p.sectors / 8);
+        }
+        made(&f, &[]);
+        set(
+            group(&mut f),
+            "/physical_volumes/0/pe_start_bytes",
+            (1u64 << 20) - 512,
+        );
+        refused(&f, &[], "lvm_stale", "begin inside a sector");
+        let start = "/physical_volumes/0/pe_start_bytes";
+        let mut f = rlvm();
+        set(group(&mut f), start, 2048u64);
+        refused(&f, &[], "lvm_stale", "LVM has its own label on vda3");
         // The right percent, rounded down.
         let mut f = rlvm();
         here(&mut f.lvm_commands).volumes[1].size = Some(LvmSize::Percent(89));
         assert_eq!(open(&made(&f, &[])), ["xfs_features"]);
+    }
+
+    /// Only that it is an odd one can show that it is wrong.
+    #[test]
+    fn a_group_that_begins_where_lvm_has_none_begin_is_told_of() {
+        let at = "/storage/lvm/volume_groups/0/physical_volumes/0/pe_start_bytes";
+        // As a flipped bit has it, as LVM had it before 2010, and the least.
+        for start in [2008 * 512, 384 * 512, 4096u64] {
+            let mut f = rlvm();
+            set(group(&mut f), "/physical_volumes/0/pe_start_bytes", start);
+            let v = made(&f, &[]);
+            assert_eq!(open(&v), ["lvm_start", "xfs_features"]);
+            assert_eq!(super::super::testing::at(&v, at).as_u64(), Some(start));
+            let text = told(&v, "lvm_start", "what");
+            let want = format!("on vda3 begins {start} bytes from its start, as /etc/lvm/backup/");
+            assert!(text.contains(&want), "{text}");
+            let v = v.arr_at(&["mondo", "open"]).iter();
+            let mut v = v.filter(|o| o.get_str("code") == Some("lvm_start"));
+            assert_eq!(v.next().unwrap().arr_at(&["paths"]), [Value::from(at)]);
+        }
+        assert_eq!(open(&made(&rlvm(), &[])), ["xfs_features"]);
     }
 
     #[test]

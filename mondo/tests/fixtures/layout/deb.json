@@ -571,8 +571,8 @@
         "from": "file",
         "source": "/etc/mke2fs.conf",
         "what": "ext4 on vda1, vda3: block size 4096, inode size 256, features has_journal ext_attr resize_inode dir_index filetype extent 64bit flex_bg sparse_super large_file huge_file dir_nlink extra_isize metadata_csum",
-        "why": "Mondo doesn't record which features a file system had",
-        "risk": "the system doesn't start if its GRUB or its kernel can't read one of them",
+        "why": "Mondo doesn't record which features a file system had.  Nor does it record other settings, such as what the kernel does after an error (`tune2fs -e`): the new file system has the usual ones",
+        "risk": "the system doesn't start if its GRUB or its kernel can't read one of them; if the blocks of a file system had another size, its numbers of blocks (all, free, kept for root), the groups of blocks and inodes, the first block and the room to grow were others too",
         "change": []
       }
     ],
@@ -588,6 +588,10 @@
       {
         "code": "no_label",
         "text": "nothing in the backup names a label of vda1, vda2, vda3: if there was one, it is lost"
+      },
+      {
+        "code": "left_out",
+        "text": "not in the backup, so gone after a restore: whatever was in /media, which Mondo never saves, and in /mnt/work, which was excluded when the backup was made.  Nor is what was in /tmp, /run, /mnt/cdrom and /mnt/floppy"
       }
     ],
     "disks": [
@@ -599,7 +603,7 @@
     ],
     "accepted": {
       "when": "2026-12-22T12:30:00Z",
-      "sha256": "2edbc8a10b2d2eecc66e61b86f67f40de2cb1edd9a98e7536a4c1f81cb323f54"
+      "sha256": "a882b14e5099ea9094b7456f3859198e4c7ecb626d39884680846968c5137474"
     }
   }
 }

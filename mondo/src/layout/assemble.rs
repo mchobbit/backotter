@@ -21,10 +21,8 @@ pub const SCHEMA: u64 = 2;
 pub(super) fn layout(work: &Work<'_>, boot: Boot, answers: &Answers) -> Value {
     let disks: Vec<Value> = work.disks.iter().map(|d| disk(work, d)).collect();
     let dm: Vec<Value> = work.volumes.lvs.iter().map(|l| volume(work, l)).collect();
-    // Nothing loads a draft.  An answer waits for a yes too.
-    let open = !work.marks.open.is_empty() || !answers.0.is_empty();
     Obj::new()
-        .set("format", if open { DRAFT } else { READY })
+        .set("format", format(work, answers))
         .set("schema", 1u64)
         .set("privileged", true)
         .set("host", boot.host)
@@ -46,6 +44,18 @@ pub(super) fn layout(work: &Work<'_>, boot: Boot, answers: &Answers) -> Value {
         .set("boot", boot.section)
         .set("mondo", mondo(work, answers))
         .build()
+}
+
+/// Nothing loads a draft.  An answer waits for a yes too.
+fn format(work: &Work<'_>, answers: &Answers) -> &'static str {
+    let open = !work.marks.open.is_empty() || !answers.0.is_empty();
+    if open { DRAFT } else { READY }
+}
+
+/// LAYOUT with the open points that there are by now: one was about it.
+pub(super) fn opened(layout: &mut Value, work: &Work<'_>, answers: &Answers) {
+    layout.put("format", format(work, answers));
+    layout.put("mondo", mondo(work, answers));
 }
 
 fn disk(work: &Work<'_>, d: &Disk) -> Value {
@@ -205,6 +215,7 @@ fn open(o: &Open) -> Value {
         OpenKind::LeftOut => "left_out",
         OpenKind::Answer => "answer",
         OpenKind::Unproven => "unproven",
+        OpenKind::Possible => "possible",
     };
     Obj::new()
         .set("code", o.code)

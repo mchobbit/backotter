@@ -3,13 +3,19 @@
 Restores a [Mondo Rescue](http://www.mondorescue.org/) backup, with bko-holt.
 It reads Mondo's media itself; neither Mondo nor afio nor star is needed.
 
-    bko-mondo check  --media DIR [--media DIR]... [--json]
+    bko-mondo check  --media DIR [--media DIR]... [--layout FILE] [--json]
     bko-mondo layout --media DIR [--media DIR]... [--set NAME=VALUE]... [--output FILE] [--json]
     bko-mondo layout --check FILE  --media DIR [--media DIR]... [--json]
     bko-mondo layout --accept FILE --media DIR [--media DIR]... [--hash HEX] [--json]
     bko-mondo unpack --media DIR [--media DIR]... [--target DIR] [--layout FILE] [--dry-run] [--json]
 
-`check` reads a whole backup and writes nothing.  It needs no root.
+`check` reads a whole backup and writes nothing.  It needs no root.  With
+`--layout` it also says whether the files fit on the layout's file systems.  They
+can need more room than they took on the old machine: a file with several names (hard
+links) comes back as one file for each of Mondo's sets that has a name of it.  So a
+system with many of them, flatpak's for one, may not fit on a disk of the old size.
+Where that is likely `layout` warns of it, and names the `--fit` for a larger disk.
+`unpack` counts before it writes, and refuses what doesn't fit.
 
 `layout` works out from Mondo's records how the disks were divided, and writes
 that as a layout for `bko-holt load`.  It needs no root and touches no disk.
@@ -57,11 +63,12 @@ gives the same as one document.
 
 | Exit | Meaning |
 |---|---|
-| 0 | everything restored (`check`: no damage found); there may be notes |
+| 0 | everything restored (`check`: no damage found, and with `--layout` the files fit); there may be notes |
 | 1 | writing began and had to stop, a full disk for one: make the file systems again |
 | 2 | bad arguments |
 | 3 | refused, nothing was written |
 | 4 | finished, but something isn't as in the backup |
+| 7 | only `check --layout`: the files don't fit on the layout's file systems, or may not, whatever else is wrong |
 
 For `layout`, 0 means that nothing waits for a yes, and 4 that something does.
 4 is the usual end of a new layout: Mondo doesn't record which features a file
@@ -87,7 +94,7 @@ system had.  An unattended restore goes on only after `--check` ended with 0.
   systems started: Debian 12 with BIOS, Ubuntu 24.04 with UEFI and Secure Boot,
   and Rocky Linux 10 on LVM with SELinux.
 - What the backup never held can't come back: fractions of seconds in times,
-  inode flags, most holes in small files, hard links between file sets, and in
+  inode flags, most holes in files of up to 64 MiB, hard links between file sets, and in
   an afio backup made without Mondo's `-z` all xattrs, ACLs, capabilities and
   SELinux labels.  star's sets have their own.
 - gzip is built in.  Backups packed otherwise, and all star ones, need

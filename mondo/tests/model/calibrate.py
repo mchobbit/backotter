@@ -44,6 +44,12 @@ VIRTUAL = """autofs binfmt_misc bpf cgroup cgroup2 configfs debugfs devpts devtm
 NO_DISK = r"(?:ram|loop|fd|sr|zram)\d+"
 
 COMMENT = "a dump has no comments"
+MEMTEST = "a dump has the kernels of /boot alone, and memtest86+ is none, for `layout` neither"
+
+# The files beside os-release that name one: names.rs has them as RELEASES.
+RELEASES = (r"etc/(?:debian_version|(?:lsb|redhat|rocky|almalinux|centos)-release)"
+            r"|usr/lib/fedora-release")
+RELEASE = "`layout` asks it only where no os-release says what the system is, and make.py leaves it out"
 
 # What may be different: the record, what is taken out of its lines on both
 # sides, and why.  A pattern with a group hides the group alone, one without
@@ -77,6 +83,8 @@ ALLOWED = [
     ("crypttab", r"\s*(?:#.*)?", COMMENT),
     ("resume", r"\s*(?:#.*)?", COMMENT),
     ("odd", r"d .*", "directories: a dump lists files"),
+    ("odd", rf"l (?:{RELEASES})", RELEASE),
+    ("grub.cfg", r"kernel memtest86\+\S*", MEMTEST),
     ("system.devices", r"\s*(?:#.*)?", COMMENT),
     ("system.devices", r"VERSION=(.*)", "it counts how often LVM wrote the file"),
     ("log remarks", r"include_paths.*", "how the backup was made: the user's choice"),
@@ -87,11 +95,13 @@ SKIPPED = [
     (r"dump\.json", "it is the dump itself"),
     (r"templates|stops", "make.py's own notes, not Mondo's"),
     (r"serial", "Mondo makes up a new one for each backup"),
+    (r"room", "how full Mondo made each set: a dump has nothing of it, and make.py leaves it out"),
     (r"log", "its parts are, as `log ...`; `layout` reads nothing else in it"),
     (r"(?:records|files)/etc/mke2fs\.conf",
      "a dump doesn't have it, and make.py takes another machine's"),
     (r"files/etc/default/grub\.d/.*",
      "what it sets is, with default/grub; a dump doesn't have its name"),
+    (rf"files/(?:{RELEASES})", RELEASE),
 ]
 
 # Of these only a part is compared: that part, and why no more.
@@ -410,9 +420,10 @@ def difference(real, model):
 
 def remarks(data):
     """The other lines of the log that `layout` reads, from the word that counts on."""
-    lines = (re.search(r"(?:in|ex)clude_paths (?:is now|=) '.*|Excluding .* from mountlist.*", l)
-             for l in plain(data))
-    return [m[0] for m in lines if m]
+    lines = (re.search(r"(?:in|ex)clude_paths (?:is now|=) '.*|Excluding paths = '.*"
+                       "|Excluding .* from mountlist.*", l) for l in plain(data))
+    # Six letters by mkstemp in the names of Mondo's own directories.
+    return [re.sub(r"(/mondo\.(?:tmp|scratch)\.)\w{6}(?=\|)", r"\1…", m[0]) for m in lines if m]
 
 
 def numbers(data):
@@ -508,7 +519,13 @@ def compare(real, model, dump):
         one(name, record, form(real[name]), form(model[name]))
         if record in PARTS:
             out[-1][2][PARTS[record]] = 1
-    one("log remarks", "log remarks", remarks(real["log"]), remarks(model["log"]))
+    a, b = remarks(real["log"]), remarks(model["log"])
+    told = [l.startswith("Excluding paths") for l in a]
+    if not any(told):
+        b = [l for l in b if not l.startswith("Excluding paths")]
+    one("log remarks", "log remarks", a, b)
+    if not any(told):
+        out[-1][2]["cut.py left out the line `Excluding paths` until 2026-12-24"] = 1
     a, b = (typed(sections(x["log"])) for x in (real, model))
     for name in sorted(a.keys() | b.keys()):
         form = SECTIONS[name.removeprefix("log ")][1]
@@ -526,9 +543,15 @@ def compare(real, model, dump):
     loaders = [sorted(re.sub(r" [0-9a-f]{64} ", " ", l) for l in plain(f["loaders"]) if l)
                for f in (real, model)]
     one("loaders", "loaders", *loaders)
+    # Mondo backs up what is in a mounted snap; a dump leaves those mounts out.
+    images = re.findall(r" on (/.*) type squashfs \(", text(real["log"]))
     for name, how in (("below", counted), ("bigs", big_ones)):
         why = {}
-        out.append((name, how(real[name], model[name], dump, why), why))
+        lines = plain(real[name])
+        left = [l for l in lines if l.partition(" ")[2] not in images]
+        if left != lines:
+            why["a dump leaves out the images that are mounted: snaps"] = len(lines) - len(left)
+        out.append((name, how("\n".join(left).encode(), model[name], dump, why), why))
     return out
 
 
@@ -553,9 +576,14 @@ def others(data, dump, machine, why):
         elif re.match(r"(?:- )?boot/grub2?/", name) and not name.endswith("/grub.cfg"):
             reason = "a dump doesn't list GRUB's modules, fonts and languages"
             machine.guard("names", name)
+        elif re.match(r"(?:- )?boot/memtest86\+", name):
+            reason = MEMTEST
+            machine.guard("names", name)
         elif name.startswith("etc/default/grub.d/"):
             reason = "a dump has what these files set, not their names; what they set is compared"
             machine.guard("names", name)
+        elif re.fullmatch(RELEASES, name):
+            reason = RELEASE
         elif name in ("boot/efi", "boot/lost+found", "boot/loader", "boot/loader/entries",
                       "boot/grub", "boot/grub2") or \
                 re.fullmatch(r"(?:boot/efi|efi|boot)/EFI(?:/[^/]+)?", name, re.I) or \
@@ -651,17 +679,24 @@ def facts(listed, top, out):
                 break
         if WANTED.fullmatch(name) or name in small + there:
             names.append(f"{'-' if big else 0} {name}\n")
+    # find was told not to look at what the running system mounts there.  Mondo has the
+    # directories by name, in every backup of a whole system.
+    listed = {l.split(" ", 1)[1] for l in names}
+    names += [f"0 {n}\n" for n in ("dev", "proc", "run", "sys", "tmp") if n + "\n" not in listed]
     put = {"names": "".join(sorted(names, key=lambda l: l.split(" ", 1)[1])),
            "below": "".join(f"{n} /{d}\n" for d, n in sorted(below.items())),
            "bigs": "".join(f"{n} /{d}\n" for d, n in sorted(bigs.items())),
-           # It says `-I /etc`, which is so of this test alone.
-           "log": re.sub(r"^.*include_paths (is now|=) '(?!/').*\n", "", text(real["log"]), flags=re.M)}
+           # `-I /etc` is so of this test alone: without it Mondo writes one line, with `/`.
+           "log": re.sub("(include_paths = ').*'", r"\1/'", re.sub(
+               r"^.*include_paths is now '.*\n", "", text(real["log"]), flags=re.M))}
     leafs = {n.split(" ", 1)[1].rstrip("\n") for n in names}
     kinds = {p.strip("/"): k for k, _, p in rows}
     odd = {f"{kinds[n]} {n}\n" for n in leafs if kinds.get(n) in ("l", "d")
            and (n in small or re.fullmatch("(boot/efi|efi|boot)/efi/.+", n, re.I))
            and not any(o.startswith(n + "/") for o in leafs)}
     put["odd"] = "".join(sorted(odd))
+    # The medium's sets are those of /etc alone.
+    os.remove(os.path.join(out, "room"))
     for name, data in put.items():
         with open(os.path.join(out, name), "wb") as f:
             f.write(data.encode("utf-8", "surrogateescape"))

@@ -4,7 +4,7 @@
 use super::facts::Facts;
 use super::make::{NO_RECORD, Words, Work, guid};
 use super::mountlist::MountRow;
-use super::tables::{FstabLine, share};
+use super::tables::{FstabLine, Mounted, share};
 use super::{Level, Whence, refuse, signs, volumes};
 use crate::entry::show;
 use crate::json::{Obj, Value};
@@ -389,6 +389,36 @@ fn reason(facts: &Facts, spec: &str) -> String {
     })
 }
 
+/// That the files below the mount point of L are none of what L names, whose
+/// device nothing in the backup has: the boot goes on without it, and it wasn't
+/// mounted.  Else why not, for the refusal.
+///
+/// It takes the log's list of mounts to say so.  Without that the files can be
+/// those of a disk that Mindi leaves out of the mountlist, and it does that with an
+/// encrypted one that was opened by a name without a digit.  `df` alone won't do:
+/// it doesn't have what is mounted when somebody looks (`x-systemd.automount`).
+fn idle(facts: &Facts, l: &FstabLine) -> Result<(), String> {
+    if !optional(l) || refuse::system_dir(&l.file) {
+        return Err(String::new());
+    }
+    // One without `/` can't be the whole list.
+    let whole = |m: &&Vec<Mounted>| m.iter().any(|m| m.target == "/");
+    let Some(mounts) = facts.mounts.here().filter(whole) else {
+        let text = ".  The backup has files from there, and without the log's list of mounts it \
+                    can't be told what they were on";
+        return Err(text.into());
+    };
+    let rows = facts.mountlist.here().into_iter().flatten();
+    let rows = rows.map(|r| (&r.device, &r.mount));
+    let df = facts.df.here().into_iter().flatten();
+    let all = mounts.iter().map(|m| (&m.source, &m.target));
+    let mut all = rows.chain(all).chain(df.map(|d| (&d.device, &d.target)));
+    match all.find(|(_, at)| **at == l.file) {
+        None => Ok(()),
+        Some((d, _)) => Err(format!(", though {} was there", show(d.as_bytes()))),
+    }
+}
+
 /// Whether the line L of `/etc/fstab` mounts, or turns on, what R names.
 fn is_of(l: &FstabLine, r: &MountRow) -> bool {
     if !is_swap(l) {
@@ -473,16 +503,18 @@ fn fstab(work: &mut Work<'_>, open: &mut Named) -> Result<Vec<Value>, Refusal> {
             if let Some(on) = on {
                 away.push((l.line, on));
             } else if on_disk(l) {
+                let why = reason(facts, &l.spec);
                 if at.is_some_and(|m| refuse::needed(facts, m)) {
-                    let why = reason(facts, &l.spec);
-                    let text = format!(
-                        "/etc/fstab, line {}, names {spec} for {file}, which nothing in the \
-                         backup has{why}",
-                        l.line
-                    );
-                    return Err(Refusal::new("reference", text));
+                    if let Err(but) = idle(facts, l) {
+                        let text = format!(
+                            "/etc/fstab, line {}, names {spec} for {file}, which nothing in \
+                             the backup has{but}{why}",
+                            l.line
+                        );
+                        return Err(Refusal::new("reference", text));
+                    }
                 }
-                missing.push((l, reason(facts, &l.spec)));
+                missing.push((l, why));
             }
             continue;
         };
@@ -648,15 +680,38 @@ fn agrees(work: &Work<'_>, l: &FstabLine, name: &str) -> Result<(), Refusal> {
 /// start without.  PLACE is where the layout has it.
 fn gone(work: &mut Work<'_>, l: &FstabLine, why: &str, place: Option<usize>) {
     let (spec, file) = (show(l.spec.as_bytes()), show(l.file.as_bytes()));
-    if optional(l) {
-        let text = format!("/etc/fstab names {spec} for {file}, which isn't in the backup{why}");
-        work.marks.note("mount_missing", text);
-        return;
-    }
     let mut paths: Vec<String> = place
         .map(|k| format!("/storage/fstab/{k}/resolves_to"))
         .into_iter()
         .collect();
+    let from = (Whence::File, "/etc/fstab");
+    if optional(l) {
+        // As on many a sound machine: a line for a USB disk.
+        if refuse::files_at(work.facts, &l.file) == 0 {
+            let text =
+                format!("/etc/fstab names {spec} for {file}, which isn't in the backup{why}");
+            work.marks.note("mount_missing", text);
+            return;
+        }
+        // `idle`, or it would have been refused.
+        let words = Words {
+            what: format!(
+                "/etc/fstab names {spec} for {file}, which no record has: it isn't made, and the \
+                 line stays and does nothing until such a disk is there"
+            ),
+            why: format!(
+                "by Mondo's log nothing was mounted there, but the backup has files from \
+                 there{why}"
+            ),
+            risk: "what is on that disk isn't in this backup.  The files that the backup has \
+                   from there go into the file system above, where the log says they were"
+                .into(),
+            level: Some(Level::Loss),
+            ..Words::default()
+        };
+        work.marks.left_out("mount_missing", paths, from, words);
+        return;
+    }
     let mut but = String::new();
     if is_swap(l) {
         // Perhaps it is one of these that the line means.
@@ -678,7 +733,6 @@ fn gone(work: &mut Work<'_>, l: &FstabLine, why: &str, place: Option<usize>) {
         risk: "the restored system waits for it at boot, and may stop there".into(),
         ..Words::default()
     };
-    let from = (Whence::File, "/etc/fstab");
     work.marks.left_out("mount_missing", paths, from, words);
 }
 
@@ -1075,6 +1129,21 @@ fn unused(work: &mut Work<'_>, fstab: &[Value]) {
     }
 }
 
+/// The device that is at TARGET by `df` in the log, or by the mountlist, if none of
+/// `mount`'s lines for TARGET has that one.
+fn elsewhere(work: &Work<'_>, target: &str) -> Option<(&'static str, String)> {
+    let facts = work.facts;
+    let df = facts.df.here().into_iter().flatten();
+    let df = df.map(|d| ("`df` in Mondo's log", &d.device, &d.target));
+    let rows = facts.mountlist.here().into_iter().flatten();
+    let rows = rows.map(|r| ("mountlist.txt", &r.device, &r.mount));
+    let other = df.chain(rows).find(|(_, _, at)| *at == target);
+    let (by, name) = other.and_then(|(by, d, _)| Some((by, work.device(d)?)))?;
+    let mut mounts = facts.mounts.here().into_iter().flatten();
+    let same = mounts.any(|m| m.target == target && work.device(&m.source).as_ref() == Some(&name));
+    (!same).then_some((by, name))
+}
+
 /// `mount`'s lines for the devices of the layout.
 fn mounts(work: &mut Work<'_>) -> Vec<Value> {
     let mut out = Vec::new();
@@ -1083,6 +1152,22 @@ fn mounts(work: &mut Work<'_>) -> Vec<Value> {
         let Some(name) = work.device(&m.source) else {
             continue;
         };
+        if let Some((by, other)) = elsewhere(work, &m.target) {
+            let words = Words {
+                what: format!(
+                    "not known: what was mounted at {}",
+                    show(m.target.as_bytes())
+                ),
+                why: format!("`mount` in Mondo's log has {name}, but {by} has {other}"),
+                risk: "one of these records is damaged.  The layout goes by mountlist.txt and \
+                       /etc/fstab, so compare what is above with what you know of the system"
+                    .into(),
+                ..Words::default()
+            };
+            let from = (Whence::Record, "mount in Mondo's log");
+            work.marks.left_out("not_known", Vec::new(), from, words);
+            continue;
+        }
         // Mounted twice at one place it is there twice, and once is enough.
         if !seen.insert((&m.source, &m.target, &m.options)) {
             continue;
@@ -1156,6 +1241,40 @@ mod tests {
         let text = note.get_str("text").unwrap();
         assert_eq!(text.matches("resume=").count(), LOST_MAX);
         assert!(text.ends_with(", and more"));
+    }
+
+    /// With the device's number damaged, `/` seemed to be on `/boot`'s device.
+    #[test]
+    fn a_line_of_mount_against_df_is_told_of() {
+        let devices = |v: &Value| -> Vec<String> {
+            let all = v.arr_at(&["storage", "mounts"]).iter();
+            all.map(|m| m.get_str("device").unwrap().into()).collect()
+        };
+        let mut f = deb();
+        let good = made(&f, &[]);
+        assert!(!open(&good).contains(&"not_known"));
+        here(&mut f.mounts)[0].source = "/dev/vda1".into();
+        for (df, by) in [(true, "`df` in Mondo's log"), (false, "mountlist.txt")] {
+            if !df {
+                f.df = Found::Absent;
+            }
+            let v = made(&f, &[]);
+            assert_eq!(devices(&v), devices(&good)[1..]);
+            let mut all = v.arr_at(&["mondo", "open"]).iter();
+            let one = all
+                .find(|o| o.get_str("code") == Some("not_known"))
+                .unwrap();
+            assert_eq!(
+                one.get_str("what"),
+                Some("not known: what was mounted at /")
+            );
+            let why = format!("`mount` in Mondo's log has vda1, but {by} has vda3");
+            assert_eq!(one.get_str("why"), Some(&why[..]));
+        }
+        // Something mounted over another is there twice, and `df` has the last.
+        let mut f = deb();
+        mount(&mut f, "/dev/vda1 / ext4 rw");
+        assert!(!open(&made(&f, &[])).contains(&"not_known"));
     }
 
     /// The last row won, and `root=` was then the device of nothing.
@@ -1404,6 +1523,21 @@ mod tests {
         // With files it would be the file system above that gets them.
         below(&mut f, "mnt/usb", 1);
         refused(&f, &[], "reference", "no such device");
+        here(&mut f.fstab)[5].options = "defaults,nofail".into();
+        let v = made(&f, &[]);
+        assert_eq!(open(&v), ["ext_features", "mount_missing"]);
+        let mut all = v.arr_at(&["mondo", "open"]).iter();
+        let missing = all.find(|o| o.get_str("code") == Some("mount_missing"));
+        assert_eq!(missing.unwrap().get_str("level"), Some("loss"));
+        assert!(at(&v, "/storage/fstab/5/resolves_to").is_null());
+        let text = missing.unwrap().get_str("why").unwrap();
+        assert!(
+            text.ends_with(
+                "Mondo left UUID=99999999-2222-3333-4444-555555555555 out: no such device"
+            ),
+            "{text}"
+        );
+
         let mut f = deb();
         here(&mut f.fstab)[1].spec = lost.into();
         here(&mut f.mountlist).remove(1);
@@ -1411,6 +1545,56 @@ mod tests {
         let mut f = deb();
         here(&mut f.fstab).remove(0);
         refused(&f, &[], "reference", "no line for /");
+    }
+
+    /// The system starts without it.  But the files that are there can be its own,
+    /// and then they were on a disk that isn't made: an encrypted one, say, that
+    /// Mindi has left out.
+    #[test]
+    fn files_where_a_disk_is_missing_go_above_only_if_the_log_says_that_they_were_there() {
+        let lost = "UUID=99999999-2222-3333-4444-555555555555";
+        let with = |options: &str| {
+            let mut f = deb();
+            line(&mut f, &format!("{lost} /data ext4 {options}"));
+            below(&mut f, "data", 5000);
+            f
+        };
+        for options in ["nofail", "noauto", "defaults,noauto,user"] {
+            assert_eq!(
+                open(&made(&with(options), &[])),
+                ["ext_features", "mount_missing"]
+            );
+        }
+        refused(&with("defaults"), &[], "reference", "line 6, names");
+
+        // Something was, or can have been.
+        for m in [
+            "/dev/mapper/secret /data ext4 rw",
+            "systemd-1 /data autofs rw",
+        ] {
+            let mut f = with("nofail");
+            mount(&mut f, m);
+            let s = stopped(&f, &[]);
+            assert!(
+                ["reference", "luks"].contains(&s.why.code),
+                "{}",
+                s.why.text
+            );
+        }
+        let mut f = with("nofail");
+        mount(&mut f, "systemd-1 /data autofs rw");
+        refused(&f, &[], "reference", ", though systemd-1 was there");
+        let no_list = "without the log's list of mounts it can't be told what they were on";
+        refused(&no_log(with("nofail")), &[], "reference", no_list);
+        // Half a list is none.
+        let mut f = with("nofail");
+        here(&mut f.mounts).retain(|m| m.target != "/");
+        refused(&f, &[], "reference", no_list);
+
+        // The system's own directories must come back whatever fstab says.
+        let mut f = deb();
+        line(&mut f, &format!("{lost} /var ext4 nofail"));
+        refused(&f, &[], "reference", "for /var, which nothing");
     }
 
     #[test]

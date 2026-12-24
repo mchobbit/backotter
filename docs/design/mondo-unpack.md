@@ -37,7 +37,7 @@ Facts with no mark are real or run.
 
 ```
 bko-mondo unpack --media DIR [--media DIR]... [--target DIR] [--layout FILE] [--dry-run] [--json]
-bko-mondo check --media DIR [--media DIR]... [--json]
+bko-mondo check --media DIR [--media DIR]... [--layout FILE] [--json]
 ```
 
 DIR is a medium, mounted or copied; any order.  Mounting ISOs is the caller's
@@ -49,18 +49,37 @@ file systems are mounted in the target.  It changes nothing in what is
 restored.  At the end the report has the accepted points to look at: "The
 report".
 
+`check --layout FILE` says too whether the files fit on the file systems of that
+layout ("Room").  The layout has to be of this backup and needn't be accepted yet:
+who hears that a disk is too small doesn't go on with it.
+
 | Exit | Meaning |
 |---|---|
-| 0 | everything restored (`check`: no damage found).  Notes are possible, and one says what has no checksum: "Damage" |
+| 0 | everything restored (`check`: no damage found, and with `--layout` the files fit).  Notes are possible, and one says what has no checksum: "Damage" |
 | 1 | writing began and couldn't go on (no space, a write error, `syncfs` failed) |
 | 2 | bad arguments |
 | 3 | refused; nothing was written |
 | 4 | it ran to its end, and something isn't as in the backup |
+| 7 | only `check --layout`: the files don't fit on the layout's file systems, or it isn't certain that they do.  It says so whatever else is wrong with the backup; stdout has both |
 
-0 to 3 are bko-holt's numbers, with its meanings as near as they fit.
+0 to 3 are bko-holt's numbers, with its meanings as near as they fit.  5 and 6 are
+`bko-holt load`'s, with meanings that nothing here has, so that a script that runs both
+can't mix them up.
+
+With `--layout` the last two lines of `check` are one for the backup and one for the room:
+
+```
+Backup: no damage found.
+Room: the files DON'T FIT on the layout's file systems.  What to do is above.
+```
+
+The first can also be "Backup: something is damaged or missing: see above."  The second:
+"Room: the files fit on the layout's file systems." or "Room: it ISN'T CERTAIN that the
+files fit on the layout's file systems.  What to do is above."
 
 `--dry-run` makes every check of "Refusals", prints what would be restored
-and stops.  It doesn't read the sets; `check` does.  What the media alone
+and stops.  It reads the sets only where the lists can't tell whether the files
+fit ("Room"); `check` always does.  What the media alone
 already show to be missing (partition images, big files, lists) is in its
 report too, so it can end with exit 4.  `BKO_HOLT_NO_COMMIT` in
 the environment means `--dry-run`: who sets it wants nothing written by
@@ -147,6 +166,9 @@ The target [all `target` but the first]:
   place in the target, or is of another type.  ext2 to ext4 count as one type,
   and `noauto` lines count too, since `load` mounts them.
 
+And last, once the target is known: a file system that the files don't fit on
+[`no_room`], "Room".
+
 The media are opened without following a symbolic link and only as regular
 files, so a hostile medium can't have `archives/0.afio.gz` be a link to a
 disk or to the rescue system's own files.  What is there is looked at with
@@ -155,8 +177,8 @@ something.
 
 ## The order
 
-1. The refusals above.  A descriptor is opened on each file system of the
-   target.
+1. The refusals above, the room for the files last ("Room").  A descriptor is
+   opened on each file system of the target.
 2. The sets, 0 to the last: data, owner, mode, star's own xattrs but for ACLs,
    times.
 3. The big files, by number.
@@ -307,7 +329,7 @@ records the link count, so a group with fewer names in its set than its count
 is noted (`split_link`), with the names.  It's a note and not a loss: the
 backup itself holds copies, and the real one has 9 such names out of 11, as
 any Debian system would.  star has no count; one note for the backup says
-that such links can't be seen.
+that such links can't be seen.  Copies take room: "Room".
 
 Big files are the exception, and not a guess: slice 0 has the source's own
 device, inode, link count and ctime.  Two with the same device, inode, size,
@@ -315,13 +337,164 @@ owner, mode, mtime and ctime to the nanosecond, a link count over 1, and the
 same MD5 (not absent) were one file, so the second is made as a link, if one
 that came back whole still has a name on the target (above).
 
+### Decided: links across sets aren't joined for now
+
+**Not built for now; a larger disk does without it (user, 2026-12-24).**  It would change
+what a restore writes.  What follows is the analysis, for when it is wanted.
+
+Today names in different sets come back as separate files.  On elementary OS 8 that
+made 9.6 GiB of files 12.4 GiB: flatpak keeps each file under two or more names.
+36,733 files came back as several, and 81,038 names lost their link.
+
+What there is to compare:
+
+| | afio | star | big files |
+|---|---|---|---|
+| inode number | yes, whole for a file with several names.  Before afio 2.4.8 only its low 16 bits | no | yes |
+| device | its low 16 bits (all 32 in a 070727 header) | no | yes |
+| number of names | yes (070707 and 070717: its low 16 bits) | no | yes |
+| size, mode, owner | yes | yes | yes |
+| mtime | whole seconds | with nanoseconds, where there are any | with nanoseconds |
+| ctime | no | no | yes |
+| xattrs, ACLs | in Mondo's lists, by path, for each name | in the archive for each name, and in the lists | in the lists |
+| content | the first name's in **each** set | the same | an MD5 |
+
+- **star's sets can't be joined.**  Nothing in them says that two names in two
+  sets were one file, not even that a file had a second name.  Equal content is no
+  sign of it.  (For big files the question doesn't come up: they are joined
+  already, above.)
+- **afio's could**, if all of these agree: inode, device, number of names (over 1),
+  size, mode, owner, mtime, the xattrs and ACLs of both names, and the content,
+  byte for byte against the file that is already in the target.  The set has the
+  content anyway, so nothing has to be taken on trust, but each such file is read
+  back once.  And no more names may come together than the number of names says.
+
+What could go wrong:
+
+- **An inode number is used again.**  A backup takes minutes to hours.  A file goes,
+  and a new one gets its number before Mondo comes to the next set.  If all else
+  agrees too, two files become one, and a later write to one changes the other.  With
+  equal content, mtime and number of names that is very unlikely, but not with the
+  16-bit numbers of an old afio.  Its version isn't in the archive.  So sets whose
+  inode numbers all stay under 65536 would have to be left alone.
+- **The file changed between two sets.**  Then size, mtime or content differ, and both
+  states stay, as they do today.  A change of the attributes alone shows only in the
+  lists.
+- **Two file systems with one device number** in its low 16 bits, or subvolumes: the
+  same inode number in both.  The content protects from joining two different files,
+  not from joining two equal ones.
+- **A list is missing or damaged**: then what a name's attributes were isn't known,
+  and nothing may be joined.
+- **A later name replaces an earlier one** at the same path, or the first name is gone
+  by then: "Things in the way" has to hold for joined names too.
+- **The target can't link them** (another file system, FAT, 65,000 names): a copy, as
+  today.
+- **The room** is only won if the second name is compared while it is read and never
+  written.  What `check --layout` and `unpack` count ("Room") would have to follow the
+  same rule, or they would refuse what fits.
+
+How it would be tested:
+
+- made archives, in which each thing in the table differs by itself, once: none of
+  these may be joined.  And an inode number used again, an old afio's headers, a file
+  that changed, names over three sets, a damaged first name, a missing list;
+- a tree with links through afio in many small sets and back: the same links as
+  before (`the_same_tree_as_afio_and_star_give` has the comparison);
+- elementary8 on a disk of the old size, which fails today: `fsmeta.py`'s record of
+  the source and of the restored system must have the same link groups, and no group
+  that the source didn't have;
+- deb, ubuefi and debian13-4kn restored with and without it: only links may differ.
+
+It could be the default or an option.
+
+## Mount points
+
+`unpack` gives a directory what the backup says of it, and adds nothing of its own.  Where
+something was mounted during the backup, Mondo saw the top directory of **that** file system,
+and not the directory below it.  So a mount point comes back with the owner, the mode, the
+times and the attributes of what was mounted on it, its SELinux label among them.  This
+also goes for the mount points of what was left out (`-E`): of these Mondo saves the directory
+itself, only nothing that is in it.
+
+Seen on `rocky10-old`, by its records and Mondo's lists.  Its own directories below the mounts
+had other labels or none:
+
+| Directory | Label on the source, below the mount | In the backup, and restored |
+|---|---|---|
+| `/dev` | none | `device_t` |
+| `/proc` | none | `proc_t` |
+| `/sys` | none | `sysfs_t` |
+| `/run` | `root_t` | `var_run_t` |
+| `/mnt/work`, a disk of its own, left out with `-E` | `mnt_t` | none |
+
+For the first four that does no harm: the system mounts the same there again before anything
+looks at them, and Rocky started with SELinux enforcing.
+
+**A mount point can come back without any label**, as `/mnt/work` did.  That isn't because it
+was left out: `/proc`, `/sys` and `/run` were too, and have theirs.  It is because the disk
+mounted there had none on its top directory, as a file system has that was just made.
+Mondo's list then has nothing about the path, and `unpack` has nothing to set.  The report
+doesn't say so, since nothing is missing from what the backup has.
+
+- **Whom it can concern**: a user whose system enforces SELinux, and who had such a disk
+  mounted.  The kernel treats a directory without a label as `unlabeled_t`, and a service
+  that SELinux confines may be refused there.  (From knowledge of SELinux, not run.)
+- **When**: only while nothing is mounted on the directory.  Once a disk is, its own top
+  directory counts, with the label that has.
+- **What helps**: `restorecon /mnt/work` on the restored system, which sets the label that
+  the system's own rules have for that path; or a relabel of everything, `touch
+  /.autorelabel` and a restart.  (Not run.)
+
+## Mounted snaps
+
+snapd mounts each snap, an image `NAME_REVISION.snap`, below `/snap`.  Mondo goes by the
+path and not by what is mounted there, so it saves the image **and** every file in it.
+`unpack` restores all that the backup has: the image, and the files into the directory on
+which snapd mounts the image again at the first start.  From then on nobody sees them,
+but they take room.  On `ubuntu26-uefi` those are 11,243 paths and 391 MiB, of three images
+that take 118 MiB themselves.  No file of the user's is concerned.
+
+`layout` has a note of it, `snaps`, and the count of the room has these files among those of
+`/` (mondo-layout.md, "Mounted snaps").  Who wants the room back mounts the root file system
+a second time (`mount --bind / /mnt`) and empties the directories below `/mnt/snap` there.
+
+### Decided: they are kept
+
+**Kept, with the note on the page (user, 2026-12-24).**  Why it isn't simple to leave them
+out, should it come up again.  A path could be left out for certain only if all of this is
+so:
+
+1. The log's list of mounts has a squashfs at `/snap/NAME/REVISION`, with
+   `/var/lib/snapd/snaps/NAME_REVISION.snap` as its source, and the path is below it.
+   So all that Mondo saw there was the image's: a mount hides what is under it.
+2. That image is in the backup, and came back whole.  A set can't say so before it is
+   read, so the files would have to be left out later than the images are written.
+3. It will be mounted there again: `/etc/systemd/system/snap-NAME-REVISION.mount` is in the
+   backup, or the like of `snapd`'s for that version.
+
+The mount point itself must be made in any case, or nothing can be mounted there.
+
+What could go wrong:
+
+- **The image is damaged or missing.**  Then the loose files are the only copy there is.
+- **It isn't a snap.**  Any squashfs can be mounted anywhere, also one from a stick, that no
+  backup has.  Hence the names in 1, and not `squashfs` alone.
+- **There is no log**: nothing tells what was mounted, and all must come back.  The
+  names alone (`/snap/core24/1643/...`) are no proof.
+- **The count of the room** ("Room") must follow the same rule, or `unpack` would refuse what
+  fits.  And `check` must not call the paths missing.
+
+How it would be tested: `ubuntu26-uefi` with and without it.  After the first start
+`snap list` and `snap run` say the same, `fsmeta.py` sees the same system, and only the
+hidden files are gone.  Then the same with a damaged image, with an image that isn't in the
+backup, and without the log: nothing may be left out.
+
 ## Holes
 
 Mondo records no holes, except in star's own sparse maps.
 
-- **Big file**: slice 0 has the block count.  Fewer blocks than the size
-  needs: it had holes, and each aligned 4 KiB block of zeros becomes one.
-  Otherwise zeros are written.
+- **Big file**: slice 0 has the block count.  If it says that the file had holes
+  (below), each aligned 4 KiB block of zeros becomes one.  Otherwise zeros are written.
 - **star**: the archive's map, exactly.
 - **afio member**: up to 64 MiB long, written in full.  Longer, each aligned
   4 KiB block of zeros becomes a hole, also in the first 64 MiB.
@@ -345,9 +518,93 @@ where it has zeros: the same contents, and the swap rule still holds.
 
 How it is written, since a compressed member's length isn't known before its
 end: zero blocks are passed over and remembered (at most 8192 ranges for 64
-MiB).  At the end of a file of up to 64 MiB, zeros are written into them.  A
-file that goes past 64 MiB forgets the list, and `ftruncate` sets the length.
-Files that got holes are noted (`made_sparse`).
+MiB).  At the end of a file of up to 64 MiB, zeros are written into them.  In a
+longer one they are made real holes (below), and `ftruncate` sets the length.
+Files of which some blocks weren't written are noted (`made_sparse`).
+
+### Whether a big file had holes
+
+A file with fewer blocks than its length needs had some, on every file system.  But the
+block count has the file system's own blocks for the file in it too, those that say where
+its data are, and they can hide a small hole.  Whether it can still be told depends on the
+file system the file was on, which `mountlist.txt` has:
+
+- **ext2 and ext3**: a full file of S blocks has a map of exactly M blocks, which follows
+  from S: one for each 1024 blocks of data (with 4 KiB blocks) and those above them.  Of the
+  files longer than 12 blocks on `mx25`'s `/`, which is ext2, and `devuan6`'s, ext3, all
+  15,191 without a hole have exactly S + M blocks, and none of the 6 with holes has (from
+  the records of the sources).  An attribute list in a block of its own is one more.  Fewer
+  than S + M: it had holes.  `mx25`'s `locale-archive` has 18,120 blocks of data and 10 more where 19 belong: 9 blocks, 36 KiB,
+  were holes, though the count is more than the length needs.  A file with S or
+  S + 1 blocks counts as full: it may be one without such a map, as ext4 writes them on a
+  file system that was ext3 before.  So a hole of exactly M or M - 1 blocks stays hidden,
+  and so does one block in a file with an attribute list of its own.  A file that was just
+  written has its map already: these two set blocks aside at each write and not later (from
+  knowledge of the kernel, not run).
+- **ext4**: it can't be told, so a file with as many blocks as its length needs is taken as
+  full.  Its map takes nothing for up to four pieces, one block for up to 340, and so on, and
+  how many pieces a file was in nobody recorded.  The proof is one file on two systems:
+  `libwebkit2gtk-4.1.so.0.21.10`, with the same `sha256`, length and number of blocks on
+  `elementary8`, where it had no hole, and on `mint22-ext4`, where it had one of 4 KiB and
+  one block of map.  Holes for both would give one to a file that had none, and a file
+  filled with zeros on purpose must keep its room.  What can stay hidden is as much as the
+  map takes, as a rule 4 KiB a file.
+- **XFS and btrfs** don't count their map: fewer blocks than the length needs is all there
+  is to know, and it shows any hole.  What XFS had set aside behind the end of a growing file
+  is counted, so it can hide one of a file that was being written.
+
+### Real holes on XFS
+
+While a file grows XFS sets room aside behind its end, more the longer the file is.  Where
+`unpack` passes over zeros, that room is already there, and XFS keeps it as extents that
+nobody has written ("unwritten").  They read as zeros, so the contents are right, but they
+take room as if they had been written.  Seen on `rocky10-old`: `rpmdb.sqlite`, of 74.5 MiB,
+had 8 sectors (4 KiB) of hole on the source and none after the restore.
+
+So each range that was passed over is given back once the file has its length: `fallocate`
+with `FALLOC_FL_PUNCH_HOLE` and `FALLOC_FL_KEEP_SIZE`.  (User, 2026-12-24.)
+
+- Only whole blocks of the file system (as `statfs` has them, up to 64 KiB): asking for a
+  part of one frees nothing and takes time.  A range without a whole block is left alone.
+- A range that ends where the file ends is rounded up past that end.  Else the last block
+  of a hole at the end of a file, whose length is seldom a multiple of 4 KiB, stays
+  allocated.  The length doesn't change by it.
+- Only ranges that this run passed over in a file it is just making, so there are no data
+  in them.  Nothing is looked for with `SEEK_HOLE`.
+- The length is set before, the mode, owner, attributes and times after it.
+- A file with more than 8192 ranges gives back the earlier ones as the list fills, all but
+  the last, which may still grow.
+- A file system that can't do it (FAT, some network ones) is asked once for each file, and
+  the file stays as it was before this change.  Only a write error of the disk itself
+  (`EIO`, `EROFS`) stops the run, as any other.
+- star's own sparse files take the same way.
+- It takes time: a file with very many holes took 15.7 s on XFS where it had taken 6.0 s
+  without.  None of the three trial backups has a file with holes that are given back.
+
+Run on real file systems, 3 GiB each, with files written as `unpack` writes them (the test
+`on_a_real_file_system`; Linux 6.19, arm64, 2026-12-24).  `rpmdb` is as long as the real one
+and has its hole of one block:
+
+| | `rpmdb`: 19,078 blocks of data, 1 hole | before the change |
+|---|---|---|
+| XFS, blocks of 4 KiB and of 1 KiB | 19,078 | 19,079 |
+| ext4, blocks of 4 KiB and of 1 KiB | 19,078 | 19,078 |
+| ext3, ext2 | 19,078 and a map of 20 | the same |
+| btrfs | 19,078 | not run |
+| FAT | 19,079, it has no holes | the same |
+
+The other eight files there have a hole at the start, at the end, 3000 holes, nothing but a
+hole, a member of 70 MiB and one of 35, zeros on purpose, and a swap file.  Five more are
+star's, with holes in the middle and at the end, some shorter than a block, at places and
+lengths that are no multiples of 4 KiB.  (These not on btrfs.)  All have their contents and length, and as many blocks of
+data as they should.  On FAT only `rpmdb` was
+looked at.
+
+**Restored again in VMs and compared by `fsmeta.py`** (2026-12-24): on `rocky10-old` (XFS)
+`rpmdb.sqlite` has its 4 KiB hole, as on the source.  On `mx25` (ext2) `locale-archive` has
+140 KiB of holes where the source had 36: the contents are the same, but blocks of zeros that
+were written on the source became holes too, as above.  `judge.py` doesn't show such a gain
+in a file that had holes before.  The user hasn't approved the restored output yet.
 
 ## Attribute lists
 
@@ -636,7 +893,177 @@ The rescue image must have `bzip2`, `xz-utils` and `lzop`.  None of the three
 is named in the image's build scripts; whether its base brings some of them
 wasn't checked.
 
+## Room
+
+The files can take more room than they took on the old machine:
+
+- **hard links** across sets come back as separate files (above).  Mondo closes a set
+  when it holds 16 MiB, so a large backup has hundreds of them;
+- **holes** in a file of up to 64 MiB in an afio set come back as zeros ("Holes");
+- **data that two files shared** (reflinks) come back twice, and what btrfs or another
+  file system had compressed comes back as the target keeps it.
+
+The first one filled a disk: elementary OS 8, 608 sets, 9.7 GiB in use on a root file
+system of 11.4 GiB.  Restored it needs 12.5 GiB (measured: "The count against a
+restore").  So this is found out before the first write, in two steps:
+
+1. **By the lists**, at once.  A set counts for each file system that it has names on, with
+   the largest of three: 20 MiB (on nine real backups it was 18 to 22 on the average for
+   `/`); as much as it is long (`/boot` needs this one: its few sets hold kernels and their
+   initramfs, 41 MiB each on `rocky10-old`); and 16 MiB with a block and an inode for each
+   name, since Mondo closes a set by the blocks its files have and counts nothing for a file
+   that is in its inode.  Each big file counts its length, once on each file system that has
+   a name of it: the blocks that slice 0 names were compressed ones if the source was ZFS or
+   btrfs.  With 15 % more, does that fit into what `statfs` says is free, on each file
+   system, and are there as many free inodes as names?  Then nothing more is asked.  That is
+   the usual case, and takes a second or two at most.  It isn't proof: files that shrink a
+   lot can take more than their set is long, up to 80 MiB in one set, and a directory that
+   no list names is made besides.  Then the run may still stop at a full disk.
+2. **By the archives**, where it doesn't.  Also where a list can't be read or is missing,
+   and where all lists together have fewer names than Mondo's records say
+   (`files-in-filelist`): such lists tell nothing.  A set whose list is empty counts for
+   every file system.  The whole backup is read as `check` reads it, and each file goes
+   through the same code that would write it, into a count of blocks instead of a file.
+   stderr says why nothing is written yet.  It takes as long as `check`: 66 s for elementary
+   OS 8, whose `unpack` took 87 s.
+
+**What the second step counts**, in blocks of each file system's own size:
+
+| | About | At least | At most |
+|---|---|---|---|
+| a file's data, without the holes that `unpack` makes | yes | yes | yes |
+| the map of its blocks, on ext2 and ext3 and on an ext4 without `extent` | the full one, for the blocks it has | no | as if it had no holes |
+| the list of its pieces elsewhere, for a file with holes | no | no | a piece for each block |
+| a directory, or a symbolic link of 60 bytes or more | one block | no | and two entries for each name |
+| an inode | on XFS and JFS, which make them among the data: 512 bytes, or what the layout says | there 256 bytes, or what the layout says | 4 KiB on btrfs, F2FS and what isn't known |
+| attributes and ACLs that don't fit the inode | no | no | blocks of their own |
+
+- An ext4 can keep a file of up to 1 KiB in its inode (`inline_data`).  With a layout it is
+  known whether it does; without one such files are left out of "at least".
+- FAT has no holes and no links: a file counts its length there, and each name is a copy.
+- A path that comes twice counts once.  A file counts as long as one of its names is left:
+  when a later set replaces one of two, the data stay.
+- What `unpack` doesn't make isn't counted ("Things in the way"), in the order in which it
+  comes: what is below a symbolic link or a file, and what would take the place of a mount
+  point or of a directory with something in it.  With `-I "/bin|/usr"`, where `/bin` is a
+  link into `/usr`, Mondo saves its files twice, and they come back once.  A directory that
+  the backup lacks and `unpack` makes is counted.
+- A hard link whose file is on another file system is a copy, and counts as one there.  One
+  whose file is nowhere on the target counts only if it has data of its own.
+- A second name of a big file is a link, but where the first came out damaged or with
+  another MD5 it is written in full, and counted.
+- A file system that is mounted at two places of the target is one, by its device number:
+  what goes to both is added up, and its free room counts once.
+- A run of zeros counts at once, however long it is.  A crafted set can say 2^62 bytes, with
+  a swap signature so that they get no holes.
+
+So there are three answers for the bytes:
+
+| | |
+|---|---|
+| "at least" is more than there is | `unpack` refuses [`no_room`], and has written nothing |
+| "at most" and 3 % more fit | nothing is said |
+| in between, or a file system that packs data or shares them (btrfs) | `unpack` says so on stderr and goes on.  A dry run has a note, `little_room` |
+
+**Inodes** are counted beside that: each file, directory, link and device once for all its
+names, against the free ones that `statfs` names.  ext4 has a fixed number of them, and a
+disk with very many small files can run out of them first; the copies of split hard links
+need more than the source had.  Too few for certain is `no_room` too, and a larger disk
+doesn't help by itself: bko-holt's `--fit` keeps the number.  The remedy is a file system
+made by hand with `mkfs.ext4 -N`, with a tenth more than needed, and `unpack --target` into
+it.  btrfs and FAT have no such number and say 0, which isn't compared.  On a tmpfs each further
+name of a file takes one more (run), and counts.
+
+A test puts 6000 made up members, in any order and on two file systems, through the count
+and through the code that writes, and compares the inodes and the blocks after each of
+them (`what_is_counted_before_is_what_is_made` in `write.rs`).
+
+A file system that says it has 0 blocks doesn't say how large it is (a tmpfs with `size=0`
+has no limit).  It is tried.
+
+**The count against a restore.**  Unpacked for real, on 2026-12-24, by `statfs` before and
+after; the numbers are KiB:
+
+| | About | At most | Taken | Inodes counted and taken |
+|---|---|---|---|---|
+| `deb`, `/`, ext4 | 1,936,672 | 1,939,654 | 1,937,044 | 42,409, 42,409 |
+| `deb`, `/boot`, ext4 | 93,572 | 93,595 | 93,576 | 346, 345 |
+| `ubuefi`, `/`, ext4 | 5,823,312 | 5,833,748 | 5,825,324 | 142,247, 142,247 |
+| `ubuefi`, `/boot/efi`, FAT | 6,284 | 6,285 | 6,284 | none |
+| `rlvm`, `/`, XFS | 2,043,254 | 2,047,563 | 2,015,436 | 49,677 |
+| `rlvm`, `/boot`, XFS | 389,988 | 390,016 | 390,008 | 384, 384 |
+| 75,402 files of 100 bytes, XFS | 341,019 | 346,194 | 344,056 | 75,782 |
+
+On XFS a small directory and a short symbolic link are in their inodes, so "about" can be
+too much: 1.4 % for `rlvm`.  Where an inode is counted and not taken, it was there
+(`lost+found`).  The last row is what the count was wrong about before: 294 MiB, where
+inodes and directories take 42 more.  Such a backup "fitted" into 309 MiB, and filled them.
+
+A second backup of elementary OS was counted by `check --layout` and then restored onto a
+disk 2 GiB larger, as the page says: 12.48 GiB counted for `/`, 12.50 GiB in use after the
+restore.  The count took 75 s.  Four more systems whose files were counted to fit did fit,
+and started: `zorin18-ext4`, `neon24`, `mx25` and `mint22-ext4`.  (These five by the count
+before 2026-12-24, which had no "at most".)
+
+The refusal names the file system, the bytes needed and free, the reason, and what
+helps.  With `--layout` that is a disk larger by so much and bko-holt's `--fit` for it,
+if there is one (mondo-layout.md, "Room"):
+
+```
+bko-mondo: the files don't fit on / (ext4 on data/root): they take about 12.5 GiB
+(13396553728 bytes), and 11.4 GiB (12280414208 bytes) are free.  That can be more than
+on the old machine, since a file with several names (hard links) comes back as one file
+for each of Mondo's sets that has a name of it.  What to do: restore onto a disk that
+is at least 2 GiB larger than the old one, with `--fit vda=fill-lv` in each `bko-holt
+load` command: / gets the new room.  Nothing was unpacked
+```
+
+(One line there.)  Where only "at most" is too much, the bytes read "about 333 MiB (349203456
+bytes), and up to 338.1 MiB (354502876 bytes) with their directories and attributes".  By then `load` has erased
+the disk.  Who wants to know before that runs `check --layout FILE`, which counts the same
+way and compares with the layout's file systems.
+
+**What a new file system holds.**  `check --layout` has only the records: the size of each
+device, and `df`'s total where it fits the layout (85 to 100 % of the device).  A new and
+empty file system has less than that total, and by "they fit" a disk is erased.  So this is
+taken off (`new_holds` in `layout/room.rs`):
+
+| | Without a row of `df` | With one, or without |
+|---|---|---|
+| XFS | its log: 1/2048 of the device, but 64 MiB at least, as `mkfs.xfs` makes it today | 2 % for its trees (with blocks of 1 KiB 8.2 %), 8192 blocks or 5 % that it keeps to be able to write when it is full, and 5 MiB |
+| ext4 | the journal as `mke2fs` makes it, the inodes, 1 % and 1 MiB | 4096 blocks or 2 %, which it keeps from root too and doesn't tell |
+| ext2, ext3 | the same; ext2 has no journal | 1 MiB |
+| FAT | 2 % | one cluster, for its root |
+
+`df`'s total counts only as far as the first column allows: an XFS made years ago can have a
+log of 10 MiB, and the new one has 64.  Measured on new file systems, on 2026-12-24, with
+mkfs.xfs 6.13.0 and mke2fs 1.47.2; in MiB:
+
+| | `df`'s total | Free when new | Taken as |
+|---|---|---|---|
+| XFS, 512 MiB | 448 | 413.5 | 411.6 |
+| XFS, 1 GiB | 960 | 909.3 | 903.8 |
+| XFS, 2 GiB | 1984 | 1913.7 | 1907.3 |
+| XFS, 5 GiB | 5056 | 4926.9 | 4917.9 |
+| ext4, 512 MiB | 487.2 | 487.1, and one file took 476 | 477.5 |
+| ext4, 1 GiB | 973.4 | 973.1, and one file took 957 | 957.4 |
+
+34 such file systems of 64 MiB to 2 TiB are in the test.  And on eleven small ones as many
+files were written as "they fit" allows, 100 bytes to 40 KB each, and all went in.  How many
+inodes there are is the layout's number, less 12 that the file system has itself; without
+one, what `mke2fs` makes for a device of that size.
+
+**What "it fits" rests on**, since a disk is erased on it: the numbers of the table are
+upper bounds for ext2, ext3, ext4, XFS and FAT, and the 3 % are for what the file system
+itself adds.  For btrfs and F2FS the 4 KiB for each file are from knowledge of their trees,
+not run.  Two kinds can take more: an ext4 with `bigalloc` gives a file whole clusters, 64
+KiB as a rule, and an XFS made with `-n size=64k` gives a directory such blocks.  No layout
+from Mondo's records has them, so that is only for a target that was made by hand.
+
 ## Running out
+
+The file systems were large enough by the count ("Room"), but that is no promise: the quick
+count can be too low, and what was too close to say is tried.
 
 ENOSPC, EDQUOT, EROFS and EIO on the target stop the run at once, exit 1,
 with the path being written and the file system it's on.  The report still
@@ -665,6 +1092,8 @@ Nothing is sized by a number in the backup without a limit.
 | a star set's paths, for its links | 256 MiB, about 200 bytes and the path a member: over a million usual ones |
 | directory times, star's ACLs and the names each file has now | 512 MiB; about 100 bytes and its path a directory, 430 and the path a file, 180 and the path another name.  `check`: 128 MiB, names only |
 | the report's two lists | 128 MiB each; more are counted, and the report says so |
+| the files that "Room" remembers, and their paths | 4 Mi; `unpack` had 344 MB in all with 4.3 million files, and 28 MB with 400,000.  Those after them count as files of their own, and not as certain.  Freed before the first write |
+| the files of one set whose other names "Room" knows | 1 Mi, in the number above.  A link to one after them counts as an empty file, unless it has data |
 | xz | 256 MiB, its own limit |
 
 A usual system needs a few MB: the real backup's `check` and `unpack` both
@@ -702,6 +1131,22 @@ Check these now:
 They are in the report alone, never in the target, and change neither what is
 restored nor the exit status.
 
+`check --layout` has a line for each file system of the layout, and what to do where
+the files don't fit for certain.  Of the real deb, and as it is for elementary8, whose
+numbers here are from the record of the restored system:
+
+```
+Room for the files:
+  / (ext4 on vda3): the files take about 1.8 GiB, and it holds 12.8 GiB: they fit
+  /boot (ext4 on vda1): the files take about 91.4 MiB, and it holds 926.3 MiB: they fit
+
+Room for the files:
+  / (ext4 on data/root): the files take about 12.5 GiB, and it holds 11.4 GiB: they don't fit
+  /boot/efi (vfat on vda1): the files take about 17.3 MiB, and it holds 277.4 MiB: they fit
+  That can be more than on the old machine, since a file with several names (hard links) ...
+  What to do: restore onto a disk that is at least 2 GiB larger than the old one, with ...
+```
+
 With `--json`, stdout holds exactly one document.  Every document has:
 
 | Field | |
@@ -723,6 +1168,7 @@ The first two formats also have:
 | `counts` | as `report::Counts`; `no_checksum` and `no_checksum_bytes` are the files whose data have none; null for a dry run |
 | `incomplete`, `notes` | each `{"items": [...], "unlisted": N}` |
 | `check_now` | the points above, as in the layout's `mondo.open`; null without `--layout`, in a dry run and in one that stopped |
+| `room` | `check --layout`: for each file system of the layout `mounted_at`, `also_mounted_at` (a list, nearly always empty), `on` (`ext4 on data/root`), `needs_bytes`, `needs_at_least_bytes`, `needs_at_most_bytes`, `holds_bytes`, `needs_inodes`, `holds_inodes` (null where there is no limit), `fits` (`yes`, `no`, `unsure`), `fit` (the words for `--fit`, or null) and `remedy` (null where they fit).  Else null |
 
 An item is `{"code", "path", "path_hex", "set", "text"}`.  `path` is absolute,
 as on the source; where it isn't UTF-8 the bad bytes are U+FFFD and `path_hex`
@@ -750,6 +1196,7 @@ finding programs), `json` (holt's, by path), `md5`, `progress`.
 | `lists.rs` | file, xattr and ACL lists |
 | `media.rs` | `Media::open`, the records, the refusals about media |
 | `check.rs` | the whole of `check`; what the media alone show (`known`) and the comparison with `filelist.N`, which `unpack` uses too |
+| `room.rs` | how much room the files need, by the lists and by the archives; `unpack`'s question before it writes |
 
 **The target.**  No knowledge of Mondo's formats.
 
@@ -819,6 +1266,21 @@ Kinds of test:
   says why.  tmpfs takes `ENOSPC` tests too (`size=`), and a second one at
   `/boot` the links that can't be made.  FAT's and ext4's limits on links are
   played by `sys::make_link` itself.
+- **Room** (`room.rs`, `layout/room.rs`, `media.rs`, `tests/cli.rs`): a file in the target
+  takes the blocks that were counted for it, for each way there is to write one, and 600
+  made-up files agree with a map of their blocks, for blocks of 512 bytes to 64 KiB; links
+  within a set, across sets, across file systems and of big files; a path that comes twice,
+  and one whose file has another name; two file systems, and one that is mounted twice; what
+  inodes, maps, attributes and names take on each kind; a hole of 2^62 bytes; a file system
+  that says 0.  Lists that are missing, empty or too short.  On a tmpfs that is too small
+  nothing is written, on one with little to spare it's tried and said, and with plenty the
+  sets are read only once.
+- **Holes** (`write.rs`, `slices.rs`): which ranges are given back, once each and only
+  those that were passed over; past 8192 of them; a file system that can't do it and one
+  that fails; the map of ext2 and ext3.  On a real file
+  system it is a test by hand: `BKO_MONDO_HOLES_DIR=DIR cargo test --lib
+  on_a_real_file_system -- --ignored --nocapture`, where DIR is an empty directory on a file
+  system with 3 GiB and nothing else going on.
 - **What goes wrong late**: a sync that fails, an attribute that finds a full
   file system or only a full inode, and a mode stored otherwise than it was
   set (a run without `CAP_FSETID`, where the kernel drops setgid and says
@@ -908,7 +1370,7 @@ only these differ:
 - files the running systems wrote after Mondo had read them, and the times of
   their directories;
 - `/proc`, `/sys`, `/run` and Mondo's own work disk at `/mnt/work`, which were
-  mounted: the backup has what the mounted file system had;
+  mounted: the backup has what the mounted file system had ("Mount points");
 - paths that aren't in the backup: `/tmp`, what is in Ubuntu's `/run`, the file
   with a newline, one made after the backup;
 - hard links whose names are in different sets: 128 paths of `rlvm`, 9 of
@@ -940,6 +1402,28 @@ but for the block counts of two files.  The first backup differs from its
 source only in the kinds of things listed above, and in two of systemd's
 temporary directories under `/var/tmp`, gone from the source by the time its
 record was made.
+
+### Changed on 2026-12-24, not approved yet
+
+A restore writes two things differently.  The user decided on both on 2026-12-24; the output
+hasn't been compared by `fsmeta.py` in a VM and approved yet ("Holes").
+
+1. On XFS the zeros that `unpack` passes over in a long file, and star's own holes, are
+   holes at the end, not extents that nobody wrote.  That goes for the last block of a file
+   too, where the file ends inside it.
+2. A big file from ext2 or ext3 whose block count shows a hole behind the file system's own
+   blocks gets its holes back.
+
+Nothing else changed.  The three trial backups were unpacked by the program before and
+after, as root on Linux 6.19 (arm64): the Debian 12 one and `ubuefi` onto ext4, `rlvm` onto
+XFS.  Their 42,757, 142,267 and 51,647 paths are the same in names, types, contents
+(`sha256`), length, blocks, holes, owner, mode, times, links, link groups and every
+attribute, and so are the reports, but for the new words of the note `made_sparse`.  None of
+the three has a file that the two changes are about.
+They were unpacked again, by the program before and after the last block of a file was
+rounded up and the count of "Room" was redone: identical trees and reports (but for the
+time and the directory's name in them), and the same number of free blocks and inodes, but for one block
+of `ubuefi`'s `/`, the file system's own.
 
 ### Changed since the first approval
 

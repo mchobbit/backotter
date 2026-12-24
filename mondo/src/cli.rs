@@ -2,12 +2,16 @@
 
 use crate::check;
 use crate::codec::{TOOL_DIRS, Tools};
+use crate::layout::room::Fill;
 use crate::layout::run::{self as layout, Action, With};
 use crate::layout::{Answers, Stop, make};
 use crate::media::Media;
 use crate::progress::Progress;
 use crate::render::{self, Run};
-use crate::report::{EXIT_BAD_ARGS, EXIT_FAILED, EXIT_OK, Refusal, Report};
+use crate::report::{
+    Code, EXIT_BAD_ARGS, EXIT_FAILED, EXIT_NO_ROOM, EXIT_OK, Item, Refusal, Report,
+};
+use crate::room::{self, Fits, Room};
 use crate::target::{self, Target};
 use crate::unpack;
 use std::collections::BTreeMap;
@@ -17,7 +21,7 @@ use std::path::{Path, PathBuf};
 
 pub const USAGE: &str = "\
 Usage: bko-mondo unpack --media DIR [--media DIR]... [--target DIR] [--layout FILE] [--dry-run] [--json]
-       bko-mondo check --media DIR [--media DIR]... [--json]
+       bko-mondo check --media DIR [--media DIR]... [--layout FILE] [--json]
        bko-mondo layout --media DIR [--media DIR]... [--set NAME=VALUE]... [--output FILE] [--json]
        bko-mondo layout --check FILE --media DIR [--media DIR]... [--json]
        bko-mondo layout --accept FILE --media DIR [--media DIR]... [--hash HEX] [--json]
@@ -31,8 +35,10 @@ says what in it is a guess.
   --media DIR   a medium of the backup, mounted or copied; all of them are
                 needed, in any order
   --target DIR  the tree to restore into
-  --layout FILE only with a layout that is of this backup, is accepted, and
-                has its file systems mounted in the target
+  --layout FILE unpack: only with a layout that is of this backup, is accepted,
+                and has its file systems mounted in the target.  check: say too
+                whether the files fit on the file systems of this layout, which
+                needn't be accepted yet
   --dry-run     make every check that comes before writing, then stop
   --output FILE write the layout to a new file; without it, only show it
   --set NAME=VALUE
@@ -40,7 +46,8 @@ says what in it is a guess.
                 vda.table, vda.id, vda.sectors, vda.sector-size, vda2.start,
                 vda2.sectors, vda2.type, vda2.uuid, vda2.fs-uuid, vdb.use,
                 VG/LV.extents, VG/LV.fs-uuid, boot.entry, boot.generator,
-                boot.disk
+                boot.disk; or which system it is, where no os-release says it:
+                os=ID:VERSION
   --check FILE  look at a layout made before, perhaps edited since
   --accept FILE the same, then ask, and mark it as accepted: bko-holt loads no
                 layout with a guess in it before that, and only says that it
@@ -53,10 +60,11 @@ says what in it is a guess.
   -V, --version
   --license
 
-Exit status: 0 everything restored (check: no damage found; layout: nothing in
-it waits for a yes), 1 stopped after writing began, 2 bad arguments, 3 refused
-before anything was written, 4 finished, but not everything is as in the
-backup: the report lists each path (layout: points are open, see --accept).
+Exit status: 0 everything restored (check: no damage found, and with --layout
+the files fit; layout: nothing in it waits for a yes), 1 stopped after writing
+began, 2 bad arguments, 3 refused before anything was written, 4 finished, but
+not everything is as in the backup: the report lists each path (layout: points
+are open, see --accept), 7 (check --layout) the files don't fit, or may not.
 ";
 
 /// In the binary, so whatever ships it ships its license too.
@@ -71,7 +79,10 @@ enum Command {
         target: PathBuf,
         layout: Option<PathBuf>,
     },
-    Check,
+    Check {
+        /// Whose file systems the files are to fit on.
+        layout: Option<PathBuf>,
+    },
     Layout(Action),
 }
 
@@ -156,7 +167,8 @@ fn parse(args: &[OsString]) -> Result<Parsed, String> {
                 let v = value("NAME=VALUE")?;
                 set.push(v.into_string().map_err(|v| format!("--set {}", text(&v)))?);
             }
-            ("--target" | "--layout", "unpack")
+            ("--target", "unpack")
+            | ("--layout", "unpack" | "check")
             | ("--output" | "--check" | "--accept" | "--hash", "layout") => {
                 let what = match name {
                     "--target" => "a directory",
@@ -180,7 +192,9 @@ fn parse(args: &[OsString]) -> Result<Parsed, String> {
                 .map_or_else(|| target::DEFAULT.into(), Into::into),
             layout: once.remove("--layout").map(Into::into),
         },
-        "check" => Command::Check,
+        "check" => Command::Check {
+            layout: once.remove("--layout").map(Into::into),
+        },
         _ => Command::Layout(action(&set, once)?),
     };
     Ok(Parsed::Run(Args {
@@ -269,6 +283,7 @@ fn run(a: &Args, tools: &Tools) -> Result<u8, Stop> {
     let media = Media::open(&a.media, tools)?;
     let total = media.total();
     let mut look_at = None;
+    let mut fills: Option<Vec<Fill>> = None;
     let (command, target, outcome) = match &a.command {
         Command::Unpack { target, layout } => {
             let layout = layout
@@ -279,12 +294,20 @@ fn run(a: &Args, tools: &Tools) -> Result<u8, Stop> {
             if let Some(l) = &layout {
                 unpack::is_mounted(&l.layout, &target.mounts)?;
             }
+            let places = layout.as_ref().map_or(&[][..], |l| &l.places);
+            let close = room::enough(&media, tools, &target, places)?;
             look_at = layout.map(|l| l.look_at);
             let outcome = if a.dry_run {
                 let mut report = Report::default();
                 check::known(&media, &mut report);
+                for text in close {
+                    report.note(Item::general(Code::LittleRoom, text));
+                }
                 (report, None)
             } else {
+                for text in close {
+                    eprintln!("bko-mondo unpack: {}.  Trying it", render::plain(&text));
+                }
                 let mut progress = Progress::new("unpack", total);
                 let o = unpack::run(&media, tools, &mut target, &mut progress);
                 (o.report, o.stopped)
@@ -292,17 +315,23 @@ fn run(a: &Args, tools: &Tools) -> Result<u8, Stop> {
             ("unpack", Some(target.path), outcome)
         }
         // `layout` has a way of its own.
-        Command::Check | Command::Layout(_) => {
-            let report = check::run(&media, tools, &mut Progress::new("check", total));
+        Command::Layout(_) => return Err(Refusal::new(make::USAGE, "not here").into()),
+        Command::Check { layout } => {
+            let places = layout.as_ref().map(|f| layout::places(f, &media, tools));
+            let places = places.transpose()?;
+            let volumes = places.iter().flatten().map(|p| p.volume.clone());
+            let mut room = places.is_some().then(|| Room::new(volumes.collect()));
+            let mut progress = Progress::new("check", total);
+            let report = check::run(&media, tools, &mut progress, room.as_mut());
+            fills = places.zip(room).map(|(places, room)| {
+                let all = places.into_iter().zip(room.needs());
+                all.map(|(place, need)| Fill { place, need }).collect()
+            });
             ("check", None, (report, None))
         }
     };
     let (report, stopped) = outcome;
-    let exit = if stopped.is_some() {
-        EXIT_FAILED
-    } else {
-        report.exit()
-    };
+    let exit = ended(&report, stopped.is_some(), fills.as_deref());
     if let Some(why) = &stopped {
         eprintln!("bko-mondo: stopped: {}", render::plain(&why.0));
     }
@@ -314,6 +343,7 @@ fn run(a: &Args, tools: &Tools) -> Result<u8, Stop> {
         report: &report,
         stopped: stopped.as_ref().map(|s| s.0.as_str()),
         exit,
+        room: fills.as_deref(),
         look_at: look_at
             .as_deref()
             .filter(|_| !a.dry_run && stopped.is_none()),
@@ -329,9 +359,52 @@ fn run(a: &Args, tools: &Tools) -> Result<u8, Stop> {
     Ok(exit)
 }
 
+/// The exit status after REPORT.  Whoever goes by it erases a disk next: so it must be
+/// certain that the files fit, as FILLS has them.
+fn ended(report: &Report, stopped: bool, fills: Option<&[Fill]>) -> u8 {
+    let mut fills = fills.unwrap_or_default().iter();
+    if stopped {
+        EXIT_FAILED
+    } else if fills.any(|f| f.fits() != Fits::Yes) {
+        EXIT_NO_ROOM
+    } else {
+        report.exit()
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::render::tests::fill;
+    use crate::report::EXIT_INCOMPLETE;
+
+    #[test]
+    fn only_a_whole_backup_that_fits_ends_well() {
+        let good = Report::default();
+        let mut bad = Report::default();
+        bad.incomplete(Item::general(Code::SetDamaged, "x"));
+        let (yes, unsure, no) = (fill(97), fill(98), fill(101));
+        for (report, stopped, fills, want) in [
+            (&good, false, None, EXIT_OK),
+            (&good, false, Some(vec![]), EXIT_OK),
+            (&good, false, Some(vec![yes.clone(), yes.clone()]), EXIT_OK),
+            (&good, false, Some(vec![yes.clone(), unsure]), EXIT_NO_ROOM),
+            (
+                &good,
+                false,
+                Some(vec![no.clone(), yes.clone()]),
+                EXIT_NO_ROOM,
+            ),
+            // Nearly every backup lacks something: that the files don't fit is told apart.
+            (&bad, false, Some(vec![yes]), EXIT_INCOMPLETE),
+            (&bad, false, Some(vec![no.clone()]), EXIT_NO_ROOM),
+            (&good, true, None, EXIT_FAILED),
+            (&good, true, Some(vec![no]), EXIT_FAILED),
+        ] {
+            let got = ended(report, stopped, fills.as_deref());
+            assert_eq!(got, want, "{fills:?}");
+        }
+    }
 
     fn args(line: &str) -> Result<Parsed, String> {
         let args: Vec<OsString> = line.split_whitespace().map(Into::into).collect();
@@ -365,7 +438,8 @@ mod tests {
             "unpack --media /a stray",
             "check --media /a --target /b",
             "check --media /a --dry-run",
-            "check --media /a --layout /b",
+            "check --media /a --layout /b --layout /b",
+            "layout --media /a --layout /b",
             "unpack --media /a --layout",
             "unpack --media /a --set vda.table=gpt",
             "layout",

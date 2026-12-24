@@ -32,6 +32,7 @@ pub mod grade;
 pub mod homes;
 #[cfg(test)]
 pub(crate) mod judge;
+pub mod left;
 #[cfg(test)]
 mod levels;
 pub mod make;
@@ -41,11 +42,13 @@ mod model;
 pub mod nolog;
 pub mod refs;
 pub mod refuse;
+pub mod room;
 pub mod run;
 pub mod show;
 pub mod signs;
 #[cfg(test)]
 mod silent;
+pub mod system;
 #[cfg(test)]
 pub(crate) mod testing;
 pub mod unknown;
@@ -161,6 +164,8 @@ pub enum OpenKind {
     Answer,
     /// Nobody has restored this system from a Mondo backup yet.
     Unproven,
+    /// No value of the layout's: something that may go wrong with the right ones.
+    Possible,
 }
 
 /// What a wrong guess leads to, the worst first.

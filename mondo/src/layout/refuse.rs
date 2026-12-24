@@ -2,9 +2,10 @@
 
 use super::conf::Cmdline;
 use super::facts::Facts;
-use super::mountlist::MountRow;
-use super::names::{PROXMOX, TRUENAS};
-use super::{Bad, Found, boot, grade, signs};
+use super::fdisk::Disk;
+use super::mountlist::{MountRow, RowSize};
+use super::names::{BACKUP_SERVER, DEBIAN_LOADER, MAIL_GATEWAY, MARKS};
+use super::{Found, boot, grade, signs, system};
 use crate::entry::show;
 use crate::report::Refusal;
 use std::borrow::Cow;
@@ -18,9 +19,11 @@ pub enum Family {
 }
 
 /// `ID`, the first part of `VERSION_ID` (`*`: any), the family, the name.
-/// Fewer than holt's own: many of its systems need what only a live one can
+pub(super) type System = (&'static str, &'static str, Family, &'static str);
+
+/// What is taken.  Fewer than holt's own: many of its systems need what only a live one can
 /// tell.  The tests hold each row to holt's table.
-const SYSTEMS: [(&str, &str, Family, &str); 19] = [
+pub(super) const SYSTEMS: [System; 19] = [
     ("debian", "12", Family::Debian, "Debian 12"),
     ("debian", "13", Family::Debian, "Debian 13"),
     ("debian", "14", Family::Debian, "Debian 14"),
@@ -44,7 +47,7 @@ const SYSTEMS: [(&str, &str, Family, &str); 19] = [
 
 /// Why the system ID, MAJOR, which isn't one of `SYSTEMS`, isn't taken, by
 /// the matrix.
-fn why_not(id: &str, major: &str) -> &'static str {
+pub(super) fn why_not(id: &str, major: &str) -> &'static str {
     if OTHERS.contains(&id) {
         return NOT_LINUX;
     }
@@ -54,7 +57,7 @@ fn why_not(id: &str, major: &str) -> &'static str {
         // Another release than bko-holt's says nothing about Mondo: it may
         // be of another kind.
         return if rows.is_empty() {
-            "bko-holt can't restore it"
+            NOT_HOLT
         } else {
             "bko-holt can't restore this release of it"
         };
@@ -85,6 +88,8 @@ pub(super) const OTHERS: [&str; 12] = [
 const NOT_LINUX: &str = "bko-holt can restore it from a BackOtter backup, but Mondo Rescue is for \
                          Linux alone, so this backup can't be complete";
 
+const NOT_HOLT: &str = "bko-holt can't restore it";
+
 const NO_MONDO: &str = "bko-holt can restore it from a BackOtter backup, but Mondo Rescue can't \
                         back up systems of this kind, so this backup can't be complete";
 
@@ -93,12 +98,18 @@ const NO_MONDO: &str = "bko-holt can restore it from a BackOtter backup, but Mon
 const WAY_ON: &str = "The files in the backup can still be restored: mount an empty file system, \
                       and give its mount point to `bko-mondo unpack --target DIR`";
 
-/// WHY and what can be done, where it doesn't name an answer already.
+/// WHY and what can be done, where it doesn't name an answer already.  Which system
+/// it is the user may not know.
 pub(super) fn with_way_on(why: Refusal) -> Refusal {
-    if why.text.contains("--set ") {
+    if why.text.contains("--set ") && !asks_for_system(&why) {
         return why;
     }
     Refusal::new(why.code, format!("{}.  {WAY_ON}", why.text))
+}
+
+/// Whether WHY is that nothing says what system it is.
+fn asks_for_system(why: &Refusal) -> bool {
+    why.text.contains("--set os=")
 }
 
 /// The directories a system can't do without.  Each may be a file system of
@@ -112,11 +123,7 @@ pub fn family(id: &str, version: Option<&str>, codename: Option<&str>) -> Option
     row(id, version, codename).map(|r| r.2)
 }
 
-fn row(
-    id: &str,
-    version: Option<&str>,
-    codename: Option<&str>,
-) -> Option<&'static (&'static str, &'static str, Family, &'static str)> {
+fn row(id: &str, version: Option<&str>, codename: Option<&str>) -> Option<&'static System> {
     let version = match version.unwrap_or("") {
         // In testing it has no VERSION_ID yet.
         "" if id == "debian" && codename == Some("forky") => "14",
@@ -126,7 +133,7 @@ fn row(
     all.find(|(i, v, ..)| *i == id && (*v == version || *v == "*"))
 }
 
-fn major(version: &str) -> &str {
+pub(super) fn major(version: &str) -> &str {
     version.split('.').next().unwrap_or("")
 }
 
@@ -188,20 +195,23 @@ pub(super) fn bad_format(what: &str, format: &str) -> Refusal {
 ///
 /// The first of the design's "Refusals" that holds.
 pub fn check(facts: &Facts) -> Result<Family, Refusal> {
-    let family = system(facts).or_else(|e| {
-        // A backup of some directories can lack os-release too, or have
-        // only the link to it: what is missing says more.
-        if e.code == "os_unknown" {
-            whole(facts)?;
-        }
-        Err(e)
-    })?;
-    let x86 = [
-        "usr/lib64/ld-linux-x86-64.so.2",
-        "usr/lib/x86_64-linux-gnu/ld-linux-x86-64.so.2",
-    ];
+    let family = system(facts);
+    // Before it asks for the system everything else must be well: the answer would
+    // be for nothing.  And what is missing, or odd, says more.
+    if family.as_ref().is_err_and(|e| !asks_for_system(e)) {
+        return family;
+    }
+    all_else(facts)?;
+    family
+}
+
+/// The same for all but the system's name.
+fn all_else(facts: &Facts) -> Result<(), Refusal> {
+    let x86 = ["usr/lib64/ld-linux-x86-64.so.2", DEBIAN_LOADER];
     if !x86.iter().any(|l| facts.names.kept.contains_key(*l)) {
-        // As above.  But a machine of another kind can do without GRUB.
+        // A backup of some directories can lack it too, or have only the link to it:
+        // what is missing says more.  But a machine of another kind can do without
+        // GRUB.
         if missing(facts)?.iter().any(|m| *m != GRUB_DIR) {
             whole(facts)?;
         }
@@ -231,12 +241,52 @@ pub fn check(facts: &Facts) -> Result<Family, Refusal> {
     // No other record says for certain that nothing was encrypted.
     facts.crypttab.needed()?;
     signs::check(facts)?;
-    // Only now: such a row comes from RAID or btrfs, and that says more.
+    // Only now: such a row mostly comes from RAID or btrfs, and that says more.
     if let Some(row) = super::mountlist::odd(rows) {
-        return Err(row.into());
+        return Err(no_size(facts, row).unwrap_or_else(|| row.not_understood().into()));
     }
-    signs::formats(facts)?;
-    Ok(family)
+    signs::formats(facts)
+}
+
+/// Why Mindi has written -1 as the size in ROW, as far as the log tells, and what
+/// helps.  It asks fdisk, and then `df`, which only knows what is mounted: nothing of
+/// LVM's.  `None`: it isn't that, or fdisk had the size.
+fn no_size(facts: &Facts, row: &MountRow) -> Option<Refusal> {
+    if row.size != RowSize::Unknown {
+        return None;
+    }
+    let device = &row.device;
+    let (why, first) = match facts.fdisk.here() {
+        Some(disks) if disks.is_empty() => (
+            "Probably fdisk wasn't installed on the old machine: Mindi asks it for the sizes, and \
+             the log has nothing from it",
+            "install fdisk there",
+        ),
+        Some(disks) => {
+            let has = |d: &Disk| d.device == *device || d.parts.iter().any(|p| p.device == *device);
+            if disks.iter().any(has) {
+                return None;
+            }
+            (
+                "Probably the disk wasn't there during the backup: the log's list of disks doesn't \
+                 have it, and with `nofail` in /etc/fstab a system starts without a disk",
+                "connect the disk, or take its line out of /etc/fstab",
+            )
+        }
+        None => (
+            "Either fdisk wasn't installed on the old machine, which Mindi asks for the sizes, or \
+             the disk wasn't there during the backup, as can be with `nofail` in /etc/fstab",
+            "install fdisk there, and connect the disk or take its line out of /etc/fstab",
+        ),
+    };
+    let text = format!(
+        "{}, line {} has no size for {}, only -1.  {why}.  bko-mondo doesn't make a size up.  If \
+         the old machine still runs: {first}, and make a new backup",
+        super::mountlist::WHAT,
+        row.line,
+        show(device.as_bytes()),
+    );
+    Some(Refusal::new("not_understood", text))
 }
 
 /// The mountlist, without which there is nothing to go by.
@@ -251,61 +301,69 @@ pub(super) fn mountlist(facts: &Facts) -> Result<&[MountRow], Refusal> {
 }
 
 fn system(facts: &Facts) -> Result<Family, Refusal> {
-    let unknown = |why: &str| {
-        Refusal::new(
-            "os_unknown",
-            format!(
-                "the backup has no os-release that can be read, so it can't be told what system \
-                 this is{why}"
-            ),
-        )
+    let os = facts.os_release.here();
+    let get = |k: &str| {
+        let v = os.and_then(|os| os.get(k)).map(String::as_str);
+        v.filter(|v| !v.is_empty())
     };
-    let os = match &facts.os_release {
-        Found::Here(os) => os,
-        Found::Absent => return Err(unknown("")),
-        Found::Bad(Bad::Unreadable { why, .. }) => return Err(unknown(&format!(": {why}"))),
-        Found::Bad(b) => return Err(b.clone().into()),
-    };
-    let get = |k: &str| os.get(k).map(String::as_str).filter(|v| !v.is_empty());
-    let id = get("ID").ok_or_else(|| unknown(": it has no ID"))?;
+    if let Some(asks) = system::unknown(facts) {
+        // Of these no answer would be true.
+        marked(facts, None)?;
+        if image_based(facts) {
+            let text = format!("it can't be told what system this is, but {OSTREE}");
+            return Err(Refusal::new("os_unsupported", text));
+        }
+        return Err(asks);
+    }
+    let id = get("ID").unwrap_or("");
     let version = get("VERSION_ID");
     let name = show(get("PRETTY_NAME").unwrap_or(id).as_bytes());
-    let no = |why: &str| {
-        let mut text = format!("the system is {name}; {why}");
-        if ![NO_MONDO, NOT_LINUX].contains(&why) {
-            let taken = SYSTEMS.map(|s| s.3).join(", ");
-            text = format!("{text}.  Supported are {taken}");
-        }
-        Err(Refusal::new("os_unsupported", text))
-    };
     let Some(family) = family(id, version, get("VERSION_CODENAME")) else {
-        return no(why_not(id, major(version.unwrap_or(""))));
+        let why = why_not(id, major(version.unwrap_or("")));
+        return Err(unsupported(&name, why));
     };
-    // These two have Debian's name, but aren't Debian.
-    let has = |n: &str| facts.names.kept.contains_key(n);
-    let other = if has(PROXMOX) {
-        Some("Proxmox VE")
-    } else {
-        TRUENAS.iter().any(|n| has(n)).then_some("TrueNAS")
-    };
-    if let Some(other) = other {
-        return Err(Refusal::new(
-            "os_unsupported",
-            format!("the system is {other}, though it calls itself {name}; {NO_MONDO}"),
-        ));
-    }
-    let ostree = |n: &String| n == "ostree" || n.starts_with("ostree/");
-    if facts.names.kept.keys().any(ostree) {
+    marked(
+        facts,
+        Some(name.as_str()).filter(|_| facts.os_set.is_none()),
+    )?;
+    if image_based(facts) {
         let kinoite = id == "fedora" && version.is_some_and(|v| major(v) == "44");
-        return no(if kinoite {
-            // Fedora's name, but other disks.  bko-holt has it at 44 alone.
-            NO_MONDO
-        } else {
-            "its edition is image-based (it has /ostree), and that can't be restored from a Mondo \
-             backup"
-        });
+        // Fedora's name, but other disks.  bko-holt has it at 44 alone.
+        let why = if kinoite { NO_MONDO } else { OSTREE };
+        return Err(unsupported(&name, why));
     }
     Ok(family)
+}
+
+const OSTREE: &str = "its edition is image-based (it has /ostree), and that can't be restored from \
+                      a Mondo backup";
+
+/// The refusal of the system NAME, for WHY.
+fn unsupported(name: &str, why: &str) -> Refusal {
+    let mut text = format!("the system is {name}; {why}");
+    if ![NO_MONDO, NOT_LINUX].contains(&why) {
+        let taken = SYSTEMS.map(|s| s.3).join(", ");
+        text = format!("{text}.  Supported are {taken}");
+    }
+    Refusal::new("os_unsupported", text)
+}
+
+/// The systems that have another's name in os-release, which is NAME, if it says
+/// one: a file of their own tells of them.
+fn marked(facts: &Facts, name: Option<&str>) -> Result<(), Refusal> {
+    let mut marks = MARKS.iter();
+    let Some((_, other)) = marks.find(|(n, _)| facts.names.kept.contains_key(*n)) else {
+        return Ok(());
+    };
+    let calls = name.map_or_else(String::new, |n| format!(", though it calls itself {n}"));
+    let not_holt = [BACKUP_SERVER, MAIL_GATEWAY].contains(other);
+    let why = if not_holt { NOT_HOLT } else { NO_MONDO };
+    Err(unsupported(&format!("{other}{calls}"), why))
+}
+
+fn image_based(facts: &Facts) -> bool {
+    let ostree = |n: &String| n == "ostree" || n.starts_with("ostree/");
+    facts.names.kept.keys().any(ostree)
 }
 
 const GRUB_DIR: &str = "GRUB's directory in /boot";
@@ -359,10 +417,15 @@ fn whole(facts: &Facts) -> Result<(), Refusal> {
     // On ZFS there may be no ESP in fstab, say: then that is the reason.
     signs::check(facts)?;
     let mut made = Vec::new();
-    for (option, value) in [("-I", &facts.include), ("-E", &facts.exclude)] {
+    // With a list of files the log calls its name an include path too.
+    let of = match &facts.own_list {
+        Some(_) => ("-J", &facts.own_list),
+        None => ("-I", &facts.include),
+    };
+    for (option, value) in [of, ("-E", &facts.exclude)] {
         // Mondo's own form is `|/etc|/srv`.
         let paths = value.iter().flat_map(|v| v.split('|'));
-        let paths: Vec<_> = paths.filter(|p| !p.is_empty()).collect();
+        let paths: Vec<_> = paths.filter(|p| !["", "/"].contains(p)).collect();
         if !paths.is_empty() {
             made.push(format!("{option} {}", show(paths.join(" ").as_bytes())));
         }
@@ -450,11 +513,12 @@ pub(super) fn needed(facts: &Facts, mount: &str) -> bool {
 #[cfg(test)]
 mod tests {
     use super::super::fdisk::{PartKind, TableKind};
+    use super::super::gather::fixture;
     use super::super::testing::{
         bad, below, deb, disk, free, here, keep, line, mount, no_log, no_table, rlvm, row, shell,
         ubuefi, vda,
     };
-    use super::super::{NotUnderstood, facts};
+    use super::super::{Bad, NotUnderstood, Small, facts, logfile};
     use super::*;
 
     #[test]
@@ -654,6 +718,44 @@ mod tests {
         assert_eq!(check(&rlvm()), Ok(Family::RedHat));
     }
 
+    /// They all have Debian's name in os-release.
+    #[test]
+    fn what_only_calls_itself_debian_is_told_by_its_files() {
+        let with = |names: &str| {
+            let mut f = deb();
+            keep(&mut f, names);
+            f
+        };
+        for (name, other) in MARKS {
+            let why = check(&with(name)).unwrap_err();
+            assert_eq!(why.code, "os_unsupported", "{name}");
+            let start =
+                format!("the system is {other}, though it calls itself Debian GNU/Linux 12");
+            assert!(why.text.starts_with(&start), "{}", why.text);
+            // These two bko-holt doesn't restore from any backup.
+            let holt = why.text.contains("bko-holt can restore it");
+            assert_eq!(
+                holt,
+                ![BACKUP_SERVER, MAIL_GATEWAY].contains(&other),
+                "{name}"
+            );
+        }
+        // Proxmox VE with a Backup Server on it.
+        let both = with("usr/bin/pveversion usr/sbin/proxmox-backup-manager");
+        assert!(
+            check(&both)
+                .unwrap_err()
+                .text
+                .contains("is Proxmox VE, though")
+        );
+        // A Debian that only sends its backups to one, and one that had it.
+        let client = "usr/bin/proxmox-backup-client \
+                      var/lib/dpkg/info/proxmox-backup-client.md5sums \
+                      var/lib/dpkg/info/proxmox-backup-client.list \
+                      var/lib/dpkg/info/proxmox-backup-server.list";
+        assert_eq!(check(&with(client)), Ok(Family::Debian));
+    }
+
     /// Each with what it changes in a real machine's facts.
     type Case = (&'static str, fn() -> Facts, fn(&mut Facts), &'static str);
 
@@ -726,7 +828,17 @@ mod tests {
                     f.include = Some("|/etc|/usr".into());
                 },
                 "a kernel in /boot with its modules, GRUB's directory in /boot, what is in /var are missing (it was \
-                 made with -I /etc /usr)",
+                 made with -I /etc /usr and -E /mnt/work)",
+            ),
+            (
+                "partial_backup",
+                deb,
+                |f| {
+                    f.names.kept.remove("etc/fstab");
+                    (f.include, f.own_list) = (Some("/root/l".into()), Some("/root/l".into()));
+                    f.exclude = None;
+                },
+                "/etc/fstab is missing (it was made with -J /root/l)",
             ),
             // Partial says more than what one of the missing files stood for.
             (
@@ -918,7 +1030,27 @@ mod tests {
                 "not_understood",
                 deb,
                 |f| rows(f, b"/dev/vda1 / ext4 -1 x\n"),
-                "mountlist.txt, line 1",
+                "mountlist.txt, line 1 isn't understood: /dev/vda1 / ext4 -1 x",
+            ),
+            // No size, and fdisk was there: the disk wasn't.
+            (
+                "not_understood",
+                deb,
+                |f| rows(f, b"/dev/vda3 / ext4 9 x\n/dev/sdb1 /srv ext4 -1 x\n"),
+                "mountlist.txt, line 2 has no size for /dev/sdb1, only -1.  Probably the disk \
+                 wasn't there during the backup: the log's list of disks doesn't have it, and \
+                 with `nofail` in /etc/fstab a system starts without a disk.  bko-mondo doesn't \
+                 make a size up.  If the old machine still runs: connect the disk, or take its \
+                 line out of /etc/fstab, and make a new backup",
+            ),
+            // Which of the two it was, only the log tells.
+            (
+                "not_understood",
+                || no_log(deb()),
+                |f| rows(f, b"/dev/vda3 / ext4 -1 x\n"),
+                "mountlist.txt, line 1 has no size for /dev/vda3, only -1.  Either fdisk wasn't \
+                 installed on the old machine, which Mindi asks for the sizes, or the disk wasn't \
+                 there during the backup, as can be with `nofail` in /etc/fstab.  ",
             ),
             (
                 "multipath",
@@ -1248,5 +1380,29 @@ mod tests {
             "etc/cryptsetup-keys.d etc/cryptsetup-initramfs/conf-hook",
         );
         assert_eq!(check(&f), Ok(Family::Debian));
+    }
+
+    /// Mondo 3.2.2's records of elementary8 without the package fdisk: its mountlist,
+    /// and the end of the log's fdisk section, which has nothing in it.
+    #[test]
+    fn a_backup_without_fdisk_says_what_was_missing() {
+        let mut b = fixture::load("elementary8");
+        let rows = "/dev/vda2 lvm lvm -1 cskqsN-27ec-VLRe-3liv-pIYg-zplW-UXzkky\n\
+                    /dev/data/root / ext4 lvm 2df5d9c1-0fdf-4058-a974-3eb0b3e48e1f\n\
+                    /dev/vda1 /boot/efi vfat 284088 C82D-DD11\n\
+                    /dev/data/swap swap swap lvm 5e560e42-23e4-4a9e-aa58-a046f997c8fb\n";
+        let rows = Small::Bytes(rows.into());
+        b.records.insert("tmp/mountlist.txt".into(), rows);
+        let log = "Full fdisk info\n---------------\n----------------\nmv: cannot stat\n";
+        b.log.fdisk = logfile::read(&mut log.as_bytes()).unwrap().fdisk;
+        let why = with_way_on(check(&facts::read(&b)).unwrap_err());
+        assert_eq!(why.code, "not_understood");
+        let want = "mountlist.txt, line 1 has no size for /dev/vda2, only -1.  Probably fdisk \
+                    wasn't installed on the old machine: Mindi asks it for the sizes, and the log \
+                    has nothing from it.  bko-mondo doesn't make a size up.  If the old machine \
+                    still runs: install fdisk there, and make a new backup.  The files in the \
+                    backup can still be restored: mount an empty file system, and give its mount \
+                    point to `bko-mondo unpack --target DIR`";
+        assert_eq!(why.text, want);
     }
 }

@@ -59,7 +59,7 @@ fn deb_4k() -> Facts {
     }
     here(&mut f.partitions)[1].1 = 409_600;
     here(&mut f.df).retain(|d| d.target != "/boot");
-    here(&mut f.df_inodes)[1].1 = 102_400;
+    here(&mut f.df_inodes)[1].all = 102_400;
     f
 }
 

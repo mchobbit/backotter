@@ -88,16 +88,20 @@ fn files(work: &Work<'_>, section: &Value, out: &mut Unknown) {
         );
     }
     let os = facts.os_release.here();
+    let os_lacks = || match &facts.os_set {
+        Some(_) => "no os-release says it".into(),
+        None => lacks("/etc/os-release", &facts.os_release),
+    };
     let key = "VERSION_CODENAME";
     if work.family == Family::Debian && os.is_none_or(|o| !o.contains_key(key)) {
-        let why = lacks("/etc/os-release", &facts.os_release);
+        let why = os_lacks();
         let text = format!("the name of the system's version, {key} ({why})");
         out.add(["/os/version_codename".into()], text);
     }
     // Kali is taken without it; the others are told by it.
     let key = "VERSION_ID";
     if os.is_some_and(|o| !o.contains_key(key)) {
-        let why = lacks("/etc/os-release", &facts.os_release);
+        let why = os_lacks();
         let text = format!("the system's version, {key} ({why})");
         out.add(["/os/version_id".into()], text);
     }

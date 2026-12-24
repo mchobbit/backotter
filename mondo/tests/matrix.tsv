@@ -4,7 +4,9 @@
 # bko-holt's SUPPORTED and to the fixtures.  Fields are parted by a tab.
 #
 # id, major  as in holt/src/osrel.rs; a system has a row for each guest.  MX Linux
-#            is debian there, and has a name of its own here
+#            is debian there, and has a name of its own here.  So have Proxmox
+#            Backup Server and Mail Gateway, which have no guest: refused by
+#            files that nobody here has seen on such a machine
 # mondo      native, workaround or no: whether Mondo can make a backup there;
 #            unsettled: not known.  debian13-hostile: Mindi stops at the quote in
 #            fstab's PARTLABEL= and asks for the device's name instead
@@ -31,6 +33,8 @@ debian	13	Debian 13	debian13-hostile	workaround	uefi gpt ext4 xfs vfat swap luks
 debian	13	Debian 13	debian13-zfs	unsettled	bios mbr ext4 swap zfs	1	zfs	build-host	modelled	-
 debian	13	Debian 13	proxmox9	no	uefi gpt vfat zfs	1	os_unsupported	own	modelled	-
 debian	13	Debian 13	proxmox9-mirror	no	uefi gpt several vfat zfs	1	os_unsupported	own	modelled	-
+debian	13	Proxmox Backup Server	-	unsettled	-	2	os_unsupported	?	modelled	-
+debian	13	Proxmox Mail Gateway	-	unsettled	-	2	os_unsupported	?	modelled	-
 debian	14	Debian 14	debian14	native	uefi gpt vfat luks xfs btrfs zfs	4	luks	?	modelled	-
 ubuntu	24	Ubuntu 24.04	ubuntu24-uefi	native	uefi gpt vfat ext4	0	made	own	proven	ubuefi
 ubuntu	24	Ubuntu 24.04	ubuntu24-luks	native	uefi gpt ext4 vfat lvm luks	4	luks	own	modelled	-

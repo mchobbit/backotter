@@ -10,8 +10,8 @@ use super::conf::Mke2fs;
 use super::facts::Facts;
 use super::make::{MADE_UP, USAGE, Words, Work, fs_uuid, made_guid, made_hex};
 use super::mountlist::MountRow;
-use super::tables::{FstabLine, Mounted};
-use super::{Found, NotUnderstood, Whence, boot, refs, refuse, volumes};
+use super::tables::{FstabLine, InodeRow, Mounted};
+use super::{Found, NotUnderstood, OpenKind, Whence, boot, left, refs, refuse, volumes};
 use crate::entry::show;
 use crate::report::Refusal;
 use fsprofiles::{EXT4_BASE, XFS_PROFILES, kernel_version};
@@ -217,6 +217,7 @@ pub(super) fn plan(work: &mut Work<'_>) -> Result<(), Refusal> {
     ext(work, &names)?;
     xfs(work, &names)?;
     fat(work, &names);
+    larger_than_blocks(work);
     empty(work);
     Ok(())
 }
@@ -656,7 +657,8 @@ pub(super) fn bytes(work: &Work<'_>, name: &str) -> u64 {
     lv.map_or(0, |l| l.bytes)
 }
 
-/// `df`'s total, used and available of NAME, in bytes.
+/// `df`'s total, used and available of NAME, in bytes.  Not where the total is more
+/// than the device has, so that one of them is wrong.
 fn df(work: &Work<'_>, name: &str) -> Option<(u64, u64, u64)> {
     let mount = work.contents.get(name)?.mount.as_deref();
     let rows = work.facts.df.here()?.iter();
@@ -664,7 +666,34 @@ fn df(work: &Work<'_>, name: &str) -> Option<(u64, u64, u64)> {
     // It shows a device once, wherever it is mounted.
     let row = own.max_by_key(|r| Some(r.target.as_str()) == mount)?;
     let b = |k: u64| k.checked_mul(1024);
-    Some((b(row.total)?, b(row.used)?, b(row.available)?))
+    let all = Some((b(row.total)?, b(row.used)?, b(row.available)?));
+    let device = bytes(work, name);
+    all.filter(|(total, ..)| resized(work, name) || device == 0 || *total <= device)
+}
+
+/// The same of `df -i`.  One of another device can be there too, by a wrong digit in
+/// its name.
+fn df_inodes<'a>(work: &Work<'a>, name: &str) -> Option<&'a InodeRow> {
+    let mount = work.contents.get(name)?.mount.as_deref();
+    let rows = work.facts.df_inodes.here()?.iter();
+    let own = rows.filter(|r| work.device(&r.device).as_deref() == Some(name));
+    own.max_by_key(|r| Some(r.target.as_str()) == mount)
+}
+
+/// The largest blocks that `df`'s numbers leave possible on NAME.  The kernel
+/// counts in whole blocks, also what it takes off for the file system itself, so
+/// each number is a multiple of the block size.  It says nothing against smaller
+/// ones.
+fn most(work: &Work<'_>, name: &str) -> u64 {
+    let all = df(work, name).map_or(0, |(total, used, available)| total | used | available);
+    1u64.checked_shl(all.trailing_zeros()).unwrap_or(u64::MAX)
+}
+
+/// Whether `df` proves that NAME's blocks were of 1024 bytes: two of its numbers are
+/// odd.  A single one can be so by a wrong digit in a damaged log.
+fn least_is_sure(work: &Work<'_>, name: &str) -> bool {
+    let odd = |n: &u64| n / EXT_LEAST % 2 == 1;
+    df(work, name).is_some_and(|(t, u, a)| [t, u, a].iter().filter(|n| odd(n)).count() > 1)
 }
 
 /// Total less used, in BLOCK, where it can be true for a file system of
@@ -702,15 +731,51 @@ fn shrunk(work: &Work<'_>) -> Result<(), Refusal> {
     Ok(())
 }
 
+/// The disks that NAME is on, and the bytes in a sector of each.
+fn disks_of(work: &Work<'_>, name: &str) -> Vec<(usize, u64)> {
+    let of = |n: &str| work.part(n).map(|(i, _)| (i, work.disks[i].sector));
+    if let Some(one) = of(name) {
+        return vec![one];
+    }
+    let lv = work.volumes.lvs.iter().find(|l| l.name == name);
+    let under = lv.into_iter().flat_map(|l| &l.slaves);
+    under.filter_map(|s| of(s)).collect()
+}
+
 /// The bytes in a sector of NAME, the biggest of the disks it is on: no block
 /// can be smaller.
 fn sector(work: &Work<'_>, name: &str) -> u64 {
-    let of = |n: &str| work.part(n).map(|(i, _)| work.disks[i].sector);
-    let lv = work.volumes.lvs.iter().find(|l| l.name == name);
-    let under = lv.into_iter().flat_map(|l| &l.slaves);
-    of(name)
-        .or_else(|| under.filter_map(|s| of(s)).max())
-        .unwrap_or(512)
+    let all = disks_of(work, name).into_iter().map(|d| d.1);
+    all.max().unwrap_or(512)
+}
+
+/// Disks with sectors that are larger than the blocks that `df` counts there: one of
+/// the two is wrong.
+fn larger_than_blocks(work: &mut Work<'_>) {
+    let mut all: BTreeMap<(usize, u64), Vec<String>> = BTreeMap::new();
+    let names = work.contents.iter();
+    for (name, _) in names.filter(|(_, c)| c.ext() || c.kind == "xfs") {
+        let blocks = most(work, name);
+        for disk in disks_of(work, name).into_iter().filter(|d| blocks < d.1) {
+            all.entry(disk).or_default().push(work.called(name));
+        }
+    }
+    for ((i, bytes), on) in all {
+        let words = Words {
+            what: format!("{bytes}-byte sectors on {}", work.disks[i].name),
+            why: format!(
+                "fdisk in Mondo's log has them, but `df` counts smaller blocks on {}, and no file \
+                 system on such a disk has any",
+                on.join(", ")
+            ),
+            risk: "if the sectors were smaller, the partitions aren't where the table says".into(),
+            ..Words::default()
+        };
+        let paths = vec![format!("/storage/disks/{i}/logical_sector_size")];
+        let from = (Whence::Log, "fdisk in Mondo's log");
+        work.marks
+            .open("sector_size", OpenKind::Guess, paths, from, words);
+    }
 }
 
 /// What mkfs.fat takes for a label, whatever the locale.
@@ -858,6 +923,62 @@ fn defaults(conf: Option<&Mke2fs>, kind: &str, bytes: u64, sector: u64) -> Defau
     out
 }
 
+/// What Mondo's log counted on the ext file system NAME, for C, its content
+/// at AT, whose sizes are there already.
+fn ext_counts(work: &mut Work<'_>, name: &str, at: &str, c: &mut Content) {
+    let (Some(block), Some(blocks)) = (c.block_size, c.blocks) else {
+        return;
+    };
+    let device = bytes(work, name);
+    let fits = |n: &u64| {
+        let all = c.inode_size.and_then(|size| n.checked_mul(size));
+        *n > 0 && all.is_some_and(|a| a < device / 8 * 3)
+    };
+    c.inodes = df_inodes(work, name).map(|r| r.all).filter(fits);
+    if c.inodes.is_some() {
+        let path = format!("{at}/inodes");
+        work.marks.value(path, Whence::Log, "df -i in Mondo's log");
+    }
+    c.free_blocks = free(work, name, block, blocks);
+    if c.free_blocks.is_some() {
+        work.marks
+            .value(format!("{at}/free_blocks"), Whence::Log, DF);
+    }
+    c.reserved_blocks = reserved(work, name, (block, blocks), &c.features);
+    if let Some(kept) = c.reserved_blocks {
+        let path = format!("{at}/reserved_blocks");
+        work.marks.value(path.clone(), Whence::Log, DF);
+        if kept > blocks / RESERVE_SHARE {
+            much_kept(work, name, path, (kept, blocks));
+        }
+    }
+}
+
+/// More kept for root than one block of so many is odd: mke2fs keeps one of 20, and what
+/// the kernel keeps itself isn't counted.
+const RESERVE_SHARE: u64 = 10;
+
+/// KEPT of the BLOCKS of NAME, the value at PATH, are for root alone.
+fn much_kept(work: &mut Work<'_>, name: &str, path: String, (kept, blocks): (u64, u64)) {
+    let words = Words {
+        what: format!(
+            "{kept} of the {blocks} blocks on {} are kept for root, {} %",
+            work.called(name),
+            kept * 100 / blocks
+        ),
+        why: "`df` in Mondo's log says so.  mke2fs keeps 5 %, so someone wanted more, or a \
+              number in the log is damaged"
+            .into(),
+        risk: "programs find the file system full while there is room.  `tune2fs -m 5` on it \
+               makes that 5 %, also later"
+            .into(),
+        ..Words::default()
+    };
+    let from = (Whence::Log, DF);
+    work.marks
+        .open("much_kept", OpenKind::Guess, vec![path], from, words);
+}
+
 /// GRUB 2.12 is the first that reads `metadata_csum_seed`.
 fn grub_reads_seed(facts: &Facts) -> bool {
     let ver = facts
@@ -875,7 +996,11 @@ fn ext(work: &mut Work<'_>, names: &[String]) -> Result<(), Refusal> {
         return Ok(());
     }
     let boot = work.boot_device().map(ToString::to_string);
-    let (mut dropped, mut paths, mut inodes) = (BTreeSet::new(), Vec::new(), Vec::new());
+    // Each feature that is dropped, and where.
+    let mut dropped: BTreeMap<String, Vec<String>> = BTreeMap::new();
+    let (mut paths, mut inodes) = (Vec::new(), Vec::new());
+    // Those with a block size that is certain, and those where `df` only hints at one.
+    let (mut known, mut hinted) = (BTreeSet::new(), Vec::new());
     let mut from_file = true;
     for name in &mine {
         let at = format!("{}/content", work.path(name));
@@ -883,11 +1008,10 @@ fn ext(work: &mut Work<'_>, names: &[String]) -> Result<(), Refusal> {
         let mut c = work.contents[*name].clone();
         let mut d = defaults(facts.mke2fs.here(), &c.kind, device, sector(work, name));
         from_file &= d.from_file;
-        dropped.extend(d.dropped);
         let mut without = |feature: &'static str| {
             if d.features.contains(&feature) {
                 d.features.retain(|f| *f != feature);
-                dropped.insert(feature.to_string());
+                d.dropped.push(feature.to_string());
             }
         };
         if boot.as_ref() == Some(name) && !grub_reads_seed(facts) {
@@ -896,7 +1020,12 @@ fn ext(work: &mut Work<'_>, names: &[String]) -> Result<(), Refusal> {
         if oldest(facts).is_none_or(|v| v < (5, 15)) {
             without("orphan_file");
         }
-        let (block, blocks) = (d.block_size, device / d.block_size);
+        for f in d.dropped {
+            dropped.entry(f).or_default().push(work.called(name));
+        }
+        let block = block_of(work, name, d.block_size);
+        let smaller = block < d.block_size;
+        let blocks = device / block;
         if blocks < EXT_BLOCKS {
             return Err(small(
                 &work.called(name),
@@ -907,36 +1036,29 @@ fn ext(work: &mut Work<'_>, names: &[String]) -> Result<(), Refusal> {
         }
         c.features = d.features;
         c.block_size = Some(block);
+        // An inode is no larger than a block.
+        d.inode_size = d.inode_size.min(block);
         c.inode_size = Some(d.inode_size);
         c.blocks = Some(blocks);
-        for key in ["features", "block_size", "inode_size"] {
-            paths.push(format!("{at}/{key}"));
+        let path = format!("{at}/block_size");
+        paths.push(format!("{at}/features"));
+        // None is smaller.
+        if least_is_sure(work, name) && block == EXT_LEAST {
+            work.marks.value(path, Whence::Log, DF);
+            known.insert((*name).clone());
+        } else {
+            paths.push(path);
+            if smaller {
+                hinted.push(work.called(name));
+            }
         }
+        paths.push(format!("{at}/inode_size"));
         work.marks
             .value(format!("{at}/blocks"), Whence::Derived, "the device's size");
 
-        let rows = facts.df_inodes.here().into_iter().flatten();
-        let mut rows = rows.filter(|(d, _)| work.device(d).as_ref() == Some(name));
-        let fits = |n: &u64| {
-            let all = n.checked_mul(d.inode_size);
-            *n > 0 && all.is_some_and(|a| a < device / 8 * 3)
-        };
-        c.inodes = rows.next().map(|(_, n)| *n).filter(fits);
-        if c.inodes.is_some() {
-            let path = format!("{at}/inodes");
-            work.marks.value(path, Whence::Log, "df -i in Mondo's log");
-        } else {
+        ext_counts(work, name, &at, &mut c);
+        if c.inodes.is_none() {
             inodes.push((*name).clone());
-        }
-        c.free_blocks = free(work, name, block, blocks);
-        if c.free_blocks.is_some() {
-            work.marks
-                .value(format!("{at}/free_blocks"), Whence::Log, DF);
-        }
-        c.reserved_blocks = reserved(work, name, (block, blocks), &c.features);
-        if c.reserved_blocks.is_some() {
-            work.marks
-                .value(format!("{at}/reserved_blocks"), Whence::Log, DF);
         }
         work.contents.insert((*name).clone(), c);
     }
@@ -945,10 +1067,23 @@ fn ext(work: &mut Work<'_>, names: &[String]) -> Result<(), Refusal> {
     } else {
         (Whence::Default, "the usual ones")
     };
+    let risk = if known.len() < mine.len() {
+        format!("{CANT_READ}; {GO_BY_BLOCKS}")
+    } else {
+        CANT_READ.into()
+    };
     let words = Words {
-        what: alike(work, &mine),
-        why: NO_FEATURES.into(),
-        risk: CANT_READ.into(),
+        what: alike(work, &mine, &known),
+        why: if hinted.is_empty() {
+            format!("{NO_FEATURES}.  {EXT_OTHERS}")
+        } else {
+            format!(
+                "{NO_FEATURES}; `df`'s numbers in the log hint at smaller blocks than usual on \
+                 {}, but don't prove them.  {EXT_OTHERS}",
+                hinted.join(", ")
+            )
+        },
+        risk,
         ..Words::default()
     };
     work.marks.guess("ext_features", paths, from, words);
@@ -957,17 +1092,46 @@ fn ext(work: &mut Work<'_>, names: &[String]) -> Result<(), Refusal> {
 }
 
 const NO_FEATURES: &str = "Mondo doesn't record which features a file system had";
+/// What else a layout can't have: `judge::ORDINARY`.
+const EXT_OTHERS: &str = "Nor does it record other settings, such as what the kernel does after \
+                          an error (`tune2fs -e`): the new file system has the usual ones";
+const XFS_OTHERS: &str = "Nor does it record other settings, such as stripes, the size of \
+                          directory blocks and how much room inodes may take (`imaxpct`): the \
+                          new file system has the usual ones";
 const CANT_READ: &str = "the system doesn't start if its GRUB or its kernel can't read one of them";
+/// What `mke2fs` works out from the block size, for people: `blocks`,
+/// `free_blocks`, `reserved_blocks`, `blocks_per_group`, `inodes_per_group`,
+/// `first_data_block` and `reserved_gdt_blocks`.
+pub(super) const GO_BY_BLOCKS: &str = "if the blocks of a file system had another size, its numbers of blocks (all, free, kept for \
+     root), the groups of blocks and inodes, the first block and the room to grow were others too";
+
+/// The smallest blocks of an ext file system.
+const EXT_LEAST: u64 = 1024;
+
+/// The block size for the ext file system NAME: USUAL, unless `df` shows that it
+/// was smaller.  Then the only other that mke2fs takes by itself, but no
+/// smaller than a sector.
+fn block_of(work: &Work<'_>, name: &str, usual: u64) -> u64 {
+    if usual <= most(work, name) {
+        usual
+    } else {
+        EXT_LEAST.max(sector(work, name))
+    }
+}
 
 /// How the ext file systems NAMES are made: those that are made alike
-/// together, every value that was used by its name.
-fn alike(work: &Work<'_>, names: &[&String]) -> String {
+/// together, every value that was used by its name.  The block size of those in
+/// KNOWN is no guess.
+fn alike(work: &Work<'_>, names: &[&String], known: &BTreeSet<String>) -> String {
     let mut all: Vec<(String, String, Vec<String>)> = Vec::new();
     for name in names {
         let c = &work.contents[*name];
+        let block = match c.block_size.filter(|_| !known.contains(*name)) {
+            Some(n) => format!("block size {n}, "),
+            None => String::new(),
+        };
         let how = format!(
-            "block size {}, inode size {}, features {}",
-            c.block_size.unwrap_or(0),
+            "{block}inode size {}, features {}",
             c.inode_size.unwrap_or(0),
             c.features.join(" ")
         );
@@ -986,7 +1150,7 @@ fn alike(work: &Work<'_>, names: &[&String]) -> String {
 
 /// The file systems without a number of INODES, and the features that were
 /// DROPPED.
-fn ext_rest(work: &mut Work<'_>, inodes: &[String], dropped: &BTreeSet<String>) {
+fn ext_rest(work: &mut Work<'_>, inodes: &[String], dropped: &BTreeMap<String, Vec<String>>) {
     if !inodes.is_empty() {
         let on: Vec<String> = inodes.iter().map(|n| work.called(n)).collect();
         let paths = inodes
@@ -1003,12 +1167,15 @@ fn ext_rest(work: &mut Work<'_>, inodes: &[String], dropped: &BTreeSet<String>) 
         work.marks.guess("ext_inodes", paths, from, words);
     }
     if !dropped.is_empty() {
-        let dropped: Vec<String> = dropped.iter().map(|d| show(d.as_bytes())).collect();
+        let one = |(f, on): (&String, &Vec<String>)| {
+            format!("{} on {}", show(f.as_bytes()), on.join(", "))
+        };
+        let dropped: Vec<String> = dropped.iter().map(one).collect();
         work.marks.note(
             "feature_dropped",
             format!(
                 "not turned on, though {MKE2FS} has it: {}",
-                dropped.join(", ")
+                dropped.join("; ")
             ),
         );
     }
@@ -1058,11 +1225,15 @@ fn xfs(work: &mut Work<'_>, names: &[String]) -> Result<(), Refusal> {
         ));
     };
     let mut paths = Vec::new();
+    let mut sizes: BTreeMap<u64, Vec<String>> = BTreeMap::new();
     for name in &mine {
         let device = bytes(work, name);
         let at = format!("{}/content", work.path(name));
-        let blocks = device / 4096;
-        let free = free(work, name, 4096, blocks);
+        // Always this unless told otherwise, and then what `df` leaves.
+        let block = most(work, name).min(4096).max(sector(work, name));
+        sizes.entry(block).or_default().push(work.called(name));
+        let blocks = device / block;
+        let free = free(work, name, block, blocks);
         if free.is_some() {
             work.marks
                 .value(format!("{at}/free_blocks"), Whence::Log, DF);
@@ -1074,21 +1245,23 @@ fn xfs(work: &mut Work<'_>, names: &[String]) -> Result<(), Refusal> {
         }
         if let Some(c) = work.contents.get_mut(*name) {
             c.features = features.to_vec();
-            c.block_size = Some(4096);
+            c.block_size = Some(block);
             c.blocks = Some(blocks);
             c.free_blocks = free;
         }
     }
-    let list: Vec<String> = mine.iter().map(|n| work.called(n)).collect();
+    let sizes = sizes
+        .iter()
+        .map(|(block, on)| format!("on {}: block size {block}", on.join(", ")));
     let words = Words {
         what: format!(
-            "XFS on {}: block size 4096, features {} (those for Linux {}.{} and later)",
-            list.join(", "),
+            "XFS {}, features {} (those for Linux {}.{} and later)",
+            sizes.collect::<Vec<_>>().join("; "),
             features.join(" "),
             row.0,
             row.1
         ),
-        why: NO_FEATURES.into(),
+        why: format!("{NO_FEATURES}.  {XFS_OTHERS}"),
         risk: CANT_READ.into(),
         ..Words::default()
     };
@@ -1208,6 +1381,75 @@ fn fat(work: &mut Work<'_>, names: &[String]) {
     }
 }
 
+const LOST: &str = "what was there is lost: it must come from another backup";
+/// The same where the records don't show that there was something.
+const PERHAPS_LOST: &str = "if something was there, it is lost: it must come from another backup";
+
+/// The inodes that `df -i` shows of a file system of KIND with nothing on it, and
+/// with the features that can have some of their own: ext has 10 and
+/// `lost+found`, then `orphan_file` and project quotas; XFS the root and two of
+/// the realtime device's, then three for quotas.  FAT has none to count.
+fn inodes_of_none(kind: &str) -> Option<(u64, u64)> {
+    match kind {
+        "ext2" | "ext3" => Some((11, 11)),
+        "ext4" => Some((11, 13)),
+        "xfs" => Some((3, 6)),
+        _ => None,
+    }
+}
+
+/// The file system of KIND on NAME, mounted at MOUNT, of which the backup has
+/// no files.  It is only sure that there weren't any where Mondo looked there and
+/// the log shows no more in use than an empty one has.
+fn without_files(work: &mut Work<'_>, name: &str, mount: &str, kind: &str) {
+    let facts = work.facts;
+    let used = df_inodes(work, name).and_then(|r| r.used);
+    let on = format!("{} ({})", work.called(name), show(mount.as_bytes()));
+    let own = used.zip(inodes_of_none(kind));
+    let excluded = if left::is_excluded(facts, mount) {
+        "it was mounted, but excluded when the backup was made"
+    } else {
+        "it was mounted, but the backup has no files of it"
+    };
+    let (why, risk) = match own {
+        Some((used, (least, _))) if used <= least && left::was_read(facts, mount) => {
+            let text = format!(
+                "{on} is made empty, as it was: `df -i` in Mondo's log shows no more inodes in \
+                 use there than an empty {kind} has"
+            );
+            work.marks.note("was_empty", text);
+            return;
+        }
+        Some((used, (_, most))) if used <= most => {
+            let why = format!(
+                "{excluded}.  It may have been empty: `df -i` in Mondo's log shows {used} inodes \
+                 in use there, and an empty {kind} has up to {most} of its own"
+            );
+            (why, PERHAPS_LOST)
+        }
+        Some((used, _)) => {
+            let why = format!(
+                "{excluded}.  There were some: `df -i` in Mondo's log shows {used} inodes in use \
+                 there"
+            );
+            (why, LOST)
+        }
+        None => {
+            let why = format!("{excluded}, and nothing shows whether there were any");
+            (why, PERHAPS_LOST)
+        }
+    };
+    let words = Words {
+        what: format!("{on} gets a new, empty file system"),
+        why,
+        risk: risk.into(),
+        ..Words::default()
+    };
+    let paths = vec![format!("{}/content", work.path(name))];
+    let from = (Whence::Record, MOUNTLIST);
+    work.marks.left_out("mount_empty", paths, from, words);
+}
+
 /// What is made but stays empty.
 fn empty(work: &mut Work<'_>) {
     let facts = work.facts;
@@ -1231,30 +1473,13 @@ fn empty(work: &mut Work<'_>) {
     for (name, c) in &work.contents {
         let empty = |m: &&String| *m != "/" && refuse::files_at(facts, m) == 0;
         if let Some(m) = c.mount.as_ref().filter(empty) {
-            mounts.push((name.clone(), format!(" ({})", show(m.as_bytes()))));
+            mounts.push((name.clone(), m.clone(), c.kind.clone()));
         }
     }
-    let kinds = [
-        (
-            "empty_partition",
-            parts,
-            "is made, but stays empty",
-            "nothing of it is in the backup",
-        ),
-        (
-            "empty_lv",
-            lvs,
-            "is made, but stays empty",
-            "nothing of it is in the backup",
-        ),
-        (
-            "mount_empty",
-            mounts,
-            "gets a new, empty file system",
-            "it was mounted, but the backup has no files of it",
-        ),
-    ];
-    for (code, all, what, why) in kinds {
+    for (name, mount, kind) in mounts {
+        without_files(work, &name, &mount, &kind);
+    }
+    for (code, all) in [("empty_partition", parts), ("empty_lv", lvs)] {
         if all.is_empty() {
             continue;
         }
@@ -1265,9 +1490,9 @@ fn empty(work: &mut Work<'_>) {
             .map(|(n, w)| format!("{}{w}", work.called(n)))
             .collect();
         let words = Words {
-            what: format!("{} {what}", list.join(", ")),
-            why: why.into(),
-            risk: "what was there is lost: it must come from another backup".into(),
+            what: format!("{} is made, but stays empty", list.join(", ")),
+            why: "nothing of it is in the backup".into(),
+            risk: LOST.into(),
             ..Words::default()
         };
         let from = (Whence::Record, MOUNTLIST);
@@ -1407,6 +1632,117 @@ mod tests {
         }
     }
 
+    /// `df`'s numbers are whole blocks: debian13-old's `/boot`.
+    #[test]
+    fn df_shows_that_blocks_were_smaller() {
+        let numbers = |total, used, available| {
+            let mut f = deb();
+            let rows = here(&mut f.df);
+            let row = rows.iter_mut().find(|r| r.target == "/boot").unwrap();
+            (row.total, row.used, row.available) = (total, used, available);
+            let v = made(&f, &[]);
+            let c = at(&v, "/storage/disks/0/partitions/0/content").clone();
+            let of = from(&v, "/storage/disks/0/partitions/0/content/block_size");
+            (
+                c,
+                of.to_string(),
+                told(&v, "ext_features", "what").to_string(),
+                v,
+            )
+        };
+        let size = 1_023_410_176;
+        // Two odd ones prove it: only 1024 is possible then.
+        for (total, used, available) in [
+            (964_715, 110_368, 803_051),
+            (964_715, 110_367, 803_052),
+            (964_716, 110_367, 803_051),
+        ] {
+            let (c, of, text, _) = numbers(total, used, available);
+            assert_eq!(c.get_u64("block_size"), Some(1024));
+            assert_eq!(c.get_u64("blocks"), Some(size / 1024));
+            assert_eq!(c.get_u64("free_blocks"), Some(total - used));
+            let kept = total - used - available - 4096;
+            assert_eq!(c.get_u64("reserved_blocks"), Some(kept));
+            assert_eq!(of, "log");
+            let own = "ext4 on vda1: inode size 256, features ";
+            assert!(text.starts_with(own), "{text}");
+            assert!(text.contains("ext4 on vda3: block size 4096, inode size 256"));
+        }
+        // One alone can be a wrong digit in a damaged log.
+        for (total, used, available) in [
+            (964_715, 110_368, 803_052),
+            (964_716, 110_367, 803_052),
+            (964_716, 110_368, 803_051),
+        ] {
+            let (c, of, text, v) = numbers(total, used, available);
+            assert_eq!(c.get_u64("block_size"), Some(1024));
+            assert_ne!(of, "log");
+            let own = "ext4 on vda1: block size 1024, inode size 256, features ";
+            assert!(text.starts_with(own), "{text}");
+            let why = told(&v, "ext_features", "why");
+            let hint = "hint at smaller blocks than usual on vda1, but don't prove them.  Nor";
+            assert!(why.contains(hint), "{why}");
+        }
+        // More than the device has: nothing of the row is used, odd or not.
+        let kib = size / 1024;
+        for (total, used) in [(kib, true), (kib + 1, false)] {
+            let (c, _, _, v) = numbers(total, 110_367, total - 110_367 - 60_000);
+            assert_eq!(c.get_u64("free_blocks").is_some(), used);
+            assert_eq!(open(&v).contains(&"not_known"), !used);
+        }
+        // 2048 is possible too, but mke2fs never takes that by itself.
+        let (c, of, text, _) = numbers(964_718, 110_368, 803_052);
+        assert_eq!(c.get_u64("block_size"), Some(1024));
+        assert_ne!(of, "log");
+        assert!(
+            text.starts_with("ext4 on vda1: block size 1024, "),
+            "{text}"
+        );
+        // Nothing against 4096: as before, and what goes by it is said.
+        let (c, of, text, v) = numbers(964_716, 110_368, 803_052);
+        assert_eq!(c.get_u64("block_size"), Some(4096));
+        assert_ne!(of, "log");
+        assert!(text.starts_with("ext4 on vda1, vda3: block size 4096, "));
+        assert!(told(&v, "ext_features", "risk").contains(GO_BY_BLOCKS));
+        // More than the device has: `df`'s numbers aren't gone by.
+        let (c, _, _, v) = numbers(1_964_716, 110_368, 803_052);
+        assert!(c.get_u64("free_blocks").is_none() && c.get_u64("reserved_blocks").is_none());
+        assert!(open(&v).contains(&"not_known"));
+        let (c, _, _, _) = numbers(size / 1024, 110_368, 803_052);
+        assert!(c.get_u64("free_blocks").is_some());
+        // No numbers show nothing.
+        let mut f = deb();
+        f.df = Found::Absent;
+        let c = content(&f, 0, 0);
+        assert_eq!(c.get_u64("block_size"), Some(4096));
+        assert_eq!(numbers(0, 0, 0).0.get_u64("block_size"), Some(4096));
+        // Sure of every one: nothing goes by a guess.
+        let mut f = deb();
+        for r in here(&mut f.df) {
+            (r.total, r.used) = (r.total | 1, r.used | 1);
+        }
+        let v = made(&f, &[]);
+        assert!(!told(&v, "ext_features", "what").contains("block size"));
+        assert_eq!(told(&v, "ext_features", "risk"), CANT_READ);
+    }
+
+    #[test]
+    fn an_xfs_with_smaller_blocks_is_made_so() {
+        let mut f = rlvm();
+        let row = here(&mut f.df).iter_mut().find(|r| r.target == "/boot");
+        let row = row.unwrap();
+        (row.total, row.used, row.available) = (1_013_758, 442_040, 571_718);
+        let v = made(&f, &[]);
+        let c = at(&v, "/storage/disks/0/partitions/1/content");
+        assert_eq!(c.get_u64("block_size"), Some(2048));
+        assert_eq!(c.get_u64("blocks"), Some(524_288));
+        assert_eq!(c.get_u64("free_blocks"), Some(571_718 / 2));
+        let text = told(&v, "xfs_features", "what");
+        let own =
+            "XFS on vda2: block size 2048; on rl_rocky10-lvm/root: block size 4096, features ";
+        assert!(text.starts_with(own), "{text}");
+    }
+
     #[test]
     fn without_df_nothing_is_said_of_what_was_used() {
         let mut f = deb();
@@ -1426,7 +1762,7 @@ mod tests {
         }
         // A count that no such file system can have.
         let mut f = deb();
-        here(&mut f.df_inodes)[0].1 = 900_000_000;
+        here(&mut f.df_inodes)[0].all = 900_000_000;
         assert_eq!(open(&made(&f, &[])), ["ext_features", "ext_inodes"]);
         // Full: the reserve may be in use.
         let mut f = deb();
@@ -1866,6 +2202,117 @@ mod tests {
         let same = at(&v, "/storage/disks/0/partitions/0/content/free_blocks");
         assert_eq!(same.as_u64(), c.get_u64("free_blocks"));
         assert!(same.as_u64().is_some());
+    }
+
+    /// A wrong digit in `df` can give root nearly half of a file system.
+    #[test]
+    fn much_that_is_kept_for_root_is_told_of() {
+        fn told_of(v: &Value) -> [String; 3] {
+            ["what", "why", "risk"].map(|k| told(v, "much_kept", k).to_string())
+        }
+        let with = |available: u64| {
+            let mut f = deb();
+            let row = here(&mut f.df).iter_mut().find(|r| r.target == "/boot");
+            row.unwrap().available = available;
+            let v = made(&f, &[]);
+            let kept = at(&v, "/storage/disks/0/partitions/0/content/reserved_blocks").as_u64();
+            let told = open(&v).contains(&"much_kept");
+            (kept.unwrap(), told.then(|| told_of(&v)))
+        };
+        assert_eq!(with(804_940), (12_492, None));
+        let (kept, said) = with(480_000);
+        assert_eq!(kept, 93_727);
+        let [what, why, _] = said.unwrap();
+        assert_eq!(
+            what,
+            "93727 of the 249856 blocks on vda1 are kept for root, 37 %"
+        );
+        assert!(
+            why.starts_with("`df` in Mondo's log says so.  mke2fs keeps 5 %"),
+            "{why}"
+        );
+        // Just a tenth is a choice like others.
+        let (kept, said) = with(964_900 - 93_608 - 4 * (24_985 + 4096));
+        assert_eq!((kept, said), (24_985, None));
+        assert!(with(964_900 - 93_608 - 4 * (24_986 + 4096)).1.is_some());
+    }
+
+    #[test]
+    fn what_is_not_turned_on_is_said_with_its_place() {
+        let mut f = deb();
+        let Found::Here(conf) = &mut f.mke2fs else {
+            panic!()
+        };
+        let ext4 = conf.types.get_mut("ext4").unwrap();
+        let more = format!(
+            "{},metadata_csum_seed,orphan_file,new_one",
+            ext4["features"]
+        );
+        ext4.insert("features".into(), more);
+        // Linux 6.1 has all that is known, but GRUB 2.06 can't read the seed.
+        here(&mut f.config).loader_version = Some("grub-install (GRUB) 2.06-13".into());
+        let v = made(&f, &[]);
+        let all = v.arr_at(&["mondo", "notes"]).iter();
+        let mut all = all.filter(|n| n.get_str("code") == Some("feature_dropped"));
+        let text = all.next().unwrap().get_str("text").unwrap();
+        let want = "not turned on, though /etc/mke2fs.conf has it: metadata_csum_seed on vda1; \
+                    new_one on vda1, vda3";
+        assert_eq!(text, want);
+    }
+
+    /// Settings that neither a record nor the layout has: `judge::ORDINARY`.
+    #[test]
+    fn that_other_settings_are_not_recorded_is_said() {
+        for (f, code, words) in [
+            (
+                deb(),
+                "ext_features",
+                "what the kernel does after an error (`tune2fs -e`)",
+            ),
+            (
+                rlvm(),
+                "xfs_features",
+                "how much room inodes may take (`imaxpct`)",
+            ),
+        ] {
+            let v = made(&f, &[]);
+            let why = told(&v, code, "why");
+            assert!(
+                why.contains(words) && why.ends_with("has the usual ones"),
+                "{why}"
+            );
+        }
+    }
+
+    /// On sectors of 4096 bytes no block is smaller, so that `df` shows no other numbers.
+    #[test]
+    fn numbers_that_a_disk_with_large_sectors_cannot_have_are_told_of() {
+        for (used, told_of) in [(93_608, false), (93_609, true), (93_610, true)] {
+            for sector in [512, 4096] {
+                let mut f = in_sectors_of(deb(), sector);
+                let row = here(&mut f.df).iter_mut().find(|r| r.target == "/boot");
+                row.unwrap().used = used;
+                let v = made(&f, &[]);
+                let is = open(&v).contains(&"sector_size");
+                assert_eq!(is, told_of && sector == 4096, "{used} {sector}");
+                if is {
+                    let want = "`df` counts smaller blocks on vda1, and no file system on such a \
+                                disk has any";
+                    assert!(told(&v, "sector_size", "why").contains(want));
+                }
+            }
+        }
+    }
+
+    /// F with a disk whose sectors have so many bytes.
+    fn in_sectors_of(mut f: Facts, sector: u32) -> Facts {
+        let by = u64::from(sector / 512);
+        let d = vda(&mut f);
+        d.sector_size = Some(sector);
+        for p in &mut d.parts {
+            (p.start, p.sectors) = (p.start / by, p.sectors / by);
+        }
+        f
     }
 
     #[test]

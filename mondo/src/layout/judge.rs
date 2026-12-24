@@ -2,6 +2,7 @@
 //! value goes into one of five classes.  docs/design/mondo-testing.md, "Judging
 //! a guess".  The tests of all three tiers use this one comparison.
 
+use super::fs::GO_BY_BLOCKS;
 use super::names::is_loader;
 use super::show::type_name;
 use super::testing::set;
@@ -96,7 +97,9 @@ pub(super) fn judge(ours: &Value, dump: &Value, more: &[Gap]) -> Judged {
     // Those that aren't right, or can't be judged.
     let mut taken = BTreeSet::new();
     let used = in_use(&dump);
-    for c in changes(ours, &dump) {
+    let all = changes(ours, &dump);
+    let blocks = Blocks::of(ours, &all);
+    for c in all {
         if nothing(&c.new) && nothing(&c.old) {
             continue;
         }
@@ -131,6 +134,15 @@ pub(super) fn judge(ours: &Value, dump: &Value, more: &[Gap]) -> Judged {
                 taken.extend(own);
                 Class::Wrong
             };
+        } else if let Some(code) = blocks.explain(&c) {
+            found.code = code;
+            found.class = if c.new.is_none() {
+                Class::Gap("mke2fs works it out from the block size, and an open point says so")
+            } else {
+                Class::Wrong
+            };
+        } else if blocks.ordinary(&c) {
+            found.class = Class::Gap("as mke2fs makes it with blocks of that size");
         } else if c.kind == "/boot/efi/entries/*" && c.old.is_none() {
             // A virtual machine that was started without its old variables.
             taken.extend(guesses.iter().filter(|g| g.1 == c.path).cloned());
@@ -172,6 +184,109 @@ pub(super) fn judge(ours: &Value, dump: &Value, more: &[Gap]) -> Judged {
         });
     }
     out
+}
+
+/// The block sizes of the ext file systems of a layout, and what follows from
+/// them there.
+pub(super) struct Blocks {
+    /// The place of each `content`, and its block size.
+    now: BTreeMap<String, u64>,
+    /// Those that had another one, for which an open point says what goes by it:
+    /// its code, and the old size.
+    wrong: BTreeMap<String, (String, u64)>,
+}
+
+/// The counts that go by the block size, and are the layout's own.
+const BY_BLOCKS: [&str; 3] = ["blocks", "free_blocks", "reserved_blocks"];
+/// Those that only mke2fs makes.
+const BY_MKE2FS: [&str; 4] = [
+    "blocks_per_group",
+    "first_data_block",
+    "inodes_per_group",
+    "reserved_gdt_blocks",
+];
+
+impl Blocks {
+    pub(super) fn of(ours: &Value, all: &[Change]) -> Self {
+        let named = by_name(ours);
+        let (mut now, mut wrong) = (BTreeMap::new(), BTreeMap::new());
+        let points = ours.arr_at(&["mondo", "open"]).iter();
+        // Only where the page says what goes by it.
+        let points: Vec<&Value> = points
+            .filter(|o| o.get_str("risk").is_some_and(|r| r.contains(GO_BY_BLOCKS)))
+            .collect();
+        let mut contents = Vec::new();
+        for (list, one) in [("disks", "partitions"), ("dm_devices", "")] {
+            for (i, d) in named.arr_at(&["storage", list]).iter().enumerate() {
+                let at = format!("/storage/{list}/{i}");
+                for j in 0..d.arr_at(&[one]).len() {
+                    contents.push(format!("{at}/{one}/{j}/content"));
+                }
+                contents.push(format!("{at}/content"));
+            }
+        }
+        for at in contents {
+            let ext = value(&named, &format!("{at}/type")).and_then(Value::as_str);
+            let path = format!("{at}/block_size");
+            let size = value(&named, &path).and_then(Value::as_u64);
+            let Some(size) = size.filter(|_| ext.is_some_and(|t| t.starts_with("ext"))) else {
+                continue;
+            };
+            let old = all.iter().find(|c| c.path == path);
+            let old = old.and_then(|c| c.old.as_ref()?.as_u64());
+            let point = points.iter().find(|o| {
+                let mut paths = o.arr_at(&["paths"]).iter();
+                paths.any(|p| p.as_str() == Some(&path))
+            });
+            if let (Some(old), Some(o)) = (old, point) {
+                let code = o.get_str("code").unwrap_or_default().to_string();
+                wrong.insert(at.clone(), (code, old));
+            }
+            now.insert(at, size);
+        }
+        Self { now, wrong }
+    }
+
+    /// The code of the open point by which C, a count, is another one only since
+    /// the block size is.
+    pub(super) fn explain(&self, c: &Change) -> Option<String> {
+        let (at, key) = split(c)?;
+        let (code, before) = self.wrong.get(at)?;
+        let size = *self.now.get(at)?;
+        if BY_MKE2FS.contains(&key) {
+            return c.new.is_none().then(|| code.clone());
+        }
+        // The same in bytes: `df` was rounded, the superblock's count is old, and
+        // the kernel keeps up to 4096 blocks for itself.
+        let new = c.new.as_ref()?.as_u64()?.checked_mul(size)?;
+        let old = c.old.as_ref()?.as_u64()?.checked_mul(*before)?;
+        let by = match key {
+            "blocks" => size.max(*before) - 1,
+            "free_blocks" => new.max(old) / 10,
+            _ => 4096 * size.max(*before),
+        };
+        (BY_BLOCKS.contains(&key) && new.abs_diff(old) <= by).then(|| code.clone())
+    }
+
+    /// Whether C is what `mke2fs` makes with the layout's block size, unless it
+    /// is told otherwise: a bitmap of one block for each group.
+    fn ordinary(&self, c: &Change) -> bool {
+        let size = split(c).and_then(|(at, key)| {
+            let size = self.now.get(at).filter(|_| key == "blocks_per_group");
+            size.filter(|_| !self.wrong.contains_key(at))
+        });
+        let old = c.old.as_ref().and_then(Value::as_u64);
+        c.new.is_none() && size.is_some_and(|s| old == Some(8 * s))
+    }
+}
+
+/// Of C, a value of a `content`: that one's place, and the value's name.
+fn split(c: &Change) -> Option<(&str, &str)> {
+    let key = c.kind.strip_prefix(c.kind.rsplit_once("/content/")?.0)?;
+    let key = key.strip_prefix("/content/")?;
+    // What isn't in the layout has the place of what it was in.
+    let at = c.path.strip_suffix(key).and_then(|p| p.strip_suffix('/'));
+    Some((at.unwrap_or(&c.path), key))
 }
 
 /// Whether the open point O names what C is about, with the value used.
@@ -517,7 +632,7 @@ pub(super) fn named(now: &Said, path: &str, v: Option<&Value>, kind: &str) -> bo
 }
 
 /// Where a layout isn't as the machine was, whatever the day.
-pub(super) const GAPS: [Gap; 5] = [
+pub(super) const GAPS: [Gap; 6] = [
     (
         "/boot/kernels/installed/*",
         "0-rescue-",
@@ -529,9 +644,10 @@ pub(super) const GAPS: [Gap; 5] = [
         "a drive for CDs, which is on no disk that is made",
     ),
     (
-        "/storage/disks/*/partition_table/first_usable_lba",
+        FIRST_USABLE,
         "",
-        "2048 now and 34 then: fdisk doesn't print it, and no partition is before 2048",
+        "at 1 MiB now, sector 2048, and 34 then, or with sectors of 4096 bytes 256 and 6: fdisk \
+         doesn't print it, and no partition is before 1 MiB",
     ),
     (
         "/storage/lvm/volume_groups/*/creation_",
@@ -544,14 +660,40 @@ pub(super) const GAPS: [Gap; 5] = [
         "",
         "size and twin are only there of the loaders: nothing reads them of others",
     ),
+    // Only one device's name for another: `fits`.
+    (
+        LVM_HINT,
+        "",
+        "what the disk was called when LVM wrote its file: LVM finds it by its id",
+    ),
 ];
 const ON_ESP: &str = "/boot/esps/*/contents/files/*/";
+/// LVM's own word for it is "Hint only".
+pub(super) const LVM_HINT: &str = "/storage/lvm/volume_groups/*/physical_volumes/*/device_hint";
+
+const FIRST_USABLE: &str = "/storage/disks/*/partition_table/first_usable_lba";
 
 /// Whether the entry E of a list of gaps is about C.
 fn fits(e: &Gap, c: &Change) -> bool {
     let list = e.0.ends_with(['_', '/']) && c.kind.starts_with(e.0);
     let loader = || c.of.split('"').any(is_loader);
-    (e.0 == c.kind || list) && c.of.contains(e.1) && !(e.0 == ON_ESP && loader())
+    let device = |v: &Option<Value>| {
+        let name = v.as_ref().and_then(Value::as_str);
+        let name = name.and_then(|n| n.strip_prefix("/dev/"));
+        name.is_some_and(|n| !n.is_empty() && !n.contains(char::is_whitespace))
+    };
+    let number = |v: &Option<Value>| v.as_ref().and_then(Value::as_u64);
+    let own = match e.0 {
+        ON_ESP => !loader(),
+        FIRST_USABLE => {
+            // 48: those 6 counted in 512, where the log is gone (`in_sectors_of`).
+            let both = (number(&c.new), number(&c.old));
+            matches!(both, (Some(2048), Some(34 | 48)) | (Some(256), Some(6)))
+        }
+        LVM_HINT => device(&c.new) && device(&c.old),
+        _ => true,
+    };
+    (e.0 == c.kind || list) && c.of.contains(e.1) && own
 }
 
 /// The kinds of value that aren't recorded and don't stop anything, so that only
@@ -732,12 +874,11 @@ pub(super) const NEVER: [(&str, &str); 8] = [
 /// What a layout never has either, but `load` or the tool it runs makes: with
 /// this value, unless told another one.  Mondo doesn't record any of these, so
 /// a machine with another value gets this one.
-pub(super) const ORDINARY: [(&str, &str); 22] = [
+pub(super) const ORDINARY: [(&str, &str); 21] = [
     ("table/entry_count", "128"),
     ("table/entry_size", "128"),
     ("content/errors_behavior", r#""continue""#),
     ("content/default_hash", r#""half_md4""#),
-    ("content/blocks_per_group", "32768"),
     ("content/flex_bg_size", "16"),
     ("content/min_extra_isize", "32"),
     ("content/want_extra_isize", "32"),

@@ -1,3 +1,4 @@
+95 bin
 2 boot/.vmlinuz-0-rescue-093aac8d7a974797b2c129137691730f.hmac
 5 boot/.vmlinuz-6.12.0-211.73.1.el10_2.x86_64.hmac
 8 boot/.vmlinuz-6.12.0-264.25.1.el10_3.x86_64.hmac
@@ -382,6 +383,7 @@
 4 boot/vmlinuz-6.12.0-211.73.1.el10_2.x86_64
 7 boot/vmlinuz-6.12.0-264.25.1.el10_3.x86_64
 0 boot/vmlinuz-6.12.0-55.12.1.el10_0.x86_64
+10 dev
 10 etc/crypttab
 10 etc/default/grub
 10 etc/fstab
@@ -391,7 +393,20 @@
 10 etc/lvm/devices/system.devices
 10 etc/mke2fs.conf
 10 etc/os-release
+10 etc/redhat-release
+10 etc/rocky-release
 10 etc/selinux/config
+95 home
+95 lib
+95 lib64
+95 opt
+10 proc
+11 root
+10 run
+95 sbin
+95 srv
+10 sys
+10 tmp
 52 usr/bin/dracut
 49 usr/lib/dracut/dracut-init.sh
 35 usr/lib/modules/6.12.0-211.73.1.el10_2.x86_64

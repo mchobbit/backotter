@@ -1,3 +1,4 @@
+0 bin
 0 boot/.vmlinuz-7.2.15-200.fc44.x86_64.hmac
 0 boot/.vmlinuz-7.3.7-200.fc44.x86_64.hmac
 0 boot/.vmlinuz-7.3.8-200.fc44.x86_64.hmac
@@ -367,6 +368,7 @@
 0 boot/vmlinuz-7.2.15-200.fc44.x86_64
 0 boot/vmlinuz-7.3.7-200.fc44.x86_64
 0 boot/vmlinuz-7.3.8-200.fc44.x86_64
+0 dev
 0 etc/crypttab
 0 etc/default/grub
 0 etc/fstab
@@ -374,7 +376,19 @@
 0 etc/kernel/cmdline
 0 etc/mke2fs.conf
 0 etc/os-release
+0 etc/redhat-release
 0 etc/selinux/config
+0 home
+0 lib
+0 lib64
+0 opt
+0 proc
+0 root
+0 run
+0 sbin
+0 srv
+0 sys
+0 tmp
 0 usr/bin/dracut
 0 usr/lib/dracut/dracut-init.sh
 0 usr/lib/modules/7.2.15-200.fc44.x86_64

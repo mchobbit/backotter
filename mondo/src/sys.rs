@@ -69,7 +69,7 @@ pub const ENOSPC: i32 = 28;
 pub const EROFS: i32 = 30;
 pub const EMLINK: i32 = 31;
 const ERANGE: i32 = 34;
-const ENOSYS: i32 = 38;
+pub const ENOSYS: i32 = 38;
 pub const ENOTEMPTY: i32 = 39;
 pub const ELOOP: i32 = 40;
 const ENODATA: i32 = 61;
@@ -101,7 +101,10 @@ struct Statfs {
     bsize: u64,
     blocks: u64,
     bfree: u64,
-    rest: [u64; 11],
+    bavail: u64,
+    files: u64,
+    ffree: u64,
+    rest: [u64; 8],
 }
 
 const _: () = assert!(size_of::<OpenHow>() == 24);
@@ -138,6 +141,9 @@ unsafe extern "C" {
     fn llistxattr(path: *const c_char, list: *mut c_char, len: usize) -> isize;
     fn lremovexattr(path: *const c_char, attr: *const c_char) -> c_int;
     fn fstatfs(fd: c_int, out: *mut Statfs) -> c_int;
+    safe fn fallocate(fd: c_int, mode: c_int, at: i64, len: i64) -> c_int;
+    #[cfg(test)]
+    safe fn lseek(fd: c_int, to: i64, how: c_int) -> i64;
     safe fn syncfs(fd: c_int) -> c_int;
     safe fn tcflush(fd: c_int, queue: c_int) -> c_int;
     safe fn geteuid() -> u32;
@@ -613,8 +619,92 @@ pub fn fs_type(f: &File) -> io::Result<u64> {
 ///
 /// What the file system gives.
 pub fn free_bytes(f: &File) -> io::Result<u64> {
+    free(f).map(|free| free.bytes)
+}
+
+/// What is free on a file system; `u64::MAX` where it doesn't say.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct Free {
+    pub bytes: u64,
+    /// No file takes less, but for the smallest where the file system keeps those
+    /// elsewhere.
+    pub block: u64,
+    /// Inodes.
+    pub files: u64,
+}
+
+impl Default for Free {
+    fn default() -> Self {
+        Self {
+            bytes: u64::MAX,
+            block: 4096,
+            files: u64::MAX,
+        }
+    }
+}
+
+/// What is free on F's file system.
+///
+/// # Errors
+///
+/// What the file system gives.
+pub fn free(f: &File) -> io::Result<Free> {
     let s = statfs(f)?;
-    Ok(s.bfree.saturating_mul(s.bsize))
+    let block = s.bsize.max(1);
+    // One without a limit, as a tmpfs with `size=0`, says that it has no blocks at all.
+    // btrfs and FAT say so of their inodes.
+    let said = |all: u64, n: u64| if all == 0 { u64::MAX } else { n };
+    Ok(Free {
+        bytes: said(s.blocks, s.bfree.saturating_mul(block)),
+        block,
+        files: said(s.files, s.ffree),
+    })
+}
+
+/// How large the blocks of F's file system are, or what it says instead.
+///
+/// # Errors
+///
+/// What the file system gives.
+pub fn block_size(f: &File) -> io::Result<u64> {
+    Ok(statfs(f)?.bsize)
+}
+
+/// `FALLOC_FL_KEEP_SIZE` and `FALLOC_FL_PUNCH_HOLE` (`linux/falloc.h`).
+const PUNCH: c_int = 1 | 2;
+
+/// Makes LEN bytes of F at AT a hole.  They read as zeros after it, whatever was there;
+/// F stays as long as it is.
+///
+/// # Errors
+///
+/// `EOPNOTSUPP`: a file system without holes, as FAT.
+pub fn punch_hole(f: &File, at: u64, len: u64) -> io::Result<()> {
+    let n = |n: u64| i64::try_from(n).map_err(|_| invalid());
+    done(fallocate(f.as_raw_fd(), PUNCH, n(at)?, n(len)?))
+}
+
+/// How much of F isn't a hole (`SEEK_DATA` and `SEEK_HOLE`, `linux/fs.h`).
+///
+/// # Errors
+///
+/// It can't be asked.
+#[cfg(test)]
+pub fn data_bytes(f: &File) -> io::Result<u64> {
+    const ENXIO: i32 = 6;
+    let next = |from: i64, how| match lseek(f.as_raw_fd(), from, how) {
+        -1 => Err(io::Error::last_os_error()),
+        n => Ok(n),
+    };
+    let (mut at, mut all) = (0, 0);
+    loop {
+        let start = match next(at, 3) {
+            Err(e) if e.raw_os_error() == Some(ENXIO) => return Ok(all),
+            r => r?,
+        };
+        at = next(start, 4)?;
+        all += (at - start).unsigned_abs();
+    }
 }
 
 /// Writes out everything F's file system holds.  It also gives the write

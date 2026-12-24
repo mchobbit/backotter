@@ -11,8 +11,8 @@
 
 use super::codes::{Problem, ProblemCode};
 use super::commands::{
-    Builder, Cmd, Thin, ThinLv, ThinPool, ZERO_HEAD, ZERO_TAIL, lvm_argv, lvm_size,
-    no_autoactivation, thin_of, zero, zero_disk,
+    Builder, Cmd, LabelPool, Thin, ThinLv, ThinPool, ZERO_HEAD, ZERO_TAIL, guid_text, label_pool,
+    lvm_argv, lvm_size, no_autoactivation, pool_devices, thin_of, zero, zero_disk,
 };
 use super::layout::Layout;
 use super::{RUN_DIR, Stage, shell_quote};
@@ -1442,7 +1442,8 @@ impl Layout {
     /// whose PV or member it is, a btrfs made over it with a device that
     /// isn't raw.  Its image would be written under that, which then writes
     /// into the image with its own key or layout (immutable-1).  A group or
-    /// pool that lies in raw volumes alone isn't made, nor is a plain
+    /// pool that lies in raw volumes alone isn't made (an imported pool is:
+    /// `imported_on_raw`), nor is a plain
     /// dm-crypt (`dmcrypt_problems` refuses one with a real key, and leaves
     /// a random-key one to crypttab).
     fn made_on_raw(&self, src: &str) -> Vec<(String, RawUnder)> {
@@ -1520,6 +1521,21 @@ impl Layout {
         out
     }
 
+    /// The imported pools with raw volume SRC among their devices that lie in
+    /// raw volumes alone, as `made_on_raw` gives the others: load makes an
+    /// imported pool (`Builder::items`) wherever its labels are.
+    fn imported_on_raw(&self, src: &str) -> Vec<(String, RawUnder)> {
+        let pools = self.arr(&["storage", "zfs", "tools", "imported_pools"]);
+        self.arr(&["storage", "zfs", "pools_from_labels"])
+            .iter()
+            .filter(|l| l.arr_at(&["member_devices"]).iter().any(|m| m.as_str() == Some(src)))
+            .filter(|l| self.pool_in_raw_volumes(l) && matches!(label_pool(l, pools), LabelPool::Imported))
+            // (Not a thin snapshot of a device, which has its labels.)
+            .filter(|_| pools.iter().any(|p| pool_devices(self, p).0.iter().any(|d| d == src)))
+            .map(|l| (format!("ZFS pool {}", s(l, "name").unwrap_or_default()), RawUnder::Zfs))
+            .collect()
+    }
+
     /// Why a dump took SRC raw though volume group VG (named G) has it as
     /// a PV: only an active LV of the group on SRC is a holder a dump
     /// sees, so only that makes it a dump from before `stacked_in_use`.
@@ -1581,6 +1597,96 @@ impl Layout {
     }
 }
 
+/// `dump`'s warnings for the report V of what `Builder::raw_stack_problems`
+/// refuses it for of ZFS, asked of the same two lists, for a backup that has
+/// the volumes' images: each with what gives a dump that load takes.  Not of
+/// a pool that isn't imported, which the dump says already
+/// (`report::unimported_pool_warnings`), but of one with an imported pool's
+/// name.  Only a snapshot of a device the pool is known to have is said to
+/// be a copy to remove: any other volume may be the only one with its data.
+pub(crate) fn dump_warnings(v: &Value) -> Vec<String> {
+    let mut out = Vec::new();
+    if v.arr_at(&["storage", "zfs", "pools_from_labels"]).is_empty() {
+        return out;
+    }
+    let Ok(l) = Layout::from_json(v.clone()) else {
+        return out;
+    };
+    let pool = |p: &Value| format!("ZFS pool {}", s(p, "name").unwrap_or_default());
+    let dm = l.arr(&["storage", "dm_devices"]);
+    let zfs = l.v.at(&["storage", "zfs"]).unwrap_or(&Value::Null);
+    let labels = zfs.arr_at(&["pools_from_labels"]);
+    let imported = zfs.arr_at(&["tools", "imported_pools"]);
+    // The LV that the thin LV FULL is a snapshot of, and its device.
+    let origin_of = |full: &str| {
+        let d = dm.iter().find(|d| raw_lv(d).as_deref() == Some(full))?;
+        let o = d.at(&["raw_volume", "why"])?.as_str()?.strip_prefix("a thin snapshot of ")?;
+        Some((o.to_string(), s(dm.iter().find(|d| raw_lv(d).as_deref() == Some(o))?, "name")?))
+    };
+    for d in l.raw_dms() {
+        let Some(full) = raw_lv(&d) else { continue };
+        let name = s(&d, "name").unwrap_or_default();
+        let why = d.str_at(&["raw_volume", "why"]).unwrap_or_default();
+        let partly = l.made_on_raw(&name).into_iter().map(|x| (x, false));
+        let whole = l.imported_on_raw(&name).into_iter().map(|x| (x, true));
+        for ((what, under), whole) in partly.chain(whole) {
+            if !matches!(under, RawUnder::Zfs) {
+                continue;
+            }
+            let has = |x: &&Value| x.arr_at(&["member_devices"]).iter().any(|m| m.as_str() == Some(&name));
+            let Some(label) = labels.iter().find(|x| pool(x) == what && has(x)) else {
+                continue;
+            };
+            let raw = format!("{full}, a raw volume ({why})");
+            let refuses = "so load would take the volume for a part of it: bko-holt load refuses this layout";
+            // (By the labels' GUID: another imported pool may have the name.)
+            let p = match label_pool(label, imported) {
+                LabelPool::NotImported => continue,
+                LabelPool::Imported => imported.iter().find(|p| matches!(label_pool(label, std::slice::from_ref(*p)), LabelPool::Imported)),
+                LabelPool::Aux => {
+                    out.push(format!("the labels on {raw}, are a hot spare's or a cache device's, so load would take the volume for a part of a pool: bko-holt load refuses this layout; take it out of its pool (`zpool remove`), if it is in one, and clear its labels (`zpool labelclear`); then dump and back up again"));
+                    continue;
+                }
+                LabelPool::Namesake(_) => {
+                    let guid = guid_text(label.get("pool_guid")).unwrap_or_default();
+                    out.push(format!("the labels on {raw}, are of another {what} (GUID {guid}) than the imported one, {refuses}; if it holds data, import it under another name (`zpool import {guid} NEWNAME`); if it is an old install's leftover, clear its labels (`zpool labelclear`); then dump and back up again"));
+                    continue;
+                }
+            };
+            let Some(p) = p else { continue };
+            let what = pool(p);
+            let n = s(p, "name").unwrap_or_default();
+            let (devs, unknown) = pool_devices(&l, p);
+            if !devs.contains(&name) {
+                let origins = std::iter::successors(origin_of(&full), |(o, _)| origin_of(o));
+                let copy = origins.take(dm.len()).any(|(_, d)| devs.contains(&d));
+                out.push(if devs.is_empty() && unknown.is_empty() {
+                    format!("the dump doesn't know the devices of {what}, but its labels are on {raw}, {refuses}; make `zpool status -P {n}` work; then dump and back up again")
+                } else if copy {
+                    format!("{what} isn't on {raw}, but its labels are, {refuses}; remove {full} (lvremove), if nothing needs it; then dump and back up again")
+                } else {
+                    format!("the dump doesn't show {what} on {raw}, but its labels are, {refuses}; see what it is (`zpool status -P {n}`) before you change it")
+                });
+                continue;
+            }
+            let fix = if let Some(origin) = why.strip_prefix("a thin snapshot of ") {
+                format!("remove {origin} and any thin snapshots of {full} (lvremove), if nothing needs them")
+            } else if why == "the origin of thin snapshots" {
+                format!("remove the thin snapshots of {full} (lvremove), if nothing needs them")
+            } else {
+                format!("take {full} out of the pool (`zpool replace` or `zpool detach`)")
+            };
+            let export = if whole {
+                format!(", or, if the system can do without the pool, export it (`zpool export {n}`) until the backup is made, which then has it in the volume's image")
+            } else {
+                String::new()
+            };
+            out.push(format!("{what} is on {raw}, whose image would be written over the pool load makes there: bko-holt load refuses this layout; {fix}{export}; then dump and back up again"));
+        }
+    }
+    out
+}
+
 impl Builder<'_> {
     /// A raw volume that assemble or format makes something on
     /// (`made_on_raw`).  Load would make that, restore its files through
@@ -1616,7 +1722,13 @@ impl Builder<'_> {
             let image = image.unwrap_or_default();
             let listed = self.opts.raw_images.as_ref();
             let missing = listed.is_some_and(|l| !l.holds(image));
-            for (what, under) in self.layout.made_on_raw(&name) {
+            let mut made = self.layout.made_on_raw(&name);
+            // (Not where no image is written: `accepted`, whose pool is made
+            // and filled as any other.)
+            if !missing && !self.accepted.contains(&format!("{vg}/{lv}")) {
+                made.extend(self.layout.imported_on_raw(&name));
+            }
+            for (what, under) in made {
                 let again = match under {
                     RawUnder::Zfs => "nothing else gives its content back",
                     _ => "the source must be dumped and backed up again",

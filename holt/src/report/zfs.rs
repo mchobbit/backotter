@@ -707,8 +707,9 @@ pub(super) fn zfs_json(sys: &Sys, ctx: &Ctx<'_>) -> Value {
 /// pools from their vdev labels, the first zpool.cache of `caches` there
 /// is, and what zpool and zfs say of the imported pools (`ZFS_MOUNTED`: the
 /// mount table has a file system of type zfs; see `zfs_tools_json`).  Without
-/// the pools LEFT_OUT, by name, but for their zpool.cache entries: a warning
-/// of one would say load refuses a dump that has nothing of it.
+/// the imported pools LEFT_OUT, by name: a warning of one would say load
+/// refuses a dump that has nothing of it.  A pool of MEMBERS' labels is no
+/// such one, whatever its name: they are of the dump's own devices.
 pub fn zfs_section(
     sys: &Sys,
     members: &[(String, &Content)],
@@ -741,7 +742,6 @@ pub fn zfs_section(
     }
     let label_pools: Vec<Value> = pools
         .into_iter()
-        .filter(|(_, (cfg, ..))| !cfg.get_str("name").is_some_and(|n| in_pools(n, left_out)))
         .map(|(guid, (cfg, tops, devs))| {
             let g = |k: &str| cfg.get(k).cloned().unwrap_or(Value::Null);
             Obj::new()

@@ -3087,8 +3087,37 @@ fn leaf(
             leaves.push(src.clone());
             words.push(names.node(&src));
         }
-        None => problems.push(format!("ZFS vdev {path} isn't a device the layout knows")),
+        None => problems.push(format!("{VDEV}{path}{UNKNOWN}")),
     }
+}
+
+/// `leaf`'s problem with a vdev, around its path.
+const VDEV: &str = "ZFS vdev ";
+const UNKNOWN: &str = " isn't a device the layout knows";
+
+/// The paths of the imported pool P's vdevs that `Builder::pool` refuses the
+/// plan for, as LAYOUT has no such device: asked of what it asks.  The dump
+/// says so of those on a disk it left out (`crate::other::freebsd`).
+pub(crate) fn unknown_vdevs(layout: &Layout, p: &Value) -> Vec<String> {
+    let mapping = Mapping::default();
+    let names = Names {
+        layout,
+        mapping: &mapping,
+        made: BTreeMap::new(),
+        nowhere: RefCell::default(),
+    };
+    let mut probs = vec![];
+    let root = p.at(&["vdevs", "vdevs"]).and_then(Value::as_object);
+    let root = root.and_then(|o| o.first()).and_then(|(_, r)| r.get("vdevs"));
+    let more = ["logs", "l2cache", "spares"].map(|k| p.at(&["vdevs", k]));
+    for t in root.into_iter().chain(more.into_iter().flatten()) {
+        vdev_words(&names, t, "", &mut vec![], &mut vec![], &mut probs, &mut vec![]);
+    }
+    probs
+        .iter()
+        .filter_map(|t| t.strip_prefix(VDEV)?.strip_suffix(UNKNOWN))
+        .map(str::to_string)
+        .collect()
 }
 
 /// Pool properties `zpool create -o` can't or mustn't take.
@@ -3143,7 +3172,7 @@ fn legacy_pool_version(p: &Value) -> Option<u64> {
 /// A pool GUID as the dump has it (a string, or a number in older dumps),
 /// as decimal text; None when it is missing, or no number (`-`): it goes
 /// into zpool's argv.
-fn guid_text(g: Option<&Value>) -> Option<String> {
+pub(crate) fn guid_text(g: Option<&Value>) -> Option<String> {
     let g = g?;
     g.as_str()
         .map(str::to_string)

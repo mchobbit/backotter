@@ -392,9 +392,10 @@ fn sysroot_dump_keyboard_and_time() {
 }
 
 /// A dump whose zfs tools failed is one load refuses: dump says so on
-/// standard error, once, and still writes it and ends with 0 (review of
+/// standard error, once, marks it in the layout (`restore_refused`, which a
+/// stick's backup reads), and still writes it and ends with 0 (review of
 /// 7b5648fc3, Z1).  (Under --sysroot no command is run, so a mounted ZFS
-/// without a zpool that answers.)  Without ZFS nothing is said of it.
+/// without a zpool that answers.)  Without ZFS neither says a word of it.
 #[test]
 fn dump_says_when_zfs_failed() {
     for (name, fstype, fails) in [("cli-zfs-lost", "zfs", true), ("cli-no-zfs", "ext4", false)] {
@@ -407,10 +408,15 @@ fn dump_says_when_zfs_failed() {
         let v = json::parse(&stdout(&o)).unwrap();
         let e = v.str_at(&["storage", "zfs", "tools", "error"]);
         assert_eq!(e.is_some(), fails, "{e:?}");
-        let said: Vec<String> = stderr(&o).lines().filter(|l| l.contains("ZFS")).map(str::to_string).collect();
+        // (Not the line a user who isn't root gets, which names ZFS labels.)
+        let zfs = |l: &&str| l.contains("ZFS") && !l.contains("not running as root");
+        let said: Vec<String> = stderr(&o).lines().filter(zfs).map(str::to_string).collect();
         let want: Vec<String> = e.iter().map(|e| format!("bko-holt dump: warning: {e}")).collect();
         assert_eq!(said, want);
         assert!(!fails || want[0].contains("bko-holt load refuses this dump"), "{want:?}");
+        let marks: Vec<&str> =
+            v.arr_at(&["restore_refused"]).iter().filter_map(|m| m.get_str("text")).filter(zfs).collect();
+        assert_eq!(marks, e.into_iter().collect::<Vec<_>>());
     }
 }
 

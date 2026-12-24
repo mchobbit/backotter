@@ -542,6 +542,13 @@ pub fn report(
         .collect();
     let member_refs: Vec<(String, &Content)> =
         members.iter().map(|(n, c)| (n.clone(), c)).collect();
+    let zfs = crate::report::zfs_section(
+        sys,
+        &member_refs,
+        &["/etc/zfs/zpool.cache"],
+        mounted.iter().any(|m| m.2 == "zfs"),
+    );
+    crate::report::unlisted_pool_warnings(sys, &zfs, &[]);
     let mut storage = Obj::new().set("disks", disks_json);
     if !volumes_json.is_empty() {
         storage.put("softraid_volumes", volumes_json);
@@ -550,15 +557,7 @@ pub fn report(
         .set("mounts", mounts_json)
         .set("swaps", swaps)
         .set("fstab", fstab)
-        .set(
-            "zfs",
-            crate::report::zfs_section(
-                sys,
-                &member_refs,
-                &["/etc/zfs/zpool.cache"],
-                mounted.iter().any(|m| m.2 == "zfs"),
-            ),
-        );
+        .set("zfs", zfs);
     let loader = if fam == Family::NetBsd {
         "netbsd"
     } else {

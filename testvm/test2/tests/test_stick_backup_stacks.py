@@ -431,6 +431,48 @@ sync() { :; }
         self.assertIn("/x: I/O error", out)
         self.assertIn("Also: a restore will refuse", out)
 
+    def test_a_failed_zfs_from_the_layout_to_the_result(self):
+        # What the dump marks when the system's zpool or zfs gave no answer
+        # (holt/src/report/zfs.rs) ends PARTIAL, never powered off; a layout
+        # without ZFS, or with one that answers, ends as before.
+        t = SCRIPT.read_text()
+        read = re.search(r'^"\$STOREPY" warnings "\$WORK/layout.json".*?^fi\n', t, re.M | re.S).group(0)
+        ends = re.search(r"^\[\[ \$PARTIAL -eq 0 && -z \$RESTORE \]\] \|\| RESULT=PARTIAL$", t, re.M).group(0)
+        fns = "".join(function(t, n) for n in ("restore_words", "restore_whys", "excl_text", "finish"))
+        fakes = 'die() { echo "DIED: $*"; exit 1; }\nsystemctl() { echo "systemctl $*"; }\n'
+        run = fakes + self.FINISH.replace("POWEROFF=no", "POWEROFF=yes").replace("RESULT=PARTIAL", "RESULT=PASS") + (
+            f"STACKED=no NO_IGNORE=0 LEFT_EMPTY=() NAME=BKOBACKUP STAMP=s MDIR= WROTE=yes ON_STICK=yes PARTIAL=0 RESTORE= STOREPY={BIN}/bko-store\n"
+            f"{read}{ends}\nfinish\n")
+        pool = {"imported_pools": [{"name": "rpool"}], "datasets": []}
+        lost = ["zpool status rpool failed: the pool's vdev tree isn't recorded",
+                "ZFS: the labels on sda4 have the pool tank in use, but `zpool list` failed",
+                "ZFS: rpool/work is encrypted with the key of rpool/secure"]
+        for why, tools in [(w, pool) for w in lost] + [(None, None), (None, pool)]:
+            layout = {"storage": {"zfs": {"tools": tools}}, "warnings": ["something else"] + [why] * bool(why)}
+            if why:
+                layout["restore_refused"] = [{"text": why, "accept": None}]
+            (self.t / "work" / "layout.json").write_text(json.dumps(layout))
+            r = self.run_bash(run, extra=fns)
+            out, said = r.stdout.split("REASON=")[0], self.t / "work" / "RESULT"
+            self.assertTrue(said.exists(), r.stdout + r.stderr)
+            result = said.read_text()
+            said.unlink()
+            if why:
+                self.assertEqual((r.returncode, re.findall(r"RESULT: (\w+)", out)), (3, ["PARTIAL"]), out + r.stderr)
+                self.assertIn(why, out)
+                self.assertNotIn("systemctl", out)
+                self.assertEqual(result.splitlines()[0], "PARTIAL")
+                self.assertIn(f"\nrestore-refused\nit will refuse: {why}\n", result)
+            else:
+                self.assertEqual(r.returncode, 0, out + r.stderr)
+                self.assertIn("Done: the backup is checked.  You can shut down and remove the stick.\nsystemctl poweroff", out)
+                self.assertNotIn("refuse", out + result)
+                self.assertEqual(result.splitlines()[0], "PASS")
+
+    def test_bash_reads_the_script(self):
+        r = subprocess.run([BASH, "-n", str(SCRIPT)], capture_output=True, text=True, timeout=60)
+        self.assertEqual((r.returncode, r.stderr), (0, ""))
+
     def test_warnings_come_before_the_first_write(self):
         t = SCRIPT.read_text()
         read, shown = t.index('"$STOREPY" warnings "$WORK/layout.json"'), t.index("    show_warnings\n} | tee")

@@ -2398,8 +2398,11 @@ fn steamos_dump_warns_of_another_disk() {
         s(&v, &["storage", "disks", "1", "content", "type"]),
         "zfs_member"
     );
-    assert_eq!(accept(&v), None);
-    let text = super::refusals(&v)[0].clone().0;
+    // (The pool is refused for itself too: no zpool here says it is imported.)
+    let r = super::refusals(&v);
+    assert!(r.len() == 2 && r[0].0.contains("on vdb have the pool tank in use"), "{r:?}");
+    let (text, option) = r[1].clone();
+    assert!(text.starts_with("SteamOS: disk vdb") && option.is_none(), "{text}");
     assert!(
         !text.contains("--leave-out-disk") && text.contains("--only-disk vda"),
         "{text}"

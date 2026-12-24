@@ -571,11 +571,6 @@ Built on the Mac 2026-12-09; run in QEMU on two farm hosts 2026-12-10 to
   is, with a warning before the backup and after the result, the snapshot
   tagged `degraded:NAME`, which RESULT, README.txt and restorable.json's
   `degraded` repeat.
-- **A zfs that fails or hangs (2026-12-23).** When the layout has
-  `storage.zfs.tools.error`, bko-holt load refuses it.  The confirm screen
-  says so, the backup is made and checked, its snapshot tagged
-  `restore-refused`, and the run ends `RESULT: PARTIAL`, exit 3, with the
-  reason in RESULT and README.txt.
 - **PARTIAL (D2).** When rustic-bko leaves files out (exit 3 under
   RUSTIC_STRICT_EXIT; only on stacked disks: a plain run still stops), the
   run lists them (`unreadable.txt` in its log dir, the first 20 on the
@@ -589,6 +584,13 @@ Built on the Mac 2026-12-09; run in QEMU on two farm hosts 2026-12-10 to
   say load refuses the dump (`Sys::warn_refused`) are also in the layout's
   `restore_refused`, `{"text", "accept"}`: `accept` is the load option that
   answers the refusal, or null; the key is there only with such warnings.
+  Among them, whatever of the system's ZFS the dump couldn't learn and load
+  then refuses (2026-12-24): a `zpool` or `zfs` that fails or hangs with ZFS
+  mounted or pools imported (`storage.zfs.tools.error`, or a pool without its
+  vdev tree), a pool its labels show in use where `zpool list` gives no
+  answer and no ZFS is mounted, and an encrypted clone outside its encryption
+  root.  A pool that was exported or destroyed isn't one, though load refuses
+  it too.
   `bko-store warnings LAYOUT` sorts them: `refused`, `ask` (the restore
   needs a decision: it asks about `--leave-out-disk`, and stops, naming the
   option, without `--accept-empty` or `--accept-luks-defaults`),

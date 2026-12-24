@@ -10,9 +10,19 @@ use crate::zfs_text;
 use std::collections::{BTreeMap, BTreeSet};
 use std::time::{Duration, Instant};
 
+/// Why `PROG CMD` gave nothing.
+fn no_answer(sys: &Sys, prog: &str, cmd: &str) -> String {
+    if sys.installed(prog) {
+        format!("`{prog} {cmd}` failed")
+    } else {
+        format!("{prog} isn't installed")
+    }
+}
+
 /// Imported pools' properties and datasets, from the zfs tools.  A zpool
 /// that can't be run is no ZFS (null) only while no ZFS file system is
-/// mounted (`ZFS_MOUNTED`, from the mount table); with one mounted, or with
+/// mounted (`ZFS_MOUNTED`, from the mount table; a pool its labels show in
+/// use: `unlisted_pool_warnings`); with one mounted, or with
 /// pools and a zpool or zfs that can't give their settings, list their
 /// datasets or say what is set on them, the section says why in its "error"
 /// (and the dump warns), and load refuses the dump (`commands::build)`: no
@@ -25,13 +35,7 @@ pub fn zfs_tools_json(sys: &Sys, zfs_mounted: bool) -> Value {
         sys.warn_refused(e.clone(), None);
         e
     };
-    let no_answer = |prog: &str, cmd: &str| {
-        if sys.installed(prog) {
-            format!("`{prog} {cmd}` failed")
-        } else {
-            format!("{prog} isn't installed")
-        }
-    };
+    let no_answer = |prog: &str, cmd: &str| no_answer(sys, prog, cmd);
     let Some(list) = sys.ask("zpool", &["list", "-H", "-o", "name"]) else {
         return if zfs_mounted {
             Obj::new()
@@ -164,9 +168,10 @@ fn clone_key_warnings(sys: &Sys, datasets: &[Value]) {
         if root == name || name.starts_with(&format!("{root}/")) || get("encryption") == Some("off") {
             continue;
         }
-        sys.warn(format!(
+        let why = format!(
             "ZFS: {name} is encrypted with the key of {root}, which is neither it nor one of its parents (a clone keeps its origin's key): load refuses to restore it, as it can't make it so; copy its files into a dataset that isn't a clone, under an encryption root that is it or one of its parents, then dump and back up again"
-        ));
+        );
+        sys.warn_refused(why, None);
     }
 }
 
@@ -531,6 +536,9 @@ fn zpool_vdevs(sys: &Sys, name: &str) -> Value {
         Ok(v) => {
             let pool = v.at(&["pools", name]);
             let pick = |k: &str| pool.and_then(|p| p.get(k)).cloned().unwrap_or(Value::Null);
+            if pick("vdevs").is_null() {
+                sys.warn_refused(format!("zpool status -j {name} says nothing of its vdevs: the pool's vdev tree isn't recorded, and bko-holt load refuses this dump without it"), None);
+            }
             Obj::new()
                 .set("vdevs", pick("vdevs"))
                 .set("logs", pick("logs"))
@@ -757,6 +765,37 @@ pub fn zfs_section(
         .build()
 }
 
+/// The pools their labels show in use while `zpool list` gave no answer and
+/// no ZFS file system is mounted (ZFS, the dump's section, has no `tools`):
+/// a pool of zvols alone, or one whose mountpoint is none, perhaps imported,
+/// and load refuses the dump for each (commands.rs: "has labels on disk but
+/// wasn't imported"), so the dump says so.  Not one whose label has it
+/// exported or destroyed, which no zpool would list either, nor one that
+/// lies in raw volumes alone (RAW, their names), which comes back with their
+/// bytes.
+pub(crate) fn unlisted_pool_warnings(sys: &Sys, zfs: &Value, raw: &[String]) {
+    if zfs.get("tools").is_some_and(|t| !t.is_null()) {
+        return;
+    }
+    for l in zfs.arr_at(&["pools_from_labels"]) {
+        // POOL_STATE_ACTIVE; a spare's or cache device's own label has its state.
+        let active = l.get("state").and_then(Value::as_u64).is_none_or(|s| s == 0);
+        let Some(name) = l.get_str("name").filter(|n| active && !n.is_empty()) else {
+            continue;
+        };
+        let on: Vec<&str> = l.arr_at(&["member_devices"]).iter().filter_map(Value::as_str).collect();
+        if !on.is_empty() && on.iter().all(|d| raw.iter().any(|r| r == d)) {
+            continue;
+        }
+        let why = format!(
+            "ZFS: the labels on {} have the pool {name} in use, but {}, so the dump can't tell whether it is imported and records none of its settings or datasets; bko-holt load refuses this dump: make zpool work and dump again",
+            if on.is_empty() { "a disk".to_string() } else { on.join(", ") },
+            no_answer(sys, "zpool", "list")
+        );
+        sys.warn_refused(why, None);
+    }
+}
+
 /// A warning for each pool of the labels (LABEL_POOLS) that has an
 /// imported pool's name (TOOLS' `imported_pools`) but another GUID: an
 /// exported pool, an earlier install's rpool or a real one, that nothing
@@ -912,6 +951,78 @@ mod tests {
             status.len() == 1 && status[0].starts_with("zpool status rpool failed"),
             "{status:?}"
         );
+        // `-j` that answers with something else than the pool's tree.
+        let json = "zpool status -j --json-int -P rpool";
+        for (out, says) in [("{", "unreadable JSON"), (r#"{"pools": {}}"#, "says nothing of its vdevs")] {
+            let got = refused(runner(None, false).with(json, out), true);
+            assert!(got.len() == 1 && got[0].contains(says), "{got:?}");
+        }
+        let tree = r#"{"pools": {"rpool": {"vdevs": {"rpool": {"vdevs": {}}}}}}"#;
+        let healthy = refused(runner(None, false).with(json, tree), true);
+        assert!(healthy.is_empty(), "{healthy:?}");
+        // The text of a zpool without -j is an answer.
+        let text = "  pool: rpool\n state: ONLINE\nconfig:\n\n\tNAME        STATE     READ WRITE CKSUM\n\trpool       ONLINE       0     0     0\n\t  /dev/vda3  ONLINE       0     0     0\n\nerrors: No known data errors\n";
+        let old = refused(runner(None, false).with("zpool status -P rpool", text), true);
+        assert!(old.is_empty(), "{old:?}");
+    }
+
+    /// A pool the labels show in use, where zpool can't say whether it is
+    /// imported: load refuses the dump, and the dump says so, once for each.
+    /// Nothing is said where zpool answers, of a pool that was exported or
+    /// destroyed, of a cache device or spare, of one inside a raw volume, or
+    /// on a machine with no pool.
+    #[test]
+    fn a_pool_no_zpool_lists_is_refused() {
+        let label = |name: &str, guid: u64, state: Option<u64>| {
+            let st = state.map(|s| format!(r#", "state": {s}"#)).unwrap_or_default();
+            let cfg = crate::json::parse(&format!(r#"{{"name": "{name}", "pool_guid": {guid}, "guid": 9{st}}}"#)).unwrap();
+            Content {
+                kind: "zfs_member".into(),
+                usage: "filesystem",
+                uuid: None,
+                label: None,
+                version: None,
+                details: Obj::new(),
+                extra: Some(cfg),
+            }
+        };
+        let said = |r: FakeRunner, members: &[(&str, Content)], mounted: bool, raw: &[&str]| -> Vec<String> {
+            let t = crate::testutil::Tree::new("zfs-unlisted");
+            let s = Sys::new(t.root(), Box::new(r), true);
+            let m: Vec<(String, &Content)> = members.iter().map(|(n, c)| (n.to_string(), c)).collect();
+            let v = zfs_section(&s, &m, &[], mounted);
+            let raw: Vec<String> = raw.iter().map(ToString::to_string).collect();
+            unlisted_pool_warnings(&s, &v, &raw);
+            let marked: Vec<String> =
+                s.restore_refused().unwrap_or_default().iter().map(|x| x.get_str("text").unwrap().to_string()).collect();
+            assert_eq!(marked, s.warnings());
+            marked
+        };
+        let tank = [("sdb1", label("tank", 7, Some(0))), ("sdc1", label("tank", 7, Some(0)))];
+        let fails = FakeRunner::default;
+        let w = said(fails(), &tank, false, &[]);
+        assert_eq!(w.len(), 1, "{w:?}");
+        assert!(w[0].starts_with("ZFS: the labels on sdb1, sdc1 have the pool tank in use, but "), "{w:?}");
+        assert!(w[0].contains("bko-holt load refuses this dump"), "{w:?}");
+        assert_eq!(said(fails(), &[("sdb1", label("tank", 7, None))], false, &[]).len(), 1);
+        // One of its devices is a raw volume: load still refuses it.
+        assert_eq!(said(fails(), &tank, false, &["sdb1"]).len(), 1);
+        // With ZFS mounted the section's error says it, alone.
+        let w = said(fails(), &tank, true, &[]);
+        assert!(w.len() == 1 && w[0].starts_with("ZFS file systems are mounted"), "{w:?}");
+
+        let no: [&str; 0] = [];
+        for (what, r, members, raw) in [
+            ("zpool answers: exported or never imported", fails().with("zpool list -H -o name", ""), &tank[..], &no[..]),
+            ("exported", fails(), &[("sdb1", label("tank", 7, Some(1)))][..], &no[..]),
+            ("destroyed", fails(), &[("sdb1", label("tank", 7, Some(2)))][..], &no[..]),
+            ("a cache device", fails(), &[("sdb1", label("", 0, Some(4)))][..], &no[..]),
+            ("in raw volumes", fails(), &tank[..], &["sdb1", "sdc1"][..]),
+            ("no ZFS at all", fails(), &[][..], &no[..]),
+        ] {
+            let w = said(r, members, false, raw);
+            assert!(w.is_empty(), "{what}: {w:?}");
+        }
     }
 
     fn mountpoints(v: &Value) -> Vec<(String, String, Option<String>)> {
@@ -1051,6 +1162,9 @@ mod tests {
         zfs_tools_json(&s, true);
         let w: Vec<String> = s.warnings().into_iter().filter(|w| w.contains("key of")).collect();
         assert!(w.len() == 1 && w[0].contains("rpool/work"), "{w:?}");
+        // As a refusal, which a stick's backup says and is tagged with.
+        let marks = s.restore_refused().unwrap_or_default();
+        assert!(marks.iter().any(|m| m.get_str("text") == Some(w[0].as_str())), "{marks:?}");
     }
 
     /// A dataset as the tests' zfs has it: its name, its mountpoint and

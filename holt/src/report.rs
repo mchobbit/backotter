@@ -24,6 +24,7 @@ pub use btrfs::{btrfs_reachable_path, parse_btrfs_qgroups, parse_btrfs_subvol_li
 pub use sources::{
     BackupSource, MountHint, backup_sources, not_backed_up, unmatched_fstab, zfs_mounted_twice,
 };
+pub(crate) use zfs::unlisted_pool_warnings;
 use zfs::zfs_json;
 pub use zfs::{parse_zpool_status_text, zfs_section, zfs_tools_json};
 
@@ -3486,6 +3487,10 @@ pub fn build_with(
         crate::qubes::unmark(&mut dm, &mut raw_sources, &theirs);
     }
     crate::qubes::warn_activated(sys, &dm, &activated);
+    // (Once the raw volumes are settled: a pool in them comes back with them.)
+    let raw = |d: &&Value| d.get("raw_volume").is_some_and(|r| !r.is_null());
+    let raw: Vec<String> = dm.iter().filter(raw).filter_map(|d| d.get_str("name")).map(str::to_string).collect();
+    unlisted_pool_warnings(sys, &zfs, &raw);
     // SteamOS (crate::steamos): the backup's tree is its eight partitions at
     // post-install's paths, the other slot's three with the read-only mount
     // a backup makes for them; nothing else (an SD card's mount is said).
@@ -6312,6 +6317,19 @@ mod tests {
         assert_eq!(names(&[], "disks"), ["nvme0n1", "sda", "zd0", "zd16"]);
         assert_eq!(names(&["nvme0n1"], "disks"), ["nvme0n1", "zd0"]);
         assert_eq!(names(&["nvme0n1"], "dm_devices"), ["dm-0"]);
+        // No zpool answers here: each pool of the disks dumped is one load
+        // refuses, and marked so, not the pool of a disk left out.
+        for (only, pools) in [(&["nvme0n1"][..], &["rpool"][..]), (&[][..], &["rpool", "tank"][..])] {
+            let s = Sys::new(t.root(), Box::new(crate::sys::FakeRunner::default()), true);
+            let only: Vec<String> = only.iter().map(ToString::to_string).collect();
+            let v = build_only(&s, None, "2026-11-18T00:00:00Z", &only);
+            let marks: Vec<&str> = v
+                .arr_at(&["restore_refused"])
+                .iter()
+                .filter_map(|m| m.get_str("text")?.split_once(" have the pool ")?.1.split(' ').next())
+                .collect();
+            assert_eq!(marks, pools);
+        }
         let v = build_only(&s, None, "2026-11-18T00:00:00Z", &["nvme0n1".to_string()]);
         let zd0 = v.at(&["storage", "disks", "1"]).unwrap();
         assert_eq!(

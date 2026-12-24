@@ -2077,12 +2077,15 @@ five were closed on 2026-11-05 (bko-holt 0.2.0):
    each imported pool, including log, cache and spare vdevs.
    When `zpool` or `zfs` fails, or runs out of its 10 minutes for a walk
    through the datasets, the dump says so in `storage.zfs.tools.error`, and
-   load refuses the layout.  Since 2026-12-23 `dump` says it on standard
-   error too (`bko-holt dump: warning: ...`; the layout is still written,
-   with exit 0), and bko-stick-backup before it asks and at its end: the
-   backup is made and checked, tagged `restore-refused`, and the run ends
-   PARTIAL, exit 3, not PASS.  With no ZFS, or a zfs that answers, nothing
-   is said and nothing changes.  bko-rescue waits an hour for a bug report,
+   load refuses the layout.  It also refuses one without a pool's vdev tree
+   (`zpool status` failed), one with a pool that the labels on disk show in
+   use while `zpool list` gave no answer (`tools` is null then, with no ZFS
+   mounted), and one with an encrypted clone outside its encryption root.
+   Each is a warning that is also in the layout's `restore_refused`
+   (`Sys::warn_refused`), so `dump` prints it on standard error and
+   bko-stick-backup says it before it asks and ends PARTIAL
+   (stick-backup.md, "What the dump warns of").  With no ZFS, or a zfs that
+   answers, nothing is said.  bko-rescue waits an hour for a bug report,
    whose dump may need up to five such walks.
 2. **btrfs**: subvolume flags (read-only), properties (compression), and
    qgroups.

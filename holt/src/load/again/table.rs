@@ -535,9 +535,12 @@ impl Disks {
                 sb[4096 + 128..][..8].copy_from_slice(&sectors.to_le_bytes());
                 let sb = self.unlike(with_uuid(sb, 4096 + 16, MD), 0);
                 let was = self.group(&disk).filter(|x| !x.is_empty());
+                let root = self.root(&disk);
                 self.put(&format!("{disk}3"), sb);
                 self.fill(&disk, DATA, &was.unwrap_or(vec![0; HEADER]));
-                self.set_root(&disk, self.root(&disk));
+                if !root.is_empty() {
+                    self.set_root(&disk, root);
+                }
                 if !stops {
                     self.opened(Some(&disk), false);
                 }
@@ -1702,6 +1705,60 @@ fn a_container_made_to_its_end_is_not_made_anew() {
         d.let_go();
         let (code, text, _) = d.go("vdb", A, &run);
         assert_eq!(code, want, "{text}");
+    }
+}
+
+/// Where what an assemble stage or a whole restore left is closed, a refusal
+/// to make it anew names open first, and format while that is due.
+#[test]
+fn a_refusal_opens_what_is_closed() {
+    for (on, to, run, then) in ON.into_iter().skip(1).flat_map(|on| {
+        [
+            (on, "assemble", ["--through", "close"], "format"),
+            (on, "close", ["--only", "format"], "mount"),
+        ]
+    }) {
+        // (Nothing but what is in the array shows whether format may run.)
+        if (on, to) == (On::Array, "close") {
+            continue;
+        }
+        let d = Disks::new("again-table-open", on, ["TARGET-1", "TARGET-2"], false);
+        d.ok("vdb", A, &["--through", to, "--commit"]).unwrap();
+        d.let_go();
+        let (code, text, ran) = d.go("vdb", A, &[&run[..], &["--commit"]].concat());
+        assert_eq!(
+            (code, ran.len()),
+            (EXIT_PLAN_PROBLEMS, 0),
+            "{on:?} {to}: {text}"
+        );
+        let way = format!(
+            "; to go on with it, run --only open, then --only {then} and the stages after it; "
+        );
+        assert!(text.contains(&way), "{on:?} {to}: {text}");
+        let all = STAGES.iter().map(|s| s.name());
+        for s in ["open"].into_iter().chain(all.skip_while(|s| *s != then)) {
+            d.ok("vdb", A, &["--only", s, "--commit"]).unwrap();
+        }
+        assert!(d.finished("vdb"), "{on:?} {to}");
+    }
+}
+
+/// Nor does it name mount once assemble, with --erase, has made a container
+/// anew beside a file system that it didn't.
+#[test]
+fn a_refusal_names_no_mount_of_an_empty_container() {
+    for on in [On::Luks, On::LuksVolume] {
+        let d = Disks::new("again-table-bare", on, ["TARGET-1", "TARGET-2"], false);
+        d.ok("vdb", A, &["--through", "close", "--commit"]).unwrap();
+        let erase = ["--erase", "/dev/vdb", "--through", "assemble", "--commit"];
+        d.ok("vdb", A, &erase).unwrap();
+        let (code, text, ran) = d.go("vdb", A, &["--through", "close", "--commit"]);
+        assert_eq!((code, ran.len()), (EXIT_PLAN_PROBLEMS, 0), "{on:?}: {text}");
+        let node = d.node("vdb");
+        let why = format!(
+            "; there is no file system on {node}, so there is no going on with it; to start again, "
+        );
+        assert!(text.contains(&why), "{on:?}: {text}");
     }
 }
 

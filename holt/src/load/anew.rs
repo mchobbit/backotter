@@ -702,6 +702,16 @@ pub(crate) fn problems(
     there.retain(|(p, f)| {
         !known.knows(f) && !again(p) && !(arrays_first && p.stage == Stage::Format)
     });
+    let nodes = || built.filesystems.iter().map(|f| &f.0);
+    // Whether what assemble made is closed.
+    let closed = nodes().any(|n| !sys.exists(n));
+    // Where it made what a file system was in anew (with --erase), beside
+    // one that is there still.
+    let empty = || {
+        let fam = Family::of_layout(&layout.v);
+        let node = nodes().find(|n| sys.exists(n) && status::kind_at(sys, fam, n).is_none())?;
+        Some(format!("there is no file system on {node}"))
+    };
     for (src, d, t) in targets {
         let on = std::slice::from_ref(src);
         let Some((p, f)) = there.iter().find(|(p, _)| p.on(on)) else {
@@ -721,11 +731,16 @@ pub(crate) fn problems(
         } else {
             let stage = p.stage.name();
             let open = match p.stage {
-                Stage::Assemble => "--only open, then --only mount",
-                _ => "--only mount",
+                // (It ended, and no format stage has begun.)
+                Stage::Assemble if known.due && known.made.is_empty() => {
+                    "--only open, then --only format"
+                }
+                Stage::Format if !closed => "--only mount",
+                _ => "--only open, then --only mount",
             };
             let format_too = [None, Some(Stage::Format)];
-            let go_on = match stuck() {
+            let empty = || (p.stage == Stage::Format).then(empty).flatten();
+            let go_on = match stuck().or_else(empty) {
                 // Format asks itself, once what assemble made is open.
                 Some(why) if p.stage == Stage::Assemble && format_too.contains(&stopped) => {
                     format!("{why}; to go on, run --only open, then --only format and the stages after it")

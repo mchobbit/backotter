@@ -199,7 +199,8 @@ pub struct LabelPool {
     pub name: String,
     /// Empty: its label has none.
     pub guid: String,
-    /// The devices with its labels, by kernel name.
+    /// The devices with its labels, by kernel name (none that is an md
+    /// member, but for a pool that isn't imported and is on nothing else).
     pub on: Vec<String>,
     /// `zpool destroy` was the last thing done to it.
     pub destroyed: bool,
@@ -245,9 +246,6 @@ pub fn label_pools(layout: &Value) -> Vec<LabelPool> {
             let devs = p.arr_at(&["member_devices"]).iter();
             let devs = devs.filter_map(Value::as_str).map(str::to_string);
             let (members, mut on): (Vec<_>, Vec<_>) = devs.partition(member);
-            if on.is_empty() {
-                on = members;
-            }
             let now = imported
                 .iter()
                 .find(|(n, i)| match (&g, i) {
@@ -255,6 +253,11 @@ pub fn label_pools(layout: &Value) -> Vec<LabelPool> {
                     _ => *n == name,
                 })
                 .map(|(n, _)| (*n).to_string());
+            // (An imported one isn't in an array that doesn't run: such a
+            // superblock is older than the pool.)
+            if on.is_empty() && now.is_none() {
+                on = members;
+            }
             Some(LabelPool {
                 name: name.to_string(),
                 guid: g.unwrap_or_default(),

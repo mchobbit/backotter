@@ -534,18 +534,25 @@ root).*  Where this section left it open:
   partition empty.  What no backup has is erased only with
   `--accept-empty` (load/left_out.rs, holt-json.md's `only_copy`).  The
   rule starts from what the restore would erase: from everything that each
-  target it wipes, partitions or formats holds now, the disk itself and
-  each partition, seen by the kernel or only in its table, also when the
-  table is gone.  If the target is one of the source's disks on which
+  target it wipes, makes containers on or formats holds now, the disk
+  itself and each partition, seen by the kernel or only in its table, also
+  when the table is gone.  If the target is one of the source's disks on which
   something was left out (or on which something is that a run only says is
   in no backup), or holds anything that such a thing was in or on, each
   thing on it is either accounted for or asked about.  Accounted for: a
-  file system the backup has (same type and UUID); a container, group, pool
+  file system the backup has (same UUID, and its type or one that
+  --reformat makes); a container, group, pool
   or array of the source in which nothing was left out; swap, zeros, a FAT
   with no files, load's own earlier work; a BitLocker volume or a closed
   LUKS container that is the same one as at the backup, which the plan only
-  says.  Everything else is asked about, and so is what can't be told.  Any
-  other target is erased as before, by its `--erase`.  A
+  says; and what nothing recognises on a partition of a type with nothing to
+  back up (below), in front of the partitions, in something else that is
+  there, and where the backup has the bytes (an ESP's image, a raw
+  partition), something was mounted, or swap had a random key and the bytes
+  are random.  Everything else is asked about, and so is what can't be told;
+  what is in its own place, with its own UUID, and of a type that load makes
+  may be the empty one of an earlier restore, and the question says that.
+  Any other target is erased as before, by its `--erase`.  A
   pool that wasn't imported and wasn't left out, only forgotten, needs
   `--accept-empty` on any disk (`zfs_not_imported`); bko-rescue asks.
 - A partition with nothing bko-holt recognises on it (`content` null in the
@@ -759,7 +766,8 @@ on a local store, to `logs/<UTC stamp>/` beside the repository.
    - every ZFS pool with labels on a recorded disk is imported (told by its
      GUID), or left out by setup: one that isn't has no datasets in the
      dump.  A destroyed one is said, and (by the dump) an old one with the
-     name of a pool that is imported; load asks about both;
+     name of a pool that is imported; load asks about both.  An imported
+     one stays in when an old md superblock on its devices is left out;
    - every file system mounted or in fstab (not `nofail`) on an internal
      disk that is neither recorded nor its file system `left_out` is
      refused (a disk added after setup: setup again).  Left-out ones are

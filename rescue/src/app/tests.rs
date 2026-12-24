@@ -3720,13 +3720,14 @@ fn what_setup_left_out_is_erased_only_on_a_yes() {
 /// by its place now, and doesn't come back at all.
 #[test]
 fn what_no_backup_has_is_erased_only_on_a_yes() {
-    for (ty, what) in [("ext4", " (ext4)"), ("", "")] {
+    let unknown = "bko-holt can't recognise, so it can't tell whether the backup has it: this may be its only copy";
+    for (ty, what) in [("ext4", "the backup doesn't have (ext4), and this may be its only copy"), ("", unknown)] {
         let problem = format!(
             r#"{{"code": "only_copy", "text": "/dev/sdb2: the backup doesn't have what is there", "dev": "/dev/sdb2", "target": "sdb", "type": "{ty}", "mount": "", "by": "found"}}"#
         );
         let q = left_out_question(problem.leak(), "/dev/sdb2");
         let says = format!(
-            "/dev/sdb2, on the WDC WD20EFRX-68EUZN0 (sdb), holds something that the backup doesn't have{what}, and this may be its only copy."
+            "/dev/sdb2, on the WDC WD20EFRX-68EUZN0 (sdb), holds something that {what}."
         );
         assert!(q.contains(&says) && q.contains("Erase what is on /dev/sdb2?") && !q.contains("EMPTY"), "{q}");
     }
@@ -3753,7 +3754,7 @@ fn left_out_question(problem: &'static str, dev: &str) -> String {
     assert_eq!(only_run(&t).accept_empty, [dev]);
     let last = ui.flat("Ready to restore", ui.titles().iter().filter(|x| *x == "Ready to restore").count() - 1);
     let here = dev.starts_with("/dev/");
-    let says = if here { "is erased: what is on it isn't in the backup." } else { "comes back empty: its content isn't in the backup." };
+    let says = if here { "is erased: what is on it may be in no backup." } else { "comes back empty: its content isn't in the backup." };
     assert!(last.contains(&format!("{dev} {says}")) && !last.contains("Problem:"), "{last}");
     q
 }
@@ -4941,6 +4942,27 @@ fn go_on_after_a_reboot_opens_first() {
     assert!(done.contains("[x] Set up RAID and encryption"), "open on assemble's row: {done}");
     assert!(done.contains("[-] Make filesystems"), "format not run, not ticked: {done}");
     assert!(done.contains("[x] Make it bootable") && done.contains("[x] Finish"), "{done}");
+}
+
+/// Nor does what setup left out, which the disks hold right now: none of
+/// those runs erases it.
+#[test]
+fn go_on_after_a_reboot_leaves_what_no_backup_has() {
+    let mut t = restore_t("app-rec-reboot", false);
+    t.seen.borrow_mut().problems = Some(
+        r#"{"code": "only_copy", "text": "sda9: its ext4 is on /dev/vdb9 right now", "dev": "sda9", "target": "vdb", "type": "ext4", "mount": "", "by": "setup"}"#,
+    );
+    let mut ui = Shots::new(script(&[
+        &to_disks(),
+        &[B(B_DONE), P, P, Secrets(vec![b"for md1".to_vec()]), P],
+        &[B(B_GO_ON), P, Serials(vec!["12.9 GB vdb".into(), "12.9 GB vdc".into()]), P, P, P, P, P, Reply::Quit],
+    ]));
+    assert_eq!(t.app.run(&mut ui), Exit::Quit);
+    ui.done();
+    let review = ui.flat("Ready to restore", 0);
+    assert!(review.contains("Nothing is erased") && review.contains("No problems found."), "{review}");
+    assert!(ui.titles().iter().all(|x| !x.starts_with("Problem")), "{:?}", ui.titles());
+    assert_eq!(t.seen.borrow().started.len(), 5);
 }
 
 #[test]

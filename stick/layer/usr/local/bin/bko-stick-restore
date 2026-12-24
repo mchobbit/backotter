@@ -671,7 +671,8 @@ for p in (d.get("problems") if isinstance(d, dict) else None) or []:
                 said[dev] += "  The same goes for %d more of its pool'"'"'s datasets." % p["more"]
             continue
         if p.get("by") == "found":
-            said[dev] = "%s holds something the backup doesn'"'"'t have%s, and this may be its only copy.  The restore erases it: what it holds is lost." % (dev, " (%s)" % ty if ty else "")
+            holds = "the backup doesn'"'"'t have (%s), and this may be its only copy" % ty if ty else "bko-holt can'"'"'t recognise, so it can'"'"'t tell whether the backup has it: this may be its only copy"
+            said[dev] = "%s holds something %s.  The restore erases it: what it holds is lost." % (dev, holds)
             continue
         said[dev] = "%s%s is%s now, and that is its only copy: it was mounted nowhere when the backup was made, so the backup has none of its files.  The restore erases it and makes it anew, EMPTY: its files are lost." % (dev, what, on)
     elif code == "fs_unrecognised":
@@ -693,21 +694,22 @@ for p in (d.get("problems") if isinstance(d, dict) else None) or []:
     else:
         said[dev] = "the LV %s wasn'"'"'t active when the backup'"'"'s layout was made, so its content isn'"'"'t in the backup.  It comes back EMPTY." % dev
 for dev in want:
-    print(said.get(dev, "%s comes back EMPTY: what it holds isn'"'"'t in the backup (the plan below says how)." % dev))' "$doc" "${ACCEPT[@]}" 2>>"$LOG")
+    then = "is erased" if dev.startswith("/dev/") else "comes back EMPTY"
+    print(said.get(dev, "%s %s: what it holds isn'"'"'t in the backup (the plan below says how)." % (dev, then)))' "$doc" "${ACCEPT[@]}" 2>>"$LOG")
     for d in "${ACCEPT[@]}"; do LOAD+=(--accept-empty "$d"); done
     for line in ${ACC_WORDS[@]+"${ACC_WORDS[@]}"}; do say "--accept-empty: $line"; done
 }
 
 # accept_empty_confirm: with --accept-empty, after the confirm screen and
-# before ERASE: y restores with them empty; anything else (Enter) stops,
-# nothing changed.
+# before ERASE: y restores without what they hold; anything else (Enter)
+# stops, nothing changed.
 accept_empty_confirm() {
     [[ ${#ACCEPT[@]} -gt 0 ]] || return 0
     local a
-    read -r -p "Restore with ${ACCEPT[*]} EMPTY, the files on them lost?  y: yes   Enter: no " a || die "no answer"
+    read -r -p "Restore, and LOSE what is on ${ACCEPT[*]}?  y: yes   Enter: no " a || die "no answer"
     say "answer: $a"
     case $a in
-        y | Y | yes | YES) say "--accept-empty: ${ACCEPT[*]} come back empty" ;;
+        y | Y | yes | YES) say "--accept-empty: what is on ${ACCEPT[*]} is lost" ;;
         *) REASON="not confirmed; nothing was changed"; say "$REASON"; exit 1 ;;
     esac
 }

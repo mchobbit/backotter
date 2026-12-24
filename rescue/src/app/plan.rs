@@ -745,6 +745,12 @@ impl Status {
         self.resume_stages.first().is_some_and(|x| x == "open")
     }
 
+    /// And none of its runs wipes a disk or makes anything on one.
+    pub fn only_opens(&self) -> bool {
+        let makes = |x: &String| ["partition", "assemble", "format"].contains(&x.as_str());
+        self.opens() && !self.resume_stages.iter().any(makes)
+    }
+
     /// A stage is done only when status says `done` (any other word,
     /// known or not, isn't).
     pub fn done(&self, stage: &str) -> bool {
@@ -844,6 +850,11 @@ mod tests {
         assert!(st.go_on && st.opens() && st.work_found(), "{st:?}");
         assert_eq!(st.earlier, ["vdb"]);
         assert_eq!(st.resume_stages, ["open", "mount", "restore", "boot", "close"]);
+        assert!(st.only_opens());
+        for x in ["partition", "assemble", "format"] {
+            let st = read_status(&doc(&format!(r#"["open", "{x}", "close"]"#), t)).unwrap();
+            assert!(st.opens() && !st.only_opens(), "{x}");
+        }
         // The source's own disk is no evidence (J19), nor a disk without
         // the layout's table.
         let same = r#"[{"source": "vda", "node": "vdb", "ours": true, "same_identity": true, "recorded": false}]"#;
@@ -861,7 +872,7 @@ mod tests {
         // From a bko-holt before RT10o: no stages, next's way.
         let old = json::parse(r#"{"schema": 1, "next": "mount", "stages": [], "resume": {"go_on": true, "why": []}}"#).unwrap();
         let st = read_status(&old).unwrap();
-        assert!(st.go_on && !st.opens() && st.resume_stages.is_empty());
+        assert!(st.go_on && !st.opens() && !st.only_opens() && st.resume_stages.is_empty());
         // A stage this doesn't run: no Go on, and why.
         let st = read_status(&doc(r#"["open", "unlock", "close"]"#, t)).unwrap();
         assert!(!st.go_on && st.resume_stages.is_empty() && st.why_not[0].contains("(unlock)"), "{st:?}");

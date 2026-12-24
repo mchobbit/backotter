@@ -18,8 +18,8 @@
 //!   STAGE --commit`: when they begin with `open` (RT10o), which opens
 //!   what the first session made and makes nothing, Review's plan may
 //!   name `erase_required` for those disks (they have no record until
-//!   open runs) and `remake_after_restore` (the plan runs every stage,
-//!   assemble and format too), and Go on passes both over.
+//!   open runs), `remake_after_restore` and `only_copy` (the plan runs
+//!   every stage, assemble and format too), and Go on passes them over.
 //! - Review: `plan --json` with the full argument list (holt_args.rs,
 //!   `review_load`: `full_load` with `--only-disk` for every target, so
 //!   bko-holt leaves every other disk alone), `--erase` for every target
@@ -618,15 +618,17 @@ impl App {
         // is its own gate's word, asked of bko-holt when it runs); and the
         // plan, over every stage, has assemble and format run again
         // (`remake_after_restore`), which Go on's runs never do (status's
-        // `resume.stages`).
+        // `resume.stages`): so none of them erases what no backup has
+        // (`only_copy`) either.
         let opens = go_on && self.status.as_ref().is_some_and(plan::Status::opens);
+        let keeps = go_on && self.status.as_ref().is_some_and(plan::Status::only_opens);
         // Start again's `--only partition` wipes the copy the plan still
         // finds there, another backup's (`other_snapshot`) or not
         // (`remake_after_restore`).
         let problems: Vec<plan::Problem> = p
             .problems
             .iter()
-            .filter(|x| !(again && open && x.code == "ours_busy") && !(opens && ["erase_required", "remake_after_restore"].contains(&x.code.as_str())))
+            .filter(|x| !(again && open && x.code == "ours_busy") && !(opens && ["erase_required", "remake_after_restore"].contains(&x.code.as_str())) && !(keeps && x.code == "only_copy"))
             .filter(|x| !(again && ["other_snapshot", "remake_after_restore"].contains(&x.code.as_str())))
             .cloned()
             .collect();
@@ -919,7 +921,7 @@ impl App {
         let (here, empty): (Vec<&String>, Vec<&String>) = empty.into_iter().partition(|d| d.starts_with("/dev/"));
         v.extend(here.iter().map(|d| s::is_erased(Clean::line(d, cap::LINE).as_str())));
         match empty.as_slice() {
-            a if a.len() > 2 => v.push(s::come_back_empty(a.len(), a.iter().all(|x| x.contains('/')))),
+            a if a.len() > 2 => v.push(s::come_back_empty(a.len())),
             a => v.extend(a.iter().map(|lv| s::comes_back_empty(Clean::line(lv, cap::LINE).as_str()))),
         }
         v.extend(self.accept_luks_defaults.iter().map(|d| s::luks_defaults_change(Clean::line(d, cap::LINE).as_str())));

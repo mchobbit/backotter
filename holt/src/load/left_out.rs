@@ -9,19 +9,26 @@
 //! that thing, wherever it is by now, or something made since.  So each
 //! thing on it is either accounted for or asked about, by a plan problem,
 //! `only_copy`, which `--accept-empty` answers.  Accounted for are a file
-//! system the backup has (same type and UUID), a container, group, pool or
-//! array of the source in which nothing was left out, swap, zeros, a FAT
-//! with no file on it, what this session's load made, and a `BitLocker`
-//! volume or a closed LUKS container that is the same one as at the backup,
-//! which the notes name.  What can't be told is asked about.  For any other
-//! target `--erase` is the consent.
+//! system the backup has (same UUID, and its type or one that --reformat
+//! makes), a container, group, pool or array of the source in which nothing
+//! was left out, swap, zeros, a FAT with no file on it, what this session's
+//! load made, and a `BitLocker` volume or a closed LUKS container that is
+//! the same one as at the backup, which the notes name.  So is what a probe
+//! doesn't recognise on a partition of a type with nothing to back up (swap,
+//! a boot loader's, a reserved one), in front of the partitions, in
+//! something else that is there, and where the backup has the bytes (an
+//! ESP's image, a raw partition), something was mounted, or swap had a
+//! random key and the bytes are random.  What can't be told is asked about.
+//! For any other target `--erase` is the consent.
 
 use super::codes::{Problem, ProblemCode};
 use super::commands::{Builder, ZERO_HEAD, guid_text, imported_guid, part_node};
 use super::layout::{self, Disk, Layout};
-use super::target::{self, Mapping, System, TargetDisk};
+use super::reformat::TYPES;
+use super::target::{self, System, TargetDisk};
+use super::unbacked::cant_make;
 use super::unrecognised::called;
-use super::{Options, Stage, shell_quote};
+use super::{Options, shell_quote};
 use crate::blockdev::BlockDev;
 use crate::bootcode::grub_core_present;
 use crate::bytes::{ByteSource, FileSource, OffsetSource, is_zero};
@@ -77,9 +84,16 @@ fn same(a: &Value, b: &Value) -> bool {
         let ids = a.get_str(k).zip(b.get_str(k));
         ids.is_some_and(|(a, b)| a.eq_ignore_ascii_case(b))
     };
-    // (One given to --reformat has its new type, and its own UUID.)
-    let was = a.get_str("reformatted_from") == Some(ty(b));
-    (was || ty(a) == ty(b)) && (one("uuid") || ty(a) == "LVM2_member" && one("vg_uuid"))
+    // (--reformat makes another type, with the same UUID, in this run, whose
+    // layout has that, or in an earlier one.)
+    let made = a.get_str("usage") == Some("filesystem") && TYPES.contains(&ty(b));
+    let was = made || a.get_str("reformatted_from") == Some(ty(b));
+    // (A physical volume keeps its own UUID in another group.)
+    let id = match ty(a) {
+        "LVM2_member" if has(b, &["vg_uuid"]) => "vg_uuid",
+        _ => "uuid",
+    };
+    (was || ty(a) == ty(b)) && one(id)
 }
 
 /// The array, pool, group or file system of several devices that one with
@@ -554,13 +568,29 @@ impl<'a> Source<'a> {
             true => self.unrecognised(p, &there),
             false => self.recognised(p, &there),
         };
+        let made = |is: &Is<'_>| {
+            let its = there.iter().filter(|d| self.makes(d));
+            its.into_iter().any(|d| match is {
+                Is::It(_, dev) => *dev == d.name,
+                Is::On(_, x) => same(content(d.d), x),
+                Is::New(_) => false,
+            })
+        };
         let found = |is| Found {
             t: p.t,
             name: p.name.clone(),
             at: p.at.clone(),
+            made: made(&is),
             is,
         };
         all.into_iter().map(found).collect()
+    }
+
+    /// Whether load makes what D held anew, in the same place and with the
+    /// same UUID.  (A FAT without files, as it makes one, isn't asked about.)
+    fn makes(&self, d: &Dev<'_>) -> bool {
+        let its = d.d.get("content").filter(|c| !matches!(ty(c), "" | "vfat"));
+        its.is_some_and(|c| !cant_make(c)) && !not_made(self.layout, d.name)
     }
 
     /// What of P's content no backup has, where THERE was.
@@ -612,7 +642,7 @@ impl<'a> Source<'a> {
         // swap with a random key, which is no more than random bytes.
         let random = || {
             let start = &head[..head.len().min(4096)];
-            !start.windows(8).any(is_zero)
+            !start.is_empty() && !start.windows(8).any(is_zero)
         };
         let kept = |d: &&Dev<'_>| {
             has(d.d, &["esp_image", "raw_partition", "mounted_at"])
@@ -679,8 +709,12 @@ impl<'a> Source<'a> {
             all = format!("{all} and {} more", t.all.len() - NAMED);
         }
         let them = if t.all.len() > 1 { "them" } else { "it" };
+        let or = match found.iter().all(|f| f.made) {
+            true => ", or the empty one that an earlier restore made there",
+            false => "",
+        };
         let text = format!(
-            "{name}: {is}, and bko-backup left it out, so no backup has it: this may be its only copy, and the restore would erase it and bring {all} back EMPTY; copy off what it holds before restoring onto {}, or give --accept-empty {} to restore without {them}",
+            "{name}: {is}, and bko-backup left it out, so no backup has it: this may be its only copy{or}, and the restore would erase it and bring {all} back EMPTY; copy off what it holds before restoring onto {}, or give --accept-empty {} to restore without {them}",
             list(found.iter().map(|f| f.t.path())),
             shell_quote(name)
         );
@@ -709,6 +743,8 @@ struct Found<'a, 't> {
     name: String,
     at: String,
     is: Is<'a>,
+    /// An earlier restore may have made it.
+    made: bool,
 }
 
 enum Is<'a> {
@@ -1040,15 +1076,17 @@ const NAMED: usize = 5;
 
 /// The question about X, which no backup knows, at each of FOUND.
 fn new_question(found: &[&Found<'_, '_>], x: Option<&Value>) -> Problem {
-    let its = match x.map(what) {
-        None => "bko-holt can't read it".into(),
-        Some(what) if what.is_empty() => "bko-holt doesn't recognise it".into(),
-        Some(what) => what,
+    let places = list(found.iter().map(|f| f.at.clone()));
+    let it = format!("what is {places} right now");
+    let cant_tell = "so it can't tell whether the backup has it";
+    let is = match x.map(what) {
+        None => format!("bko-holt can't read {it}, {cant_tell}"),
+        Some(what) if what.is_empty() => format!("bko-holt doesn't recognise {it}, {cant_tell}"),
+        Some(what) => format!("the backup doesn't have {it} ({what})"),
     };
     let (name, t) = (&found[0].name, &found[0].t);
     let text = format!(
-        "{name}: the backup doesn't have what is {} right now ({its}): this may be its only copy, and the restore would erase it; copy off what it holds before restoring onto {}, or give --accept-empty {} to restore all the same",
-        list(found.iter().map(|f| f.at.clone())),
+        "{name}: {is}: this may be its only copy, and the restore would erase it; copy off what it holds before restoring onto {}, or give --accept-empty {} to restore all the same",
         list(found.iter().map(|f| f.t.path())),
         shell_quote(name)
     );
@@ -1060,31 +1098,25 @@ fn new_question(found: &[&Found<'_, '_>], x: Option<&Value>) -> Problem {
         .with("by", "found")
 }
 
-/// A plan problem for each thing on a target that no backup has (GIVEN is
-/// the layout as the backup has it, LAYOUT the one this run makes), unless
-/// `--accept-empty` names it, or one of the plan's PROBLEMS asks about it.
+/// A plan problem for each thing that no backup has on one of ERASED, the
+/// source's disks and the targets of theirs that this run makes something
+/// anew on (GIVEN is the layout as the backup has it, LAYOUT the one this run
+/// makes), unless `--accept-empty` names it, or one of the plan's PROBLEMS
+/// asks about it.
 pub(crate) fn problems(
     given: &Layout,
     layout: &Layout,
     opts: &Options,
     sys: &Sys,
     system: &System,
-    mapping: &Mapping,
+    erased: impl FnOnce() -> Vec<(String, String)>,
     problems: &[Problem],
 ) -> Vec<Problem> {
-    let Some(source) = Source::of(given) else {
+    let Some(source) = Source::of(given).filter(|_| sys.privileged) else {
         return Vec::new();
     };
-    // (The plan ends in the command that runs them all.)
-    let erases = |s: &Stage| {
-        use Stage::{Assemble, Format, Partition, Plan};
-        matches!(s, Plan | Partition | Assemble | Format)
-    };
-    if !sys.privileged || !opts.stages().iter().any(erases) {
-        return Vec::new();
-    }
     let mut found = Vec::new();
-    for (src, t) in &mapping.pairs {
+    for (src, t) in &erased() {
         let (Some(own), Some(made), Some(t)) = (given.disk(src), layout.disk(src), system.disk(t))
         else {
             continue;
@@ -1433,6 +1465,22 @@ mod tests {
             r#""disks": [{"name": "sda", "size_bytes": 5242880, "content": {"type": "ext4", "uuid": "1"}, "left_out": true}]"#,
         );
         assert_eq!(says(&l, &sys, &t), ["/dev/vda can't be read"]);
+
+        // (That isn't random bytes, as swap with a random key is.)
+        let (_tree, sys, mut t) = target(&vec![0; 1 << 20]);
+        t.b.size_bytes = 5 << 20;
+        let l = layout(
+            r#""disks": [{"name": "sda", "size_bytes": 5242880, "partitions": [
+                {"name": "sda1", "number": 1, "start_lba": 2048, "sectors": 2048, "type": "0x83", "content": null, "left_out": true},
+                {"name": "sda2", "number": 2, "start_lba": 4096, "sectors": 2048, "type": "0x83", "content": null, "holders": ["dm-0"]}]}]"#,
+        );
+        assert_eq!(
+            says(&l, &sys, &t),
+            [
+                "/dev/vda:2048 was under it: ",
+                "/dev/vda:4096 can't be read"
+            ]
+        );
     }
 
     /// Which of the source's disks a target is: those with its serial
@@ -1445,7 +1493,7 @@ mod tests {
         const B: &str = "bbbbbbbb-0000-4000-8000-00000000000b";
         const ANOTHER: &str = "cccccccc-0000-4000-8000-00000000000c";
         let befs = r#"{"type": "befs", "uuid": null}"#;
-        let pv = r#"{"type": "LVM2_member", "uuid": "Hc7n2m-aaaa-bbbb-cccc-dddd-eeee-ffffff"}"#;
+        let pv = r#"{"type": "LVM2_member", "vg_uuid": "Yb3kFa-0Pz1-AbCd-EfGh-IjKl-MnOp-QrStUv"}"#;
         let disk = |name: &str, more: &str, start: u32, content: &str| {
             format!(
                 r#"{{"name": "{name}", "size_bytes": 8388608, {more}, "partitions": [
@@ -1615,7 +1663,7 @@ mod tests {
                 &content(
                     "LVM2_member",
                     "Hc7n2m-aaaa-bbbb-cccc-dddd-eeee-ffffff",
-                    r#", "other_signatures": ["ext4"]"#,
+                    r#", "vg_uuid": "Yb3kFa-0Pz1-AbCd-EfGh-IjKl-MnOp-QrStUv", "other_signatures": ["ext4"]"#,
                 ),
             ),
             part(3, 6144, "0x05", r#", "extended": true"#),
@@ -1675,8 +1723,10 @@ mod tests {
         let befs = crate::probe::bfs::sample::image("Haiku");
         let mut pv = crate::probe::lvm::sample::pv(512, 1 << 20)[..512 * 1024].to_vec();
         pv[1024..2048].copy_from_slice(&ext4[1024..2048]);
+        // (Another group on the same physical volume.)
         let mut another = pv.clone();
-        another[512 + 32] = b'X';
+        let group = another.windows(6).position(|w| w == b"Yb3kFa").unwrap();
+        another[group] = b'X';
         let fat = &crate::fatfs::testimg::fat16(12288, 7, "", &[])[..1 << 16];
         let grub = crate::bootcode::samples::grub2_diskboot_img();
         let end = 14320 * 512;
@@ -1840,6 +1890,83 @@ mod tests {
             let says = asked(&l, &[(0, &its), (8192, &ext4)]);
             assert_eq!(says, ["/dev/vda:8192 is new: ext4"], "{ty:#x}");
         }
+    }
+
+    /// An earlier restore may have made what is in its own place, but not
+    /// what load doesn't make, a FAT with something on it, nor what is
+    /// somewhere else.
+    #[test]
+    fn what_an_earlier_restore_may_have_made() {
+        let ext4 = |n: u8| {
+            let mut s = crate::probe::ext::sample::image(4, 0x40, 1, "")[1024..2048].to_vec();
+            s[104..120].fill(n);
+            s
+        };
+        let id = |n: u8| {
+            let x = format!("{n:02x}");
+            [4, 2, 2, 2, 6].map(|bytes| x.repeat(bytes)).join("-")
+        };
+        let part = |n: u32, start: u32, ty: &str, id: &str, more: &str| {
+            format!(
+                r#"{{"name": "sda{n}", "number": {n}, "start_lba": {start}, "sectors": 1024, "type": "0x83",
+                    "content": {{"type": "{ty}", {id}}}{more}}}"#
+            )
+        };
+        let left = r#", "left_out": true"#;
+        let uuid = |n: u8| format!(r#""uuid": "{}""#, id(n));
+        let group = r#""vg_uuid": "Yb3kFa-0Pz1-AbCd-EfGh-IjKl-MnOp-QrStUv""#;
+        let parts = [
+            part(1, 2048, "ext4", &uuid(1), left),
+            // (With a volume that was left out.)
+            part(2, 4096, "LVM2_member", group, ""),
+            part(3, 6144, "befs", r#""uuid": null"#, left),
+            part(4, 8192, "ext4", &uuid(2), left),
+            part(5, 10240, "ext4", &uuid(3), ""),
+            part(6, 12288, "vfat", r#""uuid": "0000-0007""#, left),
+        ]
+        .join(", ");
+        let l = layout(&format!(
+            r#""disks": [{{"name": "sda", "size_bytes": 8388608, "partitions": [{parts}]}}],
+               "dm_devices": [{}],
+               "lvm": {{"volume_groups": [{{"name": "g", "physical_volumes": [{{"device": "sda2"}}]}}]}}"#,
+            dev(
+                "dm-0",
+                r#"{"type": "ntfs", "uuid": "1"}"#,
+                r#", "slaves": ["sda2"], "dm": {"vg": "g"}"#
+            )
+        ));
+        let pv = &crate::probe::lvm::sample::pv(512, 1 << 20)[..512 * 1024];
+        let befs = crate::probe::bfs::sample::image("Haiku");
+        let fat = &crate::fatfs::testimg::fat16(12288, 7, "", &[])[..1 << 16];
+        let mut img = vec![0; 8 << 20];
+        for (at, bytes) in [
+            (2050, &ext4(1)[..]),
+            (4096, pv),
+            (6144, &befs),
+            (10242, &ext4(2)),
+            (12288, fat),
+        ] {
+            img[at * 512..at * 512 + bytes.len()].copy_from_slice(bytes);
+        }
+        let (_tree, sys, t) = target(&img);
+        let source = Source::of(&l).unwrap();
+        let found = source.found(&sys, &l.disks[0], &t);
+        let made = |f: &Found<'_, '_>| (f.name.clone(), f.made);
+        assert_eq!(
+            found.iter().map(made).collect::<Vec<_>>(),
+            [
+                (2048, true),
+                (4096, true),
+                (6144, false),
+                (10240, false),
+                (12288, false)
+            ]
+            .map(|(at, made)| (format!("/dev/vda:{at}"), made))
+        );
+        // Where one of its places isn't its own, nothing of that is said.
+        let text = |its: &[&Found<'_, '_>]| source.question(&source.things[0], its).text;
+        let says = |its: &[&Found<'_, '_>]| text(its).contains("only copy, or the empty one");
+        assert!(says(&[&found[0], &found[1]]) && !says(&[&found[0], &found[3]]));
     }
 
     /// What a disk had as a whole beside its partitions says nothing of what
@@ -2114,6 +2241,7 @@ mod tests {
             name: String::new(),
             at: String::new(),
             is: Is::On(0, Value::Null),
+            made: false,
         };
         let mount = |x: &Thing<'_>| {
             let p = source.question(x, &[&found]);
@@ -2148,7 +2276,8 @@ mod tests {
         assert_eq!((1..=8).filter(none).collect::<Vec<_>>(), [1, 2, 3]);
     }
 
-    /// The same thing has one type and one UUID, or is of one group.
+    /// The same thing has one type and one UUID, or is of one group.  A file
+    /// system may have a type that --reformat makes.
     #[test]
     fn one_and_the_same() {
         let same = |a: &str, b: &str| same(&parse(a).unwrap(), &parse(b).unwrap());
@@ -2158,12 +2287,27 @@ mod tests {
         };
         assert!(same(ext4, ext4));
         assert!(!same(ext4, r#"{"type": "ext4", "uuid": "2"}"#));
-        // (Converted since.)
-        assert!(!same(r#"{"type": "ext3", "uuid": "1"}"#, ext4));
         let reformatted = r#"{"type": "xfs", "uuid": "1", "reformatted_from": "ext4"}"#;
         assert!(same(reformatted, ext4));
+        let was = |usage: &str| format!(r#"{{"type": "f2fs", "usage": "{usage}", "uuid": "1"}}"#);
+        for (ty, made) in [
+            ("ext4", true),
+            ("xfs", true),
+            ("btrfs", true),
+            ("ext3", false),
+        ] {
+            let is = |id: u8| format!(r#"{{"type": "{ty}", "uuid": "{id}"}}"#);
+            assert_eq!(same(&was("filesystem"), &is(1)), made, "{ty}");
+            assert!(!same(&was("filesystem"), &is(2)), "{ty}");
+            // (Something else that was given its UUID.)
+            assert!(!same(&was("crypto"), &is(1)), "{ty}");
+        }
         assert!(same(&pv("1", "g"), &pv("2", "g")));
         assert!(!same(&pv("1", "g"), &pv("2", "h")));
+        // (A new group on what was one of the old one's.)
+        assert!(!same(&pv("1", "g"), &pv("1", "h")));
+        let bare = r#"{"type": "LVM2_member", "uuid": "1"}"#;
+        assert!(same(&pv("1", "g"), bare) && !same(bare, &pv("1", "g")));
         assert!(!same("null", "null"));
     }
 }

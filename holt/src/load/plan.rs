@@ -1145,10 +1145,16 @@ fn check_listed(
     problems.extend(super::unbacked::stale_pool_problems(
         layout, opts, sys, &system, &mapping, &built,
     ));
-    // Where bko-backup left something out, all on a target this run wipes
-    // that no backup has, unless one of these asks about it.
-    let left_out =
-        super::left_out::problems(given, layout, opts, sys, &system, &mapping, &problems.0);
+    // Where bko-backup left something out, all on a target this run wipes,
+    // makes containers on or formats that no backup has, unless one of these
+    // asks about it.
+    let erased = || {
+        let rows = || super::status::rows(given, opts, sys).0;
+        let would = would_run(layout, opts, sys, &system, &mapping, &built, rows);
+        let all = mapping.pairs.iter().zip(would.writes);
+        all.filter(|(_, (_, w))| !w.is_empty()).map(|(p, _)| p.clone()).collect::<Vec<_>>()
+    };
+    let left_out = super::left_out::problems(given, layout, opts, sys, &system, erased, &problems.0);
     problems.extend(left_out);
     problems.extend(lvm_problem(sys, layout));
     problems.extend(thin_problems(sys, layout));

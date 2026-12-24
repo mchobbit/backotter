@@ -5235,7 +5235,8 @@ fn a_hidden_btrfs_is_refused_in_place_with_all_that_was_hidden() {
         }
         let said: Vec<String> = said.into_iter().map(|p| p.text).collect();
         let whole = says.map(|s| {
-            format!("vda6: its btrfs is on /dev/vdc6 right now, as the dump found it, but {s}")
+            // (A young one: a restore's could be at its generation.)
+            format!("vda6: its btrfs is on /dev/vdc6 right now{UNSURE}, but {s}")
         });
         assert_eq!(said, whole.into_iter().collect::<Vec<_>>(), "{mounts:?}");
     }

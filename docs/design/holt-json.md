@@ -261,9 +261,12 @@ Read from the code, so the protocol is built on what's there.
   files another mount shows: `target`, `source`, `fstype`, `seen_at`
   (holt/README.md).  For each that `load` restores from there, the restore stage
   has an `archiver` command before the restore's own, which lists `seen_at` in the
-  snapshot and changes `restore.globs` if it has files (load/secondview.rs).  Where
-  it has none, a `warning` event says so (`source` `cmd`).  A dry run doesn't run
-  it (it is one of `not_run`): its figures are of a backup without those files at
+  snapshot, and then the other mounts of that btrfs that show the directory, and
+  changes `restore.globs` if one has files (load/secondview.rs).  Where none has, a
+  `warning` event says so (`source` `cmd`), and so for what the backup has at
+  `target` and not there: how many names, and the first five.  The command copies
+  nothing, so its `cmd` event has no `archiver` part, and it is none of `not_run`.
+  A dry run doesn't run it: its figures are of a backup without those files at
   `seen_at`.
 - `leads_to` in an entry of `storage.fstab` (2026-12-24, only there where it
   applies): where a link at or above the mount point leads, if nothing was mounted
@@ -968,7 +971,8 @@ Field by field:
   `env` lists `LC_ALL=C` first, which run_cmd adds to every command, then
   the step's own.  `private`: a write whose text is never shown (above).
   `archiver`: true on each command that runs the archiver, directly or
-  inside a script.  The argv is the `--json` run's (`--json-progress` in
+  inside a script, also where it only asks the backup something
+  (`storage.mounted_over`, above).  The argv is the `--json` run's (`--json-progress` in
   the archiver's).
 - `open` (open question 38, built 2026-12-09): what `--only open` would run
   (the open stage, J14), commands of the same shape as a stage's, from the
@@ -1152,7 +1156,7 @@ Every event has `event`.  The rest:
 | `problems` | `problems` (as the plan's), `exit` 4 | Only when the checks found problems: nothing ran.  Then `end`. |
 | `stage` | `stage`, `commands` | A stage begins. |
 | `skip` | `stage`, `state` (`done`, `nothing`), `why` | `--through` skipped it as text mode does ("done already"), by status's rows as `--json` reads them (restore needs its mark, J10). |
-| `cmd` | `stage`, `n`, `of` (within the stage), `kind`, `argv`, `env` (pairs, `LC_ALL=C` first), `why`, `path` (write), `dev` (check), `stdin_bytes`, `private`, `archiver` (`part`, `parts`, on a command tagged as running the archiver), `runs_dry` (the dry run's archiver only) | Without `--commit`, the same with `would: true` (false with it), and no `cmd_done`.  In a dry run under `BKO_HOLT_NO_COMMIT`, the restore's archiver command also has `runs_dry: true`: it runs read-only as `restore --dry-run` ("The dry run, end to end", step 6), its `progress` and `warning` events follow it, and it still has no `cmd_done`; `argv` is the plan's, without what load adds to run it dry.  Long argv elements as in "Common rules". |
+| `cmd` | `stage`, `n`, `of` (within the stage), `kind`, `argv`, `env` (pairs, `LC_ALL=C` first), `why`, `path` (write), `dev` (check), `stdin_bytes`, `private`, `archiver` (`part`, `parts`, on a command tagged as running the archiver, but for one that only asks the backup something), `runs_dry` (the dry run's archiver only) | Without `--commit`, the same with `would: true` (false with it), and no `cmd_done`.  In a dry run under `BKO_HOLT_NO_COMMIT`, the restore's archiver command also has `runs_dry: true`: it runs read-only as `restore --dry-run` ("The dry run, end to end", step 6), its `progress` and `warning` events follow it, and it still has no `cmd_done`; `argv` is the plan's, without what load adds to run it dry.  Long argv elements as in "Common rules". |
 | `progress` | `stage`, `n`, `part`, `parts`, `bytes`, `total_bytes` (null until known), `secs`, `errors` | From the archiver's `status` lines on its stdout (through an `sh -c` too), at most once a second for the first hour of the command, counted from the command's own start, then at most once every 5 s (open question 7); the last one always.  `errors` counts the `warning` events of this command so far (rustic's own `error_count` is 0 in a restore). |
 | `warning` | `stage`, `n`, `source` (`archiver`, `cmd`), `text`, `item` (archiver only) | The archiver's `[WARN] restore PATH: ...` lines on its stderr (colour codes stripped, `item` the PATH); a `warns` command's `warning:` lines, which text mode prints on stderr. |
 | `cmd_done` | `stage`, `n`, `status` (exit code, or null), `signal` (or null), `secs` | |

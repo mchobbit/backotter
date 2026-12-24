@@ -489,7 +489,8 @@ pub(super) fn globs(b: &Built) -> Vec<String> {
     globs_by(b, "echo f")
 }
 
-/// The same of a backup that the archiver SCRIPT lists.
+/// The same of a backup of which SCRIPT gives the names of the files that the
+/// archiver lists.
 fn globs_by(b: &Built, script: &str) -> Vec<String> {
     use crate::load::commands::tests::fakes;
     use crate::load::secondview::tests::asked;
@@ -502,7 +503,10 @@ fn globs_by(b: &Built, script: &str) -> Vec<String> {
         let mut lines = file.and(c.stdin.clone()).unwrap_or_default();
         if file.is_some() && !asks.is_empty() {
             let t = crate::testutil::TempDir::new("asked-globs");
-            let bin = fakes(t.path(), &[("rustic-bko", script.into())]);
+            let long = r#"case " $* " in *" --long "*) sed 's/.*/-rw 0 0 "&" /';; *) cat;; esac"#;
+            let script =
+                format!("out=$({script}) || exit 1\n[ -z \"$out\" ] || echo \"$out\" | {long}");
+            let bin = fakes(t.path(), &[("rustic-bko", script)]);
             let (now, last) = asked(t.path(), &lines, &asks, &bin);
             assert!(last.status.success(), "{last:?}");
             lines = now;
@@ -1151,7 +1155,7 @@ fn files_under_a_memory_filesystem_that_dont_come_back_are_said() {
 }
 
 /// Of two mounts that show the files under a memory filesystem the restore takes
-/// one, which the backup is asked for: a link restored twice is an error.
+/// one, the first that the backup has files of: a link restored twice is an error.
 #[test]
 fn files_under_a_memory_filesystem_come_back_once() {
     let t = machine();
@@ -1162,18 +1166,34 @@ fn files_under_a_memory_filesystem_come_back_once() {
         ('b', "/", "/mnt/y"),
         ('t', "/", "/srv/data"),
     ];
-    let v = dump_with(&t, &(subvol_line("/@a", "/srv"), &mounts));
+    let tops = subvol_line("/", "/mnt/x") + &subvol_line("/", "/mnt/y");
+    let v = dump_with(&t, &(subvol_line("/@a", "/srv") + &tops, &mounts));
     let all = v.arr_at(&["storage", crate::covered::MOUNTED_OVER]);
     let from = all[0].get_str("seen_at").unwrap();
     let b = planned_with(&v, &["--repo", "/r"]);
-    let globs = globs(&b);
-    let shown = |g: &&String| g.ends_with("/@a/data/**") && !g.starts_with('!');
-    let shown: Vec<&String> = globs.iter().filter(shown).collect();
-    assert_eq!(shown, [&format!("{from}/**")], "{globs:?}");
-    assert!(b.notes.iter().any(|n| n.contains(&format!(" at {from}, "))));
+    let views = ["/mnt/x/@a/data", "/mnt/y/@a/data"];
+    let other = views.into_iter().find(|v| *v != from).unwrap();
+    let only_y =
+        "case $* in *:/) echo mnt;; *:/mnt) echo y;; *:/mnt/y/*) echo f;; *) exit 1;; esac";
+    let only_x = &only_y.replace('y', "x");
+    let scripts = [("echo f", from), (only_x, views[0]), (only_y, views[1])];
+    for (script, one) in scripts {
+        let globs = globs_by(&b, script);
+        let is_there = |v: &&&str| !is_out(&globs, &format!("{v}/f"));
+        let there: Vec<_> = views.iter().filter(is_there).collect();
+        assert_eq!(there, [&one], "{script}: {globs:?}");
+        assert!(is_out(&globs, "/srv/data/f") && !is_out(&globs, "/srv/f"));
+    }
+    // (With none, the first directory is all that may be there.)
+    let globs = globs_by(&b, "case $* in *:/) echo etc;; *) exit 1;; esac");
+    assert!(!is_out(&globs, "/srv/data/f") && is_out(&globs, &format!("{other}/f")));
+    let says = format!(" at {from} or {other}, they are restored into it from one of these, ");
+    assert!(b.notes.iter().any(|n| n.contains(&says)), "{:#?}", b.notes);
     // By hand it is as in a restore by load.
     let b = planned_with(&v, &[]);
-    let asks = format!("if the backup has files at {from}, restore those into /srv/data, ");
+    let asks = format!(
+        "if the backup has files at {from}, or else at {other}, restore those into /srv/data, "
+    );
     let is_it = |c: &Cmd| c.why.as_ref().is_some_and(|w| w.contains(&asks));
     assert!(
         b.stage(Stage::Restore).iter().any(is_it),

@@ -244,6 +244,9 @@ pub struct Cmd {
     /// restore, the msdosfs roots' wrapper, each shared snapshot's script
     /// (holt-json.md: the plan's `archiver`, the stop's SIGINT).
     pub archiver: bool,
+    /// With `archiver`: it runs it only to ask the backup something
+    /// (load/secondview.rs), and copies nothing: none of the stage's parts.
+    pub asks: bool,
     /// For an assemble or format step: the source disks what it makes sits
     /// on, from the builder's own device graph (`Builder::disks_under`), for
     /// the plan's per-target `writes` (`plan::would_run`).  Empty for a step
@@ -11178,7 +11181,7 @@ impl Builder<'_> {
             v.extend(self.over(&made).iter().map(|o| {
                 Cmd::note(format!(
                     "if the backup has files at {}, restore those into {}, and leave out what it has at {} itself (a memory filesystem or an overlay was mounted over them there)",
-                    o.from, o.at, o.at
+                    o.views.join(", or else at "), o.at, o.at
                 ))
             }));
             return v;
@@ -11237,11 +11240,15 @@ impl Builder<'_> {
         // (And what a memory filesystem was over: load/secondview.rs.)
         let made = self.tree_mount_points();
         let over_places = crate::covered::places_over(&self.layout.v);
-        let alias_mps: Vec<String> = self
+        let mut alias_mps: Vec<String> = self
             .btrfs
             .values()
             .flat_map(|p| p.alias_mount_point_globs(&made, &over_places))
             .collect();
+        let over = self.over(&made);
+        let others: Vec<String> = super::secondview::other_views(&over).collect();
+        let is_one_each = others.is_empty();
+        alias_mps.extend(others);
         let alias_mps_any = !alias_mps.is_empty();
         // What the aliases' and shared snapshots' exclusions leave out below
         // those directories stays out, and a directory below that comes
@@ -11257,7 +11264,6 @@ impl Builder<'_> {
                 .any(|g| !g.starts_with('!'));
         let ordered = super::shared::let_through_in_order(&globs, alias_mps);
         globs.extend(ordered);
-        let over = self.over(&made);
         let mut pool_globs = self.left_out_pool_globs();
         let pools_left_out = !pool_globs.is_empty();
         // What the backup has under an NTFS or exFAT left empty and not
@@ -11344,10 +11350,10 @@ impl Builder<'_> {
         globs.extend(pool_globs);
         globs.extend(reformat_globs);
         globs.extend(twice_globs);
-        debug_assert_eq!(
-            super::secondview::globs_of(&over).chain(globs.iter().cloned()).collect::<Vec<_>>(),
-            self.last.globs,
-            "load/landing.rs goes by these"
+        debug_assert!(
+            !is_one_each || super::secondview::globs_of(&over).chain(globs.iter().cloned()).eq(self.last.globs.iter().cloned()),
+            "load/landing.rs goes by these: {:?}",
+            self.last.globs
         );
         globs.extend(raw_globs);
         globs.extend(puppy_globs);

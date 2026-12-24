@@ -450,8 +450,11 @@ hand, then `--only boot`.
   `fstype`, and `seen_at`, where a backup of all that is mounted has those
   files).  `load` restores them from there into the directory, and leaves out
   what the backup has at the place itself; its restore stage asks the backup
-  first, and where that has no files at `seen_at` (that mount was left out of
-  it), restores the place as the backup has it, and warns.  Not those at /dev, /proc, /sys and /run,
+  first, there and then at any other mount of that btrfs that shows them, and
+  where that has no files at any (these mounts were left out of
+  it), restores the place as the backup has it, and warns.  It also warns of
+  what the backup has at the place itself and not where the files come from.
+  Not those at /dev, /proc, /sys and /run,
   nor an overlay with layers in that directory.  Where the backup is the system's own
   partitions (KDE Linux, Tiny Hat, Puppy, EasyOS, Ubuntu Core, ZimaOS,
   SteamOS), `dump` refuses (exit 3) when another disk is mounted over one of

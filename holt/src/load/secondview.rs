@@ -8,29 +8,42 @@
 //! (/mnt/top left out of it), what it has at the place is all there is, and in a
 //! backup of a copy of the tree with nothing mounted on it those are the files
 //! themselves.  So the restore stage asks the snapshot for each such place
-//! (`ask`), by a listing of the one directory, before the restore:
-//!   - it has files there: the globs for that go into the restore's glob file;
-//!   - it has none: the file stays as it is without them, and a warning says so;
+//! (`ask`), by a listing of the tree there, before the restore.  Of more mounts
+//! that show it (`Over::views`) each is asked in turn, the one the dump names
+//! first, until one has files:
+//!   - one has: the globs for that go into the restore's glob file, and what the
+//!     place itself has beyond that is said in a warning, as it isn't restored;
+//!   - none has: the file stays as it is without them, and a warning says so;
 //!   - it can't be told: the stage fails.
+//!
+//! Only that one, or else the first that is a directory, is let through: the same
+//! files restored twice fail on a symlink.  Files are all but directories, and
+//! something else than a directory at the place itself has none.
 //!
 //! rustic-bko exits with 1 for a path that isn't there, as for any failure.  So the
 //! directories above are listed as well then, from `/` on: if one doesn't have the
 //! next name of the path, that isn't there; if one can't be listed, or all have
 //! it, the listing failed for another reason.  restic-bko exits with 0, and lists
-//! nothing.
+//! nothing.  And of a file rustic-bko lists the file itself, by its name alone, as
+//! it does a directory with one file of that name: only that has it below it.
 
 use super::commands::Cmd;
 use super::rawvol::{is_restic, snapshot_path};
+use super::shared::glob_literal;
 use super::{RUN_DIR, shell_quote};
 use std::path::Path;
 
-/// A place where such a one was, whose files come back from FROM.
+/// A place where such a one was.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub(crate) struct Over {
     pub at: String,
-    pub from: String,
+    /// Where its files come back from: the first of these where the backup has any.
+    pub views: Vec<String>,
     /// What to put before the restore's other globs for that.
     pub globs: Vec<String>,
+    /// What is mounted below it, which comes back from there all the same: the
+    /// paths from AT on.
+    pub below: Vec<String>,
 }
 
 /// The restore's glob file.
@@ -41,6 +54,19 @@ pub(crate) fn glob_file() -> String {
 /// All of GLOBS' lines for OVER, in its order.
 pub(crate) fn globs_of(over: &[Over]) -> impl Iterator<Item = String> + '_ {
     over.iter().flat_map(|o| o.globs.iter().cloned())
+}
+
+/// The globs that let VIEW through, as `Plan::alias_mount_point_globs` has them.
+fn through(view: &str) -> [String; 2] {
+    let g = glob_literal(view);
+    [g.clone(), format!("{g}/**")]
+}
+
+/// Those of all views of OVER but the first of each, which the plan lets through:
+/// `ask` leaves those of a single one.
+pub(crate) fn other_views(over: &[Over]) -> impl Iterator<Item = String> + '_ {
+    let views = over.iter().flat_map(|o| o.views.iter().skip(1));
+    views.flat_map(|v| through(v))
 }
 
 /// The archiver's listing of a directory, up to what names that, by PREFIX, its
@@ -56,64 +82,168 @@ fn listing(prefix: &[String], archiver: &str, snapshot: &str) -> Vec<String> {
     for w in a.iter_mut().filter(|w| *w == "--repository") {
         *w = "--repo".into();
     }
-    a.extend(["ls", "--json", snapshot].map(String::from));
+    a.extend(["ls", "--json", "--recursive", snapshot].map(String::from));
     a
 }
 
 /// The script of `ask`: $1 RUN_DIR, $2 the place, $3 what goes before a path to name
-/// it in the snapshot, $4 the globs, $5 the warning, $6 the error, $7 how many lines
-/// a listing of nothing has; then the archiver's listing, up to the path.
-const ASK: &str = r#"d=$1 from=$2 snap=$3 globs=$4 none=$5 unknown=$6 few=$7; shift 7
-f=$d/restore.globs l=$d/restore.ls has=
-if "$@" "$snap$from" >"$l" 2>"$l.err"; then
-  if [ "$(grep -c '' "$l")" -gt "$few" ]; then has=yes; else has=no; fi
-elif [ "$few" = 0 ]; then
-  dir=/ rest=${from#/}
-  while "$@" "$snap$dir" >"$l" 2>/dev/null; do
-    name=${rest%%/*}
-    grep -qxF -e "$name" "$l" || { has=no; break; }
-    case $rest in */*) dir=${dir%/}/$name rest=${rest#*/} ;; *) break ;; esac
+/// it in the snapshot, $4 the globs, $5 `Over::below` as a listing has it, $6 the
+/// warning that there are no files, $7 whose listing it is, $8 how many views; then
+/// each view and the globs that let it through; then the archiver's listing, up to
+/// the path.
+///
+/// `names` has a line for each name below $1: `d` or `f` (all else), and the path
+/// from there on, as the listing escapes it; or `x`, if $1 is no directory.
+const ASK: &str = r#"d=$1 at=$2 snap=$3 globs=$4 below=$5 none=$6 how=$7 n=$8; shift 8
+f=$d/restore.globs l=$d/restore.ls found= view= kept= drop=
+nl='
+'
+tree() {
+  p=$1; shift $((1 + 2 * n))
+  case $how in
+  restic) "$@" "$p" ;;
+  *) "$@" --recursive --long --numeric-uid-gid "$snap$p" ;;
+  esac
+}
+dir() { p=$1; shift $((1 + 2 * n)); "$@" "$snap$p"; }
+names() {
+  P=$1 HOW=$how awk '
+    BEGIN { p = ENVIRON["P"]; k = gsub("/", "/", p); restic = ENVIRON["HOW"] == "restic" }
+    restic {
+      if (!match($0, /"path":"([^"\\]|\\.)*"/)) next
+      name = substr($0, RSTART + 8, RLENGTH - 9)
+      for (i = 0; i < k; i++) sub("^/[^/]*", "", name)
+      is_dir = index($0, "\"type\":\"dir\"")
+      if (name == "") { if (!is_dir) print "x"; next }
+      name = substr(name, 2)
+    }
+    !restic {
+      if (!match($0, /"([^"\\]|\\.)*"/)) next
+      name = substr($0, RSTART + 1, RLENGTH - 2)
+      is_dir = /^d/
+    }
+    { print (is_dir ? "d" : "f") " " name }'
+}
+absent() {
+  [ "$how" != restic ] || return 1
+  a=/ r=${1#/}; shift
+  while dir "$a" "$@" >"$l.dir" 2>/dev/null; do
+    c=${r%%/*}
+    grep -qxF -e "$c" "$l.dir" || return 0
+    case $r in */*) a=${a%/}/$c r=${r#*/} ;; *) return 1 ;; esac
   done
+  return 1
+}
+no_dir() {
+  q=$1 b=${1##*/}; shift
+  [ "$how" != restic ] && [ "$(grep -c '' "$l.names")" = 1 ] &&
+    [ "$(dir "$q" "$@" 2>/dev/null)" = "$b" ] && ! dir "$q/$b" "$@" >/dev/null 2>&1
+}
+while [ "$n" -gt 0 ]; do
+  from=$1 lets=$2 n=$((n - 1)) has=other; shift 2
+  if [ -z "$found" ]; then
+    whole=1
+    tree "$from" "$@" >"$l" 2>"$l.err" || whole=
+    names "$from" <"$l" >"$l.names" || exit 1
+    if grep -q '^x' "$l.names"; then :
+    elif grep -q '^f' "$l.names"; then
+      if [ -z "$whole" ] || ! no_dir "$from" "$@"; then has=yes; fi
+    elif [ -n "$whole" ] || absent "$from" "$@"; then has=no
+    else
+      cat "$l.err" >&2
+      printf '%s\n' "bko-holt: couldn't find out whether the backup has files at $from, which are to be restored into $at" >&2
+      exit 1
+    fi
+  fi
+  case $has in
+  yes) [ -z "$kept" ] || drop=$drop$nl$kept; found=1 view=$from kept=$lets ;;
+  no) if [ -z "$kept" ]; then kept=$lets; else drop=$drop$nl$lets; fi ;;
+  *) drop=$drop$nl$lets ;;
+  esac
+done
+if [ -n "$drop" ]; then
+  { grep -vxF -e "${drop#"$nl"}" "$f" >"$f.new" && mv "$f.new" "$f"; } || exit 1
 fi
-case $has in
-yes) { printf '%s\n' '**' "$globs"; tail -n +2 "$f"; } >"$f.new" && mv "$f.new" "$f" ;;
-no) printf '%s\n' "$none" >&2 ;;
-*) cat "$l.err" >&2; printf '%s\n' "$unknown" >&2; exit 1 ;;
-esac"#;
+if [ -z "$found" ]; then printf '%s\n' "$none" >&2
+else
+  { { printf '%s\n' '**' "$globs"; tail -n +2 "$f"; } >"$f.new" && mv "$f.new" "$f"; } || exit 1
+  if [ -n "$whole" ] && { tree "$at" "$@" >"$l" 2>"$l.err" || absent "$at" "$@"; }; then
+    names "$at" <"$l" | AT=$at VIEW=$view BELOW=$below awk '
+      BEGIN { k = split(ENVIRON["BELOW"], below, "\n") }
+      { name = substr($0, 3) }
+      /^x/ { name = ENVIRON["AT"]; sub(".*/", "", name) }
+      !at { has[name]; next }
+      name in has { next }
+      {
+        for (i = 1; i <= k; i++) if (index(name "/", below[i] "/") == 1) next
+        if (length(name) > 200) name = substr(name, 1, 200) "..."
+        if (++c <= 5) few = few (c > 1 ? ", " : "") "\"" name "\""
+      }
+      END {
+        if (c) print "bko-holt: warning: the backup has " c (c > 1 ? " names" : " name") " at " ENVIRON["AT"] " that it does not have at " ENVIRON["VIEW"] ", where the files of that directory are restored from, so " (c > 1 ? "these are" : "this is") " not restored: " few (c > 5 ? ", ..." : "") " (of the memory filesystem or overlay that was mounted there, or left out of the backup at " ENVIRON["VIEW"] ")"
+      }' "$l.names" at=1 - >&2
+  else
+    tail -n 5 "$l.err" >&2
+    printf '%s\n' "bko-holt: warning: couldn't find out whether the backup has more at $at than at $view, where the files of that directory are restored from: that isn't restored" >&2
+  fi
+fi
+rm -f "$l" "$l.err" "$l.names" "$l.dir""#;
 
 /// The step that asks SNAPSHOT for OVER's files, and puts its globs right after
 /// the glob file's first line, `**`: so of more places the last is asked first.
 pub(crate) fn ask(over: &Over, prefix: &[String], archiver: &str, snapshot: &str) -> Cmd {
-    let Over { at, from, globs } = over;
-    // (restic's first two lines are the snapshot and the directory itself.)
-    let (snap, few) = match is_restic(archiver) {
-        true => (String::new(), "2"),
-        false => (snapshot_path(snapshot, ""), "0"),
+    let Over {
+        at,
+        views,
+        globs,
+        below,
+    } = over;
+    // (As each writes a name.)
+    let (how, snap, below) = match is_restic(archiver) {
+        true => {
+            let its = |p: &String| crate::json::Value::from(p.as_str()).compact();
+            ("restic", String::new(), below.iter().map(its).collect())
+        }
+        false => {
+            let its = below.iter().map(|p| format!("{p:?}"));
+            (
+                "rustic",
+                snapshot_path(snapshot, ""),
+                its.collect::<Vec<_>>(),
+            )
+        }
     };
+    let below: Vec<&str> = below.iter().map(|p| &p[1..p.len() - 1]).collect();
     let none = format!(
-        "bko-holt: warning: the backup has no files at {from}, so {at} is restored as the backup has it: a memory filesystem or an overlay was mounted there when the source was dumped, so that may be what was in that, and not the files of the directory below it"
-    );
-    let unknown = format!(
-        "bko-holt: couldn't find out whether the backup has files at {from}, which are to be restored into {at}"
+        "bko-holt: warning: the backup has no files at {}, so {at} is restored as the backup has it: a memory filesystem or an overlay was mounted there when the source was dumped, so that may be what was in that, and not the files of the directory below it",
+        views.join(" or ")
     );
     let mut args = [
         RUN_DIR,
-        from,
+        at,
         &snap,
         &globs.join("\n"),
+        &below.join("\n"),
         &none,
-        &unknown,
-        few,
+        how,
+        &views.len().to_string(),
     ]
     .map(String::from)
     .to_vec();
+    args.extend(
+        views
+            .iter()
+            .flat_map(|v| [v.clone(), through(v).join("\n")]),
+    );
     args.extend(listing(prefix, archiver, snapshot));
-    Cmd::script(ASK, &args)
-        .why(format!(
-            "{at}: a memory filesystem or an overlay was over its files; if the backup has them at {from}, they come back from there, and what it has at {at} itself is left out"
-        ))
-        .archiver()
-        .warns()
+    let cmd = Cmd::script(ASK, &args).why(format!(
+        "{at}: a memory filesystem or an overlay was over its files; if the backup has them at {}, they come back from there, and what it has at {at} itself is left out",
+        views.join(", or else at ")
+    ));
+    Cmd {
+        asks: true,
+        ..cmd.archiver().warns()
+    }
 }
 
 #[cfg(test)]
@@ -147,107 +277,330 @@ pub(crate) mod tests {
         (std::fs::read_to_string(&file).unwrap(), last.unwrap())
     }
 
-    /// A rustic-bko whose snapshot `s` has DIR's tree: its listing, and its exit
+    /// A rustic-bko whose snapshot `s` has TREE's: its two listings, and its exit
     /// for what isn't there.
-    pub(crate) const RUSTIC: &str = r#"
+    const RUSTIC: &str = r#"
 for a; do p=$a; done
 echo "$*" >>"$LOG"
-case " $* " in *" -P "*" --repository "*" --no-progress ls s:"*) ;; *) echo "Usage" >&2; exit 2;; esac
+case " $* " in *" -P "*" --repository "*" --no-progress ls "*"s:"*) ;; *) echo "Usage" >&2; exit 2;; esac
 d=$TREE${p#s:}
 if [ -n "$BROKEN" ] && [ "${p#s:}" = "$BROKEN" ]; then printf 'Message:\nFailed to read the pack.\n' >&2; exit 1; fi
 if [ -n "$DOWN" ]; then echo 'Backoff failed' >&2; exit 1; fi
-[ -d "$d" ] || { printf 'Message:\nNode `x` not found in tree.\n' >&2; exit 1; }
-for x in "$d"/*; do [ ! -e "$x" ] || printf '%s\n' "${x##*/}"; done
+[ -e "$d" ] || [ -L "$d" ] || { printf 'Message:\nNode `x` not found in tree.\n' >&2; exit 1; }
+if [ -d "$d" ] && [ ! -L "$d" ]; then cd "$d"; else cd "${d%/*}"; only=${d##*/}; fi
+case " $* " in *" --recursive --long --numeric-uid-gid "*)
+  { if [ -n "$only" ]; then echo "$only"; else find . | sed '1d; s#^\./##' | LC_ALL=C sort; fi; } | while IFS= read -r x; do
+    t=-rw-r--r--; to=; [ ! -d "$x" ] || t=drwxr-xr-x; [ ! -L "$x" ] || { t=lrwxrwxrwx; to='-> "to" x'; }
+    printf '%s %8s %8s %9s 24 Dec 2026 22:35 "%s" %s\n' $t 0 0 1 "$(printf '%s\n' "$x" | sed 's/[\\"]/\\&/g')" "$to"
+  done
+  if [ -n "$CUT" ] && [ "${p#s:}" = "$CUT" ]; then echo 'Failed to read the pack.' >&2; exit 1; fi ;;
+*) if [ -n "$only" ]; then echo "$only"; else ls -A; fi ;;
+esac
 "#;
 
     /// restic-bko's: a line for the snapshot, and one for each that is there.
     const RESTIC: &str = r#"
 for a; do p=$a; done
 echo "$*" >>"$LOG"
-case " $* " in *" --repository "*|*" --no-progress "*) exit 1;; *" ls --json s "*) ;; *) exit 1;; esac
+case " $* " in *" --repository "*|*" --no-progress "*) exit 1;; *" ls --json --recursive s "*) ;; *) exit 1;; esac
 [ -z "$DOWN" ] || { echo 'Fatal: no' >&2; exit 1; }
-echo '{"message_type":"snapshot"}'
-[ ! -e "$TREE$p" ] || find "$TREE$p" -maxdepth 1 | sed 's/.*/{"message_type":"node"}/'
+echo '{"paths":["/"],"message_type":"snapshot"}'
+[ -e "$TREE$p" ] || [ -L "$TREE$p" ] || exit 0
+cd "$TREE"; find ".$p" | sed 's#^\.##' | LC_ALL=C sort | while IFS= read -r x; do
+  t=file; [ ! -d ".$x" ] || t=dir; [ ! -L ".$x" ] || t=symlink
+  x=$(printf '%s\n' "$x" | sed 's/[\\"]/\\&/g')
+  printf '{"name":"%s","type":"%s","path":"%s","uid":0,"message_type":"node"}\n' "${x##*/}" $t "$x"
+done
+if [ "$p" = "$CUT" ]; then exit 1; fi
 "#;
+
+    /// A backup, and the archivers that ask it.
+    struct Asked {
+        dir: crate::testutil::TempDir,
+        name: &'static str,
+        over: Over,
+        /// What the archiver can't list: that place, all, or not to its end.
+        broken: String,
+        down: &'static str,
+        cut: String,
+    }
+
+    impl Asked {
+        fn new(name: &'static str, at: &str, views: &[&str]) -> Self {
+            let dir = crate::testutil::TempDir::new("second-view");
+            for d in ["run", "tree"] {
+                std::fs::create_dir_all(dir.path().join(d)).unwrap();
+            }
+            let over = Over {
+                at: at.into(),
+                views: views.iter().map(ToString::to_string).collect(),
+                globs: vec![format!("!{at}"), format!("!{at}/**")],
+                below: vec![],
+            };
+            Self {
+                dir,
+                name,
+                over,
+                broken: String::new(),
+                down: "",
+                cut: String::new(),
+            }
+        }
+
+        fn p(&self, p: &str) -> std::path::PathBuf {
+            self.dir.path().join("tree").join(p.trim_start_matches('/'))
+        }
+
+        fn dir(&self, p: &str) -> &Self {
+            std::fs::create_dir_all(self.p(p)).unwrap();
+            self
+        }
+
+        fn file(&self, p: &str) -> &Self {
+            std::fs::create_dir_all(self.p(p).parent().unwrap()).unwrap();
+            std::fs::write(self.p(p), "").unwrap();
+            self
+        }
+
+        fn link(&self, p: &str) -> &Self {
+            std::fs::create_dir_all(self.p(p).parent().unwrap()).unwrap();
+            std::os::unix::fs::symlink("/srv/opt", self.p(p)).unwrap();
+            self
+        }
+
+        fn gone(&self, p: &str) -> &Self {
+            let p = self.p(p);
+            let is_dir = p.symlink_metadata().is_ok_and(|m| m.is_dir());
+            let _ = match is_dir {
+                true => std::fs::remove_dir_all(p),
+                false => std::fs::remove_file(p),
+            };
+            self
+        }
+
+        /// The glob file afterwards, the exit code, what was said, and how many
+        /// listings it took.
+        fn ask(&self) -> (String, Option<i32>, String, usize) {
+            let body = [("rustic-bko", RUSTIC), ("restic-bko", RESTIC)];
+            let body = body.iter().find(|(n, _)| *n == self.name).unwrap().1;
+            let its = |p: &str| shell_quote(&self.dir.path().join(p).to_string_lossy());
+            let body = format!(
+                "LOG={}; TREE={}; BROKEN={}; DOWN={}; CUT={}; only=\n{body}",
+                its("log"),
+                its("tree"),
+                shell_quote(&self.broken),
+                self.down,
+                shell_quote(&self.cut),
+            );
+            let bin = fakes(self.dir.path(), &[(self.name, body)]);
+            let _ = std::fs::remove_file(self.dir.path().join("log"));
+            let prefix = [
+                self.name,
+                "-P",
+                "/p",
+                "--repository",
+                "/r e",
+                "--no-progress",
+            ];
+            let mut prefix = prefix.map(String::from).to_vec();
+            if self.name == "restic-bko" {
+                prefix.drain(1..3);
+            }
+            let c = ask(&self.over, &prefix, self.name, "s");
+            assert!(c.archiver && c.warns && c.asks);
+            // As the plan has it: every view is let through.
+            let lets: String = self
+                .over
+                .views
+                .iter()
+                .flat_map(|v| through(v))
+                .fold(String::new(), |all, g| all + &g + "\n");
+            let run = self.dir.path().join("run");
+            let (globs, out) = asked(&run, &format!("**\n!/x/**\n{lets}!/y/**\n"), &[&c], &bin);
+            if out.status.success() {
+                let left: Vec<_> = std::fs::read_dir(&run).unwrap().collect();
+                assert_eq!(left.len(), 1, "{left:?}");
+            }
+            let calls = std::fs::read_to_string(self.dir.path().join("log")).unwrap();
+            let err = String::from_utf8(out.stderr).unwrap();
+            (globs, out.status.code(), err, calls.lines().count())
+        }
+
+        /// The glob file with ONE's globs alone let through, if any; with the
+        /// place's own files left out if IS_BACK.
+        fn globs(&self, is_back: bool, one: Option<&str>) -> String {
+            let over = self.over.globs.iter().filter(|_| is_back).cloned();
+            let mut all = vec!["**".to_string()];
+            all.extend(over);
+            all.push("!/x/**".into());
+            all.extend(one.into_iter().flat_map(through));
+            all.push("!/y/**\n".into());
+            all.join("\n")
+        }
+    }
+
+    const TOOLS: [&str; 2] = ["rustic-bko", "restic-bko"];
 
     /// The snapshot has the files at the other mount, or not, or can't be asked:
     /// only the first changes the globs, and the last fails.
     #[test]
     fn the_snapshot_says_which_globs() {
-        let t = crate::testutil::TempDir::new("second-view");
-        let odd = r#"/mnt/t op/@a/it's "o[p]t", $x\y"#;
-        for (name, body) in [("rustic-bko", RUSTIC), ("restic-bko", RESTIC)] {
+        let odd = r#"/mnt/t op/@a/it's "o{p}t", $x\y"#;
+        for name in TOOLS {
             for from in ["/mnt/top/@a/opt", odd] {
-                let dir = t.path().join(format!("{name}{}", from.len()));
-                let (run, tree) = (dir.join("run"), dir.join("tree"));
-                for d in [&run, &tree] {
-                    std::fs::create_dir_all(d).unwrap();
-                }
-                let log = dir.join("log");
-                let over = Over {
-                    at: "/o p't".into(),
-                    from: from.into(),
-                    globs: vec!["!/o p't".into(), "!/o p't/**".into()],
+                let mut a = Asked::new(name, "/o p't", &[from]);
+                let up = |n: usize| {
+                    Path::new(from)
+                        .ancestors()
+                        .nth(n)
+                        .unwrap()
+                        .to_str()
+                        .unwrap()
                 };
-                let prefix = [name, "-P", "/p", "--repository", "/r e", "--no-progress"];
-                let mut prefix = prefix.map(String::from).to_vec();
-                if name == "restic-bko" {
-                    prefix.drain(1..3);
-                }
-                let c = ask(&over, &prefix, name, "s");
-                assert!(c.archiver && c.warns);
-                let ask = |broken: &str, down: &str| {
-                    let body = format!(
-                        "LOG={}; TREE={}; BROKEN={}; DOWN={down}\n{body}",
-                        shell_quote(&log.to_string_lossy()),
-                        shell_quote(&tree.to_string_lossy()),
-                        shell_quote(broken),
-                    );
-                    let bin = fakes(&dir, &[(name, body)]);
-                    let _ = std::fs::remove_file(&log);
-                    let (globs, out) = asked(&run, "**\n!/x/**\n", &[&c], &bin);
-                    let calls = std::fs::read_to_string(&log).unwrap().lines().count();
-                    let err = String::from_utf8(out.stderr).unwrap();
-                    (globs, out.status.code(), err, calls)
-                };
-                let is_restic = name == "restic-bko";
-                let place = tree.join(from.trim_start_matches('/'));
-                let up = |n: usize| place.ancestors().nth(n).unwrap().to_path_buf();
-                let same = "**\n!/x/**\n";
-                // Nothing of it: not even the directories above.
-                let (globs, code, err, _) = ask("", "");
-                assert_eq!((&globs[..], code), (same, Some(0)), "{err}");
                 let says = format!(
                     "bko-holt: warning: the backup has no files at {from}, so /o p't is restored as the backup has it: "
                 );
-                assert!(err.starts_with(&says), "{err}");
+                let is_none = |a: &Asked, calls: Option<usize>| {
+                    let (globs, code, err, n) = a.ask();
+                    assert_eq!(
+                        (globs, code),
+                        (a.globs(false, Some(from)), Some(0)),
+                        "{err}"
+                    );
+                    assert!(err.starts_with(&says) && err.lines().count() == 1, "{err}");
+                    assert!(calls.is_none_or(|c| c == n), "{n}");
+                };
+                // Nothing of it: not even the directories above.
+                is_none(&a, None);
                 // The mount's directory alone, as where a backup leaves out what
                 // is in it; one of another name that has this one's in it.
-                std::fs::create_dir_all(up(2)).unwrap();
-                std::fs::create_dir_all(up(1).with_file_name("x@a")).unwrap();
-                let (globs, code, err, _) = ask("", "");
-                assert_eq!((&globs[..], code), (same, Some(0)), "{err}");
-                assert!(err.starts_with(&says), "{err}");
-                // The directory, without its files.
-                std::fs::create_dir_all(&place).unwrap();
-                let (globs, code, err, calls) = ask("", "");
-                assert_eq!((&globs[..], code, calls), (same, Some(0), 1), "{err}");
-                assert!(err.starts_with(&says), "{err}");
+                a.dir(up(2)).dir(&format!("{}/x@a", up(2)));
+                is_none(&a, None);
+                // The directory, without its files; and its directories.
+                a.dir(from);
+                is_none(&a, Some(1));
+                a.dir(&format!("{from}/d/e"));
+                is_none(&a, Some(1));
                 // Its files too.
-                std::fs::write(place.join("f"), "").unwrap();
-                let (globs, code, err, calls) = ask("", "");
-                assert_eq!((code, &err[..], calls), (Some(0), "", 1));
-                assert_eq!(globs, "**\n!/o p't\n!/o p't/**\n!/x/**\n");
+                a.file(&format!("{from}/d/e/f"));
+                let (globs, code, err, _) = a.ask();
+                assert_eq!((code, &err[..]), (Some(0), ""));
+                assert_eq!(globs, a.globs(true, Some(from)));
                 // It is there, but can't be read; or nothing can.
-                let faults: &[(&str, &str)] = &[(from, ""), ("", "1")];
-                for (broken, down) in &faults[usize::from(is_restic)..] {
-                    let (globs, code, err, _) = ask(broken, down);
-                    assert_eq!((&globs[..], code), (same, Some(1)), "{err}");
+                for (broken, down) in [(from, ""), ("", "1")] {
+                    if name == "restic-bko" && down.is_empty() {
+                        continue;
+                    }
+                    (a.broken, a.down) = (broken.into(), down);
+                    let (globs, code, err, _) = a.ask();
+                    assert!(globs.starts_with("**\n!/x/**\n"), "{globs}");
+                    assert_eq!(code, Some(1), "{err}");
                     assert!(!err.contains("warning"), "{err}");
                     let says = "couldn't find out whether the backup has files at ";
                     assert!(err.contains(says) && err.lines().count() > 1, "{err}");
                 }
             }
+        }
+    }
+
+    /// Something else than a directory at the place itself has no files of it, and
+    /// isn't restored onto the directory there; a directory with one file of its
+    /// own name has.
+    #[test]
+    fn only_a_directory_has_files() {
+        for name in TOOLS {
+            let a = Asked::new(name, "/opt", &["/top/opt"]);
+            for make in [Asked::file, Asked::link] {
+                make(a.gone("/top/opt"), "/top/opt");
+                let (globs, code, err, _) = a.ask();
+                assert_eq!((globs, code), (a.globs(false, None), Some(0)), "{err}");
+                assert!(err.contains(" has no files at /top/opt, "), "{err}");
+            }
+            for make in [Asked::file, Asked::link] {
+                make(a.gone("/top/opt"), "/top/opt/opt");
+                let (globs, code, err, _) = a.ask();
+                assert_eq!((globs, code), (a.globs(true, Some("/top/opt")), Some(0)));
+                assert_eq!(err, "");
+            }
+        }
+    }
+
+    /// Of more places the first that has files is let through, never two; else the
+    /// first that is a directory, with a warning that names them all.
+    #[test]
+    fn the_first_view_with_files_is_let_through() {
+        let views = ["/x/opt", "/y/opt", "/z/opt"];
+        for name in TOOLS {
+            for n in 0..64 {
+                let a = Asked::new(name, "/opt", &views);
+                let kinds = [n % 4, n / 4 % 4, n / 16];
+                for (v, kind) in views.iter().zip(kinds) {
+                    match kind {
+                        0 => &a,
+                        1 => a.dir(&format!("{v}/d")),
+                        2 => a.link(v),
+                        _ => a.link(&format!("{v}/l")),
+                    };
+                }
+                let of = |is: &dyn Fn(usize) -> bool| {
+                    kinds.iter().position(|k| is(*k)).map(|i| views[i])
+                };
+                let has = of(&|k| k == 3);
+                let (globs, code, err, _) = a.ask();
+                let one = has.or(of(&|k| k != 2));
+                assert_eq!(
+                    (globs, code),
+                    (a.globs(has.is_some(), one), Some(0)),
+                    "{kinds:?}"
+                );
+                let none = " has no files at /x/opt or /y/opt or /z/opt, so ";
+                assert_eq!(err.contains(none), has.is_none(), "{kinds:?} {err}");
+                assert_eq!(err.is_empty(), has.is_some(), "{kinds:?} {err}");
+            }
+        }
+    }
+
+    /// What the backup has at the place itself, and not where its files come back
+    /// from, is said: how many names, and the first few; not what is mounted below.
+    #[test]
+    fn what_only_the_place_itself_has_is_said() {
+        for name in TOOLS {
+            let mut a = Asked::new(name, "/opt", &["/top/opt"]);
+            a.over.below = vec![r#"da"ta"#.into()];
+            a.file("/top/opt/app/bin").file("/opt/app/bin");
+            a.dir("/top/opt/empty").file(r#"/opt/da"ta/its"#);
+            let globs = a.globs(true, Some("/top/opt"));
+            assert_eq!(a.ask().2, "");
+            a.file(r#"/opt/da"ta2"#);
+            let (now, code, err, _) = a.ask();
+            assert_eq!((&now, code), (&globs, Some(0)));
+            let says = r#"bko-holt: warning: the backup has 1 name at /opt that it does not have at /top/opt, where the files of that directory are restored from, so this is not restored: "da\"ta2" ("#;
+            assert!(err.starts_with(says) && err.lines().count() == 1, "{err}");
+            let long = "n".repeat(250);
+            for i in 0..40 {
+                a.file(&format!("/opt/cache/{i:02}{long}"));
+            }
+            let (now, code, err, _) = a.ask();
+            assert_eq!((&now, code), (&globs, Some(0)));
+            assert!(err.contains(" has 42 names at /opt that "), "{err}");
+            let says = r#" not restored: "cache", "cache/00nnn"#;
+            assert!(
+                err.contains(says) && err.contains(r#"nnn...", ... ("#),
+                "{err}"
+            );
+            assert!(err.lines().count() == 1 && err.len() < 1600, "{err}");
+            // Neither's listing may fail; what there is of the first still counts.
+            for cut in ["/opt", "/top/opt"] {
+                a.cut = cut.into();
+                let (now, code, err, _) = a.ask();
+                assert_eq!((&now, code), (&globs, Some(0)), "{err}");
+                let says = "bko-holt: warning: couldn't find out whether the backup has more at /opt than at /top/opt, ";
+                assert!(err.contains(says) && !err.contains("42"), "{err}");
+            }
+            // It may not be in the backup at all.
+            a.cut = String::new();
+            a.gone("/opt");
+            assert_eq!((a.ask().0, a.ask().2), (globs, String::new()));
         }
     }
 
@@ -257,13 +610,14 @@ echo '{"message_type":"snapshot"}'
         let t = crate::testutil::TempDir::new("second-views");
         let over = ["/a", "/a/b"].map(|at| Over {
             at: at.into(),
-            from: format!("/top{at}"),
+            views: vec![format!("/top{at}")],
             globs: vec![format!("!{at}"), format!("!{at}/**")],
+            below: vec![],
         });
         let prefix = ["rustic-bko".to_string()];
         let cmds = over.each_ref().map(|o| ask(o, &prefix, "rustic-bko", "s"));
         let cmds: Vec<&Cmd> = cmds.iter().rev().collect();
-        let bin = fakes(t.path(), &[("rustic-bko", "echo f".into())]);
+        let bin = fakes(t.path(), &[("rustic-bko", r#"echo '-rw 0 0 "f"'"#.into())]);
         let (globs, _) = asked(t.path(), "**\n!/x/**\n", &cmds, &bin);
         assert_eq!(globs, "**\n!/a\n!/a/**\n!/a/b\n!/a/b/**\n!/x/**\n");
     }

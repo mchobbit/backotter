@@ -536,7 +536,7 @@ impl<'a> Builder<'a> {
     /// What the restore leaves out of the tree, by what is known when MS, the
     /// mount stage's mounts, are: `restore`'s globs up to its scratch ones, in
     /// their order.
-    /// (Those of `over` as if the backup has all of that.)
+    /// (Those of `over` as if the backup has all of that, at the first place.)
     pub(super) fn tree_globs(&self, ms: &[(String, Cmd)]) -> Vec<String> {
         let over = covered::places_over(&self.layout.v);
         let made: Vec<String> = ms.iter().map(|(p, _)| p.clone()).collect();
@@ -583,13 +583,21 @@ impl<'a> Builder<'a> {
         let note = |m: &Value| {
             let of = |k: &str| m.get_str(k).unwrap_or_default();
             let its = over.iter().find(|o| o.at == trim(of("target")));
-            let Over { at, from, .. } = its.filter(|o| landing.is_home(&o.from))?;
+            let Over { at, views, .. } = its.filter(|o| landing.is_home(&o.views[0]))?;
+            let (from, there) = (
+                views.join(" or "),
+                if views.len() > 1 {
+                    "one of these"
+                } else {
+                    "there"
+                },
+            );
             let what = match of("fstype") {
                 ty @ ("overlay" | "efivarfs") => format!("an {ty}"),
                 ty => format!("a {ty}"),
             };
             Some(format!(
-                "{what} was mounted at {at} when the source was dumped, over a directory with files: if the backup has files at {from}, they are restored into it from there, and what the backup has at {at} itself is left out; if not, {at} comes back as the backup has it (the restore stage asks the backup, and says so)"
+                "{what} was mounted at {at} when the source was dumped, over a directory with files: if the backup has files at {from}, they are restored into it from {there}, and what the backup has at {at} itself is left out; if not, {at} comes back as the backup has it (the restore stage asks the backup, and says so)"
             ))
         };
         let notes: Vec<String> = all.iter().filter_map(note).collect();

@@ -186,8 +186,8 @@ impl Plan {
     /// let through by one: the caller puts `**` first.
     ///
     /// So do the places OVER, with where the dump saw the files of each: of more
-    /// aliases that show one, a single one is let through (`view`), as the same
-    /// files restored twice fail on a symlink.
+    /// aliases that show one, only the first is let through (`bare_views`), as the
+    /// same files restored twice fail on a symlink.
     pub fn alias_mount_point_globs(
         &self,
         mount_points: &[String],
@@ -197,9 +197,8 @@ impl Plan {
         let all: Vec<String> = mount_points.iter().cloned().chain(places).collect();
         let mut bare = bare_mount_points(self.alias_mounts.iter(), &all);
         for (p, seen_at) in over.iter().filter(|(p, _)| !mount_points.contains(p)) {
-            if let Some(one) = self.view(p, seen_at, &bare) {
-                let others: Vec<String> = self.views(p).filter(|v| *v != one).collect();
-                bare.retain(|b| !others.contains(b));
+            for other in self.bare_views(p, seen_at, &bare).iter().skip(1) {
+                bare.remove(other);
             }
         }
         bare.iter()
@@ -219,12 +218,12 @@ impl Plan {
         })
     }
 
-    /// The one of them, among BARE (`bare_mount_points`), that P's files come back
-    /// from: SEEN_AT, where the dump saw them, if it is one.
-    fn view(&self, p: &str, seen_at: &str, bare: &BTreeSet<String>) -> Option<String> {
+    /// Those among BARE (`bare_mount_points`), which P's files can come back from:
+    /// SEEN_AT, where the dump saw them, first, if it is one.
+    fn bare_views(&self, p: &str, seen_at: &str, bare: &BTreeSet<String>) -> Vec<String> {
         let mut all: Vec<String> = self.views(p).filter(|v| bare.contains(v)).collect();
-        let i = all.iter().position(|v| v == seen_at).unwrap_or(0);
-        (i < all.len()).then(|| all.swap_remove(i))
+        all.sort_by_key(|v| v != seen_at);
+        all
     }
 
     /// Those of the places OVER of `covered::mounted_over`, with where the dump saw
@@ -239,15 +238,23 @@ impl Plan {
         let all: Vec<String> = mount_points.iter().cloned().chain(places).collect();
         let bare = bare_mount_points(self.alias_mounts.iter(), &all);
         let one = |(p, seen_at): &(String, String)| {
-            let from = self.view(p, seen_at, &bare)?;
+            let views = self.bare_views(p, seen_at, &bare);
             let g = glob_literal(p);
             let mut globs = vec![format!("!{g}"), format!("!{g}/**")];
-            for below in below_alias(p, mount_points) {
-                let g = glob_literal(below);
+            let mut below = Vec::new();
+            for m in below_alias(p, mount_points) {
+                let g = glob_literal(m);
                 globs.extend([g.clone(), format!("{g}/**")]);
+                below.push(rest_of(m, p).trim_start_matches('/').to_string());
             }
             let at = p.clone();
-            Some(Over { at, from, globs })
+            let over = Over {
+                at,
+                views,
+                globs,
+                below,
+            };
+            (!over.views.is_empty()).then_some(over)
         };
         over.iter().filter_map(one).collect()
     }

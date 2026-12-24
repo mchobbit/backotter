@@ -98,7 +98,8 @@ time.
   the alias.  Those are the mount stage's mount points, and the places of
   `storage.mounted_over` (a tmpfs over a directory with files), where what was
   seen at the place itself is left out if the backup has files at the alias,
-  which the restore stage asks it for: `Plan::over`, load/secondview.rs.
+  which the restore stage asks it for: `Plan::over`, load/secondview.rs.  Of
+  more aliases that show such a place only the first with files is let through.
 - **Backup path** of an unmounted subvolume: where the backup holds its
   contents.  That is the mount point of the deepest mounted subvolume of the
   same filesystem that contains it, plus the rest of its path, provided no

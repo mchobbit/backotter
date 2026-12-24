@@ -368,6 +368,7 @@ class Plan:
         self.unmapped = []
         self.set = None         # the binaries' set: {name, dir, pending, round}
         self.options = {}       # what resume needs back: extra_due, identity_bad, gate_fresh
+        self.now = {}           # {cell: Planner.now's} of what the derived rows ask about (not serialized)
         self.made = utc_now()
 
     def by_status(self, status):
@@ -513,6 +514,16 @@ def globmatch(path, patterns):
 
 # --- the planner ---------------------------------------------------------------------------
 
+class Silent(dict):
+    """The facts of a host that tells nothing of itself: every part of its probe is there and failed."""
+
+    def __contains__(self, part):
+        return True
+
+    def __missing__(self, part):
+        return None
+
+
 class View:
     """One cell while it is being planned."""
 
@@ -531,6 +542,7 @@ class View:
         self.allrows = []          # every row of the cell, newest first
         self.P = None
         self.G, self.D = set(), []
+        self.free = False          # placed as if nothing held its guest (Planner.now)
         self.rescuer_names = []
         self.plan_stages = None
         self.fp = {}               # its guest change that is only the fingerprint's: {(group, name): (old, new)}
@@ -565,8 +577,9 @@ class Planner:
         self.valid = evidence.counting(ctx)
         self.ev = evidence.Evidence(by, self.valid, lambda c, r: own_fail(r, keys.Cell(c).name, ctx.specs.json(FLAKES)[0]),
                                     lambda c: c.split(":", 1)[0] in evidence.OWN_FAILS or bool(self.class_rows(self.view(c))),
-                                    evidence.away(ctx))
+                                    self.now)
         self._views = {}
+        self._rest = {}
         self._named = None
         self._unmapped = {}
         self._golden = {}
@@ -859,11 +872,12 @@ class Planner:
 
     # --- per cell ---
 
-    def view(self, cell):
-        if cell in self._views:
-            return self._views[cell]
+    def view(self, cell, free=False):
+        """CELL's View; FREE: as it would be if its guest weren't held and hadn't failed its identity check."""
+        if (cell, free) in self._views:
+            return self._views[cell, free]
         v = View(cell, self.fam if cell.startswith(self.fam + ":") else cell.split(":", 1)[0])
-        self._views[cell] = v
+        self._views[cell, free], v.free = v, free
         allrows = sorted(self.rows_by_cell.get(cell, ()), key=lambda r: (row_t(r), r.get("id", "")), reverse=True)
         v.allrows = allrows
         v.rows, v.unc = self.ev.rows(cell)      # (what counts: the committed rule, contract 1.5.6)
@@ -892,7 +906,21 @@ class Planner:
             v.pc.differ = sorted({f"{g}:{n}" for g, n, x, y in keys.diff_inputs(a, b) if g in HARD})[:20]
         return v
 
+    def now(self, cell):
+        """What evidence.Evidence asks of CELL's keys: ({host: K} on the hosts of the run that can run it, its guest held or
+        not; {host: its inputs} on those that can't, and at None on one that tells nothing of itself, where all that has a
+        value comes from the checkout).  Which rescuer a host lacks isn't told."""
+        v = self.view(cell)
+        if not v.res:
+            v = self.view(cell, free=True)
+        if cell not in self._rest:
+            rest = {h: self.resolve(View(cell, v.family), h) for h in (None, *(h for h in self.ctx.facts if h not in v.res))}
+            self._rest[cell] = {h: dict(r.inputs, rescuer={"": "missing"}) if h else r.inputs for h, r in rest.items() if r is not None}
+        return self.all_keys(v), self._rest[cell]
+
     def facts(self, h):
+        if h is None:
+            return Silent()
         if h == "mac":
             return {}
         f = self.ctx.facts.get(h)
@@ -923,11 +951,11 @@ class Planner:
     def place(self, v):
         """The hosts that may run the cell (pins, R17's UEFI rescuer) and, if none, why."""
         reach = [h for h in self.ctx.hosts if h in self.ctx.facts]
-        held = self.held_why(v)
+        held = None if v.free else self.held_why(v)
         if held:
             v.why_not = held
             return
-        bad = (self.ctx.options.get("identity_bad") or {}).get(v.name)
+        bad = None if v.free else (self.ctx.options.get("identity_bad") or {}).get(v.name)
         if bad is not None and v.family in ("stic", "holt"):
             v.why_not = f"its guest's identity failed: {bad}"
             return
@@ -2046,8 +2074,8 @@ class Planner:
         return now, keys.groups(now)
 
     def canary_due(self, v, R):
-        """Makes V due when it is a canary and the plumbing or the host versions have changed since the run of R, its PASS or
-        the class mate's by which it would have one: it runs itself then, and isn't carried or covered."""
+        """Makes V due when it is a canary and the plumbing or the host versions have changed since the run of R, its last PASS
+        or the class mate's by which it would have one: it runs itself then, and isn't carried or covered."""
         if v.family == "img" or v.cell not in self.canaries(v.family):
             return False
         now, g_now = self.now_at(v, R)
@@ -2593,7 +2621,7 @@ class Planner:
         asked = bool(cell) and not (day and day < since)
         if own_bad:
             out["why"] = own_why + ", with the image's own bko-holt"
-        elif own_st == "carried-other":
+        elif own_st == "carried-other" and asked:       # (else as an older image without that row)
             out["state"], out["why"] = own_st, own_why
         elif bad or st == "carried-other":
             out["state"], out["why"] = st, why
@@ -3172,9 +3200,9 @@ class Planner:
         return False
 
     def stic_class_pass(self, views):
-        """Of a class's guests with one and the same change the stalest runs, and the others wait for its PASS (R6), or
-        have one of a mate's that made that change already.  Not beside a mate's open FAIL that speaks against it:
-        each runs itself then."""
+        """Of a class's guests with one and the same change the stalest runs, or a canary that must run itself anyway, and the
+        others wait for its PASS (R6), or have one of a mate's that made that change already.  Not beside a mate's open
+        FAIL that speaks against it: each runs itself then."""
         by = {v.name: v for v in views}
         for cname, members in self.cls["stic"].get("classes", {}).items():
             mv = [by[m] for m in members if m in by]
@@ -3217,14 +3245,16 @@ class Planner:
                         break
                 if done is None and len(left) < 2:
                     continue
+                # (a canary runs itself after such a change, so it may as well run for the others: no run more)
+                itself = [v for v in left if self.canary_due(v, v.P)]
                 if done is None:
-                    rep = min(left, key=lambda v: (self.last_run_t(v), v.cell)).cell
+                    rep = min(itself or left, key=lambda v: (self.last_run_t(v), v.cell)).cell
                     pc = by[rep.split(":", 1)[1]].pc
                     pc.rule, pc.klass = f"class:{lab}", lab
-                    pc.reasons.append(f"stalest of {lab} ({', '.join(v.name for v in left)})")
+                    pc.reasons.append(f"{'canary' if itself else 'stalest'} of {lab} ({', '.join(v.name for v in left)})")
                 else:
                     rep = done
-                others = [v for v in left if v.cell != rep]
+                others = [v for v in left if v.cell != rep and v not in itself]
                 for v in others:
                     v.pc.status, v.pc.rule, v.pc.klass, v.pc.rep = "class-pending", f"class:{lab}", lab, rep
                     v.pc.vouchers = [vouch(v, rep)] + self.fp_proof(v)
@@ -3484,6 +3514,9 @@ class Planner:
             self.notes.append("inputs differ between hosts (a row counts only for the host whose key it matches): "
                               + "; ".join(differ[:10]) + (f"; +{len(differ) - 10} more" if len(differ) > 10 else ""))
         self.plan.cells = [v.pc for v in views]
+        for v in (v for v in views if v.pc.vouchers):       # (asked once the run has ended, by this plan's checkout)
+            for c in {v.cell}.union(*(d or {} for vo in v.pc.vouchers for d in (vo.cells, vo.mates))):
+                self.plan.now[c] = self.plan.now.get(c) or self.now(c)
         if self.fam == "holt":
             self.plan.first = self.first_wave(views)
         self.estimate(views)

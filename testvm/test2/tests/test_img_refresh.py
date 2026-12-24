@@ -124,7 +124,9 @@ def linux_menu(test):
 
 def linux_files(kernel, initrd, layer, size, test, own=True):
     """What one run of make-img.sh puts in an image of a layer: (TREE, EFI partition, config partition, image id).
-    TEST: --test's menu.  OWN: casper-uuid-generic, the initrd and the EFI partition are the run's own too, as they are."""
+    TEST: --test's menu, and an odd position in the boot catalog, where a release image's is even: the clock alone gave
+    a pair of images the same one now and then.  OWN: casper-uuid-generic, the initrd and the EFI partition are the run's
+    own too, as they are."""
     iid, serial, now = str(uuid.uuid4()), os.urandom(4), time.time_ns()
     fat_serial = serial[::-1].hex().upper()
     tree = {
@@ -135,7 +137,7 @@ def linux_files(kernel, initrd, layer, size, test, own=True):
             "config_partition": {"number": 3, "fat_serial": f"{fat_serial[:4]}-{fat_serial[4:]}"},
         }).encode(),
         "/.disk/casper-uuid-generic": (iid if own else "generic").encode() + b"\n", "/boot/grub/grub.cfg": linux_menu(test),
-        "/boot.catalog": catalog((186, now % 100000)),
+        "/boot.catalog": catalog((186, now // 1000 % 50000 * 2 + test)),
     }
     tree["/md5sum.txt"] = md5sums(tree)
     return (tree, fat(b"ESP0", b"BOOTX64 EFI", b"shim", now if own else 0),

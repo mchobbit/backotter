@@ -1912,9 +1912,9 @@ def _of_run(row_run, run):
     return row_run == run or bool(row_run and re.fullmatch(re.escape(run) + r"-r\d", row_run))
 
 
-def evidence_of(rows, ctx, base):
+def evidence_of(rows, ctx, base, now):
     """evidence.Evidence of ROWS for rows written now from the copy BASE names: a PASS that ran from that same copy counts
-    as much as they do, committed or not."""
+    as much as they do, committed or not.  NOW: the plan's (Plan.now)."""
     by = {}
     for r in rows:
         by.setdefault(r.get("cell"), []).append(r)
@@ -1923,7 +1923,7 @@ def evidence_of(rows, ctx, base):
         return (r.get("commit"), r.get("dirty")) == (base.get("commit"), base.get("dirty"))
     flakes = ctx.specs.json(planmod.FLAKES)[0]
     return evidence.Evidence(by, evidence.counting(ctx, mine), lambda c, r: planmod.own_fail(r, keys.Cell(c).name, flakes),
-                             away=evidence.away(ctx))
+                             now=now.get)
 
 
 WAITS = {"carry:rustic-panel": "no rows for {n} cells carried past a new rustic-bko: the panel didn't pass ({who})",
@@ -1945,7 +1945,7 @@ def derived_rows(plan, run, word, ctx, result=None, rows=None, notes=None):
     base = _copy_fields(ctx)
     rows = list(rows if rows is not None else ctx.ledger)
     by_id = {r.get("id"): r for r in rows}
-    ev = evidence_of(rows, ctx, base)
+    ev = evidence_of(rows, ctx, base, plan.now)
     rcells = (result or {}).get("cells") or []
     ran = {c.get("cell") for c in rcells if c.get("rows") and c.get("outcome", "ran") == "ran"}
     ran |= {r.get("cell") for r in rows if r.get("kind") == "run" and _of_run(r.get("run"), run)}
@@ -2466,6 +2466,7 @@ def adopt_inputs(saved, fresh):
     the same keys.  The others keep none, so no row is derived for them."""
     if fresh is None:
         return saved
+    saved.now = fresh.now
     for pc in saved.cells:
         if pc.status not in ("carried", "class-pending"):
             continue

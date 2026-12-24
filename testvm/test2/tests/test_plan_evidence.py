@@ -140,15 +140,85 @@ class RusticPanel(Case):
         """omarchy FAILed with the new rustic-bko on cinqcent and passed with it on chopin, and now --hosts chopin: the rows
         wait, and omarchy, which no run on chopin can answer for, isn't due there for ever."""
         facts = {h: W.facts(rustic_tag="bko2", gens={"omarchy": n})[h] for n, h in enumerate(world.HOSTS, 2)}
-        p = W.plan(HOLT + " plan", R_HOLT, universe=LINUX, facts=facts)
-        rows = R_HOLT + [W.row(p.cell("holt:nixos2605"), "chopin", plan_=p)] + [
+        p = W.plan(HOLT + " plan", R_HOLT, universe=LINUX, facts=W.facts(gens={"omarchy": 4}))
+        rows = R_HOLT + [W.row(p.cell("holt:omarchy"), "cinqcent", plan_=p)]        # (its image before the one that FAILed)
+        p = W.plan(HOLT + " plan", rows, universe=LINUX, facts=facts)
+        rows += [W.row(p.cell("holt:nixos2605"), "chopin", plan_=p)] + [
             W.row(p.cell("holt:omarchy"), h, verdict=v, plan_=p) for h, v in (("cinqcent", "FAIL"), ("chopin", "PASS"))]
         one = dict(universe=LINUX, facts={"chopin": facts["chopin"]}, hosts=("chopin",))
         p, _, out, notes = self.go(HOLT, rows, **one)
         self.assertEqual((self.cells(p.due()), self.cells(out)), ([], []))
-        self.assertIn(f"holt:omarchy: FAIL {rows[-2]['id']} on cinqcent, which isn't in this run", " ".join(notes))
-        # and without that FAIL they are written
-        self.assertEqual(self.cells(self.go(HOLT, rows[:-2] + rows[-1:], **one)[2]), ["holt:debian12", "holt:mint22"])
+        self.assertIn(f"holt:omarchy: FAIL {rows[-2]['id']} on cinqcent, which no run here answers", " ".join(notes))
+        self.assertEqual(self.go(HOLT, rows, resumed=True, **one)[2], [])
+        # and without that FAIL they are written, or when it was on a machine that is no farm host any more
+        for bad in [], [dict(rows[-2], host="gone")]:
+            self.assertEqual(self.cells(self.go(HOLT, rows[:-2] + bad + rows[-1:], **one)[2]), ["holt:debian12", "holt:mint22"])
+        # the same with both hosts, when omarchy is held or cinqcent can't run it any more; but not once cinqcent's omarchy is
+        # the one that passed on chopin
+        for n, want in (3, []), (2, ["holt:debian12", "holt:mint22"]):
+            both, poor = (dict(facts, cinqcent=W.facts(rustic_tag="bko2", gens={"omarchy": n}, uefi_rescuer=u)["cinqcent"])
+                          for u in (world.HOSTS, ("chopin",)))
+            for kw in {"facts": both, "holds": {"omarchy": "broken"}}, {"facts": both, "identity_bad": {"omarchy": "x"}}, {"facts": poor}:
+                with self.subTest((n, sorted(kw))):
+                    p, _, out, notes = self.go(HOLT, rows, universe=LINUX, **kw)
+                    self.assertEqual((self.cells(p.due()), self.cells(out)), ([], want))
+                    self.assertEqual(rows[-2]["id"] in " ".join(notes), not want)
+
+    def test_an_answered_fail_on_a_host_that_isnt_in_the_run(self):
+        """omarchy FAILed on cinqcent, by bko-holt's fault, and passed on chopin since: at the same key; once that was mended, or
+        the file that was at fault isn't one of its checks any more; by an edit that is gone again, on hosts whose omarchy
+        differs, both with a PASS from before it.  With --hosts chopin as with both."""
+        same, new = self.new(), W.facts(rustic_tag="bko2", gens={"omarchy": 2})
+        differ = dict(same, cinqcent=new["cinqcent"])
+        seeds = [r for r in R_HOLT if r["cell"] in LINUX]
+
+        def ran(rows, *verdicts, facts=same):
+            p = W.plan(HOLT + " plan", rows, universe=LINUX, facts=facts)
+            return [W.row(p.cell(c), h, verdict=v, plan_=p) for c, h, v in verdicts]
+        om, nix = LINUX[:2]
+        spec = "testvm/test2/holt/spec.json"
+        for what in "the same key", "mended", "dropped", "gone again":
+            with self.subTest(what):
+                W.reset(BASE)
+                rows, facts = list(seeds), same
+                if what == "gone again":
+                    facts = differ
+                    rows += ran(rows, (om, "chopin", "PASS"), (om, "cinqcent", "PASS"), (nix, "chopin", "PASS"), facts=facts)
+                if what == "dropped":
+                    doc = json.loads(W.read(spec))
+                    doc["kinds"]["linux"]["harness"].append(EXTRA)
+                    W.edit(spec, json.dumps(doc), commit=True)
+                elif what != "the same key":
+                    W.edit("holt/src/load/exec.rs", "// broken\n", commit=True)
+                rows += ran(rows, (om, "cinqcent", "FAIL"), facts=facts)
+                if what == "the same key":
+                    rows += ran(rows, (om, "chopin", "PASS"), (nix, "chopin", "PASS"))
+                    facts = new
+                W.reset(BASE)
+                if what != "gone again":
+                    rows += ran(rows, (om, "chopin", "PASS"), (nix, "chopin", "PASS"), facts=facts)
+                for hosts in world.HOSTS, ("chopin",):
+                    p, _, out, _ = self.go(HOLT, rows, universe=LINUX, facts={h: facts[h] for h in hosts}, hosts=hosts)
+                    self.assertEqual((self.cells(p.due()), self.cells(out)), ([], ["holt:debian12", "holt:mint22"]), hosts)
+
+    def test_a_fail_with_the_old_rustic_bko_on_a_host_that_isnt_in_the_run(self):
+        """omarchy FAILed on cinqcent by a fault of rustic-bko bko2; bko3 mends it, every host has it, and the panel passed with it on
+        chopin: a run on chopin alone writes the rows as one on both hosts does, though it can't know that cinqcent's is bko3."""
+        def ran(facts, *verdicts):
+            p = W.plan(HOLT + " plan", seeds, universe=LINUX, facts=facts)
+            return [W.row(p.cell(c), h, verdict=v, plan_=p) for c, h, v in verdicts]
+        seeds, passed = [r for r in R_HOLT if r["cell"] in LINUX], [(c, "chopin", "PASS") for c in LINUX[:2]]
+        bad, new = (LINUX[0], "cinqcent", "FAIL"), self.new(chopin="bko3", cinqcent="bko3")
+        rows = seeds + ran(self.new(), bad) + ran(new, *passed)
+        for hosts in world.HOSTS, ("chopin",):
+            p, _, out, notes = self.go(HOLT, rows, universe=LINUX, facts={h: new[h] for h in hosts}, hosts=hosts)
+            self.assertEqual((self.cells(p.due()), self.cells(out), notes), ([], ["holt:debian12", "holt:mint22"], []), hosts)
+        # while cinqcent is in the run and has bko2, omarchy is to run there and the rows wait; so they do when it is held
+        mixed = self.new(chopin="bko3")
+        rows = seeds + ran(mixed, bad, *passed)
+        for kw, due in ({}, ["holt:omarchy"]), ({"holds": {"omarchy": "broken"}}, []):
+            p, _, out, _ = self.go(HOLT, rows, {LINUX[0]: None}, universe=LINUX, facts=mixed, **kw)
+            self.assertEqual((self.cells(p.due()), self.cells(out)), (due, []))
 
     def test_a_golden_plan_wants_a_gate_holt_that_counts(self):
         """Finding 6: gate:holt passed from an uncommitted copy; it may still say which plans changed."""
@@ -161,6 +231,20 @@ class RusticPanel(Case):
             p, _, out, notes = self.go(HOLT, R_HOLT + rows, universe=cells)
             self.assertEqual([st(p, c) for c in cells], [("carried", "carry:plan-diff"), ("due", "holt:plan-diff")])
             self.assertEqual((self.cells(out), sum("gate:holt" in n for n in notes)), (want, not want))
+        # an older PASS says nothing of changed code, nor does an older FAIL, on a host that isn't in the run either
+        doc = json.loads(W.read("testvm/test2/gate/layers.json"))
+        del doc["entries"]["holt"]["pin"]           # (as the real one: any host runs it)
+        W.edit("testvm/test2/gate/layers.json", json.dumps(doc), commit=True)
+        gp = W.plan("GateTest2 plan")
+        bad = W.row(gp.cell("gate:holt"), "cinqcent", verdict="FAIL", plan_=gp)
+        W.edit("holt/src/load/commands.rs", "// changed\nfn d() {}\n", commit=True)
+        gp = W.plan("GateTest2 plan")
+        unc, ok, now = [W.row(gp.cell("gate:holt"), h, extra={"plan_diff": {}}, plan_=gp, **kw) for h, kw in (
+            ("chopin", UNCOMMITTED), ("chopin", {}), ("cinqcent", {"verdict": "FAIL"}))]
+        one = dict(universe=cells, hosts=("chopin",), facts={"chopin": W.facts()["chopin"]})
+        for rows, want in ((gate[1:] + [unc], []), ([bad, ok], ["holt:debian12"]), ([ok, now], [])):
+            p, _, out, _ = self.go(HOLT, R_HOLT + rows, **one)
+            self.assertEqual((st(p, cells[0]), self.cells(out)), (("carried", "carry:plan-diff"), want))
 
 
 class ImgBinaries(Case):
@@ -218,6 +302,13 @@ class ImgBinaries(Case):
                 ctx, im = W.ctx(rows + out), W.images("i1")["netbsd"]
                 got = plan.Planner(W.word("ImgTest2 plan", ctx), ctx).judge_binary("netbsd", "bko-rescue", im["bins"]["bko-rescue"], im)
                 self.assertEqual(got["state"] in ("real", "carried") and not got.get("gap"), state == "carried", got)
+                # an image from before one was asked for says what its two lack, and that row makes it no worse
+                im["test"]["name"] = "backotter-live-netbsd-dev.20261220.0-amd64.img"
+                if state != "carried":
+                    for rs in (rows + out, rows):
+                        ctx = W.ctx(rs)
+                        got = plan.Planner(W.word("ImgTest2 plan", ctx), ctx).judge_binary("netbsd", "bko-rescue", im["bins"]["bko-rescue"], im)
+                        self.assertEqual((got["state"], got.get("gap")), ("real", "not tested with its image's own bko-holt"))
 
 
 class Classes(Case):
@@ -258,6 +349,61 @@ class Classes(Case):
                 q, _, out, _ = self.go(self.seeds() + [bad], {B2[2]: None})
                 self.assertEqual([st(q, c) for c in B2[1:]], [("due", "fanout:B2"), ("due", "failed"), ("due", "fanout:B2")])
                 self.assertEqual(out, [])
+                # and that guest is held, or has another identity: the FAIL says what it said, and the guest isn't due; also
+                # when it is cinqcent now that has the image which FAILed on chopin
+                g = B2[2][5:]
+                moved = dict(W.facts(), chopin=W.facts(gens={g: 2})["chopin"])
+                for held in {"holds": {g: "broken"}}, {"identity_bad": {g: "x"}}, {"holds": {g: "broken"}, "facts": moved}:
+                    q, _, out, _ = self.go(self.seeds() + [bad], **held)
+                    self.assertEqual([st(q, c)[1] for c in B2 if c != B2[2]], ["fanout:B2"] * 3)
+                    self.assertEqual((st(q, B2[2])[0], out), ("not-runnable", []))
+
+    def test_a_mates_answered_fail_on_a_host_that_isnt_in_the_run(self):
+        """freebsd15 FAILed on cinqcent with the shared edit, by a fault of its own check, and passed once that was mended."""
+        own = "testvm/stictest1/freebsd15/check.sh"
+        self.shared("# A\n")
+        p = W.plan(STIC + " plan", self.seeds(), universe=B2)
+        rows = self.seeds() + [W.row(p.cell(B2[0]), "cinqcent", verdict="FAIL", plan_=p)]
+        both, one = {}, dict(hosts=("chopin",), facts={"chopin": W.facts()["chopin"]})
+        for kw in one, both:
+            self.assertEqual([st(W.plan(STIC + " plan", rows, universe=B2, **kw), c)[1] for c in B2], ["failed"] + ["fanout:B2"] * 3)
+        W.edit(own, W.read(own) + "# mended\n", commit=True)
+        rows.append(W.row(W.plan(STIC + " plan", rows, universe=B2).cell(B2[0]), "chopin", plan_=p))       # (by itself)
+        for kw in one, both:
+            p, _, out, _ = self.go(rows, **kw)
+            self.assertEqual(([c.cell for c in p.due()], self.cells(out)), ([], sorted(B2[1:])))
+            self.assertEqual([(c.cell, c.rule) for c in W.plan(STIC + " plan", rows + out, universe=B2, **one).due()], [])
+
+    def test_a_mates_fail_with_another_round_on_a_host_that_isnt_in_the_run(self):
+        """freebsd15 FAILed on cinqcent by a fault of the last round's, and passed on chopin with the one that mends it."""
+        rows = self.seeds()
+        for c, host, verdict in ("c2", "cinqcent", "FAIL"), ("c3", "chopin", "PASS"):
+            facts = W.facts(round_commits=W.forks[c], round_tag="r" + c)
+            p = W.plan(STIC + " plan", rows, universe=B2, facts=facts)
+            rows.append(W.row(p.cell(B2[0]), host, verdict=verdict, plan_=p))
+        for hosts in world.HOSTS, ("chopin",):
+            p, _, out, _ = self.go(rows, facts={h: facts[h] for h in hosts}, hosts=hosts)
+            self.assertEqual((self.cells([vars(c) for c in p.due()]), self.cells(out)), ([], sorted(B2[1:])), hosts)
+
+    def test_an_older_result_on_a_host_that_isnt_in_the_run_hides_no_fail(self):
+        """freebsd15's newest result on cinqcent is of the round before, and it FAILed on chopin with the new one: (a) after a PASS
+        of each, by a FAIL that stands at its key alone; (b) after a FAIL there, and geli passed.  Its image is updated since, and
+        a run on chopin alone brings no verdict of it, or it is held: no class row is written over that FAIL."""
+        new, g = dict(round_commits=W.forks["c2"], round_tag="rel6"), B2[0][5:]
+        was, now = (W.plan(STIC + " plan", self.seeds(), universe=B2, facts=f) for f in (W.facts(), W.facts(**new)))
+
+        def ran(p, cell, verdict="PASS", host="chopin", **kw):
+            return W.row(p.cell(cell), host, verdict=verdict, plan_=p, **kw)
+        there = [dict(r, host="cinqcent") for r in self.seeds()]
+        cases = {f"(a) {n}": there + [ran(now, B2[0]), ran(now, B2[0], "FAIL", **kw)] for n, kw in (
+            ("uncommitted", UNCOMMITTED), ("by hand", {"rule": "test1"}), ("a known flake", {"extra": {"flake": True}}))}
+        cases["(b)"] = self.seeds() + [ran(was, B2[0], "FAIL", "cinqcent"), ran(now, B2[0], "FAIL"), ran(now, B2[1])]
+        facts = W.facts(gens={g: 2}, **new)
+        for name, rows in cases.items():
+            for hosts, kw in (world.HOSTS, {}), (("chopin",), {}), (("chopin",), {"holds": {g: "broken"}}):
+                with self.subTest((name, hosts, sorted(kw))):
+                    p, _, out, _ = self.go(rows, {B2[0]: None}, facts={h: facts[h] for h in hosts}, hosts=hosts, **kw)
+                    self.assertEqual(([st(p, c) for c in B2[2:]], self.cells(out)), ([("due", "fanout:B2")] * 2, []))
 
     def test_a_mates_fail_whose_row_isnt_here_yet(self):
         """geli runs for its own update and FAILs; its host answers no pull after the run, whose result says so."""
@@ -439,6 +585,57 @@ class Canary(Case):
                     had, has = ({n: x for n, x in r["inputs"][g].items() if ":" not in n or g == "plumbing"} for r in (rows[-1], out[0]))
                     self.assertEqual(has, had)
                 self.assertEqual(out[0]["extra"]["ran_on"], rows[-1]["host"])
+
+    def test_a_canary_runs_for_its_class(self):
+        """The shared file and the plumbing change together: freebsd15-ufs, the canary, runs, and not the stalest beside it.
+        Held, it stands for nobody and is left out of canary-verified; free again, it is due."""
+        doc = json.loads(W.read(SPEC))
+        for c in B3:
+            doc["entries"][c[5:]]["harness"].append(EXTRA)
+        for what, kw in (("plumbing", {}), ("host", {"kernel": "6.13.9"})):
+            W.reset(BASE)
+            W.edit(SPEC, json.dumps(doc), commit=True)
+            seeds = W.seed(W.plan(STIC + " plan", universe=B3), age={B3[1]: 48})
+            W.edit(EXTRA, "# A\n", commit=True)
+            p = W.plan(STIC + " plan", seeds, universe=B3)
+            self.assertEqual([c.cell for c in p.due()], [B3[1]])        # (the stalest, with the plumbing as it was)
+            if what == "plumbing":
+                W.edit("testvm/vm-run", "# new\n", commit=True)
+            with self.subTest(what):
+                p, rows, out, _ = self.go(STIC, seeds, universe=B3, facts=W.facts(**kw))
+                self.assertEqual([st(p, c) for c in B3], [("due", "class:B3")] + [("class-pending", "class:B3")] * 2)
+                self.assertEqual({r["via"] for r in out}, {rows[-1]["id"]})
+                self.assertEqual({c.status for c in W.plan(STIC + " plan", rows + out, universe=B3, facts=W.facts(**kw)).cells}, {"current"})
+            with self.subTest(what + ", held"):
+                p, rows, out, _ = self.go(STIC, seeds, universe=B3, facts=W.facts(**kw), holds={B3[0][5:]: "broken"})
+                self.assertEqual([st(p, c)[0] for c in B3], ["not-runnable", "due", "class-pending"])
+                # (a mate has passed by now: it stands for the others, and the canary runs itself all the same)
+                p, _, out, _ = self.go(STIC, rows + out, universe=B3, facts=W.facts(**kw))
+                self.assertEqual([st(p, c) for c in B3], [("due", "canary:" + what)] + [("current", None)] * 2)
+        # nor does a mate stand for it that passed with the change before the plumbing's, though it has the latter from a run
+        # since, while the change was gone
+        W.edit("testvm/vm-run", W.read("testvm/vm-run") + "# 2\n", commit=True)
+        rows += out
+        for text, cell in (("# B\n", B3[1]), ("# A\n", B3[0]), ("# B\n", None)):
+            W.edit(EXTRA, text, commit=True)
+            if cell == B3[0]:
+                W.edit("testvm/vm-run", W.read("testvm/vm-run") + "# 3\n", commit=True)
+            p = W.plan(STIC + " plan", rows, universe=B3, facts=W.facts(**kw))
+            rows += [W.row(p.cell(cell), "chopin", plan_=p)] if cell else []
+        self.assertEqual([st(p, c)[1] for c in B3], ["canary:plumbing", None, "class:B3"])
+
+    def test_a_canary_carried_from_another_hosts_run(self):
+        """holt:freebsd15 passed on cinqcent, whose kernel is another, and is carried to every host's key: the kernel that
+        counts for it is the one it ran with, on the host where it did (extra.ran_on)."""
+        cell = "holt:freebsd15"
+        facts = dict(W.facts(), cinqcent=W.facts(kernel="6.13.9")["cinqcent"])
+        p = W.plan(HOLT + " plan", universe=(cell,), facts=facts)
+        rows = [W.row(p.cell(cell), "cinqcent", plan_=p)]
+        for f in ("holt/Cargo.toml", "holt/Cargo.lock"):
+            W.edit(f, W.read(f).replace("0.2.4", "0.2.5"), commit=True)
+        p, _, out, _ = self.go(HOLT, rows, universe=(cell,), facts=facts)
+        self.assertEqual([(r["rule"], r["extra"]["ran_on"]) for r in out], [("carry:version-only", "cinqcent")])
+        self.assertEqual(st(W.plan(HOLT + " plan", rows + out, universe=(cell,), facts=facts), cell), ("current", None))
 
     def test_a_guests_new_image_with_its_old_fingerprint_is_still_to_run(self):
         """A generation that isn't in the key either: neither the mate's run nor the cell's last one had it."""

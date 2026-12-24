@@ -150,7 +150,7 @@
 # BKO_ALLOW_FIXLESS_GO=1, and the round's netbsd restic-bko can't be
 # trusted).  The script's own ssh takes each host from testvm/hosts.json: a
 # row with an ip is reached by it (ssh -o HostKeyAlias=HOST_KEY_ALIAS
-# USER@IP: Chopin's 192.168.68.194, the address this script had for it
+# USER@IP: Chopin's, whose address this script had itself
 # before F10 of docs/design/img-speed.md), the others by their ssh
 # (m@NAME.local); stick/build-round.sh, which it runs, reaches every host by
 # its ssh over mDNS (CHOPIN= can't carry the HostKeyAlias option), and

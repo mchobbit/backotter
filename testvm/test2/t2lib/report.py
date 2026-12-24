@@ -145,11 +145,11 @@ def each_line(plan):
 
 
 def pending_lines(plan):
-    """A line for each representative whose PASS will cover other cells: they don't run."""
-    by_rep = {}
+    """A line for each representative whose PASS will cover other cells, or does already: they don't run."""
+    by_rep, due = {}, {c.cell for c in plan.by_status("due")}
     for c in plan.by_status("class-pending"):
         by_rep.setdefault((c.klass, c.rep), []).append(c.cell)
-    return [f"class-pending: {', '.join(cs)} ({k}, covered if {rep} passes)"
+    return [f"class-pending: {', '.join(cs)} ({k}, covered " + (f"if {rep} passes)" if rep in due else f"by {rep}'s PASS)")
             for (k, rep), cs in sorted(by_rep.items(), key=lambda x: str(x[0]))]
 
 

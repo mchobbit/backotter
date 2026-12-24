@@ -582,8 +582,8 @@ class Classes(WorldCase):
             return [r for r in out if r["kind"] == "carried"], notes
 
         got, notes = derive(rows)
-        self.assertEqual([r["cell"] for r in got if "holt:omarchy" in p.cell(r["cell"]).panel], [])
-        self.assertTrue(any("the panel didn't pass (holt:omarchy)" in n for n in notes), notes)
+        self.assertEqual([r["cell"] for r in got if "holt:omarchy" in world.panel_of(p.cell(r["cell"]))], [])
+        self.assertTrue(any("the panel didn't pass (holt:omarchy: FAIL " in n for n in notes), notes)
         rows["holt:omarchy"] = w.row(om, next(iter(om.res)), plan_=p)
         got, _ = derive(rows)
         self.assertEqual(len(got), N_HOLT - 8 - N_RESCUE)
@@ -1658,6 +1658,11 @@ class ImgPanels(ImgCase):
         self.assertEqual(st(self.plan([owed, row("cinqcent", "none", "PASS", 1.0)], facts=fa), "img:netbsd"), ("due", "img:panel-owed"))
         self.assertEqual(st(self.plan([owed, row("cinqcent", "none", "FAIL", 1.0)], facts=fa), "img:netbsd"), ("due", "failed"))
         self.assertEqual(st(self.plan([owed, row("cinqcent", "fail", "FAIL", 1.0)], facts=fa), "img:netbsd"), ("due", "img:panel-owed"))
+        # and it runs where its image owes the panel, or failed: the other one's says nothing of it
+        for owes, other in (world.HOSTS, world.HOSTS[::-1]):
+            for r in (row(owes, "owed", "PASS", 3.0), row(owes, "none", "FAIL", 3.0)):
+                pc = self.plan([r, row(other, "pass", "PASS", 1.0)], facts=fa).cell("img:netbsd")
+                self.assertEqual((pc.status, list(pc.keys), pc.host), ("due", [owes], owes))
 
     def test_blocked_then_unblocked(self):
         cl = copy.deepcopy(json.load(open(os.path.join(self.w.repo, "testvm/test2/classes.json"))))

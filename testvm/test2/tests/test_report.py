@@ -1324,9 +1324,9 @@ class Derived(unittest.TestCase):
         p = plan.make(wd, ctx)
         self.assertEqual(st(p, "stic:freebsd15"), ("due", "class:B2"))
         rep = p.cell("stic:freebsd15")
-        good = w.row(rep, "chopin", plan_=p, needs={"seeded": "PASS"})
+        good = w.row(rep, "chopin", plan_=p, needs={"seeded": "PASS"}, age_h=1.0)
         bad = w.row(rep, "chopin", plan_=p, valid=False)
-        fail1 = w.row(rep, "chopin", verdict="FAIL", plan_=p, needs={"acl": "FAIL"})
+        fail1 = w.row(rep, "chopin", verdict="FAIL", plan_=p, needs={"acl": "FAIL"}, age_h=2.0)
         other = w.row(rep, "chopin", plan_=p, inputs=dict(rep.res["chopin"].inputs, judge={"x": "sha256:00"}))
         unc = w.row(rep, "chopin", plan_=p, committed=False, dirty={"testvm/vm-run": "sha256:" + "0" * 64})
 
@@ -1346,6 +1346,8 @@ class Derived(unittest.TestCase):
         self.assertTrue(got and all(r["via"] == good["id"] and r["needs"] == {"seeded": "PASS"} for r in got))
         got = classes([fail1, good], [good["id"], fail1["id"]], final=good["id"])
         self.assertTrue(got and all(r["via"] == good["id"] for r in got))
+        late = w.row(rep, "chopin", verdict="FAIL", plan_=p, needs={"acl": "FAIL"})      # (another run's, since)
+        self.assertEqual(classes([good, late], [good["id"]]), [])
 
     def test_resume_derives_from_a_fresh_plan_only(self):
         w = self.w

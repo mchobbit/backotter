@@ -1,6 +1,6 @@
 """A small host's own failure of a layer one host of its class runs (gate/layers.json's
 one_per_class), over test_gate_class.py's world: it stands at any key until a run of that host's
-passes (plan.failed_since), and once the host's rerun has failed too, another host of the class
+passes (evidence.Evidence.standing), and once the host's rerun has failed too, another host of the class
 runs the layer beside it (plan.failed_again).  No host needed."""
 
 import os

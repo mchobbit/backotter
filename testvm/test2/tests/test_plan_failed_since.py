@@ -1,4 +1,4 @@
-"""plan.py's failed_since (script audit issue 7): a SticTest2 or HoltTest2 guest's own FAIL at a key
+"""evidence.py's open FAILs (script audit issue 7): a SticTest2 or HoltTest2 guest's own FAIL at a key
 that is neither today's nor its last PASS's still makes the cell itself run, so that no class PASS,
 carry or soft-stale answers it; over the synthetic world of tests/fixtures/p2/world.py.  No host."""
 
@@ -181,8 +181,10 @@ class FailedSince(unittest.TestCase):
                 self.assertEqual(pc.rule, rule)
                 self.assertEqual(self.beside(text, rows, p, cell, done, **kw)[0], [kind])
                 bad = self.w.row(pc, "chopin", verdict="FAIL", rule="fresh:names", plan_=p)
-                self.assertEqual(self.beside(text, rows + [bad], p, cell, done, **kw),
-                                 ([], [f"no {kind} row for {cell}: a run of its own failed since: {bad['id']}"]))
+                kinds, notes = self.beside(text, rows + [bad], p, cell, done, **kw)
+                self.assertEqual((kinds, notes[0]), ([], f"no {kind} row for {cell}: a run of its own failed since: {bad['id']}"))
+                # (a class's others get none either: it failed with their change)
+                self.assertEqual(notes[1:], [f"no class:B2 rows for 2 cells: {cell}: FAIL {bad['id']}"] if kind == "class" else [])
                 # one written all the same (by t2 before this rule, or another controller) answers nothing
                 late = self.w.row(pc, "chopin", kind=kind, rule=rule, via=done[0]["id"], plan_=p)
                 self.assertEqual((bad["key"], bad["t"] < late["t"]), (late["key"], True))
@@ -191,11 +193,15 @@ class FailedSince(unittest.TestCase):
                 good = self.w.row(pc, "chopin", plan_=p)
                 self.assertEqual(self.beside(text, rows + [bad, good], p, cell, done, **kw)[0], [kind])
                 self.assertEqual(st(self.w.plan(text, rows + done + [bad, late, good], **kw), cell), ("current", None))
-                # a run by hand's FAIL counts at its own key, and at no other
+                # a run by hand's FAIL counts at its own key alone, today's or the last PASS's
                 hand = self.w.row(pc, "chopin", verdict="FAIL", rule="test1", plan_=p)
                 self.assertEqual(self.beside(text, rows + [hand], p, cell, done, **kw)[0], [])
                 old = min((r for r in rows if r["cell"] == cell), key=lambda r: r["t"])
                 other = self.w.row(pc, "chopin", verdict="FAIL", rule="test1", inputs=old["inputs"], plan_=p)
+                self.assertEqual(self.beside(text, rows + [other], p, cell, done, **kw)[0], [])
+                self.assertEqual(st(self.w.plan(text, rows + [other], **kw), cell), ("due", "failed"))
+                inputs = dict(old["inputs"], host={"x": "another key"})
+                other = self.w.row(pc, "chopin", verdict="FAIL", rule="test1", inputs=inputs, plan_=p)
                 self.assertEqual(self.beside(text, rows + [other], p, cell, done, **kw)[0], [kind])
                 other = self.w.row(pc, "chopin", verdict="FAIL", inputs=old["inputs"], plan_=p)
                 self.assertEqual(self.beside(text, rows + [other], p, cell, done, **kw)[0], [])

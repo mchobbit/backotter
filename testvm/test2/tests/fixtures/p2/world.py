@@ -321,6 +321,11 @@ def holt_kind(g):
     return "linux"
 
 
+def panel_of(pc):
+    """The rustic panels' cells that carried cell PC waits for."""
+    return sorted({c for vo in pc.vouchers if vo.rule == "carry:rustic-panel" for c in vo.cells})
+
+
 class World:
     def __init__(self, tmp, like=None):
         """A world in TMP: made there, or a copy of the files of LIKE, a world nothing has changed

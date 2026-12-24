@@ -176,7 +176,9 @@ For each cell, in order (`t2lib/plan.py`):
 
 1. A name, family letter or `All` selects it (`fresh:names`, `fresh:family:X`,
    `fresh:variant:V`, `fresh:All`).
-2. Rows at its current key: the newest FAIL or FLAKY-FAIL makes it due (`failed`).
+2. Rows at its current key: the newest FAIL or FLAKY-FAIL makes it due (`failed`), on the
+   host whose inputs those are where the hosts' differ (`on HOST` in the reasons): a PASS
+   at another's key would answer nothing.
    Otherwise its newest PASS there stands, unless a file no spec names changed
    since (`changed:unmapped`; gate:selftest's key, which has every script
    for its unit tests, names none here), the plumbing changed (a canary is due,
@@ -185,16 +187,14 @@ For each cell, in order (`t2lib/plan.py`):
    is due, `canary:host`; the others are soft-stale).  Else it is current.
    A FAIL or FLAKY-FAIL at another key since its last PASS makes a stic or holt guest run itself
    too (`failed`), whatever changed since, until a run of its own passes: no class or carried
-   PASS answers it, at today's key either, and none is written for a cell that a run beside this
-   one failed (`run.failed_beside`).  (An older PASS of its own does at today's key of the host
-   that failed, of each one when several did: the change that failed there is gone again.  At
-   another host's key it doesn't: that host never had the change.)  Left out are a failure
-   that isn't valid and committed, one that waits to be classed (`to-class`), a known flake
-   with no other fault beside it
-   (`stic/flakes.json`) and a HoltTest1 or SticTest1 run by hand (`Planner.failed_since`,
-   since 2026-12-23).  The same holds for a small host's loops
-   (GateTest2, below).  The other families' and layers' cells look only at today's keys and the last
-   PASS's.
+   PASS answers it, at today's key either, and none is written over it.  (An older PASS of its
+   own does at today's key of the host that failed, of each one when several did: the change
+   that failed there is gone again.  At another host's key it doesn't: that host never had the
+   change.)  Left out are an uncommitted failure, one that waits to be classed (`to-class`), a
+   known flake with no other fault beside it (`stic/flakes.json`) and a HoltTest1 or SticTest1
+   run by hand (`plan.own_fail`, since 2026-12-23): those stand at their own key alone,
+   today's or the last PASS's.  The same holds for a small host's loops (GateTest2, below).
+   The other families' and layers' cells look only at today's keys and the last PASS's.
 3. No PASS ever: due (`new`, `holt:new` with every variant of a new guest; a PASS
    at its key from an uncommitted copy shows as `pass-uncommitted`).
 4. Changed since its last PASS: its family's rule selects it (below), or a
@@ -209,9 +209,15 @@ run from an uncommitted copy counts once the same diff is committed.
 judge-only change while `policy.judge_change` is `soft-stale`.  Every Linux check
 runs for itself (decision 1).  The non-Linux classes B2, B3 and B4 run their
 stalest eligible member (`class:B2`) when their members' changes are identical
-(the same inputs with the same new values) and their last need sets equal; the
-others are class-pending, and get a `class` row when it passes, or run themselves
-(`fanout:B2`) when it fails, in the next run when that one stopped before it could.
+(the same inputs with the same new values, gained or dropped by each) and the need sets of
+their PASSes before it equal; the others are class-pending, and get a `class` row when it
+passes, or run themselves (`fanout:B2`) when it fails, in the next run when that one stopped
+before it could.  No member runs for the others when one has already passed with the change,
+at its key of today (a held guest has none): beside a change of its own too, or in a run that
+stopped before its class rows.  A FAIL of any member's own that ran with the change sends
+the others to run themselves, whoever passed, and class rows that are written already fall
+(since 2026-12-24).  A check that must pass on one host (rule 2) runs in a drive.py round of its
+own there (`--hosts HOST`), after the others' round and under the same mark.
 
 **HoltTest2.** bko-holt keys as `code:CODE`, built or not.  A version-only holt
 change is carried, and so is one of comments and test code alone (`carry:same-code`,
@@ -229,7 +235,10 @@ current holt key) all 90 run (`holt:code`), as for any other code change (the st
 for M1's module map).  A new rustic-bko runs that platform's rustic panel and carries
 the rest, beside a change of bko-holt that is carried too; none of their rows is written until
 every guest of that platform's panel has passed with that rustic-bko, by the ledger: one that is
-held, left out or lost vouches for nothing.  A rescuer change runs its rescuer panel; a guest's new generation
+held, left out or lost vouches for nothing.  A panel guest that lacks that PASS is due
+(`holt:rustic`) on a host that has that rustic-bko, though it may be current with another host's; when
+no host has both, and on a platform without a panel in classes.json (linux-arm64), the
+cells are due themselves.  A rescuer change runs its rescuer panel; a guest's new generation
 runs it and its variants; a driver change runs that driver's guests; a judge change
 follows `policy.judge_change`.  A `+reformat-TYPE` cell (ht1.sh's `HT_VARIANT=reformat-TYPE`:
 `HT_REFORMAT=/=TYPE`, judged by `judge.py --reformat`) follows a code change as its guest's
@@ -506,13 +515,26 @@ lock or unfinished as above, and nothing of a run any of whose recorded PIDs sti
 runs or can't be checked (an ssh that fails is no answer).
 
 Derived rows come from the runner's last plan (after its re-plans), for cells this
-run didn't run.  A carried or class row goes to a host's key only when that host's
+run didn't run, by one rule (`t2lib/evidence.py`, since 2026-12-24; the planner asks it what is
+due): **a cell gets one only when, for every hard input that differs from its last PASS, the plan
+names what stands for it (`PlanCell.vouchers`), and all of that stands.**  That is a proof, that the
+planner read the new input to be the old one for this cell (`version-only`, `same-code`,
+`affected-v1`, `dfly-image`, `fingerprint`), or cells: the platform's rustic panel, gate:holt
+for golden plans that didn't change, the guest of its class that passed.  Such a cell stands when a
+run of its own passed with that very input (gate:holt, and a guest for its class, at its key of
+today; for an input that the cell gained or dropped, one that did so too), that PASS counts, or ran from
+the very copy that the row is written from, and it has no open FAIL, by rule 2 above; and none of
+the class has one that ran with the change.  Where that isn't so, no row is written: the cell
+that owes the PASS is due, or not runnable with its reason, and a note names it.  An input for which nothing
+is named makes the cell itself due.  The row's `rule` is the weakest of what stood for it, and `extra.evidence`
+says what stood for which input, by which rows; ImgTest2 takes a carried row for a binary only
+when each row behind it, down to a run's PASS that counts, either didn't change that binary or
+says `carry:version-only` of it.  Carried rows stay when a cell that vouched for them FAILs later (that
+cell is due), class rows don't.  A carried or class row goes to a host's key only when that host's
 change against the cell's last PASS is the change the plan judged, and none of its
 inputs is pending, img:unknown or missing; so a round not built yet derives nothing.
-A class row needs the representative's decisive row (final_row, else its last row):
-a valid PASS from a committed copy at its planned key.  No carried row is written
-after a failed fast gate or a stop-run, nor before the rustic panel or gate:holt it
-stands on has passed (HoltTest2, above).  The run's exit is 1 unless every due cell of
+A cell whose final verdict in this run isn't PASS stands for nothing.  No carried row is written
+after a failed fast gate or a stop-run.  The run's exit is 1 unless every due cell of
 the final plan has a valid PASS or a derived row.
 
 A runner gets `ctx.run`, a `RunState`: `run`, `word`, `family`, `mac_dir`,
@@ -798,4 +820,7 @@ platform's `+rescue` cell with the image's own bko-holt.  Where that can't be as
 built before `holt.rescue.images_from`, a platform with no such cell) the image runs, and the
 plan, its row (`refuse:bko-rescue` SKIP) and the report say `bko-rescue untested at its digest`,
 or that its PASS was with another bko-holt.
-Guest and img cells need a PASS at every reachable host's key.
+Guest and img cells need a PASS at every reachable host's key, and an image's owed panel runs on the
+hosts that have the image that was booted, where the hosts' differ.  A new image's storage pieces are
+compared with those of the last one whose panel passed or failed: after one that failed, its panel is
+owed whatever changed.

@@ -324,9 +324,18 @@ class PanelDecision(unittest.TestCase):
 
     def test_only_a_row_whose_panel_passed_is_the_reference(self):
         rows = [passrow(mf(kernel="old"), "2026-11-01T00:00:00Z"), passrow(mf(), "2026-11-09T00:00:00Z", result="owed"),
-                passrow(mf(), "2026-11-09T01:00:00Z", result="none"), passrow(mf(), "2026-11-09T02:00:00Z", result="fail"),
+                passrow(mf(), "2026-11-09T01:00:00Z", result="none"),
                 passrow(mf(), "2026-11-09T03:00:00Z", valid=False), passrow(mf(), "2026-11-09T04:00:00Z", cell="img:netbsd")]
         self.assertEqual(img.panel_decision("linux", mf(), rows, self.CFG)["why"], "kernel changed")
+
+    def test_a_panel_that_failed_makes_the_next_one_owed(self):
+        """Not that of an older image, which passed: a third image with those storage pieces has what broke since."""
+        rows = [passrow(mf(), "2026-11-01T00:00:00Z"), dict(passrow(mf(), "2026-11-09T02:00:00Z", result="fail", verdict="FAIL"), id="x")]
+        self.assertEqual(img.panel_decision("linux", mf(), rows[:1], self.CFG)["result"], "none")
+        d = img.panel_decision("linux", mf(), rows, self.CFG)
+        self.assertEqual((d["result"], d["why"]), ("owed", "the last panel failed: x"))
+        rows.append(passrow(mf(), "2026-11-10T00:00:00Z"))
+        self.assertEqual(img.panel_decision("linux", mf(), rows, self.CFG)["result"], "none")
 
     def test_a_row_from_a_dirty_copy_is_no_reference(self):
         d = img.panel_decision("linux", mf(), [dict(passrow(mf()), committed=False)], self.CFG)
@@ -1416,13 +1425,48 @@ class Flow(unittest.TestCase):
         got = {}
 
         def run_panel(self, cells):
-            got.update(self.panel_images)
+            got.update(self.panel_images, hosts=self.panel_hosts)
             return {c: "PASS" for c in cells}
         real = img.Runner.run_panel
         img.Runner.run_panel = run_panel
         self.addCleanup(lambda: setattr(img.Runner, "run_panel", real))
         self.go([PC("img:netbsd")], IO({1: passing()}, manifest()))
-        self.assertEqual(got, {"holt:netbsd11+img": "d" * 64})
+        self.assertEqual(got, {"holt:netbsd11+img": "d" * 64, "hosts": {"holt:netbsd11+img": ["chopin"]}})
+
+    def test_an_owed_panel_is_its_own_hosts(self):
+        """The hosts' images differ: the newest boot row is the other one's, and the panel may run on this one alone."""
+        class F(IO):
+            def sh(self, host, cmd, timeout=60, input=None):
+                rc, out, err = super().sh(host, cmd, timeout, input)
+                return rc, out.replace("d" * 64, "e" * 64) if " tool img pin " in cmd and host == "cinqcent" else out, err
+        got, keys_ = {}, {"chopin": "1" * 64, "cinqcent": "2" * 64}
+        panel = {"needed": True, "why": "no earlier panel", "cells": ["holt:netbsd11+img"]}
+
+        def boot(host, t, result):
+            r = dict(passrow(manifest(), t, cell="img:netbsd"), key=keys_[host], id=host, host=host, attempt=1,
+                     origin=f"img:t2i-{host}:netbsd:1", needs={"boot:bios:tools": "PASS"}, fails=[])
+            r["extra"]["panel"] = dict(panel, result=result)
+            return r
+
+        def run_panel(self, cells):
+            got.update(images=self.panel_images, hosts=self.panel_hosts)
+            return {c: "PASS" for c in cells}
+        real = img.Runner.run_panel
+        img.Runner.run_panel = run_panel
+        self.addCleanup(lambda: setattr(img.Runner, "run_panel", real))
+        for on, sha in (("chopin", "d"), ("cinqcent", "e")):
+            with self.subTest(on):
+                self.setUp()    # (a new run's dir)
+                other = next(h for h in keys_ if h != on)
+                pc = PC("img:netbsd", rule="img:panel-owed", keys_=keys_)
+                pc.placed = on
+                io, plan = F({}, manifest()), Plan([pc])
+                c = self.ctx(plan, [boot(on, "2026-11-09T01:00:00Z", "owed"), boot(other, "2026-11-09T02:00:00Z", "pass")])
+                self.rs.hosts = list(keys_)
+                self.rs.copy = {h: {"id": "c", "path": "/copy/c"} for h in keys_}
+                img.run(c, plan, io=io, sleep=lambda s: None, poll=0.01, pull=lambda: None)
+                self.assertEqual(got, {"images": {"holt:netbsd11+img": sha * 64}, "hosts": {"holt:netbsd11+img": [on]}})
+                self.assertEqual((io.rows[0]["extra"]["boot_row"], io.rows[0]["extra"]["panel"]["result"]), (on, "pass"))
 
     def test_the_panel_row_carries_the_boots_cost(self):
         io = IO({1: passing()}, manifest())
@@ -1476,6 +1520,7 @@ class PanelChild(unittest.TestCase):
 
         def make(w, c):
             got["after_universe"] = c.options.get("universe")
+            self.assertEqual(c.options["cell_hosts"], got["ctx"].options["cell_hosts"])
             got["after_facts"] = c.facts
             return Plan([])
 
@@ -1485,7 +1530,9 @@ class PanelChild(unittest.TestCase):
         runmod.lifecycle, planmod.known_names, planmod.make = lifecycle, lambda c: {}, make
         words.parse = lambda args, known: list(args)
         factsmod.probe_all = lambda hosts, want, **kw: {"chopin": {"ok": True, "fresh": 1}}
-        res = img.Runner(ctx, plan, io=IO({}, None), pull=None).run_panel(["holt:debian12+img", "holt:ubuntu24+img"])
+        runner = img.Runner(ctx, plan, io=IO({}, None), pull=None)
+        runner.panel_hosts = {"holt:debian12+img": ["chopin"], "holt:ubuntu24+img": ["chopin"]}
+        res = runner.run_panel(["holt:debian12+img", "holt:ubuntu24+img"])
         return got, res
 
     def test_bare_uses_the_universe(self):
@@ -1493,6 +1540,7 @@ class PanelChild(unittest.TestCase):
         self.assertEqual(got["word"], ["HoltTest2"])
         self.assertEqual(got["universe"], ["holt:debian12+img", "holt:ubuntu24+img"])
         self.assertEqual(got["after_universe"], got["universe"])
+        self.assertEqual(got["ctx"].options["cell_hosts"], {"holt:debian12+img": ["chopin"], "holt:ubuntu24+img": ["chopin"]})
         self.assertEqual((got["shared"].suffix, got["shared"].stamp), ("img", "20261110T0312-4f2a"))
         self.assertEqual(got["ctx"].facts, {"chopin": {"ok": True, "fresh": 1}})
         self.assertEqual(res, {"holt:debian12+img": None, "holt:ubuntu24+img": None})

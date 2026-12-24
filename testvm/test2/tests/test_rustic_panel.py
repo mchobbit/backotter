@@ -65,10 +65,11 @@ class Carried(unittest.TestCase):
         return {r["cell"] for r in out}, [n for n in notes if "panel" in n], done
 
     def linux(self, p):
-        return {c.cell for c in p.by_status("carried") if "holt:omarchy" in c.panel}
+        return {c.cell for c in p.by_status("carried") if "holt:omarchy" in world.panel_of(c)}
 
     def test_the_panel_covers_what_any_rule_carries(self):
-        for change, rule, says in ((None, "carry:rustic-panel", []),
+        """The row's name is its weakest evidence's, and extra.evidence says what stood for each binary."""
+        for change, rule, says in ((None, None, []),
                                    (self.comment, "carry:same-code", [f"holt: comments and test code only ({EXEC})"]),
                                    (self.bump, "carry:version-only", [f"holt version lines only ({', '.join(sorted(VERSIONS))})"])):
             with self.subTest(rule):
@@ -76,12 +77,15 @@ class Carried(unittest.TestCase):
                     change()
                 p = self.plan()
                 pc = p.cell(CELL)
-                self.assertEqual((pc.status, pc.rule, pc.reasons), ("carried", rule, says + [WHY]))
+                self.assertEqual((pc.status, pc.rule, pc.reasons), ("carried", "carry:rustic-panel", says + [WHY]))
+                self.assertEqual([vo.rule for vo in pc.vouchers], [rule] * bool(rule) + ["carry:rustic-panel"])
                 carried, linux = {c.cell for c in p.by_status("carried")}, self.linux(p)
                 panel = {c.cell for c in p.due() if c.rule == "holt:rustic"}
-                got, notes, _ = self.end(p, fails=("holt:omarchy",))
+                got, notes, done = self.end(p, fails=("holt:omarchy",))
+                bad = next(r for r in done if r["cell"] == "holt:omarchy")
                 self.assertEqual((got, notes), (carried - linux, [
-                    f"no rows for {len(linux)} cells carried past a new rustic-bko: the panel didn't pass (holt:omarchy)"]))
+                    f"no rows for {len(linux)} cells carried past a new rustic-bko: the panel didn't pass "
+                    f"(holt:omarchy: FAIL {bad['id']})"]))
                 got, notes, _ = self.end(p, fails=panel)
                 self.assertEqual((got, len(notes)), (set(), 1))
                 self.assertEqual(self.end(p)[:2], (carried, []))
@@ -90,7 +94,7 @@ class Carried(unittest.TestCase):
     def test_with_the_rustic_bko_of_the_last_pass_no_panel_is_asked(self):
         self.comment()
         p = self.w.plan(HOLT, self.rows)
-        self.assertEqual((p.due(), p.cell(CELL).panel), ([], []))
+        self.assertEqual((p.due(), world.panel_of(p.cell(CELL))), ([], []))
         ctx = self.w.ctx(self.rows)
         out = run.derived_rows(p, RUN, self.w.word("HoltTest2", ctx), ctx, rows=self.rows)
         self.assertIn(CELL, {r["cell"] for r in out})
@@ -115,9 +119,9 @@ class Carried(unittest.TestCase):
         self.comment()
         p = self.plan()
         saved = run.plan_from_json(json.loads(json.dumps(p.to_json())), p.word)
-        self.assertEqual(saved.cell(CELL).panel, [])
+        self.assertEqual(saved.cell(CELL).vouchers, [])
         saved = run.adopt_inputs(saved, self.plan())
-        self.assertEqual(saved.cell(CELL).panel, p.cell(CELL).panel)
+        self.assertEqual(world.panel_of(saved.cell(CELL)), world.panel_of(p.cell(CELL)))
         self.assertEqual(self.end(p, fails=("holt:omarchy",))[0] & self.linux(p), set())
         ctx = self.w.ctx(self.rows, facts=self.new)
         self.assertEqual(run.derived_rows(saved, RUN, self.w.word("HoltTest2", ctx), ctx, {"cells": []}, self.rows), [])

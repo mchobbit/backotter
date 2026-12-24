@@ -84,7 +84,7 @@ class Panel(Case):
 
     def waiting(self, p, *panel):
         """The carried cells of P that wait for one of PANEL, and the others."""
-        c = {c.cell: set(c.panel) for c in p.by_status("carried")}
+        c = {c.cell: set(world.panel_of(c)) for c in p.by_status("carried")}
         w = {n for n, x in c.items() if x & {"holt:" + g for g in panel}}
         self.assertTrue(w and set(c) - w)
         return w, set(c) - w
@@ -103,7 +103,7 @@ class Panel(Case):
                 self.assertEqual(made[0].cell("holt:" + g).status, "not-runnable")
                 out, notes, _ = self.end(made, due(made[0]))
                 self.withheld(made, [g], notes, out)
-                self.assertIn(f"the panel didn't pass (holt:{g} not-runnable)", notes[0])
+                self.assertIn(f"the panel didn't pass (holt:{g}: no PASS that counts with it, not-runnable)", notes[0])
 
     def test_nothing_due_with_its_guests_held(self):
         """The rest of the panel passed in an earlier run; now nothing is due, and no runner runs."""
@@ -120,7 +120,7 @@ class Panel(Case):
         for f in ("holt/Cargo.toml", "holt/Cargo.lock"):
             W.edit(f, W.read(f).replace("0.2.4", "0.2.5"), commit=True)
         made = self.new(holds={"freebsd15": "broken"})
-        self.assertEqual(st(made[0], "holt:freebsd14"), ("carried", "carry:version-only"))
+        self.assertEqual(st(made[0], "holt:freebsd14"), ("carried", "carry:rustic-panel"))
         out, _, done = self.end(made, due(made[0]))
         pl = plan.Planner(words.Word("img", "ImgTest2"), W.ctx(R_HOLT + done + out, facts=made[1].facts))
 
@@ -147,7 +147,7 @@ class Panel(Case):
         made = self.new()
         out, notes, _ = self.end(made, due(made[0], omnios60="FAIL"))
         self.withheld(made, ["omnios60"], notes, out)
-        self.assertIn("the panel didn't pass (holt:omnios60)", notes[0])
+        self.assertIn("the panel didn't pass (holt:omnios60: FAIL ", notes[0])
         # (no cell but the panel's own waits for haiku6)
         out, _, _ = self.end(made, due(made[0], haiku6="FAIL"))
         self.assertEqual({r["cell"] for r in out}, {c.cell for c in made[0].by_status("carried")})
@@ -161,13 +161,13 @@ class Panel(Case):
         self.withheld(made, ["freebsd15"], notes, out)
 
     def test_hosts(self):
-        """--hosts: a panel PASS counts for the hosts that have its rustic-bko, whatever hosts the word named."""
+        """--hosts: a panel's cell runs on a host that has the rustic-bko of the cells it stands for."""
         fa = W.facts(rustic_tag="bko2")
         fa["cinqcent"]["sets"]["bko-bin"] = W.binset("bko3", W.forks["c0"])
-        made = self.new(facts=fa)
-        out, notes, _ = self.end(made, due(made[0]), host="cinqcent")     # (the plan judged the change by chopin's)
-        self.assertEqual({r["cell"] for r in out} & self.waiting(made[0], "omarchy", "freebsd15")[0], set())
-        out, _, _ = self.end(made, due(made[0]), host="chopin")
+        made = self.new(facts=fa)       # (the plan judged the change by chopin's)
+        for g in ("omarchy", "freebsd15"):
+            self.assertEqual((list(made[0].cell("holt:" + g).keys), made[0].cell("holt:" + g).host), (["chopin"], "chopin"))
+        out, _, _ = self.end(made, due(made[0]), host="cinqcent")
         self.assertEqual({r["cell"] for r in out}, {c.cell for c in made[0].by_status("carried")})
         for r in out:
             self.assertEqual(r["key"], made[0].cell(r["cell"]).keys["chopin"])
@@ -237,7 +237,8 @@ class GoldenPlans(Case):
         self.bless()
         p, c, got, notes = self.carried([])
         self.assertEqual(got & c, set())
-        self.assertIn(f"no rows for {len(c)} cells carried by their golden plans: gate:holt hasn't passed at this bko-holt", notes)
+        self.assertIn(f"no rows for {len(c)} cells carried by their golden plans: gate:holt hasn't passed at this bko-holt "
+                      "(t2 GateTest2 holt): gate:holt: no PASS that counts with it", notes)
         p, c, got, notes = self.carried([self.gate("PASS")])
         self.assertEqual((got & c, notes), (c, []))
 
@@ -322,18 +323,20 @@ class Classes(Case):
         _, _, done = self.classed(made, {B2[0]: "FAIL"}, stops=[HARNESS_STOP])
         made = self.make(done)
         self.assertEqual([st(made[0], c) for c in B2], [("due", "failed")] + [("due", "fanout:B2")] * 3)
-        self.assertEqual(made[0].cell(B2[1]).reasons[-1], f"B2's {B2[0]} FAILed with this change: {done[0]['id']}")
+        self.assertEqual(made[0].cell(B2[1]).reasons[-1], f"{B2[0]} FAILed with this change: {done[0]['id']}")
         self.assertEqual(self.classed(made, due(made[0], freebsd15="FAIL"))[0], set())
         # with the change that failed changed again, one stands for the others; the one that failed runs itself
         W.edit("testvm/stictest1/freebsd15/extra.sh", "# shared, and repaired\n", commit=True)
         made = self.make(done)
         self.assertEqual([st(made[0], c) for c in B2],
                          [("due", "failed"), ("due", "class:B2"), ("class-pending", "class:B2"), ("class-pending", "class:B2")])
-        # with that one's own PASS since, nothing is held against the change
+        # with that one's own PASS since, nothing is held against the change, and that PASS stands for the others
         W.edit("testvm/stictest1/freebsd15/extra.sh", "# shared, changed\n", commit=True)
         p = self.make(done)[0]
         good = W.row(p.cell(B2[0]), "chopin", plan_=p)
-        self.assertEqual(st(self.make(done + [good])[0], B2[1]), ("due", "class:B2"))
+        made = self.make(done + [good])
+        self.assertEqual([st(made[0], c) for c in B2], [("current", None)] + [("class-pending", "class:B2")] * 3)
+        self.assertEqual(self.classed(made, None)[0], set(B2[1:]))
 
 
 if __name__ == "__main__":

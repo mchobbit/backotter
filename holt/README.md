@@ -398,7 +398,9 @@ hand, then `--only boot`.
   the only copy, on the source's own disk, unless `--accept-empty` names it
   (`src/covered.rs`, `src/load/covered.rs`).  Of two mounts at one place
   each has `covered_by`: null for the one that was seen, `seen` `all` for a
-  hidden one that loses nothing.  Where the backup is the system's own
+  hidden one that loses nothing.  Of a dump older than that (2026-12-24)
+  `load` takes the later one to have been on top, and says so ("as far as
+  this older dump shows").  Where the backup is the system's own
   partitions (KDE Linux, Tiny Hat, Puppy, EasyOS, Ubuntu Core, ZimaOS,
   SteamOS), `dump` refuses (exit 3) when another disk is mounted over one of
   them: the backup would have that disk's files as the system's.  An fstab

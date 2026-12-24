@@ -75,6 +75,16 @@ fn root(e: &Value) -> &str {
     e.get_str("root").unwrap_or("/")
 }
 
+/// What a text says beside what hid a mount, or that something did, where that
+/// is GUESSED: an older dump doesn't record it, but has its mounts in order.
+pub(super) fn as_shown(guessed: bool) -> &'static str {
+    if guessed {
+        " (as far as this older dump shows)"
+    } else {
+        ""
+    }
+}
+
 impl Builder<'_> {
     /// What hid the mount at AT of the filesystem on DEVICE (of a btrfs, its
     /// subvolume SUBVOL); None too where that was mounted there once more, on
@@ -305,7 +315,8 @@ impl Builder<'_> {
         let hidden = groups.iter().enumerate().map(|(i, g)| {
             let what = named(g).map_or("it".into(), |sv| format!("its subvolume {sv}"));
             let was = if i == 0 {
-                format!("{what} was hidden when the dump was made")
+                let older = as_shown(self.hidden.guessed);
+                format!("{what} was hidden when the dump was made{older}")
             } else {
                 format!("so was {what}")
             };
@@ -451,9 +462,10 @@ impl Builder<'_> {
             Some(_) => "if it holds data, back it up another way".to_string(),
         };
         let text = format!(
-            "{shown}: WARNING: {what} {}: it was mounted {}, when the dump was made, so no backup of files has {them}, and whatever the target holds there is erased{then}; {ways} before restoring onto that disk",
+            "{shown}: WARNING: {what} {}: it was mounted {}, when the dump was made{}, so no backup of files has {them}, and whatever the target holds there is erased{then}; {ways} before restoring onto that disk",
             self.comes(e, part, !gets.is_empty()),
-            self.hidden_places(at)
+            self.hidden_places(at),
+            as_shown(self.hidden.guessed)
         );
         self.covered_coded(e, "covered", text)
     }
@@ -648,8 +660,9 @@ impl Builder<'_> {
         let (shown, what) = self.subject(e);
         let with = tops.values().any(|c| self.mounts_it(c, e));
         let text = format!(
-            "{shown}: WARNING: {what} {}, and whatever the target holds there is erased: it was mounted {over}at {from} when the dump was made, so the backup has its files under {path}, but the restore {goes}; {ways}",
-            self.comes(e, !inner.is_empty(), with)
+            "{shown}: WARNING: {what} {}, and whatever the target holds there is erased: it was mounted {over}at {from} when the dump was made{}, so the backup has its files under {path}, but the restore {goes}; {ways}",
+            self.comes(e, !inner.is_empty(), with),
+            as_shown(self.hidden.guessed && !hid.is_empty())
         );
         Some(self.covered_coded(e, "covering", text))
     }

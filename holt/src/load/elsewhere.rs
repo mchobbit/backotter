@@ -617,11 +617,7 @@ impl Builder<'_> {
     ) -> String {
         let at = target(&m.entry);
         let what = self.named(&m.entry);
-        let older = if m.guessed {
-            " (as far as this older dump shows)"
-        } else {
-            ""
-        };
+        let older = super::covered::as_shown(m.guessed);
         let by = m.by.as_ref().map(|c| {
             let over = trim(&c.target);
             let over = if over == at { "it" } else { over };

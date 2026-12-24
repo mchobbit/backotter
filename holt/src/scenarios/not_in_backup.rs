@@ -2742,6 +2742,15 @@ fn unrecorded(v: &Value) -> Value {
     v
 }
 
+/// What load adds to a text that goes by the order of such a dump's mounts.
+const AS_SHOWN: &str = " (as far as this older dump shows)";
+
+/// TEXT, of what hid a mount or was hidden, as load has it from such a dump.
+fn as_older(text: &str) -> String {
+    let made = "when the dump was made";
+    text.replacen(made, &format!("{made}{AS_SHOWN}"), 1)
+}
+
 /// V without a word on what is hidden in it, or on what hides it: load's
 /// plan, with none of its notes on that.
 fn unmentioned(v: &Value) -> Value {
@@ -3129,9 +3138,10 @@ fn what_hides_a_data_disk_decides_what_goes_onto_it() {
         let notes: Vec<String> = hidden_notes(&b).into_iter().map(|n| n.text).collect();
         assert_eq!(notes, [says], "{fstab}{on}");
         // An older dump lists neither a memory filesystem nor an automount;
-        // of the others load tells the same.
+        // of the others load tells the same, by their order.
         let was = planned(&unrecorded(&v));
         assert!(same_plan(&b, &was), "{on}");
+        let notes = notes.iter().map(|n| as_older(n));
         let told = hidden_notes(&was).into_iter().map(|n| n.text).eq(notes);
         assert_eq!(told, on != tmpfs && on != autofs, "{on}: {:?}", was.notes);
     }
@@ -3775,6 +3785,26 @@ fn one_hidden_and_read_elsewhere_has_its_own_files_back() {
     }
 }
 
+/// Where one was hidden below another such, that one's own files have the
+/// directory: none is made on what is below both.
+#[test]
+fn a_hidden_place_on_another_hidden_disk_is_in_its_files() {
+    let t = two_disks();
+    data_disk(&t, "sdm", (8, 192), &mbr_disk(&ext4(0x55, "third")));
+    let fstab = fstab_line(0x33, "/srv") + &fstab_line(0x55, "/srv/data");
+    let mounts = format!(
+        "{OLD}24 23 8:193 / /srv/data rw - ext4 /dev/sdm1 rw\n25 23 8:177 / /srv rw - ext4 /dev/sdl1 rw\n{}27 22 8:193 / /mnt/x rw - ext4 /dev/sdm1 rw\n",
+        old_at("/", "/mnt/old").replace("25 22", "26 22")
+    );
+    let b = planned(&hidden_dump(&t, &fstab, &mounts, &[]));
+    let shown = ["sds1 /srv", "sdr1 /mnt/old", "sdt1 /mnt/x"];
+    assert_eq!(places(&b)[1..], shown, "{:?}", b.notes);
+    assert_eq!(moved_notes(&b).len(), 2, "{:?}", b.notes);
+    let made = commands(&b);
+    let made: Vec<&String> = made.iter().filter(|c| c.starts_with(PLACE)).collect();
+    assert!(made.is_empty(), "{made:?}");
+}
+
 /// What isn't a disk of the dump may hide it as well.  A memory filesystem's
 /// files, and a second copy of what another place has, go back nowhere: the
 /// restored system mounts the disk there, as fstab has it, and nothing of a disk
@@ -4095,10 +4125,7 @@ fn an_older_dump_tells_one_read_elsewhere_by_order_and_size() {
     let back = |at: &str, over: &str| {
         let by = format!("/dev/sdl1 (ext4 \"new\") mounted over {over}");
         let says = back_at("/mnt/old", SDK1, at, &by, "goes back onto sdl1");
-        says.replace(
-            " was dumped,",
-            " was dumped (as far as this older dump shows),",
-        )
+        says.replace(" was dumped,", &format!(" was dumped{AS_SHOWN},"))
     };
     let line = |at: &str| fstab_line(0x33, at);
     for (fstab, mounts, sizes, says) in [
@@ -4147,10 +4174,7 @@ fn an_older_dump_tells_one_read_elsewhere_by_order_and_size() {
         "is left out of the restore",
     );
     assert_eq!(moved_notes(&planned(&v)), std::slice::from_ref(&says));
-    let older_says = says.replace(
-        ", with a tmpfs mounted over it",
-        " (as far as this older dump shows)",
-    );
+    let older_says = says.replace(", with a tmpfs mounted over it", AS_SHOWN);
     assert_eq!(moved_notes(&b), [older_says]);
     let b = planned(&older(&v, &[]));
     assert_eq!(places(&b)[1..], ["sdt1 /srv"]);
@@ -4381,7 +4405,8 @@ fn mounts_without_device_numbers_go_by_their_devices() {
         let as_ever = told(&v);
         let v = numberless(&v, all);
         assert_eq!(told(&v), as_ever, "{fstab}{mounts}");
-        assert_eq!(told(&unrecorded(&v)), as_ever, "{fstab}{mounts}");
+        let by_order: Vec<String> = as_ever.iter().map(|n| as_older(n)).collect();
+        assert_eq!(told(&unrecorded(&v)), by_order, "{fstab}{mounts}");
     }
 }
 
@@ -5411,25 +5436,45 @@ fn an_extra_partition_is_refused_for_what_it_is() {
 }
 
 /// A dump made before it recorded what hides a mount: of two filesystems at
-/// one place load tells it by their order, with the same words.  One below a
-/// covered directory it can't tell.
+/// one place load tells it by their order, with the same words, and says that
+/// it does, in its notes and in the refusal in place.  Of what no order tells
+/// it doesn't say so: what the dump has at a place where nothing else was, but
+/// fstab has another.  One below a covered directory it can't tell.
 #[test]
 fn an_older_dump_with_two_at_one_place_is_told_the_same() {
     let t = two_disks();
+    let disks = [("sda", "vdc"), ("sdk", "vdd"), ("sdl", "vde")];
+    let (on, args) = (itself(&t, &disks), in_place(&disks));
+    let both = format!("{OLD}{NEW}");
+    let as_older = |all: Vec<String>| -> Vec<String> { all.iter().map(|t| as_older(t)).collect() };
     for fstab in [
         String::new(),
         fstab_line(0x33, "/srv"),
         fstab_line(0x44, "/srv"),
     ] {
-        let v = hidden_dump(&t, &fstab, &format!("{OLD}{NEW}"), &[]);
-        let (b, was) = (planned(&v), planned(&unrecorded(&v)));
+        let v = hidden_dump(&t, &fstab, &both, &[]);
+        let older = unrecorded(&v);
+        let (b, was) = (planned(&v), planned(&older));
         assert!(same_plan(&b, &was), "{fstab}");
         assert!(!hidden_notes(&was).is_empty(), "{fstab}");
-        assert_eq!(b.notes, was.notes, "{fstab}");
+        assert_eq!(as_older(b.notes), was.notes, "{fstab}");
+        let refused = |v: &Value| -> Vec<String> {
+            let all = only_copies(v, &on, &args, &[]).into_iter();
+            all.map(|p| p.text).collect()
+        };
+        assert_eq!(as_older(refused(&v)), refused(&older), "{fstab}");
+        assert_eq!(refused(&older).len(), 1, "{fstab}");
     }
     let v = hidden_dump(&t, "", BELOW, &[]);
     let (b, was) = (planned(&v), planned(&unrecorded(&v)));
     assert!(same_plan(&b, &was) && hidden_notes(&was).is_empty());
+    let beside = format!("{both}27 22 8:193 / /mnt/x rw - ext4 /dev/sdm1 rw\n");
+    data_disk(&t, "sdm", (8, 192), &mbr_disk(&ext4(0x55, "third")));
+    let v = hidden_dump(&t, &fstab_line(0x33, "/mnt/x"), &beside, &[]);
+    let n = hidden_notes(&planned(&unrecorded(&v)));
+    assert_eq!(whats(&n), [("covered", "sdk1"), ("covering", "sdm1")]);
+    let told = |n: &Note| n.text.contains(AS_SHOWN);
+    assert_eq!([&n[0], &n[1]].map(told), [true, false], "{n:?}");
 }
 
 /// Nothing is said of a hidden mount that nothing is lost of: of what isn't

@@ -1942,7 +1942,7 @@ pub(crate) mod tests {
         let v = freebsd::drop_pools(zfs.clone(), &["lane".to_string()]);
         assert_eq!(
             v.compact(),
-            r#"{"pools_from_labels":[{"name":"zroot"}],"zpool_cache":{"zroot":{},"laneX":{}},"tools":{"imported_pools":[{"name":"zroot"}],"datasets":[{"name":"zroot/ROOT"},{"name":"laneX/a"}]}}"#
+            r#"{"pools_from_labels":[{"name":"zroot"},{"name":"lane"}],"zpool_cache":{"zroot":{},"laneX":{}},"tools":{"imported_pools":[{"name":"zroot"}],"datasets":[{"name":"zroot/ROOT"},{"name":"laneX/a"}]}}"#
         );
         assert_eq!(freebsd::drop_pools(zfs.clone(), &[]), zfs);
     }
@@ -2029,6 +2029,24 @@ pub(crate) mod tests {
         assert_eq!(mounts, ["/", "/boot/efi", "/usr/home"]);
         assert_eq!((labels.len(), tools), (1, (1, 3)));
         assert!(warned.len() == 1 && warned[0].contains("a disk left out has the labels of a pool zroot"), "{warned:?}");
+    }
+
+    /// Neither pool of that name is imported: the one inside GELI on the disk
+    /// that stays is in the dump, which says that load refuses it, as with
+    /// the other disk's pool gone or of another name.
+    #[test]
+    fn a_pool_not_imported_on_geli_is_said_beside_a_left_out_namesake() {
+        let (t, r) = two_zroots();
+        let r = r
+            .with("mount -p", "/dev/gpt/efiboot0\t/boot/efi\tmsdosfs\trw\t2 2\n")
+            .with("zpool list -H -o name", "")
+            .with("zpool status -P", "no pools available\n");
+        let (_, labels, tools, warned) = zroot_kept(&t, r);
+        assert_eq!((labels, tools), (vec!["vtbd0p3.eli".to_string()], (0, 0)));
+        assert!(
+            warned.len() == 1 && warned[0].contains("the labels on vtbd0p3.eli have the pool zroot in use, but it isn't imported here"),
+            "{warned:?}"
+        );
     }
 
     /// The pool of that name is the left-out disk's: left out as before, with

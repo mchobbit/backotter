@@ -573,8 +573,9 @@ pub(crate) fn in_pools(name: &str, pools: &[String]) -> bool {
 }
 
 /// The zfs section without the pools in `pools` (--only-disk's, of the
-/// disks left out): their label pools, zpool.cache entries, imported pools
-/// and datasets.  (`zfs_section`, given them, says nothing of them either.)
+/// disks left out): their zpool.cache entries, imported pools and datasets.
+/// (`zfs_section`, given them, says nothing of them either.)  Its label
+/// pools are the chosen disks' own, also one with such a name inside GELI.
 pub fn drop_pools(mut zfs: Value, pools: &[String]) -> Value {
     if pools.is_empty() {
         return zfs;
@@ -589,7 +590,6 @@ pub fn drop_pools(mut zfs: Value, pools: &[String]) -> Value {
     };
     for (k, v) in o.iter_mut() {
         match (k.as_str(), v) {
-            ("pools_from_labels", Value::Arr(a)) => a.retain(|p| !named(p)),
             ("zpool_cache", Value::Obj(c)) => c.retain(|(n, _)| !in_pools(n, pools)),
             ("tools", Value::Obj(t)) => {
                 for (k, v) in t.iter_mut() {

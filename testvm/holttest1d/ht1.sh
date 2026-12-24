@@ -1608,10 +1608,9 @@ lvmid_check() {  # the restored guest's: every embedded lvmid is /boot/grub's LV
     record_whole "GRUB's embedded lvmid" 'GRUBLV .+' restored-lvmid.txt || return 0
     local want got bad
     if ! grep -q '^EMBED ' "$R/logs/restored-lvmid.txt"; then
-        # (Neither has one: /boot/grub is on no LV, or GRUB finds it another way.  BackShot2 may have
-        # taken /boot/grub off its LV.)
+        # (Neither has one: /boot/grub is on no LV, or GRUB finds it another way.)
         got=$(awk '/^EMBED / {print $2}' "$R/logs/source-lvmid.txt" | sort -u | tr '\n' ' ')
-        [[ -z $got ]] || grep -qx 'GRUBLV -' "$R/logs/restored-lvmid.txt" ||
+        [[ -z $got ]] ||
             bad "GRUB's embedded lvmid: the source has one in $got, the restored system in no EFI binary on a mounted ESP (logs/source-lvmid.txt, restored-lvmid.txt)"
         return 0
     fi

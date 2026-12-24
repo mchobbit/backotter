@@ -265,12 +265,12 @@ class Records(Tmp):
     def test_lvmid_nothing_to_check(self):
         self.assertEqual(self.lvmid("GRUBLV -\n", "GRUBLV -\n"), [])
         self.assertEqual(self.lvmid(f"{self.LV}\n", f"{self.LV}\n"), [])
-        # (BackShot2 may take /boot/grub off its LV.)
-        self.assertEqual(self.lvmid(f"{self.A}\n{self.LV}\n", "GRUBLV -\n"), [])
 
     def test_lvmid_lost(self):
-        out = self.lvmid(f"{self.A}\n{self.B}\n{self.LV}\n", f"{self.LV}\n")
-        self.assertRegex("\n".join(out), r"\AFAIL GRUB's embedded lvmid: the source has one in /efi/EFI/BOOT/BOOTX64.EFI /efi/EFI/gentoo/grubx64.efi , [^\n]*\Z")
+        # (Also where the restored system finds /boot/grub on no LV, or its lvs says nothing.)
+        for restored in (f"{self.LV}\n", "GRUBLV -\n"):
+            out = self.lvmid(f"{self.A}\n{self.B}\n{self.LV}\n", restored)
+            self.assertRegex("\n".join(out), r"\AFAIL GRUB's embedded lvmid: the source has one in /efi/EFI/BOOT/BOOTX64.EFI /efi/EFI/gentoo/grubx64.efi , [^\n]*\Z")
 
     def test_lvmid_a_record_that_is_not_whole(self):
         whole = f"{self.A}\n{self.LV}\n"

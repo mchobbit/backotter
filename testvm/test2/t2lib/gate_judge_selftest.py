@@ -28,8 +28,9 @@ KNOWN = {"": re.compile(r"\bOG2_\w+=1|refreshes now|has no /run fallback|an aarc
 
 
 def lines_of(text):
-    """The unit tests' record (T2_SELFTEST_TESTS): t2's unit_tests writes how many files there are, its
-    UNIT_RUNNER a line at the start and one at the end of each file's process.  A torn line is left out."""
+    """The unit tests' record (T2_SELFTEST_TESTS): t2's unit_tests writes how many files there are and
+    each file's exit, its UNIT_RUNNER a line at the start of each file's process and one with its results
+    at the end, which a process that dies doesn't write.  A torn line is left out."""
     out = []
     for line in (text or "").splitlines():
         try:
@@ -43,25 +44,31 @@ def lines_of(text):
 
 def records(text):
     """The record's results: a line per test file's process that came to its end."""
-    return [r for r in lines_of(text) if "started" not in r and "files" not in r]
+    return [r for r in lines_of(text) if not {"started", "files", "exit"} & set(r)]
 
 
 def cut_off(text, now):
     """What a self-test that ended at NOW, its limit, hadn't done, by its record: the test files with
-    no result, the longest first.  (One that hangs is the first; on a slow machine they are young.)"""
-    of, begun, ended = "?", {}, set()
+    no result, the longest first.  (One that hangs is the first; on a slow machine they are young.)
+    One whose process died is done, and named for that."""
+    of, begun, ended, exits = "?", {}, set(), {}
     for r in lines_of(text):
         k = (r.get("dir"), r.get("file"), r.get("mode"))
         if "files" in r:
             of = r["files"]
         elif "started" in r:
             begun[k] = r["started"]
+        elif "exit" in r:
+            exits[k] = r["exit"]
         else:
             ended.add(k)
-    left = [f"{f}{' (alone)' if m == 'alone' else ''} ({now - t:.0f} s)"
-            for t, f, m in sorted((t, k[1], k[2]) for k, t in begun.items() if k not in ended)]
+    name = lambda k: f"{k[1]}{' (alone)' if k[2] == 'alone' else ''}"
+    died = [f"{name(k)} (exit {rc})" for k, rc in exits.items() if k not in ended]
+    ended |= set(exits)
+    left = [f"{name(k)} ({now - t:.0f} s)" for k, t in sorted(begun.items(), key=lambda x: (x[1], x[0][1:])) if k not in ended]
     return f"{len(ended)} of {of} test files done; " + (
-        "no result yet from " + ", ".join(left) if left else "the steps after them weren't" if len(ended) == of else "none was running")
+        "no result yet from " + ", ".join(left) if left else "the steps after them weren't" if len(ended) == of else "none was running") + (
+        "; died: " + ", ".join(died) if died else "")
 
 
 def failed_tests(recs):

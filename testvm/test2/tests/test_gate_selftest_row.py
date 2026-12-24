@@ -94,7 +94,8 @@ class Record(unittest.TestCase):
         to = os.path.join(d, "tests.jsonl")
         cls.res = t2.unit_tests(sys.executable, dict(os.environ, T2_SELFTEST_TESTS=to), tests=d, jobs=2, serial=("test_ok.T.test_d",))
         with open(to, encoding="utf-8") as f:
-            cls.recs = sj.records(f.read())
+            cls.text = f.read()
+        cls.recs = sj.records(cls.text)
 
     def test_a_line_per_file_that_told_its_results(self):
         self.assertEqual([(n, rc) for n, rc, _, _ in self.res],
@@ -103,6 +104,7 @@ class Record(unittest.TestCase):
         self.assertEqual((len(self.recs), sorted(by)), (4, [("test_bad.py", "pool"), ("test_gone.py", "pool"), ("test_ok.py", "alone"), ("test_ok.py", "pool")]))
         self.assertEqual((by["test_ok.py", "pool"]["run"], by["test_ok.py", "pool"]["skipped"]), (3, {"needs flock and bash 4": 1, "no zstd": 1}))
         self.assertEqual(by["test_ok.py", "alone"]["skipped"], {"no zstd": 1})
+        self.assertEqual(sj.cut_off(self.text, 0), "5 of 5 test files done; the steps after them weren't; died: test_dies.py (exit 9)")
 
     def test_the_failures_by_name(self):
         self.assertEqual(sorted(sj.failed_tests(self.recs)), [
@@ -131,9 +133,13 @@ class T(unittest.TestCase):
 
     OK = "import unittest\nclass T(unittest.TestCase):\n    def test_a(self):\n        pass\n"
 
-    def cut_off(self, files, want, last=""):
+    # drive.py --self-test, the first step after the unit tests
+    STEP = {"holt/tests/corpus/x.json": "", "testvm/stictest1/drive.py": "import os, signal\nos.killpg(0, signal.SIGTERM)\n"}
+
+    def cut_off(self, files, want, last="", more=()):
         """t2's own self-test over FILES (one file at a time, the biggest first), stopped in one of them,
-        under gate.run_selftest: the row and the log tell WANT where they say that it timed out."""
+        under gate.run_selftest: the row and the log tell WANT where they say that it timed out.  MORE: the
+        row's other fails."""
         top = tempfile.mkdtemp(prefix="t2-selftest-cut-")
         self.addCleanup(shutil.rmtree, top, True)
         t2_ = (f"import os, sys\nsys.path[:0] = [{HERE!r}]\nimport test_selftest\nt2 = test_selftest.t2\n"
@@ -156,7 +162,7 @@ class T(unittest.TestCase):
         env, _ = tg.env_with(IO(), [CELL])
         env.checkout = top
         o = gate.run_selftest(env, 1)
-        self.assertEqual((limits, o.verdict, len(o.fails)), ([gate.SELFTEST_S], "FAIL", 1), o.fails)
+        self.assertEqual((limits, o.verdict, o.fails[1:]), ([gate.SELFTEST_S], "FAIL", list(more)))
         self.assertRegex(o.fails[0], rf"^t2-self-test: exit 124: timed out after {gate.SELFTEST_S} s; {want}{last}$")
         with open(os.path.join(o.logs[len("mac:"):], "t2-self-test.log"), encoding="utf-8") as f:
             log = f.read()
@@ -169,10 +175,18 @@ class T(unittest.TestCase):
 
     def test_in_the_steps_after_the_unit_tests(self):
         """t2 has said by then that the unit tests are OK: the row doesn't read as if all went well."""
-        log = self.cut_off({"tests/test_1.py": self.OK, "tests/test_2.py": self.OK, "holt/tests/corpus/x.json": "",
-                            "testvm/stictest1/drive.py": "import os, signal\nos.killpg(0, signal.SIGTERM)\n"},
+        log = self.cut_off({"tests/test_1.py": self.OK, "tests/test_2.py": self.OK, **self.STEP},
                            "2 of 2 test files done; the steps after them weren't", r" \| longest: test_\d\.py .*")
         self.assertRegex(log, r"(?m)^ok   unit tests .*: OK\n     longest: ")
+
+    def test_a_file_whose_process_died(self):
+        """It is done: not the one that hangs, nor in the way of the steps being named."""
+        dies = FILES["test_dies.py"] + "#" * 4000
+        self.cut_off({"tests/test_1_dies.py": dies, "tests/test_2_hangs.py": self.HANGS},
+                     r"1 of 2 test files done; no result yet from test_2_hangs\.py \(\d+ s\); died: test_1_dies\.py \(exit 9\)")
+        self.cut_off({"tests/test_1_dies.py": dies, "tests/test_2.py": self.OK, **self.STEP},
+                     r"2 of 2 test files done; the steps after them weren't; died: test_1_dies\.py \(exit 9\)", r" \| .*",
+                     ["test_1_dies.py: exit 9, no test named"])
 
     def test_the_words(self):
         rec = [{"files": 4}] + [{"dir": "/t", "file": f, "mode": m, "started": t} for f, m, t in (
@@ -185,8 +199,13 @@ class T(unittest.TestCase):
         self.assertEqual(said(*rec[:4], ends[0]), "1 of 4 test files done; no result yet from test_b.py (100 s), test_c.py (40 s)")
         self.assertEqual(said(*rec, *ends[:3]), "3 of 4 test files done; no result yet from test_a.py (alone) (30 s)")
         self.assertEqual(said(*rec, *ends), "4 of 4 test files done; the steps after them weren't")
+        exits = [{"dir": "/t", "file": f, "mode": m, "exit": rc} for f, m, rc in (
+            ("test_a.py", "pool", 0), ("test_b.py", "pool", -9), ("test_c.py", "pool", 1), ("test_a.py", "alone", -11))]
+        self.assertEqual(said(*rec[:4], ends[0], *exits[:2]), "2 of 4 test files done; no result yet from test_c.py (40 s); died: test_b.py (exit -9)")
+        self.assertEqual(said(*rec, ends[0], ends[2], *exits),
+                         "4 of 4 test files done; the steps after them weren't; died: test_b.py (exit -9), test_a.py (alone) (exit -11)")
         self.assertEqual(said(), "0 of ? test files done; none was running")
-        self.assertEqual(sj.records("".join(json.dumps(r) + "\n" for r in rec + ends)), ends)
+        self.assertEqual(sj.records("".join(json.dumps(r) + "\n" for r in rec + ends + exits)), ends)
 
 
 class Tell(unittest.TestCase):

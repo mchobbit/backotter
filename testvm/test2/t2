@@ -844,12 +844,18 @@ def unit_tests(py, env, tests=None, jobs=None, serial=None):
         rel = os.path.relpath(os.path.realpath(p), os.path.realpath(CHECKOUT))
         return p if rel.startswith("..") else rel
 
+    def note(**line):     # (gate:selftest's, for a run that is cut off)
+        if env.get("T2_SELFTEST_TESTS"):
+            with open(env["T2_SELFTEST_TESTS"], "a", encoding="utf-8") as f:
+                f.write(json.dumps(line) + "\n")
+
     def one(d, name, mode, label, sel):
         tmp = tempfile.mkdtemp(prefix="t2-selftest-" + name[:-3] + "-")
         t0 = time.time()
         try:
             r = subprocess.run([py, "-B", "-c", UNIT_RUNNER, d, name, mode] + sel, cwd=CHECKOUT,
                                capture_output=True, text=True, env=dict(env, TMPDIR=tmp, BS2_TEST_CASES=cases))
+            note(exit=r.returncode, dir=d, file=name, mode=mode)     # (a process that died told nothing itself)
             return label, r.returncode, r.stdout + r.stderr, time.time() - t0
         finally:
             shutil.rmtree(tmp, ignore_errors=True)
@@ -862,9 +868,7 @@ def unit_tests(py, env, tests=None, jobs=None, serial=None):
                 pool.append((d, n, sel))
     rank = {n: i for i, n in enumerate(UNIT_FIRST)}
     order = sorted(pool, key=lambda x: (rank.get(x[1], len(rank)), -os.path.getsize(os.path.join(x[0], x[1])), x[1], x[0]))
-    if env.get("T2_SELFTEST_TESTS"):     # (gate:selftest's: how many there are, for a run that is cut off)
-        with open(env["T2_SELFTEST_TESTS"], "a", encoding="utf-8") as f:
-            f.write(json.dumps({"files": len(pool) + len(alone)}) + "\n")
+    note(files=len(pool) + len(alone))
     cases = tempfile.mkdtemp(prefix="t2-selftest-cases-")
     try:
         with ThreadPoolExecutor(jobs) as ex:

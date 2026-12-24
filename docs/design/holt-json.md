@@ -1634,15 +1634,19 @@ clonezilla-lessons.md's CL8).  Root and Linux only (else exit 2,
   another, such as an nspawn machine, is its content); two are
   `two_roots`.  The names are read from the root, and from the installed
   system's /boot, /efi and /boot/efi (loader entries, grub.cfg,
-  limine.conf) unless crypttab names every LUKS volume, the one `/` is
-  on by a tag.  That one has fstab's name for `/`, else crypttab's by a
+  limine.conf) unless crypttab names every LUKS volume, each otherwise,
+  and the one `/` is on by a tag.  That has fstab's name for `/`, else
+  crypttab's by a
   tag, else that of a kernel command line with its UUID, or with another
   tag or a path of its (`cryptdevice=`, `cryptroot=`), else crypttab's by
   /dev/sda2, which goes before an entry's where a line that boots the
   system has no name for it (`rd.luks.uuid=` gives none); no other gets
   that name, or one from limine.conf, or from an entry one that crypttab
   or the configuration has for another (but for a disk that is gone, if
-  every entry agrees and the configuration has no command line).
+  every entry agrees and the configuration has no command line), or,
+  where the files are of different days (they call two volumes alike, or
+  one that fstab mounts otherwise than it is called), one that may be an
+  old disk's.
   When the installed
   system's crypttab, mdadm.conf or kernel command line names a mapping or array
   otherwise, everything is closed and opened again under those names, so

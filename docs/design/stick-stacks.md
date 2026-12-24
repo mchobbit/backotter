@@ -608,8 +608,9 @@ Review fixes (2026-12-08, after f676ca61's two reviews):
   the tree has as it is, or a share (GlusterFS, Ceph, 9p, ...).
 - `source open` and `close` hold a lock (`source.json.lock`) for their
   whole run; one meeting the other's is `busy`.
-- Names: unless crypttab names every LUKS volume, the one `/` is on by a
-  tag, the installed system's /boot, /efi and /boot/efi are probed for
+- Names: unless crypttab names every LUKS volume, each otherwise, and the
+  one `/` is on by a tag, the installed system's /boot, /efi and
+  /boot/efi are probed for
   loader entries, grub.cfg and limine.conf (Limine's lines don't choose
   the btrfs root).  Under a wrong name another disk's files are backed
   up as the machine's: a volume gets only a name that is certain, and
@@ -641,7 +642,13 @@ Review fixes (2026-12-08, after f676ca61's two reviews):
   configuration, or an entry that boots the system, has it by UUID for
   another here that crypttab doesn't name, or where two here have the tag
   on crypttab's line, one may be an old disk, and the open is refused
-  (`names_differ`).  One name never goes to two: a system copied to
+  (`names_differ`).  Where the files call two volumes here alike, or one
+  that fstab mounts otherwise than it is called, some are of other days:
+  another volume than the root's then gets no name of crypttab's or an
+  entry's that may be of those (by /dev/sdb1; one that crypttab, or a line
+  that boots the system, has for a volume that isn't here as well), and
+  what fstab needs is refused as missing.
+  One name never goes to two: a system copied to
   another disk keeps its names, so where `luks-<UUID>` is another
   volume's, or may be, the one with that UUID is opened as
   `bko-luks-<UUID>`.

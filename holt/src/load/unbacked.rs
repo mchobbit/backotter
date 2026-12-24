@@ -673,6 +673,8 @@ const YOUNG: u64 = 10_000;
 /// Not by the space used, which grows with the size, and falls once a file is
 /// deleted (the user's decision, 2026-12-22: `undated`).  Where that can't
 /// tell, it is taken for C, and the text says so.
+/// One that was mounted nowhere is asked about beyond this
+/// (`may_hold_more`).
 fn as_dumped(
     ty: &str,
     lack: Lack,
@@ -723,6 +725,23 @@ fn as_dumped(
             _ => Some(ON_SOME_MD),
         },
         _ => Some(UNSURE),
+    }
+}
+
+/// Whether a filesystem of type TY that has the UUID of C, which was mounted
+/// nowhere when the dump was made, is asked about before it is erased though it
+/// is a newer one (`as_dumped`): HERE, a probe of it, doesn't say that it holds
+/// nothing, and what came onto it since an earlier restore is in no backup
+/// either.  Not an ext that was made at another time.
+fn may_hold_more(ty: &str, c: &Value, here: &Value) -> bool {
+    let made = |v: &Value| v.get("mkfs_time").and_then(Value::as_u64).filter(|&t| t != 0);
+    if ty.starts_with("ext") && made(c).is_some() && made(here).is_some() {
+        return false;
+    }
+    let used = |v: &Value| super::target::used_bytes(ty, v);
+    match (used(c), used(here)) {
+        (Some(was), Some(is)) if is < was => !as_made(ty, here),
+        _ => true,
     }
 }
 
@@ -1310,11 +1329,19 @@ fn held_of<'a>(
         };
         let kept = crate::luksheader::kept(&layout.v, on).is_some();
         let twin = |o: &Disk| had(layout, o, shows);
+        // (Not a container that it is in, nor an ESP, which the boot stage fills.)
+        let asked = x.lack == Lack::Unmounted
+            && on == src
+            && !layout.device(src).is_some_and(is_esp);
         // (Linux alone: only its dumps say what was mounted, `unbacked`.)
-        let (held, unread) = look_everywhere(None, sys, (d, on), wiped, twin, |x, f| {
-            let same = x.kind == ty
-                && x.uuid.as_deref().is_some_and(|u| u.eq_ignore_ascii_case(&uuid));
-            same.then(|| as_dumped(&ty, lack, kept, shows, &x.to_json(), f))
+        let (held, unread) = look_everywhere(None, sys, (d, on), wiped, twin, |here, f| {
+            let same = here.kind == ty
+                && here.uuid.as_deref().is_some_and(|u| u.eq_ignore_ascii_case(&uuid));
+            same.then(|| {
+                let here = here.to_json();
+                let is = as_dumped(&ty, lack, kept, shows, &here, f);
+                is.or((asked && may_hold_more(&ty, shows, &here)).then_some(UNSURE))
+            })
         });
         let held = held.into_iter();
         let mut held: Vec<_> = held

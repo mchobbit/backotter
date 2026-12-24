@@ -5137,10 +5137,13 @@ fn fat_with(files: &[Node]) -> Vec<u8> {
 const FOUND: &str = ", as the dump found it";
 const UNSURE: &str = " (or one that a restore has made there since: it doesn't show which)";
 const WITH_FILES: &str = ", with files on it";
+/// Not the dump's, but it doesn't show that nothing came onto it since: that is
+/// refused where the filesystem was mounted nowhere, `UNSURE`.
+const NEWER: &str = "newer";
 
 /// A filesystem as the dump found it and as a target holds it: the type it is
 /// mounted as, the two, a field that an older dump doesn't have, and what is
-/// said of it ("": it isn't refused).
+/// said of it ("": it isn't refused; or `NEWER`).
 type Again = (&'static str, Vec<u8>, Vec<u8>, &'static str, &'static str);
 
 fn found_again() -> Vec<Again> {
@@ -5156,16 +5159,16 @@ fn found_again() -> Vec<Again> {
         ("btrfs", [51234, 9000], [51240, 8000], "", FOUND),
         // An earlier restore's, as it was made, and in use since.
         ("xfs", [MADE, 900], [MADE + DAY, 3], "", ""),
-        ("btrfs", [51234, 9000], [9, 100], "", ""),
+        ("btrfs", [51234, 9000], [9, 100], "", NEWER),
         ("ext4", [MADE, 200], [MADE + DAY, 100], "", ""),
         // (Or the dump's own, which xfs_repair gave a new root inode.)
         ("xfs", [MADE, 900], [MADE + DAY, 950], "", UNSURE),
-        ("xfs", [MADE, 3], [MADE + DAY, 3], "", ""),
-        ("btrfs", [51234, 9000], [187, 9500], "", ""),
+        ("xfs", [MADE, 3], [MADE + DAY, 3], "", NEWER),
+        ("btrfs", [51234, 9000], [187, 9500], "", NEWER),
         // A young one, which a restore's soon outgrows.
         ("btrfs", [10, 9000], [10, 9000], "", UNSURE),
         ("btrfs", [10, 9000], [14, 100], "", UNSURE),
-        ("btrfs", [10, 9000], [9, 100], "", ""),
+        ("btrfs", [10, 9000], [9, 100], "", NEWER),
         // Nothing tells when it was made: one with files on it is refused.
         ("xfs", [0, 900], [0, 800], "", UNSURE),
         ("xfs", [0, 900], [0, 3], "", ""),
@@ -5177,8 +5180,8 @@ fn found_again() -> Vec<Again> {
         ("ext4", [MADE, 100], [MADE + DAY, 200], "mkfs_time", UNSURE),
         // (mke2fs gives every one a time: that without isn't a restore's.)
         ("ext4", [0, 100], [0, 200], "", FOUND),
-        ("ext4", [0, 200], [MADE, 100], "", ""),
-        ("ext4", [MADE, 100], [0, 100], "", ""),
+        ("ext4", [0, 200], [MADE, 100], "", NEWER),
+        ("ext4", [MADE, 100], [0, 100], "", NEWER),
     ];
     let ext = |made: u64, free: u64| {
         let mut fs = ext4(0x33, "old");
@@ -5206,13 +5209,13 @@ fn found_again() -> Vec<Again> {
     let mine = || fat_with(&[file("a.txt", "mine")]);
     all.extend([
         ("bcachefs", bcachefs(1), bcachefs(1), "", FOUND),
-        ("bcachefs", bcachefs(1), bcachefs(2), "", ""),
+        ("bcachefs", bcachefs(1), bcachefs(2), "", NEWER),
         // Load makes neither of these, and the others show nothing.
         ("ntfs3", ntfs(), ntfs(), "", FOUND),
         ("exfat", exfat(), exfat(), "", FOUND),
         ("f2fs", f2fs(), f2fs(), "", UNSURE),
         ("vfat", mine(), mine(), "", UNSURE),
-        ("vfat", mine(), fat_with(&[]), "", ""),
+        ("vfat", mine(), fat_with(&[]), "", NEWER),
     ]);
     all
 }
@@ -5250,6 +5253,11 @@ fn what_a_restore_made_anew_is_told_from_the_dumps_own() {
             // (Load leaves the partition of the last two empty; mounted nowhere,
             // a note alone says it.)
             let makes = !["ntfs3", "exfat"].contains(&ty);
+            let says = match says {
+                NEWER if hidden => "",
+                NEWER => UNSURE,
+                says => says,
+            };
             let refused = !says.is_empty() && (hidden || makes);
             let what = format!("{i} {ty} {hidden}: {p:?}");
             assert_eq!(p.len(), usize::from(refused), "{what}");

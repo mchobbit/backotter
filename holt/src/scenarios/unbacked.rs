@@ -427,13 +427,13 @@ fn r2stacks_3_the_only_copy_of_an_unmounted_filesystem_is_not_erased() {
     assert_eq!(only_copy(&v0, &t, &[]).len(), 1);
     let t = rescue_of(&src0, "rescue-only-copy-emptier", &mbr_disk(&data_ext4(0, 16000)));
     assert_eq!(only_copy(&v0, &t, &[]).len(), 1);
-    // One with a creation time is new, whatever is on it since, and one with
-    // the inodes that mke2fs uses alone is too.
+    // One with a creation time is new, but what is on it since is in no backup
+    // either; one with the inodes that mke2fs uses alone has nothing on it.
     let new = data_ext4(MKFS, 16000);
     let mut fresh = new.clone();
     fresh[1024 + 16..1024 + 20].copy_from_slice(&(8192u32 - 12).to_le_bytes());
     let t = rescue_of(&src0, "rescue-only-copy-new", &mbr_disk(&new));
-    assert!(only_copy(&v0, &t, &[]).is_empty());
+    assert_eq!(only_copy(&v0, &t, &[]).len(), 1);
     let t = rescue_of(&src0, "rescue-only-copy-fresh", &mbr_disk(&fresh));
     assert!(only_copy(&v0, &t, &[]).is_empty());
 
@@ -1296,9 +1296,7 @@ fn the_only_copy_on_another_source_disks_target_is_not_erased() {
 /// puts there: an ext or XFS by the inodes in use, however much space its
 /// log takes (an ext with a creation time and no log to replay).  A btrfs
 /// always: its superblock doesn't tell small files from the subvolumes an
-/// earlier restore made.  `--accept-empty` answers it.  (Of an older dump,
-/// which doesn't say when they were made: where one does, that tells them
-/// apart, `not_in_backup`'s `found_again`.)
+/// earlier restore made.  `--accept-empty` answers it.
 #[test]
 fn an_only_copy_that_uses_less_now_is_asked_about_unless_empty() {
     // (creation time, blocks free, inodes in use)
@@ -1362,19 +1360,24 @@ fn an_only_copy_that_uses_less_now_is_asked_about_unless_empty() {
         let img = mbr_disk(&then);
         src.disk("sdk", "8:160", &img, 512)
             .partition("sdk", "sdk1", "8:161", 1, START, SECTORS, &img);
-        let mut v = run(&src, true, FakeRunner::default());
-        for k in ["mkfs_time", "generation"] {
-            super::set_in(&mut v, &["storage", "disks", "1", "partitions", "0", "content", k], Value::Null);
-        }
+        let v = run(&src, true, FakeRunner::default());
         for (i, (fs, asked)) in now.iter().enumerate() {
             let t = rescue_of(&src, &format!("rescue-less-{ty}-{i}"), &mbr_disk(fs));
             let p = only_copy(&v, &t, &[]);
             assert_eq!(p.len(), usize::from(*asked), "{ty} {i}: {p:?}");
             if let Some(p) = p.first() {
                 assert_eq!(p.str_field("type"), Some(ty));
-                assert!(p.text.contains(" right now (or one that a restore has made there since: it doesn't show which), but "), "{}", p.text);
-                assert!(p.text.contains("this may be its only copy"), "{}", p.text);
-                assert_eq!(p.field("undated"), Some(&Value::from(true)));
+                // (mke2fs gives every ext a creation time: one without, as the
+                // dump's was, isn't an earlier restore's.)
+                let sure = ty == "ext4" && matches!(i, 0 | 3);
+                let (is, copy) = if sure {
+                    (", as the dump found it", "is")
+                } else {
+                    (" (or one that a restore has made there since: it doesn't show which)", "may be")
+                };
+                assert!(p.text.contains(&format!(" right now{is}, but ")), "{}", p.text);
+                assert!(p.text.contains(&format!("this {copy} its only copy")), "{}", p.text);
+                assert_eq!(p.field("undated"), (!sure).then_some(&Value::from(true)));
             }
             assert!(only_copy(&v, &t, &["--accept-empty", "sdk1"]).is_empty());
         }

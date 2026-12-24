@@ -129,10 +129,11 @@ fn an_unmounted_partition_beside_an_own_tree_is_refused_whatever_it_holds() {
     }
 }
 
-/// An unmounted FAT beside the tree that has no files on it, as load leaves
-/// one, isn't refused, nor is a target that holds something else there.
+/// An unmounted ESP beside the tree that has no files on it, as load leaves
+/// one, isn't refused, nor is a target that holds something else there.  Another
+/// FAT is, as on any system: only an ext or XFS is known to hold nothing.
 #[test]
-fn an_unmounted_fat_without_files_beside_an_own_tree_is_not_refused() {
+fn an_unmounted_esp_without_files_beside_an_own_tree_is_not_refused() {
     let files = fat_with(&[file("a.txt", "mine")]);
     for ty in [LINUX, ESP] {
         for (os, disk, t) in that_take_extra() {
@@ -142,9 +143,10 @@ fn an_unmounted_fat_without_files_beside_an_own_tree_is_not_refused() {
             let disks = [(disk, "vdc")];
             let (on, args) = (itself(&t, &disks), in_place(&disks));
             assert_eq!(only_copies(&v, &on, &args, &[]).len(), 1, "{os} {ty}");
-            for now in [fat_with(&[]), ntfs()] {
+            for (now, refused) in [(fat_with(&[]), ty == LINUX), (ntfs(), false)] {
                 std::fs::write(on.p(&format!("/dev/vdc{n}")), now).unwrap();
-                assert_eq!(only_copies(&v, &on, &args, &[]).len(), 0, "{os} {ty}");
+                let p = only_copies(&v, &on, &args, &[]).len();
+                assert_eq!(p, usize::from(refused), "{os} {ty}");
             }
         }
     }

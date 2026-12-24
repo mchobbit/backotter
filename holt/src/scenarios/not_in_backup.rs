@@ -3893,6 +3893,40 @@ fn one_hidden_and_read_elsewhere_has_its_own_files_back() {
     }
 }
 
+/// What refuses a line of fstab that the restore mounts refuses one that it
+/// doesn't, as the place was hidden: the restored fstab has it too.  Not one of
+/// a disk that isn't restored.
+#[test]
+fn a_line_that_isnt_mounted_as_its_place_was_hidden_is_still_checked() {
+    let t = two_disks();
+    let mounts = format!("{OLD}{NEW}{}", old_at("/", "/mnt/old"));
+    let v = hidden_dump(&t, &fstab_line(0x33, "/srv"), &mounts, &[]);
+    let with = |k: &str, x: &str| {
+        let mut v = v.clone();
+        let Some(Value::Arr(all)) = v.at_mut(&["storage", "fstab"]) else {
+            panic!("no fstab");
+        };
+        let line = all.iter_mut().find(|l| l.get_str("file") == Some("/srv"));
+        *line.unwrap().at_mut(&[k]).unwrap() = Value::from(x);
+        v
+    };
+    let said = |v: &Value| {
+        let b = planned(v);
+        let says = moved_notes(&b);
+        assert!(says.iter().any(|n| n.starts_with("fstab's /srv (")), "{says:?}");
+        b.problems.iter().map(|p| p.to_string()).collect::<Vec<_>>()
+    };
+    assert!(said(&v).is_empty());
+    let p = said(&with("options", "X-mount.subdir=a"));
+    assert!(p.len() == 1 && p[0].contains("mounts with X-mount.subdir=a"), "{p:?}");
+    let p = said(&with("type", "data"));
+    assert!(p.len() == 1 && p[0].contains("isn't a filesystem type"), "{p:?}");
+    // (Its disk left out: nothing is mounted at either place.)
+    let mut v = with("type", "data");
+    *v.at_mut(&["storage", "fstab", "1", "resolves_to"]).unwrap() = Value::from("sdz9");
+    assert!(planned(&v).problems.is_empty());
+}
+
 /// Where one was hidden below another such, that one's own files have the
 /// directory: none is made on what is below both.
 #[test]

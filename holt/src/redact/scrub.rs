@@ -223,10 +223,10 @@ pub(super) fn scrub_keys(s: &str, mode: Values) -> Cow<'_, str> {
     Cow::Owned(out)
 }
 
-/// Where in S those items are: each one's key, and its value's start and
+/// Where in TEXT those items are: each one's key, and its value's start and
 /// end.
-fn items(s: &str, mode: Values) -> Vec<(usize, usize, usize)> {
-    let b = s.as_bytes();
+fn items(text: &str, mode: Values) -> Vec<(usize, usize, usize)> {
+    let b = text.as_bytes();
     let mut all = Vec::new();
     if b.len() <= SHORTEST || !has_key(b) {
         return all;

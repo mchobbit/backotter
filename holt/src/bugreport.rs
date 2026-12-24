@@ -15,6 +15,7 @@ use crate::load::{self, Options, Parsed, RUN_DIR};
 use crate::redact::address::{self, Address, addresses};
 use crate::redact::{Collector, Passwords, Redactor};
 use crate::sys::{FakeRunner, Sys};
+use std::fmt::Write as _;
 use std::process::ExitCode;
 
 /// Where issues go: in the help, its last line and the report hint
@@ -1449,7 +1450,7 @@ pub fn build(sys: &Sys, a: &Args, now: &str) -> Bundle {
         Some(r) => {
             let mut t = format!("from {}{}\n", r.source, r.time.as_ref().map(|t| format!(", {t}")).unwrap_or_default());
             let command = |args: &[String]| args.iter().map(|x| load::shell_quote(x)).collect::<Vec<_>>().join(" ");
-            t += &format!("command: bko-holt load {}\n", command(&args_hidden(&shown)));
+            let _ = writeln!(t, "command: bko-holt load {}", command(&args_hidden(&shown)));
             run_text.push(command(&r.args));
             if let Some(cwd) = &r.cwd {
                 t += &format!("in: {cwd}\n");
@@ -3347,7 +3348,8 @@ mod tests {
                 if let Some((read, server)) = port.split_once('@') {
                     let left = url.split_once('@').unwrap().1;
                     let left = left.replacen(server, &server.to_lowercase(), 1);
-                    said += &format!(
+                    let _ = write!(
+                        said,
                         "Head \"{}/config\": dial tcp: lookup {server} on 192.0.2.1:53: no such host\n\
                          dial tcp: address {server}:443: unexpected ']' in address\n\
                          Error builder error for url (https://{left}/config) at 1s, retrying\n",
@@ -3572,10 +3574,8 @@ mod tests {
         }
     }
 
-    /// The addresses the later reviews of QA 30 had wrong, each with how a
-    /// run's record has it.  The words of a password are `Tr1f`, `0rce`,
-    /// `w1sdom` and `c0urage`; without one, all of an address stays.
-    fn reviewed_addresses() -> Vec<(String, String)> {
+    /// Those of `reviewed_addresses` with `zelda:PW@` in them, by every PW.
+    fn reviewed_urls() -> Vec<(String, String)> {
         let mut all = Vec::new();
         for address in [
             "rest:https://zelda:PW@hyrule:8000/castle",
@@ -3617,6 +3617,14 @@ mod tests {
                 all.push((with(password), with("REDACTED")));
             }
         }
+        all
+    }
+
+    /// The addresses the later reviews of QA 30 had wrong, each with how a
+    /// run's record has it.  The words of a password are `Tr1f`, `0rce`,
+    /// `w1sdom` and `c0urage`; without one, all of an address stays.
+    fn reviewed_addresses() -> Vec<(String, String)> {
+        let mut all = reviewed_urls();
         for (repo, record) in [
             // Among an rclone remote's options, not obscured.
             (

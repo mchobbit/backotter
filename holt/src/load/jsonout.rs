@@ -3151,10 +3151,11 @@ mod tests {
             );
             assert_ne!(hash, doc(shown).0);
             // Nor where a step writes it to a file.
-            let mut c = Cmd::write_file("/run/bko-holt/a.sh", format!("-r '{repo}'"));
-            c.repo = Some(repo.into());
+            let mut cmd = Cmd::write_file("/run/bko-holt/a.sh", format!("-r '{repo}'"));
+            cmd.repo = Some(repo.into());
             let shown = shown.replace("<password>", "REDACTED:r");
-            assert_eq!(cmd_json(&c).get_str("stdin"), Some(&*format!("-r {shown}")));
+            let json = cmd_json(&cmd);
+            assert_eq!(json.get_str("stdin"), Some(&*format!("-r {shown}")));
         }
     }
 

@@ -679,13 +679,18 @@ fn stale_pool_warnings(sys: &Sys, label_pools: &[Value], tools: &Value) {
 ///   with an altroot) is no way out: a restore mounts each dataset where its
 ///   mountpoint property says, which is what the dump has of it.
 /// - Don't import what another system may be using (`caution`), nor what
-///   load couldn't make again: a pool on a loop device, or on the partition
-///   of a ZFS volume.
+///   load couldn't make again: a pool on a loop device, on the partition of a
+///   ZFS volume or of an md array.  Nor on a system whose backup is its own
+///   tree, or has no more than its own filesystems: no dump of that has a
+///   pool's files (`in_vain`).
+/// - A device that it lost is to be detached once it is imported (`lost`):
+///   load would make the pool on what is there now.
 /// - Neither import a pool nor clear its labels where a device of it is in
 ///   use for something else (`reused`) or may hold something else
-///   (`other_signature`): both write there.
+///   (`other_signature`), before that is saved: both write there.
 /// - Leave its disks out only where load takes the dump without them
-///   (`without`).
+///   (`without`).  Else there is no way but to clear its labels, once nobody
+///   needs the pool: that destroys it.
 pub(crate) fn idle_pool_warnings(sys: &Sys, fam: Option<Family>, v: &Value) {
     let error = v.at(&["storage", "zfs", "tools", "error"]);
     if error.is_some_and(|e| !e.is_null()) {
@@ -831,11 +836,12 @@ impl Here<'_> {
         let other = on.iter().find_map(|n| Some((n, self.other_signature(n)?)));
         if let Some((n, t)) = other {
             ways.push(format!(
-                "{n} has the signature of {t} too: make sure first which of the two it holds; if it isn't the pool, don't import that or clear its labels, which both write there: save what {n} holds, wipe it and make it anew, then dump and back up again"
+                "{n} has the signature of {t} too: make sure first which of the two it holds; if it isn't the pool, don't import that or clear its labels yet, which both write there: save what {n} holds first, then clear them ({}; a new filesystem alone leaves them there), make {n} anew, then dump and back up again",
+                self.clear(&[n])
             ));
         }
         if self.fam == Some(Family::OpenBsd) {
-            ways.push("this system has no ZFS: if it holds data, save that on one that has; if it isn't wanted, clear its labels there (`zpool labelclear`), and dump again".into());
+            ways.push("this system has no ZFS: if it holds data, save that on one that has; if it isn't wanted, clear its labels there (`zpool labelclear -f DEVICE`), and dump again".into());
             return ways;
         }
         if disks.iter().any(|d| self.zvol(d).is_some()) {
@@ -844,9 +850,23 @@ impl Here<'_> {
             ));
         } else {
             let caution = self.caution(p, on);
-            let import = self.import(p, other.is_some() || caution.is_some());
+            let after = if other.is_some() || caution.is_some() {
+                "otherwise, "
+            } else {
+                ""
+            };
             ways.extend(caution);
-            ways.push(import);
+            ways.push(match self.in_vain(on) {
+                None => format!("{after}{}", self.import(p)),
+                Some(why) => {
+                    let want = if p.get_u64("state") == Some(2) {
+                        "if what was in it is wanted"
+                    } else {
+                        "if it holds data"
+                    };
+                    format!("{after}{want}, back it up another way, as {why}")
+                }
+            });
         }
         ways.push(match self.without(disks) {
             Ok(how) => format!("to leave it out, {how}"),
@@ -856,30 +876,134 @@ impl Here<'_> {
                 } else {
                     format!(" ({why})")
                 };
-                format!("if nothing in the pool is wanted, clear its labels (`zpool labelclear`) and dump again{why}")
+                format!(
+                    "once the pool isn't needed any more (it is backed up another way, or nothing in it is wanted), clear its labels ({}), which destroys it, and dump again{why}",
+                    self.clear(on)
+                )
             }
         });
         ways
     }
 
+    /// Why to import a pool that is on ON has no use here, within a sentence:
+    /// no backup of this system has a pool's files, or load refuses the dump
+    /// of one there all the same.
+    fn in_vain(&self, on: &[&str]) -> Option<String> {
+        if let Some((os, tree)) = crate::covered::tree_of(self.v) {
+            return Some(format!("the backup of {os} is its own tree, {tree}"));
+        }
+        if crate::load::gnomeos::of(self.v).is_some() {
+            return Some("a restore of GNOME OS mounts its root and its ESP only".into());
+        }
+        let n = on.iter().find(|n| !self.makes(n))?;
+        Some(format!(
+            "bko-holt load can't make a pool on {} again",
+            self.named(n)
+        ))
+    }
+
+    /// Whether load makes device N again, so that a pool can be on it
+    /// (load/commands.rs `assemble`): not a partition of an md array or of a
+    /// mapped device, nor a mapped device that is no LV and no LUKS container.
+    fn makes(&self, n: &str) -> bool {
+        let of = |k: &str| self.v.arr_at(&["storage", k]).iter();
+        let is = |d: &Value| d.get_str("name") == Some(n);
+        let mut stacks = of("md_arrays").chain(of("dm_devices"));
+        if stacks.any(|d| d.arr_at(&["partitions"]).iter().any(is)) {
+            return false;
+        }
+        let mapped = of("dm_devices").find(|d| is(d));
+        mapped.is_none_or(|d| match d.str_at(&["dm", "target"]) {
+            Some("crypt") => d.str_at(&["dm", "luks_uuid"]).is_some(),
+            target => target == Some("lvm"),
+        })
+    }
+
+    /// What clears a pool's labels on each of DEVS: `zpool labelclear`, and
+    /// where there is none, what takes away the signatures and zeroes the two
+    /// labels at the front, the ones that the dump looks for (probe/zfs.rs).
+    /// `wipefs` alone may leave those: an older one takes no more than the
+    /// uberblocks' magic numbers.
+    fn clear(&self, devs: &[&str]) -> String {
+        let how = |dev: &str| match self.fam {
+            None if !self.sys.installed("zpool") => {
+                format!("`wipefs -a {dev} && dd if=/dev/zero of={dev} bs=1M count=1`")
+            }
+            Some(Family::OpenBsd) => format!("`dd if=/dev/zero of={dev} bs=1m count=1`"),
+            _ => format!("`zpool labelclear -f {dev}`"),
+        };
+        // (OpenBSD has a GPT partition by another name than the dump.)
+        let obsd = self.fam == Some(Family::OpenBsd);
+        match devs {
+            [_] if obsd => how("DEVICE"),
+            [one] => how(&self.node(one)),
+            all => {
+                let node = |n: &&str| if obsd { self.named(n) } else { self.node(n) };
+                let all: Vec<String> = all.iter().map(node).collect();
+                format!("{} for each of {}", how("DEVICE"), all.join(", "))
+            }
+        }
+    }
+
+    /// Device N as `clear`'s commands take it, a shell's word.
+    fn node(&self, n: &str) -> String {
+        let dm = self.dev(n).and_then(|d| d.str_at(&["dm", "dm_name"]));
+        crate::load::shell_quote(&match (self.fam, dm) {
+            (None, Some(m)) => format!("/dev/mapper/{m}"),
+            // (There zpool looks a device up by its name.)
+            (Some(Family::NetBsd | Family::Illumos), _) => n.to_string(),
+            _ => format!("/dev/{n}"),
+        })
+    }
+
+    /// The devices that pool P's labels name but that aren't here, each by its
+    /// GUID and whether `zpool detach` takes it, being one of a mirror (or in
+    /// place of another): put to another use (`reused`), or broken.  None
+    /// where this run leaves out a disk, which may have it.
+    fn lost(&self, p: &Value) -> Vec<(u64, bool)> {
+        fn leaves(v: &Value, detach: bool, out: &mut Vec<(u64, bool)>) {
+            let kids = v.arr_at(&["children"]);
+            for k in kids {
+                let of = v.get_str("type").unwrap_or_default();
+                leaves(k, ["mirror", "replacing", "spare"].contains(&of), out);
+            }
+            if kids.is_empty() && v.get_str("type") == Some("disk") {
+                out.extend(v.get_u64("guid").map(|g| (g, detach)));
+            }
+        }
+        let of = |n: &&str| self.content(n)?.get_str("vdev_guid")?.parse().ok();
+        let here: Option<Vec<u64>> = members(p).iter().map(of).collect();
+        let Some(here) = here.filter(|_| self.left_out().is_empty()) else {
+            return Vec::new();
+        };
+        let mut out = Vec::new();
+        for top in p.arr_at(&["top_level_vdevs"]) {
+            leaves(top, false, &mut out);
+        }
+        out.retain(|(g, _)| !here.contains(g));
+        out
+    }
+
     /// How to have pool P in the next backup, its datasets hiding nothing of
-    /// this system's; AFTER a case where it isn't to be imported, or not.
-    fn import(&self, p: &Value, after: bool) -> String {
+    /// this system's.  A device that it has lost stays in its config, by the
+    /// path it was at, which may be another filesystem's now: load would make
+    /// both there, or refuse a device that it doesn't know.
+    fn import(&self, p: &Value) -> String {
         let (want, flags) = if p.get_u64("state") == Some(2) {
             ("to have it back", "-D -N")
         } else {
             ("if it holds data", "-N")
         };
-        let otherwise = if after { "otherwise, " } else { "" };
         // A pool's name is letters, digits, -_.: and spaces, a letter first.
         let word = |n: &&str| {
             n.starts_with(|c: char| c.is_ascii_alphabetic())
                 && n.chars()
                     .all(|c| c.is_ascii_alphanumeric() || "-_.: ".contains(c))
         };
-        let id = crate::load::commands::guid_text(p.get("pool_guid"))
-            .or_else(|| Some(crate::load::shell_quote(p.get_str("name").filter(word)?)))
-            .unwrap_or_else(|| "POOL".into());
+        let name = p.get_str("name").filter(word);
+        let name = name.map_or_else(|| "POOL".into(), crate::load::shell_quote);
+        let id = crate::load::commands::guid_text(p.get("pool_guid"));
+        let id = id.unwrap_or_else(|| name.clone());
         // (NetBSD's zfs has no encryption.)
         let keys = if self.fam == Some(Family::NetBsd) {
             ""
@@ -891,8 +1015,21 @@ impl Here<'_> {
         } else {
             "dump with all of its disks"
         };
+        let lost = self.lost(p);
+        let mut mend = String::new();
+        for (word, new, detach) in [("detach", "", true), ("replace", " NEWDISK", false)] {
+            let its = lost.iter().filter(|(_, d)| *d == detach);
+            let how = its.map(|(g, _)| format!("`zpool {word} {name} {g}{new}`"));
+            let how: Vec<String> = how.collect();
+            if !how.is_empty() {
+                mend = format!(
+                    "{mend}{word} what it has lost, which `zpool status` shows as UNAVAIL ({}), ",
+                    how.join(", ")
+                );
+            }
+        }
         format!(
-            "{otherwise}{want}, import it without mounting it (`zpool import {flags} {id}`) and see where its datasets go (`zfs list -o name,mountpoint,canmount{keys}`): if one would hide files of this system, export the pool again and back it up another way; else load the keys it needs, mount everything in it, then {dump} and back up again"
+            "{want}, import it without mounting it (`zpool import {flags} {id}`) and see where its datasets go (`zfs list -o name,mountpoint,canmount{keys}`): if one would hide files of this system, export the pool again and back it up another way; else load the keys it needs, mount everything in it, {mend}then {dump} and back up again"
         )
     }
 
@@ -1033,12 +1170,20 @@ impl Here<'_> {
                 format!("then dump again, which says what to do about {free}"),
             )
         };
-        let or = self
-            .without(disks)
-            .map_or_else(|_| String::new(), |how| format!("; or {how}"));
-        let it = it_or_them(used);
+        let what = match (self.without(disks), self.in_vain(&[])) {
+            // (There the backup has nothing of those disks as it is.)
+            (Ok(how), Some(why)) => format!("{how} ({why})"),
+            (without, _) => {
+                let or = without.map_or_else(|_| String::new(), |how| format!("; or {how}"));
+                let used: Vec<&str> = used.iter().map(|(n, _)| *n).collect();
+                format!(
+                    "save that first, then clear them ({}; a new filesystem alone leaves them there), make {names} anew, {then}{or}",
+                    self.clear(&used)
+                )
+            }
+        };
         format!(
-            "ZFS: {is} the labels of {pool}{refuses}; don't import that pool or clear its labels on {names} (`zpool labelclear`), which would destroy what {names} {hold} now: save that, wipe {names} and make {it} anew, {then}{or}"
+            "ZFS: {is} the labels of {pool}{refuses}; don't import that pool or clear its labels on {names} yet, which would destroy what {names} {hold} now: {what}"
         )
     }
 
@@ -1055,7 +1200,8 @@ impl Here<'_> {
             .iter()
             .filter_map(|p| p.get_str("name").map(str::to_string))
             .collect();
-        if pools.is_empty() {
+        // (A backup that has no pool's files has none to keep.)
+        if pools.is_empty() || self.in_vain(&[]).is_some() {
             return refuses;
         }
         let Ok(layout) = crate::load::layout::Layout::from_json(self.v.clone()) else {
@@ -1381,14 +1527,19 @@ impl Here<'_> {
         }
     }
 
+    /// What the dump found on device N.
+    fn content(&self, n: &str) -> Option<&Value> {
+        let d = self.dev(n)?;
+        if n.strip_suffix(".eli").is_some() {
+            d.at(&["geli", "content"])
+        } else {
+            d.get("content")
+        }
+    }
+
     /// The first signature on device N other than ZFS's.
     fn other_signature(&self, n: &str) -> Option<&str> {
-        let d = self.dev(n)?;
-        let c = if n.strip_suffix(".eli").is_some() {
-            d.at(&["geli", "content"])?
-        } else {
-            d.get("content")?
-        };
+        let c = self.content(n)?;
         let others = c.arr_at(&["other_signatures"]).iter();
         c.get_str("type")
             .into_iter()

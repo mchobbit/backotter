@@ -365,8 +365,10 @@ hand, then `--only boot`.
   A pool of the labels that isn't imported is in no backup, and `load`
   refuses the dump: `dump` warns of it, with its devices and disks, what
   else uses or may use them, and the ways out: import it, without mounting
-  it at first, leave its disks out, or clear its labels, each only where
-  nothing is lost by it (`src/report/zfs.rs` `idle_pool_warnings`).
+  it at first (or back it up another way, where a backup of the system
+  hasn't a pool's files or `load` can't make it there again), leave its
+  disks out, or clear its labels, each only where nothing is lost by it
+  (`src/report/zfs.rs` `idle_pool_warnings`).
 - `storage.btrfs`: per filesystem its devices, allocation profiles,
   features, subvolumes (read-only flag and properties), the default
   subvolume, and quotas with their qgroups.  Single-device filesystems

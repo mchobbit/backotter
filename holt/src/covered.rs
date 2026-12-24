@@ -564,13 +564,18 @@ pub(crate) fn identity(e: &Value) -> (Option<&str>, Option<&str>, Option<String>
     (e.get_str("devno"), e.get_str("fstype"), subvol(e))
 }
 
-/// On a system whose backup is its own tree: its name, what that tree is,
-/// and whether the filesystem of E, an entry of dump V's `storage.mounts`,
-/// is of it.
-pub(crate) fn own_tree(v: &Value, e: &Value) -> Option<(&'static str, &'static str, bool)> {
-    let (os, tree) = crate::load::unbacked::own_tree(v).or_else(|| {
+/// The system of dump V, one whose backup is its own tree: its name, and what
+/// that tree is.
+pub(crate) fn tree_of(v: &Value) -> Option<(&'static str, &'static str)> {
+    crate::load::unbacked::own_tree(v).or_else(|| {
         crate::load::steamos::of(v).map(|_| ("SteamOS", "the eight SteamOS partitions only"))
-    })?;
+    })
+}
+
+/// The same, and whether the filesystem of E, an entry of dump V's
+/// `storage.mounts`, is of that tree.
+pub(crate) fn own_tree(v: &Value, e: &Value) -> Option<(&'static str, &'static str, bool)> {
+    let (os, tree) = tree_of(v)?;
     let devs = devices(v, e);
     let of_it = v
         .arr_at(&["storage", "backup_sources"])

@@ -488,7 +488,12 @@ hand, then `--only boot`.
   refuses a layout with an LV nothing read unless `--accept-empty VG/LV`
   lets it come back empty.
   A guest's volume group straight on an active LV, with no LV of its own
-  active, makes that LV raw too.
+  active, makes that LV raw too.  On a system whose backup is its own
+  partitions (KDE Linux, Tiny Hat, Puppy, EasyOS, Ubuntu Core), such an image
+  is all that a backup has of a data disk: where a filesystem was mounted
+  beside the LV, `load` refuses that disk, as it would come back empty, until
+  `--leave-out-disk` names it; the image isn't written then
+  (`src/load/unbacked.rs`).
 - `boot`: which loader boots the machine and why (`loader.evidence`), the
   UEFI boot entries with device paths decoded, tied to partitions and kept
   raw (`load_option_hex`), the ESPs' files, GRUB's config, grubenv,

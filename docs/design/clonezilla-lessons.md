@@ -122,7 +122,8 @@ CL8 first.
     device here so it is mounted and backed up (`trigger_automounts`), and
     load's plan has a `not_restored` WARNING note (load/unbacked.rs); an
     own-tree system's other disk is a plan problem with `--leave-out-disk`,
-    as SteamOS's.  ESPs and unmounted LVs are left out of that note (the
+    as SteamOS's (since 2026-12-24 also one that the backup has a raw
+    volume's image of, where a filesystem beside it was mounted).  ESPs and unmounted LVs are left out of that note (the
     boot stage refills an ESP; such an LV has its own); a mounted LV that
     isn't in an own tree has it since 2026-12-23, and so has a filesystem
     that another mount hid, which dump warns of too (src/covered.rs,

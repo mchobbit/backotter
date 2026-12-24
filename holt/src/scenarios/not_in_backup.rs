@@ -7,7 +7,9 @@
 // filesystem that another mount hid (covered.rs, load/covered.rs).  A test
 // for each such warning and for each case that must stay quiet.  A warning
 // only adds words: the plan's problems and commands and the exit status are
-// what they were.
+// what they were.  What the user had refused (2026-12-24) has its tests
+// beside the warning's: a data disk of an own-tree system, though the backup
+// has a raw volume's image of it (load/unbacked.rs `outside`).
 
 use super::audit_probe::{SECTORS, START, ext4, machine, mbr_disk, planned, uuid};
 use super::audit_r2bugreport::planned_on;
@@ -15,11 +17,13 @@ use super::{
     MIB, easyos, kdelinux, puppy, put, run, set_in, tinyhat, ubuntu_core, warning_texts, zimaos,
 };
 use crate::json::Value;
-use crate::load::codes::{Note, NoteCode};
+use crate::load::codes::{Note, NoteCode, Problem, ProblemCode};
 use crate::load::commands::{Built, Cmd};
+use crate::load::layout::Layout;
+use crate::load::target::Mapping;
 use crate::load::{Parsed, Stage, parse_args, reformat};
 use crate::parttable::build::{GptSpec, mbr_entry, write_gpt};
-use crate::probe::{btrfs, lvm, ufs, xfs, zfs};
+use crate::probe::{btrfs, fat, lvm, ufs, xfs, zfs};
 use crate::sys::{FakeRunner, Sys};
 use crate::testutil::Tree;
 use std::fmt::Write as _;
@@ -72,42 +76,69 @@ fn load(v: &Value, t: &Tree, args: &[&str]) -> (u8, String) {
     let Ok(Parsed::Run(o)) = parse_args(&a) else {
         panic!("{a:?}")
     };
-    let sys = Sys::new(t.root(), Box::new(FakeRunner::default()), true);
+    let version = "/usr/sbin/rustic-bko --version";
+    let runner = FakeRunner::default().with(version, "rustic 0.12.0+backotter.14\n");
+    let sys = Sys::new(t.root(), Box::new(runner), true);
     let (code, out, err) = crate::load::run(&o, &v.pretty(), &sys);
     (code, out + &err)
 }
 
 // ---- a mounted filesystem on an LV, left out of an own tree ----
 
-/// A data disk sdk with LVM on its one partition, the volume group nas: the
-/// LV `blob` (dm-20), in use, with nothing on it that is recognised, so an
-/// image in every backup; and LVS, dm-21 on: (name, extents of 4 MiB, what
-/// is on it).
+/// `lvm_disks` of sdk alone.
 fn lvm_disk(t: &Tree, lvs: &[(&str, u64, Vec<u8>)]) {
+    let lvs: Vec<_> = lvs
+        .iter()
+        .map(|(n, x, on)| (*n, *x, 0, on.clone()))
+        .collect();
+    lvm_disks(t, 1, &lvs);
+}
+
+/// The first N of the data disks sdk and sdl, with LVM on the one partition
+/// of each, all in the volume group nas: the LV `blob` (dm-20) on sdk, in
+/// use, with nothing on it that is recognised, so an image in every backup;
+/// and LVS, dm-21 on: (name, extents of 4 MiB, on which of the disks, what is
+/// on it).
+fn lvm_disks(t: &Tree, n: usize, lvs: &[(&str, u64, usize, Vec<u8>)]) {
+    let disks = &[("sdk", 160), ("sdl", 176)][..n];
     let mut blob = vec![0u8; 4 * MIB];
     blob[100_000..100_010].copy_from_slice(b"some bytes");
-    let all: Vec<(&str, u64, Vec<u8>)> = std::iter::once(("blob", 1, blob))
+    let all: Vec<(&str, u64, usize, Vec<u8>)> = std::iter::once(("blob", 1, 0, blob))
         .chain(lvs.iter().cloned())
         .collect();
     let id = |n: &str| format!("{n:x<6}");
-    let mut text = "nas {\nid = \"Nasvgg-aaaa-bbbb-cccc-dddd-eeee-ffffff\"\nseqno = 3\nformat = \"lvm2\"\nstatus = [\"RESIZEABLE\", \"READ\", \"WRITE\"]\nflags = []\nextent_size = 8192\nmax_lv = 0\nmax_pv = 0\nmetadata_copies = 0\n\nphysical_volumes {\n\npv0 {\nid = \"Hc7n2m-aaaa-bbbb-cccc-dddd-eeee-ffffff\"\ndevice = \"/dev/sdk1\"\n\nstatus = [\"ALLOCATABLE\"]\nflags = []\ndev_size = 143360\npe_start = 2048\npe_count = 17\n}\n}\n\nlogical_volumes {\n".to_string();
-    let mut first = 0;
-    for (n, extents, _) in &all {
+    let mut text = "nas {\nid = \"Nasvgg-aaaa-bbbb-cccc-dddd-eeee-ffffff\"\nseqno = 3\nformat = \"lvm2\"\nstatus = [\"RESIZEABLE\", \"READ\", \"WRITE\"]\nflags = []\nextent_size = 8192\nmax_lv = 0\nmax_pv = 0\nmetadata_copies = 0\n\nphysical_volumes {\n".to_string();
+    for (i, (d, _)) in disks.iter().enumerate() {
         let _ = write!(
             text,
-            "\n{n} {{\nid = \"{}-aaaa-bbbb-cccc-dddd-eeee-ffffff\"\nstatus = [\"READ\", \"WRITE\", \"VISIBLE\"]\nflags = []\ncreation_time = 1762300000\ncreation_host = \"nas\"\nsegment_count = 1\n\nsegment1 {{\nstart_extent = 0\nextent_count = {extents}\n\ntype = \"striped\"\nstripe_count = 1\n\nstripes = [\n\"pv0\", {first}\n]\n}}\n}}\n",
-            id(n)
+            "\npv{i} {{\nid = \"{}-aaaa-bbbb-cccc-dddd-eeee-ffffff\"\ndevice = \"/dev/{d}1\"\n\nstatus = [\"ALLOCATABLE\"]\nflags = []\ndev_size = 143360\npe_start = 2048\npe_count = 17\n}}\n",
+            &PVS[i][..6]
         );
-        first += extents;
+    }
+    text += "}\n\nlogical_volumes {\n";
+    let mut first = [0; 2];
+    for (n, extents, pv, _) in &all {
+        let _ = write!(
+            text,
+            "\n{n} {{\nid = \"{}-aaaa-bbbb-cccc-dddd-eeee-ffffff\"\nstatus = [\"READ\", \"WRITE\", \"VISIBLE\"]\nflags = []\ncreation_time = 1762300000\ncreation_host = \"nas\"\nsegment_count = 1\n\nsegment1 {{\nstart_extent = 0\nextent_count = {extents}\n\ntype = \"striped\"\nstripe_count = 1\n\nstripes = [\n\"pv{pv}\", {}\n]\n}}\n}}\n",
+            id(n),
+            first[*pv]
+        );
+        first[*pv] += extents;
     }
     text += "}\n}\n# Generated by LVM2 version 2.03.23(2) (2023-11-21)\n\ncontents = \"Text Format Volume Group\"\nversion = 1\n\ndescription = \"\"\n\ncreation_host = \"nas\"\ncreation_time = 1794670300\n";
-    let mut img = vec![0u8; 72 * MIB];
-    mbr_entry(&mut img[..512], 0, 0, 0x8e, 2048, 143_360);
-    put(&mut img, 2048, &lvm::sample::pv_with(512, 1 << 20, &text));
-    t.disk("sdk", "8:160", &img, 512)
-        .partition("sdk", "sdk1", "8:161", 1, 2048, 143_360, &img)
-        .file("/sys/block/sdk/device/model", "");
-    for (i, (n, extents, on)) in all.iter().enumerate() {
+    for (i, (d, minor)) in disks.iter().enumerate() {
+        let mut pv = lvm::sample::pv_with(512, 1 << 20, &text);
+        pv[544..576].copy_from_slice(PVS[i].as_bytes());
+        let mut img = vec![0u8; 72 * MIB];
+        mbr_entry(&mut img[..512], 0, 0, 0x8e, 2048, 143_360);
+        put(&mut img, 2048, &pv);
+        let (part, nr) = (format!("{d}1"), format!("8:{}", minor + 1));
+        t.disk(d, &format!("8:{minor}"), &img, 512)
+            .partition(d, &part, &nr, 1, 2048, 143_360, &img)
+            .file(&format!("/sys/block/{d}/device/model"), "");
+    }
+    for (i, (n, extents, pv, on)) in all.iter().enumerate() {
         let dm = format!("dm-{}", 20 + i);
         let mut b = vec![0u8; usize::try_from(*extents).unwrap() * 4 * MIB];
         put(&mut b, 0, on);
@@ -120,9 +151,10 @@ fn lvm_disk(t: &Tree, lvs: &[(&str, u64, Vec<u8>)]) {
                     id(n)
                 ),
             )
-            .file(&format!("/sys/block/{dm}/slaves/sdk1"), "")
-            .file(&format!("/sys/block/sdk/sdk1/holders/{dm}"), "")
             .symlink(&format!("/dev/mapper/nas-{n}"), &format!("../{dm}"));
+        let d = disks[*pv].0;
+        t.file(&format!("/sys/block/{dm}/slaves/{d}1"), "")
+            .file(&format!("/sys/block/{d}/{d}1/holders/{dm}"), "");
     }
 }
 
@@ -181,13 +213,41 @@ fn own_trees(add: &dyn Fn(&Tree)) -> Vec<(&'static str, &'static str, Value)> {
     ]
 }
 
+/// The plan's problems of disks that aren't in the backup.
+fn refused_disks(b: &Built) -> Vec<Problem> {
+    let mut p = b.coded_problems().0;
+    p.retain(|p| p.code == ProblemCode::DiskNotInBackup);
+    p
+}
+
+/// The disks in field K of P, one of those.
+fn disks_in(p: &Problem, k: &str) -> Vec<String> {
+    let all = p.field(k).and_then(Value::as_array).unwrap();
+    all.iter()
+        .filter_map(|d| d.as_str().map(str::to_string))
+        .collect()
+}
+
+/// The plan of layout L, the disks it has a target for as PAIRS says.
+fn plan_on(l: &Layout, pairs: &[(&str, &str)]) -> Built {
+    let Ok(Parsed::Run(o)) = parse_args(&["/run/x/l.json".to_string()]) else {
+        unreachable!()
+    };
+    let pairs = pairs.iter().map(|(s, t)| (s.to_string(), t.to_string()));
+    let mapping = Mapping {
+        pairs: pairs.collect(),
+        ..Mapping::default()
+    };
+    crate::load::commands::build(l, &o, &mapping)
+}
+
 /// Beside an LV that is backed up as an image, a mounted ext4 on another LV
 /// of a data disk comes back empty on every own-tree system: one
-/// `not_restored` note says so, naming it as LVM does.  (That disk holds a
-/// backup source, the image, so but for `ZimaOS` nothing refuses it as "not
-/// in the backup": the note is all that is said.)  Mounted nowhere it keeps
-/// the note it had (rawvol.rs `unmounted_lv_note`), and that alone.
-/// Problems and commands are the same either way.
+/// `not_restored` note says so, naming it as LVM does, and that disk is
+/// refused as a data disk without such an image is.  Left out, it gets
+/// nothing, that image neither.  Mounted nowhere, the ext4 keeps the note it
+/// had (rawvol.rs `unmounted_lv_note`), and that alone (`ZimaOS` refuses any
+/// second disk).  Commands are the same either way.
 #[test]
 fn a_mounted_lv_outside_an_own_tree_is_said_to_come_back_empty() {
     let was = own_trees(&|t| share_disk(t, false));
@@ -225,16 +285,42 @@ fn a_mounted_lv_outside_an_own_tree_is_said_to_come_back_empty() {
                 && own[0].contains("stays empty: it was mounted nowhere when the dump was made"),
             "{os}: {own:?}"
         );
-        assert_eq!(b.problems, i.problems, "{os}");
+        let (refused, was) = (refused_disks(&b), refused_disks(&i));
+        assert_eq!(was.len(), usize::from(*os == "ZimaOS"), "{os}: {was:?}");
+        assert_eq!(refused.len(), 1, "{os}: {:?}", b.problems);
+        let (_, tree) = crate::load::unbacked::own_tree(v).unwrap();
         assert_eq!(
-            b.problems
-                .iter()
-                .any(|p| p.contains("--leave-out-disk sdk")),
-            *os == "ZimaOS",
-            "{os}: {:?}",
-            b.problems
+            refused[0].text,
+            format!(
+                "{os}: the dump has sdk (72 MiB) too, of which the backup has only the image of the raw volume nas/blob: its files aren't in the backup ({tree}), so a restore would erase its target and write nothing back but that image, and the ext4 \"share\" on nas/share, which was mounted at /media/share, would come back EMPTY; to leave the disk out (no target, nothing erased or written there, so not that image either), give load --leave-out-disk sdk"
+            )
         );
+        assert_eq!(disks_in(&refused[0], "disks"), ["sdk"], "{os}");
+        assert_eq!(disks_in(&refused[0], "system"), [*disk], "{os}");
+        assert_eq!(refused[0].str_field("os"), Some(*os));
+        let rest = |b: &Built| {
+            let mut all = b.coded_problems().0;
+            all.retain(|p| p.code != ProblemCode::DiskNotInBackup);
+            all
+        };
+        assert_eq!(rest(&b), rest(&i), "{os}");
         assert_eq!(commands(&b), commands(&i), "{os}");
+        let left = Layout::from_json(v.clone()).unwrap();
+        let left = left.leave_out_disks(&["sdk".to_string()]);
+        assert!(left.problems.is_empty(), "{os}: {:?}", left.problems);
+        assert_eq!(
+            left.notes,
+            [
+                "--leave-out-disk: source disk sdk (72 MiB) gets no target and isn't made; the image of the raw volume nas/blob isn't written, and stays in the backup; its files aren't in the backup, and lines of the restored fstab that mount it stay"
+            ],
+            "{os}"
+        );
+        let alone = plan_on(&left.layout, &[(disk, "vdb")]);
+        assert_eq!(alone.coded_problems().0, rest(&b), "{os}");
+        assert!(not_restored(&alone).is_empty(), "{os}: {:?}", alone.notes);
+        let run = commands(&alone);
+        let of_it = |c: &String| ["sdk", "vdc", "nas"].iter().any(|x| c.contains(x));
+        assert!(!run.iter().any(of_it), "{os}: {run:?}");
         assert!(b.unbacked.is_empty() && i.unbacked.is_empty(), "{os}");
     }
 }
@@ -258,29 +344,259 @@ fn an_unmounted_filesystem_is_to_be_mounted() {
     }
 }
 
-/// The whole command line: KDE Linux and that disk are restored as before,
-/// exit 0, and the plan says what comes back empty.
+/// The whole command line: KDE Linux and that disk are refused, until it is
+/// left out; then the plan has nothing of it, nor of its image in the
+/// repository.  With nothing mounted on it, it is restored as before, and
+/// can't be left out.
 #[test]
-fn a_mounted_lv_outside_an_own_tree_is_no_problem() {
+fn a_mounted_lv_outside_an_own_tree_is_refused_until_its_disk_is_left_out() {
+    use crate::load::{EXIT_OK, EXIT_PLAN_PROBLEMS};
     let r = rescue(&["vdc", "vdd"]);
     let maps = ["--map", "nvme0n1=vdc", "--map", "sdk=vdd"];
     for at_media in [true, false] {
         let t = kdelinux::kdelinux_tree(true);
         share_disk(&t, at_media);
         let v = run(&t, true, kdelinux::kdelinux_runner());
-        let (code, text) = load(&v, &r, &maps);
-        assert_eq!(code, crate::load::EXIT_OK, "{text}");
-        assert_eq!(
-            text.contains("nas/share: WARNING: its ext4 \"share\" is made anew, EMPTY"),
-            at_media,
-            "{text}"
-        );
-        // Nothing to accept: it is made anew without a question.
-        let mut a = maps.to_vec();
-        a.extend(["--accept-empty", "dm-21"]);
-        let (code, text) = load(&v, &r, &a);
-        assert_eq!(code, crate::load::EXIT_PLAN_PROBLEMS, "{text}");
+        let with = |more: &[&str]| load(&v, &r, &[&maps, more].concat());
+        let (code, text) = with(&[]);
+        let refusal = "give load --leave-out-disk sdk";
+        let said = [
+            "nas/share: WARNING: its ext4 \"share\" is made anew, EMPTY",
+            refusal,
+        ];
+        assert!(said.iter().all(|s| text.contains(s) == at_media), "{text}");
+        assert_eq!(code == EXIT_PLAN_PROBLEMS, at_media, "{text}");
+        assert_eq!(code == EXIT_OK, !at_media, "{text}");
+        // Nor does the dump leave a disk out whose volume group is in use, so
+        // the refusal doesn't name that way; and there is nothing to accept.
+        let sys = Sys::new(t.root(), Box::new(FakeRunner::default()), true);
+        let no = crate::report::choose_disks(&sys, &["nvme0n1".into()], &[]).unwrap_err();
+        assert!(no.contains("sdk1 is a PV of volume group nas"), "{no}");
+        assert!(!text.contains("--only-disk"), "{text}");
+        let (code, text) = with(&["--accept-empty", "dm-21"]);
+        assert_eq!(code, EXIT_PLAN_PROBLEMS, "{text}");
+        assert_eq!(text.contains(refusal), at_media, "{text}");
+        let repo = ["--repo", "/r", "--password-file", "/pw"];
+        for repo in [&[][..], &repo] {
+            let out = ["--map", "nvme0n1=vdc", "--leave-out-disk", "sdk"];
+            let (code, text) = load(&v, &r, &[&out, repo].concat());
+            if at_media {
+                assert_eq!(code, EXIT_OK, "{text}");
+                let of_it = ["vdd", "sdk1", "dm-2", "blob.img", "raw-write"];
+                assert!(!of_it.iter().any(|x| text.contains(x)), "{text}");
+                assert_eq!(text.contains("!/.bko-holt/**"), !repo.is_empty(), "{text}");
+            } else {
+                assert_eq!(code, EXIT_PLAN_PROBLEMS, "{text}");
+                let why = "--leave-out-disk sdk: it holds KDE Linux's backup tree (/.bko-holt/raw/nas/blob.img)";
+                assert!(text.contains(why), "{text}");
+            }
+        }
     }
+}
+
+/// A volume group on two data disks: both are named, whichever has the image
+/// and whichever the mounted filesystem, as neither can be left out alone.
+/// So are two that have nothing to do with each other.
+#[test]
+fn data_disks_that_go_together_are_refused_together() {
+    use crate::load::{EXIT_OK, EXIT_PLAN_PROBLEMS};
+    let share = "91 1 251:21 / /media/share rw - ext4 /dev/mapper/nas-share rw";
+    let r = rescue(&["vdc", "vdd", "vde"]);
+    let maps = [
+        "--map",
+        "nvme0n1=vdc",
+        "--map",
+        "sdk=vdd",
+        "--map",
+        "sdl=vde",
+    ];
+    for on in [0, 1] {
+        let t = kdelinux::kdelinux_tree(true);
+        lvm_disks(&t, 2, &[("share", 16, on, ext4(0x44, "share"))]);
+        mounted(&t, share);
+        let v = run(&t, true, kdelinux::kdelinux_runner());
+        let pairs = [("nvme0n1", "vdc"), ("sdk", "vdd"), ("sdl", "vde")];
+        let p = refused_disks(&plan_on(&Layout::from_json(v.clone()).unwrap(), &pairs));
+        assert_eq!(p.len(), 1, "{on}: {p:?}");
+        assert_eq!(disks_in(&p[0], "disks"), ["sdk", "sdl"], "{on}");
+        assert_eq!(disks_in(&p[0], "system"), ["nvme0n1"], "{on}");
+        assert_eq!(
+            p[0].text,
+            "KDE Linux: the dump has sdk (72 MiB); sdl (72 MiB) too, of which the backup has only the image of the raw volume nas/blob: their files aren't in the backup (the btrfs top level and the ESP only), so a restore would erase their targets and write nothing back but that image, and the ext4 \"share\" on nas/share, which was mounted at /media/share, would come back EMPTY; to leave the disks out (no target, nothing erased or written there, so not that image either), give load --leave-out-disk sdk --leave-out-disk sdl",
+            "{on}"
+        );
+        assert_eq!(load(&v, &r, &maps).0, EXIT_PLAN_PROBLEMS, "{on}");
+        let (sdk, sdl) = (["--leave-out-disk", "sdk"], ["--leave-out-disk", "sdl"]);
+        let (code, text) = load(&v, &r, &[&maps[..2], &sdk, &sdl].concat());
+        assert_eq!(code, EXIT_OK, "{on}: {text}");
+        for one in [sdk, sdl] {
+            let (code, text) = load(&v, &r, &[&maps[..], &one].concat());
+            assert_eq!(code, EXIT_PLAN_PROBLEMS, "{on}: {text}");
+            let half = "volume group nas spans kept and left-out disks";
+            assert!(text.contains(half), "{on}: {text}");
+        }
+    }
+}
+
+/// What is on the data disk with the raw volume, or beside it, and which
+/// disks of that machine (KDE Linux) are refused for it.
+#[test]
+fn a_data_disk_with_a_raw_volume_is_refused_for_what_was_mounted() {
+    // What it is, what adds it, the disks refused, and the words for it.
+    type Case<'a> = (&'a str, &'a dyn Fn(&Tree), &'a [&'a str], &'a str);
+    // Sdk's second partition, 64 MiB, of type TY, with FS on it.
+    let beside = |t: &Tree, ty: u8, fs: &[u8]| {
+        let mut img = std::fs::read(t.p("/dev/sdk")).unwrap();
+        img.resize(144 * MIB, 0);
+        mbr_entry(&mut img[..512], 1, 0, ty, 147_456, 131_072);
+        put(&mut img, 147_456, fs);
+        t.disk("sdk", "8:160", &img, 512)
+            .partition("sdk", "sdk1", "8:161", 1, 2048, 143_360, &img)
+            .partition("sdk", "sdk2", "8:162", 2, 147_456, 131_072, &img);
+    };
+    let at = |t: &Tree, nr: &str, ty: &str, dev: &str| {
+        mounted(t, &format!("91 1 {nr} / /mnt/x rw - {ty} /dev/{dev} rw"));
+    };
+    let plain = |t: &Tree| data_disk(t, "sdl", (8, 176), &mbr_disk(&ext4(0x33, "plain")));
+    let (none, sdk) = (&[][..], &["sdk"][..]);
+    let cases: [Case<'_>; 8] = [
+        ("the raw volume alone", &|_| (), none, ""),
+        (
+            "a mounted partition",
+            &|t| {
+                beside(t, 0x83, &ext4(0x33, "data"));
+                at(t, "8:162", "ext4", "sdk2");
+            },
+            sdk,
+            ", and the ext4 \"data\" on sdk2, which was mounted at /mnt/x, would come back EMPTY; ",
+        ),
+        (
+            "one that wasn't mounted",
+            &|t| beside(t, 0x83, &ext4(0x33, "data")),
+            none,
+            "",
+        ),
+        (
+            "a Windows partition, which is left empty",
+            &|t| {
+                beside(t, 7, &ntfs());
+                at(t, "8:162", "ntfs3", "sdk2");
+            },
+            sdk,
+            ", and the ntfs on sdk2, which was mounted at /mnt/x, would come back EMPTY; ",
+        ),
+        (
+            "an ESP, which no such warning is about",
+            &|t| {
+                beside(t, 0xef, &fat::sample::fat32(131_072, 7, "OTHER"));
+                at(t, "8:162", "vfat", "sdk2");
+            },
+            none,
+            "",
+        ),
+        // As before: that disk alone, and the words that were there.
+        (
+            "a data disk beside it",
+            &|t| {
+                plain(t);
+                at(t, "8:177", "ext4", "sdl1");
+            },
+            &["sdl"],
+            "the dump has sdl (72 MiB) too, which holds nothing of the backup's tree: its files aren't in the backup (the btrfs top level and the ESP only), so a restore would erase its target and leave it empty; to leave it out (no target, nothing erased or written there), give load --leave-out-disk sdl; or dump again with --only-disk nvme0n1 --only-disk sdk",
+        ),
+        (
+            "a disk like it, and one without an image",
+            &|t| {
+                plain(t);
+                beside(t, 0x83, &ext4(0x55, "data"));
+                at(t, "8:162", "ext4", "sdk2");
+            },
+            &["sdk", "sdl"],
+            "the dump has sdk (144 MiB); sdl (72 MiB) too, of which the backup has only the image of the raw volume nas/blob: their files aren't in the backup (the btrfs top level and the ESP only), so a restore would erase their targets and write nothing back but that image, and the ext4 \"data\" on sdk2, which was mounted at /mnt/x, would come back EMPTY; to leave the disks out",
+        ),
+        (
+            "two raw volumes and two filesystems",
+            &|t| {
+                let (a, b) = (ext4(0x33, "a"), ext4(0x44, "b"));
+                lvm_disk(t, &[("more", 1, vec![0u8; 512]), ("a", 7, a), ("b", 7, b)]);
+                for (nr, lv) in [(22, "a"), (23, "b")] {
+                    mounted(
+                        t,
+                        &format!("9{nr} 1 251:{nr} / /mnt/{lv} rw - ext4 /dev/mapper/nas-{lv} rw"),
+                    );
+                }
+            },
+            sdk,
+            "of which the backup has only the images of the raw volumes nas/blob, nas/more: its files aren't in the backup (the btrfs top level and the ESP only), so a restore would erase its target and write nothing back but those images, and the ext4 \"a\" on nas/a, which was mounted at /mnt/a, and the ext4 \"b\" on nas/b, which was mounted at /mnt/b, would come back EMPTY; to leave the disk out (no target, nothing erased or written there, so not those images either), give load --leave-out-disk sdk",
+        ),
+    ];
+    for (what, add, disks, says) in cases {
+        let t = kdelinux::kdelinux_tree(true);
+        lvm_disk(&t, &[]);
+        add(&t);
+        let v = run(&t, true, kdelinux::kdelinux_runner());
+        let p = refused_disks(&planned_on(&v, "nvme0n1"));
+        assert_eq!(p.len(), usize::from(!disks.is_empty()), "{what}: {p:?}");
+        if let [p] = &p[..] {
+            assert_eq!(disks_in(p, "disks"), disks, "{what}");
+            assert!(p.text.contains(says), "{what}: {}", p.text);
+        }
+    }
+}
+
+/// Where no way out of a refusal would be left, or nothing is lost, there is
+/// none: a volume group that is on the system's own disk too, a dump that
+/// refused and so has no tree, and a filesystem that was read in the place of
+/// one of the tree's.
+#[test]
+fn a_data_disk_that_cant_be_left_out_or_was_read_is_not_refused_for_that() {
+    let t = kdelinux::kdelinux_tree(true);
+    share_disk(&t, true);
+    let v = run(&t, true, kdelinux::kdelinux_runner());
+    // V with its list at K changed by F.
+    let edited = |k: &[&str], f: &dyn Fn(&mut Vec<Value>)| {
+        let mut v = v.clone();
+        let Some(Value::Arr(list)) = v.at_mut(k) else {
+            panic!("{k:?}")
+        };
+        f(list);
+        v
+    };
+    let refused = |what: &str, v: &Value, n: usize| {
+        let plan = planned_on(v, "nvme0n1");
+        assert_eq!(refused_disks(&plan).len(), n, "{what}: {:?}", plan.problems);
+        plan
+    };
+    refused("as it is", &v, 1);
+    let pvs = ["storage", "lvm", "volume_groups", "0", "physical_volumes"];
+    let pv = crate::json::parse(r#"{"name": "pv1", "device": "nvme0n1p1"}"#).unwrap();
+    let both = edited(&pvs, &|all| all.push(pv.clone()));
+    let plan = refused("on the system's disk too", &both, 0);
+    assert_eq!(whats(&not_restored(&plan)), [("not_in_tree", "dm-21")]);
+    let layout = Layout::from_json(both).unwrap();
+    for d in ["sdk", "nvme0n1"] {
+        let no = layout.leave_out_disks(&[d.to_string()]).problems;
+        let why = format!("--leave-out-disk {d}: it holds KDE Linux's backup tree (");
+        assert!(no[0].starts_with(&why), "{no:?}");
+    }
+    let bare = edited(&["storage", "backup_sources"], &|all| {
+        all.retain(|b| b.get_str("fstype") == Some("raw"));
+    });
+    // (As before: the system's own disk is refused, for having no tree.)
+    let plan = refused("without a tree", &bare, 1);
+    assert_eq!(disks_in(&refused_disks(&plan)[0], "disks"), ["nvme0n1"]);
+    let over = edited(&["storage", "mounts"], &|all| {
+        let by = r#"{"target": "/system", "source": "/dev/mapper/nas-share", "fstype": "ext4", "device": "dm-21", "root": "/"}"#;
+        for m in all {
+            match m.get_str("target") {
+                Some("/system") => m.put("covered_by", crate::json::parse(by).unwrap()),
+                Some("/media/share") => set_in(m, &["target"], "/system".into()),
+                _ => (),
+            }
+        }
+    });
+    let plan = refused("read as the tree's", &over, 0);
+    assert!(whats(&not_restored(&plan)).contains(&("covering", "dm-21")));
 }
 
 /// Device DEVID of a btrfs on two of 32 MiB.
@@ -1740,7 +2056,7 @@ fn an_idle_pool_is_said_on_netbsd_openbsd_and_illumos() {
         w,
         format!("{}{IMPORT}; {CLEAR}", on("c5t0d0s0", "c5t0d0")).replace("as it stands", stands)
     );
-    let layout = crate::load::layout::Layout::from_json(v).unwrap();
+    let layout = Layout::from_json(v).unwrap();
     let only = layout.only_pools(&["rpool".to_string()]);
     assert_eq!(only.problems, Vec::<String>::new());
     assert_eq!(
@@ -1900,7 +2216,7 @@ fn whats(n: &[Note]) -> Vec<(&str, &str)> {
 /// from, but that plan B has on top at none of the places where it was: their
 /// files don't go back on them.
 fn displaced(v: &Value, b: &Built) -> Vec<String> {
-    let layout = crate::load::layout::Layout::from_json(v.clone()).unwrap();
+    let layout = Layout::from_json(v.clone()).unwrap();
     // (`planned` gives sdq, sdr... to the disks, in their order.)
     let used = layout.disks.iter().filter(|d| d.used);
     let to: Vec<(String, String)> = used
@@ -2736,11 +3052,11 @@ fn a_left_out_pool_that_hid_a_disk_gives_it_nothing() {
         said.len() == 1 && said[0].contains(" hidden there by media (zfs), "),
         "{said:?}"
     );
-    let layout = crate::load::layout::Layout::from_json(v).unwrap();
+    let layout = Layout::from_json(v).unwrap();
     let only = layout.only_pools(&["tank".to_string()]);
     assert_eq!(only.problems, Vec::<String>::new());
     let to = ["sda", "sdk", "sdl", "sdn"].iter().zip("qrst".chars());
-    let mapping = crate::load::target::Mapping {
+    let mapping = Mapping {
         pairs: to
             .map(|(d, to)| (d.to_string(), format!("sd{to}")))
             .collect(),
@@ -2887,22 +3203,27 @@ fn a_hidden_mount_that_loses_nothing_is_not_said() {
     quiet("the stick's /run", run, &[]);
 }
 
+/// The start of an NTFS of 64 MiB.
+fn ntfs() -> Vec<u8> {
+    let mut b = vec![0u8; 65536];
+    b[3..11].copy_from_slice(b"NTFS    ");
+    b[11..13].copy_from_slice(&512u16.to_le_bytes());
+    b[13] = 8;
+    b[0x28..0x30].copy_from_slice(&(SECTORS - 1).to_le_bytes());
+    b[0x48..0x50].copy_from_slice(&0x0123_4567_89ab_cdefu64.to_le_bytes());
+    b[510..512].copy_from_slice(&[0x55, 0xaa]);
+    b
+}
+
 /// A partition that the restore leaves empty anyhow (an NTFS), under
 /// another: it isn't said to be made.  Where fstab names it, the restore
 /// mounts nothing there, and the one that hid it gets nothing back either.
 /// Over another it has no note of its own: that is what format's says.
 #[test]
 fn a_windows_partition_and_another_at_one_place() {
-    let mut ntfs = vec![0u8; 65536];
-    ntfs[3..11].copy_from_slice(b"NTFS    ");
-    ntfs[11..13].copy_from_slice(&512u16.to_le_bytes());
-    ntfs[13] = 8;
-    ntfs[0x28..0x30].copy_from_slice(&(SECTORS - 1).to_le_bytes());
-    ntfs[0x48..0x50].copy_from_slice(&0x0123_4567_89ab_cdefu64.to_le_bytes());
-    ntfs[510..512].copy_from_slice(&[0x55, 0xaa]);
     let t = machine("not-in-backup-ntfs", "", "");
     data_disk(&t, "sdk", (8, 160), &mbr_disk(&ext4(0x33, "old")));
-    data_disk(&t, "sdl", (8, 176), &mbr_disk(&ntfs));
+    data_disk(&t, "sdl", (8, 176), &mbr_disk(&ntfs()));
     let (ext, win) = (
         "8:161 / /srv rw - ext4 /dev/sdk1 rw",
         "8:177 / /srv rw - ntfs3 /dev/sdl1 rw",
@@ -3577,11 +3898,11 @@ fn no_recorded_machine_has_a_hidden_filesystem() {
         twin.put("source", "/dev/xd9e");
         twin.put("device", "xd9e");
         mounts.push(twin);
-        let layout = crate::load::layout::Layout::from_json(v).unwrap();
+        let layout = Layout::from_json(v).unwrap();
         let Ok(Parsed::Run(opts)) = parse_args(&["l.json".to_string()]) else {
             unreachable!()
         };
-        let mapping = crate::load::target::Mapping::default();
+        let mapping = Mapping::default();
         let b = crate::load::commands::build(&layout, &opts, &mapping);
         assert!(
             hidden_notes(&b)

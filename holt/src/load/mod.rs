@@ -546,9 +546,10 @@ Rebuilds the disks LAYOUT.json (from `bko-holt dump`) describes, in stages:
                     card, a data disk) and whose files aren't in the
                     backup, gets no target and isn't made; a target that is
                     that disk is refused.  Without it, a layout with such a
-                    disk is a problem; give every stage the same.  Any other
-                    system's: a disk whose partition table load can't make
-                    (the plan says so) and that the system doesn't need
+                    disk is a problem; give every stage the same.  An image
+                    the backup has of an LV on it isn't written either.  Any
+                    other system's: a disk whose partition table load can't
+                    make (the plan says so) and that the system doesn't need
   --only-disk DISK  a disk attached here that load may use (repeat for
                     more); every other disk here is left alone: never a
                     target, never written.  --only-disk nvme0n1

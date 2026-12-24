@@ -747,9 +747,40 @@ impl Layout {
                 .any(|s| self.on_disks(s, disks, depth + 1))
     }
 
+    /// DISK and the disks that can only be left out with it: something is on
+    /// both that `drop_disks` can't do half of.
+    pub(crate) fn tied_disks(&self, disk: &str) -> Vec<String> {
+        let mut spans: Vec<Vec<&str>> = Vec::new();
+        for (list, devs) in [
+            (&["storage", "md_arrays"][..], &["md", "members"][..]),
+            (&["storage", "lvm", "volume_groups"], &["physical_volumes"]),
+            (&["storage", "dm_devices"], &["slaves"]),
+            (&["storage", "btrfs"], &["devices"]),
+        ] {
+            spans.extend(self.arr(list).iter().map(|x| {
+                let devs = x.arr_at(devs).iter();
+                devs.filter_map(|d| d.as_str().or(d.get_str("device")))
+                    .collect()
+            }));
+        }
+        let on = |devs: &[&str], disks: &[String]| devs.iter().any(|d| self.on_disks(d, disks, 0));
+        let mut out = vec![disk.to_string()];
+        loop {
+            let more = self.disks.iter().map(|d| &d.name).find(|n| {
+                let it = std::slice::from_ref(*n);
+                !out.contains(n) && spans.iter().any(|x| on(x, &out) && on(x, it))
+            });
+            match more {
+                Some(n) => out.push(n.clone()),
+                None => return out,
+            }
+        }
+    }
+
     /// Takes `OUT_DISKS` out of V (this layout's JSON), with the md arrays,
     /// volume groups, device-mapper devices and btrfs filesystems on them;
-    /// one that is on a kept disk too is a problem of FLAG's.
+    /// one that is on a kept disk too is a problem of FLAG's
+    /// (`tied_disks` goes by the same four).
     fn drop_disks(
         &self,
         v: &mut Value,
@@ -849,7 +880,8 @@ impl Layout {
     /// docs/design/steamos.md): `SteamOS`'s only, whose backup is its eight
     /// partitions, and only a disk that holds none of those; likewise the
     /// other systems whose backup is their own tree (load/unbacked.rs), a
-    /// disk that holds none of it (`holds_no_source`); any other's, a disk
+    /// disk that holds none of it (`holds_no_source`) or that a restore isn't
+    /// to make all the same (`outside`); any other's, a disk
     /// whose table load can't make and the system doesn't need
     /// (load/unmakeable.rs).
     pub fn leave_out_disks(&self, names: &[String]) -> LeftOut {
@@ -862,6 +894,8 @@ impl Layout {
         // a disk none of the tree is on, likewise.
         let own = super::unbacked::own_tree(&self.v);
         let tree_devs = super::unbacked::source_devices(self);
+        let outside = own.map(|_| super::unbacked::outside(self));
+        let outside = outside.unwrap_or_default();
         for n in names {
             let Some(d) = self.disk(n) else {
                 problems.push(format!("--leave-out-disk {n}: the layout has no disk {n}"));
@@ -881,7 +915,9 @@ impl Layout {
                     "SteamOS"
                 }
                 (None, Some((os, _))) => {
-                    if !super::unbacked::holds_no_source(self, &tree_devs, n) {
+                    if !super::unbacked::holds_no_source(self, &tree_devs, n)
+                        && !outside.contains(n)
+                    {
                         let on: Vec<String> = self
                             .arr(&["storage", "backup_sources"])
                             .iter()
@@ -897,6 +933,7 @@ impl Layout {
                         ));
                         continue;
                     }
+                    then = super::unbacked::images_stay(self, n) + &then;
                     os
                 }
                 (None, None) => match super::unmakeable::leave_out(self, n) {
@@ -1315,6 +1352,45 @@ mod tests {
             e,
             "schema Some(9) isn't one this bko-holt knows (it reads schema 1)"
         );
+    }
+
+    #[test]
+    fn disks_that_go_together() {
+        let disk = |n: &str| {
+            format!(
+                r#"{{"name": "{n}", "partitions": [{{"name": "{n}1", "number": 1, "start_lba": 2048, "sectors": 2048, "type": "0x83"}}]}}"#
+            )
+        };
+        let disks: Vec<String> = ["sda", "sdb", "sdc", "sdd", "sde", "sdf", "sdg"]
+            .map(disk)
+            .to_vec();
+        // An array on sda and sdb, a volume group on it and sdc; a btrfs on
+        // sde and on the container on sdd; the group on sdf has another PV,
+        // which is on nothing here.
+        let l = Layout::from_json(
+            crate::json::parse(&format!(
+                r#"{{"format": "bko-holt", "schema": 1, "os": {{"id": "debian", "version_id": "13"}}, "storage": {{"disks": [{}],
+                    "md_arrays": [{{"name": "md0", "md": {{"members": [{{"device": "sda1"}}, {{"device": "sdb1"}}]}}}}],
+                    "lvm": {{"volume_groups": [
+                        {{"name": "a", "physical_volumes": [{{"name": "pv0", "device": "md0"}}, {{"name": "pv1", "device": "sdc1"}}]}},
+                        {{"name": "b", "physical_volumes": [{{"name": "pv0", "device": "sdf1"}}, {{"name": "pv1", "device": null}}]}}]}},
+                    "dm_devices": [{{"name": "dm-0", "slaves": ["sdd1"]}}],
+                    "btrfs": [{{"uuid": "u", "devices": ["dm-0", "sde1"]}}]}}}}"#,
+                disks.join(", ")
+            ))
+            .unwrap(),
+        )
+        .unwrap();
+        for (disk, with) in [
+            ("sda", &["sda", "sdb", "sdc"][..]),
+            ("sdc", &["sdc", "sda", "sdb"]),
+            ("sdd", &["sdd", "sde"]),
+            ("sde", &["sde", "sdd"]),
+            ("sdf", &["sdf"]),
+            ("sdg", &["sdg"]),
+        ] {
+            assert_eq!(l.tied_disks(disk), with, "{disk}");
+        }
     }
 
     #[test]

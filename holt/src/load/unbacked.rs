@@ -24,7 +24,10 @@
 //!   - on an own-tree system, a whole other disk none of the tree is on: a
 //!     plan problem, as `SteamOS`'s (the user's call of 2026-12-03,
 //!     docs/design/steamos.md), with `--leave-out-disk` to leave it
-//!     untouched (`other_disk_problems`; layout.rs `leave_out_disks`).
+//!     untouched (`other_disk_problems`; layout.rs `leave_out_disks`).  So
+//!     is one that the backup has only raw volumes' images of, where a
+//!     filesystem beside them was mounted (the user's call of 2026-12-24;
+//!     `outside`).
 //!
 //! `SteamOS` has its own of both (load/steamos.rs `steamos_layout_problems`).
 //! An LV mounted nowhere has its own note (rawvol.rs `unmounted_lv_note`);
@@ -93,6 +96,120 @@ pub(crate) fn holds_no_source(layout: &Layout, devs: &[String], disk: &str) -> b
     }
     let d = [disk.to_string()];
     !devs.iter().any(|x| layout.on_disks(x, &d, 0))
+}
+
+/// The used disks of an own-tree system that a restore isn't to make, as the
+/// files on them aren't in the backup:
+///   - those that hold none of its sources (`holds_no_source`);
+///   - those whose only sources are raw volumes (a virtual machine's disk on
+///     LVM), where a filesystem beside them was mounted: it would come back
+///     empty.  With nothing mounted there, what a backup of that disk can
+///     have is in this one, and it is made.
+///
+/// Disks that can only be left out together (`Layout::tied_disks`) are named
+/// together.  With one of the tree's own among them there is no way out, and
+/// `Builder::unbacked_note` alone says what comes back empty.
+pub(crate) fn outside(layout: &Layout) -> Vec<String> {
+    let devs = source_devices(layout);
+    let raw = raw_volumes(layout);
+    let mut files = devs.clone();
+    files.retain(|d| !raw.contains(d));
+    let of_tree = |d: &str| !holds_no_source(layout, &files, d);
+    let lost = mounted_outside(layout);
+    let empty = |d: &str| {
+        let d = [d.to_string()];
+        holds_no_source(layout, &devs, &d[0])
+            || lost.iter().any(|(on, _)| layout.on_disks(&on[0], &d, 0))
+    };
+    let used: Vec<&str> = layout
+        .disks
+        .iter()
+        .filter(|d| d.used)
+        .map(|d| d.name.as_str())
+        .collect();
+    // (A dump that refused has no disk with the tree.)
+    let tree = used.iter().any(|d| of_tree(d));
+    let refused = |d: &str| {
+        let with = layout.tied_disks(d);
+        tree && !with.iter().any(|x| of_tree(x)) && with.iter().any(|x| empty(x))
+    };
+    used.into_iter()
+        .filter(|d| holds_no_source(layout, &devs, d) || refused(d))
+        .map(str::to_string)
+        .collect()
+}
+
+/// The devices of LAYOUT's raw volumes, whose images the backup has
+/// (`crate::qubes`).
+fn raw_volumes(layout: &Layout) -> Vec<String> {
+    let raw = |d: &&Value| d.get("raw_volume").is_some_and(|r| !r.is_null());
+    let all = layout.arr(&["storage", "dm_devices"]).iter();
+    all.filter(raw).filter_map(|d| s(d, "name")).collect()
+}
+
+/// The images that the backup has of raw volumes on DISKS, within a sentence,
+/// and whether they are several; None: it has none.
+fn raw_images_on(layout: &Layout, disks: &[String]) -> Option<(String, bool)> {
+    let mut raw = raw_volumes(layout);
+    raw.retain(|d| layout.on_disks(d, disks, 0));
+    let raw: Vec<String> = raw.iter().filter_map(|d| lv_name(layout, d)).collect();
+    match &raw[..] {
+        [] => None,
+        [one] => Some((format!("image of the raw volume {one}"), false)),
+        _ => Some((
+            format!("images of the raw volumes {}", raw.join(", ")),
+            true,
+        )),
+    }
+}
+
+/// What `--leave-out-disk` DISK says of the images that the backup has of raw
+/// volumes on it.
+pub(crate) fn images_stay(layout: &Layout, disk: &str) -> String {
+    match raw_images_on(layout, &[disk.to_string()]) {
+        None => String::new(),
+        Some((image, false)) => format!("; the {image} isn't written, and stays in the backup"),
+        Some((images, true)) => format!("; the {images} aren't written, and stay in the backup"),
+    }
+}
+
+/// The filesystems that were mounted when an own-tree system's dump was made
+/// but that no source of the backup is on: the devices of each (a btrfs's
+/// all), and where it was mounted.  Not one that was read at the tree's own
+/// place (load/covered.rs), nor an ESP (the module doc).
+fn mounted_outside(layout: &Layout) -> Vec<(Vec<String>, Vec<String>)> {
+    let v = &layout.v;
+    let sources = source_devices(layout);
+    let hidden = crate::covered::Hidden::of(v);
+    let mut out: Vec<(Vec<String>, Vec<String>)> = Vec::new();
+    for e in layout.arr(&["storage", "mounts"]) {
+        let devs = crate::covered::devices(v, e);
+        let devs: Vec<String> = devs.iter().map(ToString::to_string).collect();
+        let Some(at) = s(e, "target").filter(|_| !devs.is_empty()) else {
+            continue;
+        };
+        if devs.iter().any(|d| sources.contains(d))
+            || hidden.has_read(v, &devs)
+            || crate::covered::is_esp(v, e)
+        {
+            continue;
+        }
+        match out.iter_mut().find(|(d, _)| d.contains(&devs[0])) {
+            Some((_, all)) => all.push(at),
+            None => out.push((devs, vec![at])),
+        }
+    }
+    out
+}
+
+/// The LV that SRC is, as VG/LV; None: it isn't one.
+fn lv_name(layout: &Layout, src: &str) -> Option<String> {
+    let d = layout.device(src)?;
+    let dm = |k: &str| d.at(&["dm", k]).and_then(Value::as_str);
+    (dm("target")? == "lvm").then(|| match (dm("vg"), dm("lv")) {
+        (Some(vg), Some(lv)) => format!("{vg}/{lv}"),
+        _ => src.to_string(),
+    })
 }
 
 /// Whether the partition D is an ESP by its type (GPT's or MBR's 0xef).
@@ -548,19 +665,20 @@ impl Builder<'_> {
             .is_some_and(|c| self.unbacked(dev, c).is_some_and(|(_, _, mounted)| !mounted))
     }
 
-    /// On an own-tree system, a plan problem for each used disk that holds
-    /// none of the tree: its files aren't in the backup, and a restore would
-    /// erase its target and leave it empty.  `--leave-out-disk` leaves it
-    /// out of the layout, and so out of this check.
+    /// On an own-tree system, a plan problem for the used disks that hold
+    /// none of the tree (`outside`): their files aren't in the backup, and a
+    /// restore would erase their targets and leave them empty.
+    /// `--leave-out-disk` leaves one out of the layout, and so out of this
+    /// check; with it the raw volumes on it, whose images the backup has.
     pub(crate) fn other_disk_problems(&mut self) {
         let Some((os, tree)) = own_tree(&self.layout.v) else {
             return;
         };
-        let devs = source_devices(self.layout);
+        let out = outside(self.layout);
         let mut others = Vec::new();
         let mut system = Vec::new();
         for d in self.layout.disks.iter().filter(|d| d.used) {
-            if holds_no_source(self.layout, &devs, &d.name) {
+            if out.contains(&d.name) {
                 others.push((d.name.clone(), d.describe()));
             } else {
                 system.push(d.name.clone());
@@ -573,12 +691,37 @@ impl Builder<'_> {
         }
         let names: Vec<&str> = others.iter().map(|(n, _)| n.as_str()).collect();
         let what: Vec<&str> = others.iter().map(|(_, d)| d.as_str()).collect();
-        let text = format!(
-            "{os}: the dump has {} too, which holds nothing of the backup's tree: its files aren't in the backup ({tree}), so a restore would erase its target and leave it empty; to leave it out (no target, nothing erased or written there), give load --leave-out-disk {}; or dump again with --only-disk {}",
-            what.join("; "),
-            names.join(" --leave-out-disk "),
-            system.join(" --only-disk ")
-        );
+        let what = what.join("; ");
+        let without = names.join(" --leave-out-disk ");
+        let text = match raw_images_on(self.layout, &out) {
+            None => format!(
+                "{os}: the dump has {what} too, which holds nothing of the backup's tree: its files aren't in the backup ({tree}), so a restore would erase its target and leave it empty; to leave it out (no target, nothing erased or written there), give load --leave-out-disk {without}; or dump again with --only-disk {}",
+                system.join(" --only-disk ")
+            ),
+            // (dump --only-disk refuses to leave out a volume group in use.)
+            Some((images, many)) => {
+                let that = if many { "those images" } else { "that image" };
+                let (its, targets, disks) = if others.len() == 1 {
+                    ("its", "its target", "the disk")
+                } else {
+                    ("their", "their targets", "the disks")
+                };
+                let mut lost = mounted_outside(self.layout);
+                lost.retain(|(on, _)| self.layout.on_disks(&on[0], &out, 0));
+                let lost: Vec<String> = lost
+                    .iter()
+                    .map(|(on, at)| self.lost_mount(on, at))
+                    .collect();
+                let empty = if lost.is_empty() {
+                    String::new()
+                } else {
+                    format!(", and {}, would come back EMPTY", lost.join(", and "))
+                };
+                format!(
+                    "{os}: the dump has {what} too, of which the backup has only the {images}: {its} files aren't in the backup ({tree}), so a restore would erase {targets} and write nothing back but {that}{empty}; to leave {disks} out (no target, nothing erased or written there, so not {that} either), give load --leave-out-disk {without}"
+                )
+            }
+        };
         // `disks`: what --leave-out-disk takes, one a disk (bko-rescue's
         // offer to leave them out, holt-json.md "Plan problems").
         self.coded(
@@ -587,6 +730,24 @@ impl Builder<'_> {
                 .with("system", system)
                 .with("os", os),
         );
+    }
+
+    /// The filesystem on the devices ON that was mounted at each of AT
+    /// (`mounted_outside`), within a sentence.
+    fn lost_mount(&self, on: &[String], at: &[String]) -> String {
+        let c = self.layout.content(&on[0]);
+        let of = |k: &str| c.and_then(|c| s(c, k));
+        let ty = of("type").unwrap_or_else(|| "filesystem".into());
+        let label = of("label").map(|l| format!(" \"{l}\"")).unwrap_or_default();
+        let on = on
+            .iter()
+            .map(|d| self.lv_name(d).unwrap_or_else(|| d.clone()));
+        let on: Vec<String> = on.collect();
+        format!(
+            "the {ty}{label} on {}, which was mounted at {}",
+            on.join(" and "),
+            at.join(", ")
+        )
     }
 
     /// SRC, a filesystem C format makes, when no backup source has it:
@@ -678,12 +839,7 @@ impl Builder<'_> {
 
     /// The LV that SRC is, as VG/LV; None: it isn't one.
     pub(crate) fn lv_name(&self, src: &str) -> Option<String> {
-        let d = self.layout.device(src)?;
-        let dm = |k: &str| d.at(&["dm", k]).and_then(Value::as_str);
-        (dm("target")? == "lvm").then(|| match (dm("vg"), dm("lv")) {
-            (Some(vg), Some(lv)) => format!("{vg}/{lv}"),
-            _ => src.to_string(),
-        })
+        lv_name(self.layout, src)
     }
 
     /// Whether an LV is among DEVS, a filesystem's devices.

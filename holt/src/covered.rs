@@ -774,6 +774,17 @@ impl Hidden {
         Self { found, seen }
     }
 
+    /// Whether a filesystem on DEVS was the one seen where dump V's backup
+    /// reads one of its sources.
+    pub(crate) fn has_read(&self, v: &Value, devs: &[String]) -> bool {
+        let entries = v.arr_at(&["storage", "mounts"]);
+        v.arr_at(&["storage", "backup_sources"])
+            .iter()
+            .filter_map(|b| self.seen_at(entries, b.get_str("from")?))
+            .filter_map(|e| e.get_str("device"))
+            .any(|d| devs.iter().any(|x| x == d))
+    }
+
     /// The mount of ENTRIES (`storage.mounts`) that was seen at the mount
     /// point AT; None: none of them was (a memory filesystem, or what is
     /// mounted above AT), or the dump can't tell which.

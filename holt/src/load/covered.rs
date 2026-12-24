@@ -84,13 +84,7 @@ impl Builder<'_> {
     /// was mounted over a backup source's place: `covered_notes` says where
     /// they go.
     pub(crate) fn read_as_cover(&self, devs: &[String]) -> bool {
-        let v = &self.layout.v;
-        let entries = v.arr_at(&["storage", "mounts"]);
-        v.arr_at(&["storage", "backup_sources"])
-            .iter()
-            .filter_map(|b| self.hidden.seen_at(entries, b.get_str("from")?))
-            .filter_map(|e| e.get_str("device"))
-            .any(|d| devs.iter().any(|x| x == d))
+        self.hidden.has_read(&self.layout.v, devs)
     }
 
     /// Whether the format stage makes the filesystem of E (an entry of

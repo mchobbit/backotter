@@ -2027,7 +2027,10 @@ The codes come from two places.  bko-holt's are for `holt-json.md` (D12):
   problem, an old disk that holds none of the backup of a system whose
   backup is its own tree only (KDE Linux, Tiny Hat, Puppy, EasyOS, Ubuntu
   Core, ZimaOS, SteamOS); restoring it would erase its new disk and leave it
-  empty.  Disks asks once, when its first plan has it and before a disk
+  empty.  (Since 2026-12-24 also one that the backup has a raw volume's image
+  of, but no files.  bko-holt's text says so, and that the image isn't
+  written either; the question's own words, that nothing on the disk is in
+  the backup, don't yet.)  Disks asks once, when its first plan has it and before a disk
   is chosen for it ("Leave a disk out?", the focus on No, Esc no): a yes
   passes `--leave-out-disk SRC` for each of the problem's `disks` from
   then on, drops their `--map`, and the overview shows the disk "left

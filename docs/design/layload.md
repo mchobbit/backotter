@@ -1079,7 +1079,10 @@ bko-holt load LAYOUT.json [--through STAGE | --only STAGE] [--commit]
   The source disk SRC, which holds none of the tree and so is not in the
   backup (an SD card, a data disk), gets no target and isn't made; a target
   that is that disk is refused.  Without it such a disk is a plan problem,
-  which names the flag.  Each stage needs the same.  Any other system's
+  which names the flag.  So is, since 2026-12-24, one that the backup has a
+  raw volume's image of (an LV that is a virtual machine's disk) but not the
+  files that were mounted beside it; left out, that image isn't written
+  either.  Each stage needs the same.  Any other system's
   (2026-12-22, load/unmakeable.rs): a disk whose partition table load can't
   make and that the system doesn't need; what the backup has of it goes into
   the filesystem above.

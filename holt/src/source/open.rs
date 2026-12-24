@@ -4650,15 +4650,19 @@ impl<'a> Opener<'a> {
             let got = self.probe(
                 &["mount", "-t", "zfs", "-o", opts, ds, &probe],
                 &probe,
-                |s| s.h.list(&probe).is_empty(),
+                |s| s.h.empty(&probe),
             )?;
             match got {
-                Some(true) => self.note(format!(
+                Some(Some(true)) => self.note(format!(
                     "ZFS {ds} ({what}) isn't mounted and holds no files: nothing to back up"
                 )),
-                Some(false) => unmounted(
+                Some(Some(false)) => unmounted(
                     self,
                     format!("{what}: not mounted, not backed up; it holds files"),
+                ),
+                Some(None) => unmounted(
+                    self,
+                    format!("{what}: not mounted, not backed up; its files can't be listed, so whether it holds any can't be told"),
                 ),
                 None => unmounted(
                     self,
@@ -4919,7 +4923,8 @@ impl<'a> Opener<'a> {
             if hidden.iter().any(|h| below(rel, &h.2)) {
                 continue;
             }
-            let files = !self.h.list(mp).is_empty();
+            // (Not to be listed counts as holding some.)
+            let files = self.h.empty(mp) != Some(true);
             self.note(format!(
                 "{}ZFS {ds}'s mount point {rel} isn't a directory on fstab's {file} ({src}), so the installed system mounts {file} over it: mounted before {file}, as there, its files are hidden under {file}{}",
                 if files { "WARNING: " } else { "" },

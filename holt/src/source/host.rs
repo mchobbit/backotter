@@ -85,8 +85,14 @@ pub trait Host {
     fn readlink(&self, path: &str) -> Option<String>;
     /// PATH with every link resolved (a device's /dev path).
     fn realpath(&self, path: &str) -> Option<String>;
-    /// The names in directory PATH.
+    /// The names in directory PATH; none, too, when it can't be listed
+    /// (`empty`).
     fn list(&self, path: &str) -> Vec<String>;
+    /// Whether directory PATH has nothing in it; None when it can't be
+    /// listed.
+    fn empty(&self, path: &str) -> Option<bool> {
+        Some(self.list(path).is_empty())
+    }
     /// A directory of our own (mode 0700), with its parents.
     ///
     /// # Errors
@@ -286,6 +292,13 @@ impl Host for RealHost {
             .unwrap_or_default();
         v.sort();
         v
+    }
+
+    fn empty(&self, path: &str) -> Option<bool> {
+        match std::fs::read_dir(path).ok()?.next() {
+            None => Some(true),
+            Some(e) => e.ok().map(|_| false),
+        }
     }
 
     fn mkdir(&self, path: &str) -> Result<(), String> {

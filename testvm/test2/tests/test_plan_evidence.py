@@ -447,6 +447,57 @@ class Canary(Case):
                     self.assertEqual(has, had)
                 self.assertEqual(out[0]["extra"]["ran_on"], rows[-1]["host"])
 
+    def test_a_canary_runs_for_its_class(self):
+        """The shared file and the plumbing change together: freebsd15-ufs, the canary, runs, and not the stalest beside it.
+        Held, it stands for nobody and is left out of canary-verified; free again, it is due."""
+        doc = json.loads(W.read(SPEC))
+        for c in B3:
+            doc["entries"][c[5:]]["harness"].append(EXTRA)
+        for what, kw in (("plumbing", {}), ("host", {"kernel": "6.13.9"})):
+            W.reset(BASE)
+            W.edit(SPEC, json.dumps(doc), commit=True)
+            seeds = W.seed(W.plan(STIC + " plan", universe=B3), age={B3[1]: 48})
+            W.edit(EXTRA, "# A\n", commit=True)
+            p = W.plan(STIC + " plan", seeds, universe=B3)
+            self.assertEqual([c.cell for c in p.due()], [B3[1]])        # (the stalest, with the plumbing as it was)
+            if what == "plumbing":
+                W.edit("testvm/vm-run", "# new\n", commit=True)
+            with self.subTest(what):
+                p, rows, out, _ = self.go(STIC, seeds, universe=B3, facts=W.facts(**kw))
+                self.assertEqual([st(p, c) for c in B3], [("due", "class:B3")] + [("class-pending", "class:B3")] * 2)
+                self.assertEqual({r["via"] for r in out}, {rows[-1]["id"]})
+                self.assertEqual({c.status for c in W.plan(STIC + " plan", rows + out, universe=B3, facts=W.facts(**kw)).cells}, {"current"})
+            with self.subTest(what + ", held"):
+                p, rows, out, _ = self.go(STIC, seeds, universe=B3, facts=W.facts(**kw), holds={B3[0][5:]: "broken"})
+                self.assertEqual([st(p, c)[0] for c in B3], ["not-runnable", "due", "class-pending"])
+                # (a mate has passed by now: it stands for the others, and the canary runs itself all the same)
+                p, _, out, _ = self.go(STIC, rows + out, universe=B3, facts=W.facts(**kw))
+                self.assertEqual([st(p, c) for c in B3], [("due", "canary:" + what)] + [("current", None)] * 2)
+        # nor does a mate stand for it that passed with the change before the plumbing's, though it has the latter from a run
+        # since, while the change was gone
+        W.edit("testvm/vm-run", W.read("testvm/vm-run") + "# 2\n", commit=True)
+        rows += out
+        for text, cell in (("# B\n", B3[1]), ("# A\n", B3[0]), ("# B\n", None)):
+            W.edit(EXTRA, text, commit=True)
+            if cell == B3[0]:
+                W.edit("testvm/vm-run", W.read("testvm/vm-run") + "# 3\n", commit=True)
+            p = W.plan(STIC + " plan", rows, universe=B3, facts=W.facts(**kw))
+            rows += [W.row(p.cell(cell), "chopin", plan_=p)] if cell else []
+        self.assertEqual([st(p, c)[1] for c in B3], ["canary:plumbing", None, "class:B3"])
+
+    def test_a_canary_carried_from_another_hosts_run(self):
+        """holt:freebsd15 passed on cinqcent, whose kernel is another, and is carried to every host's key: the kernel that
+        counts for it is the one it ran with, on the host where it did (extra.ran_on)."""
+        cell = "holt:freebsd15"
+        facts = dict(W.facts(), cinqcent=W.facts(kernel="6.13.9")["cinqcent"])
+        p = W.plan(HOLT + " plan", universe=(cell,), facts=facts)
+        rows = [W.row(p.cell(cell), "cinqcent", plan_=p)]
+        for f in ("holt/Cargo.toml", "holt/Cargo.lock"):
+            W.edit(f, W.read(f).replace("0.2.4", "0.2.5"), commit=True)
+        p, _, out, _ = self.go(HOLT, rows, universe=(cell,), facts=facts)
+        self.assertEqual([(r["rule"], r["extra"]["ran_on"]) for r in out], [("carry:version-only", "cinqcent")])
+        self.assertEqual(st(W.plan(HOLT + " plan", rows + out, universe=(cell,), facts=facts), cell), ("current", None))
+
     def test_a_guests_new_image_with_its_old_fingerprint_is_still_to_run(self):
         """A generation that isn't in the key either: neither the mate's run nor the cell's last one had it."""
         cell, fps = B2[2], {g[5:]: W.fp(1) for g in B2}

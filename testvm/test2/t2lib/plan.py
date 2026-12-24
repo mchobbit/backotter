@@ -2046,8 +2046,8 @@ class Planner:
         return now, keys.groups(now)
 
     def canary_due(self, v, R):
-        """Makes V due when it is a canary and the plumbing or the host versions have changed since the run of R, its PASS or
-        the class mate's by which it would have one: it runs itself then, and isn't carried or covered."""
+        """Makes V due when it is a canary and the plumbing or the host versions have changed since the run of R, its last PASS
+        or the class mate's by which it would have one: it runs itself then, and isn't carried or covered."""
         if v.family == "img" or v.cell not in self.canaries(v.family):
             return False
         now, g_now = self.now_at(v, R)
@@ -3172,9 +3172,9 @@ class Planner:
         return False
 
     def stic_class_pass(self, views):
-        """Of a class's guests with one and the same change the stalest runs, and the others wait for its PASS (R6), or
-        have one of a mate's that made that change already.  Not beside a mate's open FAIL that speaks against it:
-        each runs itself then."""
+        """Of a class's guests with one and the same change the stalest runs, or a canary that must run itself anyway, and the
+        others wait for its PASS (R6), or have one of a mate's that made that change already.  Not beside a mate's open
+        FAIL that speaks against it: each runs itself then."""
         by = {v.name: v for v in views}
         for cname, members in self.cls["stic"].get("classes", {}).items():
             mv = [by[m] for m in members if m in by]
@@ -3217,14 +3217,16 @@ class Planner:
                         break
                 if done is None and len(left) < 2:
                     continue
+                # (a canary runs itself after such a change, so it may as well run for the others: no run more)
+                itself = [v for v in left if self.canary_due(v, v.P)]
                 if done is None:
-                    rep = min(left, key=lambda v: (self.last_run_t(v), v.cell)).cell
+                    rep = min(itself or left, key=lambda v: (self.last_run_t(v), v.cell)).cell
                     pc = by[rep.split(":", 1)[1]].pc
                     pc.rule, pc.klass = f"class:{lab}", lab
-                    pc.reasons.append(f"stalest of {lab} ({', '.join(v.name for v in left)})")
+                    pc.reasons.append(f"{'canary' if itself else 'stalest'} of {lab} ({', '.join(v.name for v in left)})")
                 else:
                     rep = done
-                others = [v for v in left if v.cell != rep]
+                others = [v for v in left if v.cell != rep and v not in itself]
                 for v in others:
                     v.pc.status, v.pc.rule, v.pc.klass, v.pc.rep = "class-pending", f"class:{lab}", lab, rep
                     v.pc.vouchers = [vouch(v, rep)] + self.fp_proof(v)

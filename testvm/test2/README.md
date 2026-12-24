@@ -186,7 +186,9 @@ For each cell, in order (`t2lib/plan.py`):
    canary passed with it, `canary-verified`), or the host versions changed (a canary
    is due, `canary:host`; the others are soft-stale).  Else it is current.
    No key has these two, so a derived row has the ones of the run it stands on, and a canary
-   is neither carried nor covered by its class past such a change.
+   is neither carried nor covered by its class past such a change: it runs itself, and for its
+   class when that is due.  While it is held or no host can run it, another member runs for the
+   class, `canary-verified` goes by the canaries that can run, and it is due once it can.
    A FAIL or FLAKY-FAIL at another key since its last PASS makes a stic or holt guest run itself
    too (`failed`), whatever changed since, until a run of its own passes: no class or carried
    PASS answers it, at today's key either, and none is written over it.  (An older PASS of its
@@ -210,7 +212,8 @@ run from an uncommitted copy counts once the same diff is committed.
 `changed:harness`, ...), but a bin-only change that the carry rule covers, or a
 judge-only change while `policy.judge_change` is `soft-stale`.  Every Linux check
 runs for itself (decision 1).  The non-Linux classes B2, B3 and B4 run their
-stalest eligible member (`class:B2`) when their members' changes are identical
+stalest eligible member (`class:B2`), or the canary that must run itself anyway, when their
+members' changes are identical
 (the same inputs with the same new values, gained or dropped by each) and the need sets of
 their PASSes before it equal; the others are class-pending, and get a `class` row when it
 passes, or run themselves (`fanout:B2`) when it fails, in the next run when that one stopped

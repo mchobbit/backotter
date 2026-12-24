@@ -16,7 +16,7 @@ const SB: u64 = 0x10000;
 
 /// The superblock flag of a seed (`btrfstune -S 1`): read-only, for another
 /// btrfs to be built on.
-const SEEDING: u64 = 1 << 32;
+pub(crate) const SEEDING: u64 = 1 << 32;
 
 /// GRUB's environment block in btrfs's reserved first MiB: 1 sector at
 /// sector 512 (256 KiB), where GRUB can write (it can't write a file on

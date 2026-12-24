@@ -1746,6 +1746,11 @@ clonezilla-lessons.md's CL8).  Root and Linux only (else exit 2,
   ID, or where that can't be, a nofail line doesn't count: the installed
   system mounts it.  Likewise a disk, `fstype` `gpt`, whose GPT the kernel
   doesn't take, or `unknown`, that can't be read).
+- `notes`: what else there is to know, a line of text each; one that
+  starts with `WARNING: ` says what the backup, or a restore of it, may
+  lack.  Such a one is given for a btrfs that is a seed device with no
+  btrfs built on it here (QA 66): another disk may hold one, with newer
+  files; the seed is opened, and its own state is what is backed up.
 - Refusals, exit 1, everything opened closed again (`closed`,
   `close_problems`): `refused` is `[{"code", "text", "dev"}]`, one of
   `key_file_unsafe`, `no_such_disk`, `not_a_disk`, `is_stick` (a disk

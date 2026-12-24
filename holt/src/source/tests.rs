@@ -3314,6 +3314,20 @@ fn seeded_chunk_tree(devs: &[(u32, &str)]) -> String {
     t + "\titem 2 key (FIRST_CHUNK_TREE CHUNK_ITEM 22020096) itemoff 15975 itemsize 112\n\t\tnum_stripes 1 sub_stripes 0\n\t\t\tstripe 0 devid 2 offset 1048576\n\t\t\tdev_uuid D2\n"
 }
 
+/// What `dump-super` has of a seed device's flags (btrfs-progs 7.3).
+const SEED_FLAGS: &str = "flags\t\t\t0x100000001\n\t\t\t( WRITTEN |\n\t\t\t  SEEDING )\n";
+
+/// The notes of V that call something a seed device.
+fn seed_notes(v: &Value) -> Vec<String> {
+    v.get_arr("notes")
+        .unwrap()
+        .iter()
+        .filter_map(Value::as_str)
+        .filter(|n| n.contains("seed device"))
+        .map(str::to_string)
+        .collect()
+}
+
 /// `btrfstune -S 1 /dev/vda3`, then `btrfs device add /dev/vda2` on its
 /// mount: a btrfs of its own, FS1, which counts the seed as a device, shows
 /// its files and has its label.  With the seed here it opens, by its own
@@ -3348,10 +3362,10 @@ fn a_btrfs_built_on_a_seed_device_is_opened() {
             .content("/dev/vda2", &[("root/etc/fstab", fstab)])
             .exact(&lsblk_key(&[]), Out::text(&t))
             .exact(&lsblk_key(&["/dev/vda"]), Out::text(&t));
-        for (dev, uuid, on) in [
-            ("/dev/vda2", "FS1", count),
-            ("/dev/vda3", "SEED", 1),
-            ("/dev/vda4", "SEED2", 2),
+        for (dev, uuid, on, flags) in [
+            ("/dev/vda2", "FS1", count, ""),
+            ("/dev/vda3", "SEED", 1, SEED_FLAGS),
+            ("/dev/vda4", "SEED2", 2, SEED_FLAGS),
         ] {
             let mut argv = vec!["btrfs", "inspect-internal", "dump-tree", "--noscan"];
             argv.extend(["--follow", "-b", "22036480", dev]);
@@ -3359,7 +3373,7 @@ fn a_btrfs_built_on_a_seed_device_is_opened() {
             f = f
                 .text(
                     &["btrfs", "inspect-internal", "dump-super", dev],
-                    &seeded_superblock(uuid, on, on),
+                    &(flags.to_string() + &seeded_superblock(uuid, on, on)),
                 )
                 .text(&argv, &seeded_chunk_tree(&devs[..on as usize]));
         }
@@ -3369,6 +3383,7 @@ fn a_btrfs_built_on_a_seed_device_is_opened() {
             assert!(f.called(&format!("btrfs device scan {d}")), "{d}");
         }
         assert!(!f.called("top-SEED"));
+        assert_eq!(seed_notes(&v), [""; 0]);
         for on in ["", "/home"] {
             let from = |c: &String| {
                 c.starts_with("mount ") && c.ends_with(&format!(" /dev/vda2 {ALT}{on}"))
@@ -3384,6 +3399,54 @@ fn a_btrfs_built_on_a_seed_device_is_opened() {
         assert_eq!(un, ["snap"]);
         assert_eq!(super::close(&f, STATE).0, 0);
         all_closed(&f, &["/dev/vda"]);
+    }
+}
+
+/// A seed device with nothing here that is built on it opens, with a
+/// warning: what is built on it, on another disk, has the newer files.  A
+/// seed under it needs none of its own, nor does a btrfs that is no seed.
+#[test]
+fn a_seed_device_with_nothing_built_on_it_here_is_opened_with_a_warning() {
+    let on_seed = [(1, "SEED"), (2, "FS1")];
+    for (flags, deep) in [("", false), (SEED_FLAGS, false), (SEED_FLAGS, true)] {
+        let mut f = btrfs_fake(0);
+        let count = if deep { 2 } else { 1 };
+        if deep {
+            let t = tree(&[n("/dev/vda", "disk", "")
+                .kid(n("/dev/vda1", "part", "ext4").uuid("BOOT"))
+                .kid(n("/dev/vda2", "part", "btrfs").uuid("FS1"))
+                .kid(n("/dev/vda3", "part", "btrfs").uuid("SEED"))]);
+            let mut argv = vec!["btrfs", "inspect-internal", "dump-tree", "--noscan"];
+            argv.extend(["--follow", "-b", "22036480", "/dev/vda2", "/dev/vda3"]);
+            f = f
+                .exact(&lsblk_key(&[]), Out::text(&t))
+                .exact(&lsblk_key(&["/dev/vda"]), Out::text(&t))
+                .text(&argv, &seeded_chunk_tree(&on_seed))
+                .text(
+                    &["btrfs", "inspect-internal", "dump-super", "/dev/vda3"],
+                    &(SEED_FLAGS.to_string() + &seeded_superblock("SEED", 1, 1)),
+                );
+        }
+        let f = f.text(
+            &["btrfs", "inspect-internal", "dump-super", "/dev/vda2"],
+            &(flags.to_string() + &seeded_superblock("FS1", count, count)),
+        );
+        let (c, v) = open(&f, &opts(&["vda"], &[]));
+        ok_or_show(c, &v, &f);
+        let notes = seed_notes(&v);
+        if flags.is_empty() {
+            assert_eq!(notes, [""; 0]);
+            continue;
+        }
+        let [note] = notes.as_slice() else {
+            panic!("{notes:#?}");
+        };
+        assert!(
+            note.starts_with("WARNING: btrfs FS1 (/dev/vda2) is a seed device,")
+                && note.contains("newer files")
+                && note.contains("the seed's own state"),
+            "{note}"
+        );
     }
 }
 

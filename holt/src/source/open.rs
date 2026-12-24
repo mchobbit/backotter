@@ -2941,6 +2941,7 @@ impl<'a> Opener<'a> {
         // The kernel takes one of two devices with one ID, whichever: looked
         // at before it is told of them.
         let mut supers: Vec<(&String, &String, Option<u64>, crate::rolog::BtrfsSuper)> = Vec::new();
+        let mut marked = Vec::new();
         for (m, uuid) in &members {
             let out = self.cmd(&["btrfs", "inspect-internal", "dump-super", m]);
             let Some(sb) = crate::rolog::parse_dump_super(&out.stdout) else {
@@ -2950,6 +2951,9 @@ impl<'a> Opener<'a> {
                     format!("{m}'s btrfs superblock can't be read: {}", out.why()),
                 );
             };
+            if parse::btrfs_seeding(&out.stdout) {
+                marked.push(m.clone());
+            }
             let id = parse::btrfs_devid(&out.stdout);
             if let Some((a, _, i, _)) = supers
                 .iter()
@@ -3078,6 +3082,15 @@ impl<'a> Opener<'a> {
                         f.seeds.join(", ")
                     ),
                 );
+            }
+        }
+        for f in self.btrfs.clone() {
+            if f.members.iter().any(|m| marked.contains(m)) {
+                self.note(format!(
+                    "WARNING: btrfs {} ({}) is a seed device, and no btrfs built on it is here: another disk may hold one, with newer files; what is backed up is the seed's own state (to back up the newer files, name that disk too, with --disk)",
+                    f.uuid,
+                    f.members.join(", ")
+                ));
             }
         }
         self.opened.push(

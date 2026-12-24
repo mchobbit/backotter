@@ -345,6 +345,18 @@ pub fn btrfs_devid(out: &str) -> Option<u64> {
     })
 }
 
+/// Whether its flags, in the same output, mark the btrfs as a seed device
+/// (`btrfstune -S 1`).
+pub fn btrfs_seeding(out: &str) -> bool {
+    out.lines()
+        .find_map(|l| {
+            let mut w = l.split_whitespace();
+            (w.next()? == "flags").then(|| w.next()?.strip_prefix("0x"))?
+        })
+        .and_then(|f| u64::from_str_radix(f, 16).ok())
+        .is_some_and(|f| f & crate::probe::btrfs::SEEDING != 0)
+}
+
 /// Where the chunk tree's root block is, in the same output.
 pub fn btrfs_chunk_root(out: &str) -> Option<&str> {
     out.lines().find_map(|l| {

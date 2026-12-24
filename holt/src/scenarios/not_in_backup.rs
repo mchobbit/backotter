@@ -3380,6 +3380,21 @@ fn what_to_do_about_a_hidden_disk_brings_both_back() {
     }
 }
 
+/// The restore mounts sdk1 where fstab has it below /boot (`noauto`) as well as
+/// where it was mounted by hand.  Of what the backup has at the first place it
+/// leaves out that directory alone, not what is in it, which goes onto sdk1 too.
+#[test]
+fn a_directory_left_out_alone_gives_the_files_in_it() {
+    let t = two_disks();
+    let fstab = fstab_line(0x33, "/boot/data").replace("defaults", "noauto");
+    let v = hidden_dump(&t, &fstab, &BELOW.replace("/srv/data", "/srv/x"), &[]);
+    let b = planned(&v);
+    let out = "; the backup's /boot/data (the directory of the filesystem below) is left out, ";
+    assert!(b.notes.iter().any(|n| n.contains(out)), "{:?}", b.notes);
+    let n = hidden_notes(&b);
+    assert!(n[0].text.contains("; the restore mounts it at /boot/data and /srv/x, and what the backup has under /boot/data and /srv/x, the files that were seen there without it, goes onto it; "), "{n:?}");
+}
+
 /// The restore mounts at a place what fstab has there, whatever the backup
 /// was read from: load says of each disk that was, and isn't mounted there,
 /// that it comes back empty, whether the dump found something hidden or not.
@@ -3399,10 +3414,13 @@ fn what_was_read_where_the_restore_mounts_another_is_said() {
     let nothing = "nothing at /srv, so they don't go back on it";
     let over_share = "over nas:/export/srv (nfs4) ";
     let share = format!("{}{NEW}", SHARE.replace("24 23", "23 22"));
+    let twice = format!("{srv}{}", srv.replace("26 22", "27 26"));
     for (fstab, mounts, over, but) in [
         // sdk1 is mounted elsewhere only, or nowhere.
         (old.clone(), &old_away, "", onto("sdk1")),
         (old.clone(), &srv, "", onto("sdk1")),
+        // (sdl1, mounted there twice, hid no other.)
+        (old.clone(), &twice, "", onto("sdk1")),
         // Another there, or nothing: a share, a memory filesystem.
         (fstab_line(0x55, "/srv"), &both, OVER_OLD, onto("sdm1")),
         (fstab_line(0x55, "/srv"), &srv, "", onto("sdm1")),
@@ -3458,6 +3476,19 @@ fn what_was_read_where_the_restore_mounts_another_is_said() {
             "{fstab}{mounts}{n:?}"
         );
     }
+    // It hid sdk1, and itself below that.
+    let v = hidden_dump(
+        &t,
+        &fstab_line(0x55, "/srv"),
+        &format!(
+            "{srv}{}{}",
+            old_at("/", "/srv").replace("25 22", "27 26"),
+            srv.replace("26 22", "28 27")
+        ),
+        &[],
+    );
+    let n = hidden_notes(&planned(&v));
+    assert_eq!(n[1].text, goes_onto(OVER_OLD, &onto("sdm1")), "{n:?}");
     // Only a directory of it was there: mounted elsewhere, it isn't followed.
     let v = hidden_dump(&t, &old, &new_at("/sub", "/srv"), &[]);
     let n = hidden_notes(&planned(&v));

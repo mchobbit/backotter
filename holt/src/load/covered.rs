@@ -459,16 +459,15 @@ impl Builder<'_> {
     }
 
     /// Whether the restore leaves out what the backup has under P: with
-    /// --pools, a left-out disk's; what is restored at another place.
+    /// --pools, a left-out disk's; what is restored at another place.  (A glob
+    /// of P itself leaves out only the directory: `unlisted_unheld`.)
     pub(super) fn left_out(&self, p: &str) -> bool {
         let pools = self.layout.arr(&["storage", "zfs", "left_out_paths"]);
         let mut pools = pools.iter().filter_map(Value::as_str);
-        let here = format!("!{}", glob_literal(p));
         pools.any(|q| under_dir(p, trim(q)))
             || self
                 .unlisted_globs
-                .iter()
-                .any(|g| g.strip_suffix("/**").unwrap_or(g) == here)
+                .contains(&format!("!{}/**", glob_literal(p)))
     }
 
     /// The filesystems (of a btrfs, the subvolumes) that the backup was read
@@ -602,9 +601,12 @@ impl Builder<'_> {
         let Place {
             path, from, mount, ..
         } = p;
+        // (Mounted there twice, it hid itself too.)
         let entries = v.arr_at(&["storage", "mounts"]);
+        let another = |h: &&Value| covered::identity(h) != covered::identity(e);
         let hid = self.hidden.found.iter().map(|(i, _)| &entries[*i]);
-        let hid: Vec<&Value> = hid.filter(|h| h.get_str("target") == Some(from)).collect();
+        let hid = hid.filter(|h| h.get_str("target") == Some(from));
+        let hid: Vec<&Value> = hid.filter(another).collect();
         let onto = on(p).and_then(|c| Some((c, self.mounts_what(c)?)));
         let its = |h: &&&Value| onto.as_ref().is_some_and(|(c, _)| self.mounts_it(c, h));
         let over = hid.iter().find(its).or(hid.first());

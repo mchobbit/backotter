@@ -510,7 +510,8 @@ fn warn_unstarted(sys: &Sys, devs: &[Dev]) {
 /// in no use: the partitions that what is left of an older GPT there lists
 /// (LISTED of them), which may be what is wanted; and an md member's array,
 /// whatever that GPT lists, and with no table at all: a restore makes nothing
-/// of a member alone.  Of a disk that a pool has, only where the dump takes
+/// of a member alone; and that a closed LUKS container doesn't come back, nor
+/// what is in it.  Of a disk that a pool has, only where the dump takes
 /// something older for what is on it; where zpool doesn't say, not that
 /// nothing uses it.
 fn warn_idle(sys: &Sys, devs: &[Dev], d: &Dev, listed: usize, found: &[Content]) {
@@ -533,6 +534,7 @@ fn warn_idle(sys: &Sys, devs: &[Dev], d: &Dev, listed: usize, found: &[Content])
     };
     let on = format!("{name}: {kinds} is on the disk itself, in use by {by}");
     let running = of_running(sys, devs, d, found);
+    let closed = first.kind == "crypto_LUKS";
     if listed == 0 {
         match running {
             Some(it_is) => sys.warn(format!(
@@ -541,6 +543,10 @@ fn warn_idle(sys: &Sys, devs: &[Dev], d: &Dev, listed: usize, found: &[Content])
             None if member(found) => sys.warn(format!(
                 "{on}: its array isn't running, so this dump has neither the array nor what is on it, and a restore makes neither; if that is what is wanted, start it and dump again"
             )),
+            // (`Builder::closed_luks_note` says so at the restore.)
+            None if closed => sys.warn(format!(
+                "{on}: a LUKS container that is closed, so this dump has nothing of what is in it, and a restore brings back neither that nor the container, not even its header; if that is what is wanted, open it, mount what is in it, and dump again"
+            )),
             None => {}
         }
         return;
@@ -548,6 +554,7 @@ fn warn_idle(sys: &Sys, devs: &[Dev], d: &Dev, listed: usize, found: &[Content])
     let array = match running {
         Some(it_is) => format!("; {it_is}"),
         None if member(found) => ", nor the array, which isn't running (if that is what is wanted, start it and dump again)".into(),
+        None if closed => ", nor what is in the LUKS container, which is closed, and a restore doesn't bring that back, not even its header (if that is what is wanted, open it, mount what is in it, and dump again)".into(),
         None => String::new(),
     };
     sys.warn(format!(

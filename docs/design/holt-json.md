@@ -2918,7 +2918,11 @@ not the content.  Now:
   older GPT lists, where the table stays, and on a disk with no table (but not
   where the kernel shows a partition: the member is older).  Where an array of
   its UUID runs without the disk (a stale member), the warning names that
-  array.  An array that is assembled but not started isn't in the dump either:
+  array.  A closed LUKS container over what is left of a table is on the disk by its
+  type alone, and a restore makes nothing of it, not even its header, so dump
+  warns of it too, whatever that table lists (2026-12-24; of one on a disk
+  with no table only load's notes say so).
+  An array that is assembled but not started isn't in the dump either:
   it holds its members, whose older tables stay, and dump warns of the array,
   naming the disks and partitions it is on.  A swap area whose header the
   kernel would refuse is none: of one for 64 KiB pages a GPT leaves the magic,

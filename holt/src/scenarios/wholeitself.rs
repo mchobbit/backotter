@@ -1644,6 +1644,55 @@ fn a_gpt_copy_that_cant_be_read_may_be_there() {
     itself(&m(&lost(512, &ext4(0x33, "data"))).dump(), "ext4");
 }
 
+/// A closed LUKS container over what is left of a table is the disk's
+/// content, of which a restore makes nothing: dump says so, once, as it did
+/// before `wholedisk` where the GPT lists nothing.  Open, it isn't said.
+#[test]
+fn a_closed_container_is_said() {
+    let uuid = "4f3a0b1c-0000-4000-8000-000000000001";
+    let open = format!("CRYPT-LUKS2-{}-data", uuid.replace('-', ""));
+    for header in [luks::sample::luks2(uuid, ""), super::luks1_header(uuid)] {
+        for (what, img) in [("none", over(&header, 0)), ("one", over(&header, 1))] {
+            let said = |v: &Value| {
+                let w = warning_texts(v);
+                of(&w, "sdb")
+                    .iter()
+                    .map(ToString::to_string)
+                    .collect::<Vec<_>>()
+            };
+            let v = m(&img).dump();
+            assert_eq!(
+                sdb(&v).at(&["content", "type"]),
+                Some(&Value::from("crypto_LUKS")),
+                "{what}"
+            );
+            let w = said(&v);
+            assert_eq!(w.len(), 1, "{what}: {w:?}");
+            assert!(
+                w[0].starts_with("sdb: crypto_LUKS is on the disk itself, in use by nothing here")
+                    && w[0].contains("which is closed") | w[0].contains("that is closed")
+                    && w[0].contains("not even its header")
+                    && w[0].contains("open it"),
+                "{what}: {w:?}"
+            );
+            // The plan's own words for it.
+            let b = planned(&v);
+            assert_eq!(b.problems, [""; 0], "{what}");
+            let n = b
+                .notes
+                .iter()
+                .filter(|n| n.contains("not even the LUKS header"));
+            assert_eq!(n.count(), 1, "{what}: {:?}", b.notes);
+            let v = M {
+                dm: Some(&open),
+                ..m(&img)
+            }
+            .dump();
+            assert_eq!(said(&v), [""; 0], "{what}");
+        }
+    }
+}
+
 /// A mounted bcachefs on two whole disks, over older GPTs: the mount names
 /// them both.  Refused for each, and marked.
 #[test]

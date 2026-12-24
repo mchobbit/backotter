@@ -714,6 +714,7 @@ pub fn report_only(
     .collect();
     // The pool imported under such a name may be another one, on a chosen
     // disk inside GELI: it stays.
+    let mut elsewhere: Vec<String> = Vec::new();
     if !out_pools.is_empty() {
         let status = sys.ask("zpool", &["status", "-P"]);
         out_pools.retain(|p| {
@@ -727,6 +728,12 @@ pub fn report_only(
                 None => true,
             }
         });
+        // Those left out that are imported.
+        elsewhere = crate::load::target::parse_zpool_status(status.as_deref().unwrap_or_default())
+            .into_iter()
+            .map(|(n, _)| n)
+            .filter(|n| out_pools.contains(n))
+            .collect();
     }
     let under = |path: &str, top: &str| {
         path == top
@@ -928,8 +935,23 @@ pub fn report_only(
             ))
         })
         .collect();
-    let member_refs: Vec<(String, &Content)> =
-        members.iter().map(|(n, c)| (n.clone(), c)).collect();
+    // A label inside GELI on a chosen disk with the name of a pool imported
+    // from the disks left out is an old pool's, or a log of that one: load
+    // refuses no dump for it (as with those disks in the dump too), so it is
+    // left out, and said.
+    let member_refs: Vec<(String, &Content)> = members
+        .iter()
+        .filter(|(dev, c)| {
+            let label = |k: &str| c.extra.as_ref().filter(|_| c.kind == "zfs_member").and_then(|e| e.get(k));
+            let Some(p) = label("name").and_then(Value::as_str).filter(|n| elsewhere.iter().any(|e| e == n)) else {
+                return true;
+            };
+            let guid = label("pool_guid").and_then(Value::as_u64).map_or(String::new(), |g| format!(" (GUID {g})"));
+            sys.warn(format!("ZFS: {dev} has the labels of a pool {p}{guid}, and the pool {p} that is imported is on the disks left out: the dump has neither, so what the pool on {dev} holds isn't in the backup, and load makes nothing on {dev}; if it is another pool and holds data, import it under another name (`zpool import GUID NEWNAME`), then dump and back up again"));
+            false
+        })
+        .map(|(n, c)| (n.clone(), c))
+        .collect();
     let zfs = drop_pools(
         crate::report::zfs_section(
             sys,

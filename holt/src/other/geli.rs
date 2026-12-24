@@ -2049,6 +2049,24 @@ pub(crate) mod tests {
         );
     }
 
+    /// The zroot imported is the left-out disk's; the one inside GELI on the
+    /// disk that stays is an old one.  Load doesn't refuse the dump for that,
+    /// as it doesn't with both disks in it, and the dump says it isn't in the
+    /// backup.
+    #[test]
+    fn an_old_namesake_on_geli_of_an_imported_left_out_pool_is_said() {
+        let (t, r) = two_zroots();
+        let r = r
+            .with("mount -p", "/dev/vtbd0p2\t/\tufs\trw\t1 1\nzroot/usr/home\t/usr/home\tzfs\trw\t0 0\n")
+            .with("zpool get -H -p -o property,value,source all zroot", "guid\t700\t-\n")
+            .with("zpool status -P", &zroot_on("vtbd1p1"));
+        let (mounts, labels, tools, warned) = zroot_kept(&t, r);
+        assert_eq!(mounts, ["/"]);
+        assert_eq!((labels, tools), (vec![], (0, 0)));
+        assert!(warned.len() == 1 && warned[0].contains("vtbd0p3.eli has the labels of a pool zroot (GUID 777)"), "{warned:?}");
+        assert!(!warned[0].contains("refuses"), "{warned:?}");
+    }
+
     /// The pool of that name is the left-out disk's: left out as before, with
     /// its mounts and without a word, also with a cache, log or special device
     /// on the disk that stays, or half a mirror on a disk that is failing

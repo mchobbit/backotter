@@ -1,14 +1,15 @@
 """The rule for evidence (t2lib/evidence.py; README, "How a plan decides"; script audit issues 36 and 7) over made-up
-worlds: random edits (the plumbing's and comments too), rustic-bkos, updated guests and kernels, holds, FAILs, some by hand,
-from an uncommitted copy or known flakes, cells that leave no row or one that decides nothing, rows not pulled yet, runs on
-one host alone, cut off before their derived rows or resumed, on two hosts that differ or don't; then, with no guest held any
-more and gate:holt passed, rounds where all that is due passes.  What must hold:
+worlds: random edits (the plumbing's and comments too), rustic-bkos, updated guests and kernels, holds and failed identity
+checks (often of a guest that FAILed), FAILs, gate:holt's too, some by hand, from an uncommitted copy or known flakes, cells
+that leave no row or one that decides nothing, rows not pulled yet, runs on one host alone, cut off before their derived rows
+or resumed, on two hosts that differ or don't; then, with no guest held any more and gate:holt passed, rounds where all that
+is due passes.  What must hold:
 
   1  every input in which a derived row differs from the last PASS has a proof (the edit is known here to change nothing)
      or PASSes that count by the cells that must vouch for it, with that input; and the row says which.  A class mate's is
      at its key of today, and for an input that the cell gained or dropped, by a mate that did so too
   2  no derived row is written over an open FAIL of the cell's own, and no class row is, or stands, over a mate's that had
-     the change; a FAIL on a host that the run leaves out is open too, for what it says of another cell
+     the change; a held guest's FAIL is open too, and one at the key of a host that the run leaves out
   3  a platform without a rustic panel is never carried past a new rustic-bko
   4  what is due next is the same with and without the derived rows
   5  when all that is due passes, where the plan has it run, nothing is left due, carried or waiting after 3 rounds
@@ -16,11 +17,13 @@ more and gate:holt passed, rounds where all that is due passes.  What must hold:
      an image by for its bko-rescue only when a run had that one with the image's own bko-holt, but for such lines
   7  where the hosts don't differ, no cell is tied to one
   8  a derived row's plumbing and host versions are ones that the run it stands on had: a cell is current only by a run with
-     today's, and canary-verified only when each canary, or one of its class for it, ran with today's plumbing
+     today's, and canary-verified only when each canary ran with today's plumbing itself
+  9  a plan of one host, or with a guest held, writes no row that one of both hosts with none held doesn't, lets no carried
+     cell wait and makes none due by a FAIL (of one host: by anything) that isn't there too.  Asked where the hosts have
+     the same inputs, and for the waits where the newest results on the host left out had today's
 
-The checks read the rows themselves and never ask evidence.py.  SEEDS are worlds that broke these on the planner of
-2026-12-23, on f897817a5 or on a draft of evidence.py; T2_WORLDS=FIRST:COUNT runs others.  Over the synthetic world of
-tests/fixtures/p2/world.py; no host."""
+The checks read the rows themselves and never ask evidence.py.  SEEDS are worlds that broke these on f897817a5 or on
+703a24048; T2_WORLDS=FIRST:COUNT runs others.  Over the synthetic world of tests/fixtures/p2/world.py; no host."""
 
 import collections
 import json
@@ -51,13 +54,15 @@ CELLS = {"holt": ("holt:omarchy", "holt:nixos2605", "holt:debian12", "holt:mint2
                   RESCUE), "stic": B2 + ("stic:debian12", "stic:netbsd11"), "b3": B3 + ("stic:debian12", "stic:netbsd11"),
          "guest": ("guest:debian12", "guest:arch"), "img": ("img:netbsd",)}
 CLASS = {"stic": B2, "b3": B3}
+MENDS = {"holt": ("code", "comment", "version", "hold"), "stic": ("own", "own", "shared", "hold"), "b3": ("own", "own", "shared", "hold")}
 EXTRA, COMMON = "testvm/stictest1/freebsd15/extra.sh", "testvm/compare/fsmeta.py"      # a class's shared file, and every check's
 SPEC, OWN = "testvm/test2/stic/manifests.json", "testvm/holttest1d/ht1-lib.sh"
+GATE = "testvm/test2/gate/layers.json"
 LIMITS = "testvm/test2/stic/limits.json"                # (an entry of each guest's own, its input LIMITS#GUEST)
 PLUMBING = "testvm/vm-run"
 VERSIONS = ("holt/Cargo.toml", "holt/Cargo.lock")
 SAME = "the inputs differ between hosts"
-SEEDS = (1, 18, 81, 112, 150, 156, 208, 229, 70162, 80214)
+SEEDS = (20001, 20031, 20067, 20084, 20097, 20133, 20234, 30026)
 
 
 def when(r):
@@ -97,10 +102,12 @@ class Sim:
         self.rows, self.late, self.log = list(seeds[self.fam]), [], []      # (LATE: rows that the pull after a run didn't get)
         w.reset(base)
         self.tag, self.gens = {h: "bko" for h in world.HOSTS}, {h: {} for h in world.HOSTS}
-        self.fps, self.round, self.holds, self.ntag = set(), "c0", {}, 2
+        self.fps, self.round, self.holds, self.identity_bad, self.ntag = set(), "c0", {}, {}, 2
+        self.kind = {"b3": "stic"}.get(self.fam, self.fam)
         self.kernel, self.queue = dict.fromkeys(world.HOSTS, "6.12.115"), dict.fromkeys(world.HOSTS, "p1")
         self.rescue, self.mates = "i1", CLASS.get(self.fam, ())
-        self.rescuer = ("chopin",) if self.rnd.random() < .4 else world.HOSTS       # (what omarchy wants)
+        self.alike = self.rnd.random() < .5             # (what changes on one host does on the other too)
+        self.rescuer = self.had = ("chopin",) if not self.alike and self.rnd.random() < .6 else world.HOSTS     # (what omarchy wants)
         self.lost = self.rnd.choice((.05, .05, .4))
         self.texts = {f: w.read(f) for f in (EXTRA, COMMON)}
         self.version, self.runs = 4, 0
@@ -131,15 +138,23 @@ class Sim:
         if self.w.read(rel) != text:
             self.w.edit(rel, text, commit=True)
 
-    def event(self):
-        r, w = self.rnd, self.w
+    def some(self, both):
+        """The hosts that an event changes."""
+        return world.HOSTS if both or self.alike else (self.rnd.choice(world.HOSTS),)
+
+    def failed(self):
+        """The cells whose newest result is a FAIL."""
+        return [c for c in CELLS[self.fam] if (self.own(c) or [{}])[-1].get("verdict") in FAILS]
+
+    def event(self, mend=None):
+        r, w, e = self.rnd, self.w, mend
         stic = ("shared", "shared", "both", "both", "common", "own", "gen", "fp", "spec", "c1", "c2", "hold", "plumb", "plumb", "kernel")
-        e = r.choice({"holt": ("tag", "tag", "tag1", "tag1", "version", "comment", "code", "gen", "fp", "hold", "plumb", "kernel", "rescue"),
-                      "stic": stic, "b3": stic, "guest": ("gen",), "img": ("gen",)}[self.fam])
+        holt = ("tag", "tag", "tag1", "tag1", "version", "comment", "code", "gen", "fp", "hold", "hold", "plumb", "kernel", "rescue", "uefi")
+        e = e or r.choice({"holt": holt, "stic": stic, "b3": stic, "guest": ("gen",), "img": ("gen",)}[self.fam])
         guests = [c.split(":")[1] for c in CELLS[self.fam] if c != RESCUE]
         if e in ("tag", "tag1"):
             self.ntag += 1
-            for h in world.HOSTS if e == "tag" else (r.choice(world.HOSTS),):
+            for h in self.some(e == "tag"):
                 self.tag[h] = f"bko{self.ntag}"
         elif e == "version":
             self.version += 1
@@ -154,12 +169,14 @@ class Sim:
             self.edit("holt/tests/corpus/mint22/plan.txt", f"# plan {self.code}\n")
         elif e == "gen":
             g, n = r.choice(guests), r.randrange(2, 9**6)
-            for h in world.HOSTS if r.random() < .4 else (r.choice(world.HOSTS),):
+            for h in self.some(r.random() < .4):
                 self.gens[h][g] = n
         elif e == "fp":
             self.fps.add(r.choice(guests))
         elif e == "hold":
-            self.holds = {r.choice(guests): "broken"} if r.random() < .7 else {}
+            bad = [g for g in guests if f"{self.kind}:{g}" in self.failed()] if mend or r.random() < .7 else []        # (for its FAIL)
+            self.holds, self.identity_bad = [({}, {}), ({r.choice(bad or guests): "broken"}, {}), ({}, {r.choice(bad or guests): "broken"})][
+                r.choice((1, 1, 2) if mend else (0, 0, 1, 1, 1, 1, 2))]
         elif e == "common":
             self.edit(COMMON, r.choice((self.texts[COMMON], "# f1\n", "# f2\n")))
         elif e in ("shared", "own", "both"):
@@ -167,7 +184,7 @@ class Sim:
                 self.edit(EXTRA, r.choice((self.texts[EXTRA], "# s1\n", "# s2\n")))
             if e == "shared":
                 return self.log.append(e)
-            g = r.choice(self.mates)[5:]
+            g = r.choice(mend and [c for c in self.mates if c in self.failed()] or self.mates)[5:]
             if r.random() < .5:
                 self.edit(LIMITS, json.dumps(dict(json.loads(w.read(LIMITS)), **{g: {"fsmeta": f"at most {r.randrange(9**9)}"}})))
             else:
@@ -183,11 +200,13 @@ class Sim:
             if r.random() < .7:
                 self.edit(PLUMBING, r.choice(("# q1\n", "# q2\n", "# q3\n")))
             else:           # (a host's own copy of it: not every host is synced at once)
-                self.queue[r.choice(world.HOSTS)] = r.choice(("p1", "p2"))
+                self.queue.update(dict.fromkeys(self.some(False), r.choice(("p1", "p2"))))
         elif e == "kernel":
             self.ntag += 1
-            for h in world.HOSTS if r.random() < .4 else (r.choice(world.HOSTS),):
+            for h in self.some(r.random() < .4):
                 self.kernel[h] = f"6.13.{self.ntag}"
+        elif e == "uefi":
+            self.rescuer = r.choice((self.had, ("chopin",) if not self.alike else self.had))
         elif e == "rescue":
             self.rescue = r.choice(("i1", "i2"))
         else:
@@ -205,12 +224,13 @@ class Sim:
                              plumb=self.queue[h], rescue=self.rescue, round_tag="r" + self.round, uefi_rescuer=self.rescuer, **kw)[h]
         return out
 
-    def ctx(self, rows, facts):
-        return self.w.ctx(rows, facts=facts, hosts=tuple(facts), universe=CELLS[self.fam], holds=self.holds, heads=self.w.forks["c0"],
-                          drive=DRIVE, classes=json.loads(json.dumps(self.classes)))
+    def ctx(self, rows, facts, free=False):
+        return self.w.ctx(rows, facts=facts, hosts=tuple(facts), universe=CELLS[self.fam], heads=self.w.forks["c0"], drive=DRIVE,
+                          classes=json.loads(json.dumps(self.classes)), **{} if free else {"holds": self.holds, "identity_bad": self.identity_bad})
 
-    def plan(self, rows, facts):
-        ctx = self.ctx(rows, facts)
+    def plan(self, rows, facts, free=False):
+        """(A plan over ROWS and FACTS, its ctx, its word); FREE: with no guest held or of another identity."""
+        ctx = self.ctx(rows, facts, free)
         self.w.last_facts = facts
         wd = words.parse(TEXTS[self.fam].split(), KNOWN)
         return plan.make(wd, ctx), ctx, wd
@@ -221,19 +241,28 @@ class Sim:
         gp = plan.make(words.parse(["GateTest2"], KNOWN), ctx)
         self.w.last_facts = ctx.facts
         kw = {} if self.rnd.random() < .85 else UNCOMMITTED
-        self.rows.append(dict(self.w.row(gp.cell("gate:holt"), "chopin", extra={"plan_diff": {}}, plan_=gp, **kw), code=self.code))
+        self.rows.append(self.w.row(gp.cell("gate:holt"), self.rnd.choice(world.HOSTS), verdict="PASS" if self.rnd.random() < .7 else "FAIL",
+                                    extra={"plan_diff": {}}, plan_=gp, **kw))
+        self.rows[-1]["code"] = self.holt()
+
+    def holt(self):
+        """What is in holt/ now."""
+        return self.code, self.words, self.version
 
     # --- a run ---
 
-    def go(self, passes=False, hosts=()):
-        """A run over the ledger, on HOSTS (none: by chance on both), by random results or all PASS, and its derived rows,
-        checked."""
-        r, facts = self.rnd, self.facts()
+    def go(self, passes=False, hosts=(), only=()):
+        """A run over the ledger, on HOSTS (none: by chance on both), by random results or all PASS, ONLY of these cells if
+        there are any, and its derived rows, checked."""
+        r, farm = self.rnd, self.facts()
         hosts = hosts or (world.HOSTS if r.random() < .75 else (r.choice(world.HOSTS),))
-        facts = {h: facts[h] for h in hosts}
+        facts = {h: farm[h] for h in hosts}
         self.rows += self.late
         self.late = []
         p, ctx, wd = self.plan(self.rows, facts)
+        part = len(facts) == 1 or self.holds or self.identity_bad
+        whole = self.plan(self.rows, farm, free=True)[0] if part else p
+        self.now = {c.cell: {h: x.key for h, x in c.res.items()} for c in whole.cells}
         for c in p.cells:
             for h, res in c.res.items():
                 self.know(res.inputs, self.gens[h])
@@ -245,7 +274,8 @@ class Sim:
             hs = sorted(c.keys)
             h = c.host if c.host != "any" else r.choice(hs) if not passes else self.last if self.last in hs else hs[0]
             x = r.random()
-            v, kw = ("PASS", {}) if passes or x < .78 - self.lost else (r.choice((None, "HARNESS", "LOST")), {}) if x < .78 else \
+            v, kw = (None, {}) if only and c.cell not in only else \
+                ("PASS", {}) if passes or x < .78 - self.lost else (r.choice((None, "HARNESS", "LOST")), {}) if x < .78 else \
                 ("PASS", UNCOMMITTED) if x < .84 else (r.choice(FAILS[:1] * 3 + FAILS[1:]), r.choice(({}, {}, {}, UNCOMMITTED, FLAKE)))
             if v is None:
                 res.append({"cell": c.cell, "verdict": None, "rows": [], "outcome": "lost"})
@@ -272,7 +302,7 @@ class Sim:
         except Exception as e:   # noqa: BLE001 - a run that can't write its rows can't end, nor be resumed
             self.flag("0 the run can't write its derived rows", repr(e))
         self.w.derived(out)
-        self.check(p, out, facts)
+        self.check(p, out)
         due = [{c.cell for c in self.plan(self.rows + x, facts)[0].due() if c.rule != "stale:beside"} for x in ([], out)] if out else [0, 0]
         if due[0] != due[1]:
             self.flag("4 what is due depends on the derived rows", (sorted(due[0] - due[1]), sorted(due[1] - due[0])))
@@ -280,7 +310,8 @@ class Sim:
             self.rows += out
         self.log.append("run" + (" on " + min(facts) if len(facts) == 1 else ""))
         late, self.late = self.late, []         # (a later plan can't know of these)
-        self.standing(self.plan(self.rows, facts)[0], facts)
+        one, all_ = self.beside(facts if part else {h: farm[h] for h in (r.choice(world.HOSTS),)}, farm)
+        self.standing(one if part else all_)
         if self.fam == "holt":
             self.rescued(facts)
         self.late = late
@@ -299,10 +330,18 @@ class Sim:
             if self.fam == "holt" and rnd.random() < .6:
                 self.gate()
             self.go()
-        self.holds = {}
+            if self.fam in MENDS and rnd.random() < .5:     # (what FAILed is held, or mended and passes on one host, at times by itself)
+                e = rnd.choice(MENDS[self.fam])
+                self.event(e)
+                if self.fam == "holt":
+                    self.gate()
+                self.go(passes=True, hosts=e != "hold" and (rnd.choice(world.HOSTS),), only=self.failed() if e != "hold" and rnd.random() < .5 else ())
+                if rnd.random() < .3:
+                    self.go(passes=True)
+        self.holds, self.identity_bad, self.rescuer = {}, {}, self.had
         if self.fam == "holt":
             self.gate()
-            self.rows[-1].update(committed=True, dirty=None)
+            self.rows[-1].update({"committed": True, "dirty": None, "verdict": "PASS", "class": "pass"})
         # (one host alone first, at times: there rows may wait for the other)
         for hosts, waits in ((world.HOSTS[rnd.randrange(2):][:1], ()), (world.HOSTS, ("carried", "class-pending")))[rnd.random() < .7:]:
             for _ in range(3):
@@ -328,36 +367,31 @@ class Sim:
         """Which image of GUEST row R ran, whatever it is known by there."""
         return {self.image[x] for n, x in r["inputs"]["guest"].items() if n.startswith(guest + ":") and x in self.image}
 
-    def fails_of(self, cell, keys, hosts=world.HOSTS):
-        """CELL's own FAILs that nothing answered: the newest result at a key it has now; else one that lasts since its last
-        PASS, but for one whose host has the inputs again with which CELL passed before, or any at the key of the PASS it
-        has.  And the newest result on a host that isn't one of HOSTS, whose key now nobody knows."""
-        runs = self.own(cell)
+    def fails_of(self, cell):
+        """CELL's own FAILs that nothing answered, by its keys now on both hosts, its guest held or not: the newest result at
+        one of them; else one that lasts since its last PASS, but for one whose host has the inputs again with which CELL
+        passed before, or any at the key of the PASS it has."""
+        keys, runs, newest = self.now[cell], self.own(cell), {}
         own = [r for r in runs if counted(r)]
-        newest, far = {}, {}
         for r in runs:
             if r["verdict"] in FAILS or counted(r):
-                newest[r["key"]] = far[r["host"]] = r
+                newest[r["key"]] = r
             elif newest.get(r["key"], {}).get("verdict") in FAILS and not counted(newest[r["key"]]):    # (an uncommitted PASS after one)
                 del newest[r["key"]]
-        far = [f for h, f in far.items() if h not in hosts and f["verdict"] in FAILS and f["key"] not in keys.values() and newest.get(f["key"]) is f]
         here = [newest[k] for k in set(keys.values()) if k in newest and newest[k]["verdict"] in FAILS]
         if here:
-            return here + far
+            return here
         since = own[max([i for i, r in enumerate(own) if r["verdict"] == "PASS"], default=-1) + 1:]
         since = [r for r in since if lasting(r) and keys.get(r["host"]) not in newest]
         P = max((r for r in self.rows if r["cell"] == cell and r["verdict"] == "PASS" and counted(r)), key=when, default=None)
         if P is not None and not since and not set(keys.values()) & set(newest):
             since = [r for k, r in newest.items() if k == P["key"] and r["verdict"] in FAILS and when(r) > when(P)]
-        return since + far
+        return since
 
-    def vouches(self, cell, p, k, new, hosts):
+    def vouches(self, cell, k, new):
         """Why CELL doesn't stand for the value NEW of input K, or None."""
-        pc = p.cell(cell)
-        ks = pc.keys if pc is not None else {}
-        bad = [f for f in self.fails_of(cell, ks, hosts) if f["host"] in hosts or f["key"] in ks.values() or value(f, k) == new]
         ok = [r for r in self.own(cell) if r["verdict"] == "PASS" and counted(r) and value(r, k) == new]
-        return f"{cell} has FAILed" if bad else None if ok else f"{cell} hasn't passed with it"
+        return f"{cell} has FAILed" if self.fails_of(cell) else None if ok else f"{cell} hasn't passed with it"
 
     def ran(self, r):
         """The run by which row R has its PASS."""
@@ -366,12 +400,13 @@ class Sim:
             r = ids[r["via"]]
         return r
 
-    def check(self, p, out, hosts):
+    def check(self, p, out):
         ids = {r["id"]: r for r in self.rows}
         panels = self.classes["holt"]["rustic_panel"]
         for r in out:
             cell, pc = r["cell"], p.cell(r["cell"])
-            if self.fails_of(cell, pc.keys):
+            last = max((when(x) for x in self.own(cell) if x["verdict"] == "PASS" and counted(x)), default=("", ""))
+            if any(f["key"] in (*pc.keys.values(), pc.last_pass["key"]) or lasting(f) and when(f) > last for f in self.fails_of(cell)):
                 self.flag("2 a derived row over the cell's own FAIL", cell)
             old = ids[pc.last_pass["id"]]
             moved = changes(old, r)
@@ -394,12 +429,12 @@ class Sim:
                     panel, by = panels.get(n.split("/")[0]), "the rustic panel's PASS"
                     if not panel:
                         self.flag("3 carried on a platform without a rustic panel", (cell, n))
-                    why = next((x for x in (self.vouches(f"holt:{q}", p, k, b, hosts) for q in panel or ()) if x), None)
+                    why = next((x for x in (self.vouches(f"holt:{q}", k, b) for q in panel or ()) if x), None)
                 elif n.endswith("/bko-holt"):
                     if self.sem[a] != self.sem[b]:
                         by = "gate:holt's PASS"
-                        gate = [x for x in self.own("gate:holt") if x["code"] == self.code]
-                        why = None if any(counted(x) for x in gate) and cell != "holt:mint22" else "gate:holt hasn't passed at that code"
+                        gate = [x for x in self.own("gate:holt") if x["code"] == self.holt() and (counted(x) or x["verdict"] in FAILS)]
+                        why = None if gate and gate[-1]["verdict"] == "PASS" and cell != "holt:mint22" else "gate:holt hasn't passed at that code"
                 elif g != "bin":
                     why = "nothing carries it"
                 if why:
@@ -408,22 +443,22 @@ class Sim:
             if said != {f"{g}:{n}" for g, n in moved}:
                 self.flag("1 a derived row that doesn't say what stood for each input", (cell, sorted(said)))
             if r["kind"] == "class":
-                self.no_mate_failed(p, r, moved, hosts)
+                self.no_mate_failed(r, moved)
 
-    def no_mate_failed(self, p, r, moved, hosts, rows="a class row"):
+    def no_mate_failed(self, r, moved, rows="a class row"):
         for m in self.mates:
-            for f in self.fails_of(m, p.cell(m).keys, hosts) if m != r["cell"] else ():
+            for f in self.fails_of(m) if m != r["cell"] else ():
                 if all(value(f, k) in (None, a, b) for k, (a, b) in moved.items()) and any(
                         value(f, k) == b and any(value(x, k) != b for x in self.own(m) if x["verdict"] == "PASS" and counted(x) and when(x) < when(f))
                         for k, (a, b) in moved.items()):
                     self.flag(f"2 {rows} though a mate FAILed with the change", (r["cell"], m))
 
-    def standing(self, p, hosts):
+    def standing(self, p):
         """The rows by which cells of plan P are current: 2 holds as long as class rows stand, back to the last PASS of the
         cell's own, and 8 for each."""
-        ran = {}        # {canary: the plumbing that a run of it, or of one of its class for it, passed with}
-        for r in (r for r in self.rows if r["verdict"] == "PASS" and counted(r) and r["kind"] != "carried"):
-            ran.setdefault(r["cell"], set()).add(self.ran(r)["groups"]["plumbing"])
+        ran = {}        # {canary: the plumbing that a run of its own passed with}
+        for r in (r for r in self.rows if r["verdict"] == "PASS" and counted(r) and r["kind"] == "run"):
+            ran.setdefault(r["cell"], set()).add(r["groups"]["plumbing"])
         canaries = [c.cell for c in p.cells if c.keys and c.cell.split(":")[1] in self.classes.get(c.family, {}).get("canaries", ())]
         for c in p.cells if self.runs else ():
             mine = sorted((r for r in self.rows if r["cell"] == c.cell and r["verdict"] == "PASS" and counted(r)), key=when)
@@ -440,7 +475,37 @@ class Sim:
                 r = mine[-1]
                 mine = [x for x in mine if x["run"] != r["run"]]
                 if r["kind"] == "class":        # (an input that changed again since isn't what failed then)
-                    self.no_mate_failed(p, r, {k: (a, value(top, k)) for k, (a, _) in changes(mine[-1], r).items()}, hosts, "a class row stands")
+                    self.no_mate_failed(r, {k: (a, value(top, k)) for k, (a, _) in changes(mine[-1], r).items()}, "a class row stands")
+
+    def beside(self, facts, farm):
+        """9: what the ledger says to a plan of FACTS, with the holds, beside one of the whole FARM without them.  -> both."""
+        (one, ctx, wd), (all_, actx, _) = self.plan(self.rows, facts), self.plan(self.rows, farm, free=True)
+        out, every = (run.derived_rows(p, "t2x-20261109T0001-beef", wd, c, None, self.rows) for p, c in ((one, ctx), (all_, actx)))
+        self.check(one, out)
+        out, every, away = {r["cell"] for r in out}, {r["cell"] for r in every}, [h for h in farm if h not in facts]
+        if away and not (self.alike and self.rescuer == world.HOSTS):
+            return one, all_
+
+        def own(inputs):        # (what of its inputs a plan without that host can't know)
+            return {(g, n): x for g in ("bin", "guest", "xguest", "rescuer", "host") for n, x in (inputs.get(g) or {}).items()
+                    if not n.endswith("/bko-holt")}
+
+        def moved(m):           # (a host left out isn't as cell M's newest result there found it)
+            last = [next((r for r in reversed(self.own(m)) if r["host"] == h), None) for h in away]
+            return any(r is not None and own(r["inputs"]) != own(all_.cell(m).res[r["host"]].inputs) for r in last)
+        for c in one.cells:
+            was = all_.cell(c.cell)
+            asked = {c.cell, *self.mates, *(m for x in (c, was) for vo in x.vouchers for m in vo.cells or () if m != "gate:holt")}
+            if c.cell in out - every and not any("wait for it" in x for x in was.reasons):      # (due there for a held cell's sake)
+                self.flag("9 a row that the whole farm's plan doesn't write", (c.cell, c.rule, was.status, was.rule))
+            if any(moved(m) for m in asked):
+                continue
+            by_fail = c.rule == "failed" or str(c.rule).startswith("fanout")
+            if c.status == "due" != was.status and (by_fail or away and not self.holds and not self.identity_bad):
+                self.flag("9 a cell is due that isn't by the whole farm's plan", (c.cell, c.rule, c.reasons, was.status, was.rule))
+            if c.cell in every - out and c.status == "carried":
+                self.flag("9 a carried cell waits that doesn't by the whole farm's plan", (c.cell, c.rule))
+        return one, all_
 
     def rescued(self, facts):
         """ImgTest2 on an image made now, of rescue-bin's bko-rescue and this tree's bko-holt."""
@@ -452,6 +517,11 @@ class Sim:
                if r["verdict"] == "PASS" and counted(r) and value(r, ("bin", "netbsd/bko-rescue")) == "sha256:" + hexd}
         if got["state"] in ("real", "carried") and not got.get("gap") and self.text.get(now, (self.code, self.words)) not in had:
             self.flag("6 a bko-rescue that never ran with its image's bko-holt is let by", (got["state"], got["why"]))
+        im["test"]["name"] = "netbsd-dev.20261220.0.img"        # (from before that was asked for)
+        bare = self.ctx([r for r in self.rows if r["kind"] == "run"], facts)
+        got, less = (plan.Planner(words.parse(["ImgTest2"], KNOWN), c).judge_binary("netbsd", "bko-rescue", hexd, im)["state"] for c in (ctx, bare))
+        if got in ("none", "carried-other") and less not in ("none", "carried-other"):
+            self.flag("6 a derived row keeps an older image out", (got, less))
 
     def chains(self):
         """What ImgTest2 takes the last row of each cell for (6), and without what the rows say of their evidence."""
@@ -508,6 +578,9 @@ class Worlds(unittest.TestCase):
         for c in B3:
             doc["entries"][c[5:]]["harness"].append(EXTRA)
         w.edit(SPEC, json.dumps(doc), commit=True)
+        gate = json.loads(w.read(GATE))
+        del gate["entries"]["holt"]["pin"]          # (as the real one: either host runs it)
+        w.edit(GATE, json.dumps(gate), commit=True)
         cls.base, ctx = w.head(), w.ctx()
         DRIVE, KNOWN = ctx.drive, plan.known_names(ctx)
         cls.enterClassContext(mock.patch.object(subprocess, "run", cls.git(subprocess.run)))

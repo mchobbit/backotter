@@ -198,6 +198,11 @@ For each cell, in order (`t2lib/plan.py`):
    known flake with no other fault beside it (`stic/flakes.json`) and a HoltTest1 or SticTest1
    run by hand (`plan.own_fail`, since 2026-12-23): those stand at their own key alone,
    today's or the last PASS's.  The same holds for a small host's loops (GateTest2, below).
+   Whether an older PASS answers a FAIL, and what a FAIL says of other cells (a class's, those a
+   panel carries), is asked as if every farm host were in the run and could run the cell, its guest
+   held or not (since 2026-12-24): a host for which the plan makes no key (`--hosts` leaves it out,
+   or it can't run the cell now) counts as the cell's newest result there left it, but for the
+   inputs that the plan knows, which are today's, as all of the checkout's are.
    The other families' and layers' cells look only at today's keys and the last PASS's.
 3. No PASS ever: due (`new`, `holt:new` with every variant of a new guest; a PASS
    at its key from an uncommitted copy shows as `pass-uncommitted`).
@@ -221,7 +226,8 @@ before it could.  No member runs for the others when one has already passed with
 at its key of today (a held guest has none): beside a change of its own too, or in a run that
 stopped before its class rows.  An open FAIL of any member's (rule 2; at its key, one by hand
 or from an uncommitted copy too) that ran with the change sends the others to run themselves,
-whoever passed, and class rows that are written already fall (since 2026-12-24).  A member's own
+whoever passed, and class rows that are written already fall (since 2026-12-24); so does a held
+member's, or one on a host left out (rule 2).  A member's own
 `limits.json` entry is an input that no other has: it runs itself for that.  A check that must pass on one host (rule 2) runs in a drive.py round of its
 own there (`--hosts HOST`), after the others' round and under the same mark.
 
@@ -241,7 +247,8 @@ current holt key) all 90 run (`holt:code`), as for any other code change (the st
 for M1's module map).  A new rustic-bko runs that platform's rustic panel and carries
 the rest, beside a change of bko-holt that is carried too; none of their rows is written until
 every guest of that platform's panel has passed with that rustic-bko, by the ledger: one that is
-held, left out or lost vouches for nothing.  A panel guest that lacks that PASS is due
+held, left out or lost vouches for nothing, and its open FAIL speaks (rule 2).  A panel guest
+that lacks that PASS is due
 (`holt:rustic`) on a host that has that rustic-bko, though it may be current with another host's; when
 no host has both, and on a platform without a panel in classes.json (linux-arm64), the
 cells are due themselves.  A rescuer change runs its rescuer panel; a guest's new generation
@@ -530,9 +537,10 @@ for golden plans that didn't change, the guest of its class that passed.  Such a
 run of its own passed with that very input (gate:holt, and a guest for its class, at its key of
 today; for an input that the cell gained or dropped, one that did so too), that PASS counts, or ran from
 the very copy that the row is written from, and it has no open FAIL, by rule 2 above; and none of
-the class has one that ran with the change.  On a farm host that the run leaves out (`--hosts`)
-no key of today is known: the newest result there, a FAIL with that input at none of the keys
-known here, is open too, but only says that the rows wait.  Where that isn't so, no row is written: the cell
+the class has one that ran with the change.  A held guest's FAIL is open too, and so is one on a
+farm host that the run leaves out (`--hosts`), as rule 2 has it; where no run here can answer it, it
+makes no cell due that has passed since: carried rows wait, and a class's other members run
+themselves.  Where that isn't so, no row is written: the cell
 that owes the PASS is due, or not runnable with its reason, and a note names it.  An input for which nothing
 is named makes the cell itself due.  The row's `rule` is the weakest of what stood for it, and `extra.evidence`
 says what stood for which input, by which rows, all by one plan (a resumed run's: the one made on

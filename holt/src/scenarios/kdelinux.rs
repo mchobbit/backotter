@@ -21,7 +21,7 @@ pub(super) fn kdelinux_tree(esp_mounted: bool) -> Tree {
 
 /// KDE Linux, its btrfs in a LUKS2 volume (the installer's "Encrypt
 /// system": opened by gpt-auto as `root`, no crypttab) when LUKS.
-fn kdelinux_tree_with(esp_mounted: bool, luks: bool) -> Tree {
+pub(super) fn kdelinux_tree_with(esp_mounted: bool, luks: bool) -> Tree {
     use crate::efi::LOADER;
     use crate::sysupdate::tests as kde;
     let t = Tree::new("scn-kdelinux");

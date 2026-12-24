@@ -254,11 +254,22 @@ fn mounted_outside(layout: &Layout, esps: bool) -> Vec<(Vec<String>, Vec<String>
     out
 }
 
+/// The partition (or disk) that has the LUKS container SRC is opened from,
+/// straight on it; SRC, where it is no opened container.
+fn under_luks(layout: &Layout, src: &str) -> String {
+    let uuid = layout.device(src).and_then(|d| d.at(&["dm", "luks_uuid"]));
+    match layout.slaves(src).as_slice() {
+        [on] if uuid.is_some_and(|u| !u.is_null()) => on.clone(),
+        _ => src.to_string(),
+    }
+}
+
 /// Whether SRC is a disk or partition of the disk that the tree of a system is
-/// on that has partitions of the user's own beside it (`TAKES_EXTRA`).
+/// on that has partitions of the user's own beside it (`TAKES_EXTRA`), or what
+/// is in LUKS on one.
 fn beside_the_tree(layout: &Layout, src: &str) -> bool {
     own_tree(&layout.v).is_some_and(|(os, _)| TAKES_EXTRA.contains(&os))
-        && disk_of(layout, src)
+        && disk_of(layout, &under_luks(layout, src))
             .is_some_and(|d| !holds_no_source(layout, &tree_devices(layout), &d.name))
 }
 
@@ -400,6 +411,10 @@ const LEFT_EMPTY: [&str; 2] = ["ntfs", "exfat"];
 const FOUND: &str = ", as the dump found it";
 /// It may be that one, or one that an earlier restore made in its place.
 const UNSURE: &str = " (or one that a restore has made there since: it doesn't show which)";
+/// The same, of the LUKS container that it is in: load makes that with the
+/// source's UUID too.
+const IN_LUKS: &str =
+    ", in LUKS (or one that a restore has made there since: it doesn't show which)";
 /// It is a FAT beside an own tree, where a restore puts nothing.
 const WITH_FILES: &str = ", with files on it";
 
@@ -424,6 +439,7 @@ const YOUNG: u64 = 10_000;
 ///     one; a new one soon reaches that of a young one (`YOUNG`);
 ///   - bcachefs: its internal UUID, which format can't choose;
 ///   - NTFS and exFAT: load makes none;
+///   - a LUKS container that a filesystem beside an own tree is in: nothing;
 ///   - FAT: nothing, but one that load made beside an own tree has no files.
 ///
 /// Where that can't tell, it is taken for C, and the text says so.  Of one
@@ -469,6 +485,7 @@ fn as_dumped(
             _ => Some(UNSURE),
         },
         "f2fs" | "nilfs2" | "jfs" => Some(UNSURE),
+        "crypto_LUKS" => Some(IN_LUKS),
         _ => None,
     }
 }
@@ -662,12 +679,20 @@ pub(crate) fn only_copy_problems(
             continue;
         }
         // (Beside an own tree nothing is put back, mounted or not.)
+        let beside = beside_the_tree(layout, src);
         let lack = match x.lack {
-            Lack::Unmounted if beside_the_tree(layout, src) => Lack::OwnTree,
+            Lack::Unmounted if beside => Lack::OwnTree,
             lack => lack,
         };
+        // In LUKS there, the container is what a target shows.
+        let on = under_luks(layout, src);
+        let (on, shows) = if beside && on != *src {
+            (on.as_str(), layout.content(&on))
+        } else {
+            (src.as_str(), Some(c))
+        };
         // The source disk it is on, and that disk's target.
-        let Some(d) = disk_of(layout, src) else {
+        let (Some(d), Some(shows)) = (disk_of(layout, on), shows) else {
             continue;
         };
         let Some(t) = mapping.target_of(&d.name).and_then(|n| system.disk(n)) else {
@@ -676,7 +701,7 @@ pub(crate) fn only_copy_problems(
         if super::target::load_wrote(layout, d, t, sys) {
             continue;
         }
-        let Some((at, is)) = holding(sys, t, c, lack) else {
+        let Some((at, is)) = holding(sys, t, shows, lack) else {
             continue;
         };
         let label = s(c, "label")

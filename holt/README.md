@@ -514,7 +514,7 @@ hand, then `--only boot`.
   (KDE Linux, Tiny Hat, Ubuntu Core) isn't in the backup either, mounted or
   not: it comes back empty, `dump` warns of it, and `load` refuses to erase it
   on the source's own disk unless `--accept-empty` names it, whatever its type
-  (another system's ESP too).
+  (another system's ESP too, and one in LUKS).
 - `boot`: which loader boots the machine and why (`loader.evidence`), the
   UEFI boot entries with device paths decoded, tied to partitions and kept
   raw (`load_option_hex`), the ESPs' files, GRUB's config, grubenv,

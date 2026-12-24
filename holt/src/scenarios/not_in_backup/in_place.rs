@@ -420,3 +420,101 @@ fn kde_linuxs_esp_is_the_one_its_loader_was_started_from() {
     let own = crate::efi::loader_device_partuuid(&sys);
     assert_eq!(own.as_deref(), Some(KDES_ESP));
 }
+
+/// One in LUKS beside the tree, mounted or open alone, is refused by the
+/// container that it is in: that is what a target shows, and load makes that
+/// with the same UUID, so the text says that it can't tell.  Gone from the
+/// target, or remade there with another UUID, nothing is refused.
+#[test]
+fn a_partition_in_luks_beside_an_own_tree_is_refused_by_its_container() {
+    const ID: &str = "5d1e0000-0000-4000-8000-00000000abcd";
+    let header = |id: &str| crate::probe::luks::sample::luks2(id, "");
+    let mut inside = vec![0u8; 64 * MIB];
+    put(&mut inside, 0, &ext4(0x66, "mine"));
+    for at in [Some("/media/mine"), None] {
+        for (os, disk, t) in that_take_extra() {
+            let dev = extra_of(&t, disk, None, [LINUX, ""], &header(ID));
+            let dm = format!("CRYPT-LUKS2-{}-mine", ID.replace('-', ""));
+            mapped(&t, 40, ["mine", &dm, &dev], &inside);
+            t.file(&format!("/sys/block/{disk}/{dev}/holders/dm-40"), "");
+            if let Some(at) = at {
+                mounted(
+                    &t,
+                    &format!("980 1 251:40 / {at} rw - ext4 /dev/mapper/mine rw"),
+                );
+            }
+            let v = dump_of_os(os, &t);
+            assert_eq!(dump_refused(&v), None, "{os}");
+            let (_, tree) = crate::load::unbacked::own_tree(&v).unwrap();
+            let own = format!("the backup of {os} is its own tree, {tree}");
+            if at.is_none() {
+                let said = warned(&v, "dm-40");
+                assert_eq!(said.len(), 1, "{os}: {said:?}");
+                let todo = format!("; if it holds data, back it up another way ({own})");
+                assert!(said[0].ends_with(&todo), "{os}: {said:?}");
+            }
+            let n = dev.trim_start_matches(disk).trim_start_matches('p');
+            let disks = [(disk, "vdc")];
+            let (on, args) = (itself(&t, &disks), in_place(&disks));
+            let p = only_copies(&v, &on, &args, &[]);
+            assert_eq!(p.len(), 1, "{os}: {p:?}");
+            let but = match at {
+                Some(at) => format!(
+                    "{own}, so no backup of files has what is on it, though it was mounted at {at} when the dump was made"
+                ),
+                None => format!(
+                    "it was mounted nowhere when the dump was made, and {own}, so no backup of files has what is on it"
+                ),
+            };
+            assert_eq!(
+                p[0].text,
+                format!(
+                    "dm-40: its ext4 \"mine\" is on /dev/vdc{n} right now, in LUKS (or one that a restore has made there since: it doesn't show which), but {but}: this is its only copy, and the restore would erase it and make it anew, EMPTY; back it up another way (or copy off what it holds), then give --accept-empty dm-40 to restore onto /dev/vdc with it made anew empty"
+                )
+            );
+            let why = if at.is_some() {
+                "own_tree"
+            } else {
+                "unmounted"
+            };
+            assert_eq!(why_and_way(&p[0]), (why, None), "{os}");
+            let given = problems(&v, &on, &args, &["--accept-empty", "dm-40"]);
+            assert!(!given.iter().any(|p| p.text.contains("dm-40")), "{given:?}");
+            let blank = only_copies(&v, &rescue(&["vdc"]), &args, &[]);
+            assert_eq!(blank.len(), 0, "{os}: {blank:?}");
+            for now in [header(&ID.replace("5d1e", "5d1f")), ext4(0x66, "mine")] {
+                std::fs::write(on.p(&format!("/dev/vdc{n}")), now).unwrap();
+                assert_eq!(only_copies(&v, &on, &args, &[]).len(), 0, "{os}");
+            }
+        }
+    }
+    // The system's own partitions in LUKS are its tree.
+    for (os, disk, t) in [
+        (
+            "KDE Linux",
+            "nvme0n1",
+            kdelinux::kdelinux_tree_with(true, true),
+        ),
+        ("Ubuntu Core", "vda", ubuntu_core::snapcore_tree(true)),
+    ] {
+        let v = dump_of_os(os, &t);
+        assert_eq!(dump_refused(&v), None, "{os}");
+        let disks = [(disk, "vdc")];
+        let p = only_copies(&v, &itself(&t, &disks), &in_place(&disks), &[]);
+        assert_eq!(p.len(), 0, "{os}: {p:?}");
+    }
+    // Elsewhere one that is open but not mounted has the note alone, as ever.
+    let t = machine("not-in-backup-luks", "", "");
+    data_disk(&t, "sdk", (8, 160), &mbr_disk(&header(ID)));
+    let dm = format!("CRYPT-LUKS2-{}-mine", ID.replace('-', ""));
+    mapped(&t, 40, ["mine", &dm, "sdk1"], &inside);
+    let v = run(&t, true, FakeRunner::default());
+    let said = warned(&v, "dm-40");
+    assert!(
+        said.len() == 1 && said[0].contains("if it holds data, mount it and dump"),
+        "{said:?}"
+    );
+    let disks = [("sda", "vdc"), ("sdk", "vdd")];
+    let p = only_copies(&v, &itself(&t, &disks), &in_place(&disks), &[]);
+    assert_eq!(p.len(), 0, "{p:?}");
+}

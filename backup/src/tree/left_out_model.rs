@@ -30,7 +30,7 @@ use std::sync::atomic::{AtomicUsize, Ordering};
 
 /// The seeds of every run of the tests: together they notice each condition of
 /// load's rule that no other test does.
-const SEEDS: [u64; 9] = [4, 5, 7, 9, 12, 30, 103, 315, 379];
+const SEEDS: [u64; 11] = [2, 4, 5, 7, 8, 9, 12, 30, 103, 315, 379];
 
 /// Choices, the same for the same seed.
 struct Random(u64);
@@ -308,7 +308,7 @@ impl Thing {
 }
 
 /// SECTORS of a disk, from START, that hold something: its partition NUMBER,
-/// or all of it.
+/// or, with 0, all of it.
 #[derive(Clone, Debug)]
 struct Slot {
     number: u32,
@@ -360,6 +360,8 @@ struct Disk {
     lost: Option<(Table, bool)>,
     /// An old signature of the whole disk.
     stale: Option<(u32, Kind)>,
+    /// The system that was backed up showed none of its partitions.
+    hidden: bool,
 }
 
 const FIRST: u32 = 2048;
@@ -380,10 +382,26 @@ impl Disk {
         self.stale.filter(|(_, k)| !zeros || *k != Kind::Luks)
     }
 
+    /// Its partitions.
+    fn parts(&self) -> impl Iterator<Item = &Slot> {
+        self.slots.iter().filter(|s| s.number > 0)
+    }
+
+    /// Whether the system that was backed up knew of what is on SLOT.
+    fn shows(&self, slot: &Slot) -> bool {
+        slot.number == 0 || !self.hidden
+    }
+
+    /// Whether something is on all of it.  A table that it has with that is
+    /// an old one: an MBR, or what is left of a GPT, the copy at the end.
+    fn whole(&self) -> bool {
+        self.slots.iter().any(|s| s.number == 0)
+    }
+
     /// THING after what is there.
     fn add(&mut self, thing: Thing, sectors: u32) {
-        let last = self.slots.last();
-        let number = self.slots.iter().map(|s| s.number).max();
+        let last = self.parts().last();
+        let number = self.parts().map(|s| s.number).max();
         let (none, gap) = if self.logical() { (4, GAP) } else { (0, 0) };
         self.slots.push(Slot {
             number: number.unwrap_or(none) + 1,
@@ -397,13 +415,22 @@ impl Disk {
     /// THING on all of it.
     fn fill(&mut self, thing: Thing) {
         (self.table, self.lost) = (None, None);
-        self.slots = vec![Slot {
+        self.slots.clear();
+        self.cover(thing);
+    }
+
+    /// THING on all of it, over its table and what is on its partitions.
+    fn cover(&mut self, thing: Thing) {
+        self.slots.retain(|s| s.number > 0);
+        let whole = Slot {
             number: 0,
             start: 0,
             sectors: u32::try_from(self.size / 512).unwrap(),
             holds: thing,
             over: None,
-        }];
+        };
+        self.slots.insert(0, whole);
+        self.stale = None;
     }
 
     /// All it holds, each with what the plan calls the place on disk NAME,
@@ -412,10 +439,7 @@ impl Disk {
         // (A blank partition covers nothing.)
         let blank = |x: &Slot| x.holds.is(|k| k == Kind::Zeros);
         let covers = |x: &Slot, at: u32| x.start == at || x.has(at) && !blank(x);
-        let covered = |s: &Slot| {
-            let mut slots = self.slots.iter().filter(|x| x.start > 0);
-            slots.any(|x| covers(x, s.start))
-        };
+        let covered = |s: &Slot| self.parts().any(|x| covers(x, s.start));
         let slots = self.slots.iter().map(|s| {
             let path = format!("/dev/{}", s.dev(name));
             (s, path.clone(), path)
@@ -433,6 +457,8 @@ impl Disk {
 
     /// It as block device NAME of T, its partitions too when SHOWN.
     fn show(&self, m: &Machine, t: &Tree, name: &str, shown: bool) {
+        // (The kernel wants the first copy of a GPT.)
+        let shown = shown && !(self.whole() && self.table.is_some_and(|t| t.gpt));
         let sys = format!("/sys/block/{name}");
         t.disk(name, &devno(name), &[], 512 * self.unit)
             .file(&format!("{sys}/size"), format!("{}\n", self.size / 512));
@@ -501,12 +527,11 @@ impl Disk {
         if !was.is_some_and(|t| t.extended) {
             return Vec::new();
         }
-        let slots = if self.logical() {
-            &self.slots
+        let mut slots: Vec<&Slot> = if self.logical() {
+            self.parts().collect()
         } else {
-            &self.remains
+            self.remains.iter().collect()
         };
-        let mut slots: Vec<&Slot> = slots.iter().collect();
         slots.sort_by_key(|s| s.start);
         let (first, unit) = (FIRST - self.unit, self.unit);
         let at = |n: usize| if n == 0 { first } else { slots[n].start - unit };
@@ -539,10 +564,12 @@ impl Disk {
             Some((table, true)) => (Some(table), &self.remains),
             _ => (self.table, &self.slots),
         };
+        // (Of a GPT under something only the end is left.)
+        let front = |len: usize| if self.whole() { 0 } else { len };
         match table {
             None => match self.lost {
                 Some((Table { gpt: true, .. }, _)) => {
-                    lost(sector + gpt, 0);
+                    lost(front(sector + gpt), 0);
                     lost(gpt, self.size - gpt);
                 }
                 Some(_) => lost(512, 0),
@@ -563,7 +590,7 @@ impl Disk {
                     let first = FIRST / self.unit - 1;
                     mbr_entry(&mut head, 0, 0, 0x05, first, end - first);
                 }
-                for s in slots.iter().filter(|_| !extended) {
+                for s in slots.iter().filter(|s| !extended && s.number > 0) {
                     mbr_entry(
                         &mut head,
                         s.number as usize - 1,
@@ -595,7 +622,7 @@ impl Disk {
                 };
                 write_gpt(&mut img, sector, &spec);
                 let end = self.size - gpt;
-                f.write_all_at(&img[..sector + gpt], 0).unwrap();
+                f.write_all_at(&img[..front(sector + gpt)], 0).unwrap();
                 f.write_all_at(&img[end..], end as u64).unwrap();
             }
         }
@@ -610,9 +637,9 @@ impl Disk {
             );
         }
         if let Some((Table { gpt, .. }, true)) = self.lost {
-            lost(2, 510);
+            lost(if gpt { front(2) } else { 2 }, 510);
             if gpt {
-                lost(8, sector);
+                lost(front(8), sector);
                 lost(8, self.size - sector);
             }
         }
@@ -630,7 +657,8 @@ struct Mirror {
 }
 
 /// sda, with `/` first; sdb and sdc, which may share a mirror or a btrfs;
-/// sdd, whole; sde and sdf, the paths of one multipath disk.
+/// sdd, with something on all of it; sde and sdf, the paths of one multipath
+/// disk.
 struct Machine {
     disks: Vec<Disk>,
     mirror: Option<Mirror>,
@@ -657,6 +685,11 @@ impl Machine {
         let mirror = self.mirror.as_ref();
         let mirror = mirror.map(|a| (&a.holds, a.parted, a.metadata));
         format!("{disks}  mirror: {mirror:?}")
+    }
+
+    /// Whether what SLOT holds begins where a disk has its MBR.
+    fn first(&self, slot: &Slot) -> bool {
+        self.image(slot).iter().take(512).any(|b| *b != 0)
     }
 
     fn image(&self, slot: &Slot) -> Vec<u8> {
@@ -746,10 +779,11 @@ impl Machine {
         let mut open = Open::default();
         for (n, disk) in self.disks.iter().enumerate() {
             // (The kernel doesn't show the partitions of a path.)
-            disk.show(self, &t, &name("sd", n), n < PATHS);
+            let shown = n < PATHS && !disk.hidden;
+            disk.show(self, &t, &name("sd", n), shown);
         }
         for (n, disk) in self.disks.iter().enumerate().take(PATHS) {
-            for s in &disk.slots {
+            for s in disk.slots.iter().filter(|s| disk.shows(s)) {
                 let dev = s.dev(&name("sd", n));
                 open.add(&t, self, &s.holds, &dev, &dev, &dev);
             }
@@ -1138,11 +1172,13 @@ impl Maker {
             remains: Vec::new(),
             lost: None,
             stale: None,
+            hidden: false,
         }
     }
 
     /// The machine of SEED, and what the random numbers go on with.  Some have
-    /// sectors of 4096 bytes, some MBRs without an identifier.
+    /// sectors of 4096 bytes, some MBRs without an identifier, some old MBRs
+    /// under what is on all of a disk.
     fn made(seed: u64) -> (Machine, Random) {
         let mut maker = Self {
             r: Random::new(seed),
@@ -1162,7 +1198,58 @@ impl Maker {
                 *id = 0;
             }
         }
+        if seed % 6 == 2 {
+            maker.over(&mut m);
+        }
         (m, maker.r)
+    }
+
+    /// M with a mirror on two whole disks, and an old MBR under that and under
+    /// what else is on all of a disk, as mdadm leaves it, with a partition
+    /// which may still have something on it.
+    fn over(&mut self, m: &mut Machine) {
+        let id = self.id();
+        for (disk, role) in m.disks[1..3].iter_mut().zip(0..) {
+            disk.fill(Thing::Half { id, role });
+        }
+        let holds = self.thing(1);
+        m.disks[0]
+            .slots
+            .retain(|s| !matches!(s.holds, Thing::Half { .. }));
+        m.mirror = Some(Mirror {
+            name: "data",
+            at: 4096,
+            metadata: "1.2",
+            parted: self.r.yes(30),
+            holds,
+        });
+        for n in 1..PATHS {
+            let Some(whole) = m.disks[n].slots.iter().find(|s| s.number == 0) else {
+                continue;
+            };
+            // (On a disk with a table, what isn't recognised is a boot loader.)
+            if whole.holds.is(|k| k.nameless() || k == Kind::Zeros) || m.first(whole) {
+                continue;
+            }
+            let old = self.r.pick(&[
+                Kind::Zeros,
+                Kind::Zeros,
+                Kind::Swap,
+                Kind::EmptyFat,
+                Kind::Ntfs,
+                Kind::HfsPlus,
+            ]);
+            let (old, hidden) = (Thing::One(self.id(), old, Use::Not), self.r.yes(50));
+            let disk = &mut m.disks[n];
+            disk.table = Some(Table {
+                gpt: false,
+                id: 0xa0 + u32::try_from(n).unwrap(),
+                extended: false,
+            });
+            disk.add(old, SECTORS);
+            // (mdadm has the kernel take them away.)
+            disk.hidden = hidden && n < 3;
+        }
     }
 
     #[allow(clippy::too_many_lines, reason = "disk after disk")]
@@ -1349,7 +1436,8 @@ fn change(n: usize, r: &mut Random, m: &Machine, next: u32) -> Option<(&'static 
         }
         2 => {
             for disk in &mut disks[1..3] {
-                if let [first, .., last] = &mut disk.slots[..] {
+                let parts = usize::from(disk.whole())..;
+                if let [first, .., last] = &mut disk.slots[parts] {
                     std::mem::swap(&mut first.number, &mut last.number);
                 }
             }
@@ -1403,7 +1491,7 @@ fn change(n: usize, r: &mut Random, m: &Machine, next: u32) -> Option<(&'static 
             "new tables"
         }
         8 => {
-            if disks[1].slots.first()?.sectors == SECTORS {
+            if disks[1].whole() || disks[1].slots.first()?.sectors == SECTORS {
                 return None;
             }
             disks[1].size += 20 * MIB;
@@ -1443,7 +1531,8 @@ fn change(n: usize, r: &mut Random, m: &Machine, next: u32) -> Option<(&'static 
         14 => {
             for disk in disks[..PATHS].iter_mut().filter(|d| d.table.is_some()) {
                 disk.lost = disk.table.take().map(|t| (t, keep));
-                disk.remains.append(&mut disk.slots);
+                let whole = usize::from(disk.whole());
+                disk.remains.append(&mut disk.slots.split_off(whole));
             }
             "tables lost"
         }
@@ -1511,13 +1600,15 @@ fn change(n: usize, r: &mut Random, m: &Machine, next: u32) -> Option<(&'static 
             "a place wiped"
         }
         21 => {
-            for disk in disks[..3].iter_mut().filter(|d| d.table.is_some()) {
+            let tables = disks[..3].iter_mut().filter(|d| d.table.is_some());
+            for disk in tables.filter(|d| !d.whole()) {
                 disk.add(new(2), SECTORS);
             }
             "a new partition behind the others"
         }
         22 => {
             let disk = &mut disks[d.clamp(1, 2)];
+            disk.slots.retain(|s| s.number > 0);
             disk.remains.append(&mut disk.slots);
             disk.stale = None;
             disk.fill(if keep {
@@ -1583,7 +1674,7 @@ fn change(n: usize, r: &mut Random, m: &Machine, next: u32) -> Option<(&'static 
         }
         28 => {
             let tables = disks[..PATHS].iter_mut().filter(|d| d.table.is_some());
-            for disk in tables.filter(|d| d.slots.len() > 1) {
+            for disk in tables.filter(|d| d.slots.len() > 1 && !d.whole()) {
                 let second = disk.slots.remove(1);
                 let first = &mut disk.slots[0];
                 (first.holds, first.over) = (Thing::One(next, Kind::Zeros, Use::Not), None);
@@ -1602,6 +1693,7 @@ fn change(n: usize, r: &mut Random, m: &Machine, next: u32) -> Option<(&'static 
         }
         30 => {
             for disk in &mut disks[1..3] {
+                disk.slots.retain(|s| s.number > 0);
                 disk.remains.append(&mut disk.slots);
                 disk.stale = None;
                 if let Some(t) = &mut disk.table {
@@ -1609,6 +1701,27 @@ fn change(n: usize, r: &mut Random, m: &Machine, next: u32) -> Option<(&'static 
                 }
             }
             "a new GPT with no partition"
+        }
+        31 => {
+            let disk = &mut disks[d];
+            disk.table?;
+            if keep {
+                // (Its first MiBs were wiped.)
+                for slot in disk.slots.iter_mut().filter(|s| s.number > 0) {
+                    (slot.holds, slot.over) = (Thing::One(next, Kind::Zeros, Use::Not), None);
+                }
+            }
+            let kind = r.pick(&[
+                Kind::Ext4,
+                Kind::Linear,
+                Kind::Member,
+                Kind::Bcache,
+                Kind::Pool,
+                Kind::Luks,
+                Kind::Swap,
+            ]);
+            disk.cover(Thing::One(next + 6, kind, Use::Not));
+            "something on all of a disk, over its table"
         }
         _ => return None,
     };
@@ -1622,7 +1735,19 @@ fn change(n: usize, r: &mut Random, m: &Machine, next: u32) -> Option<(&'static 
         disk.remains.reverse();
         // (Logical partitions are counted by their place.)
         if disk.logical() {
-            (5..).zip(&mut disk.slots).for_each(|(n, s)| s.number = n);
+            let parts = disk.slots.iter_mut().filter(|s| s.number > 0);
+            (5..).zip(parts).for_each(|(n, s)| s.number = n);
+        }
+        // (An MBR is gone where something begins, and the rest of a GPT isn't
+        // read behind another's boot sector.)
+        let sector = |s: &Slot| m.image(s).get(510..512) == Some(&[0x55, 0xaa]);
+        let over = |t: Table| match t.gpt {
+            true => sector(&disk.slots[0]),
+            false => m.first(&disk.slots[0]),
+        };
+        if disk.whole() && disk.table.is_some_and(over) {
+            disk.table = None;
+            disk.remains.append(&mut disk.slots.split_off(1));
         }
     }
     Some((what, now))
@@ -1630,9 +1755,13 @@ fn change(n: usize, r: &mut Random, m: &Machine, next: u32) -> Option<(&'static 
 
 const CHANGES: usize = 31;
 
-/// What happens to them in two changes, one after the other.
-fn two(r: &mut Random, m: &Machine) -> Option<(String, Restore)> {
-    let (first, then) = change(r.below(CHANGES), r, m, NEW)?;
+/// The change after those, by itself: with it among them each seed had other
+/// machines.
+const COVERED: usize = CHANGES;
+
+/// What happens to them in two changes, FIRST and another after it.
+fn two(r: &mut Random, m: &Machine, first: usize) -> Option<(String, Restore)> {
+    let (first, then) = change(first, r, m, NEW)?;
     let m = Machine {
         disks: then.disks,
         mirror: m.mirror.clone(),
@@ -1694,6 +1823,23 @@ fn lost(m: &Machine, thing: &Thing, within: bool) -> (Vec<u32>, bool) {
     }
 }
 
+/// Whether the backup has something of THING, or load makes it all the same.
+fn used(m: &Machine, thing: &Thing) -> bool {
+    match thing {
+        Thing::One(_, _, how) => *how == Use::Mounted,
+        Thing::Open(_, x) => used(m, x),
+        Thing::Group { volumes, .. } => volumes.iter().any(|(_, x)| used(m, x)),
+        Thing::Half { role: OLD, .. } | Thing::Btrfs { .. } => false,
+        Thing::Half { .. } => used(m, &m.mirror.as_ref().unwrap().holds),
+        // (A run only says that it hasn't got the legacy ones.)
+        Thing::Pool { sets, volume, .. } => {
+            sets[0] != Set::Noauto
+                || sets.contains(&Set::Mounted)
+                || volume.iter().any(|x| used(m, x))
+        }
+    }
+}
+
 /// Thing ID, when it is in THING.
 fn find<'m>(m: &'m Machine, thing: &'m Thing, id: u32) -> Option<&'m Thing> {
     let within = |x: &'m Thing| Some(x).filter(|x| x.id() == id).or_else(|| find(m, x, id));
@@ -1733,20 +1879,26 @@ impl Backup<'_> {
                 x.holds.id() == id || find(self.m, &x.holds, id).is_some()
             };
             let there = |s: &Slot, x: &Slot| x.holds.id() == s.holds.id() && x.start == s.start;
-            // (The dump has no old signature of a GPT's disk, and that of any
-            // disk tells nothing beside its partitions.)
-            let mbr = was.table.is_some_and(|t| !t.gpt) && now.slots.is_empty();
+            // (The dump has no old signature of a GPT's disk.)
+            let mbr = was.table.is_some_and(|t| !t.gpt);
             let old = mbr && now.old().is_some() && now.old() == was.stale;
             let mut left = now.remains.iter().filter(told).filter(bare);
+            let known = || was.slots.iter().filter(|x| was.shows(x));
             now.slots
                 .iter()
                 .filter(told)
-                .any(|s| was.slots.iter().any(|x| has(s, x)))
-                || left.any(|s| was.slots.iter().any(|x| there(s, x)))
+                .any(|s| known().any(|x| has(s, x)))
+                || left.any(|s| known().any(|x| there(s, x)))
                 || old
         };
         let was = &self.m.disks[own];
-        let table = |d: &Disk| d.table.filter(|t| t.id != 0).map(|t| (t.gpt, t.id));
+        // (An MBR with neither partitions nor boot code is none.)
+        let luks = now.old().is_some_and(|(_, k)| k == Kind::Luks);
+        let read = |d: &Disk, t: &Table| t.gpt || t.extended || luks || d.parts().count() > 0;
+        let table = |d: &Disk| {
+            let its = d.table.filter(|t| t.id != 0 && read(d, t));
+            its.map(|t| (t.gpt, t.id))
+        };
         // (A table with no partition says nothing of what was there.)
         let bare = now.slots.iter().all(|s| s.number == 0);
         let blind = (now.serial.is_none() || was.serial.is_none())
@@ -1765,9 +1917,9 @@ impl Backup<'_> {
     /// Whether anything on disk N of the machine was left out, an empty FAT
     /// too.
     fn touched(&self, n: usize) -> bool {
-        let slots = &self.m.disks[n].slots;
+        let disk = &self.m.disks[n];
+        let slots = disk.slots.iter().filter(|s| disk.shows(s));
         slots
-            .iter()
             .map(|s| lost(self.m, &s.holds, true))
             .any(|(ids, closed)| closed || !ids.is_empty())
     }
@@ -1787,12 +1939,8 @@ impl Backup<'_> {
         let mut was: Vec<(usize, &Slot, String)> = Vec::new();
         for (n, disk) in self.m.disks.iter().enumerate() {
             let its = |s: &&Slot| s.holds.id() == thing.id();
-            was.extend(
-                disk.slots
-                    .iter()
-                    .filter(its)
-                    .map(|s| (n, s, s.dev(&name("sd", n)))),
-            );
+            let known = disk.slots.iter().filter(|s| disk.shows(s));
+            was.extend(known.filter(its).map(|s| (n, s, s.dev(&name("sd", n)))));
         }
         if was.is_empty() {
             // (What was in a container is on the partition itself by now.)
@@ -2125,8 +2273,10 @@ impl Round {
                 t.put("disk_guid", guid);
             }
         }
-        // (Load would stop at one, the targets wiped.)
-        for n in (0..m.disks.len()).filter(|&n| b.touched(n)) {
+        // (Load would stop at one, the targets wiped.  So it does where what is
+        // on the disk is in use.)
+        let in_use = |n: usize| m.disks[n].slots.iter().any(|s| used(&m, &s.holds));
+        for n in (0..m.disks.len()).filter(|&n| b.touched(n) && !in_use(n)) {
             let disks = b.kept.arr_at(&["storage", "disks"]).iter();
             let mut its = disks.filter(|d| d.get_str("name") == Some(&name("sd", n)));
             let bare = |d: &Value| {
@@ -2134,7 +2284,9 @@ impl Round {
                 dos && d.arr_at(&["partitions"]).is_empty()
             };
             if let Some(d) = its.find(|d| bare(d)) {
-                round.wrong("A TABLE WITHOUT PARTITIONS".into(), || d.pretty());
+                round.wrong("A TABLE WITHOUT PARTITIONS".into(), || {
+                    format!("{}\n{}", m.shown(), d.pretty())
+                });
             }
         }
         for n in (0..CHANGES).filter(|n| only.is_none_or(|x| x == *n)) {
@@ -2144,8 +2296,18 @@ impl Round {
             round.judge(&mut r, &b, &now, &format!("{what} ({n})"));
         }
         for _ in (0..CHANGES).filter(|_| only.is_none()) {
-            if let Some((what, now)) = two(&mut r, &m) {
+            let first = r.below(CHANGES);
+            if let Some((what, now)) = two(&mut r, &m, first) {
                 round.judge(&mut r, &b, &now, &what);
+            }
+        }
+        let mut own = Random::new(seed + 1);
+        for _ in (0..4).filter(|_| only.is_none_or(|x| x == COVERED)) {
+            if let Some((what, now)) = change(COVERED, &mut own, &m, NEW) {
+                round.judge(&mut own, &b, &now, &format!("{what} ({COVERED})"));
+            }
+            if let Some((what, now)) = two(&mut own, &m, COVERED) {
+                round.judge(&mut own, &b, &now, &what);
             }
         }
         // A setup from before it asked about everything left out only what its
@@ -2239,21 +2401,30 @@ impl Round {
             let disk = &now.disks[to];
             let [first, all] = b.are(disk, from);
             let judged = all.iter().any(|&n| b.touched(n));
-            // (The dump has the old signature of an MBR's disk; a GPT leaves
-            // only that at 64 KiB.)
-            let was = disk.lost.map(|(t, _)| t);
-            let gpt = disk.table.or(was).is_some_and(|t| t.gpt);
-            let old = disk.old().is_some_and(|(id, kind)| {
-                let its = |&n: &usize| b.m.disks[n].stale.is_some_and(|(x, _)| x == id);
-                gpt && kind == Kind::Btrfs || !first.iter().any(its)
-            });
-            let old = judged && old && disk.slots.is_empty();
-            if old {
+            // An old signature of all of it.  (Pools have a label at their
+            // start, too.)  The dump has that of an MBR's disk, and of no
+            // GPT's; it is nothing of its own beside a partition in use.
+            let stale = disk.old().filter(|(_, k)| judged && *k != Kind::Pool);
+            let its = |&&n: &&usize| {
+                let was = &b.m.disks[n];
+                was.table.is_some_and(|t| !t.gpt) && was.stale == stale
+            };
+            let mut known: Vec<usize> = first.iter().filter(its).copied().collect();
+            if known.is_empty() {
+                known = (0..b.m.disks.len()).filter(|n| its(&n)).collect();
+            }
+            let in_use = |s: &Slot| used(b.m, &s.holds);
+            let in_use = known.iter().any(|&n| b.m.disks[n].slots.iter().any(in_use));
+            let old = stale.is_some() && !in_use;
+            if old && known.is_empty() {
                 let place = format!("/dev/{}", name("vd", to));
                 asks.push((vec![place.clone()], place));
+            } else if old {
+                may.extend(known.iter().map(|&n| name("sd", n)));
             }
             let disks = first.iter().map(|&n| &b.m.disks[n]);
-            let was: Vec<&Slot> = disks.flat_map(|d| &d.slots).collect();
+            let was = disks.flat_map(|d| d.slots.iter().filter(|s| d.shows(s)));
+            let was: Vec<&Slot> = was.collect();
             // (Those of logical partitions that are gone.  With no partition
             // left they are something that is on the disk, but where the
             // machine's disk had one.)
@@ -2317,6 +2488,11 @@ impl Round {
                 }
                 // (It is random bytes, and nothing lost.  Or it may be a part
                 // of what is on the whole disk, but where such a thing was.)
+                // Behind an MBR it is a boot loader.
+                let mbr = disk.table.is_some_and(|t| !t.gpt);
+                if slot.number == 0 && slot.holds.is(Kind::vague) && mbr {
+                    others.extend(its.drain(..).flatten().chain([new.clone()]));
+                }
                 let there = was
                     .iter()
                     .any(|s| s.start == slot.start && s.holds.id() == slot.holds.id());
@@ -2348,6 +2524,7 @@ impl Round {
                 asks.extend(its.into_iter().map(|names| (names, place.clone())));
             }
         }
+        quiet.retain(|p| !may.contains(p));
         let only = |x: &&Said| x.code == "only_copy";
         for (names, place) in &asks {
             let mut its = said

@@ -58,6 +58,18 @@ fn has(d: &Value, keys: &[&str]) -> bool {
     keys.iter().any(|k| d.get(k).is_some_and(some))
 }
 
+/// Whether a partition of D was in use, or held what the backup has: what D
+/// held as a whole beside that was only an old signature.  (Setup doesn't ask
+/// about swap, nor about a FAT without files.)
+fn parts_used(d: &Value) -> bool {
+    let used = |p: &Value| {
+        let holds = !matches!(ty(content(p)), "" | "swap" | "vfat");
+        let used = ["mounted_at", "holders", "raw_partition", "esp_image"];
+        held(p).is_none() && (holds || has(p, &used))
+    };
+    d.arr_at(&["partitions"]).iter().any(used)
+}
+
 /// Whether contents A, the layout's, and B, a probe's, are one thing, or
 /// members of one.
 fn same(a: &Value, b: &Value) -> bool {
@@ -117,9 +129,9 @@ impl<'a> Dev<'a> {
 
     /// What it held, if that was left out.
     fn left_out(&self) -> Option<&'a Value> {
-        // (A disk's old signature is no thing of its own beside its
-        // partitions.)
-        held(self.d).filter(|_| !has(self.d, &["partitions"]))
+        // (A disk's old signature is no thing of its own beside partitions in
+        // use.)
+        held(self.d).filter(|_| !parts_used(self.d))
     }
 
     /// What a person calls it: a volume by its group or pool, a mapping or
@@ -465,31 +477,33 @@ impl<'a> Source<'a> {
     /// All on T, the target of OWN, that has to be asked about.
     fn found<'t>(&self, sys: &Sys, own: &'a Disk, t: &'t TargetDisk) -> Vec<Found<'a, 't>> {
         let mut here = partitions(self.layout, sys, own, t);
-        let parted = !here.is_empty();
-        if !parted {
-            here.push(Place::whole(sys, t).probed());
-        }
+        here.insert(0, Place::whole(sys, t).probed());
         let (disks, left_out) = self.disks(sys, own, t, &here);
         if !left_out {
             return Vec::new();
         }
         let mut gone = lost(sys, t, &here, &disks);
-        if !parted {
-            gone.splice(..0, here.drain(..));
-        }
+        gone.insert(0, here.remove(0));
         // (A table that it has now is nothing that was there.)
         let tables = tables(t);
         // (What a disk had as a whole beside its partitions was an old
         // signature: they are no part of that.)
         let old = |p: &Place<'_>| {
-            let its = |d: &&Dev<'_>| {
-                has(d.d, &["partitions"]) && p.holds.iter().all(|x| same(content(d.d), x))
-            };
-            self.there(p, &disks).iter().any(its)
+            let first = |c: &Value| p.holds.first().is_some_and(|x| same(c, x));
+            let its = |d: &&Dev<'_>| has(d.d, &["partitions"]) && first(content(d.d));
+            // (What a partition at the disk's end has at its own end is at the
+            // disk's, too.)
+            let again = here.iter().flat_map(|p| &p.holds).any(first);
+            again || self.there(p, &disks).iter().any(its)
         };
+        // (Nor are they part of what is on a partition.)
+        let parts = here
+            .iter()
+            .map(|p| (p.start.unwrap_or_default(), p.len, false));
         let places: Vec<_> = gone
             .iter()
             .map(|p| (p.from, p.len, p.has_something() && !old(p)))
+            .chain(parts)
             .collect();
         for p in &mut gone {
             let after = places.iter().filter(|(at, ..)| *at > p.from);
@@ -506,8 +520,16 @@ impl<'a> Source<'a> {
                 p.others.push((0, p.table(first)));
             }
         }
+        // (What isn't recognised in front of partitions is a boot loader, but
+        // not where the first copy of a GPT was.)
+        let loader = match &t.table {
+            Some(Table::Gpt { gpt, .. }) => gpt.primary_ok,
+            _ => true,
+        };
+        let bare = here.is_empty() || !loader;
         here.iter()
             .chain(&gone)
+            .filter(|p| p.start.is_some() || bare || !p.holds.is_empty())
             .flat_map(|p| self.judge(p, &disks))
             .collect()
     }
@@ -1208,7 +1230,7 @@ mod tests {
             let parts: Vec<String> = (1..).zip(&two).map(part).collect();
             // Its old signature; and a pool has that name, too.
             let more = format!(
-                r#", "partitions": [{}, {{"name": "{sd}9"}}]"#,
+                r#", "partitions": [{}, {{"name": "{sd}9", "holders": ["md127"]}}]"#,
                 parts.join(", ")
             );
             dev(sd, &content("ext4", "old", ""), &more)
@@ -1239,13 +1261,9 @@ mod tests {
                 &ext4,
                 &format!(r#"{}, "slaves": ["sda9", "sdb9"]"#, link("md/data"))
             ),
-            dev(
-                "md1",
-                "null",
-                &format!(
-                    r#", "slaves": ["sda7"], "partitions": [{}]"#,
-                    dev("md1p1", &ext4, "")
-                )
+            format!(
+                r#"{{"name": "md1", "slaves": ["sda7"], "partitions": [{}]}}"#,
+                dev("md1p1", &ext4, "")
             ),
             dev("dm-0", &ext4, &mapping("vault", "zd16", "")),
             dev("dm-1", &ext4, &mapping("tank-vm", "sda9", volume)),
@@ -1319,6 +1337,44 @@ mod tests {
         assert_eq!(on(17), ["dm-1", "sda9", "sdb9"]);
         let stack = ["dm-0", "dm-2", "dm-3", "md127", "sda9", "sdb9", "zd16"];
         assert_eq!(on(19), stack);
+    }
+
+    /// What was left out on all of a disk is a thing of its own, but beside a
+    /// partition in use, or one with what the backup has.
+    #[test]
+    fn what_is_an_old_signature() {
+        let its = |part: &str| {
+            let d = format!(
+                r#"{{"left_out": {{"type": "bcache"}}, "partitions": [{{"name": "sda1"}}, {part}]}}"#
+            );
+            let d = parse(&d).unwrap();
+            let dev = Dev {
+                name: "sda",
+                d: &d,
+                whole: &d,
+                list: "disks",
+            };
+            dev.left_out().map(ty) == Some("bcache")
+        };
+        for part in [
+            r#"{"content": null, "holders": [], "mounted_at": []}"#,
+            r#"{"content": {"type": "swap"}}"#,
+            // (Nothing is on it.)
+            r#"{"content": {"type": "vfat"}}"#,
+            r#"{"content": {"type": "ext4"}, "left_out": true}"#,
+            r#"{"content": null, "left_out": true, "mounted_at": ["/mnt"]}"#,
+        ] {
+            assert!(its(part), "{part}");
+        }
+        for part in [
+            r#"{"content": {"type": "zfs_member"}}"#,
+            r#"{"content": {"type": "vfat"}, "mounted_at": ["/boot/efi"]}"#,
+            r#"{"content": {"type": "swap"}, "holders": ["dm-0"]}"#,
+            r#"{"content": null, "raw_partition": {"why": "usr"}}"#,
+            r#"{"content": {"type": "vfat"}, "esp_image": [{"offset": 0}]}"#,
+        ] {
+            assert!(!its(part), "{part}");
+        }
     }
 
     /// Target vda, and what the machine has: IMG on it.
@@ -1715,6 +1771,20 @@ mod tests {
                 ],
                 &["/dev/vda1 is new: linux_raid_member"],
             ),
+            // (That is where the disk's own would be.)
+            (
+                "in front of one with old metadata",
+                &[
+                    (0, &table(&[(0, 0xfd, 14336)])),
+                    (9216, junk),
+                    (16256, &[0xfc, 0x4e, 0x2b, 0xa9]),
+                ],
+                &[
+                    "/dev/vda1 is new: linux_raid_member",
+                    "/dev/vda is new: linux_raid_member",
+                    "/dev/vda:9216 is new: ",
+                ],
+            ),
             (
                 "after the end",
                 &[(0, &table(&[(0, 0x83, 20480), (0, 0x83, 2048)]))],
@@ -1740,10 +1810,14 @@ mod tests {
             ),
             (
                 "a boot sector",
-                &[(0, &ntfs(0x41))],
+                &[(0, &ntfs(0x41)), (6144, junk)],
                 &["/dev/vda is new: ntfs"],
             ),
-            ("a table", &[(0, &ntfs(0x80))], &[]),
+            (
+                "a table",
+                &[(0, &ntfs(0x80)), (6144, junk)],
+                &["/dev/vda1 is new: ", "/dev/vda is new: ntfs"],
+            ),
         ] {
             assert_eq!(asked(&l, pieces), says, "{what}");
         }
@@ -1819,6 +1893,135 @@ mod tests {
             ),
         ] {
             assert_eq!(asked(&l, &pieces), says, "{what}");
+        }
+    }
+
+    /// What is on all of a disk is asked about, too, where the disk has a
+    /// table: the old one under an array that was made on it, say, or what is
+    /// left of a GPT at its end.
+    #[test]
+    fn what_is_over_a_table() {
+        use crate::probe::{bcachefs, btrfs, lvm, md};
+        const A: &str = "aaaaaaaa-0000-4000-8000-00000000000a";
+        let id = |img: &[u8]| {
+            let found = crate::probe::probe_all(&MemSource(img.to_vec()));
+            found[0].uuid.clone().unwrap()
+        };
+        let member = md::sample::v1(8 << 20, 4096, "x", 1, 0, 0);
+        let bcache = bcachefs::sample::bcache(1);
+        let btrfs = btrfs::sample::image("x", 0);
+        let pv = &lvm::sample::pv(512, 1 << 20)[..512 * 1024];
+        let held = |ty: &str, img: &[u8]| format!(r#"{{"type": "{ty}", "uuid": "{}"}}"#, id(img));
+        // The disk, with SDA, its second partition with MORE, and an array on
+        // SLAVE.
+        let on = |sda: &str, more: &str, slave: &str| {
+            layout(&format!(
+                r#""disks": [{{"name": "sda", "size_bytes": 8388608, {sda}, "partitions": [
+                    {{"name": "sda1", "number": 1, "start_lba": 2048, "sectors": 1024, "type": "0x83", "content": null}},
+                    {{"name": "sda2", "number": 2, "start_lba": 4096, "sectors": 1024, "type": "0x83"{more}}}]}}],
+                   "md_arrays": [{}]"#,
+                dev(
+                    "md0",
+                    r#"{"type": "ext4", "uuid": "e"}"#,
+                    &format!(r#", "slaves": ["{slave}"]"#)
+                )
+            ))
+        };
+        let of = held("linux_raid_member", &member);
+        let array = on(&format!(r#""content": {of}"#), "", "sda");
+        let of = held("bcache", &bcache);
+        let bcached = on(&format!(r#""content": null, "left_out": {of}"#), "", "sdb");
+        // (Then it is an old signature.)
+        let in_use = r#", "content": {"type": "xfs", "uuid": "x"}"#;
+        let used = on(
+            &format!(r#""content": {of}, "left_out": true"#),
+            in_use,
+            "sda1",
+        );
+        let left = on(r#""content": null"#, r#", "left_out": true"#, "sdb");
+
+        let mut mbr = vec![0; 512];
+        mbr[510..].copy_from_slice(&[0x55, 0xaa]);
+        mbr_entry(&mut mbr, 0, 0, 0x83, 2048, 1024);
+        let mut gpt = vec![0; 8 << 20];
+        let part = (crate::parttable::MS_BASIC_DATA, A, 2048, 3071, 0, "");
+        write_gpt(
+            &mut gpt,
+            512,
+            &GptSpec {
+                disk_guid: A,
+                parts: vec![part],
+            },
+        );
+        let end = 16384 - 33;
+        let (first, last) = (&gpt[..34 * 512], &gpt[end * 512..]);
+        let junk = &[1; 512][..];
+        for (what, l, pieces, says) in [
+            (
+                "an array's member",
+                &array,
+                &[(0, &mbr[..]), (8, &member[4096..8192])][..],
+                &["/dev/vda was under it: linux_raid_member"][..],
+            ),
+            (
+                "bcache",
+                &bcached,
+                &[(0, &mbr), (8, &bcache[4096..8192])],
+                &["/dev/vda is sda"],
+            ),
+            (
+                "an old signature",
+                &used,
+                &[(0, &mbr), (8, &bcache[4096..8192])],
+                &[],
+            ),
+            (
+                "that, and what is no part of it",
+                &used,
+                &[(0, &mbr), (8, &bcache[4096..8192]), (4096, junk)],
+                &["/dev/vda:4096 is new: "],
+            ),
+            // (What isn't recognised where a partition was may be a part.)
+            (
+                "a new one",
+                &used,
+                &[(0, &mbr), (0x80, &btrfs[0x10000..0x11000]), (4096, junk)],
+                &["/dev/vda is new: btrfs"],
+            ),
+            (
+                "one under a GPT",
+                &left,
+                &[(0, first), (end, last), (0x80, &btrfs[0x10000..0x11000])],
+                &["/dev/vda is new: btrfs"],
+            ),
+            (
+                "one over a GPT",
+                &left,
+                &[(0, pv), (end, last)],
+                &["/dev/vda is new: LVM2_member"],
+            ),
+            (
+                "something over a GPT",
+                &left,
+                &[(1, junk), (end, last)],
+                &["/dev/vda is new: "],
+            ),
+            (
+                "that, on its partition alone",
+                &left,
+                &[(2048, junk), (end, last)],
+                &["/dev/vda1 is new: "],
+            ),
+            // (A boot loader.)
+            ("behind an MBR", &left, &[(0, &mbr), (1, junk)], &[]),
+            (
+                "behind a GPT",
+                &left,
+                &[(0, first), (40, junk), (end, last)],
+                &[],
+            ),
+        ] {
+            assert_eq!(asked(l, pieces), says, "{what}");
         }
     }
 

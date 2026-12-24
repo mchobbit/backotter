@@ -1947,6 +1947,110 @@ pub(crate) mod tests {
         assert_eq!(freebsd::drop_pools(zfs.clone(), &[]), zfs);
     }
 
+    /// `freebsd_ufs_on_geli` as a system on ZFS: its root pool, zroot (GUID
+    /// 777), inside vtbd0p3.eli, with /usr/home in it.  vtbd1's one
+    /// partition holds another zroot (GUID 700), an earlier install's.
+    fn two_zroots() -> (crate::testutil::Tree, crate::sys::FakeRunner) {
+        const COLS: &str = "zfs list -H -p -t filesystem,volume -o name,type,used,available,referenced,mountpoint,canmount,mounted,encryption,encryptionroot,keyformat,keylocation,keystatus,origin,compression,recordsize,volsize,volblocksize,acltype,xattr,dnodesize,normalization,utf8only,casesensitivity,atime,relatime,copies";
+        let (t, r) = freebsd_ufs_on_geli();
+        let vdev = |guid: u32, dev: &str, size: usize| {
+            let cfg = crate::json::parse(&format!(
+                r#"{{"version": 5000, "name": "zroot", "state": 0, "txg": 4, "pool_guid": {guid}, "hostname": "h", "top_guid": 1, "guid": 1,
+                    "vdev_children": 1, "vdev_tree": {{"type": "disk", "id": 0, "guid": 1, "path": "/dev/{dev}", "whole_disk": 1, "ashift": 12}}}}"#
+            ))
+            .unwrap();
+            probe::zfs::pack::vdev(size, &cfg)
+        };
+        t.file("/dev/vtbd0p3.eli", vdev(777, "vtbd0p3.eli", 2 << 20));
+        let mut old = one_part_disk("zfs1", None);
+        let label = vdev(700, "vtbd1p1", 8111 * 512);
+        old[40 * 512..40 * 512 + label.len()].copy_from_slice(&label);
+        t.file("/dev/vtbd1", old);
+        t.file("/etc/fstab", "/dev/vtbd0p2.eli\tnone\tswap\tsw\t0\t0\n/dev/gpt/efiboot0\t/boot/efi\tmsdosfs\trw\t2\t2\n");
+        let row = |name: &str, at: &str| {
+            format!("{name}\tfilesystem\t1\t1000\t96\t{at}\ton\tyes\toff\t-\tnone\tnone\t-\t-\tlz4\t131072\t-\t-\tnfsv4\tsa\tlegacy\tnone\toff\tsensitive\ton\toff\t1\n")
+        };
+        let r = r
+            .with("sysctl -n kern.disks", "vtbd1 vtbd0")
+            .with("diskinfo -v vtbd1", "vtbd1\n\t512         \t# sectorsize\n\t4194304     \t# mediasize in bytes (4.0M)\n")
+            .with("diskinfo /dev/vtbd0p3.eli", "/dev/vtbd0p3.eli\t4096\t2097152\t512\n")
+            .with(
+                "sysctl -n kern.geom.conftxt",
+                "0 DISK vtbd0 4194304 512 hd 16 sc 63\n1 PART vtbd0p3 3124736 512 i 3 o 1048576 ty freebsd-ufs xs GPT\n2 ELI vtbd0p3.eli 3121152 4096\n0 DISK vtbd1 4194304 512 hd 16 sc 63\n1 PART vtbd1p1 4152832 512 i 1 o 20480 ty freebsd-ufs xs GPT\n",
+            )
+            .with("mount -p", "zroot/ROOT/default\t/\tzfs\trw\t0 0\n/dev/gpt/efiboot0\t/boot/efi\tmsdosfs\trw\t2 2\nzroot/usr/home\t/usr/home\tzfs\trw\t0 0\n")
+            .with("zpool list -H -o name", "zroot\n")
+            .with("zpool get -H -p -o property,value,source all zroot", "guid\t777\t-\n")
+            .with("zpool status -j --json-int -P zroot", r#"{"pools": {"zroot": {"vdevs": {"zroot": {"vdevs": {}}}}}}"#)
+            .with("zpool status -P", &zroot_on("vtbd0p3.eli"))
+            .with(COLS, &(row("zroot", "none") + &row("zroot/ROOT/default", "/") + &row("zroot/usr/home", "/usr/home")))
+            .with_zfs_props("zroot\tmountpoint\tnone\tlocal\nzroot/ROOT/default\tmountpoint\t/\tlocal\nzroot/usr/home\tmountpoint\t/usr/home\tlocal\n");
+        (t, r)
+    }
+
+    /// `zpool status -P` of a pool zroot on device DEV.
+    fn zroot_on(dev: &str) -> String {
+        format!("  pool: zroot\n state: ONLINE\nconfig:\n\n\tNAME                STATE     READ WRITE CKSUM\n\tzroot               ONLINE       0     0     0\n\t  /dev/{dev}   ONLINE       0     0     0\n\nerrors: No known data errors\n")
+    }
+
+    /// What a dump of `two_zroots` with vtbd0 alone has of zroot: its
+    /// mounts, the devices of its labels, how many imported pools and
+    /// datasets; and the dump's warnings of it.
+    fn zroot_kept(t: &crate::testutil::Tree, r: crate::sys::FakeRunner) -> (Vec<String>, Vec<String>, (usize, usize), Vec<String>) {
+        let sys = Sys::new(t.root(), Box::new(r), true);
+        let v = freebsd::report_only(&sys, super::super::Family::FreeBsd, None, "x", &["vtbd0".to_string()]);
+        let strs = |a: &[Value], k: &str| a.iter().filter_map(|m| m.get_str(k)).map(str::to_string).collect::<Vec<_>>();
+        let zfs = |p: &[&str]| v.arr_at(&[&["storage", "zfs"], p].concat()).to_vec();
+        let labels = zfs(&["pools_from_labels"]);
+        (
+            strs(v.arr_at(&["storage", "mounts"]), "target"),
+            labels.iter().flat_map(|l| l.arr_at(&["member_devices"])).filter_map(Value::as_str).map(str::to_string).collect(),
+            (zfs(&["tools", "imported_pools"]).len(), zfs(&["tools", "datasets"]).len()),
+            sys.warnings().into_iter().filter(|w| w.contains("zroot")).collect(),
+        )
+    }
+
+    /// The root pool of the disk --only-disk keeps lies inside GELI, so the
+    /// disk's own labels don't show it, and the disk left out holds a pool of
+    /// the same name: the dump keeps the root pool and its mounts.
+    #[test]
+    fn a_pool_on_geli_is_kept_beside_a_left_out_namesake() {
+        let (t, r) = two_zroots();
+        let (mounts, labels, tools, warned) = zroot_kept(&t, r);
+        assert_eq!(mounts, ["/", "/boot/efi", "/usr/home"]);
+        assert_eq!(labels, ["vtbd0p3.eli"]);
+        assert_eq!(tools, (1, 3));
+        assert_eq!(warned, Vec::<String>::new());
+
+        // zpool doesn't say where the mounted zroot is: kept, and said.
+        let (t, mut r) = two_zroots();
+        r.answers.remove("zpool status -P");
+        let (mounts, labels, tools, warned) = zroot_kept(&t, r);
+        assert_eq!(mounts, ["/", "/boot/efi", "/usr/home"]);
+        assert_eq!((labels.len(), tools), (1, (1, 3)));
+        assert!(warned.len() == 1 && warned[0].contains("a disk left out has the labels of a pool zroot"), "{warned:?}");
+    }
+
+    /// The pool of that name is the left-out disk's: left out as before, with
+    /// its mounts and without a word, also with a cache device on the disk
+    /// that stays.
+    #[test]
+    fn a_left_out_pool_stays_out() {
+        let cache = zroot_on("vtbd1p1").replace("\n\nerrors", "\n\tcache\n\t  /dev/vtbd0p2   ONLINE       0     0     0\n\nerrors");
+        for status in [zroot_on("vtbd1p1"), cache] {
+            let (t, r) = two_zroots();
+            t.file("/dev/vtbd0p3.eli", probe::ufs::sample::image(""));
+            let r = r
+                .with("diskinfo /dev/vtbd0p3.eli", "/dev/vtbd0p3.eli\t4096\t131072\t32\n")
+                .with("mount -p", "/dev/vtbd0p3.eli\t/\tufs\trw\t1 1\nzroot/usr/home\t/usr/home\tzfs\trw\t0 0\n")
+                .with("zpool status -P", &status);
+            let (mounts, labels, tools, warned) = zroot_kept(&t, r);
+            assert_eq!(mounts, ["/"], "{status}");
+            assert_eq!((labels.len(), tools), (0, (0, 0)));
+            assert_eq!(warned, Vec::<String>::new());
+        }
+    }
+
     /// The pool of a disk left out has no say in whether load refuses the
     /// dump, which has nothing of it (F5 of 904f1d11's review): an encrypted
     /// clone outside its encryption root, a `zpool status` or `zpool get`

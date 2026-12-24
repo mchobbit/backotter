@@ -497,6 +497,50 @@ pub fn needed_by_system(sys: &Sys, names: &[String], swap: bool) -> Vec<(String,
     out
 }
 
+/// Whether the pool imported as POOL stands on a disk of SEEN that isn't
+/// LEFT_OUT, by STATUS (`zpool status -P`) and the GEOM tree: so also one
+/// inside GELI, which the disks' own labels don't show.  A cache device or a
+/// spare says nothing: its label names no pool either.  Some(false) for a
+/// pool that isn't imported; None when it can't be told.
+fn on_kept_disk(
+    sys: &Sys,
+    pool: &str,
+    status: Option<&str>,
+    seen: &[ReadDisk],
+    left_out: &[String],
+) -> Option<bool> {
+    let mut aux = false;
+    let lines: Vec<&str> = status?
+        .lines()
+        .filter(|l| {
+            match l.trim() {
+                "cache" | "spares" => aux = true,
+                t if t.starts_with("pool:") => aux = false,
+                _ => {}
+            }
+            !aux
+        })
+        .collect();
+    let pools = crate::load::target::parse_zpool_status(&lines.join("\n"));
+    let Some((_, vdevs)) = pools.into_iter().find(|(n, _)| n == pool) else {
+        return Some(false);
+    };
+    let geom = geom_disks(&sys.ask("sysctl", &["-n", "kern.geom.conftxt"]).unwrap_or_default());
+    let mut on: Vec<String> = Vec::new();
+    for v in &vdevs {
+        let p = v.strip_prefix("/dev/").unwrap_or(v);
+        match geom.iter().find(|(n, _)| n == p) {
+            Some((_, disks)) => on.extend(disks.iter().cloned()),
+            None => on.extend(
+                seen.iter()
+                    .filter(|d| resolve(v, std::slice::from_ref(*d)).is_some())
+                    .map(|d| d.0.name.clone()),
+            ),
+        }
+    }
+    (!on.is_empty()).then(|| on.iter().any(|d| !left_out.contains(d)))
+}
+
 pub fn report(
     sys: &Sys,
     fam: Family,
@@ -653,7 +697,7 @@ pub fn report_only(
                     .chain(whole[i].iter())
             }),
     );
-    let out_pools: Vec<String> = label_pools(
+    let mut out_pools: Vec<String> = label_pools(
         seen.iter()
             .enumerate()
             .filter(|(_, (d, _, _))| left_out.contains(&d.name))
@@ -666,6 +710,22 @@ pub fn report_only(
     .into_iter()
     .filter(|p| !kept_pools.contains(p))
     .collect();
+    // The pool imported under such a name may be another one, on a chosen
+    // disk inside GELI: it stays.
+    if !out_pools.is_empty() {
+        let status = sys.ask("zpool", &["status", "-P"]);
+        out_pools.retain(|p| {
+            let mounted = |m: &mounts::FstabEntry| m.vfstype == "zfs" && in_pools(&m.spec, std::slice::from_ref(p));
+            match on_kept_disk(sys, p, status.as_deref(), &seen, &left_out) {
+                Some(kept) => !kept,
+                None if mount_list.iter().any(mounted) => {
+                    sys.warn(format!("ZFS: a disk left out has the labels of a pool {p}, and `zpool status -P` doesn't say whether the pool {p} that is mounted here is that one or another on the disks of this dump: the dump keeps it and its mounts; if it is on the disk left out, export it (`zpool export {p}`), then dump and back up again"));
+                    false
+                }
+                None => true,
+            }
+        });
+    }
     let under = |path: &str, top: &str| {
         path == top
             || path

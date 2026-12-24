@@ -1820,23 +1820,59 @@ fn zimaos_data_disk_over_an_older_table() {
     }
 }
 
+/// The dump of T, a `ZimaOS`, where ZPOOL answers of the pools.
+fn pool_dump(t: &Tree, zpool: FakeRunner) -> Value {
+    t.file("/sys/module/zfs/version", "2.4.4\n");
+    let sys = Sys::new(t.root(), Box::new(zpool), true);
+    let os = crate::osrel::read(&sys);
+    crate::report::build(&sys, os.as_ref(), "2026-12-12T00:00:00Z")
+}
+
+/// The option that dump V's mark names for the disks none of the tree is on.
+fn marked(v: &Value) -> Option<String> {
+    let marks = super::refusals(v);
+    let of = |m: &&(String, Option<String>)| m.0.contains("nothing of the backup's tree is on");
+    let (said, accept) = marks.iter().find(of).expect("a mark");
+    assert_eq!(said.contains("--leave-out-disk"), accept.is_some(), "{said}");
+    accept.clone()
+}
+
+/// The dump V without DISKS (`--leave-out-disk`): load's plan of it is that of a
+/// dump that never had them, and the notes say of the pool tank, on ON, that it
+/// isn't made.
+fn left_out_with_tank(what: &str, v: &Value, disks: &[&str], on: &str) {
+    let l = crate::load::layout::Layout::from_json(v.clone()).unwrap();
+    let names: Vec<String> = disks.iter().map(ToString::to_string).collect();
+    let left = l.leave_out_disks(&names);
+    assert_eq!(left.problems, [""; 0], "{what}");
+    let tank = format!("the ZFS pool tank (on {on}) isn't made either");
+    let said = left.notes.iter().filter(|n| n.contains(&tank)).count();
+    assert_eq!(said, 1, "{what}: {:?}", left.notes);
+    let (b, alone) = (plan_of(&left.layout.v, &[]), plan_of(&live_dump(), &[]));
+    assert_eq!(
+        (&b.problems, &b.notes, &b.stages),
+        (&alone.problems, &alone.notes, &alone.stages),
+        "{what}"
+    );
+}
+
 /// A pool in use on a data disk over what is left of an older GPT: the disk
-/// has its table in the dump, as it had, so that --leave-out-disk leaves it out,
-/// and dump says what is on it.
+/// has its table in the dump, as it had, and dump says what is on it.
+/// --leave-out-disk leaves it out, and the pool with it.
 #[test]
 fn zimaos_a_pool_in_use_over_an_older_table() {
     use super::wholeitself::{SIZE, all_over, tank, vdev};
-    for parts in [0, 1] {
+    let id = "/dev/disk/by-id/ata-DATA";
+    for (parts, path) in [(0, "/dev/sdk"), (1, "/dev/sdk"), (0, id)] {
         let img = all_over(&vdev(vec![0u8; SIZE]), parts);
         let dump = || {
             let t = live_tree(false);
             t.disk("sdk", "8:160", &img, 512)
                 .file("/run/udev/data/b8:160", "S:disk/by-id/ata-DATA\n")
-                .symlink("/dev/disk/by-id/ata-DATA", "../../sdk")
-                .file("/sys/module/zfs/version", "2.4.4\n");
-            let sys = Sys::new(t.root(), Box::new(tank("/dev/sdk")), true);
-            let os = crate::osrel::read(&sys);
-            crate::report::build(&sys, os.as_ref(), "2026-12-12T00:00:00Z")
+                .symlink(id, "../../sdk");
+            let at = "90 1 0:60 / /media/srv rw - zfs tank/srv rw\n";
+            t.file("/proc/self/mountinfo", mountinfo("ro,relatime") + at);
+            pool_dump(&t, tank(path))
         };
         let (v, old) = (dump(), crate::wholedisk::as_before::dumps(dump));
         assert_eq!(super::refusals(&v), super::refusals(&old), "{parts}");
@@ -1844,9 +1880,102 @@ fn zimaos_a_pool_in_use_over_an_older_table() {
             "sdk: zfs_member is on the disk itself (in use by the ZFS pool tank), over a GPT";
         let w = super::warning_texts(&v);
         assert!(w.iter().any(|w| w.starts_with(said)), "{parts}: {w:?}");
+        assert_eq!(marked(&v).as_deref(), Some("--leave-out-disk"));
+        let b = super::audit_r2bugreport::planned_on(&v, "vda");
+        assert_eq!(other_disks(&b).len(), 1, "{parts}: {:?}", b.problems);
+        left_out_with_tank(path, &v, &["sdk"], "sdk, mounted at /media/srv");
+    }
+}
+
+/// A pool on two data disks, or with a cache on another: --leave-out-disk leaves
+/// it out with both, and refuses one alone, whose pool it would break.  Nor does
+/// dump's mark name the option for a pool that is on the system's disk too, or
+/// on what load doesn't know.
+#[test]
+fn zimaos_a_pool_on_several_disks() {
+    use super::wholeitself::{SIZE, all_over, tank_on, vdev};
+    let (k, l, own) = ("/dev/sdk", "/dev/sdl", "/dev/vda9");
+    let img = all_over(&vdev(vec![0u8; SIZE]), 0);
+    let dump = |more: bool, zpool: FakeRunner| {
+        let t = live_tree(more);
+        t.disk("sdk", "8:160", &img, 512)
+            .disk("sdl", "8:176", &img, 512);
+        pool_dump(&t, zpool)
+    };
+    for (what, zpool) in [
+        ("a mirror", tank_on(&[k, l], &[])),
+        ("a cache", tank_on(&[k], &[l])),
+    ] {
+        let v = dump(false, zpool);
+        assert_eq!(marked(&v).as_deref(), Some("--leave-out-disk"), "{what}");
+        left_out_with_tank(what, &v, &["sdk", "sdl"], "sdk, sdl");
         let l = crate::load::layout::Layout::from_json(v).unwrap();
-        let left = l.leave_out_disks(&["sdk".to_string()]);
-        assert_eq!(left.problems, [""; 0], "{parts}");
+        for (one, other) in [("sdk", "sdl"), ("sdl", "sdk")] {
+            let left = l.leave_out_disks(&[one.to_string()]);
+            let said = format!("tank is on kept and left-out disks (it is on {other} too)");
+            assert!(
+                left.problems.len() == 1 && left.problems[0].contains(&said),
+                "{what}: {:?}",
+                left.problems
+            );
+        }
+    }
+    for (what, zpool) in [
+        ("the system's disk", tank_on(&[k, own], &[])),
+        ("a cache on the system's disk", tank_on(&[k], &[own])),
+        ("a file", tank_on(&[k, "/DATA/half.img"], &[])),
+    ] {
+        assert_eq!(marked(&dump(true, zpool)), None, "{what}");
+    }
+}
+
+/// A pool in a LUKS container on a data disk, with an older table under it or
+/// none: imported, with a mounted volume of its own, or not.  It is left out with
+/// the disk.
+#[test]
+fn zimaos_a_pool_in_luks() {
+    use super::wholeitself::{SIZE, all_over, roomy, tank, vdev};
+    let id = "4f3a0b1c-0000-4000-8000-000000000001";
+    let luks = crate::probe::luks::sample::luks2(id, "");
+    let mut bare = vec![0u8; SIZE];
+    bare[..luks.len()].copy_from_slice(&luks);
+    let none = || {
+        FakeRunner::default()
+            .with("zpool list -H -o name", "")
+            .with("zpool list -H -o name,altroot", "")
+            .with("zpool status -P", "no pools available\n")
+    };
+    for img in [bare, all_over(&luks, 0), all_over(&luks, 1)] {
+        for imported in [true, false] {
+            let t = live_tree(false);
+            t.disk("sdk", "8:160", &img, 512)
+                .disk("dm-0", "253:0", &vdev(vec![0u8; SIZE]), 512)
+                .file("/sys/block/dm-0/dm/name", "data\n")
+                .file(
+                    "/sys/block/dm-0/dm/uuid",
+                    format!("CRYPT-LUKS2-{}-data\n", id.replace('-', "")),
+                )
+                .file("/sys/block/dm-0/slaves/sdk", "")
+                .file("/sys/block/sdk/holders/dm-0", "")
+                .symlink("/dev/mapper/data", "../dm-0");
+            roomy(&t, &["sdk", "dm-0"]);
+            let zpool = if imported {
+                let vm = super::audit_probe::ext4(0x34, "vm");
+                t.disk("zd0", "230:0", &vm, 512)
+                    .file("/run/udev/data/b230:0", "S:zvol/tank/vm\n")
+                    .symlink("/dev/zvol/tank/vm", "../../zd0");
+                roomy(&t, &["zd0"]);
+                let at = "90 1 230:0 / /media/vm rw - ext4 /dev/zd0 rw\n";
+                t.file("/proc/self/mountinfo", mountinfo("ro,relatime") + at);
+                tank("/dev/mapper/data")
+            } else {
+                none()
+            };
+            let v = pool_dump(&t, zpool);
+            let what = format!("imported: {imported}");
+            assert_eq!(marked(&v).as_deref(), Some("--leave-out-disk"), "{what}");
+            left_out_with_tank(&what, &v, &["sdk"], "dm-0");
+        }
     }
 }
 

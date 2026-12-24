@@ -630,8 +630,9 @@ noted; 7 is moot after step 0):
   `--leave-out-disk`, which bko-rescue and bko-stick-restore offer (or the
   dump is made with `--only-disk`). `--leave-out-disk` works on ZimaOS since
   2026-12-23: before, the problem named it and load refused it. A disk with
-  a ZFS pool's vdev can't be left out, on ZimaOS as on the other systems
-  (steamos.md).
+  a ZFS pool's label in the dump can't be left out, on ZimaOS as on the
+  other systems (steamos.md); a pool in a LUKS container on it, or over an
+  older table, goes with it.
 
 ## Open questions
 

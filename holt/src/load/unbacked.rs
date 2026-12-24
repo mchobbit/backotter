@@ -142,8 +142,9 @@ fn other_disks(layout: &Layout) -> Option<(Vec<(String, String)>, Vec<String>)> 
 /// `dump`'s warning for the report V, whose backup is its system's own tree,
 /// of the used disks none of it is on, for which load refuses it
 /// (`other_disk_problems`), with the option that answers it
-/// (`Sys::warn_refused`): none where load can't leave them out (a ZFS
-/// pool's vdev).  `SteamOS` says it itself.
+/// (`Sys::warn_refused`): none where load can't leave them out (one with a ZFS
+/// pool's label, or with a part of what is on the system's disk too).
+/// `SteamOS` says it itself.
 pub(crate) fn dump_warning(v: &Value) -> Option<(String, Option<&'static str>)> {
     let (os, _) = own_tree(v)?;
     let layout = Layout::from_json(v.clone()).ok()?;

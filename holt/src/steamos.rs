@@ -734,7 +734,7 @@ pub(crate) fn read(sys: &Sys, os: Option<&str>, disks: &[Value]) -> Option<Dump>
             && on_disk(d, &roles).next().is_none()
     }) {
         let n = d.get("name").and_then(Value::as_str).unwrap_or("?");
-        // (load leaves out no disk with a ZFS vdev: `Layout::leave_out_disks`.)
+        // (load leaves out no disk with a pool's label: `Layout::leave_out_disks`.)
         let zfs = std::iter::once(d)
             .chain(
                 d.get("partitions")

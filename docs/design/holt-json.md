@@ -2977,7 +2977,9 @@ not the content.  Now:
     parts of one volume group, pool or filesystem are asked about together.
     (On a system whose backup is its own tree, ZimaOS say, every disk with a
     pool's label keeps its table: load can only leave another disk out there,
-    and none that has such a label in the dump.)  (2026-12-24; a list of what load can't make had
+    and none that has such a label in the dump.  `--leave-out-disk` then takes
+    the pool out with the disk, imported or not, unless it is on a kept disk
+    too.)  (2026-12-24; a list of what load can't make had
     fallen behind load.)  As a disk with no table it would have load refuse the
     whole layout, which no option answers.  With the table, a disk in no use
     comes back with an empty GPT, of which dump warns, naming what is on the

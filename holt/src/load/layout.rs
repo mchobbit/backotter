@@ -1344,13 +1344,115 @@ impl Layout {
         }
     }
 
+    /// Takes the ZFS pools on the disks OUT out of V (this layout's JSON),
+    /// imported or known by their labels alone, and adds their volumes (zdN)
+    /// to OUT, for `drop_disks`.  Only where the backup is the system's own
+    /// tree, and so has no pool's files: NOTES say that they aren't in it.  A
+    /// pool with a device elsewhere too is a problem, and stays.
+    fn drop_pools(
+        &self,
+        v: &mut Value,
+        out: &mut Vec<String>,
+        notes: &mut Vec<String>,
+        problems: &mut Vec<String>,
+    ) {
+        use super::commands::{LabelPool, label_pool, pool_devices, zvols_of};
+        let mut split = |name: &str, kept: &[String]| {
+            problems.push(format!("--leave-out-disk: the ZFS pool {name} is on kept and left-out disks (it is on {} too); bko-holt load can't do half of it", kept.join(", ")));
+        };
+        let mut note = |name: &str, on: &[String], at: &[String]| {
+            let at = if at.is_empty() {
+                String::new()
+            } else {
+                format!(", mounted at {}", at.join(", "))
+            };
+            notes.push(format!("--leave-out-disk: the ZFS pool {name} (on {}{at}) isn't made either, and stays as it is there; its files aren't in the backup", on.join(", ")));
+        };
+        let is_out = |d: &String, out: &[String]| self.on_disks(d, out, 0);
+        let pool_part = |ds: &str| ds.split('/').next().unwrap_or(ds).to_string();
+        let imported = self.arr(&["storage", "zfs", "tools", "imported_pools"]);
+        let mut pools: Vec<_> = imported
+            .iter()
+            .map(|p| (p, pool_devices(self, p)))
+            .collect();
+        let mut gone: Vec<Value> = Vec::new();
+        // (Again for each pool found: one may be on a volume of another.)
+        while let Some(i) = pools
+            .iter()
+            .position(|(_, (on, _))| on.iter().any(|d| is_out(d, out)))
+        {
+            let (p, (on, mut kept)) = pools.remove(i);
+            let name = s(p, "name").unwrap_or_default();
+            kept.extend(on.iter().filter(|d| !is_out(d, out)).cloned());
+            if !kept.is_empty() {
+                split(&name, &kept);
+                continue;
+            }
+            let mounts = self.arr(&["storage", "mounts"]).iter();
+            let at: Vec<String> = mounts
+                .filter(|m| s(m, "fstype").as_deref() == Some("zfs"))
+                .filter(|m| s(m, "source").is_some_and(|x| pool_part(&x) == name))
+                .filter_map(|m| s(m, "target"))
+                .collect();
+            note(&name, &on, &at);
+            for (zvol, _) in zvols_of(self, &name) {
+                let parts = self.device(&zvol).and_then(|d| d.get("partitions"));
+                let parts = parts.and_then(Value::as_array).into_iter().flatten();
+                out.extend(parts.filter_map(|p| s(p, "name")));
+                out.push(zvol);
+            }
+            gone.push(p.clone());
+        }
+        let stay = imported.iter().filter(|p| !gone.contains(p));
+        let stay: Vec<Value> = stay.cloned().collect();
+        let left = |n: &str| gone.iter().any(|p| s(p, "name").as_deref() == Some(n));
+        if let Some(Value::Arr(a)) = v.at_mut(&["storage", "zfs", "tools", "datasets"]) {
+            a.retain(|d| !s(d, "name").is_some_and(|n| left(&pool_part(&n))));
+        }
+        if let Some(Value::Arr(a)) = v.at_mut(&["storage", "zfs", "pools_from_labels"]) {
+            a.retain_mut(|l| {
+                let on = l.get("member_devices").and_then(Value::as_array);
+                let on = on.into_iter().flatten().filter_map(Value::as_str);
+                let (there, kept): (Vec<String>, Vec<String>) =
+                    on.map(str::to_string).partition(|d| is_out(d, out));
+                let name = s(l, "name").unwrap_or_default();
+                match label_pool(l, &stay) {
+                    LabelPool::Imported => return true,
+                    // One record has the spares and caches of every pool.
+                    LabelPool::Aux => {
+                        let some = there.is_empty() || !kept.is_empty();
+                        l.put("member_devices", kept);
+                        return some;
+                    }
+                    _ => {}
+                }
+                let of = label_pool(l, &gone);
+                if there.is_empty() && matches!(of, LabelPool::NotImported) {
+                    return true;
+                }
+                if !kept.is_empty() {
+                    split(&name, &kept);
+                    return true;
+                }
+                if !matches!(of, LabelPool::Imported) {
+                    note(&name, &there, &[]);
+                }
+                false
+            });
+        }
+        if let Some(Value::Arr(a)) = v.at_mut(&["storage", "zfs", "tools", "imported_pools"]) {
+            *a = stay;
+        }
+    }
+
     /// The layout without the source disks NAMES (--leave-out-disk,
     /// docs/design/steamos.md): `SteamOS`'s only, whose backup is its eight
     /// partitions, and only a disk that holds none of those; likewise the
     /// other systems whose backup is their own tree (load/unbacked.rs), a
     /// disk that holds none of it (`holds_no_source`); any other's, a disk
     /// whose table load can't make and the system doesn't need
-    /// (load/unmakeable.rs).
+    /// (load/unmakeable.rs).  Never one with a ZFS pool's label; a pool that is
+    /// on such a disk otherwise goes with it (`drop_pools`).
     pub fn leave_out_disks(&self, names: &[String]) -> LeftOut {
         let mut v = self.v.clone();
         let mut notes = Vec::new();
@@ -1426,7 +1528,10 @@ impl Layout {
             ));
             left.push(d.clone());
         }
-        let out: Vec<String> = left.iter().map(|d| d.name.clone()).collect();
+        let mut out: Vec<String> = left.iter().map(|d| d.name.clone()).collect();
+        if st.is_some() || own.is_some() {
+            self.drop_pools(&mut v, &mut out, &mut notes, &mut problems);
+        }
         self.drop_disks(&mut v, &out, "--leave-out-disk", &mut problems);
         let layout = match Self::from_json(v) {
             Ok(l) => l,

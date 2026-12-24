@@ -1054,16 +1054,39 @@ pub(super) fn vdev(mut img: Vec<u8>) -> Vec<u8> {
 
 /// zpool and zfs where the pool tank (`vdev`) is imported, on DEV.
 pub(super) fn tank(dev: &str) -> FakeRunner {
+    tank_on(&[dev], &[])
+}
+
+/// `tank`, on DEVS, a mirror of them if they are several, with its CACHES.
+pub(super) fn tank_on(devs: &[&str], caches: &[&str]) -> FakeRunner {
+    let leaves = |devs: &[&str]| -> String {
+        let leaf = |d: &&str| format!(r#""{d}": {{"name": "{d}", "vdev_type": "disk", "path": "{d}"}}"#);
+        devs.iter().map(leaf).collect::<Vec<_>>().join(", ")
+    };
+    let lines = |indent: &str, devs: &[&str]| -> String {
+        let line = |d: &&str| format!("\t{indent}{d}  ONLINE       0     0     0\n");
+        devs.iter().map(line).collect()
+    };
+    let (mut text, mut tree) = (lines("  ", devs), leaves(devs));
+    if devs.len() > 1 {
+        text = lines("  ", &["mirror-0"]) + &lines("    ", devs);
+        tree = format!(r#""mirror-0": {{"name": "mirror-0", "vdev_type": "mirror", "vdevs": {{{tree}}}}}"#);
+    }
+    let mut more = String::new();
+    if !caches.is_empty() {
+        text += &format!("\tcache\n{}", lines("  ", caches));
+        more = format!(r#", "l2cache": {{{}}}"#, leaves(caches));
+    }
     FakeRunner::default()
         .with("zpool list -H -o name", "tank\n")
         .with("zpool list -H -o name,altroot", "tank\t-\n")
         .with(
             "zpool status -P",
-            &format!("  pool: tank\n state: ONLINE\nconfig:\n\n\tNAME        STATE     READ WRITE CKSUM\n\ttank        ONLINE       0     0     0\n\t  {dev}  ONLINE       0     0     0\n\nerrors: No known data errors\n"),
+            &format!("  pool: tank\n state: ONLINE\nconfig:\n\n\tNAME        STATE     READ WRITE CKSUM\n\ttank        ONLINE       0     0     0\n{text}\nerrors: No known data errors\n"),
         )
         .with(
             "zpool status -j --json-int -P tank",
-            &format!(r#"{{"output_version": {{"command": "zpool status", "vers_major": 0, "vers_minor": 1}}, "pools": {{"tank": {{"name": "tank", "state": "ONLINE", "vdevs": {{"tank": {{"name": "tank", "vdev_type": "root", "vdevs": {{"{dev}": {{"name": "{dev}", "vdev_type": "disk", "path": "{dev}"}}}}}}}}}}}}}}"#),
+            &format!(r#"{{"output_version": {{"command": "zpool status", "vers_major": 0, "vers_minor": 1}}, "pools": {{"tank": {{"name": "tank", "state": "ONLINE", "vdevs": {{"tank": {{"name": "tank", "vdev_type": "root", "vdevs": {{{tree}}}}}}}{more}}}}}}}"#),
         )
         .with(
             "zpool get -H -p -o property,value,source all tank",

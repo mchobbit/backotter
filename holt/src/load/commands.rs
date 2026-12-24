@@ -3211,6 +3211,69 @@ pub(crate) fn unimported_pools<'a>(zfs: &'a Value, dm: &[Value]) -> Vec<&'a Valu
         .collect()
 }
 
+/// The devices of the imported pool P (`tools.imported_pools`): all its
+/// vdevs', logs, caches and spares too, as LAYOUT names them, and the paths of
+/// those it has none for.  Not one that was gone when the dump was made
+/// (`vdev_gone`).
+pub(crate) fn pool_devices(layout: &Layout, p: &Value) -> (Vec<String>, Vec<String>) {
+    fn kids(v: &Value) -> impl Iterator<Item = (&str, &Value)> {
+        let o = v.as_object().into_iter().flatten();
+        o.map(|(n, x)| (n.as_str(), x))
+    }
+    let mapping = Mapping::default();
+    let names = Names {
+        layout,
+        mapping: &mapping,
+        made: BTreeMap::new(),
+        nowhere: RefCell::default(),
+    };
+    let (mut known, mut unknown) = (Vec::new(), Vec::new());
+    let classes = p.get("vdevs").into_iter().flat_map(kids);
+    let mut todo: Vec<(&str, &Value)> = classes.flat_map(|(_, c)| kids(c)).collect();
+    while let Some((name, v)) = todo.pop() {
+        if let Some(below) = v.get("vdevs") {
+            todo.extend(kids(below));
+            continue;
+        }
+        let ty = v.get("vdev_type").and_then(Value::as_str).unwrap_or("disk");
+        if !matches!(ty, "disk" | "file") || vdev_gone(&names, v, name) {
+            continue;
+        }
+        let path = v.get("path").and_then(Value::as_str).unwrap_or(name);
+        match names.src_of_path(path) {
+            Some(d) => known.push(d),
+            None => unknown.push(path.to_string()),
+        }
+    }
+    // (In the tree's order.)
+    known.reverse();
+    unknown.reverse();
+    (known, unknown)
+}
+
+/// The volumes of the pool POOL that are devices in LAYOUT: (zdN, dataset).
+pub(crate) fn zvols_of(layout: &Layout, pool: &str) -> Vec<(String, String)> {
+    let mut out = vec![];
+    for d in layout.arr(&["storage", "disks"]) {
+        let Some(name) = s(d, "name") else { continue };
+        for l in d
+            .get("links")
+            .and_then(Value::as_array)
+            .into_iter()
+            .flatten()
+            .filter_map(Value::as_str)
+        {
+            if let Some(ds) = l
+                .strip_prefix("/dev/zvol/")
+                .filter(|ds| ds.split('/').next() == Some(pool))
+            {
+                out.push((name.clone(), ds.to_string()));
+            }
+        }
+    }
+    out
+}
+
 /// Dataset properties `zfs create -o` can't take.
 const DS_PROPS_SKIP: [&str; 7] = [
     "pbkdf2salt",
@@ -4338,8 +4401,7 @@ impl Builder<'_> {
                 &mut probs,
                 &mut vec![],
             );
-            let outs = self
-                .zvols_of(&s(&p, "name").unwrap_or_default())
+            let outs = zvols_of(self.layout, &s(&p, "name").unwrap_or_default())
                 .into_iter()
                 .map(|(src, ds)| (src, format!("/dev/zvol/{}", self.zname(&ds))))
                 .collect();
@@ -6700,7 +6762,7 @@ impl Builder<'_> {
         self.pools.push(here.clone());
         // Its zvols, now: what sits on them (LUKS: Ubuntu's keystore) is
         // made next in this stage.  Their parents first.
-        for (_, zv) in self.zvols_of(&name) {
+        for (_, zv) in zvols_of(self.layout, &name) {
             let mut chain: Vec<String> = Vec::new();
             let mut p = zv.as_str();
             while let Some((parent, _)) = p.rsplit_once('/') {
@@ -6717,35 +6779,11 @@ impl Builder<'_> {
             }
         }
         // open: the pool imported, its keys loaded (load/open.rs).
-        let zvols: Vec<String> = self
-            .zvols_of(&name)
+        let zvols: Vec<String> = zvols_of(self.layout, &name)
             .into_iter()
             .map(|(_, ds)| self.zname(&ds))
             .collect();
         self.open_pool(&name, &here, guid.as_deref(), &leaf_devs, &keys, set_mp, &zvols);
-    }
-
-    /// A pool's zvols that are devices in the layout: (zdN, dataset).
-    fn zvols_of(&self, pool: &str) -> Vec<(String, String)> {
-        let mut out = vec![];
-        for d in self.layout.arr(&["storage", "disks"]) {
-            let Some(name) = s(d, "name") else { continue };
-            for l in d
-                .get("links")
-                .and_then(Value::as_array)
-                .into_iter()
-                .flatten()
-                .filter_map(Value::as_str)
-            {
-                if let Some(ds) = l
-                    .strip_prefix("/dev/zvol/")
-                    .filter(|ds| ds.split('/').next() == Some(pool))
-                {
-                    out.push((name.clone(), ds.to_string()));
-                }
-            }
-        }
-        out
     }
 
     /// Pool NAME (HERE on this system, with the source's GUID where it has

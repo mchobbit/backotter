@@ -58,11 +58,6 @@ pub struct Part {
     pub bootable: bool,
     pub extended: bool,
     pub logical: bool,
-    /// Where this run leaves the target's table as it is, on Haiku its node
-    /// in the target's directory (other/haiku.rs `find_in_place`), on NetBSD
-    /// its wedge's name (other/load.rs `find_wedges`), or why it has none
-    /// there.
-    pub in_place: Option<Result<String, String>>,
     pub content: Value,
 }
 
@@ -201,7 +196,6 @@ fn part(v: &Value, sector: u64) -> Option<Part> {
         bootable: b(v, "bootable"),
         extended: b(v, "extended"),
         logical: b(v, "logical"),
-        in_place: None,
         content: v.get("content").cloned().unwrap_or(Value::Null),
     })
 }
@@ -960,10 +954,9 @@ impl Layout {
         }
         crate::wholedisk::fat_layout(&mut v);
         super::seeds::without_label(&mut v);
-        let mut disks = read_disks(&v)?;
+        let disks = read_disks(&v)?;
         pv_on_md_member(&mut v);
         btrfs_load_makes(&mut v);
-        crate::other::haiku::rename_parts(&mut v, &mut disks);
         mbr_efi_entry_devices(&mut v, &disks);
         dracut_for_an_empty_list(&mut v);
         read_only_by_property(&mut v);

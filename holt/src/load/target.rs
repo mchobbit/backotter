@@ -1497,49 +1497,82 @@ pub fn partition_done(d: &Disk, t: &TargetDisk) -> bool {
         })
 }
 
-/// The number, in T's table, of the partition at P's sectors: P's own, or
-/// another when the table was changed since the dump.
-pub(crate) fn number_in_place(p: &super::layout::Part, t: &TargetDisk) -> Option<u32> {
-    let there = t.table.as_ref().map(Table::extents).unwrap_or_default();
-    let at = there
-        .iter()
-        .filter(|x| (x.1, x.2) == (p.start_lba, p.sectors));
-    at.map(|x| x.0).min_by_key(|n| *n != p.number)
-}
-
-/// For the user, of a partition P that isn't in T's table
-/// (`number_in_place`): where the dump has it, and what is there now.
-pub(crate) fn not_in_place(p: &super::layout::Part, t: &TargetDisk) -> String {
-    let last = |start: u64, sectors: u64| start.saturating_add(sectors.saturating_sub(1));
-    let end = last(p.start_lba, p.sectors);
-    // (An extended partition is only room for logical ones.)
-    let room = |n: u32| {
-        let Some(Table::Mbr(m)) = &t.table else {
-            return false;
+/// Haiku and NetBSD (a GPT): the problems of a run that leaves the targets'
+/// tables as they are, where one isn't the dump's, entry for entry.  Haiku
+/// numbers every partition in a table, and NetBSD names a wedge by its GPT
+/// name unless another has it, so one made since the dump could be taken for
+/// one of the dump's, and be formatted or mounted (QA 28).  The table load
+/// wrote is the dump's, after a reboot too.  Status, partition and close write
+/// to no partition, and a blank target has none (a dry run of a later stage).
+fn kept_table_problems(
+    layout: &Layout,
+    opts: &Options,
+    system: &System,
+    sys: &Sys,
+    m: &Mapping,
+) -> Vec<Problem> {
+    use crate::other::Family;
+    let fam = Family::of_layout(&layout.v);
+    let stages = opts.stages();
+    if m.partition_runs
+        || !matches!(fam, Some(Family::Haiku | Family::NetBsd))
+        || (stages.iter()).all(|s| matches!(s, Stage::Status | Stage::Partition | Stage::Close))
+    {
+        return Vec::new();
+    }
+    let mut out = Vec::new();
+    for (src, tgt) in &m.pairs {
+        let (Some(d), Some(t)) = (layout.disk(src), system.disk(tgt)) else {
+            continue;
         };
-        m.parts.iter().any(|x| x.number == n && x.is_extended())
-    };
-    let there = t.table.as_ref().map(Table::extents).unwrap_or_default();
-    let there: Vec<String> = there
-        .iter()
-        .filter(|x| x.1 <= end && last(x.1, x.2) >= p.start_lba && !room(x.0))
-        .map(|&(n, start, sectors)| {
-            // (Haiku's, which has another number; not the scan's "wd1:4".)
-            let named = |x: &&BlockDev| x.partition_number == Some(n) && !x.name.contains(':');
-            let x = t.parts.iter().find(named);
-            let name = x.map_or_else(|| format!("partition {n}"), |x| x.name.clone());
-            format!("{name} (sectors {start}-{})", last(start, sectors))
-        })
-        .collect();
-    let now = match there.len() {
-        0 => "no partition is".to_string(),
-        1 => format!("{} is", there[0]),
-        _ => format!("{} are", there.join(", ")),
-    };
-    format!(
-        "the dump has it at sectors {}-{end}, and {now} there now",
-        p.start_lba
-    )
+        let kind = d.table.as_ref().map(|t| t.kind);
+        let netbsd = fam == Some(Family::NetBsd);
+        if t.blank() || kind.is_none() || (netbsd && kind != Some(super::layout::TableKind::Gpt)) {
+            continue;
+        }
+        let mut want: Vec<_> = (d.parts.iter())
+            .map(|p| (p.number, p.start_lba, p.sectors))
+            .collect();
+        let mut have = t.table.as_ref().map(Table::extents).unwrap_or_default();
+        want.sort_unstable();
+        have.sort_unstable();
+        let named = |p: &super::layout::Part| match &t.table {
+            Some(Table::Gpt { gpt, .. }) => gpt.parts.iter().any(|g| {
+                g.number == p.number
+                    && g.name == p.label.as_deref().unwrap_or_default()
+                    && (p.uuid.as_ref()).is_none_or(|u| u.eq_ignore_ascii_case(&g.uuid))
+            }),
+            _ => false,
+        };
+        // (Load's scan names one Haiku makes no partition of so.)
+        let skipped = format!("{tgt}_part");
+        let why = if want != have || (netbsd && !d.parts.iter().all(named)) {
+            "its partition table isn't the dump's (it was changed since)"
+        } else if !netbsd && t.parts.iter().any(|p| p.name.starts_with(&skipped)) {
+            "Haiku makes no partition of an entry of its partition table"
+        } else if netbsd && crate::other::load::stale_wedges(d, tgt, sys) {
+            out.push(
+                Problem::new(
+                    ProblemCode::Other,
+                    format!("{src} -> /dev/{tgt}: NetBSD's wedges of it aren't those of its partition table, so this run could format or mount a wrong one: remove them (`dkctl {tgt} delwedge dkN` for each that `dkctl {tgt} listwedges` shows), make them anew with `dkctl {tgt} makewedges`, then run this again"),
+                )
+                .with("disk", src)
+                .with("target", tgt),
+            );
+            continue;
+        } else {
+            continue;
+        };
+        out.push(
+            Problem::new(
+                ProblemCode::Other,
+                format!("{src} -> /dev/{tgt}: {why}, and this run leaves the table as it is, so it could format or mount a wrong partition: write the dump's table there first with --only partition --erase /dev/{tgt} (which loses what is on that disk now), then run the stages after it"),
+            )
+            .with("disk", src)
+            .with("target", tgt),
+        );
+    }
+    out
 }
 
 /// Where the partition stage records what it did to target disk TGT (a
@@ -3378,12 +3411,11 @@ pub fn prepare<'a>(layout: &'a Layout, opts: &Options, sys: &Sys) -> Prepared<'a
     // NetBSD: a disk that isn't a target with a target partition's wedge name.
     let clashes = crate::other::load::wedge_clashes(src, &mapping.pairs, sys);
     mapping.problems.extend(clashes);
-    // Haiku: a dump by an older bko-holt, its partitions renamed or no
-    // telling which is which; and / on a logical one.
+    // Haiku: a dump by an older bko-holt with misnumbered partitions; and /
+    // on a logical one.
     mapping
         .problems
         .extend(crate::other::haiku::layout_problems(src));
-    mapping.notes.extend(crate::other::haiku::layout_notes(src));
     // A filesystem bigger than its device: the dump is inconsistent, and
     // nothing is planned to fit it (sizes.rs).  Checked on the source's
     // sizes, before --fit-largest changes them.
@@ -3499,9 +3531,8 @@ pub fn prepare<'a>(layout: &'a Layout, opts: &Options, sys: &Sys) -> Prepared<'a
         ..o2.clone()
     };
     mapping.partition_runs = partition_runs(&out, &whole, &system, sys, &mapping);
-    // Haiku, NetBSD: their own nodes in a table this run leaves as it is.
-    crate::other::haiku::find_in_place(&mut out, &system, &mapping);
-    crate::other::load::find_wedges(&mut out, &system, &mapping, sys);
+    let kept = kept_table_problems(&out, &o2, &system, sys, &mapping);
+    mapping.problems.extend(kept);
     mapping.windows_found = windows_found(&out, &o2, &system, sys, &mapping);
     Prepared {
         system,
@@ -6473,7 +6504,6 @@ mod tests {
                 bootable: false,
                 extended: false,
                 logical: false,
-                in_place: None,
                 content: crate::json::Value::Null,
             };
         let d = Disk {

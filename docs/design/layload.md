@@ -1372,11 +1372,11 @@ The tool erases disks.  So:
    naming the layout (host and dump time), the source disk, the target and
    the table and partitions written.  A partition made there since the dump
    doesn't change that, but Haiku numbers it too, and on NetBSD it may have
-   the wedge name of one of the layout's: where a run leaves the table as it
-   is, each of the layout's is the one at its sectors there, and a step on
-   one that isn't there is refused, saying what is there now (other/haiku.rs
-   `find_in_place`; other/load.rs `find_wedges`, by its name only where
-   dkctl doesn't list the wedges).  A source disk with no table (its
+   the wedge name of one of the layout's.  So on Haiku, and on a NetBSD GPT,
+   a run of any stage after partition but close that leaves the table as it is is
+   refused unless that table is the layout's, entry for entry, with none that
+   Haiku skips and with NetBSD's wedges where the entries are (target.rs
+   `kept_table_problems`).  A source disk with no table (its
    content on the whole disk) has no table to check, but its target is
    wiped and zeroed by the partition stage too: named with `--erase`, it
    counts (in status, as one of the disks the stage is done on or not) only

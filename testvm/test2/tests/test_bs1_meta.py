@@ -108,14 +108,10 @@ class Reported(Case):
                                  (dict(gid=65534), "changed: {} (gid 1000 -> 65534)"), (dict(uid=0, gid=0), "changed: {} (uid 1000 -> 0, gid 1000 -> 0)"),
                                  ({LABEL: label("unlabeled_t")}, "xattrs: {} (security.selinux: "), ({ACL: acl((1, 6), (4, 4), (32, 4))}, "xattrs: {} (" + ACL),
                                  ({"user.x": b"2"}, "xattrs: {} (user.x: b'1' -> b'2')")):
-                if rel.startswith("boot/") and LABEL in change:
-                    continue                                # load's setfiles (relabeled_boot)
                 for then in AGAIN:
                     with self.subTest(rel=rel, change=change, then=then):
                         self.reported(rel, row(**a), row(**{**a, **change, **then}), line.format(rel))
             for lost in (LABEL, ACL, "user.x"):
-                if rel.startswith("boot/") and lost == LABEL:
-                    continue
                 for then in AGAIN:
                     with self.subTest(rel=rel, lost=lost, then=then):
                         self.reported(rel, row(**a), row(**{**{k: v for k, v in a.items() if k != lost}, **then}), f"xattrs: {rel} ({lost}: ")
@@ -324,11 +320,27 @@ class Known(Case):
     def test_the_other_metadata_rules(self):
         """load's setfiles under /boot, btrfs's compression property and
         fwupd's 0640 go on being expected."""
-        self.passes("boot/vmlinuz-6.12", row(**{LABEL: label("usr_t")}), row(**{LABEL: label("boot_t")}))
         a, b = row(), row(**{M.BTRFS_COMPRESSION: b"zstd"})
         a[8] = b[8] = "0x4"
         self.passes("usr/bin/x", a, b, "btrfs: 1 regular files")
         self.passes(M.FWUPD_CONF, row(), row("0o100640"), "fwupd: its start made")
+
+    def test_the_labels_of_boot(self):
+        """The policy's, or the source's type with another user; not none,
+        unlabeled_t or another type, nor another attribute with it."""
+        k, m = "boot/vmlinuz-6.12", "boot/System.map-6.12"
+        bare, usr = row(), row(**{LABEL: label("usr_t")})
+        boot, other = row(**{LABEL: label("boot_t")}), row(**{LABEL: label("boot_t", "unconfined_u")})
+        lost = row(**{LABEL: label("unlabeled_t")})
+        for rel, a, b in ((k, usr, boot), (k, bare, boot), (k, lost, boot), (k, boot, other), (m, usr, row(**{LABEL: label("system_map_t")})),
+                          (k, usr, row(**{LABEL: label("usr_t", "unconfined_u")})), ("boot", row(DIR, **{LABEL: label("default_t")}), row(DIR, **{LABEL: label("boot_t")}))):
+            with self.subTest(rel=rel, a=a, b=b):
+                self.passes(rel, a, b, "xattrs: 1, of which unexpected: 0\n")
+        for a, b in ((boot, bare), (usr, bare), (boot, lost), (bare, lost), (boot, usr), (lost, row(**{LABEL: label("unlabeled_t", "unconfined_u")})),
+                     (boot, row(**{LABEL: b"boot_t"})), (usr, row(**{LABEL: label("boot_t"), "user.x": b"1"}))):
+            with self.subTest(a=a, b=b):
+                self.reported(k, a, b, f"xattrs: {k} (")
+        self.reported("usr/bin/x", usr, boot, "xattrs: usr/bin/x (")
 
 
 class Gone(Case):

@@ -3410,14 +3410,20 @@ DSM_SNAPSHOT = re.compile(r"(.*?)\.snapshots/anduinos-btrfs-snapshots-manager/(d
 
 def relabeled_boot(rel, a, b):
     """Whether REL's extended attributes differ only in its SELinux label, under
-    /boot: load's boot stage runs setfiles on /boot, which gives each file the
-    policy's label where the source's can be stale (an openSUSE update left
-    its new kernel's files modules_object_t and usr_t); judge.py's
-    BOOT_STAGE excuses it as well."""
+    /boot, and the new label is one load's boot stage leaves: setfiles on
+    /boot gives each file the policy's type where the source's can be stale
+    (an openSUSE update left its new kernel's files modules_object_t and
+    usr_t), and a tool that wrote the file again keeps the source's type with
+    another user.  Never no label, nor unlabeled_t (judge.py's
+    boot_stage_holds asks the same)."""
     if not (rel == "boot" or rel.startswith("boot/")):
         return False
     x, y = parse_xattrs(a[6]), parse_xattrs(b[6])
-    return {k for k in set(x) | set(y) if x.get(k) != y.get(k)} == {"security.selinux"}
+    if {k for k in set(x) | set(y) if x.get(k) != y.get(k)} != {SELINUX}:
+        return False
+    # USER:ROLE:TYPE:LEVEL, and a NUL; b"" where there is no label.
+    was, now = (base64.b64decode(v.get(SELINUX) or "").rstrip(b"\0").split(b":")[2:3] for v in (x, y))
+    return now in ([b"boot_t"], [b"system_map_t"]) or now not in ([], [b"unlabeled_t"]) and now == was
 
 
 def tmp_relabeled(rel, a, b):

@@ -643,13 +643,14 @@ fn an_array_that_did_not_start_beside_an_own_tree_is_said_once() {
 
 /// `SteamOS` has its warnings for any of them, and no refusal of its own (the
 /// user's call); they don't say to mount it, which gets it into no backup.  (In
-/// place load refuses a LUKS container that was closed for itself, here as on
-/// any other system: `closed_problems`; and one of a type that it can't make
-/// anywhere: the next test.)
+/// place load refuses a LUKS container that was closed, and a member of an md
+/// array that wasn't running, for itself, here as on any other system:
+/// `closed_problems`; and one of a type that it can't make anywhere: the next
+/// test.)
 #[test]
 fn a_partition_beside_steamos_is_warned_of_whatever_it_holds() {
     let own = "the backup of SteamOS is its own tree, the eight SteamOS partitions only";
-    let cases: [(&str, Vec<u8>, &str, &str); 3] = [
+    let cases: [(&str, Vec<u8>, &str, &str); 5] = [
         (
             "BitLocker",
             bitlocker(),
@@ -660,6 +661,18 @@ fn a_partition_beside_steamos_is_warned_of_whatever_it_holds() {
             "crypto_LUKS",
             luks::sample::luks2(ID, ""),
             "a LUKS container that wasn't open",
+            "a restore leaves its partition empty",
+        ),
+        (
+            "linux_raid_member",
+            md::sample::v1(64 * MIB, 4096, "nas:0", 1, 0, 0),
+            "a member of an md array that wasn't running",
+            "a restore leaves its partition empty",
+        ),
+        (
+            "ntfs",
+            ntfs(),
+            "ntfs that nothing had mounted",
             "a restore leaves its partition empty",
         ),
         (
@@ -688,13 +701,25 @@ fn a_partition_beside_steamos_is_warned_of_whatever_it_holds() {
             .map(|p| p.text.as_str())
             .filter(|t| t.contains(&dev))
             .collect();
-        let closed = format!("{dev}: it holds a LUKS container");
-        assert_eq!(of.len(), usize::from(what == "crypto_LUKS"), "{of:?}");
-        assert!(of.iter().all(|t| t.starts_with(&closed)), "{of:?}");
+        let closed = match what {
+            "crypto_LUKS" => Some("it holds a LUKS container"),
+            "linux_raid_member" => Some("it is a member of an md array"),
+            _ => None,
+        };
+        let closed = closed.map(|c| format!("{dev}: {c}"));
+        assert_eq!(of.len(), usize::from(closed.is_some()), "{of:?}");
+        let starts = |t: &&str| closed.as_ref().is_some_and(|c| t.starts_with(c.as_str()));
+        assert!(of.iter().all(starts), "{of:?}");
         let args: Vec<&str> = args.iter().map(String::as_str).collect();
         let (_, text) = load(&v, &on, &args);
-        let note =
-            format!("SteamOS: WARNING: {dev} ({what}) of the system's disk is not in the backup");
+        let back = if what == "ext4" {
+            "made anew and EMPTY on the target"
+        } else {
+            "load makes nothing on it, so its partition comes back EMPTY"
+        };
+        let note = format!(
+            "SteamOS: WARNING: {dev} ({what}) of the system's disk is not in the backup, which is the eight SteamOS partitions only: {back}, and whatever the target holds there is erased"
+        );
         assert!(text.contains(&note), "{what}: {text}");
         assert_eq!(
             text.contains("cryptsetup open"),
@@ -702,6 +727,30 @@ fn a_partition_beside_steamos_is_warned_of_whatever_it_holds() {
             "{what}: {text}"
         );
     }
+    // Several, each with what becomes of it.
+    let t = own_machine("SteamOS");
+    let of = [ext4(0x66, "mine"), bitlocker(), ntfs()].map(|fs| {
+        let ty = if fs == bitlocker() { "BitLocker" } else { "" };
+        let dev = extra_of(&t, "vda", None, [LINUX, ""], &fs);
+        udev_says(&t, "vda", &dev, ty);
+        dev
+    });
+    let mut notes = planned(&own_dump("SteamOS", &t, &[]).unwrap()).notes;
+    notes.retain(|n| n.starts_with("SteamOS: WARNING: "));
+    let only = "not in the backup, which is the eight SteamOS partitions only";
+    let erased = "and whatever the target holds there is erased";
+    let [anew, unknown, ntfs] = of;
+    assert_eq!(
+        notes,
+        [
+            format!(
+                "SteamOS: WARNING: {anew} (ext4) of the system's disk is {only}: made anew and EMPTY on the target, {erased}"
+            ),
+            format!(
+                "SteamOS: WARNING: {unknown} (BitLocker), {ntfs} (ntfs) of the system's disk are {only}: load makes nothing on them, so their partitions come back EMPTY, {erased}"
+            )
+        ]
+    );
     // A blank one is as it was.
     let t = own_machine("SteamOS");
     let dev = extra_of(&t, "vda", None, [LINUX, ""], &[]);

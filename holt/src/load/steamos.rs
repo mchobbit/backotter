@@ -682,7 +682,10 @@ impl Builder<'_> {
             .filter_map(|l| role(st, l).and_then(|r| s(r, "device")))
             .collect();
         let mut others = Vec::new();
-        let mut parts = Vec::new();
+        // The user's partitions beside the eight: those that format makes anew,
+        // and those that load makes nothing on.
+        let (mut anew, mut left) = (Vec::new(), Vec::new());
+        let apart = super::apart::all(self.layout);
         let mut system = Vec::new();
         for d in self.layout.disks.iter().filter(|d| d.used) {
             if !d.parts.iter().any(|p| roles.contains(&p.name)) {
@@ -697,7 +700,10 @@ impl Builder<'_> {
                     .or_else(unknown)
                     .filter(|ty| ty != "swap")
                 {
-                    parts.push(format!("{} ({ty})", p.name));
+                    let nothing = super::unbacked::LEFT_EMPTY.contains(&ty.as_str())
+                        || apart.iter().any(|a| a.dev == p.name);
+                    let to = if nothing { &mut left } else { &mut anew };
+                    to.push(format!("{} ({ty})", p.name));
                 }
             }
         }
@@ -718,9 +724,22 @@ impl Builder<'_> {
                     .with("images", images),
             );
         }
-        if !parts.is_empty() {
-            self.notes.push(format!("SteamOS: WARNING: {} of the system's disk {} not in the backup, which is the eight SteamOS partitions only: made anew and EMPTY on the target, and whatever the target holds there is erased", parts.join(", "), if parts.len() == 1 { "is" } else { "are" }));
-        }
+        let mut note = |parts: &[String], [one, more]: [&str; 2]| {
+            let (are, back) = match parts.len() {
+                0 => return,
+                1 => ("is", one),
+                _ => ("are", more),
+            };
+            self.notes.push(format!("SteamOS: WARNING: {} of the system's disk {are} not in the backup, which is the eight SteamOS partitions only: {back}, and whatever the target holds there is erased", parts.join(", ")));
+        };
+        note(&anew, ["made anew and EMPTY on the target"; 2]);
+        note(
+            &left,
+            [
+                "load makes nothing on it, so its partition comes back EMPTY",
+                "load makes nothing on them, so their partitions come back EMPTY",
+            ],
+        );
     }
 
     /// The check's expectations, from boot.steamos and the target's disks.

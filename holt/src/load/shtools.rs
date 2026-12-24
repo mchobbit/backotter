@@ -12,6 +12,7 @@ use super::commands::Cmd;
 
 /// What load's shells have themselves (dash, bash, ash, the BSDs' and
 /// illumos's sh).
+#[cfg(debug_assertions)]
 const BUILTINS: &[&str] = &[
     ".", ":", "[", "break", "cd", "command", "continue", "echo", "exit", "false", "printf", "pwd",
     "read", "return", "set", "shift", "test", "trap", "true", "umask",
@@ -94,6 +95,7 @@ pub(crate) const TOOLS: &[&str] = &[
 
 /// The other words in a command's place: the restored system's ld.so
 /// (transactional.rs), and bko-holt as the key steps call it.
+#[cfg(debug_assertions)]
 const VARIABLES: &[&str] = &["$l", "\"$l\"", "\"${BKO_HOLT:-bko-holt}\""];
 
 /// A script's own arguments, as a command of it.
@@ -519,6 +521,7 @@ mod tests {
 
     /// What every test that plans a step does: a tool nobody named in
     /// `TOOLS` stops it.
+    #[cfg(debug_assertions)]
     #[test]
     #[should_panic(expected = "`newtool` in a step's script")]
     fn a_tool_nobody_declared() {

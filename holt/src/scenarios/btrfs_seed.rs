@@ -310,6 +310,7 @@ fn a_btrfs_on_a_seed_comes_back_as_one() {
         "{:#?}",
         b.notes
     );
+    assert_eq!(b.notes.iter().filter(|n| n.contains("seed")).count(), 1);
     // Merged already (a layout one stage hands another) stays as it is.
     let l = Layout::from_json(v).unwrap();
     assert_eq!(
@@ -672,6 +673,31 @@ fn the_boot_configuration_names_the_seed_for_the_root() {
     assert_eq!(b.problems, Vec::<String>::new());
     assert_eq!(mkfs(&b, SPROUT), ["-d single -m dup /dev/vtc /dev/vtd"]);
     assert_eq!(rewrites(&b), [format!("--fstab-uuid {SEED}={SPROUT}")]);
+}
+
+/// A seed that nothing is built on comes back as a btrfs that Linux mounts
+/// writable, which the plan says.
+#[test]
+fn a_seed_with_nothing_built_on_it() {
+    let with = |seed: bool| {
+        let t = machine(
+            &mount("vdc", "/srv"),
+            "LABEL=seedy /srv btrfs defaults 0 0\n",
+        );
+        disk(&t, "vdc", DISK, &device(SEED, 1, 1, 40 * MIB, seed));
+        in_sysfs(&t, SEED, &[("vdc", 1, SEED)]);
+        let b = plan(&run(&t, true, runner()), &[]);
+        assert_eq!(b.problems, Vec::<String>::new());
+        assert_eq!(mkfs(&b, SEED).len(), 1);
+        b.notes.into_iter().filter(|n| n.contains("seed")).collect::<Vec<_>>()
+    };
+    assert_eq!(with(false), Vec::<String>::new());
+    assert_eq!(
+        with(true),
+        [format!(
+            "btrfs {SEED} (vdc) was a seed device, which Linux mounts read-only: it's made as an ordinary btrfs, which it mounts writable unless fstab says ro (btrfstune -S 1, with it unmounted, makes it a seed again)"
+        )]
+    );
 }
 
 /// The boot configuration naming the seed's UUID keeps it by itself too.

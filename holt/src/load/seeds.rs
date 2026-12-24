@@ -969,6 +969,11 @@ impl Builder<'_> {
             let Some(c) = devs.first().and_then(|d| self.layout.content(d)).cloned() else {
                 continue;
             };
+            // (What is built on a seed says what becomes of it.)
+            let seeding = c.get("seeding").and_then(Value::as_bool) == Some(true);
+            if seeding && built_on(&self.layout.v, &uuid(&fs)).is_empty() {
+                self.seed_note(&fs, &devs);
+            }
             let Some(m) = self.made_of(&fs, &c) else {
                 continue;
             };
@@ -1051,6 +1056,20 @@ impl Builder<'_> {
                 self.wont_fit(&text, "", &way, &[dev], &m);
             }
         }
+    }
+
+    /// The note for the btrfs FS on DEVS, a seed that nothing is built on.
+    fn seed_note(&mut self, fs: &Value, devs: &[String]) {
+        let text = format!(
+            "btrfs {} ({}) was a seed device, which Linux mounts read-only: it's made as an ordinary btrfs, which it mounts writable unless fstab says ro (btrfstune -S 1, with it unmounted, makes it a seed again)",
+            uuid(fs),
+            devs.join(", ")
+        );
+        self.coded_note(
+            Note::new(NoteCode::NotRestored, text)
+                .with("device", devs[0].as_str())
+                .with("what", "btrfs_seed"),
+        );
     }
 
     /// The note for the btrfs FS, made as M on the seeds WAS too.

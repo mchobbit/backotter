@@ -1449,8 +1449,9 @@ except that the "target is smaller" problem now names the flag.
   filesystem that didn't fill its device), and the screens name the
   partition, not `/` (holt-json.md's open question 37).
 - **Does the data still fit.** For every filesystem that would shrink, the
-  dump's own figures (`storage.mounts`' `size_bytes` and `used_bytes`, else
-  the superblock's free blocks) must leave `shrink + max(1 GiB, 5% of what's
+  dump's own figures (`storage.mounts`' `size_bytes` and `used_bytes`, but
+  not those of a mount that another one hid, which are the other's; else the
+  superblock's free blocks) must leave `shrink + max(1 GiB, 5% of what's
   used)` free, at plan time, before anything is erased.  Figures the dump
   doesn't have refuse the shrink.  Working from free space rather than
   capacity accounts for each filesystem's own overhead.

@@ -4316,6 +4316,59 @@ fn one_hidden_where_the_boot_stage_has_another_comes_back_where_it_was_read() {
     }
 }
 
+/// How full a filesystem was, for a restore onto a smaller disk, is what the dump
+/// has of the place where it was seen: where a disk hid it, that is how full the
+/// disk was.  Hidden everywhere, it is as one that was mounted nowhere: its own
+/// superblock says.
+#[test]
+fn a_hidden_one_isnt_as_full_as_what_hid_it() {
+    let t = two_disks();
+    let away = old_at("/", "/mnt/old");
+    // In MiB, each mount's size and the space used there: sdl1 has 1 MiB in use.
+    let dump = |mounts: &str, of_old: &[(u64, u64)]| {
+        let mut v = hidden_dump(&t, &fstab_line(0x33, "/srv"), mounts, &[]);
+        if let Some(Value::Arr(all)) = v.at_mut(&["storage", "mounts"]) {
+            let sizes = [(4 << 20, 1); 2].iter().chain(of_old);
+            for (e, (size, used)) in all.iter_mut().skip(1).zip(sizes) {
+                e.put("size_bytes", size << 20);
+                e.put("used_bytes", used << 20);
+            }
+        }
+        v
+    };
+    let on = |v: &Value, mib: u64| {
+        let x = crate::load::fit::verdict(v, "sdk", "sdq", mib << 20).to_json();
+        let s = |k: &str| x.get_str(k).map(str::to_string);
+        (
+            s("mount"),
+            x.get_u64("used_bytes").map(|n| n >> 20),
+            s("verdict"),
+        )
+    };
+    let says = |at: &str, used: Option<u64>, verdict: &str| {
+        (Some(at.to_string()), used, Some(verdict.to_string()))
+    };
+    for (at, two) in [
+        ("/srv", format!("{OLD}{NEW}")),
+        ("/srv/data", BELOW.to_string()),
+    ] {
+        let v = dump(&format!("{two}{away}"), &[(60, 50)]);
+        for v in [&v, &unrecorded(&v)] {
+            assert_eq!(
+                on(v, 40),
+                says("/mnt/old", Some(50), "data_wont_fit"),
+                "{at}"
+            );
+            assert_eq!(on(v, 100), says("/mnt/old", Some(50), "bigger"), "{at}");
+        }
+        let v = dump(&two, &[]);
+        assert_eq!(on(&v, 100), says(at, None, "bigger"));
+        // (`ext4`'s superblock counts no free blocks.)
+        assert_eq!(on(&v, 40), says(at, Some(64), "data_wont_fit"));
+        assert_eq!(on(&dump("", &[]), 40).1, Some(64));
+    }
+}
+
 /// A dump from before bko-holt recorded what hides such a one tells it by the
 /// order of its mounts, and by what each has for the size of its filesystem and
 /// the space used on it: of a hidden one those are of what was seen there.

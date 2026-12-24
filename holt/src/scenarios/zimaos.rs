@@ -1778,19 +1778,27 @@ fn zimaos_load_other_disk() {
 
 /// A data disk with what load can't make on itself, or what it can, over what
 /// is left of an older table, in use or not: --leave-out-disk leaves it out,
-/// and the plan is that of a dump without it (join review, finding 2).
+/// and the plan is that of a dump without it (join review, finding 2).  So it
+/// does one with the label of a pool that isn't imported, over a GPT's remains.
+/// (Under a protective MBR alone the dump has the label, and load leaves no
+/// such disk out: `zimaos_a_pools_disk`.)
 #[test]
 fn zimaos_data_disk_over_an_older_table() {
     use super::wholeitself::{all_over, lost};
     let erofs = crate::probe::misc::sample::erofs(2048, 12, "e");
     let ext4 = super::audit_probe::ext4(0x33, "share");
+    let pool = super::wholeitself::vdev(vec![0u8; super::wholeitself::SIZE]);
     let alone = plan_of(&live_dump(), &[]);
-    for (kind, fs) in [("erofs", erofs), ("ext4", ext4)] {
-        for img in [all_over(&fs, 0), all_over(&fs, 1), lost(512, &fs)] {
+    for (kind, fs) in [("erofs", erofs), ("ext4", ext4), ("zfs", pool)] {
+        let mut imgs = vec![all_over(&fs, 0), all_over(&fs, 1)];
+        if kind != "zfs" {
+            imgs.push(lost(512, &fs));
+        }
+        for img in imgs {
             for mounted in [false, true] {
                 let t = live_tree(false);
                 t.disk("sdk", "8:160", &img, 512);
-                if mounted {
+                if mounted && kind != "zfs" {
                     let at = format!("90 1 8:160 / /media/data rw - {kind} /dev/sdk rw\n");
                     t.file("/proc/self/mountinfo", mountinfo("ro,relatime") + &at);
                 }

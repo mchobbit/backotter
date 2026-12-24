@@ -216,7 +216,7 @@ fn newer_may(d: &Value) -> bool {
     let on = d.get("content").filter(|c| !c.is_null());
     let code = d.at(&["boot_code", "kind"]).and_then(Value::as_str);
     let named = matches!(code, Some("unknown" | "windows" | "syslinux"));
-    on.is_none_or(super::commands::makes)
+    !on.is_some_and(super::trial::refuses)
         && (named || on.is_some() && code.is_none_or(|k| k == "none"))
 }
 

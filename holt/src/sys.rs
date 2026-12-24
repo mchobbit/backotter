@@ -1419,6 +1419,17 @@ impl Sys {
         }
     }
 
+    /// What F returns, and nothing of what it warned of: for what the dump
+    /// looks at to decide something, and says where it reports it.
+    pub(crate) fn quietly<T>(&self, f: impl FnOnce() -> T) -> T {
+        let warnings = self.warnings.borrow().clone();
+        let refused = self.refused.borrow().clone();
+        let out = f();
+        *self.warnings.borrow_mut() = warnings;
+        *self.refused.borrow_mut() = refused;
+        out
+    }
+
     /// The layout's `restore_refused`; None (no such key) without any.
     pub fn restore_refused(&self) -> Option<Vec<crate::json::Value>> {
         let r = self.refused.borrow();

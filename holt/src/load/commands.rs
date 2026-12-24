@@ -926,6 +926,9 @@ pub struct Built {
     /// target the partition stage wipes holds one as the dump found it
     /// (`only_copy_problems`).
     pub closed: Vec<String>,
+    /// The source devices that steps name and that have none here
+    /// (`nowhere_problem`), a problem of theirs or not.
+    pub(crate) nowhere: Vec<String>,
 }
 
 impl Built {
@@ -1392,7 +1395,7 @@ pub fn build(layout: &Layout, opts: &Options, mapping: &Mapping) -> Built {
     let boot = b.boot();
     let close = b.close();
     let thin_snapshots = b.thin_snapshots();
-    b.nowhere_problem(&[
+    let nowhere = b.nowhere_problem(&[
         &partition, &assemble, &format, &mount, &restore, &boot, &close,
     ]);
     Built {
@@ -1423,6 +1426,7 @@ pub fn build(layout: &Layout, opts: &Options, mapping: &Mapping) -> Built {
         md_left_out: b.md_left_out,
         unbacked: b.unbacked,
         closed: b.closed,
+        nowhere,
     }
 }
 
@@ -1563,8 +1567,8 @@ impl Builder<'_> {
     /// must never run.  What makes one says why itself; this is for what
     /// doesn't, so only where nothing else refuses the plan.  (A name asked
     /// for before what makes it was planned, a GELI provider's, is in none
-    /// of the STAGES.)
-    fn nowhere_problem(&mut self, stages: &[&Vec<Cmd>]) {
+    /// of the STAGES.)  Returns those devices.
+    fn nowhere_problem(&mut self, stages: &[&Vec<Cmd>]) -> Vec<String> {
         let mut at = self.names.nowhere.take();
         at.retain(|src| {
             let named = format!("<{src}>");
@@ -1574,8 +1578,9 @@ impl Builder<'_> {
                 words.any(|w| w.contains(&named))
             })
         });
+        let nowhere: Vec<String> = at.iter().cloned().collect();
         if at.is_empty() || !self.problems.is_empty() {
-            return;
+            return nowhere;
         }
         let what = |d: &String| {
             if d.is_empty() {
@@ -1589,6 +1594,7 @@ impl Builder<'_> {
             "{}: steps of this plan need it, and it has no device here (a disk that isn't mapped, or that the dump lacks), so they would fail with the disks wiped: map every disk of the layout, or dump and back up again with all of them attached",
             at.join(", ")
         ));
+        nowhere
     }
 
     /// Beside the refusal of source device SRC, which nothing makes: why,
@@ -8169,8 +8175,7 @@ enum Maker {
 
 /// What format makes the content C of the source device SRC with, on a
 /// system of the family FAM (none: Linux), or the plan's problem where it is
-/// one load can't make at all, whatever its features.  The one list of what
-/// load can make: dump asks it too (`makes`).
+/// one load can't make at all, whatever its features.
 fn maker(src: &str, c: &Value, fam: Option<crate::other::Family>) -> Result<Maker, Problem> {
     let refuse = |what: &str, text: String| {
         Err(Problem::new(ProblemCode::Unsupported, text).with("what", what))
@@ -8244,37 +8249,6 @@ fn maker(src: &str, c: &Value, fam: Option<crate::other::Family>) -> Result<Make
             );
         }
     })
-}
-
-/// Why load doesn't make the content C, on SRC in a Linux dump, again; none
-/// where assemble does, or format (`maker`).
-pub(crate) fn cant_make(src: &str, c: &Value) -> Option<String> {
-    if s(c, "type").is_some_and(|t| MADE_BY_ASSEMBLE.contains(&t.as_str())) {
-        return None;
-    }
-    match maker(src, c, None) {
-        Err(p) => Some(p.text),
-        Ok(Maker::LeftEmpty) => Some(format!("{src}: BackOtter restores no such filesystem")),
-        Ok(_) => None,
-    }
-}
-
-/// Whether load makes the content C of a Linux dump again.
-pub(crate) fn makes(c: &Value) -> bool {
-    cant_make("", c).is_none() && !xfs_refused(c)
-}
-
-/// Whether load refuses the content C for being an XFS that mkfs.xfs
-/// wouldn't make, whatever device it is on: one with a realtime section, or
-/// of one allocation group and a last one that mkfs.xfs leaves out
-/// (`format`), or by its log or its counts (`sizes::xfs_counts`).  The dump
-/// marks each (report.rs `warn_unbuildable`, sizes.rs `warn`).
-fn xfs_refused(c: &Value) -> bool {
-    let external = c.get("log_internal").and_then(Value::as_bool) == Some(false);
-    s(c, "type").as_deref() == Some("xfs")
-        && (num(c, "realtime_blocks").is_some_and(|n| n > 0)
-            || xfs_one_group_left(c, external.then_some("")).is_some()
-            || super::sizes::xfs_counts("", c).is_some())
 }
 
 impl Builder<'_> {

@@ -11,8 +11,9 @@
 //! (load/unmakeable.rs, load/unrecognised.rs).  So does one whose copy at the
 //! disk's end lists partitions, on a disk in no use, unless what is there is
 //! newer than it (`newer_than_gpt`): dump says that it has neither (`beside`).
-//! And so does one over or under what load can't make (`commands::makes`): a
-//! disk in no use then comes back with an empty table, as it did before this
+//! And so does one over or under what load would refuse the layout for, or
+//! make nothing of: load itself is asked (`put_back`, `crate::load::trial`).
+//! A disk in no use then comes back with an empty table, as it did before this
 //! module, or can be left out, and one in use is refused as before.
 //!
 //! A FAT's first sector is an MBR to whoever reads it as one, and
@@ -30,6 +31,7 @@ use crate::blockdev::Kind;
 use crate::bootcode::BootKind;
 use crate::bytes::{ByteSource, is_zero, sub};
 use crate::json::{Obj, Value};
+use crate::load::trial::{self, Says};
 use crate::mounts::{self, FstabEntry};
 use crate::parttable::{self, Table, Unshown};
 use crate::probe::{self, Content, misc};
@@ -271,7 +273,8 @@ fn newer_than_gpt(src: &dyn ByteSource, ss: u64, found: &[Content]) -> Option<us
 
 /// What the disk D of DEVS, whose first bytes and end SRC reads, holds
 /// itself, if the table it has counts for nothing; and whether nothing uses
-/// it (`used`).
+/// it (`used`).  (Whether load does better with that than with the table is
+/// `put_back`'s to say.)
 fn content(sys: &Sys, devs: &[Dev], d: &Dev, src: &dyn ByteSource) -> Option<(Vec<Content>, bool)> {
     let table = d.table.as_ref()?;
     let mut found = signatures(src);
@@ -322,27 +325,7 @@ fn content(sys: &Sys, devs: &[Dev], d: &Dev, src: &dyn ByteSource) -> Option<(Ve
             found.insert(0, c);
         }
     }
-    // What load can't make (ISO 9660, erofs, encrypted bcachefs, ...) would
-    // have it refuse the whole layout, with no option for a disk that has no
-    // table: the table stays, and with it what can be done about that.
-    // But not of a bcachefs on several devices that is in use: its mount
-    // names them all, so nothing in a dump with the tables would say that any
-    // was mounted (`unrecognised::named`), and load would leave it out.
-    let first = found.first()?;
-    let several = !used.is_empty()
-        && MULTI.contains(&first.kind.as_str())
-        && first.to_json().get("nr_devices").and_then(Value::as_u64) > Some(1);
-    (makes(first) || several).then_some((found, used.is_empty()))
-}
-
-/// Whether load can make the content C again.
-fn makes(c: &Content) -> bool {
-    crate::load::commands::makes(&c.to_json())
-}
-
-/// Whether load can make one of FOUND again, what a disk holds itself.
-pub(crate) fn makes_any(found: &[Content]) -> bool {
-    found.iter().any(makes)
+    (!found.is_empty()).then_some((found, used.is_empty()))
 }
 
 /// The types of what the disk D of DEVS, which SRC reads and whose table
@@ -523,7 +506,7 @@ pub(crate) fn thing(d: &Dev) -> &'static str {
 /// what is in it.  Of a disk that a pool has, only where the dump takes
 /// something older for what is on it; where zpool doesn't say, not that
 /// nothing uses it.
-fn warn_idle(sys: &Sys, devs: &[Dev], d: &Dev, listed: usize, found: &[Content]) {
+fn warn_idle(sys: &Sys, devs: &[Dev], d: &Dev, listed: usize, found: &[Content], made: bool) {
     let Some(first) = found.first() else { return };
     let kinds: Vec<&str> = found.iter().map(|c| c.kind.as_str()).collect();
     let (name, kinds, thing) = (&d.b.name, kinds.join(" and "), thing(d));
@@ -556,6 +539,9 @@ fn warn_idle(sys: &Sys, devs: &[Dev], d: &Dev, listed: usize, found: &[Content])
             None if closed => sys.warn(format!(
                 "{on}: a LUKS container that is closed, so this dump has nothing of what is in it, and a restore brings back neither that nor the container, not even its header; if that is what is wanted, open it, mount what is in it, and dump again"
             )),
+            None if !made => sys.warn(format!(
+                "{on}: a restore makes nothing of it, so the {thing} comes back with nothing on it"
+            )),
             None => {}
         }
         return;
@@ -564,6 +550,7 @@ fn warn_idle(sys: &Sys, devs: &[Dev], d: &Dev, listed: usize, found: &[Content])
         Some(it_is) => format!("; {it_is}"),
         None if member(found) => ", nor the array, which isn't running (if that is what is wanted, start it and dump again)".into(),
         None if closed => ", nor what is in the LUKS container, which is closed, and a restore doesn't bring that back, not even its header (if that is what is wanted, open it, mount what is in it, and dump again)".into(),
+        None if !made => ", and a restore makes nothing of that".into(),
         None => String::new(),
     };
     sys.warn(format!(
@@ -573,39 +560,249 @@ fn warn_idle(sys: &Sys, devs: &[Dev], d: &Dev, listed: usize, found: &[Content])
     ));
 }
 
+/// A disk or array whose table `content` found to count for nothing.
+struct Took {
+    /// Its place in DEVS.
+    at: usize,
+    /// What DEVS doesn't have of it now: its table and what goes with that,
+    /// or, once swapped (`swap`), what it holds itself.
+    other: (Option<Table>, Option<u64>, Vec<Content>),
+    idle: bool,
+    /// Load makes something of what it holds (`Says::makes`).
+    made: bool,
+}
+
+impl Took {
+    /// Swaps what DEVS has of it, its table or what it holds itself, for the
+    /// other of the two.
+    fn swap(&mut self, devs: &mut [Dev]) {
+        if let Some(d) = devs.get_mut(self.at) {
+            std::mem::swap(&mut d.table, &mut self.other.0);
+            std::mem::swap(&mut d.first_partition_lba, &mut self.other.1);
+            std::mem::swap(&mut d.contents, &mut self.other.2);
+        }
+    }
+}
+
+fn kinds_of(found: &[Content]) -> impl Iterator<Item = String> {
+    found.iter().map(|c| c.kind.clone())
+}
+
+/// What load says of the storage of DEVS as they are, whose contents are of
+/// KINDS.
+fn ask(sys: &Sys, devs: &[Dev], kinds: &[String]) -> Option<Says> {
+    trial::says(sys.quietly(|| report::storage_alone(sys, devs, kinds)))
+}
+
+/// Whether load does better by the disks and arrays ON with their older tables
+/// (KEPT, what it says then) than with what each holds itself in the table's
+/// place (TAKEN).  It does where it refuses nothing more for the tables, and
+/// something for the contents; or makes nothing of one, and dump has no words
+/// for it (`warn_idle` has of a closed LUKS container and of an md member whose
+/// array doesn't run).
+fn better_kept(on: &[&Dev], kept: Option<&Says>, taken: Option<&Says>) -> bool {
+    let Some(taken) = taken else { return true };
+    let Some(kept) = kept else { return false };
+    let more = |a: &Says, b: &Says| a.refuses.difference(&b.refuses).next().is_some();
+    let lost = |d: &&Dev| {
+        let first = d.contents.first().map_or("", |c| c.kind.as_str());
+        !matches!(first, "crypto_LUKS" | "linux_raid_member") && !taken.makes(&d.b.name)
+    };
+    !more(kept, taken) && (more(taken, kept) || on.iter().any(lost))
+}
+
+/// What load says of the storage of DEVS, whose contents are of KINDS, with
+/// those AT their places given the other of what TOOK has of each: their tables.
+fn ask_kept(
+    sys: &Sys,
+    devs: &mut [Dev],
+    took: &mut [Took],
+    at: &[usize],
+    kinds: &[String],
+) -> Option<Says> {
+    let mut swap = |devs: &mut [Dev]| {
+        let of = took.iter_mut().filter(|t| at.contains(&t.at));
+        of.for_each(|t| t.swap(devs));
+    };
+    swap(devs);
+    let says = ask(sys, devs, kinds);
+    swap(devs);
+    says
+}
+
+/// Whether the content C is one device of a filesystem on several.
+fn on_several(c: &Content) -> bool {
+    let several =
+        |(k, v): &(String, Value)| k.ends_with("_devices") && v.as_u64().is_some_and(|n| n > 1);
+    c.details.0.iter().any(several)
+}
+
+/// Gives each of TOOK its table in DEVS again where load does better by that
+/// (`better_kept`): what load can't make would have it refuse the whole layout,
+/// with no option for a disk that has no table.  (Not one in use that is a
+/// device of a bcachefs on several: with the table, nothing in the dump would
+/// name it as in use.)
+fn put_back(sys: &Sys, devs: &mut [Dev], took: &mut Vec<Took>) {
+    let on = took.iter().filter_map(|t| devs.get(t.at));
+    let kinds: Vec<String> = on.flat_map(|d| kinds_of(&d.contents)).collect();
+    // One at a time, what is in use last: the table of another (a copy with the
+    // same UUID) may be all it takes, and with that gone load may say more.
+    loop {
+        let taken = ask(sys, devs, &kinds);
+        let mut each: Vec<_> = took.iter().map(|t| vec![t.at]).collect();
+        each.sort_by_key(|at| took.iter().any(|t| at.contains(&t.at) && !t.idle));
+        let several = took.iter().filter(|t| {
+            let first = devs.get(t.at).and_then(|d| d.contents.first());
+            !t.idle && first.is_some_and(|c| c.kind == "bcachefs" && on_several(c))
+        });
+        let several: Vec<usize> = several.map(|t| t.at).collect();
+        each.retain(|at| !at.iter().any(|i| several.contains(i)));
+        let back = each.into_iter().find(|at| {
+            let kept = ask_kept(sys, devs, took, at, &kinds);
+            let on: Vec<&Dev> = at.iter().filter_map(|i| devs.get(*i)).collect();
+            better_kept(&on, kept.as_ref(), taken.as_ref())
+        });
+        let Some(back) = back else {
+            for t in took.iter_mut() {
+                let name = devs.get(t.at).map_or("", |d| &d.b.name);
+                t.made = taken.as_ref().is_some_and(|s| s.makes(name));
+                let own = format!("{name}: ");
+                let why = taken.iter().flat_map(|s| &s.refuses);
+                for why in why.filter(|w| several.contains(&t.at) && w.starts_with(&own)) {
+                    sys.warn_refused(
+                        format!("{why}, and it refuses this layout; move what is on it to a filesystem that load makes, then dump and back up again"),
+                        None,
+                    );
+                }
+            }
+            return;
+        };
+        for t in took.iter_mut().filter(|t| back.contains(&t.at)) {
+            t.swap(devs);
+        }
+        took.retain(|t| !back.contains(&t.at));
+    }
+}
+
+/// Whether load would make what the disk D of DEVS holds itself, FOUND, if
+/// the dump had that and no table.
+fn would_make(sys: &Sys, devs: &[Dev], d: &Dev, found: &[Content]) -> bool {
+    let Some(at) = devs.iter().position(|x| x.b.name == d.b.name) else {
+        return false;
+    };
+    let mut devs = devs.to_vec();
+    let mut took = [Took {
+        at,
+        other: (None, None, found.to_vec()),
+        idle: true,
+        made: false,
+    }];
+    took.iter_mut().for_each(|t| t.swap(&mut devs));
+    let kinds: Vec<String> = kinds_of(found).collect();
+    let taken = ask(sys, &devs, &kinds);
+    let kept = ask_kept(sys, &mut devs, &mut took, &[at], &kinds);
+    let on: Vec<&Dev> = devs.get(at).into_iter().collect();
+    !better_kept(&on, kept.as_ref(), taken.as_ref())
+}
+
+/// What to do about FOUND, which the disk D of DEVS holds itself and the dump
+/// lacks, if any of it is wanted, where load wouldn't make it with the table
+/// gone either.
+pub(crate) fn way(sys: &Sys, devs: &[Dev], d: &Dev, found: &[Content]) -> Option<String> {
+    if would_make(sys, devs, d, found) {
+        return None;
+    }
+    let one = |c: &Content| would_make(sys, devs, d, std::slice::from_ref(c));
+    let (n, thing) = (&d.b.name, thing(d));
+    Some(match found {
+        [_, _, ..] if found.iter().any(one) => format!(
+            "if one of these is wanted, clear the others on the source, and what is left of the table (`wipefs /dev/{n}` lists what is on the {thing}; `wipefs -b -f -o OFFSET /dev/{n}` clears one and keeps a copy of it in root's home)"
+        ),
+        [c, ..] if c.kind == "zfs_member" => match in_pool(sys, d, found) {
+            Err(_) => "if a pool on it is wanted, make zpool work".into(),
+            Ok(_) => "if that is wanted, import its pool (`zpool import` lists those that can be)".into(),
+        },
+        [c, ..] if c.kind == "LVM2_member" => "if that is wanted, have every disk of its volume group here, with the group's volumes active (`vgchange -ay`)".into(),
+        [c, ..] if c.kind == "xfs_external_log" => "it is the log of an XFS that isn't here, of which a restore makes nothing: if that is wanted, attach the disk that filesystem is on".into(),
+        _ => "bko-holt load can't make that again: if anything on it is wanted, copy it to a filesystem that load makes".into(),
+    })
+}
+
 /// Gives each disk and md array of DEVS that holds something itself that,
-/// and no table (`content`); and marks a FAT's (`is_fat`), an MBR's with
-/// nothing but its code (`code_only`), and one that is kept with something
-/// `beside` it.  And says what the dump lacks of one that holds something in
-/// no use (`warn_idle`): of an md member on a disk with no table too; and of
-/// an array that isn't started (`warn_unstarted`).
+/// and no table (`content`), unless load does better with the table
+/// (`put_back`); and marks a FAT's (`is_fat`), an MBR's with nothing but its
+/// code (`code_only`), and one that is kept with something `beside` it.  And
+/// says what the dump lacks of one that holds something in no use
+/// (`warn_idle`): of an md member on a disk with no table too; and of an array
+/// that isn't started (`warn_unstarted`).
 pub(crate) fn settle(sys: &Sys, devs: &mut [Dev]) {
     #[cfg(test)]
     if as_before::on() {
         return;
     }
-    for i in 0..devs.len() {
-        let Some(d) = devs.get(i) else { continue };
-        let name = d.b.name.clone();
-        if !matches!(d.b.kind, Kind::Disk | Kind::Md) || name.starts_with("zd") {
+    let whole = |d: &Dev| matches!(d.b.kind, Kind::Disk | Kind::Md) && !d.b.name.starts_with("zd");
+    let shown = |devs: &[Dev], d: &Dev| {
+        let of = |p: &Dev| p.b.parent.as_deref() == Some(d.b.name.as_str());
+        devs.iter().any(of)
+    };
+    let mut took = Vec::new();
+    // Kept open: what couldn't be read of one is said below (`warn_unread`).
+    let mut srcs = Vec::new();
+    for at in 0..devs.len() {
+        let Some(d) = devs.get(at).filter(|d| whole(d) && d.table.is_some()) else {
+            continue;
+        };
+        if shown(devs, d) {
             continue;
         }
+        let Some(src) = sys.open_dev(&d.b.dev_path()) else {
+            continue;
+        };
+        let fat = d.b.kind == Kind::Disk
+            && d.b.holders.is_empty()
+            && d.table.as_ref().is_some_and(|t| is_fat(&src, t));
+        if fat {
+            continue;
+        }
+        if let Some((found, idle)) = content(sys, devs, d, &src) {
+            let mut t = Took {
+                at,
+                other: (None, None, found),
+                idle,
+                made: false,
+            };
+            t.swap(devs);
+            took.push(t);
+        }
+        srcs.push((at, src));
+    }
+    if !took.is_empty() {
+        put_back(sys, devs, &mut took);
+    }
+    for i in 0..devs.len() {
+        let Some(d) = devs.get(i).filter(|d| whole(d)) else {
+            continue;
+        };
+        let name = d.b.name.clone();
         let kids: Vec<&Dev> = devs
             .iter()
             .filter(|p| p.b.parent.as_deref() == Some(name.as_str()))
             .collect();
+        let taken = took.iter().find(|t| t.at == i);
         // An md member in no use, on a disk of which the kernel shows no
         // partition (one that has some may have been a member before).
         let idle_member = |found: &[Content]| {
             kids.is_empty() && member(found) && used(sys, devs, d, found).is_empty()
         };
-        if d.table.is_none() {
+        if d.table.is_none() && taken.is_none() {
             if idle_member(&d.contents) {
-                warn_idle(sys, devs, d, 0, &d.contents);
+                warn_idle(sys, devs, d, 0, &d.contents, false);
             }
             continue;
         }
-        let Some(src) = sys.open_dev(&d.b.dev_path()) else {
+        let open = srcs.iter().position(|(at, _)| *at == i);
+        let open = open.map(|n| srcs.swap_remove(n).1);
+        let Some(src) = open.or_else(|| sys.open_dev(&d.b.dev_path())) else {
             continue;
         };
         let own = |t: &Table| is_fat(&src, t);
@@ -617,30 +814,21 @@ pub(crate) fn settle(sys: &Sys, devs: &mut [Dev]) {
             && d.table.as_ref().is_some_and(own);
         let code = d.b.kind == Kind::Disk && kids.is_empty() && code_only(sys, devs, d, &src);
         let whole = !fat && kids.is_empty();
-        let found = whole.then(|| content(sys, devs, d, &src)).flatten();
-        let beside = if whole && found.is_none() {
+        let beside = if whole && taken.is_none() {
             beside(sys, devs, d, &src)
         } else {
             Vec::new()
         };
-        match &found {
-            Some((found, true)) => warn_idle(sys, devs, d, listed(d, &src), found),
-            Some((found, false)) => {
-                let on = found.first().map(Content::to_json);
-                if let Some(why) = on.and_then(|c| crate::load::commands::cant_make(&name, &c)) {
-                    sys.warn_refused(
-                        format!("{why}, and it refuses this layout; move what is on it to a filesystem that load makes, then dump and back up again"),
-                        None,
-                    );
-                }
-            }
+        match taken {
+            Some(t) if t.idle => warn_idle(sys, devs, d, listed(d, &src), &d.contents, t.made),
+            Some(_) => {}
             // Its table stays, and the dump has that alone (or an MBR's disk's
             // member too, which makes no array either).
             // (A pool's: `warn_over_gpt`'s to say.)
             None if kids.is_empty() && beside.is_empty() => {
                 let found = signatures(&src);
                 if idle_member(&found) && in_pool(sys, d, &found) == Ok(None) {
-                    warn_idle(sys, devs, d, 0, &found);
+                    warn_idle(sys, devs, d, 0, &found, false);
                 }
             }
             // (`warn_unshown`'s to say.)
@@ -649,16 +837,11 @@ pub(crate) fn settle(sys: &Sys, devs: &mut [Dev]) {
         // A FAT is in use by its partition from sector 0 too.
         let idle = |x: &Dev| used(sys, devs, x, &signatures(&src)).is_empty();
         if fat && idle(d) && kids.iter().all(|k| idle(k)) {
-            warn_idle(sys, devs, d, listed(d, &src), &signatures(&src));
+            warn_idle(sys, devs, d, listed(d, &src), &signatures(&src), true);
         }
         // (`examine` read no signatures over a GPT.)
         sys.warn_unread(&d.b.dev_path(), &src);
         let Some(d) = devs.get_mut(i) else { continue };
-        if let Some((found, _)) = found {
-            d.table = None;
-            d.first_partition_lba = None;
-            d.contents = found;
-        }
         d.fat_itself = fat;
         d.code_only = code;
         d.beside = beside;

@@ -244,20 +244,37 @@ pub(crate) fn json(sys: &Sys, phys: &str) -> Value {
     let mut prepare = Obj::new();
     let mut effective = Vec::new();
     let mut files = Vec::new();
+    // The configs that are there and can't be read, and why: what they ask
+    // for isn't known, which isn't that they ask for nothing.
+    let mut unread: Vec<(String, String)> = Vec::new();
     for f in [
         "/usr/lib/ostree/prepare-root.conf",
         "/etc/ostree/prepare-root.conf",
     ] {
-        let Some(t) = sys.read(f) else { continue };
-        effective = parse_ini(&t);
-        files.push(f);
+        match sys.read_or_why(f) {
+            Ok(None) => {}
+            Ok(Some(b)) => {
+                effective = parse_ini(&String::from_utf8_lossy(&b));
+                files.push(f);
+                unread.clear();
+            }
+            Err(why) => {
+                effective.clear();
+                unread = vec![(f.to_string(), why)];
+            }
+        }
     }
     prepare.put("composefs", ini_get(&effective, "composefs", "enabled"));
     prepare.put("readonly", ini_get(&effective, "sysroot", "readonly"));
     prepare.put("files", files);
 
-    let repo = sys.read(&format!("{phys}/ostree/repo/config")).map(|t| {
-        let ini = parse_ini(&t);
+    let config = format!("{phys}/ostree/repo/config");
+    let config = sys.read_or_why(&config).unwrap_or_else(|why| {
+        unread.push((config, why));
+        None
+    });
+    let repo = config.map(|b| {
+        let ini = parse_ini(&String::from_utf8_lossy(&b));
         let mut fsv = Obj::new();
         for (s, k, v) in &ini {
             if s == "ex-fsverity" {
@@ -289,7 +306,12 @@ pub(crate) fn json(sys: &Sys, phys: &str) -> Value {
                 .build()
         });
 
-    Obj::new()
+    for (f, why) in &unread {
+        sys.warn(format!("ostree: {f} can't be read ({why}), so whether it asks for fs-verity, which the archiver doesn't keep, can't be told: if it does, the restored system won't boot, or ostree won't take its restored objects"));
+    }
+    let unread: Vec<String> = unread.into_iter().map(|(f, _)| f).collect();
+
+    let mut o = Obj::new()
         .set("booted", sys.exists("/run/ostree-booted"))
         .set("karg", cmdline_karg)
         .set("physical_root", phys)
@@ -306,8 +328,9 @@ pub(crate) fn json(sys: &Sys, phys: &str) -> Value {
         .set("repo", repo)
         .set("bootupd_state", sys.is_file("/boot/bootupd-state.json"))
         .set("grubenv", grubenv)
-        .set("image", bootc_image(sys))
-        .build()
+        .set("image", bootc_image(sys));
+    o.put_some("unread", (!unread.is_empty()).then_some(unread));
+    o.build()
 }
 
 /// The booted image as `bootc status --json` names it, when bootc is there.
@@ -473,5 +496,52 @@ mod tests {
             (None, None, 2)
         );
         assert_eq!(pr(None, None), (None, None, 0));
+    }
+
+    /// A config that is there and can't be read (a directory in its place)
+    /// isn't one that doesn't ask for fs-verity: said, and recorded for
+    /// load.  /usr/lib's is no matter where /etc's, which replaces it, reads.
+    #[test]
+    fn unread_configs_are_said() {
+        const USR: &str = "/usr/lib/ostree/prepare-root.conf";
+        const ETC: &str = "/etc/ostree/prepare-root.conf";
+        const REPO: &str = "/sysroot/ostree/repo/config";
+        let look = |files: &[(&str, &str)], dirs: &[&str]| {
+            let t = Tree::new("ostree-unread");
+            t.dir("/sysroot/ostree");
+            for (p, c) in files {
+                t.file(p, c);
+            }
+            for d in dirs {
+                t.dir(d);
+            }
+            let s = Sys::new(t.root(), Box::new(FakeRunner::default()), true);
+            let v = json(&s, "/sysroot");
+            let unread: Vec<String> = v
+                .get("unread")
+                .and_then(Value::as_array)
+                .into_iter()
+                .flatten()
+                .filter_map(|x| x.as_str().map(str::to_string))
+                .collect();
+            let w = s.warnings();
+            assert_eq!(w.len(), unread.len(), "{w:?}");
+            for (w, f) in w.iter().zip(&unread) {
+                assert!(
+                    w.starts_with(&format!("ostree: {f} can't be read (")),
+                    "{w}"
+                );
+            }
+            (v, unread)
+        };
+        let yes = "[composefs]\nenabled=yes\n";
+        let (v, unread) = look(&[(USR, yes)], &[ETC, REPO]);
+        assert_eq!(unread, [ETC, REPO]);
+        // /usr/lib's isn't what counts.
+        assert_eq!(v.at(&["prepare_root", "composefs"]), Some(&Value::Null));
+        assert_eq!(look(&[(ETC, yes)], &[USR]).1, Vec::<String>::new());
+        assert_eq!(look(&[], &[USR]).1, [USR]);
+        let (v, unread) = look(&[], &[]);
+        assert_eq!((v.get("unread"), unread.len()), (None, 0));
     }
 }

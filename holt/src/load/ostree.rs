@@ -115,10 +115,21 @@ impl Builder<'_> {
     /// it restores untested (notes).
     fn ostree_problems(&mut self, o: &Value) {
         let get = |p: &[&str]| o.at(p).and_then(Value::as_str).map(str::to_string);
+        let unread: Vec<&str> = o
+            .get("unread")
+            .and_then(Value::as_array)
+            .into_iter()
+            .flatten()
+            .filter_map(Value::as_str)
+            .collect();
+        if !unread.is_empty() {
+            self.notes.push(format!("ostree: the dump couldn't read {}, so whether fs-verity is asked for can't be told; the archiver doesn't keep it: if it is, the restored system won't boot, or ostree won't take its restored objects", unread.join(" and ")));
+        }
         match get(&["prepare_root", "composefs"]).as_deref() {
             Some(m @ ("verity" | "signed")) => self.problems.push(format!(
                 "ostree: prepare-root.conf has composefs enabled = {m}, which needs fs-verity on the repository's objects; the archiver doesn't keep fs-verity, so the restored system wouldn't boot"
             )),
+            None if unread.iter().any(|f| f.ends_with("/prepare-root.conf")) => {}
             Some("maybe") | None => self.notes.push(
                 "ostree: composefs is enabled = maybe (or left to ostree's default): the restored objects have no fs-verity, so composefs mounts without it".into(),
             ),
@@ -464,6 +475,27 @@ mod tests {
                 b.notes
             );
         }
+        // A config the dump couldn't read isn't one that asks for nothing.
+        let mut unread = with(
+            &v,
+            &["boot", "ostree", "prepare_root", "composefs"],
+            Value::Null,
+        );
+        unread.at_mut(&["boot", "ostree"]).unwrap().put(
+            "unread",
+            Value::Arr(vec![s("/etc/ostree/prepare-root.conf")]),
+        );
+        let b = plan(&unread, &[]);
+        assert!(
+            b.problems.is_empty()
+                && b.notes
+                    .iter()
+                    .any(|n| n.contains("couldn't read /etc/ostree/prepare-root.conf"))
+                && !b.notes.iter().any(|n| n.contains("enabled = maybe")),
+            "{:?} {:?}",
+            b.problems,
+            b.notes
+        );
         let fsv = crate::json::parse(r#"{"required": "true"}"#).unwrap();
         has(
             &with(&v, &["boot", "ostree", "repo", "ex_fsverity"], fsv),

@@ -1765,51 +1765,66 @@ The JSON records how each container was made but never a key.
   cost of the source's passphrase keyslot: on deepin the one its own
   `usec-full-crypt` token names, else the first that no token names.  With
   none, a token's slots being made for machine keys, the KDF is cryptsetup's
-  default, benchmarked on this machine.  When GRUB reads /boot through a
-  LUKS2 container (`GRUB_ENABLE_CRYPTODISK=y`, /boot's file system on it),
-  GRUB asks for the passphrase, and GRUB before 2.14 opens no argon2
-  keyslot: the new passphrase's keyslot takes the cost of the PBKDF2
-  keyslot no token names with the most iterations (its hash and iterations),
-  though an argon2id keyslot comes first.  A keyslot the dump found a key
-  file opening, or that crypttab's `key-slot=` names for its key file, isn't
-  the passphrase's: it is left out here and in what follows.  GRUB 2.14 and
-  later open argon2 keyslots too.  With such a GRUB, or one whose version
-  the dump doesn't give, the passphrase's keyslot may be an argon2 one and
-  every PBKDF2 one beside it a key file's, whose cost can be far below what
-  a typed passphrase needs (the dump doesn't try crypttab's key file, nor
-  one only the initramfs knows of): with both kinds left no cost is copied.
-  With no key file named in crypttab, `key-slot=` leaves none out, and its
-  keyslot isn't the typed passphrase's for sure: systemd tries
-  `/etc/cryptsetup-keys.d/NAME.key` in it by itself.  Nor is anything
-  copied, whatever GRUB's version, when the PBKDF2 keyslots left don't all
-  have the same hash: the strongest may be a key file's, and GRUB may not
-  open a keyslot by its hash (`grub-install` and the like take a LUKS2
-  container to need sha256: read in GRUB's source, not booted).  Nor when a
-  PBKDF2 keyslot left out as a key file's has more than twice the iterations
-  of the strongest left: the key file may hold the typed passphrase itself,
-  and the keyslots left be other keys'.  (Up to twice, the strongest left is
-  copied: cryptsetup benchmarks a keyslot's count as the machine is just
-  then, so two made on one machine differ by chance.)  With no PBKDF2
-  keyslot to copy, it is PBKDF2 still, its iterations benchmarked on this
-  machine, and a note says so and why (GRUB may take longer to open it than
-  the source's; on a machine slower than the source it may get fewer
-  iterations), and names the hash.  That one, the volume key's digest's too,
-  is the one those PBKDF2 keyslots of the source have, or sha256 when their
-  hashes differ.  With none of them left, it is the source's digest's, which
-  GRUB checked; so it is where an argon2 keyslot may be the passphrase's and
-  the PBKDF2 ones have another than sha256, which GRUB may not know.  Known
-  limits: an older GRUB with argon2 patched in is taken for the release when
-  its package has GRUB's usual name, or it isn't in the system at all
-  (Libreboot's), so a key file's PBKDF2 cost can then be copied, unsaid; and
-  of several PBKDF2 keyslots of one hash the strongest may be a key file's,
-  which costs GRUB more time than the source's did; and with GRUB 2.14 or
-  later an argon2 keyslot left out as a key file's isn't compared (its cost
-  is of another kind), so should that key file hold the typed passphrase, a
-  cheap PBKDF2 keyslot of another key's lends its cost: under 100000
-  iterations a note says so, and how to have them benchmarked afterwards
-  (cryptsetup's benchmark gives millions, or hundreds of thousands on a slow
-  machine, so a lower count was somebody's choice, as for a random key).
-  The keys follow how the original system unlocked itself (below).
+  default, benchmarked on this machine.  A LUKS2 container GRUB reads /boot
+  through has a rule of its own, next.  The keys follow how the original
+  system unlocked itself (below).
+- A LUKS2 container GRUB reads /boot through (`GRUB_ENABLE_CRYPTODISK=y`,
+  /boot's file system on it): GRUB asks for the passphrase, and GRUB before
+  2.14 opens no argon2 keyslot.  So the new passphrase's keyslot is always
+  PBKDF2.  load either copies its iterations and hash from one keyslot of
+  the source, or, where the dump leaves in doubt that they are the
+  passphrase's, copies nothing: cryptsetup benchmarks the iterations on this
+  machine, and a note says so and why, and names the hash (GRUB may take
+  longer to open it than the source's; on a machine slower than the source
+  it may get fewer iterations).  The rule
+  (`luks_grub_passphrase_keyslot`):
+  1. The keyslot that deepin's `usec-full-crypt` token, and no other,
+     names is the passphrase's.  PBKDF2: it is copied, whatever the other
+     keyslots are.  argon2: nothing is copied, whatever GRUB's version, as
+     for any passphrase whose keyslot is argon2: its cost says nothing of
+     PBKDF2's, and another keyslot's isn't the passphrase's.
+  2. Else the passphrase's is one of the keyslots no token names, and none
+     that is known to be a key file's: one the dump found a key file
+     opening, or that crypttab's `key-slot=` names for its key file.  (When
+     all of them are known ones, none is left out.  With no key file named
+     in crypttab, `key-slot=` leaves none out, and its keyslot isn't the
+     typed passphrase's for sure: systemd tries
+     `/etc/cryptsetup-keys.d/NAME.key` in it by itself.)
+  3. Of those, the PBKDF2 one with the most iterations is copied (the first
+     of equals), which has at least the passphrase's.  Nothing is copied:
+     - when none of them is PBKDF2;
+     - when one of them is argon2 and the source's GRUB is 2.14 or later, or
+       the dump doesn't give its version: the passphrase's may be that one,
+       and every PBKDF2 one a key file's, whose cost can be far below what a
+       typed passphrase needs (the dump doesn't try crypttab's key file, nor
+       one only the initramfs knows of);
+     - when the PBKDF2 ones don't all have the same hash: the one with the
+       most iterations may be a key file's, and GRUB may not open a keyslot
+       by its hash (`grub-install` and the like take a LUKS2 container to
+       need sha256: read in GRUB's source, not booted);
+     - when a PBKDF2 one left out as a key file's has more than twice the
+       iterations of the one to copy: the key file may hold the typed
+       passphrase itself, and the keyslots left be other keys'.  (Up to
+       twice, it is copied: cryptsetup benchmarks a keyslot's count as the
+       machine is just then, so two made on one machine differ by chance.)
+  4. A benchmarked keyslot's hash, the volume key's digest's too, is the one
+     the PBKDF2 keyslots weighed in 3 have, or sha256 when they have
+     several.  It is the source's digest's, which GRUB checked, when there
+     are none, and where an argon2 keyslot may be the passphrase's and they
+     have another than sha256, which GRUB may not know.
+
+  Known limits: an older GRUB with argon2 patched in is taken for the
+  release when its package has GRUB's usual name, or it isn't in the system
+  at all (Libreboot's), so a key file's PBKDF2 cost can then be copied,
+  unsaid; and of several PBKDF2 keyslots of one hash the strongest may be a
+  key file's, which costs GRUB more time than the source's did; and with
+  GRUB 2.14 or later an argon2 keyslot left out as a key file's isn't
+  compared (its cost is of another kind), so should that key file hold the
+  typed passphrase, a cheap PBKDF2 keyslot of another key's lends its cost:
+  under 100000 iterations a note says so, and how to have them benchmarked
+  afterwards (cryptsetup's benchmark gives millions, or hundreds of
+  thousands on a slow machine, so a lower count was somebody's choice, as
+  for a random key).
 - Tokens (systemd-tpm2, systemd-fido2, clevis) can't be restored: they're
   bound to hardware or to keys the backup doesn't hold.  `plan` lists them,
   and `status` reminds the administrator to enroll them again after the
@@ -1969,8 +1984,7 @@ as its crypttab and its encryption roots' `keylocation` recorded it:
   memory, threads and time (or PBKDF2 hash and iterations) from the
   header's record.  The new passphrase's LUKS2 cost comes from the first
   keyslot no token holds and no recorded key file opened (when GRUB reads
-  /boot through it, the PBKDF2 one of those with the most iterations,
-  above; LUKS1: still
+  /boot through it, by that rule, above; LUKS1: still
   `keyslot_iterations`, the first active slot's, which is the key file's
   should it come first: the dump has no other slot's count; Calamares
   puts the passphrase in slot 0).  The boot step first checks the
@@ -2045,8 +2059,8 @@ as its crypttab and its encryption roots' `keylocation` recorded it:
   path, and the hook's without a recorded slot) aren't the source's slot
   for slot (a recorded `key_files` slot is, above): without `--key-file`, slot 0 is
   empty once the temporary key is removed, slot 1 is the new passphrase
-  (LUKS2: at the cost of the source's strongest PBKDF2 keyslot on the
-  GRUB-read path, above, else its first keyslot's; LUKS1: its PBKDF2
+  (LUKS2: at the cost the rule above gives it on the GRUB-read path, else
+  the source's first keyslot's; LUKS1: its PBKDF2
   iterations), and slot 2 the key file at the cost of the source's
   keyslot crypttab's `key-slot=` names, else of its keyslot no token names
   asking for the least memory (LUKS1: cryptsetup's default); with `--key-file`,

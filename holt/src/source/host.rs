@@ -69,7 +69,7 @@ pub trait Host {
     /// The first LEN bytes of a device (fewer at its end).
     fn read_dev(&self, path: &str, len: usize) -> Option<Vec<u8>>;
     /// A device to read past the page cache.
-    fn direct(&self, path: &str) -> Option<Box<dyn crate::bytes::ByteSource + Send>>;
+    fn direct(&self, path: &str) -> Option<Box<dyn crate::bytes::ByteSource>>;
     /// Whether PATH is there, a symbolic link counting as itself (never
     /// followed: a link in the opened tree may point anywhere on the host).
     fn lexists(&self, path: &str) -> bool;
@@ -224,7 +224,7 @@ impl Host for RealHost {
         Some(buf)
     }
 
-    fn direct(&self, path: &str) -> Option<Box<dyn crate::bytes::ByteSource + Send>> {
+    fn direct(&self, path: &str) -> Option<Box<dyn crate::bytes::ByteSource>> {
         let f = crate::bytes::FileSource::open_direct(Path::new(path)).ok()?;
         Some(Box::new(f))
     }

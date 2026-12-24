@@ -482,7 +482,7 @@ impl Host for Fake {
             .map(|b| b[..len.min(b.len())].to_vec())
     }
 
-    fn direct(&self, path: &str) -> Option<Box<dyn crate::bytes::ByteSource + Send>> {
+    fn direct(&self, path: &str) -> Option<Box<dyn crate::bytes::ByteSource>> {
         if self.unopenable.contains(path) {
             return None;
         }
@@ -1530,11 +1530,16 @@ fn an_array_whose_gpt_the_kernel_refuses_is_named() {
     assert!(!v.compact().contains("GPT"), "{}", v.pretty());
 }
 
-/// What `mdadm --examine --export` says of DEV, in a LEVEL array of two.
-fn md_export(dev: &str, level: &str, events: u64) -> String {
+/// What `mdadm --examine --export` says of DEV, in a RAID1 of two.
+fn md_export(dev: &str, events: u64) -> String {
     format!(
-        "MD_LEVEL={level}\nMD_DEVICES=2\nMD_NAME=host:0\nMD_UUID={MD_U}\nMD_DEV_UUID={dev}\nMD_EVENTS={events}\n"
+        "MD_LEVEL=raid1\nMD_DEVICES=2\nMD_NAME=host:0\nMD_UUID={MD_U}\nMD_DEV_UUID={dev}\nMD_EVENTS={events}\n"
     )
+}
+
+/// The whole disk D, with an md superblock.
+fn md_disk(d: &str) -> N {
+    n(d, "disk", "linux_raid_member").uuid(MD_U)
 }
 
 /// DISK, or an array, with `md_half`'s partitions: STEM and their numbers.
@@ -1577,53 +1582,35 @@ fn md_rig(disks: &[(N, Vec<u8>, String)], runs: &[N]) -> Fake {
     f
 }
 
-/// An installed system on DEV, an ext4 with UUID: its version ID, and the
-/// LINES its fstab has besides its own.
-fn md_os(f: Fake, dev: &str, uuid: &str, id: &str, lines: &str) -> Fake {
+/// An installed system on DEV, an ext4 with UUID, with the LINES its fstab
+/// has besides its own.
+fn md_os(f: Fake, dev: &str, uuid: &str, lines: &str) -> Fake {
     let fstab = format!("UUID={uuid} / ext4 defaults 0 1\n{lines}");
-    let os = format!("ID=debian\nVERSION_ID={id}\n");
     clean_ext(f, &[dev]).content(
         dev,
         &[
             ("etc/fstab", &fstab),
-            ("etc/os-release", &os),
+            ("etc/os-release", "ID=debian\nVERSION_ID=13\n"),
             ("boot/efi/.k", ""),
             ("srv/.k", ""),
         ],
     )
 }
 
-/// Whole disks (each with its md event count and its bytes) of an array that
-/// is partitioned inside: an ESP and a root.  With metadata 1.0 and 0.90 the
-/// kernel shows them on each disk too (QA 25), until its array runs there.
-/// FSTYPE is what blkid makes of the disks.
-fn md_of_disks(disks: &[(&str, u64, Vec<u8>)], fstype: &str, level: &str) -> Fake {
-    let newest = disks.iter().map(|d| d.1).max().unwrap();
+/// Whole disks (each with its bytes) of a RAID1 that is partitioned inside: an
+/// ESP and a root.  With metadata 1.0 and 0.90 the kernel shows them on each
+/// disk (QA 25).  FSTYPE is what blkid makes of the disks.
+fn md_of_disks(disks: &[(&str, Vec<u8>)], fstype: &str) -> Fake {
     let node = |d: &str| md_parts(n(d, "disk", fstype).uuid(MD_U), d);
-    let array = n("/dev/md127", level, "").set("maj:min", "9:127");
-    let array = md_parts(array, "/dev/md127p");
-    let runs: Vec<N> = (disks.iter())
-        .map(|(d, events, _)| {
-            if *events == newest {
-                md_holds(node(d), &array)
-            } else {
-                node(d)
-            }
-        })
-        .collect();
     let rig: Vec<_> = (disks.iter())
-        .map(|(d, events, bytes)| (node(d), bytes.clone(), md_export(d, level, *events)))
+        .map(|(d, bytes)| (node(d), bytes.clone(), String::new()))
         .collect();
-    let mut f = md_rig(&rig, &runs);
-    let esp = "UUID=E1 /boot/efi vfat defaults 0 1\n";
-    let arrays = [("/dev/md127p", newest, disks[0].0)];
-    for (stem, events, on) in arrays
-        .into_iter()
-        .chain(disks.iter().map(|d| (d.0, d.1, d.0)))
-    {
-        f = md_os(f, &format!("{stem}2"), "R1", &events.to_string(), esp)
-            .content(&format!("{stem}1"), &[("EFI/debian/shimx64.efi", "x")]);
-        f = on_disk(f, &format!("{stem}1"), on);
+    let mut f = md_rig(&rig, &[]);
+    for (d, _) in disks {
+        let esp = "UUID=E1 /boot/efi vfat defaults 0 1\n";
+        f = md_os(f, &format!("{d}2"), "R1", esp)
+            .content(&format!("{d}1"), &[("EFI/debian/shimx64.efi", "x")]);
+        f = on_disk(f, &format!("{d}1"), d);
     }
     f
 }
@@ -1689,59 +1676,147 @@ fn md_own_mbr(version: &str, level: i32, no: u32, roles: &[u16], events: u64) ->
     img
 }
 
-/// QA 25: the disks show the array's partitions, so each was opened as an
-/// ordinary disk: "two installed systems", and with one of the two left out,
-/// as that said to, the other half, stale or not.
-#[test]
-fn an_array_of_whole_disks_is_assembled_though_they_show_its_partitions() {
-    let snaps = "/dev/mapper/bko-src-md-vda /dev/mapper/bko-src-md-vdb";
-    let conf = format!("ARRAY /dev/md0 UUID={MD_U}\n");
-    // (Without a type: udev's blkid didn't run, or failed.)
-    for (version, fstype, conf, dev) in [
-        ("1.0", "linux_raid_member", "", "/dev/md/0"),
-        ("0.90", "linux_raid_member", "", "/dev/md/0"),
-        ("1.0", "", "", "/dev/md/0"),
-        ("0.90", "", "", "/dev/md/0"),
-        // Opened again by its installed name.
-        ("1.0", "linux_raid_member", conf.as_str(), "/dev/md0"),
-    ] {
-        let mut disks = [
-            ("/dev/vda", 40, md_half(version, 0)),
-            ("/dev/vdb", 40, md_half(version, 1)),
-        ];
-        // GRUB, installed on one disk by itself.
-        disks[1].2[..2].copy_from_slice(&[0xeb, 0x63]);
-        let mut f = md_of_disks(&disks, fstype, "raid1");
-        if !conf.is_empty() {
-            f = f.content("/dev/md127p2", &[("etc/mdadm/mdadm.conf", conf)]);
-        }
-        let (c, v) = open(&f, &opts(&["vda", "vdb"], &[]));
-        ok_or_show(c, &v, &f);
-        assert!(f.called(&format!(
-            "mdadm --assemble --readonly --config=none --run {dev} --uuid={MD_U} {snaps}"
-        )));
-        assert_eq!(v.str_at(&["root", "dev"]), Some("/dev/md127p2"));
-        assert_eq!(v.get_arr("degraded").unwrap().len(), 0);
-        assert_eq!(v.get_arr("unmounted").unwrap().len(), 0);
-        let notes = v.get("notes").unwrap().compact();
-        let warned = "/dev/md127 has a partition table: its files are backed up, but";
-        assert_eq!(notes.matches(warned).count(), 1, "{notes}");
-        assert!(!notes.contains("marked as"), "{notes}");
-        for w in [
-            "/dev/vda and /dev/vdb are opened as one RAID1 (md array",
-            "alike where they were compared: partition 1 (vfat) whole, partition 2 (ext4) whole\"",
-            "won't restore this disk layout; a backup from one of its disks without the others (no --disk for them, or disconnect them) it restores, as a plain disk\"",
-        ] {
-            assert!(notes.contains(w), "{w}: {notes}");
-        }
-        assert_eq!(super::close(&f, STATE).0, 0);
-        // The disks' own nodes for them are never touched.
-        for p in ["/dev/vda1", "/dev/vda2", "/dev/vdb1", "/dev/vdb2"] {
-            assert!(!f.called(p), "{p}: {:#?}", f.calls.borrow());
-        }
-        assert!(f.called(&format!("mdadm --stop {dev}")));
-        all_closed(&f, &["/dev/vda", "/dev/vdb"]);
+/// `md_half`'s array with metadata VERSION, for people.
+fn md_array(version: &str) -> String {
+    let (name, uuid) = match version {
+        "1.0" => (" host:0", "30313233:34353637:38393a3b:3c3d3e3f"),
+        _ => ("", "30313233:00000000:00000000:00000000"),
+    };
+    format!("RAID1 (md array{name}, metadata {version}, UUID {uuid}")
+}
+
+/// What the refusal of two halves says to do, where DEV was written to last.
+fn md_without(dev: &str, other: &str) -> String {
+    format!(
+        "{dev} was written to last: back up from {dev} without {other} (no --disk for it, or disconnect it), as both are copies of one disk of this machine"
+    )
+}
+
+/// The same where that can't be told.
+const MD_EITHER: &str = "which was written to last can't be told: back up from one of them without the other (no --disk for it, or disconnect it), as both are copies of one disk of this machine: either will do if it runs on that array, else take the one it runs on (lsblk in the running system shows which)";
+
+/// Opens the disk D, whose bytes are IMG, alone: as a plain disk, with all
+/// that is on it, and a note that it is a half.
+fn md_opens_alone(d: &str, img: &[u8], fstype: &str) {
+    let f = md_of_disks(&[(d, img.to_vec())], fstype);
+    let (c, v) = open(&f, &opts(&[&d[5..]], &[]));
+    ok_or_show(c, &v, &f);
+    assert_eq!(v.str_at(&["root", "dev"]), Some(&*format!("{d}2")));
+    assert_eq!(f.mounted(), [ALT, &format!("{ALT}/boot/efi")]);
+    for none in ["degraded", "unmounted"] {
+        assert_eq!(v.get_arr(none).unwrap().len(), 0, "{}", v.pretty());
     }
+    assert!(!f.called("mdadm"));
+    let notes = v.get("notes").unwrap().compact();
+    let half = ", but opened as a disk of its own; if this machine runs on that array, the backup is of one half of it, maybe an old one, which bko-holt load restores as a plain disk";
+    assert_eq!(notes.matches(half).count(), 1, "{notes}");
+}
+
+/// QA 25: each disk of a RAID1 whose data starts where the disk does shows the
+/// partitions that are inside.  Each was opened as an ordinary disk: "two
+/// installed systems", and with one of the two left out, as that said to, the
+/// other half, stale or not.  Load makes no partitions in an array, but those
+/// of one disk: more than one is refused, however alike they are.
+#[test]
+fn the_disks_of_a_raid1_that_is_partitioned_inside_are_refused() {
+    // (Without a type: udev's blkid didn't run, or failed.)
+    for (version, fstype) in [
+        ("1.0", "linux_raid_member"),
+        ("0.90", "linux_raid_member"),
+        ("1.0", ""),
+        ("0.90", ""),
+    ] {
+        let disks = [
+            ("/dev/vda", md_half(version, 0)),
+            ("/dev/vdb", md_half(version, 1)),
+        ];
+        let f = md_of_disks(&disks, fstype);
+        let (c, v) = open(&f, &opts(&["vda", "vdb"], &[]));
+        assert_eq!(c, 1, "{version}: opened {}", v.pretty());
+        let (code, text) = refusal(&v);
+        assert_eq!(code, "md_unhandled", "{version}: {text}");
+        let why = format!(
+            "/dev/vda and /dev/vdb are marked as disks of one {}) with partitions inside, a layout bko-holt load can't restore, but one disk has everything; {MD_EITHER}",
+            md_array(version)
+        );
+        assert_eq!(text, why);
+        assert!(!f.called("mdadm") && !f.called("mount "), "{version}");
+        all_closed(&f, &["/dev/vda", "/dev/vdb"]);
+        for (d, img) in &disks {
+            md_opens_alone(d, img, fstype);
+        }
+    }
+}
+
+/// --allow-uncovered lists what the installed system doesn't mount: not the
+/// other half of what it is on, which may be the one that is up to date.
+#[test]
+fn allow_uncovered_opens_no_half_of_the_systems_own_array() {
+    let disks = ["/dev/vda", "/dev/vdb"].map(|d| (d, md_half("1.0", u32::from(d != "/dev/vda"))));
+    let o = Opts {
+        allow_uncovered: true,
+        ..opts(&["vda", "vdb"], &[])
+    };
+    let refused = |f: &Fake, code: &str| {
+        let (is, text) = refusal(&open(f, &o).1);
+        assert_eq!(is, code, "{text}");
+        assert!(text.contains("are marked as disks of one RAID1"), "{text}");
+        let (_, way) = MD_EITHER.split_once(": ").unwrap();
+        assert!(text.ends_with(way), "{text}");
+        all_closed(f, &["/dev/vda", "/dev/vdb"]);
+    };
+    let mut f = md_of_disks(&disks, "linux_raid_member");
+    refused(&f, "two_roots");
+    // An XFS's twin doesn't mount beside it.
+    f.content.remove("/dev/vdb2");
+    refused(&f, "md_unhandled");
+}
+
+/// mdadm takes the partitions away from a disk whose array it assembles, and
+/// to stop it doesn't bring them back.
+#[test]
+fn a_half_whose_partitions_arent_shown_is_no_array() {
+    for version in ["1.0", "0.90"] {
+        let rig = ["/dev/vda", "/dev/vdb"].map(|d| {
+            let img = md_half(version, u32::from(d != "/dev/vda"));
+            (md_disk(d), img, md_export(d, 40))
+        });
+        for (disks, code, says) in [
+            (&["vda", "vdb"][..], "md_unhandled", MD_EITHER),
+            (
+                &["vda"],
+                "partitions_unread",
+                "blockdev --rereadpt /dev/vda",
+            ),
+        ] {
+            let f = md_rig(&rig[..disks.len()], &[]);
+            let (is, text) = refusal(&open(&f, &opts(disks, &[])).1);
+            assert_eq!(is, code, "{text}");
+            assert!(text.contains(says), "{text}");
+            assert!(!f.called("mdadm"), "{version}");
+        }
+    }
+}
+
+/// A whole-disk RAID1 whose data starts further in: its disks show nothing of
+/// what is inside, so there is no other way to back it up.
+#[test]
+fn an_array_whose_disks_show_no_partitions_is_opened() {
+    let rig = ["/dev/vda", "/dev/vdb"].map(|d| {
+        let img = crate::probe::md::sample::disk("1.2", 16384, 1, 14080);
+        (md_disk(d), img, md_export(d, 40))
+    });
+    let array = n("/dev/md127", "raid1", "").set("maj:min", "9:127");
+    let array = md_parts(array, "/dev/md127p");
+    let runs = ["/dev/vda", "/dev/vdb"].map(|d| md_holds(md_disk(d), &array));
+    let f = md_rig(&rig, &runs).content("/dev/md127p1", &[("EFI/debian/shimx64.efi", "x")]);
+    let esp = "UUID=E1 /boot/efi vfat defaults 0 1\n";
+    let f = md_os(f, "/dev/md127p2", "R1", esp);
+    let f = on_disk(f, "/dev/md127p1", "/dev/vda");
+    let (c, v) = open(&f, &opts(&["vda", "vdb"], &[]));
+    ok_or_show(c, &v, &f);
+    assert_eq!(v.str_at(&["root", "dev"]), Some("/dev/md127p2"));
+    assert_eq!(v.get_arr("notes").unwrap().len(), 0, "{}", v.pretty());
 }
 
 /// An old array's superblock on an ordinary disk, and one half of a RAID1 by
@@ -1760,11 +1835,10 @@ fn a_disk_with_an_old_raid1_superblock_opens_as_the_disk_it_is() {
             ("its own MBR since", own(0, &[0, 1]), true, true),
             ("once a spare", own(2, &[0, 1, 0xffff]), true, false),
             ("a wrong checksum", bad, false, false),
-            ("one half", md_half(version, 1), true, true),
             ("the half that is left", left, true, true),
         ] {
             let what = format!("{what}, {version}");
-            let f = md_of_disks(&[("/dev/vda", 40, bytes)], "linux_raid_member", "raid1");
+            let f = md_of_disks(&[("/dev/vda", bytes)], "linux_raid_member");
             let (c, v) = open(&f, &opts(&["vda"], &[]));
             ok_or_show(c, &v, &f);
             assert!(!f.called("mdadm --assemble"), "{what}");
@@ -1775,188 +1849,95 @@ fn a_disk_with_an_old_raid1_superblock_opens_as_the_disk_it_is() {
             assert_eq!(said, usize::from(marked), "{what}: {notes}");
             assert_eq!(notes.contains(half), may_be_half, "{what}: {notes}");
         }
-        let f = md_of_disks(&[("/dev/vda", 40, own(0, &[0, 1]))], "", "raid1");
+        let f = md_of_disks(&[("/dev/vda", own(0, &[0, 1]))], "");
         let notes = open(&f, &opts(&["vda"], &[])).1;
         let notes = notes.get("notes").unwrap().compact();
-        let (name, uuid) = match version {
-            "1.0" => ("md array host:0", "30313233:34353637:38393a3b:3c3d3e3f"),
-            _ => ("md array", "30313233:00000000:00000000:00000000"),
-        };
-        for w in [
-            &format!("RAID1 ({name}, metadata {version}, UUID {uuid}, "),
-            "last updated 2026-11-04T21:44:05Z)",
-        ] {
-            assert!(notes.contains(w), "{w}: {notes}");
-        }
+        let says = format!("{}, last updated 2026-11-04T21:44:05Z)", md_array(version));
+        assert!(notes.contains(&says), "{says}: {notes}");
     }
 }
 
-/// What the refusal of two halves says to do, where DEV was written to last.
-fn md_without(dev: &str, other: &str) -> String {
-    format!(
-        ": back up from {dev} without {other} (no --disk for it, or disconnect it), as both are copies of one disk of this machine"
-    )
-}
-
-/// The same where that can't be told.
-const MD_EITHER: &str = ": back up from one of them without the other (no --disk for it, or disconnect it), as both are copies of one disk of this machine: either will do if it runs on that array, else take the one it runs on (lsblk in the running system shows which)";
-
-/// Two halves that aren't sure to be alike: one of them would be read, or
-/// both in turn, with nothing said.  The way out is one that works: to start
-/// the array and shut it down again changed nothing on a good one, and load
-/// restores no partitions in an array.
+/// The refusal says which disk to back up from, and that one alone opens: to
+/// start the array and shut it down again, as it said before, changed nothing
+/// on a good one.
 #[test]
-fn halves_that_may_not_be_alike_are_refused_with_the_reason() {
+fn the_half_to_back_up_from_is_the_one_written_to_last() {
     use crate::probe::md::sample;
     let on: &[u16] = &[0, 1];
     let (old, new) = (MD_WROTE, MD_WROTE + 86400);
+    let last = [
+        md_without("/dev/vda", "/dev/vdb"),
+        md_without("/dev/vdb", "/dev/vda"),
+    ];
     for version in ["1.0", "0.90"] {
-        for (what, a, b, fits, last) in [
+        for (what, a, b, named) in [
             (
                 "vda left the array",
                 (on, 31, old),
                 (&[0xffff, 1][..], 40, new),
-                "their event counts differ (/dev/vda: 31, /dev/vdb: 40)",
-                "/dev/vdb was written to last",
+                Some(1),
             ),
             (
                 "the system ran off vda, and mdadm started vdb alone",
                 (on, 40, new),
                 (&[0xffff, 1][..], 44, old),
-                "their event counts differ (/dev/vda: 40, /dev/vdb: 44)",
-                "/dev/vda was written to last",
-            ),
-            (
-                "the same, and their counts came out equal",
-                (on, 44, new),
-                (&[0xffff, 1][..], 44, old),
-                "/dev/vdb ran without /dev/vda",
-                "/dev/vda was written to last",
+                Some(0),
             ),
             (
                 "the system ran off vda, and no array was started",
                 (on, 40, new),
                 (on, 40, old),
-                "partition 2 (ext4) isn't the same on them, last written to at different times (/dev/vda: 2026-11-05T21:44:00Z, /dev/vdb: 2026-11-04T21:44:00Z)",
-                "/dev/vda was written to last",
+                Some(0),
             ),
             (
                 "the third is away",
                 (&[0, 1, 2][..], 40, old),
                 (&[0, 1, 2][..], 40, old),
-                "only 2 of the array's 3 disks are here",
-                "written to last",
+                None,
             ),
         ] {
             let half = |no: u32, (roles, events, at): (&[u16], u64, u32)| {
                 let mut img = md_half(version, no);
                 md_wrote(&mut img, at);
                 sample::mark(&mut img, version, no, roles, events, sample::UPDATED);
-                (events, img)
+                img
             };
-            let (a, b) = (half(0, a), half(1, b));
-            let disks = [("/dev/vda", a.0, a.1), ("/dev/vdb", b.0, b.1)];
-            let f = md_of_disks(&disks, "linux_raid_member", "raid1");
-            let (_, v) = open(&f, &opts(&["vda", "vdb"], &[]));
-            let (code, text) = refusal(&v);
+            let disks = [("/dev/vda", half(0, a)), ("/dev/vdb", half(1, b))];
+            let f = md_of_disks(&disks, "linux_raid_member");
+            let (code, text) = refusal(&open(&f, &opts(&["vda", "vdb"], &[])).1);
             let what = format!("{what}, {version}: {text}");
-            assert_eq!(code, "two_roots", "{what}");
-            assert!(!f.called("mdadm --assemble"), "{what}");
-            for w in [
-                "/dev/vda and /dev/vdb are marked as disks of one RAID1 (md array",
-                fits,
-                last,
-            ] {
-                assert!(text.contains(w), "{w}: {what}");
-            }
-            for w in ["open only one", "mdstat", "try again"] {
-                assert!(!text.contains(w), "{w}: {what}");
-            }
-            // That one alone opens, and says that it is a half.
-            let alone = ["vda", "vdb"].map(|d| last.contains(&format!("/dev/{d} was")));
-            let way = match alone {
-                [true, _] => md_without("/dev/vda", "/dev/vdb"),
-                [_, true] => md_without("/dev/vdb", "/dev/vda"),
-                _ => MD_EITHER.into(),
-            };
-            assert!(text.ends_with(&way), "{way}: {what}");
-            for d in [&disks[0], &disks[1]] {
-                let f = md_of_disks(std::slice::from_ref(d), "linux_raid_member", "raid1");
-                let (c, v) = open(&f, &opts(&[&d.0[5..]], &[]));
-                ok_or_show(c, &v, &f);
-                assert_eq!(v.str_at(&["root", "dev"]), Some(&*format!("{}2", d.0)));
-                let notes = v.get("notes").unwrap().compact();
-                assert!(notes.contains("the backup is of one half of it"), "{notes}");
+            assert_eq!(code, "md_unhandled", "{what}");
+            let way = named.map_or(MD_EITHER, |i: usize| &last[i]);
+            assert!(text.ends_with(&format!("; {way}")), "{way}: {what}");
+            for (i, (d, img)) in disks.iter().enumerate() {
+                if named.is_none_or(|n| n == i) {
+                    md_opens_alone(d, img, "linux_raid_member");
+                }
             }
         }
         // One half lost its superblock, or that is damaged: by itself it
         // opens with nothing said.
         for (from, n) in [(0, 4096), (200, 1)] {
             let mut lost = md_half(version, 1);
-            md_wrote(&mut lost, old);
             let at = if version == "1.0" { 16368 } else { 16256 } * 512;
             lost[at + from..][..n].iter_mut().for_each(|b| *b ^= 0x40);
             let mut half = md_half(version, 0);
             md_wrote(&mut half, new);
             for (half_is, lost_is) in [("/dev/vda", "/dev/vdb"), ("/dev/vdb", "/dev/vda")] {
-                let mut disks = [(half_is, 40, half.clone()), (lost_is, 40, lost.clone())];
+                let mut disks = [(half_is, half.clone()), (lost_is, lost.clone())];
                 disks.sort();
-                let f = md_of_disks(&disks, "", "raid1");
+                let f = md_of_disks(&disks, "");
                 let (code, text) = refusal(&open(&f, &opts(&["vda", "vdb"], &[])).1);
                 assert_eq!(code, "two_roots", "{version}: {text}");
-                for w in [
-                    &format!("{half_is} is marked as a disk of a RAID1 (md array"),
-                    &format!("but {lost_is} isn't, or its md superblock is damaged; "),
-                    &format!("damaged; {half_is} was written to last)"),
-                ] {
-                    assert!(text.contains(w), "{w}: {version}: {text}");
-                }
+                let why = format!(
+                    "{half_is} is marked as a disk of a {}), but {lost_is} isn't, or its md superblock is damaged; {half_is} was written to last)",
+                    md_array(version)
+                );
+                assert!(text.contains(&why), "{why}: {text}");
                 let way = md_without(half_is, lost_is);
-                assert!(text.ends_with(&way), "{way}: {version}: {text}");
+                let (_, way) = way.split_once(": ").unwrap();
+                assert!(text.ends_with(way), "{way}: {version}: {text}");
             }
-        }
-    }
-}
-
-/// A RAID1 that was given up, and the machine runs on one disk's partitions
-/// since.  A copy of those to the other disk stopped early, or left a part
-/// out: what a mount writes is alike, as it is at a partition's start, and
-/// old files came between the new with nothing said.
-#[test]
-fn halves_alike_only_in_what_a_mount_writes_are_refused() {
-    for version in ["1.0", "0.90"] {
-        for (sector, says) in [
-            (
-                14335,
-                "partition 2 (ext4) isn't the same on them, 5 MiB into it",
-            ),
-            (
-                9216,
-                "partition 2 (ext4) isn't the same on them, 2.5 MiB into it",
-            ),
-            (
-                3072,
-                "partition 1 (vfat) isn't the same on them, 512 KiB into it",
-            ),
-        ] {
-            let mut part = md_half(version, 1);
-            part[sector * 512] ^= 1;
-            let disks = [
-                ("/dev/vda", 40, md_half(version, 0)),
-                ("/dev/vdb", 40, part),
-            ];
-            let f = md_of_disks(&disks, "linux_raid_member", "raid1");
-            let (code, text) = refusal(&open(&f, &opts(&["vda", "vdb"], &[])).1);
-            assert_eq!(code, "two_roots", "{sector}, {version}: {text}");
-            assert!(!f.called("mdadm --assemble"), "{sector}, {version}");
-            for w in [
-                "/dev/vda and /dev/vdb are marked as disks of one RAID1 (md array",
-                says,
-                "which was written to last can't be told",
-            ] {
-                assert!(text.contains(w), "{w}: {version}: {text}");
-            }
-            assert!(text.ends_with(MD_EITHER), "{version}: {text}");
         }
     }
 }
@@ -1965,10 +1946,9 @@ fn halves_alike_only_in_what_a_mount_writes_are_refused() {
 /// what "the installed system doesn't mount", with no way out but to leave
 /// that unread.
 #[test]
-fn the_other_half_of_a_data_array_says_what_to_do() {
+fn the_halves_of_a_data_array_are_refused_too() {
     let node = |d: &str| {
-        n(d, "disk", "linux_raid_member")
-            .uuid(MD_U)
+        md_disk(d)
             .kid(n(&format!("{d}1"), "part", "vfat").uuid("E2"))
             .kid(n(&format!("{d}2"), "part", "ext4").uuid("D1"))
     };
@@ -1978,16 +1958,11 @@ fn the_other_half_of_a_data_array_says_what_to_do() {
         md_wrote(&mut old, MD_WROTE - 86400);
         let rig = [
             (vda, vec![0; 16384 * 512], String::new()),
-            (
-                node("/dev/vdb"),
-                md_half(version, 0),
-                md_export("/dev/vdb", "raid1", 40),
-            ),
-            (node("/dev/vdc"), old, md_export("/dev/vdc", "raid1", 40)),
+            (node("/dev/vdb"), md_half(version, 0), String::new()),
+            (node("/dev/vdc"), old, String::new()),
         ];
         let fake = |rig: &[(N, Vec<u8>, String)]| {
-            let nodes: Vec<N> = rig.iter().map(|d| d.0.clone()).collect();
-            let mut f = clean_ext(md_rig(rig, &nodes), &["/dev/vdb2", "/dev/vdc2"])
+            let mut f = clean_ext(md_rig(rig, &[]), &["/dev/vdb2", "/dev/vdc2"])
                 .content("/dev/vda1", &[("EFI/debian/shimx64.efi", "x")]);
             for d in ["/dev/vdb", "/dev/vdc"] {
                 f = f
@@ -1996,31 +1971,60 @@ fn the_other_half_of_a_data_array_says_what_to_do() {
                 f = on_disk(on_disk(f, &format!("{d}1"), d), &format!("{d}2"), d);
             }
             let lines = "UUID=E1 /boot/efi vfat defaults 0 1\nUUID=D1 /srv ext4 defaults 0 2\nUUID=E2 /srv/efi vfat defaults 0 2\n";
-            on_disk(
-                md_os(f, "/dev/vda2", "R1", "13", lines),
-                "/dev/vda1",
-                "/dev/vda",
-            )
+            on_disk(md_os(f, "/dev/vda2", "R1", lines), "/dev/vda1", "/dev/vda")
         };
-        let (code, text) = refusal(&open(&fake(&rig), &opts(&["vda", "vdb", "vdc"], &[])).1);
-        assert_eq!(code, "uncovered", "{text}");
-        for w in [
-            "/dev/vdc1 (vfat, with /dev/vdb1's UUID: /dev/vdb and /dev/vdc are marked as disks of one RAID1",
-            "/dev/vdc2 (ext4, with /dev/vdb2's UUID: /dev/vdb and /dev/vdc are marked as disks of one RAID1",
-        ] {
-            assert!(text.contains(w), "{w}: {version}: {text}");
+        let all = opts(&["vda", "vdb", "vdc"], &[]);
+        let (code, text) = refusal(&open(&fake(&rig), &all).1);
+        assert_eq!(code, "md_unhandled", "{text}");
+        let says = "/dev/vdb and /dev/vdc are marked as disks of one RAID1 (md array";
+        assert!(text.starts_with(says), "{text}");
+        let way = md_without("/dev/vdb", "/dev/vdc");
+        assert!(text.ends_with(&format!("; {way}")), "{version}: {text}");
+        // That one opens, and with the flag the other is listed.
+        let listed = Opts {
+            allow_uncovered: true,
+            ..all
+        };
+        for (n, o) in [(2, &opts(&["vda", "vdb"], &[])), (3, &listed)] {
+            let f = fake(&rig[..n]);
+            let (c, v) = open(&f, o);
+            ok_or_show(c, &v, &f);
+            assert!(f.mounted().contains(&format!("{ALT}/srv")));
+            let left = v.get_arr("unmounted").unwrap();
+            assert_eq!(left.len(), if n == 2 { 0 } else { 2 }, "{}", v.pretty());
+            for (no, u) in (1..).zip(left) {
+                assert_eq!(u.get_str("name"), Some(&*format!("/dev/vdc{no}")));
+                let why = u.get_str("why").unwrap();
+                let twin = format!(", with /dev/vdb{no}'s UUID: {says}");
+                assert!(why.contains(&twin), "{why}");
+            }
         }
-        // (The stick leaves out what follows " (--allow-uncovered".)
-        let way = &md_without("/dev/vdb", "/dev/vdc")[2..];
-        let ends = format!(
-            "/dev/vdb was written to last), so it wouldn't be backed up; {way} (--allow-uncovered lists it instead)"
-        );
-        assert!(text.ends_with(&ends), "{ends}: {version}: {text}");
-        assert_eq!(text.matches(way).count(), 1, "{version}: {text}");
-        let f = fake(&rig[..2]);
-        let (c, v) = open(&f, &opts(&["vda", "vdb"], &[]));
-        ok_or_show(c, &v, &f);
-        assert!(f.mounted().contains(&format!("{ALT}/srv")));
+    }
+}
+
+/// An array that is named in fstab isn't there where one half is opened: to
+/// back up from both says to take one, and that is no way out by itself.
+#[test]
+fn a_half_whose_fstab_names_the_array_says_what_to_do() {
+    let half = "; it may be a partition of the RAID1 that /dev/vda is a disk of, which isn't opened as that: in the installed system, name it by its UUID in /etc/fstab, shut down and try again";
+    for (spec, bytes, says) in [
+        ("/dev/md0p1", md_half("1.0", 0), half),
+        ("/dev/md/0p1", md_half("0.90", 0), half),
+        (
+            "/dev/disk/by-id/md-name-host:0-part1",
+            md_half("1.0", 0),
+            half,
+        ),
+        ("/dev/sdb1", md_half("1.0", 0), ""),
+        ("/dev/md0p1", vec![0; 16384 * 512], ""),
+    ] {
+        let fstab = format!("UUID=R1 / ext4 defaults 0 1\n{spec} /boot/efi vfat defaults 0 1\n");
+        let f =
+            md_of_disks(&[("/dev/vda", bytes)], "").content("/dev/vda2", &[("etc/fstab", &fstab)]);
+        let (code, text) = refusal(&open(&f, &opts(&["vda"], &[])).1);
+        assert_eq!(code, "fstab_device_missing", "{text}");
+        let why = format!("fstab: /boot/efi ({spec}) isn't on the internal disks{says}");
+        assert_eq!(text, why);
     }
 }
 
@@ -2029,24 +2033,23 @@ fn the_other_half_of_a_data_array_says_what_to_do() {
 #[test]
 fn a_disk_that_left_an_array_keeps_its_own_system() {
     use crate::probe::md::sample;
-    let member = |d: &str| n(d, "disk", "linux_raid_member").uuid(MD_U);
     for version in ["1.0", "0.90"] {
         // vda is what the array runs on; it holds data, and no table.
         let own = || md_own_mbr(version, 1, 1, &[0, 1], 31);
         let mut data = sample::disk(version, 16384, 1, 16128);
         sample::mark(&mut data, version, 0, &[0, 0xffff], 40, sample::UPDATED);
-        let vdb = || md_parts(member("/dev/vdb"), "/dev/vdb");
+        let vdb = || md_parts(md_disk("/dev/vdb"), "/dev/vdb");
         let array = n("/dev/md127", "raid1", "ext4").uuid("D1");
-        let runs = [md_holds(member("/dev/vda"), &array), vdb()];
+        let runs = [md_holds(md_disk("/dev/vda"), &array), vdb()];
         let rig = [
-            (member("/dev/vda"), data, md_export("/dev/vda", "raid1", 40)),
-            (vdb(), own(), md_export("/dev/vdb", "raid1", 31)),
+            (md_disk("/dev/vda"), data, md_export("/dev/vda", 40)),
+            (vdb(), own(), md_export("/dev/vdb", 31)),
         ];
         let f = clean_ext(md_rig(&rig, &runs), &["/dev/md127"])
             .content("/dev/md127", &[("data", "x")])
             .content("/dev/vdb1", &[("EFI/debian/shimx64.efi", "x")]);
         let lines = "UUID=E1 /boot/efi vfat defaults 0 1\nUUID=D1 /srv ext4 defaults 0 2\n";
-        let f = md_os(f, "/dev/vdb2", "R1", "14", lines);
+        let f = md_os(f, "/dev/vdb2", "R1", lines);
         let f = on_disk(f, "/dev/vdb1", "/dev/vdb");
         let f = on_disk(f, "/dev/md127", "/dev/vda");
         let (c, v) = open(&f, &opts(&["vda", "vdb"], &[]));
@@ -2056,36 +2059,26 @@ fn a_disk_that_left_an_array_keeps_its_own_system() {
         assert!(f.mounted().contains(&format!("{ALT}/srv")));
         let notes = v.get("notes").unwrap().compact();
         assert!(notes.contains("/dev/vdb is marked as"), "{notes}");
-        assert!(notes.contains("event counts differ"), "{notes}");
         // The array has the old system inside: two systems, as before.
         let mut old = md_half(version, 0);
         sample::mark(&mut old, version, 0, &[0, 0xffff], 40, sample::UPDATED);
-        let vda = md_parts(member("/dev/vda"), "/dev/vda");
-        let own2 = member("/dev/vdb")
+        let vda = md_parts(md_disk("/dev/vda"), "/dev/vda");
+        let own2 = md_disk("/dev/vdb")
             .kid(n("/dev/vdb1", "part", "vfat").uuid("E2"))
             .kid(n("/dev/vdb2", "part", "ext4").uuid("R2"));
-        let array = md_parts(n("/dev/md127", "raid1", ""), "/dev/md127p");
-        let runs = [md_holds(vda.clone(), &array), own2.clone()];
-        let rig = [
-            (vda, old, md_export("/dev/vda", "raid1", 40)),
-            (own2, own(), md_export("/dev/vdb", "raid1", 31)),
-        ];
-        let mut f = md_rig(&rig, &runs);
-        for (dev, uuid) in [
-            ("/dev/vda2", "R1"),
-            ("/dev/vdb2", "R2"),
-            ("/dev/md127p2", "R1"),
-        ] {
-            f = md_os(f, dev, uuid, "13", "");
+        let rig = [(vda, old, String::new()), (own2, own(), String::new())];
+        let mut f = md_rig(&rig, &[]);
+        for (dev, uuid) in [("/dev/vda2", "R1"), ("/dev/vdb2", "R2")] {
+            f = md_os(f, dev, uuid, "");
         }
         let (code, text) = refusal(&open(&f, &opts(&["vda", "vdb"], &[])).1);
         assert_eq!(code, "two_roots", "{text}");
         assert!(!f.called("mdadm --assemble"));
-        for w in ["/dev/vda2", "/dev/vdb2", "RAID1", "event counts differ"] {
-            assert!(text.contains(w), "{w}: {text}");
-        }
-        let way = ": back up from the one this machine runs on without the other (no --disk for it, or disconnect it), as each has a system of its own";
-        assert!(text.ends_with(way), "{way}: {text}");
+        let says = format!(
+            "found 2: /dev/vda2 (ext4), /dev/vdb2 (ext4); /dev/vda and /dev/vdb are marked as disks of one {}); which was written to last can't be told: back up from the one this machine runs on without the other (no --disk for it, or disconnect it), as each has a system of its own",
+            md_array(version)
+        );
+        assert!(text.ends_with(&says), "{says}: {text}");
     }
 }
 
@@ -2096,7 +2089,6 @@ fn a_raid1_on_partitions_isnt_an_old_one_of_the_whole_disks() {
     use crate::probe::md::sample;
     let new = "11111111:22222222:33333333:44444444";
     for (version, old) in [("1.0", 2), ("0.90", 2), ("0.90", 1)] {
-        let disk = |d: &str| n(d, "disk", "linux_raid_member").uuid(MD_U);
         let part = |d: &str| n(&format!("{d}1"), "part", "linux_raid_member").uuid("N1");
         let array = n("/dev/md127", "raid1", "ext4").uuid("R1");
         let disks = ["/dev/vda", "/dev/vdb"];
@@ -2114,13 +2106,13 @@ fn a_raid1_on_partitions_isnt_an_old_one_of_the_whole_disks() {
         };
         let rig: Vec<_> = (0..2)
             .zip(disks)
-            .map(|(no, d)| (disk(d).kid(part(d)), bytes(no), md_export(d, "raid1", 40)))
+            .map(|(no, d)| (md_disk(d).kid(part(d)), bytes(no), md_export(d, 40)))
             .collect();
-        let runs = disks.map(|d| disk(d).kid(md_holds(part(d), &array)));
-        let mut f = md_os(md_rig(&rig, &runs), "/dev/md127", "R1", "13", "");
+        let runs = disks.map(|d| md_disk(d).kid(md_holds(part(d), &array)));
+        let mut f = md_os(md_rig(&rig, &runs), "/dev/md127", "R1", "");
         for d in disks {
             let p = format!("{d}1");
-            let export = md_export(&p, "raid1", 17).replace(MD_U, new);
+            let export = md_export(&p, 17).replace(MD_U, new);
             f = f.text(&["mdadm", "--examine", "--export", &p], &export);
         }
         let (c, v) = open(&f, &opts(&["vda", "vdb"], &[]));
@@ -2140,8 +2132,7 @@ fn a_raid1_on_partitions_isnt_an_old_one_of_the_whole_disks() {
 #[test]
 fn disks_partitioned_since_arent_an_array_any_more() {
     use crate::probe::md::sample;
-    let member = |d: &str| n(d, "disk", "linux_raid_member").uuid(MD_U);
-    let vda = || md_parts(member("/dev/vda"), "/dev/vda");
+    let vda = || md_parts(md_disk("/dev/vda"), "/dev/vda");
     for version in ["1.0", "0.90"] {
         // vdb: what the array held, on the array itself.
         let mut bare = sample::disk(version, 16384, 1, 16128);
@@ -2152,19 +2143,15 @@ fn disks_partitioned_since_arent_an_array_any_more() {
         };
         let array = n("/dev/md127", "raid1", "ext4").uuid("D1");
         let rig = [
-            (vda(), own(1, 0), md_export("/dev/vda", "raid1", 40)),
-            (member("/dev/vdb"), bare, md_export("/dev/vdb", "raid1", 40)),
+            (vda(), own(1, 0), String::new()),
+            (md_disk("/dev/vdb"), bare, md_export("/dev/vdb", 40)),
         ];
-        let runs = [vda(), md_holds(member("/dev/vdb"), &array)];
+        let runs = [vda(), md_holds(md_disk("/dev/vdb"), &array)];
         let f = clean_ext(md_rig(&rig, &runs), &["/dev/md127"])
             .content("/dev/md127", &[("data", "x")])
             .content("/dev/vda1", &[("EFI/debian/shimx64.efi", "x")]);
         let esp = "UUID=E1 /boot/efi vfat defaults 0 1\n";
-        let f = on_disk(
-            md_os(f, "/dev/vda2", "R1", "14", esp),
-            "/dev/vda1",
-            "/dev/vda",
-        );
+        let f = on_disk(md_os(f, "/dev/vda2", "R1", esp), "/dev/vda1", "/dev/vda");
         let o = Opts {
             allow_uncovered: true,
             ..opts(&["vda", "vdb"], &[])
@@ -2174,116 +2161,55 @@ fn disks_partitioned_since_arent_an_array_any_more() {
         assert_eq!(v.str_at(&["root", "dev"]), Some("/dev/vda2"));
         assert!(!f.called("bko-src-md-vda"));
         // Two of a RAID5's three disks: a system on one, its data on the other.
-        let vdb = member("/dev/vdb").kid(n("/dev/vdb2", "part", "ext4").uuid("D1"));
+        let vdb = md_disk("/dev/vdb").kid(n("/dev/vdb2", "part", "ext4").uuid("D1"));
         let rig = [
-            (vda(), own(5, 0), md_export("/dev/vda", "raid5", 40)),
-            (vdb, own(5, 1), md_export("/dev/vdb", "raid5", 40)),
+            (vda(), own(5, 0), String::new()),
+            (vdb, own(5, 1), String::new()),
         ];
-        let array = md_parts(n("/dev/md127", "raid5", ""), "/dev/md127p");
-        let runs = ["/dev/vda", "/dev/vdb"].map(|d| md_holds(member(d), &array));
-        let f = clean_ext(md_rig(&rig, &runs), &["/dev/vdb2"])
+        let f = clean_ext(md_rig(&rig, &[]), &["/dev/vdb2"])
             .content("/dev/vdb2", &[("data", "x")])
             .content("/dev/vda1", &[("EFI/debian/shimx64.efi", "x")]);
         let lines = format!("{esp}UUID=D1 /srv ext4 defaults 0 2\n");
-        let f = md_os(f, "/dev/vda2", "R1", "14", &lines);
+        let f = md_os(f, "/dev/vda2", "R1", &lines);
         let f = on_disk(on_disk(f, "/dev/vda1", "/dev/vda"), "/dev/vdb2", "/dev/vdb");
         let (c, v) = open(&f, &opts(&["vda", "vdb"], &[]));
         ok_or_show(c, &v, &f);
         assert_eq!(v.str_at(&["root", "dev"]), Some("/dev/vda2"));
         assert!(!f.called("mdadm --assemble"));
-        let notes = v.get("notes").unwrap().compact();
-        assert_eq!(notes.matches("is marked as a disk of a RAID5").count(), 2);
-        assert!(!notes.contains("one half"), "{notes}");
+        assert_eq!(v.get_arr("notes").unwrap().len(), 0, "{}", v.pretty());
     }
 }
 
-/// A hot spare is written over when it is needed: what its old table shows
-/// is nobody's, and made the array's disks three with two tables.
+/// An array's spare is no copy of its disks, whatever an older use left on it:
+/// what to do is said of the halves, though it was written to last of all.
 #[test]
-fn a_hot_spares_old_partitions_are_passed_over() {
+fn a_spare_with_a_system_of_its_own_is_no_half() {
     use crate::probe::md::sample;
     for version in ["1.0", "0.90"] {
         let roles = &[0, 1, 0xffff];
-        let half = |no| {
-            let mut img = md_half(version, no);
-            sample::mark(&mut img, version, no, roles, 40, sample::UPDATED);
-            img
-        };
-        let disks = [
-            ("/dev/vda", 40, half(0)),
-            ("/dev/vdb", 40, half(1)),
-            ("/dev/vdc", 40, md_own_mbr(version, 1, 2, roles, 40)),
-        ];
-        let f = md_of_disks(&disks, "linux_raid_member", "raid1");
-        let (c, v) = open(&f, &opts(&["vda", "vdb", "vdc"], &[]));
-        ok_or_show(c, &v, &f);
-        assert_eq!(v.str_at(&["root", "dev"]), Some("/dev/md127p2"));
-        assert_eq!(v.get_arr("degraded").unwrap().len(), 0);
-        assert!(!f.called("/dev/vdc1") && !f.called("/dev/vdc2"));
-        let notes = v.get("notes").unwrap().compact();
-        assert!(notes.contains("/dev/vdc is a spare of"), "{notes}");
-        // One that left the array since is a disk like another.
-        let mut disks = disks;
-        disks[2].2 = md_own_mbr(version, 1, 2, roles, 31);
-        disks[2].1 = 31;
-        let f = md_of_disks(&disks, "linux_raid_member", "raid1");
-        let (code, text) = refusal(&open(&f, &opts(&["vda", "vdb", "vdc"], &[])).1);
-        assert_eq!(code, "two_roots", "{text}");
-        assert!(text.contains("/dev/vdc: 31"), "{text}");
-    }
-}
-
-/// An array of which one half is old, and a spare that got a system of its own
-/// since, written to last of all: what to do is said of the halves.
-#[test]
-fn a_spare_with_a_newer_system_is_no_half() {
-    use crate::probe::md::sample;
-    let member = |d: &str| n(d, "disk", "linux_raid_member").uuid(MD_U);
-    for version in ["1.0", "0.90"] {
         let img = |no: u32, at: u32| {
             let mut img = md_half(version, no);
             md_wrote(&mut img, at);
-            let roles = &[0, 1, 0xffff];
             sample::mark(&mut img, version, no, roles, 40, sample::UPDATED);
             img
         };
-        let own = member("/dev/vdc")
-            .kid(n("/dev/vdc1", "part", "vfat").uuid("E2"))
-            .kid(n("/dev/vdc2", "part", "ext4").uuid("R2"));
-        let mut spare = img(2, MD_WROTE + 86400);
+        let mut spare = md_own_mbr(version, 1, 2, roles, 40);
+        let parts = 2048 * 512..14336 * 512;
+        spare[parts.clone()].copy_from_slice(&img(2, MD_WROTE + 86400)[parts]);
         // (The UUID of its ext4, and its FAT's serial number.)
         spare[4096 * 512 + 1024 + 104] ^= 0xff;
         spare[2048 * 512 + 67] ^= 0xff;
-        let half = |d: &str| md_parts(member(d), d);
-        let rig = [
-            (
-                half("/dev/vda"),
-                img(0, MD_WROTE - 3600),
-                md_export("/dev/vda", "raid1", 40),
-            ),
-            (
-                half("/dev/vdb"),
-                img(1, MD_WROTE),
-                md_export("/dev/vdb", "raid1", 40),
-            ),
-            (own, spare, md_export("/dev/vdc", "raid1", 40)),
+        let disks = [
+            ("/dev/vda", img(0, MD_WROTE - 3600)),
+            ("/dev/vdb", img(1, MD_WROTE)),
+            ("/dev/vdc", spare),
         ];
-        let nodes: Vec<N> = rig.iter().map(|d| d.0.clone()).collect();
-        let mut f = md_rig(&rig, &nodes);
-        for (dev, uuid) in [
-            ("/dev/vda2", "R1"),
-            ("/dev/vdb2", "R1"),
-            ("/dev/vdc2", "R2"),
-        ] {
-            f = md_os(f, dev, uuid, "13", "");
-        }
+        let f = md_of_disks(&disks, "linux_raid_member");
         let (code, text) = refusal(&open(&f, &opts(&["vda", "vdb", "vdc"], &[])).1);
-        assert_eq!(code, "two_roots", "{text}");
-        let way = format!(
-            "/dev/vdb was written to last){}",
-            md_without("/dev/vdb", "/dev/vda")
-        );
-        assert!(text.ends_with(&way), "{way}: {version}: {text}");
+        assert_eq!(code, "md_unhandled", "{text}");
+        assert!(!text.contains("/dev/vdc"), "{text}");
+        let way = md_without("/dev/vdb", "/dev/vda");
+        assert!(text.ends_with(&format!("; {way}")), "{version}: {text}");
     }
 }
 
@@ -2301,11 +2227,11 @@ fn partitions_that_cant_be_the_arrays_are_the_disks_own() {
     for (bytes, fstype, said) in [
         // Past the array's end; its data starts further in.
         (mbr("1.0", 12200), "linux_raid_member", 1),
-        (mbr("1.2", 10240), "linux_raid_member", 1),
+        (mbr("1.2", 10240), "linux_raid_member", 0),
         // The last partition's own, which blkid doesn't give the disk.
         (mbr("0.90", 12288), "", 0),
     ] {
-        let f = md_of_disks(&[("/dev/vda", 40, bytes)], fstype, "raid1");
+        let f = md_of_disks(&[("/dev/vda", bytes)], fstype);
         let (c, v) = open(&f, &opts(&["vda"], &[]));
         ok_or_show(c, &v, &f);
         assert!(!f.called("mdadm --assemble"));
@@ -7744,7 +7670,7 @@ fn release_survives_a_process_gone() {
         fn read_dev(&self, _: &str, _: usize) -> Option<Vec<u8>> {
             None
         }
-        fn direct(&self, _: &str) -> Option<Box<dyn crate::bytes::ByteSource + Send>> {
+        fn direct(&self, _: &str) -> Option<Box<dyn crate::bytes::ByteSource>> {
             None
         }
         fn lexists(&self, _: &str) -> bool {

@@ -1752,7 +1752,8 @@ clonezilla-lessons.md's CL8).  Root and Linux only (else exit 2,
   with a BACKOTTER partition), `in_use` (anything mounted or open on it, a
   multipath map too), `partitions_unread` (a partition table none of whose
   partitions the kernel shows: a multipath path taken back without
-  `blockdev --rereadpt`, a Windows dynamic disk; without
+  `blockdev --rereadpt`, a disk of a stopped RAID1 that is partitioned
+  inside, a Windows dynamic disk; without
   `--allow-uncovered` also a GPT the kernel doesn't take: its primary copy
   damaged, made for another sector size or for a larger disk),
   `altroot_unsafe`, `already_open` (a state file is there: close first;
@@ -1760,7 +1761,8 @@ clonezilla-lessons.md's CL8).  Root and Linux only (else exit 2,
   or `close` is running: each holds `/run/bko-holt/source.json.lock`
   throughout), `state_unwritable`,
   `guard_failed`, `md_unreadable`, `md_unhandled` (IMSM and DDF
-  containers, and two copies of one member), `md_snapshot_failed` (no
+  containers, two copies of one member, and two or more disks of a RAID1
+  that is partitioned inside), `md_snapshot_failed` (no
   snapshot of a member to assemble from: no dm-snapshot, losetup or room
   in RAM), `needs_force`,
   `not_read_only`, `md_busy`,

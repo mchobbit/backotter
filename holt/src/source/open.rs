@@ -41,7 +41,7 @@ enum Pair {
     /// On two disks with one WWN: a copy, or one disk by two paths, which
     /// nothing here tells apart for sure (docs/design/stick-stacks.md).
     OneWwn(String, String),
-    /// On two disks that may be one array's, which isn't opened.
+    /// On two disks that may be one array's.
     Halves(halves::Words),
     Unknown,
 }
@@ -292,11 +292,8 @@ pub struct Opener<'a> {
     pub disk_info: Vec<Value>,
     devs: Vec<Dev>,
     done: Vec<String>,
-    /// The whole disks that an md superblock marks, and those of them whose
-    /// array is opened though they show partitions: its own nodes for these
-    /// are used (`whole_disks`).
+    /// The whole disks that an md superblock marks (`whole_disks`).
     marked: Vec<Disk>,
-    md_disks: Vec<String>,
     md_open: Vec<MdOpen>,
     luks_open: Vec<LuksOpen>,
     pools: Vec<String>,
@@ -342,7 +339,6 @@ impl<'a> Opener<'a> {
             devs: Vec::new(),
             done: Vec::new(),
             marked: Vec::new(),
-            md_disks: Vec::new(),
             md_open: Vec::new(),
             luks_open: Vec::new(),
             pools: Vec::new(),
@@ -493,24 +489,11 @@ impl<'a> Opener<'a> {
         self.settle();
         let paths: Vec<String> = self.disks.iter().map(|k| format!("/dev/{k}")).collect();
         self.devs = self.lsblk(&paths)?;
-        let inside: Vec<String> = (self.devs.iter())
-            .filter(|d| self.md_disks.contains(&d.name))
-            .flat_map(|d| d.children.iter().filter(|c| self.is_part(c)))
-            .cloned()
-            .collect();
-        self.devs.retain(|d| !inside.contains(&d.name));
-        for d in &mut self.devs {
-            d.children.retain(|c| !inside.contains(c));
-        }
         Ok(())
     }
 
     fn dev(&self, name: &str) -> Option<&Dev> {
         self.devs.iter().find(|d| d.name == name)
-    }
-
-    fn is_part(&self, name: &str) -> bool {
-        self.dev(name).is_some_and(|d| d.ty == "part")
     }
 
     // ---- keys --------------------------------------------------------------
@@ -814,7 +797,8 @@ impl<'a> Opener<'a> {
     /// RAID or pool member, with an older table or one that is the array's),
     /// and for `parttable::unshown`'s.
     fn unshown(&self, d: &Dev) -> Option<(Unshown, usize)> {
-        if !d.fstype.is_empty() && !self.old_fat(d) || !d.children.is_empty() {
+        let half = self.mark(d).is_some_and(Disk::half);
+        if !(d.fstype.is_empty() || half || self.old_fat(d)) || !d.children.is_empty() {
             return None;
         }
         let ss = self.sector_size(d);
@@ -971,7 +955,7 @@ impl<'a> Opener<'a> {
         if x.name == y.name {
             return Pair::OneDisk(x.name.clone());
         }
-        if let Some(words) = self.halves(x, y, true).or_else(|| self.half(x, y)) {
+        if let Some(words) = self.halves(x, y) {
             return Pair::Halves(words);
         }
         match (self.wwn(x), self.wwn(y)) {
@@ -991,30 +975,34 @@ impl<'a> Opener<'a> {
         })
     }
 
-    /// Why the disks X and Y, one of which may be a half of the array that
-    /// both are marked as disks of, aren't opened as that array, and what to
-    /// do.  SAME: they hold the same thing.
-    fn halves(&self, x: &Dev, y: &Dev, same: bool) -> Option<halves::Words> {
-        let of = |d: &Dev| self.marked.iter().find(|m| m.dev == d.name);
-        let (a, b) = (of(x)?, of(y)?);
-        if a.md.uuid != b.md.uuid || a.same(b) || !(a.half() || b.half()) {
-            return None;
-        }
-        let set = self.marked.iter().filter(|d| d.md.uuid == a.md.uuid);
-        halves::words(&set.collect::<Vec<_>>(), [a, b], same)
-    }
-
-    /// The same of X and Y, which hold the same thing, where only one of them
-    /// is marked: the other may be a half that lost its superblock.
-    fn half(&self, x: &Dev, y: &Dev) -> Option<halves::Words> {
-        let of = |d: &Dev| self.marked.iter().find(|m| m.dev == d.name);
-        let (a, other) = match (of(x), of(y)) {
+    /// Why the disks X and Y, which hold the same thing and one of which is a
+    /// half of a RAID1, aren't opened together, and what to do.
+    fn halves(&self, x: &Dev, y: &Dev) -> Option<halves::Words> {
+        let (a, other) = match (self.mark(x), self.mark(y)) {
+            (Some(a), Some(b)) => {
+                let has = |set: &[&Disk], d: &Disk| set.iter().any(|x| x.dev == d.dev);
+                let sets = halves::sets(&self.marked);
+                let set = sets.iter().find(|set| has(set, a) && has(set, b))?;
+                return Some(halves::words(set, true));
+            }
+            // The other may be a half that lost its superblock.
             (Some(a), None) => (a, y),
             (None, Some(a)) => (a, x),
-            _ => return None,
+            (None, None) => return None,
         };
         let src = self.h.direct(&other.name).filter(|_| a.half())?;
         Some(a.words_without(&other.name, &*src, self.sector_size(other)))
+    }
+
+    /// The same of X and Y with a system each: one that left the array.
+    fn own_halves(&self, x: &Dev, y: &Dev) -> Option<halves::Words> {
+        let (a, b) = (self.mark(x)?, self.mark(y)?);
+        let one = a.md.uuid == b.md.uuid && !a.same(b) && (a.half() || b.half());
+        one.then(|| halves::words(&[a, b], false))
+    }
+
+    fn mark(&self, d: &Dev) -> Option<&Disk> {
+        self.marked.iter().find(|m| m.dev == d.name)
     }
 
     /// What B is, which holds the same thing as A.
@@ -1077,30 +1065,13 @@ impl<'a> Opener<'a> {
         self.d3()
     }
 
-    /// `check_table` for the md arrays, and a note for each that has
-    /// partitions, which load doesn't make (`md_partitions`), though it makes
-    /// those of a disk that has all of them (`halves`).
+    /// `check_table` for the md arrays.
     fn array_tables(&mut self) -> R<()> {
         self.unshown.retain(|h| !h.array);
         let mut seen = BTreeSet::new();
         for d in self.devs.clone() {
             if is_array(&d) && seen.insert(d.kname.clone()) {
                 self.check_table(&d, &[])?;
-                if d.children.iter().any(|c| self.is_part(c)) {
-                    let on = |disk: &String| {
-                        let on = Self::subtree(&self.devs, disk);
-                        on.iter().any(|x| x.kname == d.kname)
-                    };
-                    let way = if self.md_disks.iter().any(on) {
-                        "; a backup from one of its disks without the others (no --disk for them, or disconnect them) it restores, as a plain disk"
-                    } else {
-                        ""
-                    };
-                    self.note(format!(
-                        "WARNING: {} has a partition table: its files are backed up, but bko-holt load makes no partitions inside an md array, so it won't restore this disk layout{way}",
-                        d.name
-                    ));
-                }
             }
         }
         Ok(())
@@ -1113,8 +1084,6 @@ impl<'a> Opener<'a> {
             return refuse("close_failed", format!("{w}: {e}"));
         }
         self.done.clear();
-        self.marked.clear();
-        self.md_disks.clear();
         self.md_open.clear();
         self.luks_open.clear();
         self.pools.clear();
@@ -1212,49 +1181,46 @@ impl<'a> Opener<'a> {
         Ok(format!("/dev/mapper/{name}"))
     }
 
-    /// The whole disks that show partitions and that an md superblock marks:
-    /// those of an array that is certain to be the one these partitions are
-    /// in are its members, and theirs aren't used.  Any other is opened as
-    /// the disk it looks like, with a note (`halves`).
+    /// Looks for the whole disks that an md superblock marks (`halves`).  Two
+    /// or more of a RAID1 that is partitioned inside are refused; one alone,
+    /// and one that only a superblock is left on, is opened as the disk it
+    /// looks like, with a note.
     fn whole_disks(&mut self) -> R<()> {
-        // (A disk that anything holds is no such one: `guard` lets none by.)
-        let plain = |d: &&Dev| d.ty == "disk" && d.children.iter().all(|c| self.is_part(c));
-        let disks: Vec<_> = (self.devs.iter().filter(plain))
-            .filter_map(|d| Some((d, self.h.direct(&d.name)?, self.sector_size(d))))
+        self.marked = (self.devs.iter().filter(|d| d.ty == "disk"))
+            .filter_map(|d| Disk::read(&d.name, &*self.h.direct(&d.name)?, self.sector_size(d)))
             .collect();
-        let read = disks
-            .into_iter()
-            .map(|(d, src, ss)| move || Disk::read(&d.name, &*src, ss, !d.children.is_empty()));
-        self.marked = halves::at_once(read).into_iter().flatten().collect();
-        halves::compare(&mut self.marked, |dev| self.h.direct(dev));
-        let mut notes = Vec::new();
-        for (i, d) in self.marked.iter().enumerate() {
-            let same = |x: &&Disk| x.md.uuid == d.md.uuid;
-            if self.marked[..i].iter().any(|x| same(&x)) {
-                continue;
-            }
-            let set: Vec<&Disk> = self.marked.iter().filter(same).collect();
-            if !set.iter().any(|d| d.shows) {
-                continue;
-            }
-            let array = halves::certain(&set);
-            notes.extend(halves::array_note(&array));
-            for d in set.iter().filter(|d| d.shows) {
-                if !array.iter().any(|a| a.dev == d.dev) {
-                    notes.push(halves::note(d, &set));
-                } else if !d.md.active() {
-                    notes.push(halves::spare_note(d));
-                }
-            }
-            self.md_disks.extend(array.iter().map(|d| d.dev.clone()));
+        if !self.o.allow_uncovered {
+            self.no_halves(|_| true)?;
         }
-        for n in notes {
-            self.note(n);
+        for m in self.marked.clone() {
+            let Some(d) = self.dev(&m.dev).cloned() else {
+                continue;
+            };
+            if !d.children.is_empty() {
+                self.note(halves::note(&m));
+            } else if m.half() && matches!(self.unshown(&d), Some((Unshown::Unread(_), _))) {
+                // (Its array was stopped: that doesn't bring them back.)
+                self.check_table(&d, &[])?;
+            }
         }
-        if self.md_disks.is_empty() {
+        Ok(())
+    }
+
+    /// Refuses two or more disks of a RAID1 that is partitioned inside, one of
+    /// which is OURS.
+    fn no_halves(&self, ours: impl Fn(&Disk) -> bool) -> R<()> {
+        let mut sets = halves::sets(&self.marked);
+        sets.retain(|set| set.iter().any(|d| ours(d)));
+        if sets.is_empty() {
             return Ok(());
         }
-        self.refresh()
+        let says = |set: &Vec<&Disk>| {
+            let words = halves::words(set, true);
+            format!("{}: {}", words.why, words.way)
+        };
+        let devs: Vec<&str> = sets.iter().flatten().map(|d| d.dev.as_str()).collect();
+        let text: Vec<String> = sets.iter().map(says).collect();
+        refuse_dev("md_unhandled", &devs.join(" "), text.join("; "))
     }
 
     #[allow(clippy::too_many_lines)]
@@ -1263,12 +1229,11 @@ impl<'a> Opener<'a> {
         let mut groups: Vec<MdGroup> = Vec::new();
         // Each member, its own ID and its event count.
         let mut ids: Vec<(String, String, u64)> = Vec::new();
-        // (blkid may not have given a whole disk its type.)
         let cands: Vec<String> = self
             .devs
             .iter()
-            .filter(|d| d.fstype == "linux_raid_member" || self.md_disks.contains(&d.name))
-            .filter(|d| d.children.is_empty() && !self.done.contains(&d.name))
+            .filter(|d| d.fstype == "linux_raid_member" && d.children.is_empty())
+            .filter(|d| !self.done.contains(&d.name))
             .map(|d| d.name.clone())
             .collect();
         for m in cands {
@@ -3606,7 +3571,15 @@ impl<'a> Opener<'a> {
             );
         }
         match cands.len() {
-            1 => Ok(cands.remove(0).0),
+            1 => {
+                let root = cands.remove(0).0;
+                if let RootAt::Dev { dev, .. } | RootAt::Btrfs { dev, .. } = &root.at {
+                    // (--allow-uncovered lets another array's halves by.)
+                    let on = self.disk_of(dev).map(|d| &d.name);
+                    self.no_halves(|d| on == Some(&d.dev))?;
+                }
+                Ok(root)
+            }
             0 if !unlisted.is_empty() => refuse(
                 "command_failed",
                 format!(
@@ -3656,7 +3629,7 @@ impl<'a> Opener<'a> {
                         })
                         .collect();
                     let words = (on.iter().enumerate())
-                        .find_map(|(i, b)| on[..i].iter().find_map(|a| self.halves(a, b, false)))?;
+                        .find_map(|(i, b)| on[..i].iter().find_map(|a| self.own_halves(a, b)))?;
                     Some(format!("; {}: {}", words.why, words.way))
                 });
                 refuse(
@@ -5217,6 +5190,14 @@ impl<'a> Opener<'a> {
                     why += &format!(": it is {real}, on a disk left out (not given with --disk)");
                     "not_internal"
                 } else {
+                    let md = ["/dev/md", "/dev/disk/by-id/md-"];
+                    let md = md.iter().any(|p| e.spec.starts_with(p));
+                    if let Some(d) = self.marked.iter().find(|d| md && d.half()) {
+                        why += &format!(
+                            "; it may be a partition of the RAID1 that {} is a disk of, which isn't opened as that: in the installed system, name it by its UUID in /etc/fstab, shut down and try again",
+                            d.dev
+                        );
+                    }
                     "fstab_device_missing"
                 };
                 return refuse_dev(code, &e.spec, why);

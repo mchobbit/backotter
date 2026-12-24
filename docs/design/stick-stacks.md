@@ -467,98 +467,48 @@ Where it departs from the plan:
 - md names: mdadm.conf's, else the superblock's name (`/dev/md/NAME`),
   else `/dev/md/bko-<uuid8>`.  ABRoot's present root from `vos-boot`'s
   grub.cfg, as lvm.sh does.
-- md arrays of whole disks, partitioned inside (QA 25, 2026-12-23): with
+- md arrays of whole disks, partitioned inside (QA 25, 2026-12-24): with
   metadata 1.0 and 0.90 the array's data starts where the disk does, so
-  the kernel shows each disk of a RAID1 the array's partitions until
+  the kernel shows the array's partitions on each disk of a RAID1 until
   mdadm, which removes them, assembles from the disk itself.  blkid gives
   the disk `linux_raid_member` and leaves its table out (util-linux 2.41.5
-  on image files, GPT and MBR).  An ordinary disk looks the same when an
-  older array left its superblock on it (`parted mklabel` leaves a 0.90
-  one), and by itself no disk tells which it is.
-- So such disks are opened as an array only where it is certain
-  (`source/halves.rs`): a RAID1; all the disks it last ran on are here,
-  their superblocks whole, in sync and at one event count; they have one
-  partition table, which can be the array's, and no partition that is
-  another array's; and each partition is alike on them by what its file
-  system writes when it is mounted and unmounted: the ext or btrfs
-  superblock, the end of the XFS log, a FAT's tables; of LUKS and LVM the
-  header and the metadata.  A spare's partitions, left of an older use,
-  are passed over with a note, unless they may be in use.  A note says that
-  load doesn't make such a layout (`md_partitions`), and what it does
-  restore: a backup from one of the disks without the others.
-- An array is written to last of all when its machine stops.  So one with a
-  file system that says it was written to later isn't what the machine runs
-  on, even where its disks are alike, one copied onto the other since: an
-  ext says so in its superblock, an XFS in its log, at whose end the inodes
-  it changed last are, with their times (`source/logged.rs`), and in LVM
-  each of them does.
-- What a mount writes is at the start of a partition, so a half that was
-  copied onto the other has it too, wherever the copy stopped or left a
-  part out.  So the disks themselves are compared as well
-  (`source/samples.rs`): some 512 places of 1 MiB, shared out by size over
-  the file systems on the array, each logical volume one of them, and 64
-  more of each, and half as many again, or all of one that is no more than
-  two times as big, which takes as long.  By reckoning (15 ms to get to a
-  place, and 7 to read it) that is some twenty seconds on a hard disk, as
-  all the disks are read at once.  Where there are many file systems each
-  has fewer places, so it takes no more than some thirty, however many
-  there are.  (`source open` looks at each logical volume for more than
-  this: with 10, 25 and 60 of them it took 33, 37 and 45 seconds in all, on
-  loop devices made as slow as that.)  The places are where a file
-  system notes each file that comes, goes or changes: an ext's bitmaps and
-  its inodes in use, an XFS's inodes, which it has a tree of, and the
-  starts of its allocation groups.  A third of them, or what those leave,
-  is in what is in use.  In a btrfs, whose files have checksums, they are
-  spread evenly.  Of LVM they are in its logical volumes, in each by what
-  it holds.  Two disks that say that their files are in other places
-  aren't alike.
-- What is in LUKS can't be seen, nor where the files of a thin pool or of
-  an ext with `meta_bg` are.  Evenly spread places miss most of what a
-  copy left out there (on real arrays of 1 TB, 16 of 23 such copies of a
-  LUKS partition in which few files had changed), so one that is too big
-  to compare whole isn't certain, and its array isn't opened.  Nor is a big
-  XFS whose log has no inode, as `xfs_repair -L` leaves it, or one that
-  nothing was ever put in: a half that was in use since, and copied but for
-  some new files, would be taken for the array.
-- Of a FAT only what is in use is compared: systemd-boot writes a random
-  seed on one disk alone, and the system then a new one elsewhere.  Swap
-  isn't compared, nor what isn't known (GRUB's BIOS boot partition is
-  written on each disk by itself).  One difference, or a place that can't
-  be read on one disk, is enough not to open the array.  So a good one can
-  be refused, as all were before: one made with `--assume-clean` whose free
-  space differs, or one whose boot loader wrote within a file since.  What
-  a copy left out between two places isn't seen, where no time tells of it
-  (the clock was set back, or it is a btrfs, whose files without checksums
-  may then be old).  A note says what was compared.
-- Any other disk with such a superblock is opened as the disk it looks
-  like.  A note names the array and when the superblock was last written,
-  and says that if the machine does run on that array, the backup is of
-  one half, maybe an old one.  Two that hold the same thing are refused as
-  other copies are, but the reason names the array, what doesn't fit and
-  which disk was written to last.
-- What to do then is what works whatever doesn't fit: to back up from one
-  disk without the others, each having all of the array.  It names the one
-  written to last, where the file systems tell: by the clock, and else by
-  what a btrfs, or an XFS whose log has no inode, counts.  That is to be
-  checked, as it says only which has more commits.  Else either will do if
-  the machine runs on the array and that last ran on both, and if not it is
-  the one the machine runs on.  Never one that is still being rebuilt.  Two
-  systems of their own are no copies, and the machine runs on one of them.
-  Where the last of one partition is on one disk and that of another on the
-  other, only the running system has all of it.
-- Such a backup is whole, and load restores it.  On real arrays that are
-  refused though nothing is wrong (LUKS, or a difference in what is free)
-  each disk by itself gave every file as the array has it, and load made a
-  plain disk of its dump: the same partitions, UUIDs and file systems, and
-  no array.  The files put back there were the same too.  Of the array's
-  own dump it makes nothing (`md_partitions`).  So the refusal doesn't say
-  any more to start the array, to bring its disks in sync and to try
-  again: on a good one that changes nothing, and where it helps, the
-  backup is one that load doesn't restore.  (Where the disks differ only
-  in what is free, md's `repair` makes them alike and the array opens.  It
-  writes one disk over the other, so it is only for an array that the
-  machine does run on.)  The stick gives `source open` every internal
-  disk: there the other one has to be disconnected.
+  on image files, GPT and MBR).
+- Two or more disks of such an array are refused (`md_unhandled`,
+  `source/halves.rs`), alike or not, before anything is opened: load makes
+  no partitions in an array (`md_partitions`), but one disk has all of
+  them, and of its backup load makes a plain disk with the same
+  partitions, UUIDs and files (seen on real arrays).  So is a data array
+  beside a system disk.  `--allow-uncovered` lists the other disk of that
+  one instead, but not of the array that the system is on.
+- The refusal names the disk to back up from: the one written to last, by
+  the clock where the file systems tell (an ext in its superblock, an XFS
+  in its log, at whose end the inodes it changed last are, with their
+  times, `source/logged.rs`; in LVM each of them), and else by what a
+  btrfs, or an XFS whose log has no inode, counts.  That is to be checked,
+  as it says only which has more commits.  Else either will do if the
+  machine runs on the array and that last ran on both, and if not it is
+  the one the machine runs on.  Never one that is still being rebuilt, or
+  that a sync still copies the first disk to.  Where the last of one
+  partition is on one disk and that of another on the other, only the
+  running system has all of it.  (By reckoning, 15 ms to get to a place
+  and 7 to read a MiB, a hard disk with 100 logical volumes takes no more
+  than some eight seconds to tell.)
+- One of its disks alone is opened as the disk it looks like.  So is any
+  that an older array left its superblock on (`parted mklabel` leaves a
+  0.90 one): by itself no disk tells which it is.  A note names the array
+  and when the superblock was last written, and says that if the machine
+  does run on that array, the backup is of one half, maybe an old one,
+  which load restores as a plain disk.  Two such disks with systems or
+  data of their own aren't refused for it: some partition holds one thing
+  on this disk and another on that, or none is on both.
+- An array that ran and was stopped leaves its disks without partitions.
+  One of them alone is refused until its table is read again
+  (`partitions_unread`, which says how).  Where the installed system's
+  fstab names a partition of the array (`/dev/md0p1`), no disk has it: the
+  refusal says to name it by its UUID there.
+- As before are metadata 1.1 and 1.2, whose disks show no partitions, so
+  that there is no other way to back them up, and other levels, firmware
+  RAID and arrays on partitions.
 - Inactive boot environments (canmount noauto, mountpoint /) are listed in
   `unmounted`, so the caller can say they aren't backed up.
 

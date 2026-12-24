@@ -85,7 +85,7 @@ impl<'a> Log<'a> {
     }
 
     /// The last N blocks that were, or all there are.
-    pub(super) fn last(&self, n: u64) -> Option<Vec<u8>> {
+    fn last(&self, n: u64) -> Option<Vec<u8>> {
         let read = |from: u64, n: u64| {
             let at = from.checked_mul(512)?.checked_add(self.start)?;
             let len = usize::try_from(n.checked_mul(512)?).ok()?;

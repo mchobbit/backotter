@@ -1,6 +1,6 @@
 """HoltTest2's carried cells beside a new rustic-bko (script audit issue 36): whatever carries bko-holt's own
-change, the plan says that rustic-bko changed too, and run.derived_rows writes none of their rows
-until the rustic panel has passed; over the synthetic world of tests/fixtures/p2/world.py.  No host."""
+change, the plan says that rustic-bko changed too, and run.derived_rows writes none of a platform's rows
+until its rustic panel has passed; over the synthetic world of tests/fixtures/p2/world.py.  No host."""
 
 import json
 import os
@@ -64,6 +64,9 @@ class Carried(unittest.TestCase):
         self.assertEqual({r["kind"] for r in out} - {"carried"}, set())
         return {r["cell"] for r in out}, [n for n in notes if "panel" in n], done
 
+    def linux(self, p):
+        return {c.cell for c in p.by_status("carried") if "holt:omarchy" in c.panel}
+
     def test_the_panel_covers_what_any_rule_carries(self):
         for change, rule, says in ((None, "carry:rustic-panel", []),
                                    (self.comment, "carry:same-code", [f"holt: comments and test code only ({EXEC})"]),
@@ -74,11 +77,11 @@ class Carried(unittest.TestCase):
                 p = self.plan()
                 pc = p.cell(CELL)
                 self.assertEqual((pc.status, pc.rule, pc.reasons), ("carried", rule, says + [WHY]))
-                carried = {c.cell for c in p.by_status("carried")}
+                carried, linux = {c.cell for c in p.by_status("carried")}, self.linux(p)
                 panel = {c.cell for c in p.due() if c.rule == "holt:rustic"}
                 got, notes, _ = self.end(p, fails=("holt:omarchy",))
-                self.assertEqual((got, notes), (set(), [
-                    "no rows for the cells carried past a new rustic-bko: the panel didn't pass (holt:omarchy)"]))
+                self.assertEqual((got, notes), (carried - linux, [
+                    f"no rows for {len(linux)} cells carried past a new rustic-bko: the panel didn't pass (holt:omarchy)"]))
                 got, notes, _ = self.end(p, fails=panel)
                 self.assertEqual((got, len(notes)), (set(), 1))
                 self.assertEqual(self.end(p)[:2], (carried, []))
@@ -98,7 +101,7 @@ class Carried(unittest.TestCase):
         _, _, done = self.end(self.plan(), fails=("holt:omarchy",))
         p = self.plan(done)
         self.assertEqual([(c.cell, c.rule) for c in p.due()], [("holt:omarchy", "failed")])
-        self.assertEqual(self.end(p, done, fails=("holt:omarchy",))[0], set())
+        self.assertEqual(self.end(p, done, fails=("holt:omarchy",))[0] & self.linux(p), set())
         self.assertIn(CELL, self.end(p, done)[0])
 
     def test_a_panel_cell_that_another_run_has(self):
@@ -106,7 +109,7 @@ class Carried(unittest.TestCase):
         done = [r for r in done if r["cell"] != "holt:omarchy"]
         p = self.plan(done, running={"holt:omarchy": "t2h-x"}, running_skip=True)
         self.assertEqual((p.due(), p.cell("holt:omarchy").status), ([], "not-runnable"))
-        self.assertEqual(self.end(p, done)[0], set())
+        self.assertEqual(self.end(p, done)[0] & self.linux(p), set())
 
     def test_a_resumed_run_waits_too(self):
         self.comment()
@@ -115,7 +118,7 @@ class Carried(unittest.TestCase):
         self.assertEqual(saved.cell(CELL).panel, [])
         saved = run.adopt_inputs(saved, self.plan())
         self.assertEqual(saved.cell(CELL).panel, p.cell(CELL).panel)
-        self.assertEqual(self.end(p, fails=("holt:omarchy",))[0], set())
+        self.assertEqual(self.end(p, fails=("holt:omarchy",))[0] & self.linux(p), set())
         ctx = self.w.ctx(self.rows, facts=self.new)
         self.assertEqual(run.derived_rows(saved, RUN, self.w.word("HoltTest2", ctx), ctx, {"cells": []}, self.rows), [])
 

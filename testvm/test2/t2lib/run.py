@@ -25,6 +25,7 @@ module's RunState as ctx.run):
 import errno
 import fcntl
 import fnmatch
+import functools
 import importlib
 import json
 import os
@@ -1933,13 +1934,32 @@ def failed_beside(pc, rows, ctx):
     return None
 
 
+def passed_with(pc, rows, bins, ctx):
+    """Whether a run of PC's own, among its ROWS, has passed with BINS ({name: value} of the bin inputs; those PC
+    has count), and none has failed since: what the ledger says, whether PC could run this time or not."""
+    if failed_beside(pc, rows, ctx) is not None:
+        return False
+    flakes, name = ctx.specs.json(planmod.FLAKES)[0], keys.Cell(pc.cell).name
+    for r in sorted(rows, key=lambda r: (r.get("t") or "", r.get("id", "")), reverse=True):
+        has = (r.get("inputs") or {}).get("bin") or {}
+        if r.get("kind") != "run" or r.get("valid") is not True or not any(n in has for n in bins) \
+                or any(has[n] != x for n, x in bins.items() if n in has):
+            continue
+        if r.get("verdict") == "PASS" and (r.get("key") in pc.keys.values() or copies.committed_ok(r, ctx.head_sha256)):
+            return True
+        if planmod.own_fail(r, name, flakes) and copies.committed_ok(r, ctx.head_sha256):
+            return False
+    return False
+
+
 def derived_rows(plan, run, word, ctx, result=None, rows=None, notes=None):
     """Complete carried rows (bare runs; contract 1.6 rule 4) and class rows (a representative's
     PASS covers its class-pending members, 1.6.2), for MAC_ROOT/ledger/mac.jsonl.
 
     PLAN is the run's final plan (after the runner's re-plans).  No row is derived for a cell
     this run ran or another failed since (failed_beside), for a host whose inputs differ from the judged change or aren't known, or,
-    for carried rows, when a fast gate or a stop-run stopped the family.  A class row needs
+    for carried rows, when a fast gate or a stop-run stopped the family, before the rustic panel has
+    passed (the plan's cell.panel) or before gate:holt has (cell.ungated).  A class row needs
     the representative's decisive row: a valid, committed PASS at its planned key."""
     out = []
     notes = notes if notes is not None else []
@@ -1990,18 +2010,31 @@ def derived_rows(plan, run, word, ctx, result=None, rows=None, notes=None):
         return made
 
     if (word.form == "bare" or word.stale) and not stopped:
-        def panel_passed(pc):
-            r = by_id.get(decisive_id(next((c for c in rcells if c.get("cell") == pc.cell), {})))
-            return r is not None and r.get("verdict") == "PASS" and r.get("valid") is True and r.get("key") in pc.keys.values()
-        # what is carried past a new rustic-bko, by whatever rule, waits for the panel: for each of its
-        # cells that is due, whatever makes it due, and for one that another run has
-        waits = {c for pc in plan.by_status("carried") for c in pc.panel}
-        panel_bad = [pc.cell for pc in plan.cells if (pc.rule == "holt:rustic" or pc.cell in waits) and not panel_passed(pc)
-                     and (pc.status == "due" or pc.status == "not-runnable" and pc.running)]
-        if panel_bad and waits:
-            notes.append(f"no rows for the cells carried past a new rustic-bko: the panel didn't pass ({', '.join(panel_bad[:8])})")
-        for pc in plan.by_status("carried"):
-            if pc.cell in ran or (pc.panel and panel_bad):
+        # What is carried past a new rustic-bko, by whatever rule, waits until each cell of its platform's
+        # panel has passed with that one: by the ledger, so none that is held, left out, lost or stopped vouches
+        # for it, nor one that ran on a host with another rustic-bko.
+        failed = {c.get("cell") for c in rcells if c.get("verdict") in FAILING}
+
+        @functools.lru_cache(None)
+        def passed(cell, bins):
+            pc = plan.cell(cell) or planmod.PlanCell(cell, "holt")
+            return cell not in failed and passed_with(pc, by_cell.get(cell) or (), dict(bins), ctx)
+
+        def owes(pc):
+            bins = tuple(sorted((n, x) for g, n, x in pc.change or () if g == "bin" and n.split("#")[0].endswith("rustic-bko")))
+            return [c for c in pc.panel if not passed(c, bins)]
+        carried = [pc for pc in plan.by_status("carried") if pc.cell not in ran]
+        waits = {pc.cell: owes(pc) for pc in carried}
+        if any(waits.values()):
+            says = [c + (" not-runnable" if getattr(plan.cell(c), "status", None) == "not-runnable" else "")
+                    for c in sorted({c for w in waits.values() for c in w})]
+            notes.append(f"no rows for {sum(1 for w in waits.values() if w)} cells carried past a new rustic-bko: "
+                         f"the panel didn't pass ({', '.join(says[:8])})")
+        ungated = [pc.cell for pc in carried if pc.ungated]
+        if ungated:
+            notes.append(f"no rows for {len(ungated)} cells carried by their golden plans: gate:holt hasn't passed at this bko-holt")
+        for pc in carried:
+            if waits[pc.cell] or pc.ungated:
                 continue
             emit(pc, "carried", lambda P, pc=pc: dict(
                 rule=pc.rule or "carry", reasons=list(pc.reasons)[:20], needs=dict((P or {}).get("needs") or {}),
@@ -2489,7 +2522,7 @@ def adopt_inputs(saved, fresh):
             continue
         pc.res, pc.inp, pc.change = f.res, getattr(f, "inp", {}), getattr(f, "change", None)
         pc.fp_carry = getattr(f, "fp_carry", False)     # (not serialized: its derived row takes the new guest soft inputs)
-        pc.panel = list(f.panel)                        # (nor is this: its derived row waits for the rustic panel)
+        pc.panel, pc.ungated = list(f.panel), f.ungated     # (nor are these: what its derived row waits for)
         pc.last_pass = pc.last_pass or f.last_pass
     return saved
 

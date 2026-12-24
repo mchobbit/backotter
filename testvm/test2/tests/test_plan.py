@@ -582,7 +582,7 @@ class Classes(WorldCase):
             return [r for r in out if r["kind"] == "carried"], notes
 
         got, notes = derive(rows)
-        self.assertEqual(got, [])
+        self.assertEqual([r["cell"] for r in got if "holt:omarchy" in p.cell(r["cell"]).panel], [])
         self.assertTrue(any("the panel didn't pass (holt:omarchy)" in n for n in notes), notes)
         rows["holt:omarchy"] = w.row(om, next(iter(om.res)), plan_=p)
         got, _ = derive(rows)

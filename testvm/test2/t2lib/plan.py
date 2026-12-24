@@ -331,6 +331,7 @@ class PlanCell:
                                        # hosts' images differ: Planner.judge_rescue)
         self.fp_carry = False          # its guest change is only the fingerprint's transition (not serialized)
         self.panel = []                # carried past a new rustic-bko: the panel's cells its row waits for (not serialized)
+        self.ungated = False           # carried by its golden plan, and gate:holt hasn't passed at this bko-holt: no row (the same)
 
     @property
     def key(self):
@@ -557,6 +558,7 @@ class Planner:
         self._changed = {}
         self._wt = {}
         self._gate_holt = None
+        self._gate_holt_ok = False
         self._binrows = None
         self._holt_codes = {}
         self._tree_holt_code = None
@@ -2802,6 +2804,7 @@ class Planner:
             rule = min((r for r, _ in carried), key=lambda r: order.index(r) if r in order else 9)
             pc.status, pc.rule, pc.via = "carried", rule, P.get("id")
             pc.reasons += [w for _, w in carried]
+            pc.ungated = any(r == "carry:plan-diff" for r, _ in carried) and not self.gate_holt_passed()
             return
         pc.status = "soft-stale"
         pc.reasons.append(f"changed ({'+'.join(g for g in HARD if g in G)}); no rule selects it")
@@ -3011,11 +3014,17 @@ class Planner:
                         ks.add(res.key)
             finally:
                 self.opts, self.fam = saved
-            rows = sorted((r for r in self.rows_by_cell.get("gate:holt", ()) if r.get("key") in ks
-                           and self.valid(r)[0] and (r.get("extra") or {}).get("plan_diff") is not None),
+            rows = sorted((r for r in self.rows_by_cell.get("gate:holt", ()) if r.get("key") in ks and self.valid(r)[0]),
                           key=lambda r: (row_t(r), r.get("id", "")), reverse=True)
-            self._gate_holt = rows[0] if rows else False
+            self._gate_holt = next((r for r in rows if (r.get("extra") or {}).get("plan_diff") is not None), False)
+            self._gate_holt_ok = pass_like(next((r for r in rows if r.get("verdict") in DECISIVE_VERDICTS), {}))
         return self._gate_holt or None
+
+    def gate_holt_passed(self):
+        """Whether gate:holt's newest result at the current holt tree is a PASS.  A blessed plan change, or a
+        FAIL's plan_diff, says which cells to run; that the others' golden plans are unchanged, only its PASS."""
+        self.gate_holt_row()
+        return self._gate_holt_ok
 
     def holt_rescuer_pass(self, views):
         panels = self.cls["holt"].get("rescuer_panel", {})

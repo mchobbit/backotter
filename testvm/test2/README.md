@@ -220,12 +220,14 @@ for sure counts, and so do the usage texts, by which the stick's scripts and Bac
 choose options.  Beside a change of the program such files decide nothing.  A change only
 to `holt.plan_visible` (commands.rs, commands/tests.rs, scenarios.rs, scenarios/*.rs) runs the
 guests whose golden plan changed, their variants when the diff touches partition,
-assemble or close, and the degraded cells, and carries the rest (`carry:plan-diff`);
+assemble or close, and the degraded cells, and carries the rest (`carry:plan-diff`; their
+rows wait for gate:holt's PASS at this bko-holt);
 before the plan diff is known (no blessed plan change, no gate:holt row at the
 current holt key) all 90 run (`holt:code`), as for any other code change (the stand-in
 for M1's module map).  A new rustic-bko runs that platform's rustic panel and carries
 the rest, beside a change of bko-holt that is carried too; none of their rows is written until
-the panel has passed.  A rescuer change runs its rescuer panel; a guest's new generation
+every guest of that platform's panel has passed with that rustic-bko, by the ledger: one that is
+held, left out or lost vouches for nothing.  A rescuer change runs its rescuer panel; a guest's new generation
 runs it and its variants; a driver change runs that driver's guests; a judge change
 follows `policy.judge_change`.  A `+reformat-TYPE` cell (ht1.sh's `HT_VARIANT=reformat-TYPE`:
 `HT_REFORMAT=/=TYPE`, judged by `judge.py --reformat`) follows a code change as its guest's
@@ -506,7 +508,8 @@ change against the cell's last PASS is the change the plan judged, and none of i
 inputs is pending, img:unknown or missing; so a round not built yet derives nothing.
 A class row needs the representative's decisive row (final_row, else its last row):
 a valid PASS from a committed copy at its planned key.  No carried row is written
-after a failed fast gate or a stop-run.  The run's exit is 1 unless every due cell of
+after a failed fast gate or a stop-run, nor before the rustic panel or gate:holt it
+stands on has passed (HoltTest2, above).  The run's exit is 1 unless every due cell of
 the final plan has a valid PASS or a derived row.
 
 A runner gets `ctx.run`, a `RunState`: `run`, `word`, `family`, `mac_dir`,

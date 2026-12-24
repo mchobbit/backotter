@@ -478,7 +478,8 @@ Where it departs from the plan:
   superblock, the end of the XFS log, a FAT's tables; of LUKS and LVM the
   header and the metadata.  A spare's partitions, left of an older use,
   are passed over with a note, unless they may be in use.  A note says that
-  load doesn't make such a layout (`md_partitions`).
+  load doesn't make such a layout (`md_partitions`), and what it does
+  restore: a backup from one of the disks without the others.
 - An array is written to last of all when its machine stops.  So one with a
   file system that says it was written to later isn't what the machine runs
   on, even where its disks are alike, one copied onto the other since: an
@@ -529,6 +530,29 @@ Where it departs from the plan:
   one half, maybe an old one.  Two that hold the same thing are refused as
   other copies are, but the reason names the array, what doesn't fit and
   which disk was written to last.
+- What to do then is what works whatever doesn't fit: to back up from one
+  disk without the others, each having all of the array.  It names the one
+  written to last, where the file systems tell: by the clock, and else by
+  what a btrfs, or an XFS whose log has no inode, counts.  That is to be
+  checked, as it says only which has more commits.  Else either will do if
+  the machine runs on the array and that last ran on both, and if not it is
+  the one the machine runs on.  Never one that is still being rebuilt.  Two
+  systems of their own are no copies, and the machine runs on one of them.
+  Where the last of one partition is on one disk and that of another on the
+  other, only the running system has all of it.
+- Such a backup is whole, and load restores it.  On real arrays that are
+  refused though nothing is wrong (LUKS, or a difference in what is free)
+  each disk by itself gave every file as the array has it, and load made a
+  plain disk of its dump: the same partitions, UUIDs and file systems, and
+  no array.  The files put back there were the same too.  Of the array's
+  own dump it makes nothing (`md_partitions`).  So the refusal doesn't say
+  any more to start the array, to bring its disks in sync and to try
+  again: on a good one that changes nothing, and where it helps, the
+  backup is one that load doesn't restore.  (Where the disks differ only
+  in what is free, md's `repair` makes them alike and the array opens.  It
+  writes one disk over the other, so it is only for an array that the
+  machine does run on.)  The stick gives `source open` every internal
+  disk: there the other one has to be disconnected.
 - Inactive boot environments (canmount noauto, mountpoint /) are listed in
   `unmounted`, so the caller can say they aren't backed up.
 

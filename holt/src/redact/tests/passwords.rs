@@ -85,6 +85,49 @@ fn a_repositorys_password_where_it_stands() {
     }
 }
 
+/// A password is hidden wherever it is in a long text, which is looked
+/// through a piece at a time: one we know, and one of a URL.
+#[test]
+fn a_password_anywhere_in_a_long_text() {
+    let mut p = Passwords::default();
+    let name = |n: &str| vec![n.to_string()];
+    p.add(name("zelda"), name("hyrule"), "", &name("Tr1f 0rce"), false);
+    for k in 16_320..16_390 {
+        let said = |pw: &str, other: &str| {
+            let said = format!("zelda:{pw}@hyrule/x: https://epona:{other}@castle/x: no");
+            "y".repeat(k) + " é " + &said + &" é".repeat(6_000)
+        };
+        let t = said("Tr1f 0rce", "w1sdom");
+        assert!(p.hide_all(&t) == said("REDACTED", "REDACTED"), "{k}");
+    }
+}
+
+/// The time a text takes grows with its length, not with the square of that
+/// (minutes for a log of 7 MB): as one, or as one line of a JSON document,
+/// it takes no longer than in 16 parts, however fast the machine is.
+#[test]
+fn a_long_text_takes_no_longer_than_its_parts() {
+    let mut p = Passwords::default();
+    let name = |n: &str| vec![n.to_string()];
+    p.add(name("zelda"), name("hyrule"), "", &name("REDACTED"), false);
+    p.add(name("zelda"), name("hyrule"), "", &name("REDACTED"), true);
+    for line in [
+        "at //hyrule/x: no\n",
+        "Get \\\"https://zelda:x@hyrule/x\\\": no\\n",
+        "invalid URL escape \\\"%zz\\\"\\n",
+    ] {
+        let line = "y".repeat(1000) + " " + line;
+        let (whole, part) = (line.repeat(1024), line.repeat(64));
+        let time = |t: &str, n: usize| {
+            let from = std::time::Instant::now();
+            assert!((0..n).all(|_| !p.hide_all(t).is_empty()));
+            from.elapsed()
+        };
+        let longer = || time(&whole, 1) > 3 * time(&part, 16);
+        assert!(!(0..3).all(|_| longer()), "{}", &line[1000..]);
+    }
+}
+
 /// A password among a remote's options, wherever that option is: to the
 /// last of its words, or, if it isn't known, to what its address has after
 /// it.  Nothing else goes.

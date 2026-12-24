@@ -1256,12 +1256,12 @@ fn an_unmounted_disk_has_the_mount_points_below_it() {
     let second = || fstab_line(0x77, "/srv/data/a'b");
     let dirs = |lines: String, mounts: &[(char, &'static str, &'static str)]| {
         let b = plan_of(&t, &(lines, mounts));
-        let is_it = |c: &&Cmd| c.argv.get(2).is_some_and(|s| s.contains("/bare; "));
+        let is_it = |c: &&Cmd| c.argv.get(2).is_some_and(|s| s.contains("/bare "));
         let all = b.stage(Stage::Mount).iter().filter(is_it);
         let labels = b.stage(Stage::Boot).iter().filter(|c| {
-            c.argv.iter().any(|a| {
-                a.contains(" \"$r\"/srv || exit 1; setfiles ") && !a.contains("--bind /srv ")
-            })
+            c.argv
+                .iter()
+                .any(|a| a.contains(" \"$r\"/srv; then ") && !a.contains("--bind /srv "))
         });
         let labels = labels.count();
         let all: Vec<Vec<String>> = all.map(|c| c.argv.clone()).collect();
@@ -1271,30 +1271,6 @@ fn an_unmounted_disk_has_the_mount_points_below_it() {
     let l = [('l', "/", "/srv/data/a'b")];
     let its = dirs(fstab_line(0x66, "/srv") + &second(), &l);
     assert_eq!(its.len(), 1, "{its:?}");
-    // The step, by a mount that only says so.
-    let run = t.root().join("run-bare");
-    let tools = [
-        ("mount", "echo mount $*".to_string()),
-        ("umount", "echo umount".into()),
-    ];
-    let bin = crate::load::commands::tests::fakes(t.root(), &tools);
-    let path = format!("{bin}:{}", std::env::var("PATH").unwrap());
-    let run_dir = run.to_str().unwrap();
-    let args = its[0][1..].iter();
-    let args = args.map(|a| a.replace(crate::load::RUN_DIR, run_dir));
-    let out = std::process::Command::new("sh")
-        .args(args)
-        .env("PATH", path)
-        .output();
-    let out = out.unwrap();
-    let said = String::from_utf8(out.stdout).unwrap();
-    let here = run.join("bare").display().to_string();
-    assert!(
-        out.status.success() && said.starts_with("mount -o defaults /dev/"),
-        "{said}"
-    );
-    assert!(said.ends_with(&format!(" {here}\numount\n")), "{said}");
-    assert!(run.join("bare/data/a'b").is_dir());
     // Its subvolume, of a btrfs.
     let its = dirs(subvol_line("/@a", "/srv") + &second(), &l);
     assert!(
@@ -1310,6 +1286,169 @@ fn an_unmounted_disk_has_the_mount_points_below_it() {
     assert!(dirs(fstab_line(0x66, "/srv") + &second(), &both).is_empty());
     let there = [('k', "/", "/mnt/y"), l[0]];
     assert!(dirs(fstab_line(0x66, "/srv") + &second(), &there).is_empty());
+}
+
+/// The dump of T with fstab's /srv, an ext4 or an XFS with an external log, that
+/// wasn't mounted, but a disk below it.
+fn with_a_bare_disk(t: &Tree, is_xfs: bool) -> Value {
+    let lines = fstab_line(0x66, "/srv") + &fstab_line(0x77, "/srv/data/a'b");
+    let mut v = dump_with(t, &(lines, &[('l', "/", "/srv/data/a'b")]));
+    if !is_xfs {
+        return v;
+    }
+    let Some(Value::Arr(disks)) = v.at_mut(&["storage", "disks"]) else {
+        panic!("no disks");
+    };
+    let disk = disks.iter_mut().find(|d| d.get_str("name") == Some("sdk"));
+    let Some(Value::Arr(parts)) = disk.unwrap().at_mut(&["partitions"]) else {
+        panic!("no partitions");
+    };
+    let content = parts[0].get("content").unwrap();
+    let uuid = content.get_str("uuid").unwrap().to_string();
+    let xfs = format!(
+        r#"{{"type": "xfs", "usage": "filesystem", "uuid": "{uuid}", "block_size": 4096, "sector_size": 512}}"#
+    );
+    parts[0].put("content", crate::json::parse(&xfs).unwrap());
+    let log = format!(r#"[{{"filesystem_uuid": "{uuid}", "log_device": "sdm1"}}]"#);
+    let Some(storage) = v.at_mut(&["storage"]) else {
+        panic!("no storage");
+    };
+    storage.put("xfs_external_logs", crate::json::parse(&log).unwrap());
+    v
+}
+
+/// The step that makes the directories on such a disk: only where load made that
+/// anew in this session; with an XFS's log; and what fails is said, no more.
+#[test]
+fn an_unmounted_disk_is_changed_only_if_load_made_it() {
+    let t = machine();
+    for is_xfs in [false, true] {
+        let v = with_a_bare_disk(&t, is_xfs);
+        let b = planned(&v);
+        let is_it = |c: &&Cmd| c.argv.get(2).is_some_and(|s| s.contains("/bare "));
+        let step = b.stage(Stage::Mount).iter().find(is_it).unwrap();
+        assert!(step.warns);
+        let run = t.root().join(format!("run-bare-{is_xfs}"));
+        let ask = |mount: &str, umount: &str| {
+            let tools = [
+                ("mount", format!("echo mount $*\n{mount}")),
+                ("umount", format!("echo umount $*\n{umount}")),
+            ];
+            let bin = crate::load::commands::tests::fakes(t.root(), &tools);
+            let args = step.argv[1..].iter();
+            let args = args.map(|a| a.replace(crate::load::RUN_DIR, run.to_str().unwrap()));
+            let mut sh = std::process::Command::new("sh");
+            let path = format!("{bin}:{}", std::env::var("PATH").unwrap());
+            let out = sh.args(args).env("PATH", path).output().unwrap();
+            assert!(out.status.success(), "{out:?}");
+            let text = |b| String::from_utf8(b).unwrap();
+            (text(out.stdout), text(out.stderr))
+        };
+        let dir = run.join("bare/data/a'b");
+        // The record is of the partition stage's; another backup's isn't its.
+        let head = |disk: &str| {
+            let layout = crate::load::layout::Layout::from_json(v.clone()).unwrap();
+            crate::load::target::record_head(&layout, disk)
+        };
+        let target = step.argv.iter().position(|a| *a == head("sdk")).unwrap();
+        let record = run.join("partitioned").join(&step.argv[target - 1]);
+        std::fs::create_dir_all(record.parent().unwrap()).unwrap();
+        for text in [
+            None,
+            Some(head("sdl")),
+            Some(head("sdk").replacen("layout ", "layout x", 1)),
+        ] {
+            if let Some(text) = text {
+                std::fs::write(&record, text + "\ntarget x\n").unwrap();
+            }
+            let (out, err) = ask("", "");
+            assert!(out.is_empty() && !dir.exists(), "{out}");
+            let says = "bko-holt: warning: fstab's /srv (/dev/";
+            assert!(
+                err.starts_with(says) && err.contains(") is left as it is, "),
+                "{err}"
+            );
+            assert!(
+                err.contains(" the directories for /srv/data/a'b, "),
+                "{err}"
+            );
+        }
+        std::fs::write(&record, head("sdk") + "\ntarget x\n").unwrap();
+        // What fails is a warning.
+        for (mount, umount) in [("exit 32", ""), ("", "[ $1 = -l ]")] {
+            let (_, err) = ask(mount, umount);
+            let says = "bko-holt: warning: couldn't make the directories for /srv/data/a'b on fstab's /srv (";
+            assert!(err.starts_with(says) && err.lines().count() == 1, "{err}");
+            assert_eq!(dir.exists(), mount.is_empty());
+        }
+        std::fs::remove_dir_all(run.join("bare")).unwrap();
+        let (out, err) = ask("", "");
+        let options = if is_xfs {
+            "logdev=/dev/"
+        } else {
+            "defaults /dev/"
+        };
+        assert!(out.starts_with(&format!("mount -o {options}")), "{out}");
+        assert!(err.is_empty() && dir.is_dir(), "{err}");
+        let labels = b.stage(Stage::Boot).iter().flat_map(|c| &c.argv);
+        let mut labels = labels.filter(|a| a.contains(" \"$r\"/srv; then "));
+        let labels = labels.next().unwrap();
+        assert_eq!(labels.contains(" -o logdev=/dev/"), is_xfs, "{labels}");
+    }
+}
+
+/// The boot stage gives such a disk's directories their labels: not where it has
+/// anything else, or load didn't make it.
+#[test]
+fn only_directories_get_labels() {
+    let t = machine();
+    let b = planned(&with_a_bare_disk(&t, false));
+    let all = b.stage(Stage::Boot).iter().flat_map(|c| &c.argv);
+    let mut all = all.filter(|a| a.contains(" \"$r\"/srv; then "));
+    let script = all.next().unwrap();
+    let from = script.rfind("; if [").unwrap();
+    let script = &script[from + 2..];
+    let run = t.root().join("run-labels");
+    let script = script.replace(crate::load::RUN_DIR, run.to_str().unwrap());
+    let at = run.join("mount-points/srv");
+    std::fs::create_dir_all(at.join("lost+found")).unwrap();
+    std::fs::create_dir_all(at.join("data/a'b")).unwrap();
+    let ask = |mount: &str| {
+        let say = |x: &str| format!("echo {x} $*");
+        let tools = [
+            ("mount", mount.to_string()),
+            ("umount", "exit 0".into()),
+            ("setfiles", say("labels")),
+        ];
+        let bin = crate::load::commands::tests::fakes(t.root(), &tools);
+        let path = format!("{bin}:{}", std::env::var("PATH").unwrap());
+        let script = format!(
+            "f=/contexts r={}\n{script}",
+            run.join("mount-points").display()
+        );
+        let out = std::process::Command::new("sh")
+            .args(["-c", &script])
+            .env("PATH", path)
+            .output();
+        let out = out.unwrap();
+        assert!(out.status.success(), "{out:?}");
+        String::from_utf8(out.stdout).unwrap()
+    };
+    assert_eq!(ask(""), "", "load didn't make it");
+    let i = script.find("/partitioned/").unwrap() + "/partitioned/".len();
+    let target = script[i..].split(')').next().unwrap();
+    let layout = crate::load::layout::Layout::from_json(with_a_bare_disk(&t, false)).unwrap();
+    let head = crate::load::target::record_head(&layout, "sdk");
+    std::fs::create_dir_all(run.join("partitioned")).unwrap();
+    std::fs::write(run.join("partitioned").join(target), head + "\ntarget x\n").unwrap();
+    let its = format!(
+        "labels -r {0} /contexts {0}/srv\n",
+        run.join("mount-points").display()
+    );
+    assert_eq!(ask(""), its);
+    assert_eq!(ask("exit 32"), "", "it can't be mounted");
+    std::fs::write(at.join("lost+found/#12"), "").unwrap();
+    assert_eq!(ask(""), "", "it has a file");
 }
 
 /// A layout: fstab's lines after the root's, and what was mounted, one after the

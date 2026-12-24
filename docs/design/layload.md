@@ -490,7 +490,10 @@ cover (audit cmds2-1, cmds2-7; load/unlisted.rs):
   mounted there, or it would get those files, over its own of the same
   names, and the one below would lose them.  It gets its files where it was
   read, if it was, and a Note says so, and that the restored system mounts it
-  there again over those below.  Mounted all the same:
+  there again over those below.  One that comes back empty is mounted aside for
+  a moment, to make the directories that fstab mounts others on: only if the
+  partition stage's record says that load made its disk anew in this session,
+  and what fails there is a warning.  Mounted all the same:
   - a `noauto` line at /boot, below it, at /efi or of an ESP, since the boot
     stage writes there, with a Note that the backup has none of their files;
   - a line without `noauto` there, and at another place that the boot stage

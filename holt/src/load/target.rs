@@ -1409,6 +1409,13 @@ fn identity_on(fam: Option<crate::other::Family>, sys: &Sys, t: &TargetDisk) -> 
     (attr("serial"), attr("wwid"))
 }
 
+/// The first two lines of what a partition stage of LAYOUT records of any target
+/// it put source disk DISK on (`table_record_text`).
+pub(crate) fn record_head(layout: &Layout, disk: &str) -> String {
+    let generated = layout.str_at(&["generated"]).unwrap_or("-");
+    format!("layout {} {generated}\nsource {disk}", layout.hostname())
+}
+
 /// The record of D on T, T's size being SIZE (`kernel_size`) and its
 /// kernel identity (SERIAL, WWID).
 fn record_text(

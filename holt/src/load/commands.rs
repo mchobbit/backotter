@@ -13196,10 +13196,11 @@ impl Builder<'_> {
                 .collect();
             script.push_str(&format!("; mkdir -p {at} && mount --bind {} {at} || exit 1; setfiles -r \"$r\" \"$f\" {}; s=$?; umount {at}; [ $s = 0 ] || exit $s", shell_quote(p), paths.join(" ")));
         }
-        // (Those have nothing else on them.)
+        // Those have nothing on them but directories, or are left as they are.  (One
+        // that can't be mounted: the mount stage has said so.)
         for d in bare {
             let at = format!("\"$r\"{}", shell_quote(&d.at));
-            script.push_str(&format!("; mkdir -p {at} && mount {} {at} || exit 1; setfiles -r \"$r\" \"$f\" {at}; s=$?; umount {at}; [ $s = 0 ] || exit $s", d.source()));
+            script.push_str(&format!("; if {} && mkdir -p {at} && mount {} {at}; then s=0; [ -n \"$({{ find {at} ! -type d || echo x; }} | head -n 1)\" ] || {{ setfiles -r \"$r\" \"$f\" {at}; s=$?; }}; umount {at}; [ $s = 0 ] || exit $s; fi", d.is_made(), d.source()));
         }
         Some(Cmd::new(&["chroot", &self.opts.target, "sh", "-c", &script]).why("SELinux labels for the mount points load made, which the mounts hide from the restore"))
     }

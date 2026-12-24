@@ -58,8 +58,9 @@ older than that line is judged conservatively: it fits now only when its
 free room holds the reserve and nobody is in line there (that cmp-run.sh
 serves its line strictly in order), and its note says to sync testvm/ there.  A host with the fleet or store-mirror role (Chopin) is
 ranked as if its load were LOAD_PENALTY higher: it holds the fleet, talks to
-Bigfoot and the store, every session reaches for it by habit, and its cooler
-is the weakest of the four.  A host that answers but whose cmp-run.sh is too
+Bigfoot and the store, and every session reaches for it by habit.  (Not for its
+heat: at the same load Cinqcent has run hotter since 2026-11-24.)  A host that
+answers but whose cmp-run.sh is too
 old to know --free (the probe looks for the option in the script before it
 asks, since an old one would take --free for a queue TAG and make the
 ledger's files) has no free room to rank by: it keeps its place as a
@@ -466,8 +467,8 @@ def note_of(p):
 def load_per_core(probe, row):
     """A host's load a core, by which equally roomy hosts are ranked: its 1-minute
     loadavg over its cores, and LOAD_PENALTY more load on the shared host (SHARED_ROLES:
-    Chopin holds the fleet, the store mirror and the Bigfoot link, every session reaches
-    for it first, and its cooler is the weakest), so an idle small host wins a tie."""
+    Chopin holds the fleet, the store mirror and the Bigfoot link, and every session
+    reaches for it first), so an idle small host wins a tie."""
     load = probe.get("load")
     cores = probe.get("nproc") or 1
     if load is None:

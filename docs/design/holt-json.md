@@ -2952,7 +2952,18 @@ not the content.  Now:
     decision, 2026-12-24) or an md 1.1 one there, in a sector with no 0x55AA
     at its end, is none);
   - an MBR has any entry but 0xee ones;
-  - nothing bko-holt recognises is on the disk.
+  - nothing bko-holt recognises is on the disk;
+  - what is on it is something load can't make (`commands.rs` `makes`, which
+    asks the plan's own list: ISO 9660, erofs, a dm-verity hash tree, bcache,
+    encrypted or multi-device bcachefs, a JFS with an external log, NTFS and
+    exFAT, another system's filesystems; 2026-12-24).  As a disk with no
+    table it would have load refuse the whole layout (`unsupported`), which
+    no option answers.  With the table, a disk in no use comes back with an
+    empty GPT, of which dump warns, or, under a protective MBR alone, is
+    refused, marked, and `--leave-out-disk` leaves it out; one that is mounted
+    is refused, and marked.  (Not each disk of a bcachefs on several that is
+    in use, whose mount names no one of them: `content` has it, and the
+    refusal is marked too.)
 - **A FAT on the disk itself** (`mkfs.vfat -I`, with its partition entry from
   sector 0 or none): `partition_table` and `partitions` stay as they were, and
   `partition_table` gets `whole_disk` (`true`; absent otherwise) and `entries`

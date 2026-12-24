@@ -210,13 +210,14 @@ pub(crate) fn newer(v: &Value) -> &'static str {
 }
 
 /// Whether a dump made now may have what is on D, whose table load can't
-/// make (`why`): its content, or the code of an MBR alone
-/// (`crate::wholedisk`, `code_only`).
+/// make (`why`): its content, where load can make that, or the code of an
+/// MBR alone (`crate::wholedisk`: `content`, `code_only`).
 fn newer_may(d: &Value) -> bool {
-    let on = d.at(&["content", "type"]).and_then(Value::as_str);
+    let on = d.get("content").filter(|c| !c.is_null());
     let code = d.at(&["boot_code", "kind"]).and_then(Value::as_str);
     let named = matches!(code, Some("unknown" | "windows" | "syslinux"));
-    on != Some("iso9660") && (named || on.is_some() && code.is_none_or(|k| k == "none"))
+    on.is_none_or(super::commands::makes)
+        && (named || on.is_some() && code.is_none_or(|k| k == "none"))
 }
 
 /// A PV that is on no device of the dump.

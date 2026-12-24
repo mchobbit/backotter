@@ -2174,14 +2174,18 @@ fn warn_unshown(sys: &Sys, ctx: &Ctx<'_>) -> Vec<String> {
             };
             let mut too = String::new();
             if !d.beside.is_empty() {
-                let of_running = src.as_ref().and_then(|s| {
-                    let on = crate::wholedisk::signatures(s);
-                    crate::wholedisk::of_running(sys, ctx.devs, d, &on)
-                });
+                let on = src.as_ref().map(|s| crate::wholedisk::signatures(s));
+                let on = on.unwrap_or_default();
+                let of_running = crate::wholedisk::of_running(sys, ctx.devs, d, &on);
+                let then = if crate::wholedisk::makes_any(&on) {
+                    "if that is what is wanted, and not the partitions, dump again with it in use (mounted, opened, or its array started)"
+                } else {
+                    CANT_MAKE
+                };
                 too = format!(
                     ". {} is on {name} itself too, in use by nothing here, and isn't in this dump either: {}",
                     d.beside.join(" and "),
-                    of_running.as_deref().unwrap_or("if that is what is wanted, and not the partitions, dump again with it in use (mounted, opened, or its array started)")
+                    of_running.as_deref().unwrap_or(then)
                 );
                 both.push(name.clone());
             }
@@ -2190,6 +2194,10 @@ fn warn_unshown(sys: &Sys, ctx: &Ctx<'_>) -> Vec<String> {
     }
     both
 }
+
+/// What to do about what a disk holds itself where load can't make it: with
+/// the table gone the dump would have it, and load would refuse the layout.
+const CANT_MAKE: &str = "bko-holt load can't make that again: if anything on it is wanted, copy it to a filesystem that load makes";
 
 /// A warning for each disk that holds something as a whole under a GPT with
 /// no partition, an older one's remains most likely: OUT, the report, has
@@ -2254,10 +2262,17 @@ fn warn_over_gpt(sys: &Sys, ctx: &Ctx<'_>, out: &Value, said: &[String]) {
                 Ok(None) => "not mounted".to_string(),
             }
         };
+        let then = if crate::wholedisk::makes_any(&found) {
+            format!(
+                "if that is wanted, {}",
+                crate::load::unmakeable::clear_table(name)
+            )
+        } else {
+            CANT_MAKE.to_string()
+        };
         sys.warn(format!(
-            "{name}: {} is on the {thing} itself ({used}), over a GPT with no partition here, an older one's remains most likely: this dump has only that table, so a restore can't bring back what is on the {thing} as it is; if that is wanted, {}, and dump again",
-            on.join(" and "),
-            crate::load::unmakeable::clear_table(name)
+            "{name}: {} is on the {thing} itself ({used}), over a GPT with no partition here, an older one's remains most likely: this dump has only that table, so a restore can't bring back what is on the {thing} as it is; {then}, and dump again",
+            on.join(" and ")
         ));
     }
 }

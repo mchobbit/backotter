@@ -3,7 +3,7 @@
 //! of an older dump of one: wholedisk.rs.
 
 use super::audit_probe::{ext4, machine, planned};
-use super::{run, warning_texts};
+use super::{refusals, run, warning_texts};
 use crate::bytes::MemSource;
 use crate::json::Value;
 use crate::load::codes::ProblemCode;
@@ -607,6 +607,14 @@ fn an_automount_of_a_filesystem_on_two_disks() {
             }
             let w = warning_texts(&v);
             assert!(!w.iter().any(|w| w.contains("GPT")), "{what}: {w:?}");
+            // Load can't make a bcachefs on two devices: refused, and marked.
+            // (With the tables, nothing would name its disks as in use.)
+            for n in ["sdb: bcachefs on more", "sdc: bcachefs on more"] {
+                let of = usize::from(kind == "bcachefs");
+                assert_eq!(refusals_of(&v, n), of, "{what}");
+                let p = planned(&v).problems;
+                assert_eq!(p.iter().filter(|p| p.starts_with(n)).count(), of, "{what}");
+            }
         }
     }
     // Not of a copy of the one named (one device ID), nor of another btrfs,
@@ -1442,6 +1450,183 @@ fn a_table_that_may_be_in_use_stays() {
     }
     .dump();
     itself(&v, "btrfs");
+}
+
+/// Contents that load can't make, each with a mount's type (none: nothing
+/// mounts it) and the word load's problem has for it.
+fn unmade() -> Vec<(&'static str, Vec<u8>, &'static str, &'static str)> {
+    let mut iso = vec![0u8; 40 << 10];
+    iso[32768..32775].copy_from_slice(b"\x01CD001\x01");
+    iso[34816..34823].copy_from_slice(b"\xffCD001\x01");
+    let mut encrypted = bcachefs::sample::image("c", 0);
+    encrypted[4096 + 153] |= 4;
+    let mut log = misc::sample::jfs(1, "j");
+    log[0x8000 + 36..0x8000 + 40].fill(0);
+    log[0x8000 + 64] = 1;
+    vec![
+        (
+            "erofs",
+            misc::sample::erofs(2048, 12, "e"),
+            "erofs",
+            "erofs",
+        ),
+        ("iso9660", iso, "iso9660", "iso9660"),
+        (
+            "bcache",
+            bcachefs::sample::bcache(1)[..8192].to_vec(),
+            "",
+            "bcache",
+        ),
+        (
+            "DM_verity_hash",
+            misc::sample::verity_hash(),
+            "",
+            "DM_verity_hash",
+        ),
+        ("bcachefs", encrypted, "bcachefs", "encrypted bcachefs"),
+        ("jfs", log, "jfs", "JFS with an external log"),
+    ]
+}
+
+/// FS over the start of an older GPT with PARTS partitions, and what FS has
+/// further on where that GPT has nothing.
+fn all_over(fs: &[u8], parts: usize) -> Vec<u8> {
+    let mut img = over(&fs[..fs.len().min(34 * 512)], parts);
+    for (to, from) in img.iter_mut().zip(fs).skip(34 * 512) {
+        *to |= from;
+    }
+    img
+}
+
+/// What load can't make isn't taken for a disk's content over what is left of
+/// a table: load would refuse the whole layout for it, and leave out no disk
+/// that has no table.  In no use, the disk comes back with an empty table and
+/// dump warns, or, under a protective MBR alone, is refused, marked, and can
+/// be left out; in use, it is refused, and marked.  All as before
+/// `wholedisk`.
+#[test]
+fn what_load_cant_make_keeps_the_table() {
+    for (kind, fs, fstype, problem) in unmade() {
+        // Load's own test, on a disk with no table.
+        let bare = planned(
+            &m(&{
+                let mut img = vec![0u8; SIZE];
+                img[..fs.len()].copy_from_slice(&fs);
+                img
+            })
+            .dump(),
+        );
+        assert!(
+            bare.problems.len() == 1 && bare.problems[0].contains(problem),
+            "{kind}: {:?}",
+            bare.problems
+        );
+        for parts in [0, 1] {
+            let img = all_over(&fs, parts);
+            let mach = m(&img);
+            let (v, before) = (mach.dump(), mach.before());
+            assert_eq!(silent(&v), silent(&before), "{kind}, {parts}");
+            assert!(v.get("restore_refused").is_none(), "{kind}, {parts}");
+            let b = planned(&v);
+            assert_eq!(b.problems, [""; 0], "{kind}, {parts}");
+            let p = on(&b, Stage::Partition, "/dev/sdr");
+            assert!(p.iter().any(|c| c.contains("sfdisk")), "{kind}: {p:?}");
+            assert_eq!(on(&b, Stage::Format, "/dev/sdr"), [""; 0], "{kind}");
+            let w = warning_texts(&v);
+            let w = of(&w, "sdb");
+            assert_eq!(w.len(), 1, "{kind}, {parts}: {w:?}");
+            let said = if parts == 0 {
+                format!(
+                    "sdb: {kind} is on the disk itself (not mounted), over a GPT with no partition here"
+                )
+            } else {
+                format!(
+                    "nothing on them is backed up, and a restore would make sdb without them; if anything on it is still wanted, repair the table, and dump again. {kind} is on sdb itself too"
+                )
+            };
+            assert!(w[0].contains(&said), "{kind}, {parts}: {w:?}");
+            // With the table gone, or the disk in use, load would refuse it.
+            assert!(
+                w[0].contains("bko-holt load can't make that again")
+                    && !w[0].contains("wipefs")
+                    && !w[0].contains("with it in use"),
+                "{kind}, {parts}: {w:?}"
+            );
+        }
+        // Under the protective MBR that a GPT left (verity's superblock is in
+        // that sector).
+        if kind != "DM_verity_hash" {
+            let v = m(&lost(512, &fs)).dump();
+            assert_eq!(text(&v), text(&m(&lost(512, &fs)).before()), "{kind}");
+            let table = "sdb: its table in the dump is an MBR with no partition";
+            assert_eq!(refusals_of(&v, table), 1, "{kind}");
+            let b = planned(&v);
+            assert!(b.problems[0].starts_with(table), "{:?}", b.problems);
+            let l = Layout::from_json(v).unwrap();
+            let left = l.leave_out_disks(&["sdb".to_string()]);
+            assert_eq!(left.problems, [""; 0], "{kind}");
+            assert_eq!(planned(&left.layout.v).problems, [""; 0], "{kind}");
+        }
+        // Mounted: refused, and marked.
+        if fstype.is_empty() {
+            continue;
+        }
+        let mounts = format!("23 22 8:16 / /srv rw - {fstype} /dev/sdb rw\n");
+        for img in [all_over(&fs, 0), all_over(&fs, 1), lost(512, &fs)] {
+            let mach = M {
+                mounts: &mounts,
+                ..m(&img)
+            };
+            let v = mach.dump();
+            assert_eq!(text(&v), text(&mach.before()), "{kind}");
+            assert_eq!(refusals_of(&v, "sdb: "), 1, "{kind}");
+            assert!(!planned(&v).problems.is_empty(), "{kind}");
+        }
+    }
+    // An older dump of such a disk isn't said to lack anything.
+    let fs = misc::sample::erofs(2048, 12, "e");
+    let old = m(&lost(512, &fs)).before();
+    assert!(!planned(&old).problems[0].contains(NEWER));
+    let old = m(&lost(512, &ext4(0x33, "data"))).before();
+    assert!(planned(&old).problems[0].ends_with(NEWER));
+}
+
+/// A mounted bcachefs on two whole disks, over older GPTs: the mount names
+/// them both.  Refused for each, and marked.
+#[test]
+fn a_mounted_bcachefs_on_two_disks_is_refused() {
+    let disk = |id: u8| {
+        let mut img = over(&bcachefs::sample::image("c", 0), 1);
+        (img[4096 + 123], img[4096 + 122]) = (2, id);
+        img
+    };
+    let t = machine(
+        "wholeitself-bcachefs",
+        "UUID=80818283-8485-8687-8889-8a8b8c8d8e8f /srv bcachefs defaults 0 0\n",
+        "23 22 0:55 / /srv rw - bcachefs /dev/sdb:/dev/sdc rw\n",
+    );
+    t.disk("sdb", "8:16", &disk(0), 512)
+        .disk("sdc", "8:32", &disk(1), 512);
+    for (n, d) in [("dev-0", "sdb"), ("dev-1", "sdc")] {
+        t.symlink(
+            &format!("/sys/fs/bcachefs/80818283-8485-8687-8889-8a8b8c8d8e8f/{n}/block"),
+            &format!("../../../../block/{d}"),
+        );
+    }
+    let v = run(&t, true, FakeRunner::default());
+    let p = planned(&v).problems;
+    for n in ["sdb", "sdc"] {
+        let said =
+            format!("{n}: bcachefs on more than one device isn't one bko-holt load can make");
+        assert_eq!(refusals_of(&v, &said), 1, "{n}: {:?}", refusals(&v));
+        assert_eq!(p.iter().filter(|p| **p == said).count(), 1, "{n}: {p:?}");
+    }
+}
+
+/// How many of the dump V's marks of what load refuses start with SAID.
+fn refusals_of(v: &Value, said: &str) -> usize {
+    let r = refusals(v);
+    r.iter().filter(|r| r.0.starts_with(said)).count()
 }
 
 /// On a disk in no use, the partitions that a GPT's backup copy lists give

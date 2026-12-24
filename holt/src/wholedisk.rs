@@ -11,6 +11,9 @@
 //! (load/unmakeable.rs, load/unrecognised.rs).  So does one whose copy at the
 //! disk's end lists partitions, on a disk in no use, unless what is there is
 //! newer than it (`newer_than_gpt`): dump says that it has neither (`beside`).
+//! And so does one over or under what load can't make (`commands::makes`): a
+//! disk in no use then comes back with an empty table, as it did before this
+//! module, or can be left out, and one in use is refused as before.
 //!
 //! A FAT's first sector is an MBR to whoever reads it as one, and
 //! `mkfs.vfat -I` puts an entry in it for a partition from sector 0.  Such a
@@ -316,7 +319,27 @@ fn content(sys: &Sys, devs: &[Dev], d: &Dev, src: &dyn ByteSource) -> Option<(Ve
             found.insert(0, c);
         }
     }
-    (!found.is_empty()).then_some((found, used.is_empty()))
+    // What load can't make (ISO 9660, erofs, encrypted bcachefs, ...) would
+    // have it refuse the whole layout, with no option for a disk that has no
+    // table: the table stays, and with it what can be done about that.
+    // But not of a bcachefs on several devices that is in use: its mount
+    // names them all, so nothing in a dump with the tables would say that any
+    // was mounted (`unrecognised::named`), and load would leave it out.
+    let first = found.first()?;
+    let several = !used.is_empty()
+        && MULTI.contains(&first.kind.as_str())
+        && first.to_json().get("nr_devices").and_then(Value::as_u64) > Some(1);
+    (makes(first) || several).then_some((found, used.is_empty()))
+}
+
+/// Whether load can make the content C again.
+fn makes(c: &Content) -> bool {
+    crate::load::commands::makes(&c.to_json())
+}
+
+/// Whether load can make one of FOUND again, what a disk holds itself.
+pub(crate) fn makes_any(found: &[Content]) -> bool {
+    found.iter().any(makes)
 }
 
 /// The types of what the disk D of DEVS, which SRC reads and whose table
@@ -583,7 +606,15 @@ pub(crate) fn settle(sys: &Sys, devs: &mut [Dev]) {
         };
         match &found {
             Some((found, true)) => warn_idle(sys, devs, d, listed(d, &src), found),
-            Some(_) => {}
+            Some((found, false)) => {
+                let on = found.first().map(Content::to_json);
+                if let Some(why) = on.and_then(|c| crate::load::commands::cant_make(&name, &c)) {
+                    sys.warn_refused(
+                        format!("{why}, and it refuses this layout; move what is on it to a filesystem that load makes, then dump and back up again"),
+                        None,
+                    );
+                }
+            }
             // Its table stays, and the dump has that alone (or an MBR's disk's
             // member too, which makes no array either).
             // (A pool's: `warn_over_gpt`'s to say.)

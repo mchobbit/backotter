@@ -8134,6 +8134,123 @@ pub(crate) const MADE_BY_ASSEMBLE: [&str; 6] = [
     "geli",
 ];
 
+/// What format makes a content with (`maker`), and what of it.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum Maker {
+    Ext,
+    Xfs,
+    Btrfs,
+    Fat,
+    F2fs,
+    Bcachefs,
+    Nilfs2,
+    Jfs,
+    Swap,
+    Redoxfs,
+    Befs,
+    Hammer2,
+    Ufs,
+    /// Not made, and not refused: a note says that it is left empty.
+    LeftEmpty,
+}
+
+/// What format makes the content C of the source device SRC with, on a
+/// system of the family FAM (none: Linux), or the plan's problem where it is
+/// one load can't make at all, whatever its features.  The one list of what
+/// load can make: dump asks it too (`makes`).
+fn maker(src: &str, c: &Value, fam: Option<crate::other::Family>) -> Result<Maker, Problem> {
+    let refuse = |what: &str, text: String| {
+        Err(Problem::new(ProblemCode::Unsupported, text).with("what", what))
+    };
+    let ty = s(c, "type").unwrap_or_default();
+    Ok(match ty.as_str() {
+        "ext2" | "ext3" | "ext4" => Maker::Ext,
+        "xfs" => Maker::Xfs,
+        "btrfs" => Maker::Btrfs,
+        "vfat" | "msdos" => Maker::Fat,
+        "f2fs" => Maker::F2fs,
+        "bcachefs" => {
+            if c.get("encrypted").and_then(Value::as_bool) == Some(true) {
+                return refuse(
+                    "bcachefs_encrypted",
+                    format!("{src}: encrypted bcachefs isn't one bko-holt load can make"),
+                );
+            }
+            // No devices: no bcachefs writes that.  An older dump took a
+            // bcache superblock (whose magic bcachefs's first versions kept)
+            // for bcachefs (audit r2stacks-4).
+            match num(c, "nr_devices").unwrap_or(1) {
+                0 => {
+                    return refuse(
+                        "bcache",
+                        format!(
+                            "{src}: the dump records bcachefs with no devices (nr_devices 0), which is most likely a bcache device (the block-layer cache, not bcachefs) that this dump's bko-holt took for bcachefs: bko-holt load can't make bcache, and won't format it as bcachefs; dump again with this bko-holt to see what it is"
+                        ),
+                    );
+                }
+                1 => Maker::Bcachefs,
+                _ => {
+                    return refuse(
+                        "bcachefs_multi_device",
+                        format!(
+                            "{src}: bcachefs on more than one device isn't one bko-holt load can make"
+                        ),
+                    );
+                }
+            }
+        }
+        "nilfs2" => Maker::Nilfs2,
+        "jfs" if c.get("external_log").and_then(Value::as_bool) == Some(true) => {
+            return refuse(
+                "jfs_external_log",
+                format!("{src}: JFS with an external log isn't one bko-holt load can make"),
+            );
+        }
+        "jfs" => Maker::Jfs,
+        "swap" => Maker::Swap,
+        "ntfs" | "exfat" => Maker::LeftEmpty,
+        "redoxfs" => Maker::Redoxfs,
+        "befs" if fam.is_some() => Maker::Befs,
+        "hammer2" if fam.is_some() => Maker::Hammer2,
+        "ufs" if fam.is_some() => Maker::Ufs,
+        // The block-layer cache (audit r2stacks-4): its backing and cache
+        // devices, and what is on bcache0.
+        "bcache" => {
+            return refuse(
+                "bcache",
+                format!(
+                    "{src}: a bcache {} device (the block-layer cache, not bcachefs): bko-holt load can't make bcache, so it can't restore this layout",
+                    s(c, "role").unwrap_or_else(|| "member".into())
+                ),
+            );
+        }
+        other => {
+            return refuse(
+                other,
+                format!("{src}: {other} isn't a filesystem bko-holt load can make"),
+            );
+        }
+    })
+}
+
+/// Why load doesn't make the content C, on SRC in a Linux dump, again; none
+/// where assemble does, or format (`maker`).
+pub(crate) fn cant_make(src: &str, c: &Value) -> Option<String> {
+    if s(c, "type").is_some_and(|t| MADE_BY_ASSEMBLE.contains(&t.as_str())) {
+        return None;
+    }
+    match maker(src, c, None) {
+        Err(p) => Some(p.text),
+        Ok(Maker::LeftEmpty) => Some(format!("{src}: BackOtter restores no such filesystem")),
+        Ok(_) => None,
+    }
+}
+
+/// Whether load makes the content C of a Linux dump again.
+pub(crate) fn makes(c: &Value) -> bool {
+    cant_make("", c).is_none()
+}
+
 impl Builder<'_> {
     /// Every source device that holds a filesystem or swap, with its content.
     fn leaves(&self) -> Vec<(String, Value)> {
@@ -8302,31 +8419,24 @@ impl Builder<'_> {
                 .layout
                 .device(&src)
                 .is_some_and(|v| v.get("esp_image").is_some());
+            let made_with = maker(&src, &c, self.fam);
             // Record only targets that format() actually formats (including
             // supported bcachefs, and excluding unformatted non-Linux swap or
             // unsupported bcachefs/jfs configurations).
             let non_linux_swap = ty == "swap" && self.fam.is_some_and(|f| !f.on_linux());
-            let bad_fs = (ty == "bcachefs"
-                && (c.get("encrypted").and_then(Value::as_bool) == Some(true)
-                    || num(&c, "nr_devices").unwrap_or(1) != 1))
-                || (ty == "jfs" && c.get("external_log").and_then(Value::as_bool) == Some(true));
             if !imaged
                 && !non_linux_swap
-                && !bad_fs
                 && matches!(
-                    ty.as_str(),
-                    "ext2"
-                        | "ext3"
-                        | "ext4"
-                        | "xfs"
-                        | "btrfs"
-                        | "f2fs"
-                        | "bcachefs"
-                        | "nilfs2"
-                        | "jfs"
-                        | "vfat"
-                        | "msdos"
-                        | "swap"
+                    made_with,
+                    Ok(Maker::Ext
+                        | Maker::Xfs
+                        | Maker::Btrfs
+                        | Maker::F2fs
+                        | Maker::Bcachefs
+                        | Maker::Nilfs2
+                        | Maker::Jfs
+                        | Maker::Fat
+                        | Maker::Swap)
                 )
             {
                 self.filesystems
@@ -8348,8 +8458,15 @@ impl Builder<'_> {
             if num(&c, size) == Some(0) {
                 self.problems.push(format!("{src}: the layout gives its {ty} a block size of 0, which none has: the layout file is damaged or was changed"));
             }
-            match ty.as_str() {
-                "ext2" | "ext3" | "ext4" => {
+            let made_with = match made_with {
+                Ok(m) => m,
+                Err(p) => {
+                    self.coded(p);
+                    continue;
+                }
+            };
+            match made_with {
+                Maker::Ext => {
                     if let Some(p) = ext_bigalloc_problem(&c) {
                         self.problems.push(format!("{src}: {p}"));
                     }
@@ -8365,7 +8482,7 @@ impl Builder<'_> {
                     }
                     out.push(Cmd::read_back(&dev, &c));
                 }
-                "xfs" => {
+                Maker::Xfs => {
                     let uuid = s(&c, "uuid").unwrap_or_default();
                     let logsrc = self
                         .layout
@@ -8395,7 +8512,9 @@ impl Builder<'_> {
                     // and mkfs.xfs doesn't make (`xfs_made`): refused where
                     // mkfs.xfs would refuse the one group left
                     // (`xfs_one_group_left`), said in a note else.
-                    if let (Some(m), Some(n), Some(b)) = (xfs_made(&c), num(&c, "blocks"), num(&c, "block_size")) {
+                    if let (Some(m), Some(n), Some(b)) =
+                        (xfs_made(&c), num(&c, "blocks"), num(&c, "block_size"))
+                    {
                         if m.blocks < n {
                             let h = |n: u64| crate::report::human(n.saturating_mul(b));
                             let stub = format!(
@@ -8406,7 +8525,13 @@ impl Builder<'_> {
                             if xfs_one_group_left(&c, logdev.as_deref()).is_some() {
                                 self.coded(Problem::new(ProblemCode::Unsupported, format!("{stub}, and refuses the one group of {} ({} blocks) left (\"Filesystem must have at least 2 superblocks for redundancy!\") once the disk is wiped: bko-holt load can't make this XFS, so it can't restore this filesystem", h(m.blocks), m.blocks)).with("what", "xfs_short_last_group"));
                             } else {
-                                let groups = |k: u64| if k == 1 { "one group".to_string() } else { format!("{k} groups") };
+                                let groups = |k: u64| {
+                                    if k == 1 {
+                                        "one group".to_string()
+                                    } else {
+                                        format!("{k} groups")
+                                    }
+                                };
                                 self.notes.push(format!(
                                     "{stub}, so the restored XFS is {} ({} blocks) in {}, not the source's {} ({n} blocks) in {}",
                                     h(m.blocks),
@@ -8425,7 +8550,7 @@ impl Builder<'_> {
                     });
                     out.push(Cmd::read_back(&dev, &c));
                 }
-                "btrfs" => {
+                Maker::Btrfs => {
                     let uuid = s(&c, "uuid").unwrap_or_default();
                     if btrfs_done.contains(&uuid) {
                         continue;
@@ -8479,7 +8604,7 @@ impl Builder<'_> {
                     }
                     self.btrfs_inside(&uuid, &devs[0], &fs, &mut out);
                 }
-                "vfat" | "msdos"
+                Maker::Fat
                     if self.fam.is_none_or(super::super::other::Family::on_linux)
                         && self
                             .layout
@@ -8514,9 +8639,11 @@ impl Builder<'_> {
                             "{src}: the partition entries in the FAT's first sector, as the source's"
                         )));
                         let backup = fat_backup_boot(&c).filter(|&s| s > 0);
-                        let at = backup.zip(num(&c, "bytes_per_sector")).and_then(|(s, bps)| {
-                            usize::try_from(s.checked_mul(bps)?.checked_add(440)?).ok()
-                        });
+                        let at = backup
+                            .zip(num(&c, "bytes_per_sector"))
+                            .and_then(|(s, bps)| {
+                                usize::try_from(s.checked_mul(bps)?.checked_add(440)?).ok()
+                            });
                         if let (Some(s), Some(at)) = (backup, at) {
                             out.push(write_bytes(&dev, at, &b).why(format!(
                                 "{src}: the same in the FAT's backup boot sector (sector {s}), the first one's copy"
@@ -8525,7 +8652,7 @@ impl Builder<'_> {
                     }
                     out.push(Cmd::read_back(&dev, &c));
                 }
-                "f2fs" => {
+                Maker::F2fs => {
                     out.push(Cmd {
                         argv: mkfs_f2fs(&dev, &c),
                         why: Some(why),
@@ -8533,30 +8660,7 @@ impl Builder<'_> {
                     });
                     out.push(Cmd::read_back(&dev, &c));
                 }
-                "bcachefs" => {
-                    if c.get("encrypted").and_then(Value::as_bool) == Some(true) {
-                        self.coded(
-                            Problem::new(
-                                ProblemCode::Unsupported,
-                                format!(
-                                    "{src}: encrypted bcachefs isn't one bko-holt load can make"
-                                ),
-                            )
-                            .with("what", "bcachefs_encrypted"),
-                        );
-                        continue;
-                    }
-                    // No devices: no bcachefs writes that.  An older dump
-                    // took a bcache superblock (whose magic bcachefs's first
-                    // versions kept) for bcachefs (audit r2stacks-4).
-                    if num(&c, "nr_devices") == Some(0) {
-                        self.coded(Problem::new(ProblemCode::Unsupported, format!("{src}: the dump records bcachefs with no devices (nr_devices 0), which is most likely a bcache device (the block-layer cache, not bcachefs) that this dump's bko-holt took for bcachefs: bko-holt load can't make bcache, and won't format it as bcachefs; dump again with this bko-holt to see what it is")).with("what", "bcache"));
-                        continue;
-                    }
-                    if num(&c, "nr_devices").unwrap_or(1) > 1 {
-                        self.coded(Problem::new(ProblemCode::Unsupported, format!("{src}: bcachefs on more than one device isn't one bko-holt load can make")).with("what", "bcachefs_multi_device"));
-                        continue;
-                    }
+                Maker::Bcachefs => {
                     out.push(Cmd {
                         argv: mkfs_bcachefs(&dev, &c),
                         why: Some(why),
@@ -8564,7 +8668,7 @@ impl Builder<'_> {
                     });
                     out.push(Cmd::read_back(&dev, &c));
                 }
-                "nilfs2" => {
+                Maker::Nilfs2 => {
                     out.push(Cmd {
                         argv: mkfs_nilfs2(&dev, &c),
                         why: Some(why),
@@ -8579,11 +8683,7 @@ impl Builder<'_> {
                     }
                     out.push(Cmd::read_back(&dev, &c));
                 }
-                "jfs" => {
-                    if c.get("external_log").and_then(Value::as_bool) == Some(true) {
-                        self.coded(Problem::new(ProblemCode::Unsupported, format!("{src}: JFS with an external log isn't one bko-holt load can make")).with("what", "jfs_external_log"));
-                        continue;
-                    }
+                Maker::Jfs => {
                     out.push(Cmd {
                         argv: mkfs_jfs(&dev, &c),
                         why: Some(why),
@@ -8601,10 +8701,10 @@ impl Builder<'_> {
                     }
                     out.push(Cmd::read_back(&dev, &c));
                 }
-                "swap" if self.fam.is_some_and(|f| !f.on_linux()) => {
+                Maker::Swap if self.fam.is_some_and(|f| !f.on_linux()) => {
                     self.notes.push(format!("{src}: swap needs no format here"));
                 }
-                "swap" => {
+                Maker::Swap => {
                     if c.get("hibernation_image").is_some_and(|h| !h.is_null()) {
                         self.notes.push(format!("{src}: the source's swap held a hibernation image; the new swap doesn't"));
                     }
@@ -8615,10 +8715,10 @@ impl Builder<'_> {
                     });
                     out.push(Cmd::read_back(&dev, &c));
                 }
-                "ntfs" | "exfat" => self.notes.push(format!(
+                Maker::LeftEmpty => self.notes.push(format!(
                     "{src}: {ty} isn't restored by BackOtter; the partition is left empty"
                 )),
-                "vfat" | "msdos"
+                Maker::Fat
                     if self
                         .layout
                         .device(&src)
@@ -8628,45 +8728,26 @@ impl Builder<'_> {
                         "{src}: the ESP, written as the source's with the partition table"
                     ));
                 }
-                "vfat" | "msdos" => out.extend(self.other_newfs_msdos(&src, &dev, &c)),
-                "redoxfs" => {
+                Maker::Fat => out.extend(self.other_newfs_msdos(&src, &dev, &c)),
+                Maker::Redoxfs => {
                     self.filesystems.push((dev.clone(), ty.clone(), None));
                     out.push(Cmd::new(&["redoxfs-mkfs", &dev]).why(format!("{src}: RedoxFS")));
                 }
-                "befs" if self.fam.is_some() => {
+                Maker::Befs => {
                     self.filesystems.push((dev.clone(), ty.clone(), None));
                     let c2 = self.other_mkbfs(&src, &dev, &c);
                     out.extend(c2);
                 }
-                "hammer2" if self.fam.is_some() => {
+                Maker::Hammer2 => {
                     self.filesystems.push((dev.clone(), ty.clone(), None));
                     let c = self.other_newfs_hammer2(&src, &dev);
                     out.extend(c);
                 }
-                "ufs" if self.fam.is_some() => {
+                Maker::Ufs => {
                     self.filesystems.push((dev.clone(), ty.clone(), None));
                     let c = self.other_newfs(&src, &dev);
                     out.extend(c);
                 }
-                // The block-layer cache (audit r2stacks-4): its backing
-                // and cache devices, and what is on bcache0.
-                "bcache" => self.coded(
-                    Problem::new(
-                        ProblemCode::Unsupported,
-                        format!(
-                            "{src}: a bcache {} device (the block-layer cache, not bcachefs): bko-holt load can't make bcache, so it can't restore this layout",
-                            s(&c, "role").unwrap_or_else(|| "member".into())
-                        ),
-                    )
-                    .with("what", "bcache"),
-                ),
-                other => self.coded(
-                    Problem::new(
-                        ProblemCode::Unsupported,
-                        format!("{src}: {other} isn't a filesystem bko-holt load can make"),
-                    )
-                    .with("what", other),
-                ),
             }
         }
         on.done(&mut out);

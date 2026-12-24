@@ -1272,9 +1272,10 @@ pub fn shut_volumes(layout: &Value, devs: &[Dev]) -> Vec<String> {
     let pools = layout_pools(layout);
     // (Where udev says of no device which volume it is, none is known.)
     let unknown = |d: &Dev| d.name.starts_with("zd") && d.volume.is_none();
-    let sets = match devs.iter().any(unknown) {
-        true => &[],
-        false => layout.arr_at(&["storage", "zfs", "tools", "datasets"]),
+    let sets: &[Value] = if devs.iter().any(unknown) {
+        &[]
+    } else {
+        layout.arr_at(&["storage", "zfs", "tools", "datasets"])
     };
     sets.iter()
         .filter(|d| d.get_str("type") == Some("volume"))
@@ -1813,6 +1814,7 @@ mod tests {
     }
 
     #[test]
+    #[allow(clippy::too_many_lines)]
     fn datasets_covered() {
         let sets = vec![
             ds("z", "/", "off", false, false),

@@ -1375,6 +1375,7 @@ pub(crate) mod tests {
     /// (a virtual machine's disk in a LUKS container): the kept layout has no
     /// table there, for load to write.
     #[test]
+    #[allow(clippy::too_many_lines)]
     fn a_volume_of_unknown_content() {
         let volume = |name: &str, link: &str, more: &str| {
             let kind = match &name[..2] {

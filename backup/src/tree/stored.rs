@@ -202,8 +202,9 @@ pub fn stored(layout: &Value, setup: &Setup<'_>) -> Value {
         let (on, missing): (Vec<_>, Vec<_>) = pvs
             .map(|p| p.get_str("device"))
             .partition(|d| d.is_some() && !gone(*d));
-        let of_it = |d: &Option<&str>| left(*d);
-        !missing.is_empty() && on.iter().all(of_it) && on.iter().chain(&missing).any(of_it)
+        !missing.is_empty()
+            && on.iter().all(|d| left(*d))
+            && on.iter().chain(&missing).any(|d| left(*d))
     });
     for g in each(&mut l, GROUPS) {
         each(g, &["physical_volumes"]).for_each(|p| forget(p, "device"));

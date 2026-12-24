@@ -1621,25 +1621,36 @@ fn a_half_whose_partitions_arent_shown_is_no_array() {
     }
 }
 
-/// A whole-disk RAID1 whose data starts further in: its disks show nothing of
-/// what is inside, so there is no other way to back it up.
+/// A whole-disk RAID1 whose data starts further in, and one of another level:
+/// their disks show nothing of what is inside, so there is no other way to back
+/// them up.  A note says that load makes no partitions in them.
 #[test]
 fn an_array_whose_disks_show_no_partitions_is_opened() {
-    let rig = ["/dev/vda", "/dev/vdb"].map(|d| {
-        let img = crate::probe::md::sample::disk("1.2", 16384, 1, 14080);
-        (md_disk(d), img, md_export(d, 40))
-    });
-    let array = n("/dev/md127", "raid1", "").set("maj:min", "9:127");
-    let array = md_parts(array, "/dev/md127p");
-    let runs = ["/dev/vda", "/dev/vdb"].map(|d| md_holds(md_disk(d), &array));
-    let f = md_rig(&rig, &runs).content("/dev/md127p1", &[("EFI/debian/shimx64.efi", "x")]);
-    let esp = "UUID=E1 /boot/efi vfat defaults 0 1\n";
-    let f = md_os(f, "/dev/md127p2", "R1", esp);
-    let f = on_disk(f, "/dev/md127p1", "/dev/vda");
-    let (c, v) = open(&f, &opts(&["vda", "vdb"], &[]));
-    ok_or_show(c, &v, &f);
-    assert_eq!(v.str_at(&["root", "dev"]), Some("/dev/md127p2"));
-    assert_eq!(v.get_arr("notes").unwrap().len(), 0, "{}", v.pretty());
+    for (version, level, kind) in [
+        ("1.1", 1, "raid1"),
+        ("1.2", 1, "raid1"),
+        ("1.2", 10, "raid10"),
+    ] {
+        let rig = ["/dev/vda", "/dev/vdb"].map(|d| {
+            let img = crate::probe::md::sample::disk(version, 16384, level, 14080);
+            (md_disk(d), img, md_export(d, 40).replace("raid1", kind))
+        });
+        let array = n("/dev/md127", kind, "").set("maj:min", "9:127");
+        let array = md_parts(array, "/dev/md127p");
+        let runs = ["/dev/vda", "/dev/vdb"].map(|d| md_holds(md_disk(d), &array));
+        let f = md_rig(&rig, &runs).content("/dev/md127p1", &[("EFI/debian/shimx64.efi", "x")]);
+        let esp = "UUID=E1 /boot/efi vfat defaults 0 1\n";
+        let f = md_os(f, "/dev/md127p2", "R1", esp);
+        let f = on_disk(f, "/dev/md127p1", "/dev/vda");
+        let (c, v) = open(&f, &opts(&["vda", "vdb"], &[]));
+        ok_or_show(c, &v, &f);
+        assert_eq!(v.str_at(&["root", "dev"]), Some("/dev/md127p2"));
+        assert_eq!(
+            v.get("notes").unwrap().compact(),
+            r#"["WARNING: /dev/md127 has a partition table: its files are backed up, but bko-holt load makes no partitions inside an md array, so it won't restore this disk layout"]"#,
+            "{kind}, {version}"
+        );
+    }
 }
 
 /// An old array's superblock on an ordinary disk, and one half of a RAID1 by
@@ -2193,6 +2204,7 @@ fn an_array_is_assembled_over_throwaway_snapshots_of_its_members_e1() {
     let f = md_fake(&[("/dev/vda1", 40), ("/dev/vdb1", 40)], 2, Out::text(""));
     let (c, v) = open(&f, &opts(&["vda", "vdb"], &[]));
     ok_or_show(c, &v, &f);
+    assert_eq!(v.get_arr("notes").unwrap().len(), 0, "{}", v.pretty());
     for (m, k, lo) in [("/dev/vda1", "vda1", "/dev/loop9"), ("/dev/vdb1", "vdb1", "/dev/loop10")] {
         let cow = format!("{WORK}/bko-src-md-{k}.cow");
         assert!(f.called(&format!("blockdev --getsz {m}")));

@@ -502,7 +502,9 @@ Where it departs from the plan:
   refusal says to name it by its UUID there.
 - As before are metadata 1.1 and 1.2, whose disks show no partitions, so
   that there is no other way to back them up, and other levels, firmware
-  RAID and arrays on partitions.
+  RAID and arrays on partitions.  A note warns of each array that is
+  opened and has partitions: its files are backed up, but load makes no
+  partitions in an array, so it doesn't restore that layout.
 - Inactive boot environments (canmount noauto, mountpoint /) are listed in
   `unmounted`, so the caller can say they aren't backed up.
 

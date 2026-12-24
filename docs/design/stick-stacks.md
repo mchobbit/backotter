@@ -469,7 +469,9 @@ Where it departs from the plan:
   else `/dev/md/bko-<uuid8>`.  ABRoot's present root from `vos-boot`'s
   grub.cfg, as lvm.sh does.
 - Inactive boot environments (canmount noauto, mountpoint /) are listed in
-  `unmounted`, so the caller can say they aren't backed up.
+  `unmounted`, so the caller can say they aren't backed up.  So is a ZFS
+  member of a pool that `zpool import` doesn't list (kind `filesystem`,
+  fstype `zfs_member`).
 
 Review fixes (2026-12-08, after f676ca61's two reviews):
 

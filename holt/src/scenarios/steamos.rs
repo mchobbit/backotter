@@ -1173,6 +1173,32 @@ fn steamos_update_running() {
     assert!(source(&v, "/var/mnt").get("mount").is_some());
 }
 
+/// RAUC being started is an update about to be written, as one running; no
+/// word of it from systemctl isn't "no": said, and recorded as unknown.
+#[test]
+fn steamos_update_starting_or_unknown() {
+    const ASKED: &str = "systemctl is-active rauc.service";
+    let st = Steam::default();
+    let refused = |v: &Value| v.at(&["boot", "steamos", "mounts_skipped"]) == Some(&Value::Bool(true));
+    let (v, w) = steamos_dump_with(st, steamos_runner(st).with(ASKED, "activating\n"));
+    assert!(refused(&v) && w.iter().any(|x| x.starts_with("SteamOS: rauc.service is active")), "{w:?}");
+    // It couldn't be asked (killed at the time limit), or systemd gave it no
+    // answer: nothing on standard output.
+    let mut silent = steamos_runner(st);
+    silent.answers.remove(ASKED);
+    for r in [silent, steamos_runner(st).with(ASKED, "")] {
+        let (v, w) = steamos_dump_with(st, r);
+        assert!(
+            w.iter().any(|x| x.starts_with("SteamOS: systemctl gave no answer about rauc.service")),
+            "{w:?}"
+        );
+        assert_eq!(v.at(&["boot", "steamos", "pending", "rauc_active"]), Some(&Value::Null));
+        assert!(!refused(&v));
+    }
+    let (_, w) = steamos_dump(st);
+    assert!(!w.iter().any(|x| x.contains("rauc.service")), "{w:?}");
+}
+
 /// Not SteamOS's layout: / on a partition by another name.
 #[test]
 fn steamos_found_only_by_roles() {

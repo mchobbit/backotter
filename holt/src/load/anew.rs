@@ -888,9 +888,7 @@ impl Before {
         let now = looked_at(&[Stage::Assemble], layout, mapping, system, built, sys);
         let own = now.into_iter().filter(|(p, _)| was(p));
         known.begun.extend(own.filter_map(|(_, f)| f.sha));
-        let mut now = Self::with(known, layout, mapping, system, built, sys);
-        now.over_unknown |= self.over_unknown;
-        now
+        Self::with(known, layout, mapping, system, built, sys)
     }
 
     fn with(

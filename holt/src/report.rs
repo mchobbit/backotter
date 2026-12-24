@@ -2240,11 +2240,10 @@ fn warn_over_gpt(sys: &Sys, ctx: &Ctx<'_>, out: &Value, said: &[String]) {
             continue;
         }
         let pool = crate::wholedisk::in_pool(sys, d, &found);
-        let thing = match d.b.kind {
-            Kind::Md if pool == Ok(None) => continue,
-            Kind::Md => "array",
-            _ => "disk",
-        };
+        if d.b.kind == Kind::Md && pool == Ok(None) {
+            continue;
+        }
+        let thing = crate::wholedisk::thing(d);
         let at = ctx.mounts_of(sys, d);
         let at: Vec<&str> = at.iter().map(|m| m.target.as_str()).collect();
         let swap = out.at(&["storage", "swaps"]).and_then(Value::as_array);
@@ -2265,7 +2264,7 @@ fn warn_over_gpt(sys: &Sys, ctx: &Ctx<'_>, out: &Value, said: &[String]) {
         let then = if crate::wholedisk::makes_any(&found) {
             format!(
                 "if that is wanted, {}",
-                crate::load::unmakeable::clear_table(name)
+                crate::load::unmakeable::clear_table(name, thing)
             )
         } else {
             CANT_MAKE.to_string()

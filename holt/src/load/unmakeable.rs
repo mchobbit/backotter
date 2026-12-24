@@ -186,12 +186,12 @@ pub(crate) fn leave_out(l: &Layout, n: &str) -> Option<Result<String, String>> {
     )))
 }
 
-/// How to clear the older GPT under what is on the disk N itself, none of
-/// whose partitions the kernel shows (tested with a volume group in use on
-/// it: the dump and the restore after are whole).
-pub(crate) fn clear_table(n: &str) -> String {
+/// How to clear the older GPT under what is on N itself, a THING ("disk" or
+/// "array"), none of whose partitions the kernel shows (tested with a volume
+/// group in use on it: the dump and the restore after are whole).
+pub(crate) fn clear_table(n: &str, thing: &str) -> String {
     format!(
-        "clear what is left of the table on the source, if none of its partitions is wanted (`wipefs /dev/{n}` lists what is on the disk; `wipefs -b -f -o OFFSET /dev/{n}` for only the gpt lines, never another's, clears one and keeps a copy of it in root's home)"
+        "clear what is left of the table on the source, if none of its partitions is wanted (`wipefs /dev/{n}` lists what is on the {thing}; `wipefs -b -f -o OFFSET /dev/{n}` for only the gpt lines, never another's, clears one and keeps a copy of it in root's home)"
     )
 }
 
@@ -254,7 +254,7 @@ impl LostPv {
         if self.disks.is_empty() {
             return gone;
         }
-        let clear: Vec<String> = self.disks.iter().map(|d| clear_table(d)).collect();
+        let clear: Vec<String> = self.disks.iter().map(|d| clear_table(d, "disk")).collect();
         let (is, or) = if self.sure {
             ("is", String::new())
         } else {

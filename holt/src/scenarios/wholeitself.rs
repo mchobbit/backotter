@@ -1185,6 +1185,62 @@ fn a_pool_on_an_array_under_a_kept_table() {
     assert!(of(&w, "md0").is_empty(), "{w:?}");
 }
 
+/// What is said of an array calls it one, not a disk, in all of its words.
+#[test]
+fn an_array_is_not_called_a_disk() {
+    let tank = || {
+        FakeRunner::default()
+            .with("zpool list -H -o name,altroot", "tank\t-\n")
+            .with(
+                "zpool status -P",
+                "  pool: tank\n state: ONLINE\nconfig:\n\n\tNAME        STATE     READ WRITE CKSUM\n\ttank        ONLINE       0     0     0\n\t  /dev/md0  ONLINE       0     0     0\n\nerrors: No known data errors\n",
+            )
+    };
+    let dump = |img: &[u8], runner: FakeRunner| {
+        let t = machine("wholeitself-words", "", "");
+        t.file("/sys/module/zfs/version", "2.4.4\n");
+        for (n, no) in [("sdb", "8:16"), ("sdc", "8:32")] {
+            t.disk(n, no, &md_at(vec![0u8; SIZE], 4096), 512);
+        }
+        array(&t, "md0", "1.2", Some(img), &["sdb", "sdc"]);
+        let v = run(&t, true, runner);
+        let w = warning_texts(&v);
+        let w = of(&w, "md0");
+        assert_eq!(w.len(), 1, "{w:?}");
+        w[0].to_string()
+    };
+    let grub = |parts| {
+        let mut img = damaged(gpt(parts));
+        img[..440].copy_from_slice(&crate::bootcode::samples::grub2_boot_img(1)[..440]);
+        img
+    };
+    // The table kept, a pool on it; an older filesystem's signature taken for
+    // what a pool has; and one in no use, taken over the table.
+    let mut older = vdev(damaged(gpt(1)));
+    older[1024..34 * 512].copy_from_slice(&ext4(0x33, "data")[1024..34 * 512]);
+    let idle = over(&ext4(0x33, "data")[..34 * 512], 1);
+    for (img, runner, said) in [
+        (
+            &vdev(grub(1)),
+            tank(),
+            "`wipefs /dev/md0` lists what is on the array;",
+        ),
+        (&older, tank(), "this dump takes the array for ext4"),
+        (
+            &idle,
+            FakeRunner::default(),
+            "(the backup copy is at the array's end)",
+        ),
+    ] {
+        let w = dump(img, runner);
+        assert!(
+            w.contains("is on the array itself") && w.contains(said),
+            "{w}"
+        );
+        assert!(!w.contains("the disk"), "{w}");
+    }
+}
+
 /// ZFS is loaded and zpool gives no answer, so a pool may have the disk whose
 /// labels say so: it isn't said that nothing uses it.  Load refuses the dump
 /// that has the vdev, which says it (report/zfs.rs), and what the dump has of

@@ -506,6 +506,15 @@ fn warn_unstarted(sys: &Sys, devs: &[Dev]) {
     }
 }
 
+/// What messages call D, a whole disk or an md array.
+pub(crate) fn thing(d: &Dev) -> &'static str {
+    if d.b.kind == Kind::Md {
+        "array"
+    } else {
+        "disk"
+    }
+}
+
 /// Says what the dump lacks of the disk D of DEVS, which holds FOUND itself,
 /// in no use: the partitions that what is left of an older GPT there lists
 /// (LISTED of them), which may be what is wanted; and an md member's array,
@@ -517,13 +526,13 @@ fn warn_unstarted(sys: &Sys, devs: &[Dev]) {
 fn warn_idle(sys: &Sys, devs: &[Dev], d: &Dev, listed: usize, found: &[Content]) {
     let Some(first) = found.first() else { return };
     let kinds: Vec<&str> = found.iter().map(|c| c.kind.as_str()).collect();
-    let (name, kinds) = (&d.b.name, kinds.join(" and "));
+    let (name, kinds, thing) = (&d.b.name, kinds.join(" and "), thing(d));
     let pool = in_pool(sys, d, found);
     if let Ok(Some(pool)) = pool {
         let first = &first.kind;
         if first != "zfs_member" {
             sys.warn(format!(
-                "{name}: {kinds} is on the disk itself, in use by the ZFS pool {pool}, and this dump takes the disk for {first}, an older one's remains most likely, so a restore may not bring the pool back on it; clear that signature on the source (`wipefs /dev/{name}` lists what is on the disk; `wipefs -b -f -o OFFSET /dev/{name}` for only the {first} lines, never another's, clears one and keeps a copy of it in root's home) and dump again"
+                "{name}: {kinds} is on the {thing} itself, in use by the ZFS pool {pool}, and this dump takes the {thing} for {first}, an older one's remains most likely, so a restore may not bring the pool back on it; clear that signature on the source (`wipefs /dev/{name}` lists what is on the {thing}; `wipefs -b -f -o OFFSET /dev/{name}` for only the {first} lines, never another's, clears one and keeps a copy of it in root's home) and dump again"
             ));
         }
         return;
@@ -532,7 +541,7 @@ fn warn_idle(sys: &Sys, devs: &[Dev], d: &Dev, listed: usize, found: &[Content])
         Err(why) => format!("a ZFS pool perhaps ({why})"),
         Ok(_) => "nothing here".into(),
     };
-    let on = format!("{name}: {kinds} is on the disk itself, in use by {by}");
+    let on = format!("{name}: {kinds} is on the {thing} itself, in use by {by}");
     let running = of_running(sys, devs, d, found);
     let closed = first.kind == "crypto_LUKS";
     if listed == 0 {
@@ -558,7 +567,7 @@ fn warn_idle(sys: &Sys, devs: &[Dev], d: &Dev, listed: usize, found: &[Content])
         None => String::new(),
     };
     sys.warn(format!(
-        "{on}, and what is left of an older GPT lists {listed} partition{}, which the kernel doesn't show: this dump has {} and not the table{array}; if the partitions are what is wanted, repair the table (the backup copy is at the disk's end) and dump again",
+        "{on}, and what is left of an older GPT lists {listed} partition{}, which the kernel doesn't show: this dump has {} and not the table{array}; if the partitions are what is wanted, repair the table (the backup copy is at the {thing}'s end) and dump again",
         if listed == 1 { "" } else { "s" },
         first.kind,
     ));

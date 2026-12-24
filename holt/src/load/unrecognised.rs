@@ -566,7 +566,7 @@ pub(crate) fn dump_warnings(v: &Value) -> Vec<(String, Option<&'static str>)> {
                 let clear = if n.parts {
                     String::new()
                 } else {
-                    format!("{}, or ", super::unmakeable::clear_table(&n.dev))
+                    format!("{}, or ", super::unmakeable::clear_table(&n.dev, "disk"))
                 };
                 format!("{clear}move those files to a filesystem on a partition")
             } else {

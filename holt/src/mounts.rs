@@ -186,6 +186,16 @@ pub fn shows(all: &[Mount], v: &Mount, m: &Mount) -> bool {
     false
 }
 
+/// The directory of M's filesystem that is at PATH, M's mount point or below it.
+pub(crate) fn path_on(m: &Mount, path: &str) -> String {
+    let rest = path.strip_prefix(m.target.trim_end_matches('/'));
+    let dir = format!("{}{}", m.root.trim_end_matches('/'), rest.unwrap_or(path));
+    match dir.trim_end_matches('/') {
+        "" => "/".to_string(),
+        dir => dir.to_string(),
+    }
+}
+
 /// Whether PATH is strictly below the directory DIR.
 pub(crate) fn below(dir: &str, path: &str) -> bool {
     (dir == "/" && path != "/")

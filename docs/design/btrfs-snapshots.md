@@ -92,7 +92,12 @@ time.
   subvolume).  "No mount" means none of any filesystem the backup read
   (`shared::backup_mount_points`: `storage.backup_sources`' paths, else
   fstab's but for swap, `noauto` and bind lines): the backup holds another
-  filesystem's files where it was mounted (audit meta-1).
+  filesystem's files where it was mounted (audit meta-1).  An alias is left
+  out of the restore but for the directories that something was mounted on:
+  what the subvolume has there itself, under the mount, the backup has only at
+  the alias.  Those are the mount stage's mount points, and the places of
+  `storage.mounted_over` (a tmpfs over a directory with files), where what was
+  seen at the place itself is left out: `Plan::over_globs`.
 - **Backup path** of an unmounted subvolume: where the backup holds its
   contents.  That is the mount point of the deepest mounted subvolume of the
   same filesystem that contains it, plus the rest of its path, provided no

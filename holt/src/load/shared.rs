@@ -193,6 +193,33 @@ impl Plan {
             .collect()
     }
 
+    /// The globs for the places OVER of `covered::mounted_over` whose files come
+    /// back through an alias (`alias_mount_point_globs`), to go before all others:
+    /// what the backup has at such a place itself is left out, its directory with
+    /// it.  It may be of the memory filesystem that was seen there, or be the same
+    /// files a second time.  But what was mounted below it (one of MOUNT_POINTS)
+    /// is restored all the same.
+    pub fn over_globs(&self, over: &[String], mount_points: &[String]) -> Vec<String> {
+        let through = bare_mount_points(self.alias_mounts.iter(), &[mount_points, over].concat());
+        let is_shown = |p: &&String| {
+            let mut all = self.alias_mounts.iter().filter(|(_, at)| under_dir(p, at));
+            all.any(|(alias, at)| {
+                let rest = p[at.trim_end_matches('/').len()..].trim_start_matches('/');
+                through.contains(&join(alias, rest))
+            })
+        };
+        let mut out = Vec::new();
+        for p in over.iter().filter(is_shown) {
+            let g = glob_literal(p);
+            out.extend([format!("!{g}"), format!("!{g}/**")]);
+            for below in below_alias(p, mount_points) {
+                let g = glob_literal(below);
+                out.extend([g.clone(), format!("{g}/**")]);
+            }
+        }
+        out
+    }
+
     /// The same directories, as plain paths, of the aliases that lie below
     /// their own subvolume's mount (openSUSE's `/.snapshots/1/snapshot`, the
     /// root again below `/`): a filesystem loop, which `find` doesn't go

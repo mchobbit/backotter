@@ -9790,13 +9790,16 @@ impl Builder<'_> {
     }
 
     /// Every mount the mount stage makes, as a path of the restored system
-    /// (`/` for the root).
+    /// (`/` for the root), and what else was mounted over files of the backup's
+    /// (`covered::mounted_over`): where a btrfs alias shows the directory below.
     fn tree_mount_points(&self) -> Vec<String> {
-        self.mount_points
+        let made = self
+            .mount_points
             .iter()
             .filter_map(|d| d.strip_prefix(self.opts.target.as_str()))
-            .map(|r| if r.is_empty() { "/".to_string() } else { r.to_string() })
-            .collect()
+            .map(|r| if r.is_empty() { "/".to_string() } else { r.to_string() });
+        let over = crate::covered::places_over(&self.layout.v);
+        made.chain(over.map(str::to_string)).collect()
     }
 
     /// The directories, as paths in the target, that the atimes' listing has
@@ -11073,6 +11076,7 @@ impl Builder<'_> {
         }
         self.moved_notes(&ms);
         self.line_notes(&ms);
+        self.over_notes(&ms);
         ms.sort_by(|a, b| {
             let depth = |p: &str| if p == "/" { 0 } else { p.matches('/').count() };
             depth(&a.0).cmp(&depth(&b.0)).then(a.0.cmp(&b.0))
@@ -11238,6 +11242,11 @@ impl Builder<'_> {
                 .any(|g| !g.starts_with('!'));
         let ordered = super::shared::let_through_in_order(&globs, alias_mps);
         globs.extend(ordered);
+        // What is seen where a memory filesystem was over such a directory.
+        let made: Vec<String> = self.last.mounts.iter().map(|(p, _)| p.clone()).collect();
+        let over_globs = self.over_globs(&made);
+        let over_left_out = !over_globs.is_empty();
+        globs.splice(0..0, over_globs);
         let mut pool_globs = self.left_out_pool_globs();
         let pools_left_out = !pool_globs.is_empty();
         // What the backup has under an NTFS or exFAT left empty and not
@@ -11474,15 +11483,20 @@ impl Builder<'_> {
                 } else {
                     ""
                 };
+                let over = if over_left_out {
+                    "; what the backup has where a memory filesystem or an overlay was mounted over a directory with files, which come back into it from there"
+                } else {
+                    ""
+                };
                 let windows = if windows_left_out && !only_pools {
                     "; the files under the NTFS and exFAT mount points, whose partitions the format stage leaves empty"
                 } else {
                     ""
                 };
                 if twice_any && !only_twice {
-                    format!("{base}{below}{windows}; and {twice_why}; and {bko_why}")
+                    format!("{base}{below}{over}{windows}; and {twice_why}; and {bko_why}")
                 } else {
-                    format!("{base}{below}{windows}; and {bko_why}")
+                    format!("{base}{below}{over}{windows}; and {bko_why}")
                 }
             };
             let why = if zimaos_any {

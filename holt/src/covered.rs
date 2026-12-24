@@ -12,6 +12,11 @@
 //! system's.  There the system's module refuses the dump (`OwnPlaces`), and
 //! nothing more is said of it here.
 //!
+//! What isn't in the mount table of the dump, as it is no disk's (a memory
+//! filesystem, an overlay), may be over a directory of one.  Of a btrfs whose top
+//! level is mounted too a backup has that directory's files there, and `dump`
+//! records so (`mounted_over`), for load to put them back.
+//!
 //! Nothing is said, as nothing is lost, of
 //!   - one that is seen all the same, at another place or in what covers it:
 //!     a bind of the same tree, systemd-sysext's overlay on a /usr of its own,
@@ -39,7 +44,8 @@ use crate::mounts::{self, Mount};
 use crate::report::BackupSource;
 use crate::sys::Sys;
 use std::cell::RefCell;
-use std::collections::{BTreeMap, HashMap};
+use std::collections::{BTreeMap, HashMap, HashSet};
+use std::path::Path;
 
 /// What of a hidden mount's files a backup has all the same.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -1017,9 +1023,77 @@ pub(crate) fn warn(
             entries[i].put("covered_by", by);
         }
     }
+    let over = mounted_over(sys, all, v);
     if let Some(storage) = v.at_mut(&["storage"]) {
         storage.put(RECORDED, true);
+        if !over.is_empty() {
+            storage.put(MOUNTED_OVER, over);
+        }
     }
+}
+
+/// In `storage`: the mounts that are no source of a backup, over a directory with
+/// files that it has all the same, at another place (`mounted_over`).
+pub(crate) const MOUNTED_OVER: &str = "mounted_over";
+
+/// The mounts of ALL that no backup of dump V reads (a memory filesystem, an
+/// overlay), over a directory that has files: a backup has those only where
+/// another mount shows that directory, as the top level of a btrfs does
+/// (`seen_at`).  `storage.mounts` doesn't list them, and nothing is said where no
+/// mount does.  Not those at /dev, /proc, /sys and /run (`is_for_the_dump`), nor an
+/// overlay with layers in the directory, as what is seen there may be its files.
+fn mounted_over(sys: &Sys, all: &[Mount], v: &Value) -> Vec<Value> {
+    let sources = v.arr_at(&["storage", "backup_sources"]).iter();
+    let sources = sources.filter(|s| s.get_str("from") == s.get_str("path"));
+    let sources: HashSet<&str> = sources.filter_map(|s| s.get_str("from")).collect();
+    let is_read = |m: &Mount| {
+        mounts::is_layout_mount(m) && sources.contains(&m.target[..]) && !mounts::hidden(all, m)
+    };
+    let on = |m: &Mount| all.iter().find(|p| p.id == m.parent && p.id != m.id);
+    let has_files = |at: &str| {
+        let look = |p: &Path| p.read_dir().is_ok_and(|mut d| d.next().is_some());
+        sys.look_within(at, None, look) == Some(true)
+    };
+    let mut out = Vec::new();
+    for m in all {
+        let is_none = mounts::is_layout_mount(m) || m.fstype == "autofs" || is_for_the_dump(m);
+        if is_none || m.views_in(&m.target) || mounts::hidden(all, m) {
+            continue;
+        }
+        // (Two may be stacked there.)
+        let mut below = on(m);
+        while let Some(b) = below.filter(|b| b.target == m.target && !mounts::is_layout_mount(b)) {
+            below = on(b);
+        }
+        let Some(below) = below.filter(|b| b.target != m.target && is_read(b)) else {
+            continue;
+        };
+        let dir = mounts::path_on(below, &m.target);
+        let shown = |x: &Mount| {
+            let is_same = x.devno == below.devno && x.fstype == below.fstype;
+            let rest = dir.strip_prefix(x.root.trim_end_matches('/'))?;
+            let at = format!("{}{rest}", x.target.trim_end_matches('/'));
+            let is_there =
+                x.id != below.id && is_same && (rest.is_empty() || rest.starts_with('/'));
+            let is_seen =
+                |n: &Mount| n.parent != x.id || !(n.target == at || mounts::below(&n.target, &at));
+            (is_there && is_read(x) && all.iter().all(is_seen)).then_some(at)
+        };
+        if let Some(at) = all.iter().filter_map(shown).find(|at| has_files(at)) {
+            let one = Obj::new().set("target", &m.target[..]);
+            let one = one
+                .set("source", &m.source[..])
+                .set("fstype", &m.fstype[..]);
+            out.push(one.set("seen_at", at).build());
+        }
+    }
+    out
+}
+
+/// Where dump V has such mounts.
+pub(crate) fn places_over(v: &Value) -> impl Iterator<Item = &str> {
+    let all = v.arr_at(&["storage", MOUNTED_OVER]).iter();
+    all.filter_map(|m| m.get_str("target")).map(trim)
 }
 
 /// In `storage`, true: the dump has looked for hidden mounts (`warn`), so that
@@ -1248,7 +1322,7 @@ fn by_order(entries: &[Value]) -> Vec<Mount> {
         .map(|(i, e)| {
             let at = e.get_str("target").unwrap_or_default();
             let above = || {
-                let mut dirs = std::path::Path::new(at).ancestors().skip(1);
+                let mut dirs = Path::new(at).ancestors().skip(1);
                 dirs.find_map(|d| last.get(d.to_str()?).copied())
             };
             let on = before.insert(at, i).or_else(above);

@@ -316,11 +316,16 @@ fn marks(devs: &[Value]) -> Vec<&str> {
 }
 
 /// QA 22: what the backup keeps isn't the dump as it is: what setup left out
-/// is marked in it, as if nothing had it mounted, so that a restore asks
-/// before it erases that.
+/// is listed in it, also what is on a disk that isn't recorded, so that a
+/// restore asks before it erases one, and marked, as if nothing had it
+/// mounted.
 #[test]
 fn what_setup_left_out_is_marked() {
-    let (l, _, said) = kept(dump(), r#"{"uuid": "W-1"}"#);
+    let data = r#"{"uuid": "W-1"}, {"uuid": "E-1", "path": "/data"}"#;
+    let (l, _, said) = kept(dump(), data);
+    let list = l.arr_at(&["storage", "left_out"]).iter();
+    let list: Vec<&str> = list.filter_map(Value::as_str).collect();
+    assert_eq!(list, ["vda31 (ntfs, UUID W-1)", "/data"]);
     assert_eq!(marks(l.arr_at(PARTS)), ["vda31"]);
     for list in ["mounts", "backup_sources"] {
         let listed = l.arr_at(&["storage", list]);

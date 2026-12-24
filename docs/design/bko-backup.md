@@ -545,7 +545,7 @@ root).*  Where this section left it open:
   virtual machine's disk, as a rule, whose partitions nothing shows) and a
   disk with no partition table, or with BitLocker's boot sector, which ends
   as an MBR does, have no name to be left out by: every result says them, and
-  none is refused.  The layout kept marks them as it does what setup left out.
+  none is refused.  The layout kept lists them with what setup left out.
   Nor is a partition whose first 4 MiB are all zeros (`tree/blank.rs`): it
   holds nothing, setup doesn't ask about it, and both say so.  Every format keeps
   its header, superblock or label there, but for some md arrays, GELI and
@@ -2119,18 +2119,21 @@ listed in the test (`machine.dmi`, `os.secure_boot`,
   coverage judged (Run step 4).  A LUKS2 volume left out, or only there
   while something left out is open, has no header in it, so the snapshot
   hasn't its header either: the read-back asks for the layout's.
-  Each device or dataset left out is marked, `"left_out": true`, and so is
-  what every run says and setup has no question for: a volume or a disk with
-  nothing recognised on it, and the datasets and ZFS volumes that are only
-  said (Run step 4).  load asks where there is a mark (load/left_out.rs).
+  `storage.left_out`, absent where there is nothing, lists in words what
+  isn't in the backup: what setup left out, also on a disk it doesn't record,
+  and what every run only says, as setup has no question for it (a volume or
+  a disk with nothing recognised on it, datasets and ZFS volumes; Run step
+  4).  Where that list is, load asks (load/left_out.rs).  Each device of it
+  that the layout has is marked too, `"left_out": true`, so that load has no
+  other note or question about it.
   What load would look into or refuse (LUKS, md, LVM or ZFS members, GELI,
   an XFS with a realtime section, the disks of firmware RAID) is in the mark
   alone, in place of `true`, its `content` null; a file system load can make
   is made anew, empty, for the line fstab may have for it.  A left-out pool
   or volume group isn't in the layout, and a device left out has no
   `partition_table` without partitions, where load would stop.  An older
-  stick's load doesn't know the marks: it makes nothing of what is left out,
-  and asks only about a file system it finds as dumped.  `keyboard` and
+  stick's load knows neither: it makes nothing of what is left out, and
+  asks only about a file system it finds as dumped.  `keyboard` and
   `time` copied from it to the top level (each left out when over
   `SECTION_MAX`), `keyboard.at_setup` from setup.
 - `layouts_since`: the earliest of the state file's (for this

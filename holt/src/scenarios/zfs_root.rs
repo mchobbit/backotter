@@ -874,6 +874,27 @@ fn a_pool_not_imported_comes_back_empty_when_told() {
     }
 }
 
+/// QA 22: what bko-backup left out is asked about with `--pools` too, which
+/// takes the disk of another pool out of the layout, and the answer is taken.
+#[test]
+fn what_was_left_out_is_asked_about_with_pools_too() {
+    let (src, runner) = zfs_root_tree();
+    let label = r#"{"version": 5000, "name": "tank", "state": 1, "txg": 9, "pool_guid": 900, "top_guid": 2, "guid": 2,
+        "vdev_children": 1, "vdev_tree": {"type": "disk", "id": 0, "guid": 2, "path": "/dev/vdb1", "ashift": 9}}"#;
+    zfs_more_disk(&src, "vdb", 16, Some(label));
+    let mut v = run(&src, true, runner);
+    v.at_mut(&["storage"]).unwrap().put("left_out", vec!["ZFS pool tank"]);
+    let vdb = std::fs::read(src.p("/dev/vdb")).unwrap();
+    let t = zfs_stale_rescue(&src, "rescue-left-out-pools", &vdb);
+    let about_vdc = |answer: &[&str]| -> Vec<String> {
+        let (p, _) = zfs_stale_plan(&v, &t, &[&["--pools", "rpool"], answer].concat());
+        p.into_iter().map(|p| p.text).filter(|t| t.contains("/dev/vdc")).collect()
+    };
+    let asked = about_vdc(&[]);
+    assert!(asked.len() == 1 && asked[0].contains("left it out: ZFS pool tank; "), "{asked:?}");
+    assert_eq!(about_vdc(&["--accept-empty", "/dev/vdc"]), [""; 0]);
+}
+
 /// QA 22: a pool `tank` exported (GUID 900) on vdb, which --only-disk
 /// keeps, and another `tank` imported (GUID 555) on vdc, which it leaves
 /// out: the other goes with its disk, volume and mount, the exported one

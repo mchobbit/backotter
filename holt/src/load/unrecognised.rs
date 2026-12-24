@@ -289,7 +289,7 @@ const DATA_TYPES: [&str; 8] = [
 const DATA_LABEL_TYPES: [&str; 3] = ["4.2BSD", "HAMMER2", "ext2fs"];
 
 /// What messages call device D, of source name DEV: an LV's `VG/LV`.
-pub(super) fn called(d: &Value, dev: &str) -> String {
+fn called(d: &Value, dev: &str) -> String {
     match (
         d.at(&["dm", "vg"]).and_then(Value::as_str),
         d.at(&["dm", "lv"]).and_then(Value::as_str),

@@ -419,11 +419,12 @@ fn r2stacks_3_the_only_copy_of_an_unmounted_filesystem_is_not_erased() {
     assert!(only_copy(&vm, &t, &[]).is_empty());
 }
 
-/// Where bko-backup left something out (Windows on sdk1, QA 22), each target
-/// that isn't blank is asked about, whatever is on it and whether that can be
-/// read, and `--accept-empty` with the target answers.  Not a blank one, nor
-/// by a run that erases nothing, nor what this session's load wrote; and
-/// nothing is asked without the mark.
+/// Where bko-backup left something out (Windows on sdk1, and /data on a disk
+/// the layout doesn't have; QA 22), each target that isn't blank is asked
+/// about, whatever is on it and whether that can be read, and `--accept-empty`
+/// with the target answers.  Not a blank one, nor by a run that erases
+/// nothing, nor what this session's load wrote; and nothing is asked without
+/// the list.
 #[test]
 fn a_target_that_isnt_blank_is_asked_about_where_something_was_left_out() {
     let mut windows = vec![0u8; 65536];
@@ -439,9 +440,8 @@ fn a_target_that_isnt_blank_is_asked_about_where_something_was_left_out() {
         .partition("sdk", "sdk1", "8:161", 1, START, SECTORS, &windows);
     let plain = run(&src, true, FakeRunner::default());
     let mut v = plain.clone();
-    let disks = v.at_mut(&["storage", "disks"]).and_then(Value::as_array_mut).unwrap();
-    let sdk = disks.iter_mut().find(|d| d.get_str("name") == Some("sdk")).unwrap();
-    sdk.at_mut(&["partitions", "0"]).unwrap().put("left_out", true);
+    let list = vec!["sdk1 (ntfs, UUID 0123456789ABCDEF)", "/data"];
+    v.at_mut(&["storage"]).unwrap().put("left_out", list);
 
     let on = |v: &Value, t: &Tree, extra: &[&str]| -> Vec<String> {
         let p = only_copy(v, t, extra);
@@ -473,7 +473,7 @@ fn a_target_that_isnt_blank_is_asked_about_where_something_was_left_out() {
 
     let t = rescue_of(&src, "rescue-left-out", &windows);
     let p = only_copy(&v, &t, &["--accept-empty", "/dev/vdb"]);
-    let says = "/dev/vdc: it isn't blank (vdc1: ntfs UUID=0123456789ABCDEF), and the restore would erase everything on it; not in the backup, as bko-backup left it out: sdk1 (ntfs, 64 MiB); ";
+    let says = "/dev/vdc: it isn't blank (vdc1: ntfs UUID=0123456789ABCDEF), and the restore would erase everything on it; not in the backup, as bko-backup left it out: sdk1 (ntfs, UUID 0123456789ABCDEF), /data; ";
     assert!(p.len() == 1 && p[0].text.starts_with(says), "{p:?}");
     for stage in ["open", "mount", "restore", "boot", "close"] {
         assert_eq!(on(&v, &t, &["--repo", "/r", "--only", stage]), [""; 0], "{stage}");

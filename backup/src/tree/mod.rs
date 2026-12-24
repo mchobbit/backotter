@@ -2124,21 +2124,10 @@ pub(crate) mod tests {
             ]
         );
         let kept = stored::stored(&l, &NONE);
-        let sets = kept.arr_at(&["storage", "zfs", "tools", "datasets"]);
-        let left_out = sets
-            .iter()
-            .filter(|d| d.get("left_out") == Some(&Value::Bool(true)));
+        let list = kept.arr_at(&["storage", "left_out"]).iter();
         assert_eq!(
-            left_out
-                .filter_map(|d| d.get_str("name"))
-                .collect::<Vec<_>>(),
-            [
-                "zroot/a",
-                "zroot/b",
-                "zroot/off",
-                "zroot/received",
-                "zroot/shut"
-            ]
+            list.filter_map(Value::as_str).collect::<Vec<_>>(),
+            ["a", "b", "off", "received", "shut"].map(|d| format!("ZFS dataset zroot/{d}"))
         );
         // (Where udev says of no device which volume it is.)
         let links = l.at_mut(&["storage", "disks", "1"]).unwrap();

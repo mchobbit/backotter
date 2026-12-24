@@ -12,7 +12,7 @@
 use super::codes::{Problem, ProblemCode};
 use super::commands::{
     Builder, Cmd, LabelPool, Thin, ThinLv, ThinPool, ZERO_HEAD, ZERO_TAIL, label_pool, lvm_argv,
-    lvm_size, no_autoactivation, pool_devices, thin_of, zero, zero_disk,
+    lvm_size, no_autoactivation, pool_devices, thin_of, unimported_pools, zero, zero_disk,
 };
 use super::layout::Layout;
 use super::{RUN_DIR, Stage, shell_quote};
@@ -1595,6 +1595,56 @@ impl Layout {
     pub(crate) fn under_made(&self, src: &str) -> bool {
         !self.made_on_raw(src).is_empty()
     }
+}
+
+/// `dump`'s warnings for the report V of what `Builder::raw_stack_problems`
+/// refuses it for of ZFS, asked of the same two lists, for a backup that has
+/// the volumes' images: each with what gives a dump that load takes.  Not of
+/// a pool that isn't imported, which the dump says already
+/// (`report::unimported_pool_warnings`).
+pub(crate) fn dump_warnings(v: &Value) -> Vec<String> {
+    let mut out = Vec::new();
+    if v.arr_at(&["storage", "zfs", "pools_from_labels"]).is_empty() {
+        return out;
+    }
+    let Ok(l) = Layout::from_json(v.clone()) else {
+        return out;
+    };
+    let pool = |p: &Value| format!("ZFS pool {}", s(p, "name").unwrap_or_default());
+    let dm = l.arr(&["storage", "dm_devices"]);
+    let zfs = l.v.at(&["storage", "zfs"]).unwrap_or(&Value::Null);
+    let said: Vec<String> = unimported_pools(zfs, dm).into_iter().map(pool).collect();
+    let imported = zfs.arr_at(&["tools", "imported_pools"]);
+    for d in l.raw_dms() {
+        let Some(full) = raw_lv(&d) else { continue };
+        let name = s(&d, "name").unwrap_or_default();
+        let why = d.str_at(&["raw_volume", "why"]).unwrap_or_default();
+        let partly = l.made_on_raw(&name).into_iter().map(|x| (x, false));
+        let whole = l.imported_on_raw(&name).into_iter().map(|x| (x, true));
+        for ((what, under), whole) in partly.chain(whole) {
+            if !matches!(under, RawUnder::Zfs) || said.contains(&what) {
+                continue;
+            }
+            let on = |p: &&Value| pool(p) == what && pool_devices(&l, p).0.contains(&name);
+            // (A thin snapshot of a device has its labels.)
+            if !imported.iter().any(|p| on(&p)) {
+                out.push(format!("{what} isn't on {full}, a raw volume ({why}), but its labels are, so load would take the volume for a part of it: bko-holt load refuses this layout; remove {full} (lvremove), if nothing needs it; then dump and back up again"));
+                continue;
+            }
+            let fix = if let Some(origin) = why.strip_prefix("a thin snapshot of ") {
+                format!("remove {origin} and any thin snapshots of {full} (lvremove), if nothing needs them")
+            } else if why == "the origin of thin snapshots" {
+                format!("remove the thin snapshots of {full} (lvremove), if nothing needs them")
+            } else {
+                format!("take {full} out of the pool (`zpool replace` or `zpool detach`)")
+            };
+            let export = what.strip_prefix("ZFS pool ").filter(|_| whole).map_or(String::new(), |n| {
+                format!(", or, if the system can do without the pool, export it (`zpool export {n}`) until the backup is made, which then has it in the volume's image")
+            });
+            out.push(format!("{what} is on {full}, a raw volume ({why}), whose image would be written over the pool load makes there: bko-holt load refuses this layout; {fix}{export}; then dump and back up again"));
+        }
+    }
+    out
 }
 
 impl Builder<'_> {

@@ -5,7 +5,7 @@
 
 use super::{
     MIB, QUBES_LUKS, QUBES_VG, arr, ext4_with, put, qubes_lvs, qubes_plan, qubes_plan_with,
-    qubes_tree, qubes_tree_without, run, s, set_at, set_in, warning_texts,
+    qubes_tree, qubes_tree_without, qubes_vg_text, refusals, run, s, set_at, set_in, warning_texts,
 };
 use crate::json::Value;
 use crate::load::codes::{NoteCode, Notes, Problem, ProblemCode};
@@ -3564,6 +3564,12 @@ fn an_open_luks_on_a_thin_snapshot_is_refused() {
 /// idle thin snapshot `vm-fedora-44-xfce-private` has the same labels.  The
 /// dump takes both LVs raw.
 fn zfs_on_thin_origin() -> Value {
+    let (t, r) = zfs_on_thin_origin_tree();
+    loadable(&run(&t, true, r))
+}
+
+/// `zfs_on_thin_origin`'s tree, not yet dumped.
+fn zfs_on_thin_origin_tree() -> (Tree, FakeRunner) {
     let origin = "vm-fedora-44-xfce-private-1794670063-back";
     let snap = "vm-fedora-44-xfce-private";
     let (t, r) = host();
@@ -3599,7 +3605,7 @@ fn zfs_on_thin_origin() -> Value {
                    "vdevs": {{"tank": {{"name": "tank", "vdev_type": "root", "vdevs": {{"{node}": {{"name": "{node}", "vdev_type": "disk", "path": "{node}"}}}}}}}}}}}}}}"#
             ),
         );
-    loadable(&run(&t, true, r))
+    (t, r)
 }
 
 /// A ZFS pool imported on a raw volume, whose labels no other device has:
@@ -3650,4 +3656,112 @@ fn no_raw_write_under_an_imported_pool() {
     let b = qubes_plan(&guest);
     assert!(!b.problems.iter().any(|x| x.contains("ZFS pool tank")), "{:#?}", b.problems);
     assert_eq!(steps(&b), (false, true));
+}
+
+/// The dump says what load refuses a ZFS pool on a raw volume for, in
+/// `restore_refused` too, and names what helps: without the thin snapshot, or
+/// with the pool exported, load has nothing against the pool, and the dump
+/// says nothing.
+#[test]
+fn the_dump_says_load_refuses_a_pool_on_a_raw_volume() {
+    let origin = "vm-fedora-44-xfce-private-1794670063-back";
+    let (snap, plain) = ("vm-fedora-44-xfce-private", "vm-untrusted-private");
+    let said = |v: &Value| -> Vec<String> {
+        let marked: Vec<_> = refusals(v).into_iter().filter(|(t, _)| t.contains("tank")).collect();
+        assert!(marked.iter().all(|(t, a)| a.is_none() && warning_texts(v).contains(t)), "{marked:?}");
+        marked.into_iter().map(|(t, _)| t).collect()
+    };
+    let refused = |v: &Value| -> Vec<String> {
+        let p = qubes_plan(&loadable(v)).problems;
+        p.into_iter().filter(|p| p.contains("tank")).collect()
+    };
+    let on_origin = format!(
+        "ZFS pool tank is on qubes_dom0/{origin}, a raw volume (the origin of thin snapshots), whose image would be written over the pool load makes there: bko-holt load refuses this layout; remove the thin snapshots of qubes_dom0/{origin} (lvremove), if nothing needs them"
+    );
+    let (t, r) = zfs_on_thin_origin_tree();
+    let v = run(&t, true, r);
+    assert_eq!(refused(&v).len(), 1);
+    assert_eq!(
+        said(&v),
+        [format!("{on_origin}, or, if the system can do without the pool, export it (`zpool export tank`) until the backup is made, which then has it in the volume's image; then dump and back up again")]
+    );
+
+    // Exported: it comes back with the image.
+    let (t, r) = zfs_on_thin_origin_tree();
+    let info = std::fs::read_to_string(t.p("/proc/self/mountinfo")).unwrap();
+    t.file("/proc/self/mountinfo", info.lines().filter(|l| !l.contains(" zfs ")).map(|l| format!("{l}\n")).collect::<String>());
+    let v = run(&t, true, r.with("zpool list -H -o name", ""));
+    assert!(raw_lvs(&v).iter().any(|l| l == origin));
+    assert_eq!((said(&v), refused(&v)), (vec![], vec![]));
+
+    // Without the snapshot (an LV of its own, GONE, in its place).
+    let no_snapshot_but = |t: &Tree, gone: &str| {
+        let vg = qubes_vg_text().replace(&format!("origin = \"{origin}\"\n"), "");
+        t.file("/dev/dm-0", lvm::sample::pv_with(512, 1 << 20, &vg));
+        t.file(&format!("/dev/{}", dm_of(gone)), ext4_with("", "9b0e5c11-0000-4000-8000-0000000001ff"));
+    };
+    let no_snapshot = |t: &Tree| no_snapshot_but(t, snap);
+    let (t, r) = zfs_on_thin_origin_tree();
+    no_snapshot(&t);
+    let v = run(&t, true, r);
+    assert!(!raw_lvs(&v).iter().any(|l| l == origin));
+    assert_eq!((said(&v), refused(&v)), (vec![], vec![]));
+
+    // The pool is on the snapshot itself: without the origin, which LVM then
+    // takes out of the snapshot's record, it is on an LV as any other.
+    for origin_gone in [false, true] {
+        let (t, mut r) = zfs_on_thin_origin_tree();
+        let status = &mut r.answers.get_mut("zpool status -j --json-int -P tank").unwrap();
+        **status = status.replace(&origin.replace('-', "--"), &snap.replace('-', "--"));
+        if origin_gone {
+            no_snapshot_but(&t, origin);
+        }
+        let v = run(&t, true, r);
+        let texts = said(&v);
+        assert_eq!((texts.len(), refused(&v).len()), if origin_gone { (0, 0) } else { (1, 1) }, "{texts:#?}");
+        let fix = format!("remove qubes_dom0/{origin} and any thin snapshots of qubes_dom0/{snap} (lvremove), if nothing needs them, or, if");
+        assert!(origin_gone || texts[0].contains(&fix), "{texts:#?}");
+    }
+
+    // The pool has a device that isn't raw too: load refuses it for the
+    // snapshot's labels as well, and so says the dump.
+    let two = || {
+        let (t, r) = zfs_on_thin_origin_tree();
+        let node = |lv: &str| format!("/dev/mapper/qubes_dom0-{}", lv.replace('-', "--"));
+        for (lv, id) in [(origin, 1), (snap, 1), (plain, 2)] {
+            let cfg = crate::json::parse(&format!(
+                r#"{{"version": 5000, "name": "tank", "state": 0, "txg": 4, "pool_guid": 777, "hostname": "h", "top_guid": {id}, "guid": {id},
+                    "vdev_children": 2, "vdev_tree": {{"type": "disk", "id": {}, "guid": {id}, "path": "{}", "whole_disk": 0, "ashift": 12}}}}"#,
+                id - 1,
+                node(if lv == snap { origin } else { lv })
+            ))
+            .unwrap();
+            let (d, img) = (dm_of(lv), crate::probe::zfs::pack::vdev(2 * MIB, &cfg));
+            t.file(&format!("/dev/{d}"), &img)
+                .file(&format!("/sys/block/{d}/size"), format!("{}\n", img.len() / 512));
+        }
+        let disk = |n: String| format!(r#""{n}": {{"name": "{n}", "vdev_type": "disk", "path": "{n}"}}"#);
+        let status = format!(
+            r#"{{"pools": {{"tank": {{"name": "tank", "state": "ONLINE", "vdevs": {{"tank": {{"name": "tank", "vdev_type": "root", "vdevs": {{{}, {}}}}}}}}}}}}}"#,
+            disk(node(origin)),
+            disk(node(plain))
+        );
+        (t, r.with("zpool status -j --json-int -P tank", &status))
+    };
+    let (t, r) = two();
+    let v = run(&t, true, r);
+    assert_eq!(refused(&v).len(), 2);
+    let mut texts = said(&v);
+    texts.sort();
+    assert_eq!(
+        texts,
+        [
+            format!("{on_origin}; then dump and back up again"),
+            format!("ZFS pool tank isn't on qubes_dom0/{snap}, a raw volume (a thin snapshot of qubes_dom0/{origin}), but its labels are, so load would take the volume for a part of it: bko-holt load refuses this layout; remove qubes_dom0/{snap} (lvremove), if nothing needs it; then dump and back up again"),
+        ]
+    );
+    let (t, r) = two();
+    no_snapshot(&t);
+    let v = run(&t, true, r);
+    assert_eq!((said(&v), refused(&v)), (vec![], vec![]));
 }

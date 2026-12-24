@@ -806,7 +806,8 @@ references are to files and functions.
   it comes back with their bytes.  But a pool that was imported is made (on
   an LV with a thin snapshot, say), and its files are restored into it: it is
   refused like the others above where the image is to be written
-  (`imported_on_raw`, 2026-12-24).
+  (`imported_on_raw`, 2026-12-24).  The dump says so of any pool on a raw
+  volume that load refuses it for, and what helps (`dump_warnings`).
 - **Without `--repo`** neither snapshots nor raw volumes are made;
   `thin_by_hand_note` says so.
 - **`--fit-largest`** (`load/fit.rs`): pools and thin LVs hold no extents

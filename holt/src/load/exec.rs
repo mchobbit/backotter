@@ -2063,8 +2063,10 @@ fn run_core(
         // doesn't know, a repository it can't open), what is there isn't of
         // the snapshot the marks name.
         let mut copied = s != Stage::Restore || there == snap;
-        // Whether anything ran before the Nth command.
-        let any_before = |n: usize| cmds[..n].iter().any(|c| !c.is_note());
+        // Whether anything ran before the Nth command, but what gets load's
+        // own files ready.
+        let ready = |c: &Cmd| c.write.is_some() || c.argv.first().is_some_and(|p| p == "mkdir");
+        let any_before = |n: usize| cmds[..n].iter().any(|c| !c.is_note() && !ready(c));
         for (i, c) in cmds.iter().enumerate() {
             // A stop is taken between commands.
             if ev.stop_asked() {

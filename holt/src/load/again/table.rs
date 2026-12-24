@@ -1519,11 +1519,38 @@ fn nothing_is_mounted_while_a_stage_has_not_ended() {
     }
 }
 
+/// So it is where its first command stopped, on a disk that was blank too,
+/// partitioned in the same run: what shows only then is the stage's.
+#[test]
+fn a_stage_that_stopped_in_its_first_command_has_not_ended() {
+    for (on, at) in [
+        (On::Partition, "mke2fs"),
+        (On::Array, "mdadm --create"),
+        (On::Array, "mkfs.btrfs"),
+        (On::Luks, "luksFormat"),
+        (On::Volume, "pvcreate"),
+        (On::Volume, "mke2fs"),
+    ] {
+        for used in [false, true] {
+            for (json, far) in JSON.into_iter().zip([PartWay, Done]) {
+                let d = Disks::new("again-table-first", on, ["TARGET-1", "TARGET-2"], used);
+                d.stop.set(Some((at, far)));
+                let say = |x: &str| format!("{on:?} {at} {used} {far:?}: {x}");
+                let (code, text, _) = d.go("vdb", A, &CLOSE);
+                assert_eq!(code, EXIT_FAILED, "{}", say(&text));
+                assert!(d.unfinished(), "{}", say(&text));
+                not_mounted(&d, &[&["--only", "mount", "--commit"], json].concat())
+                    .unwrap_or_else(|e| panic!("{}", say(&e)));
+            }
+        }
+    }
+}
+
 /// One whose first command failed and changed nothing left nothing half done:
 /// what was finished there is opened and mounted as before.
 #[test]
 fn a_stage_that_changed_nothing_leaves_nothing_half_done() {
-    for on in [On::Array, On::Luks] {
+    for on in [On::Array, On::Luks, On::Volume] {
         for (s, at) in [(Stage::Assemble, " /dev/vdb3"), (Stage::Format, "/dev/")] {
             let d = Disks::new("again-table-still", on, ["TARGET-1", "TARGET-2"], true);
             onto(&d, "vdb", A, Fate::Whole, &[]).unwrap();
@@ -1532,7 +1559,9 @@ fn a_stage_that_changed_nothing_leaves_nothing_half_done() {
             }
             d.stop.set(Some((at, Before)));
             let run = ["--erase", "/dev/vdb", "--only", s.name(), "--commit"];
-            let (code, text, ran) = d.go("vdb", A, &run);
+            let (code, text, mut ran) = d.go("vdb", A, &run);
+            // (A group's metadata is written into a file first.)
+            ran.retain(|c| !c.is_empty() && !c.starts_with("mkdir "));
             assert_eq!((code, ran.len()), (EXIT_FAILED, 1), "{on:?} {s:?}: {text}");
             assert!(!d.unfinished(), "{on:?} {s:?}");
             for s in ["open", "mount"] {

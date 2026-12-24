@@ -700,8 +700,7 @@ impl Before {
     }
 
     /// Whether the stage that began then has changed nothing: what was there
-    /// still is, as it was, and no partition holds anything else.  (What
-    /// shows only now is in an array or a container that was opened.)
+    /// still is, as it was, and nothing else.
     pub(crate) fn still(
         &self,
         layout: &Layout,
@@ -715,10 +714,7 @@ impl Before {
             let mut all = all.iter();
             f.sha.is_some() && all.any(|(q, g)| p.node == q.node && f.sha == g.sha)
         };
-        self.there.iter().all(|x| same(x, &now))
-            && now
-                .iter()
-                .all(|x| !plain(system, &x.0.node) || same(x, &self.there))
+        self.there.iter().all(|x| same(x, &now)) && now.iter().all(|x| same(x, &self.there))
     }
 
     /// The marks' lines as stage S begins: partition has the leave to wipe

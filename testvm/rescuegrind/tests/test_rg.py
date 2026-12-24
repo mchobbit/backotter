@@ -437,6 +437,7 @@ class Plan(Base):
 
 
 class Build(Base):
+    @unittest.skipUnless(LINUX, "rm --one-file-system: GNU rm only (rg's builds run on the Linux hosts)")
     def test_build_lands_in_the_grind_and_the_real_set_is_unchanged(self):
         w = self.init()
         rc, out, err = self.cli("build", "linux", "--label", "t", "--tree", self.tree, "--run", "b1",
@@ -496,6 +497,7 @@ class Build(Base):
 
 
 class Seed(Base):
+    @unittest.skipUnless(LINUX, "cp --reflink: GNU cp only (rg's builds run on the Linux hosts)")
     def test_seed_copies_checks_and_leaves_the_real_set(self):
         w = self.init()
         im = os.path.join(self.real, "images")

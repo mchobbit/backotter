@@ -107,6 +107,29 @@ pub struct FileSource {
     head: OnceCell<Vec<u8>>,
     /// Opened with `O_DIRECT` (`open_direct`); `head` is then unused.
     direct: bool,
+    /// The first read that failed (`read_error`).
+    failed: OnceCell<(u64, String)>,
+    /// A byte whose block can't be read, for tests (`fail_read`).
+    #[cfg(test)]
+    bad: Option<u64>,
+}
+
+#[cfg(test)]
+thread_local! {
+    static BAD: std::cell::RefCell<Vec<(std::path::PathBuf, u64)>> =
+        const { std::cell::RefCell::new(Vec::new()) };
+}
+
+/// From now on in this thread, a `FileSource` of the file at PATH fails to
+/// read the 4 KiB block with byte AT in it, as a disk with a bad sector does.
+#[cfg(test)]
+pub(crate) fn fail_read(path: &Path, at: u64) {
+    BAD.with(|b| b.borrow_mut().push((path.to_path_buf(), at)));
+}
+
+#[cfg(test)]
+fn bad_of(path: &Path) -> Option<u64> {
+    BAD.with(|b| b.borrow().iter().find(|(p, _)| p == path).map(|x| x.1))
 }
 
 /// What `FileSource` reads in: a multiple of it at a multiple of it (into
@@ -145,6 +168,9 @@ impl FileSource {
             size,
             head: OnceCell::new(),
             direct: false,
+            failed: OnceCell::new(),
+            #[cfg(test)]
+            bad: bad_of(path),
         })
     }
 
@@ -190,6 +216,9 @@ impl FileSource {
             size,
             head: OnceCell::new(),
             direct: true,
+            failed: OnceCell::new(),
+            #[cfg(test)]
+            bad: bad_of(path),
         })
     }
 
@@ -201,6 +230,9 @@ impl FileSource {
             size,
             head: OnceCell::new(),
             direct: false,
+            failed: OnceCell::new(),
+            #[cfg(test)]
+            bad: bad_of(path),
         })
     }
 
@@ -213,7 +245,22 @@ impl FileSource {
             size,
             head: OnceCell::new(),
             direct: self.direct,
+            failed: OnceCell::new(),
+            #[cfg(test)]
+            bad: self.bad,
         }
+    }
+
+    /// The first read that failed so far, in words: "can't be read at byte
+    /// 4096 (Input/output error (os error 5))".  `read_at` ends a failed
+    /// read as it ends one at the device's end, so what must tell an empty
+    /// disk from one it can't read asks here once it has read.  Only an
+    /// error the system gives, at a byte inside `size`: a read that just
+    /// ends early (a tool gave too large a size) isn't a bad sector.
+    pub fn read_error(&self) -> Option<String> {
+        self.failed
+            .get()
+            .map(|(at, why)| format!("can't be read at byte {at} ({why})"))
     }
 
     /// Reads whole 4 KiB blocks: a BSD's or illumos' raw disk device takes
@@ -266,19 +313,36 @@ impl FileSource {
         );
         let mut got = 0;
         while got < len {
-            match self
-                .file
-                .read_at(&mut buf[pad + got..pad + len], offset + got as u64)
-            {
+            let at = offset + got as u64;
+            match self.read_some(&mut buf[pad + got..pad + len], at) {
                 Ok(0) => break,
                 Ok(n) => got += n,
                 Err(e) if e.kind() == std::io::ErrorKind::Interrupted => continue,
-                Err(_) => break,
+                Err(e) => {
+                    if at < self.size {
+                        self.failed.get_or_init(|| (at, e.to_string()));
+                    }
+                    break;
+                }
             }
         }
         buf.truncate(pad + got);
         buf.drain(..pad);
         buf
+    }
+
+    /// One read at byte AT.
+    fn read_some(&self, buf: &mut [u8], at: u64) -> std::io::Result<usize> {
+        #[cfg(test)]
+        if let Some(block) = self.bad.map(|b| b - b % BLOCK) {
+            if at >= block && at < block + BLOCK {
+                return Err(std::io::Error::from_raw_os_error(5));
+            }
+            if at < block && at + buf.len() as u64 > block {
+                return self.file.read_at(&mut buf[..(block - at) as usize], at);
+            }
+        }
+        self.file.read_at(buf, at)
     }
 }
 
@@ -291,7 +355,12 @@ impl ByteSource for FileSource {
         // a direct source reads only the blocks asked for, not the head.
         if !self.direct && offset.saturating_add(len as u64) <= HEAD as u64 {
             let head = self.head.get_or_init(|| self.raw_read(0, HEAD));
-            return MemSource::slice(head, offset as usize, len);
+            let got = MemSource::slice(head, offset as usize, len);
+            // The head cut short by a bad sector: what is after that is
+            // read by itself, unless nothing at all could be read.
+            if got.len() == len || head.is_empty() || self.failed.get().is_none() {
+                return got;
+            }
         }
         self.raw_read(offset, len)
     }
@@ -610,6 +679,43 @@ mod tests {
         let s = FileSource::open(&path).unwrap().with_size(HEAD as u64);
         assert_eq!(s.size(), HEAD as u64);
         assert_eq!(s.read_at(0, 16), data[0..16].to_vec());
+    }
+
+    /// A block that can't be read: what is before it is given, the first
+    /// such read is told by its byte, and neither the device's end nor a
+    /// size past it counts as one.
+    #[test]
+    fn file_source_says_which_read_failed() {
+        let dir = crate::testutil::TempDir::new("bytes-bad");
+        let path = dir.path().join("img");
+        std::fs::write(&path, vec![7u8; HEAD + 8192]).unwrap();
+        let good = FileSource::open(&path).unwrap();
+        good.read_at(0, 16);
+        good.read_at(good.size() - 4, 64);
+        good.read_at(good.size() + 4096, 64);
+        assert_eq!(good.read_error(), None);
+        // A tool's size, larger than the device: its end isn't a bad sector.
+        let long = FileSource::open_sized(&path, good.size() + 4096).unwrap();
+        assert_eq!(long.read_exact_at(good.size(), 512), None);
+        assert_eq!(long.read_error(), None);
+        fail_read(&path, 5000);
+        let bad = FileSource::open(&path).unwrap();
+        assert_eq!(bad.read_error(), None, "nothing was read yet");
+        assert_eq!(bad.read_at(0, 4096).len(), 4096);
+        assert_eq!(bad.read_at(4096, 512), Vec::<u8>::new());
+        let first = bad.read_error().unwrap();
+        assert!(
+            first.starts_with("can't be read at byte 4096 (") && first.contains("os error 5"),
+            "{first}"
+        );
+        // What is after it is still read, in the head too.
+        assert_eq!(bad.read_at(8192, 512), vec![7u8; 512]);
+        assert_eq!(bad.read_at(HEAD as u64, 512), vec![7u8; 512]);
+        assert_eq!(bad.read_error(), Some(first));
+        // The same file by an open that is given its size.
+        let sized = FileSource::open(&path).unwrap().with_size(8192);
+        assert_eq!(sized.read_exact_at(4096, 512), None);
+        assert!(sized.read_error().unwrap().contains(" byte 4096 "));
     }
 
     /// `O_DIRECT` reads (forced here on a file: a test has no block device)

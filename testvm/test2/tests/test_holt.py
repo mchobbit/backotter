@@ -2543,8 +2543,8 @@ class BuildHoltNoLibgccS(unittest.TestCase):
         with open(self.BUILD_HOLT, encoding="utf-8") as f:
             text = f.read()
         for part in ("$OUT/$BIN.part", "$OUT/bko-holt.part"):   # (bko-rescue's, bko-holt's)
-            p = re.escape(f'"{part}"')   # its copy out of the guest, the check, then its chmod and mv
-            self.assertRegex(text, rf" >{p}\n *no_libgcc_s {p}\n *chmod 755 {p}\n *mv {p} ", part)
+            p = re.escape(f'"{part}"')   # its copy out of the guest, the check, then its chmod (and checksum) and mv
+            self.assertRegex(text, rf" >{p}\n *no_libgcc_s {p}\n *chmod 755 {p}\n(?: *sum=.*{p}.*\n)? *mv {p} ", part)
 
     # illumos-cc.sh's vm_illumos_cc: the guest's /tmp/bko-cc, for the VM build and E2 step 2's native tests
     ILLUMOS_CC = os.path.join(WT, "testvm", "holttest1d", "illumos-cc.sh")

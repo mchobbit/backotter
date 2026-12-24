@@ -12,6 +12,7 @@ mod forms;
 mod inverse;
 mod kept;
 mod scrub;
+mod shapes;
 
 fn dump() -> Value {
     parse(

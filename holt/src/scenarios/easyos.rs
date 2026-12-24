@@ -1,6 +1,6 @@
 // ---- EasyOS 7.5.3 -----------------------------------------------------------
 
-use super::{arr, put, s, u};
+use super::{arr, put, s, u, without_sizes};
 use crate::easyos::code;
 use crate::easyos::tests::{DEVUAN, SPECS, cpio, limine_conf, pupstate};
 use crate::fatfs::testimg::{dir, fat16, file};
@@ -354,6 +354,26 @@ fn easyos_live_wkg_not_mounted_mounts_nothing() {
     assert!(!t.p("/run/bko-holt").exists(), "a live EasyOS dump made /run/bko-holt");
 }
 
+/// A read that stops in Limine's stage 2 (the disk's image cut short, so its
+/// FAT is gone too, and refused for that): no boot areas, why, and a warning.
+#[test]
+fn easyos_boot_areas_read_short_are_said() {
+    let t = live_tree(false, Some("0"));
+    let img = std::fs::read(t.p("/dev/vda")).unwrap();
+    t.file("/dev/vda", &img[..30 * 512]);
+    let (v, _) = live_run(&t);
+    assert_eq!(codes(&v, "refusal_codes"), [code::FAT]);
+    let e = eo(&v);
+    assert_eq!(e.get("boot_areas"), Some(&Value::Null));
+    assert_eq!(s(e, &["boot_areas_error"]), "reading stopped at byte 14848 of 1048064");
+    let w: Vec<&str> = arr(&v, &["warnings"])
+        .iter()
+        .filter_map(Value::as_str)
+        .filter(|w| w.starts_with("EasyOS: the dump has no copy of vda's boot areas"))
+        .collect();
+    assert_eq!(w.len(), 1, "{:?}", v.get("warnings"));
+}
+
 /// The disk attached to the rescue system as vdb (`dump --disk
 /// /dev/vdb`): limine.conf names the working partition, which is mounted
 /// read-only to look and again to read it; the release out of the
@@ -375,6 +395,25 @@ fn offline_runner() -> FakeRunner {
         .with(&format!("umount {OWN_PROBE}"), "")
         .with(&format!("mount -t ext4 -o {o} /dev/vdb2 {OWN_WKG}"), "")
         .with(&format!("umount {OWN_WKG}"), "")
+}
+
+/// Offline too, a second disk is marked as load refuses it.
+#[test]
+fn easyos_offline_second_disk() {
+    use super::audit_probe::{ext4, mbr_disk};
+    let t = offline_tree();
+    t.file("/dev/vdc", mbr_disk(&ext4(0x33, "data")));
+    let sys = Sys::new(t.root(), Box::new(offline_runner()), true);
+    let disks = ["/dev/vdb".to_string(), "/dev/vdc".to_string()];
+    let v = crate::other::offline::report(&sys, &disks, "2026-12-12T00:00:00Z").unwrap();
+    let v = without_sizes(v);
+    let marks = arr(&v, &["restore_refused"]);
+    assert_eq!(marks.len(), 1, "{marks:?}");
+    assert_eq!(s(&marks[0], &["accept"]), "--leave-out-disk");
+    assert!(
+        s(&marks[0], &["text"]).starts_with("EasyOS: nothing of the backup's tree is on vdc ("),
+        "{marks:?}"
+    );
 }
 
 /// The partition NAME in the dump V's disks.
@@ -711,6 +750,43 @@ fn easyos_load_from_offline_dump() {
     assert!(!b.notes.iter().any(|n| n.contains("running flags")), "{:?}", b.notes);
 }
 
+/// Another disk, which `dump --disk` was given by a link: the plan names it
+/// as the layout does (disk/by-id/ata-DATA_1), and --leave-out-disk takes
+/// that name and leaves it out.
+#[test]
+fn easyos_leaves_out_a_disk_named_by_a_link() {
+    use crate::load::{Parsed, commands, layout::Layout, target::Mapping};
+    const DATA: &str = "disk/by-id/ata-DATA_1";
+    let t = offline_tree();
+    let mut data = vec![0u8; 8192 * 512];
+    mbr_entry(&mut data, 0, 0, 0x83, 2048, 4096);
+    put(&mut data, 2048, &super::ext4_with("data", "c0ffee00-0000-4000-8000-000000000001"));
+    t.file(&format!("/dev/{DATA}"), &data);
+    let sys = Sys::new(t.root(), Box::new(offline_runner()), true);
+    let devs = ["/dev/vdb".to_string(), format!("/dev/{DATA}")];
+    let v = crate::other::offline::report(&sys, &devs, "2026-12-12T00:00:00Z").unwrap();
+    let l = Layout::from_json(v).unwrap();
+    let plan = |l: &Layout, o: &crate::load::Options| {
+        let m = Mapping { pairs: vec![("vdb".into(), "vdc".into())], ..Mapping::default() };
+        commands::build(l, o, &m).problems
+    };
+    let o = crate::load::Options::new("/run/x/l.json");
+    let flag = format!("--leave-out-disk {DATA}");
+    let p = plan(&l, &o);
+    assert!(p.iter().any(|p| p.contains(&format!("give load {flag}; or"))), "{p:?}");
+    let mut a = vec!["/run/x/l.json".to_string()];
+    a.extend(flag.split(' ').map(str::to_string));
+    let o = match crate::load::parse_args(&a) {
+        Ok(Parsed::Run(o)) => o,
+        x => panic!("{x:?}"),
+    };
+    let left = l.leave_out_disks(&o.leave_out);
+    assert!(left.problems.is_empty(), "{:?}", left.problems);
+    assert!(left.layout.disk(DATA).is_none() && left.layout.disk("vdb").is_some());
+    let p = plan(&left.layout, &o);
+    assert!(!p.iter().any(|p| p.contains(DATA)), "{p:?}");
+}
+
 /// A working partition whose root has lost+found (made by another mke2fs):
 /// recorded, and load leaves mke2fs's (the restore's own then); an older
 /// dump that doesn't say leaves it too.  Other systems: never.
@@ -734,4 +810,10 @@ fn easyos_lost_found_kept_where_the_source_had_one() {
     }
     let b = plan_of(&v, &[]);
     assert!(!stage_text(&b, Stage::Mount).contains("lost+found"));
+}
+
+/// EasyOS with a directory rpm left when it was used as a tool.
+#[test]
+fn easyos_with_a_stray_rpm_database() {
+    super::stray_rpm_database(&live_tree(false, Some("0")), |t| live_run(t).0);
 }

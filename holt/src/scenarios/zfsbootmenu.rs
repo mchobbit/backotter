@@ -129,7 +129,7 @@ pub(super) fn zfsbootmenu(enc: bool) -> (Tree, FakeRunner) {
     let fs = |name: &str, mp: &str, canmount: &str, mounted: &str, keyloc: &str, origin: &str| {
         let ks = if enc { "available" } else { "-" };
         format!(
-            "{name}\tfilesystem\t900\t2000\t96\t{mp}\t{canmount}\t{mounted}\t{e}\t{er}\t{kf}\t{keyloc}\t{ks}\t{origin}\tlz4\t131072\t-\t-\tposix\tsa\tauto\tnone\toff\tsensitive\ton\ton\t1\t-\n"
+            "{name}\tfilesystem\t900\t2000\t96\t{mp}\t{canmount}\t{mounted}\t{e}\t{er}\t{kf}\t{keyloc}\t{ks}\t{origin}\tlz4\t131072\t-\t-\tposix\tsa\tauto\tnone\toff\tsensitive\ton\ton\t1\n"
         )
     };
     let rootloc = if enc {
@@ -169,10 +169,10 @@ pub(super) fn zfsbootmenu(enc: bool) -> (Tree, FakeRunner) {
             ),
         )
         .with(
-            "zfs list -H -p -t filesystem,volume -o name,type,used,available,referenced,mountpoint,canmount,mounted,encryption,encryptionroot,keyformat,keylocation,keystatus,origin,compression,recordsize,volsize,volblocksize,acltype,xattr,dnodesize,normalization,utf8only,casesensitivity,atime,relatime,copies,com.sun:auto-snapshot",
+            "zfs list -H -p -t filesystem,volume -o name,type,used,available,referenced,mountpoint,canmount,mounted,encryption,encryptionroot,keyformat,keylocation,keystatus,origin,compression,recordsize,volsize,volblocksize,acltype,xattr,dnodesize,normalization,utf8only,casesensitivity,atime,relatime,copies",
             &list,
         )
-        .with("zfs get -H -p -t filesystem,volume -s local,received -o name,property,value,source all", &props)
+        .with_zfs_props(&props)
         .with(
             "zpool status -j --json-int -P zroot",
             r#"{"output_version": {"command": "zpool status", "vers_major": 0, "vers_minor": 1}, "pools": {"zroot": {"name": "zroot", "state": "ONLINE",
@@ -593,7 +593,12 @@ fn zfsbootmenu_encrypted() {
     let bt = text(Stage::Boot);
     // The same key, or one newline more or less at the end (libzfs drops
     // one from a passphrase: the ZFSBootMenu guide's `echo ... >` key file).
-    let check = bt.find("sh -c 'cmp -s /root/zroot-passphrase /mnt/bko-target/etc/zfs/zroot.key || echo | cat /mnt/bko-target/etc/zfs/zroot.key - | cmp -s /root/zroot-passphrase - || echo | cat /root/zroot-passphrase - | cmp -s - /mnt/bko-target/etc/zfs/zroot.key || { echo '\\''ZFS encryption root zroot: the restored /etc/zfs/zroot.key is not the key --key-file zroot=/root/zroot-passphrase gave").expect(&bt);
+    // The key file resolved inside the target first (`bko-holt key-path`,
+    // docs/design/geli-zfs-key-link.md), then compared as it resolves.
+    let check = bt
+        .find("sh -c 'k=$(\"${BKO_HOLT:-bko-holt}\" key-path /mnt/bko-target /etc/zfs/zroot.key) || { s=$?; case $s in 3|4) echo '\\''ZFS encryption root zroot: bko-holt key-path refused the restored key file /etc/zfs/zroot.key (above)")
+        .expect(&bt);
+    assert!(bt.contains("exit $s; }; cmp -s /root/zroot-passphrase \"$k\" || echo | cat \"$k\" - | cmp -s /root/zroot-passphrase - || echo | cat /root/zroot-passphrase - | cmp -s - \"$k\" || { echo '\\''ZFS encryption root zroot: the restored /etc/zfs/zroot.key is not the key --key-file zroot=/root/zroot-passphrase gave"), "{bt}");
     let loc = bt
         .find("zfs set keylocation=file:///etc/zfs/zroot.key zroot\n")
         .expect(&bt);
@@ -647,8 +652,51 @@ fn zfsbootmenu_encrypted() {
     });
     let bt: String = b.stage(Stage::Boot).iter().map(Cmd::shell).collect();
     assert!(
-        bt.contains("sh -c 'cmp -s /root/zroot-key /mnt/bko-target/etc/zfs/zroot.key || { echo "),
+        bt.contains("exit $s; }; cmp -s /root/zroot-key \"$k\" || { echo "),
         "{bt}"
     );
     assert_eq!(bt.matches("cmp -s").count(), 1, "{bt}");
+}
+
+/// void-zbm dumped with its pool's bootfs on void-6.12, which was mounted
+/// elsewhere (so `zfs list` says mounted and the dump gives it no source):
+/// the dump warns that load makes the booted root the bootfs (audit
+/// zfs-1).  The same bootfs with void-6.12's own source is no warning, nor
+/// is void-zbm as it is.
+#[test]
+fn a_bootfs_the_backup_has_no_source_for_is_warned_of() {
+    const LIST: &str = "zfs list -H -p -t filesystem,volume -o name,type,used,available,referenced,mountpoint,canmount,mounted,encryption,encryptionroot,keyformat,keylocation,keystatus,origin,compression,recordsize,volsize,volblocksize,acltype,xattr,dnodesize,normalization,utf8only,casesensitivity,atime,relatime,copies";
+    const GET: &str = "zpool get -H -p -o property,value,source all zroot";
+    let said = |v: &Value| {
+        arr(v, &["warnings"])
+            .iter()
+            .filter_map(Value::as_str)
+            .any(|w| w.starts_with("ZFS pool zroot: its bootfs is zroot/ROOT/void-6.12, but the booted root is zroot/ROOT/void, and a backup has no source for zroot/ROOT/void-6.12"))
+    };
+    let bootfs_other = |r: FakeRunner| {
+        let get = r.answers[GET].replace(
+            "bootfs\tzroot/ROOT/void\t",
+            "bootfs\tzroot/ROOT/void-6.12\t",
+        );
+        r.with(GET, &get)
+    };
+    let (t, r) = zfsbootmenu(false);
+    let r = bootfs_other(r);
+    let list = r.answers[LIST].replace(
+        "zroot/ROOT/void-6.12\tfilesystem\t900\t2000\t96\t/\tnoauto\tno\t",
+        "zroot/ROOT/void-6.12\tfilesystem\t900\t2000\t96\t/\tnoauto\tyes\t",
+    );
+    assert_ne!(list, r.answers[LIST]);
+    let v = run(&t, true, r.with(LIST, &list));
+    assert!(said(&v), "{:?}", v.get("warnings"));
+    let (t, r) = zfsbootmenu(false);
+    let v = run(&t, true, bootfs_other(r));
+    assert!(
+        arr(&v, &["storage", "backup_sources"])
+            .iter()
+            .any(|b| b.get_str("path") == Some("/run/bko-be/void-6.12"))
+    );
+    assert!(!said(&v), "{:?}", v.get("warnings"));
+    let (t, r) = zfsbootmenu(false);
+    assert!(!said(&run(&t, true, r)));
 }

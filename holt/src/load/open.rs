@@ -28,7 +28,7 @@
 //! `WRITING` stages'): its commands follow from the same layout, mapping and
 //! keys as assemble's.  `--only open` prints them without `--commit`.
 
-use super::commands::{Builder, Cmd, lvm_argv, zvol_wait};
+use super::commands::{Builder, Cmd, dq_escape, echo_for, lvm_argv, zvol_wait};
 use super::{RUN_DIR, shell_quote};
 use crate::json::Value;
 
@@ -67,8 +67,9 @@ pub(crate) fn on_members(node: &str, members: &[&str]) -> String {
         .collect::<Vec<_>>()
         .join(" ");
     format!(
-        "n=$(basename \"$(readlink -f {qn})\"); for m in {ms}; do b=$(basename \"$(readlink -f \"$m\")\"); [ -e /sys/class/block/\"$b\"/holders/\"$n\" ] || {{ echo \"{} is open, but not on $m (another disk's, or opened without it): left alone; close it, then run open again\" >&2; exit 1; }}; done",
-        node.replace(['"', '\\', '$', '`'], "")
+        "n=$(basename \"$(readlink -f {qn})\"); for m in {ms}; do b=$(basename \"$(readlink -f \"$m\")\"); [ -e /sys/class/block/\"$b\"/holders/\"$n\" ] || {{ {} \"{} is open, but not on $m (another disk's, or opened without it): left alone; close it, then run open again\" >&2; exit 1; }}; done",
+        echo_for(&[&[node][..], members].concat()),
+        dq_escape(node)
     )
 }
 
@@ -235,20 +236,23 @@ impl Builder<'_> {
             .map(|w| shell_quote(w))
             .collect::<Vec<_>>()
             .join(" ");
+            // $s is the script's: each value is escaped, not the message.
+            let (esrc, etgt) = (dq_escape(&src), dq_escape(&tgt));
             let msg = format!(
-                "{src} -> /dev/{tgt}: the table there is this layout's, and {full} is $s bytes there, this plan makes it {} bytes ({}): {} made it; run the stages with the fit that wrote it, or --erase /dev/{tgt} to start again",
+                "{esrc} -> /dev/{etgt}: the table there is this layout's, and {} is $s bytes there, this plan makes it {} bytes ({}): {} made it; run the stages with the fit that wrote it, or --erase /dev/{etgt} to start again",
+                dq_escape(&full),
                 at.bytes,
                 crate::report::human(at.bytes),
-                other.flag(&src)
-            )
-            .replace(['"', '\\', '`'], "");
+                other.flag(&esrc)
+            );
             self.openers.push(
                 Cmd::new(&[
                     "sh",
                     "-c",
                     &format!(
-                        "s=$({lvs}) || exit; s=$(echo $s); [ \"$s\" = {} ] || {{ echo \"{msg}\" >&2; exit 1; }}",
-                        at.bytes
+                        "s=$({lvs}) || exit; s=$(echo $s); [ \"$s\" = {} ] || {{ {} \"{msg}\" >&2; exit 1; }}",
+                        at.bytes,
+                        echo_for(&[&src, &tgt, &full])
                     ),
                 ])
                 .why(format!(
@@ -280,11 +284,47 @@ impl Builder<'_> {
         mountpoint: bool,
         zvols: &[String],
     ) {
-        let illumos = self.fam == Some(crate::other::Family::Illumos);
-        let keep_guid = guid.is_some() && !illumos;
+        let keep_guid = guid.is_some() && self.fam != Some(crate::other::Family::Illumos);
         for (src, dev) in leaves {
             self.open_check(src, dev, keep_guid);
         }
+        let (c, hostid) = self.pool_import(name, here, guid, leaves);
+        let c = c.why(format!(
+            "ZFS pool {name}: imported from its own disks, nothing made or mounted (unless {here} is imported already){}",
+            hostid.map_or_else(String::new, |h| format!(", {}", super::commands::hostid_words(h)))
+        ));
+        self.openers.push(c);
+        for (ds, key) in keys {
+            self.openers.push(zfs_load_key(ds, key));
+        }
+        if mountpoint {
+            self.openers.push(
+                Cmd::new(&["zfs", "set", &format!("mountpoint=/{name}"), here])
+                    .why(format!("{here} mounts where {name} does, as assemble set it")),
+            );
+        }
+        let on_linux = self.fam.is_none_or(crate::other::Family::on_linux);
+        for zv in zvols.iter().filter(|_| on_linux) {
+            self.openers.push(zvol_wait(zv));
+        }
+    }
+
+    /// The import of pool NAME (HERE on this system) from its LEAVES'
+    /// devices alone, by its GUID where load gave the pool the source's
+    /// (else by name), without mounting, under --target, unless a pool
+    /// named HERE is imported already: a `sh -c`, under the source's hostid
+    /// where the dump has one (F6; that hostid given back), with no why.
+    /// The open stage's, and assemble's import again of a pool whose
+    /// source's vdevs record a `devid` or `phys_path` (`pool_rescan`).
+    pub(crate) fn pool_import(
+        &self,
+        name: &str,
+        here: &str,
+        guid: Option<&str>,
+        leaves: &[(String, String)],
+    ) -> (Cmd, Option<u64>) {
+        let illumos = self.fam == Some(crate::other::Family::Illumos);
+        let keep_guid = guid.is_some() && !illumos;
         let mut a: Vec<String> = ["zpool", "import", "-f", "-N", "-o", "cachefile=none", "-R"]
             .iter()
             .map(ToString::to_string)
@@ -319,38 +359,28 @@ impl Builder<'_> {
             ),
             None => format!("zpool list -H -o name {qh} >/dev/null 2>&1 || {import}"),
         };
-        let mut c = Cmd::new(&["sh", "-c", &script]).why(format!(
-            "ZFS pool {name}: imported from its own disks, nothing made or mounted (unless {here} is imported already){}",
-            hostid.map_or_else(String::new, |h| format!(", {}", super::commands::hostid_words(h)))
-        ));
+        let mut c = Cmd::new(&["sh", "-c", &script]);
         if hostid.is_some() {
             c = c.warns();
         }
-        self.openers.push(c);
-        for (ds, key) in keys {
-            let q = shell_quote(ds);
-            let loc = shell_quote(&format!("file://{key}"));
-            self.openers.push(
-                Cmd::new(&[
-                    "sh",
-                    "-c",
-                    &format!("[ \"$(zfs get -H -o value keystatus {q})\" = available ] || zfs load-key -L {loc} {q}"),
-                ])
-                .why(format!("ZFS encryption root {ds}: its key, the one assemble made it with")),
-            );
-        }
-        if mountpoint {
-            self.openers.push(
-                Cmd::new(&["zfs", "set", &format!("mountpoint=/{name}"), here])
-                    .why(format!("{here} mounts where {name} does, as assemble set it")),
-            );
-        }
-        let on_linux = self.fam.is_none_or(crate::other::Family::on_linux);
-        for zv in zvols.iter().filter(|_| on_linux) {
-            self.openers.push(zvol_wait(zv));
-        }
+        (c, hostid)
     }
+}
 
+/// ZFS encryption root DS's key loaded from the file KEY (the one
+/// assemble made it with), unless it is loaded already.
+pub(crate) fn zfs_load_key(ds: &str, key: &str) -> Cmd {
+    let q = shell_quote(ds);
+    let loc = shell_quote(&format!("file://{key}"));
+    Cmd::new(&[
+        "sh",
+        "-c",
+        &format!("[ \"$(zfs get -H -o value keystatus {q})\" = available ] || zfs load-key -L {loc} {q}"),
+    ])
+    .why(format!("ZFS encryption root {ds}: its key, the one assemble made it with"))
+}
+
+impl Builder<'_> {
     /// GELI: the provider read back, then `geli attach` with the key it was
     /// made with (ATTACH: assemble's own key arguments; empty asks on the
     /// terminal, text mode only), unless its .eli node is there.
@@ -467,6 +497,10 @@ mod tests {
         assert!(!ok && err.contains("not on ") && err.contains("/dev/vdb3"), "{err}");
         mk("/sys/class/block/vdb3/holders/dm-0");
         assert_eq!(check(&root, "/dev/mapper/cryptroot", &["/dev/vdb3"]), (true, String::new()));
+        // Named as it is, whatever sh reads into its name.
+        let odd = "/dev/mapper/o'd \"$x`y\\cz";
+        let (ok, err) = check(&root, odd, &["/dev/vdb3"]);
+        assert!(!ok && err.contains(&format!("{odd} is open, but not on ")), "{err}");
         let _ = std::fs::remove_dir_all(&root);
     }
 }

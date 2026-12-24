@@ -55,7 +55,9 @@ FX_SPEC = {
 FAKE_T2 = r'''#!/usr/bin/env python3
 # A stand-in for testvm/test2/t2: records its argv and T2 environment, prints a holt run id.
 import json, os, sys
-keep = {k: v for k, v in os.environ.items() if k.startswith("T2_")}
+KNOWN = ("T2_MAC_ROOT", "T2_HOST_ROOT", "T2_IMAGES", "T2_WORK", "T2_LEDGER", "T2_COPY_ROOT",
+         "T2_HARNESS_STOP", "T2_UNHOLD", "T2_RUN", "T2_CELLS")   # (rg's L2_SCRUB: not what a t2 or a batch above sets)
+keep = {k: v for k, v in os.environ.items() if k in KNOWN}
 with open(os.environ["RG_TEST_T2_LOG"], "a") as f:
     f.write(json.dumps({"argv": sys.argv[1:], "env": keep}) + "\n")
 print("HoltTest2: run t2h-20261210T2100-abcd started")
@@ -65,8 +67,10 @@ sys.exit(int(os.environ.get("RG_TEST_T2_RC", "0")))
 FAKE_T2_HOST = r'''#!/usr/bin/env python3
 # A stand-in for testvm/test2/t2-host tool img pin P...: records its environment, answers as tool_img.py.
 import json, os, sys
+KNOWN = ("T2_MAC_ROOT", "T2_HOST_ROOT", "T2_IMAGES", "T2_WORK", "T2_LEDGER", "T2_COPY_ROOT",
+         "T2_HARNESS_STOP", "T2_UNHOLD", "T2_RUN", "T2_CELLS")   # (as in FAKE_T2)
 with open(os.environ["RG_TEST_PIN_LOG"], "w") as f:
-    json.dump({"argv": sys.argv[1:], "env": {k: v for k, v in os.environ.items() if k.startswith("T2_")}}, f)
+    json.dump({"argv": sys.argv[1:], "env": {k: v for k, v in os.environ.items() if k in KNOWN}}, f)
 stale = os.environ.get("RG_TEST_PIN_STALE") == "1"
 out = {p: {"ok": True, "how": "link", "sha256": "ab" * 32, "bins": {"bko-holt": "cd" * 32},
            "stale": ["bko-holt"] if stale else [], "stale_why": {"bko-holt": "bko-holt: is x, records y"} if stale else {}}

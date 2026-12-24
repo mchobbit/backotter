@@ -286,7 +286,7 @@ fn debian14_plan() {
     let f = text(&b, Stage::Format);
     assert!(f.contains("mkfs.xfs ") && f.contains("mkfs.btrfs ") && f.contains("mkfs.fat "), "{f}");
     let bt = text(&b, Stage::Boot);
-    let key = bt.find(&format!("/mnt/bko-target{HOME_KEY}")).expect(&bt);
+    let key = bt.find(&format!("key-path /mnt/bko-target {HOME_KEY})")).expect(&bt);
     let i = bt.find("update-initramfs -u -k all").expect(&bt);
     let g = bt.find(&format!("\n{INSTALL}\n")).expect(&bt);
     let cfg = bt.find("chroot /mnt/bko-target env LANG=C update-grub\n").expect(&bt);

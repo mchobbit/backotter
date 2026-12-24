@@ -67,7 +67,7 @@ issub() { [ -n "$(subid "$1")" ]; }
 pub fn check_script(t: &str, top: &str, mode: &str, kept: &[String]) -> String {
     let kept: Vec<String> = kept.iter().map(|u| u.to_ascii_lowercase()).collect();
     format!(
-        r#"t=$(readlink -f {t}) || exit 1; top={top}; kept=' {kept} '; errs=; nbad=0; n=0
+        r#"t=$(readlink -f {t}) || exit 1; top={top}; kept={kept}; errs=; nbad=0; n=0
 err() {{ errs="${{errs}}transactional: $*
 "; nbad=$((nbad + 1)); }}
 {SUBVOL_FNS}uuids() {{ awk '
@@ -114,7 +114,8 @@ echo "transactional: {mode}: $n snapshot entries lead to restored kernels and su
 "#,
         t = shell_quote(t),
         top = shell_quote(top),
-        kept = kept.join(" "),
+        // The dump's, so quoted whole: a LUKS header's UUID is any text.
+        kept = shell_quote(&format!(" {} ", kept.join(" "))),
         mode = shell_quote(mode),
     )
 }
@@ -352,7 +353,10 @@ pub fn bls_sorted(entries: &[Value]) -> Vec<&Value> {
         o.then_with(|| vercmp(&ib, &ia))
             .then_with(|| match (ca, cb) {
                 (Some((la, da)), Some((lb, db))) => lb.cmp(&la).then(da.cmp(&db)),
-                _ => std::cmp::Ordering::Equal,
+                // systemd-boot calls these equal, which orders nothing
+                // between two others that differ (sort_by may panic): one
+                // with a counter first, as a dump lists them.
+                _ => cb.is_some().cmp(&ca.is_some()),
             })
     });
     v
@@ -1177,6 +1181,39 @@ mod tests {
         assert!(!bt.contains("/btrfs/../"), "{bt}");
     }
 
+    /// The boot check gets the layout's UUIDs as one quoted word, whatever is
+    /// in them: here a LUKS container's that was closed when the dump was
+    /// made, which load doesn't make and so doesn't refuse.
+    #[test]
+    fn microos_kept_uuids_are_one_quoted_word() {
+        let kept = |uuid: Option<&str>| {
+            let mut v = microos();
+            if let Some(u) = uuid {
+                let c = j(r#"{"type": "crypto_LUKS", "usage": "crypto", "uuid": "", "version": "2"}"#);
+                set_at(&mut v, &["storage", "disks", "0", "partitions", "0", "content"], c);
+                let at = ["storage", "disks", "0", "partitions", "0", "content", "uuid"];
+                set_at(&mut v, &at, Value::Str(u.into()));
+            }
+            let b = plan(&v, &["--repo", "/srv/repo"]);
+            assert!(b.problems.is_empty(), "{uuid:?}: {:?}", b.problems);
+            let script = b
+                .stage(Stage::Boot)
+                .iter()
+                .find_map(|c| c.argv.get(2).filter(|a| a.contains("; kept=")).cloned())
+                .unwrap();
+            let (_, rest) = script.split_once("; kept=").unwrap();
+            let (word, _) = crate::load::shell_word(rest);
+            word.strip_suffix(';').unwrap().to_string()
+        };
+        let real = format!(" bc00-0001 {UUID} ");
+        assert_eq!(kept(None), real);
+        for odd in ["o'dd", "o\"dd", "!#", "o dd", "\u{e9}"] {
+            let mut want = ["bc00-0001", UUID, odd];
+            want.sort_unstable();
+            assert_eq!(kept(Some(odd)), format!(" {} ", want.join(" ")));
+        }
+    }
+
     /// The image's protective MBR has a disk signature (KIWI's), which
     /// sfdisk leaves zero: written after it, as the source's.  A zero one
     /// (sfdisk's, parted's) writes nothing.
@@ -1414,6 +1451,61 @@ mod tests {
         assert!(three < ro3 && ro3 < default, "{r}");
     }
 
+    /// The dump couldn't read the booted slot's read-only flag nor the
+    /// default subvolume: the slot is read-only, as every one is, and the
+    /// default, in boot.transactional too; the stages are the same, and the
+    /// notes say what was taken.
+    #[test]
+    fn microos_unread_slot_and_default() {
+        let read = microos();
+        let mut v = read.clone();
+        set_at(
+            &mut v,
+            &["storage", "btrfs", "0", "default_subvolume"],
+            Value::Null,
+        );
+        set_at(&mut v, &["boot", "transactional", "default"], Value::Null);
+        let subs = v
+            .at_mut(&["storage", "btrfs", "0", "subvolumes"])
+            .and_then(Value::as_array_mut)
+            .unwrap();
+        let slot = subs
+            .iter_mut()
+            .find(|x| {
+                x.get("path")
+                    .and_then(Value::as_str)
+                    .is_some_and(|p| p.ends_with("@/.snapshots/2/snapshot"))
+            })
+            .unwrap();
+        slot.put("readonly", Value::Null);
+        let l = Layout::from_json(v.clone()).unwrap();
+        assert_eq!(
+            l.str_at(&["boot", "transactional", "default", "path"]),
+            Some("@/.snapshots/2/snapshot")
+        );
+        let (a, b) = (
+            plan(&read, &["--repo", "/srv/repo"]),
+            plan(&v, &["--repo", "/srv/repo"]),
+        );
+        assert!(b.problems.is_empty(), "{:?}", b.problems);
+        for st in [
+            Stage::Format,
+            Stage::Mount,
+            Stage::Restore,
+            Stage::Boot,
+            Stage::Close,
+        ] {
+            assert_eq!(text(b.stage(st)), text(a.stage(st)), "{st:?}");
+        }
+        for n in [
+            "whether @/.snapshots/2/snapshot was read-only: restored read-only",
+            "its default subvolume: taken is @/.snapshots/2/snapshot",
+        ] {
+            assert!(b.notes.iter().any(|x| x.contains(n)), "{n}: {:?}", b.notes);
+            assert!(!a.notes.iter().any(|x| x.contains(n)), "{n}");
+        }
+    }
+
     /// `LAST_WORKING_SNAPSHOT` names a slot that gets a new ID (1, shared):
     /// the note gives both IDs; one that isn't in the layout is a problem.
     #[test]
@@ -1597,7 +1689,8 @@ mod tests {
     fn grub_check_runs() {
         let (t, tt, top) = grub_tree();
         let path = fake_btrfs(&t);
-        let kept = vec!["BC00-0001".to_string(), RU.to_uppercase()];
+        // (A UUID with a quote in it is a word of the list like any other.)
+        let kept = ["BC00-0001", "o'dd", &RU.to_uppercase()].map(str::to_string);
         let script = check_script(&tt, &top, "grub", &kept)
             .replace(&format!("{RUN_DIR}/"), &format!("{}/", t.p("/").display()));
         let (ok, out, err) = sh(&script, &path);
@@ -2519,6 +2612,27 @@ mod tests {
                 "a-3+0-3.conf"
             ]
         );
+    }
+
+    /// Entries of one ID, some without a tries counter, in any order a
+    /// layout lists them: always one order (sort_by may panic on one that
+    /// contradicts itself), the one a dump's own list, by name, gives.
+    #[test]
+    fn boot_entries_of_one_id_have_one_order() {
+        let e = |f: &str| crate::json::Obj::new().set("file", f).build();
+        let mut names: Vec<String> = (1..=30).rev().map(|n| format!("aeon+{n}.conf")).collect();
+        names.push("aeon.conf".into());
+        for step in 1..names.len() {
+            // 31 is a prime: each step gives another order.
+            let list: Vec<Value> = (0..names.len())
+                .map(|i| e(&names[i * step % names.len()]))
+                .collect();
+            let got: Vec<&str> = bls_sorted(&list)
+                .iter()
+                .filter_map(|x| x.get_str("file"))
+                .collect();
+            assert_eq!(got, names, "step {step}");
+        }
     }
 
     /// MicroOS with slot 1 and its nested /etc as the source had them

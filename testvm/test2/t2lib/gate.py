@@ -1145,6 +1145,7 @@ EARLY = "early.json"   # gate:selftest's attempt 1, run beside a composite's chi
 TESTS = "tests.jsonl"  # its unit tests, a line per file (T2_SELFTEST_TESTS: t2's UNIT_RUNNER)
 # t2 self-test's limit (s): it ends one that hangs, and is no verdict on a slow machine.  1800 was: over
 # that on Bigfoot (2026-12-22, two FAILs), 2963 s on a Mac at load 40 with 4 jobs (2026-12-24).
+# Past it, its output so far is kept, and says what still ran (t2's unit_tests, hostjob.HostIO.local).
 SELFTEST_S = 5400
 
 

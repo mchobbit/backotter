@@ -461,6 +461,7 @@ fn ostree_unmatched_fstab_warns() {
         "{}",
         w[1]
     );
+    assert_eq!(super::refusals(&v), []);
     let st = v.get("storage").unwrap();
     assert!(st.get("physical_root").unwrap().is_null());
     let paths: Vec<&str> = arr(st, &["backup_sources"])
@@ -474,7 +475,7 @@ fn ostree_unmatched_fstab_warns() {
     // boot.ostree still reads the physical root at /sysroot.
     assert_eq!(s(&v, &["boot", "ostree", "physical_root"]), "/sysroot");
     assert_eq!(arr(&v, &["boot", "ostree", "deployments"]).len(), 2);
-    // No fstab: only the missing `/` is said.
+    // No fstab: only the missing `/` is said, and that load refuses it.
     std::fs::remove_file(t.p("/etc/fstab")).unwrap();
     let v = run(&t, true, kinoite_runner());
     let w: Vec<&str> = arr(&v, &["warnings"])
@@ -484,7 +485,8 @@ fn ostree_unmatched_fstab_warns() {
     assert_eq!(
         w,
         vec![
-            "ostree: /etc/fstab could not be read, so backup_sources has no `/`, storage.physical_root is null and boot.ostree read /sysroot"
+            "ostree: /etc/fstab could not be read, so backup_sources has no `/`, storage.physical_root is null and boot.ostree read /sysroot: bko-holt load refuses this layout"
         ]
     );
+    assert_eq!(super::refusals(&v), vec![(w[0].to_string(), None)]);
 }

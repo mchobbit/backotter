@@ -198,13 +198,15 @@ impl Builder<'_> {
 
     /// The source's LUKS content C as the new passphrase's PBKDF cost is
     /// read from it (`luks_passphrase_keyslot`): without the keyslots
-    /// the dump found a key file opening (`content.key_files`), when
-    /// another keyslot no token holds is left, so a key file's slot never
-    /// lends its cost to the passphrase.  C itself for a dump without the
-    /// field.
-    pub(crate) fn passphrase_cost_view(&self, name: &str, c: &Value) -> Value {
+    /// the dump found a key file opening (`content.key_files`), and TAB's,
+    /// the one crypttab's `key-slot=` names for its key file (given where
+    /// GRUB reads /boot through it only: elsewhere the first keyslot's cost
+    /// stays, audit A29), when another keyslot no token holds is left, so a
+    /// key file's slot never lends its cost to the passphrase.  C itself
+    /// with neither.
+    pub(crate) fn passphrase_cost_view(&self, name: &str, c: &Value, tab: Option<u64>) -> Value {
         let (rec, _) = self.recorded_key_files(name, "", None);
-        let files: Vec<u64> = rec.iter().filter_map(|r| r.slot).collect();
+        let files: Vec<u64> = rec.iter().filter_map(|r| r.slot).chain(tab).collect();
         if files.is_empty() {
             return c.clone();
         }

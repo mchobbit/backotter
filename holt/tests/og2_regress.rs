@@ -74,7 +74,6 @@ fn og2_e937b47e2e69e474() {
 
 /// og2 322f48a8244e45ed: panic at holt/src/probe/lvm.rs `vg_summary`: attempt to multiply with overflow, an extent size of 8190000000000000002 sectors (target lvmtext)
 #[test]
-#[ignore = "og2 322f48a8244e45ed: a VG's sizes past u64 wrap in a release build; the fix changes output"]
 fn og2_322f48a8244e45ed() {
     use bko_holt::json::Value;
     use bko_holt::probe::lvm::{parse_config, vg_summary};
@@ -85,35 +84,34 @@ fn og2_322f48a8244e45ed() {
 }
 
 /// Load's plan of SIG's dump onto blank targets of its disks' own sizes, as
-/// the layout target makes it: its text, or None where load refuses the dump.
-fn og2_plan(sig: &str) -> Option<String> {
+/// the layout target makes it: its exit status, and its text or its refusal.
+fn og2_plan(sig: &str) -> (u8, String) {
     let dump = String::from_utf8(og2_fixture("layout", sig)).unwrap();
     let p = common::plan_onto(&dump, &|_, size| size, &[]).unwrap();
-    assert!(matches!(p.code, 0 | 3 | 4), "exit {}: {}", p.code, p.out);
-    (p.code == 0).then_some(p.out)
+    (p.code, p.out + &p.err)
 }
 
 /// og2 c24ec14ded045932: panic at holt/src/load/commands.rs `mkfs_xfs`: attempt to multiply with overflow, an XFS of `i64::MAX` blocks of 4096 bytes (target layout)
 #[test]
-#[ignore = "og2 c24ec14ded045932: the fix changes load's plan for such a dump (as H2-03's): the user's call"]
 fn og2_c24ec14ded045932() {
-    if let Some(plan) = og2_plan("c24ec14ded045932") {
-        // (2^63 - 1) * 4096 modulo 2^64: what a build without the checks
-        // tells mkfs.xfs.
-        assert!(!plan.contains("size=18446744073709547520"), "{plan}");
-    }
+    let (code, plan) = og2_plan("c24ec14ded045932");
+    assert_eq!(code, 3, "{plan}");
+    assert!(
+        plan.contains("md127: the layout gives blocks 9223372036854775807, more than any device has"),
+        "{plan}"
+    );
+    // (2^63 - 1) * 4096 modulo 2^64: what a build without the checks told
+    // mkfs.xfs.
+    assert!(!plan.contains("size=18446744073709547520"), "{plan}");
 }
 
 /// og2 cc86b89ed51d83a7: panic at holt/src/load/commands.rs `zero_parts`: attempt to add with overflow, a partition of 2^64 - 512 sectors at sector 4096 (target layout)
 #[test]
-#[ignore = "og2 cc86b89ed51d83a7: the fix changes load's plan for such a dump (as H2-03's): the user's call"]
 fn og2_cc86b89ed51d83a7() {
-    if let Some(plan) = og2_plan("cc86b89ed51d83a7") {
-        // Its end wrapped is sector 3584, inside the 4 MiB zeroed at the
-        // disk's start: a build without the checks leaves the partition out.
-        assert!(
-            plan.contains("vda2: its first 4 MiB and its last 1 MiB"),
-            "{plan}"
-        );
-    }
+    let (code, plan) = og2_plan("cc86b89ed51d83a7");
+    assert_eq!(code, 3, "{plan}");
+    assert!(
+        plan.contains("vda2: the layout gives sectors 18446744073709551104, more than any device has"),
+        "{plan}"
+    );
 }

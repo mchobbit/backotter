@@ -39,7 +39,21 @@ DEB_RUN, DEB_ORIGIN = "debian-13-20261116-151543", "214532A60C34"
 KEY = b"mybig512-pass!"
 DRIVE_KEY = b"drive-own-key"
 
-FAKE_SSH = r'''#!/usr/bin/env python3
+# What bs1-d7 runs as ssh, FAKE_SSH's (ssh.py beside it) but for `-O check`, which goes before
+# every action: a Python's start for each of a round trip's ~90 was most of these tests' time.
+# (-S -E: the fake reads the standard library only.)
+FAKE_SSH_SH = r'''#!/bin/bash
+if [[ $# -ge 3 && ${@: -3:1} == -O && ${@: -2:1} == check ]]; then
+    sock= prev=
+    for a; do [[ $prev != -o || $a != ControlPath=* || -n $sock ]] || sock=${a#ControlPath=}; prev=$a; done
+    echo "check ${!#} $sock" >>"$FAKE_T/muxlog"
+    [[ -n $sock && -e $sock ]] || exit 255
+    exit 0
+fi
+exec python3 -S -E "$0.py" "$@"
+'''
+
+FAKE_SSH = r'''
 import base64, os, re, shlex, sys
 T = os.environ["FAKE_T"]
 args = sys.argv[1:]
@@ -51,9 +65,8 @@ if "-O" in args or "-N" in args:
     mux = open(os.path.join(T, "muxlog"), "a")
     if "-O" in args:
         op = args[args.index("-O") + 1]
+        assert op != "check", args     # FAKE_SSH_SH's
         mux.write("%s %s %s\n" % (op, args[-1], sock))
-        if op == "check":
-            sys.exit(0 if os.path.exists(sock) else 255)
         if os.path.exists(sock):
             os.remove(sock)
         sys.exit(0)
@@ -73,14 +86,16 @@ if "-O" in args or "-N" in args:
 cmd, target = args[-1], args[-2]
 if sock is not None and not os.path.exists(sock):
     open(os.path.join(T, "muxlog"), "a").write("no-master %s\n" % target)
-words = shlex.split(cmd)
+m = re.search(r"printf %s ([A-Za-z0-9+/=]+) \| base64 -d", cmd)
+# The library's base64 is ~100 KB, and shlex reads it a character at a time (two thirds of
+# this file's time): split with a word in its place, which no test's words have.
+words = shlex.split(cmd.replace(m.group(1), "LIBRARY_B64", 1) if m else cmd)
 log = open(os.path.join(T, "log"), "a")
 if "bs1-d7" not in words:
     log.write("ssh-other %s %s\n" % (target, cmd))
     sys.exit(1)
 i = words.index("bs1-d7")
 action, rest = words[i + 1], words[i + 2:]
-m = re.search(r"printf %s ([A-Za-z0-9+/=]+) \| base64 -d", cmd)
 lib = base64.b64decode(m.group(1)).decode() if m else ""
 sudo = words[:2] == ["sudo", "-n"]
 if os.path.exists(os.path.join(T, "not-g3")):
@@ -205,7 +220,8 @@ class Base(unittest.TestCase):
         for k in ("id_ed25519", "known_hosts", "id_ed25519.pub", "ssh_host_ed25519_key", "stick-backup-password"):
             (self.keys / k).write_text("x")
         (self.keys / "mybig512-disk-passphrase").write_bytes(KEY)
-        exe(self.t / "ssh", FAKE_SSH)
+        exe(self.t / "ssh", FAKE_SSH_SH)
+        (self.t / "ssh.py").write_text(FAKE_SSH)
         exe(self.t / "backshot1", FAKE_BS1)
         rec = self.runs / DEB_ORIGIN / DEB_RUN
         (rec / "baseline").mkdir(parents=True)

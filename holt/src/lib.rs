@@ -7,6 +7,10 @@
 
 #![cfg_attr(not(test), warn(clippy::unwrap_used, clippy::expect_used))]
 
+// First: its macros stand in for std's in every module after it.
+#[macro_use]
+pub mod print;
+
 pub(crate) mod abroot;
 pub(crate) mod arch;
 pub(crate) mod blockdev;
@@ -24,6 +28,7 @@ pub(crate) mod efi;
 pub mod fatfs;
 pub mod json;
 pub(crate) mod keyboard;
+pub mod keylink;
 pub mod load;
 pub(crate) mod lukscopy;
 pub mod luksfetch;
@@ -66,8 +71,10 @@ pub mod tinyhat;
 pub(crate) mod transactional;
 pub(crate) mod truenas;
 pub(crate) mod tz;
+pub(crate) mod wholedisk;
 pub mod xfslog;
 pub(crate) mod zfs_be;
+pub(crate) mod zfs_text;
 pub(crate) mod zfsbootmenu;
 pub mod zimaos;
 
@@ -158,7 +165,9 @@ pub fn choose_disks(
 /// # Errors
 ///
 /// Why the system can't be dumped: --only-disk off Linux and FreeBSD, an
-/// unsupported system, or what the report found a backup can't follow.
+/// unsupported system, what the report found a backup can't follow, or the
+/// stop signal that ended it (`report::build_with`), which the caller ends
+/// by (`sys::end_if_stopped`).
 pub fn dump_with(
     sys: &sys::Sys,
     disks: &DiskChoice,
@@ -193,7 +202,7 @@ pub fn dump_with(
     }
     osrel::check_supported(os.as_ref())?;
     osrel::check_slackware_current_machine(os.as_ref(), &arch::machine(sys))?;
-    let v = report::build_with(sys, os.as_ref(), &timestamp(), only, &disks.exclude, luks);
+    let v = report::build_with(sys, os.as_ref(), &timestamp(), only, &disks.exclude, luks)?;
     // What the report found that a backup can't follow (Solus's ESP, not
     // mounted: report::refusal).
     match snapcore::refusal(&v)

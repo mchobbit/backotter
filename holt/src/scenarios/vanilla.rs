@@ -1,6 +1,9 @@
 //! Vanilla OS 3 (docs/design/vanillaos.md): its thin LVM disk and `ABRoot`'s A/B roots.
 
-use super::{LINUX, MIB, arr, efi_load_option, put, run, s, set_at, tree_state, u, warning_texts};
+use super::{
+    LINUX, MIB, arr, efi_load_option, put, run, s, set_at, tree_state, u, warning_texts,
+    without_sizes,
+};
 use crate::json::Value;
 use crate::load::RUN_DIR;
 use crate::parttable::ESP;
@@ -211,12 +214,18 @@ pub(super) fn thin_lvm_runner() -> FakeRunner {
 /// the dump's sizes and chunk size, with a spare as the source had, and
 /// root-a and root-b in device-id order, by their names; the format stage
 /// formats init and both thin LVs at their /dev/mapper names, with the
-/// dump's UUIDs and labels, and nothing on the pool's own devices.
+/// dump's UUIDs and labels, and nothing on the pool's own devices.  (There
+/// is no `ABRoot` here, so nothing backs init up, and the dump says that.)
 #[test]
 fn thin_lvm() {
     use crate::load::{Parsed, Stage, commands, layout::Layout, target::Mapping};
     let v = run(&thin_lvm_tree(), true, thin_lvm_runner());
-    assert!(arr(&v, &["warnings"]).is_empty(), "{:?}", v.get("warnings"));
+    let w = arr(&v, &["warnings"]);
+    let init = "LVM: active, but mounted nowhere here: vos-root/init (64 KiB, ext4): ";
+    assert!(
+        w.len() == 1 && w[0].as_str().is_some_and(|w| w.starts_with(init)),
+        "{w:?}"
+    );
     let vg = v.at(&["storage", "lvm", "volume_groups", "0"]).unwrap();
     assert_eq!(s(vg, &["name"]), "vos-root");
     assert_eq!(s(vg, &["physical_volumes", "0", "device"]), "vda3");
@@ -395,7 +404,7 @@ fn thin_lvm() {
     assert_eq!(
         plan(w).problems,
         vec![
-            "thin snapshot vos-root/root-b (of root-a) holds btrfs, which the dump didn't take as a raw volume (it was mounted, or the dump is older than raw volumes): bko-holt load gives a thin snapshot its content only from a raw image"
+            "thin snapshot vos-root/root-b (of root-a) holds btrfs, which the dump didn't take as a raw volume (it was mounted or something on it was open, or the dump is older than raw volumes): bko-holt load gives a thin snapshot its content only from a raw image"
         ]
     );
 
@@ -1387,7 +1396,8 @@ fn vanilla_future_root_btrfs_profiles() {
         crate::osrel::read(&sys).as_ref(),
         "2026-11-04T00:00:00Z",
     );
-    assert!(sys.warnings().is_empty(), "{:?}", sys.warnings());
+    let v = without_sizes(v);
+    assert_eq!(warning_texts(&v), Vec::<String>::new());
     assert!(
         !t.p(&format!("/sys/fs/btrfs/{VANILLA_B}")).exists(),
         "dump's mount of vos-b is gone, and its sysfs with it"

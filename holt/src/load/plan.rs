@@ -76,9 +76,75 @@ fn missing_tools(sys: &Sys, built: &Built) -> Vec<Problem> {
     out
 }
 
+/// The tools that are installed here and don't work, for a run that wipes
+/// the targets: `lvm version` fails and BUILT makes volume groups, `lvm
+/// segtypes` fails and it makes thin pools, or `zpool upgrade -v` fails and
+/// it makes pools (not those that come back with a raw volume's bytes).
+/// None of the three touches a disk.  The assemble stage's commands of the
+/// same tool would fail too, once the partition stage has erased
+/// everything; so it is said before, as for a tool that isn't installed
+/// (`missing_tools`), and no option goes on (the user's decision,
+/// 2026-12-22).  On Linux, zpool answers only once the zfs module is loaded,
+/// which nothing may have done yet: loaded first, as the filesystems' are
+/// (kernelfs.rs `has_driver`).  Not for a run that wipes nothing: a later
+/// stage must not be kept from disks that are erased already.
+fn failing_tools(sys: &Sys, built: &Built) -> Vec<Problem> {
+    let steps = |prog: &'static str| {
+        let assemble = built.stage(Stage::Assemble).iter();
+        assemble.filter(move |c| c.argv.first().is_some_and(|a| a == prog))
+    };
+    // (vgcfgrestore's last argument is the group.)
+    let groups: Vec<&str> = steps("vgcfgrestore")
+        .filter_map(|c| c.argv.last().map(String::as_str))
+        .collect();
+    let problem = |prog: &str, args: &[&str], text: String| {
+        Problem::new(ProblemCode::ToolFailed, text)
+            .with("program", prog)
+            .with("command", format!("{prog} {}", args.join(" ")))
+    };
+    let mut out = Vec::new();
+    // lvcreate makes the thin pools; the other LVs are vgcfgrestore's.
+    let asked = [
+        (!groups.is_empty()).then_some("version"),
+        steps("lvcreate").next().map(|_| "segtypes"),
+    ];
+    let failed = asked
+        .into_iter()
+        .flatten()
+        .find(|a| sys.fails("lvm", &[*a]));
+    if let Some(arg) = failed {
+        let thin = if arg == "segtypes" {
+            "thin pools of the "
+        } else {
+            ""
+        };
+        out.push(problem("lvm", &[arg], format!(
+            "LVM doesn't work here: `lvm {arg}` fails, so the {thin}volume group(s) {} couldn't be made, and the restore would stop with the disks already erased; run it to see why, or start a current rescue stick, then plan again",
+            groups.join(", ")
+        )));
+    }
+    if built.pools.is_empty() || !sys.installed("zpool") {
+        return out;
+    }
+    let linux = crate::other::Family::current().is_none();
+    if linux && sys.runs_commands() && !sys.exists("/sys/module/zfs") {
+        let _ = sys.run("modprobe", &["-q", "zfs"]);
+    }
+    let args = ["upgrade", "-v"];
+    if sys.fails("zpool", &args) {
+        let how = if linux { " (`modprobe zfs`)" } else { "" };
+        out.push(problem("zpool", &args, format!(
+            "ZFS doesn't work here: `zpool upgrade -v` fails, so the pool(s) {} couldn't be made, and the restore would stop with the disks already erased; run it to see why, load ZFS's kernel module{how} or start a current rescue stick, then plan again",
+            built.pools.join(", ")
+        )));
+    }
+    out
+}
+
 /// load's LVM commands take --devices and --devicesfile, which lvm2 has had
 /// since 2.03.12: an older one is a problem for a layout with volume groups.
-/// (An lvm that won't say its version is left to `missing_tools`.)
+/// (An lvm that won't say its version is left to `missing_tools` and
+/// `failing_tools`.)
 fn lvm_problem(sys: &Sys, layout: &Layout) -> Option<Problem> {
     if layout
         .v
@@ -106,7 +172,8 @@ fn lvm_problem(sys: &Sys, layout: &Layout) -> Option<Problem> {
 /// lvm2 with thin support (`lvm segtypes` lists thin-pool), `thin_check`
 /// (thin-provisioning-tools: lvm2 runs it on a pool's metadata when it
 /// activates the pool) and the kernel's dm-thin-pool.  What can't be asked
-/// (no lvm, no kernel release) is left to `missing_tools`.
+/// (no lvm, no kernel release) is left to `missing_tools`, an lvm that fails
+/// to `failing_tools`.
 fn thin_problems(sys: &Sys, layout: &Layout) -> Vec<Problem> {
     use crate::json::Value;
     let thin = layout
@@ -417,9 +484,9 @@ fn zfs_problems(sys: &Sys, layout: &Layout, notes: &mut Notes) -> Vec<Problem> {
         return out;
     }
     // No zpool here, or one that fails: nothing can be said about its
-    // features, and a missing zpool is missing_tools' to report.  One that
-    // answers (exit 0) with no table we can read, or with nothing at all,
-    // leaves them unchecked: a note says so, as no reason to refuse.
+    // features, and that is missing_tools' or failing_tools' to report.
+    // One that answers (exit 0) with no table we can read, or with nothing
+    // at all, leaves them unchecked: a note says so, as no reason to refuse.
     let ran = sys.run("zpool", &["upgrade", "-v"]);
     let known = ran.as_deref().map(zpool_features);
     let mut unchecked: Vec<&str> = Vec::new();
@@ -922,13 +989,29 @@ fn check_listed(
     // A filesystem mounted nowhere at the dump, its only copy on a target
     // this run wipes (load/unbacked.rs, audit r2stacks-3).
     problems.extend(super::unbacked::only_copy_problems(
-        layout, opts, sys, &system, &mapping, &built,
+        crate::other::Family::current(),
+        layout,
+        opts,
+        sys,
+        &system,
+        &mapping,
+        &built,
     ));
     // A same-named stale ZFS pool's label on a target this run wipes
     // (load/unbacked.rs, audit list A entry 6).
     problems.extend(super::unbacked::stale_pool_problems(
-        layout, opts, sys, &system, &mapping, &built,
+        crate::other::Family::current(),
+        layout,
+        opts,
+        sys,
+        &system,
+        &mapping,
+        &built,
     ));
+    // Before zpool is asked for its features: this loads its module.
+    if sys.privileged && target::partition_runs(layout, opts, &system, sys, &mapping) {
+        problems.extend(failing_tools(sys, &built));
+    }
     problems.extend(lvm_problem(sys, layout));
     problems.extend(thin_problems(sys, layout));
     // `--only restore` and `--only boot` write into whatever is mounted at
@@ -1415,6 +1498,159 @@ mod tests {
         assert_eq!(lvm_version("nothing"), None);
     }
 
+    /// What a restore of L onto vdb runs, on S.
+    fn built_of(l: &Layout, s: &Sys) -> Built {
+        let o = opts(&["--map", "vda=vdb"]);
+        let p = target::prepare(l, &o, s);
+        commands::build(&p.layout, &o, &p.mapping)
+    }
+
+    /// `check`'s `tool_failed` problems for L onto vdb with ARGS, on a
+    /// system whose tools are RUNNER's.
+    fn failed_tools(t: &Tree, runner: FakeRunner, l: &Layout, args: &[&str]) -> Vec<Problem> {
+        let s = Sys::new(t.root(), Box::new(runner), true);
+        let mut a = vec!["--map", "vda=vdb"];
+        a.extend(args);
+        let p = check(l, &opts(&a), &s).problems.0;
+        p.into_iter()
+            .filter(|x| x.code == ProblemCode::ToolFailed)
+            .collect()
+    }
+
+    /// An lvm or a zpool that is installed and fails is refused before the
+    /// wipe, for a layout that needs it: naming what it couldn't make.  Not
+    /// for one that doesn't (never asked), a group or pool that assemble
+    /// doesn't make, a tool that isn't installed (`missing_tools`), nor in a
+    /// run that wipes nothing.
+    #[test]
+    fn a_tool_that_fails_is_refused_before_the_wipe() {
+        let t = tree();
+        // (Its PV on a device of the layout, as a dump finds it: a PV on
+        // none is refused on its own account, `unmakeable::lost_pvs`.)
+        let vg = crate::probe::lvm::sample::thin_vg().compact();
+        let on = vg.replacen(r#""device_hint":"/dev/vda3""#, r#""device":"vda3","device_hint":"/dev/vda3""#, 1);
+        assert_ne!(on, vg);
+        let vgs = format!(r#""lvm": {{"volume_groups": [{on}]}}"#);
+        let text = sample::bios_mbr().replace(r#""lvm": {"volume_groups": []}"#, &vgs);
+        let vg = Layout::from_json(crate::json::parse(&text).unwrap()).unwrap();
+        let zfs = zfs_made("{}");
+        let broken = |cmd: &str| FakeRunner::default().exits(cmd, 1);
+        for (cmd, l, prog, words) in [
+            (
+                "lvm version",
+                &vg,
+                "lvm",
+                "LVM doesn't work here: `lvm version` fails, so the volume group(s) vos-root couldn't be made",
+            ),
+            (
+                "lvm segtypes",
+                &vg,
+                "lvm",
+                "LVM doesn't work here: `lvm segtypes` fails, so the thin pools of the volume group(s) vos-root couldn't be made",
+            ),
+            (
+                "zpool upgrade -v",
+                &zfs,
+                "zpool",
+                "ZFS doesn't work here: `zpool upgrade -v` fails, so the pool(s) rpool couldn't be made",
+            ),
+        ] {
+            for args in [&[][..], &["--only", "partition"]] {
+                let p = failed_tools(&t, broken(cmd), l, args);
+                assert_eq!(p.len(), 1, "{cmd} {args:?}: {p:?}");
+                assert!(p[0].text.starts_with(words), "{}", p[0].text);
+                assert!(
+                    p[0].text
+                        .contains("the restore would stop with the disks already erased"),
+                    "{}",
+                    p[0].text
+                );
+                assert_eq!(p[0].str_field("program"), Some(prog));
+                assert_eq!(p[0].str_field("command"), Some(cmd));
+            }
+            // A later stage, on disks that are erased already.
+            for stage in ["assemble", "format", "mount", "restore", "boot", "close"] {
+                let a = ["--only", stage, "--repo", "/srv/r"];
+                let p = failed_tools(&t, broken(cmd), l, &a);
+                assert!(p.is_empty(), "{cmd}, {stage}: {p:?}");
+            }
+            // Not installed; a layout that doesn't need it.
+            let runner = broken(cmd).without(prog);
+            assert!(failed_tools(&t, runner, l, &[]).is_empty(), "{cmd}");
+            let runner = broken(cmd);
+            let calls = runner.calls.clone();
+            assert!(failed_tools(&t, runner, &layout(), &[]).is_empty(), "{cmd}");
+            let calls = calls.borrow();
+            assert!(
+                !calls.iter().any(|c| c == cmd || c == "modprobe -q zfs"),
+                "{calls:?}"
+            );
+        }
+        // The layout has them, and assemble makes none.
+        let s = Sys::new(
+            t.root(),
+            Box::new(broken("lvm version").exits("zpool upgrade -v", 1)),
+            true,
+        );
+        for l in [&vg, &zfs] {
+            let mut b = built_of(l, &s);
+            assert_eq!(failing_tools(&s, &b).len(), 1);
+            b.stages.retain(|(stage, _)| *stage != Stage::Assemble);
+            b.pools.clear();
+            assert!(failing_tools(&s, &b).is_empty());
+        }
+        // One that works.
+        let ok = FakeRunner::default().with("lvm version", "  LVM version:     2.03.31(2)\n");
+        assert!(failed_tools(&t, ok, &vg, &[]).is_empty());
+        let ok = FakeRunner::default().with("zpool upgrade -v", UPGRADE_V);
+        assert!(failed_tools(&t, ok, &zfs, &[]).is_empty());
+        // Not root: `not_root` says it.
+        let s = Sys::new(t.root(), Box::new(broken("zpool upgrade -v")), false);
+        let p = check(&zfs, &opts(&["--map", "vda=vdb"]), &s).problems;
+        assert!(
+            !p.iter().any(|x| x.code == ProblemCode::ToolFailed),
+            "{p:?}"
+        );
+    }
+
+    /// zpool fails until the zfs module is loaded, which nothing on the
+    /// rescue system may have done: the plan loads it, and refuses nothing.
+    #[test]
+    fn zfs_module_is_loaded_before_zpool_is_asked() {
+        #[derive(Default)]
+        struct Unloaded(std::cell::Cell<bool>);
+        impl crate::sys::Runner for Unloaded {
+            fn run(&self, prog: &str, args: &[&str]) -> Option<String> {
+                match (prog, args) {
+                    ("modprobe", ["-q", "zfs"]) => {
+                        self.0.set(true);
+                        Some(String::new())
+                    }
+                    ("zpool", ["upgrade", "-v"]) if self.0.get() => Some(UPGRADE_V.into()),
+                    _ => None,
+                }
+            }
+        }
+        let t = tree();
+        let s = Sys::new(t.root(), Box::new(Unloaded::default()), true);
+        let b = built_of(&zfs_made("{}"), &s);
+        assert_eq!(b.pools, ["rpool"]);
+        assert!(failing_tools(&s, &b).is_empty());
+        // In a plan, before zpool is asked which features it has.
+        let s = Sys::new(t.root(), Box::new(Unloaded::default()), true);
+        let newer = zfs_made(r#"{"from_the_future": "active"}"#);
+        let p = check(&newer, &opts(&["--map", "vda=vdb"]), &s).problems;
+        let has = |c: ProblemCode| p.iter().any(|x| x.code == c);
+        assert!(
+            has(ProblemCode::ZfsFeatureUnknown) && !has(ProblemCode::ToolFailed),
+            "{p:?}"
+        );
+        // Loaded already, and zpool fails all the same: said, not loaded again.
+        t.file("/sys/module/zfs/initstate", "live\n");
+        let s = Sys::new(t.root(), Box::new(Unloaded::default()), true);
+        assert_eq!(failing_tools(&s, &b).len(), 1);
+    }
+
     /// A thin pool needs lvm2's thin-pool, `thin_check` and dm-thin-pool; a
     /// layout without one asks for none of them.
     #[test]
@@ -1782,8 +2018,8 @@ mod tests {
             assert!(zfs_problems(&s, &none, &mut notes).is_empty());
             assert!(notes.0.is_empty(), "{:?}", notes.0);
         }
-        // A zpool that fails, or isn't there, is no note: missing_tools
-        // has the second.
+        // A zpool that fails, or isn't there, is no note: failing_tools
+        // and missing_tools have those.
         let mute = Sys::new(t.root(), Box::new(FakeRunner::default()), true);
         let mut notes = Notes::new();
         assert!(zfs_problems(&mute, &older, &mut notes).is_empty());
@@ -1820,8 +2056,19 @@ mod tests {
     /// A dump with one pool, rpool, carrying FEATURES and LOCAL: all
     /// `zfs_problems` looks at.
     fn zfs_dump(features: &str, local: &str) -> Layout {
+        zfs_dump_on(features, local, "{}")
+    }
+
+    /// `zfs_dump`'s pool on vda2, so that assemble makes it.
+    fn zfs_made(features: &str) -> Layout {
+        let vda2 = r#"{"/dev/vda2": {"vdev_type": "disk", "path": "/dev/vda2"}}"#;
+        let vdevs = format!(r#"{{"vdevs": {{"rpool": {{"vdevs": {vda2}}}}}}}"#);
+        zfs_dump_on(features, "{}", &vdevs)
+    }
+
+    fn zfs_dump_on(features: &str, local: &str, vdevs: &str) -> Layout {
         let pool = format!(
-            "{{\"name\": \"rpool\", \"features\": {features}, \"local_properties\": {local}, \"vdevs\": {{}}}}"
+            "{{\"name\": \"rpool\", \"features\": {features}, \"local_properties\": {local}, \"vdevs\": {vdevs}}}"
         );
         let text = sample::bios_mbr().replace(
             "\"zfs\": {\"pools_from_labels\": [], \"tools\": null}",
@@ -1874,7 +2121,7 @@ mod tests {
         );
         assert!(zfs_problems(&s, &off, &mut Notes::new()).is_empty());
         // No answer from zpool (none installed, or one that fails):
-        // missing_tools has the first, and neither is a reason to refuse
+        // missing_tools' and failing_tools' to say, not this one's
         // (zfs_feature_table_unread has a table we can't read).
         let mute = Sys::new(t.root(), Box::new(FakeRunner::default()), true);
         assert!(zfs_problems(&mute, &older, &mut Notes::new()).is_empty());

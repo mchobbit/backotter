@@ -89,7 +89,10 @@ pub fn disks(sys: &Sys) -> Vec<RawDisk> {
     dirs.into_iter()
         .filter_map(|dir| {
             let path = format!("{dir}/raw");
-            let size = probe_size(&sys.p(&path))?;
+            let Some(size) = probe_size(&sys.p(&path)) else {
+                sys.warn(format!("{path}: nothing can be read: {}", super::NO_DISK));
+                return None;
+            };
             Some(RawDisk {
                 name: name_of(&dir),
                 path,
@@ -258,7 +261,7 @@ pub fn report(
     generated: &str,
 ) -> Value {
     let hostname = sys.run("hostname", &[]).map(|s| s.trim().to_string());
-    let df = parse_df(&sys.run("df", &[]).unwrap_or_default());
+    let df = parse_df(&super::listed(sys, "df", &[], super::NO_MOUNTS));
     let dev_name = |dev: &str| -> Option<String> {
         let (dir, idx) = dev.rsplit_once('/')?;
         Some(format!("{}_{idx}", name_of(dir)))
@@ -272,10 +275,12 @@ pub fn report(
     let mut all: Vec<(RawDisk, Option<crate::parttable::Table>, Vec<Value>)> = Vec::new();
     for d in disks(sys) {
         let Ok(src) = FileSource::open_sized(&sys.p(&d.path), d.size) else {
+            sys.warn(format!("{}: can't read the disk", d.path));
             continue;
         };
         let name = d.name.clone();
         let (t, found) = read_disk(&src, &d, &|n, _| part_name(&name, n));
+        sys.warn_unread(&d.path, &src);
         // An ESP not mounted (so not in the backup) is kept as its bytes,
         // as the other systems' dumps keep theirs (super::esp_image): load
         // writes it back with the table instead of formatting it empty.
@@ -564,7 +569,6 @@ mod tests {
     /// of files, or over 4 GiB) is said, by the dump or by load's plan,
     /// which otherwise formats it empty and reports success.
     #[test]
-    #[ignore = "other-6: an Haiku ESP too big to image is formatted empty unsaid"]
     fn an_esp_too_big_to_image_is_said() {
         use crate::load::{Parsed, Stage, commands, layout::Layout, target::Mapping};
         use crate::parttable::build::mbr_entry;

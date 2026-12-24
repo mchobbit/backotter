@@ -31,9 +31,10 @@ pub(crate) fn detect(sys: &Sys, mounts: &[Mount]) -> bool {
             .is_some_and(|c| karg(&c).is_some())
 }
 
-/// The `ostree=` word of a kernel command line.
+/// The `ostree=` word of a kernel command line (/proc/cmdline's trailing
+/// newline trimmed, so a last `ostree=` word doesn't keep it).
 pub(crate) fn karg(cmdline: &str) -> Option<String> {
-    crate::boot::shell_words(cmdline)
+    crate::boot::shell_words(cmdline.trim())
         .into_iter()
         .find_map(|w| w.strip_prefix("ostree=").map(str::to_string))
 }
@@ -348,6 +349,10 @@ mod tests {
             Some("/ostree/boot.1/default/abc/0")
         );
         assert_eq!(karg("root=UUID=x ro"), None);
+        assert_eq!(
+            karg("root=UUID=x rw ostree=/ostree/boot.1/default/abc/0\n").as_deref(),
+            Some("/ostree/boot.1/default/abc/0")
+        );
         let i = parse_ini(
             "[core]\nrepo_version=1\nmode=bare\n\n# c\n[sysroot]\nreadonly=true\nbootloader=none\n[remote \"default\"]\nurl=quay.io/x@sha256:1\n",
         );

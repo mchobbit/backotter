@@ -198,7 +198,8 @@ class GuestLines(unittest.TestCase):
 
     def test_linux_and_illumos_and_haiku_lines(self):
         got = self.run_lines("linux", {"nproc": "echo 16", "dmesg": "echo '[ 3.1] BUG: unable to handle page fault'"})
-        self.assertRegex(got["l1-hw"][1], r"^16 cpus, \d+ MiB$")   # (this machine's /proc/meminfo)
+        if test_rg.LINUX:   # (this machine's /proc/meminfo)
+            self.assertRegex(got["l1-hw"][1], r"^16 cpus, \d+ MiB$")
         self.assertEqual(got["l1-kernel-log"][0], "FAIL")
         got = self.run_lines("illumos", {"psrinfo": "printf '0 on-line\\n1 on-line\\n'",
                                          "prtconf": "echo 'Memory size: 2048 Megabytes'", "dmesg": "echo ok"})
@@ -561,6 +562,7 @@ class Run(test_rg.Base):
             write(os.path.join(d, sub, "SHA256SUMS"), f"{rg.sha256_file(img)}  {os.path.basename(img)}\n")
         write(os.path.join(d, "done.exit"), "0\n")
 
+    @unittest.skipUnless(test_rg.LINUX, "rm --one-file-system: GNU rm only (rg's builds run on the Linux hosts)")
     def test_profiles_floor_and_the_bad_profile(self):
         w = self.init()
         self.grind_linux(w)

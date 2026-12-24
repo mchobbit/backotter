@@ -256,22 +256,28 @@ pub fn report(
             None => super::firmware_unknown(sys, "dmesg", "`dmesg`", None),
         },
     };
-    let names = disk_names(
-        fam,
-        &sys.run("sysctl", &["-n", "hw.disknames"])
-            .unwrap_or_default(),
-    );
+    let names = disk_names(fam, &super::sysctl_disks(sys, "hw.disknames"));
     // OpenBSD's softraid volumes (softraid.rs): each is a disk in
     // hw.disknames, read as one, and reported as a virtual disk on its
     // chunks, not a disk of its own.
     let volumes = if fam == Family::OpenBsd {
-        super::softraid::parse_bioctl(&sys.run("bioctl", &["softraid0"]).unwrap_or_default())
+        super::softraid::parse_bioctl(&super::listed(
+            sys,
+            "bioctl",
+            &["softraid0"],
+            "softraid volumes are in this dump as disks of their own",
+        ))
     } else {
         Vec::new()
     };
     let mut seen: Vec<DiskSeen> = Vec::new();
     for (name, duid) in names {
-        let text = sys.run_any("disklabel", &[&name]).unwrap_or_default();
+        let text = sys.ask_any("disklabel", &[&name]).unwrap_or_else(|| {
+            sys.warn(format!(
+                "`disklabel {name}` gives no answer: what is on this disk isn't in the dump"
+            ));
+            String::new()
+        });
         let lab = bsdlabel::parse(&text);
         let sector = if lab.bytes_per_sector > 0 {
             lab.bytes_per_sector
@@ -287,7 +293,12 @@ pub fn report(
             serial: duid.clone(),
         };
         let wedges = if fam == Family::NetBsd {
-            parse_wedges(&sys.run("dkctl", &[&name, "listwedges"]).unwrap_or_default())
+            parse_wedges(&super::listed(
+                sys,
+                "dkctl",
+                &[&name, "listwedges"],
+                "this dump doesn't say which of its partitions are mounted",
+            ))
         } else {
             Vec::new()
         };
@@ -343,6 +354,7 @@ pub fn report(
         } else {
             Vec::new()
         };
+        sys.warn_unread(&d.path, &src);
         // The MBR partition the disklabel is in starts where its first
         // partition does: what's found there is that partition's.
         let mut found = found;
@@ -366,12 +378,11 @@ pub fn report(
         });
     }
     // mount(8)'s list.
-    let mounted: Vec<(String, String, String, String)> = sys
-        .run("mount", &[])
-        .unwrap_or_default()
-        .lines()
-        .filter_map(bsdlabel::parse_mount_line)
-        .collect();
+    let mounted: Vec<(String, String, String, String)> =
+        super::listed(sys, "mount", &[], super::NO_MOUNTS)
+            .lines()
+            .filter_map(bsdlabel::parse_mount_line)
+            .collect();
     let mounted_at = |name: &str| -> Vec<String> {
         let mut t: Vec<String> = mounted
             .iter()
@@ -519,7 +530,7 @@ pub fn report(
         ),
         None => Value::Null,
     };
-    let swaps: Vec<Value> = super::swapctl_list(&sys.run("swapctl", &["-l"]).unwrap_or_default())
+    let swaps: Vec<Value> = super::swapctl_list(&super::swaps_listed(fam, sys))
         .into_iter()
         .map(|(file, size)| {
             Obj::new()
@@ -531,6 +542,14 @@ pub fn report(
         .collect();
     let member_refs: Vec<(String, &Content)> =
         members.iter().map(|(n, c)| (n.clone(), c)).collect();
+    let zfs = crate::report::zfs_section(
+        sys,
+        &member_refs,
+        &["/etc/zfs/zpool.cache"],
+        mounted.iter().any(|m| m.2 == "zfs"),
+        &[],
+    );
+    crate::report::unimported_pool_warnings(sys, &zfs, &[], &[], false);
     let mut storage = Obj::new().set("disks", disks_json);
     if !volumes_json.is_empty() {
         storage.put("softraid_volumes", volumes_json);
@@ -539,15 +558,7 @@ pub fn report(
         .set("mounts", mounts_json)
         .set("swaps", swaps)
         .set("fstab", fstab)
-        .set(
-            "zfs",
-            crate::report::zfs_section(
-                sys,
-                &member_refs,
-                &["/etc/zfs/zpool.cache"],
-                mounted.iter().any(|m| m.2 == "zfs"),
-            ),
-        );
+        .set("zfs", zfs);
     let loader = if fam == Family::NetBsd {
         "netbsd"
     } else {

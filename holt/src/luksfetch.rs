@@ -397,6 +397,10 @@ pub(crate) fn run_dump(
     let prog = argv
         .first()
         .ok_or_else(|| DumpFailed::fetch("no archiver".into()))?;
+    // Standard error in a thread of its own, so a full pipe there can't
+    // stop the dump (its last 16 KiB kept).
+    let errs = crate::sys::Aside::new(|mut p: std::process::ChildStderr| tail_of(&mut p))
+        .map_err(|e| DumpFailed::fetch(format!("{prog} wasn't started: no thread for it: {e}")))?;
     // An sftp repository's ssh masters ended when it is done
     // (crate::sftp::Masters), dropped after the wait below.
     let masters = crate::sftp::Masters::for_env(env);
@@ -418,10 +422,7 @@ pub(crate) fn run_dump(
     let mut child = c
         .spawn()
         .map_err(|e| DumpFailed::fetch(format!("{prog} couldn't be started: {e}")))?;
-    let mut err_pipe = child.stderr.take();
-    // Standard error in a thread of its own, so a full pipe there can't
-    // stop the dump (its last 16 KiB kept).
-    let errs = std::thread::spawn(move || err_pipe.as_mut().map(tail_of).unwrap_or_default());
+    let errs = errs.with(child.stderr.take());
     let read = match child.stdout.take() {
         Some(mut o) => read_capped(&mut o, max),
         None => Ok(Vec::new()),
@@ -434,7 +435,7 @@ pub(crate) fn run_dump(
         let _ = child.kill();
     }
     let status = child.wait();
-    let err = errs.join().unwrap_or_default();
+    let err = errs.join().ok().flatten().unwrap_or_default();
     let fail = |body: &mut Vec<u8>, why: DumpFailed| {
         crate::recovery::zeroize_bytes(body);
         Err(why)

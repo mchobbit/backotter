@@ -252,12 +252,20 @@ fn btrfs_ro_from_the_read_only_list() {
         let ro = if snap { "true" } else { "false" };
         assert_eq!(s(x, &["properties", "ro"]), ro, "{}", x.compact());
     }
-    // Without the read-only list: -t s per subvolume, the same properties.
+    // Without the read-only list: -t s per subvolume, the same properties
+    // and flags.
     let mut r = garuda_runner();
     r.answers.remove("btrfs subvolume list -a -r /").unwrap();
     let (asked, calls) = dump(r);
     assert_eq!(gets(&calls, "s"), n, "{calls:#?}");
     assert_eq!(props(&asked), props(&listed));
+    let flags = |subvols: &Value| -> Vec<Value> {
+        let a = subvols.as_array().unwrap();
+        a.iter()
+            .map(|x| x.get("readonly").unwrap().clone())
+            .collect()
+    };
+    assert_eq!(flags(&asked), flags(&listed));
 }
 
 /// Garuda read back and planned (docs/design/garuda.md, "What GA2 found"

@@ -183,7 +183,12 @@ Checks, in this order, and reports all failures at once:
    `--fit-largest PCT` or `--fit SRC=PCT|fill` a smaller target is allowed
    too, and the layout is fitted to it (see "Fitting a disk of another size").
 3. No target disk is in use, and each is named with `--erase` unless it's
-   blank (see "Safety").
+   blank (see "Safety").  Off Linux the system's tools say what is in use
+   (`mount`, `swapctl`, `zpool`, ...): one that gives no answer, asked
+   twice, isn't "nothing".  The disks it leaves in doubt are refused, with
+   `--erase` too (`TargetDisk::use_unknown`): all of them without the mounts
+   or swap; only those that may hold a vdev (ZFS, GELI, LUKS or unreadable
+   content) without the pools, on Linux too while ZFS is loaded.
 4. The stick's tools can recreate every feature the source had: ext4, XFS
    and btrfs feature names, LUKS ciphers and KDFs, md metadata versions,
    ZFS pool features (the check `stick-config.md`'s "Is this stick good
@@ -233,7 +238,10 @@ the table:
   between the two runs again.  A name with a newline, carriage return or
   NUL is a problem: no plan line holds it.
 - MBR: the disk signature, primaries, the extended partition and its logical
-  partitions at their recorded sectors, types and boot flags.
+  partitions at their recorded sectors, types and boot flags.  One with no
+  partition is written as a sector where the dump has its boot code, and is
+  refused where it hasn't; a FAT on a whole disk has no table to write
+  (holt-json.md "What a disk holds itself").
 - Hybrid MBRs are recreated from `protective_mbr.entries` (audit cmds-4,
   fit-1).  sfdisk writes a plain protective MBR (one 0xEE entry, in slot
   1); after it, the partition stage writes the source's four entries over
@@ -347,7 +355,11 @@ live on.
   `thin-pool` segment type, `thin_check` or dm-thin-pool.  So is a pool
   made smaller than the data or metadata its source had in use
   (`data_used_bytes`, `metadata_used_bytes`): that, not the sum of the thin
-  LVs' virtual sizes, is the fit.
+  LVs' virtual sizes, is the fit.  One thin LV alone may be bigger than its
+  pool.  The pool's own devices (`_tdata`, `_tmeta`, `-tpool`, the pool LV and
+  the sub-LVs under them) show the superblock of the thin LV written first
+  into the pool; load makes nothing from that, and holds it to no size.  Each
+  thin LV is held to its own.
   Thin snapshots (Qubes OS's revisions, docs/design/qubes.md) aren't made
   here but by `restore`, each once its origin's content is there:
   `lvcreate --snapshot` in origin order, resized where its size isn't its
@@ -384,6 +396,11 @@ live on.
   from what the LV holds: zero runs stay unprovisioned and a snapshot keeps
   sharing its origin's blocks.  Without `--repo`, neither snapshots nor raw
   volumes are made, and the plan says so.
+  What is on one is held to no mkfs's rules, since load makes nothing there,
+  but a filesystem bigger than the volume is a plan problem, as on every
+  device but a thin pool's own (`load/sizes.rs`, which says what else load
+  makes nothing of): the dump is inconsistent then, and says so in its
+  `restore_refused`.
   With `--repo`, `plan` and every run with a stage up to `restore` first
   list the snapshot's `/.bko-holt` (`load/rawlist.rs`: one `ls` of that
   directory alone, rustic's or restic's): a raw volume's or raw partition's
@@ -421,7 +438,10 @@ live on.
   (an empty one would only be deleted by Timeshift as incomplete); the
   plan says so in a note.  A source whose default is the top level but
   whose superblock has the `default_subvol` flag gets `set-default` of the
-  top level, so the flag comes back too.  The top level's own `ro`
+  top level, so the flag comes back too.  A default the dump couldn't read
+  (null, with that flag) is the subvolume the source had mounted where
+  fstab names none, else at /, with a note; a plan problem when it isn't
+  in the dump's list (the user, 2026-12-22).  The top level's own `ro`
   (subvolume 5, which `btrfs subvolume list` never shows: dump's
   `top_level.readonly`, true on SteamOS's two rootfs; docs/design/steamos.md,
   S3) is set last, in the boot stage's tail after the atimes are put back,
@@ -512,6 +532,13 @@ efivarfs bound in):
    - Debian's family (and Chimera): `update-initramfs -u -k all`.  A dump
      with no generator load knows gets it only where the source has it
      (`boot.initramfs.update_initramfs`), otherwise the plan has a problem.
+     An older dump whose package list is empty (rpm had failed) gets
+     dracut, with a note, on the systems with rpm whose own tool it is
+     (`RPM_DRACUT`; the user, 2026-12-22), not on PCLinuxOS.  A list of
+     names no rpm database of its system has (dpkg's or pacman's, read in
+     its place) is a problem, and so is an empty one whose source had an
+     update-initramfs (`foreign_package_list`).  No list at all isn't: such
+     a dump couldn't read it, and found the generator by its program.
      With RESUME unset or `auto` and a swap device, the resume device a
      restored image's resume hook had picked (its `zz-resume-auto`) goes
      in conf.d while it runs (`UPDATE_INITRAMFS_RESUME`).  With a swap in
@@ -1046,9 +1073,18 @@ bko-holt load LAYOUT.json [--through STAGE | --only STAGE] [--commit]
   encryption root's (by dataset) key or passphrase from a file, instead of a
   prompt.
 - `--accept-empty VG/LV`: an LV whose content the dump couldn't read
-  (inactive then, and not activated for the dump) comes back empty rather
-  than being a problem; `plan` says as what (see `assemble`).  One LV each
-  time; a name that isn't such an LV is a problem.
+  (inactive then, and not activated for the dump), or a raw volume whose image
+  the backup hasn't (2026-12-22), comes back empty rather
+  than being a problem; `plan` says as what (see `assemble`).  Not a raw
+  volume that load makes something on (a LUKS container, LVM, md, ZFS, a
+  btrfs over other devices too): that is refused with it or without, and the
+  source must be dumped and backed up again (qubes.md).  One LV each
+  time; a name that isn't such an LV is a problem.  Also a boot area the
+  dump has no copy of (2026-12-22, `boot_area_missing`; load/bootarea.rs):
+  a partition, or the whole source disk for boot code in none; the restore
+  goes on without it, and `plan` says what is left to do.  A disk that
+  `dump --disk` was given by a link has the rest of that path in its name
+  and its partitions' (`disk/by-id/ata-X1`), and is named so here.
 - `--accept-luks-defaults DEV` (the user's decision, 2026-12-22): a LUKS2
   container whose header metadata the dump couldn't read (`json_error` in
   its content) is made with cryptsetup's defaults rather than being a
@@ -1079,10 +1115,11 @@ bko-holt load LAYOUT.json [--through STAGE | --only STAGE] [--commit]
   The source disk SRC, which holds none of the tree and so is not in the
   backup (an SD card, a data disk), gets no target and isn't made; a target
   that is that disk is refused.  Without it such a disk is a plan problem,
-  which names the flag.  Each stage needs the same.  Any other system's
-  (2026-12-22, load/unmakeable.rs): a disk whose partition table load can't
-  make and that the system doesn't need; what the backup has of it goes into
-  the filesystem above.
+  which names the flag.  SRC is the layout's name for it (`sdb`, or
+  `disk/by-id/ata-X` where `dump --disk` was given a link).  Each stage
+  needs the same.  Any other system's (2026-12-22, load/unmakeable.rs): a
+  disk whose partition table load can't make and that the system doesn't
+  need; what the backup has of it goes into the filesystem above.
 - `--only-disk DISK` and `--exclude-disk DISK` (2026-12-05) name disks
   attached here, unlike `--leave-out-disk`, which names one in the layout:
   `--only-disk` the disks load may use, `--exclude-disk` one to leave alone
@@ -1126,9 +1163,10 @@ The tool erases disks.  So:
 
 1. Dry run by default.  Nothing is written without `--commit`.
 2. A disk that isn't blank is only wiped when named with `--erase` (blank
-   means no partition table, no signature in its first and last MiB, and no
-   holders).  Naming it on the command line is the confirmation; load
-   doesn't ask again.
+   means no partition table, no signature in its first and last MiB, no
+   holders, and no read error there: a disk that can't be read may be the
+   failing one with the only copy of the files).  Naming it on the command
+   line is the confirmation; load doesn't ask again.
 3. These are refused even with `--erase`:
    - the disk the stick booted from (found the way `stick-config.md`'s
      "Finding the config at boot" finds it);
@@ -1474,7 +1512,12 @@ Never the stick's defaults: every feature on or off as the source had it.
 
 - **ext2/3/4**: `mke2fs -t TYPE -O none,F1,F2,...` from dump's
   `features`, minus the ones that record state rather than design
-  (`needs_recovery`, `orphan_present`).  Plus block size (`-b`), inode size
+  (`needs_recovery`, `orphan_present`).  `uninit_bg` (e2fsprogs 1.42's
+  default: RHEL 7, Ubuntu 16.04) is named too, except beside
+  `metadata_csum`, where mke2fs leaves it off whatever it's asked.  The
+  errors behaviour (`tune2fs -e`, in the superblock) goes to `-e` when it's
+  remount-ro or panic; continue, mke2fs's own, adds nothing, so those plans
+  are as before.  Plus block size (`-b`), inode size
   (`-I`), inode count (`-N`), cluster size (`-C`, with bigalloc, whose `-g`
   and `-E resize=` then count clusters a group), flex group
   size (`-G`), reserved blocks (`-m`/`-r`), casefold encoding (`-E
@@ -1490,7 +1533,12 @@ Never the stick's defaults: every feature on or off as the source had it.
   older than 6.13 would refuse metadir.  Plus block, sector and inode size,
   data size and AG size (AG count without them), stripe unit and width,
   internal or external log, its size, version and stripe unit, directory
-  block size, and imaxpct (`-i maxpct=`, dump's `imax_pct`).
+  block size, and imaxpct (`-i maxpct=`, dump's `imax_pct`).  A V4 XFS
+  (no crc) without projid32bit (RHEL 6's mkfs.xfs made them) gets `-i
+  projid32bit=0`: mkfs.xfs turns it on unasked, and the read-back would
+  stop the format after the wipe.  ASCII case-insensitive names (the
+  version bit asciici, `mkfs.xfs -n version=ci`) get `-n version=ci`;
+  plan's kernel check tries them first (below).
 - **btrfs**: `mkfs.btrfs -O` with each of the nine features mkfs.btrfs can
   choose, on (`F`) or off (`^F`); `--mixed` if the source had mixed block
   groups; `--csum`; node and sector size; data and metadata profiles from
@@ -1516,7 +1564,8 @@ device with bko-holt dump's own probe (`holt/src/load/readback.rs`) and
 compares it with the source's content in the JSON: its type, UUID (in any
 case), label, block size (btrfs's sector size; FAT's FAT size, sector and
 cluster size; swap's page size), JFS's superblock version and bcachefs's
-version_min against the version format was asked for.  Features are
+version_min against the version format was asked for, and XFS's asciici
+(a version bit).  Features are
 compared within the set mkfs can choose: ext's settable features, every
 named XFS feature, the nine btrfs ones and mixed_groups, F2FS's settable
 ones, every NILFS2 one, and in all of them any bit the probe can't name.
@@ -1548,8 +1597,10 @@ layout, not the source's.
   with the first release that has each (XFS's sparse to metadir, ext4's
   metadata_csum_seed to casefold, btrfs's free_space_tree,
   block_group_tree and simple_quota, F2FS's casefold; casefold is in doubt
-  on every kernel, since it needs CONFIG_UNICODE, and so is XFS's V4
-  format, one without crc, which needs CONFIG_XFS_SUPPORT_V4), says which
+  on every kernel, since it needs CONFIG_UNICODE, and so are XFS's V4
+  format, one without crc, which needs CONFIG_XFS_SUPPORT_V4, and XFS's
+  ASCII case-insensitive names, which need CONFIG_XFS_SUPPORT_ASCII_CI,
+  off in Debian's 6.19), says which
   are in doubt here, and nothing else.  With none in doubt nothing is run.
   Otherwise the kernel itself is asked: in a mount and a PID namespace of
   its own (`unshare -m -p -f`), on a tmpfs of at most 256 MiB, load's own
@@ -1715,7 +1766,10 @@ Chopin 2026-11-27, with img-speed I12's trial builds of bko-holt.  A
 rescue system whose `zpool upgrade -v` gives no feature table the plan
 can read still refuses nothing, but the plan now says so in a note
 (`zfs_features_unchecked`, newer than 0.2.6), since the feature check
-wasn't made.
+wasn't made.  One where it fails (ZFS's kernel module missing, say) is
+refused since 2026-12-22 (`tool_failed`), before the wipe: `zpool create`
+would fail too, with the disks already erased.  So is an lvm that fails, for
+a layout with volume groups.
 
 ## Encryption
 
@@ -1727,8 +1781,85 @@ The JSON records how each container was made but never a key.
   cost of the source's passphrase keyslot: on deepin the one its own
   `usec-full-crypt` token names, else the first that no token names.  With
   none, a token's slots being made for machine keys, the KDF is cryptsetup's
-  default, benchmarked on this machine.  The keys follow how the original system
-  unlocked itself (below).
+  default, benchmarked on this machine.  A LUKS2 container GRUB reads /boot
+  through has a rule of its own, next.  The keys follow how the original
+  system unlocked itself (below).
+- A LUKS2 container GRUB reads /boot through (`GRUB_ENABLE_CRYPTODISK=y`,
+  /boot's file system on it): GRUB asks for the passphrase, and GRUB before
+  2.14 opens no argon2 keyslot.  So the new passphrase's keyslot is always
+  PBKDF2.  load either copies its iterations and hash from one keyslot of
+  the source, or, where the dump leaves in doubt that they are the
+  passphrase's, copies nothing: cryptsetup benchmarks the iterations on this
+  machine, and a note says so and why, and names the hash (GRUB may take
+  longer to open it than the source's; on a machine slower than the source
+  it may get fewer iterations).  The rule
+  (`luks_grub_passphrase_keyslot`):
+  1. The keyslot that deepin's `usec-full-crypt` token, and no other,
+     names is the passphrase's.  PBKDF2: it is copied, whatever the other
+     keyslots are.  argon2: nothing is copied, whatever GRUB's version, as
+     for any passphrase whose keyslot is argon2: its cost says nothing of
+     PBKDF2's, and another keyslot's isn't the passphrase's.
+  2. Else the passphrase's is one of the keyslots no token names, and none
+     that is known to be a key file's: one the dump found a key file
+     opening, or that crypttab's `key-slot=` names for its key file.  (When
+     all of them are known ones, none is left out.  With no key file named
+     in crypttab, `key-slot=` leaves none out, and its keyslot isn't the
+     typed passphrase's for sure: systemd tries
+     `/etc/cryptsetup-keys.d/NAME.key` in it by itself.)
+  3. Of those, the PBKDF2 one with the most iterations is copied (the first
+     of equals), which has at least the passphrase's.  Nothing is copied:
+     - when none of them is PBKDF2;
+     - when one of them is argon2 and the source's GRUB is 2.14 or later, or
+       the dump doesn't give its version: the passphrase's may be that one,
+       and every PBKDF2 one a key file's, whose cost can be far below what a
+       typed passphrase needs (the dump doesn't try crypttab's key file, nor
+       one only the initramfs knows of);
+     - when the PBKDF2 ones don't all have the same hash: the one with the
+       most iterations may be a key file's, and GRUB may not open a keyslot
+       by its hash (`grub-install` and the like take a LUKS2 container to
+       need sha256: read in GRUB's source, not booted).
+  4. Where 3 has one to copy, the keyslots left out in 2 are looked at too,
+     as a key file may hold the typed passphrase itself, and the keyslots
+     left be other keys'.  Nothing is copied either:
+     - when a PBKDF2 one of them has another hash than the one to copy,
+       however many iterations each has: GRUB may know only one of the two,
+       and the iterations of two hashes don't compare (sha256 gets about
+       three times as many in the same time as sha512);
+     - when a PBKDF2 one of them, of the same hash, has more than twice the
+       iterations of the one to copy (up to twice, it is copied:
+       cryptsetup benchmarks a keyslot's count as the machine is just then,
+       so two made on one machine differ by chance);
+     - when one of them is argon2, GRUB is as in 3, and the hash to copy is
+       neither sha256 nor the source's volume key digest's, which GRUB
+       checked, so GRUB may not know it.  (With either of those it is copied:
+       argon2's cost doesn't compare with PBKDF2's.  Under 100000 iterations
+       a note says that they may be another key's, and how to have them
+       benchmarked afterwards: cryptsetup's benchmark gives millions, or
+       hundreds of thousands on a slow machine, so a lower count was
+       somebody's choice, as for a random key.)
+  5. A benchmarked keyslot's hash, and the volume key's digest's with it:
+     sha256, when a difference of hashes is among the reasons; else the one
+     the PBKDF2 keyslots that may be the passphrase's have.  But the
+     source's digest's, which GRUB checked, when there are none, or when an
+     argon2 keyslot may be the passphrase's and theirs isn't sha256.
+  6. The container's key size is the copied keyslot's, or with none copied
+     the first's, in the dump's order, of those that may be the
+     passphrase's (1 and 2).  Only when there are none is it the dump's
+     first keyslot's: that one can be unbound (`cryptsetup luksAddKey
+     --unbound`), with a key of its own, of another size than the volume
+     key.
+
+  Known limits: an older GRUB with argon2 patched in is taken for the
+  release when its package has GRUB's usual name, or it isn't in the system
+  at all (Libreboot's), so a key file's PBKDF2 cost can then be copied,
+  unsaid; of several PBKDF2 keyslots of one hash the strongest may be a key
+  file's, which costs GRUB more time than the source's did; with two
+  keyslots that deepin's token names, or one that another token names too,
+  rule 2 holds, and those stay out; and rule 1 copies deepin's keyslot with
+  whatever hash it has, unsaid also where GRUB may not know it (sha512, say,
+  beside another keyslot's sha256 and a sha256 digest), though deepin's
+  installer itself writes sha256 and makes a /boot of its own, outside the
+  container.
 - Tokens (systemd-tpm2, systemd-fido2, clevis) can't be restored: they're
   bound to hardware or to keys the backup doesn't hold.  `plan` lists them,
   and `status` reminds the administrator to enroll them again after the
@@ -1887,13 +2018,14 @@ as its crypttab and its encryption roots' `keylocation` recorded it:
   iterations (`--pbkdf-force-iterations`), LUKS2 that keyslot's KDF,
   memory, threads and time (or PBKDF2 hash and iterations) from the
   header's record.  The new passphrase's LUKS2 cost comes from the first
-  keyslot no token holds and no recorded key file opened (LUKS1: still
+  keyslot no token holds and no recorded key file opened (when GRUB reads
+  /boot through it, by that rule, above; LUKS1: still
   `keyslot_iterations`, the first active slot's, which is the key file's
   should it come first: the dump has no other slot's count; Calamares
   puts the passphrase in slot 0).  The boot step first checks the
   restored file is a regular file in the restored tree reached through no
-  link (`readlink -f`); if not, it adds no slot of it, prints a
-  `warning:`, and goes on (the temporary key is still removed, the new
+  link (`bko-holt key-path --expect`, below); if not, it adds no slot of
+  it, prints a `warning:` the terminal sees, and goes on (the temporary key is still removed, the new
   passphrase's slot stays: crypttab doesn't name the file, so nothing at
   boot needs it).  A recorded path the restore doesn't bring back or not
   written plainly, a slot the LUKS version hasn't or a token holds, a
@@ -1901,6 +2033,55 @@ as its crypttab and its encryption roots' `keylocation` recorded it:
   temporary key or whose passphrase is a key group's: a note each, no
   slot of it added.  A second recorded file on another slot: a note, no
   slot (one key file per container).
+- Every key file the boot stage gives a keyslot (crypttab's, the encrypt
+  hook's, a recorded one) is read as the restored system reads it: each
+  symbolic link on its path followed inside the restored tree, as a chroot
+  there would follow it, never in the rescue system (whose own file an
+  absolute link would otherwise name, and whose tree a relative link's
+  `..` could climb into above it).  The key steps run before /dev, /proc,
+  /sys and /run are bound into the tree, so each starts with `bko-holt
+  key-path T KEY` (crate::keylink; called as `"${BKO_HOLT:-bko-holt}"`,
+  exec giving a key step `BKO_HOLT`, so the plan names no machine's path),
+  and cryptsetup gets the file it prints.  A plain file (every guest so
+  far) is itself: the same keyslot, at the same cost, as before; only the
+  plan's text gained the call.  It refuses a loop, a missing or dangling
+  path, a directory, FIFO or device, and a path that leads under /dev,
+  /proc, /sys or /run or through them (the dump's rule, below): exit 3
+  with no link on the path, 4 with one.  Then, where the temporary key
+  would be removed next (crypttab's key file, GRUB's cryptodisk, the
+  hook's file the dump didn't record), the step fails before any keyslot
+  is added, so the temporary key stays, still opens the container, and
+  the boot stage can run again once the file is put back as the source
+  had it; for a link, its text says to start again from the format stage
+  with `--key-file NAME=FILE` (and the same at the boot stage) otherwise,
+  since a `--key-file` given to the boot stage alone can't add a keyslot
+  to a container the temporary key made.  With crypttab's `key-slot=N` it
+  says instead to put a key in keyslot N by hand (`luksAddKey
+  --key-slot=N`, with the temporary key) and run the boot stage again with
+  `--key-file NAME=FILE`: a format stage that sees no link leaves keyslot
+  N free for the key file again.  With `--key-file` a key file
+  with no link on its path fails the step the same way, as a missing key
+  file always failed it; one refused with a link gets no keyslot and a
+  `warning:` once `--key-file`'s key is shown to open the container (with
+  crypttab's `key-slot=N`, to open keyslot N, the only one the restored
+  boot tries), as the plan's note for a link the dump found, else fails,
+  nothing changed.  After a format stage without `--key-file` (the
+  container made with the temporary key), that `--key-file` step also
+  removes the temporary key's keyslot, once the key file's keyslot is in
+  place (or, for a link or a refused recorded key file, `--key-file`'s
+  key opens the container), while the run still has the key; that key
+  is tested again right before the removal (a failed luksAddKey ends the
+  step first) and must still open it after, else the step fails
+  (2026-12-21, crypttab-key-link.md).
+  A recorded key file crypttab doesn't name warns and adds none, with
+  `--key-file` or without (another keyslot opens it: `--key-file`'s, or
+  the new passphrase asked for beside the temporary key).  The dump records where a crypttab key file behind a
+  link leads (`key_file_resolved`, `key_file_regular`, holt-json.md "A
+  crypttab key file behind a link"): one leading under /dev, /proc, /sys
+  or /run (or through them), dangling, a loop or not a regular file is
+  refused at plan time as one on another device is
+  (`key_file_unrestorable`; with `--key-file` a note, and no boot step of
+  it).  docs/design/crypttab-key-link.md.
 - Volumes OpenRC's dmcrypt opens (`/etc/conf.d/dmcrypt`, the dump's
   `storage.dmcrypt`) and ugrd's containers (`config.toml`'s
   `[cryptsetup.NAME]`, `boot.initramfs.ugrd`) are crypttab's when
@@ -1912,9 +2093,12 @@ as its crypttab and its encryption roots' `keylocation` recorded it:
 - The restored keyslots of such a container (as on Manjaro's GRUB-read
   path, and the hook's without a recorded slot) aren't the source's slot
   for slot (a recorded `key_files` slot is, above): without `--key-file`, slot 0 is
-  empty once the temporary key is removed, slot 1 is the new passphrase at
-  the source's first keyslot's cost (LUKS1: its PBKDF2 iterations), and
-  slot 2 the key file at cryptsetup's default PBKDF; with `--key-file`,
+  empty once the temporary key is removed, slot 1 is the new passphrase
+  (LUKS2: at the cost the rule above gives it on the GRUB-read path, else
+  the source's first keyslot's; LUKS1: its PBKDF2
+  iterations), and slot 2 the key file at the cost of the source's
+  keyslot crypttab's `key-slot=` names, else of its keyslot no token names
+  asking for the least memory (LUKS1: cryptsetup's default); with `--key-file`,
   slot 0 is its key and slot 1 the key file.  Functionally the same: the
   passphrase opens it at GRUB, the key file in the initramfs.  A
   `--key-file` holding the key file's own bytes already opens it, so no
@@ -1949,6 +2133,21 @@ five were closed on 2026-11-05 (bko-holt 0.2.0):
    properties and encryption roots.  Today it asks for a fixed list of
    columns, which loses everything else.  It also needs the full vdev tree of
    each imported pool, including log, cache and spare vdevs.
+   When `zpool` or `zfs` fails, or runs out of its 10 minutes for a walk
+   through the datasets, the dump says so in `storage.zfs.tools.error`, and
+   load refuses the layout.  It also refuses one without a pool's vdev tree
+   (`zpool status` failed), one with a pool that wasn't imported, whose
+   labels alone are on the disks (`commands::unimported_pools`, which the
+   dump asks too: exported and destroyed ones, and any while `zpool list`
+   gave no answer; not a hot spare's or cache device's label, an imported
+   pool's namesake or a pool inside raw volumes), and one with an encrypted
+   clone outside its encryption root.
+   Each is a warning that is also in the layout's `restore_refused`
+   (`Sys::warn_refused`), so `dump` prints it on standard error and
+   bko-stick-backup says it before it asks and ends PARTIAL
+   (stick-backup.md, "What the dump warns of").  With no ZFS, or a zfs that
+   answers, nothing is said.  bko-rescue waits an hour for a bug report,
+   whose dump may need up to five such walks.
 2. **btrfs**: subvolume flags (read-only), properties (compression), and
    qgroups.
 3. **XFS**: the external log's device, when there is one.

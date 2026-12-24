@@ -300,6 +300,7 @@ struct PollFd {
 const POLLIN: c_short = 1;
 pub const SIGHUP: c_int = 1;
 pub const SIGINT: c_int = 2;
+pub const SIGQUIT: c_int = 3;
 pub const SIGTERM: c_int = 15;
 pub const SIGKILL: c_int = 9;
 /// `pid_t`: an int in every family (the header test checks its size).
@@ -903,6 +904,7 @@ pub fn abi_lines() -> Vec<String> {
     v.push(format!("const POLLIN {:#x}", POLLIN));
     v.push(format!("const SIGHUP {:#x}", SIGHUP));
     v.push(format!("const SIGINT {:#x}", SIGINT));
+    v.push(format!("const SIGQUIT {:#x}", SIGQUIT));
     v.push(format!("const SIGTERM {:#x}", SIGTERM));
     v.push(format!("const SIGKILL {:#x}", SIGKILL));
     v.push(format!("size pid_t {}", size_of::<Pid>()));

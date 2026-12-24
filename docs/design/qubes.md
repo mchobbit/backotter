@@ -552,13 +552,26 @@ references are to files and functions.
   `raw_volume` {`image`, `why`, and `qube` and `volume` when qubes.xml
   names it, and `activated`}, and `storage.backup_sources` gets an entry of fstype `raw`
   with `from: null` and the path `/.bko-holt/raw/VG/LV.img`. The rule, in
-  order: a mounted LV never; a Qubes `volatile` volume never; a volume
+  order: a mounted LV never, nor one in use under what load makes on it
+  (`stacked_in_use`, immutable-1, 2026-12-19: a holder in sysfs that load
+  makes again (`made_again`: a LUKS container, an md array or an LV of
+  another group on it), open whether or not anything on it is mounted; or a
+  device the kernel lists for a mounted btrfs or bcachefs, under
+  `/sys/fs/btrfs/UUID/devices` or `/sys/fs/bcachefs/UUID/dev-N/block`, so
+  not a thin snapshot that only shares its UUID. A holder load doesn't make
+  (a kpartx partition mapping, a hand-made linear, dm-integrity, bcache, a
+  plain dm-crypt) keeps the LV raw, as before (audit b1 review): load
+  writes its image with nothing over it, and would otherwise make it empty
+  and lose a disk image. Not a ZFS pool's member: ZFS shows no holder, and
+  a thin snapshot of a member has the same labels; load refuses a pool it
+  would make over a raw volume, below); a Qubes
+  `volatile` volume never; a volume
   qubes.xml names, with its revisions and `-snap`; a thin snapshot; the
   origin of one; an LV holding a partition table; an LV holding nothing
   bko-holt recognises, or a type load can't make (`MADE`); a PV of a volume
   group that lies on idle LVs alone and has no active LV (`inner_vgs`: a
   guest's, straight on its disk; 2026-12-03). An unmounted
-  filesystem load can make stays a filesystem, unless dump activated the LV
+  filesystem load can make stays a filesystem, unless a dump activated the LV
   (below). Except for the qubes.xml
   lines the rule is every system's, not only Qubes's.
 - **dump doesn't write the images.** It lists them; whoever makes the
@@ -587,6 +600,45 @@ references are to files and functions.
   down with its last thin LV, and one that was down and stays up is
   deactivated. On Qubes all the LVs are normally active (its snapshots are
   `-kn`, Q0), so this does nothing; a volatile volume is never activated.
+  A guest that is started while they are activated (2026-12-22): each LV is
+  looked at again (`dmsetup info`) just before its `lvchange`, and one that
+  is active by then is left as any running guest's: not let go, not in the
+  record. Activated once more, its device would be read-only under that
+  guest: by `--setro`, or, a linear one's, by a new table (by its source, LVM
+  skips an active LV only where its mode is what `read_only_volume_list` asks
+  for; not tried). But if the record of a dump that still runs names it, it
+  is that dump's, which began at the same time: raw here too. A thin one that
+  something keeps open for a second before its `--setro` stays read-write;
+  it is the dump's as the others are, but LVM doesn't let it go while it is
+  open. (Udev looks into a new device too, and closes it.) After a stop
+  signal (a Ctrl-C ends a look as well) nothing more is activated or set
+  read-only. The moment between a look and the command is left.
+- **A dump that is ended early** (2026-12-22; before that it left them
+  active, and the next dump took one with a plain filesystem for a running
+  guest's: not in the backup, made empty by a restore, without a word).
+  Before the first `lvchange` the dump writes a record,
+  `/run/bko-holt/dump-lvs.PID.START` (0600: this boot's ID, its pid and when
+  that process started, the LVs, the pools they bring up); it goes when they
+  are let go.
+  - *SIGINT, SIGTERM and SIGHUP* are held back from then on
+    (`sys::HeldSignals`): the dump finishes its step (`Activated::go_on`),
+    lets the LVs go, writes no layout and dies of the first signal that
+    came. A second Ctrl-C ends it at once; a second SIGTERM or SIGHUP
+    doesn't (`timeout` sends two, and so does a dropped ssh session;
+    `timeout -s INT`'s two may end it at once). With nothing to activate,
+    the signals do what they always did.
+  - *Killed* (SIGKILL, that second Ctrl-C): the next dump (`leftovers`), before
+    it looks which LVs are inactive, reads the records of this boot whose
+    process is gone, and lets go what of them is active, read-only
+    (`blockdev --getro`) and not open. Then it activates them for itself, as
+    ever. One that is open, or read-write (its dump was killed between a thin
+    LV's `lvchange` and `blockdev`, or somebody activated it since), stays, is
+    raw all the same, and is said; one that is both is a guest's by now, and
+    as any active LV (its record stays, as a dump that can't let a thin LV go
+    sets it read-write too). Those of a dump that still runs are raw here
+    too, and its own to let go. On the rescue stick no record is looked at
+    while a source is open: `source open` activated its LVs, read-only as
+    well.
 - **Left alone**, each with its reason in the warning (below): RAID, cache,
   VDO and mirror LVs, classic snapshots and their origins, external origins
   and thin LVs with one; a VG with a lock type, a clustered or shared, an
@@ -611,6 +663,22 @@ references are to files and functions.
   0 mapped bytes or in a pool with 0 data in use (only `dmsetup status`
   knows either, not LVM's metadata), and the LVs of a VG that lies in raw
   volumes.
+- **Active LVs mounted nowhere** (`warn_unmounted_lvs`; 2026-12-22, before
+  that silent until load's note): one warning names those with a filesystem
+  load makes that no backup source has: a running container's (mounted in
+  the container alone), or one somebody activated by hand. And those with
+  what nothing here has open (`unopened`), a running virtual machine's
+  straight on its disk: a closed LUKS container, a member of no md array in
+  the dump, a PV of no group in it, or a device of a ZFS pool that isn't
+  imported, for which load refuses the dump (said in a warning of its own,
+  `ZFS: VG/LV (pool NAME): ...`). Of one a guest activated while the dump
+  ran (left as any running guest's, above), which the dump never read,
+  whatever else it holds but swap: a PV of a group the dump has, an XFS's
+  external log, a cache device, any other type. Not named: a raw
+  volume, an LV of a VG that lies in raw volumes, a layer of an LV, a classic
+  snapshot, a volatile volume; nor a pool's with an imported one's name
+  (`stale_pool_warnings` says it). (The rescue stick's backup stops before its
+  dump: `source open` refuses a filesystem nothing mounts, `uncovered`.)
 - **Thin usage** (`thin_usage`): `data_used_bytes` and
   `metadata_used_bytes` on each pool and `mapped_bytes` on each thin LV,
   from one bare `dmsetup status` (one per device if that fails). Every
@@ -669,8 +737,51 @@ references are to files and functions.
 - **Refused** (`thin_problems`, with or without `--repo`): a thin snapshot
   with no dm device in the dump (inactive then; `--accept-empty` makes it
   an empty thin LV of its own, without an origin), or one the dump didn't
-  take raw (mounted, or an older dump). A snapshot gets its content only
-  from a raw image.
+  take raw (mounted, or something on it open, or an older dump). A snapshot
+  gets its content only from a raw image. A raw snapshot whose origin isn't
+  a raw volume gets a note: it shares little with the restored origin, so
+  the pool needs room for both in full; where no backup source has the
+  origin's files (`files_backed_up`: none is on it, or on its btrfs; a LUKS
+  container open on it with its filesystem unmounted), the note says the
+  origin comes back empty and the pool needs room for the snapshot in full.
+- **Refused** (`raw_stack_problems`, immutable-1, 2026-12-19): a raw volume
+  that assemble or format makes something on (an md array, a LUKS
+  container open on it, a volume group or ZFS pool load makes, a btrfs
+  over it and a device that isn't raw): its image would be written under
+  what load made and restored files through, and the volume would come back
+  as neither. Each says what to do (`RawUnder`, audit b1 review): an md
+  array, a LUKS container, a group with an active LV on this LV (a holder;
+  the group's other PVs don't count) or a btrfs that was mounted only a
+  dump from before `stacked_in_use` has, so dump again; a group whose LVs
+  on it (by their segments' PVs, `vg_under`) were inactive or a btrfs
+  nothing mounted a dump again has too, so activate them or mount it
+  first; a group no LV of which has extents on it (a PV of free space) or
+  a ZFS pool any dump has (nothing on it, or ZFS shows nothing on its
+  members), so take the PV out of the group first, or bko-holt can't
+  restore the pool. So too where the backup has no image of the volume,
+  with `--accept-empty` or without it (2026-12-24): nothing would be written
+  under what load makes there, but of an older dump's btrfs fstab may name
+  the raw device, which `mount` leaves out, and a plan can't say which parts
+  of a mounted btrfs, pool or group the backup has no files of. The refusal
+  is `raw_image_missing` then, one for each thing made on the volume: it
+  names the missing image and says that the source must be dumped and backed
+  up again (a ZFS pool's: that bko-holt can't restore it). Nothing offers
+  `--accept-empty` for such a volume: not load's words, and the problem has
+  no `lv`, which bko-stick-restore and bko-rescue go by. A thin
+  snapshot of a mounted btrfs's device, idle, has its fsid and devid but
+  isn't a device of it: storage.btrfs gives it an entry of its own
+  (`copies_apart`: one sysfs doesn't list, mounted nowhere, with nothing
+  over it or its disk, with a listed one's devid), so load makes the btrfs on its devices alone and the
+  snapshot stays raw; an older dump listed it among the btrfs's devices.
+  A thin pool's own devices (its `_tdata` and `_tmeta`, its `-tpool`, the
+  visible pool LV, and the LVs of its VG only they hold: a raid1's
+  `_rimage_N` and `_rmeta_N`, a cache's `_corig`, `_cdata` and `_cmeta`,
+  which lvm2 gives no layer of their own; `probe::lvm::thin_pool_own`,
+  one rule for dump and load) show the superblock of the thin LV written
+  first into the pool: none is a btrfs's device or holds what an fstab
+  or crypttab tag names, and load drops them from an older dump's
+  storage.btrfs (audit b1 U2, D2). Load still refuses a pool on RAID or
+  cache (`thin_of`, above).
 - **Refused too** (`unread_problems`; 2026-12-02): any other thin LV, and
   any linear or striped one, that `inactive_lvs` finds in the dump, so
   nothing read it. Load made the first empty and the second
@@ -719,7 +830,29 @@ references are to files and functions.
   SNAPSHOT:/.bko-holt`, or `restic ls --json --recursive SNAPSHOT
   /.bko-holt`; a rustic before 0.12 refuses `--long` there and is asked
   without, for the names alone). An image missing, or of another size, is the problem
-  `raw_image_missing`, and so is a listing that fails. Not looked: `--only
+  `raw_image_missing`, and so is a listing that fails. `--accept-empty VG/LV`
+  answers a missing one (2026-12-22) of a volume that load makes nothing on
+  (`raw_stack_problems`, above, refuses the others): the LV is made empty, as
+  one nothing read is, and it is refused for an image that is there; one
+  stage alone that
+  neither wipes, makes nor fills the LV (`--only format`, `mount`, `boot`,
+  `close`) takes it without having looked. It doesn't answer an fstab line
+  that names the LV where load makes that filesystem on another device and
+  the dump found it there: the backup's files under it would be restored
+  nowhere (`mount`). Snapshots of an LV that
+  comes back empty share nothing through it any more: the plan adds what all
+  but the largest of them had mapped to the pool's use (at most what all that
+  stay had mapped), and refuses a pool that can't hold it (`pool_unshared`).
+  What the empty LV alone had held stays counted: LVs whose common origin was
+  removed may share it, and no figure in the dump rules that out.
+  What snapshots shared only with each other, and zeros over what their origin
+  was given since, take room the source didn't use, and the dump can't tell how
+  much: where the most it can be is over the pool, a note
+  (`pool_snapshots_note`; the most by the figures of the LVs' origins, so too
+  little where LVs share through an origin that was removed). An origin that is
+  filled from files, not from an image, shares nothing with its snapshots after
+  the restore, and is counted so.
+  Not looked: `--only
   boot`, `close` and `status`, a layout with no image, and a plan without
   `--commit` that would have the archiver ask for the password (a note).
 - **`raw-write`** (`write_diff`) compares each chunk (the pool's chunk
@@ -734,6 +867,8 @@ references are to files and functions.
   writes; else length is all that is checked. The plan's hash is the same
   either way (`planned_argv`), so a resume's `--only boot`, which doesn't
   look, is still the plan reviewed.
+- A stick's backup streams the images into the repository itself
+  (stick-backup.md, "Raw volumes").
 - `qubes_note` sums the raw volumes up by qube in one note; the plan still
   has a line per LV.
 

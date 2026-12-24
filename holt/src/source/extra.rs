@@ -648,26 +648,15 @@ impl Opener<'_> {
     /// bootfs.
     fn zfs_tools(&self) -> Result<Value, String> {
         let alt = self.o.altroot.trim_end_matches('/').to_string();
-        let mut argv = vec![
-            "zfs",
-            "list",
-            "-r",
-            "-H",
-            "-o",
-            "name,mountpoint,canmount,mounted,keystatus,org.zfsbootmenu:active",
-            "-t",
-            "filesystem",
-        ];
-        let pools = self.pools.clone();
-        argv.extend(pools.iter().map(String::as_str));
-        let o = self.cmd(&argv);
-        if !o.ok() {
-            return Err(format!("{} failed: {}", super::super::shell_words(&argv), o.why()));
-        }
-        let rows = parse::tab_rows(&o.stdout);
+        let rows = self
+            .zfs_rows(
+                &["canmount", "mounted", "keystatus"],
+                &["mountpoint", crate::zfs_be::ZBM_ACTIVE],
+            )
+            .map_err(|e| e.text)?;
         let mut datasets = Vec::new();
         for r in &rows {
-            let [name, mp, cm, mounted, ks, active] = r.as_slice() else {
+            let [name, cm, mounted, ks, mp, active] = r.as_slice() else {
                 continue;
             };
             let mp = match mp.strip_prefix(&alt) {
@@ -695,7 +684,7 @@ impl Opener<'_> {
             );
         }
         let mut imported = Vec::new();
-        for p in &pools {
+        for p in &self.pools {
             let o = self.cmd(&["zpool", "get", "-H", "-o", "value", "bootfs", p]);
             let b = o.stdout.trim();
             let mut props = Obj::new();

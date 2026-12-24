@@ -465,6 +465,10 @@ holt_api() {
     # restore (open question 15).
     grep -q '"features":\[[^]]*"snapshot_layout"' "$OUT/$LAYER.holt-api.json" ||
         die "the layer's bko-holt lists no snapshot_layout in its features: refresh holt-bin (img-refresh-holt.sh) to a bko-holt at or after 134286f"
+    # And it refuses the disk of a backup that bko-store mounted through a
+    # loop device.
+    grep -q '"features":\[[^]]*"loop_mounts"' "$OUT/$LAYER.holt-api.json" ||
+        die "the layer's bko-holt lists no loop_mounts in its features: refresh holt-bin (img-refresh-holt.sh) to a bko-holt of this stick/'s version"
 }
 # plymouth_theme ROOT: the bko theme's PNGs into ROOT/$BKO_THEME, which
 # stick/layer's files are in already, from the base's spinner theme

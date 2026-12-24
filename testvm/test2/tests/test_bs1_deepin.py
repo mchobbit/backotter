@@ -1142,8 +1142,11 @@ class Unlock(Tmp):
         rel = str(t).lstrip("/")
         for name, body in {
                 "findmnt": f'case "$1 $2" in "-nro SOURCE") echo /dev/mapper/vg-Roota ;; "-no TARGET") echo "{t}/drive" ;; "-no SOURCE") echo /dev/sdb1 ;; "-no FSTYPE") echo ext4 ;; esac',
-                "blkid": "echo mybig512", "cryptsetup": "exit 0", "modinfo": "exit 1", "sleep": "exit 0", "swapon": "exit 0", "lsblk": "exit 0",
-                "update-initramfs": f'echo "$*" >>"{t}/remakes"; sleep 0; echo x >"{t}/boot/initrd.img-{REL}"',
+                "blkid": "echo mybig512", "cryptsetup": "exit 0", "modinfo": "exit 1", "swapon": "exit 0", "lsblk": "exit 0",
+                # (bs1-luks sleeps after the stamp its new images must be newer than: long enough here
+                # for the file clock's tick, up to 10 ms, or a fake remake is as old as the stamp.)
+                "sleep": f"exec {shutil.which('sleep')} 0.02",
+                "update-initramfs": f'echo "$*" >>"{t}/remakes"; echo x >"{t}/boot/initrd.img-{REL}"',
                 "lsinitramfs": f'printf "%s\\n" {rel}/unlock-key {rel}/etc/backshot1/luks-unlock usr/lib/modules/6/usb-storage.ko'}.items():
             exe(self.bin / name, f"#!/bin/sh\n{body}\n")
 

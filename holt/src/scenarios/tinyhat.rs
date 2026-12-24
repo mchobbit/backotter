@@ -1,6 +1,6 @@
 // ---- Tiny Hat 1 -------------------------------------------------------------
 
-use super::{arr, put, s, u};
+use super::{arr, put, s, u, without_sizes};
 use crate::bootcode::samples as grub;
 use crate::fatfs::testimg::{dir, fat16, file};
 use crate::json::Value;
@@ -721,6 +721,7 @@ fn offline_run(t: &Tree) -> Result<Value, String> {
 fn offline_run_with(t: &Tree, r: FakeRunner) -> Result<Value, String> {
     let sys = Sys::new(t.root(), Box::new(r), true);
     crate::other::offline::report(&sys, &["/dev/vdb".to_string()], "2026-12-07T00:00:00Z")
+        .map(without_sizes)
 }
 
 /// The device-mapper snapshot dump makes of THDATA (vdb3) to replay its
@@ -1631,7 +1632,6 @@ fn audit_niche3_esp_keeps_the_tz_of_the_mount_it_was_read_through() {
 /// the whole boot loader under its own SHA-256.  (The short read here is the
 /// end of a cut image file: the test has no device that fails with EIO.)
 #[test]
-#[ignore = "niche-4: a short read of the boot gap is kept as whole"]
 fn audit_niche4_gap_read_short_is_not_kept_as_whole() {
     let img = disk(true);
     let d = crate::json::parse(r#"{"name": "vda", "partitions": [{"start_lba": 2048}]}"#).unwrap();
@@ -1639,31 +1639,41 @@ fn audit_niche4_gap_read_short_is_not_kept_as_whole() {
         let t = Tree::new("scn-tinyhat-short-gap");
         t.file("/dev/vda", &img[..len]);
         let sys = Sys::new(t.root(), Box::new(FakeRunner::default()), true);
-        let a = crate::tinyhat::boot_areas_of(&sys, &d, "Tiny Hat");
-        (a, sys.warnings())
+        crate::tinyhat::boot_areas_of(&sys, &d)
     };
-    // The whole disk: all of core.img, nothing to say.
-    let (a, w) = areas(img.len());
+    // The whole disk: all of core.img.
+    let a = areas(img.len()).unwrap();
     assert_eq!(u(&a, &["gap", "last_sector"]), 438);
-    assert!(w.is_empty(), "{w:?}");
 
-    let (a, w) = areas(96 * 512);
-    let kept = a
-        .at(&["gap", "image_b64"])
-        .and_then(Value::as_str)
-        .and_then(crate::bytes::unbase64);
-    if let (Some(gap), true) = (kept, w.is_empty()) {
-        assert!(
-            gap.len() == 438 * 512,
-            "a short read kept as the whole boot loader, no warning: {} of core.img's {} bytes, sha256 {} {}",
-            gap.len(),
-            438 * 512,
-            s(&a, &["gap", "sha256"]),
-            if s(&a, &["gap", "sha256"]) == crate::bytes::sha256_hex(&gap) {
-                "(matches the cut bytes, so load's check passes)"
-            } else {
-                "(doesn't match)"
-            }
-        );
-    }
+    assert_eq!(
+        areas(96 * 512),
+        Err("reading stopped at byte 48640 of 1048064".to_string())
+    );
+    // The MBR's own sector.
+    assert_eq!(
+        areas(256),
+        Err("the MBR's sector couldn't be read".to_string())
+    );
+}
+
+/// The same through a whole dump of tinyhat64: no boot areas, why, and a
+/// warning that says whether load refuses it.
+#[test]
+fn a_boot_gap_read_short_is_said_by_the_dump() {
+    let t = live_tree(&Th::default());
+    let img = std::fs::read(t.p("/dev/vda")).unwrap();
+    t.file("/dev/vda", &img[..96 * 512]);
+    let v = super::run(&t, true, runner("/dev/vda2", "/dev/vda3"));
+    let th = v.at(&["boot", "tinyhat"]).unwrap();
+    assert_eq!(th.get("boot_areas"), Some(&Value::Null));
+    assert_eq!(
+        s(th, &["boot_areas_error"]),
+        "reading stopped at byte 48640 of 1048064"
+    );
+    let w: Vec<&str> = arr(&v, &["warnings"])
+        .iter()
+        .filter_map(Value::as_str)
+        .filter(|w| w.starts_with("Tiny Hat: the dump has no copy of vda's boot areas"))
+        .collect();
+    assert_eq!(w.len(), 1, "{:?}", v.get("warnings"));
 }

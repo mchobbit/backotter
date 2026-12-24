@@ -2149,7 +2149,8 @@ listed in the test (`machine.dmi`, `os.secure_boot`,
   has no question for: a volume with nothing recognised on it, which has no
   name to be left out by (it and such a disk have no `partition_table`
   there), a destroyed pool, one with the name of an imported one, and the
-  datasets and ZFS volumes that are only said (Run step 4).
+  datasets and ZFS volumes that are only said (Run step 4), but for a
+  dataset with nothing in it.
   A left-out pool is none there (so no
   `zfs_not_imported`): its devices hold nothing (`content` null), and
   their mark is what they held.  So does what else load can't make (GELI,

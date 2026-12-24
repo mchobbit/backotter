@@ -222,6 +222,14 @@ pub fn label_pools(layout: &Value) -> Vec<LabelPool> {
         })
         .filter(|t| !t.is_empty() && t != "-")
     };
+    // An md member whose superblock is at its end has the label of the pool on
+    // the array, too, also one that the array runs without.
+    let member = |dev: &String| {
+        super::coverage::each(layout).iter().any(|(d, _)| {
+            d.get_str("name") == Some(dev)
+                && d.str_at(&["content", "type"]) == Some("linux_raid_member")
+        })
+    };
     let imported: Vec<(&str, Option<String>)> = layout
         .arr_at(&["storage", "zfs", "tools", "imported_pools"])
         .iter()
@@ -234,6 +242,12 @@ pub fn label_pools(layout: &Value) -> Vec<LabelPool> {
             // (The label of a spare or cache device names no pool.)
             let name = p.get_str("name").filter(|n| !n.is_empty())?;
             let g = guid(p.get("pool_guid"));
+            let devs = p.arr_at(&["member_devices"]).iter();
+            let devs = devs.filter_map(Value::as_str).map(str::to_string);
+            let (members, mut on): (Vec<_>, Vec<_>) = devs.partition(member);
+            if on.is_empty() {
+                on = members;
+            }
             let now = imported
                 .iter()
                 .find(|(n, i)| match (&g, i) {
@@ -244,12 +258,7 @@ pub fn label_pools(layout: &Value) -> Vec<LabelPool> {
             Some(LabelPool {
                 name: name.to_string(),
                 guid: g.unwrap_or_default(),
-                on: p
-                    .arr_at(&["member_devices"])
-                    .iter()
-                    .filter_map(Value::as_str)
-                    .map(str::to_string)
-                    .collect(),
+                on,
                 destroyed: p.get("state").and_then(Value::as_u64) == Some(DESTROYED),
                 namesake: now.is_none() && imported.iter().any(|(n, _)| *n == name),
                 imported: now,

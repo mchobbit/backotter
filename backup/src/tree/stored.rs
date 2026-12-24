@@ -212,9 +212,8 @@ pub fn stored(layout: &Value, setup: &Setup<'_>) -> Value {
     }
     drop_from(&mut l, LABELS, &|p| {
         let on = p.arr_at(&["member_devices"]);
-        let it = |q: &LabelPool| {
-            p.get_str("name") == Some(&q.name) && on.iter().filter_map(Value::as_str).eq(&q.on)
-        };
+        let has = |dev: &String| on.iter().any(|d| d.as_str() == Some(dev));
+        let it = |q: &LabelPool| p.get_str("name") == Some(&q.name) && q.on.iter().all(has);
         out.labels.iter().any(it) || !on.is_empty() && on.iter().all(|d| gone(d.as_str()))
     });
     for p in each(&mut l, LABELS) {
@@ -913,9 +912,12 @@ mod tests {
         let mut shut = vec![on(26), on(27), srv, (LABELS, labels.to_string())];
         shut.extend(mounted("vda28", "/dev/vda28", "ext4", "/srv"));
         let mut open = shut.clone();
+        let vm = stacked("zd0", "/dev/zvol/tank/vm", "", "", &fs("ext4", "e-2"));
         open.extend([
             imported("tank", "77"),
             dataset("tank", "filesystem", "/tank", "yes"),
+            dataset("tank/vm", "volume", "-", "-"),
+            (DISKS, vm),
         ]);
         open.extend(mounted("", "tank", "zfs", "/tank"));
         let (shut, open) = (with(&shut, &[]), with(&open, &["tank"]));
@@ -956,6 +958,53 @@ mod tests {
                         .any(|e| e.path == "/srv")
                 );
             }
+        }
+    }
+
+    /// QA 22: another pool than the one left out stays in the layout, also
+    /// one of its name, or one that is on its device too.
+    #[test]
+    fn a_pool_beside_a_left_out_one_stays() {
+        let on = |n: u32, guid: &str| {
+            let vdev = holds("zfs_member", "filesystem", guid);
+            (PARTS, part(n, DATA, &vdev, ""))
+        };
+        let both = |(at, label): Item| {
+            let label = label.replace(r#""vda28""#, r#""vda26", "vda28""#);
+            (at, label)
+        };
+        let shut = [
+            on(26, "77"),
+            on(27, "88"),
+            on(28, "99"),
+            label("tank", "77", "vda26"),
+            label("tank", "88", "vda27"),
+            both(label("big", "99", "vda28")),
+        ];
+        let open = [
+            imported("tank", "77"),
+            dataset("tank", "filesystem", "/tank", "yes"),
+        ];
+        let id = |name: &str| LeftOutId::Pool {
+            name: name.into(),
+            guid: "77".into(),
+        };
+        for (id, l) in [
+            (id("tank"), with(&shut, &[])),
+            (
+                LeftOutId::Dataset("tank".into()),
+                with(&[&shut[..], &open].concat(), &["tank"]),
+            ),
+        ] {
+            let left_out = [LeftOut { id, path: None }];
+            let setup = Setup {
+                left_out: &left_out,
+                target_uuid: None,
+            };
+            let kept = stored(&l, &setup);
+            let labels = kept.arr_at(LABELS).iter();
+            let guids = labels.filter_map(|p| p.get_str("pool_guid"));
+            assert_eq!(guids.collect::<Vec<_>>(), ["88", "99"]);
         }
     }
 

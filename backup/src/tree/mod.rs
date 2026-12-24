@@ -171,12 +171,13 @@ impl<'a> Setup<'a> {
 
     /// Whether setup left out what device D holds: an entry names it, and it
     /// is still what setup saw (`coverage::unlike`); or it is a ZFS volume
-    /// of a dataset that is left out.
+    /// of a dataset, or of a pool, that is left out.
     pub fn left_out_device(&self, d: &coverage::Dev) -> bool {
         self.naming(d).any(|l| coverage::unlike(l, d).is_none())
             || d.volume
                 .as_deref()
                 .is_some_and(|v| self.left_out_dataset(v))
+            || d.pool.as_deref().is_some_and(|g| self.left_out_pool(g))
     }
 
     /// Whether setup left out the ZFS pool with GUID G.
@@ -1290,6 +1291,12 @@ pub(crate) mod tests {
         .map(|(ty, n)| part(n, ty, "null", ""))
         .collect();
         quiet.push(part(40, DATA, "null", r#""drbd0""#));
+        // (Of these the backup has every byte.)
+        let raw = r#""raw_partition": {"why": "usr"}"#;
+        for (n, kept) in [(41, raw), (42, r#""esp_image": [{"offset": 0}]"#)] {
+            let links = format!(r#"{kept}, "links""#);
+            quiet.push(part(n, DATA, "null", "").replace(r#""links""#, &links));
+        }
         // (load refuses an MBR's types on a GPT disk, and that is said.)
         let lines = plan(&with(&quiet), &NONE).unwrap().said;
         assert!(!lines.iter().any(|l| l.contains("recognises")), "{lines:?}");
@@ -1842,6 +1849,50 @@ pub(crate) mod tests {
         }
     }
 
+    /// An old member of an array that runs without it has the label of the
+    /// pool on that array, too, where the superblock is at the end: setup
+    /// leaves it out all the same, also when the pool has a volume.
+    #[test]
+    fn an_old_member_of_an_array_with_a_pool() {
+        let mut l = corpus("chimera-zfs");
+        let md = r#"{"type": "linux_raid_member", "usage": "raid", "uuid": "md-1"}"#;
+        add(&mut l, PARTS, &format!("[{}]", part(21, DATA, md, "")));
+        let labels: &[&str] = &["storage", "zfs", "pools_from_labels", "0", "member_devices"];
+        add(&mut l, labels, r#"["vda21"]"#);
+        let swap = r#"[{"name": "zd0", "path": "/dev/zd0", "kind": "disk", "links": ["/dev/zvol/rpool/swap"],
+            "holders": [], "partitions": [], "content": {"type": "swap", "uuid": "s-1"}}]"#;
+        add(&mut l, &["storage", "other_devices"], swap);
+        let lo = leave_all_out(&l);
+        assert_eq!(lo.len(), 1, "{lo:?}");
+        let view = Setup {
+            left_out: &lo,
+            target_uuid: None,
+        };
+        assert_eq!(uncovered(&l, &view).unwrap(), []);
+        assert!(plan_restorable(&l, &view).is_ok());
+    }
+
+    /// A pool on an array that doesn't run is known by the array's members,
+    /// and is left out with them.
+    #[test]
+    fn a_pool_on_an_array_that_does_not_run() {
+        let mut l = corpus("chimera-zfs");
+        let md = r#"{"type": "linux_raid_member", "usage": "raid", "uuid": "md-1"}"#;
+        let parts = [21, 22].map(|n| part(n, DATA, md, ""));
+        add(&mut l, PARTS, &format!("[{}]", parts.join(",")));
+        let label = label("tank", "77", 0, "vda21").replace(r#""vda21""#, r#""vda21", "vda22""#);
+        let labels = &["storage", "zfs", "pools_from_labels"];
+        add(&mut l, labels, &format!("[{label}]"));
+        let t = plan(&l, &NONE).unwrap_err().text;
+        assert!(t.contains("ZFS pool tank (on vda21, vda22) isn't"), "{t}");
+        let lo = left([LeftOutId::Uuid("md-1".into())]);
+        let view = Setup {
+            left_out: &lo,
+            target_uuid: None,
+        };
+        assert_eq!(uncovered(&l, &view).unwrap(), []);
+    }
+
     /// A config.json with KEYS: as a setup from before `asked_all` wrote it,
     /// and as one since does.
     fn configs(keys: &str) -> [Config; 2] {
@@ -2310,8 +2361,9 @@ pub(crate) mod tests {
     /// QA 22: what setup doesn't ask about of a pool, as it can't be mounted
     /// by itself, every run says, and the restore asks before it erases it: a
     /// dataset nothing mounts, with no mount point of its own (one with next
-    /// to nothing in it is said only when it is `mountpoint=legacy`), and a
-    /// volume with no device.
+    /// to nothing in it is said only when it is `mountpoint=legacy`, and one
+    /// with nothing not asked about), and a volume with no device.  Not one
+    /// that the dump has a way to mount, or that is of a pool elsewhere.
     #[test]
     fn what_is_only_said_of_a_pool() {
         let base = corpus("void-zbm-enc");
@@ -2331,12 +2383,14 @@ pub(crate) mod tests {
         let sets = [
             set("a", "legacy", "noauto", 96),
             set("b", "legacy", "on", 5000),
+            set("be", "legacy", "noauto", 5000),
             set("off", "/off", "off", 5000),
             set("off/empty", "/off/empty", "off", 200),
             set("parent", "none", "on", 200),
             set("received", "none", "on", 5000),
             set("shut", "-", "-", 60),
             set("swap", "-", "-", 60),
+            set("vm", "-", "-", 60).replace("zroot/", "tank/"),
         ];
         let sets = format!("[{}]", sets.join(","));
         add(&mut l, &["storage", "zfs", "tools", "datasets"], &sets);
@@ -2344,8 +2398,16 @@ pub(crate) mod tests {
             "slaves": [], "holders": [], "size_bytes": 1048576, "mounted_at": [], "partition_table": null, "partitions": [],
             "content": {"type": "swap", "usage": "other", "uuid": "s-1"}}]"#;
         add(&mut l, &["storage", "disks"], swap);
+        let be = r#"[{"path": "/run/bko-be/be", "from": null, "device": null, "fstype": "zfs", "source": "zroot/be", "subvol": null,
+            "mount": {"device": "zroot/be", "fstype": "zfs", "options": "ro"}}]"#;
+        add(&mut l, &["storage", "backup_sources"], be);
         let p = plan(&l, &NONE).unwrap();
-        assert_eq!(p.entries, plan(&base, &NONE).unwrap().entries);
+        let of_be = |e: &&Entry| e.source == "zroot/be";
+        assert_eq!(p.entries.iter().filter(of_be).count(), 1);
+        assert_eq!(
+            p.entries.len(),
+            plan(&base, &NONE).unwrap().entries.len() + 1
+        );
         let empty = "so not in the backup: a restore makes";
         assert_eq!(
             p.said,
@@ -2369,14 +2431,13 @@ pub(crate) mod tests {
             left_out
                 .filter_map(|d| d.get_str("name"))
                 .collect::<Vec<_>>(),
-            [
-                "zroot/a",
-                "zroot/b",
-                "zroot/off",
-                "zroot/received",
-                "zroot/shut"
-            ]
+            ["zroot/b", "zroot/off", "zroot/received", "zroot/shut"]
         );
+        // (Where udev says of no device which volume it is.)
+        let links = l.at_mut(&["storage", "disks", "1"]).unwrap();
+        links.put("links", Value::Arr(Vec::new()));
+        let said = plan(&l, &NONE).unwrap().said;
+        assert!(!said.iter().any(|t| t.contains("ZFS volume")), "{said:?}");
     }
 
     /// What setup left out isn't in the tree, mounted or not, and is said

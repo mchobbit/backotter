@@ -13,7 +13,7 @@ use super::Content;
 use crate::bytes::{ByteSource, hex, le16, le32, le64, sub, uuid};
 use crate::json::Obj;
 use crate::parttable::Table;
-use std::collections::BTreeSet;
+use std::collections::BTreeMap;
 use std::ops::Range;
 
 const MAGIC: u32 = 0xa92b_4efc;
@@ -80,8 +80,8 @@ pub fn probe(src: &dyn ByteSource) -> Option<Content> {
     None
 }
 
-/// What the md superblock of a whole disk says of its array, and of the
-/// disk.
+/// What the md superblock of a whole disk says of its array, a RAID1 whose
+/// data starts where the disk does, and of the disk.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Member {
     version: &'static str,
@@ -89,30 +89,30 @@ pub struct Member {
     pub uuid: String,
     /// "homehost:name"; one of metadata 0.90 has none.
     name: Option<String>,
-    level: String,
-    layout: u32,
-    /// How many disks the array has, but for spares.
-    disks: u32,
+    level: u32,
     pub events: u64,
     created: u64,
     /// When it was last written, in seconds since 1970.
     pub updated: u64,
     /// The disk's number, by which the superblocks name the array's disks.
     pub number: u32,
-    /// The numbers of the disks the array last ran on: not a spare, or one
-    /// that failed or was away.
-    pub ran_on: BTreeSet<u32>,
-    /// Whether no sync, rebuild or reshape is left to do.
+    /// The numbers of the disks the array last ran on, not a spare, or one
+    /// that failed or was away, with their places in it.
+    pub ran_on: BTreeMap<u32, u32>,
+    /// Whether the disk is still being rebuilt.  (With metadata 0.90 it is a
+    /// spare until that is done.)
+    pub rebuilding: bool,
+    /// Whether no sync of the array is left to do.
     pub in_sync: bool,
     /// Where the array's data is on the disk.
     data: Range<u64>,
 }
 
 /// The md superblock of SRC, a whole disk with sectors of SS bytes and the
-/// partition TABLE.  None for one whose checksum is wrong, which the kernel
-/// doesn't take, and for the last partition's own, which with metadata 0.90
-/// is where the disk's would be.  Of several, the newest array's, as mdadm
-/// takes it.
+/// partition TABLE, if it is such an array's.  None for one whose checksum is
+/// wrong, which the kernel doesn't take, and for the last partition's own,
+/// which with metadata 0.90 is where the disk's would be.  Of several, the
+/// newest array's, as mdadm takes it.
 pub fn member(src: &dyn ByteSource, ss: u64, table: Option<&Table>) -> Option<Member> {
     let parts = table.map(Table::extents).unwrap_or_default();
     (locations(src.size()).into_iter())
@@ -135,6 +135,7 @@ pub fn member(src: &dyn ByteSource, ss: u64, table: Option<&Table>) -> Option<Me
             (own && whole_090(&b)).then(|| Member::v090(&b))
         })
         .max_by_key(|m| m.created)
+        .filter(|m| m.level == 1 && m.data.start == 0)
 }
 
 /// Whether the 0.90 superblock B has the checksum the kernel wants
@@ -161,22 +162,19 @@ impl Member {
             version,
             uuid: mdadm_uuid(sub(b, 16, 16)),
             name: crate::bytes::label(sub(b, 32, 32)),
-            level: level_name(i32::from_ne_bytes(le32(b, 72).to_ne_bytes())),
-            layout: le32(b, 76),
-            disks: le32(b, 92),
+            level: le32(b, 72),
             events: le64(b, 200),
             created: le64(b, 64) & 0xff_ffff_ffff,
             updated: le64(b, 192) & 0xff_ffff_ffff,
             number: le32(b, 160),
             // (From 0xff00 on: a journal, one that failed, a spare.)
             ran_on: (0..le32(b, 220))
-                .zip(roles)
-                .filter(|(_, role)| le16(role, 0) < 0xff00)
-                .map(|(n, _)| n)
+                .zip(roles.map(|role| u32::from(le16(role, 0))))
+                .filter(|(_, role)| *role < 0xff00)
                 .collect(),
-            // The feature bits: a rebuild of this disk, a reshape, and a
-            // disk being replaced; then how far a sync of the array has come.
-            in_sync: le32(b, 8) & (2 | 4 | 16) == 0 && le64(b, 208) == u64::MAX,
+            // The feature bit for that, and how far a sync has come.
+            rebuilding: le32(b, 8) & 2 != 0,
+            in_sync: le64(b, 208) == u64::MAX,
             data: start..start.saturating_add(sectors(80)),
         }
     }
@@ -186,9 +184,7 @@ impl Member {
             version: "0.90",
             uuid: uuid_090(b),
             name: None,
-            level: level_name(i32::from_ne_bytes(le32(b, 28).to_ne_bytes())),
-            layout: le32(b, 256),
-            disks: le32(b, 40),
+            level: le32(b, 28),
             events: le64(b, 156),
             created: u64::from(le32(b, 24)),
             updated: u64::from(le32(b, 128)),
@@ -197,22 +193,25 @@ impl Member {
             ran_on: sub(b, 512, 27 * 128)
                 .chunks_exact(128)
                 .filter(|d| le32(d, 16) & 0xf == 6)
-                .map(|d| le32(d, 0))
+                .map(|d| (le32(d, 0), le32(d, 12)))
                 .collect(),
-            // (Minor version 91: a reshape.)
-            in_sync: le32(b, 8) == 90 && le32(b, 132) & 1 == 1,
+            rebuilding: false,
+            in_sync: le32(b, 132) & 1 == 1,
             data: 0..u64::from(le32(b, 32)).saturating_mul(1024),
         }
     }
 
     /// Whether the array ran on the disk, so it is no spare.
     pub fn active(&self) -> bool {
-        self.ran_on.contains(&self.number)
+        self.ran_on.contains_key(&self.number)
     }
 
-    /// The array's level, for people: "RAID1".
-    pub fn raid(&self) -> String {
-        self.level.replace("raid", "RAID")
+    /// Whether the disk is sure to have all of the array: a rebuild and a
+    /// sync, which is from the first disk to the others, copy it there still.
+    pub fn whole(&self) -> bool {
+        let first = self.ran_on.iter().min_by_key(|(_, place)| **place);
+        let first = first.is_some_and(|(number, _)| *number == self.number);
+        self.active() && !self.rebuilding && (self.in_sync || first)
     }
 
     /// The array, for people.
@@ -226,29 +225,16 @@ impl Member {
         )
     }
 
-    /// Whether each of the array's disks has all of it, in its order: so has
-    /// a RAID10 with as many near copies as disks (its layout's low byte),
-    /// and the parity of a single disk is that disk's bytes.
-    pub fn mirrors(&self) -> bool {
-        match self.level.as_str() {
-            "raid1" => true,
-            "raid10" => self.layout & 0xff >= self.disks,
-            "raid4" | "raid5" => self.disks == 2,
-            _ => false,
-        }
-    }
-
     /// Whether TABLE, at the start of a disk of SIZE bytes with sectors of
-    /// SS, can be the array's: its data starts there too (that of metadata
-    /// 1.1 and 1.2 starts further in), it has room for the partitions, and a
-    /// GPT wasn't written for the whole disk.
+    /// SS, can be the array's: that has room for the partitions, and a GPT
+    /// wasn't written for the whole disk.
     pub fn can_have(&self, table: &Table, size: u64, ss: u64) -> bool {
         let ends = (table.extents().into_iter())
             .map(|(_, start, n)| start.saturating_add(n).saturating_mul(ss))
             .max();
         let whole = matches!(table, Table::Gpt { gpt, .. }
             if gpt.backup_lba.checked_add(1) == size.checked_div(ss));
-        self.data.start == 0 && ends.unwrap_or(0) <= self.data.end && !whole
+        ends.unwrap_or(0) <= self.data.end && !whole
     }
 }
 
@@ -401,11 +387,9 @@ pub mod sample {
             let mut img = vec![0u8; size];
             for (i, v) in [
                 (0, super::MAGIC),
-                (8, 90),
                 (20, 0x3031_3233),
                 (28, level as u32),
                 (32, (component / 2) as u32),
-                (40, 2),
             ] {
                 img[off + i..][..4].copy_from_slice(&v.to_le_bytes());
             }
@@ -442,12 +426,10 @@ pub mod sample {
         updated: u32,
     ) {
         let off = place(version, img.len());
-        let on = roles.iter().filter(|r| **r < 0xff00).count().max(2) as u32;
         edit(img, version, |sb| {
             if version == "0.90" {
-                sb[40..44].copy_from_slice(&on.to_le_bytes());
                 sb[128..132].copy_from_slice(&updated.to_le_bytes());
-                sb[132..136].copy_from_slice(&1u32.to_le_bytes()); // clean
+                sb[132] = 1; // no sync is left to do
                 sb[156..164].copy_from_slice(&events.to_le_bytes());
                 sb[512..].fill(0);
                 for (i, role) in roles.iter().enumerate() {
@@ -464,12 +446,11 @@ pub mod sample {
                 );
                 return;
             }
-            sb[92..96].copy_from_slice(&on.to_le_bytes());
             sb[144..152].copy_from_slice(&(off as u64 / 512).to_le_bytes());
             sb[160..164].copy_from_slice(&number.to_le_bytes());
             sb[192..200].copy_from_slice(&u64::from(updated).to_le_bytes());
+            sb[208..216].fill(0xff); // no sync is left to do
             sb[200..208].copy_from_slice(&events.to_le_bytes());
-            sb[208..216].fill(0xff); // no resync is left to do
             sb[220..224].copy_from_slice(&(roles.len() as u32).to_le_bytes());
             for (i, role) in roles.iter().enumerate() {
                 sb[256 + 2 * i..][..2].copy_from_slice(&role.to_le_bytes());
@@ -707,8 +688,11 @@ mod tests {
         // The last partition's own 0.90 superblock is where the disk's is.
         let last = mbr(sample::disk("0.90", N, 1, 14208), 14336);
         assert_eq!(of(last), None);
-        // Data that starts further in.
-        assert_eq!(of(mbr(raid1("1.2"), 4096)), Some(false));
+        // Data that starts further in, and another level.
+        assert_eq!(of(mbr(raid1("1.2"), 4096)), None);
+        for v in ["1.0", "0.90"] {
+            assert_eq!(of(mbr(sample::disk(v, N, 5, 16128), 4096)), None);
+        }
         assert_eq!(of(mbr(vec![0u8; N * 512], 4096)), None);
         // A superblock that isn't whole: in what it says, or in its sum.
         for (v, at) in [("1.0", N - 16), ("0.90", N - 128)] {
@@ -736,40 +720,33 @@ mod tests {
     /// What the superblocks say of the array's disks.
     #[test]
     fn a_member_says_which_disks_its_array_ran_on() {
-        let of = |v: &str, change: &dyn Fn(&mut [u8])| {
+        let of = |v: &str, number: u32, change: &dyn Fn(&mut [u8])| {
             let mut img = sample::disk(v, 16384, 1, 16128);
-            sample::mark(&mut img, v, 2, &[0, 0xffff, 1, 0xfffe], 40, sample::UPDATED);
+            let roles = &[0, 0xffff, 1, 0xfffe];
+            sample::mark(&mut img, v, number, roles, 40, sample::UPDATED);
             sample::edit(&mut img, v, |sb| change(sb));
             member(&MemSource(img), 512, None).unwrap()
         };
         for v in ["1.0", "0.90"] {
-            let m = of(v, &|_| ());
+            let m = of(v, 2, &|_| ());
             assert_eq!((m.number, m.events), (2, 40), "{v}");
             assert_eq!(m.updated, u64::from(sample::UPDATED), "{v}");
-            assert_eq!(m.ran_on, BTreeSet::from([0, 2]), "{v}");
-            assert!(m.active() && m.in_sync && m.mirrors(), "{v}");
-            assert_eq!(m.raid(), "RAID1");
+            assert_eq!(m.ran_on, BTreeMap::from([(0, 0), (2, 1)]), "{v}");
+            assert!(m.active() && m.whole(), "{v}");
+            let spare = of(v, 1, &|_| ());
+            assert!(!spare.active() && !spare.whole(), "{v}");
+            // A sync that isn't done, from the first disk.
+            let sync = |sb: &mut [u8]| match v {
+                "1.0" => sb[208..216].fill(0),
+                _ => sb[132] = 0,
+            };
+            assert!(of(v, 0, &sync).whole() && !of(v, 2, &sync).whole(), "{v}");
         }
-        let one = of("1.0", &|_| ());
+        let rebuilt = of("1.0", 0, &|sb| sb[8] |= 2);
+        assert!(rebuilt.active() && !rebuilt.whole());
         let uuid = "30313233:34353637:38393a3b:3c3d3e3f";
         let says = format!("md array host:0, metadata 1.0, UUID {uuid}");
-        assert_eq!(one.array(), says);
-        assert!(!of("1.0", &|sb| sb[160] = 1).active());
-        assert!(!of("0.90", &|sb| sb[3968] = 1).active());
-        // A sync that isn't done, a rebuild, a reshape, a disk replaced.
-        assert!(!of("1.0", &|sb| sb[208..216].fill(0)).in_sync);
-        for bit in [2, 4, 16] {
-            assert!(!of("1.0", &|sb| sb[8] |= bit).in_sync, "{bit}");
-        }
-        assert!(!of("0.90", &|sb| sb[132] = 0).in_sync);
-        assert!(!of("0.90", &|sb| sb[8] = 91).in_sync);
-        // Level 10 with its near and far copies, and 5, of two disks.
-        for (level, near, far, mirrors) in [(10, 2, 1, true), (10, 1, 2, false), (5, 2, 0, true)] {
-            let m = of("1.0", &|sb| (sb[72], sb[76], sb[77]) = (level, near, far));
-            assert_eq!(m.mirrors(), mirrors, "{level} {near} {far}");
-        }
-        let four = |sb: &mut [u8]| (sb[72], sb[76], sb[77], sb[92]) = (10, 2, 1, 4);
-        assert!(!of("1.0", &four).mirrors());
+        assert_eq!(rebuilt.array(), says);
     }
 
     #[test]

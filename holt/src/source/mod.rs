@@ -21,7 +21,6 @@ pub mod host;
 mod logged;
 pub mod open;
 pub mod parse;
-mod samples;
 pub mod state;
 mod systemid;
 #[cfg(test)]

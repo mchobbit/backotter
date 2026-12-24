@@ -321,10 +321,8 @@ pub(crate) fn md_snapshot_origin(sys: &Sys, kname: &str) -> Option<String> {
 /// Source open's snapshots of md members (E1) taken out of OUT, the stack
 /// shown as without them: a member holds its array again, the array's
 /// slave is the member, and the loop device under each snapshot's
-/// copy-on-write space, held by nothing else, goes too.  So do the
-/// partitions the kernel shows on a whole disk that is a member, which are
-/// the array's (mdadm removes them where it assembles from the disk).  So a
-/// dump of the opened source names what the installed system has.
+/// copy-on-write space, held by nothing else, goes too.  So a dump of the
+/// opened source names what the installed system has.
 fn splice_md_snapshots(out: &mut Vec<BlockDev>) {
     // (snapshot, member, the snapshot's holders and slaves).
     let snaps: Vec<(String, String, Vec<String>, Vec<String>)> = out
@@ -353,8 +351,7 @@ fn splice_md_snapshots(out: &mut Vec<BlockDev>) {
     let cow = |b: &BlockDev| {
         cows.contains(&b.name) && b.kind == Kind::Loop && b.holders.iter().all(|h| is_snap(h))
     };
-    let member = |n: &String| snaps.iter().any(|s| s.1 == *n);
-    out.retain(|b| !is_snap(&b.name) && !cow(b) && !b.parent.as_ref().is_some_and(member));
+    out.retain(|b| !is_snap(&b.name) && !cow(b));
     for b in out.iter_mut() {
         let mut holders = Vec::new();
         for h in std::mem::take(&mut b.holders) {
@@ -447,43 +444,6 @@ mod tests {
     use super::*;
     use crate::sys::FakeRunner;
     use crate::testutil::Tree;
-
-    /// A whole-disk member under source open's snapshot shows its array's
-    /// partitions, as it doesn't on the installed system (QA 25); a stale
-    /// one, which has no snapshot, keeps them.
-    #[test]
-    fn a_member_disks_partitions_are_its_arrays() {
-        let t = Tree::new("md-snap-disk");
-        let z = [0u8; 8192];
-        for (d, no) in [("sda", 0), ("sdb", 16)] {
-            t.disk(d, &format!("8:{no}"), &z, 512).partition(
-                d,
-                &format!("{d}1"),
-                &format!("8:{}", no + 1),
-                1,
-                2,
-                8,
-                &z,
-            );
-        }
-        t.file("/sys/block/sda/holders/dm-0", "")
-            .disk("dm-0", "253:0", &z, 512)
-            .file("/sys/block/dm-0/dm/name", "bko-src-md-sda\n")
-            .file("/sys/block/dm-0/dm/uuid", "BKO-SRC-MD-sda\n")
-            .file("/sys/block/dm-0/slaves/sda", "")
-            .file("/sys/block/dm-0/slaves/loop0", "")
-            .file("/sys/block/dm-0/holders/md127", "")
-            .disk("loop0", "7:0", &z, 512)
-            .file("/sys/block/loop0/holders/dm-0", "")
-            .disk("md127", "9:127", &z, 512)
-            .file("/sys/block/md127/slaves/dm-0", "")
-            .partition("md127", "md127p1", "259:0", 1, 2, 8, &z);
-        let s = Sys::new(t.root(), Box::new(FakeRunner::default()), false);
-        let found = scan(&s);
-        let names: Vec<&str> = found.iter().map(|b| b.name.as_str()).collect();
-        assert_eq!(names, ["md127", "md127p1", "sda", "sdb", "sdb1"]);
-        assert_eq!(found[2].holders, ["md127"]);
-    }
 
     #[test]
     fn udev_db_parsing() {

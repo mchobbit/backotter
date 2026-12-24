@@ -1100,7 +1100,9 @@ fn check_listed(
         opts,
         &system,
         sys,
+        &mapping,
         &built.made,
+        &built.pools,
     ));
     // ZimaOS: its fixed PARTUUIDs on a disk here that isn't a target.
     problems.extend(super::zimaos::host_problems(layout, &system, &mapping));

@@ -895,6 +895,9 @@ pub(crate) struct Reading<'a> {
     pub built: commands::Built,
     /// The layout's pools imported from the target disks.
     pub imported: Vec<String>,
+    /// What else of the layout is open there now: its name on the source
+    /// and its node.
+    pub containers: Vec<(String, String)>,
     /// What assemble makes is there on the targets but not all open
     /// (assemble's row not done), and the open stage can open it: every
     /// target's table is the layout's and every partition the layout gives
@@ -1006,9 +1009,14 @@ pub(crate) fn read_as<'a>(
         .iter()
         .filter(|(src, _)| !built.thin_snapshots.iter().any(|l| l.src == *src))
         .collect();
+    // A node on a disk that is no target is another's, which the plan
+    // refuses (target::bystander_problems).
+    let others = target::elsewhere(opts, &system, sys, &targets, &built.made);
+    let is_others = |node: &str| others.iter().any(|e| e.node == node);
+    let is_here = |node: &str| sys.exists(&crate::other::node_path(sys, node)) && !is_others(node);
     let mut missing: Vec<String> = assembled
         .iter()
-        .filter(|(_, node)| !sys.exists(&crate::other::node_path(sys, node)))
+        .filter(|(_, node)| !is_here(node))
         .map(|(_, n)| n.clone())
         .collect();
     missing.extend(
@@ -1072,6 +1080,10 @@ pub(crate) fn read_as<'a>(
     let fam = Family::of_layout(&layout.v);
     let mut bad = vec![];
     for (node, ty, uuid) in &built.filesystems {
+        if is_others(node) {
+            bad.push(format!("{node} ({ty})"));
+            continue;
+        }
         // UFS and HAMMER2 can't be given the source's UUID: the type shows it.
         if matches!(ty.as_str(), "ufs" | "hammer2" | "befs" | "redoxfs") {
             if kind_at(sys, fam, node).as_deref() != Some(ty.as_str()) {
@@ -1320,11 +1332,14 @@ pub(crate) fn read_as<'a>(
     // carrying the source's UUID.
     // (An OpenBSD softraid volume stays attached after close, as
     // other/softraid.rs says: its partitions don't count as open.)
+    let containers: Vec<(String, String)> = built
+        .made
+        .iter()
+        .filter(|(_, n)| !crate::other::softraid::is_volume_node(n) && is_here(n))
+        .cloned()
+        .collect();
     let open = unmounted_all.len() < built.mount_points.len()
-        || built.made.iter().any(|(_, n)| {
-            !crate::other::softraid::is_volume_node(n)
-                && sys.exists(&crate::other::node_path(sys, n))
-        })
+        || !containers.is_empty()
         || built.pools.iter().any(|p| imported.contains(p));
     // Probe whole-disk (`table: null`) and non-UUID leaves alongside
     // partitioned disks, and treat `Partition == Nothing` as satisfied for
@@ -1458,7 +1473,9 @@ pub(crate) fn read_as<'a>(
         opts,
         &system,
         sys,
+        &mapping,
         &built.made,
+        &built.pools,
     ));
     problems.retain(|p| !p.contains("isn't blank"));
     let unfinished = [Stage::Assemble, Stage::Format]
@@ -1474,6 +1491,7 @@ pub(crate) fn read_as<'a>(
         layout: prepared,
         built,
         imported,
+        containers,
         openable,
         unfinished,
         left_unfinished,
@@ -2078,13 +2096,8 @@ fn status_doc(given: &Layout, opts: &Options, sys: &Sys) -> Value {
 
     // What of the layout is open now (as close reads it).
     let containers: Vec<Value> = r
-        .built
-        .made
+        .containers
         .iter()
-        .filter(|(_, n)| {
-            !crate::other::softraid::is_volume_node(n)
-                && sys.exists(&crate::other::node_path(sys, n))
-        })
         .map(|(src, node)| {
             Obj::new()
                 .set("source", src.as_str())

@@ -184,8 +184,52 @@ impl Disks {
     /// DISK's array or container shows what it holds, where it is open.
     fn show(&self, disk: &str) {
         if self.open.borrow().as_deref() == Some(disk) {
-            self.t.file(self.node(disk).as_str(), self.root(disk));
+            self.t
+                .file(&format!("/dev/{}", self.kname()), self.root(disk));
         }
+    }
+
+    /// The kernel's name for the array or the container, once it is open.
+    fn kname(&self) -> &'static str {
+        if self.on == On::Array {
+            "md127"
+        } else {
+            "dm-0"
+        }
+    }
+
+    /// DISK's array or container (None: neither's) is the one that is open,
+    /// as the kernel and udev show it: its node a link to the device, which
+    /// has the partition under it.
+    fn opened(&self, disk: Option<&str>) {
+        if self.on == On::Partition {
+            return;
+        }
+        let (node, name) = (self.node(DISKS[0]), self.kname());
+        let block = format!("/sys/block/{name}");
+        for d in DISKS {
+            let _ = std::fs::remove_file(self.t.p(&holder(d, name)));
+        }
+        for p in [node.as_str(), &format!("/dev/{name}")] {
+            let _ = std::fs::remove_file(self.t.p(p));
+        }
+        let _ = std::fs::remove_dir_all(self.t.p(&block));
+        *self.open.borrow_mut() = disk.map(Into::into);
+        let Some(disk) = disk else { return };
+        let array = self.on == On::Array;
+        self.t
+            .disk(name, if array { "9:127" } else { "252:0" }, &[], 512)
+            .file(&format!("{block}/size"), "27000000\n")
+            .file(&format!("{block}/slaves/{disk}3"), "")
+            .file(&holder(disk, name), "")
+            .symlink(&node, &format!("../{name}"));
+        if !array {
+            let uuid = "CRYPT-LUKS2-a3a3a3a3000040008000000000000003-cryptroot\n";
+            self.t
+                .file(&format!("{block}/dm/name"), "cryptroot\n")
+                .file(&format!("{block}/dm/uuid"), uuid);
+        }
+        self.show(disk);
     }
 
     /// The device / is on, on DISK.
@@ -274,6 +318,9 @@ impl Disks {
             "mdadm" if w.contains("--create") => {
                 let disk = self.disk_of(last)?;
                 busy(&disk)?;
+                if self.open.borrow().is_some() {
+                    return Err("another disk's is open".into());
+                }
                 let mut sb = crate::probe::md::sample::v1(DATA, 4096, "deb13:0", 1, 0, 0);
                 let sectors = DATA as u64 / 512;
                 sb[4096 + 128..][..8].copy_from_slice(&sectors.to_le_bytes());
@@ -281,8 +328,7 @@ impl Disks {
                 self.put(&format!("{disk}3"), sb);
                 self.set_root(&disk, self.root(&disk));
                 if !stops {
-                    *self.open.borrow_mut() = Some(disk.clone());
-                    self.show(&disk);
+                    self.opened(Some(&disk));
                 }
             }
             "cryptsetup" if w.contains("luksFormat") => {
@@ -300,11 +346,11 @@ impl Disks {
                 if self.raw.borrow()[&format!("{disk}3")].is_empty() {
                     return Err("nothing is there to open".into());
                 }
-                let was = self.open.replace(Some(disk.clone()));
-                if was.is_some_and(|was| was != disk) {
+                let is_open = self.open.borrow().clone();
+                if is_open.is_some_and(|x| x != disk) {
                     return Err("another disk's is open".into());
                 }
-                self.show(&disk);
+                self.opened(Some(&disk));
             }
             "mke2fs" | "mkswap" | "mkfs.btrfs" => {
                 let node = c.argv.iter().rfind(|x| x.starts_with("/dev/")).unwrap();
@@ -341,9 +387,8 @@ impl Disks {
             _ if w.contains("mdadm --stop") || w.contains("cryptsetup close") => {
                 if let Some(disk) = self.open.borrow().as_ref() {
                     busy_tree(&self.mounted, disk)?;
-                    let _ = std::fs::remove_file(self.t.p(&self.node(disk)));
                 }
-                *self.open.borrow_mut() = None;
+                self.opened(None);
             }
             _ if c.archiver && !w.contains(" restore --help ") => {
                 let disk = self.mounted.borrow().clone().ok_or("nothing is mounted")?;
@@ -531,6 +576,11 @@ fn right(ok: bool, say: impl FnOnce() -> String) -> Result<(), String> {
     if ok { Ok(()) } else { Err(say()) }
 }
 
+/// Where DISK's third partition has the device NAME among its holders.
+fn holder(disk: &str, name: &str) -> String {
+    format!("/sys/block/{disk}/{disk}3/holders/{name}")
+}
+
 /// Whether the tree of DISK is still MOUNTED.
 fn busy_tree(mounted: &RefCell<Option<String>>, disk: &str) -> Result<(), String> {
     if mounted.borrow().as_deref() == Some(disk) {
@@ -645,6 +695,18 @@ fn restore(d: &Disks, how: &[By], json: &[&str]) -> Result<(), String> {
         format!("{} there, {:?} open", d.files("vdb"), d.open)
     })
 }
+
+/// Every stage that writes, and open.
+const LOADS: [&str; 8] = [
+    "partition",
+    "assemble",
+    "format",
+    "mount",
+    "restore",
+    "boot",
+    "close",
+    "open",
+];
 
 /// What somebody may run next, without --erase.
 const NEXT: [[&str; 2]; 12] = [
@@ -966,6 +1028,98 @@ fn a_twin_that_comes_later_has_marks_of_its_own() {
     let (code, text, ran) = d.go("vdb", B, &["--through", "restore", "--commit"]);
     assert_eq!((code, ran.len()), (EXIT_PLAN_PROBLEMS, 0), "{text}");
     assert_eq!(["vdb", "vdc"].map(|x| d.files(x)), ["A", "B"]);
+}
+
+/// Another disk's array or container that is open under the name the layout
+/// gives its own is neither made here nor what was here before: whatever is
+/// asked of load, it runs nothing until that one is closed, as it says how.
+#[test]
+fn another_disks_open_container_is_left_alone() {
+    const V: [&str; 2] = ["--erase", "/dev/vdb"];
+    for (on, node, name, stop) in [
+        (
+            On::Array,
+            "/dev/md/0 (md0",
+            "md127",
+            "mdadm --stop /dev/md127",
+        ),
+        (
+            On::Luks,
+            "/dev/mapper/cryptroot (dm-1",
+            "dm-0",
+            "cryptsetup close cryptroot",
+        ),
+    ] {
+        for (who, mounted) in [("open", false), ("boot", true), ("somebody", false)] {
+            // Somebody's: an older system's, which load hasn't touched.
+            let d = Disks::new(
+                "again-table-other",
+                on,
+                ["TARGET-1", "TARGET-2"],
+                who == "somebody",
+            );
+            match who {
+                "open" => {
+                    onto(&d, "vdb", A, Fate::Whole, &[]).unwrap();
+                    d.ok("vdb", A, &["--only", "open", "--commit"]).unwrap();
+                }
+                "boot" => d
+                    .ok(
+                        "vdb",
+                        A,
+                        &[&V[..], &["--through", "boot", "--commit"]].concat(),
+                    )
+                    .unwrap(),
+                _ => d.by_hand("vdb", Stage::Assemble),
+            }
+            let was = (d.root("vdb"), d.boot("vdb"));
+            let say = format!(
+                "{node} of the layout) is here already, as {name} on /dev/vdb, which is no target: "
+            );
+            let close = if mounted {
+                format!("umount --recursive /mnt/bko-target, then {stop}")
+            } else {
+                stop.into()
+            };
+            let runs = LOADS
+                .map(|s| ["--only", s])
+                .into_iter()
+                .chain(LOADS.map(|s| ["--through", s]));
+            for run in runs.filter(|r| *r != ["--through", "open"]) {
+                for (erase, json) in [(false, false), (false, true), (true, false), (true, true)] {
+                    let erase = if erase {
+                        &["--erase", "/dev/vdc"][..]
+                    } else {
+                        &[]
+                    };
+                    let a = [erase, &run, &["--commit"], JSON[usize::from(json)]].concat();
+                    let (code, text, ran) = d.go("vdc", B, &a);
+                    assert_eq!(
+                        (code, ran.len()),
+                        (EXIT_PLAN_PROBLEMS, 0),
+                        "{who} {a:?}: {ran:#?}\n{text}"
+                    );
+                    assert!(
+                        text.contains(&say) && text.contains(&format!("close it ({close})")),
+                        "{a:?}: {text}"
+                    );
+                }
+            }
+            assert!((d.root("vdb"), d.boot("vdb")) == was, "{who}");
+            for w in close.split(", then ") {
+                let c = Cmd::new(&w.split(' ').collect::<Vec<_>>());
+                d.work(&c, w, false).unwrap();
+            }
+            d.ok(
+                "vdc",
+                B,
+                &["--erase", "/dev/vdc", "--through", "close", "--commit"],
+            )
+            .unwrap();
+            let older = if who == "somebody" { "O" } else { "A" };
+            assert_eq!(["vdb", "vdc"].map(|x| d.files(x)), [older, "B"], "{who}");
+        }
+    }
 }
 
 /// Blank disks need no --erase, whichever way the stages are run.

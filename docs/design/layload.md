@@ -1187,8 +1187,9 @@ bko-holt load LAYOUT.json [--through STAGE | --only STAGE] [--commit]
   written; a `--map` to one or an `--erase` of one is a problem
   (`target_bystander`, `erase_bystander`), and so is a layout whose making
   would touch one where load's commands can't be kept off it
-  (`bystander_touched`: a node the layout makes already there on one, a
-  Proxmox ESP's volume ID on one).  DISK is a kernel name, a /dev path, a
+  (`bystander_touched`: a Proxmox ESP's volume ID on one, or, as for any
+  disk that is no target, a node the layout makes already there on one;
+  "Safety", 3).  DISK is a kernel name, a /dev path, a
   /dev/disk/by-* link or the disk's serial; a partition, no such disk, a
   serial of none or of two, or one disk in both lists is refused (exit 2).
   A path the kernel hides under an NVMe disk (nvme0c0n1 under nvme0n1) is
@@ -1237,6 +1238,14 @@ The tool erases disks.  So:
      `--target`);
    - any disk holding the running system's `/`;
    - any disk whose holders (below) can't all be let go of.
+   The plan is refused, for every stage, while a node the layout makes
+   (`/dev/md/NAME`, an inactive array's too, `/dev/mapper/NAME`, an LV, a
+   pool by its name here) is there and isn't wholly on the targets: an
+   older restore's container left open on another disk, the old disk's array
+   that a rescue system started, an array with one member on a target
+   (`bystander_touched`; QA 3).  It isn't what `assemble` makes, and the
+   stages would write to it, mount it and close it.  The problem names the
+   node, its disk and the commands that close it.
    And the plan is refused when a volume group with a name or UUID the
    layout's has, or a PV with one of its PVs' UUIDs, is on a disk that
    isn't a target (most often the source's own disk, still attached):

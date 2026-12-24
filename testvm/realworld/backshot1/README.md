@@ -3771,7 +3771,11 @@ it is the plan's one problem: the text plan's kept LUKS2 headers
 `--load-wipes`, the `--json` plan's `remake_after_restore`
 (docs/design/holt-json.md, J19: a restore began on the disk this
 session, and assemble or format would make it anew with no partition
-stage first).  Then `bs1-restore` plans `load --only partition` too
+stage first), or its `other_snapshot`: that restore was of another
+backup.  (Without the option `bs1-restore` stops there, as load copies no
+backup over another, and nothing has been erased; so it does with it over
+files copied by hand, for which load names no snapshot.)  Then
+`bs1-restore` plans `load --only partition` too
 (`plan-erase.txt`, no `--commit`), checks it as it checks the plan (the
 drive, the stick and the bystanders untouched; with `--load-wipes`, a
 partition stage to run), and after the serial and mount checks runs

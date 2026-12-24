@@ -1563,8 +1563,10 @@ fn rescue_with(name: &str, root: bool, lvs: Option<&str>, listed: Option<&str>) 
     (t, sys)
 }
 
-/// The source's tree mounted and restored under --target.
+/// The source's tree mounted and restored under --target, before a reboot:
+/// no mark of it is left.
 fn tree_up(t: &Tree) {
+    let _ = std::fs::remove_dir_all(t.p("/run/bko-holt"));
     t.file("/proc/self/mountinfo", "36 1 253:50 / /mnt/bko-target rw - ext4 /dev/mapper/qubes_dom0-root rw\n37 36 253:18 / /mnt/bko-target/boot rw - ext4 /dev/vdb2 rw\n38 37 253:17 / /mnt/bko-target/boot/efi rw - vfat /dev/vdb1 rw\n")
         .file("/mnt/bko-target/etc/fstab", "")
         .file("/mnt/bko-target/etc/os-release", "ID=qubes\n");

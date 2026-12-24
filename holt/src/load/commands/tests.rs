@@ -8080,6 +8080,7 @@ fn leap16_uefi_grub_through_shim() {
         note_codes: vec![],
         closers: vec![],
         openers: vec![],
+        undo: vec![],
         kept: vec![],
         pools: vec![],
         filesystems: vec![],
@@ -11063,6 +11064,7 @@ fn zfs_create_time_properties() {
         note_codes: vec![],
         closers: vec![],
         openers: vec![],
+        undo: vec![],
         kept: vec![],
         pools: vec![],
         filesystems: vec![],
@@ -12049,6 +12051,7 @@ fn vg_plan_fitted(vg: &Value, fitted: &[&str]) -> (Vec<String>, Vec<Cmd>) {
         note_codes: vec![],
         closers: vec![],
         openers: vec![],
+        undo: vec![],
         kept: vec![],
         pools: vec![],
         filesystems: vec![],
@@ -13602,6 +13605,8 @@ fn odd_names_are_shown_as_they_are() {
 /// itself, exec.rs's only tells such a step).  commands.rs's two and
 /// geli.rs's one more since: the restored key file's and GELI setkey's
 /// scripts behind a link (keylink.rs), made beside this list, not after it.
+/// So with open.rs's one more: an md array opened without a member that is
+/// behind (`without_some`).
 const HAND_QUOTED_SCRIPTS: &[(&str, usize)] = &[
     ("load/abroot.rs", 1),
     ("load/biosboot.rs", 1),
@@ -13614,7 +13619,7 @@ const HAND_QUOTED_SCRIPTS: &[(&str, usize)] = &[
     ("load/keptwipe.rs", 1),
     ("load/kernelfs.rs", 1),
     ("load/mkinitfs.rs", 1),
-    ("load/open.rs", 8),
+    ("load/open.rs", 9),
     ("load/ostree.rs", 1),
     ("load/peppermint.rs", 1),
     ("load/puppy.rs", 1),
@@ -14092,6 +14097,9 @@ fn lv_ends_by_segment_and_stripe() {
             {"extent_count": 5, "stripes": ["pv0", 20]}]},
           {"name": "striped", "segments": [{"extent_count": 8, "stripes": ["pv0", 30, "pv1", 0]}]},
           {"name": "small", "segments": [{"extent_count": 1, "stripes": ["pv0", 40]}]},
+          {"name": "grown", "segments": [
+            {"extent_count": 1, "stripes": ["pv0", 41]},
+            {"extent_count": 9, "stripes": ["pv0", 50]}]},
           {"name": "elsewhere", "segments": [{"extent_count": 8, "stripes": ["pv1", 9]}]},
           {"name": "damaged", "segments": [
             {"extent_count": 8, "stripes": ["pv0", 18446744073709551615]},
@@ -14102,17 +14110,20 @@ fn lv_ends_by_segment_and_stripe() {
     let pv = crate::json::parse(r#"{"name": "pv0", "pe_start_bytes": 1048576}"#).unwrap();
     let e = |n: &str, o: u64, l: u64| (n.to_string(), o * M, l * M);
     assert_eq!(
-        lv_ends(&vg, &pv),
+        lv_ends(&vg, &pv, KEPT_HEAD),
         [
             e("two", 1, 8),
             e("two", 1 + 25 * 4 - 1, 1),
             e("striped", 1 + 30 * 4, 8),
             e("striped", 1 + 34 * 4 - 1, 1),
             e("small", 1 + 40 * 4, 4),
+            e("grown", 1 + 41 * 4, 4),
+            e("grown", 1 + 50 * 4, 4),
+            e("grown", 1 + 59 * 4 - 1, 1),
         ]
     );
     let no_start = crate::json::parse(r#"{"name": "pv0"}"#).unwrap();
-    assert!(lv_ends(&vg, &no_start).is_empty());
+    assert!(lv_ends(&vg, &no_start, KEPT_HEAD).is_empty());
     let dd = |o, l| zero_at("/dev/x", o, l).argv[3..6].join(" ");
     assert_eq!(dd(17 * M, 8 * M), "bs=1048576 seek=17 count=8");
     assert_eq!(dd(M + 4096, M), "bs=4096 seek=257 count=256");
@@ -20159,6 +20170,60 @@ esac"#
     gone("busy-rpool");
     let (ok, err, _) = close();
     assert!(ok && closed(), "the pool no longer busy: {err}");
+}
+
+/// What assemble made comes down again for its next attempt (`Undo`), each
+/// by its own command, and a group's physical volumes lose their labels:
+/// arrays, a container in one, a group in that; a pool; `FreeBSD`'s GELI
+/// provider under one.
+#[test]
+fn what_assemble_makes_comes_down_again() {
+    let undo = |guest: &str, pairs: &[(&str, &str)]| -> Vec<String> {
+        let l = Layout::from_json(crate::json::parse(&corpus_json(guest)).unwrap()).unwrap();
+        let o = match crate::load::parse_args(&["l.json".into()]).unwrap() {
+            crate::load::Parsed::Run(o) => o,
+            _ => unreachable!(),
+        };
+        let pairs = pairs.iter().map(|(a, b)| ((*a).into(), (*b).into()));
+        let m = Mapping {
+            pairs: pairs.collect(),
+            ..Mapping::default()
+        };
+        let all = build(&l, &o, &m).undo;
+        // (In a script that asks first whether it's there, and tries again.)
+        let runs = |c: &Cmd| {
+            let all = c.argv.join(" ");
+            let script = all.strip_prefix("sh -c ").unwrap_or(&all);
+            let first = script.split("; do ").next().unwrap();
+            first.rsplit("; ").next().unwrap().to_string()
+        };
+        all.iter()
+            .map(|u| {
+                let wipe: String = u.wipe.iter().map(|c| format!(", {}", runs(c))).collect();
+                format!("{}: {}{wipe}", u.nodes.join(" "), runs(&u.close))
+            })
+            .collect()
+    };
+    assert_eq!(
+        undo("debian13-stack", &[("vda", "vdc"), ("vdb", "vdd")]),
+        [
+            "/dev/md/0: mdadm --stop /dev/md/0",
+            "/dev/md/1: mdadm --stop /dev/md/1",
+            "/dev/mapper/md1_crypt: cryptsetup close md1_crypt",
+            "/dev/mapper/host--1--vg-root /dev/mapper/host--1--vg-srv /dev/mapper/host--1--vg-swap_1: vgchange --devicesfile '' --devices /dev/mapper/md1_crypt --activate n host-1-vg, wipefs --all --types LVM2_member /dev/mapper/md1_crypt",
+        ]
+    );
+    assert_eq!(
+        undo("debian13-zfs", &[("vda", "vdb")]),
+        ["rpool: zpool export rpool"]
+    );
+    assert_eq!(
+        undo("freebsd15-geli", &[("vtbd0", "vtbd1")]),
+        [
+            "/dev/vtbd1p3.eli: geli detach /dev/vtbd1p3.eli",
+            "zroot: zpool export zroot"
+        ]
+    );
 }
 
 /// r2rerun-1 on md, LUKS and LVM (open-findings-A 2): debian13-stack's

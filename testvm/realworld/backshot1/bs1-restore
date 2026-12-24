@@ -51,9 +51,10 @@
 # load's plan says the partition stage will run (its --json plan's
 # will_erase for the internal disk, plan.json: the text plan lists every
 # stage whether it runs or not; over a restore from earlier in this boot
-# whose LUKS2 headers the backup kept, or one whose remake the --json plan
-# refuses for that alone (remake_after_restore: a restore that began on the
-# disk earlier in this boot), load --only partition runs by itself first,
+# whose LUKS2 headers the backup kept, or one that the --json plan refuses
+# for that alone (remake_after_restore: a restore that began on the disk
+# earlier in this boot; other_snapshot: another backup's, over which this
+# script stops without the option), load --only partition runs by itself first,
 # and its own dry run says so, plan-erase.txt), and fails after the commit if load skipped
 # the partition, format or restore stage ("# ---- STAGE: done already").
 # The attempt's load-wipes file marks such a restore.
@@ -175,8 +176,11 @@ kept_refusal() {
 # boot began on DISK, and the plan would make assemble's or format's anew
 # there with no partition stage of its own wiping it first
 # (remake_after_restore, holt-json.md J19; holt/src/load/status.rs's
-# remake_problems).  It has to be a bko-holt-plan document with at least one
-# problem, and every problem has to be that code, on DISK.
+# remake_problems), or copy this backup over another one's that it began
+# (other_snapshot, with the snapshot that is there; none is named where the
+# files were copied by hand, and those stay).  It has to be a bko-holt-plan
+# document with at least one problem, and every problem has to be one of
+# those, on DISK.
 remake_refusal() {
     python3 -c 'import json, sys
 try:
@@ -186,7 +190,8 @@ except (OSError, ValueError):
     sys.exit(1)
 ps = doc.get("problems") if isinstance(doc, dict) and doc.get("format") == "bko-holt-plan" else None
 ok = isinstance(ps, list) and len(ps) > 0 and all(
-    isinstance(p, dict) and p.get("code") == "remake_after_restore" and p.get("target") == sys.argv[2] for p in ps)
+    isinstance(p, dict) and p.get("target") == sys.argv[2] and (p.get("code") == "remake_after_restore"
+    or p.get("code") == "other_snapshot" and bool(p.get("snapshot"))) for p in ps)
 sys.exit(0 if ok else 1)' "$1" "$2"
 }
 
@@ -509,7 +514,10 @@ if [[ $rc -eq 4 ]] && kept_refusal "$ATTEMPT/plan.txt"; then
     say "a restore from earlier in this boot, finished or not, is on $disk: load won't restore over it, so the plan is to erase it first, from the partition stage (the Problems above are only that)"
     plan_erase
 fi
-[[ $rc -eq 0 ]] || die "the restore plan found problems (exit $rc); nothing has been erased"
+# (--load-wipes: the --json plan, below, says whether they are only that a
+# restore of another backup from earlier in this boot is there.)
+found=$rc
+[[ $rc -eq 0 || ($rc -eq 4 && $LOAD_WIPES == yes) ]] || die "the restore plan found problems (exit $rc); nothing has been erased"
 if [[ $LOAD_WIPES == yes && $REDO == no ]]; then
     # The script won't wipe, so load must: its partition stage has to run.
     # The text plan lists every stage's commands whether --through would
@@ -545,7 +553,8 @@ if [[ $LOAD_WIPES == yes && $REDO == no ]]; then
     # run), the text plan passes, but the --json plan refuses to make the
     # containers or filesystems anew under it without a partition stage
     # wiping the disk first (remake_after_restore, J19), which a recorded
-    # table skips.  Refused for that alone, the way on is the kept headers'
+    # table skips.  Over another backup's (other_snapshot) both plans refuse
+    # to copy.  Refused for that alone, the way on is the kept headers'
     # above: load --only partition first, which runs that stage whatever its
     # records say, planned here and run after the checks below.
     if [[ $rc -eq 4 ]] && remake_refusal "$ATTEMPT/plan.json" "$disk"; then
@@ -553,6 +562,7 @@ if [[ $LOAD_WIPES == yes && $REDO == no ]]; then
         plan_erase
         [[ $rc -eq 0 ]] || die "--load-wipes: load --only partition's plan found problems (exit $rc, plan-erase.txt); nothing has been erased"
     else
+        [[ $found -eq 0 ]] || die "the restore plan found problems (exit $found); nothing has been erased"
         [[ $rc -eq 0 ]] || die "--load-wipes: load's --json plan failed (exit $rc, plan.json); nothing has been erased"
     fi
 fi

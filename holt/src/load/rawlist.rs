@@ -195,14 +195,6 @@ const PASSWORD_VARS: [&str; 6] = [
     "RESTIC_PASSWORD_COMMAND",
 ];
 
-/// Whether the archiver would ask for the password.
-pub(crate) fn asks(opts: &Options) -> bool {
-    opts.password_file.is_none()
-        && !PASSWORD_VARS
-            .iter()
-            .any(|v| std::env::var_os(v).is_some_and(|x| !x.is_empty()))
-}
-
 /// Whether OPTS's run may list at all: under --json not without a password
 /// file, nor a repository with its password in its URL (`password_needed`
 /// and `repo_has_password` are its problems then).
@@ -254,7 +246,10 @@ pub(crate) fn check(
         return None;
     }
     let exe = exe?;
-    let asks = asks(opts);
+    let asks = opts.password_file.is_none()
+        && !PASSWORD_VARS
+            .iter()
+            .any(|v| std::env::var_os(v).is_some_and(|x| !x.is_empty()));
     let unlooked = |why: &str| {
         Note::new(
             NoteCode::RawImagesUnchecked,

@@ -13,7 +13,7 @@ use super::Content;
 use crate::bytes::{ByteSource, hex, le16, le32, le64, sub, uuid};
 use crate::json::Obj;
 use crate::parttable::Table;
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 use std::ops::Range;
 
 const MAGIC: u32 = 0xa92b_4efc;
@@ -52,6 +52,15 @@ fn locations(size: u64) -> Vec<(&'static str, u64)> {
 }
 
 pub fn probe(src: &dyn ByteSource) -> Option<Content> {
+    let (version, b) = superblock(src)?;
+    Some(match version {
+        "0.90" => v090(&b),
+        _ => v1(&b, version),
+    })
+}
+
+/// The member's superblock, and its version.
+fn superblock(src: &dyn ByteSource) -> Option<(&'static str, Vec<u8>)> {
     let size = src.size();
     for (version, off) in locations(size) {
         // One the device's end cuts short is no member's: its missing fields
@@ -69,7 +78,7 @@ pub fn probe(src: &dyn ByteSource) -> Option<Content> {
             // (One for more than there is before it is the disk's whose last
             // partition this is; blkid has it so too.)
             if le32(&b, 4) == 0 && size_090(&b) <= off {
-                return Some(v090(&b));
+                return Some((version, b));
             }
             continue;
         }
@@ -79,7 +88,7 @@ pub fn probe(src: &dyn ByteSource) -> Option<Content> {
         if le32(&b, 4) != 1 || le64(&b, 144).checked_mul(512) != Some(off) {
             continue;
         }
-        return Some(v1(&b, version));
+        return Some((version, b));
     }
     None
 }
@@ -267,6 +276,84 @@ impl Member {
     }
 }
 
+/// The feature bits of a member that is rebuilt up to somewhere, reshaped,
+/// has bad blocks, replaces another or gets another data offset.
+const BUSY: u32 = 2 | 4 | 8 | 16 | 32 | 64 | 128;
+
+/// What a member's superblock says of its array as it was last written, for
+/// `State::agree`.
+#[derive(Debug, Clone, PartialEq)]
+pub(crate) struct State {
+    /// Counted up with each change the members were told of: one that
+    /// dropped out stays behind.
+    events: u64,
+    /// Stopped with nothing left to do (no resync, rebuild or reshape), and
+    /// this member has no bad blocks.
+    clean: bool,
+    /// Its number in the array, and the place each number has there: None a
+    /// spare's, a journal's, or one that is gone's.
+    number: usize,
+    places: Vec<Option<usize>>,
+}
+
+pub(crate) fn state(src: &dyn ByteSource) -> Option<State> {
+    let (version, b) = superblock(src)?;
+    if version == "0.90" {
+        // Each device: number, major, minor, place, state (faulty 1, active
+        // 2, in sync 4, removed 8).  This one's is there again at the end.
+        let device = |at: usize| {
+            (
+                le32(&b, at) as usize,
+                le32(&b, at + 12) as usize,
+                le32(&b, at + 16),
+            )
+        };
+        let place = |n: usize| {
+            let (_, place, state) = device(512 + 128 * n);
+            (state & 15 == 6).then_some(place)
+        };
+        return Some(State {
+            events: le64(&b, 156),
+            // (A minor version of 91: it is being reshaped.)
+            clean: le32(&b, 132) & 1 != 0 && le32(&b, 8) == 90,
+            number: device(3968).0,
+            places: (0..27).map(place).collect(),
+        });
+    }
+    let place = |n: usize| Some(le16(&b, 256 + 2 * n).into()).filter(|x| *x < 0xff00);
+    Some(State {
+        events: le64(&b, 200),
+        clean: le64(&b, 208) == u64::MAX && le32(&b, 8) & BUSY == 0,
+        number: le32(&b, 160) as usize,
+        places: (0..le32(&b, 220).min(1920) as usize).map(place).collect(),
+    })
+}
+
+impl State {
+    /// Its place in the array, by its own superblock.
+    pub(crate) fn place(&self) -> Option<usize> {
+        self.places.get(self.number).copied().flatten()
+    }
+
+    /// Whether ALL, an array's members, hold the same as it: none missed
+    /// what was written to the others, and each has all of them, and nobody
+    /// else, in their places.
+    pub(crate) fn agree(all: &[&State]) -> bool {
+        let Some(one) = all.first() else { return false };
+        let numbers: BTreeSet<usize> = all.iter().map(|m| m.number).collect();
+        let in_place = all.iter().filter(|m| m.place().is_some()).count();
+        numbers.len() == all.len()
+            && all.iter().all(|m| {
+                let there = m.places.iter().flatten().count();
+                let place = |n: usize| m.places.get(n).copied().flatten();
+                m.clean
+                    && m.events == one.events
+                    && there == in_place
+                    && all.iter().all(|x| place(x.number) == x.place())
+            })
+    }
+}
+
 fn v1(b: &[u8], version: &str) -> Content {
     let level = le32(b, 72) as i32;
     let dev_number = le32(b, 160);
@@ -397,7 +484,9 @@ pub mod sample {
         b[160..164].copy_from_slice(&dev_number.to_le_bytes());
         b[168] = 0x99;
         b[200..208].copy_from_slice(&17u64.to_le_bytes());
+        b[208..216].fill(0xff); // no resync due
         b[220..224].copy_from_slice(&2u32.to_le_bytes());
+        b[256..260].fill(0xff); // spares
         let r = 256 + 2 * dev_number as usize;
         b[r..r + 2].copy_from_slice(&role.to_le_bytes());
         img
@@ -507,6 +596,17 @@ pub mod sample {
         } else {
             let sum = crate::mdsb::csum(sb).unwrap_or_default();
             sb[crate::mdsb::CSUM..][..4].copy_from_slice(&sum.to_le_bytes());
+        }
+    }
+
+    /// The same, of the array whose devices have the roles ROLES, told of
+    /// EVENTS changes.
+    pub fn v1_of(img: &mut [u8], off: usize, events: u64, roles: &[u16]) {
+        let b = &mut img[off..off + 4096];
+        b[200..208].copy_from_slice(&events.to_le_bytes());
+        b[220..224].copy_from_slice(&(roles.len() as u32).to_le_bytes());
+        for (r, role) in b[256..].chunks_mut(2).zip(roles) {
+            r.copy_from_slice(&role.to_le_bytes());
         }
     }
 }
@@ -806,6 +906,92 @@ mod tests {
         let uuid = "30313233:34353637:38393a3b:3c3d3e3f";
         let says = format!("md array host:0, metadata 1.0, UUID {uuid}");
         assert_eq!(rebuilt.array(), says);
+    }
+
+    /// The members of an array agree when it was stopped with all of them in
+    /// it, and not once one of them missed something, or something was still
+    /// to do.
+    #[test]
+    fn members_that_agree() {
+        const GONE: u16 = 0xfffe;
+        const SPARE: u16 = 0xffff;
+        let one = |number: u32, events, roles: &[u16], change: &dyn Fn(&mut [u8])| {
+            let mut img = sample::v1(1 << 16, 4096, "x", 1, number.min(1), 0);
+            img[4096 + 160..4096 + 164].copy_from_slice(&number.to_le_bytes());
+            sample::v1_of(&mut img, 4096, events, roles);
+            change(&mut img[4096..]);
+            state(&MemSource(img)).unwrap()
+        };
+        let as_is: &dyn Fn(&mut [u8]) = &|_| {};
+        let agree = |all: &[State]| State::agree(&all.iter().collect::<Vec<_>>());
+        let first = || one(0, 4711, &[0, 1], as_is);
+        assert_eq!(first().place(), Some(0));
+        assert!(agree(&[first(), one(1, 4711, &[0, 1], as_is)]));
+        for (what, second) in [
+            ("stale", one(1, 17, &[0, 1], as_is)),
+            ("ran alone too", one(1, 4711, &[GONE, 1], as_is)),
+            ("a spare", one(1, 4711, &[0, SPARE], as_is)),
+            (
+                "being resynced",
+                one(1, 4711, &[0, 1], &|b| b[208..216].fill(0)),
+            ),
+            ("being rebuilt", one(1, 4711, &[0, 1], &|b| b[8] |= 2)),
+            ("with bad blocks", one(1, 4711, &[0, 1], &|b| b[8] |= 8)),
+            ("the same member", first()),
+        ] {
+            assert!(!agree(&[first(), second.clone()]), "{what}");
+            assert!(!agree(&[second, first()]), "{what}, the other way round");
+        }
+        assert!(!agree(&[first()]) && !agree(&[]));
+        assert!(agree(&[one(0, 4711, &[0], as_is)]));
+        // The other is gone from the one that ran on alone.
+        assert!(!agree(&[
+            one(0, 4711, &[0, GONE], as_is),
+            one(1, 4711, &[0, 1], as_is)
+        ]));
+        // One that came back has a number of its own; a spare has no place.
+        let back = [0, GONE, 1, SPARE];
+        let all = [0, 2, 3].map(|n| one(n, 9, &back, as_is));
+        assert!(agree(&all));
+        assert_eq!(all.each_ref().map(State::place), [Some(0), Some(1), None]);
+        assert!(!agree(&[one(0, 9, &back, as_is), one(3, 9, &back, as_is)]));
+    }
+
+    /// The same of a 0.90 member, whose devices have their state beside them.
+    #[test]
+    fn v090_members_that_agree() {
+        const SYNC: u32 = 6;
+        let one = |me: usize, minor: u32, clean: u32, events: u64, states: [u32; 2]| {
+            let size = 1 << 20;
+            let off = size - 128 * 512;
+            let mut img = vec![0u8; size];
+            let b = &mut img[off..off + 4096];
+            let mut put = |at: usize, x: u32| b[at..at + 4].copy_from_slice(&x.to_le_bytes());
+            put(0, MAGIC);
+            put(8, minor);
+            put(132, clean);
+            put(156, events as u32);
+            for (at, n) in [(512, 0), (640, 1), (3968, me)] {
+                for (i, x) in [(0, n as u32), (12, n as u32), (16, states[n])] {
+                    put(at + i, x);
+                }
+            }
+            state(&MemSource(img)).unwrap()
+        };
+        let agree = |a: State, b: State| State::agree(&[&a, &b]);
+        let whole = |me| one(me, 90, 1, 8, [SYNC; 2]);
+        assert_eq!((whole(1).place(), whole(0).events), (Some(1), 8));
+        assert!(agree(whole(0), whole(1)));
+        for (what, second) in [
+            ("stale", one(1, 90, 1, 6, [SYNC; 2])),
+            ("not clean", one(1, 90, 0, 8, [SYNC; 2])),
+            ("reshaping", one(1, 91, 1, 8, [SYNC; 2])),
+            ("the other faulty", one(1, 90, 1, 8, [1, SYNC])),
+            ("not in sync", one(1, 90, 1, 8, [SYNC, 0])),
+            ("the same member", whole(0)),
+        ] {
+            assert!(!agree(whole(0), second), "{what}");
+        }
     }
 
     #[test]

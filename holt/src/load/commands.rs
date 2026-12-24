@@ -186,6 +186,15 @@ pub(crate) fn unless_gone(check: &[&str], gone: &str, argv: &[&str]) -> Cmd {
     ])
 }
 
+/// Takes the physical volume's label off DEV, where one is there (`Undo`).
+fn unlabel(dev: &str) -> Cmd {
+    unless_gone(
+        &["test", "-e", dev],
+        &format!("{dev}: not there, no physical volume to take off"),
+        &["wipefs", "--all", "--types", "LVM2_member", dev],
+    )
+}
+
 /// Close's `lvchange --devices DEVICES ... VG/LV` (C: an LV's
 /// ACTIVATION_SKIP or read-only flag, set back at close), run only when
 /// `lvs` finds VG/LV (`unless_gone`): close run again after its group was
@@ -236,7 +245,8 @@ pub struct Cmd {
     /// Environment variables the command runs with (shown before it).
     pub env: Vec<(String, String)>,
     /// Whether the terminal sees its stderr's `warning:` lines when it
-    /// succeeds (the log has all its output either way).
+    /// succeeds (the log has all its output either way).  Of a read-back:
+    /// that its failure is only such a line.
     pub warns: bool,
     /// For a file to write outside `RUN_DIR`: whether it's made 0600, as
     /// `RUN_DIR`'s own are (a copy of a file that can hold a password).
@@ -1076,6 +1086,8 @@ pub struct Built {
     /// again.  Not among `stages`, so neither the text plan nor
     /// `plan_sha256` has them.
     pub open: Vec<Cmd>,
+    /// What takes down again what assemble makes, in the order it makes it.
+    pub undo: Vec<Undo>,
     /// The containers assemble clears before it writes their kept headers
     /// back (load/keptwipe.rs).
     pub kept: Vec<super::keptwipe::KeptWipe>,
@@ -1109,6 +1121,18 @@ pub struct Built {
     /// The source devices that steps name and that have none here
     /// (`nowhere_problem`), a problem of theirs or not.
     pub(crate) nowhere: Vec<String>,
+}
+
+/// What takes down one thing that assemble makes, for a run of it over an
+/// earlier attempt that stopped (exec.rs, `undo_assemble`).
+#[derive(Debug, Clone)]
+pub struct Undo {
+    /// Where that is there while it's open: its nodes, or a pool's name.
+    pub nodes: Vec<String>,
+    pub close: Cmd,
+    /// A volume group's: its physical volumes' labels go, as pvcreate takes
+    /// none that is in a group, open or not.
+    pub wipe: Vec<Cmd>,
 }
 
 impl Built {
@@ -1472,6 +1496,7 @@ pub fn build(layout: &Layout, opts: &Options, mapping: &Mapping) -> Built {
         note_codes: vec![],
         closers: vec![],
         openers: vec![],
+        undo: vec![],
         kept: vec![],
         pools: vec![],
         filesystems: vec![],
@@ -1619,6 +1644,7 @@ pub fn build(layout: &Layout, opts: &Options, mapping: &Mapping) -> Built {
         mount_points: b.mount_points,
         keys: b.key_asks,
         open: b.openers,
+        undo: b.undo,
         kept: b.kept,
         zfs_set_aside: b.zfs_set_aside,
         zfs_stale: b.zfs_stale,
@@ -1643,6 +1669,8 @@ pub(crate) struct Builder<'a> {
     /// What the open stage runs, in the order assemble made it
     /// (load/open.rs).
     pub(crate) openers: Vec<Cmd>,
+    /// Built's `undo`.
+    pub(crate) undo: Vec<Undo>,
     /// Built's `kept`.
     pub(crate) kept: Vec<super::keptwipe::KeptWipe>,
     pub(crate) pools: Vec<String>,
@@ -2819,10 +2847,10 @@ z() {{ [ \"$1\" -ge \"$2\" ] || dd if=/dev/zero of=\"$d\" bs=512 seek=\"$1\" cou
 }
 
 /// Where the LVs of VG start and end on its physical volume PV, in bytes
-/// of PV: (LV, offset, length), the first 8 MiB and the last 1 MiB of each
+/// of PV: (LV, offset, length), the first HEAD and the last 1 MiB of each
 /// (of each of its stripes).  Any number the dump lacks, or that overflows,
 /// leaves that LV out.
-fn lv_ends(vg: &Value, pv: &Value) -> Vec<(String, u64, u64)> {
+pub(super) fn lv_ends(vg: &Value, pv: &Value, head: u64) -> Vec<(String, u64, u64)> {
     let mut out = Vec::new();
     let (Some(pv_name), Some(start), Some(ext)) = (
         s(pv, "name"),
@@ -2840,8 +2868,10 @@ fn lv_ends(vg: &Value, pv: &Value) -> Vec<(String, u64, u64)> {
         let name = s(lv, "name").unwrap_or_default();
         let segs = lv.get("segments").and_then(Value::as_array);
         let segs = segs.map_or(&[][..], |a| a);
+        // How far into the LV the segment starts.
+        let mut into = 0u64;
         for (i, seg) in segs.iter().enumerate() {
-            let (first, last) = (i == 0, i + 1 == segs.len());
+            let last = i + 1 == segs.len();
             let stripes = seg.get("stripes").and_then(Value::as_array);
             let stripes = stripes.map_or(&[][..], |a| a);
             let n = (stripes.len() / 2) as u64;
@@ -2852,6 +2882,8 @@ fn lv_ends(vg: &Value, pv: &Value) -> Vec<(String, u64, u64)> {
             else {
                 continue;
             };
+            let head = head.saturating_sub(into / n).min(len);
+            into = into.saturating_add(len.saturating_mul(n));
             for st in stripes.chunks_exact(2) {
                 let at = st[1]
                     .as_u64()
@@ -2861,7 +2893,6 @@ fn lv_ends(vg: &Value, pv: &Value) -> Vec<(String, u64, u64)> {
                 let Some(at) = at.filter(|_| st[0].as_str() == Some(pv_name.as_str())) else {
                     continue;
                 };
-                let head = if first { len.min(KEPT_HEAD) } else { 0 };
                 let tail = if last { (len - head).min(ZERO_TAIL) } else { 0 };
                 for (o, l) in [(at, head), (at + len - tail, tail)] {
                     if l > 0 {
@@ -4666,11 +4697,25 @@ impl Builder<'_> {
                 self.under.insert(src.clone(), on.disks.clone());
                 have.push(src.clone());
             }
+            let (closers, pools) = (self.closers.len(), self.pools.len());
+            let mut wipe = Vec::new();
             match item {
                 Item::Md(v) => self.md(&v, &outs, &mut out),
                 Item::Luks(v) => self.luks(&v, &mut out),
-                Item::Vg(v) => self.vg(&v, &mut out),
+                Item::Vg(v) => {
+                    wipe.extend(ins.iter().map(|x| unlabel(&self.names.node(x))));
+                    self.vg(&v, &mut out);
+                }
                 Item::Pool(v) => self.pool(&v, &mut out),
+            }
+            // (The first closer of each is what closes it.)
+            if let Some(close) = self.closers.get(closers).cloned() {
+                let nodes = outs.into_iter().map(|(_, node)| node);
+                self.undo.push(Undo {
+                    nodes: nodes.chain(self.pools[pools..].iter().cloned()).collect(),
+                    close,
+                    wipe,
+                });
             }
             on.done(&mut out);
         }
@@ -4990,7 +5035,7 @@ impl Builder<'_> {
             &format!("{node}: not there, nothing to stop"),
             &["mdadm", "--stop", &node],
         ));
-        self.open_md(&name, &node, s(&md, "uuid").as_deref(), &members);
+        self.open_md(&name, &node, s(&md, "uuid").as_deref(), &level, &members);
     }
 
     /// The LUKS2 container on UNDER (DEV here; content C) load makes anew,
@@ -6190,7 +6235,7 @@ impl Builder<'_> {
                 if s(pv, "device").as_deref() == Some(name) {
                     let vn = s(vg, "name").unwrap_or_default();
                     lvs.extend(
-                        lv_ends(vg, pv)
+                        lv_ends(vg, pv, KEPT_HEAD)
                             .into_iter()
                             .map(|(l, o, n)| (format!("{vn}/{l}"), o, n)),
                     );

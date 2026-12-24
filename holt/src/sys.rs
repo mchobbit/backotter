@@ -39,6 +39,17 @@ pub trait Runner {
             .ok_or_else(|| format!("{path} failed"))
     }
 
+    /// `run_archiver` for an answer load can do without: it asks nothing on
+    /// the terminal, and is stopped after `ANSWER_LIMIT`.
+    fn ask_archiver(
+        &self,
+        path: &str,
+        args: &[&str],
+        env: &[(String, String)],
+    ) -> Result<String, String> {
+        self.run_archiver(path, args, env, false)
+    }
+
     /// The command's standard output whatever its exit status, for a tool
     /// that prints what's wanted and fails anyway (NetBSD's disklabel on a
     /// disk without a label: it prints the made-up one).
@@ -126,6 +137,10 @@ pub const TIME_LIMIT: Duration = Duration::from_secs(30);
 /// running system (the user, 2026-12-22).
 const SLOW: u32 = 10;
 
+/// How long `Runner::ask_archiver` waits: rustic tries a repository that
+/// doesn't answer again for minutes.
+const ANSWER_LIMIT: Duration = Duration::from_secs(20);
+
 /// Runs real commands, from the system directories only (NixOS's
 /// /run/current-system/sw and Guix's /run/current-system/profile among
 /// them), in the C locale,
@@ -168,16 +183,17 @@ impl Runner for RealRunner {
         env: &[(String, String)],
         asks: bool,
     ) -> Result<String, String> {
-        let argv: Vec<String> = std::iter::once(&path)
-            .chain(args)
-            .map(ToString::to_string)
-            .collect();
-        crate::luksfetch::run_dump(&argv, env, MAX_STDOUT, !asks, asks)
-            .map(|b| String::from_utf8_lossy(&b).into_owned())
-            .map_err(|e| match e {
-                crate::luksfetch::DumpFailed::Fetch { why, .. }
-                | crate::luksfetch::DumpFailed::TooBig(why) => why,
-            })
+        archiver_said(path, args, env, asks, None)
+    }
+
+    fn ask_archiver(
+        &self,
+        path: &str,
+        args: &[&str],
+        env: &[(String, String)],
+    ) -> Result<String, String> {
+        let limit = ANSWER_LIMIT.min(self.timeout);
+        archiver_said(path, args, env, false, Some(limit))
     }
 
     fn run_any(&self, prog: &str, args: &[&str]) -> Option<String> {
@@ -244,6 +260,26 @@ impl Runner for RealRunner {
     fn stopped(&self) -> Option<i32> {
         stop_signal()
     }
+}
+
+/// `Runner::run_archiver` for real, for as long as LIMIT where there is one.
+fn archiver_said(
+    path: &str,
+    args: &[&str],
+    env: &[(String, String)],
+    asks: bool,
+    limit: Option<Duration>,
+) -> Result<String, String> {
+    let argv: Vec<String> = std::iter::once(&path)
+        .chain(args)
+        .map(ToString::to_string)
+        .collect();
+    crate::luksfetch::run_dump_within(&argv, env, MAX_STDOUT, !asks, asks, limit)
+        .map(|b| String::from_utf8_lossy(&b).into_owned())
+        .map_err(|e| match e {
+            crate::luksfetch::DumpFailed::Fetch { why, .. }
+            | crate::luksfetch::DumpFailed::TooBig(why) => why,
+        })
 }
 
 impl RealRunner {
@@ -554,7 +590,7 @@ fn fill(r: &mut impl Read, buf: &mut [u8]) -> std::io::Result<usize> {
 
 /// How long a command killed for running out of time, or its output, is
 /// waited for before `RealRunner` gives up on it.
-const KILL_GRACE: Duration = Duration::from_secs(2);
+pub(crate) const KILL_GRACE: Duration = Duration::from_secs(2);
 
 /// The dump's two readings of the datasets' own properties
 /// (`crate::report::zfs`), as `FakeRunner`'s answers name them: the values,
@@ -1460,6 +1496,16 @@ impl Sys {
         self.runner.run_archiver(path, args, env, asks)
     }
 
+    /// Asks load's archiver; see `Runner::ask_archiver`.
+    pub fn ask_archiver(
+        &self,
+        path: &str,
+        args: &[&str],
+        env: &[(String, String)],
+    ) -> Result<String, String> {
+        self.runner.ask_archiver(path, args, env)
+    }
+
     /// Whether a system tool `run` would run is installed; see
     /// `Runner::installed`.
     pub fn installed(&self, prog: &str) -> bool {
@@ -2269,7 +2315,7 @@ pub fn end_if_stopped(line: &str) {
 
 /// Text mode's guard: 0 no command running, so SIGTERM or SIGHUP ends the
 /// process at once, as with no handler; 1 one running; 2 one of them came
-/// while it ran (`TERM_SIGNAL` which).
+/// while it ran (`TERM_SIGNAL` which).  (SIGINT too: `catch_interrupt`.)
 static TERM_STATE: std::sync::atomic::AtomicU8 = std::sync::atomic::AtomicU8::new(0);
 
 /// The signal `TERM_STATE` 2 is for.
@@ -2298,7 +2344,8 @@ pub fn die_of(sig: i32) -> ! {
 /// Text mode's SIGTERM and SIGHUP handler: with no command running, the
 /// signal ends the process as before (`die_of_raw`); with one running, it
 /// is only recorded, and `run_cmd` passes it on to the command, waits for
-/// it, ends its ssh masters (crate::sftp::Masters), and then dies of it.
+/// it and ends its ssh masters (crate::sftp::Masters), and then the run
+/// dies of it.
 extern "C" fn on_term_signal(sig: std::os::raw::c_int) {
     use std::sync::atomic::Ordering::SeqCst;
     if TERM_STATE.load(SeqCst) == 0 {
@@ -2322,8 +2369,9 @@ extern "C" fn on_term_signal(sig: std::os::raw::c_int) {
 /// at the start (`nohup`), go to `on_term_signal`, so a signal sent to
 /// bko-holt alone while a command runs doesn't leave that command (the
 /// archiver, still writing to the target) and its ssh masters behind.
-/// SIGINT stays as it is: a Ctrl-C reaches the command too.  Whether every
-/// handler went in.  The real program only.
+/// SIGINT stays as it is: a Ctrl-C reaches the command too (but see
+/// `catch_interrupt`).  Whether every handler went in.  The real program
+/// only.
 pub fn catch_term_signals() -> bool {
     [SIGTERM, SIGHUP].iter().fold(true, |all, &sig| {
         // SAFETY: on_term_signal only uses atomics, signal(2) and kill(2),
@@ -2337,6 +2385,25 @@ pub fn catch_term_signals() -> bool {
         }
         all && old != usize::MAX
     })
+}
+
+/// Text mode, before a command: whether SIGINT is to go to `on_term_signal`
+/// too, for a stage that writes down what it has made before it ends (ON),
+/// or is as it was.  Ignored at the start, it stays ignored.
+pub fn catch_interrupt(on: bool) {
+    let handler = if on {
+        on_term_signal as extern "C" fn(std::os::raw::c_int) as usize
+    } else {
+        0
+    };
+    // SAFETY: as in catch_term_signals; SIG_DFL (0) has no precondition.
+    let old = unsafe { signal(SIGINT, handler) };
+    if old == SIG_IGN {
+        // SAFETY: as above.
+        unsafe {
+            signal(SIGINT, SIG_IGN);
+        }
+    }
 }
 
 /// A command starts (`catch_term_signals`): a signal now waits for it.
@@ -2355,6 +2422,15 @@ pub fn term_pending() -> Option<i32> {
 pub fn term_end() -> Option<i32> {
     use std::sync::atomic::Ordering::SeqCst;
     (TERM_STATE.swap(0, SeqCst) == 2).then(|| TERM_SIGNAL.load(SeqCst))
+}
+
+/// The signal a command was stopped by (`term_end`), if one was: what the
+/// process is to die of.
+pub fn term_taken() -> Option<i32> {
+    match TERM_SIGNAL.load(std::sync::atomic::Ordering::SeqCst) {
+        0 => None,
+        sig => Some(sig),
+    }
 }
 
 /// Sends SIG to PID (a negative PID: that process group).  Whether it was
@@ -3477,6 +3553,28 @@ mod tests {
             "a\ttype\t-\na\tx:y\treceived\na/b\ttype\t-\na/b\tatime\tlocal\n"
         );
         assert_eq!(r.with(ZFS_NAMES, "z\n").run("zfs", &names).as_deref(), Some("z\n"));
+    }
+
+    /// An archiver that doesn't answer is ended, with SIGTERM, though a
+    /// program it ran still has its output; one that answers in time is
+    /// heard, and `run_archiver` waits as long as it takes.
+    #[test]
+    fn an_answer_is_not_waited_for_long() {
+        let r = RealRunner {
+            timeout: Duration::from_millis(500),
+        };
+        let t = crate::testutil::TempDir::new("sys-ask-archiver");
+        let ended = t.path().join("ended");
+        let sh = |script: &str| r.ask_archiver("/bin/sh", &["-c", script], &[]);
+        assert_eq!(sh("echo yes; echo no >&2"), Ok("yes\n".into()));
+        let e = "/bin/sh exited 3: no".to_string();
+        assert_eq!(sh("echo no >&2; exit 3"), Err(e));
+        let start = Instant::now();
+        let script = format!("trap 'echo > {}; exit' TERM; sleep 20 & wait", ended.display());
+        assert_eq!(sh(&script), Err("/bin/sh gave no answer in 0 s".into()));
+        assert!(start.elapsed() < Duration::from_secs(15) && ended.exists());
+        let slow = ["-c", "sleep 1; echo late"];
+        assert_eq!(r.run_archiver("/bin/sh", &slow, &[], false), Ok("late\n".into()));
     }
 
     #[test]

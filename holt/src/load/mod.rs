@@ -15,6 +15,7 @@
 pub mod abroot;
 #[cfg(test)]
 mod again;
+pub(crate) mod anew;
 pub mod archcap;
 pub mod archprofile;
 pub mod atimesback;
@@ -184,6 +185,11 @@ impl Stage {
 
     pub fn parse(s: &str) -> Option<Self> {
         Self::ALL.into_iter().find(|st| st.name() == s)
+    }
+
+    /// Whether it makes what the restore goes into, over what is there.
+    pub(crate) fn makes(self) -> bool {
+        matches!(self, Self::Partition | Self::Assemble | Self::Format)
     }
 
     pub fn writes(self) -> bool {

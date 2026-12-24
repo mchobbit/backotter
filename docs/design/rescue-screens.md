@@ -1563,7 +1563,7 @@ taken as done.
 - After a reboot, on the old computer's own disks, or when a container's
   only key was a temporary one the reboot lost, there is no Go on: only
   Start again, with bko-holt's reason.  Nor when the copy on the disks is
-  known to be of another backup than the one chosen.
+  known to be of another backup than the one chosen, or made by hand.
 - Start again goes to Review as for new disks.
 - Back goes to Passphrases (or Disks, with no encryption).
 

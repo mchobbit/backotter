@@ -125,14 +125,15 @@ Read from the code, so the protocol is built on what's there.
   old system on its own disk.  `boot` counts by a mark in RUN_DIR
   (`boot.done`), written after the stage's last command and removed as a
   committed boot stage begins (`boot.started` is written then, with the
-  copy marks' text).
+  copy marks' text, and says whose both are; QA 3) or a `format` stage ends.
   partition, assemble and format are not done while their
   `RUN_DIR/STAGE.unfinished` mark (written as each begins, removed after
-  its last command) is this layout's (audit exec-1, exec-3).  Nor is format
-  between a partition stage's end and a format stage's, or a restore
-  stage's, on the same disk (`RUN_DIR/unformatted/HASH`, layload.md; QA 3).
+  its last command) is this layout's (audit exec-1, exec-3); mount is
+  refused while assemble's or format's is there (QA 3).  Nor is format
+  while a file system there is older than the session's partition stage
+  (`RUN_DIR/left`, layload.md, "The marks"; QA 3).
 - `exec::run`: the same checks first (exit 4 on any problem, nothing
-  written; text mode asks two of them again later, "Exit statuses"
+  written; some are asked again as a stage's turn comes, "Exit statuses"
   below); `--commit` refused under `--sysroot` or not root (exit 1);
   `--through` skips a stage status shows done or nothing to do (no skip
   after a partition stage on an `--erase` disk); `--only` does what it's
@@ -539,7 +540,7 @@ Unchanged, plus 5 under `--json` only and 6 on Haiku:
 | 1 | a stage failed; `--commit` not allowed here; another load is running (J8); or the text or document of a plan, a status or a run without `--commit`, which is its result, was cut short | `failed`, then `end` |
 | 2 | bad arguments, an unreadable layout, `BKO_HOLT_NO_COMMIT` refusing `--commit` | `bko-holt-error` |
 | 3 | a layout load can't take (not JSON, another format or schema, unsupported OS, another architecture) | `bko-holt-error` |
-| 4 | plan problems: nothing written.  In text mode also when `format` or `restore`, as its turn comes, would write over a restore that finished or another backup's copy, which an md array showed only once it was made again (J10, J19): the stages before it ran, and it wrote nothing | the plan with `problems`; for a writing run, `start`, `problems`, `end` |
+| 4 | plan problems: nothing written.  Also when a stage, as its turn comes, would make anew or copy over what a restore or another backup may be in, or mount what is older than the partition stage, which an array or a container showed only once it was open, or what an assemble or format stage that stopped has left (J10, J19): the stages before it ran, and it wrote nothing | the plan with `problems`; for a writing run, `start`, `problems`, `end` (as a stage's turn comes, `problems` after its `stage`) |
 | 5 | stopped on request (SIGTERM, SIGHUP or SIGINT, J7) | `end` with `stopped: true` |
 | 6 | on a system that sees a new table's partitions only once restarted (Haiku; RT14), a committed run came to a stage after partition in the boot a partition stage ran in (its restart mark, `RUN_DIR/partitioned.boot`, names the boot by its identity, kept in rootfs at `/.bko-holt-boot-id`, not by the clock), whatever the run's shape: a `--through` past partition, one that skipped partition as done, an `--only format`.  Restart, then run the same load again, which goes on (partition done, by its records in `RUN_DIR`, which Haiku keeps on the boot volume).  `--only partition` ends 0.  Text mode too, its stderr saying so | `restart_needed`, then `end` |
 | 101 | bko-holt panicked (Rust's own status). Text mode too kills the command it ran (of a shell command only the shell, and says so) and records the run for report-bug | `failed` with `internal`, then `end` (the panic hook, new under `--json`) |
@@ -1016,14 +1017,16 @@ names resolve): `status::rows`, structured.
   done, in text mode too, so `all_done` is false: `restore.started`
   without `restore.done`, `boot.started` (which holds the copy marks'
   text) without `boot.done`, `opened` without `boot.done`, or this
-  session's partition record with no `restore.done` and `boot.done`
-  since (audit list A, entry 1: `--only close` after a failed restore or
-  boot stage, or a lone `--through format`, read "nothing; every stage
-  is done").  With no marks (a reboot, a `--only close` repair after
+  session's partition record, or its mark that load made something there,
+  with no `restore.done` and `boot.done`
+  since, nor a boot stage that ended on a copy made by hand (`left`,
+  layload.md, "The marks"; QA 3): audit list A, entry 1 (`--only close`
+  after a failed restore or boot stage, or a lone `--through format`, read
+  "nothing; every stage is done").  With no marks (a reboot, a `--only close` repair after
   one) the rows decide, as before.  After a stop in assemble or format
   (its `STAGE.unfinished` mark) and a close that left nothing open
   (close's row says only "not made"), `next` is partition where the rows
-  give assemble, in text mode too: assemble can't make again over what it
+  give assemble, in text mode too: assemble wouldn't know a closed pool it
   made, and close's note names `--only partition --erase` (audit review
   P-3).  The same after an assemble that ended (no mark: a `--through
   assemble`, then `--only close`) when a target's raw device carries an md,
@@ -1064,10 +1067,11 @@ names resolve): `status::rows`, structured.
   lost before `boot` ran (when Go on opens: `key_lost`'s texts); and no
   stage `--through` would run next makes something anew over this
   session's restore (`remake_after_restore`); and `marks.snapshot` isn't
-  another than `--snapshot`'s (J10).  `stages` (RT10o): what Go
+  another than `--snapshot`'s (J10), nor was the copy there made by hand
+  (`other_snapshot`), be it finished or not.  `stages` (RT10o): what Go
   on runs, in order, each `--only STAGE --commit`: when it opens, `open`,
   then `mount`, `restore` and `boot` unless done (or nothing, or this
-  session's mark says so: a complete copy, a boot that ran), then
+  session's mark says so: a complete copy, a boot that ran on it), then
   `close`, never `assemble` or `format`; with both marks, `close` alone
   (or nothing when all is closed), nothing opened (RT10o's review); else the writing stages from
   `next`, but from mount with this session's copy complete (`restore.done`:
@@ -1081,8 +1085,9 @@ names resolve): `status::rows`, structured.
   there are no Go on (the first run stopped before format ended); behind
   containers that can't be told until they're open, and mount then fails
   on what's missing.  Nor is there one, in the session the partition stage
-  ran in, before a format stage has ended (`RUN_DIR/unformatted/HASH`): the
-  file systems there may be an earlier restore's.
+  ran in, before a format stage, or one from mount on, has ended
+  (`RUN_DIR/left`, layload.md, "The marks"): the file systems there may be
+  an earlier restore's.
   Otherwise the Resume screen offers only Start
   again: `--only close` if anything is open, then `--only partition` with
   every target in `--erase` (it wipes, and clears the copy marks), then
@@ -1144,7 +1149,7 @@ Every event has `event`.  The rest:
 | Event | Fields | Notes |
 |---|---|---|
 | `start` | `format`, `schema`, `version`, `generated`, `pid`, `commit`, `dry_run`, `stages` (names, strings, as the demo reads them), `stage_commands` (name to count), `plan_sha256` (this run's, J20), `log` (path, or null without `--commit`), `layout` (`hostname`, `generated`) | Always first.  `pid` is load's own, for a restarted bko-rescue to find it alive; the stop request takes the pid from the lock (J8).  In a dry run bko-rescue stops at once unless `dry_run` is true and `commit` false. |
-| `problems` | `problems` (as the plan's), `exit` 4 | Only when the checks found problems: nothing ran.  Then `end`. |
+| `problems` | `problems` (as the plan's), `exit` 4 | Only when the checks found problems: nothing ran, or, after a `stage`, that stage ran nothing (layload.md, "The marks").  Then `end`. |
 | `stage` | `stage`, `commands` | A stage begins. |
 | `skip` | `stage`, `state` (`done`, `nothing`), `why` | `--through` skipped it as text mode does ("done already"), by status's rows as `--json` reads them (restore needs its mark, J10). |
 | `cmd` | `stage`, `n`, `of` (within the stage), `kind`, `argv`, `env` (pairs, `LC_ALL=C` first), `why`, `path` (write), `dev` (check), `stdin_bytes`, `private`, `archiver` (`part`, `parts`, on a command tagged as running the archiver), `runs_dry` (the dry run's archiver only) | Without `--commit`, the same with `would: true` (false with it), and no `cmd_done`.  In a dry run under `BKO_HOLT_NO_COMMIT`, the restore's archiver command also has `runs_dry: true`: it runs read-only as `restore --dry-run` ("The dry run, end to end", step 6), its `progress` and `warning` events follow it, and it still has no `cmd_done`; `argv` is the plan's, without what load adds to run it dry.  Long argv elements as in "Common rules". |
@@ -2152,7 +2157,7 @@ lists every one.
 | `duplicate_vg` | target.rs `map_disks` | `vg`, `dev`, `disks` | disconnect that disk, or the shell |
 | `target_bystander` | target.rs `map_disks`: `--map SRC=DST` with DST a disk `--exclude-disk` names or `--only-disk` doesn't (a bystander, never a target) | `disk`, `target`, `flag` (`--exclude-disk` or `--only-disk`) | another disk, or other flags |
 | `erase_bystander` | target.rs `map_disks`: `--erase` of a bystander | `target`, `flag` | internal |
-| `bystander_touched` | target.rs `bystander_problems`: a node the layout makes (`/dev/md/NAME`, an inactive array's too, `/dev/mapper/NAME`, `/dev/VG/LV`; OpenBSD's `DUID.a`, by the disklabel UID of a bystander or of a softraid volume on one) is there already on a bystander, or a Proxmox ESP's volume ID is on one (proxmox-boot-tool finds ESPs by `/dev/disk/by-uuid`) | `target` (the bystander), `flag`, `dev` | disconnect that disk, or the shell |
+| `bystander_touched` | target.rs `bystander_problems`: a node the layout makes (`/dev/md/NAME`, an inactive array's too, `/dev/mapper/NAME`, `/dev/VG/LV`, a pool by its name here; OpenBSD's `DUID.a`, by the disklabel UID of a disk or of a softraid volume on one) is there already and isn't wholly on the targets, or a Proxmox ESP's volume ID is on a bystander (proxmox-boot-tool finds ESPs by `/dev/disk/by-uuid`) | `target` (the disk that is no target), `flag` (null when neither flag leaves it alone), `dev` (a pool: its name) | the shell (the text has the commands that close it), or disconnect that disk |
 | `pool_left_out` | target.rs `left_out_pool_problems` | `disk`, `pool` | another disk |
 | `wedge_clash` | other/load.rs | `disk`, `target` | the shell |
 | `layout_inconsistent` | sizes.rs: sizes in the dump that can't be made here, a damaged dump's most often.  `problems`: a filesystem, swap, LUKS container or md member bigger than its device, or an XFS whose geometry or internal log mkfs.xfs won't make.  What load makes nothing of (`unmade`: a raw volume's or raw partition's content, a ZFS volume's, NTFS and so on) is held to its device's size too, but not to what mkfs.xfs makes; what a thin pool's own devices show, a thin LV's superblock that may be bigger than the pool, is held to neither.  The dump marks each of these in `restore_refused`, by the same check (`warn`).  `past_target`, only where this run writes the table: what sfdisk would refuse after the wipe, a partition that ends past what its table on the target can hold (an MBR's: the disk's end; a GPT's: the last usable LBA it gets there), or a GPT whose last usable LBA is past the last one sfdisk gives it there.  commands.rs `luks`: a LUKS container assemble would make anew whose recorded UUID isn't one, so luksFormat would refuse it after the wipe.  other/haiku.rs `layout_problems` (2026-12-23): a Haiku dump by an older bko-holt, which misnumbered the partitions of a disk with an empty entry before a used one in its table, where which of them is Haiku's own can't be told (any other such dump load renumbers, with a note) | `dev` (the device or the partition); from `past_target` `disk` with it, or `disk` with `number` (a partition with no name) or with `last_usable_lba` (the GPT's own) | report |
@@ -2168,9 +2173,9 @@ lists every one.
 | `key_file_unsafe` | new, `--json` only, among the plan's checks | `name`, `path`, `check` | internal (bko-rescue's files) |
 | `password_needed` | new, `--json` only (`--repo` without `--password-file`) | | Repository |
 | `repo_has_password` | new, `--json` only | | internal |
-| `erase_required` | new (J19; in text mode too since audit mut-1, where the run would wipe it, or where this session's records, or with no `--map` another attached disk's identifiers, put its source disk on another disk): a target that isn't blank (one with a read error, `unread`, never is), not in `--erase`, no record of this session (a target with no serial or WWID: no record, or not the disk the record speaks of, which carries the recorded table or, for a source disk with no table, holds nothing but that disk's content: open-findings-A entry 5, review-today P-8) | `disk`, `target`, `ours`, `same_identity`; `recorded_on` or `carried_on` (text mode only, the other disks) | Review with the disk in the ERASED list, or Start again |
-| `remake_after_restore` | new, `--json` only (J19): `assemble` or `format` would run again on a target this session's restore has begun on, with no `partition` in the same run wiping it first.  Once a restore there has finished, in text mode too, unless `--erase` names the target (QA 3).  In text mode too, and with no restore begun (`load/keptwipe.rs`; "No remaking under a restore"): `assemble` would clear a container whose LUKS2 header the backup kept, on a target that nothing says was just emptied | `disk`, `target`, `stage` | Resume's Start again, or `--only open` |
-| `other_snapshot` | in text mode too (J10): the run reaches `restore`, on a target this session's copy has begun on from another snapshot, with no `partition` or `format` in the same run making it anew first; text mode asks again as `restore`'s turn comes, as `format` may read done by then | `disk`, `target`, `snapshot` (that copy's), `given` (this run's) | Resume's Start again, or that `--snapshot` |
+| `erase_required` | new (J19; in text mode too since audit mut-1, where the run would wipe it, or where this session's records, or with no `--map` another attached disk's identifiers, put its source disk on another disk): a target that isn't blank (one with a read error, `unread`, never is), not in `--erase`, no record of this session (a target with no serial or WWID: no record, or not the disk the record speaks of, which carries the recorded table or, for a source disk with no table, holds nothing but that disk's content: open-findings-A entry 5, review-today P-8); and one with a record, where `partition` would run and a restore may be on it (layload.md, "The marks"; QA 3) | `disk`, `target`, `ours`, `same_identity`; `recorded_on` or `carried_on` (text mode only, the other disks) | Review with the disk in the ERASED list, or Start again |
+| `remake_after_restore` | new, `--json` only (J19): `assemble` or `format` would run again on a target this session's restore has begun on, with no `partition` in the same run wiping it first.  In text mode too, restore begun or not, unless `--erase` names the target: they would make anew what a restore may be in (layload.md, "The marks"; QA 3).  In text mode too, and with no restore begun (`load/keptwipe.rs`; "No remaking under a restore"): `assemble` would clear a container whose LUKS2 header the backup kept, on a target that nothing says was just emptied | `disk`, `target`, `stage` | Resume's Start again, or `--only open` |
+| `other_snapshot` | in text mode too (J10): the run reaches `restore`, on a target this session's copy has begun on from another snapshot, with no `partition` or `format` in the same run making it anew first; it's asked again as `restore`'s turn comes, as `format` may read done by then.  Then also where files are in the tree, or were as a boot or close stage of load's ended, that this session's load didn't copy, on a disk it made something on: a copy made by hand, which the text says how to finish | `disk`, `target`, `snapshot` (that copy's; null where that isn't known: files copied by hand, or another disk there has the target's serial and WWID), `given` (this run's) | Resume's Start again, or that `--snapshot` |
 | `tree_not_targets` | new (audit exec-2-only): `--only restore` or `--only boot`, where the mount a write at `--target` or at a mount point of the tree reaches (the deepest one on top at that place or above it, within `--target`) is on a disk here that is no target, or is a ZFS dataset whose pool's vdevs are on one and on none of the targets (another restore's tree mounted there, over the targets' or with none of theirs mounted; A25's gaps: a ZFS tree, and a place with nothing of the targets' reachable at it): the stage would write into that disk's tree.  A `--through` run isn't refused: its mount row doesn't count such a mount, nor one of the targets' that another mount hides, and its mount stage mounts theirs over it | `path`, `disk` (the disk the mount, or its pool, is on) | Start again (close first), or the mount stage before the stage |
 | `open_refused` | new, `--json` `--only open` (J14, RT10o): a target this session has no partition record of isn't an earlier restore's (`target::resumable`): its table isn't the layout's, it doesn't carry the layout's identifiers, it is the source machine's own disk (`same_identity`), or it can't be told from it (no WWID or serial on either side to compare; RT10o's review) | `disk`, `target`, `why` (`table`, `not_ours`, `same_identity`, `unknown_identity`) | Resume's Start again |
 | `key_lost` | new, `--only open` (J14, RT10o): a container whose only key was load's temporary one (no `--key-file` for it) can't be opened: the key's file is gone (a reboot), or, for LUKS and GELI, this session's boot replaced it with the restored key file | `name`, `kind`, `path` | Start again, or `--key-file NAME=FILE` with a key it opens with |
@@ -2684,27 +2689,28 @@ the rigs see nothing new.
   that runs removes
   both before its first command (the disks are new again), and under
   `--json` `boot.done` too; a `format` stage that ended removes
-  `restore.started` (what the copy was in is new).
-  `RUN_DIR/copied/HASH` for each target (HASH as in layload.md's
-  `unformatted/HASH`) is written and removed with it, and names the
-  snapshot on that disk: `restore.started` is the session's only one, and a
-  run onto another disk removes or replaces it (QA 3).
+  `restore.started`, `boot.started` and `boot.done` (what the copy was in
+  is new).
+  `RUN_DIR/copied/DISK` for each target (DISK as in layload.md, "The
+  marks") is written and removed with it, and names the
+  snapshot on that disk, and as the copy ends that it is `whole`:
+  `restore.started` is the session's only one, and a run onto another disk
+  removes or replaces it (QA 3).
   The marks are written in text mode as well
   (in RAM), so a JSON run after a text run sees the truth.
 - `restore.done`, with the same text, is written where `boot.done` is:
   after the stage's last command (the shared snapshots' read-only flags,
   `thin_restore`'s raw volumes and LV snapshots, the atimes' capture all
   come after the archiver) and after the stage's read-back.  Neither is
-  ever written into the restored tree (Principle 3).  With it goes
-  `RUN_DIR/finished/HASH` for each target, which stays until a stage makes
-  the disk anew (J19).
+  ever written into the restored tree (Principle 3).
 - Under `--json`, status's restore row is done only with `restore.done`
   (see `bko-holt-status`), and `--through`'s skip reads that row, so a
   stopped, failed or half-done copy always runs again.  A reboot forgets
   both marks, so after one the copy always runs again: the safe answer.
 - Text mode's row and skip read the tree, as before, except that while
   `restore.started` is this layout's on these targets and `restore.done`
-  isn't there, the row is partly and `--through` runs the stage again (a
+  isn't there, or a target's `copied/DISK` doesn't say `whole` (QA 3), the
+  row is partly and `--through` runs the stage again (a
   restore stage that failed after the copy left the tree's files: audit
   meta-3, VM M2-T2).  The stage's own read-back reads the tree alone.
   In both modes, with `--repo`, the row is done only with the thin snapshots
@@ -2714,7 +2720,7 @@ the rigs see nothing new.
   leave both backups' files there.  With `--repo` and another
   `--snapshot` than the marks', on any of the same targets, status has no
   Go on and a run that would copy there is `other_snapshot`, exit 4,
-  nothing written, `--only restore` too.  A text run whose plan has format
+  nothing written, `--only restore` too.  A run whose plan has format
   make the disks anew first may still find it done: an md array made again
   gives back what it held.  So it asks again before the copy: exit 4, the
   tree mounted, nothing copied.  It is another snapshot with another path,
@@ -2729,17 +2735,21 @@ the rigs see nothing new.
   that ID as the copy begins, and a later run compares the ID its own word
   has by then, so a `latest` that is a newer backup by now is another
   snapshot.  A run with an ID never asks, nor one that copies nothing.
-  Where the archiver doesn't say (it fails, an older one, an answer load
-  can't read; one that would ask for the password in a run without
-  `--commit`; in such a run, an address with `REDACTED` for its password,
-  which it isn't asked with: report-bug's plan and status of a recorded run
-  have that; a password from a pipe, read only once, which the copy needs),
-  the restore runs all the same: the mark names the word (an ID it named
-  already stays), a word and an ID count as one snapshot, as the same word
-  twice does, and two words that differ as two.  The run says so: a WARNING
-  as the copy begins, and the note `snapshot_unchecked` in a run that goes
-  on with such a copy.  So in text mode without `--password-file` the
-  archiver asks for the password twice.
+  The question costs the copy nothing: it is asked only where the archiver
+  has the password from what can be read again (a regular file, by
+  `--password-file` or its own `*_PASSWORD_FILE`; its own `*_PASSWORD` or
+  `*_PASSWORD_COMMAND`), so never where it would ask for it on the terminal,
+  or has it from a pipe, nor with restic-bko's `sftp:`, whose ssh might ask;
+  and it is given up after 20 s.
+  Nor is it asked in a run without `--commit` with an address that has
+  `REDACTED` for its password: report-bug's plan and status of a recorded run
+  have that.
+  Where it isn't asked, or doesn't say (it fails, an older one, an answer
+  load can't read), the restore runs all the same: the mark names the word
+  (an ID it named already stays), a word and an ID count as one snapshot, as
+  the same word twice does, and two words that differ as two.  The run says
+  so: a WARNING as the copy begins, and the note `snapshot_unchecked` in a
+  run that goes on with such a copy.
 - A copy that ended before it wrote anything (the archiver knows no such ID,
   or can't open the repository) is no snapshot's: `restore.started` then
   names the one it named before the stage, or none, and another snapshot
@@ -2772,18 +2782,17 @@ mut-1, for a run that would wipe (below):
   `remake_after_restore`.  The ways on are `--only open` and
   `--only mount`, or Start again (`--only partition` with `--erase`, then
   `--through`), which wipes first.
-- **Nor under a finished one, in text mode too** (QA 3), whose users run
-  single stages and make things by hand: once a restore stage has ended
-  (`RUN_DIR/finished/HASH`, by the target's size, serial and WWID, as
-  `unformatted/HASH`; gone as a stage that makes the disk anew begins), a
-  run in which `assemble` or `format` would make anew what is on a target
-  that `--erase` doesn't name, with no `partition` stage of its own, has the
-  same code.  Without this, `--through mount` after `--only close` made the
-  containers and pools a finished restore was in anew, and one over file
-  systems made by hand formatted them.  An md array made again holds what
-  it held, so where `assemble` makes arrays alone it runs, and the question
-  is asked again if `format`'s turn does come: exit 4, the arrays open,
-  nothing formatted.
+- **Nor over what isn't load's own, in text mode too** (QA 3), whose users
+  run single stages and make things by hand: a run in which `assemble` or
+  `format` would make anew what a restore may be in, on a target that
+  `--erase` doesn't name, has the same code, and one in which `partition`
+  would wipe it is `erase_required`, record or not.  Load tells by the
+  contents (layload.md, "The marks").  Without this, `--through mount` after
+  `--only close` made the containers and pools a finished restore was in
+  anew, and one over file systems made by hand formatted them.  An md array
+  made again holds what it held, so where `assemble` makes arrays alone it
+  runs, and the question is asked again if `format`'s turn does come: exit
+  4, the arrays open, nothing formatted.
 - **Nor under a kept LUKS2 header, restore begun or not**
   (`load/keptwipe.rs`; layload.md, "Stages check the disks").  `assemble` clears such a
   container before its header goes back, so a run or plan in which it would
@@ -2799,14 +2808,18 @@ mut-1, for a run that would wipe (below):
   two.  bko-stick-restore and bs1-restore take the second: refused for this
   alone, they plan `--only partition` (no `--commit`), and after their own
   confirmation to erase the disk run it, then `--through restore`.
-  bko-stick-restore does the same for `other_snapshot`.
+  bko-stick-restore does the same for `other_snapshot`, which it reads from
+  its JSON plan, not from the words.
   bs1-restore `--load-wipes`, whose `--json` plan has the restore-begun
-  `remake_after_restore` over a restore of this boot, takes the same way
-  when that is its plan's only problem.
+  `remake_after_restore` over a restore of this boot, or `other_snapshot`
+  over one of another backup's that load began, takes the same way when
+  that is its plan's only problem.  Not over files copied by hand
+  (`other_snapshot` with no `snapshot`), and without the option it stops at
+  every `other_snapshot`, nothing erased.
 - The plan shows both ahead (`will_erase`, `writes`, and the problems), so
   Review's ERASED list is bko-holt's.
 - Text mode got the erase gate (of `remake_after_restore`'s checks it has
-  the finished restore's and the kept LUKS2 header's, above) after
+  the contents' and the kept LUKS2 header's, above) after
   audit mut-1 and mut-10 (2026-12-15): without it a `--commit` with no
   `--erase` onto the source's own disk wiped it when the partition stage
   ran (its table changed since the dump, or for another target's sake),
@@ -2872,8 +2885,7 @@ mut-1, for a run that would wipe (below):
 disks the first run made, that's a new `luksFormat`, `mdadm --create`,
 `pvcreate`, `zpool create`, losing what the first run restored.  After a
 reboot nothing is open, so assemble's row is not done and `--through`
-would do the same.  J19's gate refuses both under `--json`, and text mode
-over a restore that finished in the same session; Resume's "open
+would do the same.  J19's gate refuses both; Resume's "open
 what exists" needs a stage that only opens:
 
 - `open`, not in `Stage::WRITING` (so `--through` never runs it), run as
@@ -6754,7 +6766,9 @@ every plan, so every golden plan was blessed again for that one flag.
   when it is open already, so open runs again safely:
   - md: `mdadm --assemble NODE --run --uuid=U MEMBERS`, after stopping an
     array the rescue system assembled from those members under another
-    name;
+    name; of an array that can do without a member (RAID 1, 4, 5, 6, 10)
+    the MEMBERS with U alone, and a `warning` names each that it runs
+    without, blank or behind the others (QA 3, `without_some`);
   - LUKS: `cryptsetup open [--key-file=K] DEV NAME` (a kept header's too);
   - LVM: `vgchange --devicesfile "" --devices PVS --activate y
     --ignoreactivationskip VG`, and `lvchange -p rw` first for an LV the
@@ -6787,7 +6801,8 @@ every plan, so every golden plan was blessed again for that one flag.
   layout's container type and identifier (a pool's GUID, or its name
   where the GUID isn't kept); nothing a run changes (md's events, a
   pool's txg).  A difference stops the stage, "left alone, nothing
-  opened on it".
+  opened on it"; of a member that its array can do without it's a
+  `warning`.
 - **The open gate** (target.rs): `resumable` (the layout's table,
   `is_ours`, not `same_identity`) and, under `--json`, `open_gate` in
   place of `erase_gate`: a target with no record that isn't resumable is
@@ -6903,8 +6918,9 @@ Built 2026-12-07 (86f58c59 holt, c163b53d bko-rescue, 06763951 HoltTest1), after
   user opened by hand under the crypttab name, then passed assemble's
   row, and the restore went into it.  Now, after the opening or its
   skip, each member must hold the node (sysfs `holders`), else the stage
-  stops, naming both.  The check also stops an array mdadm started
-  without one of the members (`--run`, a stale member).
+  stops, naming both.  An array that can do without a member may be there
+  without one, as long as nobody else is in it: it's stopped, for mdadm to
+  choose the current ones, and in use it stops the stage.
 - **Review passes over `remake_after_restore` when Go on opens**
   (bko-rescue review.rs).  In the same session, after close with the copy
   begun, status offered Go on by opening, but Review's plan, over every

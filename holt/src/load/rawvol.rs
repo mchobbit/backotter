@@ -11,8 +11,8 @@
 
 use super::codes::{Problem, ProblemCode};
 use super::commands::{
-    Builder, Cmd, Thin, ThinLv, ThinPool, ZERO_HEAD, ZERO_TAIL, lvm_argv, lvm_size,
-    no_autoactivation, thin_of, zero, zero_disk,
+    Builder, Cmd, LabelPool, Thin, ThinLv, ThinPool, ZERO_HEAD, ZERO_TAIL, label_pool, lvm_argv,
+    lvm_size, no_autoactivation, pool_devices, thin_of, zero, zero_disk,
 };
 use super::layout::Layout;
 use super::{RUN_DIR, Stage, shell_quote};
@@ -1442,7 +1442,8 @@ impl Layout {
     /// whose PV or member it is, a btrfs made over it with a device that
     /// isn't raw.  Its image would be written under that, which then writes
     /// into the image with its own key or layout (immutable-1).  A group or
-    /// pool that lies in raw volumes alone isn't made, nor is a plain
+    /// pool that lies in raw volumes alone isn't made (an imported pool is:
+    /// `imported_on_raw`), nor is a plain
     /// dm-crypt (`dmcrypt_problems` refuses one with a real key, and leaves
     /// a random-key one to crypttab).
     fn made_on_raw(&self, src: &str) -> Vec<(String, RawUnder)> {
@@ -1518,6 +1519,21 @@ impl Layout {
             }
         }
         out
+    }
+
+    /// The imported pools with raw volume SRC among their devices that lie in
+    /// raw volumes alone, as `made_on_raw` gives the others: load makes an
+    /// imported pool (`Builder::items`) wherever its labels are.
+    fn imported_on_raw(&self, src: &str) -> Vec<(String, RawUnder)> {
+        let pools = self.arr(&["storage", "zfs", "tools", "imported_pools"]);
+        self.arr(&["storage", "zfs", "pools_from_labels"])
+            .iter()
+            .filter(|l| l.arr_at(&["member_devices"]).iter().any(|m| m.as_str() == Some(src)))
+            .filter(|l| self.pool_in_raw_volumes(l) && matches!(label_pool(l, pools), LabelPool::Imported))
+            // (Not a thin snapshot of a device, which has its labels.)
+            .filter(|_| pools.iter().any(|p| pool_devices(self, p).0.iter().any(|d| d == src)))
+            .map(|l| (format!("ZFS pool {}", s(l, "name").unwrap_or_default()), RawUnder::Zfs))
+            .collect()
     }
 
     /// Why a dump took SRC raw though volume group VG (named G) has it as
@@ -1616,7 +1632,13 @@ impl Builder<'_> {
             let image = image.unwrap_or_default();
             let listed = self.opts.raw_images.as_ref();
             let missing = listed.is_some_and(|l| !l.holds(image));
-            for (what, under) in self.layout.made_on_raw(&name) {
+            let mut made = self.layout.made_on_raw(&name);
+            // (Not where no image is written: `accepted`, whose pool is made
+            // and filled as any other.)
+            if !missing && !self.accepted.contains(&format!("{vg}/{lv}")) {
+                made.extend(self.layout.imported_on_raw(&name));
+            }
+            for (what, under) in made {
                 let again = match under {
                     RawUnder::Zfs => "nothing else gives its content back",
                     _ => "the source must be dumped and backed up again",

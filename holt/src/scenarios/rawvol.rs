@@ -3558,3 +3558,96 @@ fn an_open_luks_on_a_thin_snapshot_is_refused() {
         "{p:#?}"
     );
 }
+
+/// `host()` with a ZFS pool, tank, imported on thin origin
+/// `vm-fedora-44-xfce-private-1794670063-back` and mounted at /tank; its
+/// idle thin snapshot `vm-fedora-44-xfce-private` has the same labels.  The
+/// dump takes both LVs raw.
+fn zfs_on_thin_origin() -> Value {
+    let origin = "vm-fedora-44-xfce-private-1794670063-back";
+    let snap = "vm-fedora-44-xfce-private";
+    let (t, r) = host();
+    let node = format!("/dev/mapper/qubes_dom0-{}", origin.replace('-', "--"));
+    let cfg = crate::json::parse(&format!(
+        r#"{{"version": 5000, "name": "tank", "state": 0, "txg": 4, "pool_guid": 777, "hostname": "h", "top_guid": 1, "guid": 1,
+            "vdev_children": 1, "vdev_tree": {{"type": "disk", "id": 0, "guid": 1, "path": "{node}", "whole_disk": 0, "ashift": 12}}}}"#
+    ))
+    .unwrap();
+    let img = crate::probe::zfs::pack::vdev(2 * MIB, &cfg);
+    let old = std::fs::read_to_string(t.p("/proc/self/mountinfo")).unwrap();
+    for lv in [origin, snap] {
+        let d = dm_of(lv);
+        t.file(&format!("/dev/{d}"), &img)
+            .file(&format!("/sys/block/{d}/size"), format!("{}\n", img.len() / 512));
+    }
+    t.dir("/tank").file(
+        "/proc/self/mountinfo",
+        format!("{old}30 26 0:52 / /tank rw,relatime shared:5 - zfs tank rw,xattr,posixacl\n"),
+    );
+    let r = r
+        .with("zpool list -H -o name", "tank\n")
+        .with("zpool get -H -p -o property,value,source all tank", "guid\t777\t-\nashift\t12\tlocal\n")
+        .with(
+            "zfs list -H -p -t filesystem,volume -o name,type,used,available,referenced,mountpoint,canmount,mounted,encryption,encryptionroot,keyformat,keylocation,keystatus,origin,compression,recordsize,volsize,volblocksize,acltype,xattr,dnodesize,normalization,utf8only,casesensitivity,atime,relatime,copies",
+            "tank\tfilesystem\t1000\t2000\t96\t/tank\ton\tyes\toff\t-\tnone\tnone\t-\t-\tlz4\t131072\t-\t-\tposix\tsa\tauto\tnone\toff\tsensitive\ton\ton\t1\n",
+        )
+        .with_zfs_props("tank\tcompression\tlz4\tlocal\n")
+        .with(
+            "zpool status -j --json-int -P tank",
+            &format!(
+                r#"{{"pools": {{"tank": {{"name": "tank", "state": "ONLINE",
+                   "vdevs": {{"tank": {{"name": "tank", "vdev_type": "root", "vdevs": {{"{node}": {{"name": "{node}", "vdev_type": "disk", "path": "{node}"}}}}}}}}}}}}}}"#
+            ),
+        );
+    loadable(&run(&t, true, r))
+}
+
+/// A ZFS pool imported on a raw volume, whose labels no other device has:
+/// load makes it there and restores its files into it, so the volume's
+/// image would be written over it while it is imported.  Refused, for the
+/// device the pool is on, not for the idle snapshot with the same labels.
+/// Not where the image isn't written: one the backup hasn't, with
+/// --accept-empty; nor a pool that wasn't imported (a guest's), which load
+/// doesn't make and which comes back with the image.
+#[test]
+fn no_raw_write_under_an_imported_pool() {
+    let origin = "vm-fedora-44-xfce-private-1794670063-back";
+    let full = format!("qubes_dom0/{origin}");
+    let node = format!("/dev/mapper/qubes_dom0-{}", origin.replace('-', "--"));
+    let steps = |b: &crate::load::commands::Built| -> (bool, bool) {
+        let all: Vec<String> = Stage::WRITING
+            .into_iter()
+            .flat_map(|st| b.stage(st))
+            .map(|c| c.argv.join(" "))
+            .collect();
+        let has = |x: &str, end: &str| all.iter().any(|l| l.contains(x) && l.contains(&format!("{node}{end}")));
+        (has("zpool create", ""), has(" raw-write ", "; "))
+    };
+    let v = zfs_on_thin_origin();
+    let raw = raw_lvs(&v);
+    for lv in [origin, "vm-fedora-44-xfce-private"] {
+        assert!(raw.iter().any(|l| l == lv), "{raw:?}");
+    }
+    let b = qubes_plan(&v);
+    assert_eq!(steps(&b), (true, true));
+    let text = format!(
+        "{full} is a raw volume (the origin of thin snapshots), but load makes ZFS pool tank on it: its image would be written under that while it is open, and what comes back is neither (ZFS shows nothing on a pool's members, so the dump can't tell that the pool uses {full}, and a dump again gives the same: bko-holt load can't restore this pool)"
+    );
+    assert_eq!(b.problems, [text.as_str()]);
+    // With the image in the backup, and without it.
+    assert_eq!(raw_refusals(&image_plan(&v, origin, true, &[])), [text.as_str()]);
+    let p = image_plan(&v, origin, false, &[]);
+    assert!(!p.problems.iter().any(|x| x.text == text), "{:#?}", p.problems);
+    assert!(p.problems.iter().any(|x| x.str_field("lv") == Some(&full)), "{:#?}", p.problems);
+    let p = accepted_plan(&v, origin, false);
+    assert_eq!(raw_refusals(&p), [""; 0]);
+    assert_eq!(steps(&p.built), (true, false));
+
+    let mut guest = v.clone();
+    for k in ["imported_pools", "datasets"] {
+        set_in(&mut guest, &["storage", "zfs", "tools", k], Value::Arr(vec![]));
+    }
+    let b = qubes_plan(&guest);
+    assert!(!b.problems.iter().any(|x| x.contains("ZFS pool tank")), "{:#?}", b.problems);
+    assert_eq!(steps(&b), (false, true));
+}

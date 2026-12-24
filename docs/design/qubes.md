@@ -803,7 +803,10 @@ references are to files and functions.
   (Proxmox's lvm2 is patched), a snapshot doesn't inherit it, and
   vgcfgrestore keeps the group's and the linear LVs'.
 - **A VG or ZFS pool in raw volumes alone** isn't made (`in_raw_volumes`):
-  it comes back with their bytes.
+  it comes back with their bytes.  But a pool that was imported is made (on
+  an LV with a thin snapshot, say), and its files are restored into it: it is
+  refused like the others above where the image is to be written
+  (`imported_on_raw`, 2026-12-24).
 - **Without `--repo`** neither snapshots nor raw volumes are made;
   `thin_by_hand_note` says so.
 - **`--fit-largest`** (`load/fit.rs`): pools and thin LVs hold no extents

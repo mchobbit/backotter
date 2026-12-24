@@ -941,7 +941,8 @@ fn validate_entry<'a>(
             Some(mount),
             Some(to),
             format!(
-                "{what}: fstab's line for {mount} names the seed device {src}, where the source had btrfs {on_it} mounted, which is built on it; give that line UUID={on_it} on the source, then dump and back up again"
+                "{what}: fstab's line for {mount} names the seed device {}, where the source had btrfs {on_it} mounted, which is built on it; give that line UUID={on_it} on the source, then dump and back up again",
+                find_device(v, &src).map_or_else(|| src.clone(), super::sizes::named)
             ),
         ));
     }

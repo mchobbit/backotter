@@ -248,12 +248,21 @@ pub(super) fn warn_seeds(sys: &Sys, ctx: &Ctx<'_>, built: &BTreeMap<String, Buil
             .filter(|d| d.fs_type().as_deref() == Some("btrfs"))
             .filter(|d| d.fs_uuid().as_ref() == Some(uuid))
             .collect();
-        let on: Vec<&str> = own.iter().map(|d| d.b.name.as_str()).collect();
+        // (dm-0 is another one after a reboot.)
+        let named = |d: &Dev| match d.b.dm_name.as_ref().filter(|m| **m != d.b.name) {
+            Some(m) => format!("{} ({m})", d.b.name),
+            None => d.b.name.clone(),
+        };
+        let on: Vec<String> = own.iter().map(|d| named(d)).collect();
         let seeds: Vec<String> = b
             .seeds
             .iter()
             .map(|s| {
-                let at = s.device.as_deref().unwrap_or("not in this dump");
+                let at = ctx
+                    .devs
+                    .iter()
+                    .find(|d| Some(&d.b.name) == s.device.as_ref());
+                let at = at.map_or_else(|| "not in this dump".to_string(), &named);
                 format!("{at} (its device {}, btrfs {})", s.devid, s.uuid)
             })
             .collect();

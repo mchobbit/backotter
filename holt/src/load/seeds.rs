@@ -35,6 +35,7 @@ use super::commands::Builder;
 use super::layout::{all_devices, find_device, for_each_device_mut};
 use super::reformat::Change;
 use super::rewrite::by_uuid;
+use super::sizes::named;
 use crate::json::{Obj, Value};
 use crate::report::human;
 use std::collections::BTreeMap;
@@ -407,10 +408,10 @@ pub(super) fn reformatted(v: &Value, c: &Change) -> Option<Value> {
     } else {
         let theirs: Vec<&str> = was.iter().filter_map(|x| x.1.as_deref()).collect();
         (
-            format!("btrfs {} was built on {}", c.uuid, seed_words(&was)),
+            format!("btrfs {} was built on {}", c.uuid, seed_words(v, &was)),
             format!(
                 "; {} {} left empty, and what it had changed or deleted of the files there isn't in the backup",
-                theirs.join(", "),
+                said(v, &theirs),
                 if theirs.len() == 1 { "is" } else { "are" }
             ),
         )
@@ -574,14 +575,14 @@ fn short_words(v: &Value, fs: &Value, c: &Value) -> (String, String) {
             );
             may = format!(
                 ", or is a seed device it is built on, which an older bko-holt's dump doesn't say (another btrfs is on {})",
-                others.join(", ")
+                said(v, &others)
             );
         }
         let what = format!(
             "btrfs {id} counts {} devices, and the dump has {} of them ({}): the rest was missing{may}",
             counts(c),
             devs.len(),
-            devs.join(", ")
+            said(v, &devs)
         );
         return (what, way);
     }
@@ -595,7 +596,7 @@ fn short_words(v: &Value, fs: &Value, c: &Value) -> (String, String) {
     (
         format!(
             "btrfs {id} was built on {}, which can't be one of its devices here: {}",
-            seed_words(&under),
+            seed_words(v, &under),
             why.join("; ")
         ),
         "change that on the source, or add a device to it there (btrfs device add), and dump it again".to_string(),
@@ -610,7 +611,7 @@ fn seeds_then(v: &Value, under: &[(String, Option<String>)], goes: Option<&str>)
         let Some(d) = d.as_ref().filter(|d| find_device(v, d).is_some()) else {
             continue;
         };
-        then = then + "; " + d;
+        then = then + "; " + &said(v, &[d]);
         // One nothing had mounted: what it held is in this one's backup, not
         // in one of its own.
         then += if goes == Some(u) {
@@ -804,11 +805,24 @@ fn lines(at: &[String], verb: &str) -> String {
     format!("fstab's line{many} for {} {verb}{end}", at.join(", "))
 }
 
-/// The seeds L as a line names them.
-fn seed_words(l: &[(String, Option<String>)]) -> String {
+/// DEVS of the layout V as a line names them, a LUKS mapping's or an LV's
+/// with its name (dm-0 is another one after a reboot).
+fn said<T: AsRef<str>>(v: &Value, devs: &[T]) -> String {
+    let each: Vec<String> = devs
+        .iter()
+        .map(|d| find_device(v, d.as_ref()).map_or_else(|| d.as_ref().to_string(), named))
+        .collect();
+    each.join(", ")
+}
+
+/// The seeds L of the layout V as a line names them.
+fn seed_words(v: &Value, l: &[(String, Option<String>)]) -> String {
     let each: Vec<String> = l
         .iter()
-        .map(|(u, d)| format!("{} (btrfs {u})", d.as_deref().unwrap_or("not in the dump")))
+        .map(|(u, d)| {
+            let d = d.as_ref().map(|d| said(v, &[d]));
+            format!("{} (btrfs {u})", d.as_deref().unwrap_or("not in the dump"))
+        })
         .collect();
     let many = if l.len() == 1 { "" } else { "s" };
     format!("the seed device{many} {}", each.join(", "))
@@ -830,7 +844,7 @@ pub(super) fn seed_boots(v: &Value, fs: &Value) -> Option<Problem> {
     }
     let text = format!(
         "btrfs {id}, mounted at {at}, was built on {}, and the boot configuration names the seed for it: a restore makes no seed, and the restored system wouldn't start; on the source, put UUID={id} in place of the seed's in the boot configuration and fstab, start it once that way, then dump and back up again",
-        seed_words(std::slice::from_ref(seed))
+        seed_words(v, std::slice::from_ref(seed))
     );
     Some(Problem::new(ProblemCode::Unsupported, text).with("what", "btrfs_seed_boot"))
 }
@@ -1029,6 +1043,7 @@ impl Builder<'_> {
                 changed: Vec::new(),
             };
             let then = s(&r, "then").unwrap_or_default();
+            let to = said(&self.layout.v, &[&dev]);
             if m.fits() || !is("mounted") {
                 let fits = if !is("mounted") {
                     "the backup has none of them".to_string()
@@ -1037,12 +1052,11 @@ impl Builder<'_> {
                 } else {
                     format!("they are {} and it has {}", human(used), human(m.room))
                 };
-                self.notes.push(format!(
-                    "{what}: its files go to {dev} alone ({fits}){then}"
-                ));
+                self.notes
+                    .push(format!("{what}: its files go to {to} alone ({fits}){then}"));
             } else if let Some(but) = s(&r, "left_out") {
                 self.notes.push(format!(
-                    "{what}: its files go to {dev} alone{then}; WARNING: the source's files take {}; {but}",
+                    "{what}: its files go to {to} alone{then}; WARNING: the source's files take {}; {but}",
                     m.numbers()
                 ));
             } else {
@@ -1052,7 +1066,7 @@ impl Builder<'_> {
                         "leave out --reformat, which makes it on all its devices, or {way}"
                     );
                 }
-                let text = format!("{what}; on {dev} alone its files won't fit");
+                let text = format!("{what}; on {to} alone its files won't fit");
                 self.wont_fit(&text, "", &way, &[dev], &m);
             }
         }
@@ -1063,7 +1077,7 @@ impl Builder<'_> {
         let text = format!(
             "btrfs {} ({}) was a seed device, which Linux mounts read-only: it's made as an ordinary btrfs, which it mounts writable unless fstab says ro (btrfstune -S 1, with it unmounted, makes it a seed again)",
             uuid(fs),
-            devs.join(", ")
+            said(&self.layout.v, devs)
         );
         self.coded_note(
             Note::new(NoteCode::NotRestored, text)
@@ -1083,9 +1097,9 @@ impl Builder<'_> {
         };
         let text = format!(
             "btrfs {id} was built on {}: it's made as one ordinary btrfs on {}{files}; {} {} no seed any more, and what it had changed or deleted of the files there isn't in the backup{}",
-            seed_words(was),
-            strs(fs, "devices").join(", "),
-            theirs.join(", "),
+            seed_words(&self.layout.v, was),
+            said(&self.layout.v, &strs(fs, "devices")),
+            said(&self.layout.v, &theirs),
             if theirs.len() == 1 { "is" } else { "are" },
             m.changed.concat(),
         );
@@ -1102,7 +1116,7 @@ impl Builder<'_> {
     fn short_note(&mut self, fs: &Value, c: &Value, m: &Made, changed: bool) {
         let id = uuid(fs);
         let devs = strs(fs, "devices");
-        let on = devs.join(", ");
+        let on = said(&self.layout.v, &devs);
         let under = seeds(fs, "seeds");
         let profiles = if changed {
             m.changed.concat()
@@ -1168,7 +1182,8 @@ impl Builder<'_> {
         let c = self.layout.content(&g.dev).cloned().unwrap_or(Value::Null);
         let used = Some(m.used).filter(|u| *u > 0);
         let its = self.counted(&fs, &c, used, metadata_used(me));
-        let to = format!("{what}; {} {}", lines(&g.at, "mount"), g.dev);
+        let dev = said(&self.layout.v, &[&g.dev]);
+        let to = format!("{what}; {} {dev}", lines(&g.at, "mount"));
         let fits = its.fits();
         if g.own {
             // Which files are where isn't in the dump.
@@ -1178,9 +1193,8 @@ impl Builder<'_> {
                 ", so whether they fit isn't known: WARNING: the restore may run out of space"
             };
             self.notes.push(format!(
-                "{to}, so its files there go to that and the rest to {on}: they are {} in all, {} has {} and {on} {}{warning}{then}",
+                "{to}, so its files there go to that and the rest to {on}: they are {} in all, {dev} has {} and {on} {}{warning}{then}",
                 human(m.used),
-                g.dev,
                 human(its.room),
                 human(m.room)
             ));
@@ -1215,7 +1229,10 @@ impl Builder<'_> {
         let sizes: Vec<String> = m
             .small
             .iter()
-            .map(|d| format!("{d} ({})", human(self.bytes_here(d, 0).unwrap_or(0))))
+            .map(|d| {
+                let size = human(self.bytes_here(d, 0).unwrap_or(0));
+                format!("{} ({size})", said(&self.layout.v, &[d]))
+            })
             .collect();
         let whole = m.small.iter().all(|d| self.whole_disk(d));
         let bigger = if whole { "give a bigger disk, or " } else { "" };
@@ -1246,6 +1263,7 @@ impl Builder<'_> {
         let grow = match (devs.len(), &disk) {
             (1, Some(d)) if *d == first => ", or give a bigger disk".to_string(),
             (1, Some(d)) => {
+                let first = said(&self.layout.v, &[&first]);
                 format!(", or give a bigger disk and let {first} grow (--fit {d}=fill)")
             }
             _ if devs.iter().all(|d| self.whole_disk(d)) => ", or give bigger disks".to_string(),

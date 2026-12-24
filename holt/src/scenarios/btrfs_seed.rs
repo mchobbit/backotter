@@ -99,8 +99,11 @@ fn device(fsid: &str, id: u64, count: u64, used: usize, seed: bool) -> Vec<u8> {
 
 /// The disk NAME of T, of SIZE bytes and starting with IMG.
 fn disk(t: &Tree, name: &str, size: usize, img: &[u8]) {
-    let minor = 16 * (name.as_bytes()[2] - b'a');
-    t.disk(name, &format!("254:{minor}"), img, 512).file(
+    let devno = match name.strip_prefix("dm-") {
+        Some(n) => format!("253:{n}"),
+        None => format!("254:{}", 16 * (name.as_bytes()[2] - b'a')),
+    };
+    t.disk(name, &devno, img, 512).file(
         &format!("/sys/block/{name}/size"),
         format!("{}\n", size / 512),
     );
@@ -675,6 +678,81 @@ fn the_boot_configuration_names_the_seed_for_the_root() {
     assert_eq!(rewrites(&b), [format!("--fstab-uuid {SEED}={SPROUT}")]);
 }
 
+/// On LUKS or LVM the dump's warning and the plan's lines name a device by
+/// its container or LV too: dm-0 is another one after a reboot.
+#[test]
+fn devices_on_luks_or_lvm_are_named() {
+    let with = |size: usize, golden: &str| {
+        let t = machine(
+            &mount("mapper/vg-new", "/srv"),
+            &format!("UUID={SPROUT} /srv btrfs defaults 0 0\n{golden}"),
+        );
+        disk(&t, "dm-0", DISK, &device(SEED, 1, 1, 40 * MIB, true));
+        disk(
+            &t,
+            "dm-1",
+            size,
+            &device_of(size, SPROUT, 2, 2, 60 * MIB, false),
+        );
+        for (dm, name, uuid) in [
+            ("dm-0", "seedc", "CRYPT-LUKS2-0123456789abcdef-seedc"),
+            ("dm-1", "vg-new", "LVM-aaaabbbb"),
+        ] {
+            t.file(&format!("/sys/block/{dm}/dm/name"), format!("{name}\n"))
+                .file(&format!("/sys/block/{dm}/dm/uuid"), format!("{uuid}\n"))
+                .symlink(&format!("/dev/mapper/{name}"), &format!("../{dm}"));
+        }
+        in_sysfs(&t, SPROUT, &[("dm-0", 1, SEED), ("dm-1", 2, SPROUT)]);
+        run(&t, true, runner())
+    };
+    let v = with(DISK, "");
+    let said = |l: &[String]| -> Vec<String> {
+        // (Not --reformat's own lines, of any filesystem.)
+        let about = [SEED, SPROUT];
+        l.iter()
+            .filter(|n| about.iter().any(|u| n.contains(u)) && !n.starts_with("reformat "))
+            .cloned()
+            .collect()
+    };
+    let named = |l: Vec<String>| {
+        assert!(!l.is_empty());
+        for n in l {
+            let bare = n.replace("dm-0 (seedc)", "").replace("dm-1 (vg-new)", "");
+            assert!(bare.len() < n.len() && !bare.contains("dm-"), "{n}");
+        }
+    };
+    let warned: Vec<String> = warnings(&v).iter().map(ToString::to_string).collect();
+    named(
+        said(&warned)
+            .into_iter()
+            .filter(|w| w.contains("is built on"))
+            .collect(),
+    );
+    named(said(&plan(&v, &[]).notes));
+    named(said(&reformatted(&v, "/srv", "ext4", &[]).notes));
+
+    // Where the seed stays by itself: fits, doesn't, is too small.
+    let golden = format!("UUID={SEED} /golden btrfs ro,noauto 0 0\n");
+    named(said(&plan(&with(DISK, &golden), &[]).notes));
+    named(said(&plan(&with(130 * MIB, &golden), &[]).problems));
+    named(said(&plan(&with(90 * MIB, &golden), &[]).problems));
+    // Its files go to the seed's device; an older dump.
+    let mut v = with(DISK, &golden);
+    fstab_line(&mut v, "/srv").put("resolves_to", "dm-0");
+    named(said(&plan(&v, &[]).notes));
+    let r = reformatted(&v, "/srv", "ext4", &[]);
+    let r: Vec<String> = r
+        .problems
+        .into_iter()
+        .filter(|p| p.contains("names the seed"))
+        .collect();
+    named(r);
+    if let Value::Obj(kv) = entry_mut(&mut v, SPROUT) {
+        kv.retain(|(k, _)| k != "seeds");
+    }
+    named(said(&plan(&v, &[]).notes));
+}
+
 /// A seed that nothing is built on comes back as a btrfs that Linux mounts
 /// writable, which the plan says.
 #[test]
@@ -689,7 +767,10 @@ fn a_seed_with_nothing_built_on_it() {
         let b = plan(&run(&t, true, runner()), &[]);
         assert_eq!(b.problems, Vec::<String>::new());
         assert_eq!(mkfs(&b, SEED).len(), 1);
-        b.notes.into_iter().filter(|n| n.contains("seed")).collect::<Vec<_>>()
+        b.notes
+            .into_iter()
+            .filter(|n| n.contains("seed"))
+            .collect::<Vec<_>>()
     };
     assert_eq!(with(false), Vec::<String>::new());
     assert_eq!(

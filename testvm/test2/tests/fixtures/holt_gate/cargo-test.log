@@ -1,0 +1,177 @@
+     Running unittests src/lib.rs (target/debug/deps/bko_holt-6902f20c54d98ef4)
+running 2430 tests
+test abroot::tests::ro_options_by_type ... ok
+test abroot::tests::adds_to_boot ... ok
+test bootcode::tests::mageia_real_boot_img ... ignored, needs BKO_MAGEIA_BOOT_IMG
+test d9::record ... ignored, run by testvm/audit/rust/d9-samples.sh
+test load::commands::tests::a_crypttab_key_file_gets_its_keyslot_on_the_image_based_systems_too ... ignored, crypto-6: KDE Linux/GNOME OS crypttab key file gets no keyslot
+test load::commands::tests::a_disk_that_boots_by_bios_too_gets_its_bios_boot_code_back ... ignored, cmds2-3: a UEFI+BIOS disk gets no BIOS boot code back
+test load::commands::tests::a_dropped_tpm2_token_is_said_in_the_text_plan ... ignored, crypto-7: a dropped systemd-tpm2 token is not said in the text plan
+test load::commands::tests::a_filesystem_smaller_than_its_partition_is_made_at_its_size ... ignored, fit-3: a filesystem smaller than its partition is made filling it
+test load::commands::tests::a_gap_in_btrfs_devids_is_made_or_said ... ignored, mut-3: a gap in btrfs devids is neither made nor said
+test load::commands::tests::a_mirror_disk_that_held_grub_but_debconf_omits_is_not_left_blank_unsaid ... ignored, cmds2-6: judged intended; the test wants a note (or deletion)
+test load::commands::tests::a_new_passphrases_keyslot_takes_a_pbkdf_that_fits_its_use ... ignored, crypto-3: GRUB-opened LUKS2 gets a keyslot GRUB cannot open
+test load::commands::tests::a_sparse_zvol_is_made_sparse ... ignored, cmds-6: a sparse zvol is made with a reservation
+test load::commands::tests::an_opal_segment_is_not_remade_as_software_luks_silently ... ignored, crypto-8: an OPAL hardware-encrypted segment is remade as software LUKS unsaid
+test load::commands::tests::an_os_prober_entry_is_kept_or_its_loss_is_said ... ignored, cmds2-4: an os-prober grub.cfg entry is lost unsaid
+test load::commands::tests::an_own_key_signed_loader_is_not_replaced_by_an_unsigned_one ... ignored, cmds2-2: an owner-key-signed loader is replaced by an unsigned one
+test load::commands::tests::audit_r2bsd_1_a_freebsd_vdev_by_label_or_id_is_a_device_of_the_layout ... ignored, r2bsd-1: a FreeBSD pool vdev named by label or id is refused
+test load::commands::tests::audit_r2fields1_systemd_boots_saved_default_is_not_lost_silently ... ignored, r2fields-1: systemd-boot's saved default is lost unsaid
+test load::commands::tests::audit_r2fields2_md_members_keep_write_mostly_and_failfast ... ignored, r2fields-2: md members lose write-mostly and failfast
+test load::commands::tests::audit_r2fields4_uefi_entries_keep_inactive_and_out_of_order ... ignored, r2fields-4: UEFI entries lose inactive and out-of-order state unsaid
+test load::commands::tests::audit_r2fields5_md_keeps_its_ppl_and_write_journal ... ignored, r2fields-5: an md array loses its ppl or write journal
+test load::commands::tests::audit_r2fields6_quota_limits_are_not_lost_silently ... ignored, r2fields-6: quota limits are lost unsaid
+test load::commands::tests::audit_r2fields7_mkfs_xfs_names_projid16_and_asciici ... ignored, r2fields-7: an old V4 XFS is made with different mkfs defaults
+test load::commands::tests::audit_r2fields8_grub_in_a_partition_boots_again ... ignored, r2fields-8: GRUB in a partition with a generic MBR gets no boot code
+test load::commands::tests::audit_r2numbers2_an_ashift_9_pool_is_made_ashift_9_again ... ignored, r2numbers-2: an ashift 9 pool is made with another ashift
+test load::commands::tests::audit_r2rerun4_a_failed_zfs_format_stage_can_be_run_again ... ignored, r2rerun-4: a failed ZFS format stage cannot be run again
+test load::commands::tests::audit_zfs1_only_the_booted_be_is_mounted_at_the_root ... ignored, zfs-1: two ZFS boot environments are mounted at /
+test load::commands::tests::audit_zfs2_a_clone_of_an_encrypted_dataset ... ignored, zfs-2: an encrypted clone is restored in clear
+test load::commands::tests::audit_zfs4_a_sparse_zvol_stays_sparse ... ignored, zfs-4: a sparse volume is made with a reservation
+test load::commands::tests::btrfs_devids_that_do_not_follow_the_node_names_are_kept ... ignored, mut-2: btrfs members go to mkfs in node-name order, not devid order
+test load::commands::tests::btrfs_ids_after_a_long_gap_are_kept_or_said_not_to_be ... ignored, cmds-7: subvolume IDs after a gap over 4096 change unsaid
+test load::commands::tests::md_create_leaves_no_member_out_unsaid ... ignored, lead-3: an md member being replaced is left out of mdadm --create unsaid
+test load::exec::tests::audit_r2rerun3_start_again_after_a_failure_inside_a_btrfs_top ... ignored, r2rerun-3: a btrfs top level stays mounted after a format stop
+test load::fit::tests::a_filesystem_that_filled_its_device_to_whole_blocks_grows ... ignored, fit-2: --fit does not regrow a filesystem that filled its device to whole blocks
+test load::fit::tests::a_shrinking_group_leaves_thin_volumes_alone ... ignored, mut-4: --fit counts thin volumes in a shrinking group
+test load::grubprefix::tests::real_core_img ... ignored, needs BKO_CORE_IMG
+test load::rewrite::tests::audit_r2names4_text_after_the_closing_quote_keeps_the_quote ... ignored, r2names-4: text after a closing quote loses the quote when rewritten
+BKO-HOLT-TEST-SKIPPED: load::unflag::tests::kernel_flags_cleared_as_root: not root
+test load::writetable::esp_tests::real_esps_round_trip ... ignored, needs BKO_ESP_IMAGE
+test mdsb::tests::superblock_read_past_the_cache ... ignored, root only: a loop device
+test other::freebsd::tests::a_data_mount_the_dump_cannot_resolve_is_not_dropped ... ignored, other-4: a FreeBSD data mount the dump cannot resolve is dropped
+test other::freebsd::tests::a_ufsid_root_is_not_restored_under_a_new_id ... ignored, other-2: a UFS-id root is restored under a new id
+test other::geli::tests::audit_r2errors1_tunefs_acls_are_dumped ... ignored, r2errors-1: tunefs ACLs are not dumped
+test other::geli::tests::geli_on_a_whole_disk_is_recorded_and_remade ... ignored, other-5: GELI on a whole disk is not recorded or remade
+test other::geli::tests::key_files_of_a_provider_only_fstab_lists ... ignored, other-3: a provider-only GELI key file is not set back
+test other::geli::tests::og2_2c5b84305ce2573f_a_provider_size_past_u64 ... ignored, og2 2c5b84305ce2573f: a partition size past u64 wraps (changes release output: the user's)
+test other::haiku::tests::an_esp_too_big_to_image_is_said ... ignored, other-6: an Haiku ESP too big to image is formatted empty unsaid
+test other::haiku::tests::audit_r2bsd_6_bfs_indices_are_made_again ... ignored, r2bsd-6: Haiku BFS indices are not made again
+test other::labelled::tests::audit_r2bsd_3_openbsd_on_gpt_is_refused_or_planned_on_real_nodes ... ignored, r2bsd-3: OpenBSD on GPT is planned on nodes that do not exist
+test other::labelled::tests::audit_r2bsd_5_ffsv2ea_is_recreated_with_extended_attributes ... ignored, r2bsd-5: NetBSD FFSv2ea is not recreated
+test other::labelled::tests::audit_r2bsd_7_netbsd_quotas_are_on_again ... ignored, r2bsd-7: NetBSD quotas are not turned on again
+test other::load::tests::audit_r2bsd_2_an_imaged_esps_fallback_loader_is_not_overwritten ... ignored, r2bsd-2: an imaged ESP's fallback loader is overwritten
+test other::load::tests::audit_r2bsd_4_a_fat_beside_the_bsd_slice_is_not_made_on_a_missing_node ... ignored, r2bsd-4: a FAT beside a BSD slice is made on a missing node
+test other::load::tests::audit_r2bsd_8_a_disklabel_without_an_mbr_is_written ... ignored, r2bsd-8: an OpenBSD disklabel without an MBR is not written
+test other::load::tests::audit_r2numbers3_a_netbsd_disk_over_2_tib_keeps_its_size ... ignored, r2numbers-3: a NetBSD disk over 2 TiB loses its size
+test ovlorigin::tests::decodes_on_the_lower ... ignored, root only: mounts a tmpfs, open_by_handle_at
+test ovlorigin::tests::open_tree_sees_beneath ... ignored, root only: mounts a tmpfs
+test ovlorigin::tests::restored_btrfs_end_to_end ... ignored, root only: loop devices, btrfs, overlayfs
+test probe::lvm::tests::sizes_past_u64_are_unknown ... ignored, og2 322f48a8244e45ed: a VG's sizes past u64 wrap in a release build; the fix changes output
+test report::zfs::tests::audit_r2names2_property_values_with_newline_or_tab_are_recorded_whole ... ignored, r2names-2: a ZFS property holding a newline or tab is recorded cut
+test scenarios::centos::r2bugreport_4_a_foreign_package_database_does_not_hide_rpms ... ignored, r2bugreport-4: dpkg's database hides rpm's packages
+test scenarios::luks_keys::a_key_file_systemd_finds_by_name_is_not_left_without_its_keyslot_silently ... ignored, crypto-4: a systemd-found key file gets no keyslot
+test scenarios::puppy::audit_niche2_bios_booted_puppy_is_refused_or_keeps_its_boot_code ... ignored, niche-2: a BIOS-booted Puppy gets no boot code
+test scenarios::rawvol::no_raw_write_under_an_open_luks_on_a_thin_origin ... ignored, immutable-1: a raw write under an open LUKS on a thin origin
+test scenarios::records::records_1_fat_label_in_the_oem_code_page ... ignored, records-1: a FAT label is not made in the OEM code page
+test scenarios::records::records_3_md_identity_without_udev ... ignored, records-3: an md array loses its UUID and name without udev
+test scenarios::records::records_4_subvolume_with_a_space_is_a_backup_source ... ignored, records-4: a btrfs subvolume with a space is not a backup source
+test scenarios::records::records_5_unmounted_btrfs_raid1_profiles ... ignored, records-5: an unmounted btrfs RAID1 loses its profiles
+test scenarios::records::records_6_subvolume_names_keep_their_white_space ... ignored, records-6: a btrfs subvolume name loses its white space
+test scenarios::records::records_7a_latin1_ext_label ... ignored, records-7: a Latin-1 ext label is made again as UTF-8 unsaid
+test scenarios::records::records_7b_latin1_mount_point ... ignored, records-7: a non-UTF-8 mount point is mounted at another path
+test scenarios::steamos::steamos_files_under_mnt_are_said ... ignored, immutable-3: SteamOS files under /mnt are left out unsaid
+test scenarios::tinyhat::audit_niche1_fourth_partition_is_not_made_again_empty ... ignored, niche-1: a Tiny Hat user partition is made again empty
+test scenarios::tinyhat::audit_niche3_esp_keeps_the_tz_of_the_mount_it_was_read_through ... ignored, niche-3: an ESP's file times shift on Tiny Hat/Puppy/EasyOS
+test scenarios::tinyhat::audit_niche4_gap_read_short_is_not_kept_as_whole ... ignored, niche-4: a short read of the boot gap is kept as whole
+test scenarios::vanilla::vanilla_future_root_mounted_elsewhere ... ignored, immutable-2: Vanilla's future root mounted elsewhere is restored empty
+test scenarios::zfs_root::audit_r2fields3_zfs_space_quotas_and_delegations_are_asked_for ... ignored, r2fields-3: ZFS user/group quotas and delegations are not dumped
+test scenarios::zimaos::zimaos_check_past_the_disks_cache ... ignored, root only: a loop device with partitions
+test source::tests::an_fstab_kernel_name_isnt_read_in_the_sticks_numbering_without_a_word ... ignored, open-5: the stick reads fstab's /dev/sdXN in its own numbering
+test result: ok. 2355 passed; 0 failed; 75 ignored; 0 measured; 0 filtered out; finished in 190.10s
+     Running unittests src/main.rs (target/debug/deps/bko_holt-e8c35a95798596eb)
+running 0 tests
+test result: ok. 0 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.00s
+     Running unittests src/bin/bko-recovery-words.rs (target/debug/deps/bko_recovery_words-1dea594a68e1228b)
+running 0 tests
+test result: ok. 0 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.00s
+running 3 tests
+     Running tests/bs2_plan.rs (target/debug/deps/bs2_plan-f75e6306cf881493)
+BKO-HOLT-TEST-SKIPPED: bs2_plan_jobs: BS2_PLAN_JOBS isn't set: no jobs to plan
+test bs2_plan_jobs ... ok
+test bs2_plan_a_corpus_dump_onto_a_smaller_target ... ok
+test result: ok. 3 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.18s
+     Running tests/cli.rs (target/debug/deps/cli-bd3453c1c01e3287)
+running 8 tests
+test refuses_other_systems_with_exit_3 ... ok
+test bad_arguments_exit_2 ... ok
+test result: ok. 8 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.17s
+     Running tests/corpus_build.rs (target/debug/deps/corpus_build-56bc6f0855a83a0f)
+running 8 tests
+test corpus_build ... ignored, needs BKO_HOLT_CORPUS_RAW and BKO_HOLT_CORPUS_OUT
+test check_plan_failures_by_kind ... ok
+test e_mail_shapes ... ok
+test result: ok. 7 passed; 0 failed; 1 ignored; 0 measured; 0 filtered out; finished in 0.00s
+running 18 tests
+     Running tests/golden_plans.rs (target/debug/deps/golden_plans-fd064ca271ba3f5b)
+test golden_commands_of_a_line ... ok
+test golden_invariant_pool_disks_in_use ... ok
+test result: ok. 18 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 11.23s
+     Running tests/invariants_quoting.rs (target/debug/deps/invariants_quoting-5962e385db7e221d)
+running 4 tests
+test unescape_leaves_what_isnt_a_byte ... ok
+test separators_and_redirections_inside_quotes_are_text ... ok
+test result: ok. 4 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.17s
+     Running tests/json_cli.rs (target/debug/deps/json_cli-e71309589cca893a)
+running 20 tests
+test json_counts_only_in_a_flags_place ... ok
+test no_commit_stops_the_read_write_zfs_mount ... ok
+test result: ok. 20 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.31s
+running 4 tests
+     Running tests/load_cli.rs (target/debug/deps/load_cli-be207364ce0b124d)
+test not_a_layout_exits_3 ... ok
+test writing_stages_check_first ... ok
+test result: ok. 4 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.02s
+     Running tests/og2_regress.rs (target/debug/deps/og2_regress-cf6611f28a57e3e3)
+running 6 tests
+test og2_322f48a8244e45ed ... ignored, og2 322f48a8244e45ed: a VG's sizes past u64 wrap in a release build; the fix changes output
+test og2_c24ec14ded045932 ... ignored, og2 c24ec14ded045932: the fix changes load's plan for such a dump (as H2-03's): the user's call
+test og2_cc86b89ed51d83a7 ... ignored, og2 cc86b89ed51d83a7: the fix changes load's plan for such a dump (as H2-03's): the user's call
+test og2_346ac003824e5f46 ... ok
+test og2_e937b47e2e69e474 ... ok
+test result: ok. 3 passed; 0 failed; 3 ignored; 0 measured; 0 filtered out; finished in 0.00s
+running 3 tests
+     Running tests/open_stage.rs (target/debug/deps/open_stage-99130375d86c04ba)
+test open_is_its_own_stage ... ok
+test the_main_restore_always_sets_the_roots_metadata ... ok
+test result: ok. 3 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.71s
+running 5 tests
+     Running tests/plan_json.rs (target/debug/deps/plan_json-2df964684c2abb83)
+test private_text_comparison ... ok
+test other_systems_verdicts_use_their_figures ... ok
+test result: ok. 5 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 16.64s
+running 3 tests
+     Running tests/readme.rs (target/debug/deps/readme-32d71eb80608e70b)
+test readme_names_every_command ... ok
+test readme_lists_every_supported_system ... ok
+test result: ok. 3 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.00s
+     Running tests/realtools.rs (target/debug/deps/realtools-32a31a33007bbf70)
+running 24 tests
+test fit_largest_keeps_ext_blocks_and_inodes_per_group ... ok
+test load_keeps_a_1k_ext4s_reserved_gdt_blocks ... ok
+test result: ok. 24 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 3.51s
+     Running tests/recovery_cli.rs (target/debug/deps/recovery_cli-c5dfcf316c703ce0)
+running 4 tests
+test new_prints_twelve_good_words ... ok
+test check_from_arguments_and_stdin ... ok
+test result: ok. 4 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.01s
+running 2 tests
+     Running tests/redact_dumps.rs (target/debug/deps/redact_dumps-cd1ad21116695793)
+BKO-HOLT-TEST-SKIPPED: redacted_plan_documents_leave_nothing: BKO_HOLT_DUMPS isn't set: no plan documents checked
+BKO-HOLT-TEST-SKIPPED: redacted_dumps_plan_the_same: BKO_HOLT_DUMPS isn't set: no real dumps checked
+test result: ok. 2 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.00s
+running 2 tests
+test md_luks_lvm_stack ... ignored, root only: loop devices, md, LUKS, LVM, ext4 and XFS
+test zfs_mirror_pool ... ignored, root only: loop devices and a ZFS pool
+test result: ok. 0 passed; 0 failed; 2 ignored; 0 measured; 0 filtered out; finished in 0.00s
+     Running tests/root_stack.rs (target/debug/deps/root_stack-f12b13a56c61e5f9)
+running 4 tests
+test skipping_child ... ok
+test what_an_ignored_tests_reason_says ... ok
+     Running tests/suite.rs (target/debug/deps/suite-9f2439580da40ea3)
+test a_skipped_test_says_so ... ok
+test ignored_tests_say_why ... ok
+test result: ok. 4 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.16s
+   Doc-tests bko_holt
+running 0 tests
+test result: ok. 0 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.00s

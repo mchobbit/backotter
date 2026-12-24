@@ -265,6 +265,18 @@ fn examine(sys: &Sys, b: BlockDev) -> Dev {
     if !whole || d.table.is_none() || matches!(d.table, Some(Table::Mbr(_))) {
         d.contents = probe::probe_all(&src);
     }
+    // The scan for an XFS external log's records reads the device's first
+    // 256 KiB, which on a whole disk reaches into a partition that starts
+    // below that (an MBR's first at sector 63): a record at or past the
+    // first partition's start is that partition's log, not the disk's.
+    if let Some(first) = d.first_partition_lba {
+        let start = first.saturating_mul(d.ss());
+        d.contents.retain(|c| {
+            let at = c.details.0.iter().find(|(k, _)| k == "record_offset");
+            c.kind != "xfs_external_log"
+                || !at.and_then(|(_, v)| v.as_u64()).is_some_and(|o| o >= start)
+        });
+    }
     d
 }
 
@@ -808,7 +820,7 @@ impl Ctx<'_> {
 /// value as it is).  Neither knows an escape, and a quote inside the value,
 /// or at its end only, is the name's own.  The two differ only for a value
 /// that starts with a quote and doesn't end with it.
-fn tag_value(val: &str) -> (Option<&str>, &str) {
+pub(crate) fn tag_value(val: &str) -> (Option<&str>, &str) {
     let b = val.as_bytes();
     match b.first() {
         Some(&q @ (b'"' | b'\'')) => {
@@ -1234,7 +1246,11 @@ fn lvm_json(ctx: &Ctx<'_>) -> Value {
 
 /// Each XFS filesystem with an external log, and the device holding that
 /// log: by the filesystem UUID in the log's record headers, or the logdev=
-/// mount option when the log device couldn't be read.
+/// mount option when the log device couldn't be read.  A device under the
+/// log's can show its records too (an md 1.0 member; a PV whose first
+/// extent, the log LV's, starts in its first 256 KiB; a disk whose partition
+/// holding the log does): of the devices that show them, the log's is the
+/// one logdev= names, else the first that none of the others is on.
 fn xfs_external_logs(sys: &Sys, ctx: &Ctx<'_>) -> Value {
     let mut out = Vec::new();
     for d in ctx.devs {
@@ -1251,15 +1267,30 @@ fn xfs_external_logs(sys: &Sys, ctx: &Ctx<'_>) -> Value {
             continue;
         }
         let uuid = c.uuid.clone().unwrap_or_default();
-        let by_uuid = ctx.devs.iter().find(|l| {
-            l.contents.iter().any(|lc| {
-                lc.kind == "xfs_external_log"
-                    && lc.details.0.iter().any(|(k, v)| {
-                        k == "filesystem_uuid"
-                            && v.as_str().is_some_and(|u| u.eq_ignore_ascii_case(&uuid))
-                    })
+        let shown: Vec<&Dev> = ctx
+            .devs
+            .iter()
+            .filter(|l| {
+                l.contents.iter().any(|lc| {
+                    lc.kind == "xfs_external_log"
+                        && lc.details.0.iter().any(|(k, v)| {
+                            k == "filesystem_uuid"
+                                && v.as_str().is_some_and(|u| u.eq_ignore_ascii_case(&uuid))
+                        })
+                })
             })
-        });
+            .collect();
+        // UPPER is on LOWER: a partition of that disk, or a device made of
+        // it (an md array of its member, an LV of its PV).
+        let on = |upper: &Dev, lower: &Dev| {
+            upper.b.parent.as_deref() == Some(lower.b.name.as_str())
+                || upper.b.slaves.contains(&lower.b.name)
+        };
+        let by_uuid = shown
+            .iter()
+            .copied()
+            .find(|&l| !shown.iter().any(|&o| on(o, l)))
+            .map(|l| l.b.name.clone());
         let option = ctx
             .mounts_of(sys, d)
             .iter()
@@ -1267,14 +1298,15 @@ fn xfs_external_logs(sys: &Sys, ctx: &Ctx<'_>) -> Value {
             .find_map(|o| o.strip_prefix("logdev="))
             .map(str::to_string);
         let by_option = option.as_deref().and_then(|o| ctx.resolve(sys, o));
+        // The device the kernel opened for the log, where it shows them.
+        let opened = by_option
+            .clone()
+            .filter(|o| shown.iter().any(|l| l.b.name == *o));
         out.push(
             Obj::new()
                 .set("filesystem_uuid", uuid.as_str())
                 .set("filesystem_device", d.b.name.as_str())
-                .set(
-                    "log_device",
-                    by_uuid.map(|l| l.b.name.clone()).or(by_option),
-                )
+                .set("log_device", opened.or(by_uuid).or(by_option))
                 .set("logdev_option", option)
                 .build(),
         );
@@ -6125,5 +6157,110 @@ mod tests {
             Some("0b5f04ed-e731-4ac6-933e-83ff25657722")
         );
         assert_eq!(luks_uuid_from_dm("0b5f04ed"), None);
+    }
+
+    /// An XFS external log's device where devices under it show its
+    /// records too.  A whole MBR disk whose partition holding the log
+    /// starts in the disk's first 256 KiB (sector 63) has no content of its
+    /// own, and the partition is the log's device, not the disk listed
+    /// before it, which load would give mkfs.xfs as -l logdev= (over the
+    /// table the partition stage writes).  A device made of another (dm-1
+    /// on dm-0, as an LV on a PV whose first extent is in its first 256
+    /// KiB) is the log's, not the one under it.  Of two unrelated copies,
+    /// the one the mount's logdev= names.  A record in a disk's room before
+    /// its first partition stays the disk's.
+    #[test]
+    fn an_xfs_logs_device_is_the_one_nothing_else_is_on() {
+        use crate::parttable::build::mbr_entry;
+        use crate::probe::xfs::sample;
+        let fs = |id: u8| {
+            let mut x = sample::image("x");
+            x[48..56].fill(0);
+            for (i, b) in x[32..48].iter_mut().enumerate() {
+                *b = id + i as u8;
+            }
+            let mut img = vec![0u8; 1 << 20];
+            img[..x.len()].copy_from_slice(&x);
+            img
+        };
+        // An image of 2 MiB with a log record naming filesystem ID at byte AT.
+        let log_at = |id: u8, at: usize| {
+            let mut img = vec![0u8; 2 << 20];
+            img[at..at + 512].copy_from_slice(&sample::log_record(id)[1024..1536]);
+            img
+        };
+        let mbr = |start: u32, id: u8, gap: Option<u8>| {
+            let mut img = log_at(id, start as usize * 512);
+            mbr_entry(&mut img[..512], 0, 0, 0x83, start, 1024);
+            if let Some(g) = gap {
+                img[4096..4608].copy_from_slice(&sample::log_record(g)[1024..1536]);
+            }
+            img
+        };
+        let t = crate::testutil::Tree::new("xfs-logs");
+        let (sdc, sdh) = (mbr(63, 0xa0, None), mbr(2048, 0xd0, Some(0x10)));
+        t.disk("sda", "8:0", &fs(0xa0), 512)
+            .disk("sdc", "8:32", &sdc, 512)
+            .partition("sdc", "sdc1", "8:33", 1, 63, 1024, &sdc)
+            .disk("sdb", "8:16", &fs(0xb0), 512)
+            .disk("dm-0", "253:0", &log_at(0xb0, 192 << 10), 512)
+            .file("/sys/block/dm-0/dm/name", "under\n")
+            .file("/sys/block/dm-0/holders/dm-1", "")
+            .disk("dm-1", "253:1", &log_at(0xb0, 0), 512)
+            .file("/sys/block/dm-1/dm/name", "log\n")
+            .file("/sys/block/dm-1/slaves/dm-0", "")
+            .disk("sde", "8:64", &fs(0xc0), 512)
+            .disk("sdf", "8:80", &log_at(0xc0, 0), 512)
+            .disk("sdg", "8:96", &log_at(0xc0, 0), 512)
+            .disk("sdd", "8:48", &fs(0xd0), 512)
+            .disk("sdh", "8:112", &sdh, 512)
+            .partition("sdh", "sdh1", "8:113", 1, 2048, 1024, &sdh);
+        t.file("/etc/fstab", "");
+        let run = |mounts: &str| {
+            t.file("/proc/self/mountinfo", mounts);
+            let s = Sys::new(t.root(), Box::new(crate::sys::FakeRunner::default()), true);
+            build_only(&s, None, "2026-12-23T00:00:00Z", &[])
+        };
+        let log_of = |v: &Value, fs: &str| {
+            let l = v.at(&["storage", "xfs_external_logs"]).unwrap();
+            l.as_array()
+                .unwrap()
+                .iter()
+                .find(|l| l.get_str("filesystem_device") == Some(fs))
+                .unwrap_or_else(|| panic!("no log of {fs}"))
+                .get("log_device")
+                .and_then(Value::as_str)
+                .map(str::to_string)
+        };
+        // The content at AT of disk NAME's entry.
+        let content = |v: &Value, name: &str, at: &[&str]| {
+            let d = v.at(&["storage", "disks"]).unwrap().as_array().unwrap();
+            let d = d.iter().find(|d| d.get_str("name") == Some(name)).unwrap();
+            d.at(at).cloned().unwrap()
+        };
+        let (whole, part) = (&["content"][..], &["partitions", "0", "content"][..]);
+        let v = run("");
+        assert_eq!(log_of(&v, "sda").as_deref(), Some("sdc1"));
+        assert_eq!(content(&v, "sdc", whole), Value::Null);
+        let c = content(&v, "sdc", part);
+        assert_eq!(c.get_str("type"), Some("xfs_external_log"));
+        assert_eq!(c.get("record_offset").and_then(Value::as_u64), Some(0));
+        assert_eq!(log_of(&v, "sdb").as_deref(), Some("dm-1"));
+        assert_eq!(log_of(&v, "sde").as_deref(), Some("sdf"));
+        assert_eq!(log_of(&v, "sdd").as_deref(), Some("sdh1"));
+        let c = content(&v, "sdh", whole);
+        assert_eq!(c.get_str("type"), Some("xfs_external_log"));
+        assert_eq!(
+            c.get("filesystem_uuid").and_then(Value::as_str),
+            Some("10111213-1415-1617-1819-1a1b1c1d1e1f")
+        );
+        // Mounted with logdev=: the copy it names; a device that shows no
+        // record is taken only where none does.
+        let v = run("30 1 8:64 / /x rw - xfs /dev/sde rw,logdev=/dev/sdg\n");
+        assert_eq!(log_of(&v, "sde").as_deref(), Some("sdg"));
+        let v = run("30 1 8:64 / /x rw - xfs /dev/sde rw,logdev=/dev/sdd\n");
+        assert_eq!(log_of(&v, "sde").as_deref(), Some("sdf"));
+        let v = run("30 1 8:0 / /x rw - xfs /dev/sda rw,logdev=/dev/sdc1\n");
+        assert_eq!(log_of(&v, "sda").as_deref(), Some("sdc1"));
     }
 }

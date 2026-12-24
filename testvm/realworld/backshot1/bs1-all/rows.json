@@ -1,6 +1,6 @@
 {
  "schema": 1,
- "updated": "2026-12-21",
+ "updated": "2026-12-23",
  "about": "BackShot1All's queue (docs/design/bs1-all.md, 'rows.json'). Order within a lane is run order. Rows with 'waiting' are skipped.",
  "lanes": {
   "x13": {
@@ -1033,8 +1033,8 @@
     "check-boot"
    ],
    "est_min": 50,
-   "notes": "Not in the old table (x13 pass 2026-12-18, GN11; gnome-os.md, \"GN11 BackShot1 on x13\": verify PASS, 14,941 files, the four raw /usr partitions by SHA-256, check-boot of the default slot PASS). Already on the REST server (x13.conf's BACKUP_REPO); its record is on Bigfoot's controller (backshot1-runs/214532A60C34) and the x13's drive: the lane's save-run copies it here. The root opens by its TPM2 token at every boot, nobody typing (unlock_mode's own, also with no luks-unlock record since 2026-12-23). The recovery key is the drive's keys/disk-passphrase. check-boot of the default slot only; the older slot (51.1) isn't booted (its four TPM units are allowed there, user 2026-12-18). est., as lib-steamos-x13 (A 15 + B 31, a slot image on the x13), plus the raw slots' read-back: its round's phase 1 took 58 s.",
-   "mode": "cycle",
+   "notes": "Not in the old table (x13 pass 2026-12-18, GN11; gnome-os.md, \"GN11 BackShot1 on x13\": verify PASS, 14,941 files, the four raw /usr partitions by SHA-256, check-boot of the default slot PASS). Already on the REST server (x13.conf's BACKUP_REPO); its record is on Bigfoot's controller (backshot1-runs/214532A60C34) and the x13's drive: the lane's save-run copies it here. The root opens by its TPM2 token at every boot, nobody typing (unlock_mode's own, also with no luks-unlock record on a sysupdate image since 2026-12-23). Steps mode, not cycle: the run's baseline/unlock.txt is from before that (no record then: \"attended: not set up to unlock from the drive\", root typed), and backshot1 cycle refuses an attended baseline (bs1-all parks such a cycle half at A.cycle, before cycle runs). Steps runs A's steps one by one with unlock own (nobody types); A's verify has no own: line to check the token by, so B's (its phase 1 on the restored system records one) checks it. The recovery key is the drive's keys/disk-passphrase. check-boot of the default slot only; the older slot (51.1) isn't booted (its four TPM units are allowed there, user 2026-12-18). est., as lib-steamos-x13 (A 15 + B 31, a slot image on the x13), plus the raw slots' read-back: its round's phase 1 took 58 s.",
+   "mode": "steps",
    "halves": [
     "A",
     "B"

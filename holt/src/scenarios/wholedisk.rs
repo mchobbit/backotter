@@ -170,36 +170,101 @@ fn a_filesystem_over_an_old_gpt() {
         n.retain(|n| n.starts_with("sdb: it was swap on the disk itself"));
         n
     };
+    // Made again with the table cleared first: mkswap keeps one it finds,
+    // and the disk would be swap over a GPT again.
+    let made = |n: &str, mkswap: &str| {
+        n.contains(&format!(
+            "(`wipefs -a DISK`, which clears the table that mkswap alone leaves, then `{mkswap}`)"
+        ))
+    };
     let n = notes(&v);
     assert!(
-        n.len() == 1 && n[0].contains("names it (/dev/sdb)"),
+        n.len() == 1 && n[0].contains("names it (/dev/sdb)") && made(&n[0], "mkswap DISK"),
         "{n:?}"
     );
-    let u = "UUID=cace72b7-e5ef-4464-a755-839d6924a81a";
+    let id = "cace72b7-e5ef-4464-a755-839d6924a81a";
+    let u = format!("UUID={id}");
     let v = dump(&img, None, &format!("{u} none swap sw 0 0\n"), "", true);
     let n = notes(&v);
     assert!(
-        n.len() == 1
-            && n[0].contains(u)
-            && n[0].contains("`mkswap -U cace72b7-e5ef-4464-a755-839d6924a81a "),
+        n.len() == 1 && n[0].contains(&u) && made(&n[0], &format!("mkswap -U {id} DISK")),
         "{n:?}"
     );
     // On by hand, with no line of its own: a swap file's line, or a
-    // partition's, isn't named as the disk's; a lone unresolved UUID= is.
-    for (fstab, named) in [
-        ("/swapfile none swap sw 0 0\n", None),
-        ("PARTUUID=0a0b0c0d-01 none swap sw 0 0\n", None),
+    // partition's (by PARTUUID=, or udev's link of one), isn't named as the
+    // disk's; a lone unresolved UUID=, LABEL= or /dev path is, and mkswap
+    // gives the swap the name a tag or a by-uuid/by-label link has.
+    let disk_id = "/dev/disk/by-id/ata-QEMU_HARDDISK_QM00002";
+    let by_uuid = format!("/dev/disk/by-uuid/{id}");
+    let by_label = "/dev/disk/by-label/my\\x20swap";
+    let plain = "mkswap DISK".to_string();
+    let quoted = format!("UUID=\"{id}\"");
+    for (specs, named, mkswap) in [
+        (vec!["/swapfile"], None, plain.clone()),
+        (vec!["PARTUUID=0a0b0c0d-01"], None, plain.clone()),
         (
-            &format!("/swapfile none swap sw 0 0\n{u} none swap sw 0 0\n"),
-            Some(u),
+            vec!["/dev/disk/by-partuuid/0a0b0c0d-01"],
+            None,
+            plain.clone(),
         ),
+        (vec!["/dev/disk/by-partlabel/swap"], None, plain.clone()),
+        (
+            vec!["/dev/disk/by-id/ata-QEMU_HARDDISK_QM00002-part1"],
+            None,
+            plain.clone(),
+        ),
+        (
+            vec!["/dev/disk/by-path/pci-0000:00:05.0-part2"],
+            None,
+            plain.clone(),
+        ),
+        (
+            vec!["/swapfile", u.as_str()],
+            Some(u.as_str()),
+            format!("mkswap -U {id} DISK"),
+        ),
+        (
+            vec![quoted.as_str()],
+            Some(quoted.as_str()),
+            format!("mkswap -U {id} DISK"),
+        ),
+        (
+            vec!["LABEL=my\\040swap"],
+            Some("LABEL=my swap"),
+            "mkswap -L 'my swap' DISK".into(),
+        ),
+        (
+            vec![by_uuid.as_str()],
+            Some(by_uuid.as_str()),
+            format!("mkswap -U {id} DISK"),
+        ),
+        (
+            vec![by_label],
+            Some(by_label),
+            "mkswap -L 'my swap' DISK".into(),
+        ),
+        (vec![disk_id], Some(disk_id), plain.clone()),
     ] {
-        let v = dump(&img, None, fstab, "", true);
+        let fstab: String = specs
+            .iter()
+            .flat_map(|s| [*s, " none swap sw 0 0\n"])
+            .collect();
+        let v = dump(&img, None, &fstab, "", true);
         let n = notes(&v);
         assert_eq!(n.len(), 1, "{fstab}: {n:?}");
-        assert!(!n[0].contains("/swapfile") && !n[0].contains("PARTUUID"), "{n:?}");
-        assert_eq!(n[0].contains("still names it"), named.is_some(), "{n:?}");
-        assert!(named.is_none_or(|u| n[0].contains(u)), "{n:?}");
+        for s in specs.iter().filter(|s| Some(**s) != named) {
+            assert!(!n[0].contains(s), "{fstab}: {n:?}");
+        }
+        assert_eq!(
+            n[0].contains("still names it"),
+            named.is_some(),
+            "{fstab}: {n:?}"
+        );
+        assert!(
+            named.is_none_or(|x| n[0].contains(&format!("still names it ({x})"))),
+            "{fstab}: {n:?}"
+        );
+        assert!(made(&n[0], &mkswap), "{fstab}: {n:?}");
     }
     let v = dump(&img, None, "", "", false);
     assert_eq!(notes(&v), [""; 0]);

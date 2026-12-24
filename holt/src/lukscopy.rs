@@ -972,7 +972,7 @@ mod tests {
     fn a_real_cryptsetup_answers_from_the_copy() {
         let sys = Sys::new("/", Box::new(crate::sys::RealRunner { timeout: crate::sys::TIME_LIMIT }), true);
         if !sys.installed("cryptsetup") {
-            eprintln!("a_real_cryptsetup_answers_from_the_copy: no cryptsetup here, not tried");
+            crate::skip::skip("no cryptsetup here");
             return;
         }
         let t = Tree::new("lukscopy-real");

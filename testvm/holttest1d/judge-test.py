@@ -11,6 +11,7 @@ that didn't give up its extents must all come back a DIFF.
 """
 
 import copy
+import hashlib
 import json
 import os
 import re
@@ -1011,6 +1012,18 @@ def meta(kind, **kw):
     return e
 
 
+def label(context):
+    """An xattrs record with the SELinux label CONTEXT, as fsmeta.py keeps it."""
+    return {"security.selinux": context.encode().hex() + "00"}
+
+
+# A GRUB source's /boot/grub with grub-install's EFI image, the restored one's
+# bytes being what grub-install puts on the ESP; and judge.py's words for it.
+CORE = "boot/grub/x86_64-efi/core.efi"
+GRUB_EFI = {"boot/grub/x86_64-efi": meta("dir"), CORE: meta("file")}
+ESP_GRUB = "grub-install writes the source's own loaders on the ESP, and load renews their fallback copy)"
+
+
 def geli_guest(where="content"):
     """freebsd15-geli's layout (docs/design/geli.md): an ESP, swap, and zroot's
     member inside a GELI provider on p3, the geli record WHERE the dump may
@@ -1450,7 +1463,8 @@ class FsEspAtBoot(unittest.TestCase):
            "boot/EFI/chimera/x": meta("file"), "boot/loader": meta("dir"),
            "boot/loader/random-seed": meta("file"), "boot/loader/loader.conf": meta("file"),
            "etc/kernel": meta("dir"), "etc/kernel/entry-token": meta("file"),
-           "etc/kernel/cmdline": meta("file")}
+           "etc/kernel/cmdline": meta("file"),
+           "usr/lib/systemd/boot/efi/systemd-bootx64.efi": meta("file", sha256="cd")}
 
     judge = Fs.judge
 
@@ -1468,8 +1482,8 @@ class FsEspAtBoot(unittest.TestCase):
             "boot/EFI/BOOT": {"mtime": 2}, "boot/EFI/systemd": {"mtime": 2}, "etc/kernel": {"mtime": 2}})
         self.assertEqual(rc, 0, out)
         self.assertNotIn("DIFF", out)
-        self.assertIn("bootctl install rewrites systemd-boot in an ESP at /boot (Chimera)): 2: boot/EFI/BOOT, boot/EFI/systemd", out)
-        self.assertIn("bootctl install writes a new random seed in an ESP at /boot): 2: boot/loader/random-seed, boot/loader/random-seed", out)
+        self.assertIn("bootctl install puts systemd-boot on the ESP again and makes EFI/Linux and loader/keys): 2: boot/EFI/BOOT, boot/EFI/systemd", out)
+        self.assertIn("bootctl install writes a new random seed on the ESP): 2: boot/loader/random-seed, boot/loader/random-seed", out)
         self.assertIn("1: etc/kernel/entry-token", out)
         self.assertIn("bootctl install replaces etc/kernel/entry-token): 1: etc/kernel", out)
 
@@ -1499,8 +1513,8 @@ class FsEspAtBoot(unittest.TestCase):
         self.assertIn("DIFF missing: 2: boot/EFI/BOOT/BOOTX64.EFI, etc/kernel/entry-token", out)
 
     def test_a_grub_boots_lower_case_efi_is_not_an_esp_at_boot(self):
-        """boot/efi/... (an ESP at /boot/efi) and boot/grub2 keep their own
-        rules; boot/EFI's don't reach a GRUB system's other /boot files."""
+        """boot/EFI's rules don't reach a GRUB system's other /boot files,
+        nor its boot/efi/EFI/fedora, where load installs no loader."""
         src = {"boot/efi/EFI/fedora": meta("dir"), "boot/efi/EFI/fedora/x": meta("file"),
                "boot/vmlinuz-6.1": meta("file"), "boot/config-6.1": meta("file")}
         a = copy.deepcopy(src)
@@ -1508,8 +1522,8 @@ class FsEspAtBoot(unittest.TestCase):
             a[p].update(sha256="cd", mtime=2)
         rc, out = self.judge(src, a)
         self.assertEqual(rc, 1, out)
-        self.assertIn("DIFF content: 2: boot/config-6.1, boot/vmlinuz-6.1", out)
-        self.assertNotIn("in an ESP at /boot", out)
+        self.assertIn("DIFF content: 3: boot/config-6.1, boot/efi/EFI/fedora/x, boot/vmlinuz-6.1", out)
+        self.assertNotIn("bootctl", out)
 
 
 class FsLimine(unittest.TestCase):
@@ -1569,7 +1583,7 @@ class FsObarun(unittest.TestCase):
            "boot/EFI/obarun/grubx64.efi": meta("file"), "boot/EFI/BOOT": meta("dir"),
            "boot/EFI/BOOT/BOOTX64.EFI": meta("file"), "boot/vmlinuz-linux": meta("file"),
            "boot/amd-ucode.img": meta("file"), "boot/initramfs-linux.img": meta("file"),
-           "boot/grub": meta("dir"), "boot/grub/grub.cfg": meta("file"),
+           "boot/grub": meta("dir"), "boot/grub/grub.cfg": meta("file"), **GRUB_EFI,
            "boot/syslinux": meta("dir"), "boot/syslinux/splash.png": meta("file")}
 
     judge = Fs.judge
@@ -1582,19 +1596,18 @@ class FsObarun(unittest.TestCase):
 
     def test_the_boot_stage(self):
         rc, out = self.change({"boot/EFI/obarun/grubx64.efi": {"mtime": 2}, "boot/EFI/obarun": {"mtime": 2},
-                               "boot/EFI/BOOT/BOOTX64.EFI": {"sha256": "cd", "mtime": 2},
+                               "boot/EFI/BOOT/BOOTX64.EFI": {"sha256": "cd", "mtime": 2}, CORE: {"sha256": "cd"},
                                "boot/initramfs-linux.img": {"sha256": "cd", "mtime": 2}, "boot/grub/grub.cfg": {"sha256": "cd"}})
         self.assertEqual(rc, 0, out)
         self.assertNotIn("DIFF", out)
-        self.assertIn("grub-install writes the loader in an ESP at /boot (Obarun: obinstall's --bootloader-id=obarun)): 2: "
-                      "boot/EFI/obarun/grubx64.efi, boot/EFI/obarun\n", out)
+        self.assertIn(f"{ESP_GRUB}: 4: boot/EFI/BOOT/BOOTX64.EFI, boot/EFI/obarun/grubx64.efi, boot/EFI/BOOT/BOOTX64.EFI, boot/EFI/obarun\n", out)
 
     def test_the_rest_of_boot_still_counts(self):
         """The kernel, the microcode, syslinux's splash and another
         distribution's EFI directory aren't the boot stage's."""
-        src = dict(self.SRC, **{"boot/EFI/arch": meta("dir"), "boot/EFI/arch/grubx64.efi": meta("file")})
+        src = dict(self.SRC, **{"boot/EFI/arch": meta("dir"), "boot/EFI/arch/grubx64.efi": meta("file", sha256="a1")})
         a = copy.deepcopy(src)
-        for p in ("boot/vmlinuz-linux", "boot/amd-ucode.img", "boot/syslinux/splash.png", "boot/EFI/arch/grubx64.efi"):
+        for p in ("boot/vmlinuz-linux", "boot/amd-ucode.img", "boot/syslinux/splash.png", "boot/EFI/arch/grubx64.efi", CORE):
             a[p].update({"sha256": "cd"})
         rc, out = self.judge(src, a)
         self.assertEqual(rc, 1, out)
@@ -1619,13 +1632,13 @@ class FsGentoo(unittest.TestCase):
            f"boot/config-{K}": meta("file"), "boot/grub": meta("dir"), "boot/grub/grub.cfg": meta("file"),
            "efi": meta("dir"), "efi/EFI": meta("dir"), "efi/EFI/gentoo": meta("dir"),
            "efi/EFI/gentoo/grubx64.efi": meta("file"), "efi/EFI/BOOT": meta("dir"),
-           "efi/EFI/BOOT/BOOTX64.EFI": meta("file"), "efi/NvVars": meta("file"),
+           "efi/EFI/BOOT/BOOTX64.EFI": meta("file"), "efi/NvVars": meta("file"), **GRUB_EFI,
            "etc/kernel": meta("dir"), "etc/kernel/install.conf": meta("file")}
     ESP_AT_BOOT = {"boot": meta("dir"), "boot/EFI": meta("dir"), "boot/EFI/gentoo": meta("dir"),
                    "boot/EFI/gentoo/grubx64.efi": meta("file"), "boot/EFI/BOOT": meta("dir"),
                    "boot/EFI/BOOT/BOOTX64.EFI": meta("file"), f"boot/kernel-{K}": meta("file"),
                    f"boot/initramfs-{K}.img": meta("file"), "boot/grub": meta("dir"),
-                   "boot/grub/grub.cfg": meta("file")}
+                   "boot/grub/grub.cfg": meta("file"), **GRUB_EFI}
 
     judge = Fs.judge
 
@@ -1637,26 +1650,24 @@ class FsGentoo(unittest.TestCase):
 
     def test_the_boot_stage_at_efi(self):
         rc, out = self.changed(self.SRC, {
-            "efi/EFI/gentoo/grubx64.efi": {"sha256": "cd", "mtime": 2}, "efi/EFI/gentoo": {"mtime": 2},
+            "efi/EFI/gentoo/grubx64.efi": {"sha256": "cd", "mtime": 2}, "efi/EFI/gentoo": {"mtime": 2}, CORE: {"sha256": "cd"},
             f"boot/initramfs-{self.K}.img": {"sha256": "cd", "mtime": 2}, "boot/grub/grub.cfg": {"sha256": "cd"},
             "boot": {"mtime": 2}})
         self.assertEqual(rc, 0, out)
         self.assertNotIn("DIFF", out)
-        self.assertIn("grub-install writes the loader in an ESP at /efi (Gentoo)): 3: efi/EFI/gentoo, efi/EFI/gentoo/grubx64.efi, efi/EFI/gentoo/grubx64.efi", out)
+        self.assertIn(f"{ESP_GRUB}: 3: efi/EFI/gentoo, efi/EFI/gentoo/grubx64.efi, efi/EFI/gentoo/grubx64.efi\n", out)
 
     def test_the_boot_stage_with_the_esp_at_boot(self):
         rc, out = self.changed(self.ESP_AT_BOOT, {
-            "boot/EFI/gentoo/grubx64.efi": {"sha256": "cd", "mtime": 2}, "boot/EFI/gentoo": {"mtime": 2},
+            "boot/EFI/gentoo/grubx64.efi": {"sha256": "cd", "mtime": 2}, "boot/EFI/gentoo": {"mtime": 2}, CORE: {"sha256": "cd"},
             f"boot/initramfs-{self.K}.img": {"sha256": "cd"}, "boot/grub/grub.cfg": {"sha256": "cd"}})
         self.assertEqual(rc, 0, out)
         self.assertNotIn("DIFF", out)
-        self.assertIn("grub-install writes the loader in an ESP at /boot (Gentoo with systemd)): 3: boot/EFI/gentoo, boot/EFI/gentoo/grubx64.efi, boot/EFI/gentoo/grubx64.efi", out)
+        self.assertIn(f"{ESP_GRUB}: 3: boot/EFI/gentoo, boot/EFI/gentoo/grubx64.efi, boot/EFI/gentoo/grubx64.efi\n", out)
 
     def test_the_rest_of_the_esp_and_boot_still_count(self):
         """The kernel, its config, NvVars and install.conf aren't the boot
-        stage's.  (EFI/BOOT/BOOTX64.EFI, which load leaves alone without
-        --removable, is excused by bootctl's rules for AerynOS and Chimera,
-        whatever the system.)"""
+        stage's."""
         rc, out = self.changed(self.SRC, {
             f"boot/vmlinuz-{self.K}": {"sha256": "cd"}, f"boot/config-{self.K}": {"sha256": "cd"},
             "efi/NvVars": {"sha256": "cd"}, "etc/kernel/install.conf": {"sha256": "cd"}})
@@ -1695,7 +1706,7 @@ class FsGentoo(unittest.TestCase):
         rc, out = self.judge(src, a)
         self.assertEqual(rc, 1, out)
         self.assertIn("DIFF content: 1: efi/EFI/gentoo-old/x", out)
-        self.assertNotIn("(Gentoo", out)
+        self.assertNotIn(ESP_GRUB, out)
 
 
 class FsEndeavourOsGrub(unittest.TestCase):
@@ -1708,7 +1719,7 @@ class FsEndeavourOsGrub(unittest.TestCase):
     SRC = {"efi": meta("dir"), "efi/EFI": meta("dir"), "efi/EFI/endeavouros": meta("dir"),
            "efi/EFI/endeavouros/grubx64.efi": meta("file"), "efi/EFI/boot": meta("dir"),
            "efi/EFI/boot/bootx64.efi": meta("file"), "efi/EFI/boot/other.efi": meta("file"),
-           "boot": meta("dir"), "boot/grub": meta("dir"), "boot/grub/grub.cfg": meta("file")}
+           "boot": meta("dir"), "boot/grub": meta("dir"), "boot/grub/grub.cfg": meta("file"), **GRUB_EFI}
 
     judge = Fs.judge
 
@@ -1720,11 +1731,11 @@ class FsEndeavourOsGrub(unittest.TestCase):
 
     def test_the_renewed_fallback_copy(self):
         rc, out = self.changed({"efi/EFI/endeavouros/grubx64.efi": {"sha256": "cd", "mtime": 2},
-                                "efi/EFI/boot/bootx64.efi": {"mtime": 2}, "boot/grub/grub.cfg": {"sha256": "cd"}})
+                                "efi/EFI/boot/bootx64.efi": {"mtime": 2}, "boot/grub/grub.cfg": {"sha256": "cd"}, CORE: {"sha256": "cd"}})
         self.assertEqual(rc, 0, out)
         self.assertNotIn("DIFF", out)
-        self.assertIn("after grub-install in an ESP at /efi (EndeavourOS with GRUB)): 1: efi/EFI/boot/bootx64.efi", out)
-        rc, out = self.changed({"efi/EFI/boot/bootx64.efi": {"sha256": "cd", "mtime": 2}})
+        self.assertIn(f"{ESP_GRUB}: 3: efi/EFI/endeavouros/grubx64.efi, efi/EFI/boot/bootx64.efi, efi/EFI/endeavouros/grubx64.efi", out)
+        rc, out = self.changed({"efi/EFI/boot/bootx64.efi": {"sha256": "cd", "mtime": 2}, CORE: {"sha256": "cd"}})
         self.assertEqual(rc, 0, out)
 
     def test_the_rest_of_the_fallback_directory_counts(self):
@@ -2030,15 +2041,18 @@ class FsRefind(unittest.TestCase):
         self.assertIn("DIFF missing: 1: boot/efi/EFI/BOOT/refind.conf", out)
         self.assertIn("DIFF extra: 2:", out)
 
-    def test_other_loaders_on_a_refind_esp_keep_their_rule(self):
-        rc, out = self.changed(self.SRC, {"boot/efi/EFI/other/x.efi": {"sha256": "cd"}})
-        self.assertEqual(rc, 0, out)
-        self.assertIn("grub-install writes the ESPs' loaders", out)
+    def test_other_loaders_on_a_refind_esp_count(self):
+        """Load installs no loader there: no rule for the ESP, even with GRUB's own on it."""
+        src = {**self.SRC, **GRUB_EFI, "boot/efi/EFI/other/grubx64.efi": meta("file")}
+        for p in ("boot/efi/EFI/other/x.efi", "boot/efi/EFI/other/grubx64.efi"):
+            rc, out = self.changed(src, {p: {"sha256": "cd"}, CORE: {"sha256": "cd"}})
+            self.assertEqual(rc, 1, out)
+            self.assertIn(f"DIFF content: 1: {p}", out)
 
     def test_other_systems_esp_rules_are_unchanged(self):
-        """No rEFInd: EFI/BOOT is grub-install's or bootctl's to rewrite, as before."""
+        """No rEFInd: EFI/BOOT is grub-install's to rewrite."""
         src = {"boot/efi/EFI": meta("dir"), "boot/efi/EFI/BOOT": meta("dir"), "boot/efi/EFI/BOOT/BOOTX64.EFI": meta("file"),
-               "boot/efi/EFI/debian": meta("dir"), "boot/efi/EFI/debian/grubx64.efi": meta("file")}
+               "boot/efi/EFI/debian": meta("dir"), "boot/efi/EFI/debian/grubx64.efi": meta("file"), **GRUB_EFI}
         a = copy.deepcopy(src)
         for p in a:
             a[p].update(sha256="cd", mtime=2)
@@ -2109,14 +2123,15 @@ class FsAnduinos(unittest.TestCase):
         self.assertEqual(rc, 1, out)
         self.assertIn("DIFF extra: 1: boot/efi/EFI/BOOT/BOOTX64.EFI", out)
 
-    def test_the_esp_dirs_and_stub_keep_their_rule(self):
-        """EFI/AnduinOS's grub.cfg stub, BOOTX64.CSV and the directories
-        keep the ESP rule (load writes none of them, but nothing of the MOK
-        is in them)."""
+    def test_the_esp_dirs_and_stub_are_the_sources_too(self):
+        """EFI/AnduinOS's grub.cfg stub, BOOTX64.CSV and the directories:
+        load writes none of them, but for the stub's prefix with --reformat."""
         rc, out = self.changed(self.SRC, {"boot/efi/EFI/AnduinOS/grub.cfg": {"sha256": "cd"}, "boot/efi/EFI/AnduinOS": {"mtime": 2},
                                           "boot/efi/EFI/BOOT/grub.cfg": {"mtime": 2}})
-        self.assertEqual(rc, 0, out)
-        self.assertIn("grub-install writes the ESPs' loaders", out)
+        self.assertEqual(rc, 1, out)
+        self.assertIn("DIFF content: 1: boot/efi/EFI/AnduinOS/grub.cfg", out)
+        self.assertIn("DIFF mtime: 1: boot/efi/EFI/BOOT/grub.cfg", out)
+        self.assertIn("DIFF mtime (dirs): 1: boot/efi/EFI/AnduinOS", out)
 
     def test_the_fallback_copies_are_held_where_the_source_has_them(self):
         rc, out = self.changed(self.NO_FALLBACK, {f"boot/initrd.img-{self.K}": {"sha256": "cd"}})
@@ -2163,10 +2178,12 @@ class FsAnduinos(unittest.TestCase):
         anduinos directory): grub-install may rewrite EFI/BOOT as before."""
         for d in ("ubuntu", "anduinos"):
             src = {"boot/efi/EFI": meta("dir"), "boot/efi/EFI/BOOT": meta("dir"), "boot/efi/EFI/BOOT/BOOTX64.EFI": meta("file"),
-                   f"boot/efi/EFI/{d}": meta("dir"), f"boot/efi/EFI/{d}/shimx64.efi": meta("file"), f"boot/efi/EFI/{d}/grubx64.efi": meta("file")}
+                   f"boot/efi/EFI/{d}": meta("dir"), f"boot/efi/EFI/{d}/shimx64.efi": meta("file"), f"boot/efi/EFI/{d}/grubx64.efi": meta("file"), **GRUB_EFI,
+                   "usr/lib/shim/shimx64.efi.signed": meta("file", sha256="cd")}
             a = copy.deepcopy(src)
             for p in a:
-                a[p].update(sha256="cd", mtime=2)
+                if p.startswith("boot/"):
+                    a[p].update(sha256="cd", mtime=2)
             rc, out = self.judge(src, a)
             self.assertEqual(rc, 0, f"{d}: {out}")
             self.assertNotIn("AnduinOS", out)
@@ -2176,9 +2193,9 @@ class FsOpensuseShim(unittest.TestCase):
     """judge.py fs over what load's boot stage does on openSUSE Leap 16 (L5,
     docs/design/leap16.md): dracut rebuilds /boot/initrd-K, grub2-mkconfig
     remakes /boot/grub2/grub.cfg, setfiles relabels /boot, and the ESP is
-    kept: every file of EFI/opensuse and EFI/boot must be the source's but
-    EFI/opensuse/grub.cfg, the stub that finds /boot/grub2, which may change
-    as /boot/grub2/grub.cfg does."""
+    kept: every file of EFI/opensuse and EFI/boot must be the source's;
+    EFI/opensuse/grub.cfg, the stub that finds /boot/grub2, changes only
+    with --reformat."""
 
     STUB = "boot/efi/EFI/opensuse/grub.cfg"
 
@@ -2205,12 +2222,9 @@ class FsOpensuseShim(unittest.TestCase):
         rc, out = self.changed(self.SRC, {
             f"boot/initrd-{self.K}": {"sha256": "cd", "mtime": 2}, "boot": {"mtime": 2},
             "boot/grub2/grub.cfg": {"sha256": "cd", "mtime": 2}, "boot/grub2": {"mtime": 2},
-            "boot/grub2/grubenv": {"xattrs": {"security.selinux": "00"}}, "var/lib/dracut": {"mtime": 2},
-            self.STUB: {"sha256": "cd", "mtime": 2}})
+            "boot/grub2/grubenv": {"xattrs": label("system_u:object_r:boot_t:s0")}, "var/lib/dracut": {"mtime": 2}})
         self.assertEqual(rc, 0, out)
         self.assertNotIn("DIFF", out)
-        self.assertIn(f"boot stage (openSUSE's grub.cfg stub on the ESP, which only finds /boot/grub2's grub.cfg, may change with it "
-                      f"(grub2-mkconfig)): 2: {self.STUB}, {self.STUB}", out)     # (content, mtime)
         self.assertIn("openSUSE's shim and signed GRUB kept: 8 paths of EFI/opensuse and EFI/boot held to the source's bytes: "
                       "boot/MokManager.efi, boot/bootx64.efi, boot/fallback.efi, opensuse/MokManager.efi", out)
 
@@ -2226,12 +2240,12 @@ class FsOpensuseShim(unittest.TestCase):
             self.assertIn(f"DIFF content: 1: {p}", out)
             self.assertIn(" 0 from the boot stage", out)
 
-    def test_the_stub_may_change_but_not_go(self):
-        """The stub's content and times may change; its mode still counts,
-        and a stub gone is a difference."""
-        rc, out = self.changed(self.SRC, {self.STUB: {"sha256": "cd", "mtime": 2, "mode": 0o600}})
+    def test_the_stub_is_the_sources_too(self):
+        """Load's grub2-mkconfig doesn't write it (every kept Leap 16 run has
+        the source's); a stub gone is a difference."""
+        rc, out = self.changed(self.SRC, {self.STUB: {"sha256": "cd", "mtime": 2}})
         self.assertEqual(rc, 1, out)
-        self.assertIn(f"DIFF mode: 1: {self.STUB}", out)
+        self.assertIn(f"DIFF content: 1: {self.STUB}", out)
         a = copy.deepcopy(self.SRC)
         del a[self.STUB]
         rc, out = self.judge(self.SRC, a)
@@ -2254,10 +2268,10 @@ class FsOpensuseShim(unittest.TestCase):
         self.assertIn("DIFF not in the source's record (openSUSE's shim and signed GRUB): 2: "
                       "boot/efi/EFI/opensuse/MokManager.efi, boot/efi/EFI/boot/bootx64.efi", out)
 
-    def test_the_esp_dirs_keep_their_rule(self):
+    def test_the_esp_dirs_are_the_sources_too(self):
         rc, out = self.changed(self.SRC, {"boot/efi/EFI/opensuse": {"mtime": 2}, "boot/efi/EFI": {"mtime": 2}})
-        self.assertEqual(rc, 0, out)
-        self.assertIn("grub-install writes the ESPs' loaders", out)
+        self.assertEqual(rc, 1, out)
+        self.assertIn("DIFF mtime (dirs): 2: boot/efi/EFI, boot/efi/EFI/opensuse", out)
 
     SLOT = ".snapshots/7/snapshot"
     WRITTEN = {f"boot/initrd-{K}": {"sha256": "cd", "mtime": 2}, "boot/grub2/grub.cfg": {"sha256": "cd", "mtime": 2},
@@ -2315,16 +2329,13 @@ class FsOpensuseShim(unittest.TestCase):
         self.assertIn(f"DIFF content: 1: boot/vmlinuz-{self.K}", out)
         self.assertIn(f"DIFF mode: 1: boot/initrd-{self.K}", out)
 
-    def test_other_systems_esp_rules_are_unchanged(self):
-        """No openSUSE shim at EFI/opensuse (Fedora's EFI/fedora, or MicroOS's
-        transactional source): the ESP rule or TU_STAGE as before."""
+    def test_other_systems_get_none_of_it(self):
+        """No openSUSE shim at EFI/opensuse (Fedora's EFI/fedora, whose ESP
+        load keeps too, or MicroOS's transactional source, with TU_STAGE)."""
         src = {"boot/efi/EFI": meta("dir"), "boot/efi/EFI/BOOT": meta("dir"), "boot/efi/EFI/BOOT/BOOTX64.EFI": meta("file"),
                "boot/efi/EFI/fedora": meta("dir"), "boot/efi/EFI/fedora/shimx64.efi": meta("file"),
                "boot/efi/EFI/fedora/grubx64.efi": meta("file")}
-        a = copy.deepcopy(src)
-        for p in a:
-            a[p].update(sha256="cd", mtime=2)
-        rc, out = self.judge(src, a)
+        rc, out = self.judge(src, copy.deepcopy(src))
         self.assertEqual(rc, 0, out)
         self.assertNotIn("openSUSE", out)
         tu = dict(self.SRC, **{"usr": meta("dir"), "usr/sbin": meta("dir"), "usr/sbin/tukit": meta("file")})
@@ -2352,6 +2363,7 @@ class FsMageia(unittest.TestCase):
            "boot/grub2": meta("dir"), "boot/grub2/grub.cfg": meta("file"), ENV: meta("file", size=1024), "boot/grub2/install.sh": meta("file"),
            "boot/grub2/x86_64-efi": meta("dir"), "boot/grub2/x86_64-efi/normal.mod": meta("file"), "boot/grub2/fonts": meta("dir"),
            "boot/grub2/fonts/unicode.pf2": meta("file"),
+           "usr/lib/grub/x86_64-efi/normal.mod": meta("file", sha256="cd"), "usr/share/grub/unicode.pf2": meta("file", sha256="cd"),
            "boot/EFI": meta("dir"), ESP: meta("dir"), f"{ESP}/mageia": meta("dir"), GRUB: meta("file", sha256="g1", size=163840),
            f"{ESP}/BOOT": meta("dir"), "var/log": meta("dir")}
     COPY = {**SRC, BOOTX: meta("file", sha256="g1", size=163840)}
@@ -2409,10 +2421,12 @@ class FsMageia(unittest.TestCase):
         self.assertEqual(rc, 1, out)
         self.assertIn(f"DIFF extra: 1: {self.ENV}", out)
 
-    def test_grubenv_of_others_keeps_its_rule(self):
+    def test_grubenv_of_others_counts_too(self):
         src = {p: m for p, m in self.SRC.items() if p.startswith("boot/grub2")}
         rc, out = self.changed(src, {self.ENV: {"sha256": "cd", "mtime": 2}})
-        self.assertEqual(rc, 0, out)
+        self.assertEqual(rc, 1, out)
+        self.assertIn(f"DIFF content: 1: {self.ENV}", out)
+        self.assertNotIn("DIFF mtime", out)
         self.assertNotIn("Mageia", out)
 
     def test_the_fallback_copy_is_renewed_with_grub(self):
@@ -2496,8 +2510,7 @@ class FsMageia(unittest.TestCase):
                     self.assertIsNone(re.search(r, p), f"{r} matches {p}")
 
     def test_other_esps_at_boot_keep_their_rules(self):
-        src = {"boot": meta("dir"), "boot/EFI": meta("dir"), "boot/EFI/BOOT": meta("dir"), "boot/EFI/BOOT/BOOTX64.EFI": meta("file")}
-        rc, out = self.changed(src, {"boot/EFI/BOOT/BOOTX64.EFI": {"sha256": "cd", "mtime": 2}})
+        rc, out = self.changed(FsEspAtBoot.SRC, {"boot/EFI/BOOT/BOOTX64.EFI": {"sha256": "cd", "mtime": 2}})
         self.assertEqual(rc, 0, out)
         self.assertNotIn("Mageia", out)
         src = {"boot/EFI/EFI": meta("dir"), "boot/EFI/EFI/other": meta("dir"), "boot/EFI/EFI/other/grubx64.efi": meta("file")}
@@ -2580,22 +2593,21 @@ class FsSolus(unittest.TestCase):
         self.assertIn("DIFF extra: 2: boot/EFI/systemd, boot/EFI/systemd/systemd-bootx64.efi", out)
         self.assertIn(" 0 from the boot stage", out)
 
-    def test_the_aerynos_and_grub_esp_rules_dont_match_boot_EFI(self):
-        """The ESP rules written for an ESP at /efi or /boot/efi (AerynOS's
-        bootctl rule, grub-install's) are lower-case efi/: none of them
-        reaches a path of an ESP at /boot."""
+    def test_the_esp_rules_of_others_dont_match_boot_EFI(self):
+        """The rules for an ESP at /boot/efi or /efi are lower-case efi/:
+        none of them reaches a path of an ESP at /boot."""
         import importlib.util
         spec = importlib.util.spec_from_file_location("judge_under_test", JUDGE)
         judge = importlib.util.module_from_spec(spec)
         spec.loader.exec_module(judge)
-        aeryn = [r for r, _, w in judge.BOOT_STAGE if "(AerynOS)" in w]
-        self.assertEqual(aeryn, [r"^(boot/)?efi/EFI(/(BOOT|Boot|systemd|Linux)(/.*)?)?$"])
         lower = [r for r, _, _ in judge.BOOT_STAGE if re.match(r"\^(\(boot/\)\?|boot/)efi", r)]
-        self.assertTrue(len(lower) >= 4, lower)
+        for esp in ("efi", "boot/efi"):
+            src = {**GRUB_EFI, f"{esp}/EFI/void/grubx64.efi": meta("file"), f"{esp}/EFI/systemd/systemd-bootx64.efi": meta("file")}
+            lower += [r for r, _, _ in judge.esp_stage(src)]
+        self.assertEqual(len(lower), 14, lower)
         for p in self.ESP:
             for r in lower:
                 self.assertIsNone(re.search(r, p), f"{r} matches {p}")
-        self.assertTrue(re.search(aeryn[0], "efi/EFI/BOOT/BOOTX64.EFI"))
         for p in self.ESP:
             self.assertTrue(p == "boot" or re.search(judge.SOLUS_KEPT, p), p)
 
@@ -2629,9 +2641,7 @@ class FsSolus(unittest.TestCase):
     def test_other_esps_at_boot_keep_their_rules(self):
         """No Solus shim nor kernel (Chimera's ESP at /boot): bootctl install
         may still rewrite EFI/BOOT and the random seed."""
-        src = {"boot": meta("dir"), "boot/EFI": meta("dir"), "boot/EFI/BOOT": meta("dir"),
-               "boot/EFI/BOOT/BOOTX64.EFI": meta("file"), "boot/loader": meta("dir"), "boot/loader/random-seed": meta("file")}
-        rc, out = self.changed(src, {"boot/EFI/BOOT/BOOTX64.EFI": {"sha256": "cd", "mtime": 2}, "boot/loader/random-seed": {"sha256": "cd"}})
+        rc, out = self.changed(FsEspAtBoot.SRC, {"boot/EFI/BOOT/BOOTX64.EFI": {"sha256": "cd", "mtime": 2}, "boot/loader/random-seed": {"sha256": "cd"}})
         self.assertEqual(rc, 0, out)
         self.assertNotIn("Solus", out)
 
@@ -2871,7 +2881,7 @@ class FsKdeLinux(unittest.TestCase):
         self.assertNotIn("kdelinux", out)
         # A system root with the ESP at /boot, as Omarchy's: its excuse for EFI/Linux holds.
         src = {"boot": meta("dir"), "boot/EFI": meta("dir"), "boot/EFI/Linux": meta("dir"), "boot/EFI/Linux/omarchy.efi": meta("file"),
-               "boot/loader": meta("dir"), "boot/loader/random-seed": meta("file")}
+               "boot/EFI/systemd/systemd-bootx64.efi": meta("file"), "boot/loader": meta("dir"), "boot/loader/random-seed": meta("file")}
         a = copy.deepcopy(src)
         a["boot/EFI/Linux/omarchy.efi"].update(sha256="cd", mtime=2)
         a["boot/loader/random-seed"].update(sha256="cd")
@@ -3050,7 +3060,7 @@ vm_up() { echo up >> "$R/calls"; cp "$R/default" "$R/booted"; rm -f "$R/next"; }
 vm_wait() { :; }
 gvars() { VFW=(); }
 bootstate() { echo running; }
-eval "$(sed -n '/^kdelinux_oneshot() {/,/^}$/p; /^kdelinux_source() {/,/^}$/p; /^kdelinux_judge_boot() {/,/^}$/p; /^kdelinux_verify() {/,/^}$/p' "$HERE/ht1.sh")"
+eval "$(sed -n '/^bootstate_known() {/,/^}$/p; /^kdelinux_oneshot() {/,/^}$/p; /^kdelinux_source() {/,/^}$/p; /^kdelinux_judge_boot() {/,/^}$/p; /^kdelinux_verify() {/,/^}$/p' "$HERE/ht1.sh")"
 "$3"; echo "rc $? fails $fails" >> "$R/report.txt"
 '''
 
@@ -3440,7 +3450,7 @@ vm_up() { echo up >> "$R/calls"; cp "$R/default" "$R/booted"; rm -f "$R/next"; }
 vm_wait() { :; }
 gvars() { VFW=(); }
 bootstate() { echo running; }
-eval "$(sed -n '/^GNOMEOS_PROMPT=/p; /^gnomeos_is() {/p; /^gnomeos_sb_words() {/,/^}$/p; /^gnomeos_oneshot() {/,/^}$/p; /^gnomeos_tpm() {/,/^}$/p; /^gnomeos_source() {/,/^}$/p; /^gnomeos_judge_boot() {/,/^}$/p; /^gnomeos_cell_c() {/,/^}$/p; /^gnomeos_load_check() {/,/^}$/p; /^gnomeos_verify() {/,/^}$/p' "$HERE/ht1.sh")"
+eval "$(sed -n '/^bootstate_known() {/,/^}$/p; /^GNOMEOS_PROMPT=/p; /^gnomeos_is() {/p; /^gnomeos_sb_words() {/,/^}$/p; /^gnomeos_oneshot() {/,/^}$/p; /^gnomeos_tpm() {/,/^}$/p; /^gnomeos_source() {/,/^}$/p; /^gnomeos_judge_boot() {/,/^}$/p; /^gnomeos_cell_c() {/,/^}$/p; /^gnomeos_load_check() {/,/^}$/p; /^gnomeos_verify() {/,/^}$/p' "$HERE/ht1.sh")"
 "$3"; echo "rc $? fails $fails" >> "$R/report.txt"
 '''
 
@@ -4048,15 +4058,17 @@ class FsSlackware(unittest.TestCase):
         """No ELILO on the ESP (a GRUB machine's EFI/BOOT): grub-install's
         rule still excuses it, and mkinitrd's rules need Slackware."""
         src = {"boot": meta("dir"), "boot/efi": meta("dir"), "boot/efi/EFI": meta("dir"), "boot/efi/EFI/BOOT": meta("dir"),
+               "boot/efi/EFI/void/grubx64.efi": meta("file"), **GRUB_EFI,
                "boot/efi/EFI/BOOT/BOOTX64.EFI": meta("file"), "boot/initrd.gz": meta("file")}
         a = copy.deepcopy(src)
         a["boot/efi/EFI/BOOT/BOOTX64.EFI"].update(sha256="cd")
+        a[CORE].update(sha256="cd")
         a["boot/initrd.gz"].update(sha256="cd")
         rc, out = self.judge(src, a)
         self.assertEqual(rc, 1, out)
         self.assertIn("DIFF content: 1: boot/initrd.gz", out)
         self.assertNotIn("ELILO", out)
-        self.assertIn("boot stage (grub-install writes the ESPs' loaders", out)
+        self.assertIn(ESP_GRUB, out)
 
 
 VANILLA_K = "7.3.3+deb14-amd64"
@@ -4084,7 +4096,7 @@ class FsPclinuxos(unittest.TestCase):
             f"{PCLOS_ESP}/BOOT": meta("dir"), f"{PCLOS_ESP}/BOOT/BOOTX64.EFI": meta("file", sha256="g1", size=9),
             "boot/EFI/System Volume Information": meta("dir")}
     BIOS = {**BOTH, "boot/grub2/i386-pc": meta("dir"), "boot/grub2/i386-pc/core.img": meta("file", sha256="m1"),
-            "boot/grub2/i386-pc/normal.mod": meta("file")}
+            "boot/grub2/i386-pc/normal.mod": meta("file"), "usr/lib/grub/i386-pc/normal.mod": meta("file", sha256="new")}
     FALLBACK = f"{PCLOS_ESP}/BOOT/BOOTX64.EFI"
     GRUB = f"{PCLOS_ESP}/pclinuxos/grubx64.efi"
 
@@ -4092,7 +4104,7 @@ class FsPclinuxos(unittest.TestCase):
         """What load's boot stage leaves."""
         a = copy.deepcopy(src)
         for p in (f"boot/initrd-{PCLOS_K}.img", "boot/grub2/grub.cfg", "boot/grub2/install.sh", "boot/grub2/i386-pc/core.img", "boot/grub2/i386-pc/normal.mod"):
-            if p in a:
+            if p in a and (p != "boot/grub2/install.sh" or "boot/grub2/i386-pc" in a):   # (which names the disk on BIOS only)
                 a[p].update(sha256="new", mtime=5)
         for p in ("boot", "boot/grub2", "boot/grub2/i386-pc", "tmp", "var/log", PCLOS_ESP, f"{PCLOS_ESP}/pclinuxos"):
             if p in a:
@@ -4250,17 +4262,17 @@ class FsAbroot(unittest.TestCase):
         self.assertIn("DIFF not in the source's record (ABRoot's boot files): 2: boot/grub/grub.cfg, boot/init/vos-b/vmlinuz-*", out)
 
     def test_grubenv_and_other_systems_keep_their_rules(self):
-        """grubenv isn't held (GRUB writes it at boot, as on any Debian): it
-        keeps /boot/grub's rule; without an abroot.cfg in boot/init/ the ESP
-        is grub-install's to rewrite, as before."""
+        """grubenv's bytes count as everywhere (GRUB writes it at a boot, and
+        both records are of disks at rest); without an abroot.cfg in
+        boot/init/ the ESP is grub-install's to rewrite."""
         rc, out = self.changed(self.SRC, {"boot/grub/grubenv": {"sha256": "cd"}})
-        self.assertEqual(rc, 0, out)
-        self.assertIn("rewrite /boot/grub", out)
-        src = {p: m for p, m in self.SRC.items() if not p.startswith("boot/init/")}
-        rc, out = self.changed(src, {"boot/efi/EFI/vanilla/grubx64.efi": {"sha256": "cd"}})
+        self.assertEqual(rc, 1, out)
+        self.assertIn("DIFF content: 1: boot/grub/grubenv", out)
+        src = {**{p: m for p, m in self.SRC.items() if not p.startswith("boot/init/")}, **GRUB_EFI}
+        rc, out = self.changed(src, {"boot/efi/EFI/vanilla/grubx64.efi": {"sha256": "cd"}, CORE: {"sha256": "cd"}})
         self.assertEqual(rc, 0, out)
         self.assertNotIn("ABRoot", out)
-        self.assertIn("grub-install writes the ESPs' loaders", out)
+        self.assertIn(ESP_GRUB, out)
 
 
 def btrfs_root_guest():
@@ -4659,6 +4671,274 @@ class Reformat(unittest.TestCase):
         # An XFS GRUB reads: its root= is compared as it is.
         src = guest([])
         self.assertIn("DIFF boot.cmdline.storage.root", self.bad(src, restored(src), "--reformat", "/=ext4"))
+
+
+DEB_ID = "boot/efi/EFI/debian"
+
+
+class FsBootStage(unittest.TestCase):
+    """judge.py fs's allowances for load's boot stage (script audit issue 12):
+    only the files grub-install, update-grub and bootctl install write on
+    that system, with the bytes of the packages they copy, are excused."""
+
+    LABEL, NONE = label("system_u:object_r:boot_t:s0"), label("system_u:object_r:unlabeled_t:s0")
+    # A Debian-like UEFI source through shim, its packages' files in /usr
+    # newer ("cd"; each loader's its own) than their copies in /boot/grub and
+    # on the ESP.
+    SRC = {"boot": meta("dir"), "boot/vmlinuz-6.1": meta("file"), "boot/grub": meta("dir"), "boot/grub/fonts": meta("dir"),
+           "boot/grub/fonts/unicode.pf2": meta("file"), "boot/grub/locale": meta("dir"), "boot/grub/locale/de.mo": meta("file"),
+           "boot/grub/themes": meta("dir"), "boot/grub/themes/mine": meta("dir"), "boot/grub/themes/mine/theme.txt": meta("file"),
+           "boot/grub/grub.cfg": meta("file"), "boot/grub/grubenv": meta("file"), "boot/grub/user.cfg": meta("file", mode=0o600),
+           "boot/grub/custom.cfg": meta("file"), **GRUB_EFI, "boot/grub/x86_64-efi/normal.mod": meta("file"), "boot/grub/x86_64-efi/old.mod": meta("file"),
+           "boot/efi": meta("dir"), "boot/efi/EFI": meta("dir"), DEB_ID: meta("dir"), "boot/efi/EFI/BOOT": meta("dir"), "boot/efi/EFI/Microsoft": meta("dir"),
+           **{f"{DEB_ID}/{f}": meta("file", sha256=f"old {f}") for f in ("shimx64.efi", "grubx64.efi", "mmx64.efi", "BOOTX64.CSV", "grub.cfg")},
+           "boot/efi/EFI/BOOT/BOOTX64.EFI": meta("file", sha256="old shimx64.efi"), "boot/efi/EFI/Microsoft/bootmgfw.efi": meta("file"),
+           **{p: meta("file", sha256="cd") for p in ("usr/lib/grub/x86_64-efi/normal.mod", "usr/lib/grub/x86_64-efi/new.mod", "usr/share/grub/unicode.pf2",
+                                                     "usr/share/locale/de/LC_MESSAGES/grub.mo")},
+           **{f"usr/lib/{p}": meta("file", sha256=h) for p, h in {
+               "shim/shimx64.efi.signed": "shim", "shim/shimx64.efi": "shim, unsigned", "shim/mmx64.efi.signed": "mm", "shim/mmx64.efi": "mm, unsigned",
+               "shim/fbx64.efi.signed": "fb", "shim/BOOTX64.CSV": "csv", "grub/x86_64-efi-signed/grubx64.efi.signed": "grub",
+               "grub/x86_64-efi-signed/gcdx64.efi.signed": "gcd", "grub/x86_64-efi/monolithic/grubx64.efi": "grub, unsigned"}.items()}}
+    FB = "boot/efi/EFI/BOOT/BOOTX64.EFI"
+    # What load's grub-install then leaves of the loaders, and its core.efi.
+    LOADERS = {f"{DEB_ID}/shimx64.efi": "shim", f"{DEB_ID}/grubx64.efi": "grub", f"{DEB_ID}/mmx64.efi": "mm", f"{DEB_ID}/BOOTX64.CSV": "csv", FB: "shim"}
+    CORED = {CORE: {"sha256": "core", "mtime": 2}}
+
+    def judge(self, before, changes, *args, add=(), gone=()):
+        """The judgment of BEFORE's restore with CHANGES ({path: fields}),
+        the files ADD ({path: record}) and without GONE."""
+        after = copy.deepcopy(before)
+        for p, kw in changes.items():
+            after[p].update(kw)
+        after.update(add)
+        for p in gone:
+            del after[p]
+        return FsReformat.judge(self, before, after, *args)
+
+    def excused(self, *args, **kw):
+        rc, out = self.judge(*args, **kw)
+        self.assertEqual(rc, 0, out)
+        self.assertNotIn("DIFF", out)
+        return out
+
+    def counts(self, want, *args, **kw):
+        rc, out = self.judge(*args, **kw)
+        self.assertEqual(rc, 1, out)
+        for w in [want] if isinstance(want, str) else want:
+            self.assertIn(f"DIFF {w}", out)
+
+    def test_what_the_tools_write_is_excused(self):
+        new = {"sha256": "cd", "mtime": 2}
+        out = self.excused(self.SRC, {
+            **{p: new for p in ("boot/grub/grub.cfg", "boot/grub/fonts/unicode.pf2", "boot/grub/locale/de.mo", "boot/grub/x86_64-efi/normal.mod", f"{DEB_ID}/grub.cfg")},
+            **{p: {"sha256": h, "mtime": 2} for p, h in self.LOADERS.items()}, **self.CORED,
+            **{p: {"mtime": 2} for p in ("boot/grub", "boot/grub/fonts", "boot/grub/locale", "boot/grub/x86_64-efi", "boot/grub/grubenv",
+                                         "boot/efi/EFI", DEB_ID, "boot/efi/EFI/BOOT")}},
+            add={"boot/grub/x86_64-efi/new.mod": meta("file", sha256="cd"), "boot/efi/EFI/BOOT/mmx64.efi": meta("file", sha256="mm"),
+                 "boot/efi/EFI/BOOT/fbx64.efi": meta("file", sha256="fb"), "boot/efi/EFI/BOOT/grubx64.efi": meta("file", sha256="grub")},
+            gone=["boot/grub/x86_64-efi/old.mod"])
+        self.assertIn("rewrite /boot/grub", out)
+        self.assertIn(ESP_GRUB, out)
+
+    def test_what_they_dont_write_in_boot_grub_counts(self):
+        """The password file, custom.cfg, another theme, grubenv's bytes."""
+        for p in ("boot/grub/user.cfg", "boot/grub/custom.cfg", "boot/grub/themes/mine/theme.txt"):
+            self.counts(f"missing: 1: {p}", self.SRC, {}, gone=[p])
+            self.counts([f"content: 1: {p}", f"mtime: 1: {p}"], self.SRC, {p: {"sha256": "cd", "mtime": 2}})
+        self.counts("content: 1: boot/grub/grubenv", self.SRC, {"boot/grub/grubenv": {"sha256": "cd"}})
+        self.counts("extra: 1: boot/grub/x", self.SRC, {}, add={"boot/grub/x": meta("file")})
+        for p in ("boot/grub/grub.cfg", "boot/grub/grubenv", CORE, "boot/grub/fonts/unicode.pf2"):
+            self.counts(f"missing: 1: {p}", self.SRC, {}, gone=[p])
+
+    def test_a_module_must_be_its_packages(self):
+        for p in ("boot/grub/x86_64-efi/normal.mod", "boot/grub/locale/de.mo", "boot/grub/fonts/unicode.pf2"):
+            self.counts(f"content: 1: {p}", self.SRC, {p: {"sha256": "ff"}})
+        self.counts("missing: 1: boot/grub/x86_64-efi/normal.mod", self.SRC, {}, gone=["boot/grub/x86_64-efi/normal.mod"])
+        self.counts("missing: 1: boot/grub/locale/de.mo", self.SRC, {}, gone=["boot/grub/locale/de.mo"])
+        self.counts("extra: 1: boot/grub/x86_64-efi/x.mod", self.SRC, {}, add={"boot/grub/x86_64-efi/x.mod": meta("file")})
+        # No GRUB package in the restored tree says nothing of a lost module.
+        bare = {p: e for p, e in self.SRC.items() if not p.startswith("usr/lib/grub/")}
+        self.counts("missing: 1: boot/grub/x86_64-efi/old.mod", bare, {}, gone=["boot/grub/x86_64-efi/old.mod"])
+
+    def test_mode_and_owner_of_what_they_write_count(self):
+        for p in ("boot/grub/grub.cfg", f"{DEB_ID}/shimx64.efi", "boot/grub/x86_64-efi/normal.mod"):
+            self.counts([f"mode: 1: {p}", f"owner: 1: {p}"], self.SRC, {p: {"sha256": "cd", "mode": 0o666, "uid": 1000}})
+        for kw in ({"mode": 0o666}, {"uid": 1000}):
+            self.counts("extra: 1: boot/grub/x86_64-efi/new.mod", self.SRC, {}, add={"boot/grub/x86_64-efi/new.mod": meta("file", sha256="cd", **kw)})
+
+    def test_the_esps_loaders_must_be_the_packages(self):
+        """An altered shim, GRUB or fallback, and what is no loader of this system's."""
+        for p in (f"{DEB_ID}/shimx64.efi", f"{DEB_ID}/grubx64.efi", f"{DEB_ID}/BOOTX64.CSV", "boot/efi/EFI/BOOT/BOOTX64.EFI", "boot/efi/EFI/Microsoft/bootmgfw.efi"):
+            self.counts(f"content: 1: {p}", self.SRC, {p: {"sha256": "ff"}})
+        self.counts("mtime: 1: boot/efi/EFI/Microsoft/bootmgfw.efi", self.SRC, {"boot/efi/EFI/Microsoft/bootmgfw.efi": {"mtime": 2}})
+        self.counts("extra: 1: boot/efi/EFI/other", self.SRC, {}, add={"boot/efi/EFI/other": meta("dir")})
+        self.counts(f"missing: 1: {DEB_ID}/shimx64.efi", self.SRC, {}, gone=[f"{DEB_ID}/shimx64.efi"])
+
+    def test_each_loader_has_the_bytes_its_name_says(self):
+        """Another packaged EFI binary's under its name counts: GRUB's
+        unsigned core.efi for the signed grubx64.efi above all, which boots
+        without Secure Boot only."""
+        every = {"shim", "shim, unsigned", "mm", "mm, unsigned", "fb", "csv", "grub", "grub, unsigned", "gcd", "core"}
+        for h in sorted(every):
+            wrong = sorted(p for p, right in self.LOADERS.items() if h != right)
+            with self.subTest(h=h):
+                self.counts(f"content: {len(wrong)}: {', '.join(wrong)}", self.SRC, {**self.CORED, **{p: {"sha256": h, "mtime": 2} for p in self.LOADERS}})
+        for f, right in (("fbx64.efi", "fb"), ("mmx64.efi", "mm"), ("grubx64.efi", "grub")):
+            p = f"boot/efi/EFI/BOOT/{f}"
+            for h in ("core", "shim"):
+                self.counts(f"extra: 1: {p}", self.SRC, self.CORED, add={p: meta("file", sha256=h)})
+            self.excused(self.SRC, self.CORED, add={p: meta("file", sha256=right)})
+        new = {p: e for p, e in self.SRC.items() if p != self.FB}
+        self.counts(f"extra: 1: {self.FB}", new, self.CORED, add={self.FB: meta("file", sha256="grub")})
+        self.excused(new, self.CORED, add={self.FB: meta("file", sha256="shim")})
+
+    def test_ubuntus_names(self):
+        """Its shim is one of update-alternatives' files, its MokManager has no other name."""
+        src = {**self.SRC, "usr/lib/shim/shimx64.efi.signed": meta("symlink", target="/etc/alternatives/shimx64.efi.signed"),
+               "usr/lib/shim/shimx64.efi.signed.latest": meta("file", sha256="shim"), "usr/lib/shim/shimx64.efi.signed.previous": meta("file", sha256="old")}
+        del src["usr/lib/shim/mmx64.efi.signed"]
+        new = {**self.CORED, **{p: {"sha256": h, "mtime": 2} for p, h in self.LOADERS.items()}, f"{DEB_ID}/mmx64.efi": {"sha256": "mm, unsigned"}}
+        self.excused(src, new)
+        self.counts(f"content: 1: {DEB_ID}/shimx64.efi", src, {**new, f"{DEB_ID}/shimx64.efi": {"sha256": "shim, unsigned"}})
+        # Its grub-install writes the CSV itself, with GRUB_DISTRIBUTOR's
+        # present name: not its package's bytes.
+        def csv(name, shim="shimx64.efi"):
+            text = f"{shim},{name},,This is the boot entry for {name}\n".encode("utf-16-le")
+            return {"sha256": hashlib.sha256(text).hexdigest(), "size": len(text), "mtime": 2}
+        self.assertEqual((csv("Ubuntu")["sha256"][:10], csv("elementary OS 8")["sha256"][:10]), ("01c3fe5a77", "50eb27762f"))   # (the guests' own)
+        p = f"{DEB_ID}/BOOTX64.CSV"
+        for name in ("Ubuntu", "elementary OS 8.1", "KDE neon User Edition", "\u00dcbuntu", "U"):
+            self.excused(src, {**new, p: csv(name)})
+            self.counts(f"content: 1: {p}", self.SRC, {**self.CORED, p: csv(name)})   # (Debian's is its package's)
+        # Not such a text: another architecture's shim in it, no name, cut
+        # short, a loader's bytes.  Its mode counts as ever.
+        for bad in (csv("Ubuntu", "shimaa64.efi"), csv(""), {**csv("Ubuntu"), "size": 57}, {"sha256": "mm, unsigned"}, {"sha256": "ff", "size": 0},
+                    {"sha256": "ff", "size": 856064}):
+            self.counts(f"content: 1: {p}", src, {**new, p: bad})
+        self.counts(f"mode: 1: {p}", src, {**new, p: {**csv("Ubuntu"), "mode": 0o666}})
+        self.excused({q: e for q, e in src.items() if q != p}, {q: kw for q, kw in new.items() if q != p}, add={p: meta("file", **csv("Ubuntu"))})
+        arm = {q.replace("x64", "aa64").replace("X64", "AA64").replace("x86_64", "arm64"): e for q, e in src.items()}
+        self.excused(arm, {f"{DEB_ID}/BOOTAA64.CSV": csv("Ubuntu", "shimaa64.efi")})
+        self.counts(f"content: 1: {DEB_ID}/BOOTAA64.CSV", arm, {f"{DEB_ID}/BOOTAA64.CSV": csv("Ubuntu")})
+
+    def test_grub_at_the_fallback_path_beside_a_shim(self):
+        """Linux Lite's and Sparky's installer copies the signed GRUB there,
+        and load renews the copy; a shim there on the source stays one."""
+        src = {**self.SRC, self.FB: meta("file", sha256="old"), f"{DEB_ID}/grubx64.efi": meta("file", sha256="old")}
+        new = {**self.CORED, f"{DEB_ID}/grubx64.efi": {"sha256": "grub", "mtime": 2}}
+        self.excused(src, {**new, self.FB: {"sha256": "grub", "mtime": 2}})
+        self.counts(f"content: 1: {self.FB}", src, {**new, self.FB: {"sha256": "core", "mtime": 2}})
+        self.counts(f"content: 1: {self.FB}", {**src, self.FB: self.SRC[self.FB]}, {**new, self.FB: {"sha256": "grub", "mtime": 2}})
+
+    def test_grub_with_no_signed_package(self):
+        """Kali: shim's packages, and no signed GRUB, so grub-install writes
+        core.efi, beside an old shim and at the fallback path too."""
+        src = {p: e for p, e in self.SRC.items() if "x86_64-efi-signed" not in p}
+        self.excused(src, {**self.CORED, f"{DEB_ID}/grubx64.efi": {"sha256": "core"}, self.FB: {"sha256": "core"}})
+        for h in ("grub, unsigned", "shim"):
+            self.counts(f"content: 1: {DEB_ID}/grubx64.efi", src, {**self.CORED, f"{DEB_ID}/grubx64.efi": {"sha256": h}})
+        # A signed GRUB and no signed shim: the signed GRUB at both.
+        src = {p: e for p, e in self.SRC.items() if p != "usr/lib/shim/shimx64.efi.signed"}
+        self.excused(src, {**self.CORED, f"{DEB_ID}/grubx64.efi": {"sha256": "grub"}, self.FB: {"sha256": "grub"}})
+        self.counts(f"content: 1: {self.FB}", src, {**self.CORED, self.FB: {"sha256": "core"}})
+
+    def test_an_esp_no_tool_writes_is_the_sources(self):
+        """/boot/grub2 through shim (Fedora: load keeps the ESP); a second ESP; a BIOS source's."""
+        fedora = {**{p: e for p, e in self.SRC.items() if not p.startswith("boot/grub")}, "boot/grub2": meta("dir"), "boot/grub2/grub.cfg": meta("file")}
+        bios = {p: e for p, e in self.SRC.items() if not p.startswith("boot/grub/x86_64-efi")}
+        both = {**self.SRC, "boot/efi2/EFI/debian/shimx64.efi": meta("file")}
+        for src, p in ((fedora, f"{DEB_ID}/shimx64.efi"), (bios, f"{DEB_ID}/shimx64.efi"), (both, "boot/efi2/EFI/debian/shimx64.efi")):
+            self.counts([f"content: 1: {p}", f"mtime: 1: {p}"], src, {p: {"sha256": "cd", "mtime": 2}})
+
+    def test_labels_in_boot(self):
+        """setfiles gives the policy's label: never none, or unlabeled_t."""
+        stale = label("system_u:object_r:modules_object_t:s0")
+        src = {p: dict(e, xattrs=self.LABEL) if p.startswith("boot") and not p.startswith("boot/efi/") else e for p, e in self.SRC.items()}
+        src["boot/vmlinuz-6.1"] = meta("file", xattrs=stale)
+        self.excused(src, {"boot/vmlinuz-6.1": {"xattrs": self.LABEL}})
+        for p in ("boot/vmlinuz-6.1", "boot/grub/grub.cfg"):
+            for bad in ({}, self.NONE, label("system_u:object_r:tmp_t:s0")):
+                self.counts(f"selinux: 1: {p}", src, {p: {"xattrs": bad}})
+        self.excused(src, {}, add={"boot/grub/x86_64-efi/new.mod": meta("file", sha256="cd", xattrs=self.LABEL)})
+        for bad in ({}, self.NONE):
+            self.counts("extra: 1: boot/grub/x86_64-efi/new.mod", src, {}, add={"boot/grub/x86_64-efi/new.mod": meta("file", sha256="cd", xattrs=bad)})
+
+    def test_grub_btrfs_cfg_needs_its_script(self):
+        cfg, script = "boot/grub/grub-btrfs.cfg", "etc/grub.d/41_snapshots-btrfs"
+        src = {**self.SRC, cfg: meta("file")}
+        self.counts(f"missing: 1: {cfg}", src, {}, gone=[cfg])
+        src[script] = meta("file")
+        self.excused(src, {}, gone=[cfg])
+        self.excused(src, {cfg: {"sha256": "cd", "mtime": 2}})
+
+    def test_another_systems_grub_on_the_esp(self):
+        """Two bootloader-ids: the one whose GRUB is this system's package's is this system's."""
+        src = {**self.SRC, f"{DEB_ID}/grubx64.efi": meta("file", sha256="grub"), "boot/efi/EFI/mint/grubx64.efi": meta("file", sha256="aa")}
+        self.excused(src, {f"{DEB_ID}/grubx64.efi": {"mtime": 2}})
+        self.counts(["content: 1: boot/efi/EFI/mint/grubx64.efi", "mtime: 1: boot/efi/EFI/mint/grubx64.efi"],
+                    src, {"boot/efi/EFI/mint/grubx64.efi": {"sha256": "grub", "mtime": 2}})
+
+    def test_grub_at_the_removable_path_only(self):
+        """Peppermint: shim, GRUB and MokManager are in EFI/BOOT alone."""
+        src = {re.sub("EFI/debian(/shimx64.efi)?", lambda m: "EFI/BOOT/BOOTX64.EFI" if m.group(1) else "EFI/BOOT", p): e for p, e in self.SRC.items()}
+        self.excused(src, {f"boot/efi/EFI/BOOT/{f}": {"mtime": 2} for f in ("BOOTX64.EFI", "grubx64.efi", "mmx64.efi", "BOOTX64.CSV", "grub.cfg")})
+        self.counts("content: 1: boot/efi/EFI/BOOT/BOOTX64.EFI", src, {"boot/efi/EFI/BOOT/BOOTX64.EFI": {"sha256": "ff"}})
+
+    def test_arm64s_names(self):
+        src = {p.replace("x64", "aa64").replace("X64", "AA64").replace("x86_64", "arm64"): e for p, e in self.SRC.items()}
+        self.excused(src, {**{p.replace("x64", "aa64").replace("X64", "AA64"): {"sha256": h, "mtime": 2} for p, h in self.LOADERS.items()},
+                           "boot/grub/arm64-efi/normal.mod": {"sha256": "cd"}})
+        for p, h in ((f"{DEB_ID}/shimaa64.efi", "ff"), (f"{DEB_ID}/grubaa64.efi", "core"), ("boot/efi/EFI/BOOT/BOOTAA64.EFI", "grub")):
+            self.counts(f"content: 1: {p}", src, {"boot/grub/arm64-efi/core.efi": {"sha256": "core"}, p: {"sha256": h}})
+
+    def test_opensuses_and_the_stores_packages(self):
+        """openSUSE's GRUB files are in usr/share/grub2, NixOS's in the store."""
+        for grub, pkg in (("grub2", "usr/share/grub2/i386-pc"), ("grub", "nix/store/h-grub-2.12/lib/grub/i386-pc")):
+            src = {f"boot/{grub}": meta("dir"), f"boot/{grub}/i386-pc": meta("dir"), f"boot/{grub}/i386-pc/normal.mod": meta("file"),
+                   f"{pkg}/normal.mod": meta("file", sha256="cd")}
+            self.excused(src, {f"boot/{grub}/i386-pc/normal.mod": {"sha256": "cd", "mtime": 2}})
+            self.counts(f"content: 1: boot/{grub}/i386-pc/normal.mod", src, {f"boot/{grub}/i386-pc/normal.mod": {"sha256": "ff"}})
+
+    def test_bootctls_files(self):
+        src = {p: e for p, e in FsEspAtBoot.SRC.items()}
+        sd = "boot/EFI/systemd/systemd-bootx64.efi"
+        self.excused(src, {sd: {"sha256": "cd", "mtime": 2}, "boot/loader/random-seed": {"sha256": "ff"}}, add={"boot/loader/keys": meta("dir")})
+        self.counts(f"content: 1: {sd}", src, {sd: {"sha256": "ff"}})
+        # The signed one alone, where the package has it; GRUB's and shim's are no copy of it.
+        pkg, fb = "usr/lib/systemd/boot/efi/systemd-bootx64.efi.signed", "boot/EFI/BOOT/BOOTX64.EFI"
+        two = {**src, pkg: meta("file", sha256="signed"), "usr/lib/shim/shimx64.efi.signed": meta("file", sha256="shim"), CORE: meta("file", sha256="core")}
+        self.excused(two, {sd: {"sha256": "signed"}, fb: {"sha256": "signed"}})
+        for h in ("cd", "shim", "core"):
+            self.counts(f"content: 2: {fb}, {sd}", two, {sd: {"sha256": h}, fb: {"sha256": h}})
+        # Through shim load installs none.
+        self.counts(f"content: 1: {sd}", {**src, "boot/EFI/systemd/shim.efi": meta("file")}, {sd: {"sha256": "cd"}})
+
+    def test_pops_kernels_on_the_esp(self):
+        esp = "boot/efi/EFI/Pop_OS-1"
+        src = {"boot/vmlinuz-6.1": meta("file", sha256="k"), "boot/initrd.img-6.1": meta("file", sha256="i"), esp: meta("dir"),
+               f"{esp}/vmlinuz.efi": meta("file"), f"{esp}/initrd.img": meta("file"), f"{esp}/cmdline": meta("file")}
+        self.excused(src, {f"{esp}/vmlinuz.efi": {"sha256": "k"}, f"{esp}/initrd.img": {"sha256": "i"}, f"{esp}/cmdline": {"mtime": 2}})
+        self.counts(f"content: 1: {esp}/vmlinuz.efi", src, {f"{esp}/vmlinuz.efi": {"sha256": "x"}})
+
+    def test_reformat_changes_grubenv_and_the_stub(self):
+        """load names the new filesystem in them (rewrite.rs)."""
+        fedora = {"boot/grub2/grubenv": meta("file"), "boot/efi/EFI/fedora/grub.cfg": meta("file"), "boot/efi/EFI/fedora/shimx64.efi": meta("file")}
+        two = {"boot/grub2/grubenv": {"sha256": "cd"}, "boot/efi/EFI/fedora/grub.cfg": {"sha256": "cd", "mtime": 2}}
+        self.excused(fedora, two, "--reformat", "/=ext4")
+        self.counts("content: 2: boot/efi/EFI/fedora/grub.cfg, boot/grub2/grubenv", fedora, two)
+        self.counts("content: 1: boot/efi/EFI/fedora/shimx64.efi", fedora, {"boot/efi/EFI/fedora/shimx64.efi": {"sha256": "cd"}}, "--reformat", "/=ext4")
+
+    def test_a_store_systems_loader(self):
+        """Guix's GRUB on the ESP is the source's, but in a BackShot2 case
+        (--drifted), where load sets the partition number in its prefix and
+        may copy it to the fallback path."""
+        g, fb = "boot/efi/EFI/Guix/grubx64.efi", "boot/efi/EFI/BOOT/BOOTX64.EFI"
+        src = {"gnu/store": meta("dir"), "boot/grub/x86_64-efi": meta("dir"), "boot/efi/EFI": meta("dir"), "boot/efi/EFI/Guix": meta("dir"), g: meta("file")}
+        copied = {"boot/efi/EFI/BOOT": meta("dir"), fb: meta("file", sha256="cd")}
+        self.counts([f"content: 1: {g}", "extra: 2: boot/efi/EFI/BOOT"], src, {g: {"sha256": "cd"}}, add=copied)
+        self.excused(src, {g: {"sha256": "cd"}, "boot/efi/EFI": {"mtime": 2}}, "--drifted", add=copied)
+        self.counts(f"content: 1: {g}", src, {g: {"sha256": "cd", "size": 9}}, "--drifted")
+        self.counts(f"extra: 1: {fb}", src, {g: {"sha256": "cd"}}, "--drifted", add={**copied, fb: meta("file", sha256="ff")})
 
 
 class FsReformat(unittest.TestCase):
@@ -6096,8 +6376,8 @@ class ZfsBootMenu(unittest.TestCase):
         self.assertEqual(rc, 1, out)
         self.assertIn("DIFF content: 1: boot/efi/EFI/ZBM/VMLINUZ.EFI", out)
         # Elsewhere the ESP rule stands (a GRUB source's EFI/ files).
-        src = {"boot/efi/EFI": meta("dir"), "boot/efi/EFI/void": meta("dir"), "boot/efi/EFI/void/grubx64.efi": meta("file")}
-        rc, out = self.fs(src, dict(src, **{"boot/efi/EFI/void/grubx64.efi": meta("file", sha256="cd")}))
+        src = {"boot/efi/EFI": meta("dir"), "boot/efi/EFI/void": meta("dir"), "boot/efi/EFI/void/grubx64.efi": meta("file"), **GRUB_EFI}
+        rc, out = self.fs(src, dict(src, **{"boot/efi/EFI/void/grubx64.efi": meta("file", sha256="cd"), CORE: meta("file", sha256="cd")}))
         self.assertEqual(rc, 0, out)
         self.assertNotIn("ZFSBootMenu", out)
 
@@ -7587,7 +7867,7 @@ sshk() { shift; echo "ssh $*" >> "$R/calls"; [[ $1 != STATE ]] || cat "$R/state-
 vm_reboot() { echo "reboot ${2:-}" >> "$R/calls"; [[ -z ${NO_BOOT:-} ]] || return 1
     [[ -n ${IGNORE_OTHER:-} ]] || { if grep -q A "$R/booted"; then echo B; else echo A; fi > "$R/b"; mv "$R/b" "$R/booted"; }; }
 bootstate() { echo running; }
-eval "$(sed -n '/^steamos_is() {/p; /^steamos_state() {/p; /^bootstate_same() {/,/^}$/p' "$HERE/ht1.sh")"
+eval "$(sed -n '/^bootstate_known() {/,/^}$/p; /^steamos_is() {/p; /^steamos_state() {/p; /^bootstate_same() {/,/^}$/p' "$HERE/ht1.sh")"
 eval "$(for f in reboot_other source judge_boot bootstate verify; do sed -n "/^steamos_$f() {/,/^}$/p" "$HERE/ht1.sh"; done)"
 "$3"; echo "rc $? fails $fails" >> "$R/report.txt"
 '''

@@ -36,7 +36,9 @@ REPO = os.path.dirname(os.path.dirname(os.path.dirname(HERE)))
 STIC = [g for g in world.stic_guests() if not g.endswith("-arm64")]
 N_STIC = len(STIC)
 N_STIC_LINUX = sum(1 for g in STIC if g not in world.STIC_OS)
-N_HOLT = 134    # 116 sources, their 11 variant cells and the 7 +reformat-TYPE cells
+N_RESCUE = 7    # the +rescue cells, one per platform
+N_JSON = 2      # the +json cells: a source with key files on Linux and on FreeBSD
+N_HOLT = 134 + N_RESCUE + N_JSON    # 116 sources, their 11 variant cells, the 7 +reformat-TYPE cells and those
 
 
 def by(p):
@@ -52,7 +54,7 @@ class WorldCase(unittest.TestCase):
     @classmethod
     def setUpClass(cls):
         cls.tmp = tempfile.mkdtemp(prefix="t2p2-plan-")
-        cls.w = world.World(cls.tmp)
+        cls.w = world.World(cls.tmp, like=world.made())
         cls.base = cls.w.head()
         cls.p_stic = cls.w.plan("SticTest2 rel4 plan")
         cls.r_stic = cls.w.seed(cls.p_stic, age={"stic:freebsd15": 48, "stic:freebsd15-geli": 24,
@@ -305,7 +307,8 @@ class Scenarios(WorldCase):
         p = self.w.plan("SticTest2 rel4 plan", self.r_stic, facts=f)
         self.assertEqual(st(p, "stic:debian13"), ("due", "changed:guest"))
         p = self.w.plan("HoltTest2 plan", self.r_holt, facts=f)
-        self.assertEqual({c.cell for c in p.due()}, {"holt:debian13", "holt:debian13+oneshot", "holt:debian13+reformat-ext4"})
+        self.assertEqual({c.cell for c in p.due()}, {"holt:debian13", "holt:debian13+oneshot", "holt:debian13+reformat-ext4",
+                                                     "holt:debian13+rescue"})
         self.assertTrue(all(c.rule == "holt:guest-update" for c in p.due()))
 
     def test_gate_unchanged_and_changed(self):
@@ -322,7 +325,7 @@ class Scenarios(WorldCase):
             + self.base[:7]
             + "".join(f"\nnot runnable: gate:loop:linux@{h}, gate:loop:sparse@{h} ({h} is not in --hosts)"
                       for h in off[:3])
-            + "\nsweep: SweepTest2 never ran, due now")
+            + f"\n{p.header['fresh']}\nsweep: SweepTest2 never ran, due now")
         self.w.edit("testvm/test2/gate/loop.sh", "# changed\n")
         p = self.w.plan("GateTest2 plan", self.r_gate)
         self.assertEqual({c.cell for c in p.due()},
@@ -398,7 +401,7 @@ class Holt(WorldCase):
     def test_code_no_plan_shows_all_87(self):
         self.w.edit("holt/src/load/exec.rs", "// runs the plan, changed\n", commit=True)
         p = self.w.plan("HoltTest2 plan", self.r_holt)
-        self.assertEqual(sum(1 for c in p.cells if c.rule == "holt:code"), N_HOLT - 11)
+        self.assertEqual(sum(1 for c in p.cells if c.rule == "holt:code"), N_HOLT - 11 - N_RESCUE - N_JSON)
         self.assertEqual(st(p, "holt:debian13+oneshot")[0] in ("soft-stale", "due"), True)
         self.assertNotEqual(st(p, "holt:debian13+oneshot")[1], "holt:variants")
         # the variants of a guest whose golden plan changed in partition, assemble or close run
@@ -414,7 +417,7 @@ class Holt(WorldCase):
     def test_commands_rs_with_and_without_the_gate_row(self):
         self.w.edit("holt/src/load/commands.rs", "// prints the plan, changed\n", commit=True)
         p = self.w.plan("HoltTest2 plan", self.r_holt + self.r_gate)
-        self.assertEqual(sum(1 for c in p.cells if c.rule == "holt:code"), N_HOLT - 11)
+        self.assertEqual(sum(1 for c in p.cells if c.rule == "holt:code"), N_HOLT - 11 - N_RESCUE - N_JSON)
         self.assertIn("plan diff not known", "; ".join(p.cell("holt:arch").reasons))
         g = self.w.plan("GateTest2 plan", self.r_gate)
         gh = self.w.row(g.cell("gate:holt"), "chopin", plan_=g, extra={"plan_diff": {
@@ -422,12 +425,12 @@ class Holt(WorldCase):
             "differ": {"mint22": {"stages": ["partition"], "lines_changed": 2},
                        "arch": {"stages": ["format"], "lines_changed": 1}}}})
         p = self.w.plan("HoltTest2 plan", self.r_holt + self.r_gate + [gh])
-        due = {c.cell: c.rule for c in p.due()}
+        due = {c.cell: c.rule for c in p.due() if c.rule != "holt:pair"}    # (every +rescue cell's: test_plan_rescue.py)
         self.assertEqual(due, {"holt:mint22": "holt:plan-diff", "holt:arch": "holt:plan-diff",
                                "holt:mint22+bigger": "holt:variants", "holt:mint22+oneshot": "holt:variants",
                                "holt:debian13-stack+degraded": "holt:variants",
                                "holt:ubuntu26-raid+degraded": "holt:variants"})
-        self.assertEqual(by(p)[("carried", "carry:plan-diff")], N_HOLT - 6)
+        self.assertEqual(by(p)[("carried", "carry:plan-diff")], N_HOLT - 6 - N_RESCUE)
 
     def test_rustic_only_change_panel_and_carried(self):
         f = self.w.facts(rustic_tag="bko2")
@@ -435,7 +438,7 @@ class Holt(WorldCase):
         self.assertEqual({c.cell for c in p.due()},
                          {f"holt:{g}" for g in ("omarchy", "nixos2605", "freebsd15", "netbsd11", "openbsd8",
                                                 "dragonfly6", "omnios60", "haiku6")})
-        self.assertEqual(by(p)[("carried", "carry:rustic-panel")], N_HOLT - 8)
+        self.assertEqual(by(p)[("carried", "carry:rustic-panel")], N_HOLT - 8 - N_RESCUE)     # (the image's own rustic-bko)
 
     def test_rescuer_panel_and_soft_stale(self):
         f = self.w.facts(rescuer="r2")
@@ -458,15 +461,17 @@ class Holt(WorldCase):
         p = self.w.plan("HoltTest2 plan", rows)
         self.assertEqual({c.cell for c in p.due()},
                          {"holt:debian13", "holt:debian13-zfs", "holt:debian13-stack", "holt:debian13-stack+bigger",
-                          "holt:debian13+oneshot", "holt:debian13-stack+degraded", "holt:debian13+reformat-ext4",
-                          "holt:debian13-hostile", "holt:debian13-4kn"})
+                          "holt:debian13+oneshot", "holt:debian13-stack+degraded", "holt:debian13+reformat-ext4", "holt:debian13+rescue",
+                          "holt:debian13-stack+json", "holt:debian13-hostile", "holt:debian13-4kn"})
         self.assertTrue(all(c.rule == "holt:new" for c in p.due()))
 
     def test_harness_change_selects_that_kind(self):
         self.w.edit("testvm/holttest1d/ht1-bsd.sh", "# changed\n")
         p = self.w.plan("HoltTest2 plan", self.r_holt)
         due = {c.cell for c in p.due() if c.rule == "holt:harness"}
-        self.assertEqual(due, {f"holt:{g}" for g in world.BSD_PLAT if g not in world.GUEST_ONLY})
+        var = json.loads(self.w.read("testvm/test2/classes.json"))["holt"]["variants"]
+        own = {f"holt:{g}+{v}" for v in ("rescue", "json") for g in var[v]} - {"holt:debian13+rescue", "holt:debian13-stack+json"}
+        self.assertEqual(due, {f"holt:{g}" for g in world.BSD_PLAT if g not in world.GUEST_ONLY} | own)
 
     def test_pins_and_uefi_rescuer(self):
         # F11 (docs/design/img-speed.md): no pins; a one-time rescuer prep places by its file
@@ -550,9 +555,10 @@ class Classes(WorldCase):
             ctx = w.ctx(self.r_stic, fa)
             wd = w.word("SticTest2 rel4", ctx)
             p = plan.make(wd, ctx)
-            self.assertEqual(len(p.by_status("carried")), N_STIC)
+            # (the canaries run at once, as they would after their rows)
+            self.assertEqual((len(p.by_status("carried")), [c.rule for c in p.due()]), (N_STIC - 9, [rule] * 9))
             rows = run.derived_rows(p, "t2s-20261109T0000-abcd", wd, ctx, {"cells": [], "stops": []}, self.r_stic)
-            self.assertEqual(len(rows), N_STIC)
+            self.assertEqual(len(rows), N_STIC - 9)
             now = w.plan("SticTest2 rel4 plan", self.r_stic + rows, facts=fa)
             self.assertEqual(sum(1 for c in now.due() if c.rule == rule), 9, rule)
 
@@ -577,11 +583,11 @@ class Classes(WorldCase):
             return [r for r in out if r["kind"] == "carried"], notes
 
         got, notes = derive(rows)
-        self.assertEqual(got, [])
-        self.assertTrue(any("the panel didn't pass (holt:omarchy)" in n for n in notes), notes)
+        self.assertEqual([r["cell"] for r in got if "holt:omarchy" in world.panel_of(p.cell(r["cell"]))], [])
+        self.assertTrue(any("the panel didn't pass (holt:omarchy: FAIL " in n for n in notes), notes)
         rows["holt:omarchy"] = w.row(om, next(iter(om.res)), plan_=p)
         got, _ = derive(rows)
-        self.assertEqual(len(got), N_HOLT - 8)
+        self.assertEqual(len(got), N_HOLT - 8 - N_RESCUE)
 
     def test_shared_helper_one_representative(self):
         self.w.edit("testvm/stictest1/freebsd15/extra.sh", "# shared, changed\n")
@@ -700,7 +706,7 @@ class Estimates(unittest.TestCase):
             self.assertAlmostEqual(tsv[f"holt:{renamed.get(g, g)}"]["gm"], round(r["sec"] / 60, 2), places=2)
         fam = collections.defaultdict(float)
         for c, e in tsv.items():
-            if not c.endswith("+img") and "+reformat-" not in c and c not in ("holt:endeavouros", "holt:endeavouros-grub", "holt:manjaro",
+            if not c.endswith(("+img", "+rescue", "+json")) and "+reformat-" not in c and c not in ("holt:endeavouros", "holt:endeavouros-grub", "holt:manjaro",
                                                    "holt:ubuntu26-luks", "holt:chimera", "holt:kinoite44",
                                                    "holt:chimera-uefi", "holt:chimera-zfs", "holt:gentoo", "holt:gentoo-systemd",
                                                    "holt:cachyos-zfs", "holt:anduinos2", "holt:neon24", "holt:garuda", "holt:biglinux", "holt:proxmox9", "holt:proxmox9-mirror",
@@ -721,9 +727,11 @@ class Estimates(unittest.TestCase):
         self.assertAlmostEqual(fam["holt"], 260.2, delta=0.5)     # test2.md: HoltTest2All ~247 gm
         # 116 sources and 11 variants (kubuntu2604's, pearos2611's, gentoo-btrfs's, deepin25's and rocky10-thinlvm's estimates until their first runs; kdelinux's from K7's HoltTest1 runs, tuxedo's from its tux1 run, ultramarine45's from its um1 run, steamos3's from its s7b, debian14's from its deb14a run, lubuntu2604's as kubuntu2604's until its lub1 wall is read, peppermint's as mx25's until pep1's is, sparky's from its spk1 run, gnomeos51's and gnomeos51-tpm's GN7's runs), and the five arm64 guests' (docs/design/arm64.md A6), and the 7
         # +reformat-TYPE cells' (rel11rf's HT_REFORMAT runs, 2026-11-21);
-        # slackware15's and slackware15-uefi's are estimates until their first runs (slackware.md S4)
-        self.assertEqual(sum(1 for c in tsv if c.startswith("holt:") and not c.endswith("+img")), 139)
-        self.assertEqual(sum(1 for c in tsv if c.startswith("gate:")), 13)
+        # slackware15's and slackware15-uefi's are estimates until their first runs (slackware.md S4);
+        # the +rescue cells' are HoltTest1's HT_VARIANT=rescue runs (2026-12-20 and 22), the +json ones' its
+        # HT_VARIANT=json runs (2026-11-24)
+        self.assertEqual(sum(1 for c in tsv if c.startswith("holt:") and not c.endswith("+img")), 139 + N_RESCUE + N_JSON)
+        self.assertEqual(sum(1 for c in tsv if c.startswith("gate:")), 17)
 
     def test_pack_and_gate_wall(self):
         jobs = [("a", 600, 20, None), ("b", 600, 20, None), ("c", 300, 2, None), ("d", 300, 2, ["h2"])]
@@ -745,7 +753,7 @@ class Performance(unittest.TestCase):
     @classmethod
     def setUpClass(cls):
         cls.tmp = tempfile.mkdtemp(prefix="t2p2-perf-")
-        cls.w = world.World(cls.tmp)
+        cls.w = world.World(cls.tmp, like=world.made())
 
     @classmethod
     def tearDownClass(cls):
@@ -832,13 +840,15 @@ class Performance(unittest.TestCase):
                     p = self.w.plan(word, rows)
                     self.assertEqual(p.totals.get("due", 0), 0, word)
             with mock.patch.object(carry.Git, "run", counted):
-                took = self.best_of(three, 3.0)
+                took = self.best_of(three, 4.0)
             # The scaling check, free of the Mac's load: git runs go with (plan, commit), two
             # each, not with rows (87 in all, 2026-11-19; one or two per row would be 185-370).
             self.assertLessEqual(calls[-1], 3 * 3 * len(commits), calls)
             # Most of the 1.55 s (2026-11-19) is those 87 git processes (1.8 s of CPU with them,
-            # 2026-12-05): the bound is about twice that, for gross slowdowns.
-            self.assertLess(took, 3.0, f"three nothing-due plans over 12 commits took {took:.2f} s of CPU (best of 3)")
+            # 2026-12-05): the bound is about twice that, for gross slowdowns.  At a load of 100-250
+            # the same work costs 2.6-2.8 s, and gate:rescue's look at the commit's rescue/, two git
+            # runs a plan, 0.1 s more: over 3 s in 3 runs of 5 (2026-12-23).
+            self.assertLess(took, 4.0, f"three nothing-due plans over 12 commits took {took:.2f} s of CPU (best of 3)")
         finally:
             self.w.reset(base)
 
@@ -914,6 +924,53 @@ class Guests(GuestCase):
         self.assertEqual(run.plan_exit(p, 0), 1)
         self.assertIn("to-class: guest:arch", p.render())
         self.assertIn("1 to-class", p.render())
+
+    # guest:arch's row, new log lines alone; beside a unit that failed before the update too; and a real FAIL's rerun:
+    # (its needs, its rule, what report.shown calls it).  Each waits to be classed (extra.to_class_only).
+    WAITING = (({"logs": "DIFF"}, None, "TO-CLASS"), ({"after:failed-units": "LIMIT-NEW", "logs": "DIFF"}, None, "FAIL"),
+               ({"after:failed-units": "LIMIT-NEW"}, None, "FAIL"), ({"logs": "DIFF"}, "rerun", "FAIL"))
+
+    def waiting(self, needs, rule, pc=None, host=None, age_h=1):
+        pc = pc or self.p_guest.cell("guest:arch")
+        return self.w.row(pc, host or sorted(pc.res)[0], verdict="FAIL", age_h=age_h, needs=needs, rule=rule, extra={"to_class_only": True, "try_ran": True})
+
+    def test_the_plan_calls_a_to_class_cell_what_the_reports_do(self):
+        """Only new log lines are TO-CLASS there (report.shown): the reason, and the plan.json that a batch's report reads, say
+        FAIL for the others.  The status is the same: none of them is due."""
+        for needs, rule, word in self.WAITING:
+            row = self.waiting(needs, rule)
+            p = self.plan(self.r_guest + [row])
+            c = p.cell("guest:arch")
+            self.assertEqual((c.status, c.rule, p.totals["due"], run.plan_exit(p, 0)), ("to-class", None, 0, 1), needs)
+            fail = "FAIL" if word == "FAIL" else None
+            why = f"{'FAIL, ' if fail else ''}to be classed: {row['id']} (t2 guest-lines {row['run']}, or a guest/limits.json entry)"
+            self.assertEqual(c.reasons[-1], why)
+            self.assertIn(f"to-class: guest:arch ({why[:60]}", p.render())
+            self.assertEqual((c.shown, c.to_json().get("shown"), "shown" in c.to_json()), (fail, fail, bool(fail)))
+            self.assertEqual(run.plan_from_json(json.loads(json.dumps(p.to_json())), p.word).cell("guest:arch").shown, fail)
+
+    def test_two_keys_to_class_are_told_as_the_worse_one(self):
+        f = self.w.facts(qemu={"chopin": "QEMU 10.0.3"})
+        pc = self.plan(facts=f).cell("guest:arch")
+        hosts = sorted(pc.keys)
+        self.assertEqual(len(set(pc.keys.values())), 2)
+        for lines, fault in (hosts, reversed(hosts)):
+            rows = [self.waiting(*self.WAITING[0][:2], pc=pc, host=lines), self.waiting(*self.WAITING[1][:2], pc=pc, host=fault)]
+            c = self.plan(rows, facts=f).cell("guest:arch")
+            self.assertEqual((c.status, c.shown), ("to-class", "FAIL"), (lines, fault))
+            self.assertIn(rows[1]["id"], c.reasons[-1])
+
+    def test_once_the_inputs_change_the_reason_says_what_the_reports_said(self):
+        """guest:oi2610 on 2026-12-14: new lines alone after its last PASS were planned as rule failed, "FAIL after its last PASS"."""
+        text = self.w.read("testvm/update/in-guest.sh").replace("say hello", "say hello there")
+        rows = [(self.waiting(needs, rule), word) for needs, rule, word in self.WAITING]
+        self.w.edit("testvm/update/in-guest.sh", text, commit=True)
+        for row, word in rows:
+            p = self.plan(self.r_guest + [row])
+            c = p.cell("guest:arch")
+            self.assertEqual((c.status, c.rule), ("due", "to-class" if word == "TO-CLASS" else "failed"), row["needs"])
+            self.assertEqual(c.reasons, [f"{word} after its last PASS at that key: {row['id']}; inputs changed since"])
+            self.assertIsNone(c.shown)
 
     def test_an_old_to_class_cell_is_due_at_seven_days(self):
         rows = self.aged("guest:arch", 8)
@@ -1168,6 +1225,15 @@ class ImgCase(WorldCase):
         return self.w.row(pc, h, inputs=inp, verdict=verdict, kind=kind, rule=rule, via=via, age_h=age_h, plan_=p,
                           committed=committed, dirty=dirty, klass=None)
 
+    def rescue_row(self, plat, im, holt=None, **kw):
+        """A row of PLAT's +rescue cell: it drove image IM's bko-rescue, with IM's own bko-holt (HOLT: that one)."""
+        cell = next(c.cell for c in self.p_holt.cells if c.cell.endswith("+rescue")
+                    and f"{plat}/bko-rescue" in next(iter(c.res.values())).inputs["bin"])
+        r = self.bin_row(cell, f"{plat}/bko-rescue", "sha256:" + im["bins"]["bko-rescue"], **kw)
+        r["inputs"]["bin"][f"{plat}/bko-holt"] = holt or \
+            "code:" + keys.holt_code(keys.GitSource(self.w.repo, im["holt_commit"], scope=("holt",)))
+        return r
+
     def good(self, plat="netbsd", guest=None, images=None, skip=()):
         """Rows that give every binary of PLAT's image a real PASS, less SKIP."""
         im = (images or self.w.images())[plat]
@@ -1175,9 +1241,9 @@ class ImgCase(WorldCase):
         g = guest or {"netbsd": "netbsd11", "illumos": "omnios60", "haiku": "haiku6"}.get(plat, "debian12")
         code = "code:" + keys.holt_code(keys.GitSource(self.w.repo, im["holt_commit"], scope=("holt",)))
         rows = [self.bin_row(f"stic:{g}", f"{os_}/{n}", "sha256:" + h) for n, h in im["bins"].items()
-                if n != "bko-holt" and n not in skip]
+                if n not in ("bko-holt", "bko-rescue") and n not in skip]
         rows.append(self.bin_row(f"holt:{g}", f"{plat}/bko-holt", code))
-        return rows
+        return rows + ([] if "bko-rescue" in skip else [self.rescue_row(plat, im)])
 
     def plan_img(self, rows=(), text="ImgTest2 netbsd plan", **kw):
         return self.w.plan(text, rows, **kw)
@@ -1190,7 +1256,7 @@ class ImgRefusal(ImgCase):
         self.assertEqual(by(p), {("not-runnable", None): 7})
         self.assertTrue(all(c.refused for c in p.cells))
         why = "; ".join(p.cell("img:netbsd").reasons)
-        for n in ("restic-bko", "rustic-bko", "bko-holt"):
+        for n in ("restic-bko", "rustic-bko", "bko-holt", "bko-rescue"):
             self.assertIn("netbsd/" + n, why)
         self.assertIn("t2 ", why)
         self.assertEqual(run.plan_exit(p, 0), 2)
@@ -1199,16 +1265,6 @@ class ImgRefusal(ImgCase):
         p = self.plan_img(self.good())
         self.assertEqual(st(p, "img:netbsd"), ("due", "fresh:names"))
         self.assertEqual({r["state"] for r in p.cell("img:netbsd").binaries.values()}, {"real"})
-
-    def test_an_image_carrying_bko_rescue_is_not_refused_for_it(self):
-        """rescue-tui.md RT9: no family writes rows for bko-rescue until RT13, so the image's
-        own checks vouch for it, not a PASS at its digest."""
-        im = self.w.images()
-        im["netbsd"]["bins"]["bko-rescue"] = "7" * 64
-        p = self.plan_img(self.good(images=im, skip=("bko-rescue",)), facts=self.w.facts(images=im))
-        pc = p.cell("img:netbsd")
-        self.assertEqual(pc.status, "due", pc.reasons)
-        self.assertNotIn("bko-rescue", pc.binaries)
 
     def test_bare_runs_its_due_image(self):
         p = self.plan_img(self.good(), text="ImgTest2 plan")
@@ -1334,7 +1390,7 @@ class ImgRefusal(ImgCase):
 
     def test_bko_holt_by_sha256_from_a_holt_bin_row(self):
         im = self.w.images()["netbsd"]
-        rows = [r for r in self.good() if not r["cell"].startswith("holt:")]
+        rows = [r for r in self.good() if r["cell"] != "holt:netbsd11"]
         rows.append(self.bin_row("holt:netbsd11", "netbsd/bko-holt", "sha256:" + im["bins"]["bko-holt"]))
         self.assertEqual(st(self.plan_img(rows), "img:netbsd")[0], "due")
 
@@ -1428,7 +1484,7 @@ class ImgRefusal(ImgCase):
         self.w.edit("holt/src/load/exec.rs", "// runs the plan, changed\n", commit=True)
         new = self.holt_code()
         self.assertNotEqual(new, self.holt_code(old))
-        rows = [r for r in self.good(images=im) if not r["cell"].startswith("holt:")]
+        rows = [r for r in self.good(images=im) if not r["cell"].startswith("holt:") or r["cell"].endswith("+rescue")]
         refresh = f"stick/img-refresh-holt.sh {self.w.head()} {new} netbsd and stick/img-lanes.sh netbsd to rebuild the image"
         ok = self.bin_row("holt:netbsd11", "netbsd/bko-holt", "code:" + new)
         c = self.plan_img(rows + [ok], facts=self.w.facts(images=im)).cell("img:netbsd")
@@ -1475,7 +1531,7 @@ class ImgRefusal(ImgCase):
         im = self.w.images()
         im["netbsd"]["bins"] = {}
         c = self.plan_img(facts=self.w.facts(images=im)).cell("img:netbsd")
-        self.assertEqual(sorted(c.binaries), ["bko-holt", "restic-bko", "rustic-bko"])
+        self.assertEqual(sorted(c.binaries), ["bko-holt", "bko-rescue", "restic-bko", "rustic-bko"])
 
     def test_haiku_lists_no_restic(self):
         self.assertNotIn("restic-bko", self.plan_img(text="ImgTest2 haiku plan").cell("img:haiku").binaries)
@@ -1589,6 +1645,25 @@ class ImgPanels(ImgCase):
 
     def test_a_failed_boot_is_failed(self):
         self.assertEqual(st(self.plan([self.row("none", verdict="FAIL")]), "img:netbsd"), ("due", "failed"))
+
+    def test_a_failed_boot_on_another_host_comes_before_a_panel(self):
+        """The hosts' images differ: the one whose boot failed isn't the one whose panel is owed."""
+        fa = self.w.facts()
+        fa["cinqcent"]["images"]["netbsd"]["pin"]["sha256"] = world.H("another image")
+        pc = self.w.plan("ImgTest2 plan", self.good_rows, facts=fa).cell("img:netbsd")
+        self.assertEqual(len(set(pc.keys.values())), 2)
+
+        def row(host, res, verdict, age):
+            return self.w.row(pc, host, verdict=verdict, age_h=age, needs={"boot:bios:x": verdict}, extra={"panel": {"result": res}})
+        owed = row("chopin", "owed", "PASS", 3.0)
+        self.assertEqual(st(self.plan([owed, row("cinqcent", "none", "PASS", 1.0)], facts=fa), "img:netbsd"), ("due", "img:panel-owed"))
+        self.assertEqual(st(self.plan([owed, row("cinqcent", "none", "FAIL", 1.0)], facts=fa), "img:netbsd"), ("due", "failed"))
+        self.assertEqual(st(self.plan([owed, row("cinqcent", "fail", "FAIL", 1.0)], facts=fa), "img:netbsd"), ("due", "img:panel-owed"))
+        # and it runs where its image owes the panel, or failed: the other one's says nothing of it
+        for owes, other in (world.HOSTS, world.HOSTS[::-1]):
+            for r in (row(owes, "owed", "PASS", 3.0), row(owes, "none", "FAIL", 3.0)):
+                pc = self.plan([r, row(other, "pass", "PASS", 1.0)], facts=fa).cell("img:netbsd")
+                self.assertEqual((pc.status, list(pc.keys), pc.host), ("due", [owes], owes))
 
     def test_blocked_then_unblocked(self):
         cl = copy.deepcopy(json.load(open(os.path.join(self.w.repo, "testvm/test2/classes.json"))))
@@ -1727,8 +1802,9 @@ class ClassTable(unittest.TestCase):
         h = ctx.classes["holt"]
         src = {g for f in h["families"].values() for g in f} | set(h["no_family"])
         self.assertEqual(len(src), 116)
-        self.assertEqual(sum(len(v) for k, v in h["variants"].items() if not k.startswith("reformat-")), 11)
+        self.assertEqual(sum(len(v) for k, v in h["variants"].items() if k not in ("rescue", "json") and not k.startswith("reformat-")), 11)
         self.assertEqual(sum(len(v) for k, v in h["variants"].items() if k.startswith("reformat-")), 7)
+        self.assertEqual([len(h["variants"][k]) for k in ("rescue", "json")], [N_RESCUE, N_JSON])
         self.assertEqual(sorted(set(world.GUESTS) - src), sorted(["aeon", "freebsd15-builder", "freebsd15-ufs"] + list(world.GUEST_ONLY)))
 
     def test_check_catches_errors(self):

@@ -13161,7 +13161,7 @@ fn atimes_apart_never_through_a_mount() {
     use std::os::unix::fs::PermissionsExt;
     use std::process::Command;
     if !Command::new("unshare").args(["-rm", "true"]).status().is_ok_and(|s| s.success()) {
-        eprintln!("atimes_apart_never_through_a_mount: no user namespace (unshare -rm); skipped");
+        crate::skip::skip("no user namespace (unshare -rm)");
         return;
     }
     let t = crate::testutil::Tree::new("atimes-mnt");
@@ -13634,7 +13634,8 @@ fn a_sparse_zvol_is_made_sparse() {
 /// btrfs numbers subvolumes in the order they are made, so a gap in the
 /// source's IDs is burnt with placeholders.  Past 4096 none are made: each
 /// subvolume after such a gap gets another ID than the source's, which a
-/// plan must at least say.
+/// plan must at least say.  (A text that names the subvolume says nothing of
+/// its ID: a note lists the ones made empty.)
 #[test]
 #[ignore = "cmds-7: subvolume IDs after a gap over 4096 change unsaid"]
 fn btrfs_ids_after_a_long_gap_are_kept_or_said_not_to_be() {
@@ -13676,10 +13677,7 @@ fn btrfs_ids_after_a_long_gap_are_kept_or_said_not_to_be() {
             .unwrap_or_else(|| panic!("{path} isn't made: {made:?}"))
             .1;
         let said = b.problems.iter().chain(&b.notes).any(|t| {
-            t.contains(path)
-                || t.contains(&id.to_string())
-                || t.contains("subvolume ID")
-                || t.contains("subvolid")
+            t.contains(&id.to_string()) || t.contains("subvolume ID") || t.contains("subvolid")
         });
         if got != id && !said {
             wrong.push(format!(
@@ -15042,7 +15040,9 @@ fn audit_rewrite1_uefi_on_a_dos_disk_gets_its_boot_entry() {
 /// rewrite-1's fix for a dump made before it: an entry on a dos disk has
 /// `partition.device` null there, and load finds the partition by the dos
 /// disk's signature and the entry's number.  One on a partition efibootmgr
-/// can't name (a logical one) is said in a note, not dropped unseen.
+/// can't name (a logical one), or on a signature that names no one disk
+/// (zero, or shared), is said in a note, not dropped unseen, where it may
+/// be on a disk being restored.
 #[test]
 fn an_older_dumps_dos_disk_entry_is_made_or_said() {
     use crate::json::Value;
@@ -15077,7 +15077,7 @@ fn an_older_dumps_dos_disk_entry_is_made_or_said() {
         (
             &["boot"],
             "efi",
-            r#"{"boot_current": "0000", "boot_order": ["0000"], "entries": [{"number": "0000", "description": "debian", "active": true, "in_boot_order": 0, "device_path": "HD(1,MBR,1f2e3d4c,0x800,0x100000)/File(\\EFI\\debian\\shimx64.efi)", "partition": {"number": 1, "table": "dos", "uuid": "1f2e3d4c", "start_lba": 2048, "sectors": 1048576, "device": null}, "file": "\\EFI\\debian\\shimx64.efi", "optional_data_bytes": 0}]}"#,
+            r#"{"boot_current": "0000", "boot_order": ["0000"], "entries": [{"number": "0000", "description": "debian", "active": true, "in_boot_order": 0, "device_path": "HD(1,MBR,1f2e3d4c,0x800,0x1dd000)/File(\\EFI\\debian\\shimx64.efi)", "partition": {"number": 1, "table": "dos", "uuid": "1f2e3d4c", "start_lba": 2048, "sectors": 1953792, "device": null}, "file": "\\EFI\\debian\\shimx64.efi", "optional_data_bytes": 0}]}"#,
         ),
     ] {
         v.at_mut(at)
@@ -15087,6 +15087,16 @@ fn an_older_dumps_dos_disk_entry_is_made_or_said() {
     let plan = |v: &Value| {
         let b = built_from(&v.compact(), &[]);
         (text(b.stage(Stage::Boot)), b.notes.join("\n"), b.problems.clone())
+    };
+    // The plan with vdc restored too, onto vdd.
+    let both = |v: &Value| {
+        let b = built_on(v, &[("vda", "vdb"), ("vdc", "vdd")], &[]);
+        (text(b.stage(Stage::Boot)), b.notes.join("\n"))
+    };
+    let said = |n: &str, what: &str| {
+        n.contains(&format!(
+            "UEFI entry \"debian\" (\\EFI\\debian\\shimx64.efi, {what}. Unless"
+        ))
     };
     let made = "efibootmgr --quiet --create --disk /dev/vdb --part 1 --label debian --loader '\\EFI\\debian\\shimx64.efi'\n";
     let (bt, n, p) = plan(&v);
@@ -15104,16 +15114,43 @@ fn an_older_dumps_dos_disk_entry_is_made_or_said() {
     assert!(p.is_empty() && !bt.contains("efibootmgr --quiet --create"), "{p:?}\n{bt}");
     assert!(!n.contains("isn't recreated"), "{n}");
 
-    // A logical partition of the layout's dos disk: said.
+    // A logical partition of the layout's dos disk (where none of the
+    // dump's partitions is): said.
     let mut logical = v.clone();
-    logical
-        .at_mut(&["boot", "efi", "entries", "0", "partition"])
-        .unwrap()
-        .put("number", 5u64);
+    for (k, x) in [
+        ("number", 5u64),
+        ("start_lba", 1_957_888),
+        ("sectors", 1_048_576),
+    ] {
+        logical
+            .at_mut(&["boot", "efi", "entries", "0", "partition"])
+            .unwrap()
+            .put(k, x);
+    }
     let (bt, n, p) = plan(&logical);
     assert!(p.is_empty() && !bt.contains("efibootmgr --quiet --create"), "{p:?}\n{bt}");
     assert!(
-        n.contains("UEFI entry \"debian\" (\\EFI\\debian\\shimx64.efi, partition 5 of vda's dos table) isn't recreated"),
+        said(
+            &n,
+            "partition 5 of vda's dos table) isn't recreated: efibootmgr can't name that partition"
+        ),
+        "{n}"
+    );
+
+    // A primary partition the dump hasn't (an entry left from an older
+    // table): said, and why.
+    let mut stale = v.clone();
+    stale
+        .at_mut(&["boot", "efi", "entries", "0", "partition"])
+        .unwrap()
+        .put("number", 4u64);
+    let (bt, n, _) = plan(&stale);
+    assert!(!bt.contains("efibootmgr --quiet --create"), "{bt}");
+    assert!(
+        said(
+            &n,
+            "partition 4 of vda's dos table) isn't recreated: the dump has no such partition"
+        ),
         "{n}"
     );
 
@@ -15142,24 +15179,102 @@ fn an_older_dumps_dos_disk_entry_is_made_or_said() {
     let (_, n, _) = plan(&zero_off);
     assert!(!n.contains("isn't recreated"), "{n}");
 
-    // A signature two of the layout's dos disks share (`sfdisk -d |
-    // sfdisk`): which one it names isn't known, so no entry, but said.
-    let mut shared = v.clone();
-    shared
-        .at_mut(&["storage", "disks"])
-        .unwrap()
-        .as_array_mut()
-        .unwrap()
-        .push(
-            crate::json::parse(
-                r#"{"name": "vdc", "kind": "disk", "size_bytes": 17179869184, "logical_sector_size": 512, "model": null, "serial": null, "wwid": null, "partition_table": {"type": "dos", "sector_size": 512, "disk_signature": "1f2e3d4c"}, "partitions": [], "content": null}"#,
-            )
-            .unwrap(),
-        );
+    // vdc beside vda, with SIG and PARTS (nothing on them).
+    let with_vdc = |v: &Value, sig: &str, parts: &str| {
+        let mut v = v.clone();
+        v.at_mut(&["storage", "disks"])
+            .unwrap()
+            .as_array_mut()
+            .unwrap()
+            .push(
+                crate::json::parse(&format!(
+                    r#"{{"name": "vdc", "kind": "disk", "size_bytes": 17179869184, "logical_sector_size": 512, "model": null, "serial": null, "wwid": null, "partition_table": {{"type": "dos", "sector_size": 512, "disk_signature": "{sig}"}}, "partitions": [{parts}], "content": null}}"#
+                ))
+                .unwrap(),
+            );
+        v
+    };
+    // vda's table copied (`sfdisk -d | sfdisk`), signature and all.
+    let copy = r#"{"name": "vdc1", "number": 1, "start_lba": 2048, "sectors": 1953792, "type": "0xef", "bootable": true, "content": null}, {"name": "vdc2", "number": 2, "start_lba": 1955840, "sectors": 3905536, "type": "0x82", "bootable": false, "content": null}, {"name": "vdc3", "number": 3, "start_lba": 5861376, "sectors": 27693056, "type": "0x83", "bootable": false, "content": null}"#;
+
+    // A signature vdc has too, with no partition there: the entry can only
+    // be vda1's, but load ties none to a signature two disks have.  Said,
+    // and vda named.
+    let shared = with_vdc(&v, "1f2e3d4c", "");
     let (bt, n, _) = plan(&shared);
     assert!(!bt.contains("efibootmgr --quiet --create"), "{bt}");
     assert!(
-        n.contains("UEFI entry \"debian\" (\\EFI\\debian\\shimx64.efi, partition 1 of a dos table with the signature 0x1f2e3d4c, which vda and vdc share) isn't recreated"),
+        said(
+            &n,
+            "partition 1 of vda's dos table) isn't recreated: its signature is on vdc too, so the dump ties no partition to it"
+        ),
+        "{n}"
+    );
+
+    // A copied table: which of them the entry names isn't known.  Said
+    // while vda is restored, with vdc or without it.
+    let copied = with_vdc(&v, "1f2e3d4c", copy);
+    let which = "partition 1 of a dos table with the signature 0x1f2e3d4c, which vda and vdc share) isn't recreated: which of them it names isn't known";
+    let (bt, n) = both(&copied);
+    assert!(!bt.contains("efibootmgr --quiet --create"), "{bt}");
+    assert!(said(&n, which), "{n}");
+    let (_, n, _) = plan(&copied);
+    assert!(said(&n, which), "{n}");
+
+    // Both have a partition 1, only vdc's where the entry says: it is
+    // vdc's, said when vdc is restored, and not when the restore leaves it
+    // alone (as an entry made on no disk).
+    let mut on_vdc = with_vdc(
+        &v,
+        "1f2e3d4c",
+        r#"{"name": "vdc1", "number": 1, "start_lba": 2048, "sectors": 1048576, "type": "0xef", "bootable": false, "content": null}"#,
+    );
+    on_vdc
+        .at_mut(&["boot", "efi", "entries", "0", "partition"])
+        .unwrap()
+        .put("sectors", 1_048_576u64);
+    let (_, n, _) = plan(&on_vdc);
+    assert!(!n.contains("isn't recreated"), "{n}");
+    let (bt, n) = both(&on_vdc);
+    assert!(!bt.contains("efibootmgr --quiet --create"), "{bt}");
+    assert!(
+        said(
+            &n,
+            "partition 1 of vdc's dos table) isn't recreated: its signature is on vda too, so the dump ties no partition to it"
+        ),
+        "{n}"
+    );
+
+    // A zero signature on both of a copied table's disks.
+    let (_, n) = both(&with_vdc(&zero, "00000000", copy));
+    assert!(
+        said(
+            &n,
+            "partition 1 of a dos table with a zero signature, as vda and vdc have) isn't recreated: a zero signature doesn't say which disk the firmware is to look on"
+        ),
+        "{n}"
+    );
+    // On vdc alone, which the restore leaves alone: nothing said.
+    let zero_vdc = with_vdc(&zero_off, "00000000", copy);
+    let (_, n, _) = plan(&zero_vdc);
+    assert!(!n.contains("isn't recreated"), "{n}");
+    let (_, n) = both(&zero_vdc);
+    assert!(
+        said(
+            &n,
+            "partition 1 of a dos table with a zero signature, as vdc has) isn't recreated: a zero signature doesn't say which disk the firmware is to look on"
+        ),
+        "{n}"
+    );
+
+    // A logical partition on a shared signature: efibootmgr couldn't make
+    // it with a signature of its own either, so that is what is said.
+    let (_, n) = both(&with_vdc(&logical, "1f2e3d4c", copy));
+    assert!(
+        said(
+            &n,
+            "partition 5 of a dos table with the signature 0x1f2e3d4c, which vda and vdc share) isn't recreated: efibootmgr can't name that partition"
+        ),
         "{n}"
     );
 }

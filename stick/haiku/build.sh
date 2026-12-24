@@ -400,8 +400,8 @@ fsck_clean() {
 # MBR, the boot code and the ESP stay as they are; the host writes config.img
 # into partition 3.  Haiku's image has no random ids of its own (no GPT, the
 # BFS's name is BackOtter's), so the marker and config.img are its id sites.
-# The release and the test copy are each refreshed from their own parent, so
-# TEST plays no part.
+# Only the release image is refreshed (the test copy is a copy of it), so TEST
+# plays no part.
 refresh() {
     local f k m rc
     for f in backotter.json bko-holt rustic-bko refresh-lib.sh; do

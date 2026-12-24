@@ -78,9 +78,9 @@
 # DEGRADED, for a backup of a degraded array or pool with too few disks here
 # to make it whole; y to leave out a disk of the backup that holds none of it
 # (a system whose backup is its own tree only: KDE Linux, Tiny Hat, Puppy,
-# EasyOS, Ubuntu Core, SteamOS; bko-holt refuses it otherwise); for each disk
-# of the backup that isn't here, which disk takes it; each encrypted volume's
-# passphrase; with --accept-empty, y to restore with it empty; with
+# EasyOS, Ubuntu Core, ZimaOS, SteamOS; bko-holt refuses it otherwise); for
+# each disk of the backup that isn't here, which disk takes it; each encrypted
+# volume's passphrase; with --accept-empty, y to restore with it empty; with
 # --accept-luks-defaults, y to use cryptsetup's defaults; ERASE.
 #
 # A backup of stacked disks (LUKS, LVM, md RAID, btrfs, ZFS: docs/design/
@@ -258,15 +258,21 @@ serials_of() {
     } | sed 's/^[[:space:]]*//; s/[[:space:]]*$//' | grep -v '^$' | sort -u
 }
 
+# serial_hits SERIAL: the internal disks with that serial, one a line.
+serial_hits() {
+    local d
+    for d in "${INTERNAL[@]}"; do
+        ! serials_of "$d" | grep -qxF -- "$1" || echo "$d"
+    done
+}
+
 # serial_disk SERIAL: the internal disk with that serial, if only one has it.
 # Two or more (NVMe namespaces of one controller, no-name SSDs that share
 # one) name none, as bko-holt's disksel::resolve refuses a serial two disks
-# have: the disk is asked for, never guessed.
+# have: the disk is asked for, never guessed (the question names them).
 serial_disk() {
     local d hit=()
-    for d in "${INTERNAL[@]}"; do
-        serials_of "$d" | grep -qxF -- "$1" && hit+=("$d")
-    done
+    while IFS= read -r d; do hit+=("$d"); done < <(serial_hits "$1")
     [[ ${#hit[@]} -eq 1 ]] || return 1
     echo "${hit[0]}"
 }
@@ -559,8 +565,8 @@ mkinitfs_words() {
 }
 
 # leave_out_offer: on a system whose backup is its own tree only (KDE Linux,
-# Tiny Hat, Puppy, EasyOS, Ubuntu Core, SteamOS), a disk of the layout that
-# holds none of that tree makes bko-holt refuse the restore
+# Tiny Hat, Puppy, EasyOS, Ubuntu Core, ZimaOS, SteamOS), a disk of the layout
+# that holds none of that tree makes bko-holt refuse the restore
 # (disk_not_in_backup, holt-json.md; audit 2026-12-14 A6): it would erase the
 # disk it goes to and leave it empty.  load's JSON plan, with nothing mapped
 # yet (it only reads), names those disks; asked once, before any disk is
@@ -899,15 +905,37 @@ for s in sorted(out, key=lambda s: utc(s["time"]), reverse=True):
                      ",".join(s.get("tags") or []) or "-", (s.get("paths") or ["-"])[0]]))' "$1"
 }
 
+# part_info LAYOUT NAME...: each NAME, a partition of LAYOUT's disks (by its
+# name there, the kernel's when the backup was made: sda3), as
+# "NAME<TAB>DISK<TAB>NUMBER<TAB>BYTES", "-" (BYTES 0) for what it can't
+# tell.
+part_info() {
+    [[ $# -gt 1 ]] || return 0
+    python3 -c 'import json, sys
+d = json.load(open(sys.argv[1]))
+found = {}
+for k in (d.get("storage") or {}).get("disks") or []:
+    ss = k.get("logical_sector_size") or 512
+    for p in k.get("partitions") or []:
+        b = p.get("size_bytes")
+        if not isinstance(b, int) and isinstance(p.get("sectors"), int):
+            b = p["sectors"] * ss
+        found.setdefault(str(p.get("name")), (str(k.get("name") or "-"), str(p.get("number") if p.get("number") is not None else "-"), str(b or 0)))
+for n in sys.argv[2:]:
+    print("\t".join([n] + list(found.get(n, ("-", "-", "0")))))' "$@" 2>>"$LOG"
+}
+
 # snap_text BYTES TAGS: "(3.2 GiB, left out: /home)"; a backup of a degraded
 # array or pool (degraded:NAME, stick-stacks D2) says "degraded source: NAME",
-# a PARTIAL one (partial:N) "PARTIAL: N path(s) not backed up whole".
+# a PARTIAL one (partial:N) "PARTIAL: N path(s) not backed up whole", one that
+# left a partition empty (left-empty:NAME, --leave-empty) "left empty: NAME".
 snap_text() {
     local t= p
     [[ -z $1 || $1 == - ]] || t=$(hsize "$1")
     for p in ${2//,/ }; do
         case $p in
             excluded:*) t+="${t:+, }left out: ${p#excluded:}" ;;
+            left-empty:*) t+="${t:+, }left empty: $(printable "${p#left-empty:}")" ;;
             degraded:*) t+="${t:+, }degraded source: ${p#degraded:}" ;;
             partial:*) t+="${t:+, }PARTIAL: ${p#partial:} path(s) not backed up whole" ;;
         esac
@@ -1410,7 +1438,7 @@ finish() {
         PASS)
             say "RESULT: PASS"
             say "Restored ${HOST:-the machine} ($OS), the backup of $SNAP_WHEN, onto $(targets_text)."
-            [[ -z $PARTIAL_N ]] || say "This backup was PARTIAL: $PARTIAL_N path(s) couldn't be read whole when it was made: left out, or back without their metadata (its unreadable.txt lists them)."
+            [[ -z $PARTIAL_N ]] || say "This backup was PARTIAL: $PARTIAL_N path(s) couldn't be read whole when it was made: left out, or back without some of their metadata (its unreadable.txt lists them)."
             [[ $HEALED == no ]] || say "The array(s) or pool(s) degraded when the backup was made came back whole: each missing member has a disk of its own again."
             [[ $BUILT_DEGRADED == no ]] || say "Built DEGRADED, as the backup's source was: add a disk for each missing member (mdadm --add, zpool attach) to make it whole."
             [[ $BUILT_DEGRADED == no ]] || while IFS= read -r x; do say "$x"; done < <(esp_words)
@@ -1702,12 +1730,16 @@ fi
 IFS=$'\t' read -r SNAP_ID SNAP_WHEN snap_stamp SNAP_BYTES SNAP_TAGS SNAP_PATH <<<"${SNAPS[$pick]}"
 [[ $SNAP_PATH == /* ]] || die "snapshot $SNAP_ID holds no path to restore from"
 say "restoring snapshot $SNAP_ID of $SNAP_WHEN, $SNAP_PATH"
-EXCLUDED=()
+EXCLUDED=() EMPTIED=()
 for t in ${SNAP_TAGS//,/ }; do
-    [[ $t == excluded:* ]] && EXCLUDED+=("${t#excluded:}")
+    [[ $t != excluded:* ]] || EXCLUDED+=("${t#excluded:}")
+    [[ $t != left-empty:* ]] || EMPTIED+=("${t#left-empty:}")
 done
 for p in "${EXCLUDED[@]}"; do
     say "This backup left out the contents of $p: it comes back as an empty folder."
+done
+for p in ${EMPTIED[@]+"${EMPTIED[@]}"}; do
+    say "This backup left the partition $(printable "$p") empty (bko-stick-backup --leave-empty): it comes back with nothing restored in it."
 done
 
 # The snapshot as load and the compare name it: a snapshot of / (the one
@@ -1754,7 +1786,7 @@ step "what the backup needs"
 for t in ${SNAP_TAGS//,/ }; do
     [[ $t =~ ^partial:([0-9]+)$ ]] && PARTIAL_N=${BASH_REMATCH[1]}
 done
-[[ -z $PARTIAL_N ]] || say "This backup is PARTIAL: $PARTIAL_N path(s) couldn't be read whole when it was made (a failing disk?): left out of it, or in it without their metadata."
+[[ -z $PARTIAL_N ]] || say "This backup is PARTIAL: $PARTIAL_N path(s) couldn't be read whole when it was made (a failing disk?): left out of it, or in it without some of their metadata."
 # The opener's document (bko-stick-backup puts it in the snapshot): the
 # arrays' and pools' full member lists, for a degraded source.
 if [[ $SNAP_PATH == / ]]; then
@@ -1906,8 +1938,15 @@ for line in "${DISKS[@]}"; do
         for d in "${INTERNAL[@]}"; do [[ -n ${USED[$d]+x} || -n ${TAKEN[$d]+x} ]] || free+=("$d"); done
         [[ ${#free[@]} -gt 0 ]] || die "no internal disk is left to restore the backup's $name onto"
         echo
+        twins=()
+        if [[ $serial != - && -z ${OPT_MAP[$name]+x} ]]; then
+            while IFS= read -r d; do twins+=("/dev/$d"); done < <(serial_hits "$serial")
+        fi
         if [[ -n ${NEWDISK[$name]+x} ]]; then
             echo "The disk $(printable "$name") ($(hsize "$bytes")) takes ${NEWDISK[$name]}: missing when the backup was made, made new."
+        elif [[ ${#twins[@]} -gt 1 ]]; then
+            # (serial_disk names none: which of them it was can't be told.)
+            echo "The backup's disk $(src_words "$name" "$bytes" "$serial" "$model") may be any of the ${#twins[@]} disks here with that serial (${twins[*]}): which one can't be told from it."
         else
             echo "The backup's disk $(src_words "$name" "$bytes" "$serial" "$model") isn't in this PC."
         fi
@@ -1975,6 +2014,26 @@ for d in ${LUKSDEF[@]+"${LUKSDEF[@]}"}; do LOAD+=(--accept-luks-defaults "$d"); 
 # --accept-empty: what each holds, from the plan's refusal, and the flag on
 # every load (as --map).
 accept_empty_words
+# The partitions the backup left empty (left-empty:NAME), for the confirm
+# screen: where each comes back, with nothing in it.
+EMPTIED_WORDS=()
+while IFS=$'\t' read -r p d n b; do
+    [[ -n $p ]] || continue
+    x="The backup left its partition $(printable "$p")"
+    [[ $b == 0 ]] || x+=" ($(hsize "$b"))"
+    x+=" empty (bko-stick-backup --leave-empty)"
+    t=
+    for i in "${!SRCS[@]}"; do [[ ${SRCS[$i]} != "$d" ]] || t=${TARGETS[$i]}; done
+    if [[ -n $t && $n =~ ^[0-9]+$ ]]; then
+        [[ $t == *[0-9] ]] && x+=": /dev/${t}p$n" || x+=": /dev/$t$n"
+        x+=" is made again with nothing restored in it."
+    elif [[ $d == - ]]; then
+        x+=": its layout names no such partition; nothing is restored in it."
+    else
+        x+=": its disk $(printable "$d") isn't restored."
+    fi
+    EMPTIED_WORDS+=("$x")
+done < <(part_info "$LAYOUT" ${EMPTIED[@]+"${EMPTIED[@]}"})
 
 # ---- 4b. The encrypted volumes' keys, before the confirm screen ---------------------------
 
@@ -2097,6 +2156,7 @@ STEP="waiting for confirmation"
     for p in "${EXCLUDED[@]}"; do
         echo "This backup left out the contents of $p: it comes back as an empty folder."
     done
+    for x in ${EMPTIED_WORDS[@]+"${EMPTIED_WORDS[@]}"}; do echo "$x"; done
     [[ -z $PARTIAL_N ]] || echo "This backup is PARTIAL: $PARTIAL_N path(s) couldn't be read whole when it was made; they don't come back as they were."
     for x in ${DEG_LINES[@]+"${DEG_LINES[@]}"}; do echo "${x^}."; done
     [[ $HEALED == no ]] || echo "It is restored whole: each missing member gets a disk of its own (below), filled from the others."

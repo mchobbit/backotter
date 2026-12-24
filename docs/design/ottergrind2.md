@@ -133,8 +133,9 @@ promote, no image rebuild. Fully non-interactive.
   runs only under `--snapshot` (decision 10).
 - No physical testbeds, no BackShot1; no restore-output change for
   hardening (CLAUDE.md:24-28); no widening of SweepTest2 or BackShot2 but
-  the `rescue` and `og2:replay` layers after the first run
-  (CLAUDE.md:147-149; OG2-16). bs2lib only as a library, `BS2_NO_LEDGER=1`.
+  the `rescue` layer (in since 2026-12-23) and, after the first run, the
+  `og2:replay` layer (CLAUDE.md:147-149; OG2-16). bs2lib only as a
+  library, `BS2_NO_LEDGER=1`.
 
 ## 2. Facts this spec rests on
 
@@ -169,7 +170,7 @@ promote, no image rebuild. Fully non-interactive.
 | 2.27 | run-guest-rt.sh runs the fixed `OS/roundtrip.sh` tree, takes no plant script, logs to shared `~/backotter-work/rt/GUEST` | compare/run-guest-rt.sh:1-25, :52 |
 | 2.28 | libfuzzer-sys installs a panic hook that aborts the process, and libFuzzer stops at the first crash *(from the crate's source; checked on the vendored version in OG2-4)* | libfuzzer-sys lib.rs `initialize` |
 | 2.29 | debian13-stack: UEFI with Secure Boot, two 12 GiB disks, `/boot` on md0 RAID1, LUKS2 (argon2id, 256 MiB) on md1 RAID1 holding LVM (`/` ext4, `/srv` XFS, swap); installs linux-image-amd64, mdadm, cryptsetup, cryptsetup-initramfs, lvm2, xfsprogs, openssh-server, python3; the initramfs asks for the passphrase on the serial console, typed from `console-passphrase` by console-boot.py; `vm-run-options` `--uefi --disk NAME-b.qcow2`; 2 GB | testvm/make-debian-stack.sh:1-6, :31-56, :69, :241-243; testvm/console-boot.py:1-21; compare/compare.py:67 |
-| 2.30 | Gate layers: holt (keys `holt/**`, tests included), fork:restic, fork:rustic_core, fork:rustic, fork-root:restic, bin:\*, loop:\*, selftest. None runs rescue's tests, sanitizers or og2 cases. After OtterGrind2's first run its `rescue` and `og2:replay` layers join GateTest2 and SweepTest2 | testvm/test2/gate/layers.json; CLAUDE.md:147-149 |
+| 2.30 | Gate layers: holt (keys `holt/**`, tests included), fork:restic, fork:rustic_core, fork:rustic, fork-root:restic, fork-root:rustic_core and fork-race:restic (both since 2026-12-23), bin:\*, loop:\*, selftest; since 2026-12-23 `rescue` too (bko-rescue's own tests, its `tests/og2_regress.rs` among them), which the user brought forward from OG2-16, and `holt-root` (holt's root-only tests, as root in a throwaway guest). None runs og2 cases, and only fork-race:restic a sanitizer (Go's race detector): after OtterGrind2's first run its `og2:replay` layer joins GateTest2 and SweepTest2 | testvm/test2/gate/layers.json; CLAUDE.md:147-149 |
 | 2.31 | vm-run `--snapshot` throws every disk write away at QEMU's exit, `--disk` images included; the writes go to a QEMU temp file in `$TMPDIR` (an explicit `TMPDIR` wins over /mnt/bko-ram and /bkoscratch/tmp); extra QEMU options follow `--`. The temp file is unlinked or `O_TMPFILE` (by QEMU version; *OG2-1 checks*), so `du` of its dir does not see it grow | testvm/vm-run:4, :71-75, :105-106, :259-263 |
 | 2.32 | debian13-stack is an established GuestTest2 cell (kind ssh) and a HoltTest2 source (uefi, console-boot.py); HoltTest1's room for it is D 5, M 4 GiB (source plus rescuer) | testvm/test2/guest/spec.json:690-715; testvm/test2/holt/spec.json:94; testvm/holttest1d/ram-sizes.tsv:34 |
 | 2.33 | dmsetup comes with lvm2 and cryptsetup on Debian. Whether trixie's linux-image-amd64 ships dm-flakey, dm-dust and dm-delay as modules is *unverified* (Debian builds DM targets as modules: likely); OG2-1 checks it in a booted `--snapshot` run | not in the repo |
@@ -200,7 +201,7 @@ New files (dispatcher and host side in Python 3 stdlib, like t2 and bs2):
 | `testvm/og2/overlay/{holt,rescue}/` | `fuzz_api` shims for private parsers, added to copies only (§4.1) | nothing |
 | `testvm/og2/plants/`, `cases/`, `tests/`, `{known,inventory,fault-accept,mutants-skip}.tsv` | planted bugs as patches or tool wrappers (§10); minimized tree, fault and layout cases (BackShot2 style); known SIGs, parser inventory, accepted fault messages, equivalent mutants; og2's unit tests | nothing (tests: decision 4) |
 | `holt/tests/og2_regress.rs`, `holt/tests/fixtures/og2/` | regression tests from findings | gate:holt (`holt/**`), not the holt code digest (§2.5) |
-| `rescue/tests/og2_regress.rs` | rescue regression tests | nothing in Test2 until the `rescue` layer (OG2-16) |
+| `rescue/tests/og2_regress.rs` | rescue regression tests | gate:rescue (since 2026-12-23), which every file of `rescue/tests/` keys |
 | `testvm/ottergrind/ottergrind2.js`, `docs/ottergrind2.md` | workflow and procedure | nothing |
 
 ## 4. The six sources
@@ -719,16 +720,16 @@ the fixer. `og2 replay` (a job class opening each window) runs the rest.
 | holt `pub(crate)` parser | the module's `#[cfg(test)] mod tests`, in the fix commit | gate:holt; `holt-warm test` | every holt cell (with its fix) |
 | holt `load` (layout target) | `holt/tests/og2_regress.rs` through `tests/common/mod.rs:92 plan()` | gate:holt | gate:holt only |
 | any fuzz target | the minimized input as a fixture (alone, with no cargo test, for a crash only a fuzz build shows, §5.3: the test could not fail) | `og2 replay`: og2-targets' `replay` bin over every fixture, on stable, and the fuzz build for what only it shows; the `og2:replay` gate layer after the first run (OG2-16) | nothing; that layer after OG2-16 |
-| rescue | `rescue/tests/og2_regress.rs` | `og2 replay`: `cargo test --locked --offline --test og2_regress` in rescue on one build host; the `rescue` gate layer after the first run (OG2-16) | nothing; that layer after OG2-16 |
-| rescue private parser (overlay) | the module's `#[cfg(test)] mod tests`, in the fix commit | `og2 replay`: `cargo test --locked --offline --lib MODULE` in rescue; the `rescue` layer after OG2-16 | as the row above |
+| rescue | `rescue/tests/og2_regress.rs` | `og2 replay`: `cargo test --locked --offline --test og2_regress` in rescue on one build host; the `rescue` gate layer | gate:rescue, once it is committed |
+| rescue private parser (overlay) | the module's `#[cfg(test)] mod tests`, in the fix commit | `og2 replay`: `cargo test --locked --offline --lib MODULE` in rescue; the `rescue` layer | as the row above |
 | S4a, tree, layout case | `testvm/og2/cases/SIG.case`; an S4a dump finding also, where it can, as an in-process `og2_regress.rs` test (a FileSource fixture with an injected read error), so gate:holt runs it | `og2 replay`: in-process and host kinds all; VM kinds (fault guest, rescuer, tier 1) in each window's VM sub-budget, 4 of the 14 replay and minimize slot-hours (2 guest-hours, ≈12 cases), SIGs open or fixed this run, newest fixes first; the rest in the freeze (§8.4) | nothing (gate:holt for the in-process test) |
 | UB or race | the test or fixture that showed it | `og2 replay` under its tool (ASan, TSan, Miri) on a host that has it | nothing |
 | weak-test | wherever the module's tests are; the mutant must die (`cargo mutants --file F --re FN`) | as the row of its crate | as the row of its crate |
 | restic-bko or rustic-bko (`[bb]`, met by S4a, or a t2 row: §8.3) | never a fork test or patch. `testvm/og2/cases/SIG.case` expecting the failure, and a fork item: the minimized input (a t2 row: the cell, run and `t2 explain` excerpt), the replay command, the evidence (fsmeta or `rt_nodes` diff, check output, exit codes, a log or serial excerpt), tool versions, round, host, OS and fs | `og2 replay` (a t2 row: its family's next due run); the report says when one starts passing (fixed upstream, or a new round) | nothing |
 
 D9 is not edited: a device parser's crash input is an `og2_regress.rs`
-fixture, not a D9 sample (decision 5). Until OG2-16, rescue tests and og2
-cases run only by `og2 replay`; the VM kinds stay og2's after it.
+fixture, not a D9 sample (decision 5). Until OG2-16, og2 cases run only
+by `og2 replay`; the VM kinds stay og2's after it.
 
 ### 5.5 Fork-item hand-off (decision 17)
 
@@ -868,8 +869,9 @@ family: og2 validates the rows as if it were there, holds them in
 them after (a second flush adds nothing). Key
 inputs: `harness` (og2lib, og2-host, targets, overlay), `bin` (holt code
 digest, the round's tool versions), `host` (toolchains). Test2 stays the
-net, started first; in-tree tests reach it by `gate:holt` (§2.30), the rest
-by `og2 replay` (§5.4), after the first run also by OG2-16's layers.
+net, started first; in-tree tests reach it by `gate:holt` and `gate:rescue`
+(§2.30), the rest by `og2 replay` (§5.4), after the first run also by
+OG2-16's layer.
 
 **Re-keying** (CLAUDE.md:37-38): a commit under `holt/src` or
 `holt/Cargo.toml` makes every holt cell due, so `src` tests ride with their
@@ -899,7 +901,7 @@ its jobs' `--reserve` D and M (GiB); a job fits when all three hold.
 
 | Host | Ceiling D / M (GiB, §2.25) | Net live | Net idle | Does |
 |---|---|---|---|---|
-| chopin | 29.0 / 23.2 | 2, 3.5 / 5: host jobs only | 8, 16 / 20 | S1, S6 Miri, TSan, mutants, S2 host properties; no guests at peak (weakest cooler, batch.md:30-31) |
+| chopin | 29.0 / 23.2 | 2, 3.5 / 5: host jobs only | 8, 16 / 20 | S1, S6 Miri, TSan, mutants, S2 host properties; no guests at peak (for its cooler, faulty until 2026-11-20; cinqcent has been the hotter since 2026-11-24) |
 | cinqcent | 29.0 / 23.1 | 2, 5 / 5: one VM job, or host jobs | 8, 16 / 20 | S1, S6 Miri, TSan, S2 P8/P9, S4, S5, guests |
 | copland, czerny, clementi | 9.0 / 13.1 | 0 | 4, 8 / 12 | S1, S2, S3, S4, S5, mutants; clementi named with `--hosts` everywhere (CLAUDE.md:94-96) |
 | cage | 9.0 / 12.1 | 0 | 4, 8 / 11 | as copland |
@@ -1252,11 +1254,11 @@ Mirrors docs/ottergrind1.md:66-103, narrower for the forks.
 | 12 | S4a rescuer cases | 10 slot-hours a cycle (≈30 cases at OG2-7's measured time) over power cuts, archiver kills, damaged repos and failing targets, from the first run: S4's main holt work | from the second run |
 | 13 | bs2lib under og2's name | **part of the approval** (§12): approving this spec and each launch covers og2's own bs2lib runs (family `og2`, `BS2_NO_LEDGER=1`, never a `bs2` row or word), so the loop never asks; OtterGrind1 needs the user for bs2 runs (docs/ottergrind1.md:78-81) | those sources off |
 | 14 | Budgets | §8.5 with rebalancing on; lanes as §7.1 | fixed shares |
-| 15 | Gate layers | **decided (CLAUDE.md:147-149):** after OtterGrind2's first run its `rescue` and `og2:replay` layers join GateTest2 and SweepTest2 (OG2-16) | — |
+| 15 | Gate layers | **decided (CLAUDE.md:147-149):** after OtterGrind2's first run its `rescue` and `og2:replay` layers join GateTest2 and SweepTest2 (OG2-16); the `rescue` layer brought forward and built 2026-12-23 (user) | — |
 | 16 | The `[bb]` checks | **decided (user, 2026-12-08):** kept (P8/P9, S3, S4b), strictly black-box; findings are fork items for the forks' team, never fixed by the loop | — |
 | 17 | Fork-item hand-off | **decided (user, 2026-12-08):** `PROMPT.md` written at Report for the user to paste to the forks' team's Claude (§5.5); the loop sends nothing | — |
 | 18 | Fixing "at once" (CLAUDE.md, Testing) under bundles | **decided (user, 2026-12-09):** every bundle starts in the cycle its SIGs were found, up to a runaway guard of `max_bundles` (12) a cycle; the rest wait one cycle, ordered, listed in NOTES.md, and all start before the cutoff (§5.6) | a hold: a bundle for a file whose target is still producing new SIGs (in each of the last 2 windows) waits up to 2 cycles, with the known-panic hook surviving its SIGs, so one fixer sees all of them. Fewer fixers still, but it breaks "at once" |
-| 19 | Which run is "OtterGrind2's first run" for the `rescue` and `og2:replay` gate layers (CLAUDE.md:147-149, OG2-16) | **decided (user, 2026-12-09):** OG2-15a, the S1-only run, so the layers guard S1's fixtures and the first fixes from then on | OG2-15, the first run with every source |
+| 19 | Which run is "OtterGrind2's first run" for the `rescue` and `og2:replay` gate layers (CLAUDE.md:147-149, OG2-16) | **decided (user, 2026-12-09):** OG2-15a, the S1-only run, so the layers guard S1's fixtures and the first fixes from then on (`rescue` no longer waits for it: 2026-12-23) | OG2-15, the first run with every source |
 | 20 | S5's outside-rules classes: which exit 0s count (§4.5 item 3) | **decided (user, 2026-12-20):** a wrong sector size and an LV larger than its PVs/VG stay findings; duplicate UUIDs are accepted (only a plan that differs from the dump is a finding); odd labels are accepted only if restored byte for byte with no label text ever run (a canary proves it: a marker or a changed label is a finding). Built: layouts.py `ACCEPTED`, `Name.check`, `DupUuid.check`, og2lib/plansh.py; plants `s5-label-exec`, `s5-label-changed` | every class a finding (10-12 SIGs on the first run) |
 | 21 | What guards a fix for a crash only a fuzz build shows (ASan, leak, OOM, timeout; §5.3) | **decided (user, 2026-12-22):** OG2-16's `og2:replay` layer also replays those fixtures in the fuzz build, on a host that has the nightly (about 5 min to build, then seconds per fixture, up to 30 s for a timeout) | stable only, with the replay job of the next OtterGrind2 run as the only guard |
 
@@ -1318,7 +1320,7 @@ code, CLAUDE.md:21-23). "Plant": §10's plant found within budget.
 | **OG2-14** | smoke runs (§17): smoke 0 (S1 only) after milestone 0, smoke 1 after milestone 1, smoke 2 after milestone 2 | §17's exit criteria | 1.5 d (+3 × 6 farm h) |
 | **OG2-15a** | the first OtterGrind2 run, S1 only (§17.1), with its freeze and REPORT.md, while milestone 1 is built | the report's verdict and its data table (§17.1) | 1 d (+≈1.5 farm days) |
 | **OG2-15** | the first multi-day OtterGrind2 with every source, and its REPORT.md | the report's verdict | 1 d (+3 farm days) |
-| **OG2-16** | after OG2-15a's report (decision 19): the `rescue` layer (`cargo test --locked --offline` in rescue, about 2 min) and the `og2:replay` layer (og2-targets' `replay` bin and the in-process cases, and in the fuzz build the fixtures only it shows: decision 21; without the nightly on the host the layer is HARNESS, never PASS) in layers.json, on the run's branch, joining GateTest2 and SweepTest2 (CLAUDE.md:147-149); t2 self-test green | each layer's command FAILs in a plant copy (rescue ESC plant's regress test; the GPT plant's fixture); a GateTest2 run of the two layers PASSes on the head | 1 d (+1 farm h) |
+| **OG2-16** | the `rescue` layer: **built 2026-12-23** (user), before OG2-15a (testvm/test2/gate/rescue-test.sh: the MSRV check, `cargo test --locked --offline --no-fail-fast` and the terminal tests in testvm/rescue, 5.5 min on an idle small host). Left, after OG2-15a's report (decision 19): the `og2:replay` layer (og2-targets' `replay` bin and the in-process cases, and in the fuzz build the fixtures only it shows: decision 21; without the nightly on the host the layer is HARNESS, never PASS) in layers.json, on the run's branch, joining GateTest2 and SweepTest2 (CLAUDE.md:147-149); t2 self-test green | each layer's command FAILs in a plant copy (rescue ESC plant's regress test, which gate:rescue takes from a commit; the GPT plant's fixture); a GateTest2 run of the two layers PASSes on the head | 0.5 d (+1 farm h) |
 
 **Totals.** Build OG2-1..12: 32.5 agent-days (1 + 3 + 2 + 3.5 + 3 + 3 +
 5 + 2.5 + 1.5 + 2 + 2 + 1 + 3); proofs, smokes and runs (OG2-13, 14,

@@ -534,12 +534,12 @@ mod tests {
     /// Every code in holt-json.md's tables, in their order, and nothing
     /// else, so the spec and this file can't drift apart.  Read from the
     /// repository's docs/ when the tree has it (a copy of holt/ alone
-    /// skips the check).
+    /// skips the check, or fails with BKO_HOLT_NEED_SPEC set).
     #[test]
     fn the_spec_lists_every_code() {
         let path = concat!(env!("CARGO_MANIFEST_DIR"), "/../docs/design/holt-json.md");
         let Ok(spec) = std::fs::read_to_string(path) else {
-            eprintln!("{path} isn't here: the codes aren't checked against the spec");
+            crate::skip::skip_unless(crate::skip::NEED_SPEC, &format!("{path} isn't here"));
             return;
         };
         let section = |from: &str, to: &str| -> String {

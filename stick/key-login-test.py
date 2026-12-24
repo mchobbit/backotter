@@ -21,11 +21,15 @@ NIC whose port N forwards to the guest's 22, and the checks are:
   root-refused   root@ is refused even holding an authorized key (one put in
                  /root/.ssh through mdo for this check)
   status         /var/run/backotter/remote-access says remote access is ON
+  console-rescue bko-rescue's own screen came up on the serial console, not
+                 only the console's fallback menu (boot-test.py's check, by
+                 its rules: a "note:" says when an image isn't checked)
 
 With --no-keys: IMG's copy as it is (no authorized_keys).  Once the console's
-menu is on the serial port, port N must give no SSH banner for 30 s: sshd
-is off, as on an image without key access.  (boot-test.py's checks, among
-them sshd-off-at-boot, cover the rest of "as before".)
+menu is on the serial port (console, console-rescue), port N must give no SSH
+banner for 30 s: sshd is off, as on an image without key access.
+(boot-test.py's checks, among them sshd-off-at-boot, cover the rest of "as
+before".)
 
 Exits 0 when every check passed.  Needs what boot-test.py needs, plus ssh,
 ssh-keygen, ssh-keyscan, and add-ssh-key.sh's sfdisk and mtools.
@@ -70,6 +74,14 @@ def read(path: str) -> bytes:
         return b""
 
 
+def console_rescue(proc: subprocess.Popen, log: str, until: float) -> tuple[str, bool | None, str]:
+    """boot-test.py's console-rescue on the serial LOG, once the console has bko-rescue's screen
+    or its menu there, QEMU has exited, or it is UNTIL (time.monotonic())."""
+    while time.monotonic() < until and proc.poll() is None and not MENU.search(read(log)):
+        time.sleep(2)
+    return ("console-rescue", *boot_test.console_rescue(read(log)))
+
+
 def banner(port: int) -> bytes:
     """What port gives in 5 s: b"" when nothing (QEMU's forward accepts, then closes)."""
     try:
@@ -103,7 +115,7 @@ def with_keys(img: str, platform: str, mode: str, port: int, log: str, timeout: 
                               text=True, timeout=t, stdin=subprocess.DEVNULL)
 
     proc = qemu(copy, platform, mode, tmp, port, log)
-    results: list[tuple[str, bool, str]] = []
+    results: list[tuple[str, bool | None, str]] = []
     try:
         start = time.monotonic()
         r = None
@@ -145,6 +157,7 @@ def with_keys(img: str, platform: str, mode: str, port: int, log: str, timeout: 
                              f"placed={placed} rc={r.returncode} {(r.stdout + r.stderr).strip()[-150:]}")))
             r = ssh("backotter", "mdo cat /var/run/backotter/remote-access")
             results.append(("status", "Remote access is ON" in r.stdout, r.stdout.strip().splitlines()[0] if r.stdout.strip() else r.stderr.strip()[-200:]))
+            results.append(console_rescue(proc, log, max(start + timeout, time.monotonic() + 120)))
             try:
                 ssh("backotter", "mdo shutdown -p now", 30)
             except subprocess.TimeoutExpired:
@@ -164,7 +177,7 @@ def no_keys(img: str, platform: str, mode: str, port: int, log: str, timeout: fl
     copy = os.path.join(tmp, "stick.img")
     shutil.copyfile(img, copy)
     proc = qemu(copy, platform, mode, tmp, port, log)
-    results: list[tuple[str, bool, str]] = []
+    results: list[tuple[str, bool | None, str]] = []
     try:
         start = time.monotonic()
         while time.monotonic() - start < timeout and proc.poll() is None and not MENU.search(read(log)):
@@ -172,6 +185,7 @@ def no_keys(img: str, platform: str, mode: str, port: int, log: str, timeout: fl
         up = bool(MENU.search(read(log)))
         results.append(("console", up, f"menu in {time.monotonic() - start:.0f} s" if up else "no menu"))
         if up:
+            results.append(console_rescue(proc, log, 0))
             seen = b""
             for _ in range(6):
                 seen = banner(port)
@@ -187,11 +201,11 @@ def no_keys(img: str, platform: str, mode: str, port: int, log: str, timeout: fl
     return report(mode, "no keys", results, log)
 
 
-def report(mode: str, case: str, results: list[tuple[str, bool, str]], log: str) -> bool:
+def report(mode: str, case: str, results: list[tuple[str, bool | None, str]], log: str) -> bool:
     print(f"{mode} ({case}): serial log {log}")
     for name, ok, detail in results:
-        print(f"  {'ok' if ok else 'FAIL':4} {name:14} {detail}")
-    return bool(results) and all(ok for _, ok, _ in results)
+        print(f"  {'ok' if ok else 'FAIL':4} {name:14} {detail}" if ok is not None else f"  note: {name} not checked: {detail}")
+    return bool(results) and all(ok is not False for _, ok, _ in results)
 
 
 def main() -> int:

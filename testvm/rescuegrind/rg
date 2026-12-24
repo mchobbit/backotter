@@ -73,6 +73,8 @@ Guards (the point of this tool):
     (--builder-wait, default 3600 s) until it is free; still held: exit 3.
     Snapshot builders get grind ports (2471-2475) so a grind build never
     collides with a real one's port.
+  - A host without P's builder (vms/BUILD_VM/*.qcow2; FreeBSD's is kept on two
+    hosts only, stick/img_seed.py) builds no P: refused at once, exit 2.
   - A grind build of P already under way (the grind's images/.lock-P held): exit 3.
 
 `l6 P` (rescuegrind1.md §4.6, L6: image hygiene) checks a set: the grind's images/P, the
@@ -157,6 +159,7 @@ import argparse
 import datetime
 import fcntl
 import fnmatch
+import glob
 import hashlib
 import importlib.machinery
 import importlib.util
@@ -530,6 +533,16 @@ def builder_of(stick, plat):
     return vm, pnum, mode, penv
 
 
+def builder_missing(w, plat, stick):
+    """Why PLAT can't be built on this host at all: its builder's disk isn't in vms/ (pick-host
+    --guest's rule), else None.  No wait mends it, so do_build refuses before cmp-run.sh's line."""
+    b = builder_of(stick, plat)
+    if b is None or any(os.path.isfile(q) for q in glob.glob(os.path.join(w.root, "vms", b[0], "*.qcow2"))):
+        return None
+    return (f"{socket.gethostname()} has no {b[0]} ({w.root}/vms/{b[0]}/*.qcow2), the VM that builds {plat}: "
+            f"build it on a host `testvm/pick-host --guest {b[0]}` names")
+
+
 def builder_busy(w, plat, stick, locks_file="/proc/locks"):
     """Why PLAT's build can't start now (its builder's lock or port, the grind's own lock), else
     None.  Read only."""
@@ -575,15 +588,24 @@ def ceil_tenth(x):
     return math.ceil(round(x * 10, 6)) / 10
 
 
-def twostick_modes(stick, plat):
-    """How many of img-one.sh's boot modes for PLAT are *-2stick* (as img-lanes.sh counts)."""
+# uefi-restore-ram-otherdisk's backup and restored disks, in TMPDIR: img-lanes.sh's modetmp.
+OTHERDISK_TMP_GIB = 5.5
+
+
+def boot_modes(stick, plat):
+    """img-one.sh's boot modes for PLAT ([] when it can't be read)."""
     var = "MODES_linux" if plat == "linux" else "MODES_other"
     try:
         with open(os.path.join(stick, "img-one.sh"), encoding="utf-8") as f:
             m = re.search(rf'^{var}="([^"]*)"', f.read(), re.M)
     except OSError:
-        return 0
-    return sum(1 for x in (m.group(1).split() if m else ()) if "-2stick" in x)
+        return []
+    return m.group(1).split() if m else []
+
+
+def twostick_modes(stick, plat):
+    """How many of img-one.sh's boot modes for PLAT are *-2stick* (as img-lanes.sh counts)."""
+    return sum(1 for x in boot_modes(stick, plat) if "-2stick" in x)
 
 
 def _int_file(p):
@@ -611,7 +633,8 @@ def ram_gib(w, plat, stick, width):
     n = min(twostick_modes(stick, plat), width)
     if n > 0 and b == 0:
         b = 1_600_000_000
-    img = (1 + n) * b / GIB + 0.5 if b > 0 else 0
+    x = OTHERDISK_TMP_GIB if "uefi-restore-ram-otherdisk" in boot_modes(stick, plat) else 0
+    img = (1 + n) * b / GIB + 0.5 + x if b > 0 or x > 0 else 0
     if k:
         return max(1.0, ceil_tenth(max(1.1 * k / 1048576 + 0.25, img)))
     return ceil_tenth(max(1.0 if plat == "linux" else 6.0, img))
@@ -829,6 +852,9 @@ def do_build(w, plan, builder_wait=3600, dry=False, out=say):
         raise Refused(f"the grind world {w.root} isn't ready: rg world init --label {w.label}" +
                       (f" ({check_links_bad(w)})" if os.path.isdir(w.images) else ""))
     plat = plan["platform"]
+    why = builder_missing(w, plat, w.stick)
+    if why:
+        raise Refused(why)
     show_plan(plan, w)
     if dry:
         why = builder_busy(w, plat, w.stick)

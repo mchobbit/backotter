@@ -1,9 +1,10 @@
 """The fsmeta/judge comparisons' knobs in HoltTest1's drivers (2026-12-23;
 testvm/holttest1d/README.md, "Comparison runs"): HT_SOURCE_REDUMP (ht1-lib.sh's
 ht_redump_parse and ht_redump, called by ht1.sh and ht1-bsd.sh), HT_NO_T2_ROW,
-ht1.sh's HT_KEY_FILE_FROM, HT_GUEST_KEY and HT_PROBE (R11, ~/backotter-work/r10-r11-cmp)
-and ht1-bsd.sh's HT_VARIANT=bootunread.  The drivers' blocks and functions run in bash
-with a fake ssh: no VM, no root, no host."""
+ht1.sh's HT_KEY_FILE_FROM, HT_NEW_PASSPHRASE (KL-M's option (b)), HT_GUEST_KEY and
+HT_PROBE (R11, ~/backotter-work/r10-r11-cmp) and ht1-bsd.sh's HT_VARIANT=bootunread;
+ht1-offline.sh's HT_NO_T2_ROW, and its refusal of the others.
+The drivers' blocks and functions run in bash with a fake ssh: no VM, no root, no host."""
 
 import json
 import os
@@ -20,6 +21,7 @@ from t2lib import keys  # noqa: E402
 
 HOLT = TESTS.parent.parent / "holttest1d"
 HT1, BSD, LIB = HOLT / "ht1.sh", HOLT / "ht1-bsd.sh", HOLT / "ht1-lib.sh"
+OFF = HOLT / "ht1-offline.sh"
 FREEBSD_BOOT = "83bd6b9d-7f41-11dc-be0b-001560b84f0f"
 
 
@@ -51,13 +53,17 @@ class Cells(unittest.TestCase):
     WORDS = ((HT1, b"REDUMP"), (HT1, b"HT_NO_T2_ROW"), (HT1, b"KFF"), (HT1, b"HT_KEY_FILE_FROM"),
              (BSD, b"BOOTUNREAD"), (BSD, b"bootunread_"), (BSD, b"REDUMP"), (BSD, b"HT_NO_T2_ROW"),
              (BSD, b"HT_KEY_FILE_FROM"), (BSD, b"bu_kf"), (LIB, b"ht_redump"), (LIB, b"REDUMP_"),
-             (HT1, b"HT_GUEST_KEY"), (HT1, b"HT_PROBE"), (HT1, b"ht_probe"), (HT1, b"[[ -n $PROBE ]]"))
+             (HT1, b"HT_GUEST_KEY"), (HT1, b"HT_PROBE"), (HT1, b"ht_probe"), (HT1, b"[[ -n $PROBE ]]"),
+             (HT1, b"HT_NEW_PASSPHRASE"), (HT1, b"NEWPASS"), (HT1, b"newpass_add"), (HT1, b"rebuild-newpass"),
+             (BSD, b"HT_NEW_PASSPHRASE"), (OFF, b"HT_NO_T2_ROW"), (OFF, b"HT_SOURCE_REDUMP"), (OFF, b"HT_KEY_FILE_FROM"),
+             (OFF, b"HT_NEW_PASSPHRASE"), (OFF, b"HT_GUEST_KEY"), (OFF, b"HT_PROBE"))
 
     def test_no_cell_keys_them(self):
         for p, word in self.WORDS:
             data = p.read_bytes()
             self.assertIn(word, data, p.name)
-            for variant in (None, "bigger", "oneshot", "degraded", "img", "reformat-ext4", "bs2", "json", "rescue", "espfmt"):
+            for variant in (None, "bigger", "oneshot", "degraded", "img", "reformat-ext4", "bs2", "json", "rescue", "espfmt",
+                            "refuse"):
                 self.assertNotIn(word, keys.only_text(data, variant), (p.name, word, variant))
 
     def test_the_variant_lines_are_as_they_were(self):
@@ -173,7 +179,7 @@ class NoRow(unittest.TestCase):
         return bash(script, {} if value is None else {"HT_NO_T2_ROW": value})
 
     def test_no_row(self):
-        for path in (HT1, BSD):
+        for path in (HT1, BSD, OFF):
             self.assertEqual(self.row(path, None).stdout, "row\n")
             r = self.row(path, "1")
             self.assertEqual((r.stdout, r.returncode), ("", 0), r)
@@ -183,13 +189,43 @@ class NoRow(unittest.TestCase):
 
     def test_it_comes_after_the_drivers_own(self):
         # (Its ht_t2_row is the last one defined before the run starts.)
-        for path in (HT1, BSD):
+        for path in (HT1, BSD, OFF):
             text = path.read_text()
             head = text[:text.index("\nht_paths")]
             last = head.rindex("ht_t2_row() {")
             self.assertLess(head.rindex("# t2-only: no-t2-row"), last, path.name)
             self.assertGreater(head.index("# t2-only-end", last), last)
             self.assertNotIn("# t2-only:", head[head.rindex("# t2-only: no-t2-row") + 1:last], path.name)
+
+
+class Offline(unittest.TestCase):
+    """ht1-offline.sh (Redox, Sculpt, Qubes OS; ht1.sh hands them over before it reads its
+    settings) refuses the comparison settings it doesn't do, before anything is made."""
+
+    SETTINGS = (("redump", "HT_SOURCE_REDUMP", "base=/x/bko-holt"), ("key-file-from", "HT_KEY_FILE_FROM", "boot"),
+                ("new-passphrase", "HT_NEW_PASSPHRASE", "1"), ("guest-key", "HT_GUEST_KEY", "/x/key"),
+                ("probe", "HT_PROBE", "/x/probe.sh"))
+
+    def test_refused(self):
+        for name, var, value in self.SETTINGS:
+            (block,) = blocks(OFF, name)
+            r = bash("set -uo pipefail\n" + block, {var: value})
+            self.assertEqual((r.returncode, r.stdout), (2, ""), (var, r))
+            self.assertIn(f"{var}: ", r.stderr)
+            self.assertIn("not ht1-offline.sh's", r.stderr)
+            self.assertEqual(bash("set -uo pipefail\n" + block).returncode, 0, var)
+            self.assertEqual(bash("set -uo pipefail\n" + block, {var: ""}).returncode, 0, var)
+
+    def test_before_anything_is_made(self):
+        # (After the lib, whose ht_t2_row HT_NO_T2_ROW=1's replaces; before ht_paths and
+        # ht_begin, which make the run's directories.)
+        text = OFF.read_text()
+        lib, made = text.index('\n. "$HERE/ht1-lib.sh"\n'), text.index("\nht_paths")
+        self.assertLess(made, text.index("\nht_begin"))
+        for name, _, _ in self.SETTINGS + (("no-t2-row", "", ""),):
+            at = text.index(f"\n# t2-only: {name}\n")
+            self.assertLess(lib, at, name)
+            self.assertLess(text.index("\n# t2-only-end\n", at), made, name)
 
 
 class KeyFileFrom(unittest.TestCase):
@@ -245,6 +281,203 @@ class KeyFileFrom(unittest.TestCase):
         out = bash(script).stdout.splitlines()
         self.assertEqual(out[:5], [f"{s} --map vda=vdb" for s in ("partition", "assemble", "format", "mount", "restore")])
         self.assertEqual(out[5:], [f"{s} --map vda=vdb --key-file c=/k" for s in ("boot", "close")])
+
+
+# load.log's assemble stage on chimera-uefi (KL-M's runs, logs/rebuild-load.log: the lines as
+# load writes them, a made-up UUID): the temporary key, its luksFormat, the open.
+UUID = "0b1c2d3e-4f50-6172-8394-a5b6c7d8e9f0"
+PBKDF = "--pbkdf=argon2id --pbkdf-memory=1048576 --pbkdf-parallel=4 --pbkdf-force-iterations=8"
+FORMAT2 = ("cryptsetup luksFormat --batch-mode --type=luks2 --cipher=aes-xts-plain64 --key-size=512 --sector-size=512 "
+           f"--offset=32768 {PBKDF} --hash=sha256 --luks2-metadata-size=16384 --luks2-keyslots-size=16744448 "
+           f"--uuid={UUID} --key-file=/run/bko-holt/keys/{{key}} {{dev}}\n")
+FORMAT1 = ("cryptsetup luksFormat --batch-mode --type=luks1 --cipher=aes-xts-plain64 --key-size=512 --hash=sha256 "
+           f"--offset=4096 --pbkdf-force-iterations=2000 --uuid={UUID} --key-file=/run/bko-holt/keys/{{key}} {{dev}}\n")
+
+
+def assemble_log(*formats, key="cryptroot", dev="/dev/vdb2", more=""):
+    head = ('==== bko-holt load 0.2.6 ["/mnt/share/bko-holt", "load", "/mnt/share/layout.json", "--map", "vda=vdb", '
+            '"--erase", "/dev/vdb", "--no-nvram", "--only", "assemble", "--commit"]\n==== stage assemble\n'
+            "mkdir -p -m 700 /run/bko-holt/keys\n\n\n"
+            f"# {key} unlocks with the key file /etc/cryptsetup-keys.d/{key}.key on the restored system; until that's restored, a temporary key\n"
+            f"dd if=/dev/urandom of=/run/bko-holt/keys/{key} bs=64 count=1 status=none\n\n\n")
+    body = "".join(f"# LUKS2 on {dev}\n" + f.format(key=key, dev=dev) + "\n\n" for f in formats)
+    return head + body + more + f"cryptsetup open --key-file=/run/bko-holt/keys/{key} {dev} {key}\n==== stage assemble done\n"
+
+
+class NewPassphrase(unittest.TestCase):
+    """HT_NEW_PASSPHRASE: between restore and boot, the share's passphrase added with the temporary key."""
+
+    def setUp(self):
+        t = tempfile.TemporaryDirectory(prefix="ht1-cmp-")
+        self.addCleanup(t.cleanup)
+        self.t = Path(t.name)
+        self.r, self.s = self.t / "r", self.t / "share"
+        (self.r / "logs").mkdir(parents=True)
+        self.s.mkdir()
+        self.layout([{"name": "cryptroot", "device": f"UUID={UUID}", "key_file": "/etc/cryptsetup-keys.d/cryptroot.key",
+                      "options": ["luks", "discard"]}])
+
+    def layout(self, crypttab):
+        (self.s / "layout.json").write_text(json.dumps({"storage": {"crypttab": crypttab}}))
+
+    def settings(self, **env):
+        script = "set -uo pipefail; KFF=${K:-}\n" + blocks(HT1, "new-passphrase")[0] + 'echo "[$NEWPASS]"\n'
+        return bash(script, env)
+
+    def test_settings(self):
+        self.assertEqual(self.settings().stdout, "[]\n")
+        good = {"HT_NEW_PASSPHRASE": "1", "K": "boot", "HT_NO_T2_ROW": "1"}
+        for change in ({}, {"K": "format"}, {"K": "mount"}, {"K": "restore"},
+                       {"HT_THROUGH": "boot"}, {"HT_THROUGH": "close"}):
+            r = self.settings(**dict(good, **change))
+            self.assertEqual((r.stdout, r.returncode), ("[1]\n", 0), (change, r))
+        # (close: the boot stage gets no --key-file, so its key step is the same for either
+        # bko-holt, one keyslot left.)
+        for change, said in (({"HT_NEW_PASSPHRASE": "yes"}, "1 or unset"), ({"HT_NEW_PASSPHRASE": "0"}, "1 or unset"),
+                             ({"K": ""}, "not none"), ({"K": "partition"}, "not partition"), ({"K": "assemble"}, "not assemble"),
+                             ({"K": "close"}, "not close"),
+                             ({"HT_NO_T2_ROW": ""}, "HT_NO_T2_ROW=1"), ({"HT_NO_T2_ROW": "0"}, "HT_NO_T2_ROW=1"),
+                             ({"HT_THROUGH": "restore"}, "HT_THROUGH=restore"), ({"HT_THROUGH": "partition"}, "HT_THROUGH")):
+            r = self.settings(**dict(good, **change))
+            self.assertEqual(r.returncode, 2, (change, r))
+            self.assertIn("HT_NEW_PASSPHRASE", r.stderr, change)
+            self.assertIn(said, r.stderr, change)
+            self.assertEqual(r.stdout, "", change)
+        r = bash("set -uo pipefail\n" + blocks(BSD, "new-passphrase")[0], {"HT_NEW_PASSPHRASE": "1"})
+        self.assertEqual(r.returncode, 2, "ht1-bsd.sh refuses it")
+        self.assertIn("ht1.sh's alone", r.stderr)
+        self.assertEqual(bash("set -uo pipefail\n" + blocks(BSD, "new-passphrase")[0]).returncode, 0)
+
+    def add(self, log, keys="--key-file cryptroot=/mnt/share/passphrase", **rcs):
+        """newpass_add over the fake rescuer's LOG; RCS: CAT_RC, ADD_RC, TEST_RC, CMP_RC."""
+        (self.r / "load.log").write_text(log)
+        (self.r / "calls").unlink(missing_ok=True)
+        script = (STUBS + f"R={self.r} S={self.s} rkey=rk\nKFF=boot KFF_KEYS=({keys})\n" + blocks(HT1, "new-passphrase")[0]
+                  + 'sshk() { local k=$1; shift; echo "ssh $k TMO=${TMO:-} $1" >> "$R/calls"\n'
+                  + '  case $1 in\n'
+                  + '    "cat /run/bko-holt/log/load.log") [ "${CAT_RC:-0}" = 0 ] || { echo "no answer" >&2; return "$CAT_RC"; }; cat "$R/load.log" ;;\n'
+                  + '    "cryptsetup luksAddKey "*) echo "luksAddKey said this"; return "${ADD_RC:-0}" ;;\n'
+                  + '    "cryptsetup open --test-passphrase "*) echo "LUKS header information"; return "${TEST_RC:-0}" ;;\n'
+                  + '    "cmp -s "*) return "${CMP_RC:-0}" ;;\n'
+                  + '    *) echo "unexpected: $1" >&2; return 99 ;;\n  esac\n}\n'
+                  + 'newpass_add; echo "rc=$?"\n')
+        r = bash(script, {k: str(v) for k, v in rcs.items()})
+        calls = (self.r / "calls").read_text().splitlines() if (self.r / "calls").exists() else []
+        return r, calls
+
+    ADD2 = (f"cryptsetup luksAddKey --key-file=/run/bko-holt/keys/cryptroot {PBKDF} --hash=sha256 /dev/vdb2 /mnt/share/passphrase")
+    CHECK = ("cryptsetup open --test-passphrase --key-file=/mnt/share/passphrase /dev/vdb2; r=$?; "
+             "cryptsetup luksDump /dev/vdb2; exit $r")
+    CMP = "cmp -s /mnt/share/passphrase /mnt/bko-target/etc/cryptsetup-keys.d/cryptroot.key"
+
+    def test_luks2(self):
+        r, calls = self.add(assemble_log(FORMAT2))
+        self.assertEqual(r.stderr, "", r)
+        self.assertEqual(calls, ["ssh rk TMO=120 cat /run/bko-holt/log/load.log", f"ssh rk TMO=600 {self.ADD2}",
+                                 f"ssh rk TMO=600 {self.CHECK}", f"ssh rk TMO=120 {self.CMP}"])
+        self.assertEqual(r.stdout, "note: HT_NEW_PASSPHRASE: cryptroot: /mnt/share/passphrase added to /dev/vdb2 with the temporary key, "
+                                   f"as assemble's prompt for a new passphrase would have, and opens it: {self.ADD2}; "
+                                   "the restored key file /etc/cryptsetup-keys.d/cryptroot.key has its bytes\nrc=0\n")
+        self.assertEqual((self.r / "logs/rebuild-newpass.txt").read_text(),
+                         f"+ {self.ADD2}\nluksAddKey said this\n+ {self.CHECK}\nLUKS header information\n")
+        self.assertEqual((self.r / "logs/rebuild-newpass-load.log").read_text(), assemble_log(FORMAT2))
+
+    def test_luks1(self):
+        # (LUKS1's --hash is its header's, which luksAddKey doesn't take: the prompt's has none.)
+        r, calls = self.add(assemble_log(FORMAT1, dev="/dev/vdb3"))
+        self.assertIn("rc=0", r.stdout)
+        self.assertEqual(calls[1], "ssh rk TMO=600 cryptsetup luksAddKey --key-file=/run/bko-holt/keys/cryptroot "
+                                   "--pbkdf-force-iterations=2000 /dev/vdb3 /mnt/share/passphrase")
+        self.assertIn("--key-file=/mnt/share/passphrase /dev/vdb3; r=$?", calls[2])
+
+    def test_the_key_files_bytes(self):
+        for rc, said in ((1, "the restored key file /etc/cryptsetup-keys.d/cryptroot.key has other bytes\n"),
+                         (2, "whether the restored key file /etc/cryptsetup-keys.d/cryptroot.key has its bytes couldn't be read\n"),
+                         (255, "couldn't be read\n")):
+            r, _ = self.add(assemble_log(FORMAT2), CMP_RC=rc)
+            self.assertIn(said, r.stdout, rc)
+            self.assertIn("rc=0", r.stdout, "a note, never a verdict")
+            self.assertNotRegex(r.stdout, r"(?m)^(PASS|FAIL|HARNESS) ")
+        for tab in ([], [{"name": "other", "key_file": "/k"}], [{"name": "cryptroot", "key_file": "none"}],
+                    [{"name": "cryptroot", "key_file": None}]):
+            self.layout(tab)
+            r, calls = self.add(assemble_log(FORMAT2))
+            self.assertEqual(len(calls), 3, (tab, calls))
+            self.assertRegex(r.stdout, r"and opens it: cryptsetup luksAddKey [^;]*\nrc=0\n$", tab)
+        (self.s / "layout.json").write_text("{")
+        r, calls = self.add(assemble_log(FORMAT2))
+        self.assertIn("rc=0", r.stdout, "a layout it can't read only leaves the note out")
+        self.assertEqual(len(calls), 3)
+
+    def test_a_name_with_a_slash(self):
+        r, calls = self.add(assemble_log(FORMAT2, key="luks_root"), keys="--key-file luks/root=/mnt/share/passphrase")
+        self.assertIn("rc=0", r.stdout)
+        self.assertIn("note: HT_NEW_PASSPHRASE: luks/root: /mnt/share/passphrase added", r.stdout)
+        self.assertTrue(calls[1].startswith("ssh rk TMO=600 cryptsetup luksAddKey --key-file=/run/bko-holt/keys/luks_root "), calls)
+
+    def test_the_last_luksformat(self):
+        # (An assemble run twice: the luksFormat that made the container is the last, and a
+        # prompt's luksAddKey after an earlier one is no prompt of this one's.)
+        first = FORMAT2.replace("--pbkdf-memory=1048576", "--pbkdf-memory=65536")
+        asked = f"cryptsetup luksAddKey --key-file=/run/bko-holt/keys/cryptroot {PBKDF} --hash=sha256 /dev/vdb2\n"
+        r, calls = self.add(assemble_log(first) + asked + assemble_log(FORMAT2))
+        self.assertIn("rc=0", r.stdout)
+        self.assertEqual(calls[1], f"ssh rk TMO=600 {self.ADD2}")
+
+    def test_a_zfs_root_is_left(self):
+        r, calls = self.add(assemble_log(FORMAT2),
+                            keys="--key-file cryptroot=/mnt/share/passphrase --key-file rpool=/mnt/share/passphrase")
+        self.assertIn("note: HT_NEW_PASSPHRASE: rpool: load.log has no luksFormat with the temporary key /run/bko-holt/keys/rpool, "
+                      "so it isn't a container assemble made with it: left as it is\n", r.stdout)
+        self.assertIn("note: HT_NEW_PASSPHRASE: cryptroot: /mnt/share/passphrase added", r.stdout)
+        self.assertIn("rc=0", r.stdout)
+        self.assertEqual(sum("luksAddKey" in c for c in calls), 1)
+
+    def harness(self, log, said, **rcs):
+        r, calls = self.add(log, **rcs)
+        self.assertIn("HARNESS HT_NEW_PASSPHRASE: " + said, r.stdout)
+        self.assertIn("rc=1", r.stdout)
+        self.assertNotIn("note: HT_NEW_PASSPHRASE: cryptroot: /mnt/share/passphrase added", r.stdout)
+        return calls
+
+    def test_harness(self):
+        calls = self.harness(assemble_log(), "assemble made no container with load's temporary key")
+        self.assertEqual(calls, ["ssh rk TMO=120 cat /run/bko-holt/log/load.log"])
+        calls = self.harness(assemble_log(FORMAT2.replace("--key-file=", "--key-slot=1 --key-file=")),
+                             "cryptroot: its luksFormat names a keyslot (--key-slot=1)")
+        self.assertEqual(len(calls), 1, "nothing added")
+        asked = f"cryptsetup luksAddKey --key-file=/run/bko-holt/keys/cryptroot {PBKDF} --hash=sha256 /dev/vdb2\n"
+        calls = self.harness(assemble_log(FORMAT2, more=asked), "cryptroot: assemble asked for a new passphrase itself (cryptsetup luksAddKey")
+        self.assertEqual(len(calls), 1, "nothing added")
+        calls = self.harness(assemble_log(FORMAT2), "cryptroot: its luksAddKey failed (logs/rebuild-newpass.txt: luksAddKey said this)",
+                             ADD_RC=1)
+        self.assertEqual(len(calls), 2, "no check after a failed add")
+        self.harness(assemble_log(FORMAT2), "cryptroot: /mnt/share/passphrase doesn't open /dev/vdb2 after its luksAddKey", TEST_RC=2)
+        calls = self.harness(assemble_log(FORMAT2), "the rescuer's load.log couldn't be read before the boot stage", CAT_RC=255)
+        self.assertEqual(len(calls), 1)
+        self.assertIn("no answer", (self.r / "logs/rebuild-newpass.txt").read_text())
+
+    def test_the_loop_runs_it_before_boot(self):
+        """The stage loop's line, run: before the boot stage alone, and a failure ends the rebuild there."""
+        line = next(b for b in blocks(HT1, "new-passphrase") if "newpass_add ||" in b)
+        script = (STUBS + 'newpass_add() { echo "added"; return "${ADD:-0}"; }\nkept_or_down() { echo down; }\n'
+                  + "loop() {\n  local s\n  for s in partition assemble format mount restore boot close; do\n"
+                  + line + '  echo "$s"\n  done\n}\nNEWPASS=${NP-1}; loop; echo end\n')
+        self.assertEqual(bash(script).stdout.split(), ["partition", "assemble", "format", "mount", "restore", "added", "boot", "close", "end"])
+        self.assertEqual(bash(script, {"ADD": "1"}).stdout.split(), ["partition", "assemble", "format", "mount", "restore", "added", "down", "end"])
+        self.assertEqual(bash(script, {"NP": ""}).stdout.split(), ["partition", "assemble", "format", "mount", "restore", "boot", "close", "end"])
+
+    def test_where_it_is(self):
+        text = HT1.read_text()
+        self.assertEqual(len(blocks(HT1, "new-passphrase")), 3)
+        # After HT_KEY_FILE_FROM's settings, whose KFF it reads.
+        self.assertLess(text.index("    KFF=$HT_KEY_FILE_FROM\n"), text.index("# t2-only: new-passphrase\n# HT_NEW_PASSPHRASE=1"))
+        self.assertIn('[[ -z $NEWPASS ]] || ht_note "set for a test: HT_NEW_PASSPHRASE=1"', blocks(HT1, "new-passphrase")[1])
+        body = re.search(r"^phase_rebuild\(\) {.*?^}\n", text, re.M | re.S).group(0)
+        call = body.index("[[ -z $NEWPASS || $s != boot ]] || newpass_add || { kept_or_down; return; }")
+        self.assertLess(body.index('kff_split "${flags[@]}"'), call, "after KFF_KEYS are split off")
+        self.assertLess(body.index("for ((k = 0; k < ${#stages[@]}; k++)); do"), call)
+        self.assertLess(call, body.index('TMO=3600 load_step 0 "$tag" "${map[@]}"'))
 
 
 def bsd_dump(boot_code, name="vtbd0p1", disk="vtbd0", more=()):

@@ -57,7 +57,7 @@ The defaults, as asked:
 | `test2/failed` | Kept 14 days |
 | Named leftovers (imgspeed, bs2fix, prepog-*, imgspeed*-wt) | Kept 3 days |
 | Leftovers known by their name's shape (`*-wt`, rel-*, *-holt, …) | Kept 14 to 21 days |
-| holt-warm tags | Deleted after 3 idle days (a cold build brings them back) |
+| holt-warm tags | Deleted after 3 idle days (a cold build brings them back); between the nights `holt-warm test` caps their size (below) |
 | bko-audit's target and gocache | Deleted after 14 idle days |
 | kdl-k1 (KDE Linux, paused to 2027-01-11) | Archived after 2 idle days, then deleted |
 
@@ -72,6 +72,16 @@ the tag changed (the newest mtime or ctime in it): every `holt-warm test TAG` to
 `TAG/.last-used` before its rsync and its build writes `target/`. A test that is running is
 kept by the guards: its cmp-run.sh and `.holt-warm-host.sh test` command lines name the tag's
 path, cargo has its cwd and files in it, and it changed in the last 6 hours.
+
+The rule by age alone let them grow (2026-12-23: 63 tags, 215 GiB on chopin), so the user also
+capped their size per host. That is no work of the janitor's, and needs no sync of the hosts:
+each `holt-warm test TAG` starts, in the background on its host, a prune of the root to 80 GiB
+(`BKO_HOLT_WARM_CAP`; 0: none). While the root holds more, the tag idle longest loses its cargo
+target dirs, then the next. Its src and logs stay, until 3 days after that (the prune changed
+the tag). Spared are TAG, every tag used or changed in the last 2 hours, and what is open,
+locked or named on a command line, as here; so the root can stay above the cap, and
+`/bkoscratch/holt-warm/.prune.log` then says so. By hand:
+`testvm/holt-warm prune --cap 80 --dry-run`.
 
 ## Guards (in the script, whatever the rules say)
 

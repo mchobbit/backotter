@@ -92,7 +92,10 @@ class Plan(unittest.TestCase):
                 mock.patch.dict(B.LISTED, clear=True), mock.patch.dict(B.CEILINGS, clear=True), \
                 mock.patch.dict(B.SCRATCH, clear=True), mock.patch.dict(B.COUNTS, {"sweep": AR.T0}), \
                 mock.patch.object(B, "rooms_of", lambda so: {h: {"free": 500 << 30, "sources": {}} for h in so}), \
+                mock.patch.object(RM, "GROW_SAMPLE", 5), \
                 contextlib.redirect_stdout(out), contextlib.redirect_stderr(err):
+            # (GROW_SAMPLE: the largest cases' room estimated over 5 seeds a source and tier, not
+            # 200, which was 40 s of CPU here: test_bs2_lane.py holds that estimate to bs2-host's.)
             B.all_plan()
         t = out.getvalue()
         self.assertRegex(t, r"(?m)^redox +\S+ +1000 +20 +0 ")

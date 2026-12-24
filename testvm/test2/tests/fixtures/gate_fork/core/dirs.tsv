@@ -1,0 +1,5 @@
+ext4	0	 
+btrfs	0	 
+jfs	0	mkfs.jfs version 1.1.15, 04-Mar-2011   Format completed successfully.  131072 kilobytes total disk space. 
+bcachefs	0	formatting at version per_dev_fragmentation_lru (1.39) to match the running kernel (these tools support inline_data_csum (1.40)); the filesystem will be initialized when it is first mounted 
+zfs	0	 

@@ -454,7 +454,7 @@ class BootState(unittest.TestCase):
 
     def test_another_system_is_not_it(self):
         self.assertEqual(self.run_script(self.SH, release=False)[0], "init sysv-rc")
-        self.assertEqual(self.run_script(self.HT, release=False), ["unknown init"])
+        self.assertEqual(self.run_script(self.HT, release=False), ["sysv-rc runlevel 3"])
 
     def test_the_two_tables_are_one(self):
         table, none = re.search(r'^RCD_DAEMONS="(.*)"$', self.SH, re.M)[1], re.search(r'^RCD_NONE="(.*)"$', self.SH, re.M)[1]

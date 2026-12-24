@@ -1,0 +1,675 @@
+#!/usr/bin/env python3
+"""BackShot1's layout comparison: the restored system's bko-holt dump against
+the source's, by HoltTest1's judge.py (beside this script on the drive).
+
+bs1-layout [--reformat MOUNT=TYPE]... [--fit-pct PCT] LAYOUT AFTER
+
+LAYOUT is a run's layout.json, AFTER a restore's after.json (bs1-verify's).
+--reformat and --fit-pct are what bs1-restore was given (the PCT of
+--fit-largest, only where load's plan says it fitted the layout).  A target
+bigger than the source's disk, with no fit, is judge.py's --grow.
+
+judge.py compares two boots of one virtual machine, field by field, and knows
+what may differ between those.  On a real machine more does that isn't the
+layout's: the firmware makes boot entries, other drives are plugged in, the
+kernel names disks in the order it finds them, a source wasn't started again
+since its last update.  Each of RULES takes one such thing out of both dumps,
+or makes it the same in the two, before judge.py reads them, and says so
+("allowed: ...").  A rule has its fields and its condition; in any other state
+the same field is judge.py's to report.  A rule comes after its difference was
+seen and its cause is known: most name the backups whose restore had it, of
+the 80 kept pairs of dumps (README.md, "After the first boot: the layout
+comparison").
+
+Prints the rules' lines and judge.py's (DIFF KEY: SOURCE -> RESTORED; the
+storage's before the boot's, as bs1-verify shows only the first 40; of a value
+over LONG characters only the part around the first difference, "(cut: ...)"),
+and last "differences: N".  Exit 0: none; 1: some; 2: it couldn't be made.
+"""
+
+import json
+import os
+import re
+import subprocess
+import sys
+import tempfile
+
+
+def get(d, *path):
+    """The value at PATH, dict keys, in D; None where there is none."""
+    for k in path:
+        d = d.get(k) if isinstance(d, dict) else None
+    return d
+
+
+def rows(d, *path):
+    """The dicts in the list at PATH in D."""
+    v = get(d, *path)
+    return [x for x in v if isinstance(x, dict)] if isinstance(v, list) else []
+
+
+def walk(v, fn):
+    """V with FN applied to every string in it, dict keys too."""
+    if isinstance(v, dict):
+        return {fn(k): walk(x, fn) for k, x in v.items()}
+    if isinstance(v, list):
+        return [walk(x, fn) for x in v]
+    return fn(v) if isinstance(v, str) else v
+
+
+def show(v):
+    s = v if isinstance(v, str) else json.dumps(v)
+    return s if len(s) <= 90 else s[:87] + "..."
+
+
+def drop(both, *path):
+    """The key at PATH's end taken out of both dumps; what it was, if they differed."""
+    old = [get(d, *path) for d in both]
+    for d in both:
+        if isinstance(get(d, *path[:-1]), dict):
+            get(d, *path[:-1]).pop(path[-1], None)
+    return [f"{path[-1]} {show(old[0])} -> {show(old[1])}"] if old[0] != old[1] else []
+
+
+def sides(a, b):
+    """What only the source's (A) and only the restored one's (B) list has."""
+    return [f"{x} (source)" for x in a if x not in b] + [f"{x} (restored)" for x in b if x not in a]
+
+
+def devices(d):
+    """The dump's block devices: its disks, their partitions, dm, md and others."""
+    disks = rows(d, "storage", "disks")
+    return disks + [p for x in disks for p in rows(x, "partitions")] + \
+        [x for k in ("dm_devices", "md_arrays", "other_devices") for x in rows(d, "storage", k)]
+
+
+def links(x):
+    """A device's links in /dev, those of X["links"]."""
+    return [s for s in x.get("links") or [] if isinstance(s, str)]
+
+
+def path(x):
+    """A device's own path: its name in /dev/mapper, else the kernel's."""
+    mapper = get(x, "dm", "dm_name")
+    return f"/dev/mapper/{mapper}" if mapper else f"/dev/{x.get('name')}"
+
+
+def names(x):
+    """Every path a device goes by."""
+    return {path(x), f"/dev/{x.get('name')}", *links(x)}
+
+
+def zvol(x):
+    """Whether a disk is a ZFS volume (Ubuntu's keystore, zd0): inside the pool, of the size it gives it."""
+    return bool(re.match(r"zd\d", str(x.get("name")))) or any(s.startswith("/dev/zvol/") for s in links(x))
+
+
+def internal(d):
+    """The dump's one real disk (--only-disk; a ZFS volume has no serial number), or None."""
+    found = [x for x in rows(d, "storage", "disks") if x.get("serial")]
+    return found[0] if len(found) == 1 else None
+
+
+def words(d):
+    """The running kernel's command line, by words (the dump's last one ends in a newline)."""
+    return [str(w).strip() for w in get(d, "boot", "cmdline", "words") or []]
+
+
+# ---- the drives and their names
+
+def other_drives(both):
+    """The backup drive, the stick, any other disk: the dump is of the internal
+    disk alone (--only-disk), but its mounts are the running system's.  Only a
+    source in /dev that is no device of the dump."""
+    out = []
+    for d in both:
+        own = set().union(*map(names, devices(d)))
+        out.append([])
+        for k in ("mounts", "backup_sources"):
+            there = [m for m in rows(d, "storage", k) if m.get("device") is None
+                     and str(m.get("source") or "").startswith("/dev/") and m["source"] not in own]
+            if there:
+                d["storage"][k] = [m for m in d["storage"][k] if m not in there]
+                out[-1] += [f"{m['source']} at {m['target']}" for m in there if "target" in m]
+    return sides(*out)
+
+
+def vdev_names(both):
+    """A ZFS vdev under another name of the same partition or volume: load makes
+    the pool on /dev/nvme0n1p2, where an installer took a by-id or by-partuuid
+    name (cachyos, debian-13-20261119, void, ubuntu-26.10).  ZFS finds its
+    vdevs by GUID."""
+    out = []
+    for d in both:
+        name = {s: path(x) for x in devices(d) for s in names(x)}
+        name.update({f"/dev/disk/by-partuuid/{x.get('uuid')}": path(x) for x in devices(d) if "number" in x})
+        out.append([])
+        if isinstance(get(d, "storage", "zfs"), dict):
+            used = []
+            d["storage"]["zfs"] = walk(d["storage"]["zfs"], lambda s: used.append(s) or name[s] if s in name else s)
+            out[-1] = sorted({s for s in used if name[s] != s})
+    return sides(*out)
+
+
+def kernel_names(both):
+    """The kernel's name for the disk, and the devices' numbers: given in the
+    order the kernel finds them (easyos: the numbers; a SATA disk is sdb beside
+    the stick and sda without it), and by the kind of disk, on another testbed."""
+    src, dst = both
+    out = []
+    old, now = (str(get(internal(d), "name")) for d in both)
+    if old != now and "None" not in (old, now):
+        # nvme1n1 and nvme1n1p3, sdb and sdb3; not a name of the layout's, nvme1n1p3_crypt.
+        word = re.compile(rf"(?<![\w-]){re.escape(now)}(?:{'p' if now[-1].isdigit() else ''}(\d+))?(?![\w-])")
+        part = old + "p" * old[-1].isdigit()
+        new = walk(dst, lambda s: word.sub(lambda m: part + m[1] if m[1] else old, s))
+        dst.clear()
+        dst.update(new)
+        out = [f"{old} is {now} now"]
+    n = [[x.pop("devno", None) for x in devices(d)] for d in both]
+    return out or (["device numbers"] if len(n[0]) == len(n[1]) and n[0] != n[1] else [])
+
+
+def other_machine(both):
+    """The backup restored on another testbed, or onto another disk (its serial
+    number says so): what names the machine, and the disk's make
+    (alpine-3.24.4-20261116, the X13's, on the A100)."""
+    a, b = map(internal, both)
+    if not a or not b or a["serial"] == b["serial"]:
+        return []
+    out = [f"disk {a.get('model')} {a['serial']} -> {b.get('model')} {b['serial']}"]
+    dmi = [get(d, "host", "dmi") or {} for d in both]
+    if dmi[0].get("product_uuid") != dmi[1].get("product_uuid"):
+        out.append(f"machine {show(dmi[0].get('product_version'))} -> {show(dmi[1].get('product_version'))}")
+        drop(both, "host", "dmi")
+        drop(both, "boot", "efi", "timeout_seconds")
+    for d in both:
+        for x in rows(d, "storage", "disks"):
+            for k in ("model", "vendor", "serial", "wwid", "firmware_revision", "transport", "rotational", "discard"):
+                x.pop(k, None)
+        for x in devices(d):
+            x["links"] = [s for s in links(x) if not re.match(r"/dev/disk/by-(id/(?!dm-|lvm-|md-)|path/)", s)]
+    return out
+
+
+def by_hand(both):
+    """A filesystem of the disk that was mounted by hand as the source was
+    dumped, in no fstab, and that nothing mounts now (the A100's /mnt/debian
+    and /srv/btr): bs1-common's mount_unlisted has its files compared.  Only
+    below the directories people mount things at."""
+    src, dst = both
+    known = {f.get("file") for f in rows(src, "storage", "fstab")} | {m.get("target") for m in rows(dst, "storage", "mounts")}
+    gone = {m["target"] for m in rows(src, "storage", "mounts") if m.get("device") and m.get("target") not in known
+            and re.match(r"/(mnt|media|srv|run/media)/.", str(m.get("target")))}
+    if gone:
+        st = src["storage"]
+        st["mounts"] = [m for m in st["mounts"] if m.get("target") not in gone]
+        st["backup_sources"] = [m for m in st.get("backup_sources") or [] if m.get("path") not in gone]
+        for x in devices(src):
+            x["mounted_at"] = [t for t in x.get("mounted_at") or [] if t not in gone]
+    return sorted(gone)
+
+
+def stale_label(both):
+    """udev's by-label and by-uuid links to the whole of a partitioned disk: of
+    a filesystem that had it before (zorin-18: CachyOS's ZFS label).  The
+    restored disk was wiped first."""
+    out = []
+    for a, b in zip(*(rows(d, "storage", "disks") for d in both)):
+        if a.get("partition_table") and a.get("content") is None and b.get("content") is None:
+            old = [s for s in links(a) if re.match(r"/dev/disk/by-(label|uuid)/", s) and s not in links(b)]
+            if old:
+                a["links"] = [s for s in links(a) if s not in old]
+                out += old
+    return out
+
+
+def designators(both):
+    """udev's by-designator links, which a newer systemd makes (solus): where
+    only one side has any.  They follow from the partition types."""
+    def of(x):
+        return [s for s in links(x) if s.startswith("/dev/disk/by-designator/")]
+    has = [any(map(of, devices(d))) for d in both]
+    if has[0] == has[1]:
+        return []
+    for d in both:
+        for x in devices(d):
+            x["links"] = [s for s in links(x) if s not in of(x)]
+    return ["only on the " + ("source" if has[0] else "restored system")]
+
+
+# ---- the firmware and the loaders
+
+def unread_variables(both):
+    """One dump couldn't read the UEFI variables (easyos mounts no efivarfs, and
+    bs1-verify does, for its own check): all that only they tell."""
+    seen = [get(d, "firmware", "efivars_readable") for d in both]
+    if seen not in ([False, True], [True, False]):
+        return []
+    for path in (("firmware", "efivars_readable"), ("firmware", "secure_boot"), ("firmware", "setup_mode"), ("boot", "efi", "loader_interface"),
+                 ("boot", "efi", "timeout_seconds"), ("boot", "efi", "entries"), ("boot", "efi", "shim_variables")):
+        drop(both, *path)
+    if "unknown" in [get(d, "boot", "loader", "name") for d in both]:
+        drop(both, "boot", "loader", "name")
+    for d in both:
+        d["warnings"] = [w for w in d.get("warnings") or [] if "no UEFI variables read" not in str(w)]
+    return ["none read on the " + ("restored system" if seen[0] else "source")]
+
+
+def firmware_entry(both):
+    """"UEFI OS", which the A100's firmware (AMI's) makes for a disk whose ESP
+    has the removable path, where only one side has it."""
+    def made(d):
+        return [e for e in rows(d, "boot", "efi", "entries") if e.get("description") == "UEFI OS"
+                and re.fullmatch(r"(?i)\\efi\\boot\\boot[a-z0-9]+\.efi", str(e.get("file") or ""))]
+    a, b = map(made, both)
+    if bool(a) == bool(b):
+        return []
+    efi = both[0 if a else 1]["boot"]["efi"]
+    efi["entries"] = [e for e in efi["entries"] if e not in a + b]
+    return ["only on the " + ("source" if a else "restored system")]
+
+
+def bsd_entries(both):
+    """FreeBSD's dump keeps efibootmgr -v's text, with other disks' entries (the
+    stick's): those whose HD() path is no partition of the disk.  (Linux's
+    entries are judge.py's --nvram-kept's, which leaves such ones out.)"""
+    out = []
+    for d in both:
+        text = get(d, "boot", "efibootmgr")
+        out.append([])
+        if not isinstance(text, str):
+            continue
+        own = {str(p.get("uuid")).lower() for x in rows(d, "storage", "disks") for p in rows(x, "partitions")}
+        keep, skip = [], False
+        for line in text.splitlines():
+            if re.match(r"[ +]Boot[0-9A-Fa-f]{4}[* ]", line):
+                m = re.search(r"HD\(\d+,GPT,([0-9A-Fa-f-]+),", line)
+                skip = bool(m) and m.group(1).lower() not in own
+                if skip:
+                    out[-1].append(line[10:].split("HD(")[0].strip())
+            elif not line[:1].isspace():    # (an entry's further lines are indented)
+                skip = False
+            if not skip:
+                keep.append(line)
+        d["boot"]["efibootmgr"] = "\n".join(keep)
+    return sides(*out)
+
+
+def loader_copy(both):
+    """The loader's own path, where the ESP has the same file at both: the
+    firmware started the other copy (arch-20261118, chimera, debian-13-20261119:
+    EFI/BOOT/BOOTX64.EFI for EFI/systemd/systemd-bootx64.efi)."""
+    li = [get(d, "boot", "efi", "loader_interface") or {} for d in both]
+    x, y = (str(v.get("loader_image_identifier") or "").replace("\\", "/").strip("/").lower() for v in li)
+    same = {str(f.get("path")).lower(): str(f.get("same_as")).lower() for e in rows(both[1], "boot", "esps") for f in rows(e, "contents", "files")}
+    if x == y or not (same.get(x) == y or same.get(y) == x):
+        return []
+    was, li[1]["loader_image_identifier"] = li[1]["loader_image_identifier"], li[0]["loader_image_identifier"]
+    return [f"{was}, for {li[0]['loader_image_identifier']}"]
+
+
+def loader_version(both):
+    """The same loader or UKI stub in another version: the source had last been
+    started before its update (endeavouros, solus).  With it shim's
+    ShimRetainProtocol, which some versions of systemd-boot ask for."""
+    out = []
+    li = [get(d, "boot", "efi", "loader_interface") or {} for d in both]
+    for k in ("loader_info", "stub_info"):
+        x, y = (v.get(k) for v in li)
+        if x and y and x != y and x.split()[0] == y.split()[0]:
+            li[1][k] = x
+            out.append(f"{x} -> {y}")
+    for d in both if out else ():
+        if get(d, "boot", "efi", "shim_variables"):
+            d["boot"]["efi"]["shim_variables"] = [v for v in d["boot"]["efi"]["shim_variables"] if v != "ShimRetainProtocol"]
+    return out
+
+
+def loader_variables(both):
+    """systemd-boot's UEFI variables that the dump has only where they are set:
+    load restores none.  The firmware keeps them from any system that set them
+    (the A100's and the X13's token and timeout are in the dumps of GRUB's and
+    syslinux's systems too), so they tell of the machine, not of the source."""
+    return [x for k in ("loader_system_token", "loader_config_timeout", "loader_entry_oneshot")
+            for x in drop(both, "boot", "efi", "loader_interface", k)]
+
+
+def random_seed(both):
+    """systemd-boot's loader/random-seed, which systemd makes at a boot where the
+    ESP has none (solus)."""
+    has = []
+    for d in both:
+        has.append(False)
+        for esp in rows(d, "boot", "esps") + rows(d, "boot", "proxmox_boot", "esps"):
+            files = rows(esp, "contents", "files")
+            keep = [f for f in files if f.get("path") != "loader/random-seed"]
+            if len(keep) < len(files):
+                has[-1], esp["contents"]["files"] = True, keep
+    return ["only on the " + ("source" if has[0] else "restored system")] if has[0] != has[1] else []
+
+
+# ---- what one boot is, not the layout
+
+def older_entry(both):
+    """The source ran another entry than its loader's default, and the restored
+    system runs that default: the source had not been started again since its
+    last update (nixos, solus: loader.conf's default; biglinux: grub.cfg's).
+    What the running kernel says of itself, then."""
+    src, dst = both
+    ran = [str(get(d, "boot", "efi", "loader_interface", "loader_entry_selected") or "").lower() for d in both]
+    default = str(get(src, "boot", "systemd_boot", "loader_conf", "default") or "").lower()
+    # GRUB: the line without the disk's number and vt.handoff (grub_boot's).
+    line = [[re.sub(r"^BOOT_IMAGE=(\(hd\d+,\w+\))?", "", w) for w in words(d) if w != "vt.handoff=7"] for d in both]
+    grub = [re.sub(r"^\(hd\d+,\w+\)", "", w) for w in str(get(src, "boot", "grub", "grub_cfg", "default_linux") or "").split() if w != "$vt_handoff"]
+    if default and ran[0] != ran[1] == default:
+        out = [f"{ran[0]} ran, {default} is the default"]
+        li = [get(d, "boot", "efi", "loader_interface") for d in both]
+        li[1]["loader_entry_selected"] = li[0]["loader_entry_selected"]
+    elif grub and line[0] != line[1] == grub:
+        out = ["the restored command line is grub.cfg's default entry's, the source's wasn't"]
+    else:
+        return []
+    for path in (("boot", "cmdline"), ("os", "kernel_release"), ("os", "kernel_version")):
+        drop(both, *path)
+    for d in both:
+        for k in rows(d, "boot", "kernels", "installed"):
+            k.pop("running", None)
+    return out
+
+
+def grub_boot(both):
+    """GRUB's words for one boot: BOOT_IMAGE's disk number, which counts the
+    drives plugged in (rocky); vt.handoff=7, which Ubuntu's leaves out after a
+    boot that failed (elementary, mint-22.3); the environment block's
+    boot_success and boot_indeterminate (rocky, fedora-45)."""
+    out = []
+    if all(get(d, "boot", "cmdline") for d in both):
+        disk = [re.findall(r"BOOT_IMAGE=\((hd\d+),", str(get(d, "boot", "cmdline", "raw"))) for d in both]
+        if all(disk) and disk[0] != disk[1]:
+            out.append(f"BOOT_IMAGE's {disk[0][0]} -> {disk[1][0]}")
+        has = ["vt.handoff=7" in words(d) for d in both]
+        if has[0] != has[1]:
+            out.append("vt.handoff=7 only on the " + ("source" if has[0] else "restored system"))
+        for d in both:
+            c = d["boot"]["cmdline"] = walk(d["boot"]["cmdline"], lambda s: re.sub(r"(^|\bBOOT_IMAGE=)\(hd\d+,", r"\1(hd*,", s))
+            c["words"] = [w for w in words(d) if w != "vt.handoff=7"]
+            c["raw"] = str(c.get("raw")).replace(" vt.handoff=7", "")
+    for k in ("boot_success", "boot_indeterminate"):
+        out += drop(both, "boot", "grub", "grubenv", k)
+    return out
+
+
+def swap_priority(both):
+    """A swap's negative priority, the kernel's own numbering (solus: -2 with
+    Linux 6.18, -1 with 7.3); one that fstab gives isn't negative."""
+    out = []
+    for x, y in zip(*(rows(d, "storage", "swaps") for d in both)):
+        p, q = x.get("priority"), y.get("priority")
+        if isinstance(p, int) and isinstance(q, int) and p != q and p < 0 and q < 0:
+            y["priority"] = p
+            out.append(f"{y.get('file')} {p} -> {q}")
+    return out
+
+
+def random_swap(both):
+    """A swap with a new random key at each boot (crypttab's /dev/urandom:
+    ubuntu-26.10 on ZFS): mkswap gives it a new UUID each time."""
+    out = []
+    for d in both:
+        keyed = {c.get("name") for c in rows(d, "storage", "crypttab") if c.get("key_file") in ("/dev/urandom", "/dev/random")}
+        out.append([])
+        for x in rows(d, "storage", "dm_devices"):
+            if get(x, "dm", "dm_name") in keyed and get(x, "content", "type") == "swap":
+                old = x["content"].pop("uuid", None)
+                x["links"] = [s for s in links(x) if s != f"/dev/disk/by-uuid/{old}"]
+                out[-1].append(f"{get(x, 'dm', 'dm_name')} {old}")
+    return sides(*out)
+
+
+def puppy_boot(both):
+    """Puppy makes /etc/machine-id anew at each boot (dbus-uuidgen), and its save
+    layer's entries are counted as it runs."""
+    if not all(get(d, "boot", "puppy") for d in both):
+        return []
+    return drop(both, "host", "machine_id") + drop(both, "boot", "puppy", "save", "upper_entries")
+
+
+# ---- what load's boot stage makes again, and the dump's own words
+
+def grub_remade(both):
+    """load's boot stage runs grub-install and grub-mkconfig, whose grub.cfg and
+    platform directory the installer's may have less than (elementary): modules,
+    search UUIDs (of the disk's own filesystems) and platforms gained, none of
+    the source's gone or in another order."""
+    out = []
+    own = {str(get(x, "content", "uuid")) for x in devices(both[1])}
+    for path in (("grub_cfg", "modules"), ("grub_cfg", "search_uuids"), ("installed_platforms",)):
+        a, b = (get(d, "boot", "grub", *path) for d in both)
+        if not isinstance(a, list) or not isinstance(b, list) or a == b:
+            continue
+        more = [x for x in b if x not in a]
+        if [x for x in b if x in a] == a and (path[-1] != "search_uuids" or set(more) <= own):
+            get(both[1], "boot", "grub", *path[:-1])[path[-1]] = a
+            out.append(f"{path[-1]} {' '.join(map(str, more))}")
+    return out
+
+
+# The fields bko-holt's dump gained since the oldest backup that is kept
+# (2026-11-16): the day, whether every dump since has it (wherever what it is
+# of is there; else only a dump with something to say), and the field, its
+# path without the numbers of lists' items.  A change of holt/src that adds
+# one adds it here, or a restore of any older backup has a difference.
+# Not here: judge.py's own (its NEW_FIELDS: a FAT's geometry, a pool's size;
+# and what it never compares), the firmware's (loader_variables, whatever the
+# source's age), and the sections of systems that no bko-holt before them
+# could back up (boot.steamos, boot.sysupdate, raw partitions).
+ADDED = (
+    ("2026-11-19", False, r"storage\..+\.content\.grub_env_block"),
+    ("2026-11-23", True, r"storage\.sys_tz_minuteswest"),
+    ("2026-11-24", True, r"storage\..+\.content\.keyslot_iterations"),       # LUKS1's
+    ("2026-11-24", True, r"boot\.store\.core_img_part"),
+    ("2026-11-25", False, r"boot\.systemd_boot\.entries\.initrds"),
+    ("2026-11-27", True, r"storage\.btrfs\.top_level"),
+    ("2026-12-02", False, r"boot\.initramfs\.update_initramfs"),
+    ("2026-12-04", False, r"storage\.(fstab|crypttab)\.ambiguous"),
+    ("2026-12-07", True, r"keyboard|time"),
+    ("2026-12-07", True, r"boot\.abroot\.(warnings|warning_codes)"),
+    ("2026-12-07", False, r"storage\.backup_sources\.mount\.command"),
+    ("2026-12-08", True, r"keyboard\.prompts"),
+    ("2026-12-12", False, r"boot\.initramfs\.encrypt_key"),
+    ("2026-12-13", True, r"boot\.gentoo"),
+    ("2026-12-13", False, r"boot\.gentoo\.(bls|generic_uki)|boot\.initramfs\.ugrd|storage\.dmcrypt"),
+    ("2026-12-13", False, r"storage\.lvm\.volume_groups\.tags"),
+    ("2026-12-19", False, r"storage\.disks\.partition_table\.protective_mbr\.entries\.(chs_start|chs_end)"),
+    ("2026-12-20", False, r"storage\..+\.content\.key_files"),
+)
+
+
+def holders(v, at="", out=None):
+    """The dicts in V that have each field, by the field's path (ADDED's)."""
+    out = {} if out is None else out
+    for x in v if isinstance(v, list) else ():
+        holders(x, at, out)
+    for k, x in v.items() if isinstance(v, dict) else ():
+        out.setdefault(at + k, []).append(v)
+        holders(x, f"{at}{k}.", out)
+    return out
+
+
+def new_fields(both):
+    """A field of ADDED that the source's dump is too old to have: it has none
+    anywhere, and either every dump since that day has one, or it was made by
+    that day, or with a bko-holt from before it.  The bko-holt's age (a run's
+    may be days old: guix, of 2026-11-26, has neither of 2026-11-24's) is told
+    by the fields that every newer dump has: the ones missing, and the ones
+    there."""
+    src, dst = both
+    old, now = map(holders, both)
+    there = {p.rpartition(".")[0] for p in old}     # (what a field is of: a reformat's new btrfs says nothing)
+    since = max((day for day, every, field in ADDED for p in old if every and re.fullmatch(field, p)), default="")
+    lacks = [(day, every, p) for day, every, field in ADDED for p in now
+             if day >= since and p not in old and p.rpartition(".")[0] in there and re.fullmatch(field, p)]
+    made = min([str(src.get("generated") or "9999")[:10], *(day for day, every, _ in lacks if every)])
+    out = []
+    for day, _, p in lacks:
+        if day < made:
+            continue
+        *_, of, k = ("", *p.split("."))
+        had = [x.pop(k) for x in now[p]]
+        out.append(" ".join([f"{of}.{k}".strip("."), *(show(v) for v in had if not isinstance(v, (dict, list)))]))
+        if p.endswith(".mount.command"):        # and the source's note, whose words tell of it since
+            for x, y in zip(*(rows(d, "storage", "backup_sources") for d in both)):
+                if x.get("path") == y.get("path") and x.get("mount") and y.get("mount"):
+                    y["note"] = x.get("note")
+    return out
+
+
+def kept_header(both):
+    """The dump's warning about deepin's LUKS2 header: phase 1's dump is asked to
+    keep it (bs1-backup's dump_flags), bs1-verify's isn't."""
+    line = re.compile(r"deepin: (a kept LUKS2 header is a file of its own|the LUKS2 header of \S+ isn't kept): ")
+    got = [[w for w in d.get("warnings") or [] if line.match(str(w))] for d in both]
+    for d, l in zip(both, got):
+        d["warnings"] = [w for w in d.get("warnings") or [] if w not in l]
+    return ["only phase 1's dump kept it"] if got[0] != got[1] else []
+
+
+# In this order: other drives' names go before the disk's is changed, and what
+# a rule finds a device by before that is taken out.
+RULES = (
+    (other_drives, "mounts of other drives"),
+    (vdev_names, "another name of a ZFS vdev's device"),
+    (kernel_names, "the kernel's names and numbers for devices"),
+    (other_machine, "another machine or disk than the source's"),
+    (by_hand, "mounted by hand on the source, in no fstab"),
+    (stale_label, "the label of what had the whole disk before"),
+    (designators, "udev's by-designator links"),
+    (unread_variables, "the UEFI variables"),
+    (firmware_entry, "the firmware's own entry \"UEFI OS\""),
+    (bsd_entries, "other disks' boot entries"),
+    (loader_copy, "the copy of the loader the firmware started"),
+    (loader_version, "the loader's version"),
+    (loader_variables, "systemd-boot's variables, the firmware's own"),
+    (random_seed, "systemd-boot's random seed"),
+    (older_entry, "the source ran an older entry than its default"),
+    (grub_boot, "GRUB's words for one boot"),
+    (swap_priority, "a swap's priority, the kernel's own"),
+    (random_swap, "a swap with a new random key at each boot"),
+    (puppy_boot, "Puppy's own at each boot"),
+    (grub_remade, "GRUB's files made again by load, with more"),
+    (new_fields, "fields the source's older bko-holt didn't record"),
+    (kept_header, "the dump's warning about the LUKS2 header"),
+)
+
+
+def judge():
+    """judge.py: beside this script on the drive, in testvm/holttest1d in the repository."""
+    here = os.path.dirname(os.path.realpath(__file__))
+    for p in (os.path.join(here, "judge.py"), os.path.join(here, "..", "..", "holttest1d", "judge.py")):
+        if os.path.isfile(p):
+            return p
+    raise FileNotFoundError("judge.py isn't beside this script")
+
+
+# Runs judge.py as it is, but for its cut of a difference's two values at 200
+# characters each, which it doesn't mark: a word more at the end of a kernel
+# command line gave the same text twice.  They are judge.py's values, not looked
+# up in the dumps, because it sorts lists, drops boot entries and renames dm-N
+# and md-N before it compares.  And for a SteamOS source it loads bs1-manifest by
+# its place in the repository, which on the drive is beside it, as here.
+# (Without the cut, or with that path, in judge.py itself nearly every HoltTest2
+# cell would be due again.)
+WHOLE = """
+import importlib.machinery, json, os, runpy, sys
+class Whole(str):
+    def __getitem__(self, at):
+        return self if at == slice(200) else str(self)[at]
+dumps = json.dumps
+json.dumps = lambda *a, **k: Whole(dumps(*a, **k))
+del sys.argv[0]
+load = importlib.machinery.SourceFileLoader
+def beside(name, path):
+    near = os.path.join(os.path.dirname(sys.argv[0]), os.path.basename(path))
+    return load(name, near if os.path.isfile(near) else path)
+importlib.machinery.SourceFileLoader = beside
+runpy.run_path(sys.argv[0], run_name="__main__")
+"""
+LONG, BEFORE, AFTER = 500, 60, 200
+
+
+def values(line):
+    """A DIFF line's name, and its two values as JSON; None where it hasn't two."""
+    end = json.JSONDecoder().raw_decode
+    for m in re.finditer(": ", line):
+        try:
+            mid = end(line, m.end())[1]
+            if line.startswith(" -> ", mid) and end(line, mid + 4)[1] == len(line):
+                return line[:m.end()], line[m.end():mid], line[mid + 4:]
+        except ValueError:
+            pass
+    return None
+
+
+def cut(line):
+    """LINE; with a value over LONG characters, only the part of both around the first difference, and says so."""
+    found = values(line) if len(line) > LONG else None
+    if not found or max(map(len, found[1:])) <= LONG:
+        return line
+    name, *both = found
+    at = max(len(os.path.commonprefix(both)) - BEFORE, 0)
+    a, b = ("..." * (at > 0) + v[at:at + BEFORE + AFTER] + "..." * (len(v) > at + BEFORE + AFTER) for v in both)
+    return f"{name}{a} -> {b} (cut: from character {at + 1} of {len(both[0])} and {len(both[1])})"
+
+
+def main():
+    args, opts, pct = sys.argv[1:], ["--nvram-kept"], None
+    while len(args) > 2 and args[0] in ("--reformat", "--fit-pct"):
+        if args[0] == "--reformat":
+            opts += args[:2]
+        else:
+            pct = args[1]
+        args = args[2:]
+    if len(args) != 2 or args[0].startswith("--"):
+        print(__doc__, file=sys.stderr)
+        return 2
+    sys.stdout.reconfigure(errors="backslashreplace")
+    both = []
+    for p in args:
+        with open(p, encoding="utf-8") as f:
+            both.append(json.load(f))
+    sizes = [[x.get("size_bytes") for x in rows(d, "storage", "disks") if x.get("kind") == "disk" and not zvol(x)] for d in both]
+    more = sizes[1][0] - sizes[0][0] if len(sizes[0]) == len(sizes[1]) == 1 else 0
+    if pct is not None:
+        opts += ["--fit", str(more), "--fit-pct", pct]
+    elif more > 0:
+        opts += ["--grow", str(more)]
+    for rule, what in RULES:
+        found = rule(both)
+        if found:
+            print(f"allowed: {what}: {'; '.join(found)}")
+    with tempfile.TemporaryDirectory(prefix="bs1-layout.") as t:
+        paths = [os.path.join(t, n) for n in ("source.json", "restored.json")]
+        for p, d in zip(paths, both):
+            with open(p, "w", encoding="utf-8") as f:
+                json.dump(d, f)
+        r = subprocess.run([sys.executable, "-IBc", WHOLE, judge(), *opts, *paths], stdin=subprocess.DEVNULL, stdout=subprocess.PIPE,
+                           stderr=subprocess.PIPE, encoding="utf-8", errors="backslashreplace", timeout=300)
+    lines = r.stdout.rstrip("\n").split("\n")
+    diffs = sorted((x for x in lines if x.startswith("DIFF ")), key=lambda x: bool(re.match(r"DIFF (host|os|firmware|boot|keyboard|time)\.", x)))
+    print(f"judge.py {' '.join(opts)}:", *map(cut, diffs), *(x for x in lines if not x.startswith("DIFF ")), sep="\n")
+    # (judge.py exits 1 for a difference, and for a crash.)
+    m = re.search(r"^(\d+) differences, \d+ ignored, of \d+ fields$", r.stdout, re.M)
+    if not m or r.returncode != min(int(m.group(1)), 1):
+        print(f"bs1-layout: judge.py gave no count (exit {r.returncode})\n{r.stderr}", end="", file=sys.stderr)
+        return 2
+    print(f"differences: {m.group(1)}")
+    return r.returncode
+
+
+if __name__ == "__main__":
+    try:
+        sys.exit(main())
+    except Exception as e:      # never taken for a difference: Python's own exit is 1 too
+        print(f"bs1-layout: {type(e).__name__}: {e}", file=sys.stderr)
+        sys.exit(2)

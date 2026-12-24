@@ -8,16 +8,22 @@ stick/img-publish.sh runs it; the user starts it (or CarpetBeater's step).  Noth
 by itself after farm rebuilds.
 
 1. Facts.  img_round.py's facts, one ssh per host, from the build hosts that are not the fleet
-   host (Chopin: its cooler is the weakest, and the farm keeps it free of xz), or --host's.
+   host (Chopin: the farm keeps it free of xz, from when its cooler was faulty), or --host's.
 2. What is published.  Each platform of the set (all seven, or --only's) needs a current image
    on the chosen host that passed C4's rows: a committed ImgTest2 PASS of its test image's
    SHA-256 in the Mac's ledger whose +img panel passed or wasn't needed, no FAIL since, its
    provenance naming both images (img_round.py current_images and proven).  And its os_epoch
    within the cadence (D3: 14 days), so that a published image is never older in OS updates
    than the cadence allows; and its provenance must record a bko-rescue with its commit (every
-   image carries one, as bko-holt, since 2026-12-14; an older image is not published).  A platform that has none is named, and the set is refused.
-3. The host.  --host, else the least loaded host (load a core, as pick-host ranks) that holds
-   a publishable image of every platform of the set.
+   image carries one, as bko-holt, since 2026-12-14; an older image is not published).  And
+   its provenance's `pair` must say that the release image and the tested copy are one build
+   (C2: img-one.sh's check, img_pair.py), since only the copy is ever booted.  A provenance
+   with no such key, of an image built before that check (PAIR_SINCE), is published, and a note
+   says that nothing compared the two, until the cadence ends that; one built since then, by a
+   stick/ without the check, is not.  A platform that has none is named, and the set is refused.
+3. The host.  --host, else of the hosts that hold a publishable image of every platform of the
+   set, one with the fewest images from before the pair check, then the least loaded (load a
+   core, as pick-host ranks).
 4. Publish.  stick/img-publish-host.sh runs there (sent over ssh): under each platform's shared
    images/.lock-P it links (or copies) the release image into OUT/.SET.part/P and checks its
    SHA-256, compresses it there with xz -9 -T0 under a cmp-run.sh reservation, checks that
@@ -58,6 +64,7 @@ def _load(name, path):
 R = _load("img_round_pub", os.path.join(HERE, "img_round.py"))
 PLATFORMS = R.PLATFORMS
 CADENCE_DAYS = R.CADENCE_DAYS
+PAIR_SINCE = "2026-12-24"       # built (UTC) before this day, an image may lack the pair check (landed the day before)
 
 
 class Usage(Exception):
@@ -100,8 +107,19 @@ def publishable(gathered, plat, rows, today):
         if im.get("release_name") and im["release_name"] != name:
             out[h] = (None, f"its SHA256SUMS names {im['release_name']}, its provenance {name}")
             continue
+        pair = pv.get("pair") or {}
+        if "pair" in pv and (pair.get("release_sha256"), pair.get("test_sha256")) != (sha, im["test_sha256"]):
+            out[h] = (None, "its provenance doesn't show that the release image and the tested copy are one build "
+                            "(C2, img_pair.py): rebuild it")
+            continue
+        when = str((pv.get("built") or {}).get("when") or "")
+        if "pair" not in pv and not "" < when < PAIR_SINCE:
+            out[h] = (None, f"built {when[:10] or 'on no known day'} by a stick/ without the check that the release image "
+                            "and the tested copy are one build (C2, img_pair.py): sync stick/ and rebuild it")
+            continue
         out[h] = ({"platform": plat, "release": name, "release_sha256": sha, "test_sha256": im["test_sha256"],
-                   "os_epoch": epoch, "age_days": age, "built": pv.get("built"), "proof": pwhy}, None)
+                   "os_epoch": epoch, "age_days": age, "built": pv.get("built"), "proof": pwhy,
+                   "paired": "pair" in pv}, None)
     return out
 
 
@@ -132,7 +150,10 @@ def choose(gathered, plats, rows, today, host=None, table=None):
 
     def load(h):
         return R.PICK.load_per_core((gathered[h].get("probe") or {}), rows_by.get(h) or {})
-    best = sorted(full, key=lambda h: (load(h), hosts.index(h)))[0]
+
+    def unpaired(h):
+        return sum(not by[p][h][0]["paired"] for p in plats)
+    best = sorted(full, key=lambda h: (unpaired(h), load(h), hosts.index(h)))[0]
     return best, {p: by[p][best][0] for p in plats}
 
 
@@ -192,6 +213,10 @@ def main(argv=None):
             e = entries[p]
             print(f"  {p:<10} {e['release']}  {e['release_sha256'][:12]}  epoch {e['os_epoch']} "
                   f"({e['age_days']} d)  {e['proof']}")
+        old = [p for p in plats if not entries[p]["paired"]]
+        if old:
+            print(f"  note: {', '.join(old)}: built before img-one.sh compared the release image with the tested copy "
+                  "(C2): only the copy was booted")
         sys.stdout.flush()   # (before the host's own lines)
         if a.dry_run:
             return 0

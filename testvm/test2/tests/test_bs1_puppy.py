@@ -286,7 +286,7 @@ class RestoreWork(Base):
         (self.t / "layout.json").write_text(json.dumps(lay))
         (self.t / "diff.txt").write_text(diff)
         script = f'RUN="{self.t}"\nATTEMPT="{self.t}"\nchanges=5\nsay() {{ echo "SAY: $*"; }}\n{self.block()}echo "changes=$changes"\n'
-        return self.bash(script)
+        return self.bash(script + 'echo "strict: ${strict_left[*]-}"\n')
 
     DIFF = ('-    "initrd/mnt/dev_save/trixiepup64w/dpupt64wsave/work/work"\n'
             '-    "initrd/mnt/dev_save/trixiepup64w/dpupt64wsave/work/index/x"\n'
@@ -299,11 +299,13 @@ class RestoreWork(Base):
         self.assertEqual(r.returncode, 0, r.stderr)
         self.assertIn("changes=3", r.stdout)
         self.assertIn("2 of the diff's removals", r.stdout)
+        # Nor for the strict comparison: what is under work/, not work/ itself.
+        self.assertIn("\nstrict: --without initrd/mnt/dev_save/trixiepup64w/dpupt64wsave/work/ overlayfs's scratch, ", r.stdout)
 
     def test_not_puppy(self):
         r = self.run_block({"storage": {}, "boot": {}}, self.DIFF)
         self.assertEqual(r.returncode, 0, r.stderr)
-        self.assertIn("changes=5", r.stdout)
+        self.assertIn("changes=5\nstrict: \n", r.stdout)
 
 
 @unittest.skipUnless(BASH, "needs bash")

@@ -212,11 +212,11 @@ class Layout(unittest.TestCase):
 
 
 class DragonflyImgOne(TB.NetbsdImgOne):
-    """img-one.sh --refresh-from P dragonfly, with the stub make-img-bsd.sh (made dragonfly's)."""
+    """img-one.sh --refresh-from P dragonfly, with the stub make-img-bsd.sh."""
 
     def setUp(self):
         super().setUp()
-        wr(os.path.join(self.w, "stick", "make-img-bsd.sh"), TB.STUB.replace("/netbsd/", "/dragonfly/"), 0o755)
+        wr(os.path.join(self.w, "stick", "make-img-bsd.sh"), TB.STUB, 0o755)
         build = os.path.join(self.w, "stick", "dragonfly", "build.sh")
         if "refresh)" not in (rd(build) if os.path.exists(build) else ""):
             wr(build, rd(BUILD))

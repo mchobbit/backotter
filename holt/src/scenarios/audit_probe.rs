@@ -571,3 +571,49 @@ fn b2_xfs_realtime_is_warned_at_dump_and_refused_at_load() {
     assert!(b.problems.is_empty(), "{:?}", b.problems);
     assert!(lines(&b, Stage::Format).contains("mkfs.xfs"));
 }
+
+/// An XFS on sdb1 whose external log is sdc1, at sector 63 (an old MBR
+/// disk's alignment), so in sdc's first 256 KiB: the whole disk's scan
+/// reached the log's records, and sdc, listed before sdc1, was taken for
+/// the log's device, which load gave mkfs.xfs as `-l logdev=` of the whole
+/// target disk, over the table its partition stage had written.  The log
+/// is sdc1's, mounted or not, and its target's partition is mkfs.xfs's log
+/// device.  The control: the same log at 1 MiB, past the disk's scan.
+#[test]
+fn an_xfs_log_partition_at_sector_63_is_the_log_device_not_its_disk() {
+    let mount = "23 22 8:17 / /big rw - xfs /dev/sdb1 rw,logdev=/dev/sdc1\n";
+    for (start, mounted) in [(63, false), (63, true), (START, false)] {
+        let fstab = "/dev/sdb1 /big xfs logdev=/dev/sdc1 0 0\n";
+        let t = machine("xfs-log63", fstab, if mounted { mount } else { "" });
+        let mut x = xfs::sample::image("big");
+        x[48..56].fill(0);
+        let big = mbr_disk(&x);
+        let mut logdisk = vec![0u8; 72 * MIB];
+        let (at, n) = (start as u32, SECTORS as u32);
+        mbr_entry(&mut logdisk[..512], 0, 0, 0x83, at, n);
+        put(&mut logdisk, start as usize, &xfs::sample::log_record(0xa0));
+        t.disk("sdb", "8:16", &big, 512)
+            .partition("sdb", "sdb1", "8:17", 1, START, SECTORS, &big)
+            .disk("sdc", "8:32", &logdisk, 512)
+            .partition("sdc", "sdc1", "8:33", 1, start, SECTORS, &logdisk);
+        let v = run(&t, true, FakeRunner::default());
+        let logs = arr(&v, &["storage", "xfs_external_logs"]);
+        assert_eq!(logs.len(), 1, "{start} {mounted}");
+        assert_eq!(s(&logs[0], &["log_device"]), "sdc1", "{start} {mounted}");
+        assert_eq!(disk(&v, "sdc").get("content"), Some(&Value::Null));
+        let p = disk(&v, "sdc").at(&["partitions", "0", "content"]).unwrap();
+        assert_eq!(s(p, &["type"]), "xfs_external_log");
+        let b = planned(&v);
+        let format = lines(&b, Stage::Format);
+        let mkfs = format
+            .lines()
+            .find(|l| l.contains("mkfs.xfs"))
+            .unwrap_or_else(|| panic!("no mkfs.xfs: {format}"));
+        let log = mkfs.split_whitespace().skip_while(|w| *w != "-l").nth(1);
+        assert!(
+            log.is_some_and(|l| l.split(',').any(|o| o == "logdev=/dev/sds1")),
+            "{start} {mounted}: {mkfs}\n{:?}",
+            b.problems
+        );
+    }
+}

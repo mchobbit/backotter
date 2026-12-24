@@ -551,13 +551,14 @@ class TestCommon(unittest.TestCase):
         self.assertEqual(r.stdout.splitlines()[1], "  root typed")
         self.assertRegex(r.stdout.splitlines()[0], r"^attended: root wasn't opened by its TPM2 token")
 
-    def unlock_no_record(self, journal, names="root"):
+    def unlock_no_record(self, journal, names="root", sysupdate=True):
         # x13, 2026-12-18: GNOME OS's root opened by its TPM2 token with no
         # /etc/backshot1/luks-unlock; unlock_mode said "attended ... root typed".
         exe(self.bin / "journalctl", f"#!/bin/sh\necho 'Set cipher aes'\n{journal}\n")
         exe(self.bin / "systemd-escape", '#!/bin/sh\necho "$1"\n')
         pre = (f"LUKS_REC={self.t}/no-such-record\nluks_names() {{ printf '%s\\n' {names}; }}\ngrub_luks_boot() {{ :; }}\n"
-               "zfs_passphrase_roots() { :; }\nlayout_zfs_passphrase() { :; }")
+               "zfs_passphrase_roots() { :; }\nlayout_zfs_passphrase() { :; }\n"
+               f"is_sysupdate() {{ return {0 if sysupdate else 1}; }}")
         return self.sh("unlock_mode vda", "luks_rec", "unlock_how", "unlock_mode", pre=pre)
 
     def test_unlock_by_tpm_with_no_record(self):
@@ -578,6 +579,25 @@ class TestCommon(unittest.TestCase):
         self.assertEqual(r.returncode, 0, r.stderr)
         self.assertEqual(r.stdout.splitlines(), ["attended: not set up to unlock from the drive (no %s/no-such-record: bs1-adopt)" % self.t,
                                                  "  root own", "  home typed"])
+
+    def test_no_record_off_a_sysupdate_image_is_typed(self):
+        # A root enrolled with systemd-cryptenroll --tpm2-device on another
+        # distro, never adopted: dump keeps no header there, so load makes a
+        # new one with no token and the restored first boot asks.  Typed, as
+        # before 2026-12-23 (cycle refuses it), whatever this boot's journal
+        # says; and the journal isn't asked.
+        tpm = "echo 'Automatically discovered security TPM2 token unlocks volume.'"
+        for names, want in (("root", ["  root typed"]), ("root home", ["  root typed", "  home typed"])):
+            with self.subTest(names=names):
+                r = self.unlock_no_record(f'echo "$*" >>"{self.t}/journalctl.log"\n{tpm}', names=names, sysupdate=False)
+                self.assertEqual(r.returncode, 0, r.stderr)
+                self.assertEqual(r.stderr, "")
+                self.assertEqual(r.stdout.splitlines(),
+                                 ["attended: not set up to unlock from the drive (no %s/no-such-record: bs1-adopt)" % self.t, *want])
+                self.assertFalse((self.t / "journalctl.log").exists())
+        # The same journal on a sysupdate image: own (above).
+        r = self.unlock_no_record(tpm)
+        self.assertTrue(r.stdout.startswith("own: "), r.stdout)
 
 
 class TestLuks(unittest.TestCase):

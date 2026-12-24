@@ -333,6 +333,18 @@ fn leave_out_disk_on_kde_linux() {
     );
 }
 
+/// load's help and its refusal of --leave-out-disk on another system name
+/// every system the option is for.
+#[test]
+fn leave_out_disk_names_every_system() {
+    let own = "KDE Linux, Tiny Hat, Puppy, EasyOS, Ubuntu Core, ZimaOS)";
+    let help: Vec<&str> = crate::load::USAGE.split_whitespace().collect();
+    assert!(help.join(" ").contains(&format!("(SteamOS, {own}")));
+    let l = Layout::from_json(planned_dump()).unwrap();
+    let refusal = l.leave_out_disks(&["sdk".into()]).problems.concat();
+    assert!(refusal.contains(own), "{refusal}");
+}
+
 /// A Debian dump with sdk1 mounted at /mnt/data.
 fn planned_dump() -> Value {
     run(

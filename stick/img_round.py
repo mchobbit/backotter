@@ -273,6 +273,10 @@ def digest_why(ref, mine):
     """Why a host's digests for a platform aren't the plan's (C7), or None."""
     if not isinstance(mine, dict) or "error" in mine or "base" not in mine:
         return f"no digest ({(mine or {}).get('error', 'none')})"
+    # (Before the comparison: with a reference that lacks the builder too, the two would be equal.)
+    b = mine["base"]["inputs"].get("builder")
+    if b and not (b.get("generation") or b.get("sha256")):
+        return f"no {b.get('vm') or 'builder'} there ({b.get('why') or 'no ' + str(b.get('kind'))})"
     why = []
     if base_view(mine["base"]["inputs"]) != base_view(ref["base"]["inputs"]):
         why += input_diff(base_view(ref["base"]["inputs"]), base_view(mine["base"]["inputs"])) or ["its base digest"]

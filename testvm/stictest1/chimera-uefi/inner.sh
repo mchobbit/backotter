@@ -292,7 +292,7 @@ msgs() {  # LOG: a restore's warnings and errors, the expected ones aside
     grep -v -e '^\[INFO\]' -e 'additional entries exist in destination' "$1" | grep -iE 'warn|error|fail|denied|not permitted|ignor' | head -n 3 | oneline 400
 }
 fatcmp() {  # SRC.json DST.json [EXTRA]: the FAT attributes that differ, "" if none
-    python3 - "$1" "$2" "${3:-}" <<'PY'
+    python3 - "$1" "$2" "${3:-}" <<'PY' || echo "no comparison: python3 ended with $? (a record missing or cut short?)"
 import json, sys
 a, b = json.load(open(sys.argv[1])), json.load(open(sys.argv[2]))
 h = lambda v: hex(v) if isinstance(v, int) else v
@@ -442,7 +442,7 @@ for fs in ext4 vfat; do
                 fd=$(fatcmp $W/src-$fs.fattree.json $W/ov-$fs-$d.fattree.json $xnew)
             fi
             if [ $ch != ok ]; then fail "$need" "harness: couldn't change the restored files first"
-            elif [ $rc = 0 ] && { [ $crc = 0 ] || [ -z "$cmpout2" ]; } && [ -z "$fd" ]; then
+            elif [ $rc = 0 ] && { [ $crc = 0 ] || { [ $crc = 1 ] && [ -n "$cmpout" ] && [ -z "$cmpout2" ]; }; } && [ -z "$fd" ]; then
                 pass "$need" "$what: back as backed up: $(echo "$cmpout" | oneline)$([ $fs = vfat ] && echo '; FAT attributes as backed up'); exit 0"
             else fail "$need" "rc=$rc; $(echo "$cmpout" | oneline); FAT attributes: ${fd:-as backed up}; $(msgs $W/ov-$fs-$d.log)"; fi
         fi

@@ -140,7 +140,7 @@ class Case(TB.Case):
         (self.repo / "testvm/holttest1d/judge.py").symlink_to(BS1.parent.parent / "holttest1d/judge.py")
         exe(self.t / "bin/ssh", ssh_text())
         exe(self.t / "bin/scp", '#!/bin/sh\necho "scp $*" >>"$T/log"\n')
-        exe(self.t / "bin/ping", '#!/bin/sh\necho x >>"$T/pings"\nexit 1\n')
+        exe(self.t / "bin/ping", '#!/bin/sh\nfor a; do l=$a; done\necho "$l" >>"$T/pings"\nexit 1\n')
         exe(self.t / "drivebin/lsblk", LSBLK_P)
         exe(self.t / "drivebin/e2label", E2LABEL)
         for b in ("udevadm", "modprobe"):
@@ -159,8 +159,12 @@ class Case(TB.Case):
             (self.drive / "bin" / b).write_text(b)
 
     def sweeps(self):
+        """How many times the /24 was swept: two pings each (shtools.short_sweep)."""
         p = self.t / "pings"
-        return len(p.read_text().splitlines()) // 254 if p.exists() else 0
+        pings = sorted(p.read_text().split()) if p.exists() else []
+        n = len(pings) // 2
+        self.assertEqual(pings, ["192.0.2.1"] * n + ["192.0.2.254"] * n)
+        return n
 
     def files_in(self, tar):
         with tarfile.open(tar) as t:

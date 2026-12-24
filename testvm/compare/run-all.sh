@@ -40,7 +40,13 @@
 # Environment:
 #   OLD_BIN      the round before's bin directory, every OS in it:
 #                sparse-rt.sh's and fs_roundtrip.py's snapshot identity
-#                (SPEC3 2); OLD_BIN=none: not checked (a note); unset: refused
+#                (SPEC3 2); OLD_BIN=none: no old build to check against (a
+#                note, and SKIP rows on linux and sparse); unset: refused
+#   NO_OLD_RESTIC, NO_OLD_RUSTIC
+#                why OLD_BIN holds no restic-bko, or no rustic-bko (GateTest2's
+#                loop.sh, on a host with no earlier build of it): linux and
+#                sparse then check without it, a SKIP row saying so.  The new
+#                rustic against the new restic is checked whatever OLD_BIN is
 #   EXPECT_RESTIC_COMMIT, EXPECT_RUSTIC_COMMIT, EXPECT_RUSTIC_CORE_COMMIT
 #                the Mac's HEADs, which the commit files must name (prefixes
 #                of 7 or more; build-round.sh prints the line to set them);
@@ -150,10 +156,11 @@
 #                ceil:DISK), the same on every host:
 #                SPLIT_CAPS="$(testvm/test2/split-caps.py --hosts all)" on
 #                the Mac prints it from the hosts' facts
-#   RT_RAM, PYTHONDONTWRITEBYTECODE
+#   RT_RAM, PYTHONDONTWRITEBYTECODE, TORTURE_BIG_MB
 #                passed on to the root steps when set (RT_RAM=0: their work
 #                on disk; unset, the scripts' default, RAM where
-#                /mnt/bko-ram is mounted)
+#                /mnt/bko-ram is mounted; TORTURE_BIG_MB: torture.sh's
+#                big-random, MiB, 1024 when unset)
 # fs_roundtrip.py's results go to fs-roundtrip/ beside the testvm/ this
 # script is in (compare.py's WORK_BASE, the copy's root when run from a
 # private copy), and from there into LOG_DIR/linux/FS/.
@@ -426,7 +433,8 @@ SRCWORK=${BKO_WORK:-$HOME/backotter-work}
 [[ -d $SRCWORK/vms ]] || die "no $SRCWORK/vms (set BKO_WORK)"
 OLD=${OLD_BIN:-}
 [[ -n $OLD ]] || die "OLD_BIN unset: the round before's bin directory (SPEC3 2's identity), or OLD_BIN=none"
-[[ $OLD == none ]] && OLD=""
+no_old_restic=${NO_OLD_RESTIC:-} no_old_rustic=${NO_OLD_RUSTIC:-}
+[[ $OLD == none ]] && OLD="" no_old_restic="OLD_BIN=none" no_old_rustic="OLD_BIN=none"
 [[ -z $OLD || -d $OLD ]] || die "no OLD_BIN directory $OLD"
 [[ -n $OLD ]] && OLD=$(cd "$OLD" && pwd)
 C=$here W=$LOG/work
@@ -519,10 +527,20 @@ done
 oldpair() {  # OS: OLD_BIN/OS's two binaries, if both are there
     [[ -n $OLD && -s $OLD/$1/restic-bko && -s $OLD/$1/rustic-bko ]]
 }
-if [[ -z $OLD ]]; then notes+=("OLD_BIN=none: snapshot identity (SPEC3 2) not checked")
+if [[ -z $OLD ]]; then notes+=("OLD_BIN=none: snapshot identity (SPEC3 2) not checked against old builds")
 else
-    for os in $need_os; do oldpair "$os" || bad+=("no $OLD/$os/restic-bko or rustic-bko: SPEC3 2's identity (OLD_BIN=none: none)"); done
+    for t in restic rustic; do
+        why=no_old_$t
+        if [[ -n ${!why} ]]; then notes+=("snapshot identity (SPEC3 2) not checked against an old $t-bko: ${!why}"); continue; fi
+        for os in $need_os; do
+            [[ -s $OLD/$os/$t-bko ]] || bad+=("no $OLD/$os/$t-bko: SPEC3 2's identity (OLD_BIN=none: none)")
+        done
+    done
 fi
+# linux's and sparse's old builds ("": none).
+old_restic=$OLD/$LOS/restic-bko old_rustic=$OLD/$LOS/rustic-bko
+[[ -z $no_old_restic ]] || old_restic=""
+[[ -z $no_old_rustic ]] || old_rustic=""
 if [[ ${#bad[@]} -gt 0 ]]; then
     printf 'run-all: refused: %s\n' "${bad[@]}" >&2
     [[ -n $dry ]] || exit 2
@@ -543,12 +561,14 @@ js() { local s=${1//\\/\\\\}; s=${s//\"/\\\"}; s=${s//$'\t'/\\t}; printf '"%s"' 
 if [[ $(id -u) == 0 ]]; then SUDO=""; else SUDO="sudo -n"; fi
 ID=${BKO_RUNALL_ID:-$PFX-$$-$(date +%s)}
 export BKO_RUNALL_ID=$ID BKO_WORK=$W RAM_DIR=${RAM_DIR:-$W/ram}
-# sudo keeps none of the environment: RT_RAM and PYTHONDONTWRITEBYTECODE,
-# when set, go on to the root steps (GateTest2's loop.sh sets both: RAM only,
-# and no root-owned __pycache__ in its copy's testvm/compare).
+# sudo keeps none of the environment: RT_RAM, PYTHONDONTWRITEBYTECODE and
+# TORTURE_BIG_MB, when set, go on to the root steps (GateTest2's loop.sh sets
+# them: RAM only, no root-owned __pycache__ in its copy's testvm/compare, and
+# torture.sh's big file by the host's class).
 renv=""
 [[ -z ${RT_RAM:-} ]] || renv+=" RT_RAM=$(printf %q "$RT_RAM")"
 [[ -z ${PYTHONDONTWRITEBYTECODE:-} ]] || renv+=" PYTHONDONTWRITEBYTECODE=$(printf %q "$PYTHONDONTWRITEBYTECODE")"
+[[ -z ${TORTURE_BIG_MB:-} ]] || renv+=" TORTURE_BIG_MB=$(printf %q "$TORTURE_BIG_MB")"
 rootenv() { echo "$SUDO env BKO_RUNALL_ID=$ID BKO_WORK=$W$renv"; }
 
 guest_rt() {  # PLATFORM CHAIN GUEST PORT OS
@@ -586,10 +606,10 @@ for p in $plats; do
             fs=${n/-onto-/ --onto }
             # bcachefs format sometimes aborts in malloc (round 8): again.
             step linux "$n" "$n" fsrt 0 host 14400 1 \
-                "$(q --results "$LOG/linux/$n" --target "$n" --allow-skip "${ALLOW_SKIP:-}")${OLD:+ --identity}" "
+                "$(q --results "$LOG/linux/$n" --target "$n" --allow-skip "${ALLOW_SKIP:-}")--identity" "
                 t=\$(mktemp); for i in 1 2 3 4 5; do
                     $(rootenv) RESTIC_BKO=$(q "$BIN/$LOS/restic-bko") RUSTIC_BKO=$(q "$BIN/$LOS/rustic-bko") \
-                        ${OLD:+BKO_OLD_RESTIC=$(q "$OLD/$LOS/restic-bko")} BKO_FSRT_PREFIX=$PFX-fs \
+                        BKO_OLD_RESTIC=$(q "${old_restic:-none}") BKO_FSRT_PREFIX=$PFX-fs \
                         BKO_MKFS_BCACHEFS=\"\${BKO_MKFS_BCACHEFS:-}\" python3 $(q "$C/fs_roundtrip.py") $fs 2>&1 | tee \$t
                     rc=\${PIPESTATUS[0]}; grep -q 'failed (-6): malloc' \$t || break; echo \"== again (\$i): malloc abort\"
                 done; rm -f \$t
@@ -609,10 +629,9 @@ for p in $plats; do
     sparse)
         for run in $SPARSE_FS; do
             fs=${run%-nocomp} opts=""; [[ $run == zfs-nocomp ]] && opts="-O compression=off"
-            step sparse "$run" "sparse-$run" sparse 0 sparse 10800 1 "${OLD:+--identity}" \
+            step sparse "$run" "sparse-$run" sparse 0 sparse 10800 1 "" \
                 "$(rootenv) SPARSE_PREFIX=$PFX-sp${SDW:+ SPARSE_DISK_WORK=$(q "$SDW/$run.work")} SPARSE_FS=$fs SPARSE_RUN=$run SPARSE_ZFS_OPTS=$(q "$opts") BIG=${BIG:-20} ${IMG_GB:+IMG_GB=$(q "$IMG_GB")} ${sram:+SPARSE_RAM_GIB=$sram} \
-                    $(q "$C/sparse-rt.sh" "$BIN/$LOS/restic-bko" "$BIN/$LOS/rustic-bko") \
-                    ${OLD:+$(q "$OLD/$LOS/restic-bko" "$OLD/$LOS/rustic-bko")}"
+                    $(q "$C/sparse-rt.sh" "$BIN/$LOS/restic-bko" "$BIN/$LOS/rustic-bko" "$old_restic" "$old_rustic")"
         done ;;
     zfsguests)
         i=17
@@ -785,6 +804,26 @@ fail_row() {  # INDEX WALL WHY: the step's one row, a FAIL that it never ran
     echo "$3" >"$LOG/$p/$n.log"
     echo "$(date +%T) done  ${S_CHAIN[$1]}: $n: not run, $3"
 }
+# linux's and sparse's rows on the old builds, beside verdict.py's: a SKIP, allowed, that
+# says why for a tool OLD_BIN has none of (fs_roundtrip.py takes restic-bko's alone), and
+# a FAIL for one that sparse-rt.sh was to compare with and didn't.
+old_rows() {  # INDEX LOG
+    local p=${S_PLAT[$1]} n=${S_NAME[$1]} t why v
+    [[ $p == sparse || ${S_KIND[$1]} == fsrt ]] || return 0
+    for t in restic rustic; do
+        why=no_old_$t why=${!why}
+        if [[ -n $why ]]; then
+            [[ $t == restic || $p == sparse ]] || continue
+            v=SKIP why="snapshot identity (SPEC3 2) against an old $t-bko: $why"
+        elif [[ $p == sparse ]] && grep -q '^sparse-rt: PASS' "$2" && ! grep -q "^== snapshot identity, old $t vs new" "$2"; then
+            v=FAIL why="snapshot identity (SPEC3 2) against the old $t not run"
+        else
+            continue
+        fi
+        printf '{"platform": %s, "step": %s, "target": "", "direction": "old-%s", "verdict": "%s", "allowed": true, "wall": "", "checks": [%s], "log": %s}\n' \
+            "$(js "$p")" "$(js "$n")" "$t" "$v" "$(js "$why")" "$(js "$2")"
+    done
+}
 BOOTFAIL="didn't come up|QEMU exited|port [0-9]+ is in use"
 run_step() {  # INDEX
     local i=$1 p=${S_PLAT[$1]} n=${S_NAME[$1]} log rc t0 wall try=1 w=${RUNALL_SLOT_WAIT_S:-43200} left
@@ -828,6 +867,7 @@ run_step() {  # INDEX
             "$(js "$(tail -n 3 "$rows.err" | tr '\n' ' ')")" "$(js "$log")" >>"$rows"
     fi
     rm -f "$rows.err"
+    old_rows "$i" "$log" >>"$rows"
     echo "$(date +%T) done  ${S_CHAIN[$i]}: $n: exit $rc, $wall s, $(grep -vc '"verdict": "PASS"' "$rows") not passed"
 }
 run_chain() {  # CHAIN

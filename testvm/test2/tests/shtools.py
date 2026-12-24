@@ -11,6 +11,7 @@ and skips, saying which, when one isn't there (Homebrew's bash and
 coreutils give the Mac both).  gnu_first() puts GNU builds first on the test
 process's own PATH, for every script it runs.  sock_dir() is a directory short
 enough for a Unix socket's path under t2 self-test's long TMPDIR on a Mac.
+short_sweep() keeps backshot1's ping sweeps to two addresses.
 uutils_od() and SecureBootRead are the rescue's od as Secure Boot checks meet
 it, and the cases every such check (secure_boot_on's form) must pass."""
 
@@ -115,6 +116,23 @@ def sock_dir(test, prefix="t2s-"):
     d = tempfile.mkdtemp(prefix=prefix, dir="/tmp")
     test.addCleanup(shutil.rmtree, d, True)
     return Path(d)
+
+
+def short_sweep(d):
+    """D/seq (D a directory, for PATH): `seq 1 254`, backshot1's sweep of a /24
+    (find-rescue's and host_sweep's: a ping, so a process, for each address), is
+    its first and its last address, any other seq the real one.  A sweep's fake
+    pings all fail and only the fake arp's answer counts, but a wait that runs out
+    sweeps every time round: 254 processes each were most of the time of
+    test_bs1_testbeds and test_bs1_steps (2026-12-23).  test_bs1_find_rescue's
+    sweep is whole."""
+    seq = Path(d, "seq")
+    seq.write_text(f"""#!/bin/sh
+[ "$*" = "1 254" ] || exec '{shutil.which("seq")}' "$@"
+echo 1
+echo 254
+""")
+    seq.chmod(0o755)
 
 
 # Secure Boot's variable, in efivarfs: EFI_GLOBAL_VARIABLE's GUID (a wrong one,

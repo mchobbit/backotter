@@ -1,0 +1,2 @@
+timeout=1
+consdev=com0,115200

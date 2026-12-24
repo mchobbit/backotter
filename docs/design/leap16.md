@@ -272,6 +272,9 @@ writable root as Tumbleweed's), `sb_check` wants `SecureBoot enabled` on
 the restored boot, and `selinux_check` FAILs `leap16*` unless it comes up
 Enforcing with no relabel pending and no AVC denial beyond `SELINUX_KNOWN`
 (empty; a note line only for `tumbleweed*`, `fedora*`, `rocky*`).
+(Since 2026-12-23 those, `ultramarine*` and `kinoite*` FAIL too,
+on any kind of denial the source's own boot hadn't, and a guest with auditd
+has its denials read at all: until then `ausearch` read its empty stdin.)
 `judge.py`: `EFI/opensuse`'s shim, GRUB, MokManager and boot.csv and all of
 `EFI/boot` held to the source's bytes (`OPENSUSE_KEPT`; shim, grub.efi,
 MokManager.efi and bootx64.efi required in the source's record); the ESP's

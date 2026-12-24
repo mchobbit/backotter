@@ -13,7 +13,7 @@ restore logic yet.
 On a KVM host laid out like chopin (see `../make-img-bsd.sh`):
 
     ./make-img-bsd.sh openbsd          # the image
-    ./make-img-bsd.sh --test openbsd   # the image for boot-test.py
+    ./make-img-bsd.sh --test openbsd   # the same with a shorter boot menu
     ./boot-test.py --platform openbsd IMG bios
     ./boot-test.py --platform openbsd IMG uefi
 
@@ -121,7 +121,8 @@ the screen; for the serial port, type `set tty com0` at the `boot>` prompt
 kernel on com0, QEMU's VGA under SeaBIOS gets no wsdisplay ("wsdisplay at
 vga1 not configured"), so there'd be no screen console to check.  Hence
 `boot-test.py` sees the boot loader and kernel only as far as the menu
-shows; a failed boot shows up as a timeout.
+shows; a failed boot shows up as a timeout.  `../img-one.sh` boot-tests a
+copy of the release image itself (`../img_pair.py`), its 5 s wait included.
 
 The boot loader says `cannot open hd0a:/etc/random.seed`: the image has no
 seed file, since every stick would share it and the boot loader would mark it

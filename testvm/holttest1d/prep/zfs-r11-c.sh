@@ -22,8 +22,9 @@ CASE=c
 #             prep/zfs-r11-vault.pass's: HT_GUEST_KEY's file, no newline,
 #             since the boot stage holds the restored key file to the given
 #             key), vault/data with 1 MiB of random bytes in blob; its key
-#             loads at boot (zfs-load-key.service when the system has it,
-#             else a oneshot r11-load-key.service before zfs-mount.service).
+#             loads at boot (zfs-load-key.service when the system has one it
+#             can enable, else a oneshot r11-load-key.service before
+#             zfs-mount.service: debian13-zfs's zfs-load-key.service is masked).
 #   CASE=c    also vault/data@r11, the clone vault/inroot (inside its
 #             encryption root: the control) and the clone out (outside it:
 #             its encryptionroot is rpool/r11/vault, not an ancestor; zfs-2's
@@ -116,7 +117,12 @@ if [ "$round" = 1 ]; then
         -o "keylocation=file://$KEYFILE" "$P/vault"
     zfs create "$P/vault/data"
     head -c 1048576 /dev/urandom > /r11/vault/data/blob
-    if systemctl cat zfs-load-key.service >/dev/null 2>&1; then
+    # The system's own zfs-load-key.service only when it is one systemctl can enable:
+    # debian13-zfs has /usr/lib/systemd/system/zfs-load-key.service masked (R11's first
+    # run, 2026-12-23: "Failed to enable unit: ... is masked"), and systemctl cat finds a
+    # masked unit too.
+    zlk=$(systemctl is-enabled zfs-load-key.service 2>/dev/null | head -n 1)
+    if [ "$zlk" = enabled ] || [ "$zlk" = disabled ]; then
         systemctl enable zfs-load-key.service
         say "key at boot: zfs-load-key.service"
     else
@@ -137,7 +143,7 @@ ExecStart=/sbin/zfs load-key $P/vault
 WantedBy=zfs-mount.service
 EOF
         systemctl enable r11-load-key.service
-        say "key at boot: r11-load-key.service"
+        say "key at boot: r11-load-key.service (zfs-load-key.service: ${zlk:-none})"
     fi
     if [ "$CASE" = c ]; then
         zfs snapshot "$P/vault/data@r11"

@@ -60,12 +60,28 @@ echo "BKO_IMG_DIR=$BKO_IMG_DIR" >"$BKO_WORK/holt-bin/env.txt"
 '''
 
 
+# Each platform's peak-kib and test image's bytes on the six farm hosts, 2026-12-23.
+FARM = {"linux": (9970716, 1284833280), "freebsd": (758572, 1213616640), "netbsd": (2295592, 854589440),
+        "openbsd": (3401492, 1067450368), "dragonfly": (1580624, 1614413824), "illumos": (4478800, 523256320),
+        "haiku": (2955784, 1190133760)}
+
+
 def write(p, text, mode=None):
     os.makedirs(os.path.dirname(p), exist_ok=True)
     with open(p, "w") as f:
         f.write(text)
     if mode:
         os.chmod(p, mode)
+
+
+def farm_sets(images, peaks=True):
+    """What a build's size is read from, in IMAGES, with FARM's figures (sparse images)."""
+    for p, (kib, size) in FARM.items():
+        img = os.path.join(images, p, "test", "x.img")
+        write(img, "")
+        os.truncate(img, size)
+        if peaks:
+            write(os.path.join(images, p, "peak-kib"), f"{kib}\n")
 
 
 def sha(text):
@@ -80,6 +96,8 @@ class Base(unittest.TestCase):
         for d in ("images/linux/test", "images/haiku/test", "bko-bin", "vms/haiku6", "vms/netbsd11",
                   "vms/freebsd15-builder", "img-media", "holt-bin"):
             os.makedirs(os.path.join(self.real, d))
+        for g, q in (("haiku6", "haiku6"), ("netbsd11", "netbsd11"), ("freebsd15-builder", "freebsd15")):
+            write(os.path.join(self.real, "vms", g, q + ".qcow2"), "disk")
         os.symlink(os.path.join(self.t, "imgbuild-server"), os.path.join(self.real, "server"))
         os.makedirs(os.path.join(self.t, "imgbuild-server"))
         self.make_real_set("linux")
@@ -360,6 +378,32 @@ class Plan(Base):
         self.assertEqual(rg.build_plan(w, "linux", "r")["ram_gib"], 4.7)
         self.assertEqual(rg.build_plan(w, "linux", "r", mem=7)["width"], 1)
 
+    def test_sizes_are_img_lanes_own(self):
+        """With the real stick/, a build reserves what img-lanes.sh's size() says of the same set.  (Till
+        2026-12-23 rg lacked its 5.5 GiB for uefi-restore-ram-otherdisk: linux 5.0 with no set, not 10.5.)"""
+        stick, images = os.path.join(REPO, "stick"), os.path.join(self.t, "farm", "images")
+        parts = ["/^MEM=/p", "/^WIDTH=/p"] + [f"/^{f}() {{/,/^}}/p" for f in ("twostick", "modetmp", "size")]
+        fns = subprocess.run(["sed", "-n", ";".join(parts), os.path.join(stick, "img-lanes.sh")],
+                             capture_output=True, text=True, check=True).stdout
+        # Its stat -Lc %s is GNU's: a stand-in, wherever the test runs.
+        write(os.path.join(self.t, "path", "stat"), '#!/bin/sh\nfor a; do f=$a; done\nwc -c <"$f" | tr -d " "\n', 0o755)
+        env = dict(os.environ, HERE=stick, I=images, PATH=os.path.join(self.t, "path") + os.pathsep + os.environ["PATH"])
+        w = rg.World("t", env=dict(self.env, RG_REAL_WORK=os.path.join(self.t, "farm")), tree=REPO)
+
+        def sizes():
+            r = subprocess.run(["bash", "-c", f'set -uo pipefail\n{fns}\nfor p; do size "$p"; done', "-", *rg.PLATS],
+                               env=env, capture_output=True, text=True)
+            out = {p: f"{rg.build_plan(w, p, 'r')['ram_gib']:.1f}" for p in rg.PLATS}
+            self.assertEqual(dict(zip(rg.PLATS, r.stdout.split())), out, r.stderr)
+            return out
+
+        self.assertEqual(sizes(), dict.fromkeys(rg.PLATS, "6.0") | {"linux": "10.5"})   # no set yet
+        farm_sets(images, peaks=False)
+        self.assertEqual(sizes(), dict.fromkeys(rg.PLATS, "6.0") | {"linux": "9.6"})    # an image, no peak
+        farm_sets(images)
+        self.assertEqual(sizes(), {"linux": "10.8", "freebsd": "1.7", "netbsd": "2.7", "openbsd": "3.9",
+                                   "dragonfly": "2.1", "illumos": "5.0", "haiku": "3.4"})
+
     def test_refresh_parent(self):
         w = self.init()
         with self.assertRaisesRegex(rg.Refused, "no grind set"):
@@ -426,6 +470,24 @@ class Build(Base):
         self.assertEqual(rc, 7, out + err)
         self.assertIn("THE REAL IMAGES CHANGED", err)
         self.assertIn("linux/test/backotter-live-linux-real-amd64.img", err)
+
+    def test_a_host_without_the_builder_refuses_at_once(self):
+        """FreeBSD's builder is kept on two hosts; on the others vms/freebsd15-builder dangles."""
+        w = self.init()
+        self.assertIsNone(rg.builder_missing(w, "freebsd", w.stick))
+        b = os.path.join(self.real, "vms", "freebsd15-builder")
+        shutil.rmtree(b)
+        os.symlink(os.path.join(self.t, "imgbuild", "vms", "freebsd15-builder"), b)
+        for more in ([], ["--dry-run"]):
+            rc, out, err = self.cli("build", "freebsd", "--label", "t", "--tree", self.tree, "--run", "b4", *more,
+                                    extra={"RG_TEST_RESERVE": os.path.join(self.t, "res")})
+            self.assertEqual(rc, 2, out + err)
+            self.assertIn("has no freebsd15-builder", err)
+            self.assertIn("testvm/pick-host --guest freebsd15-builder", err)
+        self.assertFalse(os.path.exists(os.path.join(self.t, "res")))   # (never in cmp-run.sh's line)
+        self.assertFalse(os.listdir(self.ram))
+        for p in ("linux", "haiku", "netbsd"):     # (the other platforms build there as before)
+            self.assertIsNone(rg.builder_missing(w, p, w.stick), p)
 
     def test_not_initialised(self):
         rc, _, err = self.cli("build", "linux", "--label", "t", "--tree", self.tree)

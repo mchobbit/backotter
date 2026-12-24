@@ -745,7 +745,7 @@ class TestManifest(unittest.TestCase):
         os.chmod(self.root / rel, 0o600)
         self.touch(rel)
         rc, out = self.compare(a, self.manifest("b.tsv"))
-        self.assertEqual(self.unexpected(out), [f"changed: {rel}"])
+        self.assertEqual(self.unexpected(out), [f"changed: {rel} (mode 0o100644 -> 0o100600)"])
         # By rows: owner, size, flags; a link; off SteamOS.
         row = ["100644", "0", "0", "67", "1", "d2b8", "-", "-", "0x80000"]
         later = row[:4] + ["2"] + row[5:]

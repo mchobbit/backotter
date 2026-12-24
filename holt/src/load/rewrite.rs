@@ -1096,7 +1096,20 @@ impl Raw {
         out
     }
 
-    /// TEXT for the log: each stand-in U+FFFD, as a lossy read shows it.
+    /// BYTES as `shown` gives `decode`'s text, for a reader that only reads
+    /// it (`Run::read_confined`): each byte that isn't UTF-8 one U+FFFD,
+    /// where `String::from_utf8_lossy` gives one for a run of up to three.
+    fn lossy(bytes: &[u8]) -> String {
+        let mut text = String::with_capacity(bytes.len());
+        for chunk in bytes.utf8_chunks() {
+            text += chunk.valid();
+            text.extend(std::iter::repeat_n('\u{fffd}', chunk.invalid().len()));
+        }
+        text
+    }
+
+    /// TEXT for the log: each stand-in U+FFFD, so one for each byte that
+    /// isn't UTF-8.
     fn shown(&self, text: &str) -> String {
         if self.mapped {
             text.chars()
@@ -1201,7 +1214,7 @@ impl Run<'_> {
     /// The text of the file at PATH in the target, its symlinks followed
     /// inside it (`resolve_in_target`); None if it isn't there or a link
     /// leads out.  Read for the checks only, so each byte that isn't UTF-8
-    /// (a Latin-1 title) is U+FFFD, as the log shows it (`Raw::shown`):
+    /// (a Latin-1 title) is U+FFFD, as the log shows it (`Raw::lossy`):
     /// such a file is checked, not skipped (audit r2names-3, nit 9).
     fn read_confined(&self, path: &Path) -> Option<String> {
         let p = resolve_in_target(self.t, path).ok()??;
@@ -1210,7 +1223,7 @@ impl Run<'_> {
         }
         crate::bytes::read_bounded(&p, EDIT_MAX)
             .ok()
-            .map(|b| String::from_utf8_lossy(&b).into_owned())
+            .map(|b| Raw::lossy(&b))
     }
 
     /// PATH through F, written back in place and logged when F changed it;
@@ -4887,6 +4900,39 @@ LABEL=My\\040Data /mnt/my\\040dat btrfs subvol=/@other 0 0\n\
             "{:?}",
             run.errors
         );
+        // A run of such bytes (cp1252's "â€", e2 80, the start of one
+        // character to UTF-8) is shown as the log shows it, one U+FFFD a
+        // byte, not one for the run.
+        std::fs::write(&latin, b"title x\nlinux /root/boot/vmlinuz-\xe2\x80x\n").unwrap();
+        let mut run = run_at(&target);
+        run.check_bls_paths(&c, &layout);
+        assert!(
+            run.errors.len() == 1
+                && run.errors[0].ends_with(": linux /root/boot/vmlinuz-\u{fffd}\u{fffd}x"),
+            "{:?}",
+            run.errors
+        );
+    }
+
+    /// --check's reads show a file as the log does (`Raw::shown` of
+    /// `Raw::decode`'s text): one U+FFFD for each byte that isn't UTF-8.
+    #[test]
+    fn checks_read_bytes_as_the_log_shows_them() {
+        let samples: [&[u8]; 6] = [
+            b"\xe2\x80x",
+            b"\xf0\x90\x80",
+            b"title Fedora \xe4\n",
+            b"\xc3\xa4 \xff\xfe \xed\xa0\x80",
+            b"plain",
+            b"",
+        ];
+        for b in samples {
+            let r = Raw::decode(b.to_vec()).unwrap();
+            assert_eq!(Raw::lossy(b), r.shown(&r.text), "{b:?}");
+        }
+        assert_eq!(Raw::lossy(b"\xe2\x80x"), "\u{fffd}\u{fffd}x");
+        assert_eq!(Raw::lossy(b"\xf0\x90\x80"), "\u{fffd}".repeat(3));
+        assert_eq!(String::from_utf8_lossy(b"\xf0\x90\x80"), "\u{fffd}");
     }
 
     /// A file that isn't UTF-8 comes back byte for byte but for the edit;

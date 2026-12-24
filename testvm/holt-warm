@@ -6,7 +6,7 @@
 #
 #   testvm/holt-warm host TAG [--repick]
 #       print the ssh target TAG's warm dir lives on: the host recorded for it,
-#       else (or with --repick) the one pick-host --reserve 2 4 chooses among
+#       else (or with --repick) the one pick-host --reserve 1 4 chooses among
 #       the table's default amd64 build hosts (role build), which is then recorded (~/backotter-work/holt-warm/TAG.host,
 #       BKO_HOLT_WARM_STATE).  A new host's first build is cold.
 #   testvm/holt-warm test TAG [--host H] [--repick] [-- CARGO_TEST_ARG...]
@@ -14,14 +14,39 @@
 #       (golden_plans leaves its held guests out; gone there when gone here)
 #       and docs/design/holt-json.md there (the files holt's tests read beside
 #       holt/), then cargo test --offline under that host's cmp-run.sh
-#       --reserve 2 4 (WEAR_TAG holt-warm:TAG), Rust HOLT_RUST_TOOLCHAIN
-#       (default 1.94.1, holt-bin's): testvm/holt-warm-host.sh test.  --host
+#       --reserve 1 4 (WEAR_TAG holt-warm:TAG), Rust HOLT_RUST_TOOLCHAIN
+#       (default 1.94.1, holt-bin's): testvm/holt-warm-host.sh test, whose
+#       header says how many CPUs it takes and which debug information it
+#       builds; CARGO_BUILD_JOBS, RUST_TEST_THREADS, CARGO_PROFILE_DEV_DEBUG and
+#       CARGO_PROFILE_TEST_DEBUG set here go with it.  --host
 #       H (an ssh target or a table name) uses and records H.
-#   testvm/holt-warm prune [--host H]... [--days N] [--whole] [--dry-run]
+#       Before the build it starts, in the background there, a prune of the
+#       host's warm dirs to BKO_HOLT_WARM_CAP GiB (default 80; 0: none), as
+#       prune --cap below but never of TAG.  The test doesn't wait for it, and
+#       can't fail by it; what it did is in ROOT/.prune.log on the host.
+#       A run may write more than its 1 GiB of RAM disk or use more than its
+#       4 GiB of memory: past the 5 GiB together it is slowed, at 6 GiB it is
+#       killed if swap doesn't help, and what it writes past the 1 GiB is off
+#       the room other jobs get (cmp-run.sh's header, MemoryHigh and "RAM disk").
+#       A tag moves by itself, to a cold first build, when all of this holds:
+#       pick-host chose its host (not --host, and not before there was this
+#       rule); that host is overloaded (pick-host's "busy"); another build host
+#       has room and a load under 0.5 a core; nothing ran, changed or used the tag
+#       for 5 minutes, by what this machine knows and by what its host answers
+#       (none, or no telling: it stays); and the other host has taken its tree (one
+#       whose disk is full or gone doesn't).  The run says that it moves, or why
+#       the host keeps it, also when pick-host gave no figures.  What it leaves
+#       there is an idle tag like any other: the host's cap may take the target
+#       dirs from 2 idle hours on, and the janitor takes the rest after 3 idle
+#       days.
+#   testvm/holt-warm prune [--host H]... [--days N] [--cap GIB] [--whole] [--dry-run]
 #       on each host (default: the table's default amd64 hosts), remove the
 #       cargo target dirs of the tags nobody used or changed in N days
-#       (default 7), none held open or locked; --whole removes such tags
-#       entirely (holt-warm-host.sh prune says the rule).
+#       (default 7); with --cap GIB then those of the tags idle longest, but
+#       none used or changed in the last 2 hours, until the host's warm dirs
+#       hold GIB or less (--cap without --days: that alone).  Never of a tag
+#       in use: open, locked, or named on a process's command line.  --whole
+#       removes such tags entirely (holt-warm-host.sh prune says the rule).
 #
 # One tag per concurrent user: cargo locks a target dir.  Tags are names of
 # [A-Za-z0-9._-], not starting with a dot or a dash.
@@ -39,10 +64,23 @@ STATE=${BKO_HOLT_WARM_STATE:-$HOME/backotter-work/holt-warm}
 PICK=${BKO_PICK_HOST:-$HERE/pick-host}
 HOSTS_PY=$HERE/test2/t2lib/hosts.py
 TC=${HOLT_RUST_TOOLCHAIN:-1.94.1}
+CAP=${BKO_HOLT_WARM_CAP:-80}
 SSH=(ssh -o BatchMode=yes -o ConnectTimeout=15)
+# GiB of RAM disk (TMPDIR alone: target/ is on the SSD) and of memory.  In the
+# 2377 runs of 2026-12-09 to 23 the most written was 0.64 GiB, and the memory
+# 3.5 GiB at the 95th percentile (wear-report.py --mem).
+RESERVE=(1 4)
+# When a tag moves (the header).  A cold build costs about a minute, starting on
+# an overloaded host 2.6 on average (pick-host's BUSY_LOAD).  331 of the 1419
+# runs of 2026-12-15 to 23 did, another build host under IDLE_LOAD each time: 30
+# moves would have kept 255 of them off it (none, but new tags placed by load:
+# 166; at 10 minutes: 207).  More than 80 % of the pauses between a tag's runs are
+# shorter than IDLE_MIN, so an edit-and-test cycle stays where it is.
+IDLE_MIN=5 IDLE_LOAD=0.5
 
 die() { echo "holt-warm: $*" >&2; exit 2; }
 q() { printf '%q ' "$@"; }
+is_gib() { [[ $1 =~ ^[0-9]+([.][0-9]+)?$ ]]; }
 
 check_tag() {
     [[ $1 =~ ^[A-Za-z0-9_][A-Za-z0-9._-]*$ ]] || die "bad tag '$1': [A-Za-z0-9._-], not starting with . or -"
@@ -56,24 +94,70 @@ target() {
     esac
 }
 
+# pick-host among the build hosts alone (the table's build role): a default host need
+# not be a build host (choubox wasn't), and pick-host's own default would take it.
+pick() {
+    local b
+    b=$(python3 -I -B "$HOSTS_PY" names --default --role build --arch amd64 | paste -sd, -)
+    [[ -n $b ]] || { echo "holt-warm: no default amd64 build host in the table" >&2; return 1; }
+    "$PICK" --reserve "${RESERVE[@]}" --hosts "$b" "$@"
+}
+
 # The host of TAG (recorded, else chosen and recorded); $2: 1 to choose anew.
 host_of() {
     local tag=$1 repick=$2 f=$STATE/$1.host h=""
     if [[ $repick != 1 && -s $f ]]; then read -r h <"$f"; fi
     if [[ -z $h ]]; then
-        # The build hosts alone (the table's build role): a default host need not be
-        # a build host (choubox wasn't), and pick-host's own default would take it.
-        local b
-        b=$(python3 -I -B "$HOSTS_PY" names --default --role build --arch amd64 | paste -sd, -)
-        [[ -n $b ]] || { echo "holt-warm: no default amd64 build host in the table" >&2; return 1; }
-        h=$("$PICK" --reserve 2 4 --hosts "$b") || { echo "holt-warm: pick-host found no host" >&2; return 1; }
+        h=$(pick) || { echo "holt-warm: pick-host found no host" >&2; return 1; }
         [[ -n $h ]] || { echo "holt-warm: pick-host printed no host" >&2; return 1; }
-        record "$tag" "$h"
+        record "$tag" "$h" picked
     fi
     echo "$h"
 }
 
-record() { mkdir -p "$STATE" && echo "$2" >"$STATE/$1.host"; }
+# TAG's host is $2; $3 "picked" when pick-host chose it, on a line of its own,
+# which an older holt-warm doesn't read.  Without it the tag never moves.
+record() { mkdir -p "$STATE" && printf '%s\n' "${@:2}" >"$STATE/$1.host"; }
+
+# The host TAG is to move to from H, its recorded one, or nothing (the header's
+# rule, but for the last point, which cmd_test sees to).
+# The state file's time, kept by cmd_test, spares a cycle's next run the look.
+move_to() {
+    local tag=$1 h=$2 f=$STATE/$1.host to why
+    [[ $(sed -n 2p "$f") == picked && -n $(find "$f" -mmin "+$IDLE_MIN") ]] || return 0
+    to=$(pick --json | python3 -I -B -c '
+import json, sys
+ranked = json.load(sys.stdin)["ranked"]
+if any(x["ssh"] == sys.argv[1] and x["busy"] for x in ranked):
+    print(next((x["ssh"] for x in ranked if x["fits_now"] and x["load_per_core"] < float(sys.argv[2])), ""))
+' "$h" "$IDLE_LOAD" 2>/dev/null) ||
+        { echo "holt-warm: $tag stays on $h: no figures from pick-host" >&2; return 0; }
+    [[ -n $to ]] || return 0
+    if why=$("${SSH[@]}" "$h" "bash -s -- idle $(q "$ROOT" "$tag" "$IDLE_MIN")" <"$HERE/holt-warm-host.sh"); then
+        echo "$to"
+    else
+        echo "holt-warm: $tag stays on $h, which is overloaded: ${why:-no answer from there}" >&2
+    fi
+}
+
+# TAG's directories and tree on host H; fails when H can't take them.
+send() {
+    local h=$1 d=$ROOT/$2 rs
+    # Stamped before the rsync (which keeps the Mac's mtimes) and the wait for
+    # cmp-run.sh's room, so prune sees the tag in use from here on.
+    "${SSH[@]}" "$h" "mkdir -p $(q "$d/src/holt" "$d/src/testvm/test2" "$d/src/docs/design") && touch $(q "$d/.last-used")" || return 1
+    # By content, and without the Mac's mtimes (no -t): cargo rebuilds when a
+    # source is newer than its last build, so a file put back to older content
+    # (a revert, a checkout, another worktree) with its older mtime kept would
+    # leave the warm build of the content it replaced, and test that.  A file
+    # rsync writes gets the time of the sync; one it skips is unchanged.
+    rs=(rsync -rlp --checksum)
+    "${rs[@]}" --delete --exclude /target "$REPO/holt/" "$h:$d/src/holt/" &&
+        "${rs[@]}" --delete --include=/classes.json --include=/holds.json --exclude='*' \
+            "$REPO/testvm/test2/" "$h:$d/src/testvm/test2/" &&
+        "${rs[@]}" "$REPO/docs/design/holt-json.md" "$h:$d/src/docs/design/" &&
+        "${rs[@]}" "$HERE/holt-warm-host.sh" "$h:$d/.holt-warm-host.sh"
+}
 
 cmd_host() {
     local tag="" repick=0
@@ -101,39 +185,52 @@ cmd_test() {
     [[ -n $tag ]] || die "test: no TAG"
     check_tag "$tag"
     [[ $TC =~ ^[A-Za-z0-9._-]+$ ]] || die "bad HOLT_RUST_TOOLCHAIN $TC"
-    if [[ -n $host ]]; then record "$tag" "$host" || exit 1; else host=$(host_of "$tag" "$repick") || exit 1; fi
+    is_gib "$CAP" || die "bad BKO_HOLT_WARM_CAP $CAP: GiB, 0 for no cap"
+    local to="" sent=""
+    if [[ -n $host ]]; then
+        record "$tag" "$host" || exit 1
+    else
+        host=$(host_of "$tag" "$repick") || exit 1
+        to=$(move_to "$tag" "$host")
+        # Recorded once the tree is there: else a host that can't take it would get every later run too.
+        if [[ -n $to ]] && send "$to" "$tag"; then
+            echo "holt-warm: $tag moves from $host, which is overloaded, to $to: a cold build" >&2
+            record "$tag" "$to" picked || exit 1
+            host=$to sent=1
+        elif [[ -n $to ]]; then
+            echo "holt-warm: $tag stays on $host, which is overloaded: $to can't take it" >&2
+        fi
+        touch -c "$STATE/$tag.host"
+    fi
     local d=$ROOT/$tag cmp=${BKO_CMP_RUN:-'~/backotter-work/cmp-run.sh'}
     echo "holt-warm: $tag on $host ($d)" >&2
-    # Stamped before the rsync (which keeps the Mac's mtimes) and the wait for
-    # cmp-run.sh's room, so prune sees the tag in use from here on.
-    "${SSH[@]}" "$host" "mkdir -p $(q "$d/src/holt" "$d/src/testvm/test2" "$d/src/docs/design") && touch $(q "$d/.last-used")" || exit 1
-    # By content, and without the Mac's mtimes (no -t): cargo rebuilds when a
-    # source is newer than its last build, so a file put back to older content
-    # (a revert, a checkout, another worktree) with its older mtime kept would
-    # leave the warm build of the content it replaced, and test that.  A file
-    # rsync writes gets the time of the sync; one it skips is unchanged.
-    local rs=(rsync -rlp --checksum)
-    "${rs[@]}" --delete --exclude /target "$REPO/holt/" "$host:$d/src/holt/" &&
-        "${rs[@]}" --delete --include=/classes.json --include=/holds.json --exclude='*' \
-            "$REPO/testvm/test2/" "$host:$d/src/testvm/test2/" &&
-        "${rs[@]}" "$REPO/docs/design/holt-json.md" "$host:$d/src/docs/design/" &&
-        "${rs[@]}" "$HERE/holt-warm-host.sh" "$host:$d/.holt-warm-host.sh" || exit 1
-    local env=(WEAR_TAG="holt-warm:$tag")
-    [[ -z ${BKO_HOLT_WARM_TMP:-} ]] || env+=(BKO_HOLT_WARM_TMP="$BKO_HOLT_WARM_TMP")
-    "${SSH[@]}" "$host" "cd ~/backotter-work 2>/dev/null || cd; $(q env "${env[@]}") $cmp --reserve 2 4 $(q bash "$d/.holt-warm-host.sh" test "$d" "$TC" "$@")"
+    [[ -n $sent ]] || send "$host" "$tag" || exit 1
+    local env=(WEAR_TAG="holt-warm:$tag") cap="" v
+    for v in BKO_HOLT_WARM_TMP CARGO_BUILD_JOBS RUST_TEST_THREADS CARGO_PROFILE_DEV_DEBUG CARGO_PROFILE_TEST_DEBUG; do
+        [[ -z ${!v:-} ]] || env+=("$v=${!v}")
+    done
+    # Ahead of cmp-run.sh and its wait for room; it returns at once, and its status is nobody's.
+    [[ $CAP =~ ^[0.]+$ ]] || cap="$(q bash "$d/.holt-warm-host.sh" cap "$ROOT" "$CAP" "$tag"); "
+    "${SSH[@]}" "$host" "cd ~/backotter-work 2>/dev/null || cd; $cap$(q env "${env[@]}") $cmp --reserve ${RESERVE[*]} $(q bash "$d/.holt-warm-host.sh" test "$d" "$TC" "$@")"
+    local rc=$?
+    touch -c "$STATE/$tag.host"
+    return $rc
 }
 
 cmd_prune() {
-    local hosts=() days=7 extra=() h rc=0
+    local hosts=() days="" cap="" extra=() h rc=0
     while [[ $# -gt 0 ]]; do
         case $1 in
             --host) [[ $# -ge 2 ]] || die "--host needs H"; h=$(target "$2") || exit 2; hosts+=("$h"); shift ;;
             --days) [[ $# -ge 2 && $2 =~ ^[1-9][0-9]*$ ]] || die "--days needs N, 1 or more"; days=$2; shift ;;
+            --cap) { [[ $# -ge 2 ]] && is_gib "$2"; } || die "--cap needs GIB"; cap=$2; shift ;;
             --whole | --dry-run) extra+=("$1") ;;
             *) die "prune: unknown $1" ;;
         esac
         shift
     done
+    # --cap without --days is the cap alone (DAYS -).
+    if [[ -n $cap ]]; then extra+=(--cap "$cap"); days=${days:--}; else days=${days:-7}; fi
     if [[ ${#hosts[@]} -eq 0 ]]; then
         while IFS= read -r h; do hosts+=("$h"); done < <(python3 -I -B "$HOSTS_PY" names --default --arch amd64 --field ssh)
         [[ ${#hosts[@]} -gt 0 ]] || die "no default hosts in the table"
@@ -151,5 +248,5 @@ case ${1:-} in
     host) shift; cmd_host "$@" ;;
     test) shift; cmd_test "$@" ;;
     prune) shift; cmd_prune "$@" ;;
-    *) die "usage: holt-warm host TAG [--repick] | test TAG [--host H] [--repick] [-- ARG...] | prune [--host H]... [--days N] [--whole] [--dry-run]" ;;
+    *) die "usage: holt-warm host TAG [--repick] | test TAG [--host H] [--repick] [-- ARG...] | prune [--host H]... [--days N] [--cap GIB] [--whole] [--dry-run]" ;;
 esac

@@ -672,7 +672,8 @@ read-only mounts; the dumps, plans and redacted `report-bug` files are in
   `ro,rescue=nologreplay` as before. Without `--ro` LVM activates it as it
   did.
 - **The host's event activation is real**: Chopin's LVM activated
-  `vos--var-var` on the nbd device by itself. vm-mount's "is that group
+  `vos--var-var` on the nbd device by itself (masked on every farm host since
+  2026-12-23, testvm/HOSTS.md "Adding a host"). vm-mount's "is that group
   mine" test followed `dmsetup deps` one level, which for a thin LV is the
   pool, so it took its own group for another host's and refused; it now
   walks the dm stack to the PVs (and reads all of its output: `grep -q`

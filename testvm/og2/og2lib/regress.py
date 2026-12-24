@@ -6,7 +6,7 @@ What it writes, in TREE (the checkout by default; a plant copy for og2's proofs)
   fixture   CRATE/tests/fixtures/og2/TARGET/SIG.bin: the minimized input (findings/SIG/min/), else
             the raw one (findings/SIG/input/).  `og2 replay` runs it through og2-replay (§5.4's
             "any fuzz target" row); holt's go under holt/tests (gate:holt only), rescue's under
-            rescue/tests (no Test2 key until OG2-16).
+            rescue/tests (gate:rescue only, from the commit that has it).
   test      where regress-calls.tsv (or the `text` arms it derives) has a call for the target and
             the input's arm:
               pub      CRATE/tests/og2_regress.rs, one #[test] og2_SIG reading the fixture

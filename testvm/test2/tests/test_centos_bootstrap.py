@@ -729,7 +729,7 @@ class Rehearsal(unittest.TestCase):
                                           'rpm_check "$W/rpm-signatures.txt"', "adopt centos", "vm centos-drive drive",
                                           "vm centos-nodrive\n")]
         self.assertEqual(order, sorted(order))
-        self.assertIn('ausearch -m AVC,USER_AVC,SELINUX_ERR -ts boot', QTEXT)
+        self.assertIn('ausearch --input-logs -m AVC,USER_AVC,SELINUX_ERR -ts boot', QTEXT)
         self.assertIn("UNLOCK=drive", QTEXT)
         self.assertIn("UNLOCK=attended", QTEXT)
         # ssh to the slirp guest always under timeout.

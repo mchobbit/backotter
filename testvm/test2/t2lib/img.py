@@ -18,11 +18,12 @@ For each due img:P, on a host its key still needs:
      warns past STALL_RATE (console_warning).
   4. the manifest: manifest.json, BKO-MF lines typed in the first mode, kept in
      extra.manifest; manifest:bins checks the image's binaries against bko-bin.sha256.
-  5. the panel, when the word says (release, All) or the storage fields differ from the
-     manifest of the newest PASS whose image passed its whole panel, or there is none.  One
-     child holt lifecycle runs them all, run id t2h-STAMP-img, and each image then gets a
-     second row at the boot row's key (origin img:RUN:P:A.panel) saying pass or fail.  A cell
-     with rule img:panel-owed goes straight to this step.
+  5. the panel, when the word says (release, All), or the last image whose panel ran to its
+     end failed it or has other storage fields in its manifest, or there is none.  One
+     child holt lifecycle runs them all, run id t2h-STAMP-img, on the hosts that have the
+     image that was booted (the hosts' can differ), and each image then gets a second row at
+     the boot row's key (origin img:RUN:P:A.panel) saying pass or fail.  A cell with rule
+     img:panel-owed goes straight to this step.
 
 The rows are written from the Mac through the copy's t2lib, on the host that ran the job.
 """
@@ -144,7 +145,8 @@ def boot_needs(modes, files):
             fails.append(cut(f"boot:{mode}: {why}"))
             continue
         for name, ok, detail in got["checks"]:
-            needs[f"boot:{mode}:{name}"] = "PASS" if ok else "FAIL"
+            if needs.get(f"boot:{mode}:{name}") != "FAIL":   # (made twice, by a mode of two boots: a FAIL stays)
+                needs[f"boot:{mode}:{name}"] = "PASS" if ok else "FAIL"
             if not ok:
                 fails.append(cut(f"boot:{mode}:{name}: {detail}"))
         if rc not in ("", "0") and all(ok for _, ok, _ in got["checks"]):
@@ -233,6 +235,20 @@ def manifest_of(files):
     return m if isinstance(m, dict) and m else None
 
 
+def binaries_of(pc, host):
+    """The plan's verdicts of image PC's binaries, sorted by name: HOST's image's own where the hosts'
+    images differ (bko-rescue's: plan.py's img_refuse_pass)."""
+    return {n: ((r or {}).get("hosts") or {}).get(host) or r or {}
+            for n, r in sorted((getattr(pc, "binaries", None) or {}).items())}
+
+
+def rescue_gap(pc, host):
+    """What +rescue runs leave open of the bko-rescue of HOST's image PC (plan.py's judge_rescue), as
+    its row's note and the report's line say it, or None."""
+    gap = binaries_of(pc, host).get("bko-rescue", {}).get("gap")
+    return f"bko-rescue {gap}" if gap else None
+
+
 def check_manifest_bins(manifest, bins):
     """(need, fails): the image's binaries, as its manifest reads them, against bko-bin.sha256's
     (BINS: {NAME: hex})."""
@@ -269,15 +285,15 @@ def changed_words(old, new):
 
 
 def panel_reference(rows, cell):
-    """The newest valid, committed PASS run of CELL whose image passed its whole panel, or None
-    (a PASS from a dirty copy doesn't count until it is committed: plan.py's pass-uncommitted)."""
+    """The newest valid run of CELL whose image's whole panel passed or failed, or None (a PASS from a dirty copy
+    doesn't count until it is committed: plan.py's pass-uncommitted)."""
     best = None
     for r in rows or ():
-        if (r.get("cell") != cell or r.get("verdict") != "PASS" or r.get("valid") is not True
-                or r.get("kind") != "run" or r.get("committed") is not True):
+        if r.get("cell") != cell or r.get("valid") is not True or r.get("kind") != "run":
             continue
         ex = r.get("extra") or {}
-        if (ex.get("panel") or {}).get("result") == "pass" and isinstance(ex.get("manifest"), dict):
+        res = (ex.get("panel") or {}).get("result")
+        if res == "fail" or res == "pass" and r.get("verdict") == "PASS" and r.get("committed") is True and isinstance(ex.get("manifest"), dict):
             if best is None or str(r.get("t") or "") >= str(best.get("t") or ""):
                 best = r
     return best
@@ -297,6 +313,8 @@ def panel_decision(plat, manifest, rows, panel_cfg, release=False, all_form=Fals
         ref = panel_reference(rows, f"img:{plat}")
         if ref is None:
             why = "no earlier panel"
+        elif ref["extra"]["panel"]["result"] == "fail":     # (an older image's PASS says nothing of what broke since)
+            why = f"the last panel failed: {ref.get('id')}"
         else:
             words = changed_words(storage_fields(ref["extra"]["manifest"]), new)
             if words:
@@ -393,6 +411,7 @@ class Outcome:
         self.verdict, self.needs, self.fails, self.why = verdict, needs or {}, fails or [], why
         self.manifest, self.wall_s, self.waits_s, self.still_running = None, 0, 0, False
         self.console = None   # console_counts of the job's boots
+        self.gone = []        # the checks its last PASS made and this boot test says nothing about
 
 
 # --- the runner -----------------------------------------------------------------------------------
@@ -422,6 +441,7 @@ class Runner:
         self.out_cells = {}
         self.not_runnable = {}
         self.panel_images = None   # {cell: sha256 of the boot row's image}, for the panel's results
+        self.panel_hosts = {}      # {cell: the hosts that have that image}: its row counts for no other
         self.mu = threading.Lock()
         self.keep_copy()
 
@@ -519,6 +539,16 @@ class Runner:
 
     def pin_of(self, host, plat):
         return (self.state.d["pins"].get(host) or {}).get(plat) or {}
+
+    def one_build(self, host, plat):
+        """What is said of a release image that no test boots but img-one.sh found to be one build with the pinned test
+        image (the provenance's `pair`, by the pin); None for an image from before that check, a build of its own."""
+        p = self.pin_of(host, plat).get("pair")
+        if not p:
+            return None
+        return "one build with the release image, " + (
+            "the same bytes" if p.get("release_sha256") == p.get("test_sha256")
+            else "but for " + ", ".join(x.split(":", 1)[-1] for x in p.get("differs") or ()))
 
     def replan(self):
         """Step 2's re-plan: the keys now name the pinned images."""
@@ -663,8 +693,8 @@ class Runner:
         n, f = check_manifest_bins(o.manifest, bins)
         needs["manifest:bins"] = n
         fails += f
-        for name, res in sorted((getattr(pc, "binaries", None) or {}).items()):
-            needs[f"refuse:{name}"] = "PASS"
+        for name, res in binaries_of(pc, host).items():
+            needs[f"refuse:{name}"] = "SKIP" if res.get("state") == "untested" else "PASS"   # (bko-rescue's: rescue_gap)
         if plat == "linux":
             rs = self.pin_of(host, plat).get("release_same") or {}
             needs["release-same"] = "PASS" if rs.get("same") is True else "FAIL"
@@ -674,6 +704,12 @@ class Runner:
             needs["release-same"] = "SKIP"
         o.needs, o.fails = needs, fails
         o.verdict = "FAIL" if any(v == "FAIL" for v in needs.values()) else "PASS"
+        from . import run as runmod
+        prev = runmod.prev_needs_of(pc, host, getattr(self.ctx, "ledger", None), getattr(self.rs, "needs_gone", None))
+        o.gone = sorted(set(prev or ()) - set(needs)) if o.verdict == "PASS" else []
+        if o.gone:
+            o.verdict = "HARNESS"
+            o.why = cut("no verdict for checks its last PASS made: " + ", ".join(o.gone))
         return o, out, times
 
     def image_bins(self, host, plat):
@@ -716,12 +752,16 @@ class Runner:
         if o.why:
             notes.append(cut(o.why))
         if plat != "linux" and "release-same" in o.needs:
-            notes.append("release-same: separate builds; release build not tested")
+            notes.append("release-same: " + (self.one_build(host, plat) or "separate builds; release build not tested"))
+        if rescue_gap(pc, host):
+            notes.append(rescue_gap(pc, host))
         if console_text(o.console):
             notes.append(console_text(o.console))
         ex = dict(extra)
         if o.console is not None:
             ex["console"] = o.console
+        if o.gone:
+            ex["needs_gone"] = o.gone[:20]
         if rerun_of:
             ex["rerun_of"] = rerun_of
         tag = f"img:{self.run_id}:{plat}"
@@ -771,7 +811,7 @@ class Runner:
         st["host"] = host
         rule = pc.rule or "img:new"
         reasons = list(pc.reasons or [])
-        flake, last_o, row_ids, first_verdict, prev = None, None, st.setdefault("rows", []), None, None
+        flake, last_o, row_ids, first_verdict, first_fails, prev = None, None, st.setdefault("rows", []), None, [], None
         for attempt in (1, 2):
             start = utc_now()
             # (A resume's re-plan may place the cell elsewhere: a started job stays where it is.)
@@ -788,8 +828,9 @@ class Runner:
                 o.verdict, klass = runmod.rerun_verdict(o.verdict, flake)
                 if o.verdict == "FLAKY-FAIL":
                     o.why = "passed on the rerun after a FAIL: flaky"
+                    o.fails = first_fails
             if attempt == 1:
-                first_verdict = o.verdict
+                first_verdict, first_fails = o.verdict, list(o.fails)
                 if o.verdict == "FAIL":
                     from . import run as runmod
                     flake = runmod.match_flake(plat, "\n".join(o.fails), getattr(self.rs, "flakes", None) or [])
@@ -841,22 +882,24 @@ class Runner:
         else:
             panel = {"needed": False, "why": "boot not passed", "cells": [], "result": "none"}
         tested = False
-        if plat == "linux" and o.verdict == "PASS":
-            tested = o.needs.get("release-same") == "PASS"
+        if o.verdict == "PASS":
+            tested = o.needs.get("release-same") == "PASS" if plat == "linux" else bool(self.one_build(host, plat))
         return {"manifest": o.manifest, "modes": list(self.modes(plat)), "release": release, "release_tested": tested,
-                "refuse": {n: (r or {}).get("state") for n, r in sorted((getattr(pc, "binaries", None) or {}).items())},
+                "refuse": {n: r.get("state") for n, r in binaries_of(pc, host).items()},
                 "panel": panel}
 
     def owed_cell(self, pc, host):
         """Rule img:panel-owed: the boot row's standing; no boot tests."""
         plat = self.plat(pc)
         st = self.state.cell(plat)
-        ks = set((getattr(pc, "keys", None) or {}).values())
+        ks = {(getattr(pc, "keys", None) or {}).get(host)}     # (another host's image owes nothing here)
         rows = [r for r in (getattr(self.ctx, "ledger", None) or []) if r.get("cell") == pc.cell and r.get("key") in ks
                 and (r.get("extra") or {}).get("panel")]
         rows.sort(key=lambda r: str(r.get("t") or ""))
-        boots = [r for r in rows if not str(r.get("origin") or "").endswith(".panel")]
-        src = boots[-1] if boots else rows[-1] if rows else None
+        # (a boot that passed: this run writes a PASS on its strength, so no newer HARNESS or FAIL will do)
+        panels = [r for r in rows if str(r.get("origin") or "").endswith(".panel")]
+        boots = [r for r in rows if r not in panels and r.get("verdict") == "PASS" and r.get("valid") is True]
+        src = (boots or panels or [None])[-1]
         if src is None:
             self.notes.append(f"{pc.cell}: its panel is owed, and no row says what it owes")
             st.update(verdict=None, done=utc_now())
@@ -876,10 +919,13 @@ class Runner:
         if not p.get("cells"):
             p["cells"] = [f"holt:{g}+img" for g in cfg.get("guests") or ()]
         ex["panel"] = p
+        booted = src.get("host")    # (the panel tests the image that booted: not there, if that host has another one now)
+        if booted not in self.hosts or (getattr(pc, "keys", None) or {}).get(booted) != src.get("key"):
+            booted = host
         st.update(verdict="PASS", klass="pass", attempt=int(src.get("attempt") or 1), needs=dict(src.get("needs") or {}),
                   fails=list(src.get("fails") or []), extra=ex, wall_s=0, boot_wall_s=int(src.get("wall_s") or 0),
                   boot_waits_s=int(src.get("waits_s") or 0), owed_from=src.get("id"), key=src.get("key"),
-                  host=src.get("host") if src.get("host") in self.hosts else host, done=utc_now())
+                  host=booted, done=utc_now())
         st["needs"].pop("panel", None)
         self.state.save()
         return st
@@ -948,7 +994,7 @@ class Runner:
             return self.panel_fn(cells)
         from . import plan as planmod, run as runmod, words
         ctx = copy.copy(self.ctx)
-        ctx.options = dict(self.opts)
+        ctx.options = dict(self.opts, cell_hosts=self.panel_hosts)
         ctx.options.pop("universe", None)
         ctx.facts = self.panel_facts()
         known = planmod.known_names(ctx)
@@ -978,7 +1024,7 @@ class Runner:
             w = words.parse(["HoltTest2"], known)
             # (The child's facts: its rows are keyed with the image sums it worked out.)
             c = copy.copy(ctx)
-            c.options = dict(self.opts, universe=list(cells))
+            c.options = dict(self.opts, universe=list(cells), cell_hosts=self.panel_hosts)
             c.ledger = rows
             after = planmod.make(w, c)
         except Exception as e:   # noqa: BLE001 - then every panel row reads as it says
@@ -1042,6 +1088,8 @@ class Runner:
         cells = sorted({c for _, _, p in owed.values() for c in p["cells"]})
         self.log(f"panel: {len(cells)} cell(s): {', '.join(cells)}")
         self.panel_images = {c: self.boot_image(plat, st) for plat, (_, st, p) in owed.items() for c in p["cells"]}
+        self.panel_hosts = {c: [h for h in self.hosts if self.pin_of(h, plat).get("ok") and self.pin_of(h, plat).get("sha256") == sha]
+                            for plat, (_, st, p) in owed.items() for sha in [self.boot_image(plat, st)] if sha for c in p["cells"]}
         try:
             res = self.run_panel(cells) or {}
         except Exception as e:   # noqa: BLE001 - owed, and the run says so
@@ -1159,7 +1207,9 @@ class Runner:
                 boot = "PASS"   # (the row is the panel's FAIL: the boot tests had passed)
             line = f"{pc.cell:<13}boot {boot:<7}{self.panel_text(st)}"
             if boot == "PASS" and plat != "linux":
-                line += "    release build not tested"
+                line += "    " + (self.one_build(st.get("host"), plat) or "release build not tested")
+            if rescue_gap(pc, st.get("host")):
+                line += "    " + rescue_gap(pc, st.get("host"))
             out.append(line)
         for c, why in sorted(self.not_runnable.items()):
             out.append(f"{c:<13}not runnable: {why}")

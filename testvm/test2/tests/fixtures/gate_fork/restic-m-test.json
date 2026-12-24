@@ -1,0 +1,40 @@
+{"Time":"2026-12-10T07:59:40.696726867+01:00","Action":"run","Package":"github.com/restic/restic/cmd/restic","Test":"TestBackupVSS"}
+{"Time":"2026-12-10T07:59:40.696743669+01:00","Action":"output","Package":"github.com/restic/restic/cmd/restic","Test":"TestBackupVSS","Output":"=== RUN   TestBackupVSS\n"}
+{"Time":"2026-12-10T07:59:40.696751093+01:00","Action":"output","Package":"github.com/restic/restic/cmd/restic","Test":"TestBackupVSS","Output":"    cmd_backup_integration_test.go:177: vss fs test can only be run on windows with admin privileges\n"}
+{"Time":"2026-12-10T07:59:40.6967606+01:00","Action":"output","Package":"github.com/restic/restic/cmd/restic","Test":"TestBackupVSS","Output":"--- SKIP: TestBackupVSS (0.00s)\n"}
+{"Time":"2026-12-10T07:59:40.696768134+01:00","Action":"skip","Package":"github.com/restic/restic/cmd/restic","Test":"TestBackupVSS","Elapsed":0}
+{"Time":"2026-12-10T07:59:41.12745567+01:00","Action":"run","Package":"github.com/restic/restic/internal/fs","Test":"TestZFSDosFlagsRoundTrip"}
+{"Time":"2026-12-10T07:59:41.127458725+01:00","Action":"output","Package":"github.com/restic/restic/internal/fs","Test":"TestZFSDosFlagsRoundTrip","Output":"=== RUN   TestZFSDosFlagsRoundTrip\n"}
+{"Time":"2026-12-10T07:59:41.127508057+01:00","Action":"output","Package":"github.com/restic/restic/internal/fs","Test":"TestZFSDosFlagsRoundTrip","Output":"    dosflags_linux_test.go:184: the temporary directory isn't on ZFS\n"}
+{"Time":"2026-12-10T07:59:41.127520791+01:00","Action":"output","Package":"github.com/restic/restic/internal/fs","Test":"TestZFSDosFlagsRoundTrip","Output":"--- SKIP: TestZFSDosFlagsRoundTrip (0.00s)\n"}
+{"Time":"2026-12-10T07:59:41.127525149+01:00","Action":"skip","Package":"github.com/restic/restic/internal/fs","Test":"TestZFSDosFlagsRoundTrip","Elapsed":0}
+{"Time":"2026-12-10T07:59:41.127793889+01:00","Action":"run","Package":"github.com/restic/restic/internal/fs","Test":"TestFATAttributesOnVfat"}
+{"Time":"2026-12-10T07:59:41.127796775+01:00","Action":"output","Package":"github.com/restic/restic/internal/fs","Test":"TestFATAttributesOnVfat","Output":"=== RUN   TestFATAttributesOnVfat\n"}
+{"Time":"2026-12-10T07:59:41.127800912+01:00","Action":"output","Package":"github.com/restic/restic/internal/fs","Test":"TestFATAttributesOnVfat","Output":"    fatxfs_linux_test.go:141: needs root, to mount a file system\n"}
+{"Time":"2026-12-10T07:59:41.127817493+01:00","Action":"output","Package":"github.com/restic/restic/internal/fs","Test":"TestFATAttributesOnVfat","Output":"--- SKIP: TestFATAttributesOnVfat (0.00s)\n"}
+{"Time":"2026-12-10T07:59:41.127821821+01:00","Action":"skip","Package":"github.com/restic/restic/internal/fs","Test":"TestFATAttributesOnVfat","Elapsed":0}
+{"Time":"2026-12-10T07:59:41.54996953+01:00","Action":"run","Package":"github.com/restic/restic/internal/restorer","Test":"TestRestoreExactOutsideNameKeepsFlags"}
+{"Time":"2026-12-10T07:59:41.549972867+01:00","Action":"output","Package":"github.com/restic/restic/internal/restorer","Test":"TestRestoreExactOutsideNameKeepsFlags","Output":"=== RUN   TestRestoreExactOutsideNameKeepsFlags\n"}
+{"Time":"2026-12-10T07:59:41.549991612+01:00","Action":"output","Package":"github.com/restic/restic/internal/restorer","Test":"TestRestoreExactOutsideNameKeepsFlags","Output":"    testing.go:30: using low-security KDF parameters for test\n"}
+{"Time":"2026-12-10T07:59:41.54999627+01:00","Action":"output","Package":"github.com/restic/restic/internal/restorer","Test":"TestRestoreExactOutsideNameKeepsFlags","Output":"    config.go:59: disabling check of the chunker polynomial\n"}
+{"Time":"2026-12-10T07:59:41.554407597+01:00","Action":"run","Package":"github.com/restic/restic/internal/restorer","Test":"TestRestoreExactOutsideNameKeepsFlags/exact"}
+{"Time":"2026-12-10T07:59:41.554512282+01:00","Action":"output","Package":"github.com/restic/restic/internal/restorer","Test":"TestRestoreExactOutsideNameKeepsFlags/exact","Output":"=== RUN   TestRestoreExactOutsideNameKeepsFlags/exact\n"}
+{"Time":"2026-12-10T07:59:41.554591219+01:00","Action":"output","Package":"github.com/restic/restic/internal/restorer","Test":"TestRestoreExactOutsideNameKeepsFlags/exact","Output":"    exact_flags_test.go:129: can't make /mnt/bko-ram/bko-audit/restic-1e849b32cdd5/restic-test-991857338/outside immutable: operation not permitted\n"}
+{"Time":"2026-12-10T07:59:41.554776073+01:00","Action":"output","Package":"github.com/restic/restic/internal/restorer","Test":"TestRestoreExactOutsideNameKeepsFlags/exact","Output":"--- SKIP: TestRestoreExactOutsideNameKeepsFlags/exact (0.00s)\n"}
+{"Time":"2026-12-10T07:59:41.55479018+01:00","Action":"skip","Package":"github.com/restic/restic/internal/restorer","Test":"TestRestoreExactOutsideNameKeepsFlags/exact","Elapsed":0}
+{"Time":"2026-12-10T07:59:41.554799327+01:00","Action":"run","Package":"github.com/restic/restic/internal/restorer","Test":"TestRestoreExactOutsideNameKeepsFlags/plain"}
+{"Time":"2026-12-10T07:59:41.554803064+01:00","Action":"output","Package":"github.com/restic/restic/internal/restorer","Test":"TestRestoreExactOutsideNameKeepsFlags/plain","Output":"=== RUN   TestRestoreExactOutsideNameKeepsFlags/plain\n"}
+{"Time":"2026-12-10T07:59:41.554922456+01:00","Action":"output","Package":"github.com/restic/restic/internal/restorer","Test":"TestRestoreExactOutsideNameKeepsFlags/plain","Output":"    exact_flags_test.go:129: can't make /mnt/bko-ram/bko-audit/restic-1e849b32cdd5/restic-test-1339991427/outside immutable: operation not permitted\n"}
+{"Time":"2026-12-10T07:59:41.554996674+01:00","Action":"output","Package":"github.com/restic/restic/internal/restorer","Test":"TestRestoreExactOutsideNameKeepsFlags/plain","Output":"--- SKIP: TestRestoreExactOutsideNameKeepsFlags/plain (0.00s)\n"}
+{"Time":"2026-12-10T07:59:41.555008537+01:00","Action":"skip","Package":"github.com/restic/restic/internal/restorer","Test":"TestRestoreExactOutsideNameKeepsFlags/plain","Elapsed":0}
+{"Time":"2026-12-10T07:59:41.55501596+01:00","Action":"output","Package":"github.com/restic/restic/internal/restorer","Test":"TestRestoreExactOutsideNameKeepsFlags","Output":"--- PASS: TestRestoreExactOutsideNameKeepsFlags (0.01s)\n"}
+{"Time":"2026-12-10T07:59:41.555027993+01:00","Action":"pass","Package":"github.com/restic/restic/internal/restorer","Test":"TestRestoreExactOutsideNameKeepsFlags","Elapsed":0.01}
+{"Time":"2026-12-10T07:59:42.419215849+01:00","Action":"run","Package":"github.com/restic/restic/internal/archiver","Test":"TestRootDirectory"}
+{"Time":"2026-12-10T07:59:42.419222091+01:00","Action":"output","Package":"github.com/restic/restic/internal/archiver","Test":"TestRootDirectory","Output":"=== RUN   TestRootDirectory\n"}
+{"Time":"2026-12-10T07:59:42.419363454+01:00","Action":"run","Package":"github.com/restic/restic/internal/archiver","Test":"TestRootDirectory/#06"}
+{"Time":"2026-12-10T07:59:42.4193665+01:00","Action":"output","Package":"github.com/restic/restic/internal/archiver","Test":"TestRootDirectory/#06","Output":"=== RUN   TestRootDirectory/#06\n"}
+{"Time":"2026-12-10T07:59:42.419370217+01:00","Action":"output","Package":"github.com/restic/restic/internal/archiver","Test":"TestRootDirectory/#06","Output":"    tree_test.go:137: skip test on unix\n"}
+{"Time":"2026-12-10T07:59:42.419375106+01:00","Action":"output","Package":"github.com/restic/restic/internal/archiver","Test":"TestRootDirectory/#06","Output":"--- SKIP: TestRootDirectory/#06 (0.00s)\n"}
+{"Time":"2026-12-10T07:59:42.419385165+01:00","Action":"skip","Package":"github.com/restic/restic/internal/archiver","Test":"TestRootDirectory/#06","Elapsed":0}
+{"Time":"2026-12-10T07:59:42.419439406+01:00","Action":"output","Package":"github.com/restic/restic/internal/archiver","Test":"TestRootDirectory","Output":"--- PASS: TestRootDirectory (0.00s)\n"}
+{"Time":"2026-12-10T07:59:42.419442862+01:00","Action":"pass","Package":"github.com/restic/restic/internal/archiver","Test":"TestRootDirectory","Elapsed":0}

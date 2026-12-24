@@ -4,8 +4,10 @@
 # harness and no other BSD cell is keyed by it).
 #
 # A dump whose storage.backup_sources list a BE under /var/run/bko-be gets
-# it backed up, restored and checked; every function here does nothing for a
-# dump with none (an older bko-holt's, a guest with one BE).
+# it backed up, restored and checked; every other function here does nothing
+# for a dump with none (an older bko-holt's, a guest with one BE).
+#   - The dump's inactive BEs held to the running source's own list, by name
+#     (be_dump_judge): all the rest goes by the dump.
 #   - The backup's and the verify's mounts (be_mount_lines, in mount_script):
 #     a tmpfs at MP/var/run, as the running system has, and each source on
 #     it as the dump's hint says, read-only.
@@ -167,6 +169,23 @@ PY
 
 # 0: the source's dump has inactive BEs to back up.
 be_has() { [[ -s $R/dumps/src.json && -n $(be_py names "$R/dumps/src.json" 2>/dev/null) ]]; }
+# The source's own list of its BEs, as it runs (logs/source-beadm.txt), and by
+# name each inactive one of them in the dump just made: one the dump lost is
+# neither backed up nor in the restored system's dump, and with another there
+# every check below still passes (script audit issue 17).  beadm list -H:
+# name;uuid;flags;mountpoint;space;policy;created, N the booted one's flag.
+be_dump_judge() {
+    local f=$R/logs/source-beadm.txt t="boot environments" want got lost
+    ask "$gkey" "beadm list -H" "$f" || { harness "$t: the source's own list: $ASK_WHY"; return; }
+    ((ASK_RC == 0)) && awk -F';' 'NF > 6 && $3 ~ /N/ { n++ } END { exit n != 1 }' "$f" ||
+        { harness "$t: the source's own list: beadm list -H gave none with the booted one (exit $ASK_RC): $(tail -n 1 "$f") (logs/source-beadm.txt)"; return; }
+    want=$(awk -F';' 'NF > 6 && $3 !~ /N/ { print $1 }' "$f" | sort)
+    [[ -n $want ]] || return 0   # (the booted one alone)
+    got=$(be_py names "$R/dumps/src.json" 2>&1) || { bad "$t: the dump's: $(tail -n 1 <<<"$got")"; return; }
+    lost=$(comm -23 <(echo "$want") <(cut -f1 <<<"$got" | sort))
+    if [[ -z $lost ]]; then ok "$t: the dump has the source's inactive ones, by beadm's list: $(paste -sd ' ' - <<<"$want")"
+    else bad "$t: the dump lacks $(paste -sd ' ' - <<<"$lost"), which the source's beadm lists: not backed up (logs/source-beadm.txt)"; fi
+}
 # HT_BE_MODE is one there is, in a run it can be in.
 be_mode_ok() {
     case ${HT_BE_MODE:-} in
@@ -255,10 +274,13 @@ be_reboot() { # OUT LOG
     be_seen "$1"
 }
 # What the running guest came up as, added to OUT: / , the kernel and the
-# services down.
+# services down ("unread WHY" for those when ask, ht1-bsd.sh's, got no whole
+# answer: nothing is compared with it then).
 be_seen() { # OUT
     sshk "$gkey" "awk '\$2 == \"/\" { print \"root \" \$1 }' /etc/mnttab; echo \"uname \$(uname -v)\"" >> "$1" 2>&1
-    sshk "$gkey" "$BOOTSTATE" >> "$1" 2>&1
+    if ask "$gkey" "$BOOTSTATE" "$1.state" && ((ASK_RC == 0)); then cat "$1.state" >> "$1"
+    else echo "unread the services down: ${ASK_WHY:-exit $ASK_RC: $(tail -n 1 "$1.state")}" >> "$1"; fi
+    rm -f "$1.state"
     grep -q '^root ' "$1"
 }
 # Where the two halves below keep what they saw.
@@ -298,7 +320,7 @@ be_boot_source() {
 be_boot_restored() {
     be_has || return 0
     [[ -z ${JPASS:-} ]] || return 0
-    local name ds out src t="old boot environment activated and booted"
+    local name ds out src un t="old boot environment activated and booted"
     out=$(be_out restored) src=$(be_out source); rm -f "$out" "$out.activate"
     IFS=$'\t' read -r name ds < <(be_py oldest "$R/dumps/src.json")
     if grep -qx 'activated no' "$src" 2>/dev/null; then say "note: harness: the old boot environment $name isn't tried: the source couldn't activate it"; return; fi
@@ -314,7 +336,9 @@ be_boot_restored() {
     fi
     be_reboot "$out" "$R/logs/restored-serial.log" || { bad "$t ($name): no SSH after the restored disk's reboot (logs/restored-serial.log)"; return; }
     grep -qxF "root $ds" "$out" || { bad "$t ($name): / is $(sed -n 's/^root //p' "$out"), not $ds (logs/restored-serial.log)"; return; }
-    if [[ ! -s $src ]]; then
+    if un=$(grep -hs '^unread ' "$out" "$src"); then
+        harness "$t ($name): / is $ds; not compared with the source: $(head -n 1 <<<"${un#unread }")"
+    elif [[ ! -s $src ]]; then
         ok "$t ($name): / is $ds, $(sed -n 's/^uname //p' "$out"); no baseline of the source to compare with"
     elif diff <(grep -v '^booted ' "$src") "$out" > "$out.diff"; then
         ok "$t ($name): / is $ds, $(sed -n 's/^uname //p' "$out"), beadm's flags, bootfs and boot state as on the source ($(grep -c '^down ' "$out") services down on both)"
@@ -354,7 +378,7 @@ be_pending_source() {
 # load's warnings (on its standard error: its log has the commands too, whose
 # text holds them).
 be_pending_restored() {
-    local t="activation pending on the source" pend booted want out src said w
+    local t="activation pending on the source" pend booted want out src said w un
     IFS=$'\t' read -r pend booted < <(be_py pending "$R/dumps/src.json")
     [[ -n $pend ]] || { bad "$t: its dump has none (HT_BE_MODE=$HT_BE_MODE)"; return; }
     want=$pend; ! be_bare || want=$booted
@@ -376,7 +400,8 @@ be_pending_restored() {
     elif w=$(grep -E "came back empty|come back whole" <<<"$said"); then
         bad "$t: load warns of a whole backup: $(head -n 2 <<<"$w" | tr '\n' ' ')(logs/rebuild-*.err)"
     fi
-    if [[ ! -e $src ]]; then say "note: $t: no baseline of the source's services to compare with"
+    if un=$(grep -hs '^unread ' "$out" "$src"); then harness "$t: its services not compared with the source's: $(head -n 1 <<<"${un#unread }")"
+    elif [[ ! -e $src ]]; then say "note: $t: no baseline of the source's services to compare with"
     elif diff <(grep '^down ' "$src") <(grep '^down ' "$out") > "$out.diff"; then ok "$t: its services as on the source"
     else bad "$t: its services aren't the source's: $(grep '^[<>]' "$out.diff" | head -n 5 | tr '\n' ' ')"; fi
     be_bare && return 0   # (its bootfs differs, by design)

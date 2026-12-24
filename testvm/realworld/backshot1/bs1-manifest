@@ -5,12 +5,21 @@ bs1-manifest ROOT OUT.tsv [--layout LAYOUT]
                                      every file under ROOT, with a checksum
                                      (LAYOUT: bko-holt dump's, for SteamOS's
                                      copied-up entries, below)
-bs1-manifest --compare OLD NEW [--reformatted] [--lvm LAYOUT AFTER]
+bs1-manifest --compare OLD NEW [--reformatted] [--lvm LAYOUT AFTER] [--fitted]
                                      differences; exit 1 if any isn't expected
                                      (--reformatted: after bs1-restore --reformat;
                                      --lvm: the source's and the restored system's
                                      bko-holt dumps, for the volume groups whose
-                                     LVM backup may be written anew: lvm_groups)
+                                     LVM backup may be written anew: lvm_groups;
+                                     --fitted: load fitted the layout to a disk of
+                                     another size, bs1-restore --fit-largest)
+bs1-manifest --strict BASELINE RESTORED --layout LAYOUT [--without PATH WHY]...
+                                     the restored tree before its first boot
+                                     against the baseline, nothing excused; on
+                                     stdin the snapshot's rustic-bko ls --json
+                                     --long --recursive.  Exit 1 if it found
+                                     more than the running source's changes
+                                     ("differences: N", N > 0)
 bs1-manifest --db-dump DB OUT        an SQLite database's schema and rows, sorted
 bs1-manifest --db-compare OLD NEW    two of those; exit 1 if they differ
                                      (TrueNAS's freenas-v1.db, TRUENAS_DB_VOLATILE)
@@ -25,6 +34,13 @@ then only the rest is compared.  On FreeBSD that column holds what rustic-bko
 keeps there instead: extended attributes, ACLs, file flags and ZFS projects
 (bsd_attrs), and a FreeBSD baseline has a churn list of its own
 (FREEBSD_EXPECTED).
+
+The lists of a boot's own paths excuse one that came, went or was written
+again: its size, mtime and content.  Another mode, owner, label, ACL or other
+attribute of an entry both sides have, with the same type, is reported
+wherever it is and whatever else of it moved: a restore that got those wrong
+looks just so, also where a boot has written the file since.  Only what is
+known to change them is expected (META_EXPECTED, and the comment above it).
 
 A directory met a second time (openSUSE's root subvolume, mounted at / and
 seen again at .snapshots/N/snapshot under /.snapshots) is listed once, as an
@@ -150,6 +166,7 @@ name or link target), and the fields before the mode as its path (tabs).
 """
 
 import base64
+import datetime
 import fcntl
 import fnmatch
 import glob
@@ -170,7 +187,9 @@ import ostree_paths  # noqa: E402
 OSTREE_DEFAULT = "/ostree-default"
 
 # Paths a boot, the restore, or the time the backup took may change.  Anything
-# else that differs is reported as unexpected.
+# else that differs is reported as unexpected; and so is one of these, or of
+# any list of paths below, whose mode, owner or attributes differ
+# (meta_moved, META_EXPECTED).
 EXPECTED = [
     "boot/initrd.img-*", "boot/initramfs-*", "boot/initrd-*", "boot/grub/*", "boot/grub2/*", "boot/loader/*",
     # Limine's config, remade by limine-mkinitcpio-hook when the restore runs mkinitcpio.
@@ -264,6 +283,97 @@ EXPECTED = [
     "boot/EFI/*",
 ]
 
+# What a boot, the restore or a clean-up removes of what the baseline had.
+# For an entry the restored system lacks, this list stands in for EXPECTED,
+# which would excuse a /var/lib/NetworkManager or a crontab that never came
+# back (expected).  It has all that the 122 pairs of manifests kept lacked
+# (see META_EXPECTED) and that the systems' own lists don't take, what the
+# other runs' counts and baselines show was gone, and what those programs
+# also remove.
+GONE = [
+    # Temporary files, locks and caches.
+    "tmp/*", "var/tmp/*", "var/lock/*", "var/cache/*", "root/.cache/*", "home/*/.cache/*", "var/lib/*/.cache/*",
+    # SQLite's side files: the last program to close a database removes them.
+    "usr/lib/sysimage/rpm/rpmdb.sqlite-shm", "usr/lib/sysimage/rpm/rpmdb.sqlite-wal", "var/lib/*-shm", "var/lib/*-wal", "var/lib/*-journal",
+    "home/*/.local/*-shm", "home/*/.local/*-wal", "home/*/.local/*-journal", "home/*/.config/*-shm", "home/*/.config/*-wal", "home/*/.config/*-journal",
+    # The oldest of the logs and copies that are rotated, by the names
+    # logrotate, savelog and the programs give them, and the journals
+    # journald archived.  Not a log under its own name.
+    "var/log/*.[0-9]", "var/log/*.[0-9][0-9]", "var/log/*-20[0-9][0-9][0-9][0-9][0-9][0-9]", "var/log/*.old",
+    "var/log/*.gz", "var/log/*.xz", "var/log/*.zst", "var/log/*.bz2", "var/log/journal/*@*.journal", "var/log/journal/*.journal~",
+    "var/vlogs/*", "var/backups/*.[0-9]", "var/backups/*.gz", "var/adm/backup/*/*",
+    # Crash reports: apport's daily job removes those a week old.
+    "var/crash/*",
+    # What apt-daily.timer fetches again, and the lock of a pacman that ran
+    # during the backup.
+    "var/lib/apt/lists/*", "var/lib/pacman/db.lck",
+    # cupsd's print jobs, removed a day after they were printed, and the
+    # PPDs of the network's printers, which cups-browsed adds and removes.
+    "var/spool/cups/[cd][0-9]*", "etc/cups/ppd/*",
+    # chronyd's NTS cookies, a file per server; sudo's timestamps.
+    "var/lib/chrony/*.nts", "var/lib/sudo/ts/*",
+    # gvfsd-metadata's journals, each with a random name; gnome-shell's
+    # notifications, removed with the last one.
+    "home/*/.local/share/gvfs-metadata/*.log", "root/.local/share/gvfs-metadata/*.log", "var/lib/*/.local/share/gvfs-metadata/*.log",
+    "home/*/.local/share/gnome-shell/notifications",
+    # What an Electron program (pearOS's installer) or Steam's browser keeps
+    # for one run.  Steam's copy of its container's runtime, under a new
+    # random name at each start, the last one's removed: 8727 paths
+    # (steamos-3.9.8-20261215-064141).  A game's runtime
+    # (steamapps/common/SteamLinuxRuntime_*) comes with the same tool; no run
+    # had one yet.
+    "home/*/.config/*/blob_storage/*", "home/*/.config/*/GPUPersistentCache/*",
+    "home/*/.local/share/Steam/config/htmlcache/*/blob_storage/*", "home/*/.local/share/Steam/*/var/tmp-*",
+    # Steam's caches: what it fetched, and its browser's.  (What an update of
+    # the client removes: STEAM_VERSIONED.)
+    "home/*/.local/share/Steam/appcache/httpcache/*", "home/*/.local/share/Steam/config/htmlcache/*Cache/*",
+    # flatpak's lock and unfinished downloads, and the work directories of
+    # the overlays of podman's containers, which the kernel empties.
+    "home/*/.local/share/flatpak/repo-lock", "home/*/.local/share/flatpak/repo/tmp/*", "home/*/.local/share/flatpak/repo/state/*",
+    "var/lib/flatpak/repo/tmp/*", "var/lib/flatpak/repo/state/*", "home/*/.local/share/containers/storage/overlay/*/work/work/*",
+    # systemd-swap's files, as many as that boot needed.
+    "swapfile/*",
+    # The users' set-property drop-ins: which there are depends on who logged
+    # in since the boot (EXPECTED); no pair lacked one yet.
+    "etc/systemd/system.control/user*.slice.d", "etc/systemd/system.control/user*.slice.d/50-*.conf",
+    "etc/systemd/system.control/user@*.service.d", "etc/systemd/system.control/user@*.service.d/50-*.conf",
+    # The boot that relabels everything removes it (RELABEL_MARK).
+    ".autorelabel",
+    # load's boot stage: grub-install empties its directories of the modules
+    # and messages the target's GRUB doesn't have, and update-grub's btrfs
+    # snippet is only there while there are snapshots to boot.
+    "boot/grub/*/*.mod", "boot/grub2/*/*.mod", "boot/grub/locale/*.mo", "boot/grub2/locale/*.mo", "boot/grub/grub-btrfs.cfg",
+    # An entry whose name has systemd-boot's boot counter (ID+LEFT-DONE.conf):
+    # each boot renames it, the last to ID.conf.
+    "boot/loader/entries/*+[0-9]*.conf", "boot/efi/loader/entries/*+[0-9]*.conf", "efi/loader/entries/*+[0-9]*.conf",
+]
+
+# The Steam client updates itself when there is a newer one, so the first boot
+# of a restore made weeks after its backup may do it.  The update's last step
+# ("Cleaning up" in logs/bootstrap_log.txt) removes the packages it replaced,
+# which are named for their SHA-1, and what those had installed and the new
+# ones don't.  Those are, by name, the files of one version: the UI's chunks
+# (steamui/8624.js, chunk~HASH.js), the controllers' firmware, the libraries
+# (.so.62) and the container's runtime.  52 of the 57 files that updates of
+# the image's client left superseded on x13 (steamos-3.9.8-20261215-064141)
+# have such a name; that client had no list of what it had installed, which is
+# probably why they stayed.  One that had, on a Mac, kept none when it went
+# from July 2025's version to August 2026's.
+# Only a client that has updated itself may lack them (steam_updated), and
+# nothing else: config/, userdata/, steamapps/, steam.sh, the client's other
+# files and a user's own are held.
+STEAM_MANIFEST = re.compile(r"(.+/\.local/share/Steam)/package/steam_client_[^/]+\.manifest")
+STEAM_VERSIONED = re.compile(
+    r"package/[^/]+\.zip\.(?:vz\.)?[0-9a-f]{40}(?:_[0-9]+)?"
+    r"|steamui/(?:css/)?(?:[0-9]+|chunk~[0-9a-f]+)\.(?:js|css)|steamui/libraries/libraries~[0-9a-f]+\.js"
+    r"|bin/hardwareupdater/[^/]+_FW_[0-9A-F]{8}\.fw|clientui/images/[0-9a-f]{32}\.png"
+    r"|(?:steamrt|ubuntu12_)(?:32|64)/(?:.*/)?lib[^/]+\.so\.[0-9][^/]*"
+    r"|steamrt(?:32|64)/pv-runtime/[^/]+/(?:[^/]+_platform_[0-9][^/]*(?:/.*)?|pressure-vessel/metadata/[^/]+_[0-9][^/]*\.txt)")
+# What under a client's directory is a user's, never the updater's: the
+# settings, the accounts' files, the games and the tools a user added (the
+# client's own one there, LegacyRuntime, x13's updates had left superseded).
+STEAM_USERS = ("config", "userdata", "steamapps", "compatibilitytools.d")
+
 # Rewritten at every boot, so with a new mtime, but they have to be the same
 # otherwise.  machine-id: systemd writes it again from the kernel command
 # line's systemd.machine_id= (EndeavourOS with systemd-boot); a different ID
@@ -319,8 +429,9 @@ REMADE = ["etc/machine-id", "usr/share/applications/mimeinfo.cache", "etc/kernel
 # Kept, not remade, though EXPECTED has boot/efi/*: bko-holt load leaves
 # rEFInd as the ESP brought it back and installs nothing (PikaOS,
 # docs/design/pikaos.md, Decision 4), so every file must come back with its
-# content, none missing or added.  Content, size and file type only: the
-# rest is vfat's (2 s mtimes, modes from the mount options).
+# content, none missing or added.  The mtime isn't held (vfat's are of 2 s);
+# the mode, owner and label are, as any entry's: vfat's come from the mount
+# options, which the restored system has from the same place.
 KEPT = ["boot/efi/EFI/refind/*", "efi/EFI/refind/*"]
 
 # AnduinOS 2.0.5's shim, MokManager and GRUB, signed on the machine with its
@@ -423,9 +534,9 @@ CLOUD_INIT_FIRST = [
 #   and got none; where one is made, it can't be told from the restore's);
 # - for a group lvm_groups names from the dumps (bs1-verify's --lvm: the
 #   source's layout.json and the restored system's after.json): one with a
-#   thin pool, one the fit changed (--fit-largest: a PV's size or extents,
-#   an LV's size), and one whose seqno is too small for load to keep, all
-#   of which load leaves above the source's seqno.
+#   thin pool, one the fit changed (a PV's size or extents, an LV's size,
+#   and only where the restore fitted: --fitted), and one whose seqno is too
+#   small for load to keep, all of which load leaves above the source's seqno.
 # The directories themselves may be added only where such a group is.
 LVM_BACKUP, LVM_ARCHIVE = "etc/lvm/backup", "etc/lvm/archive"
 LVM_ARCHIVED = re.compile(r"(.+)_[0-9]+-[0-9]+\.vg")
@@ -940,8 +1051,8 @@ def held_ok(label, p, old, new, present, timed=(), strict=()):
 def pclos_run_ok(label, rel, old):
     """Whether a difference under PCLinuxOS's on-disk var/run is a boot's:
     files, sockets and new entries are; a directory the baseline has must
-    still be there with its mode, owner and attributes, but for the sessions'
-    own in var/run/user."""
+    still be there, but for the sessions' own in var/run/user.  (Another mode,
+    owner or attribute alone is no list's: meta_moved.)"""
     if not rel.startswith("var/run/"):
         return False
     return label == "added" or not stat.S_ISDIR(int(old[rel][0], 8)) or rel.startswith("var/run/user/")
@@ -1893,10 +2004,9 @@ STEAMOS_KEPT = ["efi/EFI/steamos/grubx64.efi", "efi/EFI/steamos/grub.cfg", "efi/
 # (by a rename, so its directory changes too, or is made).
 # The swap files are home's.  3.9.5's kdumpst-init builds its initramfs
 # under the offload at every boot (What S1 found).  The Steam client's own
-# churn under home/USER/.local/share/Steam is home/*/.local/share/*'s; its
-# ~/.steam is here, and the rest of it is listed from the A100's first run
-# (S10).  The other slot's var: its own boot's churn, after an other-slot
-# boot.
+# churn under home/USER/.local/share/Steam is home/*/.local/share/*'s, and
+# what it removes there GONE's; its ~/.steam is here.  The other slot's var:
+# its own boot's churn, after an other-slot boot.
 STEAMOS_EXPECTED = ["etc/steamos-atomupd", "etc/steamos-atomupd/remote-info.conf",
                     "home/swapfile", "home/hibernation.swapfile", "home/.hibernation.metadata",
                     "var/kdumpst/*", "home/*/.steam/*",
@@ -3246,6 +3356,29 @@ def steam_link_remade(rel, a, b):
             and a[:4] + a[5:6] == b[:4] + b[5:6] and links_same(a, b))
 
 
+def steam_updated(old, new):
+    """The directories of the Steam clients that have updated themselves
+    between OLD and NEW: where package/ has a client's manifest (its version
+    and its packages) that OLD hasn't, or with other bytes.  An update writes
+    it once it has the new packages, before it installs or removes any."""
+    return sorted({m.group(1) for p, r in new.items() if p.endswith(".manifest") and (m := STEAM_MANIFEST.fullmatch(p))
+                   and (p not in old or old[p][5] != r[5])})
+
+
+def steam_versioned(rel, clients):
+    """Whether REL is a file of one of the CLIENTS (steam_updated's) that is
+    named for its version or its content."""
+    return any(rel.startswith(d + "/") and STEAM_VERSIONED.fullmatch(rel, len(d) + 1) for d in clients)
+
+
+def steam_rewritten(rel, moved, clients):
+    """Whether MOVED, what of REL's metadata moved, is what an update does to a
+    file of one of the CLIENTS (steam_updated's), whatever its name: the
+    updater writes its files 0755, and Valve's image had them 0700."""
+    return (became(moved, "0o100700", "0o100755")
+            and any(rel.startswith(d + "/") and rel[len(d) + 1:].split("/")[0] not in STEAM_USERS for d in clients))
+
+
 def steamos_boot_written(rel, a, b):
     """Whether REL is the booted slot's Wi-Fi backend drop-in in its /etc
     upper, a regular file in both, with the same bytes, size, owner, mode and
@@ -3286,7 +3419,7 @@ def xattr_diff(a, b):
     return "; ".join(f"{k}: {show(x.get(k))} -> {show(y.get(k))}" for k in sorted(set(x) | set(y)) if x.get(k) != y.get(k))
 
 
-def expected(rel, store, ostree=None, added=False, abroot=None, steamos=False, puppy=(), deepin=None):
+def expected(rel, store, ostree=None, added=False, abroot=None, steamos=False, puppy=(), deepin=None, missing=False):
     """Whether a difference at REL is one a boot or the restore makes.  STORE:
     "nixos" or "guix" for a store system, else None.  OSTREE:
     the default deployment (its etc is etc), or "-" (an ostree system's whose
@@ -3296,10 +3429,11 @@ def expected(rel, store, ostree=None, added=False, abroot=None, steamos=False, p
     get nothing, the rest is matched as steamos_logical has it, and
     STEAMOS_EXPECTED (and, added, STEAMOS_ADDED) by that or by REL itself.
     PUPPY: a Puppy baseline's save folder uppers, each matched as /.
-    DEEPIN: a deepin manifest's default deployment (deepin_logical)."""
+    DEEPIN: a deepin manifest's default deployment (deepin_logical).
+    MISSING: REL is gone, so GONE applies and not EXPECTED."""
     if steamos and steamos_strict(rel):
         return False
-    pats = EXPECTED + STORE_EXPECTED.get(store, []) + (ostree_paths.EXPECTED if ostree else [])
+    pats = (GONE if missing else EXPECTED) + STORE_EXPECTED.get(store, []) + (ostree_paths.EXPECTED if ostree else [])
     if added:
         pats = pats + ADDED + (ostree_paths.ADDED if ostree else [])
     lrel = logical(rel, ostree, abroot, steamos, puppy, deepin)
@@ -3326,16 +3460,44 @@ DSM_ROOT = ".snapshots/anduinos-btrfs-snapshots-manager/"
 DSM_SNAPSHOT = re.compile(r"(.*?)\.snapshots/anduinos-btrfs-snapshots-manager/(deployments/[^/]+|personal/snapshots/[^/]+)(?:/|$)")
 
 
+def label_types(a, b):
+    """The types of the rows' SELinux labels (USER:ROLE:TYPE:LEVEL and a NUL),
+    before and after, b"" for none, where nothing else of their extended
+    attributes differs; else None."""
+    x, y = parse_xattrs(a[6]), parse_xattrs(b[6])
+    if {k for k in set(x) | set(y) if x.get(k) != y.get(k)} != {SELINUX}:
+        return None
+    return tuple(b"".join(base64.b64decode(v.get(SELINUX) or "").rstrip(b"\0").split(b":")[2:3]) for v in (x, y))
+
+
 def relabeled_boot(rel, a, b):
     """Whether REL's extended attributes differ only in its SELinux label, under
-    /boot: load's boot stage runs setfiles on /boot, which gives each file the
-    policy's label where the source's can be stale (an openSUSE update left
-    its new kernel's files modules_object_t and usr_t); judge.py's
-    BOOT_STAGE excuses it as well."""
-    if not (rel == "boot" or rel.startswith("boot/")):
+    /boot, and the new label is one load's boot stage leaves: setfiles on
+    /boot gives each file the policy's type where the source's can be stale
+    (an openSUSE update left its new kernel's files modules_object_t and
+    usr_t), and a tool that wrote the file again keeps the source's type with
+    another user.  Never no label, nor unlabeled_t (judge.py's
+    boot_stage_holds asks the same)."""
+    types = label_types(a, b) if rel == "boot" or rel.startswith("boot/") else None
+    return types is not None and (types[1] in (b"boot_t", b"system_map_t") or types[1] not in (b"", b"unlabeled_t") and types[0] == types[1])
+
+
+def relabeled_all(rel, a, b):
+    """Whether REL's extended attributes differ only in its SELinux label, and
+    the new label is one that a boot which relabels every file (RELABEL_MARK)
+    leaves: any type of the policy's, which unlabeled_t isn't.  Under /boot,
+    whose types are known, relabeled_boot's and two that no restore alone has
+    changed: lost+found's own, and dosfs_t, which the kernel gives all of a
+    FAT (the ESP), where the baseline, taken with SELinux off, has no label.
+    What the policy wants no label on (<<none>>: /mnt/*/*, /media/*/*) is no
+    difference: a file without one lists none (xattrs), though getxattr(2)
+    alone would answer unlabeled_t for it."""
+    types = label_types(a, b)
+    if types is None:
         return False
-    x, y = parse_xattrs(a[6]), parse_xattrs(b[6])
-    return {k for k in set(x) | set(y) if x.get(k) != y.get(k)} == {"security.selinux"}
+    if rel == "boot" or rel.startswith("boot/"):
+        return relabeled_boot(rel, a, b) or (rel, types[1]) == ("boot/lost+found", b"lost_found_t") or types == (b"", b"dosfs_t")
+    return types[1] not in (b"", b"unlabeled_t")
 
 
 def tmp_relabeled(rel, a, b):
@@ -3450,6 +3612,143 @@ def compress_property(a, b):
         return False
 
 
+# What changes the mode, owner or attributes (meta_moved) of an entry, with or
+# without its size, mtime and content.  A restore that got them wrong looks
+# just so, and one a boot then wrote to in place no less, so no list of paths
+# above excuses it (compare): only a rule about the metadata itself does, each
+# naming the one change it takes.  Those are relabeled_boot's,
+# tmp_relabeled's, compress_property's, steamos_origin_rewritten's, deepin_ok's
+# origins, fwupd_conf_ok's, easyos_copy_ok's, steam_rewritten's, a boot that
+# relabels everything (RELABEL_MARK), and these: where, who does it, and
+# whether the rows A and B, before and after, with what moved between them are that.  They are all that
+# the 122 pairs of manifests kept showed besides (BackShot1's runs and
+# rehearsals and the stick's Q40, 2026-11-16 to 2026-12-21, replayed on
+# 2026-12-23).  Anything new is reported, to be judged before it is listed.
+RELABEL_MARK = ".autorelabel"
+SELINUX = "security.selinux"
+ACL_DEFAULT, ACL_GROUP = "system.posix_acl_default", 0x08
+XFS_ACL = "trusted.SGI_ACL_FILE"        # XFS's own form of an ACL_ACCESS, listed beside it
+CRTIME = "user.crtime_usec"             # journald's: when it made a journal
+GREETER_UIDS = range(60578, 60706)      # systemd's, for dynamic greeter users (UIDS-GIDS)
+NOBODY = "65534"
+
+
+def meta_moved(label, a, b):
+    """What of its metadata LABEL's difference ("changed" or "xattrs") between
+    an entry's rows is, A before and B after, whatever else moved: {"mode",
+    "uid", "gid" or an attribute's name: (before, after)}, None for an
+    attribute it hasn't.  {} for another type."""
+    if stat.S_IFMT(int(a[0], 8)) != stat.S_IFMT(int(b[0], 8)):
+        return {}
+    if label == "changed":
+        return {k: (x, y) for k, x, y in zip(("mode", "uid", "gid"), a, b) if x != y}
+    x, y = parse_xattrs(a[6]), parse_xattrs(b[6])
+    return {k: (x.get(k), y.get(k)) for k in sorted({*x, *y}) if x.get(k) != y.get(k)}
+
+
+def selinux_user_alone(moved):
+    """Whether MOVED is a label's SELinux user alone, to system_u, as the
+    policy's file contexts have it."""
+    was, now = (base64.b64decode(v or "") for v in moved.get(SELINUX, ("", "")))
+    return set(moved) == {SELINUX} and now.startswith(b"system_u:") and was.partition(b":")[2] == now.partition(b":")[2] != b""
+
+
+def acls_gained(moved, names, perm):
+    """Whether MOVED is a directory's gaining the ACLs NAMES, which it hadn't,
+    each rwx for its owner, PERM for its group, the groups it names and the
+    mask, and r-x for the rest: what tmpfiles.d's "a+" lines make for groups."""
+    want = {(ACL_USER_OBJ, 7), (ACL_GROUP_OBJ, perm), (ACL_GROUP, perm), (ACL_MASK, perm), (ACL_OTHER, 5)}
+    return set(moved) == set(names) and all(was is None and {(t, p) for t, p, _ in acl_entries(base64.b64decode(now or "")) or []} == want
+                                            for was, now in moved.values())
+
+
+def written_again(a, b):
+    """Whether a file's rows A and B have another size, mtime or content."""
+    return a[3:6] != b[3:6]
+
+
+def acl_rights(v):
+    """An ACL attribute's V entries, as {(tag, whose id): what it grants}: the
+    owning group's and the named ones' within the mask.  {} for none."""
+    ents = acl_entries(base64.b64decode(v or "")) or []
+    mask = next((p for t, p, _ in ents if t == ACL_MASK), 7)
+    return {(t, i): p if t in (ACL_USER_OBJ, ACL_OTHER, ACL_MASK) else p & mask for t, p, i in ents}
+
+
+def journal_anew(a, b, moved):
+    """Whether MOVED is journald's making a journal anew under its name: another
+    CRTIME, and of the ACL at most how it spells the same rights."""
+    acl = moved.get(ACL_ACCESS)
+    return (written_again(a, b) and {CRTIME} <= set(moved) <= {CRTIME, *((ACL_ACCESS, XFS_ACL) if acl else ())} and None not in moved[CRTIME]
+            and (acl is None or acl_rights(acl[0]) == acl_rights(acl[1]) != {}))
+
+
+def became(moved, was, now):
+    """Whether MOVED is a file's mode alone, from WAS to NOW."""
+    return moved == {"mode": (was, now)}
+
+
+META_EXPECTED = [
+    # journald, at its start or when a journal is full, renames NAME.journal
+    # and makes another (49 of the pairs).  Its ACL then is the directory's
+    # default one, r-x within the mask r--; systemd-tmpfiles writes its groups
+    # as r-- (21 journals).
+    (r"var/log/journal/[0-9a-f]{32}/(?:system|user-[0-9]+)\.journal", "journald made its journal anew", journal_anew),
+    # setup_seat_persist_dirs (gdm-launch-environment.c), at each start of a
+    # greeter: config and state with all in them; what the greeter wrote
+    # since the last one has gdm's group (six runs: only the group moved).
+    (r"var/lib/gdm3?/seat[0-9]+/(?:config|state)(?:/.*)?", "gdm gave its greeter's files to the greeter's user and nobody's group",
+     lambda a, b, moved: set(moved) <= {"uid", "gid"} and b[2] == NOBODY and {int(a[1]), int(b[1])} <= set(GREETER_UIDS)),
+    # ensure_file_permissions, at its start: a user's file it wrote itself is
+    # 0644 till the next (ten runs).
+    (r"var/lib/AccountsService/users/[^/]+", "accounts-daemon made its users' files 0600",
+     lambda a, b, moved: set(moved) == {"mode"} and b[0] == "0o100600"),
+    # cupsdCheckPermissions (scheduler/conf.c), at its start (Solus: the
+    # package has both 0750).
+    (r"var/cache/cups", "cupsd made its cache directory 0770", lambda a, b, moved: set(moved) == {"mode"} and b[0] == "0o40770"),
+    (r"var/cache/cups/rss", "cupsd made its RSS directory 0775", lambda a, b, moved: set(moved) == {"mode"} and b[0] == "0o40775"),
+    # Bazzite: the greeter's home, written as unconfined_u, had system_u
+    # after the boot, its 160 files and directories and nothing else of
+    # 424,000 paths (bazzite-44-20261117-175231).  By what isn't known:
+    # Kinoite's fedora-kinoite-plasmalogin-workaround.service, by its name.
+    (r"var/lib/plasmalogin(?:/.*)?", "the greeter's home was relabelled, the SELinux user alone", lambda a, b, moved: selinux_user_alone(moved)),
+    # systemd-tmpfiles, at a boot (tmpfiles.d's systemd.conf, and tpm2-tss's
+    # tpm2-tss-fapi.conf), where none ran since the directory was made: an
+    # image never booted (ubuntu26-raid, Q40).
+    (r"var/log/journal(?:/[0-9a-f]{32})?", "systemd-tmpfiles gave the journal's directory its groups' ACLs",
+     lambda a, b, moved: acls_gained(moved, (ACL_ACCESS, ACL_DEFAULT), 5)),
+    (r"var/lib/tpm2-tss/system/keystore", "systemd-tmpfiles gave tpm2-tss's keystore its group's default ACL",
+     lambda a, b, moved: acls_gained(moved, (ACL_DEFAULT,), 7)),
+    # dnf5 renames a log of 1 MB and makes another.  The installer's was
+    # var_log_t; one made on the running system has the policy's label
+    # (fedora-45-20261120-053419), and keeps it when it is renamed in turn.
+    (r"var/log/dnf5\.log(?:\.[0-9]+)?", "dnf5 made its log anew, with the policy's label",
+     lambda a, b, moved: written_again(a, b) and set(moved) == {SELINUX}
+     and [base64.b64decode(v or "").split(b":")[2:3] for v in moved[SELINUX]] == [[b"var_log_t"], [b"rpm_log_t"]]),
+    # cupsd writes printers.conf as a new file and renames the one there to
+    # printers.conf.O.  In an overlay's upper (Puppy, EasyOS) one copied up
+    # names its lower file; a new one has none to name.
+    (r"etc/cups/printers\.conf(?:\.O)?", "cupsd made its printers.conf anew, copied up from no lower layer",
+     lambda a, b, moved: written_again(a, b) and set(moved) == {OVL_ORIGIN} and moved[OVL_ORIGIN][1] is None),
+    # load's boot stage.  dracut writes its image under umask 077; Gentoo's
+    # installkernel had copied the source's there 0644
+    # (gentoo-2.18-20261201-135939; docs/design/gentoo-finish.md).
+    (r"boot/initramfs-[^/]+\.img", "load's dracut made the initramfs again, 0600",
+     lambda a, b, moved: written_again(a, b) and became(moved, "0o100644", "0o100600")),
+    # grub-install writes these anew under load's umask, 022; Zorin's and
+    # MX's installers ran it under 002 (zorin-18-20261116-181641,
+    # debian-13-20261121-065025; its modules were 0644 there too).
+    (r"boot/grub/[^/]+/(?:core\.(?:efi|img)|grub\.efi|load\.cfg)", "load's grub-install made its image again, 0644",
+     lambda a, b, moved: written_again(a, b) and became(moved, "0o100664", "0o100644")),
+]
+
+
+def meta_expected(rel, a, b, moved):
+    """Who made MOVED (meta_moved's) of REL's rows A and B, by META_EXPECTED,
+    or None.  REL: as the running system has it (logical)."""
+    return next((who for where, who, ok in META_EXPECTED if re.fullmatch(where, rel) and ok(a, b, moved)), None)
+
+
 def snapshot_of(rel):
     """The snapper or Disk Snapshots Manager snapshot REL is in or is, as
     (where its .snapshots is, number or the manager's KIND/ID), or None."""
@@ -3484,7 +3783,7 @@ def without_btrfs_xattrs(row):
     return row[:6] + [",".join(kept) or "-"] + row[7:]
 
 
-def lvm_groups(layout_path, after_path):
+def lvm_groups(layout_path, after_path, fitted=False):
     """{VG: why load left it above the source's seqno} from the source's dump
     (LAYOUT_PATH, the run's layout.json) and the restored system's
     (AFTER_PATH, bs1-verify's after.json); and a line per group saying its
@@ -3492,7 +3791,9 @@ def lvm_groups(layout_path, after_path):
     more than once), one the fit changed (its PV's size or extents, an LV's
     size: load's Fit::vgs), and one whose source seqno is below
     vgcfgrestore's commit and close's lvchanges (read-only and
-    ACTIVATION_SKIP LVs, one each).  A dump that can't be read names none."""
+    ACTIVATION_SKIP LVs, one each).  Sizes that differ where load fitted
+    nothing (FITTED) are a restore gone wrong: they excuse nothing, and the
+    group's line says so.  A dump that can't be read names none."""
     def groups(path):
         try:
             with open(path) as f:
@@ -3515,14 +3816,16 @@ def lvm_groups(layout_path, after_path):
             flags = list(lv.get("status") or []) + list(lv.get("flags") or [])
             writes += ("ACTIVATION_SKIP" in flags) + (lv.get("status") is not None and "WRITE" not in flags)
         seq = g.get("seqno")
+        resized = bool(h) and sizes(g) != sizes(h)
         if any(s.get("type") == "thin-pool" for lv in lvs for s in lv.get("segments") or []):
             free[name] = "a thin pool"
-        elif h and sizes(g) != sizes(h):
+        elif resized and fitted:
             free[name] = "fitted"
         elif isinstance(seq, int) and seq < 1 + writes:
             free[name] = f"seqno {seq} below load's {1 + writes}"
         lines.append(f"LVM: {name}: seqno {seq} in the source's dump, {h.get('seqno', '(no such group)')} restored"
-                     + (f"; {free[name]}, so LVM may write its backup and archive anew" if name in free else ""))
+                     + (f"; {free[name]}, so LVM may write its backup and archive anew" if name in free else "")
+                     + ("; its PV's or LVs' sizes aren't the source's, and the restore fitted nothing" if resized and not fitted else ""))
     return free, lines
 
 
@@ -3548,7 +3851,7 @@ def lvm_ok(rel, label, old, new, free):
     return file_ok(rel)
 
 
-def compare(old_path, new_path, reformatted=False, lvm=None):
+def compare(old_path, new_path, reformatted=False, lvm=None, fitted=False):
     unread = [(old_path, []), (new_path, [])]
     (old, odef), (new, ndef) = read(old_path, unread[0][1]), read(new_path, unread[1][1])
     if reformatted:
@@ -3668,7 +3971,7 @@ def compare(old_path, new_path, reformatted=False, lvm=None):
               f"the boot records ({' '.join(sorted(oc)) or 'none in the baseline'}) may change only in {' '.join(STEAMOS_CONF_KEYS)}; "
               f"each /etc upper root's {OVL_ORIGIN} only from naming its own lower /etc to naming it ({OVL_MARK}), and so each "
               f"copied-up entry's that the dump paired; one it didn't pair kept as it was, naming no inode as restored")
-    lvm_free, lvm_lines = lvm_groups(*lvm) if lvm else ({}, [])
+    lvm_free, lvm_lines = lvm_groups(*lvm, fitted) if lvm else ({}, [])
     for line in lvm_lines:
         print(line)
     cloud_first = (not any(p.startswith(CLOUD_INIT_INSTANCES) for p in old)
@@ -3690,6 +3993,14 @@ def compare(old_path, new_path, reformatted=False, lvm=None):
     if tmp_first:
         print(f"first boot: the baseline has no {' or '.join(UPDATE_STAMPS)}, so systemd-tmpfiles' label on /tmp is expected "
               "(root_t to tmp_t alone)")
+    relabelled = RELABEL_MARK in old and RELABEL_MARK not in new
+    if relabelled:
+        print(f"SELinux: the baseline has {RELABEL_MARK} and the restored system hasn't, so a boot relabelled every file since: "
+              "another label alone is expected, but not none or unlabeled_t, nor under /boot another type than the policy's there")
+    steam = steam_updated(old, new)
+    if steam:
+        print(f"Steam: the client in {' and '.join(steam)} has updated itself since the backup (package/ has another manifest), so "
+              f"{sum(1 for p in missing if steam_versioned(p, steam))} files gone that are named for their version or content are expected")
     mkinitfs = mkinitfs_added(old, new, read_mkinitfs(new_path))
     if mkinitfs:
         print(f"Alpine: load added {mkinitfs!r} to {MKINITFS_CONF}'s features for the disk restored onto: expected, with a new mtime; "
@@ -3769,10 +4080,12 @@ def compare(old_path, new_path, reformatted=False, lvm=None):
               f"copies, with their source's bytes: etc/{{asound.conf,asound.state,pulse/default.pa}}.CARD+pci+VVVV:DDDD, "
               f"etc/modprobe.d.VVVV:DDDD+.../NAME, root/Choices/ROX-Filer/PuppyPinBACKUP")
         pup, pup_expected, pup_added = pup + eos, pup_expected + eos_expected, pup_added + eos_added
-    changed = sorted(p for p in set(old) & set(new) if not same(p, old[p], new[p], store, odef, apre, pve + mx + b66 + ll + slk_remade + mga_remade + pclos_remade + tn_remade + bsd_remade + eos_remade + hwdb_remade,
-                                                                steamos, puppy=pup, deepin=dpre))
-    if pear_remade:
-        changed = [p for p in changed if not same(p, old[p], new[p], store, odef, apre, pear_remade, steamos, puppy=pup)]
+    def unchanged(p, b):
+        """Whether P's rows, the baseline's and B, are the same but for what is written again."""
+        return (same(p, old[p], b, store, odef, apre, pve + mx + b66 + ll + slk_remade + mga_remade + pclos_remade + tn_remade + bsd_remade + eos_remade + hwdb_remade,
+                     steamos, puppy=pup, deepin=dpre)
+                or bool(pear_remade) and same(p, old[p], b, store, odef, apre, pear_remade, steamos, puppy=pup))
+    changed = sorted(p for p in set(old) & set(new) if not unchanged(p, new[p]))
     both = [p for p in set(old) & set(new) if len(old[p]) > 6 and len(new[p]) > 6]
     relabeled = sorted(p for p in both if old[p][6] != new[p][6])
     if not both:
@@ -3810,13 +4123,34 @@ def compare(old_path, new_path, reformatted=False, lvm=None):
     bad += [f"KaOS: the baseline lacks {p} (was its ESP mounted at /boot?)" for p in kaos_lacks]
     if kde:
         bad += [f"KDE Linux: the baseline lacks {p} (was its ESP at @system/boot in the tree?)" for p in kdelinux_lacks(old, kde)]
+    by = {}                         # META_EXPECTED's: who, how many
     for label, paths in (("missing", missing), ("added", added), ("changed", changed), ("xattrs", relabeled)):
-        unexpected = [p for p in paths if kept(p, held) and not held_ok(label, p, old, new, present, kaos, KDELINUX_STRICT if kde else ())]
-        unexpected += [p for p in paths if not kept(p, held) and not expected(p, store, mapping[label], label == "added", amapping[label], steamos, pup, dmapping[label])
+        # Those whose metadata moved, and the ones of them a boot is known to
+        # change so: no list of paths excuses the others.
+        meta = {p: moved for p in paths if label in ("changed", "xattrs") and (moved := meta_moved(label, old[p], new[p]))}
+        known = {p: who for p, moved in meta.items() if not kept(p, held)
+                 and (who := meta_expected(logical(p, mapping[label], amapping[label], steamos, pup, dmapping[label]), old[p], new[p], moved))}
+        for who in known.values():
+            by[who] = by.get(who, 0) + 1
+
+        def own(p):
+            """Whether a rule about P's metadata itself excuses what of it moved."""
+            return (p in known or fwupd_conf_ok(label, p, old, new) or (label == "changed" and eos and easyos_copy_ok(label, p, eos, old, new))
+                    or (label == "changed" and steam_rewritten(p, meta[p], steam))
+                    or (label == "xattrs" and ((relabeled_all if relabelled else relabeled_boot)(p, old[p], new[p]) or p in compressed
+                                               or (tmp_first and tmp_relabeled(p, old[p], new[p]))
+                                               or (steamos and steamos_origin_rewritten(p, old[p], new[p]))
+                                               or (dmapping[label] and deepin_ok(label, p, old, new, dmapping[label])))))
+        wrong = {p for p in meta if kept(p, held) or not own(p)}
+        # (Where the metadata is all that moved, nothing else is left to judge.)
+        rest = [p for p in paths if p not in wrong and not (p in meta and (label == "xattrs" or unchanged(p, old[p][:3] + new[p][3:])))]
+        unexpected = sorted(wrong) + [p for p in rest if kept(p, held) and not held_ok(label, p, old, new, present, kaos, KDELINUX_STRICT if kde else ())]
+        unexpected += [p for p in rest if not kept(p, held) and (not expected(p, store, mapping[label], label == "added", amapping[label], steamos, pup, dmapping[label], label == "missing")
                        and not (dmapping[label] and deepin_ok(label, p, old, new, dmapping[label]))
                        and not any(fnmatch.fnmatch(p, pat) for pat in pup_expected)
                        and not (label in ("added", "changed") and any(fnmatch.fnmatch(p, pat) for pat in pup_added))
                        and p not in snapper
+                       and not (label == "missing" and steam_versioned(p, steam))
                        and not (steamos and label == "changed" and p in oc and conf_ok(p, old, new, oc, nc))
                        and p not in qol
                        and not any(fnmatch.fnmatch(p, pat) for pat in slk_expected + mga_expected + pclos_expected + tn_expected + bsd + su_expected + first_boot)
@@ -3830,16 +4164,15 @@ def compare(old_path, new_path, reformatted=False, lvm=None):
                        and not (label in ("added", "changed") and any(fnmatch.fnmatch(p, pat) for pat in abroot_expected))
                        and not gcov_ok(label, p, old, new)
                        and not lvm_ok(p, label, old, new, lvm_free)
-                       and not fwupd_conf_ok(label, p, old, new)
                        and not (alc and alc_ok(label, p, old, new))
                        and not (label == "added" and p in media)
                        and not (label in ("added", "changed") and SNAPPER_FILELIST.fullmatch(p))
-                       and not (reformatted and any(fnmatch.fnmatch(p, pat) for pat in REFORMAT_EXPECTED))
-                       and not (label == "xattrs" and (relabeled_boot(p, old[p], new[p]) or p in compressed
-                                                         or (tmp_first and tmp_relabeled(p, old[p], new[p]))
-                                                         or (steamos and steamos_origin_rewritten(p, old[p], new[p]))))]
+                       and not (reformatted and any(fnmatch.fnmatch(p, pat) for pat in REFORMAT_EXPECTED)))]
         print(f"{label}: {len(paths)}, of which unexpected: {len(unexpected)}")
-        bad += [f"{label}: {shown(p)}" + (f" ({xattr_diff(old[p], new[p])})" if label == "xattrs" else "") for p in unexpected]
+        bad += [f"{label}: {shown(p)}" + (f" ({xattr_diff(old[p], new[p])})" if label == "xattrs" else
+                                          f" ({', '.join(f'{k} {x} -> {y}' for k, (x, y) in meta[p].items())})" if p in wrong else "") for p in unexpected]
+    for who, n in sorted(by.items()):
+        print(f"metadata: {who} ({n}): expected")
     counted = sum(1 for p in set(old) & set(new) if linked(old[p]) and linked(new[p]))
     if counted:
         print(f"ostree: link counts and inode flags compared for {counted} regular files under "
@@ -3848,6 +4181,258 @@ def compare(old_path, new_path, reformatted=False, lvm=None):
     for line in bad:
         print(line)
     return 1 if bad else 0
+
+
+# The strict comparison (--strict): bs1-restore has the restored tree offline,
+# as load's restore stage left it, before its boot stage and before any boot,
+# so no list above applies and nothing is excused.  But the source kept
+# running between its baseline and its backup, a minute or more, so the
+# snapshot's own nodes (rustic-bko ls --json --long --recursive) say whose a
+# difference is (whose, in strict).  They have no hash of a file's bytes:
+# rustic-bko's diff has just compared those with the tree's.
+GO_KINDS = {"file": stat.S_IFREG, "dir": stat.S_IFDIR, "symlink": stat.S_IFLNK, "dev": stat.S_IFBLK, "chardev": stat.S_IFCHR,
+            "fifo": stat.S_IFIFO, "socket": stat.S_IFSOCK}
+GO_BITS = ((1 << 23, stat.S_ISUID), (1 << 22, stat.S_ISGID), (1 << 20, stat.S_ISVTX))  # a node's mode is Go's FileMode
+NODE_TIME = re.compile(r"(\d{4}-\d\d-\d\d)T(\d\d):(\d\d):(\d\d)(?:\.(\d{1,9}))?(?:Z|([+-])(\d\d):(\d\d))")
+BETWEEN_NODES = re.compile(r"[\s\[,]*")
+UNSAID = "?"
+STRICT_FIELDS = ("mode", "uid", "gid", "size", "mtime", "content")      # a row's first six
+FAT_TYPES = ("vfat", "msdos", "msdosfs")
+# A store into a mapped file (an SQLite -shm) gives it a new time only when
+# its page was clean: the time can be older than the bytes by the 30 s a dirty
+# page waits for writeback, and 5 s between two rounds of that.
+MAPPED_LAG = 60 * 10**9
+
+
+def node_time(s):
+    """A node's time (RFC 3339) in ns since 1970; None for none."""
+    m = NODE_TIME.fullmatch(s or "")
+    if not m:
+        return None
+    day, h, mi, sec, frac, sign, eh, em = m.groups()
+    t = (datetime.date.fromisoformat(day) - datetime.date(1970, 1, 1)).days * 86400 + int(h) * 3600 + int(mi) * 60 + int(sec)
+    if sign:
+        t -= (int(eh) * 3600 + int(em) * 60) * (1 if sign == "+" else -1)
+    return t * 10**9 + int((frac or "").ljust(9, "0"))
+
+
+def nodes(f):
+    """The nodes of a listing, one by one: an array of maybe hundreds of MB
+    on one line of the text file F.  ValueError where it ends early."""
+    dec, buf, at = json.JSONDecoder(), "", 0
+    while True:
+        at = BETWEEN_NODES.match(buf, at).end()
+        if buf[at:at + 1] == "]":
+            return
+        try:
+            node, at = dec.raw_decode(buf, at)
+        except ValueError:
+            more = f.read(1 << 20)
+            if not more:
+                raise ValueError("it ends early") from None
+            buf, at = buf[at:] + more, 0
+            continue
+        yield node
+
+
+def in_node(node, k, bsd=False):
+    """What the snapshot's NODE has for K, one of strict_moved's, as a
+    manifest's row has it: None for an attribute it hasn't, UNSAID where it
+    doesn't say (a file's content; on FreeBSD, BSD, whose rows have names of
+    their own for them, an attribute: bsd_attrs)."""
+    typ = node.get("type")
+    if k == "type":
+        return typ
+    if k == "mode":
+        go = node.get("mode") or 0
+        return oct(GO_KINDS.get(typ, 0) | go & 0o777 | sum(bit for b, bit in GO_BITS if go & b))
+    if k in ("uid", "gid", "links"):
+        return str(node.get(k, UNSAID))
+    if k == "size":
+        return str(node.get("size", 0)) if typ == "file" else UNSAID
+    if k == "mtime":
+        t = node_time(node.get("mtime"))
+        return UNSAID if t is None else str(t)
+    if k == "content" and typ == "symlink":
+        raw = node.get("linktarget_raw")
+        return base64.b64decode(raw).decode("utf-8", "surrogateescape") if raw else node.get("linktarget", UNSAID)
+    if k == "content" and typ in ("dev", "chardev"):
+        return f"dev:{os.major(node.get('device', 0))}:{os.minor(node.get('device', 0))}"
+    if k == "content" or bsd:
+        return UNSAID
+    return next((x.get("value") or "" for x in node.get("extended_attributes") or [] if x.get("name") == k), None)
+
+
+def node_row(node, b, bsd=False):
+    """The row the snapshot's NODE makes, to hold a restored entry's row B
+    against it: B's own where the node doesn't say (in_node), for its hard
+    links too (one more made as the backup ran, and the node of another has
+    the count before)."""
+    a = [x if (n := in_node(node, k, bsd)) == UNSAID else n for k, x in zip(STRICT_FIELDS, b)]
+    if len(b) > 6:
+        a.append(b[6] if bsd else ",".join(f"{x.get('name')}={x.get('value') or ''}" for x in node.get("extended_attributes") or []) or "-")
+    return a + b[7:]
+
+
+def strict_moved(a, b, fat=False, skip=()):
+    """What differs between an entry's rows, A in the baseline and B in the
+    restored tree: {"type", one of STRICT_FIELDS, "links" or an attribute's
+    name: (before, after)}, None for an attribute it hasn't.  Not a
+    directory's size, nor which of its paths the walk met first (alias:), nor
+    SKIP's, nor on a FAT (FAT) the mode, owner and attributes.  A file's inode
+    flags aren't compared (links_same)."""
+    ka, kb = (next((k for k, v in GO_KINDS.items() if v == stat.S_IFMT(int(r[0], 8))), "?") for r in (a, b))
+    if ka != kb:
+        return {"type": (ka, kb)}
+    moved = {k: (x, y) for k, x, y in zip(STRICT_FIELDS, a, b) if x != y}
+    drop = (*skip, *(("size", "content") if ka == "dir" else ()), *(("mode", "uid", "gid") if fat else ()))
+    if len(a) > 6 and len(b) > 6 and not fat and not compress_property(a, b):
+        x, y = parse_xattrs(a[6]), parse_xattrs(b[6])
+        moved.update((k, (x.get(k), y.get(k))) for k in sorted({*x, *y}) if x.get(k) != y.get(k))
+    if not links_same(a, b, flags=False):
+        moved["links"] = (a[7], b[7])
+    return {k: v for k, v in moved.items() if k not in drop}
+
+
+def strict(old_path, new_path, layout, without, listing):
+    """The restored tree's manifest NEW_PATH, from before its first boot,
+    against the baseline OLD_PATH (above).  LAYOUT: the dump, for its time,
+    its FATs and its swap files.  WITHOUT: (path, why) of what isn't compared;
+    with a slash at its end, what is under it.  LISTING: the snapshot's nodes,
+    a text file.  Prints what it left out and what it found; exit status 1 if
+    that is more than the running source's own changes."""
+    old, new = read(old_path)[0], read(new_path)[0]
+    storage = layout.get("storage") or {}
+    # (FreeBSD's dump has no backup_sources.)
+    fats = sorted({p for x in storage.get("backup_sources") or storage.get("fstab") or [] if (x.get("fstype") or x.get("type")) in FAT_TYPES
+                   and (p := (x.get("path") or x.get("file") or "").strip("/")) in new})
+    steamos, bsd = STEAMOS_SOURCE in old, bool(freebsd_lists(old)[0])
+    # What the kernel writes in place, giving it no new time: a swap file in
+    # use, and a UFS's soft-updates journal (FREEBSD_EXPECTED).
+    silent = {p for x in storage.get("swaps") or [] if x.get("type") == "file" and (p := (x.get("file") or "").strip("/")) in old}
+    silent |= {p for p in old if bsd and os.path.basename(p) == ".sujournal"}
+    left = {w: 0 for w, _ in without}
+
+    def differs(p, a, b, skip=()):
+        """strict_moved() of P's rows A and B, but for what P's place takes."""
+        # A FAT keeps no time for its root.
+        skip = (*skip, *((OVL_MARK,) if steamos else ()), *(("content",) if p in silent else ()), *(("mtime",) if p in fats else ()))
+        return strict_moved(a, b, any(under(p, f) for f in fats), skip)
+
+    moved, went, came, aliases, compressed = {}, set(), set(), set(), 0
+    for p in sorted({*old, *new}):
+        a, b = old.get(p), new.get(p)
+        if any(r and r[5].startswith("alias:") for r in (a, b)):
+            aliases.add(p)
+        w = a != b and next((w for w in left if (p.startswith(w) if w.endswith("/") else under(p, w))), None)
+        if w:
+            left[w] += 1
+        elif a is None or b is None:
+            (came if a is None else went).add(p)
+        elif a != b:
+            compressed += compress_property(a, b)
+            if m := differs(p, a, b):
+                moved[p] = m
+    # A directory with two paths is listed at the one the walk met first.
+    twice = {p for p in came | went if any(under(p, q) for q in aliases)}
+    came, went = came - twice, went - twice
+
+    # The nodes of those, and of the directories what came or went was in.
+    need = {*moved, *came, *went}
+    for p in came | went:
+        while p := os.path.dirname(p):
+            need.add(p)
+    have, short = {}, None
+    try:
+        for node in nodes(listing) if need else ():
+            if node.get("path") in need:
+                have[node["path"]] = node
+    except ValueError as e:
+        short = str(e)
+    dumped = node_time(layout.get("generated"))
+
+    def live(p):
+        """Whether P changed on the running source since the dump, which comes
+        just before the baseline; None if the snapshot doesn't say."""
+        times = [t for k in ("ctime", "mtime") if (t := node_time(have.get(p, {}).get(k))) is not None]
+        return any(t >= dumped - MAPPED_LAG for t in times) if times and dumped else None
+
+    def live_in(p):
+        """The same of P, which came or went, or a directory it did so with,
+        or the one it did so in.  The root has no node: None."""
+        while p and not live(p):
+            p = os.path.dirname(p)
+            if p in old and p in new:
+                break
+        return live(p)
+
+    # What came since the baseline has no row there to differ from: what of it
+    # isn't as its node says.  (Its size: as in whose().)
+    amiss = {p: m for p in came if p in have
+             and (m := differs(p, node_row(have[p], new[p], bsd), new[p], ("size",) if live(p) else ()))}
+
+    def whose(p):
+        """Whose P's difference is: the restore's, where the tree isn't as the
+        snapshot has it; else the running source's (None), where it changed P
+        since the dump; else the backup's."""
+        n, m = have.get(p), moved.get(p, {})
+        if n is None and short:
+            return "not told apart"
+        now = live(p) if m else live_in(p)
+        # (A file that grew as it was read: its node has the size before.)
+        if (n is None) != (p in went) or p in amiss or any(in_node(n, k, bsd) not in (UNSAID, y) and not (k == "size" and now) for k, (_, y) in m.items()):
+            return "restored wrong"
+        if now:
+            return None
+        return "not told apart" if now is None or any(in_node(n, k, bsd) == UNSAID for k in m if k != "content") else "backed up wrong"
+
+    def brief(k, v):
+        """K's value V: a content's hash by its first digits, an attribute's decoded."""
+        return v[:12] if k == "content" and len(v) == 64 else v if v == UNSAID or k in ("type", "links", *STRICT_FIELDS) else show(v)
+
+    def said(p):
+        """P's difference."""
+        n = have.get(p)
+        if p in came:
+            return "; ".join(["not in the baseline" + ("" if n else ", nor in the snapshot"),
+                              *(f"{k} {brief(k, x)} in the snapshot, {brief(k, y)} restored" for k, (x, y) in amiss.get(p, {}).items())])
+        if p in went:
+            return "missing" + (", though the snapshot has it" if n else "")
+        told = []
+        for k, (x, y) in moved[p].items():
+            now = in_node(n, k, bsd) if n else UNSAID
+            x, y, now = (brief(k, v) for v in (x, y, now))
+            told.append(f"{k} {x} -> {y}" + (f", {now} in the snapshot" if now not in (UNSAID, x, y) else ""))
+        return "; ".join(told) + ("" if n or short else "; not in the snapshot")
+
+    found = {p: whose(p) for p in sorted({*moved, *came, *went})}
+    print(f"strict: {len({*old, *new})} paths, the restored tree's before any boot against the baseline's")
+    for w, why in without:
+        if left[w]:
+            print(f"left out: {w} ({left[w]} paths): {why}")
+    if fats:
+        print(f"left out: modes, owners and attributes on the FAT at {', '.join(fats)}: its mount's")
+    if silent:
+        print(f"left out: the content of {', '.join(sorted(silent))}: the kernel writes it in place, without a new time")
+    if steamos:
+        print(f"left out: {OVL_MARK}, what each {OVL_ORIGIN} names: load's boot stage writes those anew")
+    if compressed:
+        print(f"left out: the {BTRFS_COMPRESSION} that {compressed} files with the compress flag gained, as a restore can't help")
+    if twice:
+        print(f"left out: {len(twice)} paths under a directory with two paths, listed at the other")
+    if not any(len(r) > 6 for r in old.values()):
+        print("xattrs: this baseline has none, so they weren't compared")
+    if short:
+        print(f"the snapshot's listing can't be read whole ({short})")
+    # Those whose mode, owner or attributes moved first: a log grows all the time.
+    theirs = sorted((p for p, w in found.items() if not w), key=lambda p: {*moved.get(p, ())} <= {"size", "mtime", "content"})
+    print(f"changed on the running source meanwhile, and restored as backed up: {len(theirs)}"
+          + (f" ({', '.join(map(shown, theirs[:10]))}{', ...' if len(theirs) > 10 else ''})" if theirs else ""))
+    print(f"differences: {len(found) - len(theirs)}")
+    for p, w in found.items():
+        if w:
+            print(f"{w}: {shown(p)} ({said(p)})")
+    return 1 if len(theirs) < len(found) else 0
 
 
 def db_value(v):
@@ -3915,15 +4500,27 @@ def main():
     if hasattr(sys.stdout, "reconfigure"):
         sys.stdout.reconfigure(errors="backslashreplace")
     if len(a) >= 3 and a[0] == "--compare":
-        rest, reformatted, lvm = a[3:], False, None
+        rest, reformatted, lvm, fitted = a[3:], False, None, False
         while rest:
             if rest[0] == "--reformatted":
                 reformatted, rest = True, rest[1:]
+            elif rest[0] == "--fitted":
+                fitted, rest = True, rest[1:]
             elif rest[0] == "--lvm" and len(rest) >= 3 and lvm is None:
                 lvm, rest = (rest[1], rest[2]), rest[3:]
             else:
                 sys.exit(__doc__)
-        return compare(a[1], a[2], reformatted=reformatted, lvm=lvm)
+        return compare(a[1], a[2], reformatted=reformatted, lvm=lvm, fitted=fitted)
+    if len(a) >= 5 and a[0] == "--strict" and a[3] == "--layout":
+        rest, without = a[5:], []
+        while len(rest) >= 3 and rest[0] == "--without":
+            without, rest = [*without, (rest[1], rest[2])], rest[3:]
+        if rest:
+            sys.exit(__doc__)
+        with open(a[4]) as f:
+            layout = json.load(f)
+        sys.stdin.reconfigure(encoding="utf-8", errors="surrogateescape")
+        return strict(a[1], a[2], layout, without, sys.stdin)
     if len(a) == 3 and a[0] == "--db-dump":
         db_dump(a[1], a[2])
         return 0

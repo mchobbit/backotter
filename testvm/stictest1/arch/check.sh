@@ -211,6 +211,9 @@ lim = [
 ]
 for n, r in lim: add("LIMIT", n, r)
 if gp != 0: add("FAIL", "check ran", f"guest phase exit {gp} (see guest-phase.log)")
+elif "== inner done" not in inner.splitlines():
+    # The last lines (BACKUPMSG, RESTOREMSG, SOCKBAD) name faults: one that isn't there would say there were none.
+    add("FAIL", "check ran", "inner.log stops before check-inner.sh's end")
 json.dump({"guest": "arch", "results": out}, open(os.path.join(logs, "results.json"), "w"), indent=1)
 for r in out:
     if re.search(flt, r["need"]): print(f"{r['status']} {r['need']}: {r['detail']}")

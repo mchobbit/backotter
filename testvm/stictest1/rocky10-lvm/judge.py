@@ -116,7 +116,7 @@ line("FAIL" if bad else "PASS", "each tool checks the other's repository",
      "; ".join(bad)[:900] if bad else "restic check --read-data of rustic's repository and rustic check --read-data of restic's: exit 0, no error")
 # Backup leaves the source alone.
 sa = js("src-after.cmp.json") or {}
-d = sa.get("differences", {})
+d = sa.get("differences", "no comparison (src-after.cmp.json)")
 line("FAIL" if d else "PASS", "backup leaves the source's metadata (atimes) alone", json.dumps(d)[:600] if d else "identical before and after both backups")
 def on_relatime(n):  # findmnt TARGET OPTIONS lines: each relatime, none noatime
     ms = [l.split(None, 1) for l in rd(n).splitlines() if l.strip()]

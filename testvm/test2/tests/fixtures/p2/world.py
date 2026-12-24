@@ -3,7 +3,8 @@ forks, both hosts' facts and a seeded ledger.  Nothing here touches a host or a 
 
     w = World(tmpdir)            the checkout: 47 SticTest checks, 92 HoltTest sources and 9
                                  variants, 13 gate cells, 100 guests, 7 images, with the real classes.json,
-                                 estimates.tsv, drive.py, affected.sh and ram-sizes.tsv
+                                 drive.py, affected.sh and ram-sizes.tsv, and estimates of its own
+                                 (like=made(): the same, copied)
     w.facts()                    {host: facts}, as facts_host.py gives them
     w.ctx(rows, facts=..., **options)   a plan.Ctx
     w.plan(text, rows, ...)      words.parse + plan.make
@@ -12,13 +13,16 @@ forks, both hosts' facts and a seeded ledger.  Nothing here touches a host or a 
 All names, hashes and times are synthetic; the hosts' names are the only real ones.
 """
 
+import atexit
 import copy
+import functools
 import hashlib
 import json
 import os
 import shutil
 import subprocess
 import sys
+import tempfile
 
 HERE = os.path.dirname(os.path.abspath(__file__))
 TEST2 = os.path.dirname(os.path.dirname(os.path.dirname(HERE)))     # testvm/test2
@@ -44,6 +48,12 @@ UEFI = set("aerynos alpinebsd debian13-stack fedora44-raid fedora44-uefi freebsd
            "ubuntu26-uefi ubuntu26-zfs endeavouros endeavouros-grub manjaro ubuntu26-luks kinoite44 chimera-uefi "
            "chimera-zfs gentoo gentoo-systemd cachyos-zfs anduinos2 neon24 garuda biglinux vanilla3 oi2610 pikaos4 pikaos4-luks proxmox9 proxmox9-mirror microos aeon ubuntu24-uefi ubuntu24-luks solus49 elementary8 elementary8-luks void-zbm void-zbm-enc freebsd15-geli-ufs".split())
 PLATS = words.PLATS
+# The checkout's files copied from the real tree; the last two are drive.py's host table.  No cell's
+# key may take one in whole: its golden would break with the next commit that edits the file
+# (test_world_real.py).  estimates.tsv and the SticTest README aren't among them, as the goldens
+# print the estimates (World.make_estimates).
+REAL = ("testvm/stictest1/drive.py", "testvm/compare/affected.sh", "testvm/holttest1d/ram-sizes.tsv",
+        "testvm/test2/classes.json", "testvm/hosts.json", "testvm/test2/t2lib/hosts.py")
 UEFI.add("slackware15-uefi")
 NEW_GUESTS = set("endeavouros endeavouros-grub manjaro ubuntu26-luks chimera kinoite44 fedora44-raid ubuntu26-raid rocky10-raid5 freebsd15-mirror "
                  "omnios60 omnios60-mirror chimera-uefi chimera-zfs gentoo gentoo-systemd cachyos-zfs anduinos2 neon24 garuda biglinux vanilla3 oi2610 oi2610-bios pikaos4 pikaos4-luks proxmox9 proxmox9-mirror microos aeon ubuntu24-uefi ubuntu24-luks solus49 elementary8 elementary8-luks hardenedbsd15-zfs void-zbm void-zbm-enc freebsd15-geli-bios freebsd15-geli-ufs slackware15 slackware15-uefi".split())
@@ -311,16 +321,28 @@ def holt_kind(g):
     return "linux"
 
 
+def panel_of(pc):
+    """The rustic panels' cells that carried cell PC waits for."""
+    return sorted({c for vo in pc.vouchers if vo.rule == "carry:rustic-panel" for c in vo.cells})
+
+
 class World:
-    def __init__(self, tmp):
+    def __init__(self, tmp, like=None):
+        """A world in TMP: made there, or a copy of the files of LIKE, a world nothing has changed
+        since (made())."""
         self.tmp = tmp
         self.repo = os.path.join(tmp, "repo")
         self.bko_git = os.path.join(tmp, "git")
-        os.makedirs(self.repo)
         self.stic = stic_guests()
-        self.forks = {}
-        self.make_repo()
-        self.make_forks()
+        if like is None:
+            os.makedirs(self.repo)
+            self.forks = {}
+            self.make_repo()
+            self.make_forks()
+        else:
+            shutil.copytree(like.repo, self.repo, symlinks=True)
+            shutil.copytree(like.bko_git, self.bko_git, symlinks=True)
+            self.forks = copy.deepcopy(like.forks)
         self.round_commits = {"rel4": dict(self.forks["c0"])}
         self._tick = 0
 
@@ -329,9 +351,7 @@ class World:
     def make_repo(self):
         r = self.repo
         git(r, "init", "-q", "-b", "main")
-        for rel in ("testvm/stictest1/drive.py", "testvm/stictest1/README.md", "testvm/compare/affected.sh",
-                    "testvm/holttest1d/ram-sizes.tsv", "testvm/test2/classes.json", "testvm/test2/estimates.tsv",
-                    "testvm/hosts.json", "testvm/test2/t2lib/hosts.py"):   # the last two: drive.py's host table
+        for rel in REAL:
             os.makedirs(os.path.dirname(os.path.join(r, rel)), exist_ok=True)
             shutil.copy(os.path.join(WT, rel), os.path.join(r, rel))
         for g in self.stic:
@@ -354,7 +374,9 @@ class World:
         for rel in ("testvm/vm-update", "testvm/compare/boot-state.sh", "testvm/make-fixture.sh", "testvm/test2/guest/job.sh",
                     "testvm/test2/guest/check-image.sh", "testvm/test2/guest/check-after.sh", "testvm/test2/guest/new-guest.sh",
                     "testvm/test2/guest/probe-redox.sh", "testvm/test2/guest/probe-sculpt.sh", "testvm/test2/guest/probe-qubes.sh", "testvm/test2/t2lib/guest_judge.py",
-                    "testvm/test2/img/boot.sh", "stick/boot-test.py", "testvm/holttest1d/img-boot.py"):
+                    "testvm/test2/img/boot.sh", "stick/boot-test.py", "testvm/holttest1d/img-boot.py",
+                    "testvm/holttest1d/rescue-drive.py", "stick/layer/usr/lib/backotter/console", "stick/bsd/console",
+                    "testvm/holttest1d/ht1-json.sh", "testvm/holttest1d/ht1-json.py", "testvm/rescue/holt_schema.py"):
             write(r, rel, f"# fixture {rel}\n")
         for p_ in PLATS:
             write(r, f"stick/{p_}/checks.sh", f"# fixture {p_}\n")
@@ -370,6 +392,8 @@ class World:
         write(r, "holt/src/main.rs", "fn main() {}\n")
         write(r, "holt/src/load/commands.rs", "// prints the plan\n")
         write(r, "holt/src/load/exec.rs", "// runs the plan\n")
+        write(r, "holt/src/json.rs", "// --json's documents\n")
+        write(r, "holt/src/load/jsonout.rs", "// load --json's events\n")
         for g in ("debian13", "mint22", "arch", "alpine324", "debian13-stack", "aerynos"):
             write(r, f"holt/tests/corpus/{g}/plan.txt", self.plan_text(g))
         for g in ("debian13-stack", "aerynos", "mint22"):
@@ -380,8 +404,25 @@ class World:
         write(r, "testvm/test2/stic/flakes.json", json.dumps([{"guest": "ghostbsd26-zfs", "pattern": "ssh exit 255",
                                                                 "why": "fixture", "ref": "fixture"}]))
         write(r, "testvm/test2/stic/limits.json", json.dumps({"debian12": {"selinux": "AppArmor keeps no labels"}}))
+        self.make_estimates()
         git(r, "add", "-A")
         git(r, "commit", "-qm", "fixture world")
+
+    def make_estimates(self):
+        """estimates.tsv and the SticTest README's estimates: made-up figures, each from its cell's name
+        alone, so that a cell more changes no other's.  Every source is there: a check of a guest in
+        NEW_GUESTS has the README's figure only, and a HoltTest variant has none (the default)."""
+        secs = lambda name: 60 + int(H(name), 16) % 900
+        cells = [f"stic:{g}" for g in self.stic if g not in NEW_GUESTS]
+        for spec in (self.holt_spec(), self.guest_spec(), self.img_spec(), self.gate_spec()):
+            for n, e in sorted(spec["entries"].items()):
+                cells += [f"{spec['family']}:{n}{at}" for at in ([f"@{h}" for h in HOSTS] if e.get("per_host") else [""])]
+        rows = ["family\tcell\tgm\twall_s\tgb\tgb_disk\tsrc"]
+        for c in cells:
+            fam, s = c.split(":")[0], secs(c)       # (a gate layer runs no guest; it and a guest's update write)
+            rows.append(f"{fam}\t{c}\t{0 if fam == 'gate' else s / 60:.2f}\t{s}\t{0.5 if fam in ('gate', 'guest') else 0:.2f}\t-\tfixture")
+        write(self.repo, "testvm/test2/estimates.tsv", "\n".join(rows) + "\n")
+        write(self.repo, "testvm/stictest1/README.md", "Estimates (seconds; fixture):\n" + ", ".join(f"{g} {secs('README ' + g)}" for g in self.stic) + ".\n")
 
     @staticmethod
     def plan_text(name, change=None):
@@ -486,14 +527,20 @@ class World:
                                "rescuer": ["@image"],
                                "harness": ["testvm/holttest1d/img-boot.py", "testvm/holttest1d/img-boot.d/{plat}.json",
                                            "stick/boot-test.py"]}
+        # +rescue: +img's, with the bko-rescue and the bko-holt the next image carries (rescue-bin's, CODE's).
+        res = lambda replace, console: {"replace": replace, "bins": ["PLAT/bko-holt", "PLAT/bko-rescue"], "rescuer": ["@image"],
+                                        "harness": var([])["harness"] + ["testvm/holttest1d/rescue-drive.py", console]}
+        js = {"harness": ["testvm/holttest1d/ht1-json.sh", "testvm/holttest1d/ht1-json.py", "testvm/rescue/holt_schema.py"]}
         kinds = {"linux": {"plat": "linux", "bins": ["PLAT/bko-holt", "PLAT/rustic-bko"],
                            "harness": ["testvm/holttest1d/ht1.sh", "testvm/vm-mount", "testvm/vm-umount",
                                        "testvm/compare/fsmeta.py"],
                            "judge": ["testvm/holttest1d/judge.py"], "rescuer": ["@firmware", "bin/*.deb", "bin/bcachefs"],
-                           "variants": {"img": var(["rescuer", "bins"])}},
+                           "variants": {"img": var(["rescuer", "bins"]), "json": js,
+                                        "rescue": res(["rescuer", "bins"], "stick/layer/usr/lib/backotter/console")}},
                  "bsd": {"bins": ["PLAT/bko-holt", "PLAT/rustic-bko"],
                          "harness": ["testvm/holttest1d/ht1.sh", "testvm/holttest1d/ht1-bsd.sh"],
-                         "judge": ["testvm/holttest1d/judge.py"], "variants": {"img": var(["bins"])}},
+                         "judge": ["testvm/holttest1d/judge.py"],
+                         "variants": {"img": var(["bins"]), "json": js, "rescue": res(["bins"], "stick/bsd/console")}},
                  "offline": {"plat": "linux", "bins": ["PLAT/bko-holt", "PLAT/rustic-bko"],
                              "harness": ["testvm/holttest1d/ht1.sh", "testvm/holttest1d/ht1-offline.sh"],
                              "judge": ["testvm/holttest1d/judge.py"], "rescuer": ["rescuer.qcow2"]}}
@@ -539,14 +586,14 @@ class World:
              "bin:static": {"part": "fast", "pin": "chopin", "bins": ["linux"], "harness": ["testvm/test2/gate/bincheck.sh"]},
              "bin:version": {"part": "fast", "pin": "chopin", "bins": ["linux", "freebsd"],
                              "harness": ["testvm/test2/gate/bincheck.sh"]},
-             "loop:linux": {"part": "slow", "per_host": True, "bins": ["linux"],
+             "loop:linux": {"part": "slow", "per_host": True, "one_per_class": ["small"], "bins": ["linux"],
                             "harness": ["testvm/test2/gate/loop.sh", "testvm/compare/rt-common.sh"],
                             "judge": ["testvm/compare/verdict.py", "testvm/compare/expected-coverage.json"],
                             "host": ["kernel"]},
-             "loop:sparse": {"part": "slow", "per_host": True, "bins": ["linux"],
+             "loop:sparse": {"part": "slow", "per_host": True, "one_per_class": ["small"], "bins": ["linux"],
                              "harness": ["testvm/test2/gate/loop.sh", "testvm/compare/rt-common.sh"],
                              "judge": ["testvm/compare/verdict.py"], "host": ["kernel"]},
-             "selftest": {"part": "fast", "pin": "mac", "harness": ["testvm/test2/classes.json"]}}
+             "selftest": {"part": "fast", "pin": "mac", "harness": ["testvm/test2/gate/baseline.json"]}}
         return {"v": 1, "family": "gate", "entries": e}
 
     # --- BKO_GIT ---
@@ -613,9 +660,21 @@ class World:
     def set_heads(self, name):
         for repo, h in self.forks[name].items():
             d = os.path.join(self.bko_git, repo)
+            if self.at(d, h):       # (most tests move no fork: 9 git runs saved after each, 2026-12-23)
+                continue
             git(d, "checkout", "-q", h)
             git(d, "branch", "-q", "-f", "backotter", h)
             git(d, "checkout", "-q", "backotter")
+
+    @staticmethod
+    def at(d, h):
+        """Whether fork D is on branch backotter, at commit H, by the two files git keeps that in."""
+        try:
+            with open(os.path.join(d, ".git", "HEAD")) as f, \
+                    open(os.path.join(d, ".git", "refs", "heads", "backotter")) as g:
+                return (f.read().strip(), g.read().strip()) == ("ref: refs/heads/backotter", h)
+        except OSError:
+            return False
 
     # --- facts ---
 
@@ -638,16 +697,17 @@ class World:
                 "digest_texts": dt, "build_info": f"build {tag}"}
 
     def images(self, tag="i1", commit=None, only=None, pin_current=True):
-        """facts.images: every platform (ONLY: those), the bko-holt commit COMMIT (default HEAD; "": none)."""
+        """facts.images: every platform (ONLY: those), its bko-holt's and its bko-rescue's commit COMMIT (default HEAD; "": none).
+        i1's bko-rescue is the one facts() has in rescue-bin."""
         out = {}
         for p_ in (only or PLATS):
-            names = ["rustic-bko", "bko-holt"] + ([] if p_ == "haiku" else ["restic-bko"])
+            names = ["rustic-bko", "bko-holt", "bko-rescue"] + ([] if p_ == "haiku" else ["restic-bko"])
             c = self.head() if commit is None else (commit or None)
             out[p_] = {"bins": {n: H(f"{tag} {p_} {n}") for n in names},
                        "release": {"name": f"{p_}.img", "sha256": H(f"release {tag} {p_}")},
                        "test": {"name": f"{p_}.img", "path": f"/x/{p_}.img", "size": 1, "mtime_ns": 1, "inode": 1},
                        "pin": {"sha256": H(f"pin {tag} {p_}"), "current": pin_current, "bins_stale": False},
-                       "done_exit": 0, "holt_commit": c, "bko_bin_info": "fixture"}
+                       "done_exit": 0, "holt_commit": c, "rescue_commit": c, "bko_bin_info": "fixture"}
         return out
 
     def fact_guests(self):
@@ -664,10 +724,13 @@ class World:
 
     def facts(self, kernel="6.12.115", gens=None, plumb="p1", rescuer="r1", rustic_tag="bko", round_tag="rel4",
               round_commits=None, sets_extra=None, uefi_rescuer=("chopin", "cinqcent"), hosts=HOSTS, images=None,
-              fps=None, qemu=None):
-        """FPS: {guest: fp(...)}: its fingerprint record, generation filled in.  QEMU: {host: version}."""
+              fps=None, qemu=None, rescue="i1", rescue_commit=None):
+        """FPS: {guest: fp(...)}: its fingerprint record, generation filled in.  QEMU: {host: version}.
+        RESCUE: the tag of images() whose bko-rescue the hosts' rescue-bin has, made from RESCUE_COMMIT
+        (default HEAD: refreshed just now)."""
         out = {}
         rc = round_commits or self.round_commits["rel4"]
+        rescue_commit = rescue_commit or self.head()
         for h in hosts:
             f = {"v": 1, "host": h, "t": "2026-11-08T05:00:00Z",
                  "versions": {"kernel": kernel, "zfs": "2.3.9", "qemu": (qemu or {}).get(h, "QEMU 10.0.2"), "ovmf": "2025.02-8",
@@ -679,6 +742,8 @@ class World:
                  "rounds": {"rel4": {"path": "/home/m/backotter-work/roundrel4/bin", "restic": rc["restic"],
                                      "rustic": rc["rustic"], "rustic_core": rc["rustic_core"], "sums": True}},
                  "holt_bins": {},
+                 "rescue_bin": {"path": "/home/m/backotter-work/rescue-bin", "commits": dict.fromkeys(PLATS, rescue_commit),
+                                "sums": {p_: H(f"{rescue} {p_} bko-rescue") for p_ in PLATS}},
                  "guests": {g: {"generation": H(f"gen {g} {(gens or {}).get(g, 1)}"), "updates": 1,
                                 "files": {"vm-run-options": H("opts " + g)},
                                 "firmware": "uefi" if g in UEFI else "bios"} for g in self.fact_guests()},
@@ -760,6 +825,15 @@ class World:
                 out.append(self.row(pc, h, age_h=(age or {}).get(pc.cell, 24.0), plan_=p, **kw))
         return out
 
+    def derived(self, rows):
+        """ROWS, a run's derived ones, at this world's time: after the rows made so far, before any later one (by the real
+        clock, two runs' may have one second, and then either is the newer)."""
+        self._tick += 1
+        for n, r in enumerate(rows):
+            r["t"] = __import__("time").strftime("%Y-%m-%dT%H:%M:%SZ", __import__("time").gmtime(T0 + 7 * 86400 + self._tick))
+            r["id"] = f"mac-20261108T000000Z-{self._tick:06x}{n:02x}"
+        return rows
+
     def edit(self, rel, text, commit=False):
         write(self.repo, rel, text)
         if commit:
@@ -780,3 +854,13 @@ class World:
     def read(self, rel):
         with open(os.path.join(self.repo, rel)) as f:
             return f.read()
+
+
+@functools.lru_cache(maxsize=None)
+def made():
+    """This process's World as made, which nothing may change: a test class's own is a copy of it
+    (making one is 42 git runs, 1.8 s of CPU on the Mac, a copy 0.3; test_plan has 14 classes,
+    2026-12-23)."""
+    tmp = tempfile.mkdtemp(prefix="t2p2-made-")
+    atexit.register(shutil.rmtree, tmp, True)
+    return World(tmp)

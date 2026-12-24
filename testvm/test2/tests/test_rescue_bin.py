@@ -621,11 +621,11 @@ class ImgOne(unittest.TestCase):
         wr(os.path.join(self.w, "holt-bin", "netbsd", "bko-holt"), "holt\n", 0o755)
         wr(os.path.join(self.w, "holt-bin", "netbsd", "COMMIT"), H40 + "\n")
         wr(os.path.join(self.w, "holt-bin", "SHA256SUMS"), "sums of holt-bin\n")
-        wr(os.path.join(self.s, "make-img-bsd.sh"),
-           '#!/bin/sh\nif [ "$1" = --test ]; then d=$3; else d=$2; fi\necho image >"$d/x.img"\necho "Wrote $d/x.img"\n', 0o755)
+        wr(os.path.join(self.s, "make-img-bsd.sh"), TI.BUILD_STUB, 0o755)
         wr(os.path.join(self.s, "boot-test.py"), "print('  ok   tools  all')\n")
         for f in ("img_inputs.py", "img-inputs.tsv", "img-swap.tsv", "boot-modes.sh"):
             shutil.copy2(os.path.join(STICK, f), os.path.join(self.s, f))
+        TI.stub_pair(self.s)
         wr(os.path.join(self.path, "flock"), "#!/bin/sh\nexit 0\n", 0o755)
         self.d = os.path.join(self.w, "images", "netbsd")
         os.makedirs(self.d)

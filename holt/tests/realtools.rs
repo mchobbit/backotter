@@ -18,6 +18,9 @@ use std::collections::HashMap;
 use std::path::{Path, PathBuf};
 use std::process::Command;
 
+#[path = "common/skip.rs"]
+mod skip;
+
 const PATH: &str = "/usr/sbin:/usr/bin:/sbin:/bin";
 
 fn tool(name: &str) -> Option<PathBuf> {
@@ -32,7 +35,7 @@ fn need(name: &str) -> Option<PathBuf> {
     match tool(name) {
         Some(p) => Some(p),
         None if std::env::var("BKO_HOLT_ALLOW_MISSING_TOOLS").as_deref() == Ok("1") => {
-            eprintln!("SKIP: {name} not installed");
+            skip::skip(&format!("{name} isn't installed"));
             None
         }
         None => panic!("{name} is not installed (BKO_HOLT_ALLOW_MISSING_TOOLS=1 skips)"),

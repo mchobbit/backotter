@@ -130,8 +130,8 @@ def caps(**per_host):
 
 
 # A stand-in for a host's part of build-round.sh: it "builds" whatever --units
-# names (one file a unit), writes the build-HOST.files and .tsv the gather
-# takes, and makes its own SHA256SUMS, as the real part does.
+# names (one file a unit, and its commit file), writes the build-HOST.files and
+# .tsv the gather takes, and makes its own SHA256SUMS, as the real part does.
 FAKE_PART = r'''#!/usr/bin/env bash
 mode="" units="" dry=no
 while [[ $# -gt 1 ]]; do
@@ -156,8 +156,13 @@ for u in ${units//,/ }; do
     esac
     mkdir -p "$b/$d"
     echo "$n $d" > "$b/$d/$n"
+    case $n in
+      restic-bko) echo "$RESTIC_COMMIT (from src/restic)" ;;
+      *) printf '%s (local, unpushed, from src/rustic)\nrustic_core %s (local, unpushed, from src/rustic_core)\n' \
+             "$RUSTIC_COMMIT" "$RUSTIC_CORE_COMMIT" ;;
+    esac > "$b/$d/${n%-bko}-commit"
     printf '%s\t%s\t%s\tbuilt\t1\tx\ty\n' "$mode" "$n" "$d" >> "$b/build-$mode.tsv"
-    echo "$d/$n" >> "$b/build-$mode.files"
+    printf '%s\n' "$d/$n" "$d/${n%-bko}-commit" >> "$b/build-$mode.files"
 done
 sums
 '''
@@ -218,6 +223,10 @@ class World:
                     out[os.path.relpath(p, top)] = f.read()
         return out
 
+    def untouched(self, host):
+        """Nothing was written on HOST (an ssh that only asked it something leaves its home empty)."""
+        return not self.files(host, ".")
+
     def sums(self, host, rel, skip=("SHA256SUMS",)):
         """SHA256SUMS of HOST:REL, as build-round.sh's shasums makes it."""
         top = os.path.join(self.home(host), rel)
@@ -260,11 +269,14 @@ class World:
 
 
 def round_bin(w, host="chopin", rnd="r1", extra=None):
-    """A built round's bin on HOST, with its SHA256SUMS."""
+    """A built round's bin on HOST, with its commit files and SHA256SUMS."""
     b = f"backotter-work/round{rnd}/bin"
     w.put(host, f"{b}/linux/restic-bko", "restic-bko linux\n", 0o755)
-    w.put(host, f"{b}/linux/rustic-bko", "rustic-bko linux\n", 0o755)
-    w.put(host, f"{b}/freebsd/rustic-bko", "rustic-bko freebsd\n", 0o755)
+    w.put(host, f"{b}/linux/restic-commit", "a" * 40 + " (from src/restic)\n")
+    for d in ("linux", "freebsd"):
+        w.put(host, f"{b}/{d}/rustic-bko", f"rustic-bko {d}\n", 0o755)
+        w.put(host, f"{b}/{d}/rustic-commit", "b" * 40 + " (local, unpushed, from src/rustic)\n"
+              "rustic_core " + "c" * 40 + " (local, unpushed, from src/rustic_core)\n")
     w.put(host, f"{b}/restic-commit", "abc\n")
     w.put(host, f"{b}/build-chopin.files", "linux/restic-bko\nlinux/rustic-bko\nrestic-commit\n")
     w.put(host, f"{b}/build-chopin.tsv", "chopin\trestic-bko\tlinux\tbuilt\t1\tx\ty\n")
@@ -293,8 +305,8 @@ class BuildRoundDist(unittest.TestCase):
         self.assertEqual(r.returncode, 0, r.stdout + r.stderr)
         for h in ("cage", "copland"):
             self.assertEqual(self.w.files(h, b), self.w.files("chopin", b), h)
-            self.assertIn(f"{h}: {b} copied from chopin, 4 sums checked there", r.stdout)
-        self.assertFalse(os.path.exists(self.w.home("cinqcent")))   # a build host not named: untouched
+            self.assertIn(f"{h}: {b} copied from chopin, 7 sums checked there", r.stdout)
+        self.assertTrue(self.w.untouched("cinqcent"))   # a build host not named: only asked
         # host to host: rsync ran on chopin
         self.assertTrue(any(x.startswith("rsync on=chopin ") and "m@cage.local:" in x for x in self.w.log()))
 
@@ -316,7 +328,7 @@ class BuildRoundDist(unittest.TestCase):
         # table's first build host, which --dist-only takes by default);
         # bigfoot is an arm64 one; nothing is written
         self.assertEqual(named, ["cinqcent", "copland", "cage", "czerny", "choubox"])
-        self.assertFalse(os.path.exists(self.w.home("cage")))
+        self.assertTrue(self.w.untouched("cage"))
         r = self.br("--dist-only", "--dry-run", "--hosts", "cinqcent", "--dist-hosts", "all", "r1")
         named = [x.split()[1].rstrip(":") for x in r.stdout.splitlines() if "would copy" in x]
         self.assertEqual(named, ["chopin", "copland", "cage", "czerny", "choubox"])
@@ -327,7 +339,7 @@ class BuildRoundDist(unittest.TestCase):
         r = self.br("--dist-only", "--dist-hosts", "cage", "r1")
         self.assertEqual(r.returncode, 1, r.stdout + r.stderr)
         self.assertIn("FAILED: chopin:" + b + " has no SHA256SUMS that checks: copied to no host", r.stdout)
-        self.assertFalse(os.path.exists(self.w.home("cage")))
+        self.assertTrue(self.w.untouched("cage"))
 
     def test_a_host_that_is_down_fails_alone(self):
         b = round_bin(self.w)
@@ -351,7 +363,7 @@ class BuildRoundDist(unittest.TestCase):
         r = self.br("--dist-only", "--hosts", "cinqcent", "--dist-hosts", "cage", "r1")
         self.assertEqual(r.returncode, 0, r.stdout + r.stderr)
         self.assertEqual(self.w.files("cage", b), self.w.files("cinqcent", b))
-        self.assertFalse(os.path.exists(self.w.home("chopin")))
+        self.assertTrue(self.w.untouched("chopin"))
 
     def test_refusals(self):
         def no(args, msg):
@@ -411,7 +423,10 @@ class BuildRoundDist(unittest.TestCase):
         env = self.git_trees()
         r = self.br("--hosts", "chopin,cinqcent", "r2", env=env)
         self.assertEqual(r.returncode, 0, r.stdout + r.stderr)
-        self.assertEqual(sorted({x.split()[1] for x in self.w.log() if x.startswith("ssh ")}), ["chopin", "cinqcent"])
+        # the others are asked what they hold under the round's name, once, and that is all
+        others = [x for x in self.w.log() if x.startswith("ssh ") and x.split()[1] not in ("chopin", "cinqcent")]
+        self.assertEqual(sorted(others), [f"ssh {h} bash -s" for h in ("bigfoot", "cage", "choubox", "copland", "czerny")])
+        self.assertTrue(self.w.untouched("czerny"))
         self.assertNotIn("copland", r.stdout)
 
     # --- the collector (img-speed F20): by load, else the tie order; --collector; legacy ---
@@ -442,12 +457,11 @@ class BuildRoundDist(unittest.TestCase):
     def test_a_small_build_host_collects(self):
         env = self.git_trees()
         self.pick("cage")
+        self.w.flag("down-chopin")   # Chopin isn't needed for a round
         r = self.br("--hosts", "copland,cage", "r2", env=env)
         b, _ = self.gathered_to(r, "cage")
         self.assertIn("collector: cage (by load: pick-host)", r.stdout)
         self.assertEqual(self.w.files("copland", b), self.w.files("cage", b))
-        # Chopin isn't needed for a round
-        self.assertEqual(sorted({x.split()[1] for x in self.w.log() if x.startswith("ssh ")}), ["cage", "copland"])
 
     def test_no_pick_falls_back_to_the_tie_order(self):
         env = self.git_trees()
@@ -819,6 +833,8 @@ class SticRoundStep(unittest.TestCase):
         code = run.lifecycle(word, self.ctx, mac_root=mac, out=out.append, shared=shared)
         self.assertEqual(code, run.EXIT_REFUSED, out)
         self.assertTrue(any("isn't on cage: a ROUND must be on every host in use" in m for m in out), out)
+        # (what to run: a copy of chopin's; the round built again on cage would be the forks' HEADs')
+        self.assertTrue(any("stick/build-round.sh --dist-only --hosts chopin --dist-hosts cage rel6 " in m for m in out), out)
         self.assertFalse(os.path.isdir(os.path.join(mac, "runs")) and os.listdir(os.path.join(mac, "runs")), out)
 
 

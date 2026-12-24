@@ -68,8 +68,8 @@ pub const ERASE_CODES: &[&str] = &["held", "not_blank", "erase_required"];
 pub const BYSTANDER_CODES: &[&str] = &["bystander_touched", "target_bystander", "erase_bystander"];
 
 /// A system whose backup is its own tree only (KDE Linux, Tiny Hat, Puppy,
-/// EasyOS, Ubuntu Core, SteamOS) and an old disk that holds none of it: a
-/// restore would erase its new disk and leave it empty (holt-json.md,
+/// EasyOS, Ubuntu Core, ZimaOS, SteamOS) and an old disk that holds none of
+/// it: a restore would erase its new disk and leave it empty (holt-json.md,
 /// "Plan problems"; audit 2026-12-14 A6).  Its `disks` may be left out
 /// (`--leave-out-disk`), on an explicit yes: Disks asks once, and
 /// Review's problem offers it.

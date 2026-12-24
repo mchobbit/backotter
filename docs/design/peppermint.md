@@ -397,7 +397,8 @@ run there with this branch's bko-holt (594369c11a3a, built from the -wt copy),
   and GRUB weren't upgraded), and `var/log/bko-holt`. No mode change (the initrd
   stays 600), no `EFI/debian` or `EFI/peppermint`.
 - ht1 reports the boot state as "unknown init": its boot-state check doesn't
-  know Devuan's runit. Not a failure (the same on source and restore).
+  know Devuan's runit. Not a failure (the same on source and restore). (Since
+  2026-12-23 it has a runit branch: `runit`, and a line per service not up.)
 - Peak: RAM disk 8.3 GiB, memory 2.5 GiB anon, so ram-sizes.tsv's row would be
   D 10, M 4 (ceil(1.10 x 8.3 + 0.25)); for the main machine's registration.
 - **Run pep2 (Chopin, 2026-12-12): PASS**, the same guest copied from Cinqcent
@@ -498,11 +499,12 @@ python3 testvm/holttest1d/judge.py $K/dumps/src.json $K/dumps/dst.json
 **No judge rule for Peppermint.** What load does to the ESP is already
 allowed, narrowly enough:
 
-- `judge.py fs`: BOOT_STAGE's `^boot/efi[^/]*/EFI(/|$)` (grub-install
-  writes the ESPs' loaders) allows `EFI/BOOT/*`'s content, times and new
-  files, but not a missing file or a mode or owner change. So does
-  `^boot/grub2?(/|$)` for `/boot/grub`, including `device.map`, `grubenv`
-  and `x86_64-efi/core.efi`. The initrds, `var/lib/initramfs-tools` and
+- `judge.py fs`: `esp_stage` (grub-install writes the source's own loaders)
+  allows `EFI/BOOT`'s loaders, `BOOTX64.CSV` and `grub.cfg` new times, and
+  the restored packages' bytes, but not a missing file or a mode or owner
+  change. So do BOOT_STAGE's rules for `/boot/grub`'s `grub.cfg` and
+  modules and `x86_64-efi/core.efi`; `grubenv` may change its times only,
+  `device.map` nothing. The initrds, `var/lib/initramfs-tools` and
   `var/log/bko-holt` are covered as for every Debian-like guest.
   debian13-hostile, which is LUKS1 with `/boot` inside and a key file in
   the initramfs, passes under the same rules (cg2).
@@ -521,10 +523,9 @@ What to watch in the first run, none of it excused:
   in the restored system with its own `UMASK`; BOOT_STAGE doesn't excuse
   a mode.
 - `EFI/BOOT` must hold the same file names as the source's.
-- No `EFI/debian` or `EFI/peppermint` may appear, which would be a "new
-  file" outside `EFI/BOOT`. The EFI rule would excuse it, so check the
-  `boot stage` lines of `logs/fsjudge.txt` and `load.log`'s Peppermint
-  note.
+- No `EFI/debian` or `EFI/peppermint` may appear. judge.py calls it a DIFF
+  (script audit issue 12: its `esp_stage` excuses only the directories of
+  the source's own loaders, here `EFI/BOOT`).
 
 **What only the main machine can do** (an OS branch publishes and
 registers nothing):

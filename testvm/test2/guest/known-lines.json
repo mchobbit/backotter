@@ -1,17 +1,19 @@
 {
  "about": [
-  "Patterns only, reviewed by hand: lines GuestTest2's log sweep drops, as re.search over a normalized line (guest_judge.normalize: numbers are N, hex HEX, times TIME). all and host: every guest (host: below); the others by the spec's checks.pm. A pattern marked list: also drops the indented lines under the line it matches (package names, wrapped). A new pattern re-runs only those guests. Keep it package-manager chatter: a real error must never match. The accepted per-guest lines are never here: they live on the Mac (guest-baselines), since they can hold machine IDs and hostnames.",
+  "Patterns only, reviewed by hand: lines GuestTest2's log sweep drops, as re.search over a normalized line (guest_judge.normalize: numbers are N, hex HEX, times TIME). all and host: every guest (both: below); the others by the spec's checks.pm. A pattern marked list: also drops the indented lines under the line it matches (package names, wrapped). A new pattern re-runs only those guests. Keep it package-manager chatter: a real error must never match. The accepted per-guest lines are never here: they live on the Mac (guest-baselines), since they can hold machine IDs and hostnames.",
   "hbsd, ld-elf.so.1's Tainted line: at every boot, /etc/rc.d/ldconfig (FreeBSD 15's) asks the run-time linker for its default path with /libexec/ld-elf.so.1 -v, and HardenedBSD's rtld refuses to be run directly while hardening.harden_rtld is 1, its default (sysctl hardening.harden_rtld=0 makes the same command print 'Default lib path /lib:/usr/lib'; seen on hardenedbsd15 and hardenedbsd15-zfs, GuestTest2 t2v-20261118T0027-d7c8, before and after the update).  Harmless: the hints file then lacks /lib and /usr/lib, which rtld searches anyway as its built-in default",
-  "host, every guest's whatever its package manager: lines that say what host the guest was placed on (its CPU, the firmware QEMU gives it, its clocks), never what the guest or its update did.  One guest landing on a host it hadn't run on made them new, though the same line was accepted on other guests: in GuestTest2 passes 4-6 of 2026-11-18 (t2v-20261118T0617-4a11, -0942-226e, -1159-2749) the Ryzen 5600H hosts' (chopin, cinqcent) unstable-TSC and CPU-feature lines, amd_pstate's CPPC lines on every AMD host, choubox's Intel CPU in a BSD's boot banner, chronyd stepping a clock the host set.  And what a BSD loader's spinner leaves of its console output (normalize erases what a backspace does, but the loader's dual console writes each character twice, the spinner unevenly between them, as fast as the host loads): a line of spinner characters alone, and its doubled lines ('//bboooott//kkeerrnneell//zzffss..kkoo ssiizzee ...'), unless a doubled error word is in one.  Kept out on purpose: a kernel WARNING, BUG or oops and its trace, even one the host's CPU triggers (choubox's Intel ITS thunks give 'CPA detected W^X violation' with a WARNING in set_memory.c: it is classed per guest, or fixed), failed units, I/O and file system errors.  Each pattern is the whole line's form, anchored, so a real error in the same words never matches (test_guest_judge.HostLines)",
+  "host, every guest's whatever its package manager: lines that say what host the guest was placed on (its CPU, the firmware QEMU gives it, its clocks), never what the guest or its update did.  One guest landing on a host it hadn't run on made them new, though the same line was accepted on other guests: in GuestTest2 passes 4-6 of 2026-11-18 (t2v-20261118T0617-4a11, -0942-226e, -1159-2749) the Ryzen 5600H hosts' (chopin, cinqcent) unstable-TSC and CPU-feature lines, amd_pstate's CPPC lines on every AMD host, choubox's Intel CPU in a BSD's boot banner, chronyd stepping a clock the host set.  And what a BSD loader's spinner leaves of its console output (normalize erases what a backspace does, but the loader's dual console writes each character twice, the spinner unevenly between them, as fast as the host loads): a line of spinner characters alone, and its doubled lines ('//bboooott//kkeerrnneell//zzffss..kkoo ssiizzee ...'), unless a doubled error word is in one.  Kept out on purpose: a kernel WARNING, BUG or oops and its trace, even one the host's CPU triggers (choubox's Intel ITS thunks give 'CPA detected W^X violation' with a WARNING in set_memory.c: it is classed per guest, or fixed), failed units, I/O and file system errors.  Each pattern is the whole line's form, anchored, so a real error in the same words never matches (test_guest_judge.HostLines).  Since 2026-12-23 also: the clocksource watchdog giving up on another CPU of a busy host ('clocksource: Watchdog remote CPU 2 read timed out': it skips that check; a clocksource marked unstable for its skew stays judged), the ACPI features QEMU's chipset offers ('acpi PNP0A08:00: OS native features: SHPCHotplug+ ...'), KVM's list of what the host's CPU has ('SVM: Virtual VMLOAD VMSAVE supported' only on chopin and cinqcent, 'Virtual NMI enabled' only on the other four), the RTC trace's chance matches (below), parport_pc's one line, printed in pieces between which another CPU's line can land ('parport0: PC-style at 0x378', ', irq 7 [PCSPP,TRISTATE]', 'PCSPP,TRISTATE]'), and from the BSD loaders' doubled console its countdown ('[[EEnntteerr]]  bboooott  nnooww,, ...') and one letter left alone on a line.  A number alone is not every guest's: up to five digits are all N here, so a bare exit status or count that a script prints would go too.  '^N$' is only in the groups that print one, and there no bare number is judged: freebsd, ghostbsd, hbsd (the loader's last digit, cut off by a line feed between the console's two copies: 'ssiizzee==00xx1100000', then '0') and dnf-pclos (PCLinuxOS's boot scripts' lone 0, 1 and 3).  A letter N alone stays judged with it (test_known_recurring)",
   "tukit (aeon, microos): transactional-update runs zypper inside its snapshot, so zypper's patterns, and its scriptlets' and preloads' progress lines (GuestTest2 t2v-20261118T1159-2749: spec.json named #tukit before there was one, so these guests had only all's and host's)",
   "guix (guix15, guix15-bios): guix pull's and guix system reconfigure's chatter (substitute lookups, progress bars, download rates, /gnu/store paths, grafts, profile hooks, activation, Shepherd's service starts) from both guests' 2026-11-14 update.logs on Chopin.  And the serial console's early boot (GuestTest2 t2v-20261118T2038-21eb): the initrd's Guile (PID 1) has no /proc yet, so Boehm GC warns 'GC Warning: pthread_getattr_np or pthread_attr_getstack failed for main thread' and 'GC Warning: Could not open /proc/stat' and finds its stack by probing, a SIGSEGV it handles, which the kernel logs for PID 1 anyway ('init[1]: segfault at ... in guile[...]', its 'Code:' line with the probe's movzbl (%rax),%edi at <0f> b6 38, call e8), on the console and again from syslogd.  The 16550's 16-byte FIFO cuts the warnings into 16-byte pieces ('GC Warning: pthr', 'ead_getattr_np o', 'r pthread_attr_g', 'etstack failed f', 'or main thread'; 'GC Warning: Coul', 'd not open /proc', '/stat') and the kernel's lagging console output lands between them, so each boot glues other lines on ('GC Warning: pthr PM: Magic number: N:N:N', 'etstack failed f Code: ...'); syslogd's echo and the getty prompt get the next kernel line glued on too.  A glued-on kernel line is dropped only when it is the probe's segfault or has no error word (err, fail, warn, BUG, oops, panic, call trace, segfault, timed out, ...): any other segfault, and a Code: line without the probe's bytes, stay judged.  Download rates: store names have dots (libgit2-1.9.1-debug).  Kept out on purpose: Guile backtraces (In ..., N:N N (...)), 'guix system: warning:' and error lines.  /gnu/store paths as /@gnu/store too: guix15-bios's GRUB reads the store from the Btrfs @gnu subvolume, so its serial console's 'Command line: BOOT_IMAGE=/@gnu/store/<hash>-linux-libre-N.N.N/bzImage root=guixroot gnu.system=...' and 'Kernel command line: ...' have no /gnu/store, and the hash's letters (normalize leaves them) made both new at every kernel update (13 of its 14 runs since 2026-11-19 FAILed on them).  The guix guests run Shepherd, not systemd, so the sweep reads their serial.log (rows_guest.sweep_logs) and judges its lines by checks.pm's group, guix, as update.log's.  An error, failed or cannot word still keeps a store-path line, or a 'building ...' line, judged, but only as a word of its own: one joined to a neighbour by '-', '_', '.' or a letter or digit is part of a store item's or package's name (guix gc's '[N.N MiB] deleting' line for /gnu/store/<hash>-rust-quick-error-N.N.N.tar.gz.drv, guix15 t2v-20261124T0448-74bc), so 'error: build of ...', 'guix system: error: ...', '... failed', 'cannot build derivation ...' and 'Error: ...' stay judged and rust-quick-error, error-chain and the like don't.  And in-guest.sh's Guix hold (2026-11-24, head ahead of the substitute servers): its reconfigure --dry-run's lists as a dry run words them ('The following derivations would be built:', 'N.N MB would be downloaded:', the store paths under them), the one line naming the packages the servers have no build of yet ('in-guest: held back: the substitute servers have no build yet of head's guix-N.N.N-N.HEX ...: kept the previous pull (guix pull --roll-back), no reconfigure'), and the roll-back's 'switched from generation N to N'.  And its refresh of the UEFI guests' fallback GRUB (2026-12-04): 'in-guest: step: EFI/BOOT/BOOTX64.EFI is EFI/Guix/grubx64.efi again', when an update left the copy behind the installed binary.  truenas (truenas25, truenas25-mirror): empty until the first probe boot's journal shows the middleware's chatter",
-  "Retried downloads and per-boot chance matches whose values change every run, so a line accepted for one guest was new on its next run (GuestTest2 t2v-20261119T1434-e089).  pacman (the Arch family): curl's 'Operation too slow' on one file ('error: failed retrieving file 'breeze-6.8.3-1-x86_64.pkg.tar.zst' from geo.mirror.pkgbuild.com : Operation too slow. Less than 1 bytes/sec transferred the last 10 seconds', a .sig too; endeavouros-grub), which in-guest.sh's Linux.pacman fetched() greps for ('failed retrieving file') and retries up to 10 times ('a download failed: pacman again in 30 s (N of 10)'); a failure that persists still fails the update there.  Only the too-slow form: another curl error, and pacman's other error lines, stay judged.  zypper and tukit (tumbleweed, leap16; aeon, microos): a preload that one mirror answers with an HTTP error ('Preloading: diffutils-3.12-2.1.x86_64.rpm [Error: \"The requested URL returned error: 404\", trying next mirror.]'), which zypper itself takes from the next mirror, failing the transaction if none has it; and the repository refresh's progress line, which the gpg-key lines cut off after one to three dots ('Retrieving repository 'repo-oss (16.1)' metadata [..').  Kept out: 'end of response with N bytes missing' and any other preload error, and a refresh line with anything after its dots.  guix (guix15, guix15-bios): linux-libre's CONFIG_PM_TRACE_RTC reads the RTC at boot as a suspend trace ('PM:   Magic number: N:N:N', accepted per guest) and names whatever device or source line its hash matches by chance, a different one each boot: '<bus or driver> <device>: hash matches' (pci 0000:00:1f.3, pci 0000:00:03.0) and 'PM:   hash matches <file>:<line>' (drivers/base/power/main.c:1424), on the console or from syslogd; only the fixed 'hash matches' message, anchored",
+  "Retried downloads and per-boot chance matches whose values change every run, so a line accepted for one guest was new on its next run (GuestTest2 t2v-20261119T1434-e089).  pacman (the Arch family): curl's 'Operation too slow' on one file ('error: failed retrieving file 'breeze-6.8.3-1-x86_64.pkg.tar.zst' from geo.mirror.pkgbuild.com : Operation too slow. Less than 1 bytes/sec transferred the last 10 seconds', a .sig too; endeavouros-grub), which in-guest.sh's Linux.pacman fetched() greps for ('failed retrieving file') and retries up to 10 times ('a download failed: pacman again in 30 s (N of 10)'); a failure that persists still fails the update there.  Only the too-slow form: another curl error, and pacman's other error lines, stay judged.  zypper and tukit (tumbleweed, leap16; aeon, microos): a preload that one mirror answers with an HTTP error ('Preloading: diffutils-3.12-2.1.x86_64.rpm [Error: \"The requested URL returned error: 404\", trying next mirror.]'), which zypper itself takes from the next mirror, failing the transaction if none has it; and the repository refresh's progress line, which the gpg-key lines cut off after one to three dots ('Retrieving repository 'repo-oss (16.1)' metadata [..').  Kept out: 'end of response with N bytes missing' and any other preload error, and a refresh line with anything after its dots.  host (guix alone until 2026-12-23; Gentoo's and elementary's kernels do it too): a kernel with CONFIG_PM_TRACE_RTC reads the RTC at boot as a suspend trace ('PM:   Magic number: N:N:N', accepted per guest) and names whatever device or source line its hash matches by chance, a different one each boot: '<bus or driver> <device>: hash matches' (pci 0000:00:1f.3, scsi host3, or no bus: machinecheck) and 'PM:   hash matches <file>:<line>' (drivers/base/power/main.c:1424), on the console or from syslogd; only the fixed 'hash matches' message, anchored",
   "apt (every apt guest): in-guest.sh's Linux.apt runs apt-get update up to 60 times 15 s apart and prints a failed try as one line, 'in-guest: apt-get update failed (try N of 60): ' and that try's first E: line, or its first Err: line and the reason under it ('E: Failed to fetch https://archive.neon.kde.org/user/dists/noble/InRelease  502  Bad Gateway [IP: 1.2.3.4 443]'; neon24, a FREEZE run 2026-11-20, which passed on try 4).  The try that worked is printed alone, so the failed tries' own lines never reach the log; a failure that persists prints its last try whole and fails the update there, so its lines stay judged.  Only that summary line, anchored",
   "sysupdate (kdelinux, gnomeos51; kde-linux.md K4): Linux.sysupdate's own lines and updatectl's progress for a version (its redrawn lines come down to one of each state before they are printed: 'host@V: \\\\ Installing', 'host@V: \u2713 Done'; kdelinux, vm-update --try 2026-12-03).  A try that failed and is run again is in-guest.sh's one line.  A failed state (\u2717) and a last try's journal stay judged.",
   "in-guest.sh's other retry loops (2026-11-20), as apt-get update's above: each try's output goes to a file first (/run on Linux and Guix, /tmp on DragonFly, illumos and Redox), a try tried again is one line, the retry line it always printed with the first of the try's lines that made it a retry appended ('in-guest: a download failed: pacman again in 30 s (1 of 10): error: failed retrieving file ...'), and the try that worked, or the last that failed, is printed whole.  So a failed try's own lines never reach the log, and its one line is accepted for that loop's guests: apt (fetched()'s download and lock retries, elementary's flatpak update, the snap refresh after apt), pacman, rpm-ostree, xbps, guix (guix pull, guix system reconfigure), dragonfly (pkg, git ls-remote, the base system's shallow clone), portage (emerge --sync), snap (Ubuntu Core's refresh --list and --no-wait) and ips (pkg refresh --full, and pkg update that couldn't reach a publisher's repository: '(try N of 10)').  Redox's loop is the same but runs on no guest yet (the redox guest is a console probe), so redox has no pattern.  A failure that persists prints its last try whole and fails the update, so its lines stay judged.  Only each retry line's own words, anchored",
   "apk-tools 3 and dinit (chimera, chimera-uefi, chimera-zfs; GuestTest2 t2v-20261201T2057-a328, accepted by hand there first).  apk: apk-tools 3's upgrade first upgrades apk-tools itself in a transaction of its own, 'Preupgrading:', then says 'Continuing with the main upgrade transaction:'; and apk prints its scripts' and triggers' output with '* ' before each line, so grub-mkconfig's and update-initramfs's lines that apt, pacman and portage already have come as '* Generating grub configuration file ...', '* Found linux image: /boot/vmlinuz-lts' (alpine324's too), '* update-initramfs: Generating /boot/initrd.img-...'.  Only those, whole and anchored: initramfs-tools' 'I: The initramfs will attempt to resume from /dev/vda2' lines name the guest's swap and stay accepted per guest, as on the apt guests, and Chimera's own kernel hooks ('* Running kernel.d scripts...', '* Generating boot entries for chimera...') per guest too.  apk and pacman, dinit (chimera's three; artix-dinit, a pacman guest, whose baseline had them accepted one by one): dinit prints '[STOPPD] <service>' on the serial console for each service that stops, every service at each of vm-update's reboots and power-offs, one also after the getty prompt ('chimera login: [STOPPD] login.target').  The sweep takes a log's lines as a set, so it can't tell a service that stopped while booting from one stopped at shutdown; since each service stops at every shutdown, a line accepted per guest hid that just the same, and boot-state.sh's dinitctl list (B-lin) is what sees a service stopped or failed after boot.  Only [STOPPD] and one name: dinit's '[FAILED] <service>' (a start that failed), apk's 'ERROR:' and 'WARNING:' lines stay judged (test_known_apk_dinit)",
   "steamos (steamos3; steamos.md S5): Linux.steamos's own lines (one line for each check tried again), atomupd's one line naming the image and its 'Update completed' (its redrawn progress is cut before it is printed), and vm-update's seed check, from an update of slot A from B on a throwaway overlay and vm-update --try, both 2026-12-03.  The console or the mark added again (console=added, mark=added) and a failed update's lines stay judged",
-  "urpmi (mageia10): urpmi's media, download, install and removal lines, its restart after its own upgrade (8.136 to 8.137), its orphan list, grub2-common's %posttrans install.sh (plain grub2-install) and remove-old-kernels' table, all from M2's vm-update --try log (chopin-20261201T073341Z-1233ef2b; the hdlist line from its first-boot.txt).  Left judged on purpose: dracut[E]'s lines about the omitted systemd modules, /boot/gfxmenu doesn't exist, every rpm or urpmi error, a grub2-install error; remove-old-kernels' removal lines (no log has one yet); an N/N: line whose name is an error word of its own, or, with no hash run after it, a word with neither a hyphen nor a digit.  One gap: normalize cuts a line at 300 characters, so an install line that long matches by its length and whatever followed the cut, a failure's words too, is dropped with it (a shorter one's isn't); urpmi's own error lines after it stay judged"
+  "urpmi (mageia10): urpmi's media, download, install and removal lines, its restart after its own upgrade (8.136 to 8.137), its orphan list, grub2-common's %posttrans install.sh (plain grub2-install) and remove-old-kernels' table, all from M2's vm-update --try log (chopin-20261201T073341Z-1233ef2b; the hdlist line from its first-boot.txt).  Left judged on purpose: dracut[E]'s lines about the omitted systemd modules, /boot/gfxmenu doesn't exist, every rpm or urpmi error, a grub2-install error; remove-old-kernels' removal lines (no log has one yet); an N/N: line whose name is an error word of its own, or, with no hash run after it, a word with neither a hyphen nor a digit.  One gap: normalize cuts a line at 300 characters, so an install line that long matches by its length and whatever followed the cut, a failure's words too, is dropped with it (a shorter one's isn't); urpmi's own error lines after it stay judged",
+  "all (2026-12-23): what vm-update's last steps (the host-mount check, the merge gate, the trim, the fingerprint's copies) and every power-off print, whatever the guest is.  The gate, the trim and the copies run only in a real update, so baselines accepted from --try runs lack them (102 of 103) and each weekly update round had them new on nearly every guest: 58 of t2v-20261206T2237-d675's 63 guests and 59 of t2v-20261214T0810-a2f8's 71 were FAIL for new lines alone.  The gate letting the update merge ('merge gate: exit status 0', 'gate: merge').  Another status is N here too, but a gate that blocked the merge or failed can't be missed: the row is a FAIL whose merge-gate need (exit 10) or try need ('vm-update exit 1 in phase gate') is unmet, with the gate's status and reason in extra.merge, and the gate's own words ('gate: no merge: <why>', 'timed out after') stay.  The mount check's notes, the same in every run of a guest: its command ('host mount: .../testvm/vm-mount --ro <overlay> <dir>', the checkout's or a commit's t2/copy), 'host mount: vm-mount exit status 0' (another one fails the update, or is a host without OpenZFS, and that says so and stays) and a guest whose disks Linux can't mount ('host mount: passed by (Linux has no read-write BFS driver)').  What was mounted ('host mount: ok, 2 file system(s): ...'), what vm-mount left out and 'host mount: vm-umount exit status' stay.  The fingerprint's copy on the caches is best effort: a cache at another generation is passed by; one that couldn't be reached, and 'no fingerprint:', stay.  The trim's results (fstrim's, BusyBox's, trim.sh's '<pool>: trimmed', '<n> MiB of its free room zeroed', an encrypted volume left alone): 'not trimmed', 'bulkfree failed' and fstrim's own errors stay.  ssh's 'Connection to 127.0.0.1 closed by remote host.', when a guest goes down under the session that asked for it: one lost in the middle of a step is exit status 255, on which vm-update fails.  e2fsck's line for a clean file system, whose counts are N or HEX by their length; errors, a recovered journal and a forced check stay.  The kernel's last line, 'reboot: Restarting system' or 'reboot: Power down' ('Power off not available' stays) (test_known_recurring)",
+  "2026-12-23, the package managers' other lines, from the 384 GuestTest2 rows that were FAIL for new lines alone since 2026-12-05: progress and lists that came back as new because they name a package, a file or a size, or because several guests print the same line and each had to be read.  apt: dbus's postinst asking for the reboot vm-update makes anyway (22 guests on 2026-12-09); the services and sessions needrestart leaves alone; locale-gen's languages; cups's PPD files; a new kernel's symlinks, the initrd of a removed one, the names of the kernel hooks run; flatpak's and snapd's refreshed apps; in-guest.sh's kho=off step; and three lines already here as another version words them.  dnf: its totals and lists; '[MIRROR] <rpm>: Curl error ...', after which librepo takes that file from another mirror: '[FAILED] <rpm>: No more mirrors to try' and dnf5's '>>> Curl error' on a metalink stay.  dnf-pclos: the same OpenPGP line for several repositories, a download whose size isn't known yet (???%).  pacman: nothing to do, pacman-key's populate, optional dependencies (list:), grub-btrfs's snapshots, eos-rankmirrors leaving out a mirror that doesn't answer (list:); a failed download but the too-slow form (above) stays.  zypper and tukit: a preload that is [done], the summary's lists in the singular and by pattern, its sizes, removals, clean-ups, a script's line that its own output cut off after '[.', systemd-sysusers' calls, sysconfig files filled in, units enabled.  xbps, slackpkg (its wget's lines), portage, moss, eopkg, rpm-ostree, ips, hbsd's download, pkg's, freebsd-update's and pkgin's nothing to do: the same.  ips names a boot environment that it removes; no name ('removing the old boot environment ', then 'Unable to destroy .') was a bug and stays.  apk: Chimera's kernel hook pruning an old kernel and restarting early-modules.  nix: nix-collect-garbage's sum, the units reloaded, the old kernels taken out of /boot, and 'Done. The new configuration is ', whose path goes elsewhere, so the next command's first line follows on it.  guix: the bars of guix pull's git checkout, profile hooks, substitute look-ups; 'server is somewhat slow' (the download goes on; one that fails says so); 'shepherd[1]: Service <name> is not running.', which shepherd says at each power-off of a service already stopped, one that ran once or went with another; syslogd's MARK; and GRUB's 'no video mode activated', its theme's commands on a serial console, after which its menu comes.  alpinebsd and dragonfly: two writers on one console: s6-rc's info lines after a getty prompt or ifdown's words, and HAMMER2's 'reconnect to cluster: nc=1 focus=0' cut by mount_hammer2's line, whole in every boot's log and accepted there ('mount_hammer2: ... failed' alone stays judged).  slackpkg: dhcpcd's DUID too, made anew from the clock on each throwaway overlay.  Kept out on purpose: a unit that failed, a kernel WARNING, every other curl error, fstrim's 'not supported', dracut-install's 'Failed to find module', dbus-broker's and chronyd's complaints (test_known_recurring)"
  ],
  "all": [
   "^in-guest: (Linux|FreeBSD|NetBSD|OpenBSD|DragonFly|SunOS|Haiku|Redox) ",
@@ -21,7 +23,17 @@
   "^Reached target ",
   "^TIME boot: SSH_PORT=N ",
   "^TIME (merged on |image-state started on |vm-update( --\\S+)? on |merge rule: |hook \\S+: exit status N, sentinel )",
-  "^TIME journal: (systemd is PID N; this run's journal is from @(N|HEX) on|(N|HEX) lines in \\S+)$"
+  "^TIME journal: (systemd is PID N; this run's journal is from @(N|HEX) on|(N|HEX) lines in \\S+)$",
+  "^(TIME merge gate: exit status N|gate: merge)$",
+  "^TIME host mount: \\S*/testvm/vm-mount --ro( \\S+)+$",
+  "^TIME host mount: (vm-mount exit status N|passed by \\(Linux('s)? [^()]+\\))$",
+  "^TIME image-fingerprint\\.json written on cache\\(s\\) [\\w.-]+(, [\\w.-]+)*(; passed by [\\w.-]+ \\((no copy|at \\S+)\\)(, [\\w.-]+ \\((no copy|at \\S+)\\))*)?$",
+  "^/\\S*: N(\\.N)? ([KMGT]i)?B \\((N|HEX) bytes\\) trimmed on /dev/\\S+$",
+  "^/\\S*: (N|HEX) bytes trimmed$",
+  "^trim: (\\S+: trimmed|/\\S*: N MiB of its free room zeroed|/\\S*: on an encrypted volume \\(/dev/\\S+\\), not zeroed)$",
+  "^Connection to N\\.N\\.N\\.N closed by remote host\\.$",
+  "^(\\* )?(Checking [a-z ]+\\.\\.\\.)?\\S+: clean, (N|HEX)/(N|HEX) files, (N|HEX)/(N|HEX) blocks$",
+  "^(\\[ ?TN\\] )?reboot: (Restarting system|Power down)$"
  ],
  "host": [
   "^(TIME kernel: )?amd_pstate: (The CPPC feature is supported but currently disabled by the BIOS\\.|the _CPC object is not present in SBIOS or ACPI disabled)$",
@@ -48,9 +60,15 @@
   "^cpuN: (cpuid [Na-f.]+ [a-z]+=|msr [Na-f]+=|NKB Nb/line )",
   "^cpu_rng: [a-z/]+$",
   "^CPU N: vendor '(AMD|Intel)' model name '[^']+'$",
-  "^[-|/\\\\]+$",
-  "^(?!.*(eerrrroorr|EERRRROORR|ffaaiill|ccaann''tt|nnoott ffoouunndd|uunnaabbllee|mmiissssiinngg)).*(//bboooott//|//eettcc//|kkeerrnneell|ssiizzee==|ssiizzee NxxN|tteexxtt==|ddaattaa==|^aattaa==|LLooaaddiinngg |^Looaaddiinngg |AAuuttoobboooott )",
-  "^(\\S*J )?``` ` s` `\\.\\.\\.---\\.\\.\\.--\\.``` -/ \\+o "
+  "^([-|/\\\\]+|[A-MO-Za-z])$",
+  "^(?!.*(eerrrroorr|EERRRROORR|ffaaiill|ccaann''tt|nnoott ffoouunndd|uunnaabbllee|mmiissssiinngg)).*(//bboooott//|//eettcc//|kkeerrnneell|ssiizzee==|ssiizzee NxxN|tteexxtt==|ddaattaa==|^aattaa==|LLooaaddiinngg |^Looaaddiinngg |AAuuttoobboooott |bboooott nnooww,, )",
+  "^(\\S*J )?``` ` s` `\\.\\.\\.---\\.\\.\\.--\\.``` -/ \\+o ",
+  "^(TIME kernel: )?clocksource: Watchdog remote CPU N read timed out$",
+  "^(TIME kernel: )?acpi PNPNAN:N: OS native features:( \\w+[+-])+$",
+  "^(TIME (\\S+ )?(kernel|linux): )?([a-z][\\w-]* )?[\\w:.-]+: hash matches$",
+  "^(TIME (\\S+ )?(kernel|linux): )?PM: hash matches [\\w./-]+\\.[ch]:N$",
+  "^(TIME kernel: )?(kvm_amd|SVM): (kvm: )?(Nested (Virtualization|Paging) enabled|(Virtual (GIF|VMLOAD VMSAVE)|LBR virtualization|TSC scaling) supported|Virtual NMI enabled)$",
+  "^(TIME kernel: )?(parportN: PC-style at HEX|(, irq N \\[)?PCSPP,TRISTATE\\])$"
  ],
  "apt": [
   "^(Get|Hit|Ign):N ",
@@ -79,20 +97,38 @@
   "^Preconfiguring packages \\.\\.\\.$",
   "^Use 'apt autoremove' to remove (it|them)\\.$",
   "^Installing new version of config file \\S+(…|\\.\\.\\. ?)$",
-  "^De-configuring \\S+ \\([^)]*\\), to allow configuration of \\S+ \\([^)]*\\)(…|\\.\\.\\. ?)$",
+  "^De-configuring \\S+ \\([^)]*\\), to allow configuration of \\S+ \\([^)]*\\) ?(…|\\.\\.\\.)$",
   "^Replacing files in old package \\S+ \\([^)]*\\)(…|\\.\\.\\. ?)$",
-  "^Adding “diversion of \\S+ to \\S+ by \\S+”$",
+  "^Adding ['“]diversion of \\S+ to \\S+ by \\S+['”]$",
   "^update-initramfs: deferring update \\(trigger activated\\)$",
   "^(Running hooks in /etc/ca-certificates/update\\.d|Updating certificates in /etc/ssl/certs)\\.\\.\\.$",
   "^N added, N removed; done\\.$",
-  "^\\S+\\.(service|socket|target|mount|timer|path) is a disabled or a static unit not running, not starting it\\.$",
+  "^\\S+\\.(service|socket|target|mount|timer|path) is a disabled or a static unit( not running)?, not starting it\\.$",
   "^update-alternatives: using \\S+ to provide \\S+ \\(\\S+\\) in auto mode$",
   "^Created symlink '/etc/systemd/\\S+' → '\\S+'\\.$",
   "^Removed '/etc/systemd/\\S+'\\.$",
   "^in-guest: apt-get update failed \\(try N of N\\): ",
   "^in-guest: (a download failed|another apt holds apt's lock): apt-get again in N s \\(N of N\\): ",
   "^in-guest: flatpak update failed: again in N s \\(N of N\\): ",
-  "^in-guest: the snap store didn't answer: snap refresh again in N s \\(N of N\\): "
+  "^in-guest: the snap store didn't answer: snap refresh again in N s \\(N of N\\): ",
+  "^A reboot (is required to replace the|may be required to replace a) running dbus-daemon\\.$",
+  "^Please reboot the system when convenient\\.$",
+  "^Updating PPD files for cups \\.\\.\\.$",
+  "^systemctl restart( [\\w@\\\\.:-]+\\.(service|socket))+$",
+  "^root @ session #N: [\\w-]+\\[N(,N)*\\](, [\\w-]+\\[N(,N)*\\])*$",
+  "^Generating locales \\(this might take a while\\)\\.\\.\\.$",
+  "^[a-z]{2,3}(_[A-Z]{2})?([.@][\\w-]+)*\\.\\.\\. done$",
+  "^Generation complete\\.$",
+  "^I: /(vmlinuz|initrd\\.img)(\\.old)? is now a symlink to boot/(vmlinuz|initrd\\.img)-\\S+$",
+  "^update-initramfs: Deleting /boot/initrd\\.img-\\S+$",
+  "^/etc/kernel/(pre|post)(inst|rm)\\.d/[\\w-]+:$",
+  "^(Nothing to update\\.|Nothing unused to uninstall)$",
+  "^Updating (app|runtime)/[\\w.]+/xN_N/\\S+$",
+  "^Sourcing file `/etc/default/grub(\\.d/[\\w.-]+\\.cfg)?'$",
+  "^in-guest: step: kernel command line: kho=off \\(kexec handover's scratch area took most of RAM\\)$",
+  "^in-guest: step: snapd: refreshed( [a-zN-]+)+$",
+  "^system message bus already started; not starting\\.\\.$",
+  "^[a-zN][a-zN-]* (N|HEX)\\S* from .+ refreshed$"
  ],
  "dnf": [
   "^(Upgrading|Installing|Reinstalling|Downgrading|Cleanup|Verifying|Erasing|Obsoleting|Running scriptlet|Preparing) ?: .*N/N$",
@@ -103,9 +139,14 @@
   "^Package Arch Version Repo Size$",
   "^>>> (Running|Finished) \\S+ scriptlet: ",
   "^Total ",
-  "^Last metadata expiration"
+  "^Last metadata expiration",
+  "^After this operation, N(\\.N)? [KMG]?i?B (extra will be used|will be freed) \\(install N(\\.N)? [KMG]?i?B, remove N(\\.N)? [KMG]?i?B\\)\\.$",
+  "^(Upgrading|Installing|Reinstalling|Downgrading|Removing|Replacing): N packages?$",
+  "^[\\w.+-]+-(N:)?[\\w.~^+]+-[\\w.~^+]+\\.(xN_N|noarch|iN)$",
+  "^\\[MIRROR\\] \\S+\\.rpm: (Curl error \\(N\\)|Status code): .* for https?://\\S+ "
  ],
  "dnf-pclos": [
+  "^N$",
   "^Updating and loading repositories:$",
   "^Repositories loaded\\.$",
   "^Last metadata expiration check: ",
@@ -113,7 +154,7 @@
   "^(Upgrading|Installing|Installing dependencies|Reinstalling|Downgrading|Removing|Replacing|Transaction Summary|Running transaction|Complete!|Nothing to do\\.):?$",
   "^(Upgrading|Installing|Reinstalling|Downgrading|Removing|Replacing): N packages?$",
   "^(replacing )?\\S+ (xN_N|noarch|iN) \\S+ (xN_N|kdeN|mate|xfceN|<unknown>) N(\\.N)? ([KMG]iB|B)$",
-  "^(\\[ ?N/N\\] )?[^|]*N% \\| N(\\.N)? [KMG]?i?B/s \\| N(\\.N)? [KMG]?i?B \\| NmNs$",
+  "^(\\[ ?N/N\\] )?[^|]*(N|\\?\\?\\?)% \\| -?N(\\.N)? [KMG]?i?B/s \\| -?N(\\.N)? [KMG]?i?B \\| (NmNs|\\?)$",
   "^-+$",
   "^Total size of inbound packages is N(\\.N)? [KMG]?i?B\\. Need to download N(\\.N)? [KMG]?i?B\\.$",
   "^After this operation, N(\\.N)? [KMG]?i?B (extra will be used|will be freed) \\(install N(\\.N)? [KMG]?i?B, remove N(\\.N)? [KMG]?i?B\\)\\.$",
@@ -125,7 +166,7 @@
   "^>>> (make clean|cleaning kernel tree \\(make clean\\)|depmod)\\.\\.\\.\\(bad exit status: N\\)$",
   "^in-guest: step: GRUB's default entry is kernel \\S+'s$",
   "^in-guest: step: EFI/BOOT/BOOTXN\\.EFI is EFI/pclinuxos/grubxN\\.efi again$",
-  "^Warning: skipped OpenPGP checks for N packages? from repository: (xN_N|kdeN|mate|xfceN)$",
+  "^Warning: skipped OpenPGP checks for N packages? from repositor(y|ies): (xN_N|kdeN|mate|xfceN)(, (xN_N|kdeN|mate|xfceN))*$",
   "^Removed N files, N directories \\(total of N(\\.N)? [KMG]?i?B\\)\\. ZERO errors occurred\\.$"
  ],
  "rpm-ostree": [
@@ -137,7 +178,8 @@
   "list:^(Upgraded|Downgraded|Removed|Added):$",
   "^Run \"systemctl reboot\" to start a reboot$",
   "^No upgrade available\\.$",
-  "^in-guest: a download failed: rpm-ostree again in N s \\(N of N\\): "
+  "^in-guest: a download failed: rpm-ostree again in N s \\(N of N\\): ",
+  "^(Freed: N(\\.N)? [kMG]?B \\(pkgcache branches: N\\)|Pruned images: N \\(layers: N\\))$"
  ],
  "abroot": [
   "^INFO (Checking for system updates\\.\\.\\.|No update available\\.|Upgrade completed successfully\\.)$",
@@ -157,7 +199,7 @@
   "^\\( ?N/N\\) (upgrading|installing|checking|loading|reinstalling|removing|downgrading|synchronizing|arming|evaluating)",
   "^(upgrading|installing|reinstalling|removing|downgrading) \\S+\\.\\.\\.$",
   "^\\( ?N/N\\) [A-Z][^:]*\\.\\.\\.$",
-  "^[a-z-]+/\\S+ (N|HEX)\\S*( (N|HEX)\\S*)? -?N(\\.N)? [KMG]?i?B( N(\\.N)? [KMG]?i?B)?$",
+  "^[a-zN-]+/\\S+ (N|HEX|r(N|HEX))\\S*( (N|HEX|r(N|HEX))\\S*)? -?N(\\.N)? [KMG]?i?B( N(\\.N)? [KMG]?i?B)?$",
   "^Packages \\(N\\) ",
   "^Total (Download|Installed) Size",
   "^Net Upgrade Size",
@@ -175,23 +217,32 @@
   "^error: failed retrieving file '[^'/ ]+' from [A-Za-z0-9.-]+ : Operation too slow\\. Less than N bytes/sec transferred the last N seconds$",
   "^in-guest: a download failed: pacman again in N s \\(N of N\\): ",
   "^(\\S+ login: )?\\[STOPPD\\] \\S+$",
-  "^in-guest: step: pacman's downloads \\(N MiB\\) in a tmpfs at /run/bko-pkgcache: /\\S*'s file system has N MiB free$"
+  "^in-guest: step: pacman's downloads \\(N MiB\\) in a tmpfs at /run/bko-pkgcache: /\\S*'s file system has N MiB free$",
+  "^there is nothing to do$",
+  "^==> (Appending keys from [\\w-]+\\.gpg|Updating trust database)\\.\\.\\.$",
+  "^gpg: next trustdb check due at N-N-N$",
+  "list:^(New optional|Optional) dependencies for \\S+$",
+  "list:^==> Warning about https?://\\S+ \\(curl code N\\):$",
+  "^Found snapshot: TIME \\| \\S+ \\| [a-z]+ \\| .*\\|$"
  ],
  "zypper": [
   "^Retrieving: (?!.*[Ee]rror)",
   "^\\( ?N/N\\) Installing",
-  "list:^The following N packages? (is|are) going to be ",
+  "list:^The following (N )?(NEW )?(packages?|patterns?|products?) (is|are) going to be ",
   "^Checking for file conflicts",
   "^Loading repository data",
   "^Reading installed packages",
   "^Refreshing service",
   "^Preloading: \\S+\\.rpm \\[Error: \"The requested URL returned error: N\", trying next mirror\\.\\]$",
-  "^Retrieving repository '[^']+' metadata \\[\\.{0,3}$"
+  "^Retrieving repository '[^']+' metadata \\[\\.{0,3}$",
+  "^Preloading: \\S+ \\[done\\]$",
+  "^Updating /etc/sysconfig/[\\w.-]+ \\.\\.\\.$",
+  "^(-?N(\\.N)? ([KMG]i)?B )?\\| (- )?N(\\.N)? ([KMG]i)?B (required|released) by packages that will be (installed|removed)$"
  ],
  "tukit": [
   "^Retrieving: (?!.*[Ee]rror)",
   "^\\( ?N/N\\) Installing",
-  "list:^The following N packages? (is|are) going to be ",
+  "list:^The following (N )?(NEW )?(packages?|patterns?|products?) (is|are) going to be ",
   "^Checking for file conflicts",
   "^Loading repository data",
   "^Reading installed packages",
@@ -199,7 +250,22 @@
   "^\\( ?N/N\\) Executing (%?pre|%?post)\\w* script for: \\S+ \\[\\.*done\\]$",
   "^Preloading: \\S+ \\[done\\]$",
   "^Preloading: \\S+\\.rpm \\[Error: \"The requested URL returned error: N\", trying next mirror\\.\\]$",
-  "^Retrieving repository '[^']+' metadata \\[\\.{0,3}$"
+  "^Retrieving repository '[^']+' metadata \\[\\.{0,3}$",
+  "^\\( ?N/N\\) Cleaning up: \\S+ \\[\\.*done\\]$",
+  "^\\( ?N/N\\) Executing \\S+ script for: \\S+ \\[\\.*$",
+  "^Updating /etc/sysconfig/[\\w.-]+ \\.\\.\\.$",
+  "^Created symlink '/etc/systemd/\\S+' -> '\\S+'\\.$",
+  "^N packages? to (upgrade|downgrade|reinstall)(, N (new|to (remove|downgrade|reinstall)))*\\.$",
+  "^(-?N(\\.N)? ([KMG]i)?B )?\\| (- )?N(\\.N)? ([KMG]i)?B (required|released) by packages that will be (installed|removed)$",
+  "^\\( ?N/N\\) Removing: \\S+ \\[\\.*done\\]$",
+  "^/usr/bin/systemd-sysusers --replace=/usr/lib/sysusers\\.d/\\S+\\.conf -$"
+ ],
+ "slackpkg": [
+  "^DUID (TIME|[0-9a-fN]{1,2})(:(TIME|[0-9a-fN]{1,2}))+$",
+  "^--TIME-- https://\\S+$",
+  "^Saving to: '/(/var/cache/packages|tmp/slackpkg\\.XXXXXX)/\\S+'$",
+  "^NK [ .]*N% ",
+  "^TIME \\(N(\\.N)? [KMG]?B/s\\) - '/(/var/cache/packages|tmp/slackpkg\\.XXXXXX)/\\S+' saved \\[(N|HEX)/(N|HEX)\\]$"
  ],
  "snap": [
   "^in-guest: the snap store didn't answer: snap refresh --(list|no-wait) again in N s \\(N of N\\): "
@@ -227,7 +293,16 @@
   "^N downloaded, ",
   "^\\S+(\\.xbps(\\.sigN?)?|-repodata): (\\[N[KMG]?B N%\\]|N[KMG]?B \\[avg rate: )",
   "^\\S+: (verifying RSA signature|collecting files|unpacking|configuring|updated successfully)(\\.\\.\\.| \\.\\.\\.|\\.)$",
-  "^in-guest: a download failed: xbps-install again in N s \\(N of N\\): "
+  "^in-guest: a download failed: xbps-install again in N s \\(N of N\\): ",
+  "^\\S+: updating to \\S+ \\.\\.\\.$",
+  "^\\S+: installed successfully\\.$",
+  "^\\S+: removed obsolete entry: \\./\\S+$",
+  "^Running (pre|post)-(install|remove) kernel hook: N-[\\w-]+\\.\\.\\.$",
+  "^\\S+ \\(\\S+_N -> \\S+_N\\)$",
+  "^Removed \\S+\\.xbps from cachedir \\(obsolete\\)$",
+  "^N packages? will be (downloaded|installed|updated|removed):$",
+  "^(Size to download|Size required on disk|Size freed on disk|Space available on disk): N(\\.N)?[KMGT]?B$",
+  "^[\\w.+-]+-(N|HEX)[\\w.+~]*_N$"
  ],
  "portage": [
   "^>>> (Emerging( binary)?|Installing|Completed) \\(N of N\\) \\S+::\\S+$",
@@ -268,10 +343,12 @@
   "^(Warning: os-prober will not be executed to detect other bootable partitions\\.|Systems on them will not be added to the GRUB boot configuration\\.|Check GRUB_DISABLE_OS_PROBER documentation entry\\.)$",
   "^Warning: os-prober is not installed; EFI BootNext entries will not be filtered against detected OSes, so non-OS entries \\(e\\.g\\. firmware updaters\\) may appear in the menu\\.$",
   "^!!! The following binary packages have been ignored due to non matching USE:$",
-  "^=[a-z0-9]+(-[a-z0-9]+)*/\\S+( -?[a-zN0-9_+-]+)*$",
+  "^=[a-z0-9]+(-[a-z0-9]+)*/\\S+( -?(X|[a-zN0-9_+-]+))*$",
   "^(NOTE: The --binpkg-respect-use=n option will prevent emerge|from ignoring these binary packages if possible\\.|Using --binpkg-respect-use=y will silence this warning\\.)$",
   "^in-guest: emerge --sync failed: again in N s \\(N of N\\): ",
-  "^in-guest: held back, no build for this guest on the binhost yet:( [a-z0-9]+(-[a-z0-9]+)*/\\S+)+$"
+  "^in-guest: held back, no build for this guest on the binhost yet:( [a-z0-9]+(-[a-z0-9]+)*/\\S+)+$",
+  "^\\* [a-zN]+(-[a-zN]+)*/[\\w+.-]+ for (?!.*\\b(fail|error))[\\w -]+$",
+  "^\\* (Found (kernel source directory|sources for kernel version):|Checking for suitable kernel configuration options ?\\.\\.\\.|N\\.N\\.N\\S*-gentoo\\S*)$"
  ],
  "apk": [
   "^\\( ?N/N\\) (Upgrading|Installing|Purging|Replacing|Downgrading)",
@@ -283,12 +360,15 @@
   "^\\* Found (linux image|initrd image): /boot/\\S+$",
   "^\\* (Warning: os-prober will not be executed to detect other bootable partitions\\.|Systems on them will not be added to the GRUB boot configuration\\.|Check GRUB_DISABLE_OS_PROBER documentation entry\\.)$",
   "^\\* update-initramfs: Generating /boot/\\S+$",
-  "^(\\S+ login: )?\\[STOPPD\\] \\S+$"
+  "^(\\S+ login: )?\\[STOPPD\\] \\S+$",
+  "^\\* Pruning obsolete kernel: \\S+\\.\\.\\.$",
+  "^\\* Restarting early-modules\\.\\.\\.$",
+  "^\\* Service 'early-modules' (started|stopped)\\.$"
  ],
  "moss": [
   "^(Fetched|Downloading|Unpacking) ",
   "^Installed \\S+$",
-  "^\\S+ N\\S* -> N\\S*$"
+  "^\\S+ (N|HEX)\\S* -> (N|HEX)\\S*$"
  ],
  "eopkg": [
   "^Updating repositor(ies|y: \\S+)$",
@@ -314,7 +394,8 @@
   "^Removing package \\S+$",
   "^Cleaning (package cache|source archive cache|temporary directory) /\\S+\\.\\.\\.$",
   "^Removing cache file /var/cache/eopkg/\\S+\\.\\.\\.$",
-  "^Created symlink '/etc/systemd/\\S+' → '\\S+'\\.$"
+  "^Created symlink '/etc/systemd/\\S+' → '\\S+'\\.$",
+  "^Extracting the files of \\S+ \\(N%\\)(Upgraded|Installed) \\S+$"
  ],
  "urpmi": [
   "^medium \"[^\"]+\" is up-to-date$",
@@ -338,7 +419,11 @@
  ],
  "nix": [
   "^(?!.*(?<![\\w.-])([Ee]rror|[Ff]ailed|[Cc]annot)(?![\\w-]|\\.\\w)).*/nix/store/",
-  "^(?!.*(?<![\\w.-])([Ee]rror|[Ff]ailed|[Cc]annot)(?![\\w-]|\\.\\w))(building|copying|unpacking|evaluating|activating|restarting|these N )"
+  "^(?!.*(?<![\\w.-])([Ee]rror|[Ff]ailed|[Cc]annot)(?![\\w-]|\\.\\w))(building|copying|unpacking|evaluating|activating|restarting|these N )",
+  "^Done\\. The new configuration is (removing profile version N|finding garbage collector roots\\.\\.\\.)$",
+  "^N store paths deleted, N(\\.N)? [KMGT]iB freed$",
+  "^reloading the following units: ",
+  "^removing obsolete file /boot/kernels/[\\w.-]+$"
  ],
  "guix": [
   "^(?!.*(?<![\\w.-])([Ee]rror|[Ff]ailed|[Cc]annot)(?![\\w-]|\\.\\w)).*/@?gnu/store/",
@@ -373,14 +458,23 @@
   "^(TIME \\S+ (linux|kernel): )?init\\[N\\]: segfault at \\S+ ip HEX sp HEX error N in guile\\[[^\\]]*\\]( likely on CPU N \\(core N, socket N\\))?( ?(?!.*(?i:\\b(err|fail|warn|bug\\b|oops|panic|call trace|rip:|segfault|kill|out of memory|oom\\b|denied|corrupt|timed? out|timeout|unable|cannot|can't|not found|invalid|refused|abort|taint|lockup|stall|hung\\b|fatal|critical|unexpected)))\\S.*)?$",
   "^(TIME \\S+ (linux|kernel): )?Code: (<?[0-9a-fN]{1,2}>? )*<Nf> bN N eN( <?[0-9a-fN]{1,2}>?)*( ?(?!.*(?i:\\b(err|fail|warn|bug\\b|oops|panic|call trace|rip:|segfault|kill|out of memory|oom\\b|denied|corrupt|timed? out|timeout|unable|cannot|can't|not found|invalid|refused|abort|taint|lockup|stall|hung\\b|fatal|critical|unexpected)))\\S.*)?$",
   "^guix[\\w-]* login: ?(?!.*(?i:\\b(err|fail|warn|bug\\b|oops|panic|call trace|rip:|segfault|kill|out of memory|oom\\b|denied|corrupt|timed? out|timeout|unable|cannot|can't|not found|invalid|refused|abort|taint|lockup|stall|hung\\b|fatal|critical|unexpected)))\\S.*$",
-  "^(TIME \\S+ (linux|kernel): )?[a-z][\\w-]* [\\w:.-]+: hash matches$",
-  "^(TIME \\S+ (linux|kernel): )?PM: hash matches [\\w./-]+\\.[ch]:N$",
   "^in-guest: a download failed: guix (pull|system) again in N s \\(N of N\\): ",
   "^in-guest: held back: the substitute servers have no build yet of head's [A-Za-z0-9+._-]+( [A-Za-z0-9+._-]+)*: kept the previous pull \\(guix pull --roll-back\\), no reconfigure$",
   "^(guix pull: )?switched from generation N to N$",
-  "^in-guest: step: EFI/BOOT/BOOTXN\\.EFI is EFI/Guix/grubxN\\.efi again$"
+  "^in-guest: step: EFI/BOOT/BOOTXN\\.EFI is EFI/Guix/grubxN\\.efi again$",
+  "^error: (video/video\\.c:grub_video_get_info:N:)?no video mode activated(\\.|GNU GRUB version N\\.N)$",
+  "^(N(\\.N)?% )?(updating files|resolving deltas|counting objects|compressing objects|indexing objects|receiving objects) N% ▕[█▏▎▍▌▋▊▉ ]*▏$",
+  "^note: currently hard linking saves N(\\.N)? [KMGT]iB$",
+  "^nothing to be done$",
+  "^substitute: looking up a substitute for '[^' ]+'\\.\\.\\.$",
+  "^(N(\\.N)?% )?▕[█▏▎▍▌▋▊▉ ]*▏building profile with N packages?\\.\\.\\.$",
+  "^running profile hook of type '[a-z-]+'\\.\\.\\.$",
+  "^guix substitute: warning: while fetching https://\\S+: server is somewhat slow$",
+  "^shepherd\\[N\\]: Service [\\w-]+ is not running\\.$",
+  "^TIME \\S+ -- MARK --$"
  ],
  "freebsd": [
+  "^N$",
   "^\\[ ?N/N\\] (Upgrading|Installing|Reinstalling|Deleting|Deinstalling|Extracting) ",
   "^\\[ ?N/N\\] Fetching \\S+(: \\.* ?done)?$",
   "^Updating .* repository catalogue",
@@ -389,31 +483,43 @@
   "list:^(New|Installed) packages to be [A-Z]+:$",
   "list:^The following package files will be deleted:$",
   "^/\\S+$",
-  "^Fetching N (metadata )?(patches|files)[.N]*( done\\.)?$"
+  "^Fetching N (metadata )?(patches|files)[.N]*( done\\.)?$",
+  "^(Your packages are up to date|Nothing to do)\\.$",
+  "^(Checking for upgrades|Processing candidates) \\((N|HEX) candidates\\): \\.* ?done$",
+  "^No updates (are available to install|needed to update system to N\\.N-RELEASE(-pN)?)\\.$"
  ],
  "ghostbsd": [
+  "^N$",
   "^\\[ ?N/N\\] (Upgrading|Installing|Reinstalling|Deleting|Deinstalling|Extracting) ",
   "^\\[ ?N/N\\] Fetching \\S+(: \\.* ?done)?$",
   "^Updating .* repository catalogue",
   "^Fetching \\S+: (\\.* ?done|N% )",
   "^Number of packages to be ",
   "list:^(New|Installed) packages to be [A-Z]+:$",
-  "list:^The following package files will be deleted:$"
+  "list:^The following package files will be deleted:$",
+  "^(Your packages are up to date|Nothing to do)\\.$",
+  "^Deleting files: \\.* ?done$"
  ],
  "hbsd": [
+  "^N$",
   "^\\[hbsd-update\\] ",
-  "^ld-elf\\.so\\.N: Tainted process refusing to run binary /libexec/ld-elf\\.so\\.N$"
+  "^ld-elf\\.so\\.N: Tainted process refusing to run binary /libexec/ld-elf\\.so\\.N$",
+  "^/tmp/tmp\\.XXXXXX/update\\.tar N(\\.N)? [kMG]?B N(\\.N)? [kMG]?Bps (Nh)?(Nm)?Ns$"
  ],
  "netbsd": [
   "^(installing|removing|upgrading) \\S+",
   "^pkg_summary",
-  "^Removed obsolete file "
+  "^Removed obsolete file ",
+  "^database for https?://\\S+ is up-to-date$",
+  "^in-guest: the netbsd-N daily is the one installed: no sysupgrade$"
  ],
  "alpinebsd": [
   "^\\( ?N/N\\) (Upgrading|Installing|Purging|Replacing|Downgrading)",
   "^fetch ",
   "^OK: N(\\.N)? ",
-  "^Executing "
+  "^Executing ",
+  "^(\\S+ login: |login: |ifdown: )?(interface \\w+ not configured)?sN-rc: info: service [\\w@.-]+(: (starting|stopping)| successfully (started|stopped))$",
+  "^interface \\w+ not configured$"
  ],
  "openbsd": [
   "^(quirks|Update candidates)",
@@ -431,11 +537,21 @@
   "^in-guest: base system: make \\S+( \\S+)* \\(TIME\\)$",
   "^in-guest: a download failed: pkg (update|upgrade|install) again in N s \\(N of N\\): ",
   "^in-guest: git ls-remote \\S+ failed: again in N s \\(N of N\\): ",
-  "^in-guest: the shallow clone of \\S+ failed: again in N s \\(N of N\\): "
+  "^in-guest: the shallow clone of \\S+ failed: again in N s \\(N of N\\): ",
+  "^(Your packages are up to date|Nothing to do)\\.$",
+  "^(Checking for upgrades|Processing candidates) \\((N|HEX) candidates\\): \\.* ?done$",
+  "^in-guest: base system: current, DragonFly_RELEASE_N_N at HEX$",
+  "^((((r?e?c?o?n?n?e?c?t? )?t?o )?c?l?u?s?t?e?r?: )?(n?c?=)?N )?focus=N$|^(((f?o)?c)?u)?s=N$",
+  "^re?c?o?n?n?e?c?t? ?t?o? ?c?l?u?s?t?e?r?:? ?n?c?=?N? ?f?o?c?u?s?=?N?mount_hammerN: cluster_connect\\(/dev/\\w+@ROOT\\) failed$"
  ],
  "ips": [
   "^(Packages to update|Create boot environment|Create backup boot environment|DOWNLOAD|PHASE|Planning|Downloading|Executing)",
-  "^in-guest: pkg (refresh --full failed|refresh --full couldn't reach a publisher's repository|update couldn't reach a publisher's repository) \\(try N of N\\): "
+  "^in-guest: pkg (refresh --full failed|refresh --full couldn't reach a publisher's repository|update couldn't reach a publisher's repository) \\(try N of N\\): ",
+  "list:^(openindiana\\.org|omnios|extra\\.omnios)$",
+  "^Download: N/N items N\\.N/N\\.N[KMG]?B N% complete( \\(N(\\.N)?[kMG]?/s\\))?$",
+  "^Download: Completed N(\\.N)? [KMG]?B in N(\\.N)? seconds( \\(N(\\.N)?[kMG]?/s\\))?$",
+  "^in-guest: removing the old boot environment \\S+$",
+  "^Destroyed successfully$"
  ],
  "haiku": [
   "^(Refreshing repository|Validating checksum|Downloading|Fetching|Skipping)",

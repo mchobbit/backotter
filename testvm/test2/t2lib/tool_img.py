@@ -9,8 +9,9 @@ image it was pinned from, plus release_same on Linux); restic-bko, rustic-bko an
 bko-holt, the binaries images/PLATFORM/bko-bin.sha256 records; bins-stale, only when
 they no longer can be had: a line for each, "NAME: " and where it was looked for, what was
 there, what the image records and what brings them in line.  bko-rescue (from rescue-bin/)
-is pinned when it can be had and never makes the pin stale: it is optional until
-docs/design/rescue-tui.md's RT13, and no test runs it from the pin.  Nothing under
+is pinned when it can be had and never makes the pin stale, though every image has one: no
+test runs it from the pin (HoltTest2's +rescue cells drive rescue-bin's, a +rescue run by
+hand the image's own, whose sha256 its manifest has from the pin).  Nothing under
 images/, bko-bin/, holt-bin/ or rescue-bin/ is written.
 
 Prints one JSON object {PLATFORM: result}:
@@ -18,6 +19,8 @@ Prints one JSON object {PLATFORM: result}:
     sha256, how ("current", "link" or "reflink"), source, bins, stale [names],
     stale_why {name: its bins-stale line}
     release_same (Linux): {same: true|false|null, why}
+    pair (the others, built since 2026-12-23): {release_sha256, test_sha256, differs}, the
+              provenance's: img-one.sh found the release image and this one to be one build
 Exit 0 once every platform has a result; 2 on bad usage.
 """
 
@@ -334,6 +337,10 @@ def pin_one(plat, images, work, host_root, mounts=None, link=None, copy=None, xo
                     rs = release_same(idir, test, xorriso)
                 source["release_same"] = rs
                 res["release_same"] = rs
+            else:
+                pair = (read_json(os.path.join(idir, "provenance.json")) or {}).get("pair") or {}
+                if pair.get("test_sha256") == sha:
+                    res["pair"] = {k: pair.get(k) for k in ("release_sha256", "test_sha256", "differs")}
             write_atomic(sj, json.dumps(source, indent=1, sort_keys=True) + "\n")
             want = recorded_bins(idir)
             stale_f = os.path.join(pdir, STALE_FILE)

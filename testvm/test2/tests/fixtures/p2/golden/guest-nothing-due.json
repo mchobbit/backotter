@@ -4,7 +4,7 @@
    "cell": "guest:aeon",
    "differ": [],
    "est": {
-    "gb": 0.0,
+    "gb": 0.5,
     "gm": 1.0,
     "src": "history:1",
     "wall_s": 100
@@ -34,7 +34,7 @@
    "cell": "guest:aerynos",
    "differ": [],
    "est": {
-    "gb": 0.0,
+    "gb": 0.5,
     "gm": 1.0,
     "src": "history:1",
     "wall_s": 100
@@ -64,7 +64,7 @@
    "cell": "guest:alpine324",
    "differ": [],
    "est": {
-    "gb": 0.0,
+    "gb": 0.5,
     "gm": 1.0,
     "src": "history:1",
     "wall_s": 100
@@ -94,7 +94,7 @@
    "cell": "guest:alpine324-luks",
    "differ": [],
    "est": {
-    "gb": 0.0,
+    "gb": 0.5,
     "gm": 1.0,
     "src": "history:1",
     "wall_s": 100
@@ -124,7 +124,7 @@
    "cell": "guest:alpine324-lvm",
    "differ": [],
    "est": {
-    "gb": 0.0,
+    "gb": 0.5,
     "gm": 1.0,
     "src": "history:1",
     "wall_s": 100
@@ -154,7 +154,7 @@
    "cell": "guest:alpine324-uefi",
    "differ": [],
    "est": {
-    "gb": 0.0,
+    "gb": 0.5,
     "gm": 1.0,
     "src": "history:1",
     "wall_s": 100
@@ -184,7 +184,7 @@
    "cell": "guest:alpine325",
    "differ": [],
    "est": {
-    "gb": 0.0,
+    "gb": 0.5,
     "gm": 1.0,
     "src": "history:1",
     "wall_s": 100
@@ -214,7 +214,7 @@
    "cell": "guest:alpinebsd",
    "differ": [],
    "est": {
-    "gb": 0.0,
+    "gb": 0.5,
     "gm": 1.0,
     "src": "history:1",
     "wall_s": 100
@@ -244,7 +244,7 @@
    "cell": "guest:anduinos2",
    "differ": [],
    "est": {
-    "gb": 0.0,
+    "gb": 0.5,
     "gm": 1.0,
     "src": "history:1",
     "wall_s": 100
@@ -274,7 +274,7 @@
    "cell": "guest:arch",
    "differ": [],
    "est": {
-    "gb": 0.0,
+    "gb": 0.5,
     "gm": 1.0,
     "src": "history:1",
     "wall_s": 100
@@ -304,7 +304,7 @@
    "cell": "guest:artix-dinit",
    "differ": [],
    "est": {
-    "gb": 0.0,
+    "gb": 0.5,
     "gm": 1.0,
     "src": "history:1",
     "wall_s": 100
@@ -334,7 +334,7 @@
    "cell": "guest:artix-s6",
    "differ": [],
    "est": {
-    "gb": 0.0,
+    "gb": 0.5,
     "gm": 1.0,
     "src": "history:1",
     "wall_s": 100
@@ -364,7 +364,7 @@
    "cell": "guest:biglinux",
    "differ": [],
    "est": {
-    "gb": 0.0,
+    "gb": 0.5,
     "gm": 1.0,
     "src": "history:1",
     "wall_s": 100
@@ -394,7 +394,7 @@
    "cell": "guest:cachyos",
    "differ": [],
    "est": {
-    "gb": 0.0,
+    "gb": 0.5,
     "gm": 1.0,
     "src": "history:1",
     "wall_s": 100
@@ -424,7 +424,7 @@
    "cell": "guest:cachyos-zfs",
    "differ": [],
    "est": {
-    "gb": 0.0,
+    "gb": 0.5,
     "gm": 1.0,
     "src": "history:1",
     "wall_s": 100
@@ -454,7 +454,7 @@
    "cell": "guest:chimera",
    "differ": [],
    "est": {
-    "gb": 0.0,
+    "gb": 0.5,
     "gm": 1.0,
     "src": "history:1",
     "wall_s": 100
@@ -484,7 +484,7 @@
    "cell": "guest:chimera-uefi",
    "differ": [],
    "est": {
-    "gb": 0.0,
+    "gb": 0.5,
     "gm": 1.0,
     "src": "history:1",
     "wall_s": 100
@@ -514,7 +514,7 @@
    "cell": "guest:chimera-zfs",
    "differ": [],
    "est": {
-    "gb": 0.0,
+    "gb": 0.5,
     "gm": 1.0,
     "src": "history:1",
     "wall_s": 100
@@ -544,7 +544,7 @@
    "cell": "guest:debian12",
    "differ": [],
    "est": {
-    "gb": 0.0,
+    "gb": 0.5,
     "gm": 1.0,
     "src": "history:1",
     "wall_s": 100
@@ -574,7 +574,7 @@
    "cell": "guest:debian13",
    "differ": [],
    "est": {
-    "gb": 0.0,
+    "gb": 0.5,
     "gm": 1.0,
     "src": "history:1",
     "wall_s": 100
@@ -604,7 +604,7 @@
    "cell": "guest:debian13-stack",
    "differ": [],
    "est": {
-    "gb": 0.0,
+    "gb": 0.5,
     "gm": 1.0,
     "src": "history:1",
     "wall_s": 100
@@ -634,7 +634,7 @@
    "cell": "guest:debian13-zfs",
    "differ": [],
    "est": {
-    "gb": 0.0,
+    "gb": 0.5,
     "gm": 1.0,
     "src": "history:1",
     "wall_s": 100
@@ -664,7 +664,7 @@
    "cell": "guest:debian14",
    "differ": [],
    "est": {
-    "gb": 0.0,
+    "gb": 0.5,
     "gm": 1.0,
     "src": "history:1",
     "wall_s": 100
@@ -694,7 +694,7 @@
    "cell": "guest:devuan6",
    "differ": [],
    "est": {
-    "gb": 0.0,
+    "gb": 0.5,
     "gm": 1.0,
     "src": "history:1",
     "wall_s": 100
@@ -724,7 +724,7 @@
    "cell": "guest:dragonfly6",
    "differ": [],
    "est": {
-    "gb": 0.0,
+    "gb": 0.5,
     "gm": 1.0,
     "src": "history:1",
     "wall_s": 100
@@ -754,7 +754,7 @@
    "cell": "guest:elementary8",
    "differ": [],
    "est": {
-    "gb": 0.0,
+    "gb": 0.5,
     "gm": 1.0,
     "src": "history:1",
     "wall_s": 100
@@ -784,7 +784,7 @@
    "cell": "guest:elementary8-luks",
    "differ": [],
    "est": {
-    "gb": 0.0,
+    "gb": 0.5,
     "gm": 1.0,
     "src": "history:1",
     "wall_s": 100
@@ -814,7 +814,7 @@
    "cell": "guest:endeavouros",
    "differ": [],
    "est": {
-    "gb": 0.0,
+    "gb": 0.5,
     "gm": 1.0,
     "src": "history:1",
     "wall_s": 100
@@ -844,7 +844,7 @@
    "cell": "guest:endeavouros-grub",
    "differ": [],
    "est": {
-    "gb": 0.0,
+    "gb": 0.5,
     "gm": 1.0,
     "src": "history:1",
     "wall_s": 100
@@ -874,7 +874,7 @@
    "cell": "guest:fedora44",
    "differ": [],
    "est": {
-    "gb": 0.0,
+    "gb": 0.5,
     "gm": 1.0,
     "src": "history:1",
     "wall_s": 100
@@ -904,7 +904,7 @@
    "cell": "guest:fedora44-raid",
    "differ": [],
    "est": {
-    "gb": 0.0,
+    "gb": 0.5,
     "gm": 1.0,
     "src": "history:1",
     "wall_s": 100
@@ -934,7 +934,7 @@
    "cell": "guest:fedora44-uefi",
    "differ": [],
    "est": {
-    "gb": 0.0,
+    "gb": 0.5,
     "gm": 1.0,
     "src": "history:1",
     "wall_s": 100
@@ -964,7 +964,7 @@
    "cell": "guest:freebsd14",
    "differ": [],
    "est": {
-    "gb": 0.0,
+    "gb": 0.5,
     "gm": 1.0,
     "src": "history:1",
     "wall_s": 100
@@ -994,7 +994,7 @@
    "cell": "guest:freebsd15",
    "differ": [],
    "est": {
-    "gb": 0.0,
+    "gb": 0.5,
     "gm": 1.0,
     "src": "history:1",
     "wall_s": 100
@@ -1024,7 +1024,7 @@
    "cell": "guest:freebsd15-geli",
    "differ": [],
    "est": {
-    "gb": 0.0,
+    "gb": 0.5,
     "gm": 1.0,
     "src": "history:1",
     "wall_s": 100
@@ -1054,7 +1054,7 @@
    "cell": "guest:freebsd15-geli-bios",
    "differ": [],
    "est": {
-    "gb": 0.0,
+    "gb": 0.5,
     "gm": 1.0,
     "src": "history:1",
     "wall_s": 100
@@ -1084,7 +1084,7 @@
    "cell": "guest:freebsd15-geli-ufs",
    "differ": [],
    "est": {
-    "gb": 0.0,
+    "gb": 0.5,
     "gm": 1.0,
     "src": "history:1",
     "wall_s": 100
@@ -1114,7 +1114,7 @@
    "cell": "guest:freebsd15-mirror",
    "differ": [],
    "est": {
-    "gb": 0.0,
+    "gb": 0.5,
     "gm": 1.0,
     "src": "history:1",
     "wall_s": 100
@@ -1144,7 +1144,7 @@
    "cell": "guest:freebsd15-ufs",
    "differ": [],
    "est": {
-    "gb": 0.0,
+    "gb": 0.5,
     "gm": 1.0,
     "src": "history:1",
     "wall_s": 100
@@ -1174,7 +1174,7 @@
    "cell": "guest:garuda",
    "differ": [],
    "est": {
-    "gb": 0.0,
+    "gb": 0.5,
     "gm": 1.0,
     "src": "history:1",
     "wall_s": 100
@@ -1204,7 +1204,7 @@
    "cell": "guest:gentoo",
    "differ": [],
    "est": {
-    "gb": 0.0,
+    "gb": 0.5,
     "gm": 1.0,
     "src": "history:1",
     "wall_s": 100
@@ -1234,7 +1234,7 @@
    "cell": "guest:gentoo-btrfs",
    "differ": [],
    "est": {
-    "gb": 0.0,
+    "gb": 0.5,
     "gm": 1.0,
     "src": "history:1",
     "wall_s": 100
@@ -1264,7 +1264,7 @@
    "cell": "guest:gentoo-luks",
    "differ": [],
    "est": {
-    "gb": 0.0,
+    "gb": 0.5,
     "gm": 1.0,
     "src": "history:1",
     "wall_s": 100
@@ -1294,7 +1294,7 @@
    "cell": "guest:gentoo-sdboot",
    "differ": [],
    "est": {
-    "gb": 0.0,
+    "gb": 0.5,
     "gm": 1.0,
     "src": "history:1",
     "wall_s": 100
@@ -1324,7 +1324,7 @@
    "cell": "guest:gentoo-systemd",
    "differ": [],
    "est": {
-    "gb": 0.0,
+    "gb": 0.5,
     "gm": 1.0,
     "src": "history:1",
     "wall_s": 100
@@ -1354,7 +1354,7 @@
    "cell": "guest:gentoo-ugrd",
    "differ": [],
    "est": {
-    "gb": 0.0,
+    "gb": 0.5,
     "gm": 1.0,
     "src": "history:1",
     "wall_s": 100
@@ -1384,7 +1384,7 @@
    "cell": "guest:gentoo-uki",
    "differ": [],
    "est": {
-    "gb": 0.0,
+    "gb": 0.5,
     "gm": 1.0,
     "src": "history:1",
     "wall_s": 100
@@ -1414,7 +1414,7 @@
    "cell": "guest:ghostbsd26",
    "differ": [],
    "est": {
-    "gb": 0.0,
+    "gb": 0.5,
     "gm": 1.0,
     "src": "history:1",
     "wall_s": 100
@@ -1444,7 +1444,7 @@
    "cell": "guest:ghostbsd26-zfs",
    "differ": [],
    "est": {
-    "gb": 0.0,
+    "gb": 0.5,
     "gm": 1.0,
     "src": "history:1",
     "wall_s": 100
@@ -1474,7 +1474,7 @@
    "cell": "guest:guix15",
    "differ": [],
    "est": {
-    "gb": 0.0,
+    "gb": 0.5,
     "gm": 1.0,
     "src": "history:1",
     "wall_s": 100
@@ -1504,7 +1504,7 @@
    "cell": "guest:guix15-bios",
    "differ": [],
    "est": {
-    "gb": 0.0,
+    "gb": 0.5,
     "gm": 1.0,
     "src": "history:1",
     "wall_s": 100
@@ -1534,7 +1534,7 @@
    "cell": "guest:guix15-luks",
    "differ": [],
    "est": {
-    "gb": 0.0,
+    "gb": 0.5,
     "gm": 1.0,
     "src": "history:1",
     "wall_s": 100
@@ -1564,7 +1564,7 @@
    "cell": "guest:guix15-lvm",
    "differ": [],
    "est": {
-    "gb": 0.0,
+    "gb": 0.5,
     "gm": 1.0,
     "src": "history:1",
     "wall_s": 100
@@ -1594,7 +1594,7 @@
    "cell": "guest:guix15-zfs",
    "differ": [],
    "est": {
-    "gb": 0.0,
+    "gb": 0.5,
     "gm": 1.0,
     "src": "history:1",
     "wall_s": 100
@@ -1624,7 +1624,7 @@
    "cell": "guest:haiku6",
    "differ": [],
    "est": {
-    "gb": 0.0,
+    "gb": 0.5,
     "gm": 1.0,
     "src": "history:1",
     "wall_s": 100
@@ -1654,7 +1654,7 @@
    "cell": "guest:hardenedbsd15",
    "differ": [],
    "est": {
-    "gb": 0.0,
+    "gb": 0.5,
     "gm": 1.0,
     "src": "history:1",
     "wall_s": 100
@@ -1684,7 +1684,7 @@
    "cell": "guest:hardenedbsd15-zfs",
    "differ": [],
    "est": {
-    "gb": 0.0,
+    "gb": 0.5,
     "gm": 1.0,
     "src": "history:1",
     "wall_s": 100
@@ -1714,7 +1714,7 @@
    "cell": "guest:kali",
    "differ": [],
    "est": {
-    "gb": 0.0,
+    "gb": 0.5,
     "gm": 1.0,
     "src": "history:1",
     "wall_s": 100
@@ -1744,7 +1744,7 @@
    "cell": "guest:kdelinux",
    "differ": [],
    "est": {
-    "gb": 0.0,
+    "gb": 0.5,
     "gm": 1.0,
     "src": "history:1",
     "wall_s": 100
@@ -1774,7 +1774,7 @@
    "cell": "guest:kinoite44",
    "differ": [],
    "est": {
-    "gb": 0.0,
+    "gb": 0.5,
     "gm": 1.0,
     "src": "history:1",
     "wall_s": 100
@@ -1804,7 +1804,7 @@
    "cell": "guest:kubuntu2604",
    "differ": [],
    "est": {
-    "gb": 0.0,
+    "gb": 0.5,
     "gm": 1.0,
     "src": "history:1",
     "wall_s": 100
@@ -1834,7 +1834,7 @@
    "cell": "guest:leap16",
    "differ": [],
    "est": {
-    "gb": 0.0,
+    "gb": 0.5,
     "gm": 1.0,
     "src": "history:1",
     "wall_s": 100
@@ -1864,7 +1864,7 @@
    "cell": "guest:lubuntu2604",
    "differ": [],
    "est": {
-    "gb": 0.0,
+    "gb": 0.5,
     "gm": 1.0,
     "src": "history:1",
     "wall_s": 100
@@ -1894,7 +1894,7 @@
    "cell": "guest:mageia10",
    "differ": [],
    "est": {
-    "gb": 0.0,
+    "gb": 0.5,
     "gm": 1.0,
     "src": "history:1",
     "wall_s": 100
@@ -1924,7 +1924,7 @@
    "cell": "guest:manjaro",
    "differ": [],
    "est": {
-    "gb": 0.0,
+    "gb": 0.5,
     "gm": 1.0,
     "src": "history:1",
     "wall_s": 100
@@ -1954,7 +1954,7 @@
    "cell": "guest:microos",
    "differ": [],
    "est": {
-    "gb": 0.0,
+    "gb": 0.5,
     "gm": 1.0,
     "src": "history:1",
     "wall_s": 100
@@ -1984,7 +1984,7 @@
    "cell": "guest:mint22",
    "differ": [],
    "est": {
-    "gb": 0.0,
+    "gb": 0.5,
     "gm": 1.0,
     "src": "history:1",
     "wall_s": 100
@@ -2014,7 +2014,7 @@
    "cell": "guest:mx25",
    "differ": [],
    "est": {
-    "gb": 0.0,
+    "gb": 0.5,
     "gm": 1.0,
     "src": "history:1",
     "wall_s": 100
@@ -2044,7 +2044,7 @@
    "cell": "guest:neon24",
    "differ": [],
    "est": {
-    "gb": 0.0,
+    "gb": 0.5,
     "gm": 1.0,
     "src": "history:1",
     "wall_s": 100
@@ -2074,7 +2074,7 @@
    "cell": "guest:netbsd11",
    "differ": [],
    "est": {
-    "gb": 0.0,
+    "gb": 0.5,
     "gm": 1.0,
     "src": "history:1",
     "wall_s": 100
@@ -2104,7 +2104,7 @@
    "cell": "guest:nixos2605",
    "differ": [],
    "est": {
-    "gb": 0.0,
+    "gb": 0.5,
     "gm": 1.0,
     "src": "history:1",
     "wall_s": 100
@@ -2134,7 +2134,7 @@
    "cell": "guest:oi2610",
    "differ": [],
    "est": {
-    "gb": 0.0,
+    "gb": 0.5,
     "gm": 1.0,
     "src": "history:1",
     "wall_s": 100
@@ -2164,7 +2164,7 @@
    "cell": "guest:oi2610-bios",
    "differ": [],
    "est": {
-    "gb": 0.0,
+    "gb": 0.5,
     "gm": 1.0,
     "src": "history:1",
     "wall_s": 100
@@ -2194,7 +2194,7 @@
    "cell": "guest:omarchy",
    "differ": [],
    "est": {
-    "gb": 0.0,
+    "gb": 0.5,
     "gm": 1.0,
     "src": "history:1",
     "wall_s": 100
@@ -2224,7 +2224,7 @@
    "cell": "guest:omnios60",
    "differ": [],
    "est": {
-    "gb": 0.0,
+    "gb": 0.5,
     "gm": 1.0,
     "src": "history:1",
     "wall_s": 100
@@ -2254,7 +2254,7 @@
    "cell": "guest:omnios60-mirror",
    "differ": [],
    "est": {
-    "gb": 0.0,
+    "gb": 0.5,
     "gm": 1.0,
     "src": "history:1",
     "wall_s": 100
@@ -2284,7 +2284,7 @@
    "cell": "guest:openbsd8",
    "differ": [],
    "est": {
-    "gb": 0.0,
+    "gb": 0.5,
     "gm": 1.0,
     "src": "history:1",
     "wall_s": 100
@@ -2314,7 +2314,7 @@
    "cell": "guest:openbsd8-crypt",
    "differ": [],
    "est": {
-    "gb": 0.0,
+    "gb": 0.5,
     "gm": 1.0,
     "src": "history:1",
     "wall_s": 100
@@ -2344,7 +2344,7 @@
    "cell": "guest:pclinuxos",
    "differ": [],
    "est": {
-    "gb": 0.0,
+    "gb": 0.5,
     "gm": 1.0,
     "src": "history:1",
     "wall_s": 100
@@ -2374,7 +2374,7 @@
    "cell": "guest:pclinuxos-bios",
    "differ": [],
    "est": {
-    "gb": 0.0,
+    "gb": 0.5,
     "gm": 1.0,
     "src": "history:1",
     "wall_s": 100
@@ -2404,7 +2404,7 @@
    "cell": "guest:pearos2611",
    "differ": [],
    "est": {
-    "gb": 0.0,
+    "gb": 0.5,
     "gm": 1.0,
     "src": "history:1",
     "wall_s": 100
@@ -2434,7 +2434,7 @@
    "cell": "guest:peppermint",
    "differ": [],
    "est": {
-    "gb": 0.0,
+    "gb": 0.5,
     "gm": 1.0,
     "src": "history:1",
     "wall_s": 100
@@ -2464,7 +2464,7 @@
    "cell": "guest:pikaos4",
    "differ": [],
    "est": {
-    "gb": 0.0,
+    "gb": 0.5,
     "gm": 1.0,
     "src": "history:1",
     "wall_s": 100
@@ -2494,7 +2494,7 @@
    "cell": "guest:pikaos4-luks",
    "differ": [],
    "est": {
-    "gb": 0.0,
+    "gb": 0.5,
     "gm": 1.0,
     "src": "history:1",
     "wall_s": 100
@@ -2524,7 +2524,7 @@
    "cell": "guest:pop24",
    "differ": [],
    "est": {
-    "gb": 0.0,
+    "gb": 0.5,
     "gm": 1.0,
     "src": "history:1",
     "wall_s": 100
@@ -2554,7 +2554,7 @@
    "cell": "guest:proxmox9",
    "differ": [],
    "est": {
-    "gb": 0.0,
+    "gb": 0.5,
     "gm": 1.0,
     "src": "history:1",
     "wall_s": 100
@@ -2584,7 +2584,7 @@
    "cell": "guest:proxmox9-mirror",
    "differ": [],
    "est": {
-    "gb": 0.0,
+    "gb": 0.5,
     "gm": 1.0,
     "src": "history:1",
     "wall_s": 100
@@ -2614,7 +2614,7 @@
    "cell": "guest:qubes43",
    "differ": [],
    "est": {
-    "gb": 0.0,
+    "gb": 0.5,
     "gm": 1.0,
     "src": "history:1",
     "wall_s": 100
@@ -2644,7 +2644,7 @@
    "cell": "guest:redox",
    "differ": [],
    "est": {
-    "gb": 0.0,
+    "gb": 0.5,
     "gm": 1.0,
     "src": "history:1",
     "wall_s": 100
@@ -2674,7 +2674,7 @@
    "cell": "guest:rocky10",
    "differ": [],
    "est": {
-    "gb": 0.0,
+    "gb": 0.5,
     "gm": 1.0,
     "src": "history:1",
     "wall_s": 100
@@ -2704,7 +2704,7 @@
    "cell": "guest:rocky10-lvm",
    "differ": [],
    "est": {
-    "gb": 0.0,
+    "gb": 0.5,
     "gm": 1.0,
     "src": "history:1",
     "wall_s": 100
@@ -2734,7 +2734,7 @@
    "cell": "guest:rocky10-raid5",
    "differ": [],
    "est": {
-    "gb": 0.0,
+    "gb": 0.5,
     "gm": 1.0,
     "src": "history:1",
     "wall_s": 100
@@ -2764,7 +2764,7 @@
    "cell": "guest:rocky10-thinlvm",
    "differ": [],
    "est": {
-    "gb": 0.0,
+    "gb": 0.5,
     "gm": 1.0,
     "src": "history:1",
     "wall_s": 100
@@ -2794,7 +2794,7 @@
    "cell": "guest:sculpt2610",
    "differ": [],
    "est": {
-    "gb": 0.0,
+    "gb": 0.5,
     "gm": 1.0,
     "src": "history:1",
     "wall_s": 100
@@ -2824,7 +2824,7 @@
    "cell": "guest:slackware15",
    "differ": [],
    "est": {
-    "gb": 0.0,
+    "gb": 0.5,
     "gm": 1.0,
     "src": "history:1",
     "wall_s": 100
@@ -2854,7 +2854,7 @@
    "cell": "guest:slackware15-uefi",
    "differ": [],
    "est": {
-    "gb": 0.0,
+    "gb": 0.5,
     "gm": 1.0,
     "src": "history:1",
     "wall_s": 100
@@ -2884,7 +2884,7 @@
    "cell": "guest:solus49",
    "differ": [],
    "est": {
-    "gb": 0.0,
+    "gb": 0.5,
     "gm": 1.0,
     "src": "history:1",
     "wall_s": 100
@@ -2914,7 +2914,7 @@
    "cell": "guest:sparky",
    "differ": [],
    "est": {
-    "gb": 0.0,
+    "gb": 0.5,
     "gm": 1.0,
     "src": "history:1",
     "wall_s": 100
@@ -2944,7 +2944,7 @@
    "cell": "guest:steamos3",
    "differ": [],
    "est": {
-    "gb": 0.0,
+    "gb": 0.5,
     "gm": 1.0,
     "src": "history:1",
     "wall_s": 100
@@ -2974,7 +2974,7 @@
    "cell": "guest:tinyhat64",
    "differ": [],
    "est": {
-    "gb": 0.0,
+    "gb": 0.5,
     "gm": 1.0,
     "src": "history:1",
     "wall_s": 100
@@ -3004,7 +3004,7 @@
    "cell": "guest:truenas25",
    "differ": [],
    "est": {
-    "gb": 0.0,
+    "gb": 0.5,
     "gm": 1.0,
     "src": "history:1",
     "wall_s": 100
@@ -3034,7 +3034,7 @@
    "cell": "guest:truenas25-mirror",
    "differ": [],
    "est": {
-    "gb": 0.0,
+    "gb": 0.5,
     "gm": 1.0,
     "src": "history:1",
     "wall_s": 100
@@ -3064,7 +3064,7 @@
    "cell": "guest:tumbleweed",
    "differ": [],
    "est": {
-    "gb": 0.0,
+    "gb": 0.5,
     "gm": 1.0,
     "src": "history:1",
     "wall_s": 100
@@ -3094,7 +3094,7 @@
    "cell": "guest:tuxedo",
    "differ": [],
    "est": {
-    "gb": 0.0,
+    "gb": 0.5,
     "gm": 1.0,
     "src": "history:1",
     "wall_s": 100
@@ -3124,7 +3124,7 @@
    "cell": "guest:ubuntu24",
    "differ": [],
    "est": {
-    "gb": 0.0,
+    "gb": 0.5,
     "gm": 1.0,
     "src": "history:1",
     "wall_s": 100
@@ -3154,7 +3154,7 @@
    "cell": "guest:ubuntu24-luks",
    "differ": [],
    "est": {
-    "gb": 0.0,
+    "gb": 0.5,
     "gm": 1.0,
     "src": "history:1",
     "wall_s": 100
@@ -3184,7 +3184,7 @@
    "cell": "guest:ubuntu24-uefi",
    "differ": [],
    "est": {
-    "gb": 0.0,
+    "gb": 0.5,
     "gm": 1.0,
     "src": "history:1",
     "wall_s": 100
@@ -3214,7 +3214,7 @@
    "cell": "guest:ubuntu26-luks",
    "differ": [],
    "est": {
-    "gb": 0.0,
+    "gb": 0.5,
     "gm": 1.0,
     "src": "history:1",
     "wall_s": 100
@@ -3244,7 +3244,7 @@
    "cell": "guest:ubuntu26-raid",
    "differ": [],
    "est": {
-    "gb": 0.0,
+    "gb": 0.5,
     "gm": 1.0,
     "src": "history:1",
     "wall_s": 100
@@ -3274,7 +3274,7 @@
    "cell": "guest:ubuntu26-uefi",
    "differ": [],
    "est": {
-    "gb": 0.0,
+    "gb": 0.5,
     "gm": 1.0,
     "src": "history:1",
     "wall_s": 100
@@ -3304,7 +3304,7 @@
    "cell": "guest:ubuntu26-zfs",
    "differ": [],
    "est": {
-    "gb": 0.0,
+    "gb": 0.5,
     "gm": 1.0,
     "src": "history:1",
     "wall_s": 100
@@ -3334,7 +3334,7 @@
    "cell": "guest:ubuntu26-zfsmirror",
    "differ": [],
    "est": {
-    "gb": 0.0,
+    "gb": 0.5,
     "gm": 1.0,
     "src": "history:1",
     "wall_s": 100
@@ -3364,7 +3364,7 @@
    "cell": "guest:uc24",
    "differ": [],
    "est": {
-    "gb": 0.0,
+    "gb": 0.5,
     "gm": 1.0,
     "src": "history:1",
     "wall_s": 100
@@ -3394,7 +3394,7 @@
    "cell": "guest:ultramarine45",
    "differ": [],
    "est": {
-    "gb": 0.0,
+    "gb": 0.5,
     "gm": 1.0,
     "src": "history:1",
     "wall_s": 100
@@ -3424,7 +3424,7 @@
    "cell": "guest:vanilla3",
    "differ": [],
    "est": {
-    "gb": 0.0,
+    "gb": 0.5,
     "gm": 1.0,
     "src": "history:1",
     "wall_s": 100
@@ -3454,7 +3454,7 @@
    "cell": "guest:void-musl",
    "differ": [],
    "est": {
-    "gb": 0.0,
+    "gb": 0.5,
     "gm": 1.0,
     "src": "history:1",
     "wall_s": 100
@@ -3484,7 +3484,7 @@
    "cell": "guest:void-zbm",
    "differ": [],
    "est": {
-    "gb": 0.0,
+    "gb": 0.5,
     "gm": 1.0,
     "src": "history:1",
     "wall_s": 100
@@ -3514,7 +3514,7 @@
    "cell": "guest:void-zbm-enc",
    "differ": [],
    "est": {
-    "gb": 0.0,
+    "gb": 0.5,
     "gm": 1.0,
     "src": "history:1",
     "wall_s": 100
@@ -3544,7 +3544,7 @@
    "cell": "guest:zorin18",
    "differ": [],
    "est": {
-    "gb": 0.0,
+    "gb": 0.5,
     "gm": 1.0,
     "src": "history:1",
     "wall_s": 100
@@ -3580,6 +3580,7 @@
    "chopin": "2026-11-08T05:00:00Z",
    "cinqcent": "2026-11-08T05:00:00Z"
   },
+  "fresh": "fresh: 0 of 119 guests have no PASS by a run of their own in 14 days; the oldest is guest:aeon's, 1 days ago",
   "ledger_rows": 119,
   "pulled": {
    "chopin": null,
@@ -3625,6 +3626,7 @@
   "plan": true,
   "prefixes": [],
   "release": false,
+  "rest": false,
   "round": null,
   "stale": false,
   "sweep": false,

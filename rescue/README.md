@@ -136,7 +136,9 @@ cd ~/backotter-work && HOLT_CRATE=rescue HOLT_SRC=TREE \
 ```
 
 The binary lands in `/bkoscratch/rescue-build/bin/PLATFORM/bko-rescue`, the
-header test's output beside it (`bko-rescue.abi.txt`) and in
+digest of its sources beside it (`bko-rescue.code`, which
+`stick/img-refresh-rescue.sh` holds to its COMMIT's), the header test's output
+too (`bko-rescue.abi.txt`) and in
 `/bkoscratch/rescue-build/build-PLATFORM/abi.log`; exit 3 means built but the
 header test failed.  With no `cc` on PATH (omnios58), check.sh takes `gcc`,
 `clang` or `/opt/gcc-*/bin/gcc`; `HOLT_ABI_CC` names one.  Then

@@ -3943,6 +3943,38 @@ fn one_that_isnt_put_back_is_said_to_have_its_files_elsewhere() {
     }
 }
 
+/// Where fstab has only another at the place of the boot stage's where one was
+/// hidden, that is mounted there, and the hidden one where it was read, with its
+/// own files.
+#[test]
+fn one_hidden_where_the_boot_stage_has_another_comes_back_where_it_was_read() {
+    let t = two_disks();
+    data_disk(&t, "sdm", (8, 192), &mbr_disk(&ext4(0x55, "third")));
+    let away = old_at("/", "/mnt/old");
+    let new = fstab_line(0x44, "/boot/x");
+    for (fstab, over, shown) in [
+        (
+            new.clone(),
+            "24 23 0:55 / /boot/x rw - tmpfs tmpfs rw",
+            vec!["sds1 /boot/x", "sdr1 /mnt/old"],
+        ),
+        (
+            fstab_line(0x55, "/boot") + &new,
+            "24 22 8:193 / /boot rw - ext4 /dev/sdm1 rw",
+            vec!["sdt1 /boot", "sds1 /boot/x", "sdr1 /mnt/old"],
+        ),
+    ] {
+        let mounts = format!("23 22 8:161 / /boot/x rw - ext4 /dev/sdk1 rw\n{over}\n{away}");
+        let v = hidden_dump(&t, &fstab, &mounts, &[]);
+        let b = planned(&v);
+        assert_eq!(places(&b)[1..], shown, "{mounts}{:#?}", b.notes);
+        assert!(left_out(&b).is_empty(), "{mounts}{:?}", left_out(&b));
+        let hand = "the ext4 on sdk1 was mounted at /mnt/old when backed up, though fstab has no line for it: mounted there for the restore, so that its files go back on it;";
+        let of_it: Vec<&String> = b.notes.iter().filter(|n| n.contains("sdk1")).collect();
+        assert!(of_it.len() == 1 && of_it[0].starts_with(hand), "{of_it:#?}");
+    }
+}
+
 /// A dump from before bko-holt recorded what hides such a one tells it by the
 /// order of its mounts, and by what each has for the size of its filesystem and
 /// the space used on it: of a hidden one those are of what was seen there.
@@ -4102,15 +4134,14 @@ impl Stack {
 
 /// Whatever three disks and a memory filesystem hide of each other at three
 /// places, and whatever fstab has there: a disk that was read at one place comes
-/// back there, whole, where another hid it at a second one; and no disk loses
-/// its files without a warning.  What the notes say of where the backup has
-/// them is so.
+/// back there, whole, where another hid it at a second one, unless the boot
+/// stage needs either as fstab has it; and no disk loses its files without a
+/// warning.  What the notes say of where the backup has them is so.
 #[test]
 fn no_disk_is_lost_in_silence_whatever_hides_which() {
     let t = two_disks();
     data_disk(&t, "sdm", (8, 192), &mbr_disk(&ext4(0x55, "third")));
     let disks = [('k', 0x33), ('l', 0x44), ('m', 0x55)];
-    let at = ["/srv", "/srv/data", "/mnt/x"];
     let mut state = 1u64;
     let mut any = |n: usize| {
         state = state
@@ -4119,13 +4150,22 @@ fn no_disk_is_lost_in_silence_whatever_hides_which() {
         usize::try_from(state >> 33).unwrap() % n
     };
     let mut put_back = 0;
-    for _ in 0..250 {
+    for round in 0..300 {
+        let at = if round % 3 == 2 {
+            ["/boot", "/boot/data", "/mnt/x"]
+        } else {
+            ["/srv", "/srv/data", "/mnt/x"]
+        };
         let mut was = Stack::new();
         for _ in 0..2 + any(3) {
             was.mount(['k', 'l', 'm', 'k', 'l', 'm', 't'][any(7)], at[any(3)]);
         }
-        let lines = (0..any(4)).map(|_| fstab_line(disks[any(3)].1, at[any(3)]));
-        let fstab: String = lines.collect();
+        let lines: Vec<((char, u8), &str)> =
+            (0..any(4)).map(|_| (disks[any(3)], at[any(3)])).collect();
+        let fstab: String = lines
+            .iter()
+            .map(|((_, id), at)| fstab_line(*id, at))
+            .collect();
         let shown = format!("{fstab}{}", was.table());
         let b = planned(&hidden_dump(&t, &fstab, &was.table(), &[]));
         let mut is = Stack::new();
@@ -4147,11 +4187,20 @@ fn no_disk_is_lost_in_silence_whatever_hides_which() {
             let said: Vec<&String> = b.notes.iter().filter(of).collect();
             let is_back = read.iter().any(back);
             assert!(is_back || !said.is_empty(), "sd{d}1: {shown}{:#?}", b.notes);
+            // What fstab has at a place that the boot stage needs: D, others.
+            let has = |at: &str, its: bool| {
+                let mut here = lines.iter().filter(|(_, p)| *p == at);
+                at.starts_with("/boot") && here.any(|((w, _), _)| (*w == d) == its)
+            };
+            let stays = |at: &str| at.starts_with("/boot") && (has(at, true) || !has(at, false));
             let mounts = was.0.iter().filter(|(_, w, _)| *w == d);
-            if !read.is_empty()
-                && mounts
-                    .clone()
-                    .any(|(_, _, at)| !read.contains(&at.as_str()))
+            let hid: Vec<&str> = mounts
+                .map(|(_, _, at)| at.as_str())
+                .filter(|at| !read.contains(at))
+                .collect();
+            if read.iter().any(|at| !has(at, false))
+                && !hid.is_empty()
+                && !hid.iter().any(|at| stays(at))
             {
                 assert!(is_back, "sd{d}1: {shown}{:?} {out:?}", places(&b));
                 put_back += 1;
@@ -4443,8 +4492,9 @@ fn restored_in_place_a_hidden_filesystem_is_refused() {
     let by = "at /srv, with /dev/sdl1 (ext4 \"new\") mounted over it";
     let above = "at /srv/data, with /dev/sdl1 (ext4 \"new\") mounted over /srv";
     let memory = "at /srv, with a tmpfs mounted over it";
-    // The restore needs /var where fstab has it.
-    let in_var = tmpfs.replace("/srv", "/var");
+    // The restore needs /boot/data where fstab has it, and sdl1 would hide it
+    // there next.
+    let in_boot = "23 22 8:161 / /boot/data rw - ext4 /dev/sdk1 rw\n24 22 0:55 / /boot rw - tmpfs tmpfs rw\n25 24 8:177 / /boot/data rw - ext4 /dev/sdl1 rw\n";
     let (old, new) = (fstab_line(0x33, "/srv"), fstab_line(0x44, "/srv"));
     for (fstab, mounts, mount, at, way) in [
         ("", both.as_str(), "", by, ONE),
@@ -4454,10 +4504,10 @@ fn restored_in_place_a_hidden_filesystem_is_refused() {
         ("", &tmpfs, "", memory, EITHER),
         (&new, &tmpfs, "", memory, ELSEWHERE),
         (
-            &fstab_line(0x44, "/var"),
-            &in_var,
-            "",
-            &memory.replace("/srv", "/var"),
+            &fstab_line(0x33, "/boot/data"),
+            in_boot,
+            "/boot/data",
+            "at /boot/data, with a tmpfs mounted over /boot",
             "",
         ),
     ] {

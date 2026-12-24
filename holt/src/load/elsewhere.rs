@@ -24,9 +24,9 @@
 //!
 //! Not settled, and planned as before, with load/covered.rs's notes: a
 //! filesystem at a place that the boot stage needs as fstab has it (`BOOT`),
-//! one that --reformat makes another type, a ZFS dataset (it has a mountpoint
-//! of its own), and a system that doesn't have fstab's tree, or mounts
-//! nothing else (`unlisted::follows_mounts`).
+//! unless that is another there, one that --reformat makes another type, a ZFS
+//! dataset (it has a mountpoint of its own), and a system that doesn't have
+//! fstab's tree, or mounts nothing else (`unlisted::follows_mounts`).
 
 use super::commands::{Builder, Cmd, safe_target_subpath};
 use super::layout::{Layout, find_device};
@@ -170,11 +170,30 @@ fn is_movable(v: &Value, e: &Value) -> bool {
     device.is_some_and(|d| {
         let ty = d.str_at(&["content", "type"]).unwrap_or_default();
         is_whole(e)
-            && !for_the_boot(target(e))
+            && !stays(v, e)
             && super::unbacked::FILLED.contains(&ty)
             && d.at(&["content", "reformatted_from"]).is_none()
             && d.get("esp_image").is_none()
     })
+}
+
+/// Whether the restore mounts the filesystem of E, a hidden mount of dump V, at
+/// its own place, as the boot stage needs what fstab has there.  (Not where
+/// that is only another.)
+fn stays(v: &Value, e: &Value) -> bool {
+    let here = |l: &&Value| l.get_str("file").map(trim) == Some(target(e));
+    let lines = v.arr_at(&["storage", "fstab"]).iter().filter(here);
+    let mut lines = lines.peekable();
+    for_the_boot(target(e)) && (lines.peek().is_none() || lines.any(|l| may_name(v, l, e)))
+}
+
+/// Whether L, a line of dump V's fstab, can mount the filesystem of E: one that
+/// names no device the dump knows mounts what was there
+/// (`Builder::mounted_device_at`).
+fn may_name(v: &Value, l: &Value, e: &Value) -> bool {
+    let ty = l.get_str("type").unwrap_or_default();
+    let fits = ty == "auto" || ty.split(',').any(|t| e.get_str("fstype") == Some(t));
+    covered::names(v, l, e) || l.get_str("resolves_to").is_none() && fits
 }
 
 /// Dump V without the entries of `storage.mounts` at the places GONE.
@@ -422,18 +441,11 @@ fn source(at: &str, e: &Value) -> Value {
 fn skip_lines(to: &mut Value, moved: &[Moved]) {
     let is_skipped = |l: &Value| {
         let at = |p: &str| l.get_str("file").map(trim) == Some(p);
-        // (One that names no device the dump knows mounts what was there:
-        // `Builder::mounted_device_at`.)
-        let any = |e: &Value| {
-            let ty = l.get_str("type").unwrap_or_default();
-            l.get_str("resolves_to").is_none()
-                && (ty == "auto" || ty.split(',').any(|t| e.get_str("fstype") == Some(t)))
-        };
         let is_one = |m: &Moved| {
             if covered::names(to, l, &m.entry) {
                 at(target(&m.entry))
             } else {
-                m.read.iter().any(|p| at(p)) && !any(&m.entry)
+                m.read.iter().any(|p| at(p)) && !may_name(to, l, &m.entry)
             }
         };
         l.get_str("type") != Some("swap") && moved.iter().any(is_one)

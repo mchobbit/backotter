@@ -529,11 +529,15 @@ fn write_tables_own_limits() {
     assert!(why(&v("debian"), &at_0) && why(&v("freebsd"), &at_0));
 }
 
-const PV0: &str = "Hc7n2maaaabbbbccccddddeeeeffffff";
-const PV1: &str = "Jd8p3nggggbbbbccccddddeeeeffffff";
+pub(super) const PV0: &str = "Hc7n2maaaabbbbccccddddeeeeffffff";
+pub(super) const PV1: &str = "Jd8p3nggggbbbbccccddddeeeeffffff";
+
+/// The dm UUID of vg0's LV root (`pv`).
+pub(super) const ROOT: &str =
+    "LVM-Yb3kFa0Pz1AbCdEfGhIjKlMnOpQrStUvr00t00aaaabbbbccccddddeeeeffffff";
 
 /// A PV of vg0 with label ID, whose metadata has PV0 and, if TWO, PV1.
-fn pv(id: &str, two: bool) -> Vec<u8> {
+pub(super) fn pv(id: &str, two: bool) -> Vec<u8> {
     use crate::probe::lvm::sample::{METADATA, pv_with};
     let one = "pv0 {\nid = \"Hc7n2m-aaaa-bbbb-cccc-dddd-eeee-ffffff\"";
     let mut text = METADATA.replace("dev_size = 31455232", "dev_size = 16384");
@@ -562,10 +566,7 @@ fn dump_vg(pvs: &[(&str, &[u8])]) -> Value {
     let on = pvs[0].0;
     t.disk("dm-0", "253:0", &ext4(0x33, "data"), 512)
         .file("/sys/block/dm-0/dm/name", "vg0-root\n")
-        .file(
-            "/sys/block/dm-0/dm/uuid",
-            "LVM-Yb3kFa0Pz1AbCdEfGhIjKlMnOpQrStUvr00t00aaaabbbbccccddddeeeeffffff\n",
-        )
+        .file("/sys/block/dm-0/dm/uuid", format!("{ROOT}\n"))
         .file(&format!("/sys/block/dm-0/slaves/{on}"), "")
         .file(&format!("/sys/block/{on}/holders/dm-0"), "")
         .symlink("/dev/mapper/vg0-root", "../dm-0");

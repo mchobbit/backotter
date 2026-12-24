@@ -40,6 +40,7 @@ mod guix;
 mod kali;
 mod kaos;
 mod kdelinux;
+mod kepttable;
 mod linuxlite;
 mod luks_keys;
 mod mageia;

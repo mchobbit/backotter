@@ -3,6 +3,7 @@
 //! of an older dump of one: wholedisk.rs.
 
 use super::audit_probe::{ext4, machine, planned};
+use super::wholedisk::{PV0, ROOT, pv};
 use super::{refusals, run, warning_texts};
 use crate::bytes::MemSource;
 use crate::json::Value;
@@ -19,9 +20,9 @@ use crate::sys::{FakeRunner, Sys};
 use crate::testutil::Tree;
 use crate::wholedisk::as_before;
 
-const SIZE: usize = 8 << 20;
+pub(super) const SIZE: usize = 8 << 20;
 
-fn gpt(parts: usize) -> Vec<u8> {
+pub(super) fn gpt(parts: usize) -> Vec<u8> {
     gpt_of(512, parts)
 }
 
@@ -72,6 +73,13 @@ fn old_btrfs(mut img: Vec<u8>) -> Vec<u8> {
     img
 }
 
+/// IMG's btrfs as device ID of the two it is on.
+fn of_two(mut img: Vec<u8>, id: u8) -> Vec<u8> {
+    let sb = &mut img[0x10000..];
+    (sb[0x88], sb[0xc9], sb[0x10b]) = (2, id, id);
+    img
+}
+
 /// IMG with an older md 0.90 member's superblock, 64 KiB from its end.
 fn old_md090(mut img: Vec<u8>) -> Vec<u8> {
     let sb = &mut img[SIZE - 65536..];
@@ -81,7 +89,7 @@ fn old_md090(mut img: Vec<u8>) -> Vec<u8> {
 }
 
 /// IMG, a GPT of 512-byte sectors, its primary header damaged.
-fn damaged(mut img: Vec<u8>) -> Vec<u8> {
+pub(super) fn damaged(mut img: Vec<u8>) -> Vec<u8> {
     img[512..1024].fill(0);
     img
 }
@@ -99,6 +107,15 @@ struct M<'a> {
     dm: Option<&'a str>,
     /// A byte of sdb whose block of 4 KiB can't be read.
     bad: Option<u64>,
+}
+
+/// Gives DISKS of T the size, 16 GiB, that the filesystems on their images,
+/// superblocks alone most of them, say they have: load refuses one bigger
+/// than its disk.
+pub(super) fn roomy(t: &Tree, disks: &[&str]) {
+    for d in disks {
+        t.file(&format!("/sys/block/{d}/size"), format!("{}\n", 32 << 20));
+    }
 }
 
 fn m(img: &[u8]) -> M<'_> {
@@ -119,12 +136,21 @@ impl M<'_> {
         let t = machine("wholeitself", self.fstab, self.mounts);
         t.disk("sdb", "8:16", self.img, 512)
             .file("/run/udev/data/b8:16", self.udev);
+        // (A FAT's image is all of it, for tests that write it back.)
+        let fat = |c: &crate::probe::Content| c.kind == "vfat";
+        if !crate::probe::probe_all(&MemSource(self.img.to_vec()))
+            .iter()
+            .any(fat)
+        {
+            roomy(&t, &["sdb"]);
+        }
         if let Some(at) = self.part {
             t.partition("sdb", "sdb1", "8:17", 1, at, 2048, self.img);
         }
         if let Some(uuid) = self.dm {
+            let name = if uuid == ROOT { "vg0-root" } else { "data" };
             t.disk("dm-0", "253:0", &vec![0u8; 1 << 20], 512)
-                .file("/sys/block/dm-0/dm/name", "data\n")
+                .file("/sys/block/dm-0/dm/name", format!("{name}\n"))
                 .file("/sys/block/dm-0/dm/uuid", format!("{uuid}\n"))
                 .file("/sys/block/dm-0/slaves/sdb", "")
                 .file("/sys/block/sdb/holders/dm-0", "");
@@ -145,7 +171,7 @@ impl M<'_> {
     }
 }
 
-fn disk<'a>(v: &'a Value, name: &str) -> &'a Value {
+pub(super) fn disk<'a>(v: &'a Value, name: &str) -> &'a Value {
     let d = v.at(&["storage", "disks"]).and_then(Value::as_array);
     d.unwrap()
         .iter()
@@ -264,6 +290,7 @@ fn over_an_old_gpt() {
     let of = || {
         let t = machine("wholeitself-md", "", "");
         t.disk("md0", "9:0", &img, 512);
+        roomy(&t, &["md0"]);
         let v = run(&t, true, FakeRunner::default());
         let md = v.at(&["storage", "md_arrays"]).and_then(Value::as_array);
         md.unwrap()[0].clone()
@@ -335,11 +362,9 @@ fn under_a_lost_gpts_mbr() {
 fn held_or_headed_over_an_old_gpt() {
     let uuid = "4f3a0b1c-0000-4000-8000-0000000000aa";
     let luks2 = luks::sample::luks2(uuid, "");
-    let pv = lvm::sample::pv(512, 1 << 20);
     let mut md11 = md::sample::v1(SIZE, 0, "deb13:0", 1, 0, 0);
     md11[92..96].copy_from_slice(&1u32.to_le_bytes());
     let crypt = format!("CRYPT-LUKS2-{}-data", uuid.replace('-', ""));
-    let lv = format!("LVM-{}{}", "a".repeat(32), "b".repeat(32));
     let refused = |b: &Built| {
         b.problems
             .iter()
@@ -347,7 +372,7 @@ fn held_or_headed_over_an_old_gpt() {
     };
     for (kind, img, dm) in [
         ("crypto_LUKS", over(&luks2, 1), Some(crypt.as_str())),
-        ("LVM2_member", over(&pv, 1), Some(lv.as_str())),
+        ("LVM2_member", over(&pv(PV0, false), 1), Some(ROOT)),
         ("linux_raid_member", over(&md11[..4096], 1), None),
     ] {
         let mach = M { dm, ..m(&img) };
@@ -532,6 +557,8 @@ fn an_automount_is_a_use() {
 /// Of two disks with one UUID, an automount of it is a use of the one that
 /// udev's link of it is, or, with no link, of the one known to have it; not of
 /// the other, whose btrfs is a copy older than the GPT it was partitioned with.
+/// Where the link is of that one, it keeps its table all the same: load makes
+/// no two of one UUID.
 #[test]
 fn an_automount_of_a_uuid_two_disks_have() {
     let uuid = "b0b1b2b3-b4b5-b6b7-b8b9-babbbcbdbebf";
@@ -556,10 +583,14 @@ fn an_automount_of_a_uuid_two_disks_have() {
         assert_eq!(planned(&v).problems, [""; 0], "{link}");
     }
     let v = dump("sdb");
-    quiet(&v);
-    let d = sdb(&v);
-    assert_eq!(d.get("partition_table"), Some(&Value::Null));
-    assert_eq!(d.at(&["content", "type"]), Some(&Value::from("btrfs")));
+    assert_eq!(silent(&v), silent(&as_before::dumps(|| dump("sdb"))));
+    assert_eq!(planned(&v).problems, [""; 0]);
+    let w = warning_texts(&v);
+    let w = of(&w, "sdb");
+    assert!(
+        w.len() == 1 && w[0].starts_with("sdb: btrfs is on the disk itself (in use), over a GPT"),
+        "{w:?}"
+    );
 }
 
 /// An automount of a btrfs or bcachefs on more than one disk is a use of each
@@ -567,12 +598,7 @@ fn an_automount_of_a_uuid_two_disks_have() {
 #[test]
 fn an_automount_of_a_filesystem_on_two_disks() {
     // The device ID of two, over a GPT that lists a partition.
-    let btrfs = |id: u8| {
-        let mut img = old_btrfs(damaged(gpt(1)));
-        let sb = &mut img[0x10000..];
-        (sb[0x88], sb[0xc9], sb[0x10b]) = (2, id, id);
-        img
-    };
+    let btrfs = |id: u8| of_two(old_btrfs(damaged(gpt(1))), id);
     let bcachefs = |id: u8| {
         let mut img = over(&bcachefs::sample::image("c", 0), 1);
         (img[4096 + 123], img[4096 + 122]) = (2, id - 1);
@@ -587,6 +613,7 @@ fn an_automount_of_a_filesystem_on_two_disks() {
         let t = machine("wholeitself-two", &fstab, AUTOFS);
         t.disk("sdb", "8:16", images[0], 512)
             .disk("sdc", "8:32", images[1], 512);
+        roomy(&t, &["sdb", "sdc"]);
         for u in uuid {
             t.symlink(&format!("/dev/disk/by-uuid/{u}"), &format!("../../{link}"));
         }
@@ -606,6 +633,11 @@ fn an_automount_of_a_filesystem_on_two_disks() {
         ] {
             let what = format!("{spec} {fstype}, {link}");
             let v = dump([&images[0], &images[1]], spec, fstype, link);
+            // Load can't make a bcachefs on two devices.
+            if kind == "bcachefs" {
+                refused_but_for_accept_empty(&v, "/data", &what);
+                continue;
+            }
             for n in ["sdb", "sdc"] {
                 let d = disk(&v, n);
                 assert_eq!(d.get("partition_table"), Some(&Value::Null), "{n}: {what}");
@@ -613,14 +645,6 @@ fn an_automount_of_a_filesystem_on_two_disks() {
             }
             let w = warning_texts(&v);
             assert!(!w.iter().any(|w| w.contains("GPT")), "{what}: {w:?}");
-            // Load can't make a bcachefs on two devices: refused, and marked.
-            // (With the tables, nothing would name its disks as in use.)
-            for n in ["sdb: bcachefs on more", "sdc: bcachefs on more"] {
-                let of = usize::from(kind == "bcachefs");
-                assert_eq!(refusals_of(&v, n), of, "{what}");
-                let p = planned(&v).problems;
-                assert_eq!(p.iter().filter(|p| p.starts_with(n)).count(), of, "{what}");
-            }
         }
     }
     // Not of a copy of the one named (one device ID), nor of another btrfs,
@@ -1016,7 +1040,7 @@ fn an_array_that_isnt_started() {
 
 /// IMG with the labels of a vdev of the ZFS pool tank, which leaves a disk's
 /// first 8 KiB as they are.
-fn vdev(mut img: Vec<u8>) -> Vec<u8> {
+pub(super) fn vdev(mut img: Vec<u8>) -> Vec<u8> {
     let cfg = r#"{"version": 5000, "name": "tank", "state": 0, "txg": 4, "pool_guid": 777, "hostname": "deb13", "top_guid": 1, "guid": 1,
         "vdev_children": 1, "vdev_tree": {"type": "disk", "id": 0, "guid": 1, "path": "/dev/sdb", "whole_disk": 0, "ashift": 12}}"#;
     let labels = zfs::pack::vdev(SIZE, &crate::json::parse(cfg).unwrap());
@@ -1028,20 +1052,36 @@ fn vdev(mut img: Vec<u8>) -> Vec<u8> {
     img
 }
 
+/// zpool and zfs where the pool tank (`vdev`) is imported, on DEV.
+pub(super) fn tank(dev: &str) -> FakeRunner {
+    FakeRunner::default()
+        .with("zpool list -H -o name", "tank\n")
+        .with("zpool list -H -o name,altroot", "tank\t-\n")
+        .with(
+            "zpool status -P",
+            &format!("  pool: tank\n state: ONLINE\nconfig:\n\n\tNAME        STATE     READ WRITE CKSUM\n\ttank        ONLINE       0     0     0\n\t  {dev}  ONLINE       0     0     0\n\nerrors: No known data errors\n"),
+        )
+        .with(
+            "zpool status -j --json-int -P tank",
+            &format!(r#"{{"output_version": {{"command": "zpool status", "vers_major": 0, "vers_minor": 1}}, "pools": {{"tank": {{"name": "tank", "state": "ONLINE", "vdevs": {{"tank": {{"name": "tank", "vdev_type": "root", "vdevs": {{"{dev}": {{"name": "{dev}", "vdev_type": "disk", "path": "{dev}"}}}}}}}}}}}}}}"#),
+        )
+        .with(
+            "zpool get -H -p -o property,value,source all tank",
+            "guid\t777\t-\nashift\t12\tlocal\nfeature@async_destroy\tenabled\tlocal\n",
+        )
+        .with(
+            "zfs list -H -p -t filesystem,volume -o name,type,used,available,referenced,mountpoint,canmount,mounted,encryption,encryptionroot,keyformat,keylocation,keystatus,origin,compression,recordsize,volsize,volblocksize,acltype,xattr,dnodesize,normalization,utf8only,casesensitivity,atime,relatime,copies",
+            "tank\tfilesystem\t1000\t2000\t96\tnone\ton\tno\toff\t-\tnone\tnone\t-\t-\tlz4\t131072\t-\t-\tposix\tsa\tauto\tnone\toff\tsensitive\ton\ton\t1\n\
+             tank/srv\tfilesystem\t900\t2000\t900\t/srv\ton\tyes\toff\t-\tnone\tnone\t-\t-\tlz4\t131072\t-\t-\tposix\tsa\tauto\tnone\toff\tsensitive\ton\ton\t1\n",
+        )
+        .with_zfs_props("tank\tmountpoint\tnone\tlocal\ntank/srv\tmountpoint\t/srv\tlocal\n")
+}
+
 /// A ZFS pool on the disk itself: a mount names its dataset, and no device.
 /// What the dump has of the disk is as it was, and it isn't said to be in use
 /// by nothing, nor to have its table repaired over the pool.
 #[test]
 fn a_pool_in_use() {
-    // The pool tank, imported, on DEV.
-    let tank = |dev: &str| {
-        FakeRunner::default()
-            .with("zpool list -H -o name,altroot", "tank\t-\n")
-            .with(
-                "zpool status -P",
-                &format!("  pool: tank\n state: ONLINE\nconfig:\n\n\tNAME        STATE     READ WRITE CKSUM\n\ttank        ONLINE       0     0     0\n\t  {dev}  ONLINE       0     0     0\n\nerrors: No known data errors\n"),
-            )
-    };
     let dump = |img: &[u8], runner: FakeRunner| {
         let t = machine(
             "wholeitself-pool",
@@ -1049,6 +1089,7 @@ fn a_pool_in_use() {
             "23 22 0:55 / /srv rw - zfs tank/srv rw\n",
         );
         t.disk("sdb", "8:16", img, 512)
+            .file("/run/udev/data/b8:16", "S:disk/by-id/ata-DATA\n")
             .symlink("/dev/disk/by-id/ata-DATA", "../../sdb");
         run(&t, true, runner)
     };
@@ -1110,16 +1151,23 @@ fn a_pool_in_use() {
                 assert!(w.starts_with(said.as_str()), "{what}: {w}");
                 assert!(!w.contains("repair the table"), "{what}: {w}");
             }
-            dumps.push(silent(&v));
+            // (All but the vdev's path, which is zpool's.)
+            dumps.push(sdb(&v).clone());
         }
-        // As the dump is of the disk when the pool isn't on it, by what the
-        // tools say: one replaced since, or tank not imported.
-        for runner in [tank("/dev/sdc"), FakeRunner::default()] {
-            let v = dump(&img, runner);
-            assert_eq!(sdb(&v), sdb(&dump(&img, tank("/dev/sdb"))), "{what}");
+        // One replaced since, or tank not imported: load makes nothing of the
+        // label, or refuses it, so the table stays, as before.
+        for runner in [|| tank("/dev/sdc"), FakeRunner::default] {
+            let v = dump(&img, runner());
+            let old = as_before::dumps(|| dump(&img, runner()));
+            let of_it = if content == "zfs_member" { &old } else { &v };
+            assert_eq!(sdb(&v), sdb(of_it), "{what}");
             let w = warning_texts(&v);
             let w = of(&w, "sdb");
-            assert!(w.len() == 1 && w[0].contains(by_none), "{what}: {w:?}");
+            let said = w
+                .iter()
+                .any(|w| w.contains(by_none) || w.contains("(not mounted)"));
+            assert!(w.len() == 1 && said, "{what}: {w:?}");
+            assert_eq!(planned(&v).problems, planned(&old).problems, "{what}");
         }
         assert_eq!(dumps[0], dumps[1], "{what}");
     }
@@ -1131,14 +1179,7 @@ fn a_pool_in_use() {
 /// tells of the pool or not, and never that nothing uses the array.
 #[test]
 fn a_pool_on_an_array_under_a_kept_table() {
-    let tank = || {
-        FakeRunner::default()
-            .with("zpool list -H -o name,altroot", "tank\t-\n")
-            .with(
-                "zpool status -P",
-                "  pool: tank\n state: ONLINE\nconfig:\n\n\tNAME        STATE     READ WRITE CKSUM\n\ttank        ONLINE       0     0     0\n\t  /dev/md0  ONLINE       0     0     0\n\nerrors: No known data errors\n",
-            )
-    };
+    let tank = || tank("/dev/md0");
     let dump = |img: &[u8], runner: FakeRunner| {
         let t = machine("wholeitself-pool-md", "", "");
         t.file("/sys/module/zfs/version", "2.4.4\n");
@@ -1459,14 +1500,7 @@ fn a_healthy_array_is_as_before() {
 /// What is said of an array calls it one, not a disk, in all of its words.
 #[test]
 fn an_array_is_not_called_a_disk() {
-    let tank = || {
-        FakeRunner::default()
-            .with("zpool list -H -o name,altroot", "tank\t-\n")
-            .with(
-                "zpool status -P",
-                "  pool: tank\n state: ONLINE\nconfig:\n\n\tNAME        STATE     READ WRITE CKSUM\n\ttank        ONLINE       0     0     0\n\t  /dev/md0  ONLINE       0     0     0\n\nerrors: No known data errors\n",
-            )
-    };
+    let tank = || tank("/dev/md0");
     let dump = |img: &[u8], runner: FakeRunner| {
         let t = machine("wholeitself-words", "", "");
         t.file("/sys/module/zfs/version", "2.4.4\n");
@@ -1474,6 +1508,7 @@ fn an_array_is_not_called_a_disk() {
             t.disk(n, no, &md_at(vec![0u8; SIZE], 4096), 512);
         }
         array(&t, "md0", "1.2", Some(img), &["sdb", "sdc"]);
+        roomy(&t, &["md0"]);
         let v = run(&t, true, runner);
         let w = warning_texts(&v);
         let w = of(&w, "md0");
@@ -1513,9 +1548,8 @@ fn an_array_is_not_called_a_disk() {
 }
 
 /// ZFS is loaded and zpool gives no answer, so a pool may have the disk whose
-/// labels say so: it isn't said that nothing uses it.  Load refuses the dump
-/// that has the vdev, which says it (report/zfs.rs), and what the dump has of
-/// the disk is as it was.
+/// labels say so: it isn't said that nothing uses it.  Load refuses a dump that
+/// has the vdev (report/zfs.rs), so it has the table, as it had.
 #[test]
 fn a_pool_zpool_doesnt_tell_of() {
     let dump = |img: &[u8], loaded: bool| {
@@ -1529,31 +1563,22 @@ fn a_pool_zpool_doesnt_tell_of() {
     let mut grub = damaged(gpt(1));
     grub[..440].copy_from_slice(&crate::bootcode::samples::grub2_boot_img(1)[..440]);
     let perhaps = "a ZFS pool perhaps";
-    for (what, img, said) in [
-        (
-            "a GPT of one",
-            vdev(damaged(gpt(1))),
-            "sdb: zfs_member is on the disk itself, in use by a ZFS pool perhaps (`zpool list -H -o name,altroot` gives no answer), and what is left of an older GPT lists 1 partition",
-        ),
-        (
-            "GRUB",
-            vdev(grub),
-            "sdb: zfs_member is on the disk itself (in use by a ZFS pool perhaps: `zpool list -H -o name,altroot` gives no answer), over a GPT",
-        ),
+    for (what, img) in [
+        ("a GPT of one", vdev(damaged(gpt(1)))),
+        ("GRUB", vdev(grub)),
     ] {
         let v = dump(&img, true);
+        let old = as_before::dumps(|| dump(&img, true));
         assert_eq!(sdb(&v), sdb(&dump(&img, false)), "{what}");
+        assert_eq!(silent(&v), silent(&old), "{what}");
         let w = warning_texts(&v);
         let w = of(&w, "sdb");
+        let said = "sdb: zfs_member is on the disk itself (in use by a ZFS pool perhaps: `zpool list -H -o name,altroot` gives no answer), over a GPT";
         assert!(w.len() == 1 && w[0].starts_with(said), "{what}: {w:?}");
-        assert!(!w[0].contains("in use by nothing"), "{what}: {w:?}");
+        assert!(w[0].contains("make zpool work"), "{what}: {w:?}");
         // (Load knows of no pool where the dump has the table alone.)
-        let refused = v.get("restore_refused").and_then(Value::as_array);
-        let marks = refused.into_iter().flatten().filter(|r| {
-            r.get_str("text")
-                .is_some_and(|t| t.contains("have the pool tank in use"))
-        });
-        assert_eq!(marks.count(), usize::from(what != "GRUB"), "{what}: {refused:?}");
+        assert_eq!(refusals(&v), [], "{what}");
+        assert_eq!(planned(&v).problems, [""; 0], "{what}");
         // Not loaded: no pool can have it.
         let w = warning_texts(&dump(&img, false));
         assert!(!of(&w, "sdb")[0].contains(perhaps), "{what}: {w:?}");
@@ -1787,7 +1812,7 @@ fn a_table_that_may_be_in_use_stays() {
 
 /// Contents that load can't make, each with a mount's type (none: nothing
 /// mounts it) and the word load's problem has for it.
-fn unmade() -> Vec<(&'static str, Vec<u8>, &'static str, &'static str)> {
+pub(super) fn unmade() -> Vec<(&'static str, Vec<u8>, &'static str, &'static str)> {
     let mut iso = vec![0u8; 40 << 10];
     iso[32768..32775].copy_from_slice(b"\x01CD001\x01");
     iso[34816..34823].copy_from_slice(b"\xffCD001\x01");
@@ -1991,6 +2016,25 @@ fn a_gpt_copy_that_cant_be_read_may_be_there() {
     itself(&m(&lost(512, &ext4(0x33, "data"))).dump(), "ext4");
 }
 
+/// A sector that can't be read of a disk whose content is taken, one that only
+/// the look for other signatures on it reads (md 0.90's, 64 KiB from its end):
+/// dump says so, though the disk is in use and nothing else is said of it.
+#[test]
+fn an_unread_sector_of_what_is_taken_is_said() {
+    let img = damaged(all_over(&ext4(0x33, "data"), 0));
+    let v = M {
+        mounts: "23 22 8:16 / /srv rw - ext4 /dev/sdb rw\n",
+        fstab: "/dev/sdb /srv ext4 defaults 0 2\n",
+        bad: Some(SIZE as u64 - 65536),
+        ..m(&img)
+    }
+    .dump();
+    itself(&v, "ext4");
+    let w = warning_texts(&v);
+    let said = |w: &&String| w.starts_with("/dev/sdb: can't be read at byte");
+    assert_eq!(w.iter().filter(said).count(), 1, "{w:?}");
+}
+
 /// A closed LUKS container over what is left of a table is the disk's
 /// content, of which a restore makes nothing: dump says so, once, as it did
 /// before `wholedisk` where the GPT lists nothing.  Open, it isn't said.
@@ -2040,35 +2084,116 @@ fn a_closed_container_is_said() {
     }
 }
 
+/// Of a bcachefs on sdb and sdc over older GPTs, in use at AT, the dump V has
+/// the tables, as it had; says so of each disk, with what is on it; and marks
+/// the one that the mount or fstab's line names, which load refuses but for
+/// --accept-empty.
+fn refused_but_for_accept_empty(v: &Value, at: &str, what: &str) {
+    for n in ["sdb", "sdc"] {
+        let d = disk(v, n);
+        assert!(d.at(&["partition_table", "type"]).is_some(), "{n}: {what}");
+        assert_eq!(d.get("content"), Some(&Value::Null), "{n}: {what}");
+    }
+    let marks = refusals(v);
+    let [(said, accept)] = &marks[..] else {
+        panic!("{what}: {marks:?}");
+    };
+    let (n, other) = if said.starts_with("sdb: ") {
+        ("sdb", "sdc")
+    } else {
+        ("sdc", "sdb")
+    };
+    assert!(
+        said.starts_with(&format!("{n}: ")) && said.contains(at),
+        "{what}: {said}"
+    );
+    assert_eq!(accept.as_deref(), Some("--accept-empty"), "{what}");
+    let p = planned(v).problems;
+    assert!(
+        p.len() == 1 && p[0].starts_with(&format!("{n}: ")),
+        "{what}: {p:?}"
+    );
+    assert_eq!(with_args(v, &["--accept-empty", n]), [""; 0], "{what}");
+    let w = warning_texts(v);
+    let w = of(&w, other);
+    let said = format!(
+        "{other}: bcachefs is on the disk itself (in use with other devices of its filesystem), over a GPT"
+    );
+    assert!(w.len() == 1 && w[0].starts_with(&said), "{what}: {w:?}");
+}
+
+/// What load refuses the dump V for, given ARGS.
+pub(super) fn with_args(v: &Value, args: &[&str]) -> Vec<String> {
+    let mut a = vec!["l.json".to_string()];
+    a.extend(args.iter().map(ToString::to_string));
+    let Ok(Parsed::Run(o)) = parse_args(&a) else {
+        panic!("{args:?}");
+    };
+    let mut l = Layout::from_json(v.clone()).unwrap();
+    let mut out = Vec::new();
+    if !o.leave_out.is_empty() {
+        let left = l.leave_out_disks(&o.leave_out);
+        out.extend(left.problems);
+        l = left.layout;
+    }
+    let sizes = crate::load::sizes::problems(&l.v);
+    out.extend(sizes.into_iter().map(|p| p.text));
+    let disks = l.disks.iter().filter(|d| d.used);
+    let mapping = Mapping {
+        pairs: disks
+            .zip('q'..)
+            .map(|(d, to)| (d.name.clone(), format!("sd{to}")))
+            .collect(),
+        ..Mapping::default()
+    };
+    out.extend(crate::load::commands::build(&l, &o, &mapping).problems);
+    out
+}
+
 /// A mounted bcachefs on two whole disks, over older GPTs: the mount names
-/// them both.  Refused for each, and marked.
+/// them both, and fstab its UUID.  Under a GPT's protective MBR alone, each
+/// can be left out.
 #[test]
 fn a_mounted_bcachefs_on_two_disks_is_refused() {
-    let disk = |id: u8| {
-        let mut img = over(&bcachefs::sample::image("c", 0), 1);
+    let uuid = "80818283-8485-8687-8889-8a8b8c8d8e8f";
+    let dump = |disks: [&[u8]; 2], fstab: &str| {
+        let mount = "23 22 0:55 / /srv rw - bcachefs /dev/sdb:/dev/sdc rw\n";
+        let t = machine("wholeitself-bcachefs", fstab, mount);
+        t.disk("sdb", "8:16", disks[0], 512)
+            .disk("sdc", "8:32", disks[1], 512);
+        roomy(&t, &["sdb", "sdc"]);
+        for (n, d) in [("dev-0", "sdb"), ("dev-1", "sdc")] {
+            t.symlink(
+                &format!("/sys/fs/bcachefs/{uuid}/{n}/block"),
+                &format!("../../../../block/{d}"),
+            );
+        }
+        run(&t, true, FakeRunner::default())
+    };
+    let disk = |mut img: Vec<u8>, id: u8| {
         (img[4096 + 123], img[4096 + 122]) = (2, id);
         img
     };
-    let t = machine(
-        "wholeitself-bcachefs",
-        "UUID=80818283-8485-8687-8889-8a8b8c8d8e8f /srv bcachefs defaults 0 0\n",
-        "23 22 0:55 / /srv rw - bcachefs /dev/sdb:/dev/sdc rw\n",
-    );
-    t.disk("sdb", "8:16", &disk(0), 512)
-        .disk("sdc", "8:32", &disk(1), 512);
-    for (n, d) in [("dev-0", "sdb"), ("dev-1", "sdc")] {
-        t.symlink(
-            &format!("/sys/fs/bcachefs/80818283-8485-8687-8889-8a8b8c8d8e8f/{n}/block"),
-            &format!("../../../../block/{d}"),
+    let fs = bcachefs::sample::image("c", 0);
+    let line = format!("UUID={uuid} /srv bcachefs defaults 0 0\n");
+    for fstab in [
+        "",
+        line.as_str(),
+        "/dev/sdb:/dev/sdc /srv bcachefs defaults 0 0\n",
+    ] {
+        let on = [disk(over(&fs, 1), 0), disk(over(&fs, 1), 1)];
+        refused_but_for_accept_empty(&dump([&on[0], &on[1]], fstab), "/srv", fstab);
+        let on = [disk(lost(512, &fs), 0), disk(lost(512, &fs), 1)];
+        let v = dump([&on[0], &on[1]], fstab);
+        for n in ["sdb", "sdc"] {
+            let table = format!("{n}: its table in the dump is an MBR with no partition");
+            assert_eq!(refusals_of(&v, &table), 1, "{fstab}: {:?}", refusals(&v));
+        }
+        assert_eq!(
+            with_args(&v, &["--leave-out-disk", "sdb", "--leave-out-disk", "sdc"]),
+            [""; 0],
+            "{fstab}"
         );
-    }
-    let v = run(&t, true, FakeRunner::default());
-    let p = planned(&v).problems;
-    for n in ["sdb", "sdc"] {
-        let said =
-            format!("{n}: bcachefs on more than one device isn't one bko-holt load can make");
-        assert_eq!(refusals_of(&v, &said), 1, "{n}: {:?}", refusals(&v));
-        assert_eq!(p.iter().filter(|p| **p == said).count(), 1, "{n}: {p:?}");
     }
 }
 
@@ -2153,9 +2278,18 @@ fn what_a_gpt_spares_may_be_older_than_it() {
     ] {
         let mounts = format!("23 22 0:55 / /srv rw - {kind} /dev/{at} rw\n");
         let t = machine("wholeitself-used", "", &mounts);
-        t.disk("sdb", "8:16", img, 512);
+        let two = kind == "btrfs" && at == "sdc";
+        let of = |id| {
+            if two {
+                of_two(img.clone(), id)
+            } else {
+                img.clone()
+            }
+        };
+        t.disk("sdb", "8:16", &of(1), 512);
+        roomy(&t, &["sdb", "sdc"]);
         if at == "sdc" {
-            t.disk("sdc", "8:32", img, 512);
+            t.disk("sdc", "8:32", &of(2), 512);
             let fs = format!("/sys/fs/{kind}/b0b1b2b3-b4b5-b6b7-b8b9-babbbcbdbebf");
             for (i, n) in ["sdb", "sdc"].into_iter().enumerate() {
                 if kind == "btrfs" {

@@ -83,6 +83,22 @@ pub(crate) fn own_tree(v: &Value) -> Option<(&'static str, &'static str)> {
     }
 }
 
+/// Whether the backup of a system whose os-release's ID is ID is its own tree
+/// (`own_tree`, and `SteamOS`), so that load makes no other disk of it, and can
+/// only leave one out: for dump, which looks at the disks first.
+pub(crate) fn own_tree_id(id: Option<&str>) -> bool {
+    let ids = [
+        crate::sysupdate::KDE_OS_ID,
+        crate::tinyhat::OS_ID,
+        crate::puppy::OS_ID,
+        crate::easyos::OS_ID,
+        crate::snapcore::OS_ID,
+        crate::zimaos::OS_ID,
+        crate::steamos::OS_ID,
+    ];
+    id.is_some_and(|id| ids.contains(&id))
+}
+
 /// The devices the backup's sources are on (`storage.backup_sources`'
 /// `device`s).
 pub(crate) fn source_devices(layout: &Layout) -> Vec<String> {
@@ -138,11 +154,12 @@ pub(crate) fn dump_warning(v: &Value) -> Option<(String, Option<&'static str>)> 
         .problems
         .is_empty()
         .then_some("--leave-out-disk");
-    let flag = accept.map_or_else(String::new, |a| {
-        format!(" unless given {a} {}", names.join(&format!(" {a} ")))
-    });
+    let flag = accept.map_or_else(
+        || ";".to_string(),
+        |a| format!(" unless given {a} {}; or", names.join(&format!(" {a} "))),
+    );
     let text = format!(
-        "{os}: nothing of the backup's tree is on {}: its files aren't in the backup, and bko-holt load refuses this layout{flag}; or dump again with --only-disk {}",
+        "{os}: nothing of the backup's tree is on {}: its files aren't in the backup, and bko-holt load refuses this layout{flag} dump again with --only-disk {}",
         what.join("; "),
         system.join(" --only-disk ")
     );

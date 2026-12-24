@@ -236,10 +236,7 @@ fn leave_out_disk_on_kde_linux() {
     );
     let (text, accept) = dump_warning(&zfs).unwrap();
     assert_eq!(accept, None);
-    assert!(
-        text.contains("refuses this layout; or dump again"),
-        "{text}"
-    );
+    assert!(text.contains("refuses this layout; dump again"), "{text}");
     let b = plan_system_only(&left.layout);
     assert!(
         !b.problems.iter().any(|p| p.contains("sdk")),

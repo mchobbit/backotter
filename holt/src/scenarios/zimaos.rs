@@ -1778,19 +1778,27 @@ fn zimaos_load_other_disk() {
 
 /// A data disk with what load can't make on itself, or what it can, over what
 /// is left of an older table, in use or not: --leave-out-disk leaves it out,
-/// and the plan is that of a dump without it (join review, finding 2).
+/// and the plan is that of a dump without it (join review, finding 2).  So it
+/// does one with the label of a pool that isn't imported, over a GPT's remains.
+/// (Under a protective MBR alone the dump has the label, and load leaves no
+/// such disk out: `zimaos_a_pools_disk`.)
 #[test]
 fn zimaos_data_disk_over_an_older_table() {
     use super::wholeitself::{all_over, lost};
     let erofs = crate::probe::misc::sample::erofs(2048, 12, "e");
     let ext4 = super::audit_probe::ext4(0x33, "share");
+    let pool = super::wholeitself::vdev(vec![0u8; super::wholeitself::SIZE]);
     let alone = plan_of(&live_dump(), &[]);
-    for (kind, fs) in [("erofs", erofs), ("ext4", ext4)] {
-        for img in [all_over(&fs, 0), all_over(&fs, 1), lost(512, &fs)] {
+    for (kind, fs) in [("erofs", erofs), ("ext4", ext4), ("zfs", pool)] {
+        let mut imgs = vec![all_over(&fs, 0), all_over(&fs, 1)];
+        if kind != "zfs" {
+            imgs.push(lost(512, &fs));
+        }
+        for img in imgs {
             for mounted in [false, true] {
                 let t = live_tree(false);
                 t.disk("sdk", "8:160", &img, 512);
-                if mounted {
+                if mounted && kind != "zfs" {
                     let at = format!("90 1 8:160 / /media/data rw - {kind} /dev/sdk rw\n");
                     t.file("/proc/self/mountinfo", mountinfo("ro,relatime") + &at);
                 }
@@ -1810,6 +1818,63 @@ fn zimaos_data_disk_over_an_older_table() {
             }
         }
     }
+}
+
+/// A pool in use on a data disk over what is left of an older GPT: the disk
+/// has its table in the dump, as it had, so that --leave-out-disk leaves it out,
+/// and dump says what is on it.
+#[test]
+fn zimaos_a_pool_in_use_over_an_older_table() {
+    use super::wholeitself::{SIZE, all_over, tank, vdev};
+    for parts in [0, 1] {
+        let img = all_over(&vdev(vec![0u8; SIZE]), parts);
+        let dump = || {
+            let t = live_tree(false);
+            t.disk("sdk", "8:160", &img, 512)
+                .file("/run/udev/data/b8:160", "S:disk/by-id/ata-DATA\n")
+                .symlink("/dev/disk/by-id/ata-DATA", "../../sdk")
+                .file("/sys/module/zfs/version", "2.4.4\n");
+            let sys = Sys::new(t.root(), Box::new(tank("/dev/sdk")), true);
+            let os = crate::osrel::read(&sys);
+            crate::report::build(&sys, os.as_ref(), "2026-12-12T00:00:00Z")
+        };
+        let (v, old) = (dump(), crate::wholedisk::as_before::dumps(dump));
+        assert_eq!(super::refusals(&v), super::refusals(&old), "{parts}");
+        let said =
+            "sdk: zfs_member is on the disk itself (in use by the ZFS pool tank), over a GPT";
+        let w = super::warning_texts(&v);
+        assert!(w.iter().any(|w| w.starts_with(said)), "{parts}: {w:?}");
+        let l = crate::load::layout::Layout::from_json(v).unwrap();
+        let left = l.leave_out_disks(&["sdk".to_string()]);
+        assert_eq!(left.problems, [""; 0], "{parts}");
+    }
+}
+
+/// A data disk that is a pool's, with no table: load leaves no such disk out,
+/// so dump's mark names no option, and says what is left to do.
+#[test]
+fn zimaos_a_pools_disk() {
+    use super::wholeitself::{SIZE, vdev};
+    let t = live_tree(false);
+    t.disk("sdk", "8:160", &vdev(vec![0u8; SIZE]), 512);
+    let (v, _) = live_run(&t);
+    let marks = super::refusals(&v);
+    let (said, accept) = marks
+        .iter()
+        .find(|m| m.0.contains("nothing of the backup's tree"))
+        .unwrap();
+    assert_eq!(accept, &None);
+    assert!(
+        said.ends_with("bko-holt load refuses this layout; dump again with --only-disk vda"),
+        "{said}"
+    );
+    // With one that can be left out, there is a choice.
+    let t = live_tree(false);
+    super::audit_r2bugreport::add_data_disk(&t, "/media/data");
+    let marks = super::refusals(&live_run(&t).0);
+    let end =
+        "refuses this layout unless given --leave-out-disk sdk; or dump again with --only-disk vda";
+    assert!(marks.iter().any(|m| m.0.ends_with(end)), "{marks:?}");
 }
 
 /// A data disk with LVM: vg0's `root` is a mounted ext4, and its `swap_1`,

@@ -205,10 +205,11 @@ fn a_healthy_disk_or_one_in_use_as_a_whole_is_not() {
     let mut ext4 = zeroed(0, 1 << 16);
     let fs = crate::probe::ext::sample::image(0x4, 0x2 | 0x40, 0x1, "data");
     ext4[..fs.len().min(1 << 16)].copy_from_slice(&fs[..fs.len().min(1 << 16)]);
-    let v = dump(&ext4, |_| ());
+    let big = |t: &Tree| super::wholeitself::roomy(t, &["sdb"]);
+    let v = dump(&ext4, big);
     assert_eq!(sdb(&v).get("partition_table"), Some(&Value::Null));
     assert_eq!(sdb(&v).at(&["content", "type"]), Some(&Value::from("ext4")));
-    let w = with(&ext4, |_| ());
+    let w = with(&ext4, big);
     assert!(
         w.len() == 2
             && w[0].starts_with("sdb: ext4 is on the disk itself, in use by nothing here")

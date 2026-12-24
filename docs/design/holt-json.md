@@ -2961,19 +2961,35 @@ not the content.  Now:
     at its end, is none);
   - an MBR has any entry but 0xee ones;
   - nothing bko-holt recognises is on the disk;
-  - what is on it is something load can't make (`commands.rs` `makes`, which
-    asks the plan's own list: ISO 9660, erofs, a dm-verity hash tree, bcache,
-    encrypted or multi-device bcachefs, a JFS with an external log, NTFS and
-    exFAT, another system's filesystems, and an XFS that mkfs.xfs makes none
-    of: one with a realtime section, of one allocation group and a last one
-    too small to stay, or with a log or counts that don't fit; 2026-12-24).
-    As a disk with no table it would have load refuse the whole layout
-    (`unsupported`), which no option answers.  With the table, a disk in no use comes back with an
-    empty GPT, of which dump warns, or, under a protective MBR alone, is
-    refused, marked, and `--leave-out-disk` leaves it out; one that is mounted
-    is refused, and marked.  (Not each disk of a bcachefs on several that is
-    in use, whose mount names no one of them: `content` has it, and the
-    refusal is marked too.)
+  - load does better with it.  dump asks load itself (`load/trial.rs`): the
+    plan of the disks and volumes, the mounts and fstab, with what is on the
+    disk and with the table, each with the option load has for such a disk
+    (`--leave-out-disk`, `--accept-empty`).  The table stays where load refuses
+    nothing more for it, and refuses the content or makes nothing of it: a type
+    load can't make (ISO 9660, erofs, a dm-verity hash tree, bcache, NTFS and
+    exFAT, GELI, another system's filesystems), a feature or size it can't (an
+    ext4 or F2FS with a feature dump can't name, an XFS with a realtime section
+    or that mkfs.xfs makes otherwise, a filesystem bigger than its disk,
+    encrypted or multi-device bcachefs, a JFS with an external log), a btrfs
+    whose default subvolume dump couldn't read, one of two copies with one
+    UUID, a pool that isn't imported, a volume group whose volumes aren't
+    active or that lacks a PV, an XFS's log without the XFS.  Disks that hold
+    parts of one volume group, pool or filesystem are asked about together.
+    (On a system whose backup is its own tree, ZimaOS say, every disk with a
+    pool's label keeps its table: load can only leave another disk out there,
+    and none that has such a label in the dump.)  (2026-12-24; a list of what load can't make had
+    fallen behind load.)  As a disk with no table it would have load refuse the
+    whole layout, which no option answers.  With the table, a disk in no use
+    comes back with an empty GPT, of which dump warns, naming what is on the
+    disk and the way to have it in the dump, if there is one; or, under a
+    protective MBR alone, is refused, marked, and `--leave-out-disk` leaves it
+    out; one that is in use is refused, and marked, and `--accept-empty` takes
+    its name.  Of a bcachefs on several disks that is one of them: the first
+    that the mount's source names (`/dev/sdb:/dev/sdc`), or that has the UUID
+    fstab does, is the `device` or `resolves_to` there.
+
+  A closed LUKS container and an md member whose array doesn't run are taken,
+  though load makes nothing of either: dump has words for each (above).
 
   An md array whose table stays is as a disk whose does (2026-12-24; before,
   dump and load said nothing of one, and the restore stopped at the mount,

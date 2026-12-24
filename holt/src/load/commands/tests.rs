@@ -16345,7 +16345,8 @@ fn grub_passphrase_cost(b: &Built) -> (Option<u64>, Vec<String>) {
         .split(' ')
         .find_map(|w| w.strip_prefix("--pbkdf-force-iterations="))
         .map(|n| n.parse().unwrap());
-    // (Benchmarked, sha256 is said only where the source's hashes differ.)
+    // (With no PBKDF2 keyslot left to go by, none is said: the test root's
+    // volume key digest records none.)
     assert!(c.contains("--hash=sha256 ") || (n.is_none() && !c.contains("--hash=")), "{c}");
     (n, pbkdf_notes(b))
 }
@@ -16657,6 +16658,49 @@ fn a_key_files_stronger_keyslot_leaves_the_cost_of_a_weaker_one_alone() {
                     wrong.push(format!("{what}, GRUB {grub:?}, {slots}: {got:?}, {notes:?}"));
                 }
             }
+        }
+    }
+    assert!(wrong.is_empty(), "{wrong:#?}");
+}
+
+/// Nothing copied, but the PBKDF2 keyslots the passphrase may have opened all
+/// have one hash: the new keyslot gets that one, not the volume key digest's,
+/// which none of them has (F6 of 904f1d11's review: both sha256 beside a
+/// sha512 digest).  Not where an argon2 keyslot may be the passphrase's and
+/// the PBKDF2 ones, a key file's all, have a hash that GRUB may not know: the
+/// digest's then, which it checked, as with no PBKDF2 keyslot of the
+/// passphrase's at all.  The note names the hash, whichever it is.
+#[test]
+fn a_benchmarked_grub_passphrase_gets_the_hash_its_keyslots_agree_on() {
+    let p = |i, n, hash: &str| keyslot(i, "pbkdf2", n).replace("sha256", hash);
+    let argon = keyslot(0, "argon2id", 262_144);
+    let mut wrong = Vec::new();
+    // (the keyslots, the key file's in 1; GRUB; the digest's hash; the new
+    // keyslot's)
+    for (slots, grub, digest, hash) in [
+        (vec![p(0, 1000, "sha256"), p(1, 400_000, "sha256")], GRUB_212, "sha512", "sha256"),
+        (vec![p(0, 1000, "sha256"), p(1, 400_000, "sha256")], GRUB_214, "sha512", "sha256"),
+        (vec![p(0, 1000, "sha512"), p(1, 400_000, "sha512")], GRUB_214, "sha256", "sha512"),
+        (vec![p(0, 1000, "sha512"), p(1, 400_000, "sha256")], GRUB_214, "sha512", "sha256"),
+        (vec![argon.clone(), p(1, 1000, "sha256"), p(2, 1000, "sha256")], GRUB_214, "sha512", "sha256"),
+        (vec![argon.clone(), p(1, 1000, "sha256"), p(2, 1000, "sha512")], GRUB_214, "sha256", "sha256"),
+        (vec![argon.clone(), p(1, 1000, "sha256")], GRUB_212, "sha512", "sha512"),
+    ] {
+        let t = swapped(
+            &with_tab_options(&grub_luks_layout(&slots.join(", "), Some("/etc/keys/root.key"), grub), &["luks", "key-slot=1"]),
+            r#""tokens":[]"#,
+            &format!(r#""tokens":[],"digest_hashes":["{digest}"]"#),
+        );
+        let b = built_from(&t, &[]);
+        let (c, notes) = (root_passphrase(&b), pbkdf_notes(&b));
+        if !(c.contains("--pbkdf=pbkdf2 ")
+            && !c.contains("--pbkdf-force-iterations")
+            && c.matches("--hash=").count() == 1
+            && c.contains(&format!("--hash={hash} "))
+            && notes.len() == 1
+            && notes[0].contains(&format!("gets PBKDF2 with {hash}, which GRUB opens")))
+        {
+            wrong.push(format!("GRUB {grub:?}, digest {digest}, {slots:?}: {c}\n{notes:?}"));
         }
     }
     assert!(wrong.is_empty(), "{wrong:#?}");

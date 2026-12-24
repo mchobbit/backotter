@@ -1789,21 +1789,24 @@ The JSON records how each container was made but never a key.
   of the strongest left: the key file may hold the typed passphrase itself,
   and the keyslots left be other keys'.  (Up to twice, the strongest left is
   copied: cryptsetup benchmarks a keyslot's count as the machine is just
-  then, so two made on one machine differ by chance.)  When the hashes
-  differ, the new keyslot, and the volume key's digest with it, then get
-  sha256.  With no PBKDF2 keyslot to copy, it is PBKDF2 still, its
-  iterations benchmarked on this machine, and a note says so and why (GRUB
-  may take longer to open it than the source's; on a machine slower than the
-  source it may get fewer iterations).  Known limits: an older GRUB with
-  argon2 patched in is taken for the release when its package has GRUB's
-  usual name, or it isn't in the system at all (Libreboot's), so a key
-  file's PBKDF2 cost can then be copied, unsaid; and of several PBKDF2
-  keyslots of one hash the strongest may be a key file's, which costs GRUB
-  more time than the source's did; and with GRUB 2.14 or later an argon2
-  keyslot left out as a key file's isn't compared (its cost is of another
-  kind), so should that key file hold the typed passphrase, a cheap PBKDF2
-  keyslot of another key's lends its cost, unsaid.  The keys follow how the
-  original system unlocked itself (below).
+  then, so two made on one machine differ by chance.)  With no PBKDF2
+  keyslot to copy, it is PBKDF2 still, its iterations benchmarked on this
+  machine, and a note says so and why (GRUB may take longer to open it than
+  the source's; on a machine slower than the source it may get fewer
+  iterations), and names the hash.  That one, the volume key's digest's too,
+  is the one those PBKDF2 keyslots of the source have, or sha256 when their
+  hashes differ.  With none of them left, it is the source's digest's, which
+  GRUB checked; so it is where an argon2 keyslot may be the passphrase's and
+  the PBKDF2 ones have another than sha256, which GRUB may not know.  Known
+  limits: an older GRUB with argon2 patched in is taken for the release when
+  its package has GRUB's usual name, or it isn't in the system at all
+  (Libreboot's), so a key file's PBKDF2 cost can then be copied, unsaid; and
+  of several PBKDF2 keyslots of one hash the strongest may be a key file's,
+  which costs GRUB more time than the source's did; and with GRUB 2.14 or
+  later an argon2 keyslot left out as a key file's isn't compared (its cost
+  is of another kind), so should that key file hold the typed passphrase, a
+  cheap PBKDF2 keyslot of another key's lends its cost, unsaid.  The keys
+  follow how the original system unlocked itself (below).
 - Tokens (systemd-tpm2, systemd-fido2, clevis) can't be restored: they're
   bound to hardware or to keys the backup doesn't hold.  `plan` lists them,
   and `status` reminds the administrator to enroll them again after the

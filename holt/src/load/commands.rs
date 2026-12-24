@@ -5037,7 +5037,13 @@ impl Builder<'_> {
                     .with("dev", n.as_str()),
                 );
             }
-            let mixed_hashes = doubt.as_ref().is_some_and(|d| !d.hashes.is_empty());
+            // (With no keyslot, no more than the hash, of the new keyslot and
+            // the volume key's digest alike: the source's digest's, unless
+            // its PBKDF2 keyslots say another.)
+            let cost = match doubt.as_ref().and_then(|d| d.hash.as_ref()) {
+                Some(h) => vec![format!("--hash={h}")],
+                None => luks2_keyslot_cost(&c, &ks),
+            };
             // Unread, the keyslots aren't known (ks is Null): the unread
             // branch below adds the PBKDF2 alone, with no note here.
             if grub && ks.is_null() && unread.is_none() {
@@ -5070,7 +5076,7 @@ impl Builder<'_> {
                     why.push("the source has no PBKDF2 keyslot of the passphrase's to take the cost of (no keyslot that no token names is PBKDF2, or only one a key file opens, as the dump found or crypttab's key-slot= says)".to_string());
                 }
                 let why = why.join("; and ");
-                let hash = if mixed_hashes { " with sha256" } else { "" };
+                let hash = cost.iter().find_map(|o| o.strip_prefix("--hash=")).map_or(String::new(), |h| format!(" with {h}"));
                 self.coded_note(Note::new(NoteCode::LuksPbkdf, format!("LUKS2 on {dev}: GRUB reads /boot through it (GRUB_ENABLE_CRYPTODISK=y), and {why}: the new passphrase's keyslot gets PBKDF2{hash}, which GRUB opens, with cryptsetup's iterations benchmarked here, not the source's (GRUB may take longer to open it than the source's did, and on a machine slower than the source there may be fewer of them than the source had)")).with("dev", dev.as_str()));
             } else if ks.is_null()
                 && c.get("keyslots")
@@ -5091,14 +5097,7 @@ impl Builder<'_> {
             if let Some(o) = num(&seg, "offset").or(geometry.map(|g| g.0)) {
                 a.push(format!("--offset={}", o / 512));
             }
-            // (With no keyslot, that is the volume key digest's hash alone.
-            // sha256, which the source's PBKDF2 keyslots don't agree on, is
-            // the one GRUB's install tools take a LUKS2 container to need.)
-            if mixed_hashes {
-                a.push("--hash=sha256".into());
-            } else {
-                a.extend(luks2_keyslot_cost(&c, &ks));
-            }
+            a.extend(cost);
             // Unread, the source's PBKDF isn't known: GRUB before 2.14 opens
             // a LUKS2 container by a PBKDF2 keyslot only, never by
             // cryptsetup's default, argon2id.
@@ -16452,6 +16451,13 @@ pub(crate) struct KeyslotDoubt {
     /// Each PBKDF2 keyslot and its hash, in words ("keyslot 1 sha512"), when
     /// they don't all have the same; else empty.
     hashes: Vec<String>,
+    /// The hash for the new keyslot: the one the PBKDF2 ones have, or
+    /// sha256 when they have several, the one GRUB's install tools take a
+    /// LUKS2 container to need.  None, for the volume key digest's, which
+    /// GRUB checks whatever keyslot it opens, when none is recorded, or when
+    /// it is another than sha256 and the passphrase's may be an argon2 one:
+    /// the PBKDF2 ones may all be key files' then, and GRUB not know it.
+    hash: Option<String>,
     /// The PBKDF2 keyslots left out as key files' that have more than
     /// `KEY_FILE_KEYSLOT_MARGIN` times the iterations of the one whose cost
     /// would be copied else, each with its own ("keyslot 0 (400000
@@ -16517,6 +16523,11 @@ pub(crate) fn luks_grub_passphrase_keyslot(
     let mut all = of(c, pbkdf2);
     all.retain(|k| left.contains(k) || stronger.contains(k));
     let mixed = several(&all);
+    let agreed = match hash(&all[0]) {
+        _ if mixed => Some("sha256".to_string()),
+        h if costly.is_empty() => h,
+        h => h.filter(|h| h == "sha256"),
+    };
     let costs = |k: &Value| format!("{} ({} iterations)", keyslots_called(&[id(k)]), its(k).unwrap_or(0));
     let named = |k: &Value| {
         let h = hash(k).unwrap_or_else(|| "not recorded".into());
@@ -16526,6 +16537,7 @@ pub(crate) fn luks_grub_passphrase_keyslot(
         argon2: costly.iter().map(id).collect(),
         pbkdf2: all.iter().map(id).collect(),
         hashes: if mixed { all.iter().map(named).collect() } else { Vec::new() },
+        hash: agreed,
         stronger: stronger.iter().map(costs).collect(),
         strongest: costs(strongest),
     })

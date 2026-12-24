@@ -24,14 +24,18 @@ use std::collections::{BTreeMap, BTreeSet};
 use std::path::{Path, PathBuf};
 
 /// The marks (`status::disk_marks`) of what load left on each target, one
-/// content a line: `OLDER` than this session's partition stage, or `MADE` by
-/// load.  Once a stage from mount on has ended well only the disk's own line
-/// stays: what is there is in use, whoever made it.  None on a disk this
-/// session's load made nothing on.  (In `RUN_DIR`: a reboot forgets them.)
+/// content a line: `OLDER` than this session's partition stage, `MADE` by
+/// load, or `BEGUN`.  Once a stage from mount on has ended well only the
+/// disk's own line stays: what is there is in use, whoever made it.  None on
+/// a disk this session's load made nothing on.  (In `RUN_DIR`: a reboot
+/// forgets them.)
 pub(crate) const LEFT: &str = "left";
 
 const OLDER: &str = "older";
 const MADE: &str = "made";
+/// An array, container or volume group that an assemble stage had made when
+/// it stopped.
+const BEGUN: &str = "begun";
 /// Another line of theirs: no format stage has ended since the partition
 /// stage.
 const DUE: &str = "due";
@@ -50,6 +54,9 @@ pub(crate) struct Left {
     pub(crate) due: bool,
     older: BTreeSet<String>,
     made: BTreeSet<String>,
+    /// None once assemble has ended or format begins: what is in a container
+    /// from then on may be too far into it for `CONTAINER_HEAD` to show.
+    begun: BTreeSet<String>,
 }
 
 pub(crate) fn left(mapping: &Mapping, system: &System, sys: &Sys) -> Left {
@@ -60,6 +67,7 @@ pub(crate) fn left(mapping: &Mapping, system: &System, sys: &Sys) -> Left {
             match l.split_once(' ') {
                 Some((OLDER, sha)) => _ = out.older.insert(sha.into()),
                 Some((MADE, sha)) => _ = out.made.insert(sha.into()),
+                Some((BEGUN, sha)) => _ = out.begun.insert(sha.into()),
                 None if l == DUE => out.due |= sure,
                 _ => {}
             }
@@ -76,8 +84,9 @@ pub(crate) fn here(mapping: &Mapping, system: &System, sys: &Sys) -> bool {
 
 impl Left {
     fn knows(&self, f: &Found) -> bool {
+        let all = [&self.older, &self.made, &self.begun];
         let sha = f.sha.as_ref();
-        sha.is_some_and(|s| self.older.contains(s) || self.made.contains(s))
+        sha.is_some_and(|s| all.iter().any(|x| x.contains(s)))
     }
 
     /// The marks' lines.
@@ -87,7 +96,11 @@ impl Left {
         } else {
             String::new()
         };
-        for (what, shas) in [(OLDER, &self.older), (MADE, &self.made)] {
+        for (what, shas) in [
+            (OLDER, &self.older),
+            (MADE, &self.made),
+            (BEGUN, &self.begun),
+        ] {
             for sha in shas {
                 s += &format!("{what} {sha}\n");
             }
@@ -457,17 +470,22 @@ impl Before {
         }
     }
 
-    /// The marks' lines as the partition stage begins, which has the leave to
-    /// wipe all that is there.
-    pub(crate) fn wiping(&self) -> String {
-        self.wiped().text()
+    /// The marks' lines as stage S begins: partition has the leave to wipe
+    /// all that is there.
+    pub(crate) fn begins(&self, s: Stage) -> String {
+        if s == Stage::Partition {
+            return self.wiped().text();
+        }
+        let mut left = self.known.clone();
+        left.begun.clear();
+        left.text()
     }
 
     fn wiped(&self) -> Left {
         Left {
             due: true,
             older: self.there.iter().flatten().cloned().collect(),
-            made: BTreeSet::new(),
+            ..Left::default()
         }
     }
 
@@ -489,6 +507,9 @@ impl Before {
             Stage::Format if ended => Left::default(),
             _ => self.known.clone(),
         };
+        if ended || s == Stage::Format {
+            left.begun.clear();
+        }
         for (p, f) in looked_at(&TAKING, layout, mapping, system, built, sys) {
             let new = !left.knows(&f) && !self.unknown.contains(&f.sha);
             let Some(sha) = f.sha else { continue };
@@ -501,9 +522,11 @@ impl Before {
                     left.older.insert(sha);
                 }
                 // Run again, assemble makes anew what it had made when it
-                // stopped.  Not so what it made to its end: what is made in
-                // a container from then on may be too far into it to show.
-                (Stage::Assemble, Stage::Assemble) if new && !ended => _ = left.made.insert(sha),
+                // stopped.
+                (Stage::Assemble, Stage::Assemble) if new && !ended => {
+                    left.begun.insert(sha);
+                }
+                (_, Stage::Assemble) => {}
                 // An XFS's log too, in a partition of its own.
                 (Stage::Format, at) if new || ended && at == Stage::Format => {
                     left.made.insert(sha);
@@ -522,7 +545,8 @@ pub(crate) fn all_older(layout: &Layout, opts: &Options, sys: &Sys) {
     let p = super::plan::check(layout, opts, sys);
     let (m, system) = (&p.mapping, &p.system);
     let was = Before::look(layout, m, system, &p.built, sys);
-    for (path, text) in status::disk_marks(LEFT, &was.wiping(), m, system, sys) {
+    let marks = was.begins(Stage::Partition);
+    for (path, text) in status::disk_marks(LEFT, &marks, m, system, sys) {
         let path = sys.p(&path);
         std::fs::create_dir_all(path.parent().unwrap()).unwrap();
         std::fs::write(path, text).unwrap();

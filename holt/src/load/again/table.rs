@@ -21,9 +21,54 @@ enum On {
     Array,
     /// A LUKS container, whose content is noise once it is made again.
     Luks,
+    /// A logical volume behind the swap one: too far into the partition for
+    /// what is in it to show there.
+    Volume,
+    /// The same in a LUKS container.
+    LuksVolume,
 }
 
-const ON: [On; 3] = [On::Partition, On::Array, On::Luks];
+const ON: [On; 5] = [
+    On::Partition,
+    On::Array,
+    On::Luks,
+    On::Volume,
+    On::LuksVolume,
+];
+
+impl On {
+    fn luks(self) -> bool {
+        matches!(self, On::Luks | On::LuksVolume)
+    }
+
+    fn lvm(self) -> bool {
+        matches!(self, On::Volume | On::LuksVolume)
+    }
+
+    /// Whether two disks may have a restore each: not where that is a volume
+    /// group each that LVM sees, as both have one name.
+    fn on_both(self) -> bool {
+        self != On::Volume
+    }
+
+    /// In the command that makes the file system of /.
+    fn mkfs(self) -> &'static str {
+        if self.lvm() {
+            "/dev/mapper/vg0-root"
+        } else {
+            "mkfs.btrfs"
+        }
+    }
+}
+
+/// How far the command that a run stops at has come.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum Far {
+    Before,
+    PartWay,
+    Done,
+}
+use Far::{Before, Done, PartWay};
 const JSON: [&[&str]; 2] = [&[], &["--json"]];
 const DISKS: [&str; 2] = ["vdb", "vdc"];
 /// How much of a container is its header, and where the data of an array
@@ -44,12 +89,18 @@ struct Disks {
     raw: RefCell<BTreeMap<String, Vec<u8>>>,
     /// What the array or the container on a disk (vdb) holds.
     inside: RefCell<BTreeMap<String, Vec<u8>>>,
-    /// The disk whose array or container is open, and the one mounted.
+    /// Whether the disk's third partition, or the container in it, is a
+    /// physical volume (false: in no group yet).
+    volumes: RefCell<BTreeMap<String, bool>>,
+    /// The disk whose array, container or group is open, and the one mounted.
     open: RefCell<Option<String>>,
+    /// Its volume group's too.
+    active: Cell<bool>,
     mounted: RefCell<Option<String>>,
-    /// Where a run stops, once: the first command with this in it, before
-    /// its work or (true) after some of it.
-    stop: Cell<Option<(&'static str, bool)>>,
+    /// By hand /boot is left as format made it.
+    boot_left: Cell<bool>,
+    /// Where a run stops, once: the first command with this in it.
+    stop: Cell<Option<(&'static str, Far)>>,
     /// Counts what was made, as no two file systems are the same.
     made: Cell<u8>,
 }
@@ -68,9 +119,22 @@ impl Disks {
                 );
                 Rescue::new(name, &l, &PARTS, 0)
             }
+            On::Volume | On::LuksVolume => {
+                let l = sample::fittable_lvm(on.luks())
+                    .replacen(r#""stripes": ["pv0", 0]"#, r#""stripes": ["pv0", 128]"#, 1)
+                    .replacen(r#""stripes": ["pv0", 3252]"#, r#""stripes": ["pv0", 0]"#, 1)
+                    .replacen(
+                        r#""key_file": "/etc/keys/root.key""#,
+                        r#""key_file": null"#,
+                        1,
+                    );
+                Rescue::new(name, &l, &PARTS, 0)
+            }
         };
         let r = r.with_serials();
-        r.t.file("/usr/sbin/cryptsetup", "");
+        for p in ["cryptsetup", "pvcreate", "vgcfgrestore", "vgchange", "vgs"] {
+            r.t.file(&format!("/usr/sbin/{p}"), "");
+        }
         let d = Self {
             t: r.t,
             s: r.s,
@@ -79,8 +143,11 @@ impl Disks {
             parts: if on == On::Array { &PARTS[2..] } else { &PARTS },
             raw: RefCell::default(),
             inside: RefCell::default(),
+            volumes: RefCell::default(),
             open: RefCell::default(),
+            active: Cell::default(),
             mounted: RefCell::default(),
+            boot_left: Cell::default(),
             stop: Cell::default(),
             made: Cell::default(),
         };
@@ -88,6 +155,7 @@ impl Disks {
             d.t.disk(disk, &format!("253:{}", 16 * (i + 1)), &[], 512)
                 .file(&format!("/sys/block/{disk}/size"), "33554432\n")
                 .file(&format!("/sys/block/{disk}/serial"), format!("{serial}\n"));
+            let used = used && (i == 0 || on.on_both());
             d.table(disk, used);
             if used {
                 for s in [Stage::Assemble, Stage::Format, Stage::Mount] {
@@ -137,6 +205,9 @@ impl Disks {
             let was = all.take();
             all.replace(was.into_iter().map(|(p, is)| (other(&p), is)).collect());
         }
+        let was = self.volumes.take().into_iter();
+        self.volumes
+            .replace(was.map(|(d, is)| (other(&d), is)).collect());
         let there = DISKS.map(|d| self.s.exists(&format!("/dev/{d}3")));
         for (i, disk) in DISKS.into_iter().enumerate() {
             let serial = format!("{}\n", serials[1 - i]);
@@ -164,70 +235,98 @@ impl Disks {
 
     /// BYTES are what / holds on DISK.
     fn set_root(&self, disk: &str, bytes: Vec<u8>) {
-        if self.on == On::Partition {
-            return self.put(&format!("{disk}3"), bytes);
+        match self.on {
+            On::Partition => return self.put(&format!("{disk}3"), bytes),
+            On::Array => self.fill(disk, DATA, &bytes),
+            On::Luks => self.fill(disk, HEADER, &bytes),
+            On::Volume | On::LuksVolume => {}
         }
-        // Encrypted, nothing of it is recognised, but it is there.
-        let (head, key) = match self.on {
-            On::Luks => (HEADER, 0x5a),
-            _ => (DATA, 0),
-        };
-        let p = format!("{disk}3");
-        let mut is = self.raw.borrow()[&p].clone();
-        is.resize(head, 0);
-        is.extend(bytes.iter().map(|b| b ^ key));
-        self.put(&p, is);
         self.inside.borrow_mut().insert(disk.into(), bytes);
         self.show(disk);
     }
 
-    /// DISK's array or container shows what it holds, where it is open.
+    /// DISK's third partition has BYTES from AT on: encrypted, nothing of
+    /// them is recognised, but they are there.
+    fn fill(&self, disk: &str, at: usize, bytes: &[u8]) {
+        let key = if self.on.luks() { 0x5a } else { 0 };
+        let p = format!("{disk}3");
+        let mut is = self.raw.borrow().get(&p).cloned().unwrap_or_default();
+        is.resize(at, 0);
+        is.extend(bytes.iter().map(|b| b ^ key));
+        self.put(&p, is);
+    }
+
+    /// DISK's array, container or volume shows what it holds, where it is
+    /// open.
     fn show(&self, disk: &str) {
-        if self.open.borrow().as_deref() == Some(disk) {
-            self.t
-                .file(&format!("/dev/{}", self.kname()), self.root(disk));
+        let is_open = self.open.borrow().as_deref() == Some(disk);
+        if is_open && (self.active.get() || !self.on.lvm()) {
+            let at = self.s.p(&self.node(disk));
+            std::fs::write(at, self.root(disk)).unwrap();
         }
     }
 
-    /// The kernel's name for the array or the container, once it is open.
-    fn kname(&self) -> &'static str {
-        if self.on == On::Array {
-            "md127"
-        } else {
-            "dm-0"
-        }
-    }
-
-    /// DISK's array or container (None: neither's) is the one that is open,
-    /// as the kernel and udev show it: its node a link to the device, which
-    /// has the partition under it.
-    fn opened(&self, disk: Option<&str>) {
-        if self.on == On::Partition {
-            return;
-        }
-        let (node, name) = (self.node(DISKS[0]), self.kname());
-        let block = format!("/sys/block/{name}");
-        for d in DISKS {
-            let _ = std::fs::remove_file(self.t.p(&holder(d, name)));
-        }
-        for p in [node.as_str(), &format!("/dev/{name}")] {
-            let _ = std::fs::remove_file(self.t.p(p));
-        }
-        let _ = std::fs::remove_dir_all(self.t.p(&block));
+    /// DISK's array, container or group (None: neither's) is what is open,
+    /// and its volumes where they are ACTIVE, as the kernel and udev show
+    /// it: each node a link to the device, which has what it is on under it.
+    fn opened(&self, disk: Option<&str>, active: bool) {
+        const DEVS: [(&str, &str, &str, &str); 4] = [
+            ("md127", "9:127", "/dev/md/0", ""),
+            (
+                "dm-0",
+                "252:0",
+                "/dev/mapper/cryptroot",
+                "CRYPT-LUKS2-a3a3a3a3000040008000000000000003-cryptroot",
+            ),
+            (
+                "dm-1",
+                "252:1",
+                "/dev/mapper/vg0-root",
+                "LVM-bkoLVM00000000000000000000000002bkoLVM00000000000000000000000003",
+            ),
+            (
+                "dm-2",
+                "252:2",
+                "/dev/mapper/vg0-swap",
+                "LVM-bkoLVM00000000000000000000000002bkoLVM00000000000000000000000004",
+            ),
+        ];
         *self.open.borrow_mut() = disk.map(Into::into);
+        self.active.set(active);
+        for (name, _, node, _) in DEVS {
+            for p in [node, &format!("/dev/{name}")] {
+                let _ = std::fs::remove_file(self.t.p(p));
+            }
+            let _ = std::fs::remove_dir_all(self.t.p(&format!("/sys/block/{name}")));
+            for d in DISKS {
+                let _ = std::fs::remove_file(self.t.p(&holder(d, name)));
+            }
+        }
         let Some(disk) = disk else { return };
-        let array = self.on == On::Array;
-        self.t
-            .disk(name, if array { "9:127" } else { "252:0" }, &[], 512)
-            .file(&format!("{block}/size"), "27000000\n")
-            .file(&format!("{block}/slaves/{disk}3"), "")
-            .file(&holder(disk, name), "")
-            .symlink(&node, &format!("../{name}"));
-        if !array {
-            let uuid = "CRYPT-LUKS2-a3a3a3a3000040008000000000000003-cryptroot\n";
+        let there = |name: &str| match name {
+            "md127" => self.on == On::Array,
+            "dm-0" => self.on.luks(),
+            _ => active,
+        };
+        for (name, dev, node, uuid) in DEVS.into_iter().filter(|x| there(x.0)) {
+            let block = format!("/sys/block/{name}");
+            let in_luks = self.on.luks() && name != "dm-0";
+            let (under, holder) = if in_luks {
+                ("dm-0".into(), format!("/sys/block/dm-0/holders/{name}"))
+            } else {
+                (format!("{disk}3"), holder(disk, name))
+            };
             self.t
-                .file(&format!("{block}/dm/name"), "cryptroot\n")
-                .file(&format!("{block}/dm/uuid"), uuid);
+                .disk(name, dev, &[], 512)
+                .file(&format!("{block}/size"), "27000000\n")
+                .file(&format!("{block}/slaves/{under}"), "")
+                .file(&holder, "")
+                .symlink(node, &format!("../{name}"));
+            if !uuid.is_empty() {
+                self.t
+                    .file(&format!("{block}/dm/name"), format!("{}\n", &node[12..]))
+                    .file(&format!("{block}/dm/uuid"), format!("{uuid}\n"));
+            }
         }
         self.show(disk);
     }
@@ -238,6 +337,7 @@ impl Disks {
             On::Partition => format!("/dev/{disk}3"),
             On::Array => "/dev/md/0".into(),
             On::Luks => "/dev/mapper/cryptroot".into(),
+            On::Volume | On::LuksVolume => "/dev/mapper/vg0-root".into(),
         }
     }
 
@@ -266,25 +366,34 @@ impl Disks {
         if stop.is_some() {
             self.stop.set(None);
         }
-        if let Some((_, false)) = stop {
+        let far = stop.map(|(_, far)| far);
+        if far == Some(Before) {
             return Err("it failed".into());
         }
-        self.work(c, &w, stop.is_some())?;
-        match stop {
+        self.work(c, &w, far == Some(PartWay))?;
+        match far {
             None => Ok(Vec::new()),
-            Some(_) => Err("it failed part way".into()),
+            Some(far) => Err(format!("it failed: {far:?}")),
         }
     }
 
-    /// `step`'s work; only some of a copy's when STOPS.
+    /// `step`'s work; only some of it when STOPS.
     fn work(&self, c: &Cmd, w: &str, stops: bool) -> Result<(), String> {
         let last = w.rsplit(' ').next().unwrap_or_default();
+        let is_open = self.open.borrow().clone();
         let busy = |disk: &str| {
             let on = [&self.open, &self.mounted];
             if on.iter().any(|x| x.borrow().as_deref() == Some(disk)) {
                 return Err(format!("/dev/{disk}: Device or resource busy"));
             }
             Ok(())
+        };
+        // Of the group: the disk it is on.
+        let vg = || match w.split("/dev/vd").nth(1) {
+            Some(part) => Ok(format!("vd{}", &part[..1])),
+            None => is_open
+                .clone()
+                .ok_or("the container isn't open".to_string()),
         };
         let prog = c.argv.first().map_or("", String::as_str);
         match prog {
@@ -309,7 +418,14 @@ impl Disks {
                     if zeroed.contains(&at) {
                         self.put(&format!("{disk}{i}"), Vec::new());
                     }
-                    let data = if self.on == On::Array { FAR } else { 0 };
+                    let data = match self.on {
+                        On::Array => FAR,
+                        On::Volume | On::LuksVolume => 512 << 20,
+                        _ => 0,
+                    };
+                    if i == 3 && zeroed.contains(&at) {
+                        self.volumes.borrow_mut().remove(disk);
+                    }
                     if i == 3 && zeroed.contains(&(at + data)) {
                         self.inside.borrow_mut().remove(disk);
                     }
@@ -318,7 +434,7 @@ impl Disks {
             "mdadm" if w.contains("--create") => {
                 let disk = self.disk_of(last)?;
                 busy(&disk)?;
-                if self.open.borrow().is_some() {
+                if is_open.is_some() {
                     return Err("another disk's is open".into());
                 }
                 let mut sb = crate::probe::md::sample::v1(DATA, 4096, "deb13:0", 1, 0, 0);
@@ -328,7 +444,7 @@ impl Disks {
                 self.put(&format!("{disk}3"), sb);
                 self.set_root(&disk, self.root(&disk));
                 if !stops {
-                    self.opened(Some(&disk));
+                    self.opened(Some(&disk), false);
                 }
             }
             "cryptsetup" if w.contains("luksFormat") => {
@@ -338,6 +454,7 @@ impl Disks {
                 let mut img = crate::probe::luks::sample::luks2(uuid, "");
                 img.truncate(HEADER);
                 self.inside.borrow_mut().remove(&disk);
+                self.volumes.borrow_mut().remove(&disk);
                 self.put(&format!("{disk}3"), self.unlike(img, HEADER - 1));
             }
             _ if w.contains("mdadm --assemble") || w.contains("cryptsetup open") => {
@@ -346,11 +463,49 @@ impl Disks {
                 if self.raw.borrow()[&format!("{disk}3")].is_empty() {
                     return Err("nothing is there to open".into());
                 }
-                let is_open = self.open.borrow().clone();
                 if is_open.is_some_and(|x| x != disk) {
                     return Err("another disk's is open".into());
                 }
-                self.opened(Some(&disk));
+                self.opened(Some(&disk), self.active.get());
+            }
+            "pvcreate" => {
+                let disk = vg()?;
+                let was = self.volumes.borrow().get(&disk).copied();
+                if was == Some(true) {
+                    return Err("can't initialize a PV of vg0 without -ff".into());
+                }
+                let mut pv = crate::probe::lvm::sample::pv(512, 1 << 20);
+                pv.truncate(HEADER);
+                pv[544..576].copy_from_slice(b"bkoLVM00000000000000000000000001");
+                let head = if self.on.luks() { HEADER } else { 0 };
+                self.fill(&disk, head, &self.unlike(pv, 0));
+                self.volumes.borrow_mut().insert(disk, false);
+            }
+            "vgcfgrestore" => {
+                let disk = vg()?;
+                if self.active.get() || !self.volumes.borrow().contains_key(&disk) {
+                    return Err("vg0: active volumes, or no PV".into());
+                }
+                if !stops {
+                    self.volumes.borrow_mut().insert(disk, true);
+                }
+            }
+            _ if w.contains("vgchange") && w.contains("--activate y") => {
+                let disk = vg()?;
+                if self.volumes.borrow().get(&disk) != Some(&true) {
+                    return Err("volume group vg0 not found".into());
+                }
+                if is_open.is_some_and(|x| x != disk) {
+                    return Err("another disk's is open".into());
+                }
+                self.opened(Some(&disk), true);
+            }
+            _ if w.contains("vgchange") && w.contains("--activate n") => {
+                if let Some(disk) = &is_open {
+                    busy_tree(&self.mounted, disk)?;
+                }
+                let luks = self.on.luks();
+                self.opened(is_open.as_deref().filter(|_| luks), false);
             }
             "mke2fs" | "mkswap" | "mkfs.btrfs" => {
                 let node = c.argv.iter().rfind(|x| x.starts_with("/dev/")).unwrap();
@@ -358,11 +513,25 @@ impl Disks {
                 if self.mounted.borrow().as_deref() == Some(disk.as_str()) {
                     return Err(format!("{node} is mounted"));
                 }
+                let volume = node.strip_prefix("/dev/mapper/vg0-");
                 if prog == "mke2fs" {
                     let img = crate::probe::ext::sample::image(0, 0, 0, "");
-                    let uuid = "0b0e2c6e-1111-4222-8333-444455556666";
+                    let uuid = match volume {
+                        Some(_) => "e4e4e4e4-0000-4000-8000-000000000004",
+                        None => "0b0e2c6e-1111-4222-8333-444455556666",
+                    };
                     let img = self.unlike(with_uuid(img, 1024 + 104, uuid), 0);
-                    self.put(&node[5..], img);
+                    if volume.is_some() {
+                        self.set_root(&disk, img);
+                    } else {
+                        self.put(&node[5..], img);
+                    }
+                } else if volume.is_some() {
+                    let img = crate::probe::misc::sample::swap(16, "");
+                    let uuid = "5e5e5e5e-0000-4000-8000-000000000009";
+                    let img = with_uuid(img, 1036, uuid);
+                    self.fill(&disk, 3 * HEADER, &img);
+                    self.t.file("/dev/dm-2", img);
                 } else if prog == "mkswap" {
                     let img = crate::probe::misc::sample::swap(16, "");
                     let uuid = "5e5e5e5e-0000-4000-8000-000000000002";
@@ -377,6 +546,10 @@ impl Disks {
                 let node = &c.argv[c.argv.len() - 2];
                 self.mount(&self.disk_of(node)?, node);
             }
+            "mount" if last == "/mnt/bko-target/boot" => {
+                let disk = self.mounted.borrow().clone().ok_or("nothing is mounted")?;
+                self.mount_boot(&disk);
+            }
             _ if w.contains("umount") && last == "/mnt/bko-target"
                 || w.contains("then umount --recursive /mnt/bko-target;") =>
             {
@@ -385,10 +558,13 @@ impl Disks {
                 *self.mounted.borrow_mut() = None;
             }
             _ if w.contains("mdadm --stop") || w.contains("cryptsetup close") => {
-                if let Some(disk) = self.open.borrow().as_ref() {
+                if let Some(disk) = &is_open {
                     busy_tree(&self.mounted, disk)?;
                 }
-                self.opened(None);
+                if self.active.get() {
+                    return Err("Device cryptroot is still in use".into());
+                }
+                self.opened(None, false);
             }
             _ if c.archiver && !w.contains(" restore --help ") => {
                 let disk = self.mounted.borrow().clone().ok_or("nothing is mounted")?;
@@ -400,14 +576,13 @@ impl Disks {
     }
 
     fn mount(&self, disk: &str, node: &str) {
-        let boot = match self.on {
-            On::Array => String::new(),
-            _ => format!("37 36 253:1 / /mnt/bko-target/boot rw,relatime - ext4 /dev/{disk}1 rw\n"),
+        let is = if self.on.lvm() {
+            "252:1 / /mnt/bko-target rw,relatime - ext4"
+        } else {
+            "0:44 / /mnt/bko-target rw,relatime - btrfs"
         };
-        self.t.file(
-            "/proc/self/mountinfo",
-            format!("36 35 0:44 / /mnt/bko-target rw,relatime - btrfs {node} rw\n{boot}"),
-        );
+        self.t
+            .file("/proc/self/mountinfo", format!("36 35 {is} {node} rw\n"));
         *self.mounted.borrow_mut() = Some(disk.into());
         self.t
             .dir("/mnt/bko-target/boot")
@@ -415,11 +590,24 @@ impl Disks {
         self.add(disk, "[mounted]");
     }
 
-    /// Writes TEXT into DISK's file systems.
+    fn mount_boot(&self, disk: &str) {
+        let there = self.s.read("/proc/self/mountinfo").unwrap();
+        let boot =
+            format!("37 36 253:1 / /mnt/bko-target/boot rw,relatime - ext4 /dev/{disk}1 rw\n");
+        self.t.file("/proc/self/mountinfo", there + &boot);
+        self.add_to_boot(disk, "[mounted]");
+    }
+
+    fn add_to_boot(&self, disk: &str, text: &str) {
+        let boot = self.boot(disk).unwrap_or_default();
+        self.put(&format!("{disk}1"), [&boot, text.as_bytes()].concat());
+    }
+
+    /// Writes TEXT into DISK's file systems that are mounted.
     fn add(&self, disk: &str, text: &str) {
-        let boot = self.boot(disk);
-        if let Some(boot) = boot.filter(|_| self.on != On::Array) {
-            self.put(&format!("{disk}1"), [&boot, text.as_bytes()].concat());
+        let there = self.s.read("/proc/self/mountinfo").unwrap();
+        if there.contains(" /mnt/bko-target/boot ") {
+            self.add_to_boot(disk, text);
         }
         self.set_root(disk, [&self.root(disk), text.as_bytes()].concat());
         self.tree(disk);
@@ -444,8 +632,7 @@ impl Disks {
     }
 
     fn has(&self, disk: &str, what: &str) -> bool {
-        let root = self.root(disk);
-        root.windows(what.len()).any(|w| w == what.as_bytes())
+        holds(&self.root(disk), what)
     }
 
     fn whole(&self, disk: &str) -> bool {
@@ -471,28 +658,54 @@ impl Disks {
                 run(&format!("dd if=/dev/zero of=/dev/{disk} bs=1M count=16384"));
                 run(&format!("sfdisk /dev/{disk}"));
             }
-            Stage::Assemble if is_open => {}
-            Stage::Assemble if self.on == On::Luks => {
-                let p = format!("{disk}3");
-                if self.raw.borrow().get(&p).is_none_or(Vec::is_empty) {
-                    run(&format!("cryptsetup luksFormat /dev/{p}"));
-                }
-                run(&format!("cryptsetup open /dev/{p} cryptroot"));
-            }
-            Stage::Assemble if self.on == On::Array => {
+            Stage::Assemble if self.on == On::Array && !is_open => {
                 run(&format!("mdadm --create /dev/md/0 /dev/{disk}3"));
+            }
+            Stage::Assemble if self.on != On::Array => {
+                let p = format!("{disk}3");
+                if self.on.luks() && !is_open {
+                    if self.raw.borrow().get(&p).is_none_or(Vec::is_empty) {
+                        run(&format!("cryptsetup luksFormat /dev/{p}"));
+                    }
+                    run(&format!("cryptsetup open /dev/{p} cryptroot"));
+                }
+                if self.on.lvm() && !self.active.get() {
+                    let on = if self.on.luks() {
+                        "mapper/cryptroot"
+                    } else {
+                        &p
+                    };
+                    if !self.volumes.borrow().contains_key(disk) {
+                        run(&format!("pvcreate /dev/{on}"));
+                    }
+                    if !self.volumes.borrow()[disk] {
+                        run(&format!("vgcfgrestore --devices /dev/{on} vg0"));
+                    }
+                    run(&format!("vgchange --devices /dev/{on} --activate y vg0"));
+                }
             }
             Stage::Format => {
                 if self.on != On::Array {
                     run(&format!("mke2fs /dev/{disk}1"));
                     run(&format!("mkswap /dev/{disk}2"));
                 }
-                run(&format!("mkfs.btrfs {}", self.node(disk)));
+                if self.on.lvm() {
+                    run("mke2fs /dev/mapper/vg0-root");
+                    run("mkswap /dev/mapper/vg0-swap");
+                } else {
+                    run(&format!("mkfs.btrfs {}", self.node(disk)));
+                }
             }
-            Stage::Mount => run(&format!("mount {} /mnt/bko-target", self.node(disk))),
+            Stage::Mount => {
+                run(&format!("mount {} /mnt/bko-target", self.node(disk)));
+                if self.on != On::Array && !self.boot_left.get() {
+                    run(&format!("mount /dev/{disk}1 /mnt/bko-target/boot"));
+                }
+            }
             Stage::Restore => self.copy(disk, "A", true),
             Stage::Close => {
                 run("umount /mnt/bko-target");
+                run("vgchange --activate n vg0");
                 run("mdadm --stop /dev/md/0");
             }
             _ => {}
@@ -504,7 +717,7 @@ impl Disks {
     fn go(&self, disk: &str, snap: &str, a: &[&str]) -> (u8, String, Vec<String>) {
         let mut o = opts(snap, a);
         o.maps = vec![("vda".into(), disk.into())];
-        if self.on == On::Luks {
+        if self.on.luks() {
             let key = opts(snap, &["--key-file", "cryptroot=/k/pw"]);
             o.key_files = key.key_files;
         }
@@ -527,16 +740,25 @@ impl Disks {
     /// finished there stays as it was, a copy adds its own backup's files to
     /// nobody else's, and a snapshot to go on with is the one there.
     fn try_it(&self, disk: &str, snap: &str, a: &[&str]) -> Result<(), String> {
-        let was = DISKS.map(|d| (d, self.finished(d), self.root(d), self.boot(d)));
+        let is = |d| (self.finished(d), self.root(d), self.boot(d), self.group(d));
+        let was = DISKS.map(|d| (d, is(d)));
         let (code, text, ran) = self.go(disk, snap, a);
         let say = |what: &str| format!("{disk} {} {a:?}: exit {code}: {what}: {text}", &snap[..4]);
-        for (d, finished, root, boot) in was {
+        for (d, (finished, root, boot, group)) in was {
             let files = self.files(d);
             right(files.len() < 2, || say(&format!("{files} on {d}")))?;
-            let same = self.root(d) == root && self.boot(d) == boot;
+            let same = self.root(d) == root && self.boot(d) == boot && self.group(d) == group;
             let grew = |now: &[u8], was: &[u8]| now.starts_with(was);
+            // (A /boot that was never mounted has nothing to lose.)
+            let used = boot.unwrap_or_default();
+            let used = if holds(&used, "[mounted]") {
+                &used
+            } else {
+                &[][..]
+            };
             let kept = grew(&self.root(d), &root)
-                && grew(&self.boot(d).unwrap_or_default(), &boot.unwrap_or_default());
+                && grew(&self.boot(d).unwrap_or_default(), used)
+                && self.group(d) == group;
             right(same || d == disk && (kept || !finished), || {
                 say(&format!("{d} made anew"))
             })?;
@@ -558,6 +780,12 @@ impl Disks {
         self.whole(disk) && self.files(disk) != "O"
     }
 
+    /// What DISK's volume group is in, without which its volumes are lost.
+    fn group(&self, disk: &str) -> Option<Vec<u8>> {
+        let part = self.raw.borrow().get(&format!("{disk}3")).cloned();
+        part.filter(|_| self.on.lvm())
+    }
+
     /// What /boot holds on DISK.
     fn boot(&self, disk: &str) -> Option<Vec<u8>> {
         self.raw.borrow().get(&format!("{disk}1")).cloned()
@@ -570,6 +798,10 @@ impl Disks {
             self.by_hand(&disk, Stage::Close);
         }
     }
+}
+
+fn holds(bytes: &[u8], what: &str) -> bool {
+    bytes.windows(what.len()).any(|w| w == what.as_bytes())
 }
 
 fn right(ok: bool, say: impl FnOnce() -> String) -> Result<(), String> {
@@ -594,11 +826,10 @@ fn busy_tree(mounted: &RefCell<Option<String>>, disk: &str) -> Result<(), String
 enum By {
     Load,
     Hand,
-    /// Load's stopped at this command, before its work or after some; then
-    /// load's again.
-    Again(&'static str, bool),
+    /// Load's stopped at this command; then load's again.
+    Again(&'static str, Far),
     /// The same, and the rest by hand.
-    Rest(&'static str, bool),
+    Rest(&'static str, Far),
 }
 
 /// The ways through a restore's stages.
@@ -608,35 +839,48 @@ fn ways(on: On) -> [Vec<By>; 7] {
         vec![
             Load,
             Hand,
-            Again("sfdisk ", true),
-            Rest("sfdisk ", false),
-            Rest("sfdisk ", true),
+            Again("sfdisk ", PartWay),
+            Rest("sfdisk ", Before),
+            Rest("sfdisk ", PartWay),
         ],
         match on {
             On::Partition => vec![Load],
-            On::Array => vec![Load, Hand, Rest("mdadm --create", true)],
+            On::Array => vec![Load, Hand, Rest("mdadm --create", PartWay)],
             On::Luks => vec![
                 Load,
                 Hand,
-                Again("cryptsetup open", false),
-                Rest("cryptsetup open", false),
-                Rest("cryptsetup open", true),
+                Again("cryptsetup open", Before),
+                Rest("cryptsetup open", Before),
+                Rest("cryptsetup open", Done),
+            ],
+            On::Volume => vec![
+                Load,
+                Hand,
+                Again("pvcreate", Before),
+                Rest("pvcreate", Done),
+            ],
+            On::LuksVolume => vec![
+                Load,
+                Hand,
+                Again("cryptsetup open", Before),
+                Rest("pvcreate", Before),
+                Rest("vgcfgrestore", Done),
             ],
         },
         vec![
             Load,
             Hand,
-            Again("mkfs.btrfs", false),
-            Again("mkfs.btrfs", true),
-            Rest("mkfs.btrfs", false),
+            Again(on.mkfs(), Before),
+            Again(on.mkfs(), PartWay),
+            Rest(on.mkfs(), Before),
         ],
         vec![Load, Hand],
         vec![
             Load,
             Hand,
-            Again("rustic-bko", true),
-            Rest("rustic-bko", false),
-            Rest("rustic-bko", true),
+            Again("rustic-bko", PartWay),
+            Rest("rustic-bko", Before),
+            Rest("rustic-bko", PartWay),
         ],
         vec![Load, Hand],
         vec![Load, Hand],
@@ -655,14 +899,16 @@ const STAGES: [Stage; 7] = [
 
 /// A's restore onto vdb, each of STAGES the way HOW says, with JSON.  --erase
 /// names the disk where load can't know for its own what is there: where its
-/// partition stage hasn't run, and in an array that somebody else made.
+/// partition stage hasn't run, and in an array or a group that somebody else
+/// made, as it holds what it held.
 fn restore(d: &Disks, how: &[By], json: &[&str]) -> Result<(), String> {
     let by_hand = |i: usize| matches!(how[i], By::Hand | By::Rest(..));
     for (s, by) in STAGES.into_iter().zip(how) {
         let run = [&["--only", s.name(), "--commit"][..], json].concat();
         let mut unknown = matches!(how[0], By::Hand);
         let is_load = !matches!(by, By::Hand);
-        if s == Stage::Format && d.on == On::Array && by_hand(1) && is_load {
+        let holds = matches!(d.on, On::Array | On::Volume);
+        if s == Stage::Format && holds && by_hand(1) && is_load {
             let (code, text, _) = d.go("vdb", A, &run);
             let refused = code == EXIT_PLAN_PROBLEMS;
             right(refused || code == EXIT_OK, || {
@@ -671,8 +917,8 @@ fn restore(d: &Disks, how: &[By], json: &[&str]) -> Result<(), String> {
             unknown |= refused;
         }
         let erase = [&["--erase", "/dev/vdb"][..], &run].concat();
-        if let By::Again(at, after) | By::Rest(at, after) = *by {
-            d.stop.set(Some((at, after)));
+        if let By::Again(at, far) | By::Rest(at, far) = *by {
+            d.stop.set(Some((at, far)));
             let first = if unknown || s == Stage::Partition {
                 &erase
             } else {
@@ -774,16 +1020,16 @@ fn walk(on: On, step: usize) {
         } else {
             &runs[i % 4..=i % 4]
         };
-        walked(on, &how, runs).map_err(|e| format!("{on:?} {how:?} {runs:?}: {e}"))
+        let d = Disks::new("again-table", on, ["TARGET-1", "TARGET-2"], true);
+        walked(&d, &how, runs).map_err(|e| format!("{on:?} {how:?} {runs:?}: {e}"))
     });
 }
 
 /// RUNS: the snapshot of each round of `NEXT`, and whether it's with --json;
 /// the restore's stages go by the first.
-fn walked(on: On, how: &[By], runs: &[(&str, bool)]) -> Result<(), String> {
+fn walked(d: &Disks, how: &[By], runs: &[(&str, bool)]) -> Result<(), String> {
     let with = |json: bool| JSON[usize::from(json)];
-    let d = Disks::new("again-table", on, ["TARGET-1", "TARGET-2"], true);
-    restore(&d, how, with(runs[0].1))?;
+    restore(d, how, with(runs[0].1))?;
     // On a disk load made nothing on, nobody can tell whose files are there.
     let unseen = matches!(how[..3], [By::Hand, By::Hand, By::Hand]);
     for (snap, json) in runs.iter().filter(|(snap, _)| *snap == A || !unseen) {
@@ -834,9 +1080,9 @@ fn onto(d: &Disks, disk: &str, snap: &str, fate: Fate, json: &[&str]) -> Result<
     let dev = format!("/dev/{disk}");
     let (run, stop) = match fate {
         Fate::Partitioned | Fate::ByHand => (["--only", "partition"], None),
-        Fate::Formatting => (["--through", "close"], Some(("mkfs.btrfs", false))),
+        Fate::Formatting => (["--through", "close"], Some((d.on.mkfs(), Before))),
         Fate::Formatted => (["--through", "format"], None),
-        Fate::Half => (["--through", "close"], Some(("rustic-bko", true))),
+        Fate::Half => (["--through", "close"], Some(("rustic-bko", PartWay))),
         Fate::Whole => (["--through", "close"], None),
     };
     d.stop.set(stop);
@@ -909,18 +1155,18 @@ fn on_two(
 /// A run stopped in any stage goes on when it is given again, without --erase
 /// too, on two disks with one serial: only its own marks count.
 fn stopped_runs(step: usize) {
-    const STOPS: [(bool, &str, bool); 11] = [
-        (true, "sfdisk ", false),
-        (true, "sfdisk ", true),
-        (true, "mdadm --create", true),
-        (true, "cryptsetup open", false),
-        (true, "mkfs.btrfs", false),
-        (true, "mkfs.btrfs", true),
-        (true, " /mnt/bko-target", false),
-        (true, "rustic-bko", false),
-        (true, "rustic-bko", true),
-        (true, "update-initramfs", false),
-        (false, "mkfs.btrfs", true),
+    const STOPS: [(bool, &str, Far); 11] = [
+        (true, "sfdisk ", Before),
+        (true, "sfdisk ", PartWay),
+        (true, "mdadm --create", PartWay),
+        (true, "cryptsetup open", Before),
+        (true, "mkfs", Before),
+        (true, "mkfs", PartWay),
+        (true, " /mnt/bko-target", Before),
+        (true, "rustic-bko", Before),
+        (true, "rustic-bko", PartWay),
+        (true, "update-initramfs", Before),
+        (false, "mkfs", PartWay),
     ];
     each(2 * ON.len() * STOPS.len(), step, |i| {
         let (json, i) = (JSON[i % 2], i / 2);
@@ -931,12 +1177,15 @@ fn stopped_runs(step: usize) {
 
 fn goes_on(
     on: On,
-    (used, at, after): (bool, &'static str, bool),
+    (used, at, far): (bool, &'static str, Far),
     json: &[&str],
 ) -> Result<(), String> {
     let d = Disks::new("again-table-on", on, ["BRIDGE"; 2], used);
-    onto(&d, "vdc", B, Fate::Whole, json)?;
-    d.stop.set(Some((at, after)));
+    if on.on_both() {
+        onto(&d, "vdc", B, Fate::Whole, json)?;
+    }
+    let at = if at == "mkfs" { on.mkfs() } else { at };
+    d.stop.set(Some((at, far)));
     let close = [&["--through", "close", "--commit"][..], json].concat();
     let erase = if used {
         &["--erase", "/dev/vdb"][..]
@@ -956,7 +1205,8 @@ fn goes_on(
     right(d.files("vdb") == "A" && d.whole("vdb"), || {
         format!("{} there", d.files("vdb"))
     })?;
-    right(d.files("vdc") == "B" && d.whole("vdc"), || {
+    let other = if on.on_both() { "B" } else { "" };
+    right(d.files("vdc") == other, || {
         format!("{} on the other", d.files("vdc"))
     })
 }
@@ -993,7 +1243,7 @@ fn whose_copy_goes_by_a_name() {
 fn a_container_made_to_its_end_is_not_made_anew() {
     for (stop, want) in [
         (None, EXIT_PLAN_PROBLEMS),
-        (Some(("cryptsetup open", false)), EXIT_OK),
+        (Some(("cryptsetup open", Before)), EXIT_OK),
     ] {
         let d = Disks::new("again-table-ended", On::Luks, ["BRIDGE"; 2], true);
         let erase = ["--erase", "/dev/vdb"];
@@ -1133,8 +1383,10 @@ fn a_blank_disk_needs_no_erase() {
                 d.ok("vdb", A, &[&run[..], json].concat()).unwrap();
             }
             let close = ["--through", "close", "--commit"];
-            d.ok("vdc", B, &[&close[..], json].concat()).unwrap();
-            assert_eq!(["vdb", "vdc"].map(|x| d.files(x)), ["A", "B"]);
+            if on.on_both() {
+                d.ok("vdc", B, &[&close[..], json].concat()).unwrap();
+                assert_eq!(["vdb", "vdc"].map(|x| d.files(x)), ["A", "B"]);
+            }
         }
     }
 }
@@ -1152,6 +1404,49 @@ fn a_restore_on_an_array() {
 #[test]
 fn a_restore_in_a_container() {
     walk(On::Luks, 419);
+}
+
+/// A copy by hand into a volume behind the swap one doesn't show in the
+/// first 48 MiB of its partition, whether in a container or not: neither is
+/// made anew once format has made file systems there.
+#[test]
+fn a_restore_behind_the_swap_volume() {
+    use By::{Again, Hand, Load, Rest};
+    for (on, stop) in [
+        (On::Volume, Again("pvcreate", Before)),
+        (On::LuksVolume, Again("cryptsetup open", Before)),
+    ] {
+        for (i, (assemble, format)) in [
+            (Load, Load),
+            (stop, Load),
+            (Load, Again(on.mkfs(), PartWay)),
+            (stop, Rest(on.mkfs(), Done)),
+        ]
+        .into_iter()
+        .enumerate()
+        {
+            let how = [Load, assemble, format, Hand, Hand, Hand, Hand];
+            let d = Disks::new("again-table-behind", on, ["TARGET-1", "TARGET-2"], true);
+            d.boot_left.set(true);
+            let json = on.luks() == (i % 2 == 0);
+            walked(&d, &how, &[(A, json)]).unwrap_or_else(|e| panic!("{on:?} {how:?}: {e}"));
+        }
+    }
+}
+
+#[test]
+fn a_restore_on_a_volume() {
+    walk(On::Volume, 419);
+}
+
+#[test]
+fn a_restore_on_a_volume_in_a_container() {
+    walk(On::LuksVolume, 419);
+}
+
+#[test]
+fn two_disks_with_volumes() {
+    two_disks(On::LuksVolume, 29);
 }
 
 #[test]
@@ -1180,7 +1475,9 @@ fn a_stopped_restore_goes_on() {
 fn every_way() {
     stopped_runs(1);
     for on in ON {
-        two_disks(on, 1);
+        if on.on_both() {
+            two_disks(on, 1);
+        }
         walk(on, 1);
     }
 }

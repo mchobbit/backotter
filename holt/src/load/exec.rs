@@ -1767,7 +1767,7 @@ fn run_core(
         let write_left = |ended: Option<bool>| {
             let Some(was) = &before else { return Ok(()) };
             let text = match ended {
-                None => was.wiping(),
+                None => was.begins(s),
                 Some(ended) => was.after(s, ended, layout, m, sy, b, sys),
             };
             mark_left(sys, &text, &p)
@@ -2015,7 +2015,7 @@ fn run_core(
         // keys are gone (luksAddKey with one would fail), and nothing is
         // asked for them; the wipe after them still runs.
         let keys_were_done = s == Stage::Boot && status::keys_done_here(layout, &p.mapping, sys);
-        if s == Stage::Partition {
+        if matches!(s, Stage::Partition | Stage::Format) {
             if let Err(e) = write_left(None) {
                 log_line(&mut log, &format!("note: {e}"));
             }

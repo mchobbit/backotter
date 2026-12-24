@@ -195,7 +195,7 @@ others:
 
 | Mark | Written | Gone | What goes by it |
 |---|---|---|---|
-| `left/DISK` | as `partition` begins, and as `partition`, `assemble` or `format` ends, stops or fails | its contents, as soon as `mount`, `restore`, `boot` or (with the tree mounted) `close` has ended well: the volumes are there, whoever made them (the file stays: load made something on the disk) | what may be made anew without `--erase`, and whether `format` is due (below) |
+| `left/DISK` | as `partition` or `format` begins, and as `partition`, `assemble` or `format` ends, stops or fails | its contents, as soon as `mount`, `restore`, `boot` or (with the tree mounted) `close` has ended well: the volumes are there, whoever made them (the file stays: load made something on the disk) | what may be made anew without `--erase`, and whether `format` is due (below) |
 | `copied/DISK` | as `restore` begins: the snapshot | as `partition` begins or `format` ends; after a copy that wrote nothing it names the one it named before | which backup's files are there |
 | `partitioned/TARGET` | as `partition` ends | as `partition` begins | the target's table is load's ("Safety", 2) |
 | `STAGE.unfinished` (`partition`, `assemble`, `format`) | as STAGE begins | as it ends; `assemble`'s and `format`'s also as `partition` begins, and where `left` goes | STAGE's row is "partly", and `--through` runs it again |
@@ -214,7 +214,10 @@ layout, in each partition of the disk (one that the backup doesn't have or
 restore too) and on the disk itself: the first 8 MiB, or a container's first
 48 MiB (an md member's from where its data starts).  As "older" it has what
 `partition` found or an array gave back, as "made" what `format` made (or
-passed over, if `left` had it), or what `assemble` had made when it stopped.
+passed over, if `left` had it), as "begun" the arrays, containers, volume
+groups and pools that `assemble` had made when it stopped.  Those go as
+`assemble` ends or `format` begins: what is then put into one (into a volume
+behind the swap one) may be too far in for its first 48 MiB to show.
 Whatever is recognised there (swap isn't) and isn't in it may hold a restore:
 
 | Stage | Without `--erase` | With `--erase` naming the disk |
@@ -254,8 +257,9 @@ Known, and so before the marks too:
 
 And `--erase` is needed where load can't know its own again: for what it had
 made as it was killed (SIGKILL, a crash; a Ctrl-C, SIGTERM or SIGHUP stops
-it), for an `--only assemble` after one that ended, and for a ZFS pool or a
-softraid volume that a stopped `assemble` made, once it was exported or
+it), for the arrays, containers, groups and pools of an `assemble` that
+ended (another `--only assemble`, or `--only partition`), and for a ZFS pool
+or a softraid volume that a stopped `assemble` made, once it was exported or
 detached.
 
 `load/again/table.rs` runs every stage by load, stopped and by hand, onto one

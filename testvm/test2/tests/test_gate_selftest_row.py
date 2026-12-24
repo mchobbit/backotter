@@ -212,8 +212,10 @@ class T(unittest.TestCase):
         self.assertRegex(o.fails[0], rf"^t2-self-test: exit 124: {want}$")
         with open(os.path.join(o.logs[len("mac:"):], "t2-self-test.log"), encoding="utf-8") as f:
             self.assertRegex(f.read(), rf"^exit 124\n{want}\n$")
-        self.assertEqual({r["file"]: r["exit"] for r in map(json.loads, lines()) if "exit" in r},
-                         {"test_1_dies.py": 9, "test_2_left.py": 0, "test_3_hangs.py": -signal.SIGTERM, "test_4_waits.py": 0})
+        exits = {r["file"]: r["exit"] for r in map(json.loads, lines()) if "exit" in r}
+        # its results are in before its Python has shut down: the TERM may still find it (the row is the same)
+        self.assertIn(exits.pop("test_2_left.py"), (0, -signal.SIGTERM))
+        self.assertEqual(exits, {"test_1_dies.py": 9, "test_3_hangs.py": -signal.SIGTERM, "test_4_waits.py": 0})
 
     def test_every_state(self):
         for lines, want in (({}, sj.WAITS),

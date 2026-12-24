@@ -111,7 +111,7 @@ fn named(d: &Value) -> String {
 /// reserves and, in group 0, the root directory's inode chunk, or past the
 /// end of a short last group of two.  mkfs.xfs refuses that log, or fails
 /// writing that group, only once the disk is wiped.
-fn xfs_counts(dev: &str, c: &Value) -> Option<String> {
+pub(super) fn xfs_counts(dev: &str, c: &Value) -> Option<String> {
     if c.get("type").and_then(Value::as_str) != Some("xfs") {
         return None;
     }

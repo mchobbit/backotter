@@ -8261,7 +8261,20 @@ pub(crate) fn cant_make(src: &str, c: &Value) -> Option<String> {
 
 /// Whether load makes the content C of a Linux dump again.
 pub(crate) fn makes(c: &Value) -> bool {
-    cant_make("", c).is_none()
+    cant_make("", c).is_none() && !xfs_refused(c)
+}
+
+/// Whether load refuses the content C for being an XFS that mkfs.xfs
+/// wouldn't make, whatever device it is on: one with a realtime section, or
+/// of one allocation group and a last one that mkfs.xfs leaves out
+/// (`format`), or by its log or its counts (`sizes::xfs_counts`).  The dump
+/// marks each (report.rs `warn_unbuildable`, sizes.rs `warn`).
+fn xfs_refused(c: &Value) -> bool {
+    let external = c.get("log_internal").and_then(Value::as_bool) == Some(false);
+    s(c, "type").as_deref() == Some("xfs")
+        && (num(c, "realtime_blocks").is_some_and(|n| n > 0)
+            || xfs_one_group_left(c, external.then_some("")).is_some()
+            || super::sizes::xfs_counts("", c).is_some())
 }
 
 impl Builder<'_> {

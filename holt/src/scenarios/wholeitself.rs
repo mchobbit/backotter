@@ -1796,6 +1796,13 @@ fn unmade() -> Vec<(&'static str, Vec<u8>, &'static str, &'static str)> {
     let mut log = misc::sample::jfs(1, "j");
     log[0x8000 + 36..0x8000 + 40].fill(0);
     log[0x8000 + 64] = 1;
+    // An XFS (its superblock alone: 4 groups of 65536 blocks), with a log
+    // that no group has room for, and with a realtime section.
+    let xfs = |at: usize, n: &[u8]| {
+        let mut x = xfs::sample::image("data")[..512].to_vec();
+        x[at..at + n.len()].copy_from_slice(n);
+        x
+    };
     vec![
         (
             "erofs",
@@ -1818,6 +1825,8 @@ fn unmade() -> Vec<(&'static str, Vec<u8>, &'static str, &'static str)> {
         ),
         ("bcachefs", encrypted, "bcachefs", "encrypted bcachefs"),
         ("jfs", log, "jfs", "JFS with an external log"),
+        ("xfs", xfs(96, &65530u32.to_be_bytes()), "xfs", "log_blocks"),
+        ("xfs", xfs(16, &4096u64.to_be_bytes()), "xfs", "realtime"),
     ]
 }
 
@@ -1831,6 +1840,14 @@ pub(super) fn all_over(fs: &[u8], parts: usize) -> Vec<u8> {
     img
 }
 
+/// Why load refuses the dump V: its sizes, then its plan.
+fn refused(v: &Value) -> Vec<String> {
+    let sizes = crate::load::sizes::problems(v);
+    let mut out: Vec<String> = sizes.into_iter().map(|p| p.text).collect();
+    out.extend(planned(v).problems.iter().map(ToString::to_string));
+    out
+}
+
 /// What load can't make isn't taken for a disk's content over what is left of
 /// a table: load would refuse the whole layout for it, and leave out no disk
 /// that has no table.  In no use, the disk comes back with an empty table and
@@ -1840,8 +1857,9 @@ pub(super) fn all_over(fs: &[u8], parts: usize) -> Vec<u8> {
 #[test]
 fn what_load_cant_make_keeps_the_table() {
     for (kind, fs, fstype, problem) in unmade() {
-        // Load's own test, on a disk with no table.
-        let bare = planned(
+        // Load's own test, on a disk with no table (here smaller than some of
+        // these say they are: another problem).
+        let bare = refused(
             &m(&{
                 let mut img = vec![0u8; SIZE];
                 img[..fs.len()].copy_from_slice(&fs);
@@ -1849,19 +1867,16 @@ fn what_load_cant_make_keeps_the_table() {
             })
             .dump(),
         );
-        assert!(
-            bare.problems.len() == 1 && bare.problems[0].contains(problem),
-            "{kind}: {:?}",
-            bare.problems
-        );
+        let why = bare.iter().filter(|p| p.contains(problem)).count();
+        assert_eq!(why, 1, "{kind}: {bare:?}");
         for parts in [0, 1] {
             let img = all_over(&fs, parts);
             let mach = m(&img);
             let (v, before) = (mach.dump(), mach.before());
             assert_eq!(silent(&v), silent(&before), "{kind}, {parts}");
             assert!(v.get("restore_refused").is_none(), "{kind}, {parts}");
+            assert_eq!(refused(&v), [""; 0], "{kind}, {parts}");
             let b = planned(&v);
-            assert_eq!(b.problems, [""; 0], "{kind}, {parts}");
             let p = on(&b, Stage::Partition, "/dev/sdr");
             assert!(p.iter().any(|c| c.contains("sfdisk")), "{kind}: {p:?}");
             assert_eq!(on(&b, Stage::Format, "/dev/sdr"), [""; 0], "{kind}");
@@ -1886,9 +1901,10 @@ fn what_load_cant_make_keeps_the_table() {
                 "{kind}, {parts}: {w:?}"
             );
         }
-        // Under the protective MBR that a GPT left (verity's superblock is in
-        // that sector).
-        if kind != "DM_verity_hash" {
+        // Under the protective MBR that a GPT left (verity's superblock, and
+        // XFS's, is in that sector).
+        let headed = ["DM_verity_hash", "xfs"].contains(&kind);
+        if !headed {
             let v = m(&lost(512, &fs)).dump();
             assert_eq!(text(&v), text(&m(&lost(512, &fs)).before()), "{kind}");
             let table = "sdb: its table in the dump is an MBR with no partition";
@@ -1905,7 +1921,11 @@ fn what_load_cant_make_keeps_the_table() {
             continue;
         }
         let mounts = format!("23 22 8:16 / /srv rw - {fstype} /dev/sdb rw\n");
-        for img in [all_over(&fs, 0), all_over(&fs, 1), lost(512, &fs)] {
+        let mut imgs = vec![all_over(&fs, 0), all_over(&fs, 1)];
+        if !headed {
+            imgs.push(lost(512, &fs));
+        }
+        for img in imgs {
             let mach = M {
                 mounts: &mounts,
                 ..m(&img)
@@ -1913,7 +1933,7 @@ fn what_load_cant_make_keeps_the_table() {
             let v = mach.dump();
             assert_eq!(text(&v), text(&mach.before()), "{kind}");
             assert_eq!(refusals_of(&v, "sdb: "), 1, "{kind}");
-            assert!(!planned(&v).problems.is_empty(), "{kind}");
+            assert!(!refused(&v).is_empty(), "{kind}");
         }
     }
     // An older dump of such a disk isn't said to lack anything.

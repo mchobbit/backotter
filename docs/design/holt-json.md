@@ -2964,9 +2964,11 @@ not the content.  Now:
   - what is on it is something load can't make (`commands.rs` `makes`, which
     asks the plan's own list: ISO 9660, erofs, a dm-verity hash tree, bcache,
     encrypted or multi-device bcachefs, a JFS with an external log, NTFS and
-    exFAT, another system's filesystems; 2026-12-24).  As a disk with no
-    table it would have load refuse the whole layout (`unsupported`), which
-    no option answers.  With the table, a disk in no use comes back with an
+    exFAT, another system's filesystems, and an XFS that mkfs.xfs makes none
+    of: one with a realtime section, of one allocation group and a last one
+    too small to stay, or with a log or counts that don't fit; 2026-12-24).
+    As a disk with no table it would have load refuse the whole layout
+    (`unsupported`), which no option answers.  With the table, a disk in no use comes back with an
     empty GPT, of which dump warns, or, under a protective MBR alone, is
     refused, marked, and `--leave-out-disk` leaves it out; one that is mounted
     is refused, and marked.  (Not each disk of a bcachefs on several that is

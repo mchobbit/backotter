@@ -385,10 +385,13 @@ hand, then `--only boot`.
   directory of another mount of the same filesystem (a bind) says which
   (`alias_of`).  On Linux a mount that another one hides, mounted over it
   or over a directory above it, says which (`covered_by`: its `target`,
-  `source`, `fstype`, `device`, null where the dump has none, `root`, and a
-  btrfs's `subvol`), unless a backup has its files all the same: `dump`
-  warns of it, and `load` says what comes back (`src/covered.rs`,
-  `src/load/covered.rs`).  An fstab
+  `source`, `fstype`, `device`, null where the dump has none, `root`, a
+  btrfs's `subvol`, and `seen` where a backup has some of its files all the
+  same: `part` of them, some of its `subvolumes`), unless a backup has all
+  of them: `dump` warns of it, and `load` says what comes back
+  (`src/covered.rs`, `src/load/covered.rs`).  Of two mounts at one place each
+  has `covered_by`: null for the one that was seen, `seen` `all` for a hidden
+  one that loses nothing.  An fstab
   or crypttab tag (`LABEL=`, `PARTLABEL=`, `UUID=`, `PARTUUID=`), or
   udev's /dev/disk/by-label (by-partlabel, by-uuid, by-partuuid) link of
   one, that two or more filesystems or partitions hold names the one the

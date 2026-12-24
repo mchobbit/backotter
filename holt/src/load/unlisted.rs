@@ -75,6 +75,7 @@
 
 use super::commands::{Builder, Cmd, safe_target_subpath};
 use super::shared::{self, glob_literal, under_dir};
+use crate::covered::Seen;
 use crate::json::Value;
 
 fn s(v: &Value, k: &str) -> Option<String> {
@@ -189,6 +190,26 @@ fn first_mount(
             .map(|(_, p, _)| (p.clone(), held))
     };
     at(true).or_else(|| at(false))
+}
+
+/// Whether the tree of the Linux layout V is fstab's: a system whose own
+/// module doesn't build it (KDE Linux, GNOME OS, `SteamOS`, Ubuntu Core,
+/// Tiny Hat, Puppy, `EasyOS`, `ABRoot`).
+pub(crate) fn fstab_tree(v: &Value) -> bool {
+    super::kdelinux::of(v).is_none()
+        && super::gnomeos::of(v).is_none()
+        && super::steamos::of(v).is_none()
+        && super::snapcore::of(v).is_none()
+        && super::tinyhat::of(v).is_none()
+        && super::puppy::of(v).is_none()
+        && super::easyos::of(v).is_none()
+        && super::abroot::of(v).is_none()
+}
+
+/// Whether the mount stage mounts what the source, the Linux system of V,
+/// had mounted where no fstab line mounts anything (the module doc).
+pub(crate) fn follows_mounts(v: &Value) -> bool {
+    fstab_tree(v) && super::ostree::of(v).is_none()
 }
 
 /// Why `Builder::unlisted_left` leaves a backup source alone.
@@ -309,20 +330,9 @@ impl Builder<'_> {
         true
     }
 
-    /// Whether this layout's tree is fstab's: a Linux system whose own
-    /// module doesn't build it (KDE Linux, GNOME OS, `SteamOS`, Ubuntu
-    /// Core, Tiny Hat, Puppy, `EasyOS`, `ABRoot`).
+    /// Whether this layout's tree is fstab's (`fstab_tree`).
     fn fstab_tree(&self) -> bool {
-        let v = &self.layout.v;
-        self.fam.is_none()
-            && super::kdelinux::of(v).is_none()
-            && super::gnomeos::of(v).is_none()
-            && super::steamos::of(v).is_none()
-            && super::snapcore::of(v).is_none()
-            && super::tinyhat::of(v).is_none()
-            && super::puppy::of(v).is_none()
-            && super::easyos::of(v).is_none()
-            && super::abroot::of(v).is_none()
+        self.fam.is_none() && fstab_tree(&self.layout.v)
     }
 
     /// Why the mount stage leaves U alone, though it would otherwise be
@@ -670,18 +680,19 @@ impl Builder<'_> {
     }
 
     /// What goes onto U where another mount hid it when the dump was made
-    /// (load/covered.rs): not its own files, which the backup doesn't have.
+    /// (load/covered.rs): not its own files, which the backup doesn't have,
+    /// or has at another place.
     fn unlisted_hidden(&self, u: &Unlisted) -> Option<String> {
-        let (c, part) = self.hidden_by(&u.from, &u.device, u.subvol.as_deref())?;
+        let c = self.hidden_by(&u.from, &u.device, u.subvol.as_deref())?;
         Some(format!(
-            "so what the backup has under {} goes onto it: the files that were seen there, with {} mounted over {}, and not {}",
+            "so what the backup has under {} goes onto it: the files that were seen there, with {} mounted over {}{}",
             u.path,
             c.name(&self.layout.v),
             c.over(&u.from),
-            if part {
-                "the rest of its own, which aren't in the backup"
-            } else {
-                "its own, which aren't in the backup"
+            match c.seen {
+                Seen::Nothing => ", and not its own, which aren't in the backup",
+                Seen::All => "",
+                _ => ", and not the rest of its own, which aren't in the backup",
             }
         ))
     }

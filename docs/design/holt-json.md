@@ -2097,11 +2097,12 @@ nothing in it, since no backup of files has its files; a filesystem on an
 LV that was mounted nowhere is still `other`; load/unbacked.rs.  And
 `covered`, a filesystem that another mount hid when the dump was made, over
 it at its mount point or over a directory above that: no backup of files
-has its files; where the restore mounts it at that place, it gets the files
-that were seen there instead.  `covering`, the filesystem that hid it, where
-the restore mounts the hidden one at the place, so that its own files go
-onto that and it comes back empty.  `device` is a ZFS one's dataset;
-load/covered.rs), and
+has its files, or not all of them; where the restore mounts it, it gets the
+files that the backup has at that place instead.  `covering`, a filesystem
+that the backup was read from, where the restore mounts another at the
+place (the one that it hid, or a third, as fstab says) or nothing: its own
+files don't go back on it, and it comes back empty.  `device` is a ZFS
+one's dataset; load/covered.rs), and
 `other` (among them, audit B5's
 WARNING notes on BIOS boot code a restore doesn't write back: a disk that
 boots by BIOS too, GRUB in a partition behind another MBR's code, a hybrid

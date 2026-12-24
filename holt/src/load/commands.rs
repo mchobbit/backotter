@@ -1083,6 +1083,7 @@ pub fn build(layout: &Layout, opts: &Options, mapping: &Mapping) -> Built {
         unbacked: vec![],
         noauto_btrfs: BTreeMap::new(),
         left_empty_paths: vec![],
+        hidden: crate::covered::Hidden::of(&layout.v),
     };
     b.be_mounts = b.find_be_mounts();
     b.be_restored = b.find_restored_bes();
@@ -1286,6 +1287,8 @@ pub(crate) struct Builder<'a> {
     /// exFAT the format stage leaves empty, not mounted: the restore leaves
     /// out what the backup has under them (`left_empty_globs`).
     pub(crate) left_empty_paths: Vec<String>,
+    /// The mounts of the dump that others hid (load/covered.rs).
+    pub(crate) hidden: crate::covered::Hidden,
 }
 
 /// Marks the steps OUT[FROM..] that nothing marked yet as made on DISKS

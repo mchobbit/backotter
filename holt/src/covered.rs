@@ -11,6 +11,8 @@
 //!   - one that is seen all the same, at another place or in what covers it:
 //!     a bind of the same tree, systemd-sysext's overlay on a /usr of its own
 //!     (`mounts::shows`);
+//!   - a btrfs's top level, where every subvolume that the dump lists is seen
+//!     so.  (Whether it has files outside them no dump can tell.);
 //!   - what isn't on the dump's disks: a memory filesystem, a share, a disk
 //!     left out with --only-disk or --exclude-disk, and a loop mount, whose
 //!     file is on a filesystem that is in the backup or is said itself;
@@ -27,6 +29,28 @@ use crate::json::{Obj, Value};
 use crate::load::layout::find_device;
 use crate::mounts::{self, Mount};
 use crate::sys::Sys;
+use std::collections::{BTreeMap, HashMap};
+
+/// What of a hidden mount's files a backup has all the same.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum Seen {
+    Nothing,
+    /// What the mount over it shows of it: a directory of its own, or an
+    /// overlay with layers in it.
+    Part,
+    /// Some of a btrfs's subvolumes, which are mounted elsewhere too.
+    Subvolumes,
+    /// All of them, or they aren't this dump's to say: nothing is lost.
+    All,
+}
+
+impl Seen {
+    const WORDS: [(Self, &'static str); 3] = [
+        (Self::Part, "part"),
+        (Self::Subvolumes, "subvolumes"),
+        (Self::All, "all"),
+    ];
+}
 
 /// What hides a mount: the mount over it, named as `storage.mounts` does.
 #[derive(Debug, Clone, PartialEq)]
@@ -41,21 +65,28 @@ pub(crate) struct Cover {
     pub root: String,
     /// A btrfs mount's subvolume.
     pub subvol: Option<String>,
+    /// What a backup has of the mount that it hides.
+    pub seen: Seen,
 }
 
 impl Cover {
-    fn of(c: &Mount, device: Option<&str>) -> Self {
+    fn of(c: &Mount, device: Option<&str>, seen: Seen) -> Self {
         Self {
             target: c.target.clone(),
             source: c.source.clone(),
             fstype: c.fstype.clone(),
             device: device.map(str::to_string),
             root: c.root.clone(),
-            subvol: (c.fstype == "btrfs").then(|| c.btrfs_subvol()).flatten(),
+            subvol: (c.fstype == "btrfs")
+                .then(|| c.btrfs_subvol())
+                .flatten()
+                .map(|s| mounts::unescape(&s)),
+            seen,
         }
     }
 
     fn to_json(&self) -> Value {
+        let word = Seen::WORDS.iter().find(|(s, _)| *s == self.seen);
         Obj::new()
             .set("target", self.target.as_str())
             .set("source", self.source.as_str())
@@ -63,11 +94,15 @@ impl Cover {
             .set("device", self.device.clone())
             .set("root", self.root.as_str())
             .set_some("subvol", self.subvol.clone())
+            .set_some("seen", word.map(|(_, w)| *w))
             .build()
     }
 
     fn from_json(v: &Value) -> Option<Self> {
         let s = |k: &str| v.get_str(k).map(str::to_string);
+        let word = Seen::WORDS
+            .iter()
+            .find(|(_, w)| Some(*w) == v.get_str("seen"));
         Some(Self {
             target: s("target")?,
             source: s("source")?,
@@ -75,6 +110,7 @@ impl Cover {
             device: s("device"),
             root: s("root").unwrap_or_else(|| "/".into()),
             subvol: s("subvol"),
+            seen: word.map_or(Seen::Nothing, |(s, _)| *s),
         })
     }
 
@@ -105,15 +141,6 @@ impl Cover {
             &self.target
         }
     }
-
-    /// Whether it shows a directory of the filesystem it hides, the mount E
-    /// of `storage.mounts`, at that one's own place.
-    pub(crate) fn part_of(&self, e: &Value) -> bool {
-        self.device.is_some()
-            && self.device.as_deref() == e.get_str("device")
-            && self.subvol.as_deref() == subvol(e)
-            && e.get_str("target") == Some(self.target.as_str())
-    }
 }
 
 /// The label of device D, quoted, with a space before it.
@@ -123,34 +150,46 @@ fn label(d: &Value) -> String {
         .unwrap_or_default()
 }
 
-/// The subvolume of E, a btrfs's entry of `storage.mounts`.
-pub(crate) fn subvol(e: &Value) -> Option<&str> {
+/// The subvolume of E, a btrfs's entry of `storage.mounts` (whose options
+/// have the kernel's `\040` for a space), without its slashes.
+pub(crate) fn subvol(e: &Value) -> Option<String> {
     let o = e.get_str("super_options").unwrap_or_default();
     (e.get_str("fstype") == Some("btrfs"))
         .then(|| o.split(',').find_map(|x| x.strip_prefix("subvol=")))
         .flatten()
+        .map(bare)
+}
+
+/// A subvolume as `storage.mounts` and `storage.backup_sources` write it,
+/// without its slashes and escapes.
+pub(crate) fn bare(subvol: &str) -> String {
+    mounts::unescape(subvol).trim_matches('/').to_string()
 }
 
 /// What of its filesystem a mount shows, where it isn't all of it: of a
 /// btrfs, a subvolume; the directory ROOT.
 fn part(fstype: &str, root: &str, subvol: Option<&str>) -> Option<String> {
-    let bare = |p: &str| p.trim_matches('/').to_string();
-    let sv = subvol.map(bare).unwrap_or_default();
-    match (bare(root) == sv, sv.is_empty()) {
+    let root_of = root.trim_matches('/');
+    let sv = subvol.unwrap_or_default().trim_matches('/');
+    match (root_of == sv, sv.is_empty()) {
         (true, true) => None,
         (true, false) => Some(format!("subvolume {sv}")),
         // (An old kernel's btrfs mount doesn't say its subvolume.)
-        (false, _) if fstype == "btrfs" && subvol.is_none() => {
-            Some(format!("subvolume {}", bare(root)))
-        }
+        (false, _) if fstype == "btrfs" && subvol.is_none() => Some(format!("subvolume {root_of}")),
         (false, _) => Some(format!("only its directory {root}")),
     }
 }
 
-/// The hidden mounts of dump V whose files no backup has: their places in
-/// `storage.mounts`, and what covers each.  MOUNTS are its mounts, in its
-/// order, of ALL the system's.
-fn find(v: &Value, all: &[Mount], mounts: &[&Mount]) -> Vec<(usize, Cover)> {
+/// The mounts of dump V that another one hides: their places in
+/// `storage.mounts`, what covers each, and what of it a backup has all the
+/// same.  MOUNTS are its mounts, in its order, of ALL the system's; only
+/// those at PLACES are looked at.
+fn find(
+    v: &Value,
+    all: &[Mount],
+    mounts: &[&Mount],
+    places: impl Fn(&str) -> bool,
+) -> Vec<(usize, Cover)> {
     let entries = v.arr_at(&["storage", "mounts"]);
     let device = |c: &Mount| {
         let i = mounts.iter().position(|m| std::ptr::eq(*m, c))?;
@@ -158,15 +197,17 @@ fn find(v: &Value, all: &[Mount], mounts: &[&Mount]) -> Vec<(usize, Cover)> {
     };
     let mut out = Vec::new();
     for (i, (e, m)) in entries.iter().zip(mounts).enumerate() {
-        let Some(c) = mounts::covered_by(all, m) else {
+        if !places(&m.target) {
             continue;
-        };
-        if on_the_disks(v, e)
-            && !is_for_the_dump(c)
-            && !is_keystore(v, &m.target)
-            && !is_read(v, all, e, m)
-        {
-            out.push((i, Cover::of(c, device(c))));
+        }
+        if let Some(c) = mounts::covered_by(all, m) {
+            let its = !on_the_disks(v, e) || is_for_the_dump(c) || is_keystore(v, &m.target);
+            let seen = if its {
+                Seen::All
+            } else {
+                seen(v, all, e, m, c)
+            };
+            out.push((i, Cover::of(c, device(c), seen)));
         }
     }
     out
@@ -221,36 +262,99 @@ fn is_keystore(v: &Value, at: &str) -> bool {
         .any(|p| p == at)
 }
 
-/// Whether a backup reads the files of M (E of dump V's `storage.mounts`),
-/// hidden at its place, all the same: one of the filesystem's own sources
-/// shows them, or the backup mounts it itself.  One that is no source (a
-/// data disk of a system whose backup is its own tree, or the place's source
-/// is what covers it) counts as read where any mount shows it: then the
-/// hidden mount isn't what keeps it out of the backup.
-fn is_read(v: &Value, all: &[Mount], e: &Value, m: &Mount) -> bool {
+/// What a backup reads of the files of M (E of dump V's `storage.mounts`),
+/// hidden at its place by C, all the same: where one of the filesystem's own
+/// sources shows them, or the backup mounts it itself.  One that is no source
+/// (a data disk of a system whose backup is its own tree, or the place's
+/// source is what covers it) counts as read where any mount shows it: then
+/// the hidden mount isn't what keeps it out of the backup.
+fn seen(v: &Value, all: &[Mount], e: &Value, m: &Mount, c: &Mount) -> Seen {
     let devs = devices(v, e);
-    let sources = v.arr_at(&["storage", "backup_sources"]);
-    let mut its = sources
-        .iter()
+    let sources = v.arr_at(&["storage", "backup_sources"]).iter();
+    let its: Vec<&Value> = sources
         .filter(|s| match e.get_str("fstype") {
             Some("zfs") => {
                 s.get_str("fstype") == Some("zfs") && s.get_str("source") == e.get_str("source")
             }
             _ => s.get_str("device").is_some_and(|d| devs.contains(&d)),
         })
-        .peekable();
-    if its.peek().is_none() {
-        return all
-            .iter()
-            .any(|x| !mounts::hidden(all, x) && mounts::shows(all, x, m));
+        .collect();
+    let from = its.iter().filter_map(|s| s.get_str("from"));
+    let read: Vec<&Mount> = if its.is_empty() {
+        all.iter().collect()
+    } else {
+        from.filter_map(|f| mounts::seen_at(all, f)).collect()
+    };
+    // (Asked last, as it takes all the mounts.)
+    let is_seen = |x: &Mount| !its.is_empty() || !mounts::hidden(all, x);
+    let sv = |s: Option<&str>| format!("/{}", bare(s.unwrap_or_default()));
+    let itself =
+        |s: &&&Value| s.get_str("from").is_none() && s.get("mount").is_some_and(|h| !h.is_null());
+    let itself: Vec<String> = its
+        .iter()
+        .filter(itself)
+        .map(|s| sv(s.get_str("subvol")))
+        .collect();
+    let is_read = |m: &Mount| {
+        let of = sv(m.btrfs_subvol().as_deref());
+        read.iter().any(|x| mounts::shows(all, x, m) && is_seen(x))
+            || itself.iter().any(|o| *o == of || mounts::below(o, &of))
+    };
+    if is_read(m) {
+        return Seen::All;
     }
-    let sv = |s: Option<&str>| format!("/{}", s.unwrap_or_default().trim_matches('/'));
-    its.any(|s| {
-        if let Some(from) = s.get_str("from") {
-            return mounts::seen_at(all, from).is_some_and(|x| mounts::shows(all, x, m));
-        }
-        let (of, its) = (sv(s.get_str("subvol")), sv(subvol(e)));
-        s.get("mount").is_some_and(|h| !h.is_null()) && (of == its || mounts::below(&of, &its))
+    // Of a btrfs, the subvolumes below what M shows of it.
+    let mut inside = Vec::new();
+    if m.fstype == "btrfs" {
+        inside = subvolumes(v, &devs);
+        inside.retain(|p| mounts::below(&m.root, p));
+    }
+    let read_inside = inside
+        .iter()
+        .filter(|p| {
+            is_read(&Mount {
+                root: (*p).clone(),
+                super_options: format!("subvol={p}"),
+                ..m.clone()
+            })
+        })
+        .count();
+    // (A dump without their list has their mounts.)
+    let inner = |x: &Mount| {
+        x.fstype == "btrfs" && x.devno == m.devno && mounts::below(&m.root, &x.root) && is_seen(x)
+    };
+    let some = read_inside > 0 || read.iter().any(|x| inner(x));
+    let a_part = c.target == m.target
+        && c.devno == m.devno
+        && c.fstype == m.fstype
+        && mounts::below(&m.root, &c.root);
+    if m.root == "/" && read_inside > 0 && read_inside == inside.len() {
+        Seen::All
+    } else if some {
+        Seen::Subvolumes
+    } else if a_part || c.views_in(&m.target) {
+        Seen::Part
+    } else {
+        Seen::Nothing
+    }
+}
+
+/// The subvolumes that dump V lists of the btrfs on DEVS, from its top level.
+pub(crate) fn subvolumes(v: &Value, devs: &[&str]) -> Vec<String> {
+    btrfs(v, devs)
+        .map(|f| f.arr_at(&["subvolumes"]))
+        .unwrap_or_default()
+        .iter()
+        .filter_map(|s| s.get_str("path"))
+        .map(|p| format!("/{}", p.trim_start_matches("<FS_TREE>/").trim_matches('/')))
+        .collect()
+}
+
+/// Dump V's btrfs on one of DEVS.
+fn btrfs<'a>(v: &'a Value, devs: &[&str]) -> Option<&'a Value> {
+    v.arr_at(&["storage", "btrfs"]).iter().find(|f| {
+        let on = f.arr_at(&["devices"]).iter().filter_map(Value::as_str);
+        on.into_iter().any(|d| devs.contains(&d))
     })
 }
 
@@ -262,25 +366,190 @@ pub(crate) fn devices<'a>(v: &'a Value, e: &'a Value) -> Vec<&'a str> {
     };
     let mut out = vec![dev];
     if e.get_str("fstype") == Some("btrfs") {
-        for f in v.arr_at(&["storage", "btrfs"]) {
-            let d: Vec<&str> = f
-                .arr_at(&["devices"])
-                .iter()
-                .filter_map(Value::as_str)
-                .collect();
-            if d.contains(&dev) {
-                out.extend(d.into_iter().filter(|x| *x != dev));
-            }
-        }
+        let all = btrfs(v, &[dev]).map(|f| f.arr_at(&["devices"]));
+        let all = all.unwrap_or_default().iter().filter_map(Value::as_str);
+        out.extend(all.filter(|x| *x != dev));
     }
     out
 }
 
-/// Whether A and B, entries of `storage.mounts`, are mounts of one
-/// filesystem (of a btrfs, one subvolume).
-pub(crate) fn same(a: &Value, b: &Value) -> bool {
-    let k = |x: &'_ Value, k: &str| x.get_str(k).map(str::to_string);
-    k(a, "devno") == k(b, "devno") && k(a, "fstype") == k(b, "fstype") && subvol(a) == subvol(b)
+/// The subvolume of dump V's btrfs on DEV that a mount with the options OPTS
+/// shows, without its slashes ("": the top level).
+pub(crate) fn subvol_by(v: &Value, dev: &str, opts: &str) -> String {
+    let opt = |k: &str| opts.split(',').find_map(|o| o.strip_prefix(k));
+    if let Some(sv) = opt("subvol=") {
+        return sv.trim_matches('/').to_string();
+    }
+    let fs = btrfs(v, &[dev]).unwrap_or(&Value::Null);
+    let id = opt("subvolid=").and_then(|i| i.parse().ok());
+    let id = id.or_else(|| fs.at(&["default_subvolume", "id"])?.as_u64());
+    let mut all = fs.arr_at(&["subvolumes"]).iter();
+    all.find(|s| s.get_u64("id") == id)
+        .and_then(|s| s.get_str("path"))
+        .map(|p| p.trim_start_matches("<FS_TREE>/").trim_matches('/'))
+        .unwrap_or_default()
+        .to_string()
+}
+
+/// Whether L, a line of dump V's fstab, mounts the filesystem of E, an entry
+/// of its `storage.mounts` (of a btrfs, the subvolume).
+pub(crate) fn names(v: &Value, l: &Value, e: &Value) -> bool {
+    if e.get_str("fstype") == Some("zfs") {
+        return l.get_str("spec").is_some() && l.get_str("spec") == e.get_str("source");
+    }
+    let opts = mounts::unescape(l.get_str("options").unwrap_or_default());
+    l.get_str("resolves_to")
+        .is_some_and(|r| devices(v, e).contains(&r))
+        && subvol(e).is_none_or(|sv| {
+            let dev = e.get_str("device").unwrap_or_default();
+            subvol_by(v, dev, &opts) == sv
+        })
+}
+
+/// PATH without its trailing slashes, `/` kept.
+pub(crate) fn trim(p: &str) -> &str {
+    match p.trim_end_matches('/') {
+        "" => "/",
+        t => t,
+    }
+}
+
+/// What the restored system mounts at a hidden mount's place.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum Place {
+    /// Nothing that dump V tells of: it was mounted by hand, or by a unit.
+    Free,
+    /// The hidden filesystem.
+    Its,
+    Anothers,
+}
+
+/// What dump V's system mounts at AT, where the filesystem of E (an entry of
+/// `storage.mounts`) was hidden: a ZFS dataset with that mountpoint, mounted
+/// after fstab's lines, or what the last of those for it names.
+fn place(v: &Value, e: &Value, at: &str) -> Place {
+    let here = |p: Option<&str>| p.map(trim) == Some(trim(at));
+    let mounted = |d: &&Value| match d.get_str("canmount") {
+        Some("off") => false,
+        Some("noauto") => d.get_str("mounted") == Some("yes"),
+        _ => true,
+    };
+    let sets = v.arr_at(&["storage", "zfs", "tools", "datasets"]).iter();
+    let mut sets = sets.filter(|d| here(d.get_str("mountpoint")));
+    if let Some(d) = sets.rfind(mounted) {
+        let its = e.get_str("fstype") == Some("zfs") && d.get_str("name") == e.get_str("source");
+        return if its { Place::Its } else { Place::Anothers };
+    }
+    let mut lines = v.arr_at(&["storage", "fstab"]).iter();
+    match lines.rfind(|l| here(l.get_str("file"))) {
+        None => Place::Free,
+        Some(l) if names(v, l, e) => Place::Its,
+        Some(_) => Place::Anothers,
+    }
+}
+
+/// Whether a restore mounts it where whoever mounted it did: not a ZFS
+/// dataset (SOURCE) with a mountpoint of its own.
+pub(crate) fn by_hand(v: &Value, fstype: Option<&str>, source: Option<&str>) -> bool {
+    let sets = v.arr_at(&["storage", "zfs", "tools", "datasets"]).iter();
+    let mut its = sets.filter(|d| fstype == Some("zfs") && d.get_str("name") == source);
+    its.all(|d| !d.get_str("mountpoint").is_some_and(|m| m.starts_with('/')))
+}
+
+/// What to do to have the filesystem that was hidden at each of AT (its
+/// entries of dump V's `storage.mounts`, and what covers each) in the next
+/// backup, and what hid it too; None: there is no simple way.
+///
+/// What a restore mounts at a place is what fstab names there, whatever was
+/// seen there, and what was seen goes onto that.  Where fstab names nothing
+/// it is what was mounted by hand (load/unlisted.rs).  So the hidden one is
+/// to be seen
+///
+///   - at its own place, unless fstab names another there: then the other
+///     would get its files.  A disk that hides it isn't to be unmounted for
+///     that, or it is in no backup itself, but to be mounted elsewhere; over a
+///     directory above, where fstab may have it, the hidden one is mounted at
+///     its place once more, on top;
+///   - or elsewhere, unless fstab names it at its own: then it would get the
+///     files that are seen there now.  Nor where it was hidden from above:
+///     load takes it to have been read at its place, and leaves what it had
+///     elsewhere out.
+pub(crate) fn ways(v: &Value, at: &[(&Value, &Cover)]) -> Option<String> {
+    let fstab = v.arr_at(&["storage", "fstab"]);
+    let hand = crate::load::unlisted::follows_mounts(v);
+    // (On ostree fstab has other paths; GNOME OS's isn't mounted.)
+    let ostree = crate::load::ostree::of(v).is_some();
+    let lines = crate::load::gnomeos::of(v).is_none();
+    let sources = v.arr_at(&["storage", "backup_sources"]);
+    let (mut here, mut elsewhere) = (true, hand);
+    for (e, c) in at {
+        let target = e.get_str("target").unwrap_or_default();
+        let place = place(v, e, target);
+        let its = place == Place::Its || ostree && fstab.iter().any(|l| names(v, l, e));
+        let moves = by_hand(v, e.get_str("fstype"), e.get_str("source"));
+        here &= lines && its || hand && moves && place == Place::Free;
+        // (Moved over it, what hides it is listed before it, and the source
+        // at its place is taken for the hidden one.)
+        let read = |s: &Value| {
+            s.get_str("from") == Some(target)
+                && s.get_str("source") == e.get_str("source")
+                && s.get_str("subvol").map(bare) == subvol(e)
+        };
+        elsewhere &=
+            c.target == target && moves && place != Place::Its && !sources.iter().any(read);
+    }
+    // The disks among what is over the mount E: unmounted, one of those is in
+    // no backup itself.  (One directory of a disk that is mounted whole too
+    // can go.)
+    let entries = v.arr_at(&["storage", "mounts"]);
+    let whole_too = |x: &Value| {
+        let mut whole = entries.iter().filter(|o| directory(o).is_empty());
+        whole.any(|o| identity(o) == identity(x))
+    };
+    let disks = |e: &Value, c: &Cover| {
+        let over = entries.iter().filter(|x| {
+            x.get_str("target") == Some(&c.target)
+                && identity(x) != identity(e)
+                && (x.get_str("device").is_some() || x.get_str("fstype") == Some("zfs"))
+                && (directory(x).is_empty() || !whole_too(x))
+        });
+        over.count()
+    };
+    let one = |e: &Value, c: &Cover| {
+        disks(e, c) == 1
+            && (c.device.is_some() || c.fstype == "zfs")
+            && part(&c.fstype, &c.root, c.subvol.as_deref()).is_none_or(|p| !p.starts_with("only"))
+            && by_hand(v, Some(&c.fstype), Some(&c.source))
+    };
+    let over = |e: &Value, c: &Cover| e.get_str("target") == Some(&c.target);
+    let clear = if at.iter().all(|(e, c)| disks(e, c) == 0) {
+        Some("unmount what hides it".to_string())
+    } else if at.iter().all(|(e, c)| over(e, c) && one(e, c)) {
+        Some("mount what hides it elsewhere instead".to_string())
+    } else {
+        match at {
+            [(e, c)] if !over(e, c) => Some(format!(
+                "mount it at {} again, over what hides it",
+                e.get_str("target").unwrap_or_default()
+            )),
+            _ => None,
+        }
+    };
+    match (clear.filter(|_| here), elsewhere) {
+        (Some(w), true) if w.ends_with("instead") && at.len() == 1 => {
+            Some("mount one of the two elsewhere instead".into())
+        }
+        (Some(w), true) if !w.ends_with("instead") => Some(format!("{w} or mount it elsewhere")),
+        (Some(w), false) => Some(w),
+        (_, true) => Some("mount it elsewhere".into()),
+        (None, false) => None,
+    }
+}
+
+/// What the entries of `storage.mounts` of one filesystem (of a btrfs, one
+/// subvolume) have in common.
+pub(crate) fn identity(e: &Value) -> (Option<&str>, Option<&str>, Option<String>) {
+    (e.get_str("devno"), e.get_str("fstype"), subvol(e))
 }
 
 /// On a system whose backup is its own tree: its name, what that tree is,
@@ -316,7 +585,7 @@ fn subject(v: &Value, e: &Value) -> String {
         _ => name.to_string(),
     };
     let label = d.map(label).unwrap_or_default();
-    match subvol(e).map(|s| s.trim_matches('/')) {
+    match subvol(e) {
         Some(sv) if !sv.is_empty() => {
             format!("{shown} holds {ty}{label} whose subvolume {sv} is")
         }
@@ -340,15 +609,20 @@ fn text(v: &Value, at: &[(&Value, &Cover)]) -> String {
             )
         })
         .collect();
-    let what = if at.iter().any(|(e, c)| c.part_of(e)) {
-        "the rest of what is on it"
-    } else {
-        "what is on it"
-    };
+    let some = |s: Seen| at.iter().any(|(_, c)| c.seen == s);
     let (none, ways) = match own_tree(v, e) {
         None => (
-            "no backup of files has",
-            "if it holds data, unmount what hides it or mount it elsewhere, then dump and back up again, or back it up another way".to_string(),
+            if some(Seen::Subvolumes) {
+                "a backup of files has its subvolumes that are mounted by themselves, but none has"
+            } else {
+                "no backup of files has"
+            },
+            match ways(v, at) {
+                Some(w) => format!(
+                    "if it holds data, {w}, then dump and back up again, or back it up another way"
+                ),
+                None => "if it holds data, back it up another way".to_string(),
+            },
         ),
         Some((_, _, true)) => (
             "a backup of files reads that instead, and none has",
@@ -356,8 +630,15 @@ fn text(v: &Value, at: &[(&Value, &Cover)]) -> String {
         ),
         Some((os, tree, false)) => (
             "no backup of files has",
-            format!("if it holds data, back it up another way (the backup of {os} is its own tree, {tree})"),
+            format!(
+                "if it holds data, back it up another way (the backup of {os} is its own tree, {tree})"
+            ),
         ),
+    };
+    let what = if at.iter().any(|(_, c)| c.seen != Seen::Nothing) {
+        "the rest of what is on it"
+    } else {
+        "what is on it"
     };
     let back = if is_esp(v, e) {
         "brings back at most the boot loader"
@@ -383,38 +664,62 @@ pub(crate) fn is_esp(v: &Value, e: &Value) -> bool {
 /// is one directory, in brackets.
 pub(crate) fn directory(e: &Value) -> String {
     let root = e.get_str("root").unwrap_or("/");
-    match part(e.get_str("fstype").unwrap_or_default(), root, subvol(e)) {
+    let ty = e.get_str("fstype").unwrap_or_default();
+    match part(ty, root, subvol(e).as_deref()) {
         Some(p) if p.starts_with("only") => format!(" ({p})"),
         _ => String::new(),
     }
 }
 
-/// A warning for each filesystem of dump V that was mounted, but hidden
-/// (`find`), and `covered_by`, what hides it, in the entries of its mounts.
-/// MOUNTS are those of `storage.mounts`, in its order, of ALL the system's.
+/// A warning for each filesystem of dump V that was mounted, but hidden, so
+/// that files of it are in no backup (`find`), and `covered_by`, what hides
+/// it, in the entries of its mounts.  Of two mounts at one place each entry
+/// has it, null for one that is seen, so that load needn't guess which was on
+/// top.  MOUNTS are those of `storage.mounts`, in its order, of ALL the
+/// system's.
 pub(crate) fn warn(sys: &Sys, all: &[Mount], mounts: &[&Mount], v: &mut Value) {
-    let found = find(v, all, mounts);
+    let found = find(v, all, mounts, |_| true);
     let entries = v.arr_at(&["storage", "mounts"]);
     for group in groups(entries, &found) {
         sys.warn(text(v, &group));
     }
+    let mut found: BTreeMap<usize, Cover> = found.into_iter().collect();
+    let places = places(entries);
+    let mut record = Vec::new();
+    for (i, e) in entries.iter().enumerate() {
+        let shared = e.get_str("target").is_some_and(|t| places[t] > 1);
+        match found.remove(&i) {
+            Some(c) if shared || c.seen != Seen::All => record.push((i, c.to_json())),
+            None if shared => record.push((i, Value::Null)),
+            _ => {}
+        }
+    }
     if let Some(Value::Arr(entries)) = v.at_mut(&["storage", "mounts"]) {
-        for (i, c) in found {
-            entries[i].put("covered_by", c.to_json());
+        for (i, by) in record {
+            entries[i].put("covered_by", by);
         }
     }
 }
 
-/// FOUND (`find`'s) by filesystem: the mounts of each among ENTRIES
-/// (`storage.mounts`), and what covers them.
+/// How many of ENTRIES (`storage.mounts`) are mounted at each place.
+fn places(entries: &[Value]) -> HashMap<&str, usize> {
+    let mut out = HashMap::new();
+    for at in entries.iter().filter_map(|e| e.get_str("target")) {
+        *out.entry(at).or_default() += 1;
+    }
+    out
+}
+
+/// FOUND (`find`'s) by filesystem, less those that nothing is lost of: the
+/// mounts of each among ENTRIES (`storage.mounts`), and what covers them.
 pub(crate) fn groups<'a>(
     entries: &'a [Value],
     found: &'a [(usize, Cover)],
 ) -> Vec<Vec<(&'a Value, &'a Cover)>> {
     let mut out: Vec<Vec<(&Value, &Cover)>> = Vec::new();
-    for (i, c) in found {
+    for (i, c) in found.iter().filter(|(_, c)| c.seen != Seen::All) {
         let e = &entries[*i];
-        match out.iter_mut().find(|g| same(g[0].0, e)) {
+        match out.iter_mut().find(|g| identity(g[0].0) == identity(e)) {
             Some(g) => g.push((e, c)),
             None => out.push(vec![(e, c)]),
         }
@@ -422,53 +727,88 @@ pub(crate) fn groups<'a>(
     out
 }
 
-/// The hidden mounts of the Linux dump V whose files no backup has, as
-/// `find` gives them: those it records.  A dump made before it recorded any
-/// has no mount IDs: there, of two mounts at one place the later is on top
-/// (as `backup_sources` has it), and a covered parent can't be told.
-pub(crate) fn of_dump(v: &Value) -> Vec<(usize, Cover)> {
-    let entries = v.arr_at(&["storage", "mounts"]);
-    let recorded: Vec<(usize, Cover)> = entries
-        .iter()
-        .enumerate()
-        .filter_map(|(i, e)| Some((i, Cover::from_json(e.get("covered_by")?)?)))
-        .collect();
-    let mut at: Vec<&str> = entries.iter().filter_map(|e| e.get_str("target")).collect();
-    at.sort_unstable();
-    if !recorded.is_empty() || !at.windows(2).any(|w| w[0] == w[1]) {
-        return recorded;
+/// The hidden mounts of a Linux dump, as load has them.
+#[derive(Debug, Default)]
+pub(crate) struct Hidden {
+    /// Their places in `storage.mounts`, and what covers each.  (One that
+    /// nothing is lost of only where another mount is at its place.)
+    pub found: Vec<(usize, Cover)>,
+    /// By mount point, the place there of the one that was seen at it; None
+    /// where the dump can't tell which of two that is.
+    seen: BTreeMap<String, Option<usize>>,
+}
+
+impl Hidden {
+    /// Those that dump V records.  One made before it recorded any has no
+    /// mount IDs: there, of two mounts at one place the later is on top (as
+    /// `backup_sources` has it), and a covered parent can't be told.
+    pub(crate) fn of(v: &Value) -> Self {
+        // (Another family's dump has no such order; one without
+        // `backup_sources` can't tell what of it is read elsewhere.)
+        if crate::other::Family::of_layout(v).is_some()
+            || v.at(&["storage", "backup_sources"]).is_none()
+        {
+            return Self::default();
+        }
+        let entries = v.arr_at(&["storage", "mounts"]);
+        let told = entries.iter().any(|e| e.get("covered_by").is_some());
+        let places = places(entries);
+        let found = if told || places.values().all(|n| *n < 2) {
+            let by = |e: &Value| Cover::from_json(e.get("covered_by")?);
+            let all = entries.iter().enumerate();
+            all.filter_map(|(i, e)| Some((i, by(e)?))).collect()
+        } else {
+            let all = by_order(entries);
+            let mounts: Vec<&Mount> = all.iter().collect();
+            let shared = |at: &str| places.get(at).is_some_and(|n| *n > 1);
+            find(v, &all, &mounts, shared)
+        };
+        let mut seen = BTreeMap::new();
+        let mut hidden = found.iter().map(|(i, _)| *i).peekable();
+        for (i, e) in entries.iter().enumerate() {
+            if let (None, Some(at)) = (hidden.next_if_eq(&i), e.get_str("target")) {
+                let one = seen.entry(at.to_string()).or_insert(Some(i));
+                *one = one.filter(|x| *x == i);
+            }
+        }
+        Self { found, seen }
     }
-    let all = by_order(entries);
-    let mounts: Vec<&Mount> = all.iter().collect();
-    find(v, &all, &mounts)
+
+    /// The mount of ENTRIES (`storage.mounts`) that was seen at the mount
+    /// point AT; None: none of them was (a memory filesystem, or what is
+    /// mounted above AT), or the dump can't tell which.
+    pub(crate) fn seen_at<'v>(&self, entries: &'v [Value], at: &str) -> Option<&'v Value> {
+        entries.get((*self.seen.get(at)?)?)
+    }
 }
 
 /// ENTRIES (`storage.mounts`) as a mount table with IDs, each mount on the
 /// one before it at its place, else on the last at the nearest directory
 /// above it.
 fn by_order(entries: &[Value]) -> Vec<Mount> {
-    let target = |e: &Value| e.get_str("target").unwrap_or_default().to_string();
     let id = |i: usize| u32::try_from(i + 1).unwrap_or(0);
+    let targets = entries
+        .iter()
+        .map(|e| e.get_str("target").unwrap_or_default());
+    let last: HashMap<&str, usize> = targets.enumerate().map(|(i, at)| (at, i)).collect();
+    let mut before: HashMap<&str, usize> = HashMap::new();
     entries
         .iter()
         .enumerate()
         .map(|(i, e)| {
-            let at = target(e);
-            let on = entries[..i]
-                .iter()
-                .rposition(|x| target(x) == at)
-                .or_else(|| {
-                    (0..entries.len())
-                        .filter(|j| mounts::below(&target(&entries[*j]), &at))
-                        .max_by_key(|j| (target(&entries[*j]).len(), *j))
-                });
+            let at = e.get_str("target").unwrap_or_default();
+            let above = || {
+                let mut dirs = std::path::Path::new(at).ancestors().skip(1);
+                dirs.find_map(|d| last.get(d.to_str()?).copied())
+            };
+            let on = before.insert(at, i).or_else(above);
             let s = |k: &str| e.get_str(k).unwrap_or_default().to_string();
             Mount {
                 id: id(i),
                 parent: on.map_or(0, id),
                 devno: s("devno"),
                 root: s("root"),
-                target: at,
+                target: at.to_string(),
                 options: s("options"),
                 fstype: s("fstype"),
                 source: s("source"),

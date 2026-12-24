@@ -172,10 +172,11 @@ pub fn shows(all: &[Mount], v: &Mount, m: &Mount) -> bool {
                 return true;
             };
             Some(top(all, over))
-        } else {
+        } else if v.views_its_place() {
             all.iter()
                 .find(|u| u.id == v.parent && u.id != v.id && u.target == v.target)
-                .filter(|_| v.views_its_place())
+        } else {
+            None
         };
         match next {
             Some(n) => v = n,
@@ -289,23 +290,38 @@ impl Mount {
             None => true,
         }
     }
-    /// Whether this mount is a view of what its mount point showed before:
-    /// an overlay with that directory as a layer (systemd-sysext's over a
-    /// /usr of its own), or a filesystem whose source that directory is
-    /// (ecryptfs, bindfs).
-    fn views_its_place(&self) -> bool {
-        let here = |d: &str| d.trim_end_matches('/') == self.target.trim_end_matches('/');
+    /// The directories this mount is a view of: an overlay's layers, or the
+    /// one that another filesystem has as its source (ecryptfs, bindfs).
+    fn views(&self) -> Vec<String> {
         if self.fstype != "overlay" {
-            return self.source.starts_with('/') && here(&self.source);
+            let dir = self.source.starts_with('/') && !self.source.starts_with("/dev/");
+            return dir.then(|| self.source.clone()).into_iter().collect();
         }
-        self.super_options
+        let mut out = Vec::new();
+        for (k, v) in self
+            .super_options
             .split(',')
             .filter_map(|o| o.split_once('='))
-            .any(|(k, v)| match k {
-                "lowerdir" => lower_dirs(&unescape(v)).iter().any(|d| here(d)),
-                "lowerdir+" | "upperdir" => here(&unescape(v)),
-                _ => false,
-            })
+        {
+            match k {
+                "lowerdir" => out.extend(lower_dirs(&unescape(v))),
+                "lowerdir+" | "upperdir" => out.push(unescape(v)),
+                _ => {}
+            }
+        }
+        out
+    }
+    /// Whether this mount is a view of what its mount point showed before:
+    /// an overlay with that directory as a layer (systemd-sysext's over a
+    /// /usr of its own), or a filesystem whose source that directory is.
+    fn views_its_place(&self) -> bool {
+        let at = self.target.trim_end_matches('/');
+        self.views().iter().any(|d| d.trim_end_matches('/') == at)
+    }
+    /// Whether it is a view of the directory AT or of one below it: an
+    /// overlay over /srv whose layers are /srv/base and /srv/up.
+    pub(crate) fn views_in(&self, at: &str) -> bool {
+        self.views().iter().any(|d| d == at || below(at, d))
     }
     pub fn to_json(&self, device: Option<&str>, usage: Option<(u64, u64, u64)>) -> Value {
         let mut o = Obj::new()
@@ -895,6 +911,17 @@ bogus line
         ));
         assert!(!views("/home/bob", "ecryptfs /home/.ecryptfs/bob rw"));
         assert!(!views("/", "tmpfs tmpfs rw"));
+        // Of a directory there, or below.
+        let within = |rest: &str| {
+            parse_mountinfo(&format!("51 50 0:60 / /srv rw - {rest}\n"))[0].views_in("/srv")
+        };
+        assert!(within("overlay overlay rw,lowerdir=/a:/srv/base"));
+        assert!(within("overlay overlay rw,lowerdir=/a,upperdir=/srv"));
+        assert!(within("fuse.bindfs /srv/base rw"));
+        assert!(!within(
+            "overlay overlay rw,lowerdir=/srv2:/a,workdir=/srv/w"
+        ));
+        assert!(!within("ext4 /dev/sdb1 rw"));
         assert_eq!(lower_dirs(r"/a:/b\:c:/d\\e"), ["/a", "/b:c", r"/d\e"]);
     }
 

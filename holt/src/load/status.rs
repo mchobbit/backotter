@@ -4,6 +4,7 @@
 //! from the one before the backup: it's a mark in `RUN_DIR`, so after the rescue
 //! system reboots the stage runs again, which is harmless.
 
+use super::anew;
 use super::codes::{Note, NoteCode, Problem, ProblemCode, Problems};
 use super::commands;
 use super::layout::Layout;
@@ -105,8 +106,9 @@ pub fn boot_kept_copies() -> [String; 4] {
 /// features' read-back, btrfs's subvolumes, default, properties and
 /// quotas, keystores) is seen by nothing else, so `--through` and Try
 /// again would skip it for good (audit exec-1, exec-3).  A partition stage
-/// that runs removes the other two.  A reboot clears them, as it does the
-/// other marks.
+/// that runs removes the other two, and so does a stage from mount on that
+/// ended well: what they make was there.  A reboot clears them, as it does
+/// the other marks.
 pub fn unfinished_marker(s: Stage) -> String {
     format!("{RUN_DIR}/{}.unfinished", s.name())
 }
@@ -181,71 +183,125 @@ pub(crate) fn partition_unfinished_on(
         })
 }
 
-/// `disk_marks` written at the end of a partition stage, and gone once a
-/// format stage has ended, or a restore stage (file systems made by hand):
-/// until then the file systems found there are older than
-/// the partitions.  On Linux the partition stage zeroes each partition's
-/// first 4 MiB, but an md array whose data starts past that gives them back,
-/// UUID and all, when assemble makes it again; elsewhere it zeroes none.  A
-/// reboot clears them (not on Haiku), and an older bko-holt writes none: the
-/// file systems alone decide then, as nothing says whether they hold a
-/// restore.
-pub(crate) const UNFORMATTED: &str = "unformatted";
-
-/// `disk_marks` written at the end of a restore stage, and gone once a stage
-/// that makes the disks anew begins: until then a restore that finished is
-/// on them (`finished_problems`).
-pub(crate) const FINISHED: &str = "finished";
-
 /// `disk_marks` written as a copy begins, with the snapshot it is of
 /// (`SNAPSHOT_LINE`), and gone as restore.started is, but only from the
 /// disks made anew: that one is the session's last copy's alone, which may
 /// be onto other disks (`copied_onto`).
-const COPIED: &str = "copied";
+pub(crate) const COPIED: &str = "copied";
 
-/// The mark WHAT on target T's disk: its file, named by a hash of the disk's
-/// size and kernel identity, as a disk that came loose may be back under
-/// another name (with neither serial nor WWID, its name is all that tells it
-/// from another), and what it says (`unfinished_disk_line`).  By the disk
-/// alone, as each backup has a layout of its own.
-pub(crate) fn disk_mark(what: &str, t: &target::TargetDisk, sys: &Sys) -> (String, String) {
-    let (serial, wwid) = target::kernel_identity(sys, t);
-    let name = if serial.is_empty() && wwid.is_empty() {
-        t.b.name.as_str()
-    } else {
-        ""
-    };
-    let disk = format!("{name}\n{}\n{serial}\n{wwid}", target::kernel_size(sys, t));
-    let file = crate::bytes::sha256_hex(disk.as_bytes());
-    let says = unfinished_disk_line(t, sys) + "\n";
-    (format!("{RUN_DIR}/{what}/{file}"), says)
+/// A line of a disk's mark: another disk was there with its size, serial and
+/// WWID as it was written.
+const TWIN: &str = "twin";
+
+/// Where a disk's marks are (layload.md, "The marks"): each a file in
+/// `RUN_DIR/WHAT` named by a hash of the disk's size, serial and WWID, as a
+/// disk that came loose may be back under another name, and by its name:
+/// some USB bridges give every disk the same serial, and then, as with none,
+/// the name is all that tells one from another.
+struct DiskFiles {
+    dir: String,
+    hash: String,
+    name: String,
+    /// The disk has a serial or a WWID.
+    known: bool,
+    /// Another disk that is there has the same.
+    twin: bool,
 }
 
-/// Whether T's disk has the mark WHAT.
-fn disk_marked(what: &str, t: &target::TargetDisk, sys: &Sys) -> bool {
-    sys.exists(&disk_mark(what, t, sys).0)
+impl DiskFiles {
+    /// Target T's marks WHAT, T one of SYSTEM's disks.
+    fn of(what: &str, t: &target::TargetDisk, system: &target::System, sys: &Sys) -> Self {
+        let id = |t| (target::kernel_size(sys, t), target::kernel_identity(sys, t));
+        let (size, (serial, wwid)) = id(t);
+        let known = !(serial.is_empty() && wwid.is_empty());
+        let mut others = system.disks.iter().filter(|o| o.b.name != t.b.name);
+        Self {
+            dir: format!("{RUN_DIR}/{what}"),
+            hash: crate::bytes::sha256_hex(format!("{size}\n{serial}\n{wwid}").as_bytes()),
+            name: t.b.name.clone(),
+            known,
+            twin: known && others.any(|o| id(o) == id(t)),
+        }
+    }
+
+    /// The one by the name the disk has now.
+    fn own(&self) -> String {
+        format!("{}/{}-{}", self.dir, self.hash, self.name)
+    }
+
+    /// The disk's under other names, with what they say: none where a twin
+    /// is there, or was, whose they may be.
+    fn elsewhere(&self, sys: &Sys) -> Vec<(String, String)> {
+        if !self.known || self.twin {
+            return Vec::new();
+        }
+        let files = sys.list(&self.dir).into_iter();
+        files
+            .filter(|f| f.starts_with(&self.hash))
+            .map(|f| format!("{}/{f}", self.dir))
+            .filter(|f| *f != self.own())
+            .filter_map(|f| sys.read(&f).map(|says| (f, says)))
+            .filter(|(_, says)| !says.lines().any(|l| l == TWIN))
+            .collect()
+    }
 }
 
-/// `disk_mark` of each of MAPPING's targets.
+/// The mark WHAT to write for each of MAPPING's targets: its file, and what
+/// it says, the disk's own line (`unfinished_disk_line`) and SAYS.
 pub(crate) fn disk_marks(
     what: &str,
+    says: &str,
     mapping: &target::Mapping,
     system: &target::System,
     sys: &Sys,
 ) -> Vec<(String, String)> {
     let targets = mapping.pairs.iter().filter_map(|(_, t)| system.disk(t));
-    targets.map(|t| disk_mark(what, t, sys)).collect()
+    targets
+        .map(|t| {
+            let files = DiskFiles::of(what, t, system, sys);
+            let mut text = unfinished_disk_line(t, sys) + "\n";
+            if files.twin {
+                text += &format!("{TWIN}\n");
+            }
+            (files.own(), text + says)
+        })
+        .collect()
 }
 
-/// Whether one of MAPPING's targets has the mark WHAT.
-pub(crate) fn any_marked(
+/// The files of the marks WHAT that MAPPING's targets have, under other
+/// names too: what goes as they get new ones.
+pub(crate) fn disk_marked(
     what: &str,
     mapping: &target::Mapping,
     system: &target::System,
     sys: &Sys,
-) -> bool {
-    let mut targets = mapping.pairs.iter().filter_map(|(_, t)| system.disk(t));
-    targets.any(|t| disk_marked(what, t, sys))
+) -> Vec<String> {
+    let targets = mapping.pairs.iter().filter_map(|(_, t)| system.disk(t));
+    targets
+        .flat_map(|t| {
+            let files = DiskFiles::of(what, t, system, sys);
+            let others = files.elsewhere(sys).into_iter().map(|(f, _)| f);
+            others.chain([files.own()]).collect::<Vec<_>>()
+        })
+        .collect()
+}
+
+/// What target T's mark WHAT says, and whether that is surely about T: not
+/// where two disks have its serial and WWID, or had as it was written.
+pub(crate) fn disk_says(
+    what: &str,
+    t: &target::TargetDisk,
+    system: &target::System,
+    sys: &Sys,
+) -> Option<(String, bool)> {
+    let files = DiskFiles::of(what, t, system, sys);
+    if let Some(says) = sys.read(&files.own()) {
+        let sure = !files.twin && !says.lines().any(|l| l == TWIN);
+        return Some((says, sure));
+    }
+    let mut others = files.elsewhere(sys).into_iter();
+    let (_, says) = others.next()?;
+    others.next().is_none().then_some((says, true))
 }
 
 /// Haiku's restart mark (RT14): Haiku publishes a new table's partitions
@@ -441,10 +497,8 @@ pub(crate) fn copy_begun_marks(
     snap: Option<&str>,
     sys: &Sys,
 ) -> Vec<(String, String)> {
-    let mut marks = disk_marks(COPIED, mapping, system, sys);
-    for (_, says) in &mut marks {
-        *says += &snap.map_or_else(String::new, |s| format!("{SNAPSHOT_LINE}{s}\n"));
-    }
+    let of = snap.map_or_else(String::new, |s| format!("{SNAPSHOT_LINE}{s}\n"));
+    let mut marks = disk_marks(COPIED, &of, mapping, system, sys);
     let started = copy_mark_text(layout, mapping, snap);
     marks.insert(0, (restore_started_marker(), started));
     marks
@@ -484,18 +538,14 @@ fn given_snapshot(opts: &Options, sys: &Sys) -> String {
 }
 
 /// The snapshot this session's copy onto target TGT is of, whatever
-/// layout's: each backup of a machine has a layout of its own.  From
-/// restore.started, or from the disk's own mark where the session's last
-/// copy was onto others (`COPIED`).  None: no copy began on it, or its mark
-/// names none.
-fn copied_onto(tgt: &str, system: &target::System, sys: &Sys) -> Option<String> {
-    let text = if restore_started_on(sys).iter().any(|t| t == tgt) {
-        sys.read(&restore_started_marker())
-    } else {
-        sys.read(&disk_mark(COPIED, system.disk(tgt)?, sys).0)
-    }?;
+/// layout's: each backup of a machine has a layout of its own.  From the
+/// disk's own mark (`COPIED`), as restore.started is the session's last
+/// copy's alone; and whether that is surely this disk's (`disk_says`).
+/// None: no copy began on it, or its mark names none.
+pub(crate) fn copied_onto(tgt: &str, system: &target::System, sys: &Sys) -> Option<(String, bool)> {
+    let (text, sure) = disk_says(COPIED, system.disk(tgt)?, system, sys)?;
     let snap = text.lines().find_map(|l| l.strip_prefix(SNAPSHOT_LINE))?;
-    Some(snap.to_string())
+    Some((snap.to_string(), sure))
 }
 
 /// `copied_onto` of the first of these targets that has one.
@@ -503,7 +553,7 @@ pub(crate) fn copied_snapshot(
     mapping: &target::Mapping,
     system: &target::System,
     sys: &Sys,
-) -> Option<String> {
+) -> Option<(String, bool)> {
     let mut targets = mapping.pairs.iter().map(|(_, t)| t);
     targets.find_map(|t| copied_onto(t, system, sys))
 }
@@ -511,9 +561,14 @@ pub(crate) fn copied_snapshot(
 /// `copied_onto` target TGT, when OPTS restore another: a copy deletes
 /// nothing, so one over it would leave both backups' files there, and it
 /// isn't this one's either.  Without --repo OPTS name none.
-fn other_onto(tgt: &str, system: &target::System, opts: &Options, sys: &Sys) -> Option<String> {
+fn other_onto(
+    tgt: &str,
+    system: &target::System,
+    opts: &Options,
+    sys: &Sys,
+) -> Option<(String, bool)> {
     opts.repo.as_ref()?;
-    copied_onto(tgt, system, sys).filter(|s| snapid::same(s, opts, sys) == snapid::Same::No)
+    copied_onto(tgt, system, sys).filter(|(s, _)| snapid::same(s, opts, sys) == snapid::Same::No)
 }
 
 /// `other_onto` of the first of these targets that has one.
@@ -522,9 +577,18 @@ pub(crate) fn other_snapshot(
     system: &target::System,
     opts: &Options,
     sys: &Sys,
-) -> Option<String> {
+) -> Option<(String, bool)> {
     let mut targets = mapping.pairs.iter().map(|(_, t)| t);
     targets.find_map(|t| other_onto(t, system, opts, sys))
+}
+
+/// `other_onto`'s snapshot SNAP for a message: which, where it is SURE.
+fn of_other(snap: &str, sure: bool) -> String {
+    if sure {
+        format!("of snapshot {}", short_snapshot(snap))
+    } else {
+        "of another backup, going by its name (another disk has its serial number)".into()
+    }
 }
 
 /// `copied_snapshot`, when nothing says whether it is the one OPTS restore,
@@ -536,7 +600,7 @@ fn unsure_snapshot(
     sys: &Sys,
 ) -> Option<String> {
     opts.repo.as_ref()?;
-    let there = copied_snapshot(mapping, system, sys)?;
+    let (there, _) = copied_snapshot(mapping, system, sys)?;
     let snapid::Same::Unknown(why) = snapid::same(&there, opts, sys) else {
         return None;
     };
@@ -562,7 +626,8 @@ pub(crate) fn copying(
         return (None, None);
     }
     let named = snapid::named(opts, sys);
-    let why = match named.or_else(|why| copied_snapshot(mapping, system, sys).ok_or(why)) {
+    let there = || copied_snapshot(mapping, system, sys).map(|(snap, _)| snap);
+    let why = match named.or_else(|why| there().ok_or(why)) {
         Ok(snap) => return (Some(snap), None),
         Err(why) => why,
     };
@@ -735,7 +800,7 @@ fn tally(ok: usize, total: usize) -> State {
 /// once mount had run, format read as not done, /dev/sd1a or a softraid
 /// volume's 739d98841b65e745.a (/dev/sd3a) unreadable.  There it's the raw
 /// device (/dev/rsd3a), which reads the same; `open_dev` sizes it.
-fn read_path(sys: &Sys, fam: Option<Family>, node: &str) -> String {
+pub(crate) fn read_path(sys: &Sys, fam: Option<Family>, node: &str) -> String {
     let p = crate::other::node_path(sys, node);
     match fam {
         Some(Family::OpenBsd) if p.starts_with("/dev/") => p.replacen("/dev/", "/dev/r", 1),
@@ -1033,7 +1098,7 @@ pub(crate) fn read_as<'a>(
         tally(total - bad.len(), total)
     };
     let unfinished = st == State::Done && unfinished_here(Stage::Format, layout, &mapping, sys);
-    let older = st == State::Done && any_marked(UNFORMATTED, &mapping, &system, sys);
+    let older = st == State::Done && anew::older(layout, &mapping, &system, &built, sys).is_some();
     out.push((
         Stage::Format,
         if unfinished {
@@ -1174,14 +1239,11 @@ pub(crate) fn read_as<'a>(
     // neither mode's.
     let marked = restored && (opts.json || copy_marks);
     let other = marked.then(|| other_snapshot(&mapping, &system, opts, sys));
-    if let Some(snap) = other.flatten() {
+    if let Some((snap, sure)) = other.flatten() {
         out.push((
             Stage::Restore,
             State::Partly,
-            format!(
-                "this session's copy there is of snapshot {}",
-                short_snapshot(&snap)
-            ),
+            format!("this session's copy there is {}", of_other(&snap, sure)),
         ));
     } else if opts.json && restored && !restore_complete(layout, &mapping, &system, opts, sys) {
         out.push((
@@ -1636,50 +1698,6 @@ pub(crate) fn remake_problems(
     out
 }
 
-/// No run makes anew what a restore that finished in this session is in
-/// (`FINISHED`), without a partition stage of its own or --erase naming the
-/// disk: a `remake_after_restore` on each target where WOULD does.  Where
-/// assemble makes md arrays alone, which hold again what they held, format may
-/// read done after it: it's asked again as format's turn comes.  (Under
-/// --json, `remake_problems` refuses more, while restore.started is that
-/// restore's.)
-pub(crate) fn finished_problems(
-    mapping: &target::Mapping,
-    system: &target::System,
-    would: &super::plan::WouldRun,
-    built: &commands::Built,
-    opts: &Options,
-    sys: &Sys,
-) -> Vec<Problem> {
-    let mut srcs = mapping.pairs.iter().map(|(src, _)| src);
-    let arrays = would.remaking.contains(&Stage::Assemble)
-        && !srcs.any(|src| built.empties(Stage::Assemble, src));
-    let mut out = Vec::new();
-    if would.partition || arrays {
-        return out;
-    }
-    for (src, tgt) in &mapping.pairs {
-        let stage = would.remaking.iter().find(|&&s| built.empties(s, src));
-        let (Some(t), Some(stage)) = (system.disk(tgt), stage) else {
-            continue;
-        };
-        if target::is_erased(opts, t, sys) || !disk_marked(FINISHED, t, sys) {
-            continue;
-        }
-        let (path, stage) = (t.path(), stage.name());
-        let text = format!(
-            "{src} -> {path}: a restore finished on it in this session, and {stage} would make anew what it is in; to go on with it, run --only open, then --only mount; to start again, run --only partition with --erase {path}, which wipes it first"
-        );
-        out.push(
-            Problem::new(ProblemCode::RemakeAfterRestore, text)
-                .with("disk", src)
-                .with("target", tgt)
-                .with("stage", stage),
-        );
-    }
-    out
-}
-
 /// Whether a run that does WOULD copies over what the disks hold: it has no
 /// partition or format stage of its own making them anew first.
 fn copies_over(would: &super::plan::WouldRun) -> bool {
@@ -1703,18 +1721,24 @@ pub(crate) fn snapshot_problems(
         .pairs
         .iter()
         .filter_map(|(src, tgt)| Some((src, tgt, other_onto(tgt, system, opts, sys)?)))
-        .map(|(src, tgt, snap)| {
-            let (of, given) = (short_snapshot(&snap), given_snapshot(opts, sys));
+        .map(|(src, tgt, (snap, sure))| {
+            let (of, given) = (of_other(&snap, sure), given_snapshot(opts, sys));
             let path = system
                 .disk(tgt)
                 .map_or_else(|| format!("/dev/{tgt}"), target::TargetDisk::path);
+            // Never named where it may be the other disk's.
+            let snap = sure.then_some(snap);
+            let that = snap.as_deref().map_or_else(String::new, |snap| {
+                let of = short_snapshot(snap);
+                format!("give --snapshot {of} to go on with that one; ")
+            });
             let text = format!(
-                "{src} -> {path}: the copy this session's restore began on it is of snapshot {of}, not {given}, and a copy deletes nothing, so files of both would be there; give --snapshot {of} to go on with that one; to start again, run --only partition with --erase {path}, which wipes it first"
+                "{src} -> {path}: the copy this session's restore began on it is {of}, not {given}, and a copy deletes nothing, so files of both would be there; {that}to start again, run --only partition with --erase {path}, which wipes it first"
             );
             Problem::new(ProblemCode::OtherSnapshot, text)
                 .with("disk", src)
                 .with("target", tgt)
-                .with("snapshot", snap.as_str())
+                .with("snapshot", snap)
                 .with("given", opts.snapshot.as_str())
         })
         .collect()
@@ -1877,12 +1901,16 @@ fn status_doc(given: &Layout, opts: &Options, sys: &Sys) -> Value {
         !recorded.contains(&t.b.name.as_str()) && target::resumable(layout, d, t).is_ok()
     });
     let all_done = ok && next.is_none() && !(earlier_restore && !booted);
+    let there = copied_snapshot(&r.mapping, &r.system, sys);
     let marks = Obj::new()
         .set("partitioned", recorded.clone())
         .set("restore_started", started)
         .set("restore_complete", complete)
         .set("boot", booted)
-        .set("snapshot", copied_snapshot(&r.mapping, &r.system, sys));
+        .set(
+            "snapshot",
+            there.as_ref().filter(|x| x.1).map(|x| x.0.as_str()),
+        );
     let targets: Vec<Value> = pairs
         .iter()
         .map(|(d, t)| {
@@ -1940,14 +1968,16 @@ fn status_doc(given: &Layout, opts: &Options, sys: &Sys) -> Value {
     // stage wrote, or an earlier restore's that open takes (never the old
     // system's own disk, J19), no temporary key lost, and nothing made anew
     // over this session's restore (J14), nor another snapshot copied over it.
-    if let Some(snap) = other_snapshot(&r.mapping, &r.system, opts, sys) {
+    if let Some((snap, sure)) = other_snapshot(&r.mapping, &r.system, opts, sys) {
+        let of = if sure {
+            let (of, given) = (short_snapshot(&snap), given_snapshot(opts, sys));
+            format!("snapshot {of}, not {given}")
+        } else {
+            "going by its name: another disk has its serial number".into()
+        };
         why.insert(
             0,
-            format!(
-                "the copy on these disks is of another backup (snapshot {}, not {})",
-                short_snapshot(&snap),
-                given_snapshot(opts, sys)
-            ),
+            format!("the copy on these disks is of another backup ({of})"),
         );
     }
     if !ok {
@@ -1975,7 +2005,7 @@ fn status_doc(given: &Layout, opts: &Options, sys: &Sys) -> Value {
     // Start again makes them (behind containers the row can't tell until
     // they're open; mount then fails on what's missing).  In the session
     // its partition stage ran in, the mark tells, whatever is there.
-    if opening && any_marked(UNFORMATTED, &r.mapping, &r.system, sys) {
+    if opening && anew::left(&r.mapping, &r.system, sys).due {
         why.push("no format stage has ended since this session's partition stage, and Go on opens what's there without making anything; start again".into());
     } else if opening
         && matches!(assembled_row, Some(State::Nothing))
@@ -2007,11 +2037,16 @@ fn status_doc(given: &Layout, opts: &Options, sys: &Sys) -> Value {
             || r.rows.clone(),
         );
         let remake = remake_problems(&r.mapping, &r.system, &would, sys);
-        let kept = if remake.is_empty() {
+        let mut kept = if remake.is_empty() {
             super::keptwipe::problems(layout, &through, &r.system, sys, &r.mapping, &r.built, &would)
         } else {
             Vec::new()
         };
+        if remake.is_empty() && kept.is_empty() {
+            kept = anew::problems(
+                layout, &through, &r.system, sys, &r.mapping, &r.built, &would,
+            );
+        }
         why.extend(remake.into_iter().chain(kept).map(|p| p.text));
     }
     let go_on = why.is_empty();
@@ -3541,7 +3576,13 @@ mod tests {
             // Not said which: the layout and the disks decide.
             assert_eq!(status(&l, &base[..2]).1, goes_on);
             // An older bko-holt's marks: as before, and nothing named.
-            for m in [restore_started_marker(), restore_done_marker()] {
+            let lay = Layout::from_json(crate::json::parse(&l).unwrap()).unwrap();
+            let p = target::prepare(&lay, &opts_j(&base[..2]), &s);
+            let on_disk = disk_marked(COPIED, &p.mapping, &p.system, &s);
+            for m in on_disk
+                .into_iter()
+                .chain([restore_started_marker(), restore_done_marker()])
+            {
                 if let Some(x) = s.read(&m) {
                     t.file(&m, x.replace(&format!("snapshot {A}\n"), ""));
                 }

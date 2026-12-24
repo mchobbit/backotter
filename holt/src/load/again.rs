@@ -10,11 +10,13 @@ use super::{
     EXIT_FAILED, EXIT_OK, EXIT_PLAN_PROBLEMS, Options, Parsed, RUN_DIR, parse_args, status,
 };
 use crate::bugreport;
-use crate::json::Value;
+use crate::json::{Obj, Value};
 use crate::sys::{Runner, Sys};
 use crate::testutil::Tree;
-use std::cell::RefCell;
+use std::cell::{Cell, RefCell};
 use std::rc::Rc;
+
+mod table;
 
 /// Two backups of the machine.
 const A: &str = "3a91f0c27be845d1a6c2f9e07d4b8153c6e2a07f9d1b4c8e5f30a7b2d9c4e611";
@@ -51,7 +53,7 @@ fn on_an_array(off: u64) -> String {
         r#"{fs}, "label": null, "node_size": 16384, "sector_size": 4096, "checksum": "crc32c", "devid": 1, "features": [], "compat_ro_features": []}}"#
     );
     let member = format!(
-        r#"{{"type": "linux_raid_member", "usage": "raid", "uuid": "{MD}", "label": "deb13:0", "metadata": "1.2", "super_offset_bytes": 4096, "data_offset_bytes": {off}}}"#
+        r#"{{"type": "linux_raid_member", "usage": "raid", "uuid": "{MD}", "label": "deb13:0", "metadata": "1.2", "level": "raid1", "super_offset_bytes": 4096, "data_offset_bytes": {off}}}"#
     );
     let array = format!(
         r#"{{"name": "md0", "kind": "md", "size_bytes": 14177796096, "slaves": ["vda3"], "partitions": [], "content": {content}, "mounted_at": [],
@@ -83,6 +85,14 @@ fn on_an_array(off: u64) -> String {
         assert_eq!(a.len(), 1, "{at:?}");
     }
     v.compact()
+}
+
+/// An XFS as big as vda1, and its log.
+fn xfs_and_log() -> [Vec<u8>; 2] {
+    use crate::probe::xfs::sample;
+    let mut fs = sample::image("");
+    fs[8..16].copy_from_slice(&244_224_u64.to_be_bytes());
+    [fs, sample::log_record(0xa0)]
 }
 
 /// `load`'s options with --snapshot SNAP (none if empty) and A.
@@ -150,6 +160,8 @@ struct Rescue {
     t: Tree,
     s: Sys,
     lay: Layout,
+    /// The name vdb has now (`replug`).
+    name: Cell<&'static str>,
     /// Where the root file system starts on vdb, in bytes.
     root_at: u64,
     /// What it holds: its image, then the files copied to it.
@@ -236,6 +248,7 @@ impl Rescue {
             says,
             t,
             lay: Layout::from_json(crate::json::parse(layout).unwrap()).unwrap(),
+            name: Cell::new("vdb"),
             root_at: u64::from(PARTS[2].1) * 512 + off,
             root: RefCell::default(),
             node: RefCell::default(),
@@ -278,15 +291,16 @@ impl Rescue {
         self
     }
 
-    /// vdb unplugged, and back as vdc.
-    fn replug(&self) {
+    /// The disk unplugged, and back as NAME.
+    fn replug(&self, name: &'static str) {
+        let from = self.name.replace(name);
         let mv = |a: &str, b: &str| std::fs::rename(self.t.p(a), self.t.p(b)).unwrap();
-        mv("/sys/block/vdb", "/sys/block/vdc");
-        mv("/dev/vdb", "/dev/vdc");
+        mv(&format!("/sys/block/{from}"), &format!("/sys/block/{name}"));
+        mv(&format!("/dev/{from}"), &format!("/dev/{name}"));
         for (n, _, _) in PARTS {
-            let (was, is) = (format!("vdb{n}"), format!("vdc{n}"));
+            let (was, is) = (format!("{from}{n}"), format!("{name}{n}"));
             if self.s.exists(&format!("/dev/{was}")) {
-                let sys = |p: &str| format!("/sys/block/vdc/{p}");
+                let sys = |p: &str| format!("/sys/block/{name}/{p}");
                 mv(&sys(&was), &sys(&is));
                 mv(&format!("/dev/{was}"), &format!("/dev/{is}"));
             }
@@ -334,11 +348,14 @@ impl Rescue {
                 }
             }
             "mdadm" if w.contains("--create") => {
-                let sb = crate::probe::md::sample::v1(65536, 4096, "deb13:0", 1, 0, 0);
+                let mut sb = crate::probe::md::sample::v1(65536, 4096, "deb13:0", 1, 0, 0);
+                let off = self.root_at / 512 - u64::from(PARTS[2].1);
+                sb[4096 + 128..][..8].copy_from_slice(&off.to_le_bytes());
                 self.t.file("/dev/vdb3", with_uuid(sb, 4096 + 16, MD));
                 *self.node.borrow_mut() = Some(c.argv[2].clone());
                 self.show();
             }
+            _ if w.contains("mdadm --assemble") => self.show(),
             _ if w.contains("mdadm") && w.contains("--stop") => {
                 if let Some(n) = self.node.borrow().as_ref() {
                     self.rm(n);
@@ -357,6 +374,10 @@ impl Rescue {
                     "/dev/vdb2",
                     with_uuid(img, 1036, "5e5e5e5e-0000-4000-8000-000000000002"),
                 );
+            }
+            "mkfs.xfs" => {
+                let [fs, log] = xfs_and_log();
+                self.t.file("/dev/vdb1", fs).file("/dev/vdb2", log);
             }
             "mkfs.btrfs" => {
                 *self.node.borrow_mut() = c.argv.last().cloned();
@@ -421,10 +442,17 @@ impl Rescue {
         ["A", "B"].iter().filter(|x| of(x)).copied().collect()
     }
 
+    /// `opts`, onto the disk by the name it has now.
+    fn opts(&self, snap: &str, a: &[&str]) -> Options {
+        let mut o = opts(snap, a);
+        o.maps = vec![("vda".into(), self.name.get().into())];
+        o
+    }
+
     /// `load` with --snapshot SNAP and A: its exit, its output and standard
     /// error, and the commands it ran.
     fn go(&self, snap: &str, a: &[&str]) -> (u8, String, Vec<String>) {
-        let o = opts(snap, a);
+        let o = self.opts(snap, a);
         let ran = RefCell::new(Vec::new());
         let (code, out, err) = run_with(&self.lay, &o, &self.s, &o.stages(), &|c, _, _| {
             ran.borrow_mut().push(c.argv.join(" "));
@@ -441,10 +469,10 @@ impl Rescue {
 
     /// Status's text, and its document.
     fn status(&self, snap: &str) -> (String, Value) {
-        let o = opts(snap, &["--only", "status"]);
+        let o = self.opts(snap, &["--only", "status"]);
         let (code, text, err) = status::run(&self.lay, &o, &self.s);
         assert_eq!(code, EXIT_OK, "{text}{err}");
-        let o = opts(snap, &["--only", "status", "--json"]);
+        let o = self.opts(snap, &["--only", "status", "--json"]);
         (
             text,
             crate::json::parse(&status::json_run(&self.lay, &o, &self.s).1).unwrap(),
@@ -518,6 +546,122 @@ fn format_is_due_until_one_has_ended() {
     assert_eq!(r.files(), "B");
 }
 
+/// Nor is what an array gives back mounted: it would count as made then.  Nor
+/// does it for being mounted by hand as close ends.
+#[test]
+fn what_is_older_than_the_partition_stage_is_not_mounted() {
+    let r = Rescue::array("again-older", FAR);
+    r.ok(A, &CLOSE);
+    r.ok(B, &PARTITION);
+    for json in [&[][..], &["--json"]] {
+        let only = |s: &'static str| [&["--only", s, "--commit"], json].concat();
+        r.ok(B, &only("assemble"));
+        let (code, text, ran) = r.go(B, &only("mount"));
+        assert_eq!((code, ran.len()), (EXIT_PLAN_PROBLEMS, 0), "{text}");
+        assert!(text.ends_with("bko-holt load: what is on /dev/md/0 is older than this session's partition stage: format makes it anew\nbko-holt load: nothing was mounted; run --only format\n"), "{text}");
+        let by_hand = ["mount", "/dev/md/0", "/mnt/bko-target"];
+        r.step(&super::commands::Cmd::new(&by_hand)).unwrap();
+        r.ok(B, &only("close"));
+    }
+    for s in ["assemble", "format", "mount"] {
+        r.ok(B, &["--only", s, "--commit"]);
+    }
+    assert_eq!(r.files(), "");
+}
+
+/// Older too is what shows only in the new partitions, as on systems whose
+/// partition stage wipes none of them: format is due, though by their UUIDs
+/// the file systems are this backup's.
+#[test]
+fn what_shows_in_the_new_partitions_is_older() {
+    let r = Rescue::plain("again-shows");
+    let o = opts(A, &PARTITION);
+    let old = [&["mke2fs"][..], &["mkswap"], &["mkfs.btrfs", "/dev/vdb3"]];
+    let (code, _, err) = run_with(&r.lay, &o, &r.s, &o.stages(), &|c, _, _| {
+        r.step(c)?;
+        for w in old {
+            r.step(&super::commands::Cmd::new(w))?;
+        }
+        Ok(Vec::new())
+    });
+    assert_eq!(code, EXIT_OK, "{err}");
+    let (code, text, ran) = r.go(A, &["--only", "mount", "--commit"]);
+    assert_eq!((code, ran.len()), (EXIT_PLAN_PROBLEMS, 0), "{text}");
+    assert_eq!(made(&r.ok(A, &["--through", "format", "--commit"])), 1);
+}
+
+/// A partition stage that is killed leaves word first that what is there is
+/// older: an earlier session's restore isn't mounted, to be copied over.
+#[test]
+fn a_killed_partition_stage_has_said_what_is_older() {
+    use std::panic::{AssertUnwindSafe, catch_unwind};
+    let r = Rescue::plain("again-killed");
+    r.ok(A, &CLOSE);
+    std::fs::remove_dir_all(r.t.p(super::RUN_DIR)).unwrap();
+    let o = opts(B, &PARTITION);
+    let run = || run_with(&r.lay, &o, &r.s, &o.stages(), &|_, _, _| panic!("killed"));
+    assert!(catch_unwind(AssertUnwindSafe(run)).is_err());
+    let (code, text, ran) = r.go(B, &["--only", "mount", "--commit"]);
+    assert_eq!((code, ran.len()), (EXIT_PLAN_PROBLEMS, 0), "{text}");
+    assert!(text.contains("what is on /dev/vdb1 is older than this session's partition stage: format makes it anew"), "{text}");
+}
+
+/// Haiku sees the new partitions only after a restart: what is in them then
+/// is older while they begin as the restart mark says, and it's formatted.
+/// Once something was written there it isn't, without --erase, nor once format
+/// has begun, though what it made may begin the same.
+#[test]
+fn after_haikus_restart_format_is_due() {
+    const BOOT: u64 = 2048 * 512;
+    let through = ["--through", "close", "--commit"];
+    for written in [false, true] {
+        let r = Rescue::plain(&format!("again-haiku-{written}"));
+        let raw = |at: u64, bytes: &[u8]| {
+            use std::os::unix::fs::FileExt;
+            let p = r.t.p("/dev/disk/vdb/raw");
+            let f = std::fs::OpenOptions::new().write(true).open(p).unwrap();
+            f.set_len(33_554_432 * 512).unwrap();
+            f.write_all_at(bytes, at).unwrap();
+        };
+        r.ok(B, &PARTITION);
+        // An older file system, where one of the new partitions starts now.
+        let old = crate::probe::ext::sample::image(0, 0, 0, "old");
+        r.t.file("/dev/vdb1", &old).file("/dev/disk/vdb/raw", "");
+        raw(BOOT, &old);
+        let o = opts(B, &through);
+        let m = super::target::prepare(&r.lay, &o, &r.s).mapping;
+        let record = r.s.read(&super::target::table_record("vdb")).unwrap();
+        let heads = super::target::partition_heads(&record, "vdb", 512, &r.s).unwrap();
+        let boot = crate::sys::BootId::parse(&"a".repeat(32)).unwrap();
+        let mark = status::restart_mark_text(&r.lay, &m, &boot, None, &[("vdb".into(), heads)]);
+        r.t.file(&status::restart_marker(), mark);
+        if written {
+            raw(BOOT + 4096, b"a restore's");
+        }
+        let (code, out, err) = run_with(&r.lay, &o, &r.s, &o.stages(), &|c, _, _| {
+            let done = r.step(c);
+            raw(BOOT, &std::fs::read(r.t.p("/dev/vdb1")).unwrap());
+            done
+        });
+        let text = out + &err;
+        if written {
+            assert_eq!(
+                (code, r.files().as_str()),
+                (EXIT_PLAN_PROBLEMS, ""),
+                "{text}"
+            );
+            assert!(text.contains("vda -> /dev/vdb: format would make /dev/vdb1 (ext2) anew, and as far as load can tell a restore may be in it"), "{text}");
+            continue;
+        }
+        assert_eq!((code, r.files().as_str()), (EXIT_OK, "B"), "{text}");
+        raw(BOOT, &old);
+        assert!(r.status(B).0.contains("\nformat     not done"));
+        r.t.file(&status::format_began_marker(), "");
+        assert_eq!(made(&r.ok(B, &through)), 0);
+        assert_eq!(r.files(), "B");
+    }
+}
+
 /// Closed before format ended, the array holds A's file system: Go on, which
 /// would open it and make nothing, isn't offered (bko-rescue's runs).
 #[test]
@@ -543,6 +687,26 @@ fn no_going_on_by_opening_what_format_never_made() {
     );
 }
 
+/// Where another disk has its serial, the mark may be that one's: Go on is
+/// offered as after a reboot, and mount goes by the contents.
+#[test]
+fn a_twins_mark_does_not_say_that_format_is_due() {
+    let r = Rescue::array("again-due-twin", FAR).with_serials();
+    r.t.disk("vdd", "253:48", &[], 512)
+        .file("/sys/block/vdd/size", "33554432\n")
+        .file("/sys/block/vdd/serial", "TARGET-1\n");
+    r.ok(A, &CLOSE);
+    r.ok(B, &PARTITION);
+    for s in ["assemble", "close"] {
+        r.ok(B, &["--only", s, "--commit"]);
+    }
+    let resume = r.status(B).1.at(&["resume"]).unwrap().compact();
+    assert!(resume.contains(r#""go_on":true"#), "{resume}");
+    r.ok(B, &["--only", "open", "--commit"]);
+    let (code, text, ran) = r.go(B, &["--only", "mount", "--commit"]);
+    assert_eq!((code, ran.len()), (EXIT_PLAN_PROBLEMS, 0), "{text}");
+}
+
 /// A disk that came loose and is back under another name is the same disk, by
 /// its size, serial and WWID: format is due on it still.  Another disk of its
 /// size has no mark.
@@ -553,19 +717,44 @@ fn a_disk_back_under_another_name_keeps_its_mark() {
     r.ok(B, &PARTITION);
     r.ok(B, &["--through", "assemble", "--commit"]);
     r.ok(B, &["--only", "close", "--commit"]);
-    r.replug();
-    let resume = || {
-        let mut o = opts(B, &["--only", "status", "--json"]);
-        o.maps = vec![("vda".into(), "vdc".into())];
-        let v = crate::json::parse(&status::json_run(&r.lay, &o, &r.s).1).unwrap();
-        v.at(&["resume"]).unwrap().compact()
-    };
+    r.replug("vdc");
+    let resume = || r.status(B).1.at(&["resume"]).unwrap().compact();
     assert_eq!(
         resume(),
         r#"{"go_on":false,"why":["no format stage has ended since this session's partition stage, and Go on opens what's there without making anything; start again"],"stages":[]}"#
     );
     r.t.file("/sys/block/vdc/serial", "TARGET-2\n");
     assert!(resume().contains(r#""go_on":true"#), "{}", resume());
+}
+
+/// Nor does its mark stay under the name it had, for when it has that again:
+/// format is due no more once load has made the file system under the other
+/// name, or it was made by hand and load mounted it.
+#[test]
+fn a_disk_has_no_mark_under_the_name_it_had() {
+    for by_load in [true, false] {
+        let r = Rescue::array(&format!("again-replug-twice-{by_load}"), FAR).with_serials();
+        r.ok(B, &PARTITION);
+        for s in ["assemble", "close"] {
+            r.ok(B, &["--only", s, "--commit"]);
+        }
+        r.replug("vdc");
+        r.ok(B, &["--only", "open", "--commit"]);
+        if by_load {
+            r.ok(B, &["--only", "format", "--commit"]);
+        } else {
+            let mkfs = super::commands::Cmd::new(&["mkfs.btrfs", "/dev/md/0"]);
+            r.step(&mkfs).unwrap();
+            r.ok(B, &["--only", "mount", "--commit"]);
+        }
+        r.ok(B, &["--only", "close", "--commit"]);
+        r.replug("vdb");
+        let resume = r.status(B).1.at(&["resume"]).unwrap().compact();
+        assert!(resume.contains(r#""go_on":true"#), "{by_load}: {resume}");
+        let marks =
+            r.s.list(&format!("{}/{}", super::RUN_DIR, super::anew::LEFT));
+        assert_eq!(marks.len(), 1, "{by_load}: {marks:?}");
+    }
 }
 
 /// Whose copy a disk holds is still known once another disk was partitioned,
@@ -695,7 +884,10 @@ fn a_finished_restore_is_not_formatted() {
             (EXIT_PLAN_PROBLEMS, "A"),
             "{a:?}: {text}"
         );
-        assert!(text.contains("vda -> /dev/vdb: a restore finished on it in this session, and format would make anew what it is in"), "{a:?}: {text}");
+        assert!(
+            text.contains("vda -> /dev/vdb: format would make /dev/"),
+            "{a:?}: {text}"
+        );
         assert_eq!(made(&ran), 0, "{a:?}: {ran:?}");
         ran
     };
@@ -715,8 +907,12 @@ fn a_finished_restore_is_not_formatted() {
         p.iter().map(|x| format!("{:?} {x}", x.code)).collect()
     };
     let problem = said(&[]);
-    assert!(problem[0].starts_with("RemakeAfterRestore vda -> /dev/vdb: a restore finished"));
-    assert_eq!(problem.len(), 1, "{problem:?}");
+    assert_eq!(
+        problem,
+        [
+            "RemakeAfterRestore vda -> /dev/vdb: format would make /dev/vdb1 (ext2) anew, and as far as load can tell a restore may be in it; to go on with it, run --only mount and the stages after it; to start again, run --only partition with --erase /dev/vdb, which wipes it first"
+        ]
+    );
     // Under --json too, where a restore onto another disk has begun since.
     let started = status::restore_started_marker();
     let mark = std::fs::read(r.t.p(&started)).unwrap();
@@ -730,7 +926,9 @@ fn a_finished_restore_is_not_formatted() {
     r.ok(A, &CLOSE);
     another_uuid(&r);
     r.show();
-    r.ok(A, &only("partition"));
+    let (code, text, ran) = r.go(A, &only("partition"));
+    assert_eq!((code, ran.len()), (EXIT_PLAN_PROBLEMS, 0), "{text}");
+    r.ok(A, &PARTITION);
     assert_eq!(made(&r.ok(A, &CLOSE[2..])), 1);
     assert_eq!(r.files(), "A");
 
@@ -743,6 +941,197 @@ fn a_finished_restore_is_not_formatted() {
     r.ok(A, &only("close"));
     assert_eq!(made(&r.ok(A, &CLOSE)), 1);
     assert_eq!(r.files(), "A");
+}
+
+/// Closed, an array made by hand as the source's is made again and holds what
+/// it held.  With its data elsewhere, or of another level, it wouldn't.
+#[test]
+fn an_array_made_by_hand_otherwise_is_not_made_anew() {
+    for (name, off, level) in [
+        ("same", FAR, 1),
+        ("elsewhere", 2 << 20, 1),
+        ("striped", FAR, 0),
+    ] {
+        let r = Rescue::array(&format!("again-array-{name}"), FAR);
+        r.ok(A, &PARTITION);
+        let by_hand = |c: &[&str]| r.step(&super::commands::Cmd::new(c)).unwrap();
+        by_hand(&["mdadm", "--create", "/dev/md/0", "/dev/vdb3"]);
+        let mut member = std::fs::read(r.t.p("/dev/vdb3")).unwrap();
+        member[4096 + 128..][..8].copy_from_slice(&u64::to_le_bytes(off / 512));
+        member[4096 + 72..][..4].copy_from_slice(&i32::to_le_bytes(level));
+        r.t.file("/dev/vdb3", member);
+        by_hand(&["mkfs.btrfs", "/dev/md/0"]);
+        for s in ["mount", "restore", "boot", "close"] {
+            r.ok(A, &["--only", s, "--commit"]);
+        }
+        let (code, text, ran) = r.go(A, &["--through", "mount", "--commit"]);
+        assert_eq!((r.files().as_str(), made(&ran)), ("A", 0), "{text}");
+        if name == "same" {
+            assert_eq!(code, EXIT_OK, "{text}");
+            assert!(ran.iter().any(|w| w.starts_with("mdadm --create ")));
+        } else {
+            assert_eq!((code, ran.len()), (EXIT_PLAN_PROBLEMS, 0), "{text}");
+            assert!(text.contains("vda -> /dev/vdb: assemble would make /dev/vdb3 (linux_raid_member) anew, and as far as load can tell a restore may be in it; to go on with it, run --only open, then --only mount and the stages after it; to start again, run --only partition with --erase /dev/vdb, which wipes it first"), "{text}");
+        }
+    }
+}
+
+/// The file system that an array gives back to an assemble with --erase that
+/// then stopped isn't load's own: the restore that finished is in it.
+#[test]
+fn what_an_array_gave_back_as_assemble_stopped_is_not_made_anew() {
+    let r = Rescue::array("again-given-back", FAR);
+    r.ok(A, &CLOSE);
+    let assemble = [&ERASE[..], &["--only", "assemble", "--commit"]].concat();
+    let o = opts(A, &assemble);
+    let (code, _, err) = run_with(&r.lay, &o, &r.s, &o.stages(), &|c, _, _| {
+        r.step(c)?;
+        Err("it stopped, the array there".into())
+    });
+    assert_eq!(code, EXIT_FAILED, "{err}");
+    let (code, text, ran) = r.go(A, &["--only", "format", "--commit"]);
+    assert_eq!((code, ran.len()), (EXIT_PLAN_PROBLEMS, 0), "{text}");
+    assert_eq!(r.files(), "A");
+}
+
+/// What is put by hand into a partition that the backup doesn't restore isn't
+/// wiped without --erase either.  What the partition stage left there is.
+#[test]
+fn a_partition_filled_by_hand_is_not_wiped() {
+    let mut v = crate::json::parse(&sample::bios_mbr()).unwrap();
+    let content = ["storage", "disks", "0", "partitions", "1", "content"];
+    *v.at_mut(&content).unwrap() = Obj::new()
+        .set("type", "ntfs")
+        .set("usage", "filesystem")
+        .set("uuid", "1A2B3C4D5E6F7081")
+        .build();
+    let Some(Value::Arr(fstab)) = v.at_mut(&["storage", "fstab"]) else {
+        panic!()
+    };
+    fstab.retain(|x| x.get_str("type") != Some("swap"));
+    let r = Rescue::new("again-ntfs", &v.compact(), &PARTS, 0);
+    let ntfs = |of: u8| {
+        let mut n = vec![of; 4096];
+        n[3..11].copy_from_slice(b"NTFS    ");
+        n[11..13].copy_from_slice(&512u16.to_le_bytes());
+        n[13] = 8;
+        n[510..512].copy_from_slice(&[0x55, 0xaa]);
+        r.t.file("/dev/vdb2", n);
+    };
+    let again = ["--only", "partition", "--commit"];
+    r.ok(A, &PARTITION);
+    r.ok(A, &again);
+    ntfs(1);
+    let (code, text, ran) = r.go(A, &again);
+    assert_eq!((code, ran.len()), (EXIT_PLAN_PROBLEMS, 0), "{text}");
+    assert!(text.contains("vda -> /dev/vdb: as far as load can tell, a restore may be in /dev/vdb2 (ntfs); give --erase /dev/vdb to wipe it"), "{text}");
+    // It keeps no other stage from its work, nor is it gone by that.
+    r.ok(A, &["--through", "format", "--commit"]);
+    assert_eq!(r.go(A, &again).0, EXIT_PLAN_PROBLEMS);
+    r.ok(A, &PARTITION);
+    // One that the partition stage left there, as on systems whose stage
+    // wipes none, is no obstacle, before format and after it.
+    ntfs(2);
+    crate::load::anew::all_older(&r.lay, &opts(A, &again), &r.s);
+    r.ok(A, &["--only", "format", "--commit"]);
+    r.ok(A, &again);
+}
+
+/// Nor is a partition that the backup doesn't have, added by hand.
+#[test]
+fn a_partition_added_by_hand_is_not_wiped() {
+    let r = Rescue::plain("again-added");
+    r.ok(A, &PARTITION);
+    let mut table = std::fs::read(r.t.p("/dev/vdb")).unwrap();
+    let (start, len) = (PARTS[2].1 + PARTS[2].2, 4096);
+    crate::parttable::build::mbr_entry(&mut table, 3, 0, 0x83, start, len);
+    let (of, at) = ("253:20", (start.into(), len.into()));
+    r.t.file("/dev/vdb", &table);
+    r.t.partition("vdb", "vdb4", of, 4, at.0, at.1, &table);
+    let again = ["--only", "partition", "--commit"];
+    let by_hand = crate::probe::ext::sample::image(0, 0, 0, "by-hand");
+    r.t.file("/dev/vdb4", &by_hand);
+    r.ok(A, &["--through", "format", "--commit"]);
+    let (code, text, ran) = r.go(A, &again);
+    assert_eq!((code, ran.len()), (EXIT_PLAN_PROBLEMS, 0), "{text}");
+    assert!(text.contains("vda -> /dev/vdb: as far as load can tell, a restore may be in /dev/vdb4 (ext2); give --erase /dev/vdb to wipe it"), "{text}");
+    assert_eq!(std::fs::read(r.t.p("/dev/vdb4")).unwrap(), by_hand);
+    // An empty one is no obstacle.
+    r.t.file("/dev/vdb4", vec![0u8; 4096]);
+    r.ok(A, &again);
+}
+
+/// Nor is one of the backup's file systems made by hand on the whole disk,
+/// which by its UUID is this backup's.
+#[test]
+fn a_disk_without_partitions_filled_by_hand_is_not_wiped() {
+    let r = Rescue::plain("again-whole").with_serials();
+    r.ok(A, &PARTITION);
+    for (n, _, _) in PARTS {
+        r.rm(&format!("/dev/vdb{n}"));
+        std::fs::remove_dir_all(r.t.p(&format!("/sys/block/vdb/vdb{n}"))).unwrap();
+    }
+    let img = crate::probe::btrfs::sample::image("", 0);
+    r.t.file("/dev/vdb", with_uuid(img, 0x10020, ROOT));
+    let again = ["--only", "partition", "--commit"];
+    let (code, text, ran) = r.go(A, &again);
+    assert_eq!((code, ran.len()), (EXIT_PLAN_PROBLEMS, 0), "{text}");
+    assert!(text.contains("vda -> /dev/vdb: as far as load can tell, a restore may be in /dev/vdb (btrfs); give --erase /dev/vdb to wipe it"), "{text}");
+}
+
+/// What format makes in a partition besides the file systems, an XFS's log, is
+/// load's own: the partition stage may wipe it.
+#[test]
+fn a_log_that_format_made_is_wiped() {
+    use crate::bytes::MemSource;
+    use crate::probe::probe_all;
+    let mut v = crate::json::parse(&sample::bios_mbr()).unwrap();
+    for (n, img) in ["0", "1"].into_iter().zip(xfs_and_log()) {
+        let content = ["storage", "disks", "0", "partitions", n, "content"];
+        *v.at_mut(&content).unwrap() = probe_all(&MemSource(img))[0].to_json();
+    }
+    let id = "a0a1a2a3-a4a5-a6a7-a8a9-aaabacadaeaf";
+    let logs = Obj::new()
+        .set("filesystem_uuid", id)
+        .set("log_device", "vda2");
+    *v.at_mut(&["storage", "xfs_external_logs"]).unwrap() = Value::Arr(vec![logs.build()]);
+    let Some(Value::Arr(fstab)) = v.at_mut(&["storage", "fstab"]) else {
+        panic!()
+    };
+    fstab.retain(|x| x.get_str("type") == Some("btrfs"));
+    let r = Rescue::new("again-xfs-log", &v.compact(), &PARTS, 0);
+    r.t.file("/usr/sbin/mkfs.xfs", "");
+    r.ok(A, &PARTITION);
+    let ran = r.ok(A, &["--only", "format", "--commit"]);
+    assert!(
+        ran.iter()
+            .any(|w| w.starts_with("mkfs.xfs ") && w.contains("logdev=/dev/vdb2")),
+        "{ran:?}"
+    );
+    r.ok(A, &["--only", "partition", "--commit"]);
+}
+
+/// Files that this session's load didn't copy may be another backup's, copied
+/// by hand: nothing is copied over them.  What mkfs and mount leave is none.
+#[test]
+fn nothing_is_copied_over_files_put_there_by_hand() {
+    for json in [&[][..], &["--json"]] {
+        let r = Rescue::plain(&format!("again-by-hand{}", json.len()));
+        let mount = ["--through", "mount", "--commit"];
+        r.ok(A, &[&ERASE[..], &mount, json].concat());
+        r.t.dir("/mnt/bko-target/boot/lost+found")
+            .file("/mnt/bko-target/.nilfs", "x")
+            .file("/mnt/bko-target/boot/etc/hostname", "deb13\n");
+        let restore = [&["--only", "restore", "--commit"], json].concat();
+        let (code, text, ran) = r.go(B, &restore);
+        assert_eq!((code, ran.len()), (EXIT_PLAN_PROBLEMS, 0), "{text}");
+        assert!(text.ends_with("bko-holt load: vda -> /dev/vdb: /mnt/bko-target/boot/etc/hostname is there, and this session's load didn't copy it; a copy deletes nothing, so files of two backups might be there; if the backup was copied by hand, go on with --only boot, then --only close; to start again, run --only partition with --erase /dev/vdb, which wipes it first\nbko-holt load: nothing was copied; run --only close before --only partition\n"), "{text}");
+        r.rm("/mnt/bko-target/boot/etc/hostname");
+        r.ok(B, &restore);
+        // Its own files are there now, and it's copied again over them.
+        r.ok(B, &restore);
+        assert_eq!(r.files(), "B");
+    }
 }
 
 /// File systems made anew hold nothing of A's copy, so B's is no other one's

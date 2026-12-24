@@ -1283,18 +1283,19 @@ fn check_listed(
         problems.extend(super::status::remake_problems(&mapping, &system, &would, sys));
         problems.extend(super::status::snapshot_problems(&mapping, &system, &would, opts, sys));
         notes.extend(super::status::snapshot_note(&mapping, &system, &would, opts, sys));
-        remade = super::status::finished_problems(&mapping, &system, &would, &built, opts, sys);
+        remade = super::anew::problems(layout, opts, &system, sys, &mapping, &built, &would);
         kept_wipe = Some(super::keptwipe::problems(layout, opts, &system, sys, &mapping, &built, &would));
         JsonFacts { plan_sha256, recorded, partition_runs: would.partition, writes: would.writes }
     });
     // Nothing copied over another snapshot's copy, in text mode either, nor
-    // made anew over a restore that finished, without --erase.
-    let finished = super::status::any_marked(super::status::FINISHED, &mapping, &system, sys);
-    if !opts.json && (finished || super::status::copied_snapshot(&mapping, &system, sys).is_some()) {
+    // made anew that a restore may be in, without --erase.
+    let mut targets = mapping.pairs.iter().filter_map(|(_, t)| system.disk(t));
+    let used = sys.privileged && targets.any(|t| !t.blank() && !target::is_erased(opts, t, sys));
+    if !opts.json && (used || super::status::copied_snapshot(&mapping, &system, sys).is_some()) {
         let would = would_run(layout, opts, sys, &system, &mapping, &built, || super::status::rows(given, opts, sys).0);
         problems.extend(super::status::snapshot_problems(&mapping, &system, &would, opts, sys));
         notes.extend(super::status::snapshot_note(&mapping, &system, &would, opts, sys));
-        remade = super::status::finished_problems(&mapping, &system, &would, &built, opts, sys);
+        remade = super::anew::problems(layout, opts, &system, sys, &mapping, &built, &would);
     }
     // Nothing cleared under a kept LUKS2 header but what this session has
     // just emptied (load/keptwipe.rs): in text mode too.

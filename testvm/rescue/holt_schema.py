@@ -669,7 +669,8 @@ def check_stream(lines, where):
             last_n = 0
             continue
         if name == "problems":
-            if seen:
+            # Before any stage, or as one's turn comes: it runs nothing.
+            if seen and (open_stage is None or last_n):
                 errs.append("%s: problems after a stage began" % at)
             problems = True
             continue

@@ -641,17 +641,28 @@ mod tests {
             (&["--only", "assemble", "--commit"], "assemble"),
             (&["--only", "format", "--commit"], "format"),
         ] {
-            let want = format!("a restore finished on it in this session, and {stage} would make anew what it is in");
-            r.refused(&with(a), &want);
+            r.refused(
+                &with(a),
+                &format!("vda -> /dev/vdb: {stage} would make /dev/vdb"),
+            );
         }
         // What the message says.
         for s in ["open", "mount", "close"] {
             r.ok(&with(&["--only", s, "--commit"]));
         }
         assert!(r.root().ends_with(b"restored"));
-        // Named, it's made anew, and nothing of it is left to keep.
-        r.ok(&with(&["--erase", "/dev/vdb", "--only", "assemble", "--commit"]));
+        // Named, it's made anew; /boot is there until format is run so too.
+        r.ok(&with(&[
+            "--erase", "/dev/vdb", "--only", "assemble", "--commit",
+        ]));
         assert!(r.root().is_empty());
+        r.refused(
+            &with(&["--only", "format", "--commit"]),
+            "format would make /dev/vdb1 (ext2) anew",
+        );
+        r.ok(&with(&[
+            "--erase", "/dev/vdb", "--only", "format", "--commit",
+        ]));
         r.ok(&with(&["--only", "format", "--commit"]));
     }
 

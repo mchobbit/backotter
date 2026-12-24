@@ -1,0 +1,658 @@
+//! What a stage may make anew without --erase (docs/design/layload.md, "The
+//! marks").  A stage's row knows what is there by its UUID: not who made it,
+//! nor whether anything was put into it since.  A restore finished by hand
+//! after load's partition stage, or after a stage of load's that stopped,
+//! looks there like load's own half-made one, and an md array made again
+//! gives back the old system it held before the partition stage.  So load
+//! goes by the contents: as a partition, assemble or format stage ends,
+//! stops or fails, the targets' marks (`LEFT`) get the SHA-256 of what each
+//! disk, partition and file system there holds, and without --erase it is
+//! wiped or made anew only while it holds just that.
+
+use super::codes::{Problem, ProblemCode};
+use super::commands::{Built, Cmd, Names, md_layout_name};
+use super::layout::Layout;
+use super::plan::WouldRun;
+use super::status::{self, disk_says};
+use super::target::{self, Mapping, System};
+use super::{Options, Stage};
+use crate::bytes::{ByteSource, FileSource, Sha256};
+use crate::json::Value;
+use crate::other::Family;
+use crate::sys::Sys;
+use std::collections::{BTreeMap, BTreeSet};
+use std::path::{Path, PathBuf};
+
+/// The marks (`status::disk_marks`) of what load left on each target, one
+/// content a line: `OLDER` than this session's partition stage, or `MADE` by
+/// load.  Once a stage from mount on has ended well only the disk's own line
+/// stays: what is there is in use, whoever made it.  None on a disk this
+/// session's load made nothing on.  (In `RUN_DIR`: a reboot forgets them.)
+pub(crate) const LEFT: &str = "left";
+
+const OLDER: &str = "older";
+const MADE: &str = "made";
+/// Another line of theirs: no format stage has ended since the partition
+/// stage.
+const DUE: &str = "due";
+
+/// How much of a place is looked at: a file system's superblock and its
+/// first files.  Of a container more, for what is in it: LUKS2's header is
+/// 16 MiB, and LVM's volumes start behind 1 MiB of its own.
+const HEAD: u64 = 8 << 20;
+const CONTAINER_HEAD: u64 = 48 << 20;
+
+/// What the `LEFT` marks of a run's targets say, all of them together: a
+/// content is known on whichever disk it is.
+#[derive(Debug, Clone, Default)]
+pub(crate) struct Left {
+    /// `DUE`, of a disk that is surely the mark's.
+    pub(crate) due: bool,
+    older: BTreeSet<String>,
+    made: BTreeSet<String>,
+}
+
+pub(crate) fn left(mapping: &Mapping, system: &System, sys: &Sys) -> Left {
+    let mut out = Left::default();
+    let targets = mapping.pairs.iter().filter_map(|(_, t)| system.disk(t));
+    for (says, sure) in targets.filter_map(|t| disk_says(LEFT, t, system, sys)) {
+        for l in says.lines() {
+            match l.split_once(' ') {
+                Some((OLDER, sha)) => _ = out.older.insert(sha.into()),
+                Some((MADE, sha)) => _ = out.made.insert(sha.into()),
+                None if l == DUE => out.due |= sure,
+                _ => {}
+            }
+        }
+    }
+    out
+}
+
+/// Whether this session's load made something on one of the targets.
+pub(crate) fn here(mapping: &Mapping, system: &System, sys: &Sys) -> bool {
+    let mut targets = mapping.pairs.iter().filter_map(|(_, t)| system.disk(t));
+    targets.any(|t| disk_says(LEFT, t, system, sys).is_some())
+}
+
+impl Left {
+    fn knows(&self, f: &Found) -> bool {
+        let sha = f.sha.as_ref();
+        sha.is_some_and(|s| self.older.contains(s) || self.made.contains(s))
+    }
+
+    /// The marks' lines.
+    fn text(&self) -> String {
+        let mut s = if self.due {
+            format!("{DUE}\n")
+        } else {
+            String::new()
+        };
+        for (what, shas) in [(OLDER, &self.older), (MADE, &self.made)] {
+            for sha in shas {
+                s += &format!("{what} {sha}\n");
+            }
+        }
+        s
+    }
+}
+
+/// Somewhere STAGE (assemble or format) makes something, or (partition) no
+/// later stage does: the node, the source's name of it ("": a file system's,
+/// or a partition's that the source hasn't), and the source disks it is on.
+struct Place {
+    stage: Stage,
+    node: String,
+    dev: String,
+    disks: Vec<String>,
+}
+
+impl Place {
+    /// Whether it is, or may be, on one of the source disks DISKS.
+    fn on(&self, disks: &[String]) -> bool {
+        self.disks.is_empty() || self.disks.iter().any(|d| disks.contains(d))
+    }
+}
+
+/// The disks and partitions, and the file systems format makes.  (Not what
+/// assemble makes on what it made: it shows in the partition.)
+fn places(layout: &Layout, mapping: &Mapping, system: &System, built: &Built) -> Vec<Place> {
+    let names = Names {
+        layout,
+        mapping,
+        made: BTreeMap::new(),
+        nowhere: std::cell::RefCell::default(),
+    };
+    let mut out: Vec<Place> = Vec::new();
+    for (src, tgt) in &mapping.pairs {
+        let Some(d) = layout.disk(src) else { continue };
+        // A BSD disklabel's partitions too.
+        let label = layout
+            .device(&d.name)
+            .and_then(|v| v.get("label_partitions"));
+        let label = label.and_then(Value::as_array).into_iter().flatten();
+        let devs = std::iter::once(d.name.as_str())
+            .chain(d.parts.iter().map(|p| p.name.as_str()))
+            .chain(label.filter_map(|p| p.get_str("name")));
+        let named = devs.filter_map(|dev| Some((dev, names.dev(dev)?)));
+        // And those that are there: somebody may have added one.
+        let there = system.disk(tgt).map_or(&[][..], |t| &t.parts);
+        for (dev, node) in named.chain(there.iter().map(|p| ("", p.dev_path()))) {
+            if out.iter().any(|p| p.node == node) {
+                continue;
+            }
+            let mut by = built.stage(Stage::Assemble).iter();
+            let stage = if by.any(|c| names_node(c, &node)) {
+                Stage::Assemble
+            } else if built.filesystems.iter().any(|f| f.0 == node) {
+                continue; // below
+            } else {
+                Stage::Partition
+            };
+            out.push(Place {
+                stage,
+                node,
+                dev: dev.into(),
+                disks: vec![d.name.clone()],
+            });
+        }
+    }
+    for (node, _, _) in &built.filesystems {
+        let by = built.stage(Stage::Format).iter();
+        out.push(Place {
+            stage: Stage::Format,
+            node: node.clone(),
+            dev: String::new(),
+            disks: by
+                .filter(|c| names_node(c, node))
+                .flat_map(|c| c.on.clone())
+                .collect(),
+        });
+    }
+    out
+}
+
+/// Whether the command C has NODE among its words, or in a script, or
+/// OpenBSD's or NetBSD's raw device of it.
+fn names_node(c: &Cmd, node: &str) -> bool {
+    let raw = node.replacen("/dev/", "/dev/r", 1);
+    let within = |text: &str, n: &str| {
+        text.match_indices(n).any(|(i, _)| {
+            let next = text[i + n.len()..].chars().next();
+            next.is_none_or(|x| !x.is_alphanumeric() && !"/._-".contains(x))
+        })
+    };
+    let mut words = c.argv.iter();
+    !node.is_empty() && words.any(|w| within(w, node) || within(w, &raw))
+}
+
+/// What a place holds: its kind (blkid's TYPE), and the SHA-256 of how it
+/// begins, None where it can't be read.
+struct Found {
+    kind: String,
+    sha: Option<String>,
+    content: Value,
+}
+
+/// What is on NODE.  None: nothing that is recognised, so nothing a stage
+/// could take from anybody, or swap, or no such node (it's in what isn't
+/// open).
+fn found(sys: &Sys, fam: Option<Family>, node: &str) -> Option<Found> {
+    let path = status::read_path(sys, fam, node);
+    if !sys.exists(&path) {
+        return None;
+    }
+    // Linux keeps a cache for each device, and a partition's doesn't show
+    // what was written through the container on it.
+    let dev = match fam {
+        None => FileSource::open_direct(&sys.p(&path)).ok(),
+        Some(_) => sys.open_dev(&path),
+    };
+    let Some(dev) = dev else {
+        return Some(Found {
+            kind: "unreadable".into(),
+            sha: None,
+            content: Value::Null,
+        });
+    };
+    let softraid = || {
+        let at = crate::other::softraid::META_OFFSET;
+        dev.read_at(at, 8) == b"marcCRAM"
+    };
+    let (kind, content) = match crate::probe::probe_all(&dev).into_iter().next() {
+        Some(c) if c.kind == "swap" => return None,
+        Some(c) => (c.kind.clone(), c.to_json()),
+        None if softraid() => ("softraid".into(), Value::Null),
+        None => return None,
+    };
+    let (from, len) = match kind.as_str() {
+        // What is in the array: md writes to the superblock before it
+        // whenever the array is started or stopped.
+        "linux_raid_member" => (data_offset(&content), CONTAINER_HEAD),
+        "crypto_LUKS" | "LVM2_member" => (0, CONTAINER_HEAD),
+        _ => (0, HEAD),
+    };
+    Some(Found {
+        kind,
+        sha: sha_of(&dev, from, len),
+        content,
+    })
+}
+
+/// Where the data of the md member CONTENT starts.
+fn data_offset(content: &Value) -> u64 {
+    content.get_u64("data_offset_bytes").unwrap_or(0)
+}
+
+/// The SHA-256 of LEN bytes of DEV from FROM on, or of what there is of them.
+fn sha_of(dev: &dyn ByteSource, from: u64, len: u64) -> Option<String> {
+    let end = from.saturating_add(len).min(dev.size());
+    let mut sha = Sha256::new();
+    let mut at = from;
+    while at < end {
+        let n = (end - at).min(1 << 20);
+        sha.update(&dev.read_exact_at(at, usize::try_from(n).ok()?)?);
+        at += n;
+    }
+    (!sha.is_empty()).then(|| sha.hex())
+}
+
+/// `left`, and on Haiku, which sees a new table's partitions only after a
+/// restart, that what is on a disk is older while that is as its partition
+/// stage left it, which its restart mark tells (`status::recorded_heads`),
+/// until format begins (two mkfs may write the same).
+fn known(layout: &Layout, mapping: &Mapping, system: &System, built: &Built, sys: &Sys) -> Left {
+    let mut known = left(mapping, system, sys);
+    let as_left = |src: &str, tgt: &str| {
+        let was = status::recorded_heads(layout, src, tgt, sys)?;
+        let record = sys.read(&target::table_record(tgt))?;
+        let ss = layout.disk(src)?.sector_size;
+        (target::partition_heads(&record, tgt, ss, sys)? == was).then(|| src.to_string())
+    };
+    if sys.exists(&status::format_began_marker()) {
+        return known;
+    }
+    let pairs = mapping.pairs.iter();
+    let disks: Vec<String> = pairs.filter_map(|(src, tgt)| as_left(src, tgt)).collect();
+    if !disks.is_empty() {
+        let there = looked_at(&TAKING, layout, mapping, system, built, sys).into_iter();
+        let older = there.filter(|(p, _)| p.on(&disks));
+        known.older.extend(older.filter_map(|(_, f)| f.sha));
+    }
+    known
+}
+
+/// Each place of the stages OF that holds something, and what.
+fn looked_at(
+    of: &[Stage],
+    layout: &Layout,
+    mapping: &Mapping,
+    system: &System,
+    built: &Built,
+    sys: &Sys,
+) -> Vec<(Place, Found)> {
+    let fam = Family::of_layout(&layout.v);
+    let places = places(layout, mapping, system, built).into_iter();
+    places
+        .filter(|p| of.contains(&p.stage))
+        .filter_map(|p| found(sys, fam, &p.node).map(|f| (p, f)))
+        .collect()
+}
+
+/// The stages that take what is there: partition all of it.
+const TAKING: [Stage; 3] = [Stage::Partition, Stage::Assemble, Stage::Format];
+
+/// The first file system there that is older than this session's partition
+/// stage: format is due, whatever it looks like.
+pub(crate) fn older(
+    layout: &Layout,
+    mapping: &Mapping,
+    system: &System,
+    built: &Built,
+    sys: &Sys,
+) -> Option<String> {
+    let known = known(layout, mapping, system, built, sys);
+    if known.older.is_empty() {
+        return None;
+    }
+    let there = looked_at(&[Stage::Format], layout, mapping, system, built, sys);
+    let is_older = |f: &Found| f.sha.as_ref().is_some_and(|s| known.older.contains(s));
+    let first = there.into_iter().find(|(_, f)| is_older(f));
+    first.map(|(p, _)| p.node)
+}
+
+/// The mount stage's, where NODE is `older`: mounted, it would count as made.
+pub(crate) fn older_problem(node: &str) -> Problem {
+    let text = format!(
+        "what is on {node} is older than this session's partition stage: format makes it anew"
+    );
+    Problem::new(ProblemCode::Other, text)
+}
+
+/// Why a run that would run WOULD may not, without --erase naming the disk:
+/// it would make anew what load doesn't know (`Left`), as a restore may be
+/// in it.  A problem per target.
+pub(crate) fn problems(
+    layout: &Layout,
+    opts: &Options,
+    system: &System,
+    sys: &Sys,
+    mapping: &Mapping,
+    built: &Built,
+    would: &WouldRun,
+) -> Vec<Problem> {
+    let takes = |s: &Stage| would.partition || would.remaking.contains(s);
+    let taking: Vec<Stage> = TAKING.into_iter().filter(takes).collect();
+    let mut out = Vec::new();
+    // (Not root, the disks can't be read and the plan is refused for that.)
+    if !sys.privileged || taking.is_empty() {
+        return out;
+    }
+    // A target refused already isn't refused twice.
+    let refused = |tgt: &str| {
+        let codes = [ProblemCode::NotBlank, ProblemCode::Held, ProblemCode::InUse];
+        let mut all = mapping.problems.iter();
+        all.any(|p| codes.contains(&p.code) && p.str_field("target") == Some(tgt))
+    };
+    let targets: Vec<_> = mapping
+        .pairs
+        .iter()
+        .filter_map(|(src, tgt)| Some((src, layout.disk(src)?, system.disk(tgt)?)))
+        .filter(|(_, _, t)| !t.blank() && !target::is_erased(opts, t, sys) && !refused(&t.b.name))
+        .collect();
+    if targets.is_empty() {
+        return out;
+    }
+    let known = known(layout, mapping, system, built, sys);
+    let mut there = looked_at(&taking, layout, mapping, system, built, sys);
+    there.retain(|(p, f)| {
+        // An array made again as it was holds what it held.
+        let again = !would.partition
+            && !p.disks.iter().any(|d| built.empties(p.stage, d))
+            && same_array(layout, &p.dev, f);
+        !known.knows(f) && !again
+    });
+    for (src, d, t) in targets {
+        let on = std::slice::from_ref(src);
+        let Some((p, f)) = there.iter().find(|(p, _)| p.on(on)) else {
+            continue;
+        };
+        let (path, what) = (t.path(), format!("{} ({})", p.node, f.kind));
+        out.push(if would.partition {
+            let text = format!(
+                "{src} -> {path}: as far as load can tell, a restore may be in {what}; give --erase {path} to wipe it"
+            );
+            let ours = t.is_ours(d, &target::layout_uuids(layout));
+            Problem::new(ProblemCode::EraseRequired, text)
+                .with("disk", src)
+                .with("target", &t.b.name)
+                .with("ours", ours)
+                .with("same_identity", target::same_identity(d, &t.b))
+        } else {
+            let stage = p.stage.name();
+            let open = match p.stage {
+                Stage::Assemble => "--only open, then --only mount",
+                _ => "--only mount",
+            };
+            let text = format!(
+                "{src} -> {path}: {stage} would make {what} anew, and as far as load can tell a restore may be in it; to go on with it, run {open} and the stages after it; to start again, run --only partition with --erase {path}, which wipes it first"
+            );
+            Problem::new(ProblemCode::RemakeAfterRestore, text)
+                .with("disk", src)
+                .with("target", &t.b.name)
+                .with("stage", stage)
+        });
+    }
+    out
+}
+
+/// Whether F is the member of the dump's array that DEV was, so that the
+/// array holds what it holds now when it is made again.
+fn same_array(layout: &Layout, dev: &str, f: &Found) -> bool {
+    let Some(was) = layout.content(dev) else {
+        return false;
+    };
+    let same = |k: &&str| was.get(k).is_none_or(|x| f.content.get(k) == Some(x));
+    let level = was.get_str("level").unwrap_or_default();
+    let how = |c: &Value| md_layout_name(level, c.get_u64("layout")?);
+    // Each member of a mirror holds it all, whichever it is.
+    let stripes = || {
+        let keys = ["raid_disks", "chunk_size", "device_role"];
+        keys.iter().all(same) && how(was) == how(&f.content)
+    };
+    f.kind == "linux_raid_member"
+        && was.get_str("uuid") == f.content.get_str("uuid")
+        && data_offset(was) == data_offset(&f.content)
+        && same(&"level")
+        && (level == "raid1" || stripes())
+}
+
+/// What was there as a partition, assemble or format stage began, for the
+/// `LEFT` marks at its end.
+pub(crate) struct Before {
+    known: Left,
+    there: BTreeSet<Option<String>>,
+    /// Of what was there, what load didn't know: --erase lets the stage make
+    /// it anew all the same, but until it has, it isn't load's.
+    unknown: BTreeSet<Option<String>>,
+    /// Some of that was where assemble or format makes something.
+    over_unknown: bool,
+}
+
+impl Before {
+    pub(crate) fn look(
+        layout: &Layout,
+        mapping: &Mapping,
+        system: &System,
+        built: &Built,
+        sys: &Sys,
+    ) -> Self {
+        let known = known(layout, mapping, system, built, sys);
+        let there = looked_at(&TAKING, layout, mapping, system, built, sys);
+        let unknown: Vec<_> = there.iter().filter(|(_, f)| !known.knows(f)).collect();
+        Self {
+            over_unknown: unknown.iter().any(|(p, _)| p.stage != Stage::Partition),
+            unknown: unknown.iter().map(|(_, f)| f.sha.clone()).collect(),
+            there: there.iter().map(|(_, f)| f.sha.clone()).collect(),
+            known,
+        }
+    }
+
+    /// The marks' lines as the partition stage begins, which has the leave to
+    /// wipe all that is there.
+    pub(crate) fn wiping(&self) -> String {
+        self.wiped().text()
+    }
+
+    fn wiped(&self) -> Left {
+        Left {
+            due: true,
+            older: self.there.iter().flatten().cloned().collect(),
+            made: BTreeSet::new(),
+        }
+    }
+
+    /// The marks' lines after stage S, at its end (ENDED) or where it
+    /// stopped or failed.
+    #[allow(clippy::too_many_arguments)]
+    pub(crate) fn after(
+        &self,
+        s: Stage,
+        ended: bool,
+        layout: &Layout,
+        mapping: &Mapping,
+        system: &System,
+        built: &Built,
+        sys: &Sys,
+    ) -> String {
+        let mut left = match s {
+            Stage::Partition => self.wiped(),
+            Stage::Format if ended => Left::default(),
+            _ => self.known.clone(),
+        };
+        for (p, f) in looked_at(&TAKING, layout, mapping, system, built, sys) {
+            let new = !left.knows(&f) && !self.unknown.contains(&f.sha);
+            let Some(sha) = f.sha else { continue };
+            match (s, p.stage) {
+                (Stage::Partition, _) => _ = left.older.insert(sha),
+                // An array holds what it held, and so may a volume.  That is
+                // older where all assemble began over was load's own, else
+                // somebody may have had it open before.
+                (Stage::Assemble, Stage::Format) if new && !self.over_unknown => {
+                    left.older.insert(sha);
+                }
+                // Run again, assemble makes anew what it had made when it
+                // stopped.  Not so what it made to its end: what is made in
+                // a container from then on may be too far into it to show.
+                (Stage::Assemble, Stage::Assemble) if new && !ended => _ = left.made.insert(sha),
+                // An XFS's log too, in a partition of its own.
+                (Stage::Format, at) if new || ended && at == Stage::Format => {
+                    left.made.insert(sha);
+                }
+                _ => {}
+            }
+        }
+        left.text()
+    }
+}
+
+/// Tests only: what is on the targets is as they were when this session's
+/// partition stage ended.
+#[cfg(test)]
+pub(crate) fn all_older(layout: &Layout, opts: &Options, sys: &Sys) {
+    let p = super::plan::check(layout, opts, sys);
+    let (m, system) = (&p.mapping, &p.system);
+    let was = Before::look(layout, m, system, &p.built, sys);
+    for (path, text) in status::disk_marks(LEFT, &was.wiping(), m, system, sys) {
+        let path = sys.p(&path);
+        std::fs::create_dir_all(path.parent().unwrap()).unwrap();
+        std::fs::write(path, text).unwrap();
+    }
+}
+
+/// Why this run's copy may not begin: files are there that no copy of this
+/// session's load brought, on a disk it made anew, and a copy deletes
+/// nothing.  A problem for each such target; SYSTEM as it is now.
+pub(crate) fn copy_problems(
+    opts: &Options,
+    system: &System,
+    sys: &Sys,
+    mapping: &Mapping,
+    built: &Built,
+) -> Vec<Problem> {
+    let mine = |tgt: &String| {
+        let t = system.disk(tgt)?;
+        let made = disk_says(LEFT, t, system, sys).is_some();
+        (made && status::copied_onto(tgt, system, sys).is_none()).then(|| t.path())
+    };
+    let targets = mapping.pairs.iter();
+    let targets: Vec<_> = targets
+        .filter_map(|(src, tgt)| Some((src, tgt, mine(tgt)?)))
+        .collect();
+    if opts.repo.is_none() || targets.is_empty() {
+        return Vec::new();
+    }
+    let Some(file) = a_file(system, sys, &opts.target, built) else {
+        return Vec::new();
+    };
+    targets
+        .into_iter()
+        .map(|(src, tgt, path)| {
+            let text = format!(
+                "{src} -> {path}: {file} is there, and this session's load didn't copy it; a copy deletes nothing, so files of two backups might be there; if the backup was copied by hand, go on with --only boot, then --only close; to start again, run --only partition with --erase {path}, which wipes it first"
+            );
+            Problem::new(ProblemCode::OtherSnapshot, text)
+                .with("disk", src)
+                .with("target", tgt)
+                .with("snapshot", Value::Null)
+                .with("given", opts.snapshot.as_str())
+        })
+        .collect()
+}
+
+/// A file in the file systems format made that are mounted under TARGET.
+/// Not one at the top of one whose name starts with a dot, as mkfs and mount
+/// leave some (.nilfs, .sujournal).
+fn a_file(system: &System, sys: &Sys, target: &str, built: &Built) -> Option<String> {
+    let real = |node: &str| {
+        let p = sys.p(node);
+        std::fs::canonicalize(&p).unwrap_or(p)
+    };
+    let made: Vec<PathBuf> = built.filesystems.iter().map(|x| real(&x.0)).collect();
+    let mounts: Vec<PathBuf> = system.mounts.iter().map(|m| sys.p(&m.target)).collect();
+    let mut under = system.mounts.iter().filter(|m| {
+        let below = m.target.strip_prefix(target);
+        below.is_some_and(|x| x.is_empty() || x.starts_with('/'))
+            && !crate::mounts::hidden(&system.mounts, m)
+            && (built.datasets.contains(&m.source) || made.contains(&real(&m.source)))
+    });
+    let file = under.find_map(|m| first_file(&sys.p(&m.target), &mounts, true))?;
+    let shown = file.strip_prefix(sys.root()).unwrap_or(&file);
+    Some(format!("/{}", shown.display()))
+}
+
+/// The first file (with something in it) or symlink in DIR or below, not in
+/// MOUNTS; TOP: DIR is the top of a file system.
+fn first_file(dir: &Path, mounts: &[PathBuf], top: bool) -> Option<PathBuf> {
+    let mut below = Vec::new();
+    for e in std::fs::read_dir(dir).ok()?.filter_map(Result::ok) {
+        let Ok(kind) = e.file_type() else { continue };
+        if top && e.file_name().as_encoded_bytes().starts_with(b".") {
+            continue;
+        }
+        let path = e.path();
+        if kind.is_symlink() || kind.is_file() && e.metadata().is_ok_and(|m| m.len() > 0) {
+            return Some(path);
+        }
+        if kind.is_dir() && !mounts.contains(&path) {
+            below.push(path);
+        }
+    }
+    below.iter().find_map(|d| first_file(d, mounts, false))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::sys::FakeRunner;
+    use crate::testutil::Tree;
+
+    /// Blank space and swap are nothing; OpenBSD's softraid metadata, which
+    /// no probe knows, is something.
+    #[test]
+    fn what_is_on_a_node() {
+        let t = Tree::new("load-anew-found");
+        let mut chunk = vec![0u8; 64 << 10];
+        let at = crate::other::softraid::META_OFFSET as usize;
+        chunk[at..at + 8].copy_from_slice(b"marcCRAM");
+        t.file("/dev/rsd1a", chunk)
+            .file("/dev/vdb1", vec![0u8; 64 << 10])
+            .file("/dev/vdb2", crate::probe::misc::sample::swap(16, ""));
+        let s = Sys::new(t.root(), Box::new(FakeRunner::default()), true);
+        let kind = |fam, node| found(&s, fam, node).map(|f| f.kind);
+        let softraid = kind(Some(Family::OpenBsd), "/dev/sd1a");
+        assert_eq!(softraid.as_deref(), Some("softraid"));
+        for node in ["/dev/vdb1", "/dev/vdb2", "/dev/vdb3"] {
+            assert_eq!(kind(None, node), None, "{node}");
+        }
+    }
+
+    #[test]
+    fn a_command_names_a_node() {
+        for (w, node, want) in [
+            (&["mke2fs", "/dev/vdb1"][..], "/dev/vdb1", true),
+            (&["mke2fs", "/dev/vdb12"], "/dev/vdb1", false),
+            (&["mke2fs", "/dev/vdb1"], "/dev/vdb", false),
+            (&["sh", "-c", "dd of='/dev/vdb' bs=1"], "/dev/vdb", true),
+            (
+                &["mount", "/dev/mapper/a", "/dev/mapper/a-b"],
+                "/dev/mapper/a",
+                true,
+            ),
+            (&["mount", "/dev/mapper/a-b"], "/dev/mapper/a", false),
+            (&["newfs", "/dev/rsd1a"], "/dev/sd1a", true),
+            (&["true", ""], "", false),
+        ] {
+            assert_eq!(names_node(&Cmd::new(w), node), want, "{w:?} {node}");
+        }
+    }
+}

@@ -1855,7 +1855,7 @@ pub fn sigint_to_default() {
 
 /// Text mode's guard: 0 no command running, so SIGTERM or SIGHUP ends the
 /// process at once, as with no handler; 1 one running; 2 one of them came
-/// while it ran (`TERM_SIGNAL` which).
+/// while it ran (`TERM_SIGNAL` which).  (SIGINT too: `catch_interrupt`.)
 static TERM_STATE: std::sync::atomic::AtomicU8 = std::sync::atomic::AtomicU8::new(0);
 
 /// The signal `TERM_STATE` 2 is for.
@@ -1884,7 +1884,8 @@ pub fn die_of(sig: i32) -> ! {
 /// Text mode's SIGTERM and SIGHUP handler: with no command running, the
 /// signal ends the process as before (`die_of_raw`); with one running, it
 /// is only recorded, and `run_cmd` passes it on to the command, waits for
-/// it, ends its ssh masters (crate::sftp::Masters), and then dies of it.
+/// it and ends its ssh masters (crate::sftp::Masters), and then the run
+/// dies of it.
 extern "C" fn on_term_signal(sig: std::os::raw::c_int) {
     use std::sync::atomic::Ordering::SeqCst;
     if TERM_STATE.load(SeqCst) == 0 {
@@ -1908,8 +1909,9 @@ extern "C" fn on_term_signal(sig: std::os::raw::c_int) {
 /// at the start (`nohup`), go to `on_term_signal`, so a signal sent to
 /// bko-holt alone while a command runs doesn't leave that command (the
 /// archiver, still writing to the target) and its ssh masters behind.
-/// SIGINT stays as it is: a Ctrl-C reaches the command too.  Whether every
-/// handler went in.  The real program only.
+/// SIGINT stays as it is: a Ctrl-C reaches the command too (but see
+/// `catch_interrupt`).  Whether every handler went in.  The real program
+/// only.
 pub fn catch_term_signals() -> bool {
     [SIGTERM, SIGHUP].iter().fold(true, |all, &sig| {
         // SAFETY: on_term_signal only uses atomics, signal(2) and kill(2),
@@ -1923,6 +1925,25 @@ pub fn catch_term_signals() -> bool {
         }
         all && old != usize::MAX
     })
+}
+
+/// Text mode, before a command: whether SIGINT is to go to `on_term_signal`
+/// too, for a stage that writes down what it has made before it ends (ON),
+/// or is as it was.  Ignored at the start, it stays ignored.
+pub fn catch_interrupt(on: bool) {
+    let handler = if on {
+        on_term_signal as extern "C" fn(std::os::raw::c_int) as usize
+    } else {
+        0
+    };
+    // SAFETY: as in catch_term_signals; SIG_DFL (0) has no precondition.
+    let old = unsafe { signal(SIGINT, handler) };
+    if old == SIG_IGN {
+        // SAFETY: as above.
+        unsafe {
+            signal(SIGINT, SIG_IGN);
+        }
+    }
 }
 
 /// A command starts (`catch_term_signals`): a signal now waits for it.
@@ -1941,6 +1962,15 @@ pub fn term_pending() -> Option<i32> {
 pub fn term_end() -> Option<i32> {
     use std::sync::atomic::Ordering::SeqCst;
     (TERM_STATE.swap(0, SeqCst) == 2).then(|| TERM_SIGNAL.load(SeqCst))
+}
+
+/// The signal a command was stopped by (`term_end`), if one was: what the
+/// process is to die of.
+pub fn term_taken() -> Option<i32> {
+    match TERM_SIGNAL.load(std::sync::atomic::Ordering::SeqCst) {
+        0 => None,
+        sig => Some(sig),
+    }
 }
 
 /// Sends SIG to PID (a negative PID: that process group).  Whether it was

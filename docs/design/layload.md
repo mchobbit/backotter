@@ -155,14 +155,9 @@ keystore that attempt left mounted.
 Nor do the file systems on the disks say that `format` ran: `partition`
 zeroes each partition's first 4 MiB (none on the BSDs, illumos and Haiku),
 and an md array whose data starts past that gives an earlier restore's back,
-UUIDs and all, when `assemble` makes it again.  So `partition` ends by
-writing `RUN_DIR/unformatted/HASH` for each target (HASH is its size's,
-serial's and WWID's, as a disk that came loose may be back under another
-name; its size's and name's where it has neither serial nor WWID; no
-layout, as each backup has its own), which only the end of a
-`format` stage removes (or of a `restore` stage, which then went into file
-systems made by hand), and `format`'s row is "not done" while it's there,
-whichever runs the two stages are in (QA 3).
+UUIDs and all, when `assemble` makes it again.  So `format`'s row is "not
+done" while one there is older than this session's `partition`, by its
+contents (`RUN_DIR/left`, "The marks" below; QA 3).
 The boot stage likewise removes `boot.done` as it begins (audit
 rewrite-6), and writes `boot.started` with the copy marks' text.  Once
 the tree is closed close's row reads done, and the rows of mount, restore
@@ -174,26 +169,97 @@ or its partition stage wrote them and the copy and the boot stage haven't
 both ended since, `next` is mount, not "nothing" (audit list A, entry 1);
 in text mode `open` when what assemble made is there, closed (audit review
 P-2).  With the copy complete (`restore.done`), Go on's stages from there
-are mount, boot, close, not the copy again (audit review P-1).  An assemble
-or format stage removes `restore.done` as it begins: it makes anew what
-the copy is in (over a finished restore only in text mode, with `--erase`,
-or where `assemble` makes md arrays alone, which hold it still; else such a
-run is refused, `remake_after_restore`); `format` removes
-`restore.started` as it ends.  Both marks name the
-snapshot too, by the ID that `latest` was as the copy began: a later run
-with another `--snapshot` neither skips the copy as done nor copies over
-it, but is refused, saying which one is there, by the disk's own mark
-(`RUN_DIR/copied/HASH`) once a run onto another disk has removed or
-replaced `restore.started`; a copy that wrote nothing
-(a mistyped ID) is no snapshot's (holt-json.md, "The copy marks (J10)").
+are mount, boot, close, not the copy again (audit review P-1).  Both marks
+name the snapshot too, by the ID that `latest` was as the copy began: a
+later run with another `--snapshot` neither skips the copy as done nor
+copies over it, but is refused, saying which one is there; a copy that
+wrote nothing (a mistyped ID) is no snapshot's (holt-json.md, "The copy
+marks (J10)").
 A reboot clears these marks, and the rows decide as before (after one
 between `assemble` and `format`'s end, nothing tells what an md array gave
-back from what `format` made).
+back from what `format` made).  All of them are in "The marks", below.
 A shared btrfs snapshot an earlier restore stage made is
 kept and made exact again (audit meta-3).
 
 So a lost state file (a reboot in the middle) costs nothing, and the state
 file mainly helps `status` explain what happened.
+
+### The marks
+
+load's stages may be run one by one, each by load or by hand, onto one disk
+or several in a session.  Two rules hold however that goes (QA 3): nothing
+that a restore may be in is made anew without `--erase` naming the disk, and
+nothing is copied over another backup's files.  The marks in `RUN_DIR`
+(`/run/bko-holt`; a reboot clears it, but on Haiku) that they need, and the
+others:
+
+| Mark | Written | Gone | What goes by it |
+|---|---|---|---|
+| `left/DISK` | as `partition` begins, and as `partition`, `assemble` or `format` ends, stops or fails | its contents, as soon as `mount`, `restore`, `boot` or (with the tree mounted) `close` has ended well: the volumes are there, whoever made them (the file stays: load made something on the disk) | what may be made anew without `--erase`, and whether `format` is due (below) |
+| `copied/DISK` | as `restore` begins: the snapshot | as `partition` begins or `format` ends; after a copy that wrote nothing it names the one it named before | which backup's files are there |
+| `partitioned/TARGET` | as `partition` ends | as `partition` begins | the target's table is load's ("Safety", 2) |
+| `STAGE.unfinished` (`partition`, `assemble`, `format`) | as STAGE begins | as it ends; `assemble`'s and `format`'s also as `partition` begins, and where `left` goes | STAGE's row is "partly", and `--through` runs it again |
+| `emptied` | as `partition` ends, where a kept LUKS2 header is to go back | as `mount`, `restore`, `boot` or (with the tree mounted) `close` is reached, and as `partition` begins | `assemble` may clear that container |
+| `restore.started`, `restore.done` | as `restore` begins, and ends: the snapshot | as `partition` begins; the first also as `format` ends, the second as `assemble`, `format` or `restore` begins | whether the session's last copy is whole; `next` |
+| `boot.started`, `boot.done` | as `boot` begins, and ends | as `restore` begins (under `--json`, `partition` too); the second also as `boot` begins | `boot`'s row; `next` |
+| `keys.done` | once `boot`'s key steps have run | as `partition`, `assemble` or `restore` begins | they aren't run again |
+| `opened` | as `open` ends | as `partition` begins | `next` |
+| `partitioned.boot`, `format.began` (Haiku) | as `partition`, or `format`, begins and ends | the second as `partition` begins | whether the system restarted since; which disk it is; that what is in the partitions is older |
+
+`left` goes by contents (`load/anew.rs`).  A UUID or a name doesn't tell who
+made what is there, nor what was put into it since: an earlier restore of
+the machine, load's own half-made one and one finished by hand look the
+same.  So `left` has the SHA-256 of what is in each file system of the
+layout, in each partition of the disk (one that the backup doesn't have or
+restore too) and on the disk itself: the first 8 MiB, or a container's first
+48 MiB (an md member's from where its data starts).  As "older" it has what
+`partition` found or an array gave back, as "made" what `format` made (or
+passed over, if `left` had it), or what `assemble` had made when it stopped.
+Whatever is recognised there (swap isn't) and isn't in it may hold a restore:
+
+| Stage | Without `--erase` | With `--erase` naming the disk |
+|---|---|---|
+| `partition` | refused (`erase_required`), unless the disk is blank, or its table is load's and all that is in it is in `left` | wipes it |
+| `assemble`, `format` | refused (`remake_after_restore`) over anything that isn't in `left`; but an md array with the dump's UUID, its data and stripes where the dump has them, is made again, as it holds what it held | make it anew |
+| `mount` | refused while a file system there is "older": `format` is due | the same |
+| `restore` | refused (`other_snapshot`) where `copied` names another backup, and, on a disk this session's load made something on, where files are in the tree and `copied` names none: they were copied by hand | the same: a copy deletes nothing |
+| `open`, `boot`, `close` | make nothing | make nothing |
+
+It's asked for the plan, and again as each stage's turn comes, as what is in
+an array or a container shows only once that is open: the stages before it
+have run then, and it has written nothing.
+
+DISK is a hash of the disk's size, serial and WWID, and its kernel name.  A
+disk that came loose and is back under another name is found by the first,
+unless another disk that is there has the same, or had as the mark was
+written (USB bridges may give every disk one serial).  Then, as for a disk
+with neither serial nor WWID, the name alone tells, and with such a twin the
+mark isn't sure: a refusal by it names no snapshot to go on with, and
+status none.
+
+Known, and so before the marks too:
+
+- Equal disks that nothing tells apart (no serial and WWID, or the same ones)
+  whose names swap in the session: `copied` is read for the wrong one, so
+  one backup may be copied over the other, or taken for it.  (Nothing is
+  made anew, as that goes by the contents.)
+- A `latest` whose snapshot isn't known: a run warns (WARNING), and takes
+  it and an ID for one backup.
+- After a reboot no mark says whose files are there: bko-rescue asks
+  (rescue-screens.md, "Resume offer"), load by hand goes on over them.
+- Files copied by hand aren't seen where load made nothing in this session
+  or its own copy has begun.  Nor, after an `assemble` that stopped, is what
+  is made by hand in a container past its first 48 MiB, until a stage of
+  load's from `mount` on has ended.
+
+And `--erase` is needed where load can't know its own again: for what it had
+made as it was killed (SIGKILL, a crash; a Ctrl-C, SIGTERM or SIGHUP stops
+it), for an `--only assemble` after one that ended, and for a ZFS pool or a
+softraid volume that a stopped `assemble` made, once it was exported or
+detached.
+
+`load/again/table.rs` runs every stage by load, stopped and by hand, onto one
+disk and two, and then each stage once more.
 
 ### `plan`
 
@@ -1235,7 +1301,8 @@ The tool erases disks.  So:
    and no partitions and holds nothing but that disk's content (its type
    and UUID; a ZFS member's pool by its name) or nothing at all
    (review-today P-8), so another disk of that size that came up under the
-   name is refused without `--erase`.
+   name is refused without `--erase`.  Nor is a record enough where a
+   restore may be on the disk ("The marks", above).
    RUN_DIR is a tmpfs: a reboot forgets the records along with the
    session's mounts, imports and activations, so after one the disks count
    as found again and `--erase` starts over; so does a disk that comes back

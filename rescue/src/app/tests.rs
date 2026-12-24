@@ -3397,6 +3397,15 @@ fn a_disk_is_erased_only_on_a_yes_where_something_was_left_out() {
     assert_eq!(only_run(&t).accept_empty, ["/dev/sdb"]);
     let last = ui.flat("Ready to restore", ui.titles().iter().filter(|x| *x == "Ready to restore").count() - 1);
     assert!(last.contains("/dev/sdb is erased: what is on it may be in no backup.") && !last.contains("Problem:"), "{last}");
+    // Asked again once another disk is chosen, or an old one left out:
+    // bko-holt refuses the name of a disk that is no target.
+    let c = t.app.plan.as_ref().unwrap().candidates[0].clone();
+    t.app.map_to("sdb", &c, None);
+    assert_eq!(t.app.accept_empty, [""; 0]);
+    t.app.accept_empty = vec!["/dev/sdb".into(), "sda4".into()];
+    let mut ui = Shots::new(script(&[&[Reply::Yes]]));
+    assert!(matches!(t.app.leave_out_question(&mut ui, s::SCR_REVIEW, None, &["sdb".into()]), Ok(true)));
+    assert_eq!(t.app.accept_empty, ["sda4"]);
 }
 
 /// The same for an old pool in a LUKS container on that disk

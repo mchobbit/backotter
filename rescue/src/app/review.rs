@@ -1014,7 +1014,9 @@ impl App {
                     self.map.retain(|(src, _, _)| src != d);
                     self.fit.retain(|(src, _, _)| src != d);
                 }
-                // What will be written changed: the serials go.
+                // What will be written changed: the serials go, and a yes to
+                // erase a target.
+                self.accept_empty.retain(|d| !d.starts_with("/dev/"));
                 self.serials.clear();
                 Ok(true)
             }

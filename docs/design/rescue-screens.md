@@ -2092,7 +2092,8 @@ The codes come from two places.  bko-holt's are for `holt-json.md` (D12):
   something out, and a disk this restore erases isn't blank.  One question
   for each such disk ("Erase this disk?", the focus on No, Esc no): what
   isn't in the backup, and that everything on the disk is erased.  A yes as
-  for the others.
+  for the others, but asked again once another disk is chosen or one is left
+  out.
 - `zfs_not_imported` (QA 2): a plan problem, a ZFS pool that wasn't
   imported when the backup was made.  Fix: < It may come back empty >,
   which asks about that pool alone ("Restore without a pool?", the focus on

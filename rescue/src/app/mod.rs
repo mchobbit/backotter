@@ -350,7 +350,9 @@ pub struct App {
     pub(crate) keys: Vec<(String, Vec<String>, PathBuf)>,
     /// Advanced's filesystems: (mount point, type).
     pub(crate) reformat: Vec<(String, String)>,
-    /// The LVs (`VG/LV`) the user agreed may come back empty.
+    /// What the user agreed may come back empty or be erased, as
+    /// `--accept-empty` names it: an LV (`VG/LV`), a device, or, as long as
+    /// the disks chosen stay the same, a target (`/dev/sdb`).
     pub(crate) accept_empty: Vec<String>,
     /// Those of them that hold an old ZFS pool (`zfs_stale_pool`): Review
     /// says each is erased, not that it comes back empty.

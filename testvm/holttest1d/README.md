@@ -684,7 +684,7 @@ stock systems have next to none of most kinds.
 | FreeBSD, HardenedBSD, GhostBSD | `acl` (getfacl, of what `find -acl` names), `user` and `system` (extended attributes of both namespaces) | `acl` on a UFS root: none of the guests has ACLs on (`tunefs -a`, `-N`), and setfacl is refused there.  bko-holt doesn't record those two flags, so a UFS that had them would come back without (the ignored test `r2errors-1` in holt/src/other/geli.rs) |
 | AlpineBSD | `user` and `system`, planted by the backup's rescuer (it has no tools of its own) | ACLs: its FFSv2ea root is mounted without them |
 | NetBSD | | its root is FFSv2, which has neither ("Operation not supported"; FFSv2ea has) |
-| OpenBSD, DragonFly | | neither system has ACLs or extended attributes |
+| OpenBSD, DragonFly | | their base systems have no tool that lists or sets ACLs or extended attributes (openbsd8, dragonfly6) |
 | illumos | `acl` (`ls -V`), `xattr` (named attributes: mode, owner, checksum), `dos` (`ls -/c`, where it isn't a new file's `{A------m----}`), `link` (each further name of a file, with its first) | |
 | Haiku | `attr` (BFS attributes, with type, size and hash, by testvm/haiku/attrs.py) | hard links: BFS has none |
 

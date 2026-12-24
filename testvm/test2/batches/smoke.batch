@@ -14,9 +14,9 @@
 # the way round here: the promoted holt-bin (~/backotter-work/holt-bin) keeps
 # linux's binary at linux/bko-holt, where HoltTest2's --holt-bin wants DIR/bko-holt,
 # and a ready set would make its rows count only where equal (R14).  So the
-# entry's hosts= adds cinqcent (never chopin: its cooler is weak).  hosts= is
-# never split, so its cell may run on any of copland, cage, cinqcent; the other
-# entries stay on copland and cage by their own hosts=.
+# entry's hosts= adds cinqcent (not chopin: its cooler was faulty until
+# 2026-11-20).  hosts= is never split, so its cell may run on any of copland,
+# cage, cinqcent; the other entries stay on copland and cage by their own hosts=.
 set hosts copland,cage,cinqcent
 
 t2      GateTest2 selftest hosts=cage

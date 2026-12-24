@@ -8,7 +8,7 @@ stick/img-publish.sh runs it; the user starts it (or CarpetBeater's step).  Noth
 by itself after farm rebuilds.
 
 1. Facts.  img_round.py's facts, one ssh per host, from the build hosts that are not the fleet
-   host (Chopin: its cooler is the weakest, and the farm keeps it free of xz), or --host's.
+   host (Chopin: the farm keeps it free of xz, from when its cooler was faulty), or --host's.
 2. What is published.  Each platform of the set (all seven, or --only's) needs a current image
    on the chosen host that passed C4's rows: a committed ImgTest2 PASS of its test image's
    SHA-256 in the Mac's ledger whose +img panel passed or wasn't needed, no FAIL since, its

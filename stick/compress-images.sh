@@ -7,8 +7,8 @@
 # IMAGES_DIR defaults to ~/backotter-work/images.  -p does only that platform.
 # THREADS is xz's -T: by default the host's xz_threads in testvm/hosts.json
 # (testvm/hosts.sh hosts_limit, beside this stick/: 4, about 5 GB of memory,
-# several builds may run this at once; Chopin's 2, its weak cooler), 4 where
-# no table answers.
+# several builds may run this at once; Chopin's 2, from when its cooler was
+# faulty), 4 where no table answers.
 #
 # img-one.sh runs this for its platform after a build passes its boot tests,
 # and img-xcopy.sh on the host it copied to (both in stick/).

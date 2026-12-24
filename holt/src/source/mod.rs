@@ -16,9 +16,7 @@
 //! their contents are never read here, logged or printed.
 
 pub mod close;
-pub mod halves;
 pub mod host;
-mod logged;
 pub mod open;
 pub mod parse;
 pub mod state;

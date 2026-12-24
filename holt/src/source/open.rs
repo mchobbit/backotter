@@ -5,7 +5,6 @@
 //! on any refusal `super::open` closes what was opened, last first.
 
 use super::close::{self, is_mounted};
-use super::halves::{self, Disk};
 use super::host::{Host, Out};
 use super::parse::{self, Dev, norm_uuid};
 use super::state::{State, Step};
@@ -45,8 +44,6 @@ enum Pair {
     /// On two disks with one WWN: a copy, or one disk by two paths, which
     /// nothing here tells apart for sure (docs/design/stick-stacks.md).
     OneWwn(String, String),
-    /// On two disks that may be one array's.
-    Halves(halves::Words),
     Unknown,
 }
 
@@ -395,8 +392,9 @@ pub struct Opener<'a> {
     pub disk_info: Vec<Value>,
     devs: Vec<Dev>,
     done: Vec<String>,
-    /// The whole disks that an md superblock marks (`whole_disks`).
-    marked: Vec<Disk>,
+    /// The whole disks that are opened as they look, though an md superblock
+    /// marks them as a RAID1's (`whole_disks`).
+    marked: Vec<String>,
     md_open: Vec<MdOpen>,
     luks_open: Vec<LuksOpen>,
     pools: Vec<String>,
@@ -938,11 +936,10 @@ impl<'a> Opener<'a> {
     /// table, and how many that has.  None for a disk that holds something
     /// as a whole (a filesystem, whose first sector may look like an MBR; a
     /// RAID or pool member, with an older table or one that is the array's)
-    /// and can't be a half of a partitioned RAID1 (`Disk::half`), and for
-    /// `parttable::unshown`'s.
+    /// and isn't `marked`, and for `parttable::unshown`'s.
     fn unshown(&self, d: &Dev) -> Option<(Unshown, usize)> {
-        let half = self.mark(d).is_some_and(Disk::half);
-        if !(d.fstype.is_empty() || half || self.old_fat(d)) || !d.children.is_empty() {
+        let marked = self.marked.contains(&d.name);
+        if !(d.fstype.is_empty() || marked || self.old_fat(d)) || !d.children.is_empty() {
             return None;
         }
         let ss = self.sector_size(d);
@@ -1093,59 +1090,25 @@ impl<'a> Opener<'a> {
         if let Some(vg) = lv(a).filter(|v| lv(b).as_ref() == Some(v)) {
             return Pair::Lvs(vg);
         }
-        let (Some(x), Some(y)) = (self.disk_of(a), self.disk_of(b)) else {
+        let disk = |n: &str| {
+            self.devs.iter().find(|d| {
+                d.ty == "disk"
+                    && Self::subtree(&self.devs, &d.name)
+                        .iter()
+                        .any(|x| x.name == n)
+            })
+        };
+        let (Some(x), Some(y)) = (disk(a), disk(b)) else {
             return Pair::Unknown;
         };
         if x.name == y.name {
             return Pair::OneDisk(x.name.clone());
-        }
-        if let Some(words) = self.halves(x, y) {
-            return Pair::Halves(words);
         }
         match (self.wwn(x), self.wwn(y)) {
             (Some(v), Some(w)) if v == w => Pair::OneWwn(x.name.clone(), y.name.clone()),
             (Some(_), Some(_)) => Pair::TwoDisks,
             _ => Pair::Unknown,
         }
-    }
-
-    /// The whole disk that N is on.
-    fn disk_of(&self, n: &str) -> Option<&Dev> {
-        self.devs.iter().find(|d| {
-            d.ty == "disk"
-                && Self::subtree(&self.devs, &d.name)
-                    .iter()
-                    .any(|x| x.name == n)
-        })
-    }
-
-    /// Why the disks X and Y, which hold the same thing and one of which is a
-    /// half of a RAID1, aren't opened together, and what to do.
-    fn halves(&self, x: &Dev, y: &Dev) -> Option<halves::Words> {
-        let (a, other) = match (self.mark(x), self.mark(y)) {
-            (Some(a), Some(b)) => {
-                let has = |set: &[&Disk], d: &Disk| set.iter().any(|x| x.dev == d.dev);
-                let sets = halves::sets(&self.marked);
-                let set = sets.iter().find(|set| has(set, a) && has(set, b))?;
-                return Some(halves::words(set));
-            }
-            // The other may be a half that lost its superblock.
-            (Some(a), None) => (a, y),
-            (None, Some(a)) => (a, x),
-            (None, None) => return None,
-        };
-        a.half().then(|| a.words_without(&other.name))
-    }
-
-    /// The same of X and Y with a system each: one that left the array.
-    fn own_halves(&self, x: &Dev, y: &Dev) -> Option<halves::Words> {
-        let (a, b) = (self.mark(x)?, self.mark(y)?);
-        let one = a.md.uuid == b.md.uuid && !a.same(b) && (a.half() || b.half());
-        one.then(|| halves::own_words(a, b))
-    }
-
-    fn mark(&self, d: &Dev) -> Option<&Disk> {
-        self.marked.iter().find(|m| m.dev == d.name)
     }
 
     /// What B is, which holds the same thing as A.
@@ -1155,7 +1118,6 @@ impl<'a> Opener<'a> {
             Pair::OneDisk(d) => format!("a copy of it, both on {d}"),
             Pair::TwoDisks => "a copy of it: they are two different disks".into(),
             Pair::OneWwn(..) => "a copy of it, or its disk by another path: the two disks have one WWN; leave one of them out (--disk), or shut down and disconnect it".into(),
-            Pair::Halves(words) => words.why,
             Pair::Unknown => "a copy of it, or the same disk by another path".into(),
         }
     }
@@ -1174,7 +1136,6 @@ impl<'a> Opener<'a> {
             Pair::OneWwn(x, y) => format!(
                 "and their disks have one WWN, so they may be one disk by two paths, or one is a copy: not opened; leave one of {x} and {y} out (--disk with the others only), or shut down and disconnect it: either path, or the copy"
             ),
-            Pair::Halves(words) => format!("and {}: not opened; {}", words.why, words.way),
             Pair::Unknown => "and no WWN shows them to be one disk: not opened; if one is a copy of the other, disconnect the copy and try again; if they are one disk by two paths, which the stick can't tell, disconnect one path and try again".into(),
         };
         Refusal {
@@ -1332,55 +1293,55 @@ impl<'a> Opener<'a> {
         Ok(format!("/dev/mapper/{name}"))
     }
 
-    /// Looks for the whole disks that an md superblock marks (`halves`).  Two
-    /// or more of a RAID1 that is partitioned inside are refused; one alone,
-    /// and one that only a superblock is left on, is opened as the disk it
+    /// Looks for the whole disks that an md superblock marks as those of a
+    /// RAID1 whose data starts where they do, and that show partitions.  Two
+    /// or more of one array are refused; one alone is opened as the disk it
     /// looks like, with a note.
     fn whole_disks(&mut self) -> R<()> {
-        self.marked = (self.devs.iter().filter(|d| d.ty == "disk"))
-            .filter_map(|d| Disk::read(&d.name, &*self.h.direct(&d.name)?, self.sector_size(d)))
-            .collect();
-        halves::lost_tables(&mut self.marked, |dev| self.h.direct(dev));
-        if !self.o.allow_uncovered {
-            self.no_halves(|_| true)?;
-        }
-        for m in self.marked.clone() {
-            let Some(d) = self.dev(&m.dev).cloned() else {
+        let mut found = Vec::new();
+        for d in self.devs.iter().filter(|d| d.ty == "disk") {
+            let Some(src) = self.h.direct(&d.name) else {
                 continue;
             };
-            if !d.children.is_empty() {
-                self.note(halves::note(&m, &self.marked));
-            } else if m.half() && matches!(self.unshown(&d), Some((Unshown::Unread(_), _))) {
-                // (Its array was stopped: that doesn't bring them back.)
-                self.check_table(&d, &[])?;
+            let ss = self.sector_size(d);
+            if let Some(md) = crate::probe::md::member(&*src, ss) {
+                // (To stop an array doesn't bring its disks' partitions back.)
+                let table = crate::parttable::unshown(&*src, ss, src.size());
+                let hidden = matches!(table, Some((Unshown::Unread(_), _)));
+                let parts = hidden || !d.children.is_empty();
+                // (One with nothing on it may have lost its table.)
+                if parts || crate::probe::probe_all(&*src).len() < 2 {
+                    found.push((d.clone(), md, parts));
+                }
             }
         }
-        Ok(())
-    }
-
-    /// Refuses two or more disks of a RAID1 that is partitioned inside, one of
-    /// which is OURS.
-    fn no_halves(&self, ours: impl Fn(&Disk) -> bool) -> R<()> {
-        let mut sets = halves::sets(&self.marked);
-        sets.retain(|set| set.iter().any(|d| ours(d)));
-        if sets.is_empty() {
-            return Ok(());
+        self.marked.clear();
+        for (d, md, _) in found.iter().filter(|x| x.2) {
+            let all: Vec<&str> = (found.iter().filter(|x| x.1.uuid == md.uuid))
+                .map(|x| x.0.name.as_str())
+                .collect();
+            let array = md.array();
+            if all.len() > 1 {
+                return refuse_dev(
+                    "md_unhandled",
+                    &all.join(" "),
+                    format!(
+                        "{} are disks of one RAID1 ({array}) that is partitioned inside, and one may be out of date: back up the running system instead; if it no longer starts, connect only the one of them known to be current; if that RAID1 was given up long ago and the disks are in use by themselves, its old superblocks are the cause, and backing up the running system works then too",
+                        all.join(" and ")
+                    ),
+                );
+            }
+            self.marked.push(d.name.clone());
+            if d.children.is_empty() {
+                self.check_table(d, &[])?;
+            }
+            self.note(format!(
+                "{} is marked as a disk of a RAID1 ({array}, last updated {}), but opened as a disk of its own; if this machine runs on that array, the backup is of one half of it, maybe an old or incomplete one, which bko-holt load restores as a plain disk",
+                d.name,
+                crate::report::rfc3339(md.updated)
+            ));
         }
-        let says = |set: &Vec<&Disk>| {
-            let words = halves::words(set);
-            format!("{}: {}", words.why, words.way)
-        };
-        let devs: Vec<&str> = sets.iter().flatten().map(|d| d.dev.as_str()).collect();
-        let text: Vec<String> = sets.iter().map(says).collect();
-        refuse_dev("md_unhandled", &devs.join(" "), text.join("; "))
-    }
-
-    /// ROOT, refused if any device it is on is on one of `no_halves`' disks:
-    /// --allow-uncovered lets only an array by that the system isn't on.
-    fn on_no_half(&self, root: Root) -> R<Root> {
-        let on = |d: &&Dev| self.is_on(&root, d);
-        self.no_halves(|m| Self::subtree(&self.devs, &m.dev).iter().any(on))?;
-        Ok(root)
+        Ok(())
     }
 
     #[allow(clippy::too_many_lines)]
@@ -3927,7 +3888,7 @@ impl<'a> Opener<'a> {
                     dev: None,
                 })?;
             r.abroot = Some(present);
-            return self.on_no_half(r);
+            return Ok(r);
         }
         // ZimaOS (crate::zimaos): its `/` is a squashfs slot, its /etc an
         // overlay on p7; no installed root to open, read offline instead.
@@ -3972,7 +3933,7 @@ impl<'a> Opener<'a> {
             );
         }
         match cands.len() {
-            1 => self.on_no_half(cands.remove(0).0),
+            1 => Ok(cands.remove(0).0),
             0 if !unlisted.is_empty() => refuse(
                 "command_failed",
                 format!(
@@ -4000,7 +3961,6 @@ impl<'a> Opener<'a> {
                     let way = match self.pair(&a.name, &b.name) {
                         Pair::Lvs(_) => LV_ADVICE.to_string(),
                         Pair::OneDisk(_) => "remove the copy, and try again".into(),
-                        Pair::Halves(words) => words.way,
                         _ => "open only one of the two disks (--disk), or disconnect the other"
                             .into(),
                     };
@@ -4010,20 +3970,6 @@ impl<'a> Opener<'a> {
                         a.name,
                         self.copy_words(&a.name, &b.name)
                     ))
-                });
-                // (A disk that left its array may have a system of its own.)
-                let twice = twice.or_else(|| {
-                    let on: Vec<&Dev> = (cands.iter())
-                        .filter_map(|c| match &c.0.at {
-                            RootAt::Dev { dev, .. } | RootAt::Btrfs { dev, .. } => {
-                                self.disk_of(dev)
-                            }
-                            RootAt::Zfs { .. } => None,
-                        })
-                        .collect();
-                    let words = (on.iter().enumerate())
-                        .find_map(|(i, b)| on[..i].iter().find_map(|a| self.own_halves(a, b)))?;
-                    Some(format!("; {}: {}", words.why, words.way))
                 });
                 refuse(
                     "two_roots",
@@ -5558,25 +5504,20 @@ impl<'a> Opener<'a> {
 
     /// Whether `/` is on D itself, with no layer between.
     fn holds_root(&self, d: &Dev) -> bool {
-        self.mounted.as_ref().is_some_and(|r| self.is_on(r, d))
+        match self.mounted.as_ref().map(|r| &r.at) {
+            Some(RootAt::Dev { dev, .. }) => d.name == *dev,
+            Some(RootAt::Btrfs { uuid, .. }) => d.fstype == "btrfs" && self.of_btrfs(d, uuid),
+            Some(RootAt::Zfs { dataset, .. }) => {
+                d.fstype == "zfs_member" && dataset.split('/').next() == Some(d.label.as_str())
+            }
+            None => false,
+        }
     }
 
     /// Whether the installed system boots with its `root=` on D: `/` is on D
     /// itself, and D is no seed of its btrfs, which Linux mounts by itself.
     fn boots_from(&self, d: &Dev) -> bool {
         self.holds_root(d) && !self.is_seed(d)
-    }
-
-    /// Whether ROOT is on D itself, with no layer between: D may be any device
-    /// of its btrfs, a seed of that, or any of its pool.
-    fn is_on(&self, root: &Root, d: &Dev) -> bool {
-        match &root.at {
-            RootAt::Dev { dev, .. } => d.name == *dev,
-            RootAt::Btrfs { uuid, .. } => d.fstype == "btrfs" && self.of_btrfs(d, uuid),
-            RootAt::Zfs { dataset, .. } => {
-                d.fstype == "zfs_member" && dataset.split('/').next() == Some(d.label.as_str())
-            }
-        }
     }
 
     /// The device of the open LUKS volume L.
@@ -6399,10 +6340,9 @@ impl<'a> Opener<'a> {
                 } else {
                     let md = ["/dev/md", "/dev/disk/by-id/md-"];
                     let md = md.iter().any(|p| e.spec.starts_with(p));
-                    if let Some(d) = self.marked.iter().find(|d| md && d.half()) {
+                    if let Some(d) = self.marked.first().filter(|_| md) {
                         why += &format!(
-                            "; it may be a partition of the RAID1 that {} is a disk of, which isn't opened as that: in the installed system, name it by its UUID in /etc/fstab, shut down and try again",
-                            d.dev
+                            "; it may be a partition of the RAID1 that {d} is a disk of, which isn't opened as that: in the installed system, name it by its UUID in /etc/fstab, shut down and try again"
                         );
                     }
                     "fstab_device_missing"
@@ -6752,8 +6692,6 @@ impl<'a> Opener<'a> {
             );
         }
         let mut missing = Vec::new();
-        // What to do about the halves of an array among them.
-        let mut ways = BTreeSet::new();
         for d in self.devs.clone() {
             if d.fstype.is_empty() || CONTAINERS.contains(&d.fstype.as_str()) {
                 continue;
@@ -6830,13 +6768,7 @@ impl<'a> Opener<'a> {
                 .find(|x| x.name != d.name && !d.uuid.is_empty() && x.uuid == d.uuid && covers(x))
                 .map(|x| x.name.clone());
             let of = twin.map_or_else(String::new, |x| {
-                let how = if let Pair::Halves(words) = self.pair(&x, &d.name) {
-                    ways.insert(format!("; {}", words.way));
-                    words.why
-                } else {
-                    self.copy_words(&x, &d.name)
-                };
-                format!(", with {x}'s UUID: {how}")
+                format!(", with {x}'s UUID: {}", self.copy_words(&x, &d.name))
             });
             if self.o.allow_uncovered {
                 self.unmounted.push(
@@ -6860,9 +6792,8 @@ impl<'a> Opener<'a> {
         refuse(
             "uncovered",
             format!(
-                "the installed system doesn't mount {}, so it wouldn't be backed up{} (--allow-uncovered lists it instead)",
-                missing.join(", "),
-                ways.into_iter().collect::<String>()
+                "the installed system doesn't mount {}, so it wouldn't be backed up (--allow-uncovered lists it instead)",
+                missing.join(", ")
             ),
         )
     }

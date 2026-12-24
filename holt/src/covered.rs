@@ -509,36 +509,56 @@ pub(crate) fn by_hand(v: &Value, fstype: Option<&str>, source: Option<&str>) -> 
 
 /// What to do to have the filesystem that was hidden at each of AT (its
 /// entries of dump V's `storage.mounts`, and what covers each) in the next
-/// backup, and what hid it too; None: there is no simple way.
+/// backup, and what hid it too, with nothing else hidden by that; None: there
+/// is no simple way.
 ///
 /// What a restore mounts at a place is what fstab names there, whatever was
 /// seen there, and what was seen goes onto that.  Where fstab names nothing
-/// it is what was mounted by hand (load/unlisted.rs).  So the hidden one is
-/// to be seen
+/// it is what was mounted by hand (load/unlisted.rs).  And one that was hidden
+/// at a place, but read at another, it mounts at that (load/elsewhere.rs).  So
+/// the hidden one is to be seen
 ///
 ///   - at its own place, unless fstab names another there: then the other
-///     would get its files.  A disk that hides it isn't to be unmounted for
-///     that, or it is in no backup itself, but to be mounted elsewhere; over a
-///     directory above, where fstab may have it, the hidden one is mounted at
-///     its place once more, on top;
-///   - or elsewhere, unless fstab names it at its own: then it would get the
-///     files that are seen there now.  Nor where it was hidden from above:
-///     load takes it to have been read at its place, and leaves what it had
-///     elsewhere out.
+///     would get its files.  Nor if another disk is there too, as it is what
+///     would hide it next.  A disk that hides it isn't to be unmounted for
+///     that, or it is in no backup itself, but to be mounted elsewhere; not
+///     one over a directory above that has it there in fstab, though: the
+///     system mounts it there again;
+///   - or elsewhere.  Where fstab names it at its own place it is to stay
+///     mounted there as well: else it would get the files that are seen there
+///     now;
+///   - or, where a restore needs it at its own place (one below /boot), there
+///     once more, on top of what hides it.
 pub(crate) fn ways(v: &Value, at: &[(&Value, &Cover)]) -> Option<String> {
+    const UNMOUNT: &str = "unmount what hides it";
+    const OTHER: &str = "mount what hides it elsewhere instead";
     let fstab = v.arr_at(&["storage", "fstab"]);
     let hand = crate::load::unlisted::follows_mounts(v);
     // (On ostree fstab has other paths; GNOME OS's isn't mounted.)
     let ostree = crate::load::ostree::of(v).is_some();
     let lines = crate::load::gnomeos::of(v).is_none();
     let sources = v.arr_at(&["storage", "backup_sources"]);
-    let (mut here, mut elsewhere) = (true, hand);
+    let entries = v.arr_at(&["storage", "mounts"]);
+    let over = |e: &Value, c: &Cover| e.get_str("target") == Some(&c.target);
+    // The disks but E's that are mounted at PLACE.
+    let others = |e: &Value, place: &str| {
+        let all = entries.iter().filter(|x| {
+            x.get_str("target") == Some(place)
+                && identity(x) != identity(e)
+                && (x.get_str("device").is_some() || x.get_str("fstype") == Some("zfs"))
+        });
+        all.collect::<Vec<_>>()
+    };
+    let (mut here, mut elsewhere, mut too) = (true, hand, true);
     for (e, c) in at {
         let target = e.get_str("target").unwrap_or_default();
         let place = place(v, e, target);
         let its = place == Place::Its || ostree && fstab.iter().any(|l| names(v, l, e));
         let moves = by_hand(v, e.get_str("fstype"), e.get_str("source"));
-        here &= lines && its || hand && moves && place == Place::Free;
+        here &= (lines && its || hand && moves && place == Place::Free)
+            && (over(e, c) || others(e, target).is_empty());
+        let back = crate::load::elsewhere::puts_back(v, e);
+        too &= back;
         // (Moved over it, what hides it is listed before it, and the source
         // at its place is taken for the hidden one.)
         let read = |s: &Value| {
@@ -547,53 +567,48 @@ pub(crate) fn ways(v: &Value, at: &[(&Value, &Cover)]) -> Option<String> {
                 && s.get_str("subvol").map(bare) == subvol(e)
         };
         elsewhere &=
-            c.target == target && moves && place != Place::Its && !sources.iter().any(read);
+            moves && place != Place::Its && (back || over(e, c) && !sources.iter().any(read));
     }
     // The disks among what is over the mount E: unmounted, one of those is in
     // no backup itself.  (One directory of a disk that is mounted whole too
     // can go.)
-    let entries = v.arr_at(&["storage", "mounts"]);
     let whole_too = |x: &Value| {
         let mut whole = entries.iter().filter(|o| directory(o).is_empty());
         whole.any(|o| identity(o) == identity(x))
     };
     let disks = |e: &Value, c: &Cover| {
-        let over = entries.iter().filter(|x| {
-            x.get_str("target") == Some(&c.target)
-                && identity(x) != identity(e)
-                && (x.get_str("device").is_some() || x.get_str("fstype") == Some("zfs"))
-                && (directory(x).is_empty() || !whole_too(x))
-        });
-        over.count()
+        let mut all = others(e, &c.target);
+        all.retain(|x| directory(x).is_empty() || !whole_too(x));
+        all
     };
     let one = |e: &Value, c: &Cover| {
-        disks(e, c) == 1
+        let all = disks(e, c);
+        all.len() == 1
             && (c.device.is_some() || c.fstype == "zfs")
             && part(&c.fstype, &c.root, c.subvol.as_deref()).is_none_or(|p| !p.starts_with("only"))
             && by_hand(v, Some(&c.fstype), Some(&c.source))
+            && (over(e, c) || place(v, all[0], &c.target) != Place::Its)
     };
-    let over = |e: &Value, c: &Cover| e.get_str("target") == Some(&c.target);
-    let clear = if at.iter().all(|(e, c)| disks(e, c) == 0) {
-        Some("unmount what hides it".to_string())
-    } else if at.iter().all(|(e, c)| over(e, c) && one(e, c)) {
-        Some("mount what hides it elsewhere instead".to_string())
+    let clear = if at.iter().all(|(e, c)| disks(e, c).is_empty()) {
+        Some(UNMOUNT)
     } else {
-        match at {
-            [(e, c)] if !over(e, c) => Some(format!(
-                "mount it at {} again, over what hides it",
+        at.iter().all(|(e, c)| one(e, c)).then_some(OTHER)
+    };
+    match (clear.filter(|_| here), elsewhere) {
+        (Some(OTHER), true) if at.len() == 1 => {
+            Some("mount one of the two elsewhere instead".into())
+        }
+        (Some(UNMOUNT), true) => Some(format!("{UNMOUNT} or mount it elsewhere")),
+        (Some(w), false) => Some(w.to_string()),
+        (_, true) => Some("mount it elsewhere".into()),
+        (None, false) if too => Some("mount it elsewhere too".into()),
+        (None, false) => match at {
+            [(e, c)] if here && !over(e, c) => Some(format!(
+                "mount it at {} again, over what hides it (which hides what is in that directory now)",
                 e.get_str("target").unwrap_or_default()
             )),
             _ => None,
-        }
-    };
-    match (clear.filter(|_| here), elsewhere) {
-        (Some(w), true) if w.ends_with("instead") && at.len() == 1 => {
-            Some("mount one of the two elsewhere instead".into())
-        }
-        (Some(w), true) if !w.ends_with("instead") => Some(format!("{w} or mount it elsewhere")),
-        (Some(w), false) => Some(w),
-        (_, true) => Some("mount it elsewhere".into()),
-        (None, false) => None,
+        },
     }
 }
 

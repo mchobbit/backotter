@@ -108,10 +108,7 @@ struct Found {
 /// the layout's hidden mounts, become the new one's.
 pub(crate) fn settle(layout: &Layout, hidden: &mut Hidden) -> Option<(Layout, Vec<Moved>)> {
     let v = &layout.v;
-    if crate::other::Family::of_layout(v).is_some()
-        || !super::unlisted::follows_mounts(v)
-        || v.at(&["storage", "backup_sources"]).is_none()
-    {
+    if !settles(v) {
         return None;
     }
     let found = seen_elsewhere(v, hidden);
@@ -150,6 +147,34 @@ pub(crate) fn settle(layout: &Layout, hidden: &mut Hidden) -> Option<(Layout, Ve
     *hidden = hidden.again(&to);
     let disks = layout.disks.clone();
     Some((Layout { v: to, disks }, moved))
+}
+
+/// Whether the restore of dump V goes by what was read where.
+fn settles(v: &Value) -> bool {
+    crate::other::Family::of_layout(v).is_none()
+        && super::unlisted::follows_mounts(v)
+        && v.at(&["storage", "backup_sources"]).is_some()
+}
+
+/// Whether the restore would mount the filesystem of E, a hidden mount of dump
+/// V, at any other place that it were read at.
+pub(crate) fn puts_back(v: &Value, e: &Value) -> bool {
+    settles(v) && is_movable(v, e)
+}
+
+/// Whether what E, a hidden mount of dump V, has on it can come back at another
+/// place than fstab's: a whole filesystem that load makes again as it was, where
+/// the boot stage needs nothing.
+fn is_movable(v: &Value, e: &Value) -> bool {
+    let device = e.get_str("device").and_then(|d| find_device(v, d));
+    device.is_some_and(|d| {
+        let ty = d.str_at(&["content", "type"]).unwrap_or_default();
+        is_whole(e)
+            && !for_the_boot(target(e))
+            && super::unbacked::FILLED.contains(&ty)
+            && d.at(&["content", "reformatted_from"]).is_none()
+            && d.get("esp_image").is_none()
+    })
 }
 
 /// Dump V without the entries of `storage.mounts` at the places GONE.
@@ -300,14 +325,7 @@ fn comes_from(
     e: &Value,
     guessed: bool,
 ) -> Option<(Vec<String>, Option<String>)> {
-    let d = find_device(bare, e.get_str("device")?)?;
-    let ty = d.str_at(&["content", "type"]).unwrap_or_default();
-    if !is_whole(e)
-        || for_the_boot(target(e))
-        || !super::unbacked::FILLED.contains(&ty)
-        || d.at(&["content", "reformatted_from"]).is_some()
-        || d.get("esp_image").is_some()
-    {
+    if !is_movable(bare, e) {
         return None;
     }
     let entries = bare.arr_at(&["storage", "mounts"]);

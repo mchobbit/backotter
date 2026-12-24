@@ -664,10 +664,11 @@ impl Builder<'_> {
         } = &places[0];
         let its = |x: &Value| covered::identity(x) == covered::identity(mount);
         let mut hidden = self.hidden.found.iter();
-        let (at, c) = hidden.find_map(|(i, c)| {
-            let at = trim(entries[*i].get_str("target")?);
+        let (e, at, c) = hidden.find_map(|(i, c)| {
+            let e = &entries[*i];
+            let at = trim(e.get_str("target")?);
             let on = tops.get(at)?;
-            (its(&entries[*i]) && self.mounts_it(on, mount)).then_some((at, c))
+            (its(e) && self.mounts_it(on, mount)).then_some((e, at, c))
         })?;
         let (shown, what) = self.subject(mount);
         let (goes, by_hand) = if self.left_out(path) {
@@ -681,16 +682,15 @@ impl Builder<'_> {
                 "copy them onto it afterwards",
             )
         };
-        let clear = if c.device.is_some() || c.fstype == "zfs" {
-            "mount what hid it elsewhere instead"
-        } else {
-            "unmount what hid it"
-        };
+        let again = covered::ways(v, &[(e, c)]).map(|w| {
+            format!("{w}, then dump and back up again before restoring onto that disk, or ")
+        });
         let text = format!(
-            "{shown}: WARNING: {what} {}, and whatever the target holds there is erased: it was mounted at {from} when the dump was made, so the backup has its files under {path}, but the restore {goes}, and mounts it at {at}, where {} was mounted over {}: what was seen there goes onto it; to have its own on it again, {clear}, then dump and back up again before restoring onto that disk, or {by_hand}",
+            "{shown}: WARNING: {what} {}, and whatever the target holds there is erased: it was mounted at {from} when the dump was made, so the backup has its files under {path}, but the restore {goes}, and mounts it at {at}, where {} was mounted over {}: what was seen there goes onto it; to have its own on it again, {}{by_hand}",
             self.comes(mount, false, true),
             c.name(v),
-            c.over(at)
+            c.over(at),
+            again.unwrap_or_default()
         );
         Some(self.covered_coded(mount, "covering", text))
     }

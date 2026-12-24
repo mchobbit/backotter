@@ -375,10 +375,11 @@ fn parted(d: &Value) -> bool {
     !d.arr_at(&["partitions"]).is_empty() || table && disk && mbr(d).is_none()
 }
 
-/// The MBR that D has, by its signature.
-pub(super) fn mbr(d: &Value) -> Option<Option<&str>> {
+/// The MBR that D has, by its signature (empty: the dump has none).
+pub(super) fn mbr(d: &Value) -> Option<&str> {
     let t = d.get("partition_table")?;
-    matches!(t.get_str("type"), Some("dos" | "mbr")).then(|| t.get_str("disk_signature"))
+    let is = matches!(t.get_str("type"), Some("dos" | "mbr"));
+    is.then(|| t.get_str("disk_signature").unwrap_or_default())
 }
 
 /// The devices the system needs, by kernel name, each with why, found

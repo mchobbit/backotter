@@ -12,7 +12,9 @@
 //!     over /srv, whose line in fstab names the first.  The line may name a
 //!     third as well, or a share or a memory filesystem that isn't mounted
 //!     for the restore.  What was on it goes onto what is mounted there, or
-//!     into the directory, and it comes back empty itself.  One that was seen
+//!     into the directory, or is left out of the restore where the boot stage
+//!     needs the one that it hid with its own files (load/elsewhere.rs), and it
+//!     comes back empty itself.  One that was seen
 //!     through a view of its own place (a bindfs, a union) counts as well: the
 //!     backup's source there is that view, which no restore mounts.
 //!
@@ -110,6 +112,18 @@ impl Builder<'_> {
         let seen = self.hidden.seen_at(entries, at).filter(|e| is_it(e));
         let has_it = |seen: &Value| under_dir(root(hidden), trim(root(seen)));
         (!seen.is_some_and(has_it)).then_some(by)
+    }
+
+    /// Whether a filesystem on DEVICE was mounted at AT, but hidden there: what
+    /// the backup has at AT isn't its files.
+    pub(crate) fn is_hidden_at(&self, at: &str, device: &str) -> bool {
+        let entries = self.layout.v.arr_at(&["storage", "mounts"]);
+        let hidden = self.hidden.found.iter().map(|(i, _)| &entries[*i]);
+        let mut its = hidden.filter(|e| e.get_str("device") == Some(device));
+        let seen = self.hidden.seen_at(entries, at).map(covered::identity);
+        its.any(|e| {
+            e.get_str("target").map(trim) == Some(trim(at)) && seen != Some(covered::identity(e))
+        })
     }
 
     /// Whether the backup has the files of a filesystem on DEVS because it
@@ -793,8 +807,9 @@ impl Builder<'_> {
             format!("{w}, then dump and back up again before restoring onto that disk, or ")
         });
         let text = format!(
-            "{shown}: WARNING: {what} {}, and whatever the target holds there is erased: it was mounted at {from} when the dump was made, so the backup has its files under {path}, but the restore {goes}, and mounts it at {at}, where {} was mounted over {}: what was seen there goes onto it; to have its own on it again, {}{by_hand}",
+            "{shown}: WARNING: {what} {}, and whatever the target holds there is erased: it was mounted at {from} when the dump was made{}, so the backup has its files under {path}, but the restore {goes}, and mounts it at {at}, where {} was mounted over {}: what was seen there goes onto it; to have its own on it again, {}{by_hand}",
             self.comes(mount, false, true),
+            as_shown(self.hidden.guessed),
             c.name(v),
             c.over(at),
             again.unwrap_or_default()

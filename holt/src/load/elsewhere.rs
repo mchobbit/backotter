@@ -22,48 +22,69 @@
 //! directory, or under a memory filesystem, is told by the order and by the
 //! sizes (`guess`).
 //!
+//! Where the boot stage needs what fstab has at the hidden place (`stays`:
+//! /boot, an ESP, /usr), that is mounted there all the same, and where it was
+//! read as well: what is put back at the one is at the other.  What was seen
+//! where it was hidden, another's files, is left out of the restore, and of a
+//! disk that hid it load/covered.rs has a WARNING.
+//!
 //! Not settled, and planned as before, with load/covered.rs's notes: a
-//! filesystem at a place that the boot stage needs as fstab has it (`BOOT`),
-//! unless that is another there, one that --reformat makes another type, a ZFS
-//! dataset (it has a mountpoint of its own), and a system that doesn't have
-//! fstab's tree, or mounts nothing else (`unlisted::follows_mounts`).
+//! filesystem that was read only where the boot stage needs another disk of
+//! fstab's, or that --reformat makes another type, a ZFS dataset (it has a
+//! mountpoint of its own), and a system that doesn't have fstab's tree, or
+//! mounts nothing else (`unlisted::follows_mounts`).
 
 use super::commands::{Builder, Cmd, safe_target_subpath};
 use super::landing::Landing;
 use super::layout::{Layout, find_device};
-use super::shared::{self, glob_literal, under_dir};
-use crate::covered::{self, Cover, Hidden, Seen, trim};
+use super::shared::{self, glob_literal, glob_path, under_dir};
+use super::unlisted::{BtrfsWay, Unlisted};
+use crate::covered::{self, Cover, Hidden, Place, trim};
 use crate::json::{Obj, Value};
+use crate::transactional::HC_STATE;
+use std::collections::BTreeSet;
 
 /// On a line of `storage.fstab`, in load's own copy: the restore doesn't mount
 /// it.
 const SKIPPED: &str = "skipped";
 
 /// The places that the boot stage's tools read and write in the restored
-/// system: a directory and all below it, or (false) itself alone.
-const BOOT: [(&str, bool); 11] = [
+/// system: a directory and all below it, or (false) itself alone.  Not
+/// /usr/local, nor /var, where they only need somewhere to write
+/// (`for_the_boot`).
+const BOOT: [(&str, bool); 9] = [
     ("/", false),
     ("/boot", true),
     ("/efi", true),
     ("/etc", true),
     ("/usr", true),
-    ("/var", false),
-    ("/var/lib", false),
     ("/nix", false),
     ("/nix/store", false),
     ("/gnu", false),
     ("/gnu/store", false),
 ];
 
+/// Where a system has its ESP, with a line in fstab for it or without one
+/// (systemd's gpt-auto).
+const ESPS: [&str; 3] = ["/boot/efi", "/efi", "/boot"];
+
 /// Whether the restore doesn't mount L, a line of fstab in a settled layout.
 pub(crate) fn skips(l: &Value) -> bool {
     l.get(SKIPPED).is_some()
 }
 
-/// Whether AT is one of `BOOT`'s.
-fn for_the_boot(at: &str) -> bool {
+/// Whether the boot stage needs at AT what the fstab of dump V has there: at one
+/// of `BOOT`'s places, on an ESP, or where a system with transactional-update
+/// notes which of its snapshots booted.
+fn for_the_boot(v: &Value, at: &str) -> bool {
     let is_there = |(dir, below): &(&str, bool)| at == *dir || *below && under_dir(at, dir);
-    BOOT.iter().any(is_there)
+    let is_esp = |l: &Value| {
+        let device = l.get_str("resolves_to").and_then(|d| find_device(v, d));
+        l.get_str("file").map(trim) == Some(at) && device.is_some_and(super::unbacked::is_esp)
+    };
+    BOOT.iter().any(is_there) && !under_dir(at, "/usr/local")
+        || v.arr_at(&["storage", "fstab"]).iter().any(is_esp)
+        || under_dir(HC_STATE, at) && super::transactional::of(v).is_some()
 }
 
 /// The mount point of E, an entry of `storage.mounts`.
@@ -82,9 +103,11 @@ fn is_whole(e: &Value) -> bool {
 #[derive(Debug)]
 pub(crate) struct Moved {
     /// Its place in the dump's `storage.mounts`, and its entry there, which a
-    /// settled layout doesn't have.
+    /// settled layout doesn't have, but where it stays.
     pub mount: usize,
     entry: Value,
+    /// The restore mounts it there too (`stays`).
+    stays: bool,
     /// What hid it; None: an older dump doesn't tell.
     pub by: Option<Cover>,
     /// It is told by the order or the sizes of an older dump's mounts.
@@ -130,7 +153,8 @@ struct Found {
 
 /// LAYOUT with each filesystem that was hidden, but read at another place, to
 /// be mounted there (the module doc), and those; None: it has none.  HIDDEN,
-/// the layout's hidden mounts, become the new one's.
+/// the layout's hidden mounts, become the new one's.  (One that stays is still
+/// among them.)
 pub(crate) fn settle(layout: &Layout, hidden: &mut Hidden) -> Option<(Layout, Vec<Moved>)> {
     let v = &layout.v;
     if !settles(v) {
@@ -151,13 +175,17 @@ pub(crate) fn settle(layout: &Layout, hidden: &mut Hidden) -> Option<(Layout, Ve
         let e = &entries[f.mount];
         // (A union shows the files of one that was read nowhere else.)
         let shown = f.by.as_ref().is_some_and(|c| c.is_union_with(target(e)));
-        let from = comes_from(&bare, &seen, e, f.guessed);
+        let from = comes_from(&layout.v, &bare, &seen, e, f.guessed);
         let from = from.filter(|(read, via)| !shown || !read.is_empty() || via.is_some());
         if let Some((read, via)) = from {
-            gone.push(f.mount);
+            let stays = stays(&layout.v, e);
+            if !stays {
+                gone.push(f.mount);
+            }
             moved.push(Moved {
                 mount: f.mount,
                 entry: e.clone(),
+                stays,
                 by: f.by,
                 guessed: f.guessed,
                 read,
@@ -187,20 +215,18 @@ fn settles(v: &Value) -> bool {
 }
 
 /// Whether the restore would mount the filesystem of E, a hidden mount of dump
-/// V, at any other place that it were read at.
+/// V, at any other place that it were read at, and at its own what hides it.
 pub(crate) fn puts_back(v: &Value, e: &Value) -> bool {
-    settles(v) && is_movable(v, e)
+    settles(v) && is_made_again(v, e) && !stays(v, e)
 }
 
 /// Whether what E, a hidden mount of dump V, has on it can come back at another
-/// place than fstab's: a whole filesystem that load makes again as it was, where
-/// the boot stage needs nothing.
-fn is_movable(v: &Value, e: &Value) -> bool {
+/// place than fstab's: a whole filesystem that load makes again as it was.
+fn is_made_again(v: &Value, e: &Value) -> bool {
     let device = e.get_str("device").and_then(|d| find_device(v, d));
     device.is_some_and(|d| {
         let ty = d.str_at(&["content", "type"]).unwrap_or_default();
         is_whole(e)
-            && !stays(v, e)
             && super::unbacked::FILLED.contains(&ty)
             && d.at(&["content", "reformatted_from"]).is_none()
             && d.get("esp_image").is_none()
@@ -208,13 +234,34 @@ fn is_movable(v: &Value, e: &Value) -> bool {
 }
 
 /// Whether the restore mounts the filesystem of E, a hidden mount of dump V, at
-/// its own place, as the boot stage needs what fstab has there.  (Not where
-/// that is only another.)
+/// its own place all the same, as the boot stage needs it there: what fstab has
+/// at one of its places, or the system's ESP.
 fn stays(v: &Value, e: &Value) -> bool {
-    let here = |l: &&Value| l.get_str("file").map(trim) == Some(target(e));
-    let lines = v.arr_at(&["storage", "fstab"]).iter().filter(here);
-    let mut lines = lines.peekable();
-    for_the_boot(target(e)) && (lines.peek().is_none() || lines.any(|l| may_name(v, l, e)))
+    let at = target(e);
+    let lines = v.arr_at(&["storage", "fstab"]).iter();
+    let mut lines = lines.filter(|l| l.get_str("file").map(trim) == Some(at));
+    match covered::place(v, e, at) {
+        Place::Its => for_the_boot(v, at),
+        Place::Free => ESPS.contains(&at) && covered::is_esp(v, e),
+        Place::Anothers => {
+            let is_its = |l: &Value| {
+                let on = falls_back_on(v, l);
+                on.is_some_and(|x| covered::identity(x) == covered::identity(e))
+            };
+            let is_unknown = |l: &Value| l.get_str("resolves_to").is_none();
+            for_the_boot(v, at) && lines.clone().all(is_unknown) && lines.any(is_its)
+        }
+    }
+}
+
+/// What L, a line of dump V's fstab that names no device the dump knows, mounts:
+/// the last that was mounted there (`Builder::mounted_device_at`).
+fn falls_back_on<'v>(v: &'v Value, l: &Value) -> Option<&'v Value> {
+    let at = l.get_str("file").map(trim)?;
+    let entries = v.arr_at(&["storage", "mounts"]).iter();
+    let is_disks = |x: &&Value| x.get_str("device").is_some() && x.get("alias_of").is_none();
+    let mut there = entries.filter(|x| target(x) == at && is_whole(x) && is_disks(x));
+    there.rfind(|x| may_name(v, l, x))
 }
 
 /// Whether L, a line of dump V's fstab, can mount the filesystem of E: one that
@@ -249,7 +296,9 @@ fn seen_elsewhere(v: &Value, hidden: &Hidden) -> Vec<Found> {
     };
     let mut out = Vec::new();
     for (i, c) in &hidden.found {
-        if c.seen == Seen::All && !is_there(&entries[*i], c) {
+        // (Of one that its place shows as well an older dump tells more than a
+        // new one records.)
+        if !c.seen.lost() && !is_there(&entries[*i], c) {
             out.push(Found {
                 mount: *i,
                 by: Some(c.clone()),
@@ -363,18 +412,33 @@ fn fits(v: &Value, e: &Value) -> Option<bool> {
     Some(bytes <= room && bytes > room / part)
 }
 
-/// Where the files of the filesystem of E, a hidden mount that BARE, the dump
-/// without those, doesn't have, come back: the places where it was read, or how
-/// it shows through other mounts of its btrfs.  SEEN: what was seen where;
+/// Whether the restore mounts another filesystem than that of E at AT, where
+/// that was read, by dump V's fstab: not a share, nor a memory filesystem.
+fn mounts_another(v: &Value, at: &str, e: &Value) -> bool {
+    let mut lines = v.arr_at(&["storage", "fstab"]).iter();
+    lines.any(|l| {
+        l.get_str("file").map(trim) == Some(at)
+            && match l.get_str("resolves_to") {
+                Some(_) => !covered::names(v, l, e),
+                None => falls_back_on(v, l)
+                    .is_some_and(|x| covered::identity(x) != covered::identity(e)),
+            }
+    })
+}
+
+/// Where the files of the filesystem of E, a hidden mount of dump V, come back:
+/// the places where it was read, or how it shows through other mounts of its
+/// btrfs.  BARE: the dump without the hidden mounts; SEEN: what was seen where;
 /// GUESSED: the dump doesn't tell all of that.  None: the restore can't mount it
 /// there, or not without harm.
 fn comes_from(
+    v: &Value,
     bare: &Value,
     seen: &Hidden,
     e: &Value,
     guessed: bool,
 ) -> Option<(Vec<String>, Option<String>)> {
-    if !is_movable(bare, e) {
+    if !is_made_again(bare, e) {
         return None;
     }
     let entries = bare.arr_at(&["storage", "mounts"]);
@@ -392,13 +456,9 @@ fn comes_from(
     if !read.is_empty() {
         let left_out = bare.arr_at(&["storage", "zfs", "left_out_paths"]);
         let left_out = |p: &str| left_out.iter().any(|x| x.as_str().map(trim) == Some(p));
-        let fstab = bare.arr_at(&["storage", "fstab"]);
-        let anothers = |p: &str, l: &Value| {
-            l.get_str("file").map(trim) == Some(p) && !covered::names(bare, l, e)
-        };
         read.retain(|p| {
-            let taken = for_the_boot(p) && fstab.iter().any(|l| anothers(p, l));
-            safe_target_subpath(p) && !left_out(p) && !taken
+            let is_taken = for_the_boot(v, p) && mounts_another(v, p, e);
+            safe_target_subpath(p) && !left_out(p) && !is_taken
         });
         return (!read.is_empty()).then_some((read, None));
     }
@@ -471,14 +531,14 @@ fn source(at: &str, e: &Value) -> Value {
 }
 
 /// Marks the lines of fstab in TO, a copy of the dump, that the restore isn't
-/// to mount: those of MOVED's filesystems where they were hidden, and any
-/// others where they were read.
+/// to mount: those of MOVED's filesystems where they were hidden, but for one
+/// that stays there, and any others where they were read.
 fn skip_lines(to: &mut Value, moved: &[Moved]) {
     let is_skipped = |l: &Value| {
         let at = |p: &str| l.get_str("file").map(trim) == Some(p);
         let is_one = |m: &Moved| {
             if covered::names(to, l, &m.entry) {
-                at(target(&m.entry))
+                at(target(&m.entry)) && !m.stays
             } else {
                 m.read.iter().any(|p| at(p)) && !may_name(to, l, &m.entry)
             }
@@ -502,8 +562,96 @@ impl Builder<'_> {
         self.moved.iter().any(|m| {
             m.entry.get_str("device") == Some(device)
                 && covered::subvol(&m.entry).as_deref() == subvol
-                && self.moved_line(m).is_some()
+                && (m.stays || self.moved_line(m).is_some())
         })
+    }
+
+    /// Whether the restore mounts one of `moved` at AT all the same: the backup
+    /// has other files there.
+    pub(crate) fn stays_at(&self, at: &str) -> bool {
+        let mut all = self.moved.iter().filter(|m| m.stays);
+        all.any(|m| target(&m.entry) == at)
+    }
+
+    /// Whether what the backup has at AT, where the plan mounts nothing, is left
+    /// out of the restore with what else it has where one of `moved` stays.
+    pub(crate) fn is_left_out_below(&self, at: &str) -> bool {
+        let sources = self.layout.arr(&["storage", "backup_sources"]).iter();
+        let sources = sources.filter_map(|s| s.get_str("path").map(trim));
+        let stays = self.moved.iter().filter(|m| m.stays);
+        // (What was mounted between the two goes back onto that.)
+        let all = sources.chain(stays.map(|m| target(&m.entry)));
+        let above = all.filter(|p| *p != at && under_dir(at, p));
+        above
+            .max_by_key(|p| p.len())
+            .is_some_and(|p| self.stays_at(p))
+    }
+
+    /// Whether the restore mounts another filesystem at AT, though the backup has
+    /// the files of one of `moved` there, that of ITS (`Unlisted::identity`).
+    pub(crate) fn has_another(&self, (device, subvol): &(String, String), at: &str) -> bool {
+        let is_it = |m: &&Moved| {
+            m.entry.get_str("device") == Some(device)
+                && covered::subvol(&m.entry).unwrap_or_default() == *subvol
+        };
+        let mut its = self.moved.iter().filter(is_it).peekable();
+        its.peek().is_some() && its.all(|m| !m.read.iter().any(|p| p == at))
+    }
+
+    /// Whether U, a btrfs subvolume, is one of `moved`, and ON, a mount of the
+    /// btrfs that would show it as well, was hidden, so that the backup has
+    /// others' files there, or may have been.
+    pub(crate) fn is_hidden_parent(&self, on: &shared::Mount, u: &Unlisted) -> bool {
+        let is = |e: &Value, subvol: Option<&str>| {
+            e.get_str("device") == Some(&u.device) && covered::subvol(e).as_deref() == subvol
+        };
+        let v = &self.layout.v;
+        let is_unsure = |(i, e): (usize, &Value)| {
+            target(e) == trim(&on.target) && is(e, Some(&on.subvol)) && in_doubt(v, i)
+        };
+        let by = self.hidden_by(&on.target, &u.device, Some(&on.subvol));
+        let mut all = v.arr_at(&["storage", "mounts"]).iter().enumerate();
+        let is_unsure = by.is_none() && all.any(is_unsure);
+        let mut its = self
+            .moved
+            .iter()
+            .filter(|m| is(&m.entry, u.subvol.as_deref()));
+        its.any(|m| by.is_some() || m.guessed && is_unsure)
+    }
+
+    /// Whether AT, where the backup has a btrfs subvolume through another mount
+    /// of the filesystem, is what gives the subvolume its own files back: where
+    /// it stays the backup has others, and its own mounts, if it was read by any,
+    /// load/unlisted.rs has left out for AT.
+    pub(crate) fn has_its_own(&self, at: &str) -> bool {
+        let is_left = |p: &String| {
+            let way = self.unlisted_btrfs_ways.iter().find(|(x, _)| x == p);
+            matches!(way, Some((_, BtrfsWay::Twice(x))) if x == at)
+        };
+        let mut all = self.moved.iter().filter(|m| m.stays);
+        all.any(|m| match &m.via {
+            Some(via) => via == at,
+            None => !m.read.is_empty() && m.read.iter().all(is_left),
+        })
+    }
+
+    /// Adds an ESP to MS, the mount stage's mounts, where it stays though no
+    /// line of fstab has it there.
+    pub(crate) fn mount_hidden_esps(&self, ms: &mut Vec<(String, Cmd)>) {
+        for m in self.moved.iter().filter(|m| m.stays) {
+            let at = target(&m.entry);
+            let its = |(_, c): &&(String, Cmd)| self.mounts_it(c, &m.entry);
+            if ms.iter().any(|(p, _)| trim(p) == at) {
+                continue;
+            }
+            if let Some((_, c)) = ms.iter().find(its) {
+                let mut c = c.clone();
+                if let Some(dir) = c.argv.last_mut() {
+                    *dir = format!("{}{at}", self.opts.target);
+                }
+                ms.push((at.to_string(), c));
+            }
+        }
     }
 
     /// fstab's line for the place where M was hidden, which the restore doesn't
@@ -542,7 +690,7 @@ impl Builder<'_> {
         let hand: Vec<String> = hand.collect();
         let above = |at: &str, p: &str| trim(p) != at && under_dir(at, trim(p));
         let mut out = Vec::new();
-        for m in &self.moved {
+        for m in self.moved.iter().filter(|m| !m.stays) {
             let at = target(&m.entry);
             let left_out = self.leaves_out(m, ms);
             let on = ms.iter().filter(|(p, _)| above(at, p));
@@ -572,13 +720,43 @@ impl Builder<'_> {
         out
     }
 
+    /// The globs that leave out what the backup has where one of `moved` stays.
+    /// What was mounted below that, and is again (MS: the mount stage's mounts),
+    /// goes where it would without them.
+    fn globs_where_one_stays(&self, ms: &[(String, Cmd)]) -> Vec<String> {
+        let stays = self.moved.iter().filter(|m| m.stays);
+        let stays: BTreeSet<&str> = stays.map(|m| target(&m.entry)).collect();
+        if stays.is_empty() {
+            return Vec::new();
+        }
+        let sources = self.layout.arr(&["storage", "backup_sources"]).iter();
+        let read = sources.filter_map(|s| s.get_str("path").map(trim));
+        let read: BTreeSet<&str> = read.collect();
+        let again = ms.iter().map(|(p, _)| trim(p));
+        let again: BTreeSet<&str> = again.filter(|p| read.contains(p)).collect();
+        let before = self.tree_globs(ms);
+        let mut out = Vec::new();
+        for at in stays {
+            let dir = glob_literal(at);
+            out.extend([format!("!{dir}/**"), format!("!{dir}")]);
+            for p in again.iter().filter(|p| **p != at && under_dir(p, at)) {
+                let dir = glob_literal(p);
+                out.extend([format!("{dir}/**"), dir.clone()]);
+                let below = before.iter().filter(|g| under_dir(glob_path(g), &dir));
+                out.extend(below.cloned());
+            }
+        }
+        out
+    }
+
     /// Says of each of `moved` that fstab has at its hidden place where it comes
     /// back, and what becomes of what was seen there.  Where that is left out of
     /// the restore (`moved_globs`), it is always said.  MS: the mount stage's
     /// mounts.
     pub(crate) fn moved_notes(&mut self, ms: &[(String, Cmd)]) {
-        let is_out: Vec<bool> = self.moved.iter().map(|m| self.leaves_out(m, ms)).collect();
-        let mut globs = Vec::new();
+        let is_out = |m: &Moved| !m.stays && self.leaves_out(m, ms);
+        let is_out: Vec<bool> = self.moved.iter().map(is_out).collect();
+        let mut globs = self.globs_where_one_stays(ms);
         for (m, _) in self.moved.iter().zip(&is_out).filter(|(_, out)| **out) {
             // (The directory is `dirs_of_moved`'s.)
             let at = glob_literal(target(&m.entry));
@@ -589,7 +767,7 @@ impl Builder<'_> {
         let mut notes: Vec<String> = Vec::new();
         for (m, out) in self.moved.iter().zip(is_out) {
             let line = self.moved_line(m);
-            if out || line.is_some() {
+            if out || m.stays || line.is_some() {
                 let n = self.moved_note(m, line, ms, &landing);
                 // (Mounted there twice, it was hidden twice.)
                 if !notes.contains(&n) {
@@ -626,8 +804,8 @@ impl Builder<'_> {
         self.moved_dirs = self.dirs_of_moved(ms);
     }
 
-    /// `moved_notes`' note of M, for whose hidden place fstab has LINE, by
-    /// LANDING.
+    /// `moved_notes`' note of M, for whose hidden place fstab has LINE, which
+    /// the restore doesn't mount, by LANDING.
     fn moved_note(
         &self,
         m: &Moved,
@@ -644,7 +822,8 @@ impl Builder<'_> {
             format!(", with {} mounted over {over}", c.name(&self.layout.v))
         });
         let by = by.unwrap_or_default();
-        let hidden = if line.is_some() {
+        let is_fstabs = m.stays && covered::place(&self.layout.v, &m.entry, at) != Place::Free;
+        let hidden = if line.is_some() || is_fstabs {
             format!("fstab's {at} ({what}) was hidden when the source was dumped{older}{by}")
         } else {
             format!("{what} was mounted at {at} too when backed up, but hidden there{older}{by}")
@@ -653,8 +832,14 @@ impl Builder<'_> {
             let is_it = |(at, c): &(String, Cmd)| trim(at) == p && self.mounts_it(c, &m.entry);
             ms.iter().any(is_it)
         };
+        let (how, but) = if m.stays {
+            let how = "is mounted there for the restore all the same, as the boot stage needs it";
+            (how, "and")
+        } else {
+            ("isn't mounted there for the restore", "but")
+        };
         let back = match landing.home(&self.dir_of(&m.entry)) {
-            Some(p) if mounted(&p) => format!(", but at {p}, where the backup has its files"),
+            Some(p) if mounted(&p) => format!(", {but} at {p}, where the backup has its files"),
             Some(p) => format!(", and its files come back at {p}, where the backup has them"),
             None if m.read.is_empty() && m.via.is_none() => {
                 ", and its subvolumes come back where they were mounted, as the backup has them there"
@@ -663,10 +848,14 @@ impl Builder<'_> {
             None => String::new(),
         };
         let goes = self.goes_where(landing, at);
-        let seen = if m.there == There::Nothing {
-            String::new()
-        } else {
-            format!("; what the backup has under {at} is what was seen there, and {goes}")
+        let seen = match m.there {
+            There::Nothing if m.stays => {
+                format!(
+                    "; what the backup has under {at} is the directory of the filesystem below, and {goes}"
+                )
+            }
+            There::Nothing => String::new(),
+            _ => format!("; what the backup has under {at} is what was seen there, and {goes}"),
         };
         let noauto = |l: &Value| {
             let opts = l.get_str("options").unwrap_or_default();
@@ -677,6 +866,6 @@ impl Builder<'_> {
             Some(_) => "; the restored fstab is the source's, and mounts it there again",
             None => "",
         };
-        format!("{hidden}: it isn't mounted there for the restore{back}{seen}{fstab}")
+        format!("{hidden}: it {how}{back}{seen}{fstab}")
     }
 }

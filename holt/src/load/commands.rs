@@ -8686,6 +8686,10 @@ impl Builder<'_> {
                 }
             }
             let mut plan = crate::load::shared::plan_among(&subs, &mounts, &others);
+            // (Not where the backup has other files at its own mount:
+            // load/elsewhere.rs.)
+            plan.aliases.retain(|a| !self.has_its_own(a));
+            plan.alias_mounts.retain(|(a, _)| !self.has_its_own(a));
             if share {
                 self.notes
                     .extend(plan.notes.iter().map(|n| format!("btrfs {uuid}: {n}")));
@@ -9444,8 +9448,13 @@ impl Builder<'_> {
                 continue;
             }
             if fell_back {
+                let back = if self.is_hidden_at(&file, &src) {
+                    String::new()
+                } else {
+                    format!(", so that the backup's files under {file} go back on it")
+                };
                 self.notes.push(format!(
-                    "fstab's {file} ({}, {ty}) names no device the dump could resolve; mounted from {src}, which the source had mounted there when it was dumped, so that the backup's files under {file} go back on it",
+                    "fstab's {file} ({}, {ty}) names no device the dump could resolve; mounted from {src}, which the source had mounted there when it was dumped{back}",
                     s(e, "spec").unwrap_or_default()
                 ));
             }
@@ -9751,6 +9760,7 @@ impl Builder<'_> {
         // on a filesystem load makes again (load/unlisted.rs): mounted
         // there, so that its files go back on it.
         self.unlisted_mounts(&mut ms);
+        self.mount_hidden_esps(&mut ms);
         // The NTFS and exFAT lines not mounted: what the backup has under
         // them left out of the restore, unless a mount point of the tree is
         // below one (its files are there in the backup too).
@@ -9844,13 +9854,14 @@ impl Builder<'_> {
                     .iter()
                     .map(|g| Cmd::note(format!("leave out {} too (a filesystem mounted at two paths, its files restored at the other: the plan's notes say which)", g.trim_start_matches('!')))),
             );
-            // What was seen where another was hidden (load/elsewhere.rs).
-            v.extend(
-                self.moved_globs
-                    .iter()
-                    .filter(|g| g.ends_with("/**"))
-                    .map(|g| Cmd::note(format!("leave out {} too (it hid a filesystem that is restored at another place, and goes back nowhere: the plan's notes say which)", g.trim_start_matches('!')))),
-            );
+            // What the backup has where one was hidden (load/elsewhere.rs).
+            let moved = self.moved_globs.iter().filter(|g| g.ends_with("/**"));
+            v.extend(moved.map(|g| {
+                Cmd::note(match g.strip_prefix('!') {
+                    Some(g) => format!("leave out {g} too (a filesystem was hidden there, whose files are restored at another place: the plan's notes say which)"),
+                    None => format!("but restore {g} (what was mounted there goes back onto that)"),
+                })
+            }));
             return v;
         };
         // rustic-bko's empty profile (archprofile.rs), in every archiver
@@ -10022,7 +10033,10 @@ impl Builder<'_> {
         globs.splice(0..0, be_globs);
         // A glob without `!` lets only what some glob lets through: `**`
         // first, once (illumos' BE globs may have it already).
-        if (alias_mps_any || mounts_let_through) && globs.first().is_none_or(|g| g != "**") {
+        let below_moved = self.moved_globs.iter().any(|g| !g.starts_with('!'));
+        if (alias_mps_any || mounts_let_through || below_moved)
+            && globs.first().is_none_or(|g| g != "**")
+        {
             globs.insert(0, "**".into());
         }
         let aliases = self.btrfs.values().any(|p| !p.aliases.is_empty());
@@ -10103,7 +10117,11 @@ impl Builder<'_> {
                 format!("left out of the restore: {bko_why}")
             } else {
                 let twice_why = "what a filesystem mounted at two paths has at the one that doesn't hold its files (restored at the other)";
-                let moved_why = "what was seen where another mount hid a filesystem that is restored at its other place, and goes back nowhere";
+                let moved_why = if below_moved {
+                    "what the backup has where another mount hid a filesystem, whose files are restored at its other place, but not what is mounted below that again"
+                } else {
+                    "what the backup has where another mount hid a filesystem, whose files are restored at its other place"
+                };
                 let twice_why = match (self.unlisted_globs.is_empty(), self.moved_globs.is_empty())
                 {
                     (_, true) => twice_why.to_string(),

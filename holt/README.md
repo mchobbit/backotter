@@ -611,10 +611,13 @@ mounted at another one too, where the backup read it, is mounted at that
 one for the restore, and at its hidden place what was seen there, whatever
 fstab has at the two: every file goes back onto the filesystem that it
 came from.  The restored fstab stays the source's, so the restored system
-mounts it where fstab says.  Not one that the boot stage needs where fstab
-has it (/boot, /efi, /etc, /usr, /var and the like), nor one that
---reformat makes another type: a note says what goes where, and how to
-have its own files on it again (`src/load/elsewhere.rs`).
+mounts it where fstab says.  Where the boot stage needs what fstab has at
+the hidden place (/boot, an ESP, /usr, /etc), that is mounted there too,
+with its own files.  What was seen there is left out of the restore then,
+and a WARNING names the disk that comes back without it, and says how to
+have it there again.  One that --reformat makes another type is mounted
+only where fstab has it: a note says what goes where, and how to have its
+own files on it again (`src/load/elsewhere.rs`).
 
 When the plan is done, `load` has a last look at it: at each place where the
 backup has files of a filesystem that the format stage makes anew, and at where

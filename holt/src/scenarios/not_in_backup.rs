@@ -34,6 +34,7 @@ use crate::sys::{FakeRunner, Sys};
 use crate::testutil::Tree;
 use std::fmt::Write as _;
 
+mod boot;
 mod net;
 
 /// The plan's notes that a filesystem comes back with nothing in it
@@ -3227,11 +3228,16 @@ fn what_to_do_about_a_hidden_disk_brings_both_back() {
     let under = format!("{data}{under}{over_srv}27 22 8:193 / /mnt/third rw - ext4 /dev/sdm1 rw\n");
     let in_boot = BELOW.replace("/srv", "/boot");
     let on_top = "27 24 8:161 / /boot/data rw - ext4 /dev/sdk1 rw\n";
-    let boot_x = |mounts: &str| mounts.replace(" /srv ", " /boot/x ");
+    let boot_x = |all: Vec<String>| -> Vec<String> {
+        let to_x = |mounts: String| mounts.replace(" /srv ", " /boot/x ");
+        all.into_iter().map(to_x).collect()
+    };
     let with = |mounts: &str| vec![format!("{mounts}{}", old_at("/", "/mnt/old"))];
     let each = vec![new_away.clone(), old_away.clone(), old_too.clone()];
-    let boot_all = each.iter().map(|m| boot_x(m)).collect();
     let it = vec![old_away.clone(), old_too.clone()];
+    let moved_all = [it.clone(), with(moved), vec![new_away.clone()]].concat();
+    let in_boot_x = [boot_x(each.clone()), boot_x(moved_all.clone())];
+    let [both_x, moved_x] = [boot_x(vec![both.clone()]), boot_x(vec![moved.into()])];
     for (fstab, mounts, how, done) in [
         (String::new(), &both, ONE, each.clone()),
         (old.clone(), &both, OTHER, vec![new_away.clone()]),
@@ -3280,12 +3286,7 @@ fn what_to_do_about_a_hidden_disk_brings_both_back() {
         (old.clone(), &sub_too, UNMOUNT, vec![new_away.clone()]),
         // Unmounted, the tmpfs would leave sdk1 where fstab has sdl1.
         (new.clone(), &tmpfs, ELSEWHERE, with(&tmpfs)),
-        (
-            String::new(),
-            &moved.to_string(),
-            ONE,
-            [it.clone(), with(moved), vec![new_away.clone()]].concat(),
-        ),
+        (String::new(), &moved.to_string(), ONE, moved_all),
         // From above.  Where fstab has what hides it there, the system mounts
         // it there again.
         (
@@ -3354,15 +3355,9 @@ fn what_to_do_about_a_hidden_disk_brings_both_back() {
             AGAIN,
             vec![format!("{in_boot}{on_top}")],
         ),
-        // So it does what was mounted by hand in /boot.  Of two there it takes
-        // the one that is listed last for what was seen.
-        (String::new(), &boot_x(&both), ONE, boot_all),
-        (
-            String::new(),
-            &boot_x(moved),
-            OTHER,
-            vec![boot_x(&new_away)],
-        ),
+        // Not what was mounted in /boot by hand.
+        (String::new(), &both_x[0], ONE, in_boot_x[0].clone()),
+        (String::new(), &moved_x[0], ONE, in_boot_x[1].clone()),
     ] {
         let v = hidden_dump(&t, &fstab, mounts, &[]);
         let [dump, load] = ways(how);
@@ -4022,82 +4017,138 @@ fn one_on_lvm_or_btrfs_read_elsewhere_has_its_own_files_back() {
     }
 }
 
-/// A place that the boot stage needs as fstab has it stays fstab's, and so does
-/// a second one that was hidden too: those plans are what they were.  What was
+/// One of another type by --reformat, and one whose second place was hidden too,
+/// are mounted where fstab has them: those plans are what they were.  What was
 /// seen at the hidden place goes onto the filesystem there then, and load says
 /// that its own files are elsewhere in the backup, and how to have them back.
 #[test]
+#[allow(clippy::too_many_lines)]
 fn one_that_isnt_put_back_is_said_to_have_its_files_elsewhere() {
     let t = two_disks();
+    reformat_tools(&t);
     data_disk(&t, "sdm", (8, 192), &mbr_disk(&ext4(0x55, "third")));
-    let away = old_at("/", "/mnt/old");
     let at = |at: &str, over: &str| {
+        let away = old_at("/", "/mnt/old");
         format!("23 22 8:161 / {at} rw - ext4 /dev/sdk1 rw\n24 22 {over}\n{away}")
     };
+    let below = at("/srv/data", "8:177 / /srv rw - ext4 /dev/sdl1 rw");
     let swapped = |at: &str, by: &str, clear: &str| {
         format!(
-            "sdk1: WARNING: its ext4 \"old\" is made anew without the files it had, and whatever the target holds there is erased: it was mounted at /mnt/old when the dump was made, so the backup has its files under /mnt/old, but the restore leaves those out, and mounts it at {at}, where {by}: what was seen there goes onto it; to have its own on it again, {clear}, then dump and back up again before restoring onto that disk, or restore them onto it by hand afterwards"
+            "sdk1: WARNING: its ext4 \"old\" is made anew without the files it had, and whatever the target holds there is erased: it was mounted at /mnt/old when the dump was made, so the backup has its files under /mnt/old, but the restore puts those into the directory there, and mounts it at {at}, where {by}: what was seen there goes onto it; to have its own on it again, {clear}, then dump and back up again before restoring onto that disk, or copy them onto it afterwards"
         )
     };
-    let over_mnt = format!(
-        "{}26 22 8:193 / /mnt rw - ext4 /dev/sdm1 rw\n",
-        at("/srv/data", "8:177 / /srv rw - ext4 /dev/sdl1 rw")
-    );
+    let is_put_back = |b: &Built| {
+        let old = b
+            .notes
+            .iter()
+            .any(|n| n.contains("its files are restored at "));
+        old || !moved_notes(b).is_empty()
+    };
     for (fstab, mounts, shown, says) in [
         (
-            fstab_line(0x33, "/boot/x"),
-            at("/boot/x", "8:177 / /boot rw - ext4 /dev/sdl1 rw"),
-            vec!["sds1 /boot", "sdr1 /boot/x"],
+            fstab_line(0x33, "/srv/data"),
+            below.clone(),
+            vec!["sds1 /srv", "sdr1 /srv/data"],
             swapped(
-                "/boot/x",
-                "/dev/sdl1 (ext4 \"new\") was mounted over /boot",
+                "/srv/data",
+                "/dev/sdl1 (ext4 \"new\") was mounted over /srv",
                 OTHER,
             ),
         ),
         (
-            fstab_line(0x33, "/var"),
-            at("/var", "0:55 / /var rw - tmpfs tmpfs rw").replace("24 22 ", "24 23 "),
-            vec!["sdr1 /var"],
-            swapped("/var", "a tmpfs was mounted over it", UNMOUNT),
+            fstab_line(0x33, "/srv"),
+            at("/srv", "0:55 / /srv rw - tmpfs tmpfs rw").replace("24 22 ", "24 23 "),
+            vec!["sdr1 /srv"],
+            swapped("/srv", "a tmpfs was mounted over it", UNMOUNT),
+        ),
+        // Below the tmpfs sdl1, which the restore mounts at /mnt/new: to unmount
+        // that isn't enough.
+        (
+            fstab_line(0x55, "/srv") + &fstab_line(0x33, "/srv/data"),
+            below.clone() + "27 24 0:55 / /srv rw - tmpfs tmpfs rw\n" + &new_at("/", "/mnt/new"),
+            vec!["sdt1 /srv", "sds1 /mnt/new", "sdr1 /srv/data"],
+            swapped(
+                "/srv/data",
+                "a tmpfs was mounted over /srv",
+                &AGAIN.replace("/boot/data", "/srv/data"),
+            ),
+        ),
+    ] {
+        let v = hidden_dump(&t, &fstab, &mounts, &[]);
+        let place = shown.iter().find_map(|p| p.strip_prefix("sdr1 "));
+        let b = planned(&reformatted(v, place.unwrap(), "xfs"));
+        assert_eq!(places(&b)[1..], shown, "{mounts}{:?}", b.problems);
+        assert!(b.notes.contains(&says), "{mounts}{:#?}", b.notes);
+        assert!(!is_put_back(&b), "{:?}", b.notes);
+    }
+    // Hidden at both.
+    let mounts = below + "26 22 8:193 / /mnt rw - ext4 /dev/sdm1 rw\n";
+    let v = hidden_dump(&t, &fstab_line(0x33, "/srv/data"), &mounts, &[]);
+    let b = planned(&v);
+    let shown = ["sdt1 /mnt", "sds1 /srv", "sdr1 /srv/data"];
+    assert_eq!(places(&b)[1..], shown);
+    assert!(same_plan(&b, &planned(&unmentioned(&v))));
+    assert_eq!(left_out(&b), ["/mnt/old/**"]);
+    let says = "WARNING: what the backup has under /mnt/old is left out of the restore: it is what was seen there, with /dev/sdm1 (ext4 \"third\") mounted over /mnt, and not the files of the ext4 on sdk1, which was hidden there and is mounted at /srv/data for the restore; restore it by hand afterwards";
+    assert!(b.notes.iter().any(|n| n == says), "{:#?}", b.notes);
+    assert!(!is_put_back(&b), "{:?}", b.notes);
+    // An older dump doesn't tell that of the second, which the mount over the
+    // directory above hid too.
+    let mounts = "23 22 8:161 / /srv rw - ext4 /dev/sdk1 rw\n24 23 8:161 / /srv/data rw - ext4 /dev/sdk1 rw\n25 23 8:1 /usr /srv rw - ext4 /dev/sda1 rw\n";
+    let v = unrecorded(&hidden_dump(&t, &fstab_line(0x33, "/srv"), mounts, &[]));
+    let b = planned(&v);
+    assert_eq!(places(&b)[1..], ["sdr1 /srv"]);
+    assert_eq!(left_out(&b), ["/srv/data/**"]);
+    let by = "/dev/sda1 (ext4, only its directory /usr) was mounted over it";
+    let says = swapped("/srv", by, UNMOUNT)
+        .replace("/mnt/old", "/srv/data")
+        .replace("puts those into the directory there", "leaves those out")
+        .replace("copy them", "restore them")
+        .replace("onto it afterwards", "onto it by hand afterwards");
+    assert!(b.notes.contains(&as_older(&says)), "{:#?}", b.notes);
+    assert!(!is_put_back(&b), "{:?}", b.notes);
+}
+
+/// One that was read only where the boot stage has another of fstab's isn't
+/// mounted there: its files go onto that one, and load says so, as of one of
+/// two disks that hid each other so.
+#[test]
+fn one_read_only_where_the_boot_stage_has_another_isnt_put_back() {
+    let t = two_disks();
+    data_disk(&t, "sdm", (8, 192), &mbr_disk(&ext4(0x55, "third")));
+    let goes = |disk: &str, what: &str, over: &str, on: &str, at: &str| {
+        format!(
+            "{disk}: WARNING: its ext4 \"{what}\" is made anew without the files it had, and whatever the target holds there is erased: it was mounted over the ext4 \"{over}\" on {on} at {at} when the dump was made, so the backup has its files under {at}, but the restore mounts {on} there (fstab's line for {at}), and they go onto that; to have them on it again, mount it elsewhere instead, then dump and back up again before restoring onto that disk, or copy them onto it afterwards"
+        )
+    };
+    let on = |k: &str, l: &str| fstab_line(0x33, k) + &fstab_line(0x55, l);
+    let k_at_boot = "26 25 8:161 / /boot rw - ext4 /dev/sdk1 rw\n";
+    for (fstab, mounts, shown, says) in [
+        (
+            on("/srv/data", "/boot"),
+            "23 22 8:161 / /srv/data rw - ext4 /dev/sdk1 rw\n24 22 8:177 / /srv rw - ext4 /dev/sdl1 rw\n25 22 8:193 / /boot rw - ext4 /dev/sdm1 rw\n".to_string() + k_at_boot,
+            vec!["sdt1 /boot", "sds1 /srv", "sdr1 /srv/data"],
+            vec![goes("sdk1", "old", "third", "sdm1", "/boot")],
         ),
         (
-            fstab_line(0x33, "/srv/data"),
-            over_mnt,
-            vec!["sdt1 /mnt", "sds1 /srv", "sdr1 /srv/data"],
-            "WARNING: what the backup has under /mnt/old is left out of the restore: it is what was seen there, with /dev/sdm1 (ext4 \"third\") mounted over /mnt, and not the files of the ext4 on sdk1, which was hidden there and is mounted at /srv/data for the restore; restore it by hand afterwards".to_string(),
+            on("/boot", "/usr"),
+            "23 22 8:161 / /boot rw - ext4 /dev/sdk1 rw\n24 22 8:193 / /usr rw - ext4 /dev/sdm1 rw\n25 23 8:193 / /boot rw - ext4 /dev/sdm1 rw\n26 24 8:161 / /usr rw - ext4 /dev/sdk1 rw\n".into(),
+            vec!["sdr1 /boot", "sdt1 /usr"],
+            vec![
+                goes("sdm1", "third", "old", "sdk1", "/boot"),
+                goes("sdk1", "old", "third", "sdm1", "/usr"),
+            ],
         ),
     ] {
         let v = hidden_dump(&t, &fstab, &mounts, &[]);
         let b = planned(&v);
         assert_eq!(places(&b)[1..], shown, "{mounts}");
         assert!(same_plan(&b, &planned(&unmentioned(&v))), "{mounts}");
-        assert_eq!(left_out(&b), ["/mnt/old/**"], "{mounts}");
-        assert!(b.notes.contains(&says), "{mounts}{:#?}", b.notes);
-        let old = "its files are restored at ";
-        assert!(!b.notes.iter().any(|n| n.contains(old)), "{:?}", b.notes);
-        assert!(moved_notes(&b).is_empty(), "{:?}", b.notes);
+        assert!(left_out(&b).is_empty(), "{:?}", left_out(&b));
+        for n in &says {
+            assert!(b.notes.contains(n), "{n}\n{:#?}", b.notes);
+        }
     }
-    // Below the tmpfs sdl1, which the restore mounts at /mnt/new: to unmount
-    // that isn't enough.
-    let mounts = at("/boot/x", "8:177 / /boot rw - ext4 /dev/sdl1 rw")
-        + "27 24 0:55 / /boot rw - tmpfs tmpfs rw\n"
-        + &new_at("/", "/mnt/new");
-    let lines = fstab_line(0x55, "/boot") + &fstab_line(0x33, "/boot/x");
-    let b = planned(&hidden_dump(&t, &lines, &mounts, &[]));
-    let shown = ["sdt1 /boot", "sdr1 /boot/x", "sds1 /mnt/new"];
-    assert_eq!(places(&b)[1..], shown);
-    assert_eq!(left_out(&b), ["/mnt/old/**"]);
-    let again = AGAIN.replace("/boot/data", "/boot/x");
-    let says = swapped("/boot/x", "a tmpfs was mounted over /boot", &again);
-    assert!(b.notes.contains(&says), "{:#?}", b.notes);
-    // Hidden by a disk at that place, whose files it gets, with a line for a
-    // third where it was read, which gets its own.
-    let mounts = at("/var", "8:177 / /var rw - ext4 /dev/sdl1 rw").replace("24 22 ", "24 23 ");
-    let lines = fstab_line(0x33, "/var") + &fstab_line(0x55, "/mnt/old");
-    let b = planned(&hidden_dump(&t, &lines, &mounts, &[]));
-    assert_eq!(places(&b)[1..], ["sdr1 /var", "sdt1 /mnt/old"]);
-    let says = "sdk1: WARNING: its ext4 \"old\" is made anew without the files it had, and whatever the target holds there is erased: it was mounted at /mnt/old when the dump was made, so the backup has its files under /mnt/old, but the restore mounts sdm1 there (fstab's line for /mnt/old), and they go onto that; to have them on it again, mount it elsewhere instead, then dump and back up again before restoring onto that disk, or copy them onto it afterwards";
-    assert!(b.notes.iter().any(|n| n == says), "{:#?}", b.notes);
 }
 
 /// Where fstab has only another at the place of the boot stage's where one was
@@ -4357,21 +4408,14 @@ fn no_disk_is_lost_in_silence_whatever_hides_which() {
             let said: Vec<&String> = b.notes.iter().filter(of).collect();
             let is_back = read.iter().any(back);
             assert!(is_back || !said.is_empty(), "sd{d}1: {shown}{:#?}", b.notes);
-            // What fstab has at a place that the boot stage needs: D, others.
-            let has = |at: &str, its: bool| {
+            // Whether fstab has another at a place that the boot stage needs.
+            let is_taken = |at: &str| {
                 let mut here = lines.iter().filter(|(_, p)| *p == at);
-                at.starts_with("/boot") && here.any(|((w, _), _)| (*w == d) == its)
+                at.starts_with("/boot") && here.any(|((w, _), _)| *w != d)
             };
-            let stays = |at: &str| at.starts_with("/boot") && (has(at, true) || !has(at, false));
-            let mounts = was.0.iter().filter(|(_, w, _)| *w == d);
-            let hid: Vec<&str> = mounts
-                .map(|(_, _, at)| at.as_str())
-                .filter(|at| !read.contains(at))
-                .collect();
-            if read.iter().any(|at| !has(at, false))
-                && !hid.is_empty()
-                && !hid.iter().any(|at| stays(at))
-            {
+            let mut mounts = was.0.iter().filter(|(_, w, _)| *w == d);
+            let is_hidden = mounts.any(|(_, _, at)| !read.contains(&at.as_str()));
+            if is_hidden && read.iter().any(|at| !is_taken(at)) {
                 assert!(is_back, "sd{d}1: {shown}{:?} {out:?}", places(&b));
                 put_back += 1;
             }
@@ -6392,6 +6436,25 @@ fn ordinary_stacks_are_quiet() {
     }
 }
 
+/// The packages in T that --reformat asks for.
+fn reformat_tools(t: &Tree) {
+    let f = "/var/lib/dpkg/status";
+    let mut s = std::fs::read_to_string(t.p(f)).unwrap();
+    for (p, v) in [("e2fsprogs", "1.47.2-3"), ("xfsprogs", "6.13.0-2")] {
+        let _ = write!(
+            s,
+            "\nPackage: {p}\nStatus: install ok installed\nArchitecture: amd64\nVersion: {v}\n"
+        );
+    }
+    t.file(f, s);
+}
+
+/// Dump V for a restore that makes the filesystem at AT one of the type TO.
+fn reformatted(v: Value, at: &str, to: &str) -> Value {
+    let how = reformat::work_out(&v, &[(at.to_string(), to.to_string())]);
+    reformat::apply(v, &how)
+}
+
 /// With --reformat a btrfs is left with one mount, its other subvolumes
 /// directories of that or gone: a hidden one of those isn't said to be made
 /// anew, and the one it keeps is known by its place.  Their files, in those
@@ -6399,18 +6462,8 @@ fn ordinary_stacks_are_quiet() {
 #[test]
 fn a_hidden_subvolume_of_a_btrfs_made_another_type() {
     let edited = |t: &Tree, r: FakeRunner, at: &str, to: &str| {
-        let f = "/var/lib/dpkg/status";
-        let mut s = std::fs::read_to_string(t.p(f)).unwrap();
-        for (p, v) in [("e2fsprogs", "1.47.2-3"), ("xfsprogs", "6.13.0-2")] {
-            let _ = write!(
-                s,
-                "\nPackage: {p}\nStatus: install ok installed\nArchitecture: amd64\nVersion: {v}\n"
-            );
-        }
-        t.file(f, s);
-        let v = run(t, true, r);
-        let how = reformat::work_out(&v, &[(at.to_string(), to.to_string())]);
-        reformat::apply(v, &how)
+        reformat_tools(t);
+        reformatted(run(t, true, r), at, to)
     };
     // / and /home of one btrfs, the latter under a disk.
     let t = super::bios_btrfs();

@@ -35,6 +35,17 @@ const PLACES: [&str; 11] = [
     "/srv/k",
     "/var/lib/d",
 ];
+/// Some that the boot stage needs as fstab has them, or that it may seem to.
+const BOOTS: [&str; 8] = [
+    "/boot",
+    "/usr",
+    "/boot/data",
+    "/usr/local",
+    "/var",
+    "/mnt/x",
+    "/mnt/x/y",
+    "/mnt/y",
+];
 /// Directories that there may be in any other.
 const BELOW: [&str; 11] = [
     "@a", "@b", "@a/in", "in", "@h", "sub", "data", "deep", "k", "x", "y",
@@ -236,10 +247,10 @@ fn lines(any: &mut Random, places: &[&'static str]) -> Vec<Line> {
 /// A system's fstab, and its mounts: it has mounted most of those lines, and its
 /// user has mounted and bound more.
 fn state(any: &mut Random) -> (Vec<Line>, Table) {
-    let few = if any.below(5) == 0 {
-        &PLACES[..]
-    } else {
-        &PLACES[..7]
+    let few = match any.below(10) {
+        0 | 1 => &PLACES[..],
+        2 | 3 => &BOOTS[..],
+        _ => &PLACES[..7],
     };
     let lines = lines(any, few);
     let mut table = Table::new();
@@ -264,7 +275,7 @@ fn state(any: &mut Random) -> (Vec<Line>, Table) {
 }
 
 /// The machine: the root's disk, sdk, sdl, sdm, and the btrfs's, sdn.
-fn machine() -> Tree {
+pub(super) fn machine() -> Tree {
     let t = two_disks();
     // (The btrfs has the UUID that sdk1 had.)
     data_disk(&t, "sdk", (8, 160), &mbr_disk(&ext4(0x66, "first")));
@@ -287,7 +298,8 @@ fn subvolumes() -> FakeRunner {
             "ID {id} gen 99 parent {parent} top level {parent} parent_uuid - uuid 6c8a1b2c-0000-4000-8000-00000000000{i} path {path}"
         );
     }
-    let places: BTreeSet<&str> = PLACES.iter().flat_map(|p| down(p)).collect();
+    let places = PLACES.iter().chain(&BOOTS).flat_map(|p| down(p));
+    let places: BTreeSet<&str> = places.collect();
     places.into_iter().fold(FakeRunner::default(), |r, p| {
         r.with(&format!("btrfs subvolume list -a -p -u -q {p}"), &list)
     })
@@ -346,7 +358,8 @@ impl<'t> Backup<'t> {
     /// them, and all the paths that have them.
     fn to_look_at(&self) -> (BTreeSet<Files>, BTreeSet<String>) {
         let mounts = &self.was.0;
-        let places = PLACES.into_iter().chain(mounts.iter().map(|m| &m.at[..]));
+        let places = PLACES.into_iter().chain(BOOTS);
+        let places = places.chain(mounts.iter().map(|m| &m.at[..]));
         let mut out = BTreeSet::new();
         for p in places.flat_map(down) {
             out.insert(p.to_string());
@@ -420,7 +433,7 @@ fn restored(v: &Value, b: &Built) -> Table {
 
 /// What the restore of plan B lets through and leaves out, but for the backup
 /// tool's own files.
-fn globs(b: &Built) -> Vec<String> {
+pub(super) fn globs(b: &Built) -> Vec<String> {
     let mut out = Vec::new();
     for c in b.stage(Stage::Restore) {
         let file = c.write.as_ref().filter(|w| w.ends_with("restore.globs"));
@@ -486,14 +499,19 @@ impl Case {
             let on = (!is_out(&globs, &p)).then(|| is.top(&p));
             let onto = on.map(|on| (on.files_at(&p), on.files.clone()));
             let (seen, to) = (was.top(&p), on.map(|on| on.files_at(&p)));
+            // (Not through a disk that hid others there; and the root's own is as
+            // good.  The dump has no memory filesystem.)
             let mut below = was.under(seen).into_iter().filter(|m| m.at != seen.at);
+            let below = below.find(|m| !m.is_no_disks() && m.files.0 != 't');
+            let is_there = |(fs, dir): &Files| {
+                *fs == 'r' || below.is_some_and(|m| m.files_at(&p) == (*fs, dir.clone()))
+            };
             let place = Place {
                 files: source.files_at(&p),
                 source: source.files.clone(),
                 onto,
                 is_unsure: backup.is_unsure(&p),
-                is_share: device(source.files.0).is_none()
-                    && below.any(|m| Some(m.files_at(&p)) == to),
+                is_share: device(source.files.0).is_none() && to.as_ref().is_some_and(is_there),
             };
             (p, place)
         };
@@ -532,7 +550,8 @@ impl Case {
         self.places.iter().filter_map(move |(p, x)| {
             let (_, on) = x.onto.as_ref()?;
             let is_one = own(&x.source) != own(on) && !self.is_point(&x.files);
-            (is_one && !x.is_share).then_some((&p[..], on.0))
+            // (A mount of the whole btrfs shows them in their own subvolume.)
+            (is_one && !x.is_back() && !x.is_share).then_some((&p[..], on.0))
         })
     }
 
@@ -565,6 +584,48 @@ impl Case {
             let is_warned = on == "sda1" && self.is_warned(x.files.0, p);
             if !x.is_unsure && !is_warned && !self.notes.iter().any(|n| is_said(&n)) {
                 out.push(format!("{:?}, at {p} in the backup, go onto {on}", x.files));
+            }
+        }
+        out
+    }
+
+    /// The filesystems that were hidden at a place, but seen whole at another, and
+    /// that don't get their own files back, or get what was seen where they were
+    /// hidden.  Not one that was seen only where the restore needs another disk of
+    /// fstab's (LINES) for the boot.
+    fn not_as_it_was(&self, lines: &[Line], was: &Table) -> Vec<String> {
+        let is_whole = |(fs, dir): &Files| {
+            device(*fs).is_some() && dir == if *fs == 'b' { subvolume(dir) } else { "/" }
+        };
+        let is_taken = |at: &str, files: &Files| {
+            let is_boots = is_under(at, "/boot") || at == "/usr";
+            let mut there = lines.iter().filter(|l| l.at == at);
+            is_boots && there.any(|l| device(l.files.0).is_some() && l.files != *files)
+        };
+        let mut out = Vec::new();
+        for m in was.0[1..].iter().filter(|m| is_whole(&m.files)) {
+            let (files, at) = (&m.files, &m.at);
+            let mut read = was.seen().filter(|x| x.files == *files);
+            if was.top(at).files == *files || !read.any(|x| !is_taken(&x.at, files)) {
+                continue;
+            }
+            if !self
+                .places
+                .values()
+                .any(|x| x.files == *files && x.is_back())
+            {
+                out.push(format!("{files:?}, hidden at {at}, isn't back"));
+            }
+            let mut there = self.places.iter().filter(|(p, _)| is_under(p, at));
+            let gets = there.find(|(p, x)| {
+                let its = (files.0, join(&files.1, from(p, at)));
+                x.source != *files && x.onto == Some((its, files.clone()))
+            });
+            if let Some((p, x)) = gets {
+                out.push(format!(
+                    "{files:?}, hidden at {at}, gets {:?}, seen at {p}",
+                    x.files
+                ));
             }
         }
         out
@@ -680,6 +741,7 @@ fn shown(i: usize, faults: &[String], fstab: &str, was: &Table, b: &Built) -> St
 
 /// Over random layouts: no filesystem ends up without files that the backup has
 /// of it, or with another's, but a note says so, and no note says what isn't so.
+/// One that was hidden, but seen at a second place, has its own files back.
 #[test]
 fn no_file_goes_elsewhere_in_silence() {
     let t = machine();
@@ -691,7 +753,8 @@ fn no_file_goes_elsewhere_in_silence() {
         let v = dump_of(&t, &fstab, &was);
         let b = planned_with(&v, &["--repo", "/r"]);
         let case = Case::new(&lines, &was, &v, &b);
-        let faults = [case.unsaid(), case.untrue()].concat();
+        let lost = case.not_as_it_was(&lines, &was);
+        let faults = [case.unsaid(), case.untrue(), lost].concat();
         assert!(faults.is_empty(), "{}", shown(i, &faults, &fstab, &was, &b));
         let is_astray = |n: &String| n.contains(" is made anew, but what the backup has of it ");
         warned += usize::from(b.notes.iter().any(is_astray));
@@ -712,13 +775,18 @@ fn no_file_goes_elsewhere_in_silence() {
 /// other: which directory of which filesystem, and where.
 type Layouts<'a> = (String, &'a [(char, &'a str, &'a str)]);
 
-/// The plan of T (`machine`) with such a one.
-fn plan_of(t: &Tree, (fstab, mounts): &Layouts<'_>) -> Built {
+/// The dump of T (`machine`) with such a one.
+pub(super) fn dump_with(t: &Tree, (fstab, mounts): &Layouts<'_>) -> Value {
     let mut was = Table::new();
     for (fs, dir, at) in *mounts {
         was.mount((*fs, (*dir).to_string()), at);
     }
-    let b = planned(&dump_of(t, fstab, &was));
+    dump_of(t, fstab, &was)
+}
+
+/// The plan of T (`machine`) with such a one.
+fn plan_of(t: &Tree, layout: &Layouts<'_>) -> Built {
+    let b = planned(&dump_with(t, layout));
     assert!(b.problems.is_empty(), "{:?}", b.problems);
     b
 }
@@ -731,7 +799,7 @@ pub(super) fn last_notes(b: &Built) -> Vec<String> {
 }
 
 /// fstab's line that mounts the btrfs's SUBVOL at AT.
-fn subvol_line(subvol: &str, at: &str) -> String {
+pub(super) fn subvol_line(subvol: &str, at: &str) -> String {
     format!("/dev/sdn1 {at} btrfs defaults,subvol={subvol} 0 0\n")
 }
 

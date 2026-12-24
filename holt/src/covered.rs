@@ -520,7 +520,7 @@ pub(crate) fn trim(p: &str) -> &str {
 
 /// What the restored system mounts at a hidden mount's place.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
-enum Place {
+pub(crate) enum Place {
     /// Nothing that dump V tells of: it was mounted by hand, or by a unit.
     Free,
     /// The hidden filesystem.
@@ -531,7 +531,7 @@ enum Place {
 /// What dump V's system mounts at AT, where the filesystem of E (an entry of
 /// `storage.mounts`) was hidden: a ZFS dataset with that mountpoint, mounted
 /// after fstab's lines, or what the last of those for it names.
-fn place(v: &Value, e: &Value, at: &str) -> Place {
+pub(crate) fn place(v: &Value, e: &Value, at: &str) -> Place {
     let here = |p: Option<&str>| p.map(trim) == Some(trim(at));
     let mounted = |d: &&Value| match d.get_str("canmount") {
         Some("off") => false,

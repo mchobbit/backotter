@@ -631,6 +631,9 @@ impl<'a> Builder<'a> {
         let covers = covers.filter(|c| !listed.contains(&(&c.target, &c.source)));
         let others = entries.iter().filter(|e| !is_share(e)).map(at);
         let others = others.filter(|p| !paths.contains_key(trim(p)) && seen_at(p).is_some());
+        // (Nor does an older dump tell what hid each.)
+        let by_none = self.moved.iter().filter(|m| m.by.is_none());
+        let others = others.chain(by_none.map(|m| at(&entries[m.mount])));
         for p in covers.map(|c| &c.target[..]).chain(others) {
             if let Some((at, path)) = nearest(&paths, trim(p)) {
                 out.entry(join(path, from(trim(p), at))).or_insert(None);

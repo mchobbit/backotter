@@ -29,9 +29,8 @@
 //! A filesystem mounted whole at two paths is restored at the first only
 //! (an fstab one before any other, else the first by path): the second's
 //! contents are left out of the restore, as the btrfs aliases' are, and
-//! the restored system mounts it again where it wants it.  (One that
-//! another mount hid at one of the two is mounted at the other:
-//! load/elsewhere.rs.)  An fstab line
+//! the restored system mounts it again where it wants it.  (Of one that
+//! another mount hid at one of the two see load/elsewhere.rs.)  An fstab line
 //! that mounts it elsewhere but wasn't mounted when backed up (noauto)
 //! holds none of its files: it isn't mounted for the restore (below,
 //! audit cmds2-7), its files come back through the mount by hand, and
@@ -436,8 +435,13 @@ impl Builder<'_> {
             if kept {
                 return Some(Left::Quiet);
             }
+            let its_files = if self.is_left_out_below(path) {
+                "left out of the restore"
+            } else {
+                "restored into the filesystem below, under that directory"
+            };
             return Some(Left::Said(format!(
-                "the source had {dev} ({ty}) mounted at {} with no fstab line, and --reformat makes {dev} {to}, where that mount has no root of its own, so it isn't mounted for the restore: its files are restored into the filesystem below, under that directory, and the restored system's own mount of it (a .mount unit, say) needs changing for {to}",
+                "the source had {dev} ({ty}) mounted at {} with no fstab line, and --reformat makes {dev} {to}, where that mount has no root of its own, so it isn't mounted for the restore: its files are {its_files}, and the restored system's own mount of it (a .mount unit, say) needs changing for {to}",
                 u.from
             )));
         }
@@ -487,6 +491,7 @@ impl Builder<'_> {
                 || !path.starts_with('/')
                 || matches!(fstype.as_str(), "zfs" | "raw")
                 || fstab_files.contains(&path)
+                || self.stays_at(&path)
                 || out.iter().any(|u| u.path == path)
             {
                 continue;
@@ -547,6 +552,7 @@ impl Builder<'_> {
             .filter(|b| s(b, "device").is_some_and(|d| devs.contains(&d)))
             .filter_map(|b| s(b, "path"))
             .map(|p| trim(&p))
+            .filter(|p| !self.stays_at(p))
             .collect();
         // Every mount point, the backup's or the mount stage's, that may
         // cover where a subvolume shows through a parent.
@@ -591,7 +597,10 @@ impl Builder<'_> {
                 .find(|m| m.subvol == sv && held.contains(&m.target))
             {
                 out.push((u.path.clone(), BtrfsWay::Twice(m.target.clone())));
-            } else if let Some((at, _)) = shown.into_iter().find(|(_, via)| held.contains(via)) {
+            } else if let Some((at, _)) = shown.into_iter().find(|(_, via)| {
+                let on = ms.iter().find(|m| m.target == *via);
+                held.contains(via) && !on.is_some_and(|m| self.is_hidden_parent(m, &u))
+            }) {
                 // Reached at its own path through a parent mounted when
                 // backed up (a snapper snapshot under /.snapshots):
                 // restored there, as without the mount by hand (a shared
@@ -707,7 +716,10 @@ impl Builder<'_> {
             // btrfs's options are the filesystem's, which / sets first.
             let same = u.fstype != "btrfs";
             for other in &others {
-                self.unlisted_unheld(u, &what, other, same);
+                // (load/elsewhere.rs says it of one that was hidden there.)
+                if !self.stays_at(other) {
+                    self.unlisted_unheld(u, &what, other, same);
+                }
                 if same {
                     Self::unlisted_same_options(ms, other, &ty, &opts);
                 }
@@ -745,18 +757,33 @@ impl Builder<'_> {
     /// WHY, isn't mounted.
     fn unlisted_empty(&mut self, u: &Unlisted, what: &str, why: &str) {
         self.notes.push(format!(
-            "{what}, mounted at {} when backed up, is made again empty: {why}; what the backup has under {} goes into the filesystem below it",
-            u.from, u.path
+            "{what}, mounted at {} when backed up, is made again empty: {why}; {}",
+            u.from,
+            self.goes_below(u)
         ));
         self.tell_below(u);
     }
 
-    /// Keeps that a note says of U's files that they go into the filesystem below
-    /// it.
+    /// What becomes of U's files where it isn't mounted.
+    fn goes_below(&self, u: &Unlisted) -> String {
+        let goes = if self.is_left_out_below(&u.path) {
+            "is left out of the restore"
+        } else {
+            "goes into the filesystem below it"
+        };
+        format!("what the backup has under {} {goes}", u.path)
+    }
+
+    /// Keeps that a note says that of U's files.
     fn tell_below(&mut self, u: &Unlisted) {
+        let there = if self.is_left_out_below(&u.path) {
+            There::Out
+        } else {
+            There::Below
+        };
         self.last.told.push(Told {
             at: u.path.clone(),
-            there: There::Below,
+            there,
             of: Some(self.fs_on(&u.device)),
             onto: None,
         });
@@ -827,8 +854,9 @@ impl Builder<'_> {
     /// The filesystems the plan mounts already at HAVE: (`Unlisted::identity`'s,
     /// path, whether the backup holds its files there).  By the backup
     /// sources at those paths (held), and by fstab's lines there that no
-    /// backup source shows mounted (noauto, not mounted when backed up:
-    /// not held), from the device they name; btrfs's are `btrfs_plans`'s.
+    /// backup source shows mounted (noauto, not mounted when backed up; or
+    /// hidden there, load/elsewhere.rs: not held), from the device they name;
+    /// btrfs's are `btrfs_plans`'s.
     fn mounted_identities(&self, have: &[String]) -> Vec<((String, String), String, bool)> {
         let sources = self.layout.arr(&["storage", "backup_sources"]);
         let mut out: Vec<((String, String), String, bool)> = sources
@@ -842,7 +870,10 @@ impl Builder<'_> {
                     .flatten()
                     .map(|v| v.trim_matches('/').to_string())
                     .unwrap_or_default();
-                have.contains(&path).then_some(((dev, sv), path, true))
+                let its = (dev, sv);
+                let is_held =
+                    have.contains(&path) && !self.stays_at(&path) && !self.has_another(&its, &path);
+                is_held.then_some((its, path, true))
             })
             .collect();
         for e in self.layout.arr(&["storage", "fstab"]) {
@@ -888,10 +919,7 @@ impl Builder<'_> {
     /// backup drive, a disk left alone), which keeps its files.
     fn unlisted_unmade_note(&self, u: &Unlisted, what: &str) -> Option<String> {
         self.names.dev(&u.device)?;
-        let below = format!(
-            "what the backup has under {} goes into the filesystem below it",
-            u.path
-        );
+        let below = self.goes_below(u);
         let not_mounted = |why: &str| {
             format!(
                 "{what}, mounted at {} when backed up, isn't mounted for the restore: {why}; {below} as well",

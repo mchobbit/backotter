@@ -2105,11 +2105,13 @@ files that the backup has at that place instead (one of an own tree's
 partitions, SteamOS's too, that another disk hid is in older dumps only: since
 2026-12-24 the dump is refused, exit 3).  `covering`, a filesystem
 that the backup was read from, where the restore mounts another at the
-place (the one that it hid, or a third, as fstab says) or nothing: its own
-files don't go back on it, and it comes back empty; or one that was hidden
-at one place and read at another, where the restore mounts it at the hidden
-one, as the boot stage needs that (/boot; load/elsewhere.rs has the places):
-it gets what was seen there.  `device` is a ZFS
+place (the one that it hid, or a third, as fstab says) or nothing, or leaves
+out what the backup has there, as the boot stage needs the one that it hid
+with its own files (at /boot, say; load/elsewhere.rs has the places): its own
+files don't go back on it, and it comes back empty; or one that was hidden at
+one place and read at another, where the restore mounts it at the hidden one
+(`--reformat` makes it another type): it gets what was seen there.  `device`
+is a ZFS
 one's dataset; load/covered.rs.  And, by a last look at the finished plan
 (load/landing.rs), where no other note says it: `astray`, a filesystem that
 the backup has files of which the restore doesn't put back on it, at none of

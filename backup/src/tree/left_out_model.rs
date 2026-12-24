@@ -1463,6 +1463,8 @@ fn change(n: usize, r: &mut Random, m: &Machine, next: u32) -> Option<(&'static 
         5 => {
             match &mut disks[d].slots[s].holds {
                 Thing::Open(id, _) | Thing::Pool { id, .. } => *id = next,
+                // (vgcreate keeps the physical volume there is.)
+                Thing::Group { id, .. } if keep => *id = next,
                 Thing::Group { id, pv, .. } => (*id, *pv) = (next, next + 1),
                 _ => return None,
             }

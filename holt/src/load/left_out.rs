@@ -9,16 +9,17 @@
 //! that thing, wherever it is by now, or something made since.  So each
 //! thing on it is either accounted for or asked about, by a plan problem,
 //! `only_copy`, which `--accept-empty` answers.  Accounted for are a file
-//! system the backup has (same type and UUID), a container, group, pool or
-//! array of the source in which nothing was left out, swap, zeros, a FAT
-//! with no file on it, what this session's load made, and a `BitLocker`
-//! volume or a closed LUKS container that is the same one as at the backup,
-//! which the notes name.  What can't be told is asked about.  For any other
-//! target `--erase` is the consent.
+//! system the backup has (same UUID, and its type or one that --reformat
+//! makes), a container, group, pool or array of the source in which nothing
+//! was left out, swap, zeros, a FAT with no file on it, what this session's
+//! load made, and a `BitLocker` volume or a closed LUKS container that is
+//! the same one as at the backup, which the notes name.  What can't be told
+//! is asked about.  For any other target `--erase` is the consent.
 
 use super::codes::{Problem, ProblemCode};
 use super::commands::{Builder, ZERO_HEAD, guid_text, imported_guid, part_node};
 use super::layout::{self, Disk, Layout};
+use super::reformat::TYPES;
 use super::target::{self, System, TargetDisk};
 use super::unrecognised::called;
 use super::{Options, shell_quote};
@@ -77,9 +78,16 @@ fn same(a: &Value, b: &Value) -> bool {
         let ids = a.get_str(k).zip(b.get_str(k));
         ids.is_some_and(|(a, b)| a.eq_ignore_ascii_case(b))
     };
-    // (One given to --reformat has its new type, and its own UUID.)
-    let was = a.get_str("reformatted_from") == Some(ty(b));
-    (was || ty(a) == ty(b)) && (one("uuid") || ty(a) == "LVM2_member" && one("vg_uuid"))
+    // (--reformat makes another type, with the same UUID, in this run, whose
+    // layout has that, or in an earlier one.)
+    let made = a.get_str("usage") == Some("filesystem") && TYPES.contains(&ty(b));
+    let was = made || a.get_str("reformatted_from") == Some(ty(b));
+    // (A physical volume keeps its own UUID in another group.)
+    let id = match ty(a) {
+        "LVM2_member" if has(b, &["vg_uuid"]) => "vg_uuid",
+        _ => "uuid",
+    };
+    (was || ty(a) == ty(b)) && one(id)
 }
 
 /// The array, pool, group or file system of several devices that one with
@@ -1439,7 +1447,7 @@ mod tests {
         const B: &str = "bbbbbbbb-0000-4000-8000-00000000000b";
         const ANOTHER: &str = "cccccccc-0000-4000-8000-00000000000c";
         let befs = r#"{"type": "befs", "uuid": null}"#;
-        let pv = r#"{"type": "LVM2_member", "uuid": "Hc7n2m-aaaa-bbbb-cccc-dddd-eeee-ffffff"}"#;
+        let pv = r#"{"type": "LVM2_member", "vg_uuid": "Yb3kFa-0Pz1-AbCd-EfGh-IjKl-MnOp-QrStUv"}"#;
         let disk = |name: &str, more: &str, start: u32, content: &str| {
             format!(
                 r#"{{"name": "{name}", "size_bytes": 8388608, {more}, "partitions": [
@@ -1609,7 +1617,7 @@ mod tests {
                 &content(
                     "LVM2_member",
                     "Hc7n2m-aaaa-bbbb-cccc-dddd-eeee-ffffff",
-                    r#", "other_signatures": ["ext4"]"#,
+                    r#", "vg_uuid": "Yb3kFa-0Pz1-AbCd-EfGh-IjKl-MnOp-QrStUv", "other_signatures": ["ext4"]"#,
                 ),
             ),
             part(3, 6144, "0x05", r#", "extended": true"#),
@@ -1669,8 +1677,10 @@ mod tests {
         let befs = crate::probe::bfs::sample::image("Haiku");
         let mut pv = crate::probe::lvm::sample::pv(512, 1 << 20)[..512 * 1024].to_vec();
         pv[1024..2048].copy_from_slice(&ext4[1024..2048]);
+        // (Another group on the same physical volume.)
         let mut another = pv.clone();
-        another[512 + 32] = b'X';
+        let group = another.windows(6).position(|w| w == b"Yb3kFa").unwrap();
+        another[group] = b'X';
         let fat = &crate::fatfs::testimg::fat16(12288, 7, "", &[])[..1 << 16];
         let grub = crate::bootcode::samples::grub2_diskboot_img();
         let end = 14320 * 512;
@@ -2142,7 +2152,8 @@ mod tests {
         assert_eq!((1..=8).filter(none).collect::<Vec<_>>(), [1, 2, 3]);
     }
 
-    /// The same thing has one type and one UUID, or is of one group.
+    /// The same thing has one type and one UUID, or is of one group.  A file
+    /// system may have a type that --reformat makes.
     #[test]
     fn one_and_the_same() {
         let same = |a: &str, b: &str| same(&parse(a).unwrap(), &parse(b).unwrap());
@@ -2152,12 +2163,27 @@ mod tests {
         };
         assert!(same(ext4, ext4));
         assert!(!same(ext4, r#"{"type": "ext4", "uuid": "2"}"#));
-        // (Converted since.)
-        assert!(!same(r#"{"type": "ext3", "uuid": "1"}"#, ext4));
         let reformatted = r#"{"type": "xfs", "uuid": "1", "reformatted_from": "ext4"}"#;
         assert!(same(reformatted, ext4));
+        let was = |usage: &str| format!(r#"{{"type": "f2fs", "usage": "{usage}", "uuid": "1"}}"#);
+        for (ty, made) in [
+            ("ext4", true),
+            ("xfs", true),
+            ("btrfs", true),
+            ("ext3", false),
+        ] {
+            let is = |id: u8| format!(r#"{{"type": "{ty}", "uuid": "{id}"}}"#);
+            assert_eq!(same(&was("filesystem"), &is(1)), made, "{ty}");
+            assert!(!same(&was("filesystem"), &is(2)), "{ty}");
+            // (Something else that was given its UUID.)
+            assert!(!same(&was("crypto"), &is(1)), "{ty}");
+        }
         assert!(same(&pv("1", "g"), &pv("2", "g")));
         assert!(!same(&pv("1", "g"), &pv("2", "h")));
+        // (A new group on what was one of the old one's.)
+        assert!(!same(&pv("1", "g"), &pv("1", "h")));
+        let bare = r#"{"type": "LVM2_member", "uuid": "1"}"#;
+        assert!(same(&pv("1", "g"), bare) && !same(bare, &pv("1", "g")));
         assert!(!same("null", "null"));
     }
 }

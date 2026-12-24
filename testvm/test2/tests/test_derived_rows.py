@@ -1,4 +1,4 @@
-"""run.derived_rows' carried rows, PASSes of cells that ran nothing (script audit issue 36): each
+"""run.derived_rows' carried and class rows, PASSes of cells that ran nothing (script audit issues 7 and 36): each
 wants its evidence, however the cell that owed it was kept from running (held, a failed identity check, left out,
 lost to a host, stopped, in a run interrupted and resumed); over the synthetic world of tests/fixtures/p2/world.py.
 No host."""
@@ -19,8 +19,9 @@ sys.path.insert(0, os.path.join(HERE, "fixtures", "p2"))
 from t2lib import plan, run, words   # noqa: E402
 import world                         # noqa: E402
 
-HOLT, RUN = "HoltTest2", "t2h-20261109T0001-abcd"
+HOLT, STIC, RUN = "HoltTest2", "SticTest2 rel4", "t2h-20261109T0001-abcd"
 HARNESS_STOP = "stop-run: harness stop: 4 HARNESS verdicts in a row"
+B2 = ("stic:freebsd15", "stic:freebsd15-geli", "stic:ghostbsd26-zfs", "stic:hardenedbsd15-zfs")
 
 
 def st(p, cell):
@@ -28,11 +29,12 @@ def st(p, cell):
 
 
 def setUpModule():
-    global W, BASE, R_HOLT, TMP
+    global W, BASE, R_HOLT, R_STIC, TMP
     TMP = tempfile.mkdtemp(prefix="t2-derived-rows-")
     W = world.World(TMP)
     BASE = W.head()
     R_HOLT = W.seed(W.plan(HOLT + " plan"))
+    R_STIC = W.seed(W.plan(STIC + " plan"), age={B2[0]: 48})
 
 
 def tearDownModule():
@@ -261,6 +263,77 @@ class GoldenPlans(Case):
         c = {x.cell for x in made[0].by_status("carried") if x.rule == "carry:plan-diff"}
         out, _, _ = self.end(made, due(first[0]), ran=first[0])
         self.assertEqual((bool(c), {r["cell"] for r in out} & c), (True, set()))
+
+
+class Classes(Case):
+    """Class B2's four FreeBSD guests after a change that they share."""
+
+    def make(self, rows=(), **kw):
+        return super().make(kw.pop("text", STIC), R_STIC + list(rows), **kw)
+
+    def setUp(self):
+        W.edit("testvm/stictest1/freebsd15/extra.sh", "# shared, changed\n", commit=True)
+
+    def classed(self, made, cells, **kw):
+        out, notes, done = self.end(made, cells, **kw)
+        return {r["cell"] for r in out if r["kind"] == "class"}, notes, done
+
+    def test_its_representative_passes(self):
+        made = self.make()
+        self.assertEqual([st(made[0], c) for c in B2], [("due", "class:B2")] + [("class-pending", "class:B2")] * 3)
+        self.assertEqual(self.classed(made, due(made[0]))[0], set(B2[1:]))
+
+    def test_one_that_cant_run_represents_nobody(self):
+        for opts in ({"holds": {"freebsd15": "broken"}}, {"identity_bad": {"freebsd15": "x"}}):
+            with self.subTest(opts):
+                made = self.make(**opts)
+                self.assertEqual([st(made[0], c)[0] for c in B2], ["not-runnable", "due", "class-pending", "class-pending"])
+                self.assertEqual(self.classed(made, due(made[0]))[0], set(B2[2:]))
+
+    def test_nor_is_one_represented(self):
+        made = self.make(holds={"ghostbsd26-zfs": "broken"})
+        self.assertEqual(self.classed(made, due(made[0]))[0], {B2[1], B2[3]})
+
+    def test_lost_stopped_or_failed(self):
+        made = self.make()
+        cells = {c: v for c, v in due(made[0]).items() if c != B2[0]}
+        self.assertEqual(self.classed(made, due(made[0]), lost=(B2[0],))[0], set())
+        self.assertEqual(self.classed(made, cells, stops=[HARNESS_STOP])[0], set())
+        for v in ("FAIL", "FLAKY-FAIL", "HARNESS"):
+            self.assertEqual(self.classed(made, dict(cells, **{B2[0]: v}))[0], set(), v)
+        # one that passed before the stop stands for its class all the same
+        self.assertEqual(self.classed(made, {B2[0]: "PASS"}, stops=[HARNESS_STOP])[0], set(B2[1:]))
+
+    def test_a_word_that_names_guests(self):
+        made = self.make(text=STIC + " freebsd15 debian12")
+        self.assertEqual(self.classed(made, due(made[0]))[0], set())
+
+    def test_interrupted_and_resumed(self):
+        first = self.make()
+        self.assertEqual(self.classed(self.resumed(first, self.make()), due(first[0]), ran=first[0])[0], set(B2[1:]))
+        # one that isn't class-pending in the fresh plan (its guest was updated meanwhile) gets no row
+        fa = W.facts(gens={"ghostbsd26-zfs": 2})
+        made = self.resumed(first, self.make(facts=fa))
+        self.assertEqual(self.classed(made, due(first[0]), ran=first[0])[0], {B2[1], B2[3]})
+
+    def test_a_representative_that_failed_isnt_replaced(self):
+        """Its run stopped before the fan-out: the next one runs them all, as that one would have."""
+        made = self.make()
+        _, _, done = self.classed(made, {B2[0]: "FAIL"}, stops=[HARNESS_STOP])
+        made = self.make(done)
+        self.assertEqual([st(made[0], c) for c in B2], [("due", "failed")] + [("due", "fanout:B2")] * 3)
+        self.assertEqual(made[0].cell(B2[1]).reasons[-1], f"B2's {B2[0]} FAILed with this change: {done[0]['id']}")
+        self.assertEqual(self.classed(made, due(made[0], freebsd15="FAIL"))[0], set())
+        # with the change that failed changed again, one stands for the others; the one that failed runs itself
+        W.edit("testvm/stictest1/freebsd15/extra.sh", "# shared, and repaired\n", commit=True)
+        made = self.make(done)
+        self.assertEqual([st(made[0], c) for c in B2],
+                         [("due", "failed"), ("due", "class:B2"), ("class-pending", "class:B2"), ("class-pending", "class:B2")])
+        # with that one's own PASS since, nothing is held against the change
+        W.edit("testvm/stictest1/freebsd15/extra.sh", "# shared, changed\n", commit=True)
+        p = self.make(done)[0]
+        good = W.row(p.cell(B2[0]), "chopin", plan_=p)
+        self.assertEqual(st(self.make(done + [good])[0], B2[1]), ("due", "class:B2"))
 
 
 if __name__ == "__main__":

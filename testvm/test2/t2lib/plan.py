@@ -412,6 +412,11 @@ def own_fail(r, name, flakes):
         and not rows_stic.known_flake(flakes if isinstance(flakes, list) else [], name, r.get("fails") or [])
 
 
+def has_inputs(r, change):
+    """Whether row R ran with every input of CHANGE, a cell's change_set {(group, name, new value)}."""
+    return all(((r.get("inputs") or {}).get(g) or {}).get(n) == x for g, n, x in change)
+
+
 def needs_set(r):
     return frozenset((r.get("needs") or {}).keys())
 
@@ -1837,9 +1842,9 @@ class Planner:
         ks = set(pc.keys.values())
         at_k = [r for r in v.rows if r.get("key") in ks and r.get("kind") in DECISIVE_KINDS
                 and r.get("verdict") in DECISIVE_VERDICTS]
-        later = self.failed_since(v)
-        if later is not None and v.family in OWN_FAILS:
-            at_k = self.answers(v, later, at_k)
+        fails = self.failed_since(v)
+        if fails and v.family in OWN_FAILS:
+            at_k, fails = self.answers(v, at_k, fails)
         if at_k:
             top = at_k[0]
             failing = []
@@ -1875,7 +1880,8 @@ class Planner:
                 top = self.class_pass(v) or top
             self.at_pass(v, top)
             return
-        if later is not None:
+        if fails:
+            later = fails[0]
             pc.status, pc.rule = "due", "failed"
             pc.reasons.append(f"{later.get('verdict')} after its last PASS"
                               f"{' at that key' if later.get('key') == v.P.get('key') else ', at another key'}: "
@@ -1900,39 +1906,35 @@ class Planner:
         self.changed(v)
 
     def failed_since(self, v):
-        """R4 past today's keys: V's newest FAIL or FLAKY-FAIL that a change since doesn't answer,
-        or None.  For every family one after the last PASS, at that PASS's own key.  For a SticTest
+        """R4 past today's keys: V's FAILs and FLAKY-FAILs that a change since doesn't answer, newest
+        first.  For every family those after the last PASS, at that PASS's own key.  For a SticTest
         or HoltTest guest, and for a gate layer one host of a class runs, at any key: a committed one
         with no PASS of the cell's own run after it (a class or carried PASS, or another host's, says
         nothing about what failed here), but for a FAIL that only waits to be classed, a known flake,
         and a run by hand (HoltTest1, SticTest1), which may have had any settings: those count at
         their own key alone."""
         if v.P is None:
-            return None
+            return []
         any_key = v.family in OWN_FAILS or bool(self.class_rows(v))
         t = lambda r: (row_t(r), r.get("id", ""))  # noqa: E731
         own = next((r for r in v.rows if r.get("kind") == "run" and pass_like(r)), None)
-        for r in v.rows:
-            if r.get("kind") not in DECISIVE_KINDS or r.get("verdict") not in ("FAIL", "FLAKY-FAIL"):
-                continue
-            if r.get("key") == v.P.get("key") and t(r) > t(v.P):
-                return r
-            if any_key and (own is None or t(r) > t(own)) and self.own_fail(v, r):
-                return r
-        return None
+        return [r for r in v.rows if r.get("kind") in DECISIVE_KINDS and r.get("verdict") in ("FAIL", "FLAKY-FAIL")
+                and (r.get("key") == v.P.get("key") and t(r) > t(v.P)
+                     or any_key and (own is None or t(r) > t(own)) and self.own_fail(v, r))]
 
-    def answers(self, v, later, at_k):
-        """The rows of AT_K, V's at today's keys, that say something of LATER (failed_since's): its own runs'
-        alone, as a class or carried PASS ran nothing here, whenever it was written.  When they all passed,
-        before LATER then, only with one at today's key of the host LATER failed on: the change that
-        failed there is gone again.  Another host's older PASS never had that change: none, then."""
+    def answers(self, v, at_k, fails):
+        """(the rows of AT_K, V's at today's keys, that say something of FAILS, failed_since's; the FAILS
+        still to answer).  Its own runs' alone do, as a class or carried PASS ran nothing here, whenever it
+        was written.  When they all passed, before every one of FAILS then, each FAIL wants one at today's
+        key of the host it failed on: the change that failed there is gone again.  Another host's older
+        PASS never had that change: no row, then."""
         own, newest = [r for r in at_k if r.get("kind") == "run"], {}
         for r in own:
             newest.setdefault(r.get("key"), r)
-        if self.own_fail(v, later) and all(pass_like(r) for r in newest.values()) \
-                and v.pc.keys.get(later.get("host")) not in newest:
-            return []
-        return own
+        left = [r for r in fails if self.own_fail(v, r) and v.pc.keys.get(r.get("host")) not in newest]
+        if left and all(pass_like(r) for r in newest.values()):
+            return [], left
+        return own, fails
 
     def own_fail(self, v, r):
         """Whether R is a FAIL of V's own that counts at any key (failed_since says which don't)."""
@@ -3105,6 +3107,13 @@ class Planner:
                 if len(vs) < 2:
                     continue
                 lab = label.get(ns, cname)
+                bad = next((r for x in mv if x not in vs and lastrun[x.name] is not None and needs_set(lastrun[x.name]) == ns
+                            for r in self.failed_since(x) if self.own_fail(x, r) and has_inputs(r, cs)), None)
+                if bad is not None:     # (its run stopped before it could run the others: a new one would pass for them)
+                    for v in vs:
+                        v.pc.rule = f"fanout:{lab}"
+                        v.pc.reasons.append(f"{lab}'s {bad['cell']} {bad['verdict']}ed with this change: {bad.get('id')}")
+                    continue
                 rep = min(vs, key=lambda v: (self.last_run_t(v), v.cell))
                 others = [v for v in vs if v is not rep]
                 rep.pc.rule, rep.pc.klass = f"class:{lab}", lab

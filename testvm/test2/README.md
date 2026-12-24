@@ -186,9 +186,10 @@ For each cell, in order (`t2lib/plan.py`):
    too (`failed`), whatever changed since, until a run of its own passes: no class or carried
    PASS answers it, at today's key either, and none is written for a cell that a run beside this
    one failed (`run.failed_beside`).  (An older PASS of its own does at today's key of the host
-   that failed: the change that failed there is gone again.  At another host's key it doesn't:
-   that host never had the change.)  Left out are a failure that isn't valid and committed, one
-   that waits to be classed (`to-class`), a known flake with no other fault beside it
+   that failed, of each one when several did: the change that failed there is gone again.  At
+   another host's key it doesn't: that host never had the change.)  Left out are a failure
+   that isn't valid and committed, one that waits to be classed (`to-class`), a known flake
+   with no other fault beside it
    (`stic/flakes.json`) and a HoltTest1 or SticTest1 run by hand (`Planner.failed_since`,
    since 2026-12-23).  The same holds for a small host's loops
    (GateTest2, below).  The other families' and layers' cells look only at today's keys and the last
@@ -209,7 +210,7 @@ runs for itself (decision 1).  The non-Linux classes B2, B3 and B4 run their
 stalest eligible member (`class:B2`) when their members' changes are identical
 (the same inputs with the same new values) and their last need sets equal; the
 others are class-pending, and get a `class` row when it passes, or run themselves
-(`fanout:B2`) when it fails.
+(`fanout:B2`) when it fails, in the next run when that one stopped before it could.
 
 **HoltTest2.** bko-holt keys as `code:CODE`, built or not.  A version-only holt
 change is carried, and so is one of comments and test code alone (`carry:same-code`,

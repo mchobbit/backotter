@@ -240,6 +240,29 @@ fn the_systems_own_esp_is_never_another_systems() {
             }
         }
     }
+    // A copy of it mounted in its place, which has KDE Linux's images too:
+    // the backup has that one, and only the loader tells which is its own.
+    for loader in [true, false] {
+        let t = kdelinux::kdelinux_tree(true);
+        let dev = extra_of(&t, "nvme0n1", None, [ESP, "vfat"], &files);
+        let mi = std::fs::read_to_string(t.p("/proc/self/mountinfo")).unwrap();
+        let of_esp = |l: &&str| l.contains(" /boot ") && l.contains(" vfat ");
+        let own = mi.lines().find(of_esp).unwrap();
+        let copy = own.replace("nvme0n1p1", &dev).replace(" 259:1 ", " 259:3 ");
+        assert_ne!(own, copy);
+        t.file("/proc/self/mountinfo", mi.replace(own, &copy));
+        if loader {
+            started_from(&t, KDES_ESP);
+        }
+        let v = own_dump("KDE Linux", &t, &[]).unwrap();
+        let esp = v.at(&["boot", "sysupdate", "kdelinux", "esp"]).unwrap();
+        assert_eq!(esp.get_str("device"), Some(dev.as_str()));
+        let disks = [("nvme0n1", "vdc")];
+        let p = only_copies(&v, &itself(&t, &disks), &in_place(&disks), &[]);
+        let said = warned(&v, "nvme0n1p1 ").len();
+        let n = usize::from(!loader);
+        assert_eq!((p.len(), said), (n, n), "loader {loader}: {p:?}");
+    }
     for (os, disk, t) in that_take_extra() {
         let v = dump_of_os(os, &t);
         let disks = [(disk, "vdc")];

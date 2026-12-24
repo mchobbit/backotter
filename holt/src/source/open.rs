@@ -1065,13 +1065,21 @@ impl<'a> Opener<'a> {
         self.d3()
     }
 
-    /// `check_table` for the md arrays.
+    /// `check_table` for the md arrays, and a note for each that has
+    /// partitions, which load doesn't make (`md_partitions`).
     fn array_tables(&mut self) -> R<()> {
         self.unshown.retain(|h| !h.array);
         let mut seen = BTreeSet::new();
         for d in self.devs.clone() {
             if is_array(&d) && seen.insert(d.kname.clone()) {
                 self.check_table(&d, &[])?;
+                let mut on = d.children.iter().filter_map(|c| self.dev(c));
+                if on.any(|c| c.ty == "part") {
+                    self.note(format!(
+                        "WARNING: {} has a partition table: its files are backed up, but bko-holt load makes no partitions inside an md array, so it won't restore this disk layout",
+                        d.name
+                    ));
+                }
             }
         }
         Ok(())
